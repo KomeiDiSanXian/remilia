@@ -10,7 +10,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "~2.12.0",
+    "@tauri-apps/api": "~2.13.0",
     "@tauri-apps/plugin-process": "~2.4.0",
     "@tauri-apps/plugin-shell": "~2.6.0",
     "@tauri-apps/plugin-updater": "~2.14.1",
@@ -19,10 +19,10 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
-    "@types/node": "^26.6.6",
-    "@types/react": "^19.3.0",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "typescript": "~7.0.2",
     "vite": "^8"
   }
