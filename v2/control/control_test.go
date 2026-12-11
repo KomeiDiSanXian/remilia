@@ -21,6 +21,7 @@ func testStatus(pending uint64) []runtime.AccountStatus {
 		Owner:        "node-a",
 		Epoch:        7,
 		LeaseExpires: time.Now().Add(time.Minute),
+		Ready:        true,
 		Spool:        spool.Stats{Pending: pending},
 	}}
 }
@@ -110,6 +111,7 @@ func TestEndpoints(t *testing.T) {
 	for _, want := range []string{
 		"remilia_v2_build_info{node=\"node-a\",version=\"test\"} 1",
 		`remilia_v2_account_owned{account="a",node="node-a",platform="p",tenant="t"} 1`,
+		`remilia_v2_account_ready{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_lease_epoch{account="a",node="node-a",platform="p",tenant="t"} 7`,
 		`remilia_v2_spool_pending{account="a",node="node-a",platform="p",tenant="t"} 3`,
 	} {

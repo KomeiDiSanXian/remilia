@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -14,6 +15,7 @@ import (
 
 // Context 是插件 Setup/Teardown 可见的窄上下文。
 type Context struct {
+	Ctx      context.Context
 	Account  *identity.AccountRef
 	Scope    Scope
 	Emitter  effect.Emitter
@@ -32,6 +34,8 @@ type HostConfig struct {
 	Engine   *engine.Engine
 	// Resolver 解析更宽 scope 的依赖（如 Account 依赖 Node/Cluster）。
 	Resolver Resolver
+	// SetupTimeout 限制单个 Setup/Activate；<=0 表示不限制，默认 10s。
+	SetupTimeout time.Duration
 }
 
 // Host 管理某个 scope 下的插件实例。
@@ -59,6 +63,9 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}
 	if cfg.Scope == ScopeAccount && cfg.Account == nil {
 		return nil, errors.New("plugin: account host requires account")
+	}
+	if cfg.SetupTimeout == 0 {
+		cfg.SetupTimeout = 10 * time.Second
 	}
 	if err := cfg.Registry.validateDeps(); err != nil {
 		return nil, err
@@ -102,10 +109,10 @@ func (h *Host) Prepare(ctx context.Context) error {
 			h.rollbackSetup(started)
 			return fmt.Errorf("plugin: factory %q returned nil", name)
 		}
-		inst, err := d.Setup(h.contextFor(name))
+		inst, err := h.setupPlugin(ctx, name, d)
 		if err != nil {
 			h.rollbackSetup(started)
-			return fmt.Errorf("plugin: setup %q: %w", name, err)
+			return err
 		}
 		h.mu.Lock()
 		h.instances[name] = inst
@@ -137,11 +144,11 @@ func (h *Host) Activate(ctx context.Context) error {
 	for _, name := range order {
 		d := h.descs[name]
 		if d != nil && d.Activate != nil {
-			if err := d.Activate(h.contextFor(name)); err != nil {
-				h.deactivateActive()
-				_ = h.teardown(order)
+			if err := h.activatePlugin(ctx, name, d); err != nil {
+				h.deactivateActive(ctx)
+				_ = h.teardown(context.Background(), order)
 				h.reset()
-				return fmt.Errorf("plugin: activate %q: %w", name, err)
+				return err
 			}
 		}
 		h.mu.Lock()
@@ -185,12 +192,71 @@ func (h *Host) checkExternal(names []string) error {
 	return nil
 }
 
+func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any, error) {
+	pctx := h.contextFor(ctx, name)
+	if h.cfg.SetupTimeout <= 0 {
+		inst, err := d.Setup(pctx)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
+		}
+		return inst, nil
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, h.cfg.SetupTimeout)
+	defer cancel()
+	pctx.Ctx = timeoutCtx
+	type result struct {
+		inst any
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		inst, err := d.Setup(pctx)
+		ch <- result{inst: inst, err: err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return nil, fmt.Errorf("plugin: setup %q: %w", name, r.err)
+		}
+		return r.inst, nil
+	case <-timeoutCtx.Done():
+		return nil, fmt.Errorf("plugin: setup %q: %w", name, timeoutCtx.Err())
+	}
+}
+
+func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) error {
+	if d.Activate == nil {
+		return nil
+	}
+	pctx := h.contextFor(ctx, name)
+	if h.cfg.SetupTimeout <= 0 {
+		if err := d.Activate(pctx); err != nil {
+			return fmt.Errorf("plugin: activate %q: %w", name, err)
+		}
+		return nil
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, h.cfg.SetupTimeout)
+	defer cancel()
+	pctx.Ctx = timeoutCtx
+	ch := make(chan error, 1)
+	go func() { ch <- d.Activate(pctx) }()
+	select {
+	case err := <-ch:
+		if err != nil {
+			return fmt.Errorf("plugin: activate %q: %w", name, err)
+		}
+		return nil
+	case <-timeoutCtx.Done():
+		return fmt.Errorf("plugin: activate %q: %w", name, timeoutCtx.Err())
+	}
+}
+
 func (h *Host) rollbackSetup(started []string) {
-	_ = h.teardown(started)
+	_ = h.teardown(context.Background(), started)
 	h.reset()
 }
 
-func (h *Host) deactivateActive() {
+func (h *Host) deactivateActive(ctx context.Context) {
 	h.mu.Lock()
 	active := append([]string(nil), h.active...)
 	h.mu.Unlock()
@@ -198,7 +264,7 @@ func (h *Host) deactivateActive() {
 		name := active[i]
 		d := h.descs[name]
 		if d != nil && d.Deactivate != nil {
-			_ = d.Deactivate(h.contextFor(name))
+			_ = d.Deactivate(h.contextFor(ctx, name))
 		}
 	}
 	h.mu.Lock()
@@ -237,11 +303,11 @@ func (h *Host) Stop(ctx context.Context) error {
 		if d == nil || d.Deactivate == nil {
 			continue
 		}
-		if err := d.Deactivate(h.contextFor(name)); err != nil {
+		if err := d.Deactivate(h.contextFor(ctx, name)); err != nil {
 			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
 		}
 	}
-	if err := h.teardown(order); err != nil {
+	if err := h.teardown(ctx, order); err != nil {
 		errs = append(errs, err)
 	}
 	h.reset()
@@ -251,7 +317,7 @@ func (h *Host) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (h *Host) teardown(order []string) error {
+func (h *Host) teardown(ctx context.Context, order []string) error {
 	var errs []error
 	for i := len(order) - 1; i >= 0; i-- {
 		name := order[i]
@@ -259,7 +325,7 @@ func (h *Host) teardown(order []string) error {
 		if d == nil || d.Teardown == nil {
 			continue
 		}
-		if err := d.Teardown(h.contextFor(name)); err != nil {
+		if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
 			errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
 		}
 	}
@@ -314,7 +380,7 @@ func (h *Host) orderNames() ([]string, error) {
 	return out, nil
 }
 
-func (h *Host) contextFor(name string) *Context {
+func (h *Host) contextFor(ctx context.Context, name string) *Context {
 	services := make(map[string]any)
 	if m, ok := h.cfg.Registry.Manifest(name); ok {
 		for _, dep := range m.Deps {
@@ -332,6 +398,7 @@ func (h *Host) contextFor(name string) *Context {
 		}
 	}
 	return &Context{
+		Ctx:      ctx,
 		Account:  h.cfg.Account,
 		Scope:    h.cfg.Scope,
 		Emitter:  h.cfg.Emitter,

@@ -14,6 +14,7 @@ type accountCollector struct {
 
 	buildInfo *prometheus.Desc
 	owned     *prometheus.Desc
+	ready     *prometheus.Desc
 	epoch     *prometheus.Desc
 	pending   *prometheus.Desc
 }
@@ -36,6 +37,12 @@ func newAccountCollector(node, version string, accounts func() []runtime.Account
 			labels,
 			nil,
 		),
+		ready: prometheus.NewDesc(
+			"remilia_v2_account_ready",
+			"1 when the owned account runtime is started and not stopped",
+			labels,
+			nil,
+		),
 		epoch: prometheus.NewDesc(
 			"remilia_v2_lease_epoch",
 			"Current lease fencing epoch for the owned account",
@@ -55,6 +62,7 @@ func newAccountCollector(node, version string, accounts func() []runtime.Account
 func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.buildInfo
 	ch <- c.owned
+	ch <- c.ready
 	ch <- c.epoch
 	ch <- c.pending
 }
@@ -65,6 +73,11 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, st := range c.accounts() {
 		labels := []string{c.node, st.Account.Tenant, st.Account.Platform, st.Account.Account}
 		ch <- prometheus.MustNewConstMetric(c.owned, prometheus.GaugeValue, 1, labels...)
+		ready := 0.0
+		if st.Ready {
+			ready = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.ready, prometheus.GaugeValue, ready, labels...)
 		ch <- prometheus.MustNewConstMetric(c.epoch, prometheus.GaugeValue, float64(st.Epoch), labels...)
 		ch <- prometheus.MustNewConstMetric(c.pending, prometheus.GaugeValue, float64(st.Spool.Pending), labels...)
 	}

@@ -253,6 +253,9 @@ func TestAccountManagerLifecycle(t *testing.T) {
 	if statuses[0].LeaseExpires.IsZero() {
 		t.Fatalf("missing lease expiry: %+v", statuses[0])
 	}
+	if !statuses[0].Ready {
+		t.Fatalf("account should be ready: %+v", statuses[0])
+	}
 
 	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
 	if err != nil {

@@ -222,6 +222,9 @@ jobs:
       - name: Vet
         working-directory: v2
         run: go vet ./...
+      - name: Plugin lint
+        working-directory: v2
+        run: go run ./tools/pluginlint ./builtin/... ./plugin
       - name: Test
         working-directory: v2
         run: go test -count=1 -race -shuffle=on -timeout 180s ./...

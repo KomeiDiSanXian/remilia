@@ -120,6 +120,13 @@ func (r *Runtime) SpoolStats() spool.Stats {
 	return r.cfg.Spool.Stats()
 }
 
+// Ready 报告运行时是否已启动且未停止。
+func (r *Runtime) Ready() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.started && !r.stopped
+}
+
 // Start 先连接 source（不启动读取循环），再 replay 未提交记录，最后开始消费。
 //
 // 这样 replay 产生的效果可以走已建立的发送连接，同时避免 replay 与新事件
