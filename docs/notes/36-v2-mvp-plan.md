@@ -195,7 +195,7 @@ tools/pluginlint/          # 可选 AST 检查
 
 - `v2/control`：配置加载/校验（`version`，当前在 `cmd/remilia`）、admin API（accounts/leases/health；shards 待 A2）、Prometheus metrics；首片已实现；
 - `v2/cmd/remilia`：all-in-one / node 两种启动；YAML 配置、多账号 AccountManager、周期性 `Reconcile` 接管；
-- 迁移文档：v1 → v2 单账号灰度、回滚；
+- 迁移文档：v1 → v2 单账号灰度、回滚（`docs/02-user-guides/V2_MIGRATION.md`，已完成）；
 - chaos 测试套件 + 性能基线。
 
 **验收**

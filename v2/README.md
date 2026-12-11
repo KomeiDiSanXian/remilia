@@ -7,6 +7,7 @@ v2 是面向“多账号 × 多实例”的运行时重构；v1 继续维护，v
 - [34 — v2 缺陷审计](../docs/notes/34-v2-defect-audit.md)
 - [35 — v2 接口决策（ADR）](../docs/notes/35-v2-interface-decisions.md)
 - [36 — v2 MVP 实施计划](../docs/notes/36-v2-mvp-plan.md)
+- [v1 → v2 迁移与灰度](../docs/02-user-guides/V2_MIGRATION.md)
 
 ## 已实现（M0–M3 主体 + M4/M5 首片）
 
