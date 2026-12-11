@@ -182,6 +182,34 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
 
+  v2:
+    name: v2 module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Format check
+        working-directory: v2
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        working-directory: v2
+        run: go vet ./...
+      - name: Test
+        working-directory: v2
+        run: go test -count=1 -race -shuffle=on -timeout 180s ./...
+      - name: Build
+        working-directory: v2
+        run: go build ./...
+      - name: Check tidy
+        working-directory: v2
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
   windows:
     name: Test (Windows)
     runs-on: windows-latest
@@ -251,7 +279,7 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: [fmt, vet, staticcheck, lint, test, cmdbot]
+    needs: [fmt, vet, staticcheck, lint, test, cmdbot, v2]
     if: github.event_name == 'push'
     steps:
       - uses: actions/checkout@v7

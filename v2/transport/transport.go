@@ -1,0 +1,71 @@
+// Package transport 定义 v2 的入站连接、编解码与出站发送接口。
+//
+// Source/Codec/Sink 是 AccountRuntime 内部件；插件与 worker 只能看到 effect.Emitter。
+package transport
+
+import (
+	"context"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+)
+
+// Receipt 是一次入口投递的幂等键。
+type Receipt string
+
+// Cursor 是有序流（polling/WS）的游标；webhook 可以为空。
+type Cursor string
+
+// RawEvent 是平台原始事件与传输头。
+type RawEvent struct {
+	Payload []byte            `json:"payload"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// Delivery 是 spool 持久化的入口记录。
+type Delivery struct {
+	Receipt Receipt  `json:"receipt"`
+	Seq     uint64   `json:"seq"`
+	Raw     RawEvent `json:"raw"`
+	Cursor  *Cursor  `json:"cursor,omitempty"`
+}
+
+// RawCommand 是平台相关的出站命令。
+type RawCommand struct {
+	Account identity.AccountRef `json:"account"`
+	ChatID  string              `json:"chat_id"`
+	Payload []byte              `json:"payload"`
+	Headers map[string]string   `json:"headers,omitempty"`
+}
+
+// RateLimits 是账号级配额提示。
+type RateLimits struct {
+	PerSecond int `json:"per_second,omitempty"`
+	Burst     int `json:"burst,omitempty"`
+}
+
+// Source 是账号连接与入站投递接口。
+type Source interface {
+	Identity() identity.AccountRef
+	Connect(ctx context.Context) error
+	Recv(ctx context.Context) ([]Delivery, error)
+	// Ack 只表示“已 durable，不会丢”，不表示“已处理”。
+	Ack(ctx context.Context, receipt Receipt) error
+	Nack(ctx context.Context, receipt Receipt, err error) error
+	// Shard 是平台级 shard（Discord/QQ），不是 A2 的 chat 分片。
+	Shard() (id, total int, ok bool)
+	Close(ctx context.Context) error
+}
+
+// Codec 负责平台 wire 与 v2 Event/Effect 的转换。
+type Codec interface {
+	Decode(d Delivery) (event.Event, error)
+	Encode(e effect.Effect) (RawCommand, error)
+}
+
+// Sink 是账号级发送器；只由 gateway/AccountRuntime 持有。
+type Sink interface {
+	Send(ctx context.Context, cmd RawCommand) (Receipt, error)
+	Limits() RateLimits
+}

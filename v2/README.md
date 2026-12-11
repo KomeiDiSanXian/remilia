@@ -1,0 +1,37 @@
+# Remilia v2
+
+v2 是面向“多账号 × 多实例”的运行时重构；v1 继续维护，v2 独立 module、独立发布节奏。
+
+设计依据：
+
+- [34 — v2 缺陷审计](../docs/notes/34-v2-defect-audit.md)
+- [35 — v2 接口决策（ADR）](../docs/notes/35-v2-interface-decisions.md)
+- [36 — v2 MVP 实施计划](../docs/notes/36-v2-mvp-plan.md)
+
+## 当前阶段（M0）
+
+M0 只冻结接口与内存实现，不接真实平台：
+
+- `identity`：账号/租户/实例标识
+- `event`：wire 事件、`DedupKey`、`Seq`、JSON codec
+- `effect`：效果与幂等键
+- `transport`：`Source`/`Codec`/`Sink` 接口 + mock
+- `spool`：接口 + 内存实现
+- `lease`：接口 + 内存实现（fencing epoch）
+- `state`：接口 + 内存实现（CAS/TTL）
+
+## 测试
+
+```bash
+cd v2
+go test -count=1 -race -shuffle=on ./...
+go vet ./...
+```
+
+## 约束
+
+- 事件是不可变 wire 结构；平台原始 payload 不进处理契约。
+- `DedupKey` 是确定性入口幂等键；`Event.ID` 只用于追踪。
+- `Effect.DedupKey` 由 `Event.DedupKey + handlerID + ordinal` 组成。
+- 插件作用域为 `Account` / `Node` / `Cluster`，依赖方向只能向更宽作用域。
+- 原生 Go 插件是编译期链接、同进程、可信代码；不承诺隔离。
