@@ -145,3 +145,39 @@ func TestOutboxCloseRejectsEnqueue(t *testing.T) {
 	}
 	time.Sleep(time.Millisecond)
 }
+
+func TestOutboxExpiredReplyNotRetried(t *testing.T) {
+	ctx := context.Background()
+	var calls, dead atomic.Int32
+	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+		Workers:     1,
+		MaxAttempts: 3,
+		RetryDelay:  time.Millisecond,
+		Send: func(context.Context, Effect) error {
+			calls.Add(1)
+			return ErrReplyWindowExpired
+		},
+		OnDeadLetter: func(Effect, error) {
+			dead.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	if err := o.Enqueue(ctx, eff("x", "s")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && dead.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if dead.Load() != 1 {
+		t.Fatalf("dead-letter = %d, want 1", dead.Load())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("send calls = %d, want 1", calls.Load())
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

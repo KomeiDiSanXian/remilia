@@ -272,7 +272,7 @@ func (o *Outbox) drain(q *outQueue) {
 		if o.cfg.OnError != nil {
 			o.cfg.OnError(item.effect, err)
 		}
-		if item.attempts >= o.cfg.MaxAttempts {
+		if item.attempts >= o.cfg.MaxAttempts || !effect.Retryable(err) {
 			o.finish(item.seq, key)
 			if o.cfg.OnDeadLetter != nil {
 				o.cfg.OnDeadLetter(item.effect, err)

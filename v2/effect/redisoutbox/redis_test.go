@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,8 +160,11 @@ func TestEnqueueDedupAndEpochRestamp(t *testing.T) {
 func TestSameShardFIFO(t *testing.T) {
 	var mu sync.Mutex
 	order := make(map[string][]string)
-	o, _ := testOutbox(t, Config{
+	o, client := testOutbox(t, Config{
 		Workers: 4,
+		OnError: func(e effect.Effect, err error) {
+			t.Logf("outbox error effect=%s: %v", e.DedupKey, err)
+		},
 		Send: func(_ context.Context, e effect.Effect) error {
 			mu.Lock()
 			order[e.Chat.ID] = append(order[e.Chat.ID], e.DedupKey)
@@ -179,7 +183,19 @@ func TestSameShardFIFO(t *testing.T) {
 			t.Fatalf("Enqueue %s: %v", x.id, err)
 		}
 	}
-	waitFor(t, "all sends", func() bool { return o.Stats().Sent == 4 })
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && o.Stats().Sent < 4 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := o.Stats(); got.Sent < 4 {
+		backlog, _ := o.Backlog(context.Background())
+		keys, _ := client.Keys(context.Background(), o.prefix+"*").Result()
+		dump := make(map[string]int64, len(keys))
+		for _, k := range keys {
+			dump[k], _ = client.LLen(context.Background(), k).Result()
+		}
+		t.Fatalf("all sends = %+v backlog=%+v keys=%v", got, backlog, dump)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	want := []string{"effect:a1", "effect:a2", "effect:a3"}
@@ -347,5 +363,27 @@ func TestDeadLetter(t *testing.T) {
 	}
 	if backlog.DeadLetters != 1 {
 		t.Fatalf("backlog = %+v", backlog)
+	}
+}
+
+func TestExpiredReplyDeadLettersImmediately(t *testing.T) {
+	var calls atomic.Int32
+	o, _ := testOutbox(t, Config{
+		MaxAttempts: 3,
+		Send: func(context.Context, effect.Effect) error {
+			calls.Add(1)
+			return effect.ErrReplyWindowExpired
+		},
+	})
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := o.Enqueue(context.Background(), eff(o.cfg.Account, "c1", "exp1")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitFor(t, "dead letter", func() bool { return o.Stats().DeadLettered == 1 })
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("send calls = %d, want 1", got)
 	}
 }

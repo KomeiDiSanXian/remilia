@@ -14,7 +14,24 @@ var (
 	ErrBackpressure = errors.New("effect: outbox backpressure")
 	// ErrOutboxClosed 表示 outbox 已关闭。
 	ErrOutboxClosed = errors.New("effect: outbox closed")
+	// ErrReplyWindowExpired 表示被动回复窗口已过期；默认策略为 fail，不重试。
+	ErrReplyWindowExpired = errors.New("effect: reply window expired")
 )
+
+// ReplyPolicy 是被动回复过期策略。
+type ReplyPolicy string
+
+const (
+	// ReplyPolicyFail 直接失败/进 DLQ，不改为主动消息。
+	ReplyPolicyFail ReplyPolicy = "fail"
+	// ReplyPolicyFallbackActive 由平台层改写为主动消息后重试。
+	ReplyPolicyFallbackActive ReplyPolicy = "fallback_active"
+)
+
+// Retryable 报告 Send 错误是否值得重试；回复窗口过期默认不重试。
+func Retryable(err error) bool {
+	return err != nil && !errors.Is(err, ErrReplyWindowExpired)
+}
 
 // Outbox 是效果队列；Enqueue 返回后效果已 durable（实现负责语义）。
 type Outbox interface {
@@ -187,6 +204,16 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		item.attempts++
 		if o.cfg.OnError != nil {
 			o.cfg.OnError(item.effect, err)
+		}
+		if !Retryable(err) {
+			o.mu.Lock()
+			o.done[key] = true
+			delete(o.pending, key)
+			o.mu.Unlock()
+			if o.cfg.OnDeadLetter != nil {
+				o.cfg.OnDeadLetter(item.effect, err)
+			}
+			continue
 		}
 		o.mu.Lock()
 		if item.attempts >= o.cfg.MaxAttempts {

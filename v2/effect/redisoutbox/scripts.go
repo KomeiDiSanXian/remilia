@@ -26,7 +26,8 @@ end
 redis.call('PEXPIRE', KEYS[3], ARGV[4])
 
 local added = false
-if len == 0 then
+local n = redis.call('LLEN', KEYS[4])
+if n == 1 then
   r, e = pcall(redis.call, 'ZADD', KEYS[5], seq, ARGV[3])
   if not r then
     redis.call('DEL', KEYS[3])
@@ -44,6 +45,19 @@ if not r then
   return redis.error_reply('outbox dedup: ' .. tostring(e))
 end
 return {0, seq}
+`)
+
+	emptyShardScript = redis.NewScript(`
+local head = redis.call('LINDEX', KEYS[1], 0)
+if not head then
+  redis.call('ZREM', KEYS[2], ARGV[1])
+  return 0
+end
+local sep = string.find(head, '|', 1, true)
+if sep then
+  redis.call('ZADD', KEYS[2], tonumber(string.sub(head, 1, sep - 1)), ARGV[1])
+end
+return 1
 `)
 
 	claimTurnScript = redis.NewScript(`
