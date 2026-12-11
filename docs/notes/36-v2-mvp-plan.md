@@ -144,7 +144,7 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/lease/local`（`gofrs/flock` + epoch 文件，最后一块）、`v2/lease/redislease`、`etcd`（默认 strict）、`k8s`（薄 in-cluster REST）；Redis 仅 `standard` profile；
+- `v2/lease/local`（`gofrs/flock` + epoch 文件，最后一块）、`v2/lease/redislease`、`etcd`（默认 strict）、`v2/lease/k8slease`（薄 in-cluster REST，httptest fake 测试）；Redis 仅 `standard` profile；
 - `ha.profile` 校验：`standalone` / `process` / `node`；
 - `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败先在 `SelfFenceGrace` 内重试，超过后 self-fence；
 - `Prepare/Activate/Deactivate`；

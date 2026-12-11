@@ -573,7 +573,7 @@ return {0, seq, id}
 | `strict` | etcd Lease 或 K8s Lease | Redis Streams | `mode: node` 默认；要求账号所有权线性一致、不能接受双 owner |
 
 - `standard` 不实现 Redlock；用单 key `SET NX PX` + self-fence + effect epoch。Redis 主从切换可能丢 lease，必须靠 fencing 拒绝旧 owner 的 effect。
-- `strict` 用 etcd `Grant/KeepAlive` + `ModRevision` 作为 epoch，或 K8s `Lease.leaseTransitions` 作为 epoch；lease 失联立即 self-fence。
+- `strict` 用 etcd `Grant/KeepAlive` + `ModRevision` 作为 epoch，或 K8s `Lease.leaseTransitions` 作为 epoch；lease 失联立即 self-fence。K8s 实现用薄 in-cluster REST client（`coordination.k8s.io/v1`，不引 client-go），ServiceAccount 需要 leases 的 get/create/update 权限。
 - Cluster singleton（cron/updater）复用同一 lease 后端；job 必须幂等。
 - **`mode: node` 默认 `strict`**；如果要用 Redis lease，必须显式 `profile: standard` + `lease.allow_unsafe_redis: true`，启动时告警“Redis failover 可能短暂双 owner”。
 - 一体化候选：NATS JetStream 的 Stream + KV 可以同时承载 spool/lease，少一个依赖；但 KV 的 TTL/CAS/fencing 语义需要单独验证，MVP 不默认。
