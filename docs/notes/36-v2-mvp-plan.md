@@ -120,7 +120,7 @@ tools/pluginlint/          # 可选 AST 检查
 - `v2/runtime`：`AccountManager`、`AccountRuntime`、有界 worker 池 + per-chat `ChatRunnerSet`、ingest/dispatch 拆分、`DedupStore.Claim`；
 - `v2/engine`：同步 `Process`、COW matcher/middleware/命令匹配；不移植 ExecPool/OutboundDispatcher；
 - `v2/effect`：`Effect`、`Emitter`、outbox、同 chat FIFO、有界重试、DLQ；M2 提供内存实现与本地 `fileoutbox`（Enqueue fsync、commit 帧、重启 replay）；HA 后端后置；
-- `v2/transport/onebot`：反向 WS source + sender；
+- `v2/transport/onebot`：反向 WS source + sender；M2 只接 message 事件与 send_group_msg/send_private_msg（text/image/reply/mention）；notice/request 后置；
 - 一个命令插件（如 `ping`）+ 一个 `permission` 插件。
 
 **验收**
