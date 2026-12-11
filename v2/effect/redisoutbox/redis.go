@@ -375,12 +375,9 @@ func (o *Outbox) GC(ctx context.Context) error {
 		}
 		for i := 0; i+1 < len(keys); i += 2 {
 			shard := keys[i]
-			n, err := o.client.LLen(ctx, o.listKey(shard)).Result()
-			if err != nil {
-				return fmt.Errorf("redisoutbox: gc llen: %w", err)
-			}
-			if n == 0 {
-				_ = o.client.ZRem(ctx, o.prefix+"active", shard).Err()
+			if _, err := emptyShardScript.Run(ctx, o.client,
+				[]string{o.listKey(shard), o.prefix + "active"}, shard).Result(); err != nil {
+				return fmt.Errorf("redisoutbox: gc shard: %w", err)
 			}
 		}
 		cursor = next
@@ -489,7 +486,8 @@ func (o *Outbox) drainShard(shard string) {
 		}
 		head, err := o.client.LIndex(o.ctx, o.listKey(shard), 0).Result()
 		if errors.Is(err, redis.Nil) {
-			_ = o.client.ZRem(o.ctx, o.prefix+"active", shard).Err()
+			// 不能直接 ZREM：并发 Enqueue 可能刚把 shard 重新加入 active。
+			_, _ = emptyShardScript.Run(o.ctx, o.client, []string{o.listKey(shard), o.prefix + "active"}, shard).Result()
 			return
 		}
 		if err != nil {
@@ -542,7 +540,7 @@ func (o *Outbox) drainShard(shard string) {
 			if o.cfg.OnError != nil {
 				o.cfg.OnError(e, err)
 			}
-			if attempts >= int64(o.cfg.MaxAttempts) || (o.cfg.Retryable != nil && !o.cfg.Retryable(err)) {
+			if attempts >= int64(o.cfg.MaxAttempts) || !effect.Retryable(err) || (o.cfg.Retryable != nil && !o.cfg.Retryable(err)) {
 				o.deadLetter(shard, dedup, attempts, err, &e)
 				continue
 			}

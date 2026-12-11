@@ -410,7 +410,7 @@ type ReplyPolicy struct {
 
 - 平台 `Capabilities` 声明硬上限（QQ 5 分钟/5 条、Discord interaction 3s ack、Telegram 无被动窗口）；
 - 账号配置只能收紧，不能放宽；
-- `Sink`/ticket store 返回 `ErrReplyWindowExpired`；effect executor 按策略处理；
+- `Sink`/ticket store 返回 `effect.ErrReplyWindowExpired`；effect executor 按策略处理；MVP 已实现默认 `Fail`（outbox 不重试、直接 DLQ），`FallbackActive` 留给平台层改写；
 - 默认 `Fail`；`FallbackActive` 必须显式开启，并受主动消息配额/风控约束；
 - 指标：`effect_expired_total{platform, policy}`。
 
