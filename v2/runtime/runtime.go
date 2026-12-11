@@ -39,6 +39,7 @@ type Config struct {
 	DispatchQueueSize int
 	ReplayOnStart     *bool
 	CloseOutbox       bool
+	OnStop            func(context.Context) error
 
 	OnError func(error)
 }
@@ -106,7 +107,10 @@ func (r *Runtime) SetEpoch(epoch uint64) { r.epoch.Store(epoch) }
 // Epoch 返回当前 fencing epoch。
 func (r *Runtime) Epoch() uint64 { return r.epoch.Load() }
 
-// Start 先 replay 未提交记录，再连接 source 并开始消费。
+// Start 先连接 source（不启动读取循环），再 replay 未提交记录，最后开始消费。
+//
+// 这样 replay 产生的效果可以走已建立的发送连接，同时避免 replay 与新事件
+// 在 chat 队列中乱序。
 func (r *Runtime) Start(ctx context.Context) error {
 	r.mu.Lock()
 	if r.started {
@@ -127,36 +131,51 @@ func (r *Runtime) Start(ctx context.Context) error {
 	go r.dispatchLoop(sourceCtx)
 	r.mu.Unlock()
 
+	for _, src := range r.cfg.Sources {
+		if err := src.Connect(sourceCtx); err != nil {
+			r.cleanupStart()
+			return fmt.Errorf("runtime: connect source: %w", err)
+		}
+	}
+
 	if r.replayEnabled() {
 		if err := r.replay(ctx); err != nil {
-			r.stopSources()
-			close(r.dispatch)
-			r.dispatchWG.Wait()
-			_ = r.chats.Close(context.Background())
-			r.chatCancel()
-			r.mu.Lock()
-			r.started = false
-			r.mu.Unlock()
+			r.cleanupStart()
 			return err
 		}
 	}
 
 	for _, src := range r.cfg.Sources {
-		if err := src.Connect(sourceCtx); err != nil {
-			r.stopSources()
-			close(r.dispatch)
-			r.dispatchWG.Wait()
-			_ = r.chats.Close(context.Background())
-			r.chatCancel()
-			r.mu.Lock()
-			r.started = false
-			r.mu.Unlock()
-			return fmt.Errorf("runtime: connect source: %w", err)
-		}
 		r.wg.Add(1)
 		go r.runSource(sourceCtx, src)
 	}
 	return nil
+}
+
+func (r *Runtime) cleanupStart() {
+	r.stopSources()
+	if r.dispatch != nil {
+		close(r.dispatch)
+		r.dispatchWG.Wait()
+	}
+	if r.chats != nil {
+		_ = r.chats.Close(context.Background())
+	}
+	if r.chatCancel != nil {
+		r.chatCancel()
+	}
+	for _, src := range r.cfg.Sources {
+		_ = src.Close(context.Background())
+	}
+	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
+		_ = r.cfg.Outbox.Close(context.Background())
+	}
+	if r.cfg.OnStop != nil {
+		_ = r.cfg.OnStop(context.Background())
+	}
+	r.mu.Lock()
+	r.started = false
+	r.mu.Unlock()
 }
 
 func (r *Runtime) replayEnabled() bool {
@@ -222,6 +241,11 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	}
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
 		if err := r.cfg.Outbox.Close(ctx); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+	if r.cfg.OnStop != nil {
+		if err := r.cfg.OnStop(ctx); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}

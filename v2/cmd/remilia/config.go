@@ -1,0 +1,196 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+)
+
+// Config 是 v2 all-in-one/node 的配置。
+type Config struct {
+	Node     NodeConfig      `yaml:"node"`
+	Accounts []AccountConfig `yaml:"accounts"`
+	HA       HAConfig        `yaml:"ha"`
+}
+
+// NodeConfig 是节点标识。
+type NodeConfig struct {
+	ID string `yaml:"id"`
+}
+
+// AccountConfig 是一个账号的配置。
+type AccountConfig struct {
+	Tenant    string       `yaml:"tenant"`
+	Platform  string       `yaml:"platform"`
+	Account   string       `yaml:"account"`
+	OneBot    OneBotConfig `yaml:"onebot"`
+	SpoolDir  string       `yaml:"spool_dir"`
+	OutboxDir string       `yaml:"outbox_dir"`
+}
+
+// OneBotConfig 是 OneBot 反向 WS 配置。
+type OneBotConfig struct {
+	Listen string `yaml:"listen"`
+	Path   string `yaml:"path"`
+	Token  string `yaml:"token"`
+}
+
+// HAConfig 是租约/spool 配置。
+type HAConfig struct {
+	Lease LeaseConfig `yaml:"lease"`
+	Spool SpoolConfig `yaml:"spool"`
+}
+
+// LeaseConfig 是租约配置。
+type LeaseConfig struct {
+	Backend   string   `yaml:"backend"` // memory | redis | etcd | k8s
+	Addr      string   `yaml:"addr"`
+	Username  string   `yaml:"username"`
+	Password  string   `yaml:"password"`
+	Endpoints []string `yaml:"endpoints"`
+	Namespace string   `yaml:"namespace"`
+	Prefix    string   `yaml:"prefix"`
+	TTL       string   `yaml:"ttl"`
+	Renew     string   `yaml:"renew"`
+	Grace     string   `yaml:"grace"`
+}
+
+// SpoolConfig 是 spool 配置。
+type SpoolConfig struct {
+	Backend string `yaml:"backend"` // wal | redis
+	Addr    string `yaml:"addr"`
+}
+
+// accountRef 返回账号标识。
+func (a AccountConfig) accountRef() identity.AccountRef {
+	return identity.AccountRef{Tenant: a.Tenant, Platform: a.Platform, Account: a.Account}
+}
+
+// LoadConfig 读取并填充默认值。
+func LoadConfig(path string) (*Config, error) {
+	if path == "" {
+		return nil, errors.New("config path is required")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	cfg.applyDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.Node.ID == "" {
+		host, _ := os.Hostname()
+		c.Node.ID = host
+	}
+	if c.Node.ID == "" {
+		c.Node.ID = "node-1"
+	}
+	if c.HA.Lease.Backend == "" {
+		c.HA.Lease.Backend = "memory"
+	}
+	if c.HA.Spool.Backend == "" {
+		c.HA.Spool.Backend = "wal"
+	}
+	if c.HA.Lease.Prefix == "" {
+		c.HA.Lease.Prefix = "lease:"
+	}
+	if c.HA.Lease.TTL == "" {
+		c.HA.Lease.TTL = "10s"
+	}
+	if c.HA.Lease.Renew == "" {
+		c.HA.Lease.Renew = "3s"
+	}
+	if c.HA.Lease.Grace == "" {
+		c.HA.Lease.Grace = "0s"
+	}
+	for i := range c.Accounts {
+		a := &c.Accounts[i]
+		if a.Tenant == "" {
+			a.Tenant = "default"
+		}
+		if a.Platform == "" {
+			a.Platform = "onebot"
+		}
+		if a.OneBot.Path == "" {
+			a.OneBot.Path = "/"
+		}
+		if a.SpoolDir == "" {
+			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
+		}
+		if a.OutboxDir == "" {
+			a.OutboxDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "outbox")
+		}
+		if c.HA.Spool.Backend == "redis" && c.HA.Spool.Addr == "" {
+			c.HA.Spool.Addr = c.HA.Lease.Addr
+		}
+		if c.HA.Lease.Backend == "redis" && c.HA.Lease.Addr == "" {
+			c.HA.Lease.Addr = "127.0.0.1:6379"
+		}
+		if c.HA.Lease.Backend == "etcd" && len(c.HA.Lease.Endpoints) == 0 {
+			c.HA.Lease.Endpoints = []string{"127.0.0.1:2379"}
+		}
+		if c.HA.Lease.Backend == "k8s" && c.HA.Lease.Namespace == "" {
+			c.HA.Lease.Namespace = "default"
+		}
+	}
+}
+
+func (c *Config) validate() error {
+	if len(c.Accounts) == 0 {
+		return errors.New("config: at least one account is required")
+	}
+	seen := make(map[string]struct{}, len(c.Accounts))
+	for i, a := range c.Accounts {
+		ref := a.accountRef()
+		if err := ref.Validate(); err != nil {
+			return fmt.Errorf("config: account[%d]: %w", i, err)
+		}
+		if a.Platform != "onebot" {
+			return fmt.Errorf("config: account[%d]: only onebot is supported in this slice", i)
+		}
+		if a.OneBot.Listen == "" {
+			return fmt.Errorf("config: account[%d]: onebot.listen is required", i)
+		}
+		if _, dup := seen[ref.Key()]; dup {
+			return fmt.Errorf("config: duplicate account %s", ref.Key())
+		}
+		seen[ref.Key()] = struct{}{}
+	}
+	switch c.HA.Lease.Backend {
+	case "memory", "redis", "etcd", "k8s":
+	default:
+		return fmt.Errorf("config: unsupported lease backend %q", c.HA.Lease.Backend)
+	}
+	switch c.HA.Spool.Backend {
+	case "wal", "redis":
+	default:
+		return fmt.Errorf("config: unsupported spool backend %q", c.HA.Spool.Backend)
+	}
+	for _, s := range []string{c.HA.Lease.TTL, c.HA.Lease.Renew, c.HA.Lease.Grace} {
+		if _, err := time.ParseDuration(s); err != nil {
+			return fmt.Errorf("config: invalid duration %q: %w", s, err)
+		}
+	}
+	return nil
+}
+
+func duration(s string) time.Duration {
+	d, _ := time.ParseDuration(strings.TrimSpace(s))
+	return d
+}

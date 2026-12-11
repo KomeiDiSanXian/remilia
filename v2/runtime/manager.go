@@ -79,6 +79,30 @@ func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountR
 	return nil
 }
 
+// Reconcile 尝试启动 desired 中尚未持有的账号；已被其他 owner 持有的会跳过。
+// 调用方应周期性调用它，以便在 lease 过期/owner 崩溃后接管。
+func (m *AccountManager) Reconcile(ctx context.Context, desired []identity.AccountRef) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrClosed
+	}
+	m.mu.Unlock()
+	for _, account := range desired {
+		key := account.Key()
+		m.mu.Lock()
+		_, owned := m.entries[key]
+		m.mu.Unlock()
+		if owned {
+			continue
+		}
+		if err := m.startOne(ctx, account); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *AccountManager) startOne(ctx context.Context, account identity.AccountRef) error {
 	if err := account.Validate(); err != nil {
 		return err

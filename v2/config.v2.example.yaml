@@ -1,0 +1,27 @@
+node:
+  id: node-a
+
+accounts:
+  - tenant: default
+    platform: onebot
+    account: "10001"
+    onebot:
+      listen: "127.0.0.1:8080"
+      path: "/"
+      token: ""
+    spool_dir: data/default/onebot/10001/spool
+    outbox_dir: data/default/onebot/10001/outbox
+
+ha:
+  lease:
+    backend: memory       # memory | redis | etcd | k8s
+    ttl: 10s
+    renew: 3s
+    grace: 0s
+    # backend: redis
+    # addr: 127.0.0.1:6379
+    # backend: etcd
+    # endpoints: ["127.0.0.1:2379"]
+  spool:
+    backend: wal          # wal | redis
+    # addr: 127.0.0.1:6379

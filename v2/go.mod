@@ -6,6 +6,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/redis/go-redis/v9 v9.24.1
 	go.etcd.io/etcd/client/v3 v3.5.20
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

@@ -328,6 +328,63 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 	}
 }
 
+type heldOnceLease struct {
+	mu  sync.Mutex
+	hit bool
+}
+
+func (h *heldOnceLease) Acquire(_ context.Context, key string, ttl time.Duration) (lease.Lease, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.hit {
+		h.hit = true
+		return lease.Lease{}, lease.ErrHeld
+	}
+	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Now().Add(ttl)}, nil
+}
+func (*heldOnceLease) Renew(context.Context, lease.Lease) error   { return nil }
+func (*heldOnceLease) Release(context.Context, lease.Lease) error { return nil }
+func (*heldOnceLease) Watch(context.Context) (<-chan lease.Assignment, error) {
+	ch := make(chan lease.Assignment)
+	close(ch)
+	return ch, nil
+}
+
+func TestAccountManagerReconcileTakesHeldAccount(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	factory := func(account identity.AccountRef) (*Runtime, error) {
+		return New(Config{
+			Account: account,
+			Sources: []transport.Source{mock.NewSource(account)},
+			Codec:   testCodec{},
+			Spool:   spool.NewMemory(),
+			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		})
+	}
+	m, err := NewAccountManager(ManagerConfig{
+		Leases: &heldOnceLease{}, LeaseTTL: time.Minute, NewRuntime: factory,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	if err := m.Start(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got := len(m.Accounts()); got != 0 {
+		t.Fatalf("Accounts after held = %d, want 0", got)
+	}
+	if err := m.Reconcile(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if got := len(m.Accounts()); got != 1 {
+		t.Fatalf("Accounts after reconcile = %d, want 1", got)
+	}
+	if err := m.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
 func TestManagerRestartAfterStartFailure(t *testing.T) {
 	ctx := context.Background()
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
