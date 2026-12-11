@@ -55,6 +55,7 @@
 ### ⚡ 性能
 
 - [性能报告](./05-performance/PERFORMANCE_REPORT.md) — 吞吐/延迟/内存基准
+- [v2 性能基线](./05-performance/V2_BASELINE.md) — WAL 组提交 / Engine 基准
 
 ---
 

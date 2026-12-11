@@ -2,8 +2,11 @@ package wal
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -243,4 +246,99 @@ func TestEmptyReceipt(t *testing.T) {
 	if _, err := w.Append(context.Background(), transport.Delivery{}); err != ErrEmptyReceipt {
 		t.Fatalf("Append empty receipt = %v, want ErrEmptyReceipt", err)
 	}
+}
+
+func TestConcurrentAppendUniqueAndReplay(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	const n = 256
+	var wg sync.WaitGroup
+	seqs := make(chan uint64, n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			stored, err := w.Append(ctx, delivery(fmt.Sprintf("r-%d", i)))
+			if err != nil {
+				errs <- err
+				return
+			}
+			seqs <- stored.Seq
+		}(i)
+	}
+	wg.Wait()
+	close(seqs)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("Append: %v", err)
+	}
+	seen := make(map[uint64]bool, n)
+	for seq := range seqs {
+		if seen[seq] {
+			t.Fatalf("duplicate seq %d", seq)
+		}
+		seen[seq] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("unique seqs = %d, want %d", len(seen), n)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	ch, err := w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	count := 0
+	for range ch {
+		count++
+	}
+	if count != n {
+		t.Fatalf("replayed = %d, want %d", count, n)
+	}
+}
+
+func BenchmarkAppendSequential(b *testing.B) {
+	w, err := Open(b.TempDir())
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := w.Append(ctx, delivery(fmt.Sprintf("seq-%d", i))); err != nil {
+			b.Fatalf("Append: %v", err)
+		}
+	}
+}
+
+func BenchmarkAppendParallel(b *testing.B) {
+	w, err := Open(b.TempDir())
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	var counter atomic.Uint64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			id := counter.Add(1)
+			if _, err := w.Append(ctx, delivery(fmt.Sprintf("par-%d", id))); err != nil {
+				b.Fatalf("Append: %v", err)
+			}
+		}
+	})
 }
