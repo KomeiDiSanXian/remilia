@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
@@ -15,6 +16,26 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/mock"
 )
+
+type commandCodec struct{}
+
+func (commandCodec) Decode(d transport.Delivery) (event.Event, error) {
+	return event.Event{
+		ID:       "e1",
+		DedupKey: string(d.Receipt),
+		Kind:     event.KindGroupMessage,
+		Chat:     event.Chat{ID: "chat-1"},
+		Tenant:   "t",
+		Platform: "p",
+		Account:  "a",
+		Seq:      d.Seq,
+		Segments: []event.Segment{{Type: event.SegmentText, Text: "ping"}},
+	}, nil
+}
+
+func (commandCodec) Encode(e effect.Effect) (transport.RawCommand, error) {
+	return transport.RawCommand{ChatID: e.Chat.ID}, nil
+}
 
 type testCodec struct{}
 
@@ -83,6 +104,54 @@ func TestRuntimeIngestAndCommit(t *testing.T) {
 			t.Fatalf("spool not committed: %+v", stats)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRuntimeEngineOutbox(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	eng := engine.New()
+	eng.OnCommand(event.KindGroupMessage, "ping").ID("test/ping").Handle(func(c *engine.Context) error {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "pong"})
+	})
+	got := make(chan effect.Effect, 1)
+	outbox, err := effect.NewMemoryOutbox(ctx, effect.OutboxConfig{
+		Workers: 1,
+		Send: func(_ context.Context, e effect.Effect) error {
+			got <- e
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	defer outbox.Close(context.Background())
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   commandCodec{},
+		Spool:   spool.NewMemory(),
+		Outbox:  outbox,
+		Handler: eng,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(ctx)
+	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("ping")}}) {
+		t.Fatal("Push failed")
+	}
+	select {
+	case e := <-got:
+		if e.ReplyTo != "r1" || e.Seq != 1 {
+			t.Fatalf("unexpected effect: %+v", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for outbox effect")
 	}
 }
 

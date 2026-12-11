@@ -24,6 +24,7 @@ type Config struct {
 	Codec   transport.Codec
 	Spool   spool.Spool
 	Sink    transport.Sink
+	Outbox  effect.Outbox
 	Handler Handler
 
 	// Dedup 是可选的 worker-side claim；nil 时退化为 at-least-once。
@@ -166,8 +167,11 @@ func (r *Runtime) replay(ctx context.Context) error {
 	return nil
 }
 
-// Emit 把效果编码后交给 Sink；M2 尚未接 outbox。
+// Emit 把效果交给 outbox；没有 outbox 时退化为直接 Sink.Send。
 func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
+	if r.cfg.Outbox != nil {
+		return r.cfg.Outbox.Enqueue(ctx, e)
+	}
 	if r.cfg.Sink == nil {
 		return errors.New("runtime: sink is not configured")
 	}
