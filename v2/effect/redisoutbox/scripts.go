@@ -74,8 +74,16 @@ end
 local p1 = string.find(cur, '|', 1, true)
 local p2 = p1 and string.find(cur, '|', p1 + 1, true)
 local curEpoch = 0
+local curInstance = ''
 if p1 and p2 then
+  curInstance = string.sub(cur, 1, p1 - 1)
   curEpoch = tonumber(string.sub(cur, p1 + 1, p2 - 1)) or 0
+end
+-- Same process retrying the same account epoch may reclaim a turn whose
+-- release failed during a Redis outage.
+if curInstance == ARGV[4] and curEpoch == tonumber(ARGV[2]) then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+  return 1
 end
 if tonumber(ARGV[2]) > curEpoch then
   redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])

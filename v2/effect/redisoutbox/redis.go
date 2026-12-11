@@ -467,7 +467,7 @@ func (o *Outbox) finishShard(shard string) {
 func (o *Outbox) drainShard(shard string) {
 	token := o.token()
 	res, err := claimTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard)},
-		token, o.epoch.Load(), o.cfg.TurnTTL.Milliseconds()).Int()
+		token, o.epoch.Load(), o.cfg.TurnTTL.Milliseconds(), o.cfg.InstanceID).Int()
 	if err != nil {
 		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: claim turn: %w", err))
 		return
