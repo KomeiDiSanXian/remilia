@@ -1,0 +1,157 @@
+package runtime
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/lease"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/mock"
+)
+
+type testCodec struct{}
+
+func (testCodec) Decode(d transport.Delivery) (event.Event, error) {
+	return event.Event{
+		DedupKey: string(d.Receipt),
+		Chat:     event.Chat{ID: string(d.Raw.Payload)},
+		Seq:      d.Seq,
+	}, nil
+}
+
+func (testCodec) Encode(effect.Effect) (transport.RawCommand, error) {
+	return transport.RawCommand{}, nil
+}
+
+func testRuntime(t *testing.T, account identity.AccountRef, src transport.Source, handler Handler) (*Runtime, *spool.Memory) {
+	t.Helper()
+	s := spool.NewMemory()
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   testCodec{},
+		Spool:   s,
+		Handler: handler,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return rt, s
+}
+
+func TestRuntimeIngestAndCommit(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	done := make(chan event.Event, 1)
+	rt, s := testRuntime(t, account, src, HandlerFunc(func(_ context.Context, e event.Event) error {
+		done <- e
+		return nil
+	}))
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(ctx)
+	if !src.Push(transport.Delivery{
+		Receipt: "r1",
+		Raw:     transport.RawEvent{Payload: []byte("chat-1")},
+	}) {
+		t.Fatal("Push failed")
+	}
+	select {
+	case e := <-done:
+		if e.Chat.ID != "chat-1" || e.DedupKey != "r1" {
+			t.Fatalf("unexpected event: %+v", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for handler")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		stats := s.Stats()
+		if stats.Committed == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("spool not committed: %+v", stats)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestAccountManagerLifecycle(t *testing.T) {
+	ctx := context.Background()
+	leases := lease.NewMemory()
+	defer leases.Close()
+	accounts := []identity.AccountRef{
+		{Tenant: "t", Platform: "p", Account: "a"},
+		{Tenant: "t", Platform: "p", Account: "b"},
+	}
+	factory := func(account identity.AccountRef) (*Runtime, error) {
+		src := mock.NewSource(account)
+		rt, err := New(Config{
+			Account: account,
+			Sources: []transport.Source{src},
+			Codec:   testCodec{},
+			Spool:   spool.NewMemory(),
+			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		})
+		return rt, err
+	}
+	m, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	if err := m.Start(ctx, accounts); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got := len(m.Accounts()); got != 2 {
+		t.Fatalf("Accounts = %d, want 2", got)
+	}
+
+	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	if err != nil {
+		t.Fatalf("NewAccountManager 2: %v", err)
+	}
+	if err := m2.Start(ctx, accounts); err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+	if got := len(m2.Accounts()); got != 0 {
+		t.Fatalf("second manager accounts = %d, want 0", got)
+	}
+	if err := m.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := m2.Start(ctx, accounts); err != nil {
+		t.Fatalf("Start 2 after release: %v", err)
+	}
+	if got := len(m2.Accounts()); got != 2 {
+		t.Fatalf("second manager accounts after release = %d, want 2", got)
+	}
+	if err := m2.Stop(ctx); err != nil {
+		t.Fatalf("Stop 2: %v", err)
+	}
+}
+
+func TestRuntimeStopIdempotent(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	rt, _ := testRuntime(t, account, src, HandlerFunc(func(context.Context, event.Event) error { return nil }))
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop before Start: %v", err)
+	}
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+}
