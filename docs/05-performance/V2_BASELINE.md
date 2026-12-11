@@ -1,0 +1,37 @@
+# v2 性能基线
+
+本页记录 v2 MVP 的可重复基准与本地结果。数字只用于回归对比，不是容量承诺。
+
+## 运行
+
+```bash
+cd v2
+go test -run '^$' -bench . -benchtime=2s ./spool/wal ./engine
+```
+
+Redis 相关基准需要 `REDIS_URL`（见各包 integration tests），当前尚未纳入 CI 基线。
+
+## 本地结果（2026-12）
+
+环境：Windows 11，AMD Ryzen 7 5800H，本地 NVMe SSD，Go 1.27，`-race` 关闭。
+
+| 基准 | 结果 | 说明 |
+|---|---|---|
+| `BenchmarkAppendSequential` | ~491 µs/op（≈2.0k msg/s） | 单 goroutine，每条 Append 等待组提交落盘 |
+| `BenchmarkAppendParallel` | ~398 µs/op（≈2.5k msg/s 聚合） | 16 并发，fsync 由同批 Append 分摊 |
+| `BenchmarkProcessCommandReply` | ~0.92 µs/op（≈1.08M op/s） | 纯 Engine 匹配 + 回复效果，无 I/O |
+
+结论：
+
+- 本地 WAL 组提交超过 MVP 的 1k msg/s/账号目标；瓶颈是 fsync，生产环境取决于磁盘与
+  文件系统。
+- Engine 不是瓶颈；每事件微秒级，远低于一次 fsync。
+- 后续需要补：Redis Streams spool Append、完整 runtime ingest（spool → chat →
+  engine → outbox）以及跨节点接管期间的 p99。
+
+## 方法
+
+- WAL 基准使用 `t.TempDir()`；每个 Append 使用唯一 receipt，避免命中 dedup 快路径。
+- 组提交在 flusher 收到第一条后非阻塞 drain 队列，写完后一次 `fsync`；并发越高，
+  单条分摊的 fsync 成本越低。
+- 不要用 `-race` 的数字做容量评估；race 检测会显著放大延迟。

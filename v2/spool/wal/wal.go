@@ -9,6 +9,7 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -30,6 +31,10 @@ const (
 	version    uint16 = 1
 	headerSize        = 16
 	maxRecord         = 32 << 20
+
+	// 组提交：一批最多 1MiB，写完后一次 fsync。
+	batchBytes     = 1 << 20
+	appendQueueCap = 4096
 )
 
 var (
@@ -52,6 +57,17 @@ type entry struct {
 	committed bool
 }
 
+type appendResult struct {
+	stored spool.Stored
+	err    error
+}
+
+type appendRequest struct {
+	delivery transport.Delivery
+	sync     bool
+	result   chan appendResult
+}
+
 // WAL 是单账号的本地 spool。
 type WAL struct {
 	mu sync.Mutex
@@ -68,6 +84,13 @@ type WAL struct {
 	committed    uint64
 	stats        spool.Stats
 	closed       bool
+	failed       error
+
+	// life 保证 Close 等待所有 Append/Sync 完成后再停 flusher。
+	life        sync.RWMutex
+	appendCh    chan *appendRequest
+	stopCh      chan struct{}
+	flusherDone chan struct{}
 }
 
 type commitState struct {
@@ -88,12 +111,15 @@ func Open(dir string) (*WAL, error) {
 		return nil, fmt.Errorf("wal: open: %w", err)
 	}
 	w := &WAL{
-		dir:        dir,
-		file:       f,
-		commitPath: filepath.Join(dir, "commit.json"),
-		byReceipt:  make(map[transport.Receipt]*entry),
-		done:       make(map[uint64]bool),
-		stats:      spool.Stats{},
+		dir:         dir,
+		file:        f,
+		commitPath:  filepath.Join(dir, "commit.json"),
+		byReceipt:   make(map[transport.Receipt]*entry),
+		done:        make(map[uint64]bool),
+		stats:       spool.Stats{},
+		appendCh:    make(chan *appendRequest, appendQueueCap),
+		stopCh:      make(chan struct{}),
+		flusherDone: make(chan struct{}),
 	}
 	if err := w.load(); err != nil {
 		_ = f.Close()
@@ -103,6 +129,7 @@ func Open(dir string) (*WAL, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	go w.flushLoop()
 	return w, nil
 }
 
@@ -202,7 +229,7 @@ func (w *WAL) loadCommit() error {
 	return nil
 }
 
-// Append 写入并 fsync 一条 delivery；按 receipt 去重。
+// Append 把 delivery 加入组提交；返回前该记录已 fsync。按 receipt 去重。
 func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
 	if err := ctx.Err(); err != nil {
 		return spool.Stored{}, err
@@ -210,44 +237,198 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, e
 	if d.Receipt == "" {
 		return spool.Stored{}, ErrEmptyReceipt
 	}
+	w.life.RLock()
+	defer w.life.RUnlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
+		w.mu.Unlock()
 		return spool.Stored{}, ErrClosed
+	}
+	if w.failed != nil {
+		err := w.failed
+		w.mu.Unlock()
+		return spool.Stored{}, err
 	}
 	if e, ok := w.byReceipt[d.Receipt]; ok {
 		w.stats.Deduped++
-		return spool.Stored{Receipt: e.delivery.Receipt, Seq: e.delivery.Seq, Pos: e.delivery.Pos}, nil
+		stored := spool.Stored{Receipt: e.delivery.Receipt, Seq: e.delivery.Seq, Pos: e.delivery.Pos}
+		w.mu.Unlock()
+		return stored, nil
 	}
-	d.Seq = w.nextSeq + 1
-	d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
-	payload, err := jsonx.Marshal(d)
-	if err != nil {
-		return spool.Stored{}, fmt.Errorf("wal: encode delivery: %w", err)
+	w.mu.Unlock()
+
+	req := &appendRequest{delivery: cloneDelivery(d), result: make(chan appendResult, 1)}
+	select {
+	case w.appendCh <- req:
+	case <-w.stopCh:
+		return spool.Stored{}, ErrClosed
 	}
-	if len(payload) > maxRecord {
-		return spool.Stored{}, ErrRecordTooLarge
+	select {
+	case res := <-req.result:
+		return res.stored, res.err
+	case <-ctx.Done():
+		// 记录可能已经落盘；按 receipt 去重可容忍重复投递。
+		return spool.Stored{}, ctx.Err()
 	}
-	var header [headerSize]byte
-	binary.BigEndian.PutUint32(header[0:4], magic)
-	binary.BigEndian.PutUint16(header[4:6], version)
-	binary.BigEndian.PutUint32(header[8:12], uint32(len(payload)))
-	binary.BigEndian.PutUint32(header[12:16], crc32.Checksum(payload, castagnoli))
-	if err := writeAll(w.file, header[:]); err != nil {
-		return spool.Stored{}, fmt.Errorf("wal: write header: %w", err)
+}
+
+func (w *WAL) flushLoop() {
+	defer close(w.flusherDone)
+	for {
+		select {
+		case <-w.stopCh:
+			w.flush(w.drainAll())
+			return
+		case first := <-w.appendCh:
+			w.flush(w.collect(first))
+		}
 	}
-	if err := writeAll(w.file, payload); err != nil {
-		return spool.Stored{}, fmt.Errorf("wal: write payload: %w", err)
+}
+
+func (w *WAL) collect(first *appendRequest) []*appendRequest {
+	batch := []*appendRequest{first}
+	size := frameSize(first)
+	for size < batchBytes {
+		select {
+		case req := <-w.appendCh:
+			batch = append(batch, req)
+			size += frameSize(req)
+		default:
+			return batch
+		}
+	}
+	return batch
+}
+
+func (w *WAL) drainAll() []*appendRequest {
+	var out []*appendRequest
+	for {
+		select {
+		case req := <-w.appendCh:
+			out = append(out, req)
+		default:
+			return out
+		}
+	}
+}
+
+func frameSize(req *appendRequest) int {
+	if req.sync {
+		return 0
+	}
+	return len(req.delivery.Raw.Payload) + 64
+}
+
+func (w *WAL) flush(batch []*appendRequest) {
+	var chunk []*appendRequest
+	for _, req := range batch {
+		if !req.sync {
+			chunk = append(chunk, req)
+			continue
+		}
+		w.flushChunk(chunk)
+		chunk = nil
+		req.result <- appendResult{}
+	}
+	w.flushChunk(chunk)
+}
+
+func (w *WAL) flushChunk(reqs []*appendRequest) {
+	if len(reqs) == 0 {
+		return
+	}
+	w.mu.Lock()
+	if w.failed != nil {
+		err := w.failed
+		w.mu.Unlock()
+		for _, req := range reqs {
+			req.result <- appendResult{err: err}
+		}
+		return
+	}
+	if w.closed {
+		w.mu.Unlock()
+		for _, req := range reqs {
+			req.result <- appendResult{err: ErrClosed}
+		}
+		return
+	}
+
+	type pending struct {
+		req    *appendRequest
+		stored spool.Stored
+	}
+	var buf bytes.Buffer
+	out := make([]pending, 0, len(reqs))
+	for _, req := range reqs {
+		d := req.delivery
+		if e, ok := w.byReceipt[d.Receipt]; ok {
+			w.stats.Deduped++
+			req.result <- appendResult{stored: spool.Stored{
+				Receipt: e.delivery.Receipt,
+				Seq:     e.delivery.Seq,
+				Pos:     e.delivery.Pos,
+			}}
+			continue
+		}
+		d.Seq = w.nextSeq + 1
+		d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
+		payload, err := jsonx.Marshal(d)
+		if err != nil {
+			req.result <- appendResult{err: fmt.Errorf("wal: encode delivery: %w", err)}
+			continue
+		}
+		if len(payload) > maxRecord {
+			req.result <- appendResult{err: ErrRecordTooLarge}
+			continue
+		}
+		var header [headerSize]byte
+		binary.BigEndian.PutUint32(header[0:4], magic)
+		binary.BigEndian.PutUint16(header[4:6], version)
+		binary.BigEndian.PutUint32(header[8:12], uint32(len(payload)))
+		binary.BigEndian.PutUint32(header[12:16], crc32.Checksum(payload, castagnoli))
+		buf.Write(header[:])
+		buf.Write(payload)
+		w.nextSeq = d.Seq
+		out = append(out, pending{
+			req: req,
+			stored: spool.Stored{
+				Receipt: d.Receipt,
+				Seq:     d.Seq,
+				Pos:     d.Pos,
+			},
+		})
+	}
+	if buf.Len() == 0 {
+		w.mu.Unlock()
+		return
+	}
+	if err := writeAll(w.file, buf.Bytes()); err != nil {
+		w.failed = fmt.Errorf("wal: write: %w", err)
+		w.mu.Unlock()
+		for _, p := range out {
+			p.req.result <- appendResult{err: w.failed}
+		}
+		return
 	}
 	if err := w.file.Sync(); err != nil {
-		return spool.Stored{}, fmt.Errorf("wal: sync: %w", err)
+		w.failed = fmt.Errorf("wal: sync: %w", err)
+		w.mu.Unlock()
+		for _, p := range out {
+			p.req.result <- appendResult{err: w.failed}
+		}
+		return
 	}
-	e := &entry{delivery: cloneDelivery(d)}
-	w.entries = append(w.entries, e)
-	w.byReceipt[d.Receipt] = e
-	w.nextSeq = d.Seq
-	w.stats.Appended++
-	return spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}, nil
+	for _, p := range out {
+		e := &entry{delivery: cloneDelivery(p.req.delivery)}
+		e.delivery.Seq = p.stored.Seq
+		e.delivery.Pos = p.stored.Pos
+		w.entries = append(w.entries, e)
+		w.byReceipt[e.delivery.Receipt] = e
+		w.stats.Appended++
+		p.req.result <- appendResult{stored: p.stored}
+	}
+	w.mu.Unlock()
 }
 
 // Read 返回 Pos 大于 from 的记录。
@@ -351,24 +532,48 @@ func (w *WAL) Stats() spool.Stats {
 	return s
 }
 
-// Sync 刷新 WAL 文件。
+// Sync 等待此前入队的记录全部落盘。
 func (w *WAL) Sync() error {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
+		w.mu.Unlock()
 		return ErrClosed
 	}
-	return w.file.Sync()
+	if w.failed != nil {
+		err := w.failed
+		w.mu.Unlock()
+		return err
+	}
+	w.mu.Unlock()
+
+	req := &appendRequest{sync: true, result: make(chan appendResult, 1)}
+	select {
+	case w.appendCh <- req:
+	case <-w.stopCh:
+		return ErrClosed
+	}
+	return (<-req.result).err
 }
 
-// Close 关闭 WAL；重复调用安全。
+// Close 刷盘、停止组提交并关闭文件；重复调用安全。
 func (w *WAL) Close() error {
+	w.life.Lock()
+	defer w.life.Unlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
+		w.mu.Unlock()
 		return nil
 	}
 	w.closed = true
+	w.mu.Unlock()
+
+	close(w.stopCh)
+	<-w.flusherDone
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if err := w.file.Sync(); err != nil {
 		_ = w.file.Close()
 		return err
