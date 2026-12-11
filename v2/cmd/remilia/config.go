@@ -15,6 +15,7 @@ import (
 
 // Config 是 v2 节点/账号配置。
 type Config struct {
+	Version  int             `yaml:"version"`
 	Node     NodeConfig      `yaml:"node"`
 	Accounts []AccountConfig `yaml:"accounts"`
 	HA       HAConfig        `yaml:"ha"`
@@ -51,9 +52,11 @@ type OneBotConfig struct {
 
 // HAConfig 是租约/spool 配置。
 type HAConfig struct {
-	Lease  LeaseConfig  `yaml:"lease"`
-	Spool  SpoolConfig  `yaml:"spool"`
-	Outbox OutboxConfig `yaml:"outbox"`
+	Mode    string       `yaml:"mode"`    // standalone | process | node
+	Profile string       `yaml:"profile"` // standard | strict
+	Lease   LeaseConfig  `yaml:"lease"`
+	Spool   SpoolConfig  `yaml:"spool"`
+	Outbox  OutboxConfig `yaml:"outbox"`
 	// ClusterLeader 为 true 时用同一 lease 后端竞选 cluster leader，
 	// 仅 leader 启动 Cluster 插件。
 	ClusterLeader bool `yaml:"cluster_leader"`
@@ -78,6 +81,8 @@ type LeaseConfig struct {
 	TTL       string   `yaml:"ttl"`
 	Renew     string   `yaml:"renew"`
 	Grace     string   `yaml:"grace"`
+	// AllowUnsafeRedis 允许 node 模式使用非 strict 的 Redis lease。
+	AllowUnsafeRedis bool `yaml:"allow_unsafe_redis"`
 }
 
 // SpoolConfig 是 spool 配置。
@@ -112,6 +117,19 @@ func LoadConfig(path string) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
+	if c.Version == 0 {
+		c.Version = 1
+	}
+	if c.HA.Mode == "" {
+		c.HA.Mode = "process"
+	}
+	if c.HA.Profile == "" {
+		if c.HA.Mode == "node" {
+			c.HA.Profile = "strict"
+		} else {
+			c.HA.Profile = "standard"
+		}
+	}
 	if c.Node.ID == "" {
 		host, _ := os.Hostname()
 		c.Node.ID = host
@@ -185,6 +203,48 @@ func (c *Config) applyDefaults() {
 }
 
 func (c *Config) validate() error {
+	if c.Version != 1 {
+		return fmt.Errorf("config: unsupported version %d", c.Version)
+	}
+	switch c.HA.Mode {
+	case "standalone", "process", "node":
+	default:
+		return fmt.Errorf("config: unsupported ha.mode %q", c.HA.Mode)
+	}
+	switch c.HA.Profile {
+	case "standard", "strict":
+	default:
+		return fmt.Errorf("config: unsupported ha.profile %q", c.HA.Profile)
+	}
+	if c.HA.Lease.AllowUnsafeRedis && c.HA.Profile != "standard" {
+		return errors.New("config: lease.allow_unsafe_redis requires ha.profile: standard")
+	}
+	switch c.HA.Mode {
+	case "standalone":
+		if c.HA.Lease.Backend != "memory" || c.HA.Spool.Backend != "wal" || c.HA.Outbox.Backend != "file" {
+			return errors.New("config: ha.mode standalone requires lease memory, spool wal, outbox file")
+		}
+	case "process":
+		if c.HA.Lease.Backend != "memory" && c.HA.Lease.Backend != "file" {
+			return fmt.Errorf("config: ha.mode process requires lease memory or file, got %q", c.HA.Lease.Backend)
+		}
+		if c.HA.Spool.Backend != "wal" || c.HA.Outbox.Backend != "file" {
+			return errors.New("config: ha.mode process requires spool wal and outbox file")
+		}
+	case "node":
+		switch c.HA.Lease.Backend {
+		case "etcd", "k8s":
+		case "redis":
+			if !c.HA.Lease.AllowUnsafeRedis {
+				return errors.New("config: ha.mode node with redis lease requires lease.allow_unsafe_redis: true and ha.profile: standard")
+			}
+		default:
+			return fmt.Errorf("config: ha.mode node requires lease etcd, k8s or redis, got %q", c.HA.Lease.Backend)
+		}
+		if c.HA.Spool.Backend != "redis" {
+			return errors.New("config: ha.mode node requires spool redis")
+		}
+	}
 	if len(c.Accounts) == 0 {
 		return errors.New("config: at least one account is required")
 	}

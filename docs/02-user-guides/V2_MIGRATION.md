@@ -87,6 +87,8 @@ v2 的 at-least-once 语义意味着崩溃窗口内可能重复回复；OneBot �
 
 ```yaml
 ha:
+  mode: node
+  profile: strict
   cluster_leader: true          # 需要 Cluster 插件时
   lease:
     backend: etcd               # 或 k8s；严格 fencing

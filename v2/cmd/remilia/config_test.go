@@ -29,6 +29,9 @@ accounts:
 	if cfg.Node.ID == "" || cfg.HA.Lease.Backend != "memory" || cfg.HA.Spool.Backend != "wal" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
+	if cfg.Version != 1 || cfg.HA.Mode != "process" || cfg.HA.Profile != "standard" || cfg.HA.Outbox.Backend != "file" {
+		t.Fatalf("unexpected ha defaults: %+v", cfg)
+	}
 	a := cfg.Accounts[0]
 	if a.Tenant != "default" || a.Platform != "onebot" || a.OneBot.Path != "/" {
 		t.Fatalf("unexpected account defaults: %+v", a)
@@ -74,5 +77,75 @@ accounts:
 `)
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("expected admin token without listen to fail")
+	}
+}
+
+func TestLoadConfigNodeModeValidation(t *testing.T) {
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	cases := []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{"node-memory", `
+version: 1
+ha:
+  mode: node
+  lease: {backend: memory}
+  spool: {backend: wal}
+  outbox: {backend: file}
+` + base, false},
+		{"node-etcd-redis", `
+version: 1
+ha:
+  mode: node
+  lease: {backend: etcd, endpoints: ["127.0.0.1:2379"]}
+  spool: {backend: redis, addr: "127.0.0.1:6379"}
+  outbox: {backend: redis}
+` + base, true},
+		{"node-redis-unsafe-missing", `
+version: 1
+ha:
+  mode: node
+  lease: {backend: redis, addr: "127.0.0.1:6379"}
+  spool: {backend: redis, addr: "127.0.0.1:6379"}
+  outbox: {backend: redis}
+` + base, false},
+		{"node-redis-unsafe", `
+version: 1
+ha:
+  mode: node
+  profile: standard
+  lease: {backend: redis, addr: "127.0.0.1:6379", allow_unsafe_redis: true}
+  spool: {backend: redis, addr: "127.0.0.1:6379"}
+  outbox: {backend: redis}
+` + base, true},
+		{"standalone-redis", `
+version: 1
+ha:
+  mode: standalone
+  lease: {backend: redis}
+  spool: {backend: wal}
+  outbox: {backend: file}
+` + base, false},
+		{"bad-version", `
+version: 2
+` + base, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, tc.body)
+			_, err := LoadConfig(path)
+			if tc.ok && err != nil {
+				t.Fatalf("expected ok, got %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error")
+			}
+		})
 	}
 }

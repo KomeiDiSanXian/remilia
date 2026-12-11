@@ -54,6 +54,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
+		log.Printf("[warn] ha.mode=node with outbox backend file: effects may be lost on crash takeover; use outbox backend redis")
+	}
+	if cfg.HA.Lease.Backend == "redis" {
+		log.Printf("[warn] redis lease cannot guarantee fencing across failover; only use with ha.profile=standard + allow_unsafe_redis")
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 

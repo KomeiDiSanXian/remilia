@@ -145,7 +145,7 @@ tools/pluginlint/          # 可选 AST 检查
 **交付物**
 
 - `v2/lease/filelease`（`gofrs/flock` + epoch 文件）、`v2/lease/redislease`、`v2/lease/etcdlease`（默认 strict）、`v2/lease/k8slease`（薄 in-cluster REST，httptest fake 测试）；Redis 仅 `standard` profile；
-- `ha.profile` 校验：`standalone` / `process` / `node`；
+- `ha.mode`/`ha.profile` 校验：`standalone` / `process` / `node`，node 默认 strict，Redis lease 需显式 `allow_unsafe_redis`；
 - `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败先在 `SelfFenceGrace` 内重试，超过后 self-fence；
 - `Prepare/Activate/Deactivate`；
 - self-fencing：租约丢失 → 停 intake/发送/连接；
@@ -193,7 +193,7 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/control`：配置加载/校验（`version`，当前在 `cmd/remilia`）、admin API（accounts/leases/health；shards 待 A2）、Prometheus metrics；首片已实现；
+- `v2/control`：配置加载/校验（`version`/`ha.mode`/`ha.profile`，当前在 `cmd/remilia`）、admin API（accounts/leases/health；shards 待 A2）、Prometheus metrics；首片已实现；
 - `v2/cmd/remilia`：all-in-one / node 两种启动；YAML 配置、多账号 AccountManager、周期性 `Reconcile` 接管；
 - 迁移文档：v1 → v2 单账号灰度、回滚（`docs/02-user-guides/V2_MIGRATION.md`，已完成）；
 - chaos 测试套件（`v2/chaos` 首片：未提交重放 + epoch 接管）+ 性能基线（`docs/05-performance/V2_BASELINE.md`）。
