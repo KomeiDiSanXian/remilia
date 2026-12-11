@@ -11,6 +11,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -24,8 +25,23 @@ type Config struct {
 	Sink    transport.Sink
 	Handler Handler
 
-	ChatQueueSize int
-	OnError       func(error)
+	// Dedup 是可选的 worker-side claim；nil 时退化为 at-least-once。
+	Dedup    state.DedupStore
+	ClaimTTL time.Duration
+	// Epoch 是 lease 的 fencing epoch，必须进入 claim key。
+	Epoch uint64
+
+	ChatWorkers       int
+	ChatQueueSize     int
+	DispatchQueueSize int
+	ReplayOnStart     *bool
+
+	OnError func(error)
+}
+
+type dispatchItem struct {
+	delivery transport.Delivery
+	stored   spool.Stored
 }
 
 // Runtime 是单个账号的运行时。
@@ -38,6 +54,8 @@ type Runtime struct {
 	chatCtx      context.Context
 	chatCancel   context.CancelFunc
 	chats        *ChatRunnerSet
+	dispatch     chan dispatchItem
+	dispatchWG   sync.WaitGroup
 	wg           sync.WaitGroup
 	started      bool
 	stopped      bool
@@ -57,8 +75,17 @@ func New(cfg Config) (*Runtime, error) {
 	if cfg.Handler == nil {
 		return nil, errors.New("runtime: handler is required")
 	}
+	if cfg.ClaimTTL <= 0 {
+		cfg.ClaimTTL = 5 * time.Minute
+	}
+	if cfg.ChatWorkers <= 0 {
+		cfg.ChatWorkers = 16
+	}
 	if cfg.ChatQueueSize <= 0 {
 		cfg.ChatQueueSize = 64
+	}
+	if cfg.DispatchQueueSize <= 0 {
+		cfg.DispatchQueueSize = 1024
 	}
 	return &Runtime{cfg: cfg}, nil
 }
@@ -66,7 +93,7 @@ func New(cfg Config) (*Runtime, error) {
 // Account 返回账号标识。
 func (r *Runtime) Account() identity.AccountRef { return r.cfg.Account }
 
-// Start 连接所有 source 并开始消费。
+// Start 先 replay 未提交记录，再连接 source 并开始消费。
 func (r *Runtime) Start(ctx context.Context) error {
 	r.mu.Lock()
 	if r.started {
@@ -80,13 +107,32 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.started = true
 	r.sourceCtx, r.sourceCancel = context.WithCancel(ctx)
 	r.chatCtx, r.chatCancel = context.WithCancel(ctx)
+	r.dispatch = make(chan dispatchItem, r.cfg.DispatchQueueSize)
+	r.chats = NewChatRunnerSetWithWorkers(r.chatCtx, r.wrapHandler(), r.cfg.ChatWorkers, r.cfg.ChatQueueSize, r.cfg.OnError)
 	sourceCtx := r.sourceCtx
-	r.chats = NewChatRunnerSet(r.chatCtx, r.wrapHandler(), r.cfg.ChatQueueSize, r.cfg.OnError)
+	r.dispatchWG.Add(1)
+	go r.dispatchLoop(sourceCtx)
 	r.mu.Unlock()
+
+	if r.replayEnabled() {
+		if err := r.replay(ctx); err != nil {
+			r.stopSources()
+			close(r.dispatch)
+			r.dispatchWG.Wait()
+			_ = r.chats.Close(context.Background())
+			r.chatCancel()
+			r.mu.Lock()
+			r.started = false
+			r.mu.Unlock()
+			return err
+		}
+	}
 
 	for _, src := range r.cfg.Sources {
 		if err := src.Connect(sourceCtx); err != nil {
 			r.stopSources()
+			close(r.dispatch)
+			r.dispatchWG.Wait()
 			_ = r.chats.Close(context.Background())
 			r.chatCancel()
 			r.mu.Lock()
@@ -96,6 +142,25 @@ func (r *Runtime) Start(ctx context.Context) error {
 		}
 		r.wg.Add(1)
 		go r.runSource(sourceCtx, src)
+	}
+	return nil
+}
+
+func (r *Runtime) replayEnabled() bool {
+	return r.cfg.ReplayOnStart == nil || *r.cfg.ReplayOnStart
+}
+
+func (r *Runtime) replay(ctx context.Context) error {
+	ch, err := r.cfg.Spool.Replay(ctx)
+	if err != nil {
+		return fmt.Errorf("runtime: replay: %w", err)
+	}
+	for d := range ch {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case r.dispatch <- dispatchItem{delivery: d, stored: spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}}:
+		}
 	}
 	return nil
 }
@@ -113,7 +178,7 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 	return err
 }
 
-// Stop 停止 source、排空 chat 队列并关闭连接。
+// Stop 停止 source、排空 dispatch/chat 队列并关闭连接。
 func (r *Runtime) Stop(ctx context.Context) error {
 	r.mu.Lock()
 	if r.stopped || !r.started {
@@ -124,12 +189,17 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	sourceCancel := r.sourceCancel
 	chatCancel := r.chatCancel
 	chats := r.chats
+	dispatch := r.dispatch
 	r.mu.Unlock()
 
 	if sourceCancel != nil {
 		sourceCancel()
 	}
 	r.wg.Wait()
+	if dispatch != nil {
+		close(dispatch)
+		r.dispatchWG.Wait()
+	}
 	var closeErr error
 	if chats != nil {
 		closeErr = chats.Close(ctx)
@@ -162,36 +232,61 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			return
 		}
 		for _, d := range deliveries {
-			r.handleDelivery(ctx, src, d)
+			stored, err := r.cfg.Spool.Append(ctx, d)
+			if err != nil {
+				r.report(fmt.Errorf("runtime: spool append: %w", err))
+				_ = src.Nack(ctx, d.Receipt, err)
+				continue
+			}
+			if err := src.Ack(ctx, d.Receipt); err != nil {
+				r.report(fmt.Errorf("runtime: source ack: %w", err))
+			}
+			d.Seq = stored.Seq
+			d.Pos = stored.Pos
+			select {
+			case <-ctx.Done():
+				return
+			case r.dispatch <- dispatchItem{delivery: d, stored: stored}:
+			}
 		}
 	}
 }
 
-func (r *Runtime) handleDelivery(ctx context.Context, src transport.Source, d transport.Delivery) {
-	stored, err := r.cfg.Spool.Append(ctx, d)
-	if err != nil {
-		r.report(fmt.Errorf("runtime: spool append: %w", err))
-		_ = src.Nack(ctx, d.Receipt, err)
-		return
+func (r *Runtime) dispatchLoop(ctx context.Context) {
+	defer r.dispatchWG.Done()
+	for item := range r.dispatch {
+		if ctx.Err() != nil {
+			return
+		}
+		r.dispatchOne(ctx, item)
 	}
-	if err := src.Ack(ctx, d.Receipt); err != nil {
-		r.report(fmt.Errorf("runtime: source ack: %w", err))
-	}
-	d.Seq = stored.Seq
-	d.Pos = stored.Pos
-	e, err := r.cfg.Codec.Decode(d)
+}
+
+func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
+	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
-		_ = r.cfg.Spool.Commit(ctx, stored.Receipt)
+		_ = r.cfg.Spool.Commit(ctx, item.stored.Receipt)
 		return
 	}
 	if e.Seq == 0 {
-		e.Seq = stored.Seq
+		e.Seq = item.stored.Seq
 	}
 	if e.DedupKey == "" {
-		e.DedupKey = string(stored.Receipt)
+		e.DedupKey = string(item.stored.Receipt)
 	}
-	if err := r.chats.Submit(ctx, e); err != nil {
+	if r.cfg.Dedup != nil {
+		ok, err := r.cfg.Dedup.Claim(ctx, state.ClaimKey(string(item.stored.Receipt), r.cfg.Epoch), r.cfg.ClaimTTL)
+		if err != nil {
+			r.report(fmt.Errorf("runtime: dedup claim: %w", err))
+			return
+		}
+		if !ok {
+			_ = r.cfg.Spool.Commit(ctx, item.stored.Receipt)
+			return
+		}
+	}
+	if err := r.chats.SubmitWait(ctx, e); err != nil {
 		r.report(fmt.Errorf("runtime: submit: %w", err))
 	}
 }

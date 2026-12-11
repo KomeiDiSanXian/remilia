@@ -4,6 +4,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -29,43 +31,77 @@ type HandlerFunc func(ctx context.Context, e event.Event) error
 // Process 实现 Handler。
 func (f HandlerFunc) Process(ctx context.Context, e event.Event) error { return f(ctx, e) }
 
+// PanicError 是 handler panic 的包装。
+type PanicError struct {
+	Value any
+	Stack []byte
+}
+
+func (e *PanicError) Error() string {
+	return fmt.Sprintf("runtime: handler panic: %v\n%s", e.Value, e.Stack)
+}
+
 // ChatRunnerSet 保证同一 chat 的事件串行、不同 chat 并行。
+//
+// 它使用固定 worker 池 + ready FIFO：空闲 chat 不占 goroutine，
+// 活跃 chat 数受 workers 限制。
 type ChatRunnerSet struct {
 	ctx       context.Context
 	handler   Handler
 	queueSize int
 	onError   func(error)
 
-	mu     sync.Mutex
-	queues map[string]*chatQueue
-	closed bool
-	wg     sync.WaitGroup
+	mu       sync.Mutex
+	cond     *sync.Cond
+	queues   map[string]*chatQueue
+	ready    []*chatQueue
+	closed   bool
+	space    chan struct{}
+	closedCh chan struct{}
+	wg       sync.WaitGroup
 }
 
 type chatQueue struct {
 	chatID  string
 	events  []event.Event
 	running bool
+	queued  bool
 }
 
-// NewChatRunnerSet 创建 per-chat 串行执行器。
+// NewChatRunnerSet 创建默认 16 worker 的 per-chat 串行执行器。
 func NewChatRunnerSet(ctx context.Context, handler Handler, queueSize int, onError func(error)) *ChatRunnerSet {
+	return NewChatRunnerSetWithWorkers(ctx, handler, 16, queueSize, onError)
+}
+
+// NewChatRunnerSetWithWorkers 创建指定 worker 数的执行器。
+func NewChatRunnerSetWithWorkers(ctx context.Context, handler Handler, workers, queueSize int, onError func(error)) *ChatRunnerSet {
+	if workers <= 0 {
+		workers = 16
+	}
 	if queueSize <= 0 {
 		queueSize = 64
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &ChatRunnerSet{
+	s := &ChatRunnerSet{
 		ctx:       ctx,
 		handler:   handler,
 		queueSize: queueSize,
 		onError:   onError,
 		queues:    make(map[string]*chatQueue),
+		space:     make(chan struct{}, 1),
+		closedCh:  make(chan struct{}),
 	}
+	s.cond = sync.NewCond(&s.mu)
+	for i := 0; i < workers; i++ {
+		s.wg.Add(1)
+		go s.worker()
+	}
+	return s
 }
 
-// Submit 入队一条事件；同一 chat 串行，跨 chat 并行。
+// Submit 尝试入队一条事件；队列满时返回 ErrQueueFull。
 func (s *ChatRunnerSet) Submit(ctx context.Context, e event.Event) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -74,8 +110,8 @@ func (s *ChatRunnerSet) Submit(ctx context.Context, e event.Event) error {
 		return ErrEmptyChat
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return ErrClosed
 	}
 	q := s.queues[e.Chat.ID]
@@ -84,24 +120,55 @@ func (s *ChatRunnerSet) Submit(ctx context.Context, e event.Event) error {
 		s.queues[e.Chat.ID] = q
 	}
 	if len(q.events) >= s.queueSize {
-		s.mu.Unlock()
 		return ErrQueueFull
 	}
 	q.events = append(q.events, e)
-	start := !q.running
-	q.running = true
-	if start {
-		s.wg.Add(1)
-	}
-	s.mu.Unlock()
-	if start {
-		go s.run(q)
+	if !q.running {
+		q.running = true
+		q.queued = true
+		s.ready = append(s.ready, q)
+		s.cond.Signal()
 	}
 	return nil
 }
 
-func (s *ChatRunnerSet) run(q *chatQueue) {
+// SubmitWait 在队列满时等待空位；关闭或 ctx 取消时返回错误。
+func (s *ChatRunnerSet) SubmitWait(ctx context.Context, e event.Event) error {
+	for {
+		err := s.Submit(ctx, e)
+		if err != ErrQueueFull {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.closedCh:
+			return ErrClosed
+		case <-s.space:
+		}
+	}
+}
+
+func (s *ChatRunnerSet) worker() {
 	defer s.wg.Done()
+	for {
+		s.mu.Lock()
+		for len(s.ready) == 0 && !s.closed {
+			s.cond.Wait()
+		}
+		if len(s.ready) == 0 && s.closed {
+			s.mu.Unlock()
+			return
+		}
+		q := s.ready[0]
+		s.ready = s.ready[1:]
+		q.queued = false
+		s.mu.Unlock()
+		s.drain(q)
+	}
+}
+
+func (s *ChatRunnerSet) drain(q *chatQueue) {
 	for {
 		s.mu.Lock()
 		if len(q.events) == 0 {
@@ -110,23 +177,48 @@ func (s *ChatRunnerSet) run(q *chatQueue) {
 				delete(s.queues, q.chatID)
 			}
 			s.mu.Unlock()
+			s.notifySpace()
 			return
 		}
 		e := q.events[0]
 		q.events[0] = event.Event{}
 		q.events = q.events[1:]
 		s.mu.Unlock()
-
-		if err := s.handler.Process(s.ctx, e); err != nil && s.onError != nil {
-			s.onError(err)
-		}
+		s.notifySpace()
+		s.invoke(e)
 	}
 }
 
-// Close 拒绝新事件并等待已入队事件处理完。
+func (s *ChatRunnerSet) invoke(e event.Event) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.onError != nil {
+				s.onError(&PanicError{Value: r, Stack: debug.Stack()})
+			}
+		}
+	}()
+	if err := s.handler.Process(s.ctx, e); err != nil && s.onError != nil {
+		s.onError(err)
+	}
+}
+
+func (s *ChatRunnerSet) notifySpace() {
+	select {
+	case s.space <- struct{}{}:
+	default:
+	}
+}
+
+// Close 拒绝新事件并等待 ready 队列排空。
 func (s *ChatRunnerSet) Close(ctx context.Context) error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.closed = true
+	close(s.closedCh)
+	s.cond.Broadcast()
 	s.mu.Unlock()
 
 	done := make(chan struct{})

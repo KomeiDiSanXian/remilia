@@ -70,10 +70,13 @@ type AccountRuntime struct {
 
 **A1 不省略同 chat 串行**：v1 的 ExecPool 会让同一 chat 的两条消息并发执行（D05）。v2 在 worker 层引入 `ChatRunner`：
 
-- 每个 chat 一个串行队列/actor；一条事件处理完再取下一条；
-- 跨 chat 并行，受全局 worker 池约束；
+- 每个 chat 一个 actor 数据结构 + 有界 ready FIFO；同一 chat 由单个 worker 串行 drain；
+- 跨 chat 并行，活跃 chat 数受固定 worker 池限制；空闲 chat 不占 goroutine；
+- 队列满 = 背压：不丢、不 `Commit`，由 dispatch 层等待/重试；
 - 慢 handler 阻塞该 chat，这是正确性换吞吐；
 - 只对显式声明 `Stateless` 的 matcher 允许并行（后续能力，MVP 不做）。
+
+Engine 本身不再拥有 ExecPool / 后台 goroutine：`Process(ctx, event.Event)` 在调用方 goroutine 内同步执行完所有命中的 handler；并发只存在于 ChatRunner 的跨 chat 层。
 
 **为 A2 预留**：`Effect` 从第一天带 `ShardKey`（chat）与 `Seq`；`Emitter` 有本地/路由两种实现；但 MVP 只实现本地。A2 的触发阈值与分片算法见 Open Questions。
 
@@ -199,7 +202,7 @@ type Event struct {
 - **幂等边界**：入口去重只保证“事件被接受一次”，不保证 handler 副作用只执行一次。写状态/调用外部副作用仍需 `ctx.Once`/CAS 或 Effect 幂等；长任务要续租 claim，或接受 at-least-once 并靠效果去重兜底。
 - **EventID**：claim 成功后生成，不能由多个 gateway 各自生成（D02）；重试时可以变化，不能作为幂等键。
 - **Seq**：在 `Spool.Append` 时由 spool 后端分配并随记录持久化，重放不重新分配；本地 WAL 由单写者分配，远程 spool 用 stream ID/sequence。A2 时沿用 stream partition。这样崩溃重放仍保持原顺序。
-- **Caps/Refs**：显式能力位与平台扩展，替代 v1 的接口断言与 `RawPayload() any`（D01）。
+- **Caps/Refs**：显式能力位与平台扩展，替代 v1 的接口断言与 `RawPayload() any`（D01）。`Caps.MentionAware` 表示 @ 信息是否权威；false 时保留 v1 `OnMentionedBot` 的“平台无法感知则放行”语义。
 - **Raw payload**：只进审计/调试存储，不进处理契约；需要平台特有能力的插件走显式 `PlatformAPI` 能力。
 - **序列化**：JSON，经 `infra/jsonx`（v2 语义）；`schema` 只增不改，未知字段忽略；golden tests 保障兼容。
 
@@ -249,9 +252,11 @@ type Effect struct {
 - 一个账号可能有多个平台级 shard（Discord/QQ）。`AccountRuntime` 可以持有多个 `Source`；`Spool` 仍是该账号唯一的 `Seq` 分配点。`Shard()` 只描述单个连接，不是 A2 的 chat 分片。
 - `Source.Ack` 只推进平台游标（在 `Spool.Append` 成功后）；`Spool.Commit` 表示处理完成，两者不是同一层语义。批量平台可以在内部把多个 receipt 映射到一个 cursor 再一次推进，但语义仍是“已 durable，不会丢”，不是“已处理”。
 - `Effect.DedupKey` 是幂等键；`Effect.ID` 只用于追踪。gateway 以 `DedupKey` 去重，重放时即使 `Event.ID` 变化也不会重复发送。
-- `handlerID` 必须是稳定标识（插件名 + matcher 声明 ID），不能用指针/运行时序号；否则重载后会重复发送。
+- `Effect.Seq` 就是原事件的 spool `Seq`；排序键是 `(ShardKey, Seq, Ordinal)`，不要另用 per-effect 计数器。
+- `handlerID` 必须是稳定标识（插件名 + matcher 声明 ID），不能用指针/运行时序号；否则重载后会重复发送。`Ordinal` 必须由 handler 的确定性 emit 顺序产生（遍历 map 要先排序）。
 - 同 chat FIFO；同事件内按 `Ordinal`，跨事件按 `Seq`；有界重试（默认 3 次/30s）后进 DLQ 并继续，避免 head-of-line 阻塞。
 - 多效果只保证同 `GroupID` 有序；不做跨效果原子性；部分失败可观测、可重试。
+- handler 在 emit 后返回 error/panic：已 emit 的效果仍然发送（副作用已发生），错误只影响日志/DLQ。
 - 账号级限流在 `Sink` 侧统一扣减；worker 不各自限流（D28）。
 
 ### 2.6 插件作用域：模型 C
