@@ -22,6 +22,7 @@
 | D-09 | 原生插件禁止可变包级状态；以文档 + Review + 可选 AST 检查约束 | 已接受 |
 | D-10 | 被动回复过期策略由部署配置决定；核心只返回 typed error；默认 `fail` | 已接受 |
 | D-11 | wire 用 JSON + schema 版本（经 `infra/jsonx`）；插件 API 用 Go module major version；WASM ABI 独立协商 | 已接受 |
+| D-12 | Engine 是纯同步组件：`Process` 在调用方 goroutine 内执行；并发归 ChatRunner，出站归 outbox/gateway；不移植 ExecPool/OutboundDispatcher/ExecProfile | 已接受 |
 
 > 运维与边界决策 Q1–Q7 见 §6，已全部接受。
 

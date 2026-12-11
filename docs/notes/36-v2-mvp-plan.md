@@ -117,8 +117,8 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/runtime`：`AccountManager`、`AccountRuntime`、`ChatRunnerSet`；
-- `v2/engine`：从 v1 移植 COW 引擎、matcher、middleware；
+- `v2/runtime`：`AccountManager`、`AccountRuntime`、有界 worker 池 + per-chat `ChatRunnerSet`、ingest/dispatch 拆分、`DedupStore.Claim`；
+- `v2/engine`：同步 `Process`、COW matcher/middleware/命令匹配；不移植 ExecPool/OutboundDispatcher；
 - `v2/effect`：`Effect`、`Emitter`、outbox、同 chat FIFO、有界重试、DLQ；
 - `v2/transport/onebot`：反向 WS source + sender；
 - 一个命令插件（如 `ping`）+ 一个 `permission` 插件。
@@ -126,6 +126,10 @@ tools/pluginlint/          # 可选 AST 检查
 **验收**
 
 - AT-11（同 chat 串行）；
+- ChatRunner 队列满不丢消息、不 Commit；`SubmitWait` 背压可恢复；
+- handler panic 只产生 `HandlerError`/OnError，不杀 chat actor；
+- 同一事件重放两次产生相同的 Effect DedupKey 集合；
+- 两个账号的 Engine/Matcher/Effect 身份完全隔离；
 - 重复 Effect 只发送一次；
 - outbox 在进程重启后继续重试；
 - OneBot 反向 WS 断线重连后继续消费；

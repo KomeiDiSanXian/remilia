@@ -1,0 +1,98 @@
+// Package engine 提供 v2 的同步 COW 路由/执行引擎。
+//
+// Engine.Process 在调用方 goroutine 内同步执行所有命中 handler；
+// 并发、生命周期和出站由 runtime/effect 层负责。
+package engine
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"sync"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+)
+
+// Context 是 handler 的执行上下文。
+type Context struct {
+	std     context.Context
+	ev      event.Event
+	emitter effect.Emitter
+
+	handlerID string
+	ordinal   int
+
+	mu  sync.Mutex
+	ext map[string]any
+}
+
+// NewContext 创建 handler 上下文。
+func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &Context{std: ctx, ev: ev, emitter: emitter}
+}
+
+// Context 返回标准 context。
+func (c *Context) Context() context.Context { return c.std }
+
+// Event 返回当前事件。
+func (c *Context) Event() event.Event { return c.ev }
+
+// HandlerID 返回引擎注入的稳定 handler 标识。
+func (c *Context) HandlerID() string { return c.handlerID }
+
+// Get 读取扩展值。
+func (c *Context) Get(key string) (any, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.ext[key]
+	return v, ok
+}
+
+// Set 写入扩展值。
+func (c *Context) Set(key string, value any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ext == nil {
+		c.ext = make(map[string]any)
+	}
+	c.ext[key] = value
+}
+
+// Reply 发送一条文本/段消息。
+func (c *Context) Reply(segments ...event.Segment) error {
+	return c.Emit(effect.ActionSend, effect.Message{Segments: segments})
+}
+
+// Emit 产出效果；effect 的 DedupKey 由事件 + handlerID + ordinal 稳定生成。
+func (c *Context) Emit(action effect.Action, msg effect.Message) error {
+	if c.emitter == nil {
+		return errors.New("engine: emitter is nil")
+	}
+	ordinal := c.ordinal
+	c.ordinal++
+	eff := effect.Effect{
+		ID:       c.ev.ID + "/" + c.handlerID + "/" + strconv.Itoa(ordinal),
+		DedupKey: effect.MakeDedupKey(c.ev.DedupKey, c.handlerID, ordinal),
+		Seq:      c.ev.Seq,
+		ShardKey: effect.MakeShardKey(c.ev.AccountRef(), c.ev.Chat.ID),
+		ReplyTo:  c.ev.DedupKey,
+		Action:   action,
+		Chat:     c.ev.Chat,
+		Message:  msg,
+	}
+	return c.emitter.Emit(c.std, eff)
+}
+
+func (c *Context) forHandler(id string) *Context {
+	return &Context{
+		std:       c.std,
+		ev:        c.ev,
+		emitter:   c.emitter,
+		handlerID: id,
+		ext:       c.ext,
+	}
+}
