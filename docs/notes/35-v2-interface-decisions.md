@@ -312,6 +312,10 @@ type Manifest struct {
 
 Node 插件如果需要账号行为，只能接收 `AccountRef` 参数，不能持有 Account 实例。
 
+MVP 的跨 scope 依赖在 Account/Node Host 启动时静态解析并注入 `Context.Services`；
+Cluster leader 变更不会热替换已注入的实例。依赖 Cluster 服务的插件应只在
+leader 上启动，或自行订阅 owner/epoch 变化。
+
 **依赖解析**：`SetupContext.Resolve[T](name)` 在 `Prepare` 期解析并校验作用域；缺失、类型不符、方向非法都返回 error，不 panic；解析结果带 generation，依赖重载后重新解析或重新 `Prepare`。
 
 **注册表是工厂**：

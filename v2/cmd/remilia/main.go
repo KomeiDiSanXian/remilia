@@ -70,12 +70,66 @@ func run() error {
 		accounts = append(accounts, ref)
 	}
 
+	registry := plugin.NewRegistry()
+	for _, pluginFactory := range []plugin.Factory{ping.New, permission.New} {
+		if err := registry.Register(pluginFactory); err != nil {
+			return fmt.Errorf("plugin register: %w", err)
+		}
+	}
+	nodeHost, err := plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeNode, Registry: registry})
+	if err != nil {
+		return fmt.Errorf("node plugin host: %w", err)
+	}
+	if err := nodeHost.Start(ctx); err != nil {
+		return fmt.Errorf("node plugin start: %w", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = nodeHost.Stop(stopCtx)
+	}()
+
+	clusterResolver := &plugin.DynamicResolver{}
+	if cfg.HA.ClusterLeader {
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		defer leaderCancel()
+		leaderDone := make(chan struct{})
+		leader, err := plugin.NewLeader(plugin.LeaderConfig{
+			Leases:        leases,
+			Owner:         cfg.Node.ID,
+			TTL:           duration(cfg.HA.Lease.TTL),
+			RenewInterval: duration(cfg.HA.Lease.Renew),
+			NewHost: func() (*plugin.Host, error) {
+				return plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeCluster, Registry: registry, Resolver: nodeHost})
+			},
+			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
+			OnInactive: func(*plugin.Host) {
+				clusterResolver.Set(nil)
+			},
+			OnError: func(err error) { log.Printf("[leader] %v", err) },
+		})
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer close(leaderDone)
+			if err := leader.Run(leaderCtx); err != nil {
+				log.Printf("[leader] run: %v", err)
+			}
+		}()
+		defer func() {
+			leaderCancel()
+			<-leaderDone
+		}()
+	}
+	resolver := plugin.Resolvers{nodeHost, clusterResolver}
+
 	factory := func(account identity.AccountRef) (*runtime.Runtime, error) {
 		ac, ok := byKey[account.Key()]
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac)
+		return buildRuntime(ctx, cfg, ac, registry, resolver)
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
@@ -187,7 +241,7 @@ func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error,
 	}
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver) (*runtime.Runtime, error) {
 	account := ac.accountRef()
 	adapter, err := onebot.New(onebot.Config{
 		Account:     account,
@@ -211,18 +265,11 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.
 	}
 
 	eng := engine.New()
-	registry := plugin.NewRegistry()
-	for _, factory := range []plugin.Factory{ping.New, permission.New} {
-		if err := registry.Register(factory); err != nil {
-			_ = closeDedup()
-			_ = closeSpool()
-			return nil, err
-		}
-	}
 	host, err := plugin.NewHost(plugin.HostConfig{
 		Scope:    plugin.ScopeAccount,
 		Account:  &account,
 		Registry: registry,
+		Resolver: resolver,
 		Engine:   eng,
 		State:    state.NewMemory(),
 	})

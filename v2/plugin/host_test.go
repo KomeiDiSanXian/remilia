@@ -144,3 +144,218 @@ func TestSetupFailureRollsBack(t *testing.T) {
 		t.Fatalf("rollback order count = %d, want 2", order)
 	}
 }
+
+func TestCrossScopeDependencyResolvedByParent(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	mustRegister := func(f Factory) {
+		t.Helper()
+		if err := reg.Register(f); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	mustRegister(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("cluster-config", ScopeCluster),
+			Setup: func(*Context) (any, error) {
+				return "cluster-config-instance", nil
+			},
+		}
+	})
+	mustRegister(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("node-infra", ScopeNode, "cluster-config"),
+			Setup: func(c *Context) (any, error) {
+				if c.Services["cluster-config"] != "cluster-config-instance" {
+					return nil, errors.New("cluster dependency missing")
+				}
+				return "node-infra-instance", nil
+			},
+		}
+	})
+	mustRegister(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("account-feature", ScopeAccount, "node-infra"),
+			Setup: func(c *Context) (any, error) {
+				if c.Services["node-infra"] != "node-infra-instance" {
+					return nil, errors.New("node dependency missing")
+				}
+				return "account-feature-instance", nil
+			},
+		}
+	})
+
+	cluster, err := NewHost(HostConfig{Scope: ScopeCluster, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost cluster: %v", err)
+	}
+	if err := cluster.Start(ctx); err != nil {
+		t.Fatalf("cluster Start: %v", err)
+	}
+	defer cluster.Stop(ctx)
+
+	node, err := NewHost(HostConfig{Scope: ScopeNode, Registry: reg, Resolver: cluster})
+	if err != nil {
+		t.Fatalf("NewHost node: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node Start: %v", err)
+	}
+	defer node.Stop(ctx)
+
+	account := identityForTest()
+	acc, err := NewHost(HostConfig{
+		Scope:    ScopeAccount,
+		Account:  &account,
+		Registry: reg,
+		Resolver: Resolvers{node, cluster},
+	})
+	if err != nil {
+		t.Fatalf("NewHost account: %v", err)
+	}
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("account Start: %v", err)
+	}
+	defer acc.Stop(ctx)
+
+	if inst, ok := acc.Get("account-feature"); !ok || inst != "account-feature-instance" {
+		t.Fatalf("account-feature = %v, %v", inst, ok)
+	}
+	if _, ok := acc.Get("node-infra"); ok {
+		t.Fatal("account host must not start node-scoped plugins")
+	}
+	if _, ok := node.Get("account-feature"); ok {
+		t.Fatal("node host must not start account-scoped plugins")
+	}
+}
+
+func TestMissingWiderScopeDependencyFailsStart(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{Manifest: testManifest("node-infra", ScopeNode)}
+	}); err != nil {
+		t.Fatalf("Register node: %v", err)
+	}
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{Manifest: testManifest("account-feature", ScopeAccount, "node-infra")}
+	}); err != nil {
+		t.Fatalf("Register account: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err == nil {
+		t.Fatal("expected missing node dependency to fail")
+	}
+}
+
+func TestPrepareActivateDeactivateLifecycle(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	var order []string
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("p", ScopeAccount),
+			Setup: func(*Context) (any, error) {
+				order = append(order, "setup")
+				return "p", nil
+			},
+			Activate: func(*Context) error {
+				order = append(order, "activate")
+				return nil
+			},
+			Deactivate: func(*Context) error {
+				order = append(order, "deactivate")
+				return nil
+			},
+			Teardown: func(*Context) error {
+				order = append(order, "teardown")
+				return nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	acc := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &acc, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Prepare(ctx); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if len(order) != 1 || order[0] != "setup" {
+		t.Fatalf("after Prepare order = %v", order)
+	}
+	if err := h.Activate(ctx); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	if len(order) != 2 || order[1] != "activate" {
+		t.Fatalf("after Activate order = %v", order)
+	}
+	if err := h.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	want := []string{"setup", "activate", "deactivate", "teardown"}
+	if len(order) != len(want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("order = %v, want %v", order, want)
+		}
+	}
+}
+
+func TestActivateFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	deactivated := 0
+	teardowns := 0
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("ok", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "ok", nil },
+			Activate: func(*Context) error { return nil },
+			Deactivate: func(*Context) error {
+				deactivated++
+				return nil
+			},
+			Teardown: func(*Context) error {
+				teardowns++
+				return nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register ok: %v", err)
+	}
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("bad", ScopeAccount, "ok"),
+			Setup:    func(*Context) (any, error) { return "bad", nil },
+			Activate: func(*Context) error { return errors.New("boom") },
+			Teardown: func(*Context) error {
+				teardowns++
+				return nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register bad: %v", err)
+	}
+	acc := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &acc, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err == nil {
+		t.Fatal("expected activate failure")
+	}
+	if deactivated != 1 || teardowns != 2 {
+		t.Fatalf("deactivated=%d teardowns=%d, want 1/2", deactivated, teardowns)
+	}
+	if err := h.Stop(ctx); err != nil {
+		t.Fatalf("Stop after rollback: %v", err)
+	}
+}
