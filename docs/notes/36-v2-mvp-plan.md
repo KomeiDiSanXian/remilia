@@ -146,6 +146,7 @@ tools/pluginlint/          # 可选 AST 检查
 
 - `v2/lease/local`、`redis`、`etcd`、`k8s`；
 - `ha.profile` 校验：`standalone` / `process` / `node`；
+- `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败立即 self-fence（停 runtime、释放租约）；
 - `Prepare/Activate/Deactivate`；
 - self-fencing：租约丢失 → 停 intake/发送/连接；
 - per-account readiness + owner/epoch 指标；

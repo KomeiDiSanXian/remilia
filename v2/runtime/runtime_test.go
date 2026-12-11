@@ -266,6 +266,67 @@ func TestAccountManagerLifecycle(t *testing.T) {
 	}
 }
 
+type failRenewLease struct{}
+
+func (failRenewLease) Acquire(_ context.Context, key string, ttl time.Duration) (lease.Lease, error) {
+	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Now().Add(ttl)}, nil
+}
+func (failRenewLease) Renew(context.Context, lease.Lease) error   { return lease.ErrStale }
+func (failRenewLease) Release(context.Context, lease.Lease) error { return nil }
+func (failRenewLease) Watch(context.Context) (<-chan lease.Assignment, error) {
+	ch := make(chan lease.Assignment)
+	close(ch)
+	return ch, nil
+}
+
+func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	factory := func(account identity.AccountRef) (*Runtime, error) {
+		return New(Config{
+			Account: account,
+			Sources: []transport.Source{mock.NewSource(account)},
+			Codec:   testCodec{},
+			Spool:   spool.NewMemory(),
+			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		})
+	}
+	errCh := make(chan error, 1)
+	m, err := NewAccountManager(ManagerConfig{
+		Leases:        failRenewLease{},
+		LeaseTTL:      30 * time.Millisecond,
+		RenewInterval: 5 * time.Millisecond,
+		NewRuntime:    factory,
+		OnError: func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	if err := m.Start(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case <-errCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for self-fence")
+	}
+	deadline := time.Now().Add(time.Second)
+	for len(m.Accounts()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("account still owned: %v", m.Accounts())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := m.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
 func TestRuntimeStopIdempotent(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	src := mock.NewSource(account)
