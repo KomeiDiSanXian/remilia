@@ -83,13 +83,14 @@ type AccountRuntime struct {
 type Delivery struct {
     Receipt string   // 幂等键：hash(tenant, platform, account, chat, nativeID)
     Seq     uint64   // Spool.Append 分配；Replay 不重新分配
+    Pos     Pos      // spool 内部位置，不透明；WAL seq / Redis Stream ID
     Raw     RawEvent
-    Cursor  *Cursor  // 有序流才有
+    Cursor  *Cursor  // 平台游标（Telegram offset 等），有序流才有
 }
 
 type Spool interface {
     Append(ctx context.Context, d Delivery) (Receipt, error) // 返回前必须 durable
-    Read(ctx context.Context, from Cursor) ([]Delivery, error)
+    Read(ctx context.Context, from Pos) ([]Delivery, error)
     Commit(ctx context.Context, receipt string) error
     Replay(ctx context.Context) (<-chan Delivery, error)
     Stats() SpoolStats
@@ -98,11 +99,12 @@ type Spool interface {
 
 语义：
 
-- **webhook**：解析/验签 → 构造 `Delivery` → `Spool.Append` → 返回 200。`Append` 返回前必须根据配置完成本地 fsync 或远程持久化；失败返回 503，让平台重投。`Seq` 由 spool 后端分配并持久化：本地 WAL 是单写者，远程 spool 用 stream ID / sequence。
-- **polling/WS**：读取 → `Spool.Append` → `Source.Ack`（推进平台游标）→ 处理 → `Spool.Commit`；`Cursor` 是平台 offset，可批量提交。
+- **webhook**：解析/验签 → 构造 `Delivery` → `Spool.Append` → 返回 200。`Append` 返回前必须根据配置完成本地 fsync 或远程持久化；失败返回 503，让平台重投。`Seq`/`Pos` 由 spool 后端分配并持久化：本地 WAL 是单写者，远程 spool 用 stream ID / sequence。
+- **polling/WS**：读取 → `Spool.Append` → `Source.Ack`（推进平台游标）→ 处理 → `Spool.Commit`。`Cursor` 是平台 offset；`Pos` 是 spool 位置，两者不能混用。
 - **重复投递**：`Append` 必须以 `Receipt` 为唯一键**原子去重**（唯一索引 / SETNX / Lua）；已存在直接返回成功（webhook 返回 200），不重复写、不重新分配 `Seq`。
-- **两层去重**：入口去重由 `Spool.Append` 负责；处理去重由 worker 在 `Append` 之后调用 `DedupStore.Claim(Receipt, ttl)` 负责。顺序不能反：先 claim 再 append，一旦 append 失败，重试会被误判为“已收”而丢消息。
-- **处理完成**：效果进入 outbox 后 `Spool.Commit`，表示“已接受处理”，不表示“已发送”；发送失败由 outbox 重试。进程崩溃后从 commit offset 之后 `Replay`。
+- **两层去重**：入口去重由 `Spool.Append` 负责；处理去重由 worker 在 `Append` 之后调用 `DedupStore.Claim` 负责。顺序不能反：先 claim 再 append，一旦 append 失败，重试会被误判为“已收”而丢消息。
+- **claim 键**：`DedupStore.Claim` 的 key 必须嵌入 lease epoch，例如 `receipt + "/" + epoch`；否则崩溃重放会被死亡实例仍存活的 claim 抑制。`claim_ttl`、去重保留窗口、spool 审计窗口是三个独立参数；`Claim=false` 仍必须 `Commit` 该 spool 记录。
+- **处理完成**：效果进入 outbox 后 `Spool.Commit`，表示“已接受处理”，不表示“已发送”。本地 WAL 用连续水位；远程 Redis 用“连续 commit 水位 + done ZSET”支持乱序提交，replay = `XRANGE(commit, +]` 减去 done。发送失败由 outbox 重试。
 - **背压**：spool 有每账号配额；磁盘满/远程不可用返回 503；禁止静默 drop。
 - **顺序**：spool 是到达顺序，不等于 chat 顺序；chat 顺序由 `ChatRunner` 保证。
 
@@ -503,25 +505,38 @@ type ClusterRuntime struct { Plugins *PluginHost; Lease Lease }
 实现要点：
 
 ```lua
--- KEYS[1] = dedup:{account}:{receipt}
--- KEYS[2] = seq:{account}
--- KEYS[3] = stream:{account}
+-- 所有 key 使用同一个 hash tag {a:<account>}，且必须全部放进 KEYS。
+-- KEYS[1] = dedup:{a:<account>}:{receipt}
+-- KEYS[2] = seq:{a:<account>}
+-- KEYS[3] = stream:{a:<account>}
 -- 返回 {duplicate, seq, stream_id}
 local existing = redis.call('GET', KEYS[1])
 if existing then
-  return {1, tonumber(existing), ''}
+  local id, seq = string.match(existing, '^(.*)|(%d+)$')
+  return {1, tonumber(seq), id}
 end
 local seq = redis.call('INCR', KEYS[2])
-local id = redis.call('XADD', KEYS[3], '*', 'seq', seq, 'payload', ARGV[2])
-redis.call('SET', KEYS[1], seq, 'PX', ARGV[1])
+local ok, id = pcall(redis.call, 'XADD', KEYS[3], '*', 'seq', seq, 'payload', ARGV[2])
+if not ok then
+  redis.call('DECR', KEYS[2]) -- 只留下 seq 空洞，不留下 dedup 记录
+  return redis.error_reply(id)
+end
+local setok = pcall(redis.call, 'SET', KEYS[1], id .. '|' .. seq, 'PX', ARGV[1])
+if not setok then
+  redis.call('XDEL', KEYS[3], id)
+  redis.call('DECR', KEYS[2])
+  return redis.error_reply('dedup set failed')
+end
 return {0, seq, id}
 ```
 
-- 生产实现要处理 `XADD` 失败后的 dedup 回滚（`pcall` + `DEL`），否则重试会被误判为重复；
-- 持久化：`appendfsync everysec` 起步；`strict` 用 `always` + `min-replicas-to-write 1`；
-- 读取：从 `commit:{account}` 记录的 Stream ID 之后 `XRANGE`/`XREAD`；`Commit` 推进该 ID；
-- 保留：`XTRIM MINID` 按 commit 保留一段审计窗口；
-- NATS JetStream 作为高吞吐可选驱动；PG 作为“已有 PG”部署的可选驱动；
+- 写入顺序是 `INCR → XADD → SET`；只有 `SET` 失败才需要 `XDEL + DECR` 补偿。不要在 `XADD` 失败时删 dedup——此时 dedup 还没写。
+- 读取用自定义 `XRANGE`/`XREAD` 游标，不用 `XREADGROUP`/`XAUTOCLAIM`：一个账号只有一个 owner，PEL 会和 `Commit` 形成第二套真相。
+- `commit:{account}` 只存**连续水位**；乱序提交的 Stream ID 进 `done:{account}` ZSET。replay = `XRANGE (commit, +]` 减去 done；`Commit` 幂等。
+- 保留：`XTRIM MINID ~ (commit - audit_window)`，以 commit 为界，不用 `MAXLEN`。
+- Redis Cluster：所有 key 同一个 `{a:<account>}` hash tag；不得用 ARGV 拼 key。
+- 持久化：Redis ≥ 6.2，`maxmemory-policy noeviction`；`appendfsync everysec` 起步，`strict` 用 `always` + `min-replicas-to-write 1`；`WAIT`/副本确认必须与 `EVAL` 在同一连接。
+- NATS JetStream 作为高吞吐可选驱动；PG 作为“已有 PG”部署的可选驱动。
 - 不把 Redis 当唯一真相的强一致存储，跨节点正确性靠 lease/fencing（见 Q2）。
 
 ### 6.2 Q2：默认 Redis lease，`strict` 用 etcd/K8s
