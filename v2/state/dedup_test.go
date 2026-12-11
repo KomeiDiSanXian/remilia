@@ -43,6 +43,15 @@ func TestDedupExpiry(t *testing.T) {
 	}
 }
 
+func TestClaimKeyIncludesEpoch(t *testing.T) {
+	if got, want := ClaimKey("event-1", 7), "event-1/7"; got != want {
+		t.Fatalf("ClaimKey = %q, want %q", got, want)
+	}
+	if ClaimKey("event-1", 7) == ClaimKey("event-1", 8) {
+		t.Fatal("claim key must change with epoch")
+	}
+}
+
 func TestDedupValidation(t *testing.T) {
 	d := NewMemoryDedup()
 	if _, err := d.Claim(context.Background(), "", time.Minute); !errors.Is(err, ErrEmptyDedupKey) {
