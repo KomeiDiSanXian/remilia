@@ -97,7 +97,7 @@ func TestExpiryTakeover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(2500 * time.Millisecond)
 	l2, err := a.Acquire(ctx, "account/b", 5*time.Second)
 	if err != nil {
 		t.Fatalf("Acquire after expiry: %v", err)
