@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -20,6 +21,13 @@ var (
 type DedupStore interface {
 	Claim(ctx context.Context, key string, ttl time.Duration) (bool, error)
 	Release(ctx context.Context, key string) error
+}
+
+// ClaimKey 构造带 lease epoch 的 claim 键。
+//
+// 重放必须使用当前 epoch；不能用死亡实例仍存活的 claim 抑制新 owner。
+func ClaimKey(receipt string, epoch uint64) string {
+	return receipt + "/" + strconv.FormatUint(epoch, 10)
 }
 
 // MemoryDedup 是线程安全的进程内 DedupStore，仅用于单机/M0。
