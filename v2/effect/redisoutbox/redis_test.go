@@ -1,0 +1,351 @@
+package redisoutbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+)
+
+func testClient(t *testing.T) *redis.Client {
+	t.Helper()
+	raw := os.Getenv("REDIS_URL")
+	if raw == "" {
+		t.Skip("REDIS_URL not set; skipping Redis outbox integration test")
+	}
+	opt, err := redis.ParseURL(raw)
+	if err != nil {
+		t.Fatalf("ParseURL: %v", err)
+	}
+	client := redis.NewClient(opt)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	return client
+}
+
+func testOutbox(t *testing.T, cfg Config) (*Outbox, *redis.Client) {
+	t.Helper()
+	client := testClient(t)
+	cfg.Account = identity.AccountRef{Tenant: "t", Platform: "p", Account: fmt.Sprintf("%d", time.Now().UnixNano())}
+	cfg.Client = client
+	if cfg.Send == nil {
+		cfg.Send = func(context.Context, effect.Effect) error { return nil }
+	}
+	o, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = o.Close(ctx)
+		keys, _ := client.Keys(ctx, o.prefix+"*").Result()
+		if len(keys) > 0 {
+			_ = client.Del(ctx, keys...).Err()
+		}
+		_ = client.Close()
+	})
+	return o, client
+}
+
+func eff(account identity.AccountRef, shard, dedup string) effect.Effect {
+	return effect.Effect{
+		ID:       dedup,
+		DedupKey: "effect:" + dedup,
+		ShardKey: effect.MakeShardKey(account, shard),
+		Epoch:    1,
+		Action:   effect.ActionSend,
+		Chat:     event.Chat{ID: shard},
+		Message:  effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: dedup}}},
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestConfigValidation(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	send := func(context.Context, effect.Effect) error { return nil }
+	if _, err := Open(context.Background(), Config{Account: account}); err == nil {
+		t.Fatal("missing send should fail")
+	}
+	if _, err := Open(context.Background(), Config{Account: account, Send: send, DedupTTL: time.Minute, PendingTTL: time.Hour}); err == nil {
+		t.Fatal("PendingTTL > DedupTTL should fail")
+	}
+	bad := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a{b}"}
+	if _, err := Open(context.Background(), Config{Account: bad, Send: send}); err == nil {
+		t.Fatal("account key with braces should fail")
+	}
+
+	o, _ := testOutbox(t, Config{})
+	if err := o.Start(context.Background()); err == nil {
+		t.Fatal("Start without SetEpoch should fail")
+	}
+	if err := o.Enqueue(context.Background(), eff(identity.AccountRef{Tenant: "t", Platform: "p", Account: "x"}, "c", "d")); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("Enqueue before Start = %v, want ErrNotStarted", err)
+	}
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := o.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("second Start = %v, want ErrAlreadyStarted", err)
+	}
+}
+
+func TestEnqueueDedupAndEpochRestamp(t *testing.T) {
+	sent := make(chan effect.Effect, 4)
+	o, _ := testOutbox(t, Config{
+		Send: func(_ context.Context, e effect.Effect) error {
+			sent <- e
+			return nil
+		},
+	})
+	o.SetEpoch(5)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := eff(o.cfg.Account, "c1", "d1")
+	if err := o.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if err := o.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("duplicate Enqueue: %v", err)
+	}
+	select {
+	case got := <-sent:
+		if got.DedupKey != e.DedupKey {
+			t.Fatalf("sent = %+v", got)
+		}
+		if got.Epoch != 5 {
+			t.Fatalf("sent epoch = %d, want 5", got.Epoch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("effect was not sent")
+	}
+	waitFor(t, "commit", func() bool { return o.Stats().Committed == 1 })
+	select {
+	case extra := <-sent:
+		t.Fatalf("duplicate send: %+v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if o.Stats().Deduped == 0 {
+		t.Fatal("expected dedup counter")
+	}
+}
+
+func TestSameShardFIFO(t *testing.T) {
+	var mu sync.Mutex
+	order := make(map[string][]string)
+	o, _ := testOutbox(t, Config{
+		Workers: 4,
+		Send: func(_ context.Context, e effect.Effect) error {
+			mu.Lock()
+			order[e.Chat.ID] = append(order[e.Chat.ID], e.DedupKey)
+			mu.Unlock()
+			return nil
+		},
+	})
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for _, x := range []struct{ shard, id string }{
+		{"a", "a1"}, {"a", "a2"}, {"b", "b1"}, {"a", "a3"},
+	} {
+		if err := o.Enqueue(context.Background(), eff(o.cfg.Account, x.shard, x.id)); err != nil {
+			t.Fatalf("Enqueue %s: %v", x.id, err)
+		}
+	}
+	waitFor(t, "all sends", func() bool { return o.Stats().Sent == 4 })
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"effect:a1", "effect:a2", "effect:a3"}
+	if got := order["a"]; len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("shard a order = %v, want %v", got, want)
+	}
+}
+
+func TestReplayAfterClose(t *testing.T) {
+	entered := make(chan struct{})
+	o1, _ := testOutbox(t, Config{
+		Send: func(ctx context.Context, _ effect.Effect) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	o1.SetEpoch(1)
+	if err := o1.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := eff(o1.cfg.Account, "c1", "r1")
+	if err := o1.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("send did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := o1.Close(ctx); err != nil {
+		t.Fatalf("Close o1: %v", err)
+	}
+
+	got := make(chan effect.Effect, 1)
+	o2, _ := testOutbox(t, Config{
+		Send: func(_ context.Context, e effect.Effect) error {
+			got <- e
+			return nil
+		},
+	})
+	o2.cfg.Account = o1.cfg.Account
+	o2.prefix = o1.prefix
+	o2.SetEpoch(2)
+	if err := o2.Start(context.Background()); err != nil {
+		t.Fatalf("Start o2: %v", err)
+	}
+	select {
+	case e := <-got:
+		if e.DedupKey != "effect:r1" || e.Epoch != 2 {
+			t.Fatalf("replayed = %+v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("effect was not replayed")
+	}
+	waitFor(t, "commit", func() bool { return o2.Stats().Committed == 1 })
+}
+
+func TestTakeoverStealsTurnImmediately(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	o1, _ := testOutbox(t, Config{
+		SendTimeout: 30 * time.Second,
+		TurnTTL:     30 * time.Second,
+		Send: func(context.Context, effect.Effect) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		},
+	})
+	o1.SetEpoch(1)
+	if err := o1.Start(context.Background()); err != nil {
+		t.Fatalf("Start o1: %v", err)
+	}
+	if err := o1.Enqueue(context.Background(), eff(o1.cfg.Account, "c1", "t1")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("o1 send did not start")
+	}
+
+	got := make(chan effect.Effect, 1)
+	o2, _ := testOutbox(t, Config{
+		SendTimeout: 30 * time.Second,
+		TurnTTL:     30 * time.Second,
+		Send: func(_ context.Context, e effect.Effect) error {
+			got <- e
+			return nil
+		},
+	})
+	o2.cfg.Account = o1.cfg.Account
+	o2.prefix = o1.prefix
+	o2.SetEpoch(2)
+	if err := o2.Start(context.Background()); err != nil {
+		t.Fatalf("Start o2: %v", err)
+	}
+	select {
+	case e := <-got:
+		if e.DedupKey != "effect:t1" {
+			t.Fatalf("sent = %+v", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("epoch 2 did not steal the turn")
+	}
+	close(release)
+	waitFor(t, "o2 commit", func() bool { return o2.Stats().Committed == 1 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := o1.Close(ctx); err != nil {
+		t.Fatalf("Close o1: %v", err)
+	}
+	if err := o2.Close(ctx); err != nil {
+		t.Fatalf("Close o2: %v", err)
+	}
+}
+
+func TestDeadLetter(t *testing.T) {
+	o, client := testOutbox(t, Config{
+		MaxAttempts:   2,
+		RetryDelay:    5 * time.Millisecond,
+		MaxRetryDelay: 10 * time.Millisecond,
+		Send:          func(context.Context, effect.Effect) error { return errors.New("platform down") },
+	})
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := eff(o.cfg.Account, "c1", "dl1")
+	if err := o.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitFor(t, "dead letter", func() bool { return o.Stats().DeadLettered == 1 })
+
+	msgs, err := client.XRange(context.Background(), o.prefix+"dlq", "-", "+").Result()
+	if err != nil {
+		t.Fatalf("XRange: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("dlq entries = %d, want 1", len(msgs))
+	}
+	if got := fmt.Sprint(msgs[0].Values["dedup"]); got != e.DedupKey {
+		t.Fatalf("dlq dedup = %s, want %s", got, e.DedupKey)
+	}
+	var stored effect.Effect
+	if err := jsonx.Unmarshal([]byte(fmt.Sprint(msgs[0].Values["json"])), &stored); err != nil {
+		t.Fatalf("decode dlq effect: %v", err)
+	}
+	if stored.DedupKey != e.DedupKey || stored.ShardKey != e.ShardKey {
+		t.Fatalf("stored = %+v", stored)
+	}
+	backlog, err := o.Backlog(context.Background())
+	if err != nil {
+		t.Fatalf("Backlog: %v", err)
+	}
+	if backlog.DeadLetters != 1 {
+		t.Fatalf("backlog = %+v", backlog)
+	}
+}

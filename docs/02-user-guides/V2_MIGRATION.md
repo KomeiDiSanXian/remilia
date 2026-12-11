@@ -97,15 +97,19 @@ ha:
   spool:
     backend: redis
     addr: "10.0.0.20:6379"
+  outbox:
+    backend: redis
+    addr: "10.0.0.20:6379"
 ```
 
 - 账号 lease key 为 `account/{tenant}/{platform}/{account}`；`epoch` 随接管
   单调递增，并注入 `DedupStore.Claim` 与 `Effect`。
 - standby 周期性 `Reconcile`；owner 崩溃后接管时间 = lease TTL + 轮询间隔。
 - planned handover 先 drain 再释放 lease，目标 < 2s。
-- **当前限制**：`mode: node` 仍使用本地 `fileoutbox`，跨机接管可能丢失/重复
-  未发送效果；在共享 outbox（#80）完成前，HA 只承诺 spool 不丢事件，不承诺
-  效果 no-loss。对 no-loss 有硬要求的账号请暂缓切 HA。
+- **outbox**：HA 使用 `ha.outbox.backend: redis`，效果随账号迁到新 owner；
+  本地 `file` 后端仍有跨机丢失/重复窗口。即使使用 Redis outbox，跨 owner 的
+  重复发送仍需 OneBot gateway 按 `DedupKey` 去重；exactly-once 目前不是
+  端到端保证。
 
 ## 6. 已知差异与限制
 

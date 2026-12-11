@@ -18,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
+	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
@@ -284,27 +285,48 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		return nil, err
 	}
 
-	outbox, err := fileoutbox.Open(ctx, fileoutbox.Config{
-		Dir:         ac.OutboxDir,
-		Workers:     8,
-		QueueSize:   256,
-		MaxAttempts: 3,
-		RetryDelay:  200 * time.Millisecond,
-		Send: func(ctx context.Context, e effect.Effect) error {
-			cmd, err := adapter.Encode(e)
-			if err != nil {
-				return err
-			}
-			_, err = adapter.Send(ctx, cmd)
+	send := func(ctx context.Context, e effect.Effect) error {
+		cmd, err := adapter.Encode(e)
+		if err != nil {
 			return err
-		},
-		OnError: func(e effect.Effect, err error) {
-			log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
-		},
-		OnDeadLetter: func(e effect.Effect, err error) {
-			log.Printf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
-		},
-	})
+		}
+		_, err = adapter.Send(ctx, cmd)
+		return err
+	}
+	onError := func(e effect.Effect, err error) {
+		log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
+	}
+	onDeadLetter := func(e effect.Effect, err error) {
+		log.Printf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
+	}
+
+	var outbox effect.Outbox
+	switch cfg.HA.Outbox.Backend {
+	case "redis":
+		outbox, err = redisoutbox.Open(ctx, redisoutbox.Config{
+			Account:      account,
+			Addr:         cfg.HA.Outbox.Addr,
+			Username:     cfg.HA.Lease.Username,
+			Password:     cfg.HA.Lease.Password,
+			Workers:      8,
+			MaxAttempts:  3,
+			RetryDelay:   time.Second,
+			Send:         send,
+			OnError:      onError,
+			OnDeadLetter: onDeadLetter,
+		})
+	default:
+		outbox, err = fileoutbox.Open(ctx, fileoutbox.Config{
+			Dir:          ac.OutboxDir,
+			Workers:      8,
+			QueueSize:    256,
+			MaxAttempts:  3,
+			RetryDelay:   200 * time.Millisecond,
+			Send:         send,
+			OnError:      onError,
+			OnDeadLetter: onDeadLetter,
+		})
+	}
 	if err != nil {
 		_ = host.Stop(context.Background())
 		_ = closeDedup()

@@ -1,0 +1,709 @@
+// Package redisoutbox 提供基于 Redis 的共享 outbox，供 HA 接管时继续投递效果。
+//
+// 语义：Enqueue 返回前已对 Redis 持久化；同 shard FIFO；按 lease epoch fencing；
+// 重试耗尽后进 DLQ。只保证 at-least-once，跨 owner 的重复发送依赖 gateway 的
+// DedupKey 兜底。
+//
+// 设计要点：
+//   - 每个 shard 一个 LIST，队首是唯一可发送项；commit/dead-letter 只弹出队首。
+//   - 每个 shard 一个 TURN key（instance|epoch|nonce）；epoch 更大的 owner 立即抢占。
+//   - 发送前 renew TURN，失租后旧 owner 在下一次发送前停止。
+//   - effect JSON 存在独立 HASH，commit 时随 LIST 项原子删除，结构自带 GC。
+package redisoutbox
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+)
+
+var (
+	// ErrNotStarted 表示 Enqueue/Start 状态不正确。
+	ErrNotStarted = errors.New("redisoutbox: not started")
+	// ErrAlreadyStarted 表示 Start 被调用两次。
+	ErrAlreadyStarted = errors.New("redisoutbox: already started")
+)
+
+// Config 是 Redis outbox 配置。
+type Config struct {
+	Account identity.AccountRef
+
+	Addr     string
+	Username string
+	Password string
+	DB       int
+	// Client 可注入测试/共享 client；注入后 Outbox 不负责 Close。
+	Client *redis.Client
+
+	Workers        int
+	PollInterval   time.Duration
+	ShardQueueSize int64
+	SendTimeout    time.Duration
+	Send           effect.SendFunc
+
+	MaxAttempts   int
+	RetryDelay    time.Duration
+	MaxRetryDelay time.Duration
+	Retryable     func(error) bool
+
+	TurnTTL    time.Duration
+	DedupTTL   time.Duration
+	PendingTTL time.Duration
+	DLQMaxLen  int64
+
+	InstanceID string
+	KeyPrefix  string
+
+	OnError      func(effect.Effect, error)
+	OnDeadLetter func(effect.Effect, error)
+}
+
+// Stats 是进程内计数快照。
+type Stats struct {
+	Enqueued     uint64
+	Deduped      uint64
+	Sent         uint64
+	Committed    uint64
+	Retries      uint64
+	DeadLettered uint64
+	Expired      uint64
+	TurnStolen   uint64
+	TurnLost     uint64
+}
+
+type counters struct {
+	enqueued     atomic.Uint64
+	deduped      atomic.Uint64
+	sent         atomic.Uint64
+	committed    atomic.Uint64
+	retries      atomic.Uint64
+	deadLettered atomic.Uint64
+	expired      atomic.Uint64
+	turnStolen   atomic.Uint64
+	turnLost     atomic.Uint64
+}
+
+// Backlog 是账号级积压视图。
+type Backlog struct {
+	Shards      int64 `json:"shards"`
+	DeadLetters int64 `json:"dead_letters"`
+}
+
+// Outbox 是 Redis 共享 outbox。
+type Outbox struct {
+	cfg    Config
+	client *redis.Client
+	owns   bool
+	prefix string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	started atomic.Bool
+	closed  atomic.Bool
+	epoch   atomic.Uint64
+	epochOK atomic.Bool
+
+	wake    chan struct{}
+	shardCh chan string
+	wg      sync.WaitGroup
+
+	mu       sync.Mutex
+	inFlight map[string]bool
+	delayed  map[string]time.Time
+
+	counters counters
+}
+
+// Open 连接 Redis 并校验配置；不会启动发送 worker。
+func Open(ctx context.Context, cfg Config) (*Outbox, error) {
+	if err := cfg.Account.Validate(); err != nil {
+		return nil, err
+	}
+	if strings.ContainsAny(cfg.Account.Key(), "{}") {
+		return nil, errors.New("redisoutbox: account key must not contain '{' or '}'")
+	}
+	if cfg.Send == nil {
+		return nil, errors.New("redisoutbox: send func is required")
+	}
+	if cfg.Addr == "" && cfg.Client == nil {
+		cfg.Addr = "127.0.0.1:6379"
+	}
+	if cfg.Workers <= 0 {
+		cfg.Workers = 16
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 200 * time.Millisecond
+	}
+	if cfg.ShardQueueSize <= 0 {
+		cfg.ShardQueueSize = 1024
+	}
+	if cfg.SendTimeout <= 0 {
+		cfg.SendTimeout = 10 * time.Second
+	}
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = 3
+	}
+	if cfg.RetryDelay <= 0 {
+		cfg.RetryDelay = time.Second
+	}
+	if cfg.MaxRetryDelay <= 0 {
+		cfg.MaxRetryDelay = 30 * time.Second
+	}
+	if cfg.TurnTTL <= 0 {
+		cfg.TurnTTL = 30 * time.Second
+	}
+	if cfg.TurnTTL < 3*cfg.SendTimeout {
+		cfg.TurnTTL = 3 * cfg.SendTimeout
+	}
+	if cfg.DedupTTL <= 0 {
+		cfg.DedupTTL = 24 * time.Hour
+	}
+	if cfg.PendingTTL <= 0 {
+		cfg.PendingTTL = 24 * time.Hour
+	}
+	if cfg.PendingTTL > cfg.DedupTTL {
+		return nil, errors.New("redisoutbox: PendingTTL must be <= DedupTTL")
+	}
+	if cfg.DLQMaxLen < 0 {
+		return nil, errors.New("redisoutbox: DLQMaxLen must be >= 0")
+	}
+	if cfg.InstanceID == "" {
+		cfg.InstanceID = defaultInstanceID()
+	}
+	if strings.Contains(cfg.InstanceID, "|") {
+		return nil, errors.New("redisoutbox: instance id must not contain '|'")
+	}
+	if cfg.KeyPrefix == "" {
+		cfg.KeyPrefix = "{a:" + cfg.Account.Key() + "}:ob:"
+	}
+	client := cfg.Client
+	owns := false
+	if client == nil {
+		client = redis.NewClient(&redis.Options{
+			Addr:     cfg.Addr,
+			Username: cfg.Username,
+			Password: cfg.Password,
+			DB:       cfg.DB,
+		})
+		owns = true
+	}
+	if err := client.Ping(ctx).Err(); err != nil {
+		if owns {
+			_ = client.Close()
+		}
+		return nil, fmt.Errorf("redisoutbox: ping: %w", err)
+	}
+	return &Outbox{
+		cfg:      cfg,
+		client:   client,
+		owns:     owns,
+		prefix:   cfg.KeyPrefix,
+		wake:     make(chan struct{}, 1),
+		shardCh:  make(chan string, cfg.Workers),
+		inFlight: make(map[string]bool),
+		delayed:  make(map[string]time.Time),
+	}, nil
+}
+
+// SetEpoch 设置当前 lease epoch；可在 Start 前后调用。
+func (o *Outbox) SetEpoch(epoch uint64) {
+	o.epoch.Store(epoch)
+	o.epochOK.Store(true)
+}
+
+// Epoch 返回当前 epoch。
+func (o *Outbox) Epoch() uint64 { return o.epoch.Load() }
+
+// Start 启动 dispatcher 和 worker；必须在拿到租约并 SetEpoch 后调用。
+func (o *Outbox) Start(ctx context.Context) error {
+	if o.closed.Load() {
+		return effect.ErrOutboxClosed
+	}
+	if !o.epochOK.Load() {
+		return errors.New("redisoutbox: SetEpoch must be called before Start")
+	}
+	if !o.started.CompareAndSwap(false, true) {
+		return ErrAlreadyStarted
+	}
+	o.ctx, o.cancel = context.WithCancel(ctx)
+	o.wg.Add(1)
+	go o.dispatchLoop()
+	for i := 0; i < o.cfg.Workers; i++ {
+		o.wg.Add(1)
+		go o.worker()
+	}
+	if err := o.GC(o.ctx); err != nil && o.cfg.OnError != nil {
+		o.cfg.OnError(effect.Effect{}, err)
+	}
+	return nil
+}
+
+// Enqueue 把效果原子写入 Redis；返回 nil 表示已 durable。
+func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
+	if o.closed.Load() {
+		return effect.ErrOutboxClosed
+	}
+	if !o.started.Load() {
+		return ErrNotStarted
+	}
+	dedup := e.DedupKey
+	if dedup == "" {
+		dedup = e.ID
+	}
+	if dedup == "" {
+		return errors.New("redisoutbox: missing dedup key/id")
+	}
+	if e.ShardKey == "" {
+		return errors.New("redisoutbox: missing shard key")
+	}
+	raw, err := jsonx.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("redisoutbox: encode effect: %w", err)
+	}
+	keys := []string{
+		o.prefix + "dedup:" + dedup,
+		o.prefix + "seq",
+		o.prefix + "e:" + dedup,
+		o.listKey(e.ShardKey),
+		o.prefix + "active",
+	}
+	res, err := enqueueScript.Run(ctx, o.client, keys,
+		dedup,
+		string(raw),
+		e.ShardKey,
+		o.cfg.PendingTTL.Milliseconds(),
+		o.cfg.ShardQueueSize,
+		o.epoch.Load(),
+		time.Now().UnixMilli(),
+		o.cfg.DedupTTL.Milliseconds(),
+	).Slice()
+	if err != nil {
+		return fmt.Errorf("redisoutbox: enqueue: %w", err)
+	}
+	if len(res) != 2 {
+		return fmt.Errorf("redisoutbox: unexpected enqueue result %v", res)
+	}
+	switch toInt(res[0]) {
+	case 0:
+		o.counters.enqueued.Add(1)
+		o.signal()
+		return nil
+	case 1:
+		o.counters.deduped.Add(1)
+		return nil
+	case -1:
+		return effect.ErrBackpressure
+	default:
+		return fmt.Errorf("redisoutbox: unexpected enqueue result %v", res)
+	}
+}
+
+// Close 停止发送并关闭自建 client；未发送效果留给下一个 owner。
+func (o *Outbox) Close(ctx context.Context) error {
+	if o.closed.Swap(true) {
+		return nil
+	}
+	if o.cancel != nil {
+		o.cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		o.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if o.owns {
+		return o.client.Close()
+	}
+	return nil
+}
+
+// Stats 返回计数快照。
+func (o *Outbox) Stats() Stats {
+	return Stats{
+		Enqueued:     o.counters.enqueued.Load(),
+		Deduped:      o.counters.deduped.Load(),
+		Sent:         o.counters.sent.Load(),
+		Committed:    o.counters.committed.Load(),
+		Retries:      o.counters.retries.Load(),
+		DeadLettered: o.counters.deadLettered.Load(),
+		Expired:      o.counters.expired.Load(),
+		TurnStolen:   o.counters.turnStolen.Load(),
+		TurnLost:     o.counters.turnLost.Load(),
+	}
+}
+
+// Backlog 返回 shard 与 DLQ 计数。
+func (o *Outbox) Backlog(ctx context.Context) (Backlog, error) {
+	shards, err := o.client.ZCard(ctx, o.prefix+"active").Result()
+	if err != nil {
+		return Backlog{}, err
+	}
+	dlq, err := o.client.XLen(ctx, o.prefix+"dlq").Result()
+	if err != nil {
+		return Backlog{}, err
+	}
+	return Backlog{Shards: shards, DeadLetters: dlq}, nil
+}
+
+// GC 删除没有 list 的 active 项，并按 DLQMaxLen 裁剪 DLQ。
+func (o *Outbox) GC(ctx context.Context) error {
+	var cursor uint64
+	for {
+		keys, next, err := o.client.ZScan(ctx, o.prefix+"active", cursor, "*", 100).Result()
+		if err != nil {
+			return fmt.Errorf("redisoutbox: gc scan: %w", err)
+		}
+		for i := 0; i+1 < len(keys); i += 2 {
+			shard := keys[i]
+			n, err := o.client.LLen(ctx, o.listKey(shard)).Result()
+			if err != nil {
+				return fmt.Errorf("redisoutbox: gc llen: %w", err)
+			}
+			if n == 0 {
+				_ = o.client.ZRem(ctx, o.prefix+"active", shard).Err()
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	if o.cfg.DLQMaxLen > 0 {
+		if err := o.client.XTrimMaxLenApprox(ctx, o.prefix+"dlq", o.cfg.DLQMaxLen, 0).Err(); err != nil {
+			return fmt.Errorf("redisoutbox: trim dlq: %w", err)
+		}
+	}
+	return nil
+}
+
+func (o *Outbox) signal() {
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (o *Outbox) dispatchLoop() {
+	defer o.wg.Done()
+	ticker := time.NewTicker(o.cfg.PollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-o.ctx.Done():
+			return
+		case <-o.wake:
+		case <-ticker.C:
+		}
+		o.dispatchOnce()
+	}
+}
+
+func (o *Outbox) dispatchOnce() {
+	shards, err := o.client.ZRange(o.ctx, o.prefix+"active", 0, int64(o.cfg.Workers*2-1)).Result()
+	if err != nil {
+		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: dispatch: %w", err))
+		return
+	}
+	now := time.Now()
+	for _, shard := range shards {
+		o.mu.Lock()
+		if o.inFlight[shard] {
+			o.mu.Unlock()
+			continue
+		}
+		if until, ok := o.delayed[shard]; ok && now.Before(until) {
+			o.mu.Unlock()
+			continue
+		}
+		o.inFlight[shard] = true
+		delete(o.delayed, shard)
+		o.mu.Unlock()
+
+		select {
+		case o.shardCh <- shard:
+		case <-o.ctx.Done():
+			o.finishShard(shard)
+			return
+		}
+	}
+}
+
+func (o *Outbox) worker() {
+	defer o.wg.Done()
+	for {
+		select {
+		case <-o.ctx.Done():
+			return
+		case shard := <-o.shardCh:
+			o.drainShard(shard)
+			o.finishShard(shard)
+		}
+	}
+}
+
+func (o *Outbox) finishShard(shard string) {
+	o.mu.Lock()
+	delete(o.inFlight, shard)
+	o.mu.Unlock()
+}
+
+func (o *Outbox) drainShard(shard string) {
+	token := o.token()
+	res, err := claimTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard)},
+		token, o.epoch.Load(), o.cfg.TurnTTL.Milliseconds()).Int()
+	if err != nil {
+		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: claim turn: %w", err))
+		return
+	}
+	if res == 0 {
+		return
+	}
+	if res == 2 {
+		o.counters.turnStolen.Add(1)
+	}
+	defer o.releaseTurn(shard, token)
+
+	for {
+		if o.ctx.Err() != nil {
+			return
+		}
+		head, err := o.client.LIndex(o.ctx, o.listKey(shard), 0).Result()
+		if errors.Is(err, redis.Nil) {
+			_ = o.client.ZRem(o.ctx, o.prefix+"active", shard).Err()
+			return
+		}
+		if err != nil {
+			o.report(effect.Effect{}, fmt.Errorf("redisoutbox: lindex: %w", err))
+			return
+		}
+		_, dedup, ok := parseEntry(head)
+		if !ok {
+			// 队列头损坏：无法安全重试，丢弃并继续。
+			_ = o.client.LPop(o.ctx, o.listKey(shard)).Err()
+			o.counters.expired.Add(1)
+			continue
+		}
+		effectKey := o.prefix + "e:" + dedup
+		vals, err := o.client.HMGet(o.ctx, effectKey, "j", "attempts", "notbefore").Result()
+		if err != nil {
+			o.report(effect.Effect{}, fmt.Errorf("redisoutbox: hmget: %w", err))
+			return
+		}
+		if len(vals) != 3 {
+			return
+		}
+		raw, _ := vals[0].(string)
+		if raw == "" {
+			// PendingTTL 过期或已被 commit；弹出孤儿 list 项。
+			o.counters.expired.Add(1)
+			if res, err := o.finish(shard, dedup); err != nil || res == 0 {
+				return
+			}
+			continue
+		}
+		attempts := toInt(vals[1])
+		notBefore := toInt(vals[2])
+		if notBefore > 0 && time.Now().UnixMilli() < notBefore {
+			o.delay(shard, time.UnixMilli(notBefore))
+			return
+		}
+		var e effect.Effect
+		if err := jsonx.Unmarshal([]byte(raw), &e); err != nil {
+			o.deadLetter(shard, dedup, attempts, fmt.Errorf("redisoutbox: decode effect: %w", err), nil)
+			continue
+		}
+		if !o.renewTurn(shard, token) {
+			o.counters.turnLost.Add(1)
+			return
+		}
+		e.Epoch = o.epoch.Load()
+		if err := o.send(e); err != nil {
+			attempts++
+			if o.cfg.OnError != nil {
+				o.cfg.OnError(e, err)
+			}
+			if attempts >= int64(o.cfg.MaxAttempts) || (o.cfg.Retryable != nil && !o.cfg.Retryable(err)) {
+				o.deadLetter(shard, dedup, attempts, err, &e)
+				continue
+			}
+			backoff := o.backoff(attempts)
+			if _, err := recordFailureScript.Run(o.ctx, o.client, []string{effectKey},
+				attempts, err.Error(), time.Now().Add(backoff).UnixMilli()).Result(); err != nil {
+				o.report(e, fmt.Errorf("redisoutbox: record failure: %w", err))
+			}
+			o.counters.retries.Add(1)
+			o.delay(shard, time.Now().Add(backoff))
+			return
+		}
+		o.counters.sent.Add(1)
+		res, err := o.finish(shard, dedup)
+		if err != nil {
+			o.report(e, fmt.Errorf("redisoutbox: commit: %w", err))
+			return
+		}
+		if res == 0 {
+			return
+		}
+		o.counters.committed.Add(1)
+	}
+}
+
+func (o *Outbox) finish(shard, dedup string) (int64, error) {
+	return finishHeadScript.Run(o.ctx, o.client, []string{
+		o.listKey(shard), o.prefix + "e:" + dedup, o.prefix + "active",
+	}, dedup, shard).Int64()
+}
+
+func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e *effect.Effect) {
+	keys := []string{
+		o.listKey(shard),
+		o.prefix + "e:" + dedup,
+		o.prefix + "active",
+		o.prefix + "dlq",
+	}
+	res, err := deadLetterScript.Run(o.ctx, o.client, keys,
+		dedup,
+		shard,
+		cause.Error(),
+		attempts,
+		time.Now().UnixMilli(),
+		o.epoch.Load(),
+		o.cfg.InstanceID,
+		o.cfg.DLQMaxLen,
+	).Int64()
+	if err != nil {
+		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: dead-letter: %w", err))
+		return
+	}
+	if res == 1 {
+		o.counters.deadLettered.Add(1)
+		if o.cfg.OnDeadLetter != nil {
+			dlqEffect := effect.Effect{ShardKey: shard, DedupKey: dedup}
+			if e != nil {
+				dlqEffect = *e
+			}
+			o.cfg.OnDeadLetter(dlqEffect, cause)
+		}
+	}
+}
+
+func (o *Outbox) renewTurn(shard, token string) bool {
+	res, err := renewTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard)},
+		token, o.cfg.TurnTTL.Milliseconds()).Int()
+	if err != nil {
+		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: renew turn: %w", err))
+		return false
+	}
+	return res == 1
+}
+
+func (o *Outbox) releaseTurn(shard, token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = releaseTurnScript.Run(ctx, o.client, []string{o.turnKey(shard)}, token).Err()
+}
+
+func (o *Outbox) send(e effect.Effect) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("redisoutbox: send panic: %v", r)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(o.ctx, o.cfg.SendTimeout)
+	defer cancel()
+	return o.cfg.Send(ctx, e)
+}
+
+func (o *Outbox) delay(shard string, until time.Time) {
+	o.mu.Lock()
+	o.delayed[shard] = until
+	o.mu.Unlock()
+}
+
+func (o *Outbox) backoff(attempts int64) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	d := o.cfg.RetryDelay
+	for i := int64(1); i < attempts; i++ {
+		d *= 2
+		if d >= o.cfg.MaxRetryDelay {
+			return o.cfg.MaxRetryDelay
+		}
+	}
+	if d > o.cfg.MaxRetryDelay {
+		return o.cfg.MaxRetryDelay
+	}
+	return d
+}
+
+func (o *Outbox) report(e effect.Effect, err error) {
+	if o.cfg.OnError != nil && err != nil {
+		o.cfg.OnError(e, err)
+	}
+}
+
+func (o *Outbox) token() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return o.cfg.InstanceID + "|" + strconv.FormatUint(o.epoch.Load(), 10) + "|" + hex.EncodeToString(b[:])
+}
+
+func (o *Outbox) listKey(shard string) string { return o.prefix + "q:" + shard }
+func (o *Outbox) turnKey(shard string) string { return o.prefix + "turn:" + shard }
+
+func parseEntry(raw string) (uint64, string, bool) {
+	idx := strings.IndexByte(raw, '|')
+	if idx <= 0 || idx == len(raw)-1 {
+		return 0, "", false
+	}
+	seq, err := strconv.ParseUint(raw[:idx], 10, 64)
+	if err != nil {
+		return 0, "", false
+	}
+	return seq, raw[idx+1:], true
+}
+
+func defaultInstanceID() string {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "node"
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b[:]))
+}
+
+func toInt(v interface{}) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case string:
+		i, _ := strconv.ParseInt(n, 10, 64)
+		return i
+	default:
+		return 0
+	}
+}

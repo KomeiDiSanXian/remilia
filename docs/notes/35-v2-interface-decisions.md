@@ -167,7 +167,7 @@ ha:
 
 **租约 epoch**：`Acquire` 返回的 epoch 必须注入 `Runtime`，并进入 `DedupStore.Claim` key（`receipt/epoch`）；否则接管后的重放会被死亡实例的 claim 抑制。
 
-**优雅移交**：`Stop` 先停 intake 并排空 dispatch/chat/outbox（期间继续续租），最后才 `Release` 租约。planned handover 在 drain 快时目标 <2s；crash takeover = `TTL + poll`，不能承诺 <2s。`mode: node` 若仍用本地 fileoutbox，kill -9 窗口内可能丢效果/重复回复；在 HA 下必须使用共享、lease-aware outbox（见 #80）。
+**优雅移交**：`Stop` 先停 intake 并排空 dispatch/chat/outbox（期间继续续租），最后才 `Release` 租约。planned handover 在 drain 快时目标 <2s；crash takeover = `TTL + poll`，不能承诺 <2s。`mode: node` 使用 `ha.outbox.backend: redis` 时效果存在共享 Redis，接管后继续投递；本地 `file` 后端仍有 kill -9 丢效果窗口。跨 owner 的重复发送依赖 gateway `DedupKey` 兜底。
 
 **standby**：`Prepare` 可加载配置/插件/编译 matcher，但不得连接、起定时器、发消息；`Activate` 在拿到租约后执行。这样备机不是第二个副作用源。备机周期性调用 `Reconcile/Acquire`（带 jitter）尝试接管；owner 崩溃后接管时间 = lease TTL + 轮询间隔，不承诺 <2s。
 
@@ -265,6 +265,7 @@ type Effect struct {
 - handler 在 emit 后返回 error/panic：已 emit 的效果仍然发送（副作用已发生），错误只影响日志/DLQ。
 - `Outbox`：`Enqueue(Effect)` 按 `ShardKey` 入队，同 shard FIFO、跨 shard 并行；以 `DedupKey` 去重；有界重试（`MaxAttempts`）后进 DLQ。`Runtime.Emit` 优先写 outbox，没有 outbox 时才直接 `Sink.Send`。
 - 持久化 outbox：`fileoutbox.Enqueue` 在返回前 fsync 效果帧；发送成功后追加 commit 帧；启动时重放未 commit 效果。它保证 at-least-once；崩溃发生在“已发送、未 commit”时会重发，跨重启的重复发送需要 gateway 用 `DedupKey` 再兜底。
+- HA outbox：`redisoutbox` 每个 shard 一个 LIST（队首唯一可发送）、效果 JSON 独立 HASH、`active` ZSET 与 `turn` key。`Enqueue` 用 Lua 原子去重+写入；发送前 `renewTurn` 按 `epoch` fencing；commit/dead-letter 只弹出队首并原子删除效果；重试耗尽写入 Redis Stream DLQ。`Open` 只连接，`Start` 在拿到租约后由 `Runtime` 启动。它仍只保证 at-least-once，跨 owner 的重复发送需要 gateway `DedupKey`。
 - 账号级限流在 `Sink` 侧统一扣减；worker 不各自限流（D28）。
 
 ### 2.6 插件作用域：模型 C

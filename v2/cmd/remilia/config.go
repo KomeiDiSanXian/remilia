@@ -51,11 +51,18 @@ type OneBotConfig struct {
 
 // HAConfig 是租约/spool 配置。
 type HAConfig struct {
-	Lease LeaseConfig `yaml:"lease"`
-	Spool SpoolConfig `yaml:"spool"`
+	Lease  LeaseConfig  `yaml:"lease"`
+	Spool  SpoolConfig  `yaml:"spool"`
+	Outbox OutboxConfig `yaml:"outbox"`
 	// ClusterLeader 为 true 时用同一 lease 后端竞选 cluster leader，
 	// 仅 leader 启动 Cluster 插件。
 	ClusterLeader bool `yaml:"cluster_leader"`
+}
+
+// OutboxConfig 是效果 outbox 配置。
+type OutboxConfig struct {
+	Backend string `yaml:"backend"` // file | redis
+	Addr    string `yaml:"addr"`
 }
 
 // LeaseConfig 是租约配置。
@@ -118,6 +125,9 @@ func (c *Config) applyDefaults() {
 	if c.HA.Spool.Backend == "" {
 		c.HA.Spool.Backend = "wal"
 	}
+	if c.HA.Outbox.Backend == "" {
+		c.HA.Outbox.Backend = "file"
+	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"
 	}
@@ -163,6 +173,15 @@ func (c *Config) applyDefaults() {
 			c.HA.Lease.Namespace = "default"
 		}
 	}
+	if c.HA.Outbox.Addr == "" {
+		c.HA.Outbox.Addr = c.HA.Spool.Addr
+	}
+	if c.HA.Outbox.Addr == "" {
+		c.HA.Outbox.Addr = c.HA.Lease.Addr
+	}
+	if c.HA.Outbox.Backend == "redis" && c.HA.Outbox.Addr == "" {
+		c.HA.Outbox.Addr = "127.0.0.1:6379"
+	}
 }
 
 func (c *Config) validate() error {
@@ -195,6 +214,11 @@ func (c *Config) validate() error {
 	case "wal", "redis":
 	default:
 		return fmt.Errorf("config: unsupported spool backend %q", c.HA.Spool.Backend)
+	}
+	switch c.HA.Outbox.Backend {
+	case "file", "redis":
+	default:
+		return fmt.Errorf("config: unsupported outbox backend %q", c.HA.Outbox.Backend)
 	}
 	if c.Admin.Token != "" && c.Admin.Listen == "" {
 		return errors.New("config: admin.token requires admin.listen")

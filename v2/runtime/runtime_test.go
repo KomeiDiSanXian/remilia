@@ -470,3 +470,72 @@ func TestRuntimeStopIdempotent(t *testing.T) {
 		t.Fatalf("second Stop: %v", err)
 	}
 }
+
+type starterOutbox struct {
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	epoch   uint64
+}
+
+func (s *starterOutbox) Enqueue(context.Context, effect.Effect) error { return nil }
+func (s *starterOutbox) Start(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.started = true
+	return nil
+}
+func (s *starterOutbox) SetEpoch(epoch uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.epoch = epoch
+}
+func (s *starterOutbox) Close(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	return nil
+}
+
+func TestRuntimeStartsAndClosesStarterOutbox(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	outbox := &starterOutbox{}
+	rt, err := New(Config{
+		Account:     account,
+		Sources:     []transport.Source{mock.NewSource(account)},
+		Codec:       testCodec{},
+		Spool:       spool.NewMemory(),
+		Outbox:      outbox,
+		Handler:     HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		Epoch:       7,
+		CloseOutbox: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	outbox.mu.Lock()
+	started, epoch := outbox.started, outbox.epoch
+	outbox.mu.Unlock()
+	if !started || epoch != 7 {
+		t.Fatalf("outbox started=%v epoch=%d, want true/7", started, epoch)
+	}
+	rt.SetEpoch(8)
+	outbox.mu.Lock()
+	epoch = outbox.epoch
+	outbox.mu.Unlock()
+	if epoch != 8 {
+		t.Fatalf("epoch after SetEpoch = %d, want 8", epoch)
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	outbox.mu.Lock()
+	closed := outbox.closed
+	outbox.mu.Unlock()
+	if !closed {
+		t.Fatal("outbox was not closed")
+	}
+}

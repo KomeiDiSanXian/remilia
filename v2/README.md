@@ -44,11 +44,13 @@ go run ./cmd/remilia --config=config.v2.yaml
 `onebot.listen`；`/ping` 会回复 `pong`。
 
 `ha.lease.backend` 支持 `memory`、`file`、`redis`、`etcd`、`k8s`；
-`ha.spool.backend` 支持 `wal`、`redis`。`file` 仅用于单机多进程互斥，
-`memory`/`wal` 是单进程模式；跨机 HA 用 `etcd`/`k8s` + `redis` spool。
+`ha.spool.backend` 支持 `wal`、`redis`；`ha.outbox.backend` 支持 `file`、`redis`。
+`file` 仅用于单机多进程互斥，`memory`/`wal` 是单进程模式；跨机 HA 用
+`etcd`/`k8s` + `redis` spool + `redis` outbox。
 
-注意：当前 `mode: node` 仍使用本地 `fileoutbox`，kill -9 存在效果丢失/重复
-窗口；共享 outbox（#80）落地前不承诺跨机 no-loss。
+注意：`outbox.backend: file` 在 kill -9 时仍有跨机效果丢失/重复窗口；
+`outbox.backend: redis` 让效果随账号迁到新 owner，但跨 owner 的重复发送
+仍依赖 gateway 的 `DedupKey` 去重。
 
 ## Admin API 与 metrics
 
