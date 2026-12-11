@@ -207,6 +207,9 @@ func (r *Runtime) replay(ctx context.Context) error {
 
 // Emit 把效果交给 outbox；没有 outbox 时退化为直接 Sink.Send。
 func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
+	if e.Epoch == 0 {
+		e.Epoch = r.Epoch()
+	}
 	if r.cfg.Outbox != nil {
 		return r.cfg.Outbox.Enqueue(ctx, e)
 	}

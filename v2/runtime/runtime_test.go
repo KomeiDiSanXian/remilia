@@ -135,6 +135,7 @@ func TestRuntimeEngineOutbox(t *testing.T) {
 		Spool:   spool.NewMemory(),
 		Outbox:  outbox,
 		Handler: eng,
+		Epoch:   9,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -150,6 +151,9 @@ func TestRuntimeEngineOutbox(t *testing.T) {
 	case e := <-got:
 		if e.ReplyTo != "r1" || e.Seq != 1 {
 			t.Fatalf("unexpected effect: %+v", e)
+		}
+		if e.Epoch != 9 {
+			t.Fatalf("effect epoch = %d, want 9", e.Epoch)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for outbox effect")
