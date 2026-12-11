@@ -170,12 +170,11 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/plugin`：Manifest、Registry Factory、Scope 校验、依赖方向校验；
-- `Prepare/Activate/Deactivate` 生命周期；
-- `ServiceResolver`：只允许 Account→Node/Cluster；
-- 原生插件注册表（显式 `Register`，不用 `init()`）；
-- 移植 `ping`、`permission`、一个命令插件到 v2；
-- `tools/pluginlint` 初版（可选 CI）。
+- `v2/plugin`：Manifest、Registry Factory、Scope 校验、依赖方向校验、Account Host（首片已实现）；
+- `Prepare/Activate/Deactivate` 生命周期（Host Start/Stop 已覆盖基本路径）；
+- `ServiceResolver`：只允许 Account→Node/Cluster（首片用 Context.Services 注入依赖）；
+- 原生插件注册表（显式 `Register`，不用 `init()`）；已移植 `ping`、最小 `permission`；
+- Node/Cluster Host、`tools/pluginlint` 初版（可选 CI）后置。
 
 **验收**
 
