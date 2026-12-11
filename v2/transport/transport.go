@@ -14,8 +14,14 @@ import (
 // Receipt 是一次入口投递的幂等键。
 type Receipt string
 
-// Cursor 是有序流（polling/WS）的游标；webhook 可以为空。
+// Cursor 是有序流（polling/WS）的平台游标；webhook 可以为空。
 type Cursor string
+
+// Pos 是 spool 内部位置，不透明，只由 Spool 实现解释。
+//
+// 它和 Cursor 是两回事：Cursor 属于平台（Telegram offset 等），Pos 属于 spool
+// （WAL seq、Redis Stream ID 等）。
+type Pos string
 
 // RawEvent 是平台原始事件与传输头。
 type RawEvent struct {
@@ -27,6 +33,7 @@ type RawEvent struct {
 type Delivery struct {
 	Receipt Receipt  `json:"receipt"`
 	Seq     uint64   `json:"seq"`
+	Pos     Pos      `json:"pos,omitempty"`
 	Raw     RawEvent `json:"raw"`
 	Cursor  *Cursor  `json:"cursor,omitempty"`
 }

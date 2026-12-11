@@ -53,6 +53,7 @@ func (m *Memory) Append(ctx context.Context, d transport.Delivery) (transport.Re
 	}
 	m.nextSeq++
 	d.Seq = m.nextSeq
+	d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
 	e := &memoryEntry{delivery: cloneDelivery(d)}
 	m.entries = append(m.entries, e)
 	m.byReceipt[d.Receipt] = e
@@ -60,8 +61,8 @@ func (m *Memory) Append(ctx context.Context, d transport.Delivery) (transport.Re
 	return d.Receipt, nil
 }
 
-// Read 返回 Seq 大于 from 的记录；from 为空表示从头读。
-func (m *Memory) Read(ctx context.Context, from transport.Cursor) ([]transport.Delivery, error) {
+// Read 返回 Pos 大于 from 的记录；from 为空表示从头读。
+func (m *Memory) Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -69,7 +70,7 @@ func (m *Memory) Read(ctx context.Context, from transport.Cursor) ([]transport.D
 	if from != "" {
 		v, err := strconv.ParseUint(string(from), 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("spool: invalid cursor %q: %w", from, err)
+			return nil, fmt.Errorf("spool: invalid pos %q: %w", from, err)
 		}
 		after = v
 	}
@@ -78,7 +79,9 @@ func (m *Memory) Read(ctx context.Context, from transport.Cursor) ([]transport.D
 	out := make([]transport.Delivery, 0, len(m.entries))
 	for _, e := range m.entries {
 		if e.delivery.Seq > after {
-			out = append(out, cloneDelivery(e.delivery))
+			d := cloneDelivery(e.delivery)
+			d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
+			out = append(out, d)
 		}
 	}
 	return out, nil
