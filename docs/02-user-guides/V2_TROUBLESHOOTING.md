@@ -1,0 +1,115 @@
+# v2 运维与故障排查
+
+本文对应 v2 MVP（OneBot 单平台、口径见 `docs/notes/35`、`docs/notes/36`）。
+先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法。
+
+## 1. 快速检查
+
+```bash
+# 进程与账号状态（需要 admin.listen）
+curl -s http://127.0.0.1:8090/healthz
+curl -s http://127.0.0.1:8090/api/v1/accounts
+curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
+```
+
+`/api/v1/accounts` 关键字段：
+
+| 字段 | 含义 |
+|---|---|
+| `owner` | 当前持有账号 lease 的节点 |
+| `epoch` | fencing epoch，接管后单调递增 |
+| `lease_expires` | 租约观测过期时间 |
+| `ready` | 该账号 runtime 已启动且未停止 |
+| `spool.pending` | 已 append、未 commit 的事件数 |
+
+## 2. 收不到回复 / `/ping` 无响应
+
+1. **OneBot 反向 WS 是否连上**：检查 OneBot 侧反向 WS 地址是否为
+   `ws://<v2-host>:<onebot.listen>/<path>`，token 与 `accounts[].onebot.token` 一致。
+2. **账号是否 ready**：`/api/v1/accounts` 中该账号存在且 `ready: true`。
+   若账号不存在，说明本节点没抢到 lease（standby 正常）或 lease 后端不可用。
+3. **spool 是否在涨**：`spool.pending` 持续增长说明 handler/outbox 卡住。
+   看日志中的 `[runtime ...]` / `[outbox ...]` 错误。
+4. **outbox DLQ**：Redis outbox 的重试耗尽效果在
+   `{a:<tenant>/<platform>/<account>}:ob:dlq`（Redis Stream）。
+   ```bash
+   redis-cli XRANGE '{a:default/onebot/10001}:ob:dlq' - + COUNT 10
+   ```
+   字段 `json` 是原始 `Effect`，`error` 是最后一次错误；当前没有自动 requeue
+   工具，需要人工确认后重放。
+5. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
+   DLQ（策略 `fail`），不会改为主动消息。
+
+## 3. 账号接管 / 双 owner
+
+- 接管时间：planned handover 先 drain 再释放，通常 <2s；crash takeover =
+  `lease.ttl + reconcile 间隔`（cmd 默认 2s）。
+- `epoch` 每次接管递增；旧 owner 的下一次 `Renew`/`renewTurn` 失败后停止发送。
+- **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
+  的 owner 标识会混淆排障。
+- `mode: node` 使用 Redis lease 必须显式：
+  ```yaml
+  ha:
+    mode: node
+    profile: standard
+    lease:
+      backend: redis
+      allow_unsafe_redis: true
+  ```
+  启动时会打印告警；Redis failover 窗口内无法保证严格 fencing。
+- 如果 standby 一直不接管：确认 `mode`/lease 后端、网络、`Reconcile` 日志，
+  以及账号是否被同一节点的另一个进程持有。
+
+## 4. 重复回复 / 丢回复
+
+v2 是 **at-least-once**：
+
+- 发送成功但 commit 前崩溃 → 新 owner 会重发同一 `DedupKey`；
+- 旧 owner 在 `Send` 中途失租 → 新旧 owner 可能各发一次。
+
+处理：
+
+1. 确认 gateway/OneBot 侧是否按 `Effect.DedupKey` 去重；没有的话只能接受
+   崩溃窗口内的重复。
+2. `mode: node` 必须用 `ha.outbox.backend: redis`；`file` 后端在跨机接管时
+   会丢失未发送效果。
+3. 不要手工删除 Redis 的 `...:ob:q:*` / `...:ob:e:*`，除非确认对应账号已停；
+   否则可能造成效果丢失或重复。
+
+## 5. Lease / 存储故障
+
+| 现象 | 排查 |
+|---|---|
+| `lease: already held` | 正常：其他 owner 持有；standby 应周期性 Reconcile |
+| `lease: stale owner or epoch` | 本节点已失租；检查 TTL/网络/时钟；runtime 会自停 |
+| `wal: sync` / `fileoutbox: sync` 失败 | 磁盘满/只读；停止进程并检查数据目录 |
+| Redis `NOAUTH`/超时 | 检查 `addr/username/password`、网络、Redis `maxmemory` 策略（应 `noeviction`） |
+| etcd lease 失败 | 检查 endpoints、证书、`CreateRevision` 权限 |
+| K8s lease 403 | ServiceAccount 需要 `coordination.k8s.io` leases get/create/update |
+
+## 6. 插件
+
+- Setup/Activate 默认 10s deadline；插件应使用 `plugin.Context.Ctx`，超时后
+  Host 会回滚已启动插件并返回错误。
+- 插件不得有可变包级状态；CI 会跑：
+  ```bash
+  cd v2 && go run ./tools/pluginlint ./builtin/... ./plugin
+  ```
+- `Cluster` 插件只在 `plugin.Leader` 持有 `cluster/leader` 租约时启动；
+  开启 `ha.cluster_leader: true`。
+- 跨 scope 依赖在 Host 启动时静态注入；leader 变更不会热替换已注入实例。
+
+## 7. 本地测试环境
+
+```bash
+cd v2
+go test -count=1 -race -shuffle=on ./...
+
+# 集成测试
+REDIS_URL=redis://127.0.0.1:6379/0 \
+ETCD_ENDPOINTS=127.0.0.1:2379 \
+go test -count=1 -race -shuffle=on ./...
+```
+
+Redis 集成测试需要 Redis ≥ 6.2（`XTRIM MAXLEN ~`）；未设置 `REDIS_URL`
+时相关用例自动 skip。
