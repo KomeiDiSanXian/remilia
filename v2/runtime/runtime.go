@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -106,7 +107,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	}
 	r.started = true
 	r.sourceCtx, r.sourceCancel = context.WithCancel(ctx)
-	r.chatCtx, r.chatCancel = context.WithCancel(ctx)
+	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(ctx, r))
 	r.dispatch = make(chan dispatchItem, r.cfg.DispatchQueueSize)
 	r.chats = NewChatRunnerSetWithWorkers(r.chatCtx, r.wrapHandler(), r.cfg.ChatWorkers, r.cfg.ChatQueueSize, r.cfg.OnError)
 	sourceCtx := r.sourceCtx
