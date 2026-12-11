@@ -28,6 +28,21 @@ go test -count=1 -race -shuffle=on ./...
 go vet ./...
 ```
 
+## 运行 all-in-one（OneBot 反向 WS）
+
+```bash
+cd v2
+go run ./cmd/remilia \
+  --account=10001 \
+  --listen=127.0.0.1:8080 \
+  --spool-dir=data/spool \
+  --outbox-dir=data/outbox
+```
+
+然后在 OneBot 实现（NapCat/Lagrange 等）里配置反向 WS 地址
+`ws://127.0.0.1:8080/`；`/ping` 会回复 `pong`。当前是单账号、单进程模式，
+spool 使用本地 WAL，outbox 使用本地 fileoutbox。
+
 ## 约束
 
 - 事件是不可变 wire 结构；平台原始 payload 不进处理契约。
