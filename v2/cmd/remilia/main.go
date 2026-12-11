@@ -29,6 +29,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
 )
@@ -168,10 +169,17 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.
 		return nil, err
 	}
 
+	dedup, closeDedup, err := buildDedup(ctx, cfg)
+	if err != nil {
+		_ = closeSpool()
+		return nil, err
+	}
+
 	eng := engine.New()
 	registry := plugin.NewRegistry()
 	for _, factory := range []plugin.Factory{ping.New, permission.New} {
 		if err := registry.Register(factory); err != nil {
+			_ = closeDedup()
 			_ = closeSpool()
 			return nil, err
 		}
@@ -184,10 +192,12 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.
 		State:    state.NewMemory(),
 	})
 	if err != nil {
+		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
 	if err := host.Start(ctx); err != nil {
+		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
@@ -215,6 +225,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.
 	})
 	if err != nil {
 		_ = host.Stop(context.Background())
+		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
@@ -227,7 +238,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.
 		Spool:             sp,
 		Outbox:            outbox,
 		Handler:           eng,
-		Dedup:             state.NewMemoryDedup(),
+		Dedup:             dedup,
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
 		DispatchQueueSize: 1024,
@@ -236,17 +247,39 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.
 		OnStop: func(ctx context.Context) error {
 			hostErr := host.Stop(ctx)
 			spoolErr := closeSpool()
-			return errors.Join(hostErr, spoolErr)
+			dedupErr := closeDedup()
+			return errors.Join(hostErr, spoolErr, dedupErr)
 		},
 		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
 		_ = outbox.Close(context.Background())
 		_ = host.Stop(context.Background())
+		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
 	return rt, nil
+}
+
+func buildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() error, error) {
+	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" {
+		return state.NewMemoryDedup(), func() error { return nil }, nil
+	}
+	addr := cfg.HA.Spool.Addr
+	if addr == "" {
+		addr = cfg.HA.Lease.Addr
+	}
+	s, err := redisdedup.Open(ctx, redisdedup.Config{
+		Addr:     addr,
+		Username: cfg.HA.Lease.Username,
+		Password: cfg.HA.Lease.Password,
+		Prefix:   "dedup:",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, s.Close, nil
 }
 
 func buildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool, func() error, error) {
