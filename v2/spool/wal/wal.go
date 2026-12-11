@@ -64,6 +64,7 @@ type WAL struct {
 	byReceipt    map[transport.Receipt]*entry
 	nextSeq      uint64
 	committedSeq uint64
+	done         map[uint64]bool
 	committed    uint64
 	stats        spool.Stats
 	closed       bool
@@ -91,6 +92,7 @@ func Open(dir string) (*WAL, error) {
 		file:       f,
 		commitPath: filepath.Join(dir, "commit.json"),
 		byReceipt:  make(map[transport.Receipt]*entry),
+		done:       make(map[uint64]bool),
 		stats:      spool.Stats{},
 	}
 	if err := w.load(); err != nil {
@@ -282,16 +284,30 @@ func (w *WAL) Commit(ctx context.Context, receipt transport.Receipt) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrNotFound, receipt)
 	}
-	if e.delivery.Seq <= w.committedSeq {
+	if e.delivery.Seq <= w.committedSeq || w.done[e.delivery.Seq] {
 		return nil
 	}
-	if err := w.writeCommit(e.delivery.Seq); err != nil {
-		return err
+	// 乱序提交先进 done；只有连续水位前进时才写 commit.json。
+	w.done[e.delivery.Seq] = true
+	next := w.committedSeq
+	for w.done[next+1] {
+		next++
 	}
-	w.committedSeq = e.delivery.Seq
-	for _, entry := range w.entries {
-		if entry.delivery.Seq <= w.committedSeq {
-			entry.committed = true
+	if next > w.committedSeq {
+		if err := w.writeCommit(next); err != nil {
+			delete(w.done, e.delivery.Seq)
+			return err
+		}
+		w.committedSeq = next
+		for seq := range w.done {
+			if seq <= w.committedSeq {
+				delete(w.done, seq)
+			}
+		}
+		for _, entry := range w.entries {
+			if entry.delivery.Seq <= w.committedSeq {
+				entry.committed = true
+			}
 		}
 	}
 	w.committed = uint64(countCommitted(w.entries))
@@ -305,9 +321,9 @@ func (w *WAL) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
 		return nil, err
 	}
 	w.mu.Lock()
-	pending := make([]transport.Delivery, 0, len(w.entries)-int(w.committed))
+	pending := make([]transport.Delivery, 0, len(w.entries)-int(w.committed)-len(w.done))
 	for _, e := range w.entries {
-		if !e.committed {
+		if !e.committed && !w.done[e.delivery.Seq] {
 			pending = append(pending, cloneDelivery(e.delivery))
 		}
 	}
@@ -331,7 +347,7 @@ func (w *WAL) Stats() spool.Stats {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	s := w.stats
-	s.Pending = uint64(len(w.entries)) - w.committed
+	s.Pending = uint64(len(w.entries)) - w.committed - uint64(len(w.done))
 	return s
 }
 

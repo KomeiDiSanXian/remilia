@@ -75,6 +75,9 @@ func TestCommitReplayReopen(t *testing.T) {
 			t.Fatalf("Append(%s): %v", r, err)
 		}
 	}
+	if err := w.Commit(ctx, "a"); err != nil {
+		t.Fatalf("Commit a: %v", err)
+	}
 	if err := w.Commit(ctx, "b"); err != nil {
 		t.Fatalf("Commit b: %v", err)
 	}
@@ -104,6 +107,61 @@ func TestCommitReplayReopen(t *testing.T) {
 	ch, err = w.Replay(ctx)
 	if err != nil {
 		t.Fatalf("Replay after commit: %v", err)
+	}
+	for range ch {
+		t.Fatal("expected no pending deliveries")
+	}
+}
+
+func TestOutOfOrderCommit(t *testing.T) {
+	ctx := context.Background()
+	w, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer w.Close()
+	for _, r := range []string{"a", "b", "c"} {
+		if _, err := w.Append(ctx, delivery(r)); err != nil {
+			t.Fatalf("Append(%s): %v", r, err)
+		}
+	}
+	if err := w.Commit(ctx, "c"); err != nil {
+		t.Fatalf("Commit c: %v", err)
+	}
+	ch, err := w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var got []transport.Receipt
+	for d := range ch {
+		got = append(got, d.Receipt)
+	}
+	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("after out-of-order commit c, replay = %v, want [a b]", got)
+	}
+	if stats := w.Stats(); stats.Pending != 2 {
+		t.Fatalf("pending = %d, want 2", stats.Pending)
+	}
+	if err := w.Commit(ctx, "a"); err != nil {
+		t.Fatalf("Commit a: %v", err)
+	}
+	ch, err = w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay after a: %v", err)
+	}
+	got = got[:0]
+	for d := range ch {
+		got = append(got, d.Receipt)
+	}
+	if len(got) != 1 || got[0] != "b" {
+		t.Fatalf("after commit a, replay = %v, want [b]", got)
+	}
+	if err := w.Commit(ctx, "b"); err != nil {
+		t.Fatalf("Commit b: %v", err)
+	}
+	ch, err = w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay after b: %v", err)
 	}
 	for range ch {
 		t.Fatal("expected no pending deliveries")
