@@ -1,0 +1,199 @@
+package onebot
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+const groupEvent = `{
+  "post_type":"message",
+  "message_type":"group",
+  "sub_type":"normal",
+  "time":1700000000,
+  "self_id":10001,
+  "message_id":42,
+  "group_id":20002,
+  "user_id":30003,
+  "raw_message":"hello",
+  "message":[
+    {"type":"text","data":{"text":"hello "}},
+    {"type":"at","data":{"qq":"10001"}},
+    {"type":"image","data":{"url":"https://example.com/a.png"}},
+    {"type":"reply","data":{"id":"41"}}
+  ],
+  "sender":{"user_id":30003,"nickname":"alice","card":"alice-card","role":"admin"}
+}`
+
+func testAdapter(t *testing.T) *Adapter {
+	t.Helper()
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "10001"},
+		ListenAddr: "127.0.0.1:0",
+		APITimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return a
+}
+
+func TestDecodeGroupMessage(t *testing.T) {
+	a := testAdapter(t)
+	d := transport.Delivery{
+		Receipt: "receipt-1",
+		Raw:     transport.RawEvent{Payload: []byte(groupEvent)},
+	}
+	e, err := a.Decode(d)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if e.Kind != event.KindGroupMessage || e.Chat.ID != "20002" || !e.Chat.IsGroup {
+		t.Fatalf("unexpected chat: %+v", e)
+	}
+	if e.NativeID != "42" || e.DedupKey != "receipt-1" {
+		t.Fatalf("unexpected identity: %+v", e)
+	}
+	if e.Sender.ID != "30003" || e.Sender.DisplayName != "alice-card" || e.Sender.GroupRole != event.GroupRoleAdmin {
+		t.Fatalf("unexpected sender: %+v", e.Sender)
+	}
+	if len(e.Segments) != 4 || e.Segments[0].Text != "hello " || e.Segments[1].UserID != "10001" {
+		t.Fatalf("unexpected segments: %+v", e.Segments)
+	}
+	if !e.Caps.MentionAware || !e.Caps.DirectedAtBot || len(e.Caps.Mentions) != 1 || !e.Caps.Mentions[0].IsSelf {
+		t.Fatalf("unexpected caps: %+v", e.Caps)
+	}
+}
+
+func TestSourceRecvAndSinkSend(t *testing.T) {
+	a := testAdapter(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+
+	dialer := websocket.DefaultDialer
+	conn, _, err := dialer.Dial("ws://"+a.Addr()+"/", nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(groupEvent)); err != nil {
+		t.Fatalf("Write event: %v", err)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil {
+		t.Fatalf("Recv: %v", err)
+	}
+	if len(items) != 1 || items[0].Receipt == "" {
+		t.Fatalf("unexpected delivery: %+v", items)
+	}
+	e, err := a.Decode(items[0])
+	if err != nil || e.Chat.ID != "20002" {
+		t.Fatalf("Decode: %+v %v", e, err)
+	}
+
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentText, Text: "pong"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := a.Send(ctx, cmd)
+		sendDone <- err
+	}()
+	_, action, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("Read action: %v", err)
+	}
+	var obj map[string]jsonx.RawMessage
+	if err := jsonx.Unmarshal(action, &obj); err != nil {
+		t.Fatalf("action json: %v", err)
+	}
+	var echo jsonx.RawMessage = obj["echo"]
+	if len(echo) == 0 {
+		t.Fatal("action missing echo")
+	}
+	resp := []byte(`{"status":"ok","retcode":0,"echo":` + string(echo) + `}`)
+	if err := conn.WriteMessage(websocket.TextMessage, resp); err != nil {
+		t.Fatalf("Write response: %v", err)
+	}
+	select {
+	case err := <-sendDone:
+		if err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Send timed out")
+	}
+}
+
+func TestEncodeGroupMessage(t *testing.T) {
+	a := testAdapter(t)
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentReply, ReplyToID: "41"},
+			{Type: event.SegmentText, Text: "hi"},
+			{Type: event.SegmentMention, UserID: "30003"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var obj struct {
+		Action string `json:"action"`
+		Params struct {
+			GroupID string `json:"group_id"`
+		} `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &obj); err != nil {
+		t.Fatalf("decode command: %v", err)
+	}
+	if obj.Action != "send_group_msg" || obj.Params.GroupID != "20002" {
+		t.Fatalf("unexpected command: %+v", obj)
+	}
+}
+
+func TestAccessTokenRejected(t *testing.T) {
+	a, err := New(Config{
+		Account:     identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "10001"},
+		ListenAddr:  "127.0.0.1:0",
+		AccessToken: "secret",
+		APITimeout:  time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	_, resp, err := websocket.DefaultDialer.Dial("ws://"+a.Addr()+"/", nil)
+	if err == nil {
+		t.Fatal("expected unauthorized dial to fail")
+	}
+	if resp == nil || resp.StatusCode != 401 {
+		t.Fatalf("status = %v, want 401", resp)
+	}
+}

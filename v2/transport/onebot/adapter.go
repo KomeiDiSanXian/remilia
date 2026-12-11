@@ -1,0 +1,601 @@
+// Package onebot 提供 v2 的最小 OneBot V11 反向 WebSocket 适配器。
+//
+// 只实现消息事件与 send_group_msg/send_private_msg；notice/request 后置。
+package onebot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+// Config 是 OneBot 适配器配置。
+type Config struct {
+	Account identity.AccountRef
+	// ListenAddr 是反向 WS 监听地址，如 "127.0.0.1:8080"。
+	ListenAddr string
+	Path       string
+	// AccessToken 可选；非空时校验 query 或 Authorization。
+	AccessToken     string
+	EventBufferSize int
+	APITimeout      time.Duration
+}
+
+// Adapter 同时实现 transport.Source、Codec、Sink。
+type Adapter struct {
+	cfg Config
+
+	mu       sync.Mutex
+	server   *http.Server
+	listener net.Listener
+	addr     string
+	conns    map[*wsConn]struct{}
+	events   chan transport.Delivery
+	pending  map[string]chan apiResponse
+	echo     atomic.Uint64
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	closed bool
+}
+
+type wsConn struct {
+	conn *websocket.Conn
+	mu   sync.Mutex
+}
+
+type apiResponse struct {
+	Status  string           `json:"status"`
+	Retcode int              `json:"retcode"`
+	Echo    jsonx.RawMessage `json:"echo"`
+}
+
+type envelope struct {
+	Echo     jsonx.RawMessage `json:"echo"`
+	PostType string           `json:"post_type"`
+}
+
+type wsMessage struct {
+	PostType    string           `json:"post_type"`
+	MessageType string           `json:"message_type"`
+	SubType     string           `json:"sub_type"`
+	Time        int64            `json:"time"`
+	SelfID      int64            `json:"self_id"`
+	MessageID   int64            `json:"message_id"`
+	GroupID     int64            `json:"group_id"`
+	UserID      int64            `json:"user_id"`
+	RawMessage  string           `json:"raw_message"`
+	Message     jsonx.RawMessage `json:"message"`
+	Sender      struct {
+		UserID   int64  `json:"user_id"`
+		Nickname string `json:"nickname"`
+		Card     string `json:"card"`
+		Role     string `json:"role"`
+	} `json:"sender"`
+}
+
+type segment struct {
+	Type string                      `json:"type"`
+	Data map[string]jsonx.RawMessage `json:"data"`
+}
+
+// New 校验配置并创建适配器。
+func New(cfg Config) (*Adapter, error) {
+	if err := cfg.Account.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:8080"
+	}
+	if cfg.Path == "" {
+		cfg.Path = "/"
+	}
+	if cfg.EventBufferSize <= 0 {
+		cfg.EventBufferSize = 128
+	}
+	if cfg.APITimeout <= 0 {
+		cfg.APITimeout = 10 * time.Second
+	}
+	return &Adapter{
+		cfg:     cfg,
+		conns:   make(map[*wsConn]struct{}),
+		events:  make(chan transport.Delivery, cfg.EventBufferSize),
+		pending: make(map[string]chan apiResponse),
+	}, nil
+}
+
+// Identity 实现 transport.Source。
+func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
+
+// Connect 启动反向 WS server。
+func (a *Adapter) Connect(parent context.Context) error {
+	a.mu.Lock()
+	if a.server != nil {
+		a.mu.Unlock()
+		return errors.New("onebot: already connected")
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	a.ctx, a.cancel = context.WithCancel(parent)
+	mux := http.NewServeMux()
+	mux.HandleFunc(a.cfg.Path, a.handleWS)
+	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+	if err != nil {
+		a.mu.Unlock()
+		a.cancel()
+		return fmt.Errorf("onebot: listen: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.server = srv
+	a.listener = ln
+	a.addr = ln.Addr().String()
+	ctx := a.ctx
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		_ = srv.Serve(ln)
+	}()
+	go func() {
+		<-ctx.Done()
+		_ = a.closeServer()
+	}()
+	return nil
+}
+
+// Addr 返回实际监听地址。
+func (a *Adapter) Addr() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.addr
+}
+
+// Recv 实现 transport.Source。
+func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case d, ok := <-a.events:
+		if !ok {
+			return nil, errors.New("onebot: closed")
+		}
+		return []transport.Delivery{d}, nil
+	}
+}
+
+// Ack 是 no-op：OneBot WS 没有逐事件 ack。
+func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
+
+// Nack 是 no-op。
+func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
+
+// Shard 表示 OneBot 没有平台分片。
+func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
+
+// Limits 返回默认账号配额提示。
+func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{} }
+
+// Close 关闭连接与 server。
+func (a *Adapter) Close(ctx context.Context) error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	if a.cancel != nil {
+		a.cancel()
+	}
+	conns := make([]*wsConn, 0, len(a.conns))
+	for c := range a.conns {
+		conns = append(conns, c)
+	}
+	a.mu.Unlock()
+	for _, c := range conns {
+		_ = c.conn.Close()
+	}
+	err := a.closeServer()
+	a.wg.Wait()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func (a *Adapter) closeServer() error {
+	a.mu.Lock()
+	srv := a.server
+	a.server = nil
+	a.mu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func (a *Adapter) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !a.authorized(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	raw, err := up.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	c := &wsConn{conn: raw}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = raw.Close()
+		return
+	}
+	a.conns[c] = struct{}{}
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go a.readLoop(c)
+}
+
+func (a *Adapter) readLoop(c *wsConn) {
+	defer a.wg.Done()
+	defer func() {
+		a.mu.Lock()
+		delete(a.conns, c)
+		a.mu.Unlock()
+		_ = c.conn.Close()
+	}()
+	for {
+		_, data, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var env envelope
+		if err := jsonx.Unmarshal(data, &env); err != nil {
+			continue
+		}
+		if len(env.Echo) > 0 && string(env.Echo) != "null" && string(env.Echo) != `""` {
+			a.resolveEcho(env.Echo, data)
+			continue
+		}
+		d, err := a.parseDelivery(data)
+		if err != nil {
+			continue
+		}
+		select {
+		case <-a.ctx.Done():
+			return
+		case a.events <- d:
+		}
+	}
+}
+
+func (a *Adapter) authorized(r *http.Request) bool {
+	if a.cfg.AccessToken == "" {
+		return true
+	}
+	if r.URL.Query().Get("access_token") == a.cfg.AccessToken {
+		return true
+	}
+	auth := r.Header.Get("Authorization")
+	return auth == "Bearer "+a.cfg.AccessToken || auth == a.cfg.AccessToken
+}
+
+func (a *Adapter) resolveEcho(raw jsonx.RawMessage, data []byte) {
+	echo := rawString(raw)
+	if echo == "" {
+		return
+	}
+	a.mu.Lock()
+	ch := a.pending[echo]
+	delete(a.pending, echo)
+	a.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	var resp apiResponse
+	if err := jsonx.Unmarshal(data, &resp); err != nil {
+		resp = apiResponse{Status: "failed", Retcode: -1}
+	}
+	select {
+	case ch <- resp:
+	default:
+	}
+}
+
+func (a *Adapter) parseDelivery(data []byte) (transport.Delivery, error) {
+	var msg wsMessage
+	if err := jsonx.Unmarshal(data, &msg); err != nil {
+		return transport.Delivery{}, err
+	}
+	if msg.PostType != "message" {
+		return transport.Delivery{}, errors.New("onebot: unsupported post type")
+	}
+	chatID := ""
+	kind := event.KindPrivateMessage
+	if msg.MessageType == "group" {
+		chatID = strconv.FormatInt(msg.GroupID, 10)
+		kind = event.KindGroupMessage
+	} else {
+		chatID = strconv.FormatInt(msg.UserID, 10)
+	}
+	if chatID == "" || msg.MessageID == 0 {
+		return transport.Delivery{}, errors.New("onebot: missing chat/message id")
+	}
+	nativeID := strconv.FormatInt(msg.MessageID, 10)
+	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, chatID, nativeID)
+	if receipt == "" {
+		return transport.Delivery{}, errors.New("onebot: empty dedup key")
+	}
+	_ = kind
+	return transport.Delivery{
+		Receipt: transport.Receipt(receipt),
+		Raw:     transport.RawEvent{Payload: data},
+	}, nil
+}
+
+// Decode 实现 transport.Codec。
+func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
+	var msg wsMessage
+	if err := jsonx.Unmarshal(d.Raw.Payload, &msg); err != nil {
+		return event.Event{}, err
+	}
+	if msg.PostType != "message" {
+		return event.Event{}, errors.New("onebot: not a message event")
+	}
+	chatID := strconv.FormatInt(msg.UserID, 10)
+	kind := event.KindPrivateMessage
+	if msg.MessageType == "group" {
+		chatID = strconv.FormatInt(msg.GroupID, 10)
+		kind = event.KindGroupMessage
+	}
+	nativeID := strconv.FormatInt(msg.MessageID, 10)
+	dedup := string(d.Receipt)
+	if dedup == "" {
+		dedup = event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, chatID, nativeID)
+	}
+	segments, mentions, directed := parseSegments(msg.Message, msg.RawMessage, msg.SelfID)
+	occurred := time.Unix(msg.Time, 0)
+	if msg.Time == 0 {
+		occurred = time.Now()
+	}
+	return event.Event{
+		Schema:     event.SchemaVersion,
+		ID:         "onebot:" + chatID + ":" + nativeID,
+		DedupKey:   dedup,
+		NativeID:   nativeID,
+		Tenant:     a.cfg.Account.Tenant,
+		Platform:   "onebot",
+		Account:    a.cfg.Account.Account,
+		Kind:       kind,
+		OccurredAt: occurred,
+		ReceivedAt: time.Now(),
+		Seq:        d.Seq,
+		Chat: event.Chat{
+			ID:      chatID,
+			IsGroup: msg.MessageType == "group",
+		},
+		Sender: event.User{
+			ID:          strconv.FormatInt(msg.Sender.UserID, 10),
+			DisplayName: firstNonEmpty(msg.Sender.Card, msg.Sender.Nickname),
+			GroupRole:   role(msg.Sender.Role),
+		},
+		Segments: segments,
+		Caps: event.Caps{
+			MentionAware:  true,
+			DirectedAtBot: directed,
+			Mentions:      mentions,
+		},
+	}, nil
+}
+
+// Encode 实现 transport.Codec。
+func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
+	if e.Action != effect.ActionSend {
+		return transport.RawCommand{}, fmt.Errorf("onebot: unsupported action %s", e.Action)
+	}
+	action := "send_private_msg"
+	params := map[string]any{}
+	if e.Chat.IsGroup {
+		action = "send_group_msg"
+		params["group_id"] = e.Chat.ID
+	} else {
+		params["user_id"] = e.Chat.ID
+	}
+	msg, err := encodeSegments(e.Message.Segments)
+	if err != nil {
+		return transport.RawCommand{}, err
+	}
+	params["message"] = msg
+	obj := map[string]any{"action": action, "params": params}
+	payload, err := jsonx.Marshal(obj)
+	if err != nil {
+		return transport.RawCommand{}, err
+	}
+	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
+}
+
+// Send 实现 transport.Sink。
+func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	a.mu.Lock()
+	var c *wsConn
+	for conn := range a.conns {
+		c = conn
+		break
+	}
+	a.mu.Unlock()
+	if c == nil {
+		return "", errors.New("onebot: no active connection")
+	}
+	echo := strconv.FormatUint(a.echo.Add(1), 10)
+	payload, err := injectEcho(cmd.Payload, echo)
+	if err != nil {
+		return "", err
+	}
+	ch := make(chan apiResponse, 1)
+	a.mu.Lock()
+	a.pending[echo] = ch
+	a.mu.Unlock()
+	c.mu.Lock()
+	err = c.conn.WriteMessage(websocket.TextMessage, payload)
+	c.mu.Unlock()
+	if err != nil {
+		a.mu.Lock()
+		delete(a.pending, echo)
+		a.mu.Unlock()
+		return "", err
+	}
+	timer := time.NewTimer(a.cfg.APITimeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		a.mu.Lock()
+		delete(a.pending, echo)
+		a.mu.Unlock()
+		return "", ctx.Err()
+	case <-timer.C:
+		a.mu.Lock()
+		delete(a.pending, echo)
+		a.mu.Unlock()
+		return "", errors.New("onebot: api timeout")
+	case resp := <-ch:
+		if resp.Retcode != 0 {
+			return "", fmt.Errorf("onebot: api retcode %d", resp.Retcode)
+		}
+		return transport.Receipt(echo), nil
+	}
+}
+
+func injectEcho(payload []byte, echo string) ([]byte, error) {
+	var obj map[string]jsonx.RawMessage
+	if err := jsonx.Unmarshal(payload, &obj); err != nil {
+		return nil, err
+	}
+	obj["echo"] = jsonx.RawMessage(strconv.Quote(echo))
+	return jsonx.Marshal(obj)
+}
+
+func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]event.Segment, []event.User, bool) {
+	var segs []segment
+	if len(raw) > 0 {
+		_ = jsonx.Unmarshal(raw, &segs)
+	}
+	var out []event.Segment
+	var mentions []event.User
+	directed := false
+	for _, s := range segs {
+		switch s.Type {
+		case "text":
+			out = append(out, event.Segment{Type: event.SegmentText, Text: rawString(s.Data["text"])})
+		case "at":
+			qq := rawString(s.Data["qq"])
+			if qq == "" {
+				continue
+			}
+			out = append(out, event.Segment{Type: event.SegmentMention, UserID: qq})
+			if qq != "all" {
+				isSelf := qq == strconv.FormatInt(selfID, 10)
+				mentions = append(mentions, event.User{ID: qq, IsSelf: isSelf})
+				if isSelf {
+					directed = true
+				}
+			}
+		case "image":
+			out = append(out, event.Segment{Type: event.SegmentImage, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
+		case "reply":
+			out = append(out, event.Segment{Type: event.SegmentReply, ReplyToID: rawString(s.Data["id"])})
+		case "record":
+			out = append(out, event.Segment{Type: event.SegmentAudio, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
+		case "video":
+			out = append(out, event.Segment{Type: event.SegmentVideo, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
+		case "file":
+			out = append(out, event.Segment{Type: event.SegmentFile, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"])), Name: rawString(s.Data["name"])})
+		}
+	}
+	if len(out) == 0 && rawMessage != "" {
+		out = append(out, event.Segment{Type: event.SegmentText, Text: rawMessage})
+	}
+	return out, mentions, directed
+}
+
+func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
+	if len(segs) == 0 {
+		return nil, errors.New("onebot: empty message")
+	}
+	out := make([]map[string]any, 0, len(segs))
+	for _, s := range segs {
+		switch s.Type {
+		case event.SegmentText:
+			out = append(out, map[string]any{"type": "text", "data": map[string]any{"text": s.Text}})
+		case event.SegmentImage:
+			out = append(out, map[string]any{"type": "image", "data": map[string]any{"file": s.URL}})
+		case event.SegmentReply:
+			out = append(out, map[string]any{"type": "reply", "data": map[string]any{"id": s.ReplyToID}})
+		case event.SegmentMention:
+			out = append(out, map[string]any{"type": "at", "data": map[string]any{"qq": s.UserID}})
+		case event.SegmentFile:
+			out = append(out, map[string]any{"type": "file", "data": map[string]any{"file": s.URL, "name": s.Name}})
+		default:
+			return nil, fmt.Errorf("onebot: unsupported segment %s", s.Type)
+		}
+	}
+	return out, nil
+}
+
+func rawString(raw jsonx.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if jsonx.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var n int64
+	if jsonx.Unmarshal(raw, &n) == nil {
+		return strconv.FormatInt(n, 10)
+	}
+	return strings.Trim(string(raw), `"`)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func role(s string) event.GroupRole {
+	switch s {
+	case "owner":
+		return event.GroupRoleOwner
+	case "admin":
+		return event.GroupRoleAdmin
+	case "member":
+		return event.GroupRoleMember
+	default:
+		return event.GroupRoleUnknown
+	}
+}
