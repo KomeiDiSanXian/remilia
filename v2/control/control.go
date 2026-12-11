@@ -1,0 +1,247 @@
+// Package control 提供 v2 的 admin HTTP API 与 Prometheus metrics。
+//
+// 只读：账号/租约/积压/健康状态；不做写操作，避免 admin 面成为第二个副作用源。
+package control
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+)
+
+// Config 是 admin server 配置。
+type Config struct {
+	// Node 是节点标识，写入响应与 metrics label。
+	Node string
+	// Version 是构建版本，可为空。
+	Version string
+	// Addr 是监听地址，如 127.0.0.1:8090。
+	Addr string
+	// Token 非空时要求 Authorization: Bearer <token>（/healthz、/readyz 除外）。
+	Token string
+	// Accounts 返回当前 owner 账号；默认返回空。
+	Accounts func() []runtime.AccountStatus
+	// Ready 可选；返回非 nil 时 /readyz 为 503。
+	Ready func(context.Context) error
+	// Registry 可选；默认新建独立 registry。
+	Registry *prometheus.Registry
+}
+
+// Server 是 admin HTTP server。
+type Server struct {
+	cfg      Config
+	registry *prometheus.Registry
+	started  time.Time
+
+	mu   sync.Mutex
+	http *http.Server
+	ln   net.Listener
+}
+
+// New 创建 admin server，但不监听端口。
+func New(cfg Config) (*Server, error) {
+	if cfg.Addr == "" {
+		return nil, errors.New("control: addr is required")
+	}
+	if cfg.Node == "" {
+		return nil, errors.New("control: node is required")
+	}
+	if cfg.Accounts == nil {
+		cfg.Accounts = func() []runtime.AccountStatus { return nil }
+	}
+	registry := cfg.Registry
+	if registry == nil {
+		registry = prometheus.NewRegistry()
+	}
+	s := &Server{cfg: cfg, registry: registry, started: time.Now()}
+	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.Accounts)
+	if err := registry.Register(collector); err != nil {
+		var already prometheus.AlreadyRegisteredError
+		if !errors.As(err, &already) {
+			return nil, fmt.Errorf("control: register metrics: %w", err)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
+	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{
+		ErrorHandling: promhttp.ContinueOnError,
+	}))
+	s.http = &http.Server{
+		Handler:           s.auth(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	return s, nil
+}
+
+// Start 监听端口并在后台服务。
+func (s *Server) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln != nil {
+		return errors.New("control: already started")
+	}
+	ln, err := net.Listen("tcp", s.cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("control: listen: %w", err)
+	}
+	s.ln = ln
+	go func() {
+		_ = s.http.Serve(ln)
+	}()
+	return nil
+}
+
+// Addr 返回实际监听地址（支持 :0）。
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+// Stop 优雅关闭。
+func (s *Server) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	ln := s.ln
+	s.ln = nil
+	s.mu.Unlock()
+	if ln == nil {
+		return nil
+	}
+	return s.http.Shutdown(ctx)
+}
+
+func (s *Server) auth(next http.Handler) http.Handler {
+	if s.cfg.Token == "" {
+		return next
+	}
+	token := []byte(s.cfg.Token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), token) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:        "ok",
+		Node:          s.cfg.Node,
+		Version:       s.cfg.Version,
+		UptimeSeconds: time.Since(s.started).Seconds(),
+	})
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Ready != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.cfg.Ready(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "not_ready",
+				"error":  err.Error(),
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) handleAccounts(w http.ResponseWriter, _ *http.Request) {
+	accounts := append([]runtime.AccountStatus(nil), s.cfg.Accounts()...)
+	sort.Slice(accounts, func(i, j int) bool {
+		return accounts[i].Account.Key() < accounts[j].Account.Key()
+	})
+	writeJSON(w, http.StatusOK, accountsResponse{
+		Node:        s.cfg.Node,
+		Version:     s.cfg.Version,
+		GeneratedAt: time.Now().UTC(),
+		Accounts:    accounts,
+	})
+}
+
+func (s *Server) handleLeases(w http.ResponseWriter, _ *http.Request) {
+	accounts := append([]runtime.AccountStatus(nil), s.cfg.Accounts()...)
+	sort.Slice(accounts, func(i, j int) bool {
+		return accounts[i].Account.Key() < accounts[j].Account.Key()
+	})
+	leases := make([]LeaseStatus, 0, len(accounts))
+	for _, st := range accounts {
+		leases = append(leases, LeaseStatus{
+			Key:     "account/" + st.Account.Key(),
+			Owner:   st.Owner,
+			Epoch:   st.Epoch,
+			Expires: st.LeaseExpires,
+		})
+	}
+	writeJSON(w, http.StatusOK, leasesResponse{
+		Node:        s.cfg.Node,
+		GeneratedAt: time.Now().UTC(),
+		Leases:      leases,
+	})
+}
+
+type healthResponse struct {
+	Status        string  `json:"status"`
+	Node          string  `json:"node"`
+	Version       string  `json:"version,omitempty"`
+	UptimeSeconds float64 `json:"uptime_seconds"`
+}
+
+type accountsResponse struct {
+	Node        string                  `json:"node"`
+	Version     string                  `json:"version,omitempty"`
+	GeneratedAt time.Time               `json:"generated_at"`
+	Accounts    []runtime.AccountStatus `json:"accounts"`
+}
+
+// LeaseStatus 是 admin API 暴露的租约视图。
+type LeaseStatus struct {
+	Key     string    `json:"key"`
+	Owner   string    `json:"owner"`
+	Epoch   uint64    `json:"epoch"`
+	Expires time.Time `json:"expires"`
+}
+
+type leasesResponse struct {
+	Node        string        `json:"node"`
+	GeneratedAt time.Time     `json:"generated_at"`
+	Leases      []LeaseStatus `json:"leases"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	raw, err := jsonx.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"error":"encode"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}

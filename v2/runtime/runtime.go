@@ -107,6 +107,14 @@ func (r *Runtime) SetEpoch(epoch uint64) { r.epoch.Store(epoch) }
 // Epoch 返回当前 fencing epoch。
 func (r *Runtime) Epoch() uint64 { return r.epoch.Load() }
 
+// SpoolStats 返回 spool 计数快照。
+func (r *Runtime) SpoolStats() spool.Stats {
+	if r.cfg.Spool == nil {
+		return spool.Stats{}
+	}
+	return r.cfg.Spool.Stats()
+}
+
 // Start 先连接 source（不启动读取循环），再 replay 未提交记录，最后开始消费。
 //
 // 这样 replay 产生的效果可以走已建立的发送连接，同时避免 replay 与新事件

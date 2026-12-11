@@ -8,17 +8,18 @@ v2 是面向“多账号 × 多实例”的运行时重构；v1 继续维护，v
 - [35 — v2 接口决策（ADR）](../docs/notes/35-v2-interface-decisions.md)
 - [36 — v2 MVP 实施计划](../docs/notes/36-v2-mvp-plan.md)
 
-## 当前阶段（M0）
-
-M0 只冻结接口与内存实现，不接真实平台：
+## 已实现（M0–M3 主体 + M4/M5 首片）
 
 - `identity`：账号/租户/实例标识
 - `event`：wire 事件、`DedupKey`、`Seq`、JSON codec
-- `effect`：效果与幂等键
-- `transport`：`Source`/`Codec`/`Sink` 接口 + mock
-- `spool`：接口 + 内存实现
-- `lease`：接口 + 内存实现（fencing epoch）
-- `state`：接口 + 内存实现（CAS/TTL）
+- `effect`：效果与幂等键、内存 outbox、`fileoutbox`（fsync + commit 帧 + replay）
+- `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向 WS
+- `spool`：接口 + 内存、WAL、Redis Streams（commit 水位 + done）
+- `lease`：接口 + 内存、Redis（standard）、etcd（strict）、K8s（strict）、本地文件锁
+- `state`：接口 + 内存、Redis `DedupStore`
+- `runtime`：`AccountRuntime`、有界 `ChatRunner`、`AccountManager`（续租/self-fence/接管）
+- `engine`：同步 `Engine`
+- `plugin`：Manifest/Registry/Scope 校验、Account Host；内置 `ping`、`permission`
 
 ## 测试
 
@@ -28,20 +29,39 @@ go test -count=1 -race -shuffle=on ./...
 go vet ./...
 ```
 
-## 运行 all-in-one（OneBot 反向 WS）
+Redis/etcd 集成测试通过 `REDIS_URL` / `ETCD_ENDPOINTS` 启用，未设置时跳过。
+
+## 运行（多账号 node）
 
 ```bash
 cd v2
-go run ./cmd/remilia \
-  --account=10001 \
-  --listen=127.0.0.1:8080 \
-  --spool-dir=data/spool \
-  --outbox-dir=data/outbox
+cp config.v2.example.yaml config.v2.yaml
+go run ./cmd/remilia --config=config.v2.yaml
 ```
 
-然后在 OneBot 实现（NapCat/Lagrange 等）里配置反向 WS 地址
-`ws://127.0.0.1:8080/`；`/ping` 会回复 `pong`。当前是单账号、单进程模式，
-spool 使用本地 WAL，outbox 使用本地 fileoutbox。
+在 OneBot 实现（NapCat/Lagrange 等）里把每个账号的反向 WS 指向配置中的
+`onebot.listen`；`/ping` 会回复 `pong`。
+
+`ha.lease.backend` 支持 `memory`、`file`、`redis`、`etcd`、`k8s`；
+`ha.spool.backend` 支持 `wal`、`redis`。`file` 仅用于单机多进程互斥，
+`memory`/`wal` 是单进程模式；跨机 HA 用 `etcd`/`k8s` + `redis` spool。
+
+注意：当前 `mode: node` 仍使用本地 `fileoutbox`，kill -9 存在效果丢失/重复
+窗口；共享 outbox（#80）落地前不承诺跨机 no-loss。
+
+## Admin API 与 metrics
+
+配置 `admin.listen` 后启动只读管理面（默认不启用）：
+
+- `GET /healthz`：进程存活；
+- `GET /readyz`：就绪（可挂 readiness hook）；
+- `GET /api/v1/accounts`：owner 账号、`owner`、`epoch`、租约过期时间、spool 计数；
+- `GET /api/v1/leases`：租约视图；
+- `GET /metrics`：Prometheus 文本，含 `remilia_v2_account_owned`、
+  `remilia_v2_lease_epoch`、`remilia_v2_spool_pending`、`remilia_v2_build_info`，
+  label 为 `node/tenant/platform/account`。
+
+设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`。
 
 ## 约束
 

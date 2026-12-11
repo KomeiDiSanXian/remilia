@@ -13,11 +13,18 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
 
-// Config 是 v2 all-in-one/node 的配置。
+// Config 是 v2 节点/账号配置。
 type Config struct {
 	Node     NodeConfig      `yaml:"node"`
 	Accounts []AccountConfig `yaml:"accounts"`
 	HA       HAConfig        `yaml:"ha"`
+	Admin    AdminConfig     `yaml:"admin"`
+}
+
+// AdminConfig 是 admin API/metrics 配置。
+type AdminConfig struct {
+	Listen string `yaml:"listen"`
+	Token  string `yaml:"token"`
 }
 
 // NodeConfig 是节点标识。
@@ -50,13 +57,14 @@ type HAConfig struct {
 
 // LeaseConfig 是租约配置。
 type LeaseConfig struct {
-	Backend   string   `yaml:"backend"` // memory | redis | etcd | k8s
+	Backend   string   `yaml:"backend"` // memory | file | redis | etcd | k8s
 	Addr      string   `yaml:"addr"`
 	Username  string   `yaml:"username"`
 	Password  string   `yaml:"password"`
 	Endpoints []string `yaml:"endpoints"`
 	Namespace string   `yaml:"namespace"`
 	Prefix    string   `yaml:"prefix"`
+	Dir       string   `yaml:"dir"`
 	TTL       string   `yaml:"ttl"`
 	Renew     string   `yaml:"renew"`
 	Grace     string   `yaml:"grace"`
@@ -109,6 +117,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"
+	}
+	if c.HA.Lease.Dir == "" {
+		c.HA.Lease.Dir = filepath.Join("data", "lease")
 	}
 	if c.HA.Lease.TTL == "" {
 		c.HA.Lease.TTL = "10s"
@@ -173,7 +184,7 @@ func (c *Config) validate() error {
 		seen[ref.Key()] = struct{}{}
 	}
 	switch c.HA.Lease.Backend {
-	case "memory", "redis", "etcd", "k8s":
+	case "memory", "file", "redis", "etcd", "k8s":
 	default:
 		return fmt.Errorf("config: unsupported lease backend %q", c.HA.Lease.Backend)
 	}
@@ -181,6 +192,9 @@ func (c *Config) validate() error {
 	case "wal", "redis":
 	default:
 		return fmt.Errorf("config: unsupported spool backend %q", c.HA.Spool.Backend)
+	}
+	if c.Admin.Token != "" && c.Admin.Listen == "" {
+		return errors.New("config: admin.token requires admin.listen")
 	}
 	for _, s := range []string{c.HA.Lease.TTL, c.HA.Lease.Renew, c.HA.Lease.Grace} {
 		if _, err := time.ParseDuration(s); err != nil {

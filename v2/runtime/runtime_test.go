@@ -242,6 +242,13 @@ func TestAccountManagerLifecycle(t *testing.T) {
 	if got := len(m.Accounts()); got != 2 {
 		t.Fatalf("Accounts = %d, want 2", got)
 	}
+	statuses := m.Status()
+	if len(statuses) != 2 || statuses[0].Account.Account != "a" || statuses[0].Epoch == 0 || statuses[0].Owner == "" {
+		t.Fatalf("unexpected statuses: %+v", statuses)
+	}
+	if statuses[0].LeaseExpires.IsZero() {
+		t.Fatalf("missing lease expiry: %+v", statuses[0])
+	}
 
 	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
 	if err != nil {

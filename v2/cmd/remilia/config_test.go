@@ -63,3 +63,16 @@ accounts:
 		t.Fatal("expected duplicate account to fail")
 	}
 }
+
+func TestLoadConfigRejectsTokenWithoutAdmin(t *testing.T) {
+	path := writeConfig(t, `
+admin:
+  token: secret
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("expected admin token without listen to fail")
+	}
+}
