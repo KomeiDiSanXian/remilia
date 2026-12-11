@@ -102,7 +102,12 @@ func New(cfg Config) (*Runtime, error) {
 func (r *Runtime) Account() identity.AccountRef { return r.cfg.Account }
 
 // SetEpoch 在 Start 之前设置当前 lease fencing epoch。
-func (r *Runtime) SetEpoch(epoch uint64) { r.epoch.Store(epoch) }
+func (r *Runtime) SetEpoch(epoch uint64) {
+	r.epoch.Store(epoch)
+	if s, ok := r.cfg.Outbox.(effect.EpochSetter); ok {
+		s.SetEpoch(epoch)
+	}
+}
 
 // Epoch 返回当前 fencing epoch。
 func (r *Runtime) Epoch() uint64 { return r.epoch.Load() }
@@ -143,6 +148,17 @@ func (r *Runtime) Start(ctx context.Context) error {
 		if err := src.Connect(sourceCtx); err != nil {
 			r.cleanupStart()
 			return fmt.Errorf("runtime: connect source: %w", err)
+		}
+	}
+
+	// outbox 可能重放旧效果，必须在 source 连接建立之后启动。
+	if starter, ok := r.cfg.Outbox.(effect.Starter); ok {
+		if setter, ok := r.cfg.Outbox.(effect.EpochSetter); ok {
+			setter.SetEpoch(r.Epoch())
+		}
+		if err := starter.Start(ctx); err != nil {
+			r.cleanupStart()
+			return fmt.Errorf("runtime: start outbox: %w", err)
 		}
 	}
 
