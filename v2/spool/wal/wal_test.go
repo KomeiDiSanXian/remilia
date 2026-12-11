@@ -1,0 +1,188 @@
+package wal
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+func delivery(receipt string) transport.Delivery {
+	return transport.Delivery{
+		Receipt: transport.Receipt(receipt),
+		Raw:     transport.RawEvent{Payload: []byte(receipt)},
+	}
+}
+
+func TestAppendDedupReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("a")); err != nil {
+		t.Fatalf("Append a: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("b")); err != nil {
+		t.Fatalf("Append b: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("a")); err != nil {
+		t.Fatalf("Append duplicate: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	items, err := w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d, want 2", len(items))
+	}
+	if items[0].Seq != 1 || items[1].Seq != 2 {
+		t.Fatalf("unexpected seq: %d %d", items[0].Seq, items[1].Seq)
+	}
+	if _, err := w.Append(ctx, delivery("c")); err != nil {
+		t.Fatalf("Append c: %v", err)
+	}
+	items, err = w.Read(ctx, "2")
+	if err != nil {
+		t.Fatalf("Read after append: %v", err)
+	}
+	if len(items) != 1 || items[0].Receipt != "c" || items[0].Seq != 3 {
+		t.Fatalf("unexpected delivery: %+v", items)
+	}
+}
+
+func TestCommitReplayReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, r := range []string{"a", "b", "c"} {
+		if _, err := w.Append(ctx, delivery(r)); err != nil {
+			t.Fatalf("Append(%s): %v", r, err)
+		}
+	}
+	if err := w.Commit(ctx, "b"); err != nil {
+		t.Fatalf("Commit b: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	ch, err := w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var got []transport.Receipt
+	for d := range ch {
+		got = append(got, d.Receipt)
+	}
+	if len(got) != 1 || got[0] != "c" {
+		t.Fatalf("unexpected replay: %v", got)
+	}
+	if err := w.Commit(ctx, "c"); err != nil {
+		t.Fatalf("Commit c: %v", err)
+	}
+	ch, err = w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay after commit: %v", err)
+	}
+	for range ch {
+		t.Fatal("expected no pending deliveries")
+	}
+}
+
+func TestTruncatedTail(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("a")); err != nil {
+		t.Fatalf("Append a: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("b")); err != nil {
+		t.Fatalf("Append b: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	path := filepath.Join(dir, "wal.log")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if err := os.Truncate(path, info.Size()-3); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Open after truncate: %v", err)
+	}
+	defer w.Close()
+	items, err := w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 1 || items[0].Receipt != "a" {
+		t.Fatalf("unexpected items: %+v", items)
+	}
+	if _, err := w.Append(ctx, delivery("c")); err != nil {
+		t.Fatalf("Append c: %v", err)
+	}
+	items, err = w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read after append: %v", err)
+	}
+	if len(items) != 2 || items[1].Receipt != "c" || items[1].Seq != 2 {
+		t.Fatalf("unexpected items after append: %+v", items)
+	}
+}
+
+func TestClosed(t *testing.T) {
+	ctx := context.Background()
+	w, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("a")); err != ErrClosed {
+		t.Fatalf("Append after close = %v, want ErrClosed", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestEmptyReceipt(t *testing.T) {
+	w, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer w.Close()
+	if _, err := w.Append(context.Background(), transport.Delivery{}); err != ErrEmptyReceipt {
+		t.Fatalf("Append empty receipt = %v, want ErrEmptyReceipt", err)
+	}
+}
