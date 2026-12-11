@@ -38,18 +38,18 @@ func NewMemory() *Memory {
 }
 
 // Append 按 Receipt 去重并分配单调 Seq。
-func (m *Memory) Append(ctx context.Context, d transport.Delivery) (transport.Receipt, error) {
+func (m *Memory) Append(ctx context.Context, d transport.Delivery) (Stored, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return Stored{}, err
 	}
 	if d.Receipt == "" {
-		return "", ErrEmptyReceipt
+		return Stored{}, ErrEmptyReceipt
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.byReceipt[d.Receipt]; ok {
 		m.stats.Deduped++
-		return existing.delivery.Receipt, nil
+		return Stored{Receipt: existing.delivery.Receipt, Seq: existing.delivery.Seq, Pos: existing.delivery.Pos}, nil
 	}
 	m.nextSeq++
 	d.Seq = m.nextSeq
@@ -58,7 +58,7 @@ func (m *Memory) Append(ctx context.Context, d transport.Delivery) (transport.Re
 	m.entries = append(m.entries, e)
 	m.byReceipt[d.Receipt] = e
 	m.stats.Appended++
-	return d.Receipt, nil
+	return Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}, nil
 }
 
 // Read 返回 Pos 大于 from 的记录；from 为空表示从头读。

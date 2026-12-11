@@ -96,7 +96,7 @@ tools/pluginlint/          # 可选 AST 检查
 - `v2/spool/wal`：append/fsync/组提交/commit/replay/配额；`Pos` 与平台 `Cursor` 分离；
 - `v2/spool/redisstream`：Lua 原子 dedup+seq+XADD；自定义 `XRANGE`/`XREAD` 游标；连续 commit 水位 + `done` ZSET 支持乱序提交；
 - `v2/transport/webhook`：验签钩子、`Append` 后 200、503 背压、per-account readiness；
-- 两层去重：`Spool.Append` 原子去重 + `DedupStore.Claim`；claim key 嵌入 lease epoch；
+- 两层去重：`Spool.Append` 原子去重 + `DedupStore.Claim`；claim key 嵌入 lease epoch；`Append` 返回 `Stored{Receipt,Seq,Pos}`，调用方用它填充事件/效果位置；
 - 崩溃恢复：启动时扫描/重放。
 
 **验收**

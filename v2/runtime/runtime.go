@@ -168,7 +168,7 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 }
 
 func (r *Runtime) handleDelivery(ctx context.Context, src transport.Source, d transport.Delivery) {
-	receipt, err := r.cfg.Spool.Append(ctx, d)
+	stored, err := r.cfg.Spool.Append(ctx, d)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: spool append: %w", err))
 		_ = src.Nack(ctx, d.Receipt, err)
@@ -177,17 +177,19 @@ func (r *Runtime) handleDelivery(ctx context.Context, src transport.Source, d tr
 	if err := src.Ack(ctx, d.Receipt); err != nil {
 		r.report(fmt.Errorf("runtime: source ack: %w", err))
 	}
+	d.Seq = stored.Seq
+	d.Pos = stored.Pos
 	e, err := r.cfg.Codec.Decode(d)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
-		_ = r.cfg.Spool.Commit(ctx, receipt)
+		_ = r.cfg.Spool.Commit(ctx, stored.Receipt)
 		return
 	}
 	if e.Seq == 0 {
-		e.Seq = d.Seq
+		e.Seq = stored.Seq
 	}
 	if e.DedupKey == "" {
-		e.DedupKey = string(d.Receipt)
+		e.DedupKey = string(stored.Receipt)
 	}
 	if err := r.chats.Submit(ctx, e); err != nil {
 		r.report(fmt.Errorf("runtime: submit: %w", err))

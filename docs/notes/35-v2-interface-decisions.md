@@ -88,8 +88,14 @@ type Delivery struct {
     Cursor  *Cursor  // 平台游标（Telegram offset 等），有序流才有
 }
 
+type Stored struct {
+    Receipt Receipt
+    Seq     uint64
+    Pos     Pos
+}
+
 type Spool interface {
-    Append(ctx context.Context, d Delivery) (Receipt, error) // 返回前必须 durable
+    Append(ctx context.Context, d Delivery) (Stored, error) // 返回前必须 durable
     Read(ctx context.Context, from Pos) ([]Delivery, error)
     Commit(ctx context.Context, receipt string) error
     Replay(ctx context.Context) (<-chan Delivery, error)
@@ -99,7 +105,7 @@ type Spool interface {
 
 语义：
 
-- **webhook**：解析/验签 → 构造 `Delivery` → `Spool.Append` → 返回 200。`Append` 返回前必须根据配置完成本地 fsync 或远程持久化；失败返回 503，让平台重投。`Seq`/`Pos` 由 spool 后端分配并持久化：本地 WAL 是单写者，远程 spool 用 stream ID / sequence。
+- **webhook**：解析/验签 → 构造 `Delivery` → `Spool.Append` → 返回 200。`Append` 返回前必须根据配置完成本地 fsync 或远程持久化；失败返回 503，让平台重投。`Seq`/`Pos` 由 spool 后端分配并持久化：本地 WAL 是单写者，远程 spool 用 stream ID / sequence。`Append` 必须返回 `Stored{Receipt,Seq,Pos}`，调用方用它填充 `Event.Seq`/`Effect.Seq`；只返回 receipt 会让效果排序失去位置。
 - **polling/WS**：读取 → `Spool.Append` → `Source.Ack`（推进平台游标）→ 处理 → `Spool.Commit`。`Cursor` 是平台 offset；`Pos` 是 spool 位置，两者不能混用。
 - **重复投递**：`Append` 必须以 `Receipt` 为唯一键**原子去重**（唯一索引 / SETNX / Lua）；已存在直接返回成功（webhook 返回 200），不重复写、不重新分配 `Seq`。
 - **两层去重**：入口去重由 `Spool.Append` 负责；处理去重由 worker 在 `Append` 之后调用 `DedupStore.Claim` 负责。顺序不能反：先 claim 再 append，一旦 append 失败，重试会被误判为“已收”而丢消息。
