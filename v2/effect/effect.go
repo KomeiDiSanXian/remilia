@@ -37,6 +37,7 @@ type Effect struct {
 	Ordinal  int        `json:"ordinal,omitempty"`
 	ShardKey string     `json:"shard_key"`
 	Seq      uint64     `json:"seq,omitempty"`
+	Epoch    uint64     `json:"epoch,omitempty"`    // 当前 lease fencing epoch
 	ReplyTo  string     `json:"reply_to,omitempty"` // 原事件的 DedupKey
 	Action   Action     `json:"action"`
 	Chat     event.Chat `json:"chat"`

@@ -247,6 +247,7 @@ type Effect struct {
     Ordinal  int
     ShardKey string // chat key，为 A2 预留
     Seq      uint64
+    Epoch    uint64 // 当前 lease fencing epoch，gateway 拒绝旧 owner
     ReplyTo  string // 原事件的 DedupKey（稳定），gateway 据此取被动票据
     Action   Action
     Message  OutboundMessage
