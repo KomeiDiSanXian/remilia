@@ -75,10 +75,16 @@ func (m Manifest) Validate() error {
 }
 
 // Descriptor 是插件工厂产出的描述符。
+//
+// 生命周期：Setup(Prepare) → Activate → Deactivate → Teardown。
+// Setup 可在 standby 执行（只构造，不连接、不起定时器、不发消息）；
+// Activate 只在拿到租约/成为 leader 后执行。
 type Descriptor struct {
-	Manifest Manifest
-	Setup    func(*Context) (any, error)
-	Teardown func(*Context) error
+	Manifest   Manifest
+	Setup      func(*Context) (any, error)
+	Activate   func(*Context) error
+	Deactivate func(*Context) error
+	Teardown   func(*Context) error
 }
 
 // Factory 每次实例化返回一个全新的 Descriptor；不得捕获共享可变状态。

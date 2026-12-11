@@ -30,6 +30,8 @@ type HostConfig struct {
 	Emitter  effect.Emitter
 	State    state.Store
 	Engine   *engine.Engine
+	// Resolver 解析更宽 scope 的依赖（如 Account 依赖 Node/Cluster）。
+	Resolver Resolver
 }
 
 // Host 管理某个 scope 下的插件实例。
@@ -40,7 +42,9 @@ type Host struct {
 	instances map[string]any
 	descs     map[string]*Descriptor
 	order     []string
-	started   bool
+	active    []string
+	prepared  bool
+	activated bool
 }
 
 // NewHost 创建并校验 Host。
@@ -66,55 +70,185 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}, nil
 }
 
-// Start 按依赖顺序 Setup 所有同 scope 插件。
-func (h *Host) Start(ctx context.Context) error {
+// Prepare 按依赖顺序 Setup 所有同 scope 插件，但不 Activate。
+// standby 可安全调用：插件不得在 Setup 中连接、起定时器或发消息。
+func (h *Host) Prepare(ctx context.Context) error {
 	h.mu.Lock()
-	if h.started {
+	if h.prepared {
 		h.mu.Unlock()
-		return errors.New("plugin: host already started")
+		return errors.New("plugin: host already prepared")
 	}
-	h.started = true
+	h.prepared = true
 	h.mu.Unlock()
 
 	names, err := h.orderNames()
 	if err != nil {
+		h.reset()
+		return err
+	}
+	if err := h.checkExternal(names); err != nil {
+		h.reset()
 		return err
 	}
 	var started []string
 	for _, name := range names {
 		f, ok := h.cfg.Registry.factory(name)
 		if !ok {
+			h.rollbackSetup(started)
 			return fmt.Errorf("plugin: factory %q missing", name)
 		}
 		d := f()
 		if d == nil {
+			h.rollbackSetup(started)
 			return fmt.Errorf("plugin: factory %q returned nil", name)
 		}
-		pctx := h.contextFor(name)
-		inst, err := d.Setup(pctx)
+		inst, err := d.Setup(h.contextFor(name))
 		if err != nil {
-			_ = h.teardown(started)
+			h.rollbackSetup(started)
 			return fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
+		h.mu.Lock()
 		h.instances[name] = inst
 		h.descs[name] = d
+		h.mu.Unlock()
 		started = append(started, name)
 	}
+	h.mu.Lock()
 	h.order = started
+	h.mu.Unlock()
 	return nil
 }
 
-// Stop 逆序 Teardown。
+// Activate 按依赖顺序激活已 Prepare 的插件。
+func (h *Host) Activate(ctx context.Context) error {
+	h.mu.Lock()
+	if !h.prepared {
+		h.mu.Unlock()
+		return errors.New("plugin: host is not prepared")
+	}
+	if h.activated {
+		h.mu.Unlock()
+		return errors.New("plugin: host already activated")
+	}
+	h.activated = true
+	order := append([]string(nil), h.order...)
+	h.mu.Unlock()
+
+	for _, name := range order {
+		d := h.descs[name]
+		if d != nil && d.Activate != nil {
+			if err := d.Activate(h.contextFor(name)); err != nil {
+				h.deactivateActive()
+				_ = h.teardown(order)
+				h.reset()
+				return fmt.Errorf("plugin: activate %q: %w", name, err)
+			}
+		}
+		h.mu.Lock()
+		h.active = append(h.active, name)
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+// Start 等价于 Prepare + Activate。
+func (h *Host) Start(ctx context.Context) error {
+	if err := h.Prepare(ctx); err != nil {
+		return err
+	}
+	return h.Activate(ctx)
+}
+
+// checkExternal 确保所有更宽 scope 的依赖在启动前可解析。
+func (h *Host) checkExternal(names []string) error {
+	for _, name := range names {
+		m, ok := h.cfg.Registry.Manifest(name)
+		if !ok {
+			return fmt.Errorf("plugin: manifest %q missing", name)
+		}
+		for _, dep := range m.Deps {
+			dm, ok := h.cfg.Registry.Manifest(dep)
+			if !ok {
+				return fmt.Errorf("plugin %s: missing dependency %q", name, dep)
+			}
+			if dm.Scope == h.cfg.Scope {
+				continue
+			}
+			if h.cfg.Resolver == nil {
+				return fmt.Errorf("plugin %s: dependency %q requires %s scope resolver", name, dep, dm.Scope)
+			}
+			if _, ok := h.cfg.Resolver.Resolve(dm.Scope, dep); !ok {
+				return fmt.Errorf("plugin %s: dependency %q (%s) is not started", name, dep, dm.Scope)
+			}
+		}
+	}
+	return nil
+}
+
+func (h *Host) rollbackSetup(started []string) {
+	_ = h.teardown(started)
+	h.reset()
+}
+
+func (h *Host) deactivateActive() {
+	h.mu.Lock()
+	active := append([]string(nil), h.active...)
+	h.mu.Unlock()
+	for i := len(active) - 1; i >= 0; i-- {
+		name := active[i]
+		d := h.descs[name]
+		if d != nil && d.Deactivate != nil {
+			_ = d.Deactivate(h.contextFor(name))
+		}
+	}
+	h.mu.Lock()
+	h.active = nil
+	h.mu.Unlock()
+}
+
+func (h *Host) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.instances = make(map[string]any)
+	h.descs = make(map[string]*Descriptor)
+	h.order = nil
+	h.active = nil
+	h.prepared = false
+	h.activated = false
+}
+
+// Stop 逆序 Deactivate，再逆序 Teardown。
 func (h *Host) Stop(ctx context.Context) error {
 	h.mu.Lock()
-	if !h.started {
+	if !h.prepared {
 		h.mu.Unlock()
 		return nil
 	}
-	h.started = false
 	order := append([]string(nil), h.order...)
+	active := append([]string(nil), h.active...)
+	h.prepared = false
+	h.activated = false
 	h.mu.Unlock()
-	return h.teardown(order)
+
+	var errs []error
+	for i := len(active) - 1; i >= 0; i-- {
+		name := active[i]
+		d := h.descs[name]
+		if d == nil || d.Deactivate == nil {
+			continue
+		}
+		if err := d.Deactivate(h.contextFor(name)); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
+		}
+	}
+	if err := h.teardown(order); err != nil {
+		errs = append(errs, err)
+	}
+	h.reset()
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 func (h *Host) teardown(order []string) error {
@@ -161,7 +295,8 @@ func (h *Host) orderNames() ([]string, error) {
 				return fmt.Errorf("plugin %s: missing dependency %q", name, dep)
 			}
 			if dm.Scope != h.cfg.Scope {
-				return fmt.Errorf("plugin %s: dependency %q has scope %s, host is %s", name, dep, dm.Scope, h.cfg.Scope)
+				// 更宽 scope 由 Resolver 提供，不在本 Host 启动。
+				continue
 			}
 			if err := visit(dep); err != nil {
 				return err
@@ -184,6 +319,14 @@ func (h *Host) contextFor(name string) *Context {
 	if m, ok := h.cfg.Registry.Manifest(name); ok {
 		for _, dep := range m.Deps {
 			if inst, ok := h.instances[dep]; ok {
+				services[dep] = inst
+				continue
+			}
+			dm, ok := h.cfg.Registry.Manifest(dep)
+			if !ok || h.cfg.Resolver == nil {
+				continue
+			}
+			if inst, ok := h.cfg.Resolver.Resolve(dm.Scope, dep); ok {
 				services[dep] = inst
 			}
 		}

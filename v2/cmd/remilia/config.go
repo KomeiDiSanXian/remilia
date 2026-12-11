@@ -53,6 +53,9 @@ type OneBotConfig struct {
 type HAConfig struct {
 	Lease LeaseConfig `yaml:"lease"`
 	Spool SpoolConfig `yaml:"spool"`
+	// ClusterLeader 为 true 时用同一 lease 后端竞选 cluster leader，
+	// 仅 leader 启动 Cluster 插件。
+	ClusterLeader bool `yaml:"cluster_leader"`
 }
 
 // LeaseConfig 是租约配置。
