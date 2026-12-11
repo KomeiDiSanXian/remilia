@@ -500,7 +500,7 @@ type ClusterRuntime struct { Plugins *PluginHost; Lease Lease }
 - Redis 同时覆盖 spool、dedup、lease、session，HA 部署只多一个依赖；
 - Streams 天然支持 `XADD`/`XRANGE`/`XTRIM`、ID 单调、按 ID 重放；
 - Lua 可以把“Receipt 去重 + Seq 分配 + XADD”做成一个原子操作；
-- Redis Cluster 下用 `{account}` hash tag 保证同账号 key 同槽。
+- Redis Cluster 下用 `{a:<account>}` hash tag 保证同账号 key 同槽。
 
 实现要点：
 
