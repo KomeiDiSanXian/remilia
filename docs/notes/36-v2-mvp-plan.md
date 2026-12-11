@@ -193,7 +193,7 @@ tools/pluginlint/          # 可选 AST 检查
 **交付物**
 
 - `v2/control`：配置加载/校验（`version`）、admin API（accounts/leases/shards/health）、metrics；
-- `v2/cmd/remilia`：all-in-one / node 两种启动；
+- `v2/cmd/remilia`：all-in-one / node 两种启动；YAML 配置、多账号 AccountManager、周期性 `Reconcile` 接管；
 - 迁移文档：v1 → v2 单账号灰度、回滚；
 - chaos 测试套件 + 性能基线。
 

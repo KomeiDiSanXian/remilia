@@ -1,13 +1,15 @@
-// Command remilia is the v2 all-in-one entrypoint for a single OneBot account.
+// Command remilia is the v2 all-in-one/node entrypoint.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -17,8 +19,14 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/lease"
+	"github.com/KomeiDiSanXian/remilia/v2/lease/etcdlease"
+	"github.com/KomeiDiSanXian/remilia/v2/lease/k8slease"
+	"github.com/KomeiDiSanXian/remilia/v2/lease/redislease"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -32,128 +40,236 @@ func main() {
 }
 
 func run() error {
-	var (
-		tenant    = flag.String("tenant", "default", "tenant id")
-		platform  = flag.String("platform", "onebot", "platform id")
-		account   = flag.String("account", "", "account id (required)")
-		listen    = flag.String("listen", "127.0.0.1:8080", "OneBot reverse WS listen address")
-		path      = flag.String("path", "/", "OneBot reverse WS path")
-		token     = flag.String("token", "", "OneBot reverse WS access token")
-		spoolDir  = flag.String("spool-dir", "data/spool", "local WAL spool dir")
-		outboxDir = flag.String("outbox-dir", "data/outbox", "local file outbox dir")
-		workers   = flag.Int("workers", 16, "chat workers")
-		queue     = flag.Int("queue", 64, "per-chat queue size")
-	)
+	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
 	flag.Parse()
-	if *account == "" {
-		return fmt.Errorf("--account is required")
-	}
-	accountRef := identity.AccountRef{Tenant: *tenant, Platform: *platform, Account: *account}
-	if err := accountRef.Validate(); err != nil {
+
+	cfg, err := LoadConfig(*configPath)
+	if err != nil {
 		return err
 	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
 
+	leases, closeLease, err := buildLease(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeLease() }()
+
+	byKey := make(map[string]AccountConfig, len(cfg.Accounts))
+	accounts := make([]identity.AccountRef, 0, len(cfg.Accounts))
+	for _, a := range cfg.Accounts {
+		ref := a.accountRef()
+		byKey[ref.Key()] = a
+		accounts = append(accounts, ref)
+	}
+
+	factory := func(account identity.AccountRef) (*runtime.Runtime, error) {
+		ac, ok := byKey[account.Key()]
+		if !ok {
+			return nil, fmt.Errorf("account %s not configured", account.Key())
+		}
+		return buildRuntime(ctx, cfg, ac)
+	}
+	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
+		Leases:         leases,
+		LeaseTTL:       duration(cfg.HA.Lease.TTL),
+		RenewInterval:  duration(cfg.HA.Lease.Renew),
+		SelfFenceGrace: duration(cfg.HA.Lease.Grace),
+		NewRuntime:     factory,
+		OnError:        func(err error) { log.Printf("[manager] %v", err) },
+	})
+	if err != nil {
+		return err
+	}
+	if err := mgr.Start(ctx, accounts); err != nil {
+		return err
+	}
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := mgr.Reconcile(ctx, accounts); err != nil && !errors.Is(err, runtime.ErrClosed) {
+					log.Printf("[manager] reconcile: %v", err)
+				}
+			}
+		}
+	}()
+	log.Printf("[remilia] v2 running: node=%s accounts=%d lease=%s spool=%s",
+		cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
+
+	<-ctx.Done()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stopCancel()
+	if err := mgr.Stop(stopCtx); err != nil {
+		return fmt.Errorf("stop: %w", err)
+	}
+	return nil
+}
+
+func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error, error) {
+	switch cfg.HA.Lease.Backend {
+	case "memory":
+		m := lease.NewMemory()
+		return m, func() error { m.Close(); return nil }, nil
+	case "redis":
+		a, err := redislease.Open(ctx, redislease.Config{
+			Addr:     cfg.HA.Lease.Addr,
+			Username: cfg.HA.Lease.Username,
+			Password: cfg.HA.Lease.Password,
+			Owner:    cfg.Node.ID,
+			Prefix:   cfg.HA.Lease.Prefix,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return a, a.Close, nil
+	case "etcd":
+		a, err := etcdlease.Open(ctx, etcdlease.Config{
+			Endpoints: cfg.HA.Lease.Endpoints,
+			Username:  cfg.HA.Lease.Username,
+			Password:  cfg.HA.Lease.Password,
+			Owner:     cfg.Node.ID,
+			Prefix:    cfg.HA.Lease.Prefix,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return a, a.Close, nil
+	case "k8s":
+		a, err := k8slease.New(k8slease.Config{Namespace: cfg.HA.Lease.Namespace, Owner: cfg.Node.ID})
+		if err != nil {
+			return nil, nil, err
+		}
+		return a, func() error { return nil }, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported lease backend %q", cfg.HA.Lease.Backend)
+	}
+}
+
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig) (*runtime.Runtime, error) {
+	account := ac.accountRef()
 	adapter, err := onebot.New(onebot.Config{
-		Account:     accountRef,
-		ListenAddr:  *listen,
-		Path:        *path,
-		AccessToken: *token,
+		Account:     account,
+		ListenAddr:  ac.OneBot.Listen,
+		Path:        ac.OneBot.Path,
+		AccessToken: ac.OneBot.Token,
 		APITimeout:  10 * time.Second,
 	})
 	if err != nil {
-		return fmt.Errorf("onebot: %w", err)
+		return nil, err
 	}
-
-	sp, err := wal.Open(*spoolDir)
+	sp, closeSpool, err := buildSpool(ctx, cfg, ac)
 	if err != nil {
-		return fmt.Errorf("spool: %w", err)
-	}
-	defer sp.Close()
-
-	outboxSend := func(ctx context.Context, e effect.Effect) error {
-		cmd, err := adapter.Encode(e)
-		if err != nil {
-			return err
-		}
-		_, err = adapter.Send(ctx, cmd)
-		return err
-	}
-	outbox, err := fileoutbox.Open(context.Background(), fileoutbox.Config{
-		Dir:         *outboxDir,
-		Workers:     8,
-		QueueSize:   256,
-		MaxAttempts: 3,
-		RetryDelay:  200 * time.Millisecond,
-		Send:        outboxSend,
-		OnError: func(e effect.Effect, err error) {
-			log.Printf("[outbox] effect %s failed: %v", e.DedupKey, err)
-		},
-		OnDeadLetter: func(e effect.Effect, err error) {
-			log.Printf("[outbox] effect %s dead-lettered: %v", e.DedupKey, err)
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("outbox: %w", err)
+		return nil, err
 	}
 
 	eng := engine.New()
 	registry := plugin.NewRegistry()
 	for _, factory := range []plugin.Factory{ping.New, permission.New} {
 		if err := registry.Register(factory); err != nil {
-			return fmt.Errorf("plugin register: %w", err)
+			_ = closeSpool()
+			return nil, err
 		}
 	}
 	host, err := plugin.NewHost(plugin.HostConfig{
 		Scope:    plugin.ScopeAccount,
-		Account:  &accountRef,
+		Account:  &account,
 		Registry: registry,
 		Engine:   eng,
 		State:    state.NewMemory(),
 	})
 	if err != nil {
-		return fmt.Errorf("plugin host: %w", err)
+		_ = closeSpool()
+		return nil, err
 	}
-	if err := host.Start(context.Background()); err != nil {
-		return fmt.Errorf("plugin start: %w", err)
+	if err := host.Start(ctx); err != nil {
+		_ = closeSpool()
+		return nil, err
 	}
-	defer func() { _ = host.Stop(context.Background()) }()
+
+	outbox, err := fileoutbox.Open(ctx, fileoutbox.Config{
+		Dir:         ac.OutboxDir,
+		Workers:     8,
+		QueueSize:   256,
+		MaxAttempts: 3,
+		RetryDelay:  200 * time.Millisecond,
+		Send: func(ctx context.Context, e effect.Effect) error {
+			cmd, err := adapter.Encode(e)
+			if err != nil {
+				return err
+			}
+			_, err = adapter.Send(ctx, cmd)
+			return err
+		},
+		OnError: func(e effect.Effect, err error) {
+			log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
+		},
+		OnDeadLetter: func(e effect.Effect, err error) {
+			log.Printf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
+		},
+	})
+	if err != nil {
+		_ = host.Stop(context.Background())
+		_ = closeSpool()
+		return nil, err
+	}
 
 	replay := true
 	rt, err := runtime.New(runtime.Config{
-		Account:           accountRef,
+		Account:           account,
 		Sources:           []transport.Source{adapter},
 		Codec:             adapter,
 		Spool:             sp,
 		Outbox:            outbox,
 		Handler:           eng,
 		Dedup:             state.NewMemoryDedup(),
-		Epoch:             1,
-		ChatWorkers:       *workers,
-		ChatQueueSize:     *queue,
+		ChatWorkers:       16,
+		ChatQueueSize:     64,
 		DispatchQueueSize: 1024,
 		ReplayOnStart:     &replay,
 		CloseOutbox:       true,
-		OnError: func(err error) {
-			log.Printf("[runtime] %v", err)
+		OnStop: func(ctx context.Context) error {
+			hostErr := host.Stop(ctx)
+			spoolErr := closeSpool()
+			return errors.Join(hostErr, spoolErr)
 		},
+		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
-		return err
-	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	if err := rt.Start(ctx); err != nil {
 		_ = outbox.Close(context.Background())
-		return fmt.Errorf("runtime start: %w", err)
+		_ = host.Stop(context.Background())
+		_ = closeSpool()
+		return nil, err
 	}
-	log.Printf("[remilia] v2 all-in-one running: account=%s listen=%s", accountRef.Key(), adapter.Addr())
-	<-ctx.Done()
+	return rt, nil
+}
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer stopCancel()
-	if err := rt.Stop(stopCtx); err != nil {
-		return fmt.Errorf("runtime stop: %w", err)
+func buildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool, func() error, error) {
+	switch cfg.HA.Spool.Backend {
+	case "wal":
+		if err := os.MkdirAll(filepath.Dir(ac.SpoolDir), 0o755); err != nil {
+			return nil, nil, err
+		}
+		s, err := wal.Open(ac.SpoolDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	case "redis":
+		s, err := redisstream.Open(ctx, redisstream.Config{
+			Account: ac.accountRef(),
+			Addr:    cfg.HA.Spool.Addr,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported spool backend %q", cfg.HA.Spool.Backend)
 	}
-	return nil
 }
