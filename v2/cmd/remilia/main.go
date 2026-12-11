@@ -11,11 +11,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
-	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -95,11 +97,26 @@ func run() error {
 	}
 
 	eng := engine.New()
-	ping := func(c *engine.Context) error {
-		return c.Reply(event.Segment{Type: event.SegmentText, Text: "pong"})
+	registry := plugin.NewRegistry()
+	for _, factory := range []plugin.Factory{ping.New, permission.New} {
+		if err := registry.Register(factory); err != nil {
+			return fmt.Errorf("plugin register: %w", err)
+		}
 	}
-	eng.OnCommand(event.KindGroupMessage, "ping").ID("builtin/ping/group").Handle(ping)
-	eng.OnCommand(event.KindPrivateMessage, "ping").ID("builtin/ping/private").Handle(ping)
+	host, err := plugin.NewHost(plugin.HostConfig{
+		Scope:    plugin.ScopeAccount,
+		Account:  &accountRef,
+		Registry: registry,
+		Engine:   eng,
+		State:    state.NewMemory(),
+	})
+	if err != nil {
+		return fmt.Errorf("plugin host: %w", err)
+	}
+	if err := host.Start(context.Background()); err != nil {
+		return fmt.Errorf("plugin start: %w", err)
+	}
+	defer func() { _ = host.Stop(context.Background()) }()
 
 	replay := true
 	rt, err := runtime.New(runtime.Config{
