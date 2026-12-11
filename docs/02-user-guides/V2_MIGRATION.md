@@ -1,0 +1,117 @@
+# v1 → v2 迁移与灰度手册
+
+v2 是独立 module、独立二进制，与 v1 不共享进程、配置或数据目录。迁移按
+「单账号灰度 → 观察 → 扩量 → 回滚」推进，任何一步都不要求停机迁移数据。
+
+## 1. 前置条件
+
+- Go 1.27（从源码构建时）。
+- OneBot 实现（NapCat / Lagrange 等）支持反向 WebSocket。
+- v2 配置：复制 `v2/config.v2.example.yaml` 为 `config.v2.yaml`。
+- v2 数据目录（`spool_dir` / `outbox_dir`）必须与 v1 的 `data/` 分开，例如
+  `data/v2/{tenant}/{platform}/{account}/`。
+- HA 模式额外需要 Redis；strict lease 需要 etcd 或 Kubernetes Lease 权限。
+
+## 2. 单账号映射
+
+v1 的一个平台账号对应 v2 的一个 `AccountRef`：
+
+| v1 | v2 |
+|---|---|
+| `bot.onebot` 的账号/连接配置 | `accounts[].onebot` + `accounts[].account` |
+| 平台启用列表 | `accounts[].platform: onebot`（当前只支持 OneBot） |
+| 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` |
+| 插件启用列表 | 编译期注册（`cmd/remilia` 当前内置 `ping`、`permission`） |
+
+示例（单账号、单进程）：
+
+```yaml
+node:
+  id: node-a
+
+accounts:
+  - tenant: default
+    platform: onebot
+    account: "10001"
+    onebot:
+      listen: "127.0.0.1:8080"
+      path: "/"
+      token: ""
+
+ha:
+  lease:
+    backend: memory       # 单进程
+  spool:
+    backend: wal
+```
+
+启动：
+
+```bash
+cd v2
+go run ./cmd/remilia --config=config.v2.yaml
+```
+
+把 OneBot 的反向 WS 地址从 v1 改到 `ws://127.0.0.1:8080/`，在群里发送
+`/ping`，确认收到 `pong`。
+
+## 3. 灰度步骤
+
+1. **停 v1 的单账号入口**：停止 v1 进程，或在 OneBot 侧断开该账号连接。
+2. **启动 v2 单账号**：先用 `ha.lease.backend: memory` / `file` + `spool: wal`，
+   确认入站、命令、出站、日志都正常。
+3. **观察**：至少 1–2 天，检查：
+   - 无重复回复（v1 与 v2 不要同时消费同一账号）；
+   - spool 积压（admin API 的 `/api/v1/accounts` 或日志）不持续增长；
+   - 进程重启后 `/ping` 仍可用。
+4. **扩量**：按账号逐个切换；多账号可用同一 v2 进程的 `accounts[]` 列表，
+   或每账号一个进程。
+5. **HA**：需要跨机接管时，再切到 `lease: etcd|k8s` + `spool: redis` +
+   Redis `DedupStore`；见第 5 节。
+
+## 4. 回滚
+
+1. 停 v2（SIGINT/SIGTERM），等待 lease 释放、outbox 排空。
+2. 确认 v2 进程退出（`ps`/服务管理器）。
+3. 把 OneBot 反向 WS 指回 v1，启动 v1。
+4. 不要把 v2 的 `spool_dir`/`outbox_dir` 指给 v1；两边数据格式不同。
+5. 如果 v2 写入了业务状态（插件 State），回滚前确认 v1 不依赖这些 key；
+   v2 状态 key 带 `v2` 前缀/独立命名空间时可直接保留。
+
+v2 的 at-least-once 语义意味着崩溃窗口内可能重复回复；OneBot 侧没有 gateway
+`DedupKey` 去重时，回滚后看到重复消息属于预期，不是数据损坏。
+
+## 5. HA 模式
+
+两台及以上节点：
+
+```yaml
+ha:
+  cluster_leader: true          # 需要 Cluster 插件时
+  lease:
+    backend: etcd               # 或 k8s；严格 fencing
+    endpoints: ["10.0.0.10:2379"]
+    ttl: 10s
+    renew: 3s
+    grace: 0s
+  spool:
+    backend: redis
+    addr: "10.0.0.20:6379"
+```
+
+- 账号 lease key 为 `account/{tenant}/{platform}/{account}`；`epoch` 随接管
+  单调递增，并注入 `DedupStore.Claim` 与 `Effect`。
+- standby 周期性 `Reconcile`；owner 崩溃后接管时间 = lease TTL + 轮询间隔。
+- planned handover 先 drain 再释放 lease，目标 < 2s。
+- **当前限制**：`mode: node` 仍使用本地 `fileoutbox`，跨机接管可能丢失/重复
+  未发送效果；在共享 outbox（#80）完成前，HA 只承诺 spool 不丢事件，不承诺
+  效果 no-loss。对 no-loss 有硬要求的账号请暂缓切 HA。
+
+## 6. 已知差异与限制
+
+- v2 目前只移植了 OneBot 反向 WS；v1 的其他平台适配器尚未移植。
+- 插件为编译期注册，没有 v1 的配置式插件启停/热重载。
+- 权限插件只提供服务接口，尚未接入命令分发的鉴权。
+- admin API 只读；没有配置热更新、灰度 API。
+- 原生插件必须无包级可变状态；可用 `go run ./v2/tools/pluginlint ./v2/builtin/...`
+  做初步检查（可选）。
