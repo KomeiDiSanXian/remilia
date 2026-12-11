@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/mock"
 )
@@ -83,6 +85,63 @@ func TestRuntimeIngestAndCommit(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestRuntimeDedupClaim(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	s := spool.NewMemory()
+	if _, err := s.Append(ctx, transport.Delivery{
+		Receipt: "r1",
+		Raw:     transport.RawEvent{Payload: []byte("chat-1")},
+	}); err != nil {
+		t.Fatalf("seed Append: %v", err)
+	}
+	var calls int
+	var mu sync.Mutex
+	dedup := state.NewMemoryDedup()
+	rt, err := New(Config{
+		Account:       account,
+		Sources:       []transport.Source{src},
+		Codec:         testCodec{},
+		Spool:         s,
+		Handler:       HandlerFunc(func(context.Context, event.Event) error { mu.Lock(); calls++; mu.Unlock(); return nil }),
+		Dedup:         dedup,
+		Epoch:         1,
+		ReplayOnStart: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(ctx)
+	deadline := time.Now().Add(time.Second)
+	for {
+		mu.Lock()
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("handler calls = %d, want 1", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
+		t.Fatal("duplicate Push failed")
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("duplicate delivery processed: calls=%d, want 1", calls)
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 func TestAccountManagerLifecycle(t *testing.T) {
 	ctx := context.Background()

@@ -107,6 +107,9 @@ type User struct {
 
 // Caps 是事件携带的显式能力，替代 v1 的接口断言。
 type Caps struct {
+	// MentionAware 为 true 时，Mentions/DirectedAtBot 是权威结果；
+	// 为 false 表示平台无法感知 @（v1 OnMentionedBot 的宽松语义）。
+	MentionAware  bool   `json:"mention_aware,omitempty"`
 	Edited        bool   `json:"edited,omitempty"`
 	DirectedAtBot bool   `json:"directed_at_bot,omitempty"`
 	Mentions      []User `json:"mentions,omitempty"`

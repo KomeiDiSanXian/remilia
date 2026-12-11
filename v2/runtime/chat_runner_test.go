@@ -97,6 +97,56 @@ func TestChatRunnerQueueFull(t *testing.T) {
 	_ = set.Close(ctx)
 }
 
+func TestChatRunnerSubmitWait(t *testing.T) {
+	ctx := context.Background()
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var order []uint64
+	set := NewChatRunnerSetWithWorkers(ctx, HandlerFunc(func(_ context.Context, e event.Event) error {
+		if e.Seq == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		mu.Lock()
+		order = append(order, e.Seq)
+		mu.Unlock()
+		return nil
+	}), 1, 1, nil)
+
+	if err := set.Submit(ctx, chatEvent("a", 1)); err != nil {
+		t.Fatalf("Submit 1: %v", err)
+	}
+	<-started
+	if err := set.Submit(ctx, chatEvent("a", 2)); err != nil {
+		t.Fatalf("Submit 2: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- set.SubmitWait(ctx, chatEvent("a", 3)) }()
+	select {
+	case err := <-done:
+		t.Fatalf("SubmitWait returned before space: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SubmitWait: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SubmitWait did not return")
+	}
+	if err := set.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 3 || order[0] != 1 || order[1] != 2 || order[2] != 3 {
+		t.Fatalf("order = %v, want [1 2 3]", order)
+	}
+}
+
 func TestChatRunnerCloseRejectsSubmit(t *testing.T) {
 	ctx := context.Background()
 	set := NewChatRunnerSet(ctx, HandlerFunc(func(context.Context, event.Event) error { return nil }), 1, nil)
