@@ -27,15 +27,18 @@ func TestAppendDedupAndSeq(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if r1 != "a" || r2 != "b" {
-		t.Fatalf("unexpected receipts: %q %q", r1, r2)
+	if r1.Receipt != "a" || r2.Receipt != "b" {
+		t.Fatalf("unexpected receipts: %q %q", r1.Receipt, r2.Receipt)
+	}
+	if r1.Seq != 1 || r2.Seq != 2 || r1.Pos != "1" || r2.Pos != "2" {
+		t.Fatalf("unexpected stored positions: %+v %+v", r1, r2)
 	}
 	r3, err := s.Append(ctx, delivery("a"))
 	if err != nil {
 		t.Fatalf("duplicate Append: %v", err)
 	}
-	if r3 != "a" {
-		t.Fatalf("duplicate receipt = %q, want a", r3)
+	if r3.Receipt != "a" || r3.Seq != 1 {
+		t.Fatalf("duplicate stored = %+v, want receipt a seq 1", r3)
 	}
 	items, err := s.Read(ctx, "")
 	if err != nil {

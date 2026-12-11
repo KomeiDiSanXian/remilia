@@ -203,30 +203,30 @@ func (w *WAL) loadCommit() error {
 }
 
 // Append 写入并 fsync 一条 delivery；按 receipt 去重。
-func (w *WAL) Append(ctx context.Context, d transport.Delivery) (transport.Receipt, error) {
+func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return spool.Stored{}, err
 	}
 	if d.Receipt == "" {
-		return "", ErrEmptyReceipt
+		return spool.Stored{}, ErrEmptyReceipt
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
-		return "", ErrClosed
+		return spool.Stored{}, ErrClosed
 	}
 	if e, ok := w.byReceipt[d.Receipt]; ok {
 		w.stats.Deduped++
-		return e.delivery.Receipt, nil
+		return spool.Stored{Receipt: e.delivery.Receipt, Seq: e.delivery.Seq, Pos: e.delivery.Pos}, nil
 	}
 	d.Seq = w.nextSeq + 1
 	d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
 	payload, err := jsonx.Marshal(d)
 	if err != nil {
-		return "", fmt.Errorf("wal: encode delivery: %w", err)
+		return spool.Stored{}, fmt.Errorf("wal: encode delivery: %w", err)
 	}
 	if len(payload) > maxRecord {
-		return "", ErrRecordTooLarge
+		return spool.Stored{}, ErrRecordTooLarge
 	}
 	var header [headerSize]byte
 	binary.BigEndian.PutUint32(header[0:4], magic)
@@ -234,20 +234,20 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (transport.Recei
 	binary.BigEndian.PutUint32(header[8:12], uint32(len(payload)))
 	binary.BigEndian.PutUint32(header[12:16], crc32.Checksum(payload, castagnoli))
 	if err := writeAll(w.file, header[:]); err != nil {
-		return "", fmt.Errorf("wal: write header: %w", err)
+		return spool.Stored{}, fmt.Errorf("wal: write header: %w", err)
 	}
 	if err := writeAll(w.file, payload); err != nil {
-		return "", fmt.Errorf("wal: write payload: %w", err)
+		return spool.Stored{}, fmt.Errorf("wal: write payload: %w", err)
 	}
 	if err := w.file.Sync(); err != nil {
-		return "", fmt.Errorf("wal: sync: %w", err)
+		return spool.Stored{}, fmt.Errorf("wal: sync: %w", err)
 	}
 	e := &entry{delivery: cloneDelivery(d)}
 	w.entries = append(w.entries, e)
 	w.byReceipt[d.Receipt] = e
 	w.nextSeq = d.Seq
 	w.stats.Appended++
-	return d.Receipt, nil
+	return spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}, nil
 }
 
 // Read 返回 Pos 大于 from 的记录。
