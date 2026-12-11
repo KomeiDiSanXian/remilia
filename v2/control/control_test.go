@@ -1,0 +1,156 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
+)
+
+func testStatus(pending uint64) []runtime.AccountStatus {
+	return []runtime.AccountStatus{{
+		Account:      identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"},
+		Owner:        "node-a",
+		Epoch:        7,
+		LeaseExpires: time.Now().Add(time.Minute),
+		Spool:        spool.Stats{Pending: pending},
+	}}
+}
+
+func startServer(t *testing.T, cfg Config) (*Server, string) {
+	t.Helper()
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.Stop(ctx)
+	})
+	return s, "http://" + s.Addr()
+}
+
+func get(t *testing.T, url, token string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+func TestEndpoints(t *testing.T) {
+	cfg := Config{
+		Node:     "node-a",
+		Version:  "test",
+		Addr:     "127.0.0.1:0",
+		Accounts: func() []runtime.AccountStatus { return testStatus(3) },
+	}
+	_, base := startServer(t, cfg)
+
+	if status, body := get(t, base+"/healthz", ""); status != http.StatusOK || !strings.Contains(body, `"node":"node-a"`) {
+		t.Fatalf("healthz = %d %s", status, body)
+	}
+	if status, body := get(t, base+"/readyz", ""); status != http.StatusOK {
+		t.Fatalf("readyz = %d %s", status, body)
+	}
+
+	status, body := get(t, base+"/api/v1/accounts", "")
+	if status != http.StatusOK {
+		t.Fatalf("accounts = %d %s", status, body)
+	}
+	var accounts accountsResponse
+	if err := jsonx.Unmarshal([]byte(body), &accounts); err != nil {
+		t.Fatalf("decode accounts: %v", err)
+	}
+	if len(accounts.Accounts) != 1 || accounts.Accounts[0].Epoch != 7 || accounts.Accounts[0].Spool.Pending != 3 {
+		t.Fatalf("unexpected accounts: %+v", accounts.Accounts)
+	}
+
+	status, body = get(t, base+"/api/v1/leases", "")
+	if status != http.StatusOK {
+		t.Fatalf("leases = %d %s", status, body)
+	}
+	var leases leasesResponse
+	if err := jsonx.Unmarshal([]byte(body), &leases); err != nil {
+		t.Fatalf("decode leases: %v", err)
+	}
+	if len(leases.Leases) != 1 || leases.Leases[0].Key != "account/t/p/a" || leases.Leases[0].Owner != "node-a" {
+		t.Fatalf("unexpected leases: %+v", leases.Leases)
+	}
+
+	status, body = get(t, base+"/metrics", "")
+	if status != http.StatusOK {
+		t.Fatalf("metrics = %d %s", status, body)
+	}
+	for _, want := range []string{
+		"remilia_v2_build_info{node=\"node-a\",version=\"test\"} 1",
+		`remilia_v2_account_owned{account="a",node="node-a",platform="p",tenant="t"} 1`,
+		`remilia_v2_lease_epoch{account="a",node="node-a",platform="p",tenant="t"} 7`,
+		`remilia_v2_spool_pending{account="a",node="node-a",platform="p",tenant="t"} 3`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestAuthAndReady(t *testing.T) {
+	cfg := Config{
+		Node:     "node-a",
+		Addr:     "127.0.0.1:0",
+		Token:    "secret",
+		Accounts: func() []runtime.AccountStatus { return nil },
+		Ready:    func(context.Context) error { return errors.New("fenced") },
+	}
+	_, base := startServer(t, cfg)
+
+	if status, _ := get(t, base+"/healthz", ""); status != http.StatusOK {
+		t.Fatalf("healthz = %d", status)
+	}
+	if status, _ := get(t, base+"/api/v1/accounts", ""); status != http.StatusUnauthorized {
+		t.Fatalf("unauthorized accounts = %d", status)
+	}
+	if status, _ := get(t, base+"/metrics", "wrong"); status != http.StatusUnauthorized {
+		t.Fatalf("wrong token metrics = %d", status)
+	}
+	if status, _ := get(t, base+"/api/v1/accounts", "secret"); status != http.StatusOK {
+		t.Fatalf("authorized accounts = %d", status)
+	}
+	if status, body := get(t, base+"/readyz", ""); status != http.StatusServiceUnavailable || !strings.Contains(body, "fenced") {
+		t.Fatalf("readyz = %d %s", status, body)
+	}
+}
+
+func TestNewValidation(t *testing.T) {
+	if _, err := New(Config{Node: "n"}); err == nil {
+		t.Fatal("missing addr should fail")
+	}
+	if _, err := New(Config{Addr: "127.0.0.1:0"}); err == nil {
+		t.Fatal("missing node should fail")
+	}
+}

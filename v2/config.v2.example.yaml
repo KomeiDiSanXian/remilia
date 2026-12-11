@@ -1,6 +1,10 @@
 node:
   id: node-a
 
+admin:
+  listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
+  token: ""                  # 非空时要求 Authorization: Bearer <token>
+
 accounts:
   - tenant: default
     platform: onebot
@@ -14,10 +18,12 @@ accounts:
 
 ha:
   lease:
-    backend: memory       # memory | redis | etcd | k8s
+    backend: memory       # memory | file | redis | etcd | k8s
     ttl: 10s
     renew: 3s
     grace: 0s
+    # backend: file
+    # dir: data/lease
     # backend: redis
     # addr: 127.0.0.1:6379
     # backend: etcd

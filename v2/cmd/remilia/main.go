@@ -15,12 +15,14 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
+	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/etcdlease"
+	"github.com/KomeiDiSanXian/remilia/v2/lease/filelease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/k8slease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/redislease"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
@@ -39,6 +41,9 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
+// version 可通过 -X main.version=... 注入。
+var version = "dev"
 
 func run() error {
 	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
@@ -86,6 +91,25 @@ func run() error {
 	if err := mgr.Start(ctx, accounts); err != nil {
 		return err
 	}
+	var admin *control.Server
+	if cfg.Admin.Listen != "" {
+		admin, err = control.New(control.Config{
+			Node:     cfg.Node.ID,
+			Version:  version,
+			Addr:     cfg.Admin.Listen,
+			Token:    cfg.Admin.Token,
+			Accounts: mgr.Status,
+		})
+		if err != nil {
+			_ = mgr.Stop(context.Background())
+			return err
+		}
+		if err := admin.Start(); err != nil {
+			_ = mgr.Stop(context.Background())
+			return err
+		}
+		log.Printf("[remilia] admin listening on %s", admin.Addr())
+	}
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -106,6 +130,11 @@ func run() error {
 	<-ctx.Done()
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stopCancel()
+	if admin != nil {
+		if err := admin.Stop(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("[remilia] admin stop: %v", err)
+		}
+	}
 	if err := mgr.Stop(stopCtx); err != nil {
 		return fmt.Errorf("stop: %w", err)
 	}
@@ -117,6 +146,12 @@ func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error,
 	case "memory":
 		m := lease.NewMemory()
 		return m, func() error { m.Close(); return nil }, nil
+	case "file":
+		a, err := filelease.Open(filelease.Config{Dir: cfg.HA.Lease.Dir, Owner: cfg.Node.ID})
+		if err != nil {
+			return nil, nil, err
+		}
+		return a, a.Close, nil
 	case "redis":
 		a, err := redislease.Open(ctx, redislease.Config{
 			Addr:     cfg.HA.Lease.Addr,

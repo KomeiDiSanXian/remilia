@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
 
 // ManagerConfig 是 AccountManager 的配置。
@@ -251,5 +253,41 @@ func (m *AccountManager) Accounts() []identity.AccountRef {
 	for _, e := range m.entries {
 		out = append(out, e.account)
 	}
+	return out
+}
+
+// AccountStatus 是 admin/metrics 可见的账号状态。
+type AccountStatus struct {
+	Account      identity.AccountRef `json:"account"`
+	Owner        string              `json:"owner"`
+	Epoch        uint64              `json:"epoch"`
+	LeaseExpires time.Time           `json:"lease_expires"`
+	Spool        spool.Stats         `json:"spool"`
+}
+
+// Status 返回当前 owner 账号的租约与 spool 快照，按账号 key 排序。
+func (m *AccountManager) Status() []AccountStatus {
+	m.mu.Lock()
+	entries := make([]*accountEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		entries = append(entries, e)
+	}
+	m.mu.Unlock()
+	out := make([]AccountStatus, 0, len(entries))
+	for _, e := range entries {
+		st := AccountStatus{
+			Account:      e.account,
+			Owner:        e.lease.Owner,
+			Epoch:        e.lease.Epoch,
+			LeaseExpires: e.lease.Expires,
+		}
+		if e.rt != nil {
+			st.Spool = e.rt.SpoolStats()
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Account.Key() < out[j].Account.Key()
+	})
 	return out
 }

@@ -49,10 +49,10 @@ v2/
 │   ├── wal/               # 本地 WAL
 │   └── redisstream/       # Redis Streams
 ├── lease/                 # Lease 接口
-│   ├── local/             # 单机文件锁
-│   ├── redis/
-│   ├── etcd/
-│   └── k8s/
+│   ├── filelease/         # 单机文件锁（gofrs/flock）
+│   ├── redislease/
+│   ├── etcdlease/
+│   └── k8slease/
 ├── state/                 # StateStore + CAS + 命名空间
 ├── effect/                # Effect, Emitter, outbox, ReplyPolicy
 ├── runtime/               # AccountManager, AccountRuntime, ChatRunner
@@ -144,7 +144,7 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/lease/local`（`gofrs/flock` + epoch 文件，最后一块）、`v2/lease/redislease`、`etcd`（默认 strict）、`v2/lease/k8slease`（薄 in-cluster REST，httptest fake 测试）；Redis 仅 `standard` profile；
+- `v2/lease/filelease`（`gofrs/flock` + epoch 文件）、`v2/lease/redislease`、`v2/lease/etcdlease`（默认 strict）、`v2/lease/k8slease`（薄 in-cluster REST，httptest fake 测试）；Redis 仅 `standard` profile；
 - `ha.profile` 校验：`standalone` / `process` / `node`；
 - `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败先在 `SelfFenceGrace` 内重试，超过后 self-fence；
 - `Prepare/Activate/Deactivate`；
@@ -192,7 +192,7 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/control`：配置加载/校验（`version`）、admin API（accounts/leases/shards/health）、metrics；
+- `v2/control`：配置加载/校验（`version`，当前在 `cmd/remilia`）、admin API（accounts/leases/health；shards 待 A2）、Prometheus metrics；首片已实现；
 - `v2/cmd/remilia`：all-in-one / node 两种启动；YAML 配置、多账号 AccountManager、周期性 `Reconcile` 接管；
 - 迁移文档：v1 → v2 单账号灰度、回滚；
 - chaos 测试套件 + 性能基线。

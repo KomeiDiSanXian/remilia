@@ -1,0 +1,311 @@
+// Package filelease 实现单机多进程的租约：以独占文件锁判定 owner。
+//
+// 语义：锁由操作系统维护，进程崩溃/退出时自动释放；epoch 持久化在旁路文件，
+// 每次接管单调 +1，供 fencing 使用。TTL 只用于观测和 lease 记录，锁本身不会
+// 因超时自动释放。锁文件永远不删除，避免删除后重建导致的 inode 双 owner。
+package filelease
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gofrs/flock"
+
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/lease"
+)
+
+// Config 是本地文件租约配置。
+type Config struct {
+	// Dir 保存锁与 epoch 文件；必须位于所有 owner 都能访问的本地路径。
+	Dir string
+	// Owner 是当前进程的节点标识。
+	Owner string
+	// PollInterval 是 Watch 的轮询间隔，默认 1s。
+	PollInterval time.Duration
+}
+
+// Assigner 是本地文件租约实现。
+type Assigner struct {
+	cfg Config
+
+	mu     sync.Mutex
+	held   map[string]*heldLease
+	closed bool
+}
+
+type heldLease struct {
+	lease lease.Lease
+	lock  *flock.Flock
+}
+
+// Open 创建本地文件租约目录。
+func Open(cfg Config) (*Assigner, error) {
+	if cfg.Dir == "" {
+		return nil, errors.New("filelease: dir is required")
+	}
+	if cfg.Owner == "" {
+		return nil, errors.New("filelease: owner is required")
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = time.Second
+	}
+	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
+		return nil, fmt.Errorf("filelease: mkdir: %w", err)
+	}
+	return &Assigner{cfg: cfg, held: make(map[string]*heldLease)}, nil
+}
+
+// Acquire 尝试锁住 key；已被其他进程持有返回 lease.ErrHeld。
+func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (lease.Lease, error) {
+	if key == "" {
+		return lease.Lease{}, errors.New("filelease: empty key")
+	}
+	if ttl <= 0 {
+		return lease.Lease{}, errors.New("filelease: ttl must be positive")
+	}
+	if err := ctx.Err(); err != nil {
+		return lease.Lease{}, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return lease.Lease{}, ErrClosed
+	}
+	if _, ok := a.held[key]; ok {
+		return lease.Lease{}, lease.ErrHeld
+	}
+	id := hashKey(key)
+	fl := flock.New(filepath.Join(a.cfg.Dir, id+".lock"))
+	ok, err := fl.TryLock()
+	if err != nil {
+		_ = fl.Close()
+		return lease.Lease{}, fmt.Errorf("filelease: lock: %w", err)
+	}
+	if !ok {
+		_ = fl.Close()
+		return lease.Lease{}, lease.ErrHeld
+	}
+	epoch, err := a.nextEpoch(id)
+	if err != nil {
+		_ = fl.Unlock()
+		_ = fl.Close()
+		return lease.Lease{}, err
+	}
+	l := lease.Lease{
+		Key:     key,
+		Owner:   a.cfg.Owner,
+		Epoch:   epoch,
+		Expires: time.Now().Add(ttl),
+	}
+	if err := a.writeMeta(id, l); err != nil {
+		_ = fl.Unlock()
+		_ = fl.Close()
+		return lease.Lease{}, err
+	}
+	a.held[key] = &heldLease{lease: l, lock: fl}
+	return l, nil
+}
+
+// Renew 校验 owner/epoch 并刷新观测用过期时间。
+func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	h, ok := a.held[l.Key]
+	if !ok {
+		return lease.ErrStale
+	}
+	if h.lease.Owner != l.Owner || h.lease.Epoch != l.Epoch {
+		return lease.ErrStale
+	}
+	if !h.lock.Locked() {
+		return lease.ErrStale
+	}
+	if l.Expires.After(h.lease.Expires) {
+		h.lease.Expires = l.Expires
+	}
+	return a.writeMeta(hashKey(l.Key), h.lease)
+}
+
+// Release 释放锁并让 epoch 保留在磁盘上。
+func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	h, ok := a.held[l.Key]
+	if !ok {
+		return lease.ErrStale
+	}
+	if h.lease.Owner != l.Owner || h.lease.Epoch != l.Epoch {
+		return lease.ErrStale
+	}
+	delete(a.held, l.Key)
+	unlockErr := h.lock.Unlock()
+	closeErr := h.lock.Close()
+	_ = removeMeta(a.cfg.Dir, hashKey(l.Key))
+	if unlockErr != nil {
+		return fmt.Errorf("filelease: unlock: %w", unlockErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("filelease: close lock: %w", closeErr)
+	}
+	return nil
+}
+
+// Watch 轮询 meta 文件，报告 owner/epoch 变化。
+func (a *Assigner) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ch := make(chan lease.Assignment, 16)
+	go func() {
+		defer close(ch)
+		ticker := time.NewTicker(a.cfg.PollInterval)
+		defer ticker.Stop()
+		last := make(map[string]string)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				current := make(map[string]string)
+				entries, err := os.ReadDir(a.cfg.Dir)
+				if err != nil {
+					continue
+				}
+				for _, entry := range entries {
+					if entry.IsDir() || filepath.Ext(entry.Name()) != ".meta" {
+						continue
+					}
+					raw, err := os.ReadFile(filepath.Join(a.cfg.Dir, entry.Name()))
+					if err != nil {
+						continue
+					}
+					var l lease.Lease
+					if err := jsonx.Unmarshal(raw, &l); err != nil {
+						continue
+					}
+					value := fmt.Sprintf("%s|%d", l.Owner, l.Epoch)
+					current[l.Key] = value
+					if last[l.Key] == value {
+						continue
+					}
+					select {
+					case ch <- lease.Assignment{Key: l.Key, Owner: l.Owner, Epoch: l.Epoch}:
+					default:
+					}
+				}
+				last = current
+			}
+		}
+	}()
+	return ch, nil
+}
+
+// Close 释放所有持有的锁。
+func (a *Assigner) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
+	a.closed = true
+	var errs []error
+	for key, h := range a.held {
+		if err := h.lock.Unlock(); err != nil {
+			errs = append(errs, fmt.Errorf("filelease: unlock %s: %w", key, err))
+		}
+		if err := h.lock.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("filelease: close lock %s: %w", key, err))
+		}
+		_ = removeMeta(a.cfg.Dir, hashKey(key))
+		delete(a.held, key)
+	}
+	return errors.Join(errs...)
+}
+
+func (a *Assigner) nextEpoch(id string) (uint64, error) {
+	path := filepath.Join(a.cfg.Dir, id+".epoch")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		raw = []byte("0")
+	} else if err != nil {
+		return 0, fmt.Errorf("filelease: read epoch: %w", err)
+	}
+	epoch, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("filelease: invalid epoch %q: %w", string(raw), err)
+	}
+	epoch++
+	if err := writeAtomic(path, []byte(strconv.FormatUint(epoch, 10))); err != nil {
+		return 0, fmt.Errorf("filelease: write epoch: %w", err)
+	}
+	return epoch, nil
+}
+
+func (a *Assigner) writeMeta(id string, l lease.Lease) error {
+	raw, err := jsonx.Marshal(l)
+	if err != nil {
+		return fmt.Errorf("filelease: encode meta: %w", err)
+	}
+	return writeAtomic(filepath.Join(a.cfg.Dir, id+".meta"), raw)
+}
+
+func removeMeta(dir, id string) error {
+	err := os.Remove(filepath.Join(dir, id+".meta"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func writeAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func hashKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:16])
+}
+
+var (
+	// ErrClosed 表示租约已关闭。
+	ErrClosed = errors.New("filelease: closed")
+)
