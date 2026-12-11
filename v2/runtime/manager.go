@@ -13,9 +13,10 @@ import (
 
 // ManagerConfig 是 AccountManager 的配置。
 type ManagerConfig struct {
-	Leases        lease.Assigner
-	LeaseTTL      time.Duration
-	RenewInterval time.Duration
+	Leases         lease.Assigner
+	LeaseTTL       time.Duration
+	RenewInterval  time.Duration
+	SelfFenceGrace time.Duration
 	// NewRuntime 为每个账号创建运行时；必须返回已配置但未 Start 的实例。
 	NewRuntime func(identity.AccountRef) (*Runtime, error)
 	OnError    func(error)
@@ -55,11 +56,20 @@ func NewAccountManager(cfg ManagerConfig) (*AccountManager, error) {
 	if cfg.RenewInterval <= 0 {
 		cfg.RenewInterval = time.Second
 	}
+	if cfg.SelfFenceGrace < 0 {
+		cfg.SelfFenceGrace = 0
+	}
+	if cfg.SelfFenceGrace >= cfg.LeaseTTL {
+		cfg.SelfFenceGrace = cfg.LeaseTTL / 2
+	}
 	return &AccountManager{cfg: cfg, entries: make(map[string]*accountEntry)}, nil
 }
 
 // Start 为每个账号抢租约并启动运行时；已被其他 owner 持有的账号会跳过。
 func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountRef) error {
+	m.mu.Lock()
+	m.closed = false
+	m.mu.Unlock()
 	for _, account := range accounts {
 		if err := m.startOne(ctx, account); err != nil {
 			_ = m.Stop(context.Background())
@@ -86,6 +96,7 @@ func (m *AccountManager) startOne(ctx context.Context, account identity.AccountR
 		_ = m.cfg.Leases.Release(ctx, l)
 		return fmt.Errorf("runtime: create %s: %w", account.Key(), err)
 	}
+	rt.SetEpoch(l.Epoch)
 	if err := rt.Start(ctx); err != nil {
 		_ = m.cfg.Leases.Release(ctx, l)
 		return fmt.Errorf("runtime: start %s: %w", account.Key(), err)
@@ -112,6 +123,7 @@ func (m *AccountManager) renewLoop(ctx context.Context, entry *accountEntry) {
 	ticker := time.NewTicker(m.cfg.RenewInterval)
 	defer ticker.Stop()
 	key := entry.account.Key()
+	var failingSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -127,9 +139,16 @@ func (m *AccountManager) renewLoop(ctx context.Context, entry *accountEntry) {
 		m.mu.Unlock()
 		l.Expires = time.Now().Add(m.cfg.LeaseTTL)
 		if err := m.cfg.Leases.Renew(ctx, l); err != nil {
-			m.failAccount(key, entry, err)
-			return
+			if failingSince.IsZero() {
+				failingSince = time.Now()
+			}
+			if time.Since(failingSince) >= m.cfg.SelfFenceGrace {
+				m.failAccount(key, entry, err)
+				return
+			}
+			continue
 		}
+		failingSince = time.Time{}
 		m.mu.Lock()
 		if m.entries[key] == entry {
 			entry.lease = l
@@ -160,23 +179,37 @@ func (m *AccountManager) failAccount(key string, entry *accountEntry, cause erro
 // Stop 停止所有运行时并释放租约。
 func (m *AccountManager) Stop(ctx context.Context) error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
 	m.closed = true
-	entries := m.entries
-	m.entries = make(map[string]*accountEntry)
-	for _, e := range entries {
-		if e.cancel != nil {
-			e.cancel()
-		}
+	entries := make(map[string]*accountEntry, len(m.entries))
+	for key, e := range m.entries {
+		entries[key] = e
 	}
 	m.mu.Unlock()
-	m.renewWG.Wait()
 
 	var errs []error
+	// 先停 intake/drain，期间继续续租；最后才释放租约。
 	for _, e := range entries {
 		if err := e.rt.Stop(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("runtime: stop %s: %w", e.account.Key(), err))
 		}
-		if err := m.cfg.Leases.Release(ctx, e.lease); err != nil {
+	}
+	m.mu.Lock()
+	for key, e := range entries {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		if m.entries[key] == e {
+			delete(m.entries, key)
+		}
+	}
+	m.mu.Unlock()
+	m.renewWG.Wait()
+	for _, e := range entries {
+		if err := m.cfg.Leases.Release(ctx, e.lease); err != nil && !errors.Is(err, lease.ErrStale) {
 			errs = append(errs, fmt.Errorf("runtime: release %s: %w", e.account.Key(), err))
 		}
 	}
