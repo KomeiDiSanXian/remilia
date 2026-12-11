@@ -1,3 +1,5 @@
+version: 1
+
 node:
   id: node-a
 
@@ -17,6 +19,8 @@ accounts:
     outbox_dir: data/default/onebot/10001/outbox
 
 ha:
+  mode: process             # standalone | process | node
+  profile: standard         # mode: node 默认 strict
   cluster_leader: false    # true 时用同一 lease 后端竞选 cluster leader
   lease:
     backend: memory       # memory | file | redis | etcd | k8s
