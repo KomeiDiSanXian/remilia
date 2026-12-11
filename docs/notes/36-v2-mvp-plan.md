@@ -93,10 +93,10 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/spool/wal`：append/fsync/组提交/commit/replay/配额；
-- `v2/spool/redisstream`：Lua 原子 dedup+seq+XADD；commit/replay；
+- `v2/spool/wal`：append/fsync/组提交/commit/replay/配额；`Pos` 与平台 `Cursor` 分离；
+- `v2/spool/redisstream`：Lua 原子 dedup+seq+XADD；自定义 `XRANGE`/`XREAD` 游标；连续 commit 水位 + `done` ZSET 支持乱序提交；
 - `v2/transport/webhook`：验签钩子、`Append` 后 200、503 背压、per-account readiness；
-- 两层去重：`Spool.Append` 原子去重 + `DedupStore.Claim`；
+- 两层去重：`Spool.Append` 原子去重 + `DedupStore.Claim`；claim key 嵌入 lease epoch；
 - 崩溃恢复：启动时扫描/重放。
 
 **验收**
@@ -104,12 +104,14 @@ tools/pluginlint/          # 可选 AST 检查
 - AT-02/03/04；
 - 进程在 Append 前、Append 后 Commit 前 kill -9，重启不丢不重；
 - 磁盘满/Redis 不可用返回 503；无静默 drop；
-- 本地 WAL 在 Windows/Linux 上 fsync 行为有测试记录。
+- 本地 WAL 在 Windows/Linux 上 fsync 行为有测试记录；
+- Redis 乱序 commit / 重启 replay / `SET` 失败补偿 / 并发 Append 测试通过。
 
 **风险**
 
 - Windows `fsync` 慢；组提交窗口与 200 延迟要实测；
-- Redis Lua 的 `XADD` 失败回滚要覆盖。
+- Redis Lua 的 `SET` 失败需要 `XDEL + DECR` 补偿；`XADD` 失败只留 seq 空洞，不写 dedup；
+- Redis 必须 ≥ 6.2、`noeviction`；副本确认/`WAIT` 与 `EVAL` 同连接。
 
 ### M2 — 账号运行时与出站（约 3 周）
 
@@ -126,7 +128,8 @@ tools/pluginlint/          # 可选 AST 检查
 - AT-11（同 chat 串行）；
 - 重复 Effect 只发送一次；
 - outbox 在进程重启后继续重试；
-- OneBot 反向 WS 断线重连后继续消费。
+- OneBot 反向 WS 断线重连后继续消费；
+- worker 的 `DedupStore.Claim` key 包含 lease epoch；`Claim=false` 仍然 `Commit` spool 记录。
 
 **风险**
 
