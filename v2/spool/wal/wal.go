@@ -157,6 +157,9 @@ func (w *WAL) load() error {
 		if d.Seq > w.nextSeq {
 			w.nextSeq = d.Seq
 		}
+		if d.Pos == "" {
+			d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
+		}
 		if _, exists := w.byReceipt[d.Receipt]; exists {
 			// 崩溃重试可能留下重复记录；按 receipt 取第一条。
 			continue
@@ -215,6 +218,7 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (transport.Recei
 		return e.delivery.Receipt, nil
 	}
 	d.Seq = w.nextSeq + 1
+	d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
 	payload, err := jsonx.Marshal(d)
 	if err != nil {
 		return "", fmt.Errorf("wal: encode delivery: %w", err)
@@ -244,12 +248,12 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (transport.Recei
 	return d.Receipt, nil
 }
 
-// Read 返回 Seq 大于 from 的记录。
-func (w *WAL) Read(ctx context.Context, from transport.Cursor) ([]transport.Delivery, error) {
+// Read 返回 Pos 大于 from 的记录。
+func (w *WAL) Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	after, err := parseCursor(from)
+	after, err := parsePos(from)
 	if err != nil {
 		return nil, err
 	}
@@ -384,13 +388,13 @@ func (w *WAL) writeCommit(seq uint64) error {
 	return nil
 }
 
-func parseCursor(c transport.Cursor) (uint64, error) {
-	if c == "" {
+func parsePos(p transport.Pos) (uint64, error) {
+	if p == "" {
 		return 0, nil
 	}
-	v, err := strconv.ParseUint(string(c), 10, 64)
+	v, err := strconv.ParseUint(string(p), 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("wal: invalid cursor %q: %w", c, err)
+		return 0, fmt.Errorf("wal: invalid pos %q: %w", p, err)
 	}
 	return v, nil
 }

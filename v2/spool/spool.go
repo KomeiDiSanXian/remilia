@@ -20,7 +20,7 @@ type Stats struct {
 // Append 必须在返回前 durable；Commit 表示“效果已进入 outbox”，不表示已发送。
 type Spool interface {
 	Append(ctx context.Context, d transport.Delivery) (transport.Receipt, error)
-	Read(ctx context.Context, from transport.Cursor) ([]transport.Delivery, error)
+	Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error)
 	Commit(ctx context.Context, receipt transport.Receipt) error
 	Replay(ctx context.Context) (<-chan transport.Delivery, error)
 	Stats() Stats
