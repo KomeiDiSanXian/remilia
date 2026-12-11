@@ -262,6 +262,7 @@ type AccountStatus struct {
 	Owner        string              `json:"owner"`
 	Epoch        uint64              `json:"epoch"`
 	LeaseExpires time.Time           `json:"lease_expires"`
+	Ready        bool                `json:"ready"`
 	Spool        spool.Stats         `json:"spool"`
 }
 
@@ -283,6 +284,7 @@ func (m *AccountManager) Status() []AccountStatus {
 		}
 		if e.rt != nil {
 			st.Spool = e.rt.SpoolStats()
+			st.Ready = e.rt.Ready()
 		}
 		out = append(out, st)
 	}

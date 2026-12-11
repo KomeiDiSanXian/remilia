@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
@@ -357,5 +358,53 @@ func TestActivateFailureRollsBack(t *testing.T) {
 	}
 	if err := h.Stop(ctx); err != nil {
 		t.Fatalf("Stop after rollback: %v", err)
+	}
+}
+
+func TestSetupTimeout(t *testing.T) {
+	reg := NewRegistry()
+	var torndown int
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("fast", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "fast", nil },
+			Teardown: func(*Context) error {
+				torndown++
+				return nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register fast: %v", err)
+	}
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("slow", ScopeAccount, "fast"),
+			Setup: func(c *Context) (any, error) {
+				<-c.Ctx.Done()
+				return nil, c.Ctx.Err()
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register slow: %v", err)
+	}
+	acc := identityForTest()
+	h, err := NewHost(HostConfig{
+		Scope:        ScopeAccount,
+		Account:      &acc,
+		Registry:     reg,
+		SetupTimeout: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	start := time.Now()
+	if err := h.Start(context.Background()); err == nil {
+		t.Fatal("expected setup timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took %v", elapsed)
+	}
+	if torndown != 1 {
+		t.Fatalf("fast plugin teardown = %d, want 1", torndown)
 	}
 }

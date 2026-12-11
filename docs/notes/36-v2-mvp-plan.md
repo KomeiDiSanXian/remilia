@@ -175,14 +175,14 @@ tools/pluginlint/          # 可选 AST 检查
 - `ServiceResolver`：只允许 Account→Node/Cluster，跨 scope 依赖由 Resolver 链注入；
 - 原生插件注册表（显式 `Register`，不用 `init()`）；已移植 `ping`、最小 `permission`；
 - `plugin.Leader`：cluster leader 租约期间启动 Cluster Host，失租即停；cmd 可用 `ha.cluster_leader` 开启；
-- `tools/pluginlint` 初版（AST 检查包级可变状态，可选 CI）。
+- `tools/pluginlint` 初版（AST 检查包级可变状态，已接入 v2 CI）。
 
 **验收**
 
 - AT-08/09/10；
 - Account 插件状态隔离；
 - Node/Cluster 依赖方向违反时启动失败；
-- 插件 Setup 阻塞有 deadline，不留孤儿 goroutine。
+- Setup/Activate 有 `SetupTimeout` deadline；插件应响应 `Context.Ctx` 取消。
 
 **风险**
 
