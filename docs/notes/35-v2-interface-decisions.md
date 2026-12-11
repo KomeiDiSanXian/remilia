@@ -259,6 +259,7 @@ type Effect struct {
 - 多效果只保证同 `GroupID` 有序；不做跨效果原子性；部分失败可观测、可重试。
 - handler 在 emit 后返回 error/panic：已 emit 的效果仍然发送（副作用已发生），错误只影响日志/DLQ。
 - `Outbox`：`Enqueue(Effect)` 按 `ShardKey` 入队，同 shard FIFO、跨 shard 并行；以 `DedupKey` 去重；有界重试（`MaxAttempts`）后进 DLQ。`Runtime.Emit` 优先写 outbox，没有 outbox 时才直接 `Sink.Send`。
+- 持久化 outbox：`fileoutbox.Enqueue` 在返回前 fsync 效果帧；发送成功后追加 commit 帧；启动时重放未 commit 效果。它保证 at-least-once；崩溃发生在“已发送、未 commit”时会重发，跨重启的重复发送需要 gateway 用 `DedupKey` 再兜底。
 - 账号级限流在 `Sink` 侧统一扣减；worker 不各自限流（D28）。
 
 ### 2.6 插件作用域：模型 C
