@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -37,6 +38,7 @@ type Config struct {
 	ChatQueueSize     int
 	DispatchQueueSize int
 	ReplayOnStart     *bool
+	CloseOutbox       bool
 
 	OnError func(error)
 }
@@ -59,6 +61,7 @@ type Runtime struct {
 	dispatch     chan dispatchItem
 	dispatchWG   sync.WaitGroup
 	wg           sync.WaitGroup
+	epoch        atomic.Uint64
 	started      bool
 	stopped      bool
 }
@@ -89,11 +92,19 @@ func New(cfg Config) (*Runtime, error) {
 	if cfg.DispatchQueueSize <= 0 {
 		cfg.DispatchQueueSize = 1024
 	}
-	return &Runtime{cfg: cfg}, nil
+	r := &Runtime{cfg: cfg}
+	r.epoch.Store(cfg.Epoch)
+	return r, nil
 }
 
 // Account 返回账号标识。
 func (r *Runtime) Account() identity.AccountRef { return r.cfg.Account }
+
+// SetEpoch 在 Start 之前设置当前 lease fencing epoch。
+func (r *Runtime) SetEpoch(epoch uint64) { r.epoch.Store(epoch) }
+
+// Epoch 返回当前 fencing epoch。
+func (r *Runtime) Epoch() uint64 { return r.epoch.Load() }
 
 // Start 先 replay 未提交记录，再连接 source 并开始消费。
 func (r *Runtime) Start(ctx context.Context) error {
@@ -209,6 +220,11 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if chats != nil {
 		closeErr = chats.Close(ctx)
 	}
+	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
+		if err := r.cfg.Outbox.Close(ctx); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
 	if chatCancel != nil {
 		chatCancel()
 	}
@@ -281,7 +297,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 		e.DedupKey = string(item.stored.Receipt)
 	}
 	if r.cfg.Dedup != nil {
-		ok, err := r.cfg.Dedup.Claim(ctx, state.ClaimKey(string(item.stored.Receipt), r.cfg.Epoch), r.cfg.ClaimTTL)
+		ok, err := r.cfg.Dedup.Claim(ctx, state.ClaimKey(string(item.stored.Receipt), r.epoch.Load()), r.cfg.ClaimTTL)
 		if err != nil {
 			r.report(fmt.Errorf("runtime: dedup claim: %w", err))
 			return

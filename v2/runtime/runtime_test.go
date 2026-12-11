@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -324,6 +325,63 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 	}
 	if err := m.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestManagerRestartAfterStartFailure(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	var calls int
+	factory := func(account identity.AccountRef) (*Runtime, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("boom")
+		}
+		return New(Config{
+			Account: account,
+			Sources: []transport.Source{mock.NewSource(account)},
+			Codec:   testCodec{},
+			Spool:   spool.NewMemory(),
+			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		})
+	}
+	m, err := NewAccountManager(ManagerConfig{Leases: lease.NewMemory(), LeaseTTL: time.Minute, NewRuntime: factory})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	if err := m.Start(ctx, []identity.AccountRef{account}); err == nil {
+		t.Fatal("expected first Start to fail")
+	}
+	if err := m.Start(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+	if got := len(m.Accounts()); got != 1 {
+		t.Fatalf("Accounts = %d, want 1", got)
+	}
+	if err := m.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestRuntimeEpoch(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{mock.NewSource(account)},
+		Codec:   testCodec{},
+		Spool:   spool.NewMemory(),
+		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		Epoch:   3,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if rt.Epoch() != 3 {
+		t.Fatalf("Epoch = %d, want 3", rt.Epoch())
+	}
+	rt.SetEpoch(9)
+	if rt.Epoch() != 9 {
+		t.Fatalf("Epoch after Set = %d, want 9", rt.Epoch())
 	}
 }
 

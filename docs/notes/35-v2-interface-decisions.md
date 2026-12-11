@@ -163,7 +163,11 @@ ha:
 
 > `mode: node` 默认 `profile: strict` 已确认（§6.2）。
 
-**self-fencing**：租约续期失败超过 `self_fence_grace` 后，旧 owner 立即停止 intake、停止发送、断开连接、标记 not ready；效果携带 `epoch`，gateway 拒绝旧 epoch。不能出现“租约丢了但还在回消息”的僵尸。
+**self-fencing**：续租失败后先在 `self_fence_grace`（必须 < `LeaseTTL`，默认 0）内重试；超过 grace 后旧 owner 立即停止 intake、排空 dispatch/chat、断开连接、标记 not ready；效果携带 `epoch`，gateway 拒绝旧 epoch。不能出现“租约丢了但还在回消息”的僵尸。
+
+**租约 epoch**：`Acquire` 返回的 epoch 必须注入 `Runtime`，并进入 `DedupStore.Claim` key（`receipt/epoch`）；否则接管后的重放会被死亡实例的 claim 抑制。
+
+**优雅移交**：`Stop` 先停 intake 并排空 dispatch/chat/outbox（期间继续续租），最后才 `Release` 租约。planned handover 在 drain 快时目标 <2s；crash takeover = `TTL + poll`，不能承诺 <2s。`mode: node` 若仍用本地 fileoutbox，kill -9 窗口内可能丢效果/重复回复；在 HA 下必须使用共享、lease-aware outbox（见 #80）。
 
 **standby**：`Prepare` 可加载配置/插件/编译 matcher，但不得连接、起定时器、发消息；`Activate` 在拿到租约后执行。这样备机不是第二个副作用源。
 
@@ -490,6 +494,12 @@ type ClusterRuntime struct { Plugins *PluginHost; Lease Lease }
 | AT-10 | Cluster 插件在两个节点启动 | 只有 leader 的实例 `Activate` |
 | AT-11 | 同 chat 两条消息触发 FSM 连续转移 | 串行；状态不丢不重 |
 | AT-12 | 被动票据过期，策略 `Fail` / `FallbackActive` | 分别返回 typed error / 转主动消息；指标正确 |
+| AT-13 | planned handover：Stop 排空后释放租约 | 备机 Acquire 成功；无重复回复；drain 快时 <2s |
+| AT-14 | crash takeover（kill -9） | 接管时间 = `TTL + poll`；不承诺 <2s；不丢已 ack 事件 |
+| AT-15 | 续租短暂失败后恢复 | grace 内不 self-fence；超过 grace 才停止 |
+| AT-16 | 接管后的 claim key | 使用新 lease epoch；旧 claim 不会抑制重放 |
+| AT-17 | Stop 期间仍有在途效果 | 先 drain 再 release；租约在 drain 期间保持有效 |
+| AT-18 | `mode: node` + 本地 fileoutbox | 启动期告警 HA 效果窗口；要求共享 outbox 才能承诺 no-loss |
 
 ## 6. 开放问题决议
 

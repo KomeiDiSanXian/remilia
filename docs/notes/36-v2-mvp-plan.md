@@ -144,9 +144,9 @@ tools/pluginlint/          # 可选 AST 检查
 
 **交付物**
 
-- `v2/lease/local`、`v2/lease/redislease`、`etcd`、`k8s`；Redis 仅 `standard` profile，`mode: node` 默认 strict；
+- `v2/lease/local`（`gofrs/flock` + epoch 文件，最后一块）、`v2/lease/redislease`、`etcd`（默认 strict）、`k8s`（薄 in-cluster REST）；Redis 仅 `standard` profile；
 - `ha.profile` 校验：`standalone` / `process` / `node`；
-- `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败立即 self-fence（停 runtime、释放租约）；
+- `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败先在 `SelfFenceGrace` 内重试，超过后 self-fence；
 - `Prepare/Activate/Deactivate`；
 - self-fencing：租约丢失 → 停 intake/发送/连接；
 - per-account readiness + owner/epoch 指标；
@@ -156,13 +156,15 @@ tools/pluginlint/          # 可选 AST 检查
 
 - AT-01/05/06/07；
 - 2 节点 + Redis spool + etcd/K8s lease（或 Redis 降级）接管；
-- kill -9 后 < 2s 接管，无重复回复；
+- planned handover（排空后 release）drain 快时 <2s；kill -9 crash takeover = `TTL + poll`，不承诺 <2s；
+- lease epoch 注入 Runtime/ClaimKey；self_fence_grace 内重试、超过后停止；
 - 备机 Prepare 期间无消息/定时器副作用。
 
 **风险**
 
-- etcd/K8s 测试环境；建议用 `embed etcd` 或 fake client；
-- Redis lease 的 failover 窗口必须用 fencing 覆盖测试。
+- etcd/K8s 测试环境；etcd 用 CI service container，K8s 用 httptest fake；不用 embed etcd（依赖过重）；
+- Redis lease 的 failover 窗口必须用 fencing 覆盖测试；
+- `mode: node` 仍用本地 fileoutbox 时，kill -9 可能丢效果/重复回复；共享 lease-aware outbox 是 no-loss 前置（#80）。
 
 ### M4 — 插件 Scope（约 2–3 周）
 
