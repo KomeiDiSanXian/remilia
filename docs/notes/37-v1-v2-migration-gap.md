@@ -286,3 +286,20 @@
 - **内置插件**：新增 `keywordfilter`（撤回/提示 + `/filter`）、`broadcast`（记录会话 + `/broadcast`，`Context.EmitTo` 跨会话发送）。
 - 仍未覆盖：QQ 官方、企业微信；OneBot `http_post` 与媒体上传；Discord interactions 模式。
 
+## 13. 2026-12 第二批进度（当前）
+
+### 已完成
+
+- **MIG-1 媒体**：OneBot/Telegram/Discord 本地文件；QQ 官方 `/files` 直传（≤5MB）与 `upload_prepare → 分片 PUT → upload_part_finish → merge` 分片上传（≤100MB）；企业微信长连接 `aibot_upload_media_init/chunk/finish`（512KB 分片，图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式明确不支持上传。
+- **企业微信传输**：新增 ws 模式（默认推断：配置 `secret` 即 ws），支持订阅、30s 心跳、指数退避重连、被新连接踢下线后停止重连；`req_id` 作为回复授权，媒体先上传再发送。
+- **MIG-7 运维插件**：`pluginctrl`（`/plugin list|off|on|reload`，按会话持久化）与 `dice`；`admin reload/disable/enable` 已可用于运行期插件管理。
+- **性能**：`engine.Process` 增加 per-event 解析缓存，400 命令场景从 O(N×parse) 降到约 6.5µs；v2 单命令热路径约 1.6µs / 20 allocs，未相对 v1 退化。详见 [`38-v1-v2-performance.md`](38-v1-v2-performance.md)。
+- **MIG-10 本地演练**：`scripts/cutover-drill.ps1` + `docs/02-user-guides/V2_CUTOVER_DRILL.md`，覆盖 importer、v2 启动、`/ping`、异常退出重启、v1 数据只读隔离；2026-12-12 本地 PASS。
+
+### 仍未完成
+
+- MIG-10 真实平台账号切换/回滚：需要操作人持有测试账号并按清单记录证据。
+- MIG-7 剩余运维/应用插件：`cooldown` 独立插件、`scheduler` 插件、`ratelimitui`，以及 weather/websearch/anime/pic/sauce/bilibili/games 等。
+- MIG-11/MIG-12：Dashboard/Desktop/Android、AI/MCP/KB，按决策后置。
+- 企业微信入站媒体解密（AES key）与主动推送 `aibot_send_msg` 尚未接入 v2。
+

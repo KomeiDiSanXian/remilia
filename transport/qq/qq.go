@@ -3,12 +3,16 @@
 // 入站：Ed25519 签名校验、op=13 回调地址验证、op=0 Dispatch；
 // 出站：群/单聊/频道文本消息，群与单聊按 passive ticket 带 msg_id/msg_seq，
 // 窗口过期返回 effect.ErrReplyWindowExpired，交给 outbox 的 reply_policy 处理。
+// 本地媒体 ≤5MB 走 /files base64 直传，更大文件走 upload_prepare 分片上传
+// （≤100MB），再以 msg_type=7 富媒体消息发送。
 package qq
 
 import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/md5"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -36,6 +40,11 @@ const (
 	headerSignature = "X-Signature-Ed25519"
 	headerTimestamp = "X-Signature-Timestamp"
 	passiveTTL      = 5 * time.Minute
+	// chunkedUploadThreshold 以上的本地文件走 upload_prepare 分片上传，
+	// 避免 base64 请求体膨胀（官方 /files 直传适合小文件）。
+	chunkedUploadThreshold = 5 << 20
+	// maxMediaBytes 是分片上传允许的单文件上限（官方 100MB）。
+	maxMediaBytes = 100 << 20
 )
 
 // Config 是 QQ 官方机器人配置（webhook 模式）。
@@ -696,6 +705,7 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 		return "", errors.New("qq: invalid media command")
 	}
 	upload := map[string]any{"file_type": mediaType}
+	var fileInfo string
 	if u, ok := params["media_url"].(string); ok && u != "" {
 		upload["url"] = u
 	} else if p, ok := params["media_path"].(string); ok && p != "" {
@@ -703,32 +713,45 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 		if err != nil {
 			return "", fmt.Errorf("qq: read media: %w", err)
 		}
-		if len(raw) > 20<<20 {
-			return "", fmt.Errorf("qq: media exceeds 20MB direct-upload limit")
+		if len(raw) > maxMediaBytes {
+			return "", fmt.Errorf("qq: media exceeds 100MB limit")
 		}
-		upload["file_data"] = base64.StdEncoding.EncodeToString(raw)
+		if len(raw) == 0 {
+			return "", errors.New("qq: media file is empty")
+		}
 		name, _ := params["media_name"].(string)
 		if name == "" {
 			name = filepath.Base(p)
 		}
-		upload["file_name"] = name
+		if len(raw) > chunkedUploadThreshold {
+			fileInfo, err = a.uploadChunked(ctx, token, uploadPath, mediaType, name, raw)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			upload["file_data"] = base64.StdEncoding.EncodeToString(raw)
+			upload["file_name"] = name
+		}
 	} else {
 		return "", errors.New("qq: media requires url or path")
 	}
-	raw, err := a.doJSON(ctx, token, http.MethodPost, uploadPath, upload)
-	if err != nil {
-		return "", err
-	}
-	var up struct {
-		FileInfo string `json:"file_info"`
-	}
-	if err := jsonx.Unmarshal(raw, &up); err != nil || up.FileInfo == "" {
-		return "", fmt.Errorf("qq: media upload returned no file_info")
+	if fileInfo == "" {
+		raw, err := a.doJSON(ctx, token, http.MethodPost, uploadPath, upload)
+		if err != nil {
+			return "", err
+		}
+		var up struct {
+			FileInfo string `json:"file_info"`
+		}
+		if err := jsonx.Unmarshal(raw, &up); err != nil || up.FileInfo == "" {
+			return "", fmt.Errorf("qq: media upload returned no file_info")
+		}
+		fileInfo = up.FileInfo
 	}
 	msg := map[string]any{
 		"content":  params["content"],
 		"msg_type": 7,
-		"media":    map[string]any{"file_info": up.FileInfo},
+		"media":    map[string]any{"file_info": fileInfo},
 	}
 	for _, key := range []string{"msg_id", "msg_seq", "event_id"} {
 		if v, ok := params[key]; ok {
@@ -749,6 +772,155 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 		return transport.Receipt("qq:ok"), nil
 	}
 	return transport.Receipt(out.ID), nil
+}
+
+func (a *Adapter) uploadChunked(ctx context.Context, token, uploadPath string, fileType int, name string, data []byte) (string, error) {
+	basePath := strings.TrimSuffix(uploadPath, "/files")
+	prepare := map[string]any{
+		"file_type": fileType,
+		"file_size": strconv.Itoa(len(data)),
+		"file_name": name,
+		"md5":       md5Hex(data),
+		"sha1":      sha1Hex(data),
+		"md5_10m":   md5Hex(firstBytes(data, 10_002_432)),
+	}
+	raw, err := a.doJSON(ctx, token, http.MethodPost, basePath+"/upload_prepare", prepare)
+	if err != nil {
+		return "", fmt.Errorf("qq: chunked upload prepare: %w", err)
+	}
+	var prep struct {
+		UploadID  string `json:"upload_id"`
+		BlockSize int    `json:"block_size"`
+		Parts     []struct {
+			Index        int    `json:"index"`
+			PresignedURL string `json:"presigned_url"`
+		} `json:"parts"`
+	}
+	if err := jsonx.Unmarshal(raw, &prep); err != nil {
+		return "", fmt.Errorf("qq: decode upload_prepare: %w", err)
+	}
+	if prep.UploadID == "" || prep.BlockSize <= 0 || len(prep.Parts) == 0 {
+		return "", fmt.Errorf("qq: invalid upload_prepare response: %s", strings.TrimSpace(string(raw)))
+	}
+	contentType := mediaContentType(fileType, name, data)
+	for i, part := range prep.Parts {
+		start := i * prep.BlockSize
+		if start >= len(data) {
+			break
+		}
+		end := min(start+prep.BlockSize, len(data))
+		if part.PresignedURL == "" {
+			return "", fmt.Errorf("qq: upload_prepare part %d has no presigned_url", i)
+		}
+		if err := a.putChunk(ctx, part.PresignedURL, contentType, data[start:end]); err != nil {
+			return "", fmt.Errorf("qq: chunked upload part %d: %w", i, err)
+		}
+		partIndex := part.Index
+		if partIndex == 0 && i > 0 {
+			partIndex = i
+		}
+		if _, err := a.doJSON(ctx, token, http.MethodPost, basePath+"/upload_part_finish", map[string]any{
+			"upload_id":  prep.UploadID,
+			"part_index": partIndex,
+		}); err != nil {
+			return "", fmt.Errorf("qq: upload_part_finish %d: %w", partIndex, err)
+		}
+	}
+	raw, err = a.doJSON(ctx, token, http.MethodPost, uploadPath, map[string]any{
+		"file_type":    fileType,
+		"upload_id":    prep.UploadID,
+		"srv_send_msg": false,
+	})
+	if err != nil {
+		return "", fmt.Errorf("qq: chunked upload merge: %w", err)
+	}
+	var merged struct {
+		FileInfo string `json:"file_info"`
+	}
+	if err := jsonx.Unmarshal(raw, &merged); err != nil || merged.FileInfo == "" {
+		return "", fmt.Errorf("qq: chunked upload returned no file_info")
+	}
+	return merged.FileInfo, nil
+}
+
+func (a *Adapter) putChunk(ctx context.Context, url, contentType string, chunk []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(chunk))
+	if err != nil {
+		return err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func md5Hex(data []byte) string {
+	sum := md5.Sum(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func sha1Hex(data []byte) string {
+	sum := sha1.Sum(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func firstBytes(data []byte, n int) []byte {
+	if len(data) <= n {
+		return data
+	}
+	return data[:n]
+}
+
+func mediaContentType(fileType int, name string, data []byte) string {
+	switch {
+	case bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G'}):
+		return "image/png"
+	case bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}):
+		return "image/jpeg"
+	case bytes.HasPrefix(data, []byte("GIF87a")), bytes.HasPrefix(data, []byte("GIF89a")):
+		return "image/gif"
+	case len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
+		return "image/webp"
+	}
+	if fileType == 1 {
+		return "image/png"
+	}
+	if ext := strings.ToLower(filepath.Ext(name)); ext != "" {
+		if ct := mimeForExt(ext); ct != "" {
+			return ct
+		}
+	}
+	return "application/octet-stream"
+}
+
+func mimeForExt(ext string) string {
+	switch ext {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".pdf":
+		return "application/pdf"
+	case ".mp4":
+		return "video/mp4"
+	case ".mp3":
+		return "audio/mpeg"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 func (a *Adapter) doJSON(ctx context.Context, token, method, path string, payload any) ([]byte, error) {
@@ -904,7 +1076,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
 		Actions:       transport.CapSend | transport.CapDelete,
 		MaxTextBytes:  4000,
-		MaxMediaBytes: 20 << 20,
+		MaxMediaBytes: maxMediaBytes,
 		MediaUpload:   true,
 		Passive:       transport.PassiveLimits{MaxAge: passiveTTL},
 	}

@@ -115,10 +115,16 @@ type QQConfig struct {
 // WeChatConfig 是企业微信智能机器人（webhook）配置。
 type WeChatConfig struct {
 	BotID          string `yaml:"bot_id"`
+	Mode           string `yaml:"mode"` // ws | webhook
+	Secret         string `yaml:"secret"`
 	Token          string `yaml:"token"`
 	EncodingAESKey string `yaml:"encoding_aes_key"`
+	Endpoint       string `yaml:"endpoint"`
 	Listen         string `yaml:"listen"`
 	Path           string `yaml:"path"`
+	ReconnectDelay string `yaml:"reconnect_delay"`
+	MaxReconnect   int    `yaml:"max_reconnect"`
+	DialTimeout    string `yaml:"dial_timeout"`
 }
 
 // TerminalConfig 是本地终端适配器配置。
@@ -426,8 +432,25 @@ func (c *Config) validate() error {
 				return fmt.Errorf("config: account[%d]: qq.app_id, qq.app_secret and qq.listen are required", i)
 			}
 		case "wechat":
-			if a.WeChat.Token == "" || a.WeChat.EncodingAESKey == "" || a.WeChat.Listen == "" {
-				return fmt.Errorf("config: account[%d]: wechat.token, wechat.encoding_aes_key and wechat.listen are required", i)
+			mode := a.WeChat.Mode
+			if mode == "" {
+				if a.WeChat.Secret != "" {
+					mode = "ws"
+				} else {
+					mode = "webhook"
+				}
+			}
+			switch mode {
+			case "ws":
+				if a.WeChat.BotID == "" || a.WeChat.Secret == "" {
+					return fmt.Errorf("config: account[%d]: wechat.bot_id and wechat.secret are required in ws mode", i)
+				}
+			case "webhook":
+				if a.WeChat.BotID == "" || a.WeChat.Token == "" || a.WeChat.EncodingAESKey == "" || a.WeChat.Listen == "" {
+					return fmt.Errorf("config: account[%d]: wechat.bot_id, wechat.token, wechat.encoding_aes_key and wechat.listen are required in webhook mode", i)
+				}
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported wechat.mode %q", i, mode)
 			}
 		}
 		if _, dup := seen[ref.Key()]; dup {

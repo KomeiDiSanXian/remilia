@@ -1,0 +1,163 @@
+package wechat
+
+// ws_adapter.go 把长连接客户端接入 transport.Source/Codec/Sink。
+//
+// 入站回调帧的 req_id 是唯一回复授权：收到 aibot_msg_callback 后把它存进
+// ticket，Encode/Send 再原样透传给 aibot_respond_msg。
+
+import (
+	"context"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+func (a *Adapter) runWS(ctx context.Context, ready chan<- error) {
+	delay := a.cfg.ReconnectDelay
+	attempts := 0
+	first := true
+	for {
+		if ctx.Err() != nil {
+			if first {
+				ready <- ctx.Err()
+			}
+			return
+		}
+		started := time.Now()
+		err := a.runWSSession(ctx, func() {
+			if first {
+				ready <- nil
+				first = false
+			}
+		})
+		if ctx.Err() != nil {
+			if first {
+				ready <- ctx.Err()
+			}
+			return
+		}
+		if first {
+			ready <- err
+			return
+		}
+		a.mu.Lock()
+		kicked := a.kicked
+		a.mu.Unlock()
+		if kicked {
+			return
+		}
+		if time.Since(started) >= healthyConn {
+			attempts = 0
+			delay = a.cfg.ReconnectDelay
+		} else {
+			attempts++
+			if a.cfg.MaxReconnect > 0 && attempts > a.cfg.MaxReconnect {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, maxReconnectDelay)
+	}
+}
+
+// runWSSession 建立一条连接并跑完其生命周期；onReady 在订阅成功后调用一次。
+func (a *Adapter) runWSSession(ctx context.Context, onReady func()) error {
+	client := newWSClient(a.cfg, a.handleWSEvent)
+	if err := client.dial(ctx); err != nil {
+		return err
+	}
+	a.setWS(client)
+	defer a.clearWS(client)
+	defer func() { _ = client.close() }()
+
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	readErr := make(chan error, 1)
+	go func() { readErr <- client.readLoop(readCtx) }()
+
+	if err := client.subscribe(ctx); err != nil {
+		cancelRead()
+		return err
+	}
+	onReady()
+	go client.pingLoop(readCtx)
+
+	select {
+	case err := <-readErr:
+		return err
+	case <-ctx.Done():
+		cancelRead()
+		return ctx.Err()
+	}
+}
+
+func (a *Adapter) setWS(client *wsClient) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = client.close()
+		return
+	}
+	a.ws = client
+	a.mu.Unlock()
+}
+
+func (a *Adapter) clearWS(client *wsClient) {
+	a.mu.Lock()
+	if a.ws == client {
+		a.ws = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *Adapter) currentWS() *wsClient {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ws
+}
+
+// handleWSEvent 把下行回调帧转成 Delivery 并放入事件通道。
+func (a *Adapter) handleWSEvent(reqID string, body jsonx.RawMessage) {
+	var cb callback
+	if err := jsonx.Unmarshal(body, &cb); err != nil {
+		return
+	}
+	if cb.MsgType == "event" && cb.Event != nil && cb.Event.EventType == "disconnected_event" {
+		a.mu.Lock()
+		a.kicked = true
+		ws := a.ws
+		a.mu.Unlock()
+		if ws != nil {
+			_ = ws.close()
+		}
+		return
+	}
+	chat := cb.ChatID
+	if chat == "" {
+		chat = cb.From.UserID
+	}
+	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "wechat", a.cfg.Account.Account, chat, cb.MsgID)
+	if reqID != "" {
+		a.putWSTicket(receipt, reqID)
+	}
+	d := transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: []byte(body)}}
+	select {
+	case a.events <- d:
+	case <-a.done:
+	}
+}
+
+// compile-time interface checks.
+var (
+	_ transport.Source             = (*Adapter)(nil)
+	_ transport.Codec              = (*Adapter)(nil)
+	_ transport.Sink               = (*Adapter)(nil)
+	_ transport.MediaUploader      = (*Adapter)(nil)
+	_ transport.CapabilityReporter = (*Adapter)(nil)
+)
