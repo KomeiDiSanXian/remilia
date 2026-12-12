@@ -105,7 +105,7 @@ func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) 
 		_, _ = s.db.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key)
 		return nil, state.ErrNotFound
 	}
-	return append([]byte(nil), value...), nil
+	return value, nil
 }
 
 // Put 实现 state.Store。
@@ -123,7 +123,7 @@ func (s *Store) Put(ctx context.Context, namespace, key string, value []byte, op
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO state(namespace, key, value, expires_at) VALUES(?, ?, ?, ?)
 ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
-		namespace, key, append([]byte(nil), value...), expiresAt)
+		namespace, key, value, expiresAt)
 	return err
 }
 
@@ -166,11 +166,11 @@ func (s *Store) CAS(ctx context.Context, namespace, key string, old, new []byte)
 	if ok {
 		_, err = tx.ExecContext(ctx,
 			"UPDATE state SET value = ?, expires_at = ? WHERE namespace = ? AND key = ?",
-			append([]byte(nil), new...), expiresAt, namespace, key)
+			new, expiresAt, namespace, key)
 	} else {
 		_, err = tx.ExecContext(ctx,
 			"INSERT INTO state(namespace, key, value, expires_at) VALUES(?, ?, ?, 0)",
-			namespace, key, append([]byte(nil), new...))
+			namespace, key, new)
 	}
 	if err != nil {
 		return false, err
@@ -219,7 +219,7 @@ ORDER BY key LIMIT ?`,
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
 		}
-		out = append(out, state.KV{Key: key, Value: append([]byte(nil), value...)})
+		out = append(out, state.KV{Key: key, Value: value})
 	}
 	return out, rows.Err()
 }

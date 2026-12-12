@@ -25,10 +25,12 @@ func Content(e Event) string {
 }
 
 // Command 返回正文的第一个空白分隔 token，并去掉常见的命令前缀 "/"。
-//
-// 这里只扫描首个空白，避免 strings.Fields 为每个事件分配切片。
 func Command(e Event) string {
-	content := Content(e)
+	return CommandFromContent(Content(e))
+}
+
+// CommandFromContent 从已计算的正文中提取命令，避免重复拼接/裁剪文本。
+func CommandFromContent(content string) string {
 	if idx := strings.IndexFunc(content, unicode.IsSpace); idx >= 0 {
 		content = content[:idx]
 	}

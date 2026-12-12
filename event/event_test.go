@@ -2,6 +2,9 @@ package event
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
@@ -134,6 +137,31 @@ func TestMakeDedupKey(t *testing.T) {
 	}
 	if got := MakeDedupKey("t", "p", "a", "c", ""); got != "" {
 		t.Fatalf("empty native id should produce empty key, got %q", got)
+	}
+}
+
+func legacyDedupKey(fields ...string) string {
+	h := sha256.New()
+	for _, value := range fields {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+		_, _ = h.Write(length[:])
+		_, _ = h.Write([]byte(value))
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+func TestMakeDedupKeyFormatCompatible(t *testing.T) {
+	got := MakeDedupKey("t", "p", "a", "c", "n")
+	want := legacyDedupKey("t", "p", "a", "c", "n")
+	if got != want {
+		t.Fatalf("dedup key changed: got %q want %q", got, want)
+	}
+	at := time.Unix(1700000000, 0).UTC()
+	got = MakeFallbackDedupKey("t", "p", "a", "c", []byte("payload"), at)
+	want = legacyDedupKey("t", "p", "a", "c", at.Truncate(time.Minute).Format(time.RFC3339), "payload")
+	if got != want {
+		t.Fatalf("fallback dedup key changed: got %q want %q", got, want)
 	}
 }
 

@@ -90,6 +90,19 @@ type envelope struct {
 	PostType string           `json:"post_type"`
 }
 
+type wsHeader struct {
+	PostType    string `json:"post_type"`
+	MessageType string `json:"message_type"`
+	NoticeType  string `json:"notice_type"`
+	RequestType string `json:"request_type"`
+	SubType     string `json:"sub_type"`
+	Time        int64  `json:"time"`
+	MessageID   int64  `json:"message_id"`
+	GroupID     int64  `json:"group_id"`
+	UserID      int64  `json:"user_id"`
+	Flag        string `json:"flag"`
+}
+
 type wsMessage struct {
 	PostType    string           `json:"post_type"`
 	MessageType string           `json:"message_type"`
@@ -115,9 +128,33 @@ type wsMessage struct {
 	} `json:"sender"`
 }
 
+func (m wsMessage) header() wsHeader {
+	return wsHeader{
+		PostType:    m.PostType,
+		MessageType: m.MessageType,
+		NoticeType:  m.NoticeType,
+		RequestType: m.RequestType,
+		SubType:     m.SubType,
+		Time:        m.Time,
+		MessageID:   m.MessageID,
+		GroupID:     m.GroupID,
+		UserID:      m.UserID,
+		Flag:        m.Flag,
+	}
+}
+
+type segmentData struct {
+	Text string `json:"text"`
+	QQ   string `json:"qq"`
+	ID   string `json:"id"`
+	URL  string `json:"url"`
+	File string `json:"file"`
+	Name string `json:"name"`
+}
+
 type segment struct {
-	Type string                      `json:"type"`
-	Data map[string]jsonx.RawMessage `json:"data"`
+	Type string      `json:"type"`
+	Data segmentData `json:"data"`
 }
 
 // New 校验配置并创建适配器。
@@ -552,11 +589,11 @@ func (a *Adapter) resolveEcho(raw jsonx.RawMessage, data []byte) {
 }
 
 func (a *Adapter) parseDelivery(data []byte) (transport.Delivery, error) {
-	var msg wsMessage
+	var msg wsHeader
 	if err := jsonx.Unmarshal(data, &msg); err != nil {
 		return transport.Delivery{}, err
 	}
-	info, err := a.classify(msg)
+	info, err := a.classifyHeader(msg)
 	if err != nil {
 		return transport.Delivery{}, err
 	}
@@ -578,6 +615,10 @@ type inbound struct {
 }
 
 func (a *Adapter) classify(msg wsMessage) (inbound, error) {
+	return a.classifyHeader(msg.header())
+}
+
+func (a *Adapter) classifyHeader(msg wsHeader) (inbound, error) {
 	switch msg.PostType {
 	case "message":
 		if msg.MessageID == 0 {
@@ -880,9 +921,9 @@ func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]eve
 	for _, s := range segs {
 		switch s.Type {
 		case "text":
-			out = append(out, event.Segment{Type: event.SegmentText, Text: rawString(s.Data["text"])})
+			out = append(out, event.Segment{Type: event.SegmentText, Text: s.Data.Text})
 		case "at":
-			qq := rawString(s.Data["qq"])
+			qq := s.Data.QQ
 			if qq == "" {
 				continue
 			}
@@ -897,22 +938,21 @@ func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]eve
 				directed = true
 			}
 		case "face":
-			out = append(out, event.Segment{Type: event.SegmentFace, FaceID: rawString(s.Data["id"])})
+			out = append(out, event.Segment{Type: event.SegmentFace, FaceID: s.Data.ID})
 		case "image":
-			out = append(out, event.Segment{Type: event.SegmentImage, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
+			out = append(out, event.Segment{Type: event.SegmentImage, URL: firstNonEmpty(s.Data.URL, s.Data.File)})
 		case "reply":
-			out = append(out, event.Segment{Type: event.SegmentReply, ReplyToID: rawString(s.Data["id"])})
+			out = append(out, event.Segment{Type: event.SegmentReply, ReplyToID: s.Data.ID})
 		case "record":
-			out = append(out, event.Segment{Type: event.SegmentAudio, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
+			out = append(out, event.Segment{Type: event.SegmentAudio, URL: firstNonEmpty(s.Data.URL, s.Data.File)})
 		case "video":
-			out = append(out, event.Segment{Type: event.SegmentVideo, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
+			out = append(out, event.Segment{Type: event.SegmentVideo, URL: firstNonEmpty(s.Data.URL, s.Data.File)})
 		case "file":
-			out = append(out, event.Segment{Type: event.SegmentFile, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"])), Name: rawString(s.Data["name"])})
+			out = append(out, event.Segment{Type: event.SegmentFile, URL: firstNonEmpty(s.Data.URL, s.Data.File), Name: s.Data.Name})
 		case "forward":
-			id := rawString(s.Data["id"])
-			seg := event.Segment{Type: event.SegmentForward, Name: rawString(s.Data["name"])}
-			if id != "" {
-				seg.Extra = map[string]jsonx.RawMessage{"forward_id": jsonx.RawMessage(strconv.Quote(id))}
+			seg := event.Segment{Type: event.SegmentForward, Name: s.Data.Name}
+			if s.Data.ID != "" {
+				seg.Extra = map[string]jsonx.RawMessage{"forward_id": jsonx.RawMessage(strconv.Quote(s.Data.ID))}
 			}
 			out = append(out, seg)
 		}

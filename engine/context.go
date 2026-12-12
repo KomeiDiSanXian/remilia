@@ -32,6 +32,9 @@ type Context struct {
 }
 
 // NewContext 创建 handler 上下文。
+//
+// 每个事件使用独立 Context；单次 Process 内多个 matcher 复用同一个 Context，
+// handler 可以安全保留它到事件处理结束之后（异步使用请自行复制可变数据）。
 func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -155,8 +158,8 @@ func (c *Context) EmitToTarget(chat event.Chat, target string, action effect.Act
 
 // prepare 重置当前 matcher 的执行视图。
 //
-// Process 在单次事件内复用同一个 Context（与 v1 语义一致）：handler 不得在
-// 返回后继续持有 *Context；需要异步使用时必须自行复制所需数据。
+// Process 在单次事件内复用同一个 Context（与 v1 语义一致）；事件结束后
+// Context 不再被引擎复用。
 func (c *Context) prepare(id, group string, inv *command.Invocation, def *command.Definition) {
 	c.handlerID = id
 	c.group = group
