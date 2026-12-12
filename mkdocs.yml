@@ -75,6 +75,7 @@ nav:
   - v2 可观测性: 02-user-guides/OBSERVABILITY.md
   - 版本与发布:
       - v2 版本模型: notes/41-v2-versioning.md
+      - 发布 runbook: 04-operations/RELEASE_RUNBOOK.md
       - 功能对齐审计: notes/40-v1-v2-parity-audit.md
       - 接口决策: notes/35-v2-interface-decisions.md
   - v1/v2 迁移历史:

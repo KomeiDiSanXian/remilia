@@ -74,14 +74,19 @@ func get(t *testing.T, url, token string) (int, string) {
 
 func TestEndpoints(t *testing.T) {
 	cfg := Config{
-		Node:     "node-a",
-		Version:  "test",
-		Addr:     "127.0.0.1:0",
-		Accounts: func() []runtime.AccountStatus { return testStatus(3) },
+		Node:                "node-a",
+		Version:             "test",
+		DistributionVersion: "2.0.0-test",
+		FrameworkVersion:    "v2.0.0",
+		Addr:                "127.0.0.1:0",
+		Accounts:            func() []runtime.AccountStatus { return testStatus(3) },
 	}
 	_, base := startServer(t, cfg)
 
-	if status, body := get(t, base+"/healthz", ""); status != http.StatusOK || !strings.Contains(body, `"node":"node-a"`) {
+	if status, body := get(t, base+"/healthz", ""); status != http.StatusOK ||
+		!strings.Contains(body, `"node":"node-a"`) ||
+		!strings.Contains(body, `"distribution_version":"2.0.0-test"`) ||
+		!strings.Contains(body, `"framework_version":"v2.0.0"`) {
 		t.Fatalf("healthz = %d %s", status, body)
 	}
 	if status, body := get(t, base+"/readyz", ""); status != http.StatusOK {
@@ -129,7 +134,7 @@ func TestEndpoints(t *testing.T) {
 		t.Fatalf("metrics = %d %s", status, body)
 	}
 	for _, want := range []string{
-		"remilia_v2_build_info{commit=\"\",node=\"node-a\",version=\"test\"} 1",
+		"remilia_v2_build_info{commit=\"\",distribution_version=\"2.0.0-test\",framework_version=\"v2.0.0\",node=\"node-a\",version=\"test\"} 1",
 		`remilia_v2_account_owned{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_account_ready{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_lease_epoch{account="a",node="node-a",platform="p",tenant="t"} 7`,
@@ -190,5 +195,16 @@ func TestNewValidation(t *testing.T) {
 	}
 	if _, err := New(Config{Node: "n", Addr: "0.0.0.0:0", Token: "secret"}); err != nil {
 		t.Fatalf("token-protected non-loopback listen should be allowed: %v", err)
+	}
+}
+
+// TestNewKeepsLegacyVersionAlias 确认只传旧的 Version 时，两个版本字段保持一致。
+func TestNewKeepsLegacyVersionAlias(t *testing.T) {
+	s, err := New(Config{Node: "n", Addr: "127.0.0.1:0", Version: "legacy"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if s.cfg.Version != "legacy" || s.cfg.DistributionVersion != "legacy" {
+		t.Fatalf("version aliases not normalized: %+v", s.cfg)
 	}
 }

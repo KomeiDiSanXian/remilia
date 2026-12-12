@@ -49,7 +49,9 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - `--version`, `/health`, `/metrics` and startup logs expose both `distribution_version` and
   `framework_version`.
 - `.goreleaser.yaml` builds `remilia`, `remilia-dlq` and `remilia-import` from the root; the Docker
-  image is `ghcr.io/komeidisanxian/remilia` (goreleaser `dockers_v2`).
+  image is `ghcr.io/komeidisanxian/remilia` (goreleaser `dockers_v2`). `release-framework.yml` only
+  publishes framework release notes (no binaries/images); `release-distribution.yml` builds and
+  publishes binaries/images.
 - `CHANGELOG.md` uses one section per release; its heading carries both versions
   (`## remilia v2.x.y / framework v2.x.y`). The matching section is the GitHub Release body
   (`scripts/release-notes.mjs`).
@@ -68,7 +70,8 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - `CHANGELOG.md` gets a detailed Chinese entry per release; the matching section is also the GitHub
   Release body (`scripts/release-notes.mjs`).
 - Release assets are attested with `actions/attest@v4`; `id-token: write` and `attestations: write`
-  must stay granted in `release.yml`.
+  must stay granted in `release-distribution.yml`. Operators follow
+  `docs/04-operations/RELEASE_RUNBOOK.md`.
 - JSON goes through `internal/jsonx` (Go 1.27 `encoding/json/v2`). Do not import `encoding/json`:
   v1/v2 differ on `omitempty`, duplicate keys, nil slices/maps, `[N]byte`, durations, and case folding.
   `omitempty` on bool/number fields is `omitzero` here — deliberate v2 semantics.

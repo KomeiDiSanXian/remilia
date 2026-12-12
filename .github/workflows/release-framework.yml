@@ -1,0 +1,136 @@
+name: Release (framework)
+
+# framework tag（v2.x.y）只创建/更新 GitHub Release 说明与 Go module 版本，
+# 不构建二进制、不推送镜像、不更新 latest。二进制与镜像见 release-distribution.yml。
+
+on:
+  push:
+    tags: ["v2.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Framework tag (v2.x.y, optional -beta.N/-rc.N)"
+        required: true
+        type: string
+      dry_run:
+        description: "Only validate; do not create or update the GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-framework-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  framework:
+    name: Validate and publish framework release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Guard framework tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v2\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]]; then
+            echo "::error::'$TAG' is not a framework tag; expected v2.x.y[-beta.N|-rc.N]"
+            exit 1
+          fi
+          if [[ "$TAG" == remilia-* || "$TAG" == v1.* ]]; then
+            echo "::error::'$TAG' belongs to another release line"
+            exit 1
+          fi
+
+      - name: Require tag commit on the default branch
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$DEFAULT_BRANCH" --no-tags
+          if ! git merge-base --is-ancestor "$TAG^{commit}" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::framework tag $TAG is not an ancestor of origin/$DEFAULT_BRANCH"
+            exit 1
+          fi
+
+      - name: Validate version and CHANGELOG section
+        id: info
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/check-release-tags.mjs --tag "$TAG" --github-output
+
+      - name: Extract release notes
+        id: notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          STABLE: ${{ steps.info.outputs.stable }}
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/release-notes.md"
+          if node scripts/release-notes.mjs "$TAG" > "$notes" 2>"${RUNNER_TEMP}/release-notes.err"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "path=$notes" >> "$GITHUB_OUTPUT"
+          else
+            cat "${RUNNER_TEMP}/release-notes.err" >&2
+            if [ "$STABLE" = "true" ]; then
+              echo "::error::stable framework release requires a CHANGELOG.md section for $TAG"
+              exit 1
+            fi
+            rm -f "$notes"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::no CHANGELOG section for $TAG; falling back to generated notes"
+          fi
+
+      - name: Publish framework release
+        if: ${{ (github.event_name == 'push' || inputs.dry_run == false) && github.repository == 'KomeiDiSanXian/remilia' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          STABLE: ${{ steps.info.outputs.stable }}
+          NOTES_FOUND: ${{ steps.notes.outputs.found }}
+          NOTES_PATH: ${{ steps.notes.outputs.path }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)
+            args=(-X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f name="$TAG" -f make_latest=false)
+            if [ "$NOTES_FOUND" = "true" ]; then
+              args+=(-f body="$(cat "$NOTES_PATH")")
+            else
+              echo "::warning::release $TAG already exists and no CHANGELOG section was found; leaving notes unchanged"
+            fi
+            gh api "${args[@]}"
+            exit 0
+          fi
+
+          flags=(--repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag --latest=false)
+          if [ "$STABLE" != "true" ]; then
+            flags+=(--prerelease)
+          fi
+          if [ "$NOTES_FOUND" = "true" ]; then
+            flags+=(--notes-file "$NOTES_PATH")
+          else
+            flags+=(--generate-notes)
+          fi
+          gh release create "$TAG" "${flags[@]}"
+
+      - name: Summarize
+        run: |
+          {
+            echo "### Framework release"
+            echo ""
+            echo "- Tag: \`${{ steps.info.outputs.tag }}\`"
+            echo "- Stable: \`${{ steps.info.outputs.stable }}\`"
+            echo "- CHANGELOG section: \`${{ steps.info.outputs.notes_found }}\`"
+            echo "- Dry run: \`${{ inputs.dry_run || false }}\`"
+            echo "- Binaries/images: none (framework line only)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -2,6 +2,18 @@ version: 2
 
 project_name: remilia
 
+# GoReleaser OSS 不接受 `remilia-v2.0.1` 这种非 semver tag（monorepo.tag_prefix 是
+# GoReleaser Pro 功能）。release-distribution 工作流会在 HEAD 创建临时 semver tag
+# `v0.0.0-remilia-dist` 并设置 GORELEASER_CURRENT_TAG，让 GoReleaser 能解析 git 状态；
+# 真实版本全部由环境变量注入：
+#
+#   DISTRIBUTION_VERSION  2.0.1 / 2.0.1-rc.1        → main.distributionVersion 与镜像 tag
+#   DISTRIBUTION_MAJOR    2                         → 稳定版 v2 镜像 tag
+#   DISTRIBUTION_MINOR    0                         → 稳定版 v2.0 镜像 tag
+#   FRAMEWORK_VERSION     v2.0.0                    → main.frameworkVersion
+#   RELEASE_CHANNEL       stable / beta / rc        → 只有 stable 更新 latest/v2/v2.X
+#
+# GitHub Release 由工作流用 gh 在真实 `remilia-v*` tag 上创建（本文件 release.disable=true）。
 before:
   hooks:
     - go mod tidy
@@ -13,7 +25,13 @@ builds:
     env:
       - CGO_ENABLED=0
     ldflags:
-      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+      - >-
+        -s -w
+        -X main.version={{ if .Env.DISTRIBUTION_VERSION }}{{ .Env.DISTRIBUTION_VERSION }}{{ else }}{{ .Version }}{{ end }}
+        -X main.distributionVersion={{ if .Env.DISTRIBUTION_VERSION }}{{ .Env.DISTRIBUTION_VERSION }}{{ else }}{{ .Version }}{{ end }}
+        -X main.frameworkVersion={{ if .Env.FRAMEWORK_VERSION }}{{ .Env.FRAMEWORK_VERSION }}{{ else }}dev{{ end }}
+        -X main.commit={{ .Commit }}
+        -X main.date={{ .Date }}
     goos:
       - linux
       - windows
@@ -104,8 +122,18 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+# nightly 工作流显式传 NIGHTLY_VERSION（2.0.0-nightly.YYYYMMDD）；本地 snapshot 不再
+# 从 v1 tag 推导，固定使用 0.0.0-next。
 snapshot:
-  version_template: "{{ incpatch .Version }}-next"
+  version_template: "{{ if .Env.NIGHTLY_VERSION }}{{ .Env.NIGHTLY_VERSION }}{{ else }}0.0.0-next{{ end }}"
+
+# goreleaser 生成的 changelog 不用于发布（release.disable + gh 使用 CHANGELOG 段落）；
+# 这里额外屏蔽 v1 与 framework tag，避免任何模板从 v1.83.1 / v2.x 推导版本。
+git:
+  ignore_tags:
+    - "v1.*"
+    - "v2.*"
+    - "*-v1.*"
 
 changelog:
   sort: asc
@@ -124,9 +152,12 @@ dockers_v2:
     dockerfile: Dockerfile
     images:
       - "ghcr.io/komeidisanxian/remilia"
+    # 空 tag 会被 GoReleaser 忽略：只有 stable distribution 才追加 latest/v2/v2.X。
     tags:
-      - "{{ .Version }}"
-      - "latest"
+      - "{{ if .Env.DISTRIBUTION_VERSION }}{{ .Env.DISTRIBUTION_VERSION }}{{ else }}{{ .Version }}{{ end }}"
+      - "{{ if eq .Env.RELEASE_CHANNEL \"stable\" }}latest{{ end }}"
+      - "{{ if eq .Env.RELEASE_CHANNEL \"stable\" }}v{{ .Env.DISTRIBUTION_MAJOR }}{{ end }}"
+      - "{{ if eq .Env.RELEASE_CHANNEL \"stable\" }}v{{ .Env.DISTRIBUTION_MAJOR }}.{{ .Env.DISTRIBUTION_MINOR }}{{ end }}"
     platforms:
       - linux/amd64
       - linux/arm64
@@ -135,8 +166,10 @@ dockers_v2:
       "org.opencontainers.image.created": "{{ .Date }}"
       "org.opencontainers.image.title": "{{ .ProjectName }}"
       "org.opencontainers.image.revision": "{{ .FullCommit }}"
-      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.version": "{{ .Env.DISTRIBUTION_VERSION }}"
       "org.opencontainers.image.source": "{{ .GitURL }}"
+      "io.github.komeidisanxian.remilia.distribution-version": "{{ .Env.DISTRIBUTION_VERSION }}"
+      "io.github.komeidisanxian.remilia.framework-version": "{{ .Env.FRAMEWORK_VERSION }}"
     sbom: true
     # 快照（nightly）不构建镜像，避免在 QEMU 下跑 arm 构建。
     disable: "{{ .IsSnapshot }}"
@@ -144,9 +177,6 @@ dockers_v2:
 docker_digest:
   name_template: "digests.txt"
 
+# GitHub Release 由工作流用 gh 创建：GoReleaser OSS 无法把 `remilia-v*` 当作当前 tag。
 release:
-  github:
-    owner: KomeiDiSanXian
-    name: remilia
-  prerelease: auto
-  make_latest: true
+  disable: true

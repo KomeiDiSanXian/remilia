@@ -60,3 +60,30 @@ func TestBuildRuntimeDLQFailureReturnsError(t *testing.T) {
 		t.Fatalf("error should mention dlq, got %v", err)
 	}
 }
+
+// TestVersionInfo 覆盖两条版本线的注入与旧 main.version 回落。
+func TestVersionInfo(t *testing.T) {
+	oldVersion, oldDistribution, oldFramework := version, distributionVersion, frameworkVersion
+	oldCommit, oldDate := commit, date
+	t.Cleanup(func() {
+		version, distributionVersion, frameworkVersion = oldVersion, oldDistribution, oldFramework
+		commit, date = oldCommit, oldDate
+	})
+
+	version = "dev"
+	distributionVersion = ""
+	frameworkVersion = "dev"
+	commit = "abc1234"
+	date = "2026-12-13T00:00:00Z"
+	if got := versionInfo(); !strings.Contains(got, "distribution_version=dev") ||
+		!strings.Contains(got, "framework_version=dev") {
+		t.Fatalf("versionInfo fallback = %q", got)
+	}
+
+	distributionVersion = "2.0.1"
+	frameworkVersion = "v2.0.0"
+	want := "remilia distribution_version=2.0.1 framework_version=v2.0.0 commit=abc1234 built=2026-12-13T00:00:00Z"
+	if got := versionInfo(); got != want {
+		t.Fatalf("versionInfo = %q, want %q", got, want)
+	}
+}
