@@ -58,6 +58,7 @@ type AccountConfig struct {
 	Account     string         `yaml:"account"`
 	OneBot      OneBotConfig   `yaml:"onebot"`
 	Telegram    TelegramConfig `yaml:"telegram"`
+	Milky       MilkyConfig    `yaml:"milky"`
 	SpoolDir    string         `yaml:"spool_dir"`
 	OutboxDir   string         `yaml:"outbox_dir"`
 	StateDir    string         `yaml:"state_dir"`
@@ -69,6 +70,12 @@ type TelegramConfig struct {
 	Token       string `yaml:"token"`
 	BaseURL     string `yaml:"base_url"`
 	PollTimeout string `yaml:"poll_timeout"`
+}
+
+// MilkyConfig 是 Milky WS+HTTP 配置。
+type MilkyConfig struct {
+	BaseURL     string `yaml:"base_url"`
+	AccessToken string `yaml:"access_token"`
 }
 
 // OneBotConfig 是 OneBot V11 连接配置。
@@ -219,6 +226,10 @@ func (c *Config) applyDefaults() {
 			if a.Telegram.PollTimeout == "" {
 				a.Telegram.PollTimeout = "30s"
 			}
+		case "milky":
+			if a.Milky.BaseURL == "" {
+				a.Milky.BaseURL = "http://127.0.0.1:3000"
+			}
 		}
 		if a.SpoolDir == "" {
 			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
@@ -308,8 +319,8 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" && a.Platform != "telegram" {
-			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram)", i, a.Platform)
+		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky)", i, a.Platform)
 		}
 		switch a.Platform {
 		case "onebot":

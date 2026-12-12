@@ -47,6 +47,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 )
@@ -654,6 +655,16 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			Token:       ac.Telegram.Token,
 			BaseURL:     ac.Telegram.BaseURL,
 			PollTimeout: duration(ac.Telegram.PollTimeout),
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "milky":
+		a, err := milky.New(milky.Config{
+			Account:     account,
+			BaseURL:     ac.Milky.BaseURL,
+			AccessToken: ac.Milky.AccessToken,
 		})
 		if err != nil {
 			return nil, nil, nil, err

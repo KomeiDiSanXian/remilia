@@ -30,6 +30,14 @@ accounts:
   #     token: "${TELEGRAM_BOT_TOKEN}"
   #     poll_timeout: 30s
 
+  # Milky 示例（WS 事件 + HTTP API）：
+  # - tenant: default
+  #   platform: milky
+  #   account: "10001"
+  #   milky:
+  #     base_url: "http://127.0.0.1:3000"
+  #     access_token: "${MILKY_ACCESS_TOKEN}"
+
 state:
   backend: memory           # memory | file | redis
   # dir: data/state         # file 后端默认按账号 state_dir
