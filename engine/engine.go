@@ -48,46 +48,117 @@ type engineState struct {
 
 	// generic 保存无法按命令词索引的 matcher（正则/前缀/规则/自定义前缀定义），
 	// commands 按 kind + 命令名索引精确命令 matcher。两者都按 priority/order
-	// 有序，Process 时做一次无分配归并。
-	generic  []*Matcher
-	commands map[string][]*Matcher
+	// 有序；candidates 按 kind/命令懒合并，避免每条事件重复归并。
+	indexOnce  sync.Once
+	generic    []*Matcher
+	commands   map[event.Kind]map[string][]*Matcher
+	candidates sync.Map // candidateKey -> []*Matcher
 }
 
-func commandIndexKey(kind event.Kind, name string) string {
-	return string(kind) + "\x00" + name
+type candidateKey struct {
+	kind    event.Kind
+	command string
 }
 
 func newEngineState(matchers []*Matcher, middlewares []Middleware, authorizer Authorizer, errs []error) *engineState {
-	st := &engineState{
+	return &engineState{
 		matchers:    matchers,
 		middlewares: middlewares,
 		authorizer:  authorizer,
 		errs:        errs,
 	}
-	st.reindex()
-	return st
+}
+
+// ensureIndex 在首次路由前构建命令/普通 matcher 索引。
+// 注册阶段只维护有序 matchers，避免每注册一条命令就全量重建索引（O(N²)）。
+func (s *engineState) ensureIndex() {
+	s.indexOnce.Do(s.reindex)
 }
 
 func (s *engineState) reindex() {
-	s.generic = make([]*Matcher, 0, len(s.matchers))
-	s.commands = make(map[string][]*Matcher, len(s.matchers))
-	for _, m := range s.matchers {
+	ordered := append([]*Matcher(nil), s.matchers...)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].priority == ordered[j].priority {
+			return ordered[i].order < ordered[j].order
+		}
+		return ordered[i].priority < ordered[j].priority
+	})
+	s.generic = make([]*Matcher, 0, len(ordered))
+	s.commands = make(map[event.Kind]map[string][]*Matcher)
+	addCommand := func(kind event.Kind, name string, m *Matcher) {
+		byName := s.commands[kind]
+		if byName == nil {
+			byName = make(map[string][]*Matcher)
+			s.commands[kind] = byName
+		}
+		byName[name] = append(byName[name], m)
+	}
+	for _, m := range ordered {
 		if m.handler == nil {
 			continue
 		}
 		switch {
 		case m.def != nil && m.prefix == "/":
 			for _, name := range m.names {
-				key := commandIndexKey(m.kind, name)
-				s.commands[key] = append(s.commands[key], m)
+				addCommand(m.kind, name, m)
 			}
 		case m.def == nil && m.command != "":
-			key := commandIndexKey(m.kind, m.command)
-			s.commands[key] = append(s.commands[key], m)
+			addCommand(m.kind, m.command, m)
 		default:
 			s.generic = append(s.generic, m)
 		}
 	}
+}
+
+// genericCandidates 返回某个 kind 的普通 matcher 列表（按 priority/order）。
+// 未知命令也走这里，避免为任意输入缓存候选列表。
+func (s *engineState) genericCandidates(kind event.Kind) []*Matcher {
+	s.ensureIndex()
+	key := candidateKey{kind: kind}
+	if cached, ok := s.candidates.Load(key); ok {
+		return cached.([]*Matcher)
+	}
+	list := make([]*Matcher, 0, len(s.generic))
+	for _, m := range s.generic {
+		if m.kind == "" || m.kind == kind {
+			list = append(list, m)
+		}
+	}
+	s.candidates.Store(key, list)
+	return list
+}
+
+// candidateList 返回 kind + 命令词对应的候选 matcher，按 priority/order 排序。
+// 只有已注册命令才会生成独立缓存，未知命令共享 genericCandidates。
+func (s *engineState) candidateList(kind event.Kind, command string) []*Matcher {
+	s.ensureIndex()
+	if command == "" {
+		return s.genericCandidates(kind)
+	}
+	specific := s.commands[kind][command]
+	allKinds := s.commands[""][command]
+	if len(specific) == 0 && len(allKinds) == 0 {
+		return s.genericCandidates(kind)
+	}
+	key := candidateKey{kind: kind, command: command}
+	if cached, ok := s.candidates.Load(key); ok {
+		return cached.([]*Matcher)
+	}
+	generic := s.genericCandidates(kind)
+	list := make([]*Matcher, 0, len(generic)+len(specific)+len(allKinds))
+	list = append(list, generic...)
+	list = append(list, specific...)
+	if kind != "" {
+		list = append(list, allKinds...)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].priority == list[j].priority {
+			return list[i].order < list[j].order
+		}
+		return list[i].priority < list[j].priority
+	})
+	s.candidates.Store(key, list)
+	return list
 }
 
 type matcherChain struct {
@@ -219,29 +290,28 @@ func (e *Engine) register(m *Matcher) {
 	if m.group == "" {
 		m.group = e.group
 	}
-	matchers := append([]*Matcher(nil), cur.matchers...)
-	m.ensureID(len(matchers))
+	// 注册阶段保持追加写：排序与索引在首次路由时由 ensureIndex 一次性完成。
+	// 旧 state 的切片长度更小，追加只会写到旧 len 之后，不会修改旧元素。
+	m.ensureID(len(cur.matchers))
 	m.order = e.nextOrder
 	e.nextOrder++
-	matchers = append(matchers, m)
-	sort.Slice(matchers, func(i, j int) bool {
-		if matchers[i].priority == matchers[j].priority {
-			return matchers[i].order < matchers[j].order
-		}
-		return matchers[i].priority < matchers[j].priority
-	})
+	matchers := append(cur.matchers, m)
 	e.state.Store(newEngineState(matchers, cur.middlewares, cur.authorizer, cur.errs))
 }
 
 // Process 同步执行所有命中的 matcher；Block 的 matcher 执行后停止后续匹配。
 func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	state := e.state.Load().(*engineState)
-	base := NewContext(ctx, ev, emitterFromContext(ctx))
-	cache := newMatchCache(ev)
-	var it matcherIter
-	it.init(state, ev.Kind, cache.command)
+	if len(state.matchers) == 0 {
+		return nil
+	}
+	base := acquireContext(ctx, ev, emitterFromContext(ctx))
+	cache := acquireMatchCache(ev)
+	defer releaseContext(base)
+	defer releaseMatchCache(cache)
+	candidates := state.candidateList(ev.Kind, cache.command)
 	var errs []error
-	for m := it.next(); m != nil; m = it.next() {
+	for _, m := range candidates {
 		inv, ok := m.match(base, cache)
 		if !ok {
 			continue
@@ -259,7 +329,11 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 			}
 		}
 		base.prepare(m.id, m.group, inv, m.def)
-		if err := invoke(base, m.chainFor(state)); err != nil {
+		handler := m.handler
+		if len(m.mws) > 0 || len(state.middlewares) > 0 {
+			handler = m.chainFor(state)
+		}
+		if err := invoke(base, handler); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
 		}
 		if m.block {
@@ -267,88 +341,6 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 		}
 	}
 	return errors.Join(errs...)
-}
-
-// matcherIter 归并 generic、当前 kind 的命令候选与全 kind 命令候选。
-// 三个列表都按 priority/order 有序，归并过程不分配。
-type matcherIter struct {
-	lists [3][]*Matcher
-	idx   [3]int
-	n     int
-	kind  event.Kind
-}
-
-func (it *matcherIter) init(state *engineState, kind event.Kind, command string) {
-	it.kind = kind
-	if len(state.generic) > 0 {
-		it.lists[it.n] = state.generic
-		it.n++
-	}
-	if command != "" {
-		if list := state.commands[commandIndexKey(kind, command)]; len(list) > 0 {
-			it.lists[it.n] = list
-			it.n++
-		}
-		if kind != "" {
-			if list := state.commands[commandIndexKey("", command)]; len(list) > 0 {
-				it.lists[it.n] = list
-				it.n++
-			}
-		}
-	}
-}
-
-func (it *matcherIter) next() *Matcher {
-	if it.n == 0 {
-		return nil
-	}
-	if it.n == 1 {
-		// 非命令事件只有 generic 一路，直接线性推进。
-		list := it.lists[0]
-		for it.idx[0] < len(list) {
-			m := list[it.idx[0]]
-			it.idx[0]++
-			if m.kind == "" || m.kind == it.kind {
-				return m
-			}
-		}
-		return nil
-	}
-	return it.nextMerge()
-}
-
-func (it *matcherIter) nextMerge() *Matcher {
-	best := -1
-	var bestMatcher *Matcher
-	for i := 0; i < it.n; i++ {
-		list := it.lists[i]
-		j := it.idx[i]
-		if i == 0 {
-			for j < len(list) {
-				m := list[j]
-				if m.kind != "" && m.kind != it.kind {
-					j++
-					continue
-				}
-				break
-			}
-			it.idx[i] = j
-		}
-		if j >= len(list) {
-			continue
-		}
-		m := list[j]
-		if best < 0 || m.priority < bestMatcher.priority ||
-			(m.priority == bestMatcher.priority && m.order < bestMatcher.order) {
-			best = i
-			bestMatcher = m
-		}
-	}
-	if best < 0 {
-		return nil
-	}
-	it.idx[best]++
-	return bestMatcher
 }
 
 func handlerError(m *Matcher, ev event.Event, err error) error {

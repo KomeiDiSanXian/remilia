@@ -71,6 +71,41 @@ func benchParityProcess(b *testing.B, e *Engine, text string) {
 	}
 }
 
+// BenchmarkParityRegister 测量注册阶段的成本，覆盖插件启动时批量注册命令。
+func BenchmarkParityRegister(b *testing.B) {
+	for _, n := range []int{100, 1000, 4000} {
+		b.Run(fmt.Sprintf("%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				e := New()
+				for j := 0; j < n; j++ {
+					e.OnCommand(event.KindGroupMessage, "cmd"+strconv.Itoa(j)).
+						ID("register/" + strconv.Itoa(j)).
+						Handle(parityNoop)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkParityFirstProcess 测量冷启动后首次路由的索引构建成本。
+func BenchmarkParityFirstProcess(b *testing.B) {
+	for _, n := range []int{100, 1000, 4000} {
+		b.Run(fmt.Sprintf("%d", n), func(b *testing.B) {
+			ctx := WithEmitter(context.Background(), parityNopEmitter{})
+			ev := parityEvent("/cmd" + strconv.Itoa(n-1) + " arg")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				e := buildParity(0, n)
+				if err := e.Process(ctx, ev); err != nil {
+					b.Fatalf("Process: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkParityEmpty 测量零 matcher 的固定开销（上下文、缓存、框架层）。
 func BenchmarkParityEmpty(b *testing.B) {
 	benchParityProcess(b, New(), "hello world")

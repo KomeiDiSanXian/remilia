@@ -32,11 +32,49 @@ type Context struct {
 }
 
 // NewContext 创建 handler 上下文。
+//
+// Engine.Process 使用内部池复用 Context；handler 只能在本次 Process 调用期间
+// 持有 *Context，异步使用必须复制所需数据（与 v1 的 Context 生命周期一致）。
 func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return &Context{std: ctx, ev: ev, emitter: emitter}
+}
+
+var contextPool = sync.Pool{
+	New: func() any {
+		return &Context{}
+	},
+}
+
+func acquireContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c := contextPool.Get().(*Context)
+	c.std = ctx
+	c.ev = ev
+	c.emitter = emitter
+	return c
+}
+
+func releaseContext(c *Context) {
+	if c == nil {
+		return
+	}
+	c.std = nil
+	c.ev = event.Event{}
+	c.emitter = nil
+	c.handlerID = ""
+	c.ordinal = 0
+	c.group = ""
+	c.inv = nil
+	c.def = nil
+	if c.ext != nil {
+		clear(c.ext)
+	}
+	contextPool.Put(c)
 }
 
 // Context 返回标准 context。

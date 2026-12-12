@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // Definition 是一个命令的静态定义。
@@ -120,11 +121,15 @@ func Parse(content, prefix string) (Invocation, bool) {
 	if content == "" {
 		return Invocation{}, false
 	}
+	// 无空白的命令（绝大多数 /ping 类命令）不需要切词，直接零分配返回。
+	if strings.IndexFunc(content, unicode.IsSpace) < 0 {
+		return Invocation{Content: content, Name: content}, true
+	}
 	tokens, err := split(content)
 	if err != nil || len(tokens) == 0 {
 		return Invocation{}, false
 	}
-	inv := Invocation{Content: content, Name: tokens[0]}
+	inv := Invocation{Content: content, Name: tokens[0], Args: make([]string, 0, len(tokens)-1)}
 	endFlags := false
 	for _, token := range tokens[1:] {
 		if endFlags {
@@ -145,12 +150,14 @@ func Parse(content, prefix string) (Invocation, bool) {
 			continue
 		}
 		if inv.Flags == nil {
-			inv.Flags = make(map[string]string)
-			inv.BoolFlags = make(map[string]bool)
+			inv.Flags = make(map[string]string, 2)
 		}
 		inv.Flags[name] = value
 		if !hasValue {
 			inv.Flags[name] = "true"
+			if inv.BoolFlags == nil {
+				inv.BoolFlags = make(map[string]bool, 2)
+			}
 			inv.BoolFlags[name] = true
 		}
 	}

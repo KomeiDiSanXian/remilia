@@ -42,6 +42,7 @@
 - [v2 迁移与灰度](./02-user-guides/V2_MIGRATION.md) — v1 单账号切换 / 回滚 / HA
 - [v1/v2 功能对齐审计](./notes/40-v1-v2-parity-audit.md) — 迁移包络、缺口与影响
 - [v1/v2 独立性能对照](./05-performance/V1_V2_PARITY_2026-12.md) — 热路径/持久化/平台解码
+- [pprof 性能剖析与优化](./05-performance/V1_V2_PPROF_2026-12.md) — CPU/内存/注册/FSM/OneBot
 - [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox 排查
 - [验证码系统](./02-user-guides/verification-code-system.md) — 验证流程
 - [链路追踪](./02-user-guides/tracing.md) — OpenTelemetry 接入

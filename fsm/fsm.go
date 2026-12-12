@@ -74,6 +74,11 @@ type Definition struct {
 	Handler Handler
 }
 
+type cachedSession struct {
+	session *Session
+	expires time.Time
+}
+
 // Manager 管理账号内的会话机与会话。
 type Manager struct {
 	store state.Store
@@ -83,6 +88,10 @@ type Manager struct {
 	order  []string
 	now    func() time.Time
 	engine *engine.Engine
+
+	cacheMu   sync.Mutex
+	cache     map[string]cachedSession
+	nextSweep time.Time
 }
 
 // New 创建 Manager；store 为 nil 时退化为内存。
@@ -90,7 +99,12 @@ func New(store state.Store) *Manager {
 	if store == nil {
 		store = state.NewMemory()
 	}
-	return &Manager{store: store, defs: make(map[string]Definition), now: time.Now}
+	return &Manager{
+		store: store,
+		defs:  make(map[string]Definition),
+		now:   time.Now,
+		cache: make(map[string]cachedSession),
+	}
 }
 
 // Register 注册会话机定义。
@@ -256,6 +270,7 @@ func (m *Manager) End(ctx context.Context, s *Session) error {
 		return nil
 	}
 	s.ended = true
+	m.cacheDelete(key(s))
 	return m.store.Delete(ctx, namespace, key(s))
 }
 
@@ -305,6 +320,9 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if err != nil {
 		return nil, err
 	}
+	if cached, ok := m.cacheGet(key); ok {
+		return cached, nil
+	}
 	raw, err := m.store.Get(ctx, namespace, key)
 	if err != nil {
 		return nil, err
@@ -316,7 +334,8 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if s.Machine != def.Name {
 		return nil, errors.New("fsm: session machine mismatch")
 	}
-	return &s, nil
+	m.cachePut(key, &s, def.TTL)
+	return cloneSession(&s), nil
 }
 
 func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error {
@@ -327,7 +346,69 @@ func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error
 	if err != nil {
 		return err
 	}
-	return m.store.Put(ctx, namespace, key(s), raw, state.WithTTL(ttl))
+	k := key(s)
+	if err := m.store.Put(ctx, namespace, k, raw, state.WithTTL(ttl)); err != nil {
+		m.cacheDelete(k)
+		return err
+	}
+	m.cachePut(k, s, ttl)
+	return nil
+}
+
+func (m *Manager) cacheGet(key string) (*Session, bool) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	entry, ok := m.cache[key]
+	if !ok {
+		return nil, false
+	}
+	if !entry.expires.IsZero() && !m.now().Before(entry.expires) {
+		delete(m.cache, key)
+		return nil, false
+	}
+	return cloneSession(entry.session), true
+}
+
+func (m *Manager) cachePut(key string, s *Session, ttl time.Duration) {
+	if s == nil {
+		return
+	}
+	expires := time.Time{}
+	if ttl > 0 {
+		expires = m.now().Add(ttl)
+	}
+	now := m.now()
+	m.cacheMu.Lock()
+	if m.nextSweep.IsZero() || !now.Before(m.nextSweep) {
+		for k, entry := range m.cache {
+			if !entry.expires.IsZero() && !now.Before(entry.expires) {
+				delete(m.cache, k)
+			}
+		}
+		m.nextSweep = now.Add(time.Minute)
+	}
+	m.cache[key] = cachedSession{session: cloneSession(s), expires: expires}
+	m.cacheMu.Unlock()
+}
+
+func (m *Manager) cacheDelete(key string) {
+	m.cacheMu.Lock()
+	delete(m.cache, key)
+	m.cacheMu.Unlock()
+}
+
+func cloneSession(s *Session) *Session {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	if s.Data != nil {
+		out.Data = make(map[string]any, len(s.Data))
+		for k, v := range s.Data {
+			out.Data[k] = v
+		}
+	}
+	return &out
 }
 
 func (m *Manager) endAll(c *engine.Context) error {

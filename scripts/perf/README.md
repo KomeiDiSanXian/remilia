@@ -16,8 +16,9 @@ v1/v2 基准，避免两套实现同时占用 CPU 污染数据。
 pwsh ./scripts/perf/run-parity.ps1 -V1Dir ../remilia-v1
 ```
 
-结果写入 `perf-out/`。完整结论与场景解释见
-[`docs/05-performance/V1_V2_PARITY_2026-12.md`](../../docs/05-performance/V1_V2_PARITY_2026-12.md)。
+结果写入 `perf-out/`（已 gitignore）。完整结论与场景解释见
+[`docs/05-performance/V1_V2_PARITY_2026-12.md`](../../docs/05-performance/V1_V2_PARITY_2026-12.md)
+与 [`docs/05-performance/V1_V2_PPROF_2026-12.md`](../../docs/05-performance/V1_V2_PPROF_2026-12.md)。
 
 注意：
 

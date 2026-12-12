@@ -89,13 +89,18 @@ func (e Effect) Validate() error {
 //
 // handlerID 必须是稳定标识（插件名 + matcher 声明 ID），不能用指针或运行时序号。
 func MakeDedupKey(eventDedupKey, handlerID string, ordinal int) string {
-	h := sha256.New()
-	writeField(h, eventDedupKey)
-	writeField(h, handlerID)
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], uint64(ordinal))
-	_, _ = h.Write(buf[:])
-	return "effect:" + hex.EncodeToString(h.Sum(nil))
+	buf := make([]byte, 0, 8+len(eventDedupKey)+8+len(handlerID)+8)
+	buf = appendField(buf, eventDedupKey)
+	buf = appendField(buf, handlerID)
+	var ordinalBuf [8]byte
+	binary.BigEndian.PutUint64(ordinalBuf[:], uint64(ordinal))
+	buf = append(buf, ordinalBuf[:]...)
+	sum := sha256.Sum256(buf)
+	const prefix = "effect:"
+	dst := make([]byte, len(prefix)+hex.EncodedLen(len(sum)))
+	copy(dst, prefix)
+	hex.Encode(dst[len(prefix):], sum[:])
+	return string(dst)
 }
 
 // MakeShardKey 返回 chat 级分片键，为 A2 预留。
@@ -103,9 +108,9 @@ func MakeShardKey(account identity.AccountRef, chatID string) string {
 	return account.Key() + "/chat/" + url.PathEscape(chatID)
 }
 
-func writeField(h interface{ Write([]byte) (int, error) }, value string) {
+func appendField(dst []byte, value string) []byte {
 	var length [8]byte
 	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = h.Write(length[:])
-	_, _ = h.Write([]byte(value))
+	dst = append(dst, length[:]...)
+	return append(dst, value...)
 }

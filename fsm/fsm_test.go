@@ -157,3 +157,48 @@ func TestFSMRejectsDuplicateMachine(t *testing.T) {
 		t.Fatal("missing handler should fail")
 	}
 }
+
+func TestSessionCacheCloneIsolation(t *testing.T) {
+	ctx := context.Background()
+	m := New(state.NewMemory())
+	if err := m.Register(Definition{
+		Name:    "cache",
+		Initial: "start",
+		Handler: func(*engine.Context, *Session) error { return nil },
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	ev := event.Event{
+		Kind:   event.KindGroupMessage,
+		Chat:   event.Chat{ID: "chat"},
+		Sender: event.User{ID: "user"},
+	}
+	c := engine.NewContext(ctx, ev, nil)
+	started, err := m.Begin(ctx, c, "cache")
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	loaded, err := m.Get(ctx, c, "cache")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	loaded.Set("dirty", true)
+	again, err := m.Get(ctx, c, "cache")
+	if err != nil {
+		t.Fatalf("Get again: %v", err)
+	}
+	if _, ok := again.Get("dirty"); ok {
+		t.Fatal("unsaved mutation leaked through session cache")
+	}
+	started.Set("saved", true)
+	if err := m.Save(ctx, started); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	afterSave, err := m.Get(ctx, c, "cache")
+	if err != nil {
+		t.Fatalf("Get after save: %v", err)
+	}
+	if _, ok := afterSave.Get("saved"); !ok {
+		t.Fatal("saved value missing from cache")
+	}
+}

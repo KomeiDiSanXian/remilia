@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
@@ -190,13 +191,30 @@ type matchCache struct {
 	parsed  map[string]*command.Invocation
 }
 
-func newMatchCache(ev event.Event) *matchCache {
+var matchCachePool = sync.Pool{
+	New: func() any {
+		return &matchCache{}
+	},
+}
+
+func acquireMatchCache(ev event.Event) *matchCache {
 	content := event.Content(ev)
-	command := event.Command(ev)
-	return &matchCache{
-		content: content,
-		command: command,
+	c := matchCachePool.Get().(*matchCache)
+	c.content = content
+	c.command = event.CommandFromContent(content)
+	return c
+}
+
+func releaseMatchCache(c *matchCache) {
+	if c == nil {
+		return
 	}
+	c.content = ""
+	c.command = ""
+	if c.parsed != nil {
+		clear(c.parsed)
+	}
+	matchCachePool.Put(c)
 }
 
 func (c *matchCache) parse(prefix string) (command.Invocation, bool) {

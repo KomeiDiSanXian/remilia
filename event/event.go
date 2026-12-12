@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"strings"
 	"time"
 
@@ -200,13 +199,17 @@ func MakeDedupKey(tenant, platform, account, chatID, nativeID string) string {
 	if nativeID == "" {
 		return ""
 	}
-	h := sha256.New()
-	writeField(h, tenant)
-	writeField(h, platform)
-	writeField(h, account)
-	writeField(h, chatID)
-	writeField(h, nativeID)
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+	fields := [...]string{tenant, platform, account, chatID, nativeID}
+	size := 0
+	for _, f := range fields {
+		size += 8 + len(f)
+	}
+	buf := make([]byte, 0, size)
+	for _, f := range fields {
+		buf = appendField(buf, f)
+	}
+	sum := sha256.Sum256(buf)
+	return formatDigest(sum)
 }
 
 // MakeFallbackDedupKey 用于平台不提供稳定 nativeID 的场景。
@@ -214,21 +217,39 @@ func MakeDedupKey(tenant, platform, account, chatID, nativeID string) string {
 // 它按分钟窗口哈希 payload：同一分钟内的重投可以合并，跨分钟无法保证；
 // 调用方应记录 dedup_degraded 指标。
 func MakeFallbackDedupKey(tenant, platform, account, chatID string, payload []byte, receivedAt time.Time) string {
-	h := sha256.New()
-	writeField(h, tenant)
-	writeField(h, platform)
-	writeField(h, account)
-	writeField(h, chatID)
-	writeField(h, receivedAt.UTC().Truncate(time.Minute).Format(time.RFC3339))
-	writeField(h, string(payload))
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+	fields := [...]string{
+		tenant,
+		platform,
+		account,
+		chatID,
+		receivedAt.UTC().Truncate(time.Minute).Format(time.RFC3339),
+		string(payload),
+	}
+	size := 0
+	for _, f := range fields {
+		size += 8 + len(f)
+	}
+	buf := make([]byte, 0, size)
+	for _, f := range fields {
+		buf = appendField(buf, f)
+	}
+	sum := sha256.Sum256(buf)
+	return formatDigest(sum)
 }
 
-func writeField(h hash.Hash, value string) {
+func appendField(dst []byte, value string) []byte {
 	var length [8]byte
 	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = h.Write(length[:])
-	_, _ = h.Write([]byte(value))
+	dst = append(dst, length[:]...)
+	return append(dst, value...)
+}
+
+func formatDigest(sum [sha256.Size]byte) string {
+	const prefix = "sha256:"
+	dst := make([]byte, len(prefix)+hex.EncodedLen(len(sum)))
+	copy(dst, prefix)
+	hex.Encode(dst[len(prefix):], sum[:])
+	return string(dst)
 }
 
 // SegmentFilePath 返回 Segment.Extra["file_path"]（本地媒体路径）。
