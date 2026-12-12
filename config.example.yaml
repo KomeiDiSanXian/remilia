@@ -77,6 +77,14 @@ accounts:
   #     listen: "0.0.0.0:8082"
   #     path: "/wechat/webhook"
 
+  # 本地终端（开发/冒烟）：
+  # - tenant: default
+  #   platform: terminal
+  #   account: "local"
+  #   terminal:
+  #     chat_id: terminal
+  #     prompt: "> "
+
 state:
   backend: memory           # memory | file | redis
   # dir: data/state         # file 后端默认按账号 state_dir

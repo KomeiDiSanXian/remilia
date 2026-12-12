@@ -70,6 +70,7 @@ type AccountConfig struct {
 	Discord     DiscordConfig  `yaml:"discord"`
 	QQ          QQConfig       `yaml:"qq"`
 	WeChat      WeChatConfig   `yaml:"wechat"`
+	Terminal    TerminalConfig `yaml:"terminal"`
 	SpoolDir    string         `yaml:"spool_dir"`
 	OutboxDir   string         `yaml:"outbox_dir"`
 	StateDir    string         `yaml:"state_dir"`
@@ -118,6 +119,12 @@ type WeChatConfig struct {
 	EncodingAESKey string `yaml:"encoding_aes_key"`
 	Listen         string `yaml:"listen"`
 	Path           string `yaml:"path"`
+}
+
+// TerminalConfig 是本地终端适配器配置。
+type TerminalConfig struct {
+	ChatID string `yaml:"chat_id"`
+	Prompt string `yaml:"prompt"`
 }
 
 // OneBotConfig 是 OneBot V11 连接配置。
@@ -378,8 +385,8 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" && a.Platform != "qq" && a.Platform != "wechat" {
-			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord|qq|wechat)", i, a.Platform)
+		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" && a.Platform != "qq" && a.Platform != "wechat" && a.Platform != "terminal" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord|qq|wechat|terminal)", i, a.Platform)
 		}
 		switch a.Platform {
 		case "onebot":
