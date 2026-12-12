@@ -59,6 +59,8 @@ type Config struct {
 	OnStop            func(context.Context) error
 	// Dependencies 返回插件跨 scope 依赖的 generation 快照（可选）。
 	Dependencies func() []plugin.DependencyStatus
+	// DeadLetter 持久化 handler 错误（可选）；返回错误只上报，不阻断。
+	DeadLetter func(context.Context, event.Event, error) error
 
 	OnError func(error)
 }
@@ -568,6 +570,11 @@ func (r *Runtime) wrapHandler() Handler {
 	return HandlerFunc(func(ctx context.Context, e event.Event) error {
 		if err := r.cfg.Handler.Process(ctx, e); err != nil {
 			r.handlerFails.Add(1)
+			if r.cfg.DeadLetter != nil {
+				if dlqErr := r.cfg.DeadLetter(ctx, e, err); dlqErr != nil {
+					r.report(fmt.Errorf("runtime: dead-letter: %w", dlqErr))
+				}
+			}
 			return err
 		}
 		r.handled.Add(1)

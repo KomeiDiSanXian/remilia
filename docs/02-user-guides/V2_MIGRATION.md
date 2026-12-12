@@ -6,9 +6,10 @@ v2 是独立 module、独立二进制，与 v1 不共享进程、配置或数据
 ## 1. 前置条件
 
 - Go 1.27（从源码构建时）。
-- OneBot 实现（NapCat / Lagrange 等）支持反向 WebSocket。
-- v2 配置：复制 `v2/config.v2.example.yaml` 为 `config.v2.yaml`。
-- v2 数据目录（`spool_dir` / `outbox_dir`）必须与 v1 的 `data/` 分开，例如
+- 推荐使用发布产物 `remilia-v2`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia-v2`。
+- 平台连接：OneBot（反向/正向 WS）、Telegram（long polling）、Milky（WS+HTTP）。
+- v2 配置：复制 `v2/config.v2.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
+- v2 数据目录（`spool_dir` / `outbox_dir` / `state_dir`）必须与 v1 的 `data/` 分开，例如
   `data/v2/{tenant}/{platform}/{account}/`。
 - HA 模式额外需要 Redis；strict lease 需要 etcd 或 Kubernetes Lease 权限。
 
@@ -18,10 +19,13 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 
 | v1 | v2 |
 |---|---|
-| `bot.onebot` 的账号/连接配置 | `accounts[].onebot` + `accounts[].account` |
-| 平台启用列表 | `accounts[].platform: onebot`（当前只支持 OneBot） |
-| 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` |
-| 插件启用列表 | 编译期注册（`cmd/remilia` 当前内置 `ping`、`permission`） |
+| `bot.onebot` 的账号/连接配置 | `accounts[].onebot` + `accounts[].account`（`mode: reverse|forward`） |
+| `bot.telegram` | `accounts[].telegram`（`platform: telegram`） |
+| `bot.milky` | `accounts[].milky`（`platform: milky`） |
+| 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
+| `plugins:` map | `plugins.<name>`（配置/日志/启停），内置 `ping`、`help`、`about`、`permission`、`customcommands`、`autoresponder`、`welcome` |
+| 权限/ACL | `plugins.permission.owners/admins/trusted` + `/perm`；群管理员自动获得 admin |
+| 插件状态 | `state.backend: memory|file|redis`；node 模式必须 Redis |
 
 示例（单账号、单进程）：
 
@@ -34,9 +38,22 @@ accounts:
     platform: onebot
     account: "10001"
     onebot:
+      mode: reverse
       listen: "127.0.0.1:8080"
       path: "/"
       token: ""
+    spool_dir: data/v2/default/onebot/10001/spool
+    outbox_dir: data/v2/default/onebot/10001/outbox
+    state_dir: data/v2/default/onebot/10001/state
+
+state:
+  backend: file            # 迁移账号要求持久化；node 模式必须 redis
+
+plugins:
+  permission:
+    owners: ["10000"]
+  ping:
+    enabled: true
 
 ha:
   lease:

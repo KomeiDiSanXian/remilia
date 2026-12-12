@@ -1,0 +1,240 @@
+// Package command 定义 v2 的命令元数据与参数解析。
+//
+// 命令匹配由 engine.Matcher 完成；本包只负责解析文本、描述命令和帮助信息。
+package command
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Definition 是一个命令的静态定义。
+type Definition struct {
+	// Name 是主命令名（不含前缀）。
+	Name string `json:"name"`
+	// Aliases 是可选别名（不含前缀）。
+	Aliases []string `json:"aliases,omitempty"`
+	// Prefix 是命令前缀；空值表示使用引擎默认 "/"。显式设置为 "-" 时表示无前缀。
+	Prefix string `json:"prefix,omitempty"`
+	// Usage 是用法示例，如 "/ban <user> [reason]".
+	Usage string `json:"usage,omitempty"`
+	// Summary 是一句话说明，用于 /help 列表。
+	Summary string `json:"summary,omitempty"`
+	// Description 是详细说明。
+	Description string `json:"description,omitempty"`
+	// Category 是帮助分组。
+	Category string `json:"category,omitempty"`
+	// Permissions 是执行所需权限（满足任一即可）。
+	Permissions []string `json:"permissions,omitempty"`
+	// Hidden 为 true 时不出现在 /help 列表。
+	Hidden bool `json:"hidden,omitempty"`
+	// Subcommands 是子命令说明，仅用于帮助展示与校验。
+	Subcommands []Subcommand `json:"subcommands,omitempty"`
+}
+
+// Subcommand 描述一个子命令。
+type Subcommand struct {
+	Name        string   `json:"name"`
+	Usage       string   `json:"usage,omitempty"`
+	Summary     string   `json:"summary,omitempty"`
+	Permissions []string `json:"permissions,omitempty"`
+}
+
+// Validate 校验命令定义。
+func (d Definition) Validate() error {
+	if strings.TrimSpace(d.Name) == "" {
+		return errors.New("command: name is required")
+	}
+	if strings.ContainsAny(d.Name, " \t\r\n") {
+		return fmt.Errorf("command %q: name must not contain whitespace", d.Name)
+	}
+	for _, alias := range d.Aliases {
+		if alias == "" {
+			continue
+		}
+		if strings.ContainsAny(alias, " \t\r\n") {
+			return fmt.Errorf("command %q: invalid alias %q", d.Name, alias)
+		}
+	}
+	return nil
+}
+
+// Names 返回主命令与别名（去重，保持顺序）。
+func (d Definition) Names() []string {
+	out := make([]string, 0, 1+len(d.Aliases))
+	seen := make(map[string]struct{}, 1+len(d.Aliases))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	add(d.Name)
+	for _, alias := range d.Aliases {
+		add(alias)
+	}
+	return out
+}
+
+// Invocation 是一次命令解析结果。
+type Invocation struct {
+	// Content 是去掉前缀后的原始文本。
+	Content string `json:"content"`
+	// Name 是首个 token（命令名）。
+	Name string `json:"name"`
+	// Args 是去除 flags 后的位置参数。
+	Args []string `json:"args,omitempty"`
+	// Flags 是 --key=value / --key 解析结果；--key 的值为 "true"。
+	Flags map[string]string `json:"flags,omitempty"`
+	// BoolFlags 记录没有显式取值的 flag。
+	BoolFlags map[string]bool `json:"bool_flags,omitempty"`
+	// Sub 是首个位置参数（用于子命令分发）。
+	Sub string `json:"sub,omitempty"`
+}
+
+// Flag 返回 flag 值。
+func (i Invocation) Flag(name string) (string, bool) {
+	v, ok := i.Flags[name]
+	return v, ok
+}
+
+// BoolFlag 返回 flag 是否出现且没有显式取值。
+func (i Invocation) BoolFlag(name string) bool {
+	return i.BoolFlags[name]
+}
+
+// Parse 解析命令文本。prefix 为空时按无前缀命令处理；否则必须以前缀开头。
+func Parse(content, prefix string) (Invocation, bool) {
+	content = strings.TrimSpace(content)
+	if prefix != "" {
+		if !strings.HasPrefix(content, prefix) {
+			return Invocation{}, false
+		}
+		content = content[len(prefix):]
+	}
+	if content == "" {
+		return Invocation{}, false
+	}
+	tokens, err := split(content)
+	if err != nil || len(tokens) == 0 {
+		return Invocation{}, false
+	}
+	inv := Invocation{Content: content, Name: tokens[0]}
+	endFlags := false
+	for _, token := range tokens[1:] {
+		if endFlags {
+			inv.Args = append(inv.Args, token)
+			continue
+		}
+		if token == "--" {
+			endFlags = true
+			continue
+		}
+		if !looksLikeFlag(token) {
+			inv.Args = append(inv.Args, token)
+			continue
+		}
+		name, value, hasValue := parseFlag(token)
+		if name == "" {
+			inv.Args = append(inv.Args, token)
+			continue
+		}
+		if inv.Flags == nil {
+			inv.Flags = make(map[string]string)
+			inv.BoolFlags = make(map[string]bool)
+		}
+		inv.Flags[name] = value
+		if !hasValue {
+			inv.Flags[name] = "true"
+			inv.BoolFlags[name] = true
+		}
+	}
+	if len(inv.Args) > 0 {
+		inv.Sub = inv.Args[0]
+	}
+	return inv, true
+}
+
+func looksLikeFlag(token string) bool {
+	if len(token) < 2 || token[0] != '-' {
+		return false
+	}
+	// 负数不是 flag。
+	if c := token[1]; c >= '0' && c <= '9' {
+		return false
+	}
+	return true
+}
+
+func parseFlag(token string) (name, value string, hasValue bool) {
+	name = strings.TrimLeft(token, "-")
+	if name == "" {
+		return "", "", false
+	}
+	if idx := strings.IndexByte(name, '='); idx >= 0 {
+		return name[:idx], name[idx+1:], true
+	}
+	return name, "true", false
+}
+
+// split 按空白切分，支持单/双引号与反斜杠转义。
+func split(input string) ([]string, error) {
+	var (
+		out     []string
+		b       strings.Builder
+		quote   rune
+		escaped bool
+		inToken bool
+	)
+	flush := func() {
+		if inToken {
+			out = append(out, b.String())
+			b.Reset()
+			inToken = false
+		}
+	}
+	for _, r := range input {
+		if escaped {
+			b.WriteRune(r)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+				continue
+			}
+			b.WriteRune(r)
+			inToken = true
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+			inToken = true
+		case ' ', '\t', '\r', '\n':
+			flush()
+		default:
+			b.WriteRune(r)
+			inToken = true
+		}
+	}
+	if escaped {
+		b.WriteRune('\\')
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("command: unterminated quote %q", string(quote))
+	}
+	flush()
+	return out, nil
+}

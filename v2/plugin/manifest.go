@@ -36,13 +36,14 @@ const (
 
 // Manifest 是插件的静态声明。
 type Manifest struct {
-	APIVersion string     `json:"api_version"`
-	Name       string     `json:"name"`
-	Version    string     `json:"version"`
-	Scope      Scope      `json:"scope"`
-	Source     SourceKind `json:"source"`
-	Isolation  Isolation  `json:"isolation"`
-	Deps       []string   `json:"deps,omitempty"`
+	APIVersion  string     `json:"api_version"`
+	Name        string     `json:"name"`
+	Version     string     `json:"version"`
+	Description string     `json:"description,omitempty"`
+	Scope       Scope      `json:"scope"`
+	Source      SourceKind `json:"source"`
+	Isolation   Isolation  `json:"isolation"`
+	Deps        []string   `json:"deps,omitempty"`
 }
 
 // Validate 校验 Manifest 的合法组合。

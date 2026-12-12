@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased（v2 迁移）
+
+### 新增
+
+**v2 核心功能层（MIG-2/3/4/5/6/8 第一批）**
+
+- **命令系统**：`v2/command` 支持别名、引号参数、`--flag=value`/`--flag`、子命令、usage/summary/category/permissions；`engine.Matcher` 新增 `Definition`、`Block`、per-matcher middleware、权限拒绝回调和 `Engine.Commands()` 元数据。
+- **权限执行**：`builtin/permission` 升级为真正的 `engine.Authorizer`，支持 owner/admin/trusted 配置、群角色映射、通配符/等级、`/perm grant|revoke|list|whoami` 命令，并通过 state.Store 持久化。
+- **持久化状态**：新增 `state/filestore`（原子快照 + fsync）与 `state/redisstore`（HA 共享），`state.Scoped` 按账号隔离 namespace；配置新增 `state.backend` 与 `account.state_dir`，node 模式强制 Redis。
+- **插件配置与日志**：`plugin.Manifest` 增加 Description；`plugin.Context` 暴露 `Config`、`Logger`、`FSM`、`Scheduler`；Host 支持 `plugins.<name>.enabled: false`，并拒绝依赖被禁用插件的插件。
+- **FSM**：新增 `v2/fsm`，会话按 machine/chat/user 持久化，活动会话自动接管非命令输入，支持 `/cancel` 等退出命令与 TTL。
+- **Scheduler**：新增 `v2/scheduler`，支持 `Every`/`After`、执行门槛、防重叠、优雅停止；账号 scheduler 只在拿到租约后启动。
+- **内置插件**：新增 `/help`（分类、别名、权限、子命令详情）与权限管理命令。
+- **Telegram**：新增 `transport/telegram` long polling 适配器，支持 message/edited/callback/成员事件，发送/编辑/撤回/回应，offset 在 spool 落盘后才推进。
+- **OneBot**：支持 notice/request（撤回、入群、退群、管理员变更、好友添加、poke、请求），新增 `delete_msg` 动作与 receipt 合成。
+- **限流错误**：`transport.RateLimitedError` 携带 `RetryAfter`，outbox 会按平台建议延迟重试。
+
+### 修复
+
+- `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
+
 ## V1.83.1 (2026-11-19)
 
 ### 🐛 修复

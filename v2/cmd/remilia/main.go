@@ -7,19 +7,29 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/dlq"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/fsm"
+	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/etcdlease"
@@ -28,14 +38,19 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/lease/redislease"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
+	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 )
 
 func main() {
@@ -88,13 +103,36 @@ func run() error {
 	}
 
 	registry := plugin.NewRegistry()
-	for _, pluginFactory := range []plugin.Factory{ping.New, permission.New} {
+	for _, pluginFactory := range []plugin.Factory{
+		about.New,
+		autoresponder.New,
+		customcommands.New,
+		help.New,
+		permission.New,
+		ping.New,
+		welcome.New,
+	} {
 		if err := registry.Register(pluginFactory); err != nil {
 			return fmt.Errorf("plugin register: %w", err)
 		}
 	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	bundle := i18n.New(cfg.I18N.Fallback)
+	if cfg.I18N.Dir != "" {
+		if err := bundle.LoadDir(cfg.I18N.Dir); err != nil {
+			return err
+		}
+	}
 	clusterResolver := &plugin.DynamicResolver{}
-	nodeHost, err := plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeNode, Registry: registry, Resolver: clusterResolver})
+	nodeHost, err := plugin.NewHost(plugin.HostConfig{
+		Scope:    plugin.ScopeNode,
+		Registry: registry,
+		Resolver: clusterResolver,
+		Config:   cfg.Plugins,
+		Disabled: cfg.disabledPlugins(),
+		Logger:   logger,
+		I18n:     bundle,
+	})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
 	}
@@ -117,7 +155,14 @@ func run() error {
 			TTL:           duration(cfg.HA.Lease.TTL),
 			RenewInterval: duration(cfg.HA.Lease.Renew),
 			NewHost: func() (*plugin.Host, error) {
-				return plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeCluster, Registry: registry})
+				return plugin.NewHost(plugin.HostConfig{
+					Scope:    plugin.ScopeCluster,
+					Registry: registry,
+					Config:   cfg.Plugins,
+					Disabled: cfg.disabledPlugins(),
+					Logger:   logger,
+					I18n:     bundle,
+				})
 			},
 			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
 			OnInactive: func(*plugin.Host) {
@@ -146,7 +191,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle)
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
@@ -261,15 +306,9 @@ func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error,
 	}
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle) (*runtime.Runtime, error) {
 	account := ac.accountRef()
-	adapter, err := onebot.New(onebot.Config{
-		Account:     account,
-		ListenAddr:  ac.OneBot.Listen,
-		Path:        ac.OneBot.Path,
-		AccessToken: ac.OneBot.Token,
-		APITimeout:  10 * time.Second,
-	})
+	source, codec, sink, err := buildTransport(ac)
 	if err != nil {
 		return nil, err
 	}
@@ -284,21 +323,53 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		return nil, err
 	}
 
-	eng := engine.New()
-	host, err := plugin.NewHost(plugin.HostConfig{
-		Scope:    plugin.ScopeAccount,
-		Account:  &account,
-		Registry: registry,
-		Resolver: resolver,
-		Engine:   eng,
-		State:    state.NewMemory(),
-	})
+	st, closeState, err := buildState(ctx, cfg, ac)
 	if err != nil {
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
+	// 共享后端（Redis）必须按账号隔离 namespace；文件后端多一层前缀也无害。
+	st = state.Scoped(st, account.Key())
+
+	deadLetter, closeDLQ, err := buildDLQ(cfg, ac)
 	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+
+	eng := engine.New()
+	fsmMgr := fsm.New(st)
+	sched := scheduler.New(scheduler.WithOnError(func(name string, err error) {
+		log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
+	}))
+	host, err := plugin.NewHost(plugin.HostConfig{
+		Scope:     plugin.ScopeAccount,
+		Account:   &account,
+		Registry:  registry,
+		Resolver:  resolver,
+		Engine:    eng,
+		State:     st,
+		FSM:       fsmMgr,
+		Scheduler: sched,
+		I18n:      bundle,
+		Config:    cfg.Plugins,
+		Disabled:  cfg.disabledPlugins(),
+		Logger:    logger,
+	})
+	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+	if err := fsmMgr.Attach(eng); err != nil {
+		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -306,16 +377,18 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 
 	sentStore, closeSent, err := buildSentStore(ctx, cfg)
 	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, fmt.Errorf("sent store: %w", err)
 	}
 	send := func(ctx context.Context, e effect.Effect) error {
-		cmd, err := adapter.Encode(e)
+		cmd, err := codec.Encode(e)
 		if err != nil {
 			return err
 		}
-		_, err = adapter.Send(ctx, cmd)
+		_, err = sink.Send(ctx, cmd)
 		return err
 	}
 	send = effect.DedupSend(sentStore, send, 24*time.Hour)
@@ -362,6 +435,8 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	if err != nil {
 		_ = host.Stop(context.Background())
 		_ = closeSent()
+		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -370,25 +445,28 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	replay := true
 	rt, err := runtime.New(runtime.Config{
 		Account:           account,
-		Sources:           []transport.Source{adapter},
-		Codec:             adapter,
+		Sources:           []transport.Source{source},
+		Codec:             codec,
 		Spool:             sp,
 		Outbox:            outbox,
 		Handler:           eng,
 		Dedup:             dedup,
 		ReplyPolicy:       replyPolicy,
 		Dependencies:      host.DependencyStatus,
-		Lifecycle:         host,
+		Lifecycle:         &accountLifecycle{host: host, sched: sched},
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
 		DispatchQueueSize: 1024,
 		ReplayOnStart:     &replay,
 		CloseOutbox:       true,
+		DeadLetter:        deadLetter,
 		OnStop: func(ctx context.Context) error {
 			spoolErr := closeSpool()
 			dedupErr := closeDedup()
 			sentErr := closeSent()
-			return errors.Join(spoolErr, dedupErr, sentErr)
+			stateErr := closeState()
+			dlqErr := closeDLQ()
+			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
 		},
 		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
@@ -396,6 +474,8 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = outbox.Close(context.Background())
 		_ = host.Stop(context.Background())
 		_ = closeSent()
+		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -403,11 +483,48 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	if err := rt.Prepare(ctx); err != nil {
 		_ = outbox.Close(context.Background())
 		_ = host.Stop(context.Background())
+		_ = closeSent()
+		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
 	return rt, nil
+}
+
+func buildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
+	switch cfg.State.Backend {
+	case "file":
+		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, func() error { return nil }, nil
+	case "redis":
+		addr := cfg.State.Addr
+		if addr == "" {
+			addr = cfg.HA.Spool.Addr
+		}
+		if addr == "" {
+			addr = cfg.HA.Lease.Addr
+		}
+		if addr == "" {
+			addr = cfg.HA.Outbox.Addr
+		}
+		s, err := redisstore.Open(ctx, redisstore.Config{
+			Addr:     addr,
+			Username: cfg.HA.Lease.Username,
+			Password: cfg.HA.Lease.Password,
+			Prefix:   "state:",
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	default:
+		return state.NewMemory(), func() error { return nil }, nil
+	}
 }
 
 func buildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() error, error) {
@@ -478,6 +595,34 @@ func buildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool
 	}
 }
 
+// accountLifecycle 把插件 Host 与账号级 scheduler 绑定到租约生命周期：
+// Prepare 只构造；Activate（拿到租约后）才启动定时任务。
+type accountLifecycle struct {
+	host  *plugin.Host
+	sched *scheduler.Scheduler
+}
+
+func (l *accountLifecycle) Prepare(ctx context.Context) error {
+	return l.host.Prepare(ctx)
+}
+
+func (l *accountLifecycle) Activate(ctx context.Context) error {
+	if err := l.host.Activate(ctx); err != nil {
+		return err
+	}
+	if err := l.sched.Start(); err != nil {
+		_ = l.host.Stop(ctx)
+		return err
+	}
+	return nil
+}
+
+func (l *accountLifecycle) Stop(ctx context.Context) error {
+	schedErr := l.sched.Stop(ctx)
+	hostErr := l.host.Stop(ctx)
+	return errors.Join(schedErr, hostErr)
+}
+
 // readyFunc 返回 /readyz 的判定：本节点持有的账号必须全部 ready 且无 stale 依赖；
 // 未持有任何账号的 standby 节点视为 ready（随时可接管）。
 func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
@@ -495,4 +640,59 @@ func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
 		}
 		return nil
 	}
+}
+
+func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transport.Sink, error) {
+	account := ac.accountRef()
+	switch ac.Platform {
+	case "onebot":
+		a, err := onebot.New(onebot.Config{
+			Account:     account,
+			Mode:        ac.OneBot.Mode,
+			ListenAddr:  ac.OneBot.Listen,
+			WSURL:       ac.OneBot.WSURL,
+			Path:        ac.OneBot.Path,
+			AccessToken: ac.OneBot.Token,
+			APITimeout:  10 * time.Second,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "telegram":
+		a, err := telegram.New(telegram.Config{
+			Account:     account,
+			Token:       ac.Telegram.Token,
+			BaseURL:     ac.Telegram.BaseURL,
+			PollTimeout: duration(ac.Telegram.PollTimeout),
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "milky":
+		a, err := milky.New(milky.Config{
+			Account:     account,
+			BaseURL:     ac.Milky.BaseURL,
+			AccessToken: ac.Milky.AccessToken,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	default:
+		return nil, nil, nil, fmt.Errorf("unsupported platform %q", ac.Platform)
+	}
+}
+
+func buildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event, error) error, func() error, error) {
+	dir := cfg.accountDLQDir(ac)
+	if dir == "" {
+		return nil, func() error { return nil }, nil
+	}
+	f, err := dlq.Open(filepath.Join(dir, "handler.jsonl"))
+	if err != nil {
+		return nil, nil, err
+	}
+	return f.Append, f.Close, nil
 }

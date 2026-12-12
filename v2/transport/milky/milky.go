@@ -1,0 +1,593 @@
+// Package milky 是 v2 的 Milky（QQ）适配器：WS 事件 + HTTP API。
+package milky
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+// Config 是 Milky 适配器配置。
+type Config struct {
+	Account identity.AccountRef
+	// BaseURL 是 Milky HTTP 地址，如 http://127.0.0.1:3000。
+	BaseURL string
+	// AccessToken 可选。
+	AccessToken string
+	// HTTPClient 可选。
+	HTTPClient *http.Client
+	// ReconnectMin/Max 控制 WS 重连退避。
+	ReconnectMin time.Duration
+	ReconnectMax time.Duration
+}
+
+// Adapter 同时实现 transport.Source、Codec、Sink。
+type Adapter struct {
+	cfg    Config
+	client *http.Client
+
+	mu           sync.Mutex
+	conn         *websocket.Conn
+	events       chan transport.Delivery
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	closed       bool
+	reconnecting bool
+}
+
+// New 校验配置并创建适配器。
+func New(cfg Config) (*Adapter, error) {
+	if err := cfg.Account.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = "http://127.0.0.1:3000"
+	}
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.ReconnectMin <= 0 {
+		cfg.ReconnectMin = 3 * time.Second
+	}
+	if cfg.ReconnectMax <= 0 {
+		cfg.ReconnectMax = time.Minute
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128)}, nil
+}
+
+// Identity 实现 transport.Source。
+func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
+
+// Connect 校验 API 并连接 WS。
+func (a *Adapter) Connect(parent context.Context) error {
+	a.mu.Lock()
+	if a.conn != nil {
+		a.mu.Unlock()
+		return errors.New("milky: already connected")
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	a.ctx, a.cancel = context.WithCancel(parent)
+	a.mu.Unlock()
+	var info map[string]any
+	if err := a.call(context.Background(), "get_login_info", nil, &info); err != nil {
+		a.cancel()
+		return fmt.Errorf("milky: get_login_info: %w", err)
+	}
+	conn, err := a.dial()
+	if err != nil {
+		a.cancel()
+		return err
+	}
+	a.mu.Lock()
+	a.conn = conn
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go a.readLoop(conn)
+	return nil
+}
+
+func (a *Adapter) wsURL() string {
+	base := a.cfg.BaseURL
+	base = strings.Replace(base, "https://", "wss://", 1)
+	base = strings.Replace(base, "http://", "ws://", 1)
+	u := base + "/event"
+	if a.cfg.AccessToken != "" {
+		u += "?access_token=" + a.cfg.AccessToken
+	}
+	return u
+}
+
+func (a *Adapter) dial() (*websocket.Conn, error) {
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	defer cancel()
+	conn, _, err := dialer.DialContext(ctx, a.wsURL(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("milky: dial: %w", err)
+	}
+	return conn, nil
+}
+
+func (a *Adapter) readLoop(conn *websocket.Conn) {
+	defer a.wg.Done()
+	defer func() {
+		a.mu.Lock()
+		if a.conn == conn {
+			a.conn = nil
+		}
+		closed := a.closed
+		a.mu.Unlock()
+		_ = conn.Close()
+		if !closed {
+			a.scheduleReconnect()
+		}
+	}()
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		d, err := a.parseDelivery(data)
+		if err != nil {
+			continue
+		}
+		select {
+		case <-a.ctx.Done():
+			return
+		case a.events <- d:
+		}
+	}
+}
+
+func (a *Adapter) scheduleReconnect() {
+	a.mu.Lock()
+	if a.reconnecting || a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.reconnecting = true
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			a.mu.Lock()
+			a.reconnecting = false
+			a.mu.Unlock()
+		}()
+		delay := a.cfg.ReconnectMin
+		for {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			conn, err := a.dial()
+			if err != nil {
+				if delay < a.cfg.ReconnectMax {
+					delay *= 2
+					if delay > a.cfg.ReconnectMax {
+						delay = a.cfg.ReconnectMax
+					}
+				}
+				continue
+			}
+			a.mu.Lock()
+			if a.closed {
+				a.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			a.conn = conn
+			a.mu.Unlock()
+			a.wg.Add(1)
+			go a.readLoop(conn)
+			return
+		}
+	}()
+}
+
+// Recv 实现 transport.Source。
+func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-a.ctx.Done():
+		return nil, errors.New("milky: closed")
+	case d, ok := <-a.events:
+		if !ok {
+			return nil, errors.New("milky: closed")
+		}
+		return []transport.Delivery{d}, nil
+	}
+}
+
+// Ack 是 no-op。
+func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
+
+// Nack 是 no-op。
+func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
+
+// Shard 表示 Milky 无分片。
+func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
+
+// Limits 返回默认配额提示。
+func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{} }
+
+// Close 关闭连接。
+func (a *Adapter) Close(ctx context.Context) error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	if a.cancel != nil {
+		a.cancel()
+	}
+	conn := a.conn
+	a.conn = nil
+	a.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		a.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type envelope struct {
+	EventType string           `json:"event_type"`
+	Time      int64            `json:"time"`
+	Data      jsonx.RawMessage `json:"data"`
+}
+
+type incomingMessage struct {
+	MessageScene string            `json:"message_scene"`
+	PeerID       int64             `json:"peer_id"`
+	MessageSeq   int64             `json:"message_seq"`
+	SenderID     int64             `json:"sender_id"`
+	Time         int64             `json:"time"`
+	Segments     []incomingSegment `json:"segments"`
+	Group        *struct {
+		GroupName string `json:"group_name"`
+	} `json:"group"`
+	GroupMember *struct {
+		Nickname string `json:"nickname"`
+		Card     string `json:"card"`
+		Role     string `json:"role"`
+	} `json:"group_member"`
+}
+
+type incomingSegment struct {
+	Type string `json:"type"`
+	Data struct {
+		Text       string `json:"text"`
+		UserID     int64  `json:"user_id"`
+		Name       string `json:"name"`
+		MessageSeq int64  `json:"message_seq"`
+		ResourceID string `json:"resource_id"`
+		TempURL    string `json:"temp_url"`
+	} `json:"data"`
+}
+
+func (a *Adapter) parseDelivery(data []byte) (transport.Delivery, error) {
+	var env envelope
+	if err := jsonx.Unmarshal(data, &env); err != nil {
+		return transport.Delivery{}, err
+	}
+	native := ""
+	switch env.EventType {
+	case "message_receive":
+		var msg incomingMessage
+		if err := jsonx.Unmarshal(env.Data, &msg); err != nil {
+			return transport.Delivery{}, err
+		}
+		native = strconv.FormatInt(msg.MessageSeq, 10)
+	default:
+		native = fmt.Sprintf("%s/%d", env.EventType, env.Time)
+	}
+	if native == "" {
+		return transport.Delivery{}, errors.New("milky: missing native id")
+	}
+	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "milky", a.cfg.Account.Account, a.chatFor(env), native)
+	return transport.Delivery{
+		Receipt: transport.Receipt(receipt),
+		Raw:     transport.RawEvent{Payload: data},
+	}, nil
+}
+
+func (a *Adapter) chatFor(env envelope) string {
+	if env.EventType == "message_receive" {
+		var msg incomingMessage
+		if jsonx.Unmarshal(env.Data, &msg) == nil {
+			return strconv.FormatInt(msg.PeerID, 10)
+		}
+	}
+	var msg incomingMessage
+	_ = jsonx.Unmarshal(env.Data, &msg)
+	if msg.PeerID != 0 {
+		return strconv.FormatInt(msg.PeerID, 10)
+	}
+	return "milky/" + env.EventType
+}
+
+// Decode 实现 transport.Codec。
+func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
+	var env envelope
+	if err := jsonx.Unmarshal(d.Raw.Payload, &env); err != nil {
+		return event.Event{}, err
+	}
+	now := time.Now()
+	ev := event.Event{
+		Schema:     event.SchemaVersion,
+		ID:         fmt.Sprintf("milky:%s:%d", env.EventType, env.Time),
+		DedupKey:   string(d.Receipt),
+		Tenant:     a.cfg.Account.Tenant,
+		Platform:   "milky",
+		Account:    a.cfg.Account.Account,
+		ReceivedAt: now,
+		Seq:        d.Seq,
+	}
+	if ev.DedupKey == "" {
+		ev.DedupKey = event.MakeDedupKey(a.cfg.Account.Tenant, "milky", a.cfg.Account.Account, a.chatFor(env), fmt.Sprintf("%s/%d", env.EventType, env.Time))
+	}
+	occurred := time.Unix(env.Time, 0)
+	if env.Time == 0 {
+		occurred = now
+	}
+	ev.OccurredAt = occurred
+
+	switch env.EventType {
+	case "message_receive":
+		var msg incomingMessage
+		if err := jsonx.Unmarshal(env.Data, &msg); err != nil {
+			return event.Event{}, err
+		}
+		ev.NativeID = strconv.FormatInt(msg.MessageSeq, 10)
+		ev.Chat.ID = strconv.FormatInt(msg.PeerID, 10)
+		ev.Chat.IsGroup = msg.MessageScene == "group"
+		ev.Chat.IsDM = msg.MessageScene == "friend" || msg.MessageScene == "temp"
+		if ev.Chat.IsGroup {
+			ev.Kind = event.KindGroupMessage
+		} else {
+			ev.Kind = event.KindPrivateMessage
+		}
+		if msg.Group != nil {
+			ev.Chat.Name = msg.Group.GroupName
+		}
+		ev.Sender.ID = strconv.FormatInt(msg.SenderID, 10)
+		if msg.GroupMember != nil {
+			ev.Sender.DisplayName = firstNonEmpty(msg.GroupMember.Card, msg.GroupMember.Nickname)
+			ev.Sender.GroupRole = role(msg.GroupMember.Role)
+		}
+		if !ev.Chat.IsGroup {
+			ev.Caps.DirectedAtBot = true
+		}
+		for _, seg := range msg.Segments {
+			switch seg.Type {
+			case "text":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: seg.Data.Text})
+			case "mention":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMention, UserID: strconv.FormatInt(seg.Data.UserID, 10)})
+				if seg.Data.UserID == msg.PeerID || seg.Data.Name == "bot" {
+					ev.Caps.DirectedAtBot = true
+				}
+			case "reply":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentReply, ReplyToID: strconv.FormatInt(seg.Data.MessageSeq, 10)})
+			case "image":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentImage, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
+			case "record":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentAudio, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
+			case "video":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentVideo, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
+			case "file":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFile, Name: seg.Data.Name, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
+			}
+		}
+	case "message_recall":
+		ev.Kind = event.KindMessageDelete
+	case "group_member_increase":
+		ev.Kind = event.KindMemberJoin
+	case "group_member_decrease":
+		ev.Kind = event.KindMemberLeave
+	case "group_admin_change", "group_mute", "group_whole_mute":
+		ev.Kind = event.KindMemberUpdate
+	case "friend_request", "group_join_request", "group_invitation", "group_invited_join_request":
+		ev.Kind = event.KindRequest
+	case "bot_offline":
+		ev.Kind = event.KindSystem
+	default:
+		ev.Kind = event.KindNotice
+	}
+	var raw incomingMessage
+	if jsonx.Unmarshal(env.Data, &raw) == nil && raw.PeerID != 0 {
+		ev.Chat.ID = strconv.FormatInt(raw.PeerID, 10)
+		ev.Chat.IsGroup = raw.MessageScene == "group"
+	}
+	if ev.Chat.ID == "" {
+		ev.Chat.ID = "milky/" + env.EventType
+	}
+	return ev, nil
+}
+
+// Encode 实现 transport.Codec。
+func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
+	params := map[string]any{}
+	var method string
+	switch e.Action {
+	case effect.ActionSend:
+		msg, err := encodeSegments(e.Message.Segments)
+		if err != nil {
+			return transport.RawCommand{}, err
+		}
+		if e.Chat.IsGroup {
+			method = "send_group_message"
+			params["group_id"] = e.Chat.ID
+		} else {
+			method = "send_private_message"
+			params["user_id"] = e.Chat.ID
+		}
+		params["message"] = msg
+	case effect.ActionDelete:
+		if e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("milky: delete requires message id")
+		}
+		if e.Chat.IsGroup {
+			method = "recall_group_message"
+			params["group_id"] = e.Chat.ID
+		} else {
+			method = "recall_private_message"
+			params["user_id"] = e.Chat.ID
+		}
+		params["message_seq"] = e.Message.MessageID
+	default:
+		return transport.RawCommand{}, fmt.Errorf("milky: unsupported action %s", e.Action)
+	}
+	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
+	if err != nil {
+		return transport.RawCommand{}, err
+	}
+	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
+}
+
+func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
+	if len(segs) == 0 {
+		return nil, errors.New("milky: empty message")
+	}
+	out := make([]map[string]any, 0, len(segs))
+	for _, s := range segs {
+		switch s.Type {
+		case event.SegmentText:
+			out = append(out, map[string]any{"type": "text", "data": map[string]any{"text": s.Text}})
+		case event.SegmentMention:
+			out = append(out, map[string]any{"type": "mention", "data": map[string]any{"user_id": s.UserID}})
+		case event.SegmentImage:
+			out = append(out, map[string]any{"type": "image", "data": map[string]any{"resource_id": s.URL}})
+		case event.SegmentFile:
+			out = append(out, map[string]any{"type": "file", "data": map[string]any{"resource_id": s.URL, "name": s.Name}})
+		case event.SegmentReply:
+			out = append(out, map[string]any{"type": "reply", "data": map[string]any{"message_seq": s.ReplyToID}})
+		default:
+			return nil, fmt.Errorf("milky: unsupported segment %s", s.Type)
+		}
+	}
+	return out, nil
+}
+
+// Send 实现 transport.Sink。
+func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		return "", err
+	}
+	var out struct {
+		MessageSeq int64 `json:"message_seq"`
+	}
+	if err := a.call(ctx, call.Method, call.Params, &out); err != nil {
+		return "", err
+	}
+	if out.MessageSeq != 0 {
+		return transport.Receipt(strconv.FormatInt(out.MessageSeq, 10)), nil
+	}
+	return transport.Receipt("milky:ok"), nil
+}
+
+func (a *Adapter) call(ctx context.Context, endpoint string, input, output any) error {
+	body := []byte("{}")
+	if input != nil {
+		raw, err := jsonx.Marshal(input)
+		if err != nil {
+			return err
+		}
+		body = raw
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/api/"+endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if a.cfg.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.AccessToken)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	var apiResp struct {
+		Status  string           `json:"status"`
+		Retcode int              `json:"retcode"`
+		Message string           `json:"message"`
+		Data    jsonx.RawMessage `json:"data"`
+	}
+	if err := jsonx.Unmarshal(raw, &apiResp); err != nil {
+		return fmt.Errorf("milky: decode response: %w", err)
+	}
+	if apiResp.Status != "ok" || apiResp.Retcode != 0 {
+		return fmt.Errorf("milky: %s: %d %s", endpoint, apiResp.Retcode, apiResp.Message)
+	}
+	if output != nil && len(apiResp.Data) > 0 {
+		if err := jsonx.Unmarshal(apiResp.Data, output); err != nil {
+			return fmt.Errorf("milky: decode data: %w", err)
+		}
+	}
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func role(s string) event.GroupRole {
+	switch s {
+	case "owner":
+		return event.GroupRoleOwner
+	case "admin":
+		return event.GroupRoleAdmin
+	case "member":
+		return event.GroupRoleMember
+	default:
+		return event.GroupRoleUnknown
+	}
+}

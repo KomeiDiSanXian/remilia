@@ -12,12 +12,57 @@ accounts:
     platform: onebot
     account: "10001"
     onebot:
+      mode: reverse            # reverse | forward
       listen: "127.0.0.1:8080"
+      # ws_url: "ws://127.0.0.1:3001"  # mode: forward 时必填
       path: "/"
       token: ""
     spool_dir: data/default/onebot/10001/spool
     outbox_dir: data/default/onebot/10001/outbox
+    state_dir: data/default/onebot/10001/state
     reply_policy: fail       # fail | fallback_active
+
+  # Telegram 示例（long polling）：
+  # - tenant: default
+  #   platform: telegram
+  #   account: "123456"
+  #   telegram:
+  #     token: "${TELEGRAM_BOT_TOKEN}"
+  #     poll_timeout: 30s
+
+  # Milky 示例（WS 事件 + HTTP API）：
+  # - tenant: default
+  #   platform: milky
+  #   account: "10001"
+  #   milky:
+  #     base_url: "http://127.0.0.1:3000"
+  #     access_token: "${MILKY_ACCESS_TOKEN}"
+
+state:
+  backend: memory           # memory | file | redis
+  # dir: data/state         # file 后端默认按账号 state_dir
+  # addr: 127.0.0.1:6379    # redis 后端；空值回退 spool/lease 地址
+
+dlq:
+  enabled: false            # handler 失败写入 data/.../dlq/handler.jsonl
+
+i18n:
+  fallback: zh-CN
+  # dir: ./locales         # <locale>.yaml
+
+plugins:
+  # permission:
+  #   owners: ["10000"]
+  #   admins: ["10001"]
+  # customcommands:
+  #   commands:
+  #     hello: "world"
+  # autoresponder:
+  #   rules:
+  #     ping: "pong"
+  # welcome:
+  #   message: "欢迎 {user} 加入 {chat}！"
+  #   enabled: true
 
 ha:
   mode: process             # standalone | process | node

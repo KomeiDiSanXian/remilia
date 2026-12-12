@@ -17,11 +17,34 @@ import (
 
 // Config 是 v2 节点/账号配置。
 type Config struct {
-	Version  int             `yaml:"version"`
-	Node     NodeConfig      `yaml:"node"`
-	Accounts []AccountConfig `yaml:"accounts"`
-	HA       HAConfig        `yaml:"ha"`
-	Admin    AdminConfig     `yaml:"admin"`
+	Version  int                       `yaml:"version"`
+	Node     NodeConfig                `yaml:"node"`
+	Accounts []AccountConfig           `yaml:"accounts"`
+	HA       HAConfig                  `yaml:"ha"`
+	State    StateConfig               `yaml:"state"`
+	DLQ      DLQConfig                 `yaml:"dlq"`
+	I18N     I18NConfig                `yaml:"i18n"`
+	Admin    AdminConfig               `yaml:"admin"`
+	Plugins  map[string]map[string]any `yaml:"plugins"`
+}
+
+// DLQConfig 是 handler 死信日志配置。
+type DLQConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Dir     string `yaml:"dir"` // 每个账号一个 handler.jsonl
+}
+
+// I18NConfig 是 locale bundle 配置。
+type I18NConfig struct {
+	Dir      string `yaml:"dir"`
+	Fallback string `yaml:"fallback"`
+}
+
+// StateConfig 是通用插件/FSM 状态存储配置。
+type StateConfig struct {
+	Backend string `yaml:"backend"` // memory | file | redis
+	Dir     string `yaml:"dir"`     // file 后端默认目录（按账号覆盖时用 account.state_dir）
+	Addr    string `yaml:"addr"`    // redis 后端；空值回退 spool/lease 地址
 }
 
 // AdminConfig 是 admin API/metrics 配置。
@@ -37,18 +60,37 @@ type NodeConfig struct {
 
 // AccountConfig 是一个账号的配置。
 type AccountConfig struct {
-	Tenant      string       `yaml:"tenant"`
-	Platform    string       `yaml:"platform"`
-	Account     string       `yaml:"account"`
-	OneBot      OneBotConfig `yaml:"onebot"`
-	SpoolDir    string       `yaml:"spool_dir"`
-	OutboxDir   string       `yaml:"outbox_dir"`
-	ReplyPolicy string       `yaml:"reply_policy"` // fail | fallback_active
+	Tenant      string         `yaml:"tenant"`
+	Platform    string         `yaml:"platform"`
+	Account     string         `yaml:"account"`
+	OneBot      OneBotConfig   `yaml:"onebot"`
+	Telegram    TelegramConfig `yaml:"telegram"`
+	Milky       MilkyConfig    `yaml:"milky"`
+	SpoolDir    string         `yaml:"spool_dir"`
+	OutboxDir   string         `yaml:"outbox_dir"`
+	StateDir    string         `yaml:"state_dir"`
+	ReplyPolicy string         `yaml:"reply_policy"` // fail | fallback_active
 }
 
-// OneBotConfig 是 OneBot 反向 WS 配置。
+// TelegramConfig 是 Telegram Bot 配置。
+type TelegramConfig struct {
+	Token       string `yaml:"token"`
+	BaseURL     string `yaml:"base_url"`
+	PollTimeout string `yaml:"poll_timeout"`
+}
+
+// MilkyConfig 是 Milky WS+HTTP 配置。
+type MilkyConfig struct {
+	BaseURL     string `yaml:"base_url"`
+	AccessToken string `yaml:"access_token"`
+}
+
+// OneBotConfig 是 OneBot V11 连接配置。
 type OneBotConfig struct {
+	// Mode 是 reverse（默认，本地监听）或 forward（主动连接）。
+	Mode   string `yaml:"mode"`
 	Listen string `yaml:"listen"`
+	WSURL  string `yaml:"ws_url"`
 	Path   string `yaml:"path"`
 	Token  string `yaml:"token"`
 }
@@ -153,6 +195,12 @@ func (c *Config) applyDefaults() {
 	if c.HA.Outbox.Backend == "" {
 		c.HA.Outbox.Backend = "file"
 	}
+	if c.State.Backend == "" {
+		c.State.Backend = "memory"
+	}
+	if c.I18N.Fallback == "" {
+		c.I18N.Fallback = "zh-CN"
+	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"
 	}
@@ -176,14 +224,31 @@ func (c *Config) applyDefaults() {
 		if a.Platform == "" {
 			a.Platform = "onebot"
 		}
-		if a.OneBot.Path == "" {
-			a.OneBot.Path = "/"
+		switch a.Platform {
+		case "onebot":
+			if a.OneBot.Mode == "" {
+				a.OneBot.Mode = "reverse"
+			}
+			if a.OneBot.Path == "" {
+				a.OneBot.Path = "/"
+			}
+		case "telegram":
+			if a.Telegram.PollTimeout == "" {
+				a.Telegram.PollTimeout = "30s"
+			}
+		case "milky":
+			if a.Milky.BaseURL == "" {
+				a.Milky.BaseURL = "http://127.0.0.1:3000"
+			}
 		}
 		if a.SpoolDir == "" {
 			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
 		}
 		if a.OutboxDir == "" {
 			a.OutboxDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "outbox")
+		}
+		if a.StateDir == "" {
+			a.StateDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "state")
 		}
 		if a.ReplyPolicy == "" {
 			a.ReplyPolicy = "fail"
@@ -264,11 +329,30 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" {
-			return fmt.Errorf("config: account[%d]: only onebot is supported in this slice", i)
+		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky)", i, a.Platform)
 		}
-		if a.OneBot.Listen == "" {
-			return fmt.Errorf("config: account[%d]: onebot.listen is required", i)
+		switch a.Platform {
+		case "onebot":
+			switch a.OneBot.Mode {
+			case "reverse":
+				if a.OneBot.Listen == "" {
+					return fmt.Errorf("config: account[%d]: onebot.listen is required in reverse mode", i)
+				}
+			case "forward":
+				if a.OneBot.WSURL == "" {
+					return fmt.Errorf("config: account[%d]: onebot.ws_url is required in forward mode", i)
+				}
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported onebot.mode %q", i, a.OneBot.Mode)
+			}
+		case "telegram":
+			if a.Telegram.Token == "" {
+				return fmt.Errorf("config: account[%d]: telegram.token is required", i)
+			}
+			if _, err := time.ParseDuration(a.Telegram.PollTimeout); err != nil {
+				return fmt.Errorf("config: account[%d]: invalid telegram.poll_timeout: %w", i, err)
+			}
 		}
 		if _, dup := seen[ref.Key()]; dup {
 			return fmt.Errorf("config: duplicate account %s", ref.Key())
@@ -295,6 +379,28 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("config: unsupported outbox backend %q", c.HA.Outbox.Backend)
 	}
+	switch c.State.Backend {
+	case "memory", "file", "redis":
+	default:
+		return fmt.Errorf("config: unsupported state backend %q", c.State.Backend)
+	}
+	if c.HA.Mode == "node" && c.State.Backend != "redis" {
+		return errors.New("config: ha.mode node requires state.backend redis")
+	}
+	if c.State.Backend == "file" && c.State.Dir == "" {
+		for i, a := range c.Accounts {
+			if a.StateDir == "" {
+				return fmt.Errorf("config: account[%d]: state_dir is required for state.backend file", i)
+			}
+		}
+	}
+	for name, pc := range c.Plugins {
+		if raw, ok := pc["enabled"]; ok {
+			if _, ok := raw.(bool); !ok {
+				return fmt.Errorf("config: plugins.%s.enabled must be a boolean", name)
+			}
+		}
+	}
 	if c.Admin.Token != "" && c.Admin.Listen == "" {
 		return errors.New("config: admin.token requires admin.listen")
 	}
@@ -309,4 +415,33 @@ func (c *Config) validate() error {
 func duration(s string) time.Duration {
 	d, _ := time.ParseDuration(strings.TrimSpace(s))
 	return d
+}
+
+func (c *Config) accountDLQDir(ac AccountConfig) string {
+	if !c.DLQ.Enabled {
+		return ""
+	}
+	if c.DLQ.Dir != "" {
+		return filepath.Join(c.DLQ.Dir, ac.Tenant, ac.Platform, ac.Account)
+	}
+	return filepath.Join("data", ac.Tenant, ac.Platform, ac.Account, "dlq")
+}
+
+// pluginConfig 返回单个插件的配置（nil 安全）。
+func (c *Config) pluginConfig(name string) map[string]any {
+	if c == nil || c.Plugins == nil {
+		return nil
+	}
+	return c.Plugins[name]
+}
+
+// disabledPlugins 返回显式 enabled: false 的插件集合。
+func (c *Config) disabledPlugins() map[string]bool {
+	out := make(map[string]bool)
+	for name, pc := range c.Plugins {
+		if enabled, ok := pc["enabled"].(bool); ok && !enabled {
+			out[name] = true
+		}
+	}
+	return out
 }

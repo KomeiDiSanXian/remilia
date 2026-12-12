@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 )
@@ -22,6 +23,8 @@ type Context struct {
 
 	handlerID string
 	ordinal   int
+	inv       *command.Invocation
+	def       *command.Definition
 
 	mu  sync.Mutex
 	ext map[string]any
@@ -43,6 +46,54 @@ func (c *Context) Event() event.Event { return c.ev }
 
 // HandlerID 返回引擎注入的稳定 handler 标识。
 func (c *Context) HandlerID() string { return c.handlerID }
+
+// Command 返回命中的命令名；非命令 matcher 返回空。
+func (c *Context) Command() string {
+	if c.inv == nil {
+		return ""
+	}
+	return c.inv.Name
+}
+
+// Args 返回位置参数。
+func (c *Context) Args() []string {
+	if c.inv == nil {
+		return nil
+	}
+	return append([]string(nil), c.inv.Args...)
+}
+
+// Flag 返回 flag 值。
+func (c *Context) Flag(name string) (string, bool) {
+	if c.inv == nil {
+		return "", false
+	}
+	return c.inv.Flag(name)
+}
+
+// BoolFlag 返回无值 flag 是否出现。
+func (c *Context) BoolFlag(name string) bool {
+	if c.inv == nil {
+		return false
+	}
+	return c.inv.BoolFlag(name)
+}
+
+// Invocation 返回完整命令解析结果。
+func (c *Context) Invocation() (command.Invocation, bool) {
+	if c.inv == nil {
+		return command.Invocation{}, false
+	}
+	return *c.inv, true
+}
+
+// Definition 返回命中的命令定义。
+func (c *Context) Definition() (command.Definition, bool) {
+	if c.def == nil {
+		return command.Definition{}, false
+	}
+	return *c.def, true
+}
 
 // Get 读取扩展值。
 func (c *Context) Get(key string) (any, bool) {
