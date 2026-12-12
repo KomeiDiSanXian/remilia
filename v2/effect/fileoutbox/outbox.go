@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -80,6 +81,8 @@ type Outbox struct {
 	nextSeq uint64
 	closed  bool
 	wg      sync.WaitGroup
+
+	expired atomic.Uint64
 }
 
 // Open 打开或创建 outbox，并重放未 commit 的效果。
@@ -273,6 +276,9 @@ func (o *Outbox) drain(q *outQueue) {
 			o.cfg.OnError(item.effect, err)
 		}
 		if item.attempts >= o.cfg.MaxAttempts || !effect.Retryable(err) {
+			if errors.Is(err, effect.ErrReplyWindowExpired) {
+				o.expired.Add(1)
+			}
 			o.finish(item.seq, key)
 			if o.cfg.OnDeadLetter != nil {
 				o.cfg.OnDeadLetter(item.effect, err)
@@ -381,6 +387,9 @@ func (o *Outbox) appendFrame(typ uint16, payload []byte) error {
 	}
 	return o.file.Sync()
 }
+
+// ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
+func (o *Outbox) ExpiredReplies() uint64 { return o.expired.Load() }
 
 // Close 拒绝新效果、排空队列并关闭日志。
 func (o *Outbox) Close(ctx context.Context) error {

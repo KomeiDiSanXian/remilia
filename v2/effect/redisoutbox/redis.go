@@ -74,27 +74,29 @@ type Config struct {
 
 // Stats 是进程内计数快照。
 type Stats struct {
-	Enqueued     uint64
-	Deduped      uint64
-	Sent         uint64
-	Committed    uint64
-	Retries      uint64
-	DeadLettered uint64
-	Expired      uint64
-	TurnStolen   uint64
-	TurnLost     uint64
+	Enqueued       uint64
+	Deduped        uint64
+	Sent           uint64
+	Committed      uint64
+	Retries        uint64
+	DeadLettered   uint64
+	Expired        uint64
+	ExpiredReplies uint64
+	TurnStolen     uint64
+	TurnLost       uint64
 }
 
 type counters struct {
-	enqueued     atomic.Uint64
-	deduped      atomic.Uint64
-	sent         atomic.Uint64
-	committed    atomic.Uint64
-	retries      atomic.Uint64
-	deadLettered atomic.Uint64
-	expired      atomic.Uint64
-	turnStolen   atomic.Uint64
-	turnLost     atomic.Uint64
+	enqueued       atomic.Uint64
+	deduped        atomic.Uint64
+	sent           atomic.Uint64
+	committed      atomic.Uint64
+	retries        atomic.Uint64
+	deadLettered   atomic.Uint64
+	expired        atomic.Uint64
+	expiredReplies atomic.Uint64
+	turnStolen     atomic.Uint64
+	turnLost       atomic.Uint64
 }
 
 // Backlog 是账号级积压视图。
@@ -340,17 +342,21 @@ func (o *Outbox) Close(ctx context.Context) error {
 // Stats 返回计数快照。
 func (o *Outbox) Stats() Stats {
 	return Stats{
-		Enqueued:     o.counters.enqueued.Load(),
-		Deduped:      o.counters.deduped.Load(),
-		Sent:         o.counters.sent.Load(),
-		Committed:    o.counters.committed.Load(),
-		Retries:      o.counters.retries.Load(),
-		DeadLettered: o.counters.deadLettered.Load(),
-		Expired:      o.counters.expired.Load(),
-		TurnStolen:   o.counters.turnStolen.Load(),
-		TurnLost:     o.counters.turnLost.Load(),
+		Enqueued:       o.counters.enqueued.Load(),
+		Deduped:        o.counters.deduped.Load(),
+		Sent:           o.counters.sent.Load(),
+		Committed:      o.counters.committed.Load(),
+		Retries:        o.counters.retries.Load(),
+		DeadLettered:   o.counters.deadLettered.Load(),
+		Expired:        o.counters.expired.Load(),
+		ExpiredReplies: o.counters.expiredReplies.Load(),
+		TurnStolen:     o.counters.turnStolen.Load(),
+		TurnLost:       o.counters.turnLost.Load(),
 	}
 }
+
+// ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
+func (o *Outbox) ExpiredReplies() uint64 { return o.counters.expiredReplies.Load() }
 
 // Backlog 返回 shard 与 DLQ 计数。
 func (o *Outbox) Backlog(ctx context.Context) (Backlog, error) {
@@ -595,6 +601,9 @@ func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e 
 	}
 	if res == 1 {
 		o.counters.deadLettered.Add(1)
+		if errors.Is(cause, effect.ErrReplyWindowExpired) {
+			o.counters.expiredReplies.Add(1)
+		}
 		if o.cfg.OnDeadLetter != nil {
 			dlqEffect := effect.Effect{ShardKey: shard, DedupKey: dedup}
 			if e != nil {

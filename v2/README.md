@@ -64,7 +64,8 @@ go run ./cmd/remilia --config=config.v2.yaml
 - `GET /metrics`：Prometheus 文本，含 `remilia_v2_account_owned`、`remilia_v2_account_ready`、
   `remilia_v2_lease_epoch`、`remilia_v2_spool_pending`、事件生命周期计数
   （`remilia_v2_events_*_total`、`remilia_v2_effects_total`）和 `remilia_v2_build_info`，
-  label 为 `node/tenant/platform/account`。
+  label 为 `node/tenant/platform/account`；被动回复过期计数
+  `remilia_v2_effect_expired_total{policy}`。
 
 设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`。
 

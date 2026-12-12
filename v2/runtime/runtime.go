@@ -145,6 +145,14 @@ func (r *Runtime) Stats() Stats {
 	}
 }
 
+// ExpiredReplies 返回 outbox 中因被动回复窗口过期而终止的效果数。
+func (r *Runtime) ExpiredReplies() uint64 {
+	if reporter, ok := r.cfg.Outbox.(effect.ExpiredReporter); ok {
+		return reporter.ExpiredReplies()
+	}
+	return 0
+}
+
 // Ready 报告运行时是否已启动且未停止。
 func (r *Runtime) Ready() bool {
 	r.mu.Lock()

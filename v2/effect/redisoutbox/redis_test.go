@@ -386,4 +386,7 @@ func TestExpiredReplyDeadLettersImmediately(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("send calls = %d, want 1", got)
 	}
+	if got := o.ExpiredReplies(); got != 1 {
+		t.Fatalf("expired replies = %d, want 1", got)
+	}
 }

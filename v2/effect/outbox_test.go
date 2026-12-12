@@ -177,6 +177,9 @@ func TestOutboxExpiredReplyNotRetried(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("send calls = %d, want 1", calls.Load())
 	}
+	if got := o.ExpiredReplies(); got != 1 {
+		t.Fatalf("expired replies = %d, want 1", got)
+	}
 	if err := o.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
