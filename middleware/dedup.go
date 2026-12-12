@@ -49,10 +49,13 @@ func Dedup(store state.Store, ttl time.Duration, opts ...DedupOption) engine.Mid
 	}
 	return func(next engine.Handler) engine.Handler {
 		return func(c *engine.Context) error {
-			key := c.HandlerID() + ":" + c.Event().DedupKey
-			if key == ":" {
+			// 修复 #283：DedupKey 才是事件的幂等键。空 DedupKey 曾统一拼成
+			// "handler:"，导致同一 handler 的所有无键事件（例如 Engine.Process
+			// 嵌入方合成的事件）在 TTL 内互相去重；这里直接跳过 dedup。
+			if c.Event().DedupKey == "" {
 				return next(c)
 			}
+			key := c.HandlerID() + ":" + c.Event().DedupKey
 			if _, err := store.Get(c.Context(), cfg.namespace, key); err == nil {
 				if cfg.reply != "" {
 					return c.Reply(event.Segment{Type: event.SegmentText, Text: cfg.reply})

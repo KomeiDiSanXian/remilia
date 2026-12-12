@@ -10,7 +10,27 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/statetest"
 )
+
+// 修复 #276：sqlite 与其它后端共享同一套一致性用例。
+func sqliteStore(t *testing.T) state.Store {
+	t.Helper()
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestStateNilValueParity(t *testing.T) { statetest.NilValueParity(t, sqliteStore) }
+
+func TestStateListOrderParity(t *testing.T) { statetest.ListOrderParity(t, sqliteStore) }
+
+func TestStateContextCancellation(t *testing.T) { statetest.ContextCancellation(t, sqliteStore) }
+
+func TestStateConformance(t *testing.T) { statetest.Run(t, sqliteStore) }
 
 func TestStoreRoundTripAndPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")

@@ -118,6 +118,7 @@ accounts:
 state:
   backend: memory           # memory | file | sqlite | redis
   # sqlite 推荐持久化后端：每次 Put 只改一行；file 会重写整个 namespace 文件
+  # max_entries: 1000       # 仅 file：单 namespace 条目上限，0 表示不限制（超限 Put 报错）
   # dir: data/v2/state         # file 后端默认按账号 state_dir
   # addr: 127.0.0.1:6379    # redis 后端；process 模式空值回退 spool/lease，node 模式复用 spool.addr 且必须是共享地址
 

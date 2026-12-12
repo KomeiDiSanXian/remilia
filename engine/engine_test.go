@@ -167,3 +167,48 @@ func TestEffectDedupStableAcrossReplay(t *testing.T) {
 		t.Fatalf("replay dedup key changed: %q != %q", a[0].DedupKey, b[0].DedupKey)
 	}
 }
+
+// 修复 #282：自动 matcher ID 必须使用引擎生命周期内单调递增的序号。
+// RemoveGroup 后重新注册同名命令不能复用存活 matcher 的 ID，否则 effect.ID /
+// DedupKey 会冲突，导致回复被去重或归因错误。
+func TestAutoMatcherIDUniqueAfterGroupReload(t *testing.T) {
+	e := New()
+	reply := func(text string) Handler {
+		return func(c *Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
+		}
+	}
+	e.SetRegistrationGroup("p")
+	e.OnCommand(event.KindGroupMessage, "x").Handle(reply("p1"))
+	e.SetRegistrationGroup("q")
+	e.OnCommand(event.KindGroupMessage, "x").Handle(reply("q1"))
+
+	if removed := e.RemoveGroup("p"); removed != 1 {
+		t.Fatalf("RemoveGroup = %d, want 1", removed)
+	}
+	e.SetRegistrationGroup("p")
+	e.OnCommand(event.KindGroupMessage, "x").Handle(reply("p2"))
+
+	em := &captureEmitter{}
+	if err := e.Process(WithEmitter(context.Background(), em), testEvent(event.KindGroupMessage, "/x")); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	effects := em.snapshot()
+	if len(effects) != 2 {
+		t.Fatalf("effects = %d, want 2", len(effects))
+	}
+	if effects[0].ID == effects[1].ID {
+		t.Fatalf("auto matcher IDs collide: %q", effects[0].ID)
+	}
+	if effects[0].DedupKey == effects[1].DedupKey {
+		t.Fatalf("effect dedup keys collide: %q", effects[0].DedupKey)
+	}
+
+	seen := make(map[string]bool)
+	for _, info := range e.Commands() {
+		if seen[info.MatcherID] {
+			t.Fatalf("duplicate matcher ID %q in Commands()", info.MatcherID)
+		}
+		seen[info.MatcherID] = true
+	}
+}

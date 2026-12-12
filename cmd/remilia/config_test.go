@@ -482,6 +482,49 @@ accounts:
 	}
 }
 
+// 修复 #181：state.max_entries 只对 file 后端生效，用于给大 namespace 设置硬上限。
+func TestLoadConfigStateMaxEntries(t *testing.T) {
+	path := writeConfig(t, `
+state:
+  backend: file
+  dir: data/state
+  max_entries: 500
+accounts:
+  - platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:8080"
+      path: "/"
+    state_dir: data/state/onebot
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.State.MaxEntries != 500 {
+		t.Fatalf("max_entries = %d, want 500", cfg.State.MaxEntries)
+	}
+
+	bad := writeConfig(t, `
+state:
+  backend: file
+  dir: data/state
+  max_entries: -1
+accounts:
+  - platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:8080"
+      path: "/"
+    state_dir: data/state/onebot
+`)
+	if _, err := LoadConfig(bad); err == nil {
+		t.Fatal("negative state.max_entries should fail")
+	}
+}
+
 func TestLoadConfigTelegramRequiresToken(t *testing.T) {
 	path := writeConfig(t, `
 accounts:

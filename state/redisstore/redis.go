@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -42,8 +43,21 @@ else
   if not cur or cur ~= ARGV[2] then return 0 end
 end
 local ttl = redis.call('PTTL', KEYS[1])
-redis.call('SET', KEYS[1], ARGV[3])
-if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end
+local newttl = tonumber(ARGV[4])
+if newttl and newttl > 0 then
+  redis.call('SET', KEYS[1], ARGV[3], 'PX', newttl)
+else
+  redis.call('SET', KEYS[1], ARGV[3])
+  if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end
+end
+return 1
+`)
+
+// deleteIfScript 仅当值等于 ARGV[1] 时删除，用于 fsm 的世代条件删除（修复 #279）。
+var deleteIfScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if not cur or cur ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
 return 1
 `)
 
@@ -87,7 +101,7 @@ func (s *Store) Get(ctx context.Context, ns, key string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("redisstore: get: %w", err)
 	}
-	return raw, nil
+	return state.CloneValue(raw), nil
 }
 
 // Put 实现 state.Store。
@@ -110,6 +124,12 @@ func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...s
 
 // CAS 实现 state.Store；old 为 nil 表示期望 key 不存在。
 func (s *Store) CAS(ctx context.Context, ns, key string, old, new []byte) (bool, error) {
+	return s.CASWithTTL(ctx, ns, key, old, new, 0)
+}
+
+// CASWithTTL 实现 state.TTLCAS：CAS 成功时用 ttl 刷新过期时间（修复 #279）。
+// ttl <= 0 时保留当前 TTL，与 CAS 行为一致。
+func (s *Store) CASWithTTL(ctx context.Context, ns, key string, old, new []byte, ttl time.Duration) (bool, error) {
 	if err := validate(ns, key); err != nil {
 		return false, err
 	}
@@ -117,9 +137,25 @@ func (s *Store) CAS(ctx context.Context, ns, key string, old, new []byte) (bool,
 	if old == nil {
 		missing = "1"
 	}
-	res, err := casScript.Run(ctx, s.client, []string{s.k(ns, key)}, missing, old, new).Int()
+	millis := int64(0)
+	if ttl > 0 {
+		millis = ttl.Milliseconds()
+	}
+	res, err := casScript.Run(ctx, s.client, []string{s.k(ns, key)}, missing, old, new, millis).Int()
 	if err != nil {
 		return false, fmt.Errorf("redisstore: cas: %w", err)
+	}
+	return res == 1, nil
+}
+
+// DeleteIf 实现 state.CondDelete：仅当当前值等于 old 时删除（修复 #279）。
+func (s *Store) DeleteIf(ctx context.Context, ns, key string, old []byte) (bool, error) {
+	if err := validate(ns, key); err != nil {
+		return false, err
+	}
+	res, err := deleteIfScript.Run(ctx, s.client, []string{s.k(ns, key)}, old).Int()
+	if err != nil {
+		return false, fmt.Errorf("redisstore: delete-if: %w", err)
 	}
 	return res == 1, nil
 }
@@ -135,37 +171,61 @@ func (s *Store) Delete(ctx context.Context, ns, key string) error {
 	return nil
 }
 
-// List 实现 state.Store；使用 SCAN，不保证全局快照。
+// List 实现 state.Store。
+//
+// 修复 #276：与 memory/filestore/sqlitestore 保持一致，先全量 SCAN，按 key
+// 升序排序后再截断 limit；旧实现直接返回 SCAN 遇到的任意子集，顺序和
+// limit 语义都与其它后端不同。
 func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state.KV, error) {
 	if ns == "" {
 		return nil, errors.New("redisstore: namespace is required")
 	}
-	pattern := s.k(ns, prefix) + "*"
+	pattern := escapeGlob(s.k(ns, prefix)) + "*"
 	base := s.prefix + ns + ":"
-	var out []state.KV
+	var keys []string
 	var cursor uint64
 	for {
-		keys, next, err := s.client.Scan(ctx, cursor, pattern, 128).Result()
+		batch, next, err := s.client.Scan(ctx, cursor, pattern, 128).Result()
 		if err != nil {
 			return nil, fmt.Errorf("redisstore: scan: %w", err)
 		}
-		for _, key := range keys {
-			raw, err := s.client.Get(ctx, key).Bytes()
-			if errors.Is(err, redis.Nil) {
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("redisstore: list get: %w", err)
-			}
-			out = append(out, state.KV{Key: strings.TrimPrefix(key, base), Value: raw})
-			if limit > 0 && len(out) >= limit {
-				return out, nil
-			}
-		}
+		keys = append(keys, batch...)
 		cursor = next
 		if cursor == 0 {
 			break
 		}
+	}
+	// SCAN 可能重复返回同一个 key，先去重再排序，保证 limit 语义确定。
+	seen := make(map[string]struct{}, len(keys))
+	unique := keys[:0]
+	for _, key := range keys {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, key)
+	}
+	keys = unique
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	// 只读取排序并截断后的 key，避免 limit 很小时读取整个 namespace。
+	values, err := s.client.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redisstore: list mget: %w", err)
+	}
+	out := make([]state.KV, 0, len(keys))
+	for i, key := range keys {
+		raw, ok := values[i].(string)
+		if !ok {
+			// 扫描后已被删除/过期。
+			continue
+		}
+		out = append(out, state.KV{Key: strings.TrimPrefix(key, base), Value: state.CloneValue([]byte(raw))})
 	}
 	return out, nil
 }
@@ -180,6 +240,20 @@ func (s *Store) Close() error {
 
 func (s *Store) k(ns, key string) string {
 	return s.prefix + ns + ":" + key
+}
+
+// escapeGlob 转义 Redis glob 元字符，使前缀匹配与非 Redis 后端的字节前缀一致。
+func escapeGlob(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '*', '?', '[', ']', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func validate(ns, key string) error {
