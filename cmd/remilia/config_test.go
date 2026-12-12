@@ -449,4 +449,26 @@ accounts:
 	if cfg.Accounts[0].QQ.Mode != "ws" || cfg.Accounts[0].QQ.Path != "/qq/webhook" {
 		t.Fatalf("qq = %+v", cfg.Accounts[0].QQ)
 	}
+	// #219：未配置 intents 时为 0，由适配器回退到不含特权位的安全默认值。
+	if cfg.Accounts[0].QQ.Intents != 0 {
+		t.Fatalf("qq.intents default = %d, want 0", cfg.Accounts[0].QQ.Intents)
+	}
+
+	path = writeConfig(t, `
+accounts:
+  - platform: qq
+    account: "123"
+    qq:
+      app_id: app
+      app_secret: secret
+      mode: ws
+      intents: 1073741824
+`)
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig with intents: %v", err)
+	}
+	if cfg.Accounts[0].QQ.Intents != 1<<30 {
+		t.Fatalf("qq.intents = %d, want %d", cfg.Accounts[0].QQ.Intents, 1<<30)
+	}
 }

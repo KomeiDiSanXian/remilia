@@ -787,6 +787,7 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			TokenURL:   ac.QQ.TokenURL,
 			ListenAddr: ac.QQ.Listen,
 			Path:       ac.QQ.Path,
+			Intents:    ac.QQ.Intents,
 		})
 		if err != nil {
 			return nil, nil, nil, err
