@@ -83,7 +83,7 @@ func TestConfigCommandAndRuntimeAdd(t *testing.T) {
 	}
 
 	em.texts = nil
-	// 群管理员拥有 admin 权限。
+	// 群管理员通过 chat-admin 管理当前会话的自定义命令（#217）。
 	if err := eng.Process(ctx, eventFor("/cmd add bye see you", event.GroupRoleAdmin)); err != nil {
 		t.Fatalf("Process add: %v", err)
 	}

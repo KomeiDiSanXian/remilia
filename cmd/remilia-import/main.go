@@ -202,7 +202,9 @@ func expandV1Role(role string) []string {
 	case "user":
 		return []string{"user"}
 	case "moderator":
-		return []string{"moderator", "message:delete", "message:pin", "user:mute", "user:kick", "command:use"}
+		// #222：v1 moderator 映射到 v2 的 chat-admin，保留细粒度授权；
+		// chat-admin 只能执行禁言/踢人/警告等会话级管理，不会变成账号级 admin。
+		return []string{"moderator", "chat-admin", "message:delete", "message:pin", "user:mute", "user:kick", "command:use"}
 	case "guest":
 		return []string{"guest"}
 	default:

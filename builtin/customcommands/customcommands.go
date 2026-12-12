@@ -92,12 +92,13 @@ func (p *Plugin) register(name string) {
 
 func (p *Plugin) registerManage() {
 	def := command.Definition{
-		Name:        "cmd",
-		Aliases:     []string{"custom"},
-		Usage:       "/cmd <add|del|list> [name] [reply]",
-		Summary:     "管理自定义命令",
-		Category:    "管理",
-		Permissions: []string{"admin"},
+		Name:     "cmd",
+		Aliases:  []string{"custom"},
+		Usage:    "/cmd <add|del|list> [name] [reply]",
+		Summary:  "管理自定义命令",
+		Category: "管理",
+		// #217：自定义命令属于当前会话配置，群角色通过 chat-admin 即可管理。
+		Permissions: []string{"chat-admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "add", Usage: "/cmd add <name> <reply>", Summary: "添加/覆盖命令"},
 			{Name: "del", Usage: "/cmd del <name>", Summary: "删除命令"},
@@ -142,7 +143,7 @@ func (p *Plugin) registerManage() {
 		p.engine.OnDefinition(kind, def).
 			ID("customcommands/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
 			}).
 			Handle(handler)
 	}

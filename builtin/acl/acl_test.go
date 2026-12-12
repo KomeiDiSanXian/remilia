@@ -54,7 +54,8 @@ func newHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Host) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
-		Config: map[string]map[string]any{"acl": cfg},
+		// #217：/acl 修改账号级名单，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"acl": cfg, "permission": {"admins": []any{"admin"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -94,7 +95,7 @@ func TestACLManageAndAllowList(t *testing.T) {
 	if len(em.effects) != 0 {
 		t.Fatalf("non-allowed chat effects = %+v", em.effects)
 	}
-	if err := eng.Process(ctx, ev("allowed", "admin", "/acl deny-chat bad", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("allowed", "admin", "/acl deny-chat bad", event.GroupRoleMember)); err != nil {
 		t.Fatalf("Process acl: %v", err)
 	}
 	inst, _ := h.Get("acl")
@@ -102,7 +103,7 @@ func TestACLManageAndAllowList(t *testing.T) {
 	if _, ok := p.denyChats["bad"]; !ok {
 		t.Fatal("deny-chat not applied")
 	}
-	if err := eng.Process(ctx, ev("allowed", "admin", "/acl allow-chat other", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("allowed", "admin", "/acl allow-chat other", event.GroupRoleMember)); err != nil {
 		t.Fatalf("Process allow-chat: %v", err)
 	}
 	if !p.allowChats["other"] {

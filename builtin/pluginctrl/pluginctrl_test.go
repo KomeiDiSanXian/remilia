@@ -61,6 +61,8 @@ func TestPerChatDisable(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
+		// #217：/plugin 影响整个账号的插件状态，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -79,7 +81,7 @@ func TestPerChatDisable(t *testing.T) {
 		t.Fatalf("texts = %+v", em.texts)
 	}
 	em.texts = nil
-	if err := eng.Process(ctx, ev("/plugin off a", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("/plugin off a", event.GroupRoleMember)); err != nil {
 		t.Fatalf("off: %v", err)
 	}
 	if len(em.texts) != 1 {
@@ -93,7 +95,7 @@ func TestPerChatDisable(t *testing.T) {
 		t.Fatalf("disabled a replied: %+v", em.texts)
 	}
 	em.texts = nil
-	if err := eng.Process(ctx, ev("/plugin on a", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("/plugin on a", event.GroupRoleMember)); err != nil {
 		t.Fatalf("on: %v", err)
 	}
 	em.texts = nil

@@ -47,6 +47,8 @@ func newHost(t *testing.T) (*engine.Engine, *plugin.Host) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
+		// #217：/broadcast 会向其他会话发消息，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -74,7 +76,7 @@ func TestBroadcastToKnownChats(t *testing.T) {
 		t.Fatalf("chats = %+v", inst.(*Plugin).Chats())
 	}
 	em.effects = nil
-	if err := eng.Process(ctx, ev("g1", "/broadcast notice", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("g1", "/broadcast notice", event.GroupRoleMember)); err != nil {
 		t.Fatalf("broadcast: %v", err)
 	}
 	// 一条发往 g2，一条回复 g1。

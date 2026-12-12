@@ -43,6 +43,7 @@ func BenchmarkParityAuthorize(b *testing.B) {
 		{"Owner/Admin", benchEvent("owner", ""), "admin"},
 		{"Admin/Admin", benchEvent("admin", ""), "admin"},
 		{"Trusted/Admin", benchEvent("trusted", ""), "admin"},
+		{"GroupAdmin/ChatAdmin", benchEvent("u", event.GroupRoleAdmin), permChatAdmin},
 		{"GroupAdmin/Admin", benchEvent("u", event.GroupRoleAdmin), "admin"},
 		{"Grant/Exact", benchEvent("granted", ""), "command:weather"},
 		{"Grant/Prefix", benchEvent("granted", ""), "command:music"},

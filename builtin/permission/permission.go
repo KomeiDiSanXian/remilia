@@ -1,8 +1,8 @@
 // Package permission 是 v2 的账号级权限服务与权限执行器。
 //
 // 权限来源：
-//   - plugins.permission.owners/admins/trusted 配置；
-//   - 群/频道角色（owner/admin）；
+//   - plugins.permission.owners/admins/trusted 配置（账号级）；
+//   - 群/频道角色（owner/admin）→ 当前会话的 chat-admin（#217）；
 //   - 运行时 /perm grant 的持久化授权。
 //
 // 授权在命令分发前由 engine.Authorizer 统一执行，插件不再各自调用 Has。
@@ -92,46 +92,36 @@ func registerCommands(eng *engine.Engine, p *Plugin) {
 	eng.OnDefinition(event.KindGroupMessage, def).
 		ID("permission/group/manage").
 		Block().
-		OnDenied(func(c *engine.Context) error {
-			if sub := subcommand(c); sub == "" || sub == "whoami" {
-				return nil
-			}
-			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-		}).
+		OnDenied(p.manageDenied).
 		Handle(func(c *engine.Context) error {
-			if subcommand(c) == "whoami" {
-				return nil
-			}
+			// #206：授权的 whoami 由管理分支直接处理，不再返回 nil 被 Block 吞掉。
 			return p.handleManage(c)
 		})
 	eng.OnDefinition(event.KindPrivateMessage, def).
 		ID("permission/private/manage").
 		Block().
+		OnDenied(p.manageDenied).
 		Handle(func(c *engine.Context) error {
-			if subcommand(c) == "whoami" {
-				return p.handleWhoami(c)
-			}
-			if !p.Authorize(c.Context(), c.Event(), "admin") {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}
 			return p.handleManage(c)
 		})
-	// whoami 对所有人开放；放在管理 matcher 之后，Block 保证管理员命令不会重复执行。
-	eng.OnDefinition(event.KindGroupMessage, command.Definition{
-		Name:    "perm",
-		Aliases: []string{"permission"},
-		Usage:   "/perm whoami",
-		Summary: "查看自己的权限",
-		Hidden:  true,
-	}).
-		ID("permission/group/whoami").
-		Block().
-		Handle(func(c *engine.Context) error {
-			if subcommand(c) != "whoami" {
-				return nil
-			}
-			return p.handleWhoami(c)
-		})
+	// #206：不再注册开放的 whoami matcher；whoami 在管理 matcher 的
+	// 授权/拒绝两条路径上分别处理，避免 Block 造成行为倒置。
+}
+
+// manageDenied 处理 /perm 的未授权分支。
+//
+// #206：whoami 对所有用户开放，必须在这里直接回复。被拒绝的 matcher
+// 会 continue 而不是执行 Block，若留到后续开放 matcher 会形成
+// “管理员无回复、普通用户有回复”的倒置行为。
+func (p *Plugin) manageDenied(c *engine.Context) error {
+	switch sub := subcommand(c); sub {
+	case "":
+		return nil
+	case "whoami":
+		return p.handleWhoami(c)
+	default:
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+	}
 }
 
 func subcommand(c *engine.Context) string {
@@ -144,11 +134,15 @@ func subcommand(c *engine.Context) string {
 
 func (p *Plugin) handleManage(c *engine.Context) error {
 	args := c.Args()
-	if len(args) < 2 {
+	if len(args) == 0 {
 		def, _ := c.Definition()
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：" + def.Usage})
 	}
-	sub, user := args[0], args[1]
+	sub := args[0]
+	user := ""
+	if len(args) >= 2 {
+		user = args[1]
+	}
 	switch sub {
 	case "grant", "revoke":
 		if len(args) < 3 {
@@ -169,6 +163,7 @@ func (p *Plugin) handleManage(c *engine.Context) error {
 		}
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已%s %s 的 %s 权限。", map[string]string{"grant": "授予", "revoke": "撤销"}[sub], user, perm)})
 	case "list":
+		// #225：list 的 user 可选；缺省时 describe("") 列出全部授权。
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: p.describe(user)})
 	case "whoami":
 		return p.handleWhoami(c)
@@ -185,6 +180,14 @@ func (p *Plugin) handleWhoami(c *engine.Context) error {
 //
 // 热路径直接按角色等级与授权表判定，不构造 effective 集合：
 // 每条权限命令都会经过这里，排序/分配会放大到整个命令吞吐上。
+//
+// 权限分为两层（#217）：
+//   - 账号级 owner/admin/trusted：只来自配置、显式授权或 /perm grant，
+//     可执行跨会话命令（messagelog、acl、broadcast 等）；
+//   - 会话级 chat-admin：群主/群管理员自动获得，只用于禁言、欢迎、
+//     关键词过滤等当前会话内的管理命令。
+//
+// 群角色绝不能提升账号级 rank，否则任意群的 admin 都能执行账号级命令。
 func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...string) bool {
 	if len(permissions) == 0 {
 		return true
@@ -205,17 +208,14 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 	case p.trusted[user]:
 		rank = rankTrusted
 	}
-	switch ev.Sender.GroupRole {
-	case event.GroupRoleOwner:
-		rank = rankOwner
-	case event.GroupRoleAdmin:
-		if rank < rankAdmin {
-			rank = rankAdmin
-		}
-	}
+	// #217：群角色只授予当前会话的 chat-admin，不再改写账号级 rank。
+	chatAdmin := ev.Sender.GroupRole == event.GroupRoleOwner || ev.Sender.GroupRole == event.GroupRoleAdmin
 	grants := p.grants[user]
 	for _, required := range permissions {
 		if required == "user" {
+			return true
+		}
+		if required == permChatAdmin && (chatAdmin || rank >= rankAdmin) {
 			return true
 		}
 		requiredRank := permissionRank(required)
@@ -229,6 +229,10 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 			return true
 		}
 		for have := range grants {
+			// 显式 admin/owner 授权覆盖 chat-admin；chat-admin 不能反向覆盖 admin。
+			if required == permChatAdmin && permissionRank(have) >= rankAdmin {
+				return true
+			}
 			if requiredRank > 0 && permissionRank(have) >= requiredRank {
 				return true
 			}
@@ -241,6 +245,10 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 }
 
 const (
+	// permChatAdmin 是群主/群管理员在当前会话内的管理权限（#217）。
+	// 它没有账号级 rank，不能通过 permissionRank 提升为 admin/owner。
+	permChatAdmin = "chat-admin"
+
 	rankTrusted = 1
 	rankAdmin   = 2
 	rankOwner   = 3
@@ -248,8 +256,8 @@ const (
 
 // canManagePermission 限制 /perm 只能授予/撤销不高于操作者“显式配置角色”的权限。
 //
-// 群管理员/群主可以执行日常管理命令，但不能借此把群角色提升为全局
-// owner/admin，否则任意群主都能给自己发全局 owner。
+// 群角色不参与这里的 rank（#217），因此群主/群管理员不能通过 /perm
+// 把自己提升为账号级 owner/admin。
 func (p *Plugin) canManagePermission(actor, permission string) bool {
 	p.mu.RLock()
 	rank := 0
@@ -282,6 +290,7 @@ func permissionRank(name string) int {
 	case "owner":
 		return rankOwner
 	default:
+		// 包含 chat-admin：会话级权限没有账号级 rank（#217）。
 		return 0
 	}
 }
@@ -300,11 +309,10 @@ func (p *Plugin) effective(ev event.Event) []string {
 	case p.trusted[user]:
 		add("trusted")
 	}
+	// #217：群角色只展示当前会话的 chat-admin，不再伪装成账号级 admin/owner。
 	switch ev.Sender.GroupRole {
-	case event.GroupRoleOwner:
-		add("owner")
-	case event.GroupRoleAdmin:
-		add("admin")
+	case event.GroupRoleOwner, event.GroupRoleAdmin:
+		add(permChatAdmin)
 	}
 	for perm := range p.grants[user] {
 		add(perm)

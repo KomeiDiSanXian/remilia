@@ -48,7 +48,7 @@ func TestAuditWritesCommands(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
-		Config: map[string]map[string]any{"auditlog": {"path": logPath}},
+		Config: map[string]map[string]any{"auditlog": {"path": logPath}, "permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -72,7 +72,7 @@ func TestAuditWritesCommands(t *testing.T) {
 	}
 
 	em.texts = nil
-	if err := eng.Process(ctx, ev("/audit tail", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("/audit tail", event.GroupRoleMember)); err != nil {
 		t.Fatalf("Process tail: %v", err)
 	}
 	if len(em.texts) == 0 || !strings.Contains(em.texts[0], "/ping") {
