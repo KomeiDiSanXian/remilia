@@ -33,6 +33,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
+	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
 )
@@ -291,6 +292,12 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		return nil, err
 	}
 
+	sentStore, closeSent, err := buildSentStore(ctx, cfg)
+	if err != nil {
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, fmt.Errorf("sent store: %w", err)
+	}
 	send := func(ctx context.Context, e effect.Effect) error {
 		cmd, err := adapter.Encode(e)
 		if err != nil {
@@ -299,6 +306,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_, err = adapter.Send(ctx, cmd)
 		return err
 	}
+	send = effect.DedupSend(sentStore, send, 24*time.Hour)
 	onError := func(e effect.Effect, err error) {
 		log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
 	}
@@ -335,6 +343,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	}
 	if err != nil {
 		_ = host.Stop(context.Background())
+		_ = closeSent()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -359,13 +368,15 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 			hostErr := host.Stop(ctx)
 			spoolErr := closeSpool()
 			dedupErr := closeDedup()
-			return errors.Join(hostErr, spoolErr, dedupErr)
+			sentErr := closeSent()
+			return errors.Join(hostErr, spoolErr, dedupErr, sentErr)
 		},
 		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
 		_ = outbox.Close(context.Background())
 		_ = host.Stop(context.Background())
+		_ = closeSent()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -386,6 +397,29 @@ func buildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() erro
 		Username: cfg.HA.Lease.Username,
 		Password: cfg.HA.Lease.Password,
 		Prefix:   "dedup:",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, s.Close, nil
+}
+
+func buildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() error, error) {
+	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" && cfg.HA.Outbox.Backend != "redis" {
+		return state.NewMemorySent(), func() error { return nil }, nil
+	}
+	addr := cfg.HA.Outbox.Addr
+	if addr == "" {
+		addr = cfg.HA.Spool.Addr
+	}
+	if addr == "" {
+		addr = cfg.HA.Lease.Addr
+	}
+	s, err := redissent.Open(ctx, redissent.Config{
+		Addr:     addr,
+		Username: cfg.HA.Lease.Username,
+		Password: cfg.HA.Lease.Password,
+		Prefix:   "sent:",
 	})
 	if err != nil {
 		return nil, nil, err

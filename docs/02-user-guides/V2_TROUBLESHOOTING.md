@@ -81,15 +81,15 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
 v2 是 **at-least-once**：
 
-- 发送成功但 commit 前崩溃 → 新 owner 会重发同一 `DedupKey`；
-- 旧 owner 在 `Send` 中途失租 → 新旧 owner 可能各发一次。
+- 发送成功但 commit 前崩溃 → 发送侧 `sent:` 去重会抑制重放（Redis 后端）；
+- 旧 owner 在 `Send→Mark` 之间崩溃 → 新 owner 仍可能重发一次。
 
 处理：
 
 1. 确认 gateway/OneBot 侧是否按 `Effect.DedupKey` 去重；没有的话只能接受
-   崩溃窗口内的重复。
+   `Send→Mark` 窗口内的重复。
 2. `mode: node` 必须用 `ha.outbox.backend: redis`；`file` 后端在跨机接管时
-   会丢失未发送效果。
+   会丢失未发送效果，且 `sent:` 只能用本进程内存。
 3. 不要手工删除 Redis 的 `...:ob:q:*` / `...:ob:e:*`，除非确认对应账号已停；
    否则可能造成效果丢失或重复。
 

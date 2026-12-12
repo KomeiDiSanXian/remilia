@@ -50,8 +50,9 @@ go run ./cmd/remilia --config=config.v2.yaml
 `etcd`/`k8s` + `redis` spool + `redis` outbox。
 
 注意：`outbox.backend: file` 在 kill -9 时仍有跨机效果丢失/重复窗口；
-`outbox.backend: redis` 让效果随账号迁到新 owner，但跨 owner 的重复发送
-仍依赖 gateway 的 `DedupKey` 去重。
+`outbox.backend: redis` 让效果随账号迁到新 owner；发送侧会用共享 `sent:` 去重
+抑制“已发送但 commit 丢失”的重放。`Send→Mark` 之间崩溃仍可能重复，gateway
+按 `DedupKey` 去重仍是最终兜底。
 
 ## Admin API 与 metrics
 
