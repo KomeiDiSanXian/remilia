@@ -181,7 +181,7 @@ plugins:
   #       interval: 5m
   #       initial: false
   # jobs: {}                  # /job list | /job run <name>
-  # lang: {}                  # /lang list | /lang set <locale>
+  # i18n: {}                  # 插件 manifest 名为 i18n；命令 /lang list | /lang set <locale>
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
   # dice: {}                  # /r 2d6+3

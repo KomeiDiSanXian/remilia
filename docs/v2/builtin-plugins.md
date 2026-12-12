@@ -49,7 +49,7 @@
 | `auditlog` | `/audit tail [n]` | 审计事件追加到 JSONL |
 | `logviewer` | `/logs [n]` | 查看进程日志尾部（内存缓冲） |
 | `messagelog` | `/msglog tail [n]` | 消息记录追加到 JSONL |
-| `lang` | `/lang list\|set <locale>\|reset` | 用户语言偏好 |
+| `lang`（manifest 名 `i18n`） | `/lang list\|set <locale>\|reset`；配置键 `plugins.i18n` | 用户语言偏好 |
 
 ## 其他
 
