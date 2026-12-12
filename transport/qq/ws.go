@@ -2,9 +2,10 @@ package qq
 
 // ws.go 实现 QQ 官方机器人 WebSocket gateway 入站。
 //
-// 协议：GET /gateway 获取 wss 地址 → op10 Hello → op2 Identify →
-// 定时 op1 心跳；op0 Dispatch 转成与 webhook 相同的 {op,t,d} 载荷交给 Decode。
-// 出站仍走 HTTP OpenAPI。
+// 协议：GET /gateway 获取 wss 地址 → op10 Hello → op2 Identify → 定时 op1
+// 心跳；op0 Dispatch 转成与 webhook 相同的 {op,t,d} 载荷交给 Decode。
+// 重连时若保留有 session_id + seq 则发送 op6 Resume，服务端返回 op9（无效
+// 会话）后清空状态并回退 op2 Identify（#219）。出站仍走 HTTP OpenAPI。
 
 import (
 	"context"
@@ -24,10 +25,25 @@ import (
 )
 
 const (
-	qqIntents = 1<<0 | 1<<1 | 1<<9 | 1<<10 | 1<<12 | 1<<18 | 1<<19 |
-		1<<24 | 1<<25 | 1<<26 | 1<<27 | 1<<28 | 1<<29 | 1<<30
-	qqReconnectMin = time.Second
-	qqReconnectMax = time.Minute
+	// defaultIntents 是未显式配置 qq.intents 时的安全默认值（#219）：
+	// 频道基础事件、群/C2C 事件、公域频道消息等非特权订阅。
+	//
+	// 刻意排除的特权 intent（需要平台单独开通，缺失时 gateway 会以 4014
+	// 关闭连接）：
+	//   - 1<<9  GUILD_MESSAGES（私域频道消息）
+	//   - 1<<10 GUILD_MESSAGE_REACTIONS（表情表态）
+	//   - 1<<12 DIRECT_MESSAGE（私信消息）
+	//   - 1<<26 INTERACTION（互动事件）
+	//   - 1<<27 MESSAGE_AUDIT（消息审核）
+	//   - 1<<28 FORUMS_EVENT（论坛事件）
+	//   - 1<<29 AUDIO_ACTION（音频操作）
+	//
+	// 需要这些事件时在配置里显式设置 qq.intents，例如 1<<25|1<<26|1<<30。
+	defaultIntents = 1<<0 | 1<<1 | 1<<18 | 1<<19 | 1<<24 | 1<<25 | 1<<30
+	// privilegedIntents 汇总默认值排除的特权位，供注释、测试与排查引用。
+	privilegedIntents = 1<<9 | 1<<10 | 1<<12 | 1<<26 | 1<<27 | 1<<28 | 1<<29
+	qqReconnectMin    = time.Second
+	qqReconnectMax    = time.Minute
 )
 
 type wsPayload struct {
@@ -38,15 +54,118 @@ type wsPayload struct {
 	ID string           `json:"id,omitempty"`
 }
 
+// wsAuthFrame 是 gateway 鉴权帧：op2 Identify 或 op6 Resume（#219）。
+type wsAuthFrame struct {
+	Op int        `json:"op"`
+	D  wsAuthData `json:"d"`
+}
+
+// wsAuthData 同时承载 Identify 与 Resume 字段，未使用的字段由
+// omitempty/omitzero 省略。
+type wsAuthData struct {
+	Token      string            `json:"token"`
+	Intents    int               `json:"intents,omitzero"`
+	Shard      []int             `json:"shard,omitempty"`
+	Properties map[string]string `json:"properties,omitempty"`
+	SessionID  string            `json:"session_id,omitempty"`
+	Seq        int64             `json:"seq,omitempty"`
+}
+
+// wsSession 保存 gateway 会话的 session_id 与最新序号，跨重连保留以便
+// 用 op6 Resume 补发断线期间的事件（#219）。
+type wsSession struct {
+	mu        sync.Mutex
+	sessionID string
+	seq       atomic.Int64
+}
+
+func (s *wsSession) id() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID
+}
+
+func (s *wsSession) lastSeq() int64 { return s.seq.Load() }
+
+func (s *wsSession) setSeq(seq int64) {
+	if seq > 0 {
+		s.seq.Store(seq)
+	}
+}
+
+// begin 在 READY 时清空旧会话并采用服务端新下发的 session_id/序号。
+func (s *wsSession) begin(sessionID string, seq int64) {
+	s.mu.Lock()
+	s.sessionID = sessionID
+	s.mu.Unlock()
+	s.seq.Store(0)
+	s.setSeq(seq)
+}
+
+// reset 清空会话状态；下次重连将回退到 Identify（op9 无效会话、
+// Resume 未被确认或 READY 重建会话时使用）。
+func (s *wsSession) reset() {
+	s.mu.Lock()
+	s.sessionID = ""
+	s.mu.Unlock()
+	s.seq.Store(0)
+}
+
+// effectiveIntents 返回 Identify 使用的 intent 掩码（#219）：显式配置优先，
+// 否则使用不含特权位的安全默认值。
+func (a *Adapter) effectiveIntents() int {
+	if a.cfg.Intents != 0 {
+		return a.cfg.Intents
+	}
+	return defaultIntents
+}
+
+// identifyFrame 构造首次连接或无效会话后的 op2 Identify 载荷。
+func identifyFrame(token string, intents int) wsAuthFrame {
+	return wsAuthFrame{
+		Op: 2,
+		D: wsAuthData{
+			Token:   "QQBot " + token,
+			Intents: intents,
+			Shard:   []int{0, 1},
+			Properties: map[string]string{
+				"$os": "linux", "$browser": "remilia", "$device": "remilia",
+			},
+		},
+	}
+}
+
+// resumeFrame 构造重连时的 op6 Resume 载荷，携带上次会话的 session_id
+// 与最后收到的序号，避免断线窗口丢事件。
+func resumeFrame(token, sessionID string, seq int64) wsAuthFrame {
+	return wsAuthFrame{
+		Op: 6,
+		D: wsAuthData{
+			Token:     "QQBot " + token,
+			SessionID: sessionID,
+			Seq:       seq,
+		},
+	}
+}
+
+// authFrame 优先复用会话发送 Resume；没有可恢复会话时回退 Identify。
+func authFrame(token string, intents int, session *wsSession) wsAuthFrame {
+	if sessionID := session.id(); sessionID != "" {
+		return resumeFrame(token, sessionID, session.lastSeq())
+	}
+	return identifyFrame(token, intents)
+}
+
 func (a *Adapter) runWS(ctx context.Context, done chan struct{}) {
 	defer close(done)
+	session := &wsSession{}
 	delay := qqReconnectMin
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		started := time.Now()
-		err := a.connectWS(ctx)
+		err := a.connectWS(ctx, session)
 		if ctx.Err() != nil {
 			return
 		}
@@ -68,7 +187,7 @@ func (a *Adapter) runWS(ctx context.Context, done chan struct{}) {
 	}
 }
 
-func (a *Adapter) connectWS(ctx context.Context) error {
+func (a *Adapter) connectWS(ctx context.Context, session *wsSession) (retErr error) {
 	token, err := a.accessToken(ctx)
 	if err != nil {
 		return err
@@ -122,24 +241,22 @@ func (a *Adapter) connectWS(ctx context.Context) error {
 		}
 		return conn.WriteMessage(websocket.TextMessage, raw)
 	}
-	identify := map[string]any{
-		"op": 2,
-		"d": map[string]any{
-			"token":   "QQBot " + token,
-			"intents": qqIntents,
-			"shard":   []int{0, 1},
-			"properties": map[string]string{
-				"$os": "linux", "$browser": "remilia", "$device": "remilia",
-			},
-		},
-	}
-	if err := write(identify); err != nil {
+	auth := authFrame(token, a.effectiveIntents(), session)
+	resuming := auth.Op == 6
+	// Resume 后没有等到 READY/RESUMED 就断开，说明服务端不认这个会话；
+	// 清空状态让下次重连回退 Identify，避免反复 Resume 失败（#219）。
+	acked := false
+	defer func() {
+		if resuming && !acked && retErr != nil {
+			session.reset()
+		}
+	}()
+	if err := write(auth); err != nil {
 		return err
 	}
 
 	hbCtx, cancelHB := context.WithCancel(ctx)
 	defer cancelHB()
-	var lastSeq atomic.Int64
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -149,7 +266,7 @@ func (a *Adapter) connectWS(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				var d any
-				if seq := lastSeq.Load(); seq > 0 {
+				if seq := session.lastSeq(); seq > 0 {
 					d = seq
 				}
 				if err := write(map[string]any{"op": 1, "d": d}); err != nil {
@@ -169,12 +286,23 @@ func (a *Adapter) connectWS(ctx context.Context) error {
 		if err := jsonx.Unmarshal(raw, &frame); err != nil {
 			continue
 		}
-		if frame.S > 0 {
-			lastSeq.Store(frame.S)
-		}
+		session.setSeq(frame.S)
 		switch frame.Op {
 		case 0:
-			if frame.T == "" || frame.T == "READY" || frame.T == "RESUMED" {
+			switch frame.T {
+			case "READY":
+				// 新会话：清空旧状态并记录 READY 下发的 session_id（#219）。
+				var ready struct {
+					SessionID string `json:"session_id"`
+				}
+				_ = jsonx.Unmarshal(frame.D, &ready)
+				session.begin(ready.SessionID, frame.S)
+				acked = true
+				continue
+			case "RESUMED":
+				acked = true
+				continue
+			case "":
 				continue
 			}
 			payload, err := jsonx.Marshal(frame)
@@ -187,8 +315,13 @@ func (a *Adapter) connectWS(ctx context.Context) error {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		case 7, 9:
+		case 7:
+			// op7 要求重连：保留 session_id/seq，下次连接用 Resume 续上。
 			return errors.New("qq: ws reconnect requested")
+		case 9:
+			// op9 无效会话：丢弃 session_id/seq，下次重连回退 Identify。
+			session.reset()
+			return errors.New("qq: ws invalid session")
 		case 10:
 			// 服务端重新下发 Hello：继续使用当前连接即可。
 		}
