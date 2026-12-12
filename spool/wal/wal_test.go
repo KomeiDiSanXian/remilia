@@ -1,13 +1,16 @@
 package wal
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -306,6 +309,423 @@ func TestConcurrentAppendUniqueAndReplay(t *testing.T) {
 	}
 	if count != n {
 		t.Fatalf("replayed = %d, want %d", count, n)
+	}
+}
+
+// #200：appendCh 满（flusher 卡在 fsync）时，Append 必须响应 ctx 取消，
+// 而不是一直等队列腾空。
+func TestAppendCancelWhileQueueFull(t *testing.T) {
+	// 不启动 flusher，直接把队列塞满后验证取消路径。
+	w := &WAL{
+		byReceipt: make(map[transport.Receipt]*entry),
+		appendCh:  make(chan *appendRequest, 1),
+		stopCh:    make(chan struct{}),
+	}
+	w.appendCh <- &appendRequest{delivery: delivery("occupied"), result: make(chan appendResult, 1)}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := w.Append(ctx, delivery("blocked"))
+		done <- err
+	}()
+	<-started
+	// 让 Append 走到 select 的发送分支后再取消。
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Append err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Append blocked on full queue despite canceled context (#200)")
+	}
+}
+
+// largeDelivery 构造带指定 payload 大小的 delivery，便于把 WAL 写到回收阈值。
+func largeDelivery(receipt string, size int) transport.Delivery {
+	d := delivery(receipt)
+	d.Raw.Payload = bytes.Repeat([]byte("x"), size)
+	return d
+}
+
+// commitAll 按 Seq 顺序提交 receipt("r-<i>") 形式的记录。
+func commitAll(t *testing.T, w *WAL, n int) {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < n; i++ {
+		if err := w.Commit(ctx, transport.Receipt(fmt.Sprintf("r-%d", i))); err != nil {
+			t.Fatalf("Commit(r-%d): %v", i, err)
+		}
+	}
+}
+
+func walLogSize(t *testing.T, dir string) int64 {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		t.Fatalf("Stat wal.log: %v", err)
+	}
+	return info.Size()
+}
+
+// #213：大量追加并全部提交后，entries/byReceipt/wal.log 都必须被回收；
+// 清空日志后重开，Seq 仍从持久化水位之后继续。
+func TestCommittedRecordsReclaimed(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// 调小阈值，让测试中的提交能触发多次压缩；阈值小于单条记录，
+	// 保证最后一次提交也能把仅剩的已提交记录回收干净。
+	w.mu.Lock()
+	w.compactBytes = 1 << 10
+	w.maxBytes = 1 << 20
+	w.mu.Unlock()
+
+	const n = 64
+	for i := 0; i < n; i++ {
+		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 4<<10)); err != nil {
+			t.Fatalf("Append(r-%d): %v", i, err)
+		}
+	}
+	if size := walLogSize(t, dir); size < int64(n*4<<10) {
+		t.Fatalf("wal.log = %d bytes, want at least %d before commit", size, n*4<<10)
+	}
+	commitAll(t, w, n)
+
+	w.mu.Lock()
+	entries, receipts, logBytes := len(w.entries), len(w.byReceipt), w.logBytes
+	w.mu.Unlock()
+	if entries != 0 || receipts != 0 {
+		t.Fatalf("committed entries retained: entries=%d byReceipt=%d", entries, receipts)
+	}
+	if logBytes != 0 {
+		t.Fatalf("logBytes = %d, want 0 after reclaim", logBytes)
+	}
+	if size := walLogSize(t, dir); size != 0 {
+		t.Fatalf("wal.log = %d bytes, want 0 after reclaim", size)
+	}
+	if stats := w.Stats(); stats.Pending != 0 {
+		t.Fatalf("pending = %d, want 0", stats.Pending)
+	}
+
+	// 日志清空后不能复用已提交的 Seq：commit.json 的 next 必须生效。
+	stored, err := w.Append(ctx, delivery("after"))
+	if err != nil {
+		t.Fatalf("Append after reclaim: %v", err)
+	}
+	if stored.Seq != n+1 {
+		t.Fatalf("seq after reclaim = %d, want %d", stored.Seq, n+1)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	items, err := w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 1 || items[0].Receipt != "after" || items[0].Seq != n+1 {
+		t.Fatalf("after reopen = %+v, want receipt=after seq=%d", items, n+1)
+	}
+}
+
+// #213：压缩只能回收水位以内的记录，未提交记录必须保留且能在重开后 replay。
+func TestCompactionKeepsUncommittedAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	w.mu.Lock()
+	w.compactBytes = 16 << 10
+	w.maxBytes = 1 << 20
+	w.mu.Unlock()
+
+	const total, committed = 40, 32
+	for i := 0; i < total; i++ {
+		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 2<<10)); err != nil {
+			t.Fatalf("Append(r-%d): %v", i, err)
+		}
+	}
+	commitAll(t, w, committed)
+
+	w.mu.Lock()
+	remaining, receipts := len(w.entries), len(w.byReceipt)
+	w.mu.Unlock()
+	if remaining >= total {
+		t.Fatalf("entries = %d, want < %d after compaction", remaining, total)
+	}
+	if remaining < total-committed {
+		t.Fatalf("entries = %d, want at least %d uncommitted records", remaining, total-committed)
+	}
+	if receipts != remaining {
+		t.Fatalf("byReceipt = %d, want %d", receipts, remaining)
+	}
+	if stats := w.Stats(); stats.Pending != total-committed {
+		t.Fatalf("pending = %d, want %d", stats.Pending, total-committed)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	if stats := w.Stats(); stats.Pending != total-committed {
+		t.Fatalf("pending after reopen = %d, want %d", stats.Pending, total-committed)
+	}
+	ch, err := w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var got []string
+	for d := range ch {
+		got = append(got, string(d.Receipt))
+	}
+	if len(got) != total-committed {
+		t.Fatalf("replayed = %d, want %d (%v)", len(got), total-committed, got)
+	}
+	for i, receipt := range got {
+		want := fmt.Sprintf("r-%d", committed+i)
+		if receipt != want {
+			t.Fatalf("replay[%d] = %s, want %s", i, receipt, want)
+		}
+	}
+	stored, err := w.Append(ctx, delivery("after"))
+	if err != nil {
+		t.Fatalf("Append after reopen: %v", err)
+	}
+	if stored.Seq != total+1 {
+		t.Fatalf("seq after reopen = %d, want %d", stored.Seq, total+1)
+	}
+}
+
+// #213：未提交记录占满配额时返回 ErrQuotaExceeded，且不能产生 Seq 空洞。
+func TestAppendQuotaExceeded(t *testing.T) {
+	ctx := context.Background()
+	w, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer w.Close()
+	w.mu.Lock()
+	w.maxBytes = 8 << 10
+	w.compactBytes = 1 << 30 // 不触发压缩，模拟消费端长期不 commit
+	w.mu.Unlock()
+
+	if _, err := w.Append(ctx, largeDelivery("r-0", 4<<10)); err != nil {
+		t.Fatalf("Append r-0: %v", err)
+	}
+	if _, err := w.Append(ctx, largeDelivery("r-1", 4<<10)); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("Append over quota = %v, want ErrQuotaExceeded", err)
+	}
+	ch, err := w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	count := 0
+	for range ch {
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("replay after quota rejection = %d, want 1", count)
+	}
+
+	// 配额恢复后，被拒绝的记录不得留下空洞：新记录应拿到连续 Seq。
+	w.mu.Lock()
+	w.maxBytes = 1 << 20
+	w.mu.Unlock()
+	stored, err := w.Append(ctx, largeDelivery("r-1", 4<<10))
+	if err != nil {
+		t.Fatalf("Append after quota increase: %v", err)
+	}
+	if stored.Seq != 2 {
+		t.Fatalf("seq after quota rejection = %d, want 2", stored.Seq)
+	}
+}
+
+// #213：追加触发配额时应先回收已提交记录，而不是直接拒绝。
+func TestAppendAtQuotaReclaimsCommitted(t *testing.T) {
+	ctx := context.Background()
+	w, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer w.Close()
+	w.mu.Lock()
+	w.maxBytes = 16 << 10
+	w.compactBytes = 1 << 30 // 提交时不压缩，强制走配额回收路径
+	w.mu.Unlock()
+
+	for _, r := range []string{"r-0", "r-1"} {
+		if _, err := w.Append(ctx, largeDelivery(r, 4<<10)); err != nil {
+			t.Fatalf("Append(%s): %v", r, err)
+		}
+	}
+	if err := w.Commit(ctx, "r-0"); err != nil {
+		t.Fatalf("Commit r-0: %v", err)
+	}
+	// 第三次追加会超过配额；压缩已提交的 r-0 后应成功。
+	if _, err := w.Append(ctx, largeDelivery("r-2", 4<<10)); err != nil {
+		t.Fatalf("Append at quota: %v", err)
+	}
+	w.mu.Lock()
+	entries, receipts, logBytes := len(w.entries), len(w.byReceipt), w.logBytes
+	limit := w.maxBytes
+	w.mu.Unlock()
+	if entries != 2 || receipts != 2 {
+		t.Fatalf("entries=%d byReceipt=%d, want 2 (r-1, r-2)", entries, receipts)
+	}
+	if logBytes > limit {
+		t.Fatalf("logBytes = %d, want <= quota %d", logBytes, limit)
+	}
+}
+
+// #213：重启时应回收旧日志中已提交的记录，且 Seq 继续单调递增。
+func TestOpenReclaimsCommittedRecords(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	w.mu.Lock()
+	w.compactBytes = 1 << 30 // 关闭提交时压缩，模拟旧版本留下的日志
+	w.maxBytes = 1 << 40
+	w.mu.Unlock()
+
+	const n = 24
+	for i := 0; i < n; i++ {
+		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 64<<10)); err != nil {
+			t.Fatalf("Append(r-%d): %v", i, err)
+		}
+	}
+	commitAll(t, w, n)
+	w.mu.Lock()
+	entries := len(w.entries)
+	w.mu.Unlock()
+	if entries != n {
+		t.Fatalf("entries = %d, want %d with compaction disabled", entries, n)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 默认阈值下重开：已提交记录超过 1MiB，应在 Open 时被回收。
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	w.mu.Lock()
+	entries, logBytes := len(w.entries), w.logBytes
+	w.mu.Unlock()
+	if entries != 0 || logBytes != 0 {
+		t.Fatalf("after reopen entries=%d logBytes=%d, want 0/0", entries, logBytes)
+	}
+	stored, err := w.Append(ctx, delivery("after"))
+	if err != nil {
+		t.Fatalf("Append after reopen: %v", err)
+	}
+	if stored.Seq != n+1 {
+		t.Fatalf("seq after reopen = %d, want %d", stored.Seq, n+1)
+	}
+}
+
+// #213：Open 必须能从压缩中断留下的 wal.log.bak 恢复，并清理 tmp/bak 残留。
+func TestRecoverInterruptedCompactionFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, r := range []string{"a", "b"} {
+		if _, err := w.Append(ctx, delivery(r)); err != nil {
+			t.Fatalf("Append(%s): %v", r, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	logPath := filepath.Join(dir, "wal.log")
+
+	// 模拟崩溃：旧日志已 rename 为 bak，新日志尚未换入。
+	if err := os.Rename(logPath, logPath+".bak"); err != nil {
+		t.Fatalf("rename log to bak: %v", err)
+	}
+	if err := os.WriteFile(logPath+".tmp", []byte("partial"), 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Open after interrupted compact: %v", err)
+	}
+	items, err := w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("recovered items = %d, want 2", len(items))
+	}
+	for _, leftover := range []string{logPath + ".bak", logPath + ".tmp"} {
+		if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("leftover %s not cleaned up: %v", leftover, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close after recover: %v", err)
+	}
+
+	// 模拟崩溃：新日志已换入，但 bak/tmp 尚未清理；wal.log 必须是权威文件。
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := w.Append(ctx, delivery("c")); err != nil {
+		t.Fatalf("Append c: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.WriteFile(logPath+".bak", []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale bak: %v", err)
+	}
+	if err := os.WriteFile(logPath+".tmp", []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale tmp: %v", err)
+	}
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Open with stale leftovers: %v", err)
+	}
+	defer w.Close()
+	items, err = w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("items = %d, want 3", len(items))
+	}
+	for _, leftover := range []string{logPath + ".bak", logPath + ".tmp"} {
+		if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("leftover %s not cleaned up: %v", leftover, err)
+		}
 	}
 }
 
