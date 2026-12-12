@@ -545,3 +545,14 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 func (a *Adapter) APIURL(method string) string {
 	return a.cfg.BaseURL + "/bot<token>/" + url.PathEscape(method)
 }
+
+// Capabilities 实现 transport.CapabilityReporter。
+func (a *Adapter) Capabilities() transport.Capabilities {
+	return transport.Capabilities{
+		Actions:       transport.CapSend | transport.CapEdit | transport.CapDelete | transport.CapReact,
+		MaxTextBytes:  4096,
+		MaxMediaBytes: 50 << 20,
+		MediaUpload:   true,
+		MultiMedia:    false,
+	}
+}

@@ -75,13 +75,19 @@ const (
 
 // Segment 是跨平台消息段。
 type Segment struct {
-	Type      SegmentType                 `json:"type"`
-	Text      string                      `json:"text,omitempty"`
-	URL       string                      `json:"url,omitempty"`
-	Name      string                      `json:"name,omitempty"`
-	ReplyToID string                      `json:"reply_to_id,omitempty"`
-	UserID    string                      `json:"user_id,omitempty"`
-	Extra     map[string]jsonx.RawMessage `json:"extra,omitempty"`
+	Type      SegmentType `json:"type"`
+	Text      string      `json:"text,omitempty"`
+	URL       string      `json:"url,omitempty"`
+	Name      string      `json:"name,omitempty"`
+	ReplyToID string      `json:"reply_to_id,omitempty"`
+	UserID    string      `json:"user_id,omitempty"`
+	// MediaID 是平台上传后的媒体 ID（QQ/WeChat/Discord/Satori 等）。
+	MediaID string `json:"media_id,omitempty"`
+	// MIME 是媒体类型，如 image/png。
+	MIME string `json:"mime,omitempty"`
+	// Size 是媒体字节数。
+	Size  int64                       `json:"size,omitempty"`
+	Extra map[string]jsonx.RawMessage `json:"extra,omitempty"`
 }
 
 // Chat 是会话标识。
