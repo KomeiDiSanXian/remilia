@@ -106,6 +106,8 @@ type Plugin struct {
 	users      map[string]userEntry
 	denyChats  map[string]bool
 	allowChats map[string]bool
+	// audit 写入结构化审计记录；未启用 auditlog 时为 nil（空操作）。
+	audit func(plugin.AuditRecord)
 }
 
 // New 返回插件工厂描述符。
@@ -143,6 +145,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		users:      make(map[string]userEntry),
 		denyChats:  make(map[string]bool),
 		allowChats: make(map[string]bool),
+		audit:      pctx.Audit,
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
@@ -287,12 +290,14 @@ func (p *Plugin) registerCommand() {
 			if !ok {
 				return c.Reply(textSegment("用户 " + id + " 不在名单中；请先用 deny-user 或 allow-user 添加。"))
 			}
+			p.auditChange(c, "acl.remark", map[string]any{"id": id, "remark": remark})
 			return c.Reply(textSegment("已更新用户 " + id + " 的备注。"))
 		case "clear-allow":
 			// #223：清空仅允许会话并关闭会话白名单，恢复“只按名单拦截”。
 			if err := p.clearAllow(c.Context()); err != nil {
 				return err
 			}
+			p.auditChange(c, "acl.clear-allow", map[string]any{"op": "clear-allow"})
 			return c.Reply(textSegment("已清空仅允许会话，会话白名单已关闭。"))
 		case "deny-user", "allow-user", "remove-user", "deny-chat", "allow-chat", "remove-chat":
 			if len(args) < 2 {
@@ -303,6 +308,7 @@ func (p *Plugin) registerCommand() {
 			if err != nil {
 				return err
 			}
+			p.auditChange(c, "acl."+args[0], map[string]any{"op": args[0], "id": id})
 			return c.Reply(textSegment(msg))
 		default:
 			return c.Reply(textSegment("未知子命令：" + args[0] + "；用法：" + def.Usage))
@@ -334,9 +340,13 @@ func (p *Plugin) handleMode(c *engine.Context, args []string) error {
 	if !ok {
 		return c.Reply(textSegment("无效模式：" + args[0] + "；可用：disabled, blacklist, whitelist"))
 	}
+	p.mu.RLock()
+	previous := p.mode
+	p.mu.RUnlock()
 	if err := p.setMode(c.Context(), mode); err != nil {
 		return err
 	}
+	p.auditChange(c, "acl.mode", map[string]any{"mode": mode.String(), "previous": previous.String()})
 	return c.Reply(textSegment(p.modeReply(mode)))
 }
 
@@ -374,6 +384,12 @@ func (p *Plugin) handleClear(c *engine.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	p.auditChange(c, "acl.clear", map[string]any{
+		"target": target,
+		"users":  users,
+		"chats":  chats,
+		"allows": allows,
+	})
 	var msg string
 	switch target {
 	case "chats", "chat":
@@ -643,6 +659,23 @@ func (p *Plugin) stats() string {
 	fmt.Fprintf(&b, "拒绝会话：%d\n", len(p.denyChats))
 	fmt.Fprintf(&b, "仅允许会话：%d（%s）", len(p.allowChats), allowHint)
 	return b.String()
+}
+
+// auditChange 记录一次成功的 ACL 变更（#168）；未启用 auditlog 时是空操作。
+func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]any) {
+	if p.audit == nil {
+		return
+	}
+	ev := c.Event()
+	p.audit(plugin.AuditRecord{
+		Time:    time.Now().UTC(),
+		UserID:  ev.Sender.ID,
+		ChatID:  ev.Chat.ID,
+		Action:  action,
+		Content: strings.TrimSpace(event.Content(ev)),
+		Account: ev.AccountRef().Key(),
+		Meta:    meta,
+	})
 }
 
 // load 读取 state；旧版本没有 acl/mode key，此时沿用默认黑名单模式。
