@@ -178,13 +178,16 @@ func TTLCAS(t *testing.T, newStore Factory) {
 		t.Fatalf("Get after create TTL = %v, want ErrNotFound", err)
 	}
 
-	if ok, err := state.CASWithTTL(ctx, s, "ttl", "k", nil, []byte("v1"), 150*time.Millisecond); err != nil || !ok {
+	// 给 recreate 留出足够窗口：CI 的 -race/并行构建可能让两步之间超过 150ms，
+	// 导致 CAS 因 TTL 已过期而失败（假阴性）。刷新后等待超过旧 TTL 以证明 TTL
+	// 确实被刷新，而不是保留了旧值。
+	if ok, err := state.CASWithTTL(ctx, s, "ttl", "k", nil, []byte("v1"), 2*time.Second); err != nil || !ok {
 		t.Fatalf("recreate = %v, %v", ok, err)
 	}
 	if ok, err := state.CASWithTTL(ctx, s, "ttl", "k", []byte("v1"), []byte("v2"), time.Hour); err != nil || !ok {
 		t.Fatalf("refresh = %v, %v", ok, err)
 	}
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(2200 * time.Millisecond)
 	got, err := s.Get(ctx, "ttl", "k")
 	if err != nil || string(got) != "v2" {
 		t.Fatalf("Get after TTL refresh = %q, %v; want v2 alive", got, err)
