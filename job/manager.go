@@ -346,10 +346,7 @@ func (m *Manager) finishRun(e *entry, seq int64, runErr error, attempts int) {
 	e.cancel = nil
 	e.attempts = attempts
 	e.lastEnd = m.now()
-	e.lastDuration = e.lastEnd.Sub(e.lastStart)
-	if e.lastDuration < 0 {
-		e.lastDuration = 0
-	}
+	e.lastDuration = max(e.lastEnd.Sub(e.lastStart), 0)
 	e.hasRun = true
 	e.runs++
 	e.lastSuccess = runErr == nil

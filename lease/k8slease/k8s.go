@@ -188,11 +188,8 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	if ttl <= 0 {
 		return lease.Lease{}, errors.New("k8slease: ttl must be positive")
 	}
-	seconds := int32((ttl + time.Second - 1) / time.Second)
-	if seconds < 1 {
-		seconds = 1
-	}
-	for attempt := 0; attempt < 5; attempt++ {
+	seconds := max(int32((ttl+time.Second-1)/time.Second), 1)
+	for range 5 {
 		obj, code, err := a.get(ctx, key)
 		if err != nil {
 			return lease.Lease{}, err

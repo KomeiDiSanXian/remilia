@@ -281,7 +281,7 @@ func TestQQSeqCacheBounded(t *testing.T) {
 	a.seqTTL = time.Hour
 	a.seqs = make(map[string]*seqEntry, maxSeqEntries)
 	now := time.Now()
-	for i := 0; i < maxSeqEntries; i++ {
+	for i := range maxSeqEntries {
 		a.seqs[fmt.Sprintf("old-%d", i)] = &seqEntry{
 			seq:     1,
 			expires: now.Add(time.Duration(i) * time.Millisecond),

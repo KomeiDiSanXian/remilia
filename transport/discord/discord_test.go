@@ -249,8 +249,7 @@ func TestInteractionsMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -573,7 +572,7 @@ func TestCallbackTicketsArePruned(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	a.tickets = ttlmap.New(time.Minute, 8, func() time.Time { return now })
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		a.putTicket(fmt.Sprintf("dc:%d", i), fmt.Sprintf("tok%d", i))
 	}
 	if got := a.ticket("dc:3"); got != "tok3" {
@@ -588,7 +587,7 @@ func TestCallbackTicketsArePruned(t *testing.T) {
 		t.Fatalf("expired ticket = %q, want empty", got)
 	}
 
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		a.putTicket(fmt.Sprintf("dc:bulk:%d", i), "tok")
 	}
 	if got := a.tickets.Len(); got > 8 {

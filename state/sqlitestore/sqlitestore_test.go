@@ -223,7 +223,7 @@ func TestListSweepIsBounded(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	ctx := context.Background()
 	const total = listSweepLimit + 10
-	for i := 0; i < total; i++ {
+	for i := range total {
 		key := "dead-" + strconv.Itoa(i)
 		if err := s.Put(ctx, "ns", key, []byte("x"), state.WithTTL(10*time.Millisecond)); err != nil {
 			t.Fatalf("Put %s: %v", key, err)

@@ -599,8 +599,8 @@ func grantMatches(have, required string) bool {
 	if strings.HasSuffix(have, ".*") && strings.HasPrefix(required, strings.TrimSuffix(have, "*")) {
 		return true
 	}
-	if strings.HasSuffix(have, ":*") {
-		base := strings.TrimSuffix(have, ":*")
+	if before, ok := strings.CutSuffix(have, ":*"); ok {
+		base := before
 		return required == base || strings.HasPrefix(required, base+":")
 	}
 	return false

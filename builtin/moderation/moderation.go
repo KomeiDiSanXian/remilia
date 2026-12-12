@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,8 +78,8 @@ func (r *chatRing) push(m trackedMessage, now time.Time) {
 func (r *chatRing) recent() []trackedMessage {
 	out := make([]trackedMessage, 0, len(r.items))
 	if len(r.items) < trackCapacity {
-		for i := len(r.items) - 1; i >= 0; i-- {
-			out = append(out, r.items[i])
+		for _, v := range slices.Backward(r.items) {
+			out = append(out, v)
 		}
 		return out
 	}
@@ -106,8 +107,8 @@ func (r *chatRing) forget(ids map[string]bool) {
 	}
 	// 按从旧到新写回，保持环绕索引的既有语义。
 	r.items = r.items[:0]
-	for i := len(kept) - 1; i >= 0; i-- {
-		r.items = append(r.items, kept[i])
+	for _, k := range slices.Backward(kept) {
+		r.items = append(r.items, k)
 	}
 	r.next = 0
 }
@@ -547,10 +548,7 @@ func formatWarnings(who string, records []warning) string {
 	if len(records) == 0 {
 		return who + " 暂无警告记录。"
 	}
-	start := len(records) - warningsShown
-	if start < 0 {
-		start = 0
-	}
+	start := max(len(records)-warningsShown, 0)
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s 共有 %d 条警告：", who, len(records))
 	for i := start; i < len(records); i++ {

@@ -65,7 +65,7 @@ func TestAntispamDeletesAndWarns(t *testing.T) {
 	eng, h := newHost(t)
 	em := &emitter{}
 	ctx := engine.WithEmitter(context.Background(), em)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := eng.Process(ctx, ev("g", "u1", "spam", event.GroupRoleMember)); err != nil {
 			t.Fatalf("Process %d: %v", i, err)
 		}
@@ -89,7 +89,7 @@ func TestAntispamDeletesAndWarns(t *testing.T) {
 		t.Fatalf("off: %v", err)
 	}
 	em.effects = nil
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := eng.Process(ctx, ev("g", "u2", "spam", event.GroupRoleMember)); err != nil {
 			t.Fatalf("post-off %d: %v", i, err)
 		}

@@ -22,7 +22,7 @@ func BenchmarkParityStore(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			for i := 0; i < n; i++ {
+			for i := range n {
 				key := fmt.Sprintf("key:%06d", i)
 				if err := s.Put(ctx, "bench", key, []byte("value-0123456789"), state.WithTTL(0)); err != nil {
 					b.Fatal(err)
@@ -42,7 +42,7 @@ func BenchmarkParityStore(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			for i := 0; i < n; i++ {
+			for i := range n {
 				key := fmt.Sprintf("key:%06d", i)
 				if err := s.Put(ctx, "bench", key, []byte("value-0123456789")); err != nil {
 					b.Fatal(err)

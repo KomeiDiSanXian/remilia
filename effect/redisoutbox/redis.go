@@ -537,10 +537,7 @@ func (o *Outbox) dispatchOnce() {
 	// 固定扫描前 2*Workers 个会让退避中的 shard 长期占住窗口，后面的 shard
 	// 永远得不到调度。这里分页扫描，跳过 in-flight/退避项，直到凑够可派发
 	// 数量或 active 集合耗尽。
-	pageSize := int64(o.cfg.Workers * 2)
-	if pageSize < dispatchPageMin {
-		pageSize = dispatchPageMin
-	}
+	pageSize := max(int64(o.cfg.Workers*2), dispatchPageMin)
 	if pageSize > dispatchPageMax {
 		pageSize = dispatchPageMax
 	}
@@ -847,7 +844,7 @@ func defaultInstanceID() string {
 	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b[:]))
 }
 
-func toInt(v interface{}) int64 {
+func toInt(v any) int64 {
 	switch n := v.(type) {
 	case int64:
 		return n

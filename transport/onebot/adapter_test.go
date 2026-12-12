@@ -176,8 +176,7 @@ func TestParseCQCodeStringSegments(t *testing.T) {
 
 func TestSourceRecvAndSinkSend(t *testing.T) {
 	a := testAdapter(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -284,8 +283,7 @@ func TestAccessTokenRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -399,8 +397,7 @@ func TestForwardWSConnectRecvSend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -446,8 +443,7 @@ func TestHTTPPostMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

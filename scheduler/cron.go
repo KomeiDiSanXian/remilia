@@ -97,7 +97,7 @@ func parseCronField(raw, name string, min, max int, normalize func(int) int) (cr
 		return cronField{}, fmt.Errorf("field %s is empty", name)
 	}
 	out := cronField{star: raw == "*"}
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		if part == "" {
 			return cronField{}, fmt.Errorf("empty list element in %q", raw)
 		}

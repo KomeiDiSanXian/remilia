@@ -22,7 +22,7 @@ func TestOnceMatcherRunsExactlyOnce(t *testing.T) {
 			return nil
 		})
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/once")); err != nil {
 			t.Fatalf("Process %d: %v", i, err)
 		}
@@ -159,7 +159,7 @@ func TestOnceMatcherConcurrentProcessRunsOnce(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(goroutines)
-	for i := 0; i < goroutines; i++ {
+	for range goroutines {
 		go func() {
 			defer wg.Done()
 			<-start

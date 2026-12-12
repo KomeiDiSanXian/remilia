@@ -303,7 +303,7 @@ func (m *Manager) Begin(ctx context.Context, c *engine.Context, machine string) 
 // CAS 写入；并发到达的旧 End 只能写入更低代数的墓碑，无法遮蔽新会话。
 func (m *Manager) begin(ctx context.Context, s *Session, ttl time.Duration) error {
 	k := key(s)
-	for attempt := 0; attempt < casRetries; attempt++ {
+	for range casRetries {
 		old, gen, err := m.storedSession(ctx, k)
 		if err != nil {
 			return err
@@ -374,7 +374,7 @@ func (m *Manager) End(ctx context.Context, s *Session) error {
 	if err := m.store.Put(ctx, endNamespace, k, tomb, state.WithTTL(m.tombstoneTTL(s.Machine))); err != nil {
 		return err
 	}
-	for attempt := 0; attempt < casRetries; attempt++ {
+	for range casRetries {
 		ok, err := state.DeleteIf(ctx, m.store, namespace, k, old)
 		if err != nil {
 			return err
@@ -498,7 +498,7 @@ func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error
 	if err != nil {
 		return err
 	}
-	for attempt := 0; attempt < casRetries; attempt++ {
+	for range casRetries {
 		old, gen, err := m.storedSession(ctx, k)
 		if err != nil {
 			m.cacheDelete(k)

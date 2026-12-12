@@ -261,11 +261,9 @@ func (a *Adapter) Connect(parent context.Context) error {
 	a.addr = ln.Addr().String()
 	ctx := a.ctx
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
+	a.wg.Go(func() {
 		_ = srv.Serve(ln)
-	}()
+	})
 	go func() {
 		<-ctx.Done()
 		_ = a.closeServer()
@@ -288,11 +286,9 @@ func (a *Adapter) startHTTPPost() error {
 	a.addr = ln.Addr().String()
 	ctx := a.ctx
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
+	a.wg.Go(func() {
 		_ = srv.Serve(ln)
-	}()
+	})
 	go func() {
 		<-ctx.Done()
 		_ = a.closeServer()
@@ -521,9 +517,7 @@ func (a *Adapter) scheduleReconnect() {
 	}
 	a.reconnecting = true
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
+	a.wg.Go(func() {
 		defer func() {
 			a.mu.Lock()
 			a.reconnecting = false
@@ -558,7 +552,7 @@ func (a *Adapter) scheduleReconnect() {
 			go a.readLoop(conn)
 			return
 		}
-	}()
+	})
 }
 
 func (a *Adapter) authorized(r *http.Request) bool {
@@ -1024,13 +1018,13 @@ func parseCQCode(text string) []segment {
 			out = appendCQText(out, text[:start])
 		}
 		rest := text[start+len("[CQ:"):]
-		end := strings.IndexByte(rest, ']')
-		if end < 0 {
+		before, after, ok := strings.Cut(rest, "]")
+		if !ok {
 			// 缺少右括号时按普通文本处理，避免吞掉后续内容。
 			return appendCQText(out, text[start:])
 		}
-		body := rest[:end]
-		text = rest[end+1:]
+		body := before
+		text = after
 		typ, attrs := parseCQBody(body)
 		switch strings.ToLower(typ) {
 		case "text":

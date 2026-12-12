@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -758,8 +759,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 }
 
 func handlerError(m *Matcher, ev event.Event, err error) error {
-	var he *HandlerError
-	if errors.As(err, &he) {
+	if _, ok := errors.AsType[*HandlerError](err); ok {
 		return err
 	}
 	return &HandlerError{
@@ -770,8 +770,8 @@ func handlerError(m *Matcher, ev event.Event, err error) error {
 }
 
 func compose(h Handler, mws []Middleware) Handler {
-	for i := len(mws) - 1; i >= 0; i-- {
-		h = mws[i](h)
+	for _, mw := range slices.Backward(mws) {
+		h = mw(h)
 	}
 	return h
 }

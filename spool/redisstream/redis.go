@@ -267,7 +267,7 @@ func (s *Spool) Append(ctx context.Context, d transport.Delivery) (spool.Stored,
 	return spool.Stored{Receipt: d.Receipt, Seq: seq, Pos: transport.Pos(pos)}, nil
 }
 
-func parseAppendResult(res []interface{}) (bool, uint64, string, error) {
+func parseAppendResult(res []any) (bool, uint64, string, error) {
 	if len(res) != 3 {
 		return false, 0, "", fmt.Errorf("redisstream: unexpected append result %v", res)
 	}
@@ -395,10 +395,7 @@ func historyStart(from time.Time) string {
 	if from.IsZero() {
 		return "-"
 	}
-	ms := from.Add(-historyBoundSlack).UnixMilli()
-	if ms < 0 {
-		ms = 0
-	}
+	ms := max(from.Add(-historyBoundSlack).UnixMilli(), 0)
 	return strconv.FormatInt(ms, 10)
 }
 
@@ -407,10 +404,7 @@ func historyEnd(to time.Time) string {
 	if to.IsZero() {
 		return "+"
 	}
-	ms := to.Add(historyBoundSlack).UnixMilli()
-	if ms < 0 {
-		ms = 0
-	}
+	ms := max(to.Add(historyBoundSlack).UnixMilli(), 0)
 	return strconv.FormatInt(ms, 10)
 }
 
@@ -573,7 +567,7 @@ func streamIDMillis(id string) (int64, error) {
 	return strconv.ParseInt(ms, 10, 64)
 }
 
-func toInt(v interface{}) int64 {
+func toInt(v any) int64 {
 	switch n := v.(type) {
 	case int64:
 		return n
