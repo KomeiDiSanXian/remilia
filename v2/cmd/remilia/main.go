@@ -14,14 +14,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/dlq"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
@@ -95,7 +101,15 @@ func run() error {
 	}
 
 	registry := plugin.NewRegistry()
-	for _, pluginFactory := range []plugin.Factory{ping.New, permission.New, help.New} {
+	for _, pluginFactory := range []plugin.Factory{
+		about.New,
+		autoresponder.New,
+		customcommands.New,
+		help.New,
+		permission.New,
+		ping.New,
+		welcome.New,
+	} {
 		if err := registry.Register(pluginFactory); err != nil {
 			return fmt.Errorf("plugin register: %w", err)
 		}
@@ -308,6 +322,15 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	// 共享后端（Redis）必须按账号隔离 namespace；文件后端多一层前缀也无害。
 	st = state.Scoped(st, account.Key())
 
+	deadLetter, closeDLQ, err := buildDLQ(cfg, ac)
+	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+
 	eng := engine.New()
 	fsmMgr := fsm.New(st)
 	sched := scheduler.New(scheduler.WithOnError(func(name string, err error) {
@@ -328,12 +351,14 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	})
 	if err != nil {
 		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
 	}
 	if err := fsmMgr.Attach(eng); err != nil {
 		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -342,6 +367,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	sentStore, closeSent, err := buildSentStore(ctx, cfg)
 	if err != nil {
 		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, fmt.Errorf("sent store: %w", err)
@@ -399,6 +425,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = host.Stop(context.Background())
 		_ = closeSent()
 		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -421,12 +448,14 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		DispatchQueueSize: 1024,
 		ReplayOnStart:     &replay,
 		CloseOutbox:       true,
+		DeadLetter:        deadLetter,
 		OnStop: func(ctx context.Context) error {
 			spoolErr := closeSpool()
 			dedupErr := closeDedup()
 			sentErr := closeSent()
 			stateErr := closeState()
-			return errors.Join(spoolErr, dedupErr, sentErr, stateErr)
+			dlqErr := closeDLQ()
+			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
 		},
 		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
@@ -435,6 +464,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = host.Stop(context.Background())
 		_ = closeSent()
 		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -444,6 +474,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = host.Stop(context.Background())
 		_ = closeSent()
 		_ = closeState()
+		_ = closeDLQ()
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -606,7 +637,9 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 	case "onebot":
 		a, err := onebot.New(onebot.Config{
 			Account:     account,
+			Mode:        ac.OneBot.Mode,
 			ListenAddr:  ac.OneBot.Listen,
+			WSURL:       ac.OneBot.WSURL,
 			Path:        ac.OneBot.Path,
 			AccessToken: ac.OneBot.Token,
 			APITimeout:  10 * time.Second,
@@ -629,4 +662,16 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 	default:
 		return nil, nil, nil, fmt.Errorf("unsupported platform %q", ac.Platform)
 	}
+}
+
+func buildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event, error) error, func() error, error) {
+	dir := cfg.accountDLQDir(ac)
+	if dir == "" {
+		return nil, func() error { return nil }, nil
+	}
+	f, err := dlq.Open(filepath.Join(dir, "handler.jsonl"))
+	if err != nil {
+		return nil, nil, err
+	}
+	return f.Append, f.Close, nil
 }

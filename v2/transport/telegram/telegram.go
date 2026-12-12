@@ -330,6 +330,7 @@ func fillMessage(ev *event.Event, m *message, edited bool) {
 		ev.Caps.Edited = true
 	case len(m.NewChatMembers) > 0:
 		ev.Kind = event.KindMemberJoin
+		fillSender(ev, m.NewChatMembers[0])
 	case m.LeftChatMember != nil:
 		ev.Kind = event.KindMemberLeave
 	case m.Chat.Type == "private":

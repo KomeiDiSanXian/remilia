@@ -2,6 +2,9 @@ package onebot
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,5 +262,65 @@ func TestEncodeDelete(t *testing.T) {
 	}
 	if _, err := a.Encode(effect.Effect{Action: effect.ActionEdit, Chat: event.Chat{ID: "1"}}); err == nil {
 		t.Fatal("unsupported action should fail")
+	}
+}
+
+func TestForwardWSConnectRecvSend(t *testing.T) {
+	gotAction := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(groupEvent))
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var env struct {
+				Action string           `json:"action"`
+				Echo   jsonx.RawMessage `json:"echo"`
+			}
+			_ = jsonx.Unmarshal(data, &env)
+			gotAction <- env.Action
+			resp, _ := jsonx.Marshal(map[string]any{"status": "ok", "retcode": 0, "echo": env.Echo})
+			_ = conn.WriteMessage(websocket.TextMessage, resp)
+		}
+	}))
+	defer srv.Close()
+
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "10001"},
+		Mode:       "forward",
+		WSURL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		APITimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv = %d %v", len(items), err)
+	}
+	payload, _ := jsonx.Marshal(map[string]any{"action": "send_group_msg", "params": map[string]any{"group_id": "1", "message": []any{}}})
+	if _, err := a.Send(ctx, transport.RawCommand{Payload: payload}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	select {
+	case action := <-gotAction:
+		if action != "send_group_msg" {
+			t.Fatalf("action = %q", action)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive command")
 	}
 }

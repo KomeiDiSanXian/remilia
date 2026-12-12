@@ -12,7 +12,9 @@ accounts:
     platform: onebot
     account: "10001"
     onebot:
+      mode: reverse            # reverse | forward
       listen: "127.0.0.1:8080"
+      # ws_url: "ws://127.0.0.1:3001"  # mode: forward 时必填
       path: "/"
       token: ""
     spool_dir: data/default/onebot/10001/spool

@@ -27,13 +27,19 @@ import (
 // Config 是 OneBot 适配器配置。
 type Config struct {
 	Account identity.AccountRef
+	// Mode 是 reverse（默认，本地监听）或 forward（主动连接 OneBot 实现）。
+	Mode string
 	// ListenAddr 是反向 WS 监听地址，如 "127.0.0.1:8080"。
 	ListenAddr string
-	Path       string
-	// AccessToken 可选；非空时校验 query 或 Authorization。
+	// WSURL 是正向 WS 地址，如 "ws://127.0.0.1:3001"。
+	WSURL string
+	Path  string
+	// AccessToken 可选；非零时校验 query 或 Authorization。
 	AccessToken     string
 	EventBufferSize int
 	APITimeout      time.Duration
+	ReconnectMin    time.Duration
+	ReconnectMax    time.Duration
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -53,6 +59,9 @@ type Adapter struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	closed bool
+
+	forward      *wsConn
+	reconnecting bool
 }
 
 type wsConn struct {
@@ -112,6 +121,27 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Path == "" {
 		cfg.Path = "/"
 	}
+	if cfg.Mode == "" {
+		cfg.Mode = "reverse"
+	}
+	switch cfg.Mode {
+	case "reverse":
+		if cfg.ListenAddr == "" {
+			cfg.ListenAddr = "127.0.0.1:8080"
+		}
+	case "forward":
+		if cfg.WSURL == "" {
+			return nil, errors.New("onebot: forward mode requires ws_url")
+		}
+	default:
+		return nil, fmt.Errorf("onebot: unsupported mode %q", cfg.Mode)
+	}
+	if cfg.ReconnectMin <= 0 {
+		cfg.ReconnectMin = time.Second
+	}
+	if cfg.ReconnectMax <= 0 {
+		cfg.ReconnectMax = time.Minute
+	}
 	if cfg.EventBufferSize <= 0 {
 		cfg.EventBufferSize = 128
 	}
@@ -129,10 +159,10 @@ func New(cfg Config) (*Adapter, error) {
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
-// Connect 启动反向 WS server。
+// Connect 启动反向 WS server 或主动连接正向 WS。
 func (a *Adapter) Connect(parent context.Context) error {
 	a.mu.Lock()
-	if a.server != nil {
+	if a.server != nil || a.forward != nil {
 		a.mu.Unlock()
 		return errors.New("onebot: already connected")
 	}
@@ -140,15 +170,29 @@ func (a *Adapter) Connect(parent context.Context) error {
 		parent = context.Background()
 	}
 	a.ctx, a.cancel = context.WithCancel(parent)
+	a.mu.Unlock()
+	if a.cfg.Mode == "forward" {
+		conn, err := a.dial()
+		if err != nil {
+			a.cancel()
+			return err
+		}
+		a.mu.Lock()
+		a.forward = conn
+		a.mu.Unlock()
+		a.wg.Add(1)
+		go a.readLoop(conn)
+		return nil
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(a.cfg.Path, a.handleWS)
 	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
 	if err != nil {
-		a.mu.Unlock()
 		a.cancel()
 		return fmt.Errorf("onebot: listen: %w", err)
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.mu.Lock()
 	a.server = srv
 	a.listener = ln
 	a.addr = ln.Addr().String()
@@ -166,10 +210,28 @@ func (a *Adapter) Connect(parent context.Context) error {
 	return nil
 }
 
-// Addr 返回实际监听地址。
+func (a *Adapter) dial() (*wsConn, error) {
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	header := http.Header{}
+	if a.cfg.AccessToken != "" {
+		header.Set("Authorization", "Bearer "+a.cfg.AccessToken)
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	defer cancel()
+	raw, _, err := dialer.DialContext(ctx, a.cfg.WSURL, header)
+	if err != nil {
+		return nil, fmt.Errorf("onebot: dial %s: %w", a.cfg.WSURL, err)
+	}
+	return &wsConn{conn: raw}, nil
+}
+
+// Addr 返回实际监听地址（反向）或配置的 WS 地址（正向）。
 func (a *Adapter) Addr() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.cfg.Mode == "forward" {
+		return a.cfg.WSURL
+	}
 	return a.addr
 }
 
@@ -209,7 +271,11 @@ func (a *Adapter) Close(ctx context.Context) error {
 	if a.cancel != nil {
 		a.cancel()
 	}
-	conns := make([]*wsConn, 0, len(a.conns))
+	conns := make([]*wsConn, 0, len(a.conns)+1)
+	if a.forward != nil {
+		conns = append(conns, a.forward)
+		a.forward = nil
+	}
 	for c := range a.conns {
 		conns = append(conns, c)
 	}
@@ -269,8 +335,15 @@ func (a *Adapter) readLoop(c *wsConn) {
 	defer func() {
 		a.mu.Lock()
 		delete(a.conns, c)
+		if a.forward == c {
+			a.forward = nil
+		}
+		closed := a.closed
 		a.mu.Unlock()
 		_ = c.conn.Close()
+		if !closed && a.cfg.Mode == "forward" {
+			a.scheduleReconnect()
+		}
 	}()
 	for {
 		_, data, err := c.conn.ReadMessage()
@@ -295,6 +368,54 @@ func (a *Adapter) readLoop(c *wsConn) {
 		case a.events <- d:
 		}
 	}
+}
+
+func (a *Adapter) scheduleReconnect() {
+	a.mu.Lock()
+	if a.reconnecting || a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.reconnecting = true
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			a.mu.Lock()
+			a.reconnecting = false
+			a.mu.Unlock()
+		}()
+		delay := a.cfg.ReconnectMin
+		for {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			conn, err := a.dial()
+			if err != nil {
+				if delay < a.cfg.ReconnectMax {
+					delay *= 2
+					if delay > a.cfg.ReconnectMax {
+						delay = a.cfg.ReconnectMax
+					}
+				}
+				continue
+			}
+			a.mu.Lock()
+			if a.closed {
+				a.mu.Unlock()
+				_ = conn.conn.Close()
+				return
+			}
+			a.forward = conn
+			a.mu.Unlock()
+			a.wg.Add(1)
+			go a.readLoop(conn)
+			return
+		}
+	}()
 }
 
 func (a *Adapter) authorized(r *http.Request) bool {
@@ -508,9 +629,14 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
 	a.mu.Lock()
 	var c *wsConn
-	for conn := range a.conns {
-		c = conn
-		break
+	if a.forward != nil {
+		c = a.forward
+	}
+	if c == nil {
+		for conn := range a.conns {
+			c = conn
+			break
+		}
 	}
 	a.mu.Unlock()
 	if c == nil {

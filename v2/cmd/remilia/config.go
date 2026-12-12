@@ -22,8 +22,15 @@ type Config struct {
 	Accounts []AccountConfig           `yaml:"accounts"`
 	HA       HAConfig                  `yaml:"ha"`
 	State    StateConfig               `yaml:"state"`
+	DLQ      DLQConfig                 `yaml:"dlq"`
 	Admin    AdminConfig               `yaml:"admin"`
 	Plugins  map[string]map[string]any `yaml:"plugins"`
+}
+
+// DLQConfig 是 handler 死信日志配置。
+type DLQConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Dir     string `yaml:"dir"` // 每个账号一个 handler.jsonl
 }
 
 // StateConfig 是通用插件/FSM 状态存储配置。
@@ -64,9 +71,12 @@ type TelegramConfig struct {
 	PollTimeout string `yaml:"poll_timeout"`
 }
 
-// OneBotConfig 是 OneBot 反向 WS 配置。
+// OneBotConfig 是 OneBot V11 连接配置。
 type OneBotConfig struct {
+	// Mode 是 reverse（默认，本地监听）或 forward（主动连接）。
+	Mode   string `yaml:"mode"`
 	Listen string `yaml:"listen"`
+	WSURL  string `yaml:"ws_url"`
 	Path   string `yaml:"path"`
 	Token  string `yaml:"token"`
 }
@@ -199,6 +209,9 @@ func (c *Config) applyDefaults() {
 		}
 		switch a.Platform {
 		case "onebot":
+			if a.OneBot.Mode == "" {
+				a.OneBot.Mode = "reverse"
+			}
 			if a.OneBot.Path == "" {
 				a.OneBot.Path = "/"
 			}
@@ -300,8 +313,17 @@ func (c *Config) validate() error {
 		}
 		switch a.Platform {
 		case "onebot":
-			if a.OneBot.Listen == "" {
-				return fmt.Errorf("config: account[%d]: onebot.listen is required", i)
+			switch a.OneBot.Mode {
+			case "reverse":
+				if a.OneBot.Listen == "" {
+					return fmt.Errorf("config: account[%d]: onebot.listen is required in reverse mode", i)
+				}
+			case "forward":
+				if a.OneBot.WSURL == "" {
+					return fmt.Errorf("config: account[%d]: onebot.ws_url is required in forward mode", i)
+				}
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported onebot.mode %q", i, a.OneBot.Mode)
 			}
 		case "telegram":
 			if a.Telegram.Token == "" {
@@ -372,6 +394,16 @@ func (c *Config) validate() error {
 func duration(s string) time.Duration {
 	d, _ := time.ParseDuration(strings.TrimSpace(s))
 	return d
+}
+
+func (c *Config) accountDLQDir(ac AccountConfig) string {
+	if !c.DLQ.Enabled {
+		return ""
+	}
+	if c.DLQ.Dir != "" {
+		return filepath.Join(c.DLQ.Dir, ac.Tenant, ac.Platform, ac.Account)
+	}
+	return filepath.Join("data", ac.Tenant, ac.Platform, ac.Account, "dlq")
 }
 
 // pluginConfig 返回单个插件的配置（nil 安全）。
