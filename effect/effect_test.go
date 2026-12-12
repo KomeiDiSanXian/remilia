@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"strings"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
 func legacyEffectKey(eventKey, handlerID string, ordinal int) string {
@@ -67,5 +69,39 @@ func TestValidate(t *testing.T) {
 	e.DedupKey = ""
 	if err := e.Validate(); err == nil {
 		t.Fatal("expected validation error")
+	}
+}
+
+// TestMessageForwardJSON 锁定合并转发的出站 wire：forward 字段存在且节点
+// 的会话/发送者/正文可往返。
+func TestMessageForwardJSON(t *testing.T) {
+	msg := Message{Forward: []ForwardNode{{
+		ChatID: "c1",
+		UserID: "u1",
+		Name:   "alice",
+		Segments: []event.Segment{
+			{Type: event.SegmentText, Text: "hello"},
+			{Type: event.SegmentImage, URL: "https://example.com/a.png"},
+		},
+	}}}
+	raw, err := jsonx.Marshal(msg)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"forward"`) {
+		t.Fatalf("payload = %s", raw)
+	}
+	var got Message
+	if err := jsonx.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if len(got.Forward) != 1 || got.Forward[0].ChatID != "c1" || got.Forward[0].UserID != "u1" ||
+		got.Forward[0].Name != "alice" || len(got.Forward[0].Segments) != 2 ||
+		got.Forward[0].Segments[0].Text != "hello" ||
+		got.Forward[0].Segments[1].URL != "https://example.com/a.png" {
+		t.Fatalf("round trip = %+v", got.Forward)
+	}
+	if raw, err := jsonx.Marshal(Message{}); err != nil || strings.Contains(string(raw), `"forward"`) {
+		t.Fatalf("empty forward should be omitted: %s %v", raw, err)
 	}
 }

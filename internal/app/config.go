@@ -234,6 +234,9 @@ type OneBotConfig struct {
 	Secret string `yaml:"secret"`
 	Path   string `yaml:"path"`
 	Token  string `yaml:"token"`
+	// EnrichQuote 为 true 时用 get_msg 回查被引用消息，填充 reply 段的
+	// Extra["quoted"]；默认关闭以避免每条引用消息多一次 API 调用。
+	EnrichQuote bool `yaml:"enrich_quote"`
 }
 
 // HAConfig 是租约/spool 配置。

@@ -455,6 +455,7 @@ func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			Path:        ac.OneBot.Path,
 			AccessToken: ac.OneBot.Token,
 			APITimeout:  10 * time.Second,
+			EnrichQuote: ac.OneBot.EnrichQuote,
 		})
 		if err != nil {
 			return nil, nil, nil, err
