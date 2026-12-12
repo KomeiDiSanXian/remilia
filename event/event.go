@@ -63,14 +63,16 @@ const (
 type SegmentType string
 
 const (
-	SegmentText    SegmentType = "text"
-	SegmentImage   SegmentType = "image"
-	SegmentAudio   SegmentType = "audio"
-	SegmentVideo   SegmentType = "video"
-	SegmentFile    SegmentType = "file"
-	SegmentReply   SegmentType = "reply"
-	SegmentMention SegmentType = "mention"
-	SegmentForward SegmentType = "forward"
+	SegmentText       SegmentType = "text"
+	SegmentImage      SegmentType = "image"
+	SegmentAudio      SegmentType = "audio"
+	SegmentVideo      SegmentType = "video"
+	SegmentFile       SegmentType = "file"
+	SegmentReply      SegmentType = "reply"
+	SegmentMention    SegmentType = "mention"
+	SegmentMentionAll SegmentType = "mention_all"
+	SegmentFace       SegmentType = "face"
+	SegmentForward    SegmentType = "forward"
 )
 
 // Segment 是跨平台消息段。
@@ -81,6 +83,8 @@ type Segment struct {
 	Name      string      `json:"name,omitempty"`
 	ReplyToID string      `json:"reply_to_id,omitempty"`
 	UserID    string      `json:"user_id,omitempty"`
+	// FaceID 是平台表情 ID（OneBot face id、Satori emoji id、Milky face_id）。
+	FaceID string `json:"face_id,omitempty"`
 	// MediaID 是平台上传后的媒体 ID（QQ/WeChat/Discord/Satori 等）。
 	MediaID string `json:"media_id,omitempty"`
 	// MIME 是媒体类型，如 image/png。

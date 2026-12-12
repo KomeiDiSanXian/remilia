@@ -419,3 +419,59 @@ func TestEncodeLocalImagePath(t *testing.T) {
 		t.Fatalf("payload = %s", raw.Payload)
 	}
 }
+
+func TestDecodeMentionAllFaceAndOutgoingMedia(t *testing.T) {
+	a := testAdapter(t)
+	payload := []byte(`{
+	  "post_type":"message","message_type":"group","time":1700000000,"self_id":10001,
+	  "message_id":43,"group_id":20002,"user_id":30003,
+	  "message":[
+	    {"type":"at","data":{"qq":"all"}},
+	    {"type":"face","data":{"id":"178"}},
+	    {"type":"record","data":{"url":"https://example.com/a.amr"}},
+	    {"type":"video","data":{"url":"https://example.com/a.mp4"}}
+	  ],
+	  "sender":{"user_id":30003,"nickname":"alice"}
+	}`)
+	e, err := a.Decode(transport.Delivery{Receipt: "r", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(e.Segments) != 4 ||
+		e.Segments[0].Type != event.SegmentMentionAll ||
+		e.Segments[1].Type != event.SegmentFace || e.Segments[1].FaceID != "178" ||
+		e.Segments[2].Type != event.SegmentAudio ||
+		e.Segments[3].Type != event.SegmentVideo {
+		t.Fatalf("segments = %+v", e.Segments)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentMentionAll},
+			{Type: event.SegmentFace, FaceID: "178"},
+			{Type: event.SegmentAudio, URL: "https://example.com/a.amr"},
+			{Type: event.SegmentVideo, URL: "https://example.com/a.mp4"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Params struct {
+			Message []map[string]any `json:"message"`
+		} `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode command: %v", err)
+	}
+	want := []string{"at", "face", "record", "video"}
+	if len(call.Params.Message) != len(want) {
+		t.Fatalf("message = %+v", call.Params.Message)
+	}
+	for i, typ := range want {
+		if call.Params.Message[i]["type"] != typ {
+			t.Fatalf("message[%d] = %+v", i, call.Params.Message[i])
+		}
+	}
+}

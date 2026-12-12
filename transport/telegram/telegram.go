@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -34,6 +36,14 @@ type Config struct {
 	Token string
 	// BaseURL 默认 https://api.telegram.org（测试可指向 httptest）。
 	BaseURL string
+	// Mode 为 polling（默认）或 webhook。
+	Mode string
+	// ListenAddr 是 webhook 监听地址，如 127.0.0.1:8443。
+	ListenAddr string
+	// Path 默认 /telegram/webhook。
+	Path string
+	// WebhookSecret 非空时校验 X-Telegram-Bot-Api-Secret-Token。
+	WebhookSecret string
 	// PollTimeout 是 getUpdates 的长轮询秒数，默认 30。
 	PollTimeout time.Duration
 	// HTTPClient 可选。
@@ -47,10 +57,15 @@ type Adapter struct {
 	cfg    Config
 	client *http.Client
 
-	mu        sync.Mutex
-	offset    int64
-	connected bool
-	closed    bool
+	mu          sync.Mutex
+	offset      int64
+	connected   bool
+	closed      bool
+	server      *http.Server
+	ln          net.Listener
+	events      chan transport.Delivery
+	botID       int64
+	botUsername string
 }
 
 // New 校验配置并创建适配器。
@@ -65,6 +80,18 @@ func New(cfg Config) (*Adapter, error) {
 		cfg.BaseURL = "https://api.telegram.org"
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.Mode == "" {
+		cfg.Mode = "polling"
+	}
+	if cfg.Mode != "polling" && cfg.Mode != "webhook" {
+		return nil, fmt.Errorf("telegram: unsupported mode %q", cfg.Mode)
+	}
+	if cfg.Mode == "webhook" && cfg.ListenAddr == "" {
+		return nil, errors.New("telegram: listen is required in webhook mode")
+	}
+	if cfg.Path == "" {
+		cfg.Path = "/telegram/webhook"
+	}
 	if cfg.PollTimeout <= 0 {
 		cfg.PollTimeout = 30 * time.Second
 	}
@@ -75,7 +102,7 @@ func New(cfg Config) (*Adapter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: cfg.PollTimeout + 15*time.Second}
 	}
-	return &Adapter{cfg: cfg, client: client}, nil
+	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128)}, nil
 }
 
 // Identity 实现 transport.Source。
@@ -98,14 +125,48 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	a.connected = true
+	a.botID = me.ID
+	a.botUsername = me.Username
 	if a.offset == 0 {
 		a.offset = 1
 	}
 	a.mu.Unlock()
+	if a.cfg.Mode == "webhook" {
+		return a.startWebhook()
+	}
 	return nil
 }
 
-// Recv 实现 transport.Source：长轮询 getUpdates。
+func (a *Adapter) startWebhook() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
+	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+	if err != nil {
+		a.mu.Lock()
+		a.connected = false
+		a.mu.Unlock()
+		return fmt.Errorf("telegram: listen: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.mu.Lock()
+	a.server = srv
+	a.ln = ln
+	a.mu.Unlock()
+	go func() { _ = srv.Serve(ln) }()
+	return nil
+}
+
+// Addr 返回 webhook 实际监听地址。
+func (a *Adapter) Addr() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ln == nil {
+		return ""
+	}
+	return a.ln.Addr().String()
+}
+
+// Recv 实现 transport.Source：长轮询 getUpdates 或 webhook 事件通道。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	a.mu.Lock()
 	if !a.connected || a.closed {
@@ -113,7 +174,20 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 		return nil, errors.New("telegram: not connected")
 	}
 	offset := a.offset
+	mode := a.cfg.Mode
 	a.mu.Unlock()
+
+	if mode == "webhook" {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case d, ok := <-a.events:
+			if !ok {
+				return nil, errors.New("telegram: closed")
+			}
+			return []transport.Delivery{d}, nil
+		}
+	}
 
 	params := map[string]any{
 		"offset":          offset,
@@ -183,12 +257,18 @@ func (a *Adapter) Limits() transport.RateLimits {
 	return transport.RateLimits{PerSecond: 30, Burst: 30}
 }
 
-// Close 标记关闭。
-func (a *Adapter) Close(context.Context) error {
+// Close 关闭 webhook server 并标记关闭。
+func (a *Adapter) Close(ctx context.Context) error {
 	a.mu.Lock()
 	a.closed = true
 	a.connected = false
+	srv := a.server
+	a.server = nil
+	a.ln = nil
 	a.mu.Unlock()
+	if srv != nil {
+		return srv.Shutdown(ctx)
+	}
 	return nil
 }
 
@@ -248,18 +328,43 @@ type document struct {
 	FileSize int64  `json:"file_size"`
 }
 
+type media struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
+	Duration int    `json:"duration"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	Emoji    string `json:"emoji"`
+}
+
+type entity struct {
+	Type   string `json:"type"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+	User   *user  `json:"user"`
+}
+
 type message struct {
-	MessageID      int64       `json:"message_id"`
-	Date           int64       `json:"date"`
-	Chat           chat        `json:"chat"`
-	From           *user       `json:"from"`
-	Text           string      `json:"text"`
-	Caption        string      `json:"caption"`
-	Photo          []photoSize `json:"photo"`
-	Document       *document   `json:"document"`
-	ReplyToMessage *message    `json:"reply_to_message"`
-	NewChatMembers []user      `json:"new_chat_members"`
-	LeftChatMember *user       `json:"left_chat_member"`
+	MessageID       int64       `json:"message_id"`
+	Date            int64       `json:"date"`
+	Chat            chat        `json:"chat"`
+	From            *user       `json:"from"`
+	Text            string      `json:"text"`
+	Caption         string      `json:"caption"`
+	Entities        []entity    `json:"entities"`
+	CaptionEntities []entity    `json:"caption_entities"`
+	Photo           []photoSize `json:"photo"`
+	Document        *document   `json:"document"`
+	Audio           *media      `json:"audio"`
+	Voice           *media      `json:"voice"`
+	Video           *media      `json:"video"`
+	Animation       *media      `json:"animation"`
+	Sticker         *media      `json:"sticker"`
+	ReplyToMessage  *message    `json:"reply_to_message"`
+	NewChatMembers  []user      `json:"new_chat_members"`
+	LeftChatMember  *user       `json:"left_chat_member"`
 }
 
 type callbackQuery struct {
@@ -300,11 +405,15 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if ev.DedupKey == "" {
 		ev.DedupKey = event.MakeDedupKey(a.cfg.Account.Tenant, "telegram", a.cfg.Account.Account, "update", strconv.FormatInt(u.UpdateID, 10))
 	}
+	a.mu.Lock()
+	botID := a.botID
+	botUsername := a.botUsername
+	a.mu.Unlock()
 	switch {
 	case u.Message != nil:
-		fillMessage(&ev, u.Message, false)
+		fillMessage(&ev, u.Message, false, botID, botUsername)
 	case u.EditedMessage != nil:
-		fillMessage(&ev, u.EditedMessage, true)
+		fillMessage(&ev, u.EditedMessage, true, botID, botUsername)
 	case u.CallbackQuery != nil:
 		ev.Kind = event.KindInteraction
 		if u.CallbackQuery.Message != nil {
@@ -336,7 +445,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	return ev, nil
 }
 
-func fillMessage(ev *event.Event, m *message, edited bool) {
+func fillMessage(ev *event.Event, m *message, edited bool, botID int64, botUsername string) {
 	fillChat(ev, m.Chat)
 	if m.From != nil {
 		fillSender(ev, *m.From)
@@ -344,9 +453,13 @@ func fillMessage(ev *event.Event, m *message, edited bool) {
 	ev.NativeID = strconv.FormatInt(m.MessageID, 10)
 	ev.OccurredAt = time.Unix(m.Date, 0)
 	text := m.Text
+	entities := m.Entities
 	if text == "" {
 		text = m.Caption
+		entities = m.CaptionEntities
 	}
+	originalText := text
+	text = stripBotCommand(text, botUsername)
 	switch {
 	case edited:
 		ev.Kind = event.KindMessageUpdate
@@ -363,7 +476,23 @@ func fillMessage(ev *event.Event, m *message, edited bool) {
 	default:
 		ev.Kind = event.KindGroupMessage
 	}
+	if m.ReplyToMessage != nil {
+		ev.Segments = append(ev.Segments, event.Segment{
+			Type:      event.SegmentReply,
+			ReplyToID: strconv.FormatInt(m.ReplyToMessage.MessageID, 10),
+		})
+	}
 	if text != "" {
+		ev.Caps.MentionAware = true
+		ev.Caps.Mentions = parseMentions(originalText, entities, botID, botUsername)
+		for _, mention := range ev.Caps.Mentions {
+			if mention.IsSelf {
+				ev.Caps.DirectedAtBot = true
+			}
+		}
+		if ev.Kind == event.KindPrivateMessage {
+			ev.Caps.DirectedAtBot = true
+		}
 		ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: text})
 	}
 	if len(m.Photo) > 0 {
@@ -379,16 +508,101 @@ func fillMessage(ev *event.Event, m *message, edited bool) {
 		ev.Segments = append(ev.Segments, event.Segment{
 			Type: event.SegmentFile,
 			Name: m.Document.FileName,
+			Size: m.Document.FileSize,
+			MIME: m.Document.MimeType,
 			Extra: map[string]jsonx.RawMessage{
 				"telegram_file_id": jsonx.RawMessage(strconv.Quote(m.Document.FileID)),
-				"mime":             jsonx.RawMessage(strconv.Quote(m.Document.MimeType)),
 			},
 		})
+	}
+	if m.Audio != nil {
+		ev.Segments = append(ev.Segments, mediaSegment(event.SegmentAudio, m.Audio))
+	}
+	if m.Voice != nil {
+		ev.Segments = append(ev.Segments, mediaSegment(event.SegmentAudio, m.Voice))
+	}
+	if m.Video != nil {
+		ev.Segments = append(ev.Segments, mediaSegment(event.SegmentVideo, m.Video))
+	}
+	if m.Animation != nil {
+		ev.Segments = append(ev.Segments, mediaSegment(event.SegmentVideo, m.Animation))
+	}
+	if m.Sticker != nil {
+		ev.Segments = append(ev.Segments, mediaSegment(event.SegmentImage, m.Sticker))
 	}
 	if edited {
 		ev.Caps.CanEdit = true
 	}
 	ev.Caps.CanDelete = true
+}
+
+func stripBotCommand(text, username string) string {
+	if username == "" || !strings.HasPrefix(text, "/") {
+		return text
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return text
+	}
+	suffix := "@" + username
+	if len(fields[0]) > len(suffix) && strings.EqualFold(fields[0][len(fields[0])-len(suffix):], suffix) {
+		fields[0] = fields[0][:len(fields[0])-len(suffix)]
+		return strings.Join(fields, " ")
+	}
+	return text
+}
+
+func parseMentions(text string, entities []entity, botID int64, botUsername string) []event.User {
+	var out []event.User
+	for _, ent := range entities {
+		switch ent.Type {
+		case "mention":
+			raw := utf16Slice(text, ent.Offset, ent.Length)
+			if raw == "" {
+				continue
+			}
+			isSelf := botUsername != "" && strings.EqualFold(raw, "@"+botUsername)
+			out = append(out, event.User{ID: raw, DisplayName: raw, IsSelf: isSelf})
+		case "text_mention":
+			if ent.User == nil {
+				continue
+			}
+			isSelf := ent.User.ID == botID || (botUsername != "" && strings.EqualFold(ent.User.Username, botUsername))
+			out = append(out, event.User{ID: strconv.FormatInt(ent.User.ID, 10), DisplayName: ent.User.display(), IsSelf: isSelf})
+		}
+	}
+	return out
+}
+
+func utf16Slice(text string, offset, length int) string {
+	if offset < 0 || length <= 0 {
+		return ""
+	}
+	units := utf16.Encode([]rune(text))
+	if offset >= len(units) {
+		return ""
+	}
+	end := offset + length
+	if end > len(units) {
+		end = len(units)
+	}
+	return string(utf16.Decode(units[offset:end]))
+}
+
+func mediaSegment(kind event.SegmentType, m *media) event.Segment {
+	extra := map[string]jsonx.RawMessage{
+		"telegram_file_id": jsonx.RawMessage(strconv.Quote(m.FileID)),
+	}
+	if m.MimeType != "" {
+		extra["mime"] = jsonx.RawMessage(strconv.Quote(m.MimeType))
+	}
+	return event.Segment{
+		Type:  kind,
+		Name:  m.FileName,
+		Size:  m.FileSize,
+		MIME:  m.MimeType,
+		Extra: extra,
+	}
 }
 
 func fillChat(ev *event.Event, c chat) {
@@ -417,26 +631,32 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	var method string
 	switch e.Action {
 	case effect.ActionSend:
-		text, image := flatten(e.Message.Segments)
-		if path, kind := mediaPath(e.Message.Segments); path != "" {
-			if kind == event.SegmentImage {
-				method = "sendPhotoFile"
-				params["photo_file"] = path
+		text := textOf(e.Message.Segments)
+		media, hasMedia := mediaOf(e.Message.Segments)
+		if text == "" && !hasMedia {
+			return transport.RawCommand{}, errors.New("telegram: empty message")
+		}
+		if hasMedia {
+			field, methodName := mediaMethod(media.kind)
+			if media.path != "" {
+				method = methodName + "File"
+				params[field+"_file"] = media.path
 			} else {
-				method = "sendDocumentFile"
-				params["document_file"] = path
+				method = methodName
+				params[field] = media.ref
 			}
 			if text != "" {
 				params["caption"] = text
 			}
-		} else if image != "" && text == "" {
-			method = "sendPhoto"
-			params["photo"] = image
 		} else {
 			method = "sendMessage"
 			params["text"] = text
-			if image != "" {
-				params["text"] = strings.TrimSpace(text + "\n" + image)
+		}
+		if reply := replyOf(e.Message.Segments); reply != "" {
+			if id, err := strconv.ParseInt(reply, 10, 64); err == nil {
+				params["reply_to_message_id"] = id
+			} else {
+				params["reply_to_message_id"] = reply
 			}
 		}
 	case effect.ActionEdit:
@@ -445,8 +665,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		method = "editMessageText"
 		params["message_id"] = e.Message.MessageID
-		text, _ := flatten(e.Message.Segments)
-		params["text"] = text
+		params["text"] = textOf(e.Message.Segments)
 	case effect.ActionDelete:
 		if e.Message.MessageID == "" {
 			return transport.RawCommand{}, errors.New("telegram: delete requires message id")
@@ -459,8 +678,8 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		method = "setMessageReaction"
 		params["message_id"] = e.Message.MessageID
-		emoji, _ := flatten(e.Message.Segments)
-		params["reaction"] = []map[string]any{{"type": "emoji", "emoji": strings.TrimSpace(emoji)}}
+		emoji := strings.TrimSpace(textOf(e.Message.Segments))
+		params["reaction"] = []map[string]any{{"type": "emoji", "emoji": emoji}}
 	case effect.ActionMute:
 		if e.Target == "" {
 			return transport.RawCommand{}, errors.New("telegram: mute requires target")
@@ -487,41 +706,73 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: chatID, Payload: payload}, nil
 }
 
-func flatten(segs []event.Segment) (text, image string) {
+func textOf(segs []event.Segment) string {
 	var b strings.Builder
 	for _, s := range segs {
 		switch s.Type {
 		case event.SegmentText:
 			b.WriteString(s.Text)
-		case event.SegmentImage, event.SegmentFile:
-			if image == "" {
-				image = s.URL
-			}
-			if s.URL == "" {
-				if raw, ok := s.Extra["telegram_file_id"]; ok {
-					var id string
-					if jsonx.Unmarshal(raw, &id) == nil && image == "" {
-						image = id
-					}
-				}
-			}
 		case event.SegmentMention:
-			b.WriteString("@" + s.UserID)
+			if s.UserID != "" {
+				b.WriteString("@" + s.UserID)
+			}
+		case event.SegmentMentionAll:
+			b.WriteString("@all")
 		}
 	}
-	return strings.TrimSpace(b.String()), image
+	return strings.TrimSpace(b.String())
 }
 
-func mediaPath(segs []event.Segment) (string, event.SegmentType) {
+type mediaRef struct {
+	kind event.SegmentType
+	ref  string
+	path string
+}
+
+func mediaOf(segs []event.Segment) (mediaRef, bool) {
 	for _, s := range segs {
-		if s.Type != event.SegmentImage && s.Type != event.SegmentFile {
+		switch s.Type {
+		case event.SegmentImage, event.SegmentAudio, event.SegmentVideo, event.SegmentFile:
+		default:
 			continue
 		}
-		if path := event.SegmentFilePath(s); path != "" {
-			return path, s.Type
+		m := mediaRef{kind: s.Type, ref: s.URL, path: event.SegmentFilePath(s)}
+		if m.ref == "" {
+			if raw, ok := s.Extra["telegram_file_id"]; ok {
+				var id string
+				if jsonx.Unmarshal(raw, &id) == nil {
+					m.ref = id
+				}
+			}
+		}
+		if m.ref == "" && m.path == "" {
+			continue
+		}
+		return m, true
+	}
+	return mediaRef{}, false
+}
+
+func mediaMethod(kind event.SegmentType) (field, method string) {
+	switch kind {
+	case event.SegmentImage:
+		return "photo", "sendPhoto"
+	case event.SegmentAudio:
+		return "audio", "sendAudio"
+	case event.SegmentVideo:
+		return "video", "sendVideo"
+	default:
+		return "document", "sendDocument"
+	}
+}
+
+func replyOf(segs []event.Segment) string {
+	for _, s := range segs {
+		if s.Type == event.SegmentReply {
+			return s.ReplyToID
 		}
 	}
-	return "", ""
+	return ""
 }
 
 // Send 实现 transport.Sink。
@@ -562,15 +813,13 @@ type apiResponse struct {
 }
 
 func (a *Adapter) sendFile(ctx context.Context, method string, params map[string]any) (transport.Receipt, error) {
-	path, _ := params["photo_file"].(string)
-	field := "photo"
-	if path == "" {
-		path, _ = params["document_file"].(string)
-		field = "document"
-	}
+	field := strings.TrimSuffix(method, "File")
+	field = strings.ToLower(strings.TrimPrefix(field, "send"))
+	path, _ := params[field+"_file"].(string)
 	if path == "" {
 		return "", errors.New("telegram: missing file path")
 	}
+	delete(params, field+"_file")
 	file, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("telegram: open media: %w", err)
@@ -583,6 +832,11 @@ func (a *Adapter) sendFile(ctx context.Context, method string, params map[string
 	}
 	if caption, ok := params["caption"].(string); ok && caption != "" {
 		_ = writer.WriteField("caption", caption)
+	}
+	if reply, ok := params["reply_to_message_id"]; ok {
+		if s := fmt.Sprint(reply); s != "" && s != "<nil>" {
+			_ = writer.WriteField("reply_to_message_id", s)
+		}
 	}
 	part, err := writer.CreateFormFile(field, filepath.Base(path))
 	if err != nil {

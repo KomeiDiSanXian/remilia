@@ -9,7 +9,7 @@ v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻
 
 - Go 1.27（从源码构建时）。
 - 推荐使用发布产物 `remilia`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia`。
-- 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（long polling）、Milky（WS+HTTP）、Satori、Discord、QQ 官方（webhook）、企业微信（长连接/ webhook）、Terminal。
+- 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（polling/webhook）、Milky（WS+HTTP）、Satori（WS/webhook）、Discord（gateway/interactions）、QQ 官方（webhook/WS gateway）、企业微信（长连接/ webhook）、Terminal。
 - v2 配置：复制 `config.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
 - v2 数据目录（`spool_dir` / `outbox_dir` / `state_dir`）必须与 v1 的 `data/` 分开，例如
   `data/v2/{tenant}/{platform}/{account}/`。
@@ -144,8 +144,8 @@ ha:
 
 ## 6. 已知差异与限制
 
-- 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；QQ 官方支持 `/files` 直传（≤5MB）与 `upload_prepare` 分片上传（≤100MB），以 `msg_type=7` 富媒体消息发送；企业微信长连接支持 512KB 分片上传换 `media_id`（图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式不支持媒体上传。
-- 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ 为 webhook 模式，WeChat 支持长连接（默认）与 webhook。
+- 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；Telegram 支持图片/音频/视频/文件；QQ 官方支持 `/files` 直传（≤5MB）与 `upload_prepare` 分片上传（≤100MB），以 `msg_type=7` 富媒体消息发送；Milky 文件走 `upload_*_file`；企业微信长连接支持 512KB 分片上传换 `media_id`（图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式不支持媒体上传。
+- 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ 支持 webhook 与 WebSocket gateway，WeChat 支持长连接与 webhook，Telegram/Satori 支持 polling/WS 与 webhook，Discord 支持 gateway 与 interactions。
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
 - 权限：已接入命令分发鉴权，支持角色/通配符/ACL 与持久化。
 - admin API 只读；没有配置热更新、灰度 API、Dashboard。

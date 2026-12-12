@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -30,9 +32,15 @@ import (
 // Config 是 Satori 适配器配置。
 type Config struct {
 	Account identity.AccountRef
-	// ServerURL 是 Satori SDK 地址，如 http://127.0.0.1:5140。
+	// ServerURL 是 Satori SDK 地址（HTTP API 与 WS 都用它），如 http://127.0.0.1:5140。
 	ServerURL string
 	Token     string
+	// Mode 为 ws（默认）或 webhook。webhook 模式下由 SDK 主动 POST 事件。
+	Mode string
+	// ListenAddr 是 webhook 监听地址，如 127.0.0.1:5141。
+	ListenAddr string
+	// Path 默认 /satori/webhook。
+	Path string
 	// Version 默认 "v1"。
 	Version string
 	// HTTPClient 可选。
@@ -48,6 +56,8 @@ type Adapter struct {
 
 	mu           sync.Mutex
 	conn         *websocket.Conn
+	server       *http.Server
+	ln           net.Listener
 	events       chan transport.Delivery
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -66,6 +76,18 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, errors.New("satori: server url is required")
 	}
 	cfg.ServerURL = strings.TrimRight(cfg.ServerURL, "/")
+	if cfg.Mode == "" {
+		cfg.Mode = "ws"
+	}
+	if cfg.Mode != "ws" && cfg.Mode != "webhook" {
+		return nil, fmt.Errorf("satori: unsupported mode %q", cfg.Mode)
+	}
+	if cfg.Mode == "webhook" && cfg.ListenAddr == "" {
+		return nil, errors.New("satori: listen is required in webhook mode")
+	}
+	if cfg.Path == "" {
+		cfg.Path = "/satori/webhook"
+	}
 	if cfg.Version == "" {
 		cfg.Version = "v1"
 	}
@@ -85,10 +107,10 @@ func New(cfg Config) (*Adapter, error) {
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
-// Connect 建立 WS 连接。
+// Connect 建立 WS 连接或启动 webhook server。
 func (a *Adapter) Connect(parent context.Context) error {
 	a.mu.Lock()
-	if a.conn != nil {
+	if a.conn != nil || a.server != nil {
 		a.mu.Unlock()
 		return errors.New("satori: already connected")
 	}
@@ -96,7 +118,11 @@ func (a *Adapter) Connect(parent context.Context) error {
 		parent = context.Background()
 	}
 	a.ctx, a.cancel = context.WithCancel(parent)
+	mode := a.cfg.Mode
 	a.mu.Unlock()
+	if mode == "webhook" {
+		return a.connectWebhook()
+	}
 	conn, err := a.dial()
 	if err != nil {
 		a.cancel()
@@ -108,6 +134,37 @@ func (a *Adapter) Connect(parent context.Context) error {
 	a.wg.Add(1)
 	go a.readLoop(conn)
 	return nil
+}
+
+func (a *Adapter) connectWebhook() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
+	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+	if err != nil {
+		a.cancel()
+		return fmt.Errorf("satori: listen: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.mu.Lock()
+	a.server = srv
+	a.ln = ln
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		_ = srv.Serve(ln)
+	}()
+	return nil
+}
+
+// Addr 返回 webhook 实际监听地址。
+func (a *Adapter) Addr() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ln == nil {
+		return ""
+	}
+	return a.ln.Addr().String()
 }
 
 func (a *Adapter) wsURL() string {
@@ -306,7 +363,7 @@ func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
 // Limits 返回默认配额提示。
 func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{} }
 
-// Close 关闭连接。
+// Close 关闭连接或 webhook server。
 func (a *Adapter) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
@@ -319,9 +376,15 @@ func (a *Adapter) Close(ctx context.Context) error {
 	}
 	conn := a.conn
 	a.conn = nil
+	srv := a.server
+	a.server = nil
+	a.ln = nil
 	a.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
+	}
+	if srv != nil {
+		_ = srv.Shutdown(ctx)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -542,7 +605,12 @@ func parseContent(content string) []event.Segment {
 		}
 		switch tag {
 		case "at":
-			out = append(out, event.Segment{Type: event.SegmentMention, UserID: attrs["id"], Name: attrs["name"]})
+			id := attrs["id"]
+			if id == "all" || id == "here" || attrs["type"] == "all" {
+				out = append(out, event.Segment{Type: event.SegmentMentionAll})
+				break
+			}
+			out = append(out, event.Segment{Type: event.SegmentMention, UserID: id, Name: attrs["name"]})
 		case "quote":
 			out = append(out, event.Segment{Type: event.SegmentReply, ReplyToID: attrs["id"]})
 		case "img":
@@ -553,6 +621,13 @@ func parseContent(content string) []event.Segment {
 			out = append(out, event.Segment{Type: event.SegmentVideo, URL: attrs["src"]})
 		case "file":
 			out = append(out, event.Segment{Type: event.SegmentFile, URL: attrs["src"], Name: attrs["name"]})
+		case "emoji", "face":
+			out = append(out, event.Segment{Type: event.SegmentFace, FaceID: firstNonEmpty(attrs["id"], attrs["name"])})
+		case "link", "a":
+			label := firstNonEmpty(attrs["name"], attrs["href"])
+			out = appendText(out, label)
+		case "sharp":
+			out = appendText(out, "#"+attrs["name"])
 		}
 		content = content[loc[1]:]
 	}
@@ -619,6 +694,12 @@ func encodeContent(segs []event.Segment) string {
 			b.WriteString(html.EscapeString(s.Text))
 		case event.SegmentMention:
 			fmt.Fprintf(&b, `<at id="%s"/>`, html.EscapeString(s.UserID))
+		case event.SegmentMentionAll:
+			b.WriteString(`<at type="all"/>`)
+		case event.SegmentFace:
+			if s.FaceID != "" {
+				fmt.Fprintf(&b, `<emoji id="%s"/>`, html.EscapeString(s.FaceID))
+			}
 		case event.SegmentReply:
 			fmt.Fprintf(&b, `<quote id="%s"/>`, html.EscapeString(s.ReplyToID))
 		case event.SegmentImage:
@@ -702,6 +783,66 @@ func crc32Hash(raw []byte) string {
 	return strconv.FormatUint(uint64(h), 16)
 }
 
+// UploadMedia 实现 transport.MediaUploader：上传二进制素材并返回平台 URL。
+// URL 素材无需上传，直接返回。
+func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (string, error) {
+	if media.URL != "" {
+		return media.URL, nil
+	}
+	if len(media.Data) == 0 {
+		return "", errors.New("satori: upload requires data or url")
+	}
+	name := media.Name
+	if name == "" {
+		name = "file"
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, err := mw.CreateFormFile("file", name)
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(media.Data); err != nil {
+		return "", err
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/"+a.cfg.Version+"/upload.create", &buf)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if a.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("satori: upload.create HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out map[string]string
+	if err := jsonx.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	if u := out["file"]; u != "" {
+		return u, nil
+	}
+	for _, u := range out {
+		if u != "" {
+			return u, nil
+		}
+	}
+	return "", errors.New("satori: upload.create returned no url")
+}
+
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
@@ -710,4 +851,13 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxMediaBytes: 30 << 20,
 		MediaUpload:   true,
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

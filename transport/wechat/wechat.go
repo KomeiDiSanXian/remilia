@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -337,16 +338,40 @@ type callback struct {
 		Content string `json:"content"`
 	} `json:"text"`
 	Image *struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		AesKey string `json:"aeskey"`
 	} `json:"image"`
 	Voice *struct {
 		Content string `json:"content"`
+		AesKey  string `json:"aeskey"`
 	} `json:"voice"`
+	Video *struct {
+		URL         string `json:"url"`
+		AesKey      string `json:"aeskey"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Size        int    `json:"size"`
+	} `json:"video"`
 	File *struct {
-		URL  string `json:"url"`
-		Name string `json:"name"`
-		Size int    `json:"size"`
+		URL    string `json:"url"`
+		AesKey string `json:"aeskey"`
+		Name   string `json:"name"`
+		Size   int    `json:"size"`
 	} `json:"file"`
+	Quote *struct {
+		MsgType string `json:"msgtype"`
+		Text    *struct {
+			Content string `json:"content"`
+		} `json:"text"`
+		Image *struct {
+			URL    string `json:"url"`
+			AesKey string `json:"aeskey"`
+		} `json:"image"`
+		File *struct {
+			URL  string `json:"url"`
+			Name string `json:"name"`
+		} `json:"file"`
+	} `json:"quote"`
 	Mixed *struct {
 		Items []struct {
 			MsgType string `json:"msgtype"`
@@ -354,12 +379,14 @@ type callback struct {
 				Content string `json:"content"`
 			} `json:"text"`
 			Image *struct {
-				URL string `json:"url"`
+				URL    string `json:"url"`
+				AesKey string `json:"aeskey"`
 			} `json:"image"`
 		} `json:"msg_item"`
 	} `json:"mixed"`
 	Event *struct {
 		EventType string `json:"event_type"`
+		EventKey  string `json:"event_key"`
 	} `json:"event"`
 }
 
@@ -499,6 +526,19 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: text})
 		}
 	}
+	if cb.Quote != nil {
+		q := event.Segment{Type: event.SegmentReply}
+		if cb.Quote.Text != nil {
+			q.Text = cb.Quote.Text.Content
+		}
+		if cb.Quote.Image != nil && cb.Quote.Image.URL != "" {
+			q.Extra = map[string]jsonx.RawMessage{
+				"quote_image_url":    jsonx.RawMessage(strconv.Quote(cb.Quote.Image.URL)),
+				"quote_image_aeskey": jsonx.RawMessage(strconv.Quote(cb.Quote.Image.AesKey)),
+			}
+		}
+		ev.Segments = append(ev.Segments, q)
+	}
 	switch cb.MsgType {
 	case "text":
 		if cb.Text != nil {
@@ -510,11 +550,15 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 	case "image":
 		if cb.Image != nil && cb.Image.URL != "" {
-			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentImage, URL: cb.Image.URL})
+			ev.Segments = append(ev.Segments, mediaSegment(event.SegmentImage, cb.Image.URL, cb.Image.AesKey, "", 0))
+		}
+	case "video":
+		if cb.Video != nil && cb.Video.URL != "" {
+			ev.Segments = append(ev.Segments, mediaSegment(event.SegmentVideo, cb.Video.URL, cb.Video.AesKey, cb.Video.Title, int64(cb.Video.Size)))
 		}
 	case "file":
 		if cb.File != nil {
-			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFile, URL: cb.File.URL, Name: cb.File.Name, Size: int64(cb.File.Size)})
+			ev.Segments = append(ev.Segments, mediaSegment(event.SegmentFile, cb.File.URL, cb.File.AesKey, cb.File.Name, int64(cb.File.Size)))
 		}
 	case "mixed":
 		if cb.Mixed != nil {
@@ -523,14 +567,28 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 					addText(item.Text.Content)
 				}
 				if item.Image != nil && item.Image.URL != "" {
-					ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentImage, URL: item.Image.URL})
+					ev.Segments = append(ev.Segments, mediaSegment(event.SegmentImage, item.Image.URL, item.Image.AesKey, "", 0))
 				}
 			}
 		}
 	case "event":
 		ev.Kind = event.KindNotice
+		if cb.Event != nil && cb.Event.EventType == "template_card_event" {
+			ev.Kind = event.KindInteraction
+			if cb.Event.EventKey != "" {
+				addText(cb.Event.EventKey)
+			}
+		}
 	}
 	return ev, nil
+}
+
+func mediaSegment(kind event.SegmentType, url, aesKey, name string, size int64) event.Segment {
+	seg := event.Segment{Type: kind, URL: url, Name: name, Size: size}
+	if aesKey != "" {
+		seg.Extra = map[string]jsonx.RawMessage{"aeskey": jsonx.RawMessage(strconv.Quote(aesKey))}
+	}
+	return seg
 }
 
 // Encode 实现 transport.Codec。
@@ -539,8 +597,12 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		return transport.RawCommand{}, fmt.Errorf("wechat: unsupported action %s", e.Action)
 	}
 	url, reqID, ok := a.getTicket(e.ReplyTo)
+	active := false
 	if !ok {
-		return transport.RawCommand{}, effect.ErrReplyWindowExpired
+		if e.ReplyTo != "" || a.mode != ModeWS {
+			return transport.RawCommand{}, effect.ErrReplyWindowExpired
+		}
+		active = true
 	}
 	text := textOf(e.Message.Segments)
 	mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
@@ -556,6 +618,17 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	}
 	if reqID != "" {
 		headers["reply_req_id"] = reqID
+	}
+	if active {
+		if mediaType != "" {
+			return transport.RawCommand{}, errors.New("wechat: active push does not support media")
+		}
+		headers["active"] = "1"
+		if e.Chat.IsGroup {
+			headers["chat_type"] = "group"
+		} else {
+			headers["chat_type"] = "user"
+		}
 	}
 	if mediaType != "" {
 		headers["media_type"] = mediaType
@@ -620,6 +693,9 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 			return "", errors.New("wechat: empty payload")
 		}
 		return a.sendWebhook(ctx, url, cmd.Payload)
+	}
+	if cmd.Headers["active"] == "1" {
+		return a.sendActive(ctx, cmd)
 	}
 	reqID := cmd.Headers["reply_req_id"]
 	if reqID == "" {
@@ -686,6 +762,36 @@ func mediaMessage(kind, mediaID string) map[string]any {
 	default:
 		return map[string]any{"msgtype": "file", "file": map[string]string{"media_id": mediaID}}
 	}
+}
+
+func (a *Adapter) sendActive(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	if a.mode != ModeWS {
+		return "", errors.New("wechat: active push requires ws mode")
+	}
+	client := a.currentWS()
+	if client == nil {
+		return "", errors.New("wechat: long connection is not ready")
+	}
+	var body map[string]any
+	if err := jsonx.Unmarshal(cmd.Payload, &body); err != nil {
+		return "", err
+	}
+	body["chatid"] = cmd.ChatID
+	if cmd.Headers["chat_type"] == "group" {
+		body["chat_type"] = 2
+	} else {
+		body["chat_type"] = 1
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, a.cfg.RequestTimeout)
+	defer cancel()
+	frame, err := client.request(sendCtx, cmdSendMsg, body)
+	if err != nil {
+		return "", err
+	}
+	if !frame.ok() {
+		return "", &frameError{cmd: cmdSendMsg, code: frame.errorCode(), msg: frame.ErrMsg}
+	}
+	return transport.Receipt("wechat:ok"), nil
 }
 
 func (a *Adapter) sendWebhook(ctx context.Context, url string, payload []byte) (transport.Receipt, error) {

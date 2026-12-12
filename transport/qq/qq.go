@@ -47,12 +47,14 @@ const (
 	maxMediaBytes = 100 << 20
 )
 
-// Config 是 QQ 官方机器人配置（webhook 模式）。
+// Config 是 QQ 官方机器人配置。
 type Config struct {
 	Account identity.AccountRef
 	AppID   string
 	// AppSecret 同时用于 access token 与 webhook Ed25519 校验。
 	AppSecret string
+	// Mode 为 webhook（默认）或 ws。
+	Mode string
 	// BaseURL 默认 https://api.bot.qq.com；沙箱可覆盖。
 	BaseURL string
 	// TokenURL 默认 https://bots.qq.com/app/getAppAccessToken。
@@ -82,6 +84,9 @@ type Adapter struct {
 	tickets map[string]*ticket
 	seqs    map[string]uint64
 
+	wsCancel context.CancelFunc
+	wsDone   chan struct{}
+
 	tokenMu     sync.Mutex
 	token       string
 	tokenExpiry time.Time
@@ -101,8 +106,14 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.AppID == "" || cfg.AppSecret == "" {
 		return nil, errors.New("qq: app_id and app_secret are required")
 	}
-	if cfg.ListenAddr == "" {
-		return nil, errors.New("qq: listen is required")
+	if cfg.Mode == "" {
+		cfg.Mode = "webhook"
+	}
+	if cfg.Mode != "webhook" && cfg.Mode != "ws" {
+		return nil, fmt.Errorf("qq: unsupported mode %q", cfg.Mode)
+	}
+	if cfg.Mode == "webhook" && cfg.ListenAddr == "" {
+		return nil, errors.New("qq: listen is required in webhook mode")
 	}
 	if cfg.Path == "" {
 		cfg.Path = "/qq/webhook"
@@ -141,12 +152,21 @@ func New(cfg Config) (*Adapter, error) {
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
-// Connect 启动 webhook server。
+// Connect 启动 webhook server 或 WebSocket gateway。
 func (a *Adapter) Connect(context.Context) error {
 	a.mu.Lock()
-	if a.server != nil {
+	if a.server != nil || a.wsCancel != nil {
 		a.mu.Unlock()
 		return errors.New("qq: already connected")
+	}
+	if a.cfg.Mode == "ws" {
+		ctx, cancel := context.WithCancel(context.Background())
+		a.wsCancel = cancel
+		a.wsDone = make(chan struct{})
+		done := a.wsDone
+		a.mu.Unlock()
+		go a.runWS(ctx, done)
+		return nil
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
@@ -198,7 +218,7 @@ func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
 // Limits 返回 QQ 常见配额提示。
 func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{PerSecond: 5, Burst: 10} }
 
-// Close 关闭 server。
+// Close 关闭 webhook server 或 gateway。
 func (a *Adapter) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
@@ -209,7 +229,21 @@ func (a *Adapter) Close(ctx context.Context) error {
 	srv := a.server
 	a.server = nil
 	a.ln = nil
+	cancel := a.wsCancel
+	a.wsCancel = nil
+	done := a.wsDone
+	a.wsDone = nil
 	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if srv == nil {
 		return nil
 	}
@@ -1078,6 +1112,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4000,
 		MaxMediaBytes: maxMediaBytes,
 		MediaUpload:   true,
+		Shardable:     a.cfg.Mode == "ws",
 		Passive:       transport.PassiveLimits{MaxAge: passiveTTL},
 	}
 }

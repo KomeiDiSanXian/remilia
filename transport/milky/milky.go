@@ -4,10 +4,12 @@ package milky
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -296,6 +298,10 @@ type incomingSegment struct {
 		MessageSeq int64  `json:"message_seq"`
 		ResourceID string `json:"resource_id"`
 		TempURL    string `json:"temp_url"`
+		FaceID     string `json:"face_id"`
+		EmojiID    string `json:"emoji_id"`
+		FileName   string `json:"file_name"`
+		FileSize   int64  `json:"file_size"`
 	} `json:"data"`
 }
 
@@ -401,6 +407,12 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 				if seg.Data.UserID == msg.PeerID || seg.Data.Name == "bot" {
 					ev.Caps.DirectedAtBot = true
 				}
+			case "mention_all":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMentionAll})
+			case "face":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFace, FaceID: seg.Data.FaceID})
+			case "market_face":
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFace, FaceID: firstNonEmpty(seg.Data.EmojiID, seg.Data.FaceID)})
 			case "reply":
 				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentReply, ReplyToID: strconv.FormatInt(seg.Data.MessageSeq, 10)})
 			case "image":
@@ -410,7 +422,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			case "video":
 				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentVideo, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
 			case "file":
-				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFile, Name: seg.Data.Name, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFile, Name: firstNonEmpty(seg.Data.FileName, seg.Data.Name), Size: seg.Data.FileSize, URL: firstNonEmpty(seg.Data.TempURL, seg.Data.ResourceID)})
 			}
 		}
 	case "message_recall":
@@ -445,9 +457,10 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	var method string
 	switch e.Action {
 	case effect.ActionSend:
-		msg, err := encodeSegments(e.Message.Segments)
-		if err != nil {
-			return transport.RawCommand{}, err
+		files := fileSegments(e.Message.Segments)
+		msg := encodeSegments(e.Message.Segments)
+		if len(msg) == 0 && len(files) == 0 {
+			return transport.RawCommand{}, errors.New("milky: empty message")
 		}
 		if e.Chat.IsGroup {
 			method = "send_group_message"
@@ -456,7 +469,15 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			method = "send_private_message"
 			params["user_id"] = e.Chat.ID
 		}
-		params["message"] = msg
+		if len(msg) > 0 {
+			params["message"] = msg
+		}
+		if len(files) > 0 {
+			if len(msg) == 0 {
+				method = "send_files"
+			}
+			params["files"] = files
+		}
 	case effect.ActionDelete:
 		if e.Message.MessageID == "" {
 			return transport.RawCommand{}, errors.New("milky: delete requires message id")
@@ -469,6 +490,20 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["user_id"] = e.Chat.ID
 		}
 		params["message_seq"] = e.Message.MessageID
+	case effect.ActionReact:
+		if !e.Chat.IsGroup || e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("milky: react requires group chat and message id")
+		}
+		method = "send_group_message_reaction"
+		params["group_id"] = e.Chat.ID
+		params["message_seq"] = e.Message.MessageID
+		reaction, kind := reactionOf(e.Message.Segments)
+		if reaction == "" {
+			return transport.RawCommand{}, errors.New("milky: react requires emoji")
+		}
+		params["reaction"] = reaction
+		params["reaction_type"] = kind
+		params["is_add"] = true
 	default:
 		return transport.RawCommand{}, fmt.Errorf("milky: unsupported action %s", e.Action)
 	}
@@ -479,10 +514,57 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
 }
 
-func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
-	if len(segs) == 0 {
-		return nil, errors.New("milky: empty message")
+func fileSegments(segs []event.Segment) []map[string]string {
+	var out []map[string]string
+	for _, s := range segs {
+		if s.Type != event.SegmentFile {
+			continue
+		}
+		f := map[string]string{"name": s.Name}
+		if s.URL != "" {
+			f["url"] = s.URL
+		} else if path := event.SegmentFilePath(s); path != "" {
+			f["path"] = path
+		} else {
+			continue
+		}
+		out = append(out, f)
 	}
+	return out
+}
+
+func reactionOf(segs []event.Segment) (string, string) {
+	for _, s := range segs {
+		if s.Type == event.SegmentText {
+			text := strings.TrimSpace(s.Text)
+			if text == "" {
+				continue
+			}
+			if isDigits(text) {
+				return text, "face"
+			}
+			return text, "emoji"
+		}
+		if s.Type == event.SegmentFace {
+			return firstNonEmpty(s.FaceID, s.Name), "face"
+		}
+	}
+	return "", "emoji"
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeSegments(segs []event.Segment) []map[string]any {
 	out := make([]map[string]any, 0, len(segs))
 	for _, s := range segs {
 		switch s.Type {
@@ -490,17 +572,25 @@ func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 			out = append(out, map[string]any{"type": "text", "data": map[string]any{"text": s.Text}})
 		case event.SegmentMention:
 			out = append(out, map[string]any{"type": "mention", "data": map[string]any{"user_id": s.UserID}})
+		case event.SegmentMentionAll:
+			out = append(out, map[string]any{"type": "mention_all", "data": map[string]any{}})
+		case event.SegmentFace:
+			out = append(out, map[string]any{"type": "face", "data": map[string]any{"face_id": s.FaceID}})
 		case event.SegmentImage:
 			out = append(out, map[string]any{"type": "image", "data": map[string]any{"resource_id": s.URL}})
-		case event.SegmentFile:
-			out = append(out, map[string]any{"type": "file", "data": map[string]any{"resource_id": s.URL, "name": s.Name}})
+		case event.SegmentAudio:
+			out = append(out, map[string]any{"type": "record", "data": map[string]any{"resource_id": firstNonEmpty(s.URL, event.SegmentFilePath(s))}})
+		case event.SegmentVideo:
+			out = append(out, map[string]any{"type": "video", "data": map[string]any{"resource_id": firstNonEmpty(s.URL, event.SegmentFilePath(s))}})
 		case event.SegmentReply:
 			out = append(out, map[string]any{"type": "reply", "data": map[string]any{"message_seq": s.ReplyToID}})
+		case event.SegmentFile:
+			// 文件必须走 upload_*_file，不能放进消息段。
 		default:
-			return nil, fmt.Errorf("milky: unsupported segment %s", s.Type)
+			return nil
 		}
 	}
-	return out, nil
+	return out
 }
 
 // Send 实现 transport.Sink。
@@ -512,6 +602,15 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		return "", err
 	}
+	if files, ok := call.Params["files"].([]any); ok && len(files) > 0 {
+		delete(call.Params, "files")
+		if err := a.uploadFiles(ctx, call.Method, call.Params, files); err != nil {
+			return "", err
+		}
+	}
+	if call.Method == "send_files" {
+		return transport.Receipt("milky:ok"), nil
+	}
 	var out struct {
 		MessageSeq int64 `json:"message_seq"`
 	}
@@ -522,6 +621,46 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		return transport.Receipt(strconv.FormatInt(out.MessageSeq, 10)), nil
 	}
 	return transport.Receipt("milky:ok"), nil
+}
+
+func (a *Adapter) uploadFiles(ctx context.Context, method string, params map[string]any, files []any) error {
+	groupID, _ := params["group_id"].(string)
+	userID, _ := params["user_id"].(string)
+	for _, item := range files {
+		file, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := file["name"].(string)
+		if name == "" {
+			name = "file"
+		}
+		uri, _ := file["url"].(string)
+		if uri == "" {
+			if path, _ := file["path"].(string); path != "" {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return fmt.Errorf("milky: read file: %w", err)
+				}
+				uri = "base64://" + base64.StdEncoding.EncodeToString(raw)
+			}
+		}
+		if uri == "" {
+			return errors.New("milky: file requires url or file_path")
+		}
+		payload := map[string]any{"file_uri": uri, "file_name": name}
+		endpoint := "upload_private_file"
+		if groupID != "" {
+			endpoint = "upload_group_file"
+			payload["group_id"] = groupID
+		} else {
+			payload["user_id"] = userID
+		}
+		if err := a.call(ctx, endpoint, payload, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *Adapter) call(ctx context.Context, endpoint string, input, output any) error {
@@ -595,7 +734,9 @@ func role(s string) event.GroupRole {
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
-		Actions:      transport.CapSend | transport.CapDelete,
-		MaxTextBytes: 4500,
+		Actions:       transport.CapSend | transport.CapDelete | transport.CapReact,
+		MaxTextBytes:  4500,
+		MaxMediaBytes: 100 << 20,
+		MediaUpload:   true,
 	}
 }

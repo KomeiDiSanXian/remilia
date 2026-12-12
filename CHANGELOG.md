@@ -19,11 +19,11 @@
 - **FSM**：新增 `v2/fsm`，会话按 machine/chat/user 持久化，活动会话自动接管非命令输入，支持 `/cancel` 等退出命令与 TTL。
 - **Scheduler**：新增 `v2/scheduler`，支持 `Every`/`After`、执行门槛、防重叠、优雅停止；账号 scheduler 只在拿到租约后启动。
 - **内置插件**：新增 `/help`（分类、别名、权限、子命令详情）、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`、`subscription`、`jobs`、`lang`、`logviewer`、`admin`、`dice`、`pluginctrl`，以及权限管理命令。
-- **Telegram**：新增 `transport/telegram` long polling 适配器，支持 message/edited/callback/成员事件，发送/编辑/撤回/回应，offset 在 spool 落盘后才推进。
-- **Discord / Satori / Milky**：新增对应 `transport` 适配器（message/guild/member/reaction，send/edit/delete/react）。
-- **QQ 官方**：新增 webhook 适配器（Ed25519 校验、op=13 回调验证、passive `msg_id`/`msg_seq`/`event_id`、令牌自动刷新、群/单聊/频道文本与撤回）；本地大文件走 `upload_prepare` 分片上传（≤100MB）。
-- **企业微信**：支持长连接（默认）与 webhook。长连接含订阅、30s 心跳、指数退避重连、被踢下线停止重连；`req_id` 回复授权；素材按 512KB 分片上传换 `media_id`。webhook 模式为 AES-256-CBC 验签/解密 + `response_url` 被动回复，不支持上传。
-- **OneBot**：支持 notice/request（撤回、入群、退群、管理员变更、好友添加、poke、请求）、正向/反向 WS 与 `http_post`（HMAC-SHA1），新增 `delete_msg` 动作与 receipt 合成。
+- **Telegram**：支持 polling 与 webhook，message/edited/callback/成员事件，图片/语音/音频/视频/动画/贴纸/文件入站，发送/编辑/撤回/回应/禁言/踢人，reply_to 与本地 media multipart。
+- **Discord / Satori / Milky**：Discord 支持 gateway 与 interactions（Ed25519 签名 + deferred），音频/视频附件与 @everyone；Satori 支持 WS 与 webhook，`<at type="all"/>`/emoji；Milky 支持音频/视频、文件上传与群消息回应。
+- **QQ 官方**：支持 webhook 与 WebSocket gateway 两种入站；webhook 含 Ed25519 校验、op=13 回调验证，gateway 含 Hello/Identify/心跳/重连；出站支持 passive `msg_id`/`msg_seq`/`event_id`、令牌自动刷新、群/单聊/频道文本与撤回；本地大文件走 `upload_prepare` 分片上传（≤100MB）。
+- **企业微信**：支持长连接（默认）与 webhook。长连接含订阅、30s 心跳、指数退避重连、被踢下线停止重连；`req_id` 回复授权；素材按 512KB 分片上传换 `media_id`；支持无事件上下文的主动推送。webhook 模式为 AES-256-CBC 验签/解密 + `response_url` 被动回复，不支持上传。
+- **OneBot**：支持 notice/request（撤回、入群、退群、管理员变更、好友添加、poke、请求）、正向/反向 WS 与 `http_post`（HMAC-SHA1），新增 `delete_msg`、`at all`、`face`、record/video 出站与 receipt 合成。
 - **限流错误**：`transport.RateLimitedError` 携带 `RetryAfter`，outbox 会按平台建议延迟重试。
 - **i18n / middleware**：新增 locale bundle、用户 locale 持久化与 `middleware.Cooldown`。
 - **OneBot `http_post`**：事件回调 + HMAC 签名、HTTP API 发送。

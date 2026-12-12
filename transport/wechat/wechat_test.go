@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 func testCrypt(t *testing.T) (*wxCrypt, string) {
@@ -335,5 +336,94 @@ func TestReplyViaResponseURL(t *testing.T) {
 	}
 	if _, err := a.Encode(effect.Effect{Action: effect.ActionSend, ReplyTo: "missing", Chat: event.Chat{ID: "g1"}}); err != effect.ErrReplyWindowExpired {
 		t.Fatalf("missing ticket err = %v", err)
+	}
+}
+
+func TestDecodeMediaQuoteAndTemplateCard(t *testing.T) {
+	_, aesKey := testCrypt(t)
+	a := newAdapter(t, aesKey)
+	payload := []byte(`{"msgid":"m2","create_time":1700000000,"chatid":"g1","chattype":"group","from":{"userid":"u1"},"msgtype":"video","quote":{"msgtype":"text","text":{"content":"quoted"}},"video":{"url":"https://example.com/v.mp4","aeskey":"k1","title":"clip","size":12}}`)
+	ev, err := a.Decode(transport.Delivery{Receipt: "r", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(ev.Segments) != 2 || ev.Segments[0].Type != event.SegmentReply || ev.Segments[0].Text != "quoted" ||
+		ev.Segments[1].Type != event.SegmentVideo || ev.Segments[1].Name != "clip" {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	raw, _ := ev.Segments[1].Extra["aeskey"]
+	if string(raw) != `"k1"` {
+		t.Fatalf("aeskey = %s", raw)
+	}
+	card := []byte(`{"msgid":"m3","create_time":1700000000,"chatid":"g1","chattype":"group","from":{"userid":"u1"},"msgtype":"event","event":{"event_type":"template_card_event","event_key":"btn-1"}}`)
+	ev, err = a.Decode(transport.Delivery{Receipt: "r2", Raw: transport.RawEvent{Payload: card}})
+	if err != nil {
+		t.Fatalf("Decode card: %v", err)
+	}
+	if ev.Kind != event.KindInteraction || len(ev.Segments) != 1 || ev.Segments[0].Text != "btn-1" {
+		t.Fatalf("card event = %+v", ev)
+	}
+}
+
+func TestActivePush(t *testing.T) {
+	var got map[string]any
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var frame Frame
+			_ = jsonx.Unmarshal(data, &frame)
+			switch frame.Cmd {
+			case cmdSubscribe:
+				resp, _ := jsonx.Marshal(Frame{Headers: FrameHeaders{ReqID: frame.Headers.ReqID}})
+				_ = conn.WriteMessage(websocket.TextMessage, resp)
+			case cmdSendMsg:
+				_ = jsonx.Unmarshal(frame.Body, &got)
+				resp, _ := jsonx.Marshal(Frame{Headers: FrameHeaders{ReqID: frame.Headers.ReqID}})
+				_ = conn.WriteMessage(websocket.TextMessage, resp)
+			}
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account:  identity.AccountRef{Tenant: "t", Platform: "wechat", Account: "1"},
+		BotID:    "bot",
+		Mode:     ModeWS,
+		Secret:   "secret",
+		Endpoint: "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	raw, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "notice"}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if raw.Headers["active"] != "1" || raw.Headers["chat_type"] != "group" {
+		t.Fatalf("headers = %+v", raw.Headers)
+	}
+	if _, err := a.Send(ctx, raw); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got["chatid"] != "g1" || got["chat_type"] != float64(2) || got["msgtype"] != "markdown" {
+		t.Fatalf("body = %+v", got)
 	}
 }

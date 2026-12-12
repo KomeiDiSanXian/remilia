@@ -858,14 +858,18 @@ func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]eve
 			if qq == "" {
 				continue
 			}
-			out = append(out, event.Segment{Type: event.SegmentMention, UserID: qq})
-			if qq != "all" {
-				isSelf := qq == strconv.FormatInt(selfID, 10)
-				mentions = append(mentions, event.User{ID: qq, IsSelf: isSelf})
-				if isSelf {
-					directed = true
-				}
+			if qq == "all" || qq == "everyone" {
+				out = append(out, event.Segment{Type: event.SegmentMentionAll})
+				continue
 			}
+			out = append(out, event.Segment{Type: event.SegmentMention, UserID: qq})
+			isSelf := qq == strconv.FormatInt(selfID, 10)
+			mentions = append(mentions, event.User{ID: qq, IsSelf: isSelf})
+			if isSelf {
+				directed = true
+			}
+		case "face":
+			out = append(out, event.Segment{Type: event.SegmentFace, FaceID: rawString(s.Data["id"])})
 		case "image":
 			out = append(out, event.Segment{Type: event.SegmentImage, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
 		case "reply":
@@ -899,10 +903,26 @@ func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 				file = event.SegmentFilePath(s)
 			}
 			out = append(out, map[string]any{"type": "image", "data": map[string]any{"file": file}})
+		case event.SegmentAudio:
+			file := s.URL
+			if file == "" {
+				file = event.SegmentFilePath(s)
+			}
+			out = append(out, map[string]any{"type": "record", "data": map[string]any{"file": file}})
+		case event.SegmentVideo:
+			file := s.URL
+			if file == "" {
+				file = event.SegmentFilePath(s)
+			}
+			out = append(out, map[string]any{"type": "video", "data": map[string]any{"file": file}})
 		case event.SegmentReply:
 			out = append(out, map[string]any{"type": "reply", "data": map[string]any{"id": s.ReplyToID}})
 		case event.SegmentMention:
 			out = append(out, map[string]any{"type": "at", "data": map[string]any{"qq": s.UserID}})
+		case event.SegmentMentionAll:
+			out = append(out, map[string]any{"type": "at", "data": map[string]any{"qq": "all"}})
+		case event.SegmentFace:
+			out = append(out, map[string]any{"type": "face", "data": map[string]any{"id": s.FaceID}})
 		case event.SegmentFile:
 			file := s.URL
 			if file == "" {

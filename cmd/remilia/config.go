@@ -79,9 +79,13 @@ type AccountConfig struct {
 
 // TelegramConfig 是 Telegram Bot 配置。
 type TelegramConfig struct {
-	Token       string `yaml:"token"`
-	BaseURL     string `yaml:"base_url"`
-	PollTimeout string `yaml:"poll_timeout"`
+	Token         string `yaml:"token"`
+	BaseURL       string `yaml:"base_url"`
+	Mode          string `yaml:"mode"` // polling | webhook
+	Listen        string `yaml:"listen"`
+	Path          string `yaml:"path"`
+	WebhookSecret string `yaml:"webhook_secret"`
+	PollTimeout   string `yaml:"poll_timeout"`
 }
 
 // MilkyConfig 是 Milky WS+HTTP 配置。
@@ -95,17 +99,25 @@ type SatoriConfig struct {
 	ServerURL string `yaml:"server_url"`
 	Token     string `yaml:"token"`
 	Version   string `yaml:"version"`
+	Mode      string `yaml:"mode"` // ws | webhook
+	Listen    string `yaml:"listen"`
+	Path      string `yaml:"path"`
 }
 
-// DiscordConfig 是 Discord gateway 配置。
+// DiscordConfig 是 Discord 配置。
 type DiscordConfig struct {
-	Token string `yaml:"token"`
+	Token     string `yaml:"token"`
+	Mode      string `yaml:"mode"` // gateway | interactions
+	Listen    string `yaml:"listen"`
+	Path      string `yaml:"path"`
+	PublicKey string `yaml:"public_key"`
 }
 
 // QQConfig 是 QQ 官方机器人（webhook）配置。
 type QQConfig struct {
 	AppID     string `yaml:"app_id"`
 	AppSecret string `yaml:"app_secret"`
+	Mode      string `yaml:"mode"` // webhook | ws
 	BaseURL   string `yaml:"base_url"`
 	TokenURL  string `yaml:"token_url"`
 	Listen    string `yaml:"listen"`
@@ -283,6 +295,12 @@ func (c *Config) applyDefaults() {
 				a.OneBot.Path = "/"
 			}
 		case "telegram":
+			if a.Telegram.Mode == "" {
+				a.Telegram.Mode = "polling"
+			}
+			if a.Telegram.Path == "" {
+				a.Telegram.Path = "/telegram/webhook"
+			}
 			if a.Telegram.PollTimeout == "" {
 				a.Telegram.PollTimeout = "30s"
 			}
@@ -291,10 +309,26 @@ func (c *Config) applyDefaults() {
 				a.Milky.BaseURL = "http://127.0.0.1:3000"
 			}
 		case "satori":
+			if a.Satori.Mode == "" {
+				a.Satori.Mode = "ws"
+			}
+			if a.Satori.Path == "" {
+				a.Satori.Path = "/satori/webhook"
+			}
 			if a.Satori.Version == "" {
 				a.Satori.Version = "v1"
 			}
+		case "discord":
+			if a.Discord.Mode == "" {
+				a.Discord.Mode = "gateway"
+			}
+			if a.Discord.Path == "" {
+				a.Discord.Path = "/discord/interactions"
+			}
 		case "qq":
+			if a.QQ.Mode == "" {
+				a.QQ.Mode = "webhook"
+			}
 			if a.QQ.Path == "" {
 				a.QQ.Path = "/qq/webhook"
 			}
@@ -419,17 +453,53 @@ func (c *Config) validate() error {
 			if _, err := time.ParseDuration(a.Telegram.PollTimeout); err != nil {
 				return fmt.Errorf("config: account[%d]: invalid telegram.poll_timeout: %w", i, err)
 			}
+			switch a.Telegram.Mode {
+			case "polling":
+			case "webhook":
+				if a.Telegram.Listen == "" {
+					return fmt.Errorf("config: account[%d]: telegram.listen is required in webhook mode", i)
+				}
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported telegram.mode %q", i, a.Telegram.Mode)
+			}
 		case "satori":
 			if a.Satori.ServerURL == "" {
 				return fmt.Errorf("config: account[%d]: satori.server_url is required", i)
+			}
+			switch a.Satori.Mode {
+			case "ws":
+			case "webhook":
+				if a.Satori.Listen == "" {
+					return fmt.Errorf("config: account[%d]: satori.listen is required in webhook mode", i)
+				}
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported satori.mode %q", i, a.Satori.Mode)
 			}
 		case "discord":
 			if a.Discord.Token == "" {
 				return fmt.Errorf("config: account[%d]: discord.token is required", i)
 			}
+			switch a.Discord.Mode {
+			case "gateway":
+			case "interactions":
+				if a.Discord.Listen == "" || a.Discord.PublicKey == "" {
+					return fmt.Errorf("config: account[%d]: discord.listen and discord.public_key are required in interactions mode", i)
+				}
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported discord.mode %q", i, a.Discord.Mode)
+			}
 		case "qq":
-			if a.QQ.AppID == "" || a.QQ.AppSecret == "" || a.QQ.Listen == "" {
-				return fmt.Errorf("config: account[%d]: qq.app_id, qq.app_secret and qq.listen are required", i)
+			if a.QQ.AppID == "" || a.QQ.AppSecret == "" {
+				return fmt.Errorf("config: account[%d]: qq.app_id and qq.app_secret are required", i)
+			}
+			switch a.QQ.Mode {
+			case "webhook":
+				if a.QQ.Listen == "" {
+					return fmt.Errorf("config: account[%d]: qq.listen is required in webhook mode", i)
+				}
+			case "ws":
+			default:
+				return fmt.Errorf("config: account[%d]: unsupported qq.mode %q", i, a.QQ.Mode)
 			}
 		case "wechat":
 			mode := a.WeChat.Mode

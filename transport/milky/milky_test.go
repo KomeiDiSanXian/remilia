@@ -5,6 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 const messageEnvelope = `{
@@ -124,5 +128,125 @@ func TestMilkyURLDerivation(t *testing.T) {
 	}
 	if !strings.HasPrefix(a.wsURL(), "wss://") {
 		t.Fatal("expected wss")
+	}
+}
+
+func TestMilkyMentionAllFaceAndMedia(t *testing.T) {
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "milky", Account: "1"},
+		BaseURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	payload := []byte(`{"event_type":"message_receive","time":1700000000,"data":{"message_scene":"group","peer_id":20002,"message_seq":43,"sender_id":30003,"segments":[{"type":"mention_all","data":{}},{"type":"face","data":{"face_id":"178"}},{"type":"record","data":{"resource_id":"r1"}},{"type":"video","data":{"resource_id":"v1"}}]}}`)
+	ev, err := a.Decode(transport.Delivery{Receipt: "r", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(ev.Segments) != 4 || ev.Segments[0].Type != event.SegmentMentionAll ||
+		ev.Segments[1].Type != event.SegmentFace || ev.Segments[1].FaceID != "178" ||
+		ev.Segments[2].Type != event.SegmentAudio || ev.Segments[3].Type != event.SegmentVideo {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentMentionAll},
+			{Type: event.SegmentFace, FaceID: "178"},
+			{Type: event.SegmentAudio, URL: "https://example.com/a.amr"},
+			{Type: event.SegmentVideo, URL: "https://example.com/a.mp4"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Params struct {
+			Message []map[string]any `json:"message"`
+		} `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(call.Params.Message) != 4 || call.Params.Message[0]["type"] != "mention_all" ||
+		call.Params.Message[1]["type"] != "face" || call.Params.Message[2]["type"] != "record" || call.Params.Message[3]["type"] != "video" {
+		t.Fatalf("message = %+v", call.Params.Message)
+	}
+}
+
+func TestMilkyFileUploadAndReaction(t *testing.T) {
+	var uploaded map[string]any
+	var sent map[string]any
+	var order []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/upload_group_file", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = jsonx.Unmarshal(raw, &uploaded)
+		order = append(order, "upload")
+		_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{}}`))
+	})
+	mux.HandleFunc("/api/send_group_message", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = jsonx.Unmarshal(raw, &sent)
+		order = append(order, "send")
+		_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"message_seq":56}}`))
+	})
+	mux.HandleFunc("/api/send_group_message_reaction", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = jsonx.Unmarshal(raw, &sent)
+		order = append(order, "react")
+		_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "milky", Account: "1"},
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	raw, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentText, Text: "hi"},
+			{Type: event.SegmentFile, Name: "a.txt", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(path))}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := a.Send(context.Background(), raw); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if len(order) != 2 || order[0] != "upload" || order[1] != "send" {
+		t.Fatalf("order = %+v", order)
+	}
+	if uploaded["file_name"] != "a.txt" || !strings.HasPrefix(uploaded["file_uri"].(string), "base64://") {
+		t.Fatalf("uploaded = %+v", uploaded)
+	}
+	if sent["message"] == nil {
+		t.Fatalf("sent = %+v", sent)
+	}
+	raw, err = a.Encode(effect.Effect{
+		Action:  effect.ActionReact,
+		Chat:    event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{MessageID: "56", Segments: []event.Segment{{Type: event.SegmentText, Text: "👍"}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode react: %v", err)
+	}
+	if _, err := a.Send(context.Background(), raw); err != nil {
+		t.Fatalf("Send react: %v", err)
+	}
+	if sent["reaction"] != "👍" || sent["reaction_type"] != "emoji" || sent["is_add"] != true {
+		t.Fatalf("reaction = %+v", sent)
 	}
 }

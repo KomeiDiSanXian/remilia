@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -364,5 +366,66 @@ func TestSendMediaUpload(t *testing.T) {
 	media, _ := msgBody["media"].(map[string]any)
 	if media["file_info"] != "fi-1" {
 		t.Fatalf("media = %+v", msgBody)
+	}
+}
+
+func TestWebSocketGateway(t *testing.T) {
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/getAppAccessToken", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":"7200"}`))
+	})
+	mux.HandleFunc("/gateway", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"url":"ws` + srv.URL[len("http"):] + `/ws"}`))
+	})
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		write := func(v any) {
+			raw, _ := jsonx.Marshal(v)
+			_ = conn.WriteMessage(websocket.TextMessage, raw)
+		}
+		write(map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 30000}})
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		write(map[string]any{"op": 0, "s": 1, "t": "READY", "d": map[string]any{"session_id": "s"}})
+		write(map[string]any{"op": 0, "s": 2, "t": "GROUP_AT_MESSAGE_CREATE", "d": map[string]any{
+			"id": "msg-1", "content": "<@!bot> /ping", "timestamp": "2023-11-15T06:13:20Z",
+			"group_openid": "g1", "author": map[string]any{"member_openid": "u1", "member_nickname": "alice"},
+		}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:   "app", AppSecret: "secret", Mode: "ws",
+		BaseURL: srv.URL, TokenURL: srv.URL + "/app/getAppAccessToken",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv = %d %v", len(items), err)
+	}
+	ev, err := a.Decode(items[0])
+	if err != nil || ev.Chat.ID != "g1" || ev.Sender.ID != "u1" {
+		t.Fatalf("event = %+v %v", ev, err)
 	}
 }

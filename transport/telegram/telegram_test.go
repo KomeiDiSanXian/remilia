@@ -234,3 +234,126 @@ func TestSendLocalPhotoMultipart(t *testing.T) {
 		t.Fatal("photo field missing")
 	}
 }
+
+func TestDecodeAudioVideoAndReply(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	payload := []byte(`{"update_id":8,"message":{"message_id":43,"date":1700000000,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":5,"first_name":"Alice"},"caption":"clip","reply_to_message":{"message_id":41},"audio":{"file_id":"au1","duration":3,"mime_type":"audio/mpeg"},"video":{"file_id":"vi1","width":640,"height":360,"duration":4,"mime_type":"video/mp4"}}}`)
+	e, err := a.Decode(transport.Delivery{Receipt: "tg:8", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(e.Segments) != 4 || e.Segments[0].Type != event.SegmentReply || e.Segments[0].ReplyToID != "41" ||
+		e.Segments[1].Text != "clip" || e.Segments[2].Type != event.SegmentAudio || e.Segments[3].Type != event.SegmentVideo {
+		t.Fatalf("segments = %+v", e.Segments)
+	}
+}
+
+func TestEncodeAudioVideoAndReply(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	for _, tc := range []struct {
+		seg  event.Segment
+		want string
+		key  string
+	}{
+		{event.Segment{Type: event.SegmentAudio, URL: "https://example.com/a.mp3"}, "sendAudio", "audio"},
+		{event.Segment{Type: event.SegmentVideo, URL: "https://example.com/a.mp4"}, "sendVideo", "video"},
+		{event.Segment{Type: event.SegmentFile, URL: "https://example.com/a.zip"}, "sendDocument", "document"},
+	} {
+		cmd, err := a.Encode(effect.Effect{
+			Action: effect.ActionSend,
+			Chat:   event.Chat{ID: "-1001", IsGroup: true},
+			Message: effect.Message{Segments: []event.Segment{
+				{Type: event.SegmentReply, ReplyToID: "41"},
+				tc.seg,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Encode %s: %v", tc.want, err)
+		}
+		var call struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if call.Method != tc.want || call.Params[tc.key] != tc.seg.URL {
+			t.Fatalf("%s: method=%s params=%+v", tc.want, call.Method, call.Params)
+		}
+		if call.Params["reply_to_message_id"] != float64(41) {
+			t.Fatalf("%s reply = %+v", tc.want, call.Params["reply_to_message_id"])
+		}
+	}
+}
+
+func TestWebhookModeAuthAndDispatch(t *testing.T) {
+	api := &fakeAPI{}
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	a, err := New(Config{
+		Account:       identity.AccountRef{Tenant: "t", Platform: "telegram", Account: "1"},
+		Token:         "TOKEN",
+		BaseURL:       srv.URL,
+		Mode:          "webhook",
+		ListenAddr:    "127.0.0.1:0",
+		WebhookSecret: "s3cret",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	url := "http://" + a.Addr() + a.cfg.Path
+	payload := `{"update_id":9,"message":{"message_id":44,"date":1700000000,"chat":{"id":1,"type":"private"},"from":{"id":2,"first_name":"Bob"},"text":"hi"}}`
+	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(payload))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing secret status = %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodPost, url, strings.NewReader(payload))
+	req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "s3cret")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv = %d %v", len(items), err)
+	}
+	e, err := a.Decode(items[0])
+	if err != nil || e.Kind != event.KindPrivateMessage || e.Chat.ID != "1" {
+		t.Fatalf("event = %+v %v", e, err)
+	}
+}
+
+func TestBotCommandSuffixAndMentionEntity(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	a.botUsername = "bot"
+	a.botID = 1
+	payload := []byte(`{"update_id":10,"message":{"message_id":45,"date":1700000000,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":5,"first_name":"Alice"},"text":"/ping@bot now","entities":[{"type":"mention","offset":5,"length":4}]}}`)
+	e, err := a.Decode(transport.Delivery{Receipt: "tg:10", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(e.Segments) != 1 || e.Segments[0].Text != "/ping now" {
+		t.Fatalf("segments = %+v", e.Segments)
+	}
+	if !e.Caps.DirectedAtBot || len(e.Caps.Mentions) != 1 || !e.Caps.Mentions[0].IsSelf {
+		t.Fatalf("caps = %+v", e.Caps)
+	}
+}

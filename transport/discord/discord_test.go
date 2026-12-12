@@ -1,7 +1,15 @@
 package discord
 
 import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,6 +132,151 @@ func TestEncodeLocalFile(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 	if call.Method != "send_file" || call.Params["file_path"] != "/tmp/a.png" {
+		t.Fatalf("call = %+v", call)
+	}
+}
+
+func TestDecodeAudioAndEncodeLocalMedia(t *testing.T) {
+	a := newAdapter(t)
+	w := wireEvent{
+		Type: "message_create",
+		Message: &discordgo.Message{
+			ID: "m2", ChannelID: "c1", GuildID: "g1", Content: "clip", MentionEveryone: true,
+			Author: &discordgo.User{ID: "u1", Username: "alice"},
+			Attachments: []*discordgo.MessageAttachment{
+				{ID: "a1", URL: "https://example.com/a.mp3", Filename: "a.mp3", ContentType: "audio/mpeg", Size: 10},
+			},
+		},
+		ChannelID: "c1", GuildID: "g1",
+	}
+	ev, err := a.Decode(transport.Delivery{Raw: transport.RawEvent{Payload: mustJSON(t, w)}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(ev.Segments) != 3 || ev.Segments[1].Type != event.SegmentAudio || ev.Segments[1].MIME != "audio/mpeg" || ev.Segments[2].Type != event.SegmentMentionAll {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	path := filepath.Join(t.TempDir(), "a.mp3")
+	if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "c1", ParentID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentMentionAll},
+			{Type: event.SegmentAudio, Name: "a.mp3", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(path))}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if call.Method != "send_file" || call.Params["file_path"] != path {
+		t.Fatalf("call = %+v", call)
+	}
+	if call.Params["content"] != "@everyone" {
+		t.Fatalf("content = %v", call.Params["content"])
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := jsonx.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return raw
+}
+
+func TestInteractionsMode(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "discord", Account: "1"},
+		Token:      "tok",
+		Mode:       "interactions",
+		ListenAddr: "127.0.0.1:0",
+		PublicKey:  hex.EncodeToString(pub),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	url := "http://" + a.Addr() + a.cfg.Path
+	sign := func(body string, ts string) (string, string) {
+		return hex.EncodeToString(ed25519.Sign(priv, []byte(ts+body))), ts
+	}
+	ping := `{"id":"i0","type":1}`
+	sig, ts := sign(ping, "1700000000")
+	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(ping))
+	req.Header.Set("X-Signature-Ed25519", sig)
+	req.Header.Set("X-Signature-Timestamp", ts)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(raw) != `{"type":1}` {
+		t.Fatalf("ping response = %s", raw)
+	}
+
+	body := `{"id":"i1","type":2,"token":"itok","channel_id":"c1","guild_id":"g1","member":{"user":{"id":"u1","username":"alice"}},"data":{"id":"cmd","name":"ping","type":1,"options":[{"name":"x","type":3,"value":"y"}]}}`
+	sig, ts = sign(body, "1700000001")
+	req, _ = http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	req.Header.Set("X-Signature-Ed25519", sig)
+	req.Header.Set("X-Signature-Timestamp", ts)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("interaction: %v", err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(raw) != `{"type":5}` {
+		t.Fatalf("interaction response = %s", raw)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv = %d %v", len(items), err)
+	}
+	ev, err := a.Decode(items[0])
+	if err != nil || ev.Kind != event.KindInteraction || ev.Chat.ID != "c1" || ev.Sender.ID != "u1" {
+		t.Fatalf("event = %+v %v", ev, err)
+	}
+	if len(ev.Segments) != 1 || ev.Segments[0].Text != "/ping x=y" {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: string(items[0].Receipt),
+		Chat:    ev.Chat,
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "pong"}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode followup: %v", err)
+	}
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode call: %v", err)
+	}
+	if call.Method != "followup" || call.Params["token"] != "itok" {
 		t.Fatalf("call = %+v", call)
 	}
 }

@@ -3,8 +3,12 @@ package discord
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -25,6 +29,13 @@ import (
 type Config struct {
 	Account identity.AccountRef
 	Token   string
+	// Mode 为 gateway（默认）或 interactions。
+	Mode string
+	// ListenAddr / Path / PublicKey 只在 interactions 模式使用。
+	ListenAddr string
+	Path       string
+	// PublicKey 是 Discord 应用公钥（32 字节 hex）。
+	PublicKey string
 	// Intents 覆盖默认 intents（默认 guilds/messages/dm/members/reactions + message content）。
 	Intents discordgo.Intent
 	// EventBufferSize 默认 128。
@@ -33,12 +44,17 @@ type Config struct {
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
 type Adapter struct {
-	cfg Config
+	cfg    Config
+	pubKey ed25519.PublicKey
 
 	mu      sync.Mutex
 	session *discordgo.Session
+	server  *http.Server
+	ln      net.Listener
 	events  chan transport.Delivery
 	closed  bool
+	appID   string
+	tickets map[string]string
 }
 
 // New 校验配置并创建适配器。
@@ -52,6 +68,12 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.EventBufferSize <= 0 {
 		cfg.EventBufferSize = 128
 	}
+	if cfg.Mode == "" {
+		cfg.Mode = "gateway"
+	}
+	if cfg.Mode != "gateway" && cfg.Mode != "interactions" {
+		return nil, fmt.Errorf("discord: unsupported mode %q", cfg.Mode)
+	}
 	if cfg.Intents == 0 {
 		cfg.Intents = discordgo.IntentsGuilds |
 			discordgo.IntentsGuildMessages |
@@ -60,7 +82,22 @@ func New(cfg Config) (*Adapter, error) {
 			discordgo.IntentsGuildMembers |
 			discordgo.IntentsGuildMessageReactions
 	}
-	return &Adapter{cfg: cfg, events: make(chan transport.Delivery, cfg.EventBufferSize)}, nil
+	a := &Adapter{cfg: cfg, events: make(chan transport.Delivery, cfg.EventBufferSize), tickets: make(map[string]string)}
+	if cfg.Mode == "interactions" {
+		if cfg.ListenAddr == "" {
+			return nil, errors.New("discord: listen is required in interactions mode")
+		}
+		if cfg.Path == "" {
+			cfg.Path = "/discord/interactions"
+			a.cfg.Path = cfg.Path
+		}
+		key, err := hex.DecodeString(cfg.PublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			return nil, errors.New("discord: public_key must be a 32-byte hex Ed25519 key")
+		}
+		a.pubKey = ed25519.PublicKey(key)
+	}
+	return a, nil
 }
 
 // Identity 实现 transport.Source。
@@ -90,6 +127,15 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	a.mu.Lock()
 	a.session = s
 	a.mu.Unlock()
+	if a.cfg.Mode == "interactions" {
+		if err := a.startInteractions(); err != nil {
+			a.mu.Lock()
+			a.session = nil
+			a.mu.Unlock()
+			return err
+		}
+		return nil
+	}
 	done := make(chan error, 1)
 	go func() { done <- s.Open() }()
 	select {
@@ -104,6 +150,32 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// Addr 返回 interactions webhook 实际监听地址。
+func (a *Adapter) Addr() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ln == nil {
+		return ""
+	}
+	return a.ln.Addr().String()
+}
+
+func (a *Adapter) startInteractions() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc(a.cfg.Path, a.handleInteraction)
+	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("discord: listen: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.mu.Lock()
+	a.server = srv
+	a.ln = ln
+	a.mu.Unlock()
+	go func() { _ = srv.Serve(ln) }()
+	return nil
 }
 
 // Recv 实现 transport.Source。
@@ -138,8 +210,8 @@ func (a *Adapter) Shard() (int, int, bool) {
 // Limits 返回默认配额提示。
 func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{PerSecond: 5, Burst: 5} }
 
-// Close 关闭 gateway。
-func (a *Adapter) Close(context.Context) error {
+// Close 关闭 gateway 或 interactions server。
+func (a *Adapter) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -148,7 +220,13 @@ func (a *Adapter) Close(context.Context) error {
 	a.closed = true
 	s := a.session
 	a.session = nil
+	srv := a.server
+	a.server = nil
+	a.ln = nil
 	a.mu.Unlock()
+	if srv != nil {
+		_ = srv.Shutdown(ctx)
+	}
 	if s != nil {
 		return s.Close()
 	}
@@ -156,16 +234,17 @@ func (a *Adapter) Close(context.Context) error {
 }
 
 type wireEvent struct {
-	Type       string             `json:"type"`
-	Message    *discordgo.Message `json:"message,omitempty"`
-	Member     *discordgo.Member  `json:"member,omitempty"`
-	Guild      *discordgo.Guild   `json:"guild,omitempty"`
-	MessageID  string             `json:"message_id,omitempty"`
-	ChannelID  string             `json:"channel_id,omitempty"`
-	GuildID    string             `json:"guild_id,omitempty"`
-	UserID     string             `json:"user_id,omitempty"`
-	Emoji      *discordgo.Emoji   `json:"emoji,omitempty"`
-	OccurredAt time.Time          `json:"occurred_at"`
+	Type        string                 `json:"type"`
+	Message     *discordgo.Message     `json:"message,omitempty"`
+	Member      *discordgo.Member      `json:"member,omitempty"`
+	Guild       *discordgo.Guild       `json:"guild,omitempty"`
+	Interaction *discordgo.Interaction `json:"interaction,omitempty"`
+	MessageID   string                 `json:"message_id,omitempty"`
+	ChannelID   string                 `json:"channel_id,omitempty"`
+	GuildID     string                 `json:"guild_id,omitempty"`
+	UserID      string                 `json:"user_id,omitempty"`
+	Emoji       *discordgo.Emoji       `json:"emoji,omitempty"`
+	OccurredAt  time.Time              `json:"occurred_at"`
 }
 
 func (a *Adapter) emit(w wireEvent) {
@@ -180,6 +259,8 @@ func (a *Adapter) emit(w wireEvent) {
 	switch {
 	case w.Message != nil:
 		native += ":" + w.Message.ID
+	case w.Interaction != nil:
+		native += ":" + w.Interaction.ID
 	case w.MessageID != "":
 		native += ":" + w.MessageID
 	case w.Emoji != nil:
@@ -321,10 +402,18 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 		for _, att := range m.Attachments {
 			segType := event.SegmentFile
-			if strings.HasPrefix(att.ContentType, "image/") {
+			switch {
+			case strings.HasPrefix(att.ContentType, "image/"):
 				segType = event.SegmentImage
+			case strings.HasPrefix(att.ContentType, "audio/"):
+				segType = event.SegmentAudio
+			case strings.HasPrefix(att.ContentType, "video/"):
+				segType = event.SegmentVideo
 			}
-			ev.Segments = append(ev.Segments, event.Segment{Type: segType, URL: att.URL, Name: att.Filename})
+			ev.Segments = append(ev.Segments, event.Segment{Type: segType, URL: att.URL, Name: att.Filename, MIME: att.ContentType, Size: int64(att.Size)})
+		}
+		if m.MentionEveryone {
+			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMentionAll})
 		}
 		if m.ReferencedMessage != nil {
 			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentReply, ReplyToID: m.ReferencedMessage.ID})
@@ -355,6 +444,35 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		if w.Emoji != nil {
 			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: w.Emoji.Name})
 		}
+	case "interaction_create":
+		inter := w.Interaction
+		if inter == nil {
+			return event.Event{}, errors.New("discord: interaction missing")
+		}
+		ev.Kind = event.KindInteraction
+		ev.NativeID = inter.ID
+		ev.Chat.ID = inter.ChannelID
+		ev.Chat.ParentID = inter.GuildID
+		ev.Chat.IsGroup = inter.GuildID != ""
+		ev.Chat.IsDM = inter.GuildID == ""
+		if inter.Member != nil && inter.Member.User != nil {
+			ev.Sender.ID = inter.Member.User.ID
+			ev.Sender.DisplayName = inter.Member.User.Username
+			ev.Sender.IsBot = inter.Member.User.Bot
+		} else if inter.User != nil {
+			ev.Sender.ID = inter.User.ID
+			ev.Sender.DisplayName = inter.User.Username
+			ev.Sender.IsBot = inter.User.Bot
+		}
+		if text := interactionText(inter.Data); text != "" {
+			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: text})
+		}
+		if inter.Token != "" {
+			a.putTicket(string(d.Receipt), inter.Token)
+		}
+		if ev.Chat.ID == "" {
+			ev.Chat.ID = "discord/interaction"
+		}
 	default:
 		ev.Kind = event.KindNotice
 	}
@@ -364,9 +482,42 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	return ev, nil
 }
 
+func (a *Adapter) putTicket(key, token string) {
+	a.mu.Lock()
+	a.tickets[key] = token
+	a.mu.Unlock()
+}
+
+func (a *Adapter) ticket(key string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tickets[key]
+}
+
+func (a *Adapter) applicationID(s *discordgo.Session) (string, error) {
+	a.mu.Lock()
+	appID := a.appID
+	a.mu.Unlock()
+	if appID != "" {
+		return appID, nil
+	}
+	u, err := s.User("@me")
+	if err != nil {
+		return "", fmt.Errorf("discord: get application id: %w", err)
+	}
+	a.mu.Lock()
+	a.appID = u.ID
+	a.mu.Unlock()
+	return u.ID, nil
+}
+
 // Encode 实现 transport.Codec。
 func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	params := map[string]any{"channel_id": e.Chat.ID}
+	followupToken := ""
+	if a.cfg.Mode == "interactions" && e.ReplyTo != "" {
+		followupToken = a.ticket(e.ReplyTo)
+	}
 	var method string
 	switch e.Action {
 	case effect.ActionSend:
@@ -377,7 +528,8 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["file_path"] = path
 		} else {
 			for _, s := range e.Message.Segments {
-				if s.Type == event.SegmentFile || s.Type == event.SegmentImage {
+				switch s.Type {
+				case event.SegmentFile, event.SegmentImage, event.SegmentAudio, event.SegmentVideo:
 					if s.URL != "" {
 						params["content"] = strings.TrimSpace(params["content"].(string) + "\n" + s.URL)
 					}
@@ -422,6 +574,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	default:
 		return transport.RawCommand{}, fmt.Errorf("discord: unsupported action %s", e.Action)
 	}
+	if followupToken != "" && (method == "send" || method == "send_file") {
+		method = "followup"
+		params["token"] = followupToken
+		delete(params, "channel_id")
+	}
 	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
 	if err != nil {
 		return transport.RawCommand{}, err
@@ -431,7 +588,9 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 
 func mediaPath(segs []event.Segment) string {
 	for _, s := range segs {
-		if s.Type != event.SegmentImage && s.Type != event.SegmentFile {
+		switch s.Type {
+		case event.SegmentImage, event.SegmentAudio, event.SegmentVideo, event.SegmentFile:
+		default:
 			continue
 		}
 		if path := event.SegmentFilePath(s); path != "" {
@@ -449,6 +608,8 @@ func textOf(segs []event.Segment) string {
 			b.WriteString(s.Text)
 		case event.SegmentMention:
 			b.WriteString("<@" + s.UserID + ">")
+		case event.SegmentMentionAll:
+			b.WriteString("@everyone")
 		}
 	}
 	return strings.TrimSpace(b.String())
@@ -471,6 +632,30 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	}
 	channelID, _ := call.Params["channel_id"].(string)
 	switch call.Method {
+	case "followup":
+		token, _ := call.Params["token"].(string)
+		content, _ := call.Params["content"].(string)
+		appID, err := a.applicationID(s)
+		if err != nil {
+			return "", err
+		}
+		data := &discordgo.WebhookParams{Content: content}
+		if path, _ := call.Params["file_path"].(string); path != "" {
+			f, err := os.Open(path)
+			if err != nil {
+				return "", err
+			}
+			defer func() { _ = f.Close() }()
+			data.Files = []*discordgo.File{{Name: filepath.Base(path), Reader: f}}
+		}
+		msg, err := s.WebhookExecute(appID, token, true, data)
+		if err != nil {
+			return "", err
+		}
+		if msg != nil && msg.ID != "" {
+			return transport.Receipt(msg.ID), nil
+		}
+		return transport.Receipt("discord:ok"), nil
 	case "send":
 		content, _ := call.Params["content"].(string)
 		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{Content: content})

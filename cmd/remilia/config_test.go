@@ -302,3 +302,115 @@ accounts:
 		t.Fatalf("webhook config: %v", err)
 	}
 }
+
+func TestLoadConfigTelegramWebhookMode(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - platform: telegram
+    account: "123"
+    telegram:
+      token: tok
+      mode: webhook
+      listen: 127.0.0.1:8443
+      webhook_secret: s3cret
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Accounts[0].Telegram.Mode != "webhook" || cfg.Accounts[0].Telegram.Listen == "" {
+		t.Fatalf("telegram = %+v", cfg.Accounts[0].Telegram)
+	}
+	missing := writeConfig(t, `
+accounts:
+  - platform: telegram
+    account: "123"
+    telegram:
+      token: tok
+      mode: webhook
+`)
+	if _, err := LoadConfig(missing); err == nil {
+		t.Fatal("telegram webhook without listen should fail")
+	}
+}
+
+func TestLoadConfigSatoriWebhookMode(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - platform: satori
+    account: "123"
+    satori:
+      server_url: http://127.0.0.1:5140
+      mode: webhook
+      listen: 127.0.0.1:5141
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Accounts[0].Satori.Mode != "webhook" || cfg.Accounts[0].Satori.Path != "/satori/webhook" {
+		t.Fatalf("satori = %+v", cfg.Accounts[0].Satori)
+	}
+	missing := writeConfig(t, `
+accounts:
+  - platform: satori
+    account: "123"
+    satori:
+      server_url: http://127.0.0.1:5140
+      mode: webhook
+`)
+	if _, err := LoadConfig(missing); err == nil {
+		t.Fatal("satori webhook without listen should fail")
+	}
+}
+
+func TestLoadConfigDiscordInteractionsMode(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - platform: discord
+    account: "123"
+    discord:
+      token: tok
+      mode: interactions
+      listen: 127.0.0.1:8095
+`)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("discord interactions without public_key should fail")
+	}
+	path = writeConfig(t, `
+accounts:
+  - platform: discord
+    account: "123"
+    discord:
+      token: tok
+      mode: interactions
+      listen: 127.0.0.1:8095
+      public_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Accounts[0].Discord.Path != "/discord/interactions" {
+		t.Fatalf("discord = %+v", cfg.Accounts[0].Discord)
+	}
+}
+
+func TestLoadConfigQQWebSocketMode(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - platform: qq
+    account: "123"
+    qq:
+      app_id: app
+      app_secret: secret
+      mode: ws
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Accounts[0].QQ.Mode != "ws" || cfg.Accounts[0].QQ.Path != "/qq/webhook" {
+		t.Fatalf("qq = %+v", cfg.Accounts[0].QQ)
+	}
+}

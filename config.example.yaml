@@ -24,13 +24,18 @@ accounts:
     state_dir: data/default/onebot/10001/state
     reply_policy: fail       # fail | fallback_active
 
-  # Telegram 示例（long polling）：
+  # Telegram 示例（polling 或 webhook）：
   # - tenant: default
   #   platform: telegram
   #   account: "123456"
   #   telegram:
   #     token: "${TELEGRAM_BOT_TOKEN}"
+  #     mode: polling                 # polling | webhook
   #     poll_timeout: 30s
+  #     # mode: webhook
+  #     # listen: "0.0.0.0:8443"
+  #     # path: "/telegram/webhook"
+  #     # webhook_secret: "${TELEGRAM_WEBHOOK_SECRET}"
 
   # Milky 示例（WS 事件 + HTTP API）：
   # - tenant: default
@@ -40,7 +45,7 @@ accounts:
   #     base_url: "http://127.0.0.1:3000"
   #     access_token: "${MILKY_ACCESS_TOKEN}"
 
-  # Satori 示例（Chronocat/LuckyLilliaBot 等）：
+  # Satori 示例（Chronocat/LuckyLilliaBot 等，ws 或 webhook）：
   # - tenant: default
   #   platform: satori
   #   account: "10001"
@@ -48,23 +53,34 @@ accounts:
   #     server_url: "http://127.0.0.1:5140"
   #     token: "${SATORI_TOKEN}"
   #     version: v1
+  #     mode: ws                      # ws | webhook
+  #     # mode: webhook
+  #     # listen: "0.0.0.0:5141"
+  #     # path: "/satori/webhook"
 
-  # Discord gateway 示例：
+  # Discord gateway / interactions 示例：
   # - tenant: default
   #   platform: discord
   #   account: "1234567890"
   #   discord:
   #     token: "${DISCORD_BOT_TOKEN}"
+  #     mode: gateway                 # gateway | interactions
+  #     # mode: interactions
+  #     # listen: "0.0.0.0:8095"
+  #     # path: "/discord/interactions"
+  #     # public_key: "${DISCORD_PUBLIC_KEY}"
 
-  # QQ 官方机器人（webhook）示例：
+  # QQ 官方机器人（webhook 或 WebSocket gateway）示例：
   # - tenant: default
   #   platform: qq
   #   account: "appid"
   #   qq:
   #     app_id: "${QQ_APP_ID}"
   #     app_secret: "${QQ_APP_SECRET}"
+  #     mode: webhook                 # webhook | ws
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
+  #     # mode: ws                    # 主动连接官方 gateway，无需 listen
 
   # 企业微信智能机器人（推荐长连接）示例：
   # - tenant: default

@@ -713,10 +713,14 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 		return a, a, a, nil
 	case "telegram":
 		a, err := telegram.New(telegram.Config{
-			Account:     account,
-			Token:       ac.Telegram.Token,
-			BaseURL:     ac.Telegram.BaseURL,
-			PollTimeout: duration(ac.Telegram.PollTimeout),
+			Account:       account,
+			Token:         ac.Telegram.Token,
+			BaseURL:       ac.Telegram.BaseURL,
+			Mode:          ac.Telegram.Mode,
+			ListenAddr:    ac.Telegram.Listen,
+			Path:          ac.Telegram.Path,
+			WebhookSecret: ac.Telegram.WebhookSecret,
+			PollTimeout:   duration(ac.Telegram.PollTimeout),
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -734,10 +738,13 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 		return a, a, a, nil
 	case "satori":
 		a, err := satori.New(satori.Config{
-			Account:   account,
-			ServerURL: ac.Satori.ServerURL,
-			Token:     ac.Satori.Token,
-			Version:   ac.Satori.Version,
+			Account:    account,
+			ServerURL:  ac.Satori.ServerURL,
+			Token:      ac.Satori.Token,
+			Version:    ac.Satori.Version,
+			Mode:       ac.Satori.Mode,
+			ListenAddr: ac.Satori.Listen,
+			Path:       ac.Satori.Path,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -745,8 +752,12 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 		return a, a, a, nil
 	case "discord":
 		a, err := discord.New(discord.Config{
-			Account: account,
-			Token:   ac.Discord.Token,
+			Account:    account,
+			Token:      ac.Discord.Token,
+			Mode:       ac.Discord.Mode,
+			ListenAddr: ac.Discord.Listen,
+			Path:       ac.Discord.Path,
+			PublicKey:  ac.Discord.PublicKey,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -757,6 +768,7 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			Account:    account,
 			AppID:      ac.QQ.AppID,
 			AppSecret:  ac.QQ.AppSecret,
+			Mode:       ac.QQ.Mode,
 			BaseURL:    ac.QQ.BaseURL,
 			TokenURL:   ac.QQ.TokenURL,
 			ListenAddr: ac.QQ.Listen,

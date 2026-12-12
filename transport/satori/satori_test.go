@@ -14,6 +14,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 const sampleEvent = `{
@@ -124,5 +125,139 @@ func TestSatoriEncodeContent(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("content %q missing %q", got, want)
 		}
+	}
+}
+
+func TestWebhookModeAuthAndDispatch(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"m2"}`))
+	}))
+	defer api.Close()
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "satori", Account: "1"},
+		ServerURL:  api.URL,
+		Token:      "tok",
+		Mode:       "webhook",
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	url := "http://" + a.Addr() + a.cfg.Path
+	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(sampleEvent))
+	req.Header.Set("Satori-Opcode", "0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing auth status = %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodPost, url, strings.NewReader(sampleEvent))
+	req.Header.Set("Satori-Opcode", "0")
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 || items[0].Receipt != "satori:11" {
+		t.Fatalf("Recv = %+v %v", items, err)
+	}
+	ev, err := a.Decode(items[0])
+	if err != nil || ev.Chat.ID != "c1" || ev.Sender.ID != "u1" {
+		t.Fatalf("event = %+v %v", ev, err)
+	}
+}
+
+func TestMentionAllFaceRoundTrip(t *testing.T) {
+	a, err := New(Config{
+		Account:   identity.AccountRef{Tenant: "t", Platform: "satori", Account: "1"},
+		ServerURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ev, err := a.Decode(transport.Delivery{Raw: transport.RawEvent{Payload: []byte(`{"sn":1,"type":"message-created","message":{"id":"m","content":"<at type=\"all\"/> <emoji id=\"178\"/>","channel":{"id":"c1","type":0}}}`)}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(ev.Segments) < 3 {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	mentionAll, face := false, false
+	for _, seg := range ev.Segments {
+		if seg.Type == event.SegmentMentionAll {
+			mentionAll = true
+		}
+		if seg.Type == event.SegmentFace && seg.FaceID == "178" {
+			face = true
+		}
+	}
+	if !mentionAll || !face {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "c1"},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentMentionAll},
+			{Type: event.SegmentFace, FaceID: "178"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Params struct {
+			Content string `json:"content"`
+		} `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(call.Params.Content, `<at type="all"/>`) || !strings.Contains(call.Params.Content, `<emoji id="178"/>`) {
+		t.Fatalf("content = %q", call.Params.Content)
+	}
+}
+
+func TestUploadMedia(t *testing.T) {
+	var gotName string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("ParseMultipartForm: %v", err)
+		}
+		f, h, err := r.FormFile("file")
+		if err != nil {
+			t.Errorf("FormFile: %v", err)
+		} else {
+			_ = f.Close()
+			gotName = h.Filename
+		}
+		_, _ = w.Write([]byte(`{"file":"https://cdn.example.com/x"}`))
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account:   identity.AccountRef{Tenant: "t", Platform: "satori", Account: "1"},
+		ServerURL: srv.URL,
+		Token:     "tok",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	url, err := a.UploadMedia(context.Background(), transport.Media{Data: []byte("abc"), Name: "a.txt"})
+	if err != nil || url != "https://cdn.example.com/x" || gotName != "a.txt" {
+		t.Fatalf("UploadMedia = %q %v name=%q", url, err, gotName)
 	}
 }
