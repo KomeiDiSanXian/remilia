@@ -3,14 +3,13 @@
 > **状态：历史（pre-#244，2026-12-12）**。PR #244（2026-12-13）修改了 engine/FSM/state/WAL/fileoutbox；本文数字需在 post-#244 复测后再引用。当前已知 #181/#228/#247。
 
 > 2026-12 独立复测与 v1 对照见 [`V1_V2_PARITY_2026-12.md`](V1_V2_PARITY_2026-12.md)。
-> 本文的 `cd v2` 命令属于 pre-promotion 布局，当前模块在仓库根目录。
+> 数字采集于 pre-promotion 布局；当前模块在仓库根目录，命令可直接在根目录复跑。
 
 本页记录 v2 MVP 的可重复基准与本地结果。数字只用于回归对比，不是容量承诺。
 
 ## 运行
 
 ```bash
-cd v2
 go test -run '^$' -bench . -benchtime=2s ./spool/wal ./engine
 ```
 
