@@ -1,16 +1,22 @@
 # v2 运维与故障排查
 
-本文对应 v2 MVP（OneBot 单平台、口径见 `docs/notes/35`、`docs/notes/36`）。
-先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法。
+本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord；口径见 `docs/notes/35`、`docs/notes/36`、`docs/notes/37`）。
+先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
+可用 `remilia-v2 --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错）。
 
 ## 1. 快速检查
 
 ```bash
 # 进程与账号状态（需要 admin.listen）
 curl -s http://127.0.0.1:8090/healthz
+curl -s http://127.0.0.1:8090/readyz
 curl -s http://127.0.0.1:8090/api/v1/accounts
 curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 ```
+
+`/healthz` 只表示进程存活；`/readyz` 会检查本节点持有的账号是否 ready，
+以及跨 scope 依赖是否 stale。`admin.listen` 绑定非回环地址时必须配置
+`admin.token`，否则启动会被拒绝。
 
 `/api/v1/accounts` 关键字段：
 
@@ -41,21 +47,30 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    人工重放（会重置 dedup marker、attempts 与 notbefore）：
 
    ```bash
-   cd v2
-   go run ./cmd/remilia-dlq \
+   # 发布产物自带 remilia-dlq；源码构建时用 `cd v2 && go run ./cmd/remilia-dlq`
+   ./remilia-dlq \
      --redis=redis://127.0.0.1:6379/0 \
      --account=default/onebot/10001 \
      --list
 
-   go run ./cmd/remilia-dlq \
+   ./remilia-dlq \
      --redis=redis://127.0.0.1:6379/0 \
      --account=default/onebot/10001 \
      --requeue=<stream-id>
    ```
 
    重放前先确认平台/outbox 已恢复，否则会再次进入 DLQ。
-5. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
+5. **scheduler/插件 handler 失败**：`dlq.enabled: true` 时，事件级 handler
+   错误写入 `data/{tenant}/{platform}/{account}/dlq/handler.jsonl`
+   （每行一条 JSON，含事件与错误）。
+6. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
    DLQ（策略 `fail`），不会改为主动消息。
+
+5. **其他平台**：
+   - Telegram：`telegram.token` 是否正确、Bot 是否被踢出群；long polling 不需要公网。
+   - Milky：`milky.base_url` 可访问、`access_token` 一致；事件走 WS，发送走 HTTP。
+   - Satori：`satori.server_url`/`token`/`version` 与 SDK 一致；WS 断线会按 SN 续传。
+   - Discord：token 与 intents（message content 需要在 Developer Portal 开启）。
 
 ## 3. 账号接管 / 双 owner
 
