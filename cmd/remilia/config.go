@@ -68,6 +68,7 @@ type AccountConfig struct {
 	Milky       MilkyConfig    `yaml:"milky"`
 	Satori      SatoriConfig   `yaml:"satori"`
 	Discord     DiscordConfig  `yaml:"discord"`
+	QQ          QQConfig       `yaml:"qq"`
 	SpoolDir    string         `yaml:"spool_dir"`
 	OutboxDir   string         `yaml:"outbox_dir"`
 	StateDir    string         `yaml:"state_dir"`
@@ -97,6 +98,16 @@ type SatoriConfig struct {
 // DiscordConfig 是 Discord gateway 配置。
 type DiscordConfig struct {
 	Token string `yaml:"token"`
+}
+
+// QQConfig 是 QQ 官方机器人（webhook）配置。
+type QQConfig struct {
+	AppID     string `yaml:"app_id"`
+	AppSecret string `yaml:"app_secret"`
+	BaseURL   string `yaml:"base_url"`
+	TokenURL  string `yaml:"token_url"`
+	Listen    string `yaml:"listen"`
+	Path      string `yaml:"path"`
 }
 
 // OneBotConfig 是 OneBot V11 连接配置。
@@ -260,6 +271,10 @@ func (c *Config) applyDefaults() {
 			if a.Satori.Version == "" {
 				a.Satori.Version = "v1"
 			}
+		case "qq":
+			if a.QQ.Path == "" {
+				a.QQ.Path = "/qq/webhook"
+			}
 		}
 		if a.SpoolDir == "" {
 			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
@@ -349,8 +364,8 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" {
-			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord)", i, a.Platform)
+		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" && a.Platform != "qq" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord|qq)", i, a.Platform)
 		}
 		switch a.Platform {
 		case "onebot":
@@ -384,6 +399,10 @@ func (c *Config) validate() error {
 		case "discord":
 			if a.Discord.Token == "" {
 				return fmt.Errorf("config: account[%d]: discord.token is required", i)
+			}
+		case "qq":
+			if a.QQ.AppID == "" || a.QQ.AppSecret == "" || a.QQ.Listen == "" {
+				return fmt.Errorf("config: account[%d]: qq.app_id, qq.app_secret and qq.listen are required", i)
 			}
 		}
 		if _, dup := seen[ref.Key()]; dup {

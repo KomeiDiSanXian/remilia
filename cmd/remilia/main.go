@@ -58,6 +58,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/satori"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 )
@@ -715,6 +716,20 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 		a, err := discord.New(discord.Config{
 			Account: account,
 			Token:   ac.Discord.Token,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "qq":
+		a, err := qq.New(qq.Config{
+			Account:    account,
+			AppID:      ac.QQ.AppID,
+			AppSecret:  ac.QQ.AppSecret,
+			BaseURL:    ac.QQ.BaseURL,
+			TokenURL:   ac.QQ.TokenURL,
+			ListenAddr: ac.QQ.Listen,
+			Path:       ac.QQ.Path,
 		})
 		if err != nil {
 			return nil, nil, nil, err
