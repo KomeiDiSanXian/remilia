@@ -23,7 +23,7 @@
    - 依赖 AI/MCP/Knowledgebase 的账号；
    - 使用 Dashboard/Desktop/Android 管理的部署；
    - 依赖 messagelog 历史检索/附件、auditlog 结构化查询、ratelimitui、
-     statistics、v1 自定义角色/等级、ACL 用户白名单、moderation 警告记录、
+     statistics、v1 自定义角色 Provider、ACL 用户白名单、moderation 警告记录、
      welcome/farewell 全局模板、cron/后台 job API、WASM 插件的账号；
    - 依赖配置热重载、tracing/pprof/coredump 的运维流程。
 5. **性能**：修复命令索引、Context 复用、middleware 缓存、权限鉴权、
@@ -38,7 +38,7 @@
 | 传输 | 8 平台常规消息；高级平台特性有缺口 | ✅ 主体达成，⚠️ 高级特性 |
 | Engine/命令 | 定义/别名/参数/flag/子命令/help/priority/Block/per-matcher middleware/OnDenied/权限注入 | ✅ 主体对齐 |
 | Matcher 语义 | 无 temp matcher、无按会话 DisableGroup/EnableGroup、无 keyword/mention 规则助手 | ⚠️ 部分缺口 |
-| 权限 | 统一 Authorizer；owner/admin/trusted/grants/群角色 | ⚠️ 模型简化，无自定义角色/等级/provider |
+| 权限 | 统一 Authorizer；owner/admin/trusted/自定义角色/等级/grants/群角色 | ⚠️ 无 provider；角色/等级模型已对齐 |
 | State | memory/file/sqlite/redis + Scoped | ✅ 能力对齐；file 有写放大，已补 sqlite |
 | FSM | 持久化会话、TTL、退出、路由 matcher | ✅ 基本对齐（无滑窗/owner 语义细微差异） |
 | Scheduler/Job | Every/After + RunNow；无 cron/retry/chain/status | ⚠️ 部分缺口 |
@@ -62,7 +62,7 @@
 | AI/MCP/Knowledgebase | `builtin/ai`（135 文件）、`builtin/mcp`、`builtin/knowledgebase` | 无 | AI 对话、工具调用、知识库、任务取消全部不可用 |
 | Dashboard/Desktop/Android | `api/` 写入端点、`dashboard/`、`desktop/` | `control/control.go` 仅 GET accounts/leases/shards | 无 GUI 管理、无配置/插件/FSM/scheduler 写操作 |
 | ACL 用户白名单 | `builtin/acl` 的 `ModeWhitelist`、`/acl mode` | `builtin/acl` 只有用户黑名单 + 会话 allow_chats；无用户白名单模式 | 白名单账号迁移后默认变为“放行”，属于安全回归 |
-| 自定义角色/等级 | `core/permission` + `builtin/core/permission` 的 role/level/provider | `builtin/permission` 只有 owner/admin/trusted/grants | v1 的 moderator/custom role 无法等价映射；内置角色已由 importer 展开，自定义角色仍需人工映射 |
+| 自定义角色 Provider | `core/permission` + `builtin/core/permission` 的 role/level/provider | `builtin/permission` 支持 owner/admin/trusted、自定义角色/等级与 `/perm role`；无 Provider | 依赖外部权限源的账号仍需改写；内置/自定义角色可由 importer 展开或写入 `roles:<user>` 并由 v2 定义接管 |
 | 消息历史/附件检索 | `builtin/messagelog` 26 文件（SQLite、内存环、附件、出站、查询、保留、迁移） | `builtin/messagelog` 仅 JSONL + `/msglog tail` | 历史查询、附件、出站记录、统计/AI 上下文全部缺失 |
 | 审计结构化查询 | `builtin/auditlog` SQLite + `Record` API + 查询 | `builtin/auditlog` JSONL + `/audit tail`，权限变更不写审计 | 合规/追责能力下降；v1 插件调用 `auditlog.Record` 需重写 |
 | moderation 警告记录 | `/warn` 持久化 + `/warnings` + `/clean` | `/warn` 只回复，不记录；无 `/warnings` `/clean` | 警告无留痕、无法复查/批量清理 |
@@ -70,14 +70,17 @@
 ### 本轮已修复的迁移缺陷
 
 - `remilia-import`：v1 ACL `mode=disabled` 时不再把名单导入为永久 deny；
-  `superadmin` 展开为 `*`，`moderator` 展开为 v1 默认权限，未知角色保留原名。
+  `superadmin` 展开为 `*`，`moderator` 展开为 v1 默认权限。自定义角色写入
+  `roles:<user>`，可由 `-roles`/`-role-level` 映射；未定义或与 v2 内置名冲突
+  时报告 `unmapped`，不再写可能提权的裸角色名授权。
   注意：v2 内置命令（moderation 等）目前要求 `admin`，导入的 moderator
   权限不会自动让它获得 v2 管理命令，需要按目标账号决定是否提升。
 - `builtin/acl`：`/acl allow-chat` 现在会真正加入 allow 列表并持久化
   `allow:` key，而不是只删除 deny。
-- `builtin/permission`：`/perm grant|revoke` 不能授予/撤销高于操作者
-  “显式配置角色”的权限，阻止 admin/群主给自己发 owner。
-- `builtin/permission`：兼容 v1 importer 写入的 `resource:*` 前缀通配，
+- `builtin/permission`：新增自定义角色/等级与 `/perm role`；`/perm grant|revoke`
+  不能授予/撤销高于操作者账号级等级的权限，角色定义/分配同样受等级与
+  `owner`/`*` 通配保护。
+- `builtin/permission`：兼容 v1 importer 写入的 `resource:*` 与 `*:*` 通配，
   不再只识别 `prefix.*`。
 
 ### P1：常见能力缩水，建议按目标账号补齐
@@ -87,7 +90,7 @@
 | welcome farewell/global/per-group | `builtin/welcome` 支持 `/farewell`、global 默认、按群配置、`{user}` 显示名 | `builtin/welcome` 仅账号级 `/welcome on/off/status/set`；无 farewell/global；`{user}` 变成 @ | 退群欢迎、全局模板、按群覆盖缺失，模板语义变化 |
 | moderation warnings/clean/ban | `/warn` 持久化 + `/warnings` + `/clean` + `kick --ban` | `/warn` 只回复；无 `/warnings` `/clean`；kick 不 ban | 警告无留痕，无法批量清理/封禁 |
 | ACL 备注/统计/clear/模式 | `/acl mode/add/remove/list/clear/stats`，Entry.Remark | `/acl deny-user/allow-user/deny-chat/allow-chat/list`；用户白名单模式缺失 | 名单难维护，无统计；白名单账号见 P0 |
-| admin/权限管理命令 | `/plugin info/unload`、`/perm role`、`/code gen/verify/list/revoke` | `/admin status/plugins/reload/disable/enable`、`/perm grant/revoke/list/whoami` | 验证码管理、角色分配、插件详情/卸载缺失 |
+| admin/权限管理命令 | `/plugin info/unload`、`/perm role`、`/code gen/verify/list/revoke` | `/admin status/plugins/reload/disable/enable`、`/perm grant/revoke/list/whoami`、`/perm role list/define/delete/assign/revoke` | 验证码管理、插件详情/卸载缺失 |
 | verifycode 语义 | 角色验证码 + `/code` + 首次 bootstrap 管理员 | 入群验证码（captcha） | 角色授权/引导流程不可用，需另建管理员 |
 | customcommands/autoresponder | 变量 `{user}/{group}/{time}`、精确/前缀/正则模式、冷却、ID | 简化模板/匹配，缺少上述能力 | 现有自定义命令/自动回复行为会变 |
 | ratelimitui | `/rl status/bans/stats/unban/reset` + 自适应限流 | 无插件；仅 `middleware.Cooldown` | 无按用户/命令限流、封禁与观测 |

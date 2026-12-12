@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -26,14 +27,19 @@ import (
 
 const namespace = "permission"
 
-// Plugin 保存账号内 user -> permission 集合。
+// Plugin 保存账号内 user -> permission 集合与角色定义/分配。
 type Plugin struct {
 	mu      sync.RWMutex
+	writeMu sync.Mutex // 串行化角色管理的“检查 + 写入”，防止 TOCTOU 提权
 	store   state.Store
 	owners  map[string]bool
 	admins  map[string]bool
 	trusted map[string]bool
 	grants  map[string]map[string]bool
+	// roles 是自定义角色定义；内置 owner/admin/trusted 不在此表。
+	roles map[string]Role
+	// userRoles 是 user -> 角色名集合，持久化到 roles:<user>。
+	userRoles map[string]map[string]bool
 }
 
 // New 返回 permission 插件工厂描述符。
@@ -57,12 +63,21 @@ func setup(pctx *plugin.Context) (any, error) {
 	if st == nil {
 		st = state.NewMemory()
 	}
+	roles, err := parseRolesConfig(pctx.Config["roles"])
+	if err != nil {
+		return nil, fmt.Errorf("permission: roles: %w", err)
+	}
+	if roles == nil {
+		roles = make(map[string]Role)
+	}
 	p := &Plugin{
-		store:   st,
-		owners:  stringSet(pctx.Config["owners"]),
-		admins:  stringSet(pctx.Config["admins"]),
-		trusted: stringSet(pctx.Config["trusted"]),
-		grants:  make(map[string]map[string]bool),
+		store:     st,
+		owners:    stringSet(pctx.Config["owners"]),
+		admins:    stringSet(pctx.Config["admins"]),
+		trusted:   stringSet(pctx.Config["trusted"]),
+		grants:    make(map[string]map[string]bool),
+		roles:     roles,
+		userRoles: make(map[string]map[string]bool),
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
@@ -78,8 +93,8 @@ func registerCommands(eng *engine.Engine, p *Plugin) {
 	def := command.Definition{
 		Name:        "perm",
 		Aliases:     []string{"permission"},
-		Usage:       "/perm <grant|revoke|list|whoami> [user] [permission]",
-		Summary:     "查看或管理权限",
+		Usage:       "/perm <grant|revoke|list|whoami|role> [user] [permission]",
+		Summary:     "查看或管理权限与角色",
 		Category:    "管理",
 		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
@@ -87,6 +102,8 @@ func registerCommands(eng *engine.Engine, p *Plugin) {
 			{Name: "revoke", Usage: "/perm revoke <user> <permission>", Summary: "撤销权限"},
 			{Name: "list", Usage: "/perm list [user]", Summary: "列出授权"},
 			{Name: "whoami", Usage: "/perm whoami", Summary: "查看自己的权限"},
+			{Name: "role", Usage: "/perm role <list|define|delete|assign|revoke> ...", Summary: "管理角色"},
+			{Name: "roles", Usage: "/perm roles", Summary: "列出角色（同 role list）"},
 		},
 	}
 	eng.OnDefinition(event.KindGroupMessage, def).
@@ -167,8 +184,71 @@ func (p *Plugin) handleManage(c *engine.Context) error {
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: p.describe(user)})
 	case "whoami":
 		return p.handleWhoami(c)
+	case "role":
+		return p.handleRole(c, args[1:])
+	case "roles":
+		return p.handleRole(c, []string{"list"})
 	default:
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + sub})
+	}
+}
+
+// handleRole 处理 /perm role 子命令。
+func (p *Plugin) handleRole(c *engine.Context, args []string) error {
+	if len(args) == 0 {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/perm role <list|define|delete|assign|revoke> ..."})
+	}
+	action := args[0]
+	rest := args[1:]
+	actor := c.Event().Sender.ID
+	reply := func(text string) error {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
+	}
+	switch action {
+	case "list":
+		return reply(p.DescribeRoles())
+	case "define":
+		if len(rest) < 2 {
+			return reply("用法：/perm role define <name> <level> <perm,perm,...>")
+		}
+		level, err := strconv.Atoi(rest[1])
+		if err != nil || level < 0 {
+			return reply("等级必须是非负整数。")
+		}
+		role := Role{
+			Name:        rest[0],
+			Level:       level,
+			Permissions: splitPermissionList(strings.Join(rest[2:], ",")),
+		}
+		if err := p.DefineRoleChecked(c.Context(), actor, role); err != nil {
+			return reply("定义角色失败：" + err.Error())
+		}
+		return reply(fmt.Sprintf("已定义角色 %s（等级 %d）。", role.Name, role.Level))
+	case "delete":
+		if len(rest) < 1 {
+			return reply("用法：/perm role delete <name>")
+		}
+		if err := p.DeleteRoleChecked(c.Context(), actor, rest[0]); err != nil {
+			return reply("删除角色失败：" + err.Error())
+		}
+		return reply("已删除角色 " + rest[0] + "。")
+	case "assign", "revoke":
+		if len(rest) < 2 {
+			return reply("用法：/perm role " + action + " <user> <role>")
+		}
+		var err error
+		if action == "assign" {
+			err = p.AssignRoleChecked(c.Context(), actor, rest[0], rest[1])
+		} else {
+			err = p.RevokeRoleChecked(c.Context(), actor, rest[0], rest[1])
+		}
+		if err != nil {
+			return reply("操作角色失败：" + err.Error())
+		}
+		done := map[string]string{"assign": "已授予", "revoke": "已撤销"}[action]
+		return reply(fmt.Sprintf("%s %s 的角色 %s。", done, rest[0], rest[1]))
+	default:
+		return reply("未知 role 子命令：" + action)
 	}
 }
 
@@ -199,18 +279,13 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	rank := 0
-	switch {
-	case p.owners[user]:
-		rank = rankOwner
-	case p.admins[user]:
-		rank = rankAdmin
-	case p.trusted[user]:
-		rank = rankTrusted
-	}
+	// rank 由配置的内置身份与已分配角色的最高等级共同决定；
+	// 角色权限在下面按角色索引直接匹配，不在热路径重建 effective 集合。
+	rank := p.rankLocked(user)
 	// #217：群角色只授予当前会话的 chat-admin，不再改写账号级 rank。
 	chatAdmin := ev.Sender.GroupRole == event.GroupRoleOwner || ev.Sender.GroupRole == event.GroupRoleAdmin
 	grants := p.grants[user]
+	userRoles := p.userRoles[user]
 	for _, required := range permissions {
 		if required == "user" {
 			return true
@@ -222,24 +297,42 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 		if requiredRank > 0 && rank >= requiredRank {
 			return true
 		}
-		if len(grants) == 0 {
-			continue
-		}
 		if grants[required] || grants["*"] {
 			return true
 		}
 		for have := range grants {
-			// 显式 admin/owner 授权覆盖 chat-admin；chat-admin 不能反向覆盖 admin。
-			if required == permChatAdmin && permissionRank(have) >= rankAdmin {
-				return true
-			}
-			if requiredRank > 0 && permissionRank(have) >= requiredRank {
-				return true
-			}
-			if grantMatches(have, required) {
+			if permissionAllows(have, required) {
 				return true
 			}
 		}
+		for roleName := range userRoles {
+			role, ok := p.roleLocked(roleName)
+			if !ok {
+				continue
+			}
+			for _, have := range role.Permissions {
+				if permissionAllows(have, required) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// permissionAllows 判断一条已持有的权限串是否覆盖 required。
+//
+// 同时处理等级权限（admin 覆盖 trusted）、v1 的 chat-admin 提升规则，
+// 以及 "resource:*"/"prefix.*" 通配。
+func permissionAllows(have, required string) bool {
+	if grantMatches(have, required) {
+		return true
+	}
+	if required == permChatAdmin {
+		return permissionRank(have) >= rankAdmin
+	}
+	if requiredRank := permissionRank(required); requiredRank > 0 {
+		return permissionRank(have) >= requiredRank
 	}
 	return false
 }
@@ -254,31 +347,14 @@ const (
 	rankOwner   = 3
 )
 
-// canManagePermission 限制 /perm 只能授予/撤销不高于操作者“显式配置角色”的权限。
+// canManagePermission 限制 /perm 只能授予/撤销不高于操作者账号级等级的权限。
 //
 // 群角色不参与这里的 rank（#217），因此群主/群管理员不能通过 /perm
 // 把自己提升为账号级 owner/admin。
 func (p *Plugin) canManagePermission(actor, permission string) bool {
 	p.mu.RLock()
-	rank := 0
-	switch {
-	case p.owners[actor]:
-		rank = rankOwner
-	case p.admins[actor]:
-		rank = rankAdmin
-	case p.trusted[actor]:
-		rank = rankTrusted
-	}
-	p.mu.RUnlock()
-	if permission == "*" || permission == "*:*" {
-		return rank >= rankOwner
-	}
-	required := permissionRank(permission)
-	if required == 0 {
-		// 普通权限串（如 command:weather）由 admin 管理。
-		return rank >= rankAdmin
-	}
-	return rank >= required
+	defer p.mu.RUnlock()
+	return p.canManagePermissionLocked(actor, permission)
 }
 
 func permissionRank(name string) int {
@@ -301,12 +377,12 @@ func (p *Plugin) effective(ev event.Event) []string {
 	defer p.mu.RUnlock()
 	set := make(map[string]bool)
 	add := func(perm string) { set[perm] = true }
-	switch {
-	case p.owners[user]:
+	switch rank := p.rankLocked(user); {
+	case rank >= rankOwner:
 		add("owner")
-	case p.admins[user]:
+	case rank >= rankAdmin:
 		add("admin")
-	case p.trusted[user]:
+	case rank >= rankTrusted:
 		add("trusted")
 	}
 	// #217：群角色只展示当前会话的 chat-admin，不再伪装成账号级 admin/owner。
@@ -316,6 +392,15 @@ func (p *Plugin) effective(ev event.Event) []string {
 	}
 	for perm := range p.grants[user] {
 		add(perm)
+	}
+	for roleName := range p.userRoles[user] {
+		role, ok := p.roleLocked(roleName)
+		if !ok {
+			continue
+		}
+		for _, perm := range role.Permissions {
+			add(perm)
+		}
 	}
 	out := make([]string, 0, len(set))
 	for perm := range set {
@@ -330,7 +415,7 @@ func (p *Plugin) effective(ev event.Event) []string {
 // 同时接受 v2 的 "prefix.*" 与 v1 importer 写入的 "resource:*"：
 // 后者在 v1 中表示该 resource 下的任意 action，迁移后不应退化为精确匹配。
 func grantMatches(have, required string) bool {
-	if have == "*" || have == required {
+	if have == "*" || have == "*:*" || have == required {
 		return true
 	}
 	if strings.HasSuffix(have, ".*") && strings.HasPrefix(required, strings.TrimSuffix(have, "*")) {
@@ -416,6 +501,61 @@ func (p *Plugin) load(ctx context.Context) error {
 		}
 		p.grants[user] = set
 	}
+	// 自定义角色定义。配置里的 roles 优先于持久化定义：配置是声明式的，
+	// /perm role define 的运行时覆盖在重启后会被配置重新覆盖。
+	roleItems, err := p.store.List(ctx, namespace, roleKeyPrefix, 0)
+	if err != nil {
+		return fmt.Errorf("permission: load roles: %w", err)
+	}
+	if p.roles == nil {
+		p.roles = make(map[string]Role)
+	}
+	for _, item := range roleItems {
+		name := strings.TrimPrefix(item.Key, roleKeyPrefix)
+		if name == "" {
+			continue
+		}
+		var role Role
+		if err := jsonx.Unmarshal(item.Value, &role); err != nil {
+			continue
+		}
+		role.Name = name
+		role = normalizeRole(role)
+		if err := validateRole(role); err != nil {
+			continue
+		}
+		if _, exists := p.roles[name]; exists {
+			continue
+		}
+		p.roles[name] = role
+	}
+	// 用户角色分配与直接授权分开持久化，避免角色名和权限串混淆。
+	assignmentItems, err := p.store.List(ctx, namespace, rolesKeyPrefix, 0)
+	if err != nil {
+		return fmt.Errorf("permission: load role assignments: %w", err)
+	}
+	if p.userRoles == nil {
+		p.userRoles = make(map[string]map[string]bool)
+	}
+	for _, item := range assignmentItems {
+		user := strings.TrimPrefix(item.Key, rolesKeyPrefix)
+		if user == "" {
+			continue
+		}
+		var names []string
+		if err := jsonx.Unmarshal(item.Value, &names); err != nil {
+			continue
+		}
+		set := make(map[string]bool, len(names))
+		for _, name := range names {
+			if name != "" {
+				set[name] = true
+			}
+		}
+		if len(set) > 0 {
+			p.userRoles[user] = set
+		}
+	}
 	return nil
 }
 
@@ -423,31 +563,37 @@ func (p *Plugin) describe(user string) string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if user != "" {
-		perms := make([]string, 0, len(p.grants[user]))
-		for perm := range p.grants[user] {
-			perms = append(perms, perm)
-		}
-		sort.Strings(perms)
-		return fmt.Sprintf("%s: %s", user, strings.Join(perms, ", "))
+		return userSummary(user, p.grants[user], p.userRoles[user])
 	}
-	users := make([]string, 0, len(p.grants))
+	seen := make(map[string]bool, len(p.grants)+len(p.userRoles))
 	for id := range p.grants {
+		seen[id] = true
+	}
+	for id := range p.userRoles {
+		seen[id] = true
+	}
+	users := make([]string, 0, len(seen))
+	for id := range seen {
 		users = append(users, id)
 	}
 	sort.Strings(users)
 	var b strings.Builder
 	for _, id := range users {
-		perms := make([]string, 0, len(p.grants[id]))
-		for perm := range p.grants[id] {
-			perms = append(perms, perm)
-		}
-		sort.Strings(perms)
-		fmt.Fprintf(&b, "%s: %s\n", id, strings.Join(perms, ", "))
+		fmt.Fprintln(&b, userSummary(id, p.grants[id], p.userRoles[id]))
 	}
 	if b.Len() == 0 {
 		return "暂无授权。"
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func userSummary(user string, grants, roles map[string]bool) string {
+	perms := sortedKeys(grants)
+	line := fmt.Sprintf("%s: %s", user, strings.Join(perms, ", "))
+	if len(roles) > 0 {
+		line += " (roles: " + strings.Join(sortedKeys(roles), ", ") + ")"
+	}
+	return line
 }
 
 func stringSet(raw any) map[string]bool {
