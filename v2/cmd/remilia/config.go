@@ -66,6 +66,8 @@ type AccountConfig struct {
 	OneBot      OneBotConfig   `yaml:"onebot"`
 	Telegram    TelegramConfig `yaml:"telegram"`
 	Milky       MilkyConfig    `yaml:"milky"`
+	Satori      SatoriConfig   `yaml:"satori"`
+	Discord     DiscordConfig  `yaml:"discord"`
 	SpoolDir    string         `yaml:"spool_dir"`
 	OutboxDir   string         `yaml:"outbox_dir"`
 	StateDir    string         `yaml:"state_dir"`
@@ -83,6 +85,18 @@ type TelegramConfig struct {
 type MilkyConfig struct {
 	BaseURL     string `yaml:"base_url"`
 	AccessToken string `yaml:"access_token"`
+}
+
+// SatoriConfig 是 Satori WS+HTTP 配置。
+type SatoriConfig struct {
+	ServerURL string `yaml:"server_url"`
+	Token     string `yaml:"token"`
+	Version   string `yaml:"version"`
+}
+
+// DiscordConfig 是 Discord gateway 配置。
+type DiscordConfig struct {
+	Token string `yaml:"token"`
 }
 
 // OneBotConfig 是 OneBot V11 连接配置。
@@ -240,6 +254,10 @@ func (c *Config) applyDefaults() {
 			if a.Milky.BaseURL == "" {
 				a.Milky.BaseURL = "http://127.0.0.1:3000"
 			}
+		case "satori":
+			if a.Satori.Version == "" {
+				a.Satori.Version = "v1"
+			}
 		}
 		if a.SpoolDir == "" {
 			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
@@ -329,8 +347,8 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" {
-			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky)", i, a.Platform)
+		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord)", i, a.Platform)
 		}
 		switch a.Platform {
 		case "onebot":
@@ -352,6 +370,14 @@ func (c *Config) validate() error {
 			}
 			if _, err := time.ParseDuration(a.Telegram.PollTimeout); err != nil {
 				return fmt.Errorf("config: account[%d]: invalid telegram.poll_timeout: %w", i, err)
+			}
+		case "satori":
+			if a.Satori.ServerURL == "" {
+				return fmt.Errorf("config: account[%d]: satori.server_url is required", i)
+			}
+		case "discord":
+			if a.Discord.Token == "" {
+				return fmt.Errorf("config: account[%d]: discord.token is required", i)
 			}
 		}
 		if _, dup := seen[ref.Key()]; dup {

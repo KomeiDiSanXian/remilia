@@ -35,3 +35,9 @@
 
 - **i18n**：`v2/i18n` bundle（目录加载、fallback、格式化）+ 用户 locale 持久化；已注入 `plugin.Context`。
 - **middleware**：`middleware.Cooldown`（按 handler + 用户冷却，state 持久化）。
+
+### 平台/插件第二批
+
+- **平台**：新增 Satori（WS + HTTP，message/guild/member/reaction/interaction，send/edit/delete/react）与 Discord gateway（message/guild/member/reaction 事件，send/edit/delete/react）。
+- **内置插件**：新增 `keywordfilter`（撤回/提示 + `/filter`）、`broadcast`（记录会话 + `/broadcast`，`Context.EmitTo` 跨会话发送）。
+- 仍未覆盖：QQ 官方、企业微信；OneBot `http_post` 与媒体上传；Discord interactions 模式。
