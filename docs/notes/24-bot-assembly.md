@@ -1,5 +1,8 @@
 # 24 — Bot 装配层：从 Engine 到进程的最后一公里
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > `core/engine` 回答的是"一个事件如何被匹配和执行"，但一个能上线的机器人还差很多：
 > 平台连接怎么建立和断开、插件何时 Setup/Teardown、收到 Ctrl+C 之后按什么顺序收尾、
 > 健康检查暴露在哪里、pprof 何时启动。根包 `remilia` 的

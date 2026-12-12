@@ -1,5 +1,8 @@
 # ZeroBot 基因溯源——从借鉴到超越
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > Remilia 的架构并非凭空诞生。它的核心模式——引擎 + 匹配器 + 规则 + 处理器——继承自 [wdvxdr1123/ZeroBot](https://github.com/wdvxdr1123/ZeroBot)。
 > 本文档详细追溯这些设计基因，对比两套框架在每个组件上的异同，并解释每一次分叉背后的理由。
 

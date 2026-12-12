@@ -1,5 +1,8 @@
 # 中间件链与自适应能力——可观测性、弹性、热更新
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **ZeroBot 基因**：ZeroBot 有硬编码的三阶段管道（preHandler/midHandler/postHandler），所有 Matcher 共用一套。Remilia 将其进化为可组合的洋葱模型中间件链。参阅 [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md#36-关键分叉点-⑤中间件)。
 
 ## 设计理念

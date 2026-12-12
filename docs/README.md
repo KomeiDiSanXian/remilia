@@ -13,6 +13,10 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v2 切换/回滚演练](./02-user-guides/V2_CUTOVER_DRILL.md) — 演练步骤与证据清单
 - [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
 
+### v2 架构
+
+- [v2 架构总览](./v2/architecture.md) — 包地图、事件路径、HA/租约、state、插件宿主、失败语义
+
 ### 版本与发布
 
 - [41 — v2 版本模型](./notes/41-v2-versioning.md) — framework / distribution / plugin 三条版本线

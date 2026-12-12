@@ -1,5 +1,8 @@
 # 六路合并智能匹配器路由——从 O(n) 到可预测延迟
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **ZeroBot 基因**：ZeroBot 使用单一 `[]*Matcher` 线性扫描 + 每次注册全量排序。Remilia 将其拆分为三大索引（matcherIndex/commandIndex/groupIndex）+ 惰性缓存。参阅 [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md#33-关键分叉点-②路由算法)。
 
 ## 问题背景

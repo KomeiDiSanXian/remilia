@@ -1,5 +1,8 @@
 # 插件系统 v2——函数式、依赖注入、蓝绿部署
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **ZeroBot 基因**：ZeroBot 的"插件"通过 `init()` + `StoreMatcher()` 全局注册实现，没有生命周期、依赖注入或热重载。Remilia v1 继承此模式，v2 才彻底重写为 Descriptor 模式。参阅 [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md#35-关键分叉点-④插件系统)。
 
 ## 设计哲学

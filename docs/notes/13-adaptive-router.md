@@ -1,5 +1,8 @@
 # Adaptive Router——优先级驱动的路由分发层
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > Bot 接收平台事件后需要决定交给谁处理：FSM（活跃会话/启动事件）、Engine（命令/消息）、Agent（预留）。
 > Router 将所有路由逻辑抽象为按 Priority 排序的 RouteRule 链，FSM 作为内建规则始终优先。
 

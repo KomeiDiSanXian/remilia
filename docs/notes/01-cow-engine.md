@@ -1,5 +1,8 @@
 # COW（Copy-On-Write）无锁引擎——高性能事件处理核心
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **ZeroBot 基因**：ZeroBot 的 Engine 使用 `sync.Mutex` 保护匹配器列表。COW 引擎是对这一模式的彻底重构——从"有锁共享"变为"无锁不可变"。参阅 [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md#32-关键分叉点-①并发模型) 了解分叉动机。
 
 ## 问题背景

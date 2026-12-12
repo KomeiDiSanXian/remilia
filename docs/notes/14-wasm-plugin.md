@@ -1,5 +1,8 @@
 # WASM Plugin——沙箱化第三方插件运行时
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 插件系统的终极愿景是让第三方开发者能安全地贡献功能。Go 插件（`plugin.Open`）绑定宿主 Go 版本且无安全隔离，gRPC 插件有网络延迟和部署复杂度。WASM 插件通过 [wazero](https://github.com/tetratelabs/wazero) v1.11.0 提供纯 Go 实现的沙箱运行时——无 CGo、无系统调用、资源可控。
 
 ## 问题背景

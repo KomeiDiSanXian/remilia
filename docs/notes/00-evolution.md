@@ -1,5 +1,8 @@
 # 架构演进之路——从 QQ 专用 Bot 到通用框架
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 这个框架不是一天建成的。从 2025 年 12 月的第一个 commit 到今天，经历了数百次重构。
 > 回顾演进路径，可以看到每个阶段解决的核心问题以及背后的设计决策。
 > 而一切的起点，来自对 [wdvxdr1123/ZeroBot](https://github.com/wdvxdr1123/ZeroBot) 的研读与借鉴。
