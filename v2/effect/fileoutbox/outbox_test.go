@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
@@ -54,7 +55,7 @@ func TestEnqueueDedupAndOrder(t *testing.T) {
 	ctx := context.Background()
 	var mu sync.Mutex
 	var got []string
-	o, err := Open(ctx, Config{
+	o, err := OpenAndStart(ctx, Config{
 		Dir:     t.TempDir(),
 		Workers: 2,
 		Send: func(_ context.Context, e effect.Effect) error {
@@ -86,7 +87,7 @@ func TestReplayUncommittedFromFile(t *testing.T) {
 	dir := t.TempDir()
 	writeEffectFrame(t, dir, 1, eff("replay", "s"))
 	var got atomic.Int32
-	o, err := Open(context.Background(), Config{
+	o, err := OpenAndStart(context.Background(), Config{
 		Dir: dir,
 		Send: func(context.Context, effect.Effect) error {
 			got.Add(1)
@@ -103,7 +104,7 @@ func TestReplayUncommittedFromFile(t *testing.T) {
 
 	// committed effect must not replay after reopen
 	var again atomic.Int32
-	o2, err := Open(context.Background(), Config{
+	o2, err := OpenAndStart(context.Background(), Config{
 		Dir: dir,
 		Send: func(context.Context, effect.Effect) error {
 			again.Add(1)
@@ -124,7 +125,7 @@ func TestReplayUncommittedFromFile(t *testing.T) {
 
 func TestRetryDeadLetter(t *testing.T) {
 	var dead atomic.Int32
-	o, err := Open(context.Background(), Config{
+	o, err := OpenAndStart(context.Background(), Config{
 		Dir:         t.TempDir(),
 		Workers:     1,
 		MaxAttempts: 2,
@@ -150,7 +151,7 @@ func TestRetryDeadLetter(t *testing.T) {
 func TestBackpressure(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
-	o, err := Open(context.Background(), Config{
+	o, err := OpenAndStart(context.Background(), Config{
 		Dir:       t.TempDir(),
 		Workers:   1,
 		QueueSize: 1,
@@ -180,7 +181,7 @@ func TestBackpressure(t *testing.T) {
 }
 
 func TestClosedRejectsEnqueue(t *testing.T) {
-	o, err := Open(context.Background(), Config{
+	o, err := OpenAndStart(context.Background(), Config{
 		Dir:  t.TempDir(),
 		Send: func(context.Context, effect.Effect) error { return nil },
 	})
@@ -192,5 +193,56 @@ func TestClosedRejectsEnqueue(t *testing.T) {
 	}
 	if err := o.Enqueue(context.Background(), eff("a", "s")); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Enqueue after close = %v, want ErrClosed", err)
+	}
+}
+
+func TestOpenDefersWorkers(t *testing.T) {
+	sent := make(chan struct{}, 1)
+	dir := t.TempDir()
+	o, err := Open(context.Background(), Config{
+		Dir:     dir,
+		Workers: 1,
+		Send: func(context.Context, effect.Effect) error {
+			sent <- struct{}{}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	select {
+	case <-sent:
+		t.Fatal("Open must not start sending")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := o.Enqueue(context.Background(), effect.Effect{
+		ID: "e1", DedupKey: "d1", ShardKey: "s", Action: effect.ActionSend, Chat: event.Chat{ID: "c"},
+	}); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("Enqueue before Start = %v, want ErrNotStarted", err)
+	}
+	if err := o.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestStartOnceAndAfterClose(t *testing.T) {
+	o, err := Open(context.Background(), Config{
+		Dir:  t.TempDir(),
+		Send: func(context.Context, effect.Effect) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := o.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("second Start = %v, want ErrAlreadyStarted", err)
+	}
+	if err := o.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := o.Start(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Start after Close = %v, want ErrClosed", err)
 	}
 }

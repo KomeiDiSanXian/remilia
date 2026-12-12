@@ -24,17 +24,20 @@ type ManagerConfig struct {
 	// NewRuntime 为每个账号创建运行时；必须返回已配置但未 Start 的实例。
 	NewRuntime func(identity.AccountRef) (*Runtime, error)
 	OnError    func(error)
+	// StandbyPrepare 为 true 时在抢租约前预建并 Prepare 期望账号。
+	StandbyPrepare bool
 }
 
 // AccountManager 负责账号租约与运行时启停。
 type AccountManager struct {
 	cfg ManagerConfig
 
-	mu      sync.Mutex
-	entries map[string]*accountEntry
-	desired map[string]identity.AccountRef
-	closed  bool
-	renewWG sync.WaitGroup
+	mu       sync.Mutex
+	entries  map[string]*accountEntry
+	desired  map[string]identity.AccountRef
+	prepared map[string]*Runtime
+	closed   bool
+	renewWG  sync.WaitGroup
 }
 
 type accountEntry struct {
@@ -68,10 +71,60 @@ func NewAccountManager(cfg ManagerConfig) (*AccountManager, error) {
 		cfg.SelfFenceGrace = cfg.LeaseTTL / 2
 	}
 	return &AccountManager{
-		cfg:     cfg,
-		entries: make(map[string]*accountEntry),
-		desired: make(map[string]identity.AccountRef),
+		cfg:      cfg,
+		entries:  make(map[string]*accountEntry),
+		desired:  make(map[string]identity.AccountRef),
+		prepared: make(map[string]*Runtime),
 	}, nil
+}
+
+// Prepare 为期望账号预建 runtime 并执行插件 Prepare，不抢租约、不连接 source。
+func (m *AccountManager) Prepare(ctx context.Context, accounts []identity.AccountRef) error {
+	var errs []error
+	for _, account := range accounts {
+		if err := account.Validate(); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		key := account.Key()
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return ErrClosed
+		}
+		m.desired[key] = account
+		_, owned := m.entries[key]
+		_, prepared := m.prepared[key]
+		m.mu.Unlock()
+		if owned || prepared {
+			continue
+		}
+		rt, err := m.cfg.NewRuntime(account)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("runtime: prepare %s: %w", key, err))
+			if m.cfg.OnError != nil {
+				m.cfg.OnError(err)
+			}
+			continue
+		}
+		if err := rt.Prepare(ctx); err != nil {
+			_ = rt.Stop(context.Background())
+			errs = append(errs, fmt.Errorf("runtime: prepare %s: %w", key, err))
+			if m.cfg.OnError != nil {
+				m.cfg.OnError(err)
+			}
+			continue
+		}
+		m.mu.Lock()
+		if m.closed || m.entries[key] != nil {
+			m.mu.Unlock()
+			_ = rt.Stop(context.Background())
+			continue
+		}
+		m.prepared[key] = rt
+		m.mu.Unlock()
+	}
+	return errors.Join(errs...)
 }
 
 // Start 为每个账号抢租约并启动运行时；已被其他 owner 持有的账号会跳过。
@@ -82,6 +135,11 @@ func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountR
 		m.desired[account.Key()] = account
 	}
 	m.mu.Unlock()
+	if m.cfg.StandbyPrepare {
+		if err := m.Prepare(ctx, accounts); err != nil {
+			return err
+		}
+	}
 	for _, account := range accounts {
 		if err := m.startOne(ctx, account); err != nil {
 			_ = m.Stop(context.Background())
@@ -103,6 +161,9 @@ func (m *AccountManager) Reconcile(ctx context.Context, desired []identity.Accou
 		m.desired[account.Key()] = account
 	}
 	m.mu.Unlock()
+	if m.cfg.StandbyPrepare {
+		_ = m.Prepare(ctx, desired)
+	}
 	for _, account := range desired {
 		key := account.Key()
 		m.mu.Lock()
@@ -130,13 +191,25 @@ func (m *AccountManager) startOne(ctx context.Context, account identity.AccountR
 	if err != nil {
 		return fmt.Errorf("runtime: acquire %s: %w", key, err)
 	}
-	rt, err := m.cfg.NewRuntime(account)
-	if err != nil {
-		_ = m.cfg.Leases.Release(ctx, l)
-		return fmt.Errorf("runtime: create %s: %w", account.Key(), err)
+	m.mu.Lock()
+	rt := m.prepared[account.Key()]
+	delete(m.prepared, account.Key())
+	m.mu.Unlock()
+	if rt == nil {
+		rt, err = m.cfg.NewRuntime(account)
+		if err != nil {
+			_ = m.cfg.Leases.Release(ctx, l)
+			return fmt.Errorf("runtime: create %s: %w", account.Key(), err)
+		}
+		if err := rt.Prepare(ctx); err != nil {
+			_ = rt.Stop(context.Background())
+			_ = m.cfg.Leases.Release(ctx, l)
+			return fmt.Errorf("runtime: prepare %s: %w", account.Key(), err)
+		}
 	}
 	rt.SetEpoch(l.Epoch)
 	if err := rt.Start(ctx); err != nil {
+		_ = rt.Stop(context.Background())
 		_ = m.cfg.Leases.Release(ctx, l)
 		return fmt.Errorf("runtime: start %s: %w", account.Key(), err)
 	}
@@ -252,6 +325,18 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("runtime: release %s: %w", e.account.Key(), err))
 		}
 	}
+	m.mu.Lock()
+	prepared := make(map[string]*Runtime, len(m.prepared))
+	for key, rt := range m.prepared {
+		prepared[key] = rt
+	}
+	m.prepared = make(map[string]*Runtime)
+	m.mu.Unlock()
+	for key, rt := range prepared {
+		if err := rt.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("runtime: stop prepared %s: %w", key, err))
+		}
+	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -277,6 +362,7 @@ type AccountStatus struct {
 	Epoch          uint64                    `json:"epoch"`
 	LeaseExpires   time.Time                 `json:"lease_expires"`
 	Ready          bool                      `json:"ready"`
+	Prepared       bool                      `json:"prepared"`
 	Spool          spool.Stats               `json:"spool"`
 	Events         Stats                     `json:"events"`
 	ExpiredReplies uint64                    `json:"expired_replies"`
@@ -302,6 +388,10 @@ func (m *AccountManager) Status() []AccountStatus {
 	for key, e := range m.entries {
 		owned[key] = ownedSnapshot{lease: e.lease, rt: e.rt}
 	}
+	prepared := make(map[string]*Runtime, len(m.prepared))
+	for key, rt := range m.prepared {
+		prepared[key] = rt
+	}
 	m.mu.Unlock()
 
 	out := make([]AccountStatus, 0, len(desired))
@@ -320,8 +410,14 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Dependencies = e.rt.Dependencies()
 				st.Stale = e.rt.Stale()
 				st.ReplyPolicy = e.rt.ReplyPolicy()
+				st.Prepared = e.rt.Prepared()
 				st.Ready = e.rt.Ready()
 			}
+		} else if rt := prepared[account.Key()]; rt != nil {
+			st.Prepared = true
+			st.Spool = rt.SpoolStats()
+			st.Events = rt.Stats()
+			st.ExpiredReplies = rt.ExpiredReplies()
 		}
 		out = append(out, st)
 	}

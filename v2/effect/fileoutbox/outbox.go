@@ -37,6 +37,10 @@ var (
 	ErrClosed = errors.New("fileoutbox: closed")
 	// ErrBackpressure 表示某个 shard 的队列已满。
 	ErrBackpressure = errors.New("fileoutbox: backpressure")
+	// ErrNotStarted 表示 outbox worker 尚未启动。
+	ErrNotStarted = errors.New("fileoutbox: not started")
+	// ErrAlreadyStarted 表示 Start 被重复调用。
+	ErrAlreadyStarted = errors.New("fileoutbox: already started")
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -82,6 +86,7 @@ type Outbox struct {
 	effects map[uint64]effect.Effect
 	nextSeq uint64
 	closed  bool
+	started bool
 	wg      sync.WaitGroup
 
 	expired atomic.Uint64
@@ -130,9 +135,39 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	for i := 0; i < cfg.Workers; i++ {
+	return o, nil
+}
+
+// Start 启动发送 worker；Open 只加载/排队，不发送。
+func (o *Outbox) Start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return ErrClosed
+	}
+	if o.started {
+		return ErrAlreadyStarted
+	}
+	o.started = true
+	for i := 0; i < o.cfg.Workers; i++ {
 		o.wg.Add(1)
 		go o.worker()
+	}
+	return nil
+}
+
+// OpenAndStart 等价于 Open + Start，供不需要两阶段生命周期的调用方使用。
+func OpenAndStart(ctx context.Context, cfg Config) (*Outbox, error) {
+	o, err := Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.Start(ctx); err != nil {
+		_ = o.Close(context.Background())
+		return nil, err
 	}
 	return o, nil
 }
@@ -348,6 +383,9 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 	defer o.mu.Unlock()
 	if o.closed {
 		return ErrClosed
+	}
+	if !o.started {
+		return ErrNotStarted
 	}
 	if o.done[key] || o.pending[key] != 0 {
 		return nil
