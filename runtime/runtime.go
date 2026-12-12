@@ -496,9 +496,15 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 			err = errors.New("runtime: sink is not configured")
 		} else {
 			var cmd transport.RawCommand
-			cmd, err = r.cfg.Codec.Encode(e)
-			if err == nil {
-				_, err = r.cfg.Sink.Send(ctx, cmd)
+			// #184：不支持流式的平台只发送 Final 分片；非 Final 分片按成功丢弃。
+			e, ok := transport.StreamFallback(transport.CapabilitiesOf(r.cfg.Sink), e)
+			if !ok {
+				err = nil
+			} else {
+				cmd, err = r.cfg.Codec.Encode(e)
+				if err == nil {
+					_, err = r.cfg.Sink.Send(ctx, cmd)
+				}
 			}
 		}
 	}

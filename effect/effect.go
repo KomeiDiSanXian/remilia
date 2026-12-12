@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +46,14 @@ type Message struct {
 	// 支持的平台（如 OneBot）发送合并转发；不支持的平台可以忽略或按文本降级。
 	// Forward 与 Segments 可以同时存在，适配器按自身能力选择一种发送方式。
 	Forward []ForwardNode `json:"forward,omitempty"`
+	// Stream 非空时表示本消息是一条流式消息的一个分片（#184）。
+	//
+	// 正文仍在 Segments/Markdown 中，且必须是“截至本分片的累计快照”，不是
+	// 增量：同一 (ID, Seq) 的分片携带的是同一条流式消息到此为止的完整正文。
+	// 这样中间分片丢失、乱序或平台不支持流式时，仍能以最终快照为准渲染完整
+	// 内容。支持流式的适配器用平台原生流式消息替换/刷新同一条气泡；
+	// 不支持的适配器只发送 Final 分片（见 transport.StreamFallback）。
+	Stream *StreamSpec `json:"stream,omitempty"`
 	// Buttons 是交互按钮；不支持的平台忽略或降级。
 	Buttons []Button `json:"buttons,omitempty"`
 	// Embeds 是富文本卡片；不支持的平台降级为文本。
@@ -102,6 +111,40 @@ type ForwardNode struct {
 	Segments []event.Segment `json:"segments,omitempty"`
 }
 
+// StreamSpec 标识一条出站流式消息中的某个分片。
+//
+// 流式语义由三部分组成：
+//
+//   - ID：同一条流的稳定标识；由 handler 决定，同一事件内必须唯一。
+//   - Seq：分片序号，从 0 开始、同一流内严格递增；同一 (ID, Seq) 是同一个
+//     分片，重复产出时由 outbox 按 DedupKey 去重，适配器也会忽略重复序号。
+//   - Final：最后一片，适配器据此结束平台流式消息；Final 之后的分片必须
+//     被忽略。Final 分片同样携带完整快照，降级为普通消息时就是完整正文。
+//
+// 分片正文是累计快照而不是增量：Seq=2 的分片包含 Seq=0、1 的全部内容。
+// 适配器可以只渲染最新快照（企业微信 stream 消息即替换内容）。
+type StreamSpec struct {
+	ID    string `json:"id"`
+	Seq   int    `json:"seq"`
+	Final bool   `json:"final,omitzero"`
+}
+
+// Validate 校验流式分片标识。
+func (s StreamSpec) Validate() error {
+	if s.ID == "" {
+		return errors.New("effect: stream.id is empty")
+	}
+	if s.Seq < 0 {
+		return errors.New("effect: stream.seq is negative")
+	}
+	return nil
+}
+
+// Key 返回分片在一条流内的稳定标识，用于日志与去重诊断。
+func (s StreamSpec) Key() string {
+	return s.ID + "/" + strconv.Itoa(s.Seq)
+}
+
 // Effect 是处理器产出的幂等效果。
 type Effect struct {
 	ID       string `json:"id"`        // ULID，仅追踪
@@ -142,6 +185,11 @@ func (e Effect) Validate() error {
 	if e.Chat.ID == "" {
 		return errors.New("effect: chat.id is empty")
 	}
+	if e.Message.Stream != nil {
+		if err := e.Message.Stream.Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -163,6 +211,33 @@ func MakeDedupKey(eventDedupKey, handlerID string, ordinal int) string {
 	}
 	sum := sha256.Sum256(buf)
 	const prefix = "effect:"
+	var out [len(prefix) + 2*sha256.Size]byte
+	copy(out[:], prefix)
+	hex.Encode(out[len(prefix):], sum[:])
+	return string(out[:])
+}
+
+// MakeStreamDedupKey 生成流式分片的幂等键。
+//
+// 与 MakeDedupKey 不同，它不使用 ordinal：同一 handler 对同一 (streamID, seq)
+// 的重复产出是同一个效果，outbox 只接受一次，适配器也只会发送一次。分片之间
+// 用 seq 区分，因此不同分片仍然是不同的效果。前缀与普通键分离，二者不会碰撞。
+func MakeStreamDedupKey(eventDedupKey, handlerID, streamID string, seq int) string {
+	var stack [256]byte
+	buf := stack[:0]
+	buf = appendField(buf, eventDedupKey)
+	buf = appendField(buf, handlerID)
+	buf = appendField(buf, streamID)
+	var seqBuf [8]byte
+	binary.BigEndian.PutUint64(seqBuf[:], uint64(seq))
+	buf = append(buf, seqBuf[:]...)
+	if len(buf) > len(stack) {
+		heap := make([]byte, len(buf))
+		copy(heap, buf)
+		buf = heap
+	}
+	sum := sha256.Sum256(buf)
+	const prefix = "effect:stream:"
 	var out [len(prefix) + 2*sha256.Size]byte
 	copy(out[:], prefix)
 	hex.Encode(out[len(prefix):], sum[:])

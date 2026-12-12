@@ -105,3 +105,87 @@ func TestMessageForwardJSON(t *testing.T) {
 		t.Fatalf("empty forward should be omitted: %s %v", raw, err)
 	}
 }
+
+// TestMessageStreamJSON 锁定流式分片的出站 wire：#184。
+func TestMessageStreamJSON(t *testing.T) {
+	msg := Message{
+		Segments: []event.Segment{{Type: event.SegmentText, Text: "hello"}},
+		Stream:   &StreamSpec{ID: "answer", Seq: 2, Final: true},
+	}
+	raw, err := jsonx.Marshal(msg)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	for _, want := range []string{`"stream"`, `"id":"answer"`, `"seq":2`, `"final":true`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("payload = %s, want %s", raw, want)
+		}
+	}
+	var got Message
+	if err := jsonx.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if got.Stream == nil || *got.Stream != *msg.Stream {
+		t.Fatalf("round trip = %+v", got.Stream)
+	}
+	nonFinal, err := jsonx.Marshal(Message{Stream: &StreamSpec{ID: "answer", Seq: 0}})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(nonFinal), `"final"`) {
+		t.Fatalf("false final should be omitted: %s", nonFinal)
+	}
+	empty, err := jsonx.Marshal(Message{})
+	if err != nil || strings.Contains(string(empty), `"stream"`) {
+		t.Fatalf("empty stream should be omitted: %s %v", empty, err)
+	}
+}
+
+func TestValidateStreamSpec(t *testing.T) {
+	base := Effect{
+		ID:       "01J00000000000000000000000",
+		DedupKey: MakeDedupKey("event-key", "handler", 0),
+		ShardKey: MakeShardKey(identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}, "c"),
+		Action:   ActionSend,
+		Chat:     event.Chat{ID: "c"},
+		Message:  Message{Stream: &StreamSpec{ID: "s", Seq: 1}},
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid stream effect rejected: %v", err)
+	}
+	missingID := base
+	missingID.Message.Stream = &StreamSpec{Seq: 0}
+	if err := missingID.Validate(); err == nil {
+		t.Fatal("empty stream id should be rejected")
+	}
+	negativeSeq := base
+	negativeSeq.Message.Stream = &StreamSpec{ID: "s", Seq: -1}
+	if err := negativeSeq.Validate(); err == nil {
+		t.Fatal("negative stream seq should be rejected")
+	}
+}
+
+func TestMakeStreamDedupKey(t *testing.T) {
+	a := MakeStreamDedupKey("event-key", "plugin/matcher", "answer", 0)
+	if a != MakeStreamDedupKey("event-key", "plugin/matcher", "answer", 0) {
+		t.Fatal("stream dedup key is not deterministic")
+	}
+	if MakeStreamDedupKey("event-key", "plugin/matcher", "answer", 1) == a {
+		t.Fatal("seq should change the stream dedup key")
+	}
+	if MakeStreamDedupKey("event-key", "plugin/matcher", "other", 0) == a {
+		t.Fatal("stream id should change the stream dedup key")
+	}
+	if MakeStreamDedupKey("event-key", "plugin/other", "answer", 0) == a {
+		t.Fatal("handler id should change the stream dedup key")
+	}
+	if MakeDedupKey("event-key", "plugin/matcher", 0) == a {
+		t.Fatal("stream keys must not collide with ordinary effect keys")
+	}
+	if !strings.HasPrefix(a, "effect:stream:") {
+		t.Fatalf("stream key prefix = %q", a)
+	}
+	if got, want := (StreamSpec{ID: "s", Seq: 3}).Key(), "s/3"; got != want {
+		t.Fatalf("StreamSpec.Key = %q, want %q", got, want)
+	}
+}

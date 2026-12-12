@@ -13,7 +13,7 @@
 | Satori | WS / webhook | 文本、图片、音频、视频、文件、@、@全体、表情、引用、编辑、撤回、回应、按钮 | webhook、`<at type="all"/>`、emoji/face、link/sharp 降级、button/embed 元素、群/成员/用户查询、历史消息、主动推送、角色管理、proxy/meta/internal | 角色颜色/权限位（协议只表达 id/name） |
 | Discord | gateway / interactions | 文本、图片、音频、视频、文件、@、@全体、引用、编辑、撤回、回应、禁言/踢人、Embeds、Buttons、Ephemeral followup | interactions（Ed25519 + deferred + followup）、音频/视频附件、@everyone、Embeds/Buttons/Ephemeral、服务器/成员/用户查询、历史消息、主动推送、输入中 | Modal 响应、语音/Threads |
 | QQ 官方 | webhook / WebSocket gateway | 文本、图片、文件、引用、撤回、分片媒体、WS 重连、内联键盘、Markdown、ARK | 分片上传（≤100MB）、按钮键盘、群/成员/用户管理、群主/管理员角色解析、Embeds 文本降级、Markdown/ARK、素材库 API、频道表情回应 | 已加入群列表 |
-| 企业微信 | 长连接 / webhook | 文本、图片、语音、视频、文件、引用、主动推送、模板卡片 | 长连接、分片素材、主动推送、视频/引用/aeskey、模板卡片事件与发送、`DownloadMedia` 解密 | 流式回复、群/成员管理（平台无接口） |
+| 企业微信 | 长连接 / webhook | 文本、图片、语音、视频、文件、引用、主动推送、模板卡片、流式回复（长连接） | 长连接、分片素材、主动推送、视频/引用/aeskey、模板卡片事件与发送、`DownloadMedia` 解密、流式回复（长连接；webhook 降级为 Final） | 群/成员管理（平台无接口） |
 | Terminal | stdin | 文本 | — | — |
 
 ## 管理接口
@@ -161,3 +161,46 @@ v2 在 `transport/management.go` 提供可选接口，适配器按能力实现�
   `TestQQCapabilitiesRichFields`、`TestMaterialUploadListGetDelete`、
   `TestMaterialRejectsUnsupportedAndOversize`、`TestMaterialTypedNotSupported`、
   `TestRuntimeEmitAddsMarkdownTextFallback`、`TestTerminalMarkdownFallsBackToText`。
+
+## 2026-12 增补：企业微信流式回复（#184）
+
+> 完整语义（顺序、去重、终结、失败与降级）见 [43](43-outbound-streaming.md)。
+
+- **出站模型**：`effect.Message.Stream *effect.StreamSpec{ID, Seq, Final}` 是
+  平台无关的流式分片标识，正文仍在 `Segments`/`Markdown`，且是**累计快照**
+  （Seq=2 的分片包含 Seq=0、1 的全部正文）。累计快照让丢中间帧、乱序和降级
+  都能以最终快照为准；企业微信 `stream.content` 本身就是全量内容。
+- **API**：`engine.Context.Stream(id, seq, final, text)` /
+  `StreamTo(chat, ...)` 产出 `ActionSend` + `Stream` 效果。同一
+  `(stream, seq)` 的 `DedupKey` 由 `effect.MakeStreamDedupKey` 生成，不含
+  ordinal，因此重复产出会被 outbox 去重；修正内容请使用新的 seq。
+- **顺序**：同一会话的流式效果与普通效果共享 shard FIFO，outbox 按入队顺序
+  发送；企业微信适配器另外按 `(chat, stream.id)` 缓冲超前分片，缺口补齐后
+  按 seq 发送。Final 不会无限等待缺口：超时或收到 Final 时按序冲刷已缓存
+  分片，最终展示仍是最新快照。
+- **去重**：outbox 用 `(stream, seq)` 的 DedupKey 去重；适配器忽略
+  `seq <= 已发送序号` 的重复分片，并在 Final 之后的 `streamDoneTTL` 内忽略
+  同一 stream 的所有迟到分片，避免重试把已结束的流再次 finish。
+- **终结**：Final 映射企业微信 `stream.finish=true`；平台在首次推送后 10 分钟
+  内必须 finish，否则消息过期。handler 必须始终产出 Final，否则不支持流式
+  的平台不会发送任何内容（避免逐片刷屏），支持流式的平台会留下未结束气泡。
+- **失败**：每帧都等待平台回执，失败由 outbox 重试；同一 `stream.id` 的全量
+  刷新是幂等的，重试不会产生重复气泡。中间分片永久失败进 DLQ 不影响后续
+  分片和 Final（有 `TestOutboxStreamFinalAfterMiddleFailure` 覆盖）。进程重启
+  后适配器的 seq 去重状态丢失，重放可能刷新或重复 finish，属于 at-least-once
+  语义的已知边界。
+- **降级**：`transport.Capabilities.Stream` 由适配器声明；未声明时
+  `transport.StreamFallback` 丢弃非 Final 分片，并把 Final 清除 `Stream` 标记
+  后作为普通消息发送完整快照。企业微信只有在长连接模式声明 `Stream`；
+  webhook 模式没有主动刷新通道，自动走 Final-only 且非 Final 分片按成功丢弃。
+  其他平台后续只需实现 `Message.Stream` 的 Encode 并声明能力即可 opt-in。
+- **企业微信编码**：`aibot_respond_msg` + `msgtype=stream`，`stream.id` 由
+  账号/会话/req_id/逻辑 ID 哈希得到，同一事件重试复用；快照超过 20480 字节时
+  保留最新尾部并按 UTF-8 边界截断。流式与媒体、按钮互斥，主动推送不支持流式。
+- **测试**：`TestMessageStreamJSON`、`TestValidateStreamSpec`、
+  `TestMakeStreamDedupKey`、`TestStreamFallback`、`TestCapabilitiesOf`、
+  `TestContextStreamEmitsSnapshots`、`TestContextStreamValidation`、
+  `TestWechatStreamCapability`、`TestEncodeStreamFrames`、
+  `TestWebhookStreamFinalOnly`、`TestWechatStreamOutOfOrderAndDedup`、
+  `TestWechatStreamFinalFlushesGap`、`TestClampStreamContent`、
+  `TestOutboxStreamOrderingAndDedup`、`TestOutboxStreamFinalAfterMiddleFailure`。

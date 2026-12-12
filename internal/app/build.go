@@ -223,6 +223,11 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			ctx, span := observability.StartEffectSpan(ctx, e,
 				attribute.String("account.key", account.Key()))
 			defer span.End()
+			// #184：不支持流式的平台只发送 Final 分片；非 Final 分片按成功丢弃。
+			e, streamOK := transport.StreamFallback(transport.CapabilitiesOf(sink), e)
+			if !streamOK {
+				return nil
+			}
 			cmd, err := codec.Encode(e)
 			if err != nil {
 				span.RecordError(err)
