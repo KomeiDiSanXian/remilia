@@ -13,6 +13,7 @@ v1 冻结在 `v1-archived` 分支，只做安全修复；`master` 只包含 v2�
 - [v1 → v2 迁移与灰度](docs/02-user-guides/V2_MIGRATION.md)
 - [v1/v2 独立性能对照](docs/05-performance/V1_V2_PARITY_2026-12.md)
 - [pprof 性能剖析与优化](docs/05-performance/V1_V2_PPROF_2026-12.md)
+- [pprof 第三轮复核](docs/05-performance/V1_V2_PPROF_R3_2026-12.md)
 - [v2 运维与故障排查](docs/02-user-guides/V2_TROUBLESHOOTING.md)
 
 ## 已实现（M0–M3 主体 + M4/M5 首片 + 迁移第一批）

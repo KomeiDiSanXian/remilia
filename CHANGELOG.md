@@ -36,6 +36,7 @@
 - **切换/回滚演练**：新增 `scripts/cutover-drill.ps1` 与 `V2_CUTOVER_DRILL.md`，覆盖 importer、v2 启动/`/ping`、异常退出重启、v1 数据只读隔离；2026-12-12 本地演练 PASS。
 - **性能**：`engine.Process` 修复命令分发 O(N) 扫描（新增命令索引/有序归并）、单事件 Context 复用、middleware 链缓存、解析缓存懒分配与正文解析零分配；1000/4000 命令约 0.4–0.7µs，全命中 100 matcher 约 2.2µs。独立对照见 [`V1_V2_PARITY_2026-12.md`](docs/05-performance/V1_V2_PARITY_2026-12.md)。
 - **性能（pprof 第二轮）**：matchCache 池化（Context 不池化）、候选列表缓存、懒索引与追加注册；1000 命令混合 ~500ns/1 alloc，4000 命令注册 80ms/70MB → 1.1ms/2.3MB；命令解析 `/ping` 19ns/0 alloc；OneBot 私聊 3.7µs/13 alloc、群图片 6.0µs/15 alloc；FSM Get 1.4µs → 190ns；回复 effect 970ns/14 alloc → 740ns/7 alloc；QQ 官方生产形状（`msg_elements`/ARK）解码 3.7–8.3µs，并修复 `<@openid>` 剥离与嵌套附件丢失。详见 [`V1_V2_PPROF_2026-12.md`](docs/05-performance/V1_V2_PPROF_2026-12.md)。
+- **性能（pprof 第三轮）**：dedup/shard key 栈缓冲、索引 matcher 快路径；4000 命令 ~365ns，回复 effect ~700ns/5 alloc，OneBot 私聊 11 alloc。剩余成本主要是 Context 分配、fsync、JSON 与持久化，详见 [`V1_V2_PPROF_R3_2026-12.md`](docs/05-performance/V1_V2_PPROF_R3_2026-12.md)。
 - **持久化状态**：新增 `state/sqlitestore` 与 `state.backend: sqlite`；每次 Put 单行更新，避免 `filestore` 整 namespace 重写。`remilia-import` 增加 `--state-backend sqlite`。
 - **权限热路径**：`builtin/permission.Authorize` 改为锁内直接判定，取消每次鉴权的 map/slice/sort。
 
