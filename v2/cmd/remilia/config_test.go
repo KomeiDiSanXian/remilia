@@ -182,3 +182,40 @@ accounts:
 		t.Fatal("expected invalid reply_policy to fail")
 	}
 }
+
+func TestLoadConfigRejectsUnknownFields(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - account: "10001"
+    onebot:
+      listen: "127.0.0.1:8080"
+ha:
+  lease:
+    backend: memory
+    unknown_field: true
+`)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("unknown field should be rejected")
+	}
+}
+
+func TestLoadConfigExpandsEnv(t *testing.T) {
+	t.Setenv("REMILIA_TEST_TOKEN", "s3cret")
+	path := writeConfig(t, `
+admin:
+  listen: "127.0.0.1:8090"
+  token: "${REMILIA_TEST_TOKEN}"
+accounts:
+  - account: "10001"
+    onebot:
+      listen: "127.0.0.1:8080"
+      token: "$REMILIA_TEST_TOKEN"
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Admin.Token != "s3cret" || cfg.Accounts[0].OneBot.Token != "s3cret" {
+		t.Fatalf("env not expanded: admin=%q onebot=%q", cfg.Admin.Token, cfg.Accounts[0].OneBot.Token)
+	}
+}

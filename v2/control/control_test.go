@@ -129,7 +129,7 @@ func TestEndpoints(t *testing.T) {
 		t.Fatalf("metrics = %d %s", status, body)
 	}
 	for _, want := range []string{
-		"remilia_v2_build_info{node=\"node-a\",version=\"test\"} 1",
+		"remilia_v2_build_info{commit=\"\",node=\"node-a\",version=\"test\"} 1",
 		`remilia_v2_account_owned{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_account_ready{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_lease_epoch{account="a",node="node-a",platform="p",tenant="t"} 7`,
@@ -181,5 +181,14 @@ func TestNewValidation(t *testing.T) {
 	}
 	if _, err := New(Config{Addr: "127.0.0.1:0"}); err == nil {
 		t.Fatal("missing node should fail")
+	}
+	if _, err := New(Config{Node: "n", Addr: "0.0.0.0:0"}); err == nil {
+		t.Fatal("tokenless non-loopback listen should fail")
+	}
+	if _, err := New(Config{Node: "n", Addr: ":0"}); err == nil {
+		t.Fatal("tokenless wildcard listen should fail")
+	}
+	if _, err := New(Config{Node: "n", Addr: "0.0.0.0:0", Token: "secret"}); err != nil {
+		t.Fatalf("token-protected non-loopback listen should be allowed: %v", err)
 	}
 }

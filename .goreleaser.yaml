@@ -7,7 +7,8 @@ before:
     - go mod tidy
 
 builds:
-  - main: ./cmd/bot
+  - id: remilia
+    main: ./cmd/bot
     env:
       - CGO_ENABLED=0
     ldflags:
@@ -72,14 +73,81 @@ builds:
       - goos: linux
         goarch: mips64le
 
+  - id: remilia-v2
+    dir: v2
+    main: ./cmd/remilia
+    binary: remilia-v2
+    env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+      - arm
+    goarm:
+      - "7"
+    ignore:
+      - goos: windows
+        goarch: arm
+      - goos: darwin
+        goarch: arm
+
+  - id: remilia-dlq
+    dir: v2
+    main: ./cmd/remilia-dlq
+    binary: remilia-dlq
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+
 archives:
-  - formats: tar.gz
+  - ids:
+      - remilia
+    formats: tar.gz
     name_template: >-
       {{ .ProjectName }}_
       {{- title .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
       {{- else if eq .Arch "386" }}i386
       {{- else if eq .Arch "arm" }}armv{{ .Arm }}
+      {{- else }}{{ .Arch }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: zip
+
+  - ids:
+      - remilia-v2
+    formats: tar.gz
+    name_template: >-
+      {{ .ProjectName }}-v2_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "arm" }}armv{{ .Arm }}
+      {{- else }}{{ .Arch }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: zip
+
+  - ids:
+      - remilia-dlq
+    formats: tar.gz
+    name_template: >-
+      {{ .ProjectName }}-v2-dlq_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
       {{- else }}{{ .Arch }}{{ end }}
     format_overrides:
       - goos: windows
@@ -102,7 +170,9 @@ changelog:
 # 多平台镜像：buildx 一次构建索引（旧 dockers 已被官方弃用，v3 起由本配置接管）。
 # 旧的 --pull 没有等价写法（v2 的 flags 要求用 = 连接值），删掉无妨：runner 每次都是全新环境，基础镜像本来就会重新拉取。
 dockers_v2:
-  - dockerfile: Dockerfile.goreleaser
+  - ids:
+      - remilia
+    dockerfile: Dockerfile.goreleaser
     images:
       - "ghcr.io/komeidisanxian/remilia"
     tags:
@@ -121,6 +191,27 @@ dockers_v2:
     # 给镜像附上 buildx 生成的 SBOM
     sbom: true
     # 快照（nightly）不构建镜像：分平台本地构建需要在 QEMU 下跑 arm64/armv7 的 RUN 步骤
+    disable: "{{ .IsSnapshot }}"
+
+  - ids:
+      - remilia-v2
+    dockerfile: Dockerfile.v2
+    images:
+      - "ghcr.io/komeidisanxian/remilia-v2"
+    tags:
+      - "{{ .Version }}"
+      - "latest"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+      - linux/arm/v7
+    labels:
+      "org.opencontainers.image.created": "{{ .Date }}"
+      "org.opencontainers.image.title": "{{ .ProjectName }}-v2"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
+      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.source": "{{ .GitURL }}"
+    sbom: true
     disable: "{{ .IsSnapshot }}"
 
 docker_digest:

@@ -44,16 +44,25 @@ func main() {
 	}
 }
 
-// version 可通过 -X main.version=... 注入。
-var version = "dev"
+// 以下变量由发布流程通过 -X 注入；本地构建保持 dev/unknown。
+var (
+	version = "dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
 
 func run() error {
 	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
+	check := flag.Bool("check", false, "validate config and exit")
 	flag.Parse()
 
 	cfg, err := LoadConfig(*configPath)
 	if err != nil {
 		return err
+	}
+	if *check {
+		log.Printf("[remilia] config %s is valid (version=%d accounts=%d)", *configPath, cfg.Version, len(cfg.Accounts))
+		return nil
 	}
 	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
 		log.Printf("[warn] ha.mode=node with outbox backend file: effects may be lost on crash takeover; use outbox backend redis")
@@ -159,9 +168,11 @@ func run() error {
 		admin, err = control.New(control.Config{
 			Node:     cfg.Node.ID,
 			Version:  version,
+			Commit:   commit,
 			Addr:     cfg.Admin.Listen,
 			Token:    cfg.Admin.Token,
 			Accounts: mgr.Status,
+			Ready:    readyFunc(mgr),
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -187,8 +198,8 @@ func run() error {
 			}
 		}
 	}()
-	log.Printf("[remilia] v2 running: node=%s accounts=%d lease=%s spool=%s",
-		cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
+	log.Printf("[remilia] v2 running: version=%s commit=%s built=%s node=%s accounts=%d lease=%s spool=%s",
+		version, commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
 
 	<-ctx.Done()
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -464,5 +475,24 @@ func buildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool
 		return s, s.Close, nil
 	default:
 		return nil, nil, fmt.Errorf("unsupported spool backend %q", cfg.HA.Spool.Backend)
+	}
+}
+
+// readyFunc 返回 /readyz 的判定：本节点持有的账号必须全部 ready 且无 stale 依赖；
+// 未持有任何账号的 standby 节点视为 ready（随时可接管）。
+func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
+	return func(context.Context) error {
+		for _, st := range mgr.Status() {
+			if !st.Owned {
+				continue
+			}
+			if !st.Ready {
+				return fmt.Errorf("account %s owned but not ready", st.Account.Key())
+			}
+			if st.Stale {
+				return fmt.Errorf("account %s has stale cross-scope dependencies", st.Account.Key())
+			}
+		}
+		return nil
 	}
 }
