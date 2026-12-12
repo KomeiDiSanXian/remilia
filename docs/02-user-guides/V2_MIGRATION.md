@@ -140,9 +140,28 @@ ha:
 
 ## 6. 已知差异与限制
 
-- v2 目前只移植了 OneBot 反向 WS；v1 的其他平台适配器尚未移植。
-- 插件为编译期注册，没有 v1 的配置式插件启停/热重载。
-- 权限插件只提供服务接口，尚未接入命令分发的鉴权。
-- admin API 只读；没有配置热更新、灰度 API。
+- 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ/WeChat 为 webhook 模式。
+- 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期热重载尚未实现。
+- 权限：已接入命令分发鉴权，支持角色/通配符/ACL 与持久化。
+- admin API 只读；没有配置热更新、灰度 API、Dashboard。
+- 媒体上传、config 热重载、tracing/pprof/coredump 仍未移植。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
   做初步检查（可选）。
+
+### 6.1 v1 数据导入
+
+`remilia-import` 可把 v1 permission/ACL 的 SQLite 数据导入 v2 file state：
+
+```bash
+./remilia-import \
+  --db=data/bot.db \
+  --account=default/onebot/10001 \
+  --state-dir=data/v2/default/onebot/10001/state \
+  --dry-run
+
+# 确认后去掉 --dry-run
+```
+
+导入范围：`user_roles`、`user_permissions`（写成 `resource:action` 与
+`resource:*`）、`acl_entry_models` 黑名单。v1 ACL 白名单模式无法映射到 v2
+会话白名单，会跳过并告警。导入前请停止 v2 进程或确认它没有持有该 state 目录。

@@ -20,6 +20,7 @@ help:
 	@echo "Usage:"
 	@echo "  make build        - Build bin/remilia"
 	@echo "  make build-dlq    - Build bin/remilia-dlq"
+	@echo "  make build-import - Build bin/remilia-import (v1 permission/ACL import)"
 	@echo "  make test         - Run tests with race detection"
 	@echo "  make test-short   - Run tests without -race (faster)"
 	@echo "  make lint         - Run golangci-lint"
@@ -37,6 +38,9 @@ build:
 
 build-dlq:
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-dlq$(BIN_SUFFIX) ./cmd/remilia-dlq
+
+build-import:
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-import$(BIN_SUFFIX) ./cmd/remilia-import
 
 test:
 	$(GO) test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...

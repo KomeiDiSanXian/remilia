@@ -28,6 +28,7 @@
 - **i18n / middleware**：新增 locale bundle、用户 locale 持久化与 `middleware.Cooldown`。
 - **OneBot `http_post`**：事件回调 + HMAC 签名、HTTP API 发送。
 - **antispam / remind**：高频发言撤回提示、持久化一次性提醒（scheduler + Emitter）。
+- **v1 数据导入**：新增 `remilia-import`，导入 v1 permission/ACL 的 SQLite 数据到 v2 file state（`user_roles`、`user_permissions`、ACL 黑名单）。
 
 ### 修复
 
