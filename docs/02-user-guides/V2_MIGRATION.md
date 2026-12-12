@@ -27,7 +27,7 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 | 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
 | `plugins:` map | `plugins.<name>`（配置/日志/启停），内置 `ping`、`help`、`about`、`permission`、`customcommands`、`autoresponder`、`welcome` |
 | 权限/ACL | `plugins.permission.owners/admins/trusted` + `/perm`；群管理员自动获得 admin |
-| 插件状态 | `state.backend: memory|file|redis`；node 模式必须 Redis |
+| 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
 
 示例（单账号、单进程）：
 
@@ -49,7 +49,7 @@ accounts:
     state_dir: data/v2/default/onebot/10001/state
 
 state:
-  backend: file            # 迁移账号要求持久化；node 模式必须 redis
+  backend: sqlite          # memory|file|sqlite|redis；大状态/HA 用 redis
 
 plugins:
   permission:
@@ -147,7 +147,8 @@ ha:
 - 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；Telegram 支持图片/音频/视频/文件；QQ 官方支持 `/files` 直传（≤5MB）与 `upload_prepare` 分片上传（≤100MB），以 `msg_type=7` 富媒体消息发送；Milky 文件走 `upload_*_file`；企业微信长连接支持 512KB 分片上传换 `media_id`（图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式不支持媒体上传。
 - 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ 支持 webhook 与 WebSocket gateway，WeChat 支持长连接与 webhook，Telegram/Satori 支持 polling/WS 与 webhook，Discord 支持 gateway 与 interactions。
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
-- 权限：已接入命令分发鉴权，支持角色/通配符/ACL 与持久化。
+- 权限：已接入命令分发鉴权，支持 owner/admin/trusted、群角色、授权通配与持久化；
+  v1 的自定义 Role/Level/Provider 尚未等价移植（详见 40 审计）。
 - admin API 只读；没有配置热更新、灰度 API、Dashboard。
 - config 热重载、tracing/pprof/coredump 仍未移植。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
@@ -155,18 +156,23 @@ ha:
 
 ### 6.1 v1 数据导入
 
-`remilia-import` 可把 v1 permission/ACL 的 SQLite 数据导入 v2 file state：
+`remilia-import` 可把 v1 permission/ACL 的 SQLite 数据导入 v2 state。
+大账号请使用 `--state-backend sqlite`（file 后端会随 key 数量放大写入）：
 
 ```bash
 ./remilia-import \
   --db=data/bot.db \
   --account=default/onebot/10001 \
   --state-dir=data/v2/default/onebot/10001/state \
+  --state-backend sqlite \
   --dry-run
 
 # 确认后去掉 --dry-run
 ```
 
 导入范围：`user_roles`、`user_permissions`（写成 `resource:action` 与
-`resource:*`）、`acl_entry_models` 黑名单。v1 ACL 白名单模式无法映射到 v2
-会话白名单，会跳过并告警。导入前请停止 v2 进程或确认它没有持有该 state 目录。
+`resource:*`）、`acl_entry_models` 黑名单。内置角色会展开为 v2 可识别的权限
+（如 `superadmin`→`*`、`moderator`→v1 默认权限）；自定义角色保留角色名，
+需要人工映射。v1 ACL `disabled` 模式的名单不会被导入为 deny；白名单模式
+无法映射到 v2 用户白名单，会跳过并告警。导入前请停止 v2 进程或确认它没有
+持有该 state 目录。

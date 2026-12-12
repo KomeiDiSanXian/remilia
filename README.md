@@ -9,7 +9,9 @@ v1 冻结在 `v1-archived` 分支，只做安全修复；`master` 只包含 v2�
 - [35 — v2 接口决策（ADR）](docs/notes/35-v2-interface-decisions.md)
 - [36 — v2 MVP 实施计划](docs/notes/36-v2-mvp-plan.md)
 - [37 — v1 → v2 迁移差距](docs/notes/37-v1-v2-migration-gap.md)
+- [40 — v1/v2 功能对齐审计](docs/notes/40-v1-v2-parity-audit.md)
 - [v1 → v2 迁移与灰度](docs/02-user-guides/V2_MIGRATION.md)
+- [v1/v2 独立性能对照](docs/05-performance/V1_V2_PARITY_2026-12.md)
 - [v2 运维与故障排查](docs/02-user-guides/V2_TROUBLESHOOTING.md)
 
 ## 已实现（M0–M3 主体 + M4/M5 首片 + 迁移第一批）
@@ -20,7 +22,7 @@ v1 冻结在 `v1-archived` 分支，只做安全修复；`master` 只包含 v2�
 - `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向/正向 WS + `http_post`（含 notice/request/撤回）、Telegram polling/webhook、Milky、Satori WS/webhook、Discord gateway/interactions、QQ 官方 webhook/WS gateway（Ed25519 + passive msg_id/msg_seq + 分片媒体）、企业微信长连接/ webhook（AES 回调 + response_url + 分片媒体）、Terminal
 - `spool`：接口 + 内存、WAL、Redis Streams（commit 水位 + done）
 - `lease`：接口 + 内存、Redis（standard）、etcd（strict）、K8s（strict）、本地文件锁
-- `state`：接口 + 内存、文件快照、Redis 共享存储、`Scoped` 账号隔离、Redis `DedupStore`
+- `state`：接口 + 内存、文件快照、SQLite（单行更新，推荐持久化）、Redis 共享存储、`Scoped` 账号隔离、Redis `DedupStore`
 - `runtime`：`AccountRuntime`、有界 `ChatRunner`、`AccountManager`（续租/self-fence/接管）
 - `engine`：同步 `Engine`、命令定义/别名/参数/flag/子命令、per-matcher middleware、block、权限执行
 - `command` / `fsm` / `scheduler` / `permission`：命令解析、多步会话、定时任务、账号级权限

@@ -155,6 +155,9 @@ func (p *Plugin) handleManage(c *engine.Context) error {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/perm " + sub + " <user> <permission>"})
 		}
 		perm := args[2]
+		if !p.canManagePermission(c.Event().Sender.ID, perm) {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "不能授予或撤销高于自身的权限。"})
+		}
 		var err error
 		if sub == "grant" {
 			err = p.Grant(c.Context(), user, perm)
@@ -179,6 +182,9 @@ func (p *Plugin) handleWhoami(c *engine.Context) error {
 }
 
 // Authorize 实现 engine.Authorizer。
+//
+// 热路径直接按角色等级与授权表判定，不构造 effective 集合：
+// 每条权限命令都会经过这里，排序/分配会放大到整个命令吞吐上。
 func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...string) bool {
 	if len(permissions) == 0 {
 		return true
@@ -186,15 +192,98 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 	if ev.Sender.IsSelf {
 		return false
 	}
-	granted := p.effective(ev)
+	user := ev.Sender.ID
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	rank := 0
+	switch {
+	case p.owners[user]:
+		rank = rankOwner
+	case p.admins[user]:
+		rank = rankAdmin
+	case p.trusted[user]:
+		rank = rankTrusted
+	}
+	switch ev.Sender.GroupRole {
+	case event.GroupRoleOwner:
+		rank = rankOwner
+	case event.GroupRoleAdmin:
+		if rank < rankAdmin {
+			rank = rankAdmin
+		}
+	}
+	grants := p.grants[user]
 	for _, required := range permissions {
-		for _, have := range granted {
-			if match(have, required) {
+		if required == "user" {
+			return true
+		}
+		requiredRank := permissionRank(required)
+		if requiredRank > 0 && rank >= requiredRank {
+			return true
+		}
+		if len(grants) == 0 {
+			continue
+		}
+		if grants[required] || grants["*"] {
+			return true
+		}
+		for have := range grants {
+			if requiredRank > 0 && permissionRank(have) >= requiredRank {
+				return true
+			}
+			if grantMatches(have, required) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+const (
+	rankTrusted = 1
+	rankAdmin   = 2
+	rankOwner   = 3
+)
+
+// canManagePermission 限制 /perm 只能授予/撤销不高于操作者“显式配置角色”的权限。
+//
+// 群管理员/群主可以执行日常管理命令，但不能借此把群角色提升为全局
+// owner/admin，否则任意群主都能给自己发全局 owner。
+func (p *Plugin) canManagePermission(actor, permission string) bool {
+	p.mu.RLock()
+	rank := 0
+	switch {
+	case p.owners[actor]:
+		rank = rankOwner
+	case p.admins[actor]:
+		rank = rankAdmin
+	case p.trusted[actor]:
+		rank = rankTrusted
+	}
+	p.mu.RUnlock()
+	if permission == "*" || permission == "*:*" {
+		return rank >= rankOwner
+	}
+	required := permissionRank(permission)
+	if required == 0 {
+		// 普通权限串（如 command:weather）由 admin 管理。
+		return rank >= rankAdmin
+	}
+	return rank >= required
+}
+
+func permissionRank(name string) int {
+	switch name {
+	case "trusted":
+		return rankTrusted
+	case "admin":
+		return rankAdmin
+	case "owner":
+		return rankOwner
+	default:
+		return 0
+	}
 }
 
 func (p *Plugin) effective(ev event.Event) []string {
@@ -228,18 +317,22 @@ func (p *Plugin) effective(ev event.Event) []string {
 	return out
 }
 
-func match(have, required string) bool {
-	if required == "user" {
-		return true
-	}
+// grantMatches 判断一条直接授权是否覆盖 required。
+//
+// 同时接受 v2 的 "prefix.*" 与 v1 importer 写入的 "resource:*"：
+// 后者在 v1 中表示该 resource 下的任意 action，迁移后不应退化为精确匹配。
+func grantMatches(have, required string) bool {
 	if have == "*" || have == required {
 		return true
 	}
 	if strings.HasSuffix(have, ".*") && strings.HasPrefix(required, strings.TrimSuffix(have, "*")) {
 		return true
 	}
-	rank := map[string]int{"trusted": 1, "admin": 2, "owner": 3}
-	return rank[have] >= rank[required] && rank[required] > 0
+	if strings.HasSuffix(have, ":*") {
+		base := strings.TrimSuffix(have, ":*")
+		return required == base || strings.HasPrefix(required, base+":")
+	}
+	return false
 }
 
 // Grant 给用户授予权限并持久化。

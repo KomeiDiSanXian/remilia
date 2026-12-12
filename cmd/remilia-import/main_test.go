@@ -74,6 +74,39 @@ func TestLoadAndWrite(t *testing.T) {
 	}
 }
 
+func TestExpandV1Role(t *testing.T) {
+	super := expandV1Role("superadmin")
+	found := false
+	for _, p := range super {
+		if p == "*" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("superadmin should expand to wildcard, got %v", super)
+	}
+	if got := expandV1Role("moderator"); len(got) < 2 || got[0] != "moderator" {
+		t.Fatalf("moderator expansion = %v", got)
+	}
+	if got := expandV1Role("custom-role"); len(got) != 1 || got[0] != "custom-role" {
+		t.Fatalf("unknown role should be preserved, got %v", got)
+	}
+}
+
+func TestLoadACLDisabledModeSkipsEntries(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`UPDATE acl_config_models SET mode = 0`); err != nil {
+		t.Fatalf("update mode: %v", err)
+	}
+	users, mode, err := loadACL(db)
+	if err != nil {
+		t.Fatalf("loadACL: %v", err)
+	}
+	if mode != 0 || len(users) != 0 {
+		t.Fatalf("disabled ACL imported users=%v mode=%d", users, mode)
+	}
+}
+
 func TestParseAccount(t *testing.T) {
 	ref, err := parseAccount("t/p/a")
 	if err != nil || ref.Key() != "t/p/a" {

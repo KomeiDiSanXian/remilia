@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -36,9 +37,25 @@ type Matcher struct {
 	mws        []Middleware
 	block      bool
 	priority   int
+	order      int
 	id         string
 	group      string
 	err        error
+	chain      atomic.Pointer[matcherChain]
+}
+
+// chainFor 返回按当前 engineState 组合好的 handler 链。
+// 中间件/状态未变化时复用缓存，避免每个事件重复构造闭包。
+func (m *Matcher) chainFor(state *engineState) Handler {
+	if cached := m.chain.Load(); cached != nil && cached.state == state {
+		return cached.handler
+	}
+	mws := make([]Middleware, 0, len(m.mws)+len(state.middlewares))
+	mws = append(mws, m.mws...)
+	mws = append(mws, state.middlewares...)
+	h := compose(m.handler, mws)
+	m.chain.Store(&matcherChain{state: state, handler: h})
+	return h
 }
 
 // ID 设置稳定 handler 标识；必须在 Handle 之前调用。
@@ -93,8 +110,12 @@ func (m *Matcher) Definition(def command.Definition) *Matcher {
 	m.names = def.Names()
 	m.perms = append([]string(nil), def.Permissions...)
 	m.prefix = def.Prefix
-	if m.prefix == "" {
+	switch m.prefix {
+	case "":
 		m.prefix = "/"
+	case "-":
+		// 文档约定 "-" 表示无前缀；不能把 "-" 当字面前缀解析。
+		m.prefix = ""
 	}
 	return m
 }
@@ -170,10 +191,11 @@ type matchCache struct {
 }
 
 func newMatchCache(ev event.Event) *matchCache {
+	content := event.Content(ev)
+	command := event.Command(ev)
 	return &matchCache{
-		content: event.Content(ev),
-		command: event.Command(ev),
-		parsed:  make(map[string]*command.Invocation, 2),
+		content: content,
+		command: command,
 	}
 }
 
@@ -185,6 +207,9 @@ func (c *matchCache) parse(prefix string) (command.Invocation, bool) {
 		return *inv, true
 	}
 	parsed, ok := command.Parse(c.content, prefix)
+	if c.parsed == nil {
+		c.parsed = make(map[string]*command.Invocation, 2)
+	}
 	if !ok {
 		c.parsed[prefix] = nil
 		return command.Invocation{}, false

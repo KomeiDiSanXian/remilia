@@ -161,19 +161,34 @@ func (p *Plugin) apply(ctx context.Context, op, id string) error {
 		}
 		p.mu.Unlock()
 	case "deny-chat", "allow-chat":
-		namespaceKey = "chat:" + id
 		p.mu.Lock()
 		if op == "deny-chat" {
+			namespaceKey = "chat:" + id
 			p.denyChats[id] = true
+			delete(p.allowChats, id)
 		} else {
+			namespaceKey = "allow:" + id
 			delete(p.denyChats, id)
+			p.allowChats[id] = true
 		}
 		p.mu.Unlock()
 	default:
 		return fmt.Errorf("acl: unknown op %q", op)
 	}
 	if op == "deny-user" || op == "deny-chat" {
-		return p.store.Put(ctx, namespace, namespaceKey, []byte("1"))
+		if err := p.store.Put(ctx, namespace, namespaceKey, []byte("1")); err != nil {
+			return err
+		}
+		if op == "deny-chat" {
+			return p.store.Delete(ctx, namespace, "allow:"+id)
+		}
+		return nil
+	}
+	if op == "allow-chat" {
+		if err := p.store.Put(ctx, namespace, namespaceKey, []byte("1")); err != nil {
+			return err
+		}
+		return p.store.Delete(ctx, namespace, "chat:"+id)
 	}
 	return p.store.Delete(ctx, namespace, namespaceKey)
 }

@@ -7,6 +7,9 @@
 > 路径属于历史布局，实际命令以根目录为准（#139）。
 >
 > 相关文档：[34 缺陷审计](34-v2-defect-audit.md)、[35 接口决策](35-v2-interface-decisions.md)、[36 MVP 计划](36-v2-mvp-plan.md)、[迁移手册](../02-user-guides/V2_MIGRATION.md)。
+>
+> **2026-12 复核**：功能对齐与迁移包络见 [40 — v1/v2 功能对齐审计](40-v1-v2-parity-audit.md)；
+> 性能结论见 [V1/V2 独立性能对照](../05-performance/V1_V2_PARITY_2026-12.md)。
 
 ## 0. 结论摘要
 
@@ -250,7 +253,7 @@
 - **MIG-9 发布/运维**：v2 GoReleaser 产物（`remilia-v2` + `remilia-dlq`）、独立镜像 `ghcr.io/komeidisanxian/remilia-v2`、nightly/release 接入、systemd/compose 示例、版本注入、`/readyz` 真实就绪、admin 非回环地址强制 token、Go/process 指标、配置严格校验 + `${ENV}` 展开 + `-check`、govulncheck 漏洞修复。
 - **MIG-2 命令/上下文**：`v2/command`（别名、引号参数、flag、子命令、usage/help）、matcher `Definition`/`Block`/per-matcher middleware/`OnDenied`、`Engine.Commands()`。
 - **MIG-3 权限**：`builtin/permission` 接入引擎统一鉴权，支持 owners/admins/trusted、群角色、通配符/等级、持久化与 `/perm` 命令。
-- **MIG-4 状态**：`state/filestore`、`state/redisstore`、`state.Scoped` 账号隔离；配置支持 `state.backend` 与 `account.state_dir`。
+- **MIG-4 状态**：`state/filestore`、`state/sqlitestore`、`state/redisstore`、`state.Scoped` 账号隔离；配置支持 `state.backend`（含 sqlite）与 `account.state_dir`。
 - **MIG-5 插件宿主（部分）**：per-plugin `Config`、`Logger`、`plugins.<name>.enabled`、FSM/Scheduler 注入；`help` 插件可读取命令元数据。
 - **MIG-6 核心能力（部分）**：FSM 会话、账号级 scheduler、handler 死信日志（`dlq`）、Telegram 限流 `RetryAfter` 接入 outbox。
 - **MIG-7 内置插件（第一批）**：`help`、`about`、`customcommands`、`autoresponder`、`welcome`。

@@ -45,19 +45,68 @@ type engineState struct {
 	middlewares []Middleware
 	authorizer  Authorizer
 	errs        []error
+
+	// generic 保存无法按命令词索引的 matcher（正则/前缀/规则/自定义前缀定义），
+	// commands 按 kind + 命令名索引精确命令 matcher。两者都按 priority/order
+	// 有序，Process 时做一次无分配归并。
+	generic  []*Matcher
+	commands map[string][]*Matcher
+}
+
+func commandIndexKey(kind event.Kind, name string) string {
+	return string(kind) + "\x00" + name
+}
+
+func newEngineState(matchers []*Matcher, middlewares []Middleware, authorizer Authorizer, errs []error) *engineState {
+	st := &engineState{
+		matchers:    matchers,
+		middlewares: middlewares,
+		authorizer:  authorizer,
+		errs:        errs,
+	}
+	st.reindex()
+	return st
+}
+
+func (s *engineState) reindex() {
+	s.generic = make([]*Matcher, 0, len(s.matchers))
+	s.commands = make(map[string][]*Matcher, len(s.matchers))
+	for _, m := range s.matchers {
+		if m.handler == nil {
+			continue
+		}
+		switch {
+		case m.def != nil && m.prefix == "/":
+			for _, name := range m.names {
+				key := commandIndexKey(m.kind, name)
+				s.commands[key] = append(s.commands[key], m)
+			}
+		case m.def == nil && m.command != "":
+			key := commandIndexKey(m.kind, m.command)
+			s.commands[key] = append(s.commands[key], m)
+		default:
+			s.generic = append(s.generic, m)
+		}
+	}
+}
+
+type matcherChain struct {
+	state   *engineState
+	handler Handler
 }
 
 // Engine 是一个纯同步的 matcher 路由/执行器。
 type Engine struct {
-	state atomic.Value // *engineState
-	write sync.Mutex
-	group string // 当前插件注册分组（Host 在 Setup 期间设置）
+	state     atomic.Value // *engineState
+	write     sync.Mutex
+	group     string // 当前插件注册分组（Host 在 Setup 期间设置）
+	nextOrder int
 }
 
 // New 创建引擎。
 func New() *Engine {
 	e := &Engine{}
-	e.state.Store(&engineState{})
+	e.state.Store(newEngineState(nil, nil, nil, nil))
 	return e
 }
 
@@ -103,12 +152,12 @@ func (e *Engine) Use(mw ...Middleware) *Engine {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
-	next := &engineState{
-		matchers:    cur.matchers,
-		middlewares: append(append([]Middleware(nil), cur.middlewares...), mw...),
-		authorizer:  cur.authorizer,
-		errs:        cur.errs,
-	}
+	next := newEngineState(
+		cur.matchers,
+		append(append([]Middleware(nil), cur.middlewares...), mw...),
+		cur.authorizer,
+		cur.errs,
+	)
 	e.state.Store(next)
 	return e
 }
@@ -118,12 +167,7 @@ func (e *Engine) SetAuthorizer(a Authorizer) *Engine {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
-	e.state.Store(&engineState{
-		matchers:    cur.matchers,
-		middlewares: cur.middlewares,
-		authorizer:  a,
-		errs:        cur.errs,
-	})
+	e.state.Store(newEngineState(cur.matchers, cur.middlewares, a, cur.errs))
 	return e
 }
 
@@ -158,7 +202,7 @@ func (e *Engine) RemoveGroup(group string) int {
 		kept = append(kept, m)
 	}
 	if removed > 0 {
-		e.state.Store(&engineState{matchers: kept, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: cur.errs})
+		e.state.Store(newEngineState(kept, cur.middlewares, cur.authorizer, cur.errs))
 	}
 	return removed
 }
@@ -169,7 +213,7 @@ func (e *Engine) register(m *Matcher) {
 	cur := e.state.Load().(*engineState)
 	if m.err != nil {
 		errs := append(append([]error(nil), cur.errs...), m.err)
-		e.state.Store(&engineState{matchers: cur.matchers, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: errs})
+		e.state.Store(newEngineState(cur.matchers, cur.middlewares, cur.authorizer, errs))
 		return
 	}
 	if m.group == "" {
@@ -177,11 +221,16 @@ func (e *Engine) register(m *Matcher) {
 	}
 	matchers := append([]*Matcher(nil), cur.matchers...)
 	m.ensureID(len(matchers))
+	m.order = e.nextOrder
+	e.nextOrder++
 	matchers = append(matchers, m)
-	sort.SliceStable(matchers, func(i, j int) bool {
+	sort.Slice(matchers, func(i, j int) bool {
+		if matchers[i].priority == matchers[j].priority {
+			return matchers[i].order < matchers[j].order
+		}
 		return matchers[i].priority < matchers[j].priority
 	})
-	e.state.Store(&engineState{matchers: matchers, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: cur.errs})
+	e.state.Store(newEngineState(matchers, cur.middlewares, cur.authorizer, cur.errs))
 }
 
 // Process 同步执行所有命中的 matcher；Block 的 matcher 执行后停止后续匹配。
@@ -189,11 +238,10 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	state := e.state.Load().(*engineState)
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
 	cache := newMatchCache(ev)
+	var it matcherIter
+	it.init(state, ev.Kind, cache.command)
 	var errs []error
-	for _, m := range state.matchers {
-		if m.handler == nil {
-			continue
-		}
+	for m := it.next(); m != nil; m = it.next() {
 		inv, ok := m.match(base, cache)
 		if !ok {
 			continue
@@ -202,23 +250,16 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
 			if !authorized {
 				if m.denied != nil {
-					c := base.forHandler(m.id)
-					c.group = m.group
-					c.inv = inv
-					c.def = m.def
-					if err := invoke(c, m.denied); err != nil {
+					base.prepare(m.id, m.group, inv, m.def)
+					if err := invoke(base, m.denied); err != nil {
 						errs = append(errs, handlerError(m, ev, err))
 					}
 				}
 				continue
 			}
 		}
-		c := base.forHandler(m.id)
-		c.group = m.group
-		c.inv = inv
-		c.def = m.def
-		chain := compose(m.handler, append(append([]Middleware(nil), m.mws...), state.middlewares...))
-		if err := invoke(c, chain); err != nil {
+		base.prepare(m.id, m.group, inv, m.def)
+		if err := invoke(base, m.chainFor(state)); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
 		}
 		if m.block {
@@ -226,6 +267,88 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// matcherIter 归并 generic、当前 kind 的命令候选与全 kind 命令候选。
+// 三个列表都按 priority/order 有序，归并过程不分配。
+type matcherIter struct {
+	lists [3][]*Matcher
+	idx   [3]int
+	n     int
+	kind  event.Kind
+}
+
+func (it *matcherIter) init(state *engineState, kind event.Kind, command string) {
+	it.kind = kind
+	if len(state.generic) > 0 {
+		it.lists[it.n] = state.generic
+		it.n++
+	}
+	if command != "" {
+		if list := state.commands[commandIndexKey(kind, command)]; len(list) > 0 {
+			it.lists[it.n] = list
+			it.n++
+		}
+		if kind != "" {
+			if list := state.commands[commandIndexKey("", command)]; len(list) > 0 {
+				it.lists[it.n] = list
+				it.n++
+			}
+		}
+	}
+}
+
+func (it *matcherIter) next() *Matcher {
+	if it.n == 0 {
+		return nil
+	}
+	if it.n == 1 {
+		// 非命令事件只有 generic 一路，直接线性推进。
+		list := it.lists[0]
+		for it.idx[0] < len(list) {
+			m := list[it.idx[0]]
+			it.idx[0]++
+			if m.kind == "" || m.kind == it.kind {
+				return m
+			}
+		}
+		return nil
+	}
+	return it.nextMerge()
+}
+
+func (it *matcherIter) nextMerge() *Matcher {
+	best := -1
+	var bestMatcher *Matcher
+	for i := 0; i < it.n; i++ {
+		list := it.lists[i]
+		j := it.idx[i]
+		if i == 0 {
+			for j < len(list) {
+				m := list[j]
+				if m.kind != "" && m.kind != it.kind {
+					j++
+					continue
+				}
+				break
+			}
+			it.idx[i] = j
+		}
+		if j >= len(list) {
+			continue
+		}
+		m := list[j]
+		if best < 0 || m.priority < bestMatcher.priority ||
+			(m.priority == bestMatcher.priority && m.order < bestMatcher.order) {
+			best = i
+			bestMatcher = m
+		}
+	}
+	if best < 0 {
+		return nil
+	}
+	it.idx[best]++
+	return bestMatcher
 }
 
 func handlerError(m *Matcher, ev event.Event, err error) error {

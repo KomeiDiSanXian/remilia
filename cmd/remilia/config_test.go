@@ -248,6 +248,42 @@ accounts:
 	}
 }
 
+func TestLoadConfigSQLiteState(t *testing.T) {
+	path := writeConfig(t, `
+state:
+  backend: sqlite
+accounts:
+  - platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:8080"
+      path: "/"
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.State.Backend != "sqlite" || cfg.Accounts[0].StateDir == "" {
+		t.Fatalf("state = %+v account = %+v", cfg.State, cfg.Accounts[0])
+	}
+
+	bad := writeConfig(t, `
+state:
+  backend: sqlite-bad
+accounts:
+  - platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:8080"
+      path: "/"
+`)
+	if _, err := LoadConfig(bad); err == nil {
+		t.Fatal("unsupported state backend should fail")
+	}
+}
+
 func TestLoadConfigTelegramRequiresToken(t *testing.T) {
 	path := writeConfig(t, `
 accounts:

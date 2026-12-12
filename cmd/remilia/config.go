@@ -42,8 +42,8 @@ type I18NConfig struct {
 
 // StateConfig 是通用插件/FSM 状态存储配置。
 type StateConfig struct {
-	Backend string `yaml:"backend"` // memory | file | redis
-	Dir     string `yaml:"dir"`     // file 后端默认目录（按账号覆盖时用 account.state_dir）
+	Backend string `yaml:"backend"` // memory | file | sqlite | redis
+	Dir     string `yaml:"dir"`     // file/sqlite 后端默认目录（按账号覆盖时用 account.state_dir）
 	Addr    string `yaml:"addr"`    // redis 后端；空值回退 spool/lease 地址
 }
 
@@ -549,17 +549,17 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: unsupported outbox backend %q", c.HA.Outbox.Backend)
 	}
 	switch c.State.Backend {
-	case "memory", "file", "redis":
+	case "memory", "file", "sqlite", "redis":
 	default:
 		return fmt.Errorf("config: unsupported state backend %q", c.State.Backend)
 	}
 	if c.HA.Mode == "node" && c.State.Backend != "redis" {
 		return errors.New("config: ha.mode node requires state.backend redis")
 	}
-	if c.State.Backend == "file" && c.State.Dir == "" {
+	if (c.State.Backend == "file" || c.State.Backend == "sqlite") && c.State.Dir == "" {
 		for i, a := range c.Accounts {
 			if a.StateDir == "" {
-				return fmt.Errorf("config: account[%d]: state_dir is required for state.backend file", i)
+				return fmt.Errorf("config: account[%d]: state_dir is required for state.backend %s", i, c.State.Backend)
 			}
 		}
 	}
