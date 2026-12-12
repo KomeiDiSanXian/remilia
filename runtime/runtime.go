@@ -723,8 +723,14 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	}
 	// chatCtx 上原本挂有 emitter；span ctx 来自 sourceCtx，排队前显式补回，
 	// 避免 Engine.Process 在 chat worker 里拿到 nil emitter。
-	ctx = engine.WithEmitter(ctx, r)
-	if err := r.chats.SubmitWait(ctx, e); err != nil {
+	//
+	// #262：排队事件必须在 source 取消后继续完成。sourceCancel 会取消
+	// sourceCtx，若把该 ctx 交给 chat worker，Stop 排空时会因 ctx.Done
+	// 让 Emit/Commit 失败，事件无法提交。这里去掉取消信号但保留 trace/span
+	// 值，由 Chats.Close/outbox 的关闭顺序负责收尾。
+	handlerCtx := context.WithoutCancel(ctx)
+	handlerCtx = engine.WithEmitter(handlerCtx, r)
+	if err := r.chats.SubmitWait(handlerCtx, e); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "submit")
 		r.report(fmt.Errorf("runtime: submit: %w", err))
