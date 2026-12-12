@@ -1,4 +1,4 @@
-.PHONY: all build build-dlq test test-short lint clean tidy fmt vet docker-build run check release-check help
+.PHONY: all build build-dlq test test-short conformance matrix lint clean tidy fmt vet docker-build run check release-check help
 
 APP_NAME              ?= remilia
 RAW_VERSION           ?= $(shell git describe --tags --match "remilia-v*" --always --dirty)
@@ -32,6 +32,8 @@ help:
 	@echo "  make build-replay - Build bin/remilia-replay (offline spool replay)"
 	@echo "  make test         - Run tests with race detection"
 	@echo "  make test-short   - Run tests without -race (faster)"
+	@echo "  make conformance  - Run the transport adapter conformance suite"
+	@echo "  make matrix       - Regenerate docs/notes/44-capability-matrix.md"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make fmt          - go fmt + go fix"
 	@echo "  make vet          - go vet"
@@ -60,6 +62,12 @@ test:
 
 test-short:
 	$(GO) test -count=1 -shuffle=on -p 4 -timeout 300s ./...
+
+conformance:
+	$(GO) test -count=1 -race -shuffle=on ./transport/conformance/...
+
+matrix:
+	$(GO) run ./cmd/transport-matrix -out docs/notes/44-capability-matrix.md
 
 lint:
 	golangci-lint run ./...
