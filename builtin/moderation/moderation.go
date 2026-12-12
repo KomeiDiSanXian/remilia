@@ -143,9 +143,12 @@ func (p *Plugin) handleWarn(c *engine.Context) error {
 // #204：Caps.Mentions 可能包含机器人自身（如“@bot /mute @u2”），
 // 取第一个非自身 mention；使用 mention 作为目标时还要剥离参数开头的
 // mention token，否则 `/mute <@u2> 30m` 会把 30m 当成普通参数而退回默认时长。
+//
+// #268：部分适配器只产出 mention 段而没有填充 Caps.Mentions，此时回退到
+// 消息段里的 @ 目标；否则 `/mute @user 15m` 会把 15m 当成目标。
 func targetOf(c *engine.Context) (string, []string) {
 	args := c.Args()
-	mentions := c.Event().Caps.Mentions
+	mentions := mentionCandidates(c.Event())
 	for _, m := range mentions {
 		if m.ID == "" || m.IsSelf {
 			continue
@@ -160,6 +163,24 @@ func targetOf(c *engine.Context) (string, []string) {
 		return "", args
 	}
 	return target, args[1:]
+}
+
+// mentionCandidates 返回可用于目标解析的 mention 列表（#268）。
+//
+// Caps.Mentions 是权威来源；为空时回退到 mention 段，避免适配器未填充 caps
+// 时丢失 @ 目标（Satori/QQ 等以段形式暴露 mention 的平台）。
+func mentionCandidates(ev event.Event) []event.User {
+	if len(ev.Caps.Mentions) > 0 {
+		return ev.Caps.Mentions
+	}
+	var out []event.User
+	for _, seg := range ev.Segments {
+		if seg.Type != event.SegmentMention || seg.UserID == "" {
+			continue
+		}
+		out = append(out, event.User{ID: seg.UserID})
+	}
+	return out
 }
 
 // normalizeTarget 去掉常见的 mention 包装，返回纯用户 ID/名称。
