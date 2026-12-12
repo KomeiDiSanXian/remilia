@@ -147,7 +147,7 @@ tools/pluginlint/          # 可选 AST 检查
 - `v2/lease/filelease`（`gofrs/flock` + epoch 文件）、`v2/lease/redislease`、`v2/lease/etcdlease`（默认 strict）、`v2/lease/k8slease`（薄 in-cluster REST，httptest fake 测试）；Redis 仅 `standard` profile；
 - `ha.mode`/`ha.profile` 校验：`standalone` / `process` / `node`，node 默认 strict，Redis lease 需显式 `allow_unsafe_redis`；
 - `AccountManager` 租约续期循环：`RenewInterval` 默认 `LeaseTTL/3`；续租失败先在 `SelfFenceGrace` 内重试，超过后 self-fence；
-- `Prepare/Activate/Deactivate`；
+- `Prepare/Activate/Deactivate`（Runtime 级；`mode: node` 下 `StandbyPrepare` 预建账号，fileoutbox 两阶段 Open/Start）；
 - self-fencing：租约丢失 → 停 intake/发送/连接；
 - per-account readiness + owner/epoch 指标；
 - standby 不连接、不起定时器。

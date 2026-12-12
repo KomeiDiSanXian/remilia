@@ -144,6 +144,7 @@ func run() error {
 		LeaseTTL:       duration(cfg.HA.Lease.TTL),
 		RenewInterval:  duration(cfg.HA.Lease.Renew),
 		SelfFenceGrace: duration(cfg.HA.Lease.Grace),
+		StandbyPrepare: cfg.HA.Mode == "node",
 		NewRuntime:     factory,
 		OnError:        func(err error) { log.Printf("[manager] %v", err) },
 	})
@@ -286,7 +287,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = closeSpool()
 		return nil, err
 	}
-	if err := host.Start(ctx); err != nil {
+	if err != nil {
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
@@ -366,17 +367,17 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Dedup:             dedup,
 		ReplyPolicy:       replyPolicy,
 		Dependencies:      host.DependencyStatus,
+		Lifecycle:         host,
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
 		DispatchQueueSize: 1024,
 		ReplayOnStart:     &replay,
 		CloseOutbox:       true,
 		OnStop: func(ctx context.Context) error {
-			hostErr := host.Stop(ctx)
 			spoolErr := closeSpool()
 			dedupErr := closeDedup()
 			sentErr := closeSent()
-			return errors.Join(hostErr, spoolErr, dedupErr, sentErr)
+			return errors.Join(spoolErr, dedupErr, sentErr)
 		},
 		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
@@ -384,6 +385,13 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = outbox.Close(context.Background())
 		_ = host.Stop(context.Background())
 		_ = closeSent()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+	if err := rt.Prepare(ctx); err != nil {
+		_ = outbox.Close(context.Background())
+		_ = host.Stop(context.Background())
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err

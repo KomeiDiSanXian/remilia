@@ -18,6 +18,18 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
+var (
+	// ErrNotActive 表示 runtime 尚未 Activate，不能产生效果。
+	ErrNotActive = errors.New("runtime: not active")
+)
+
+// Lifecycle 是插件宿主的生命周期（*plugin.Host 实现）。
+type Lifecycle interface {
+	Prepare(ctx context.Context) error
+	Activate(ctx context.Context) error
+	Stop(ctx context.Context) error
+}
+
 // Config 是单账号运行时配置。
 type Config struct {
 	Account identity.AccountRef
@@ -28,6 +40,8 @@ type Config struct {
 	Sink    transport.Sink
 	Outbox  effect.Outbox
 	Handler Handler
+	// Lifecycle 是可选的插件宿主；Prepare 在构造期，Activate 在拿到租约后。
+	Lifecycle Lifecycle
 
 	// Dedup 是可选的 worker-side claim；nil 时退化为 at-least-once。
 	Dedup    state.DedupStore
@@ -82,8 +96,11 @@ type Runtime struct {
 	handled      atomic.Uint64
 	handlerFails atomic.Uint64
 	effects      atomic.Uint64
+	effectsReady atomic.Bool
 	started      bool
 	stopped      bool
+	prepared     bool
+	active       bool
 }
 
 // New 校验配置并创建 Runtime。
@@ -204,7 +221,40 @@ func (r *Runtime) ReplyPolicy() effect.ReplyPolicy {
 func (r *Runtime) Ready() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.started && !r.stopped
+	return r.started && !r.stopped && r.active
+}
+
+// Prepare 只构造插件/校验资源，不连接 source、不启动 outbox worker、不发消息。
+func (r *Runtime) Prepare(ctx context.Context) error {
+	r.mu.Lock()
+	if r.started || r.stopped {
+		r.mu.Unlock()
+		return errors.New("runtime: cannot prepare after start/stop")
+	}
+	if r.prepared {
+		r.mu.Unlock()
+		return nil
+	}
+	r.prepared = true
+	r.mu.Unlock()
+
+	if r.cfg.Lifecycle != nil {
+		if err := r.cfg.Lifecycle.Prepare(ctx); err != nil {
+			_ = r.cfg.Lifecycle.Stop(context.Background())
+			r.mu.Lock()
+			r.prepared = false
+			r.mu.Unlock()
+			return fmt.Errorf("runtime: prepare lifecycle: %w", err)
+		}
+	}
+	return nil
+}
+
+// Prepared 报告 Prepare 是否已完成。
+func (r *Runtime) Prepared() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.prepared
 }
 
 // Start 先连接 source（不启动读取循环），再 replay 未提交记录，最后开始消费。
@@ -212,6 +262,9 @@ func (r *Runtime) Ready() bool {
 // 这样 replay 产生的效果可以走已建立的发送连接，同时避免 replay 与新事件
 // 在 chat 队列中乱序。
 func (r *Runtime) Start(ctx context.Context) error {
+	if err := r.Prepare(ctx); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	if r.started {
 		r.mu.Unlock()
@@ -248,6 +301,13 @@ func (r *Runtime) Start(ctx context.Context) error {
 			return fmt.Errorf("runtime: start outbox: %w", err)
 		}
 	}
+	r.effectsReady.Store(true)
+	if r.cfg.Lifecycle != nil {
+		if err := r.cfg.Lifecycle.Activate(ctx); err != nil {
+			r.cleanupStart()
+			return fmt.Errorf("runtime: activate lifecycle: %w", err)
+		}
+	}
 
 	if r.replayEnabled() {
 		if err := r.replay(ctx); err != nil {
@@ -260,10 +320,14 @@ func (r *Runtime) Start(ctx context.Context) error {
 		r.wg.Add(1)
 		go r.runSource(sourceCtx, src)
 	}
+	r.mu.Lock()
+	r.active = true
+	r.mu.Unlock()
 	return nil
 }
 
 func (r *Runtime) cleanupStart() {
+	r.effectsReady.Store(false)
 	r.stopSources()
 	if r.dispatch != nil {
 		close(r.dispatch)
@@ -281,11 +345,16 @@ func (r *Runtime) cleanupStart() {
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
 		_ = r.cfg.Outbox.Close(context.Background())
 	}
+	if r.cfg.Lifecycle != nil {
+		_ = r.cfg.Lifecycle.Stop(context.Background())
+	}
 	if r.cfg.OnStop != nil {
 		_ = r.cfg.OnStop(context.Background())
 	}
 	r.mu.Lock()
 	r.started = false
+	r.prepared = false
+	r.active = false
 	r.mu.Unlock()
 }
 
@@ -310,6 +379,9 @@ func (r *Runtime) replay(ctx context.Context) error {
 
 // Emit 把效果交给 outbox；没有 outbox 时退化为直接 Sink.Send。
 func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
+	if !r.effectsReady.Load() {
+		return ErrNotActive
+	}
 	if e.Epoch == 0 {
 		e.Epoch = r.Epoch()
 	}
@@ -334,10 +406,35 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 
 // Stop 停止 source、排空 dispatch/chat 队列并关闭连接。
 func (r *Runtime) Stop(ctx context.Context) error {
+	r.effectsReady.Store(false)
 	r.mu.Lock()
-	if r.stopped || !r.started {
+	if r.stopped {
 		r.mu.Unlock()
 		return nil
+	}
+	if !r.started {
+		if !r.prepared {
+			r.mu.Unlock()
+			return nil
+		}
+		r.stopped = true
+		r.prepared = false
+		r.mu.Unlock()
+		var err error
+		if r.cfg.Lifecycle != nil {
+			err = r.cfg.Lifecycle.Stop(ctx)
+		}
+		if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
+			if closeErr := r.cfg.Outbox.Close(ctx); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
+		if r.cfg.OnStop != nil {
+			if stopErr := r.cfg.OnStop(ctx); stopErr != nil && err == nil {
+				err = stopErr
+			}
+		}
+		return err
 	}
 	r.stopped = true
 	sourceCancel := r.sourceCancel
@@ -363,6 +460,11 @@ func (r *Runtime) Stop(ctx context.Context) error {
 			closeErr = err
 		}
 	}
+	if r.cfg.Lifecycle != nil {
+		if err := r.cfg.Lifecycle.Stop(ctx); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
 	if r.cfg.OnStop != nil {
 		if err := r.cfg.OnStop(ctx); err != nil && closeErr == nil {
 			closeErr = err
@@ -376,6 +478,10 @@ func (r *Runtime) Stop(ctx context.Context) error {
 			closeErr = err
 		}
 	}
+	r.mu.Lock()
+	r.prepared = false
+	r.active = false
+	r.mu.Unlock()
 	return closeErr
 }
 

@@ -169,7 +169,7 @@ ha:
 
 **优雅移交**：`Stop` 先停 intake 并排空 dispatch/chat/outbox（期间继续续租），最后才 `Release` 租约。planned handover 在 drain 快时目标 <2s；crash takeover = `TTL + poll`，不能承诺 <2s。`mode: node` 使用 `ha.outbox.backend: redis` 时效果存在共享 Redis，接管后继续投递；本地 `file` 后端仍有 kill -9 丢效果窗口。跨 owner 的重复发送依赖 gateway `DedupKey` 兜底。
 
-**standby**：`Prepare` 可加载配置/插件/编译 matcher，但不得连接、起定时器、发消息；`Activate` 在拿到租约后执行。这样备机不是第二个副作用源。备机周期性调用 `Reconcile/Acquire`（带 jitter）尝试接管；owner 崩溃后接管时间 = lease TTL + 轮询间隔，不承诺 <2s。
+**standby**：`Prepare` 可加载配置/插件/编译 matcher，但不得连接、起定时器、发消息；`Activate` 在拿到租约后执行。这样备机不是第二个副作用源。`AccountManager.StandbyPrepare` 在 `mode: node` 下预建并 `Runtime.Prepare` 期望账号；fileoutbox 也拆成 `Open`（只加载/排队）与 `Start`（worker）。备机周期性调用 `Reconcile/Acquire`（带 jitter）尝试接管；owner 崩溃后接管时间 = lease TTL + 轮询间隔，不承诺 <2s。
 
 **流量路由**：要区分 spool 形态。
 
