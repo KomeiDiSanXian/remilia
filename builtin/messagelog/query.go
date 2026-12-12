@@ -16,8 +16,8 @@ import (
 const msglogUsage = `用法：
 /msglog tail [n]      今日最新 n 条（默认 20，最多 100）
 /msglog query [chat=<id>] [user=<id>] [event=<id>] [kw=<text>] [since=<RFC3339|YYYY-MM-DD>] [until=<...>] [limit=<n>]
-/msglog stats [since=<...>]      按会话/用户统计
-时间参数使用 UTC；until 为日期时包含当日。`
+/msglog stats [since=<...>] [top=<n>] [words=1]      按日/会话/用户统计；words=1 时扫描存储文本统计词频
+时间参数使用 UTC；until 为日期时包含当日；top 默认 10、最多 50。`
 
 // parseQueryArgs 解析 query 的 key=value 参数。
 //
@@ -95,22 +95,55 @@ func parseTailArgs(args []string) (int, error) {
 	return n, nil
 }
 
-// parseStatsArgs 解析 stats 的 since 参数。
-func parseStatsArgs(args []string) (time.Time, error) {
-	var since time.Time
+// parseStatsArgs 解析 stats 的 since/top/words 参数。
+func parseStatsArgs(args []string) (statsFilter, error) {
+	var f statsFilter
 	for _, arg := range args {
 		key, value, ok := strings.Cut(arg, "=")
 		key = strings.ToLower(strings.TrimSpace(key))
-		if !ok || key != "since" {
-			return time.Time{}, fmt.Errorf("stats 只接受 since=<RFC3339|YYYY-MM-DD>：%q", arg)
+		if !ok {
+			return f, fmt.Errorf("stats 参数必须是 key=value 形式：%q", arg)
 		}
-		t, err := parseTimeValue(strings.TrimSpace(value), false)
-		if err != nil {
-			return time.Time{}, err
+		value = strings.TrimSpace(value)
+		switch key {
+		case "since":
+			t, err := parseTimeValue(value, false)
+			if err != nil {
+				return f, err
+			}
+			f.Since = t
+		case "top":
+			n, err := strconv.Atoi(value)
+			if err != nil || n <= 0 {
+				return f, fmt.Errorf("top 必须是正整数：%q", value)
+			}
+			if n > maxStatsTop {
+				n = maxStatsTop
+			}
+			f.Top = n
+		case "words":
+			enabled, err := parseBoolValue(value)
+			if err != nil {
+				return f, err
+			}
+			f.Words = enabled
+		default:
+			return f, fmt.Errorf("stats 只接受 since=/top=/words=：%q", arg)
 		}
-		since = t
 	}
-	return since, nil
+	return f, nil
+}
+
+// parseBoolValue 解析 words= 的布尔写法（1/0 优先，兼容 true/false/on/off/yes/no）。
+func parseBoolValue(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("布尔参数必须是 1 或 0：%q", raw)
+	}
 }
 
 // parseTimeValue 解析 RFC3339 或 YYYY-MM-DD；日期形式的 until 扩展为次日零点（含当日）。
@@ -163,12 +196,18 @@ func formatRecord(rec record) string {
 }
 
 // formatStats 渲染统计结果。
-func formatStats(st historyStats, since time.Time) string {
+func formatStats(st historyStats, f statsFilter) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "消息统计（since=%s）\n", since.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "消息统计（since=%s，top=%d）\n", f.Since.UTC().Format(time.RFC3339), f.Top)
 	fmt.Fprintf(&b, "总计：%d 条", st.Total)
 	if st.Total == 0 {
 		return b.String()
+	}
+	if len(st.Days) > 0 {
+		b.WriteString("\n按日（UTC）：")
+		for _, row := range st.Days {
+			fmt.Fprintf(&b, "\n  %s: %d", row.ID, row.Count)
+		}
 	}
 	if len(st.Chats) > 0 {
 		b.WriteString("\n会话 TOP：")
@@ -180,6 +219,16 @@ func formatStats(st historyStats, since time.Time) string {
 		b.WriteString("\n用户 TOP：")
 		for _, row := range st.Users {
 			fmt.Fprintf(&b, "\n  %s: %d", row.ID, row.Count)
+		}
+	}
+	if f.Words {
+		if len(st.Words) == 0 {
+			b.WriteString("\n词频 TOP：没有可统计的词（全文为单字、停用词或非文本）。")
+		} else {
+			b.WriteString("\n词频 TOP（ASCII 单词 + 中文二字组）：")
+			for _, row := range st.Words {
+				fmt.Fprintf(&b, "\n  %s: %d", row.ID, row.Count)
+			}
 		}
 	}
 	return b.String()

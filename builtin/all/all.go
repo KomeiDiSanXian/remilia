@@ -24,6 +24,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/pluginctrl"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/ratelimit"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/remind"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/stats"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/subscription"
@@ -54,6 +55,7 @@ func Factories() []plugin.Factory {
 		permission.New,
 		ping.New,
 		pluginctrl.New,
+		ratelimit.New,
 		remind.New,
 		stats.New,
 		subscription.New,

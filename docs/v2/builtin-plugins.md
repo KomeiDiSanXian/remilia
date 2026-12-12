@@ -63,7 +63,7 @@
 
 - `cooldown` → 当前用 `middleware.Cooldown`（库能力），没有独立插件。
 - `scheduler` / `job` → v2 有 `scheduler` 包与 `jobs` 插件，但 cron/重试/链路/状态仍在 #176。
-- `ratelimitui` / `statistics` / `logviewer` 的 v1 子命令 → #175。
+- `logviewer` 的 v1 子命令 → #175 已由 `auditlog`（`/logs search|user|action|stats`）与 `ratelimit`（`/rl`）覆盖；`/logs [n]` 仍查看进程日志。
 - `messagelog` 的历史查询/附件/保留 → #167。
 - `auditlog` 的结构化查询 → #168。
 - `verifycode` 的 v1 角色验证码 → #173（v2 当前是入群验证码）。
@@ -74,3 +74,36 @@
 - [v2 快速开始](getting-started.md)
 - 插件 Manifest/Host 源码：`plugin/manifest.go`、`plugin/host.go`
 - [v1 插件历史索引](../06-plugins/README.md)
+
+## 速率限制（#175）
+
+`ratelimit`（命令 `/rl`，需账号级 admin）在命令、自动回复等 handler 之前执行 1 分钟滑动窗口限速；超限消息停止后续 matcher，累计违规达到阈值后自动封禁。
+
+配置 `plugins.ratelimit`：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `per_minute` | `30` | 每个用户在每个会话每分钟允许的消息数 |
+| `per_command` | 空 | 命令名到每分钟上限的映射；`0` 表示关闭该命令的独立限额 |
+| `ban_after` | `5` | 累计超限多少次后自动封禁；`0` 关闭自动封禁 |
+| `ban_duration` | `10m` | 自动封禁时长；`0` 表示永久 |
+| `warn` | `true` | 窗口内首次被拦截时回复一条提示 |
+| `purge_interval` | `1m` | 过期封禁的后台清理周期 |
+
+命令：
+
+- `/rl status [user]`：封禁状态、全局限额、本会话窗口与命令窗口；
+- `/rl bans`：当前封禁（含到期时间、原因、操作者、违规次数）；
+- `/rl unban <user>`：解除封禁并写审计 `ratelimit.unban`；
+- `/rl reset [user]`：清空窗口与违规计数并写审计 `ratelimit.reset`；
+- `/rl limit <command> <n|off>`：查看或设置命令限额（持久化，审计 `ratelimit.limit`）；
+- `/rl stats`：自启动以来的允许/拦截/自动封禁次数，并给出日志检索入口。
+
+封禁与命令限额保存在 state 命名空间 `ratelimit`（`ban:<user>`、`limit:<command>` JSON），重启后由 Setup 载入，因此重启后的第一条消息就会拦截；过期封禁在消息检查时惰性删除，后台 ticker 也会周期清理，Close 时停止。`/rl` 命令本身始终放行（仍需 admin），避免管理员被自动封禁锁死。
+
+封禁策略：每条被拦截的消息计一次违规，累计达到 `ban_after` 时自动封禁并清零计数；`warn` 在同一个窗口内只提示一次。`/rl stats` 的允许/拦截/封禁计数自插件本次启动起算，重启后归零；封禁与命令限额不受影响。
+
+统计与日志检索不在本插件内重复实现：
+
+- 消息统计：`/msglog stats [since=<...>] [top=<n>] [words=1]`（`messagelog`），按日/会话/用户聚合；词频完全从存储的历史文本重建，规则是 ASCII 单词转小写 + 中文相邻二字组，忽略单字 token 和内置少量中英文停用词；`top` 默认 10、最多 50。
+- 日志检索：`/logs recent|search|user|action|stats`（`auditlog`），支持用户/动作/时间过滤。

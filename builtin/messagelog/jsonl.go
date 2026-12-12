@@ -141,33 +141,46 @@ func (s *jsonlStore) Query(ctx context.Context, f queryFilter) ([]record, error)
 }
 
 // Stats 实现 historyStore。
-func (s *jsonlStore) Stats(ctx context.Context, since time.Time) (historyStats, error) {
+func (s *jsonlStore) Stats(ctx context.Context, f statsFilter) (historyStats, error) {
 	if err := ctx.Err(); err != nil {
 		return historyStats{}, err
 	}
-	if since.IsZero() {
-		since = retentionCutoff(s.now(), s.retention)
-	}
+	f = f.normalize(s.now(), s.retention)
 	chats := make(map[string]int)
 	users := make(map[string]int)
+	words := make(map[string]int)
+	days := make(map[string]int)
 	total := 0
-	for _, path := range s.dayFiles(since, time.Time{}) {
+	for _, path := range s.dayFiles(f.Since, time.Time{}) {
 		if err := ctx.Err(); err != nil {
 			return historyStats{}, err
 		}
 		if err := scanDayFileAll(path, func(rec record) bool {
-			if !matchTime(rec.Time, since, time.Time{}) {
+			if !matchTime(rec.Time, f.Since, time.Time{}) {
 				return false
 			}
 			total++
+			days[rec.Time.UTC().Format(dayFormat)]++
 			chats[rec.ChatID]++
 			users[rec.UserID]++
+			if f.Words {
+				addWordCounts(words, rec.Text)
+			}
 			return true
 		}); err != nil {
 			return historyStats{}, err
 		}
 	}
-	return historyStats{Total: total, Chats: topCounts(chats), Users: topCounts(users)}, nil
+	st := historyStats{
+		Total: total,
+		Days:  dayRows(days),
+		Chats: topCounts(chats, f.Top),
+		Users: topCounts(users, f.Top),
+	}
+	if f.Words {
+		st.Words = topCounts(words, f.Top)
+	}
+	return st, nil
 }
 
 // Cleanup 实现 historyStore：删除早于 cutoff 当日零点的日文件。
