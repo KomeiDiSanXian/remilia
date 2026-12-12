@@ -310,8 +310,8 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("epoch 2 did not steal the turn")
 	}
-	close(release)
 	waitFor(t, "o2 commit", func() bool { return o2.Stats().Committed == 1 })
+	close(release)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
