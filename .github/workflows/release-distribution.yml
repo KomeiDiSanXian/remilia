@@ -1,0 +1,320 @@
+name: Release (distribution)
+
+# distribution tag（remilia-v2.x.y）构建二进制与镜像。
+# framework tag（v2.x.y）绝不会触发本工作流；v1 tag 会被 tag guard 拒绝。
+
+on:
+  push:
+    tags: ["remilia-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Distribution tag (remilia-v2.x.y, optional -beta.N/-rc.N)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and validate without publishing release/images"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  packages: write
+  # 供应链证明：OIDC + 写入 attestation 存储
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-distribution-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27.5"
+
+jobs:
+  validate:
+    name: Validate tag and framework preflight
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.mode.outputs.publish }}
+      tag: ${{ steps.info.outputs.tag }}
+      stable: ${{ steps.info.outputs.stable }}
+      channel: ${{ steps.info.outputs.channel }}
+      distribution_version: ${{ steps.info.outputs.distribution_version }}
+      framework_tag: ${{ steps.info.outputs.framework_tag }}
+      framework_version: ${{ steps.info.outputs.framework_version }}
+      notes_found: ${{ steps.info.outputs.notes_found }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Guard distribution tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^remilia-v2\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]]; then
+            echo "::error::'$TAG' is not a distribution tag; expected remilia-v2.x.y[-beta.N|-rc.N]"
+            exit 1
+          fi
+          if [[ "$TAG" == v* || "$TAG" == *"-nightly."* ]]; then
+            echo "::error::'$TAG' belongs to another release line"
+            exit 1
+          fi
+
+      - name: Require tag commit on the default branch
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$DEFAULT_BRANCH" --no-tags
+          if ! git merge-base --is-ancestor "$TAG^{commit}" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::distribution tag $TAG is not an ancestor of origin/$DEFAULT_BRANCH"
+            exit 1
+          fi
+
+      - name: Resolve publish mode
+        id: mode
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$REPOSITORY" != "KomeiDiSanXian/remilia" ]; then
+            echo "::warning::fork run: publishing is disabled"
+            publish=false
+          elif [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN_INPUT" = "false" ]; then
+            publish=true
+          else
+            publish=false
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Validate version, framework preflight and CHANGELOG section
+        id: info
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/check-release-tags.mjs --tag "$TAG" --github-output
+
+      - name: Summarize validation
+        run: |
+          {
+            echo "### Distribution release validation"
+            echo ""
+            echo "- Tag: \`${{ steps.info.outputs.tag }}\`"
+            echo "- Distribution: \`${{ steps.info.outputs.distribution_version }}\`"
+            echo "- Framework: \`${{ steps.info.outputs.framework_version }}\` / \`${{ steps.info.outputs.framework_tag }}\`"
+            echo "- Stable: \`${{ steps.info.outputs.stable }}\`"
+            echo "- CHANGELOG section: \`${{ steps.info.outputs.notes_found }}\`"
+            echo "- Publish: \`${{ steps.mode.outputs.publish }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  goreleaser:
+    name: Build, publish and attest
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Export version environment
+        env:
+          DIST_VERSION: ${{ needs.validate.outputs.distribution_version }}
+          CHANNEL: ${{ needs.validate.outputs.channel }}
+          FW_VERSION: ${{ needs.validate.outputs.framework_version }}
+        run: |
+          set -euo pipefail
+          major="${DIST_VERSION%%.*}"
+          rest="${DIST_VERSION#*.}"
+          minor="${rest%%.*}"
+          {
+            echo "DISTRIBUTION_VERSION=$DIST_VERSION"
+            echo "DISTRIBUTION_MAJOR=$major"
+            echo "DISTRIBUTION_MINOR=$minor"
+            echo "RELEASE_CHANNEL=$CHANNEL"
+            echo "FRAMEWORK_VERSION=$FW_VERSION"
+          } >> "$GITHUB_ENV"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          STABLE: ${{ needs.validate.outputs.stable }}
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/release-notes.md"
+          if node scripts/release-notes.mjs "$TAG" > "$notes" 2>"${RUNNER_TEMP}/release-notes.err"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "path=$notes" >> "$GITHUB_OUTPUT"
+          else
+            cat "${RUNNER_TEMP}/release-notes.err" >&2
+            if [ "$STABLE" = "true" ]; then
+              echo "::error::stable distribution release requires a CHANGELOG.md section for $TAG"
+              exit 1
+            fi
+            rm -f "$notes"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::no CHANGELOG section for $TAG; falling back to generated notes"
+          fi
+
+      - name: Check GoReleaser configuration
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: latest
+          args: check
+
+      # GoReleaser OSS 无法把 remilia-v* 当成当前 tag（非 semver），
+      # 这里创建一个只存在于 runner 的临时 semver tag 让它解析 git 状态；
+      # 真实版本由 DISTRIBUTION_VERSION/FRAMEWORK_VERSION 注入。
+      - name: Create temporary semver tag for GoReleaser
+        run: git tag -f v0.0.0-remilia-dist HEAD
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: latest
+          args: >-
+            release --clean
+            ${{ needs.validate.outputs.publish != 'true' && '--skip=publish,docker,announce' || '' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: v0.0.0-remilia-dist
+
+      - name: Verify embedded distribution and framework versions
+        env:
+          DIST_VERSION: ${{ needs.validate.outputs.distribution_version }}
+          FW_VERSION: ${{ needs.validate.outputs.framework_version }}
+        run: |
+          set -euo pipefail
+          bin="$(find dist -type f -path '*linux_amd64*' -name remilia | head -n1)"
+          if [ -z "$bin" ]; then
+            echo "::error::no linux/amd64 remilia binary in dist"
+            exit 1
+          fi
+          out="$("$bin" --version)"
+          echo "$out"
+          grep -Fq "distribution_version=$DIST_VERSION" <<<"$out"
+          grep -Fq "framework_version=$FW_VERSION" <<<"$out"
+
+      - name: Attest build provenance
+        if: needs.validate.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-checksums: ./dist/checksums.txt
+
+      - name: Attest container image provenance
+        if: needs.validate.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-checksums: ./dist/digests.txt
+
+      - name: Publish GitHub Release
+        if: needs.validate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          STABLE: ${{ needs.validate.outputs.stable }}
+          NOTES_FOUND: ${{ steps.notes.outputs.found }}
+          NOTES_PATH: ${{ steps.notes.outputs.path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.zip dist/checksums.txt)
+          if [ -f dist/digests.txt ]; then
+            files+=(dist/digests.txt)
+          fi
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no release assets in dist"
+            exit 1
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "$NOTES_FOUND" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "$NOTES_PATH"
+            fi
+            if [ "$STABLE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
+            fi
+            exit 0
+          fi
+
+          flags=(--repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag)
+          if [ "$STABLE" = "true" ]; then
+            flags+=(--latest)
+          else
+            flags+=(--prerelease --latest=false)
+          fi
+          if [ "$NOTES_FOUND" = "true" ]; then
+            flags+=(--notes-file "$NOTES_PATH")
+          else
+            flags+=(--generate-notes)
+          fi
+          gh release create "$TAG" "${files[@]}" "${flags[@]}"
+
+      - name: Upload dry-run artifacts
+        if: needs.validate.outputs.publish != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.validate.outputs.tag }}-dry-run
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove temporary semver tag
+        if: always()
+        run: git tag -d v0.0.0-remilia-dist || true
+
+      - name: Summarize release
+        if: always()
+        run: |
+          version="${{ needs.validate.outputs.distribution_version }}"
+          major="${version%%.*}"
+          rest="${version#*.}"
+          minor="${rest%%.*}"
+          {
+            echo "### Distribution release"
+            echo ""
+            echo "- Tag: \`${{ needs.validate.outputs.tag }}\`"
+            echo "- Distribution: \`$version\`"
+            echo "- Framework: \`${{ needs.validate.outputs.framework_version }}\`"
+            echo "- Stable: \`${{ needs.validate.outputs.stable }}\`"
+            echo "- Publish: \`${{ needs.validate.outputs.publish }}\`"
+            if [ "${{ needs.validate.outputs.stable }}" = "true" ]; then
+              echo "- Docker tags: \`$version\`, \`latest\`, \`v${major}\`, \`v${major}.${minor}\`"
+            else
+              echo "- Docker tags: \`$version\` only (no latest/v2/v2.X)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

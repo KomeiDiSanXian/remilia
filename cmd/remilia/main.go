@@ -90,34 +90,42 @@ func main() {
 }
 
 // 以下变量由发布流程通过 -X 注入；本地构建保持 dev/unknown。
-// version 是 distribution 版本线，frameworkVersion 是框架版本线（#245/#257）。
+//
+// distributionVersion 对应 distribution 版本（remilia-v2.x.y 去掉 remilia-v 前缀），
+// frameworkVersion 对应 framework 版本（v2.x.y）。version 是旧的单一注入点，保留为
+// distributionVersion 的兼容别名，供仍在传 -X main.version 的外部构建脚本使用。
 var (
-	version          = "dev"
-	frameworkVersion = "dev"
-	commit           = "unknown"
-	date             = "unknown"
+	version             = "dev"
+	distributionVersion = ""
+	frameworkVersion    = "dev"
+	commit              = "unknown"
+	date                = "unknown"
 )
 
-// normalizeBuildVersion 保证 v2 二进制不会报告 v1 版本（#257）。
-// Makefile 已只匹配 v2 标签；这里再兜底一次，防止外部 ldflags 注入 v1.*/1.*。
-func normalizeBuildVersion(v string) string {
-	trimmed := strings.TrimSpace(v)
-	if strings.HasPrefix(trimmed, "v1.") || strings.HasPrefix(trimmed, "1.") {
-		return "dev"
+// resolvedDistributionVersion 返回实际生效的 distribution 版本。
+func resolvedDistributionVersion() string {
+	if distributionVersion != "" {
+		return distributionVersion
 	}
-	if trimmed == "" {
-		return "dev"
-	}
-	return trimmed
+	return version
+}
+
+// versionInfo 是 --version 的单行输出；发布流程会分别注入两条版本线。
+func versionInfo() string {
+	return fmt.Sprintf("remilia distribution_version=%s framework_version=%s commit=%s built=%s",
+		resolvedDistributionVersion(), frameworkVersion, commit, date)
 }
 
 func run() error {
 	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
 	check := flag.Bool("check", false, "validate config and exit")
+	showVersion := flag.Bool("version", false, "print version information and exit")
 	flag.Parse()
 
-	version = normalizeBuildVersion(version)
-	frameworkVersion = normalizeBuildVersion(frameworkVersion)
+	if *showVersion {
+		fmt.Println(versionInfo())
+		return nil
+	}
 
 	cfg, err := LoadConfig(*configPath)
 	if err != nil {
@@ -309,14 +317,16 @@ func run() error {
 	pprofOnAdmin := cfg.Observability.PProf.Enabled && cfg.Observability.PProf.Listen == cfg.Admin.Listen
 	if cfg.Admin.Listen != "" {
 		admin, err = control.New(control.Config{
-			Node:     cfg.Node.ID,
-			Version:  version,
-			Commit:   commit,
-			Addr:     cfg.Admin.Listen,
-			Token:    cfg.Admin.Token,
-			Accounts: mgr.Status,
-			Ready:    readyFunc(mgr),
-			PProf:    pprofOnAdmin,
+			Node:                cfg.Node.ID,
+			Version:             resolvedDistributionVersion(),
+			DistributionVersion: resolvedDistributionVersion(),
+			FrameworkVersion:    frameworkVersion,
+			Commit:              commit,
+			Addr:                cfg.Admin.Listen,
+			Token:               cfg.Admin.Token,
+			Accounts:            mgr.Status,
+			Ready:               readyFunc(mgr),
+			PProf:               pprofOnAdmin,
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -368,8 +378,8 @@ func run() error {
 			}
 		}
 	}()
-	log.Printf("[remilia] v2 running: version=%s framework_version=%s commit=%s built=%s node=%s accounts=%d lease=%s spool=%s",
-		version, frameworkVersion, commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
+	log.Printf("[remilia] v2 running: distribution_version=%s framework_version=%s commit=%s built=%s node=%s accounts=%d lease=%s spool=%s",
+		resolvedDistributionVersion(), frameworkVersion, commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
 
 	<-ctx.Done()
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)

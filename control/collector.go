@@ -9,10 +9,12 @@ import (
 
 // accountCollector 在每次 scrape 时读取当前 owner 账号，避免另建指标状态。
 type accountCollector struct {
-	node     string
-	version  string
-	commit   string
-	accounts func() []runtime.AccountStatus
+	node                string
+	version             string
+	distributionVersion string
+	frameworkVersion    string
+	commit              string
+	accounts            func() []runtime.AccountStatus
 
 	buildInfo       *prometheus.Desc
 	owned           *prometheus.Desc
@@ -28,17 +30,19 @@ type accountCollector struct {
 	dependencyStale *prometheus.Desc
 }
 
-func newAccountCollector(node, version, commit string, accounts func() []runtime.AccountStatus) *accountCollector {
+func newAccountCollector(node, version, distributionVersion, frameworkVersion, commit string, accounts func() []runtime.AccountStatus) *accountCollector {
 	labels := []string{"node", "tenant", "platform", "account"}
 	return &accountCollector{
-		node:     node,
-		version:  version,
-		commit:   commit,
-		accounts: accounts,
+		node:                node,
+		version:             version,
+		distributionVersion: distributionVersion,
+		frameworkVersion:    frameworkVersion,
+		commit:              commit,
+		accounts:            accounts,
 		buildInfo: prometheus.NewDesc(
 			"remilia_v2_build_info",
 			"Build information for this v2 node",
-			[]string{"node", "version", "commit"},
+			[]string{"node", "version", "distribution_version", "framework_version", "commit"},
 			nil,
 		),
 		owned: prometheus.NewDesc(
@@ -128,7 +132,8 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect 实现 prometheus.Collector。
 func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
-	ch <- prometheus.MustNewConstMetric(c.buildInfo, prometheus.GaugeValue, 1, c.node, c.version, c.commit)
+	ch <- prometheus.MustNewConstMetric(c.buildInfo, prometheus.GaugeValue, 1,
+		c.node, c.version, c.distributionVersion, c.frameworkVersion, c.commit)
 	for _, st := range c.accounts() {
 		labels := []string{c.node, st.Account.Tenant, st.Account.Platform, st.Account.Account}
 		owned := 0.0

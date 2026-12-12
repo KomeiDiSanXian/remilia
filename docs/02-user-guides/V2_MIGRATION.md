@@ -28,7 +28,7 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 | `bot.milky` | `accounts[].milky`（`platform: milky`） |
 | 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
 | `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 24 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
-| 权限/ACL | `plugins.permission.owners/admins/trusted` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需 owner/admin 配置或 `/perm grant` |
+| 权限/ACL | `plugins.permission` 的 `owners/admins/trusted`、自定义 `roles` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需配置、角色或 `/perm grant` |
 | 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
 
 示例（单账号、单进程）：
@@ -81,6 +81,59 @@ systemd / 容器示例见 `deploy/v2/remilia.service` 与
 
 把 OneBot 的反向 WS 地址从 v1 改到 `ws://127.0.0.1:8080/`，在群里发送
 `/ping`，确认收到 `pong`。`/help` 可查看当前已注册命令。
+
+### 2.1 权限与角色模型
+
+v2 的权限由三部分组成，按并集生效：
+
+1. **内置等级**：`owner`(3) > `admin`(2) > `trusted`(1)，来自
+   `plugins.permission.owners/admins/trusted`，也可以用 `/perm role assign` 动态分配。
+2. **自定义角色**：`Role{name, level, permissions}`。权限串支持
+   `resource:action`、`resource:*` 和全局 `*`；等级越高，可管理的角色越高。
+3. **直接授权**：`/perm grant <user> <permission>` 写入的权限串。
+
+有效等级 = `max(内置配置等级, 已分配角色的最高 level)`；有效权限 =
+等级对应的 rank 权限 + 所有已分配角色的 `permissions` 并集 + 直接授权。
+群主/群管理员仍然只获得当前会话的 `chat-admin`，不会提升账号级等级。
+
+配置支持 list 与 map 两种写法（内置名 `owner/admin/trusted` 不能重定义）：
+
+```yaml
+plugins:
+  permission:
+    owners: ["10000"]
+    admins: ["10001"]
+    roles:
+      - name: moderator
+        level: 1
+        permissions: ["chat-admin", "message:delete", "user:mute"]
+      - name: support
+        level: 0
+        permissions: ["command:weather:*"]
+    # 也可以写成 map：
+    # roles:
+    #   moderator:
+    #     level: 1
+    #     permissions: ["chat-admin", "message:delete"]
+```
+
+管理命令：
+
+```text
+/perm role list
+/perm role define <name> <level> <perm,perm,...>
+/perm role delete <name>
+/perm role assign <user> <role>
+/perm role revoke <user> <role>
+/perm roles                    # 等价于 /perm role list
+```
+
+提权防护：操作者只能定义/分配不高于自己等级的角色；等级 >= owner 或
+权限包含 `owner`/`owner:*`/`*`/`*:*` 的角色只有 owner 级可以定义/分配；
+不能修改等级高于自己的用户（owner 级除外）。运行时 `/perm role define`
+的定义持久化到 `role:<name>`（配置中的 `roles` 每次启动重新加载，同名时
+配置优先），用户角色分配持久化到 `roles:<user>`；`/perm list` 会同时显示
+直接授权和角色名。
 
 ## 3. 灰度步骤
 
@@ -149,11 +202,14 @@ ha:
 - 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；Telegram 支持图片/音频/视频/文件；QQ 官方支持 `/files` 直传（≤5MB）与 `upload_prepare` 分片上传（≤100MB），以 `msg_type=7` 富媒体消息发送；Milky 文件走 `upload_*_file`；企业微信长连接支持 512KB 分片上传换 `media_id`（图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式不支持媒体上传。
 - 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ 支持 webhook 与 WebSocket gateway，WeChat 支持长连接与 webhook，Telegram/Satori 支持 polling/WS 与 webhook，Discord 支持 gateway 与 interactions。
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
-- 权限：已接入命令分发鉴权，支持 owner/admin/trusted、群角色、授权通配与持久化；
-  v1 的自定义 Role/Level/Provider 尚未等价移植（详见 40 审计）。群主/群管理员只获得当前会话的
+- 权限：已接入命令分发鉴权，支持 owner/admin/trusted、自定义角色/等级、群角色、
+  授权通配与持久化；v1 的 Provider（外部权限源）尚未移植，自定义角色需在
+  `plugins.permission.roles` 中给出等价定义（详见 2.1 与 40 审计）。群主/群管理员只获得当前会话的
   chat-admin；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的配置仍是
   账号级 state，因此其管理命令保持账号级 admin（#259）。
-- ACL 用户白名单模式尚未实现（#165）；v1 白名单账号导入会中止并给出报告，不会静默变成 allow-all（#264）。
+- ACL：已支持 `disabled`/`blacklist`/`whitelist` 三种模式；v1 白名单账号迁移后
+  保持白名单，未列出用户被拒绝（#165）。
+- 已知问题：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
 - admin API 只读；没有配置热更新、灰度 API、Dashboard。
 - config 热重载、tracing/pprof/coredump 仍未移植。
 - 当前没有 v2 正式 tag；发布产物在 `remilia-v2.0.0` 之后可用，现阶段从源码运行。
@@ -171,21 +227,37 @@ ha:
   --account=default/onebot/10001 \
   --state-dir=data/v2/default/onebot/10001/state \
   --state-backend sqlite \
+  --roles=roles.yaml \
+  --role-level support=1 \
   --dry-run
 
 # 确认后去掉 --dry-run
 ```
 
-导入范围：`user_roles`、`user_permissions`、`acl_entry_models` 黑名单。内置角色会
-展开为 v2 可识别的权限（如 `superadmin`→`*`、`moderator`→v1 默认权限）；自定义角色
-保留角色名，需要人工映射。
+导入范围：`user_roles`、`user_permissions`（写成 `resource:action` 与
+`resource:*`）、`acl_config_models` 模式与 `acl_entry_models` 名单/备注。
+内置 v1 角色会展开为 v2 可识别的权限（如 `superadmin`→`*`、
+`moderator`→chat-admin 与 v1 默认权限）。
 
-- v1 直接权限按 `resource:action` **精确**导入，不再额外生成 `resource:*`（#263）。
-  `{*, *}` 授权映射为 v2 的 `*`；`--dry-run` 会打印实际的 v2 授权串。
-- v1 ACL `disabled`（mode=0）的名单不生效，只出现在报告中；黑名单（mode=1）导入为
-  v2 拒绝用户；白名单（mode=2）没有 v2 用户级等价物，**导入整体中止且不写任何
-  state**（#264）。`--dry-run` 会列出 ACL 模式、条目和未映射数据。
-- 重复执行是合并语义（#269）：只补充 v2 中尚不存在的 v1 授权，v2 新增的授权保留；
-  已在 v2 撤销的 v1 授权不会被重新加回。dry-run 会输出 add/skip/revoked-in-v2 决策。
+自定义角色不会被静默丢弃：
 
-导入前请停止 v2 进程或确认它没有持有该 state 目录。
+- 如果 `-roles` 文件（与 `plugins.permission.roles` 相同的 list/map 形状）
+  或 `-role-level name=level` 提供了定义，importer 会写入 `role:<name>`，
+  角色分配写入 `roles:<user>`，报告显示 `mapped to level N`。
+- 未提供定义时，报告显式列出
+  `unmapped (define it in plugins.permission.roles)`，同时保留
+  `roles:<user>` 角色分配；之后在 v2 配置中补定义即可生效。自定义角色名
+  不会再写成裸权限串，避免 `owner`/`*` 之类的名字被静默提权。
+- 与 v2 内置名冲突（`owner/admin/trusted`）或包含通配/空白/`/` 的 v1
+  自定义角色无法安全映射，报告会标记 `cannot be imported safely`，需要
+  人工改名后重新配置。
+- 无论 dry-run 还是实际导入都会打印 `role report: custom=... mapped=...
+  unmapped=...` 汇总。
+
+v1 ACL 的三种模式都会原样映射：`disabled` 保留名单但不拦截，`blacklist`
+拒绝名单内用户，`whitelist` 只允许名单内用户；条目 `note` 写成 v2 备注。
+v1 没有记录 ACL 模式时不会覆盖 v2 `acl/mode`，历史条目按 unmapped 跳过，
+避免它们在新默认模式下变成拒绝项。导入前请停止 v2 进程或确认它没有持有
+该 state 目录。
+
+> #264 更新：v1 ACL `whitelist` 已通过 #165 迁移为 v2 whitelist，不再中止导入。

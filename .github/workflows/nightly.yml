@@ -23,6 +23,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          fetch-tags: true
+
+      # 版本显式基于最新 framework stable tag；只有在该 tag 尚不存在时才用 version.json
+      # 兜底。绝不从 v1 tag 或 git describe 推导。
+      - name: Resolve nightly version
+        id: version
+        run: |
+          set -euo pipefail
+          date="$(date -u +%Y%m%d)"
+          base="$(git tag --list 'v2.*' --sort=-v:refname | grep -E '^v2\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+          if [ -z "$base" ]; then
+            base="v$(node -p "require('./version.json').framework")"
+          fi
+          if [[ ! "$base" =~ ^v2\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::nightly base must be a stable v2 framework version, got '$base'"
+            exit 1
+          fi
+          version="remilia-${base}-nightly.${date}"
+          node scripts/check-release-tags.mjs --tag "$version" --skip-diff --skip-changelog
+          # GoReleaser 需要一个 semver 当前 tag；只在 runner 本地创建一个占位 tag，
+          # 真实 nightly 版本由 NIGHTLY_VERSION/DISTRIBUTION_VERSION 注入，从不推送。
+          git tag -f v0.0.0-remilia-nightly HEAD
+          {
+            echo "version=$version"
+            echo "goreleaser_version=${version#remilia-v}"
+            echo "framework_version=$base"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v7
         with:
@@ -35,15 +62,30 @@ jobs:
         with:
           version: latest
           args: release --snapshot --clean
+        env:
+          GORELEASER_CURRENT_TAG: v0.0.0-remilia-nightly
+          NIGHTLY_VERSION: ${{ steps.version.outputs.goreleaser_version }}
+          DISTRIBUTION_VERSION: ${{ steps.version.outputs.goreleaser_version }}
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_version }}
+          RELEASE_CHANNEL: nightly
+
+      - name: Write nightly version manifest
+        run: |
+          printf 'version=%s\nframework_version=%s\ncommit=%s\n' \
+            "${{ steps.version.outputs.version }}" \
+            "${{ steps.version.outputs.framework_version }}" \
+            "${{ github.sha }}" > dist/nightly-version.txt
+          cat dist/nightly-version.txt
 
       - name: Upload snapshot packages
         uses: actions/upload-artifact@v7
         with:
-          name: remilia-nightly-${{ github.run_number }}
+          name: ${{ steps.version.outputs.version }}
           path: |
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
+            dist/nightly-version.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: 14

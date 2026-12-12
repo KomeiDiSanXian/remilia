@@ -13,11 +13,11 @@
 | `ping` | `/ping` | 连通性检查，回复 `pong` |
 | `help` | `/help [command]` | 按分类列出命令/别名/权限/子命令 |
 | `about` | `/about` | 版本与运行信息 |
-| `permission` | `/perm grant\|revoke\|list\|whoami` | 账号级权限；owner/admin/trusted + 授权 |
+| `permission` | `/perm grant\|revoke\|list\|whoami`；`/perm role list\|define\|delete\|assign\|revoke` | 账号级权限；owner/admin/trusted + 自定义角色/等级 + 授权 |
 | `admin` | `/admin status\|plugins\|reload\|disable\|enable` | 运行期插件管理（需账号级 admin/owner） |
 | `pluginctrl` | `/plugin list\|off\|on\|reload [name]` | 按会话启停插件 |
 
-权限注意：群主/群管理员只获得 **chat-admin**（会话级），可执行 moderation（`/mute`、`/kick`、`/warn`）与当前会话的 `/stats`。账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs、以及 welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的管理命令）需要配置的 owner/admin 或显式授权。后者仍使用账号级 state，在 #172/#174 提供 per-chat state 前不会下放给 chat-admin（#259）。
+权限注意：群主/群管理员只获得 **chat-admin**（会话级），可以执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs）需要配置的 owner/admin 或显式授权。welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的管理命令仍使用账号级 state，在 #172/#174 提供 per-chat state 前保持账号级 admin（#259）。自定义角色/等级用 `plugins.permission.roles` 或 `/perm role define|assign` 管理，模型见 [迁移手册](../02-user-guides/V2_MIGRATION.md#21-权限与角色模型)。
 
 ## 安全与管理
 

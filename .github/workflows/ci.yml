@@ -128,8 +128,6 @@ jobs:
           check-latest: true
       - name: Format check
         run: test -z "$(gofmt -l .)"
-      - name: Build version check
-        run: go test ./cmd/remilia -run 'TestMakefileVersionDoesNotUseV1Tags|TestBuildVersionNeverReportsV1' -v
       - name: Plugin lint
         run: go run ./tools/pluginlint ./builtin/... ./plugin
       - name: Download dependencies
@@ -184,10 +182,26 @@ jobs:
           path: ${{ runner.temp }}/windows-test.log
           if-no-files-found: ignore
 
+  release-config:
+    name: Release config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check release scripts
+        run: |
+          node --check scripts/release-lib.mjs
+          node --check scripts/release-notes.mjs
+          node --check scripts/check-release-tags.mjs
+      - name: Test release scripts
+        run: node --test scripts/release-lib.test.mjs
+      - name: Validate version.json
+        run: |
+          node -e "const v=require('./version.json'); if (!/^2\\.\\d+\\.\\d+$/.test(v.framework)) throw new Error('version.json framework must be 2.x.y'); if (!/^2\\.\\d+\\.\\d+$/.test(v.distribution)) throw new Error('version.json distribution must be 2.x.y')"
+
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: [fmt, vet, lint, test]
+    needs: [fmt, vet, lint, test, release-config]
     if: github.event_name == 'push'
     steps:
       - uses: actions/checkout@v7

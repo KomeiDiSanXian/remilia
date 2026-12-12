@@ -1,30 +1,26 @@
-.PHONY: all build build-dlq test test-short lint clean tidy fmt vet docker-build run check print-version help
+.PHONY: all build build-dlq test test-short lint clean tidy fmt vet docker-build run check release-check help
 
-APP_NAME    ?= remilia
-ifeq ($(OS),Windows_NT)
-NULL_DEV    := NUL
-BIN_SUFFIX  := .exe
-else
-NULL_DEV    := /dev/null
-BIN_SUFFIX  :=
-endif
-
-# #257：只从 v2 版本线派生版本号。仓库历史上仍有 v1 标签（如 v1.83.1），
-# 不能让本地 Makefile 构建的 v2 二进制报告 v1.*。
-DIST_TAG          := $(shell git describe --tags --match 'remilia-v2*' --dirty 2>$(NULL_DEV))
-FRAMEWORK_TAG     := $(shell git describe --tags --match 'v2*' --dirty 2>$(NULL_DEV))
-VERSION           ?= $(if $(DIST_TAG),$(patsubst remilia-%,%,$(DIST_TAG)),$(if $(FRAMEWORK_TAG),$(FRAMEWORK_TAG),dev))
-FRAMEWORK_VERSION ?= $(if $(FRAMEWORK_TAG),$(FRAMEWORK_TAG),dev)
-GIT_COMMIT  ?= $(shell git rev-parse --short HEAD 2>$(NULL_DEV) || echo "unknown")
-BUILD_TIME  ?= $(shell powershell -Command "Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ'" 2>$(NULL_DEV) || date -u +%Y-%m-%dT%H:%M:%SZ)
-# 同时注入 distribution/framework 两条版本线，和 GoReleaser 的 ldflags 对齐（#245/#257）。
-LDFLAGS     := -s -w -X main.version=$(VERSION) -X main.frameworkVersion=$(FRAMEWORK_VERSION) -X main.commit=$(GIT_COMMIT) -X main.date=$(BUILD_TIME)
+APP_NAME              ?= remilia
+RAW_VERSION           ?= $(shell git describe --tags --match "remilia-v*" --always --dirty)
+RAW_FRAMEWORK_VERSION ?= $(shell git describe --tags --match "v2.*" --abbrev=0)
+VERSION               ?= $(if $(RAW_VERSION),$(patsubst remilia-v%,%,$(RAW_VERSION)),dev)
+FRAMEWORK_VERSION     ?= $(if $(RAW_FRAMEWORK_VERSION),$(RAW_FRAMEWORK_VERSION),dev)
+GIT_COMMIT            ?= $(shell git rev-parse --short HEAD 2>NUL || echo "unknown")
+BUILD_TIME            ?= $(shell powershell -Command "Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ'" 2>NUL || date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS               := -s -w \
+	-X main.version=$(VERSION) \
+	-X main.distributionVersion=$(VERSION) \
+	-X main.frameworkVersion=$(FRAMEWORK_VERSION) \
+	-X main.commit=$(GIT_COMMIT) \
+	-X main.date=$(BUILD_TIME)
 
 CGO_ENABLED ?= 0
 GO          ?= go
 ifeq ($(OS),Windows_NT)
+BIN_SUFFIX  := .exe
 GO_BUILD    := set CGO_ENABLED=$(CGO_ENABLED) && $(GO) build -trimpath -ldflags="$(LDFLAGS)"
 else
+BIN_SUFFIX  :=
 GO_BUILD    := CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)"
 endif
 
@@ -39,16 +35,12 @@ help:
 	@echo "  make fmt          - go fmt + go fix"
 	@echo "  make vet          - go vet"
 	@echo "  make check        - validate config.v2.yaml (if present)"
-	@echo "  make print-version - print derived distribution/framework versions"
 	@echo "  make docker-build - Build the container image"
 	@echo "  make run          - Run the bot with config.v2.yaml"
+	@echo "  make release-check TAG=<tag> - Validate a framework/distribution tag locally"
 	@echo "  make clean        - Remove build artifacts"
 
 all: tidy fmt vet test build
-
-print-version:
-	@echo distribution=$(VERSION)
-	@echo framework=$(FRAMEWORK_VERSION)
 
 build:
 	$(GO_BUILD) -o bin/$(APP_NAME)$(BIN_SUFFIX) ./cmd/remilia
@@ -88,6 +80,12 @@ docker-build:
 
 run:
 	$(GO) run ./cmd/remilia --config=config.v2.yaml
+
+release-check:
+ifndef TAG
+	$(error TAG is required: make release-check TAG=remilia-v2.0.1)
+endif
+	node scripts/check-release-tags.mjs --tag "$(TAG)"
 
 clean:
 	@echo "Cleaning..."

@@ -39,3 +39,4 @@
 - [文档首页](../README.md)
 - [文档写作与验收规范](../STYLE_GUIDE.md)
 - [v2 版本模型](../notes/41-v2-versioning.md)
+- [v2 发布 runbook](../04-operations/RELEASE_RUNBOOK.md)

@@ -1,57 +1,68 @@
 // 从 CHANGELOG.md 抽取指定版本的段落，作为 GitHub Release 正文。
 //
-// 发布工作流在打标签时调用它，把结果交给 GoReleaser 的 --release-notes：
-// 自动 changelog 只是一串被过滤过的提交与哈希，CHANGELOG 里的整理稿才是
-// 给用户看的发布说明。找不到对应段落时以非 0 退出，工作流据此回退到
-// GoReleaser 自带的 changelog，发布不会因此失败。
+// 发布工作流在打标签时调用它：
+//   framework tag    v2.x.y        → 匹配 "framework v2.x.y" 或 "v2.x.y ..." 标题
+//   distribution tag remilia-v2.x.y → 匹配 "remilia v2.x.y" 标题
+// 同一标题可以同时写两条版本线（`## remilia v2.0.1 / framework v2.0.1`）；
+// 首次发布仍使用 `## Unreleased（remilia v2.0.0 / framework v2.0.0）` 也可以。
 //
-// 用法：node scripts/release-notes.mjs v1.2.3   （或设置 GITHUB_REF_NAME）
+// 找不到段落时以非 0 退出；稳定版必须补齐 CHANGELOG，RC/beta 工作流会回退到
+// 自动生成的 release notes。
+//
+// 用法：node scripts/release-notes.mjs v2.0.0
+//       node scripts/release-notes.mjs remilia-v2.0.1 --changelog=/tmp/CHANGELOG.md
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// 版本段落末尾附上的 compare 链接要用到，与 .goreleaser.yaml 里的仓库一致
-const REPO_URL = 'https://github.com/KomeiDiSanXian/remilia'
+import { REPO_URL, classifyTag, selectSection } from './release-lib.mjs'
 
-const tag = (process.argv[2] ?? process.env.GITHUB_REF_NAME ?? '').trim()
+const argv = process.argv.slice(2)
+const changelogArg = argv.find((arg) => arg.startsWith('--changelog='))
+const tag = (argv.find((arg) => !arg.startsWith('--')) ?? process.env.GITHUB_REF_NAME ?? '').trim()
 if (!tag) {
-  console.error('usage: node scripts/release-notes.mjs <tag>   (例如 v1.2.3)')
+  console.error('usage: node scripts/release-notes.mjs <tag> [--changelog=<path>]')
+  process.exit(2)
+}
+
+const info = classifyTag(tag)
+if (info.kind === 'invalid') {
+  console.error(`invalid tag ${tag}: ${info.error}`)
+  process.exit(2)
+}
+if (info.kind === 'nightly') {
+  console.error('nightly builds do not have a CHANGELOG section')
+  process.exit(2)
+}
+if (info.kind === 'legacy-v1') {
+  console.error(`v1 tag ${tag} is frozen; v2 release notes only cover v2 tags`)
   process.exit(2)
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const lines = readFileSync(resolve(root, 'CHANGELOG.md'), 'utf8').split(/\r?\n/)
+const changelogPath = changelogArg
+  ? resolve(process.cwd(), changelogArg.slice('--changelog='.length))
+  : resolve(root, 'CHANGELOG.md')
 
-// 收集所有二级标题（"## Unreleased"、"## v1.73.0 (2026-10-16)"）
-const headings = []
-lines.forEach((line, index) => {
-  const matched = /^##\s+(.+?)\s*$/.exec(line)
-  if (matched) headings.push({ title: matched[1], index })
-})
-
-// 标题允许带日期后缀，但不能是别的版本的前缀（v1.73.0 不应命中 v1.73.0-rc1）
-const found = headings.findIndex(({ title }) => title === tag || title.startsWith(`${tag} `))
-if (found === -1) {
-  console.error(`CHANGELOG.md 中没有 ${tag} 的段落（标题应形如 "## ${tag} (2026-01-01)"）`)
-  process.exit(3)
+let markdown
+try {
+  markdown = readFileSync(changelogPath, 'utf8')
+} catch (error) {
+  console.error(`cannot read ${changelogPath}: ${error.message}`)
+  process.exit(2)
 }
 
-const start = headings[found].index
-const end = found + 1 < headings.length ? headings[found + 1].index : lines.length
-const body = lines.slice(start + 1, end).join('\n').trim()
-if (!body) {
-  console.error(`${tag} 的段落是空的`)
-  process.exit(4)
+try {
+  const { notes } = selectSection(markdown, tag, {
+    repoUrl: process.env.RELEASE_REPO_URL || REPO_URL,
+  })
+  console.log(notes)
+} catch (error) {
+  console.error(error.message)
+  if (info.stable) {
+    console.error(`stable ${info.kind} release ${tag} requires a CHANGELOG.md section`)
+  } else {
+    console.error(`pre-release ${tag} may fall back to generated release notes`)
+  }
+  process.exit(error.code ?? 3)
 }
-
-// 版本段落后面的第一个版本标题就是上一次发布，用来链接两个版本之间的全部提交
-const previous = headings
-  .slice(found + 1)
-  .map(({ title }) => title.split(/\s+/)[0])
-  .find((title) => /^v\d/.test(title))
-
-const notes = [body]
-if (previous && /^v\d/.test(tag)) {
-  notes.push(`**Full Changelog**: ${REPO_URL}/compare/${previous}...${tag}`)
-}
-console.log(notes.join('\n\n'))

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -44,10 +45,17 @@ type Matcher struct {
 	group      string
 	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
 	groupEpoch uint64
-	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组。
+	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组（#280）。
 	groupExplicit bool
 	err           error
-	chain         atomic.Pointer[matcherChain]
+	// once/ttl 在 Handle 之前配置，注册后只读；运行时状态用原子字段。
+	once      bool
+	ttl       time.Duration
+	used      atomic.Bool
+	removed   atomic.Bool
+	startedAt atomic.Int64
+	expiresAt atomic.Int64
+	chain     atomic.Pointer[matcherChain]
 }
 
 // middlewareSnapshot 是 per-matcher 中间件的不可变快照。
@@ -122,6 +130,58 @@ func (m *Matcher) Permissions(permissions ...string) *Matcher {
 func (m *Matcher) Block() *Matcher {
 	m.block = true
 	return m
+}
+
+// Once 表示一次性 matcher：执行一次后自动从引擎移除（handler 返回错误也算执行）。
+//
+// 必须与 Block/Use/Priority/Group 一起在 Handle 之前调用。并发 Process 时
+// 只有一个执行者会真正运行 handler；规则不匹配、权限拒绝且没有 OnDenied
+// 处理器时不会消耗一次性机会。
+func (m *Matcher) Once() *Matcher {
+	m.once = true
+	return m
+}
+
+// TTL 设置 matcher 的有效期：超过 d 后停止匹配并自动移除。
+//
+// 计时从注册（Handle）开始；d <= 0 表示不过期。TTL 到期由事件路由触发
+// 回收（含注册后未再命中的 matcher，因为引擎维护了临时 matcher 列表），
+// 不依赖后台 goroutine。TTL 与 Once 可以叠加，任一条件先满足都会移除。
+// 与 Once 一样，应在 Handle 之前调用；Handle 之后修改存在并发风险。
+func (m *Matcher) TTL(d time.Duration) *Matcher {
+	m.ttl = d
+	if d <= 0 {
+		m.expiresAt.Store(0)
+		return m
+	}
+	// 已注册时按注册时间补算，避免 TTL 在 Handle 之后设置时顺延。
+	if started := m.startedAt.Load(); started != 0 {
+		m.expiresAt.Store(started + int64(d))
+	}
+	return m
+}
+
+// isTemp 报告 matcher 是否需要在路由/回收阶段做生命周期检查。
+// 普通 matcher 路径只多一次布尔判断。
+func (m *Matcher) isTemp() bool {
+	return m.once || m.ttl > 0
+}
+
+// expired 报告 TTL matcher 是否已过期。
+func (m *Matcher) expired(now time.Time) bool {
+	if m.ttl <= 0 {
+		return false
+	}
+	expires := m.expiresAt.Load()
+	return expires != 0 && now.UnixNano() >= expires
+}
+
+// claim 为一次性 matcher 争取唯一执行权；普通 matcher 始终成功。
+func (m *Matcher) claim() bool {
+	if !m.once {
+		return true
+	}
+	return m.used.CompareAndSwap(false, true)
 }
 
 // Use 追加 per-matcher 中间件（在全局中间件之前执行）。

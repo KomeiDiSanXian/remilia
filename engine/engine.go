@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.opentelemetry.io/otel/codes"
 
@@ -17,6 +18,9 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 )
+
+// ErrGroupNameEmpty 表示传入的 matcher 分组名为空。
+var ErrGroupNameEmpty = errors.New("engine: group name is empty")
 
 // HandlerError 是单个 matcher/handler 的错误。
 type HandlerError struct {
@@ -58,6 +62,15 @@ type engineState struct {
 	authorizer  Authorizer
 	errs        []error
 
+	// disabled 是已停用的 matcher 分组快照；reindex 会过滤这些分组，
+	// 因此禁用状态在热路径上是零成本（仅切换时分重建索引）。
+	disabled map[string]struct{}
+	// temps 保存 one-shot/TTL matcher，用于每条事件扫描过期项；
+	// 没有临时 matcher 时为空，热路径不会产生额外开销。
+	temps []*Matcher
+	// clock 是 TTL 判定使用的时钟，默认 time.Now（测试可注入）。
+	clock func() time.Time
+
 	// generic 保存无法按命令词索引的 matcher（正则/前缀/规则/自定义前缀定义），
 	// commands 按 kind + 命令名索引精确命令 matcher。两者都按 priority/order
 	// 有序；candidates 按 kind/命令懒合并，避免每条事件重复归并。
@@ -78,7 +91,29 @@ func newEngineState(matchers []*Matcher, middlewares []namedMiddleware, authoriz
 		middlewares: middlewares,
 		authorizer:  authorizer,
 		errs:        errs,
+		clock:       time.Now,
 	}
+}
+
+// fork 复制配置字段并重建索引状态；索引/候选缓存会按需重新构建。
+func (s *engineState) fork() *engineState {
+	return &engineState{
+		matchers:    s.matchers,
+		middlewares: s.middlewares,
+		authorizer:  s.authorizer,
+		errs:        s.errs,
+		disabled:    s.disabled,
+		temps:       s.temps,
+		clock:       s.clock,
+	}
+}
+
+// now 返回当前时间；零值状态回退到 time.Now。
+func (s *engineState) now() time.Time {
+	if s.clock == nil {
+		return time.Now()
+	}
+	return s.clock()
 }
 
 // ensureIndex 在首次路由前构建命令/普通 matcher 索引。
@@ -106,7 +141,12 @@ func (s *engineState) reindex() {
 		byName[name] = append(byName[name], m)
 	}
 	for _, m := range ordered {
-		if m.handler == nil {
+		if m.handler == nil || m.removed.Load() {
+			continue
+		}
+		// 停用分组整体跳过索引：命令、正则、关键字与事件 matcher 一律不再匹配，
+		// 重新启用时由新 state 重建索引恢复，不需要重新注册。
+		if _, off := s.disabled[m.group]; off {
 			continue
 		}
 		switch {
@@ -270,12 +310,14 @@ func (e *Engine) Use(mw ...Middleware) *Engine {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
-	middlewares := make([]namedMiddleware, len(cur.middlewares), len(cur.middlewares)+len(mw))
-	copy(middlewares, cur.middlewares)
+	// #281：全局中间件保留名字维度；这里追加的是无名中间件，始终执行。
+	next := cur.fork()
+	next.middlewares = make([]namedMiddleware, len(cur.middlewares), len(cur.middlewares)+len(mw))
+	copy(next.middlewares, cur.middlewares)
 	for _, fn := range mw {
-		middlewares = append(middlewares, namedMiddleware{fn: fn})
+		next.middlewares = append(next.middlewares, namedMiddleware{fn: fn})
 	}
-	e.state.Store(newEngineState(cur.matchers, middlewares, cur.authorizer, cur.errs))
+	e.state.Store(next)
 	return e
 }
 
@@ -290,17 +332,19 @@ func (e *Engine) UseNamed(name string, fn Middleware) *Engine {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
-	middlewares := make([]namedMiddleware, len(cur.middlewares))
-	copy(middlewares, cur.middlewares)
-	for i := range middlewares {
-		if middlewares[i].name == name {
-			middlewares[i].fn = fn
-			e.state.Store(newEngineState(cur.matchers, middlewares, cur.authorizer, cur.errs))
+	// fork 保留 disabled/temps/clock 等 master 新增状态（#166/#296）。
+	next := cur.fork()
+	next.middlewares = make([]namedMiddleware, len(cur.middlewares), len(cur.middlewares)+1)
+	copy(next.middlewares, cur.middlewares)
+	for i := range next.middlewares {
+		if next.middlewares[i].name == name {
+			next.middlewares[i].fn = fn
+			e.state.Store(next)
 			return e
 		}
 	}
-	middlewares = append(middlewares, namedMiddleware{name: name, fn: fn})
-	e.state.Store(newEngineState(cur.matchers, middlewares, cur.authorizer, cur.errs))
+	next.middlewares = append(next.middlewares, namedMiddleware{name: name, fn: fn})
+	e.state.Store(next)
 	return e
 }
 
@@ -316,7 +360,9 @@ func (e *Engine) SetAuthorizer(a Authorizer) *Engine {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
-	e.state.Store(newEngineState(cur.matchers, cur.middlewares, a, cur.errs))
+	next := cur.fork()
+	next.authorizer = a
+	e.state.Store(next)
 	return e
 }
 
@@ -408,7 +454,7 @@ func (e *Engine) ClearLateFence(group string) {
 	}
 }
 
-// RemoveGroup 移除某个分组注册的所有 matcher。
+// RemoveGroup 移除某个分组注册的所有 matcher（含 one-shot/TTL matcher）。
 func (e *Engine) RemoveGroup(group string) int {
 	if group == "" {
 		return 0
@@ -420,24 +466,95 @@ func (e *Engine) RemoveGroup(group string) int {
 	removed := 0
 	for _, m := range cur.matchers {
 		if m.group == group {
+			m.removed.Store(true)
 			removed++
 			continue
 		}
 		kept = append(kept, m)
 	}
+	keptTemps := make([]*Matcher, 0, len(cur.temps))
+	for _, m := range cur.temps {
+		if m.group == group {
+			m.removed.Store(true)
+			continue
+		}
+		keptTemps = append(keptTemps, m)
+	}
 	if removed > 0 {
-		e.state.Store(newEngineState(kept, cur.middlewares, cur.authorizer, cur.errs))
+		next := cur.fork()
+		next.matchers = kept
+		next.temps = keptTemps
+		e.state.Store(next)
 	}
 	return removed
+}
+
+// DisableGroup 停用某个分组的所有 matcher（命令、关键字、事件 matcher 一并停用）。
+//
+// 与 RemoveGroup 不同，停用只影响路由：matcher 仍保留在引擎里，调用
+// EnableGroup 即可恢复，无需重新注册。停用期间新注册到该分组的 matcher
+// 同样不会匹配。Block 语义不受影响：被停用的 matcher 不参与匹配，也不会
+// 阻断后续 matcher。
+//
+// 空分组名返回 ErrGroupNameEmpty；未知分组视为成功（便于插件加载前先停用）。
+func (e *Engine) DisableGroup(group string) error {
+	return e.setGroupDisabled(group, true)
+}
+
+// EnableGroup 恢复某个分组的 matcher。
+func (e *Engine) EnableGroup(group string) error {
+	return e.setGroupDisabled(group, false)
+}
+
+// GroupDisabled 报告分组当前是否已停用。
+func (e *Engine) GroupDisabled(group string) bool {
+	if group == "" {
+		return false
+	}
+	_, off := e.state.Load().(*engineState).disabled[group]
+	return off
+}
+
+func (e *Engine) setGroupDisabled(group string, disabled bool) error {
+	if group == "" {
+		return ErrGroupNameEmpty
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	_, already := cur.disabled[group]
+	if already == disabled {
+		return nil
+	}
+	next := cur.fork()
+	if disabled {
+		groups := make(map[string]struct{}, len(cur.disabled)+1)
+		for name := range cur.disabled {
+			groups[name] = struct{}{}
+		}
+		groups[group] = struct{}{}
+		next.disabled = groups
+	} else {
+		groups := make(map[string]struct{}, len(cur.disabled))
+		for name := range cur.disabled {
+			if name != group {
+				groups[name] = struct{}{}
+			}
+		}
+		next.disabled = groups
+	}
+	e.state.Store(next)
+	return nil
 }
 
 func (e *Engine) register(m *Matcher) {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
+	next := cur.fork()
 	if m.err != nil {
-		errs := append(append([]error(nil), cur.errs...), m.err)
-		e.state.Store(newEngineState(cur.matchers, cur.middlewares, cur.authorizer, errs))
+		next.errs = append(append([]error(nil), cur.errs...), m.err)
+		e.state.Store(next)
 		return
 	}
 	if m.group == "" {
@@ -468,8 +585,89 @@ func (e *Engine) register(m *Matcher) {
 	m.indexed = (m.def != nil && m.prefix == "/") || (m.def == nil && m.command != "")
 	m.order = e.nextOrder
 	e.nextOrder++
-	matchers := append(cur.matchers, m)
-	e.state.Store(newEngineState(matchers, cur.middlewares, cur.authorizer, cur.errs))
+	if m.ttl > 0 {
+		start := cur.now()
+		m.startedAt.Store(start.UnixNano())
+		m.expiresAt.Store(start.Add(m.ttl).UnixNano())
+	}
+	next.matchers = append(cur.matchers, m)
+	if m.isTemp() {
+		next.temps = append(cur.temps, m)
+	}
+	e.state.Store(next)
+}
+
+// setClock 注入 TTL 判定时钟；需在注册 one-shot/TTL matcher 之前调用。
+func (e *Engine) setClock(now func() time.Time) *Engine {
+	if now == nil {
+		return e
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	next := cur.fork()
+	next.clock = now
+	e.state.Store(next)
+	return e
+}
+
+// detach 从引擎状态中移除 matcher，使后续事件不再命中。
+//
+// 通过 removed 做幂等保护：one-shot 命中、TTL 过期、RemoveGroup 可能并发
+// 触发同一次移除，只有第一个调用者会做 COW 重建。新 state 的索引和候选
+// 缓存都是空的，不会残留指向该 matcher 的索引/缓存，因此可以从 GC 回收。
+func (e *Engine) detach(m *Matcher) {
+	if m == nil || !m.removed.CompareAndSwap(false, true) {
+		return
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	idx := -1
+	for i, candidate := range cur.matchers {
+		if candidate == m {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	kept := make([]*Matcher, 0, len(cur.matchers)-1)
+	kept = append(kept, cur.matchers[:idx]...)
+	kept = append(kept, cur.matchers[idx+1:]...)
+	keptTemps := make([]*Matcher, 0, len(cur.temps))
+	for _, candidate := range cur.temps {
+		if candidate != m {
+			keptTemps = append(keptTemps, candidate)
+		}
+	}
+	next := cur.fork()
+	next.matchers = kept
+	next.temps = keptTemps
+	e.state.Store(next)
+}
+
+// pruneExpired 移除所有已过期的 TTL matcher，并返回当前最新的 state。
+// 仅当存在临时 matcher 时才会执行扫描，普通注册不受影响。
+func (e *Engine) pruneExpired(state *engineState) *engineState {
+	if len(state.temps) == 0 {
+		return state
+	}
+	now := state.now()
+	var expired []*Matcher
+	for _, m := range state.temps {
+		if m.expired(now) {
+			expired = append(expired, m)
+		}
+	}
+	for _, m := range expired {
+		e.detach(m)
+	}
+	if len(expired) > 0 {
+		return e.state.Load().(*engineState)
+	}
+	return state
 }
 
 // Process 同步执行所有命中的 matcher；Block 的 matcher 执行后停止后续匹配。
@@ -492,12 +690,21 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		}
 		span.End()
 	}()
+	// 有临时 matcher 时才做一次过期扫描；没有时 pruneExpired 直接返回原 state。
+	state = e.pruneExpired(state)
+	if len(state.matchers) == 0 {
+		return nil
+	}
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
 	cache := acquireMatchCache(ev)
 	defer releaseMatchCache(cache)
 	candidates := state.candidateList(ev.Kind, cache.indexCommand)
 	var errs []error
 	for _, m := range candidates {
+		if m.isTemp() && m.expired(state.now()) {
+			e.detach(m)
+			continue
+		}
 		inv, ok := m.match(base, cache)
 		if !ok {
 			continue
@@ -509,13 +716,20 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		if len(m.perms) > 0 {
 			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
 			if !authorized {
-				if m.denied != nil {
+				if m.denied != nil && m.claim() {
 					if err := invoke(c, m.denied); err != nil {
 						errs = append(errs, handlerError(m, ev, err))
+					}
+					if m.once {
+						e.detach(m)
 					}
 				}
 				continue
 			}
+		}
+		// one-shot matcher 在并发 Process 下由 claim 保证只有一个执行者。
+		if !m.claim() {
+			continue
 		}
 		handler := m.handler
 		if m.hasMiddleware() || len(state.middlewares) > 0 {
@@ -523,6 +737,9 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		}
 		if err := invoke(c, handler); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
+		}
+		if m.once {
+			e.detach(m)
 		}
 		if m.block {
 			break
@@ -578,15 +795,26 @@ type CommandInfo struct {
 	Permissions []string             `json:"permissions,omitempty"`
 	Hidden      bool                 `json:"hidden,omitempty"`
 	Subcommands []command.Subcommand `json:"subcommands,omitempty"`
+	Arguments   []command.Argument   `json:"arguments,omitempty"`
+	Examples    []string             `json:"examples,omitempty"`
 	MatcherID   string               `json:"matcher_id"`
 }
 
 // Commands 返回已注册命令的元数据快照（按 category/name 排序）。
+//
+// 已停用分组的命令与已过期但尚未被路由回收到 TTL matcher 不会出现在
+// 结果里，/help 因此不会展示当前不可用的命令。
 func (e *Engine) Commands() []CommandInfo {
 	state := e.state.Load().(*engineState)
 	out := make([]CommandInfo, 0, len(state.matchers))
 	for _, m := range state.matchers {
 		if m.handler == nil {
+			continue
+		}
+		if _, off := state.disabled[m.group]; off {
+			continue
+		}
+		if m.isTemp() && m.expired(state.now()) {
 			continue
 		}
 		switch {
@@ -602,6 +830,8 @@ func (e *Engine) Commands() []CommandInfo {
 				Permissions: append([]string(nil), m.def.Permissions...),
 				Hidden:      m.def.Hidden,
 				Subcommands: append([]command.Subcommand(nil), m.def.Subcommands...),
+				Arguments:   cloneArguments(m.def.Arguments),
+				Examples:    append([]string(nil), m.def.Examples...),
 				MatcherID:   m.id,
 			})
 		case m.command != "":
@@ -620,6 +850,30 @@ func (e *Engine) Commands() []CommandInfo {
 		}
 		return out[i].Category < out[j].Category
 	})
+	return out
+}
+
+// cloneArguments 深拷贝参数元数据，避免 CommandInfo 调用方修改 Choices
+// 或 Min/Max 时反向影响命令定义。
+func cloneArguments(in []command.Argument) []command.Argument {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]command.Argument, len(in))
+	copy(out, in)
+	for i := range out {
+		if len(out[i].Choices) > 0 {
+			out[i].Choices = append([]string(nil), out[i].Choices...)
+		}
+		if out[i].Min != nil {
+			v := *out[i].Min
+			out[i].Min = &v
+		}
+		if out[i].Max != nil {
+			v := *out[i].Max
+			out[i].Max = &v
+		}
+	}
 	return out
 }
 
