@@ -429,3 +429,42 @@ func TestWebSocketGateway(t *testing.T) {
 		t.Fatalf("event = %+v %v", ev, err)
 	}
 }
+
+func TestEncodeKeyboardAndEmbeds(t *testing.T) {
+	a, _ := newAdapter(t, &fakeQQ{})
+	a.putTicket("r", "m1", "", time.Minute)
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{
+			Segments: []event.Segment{{Type: event.SegmentText, Text: "hi"}},
+			Embeds:   []effect.Embed{{Title: "T", Description: "D"}},
+			Buttons: []effect.Button{
+				{ID: "b1", Label: "one", Style: effect.ButtonPrimary},
+				{ID: "b2", Label: "two", Style: effect.ButtonLink, URL: "https://example.com"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(call.Params["content"].(string), "T") {
+		t.Fatalf("content = %v", call.Params["content"])
+	}
+	kb, ok := call.Params["keyboard"].(map[string]any)
+	if !ok {
+		t.Fatalf("keyboard = %+v", call.Params["keyboard"])
+	}
+	content := kb["content"].(map[string]any)
+	rows := content["rows"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+}

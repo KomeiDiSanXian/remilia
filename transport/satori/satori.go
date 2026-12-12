@@ -649,14 +649,14 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		method = "message.create"
-		params["content"] = encodeContent(e.Message.Segments)
+		params["content"] = encodeContent(e.Message.Segments) + encodeButtons(e.Message.Buttons) + encodeEmbeds(e.Message.Embeds)
 	case effect.ActionEdit:
 		if e.Message.MessageID == "" {
 			return transport.RawCommand{}, errors.New("satori: edit requires message id")
 		}
 		method = "message.update"
 		params["message_id"] = e.Message.MessageID
-		params["content"] = encodeContent(e.Message.Segments)
+		params["content"] = encodeContent(e.Message.Segments) + encodeButtons(e.Message.Buttons) + encodeEmbeds(e.Message.Embeds)
 	case effect.ActionDelete:
 		if e.Message.MessageID == "" {
 			return transport.RawCommand{}, errors.New("satori: delete requires message id")
@@ -710,6 +710,42 @@ func encodeContent(segs []event.Segment) string {
 			fmt.Fprintf(&b, `<video src="%s"/>`, html.EscapeString(s.URL))
 		case event.SegmentFile:
 			fmt.Fprintf(&b, `<file src="%s" name="%s"/>`, html.EscapeString(s.URL), html.EscapeString(s.Name))
+		}
+	}
+	return b.String()
+}
+
+func encodeButtons(buttons []effect.Button) string {
+	var b strings.Builder
+	for _, btn := range buttons {
+		label := html.EscapeString(btn.Label)
+		if btn.Style == effect.ButtonLink && btn.URL != "" {
+			fmt.Fprintf(&b, `<button type="link" href="%s">%s</button>`, html.EscapeString(btn.URL), label)
+			continue
+		}
+		if btn.ID == "" {
+			fmt.Fprintf(&b, `<button type="action">%s</button>`, label)
+			continue
+		}
+		fmt.Fprintf(&b, `<button type="action" id="%s">%s</button>`, html.EscapeString(btn.ID), label)
+	}
+	return b.String()
+}
+
+func encodeEmbeds(embeds []effect.Embed) string {
+	if len(embeds) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, e := range embeds {
+		if e.Title != "" {
+			b.WriteString("<b>" + html.EscapeString(e.Title) + "</b>")
+		}
+		if e.Description != "" {
+			b.WriteString(html.EscapeString(e.Description))
+		}
+		for _, f := range e.Fields {
+			b.WriteString("<br/>" + html.EscapeString(f.Name) + ": " + html.EscapeString(f.Value))
 		}
 	}
 	return b.String()
@@ -850,6 +886,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4000,
 		MaxMediaBytes: 30 << 20,
 		MediaUpload:   true,
+		Buttons:       true,
 	}
 }
 

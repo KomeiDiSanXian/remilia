@@ -293,6 +293,7 @@
 - **MIG-1 媒体**：OneBot/Telegram/Discord 本地文件；QQ 官方 `/files` 直传（≤5MB）与 `upload_prepare → 分片 PUT → upload_part_finish → merge` 分片上传（≤100MB）；企业微信长连接 `aibot_upload_media_init/chunk/finish`（512KB 分片，图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式明确不支持上传。
 - **企业微信传输**：新增 ws 模式（默认推断：配置 `secret` 即 ws），支持订阅、30s 心跳、指数退避重连、被新连接踢下线后停止重连；`req_id` 作为回复授权，媒体先上传再发送；支持主动推送 `aibot_send_msg` 与入站视频/引用/aeskey。
 - **平台模式补齐**：Telegram 增加 webhook 与音频/视频/语音/动画/贴纸入站、audio/video 出站、reply；Satori 增加 webhook、`at all`/emoji；Discord 增加 interactions 模式（Ed25519 + deferred）、音视频附件、@everyone；Milky 增加音频/视频、`upload_*_file`、群消息回应；OneBot 增加 `at all`/face、record/video 出站。对照见 [`39-v1-platform-parity.md`](39-v1-platform-parity.md)。
+- **高级消息形态**：`effect.Message` 新增 Buttons/Embeds/Ephemeral；Discord、Telegram、QQ、Satori、企业微信已映射按钮/卡片；Telegram callback answer、Discord ephemeral followup 已接入。
 - **MIG-7 运维插件**：`pluginctrl`（`/plugin list|off|on|reload`，按会话持久化）与 `dice`；`admin reload/disable/enable` 已可用于运行期插件管理。
 - **性能**：`engine.Process` 增加 per-event 解析缓存，400 命令场景从 O(N×parse) 降到约 6.5µs；v2 单命令热路径约 1.6µs / 20 allocs，未相对 v1 退化。详见 [`38-v1-v2-performance.md`](38-v1-v2-performance.md)。
 - **MIG-10 本地演练**：`scripts/cutover-drill.ps1` + `docs/02-user-guides/V2_CUTOVER_DRILL.md`，覆盖 importer、v2 启动、`/ping`、异常退出重启、v1 数据只读隔离；2026-12-12 本地 PASS。
@@ -302,5 +303,5 @@
 - MIG-10 真实平台账号切换/回滚：需要操作人持有测试账号并按清单记录证据。
 - MIG-7 剩余运维/应用插件：`cooldown` 独立插件、`scheduler` 插件、`ratelimitui`，以及 weather/websearch/anime/pic/sauce/bilibili/games 等。
 - MIG-11/MIG-12：Dashboard/Desktop/Android、AI/MCP/KB，按决策后置。
-- 企业微信流式回复/模板卡片发送、入站媒体解密便捷接口尚未接入；QQ Markdown/按钮/ARK 与 Discord Ephemeral/Embeds/Buttons/Modal 回执也未实现。
+- 企业微信流式回复、入站媒体解密便捷接口；QQ Markdown/ARK/素材库；Discord Modal/语音/Threads；OneBot 合并转发/引用附件/扩展 API；Telegram 投票/文件换链；各平台管理 API（群文件、OCR、历史消息等）仍未实现。
 

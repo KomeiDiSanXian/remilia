@@ -579,7 +579,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		params["token"] = followupToken
 		delete(params, "channel_id")
 	}
-	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
+	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params, "message": e.Message})
 	if err != nil {
 		return transport.RawCommand{}, err
 	}
@@ -624,8 +624,9 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		return "", errors.New("discord: not connected")
 	}
 	var call struct {
-		Method string         `json:"method"`
-		Params map[string]any `json:"params"`
+		Method  string         `json:"method"`
+		Params  map[string]any `json:"params"`
+		Message effect.Message `json:"message"`
 	}
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		return "", err
@@ -639,7 +640,14 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		if err != nil {
 			return "", err
 		}
-		data := &discordgo.WebhookParams{Content: content}
+		data := &discordgo.WebhookParams{
+			Content:    content,
+			Embeds:     discordEmbeds(call.Message.Embeds),
+			Components: discordComponents(call.Message.Buttons),
+		}
+		if call.Message.Ephemeral {
+			data.Flags = discordgo.MessageFlagsEphemeral
+		}
 		if path, _ := call.Params["file_path"].(string); path != "" {
 			f, err := os.Open(path)
 			if err != nil {
@@ -658,7 +666,11 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		return transport.Receipt("discord:ok"), nil
 	case "send":
 		content, _ := call.Params["content"].(string)
-		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{Content: content})
+		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
+			Content:    content,
+			Embeds:     discordEmbeds(call.Message.Embeds),
+			Components: discordComponents(call.Message.Buttons),
+		})
 		if err != nil {
 			return "", err
 		}
@@ -672,7 +684,9 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		}
 		defer func() { _ = f.Close() }()
 		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
-			Content: content,
+			Content:    content,
+			Embeds:     discordEmbeds(call.Message.Embeds),
+			Components: discordComponents(call.Message.Buttons),
 			Files: []*discordgo.File{{
 				Name:   filepath.Base(path),
 				Reader: f,
@@ -714,6 +728,105 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	}
 }
 
+func discordEmbeds(embeds []effect.Embed) []*discordgo.MessageEmbed {
+	if len(embeds) == 0 {
+		return nil
+	}
+	out := make([]*discordgo.MessageEmbed, 0, len(embeds))
+	for _, e := range embeds {
+		embed := &discordgo.MessageEmbed{
+			Title:       e.Title,
+			Description: e.Description,
+			URL:         e.URL,
+			Color:       int(e.Color),
+			Image:       &discordgo.MessageEmbedImage{URL: e.ImageURL},
+			Thumbnail:   &discordgo.MessageEmbedThumbnail{URL: e.ThumbnailURL},
+			Footer:      &discordgo.MessageEmbedFooter{Text: e.FooterText},
+		}
+		if e.ImageURL == "" {
+			embed.Image = nil
+		}
+		if e.ThumbnailURL == "" {
+			embed.Thumbnail = nil
+		}
+		if e.FooterText == "" {
+			embed.Footer = nil
+		}
+		if !e.Timestamp.IsZero() {
+			embed.Timestamp = e.Timestamp.Format(time.RFC3339)
+		}
+		for _, f := range e.Fields {
+			embed.Fields = append(embed.Fields, &discordgo.MessageEmbedField{Name: f.Name, Value: f.Value, Inline: f.Inline})
+		}
+		out = append(out, embed)
+	}
+	return out
+}
+
+func discordComponents(buttons []effect.Button) []discordgo.MessageComponent {
+	if len(buttons) == 0 {
+		return nil
+	}
+	type row struct {
+		key  int
+		list []effect.Button
+	}
+	var rows []row
+	index := make(map[int]int)
+	auto := 0
+	for _, b := range buttons {
+		key := b.Row
+		if key == 0 {
+			auto--
+			key = auto
+		}
+		if _, ok := index[key]; !ok {
+			index[key] = len(rows)
+			rows = append(rows, row{key: key})
+		}
+		rows[index[key]].list = append(rows[index[key]].list, b)
+	}
+	const maxRows, maxPerRow = 5, 5
+	if len(rows) > maxRows {
+		rows = rows[:maxRows]
+	}
+	out := make([]discordgo.MessageComponent, 0, len(rows))
+	for _, r := range rows {
+		items := r.list
+		if len(items) > maxPerRow {
+			items = items[:maxPerRow]
+		}
+		actions := make([]discordgo.MessageComponent, 0, len(items))
+		for _, b := range items {
+			style := discordgo.PrimaryButton
+			switch b.Style {
+			case effect.ButtonSecondary:
+				style = discordgo.SecondaryButton
+			case effect.ButtonDanger:
+				style = discordgo.DangerButton
+			case effect.ButtonLink:
+				style = discordgo.LinkButton
+			}
+			button := discordgo.Button{
+				Label:    b.Label,
+				Style:    style,
+				Disabled: b.Disabled,
+				CustomID: b.ID,
+			}
+			if style == discordgo.LinkButton {
+				button.URL = b.URL
+				button.CustomID = ""
+			}
+			if b.Emoji != "" {
+				button.Emoji = &discordgo.ComponentEmoji{Name: b.Emoji}
+			}
+			actions = append(actions, button)
+		}
+		out = append(out, discordgo.ActionsRow{Components: actions})
+	}
+	return out
+}
+
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
@@ -722,6 +835,9 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxMediaBytes: 8 << 20,
 		MediaUpload:   true,
 		MultiMedia:    true,
+		Buttons:       true,
+		Embeds:        true,
+		Ephemeral:     true,
 		Shardable:     true,
 	}
 }

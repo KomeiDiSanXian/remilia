@@ -277,6 +277,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 	caps := transport.Capabilities{
 		Actions:      transport.CapSend,
 		MaxTextBytes: 20480,
+		Buttons:      true,
 		Passive:      transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
 	}
 	if a.mode == ModeWS {
@@ -606,7 +607,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	}
 	text := textOf(e.Message.Segments)
 	mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
-	if text == "" && mediaType == "" {
+	if text == "" && mediaType == "" && len(e.Message.Buttons) == 0 {
 		return transport.RawCommand{}, errors.New("wechat: empty content")
 	}
 	if a.mode != ModeWS && mediaType != "" {
@@ -641,12 +642,18 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 	}
 	var payload []byte
-	if text != "" {
+	if text != "" || len(e.Message.Buttons) > 0 {
+		var body any
+		if len(e.Message.Buttons) > 0 {
+			body = templateCardBody(text, e.Message.Buttons, e.ID)
+		} else {
+			body = map[string]any{
+				"msgtype":  "markdown",
+				"markdown": map[string]string{"content": withEmbeds(text, e.Message.Embeds)},
+			}
+		}
 		var err error
-		payload, err = jsonx.Marshal(map[string]any{
-			"msgtype":  "markdown",
-			"markdown": map[string]string{"content": text},
-		})
+		payload, err = jsonx.Marshal(body)
 		if err != nil {
 			return transport.RawCommand{}, err
 		}
@@ -671,6 +678,74 @@ func mediaOf(segs []event.Segment) (kind, url, path, name string) {
 		return kind, s.URL, event.SegmentFilePath(s), s.Name
 	}
 	return "", "", "", ""
+}
+
+func withEmbeds(text string, embeds []effect.Embed) string {
+	if len(embeds) == 0 {
+		return text
+	}
+	parts := []string{text}
+	for _, e := range embeds {
+		if e.Title != "" {
+			parts = append(parts, e.Title)
+		}
+		if e.Description != "" {
+			parts = append(parts, e.Description)
+		}
+		for _, f := range e.Fields {
+			parts = append(parts, f.Name+": "+f.Value)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+func templateCardBody(text string, buttons []effect.Button, taskID string) map[string]any {
+	const maxButtons = 6
+	if len(buttons) > maxButtons {
+		buttons = buttons[:maxButtons]
+	}
+	list := make([]map[string]any, 0, len(buttons))
+	for _, b := range buttons {
+		label := b.Label
+		if label == "" {
+			label = b.ID
+		}
+		item := map[string]any{"text": label, "type": 0, "key": b.ID}
+		if b.URL != "" || b.Style == effect.ButtonLink {
+			item["type"] = 1
+			item["url"] = b.URL
+			item["key"] = ""
+		}
+		list = append(list, item)
+	}
+	title := firstLine(text)
+	if title == "" {
+		title = "消息"
+	}
+	return map[string]any{
+		"msgtype": "template_card",
+		"template_card": map[string]any{
+			"card_type":      "button_interaction",
+			"main_title":     map[string]string{"title": title},
+			"sub_title_text": bodyAfterFirstLine(text),
+			"button_list":    list,
+			"task_id":        taskID,
+		},
+	}
+}
+
+func firstLine(text string) string {
+	if before, _, ok := strings.Cut(text, "\n"); ok {
+		return strings.TrimSpace(before)
+	}
+	return strings.TrimSpace(text)
+}
+
+func bodyAfterFirstLine(text string) string {
+	if _, after, ok := strings.Cut(text, "\n"); ok {
+		return strings.TrimSpace(after)
+	}
+	return ""
 }
 
 func textOf(segs []event.Segment) string {

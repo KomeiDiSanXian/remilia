@@ -458,7 +458,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		files := fileSegments(e.Message.Segments)
-		msg := encodeSegments(e.Message.Segments)
+		msg := encodeSegments(withEmbeds(e.Message))
 		if len(msg) == 0 && len(files) == 0 {
 			return transport.RawCommand{}, errors.New("milky: empty message")
 		}
@@ -512,6 +512,30 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		return transport.RawCommand{}, err
 	}
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
+}
+
+func withEmbeds(msg effect.Message) []event.Segment {
+	if len(msg.Embeds) == 0 {
+		return msg.Segments
+	}
+	parts := make([]string, 0, len(msg.Embeds))
+	for _, e := range msg.Embeds {
+		if e.Title != "" {
+			parts = append(parts, e.Title)
+		}
+		if e.Description != "" {
+			parts = append(parts, e.Description)
+		}
+		for _, f := range e.Fields {
+			parts = append(parts, f.Name+": "+f.Value)
+		}
+	}
+	if len(parts) == 0 {
+		return msg.Segments
+	}
+	segs := append([]event.Segment(nil), msg.Segments...)
+	segs = append(segs, event.Segment{Type: event.SegmentText, Text: strings.Join(parts, "\n")})
+	return segs
 }
 
 func fileSegments(segs []event.Segment) []map[string]string {
