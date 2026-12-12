@@ -24,6 +24,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/moderation"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
@@ -128,6 +129,7 @@ func run() error {
 		customcommands.New,
 		help.New,
 		keywordfilter.New,
+		messagelog.New,
 		moderation.New,
 		permission.New,
 		ping.New,

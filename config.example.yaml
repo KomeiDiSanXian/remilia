@@ -138,6 +138,9 @@ plugins:
   #   max_attempts: 3
   #   action: mute            # mute | kick | none
   #   mute_duration: 10m
+  # messagelog:
+  #   dir: ""                 # 默认 data/<tenant>/<platform>/<account>/messages
+  #   retention_days: 7
 
 ha:
   mode: process             # standalone | process | node
