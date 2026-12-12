@@ -61,9 +61,15 @@ type ChatRunnerSet struct {
 	wg       sync.WaitGroup
 }
 
+// pendingEvent 保留入队时的 context，使 trace/日志等 value 能跨 worker 传播。
+type pendingEvent struct {
+	ctx context.Context
+	ev  event.Event
+}
+
 type chatQueue struct {
 	chatID  string
-	events  []event.Event
+	pending []pendingEvent
 	running bool
 	queued  bool
 }
@@ -119,10 +125,10 @@ func (s *ChatRunnerSet) Submit(ctx context.Context, e event.Event) error {
 		q = &chatQueue{chatID: e.Chat.ID}
 		s.queues[e.Chat.ID] = q
 	}
-	if len(q.events) >= s.queueSize {
+	if len(q.pending) >= s.queueSize {
 		return ErrQueueFull
 	}
-	q.events = append(q.events, e)
+	q.pending = append(q.pending, pendingEvent{ctx: ctx, ev: e})
 	if !q.running {
 		q.running = true
 		q.queued = true
@@ -171,7 +177,7 @@ func (s *ChatRunnerSet) worker() {
 func (s *ChatRunnerSet) drain(q *chatQueue) {
 	for {
 		s.mu.Lock()
-		if len(q.events) == 0 {
+		if len(q.pending) == 0 {
 			q.running = false
 			if s.queues[q.chatID] == q {
 				delete(s.queues, q.chatID)
@@ -180,16 +186,16 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 			s.notifySpace()
 			return
 		}
-		e := q.events[0]
-		q.events[0] = event.Event{}
-		q.events = q.events[1:]
+		e := q.pending[0]
+		q.pending[0] = pendingEvent{}
+		q.pending = q.pending[1:]
 		s.mu.Unlock()
 		s.notifySpace()
-		s.invoke(e)
+		s.invoke(e.ctx, e.ev)
 	}
 }
 
-func (s *ChatRunnerSet) invoke(e event.Event) {
+func (s *ChatRunnerSet) invoke(ctx context.Context, e event.Event) {
 	defer func() {
 		if r := recover(); r != nil {
 			if s.onError != nil {
@@ -197,7 +203,10 @@ func (s *ChatRunnerSet) invoke(e event.Event) {
 			}
 		}
 	}()
-	if err := s.handler.Process(s.ctx, e); err != nil && s.onError != nil {
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	if err := s.handler.Process(ctx, e); err != nil && s.onError != nil {
 		s.onError(err)
 	}
 }

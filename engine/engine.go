@@ -10,9 +10,12 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/observability"
 )
 
 // HandlerError 是单个 matcher/handler 的错误。
@@ -306,11 +309,21 @@ func (e *Engine) register(m *Matcher) {
 // 修复 #226：每个命中的 matcher 都拿到一份按自己身份准备过的 Context 副本
 // （HandlerID/Command/Args/Definition 独立，ext 通过共享指针保持事件级可见），
 // 规则也在这份副本上执行，不再看到上一个 matcher 的视图。
-func (e *Engine) Process(ctx context.Context, ev event.Event) error {
+func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 	state := e.state.Load().(*engineState)
 	if len(state.matchers) == 0 {
 		return nil
 	}
+	// engine.process 是事件分发阶段的 span；emitter/插件沿用同一个 ctx，
+	// 因此 effect.emit 与 outbox.send 能继续挂在这条 trace 下。
+	ctx, span := observability.StartEventOp(ctx, "engine.process", ev)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "handler error")
+		}
+		span.End()
+	}()
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
 	cache := acquireMatchCache(ev)
 	defer releaseMatchCache(cache)

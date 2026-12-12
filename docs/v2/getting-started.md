@@ -57,6 +57,9 @@ state:
 | `spool_dir` / `outbox_dir` / `state_dir` | 必须与 v1 数据目录隔离 |
 | `state.backend` | `memory` / `file` / `sqlite` / `redis`；持久化推荐 `sqlite` |
 | `admin.listen` / `admin.token` | 只读管理 API 与指标；非回环监听必须配 token |
+| `observability.tracing` | 可选 OTLP/HTTP 追踪（默认关闭，重启生效） |
+| `observability.pprof` | 可选 pprof（默认关闭；非回环监听必须有 token） |
+| `observability.coredump` | 可选 SIGQUIT/SIGABRT dump hook（默认关闭） |
 
 ## 3. 校验并启动
 

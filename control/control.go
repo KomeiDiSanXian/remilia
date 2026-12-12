@@ -5,7 +5,6 @@ package control
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -42,6 +41,9 @@ type Config struct {
 	Ready func(context.Context) error
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
+	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
+	// 端点复用 admin 的 token/回环校验；默认关闭。
+	PProf bool
 }
 
 // Server 是 admin HTTP server。
@@ -104,6 +106,11 @@ func New(cfg Config) (*Server, error) {
 	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{
 		ErrorHandling: promhttp.ContinueOnError,
 	}))
+	if cfg.PProf {
+		// pprof 与 admin API 共用同一个受保护 mux：token 非空时要求 Bearer，
+		// 空 token 只能绑定回环地址（New 已校验）。
+		registerPProf(mux)
+	}
 	s.http = &http.Server{
 		Handler:           s.auth(mux),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -155,18 +162,13 @@ func (s *Server) auth(next http.Handler) http.Handler {
 	if s.cfg.Token == "" {
 		return next
 	}
-	token := []byte(s.cfg.Token)
+	protected := tokenAuth(next, s.cfg.Token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), token) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
-		next.ServeHTTP(w, r)
+		protected.ServeHTTP(w, r)
 	})
 }
 
