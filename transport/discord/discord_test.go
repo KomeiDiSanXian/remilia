@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -99,5 +100,30 @@ func TestEncodeActions(t *testing.T) {
 		if err := jsonx.Unmarshal(raw.Payload, &call); err != nil || call.Method != tc.method {
 			t.Fatalf("method = %q %v", call.Method, err)
 		}
+	}
+}
+
+func TestEncodeLocalFile(t *testing.T) {
+	a := newAdapter(t)
+	raw, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "c1"},
+		Message: effect.Message{Segments: []event.Segment{{
+			Type:  event.SegmentImage,
+			Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote("/tmp/a.png"))},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(raw.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if call.Method != "send_file" || call.Params["file_path"] != "/tmp/a.png" {
+		t.Fatalf("call = %+v", call)
 	}
 }

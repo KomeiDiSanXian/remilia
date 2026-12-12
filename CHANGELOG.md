@@ -28,6 +28,7 @@
 - **i18n / middleware**：新增 locale bundle、用户 locale 持久化与 `middleware.Cooldown`。
 - **OneBot `http_post`**：事件回调 + HMAC 签名、HTTP API 发送。
 - **antispam / remind**：高频发言撤回提示、持久化一次性提醒（scheduler + Emitter）。
+- **本地媒体**：`event.Segment.Extra["file_path"]` 约定；OneBot 直接使用文件路径，Telegram 以 multipart 发送图片/文件，Discord 以附件发送。避免把二进制写入 WAL/outbox。
 - **v1 数据导入**：新增 `remilia-import`，导入 v1 permission/ACL 的 SQLite 数据到 v2 file state（`user_roles`、`user_permissions`、ACL 黑名单）。
 
 ### 修复

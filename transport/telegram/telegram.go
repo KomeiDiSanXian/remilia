@@ -10,8 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -415,7 +418,18 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		text, image := flatten(e.Message.Segments)
-		if image != "" && text == "" {
+		if path, kind := mediaPath(e.Message.Segments); path != "" {
+			if kind == event.SegmentImage {
+				method = "sendPhotoFile"
+				params["photo_file"] = path
+			} else {
+				method = "sendDocumentFile"
+				params["document_file"] = path
+			}
+			if text != "" {
+				params["caption"] = text
+			}
+		} else if image != "" && text == "" {
 			method = "sendPhoto"
 			params["photo"] = image
 		} else {
@@ -498,6 +512,18 @@ func flatten(segs []event.Segment) (text, image string) {
 	return strings.TrimSpace(b.String()), image
 }
 
+func mediaPath(segs []event.Segment) (string, event.SegmentType) {
+	for _, s := range segs {
+		if s.Type != event.SegmentImage && s.Type != event.SegmentFile {
+			continue
+		}
+		if path := event.SegmentFilePath(s); path != "" {
+			return path, s.Type
+		}
+	}
+	return "", ""
+}
+
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
 	var call struct {
@@ -506,6 +532,9 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	}
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		return "", fmt.Errorf("telegram: decode command: %w", err)
+	}
+	if strings.HasSuffix(call.Method, "File") {
+		return a.sendFile(ctx, call.Method, call.Params)
 	}
 	var result jsonx.RawMessage
 	if err := a.call(ctx, call.Method, call.Params, &result); err != nil {
@@ -530,6 +559,73 @@ type apiResponse struct {
 	Parameters  struct {
 		RetryAfter int `json:"retry_after"`
 	} `json:"parameters"`
+}
+
+func (a *Adapter) sendFile(ctx context.Context, method string, params map[string]any) (transport.Receipt, error) {
+	path, _ := params["photo_file"].(string)
+	field := "photo"
+	if path == "" {
+		path, _ = params["document_file"].(string)
+		field = "document"
+	}
+	if path == "" {
+		return "", errors.New("telegram: missing file path")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("telegram: open media: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if chatID, ok := params["chat_id"].(string); ok {
+		_ = writer.WriteField("chat_id", chatID)
+	}
+	if caption, ok := params["caption"].(string); ok && caption != "" {
+		_ = writer.WriteField("caption", caption)
+	}
+	part, err := writer.CreateFormFile(field, filepath.Base(path))
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(part, file); err != nil {
+		return "", err
+	}
+	if err := writer.Close(); err != nil {
+		return "", err
+	}
+	endpoint := a.cfg.BaseURL + "/bot" + a.cfg.Token + "/" + method
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return "", err
+	}
+	var api apiResponse
+	if err := jsonx.Unmarshal(raw, &api); err != nil {
+		return "", fmt.Errorf("telegram: decode file response: %w", err)
+	}
+	if !api.OK {
+		return "", fmt.Errorf("telegram: api error %d: %s", api.ErrorCode, api.Description)
+	}
+	var msg struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if len(api.Result) > 0 {
+		_ = jsonx.Unmarshal(api.Result, &msg)
+	}
+	if msg.MessageID != 0 {
+		return transport.Receipt(strconv.FormatInt(msg.MessageID, 10)), nil
+	}
+	return transport.Receipt("tg:ok"), nil
 }
 
 func (a *Adapter) call(ctx context.Context, method string, params any, out any) error {

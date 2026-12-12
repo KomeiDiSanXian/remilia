@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -398,5 +399,23 @@ func TestHTTPPostMode(t *testing.T) {
 	}
 	if got, _ := gotAction.Load().(string); got != "send_group_msg" {
 		t.Fatalf("action = %q", got)
+	}
+}
+
+func TestEncodeLocalImagePath(t *testing.T) {
+	a := testAdapter(t)
+	raw, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{
+			Type:  event.SegmentImage,
+			Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote("C:/tmp/a.png"))},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if !strings.Contains(string(raw.Payload), "C:/tmp/a.png") {
+		t.Fatalf("payload = %s", raw.Payload)
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -370,7 +372,10 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	case effect.ActionSend:
 		method = "send"
 		params["content"] = textOf(e.Message.Segments)
-		if len(e.Message.Segments) > 0 {
+		if path := mediaPath(e.Message.Segments); path != "" {
+			method = "send_file"
+			params["file_path"] = path
+		} else {
 			for _, s := range e.Message.Segments {
 				if s.Type == event.SegmentFile || s.Type == event.SegmentImage {
 					if s.URL != "" {
@@ -424,6 +429,18 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
 }
 
+func mediaPath(segs []event.Segment) string {
+	for _, s := range segs {
+		if s.Type != event.SegmentImage && s.Type != event.SegmentFile {
+			continue
+		}
+		if path := event.SegmentFilePath(s); path != "" {
+			return path
+		}
+	}
+	return ""
+}
+
 func textOf(segs []event.Segment) string {
 	var b strings.Builder
 	for _, s := range segs {
@@ -457,6 +474,25 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	case "send":
 		content, _ := call.Params["content"].(string)
 		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{Content: content})
+		if err != nil {
+			return "", err
+		}
+		return transport.Receipt(msg.ID), nil
+	case "send_file":
+		content, _ := call.Params["content"].(string)
+		path, _ := call.Params["file_path"].(string)
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = f.Close() }()
+		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
+			Content: content,
+			Files: []*discordgo.File{{
+				Name:   filepath.Base(path),
+				Reader: f,
+			}},
+		})
 		if err != nil {
 			return "", err
 		}

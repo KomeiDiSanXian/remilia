@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -185,5 +188,49 @@ func TestRateLimitedResponse(t *testing.T) {
 	var limited *transport.RateLimitedError
 	if !errors.As(err, &limited) || limited.After != 2*time.Second {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSendLocalPhotoMultipart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.png")
+	if err := os.WriteFile(path, []byte("png-data"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	var gotField bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sendPhotoFile") {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("multipart: %v", err)
+		}
+		if _, _, err := r.FormFile("photo"); err == nil {
+			gotField = true
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+	}))
+	defer srv.Close()
+	a, err := New(Config{Account: identity.AccountRef{Tenant: "t", Platform: "telegram", Account: "1"}, Token: "TOKEN", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	raw, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "1"},
+		Message: effect.Message{Segments: []event.Segment{{
+			Type:  event.SegmentImage,
+			Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(path))},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	receipt, err := a.Send(context.Background(), raw)
+	if err != nil || receipt != "77" {
+		t.Fatalf("Send = %q %v", receipt, err)
+	}
+	if !gotField {
+		t.Fatal("photo field missing")
 	}
 }
