@@ -64,12 +64,12 @@ nav:
   - 版本与发布:
       - v2 版本模型: notes/41-v2-versioning.md
       - 功能对齐审计: notes/40-v1-v2-parity-audit.md
-      - 迁移差距: notes/37-v1-v2-migration-gap.md
-  - v2 设计笔记:
-      - 缺陷审计: notes/34-v2-defect-audit.md
       - 接口决策: notes/35-v2-interface-decisions.md
-      - MVP 计划: notes/36-v2-mvp-plan.md
-      - 性能: notes/38-v1-v2-performance.md
+  - v1/v2 迁移历史:
+      - 缺陷审计（v1 基线）: notes/34-v2-defect-audit.md
+      - MVP 计划（pre-promotion）: notes/36-v2-mvp-plan.md
+      - 迁移差距（早期快照）: notes/37-v1-v2-migration-gap.md
+      - 性能（历史稿）: notes/38-v1-v2-performance.md
       - 平台对照: notes/39-v1-platform-parity.md
   - 性能:
       - v1/v2 性能对照: 05-performance/V1_V2_PARITY_2026-12.md

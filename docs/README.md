@@ -17,16 +17,16 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 
 - [41 — v2 版本模型](./notes/41-v2-versioning.md) — framework / distribution / plugin 三条版本线
 - [40 — v1/v2 功能对齐审计](./notes/40-v1-v2-parity-audit.md) — 迁移包络与缺口
-- [37 — v1 → v2 迁移差距](./notes/37-v1-v2-migration-gap.md) — 工作分解与进度
+- [35 — v2 接口决策（ADR）](./notes/35-v2-interface-decisions.md) — 部分实现漂移，以源码为准
 - [文档写作与验收规范](./STYLE_GUIDE.md) — 状态标记、链接、验收清单
 
-### v2 设计笔记
+### v1/v2 迁移历史（部分过时）
 
-- [34 — v2 缺陷审计](./notes/34-v2-defect-audit.md)
-- [35 — v2 接口决策（ADR）](./notes/35-v2-interface-decisions.md)
-- [36 — v2 MVP 实施计划](./notes/36-v2-mvp-plan.md)
-- [38 — v1/v2 性能](./notes/38-v1-v2-performance.md)
-- [39 — v1 平台对照](./notes/39-v1-platform-parity.md)
+- [34 — v1 基线缺陷审计](./notes/34-v2-defect-audit.md) — v1.83.1 基线
+- [36 — pre-promotion MVP 计划](./notes/36-v2-mvp-plan.md) — 旧 `v2/`/go.work/cmd/bot 布局
+- [37 — 早期迁移差距](./notes/37-v1-v2-migration-gap.md) — §1–2 已被当前代码推翻
+- [38 — 性能历史稿](./notes/38-v1-v2-performance.md) — 口径问题，见 05-performance
+- [39 — 平台对照](./notes/39-v1-platform-parity.md) — 部分为两代都缺
 
 ### 插件
 

@@ -17,7 +17,7 @@ Remilia 仓库有两条发布线，外加每个插件自己的版本。三者的
 - 插件-only 变更打 `remilia-v2.x.PATCH`，不推 framework minor。
 - framework 变更先打 `v2.x.y`；distribution 发布必须 bundle 对应 minor。
 - distribution tag 前检查：`git diff <framework-tag>..HEAD -- ':!builtin' ':!cmd'` 必须为空；否则先打 framework tag。
-- `--version`、`/health`、`/metrics`、启动日志同时输出 `distribution_version` 和 `framework_version`。
+- `--version`、`/health`、`/metrics`、启动日志同时输出 `distribution_version` 和 `framework_version` — **计划中（#245）**；当前只有 `main.version` 和 `/healthz`，尚未暴露两条版本线。
 - 破坏性变更需要 framework `v3` + distribution `remilia-v3.0.0`。
 
 ## 2. 为什么不是一套版本

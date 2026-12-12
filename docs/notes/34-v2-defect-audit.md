@@ -1,6 +1,6 @@
 # 34 — v2 缺陷审计：从单进程 bot 到可水平扩展运行时
 
-> **状态**：设计评审草案（2026-12-11）
+> **状态**：历史（v1.83.1 基线审计，2026-12-11）；v2 实现状态见 [40](40-v1-v2-parity-audit.md)。
 > **基线**：v1.83.1（`77f8a1a3`）。文中的文件:行号以该提交为准，符号名优先于行号。
 > **目标场景**：同一账号多实例（HA / 分片）、多账号 × 多实例（放置 / 均衡）。
 > **关联笔记**：[00 架构演进](00-evolution.md)、[15 Per-Channel Engine（已归档）](15-per-channel-engine.md)、[17 依赖热重载](17-service-proxy.md)、[21 出站调度](21-outbound-dispatcher.md)、[24 Bot 装配](24-bot-assembly.md)、[32 出站 HTTP 策略](32-outbound-policy.md)、[35 v2 接口决策](35-v2-interface-decisions.md)。
