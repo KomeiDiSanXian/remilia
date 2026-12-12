@@ -3,6 +3,7 @@ package spool
 
 import (
 	"context"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -32,4 +33,18 @@ type Spool interface {
 	Commit(ctx context.Context, receipt transport.Receipt) error
 	Replay(ctx context.Context) (<-chan transport.Delivery, error)
 	Stats() Stats
+}
+
+// Historian 是可选的历史读取接口（#231）。
+//
+// 它供离线回放/迁移校验读取“已记录过”的入口事件；与 Replay 不同，
+// History 不会因为记录已提交而隐藏它们，也绝不能推进 commit 水位、
+// trim 日志或修改任何持久状态。
+//
+// 时间窗口按 transport.Delivery.ReceivedAt 过滤：from 为零表示不设下界，
+// to 为零表示不设上界。旧版本写入、ReceivedAt 为零的记录无法参与时间窗口，
+// 只在 from/to 都为零（读取全部）时返回。实现可以额外返回窗口外的记录，
+// 调用方应自行按时间过滤；契约要求至少返回窗口内的记录。
+type Historian interface {
+	History(ctx context.Context, from, to time.Time) ([]transport.Delivery, error)
 }

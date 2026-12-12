@@ -599,6 +599,13 @@ func (e *Engine) register(m *Matcher) {
 
 // setClock 注入 TTL 判定时钟；需在注册 one-shot/TTL matcher 之前调用。
 func (e *Engine) setClock(now func() time.Time) *Engine {
+	return e.SetClock(now)
+}
+
+// SetClock 注入 TTL/one-shot 判定时钟；需在注册 TTL matcher 之前调用。
+//
+// 离线回放用它把“当前时间”固定为每条记录的事件时间（#231）；生产路径不调用。
+func (e *Engine) SetClock(now func() time.Time) *Engine {
 	if now == nil {
 		return e
 	}
@@ -717,6 +724,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
 			if !authorized {
 				if m.denied != nil && m.claim() {
+					notifyMatcher(ctx, MatchInfo{MatcherID: m.id, Group: m.group, Denied: true})
 					if err := invoke(c, m.denied); err != nil {
 						errs = append(errs, handlerError(m, ev, err))
 					}
@@ -735,6 +743,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		if m.hasMiddleware() || len(state.middlewares) > 0 {
 			handler = m.chainFor(state)
 		}
+		notifyMatcher(ctx, MatchInfo{MatcherID: m.id, Group: m.group})
 		if err := invoke(c, handler); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
 		}
@@ -888,4 +897,34 @@ func emitterFromContext(ctx context.Context) effect.Emitter {
 	}
 	v, _ := ctx.Value(emitterKey{}).(effect.Emitter)
 	return v
+}
+
+// MatchInfo 描述一次通过规则检查、即将执行的 matcher。
+type MatchInfo struct {
+	MatcherID string
+	Group     string
+	// Denied 表示权限不足，执行的是 denied 回调而不是主 handler。
+	Denied bool
+}
+
+type matchObserverKey struct{}
+
+// WithMatchObserver 注入 matcher 命中观察器（回放报告/审计用）。
+//
+// 观察器在 handler 执行前同步调用，因此可以在一次同步 Process 期间安全地
+// 收集命中顺序；不在 Process 中执行时不会调用。生产路径默认没有观察器。
+func WithMatchObserver(ctx context.Context, fn func(MatchInfo)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, matchObserverKey{}, fn)
+}
+
+func notifyMatcher(ctx context.Context, info MatchInfo) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(matchObserverKey{}).(func(MatchInfo)); ok && fn != nil {
+		fn(info)
+	}
 }

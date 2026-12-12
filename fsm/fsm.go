@@ -137,6 +137,16 @@ func New(store state.Store) *Manager {
 	}
 }
 
+// SetClock 注入会话时间/TTL 判定时钟（#231 离线回放/测试用）。
+//
+// 需要在注册会话机或处理事件之前调用；nil 表示保持默认 time.Now。
+func (m *Manager) SetClock(now func() time.Time) *Manager {
+	if m != nil && now != nil {
+		m.now = now
+	}
+	return m
+}
+
 // Register 注册会话机定义。
 func (m *Manager) Register(def Definition) error {
 	if def.Name == "" {

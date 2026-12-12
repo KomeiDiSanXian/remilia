@@ -212,3 +212,35 @@ func TestAutoMatcherIDUniqueAfterGroupReload(t *testing.T) {
 		seen[info.MatcherID] = true
 	}
 }
+
+// #231：回放报告依赖 matcher 命中观察器；denied 回调也算一次执行。
+func TestProcessMatchObserver(t *testing.T) {
+	e := New()
+	em := &captureEmitter{}
+	e.OnCommand(event.KindGroupMessage, "ping").ID("ping/group").Handle(func(c *Context) error {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "pong"})
+	})
+	e.OnCommand(event.KindGroupMessage, "secret").ID("secret/group").Permissions("admin").
+		OnDenied(func(*Context) error { return nil }).
+		Handle(func(*Context) error { return nil })
+
+	var got []MatchInfo
+	ctx := WithMatchObserver(WithEmitter(context.Background(), em), func(info MatchInfo) {
+		got = append(got, info)
+	})
+	if err := e.Process(ctx, testEvent(event.KindGroupMessage, "/ping")); err != nil {
+		t.Fatalf("Process ping: %v", err)
+	}
+	if err := e.Process(ctx, testEvent(event.KindGroupMessage, "/secret")); err != nil {
+		t.Fatalf("Process secret: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("matched = %d, want 2 (%+v)", len(got), got)
+	}
+	if got[0].MatcherID != "ping/group" || got[0].Denied {
+		t.Fatalf("ping match = %+v", got[0])
+	}
+	if got[1].MatcherID != "secret/group" || !got[1].Denied {
+		t.Fatalf("secret match = %+v", got[1])
+	}
+}

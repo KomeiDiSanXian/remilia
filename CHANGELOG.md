@@ -42,6 +42,7 @@
 - **性能（pprof 第三轮）**：dedup/shard key 栈缓冲、索引 matcher 快路径；4000 命令 ~365ns，回复 effect ~700ns/5 alloc，OneBot 私聊 11 alloc。剩余成本主要是 Context 分配、fsync、JSON 与持久化，详见 [`V1_V2_PPROF_R3_2026-12.md`](docs/05-performance/V1_V2_PPROF_R3_2026-12.md)。
 - **持久化状态**：新增 `state/sqlitestore` 与 `state.backend: sqlite`；每次 Put 单行更新，避免 `filestore` 整 namespace 重写。`remilia-import` 增加 `--state-backend sqlite`。
 - **权限热路径**：`builtin/permission.Authorize` 改为锁内直接判定，取消每次鉴权的 map/slice/sort。
+- **历史回放与影子执行（#231）**：新增只读历史 `spool.Historian`（WAL 按天归档 + Redis `XRANGE`）、`cmd/remilia-replay` dry-run CLI、机器可读回放报告与基线 diff（`--fail-on-diff` 退出码 3）。效果只进入内存 recorder，不发送、不写生产 outbox；`ha.spool.history_retention` 控制 WAL 归档保留窗口（默认 14 天）。用于切换前按账号回放验证（#171）与插件升级 diff；详见 [`docs/04-operations/REPLAY.md`](docs/04-operations/REPLAY.md)。
 
 ### 修复
 

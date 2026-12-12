@@ -240,6 +240,9 @@ ha:
     # #270：node 模式必须显式配置共享 Redis 地址（不能是 localhost）；
     # state/dedup/outbox 复用这一个地址，避免每个节点各自写本地 Redis。
     # addr: redis.internal:6379
+    # WAL 已提交记录的 JSONL 归档保留窗口（#231）；空值默认 14 天，负值永久保留。
+    # 归档位于 <spool_dir>/history/，供 remilia-replay 读取历史。
+    # history_retention: 336h
   outbox:
     backend: file         # file | redis（HA 推荐 redis）
     # addr: 复用 spool.addr；node 模式同样要求共享地址

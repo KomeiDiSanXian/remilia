@@ -16,6 +16,7 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - `cmd/remilia` — distribution entrypoint; configuration lives in `config.example.yaml`.
 - `cmd/remilia-dlq` — Redis outbox dead-letter list/requeue CLI.
 - `cmd/remilia-import` — v1 data importer.
+- `cmd/remilia-replay` — offline spool history replay / baseline diff CLI (#231).
 - `identity/`, `event/`, `effect/`, `transport/`, `spool/`, `lease/`, `state/`, `runtime/` — runtime core.
 - `engine/`, `command/`, `fsm/`, `scheduler/`, `middleware/`, `permission` — bot feature layer.
 - `plugin/` — Manifest/Registry/Scope/Host; `builtin/` — distribution-shipped plugins.
@@ -48,7 +49,7 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
   update `latest` or the Docker `latest` tag.
 - `--version`, `/health`, `/metrics` and startup logs expose both `distribution_version` and
   `framework_version`.
-- `.goreleaser.yaml` builds `remilia`, `remilia-dlq` and `remilia-import` from the root; the Docker
+- `.goreleaser.yaml` builds `remilia`, `remilia-dlq`, `remilia-import` and `remilia-replay` from the root; the Docker
   image is `ghcr.io/komeidisanxian/remilia` (goreleaser `dockers_v2`). `release-framework.yml` only
   publishes framework release notes (no binaries/images); `release-distribution.yml` builds and
   publishes binaries/images.

@@ -15,6 +15,12 @@
 // #261：乱序提交的 Seq 也会持久化到 commit.json，因此回收不再受连续水位限制：
 // 一个永远不提交的早期记录不会钉住后续已提交记录的尾部。Stats.Committed 是
 // 持久化的累计计数，压缩和重开都不会回退。
+//
+// #231：压缩前会把即将回收的已提交记录追加到 history/<YYYY-MM-DD>.jsonl
+// （UTC 日期，transport.Delivery 每行一条）。History 只读合并归档与内存记录，
+// 不推进 commit 水位、不 trim；HistoryRetention 控制归档保留窗口。归档写入失败
+// 会中止压缩，宁可暂缓回收也不丢历史。没有启用归档时，历史只覆盖仍在
+// wal.log 中的记录。
 package wal
 
 import (
@@ -30,6 +36,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -101,6 +108,11 @@ type WAL struct {
 	file       *os.File
 	logPath    string
 	commitPath string
+	// historyDir/historyRetention 是已提交记录的归档（#231）。historyDir
+	// 为空时禁用归档；归档只增不改，History 不触碰 commit 水位。
+	historyDir       string
+	historyRetention time.Duration
+	now              func() time.Time
 	// logBytes 是 wal.log 当前字节数；maxBytes/compactBytes 是配额与回收阈值，
 	// 默认取 maxLogBytes/compactMinBytes，测试可覆盖（#213）。
 	logBytes     int64
@@ -179,13 +191,57 @@ func recoverFiles(dir string) error {
 	return nil
 }
 
-// Open 打开或创建目录下的 spool。
+// Config 是 WAL spool 的打开配置（#231）。
+type Config struct {
+	// Dir 是 spool 目录（wal.log / commit.json）。
+	Dir string
+	// HistoryDir 是已提交记录的 JSONL 归档目录。
+	//
+	// 零值表示使用 <Dir>/history（默认启用归档）；显式设为 "-" 表示禁用：
+	// 压缩后已提交记录会永久消失，History 只能看到仍在 wal.log 中的记录。
+	HistoryDir string
+	// HistoryRetention 是归档文件保留窗口：0 表示默认 14 天，
+	// 负值表示永久保留。只有按天归档的 *.jsonl 会过期删除。
+	HistoryRetention time.Duration
+	// Now 是可注入时钟（测试/确定性回放）；zero 时使用 time.Now。
+	Now func() time.Time
+}
+
+// Open 打开或创建目录下的 spool，并在 <dir>/history 启用归档。
+//
+// 需要自定义归档目录/保留窗口时使用 OpenConfig。
 func Open(dir string) (*WAL, error) {
+	return OpenConfig(Config{Dir: dir})
+}
+
+// OpenConfig 打开或创建 spool，并按配置启用历史归档。
+func OpenConfig(cfg Config) (*WAL, error) {
+	dir := cfg.Dir
 	if dir == "" {
 		return nil, errors.New("wal: empty dir")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("wal: mkdir: %w", err)
+	}
+	historyDir := cfg.HistoryDir
+	if historyDir == "" {
+		// Open/OpenConfig 默认把归档放在 spool 目录下；显式禁用需置为 "-"。
+		historyDir = filepath.Join(dir, "history")
+	}
+	if historyDir != "-" {
+		if err := os.MkdirAll(historyDir, 0o755); err != nil {
+			return nil, fmt.Errorf("wal: mkdir history: %w", err)
+		}
+	} else {
+		historyDir = ""
+	}
+	retention := cfg.HistoryRetention
+	if retention == 0 {
+		retention = defaultHistoryRetention
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
 	}
 	// #213：先恢复/清理上次压缩中断留下的 wal.log.bak / wal.log.tmp。
 	if err := recoverFiles(dir); err != nil {
@@ -197,18 +253,21 @@ func Open(dir string) (*WAL, error) {
 		return nil, fmt.Errorf("wal: open: %w", err)
 	}
 	w := &WAL{
-		dir:          dir,
-		file:         f,
-		logPath:      path,
-		commitPath:   filepath.Join(dir, "commit.json"),
-		maxBytes:     maxLogBytes,
-		compactBytes: compactMinBytes,
-		byReceipt:    make(map[transport.Receipt]*entry),
-		done:         make(map[uint64]bool),
-		stats:        spool.Stats{},
-		appendCh:     make(chan *appendRequest, appendQueueCap),
-		stopCh:       make(chan struct{}),
-		flusherDone:  make(chan struct{}),
+		dir:              dir,
+		file:             f,
+		logPath:          path,
+		commitPath:       filepath.Join(dir, "commit.json"),
+		historyDir:       historyDir,
+		historyRetention: retention,
+		now:              now,
+		maxBytes:         maxLogBytes,
+		compactBytes:     compactMinBytes,
+		byReceipt:        make(map[transport.Receipt]*entry),
+		done:             make(map[uint64]bool),
+		stats:            spool.Stats{},
+		appendCh:         make(chan *appendRequest, appendQueueCap),
+		stopCh:           make(chan struct{}),
+		flusherDone:      make(chan struct{}),
 	}
 	if err := w.load(); err != nil {
 		_ = f.Close()
@@ -224,9 +283,11 @@ func Open(dir string) (*WAL, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	// #231：启动时清理超出保留窗口的归档；这是尽力而为，失败不影响 spool。
 	// #213：启动时也回收一次，避免旧版本遗留的大日志在内存中长期驻留。
 	// 压缩是尽力而为：失败时保留原日志，后续 Commit 会重试。
 	w.mu.Lock()
+	_ = w.pruneHistoryLocked()
 	_ = w.compactIfNeededLocked()
 	fatal := w.failed
 	current := w.file
@@ -540,6 +601,11 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 			}}
 			continue
 		}
+		// #231：入口时间用于历史回放窗口；旧调用方不设置时由 spool 填充。
+		if d.ReceivedAt.IsZero() {
+			d.ReceivedAt = w.now().UTC()
+			req.delivery.ReceivedAt = d.ReceivedAt
+		}
 		seq := next + 1
 		d.Seq = seq
 		d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
@@ -679,6 +745,18 @@ func (w *WAL) compactLocked() error {
 		return ErrClosed
 	}
 	// 1. 只序列化未提交记录，Seq/Pos 保持不变。
+	// #231：先把即将被回收的已提交记录（含乱序 commit 的 done Seq）追加到
+	// 按天归档；归档失败则中止压缩，保留 wal.log 中的记录，宁可暂时不回收
+	// 也不能丢历史。
+	var reclaimed []*entry
+	for _, e := range w.entries {
+		if e.committed || w.done[e.delivery.Seq] {
+			reclaimed = append(reclaimed, e)
+		}
+	}
+	if err := w.archiveLocked(reclaimed); err != nil {
+		return err
+	}
 	var buf bytes.Buffer
 	tail := make([]*entry, 0, len(w.entries))
 	for _, e := range w.entries {
@@ -745,6 +823,8 @@ func (w *WAL) compactLocked() error {
 	// 持久化裁剪后的 Done；失败不影响日志正确性，后续 Commit 会重试。
 	_ = w.writeCommit(w.committedSeq, w.stats.Committed, 0)
 	_ = os.Remove(bakPath)
+	// #231：压缩成功后按保留窗口清理旧归档（尽力而为）。
+	_ = w.pruneHistoryLocked()
 	return nil
 }
 

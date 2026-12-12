@@ -78,6 +78,21 @@ builds:
     ldflags:
       - -s -w
 
+  - id: remilia-replay
+    main: ./cmd/remilia-replay
+    binary: remilia-replay
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+
 archives:
   - id: remilia
     ids:
@@ -112,6 +127,19 @@ archives:
     formats: tar.gz
     name_template: >-
       {{ .ProjectName }}-import_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else }}{{ .Arch }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: zip
+
+  - id: remilia-replay
+    ids:
+      - remilia-replay
+    formats: tar.gz
+    name_template: >-
+      {{ .ProjectName }}-replay_
       {{- title .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
       {{- else }}{{ .Arch }}{{ end }}
