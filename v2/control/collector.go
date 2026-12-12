@@ -11,6 +11,7 @@ import (
 type accountCollector struct {
 	node     string
 	version  string
+	commit   string
 	accounts func() []runtime.AccountStatus
 
 	buildInfo       *prometheus.Desc
@@ -27,16 +28,17 @@ type accountCollector struct {
 	dependencyStale *prometheus.Desc
 }
 
-func newAccountCollector(node, version string, accounts func() []runtime.AccountStatus) *accountCollector {
+func newAccountCollector(node, version, commit string, accounts func() []runtime.AccountStatus) *accountCollector {
 	labels := []string{"node", "tenant", "platform", "account"}
 	return &accountCollector{
 		node:     node,
 		version:  version,
+		commit:   commit,
 		accounts: accounts,
 		buildInfo: prometheus.NewDesc(
 			"remilia_v2_build_info",
 			"Build information for this v2 node",
-			[]string{"node", "version"},
+			[]string{"node", "version", "commit"},
 			nil,
 		),
 		owned: prometheus.NewDesc(
@@ -126,7 +128,7 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect 实现 prometheus.Collector。
 func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
-	ch <- prometheus.MustNewConstMetric(c.buildInfo, prometheus.GaugeValue, 1, c.node, c.version)
+	ch <- prometheus.MustNewConstMetric(c.buildInfo, prometheus.GaugeValue, 1, c.node, c.version, c.commit)
 	for _, st := range c.accounts() {
 		labels := []string{c.node, st.Account.Tenant, st.Account.Platform, st.Account.Account}
 		owned := 0.0

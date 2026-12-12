@@ -1,0 +1,23 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates tzdata
+
+RUN addgroup -S remilia && adduser -S remilia -G remilia
+
+WORKDIR /app
+# dockers_v2 的构建上下文按平台分目录（linux/amd64/remilia-v2 等）。
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/remilia-v2 /app/remilia-v2
+
+RUN mkdir -p /app/data && chown -R remilia:remilia /app
+
+USER remilia
+
+VOLUME ["/app/data"]
+
+# OneBot 反向 WS + admin API/metrics
+EXPOSE 8080
+EXPOSE 8090
+
+ENTRYPOINT ["/app/remilia-v2"]
+CMD ["--config=/app/config.v2.yaml"]

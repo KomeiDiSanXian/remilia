@@ -19,7 +19,9 @@ endif
 help:
 	@echo "Usage:"
 	@echo "  make build            - Build cmd/bot binary (with embedded dashboard)"
+	@echo "  make build-v2         - Build v2 node and dlq binaries"
 	@echo "  make test             - Run all tests with race detection"
+	@echo "  make test-v2          - Run v2 module tests with race detection"
 	@echo "  make lint             - Run golangci-lint"
 	@echo "  make clean            - Remove build artifacts"
 	@echo "  make tidy             - Run go mod tidy"
@@ -42,6 +44,11 @@ all: tidy fmt vet test build
 
 build: dashboard-build
 	$(GO_BUILD) -o bin/$(APP_NAME)$(BIN_SUFFIX) ./cmd/bot
+
+# v2 是独立 module，使用自己的 ldflags（main.version/commit/date）。
+build-v2:
+	cd v2 && $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION) -X main.commit=$(GIT_COMMIT) -X main.date=$(BUILD_TIME)" -o ../bin/remilia-v2$(BIN_SUFFIX) ./cmd/remilia
+	cd v2 && $(GO) build -trimpath -ldflags="-s -w" -o ../bin/remilia-dlq$(BIN_SUFFIX) ./cmd/remilia-dlq
 
 # 构建 Web Dashboard 并复制到嵌入目录
 dashboard-build:
@@ -74,6 +81,9 @@ build-wasm-showcase:
 # -p 4 限制并行编译的 test binary 数量，避免端口/CPU 争用导致偶发超时
 test:
 	$(GO) test -count=1 -race -shuffle=on -p 4 -timeout 180s ./...
+
+test-v2:
+	cd v2 && $(GO) test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...
 
 lint:
 	golangci-lint run ./...

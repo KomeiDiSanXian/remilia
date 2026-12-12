@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -29,6 +30,8 @@ type Config struct {
 	Node string
 	// Version 是构建版本，可为空。
 	Version string
+	// Commit 是构建提交，可为空。
+	Commit string
 	// Addr 是监听地址，如 127.0.0.1:8090。
 	Addr string
 	// Token 非空时要求 Authorization: Bearer <token>（/healthz、/readyz 除外）。
@@ -63,12 +66,28 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Accounts == nil {
 		cfg.Accounts = func() []runtime.AccountStatus { return nil }
 	}
+	// 未配置 token 时只允许绑定回环地址，避免 admin/metrics 意外暴露到公网。
+	// 需要对外提供服务时必须显式配置 token。
+	if cfg.Token == "" && !isLoopbackListen(cfg.Addr) {
+		return nil, fmt.Errorf("control: admin token is required when listening on non-loopback address %q", cfg.Addr)
+	}
 	registry := cfg.Registry
 	if registry == nil {
 		registry = prometheus.NewRegistry()
 	}
+	for _, c := range []prometheus.Collector{
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	} {
+		if err := registry.Register(c); err != nil {
+			var already prometheus.AlreadyRegisteredError
+			if !errors.As(err, &already) {
+				return nil, fmt.Errorf("control: register runtime metrics: %w", err)
+			}
+		}
+	}
 	s := &Server{cfg: cfg, registry: registry, started: time.Now()}
-	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.Accounts)
+	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.Commit, cfg.Accounts)
 	if err := registry.Register(collector); err != nil {
 		var already prometheus.AlreadyRegisteredError
 		if !errors.As(err, &already) {
@@ -156,6 +175,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		Status:        "ok",
 		Node:          s.cfg.Node,
 		Version:       s.cfg.Version,
+		Commit:        s.cfg.Commit,
 		UptimeSeconds: time.Since(s.started).Seconds(),
 	})
 }
@@ -234,6 +254,7 @@ type healthResponse struct {
 	Status        string  `json:"status"`
 	Node          string  `json:"node"`
 	Version       string  `json:"version,omitempty"`
+	Commit        string  `json:"commit,omitempty"`
 	UptimeSeconds float64 `json:"uptime_seconds"`
 }
 
@@ -272,6 +293,22 @@ type shardsResponse struct {
 	Node        string       `json:"node"`
 	GeneratedAt time.Time    `json:"generated_at"`
 	Shards      []ShardEntry `json:"shards"`
+}
+
+// isLoopbackListen 报告监听地址是否只绑定回环接口（支持 :0 端口）。
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

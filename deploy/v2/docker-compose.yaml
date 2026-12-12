@@ -1,0 +1,32 @@
+# v2 单账号最小部署示例。
+#
+# 用法：
+#   docker compose -f deploy/v2/docker-compose.yaml up -d
+#
+# 注意：
+# - 镜像名与 v1（ghcr.io/komeidisanxian/remilia）分开，避免误升级。
+# - config.v2.yaml 中 spool_dir/outbox_dir/lease.dir 使用绝对路径 /app/data/...
+# - 同一个 OneBot 账号绝不允许同时被 v1 和 v2 消费。
+services:
+  remilia-v2:
+    image: ghcr.io/komeidisanxian/remilia-v2:latest
+    container_name: remilia-v2
+    restart: unless-stopped
+    command: ["--config=/app/config.v2.yaml"]
+    volumes:
+      - ./config.v2.yaml:/app/config.v2.yaml:ro
+      - remilia-v2-data:/app/data
+    ports:
+      # OneBot 反向 WS：把它填到 NapCat/Lagrange 的 ws_reverse_url。
+      - "8080:8080"
+      # admin API/metrics：默认只绑回环；需要远程访问时改成 0.0.0.0 并配置 admin.token。
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  remilia-v2-data:
