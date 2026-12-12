@@ -254,6 +254,17 @@ plugins:
   # admin: {}                 # /admin status | /admin plugins
   # dice: {}                  # /r 2d6+3
   # pluginctrl: {}            # /plugin list | off | on | reload
+  # updater:                  # /update check | status | apply | rollback（需 admin 或 updater.manage）
+  #   repo: "KomeiDiSanXian/remilia"
+  #   channel: stable         # stable | rc | beta
+  #   api_base: "https://api.github.com"
+  #   allow_prerelease: false
+  #   allow_downgrade: false
+  #   checksum: true          # 必须通过 checksums.txt 的 sha256
+  #   attestation_command: "" # 如 "gh"；执行 gh attestation verify <file> --repo <repo>
+  #   data_dir: ""            # 默认 data/<tenant>/<platform>/<account>/updater
+  #   restart_args: []        # 默认沿用当前 os.Args[1:]
+  #   boot_grace: 60s
 
 ha:
   mode: process             # standalone | process | node

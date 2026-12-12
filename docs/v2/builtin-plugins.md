@@ -17,7 +17,7 @@
 | `admin` | `/admin status\|plugins\|reload\|disable\|enable` | 运行期插件管理（需账号级 admin/owner） |
 | `pluginctrl` | `/plugin list\|off\|on\|reload [name]` | 按会话启停插件 |
 
-权限注意：群主/群管理员只获得 **chat-admin**（会话级），可以执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs）需要配置的 owner/admin 或显式授权。welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的管理命令仍使用账号级 state，在 #172/#174 提供 per-chat state 前保持账号级 admin（#259）。自定义角色/等级用 `plugins.permission.roles` 或 `/perm role define|assign` 管理，模型见 [迁移手册](../02-user-guides/V2_MIGRATION.md#21-权限与角色模型)。
+权限注意：群主/群管理员只获得 **chat-admin**（会话级），可以执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs、updater）需要配置的 owner/admin 或显式授权。welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的管理命令仍使用账号级 state，在 #172/#174 提供 per-chat state 前保持账号级 admin（#259）。自定义角色/等级用 `plugins.permission.roles` 或 `/perm role define|assign` 管理，模型见 [迁移手册](../02-user-guides/V2_MIGRATION.md#21-权限与角色模型)。
 
 ## 安全与管理
 
@@ -49,6 +49,7 @@
 | `auditlog` | `/audit tail [n]` | 审计事件追加到 JSONL |
 | `logviewer` | `/logs [n]` | 查看进程日志尾部（内存缓冲） |
 | `messagelog` | `/msglog tail [n]` | 消息记录追加到 JSONL |
+| `updater` | `/update check\|status\|apply\|rollback` | 从 GitHub Releases 检查、校验并分阶段替换二进制；失败自动回滚 |
 | `lang`（manifest 名 `i18n`） | `/lang list\|set <locale>\|reset`；配置键 `plugins.i18n` | 用户语言偏好 |
 
 ## 其他
