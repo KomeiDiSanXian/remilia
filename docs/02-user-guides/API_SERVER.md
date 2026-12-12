@@ -1,5 +1,9 @@
 # API 服务器
 
+> **状态：历史（v1）**。v2 的 admin API 是只读的（`/healthz`、`/readyz`、`/api/v1/accounts|leases|shards`、`/metrics`）；
+> 写 API/Dashboard 见 #187。本文描述的 `api/` 写端点和仪表盘不适用于 v2。
+> v2 文档见 [文档首页](../README.md)。
+
 框架内置管理 API 服务器（`api/` 包），提供 Bot / 插件 / 平台 / 引擎 / 权限 / 日志等运维管理端点，统一 JSON 响应格式。
 
 ## 启用与配置

@@ -96,8 +96,8 @@ type Context struct {
 
 关于 ZeroBot 与 Remilia 的详细逐项对比（代码级），请参阅：
 - [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md) — 本文的姊妹篇，完整技术对比
-- [`../06-archived/comparison-zerobot-floattech.md`](../06-archived/comparison-zerobot-floattech.md) — 框架层与 FloatTech 系列库对比
-- [`../06-archived/comparison-zerobotplugin.md`](../06-archived/comparison-zerobotplugin.md) — 业务插件层对比
+- `docs/06-archived/comparison-zerobot-floattech.md`（v1 归档稿，不在当前仓库） — 框架层与 FloatTech 系列库对比
+- `docs/06-archived/comparison-zerobotplugin.md`（v1 归档稿，不在当前仓库） — 业务插件层对比
 
 ## 第一阶段：Monolithic QQ Bot（初始态）
 

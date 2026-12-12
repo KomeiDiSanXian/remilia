@@ -1,50 +1,25 @@
 # Remilia
 
-Remilia v2 是面向“多账号 × 多实例”的运行时，现已提升为仓库根模块。
-v1 冻结在 `v1-archived` 分支，只做安全修复；`master` 只包含 v2。
+Remilia v2 是面向「多账号 × 多实例」的 Go 1.27 多平台机器人运行时。`master` 只包含 v2；v1 冻结在 `v1-archived` 分支，只做安全修复。
 
-设计依据：
+## 版本线
 
-- [34 — v2 缺陷审计](docs/notes/34-v2-defect-audit.md)
-- [35 — v2 接口决策（ADR）](docs/notes/35-v2-interface-decisions.md)
-- [36 — v2 MVP 实施计划](docs/notes/36-v2-mvp-plan.md)
-- [37 — v1 → v2 迁移差距](docs/notes/37-v1-v2-migration-gap.md)
-- [40 — v1/v2 功能对齐审计](docs/notes/40-v1-v2-parity-audit.md)
-- [v1 → v2 迁移与灰度](docs/02-user-guides/V2_MIGRATION.md)
-- [v1/v2 独立性能对照](docs/05-performance/V1_V2_PARITY_2026-12.md)
-- [pprof 性能剖析与优化](docs/05-performance/V1_V2_PPROF_2026-12.md)
-- [pprof 第三轮复核](docs/05-performance/V1_V2_PPROF_R3_2026-12.md)
-- [v2 运维与故障排查](docs/02-user-guides/V2_TROUBLESHOOTING.md)
+- **Framework**：`v2.x.y`，tag `v2.x.y`；公共 Go API、配置 schema、event/effect wire、state 语义。
+- **Distribution**：`remilia-v2.x.y`，tag `remilia-v2.x.y`；binary + 内置插件 + 配置。minor 跟随 framework，patch 独立。
+- **Plugin**：`plugin.Manifest.Version`，每个插件独立 semver。
 
-## 已实现（M0–M3 主体 + M4/M5 首片 + 迁移第一批）
+详见 [41 — v2 版本模型](docs/notes/41-v2-versioning.md)。
 
-- `identity`：账号/租户/实例标识
-- `event`：wire 事件、`DedupKey`、`Seq`、JSON codec
-- `effect`：效果与幂等键、内存 outbox、`fileoutbox`（fsync + commit 帧 + replay）
-- `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向/正向 WS + `http_post`（含 notice/request/撤回）、Telegram polling/webhook、Milky、Satori WS/webhook、Discord gateway/interactions、QQ 官方 webhook/WS gateway（Ed25519 + passive msg_id/msg_seq + 分片媒体）、企业微信长连接/ webhook（AES 回调 + response_url + 分片媒体）、Terminal
-- `spool`：接口 + 内存、WAL、Redis Streams（commit 水位 + done）
-- `lease`：接口 + 内存、Redis（standard）、etcd（strict）、K8s（strict）、本地文件锁
-- `state`：接口 + 内存、文件快照、SQLite（单行更新，推荐持久化）、Redis 共享存储、`Scoped` 账号隔离、Redis `DedupStore`
-- `runtime`：`AccountRuntime`、有界 `ChatRunner`、`AccountManager`（续租/self-fence/接管）
-- `engine`：同步 `Engine`、命令定义/别名/参数/flag/子命令、per-matcher middleware、block、权限执行
-- `command` / `fsm` / `scheduler` / `permission`：命令解析、多步会话、定时任务、账号级权限
-- `plugin`：Manifest/Registry/Scope 校验、Account Host、插件配置/日志/启停/运行期 reload；内置 `ping`、`permission`、`help`、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`、`subscription`、`jobs`、`lang`、`logviewer`、`admin`、`dice`、`pluginctrl`
-
-## 测试
-
-```bash
-go test -count=1 -race -shuffle=on ./...
-go vet ./...
-```
-
-Redis/etcd 集成测试通过 `REDIS_URL` / `ETCD_ENDPOINTS` 启用，未设置时跳过。
-
-## 运行
+## 快速开始
 
 ```bash
 cp config.example.yaml config.v2.yaml
+# 编辑 accounts[].onebot 等配置；数据目录不要指向 v1 的 data/
+go run ./cmd/remilia --config=config.v2.yaml --check
 go run ./cmd/remilia --config=config.v2.yaml
 ```
+
+把 OneBot（NapCat/Lagrange 等）的反向 WS 指向 `ws://127.0.0.1:8080/`，在群里发送 `/ping`，应回复 `pong`。
 
 也可以使用发布产物：
 
@@ -55,36 +30,48 @@ go run ./cmd/remilia --config=config.v2.yaml
 
 容器/systemd 示例见 `deploy/v2/`；镜像为 `ghcr.io/komeidisanxian/remilia`。
 
-在 OneBot 实现（NapCat/Lagrange 等）里把每个账号的反向 WS 指向配置中的
-`onebot.listen`；`/ping` 会回复 `pong`。
+## 当前能力
 
-`ha.lease.backend` 支持 `memory`、`file`、`redis`、`etcd`、`k8s`；
-`ha.spool.backend` 支持 `wal`、`redis`；`ha.outbox.backend` 支持 `file`、`redis`。
-`file` 仅用于单机多进程互斥，`memory`/`wal` 是单进程模式；跨机 HA 用
-`etcd`/`k8s` + `redis` spool + `redis` outbox。
+| 层 | 能力 |
+|---|---|
+| 运行时 | durable spool（WAL/Redis Stream）、lease/fencing（memory/file/Redis/etcd/K8s）、file/Redis outbox + DLQ、AccountRuntime/AccountManager、多账号隔离 |
+| 传输 | OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、Satori（WS/webhook）、Discord（gateway/interactions）、QQ 官方（webhook/WS gateway）、企业微信（长连接/webhook）、Terminal |
+| 功能层 | 命令/别名/参数/flag/子命令、权限、FSM、scheduler、i18n、state（memory/file/sqlite/Redis）、24 个 builtin 插件 |
+| 运维 | 只读 admin API、Prometheus metrics、`--check`、`remilia-dlq`、`remilia-import` |
 
-注意：`outbox.backend: file` 在 kill -9 时仍有跨机效果丢失/重复窗口；
-`outbox.backend: redis` 让效果随账号迁到新 owner；发送侧会用共享 `sent:` 去重
-抑制“已发送但 commit 丢失”的重放。`Send→Mark` 之间崩溃仍可能重复，gateway
-按 `DedupKey` 去重仍是最终兜底。
+平台/插件细节见 [v2 文档](docs/README.md)。
 
 ## Admin API 与 metrics
 
-配置 `admin.listen` 后启动只读管理面（默认不启用）：
+配置 `admin.listen` 后启动只读管理面：
 
-- `GET /healthz`：进程存活；
-- `GET /readyz`：就绪（可挂 readiness hook）；
-- `GET /api/v1/accounts`：期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期时间、spool 与事件计数；
-- `GET /api/v1/leases`：租约视图；
-- `GET /api/v1/shards`：每个账号的 source 分片视图（OneBot `supported=false`；chat 级分片待 A2）；
-- `GET /metrics`：Prometheus 文本，含 `remilia_v2_account_owned`、`remilia_v2_account_ready`、
-  `remilia_v2_lease_epoch`、`remilia_v2_spool_pending`、事件生命周期计数
-  （`remilia_v2_events_*_total`、`remilia_v2_effects_total`）和 `remilia_v2_build_info`，
-  label 为 `node/tenant/platform/account`；被动回复过期计数
-  `remilia_v2_effect_expired_total{policy}`，跨 scope 依赖陈旧
-  `remilia_v2_dependency_stale{plugin,scope,name}`。
+- `GET /healthz`、`GET /readyz`
+- `GET /api/v1/accounts`、`GET /api/v1/leases`、`GET /api/v1/shards`
+- `GET /metrics`（Prometheus）
 
-设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`。
+设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须设置 token。
+
+## 开发与测试
+
+```bash
+go build ./...
+make test          # go test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...
+go vet ./...
+go run ./tools/pluginlint ./builtin/... ./plugin
+```
+
+Redis/etcd 集成测试通过 `REDIS_URL` / `ETCD_ENDPOINTS` 启用，未设置时跳过。
+
+## 文档
+
+- [v2 文档首页](docs/README.md)
+- [v2 快速开始](docs/v2/getting-started.md)
+- [v1 → v2 迁移与灰度](docs/02-user-guides/V2_MIGRATION.md)
+- [v2 运维与故障排查](docs/02-user-guides/V2_TROUBLESHOOTING.md)
+- [v2 内置插件](docs/v2/builtin-plugins.md)
+- [文档规范](docs/STYLE_GUIDE.md)
+
+v1 文档保留在 `docs/` 中并标注为历史；迁移前请先确认目标账号的平台/插件在 v2 的覆盖范围内。
 
 ## 约束
 
@@ -93,3 +80,4 @@ go run ./cmd/remilia --config=config.v2.yaml
 - `Effect.DedupKey` 由 `Event.DedupKey + handlerID + ordinal` 组成。
 - 插件作用域为 `Account` / `Node` / `Cluster`，依赖方向只能向更宽作用域。
 - 原生 Go 插件是编译期链接、同进程、可信代码；不承诺隔离。
+- 同一账号不得 v1/v2 双跑；v2 数据目录必须与 v1 `data/` 分离。

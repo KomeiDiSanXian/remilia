@@ -1,6 +1,6 @@
 # 泛型 Trie 与 Aho-Corasick 自动机
 
-> 源码：[`infra/trie/trie.go`](../../infra/trie/trie.go)
+> 源码：[`infra/trie/trie.go`](https://github.com/KomeiDiSanXian/remilia/blob/v1-archived/infra/trie/trie.go)（v1 归档）
 
 ## 目录
 

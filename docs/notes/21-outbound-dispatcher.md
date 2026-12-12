@@ -6,7 +6,7 @@
 > **调度单位不是消息，而是会话（Chat）**——同一 Chat 严格 FIFO，不同 Chat 之间受
 > 全局并发上限约束地并行。
 >
-> 设计方案见 [`../05-performance/OUTBOUND_DISPATCHER_PLAN.md`](../05-performance/OUTBOUND_DISPATCHER_PLAN.md)，本文记录最终实现与踩过的坑。
+> 设计方案见 [`OUTBOUND_DISPATCHER_PLAN.md`](OUTBOUND_DISPATCHER_PLAN.md)，本文记录最终实现与踩过的坑。
 
 ## 核心结构
 

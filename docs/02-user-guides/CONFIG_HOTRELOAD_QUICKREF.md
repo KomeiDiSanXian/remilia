@@ -1,5 +1,8 @@
 # Configuration Hot-Reload Quick Reference
 
+> **状态：计划中（v1 文档）**。v2 尚未实现配置热重载（#179）；当前修改配置需要重启。
+> 本文描述 v1 的 Bridge 热更新，不能直接用于 v2。
+
 > **最后更新**: 2026-08-04
 
 

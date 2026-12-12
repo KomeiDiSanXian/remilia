@@ -724,6 +724,6 @@ ZeroBot 最大的优点是**简单**——一个新用户可以在 5 分钟内�
 ### 9.5 相关文档
 
 - [`00-evolution.md`](00-evolution.md) — 架构演进之路（含 ZeroBot 启蒙阶段）
-- [`../06-archived/comparison-zerobot-floattech.md`](../06-archived/comparison-zerobot-floattech.md) — 框架层与 FloatTech 系列库对比
-- [`../06-archived/comparison-zerobotplugin.md`](../06-archived/comparison-zerobotplugin.md) — 业务插件层对比
+- `docs/06-archived/comparison-zerobot-floattech.md`（v1 归档稿，不在当前仓库） — 框架层与 FloatTech 系列库对比
+- `docs/06-archived/comparison-zerobotplugin.md`（v1 归档稿，不在当前仓库） — 业务插件层对比
 - [wdvxdr1123/ZeroBot GitHub](https://github.com/wdvxdr1123/ZeroBot) — 源头仓库

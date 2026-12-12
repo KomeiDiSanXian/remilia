@@ -1,5 +1,8 @@
 # Remilia 快速上手指南
 
+> **状态：历史（v1）**。本文描述 `v1-archived` 的 `BotBuilder`/`core/context` 写法，不适用于 `master`/v2。
+> v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
+
 > **最后更新**: 2026-08-04
 
 欢迎使用 Remilia！本指南将帮助你在 10 分钟内创建并运行你的第一个机器人。

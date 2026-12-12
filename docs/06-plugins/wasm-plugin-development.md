@@ -1,5 +1,8 @@
 # WASM 插件开发指南
 
+> **状态：计划中（v1 文档）**。v2 目前只有 `plugin.Manifest` 的 WASM/process 声明，`plugin/wasm` 运行时尚未实现（#186）。
+> 本文描述 v1 的 wazero ABI，不能直接用于 v2。v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)。
+
 > **最后更新**: 2026-05-20  
 > **适用版本**: ABI v2
 

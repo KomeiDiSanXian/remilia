@@ -1,0 +1,112 @@
+# v2 快速开始
+
+> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+
+v2 是配置驱动的多账号运行时。标准使用不需要写 Go 代码：准备 YAML、启动 `remilia`、把平台连接指过来即可。
+
+> v1 的 `BotBuilder`/`core/context` 写法已经归档，见 [v1 快速开始](../01-getting-started/GETTING_STARTED.md)。
+
+## 1. 前置条件
+
+- Go 1.27+（从源码运行/构建时），或下载 `remilia-v2.x.y` 发布产物。
+- 一个平台账号。本文以 OneBot（NapCat/Lagrange）反向 WebSocket 为例。
+- v2 数据目录必须与 v1 的 `data/` 分开。
+
+## 2. 准备配置
+
+```bash
+cp config.example.yaml config.v2.yaml
+```
+
+编辑 `config.v2.yaml` 的最小账号配置：
+
+```yaml
+version: 1
+
+node:
+  id: node-a
+
+admin:
+  listen: "127.0.0.1:8090"
+  token: ""                 # 绑定非回环地址时必须设置
+
+accounts:
+  - tenant: default
+    platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse          # v2 监听 OneBot 的反向 WS
+      listen: "127.0.0.1:8080"
+      path: "/"
+      token: ""
+    spool_dir: data/v2/default/onebot/10001/spool
+    outbox_dir: data/v2/default/onebot/10001/outbox
+    state_dir: data/v2/default/onebot/10001/state
+
+state:
+  backend: sqlite            # 持久化推荐 sqlite；HA 用 redis
+```
+
+关键字段：
+
+| 字段 | 说明 |
+|---|---|
+| `accounts[].tenant/platform/account` | 账号唯一标识，对应 v2 的 `AccountRef` |
+| `onebot.mode` | `reverse`（v2 监听）/ `forward`（v2 连接 OneBot）/ `http_post` |
+| `onebot.listen` + `path` | `reverse` 模式的监听地址 |
+| `spool_dir` / `outbox_dir` / `state_dir` | 必须与 v1 数据目录隔离 |
+| `state.backend` | `memory` / `file` / `sqlite` / `redis`；持久化推荐 `sqlite` |
+| `admin.listen` / `admin.token` | 只读管理 API 与指标；非回环监听必须配 token |
+
+## 3. 校验并启动
+
+源码运行：
+
+```bash
+go run ./cmd/remilia --config=config.v2.yaml --check
+go run ./cmd/remilia --config=config.v2.yaml
+```
+
+发布产物：
+
+```bash
+./remilia --config=config.v2.yaml --check
+./remilia --config=config.v2.yaml
+```
+
+`--check` 会做严格字段校验和 `${ENV}` 展开；未知字段会直接报错。
+
+## 4. 接入 OneBot
+
+在 NapCat/Lagrange 里把该账号的反向 WS 地址设为：
+
+```text
+ws://127.0.0.1:8080/
+```
+
+如果配置了 `onebot.token`，OneBot 侧也要填同一个 token。连接成功后，在群里发送：
+
+```text
+/ping
+/help
+```
+
+`/ping` 应回复 `pong`；`/help` 列出当前已注册命令。
+
+## 5. 下一步
+
+- 从 v1 迁移：[v1 → v2 迁移与灰度](../02-user-guides/V2_MIGRATION.md)
+- 切换/回滚演练：[V2_CUTOVER_DRILL](../02-user-guides/V2_CUTOVER_DRILL.md)
+- 运维与排障：[V2_TROUBLESHOOTING](../02-user-guides/V2_TROUBLESHOOTING.md)
+- v2 内置插件：[内置插件清单](builtin-plugins.md)
+- 版本与发布：[41 — v2 版本模型](../notes/41-v2-versioning.md)
+
+## 6. 常见启动错误
+
+| 现象 | 排查 |
+|---|---|
+| `config ... is invalid` | 按 `--check` 报的字段修正；确认 `version: 1` |
+| OneBot 连不上 | 检查 `onebot.listen`/`path`/token；确认 OneBot 指向的是 v2 端口 |
+| 账号一直不 ready | 检查 lease 后端、是否被其他节点持有；看 `/api/v1/accounts` |
+| admin 启动被拒绝 | 非回环 `admin.listen` 必须设置 `admin.token` |
+| 数据异常 | 确认 v2 的 `spool_dir`/`outbox_dir`/`state_dir` 没有指向 v1 `data/` |

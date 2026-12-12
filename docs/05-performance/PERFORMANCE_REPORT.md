@@ -1,5 +1,7 @@
 # Remilia 性能报告
 
+> **状态：历史（v1）**。本文是 v1 性能报告；v2 对照见 [V1_V2_PARITY_2026-12](V1_V2_PARITY_2026-12.md) 与 [V2_BASELINE](V2_BASELINE.md)。
+
 > **最后更新**: 2026-10-13
 > **引擎基准测试环境**: AMD Ryzen 7 5800H (16 线程), 32 GB RAM, Go 1.26.5, Windows
 > **测试工具**: `examples/benchmark/throughput_bench.go`（端到端压测）+ `go test -benchmem`（micro-benchmark）
