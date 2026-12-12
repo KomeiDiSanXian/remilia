@@ -1,6 +1,7 @@
 module github.com/KomeiDiSanXian/remilia/v2
 
 go 1.27
+
 toolchain go1.27.5
 
 require (
