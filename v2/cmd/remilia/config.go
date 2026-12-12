@@ -101,10 +101,12 @@ type DiscordConfig struct {
 
 // OneBotConfig 是 OneBot V11 连接配置。
 type OneBotConfig struct {
-	// Mode 是 reverse（默认，本地监听）或 forward（主动连接）。
+	// Mode 是 reverse（默认，本地监听）| forward（主动连接）| http_post（HTTP 回调）。
 	Mode   string `yaml:"mode"`
 	Listen string `yaml:"listen"`
 	WSURL  string `yaml:"ws_url"`
+	APIURL string `yaml:"api_url"`
+	Secret string `yaml:"secret"`
 	Path   string `yaml:"path"`
 	Token  string `yaml:"token"`
 }
@@ -360,6 +362,10 @@ func (c *Config) validate() error {
 			case "forward":
 				if a.OneBot.WSURL == "" {
 					return fmt.Errorf("config: account[%d]: onebot.ws_url is required in forward mode", i)
+				}
+			case "http_post":
+				if a.OneBot.Listen == "" || a.OneBot.APIURL == "" {
+					return fmt.Errorf("config: account[%d]: onebot.listen and onebot.api_url are required in http_post mode", i)
 				}
 			default:
 				return fmt.Errorf("config: account[%d]: unsupported onebot.mode %q", i, a.OneBot.Mode)

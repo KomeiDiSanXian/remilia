@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/antispam"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
@@ -23,6 +24,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/remind"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/dlq"
@@ -110,6 +112,7 @@ func run() error {
 	registry := plugin.NewRegistry()
 	for _, pluginFactory := range []plugin.Factory{
 		about.New,
+		antispam.New,
 		autoresponder.New,
 		broadcast.New,
 		customcommands.New,
@@ -117,6 +120,7 @@ func run() error {
 		keywordfilter.New,
 		permission.New,
 		ping.New,
+		remind.New,
 		welcome.New,
 	} {
 		if err := registry.Register(pluginFactory); err != nil {
@@ -661,6 +665,8 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			Mode:        ac.OneBot.Mode,
 			ListenAddr:  ac.OneBot.Listen,
 			WSURL:       ac.OneBot.WSURL,
+			APIURL:      ac.OneBot.APIURL,
+			Secret:      ac.OneBot.Secret,
 			Path:        ac.OneBot.Path,
 			AccessToken: ac.OneBot.Token,
 			APITimeout:  10 * time.Second,
