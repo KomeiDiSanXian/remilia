@@ -46,7 +46,8 @@
 ### 修复
 
 - **v2 审计修复（#194–#230）**：修复 QQ/Milky/OneBot/Satori/Discord/Telegram/企业微信事件解析与去重、WAL/outbox 持久化与回收、FSM 缓存一致性、engine Context/索引匹配、权限作用域、ACL、插件 reload、DLQ 启动等问题，并补齐回归测试。
-- **权限模型**：群主/群管理员不再获得账号级 `admin`，改为仅当前会话生效的 `chat-admin`；账号级命令仍需配置的 owner/admin 或显式授权。聊天内管理命令（禁言/踢人/欢迎/过滤等）改用 `chat-admin`。
+- **v2 第二轮审计修复（#181、#228、#247、#256–#285）**：修复 `chat-admin` 跨会话写全局配置、`/stats` 跨会话泄露、importer 权限扩展/ACL 白名单/重跑、权限并发持久化、WAL 回收空洞、Runtime 排空丢失回复、fileoutbox/Redis Stream 关闭与保留、source 健康、QQ/Milky/Satori mention 与票据、Discord 交互、FSM 代数 CAS、state 后端一致性、Makefile/控制面等问题；补齐对应回归测试与性能/迁移文档。
+- **权限模型**：群主/群管理员不再获得账号级 `admin`，仅禁言/踢人等真正会话内命令使用 `chat-admin`；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 等账号级状态命令保持 `admin`，直到按会话存储落地（#259）。账号级命令仍需配置的 owner/admin 或显式授权。
 - `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
 
 ## V1.83.1 (2026-11-19)
