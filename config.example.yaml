@@ -127,6 +127,8 @@ plugins:
   #   deny_users: ["10086"]
   #   deny_chats: []
   #   allow_chats: []         # 非空时只允许这些会话
+  # auditlog:
+  #   path: ""                # 默认 data/<tenant>/<platform>/<account>/audit.jsonl
 
 ha:
   mode: process             # standalone | process | node

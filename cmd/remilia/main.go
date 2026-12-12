@@ -18,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/acl"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/antispam"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/auditlog"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
@@ -119,6 +120,7 @@ func run() error {
 		about.New,
 		acl.New,
 		antispam.New,
+		auditlog.New,
 		autoresponder.New,
 		broadcast.New,
 		customcommands.New,
