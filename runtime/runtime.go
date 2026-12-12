@@ -8,10 +8,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -66,6 +70,8 @@ type Config struct {
 }
 
 type dispatchItem struct {
+	// ctx 携带 spool.append 的 span context，供后续 event.ingest 作为父 span。
+	ctx      context.Context
 	delivery transport.Delivery
 	stored   spool.Stored
 }
@@ -459,7 +465,7 @@ func (r *Runtime) replay(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case r.dispatch <- dispatchItem{delivery: d, stored: spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}}:
+		case r.dispatch <- dispatchItem{ctx: ctx, delivery: d, stored: spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}}:
 		}
 	}
 	return nil
@@ -473,23 +479,30 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 	if e.Epoch == 0 {
 		e.Epoch = r.Epoch()
 	}
+	ctx, span := observability.StartEffectOp(ctx, "effect.emit", e,
+		attribute.String("account.key", r.cfg.Account.Key()))
+	defer span.End()
 	var err error
 	if r.cfg.Outbox != nil {
 		err = r.cfg.Outbox.Enqueue(ctx, e)
 	} else {
 		if r.cfg.Sink == nil {
-			return errors.New("runtime: sink is not configured")
-		}
-		var cmd transport.RawCommand
-		cmd, err = r.cfg.Codec.Encode(e)
-		if err == nil {
-			_, err = r.cfg.Sink.Send(ctx, cmd)
+			err = errors.New("runtime: sink is not configured")
+		} else {
+			var cmd transport.RawCommand
+			cmd, err = r.cfg.Codec.Encode(e)
+			if err == nil {
+				_, err = r.cfg.Sink.Send(ctx, cmd)
+			}
 		}
 	}
-	if err == nil {
-		r.effects.Add(1)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "emit")
+		return err
 	}
-	return err
+	r.effects.Add(1)
+	return nil
 }
 
 // Stop 停止 source、排空 dispatch/chat 队列并关闭连接。
@@ -620,12 +633,23 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			return
 		}
 		for _, d := range deliveries {
-			stored, err := r.cfg.Spool.Append(ctx, d)
+			// spool.append 覆盖“接收 -> 持久化”阶段；span context 随 dispatchItem
+			// 进入 event.ingest，形成同一条 trace。
+			spanCtx, span := observability.StartSpan(ctx, "spool.append",
+				attribute.String("event.receipt", string(d.Receipt)),
+				attribute.Int64("event.seq", int64(d.Seq)),
+			)
+			stored, err := r.cfg.Spool.Append(spanCtx, d)
 			if err != nil {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, "spool append")
+				span.End()
 				r.report(fmt.Errorf("runtime: spool append: %w", err))
 				_ = src.Nack(ctx, d.Receipt, err)
 				continue
 			}
+			span.SetAttributes(attribute.Int64("spool.seq", int64(stored.Seq)))
+			span.End()
 			if err := src.Ack(ctx, d.Receipt); err != nil {
 				r.report(fmt.Errorf("runtime: source ack: %w", err))
 			}
@@ -642,7 +666,7 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			select {
 			case <-ctx.Done():
 				return
-			case r.dispatch <- dispatchItem{delivery: d, stored: stored}:
+			case r.dispatch <- dispatchItem{ctx: spanCtx, delivery: d, stored: stored}:
 			}
 		}
 	}
@@ -659,6 +683,9 @@ func (r *Runtime) dispatchLoop(ctx context.Context) {
 }
 
 func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
+	if item.ctx != nil {
+		ctx = item.ctx
+	}
 	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
@@ -671,9 +698,21 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	if e.DedupKey == "" {
 		e.DedupKey = string(item.stored.Receipt)
 	}
+	// event.ingest 覆盖 decode 后的 claim/排队；spool.append 是它的父 span。
+	ctx, span := observability.StartEventSpan(ctx, e)
+	defer span.End()
+	if e.TraceID == "" {
+		// 事件 wire 里的 trace_id 让跨进程/重放日志仍能按同一 trace 关联。
+		e.TraceID = observability.TraceID(ctx)
+		if e.TraceID != "" {
+			span.SetAttributes(attribute.String("event.trace_id", e.TraceID))
+		}
+	}
 	if r.cfg.Dedup != nil {
 		ok, err := r.cfg.Dedup.Claim(ctx, state.ClaimKey(string(item.stored.Receipt), r.epoch.Load()), r.cfg.ClaimTTL)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "dedup claim")
 			r.report(fmt.Errorf("runtime: dedup claim: %w", err))
 			return
 		}
@@ -682,7 +721,12 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			return
 		}
 	}
+	// chatCtx 上原本挂有 emitter；span ctx 来自 sourceCtx，排队前显式补回，
+	// 避免 Engine.Process 在 chat worker 里拿到 nil emitter。
+	ctx = engine.WithEmitter(ctx, r)
 	if err := r.chats.SubmitWait(ctx, e); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "submit")
 		r.report(fmt.Errorf("runtime: submit: %w", err))
 	} else {
 		r.dispatched.Add(1)

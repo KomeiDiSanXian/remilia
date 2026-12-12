@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 func eff(key, shard string) Effect {
@@ -394,5 +396,43 @@ func TestOutboxFallbackActive(t *testing.T) {
 	}
 	if got := o.ExpiredReplies(); got != 0 {
 		t.Fatalf("expired = %d, want 0", got)
+	}
+}
+
+func TestOutboxSendInheritsTraceContext(t *testing.T) {
+	ctx := context.Background()
+	traceID := trace.TraceID{1, 2, 3}
+	spanID := trace.SpanID{4, 5, 6}
+	spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: trace.FlagsSampled,
+	})
+	enqueueCtx := trace.ContextWithSpanContext(ctx, spanCtx)
+
+	got := make(chan trace.SpanContext, 1)
+	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+		Workers: 1,
+		Send: func(sendCtx context.Context, _ Effect) error {
+			got <- trace.SpanContextFromContext(sendCtx)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	if err := o.Enqueue(enqueueCtx, eff("a", "s")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case sendCtx := <-got:
+		if sendCtx.SpanID() != spanID || sendCtx.TraceID() != traceID {
+			t.Fatalf("send span = %s/%s, want %s/%s", sendCtx.TraceID(), sendCtx.SpanID(), traceID, spanID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for send")
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }

@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
@@ -91,6 +93,8 @@ type Config struct {
 }
 
 type outItem struct {
+	// ctx 只保存进程内 trace 关联；重放条目没有 ctx，send 会退回 background。
+	ctx      context.Context
 	effect   effect.Effect
 	seq      uint64
 	attempts int
@@ -328,7 +332,7 @@ func (o *Outbox) load() error {
 		}
 		o.pending[key] = seq
 		o.effects[seq] = e
-		o.addLocked(e, seq)
+		o.addLocked(e, seq, nil)
 		retained = append(retained, logFrame{typ: frameEffect, seq: seq, payload: payloads[seq], effect: e})
 	}
 
@@ -536,11 +540,11 @@ func (o *Outbox) drain(q *outQueue) {
 		q.items = q.items[1:]
 		o.mu.Unlock()
 
-		err := o.send(item.effect)
+		err := o.send(item.ctx, item.effect)
 		if err != nil && errors.Is(err, effect.ErrReplyWindowExpired) && o.cfg.ReplyPolicy == effect.ReplyPolicyFallbackActive && !item.fallback {
 			item.fallback = true
 			item.effect = effect.AsActive(item.effect)
-			err = o.send(item.effect)
+			err = o.send(item.ctx, item.effect)
 		}
 		key := dedupKey(item.effect)
 		if err == nil {
@@ -583,13 +587,25 @@ func (o *Outbox) drain(q *outQueue) {
 	}
 }
 
-func (o *Outbox) send(e effect.Effect) (err error) {
+func (o *Outbox) send(ctx context.Context, e effect.Effect) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("fileoutbox: send panic: %v", r)
 		}
 	}()
-	return o.cfg.Send(context.Background(), e)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return o.cfg.Send(ctx, e)
+}
+
+// detachedTraceContext 保留入队时的 span context，但不继承取消/超时，
+// 避免 handler ctx 结束导致 outbox 重试失败。
+func detachedTraceContext(ctx context.Context) context.Context {
+	if ctx == nil || !trace.SpanContextFromContext(ctx).IsValid() {
+		return nil
+	}
+	return context.WithoutCancel(ctx)
 }
 
 // finish 追加 commit 帧；只有 appendFrame 成功后才标记 done（#214）。
@@ -678,17 +694,17 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 	o.nextSeq = seq
 	o.pending[key] = seq
 	o.effects[seq] = e
-	o.addLocked(e, seq)
+	o.addLocked(e, seq, detachedTraceContext(ctx))
 	return nil
 }
 
-func (o *Outbox) addLocked(e effect.Effect, seq uint64) {
+func (o *Outbox) addLocked(e effect.Effect, seq uint64, ctx context.Context) {
 	q := o.queues[e.ShardKey]
 	if q == nil {
 		q = &outQueue{shardKey: e.ShardKey}
 		o.queues[e.ShardKey] = q
 	}
-	q.items = append(q.items, outItem{effect: e, seq: seq})
+	q.items = append(q.items, outItem{ctx: ctx, effect: e, seq: seq})
 	if !q.running {
 		q.running = true
 		q.queued = true

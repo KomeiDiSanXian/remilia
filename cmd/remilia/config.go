@@ -19,15 +19,50 @@ import (
 
 // Config 是 v2 节点/账号配置。
 type Config struct {
-	Version  int                       `yaml:"version"`
-	Node     NodeConfig                `yaml:"node"`
-	Accounts []AccountConfig           `yaml:"accounts"`
-	HA       HAConfig                  `yaml:"ha"`
-	State    StateConfig               `yaml:"state"`
-	DLQ      DLQConfig                 `yaml:"dlq"`
-	I18N     I18NConfig                `yaml:"i18n"`
-	Admin    AdminConfig               `yaml:"admin"`
-	Plugins  map[string]map[string]any `yaml:"plugins"`
+	Version       int                       `yaml:"version"`
+	Node          NodeConfig                `yaml:"node"`
+	Accounts      []AccountConfig           `yaml:"accounts"`
+	HA            HAConfig                  `yaml:"ha"`
+	State         StateConfig               `yaml:"state"`
+	DLQ           DLQConfig                 `yaml:"dlq"`
+	I18N          I18NConfig                `yaml:"i18n"`
+	Admin         AdminConfig               `yaml:"admin"`
+	Observability ObservabilityConfig       `yaml:"observability"`
+	Plugins       map[string]map[string]any `yaml:"plugins"`
+}
+
+// ObservabilityConfig 是 tracing / pprof / coredump 配置。
+//
+// 修改这些字段需要重启进程；热加载由 #179 统一处理。
+type ObservabilityConfig struct {
+	Tracing  TracingConfig  `yaml:"tracing"`
+	PProf    PProfConfig    `yaml:"pprof"`
+	CoreDump CoreDumpConfig `yaml:"coredump"`
+}
+
+// TracingConfig 是 OpenTelemetry OTLP/HTTP tracing 配置。
+type TracingConfig struct {
+	Enabled     bool              `yaml:"enabled"`
+	Endpoint    string            `yaml:"endpoint"`
+	ServiceName string            `yaml:"service_name"`
+	SampleRatio *float64          `yaml:"sample_ratio"`
+	Insecure    bool              `yaml:"insecure"`
+	Headers     map[string]string `yaml:"headers"`
+}
+
+// PProfConfig 是 pprof 配置；默认关闭。
+type PProfConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Listen 为空时复用 admin.listen；非空时启动独立 listener。
+	Listen string `yaml:"listen"`
+	// Token 为空时复用 admin.token；非回环监听必须能取到 token。
+	Token string `yaml:"token"`
+}
+
+// CoreDumpConfig 是 SIGQUIT/SIGABRT dump hook 配置；默认关闭。
+type CoreDumpConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Dir     string `yaml:"dir"`
 }
 
 // DLQConfig 是 handler 死信日志配置。
@@ -396,6 +431,19 @@ func (c *Config) applyDefaults() {
 	// #285：config.example.yaml 历史上写的是 plugins.lang，而 manifest 名为 i18n；
 	// 这里把旧配置名归一化，避免 operators 的 enabled:false 静默失效。
 	c.normalizePluginNames()
+	if c.Observability.Tracing.ServiceName == "" {
+		c.Observability.Tracing.ServiceName = "remilia"
+	}
+	if c.Observability.Tracing.Enabled && c.Observability.Tracing.SampleRatio == nil {
+		ratio := 1.0
+		c.Observability.Tracing.SampleRatio = &ratio
+	}
+	if c.Observability.PProf.Enabled && c.Observability.PProf.Listen == "" {
+		c.Observability.PProf.Listen = c.Admin.Listen
+	}
+	if c.Observability.CoreDump.Enabled && c.Observability.CoreDump.Dir == "" {
+		c.Observability.CoreDump.Dir = filepath.Join("data", "coredump")
+	}
 }
 
 // pluginAliases 把历史配置名映射到插件 manifest 名（#285）。
@@ -654,6 +702,9 @@ func (c *Config) validate() error {
 	if c.Admin.Listen != "" && c.Admin.Token == "" && !control.IsLoopbackListen(c.Admin.Listen) {
 		return fmt.Errorf("config: admin.token is required when admin.listen %q is not loopback", c.Admin.Listen)
 	}
+	if err := c.validateObservability(); err != nil {
+		return err
+	}
 	for _, s := range []string{c.HA.Lease.TTL, c.HA.Lease.Renew, c.HA.Lease.Grace} {
 		if _, err := time.ParseDuration(s); err != nil {
 			return fmt.Errorf("config: invalid duration %q: %w", s, err)
@@ -689,6 +740,42 @@ func (c *Config) validateNodeSharedRedis() error {
 	return nil
 }
 
+// validateObservability 校验 tracing/pprof/coredump 的安全约束。
+func (c *Config) validateObservability() error {
+	tr := c.Observability.Tracing
+	if tr.Enabled {
+		if strings.TrimSpace(tr.Endpoint) == "" {
+			return errors.New("config: observability.tracing.endpoint is required when tracing is enabled")
+		}
+		if tr.SampleRatio != nil && (*tr.SampleRatio < 0 || *tr.SampleRatio > 1) {
+			return fmt.Errorf("config: observability.tracing.sample_ratio must be between 0 and 1, got %v", *tr.SampleRatio)
+		}
+	}
+	pp := c.Observability.PProf
+	if pp.Enabled {
+		addr := pp.Listen
+		if addr == "" {
+			addr = c.Admin.Listen
+		}
+		if addr == "" {
+			return errors.New("config: observability.pprof.enabled requires observability.pprof.listen or admin.listen")
+		}
+		token := pp.Token
+		if token == "" {
+			token = c.Admin.Token
+		}
+		// 与 admin 一致：pprof 默认只允许回环监听；对外监听必须显式配置 token。
+		if token == "" && !isLoopbackListenAddr(addr) {
+			return fmt.Errorf("config: observability.pprof requires a token when listening on non-loopback address %q", addr)
+		}
+	}
+	cd := c.Observability.CoreDump
+	if cd.Enabled && strings.TrimSpace(cd.Dir) == "" {
+		return errors.New("config: observability.coredump.dir is required when coredump is enabled")
+	}
+	return nil
+}
+
 // validateSharedRedisAddr 拒绝空 host、localhost 和回环 IP；无法解析为 host:port 也失败。
 func validateSharedRedisAddr(key, addr string) error {
 	host, _, err := net.SplitHostPort(addr)
@@ -702,6 +789,22 @@ func validateSharedRedisAddr(key, addr string) error {
 		return fmt.Errorf("config: %s: ha.mode node requires a shared Redis address, got loopback %q", key, addr)
 	}
 	return nil
+}
+
+// isLoopbackListenAddr 报告监听地址是否只绑定回环接口（支持 :0 端口）。
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func duration(s string) time.Duration {

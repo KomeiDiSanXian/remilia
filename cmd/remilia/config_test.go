@@ -713,3 +713,182 @@ accounts:
 		t.Fatalf("qq.intents = %d, want %d", cfg.Accounts[0].QQ.Intents, 1<<30)
 	}
 }
+
+func TestLoadConfigObservabilityDefaults(t *testing.T) {
+	path := writeConfig(t, `
+admin:
+  listen: "127.0.0.1:8090"
+observability:
+  tracing:
+    enabled: true
+    endpoint: "http://127.0.0.1:4318"
+  pprof:
+    enabled: true
+  coredump:
+    enabled: true
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	tr := cfg.Observability.Tracing
+	if tr.ServiceName != "remilia" {
+		t.Fatalf("service_name default = %q, want remilia", tr.ServiceName)
+	}
+	if tr.SampleRatio == nil || *tr.SampleRatio != 1.0 {
+		t.Fatalf("sample_ratio default = %v, want 1.0", tr.SampleRatio)
+	}
+	if cfg.Observability.PProf.Listen != "127.0.0.1:8090" {
+		t.Fatalf("pprof.listen default = %q, want admin.listen", cfg.Observability.PProf.Listen)
+	}
+	if cfg.Observability.CoreDump.Dir == "" {
+		t.Fatal("coredump.dir default is empty")
+	}
+}
+
+func TestLoadConfigObservabilityValidation(t *testing.T) {
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	cases := []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{
+			name: "tracing-without-endpoint",
+			body: base + `
+observability:
+  tracing: {enabled: true}
+`,
+		},
+		{
+			name: "tracing-invalid-ratio",
+			body: base + `
+observability:
+  tracing:
+    enabled: true
+    endpoint: "http://127.0.0.1:4318"
+    sample_ratio: 1.5
+`,
+		},
+		{
+			name: "tracing-zero-ratio",
+			body: base + `
+observability:
+  tracing:
+    enabled: true
+    endpoint: "http://127.0.0.1:4318"
+    sample_ratio: 0
+`,
+			ok: true,
+		},
+		{
+			name: "pprof-without-any-listen",
+			body: base + `
+observability:
+  pprof: {enabled: true}
+`,
+		},
+		{
+			name: "pprof-loopback-admin-without-token",
+			body: base + `
+admin:
+  listen: "127.0.0.1:8090"
+observability:
+  pprof: {enabled: true}
+`,
+			ok: true,
+		},
+		{
+			name: "pprof-public-admin-without-token",
+			body: base + `
+admin:
+  listen: "0.0.0.0:8090"
+observability:
+  pprof: {enabled: true}
+`,
+		},
+		{
+			name: "pprof-public-admin-with-token",
+			body: base + `
+admin:
+  listen: "0.0.0.0:8090"
+  token: secret
+observability:
+  pprof: {enabled: true}
+`,
+			ok: true,
+		},
+		{
+			name: "pprof-dedicated-public-without-token",
+			body: base + `
+observability:
+  pprof:
+    enabled: true
+    listen: "0.0.0.0:8091"
+`,
+		},
+		{
+			name: "pprof-dedicated-public-with-token",
+			body: base + `
+observability:
+  pprof:
+    enabled: true
+    listen: "0.0.0.0:8091"
+    token: secret
+`,
+			ok: true,
+		},
+		{
+			name: "pprof-dedicated-loopback-without-token",
+			body: base + `
+observability:
+  pprof:
+    enabled: true
+    listen: "127.0.0.1:8091"
+`,
+			ok: true,
+		},
+		{
+			name: "coredump-without-dir-is-defaulted",
+			body: base + `
+observability:
+  coredump: {enabled: true}
+`,
+			ok: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfig(t, tc.body))
+			if tc.ok && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestLoadConfigObservabilityRejectsUnknownField(t *testing.T) {
+	path := writeConfig(t, `
+observability:
+  tracing:
+    enabled: true
+    endpoint: "http://127.0.0.1:4318"
+    exporter: zipkin
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("expected unknown observability field to fail")
+	}
+}

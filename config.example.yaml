@@ -7,6 +7,23 @@ admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
   token: ""                  # 非空时要求 Authorization: Bearer <token>
 
+# 可观测性扩展（默认全部关闭；修改后需要重启，#179 落地后才支持热加载）
+observability:
+  tracing:
+    enabled: false           # true 时启用 OpenTelemetry OTLP/HTTP 追踪
+    endpoint: "http://127.0.0.1:4318"  # OTLP/HTTP endpoint；启用时必填
+    service_name: remilia    # 写入 resource 的 service.name
+    sample_ratio: 1.0        # 0..1；0 表示不采样
+    insecure: true           # 明文 HTTP；连接 https collector 时设为 false
+    headers: {}              # 可选认证头，例如 Authorization: "Bearer ..."
+  pprof:
+    enabled: false           # 默认关闭；/debug/pprof/ 只在显式开启时挂载
+    listen: ""               # 空值复用 admin.listen；可指定独立回环端口
+    token: ""                # 空值复用 admin.token；非回环监听必须能取到 token
+  coredump:
+    enabled: false           # SIGQUIT/SIGABRT 时写 goroutine/heap dump
+    dir: ""                  # 空值默认 data/coredump
+
 accounts:
   - tenant: default
     platform: onebot
@@ -174,7 +191,9 @@ plugins:
   #   mute_duration: 10m
   # messagelog:
   #   dir: ""                 # 默认 data/v2/<tenant>/<platform>/<account>/messages
-  #   retention_days: 7
+  #   backend: jsonl          # jsonl（默认，按日文件）| sqlite（<dir>/messages.db）
+  #   retention_days: 7       # 同时删除旧日文件/SQLite 行与附件元数据
+  #   retention_interval: 1h  # 后台清理周期
   # subscription:
   #   feeds:
   #     - name: news

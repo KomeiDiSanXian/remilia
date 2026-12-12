@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -79,6 +81,8 @@ type OutboxConfig struct {
 }
 
 type outItem struct {
+	// ctx 保留入队时的 trace span context；发送阶段据此续接同一条 trace。
+	ctx      context.Context
 	effect   Effect
 	attempts int
 	fallback bool
@@ -195,7 +199,7 @@ func (o *MemoryOutbox) Enqueue(ctx context.Context, e Effect) error {
 	if len(q.items) >= o.cfg.QueueSize {
 		return ErrBackpressure
 	}
-	q.items = append(q.items, outItem{effect: e})
+	q.items = append(q.items, outItem{ctx: detachedTraceContext(ctx), effect: e})
 	o.pending[key] = true
 	if !q.running {
 		q.running = true
@@ -248,11 +252,11 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		q.items = q.items[1:]
 		o.mu.Unlock()
 
-		err := o.send(item.effect)
+		err := o.send(item.ctx, item.effect)
 		if err != nil && errors.Is(err, ErrReplyWindowExpired) && o.cfg.ReplyPolicy == ReplyPolicyFallbackActive && !item.fallback {
 			item.fallback = true
 			item.effect = AsActive(item.effect)
-			err = o.send(item.effect)
+			err = o.send(item.ctx, item.effect)
 		}
 		key := item.effect.DedupKey
 		if key == "" {
@@ -367,13 +371,25 @@ func (o *MemoryOutbox) evictDoneLocked(now time.Time) {
 	}
 }
 
-func (o *MemoryOutbox) send(e Effect) (err error) {
+func (o *MemoryOutbox) send(ctx context.Context, e Effect) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("effect: send panic: %v\n%s", r, debug.Stack())
 		}
 	}()
-	return o.cfg.Send(o.ctx, e)
+	if ctx == nil {
+		ctx = o.ctx
+	}
+	return o.cfg.Send(ctx, e)
+}
+
+// detachedTraceContext 只保留 span 等 value，去掉取消/超时传播：
+// outbox 的重试不应因为产出效果的 handler ctx 结束而失败。
+func detachedTraceContext(ctx context.Context) context.Context {
+	if ctx == nil || !trace.SpanContextFromContext(ctx).IsValid() {
+		return nil
+	}
+	return context.WithoutCancel(ctx)
 }
 
 // ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
