@@ -69,7 +69,9 @@ nav:
       - 插件开发指南: v2/plugin-development.md
       - 插件 API 参考: v2/plugin-api.md
       - 命令系统: v2/command-system.md
+      - Cookbook: 07-cookbook/COOKBOOK.md
   - v2 内置插件: v2/builtin-plugins.md
+  - 常见问题: FAQ.md
   - 版本与发布:
       - v2 版本模型: notes/41-v2-versioning.md
       - 功能对齐审计: notes/40-v1-v2-parity-audit.md
@@ -89,13 +91,9 @@ nav:
   - 文档规范: STYLE_GUIDE.md
   - v1 历史文档:
       - v1 快速开始: 01-getting-started/GETTING_STARTED.md
-      - v1 用户指南索引: 02-user-guides/README.md
-      - v1 插件索引: 06-plugins/README.md
       - v1 架构索引: 03-architecture/README.md
       - v1 性能报告: 05-performance/PERFORMANCE_REPORT.md
-      - v1 Cookbook: 07-cookbook/COOKBOOK.md
       - 设计笔记索引: notes/README.md
       - v1 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
       - v1 链路追踪: 02-user-guides/tracing.md
       - v1 WASM: 06-plugins/wasm-plugin-development.md
-      - v1 常见问题: FAQ.md
