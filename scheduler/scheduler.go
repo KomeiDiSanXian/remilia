@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -109,6 +110,20 @@ func (s *Scheduler) Remove(name string) {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.name == name {
+			j.removed = true
+		}
+	}
+}
+
+// RemoveByPrefix 删除名称以 prefix 开头的任务（插件 reload/disable 使用）。
+func (s *Scheduler) RemoveByPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, j := range s.jobs {
+		if strings.HasPrefix(j.name, prefix) {
 			j.removed = true
 		}
 	}

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
 
@@ -622,5 +625,84 @@ func TestHostRejectsDependencyOnDisabledPlugin(t *testing.T) {
 	}
 	if err := h.Start(context.Background()); err == nil {
 		t.Fatal("dependency on disabled plugin should fail")
+	}
+}
+
+func TestHostReloadDisableEnable(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	var setups atomic.Int32
+	var hits atomic.Int32
+	factory := func(name, commandName string) Factory {
+		return func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest(name, ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					setups.Add(1)
+					if pctx.Engine != nil {
+						pctx.Engine.OnCommand("group_message", commandName).ID(name + "/cmd").Handle(func(*engine.Context) error {
+							hits.Add(1)
+							return nil
+						})
+					}
+					return name, nil
+				},
+			}
+		}
+	}
+	if err := reg.Register(factory("a", "cmd-a")); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(ctx)
+	ev := event.Event{
+		ID: "e", DedupKey: "d", Kind: "group_message", Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: "/cmd-a"}},
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d", hits.Load())
+	}
+	if err := h.DisablePlugin(ctx, "a"); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process disabled: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("disabled plugin still handled: hits=%d", hits.Load())
+	}
+	if err := h.EnablePlugin(ctx, "a"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process enabled: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("enabled hits = %d", hits.Load())
+	}
+	before := setups.Load()
+	if err := h.ReloadPlugin(ctx, "a"); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if setups.Load() != before+1 {
+		t.Fatalf("setup count = %d, want %d", setups.Load(), before+1)
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process reloaded: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("reloaded hits = %d", hits.Load())
 	}
 }

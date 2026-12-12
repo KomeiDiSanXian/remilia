@@ -29,14 +29,17 @@ func New() *plugin.Descriptor {
 			}
 			names := pctx.PluginNames
 			logs := pctx.Logs
+			reloadFn := pctx.ReloadPlugin
+			disableFn := pctx.DisablePlugin
+			enableFn := pctx.EnablePlugin
 			account := "unknown"
 			if pctx.Account != nil {
 				account = pctx.Account.Key()
 			}
 			def := command.Definition{
 				Name:        "admin",
-				Usage:       "/admin <status|plugins>",
-				Summary:     "查看运行状态",
+				Usage:       "/admin <status|plugins|reload|disable|enable> [plugin]",
+				Summary:     "查看运行状态与插件管理",
 				Category:    "管理",
 				Permissions: []string{"admin"},
 			}
@@ -66,6 +69,30 @@ func New() *plugin.Descriptor {
 						return c.Reply(event.Segment{Type: event.SegmentText, Text: "暂无插件。"})
 					}
 					return c.Reply(event.Segment{Type: event.SegmentText, Text: "插件：" + strings.Join(list, ", ")})
+				case "reload", "disable", "enable":
+					if len(args) < 2 {
+						return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/admin " + args[0] + " <plugin>"})
+					}
+					name := args[1]
+					if name == "admin" {
+						return c.Reply(event.Segment{Type: event.SegmentText, Text: "不能对 admin 插件执行该操作。"})
+					}
+					var fn func(string) error
+					switch args[0] {
+					case "reload":
+						fn = reloadFn
+					case "disable":
+						fn = disableFn
+					default:
+						fn = enableFn
+					}
+					if fn == nil {
+						return c.Reply(event.Segment{Type: event.SegmentText, Text: "插件管理不可用。"})
+					}
+					if err := fn(name); err != nil {
+						return c.Reply(event.Segment{Type: event.SegmentText, Text: "操作失败：" + err.Error()})
+					}
+					return c.Reply(event.Segment{Type: event.SegmentText, Text: "已" + map[string]string{"reload": "重载", "disable": "停用", "enable": "启用"}[args[0]] + " " + name + "。"})
 				default:
 					return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
 				}

@@ -51,6 +51,7 @@ type engineState struct {
 type Engine struct {
 	state atomic.Value // *engineState
 	write sync.Mutex
+	group string // 当前插件注册分组（Host 在 Setup 期间设置）
 }
 
 // New 创建引擎。
@@ -132,6 +133,36 @@ func (e *Engine) Validate() error {
 	return errors.Join(cur.errs...)
 }
 
+// SetRegistrationGroup 设置后续 matcher 的默认分组（由插件 Host 在 Setup 期间调用）。
+func (e *Engine) SetRegistrationGroup(group string) {
+	e.write.Lock()
+	e.group = group
+	e.write.Unlock()
+}
+
+// RemoveGroup 移除某个分组注册的所有 matcher。
+func (e *Engine) RemoveGroup(group string) int {
+	if group == "" {
+		return 0
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	kept := make([]*Matcher, 0, len(cur.matchers))
+	removed := 0
+	for _, m := range cur.matchers {
+		if m.group == group {
+			removed++
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if removed > 0 {
+		e.state.Store(&engineState{matchers: kept, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: cur.errs})
+	}
+	return removed
+}
+
 func (e *Engine) register(m *Matcher) {
 	e.write.Lock()
 	defer e.write.Unlock()
@@ -140,6 +171,9 @@ func (e *Engine) register(m *Matcher) {
 		errs := append(append([]error(nil), cur.errs...), m.err)
 		e.state.Store(&engineState{matchers: cur.matchers, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: errs})
 		return
+	}
+	if m.group == "" {
+		m.group = e.group
 	}
 	matchers := append([]*Matcher(nil), cur.matchers...)
 	m.ensureID(len(matchers))
