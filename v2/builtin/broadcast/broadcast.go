@@ -1,0 +1,182 @@
+// Package broadcast 记录活跃会话并支持管理员群发。
+package broadcast
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/KomeiDiSanXian/remilia/v2/command"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+const namespace = "broadcast"
+
+// Plugin 记录会话并执行群发。
+type Plugin struct {
+	mu         sync.RWMutex
+	store      state.Store
+	engine     *engine.Engine
+	chats      map[string]event.Chat
+	groupsOnly bool
+	maxChats   int
+}
+
+type chatRecord struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	IsGroup bool   `json:"is_group,omitempty"`
+}
+
+// New 返回插件工厂描述符。
+func New() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Manifest: plugin.Manifest{
+			APIVersion:  "v2",
+			Name:        "broadcast",
+			Version:     "2.0.0",
+			Description: "记录活跃会话并支持 /broadcast 群发",
+			Scope:       plugin.ScopeAccount,
+			Source:      plugin.SourceBuiltin,
+			Isolation:   plugin.IsolationInProc,
+		},
+		Setup: setup,
+	}
+}
+
+func setup(pctx *plugin.Context) (any, error) {
+	if pctx.Engine == nil {
+		return nil, fmt.Errorf("broadcast: engine is required")
+	}
+	st := pctx.State
+	if st == nil {
+		st = state.NewMemory()
+	}
+	p := &Plugin{store: st, engine: pctx.Engine, chats: make(map[string]event.Chat), maxChats: 200}
+	if raw, ok := pctx.Config["groups_only"].(bool); ok {
+		p.groupsOnly = raw
+	}
+	if raw, ok := pctx.Config["max_chats"].(int); ok && raw > 0 {
+		p.maxChats = raw
+	}
+	if err := p.load(pctx.Ctx); err != nil {
+		return nil, err
+	}
+	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindGuildMessage} {
+		pctx.Engine.On(kind).
+			ID("broadcast/track/" + string(kind)).
+			Priority(1000).
+			Handle(p.track)
+	}
+	p.registerCommand()
+	return p, nil
+}
+
+func (p *Plugin) track(c *engine.Context) error {
+	chat := c.Event().Chat
+	if chat.ID == "" {
+		return nil
+	}
+	p.mu.Lock()
+	if _, exists := p.chats[chat.ID]; exists {
+		p.mu.Unlock()
+		return nil
+	}
+	if len(p.chats) >= p.maxChats {
+		p.mu.Unlock()
+		return nil
+	}
+	p.chats[chat.ID] = chat
+	p.mu.Unlock()
+	raw, err := jsonx.Marshal(chatRecord{ID: chat.ID, Name: chat.Name, IsGroup: chat.IsGroup})
+	if err != nil {
+		return nil
+	}
+	return p.store.Put(c.Context(), namespace, "chat:"+chat.ID, raw)
+}
+
+func (p *Plugin) registerCommand() {
+	def := command.Definition{
+		Name:        "broadcast",
+		Aliases:     []string{"bc"},
+		Usage:       "/broadcast <text>",
+		Summary:     "向已知会话群发消息",
+		Category:    "管理",
+		Permissions: []string{"admin"},
+	}
+	handler := func(c *engine.Context) error {
+		text := strings.TrimSpace(strings.Join(c.Args(), " "))
+		if text == "" {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：" + def.Usage})
+		}
+		p.mu.RLock()
+		chats := make([]event.Chat, 0, len(p.chats))
+		for _, chat := range p.chats {
+			if p.groupsOnly && !chat.IsGroup {
+				continue
+			}
+			if chat.ID == c.Event().Chat.ID {
+				continue
+			}
+			chats = append(chats, chat)
+		}
+		p.mu.RUnlock()
+		sort.Slice(chats, func(i, j int) bool { return chats[i].ID < chats[j].ID })
+		sent := 0
+		var errs []error
+		for _, chat := range chats {
+			if err := c.EmitTo(chat, effect.ActionSend, effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: text}}}); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			sent++
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("broadcast: %d/%d failed: %w", len(errs), len(chats), errs[0])
+		}
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "已发送到 " + strconv.Itoa(sent) + " 个会话。"})
+	}
+	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
+		p.engine.OnDefinition(kind, def).
+			ID("broadcast/" + string(kind)).
+			OnDenied(func(c *engine.Context) error {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+			}).
+			Handle(handler)
+	}
+}
+
+// Chats 返回已记录会话（排序）。
+func (p *Plugin) Chats() []event.Chat {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]event.Chat, 0, len(p.chats))
+	for _, chat := range p.chats {
+		out = append(out, chat)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (p *Plugin) load(ctx context.Context) error {
+	items, err := p.store.List(ctx, namespace, "chat:", 0)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		var rec chatRecord
+		if err := jsonx.Unmarshal(item.Value, &rec); err != nil {
+			continue
+		}
+		p.chats[rec.ID] = event.Chat{ID: rec.ID, Name: rec.Name, IsGroup: rec.IsGroup}
+	}
+	return nil
+}

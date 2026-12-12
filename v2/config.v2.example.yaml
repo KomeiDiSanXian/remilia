@@ -63,6 +63,13 @@ plugins:
   # welcome:
   #   message: "欢迎 {user} 加入 {chat}！"
   #   enabled: true
+  # keywordfilter:
+  #   words: ["spam"]
+  #   action: delete          # delete | reply
+  #   reply: "消息包含禁用词。"
+  # broadcast:
+  #   groups_only: true
+  #   max_chats: 200
 
 ha:
   mode: process             # standalone | process | node

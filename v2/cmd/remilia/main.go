@@ -16,8 +16,10 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
@@ -106,8 +108,10 @@ func run() error {
 	for _, pluginFactory := range []plugin.Factory{
 		about.New,
 		autoresponder.New,
+		broadcast.New,
 		customcommands.New,
 		help.New,
+		keywordfilter.New,
 		permission.New,
 		ping.New,
 		welcome.New,
