@@ -293,6 +293,7 @@ func (e *Engine) register(m *Matcher) {
 	// 注册阶段保持追加写：排序与索引在首次路由时由 ensureIndex 一次性完成。
 	// 旧 state 的切片长度更小，追加只会写到旧 len 之后，不会修改旧元素。
 	m.ensureID(len(cur.matchers))
+	m.indexed = (m.def != nil && m.prefix == "/") || (m.def == nil && m.command != "")
 	m.order = e.nextOrder
 	e.nextOrder++
 	matchers := append(cur.matchers, m)
