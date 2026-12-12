@@ -114,7 +114,8 @@ builds:
       - -s -w
 
 archives:
-  - ids:
+  - id: remilia-v1
+    ids:
       - remilia
     formats: tar.gz
     name_template: >-
@@ -128,7 +129,8 @@ archives:
       - goos: windows
         formats: zip
 
-  - ids:
+  - id: remilia-v2
+    ids:
       - remilia-v2
     formats: tar.gz
     name_template: >-
@@ -141,7 +143,8 @@ archives:
       - goos: windows
         formats: zip
 
-  - ids:
+  - id: remilia-dlq
+    ids:
       - remilia-dlq
     formats: tar.gz
     name_template: >-
@@ -170,7 +173,8 @@ changelog:
 # 多平台镜像：buildx 一次构建索引（旧 dockers 已被官方弃用，v3 起由本配置接管）。
 # 旧的 --pull 没有等价写法（v2 的 flags 要求用 = 连接值），删掉无妨：runner 每次都是全新环境，基础镜像本来就会重新拉取。
 dockers_v2:
-  - ids:
+  - id: remilia-v1
+    ids:
       - remilia
     dockerfile: Dockerfile.goreleaser
     images:
@@ -193,7 +197,8 @@ dockers_v2:
     # 快照（nightly）不构建镜像：分平台本地构建需要在 QEMU 下跑 arm64/armv7 的 RUN 步骤
     disable: "{{ .IsSnapshot }}"
 
-  - ids:
+  - id: remilia-v2
+    ids:
       - remilia-v2
     dockerfile: Dockerfile.v2
     images:
