@@ -12,6 +12,8 @@ import (
 // internal/app 中执行，--check 与启动路径行为一致。
 type (
 	Config              = app.Config
+	LoggingConfig       = app.LoggingConfig
+	ReloadConfig        = app.ReloadConfig
 	ObservabilityConfig = app.ObservabilityConfig
 	TracingConfig       = app.TracingConfig
 	PProfConfig         = app.PProfConfig
@@ -38,6 +40,11 @@ type (
 
 // LoadConfig 读取并校验 v2 配置。
 var LoadConfig = app.LoadConfig
+
+// ParseConfig 解析、填充默认值并校验配置字节。
+//
+// 配置监听器使用它实现“先校验后应用”；与 LoadConfig 共用同一条路径。
+var ParseConfig = app.ParseConfig
 
 // pluginAliases 保留 master 配置名回归测试使用的包内视图（#285）。
 var pluginAliases = app.PluginAliases
