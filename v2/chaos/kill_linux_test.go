@@ -43,6 +43,9 @@ func TestKill9Helper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fileoutbox.Open: %v", err)
 	}
+	if err := box.Start(ctx); err != nil {
+		t.Fatalf("fileoutbox.Start: %v", err)
+	}
 	if err := box.Enqueue(ctx, effect.Effect{
 		ID:       "e1",
 		DedupKey: "effect:e1",
@@ -113,6 +116,9 @@ func TestKill9ProcessReplaysSpoolAndOutbox(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("reopen outbox: %v", err)
+	}
+	if err := box.Start(ctx); err != nil {
+		t.Fatalf("reopen outbox Start: %v", err)
 	}
 	defer box.Close(context.Background())
 	select {
