@@ -140,6 +140,7 @@ ha:
 
 ## 6. 已知差异与限制
 
+- 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；QQ 官方支持 `/files` 直传 + `msg_type=7`（≤20MB，分片上传未实现）；企业微信 webhook 模式不支持媒体上传。
 - 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ/WeChat 为 webhook 模式。
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期热重载尚未实现。
 - 权限：已接入命令分发鉴权，支持角色/通配符/ACL 与持久化。

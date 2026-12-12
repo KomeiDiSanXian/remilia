@@ -9,12 +9,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -511,12 +514,12 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		return transport.RawCommand{}, errors.New("qq: chat id is required")
 	}
 	group := e.Chat.IsGroup && e.Chat.ParentID == ""
-	c2c := !e.Chat.IsGroup
 	guild := e.Chat.ParentID != ""
 	switch e.Action {
 	case effect.ActionSend:
 		text := textOf(e.Message.Segments)
-		if text == "" {
+		mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
+		if text == "" && mediaType == 0 {
 			return transport.RawCommand{}, errors.New("qq: empty content")
 		}
 		if guild {
@@ -525,26 +528,31 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["content"] = text
 			params["msg_type"] = 0
 		} else {
-			if t, ok := a.getTicket(e.ReplyTo); ok {
-				if t.msgID != "" {
-					params["msg_id"] = t.msgID
-					params["msg_seq"] = a.nextSeq(t.msgID)
-				} else if t.eventID != "" {
-					params["event_id"] = t.eventID
-				}
-			} else {
-				return transport.RawCommand{}, effect.ErrReplyWindowExpired
+			if err := a.applyTicket(params, e.ReplyTo); err != nil {
+				return transport.RawCommand{}, err
 			}
 			params["content"] = text
 			params["msg_type"] = 0
+			basePath := "/v2/users/" + chatID
 			if group {
-				path = "/v2/groups/" + chatID + "/messages"
-			} else if c2c {
-				path = "/v2/users/" + chatID + "/messages"
-			} else {
-				path = "/channels/" + chatID + "/messages"
+				basePath = "/v2/groups/" + chatID
 			}
-			method = http.MethodPost
+			if mediaType != 0 {
+				method = "send_media"
+				path = basePath + "/messages"
+				params["upload_path"] = basePath + "/files"
+				params["media_type"] = mediaType
+				params["media_name"] = mediaName
+				if mediaURL != "" {
+					params["media_url"] = mediaURL
+				}
+				if mediaPath != "" {
+					params["media_path"] = mediaPath
+				}
+			} else {
+				method = http.MethodPost
+				path = basePath + "/messages"
+			}
 		}
 	case effect.ActionDelete:
 		if e.Message.MessageID == "" {
@@ -553,7 +561,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		method = http.MethodDelete
 		if group {
 			path = "/v2/groups/" + chatID + "/messages/" + e.Message.MessageID
-		} else if c2c {
+		} else if !guild {
 			path = "/v2/users/" + chatID + "/messages/" + e.Message.MessageID
 		} else {
 			path = "/channels/" + chatID + "/messages/" + e.Message.MessageID
@@ -575,6 +583,54 @@ func (a *Adapter) nextSeq(msgID string) uint64 {
 	return a.seqs[msgID]
 }
 
+func (a *Adapter) applyTicket(params map[string]any, replyTo string) error {
+	t, ok := a.getTicket(replyTo)
+	if !ok {
+		return effect.ErrReplyWindowExpired
+	}
+	if t.msgID != "" {
+		params["msg_id"] = t.msgID
+		params["msg_seq"] = a.nextSeq(t.msgID)
+	} else if t.eventID != "" {
+		params["event_id"] = t.eventID
+	}
+	return nil
+}
+
+func intValue(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case string:
+		parsed, _ := strconv.Atoi(n)
+		return parsed
+	default:
+		return 0
+	}
+}
+
+func mediaOf(segs []event.Segment) (fileType int, url, path, name string) {
+	for _, s := range segs {
+		switch s.Type {
+		case event.SegmentImage:
+			fileType = 1
+		case event.SegmentFile:
+			fileType = 4
+		default:
+			continue
+		}
+		url = s.URL
+		path = event.SegmentFilePath(s)
+		name = s.Name
+		return fileType, url, path, name
+	}
+	return 0, "", "", ""
+}
+
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
 	var call struct {
@@ -588,6 +644,9 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	token, err := a.accessToken(ctx)
 	if err != nil {
 		return "", err
+	}
+	if call.Method == "send_media" {
+		return a.sendMedia(ctx, token, call.Path, call.Params)
 	}
 	body := []byte("{}")
 	if len(call.Params) > 0 {
@@ -628,6 +687,98 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		return transport.Receipt("qq:ok"), nil
 	}
 	return transport.Receipt(out.ID), nil
+}
+
+func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, params map[string]any) (transport.Receipt, error) {
+	uploadPath, _ := params["upload_path"].(string)
+	mediaType := intValue(params["media_type"])
+	if uploadPath == "" || mediaType == 0 {
+		return "", errors.New("qq: invalid media command")
+	}
+	upload := map[string]any{"file_type": mediaType}
+	if u, ok := params["media_url"].(string); ok && u != "" {
+		upload["url"] = u
+	} else if p, ok := params["media_path"].(string); ok && p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("qq: read media: %w", err)
+		}
+		if len(raw) > 20<<20 {
+			return "", fmt.Errorf("qq: media exceeds 20MB direct-upload limit")
+		}
+		upload["file_data"] = base64.StdEncoding.EncodeToString(raw)
+		name, _ := params["media_name"].(string)
+		if name == "" {
+			name = filepath.Base(p)
+		}
+		upload["file_name"] = name
+	} else {
+		return "", errors.New("qq: media requires url or path")
+	}
+	raw, err := a.doJSON(ctx, token, http.MethodPost, uploadPath, upload)
+	if err != nil {
+		return "", err
+	}
+	var up struct {
+		FileInfo string `json:"file_info"`
+	}
+	if err := jsonx.Unmarshal(raw, &up); err != nil || up.FileInfo == "" {
+		return "", fmt.Errorf("qq: media upload returned no file_info")
+	}
+	msg := map[string]any{
+		"content":  params["content"],
+		"msg_type": 7,
+		"media":    map[string]any{"file_info": up.FileInfo},
+	}
+	for _, key := range []string{"msg_id", "msg_seq", "event_id"} {
+		if v, ok := params[key]; ok {
+			msg[key] = v
+		}
+	}
+	resp, err := a.doJSON(ctx, token, http.MethodPost, messagePath, msg)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if len(resp) > 0 {
+		_ = jsonx.Unmarshal(resp, &out)
+	}
+	if out.ID == "" {
+		return transport.Receipt("qq:ok"), nil
+	}
+	return transport.Receipt(out.ID), nil
+}
+
+func (a *Adapter) doJSON(ctx context.Context, token, method, path string, payload any) ([]byte, error) {
+	body, err := jsonx.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, a.cfg.BaseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "QQBot "+token)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		a.invalidateToken()
+		return nil, fmt.Errorf("qq: unauthorized")
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("qq: api status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return raw, nil
 }
 
 func (a *Adapter) accessToken(ctx context.Context) (string, error) {
@@ -751,8 +902,10 @@ func firstNonEmpty(values ...string) string {
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
-		Actions:      transport.CapSend | transport.CapDelete,
-		MaxTextBytes: 4000,
-		Passive:      transport.PassiveLimits{MaxAge: passiveTTL},
+		Actions:       transport.CapSend | transport.CapDelete,
+		MaxTextBytes:  4000,
+		MaxMediaBytes: 20 << 20,
+		MediaUpload:   true,
+		Passive:       transport.PassiveLimits{MaxAge: passiveTTL},
 	}
 }

@@ -223,3 +223,57 @@ func TestSendErrorAndTokenRefresh(t *testing.T) {
 		t.Fatalf("token requests = %d", tokens)
 	}
 }
+
+func TestSendMediaUpload(t *testing.T) {
+	var uploadBody, msgBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getAppAccessToken"):
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":"7200"}`))
+		case strings.HasSuffix(r.URL.Path, "/files"):
+			raw, _ := io.ReadAll(r.Body)
+			_ = jsonx.Unmarshal(raw, &uploadBody)
+			_, _ = w.Write([]byte(`{"file_info":"fi-1"}`))
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			raw, _ := io.ReadAll(r.Body)
+			_ = jsonx.Unmarshal(raw, &msgBody)
+			_, _ = w.Write([]byte(`{"id":"m-1"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:   "app", AppSecret: "secret", BaseURL: srv.URL, TokenURL: srv.URL + "/app/getAppAccessToken", ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.putTicket("r", "mid-1", "", time.Minute)
+	raw, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentText, Text: "hi"},
+			{Type: event.SegmentImage, URL: "https://example.com/a.png"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := a.Send(context.Background(), raw); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if uploadBody["file_type"] != float64(1) || uploadBody["url"] != "https://example.com/a.png" {
+		t.Fatalf("upload = %+v", uploadBody)
+	}
+	if msgBody["msg_type"] != float64(7) || msgBody["msg_id"] != "mid-1" {
+		t.Fatalf("message = %+v", msgBody)
+	}
+	media, _ := msgBody["media"].(map[string]any)
+	if media["file_info"] != "fi-1" {
+		t.Fatalf("media = %+v", msgBody)
+	}
+}

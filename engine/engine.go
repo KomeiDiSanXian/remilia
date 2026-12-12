@@ -202,6 +202,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 			if !authorized {
 				if m.denied != nil {
 					c := base.forHandler(m.id)
+					c.group = m.group
 					c.inv = inv
 					c.def = m.def
 					if err := invoke(c, m.denied); err != nil {
@@ -212,6 +213,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 			}
 		}
 		c := base.forHandler(m.id)
+		c.group = m.group
 		c.inv = inv
 		c.def = m.def
 		chain := compose(m.handler, append(append([]Middleware(nil), m.mws...), state.middlewares...))

@@ -1,0 +1,106 @@
+package pluginctrl
+
+import (
+	"context"
+	"testing"
+
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+type emitter struct{ texts []string }
+
+func (e *emitter) Emit(_ context.Context, eff effect.Effect) error {
+	for _, seg := range eff.Message.Segments {
+		e.texts = append(e.texts, seg.Text)
+	}
+	return nil
+}
+
+func ev(text string, role event.GroupRole) event.Event {
+	return event.Event{
+		ID: "e", DedupKey: "d", Kind: event.KindGroupMessage, Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a",
+		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "u", GroupRole: role},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
+	}
+}
+
+func dummy() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Manifest: plugin.Manifest{
+			APIVersion: "v2", Name: "a", Version: "1.0.0",
+			Scope: plugin.ScopeAccount, Source: plugin.SourceBuiltin, Isolation: plugin.IsolationInProc,
+		},
+		Setup: func(pctx *plugin.Context) (any, error) {
+			pctx.Engine.OnCommand(event.KindGroupMessage, "a").ID("a/cmd").Handle(func(c *engine.Context) error {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "a-hit"})
+			})
+			return struct{}{}, nil
+		},
+	}
+}
+
+func TestPerChatDisable(t *testing.T) {
+	reg := plugin.NewRegistry()
+	if err := reg.Register(dummy); err != nil {
+		t.Fatalf("Register a: %v", err)
+	}
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register pluginctrl: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(context.Background())
+
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	if err := eng.Process(ctx, ev("/a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("a: %v", err)
+	}
+	if len(em.texts) != 1 || em.texts[0] != "a-hit" {
+		t.Fatalf("texts = %+v", em.texts)
+	}
+	em.texts = nil
+	if err := eng.Process(ctx, ev("/plugin off a", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("off: %v", err)
+	}
+	if len(em.texts) != 1 {
+		t.Fatalf("off reply = %+v", em.texts)
+	}
+	em.texts = nil
+	if err := eng.Process(ctx, ev("/a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("a disabled: %v", err)
+	}
+	if len(em.texts) != 0 {
+		t.Fatalf("disabled a replied: %+v", em.texts)
+	}
+	em.texts = nil
+	if err := eng.Process(ctx, ev("/plugin on a", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("on: %v", err)
+	}
+	em.texts = nil
+	if err := eng.Process(ctx, ev("/a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("a enabled: %v", err)
+	}
+	if len(em.texts) != 1 || em.texts[0] != "a-hit" {
+		t.Fatalf("enabled texts = %+v", em.texts)
+	}
+}

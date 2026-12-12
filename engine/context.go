@@ -23,6 +23,7 @@ type Context struct {
 
 	handlerID string
 	ordinal   int
+	group     string
 	inv       *command.Invocation
 	def       *command.Definition
 
@@ -46,6 +47,9 @@ func (c *Context) Event() event.Event { return c.ev }
 
 // HandlerID 返回引擎注入的稳定 handler 标识。
 func (c *Context) HandlerID() string { return c.handlerID }
+
+// MatcherGroup 返回当前 matcher 所属插件分组（由 Host 注册时设置）。
+func (c *Context) MatcherGroup() string { return c.group }
 
 // Command 返回命中的命令名；非命令 matcher 返回空。
 func (c *Context) Command() string {

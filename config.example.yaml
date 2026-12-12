@@ -154,6 +154,7 @@ plugins:
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
   # dice: {}                  # /r 2d6+3
+  # pluginctrl: {}            # /plugin list | off | on | reload
 
 ha:
   mode: process             # standalone | process | node
