@@ -148,6 +148,52 @@ func TestEndpoints(t *testing.T) {
 	}
 }
 
+func TestLeasesOmitsUnownedAccounts(t *testing.T) {
+	owned := testStatus(0)[0]
+	unowned := runtime.AccountStatus{
+		Account: identity.AccountRef{Tenant: "t", Platform: "p", Account: "b"},
+		Owned:   false,
+	}
+	cfg := Config{
+		Node: "node-b",
+		Addr: "127.0.0.1:0",
+		Accounts: func() []runtime.AccountStatus {
+			// #256：模拟 node-b 的 Accounts() 同时包含自己持有和 node-a 持有的账号。
+			return []runtime.AccountStatus{owned, unowned}
+		},
+	}
+	_, base := startServer(t, cfg)
+
+	status, body := get(t, base+"/api/v1/leases", "")
+	if status != http.StatusOK {
+		t.Fatalf("leases = %d %s", status, body)
+	}
+	var leases leasesResponse
+	if err := jsonx.Unmarshal([]byte(body), &leases); err != nil {
+		t.Fatalf("decode leases: %v", err)
+	}
+	if len(leases.Leases) != 1 {
+		t.Fatalf("leases = %+v, want only the owned account", leases.Leases)
+	}
+	got := leases.Leases[0]
+	if got.Key != "account/t/p/a" || got.Owner != "node-a" || got.Epoch != 7 || got.Expires.IsZero() {
+		t.Fatalf("unexpected lease: %+v", got)
+	}
+
+	// readiness 视图仍应包含未持有的账号，只是 leases 不再伪造租约。
+	status, body = get(t, base+"/api/v1/accounts", "")
+	if status != http.StatusOK {
+		t.Fatalf("accounts = %d %s", status, body)
+	}
+	var accounts accountsResponse
+	if err := jsonx.Unmarshal([]byte(body), &accounts); err != nil {
+		t.Fatalf("decode accounts: %v", err)
+	}
+	if len(accounts.Accounts) != 2 {
+		t.Fatalf("accounts = %+v, want owned + unowned", accounts.Accounts)
+	}
+}
+
 func TestAuthAndReady(t *testing.T) {
 	cfg := Config{
 		Node:     "node-a",

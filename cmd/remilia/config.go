@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
 
@@ -352,28 +354,89 @@ func (c *Config) applyDefaults() {
 		if a.ReplyPolicy == "" {
 			a.ReplyPolicy = "fail"
 		}
-		if c.HA.Spool.Backend == "redis" && c.HA.Spool.Addr == "" {
-			c.HA.Spool.Addr = c.HA.Lease.Addr
+	}
+	// #270：共享后端地址只按节点解析一次，不能放在账号循环里；
+	// node 模式没有 lease.addr 可继承时必须由 spool.addr 显式提供共享 Redis。
+	if c.HA.Spool.Backend == "redis" && c.HA.Spool.Addr == "" && c.HA.Mode != "node" {
+		c.HA.Spool.Addr = c.HA.Lease.Addr
+	}
+	if c.HA.Lease.Backend == "redis" && c.HA.Lease.Addr == "" && c.HA.Mode != "node" {
+		c.HA.Lease.Addr = "127.0.0.1:6379"
+	}
+	if c.HA.Lease.Backend == "etcd" && len(c.HA.Lease.Endpoints) == 0 {
+		c.HA.Lease.Endpoints = []string{"127.0.0.1:2379"}
+	}
+	if c.HA.Lease.Backend == "k8s" && c.HA.Lease.Namespace == "" {
+		c.HA.Lease.Namespace = "default"
+	}
+	if c.HA.Mode == "node" {
+		// node 模式的 state/dedup/outbox 都复用同一个共享 Redis 地址；
+		// 省略 state.addr/outbox.addr 时不再回落 localhost（#270）。
+		if c.State.Addr == "" {
+			c.State.Addr = c.HA.Spool.Addr
 		}
-		if c.HA.Lease.Backend == "redis" && c.HA.Lease.Addr == "" {
-			c.HA.Lease.Addr = "127.0.0.1:6379"
+		if c.HA.Outbox.Backend == "redis" && c.HA.Outbox.Addr == "" {
+			c.HA.Outbox.Addr = c.HA.Spool.Addr
 		}
-		if c.HA.Lease.Backend == "etcd" && len(c.HA.Lease.Endpoints) == 0 {
-			c.HA.Lease.Endpoints = []string{"127.0.0.1:2379"}
+	} else {
+		if c.HA.Outbox.Addr == "" {
+			c.HA.Outbox.Addr = c.HA.Spool.Addr
 		}
-		if c.HA.Lease.Backend == "k8s" && c.HA.Lease.Namespace == "" {
-			c.HA.Lease.Namespace = "default"
+		if c.HA.Outbox.Addr == "" {
+			c.HA.Outbox.Addr = c.HA.Lease.Addr
+		}
+		if c.HA.Outbox.Backend == "redis" && c.HA.Outbox.Addr == "" {
+			c.HA.Outbox.Addr = "127.0.0.1:6379"
 		}
 	}
-	if c.HA.Outbox.Addr == "" {
-		c.HA.Outbox.Addr = c.HA.Spool.Addr
+	// #285：config.example.yaml 历史上写的是 plugins.lang，而 manifest 名为 i18n；
+	// 这里把旧配置名归一化，避免 operators 的 enabled:false 静默失效。
+	c.normalizePluginNames()
+}
+
+// pluginAliases 把历史配置名映射到插件 manifest 名（#285）。
+var pluginAliases = map[string]string{
+	"lang": "i18n",
+}
+
+// normalizePluginNames 合并别名配置；显式的 manifest 名优先于别名。
+func (c *Config) normalizePluginNames() {
+	for alias, target := range pluginAliases {
+		raw, ok := c.Plugins[alias]
+		if !ok {
+			continue
+		}
+		merged := c.Plugins[target]
+		if merged == nil {
+			merged = make(map[string]any, len(raw))
+		}
+		for key, value := range raw {
+			if _, exists := merged[key]; !exists {
+				merged[key] = value
+			}
+		}
+		c.Plugins[target] = merged
+		delete(c.Plugins, alias)
 	}
-	if c.HA.Outbox.Addr == "" {
-		c.HA.Outbox.Addr = c.HA.Lease.Addr
+}
+
+// ValidatePluginNames 校验 plugins.* 都有对应的已注册 manifest（#285）。
+// 未知插件名必须让 --check 失败，而不是在启动时静默忽略。
+func (c *Config) ValidatePluginNames(known []string) error {
+	set := make(map[string]struct{}, len(known)+len(pluginAliases))
+	for _, name := range known {
+		set[name] = struct{}{}
 	}
-	if c.HA.Outbox.Backend == "redis" && c.HA.Outbox.Addr == "" {
-		c.HA.Outbox.Addr = "127.0.0.1:6379"
+	for name := range c.Plugins {
+		target := name
+		if alias, ok := pluginAliases[name]; ok {
+			target = alias
+		}
+		if _, ok := set[target]; !ok {
+			return fmt.Errorf("config: plugins.%s has no registered plugin manifest", name)
+		}
 	}
+	return nil
 }
 
 func (c *Config) validate() error {
@@ -417,6 +480,9 @@ func (c *Config) validate() error {
 		}
 		if c.HA.Spool.Backend != "redis" {
 			return errors.New("config: ha.mode node requires spool redis")
+		}
+		if err := c.validateNodeSharedRedis(); err != nil {
+			return err
 		}
 	}
 	if len(c.Accounts) == 0 {
@@ -576,10 +642,57 @@ func (c *Config) validate() error {
 	if c.Admin.Token != "" && c.Admin.Listen == "" {
 		return errors.New("config: admin.token requires admin.listen")
 	}
+	// #285：把 control.New 的公开监听 token 规则前移到配置校验，
+	// 让 --check 能在启动前拒绝 0.0.0.0/:port 等无 token 的 admin 监听。
+	if c.Admin.Listen != "" && c.Admin.Token == "" && !control.IsLoopbackListen(c.Admin.Listen) {
+		return fmt.Errorf("config: admin.token is required when admin.listen %q is not loopback", c.Admin.Listen)
+	}
 	for _, s := range []string{c.HA.Lease.TTL, c.HA.Lease.Renew, c.HA.Lease.Grace} {
 		if _, err := time.ParseDuration(s); err != nil {
 			return fmt.Errorf("config: invalid duration %q: %w", s, err)
 		}
+	}
+	return nil
+}
+
+// validateNodeSharedRedis 确保 node 模式的共享 Redis 后端使用显式、非回环地址。
+// etcd/k8s 租约没有 lease.addr 可继承，空地址或 localhost 会让每个节点写自己的 Redis（#270）。
+func (c *Config) validateNodeSharedRedis() error {
+	checks := []struct {
+		key     string
+		addr    string
+		enabled bool
+	}{
+		{"ha.spool.addr", c.HA.Spool.Addr, c.HA.Spool.Backend == "redis"},
+		{"state.addr", c.State.Addr, c.State.Backend == "redis"},
+		{"ha.outbox.addr", c.HA.Outbox.Addr, c.HA.Outbox.Backend == "redis"},
+		{"ha.lease.addr", c.HA.Lease.Addr, c.HA.Lease.Backend == "redis"},
+	}
+	for _, check := range checks {
+		if !check.enabled {
+			continue
+		}
+		if strings.TrimSpace(check.addr) == "" {
+			return fmt.Errorf("config: ha.mode node requires %s with a shared Redis address (no implicit localhost default)", check.key)
+		}
+		if err := validateSharedRedisAddr(check.key, check.addr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSharedRedisAddr 拒绝空 host、localhost 和回环 IP；无法解析为 host:port 也失败。
+func validateSharedRedisAddr(key, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("config: %s: invalid Redis address %q: %w", key, addr, err)
+	}
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return fmt.Errorf("config: %s: ha.mode node requires a shared Redis address, got loopback %q", key, addr)
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return fmt.Errorf("config: %s: ha.mode node requires a shared Redis address, got loopback %q", key, addr)
 	}
 	return nil
 }

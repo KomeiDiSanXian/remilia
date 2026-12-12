@@ -68,7 +68,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	// 未配置 token 时只允许绑定回环地址，避免 admin/metrics 意外暴露到公网。
 	// 需要对外提供服务时必须显式配置 token。
-	if cfg.Token == "" && !isLoopbackListen(cfg.Addr) {
+	if cfg.Token == "" && !IsLoopbackListen(cfg.Addr) {
 		return nil, fmt.Errorf("control: admin token is required when listening on non-loopback address %q", cfg.Addr)
 	}
 	registry := cfg.Registry
@@ -215,6 +215,12 @@ func (s *Server) handleLeases(w http.ResponseWriter, _ *http.Request) {
 	})
 	leases := make([]LeaseStatus, 0, len(accounts))
 	for _, st := range accounts {
+		// #256：AccountManager.Status 会为未持有的账号返回 Owned=false 的占位行，
+		// 其 Owner/Epoch/Expires 都是零值。这里只暴露本节点实际持有的租约，
+		// 避免把占位行伪装成“无 owner、epoch 0、已过期”的真实租约。
+		if !st.Owned {
+			continue
+		}
 		leases = append(leases, LeaseStatus{
 			Key:     "account/" + st.Account.Key(),
 			Owner:   st.Owner,
@@ -295,8 +301,9 @@ type shardsResponse struct {
 	Shards      []ShardEntry `json:"shards"`
 }
 
-// isLoopbackListen 报告监听地址是否只绑定回环接口（支持 :0 端口）。
-func isLoopbackListen(addr string) bool {
+// IsLoopbackListen 报告监听地址是否只绑定回环接口（支持 :0 端口）。
+// cmd/remilia 的配置校验复用该判定，让 --check 与 control.New 使用同一规则（#285）。
+func IsLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return false
