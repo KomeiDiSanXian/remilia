@@ -132,6 +132,16 @@ plugins:
   # permission:
   #   owners: ["10000"]
   #   admins: ["10001"]
+  #   trusted: ["10002"]
+  #   # 自定义角色：内置 owner/admin/trusted 不能重定义
+  #   roles:
+  #     - name: moderator
+  #       level: 1
+  #       permissions: ["chat-admin", "message:delete", "user:mute"]
+  #     - name: support
+  #       level: 0
+  #       permissions: ["command:weather:*"]
+  #   # 也可以写成 map：roles: { moderator: { level: 1, permissions: [...] } }
   # customcommands:
   #   commands:
   #     hello: "world"

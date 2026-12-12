@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -352,6 +353,176 @@ func TestLoadACLWithoutModeConfig(t *testing.T) {
 	}
 	if _, err := scoped.Get(context.Background(), "acl", "mode"); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("mode should not be written without v1 config: %v", err)
+	}
+}
+
+// TestCustomRoleReportUnmapped 覆盖 #166：v1 自定义角色必须在 dry-run
+// 报告中显式列为 unmapped，同时保留角色分配供后续定义接管。
+func TestCustomRoleReportUnmapped(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO user_roles (user_id, role_name) VALUES ('u3', 'VIP')`); err != nil {
+		t.Fatalf("insert custom role: %v", err)
+	}
+	plan, err := loadImport(db)
+	if err != nil {
+		t.Fatalf("loadImport: %v", err)
+	}
+	if !plan.customRoles["vip"] {
+		t.Fatalf("custom roles = %+v", plan.customRoles)
+	}
+	if !plan.userRoles["u3"]["vip"] {
+		t.Fatalf("role assignments = %+v", plan.userRoles)
+	}
+	if plan.perms["u3"]["vip"] {
+		t.Fatalf("custom role must not become a bare permission grant: %+v", plan.perms["u3"])
+	}
+	if plan.userRoles["u1"]["admin"] {
+		t.Fatal("v1 built-in admin should expand instead of becoming a v2 role assignment")
+	}
+
+	lines, mapped, unmapped := roleReportLines(plan, nil)
+	if mapped != 0 || unmapped != 1 {
+		t.Fatalf("mapped=%d unmapped=%d lines=%v", mapped, unmapped, lines)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "unmapped (define it in plugins.permission.roles)") {
+		t.Fatalf("role report = %v", lines)
+	}
+}
+
+// TestReservedCustomRoleIsNotEscalated 覆盖 #166 的安全边界：
+// v1 自定义角色名恰好是 v2 内置名或通配时，不能写成角色分配或裸授权，
+// 否则 "owner"/"*" 会被静默提升为 owner/全局权限。
+func TestReservedCustomRoleIsNotEscalated(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO user_roles (user_id, role_name) VALUES ('u3', 'owner'), ('u4', '*')`); err != nil {
+		t.Fatalf("insert reserved roles: %v", err)
+	}
+	plan, err := loadImport(db)
+	if err != nil {
+		t.Fatalf("loadImport: %v", err)
+	}
+	for _, name := range []string{"owner", "*"} {
+		if !plan.customRoles[name] || !plan.reservedRoles[name] {
+			t.Fatalf("reserved role %q not reported: custom=%+v reserved=%+v", name, plan.customRoles, plan.reservedRoles)
+		}
+	}
+	if plan.userRoles["u3"]["owner"] || plan.userRoles["u4"]["*"] {
+		t.Fatalf("reserved roles must not be written as assignments: %+v", plan.userRoles)
+	}
+	if plan.perms["u3"]["owner"] || plan.perms["u4"]["*"] {
+		t.Fatalf("reserved roles must not become grants: %+v", plan.perms)
+	}
+	if !plan.reservedUsers["owner"]["u3"] || !plan.reservedUsers["*"]["u4"] {
+		t.Fatalf("reserved users = %+v", plan.reservedUsers)
+	}
+	lines, mapped, unmapped := roleReportLines(plan, nil)
+	if mapped != 0 || unmapped != 2 {
+		t.Fatalf("mapped=%d unmapped=%d lines=%v", mapped, unmapped, lines)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "unmapped (define it in plugins.permission.roles)") ||
+			!strings.Contains(line, "cannot be imported safely") ||
+			!strings.Contains(line, "users: u") {
+			t.Fatalf("reserved role report = %v", lines)
+		}
+	}
+}
+
+// TestBuiltinRolesKeepExpansions 确认内置角色不会被当成自定义角色上报。
+func TestBuiltinRolesKeepExpansions(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO user_roles (user_id, role_name) VALUES ('u4', 'superadmin'), ('u5', 'moderator')`); err != nil {
+		t.Fatalf("insert builtin roles: %v", err)
+	}
+	plan, err := loadImport(db)
+	if err != nil {
+		t.Fatalf("loadImport: %v", err)
+	}
+	if !plan.perms["u4"]["*"] {
+		t.Fatalf("superadmin expansion missing: %+v", plan.perms["u4"])
+	}
+	if !plan.perms["u5"]["chat-admin"] || !plan.perms["u5"]["message:delete"] {
+		t.Fatalf("moderator expansion missing: %+v", plan.perms["u5"])
+	}
+	for _, name := range []string{"superadmin", "moderator"} {
+		if plan.customRoles[name] {
+			t.Fatalf("builtin %s must not be reported as custom", name)
+		}
+	}
+}
+
+// TestCustomRoleMappedAndWritten 覆盖 -roles 文件定义后的映射与 state 写入。
+func TestCustomRoleMappedAndWritten(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO user_roles (user_id, role_name) VALUES ('u3', 'vip')`); err != nil {
+		t.Fatalf("insert custom role: %v", err)
+	}
+	plan, err := loadImport(db)
+	if err != nil {
+		t.Fatalf("loadImport: %v", err)
+	}
+	rolesPath := filepath.Join(t.TempDir(), "roles.yaml")
+	content := []byte("vip:\n  level: 2\n  permissions: [command:*, message:delete]\n")
+	if err := os.WriteFile(rolesPath, content, 0o600); err != nil {
+		t.Fatalf("write roles: %v", err)
+	}
+	defs, err := loadRoleDefinitions(rolesPath, nil)
+	if err != nil {
+		t.Fatalf("loadRoleDefinitions: %v", err)
+	}
+	lines, mapped, unmapped := roleReportLines(plan, defs)
+	if mapped != 1 || unmapped != 0 {
+		t.Fatalf("mapped=%d unmapped=%d lines=%v", mapped, unmapped, lines)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "mapped to level 2") {
+		t.Fatalf("role report = %v", lines)
+	}
+
+	store := state.NewMemory()
+	ctx := context.Background()
+	users, roleUsers, aclUsers, err := writeImport(ctx, store, plan, defs, aclSnapshot{
+		Entries: map[string]string{"u2": "spam"},
+	})
+	if err != nil {
+		t.Fatalf("writeImport: %v", err)
+	}
+	if users != len(plan.perms) || roleUsers != 1 || aclUsers != 1 {
+		t.Fatalf("written users=%d roles=%d acl=%d", users, roleUsers, aclUsers)
+	}
+	raw, err := store.Get(ctx, "permission", "role:vip")
+	if err != nil {
+		t.Fatalf("role state: %v", err)
+	}
+	var role roleDefinition
+	if err := jsonx.Unmarshal(raw, &role); err != nil {
+		t.Fatalf("unmarshal role: %v", err)
+	}
+	if role.Level != 2 || !strings.Contains(strings.Join(role.Permissions, ","), "command:*") {
+		t.Fatalf("role state = %+v raw=%s", role, raw)
+	}
+	raw, err = store.Get(ctx, "permission", "roles:u3")
+	if err != nil || !strings.Contains(string(raw), `"vip"`) {
+		t.Fatalf("role assignment state = %s %v", raw, err)
+	}
+}
+
+func TestRoleLevelFlag(t *testing.T) {
+	var levels roleLevelFlags
+	if err := levels.Set("vip=2"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := levels.Set("oops"); err == nil {
+		t.Fatal("bad flag should fail")
+	}
+	defs, err := loadRoleDefinitions("", levels)
+	if err != nil {
+		t.Fatalf("loadRoleDefinitions: %v", err)
+	}
+	if defs["vip"].Level != 2 {
+		t.Fatalf("defs = %+v", defs)
+	}
+	if _, err := loadRoleDefinitions("", roleLevelFlags{"admin": 2}); err == nil {
+		t.Fatal("redefining v2 built-in role should fail")
 	}
 }
 

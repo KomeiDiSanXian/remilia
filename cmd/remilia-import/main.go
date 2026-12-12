@@ -6,10 +6,11 @@
 //	user_permissions(user_id, resource, action)
 //	acl_config_models(mode) / acl_entry_models(user_id, note)
 //
-// 角色名直接作为 v2 权限（owner/admin/trusted 等）；直接权限写成
-// "resource:action" 与 "resource.*"。
+// v1 内置角色展开为 v2 权限串；自定义角色写入 roles:<user> 角色分配，
+// 可通过 -roles/-role-level 提供 v2 角色定义，否则在报告中显式标记
+// unmapped。直接权限写成 "resource:action" 与 "resource:*"。
 //
-// v1 ACL 是“单一用户名单 + 模式”：0 关闭、1 黑名单、2 白名单。v2 现在支持
+// v1 ACL 是“单一用户名单 + 模式”：0 关闭、1 黑名单、2 白名单。v2 支持
 // 相同的三种模式，因此三种模式都会映射：
 //   - 0 → mode=disabled：名单保留但不参与拦截；
 //   - 1 → mode=blacklist：名单内用户被拒绝；
@@ -61,7 +62,10 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	stateDir := fs.String("state-dir", "", "v2 state directory (default data/<tenant>/<platform>/<account>/state)")
 	stateBackend := fs.String("state-backend", "file", "v2 state backend: file | sqlite")
 	account := fs.String("account", "", "account ref: tenant/platform/account")
+	rolesPath := fs.String("roles", "", "custom v2 role definitions (JSON/YAML)")
 	dryRun := fs.Bool("dry-run", false, "print changes without writing")
+	var roleLevels roleLevelFlags
+	fs.Var(&roleLevels, "role-level", "custom role level name=level (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -69,6 +73,10 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("-account is required (tenant/platform/account)")
 	}
 	ref, err := parseAccount(*account)
+	if err != nil {
+		return err
+	}
+	roleDefs, err := loadRoleDefinitions(*rolesPath, roleLevels)
 	if err != nil {
 		return err
 	}
@@ -85,7 +93,7 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("open v1 db: %w", err)
 	}
 
-	perms, err := loadPermissions(db)
+	plan, err := loadImport(db)
 	if err != nil {
 		return err
 	}
@@ -94,9 +102,10 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "account=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
-		ref.Key(), len(perms), acl.Mode, len(acl.Entries), acl.Unmapped)
+		ref.Key(), len(plan.perms), acl.Mode, len(acl.Entries), acl.Unmapped)
+	printRoleReport(stdout, plan, roleDefs)
 	if *dryRun {
-		printPermissions(stdout, perms)
+		printPermissions(stdout, plan.perms)
 		printACL(stdout, acl)
 		return nil
 	}
@@ -119,13 +128,22 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
 	}
-	users, aclUsers, err := writeState(context.Background(), state.Scoped(store, ref.Key()), perms, acl)
+	users, roleUsers, aclUsers, err := writeImport(context.Background(), state.Scoped(store, ref.Key()), plan, roleDefs, acl)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "imported permissions=%d acl_users=%d acl_mode=%s state=%s\n",
-		users, aclUsers, acl.Mode, dir)
+	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s state=%s\n",
+		users, roleUsers, aclUsers, acl.Mode, dir)
 	return nil
+}
+
+// importPlan 是 v1 permission 数据的中间表示。
+type importPlan struct {
+	perms         map[string]map[string]bool // user -> 展开后的权限串
+	userRoles     map[string]map[string]bool // user -> v1 自定义角色名
+	customRoles   map[string]bool            // 出现过、需要 v2 角色定义的名字
+	reservedRoles map[string]bool            // 与 v2 内置名/通配冲突，不能安全映射
+	reservedUsers map[string]map[string]bool // reserved role -> 受影响用户（仅用于报告）
 }
 
 // aclSnapshot 是 v1 ACL 的导入快照。
@@ -148,20 +166,57 @@ type aclStateEntry struct {
 	Remark string `json:"remark,omitempty"`
 }
 
-func writeState(ctx context.Context, scoped state.Store, perms map[string]map[string]bool, acl aclSnapshot) (int, int, error) {
-	for user, set := range perms {
+// writeImport 写入权限、角色与 ACL 状态。
+//
+// 返回 permissions 用户数、role_users 用户数、ACL 条目数。
+func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, roles map[string]roleDefinition, acl aclSnapshot) (int, int, int, error) {
+	if plan == nil {
+		plan = &importPlan{}
+	}
+	for user, set := range plan.perms {
 		raw, err := jsonx.Marshal(sortedKeys(set))
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		if err := scoped.Put(ctx, "permission", "user:"+user, raw); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
+		}
+	}
+	// 角色定义先于分配写入；插件启动时两份状态都会加载。
+	roleNames := make([]string, 0, len(roles))
+	for name := range roles {
+		roleNames = append(roleNames, name)
+	}
+	sort.Strings(roleNames)
+	for _, name := range roleNames {
+		def := roles[name]
+		def.Name = name
+		raw, err := jsonx.Marshal(def)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if err := scoped.Put(ctx, "permission", "role:"+name, raw); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	roleUsers := make([]string, 0, len(plan.userRoles))
+	for user := range plan.userRoles {
+		roleUsers = append(roleUsers, user)
+	}
+	sort.Strings(roleUsers)
+	for _, user := range roleUsers {
+		raw, err := jsonx.Marshal(sortedKeys(plan.userRoles[user]))
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if err := scoped.Put(ctx, "permission", "roles:"+user, raw); err != nil {
+			return 0, 0, 0, err
 		}
 	}
 	// 显式持久化模式：即使 v1 为 disabled 也要写，避免 v2 默认模式改变原语义。
 	if acl.HasMode {
 		if err := scoped.Put(ctx, "acl", "mode", []byte(acl.Mode)); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 	}
 	for user, remark := range acl.Entries {
@@ -170,14 +225,21 @@ func writeState(ctx context.Context, scoped state.Store, perms map[string]map[st
 			var err error
 			raw, err = jsonx.Marshal(aclStateEntry{Remark: remark})
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 		if err := scoped.Put(ctx, "acl", "user:"+user, raw); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 	}
-	return len(perms), len(acl.Entries), nil
+	return len(plan.perms), len(plan.userRoles), len(acl.Entries), nil
+}
+
+// writeState 保留 ACL 导入的旧签名，供只关心权限与 ACL 的调用方使用。
+func writeState(ctx context.Context, scoped state.Store, perms map[string]map[string]bool, acl aclSnapshot) (int, int, error) {
+	plan := &importPlan{perms: perms}
+	users, _, aclUsers, err := writeImport(ctx, scoped, plan, nil, acl)
+	return users, aclUsers, err
 }
 
 func parseAccount(raw string) (identity.AccountRef, error) {
@@ -189,16 +251,22 @@ func parseAccount(raw string) (identity.AccountRef, error) {
 	return ref, ref.Validate()
 }
 
-func loadPermissions(db *sql.DB) (map[string]map[string]bool, error) {
-	perms := make(map[string]map[string]bool)
+func loadImport(db *sql.DB) (*importPlan, error) {
+	plan := &importPlan{
+		perms:         make(map[string]map[string]bool),
+		userRoles:     make(map[string]map[string]bool),
+		customRoles:   make(map[string]bool),
+		reservedRoles: make(map[string]bool),
+		reservedUsers: make(map[string]map[string]bool),
+	}
 	add := func(user, perm string) {
 		if user == "" || perm == "" {
 			return
 		}
-		if perms[user] == nil {
-			perms[user] = make(map[string]bool)
+		if plan.perms[user] == nil {
+			plan.perms[user] = make(map[string]bool)
 		}
-		perms[user][perm] = true
+		plan.perms[user][perm] = true
 	}
 	if ok, err := tableExists(db, "user_roles"); err != nil {
 		return nil, err
@@ -213,8 +281,36 @@ func loadPermissions(db *sql.DB) (map[string]map[string]bool, error) {
 				_ = rows.Close()
 				return nil, err
 			}
-			for _, permission := range expandV1Role(strings.ToLower(strings.TrimSpace(role))) {
-				add(user, permission)
+			role = normalizeSourceRoleName(role)
+			if role == "" {
+				continue
+			}
+			// v1 内置角色按原语义展开为权限串。
+			if isV1BuiltinRole(role) {
+				for _, permission := range expandV1Role(role) {
+					add(user, permission)
+				}
+				continue
+			}
+			// 自定义角色只写 roles:<user> 角色分配，不再写裸字符串授权：
+			// 裸字符串会把角色名当成权限串，名称碰巧是 "*"/"owner" 时
+			// 会静默提权。v2 内置名无法重新定义，必须显式报告。
+			plan.customRoles[role] = true
+			if isV2BuiltinRole(role) || !safeImportedRoleName(role) {
+				plan.reservedRoles[role] = true
+				if user != "" {
+					if plan.reservedUsers[role] == nil {
+						plan.reservedUsers[role] = make(map[string]bool)
+					}
+					plan.reservedUsers[role][user] = true
+				}
+				continue
+			}
+			if user != "" {
+				if plan.userRoles[user] == nil {
+					plan.userRoles[user] = make(map[string]bool)
+				}
+				plan.userRoles[user][role] = true
 			}
 		}
 		_ = rows.Close()
@@ -239,12 +335,22 @@ func loadPermissions(db *sql.DB) (map[string]map[string]bool, error) {
 		}
 		_ = rows.Close()
 	}
-	return perms, nil
+	return plan, nil
+}
+
+// loadPermissions 保留旧签名，返回展开后的直接授权。
+func loadPermissions(db *sql.DB) (map[string]map[string]bool, error) {
+	plan, err := loadImport(db)
+	if err != nil {
+		return nil, err
+	}
+	return plan.perms, nil
 }
 
 // expandV1Role 把 v1 内置角色展开为 v2 可识别的权限串。
 //
-// v2 没有 v1 的 Role 对象/等级，未知自定义角色只能保留角色名；
+// v2 现在支持自定义角色对象/等级；未知自定义角色保留角色名并写入
+// roles:<user>，等用户通过 plugins.permission.roles 或 -roles 定义后生效。
 // 内置角色的权限按 v1 initExtraRoles 的定义展开，避免 superadmin 变成
 // 一个 v2 永远匹配不到的普通字符串。
 func expandV1Role(role string) []string {

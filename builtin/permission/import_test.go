@@ -19,6 +19,8 @@ func TestGrantMatchesV1Wildcard(t *testing.T) {
 		{"command:weather:*", "command:music", false},
 		{"command.*", "command.weather", true},
 		{"command.*", "command:weather", false},
+		{"*:*", "command:weather", true},
+		{"*:*", "owner", true},
 		{"admin", "admin", true},
 		{"admin", "owner", false},
 	}
@@ -40,8 +42,17 @@ func TestCanManagePermissionPreventsEscalation(t *testing.T) {
 	if p.canManagePermission("admin", "*") {
 		t.Fatal("admin must not grant global wildcard")
 	}
+	if p.canManagePermission("admin", "*:*") {
+		t.Fatal("admin must not grant v1 global wildcard")
+	}
+	if p.canManagePermission("admin", "owner:*") {
+		t.Fatal("admin must not grant owner:*")
+	}
 	if !p.canManagePermission("owner", "owner") {
 		t.Fatal("owner should grant owner")
+	}
+	if !p.canManagePermission("owner", "owner:*") {
+		t.Fatal("owner should grant owner:*")
 	}
 	if !p.canManagePermission("admin", "command:weather") {
 		t.Fatal("admin should manage ordinary permissions")
