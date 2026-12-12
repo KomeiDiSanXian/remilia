@@ -1,0 +1,95 @@
+<!-- 代码生成文件，请勿手工编辑。重新生成：go run ./cmd/transport-matrix -->
+# 适配器能力矩阵（生成，v2）
+
+> **本文件由 `cmd/transport-matrix` 从 `transport/conformance` 的适配器声明生成，不要手工编辑。**
+> 手工对照表见 [39-v1-platform-parity.md](39-v1-platform-parity.md)；本表只描述当前 v2 代码里
+> `Capabilities()` 的声明与 `Encode`/可选接口的实际能力。
+
+重新生成：
+
+```bash
+go run ./cmd/transport-matrix                     # 重写本文件
+go run ./cmd/transport-matrix -check              # 校验是否最新（CI 同款）
+go test -count=1 -race ./transport/conformance/... # 一致性套件
+```
+
+新增/修改适配器的步骤见 `transport/conformance/README.md`。
+
+## 动作与能力位
+
+| 适配器 | 模式 | 动作（ActionMask） | 能力位 | 文本上限 | 媒体上限 | 被动窗口 |
+|---|---|---|---|---|---|---|
+| discord | gateway | send, edit, delete, react, mute, kick | media_upload, multi_media, buttons, embeds, ephemeral, shardable | 2000 字节 | 8 MiB | — |
+| discord | interactions | send, edit, delete, react, mute, kick | media_upload, multi_media, buttons, embeds, ephemeral | 2000 字节 | 8 MiB | — |
+| milky | ws | send, delete, react | media_upload, forward, group_files, group_folders | 4500 字节 | 100 MiB | — |
+| onebot | reverse | send, delete, mute, kick | media_upload, forward, group_files, ocr | 4500 字节 | — | — |
+| qq | webhook | send, delete, react | media_upload, buttons, markdown, ark, materials, channel_reactions | 4000 字节 | 100 MiB | 5m |
+| qq | ws | send, delete, react | media_upload, buttons, markdown, ark, materials, channel_reactions | 4000 字节 | 100 MiB | 5m |
+| satori | webhook | send, edit, delete, react | media_upload, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
+| satori | ws | send, edit, delete, react | media_upload, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
+| telegram | polling | send, edit, delete, react | media_upload, buttons | 4096 字节 | 50 MiB | — |
+| terminal | stdin | send | — | 不限/未知 | — | — |
+| wechat | webhook | send | buttons | 20480 字节 | — | 1h / 1 条 |
+| wechat | ws | send | media_upload, buttons, stream | 20480 字节 | 20 MiB | 1h / 1 条 |
+
+## 可选管理接口
+
+接口定义见 `transport/management.go`；能力位为 true 时适配器
+必须实现对应接口（见一致性套件）。
+
+| 适配器 | 模式 | 已实现的接口 |
+|---|---|---|
+| discord | gateway | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, TypingNotifier |
+| discord | interactions | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, TypingNotifier |
+| milky | ws | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, GroupFolderManager, GroupFileMover |
+| onebot | reverse | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
+| qq | webhook | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
+| qq | ws | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
+| satori | webhook | MediaUploader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
+| satori | ws | MediaUploader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
+| telegram | polling | MediaResolver, UserInfoProvider, TypingNotifier, CursorCommitter |
+| terminal | stdin | — |
+| wechat | webhook | MediaUploader, SessionNotifier |
+| wechat | ws | MediaUploader, SessionNotifier |
+
+## 声明缺口与未验证项
+
+"未声明但可编码"是保守声明：`Encode` 能完成动作，但 `Capabilities()` 没有置位，
+命令门控会拒绝该动作。它被快照测试锁定，修正声明或据实记录都可以，但不能静默漂移。
+
+| 适配器 | 模式 | 未声明但可编码 | 未验证 | 备注 |
+|---|---|---|---|---|
+| discord | gateway | — | — | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致。 |
+| discord | interactions | — | — | — |
+| milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式。 |
+| onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）。 |
+| qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。 |
+| qq | ws | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | — |
+| satori | webhook | — | — | — |
+| satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN。 |
+| telegram | polling | mute, kick | — | webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick。 |
+| terminal | stdin | — | — | 本地调试终端：只有文本发送，没有平台管理接口。 |
+| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream。 |
+| wechat | ws | — | passive_window: 被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权。 |
+
+## 一致性断言
+
+`go test ./transport/conformance/...` 对每一行执行以下检查：
+
+1. **动作**：`Capabilities().Actions` 声明的动作必须能被 `Encode` 完成；声明的动作不得返回
+   `transport.ErrNotSupported`；未声明却可编码的动作必须与快照一致。
+2. **能力位 ↔ 路径**：`MediaUpload` 必须能把媒体段编码进发送命令（`MediaUploader`
+   是可选的预上传接口，不强制实现）；`MultiMedia` 必须能一次编码多个媒体；
+   `Buttons`/`Embeds`/`Ephemeral`/`Markdown`/`ARK` 必须出现在编码结果里；
+   `Forward`/`Stream` 必须有编码路径；`GroupFiles`/`GroupFolders`/`GuildRoles`/
+   `ProxyFetch`/`MetaAPI`/`InternalAPI`/`OCR`/`Materials` 必须实现对应接口；`Shardable` 必须与
+   `Shard()` 自洽；`ChannelReactions` 必须在频道消息编码、普通群聊返回 `ErrNotSupported`。
+3. **入站样本**：每个模式至少解码一条真实 wire 样本，校验事件类型、会话、发送者与消息段。
+4. **typed unsupported**：平台明确不支持的管理调用必须能用 `errors.Is(err, transport.ErrNotSupported)`
+   识别；需要服务端返回 404/501 的路径由本地 mock server 提供。
+5. **模式差异**：WeChat ws/webhook 的媒体上传与流式能力、Discord gateway/interactions 的
+   分片能力分别验证，不能只测默认模式。
+
+生成的矩阵行数：12（平台：discord, milky, onebot, qq, satori, telegram, terminal, wechat）。
+
+_生成时间不写入文件，保证 CI 可以逐字节比对。_
