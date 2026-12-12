@@ -153,6 +153,7 @@ plugins:
   # lang: {}                  # /lang list | /lang set <locale>
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
+  # dice: {}                  # /r 2d6+3
 
 ha:
   mode: process             # standalone | process | node
