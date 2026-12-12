@@ -28,6 +28,17 @@ func WithTTL(ttl time.Duration) Opt {
 	}
 }
 
+// TTL 返回 Opt 组合后的过期时间；<=0 表示不过期。
+func TTL(opts ...Opt) time.Duration {
+	var o putOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o.ttl
+}
+
 // KV 是 List 的返回项。
 type KV struct {
 	Key   string `json:"key"`

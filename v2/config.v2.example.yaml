@@ -17,7 +17,21 @@ accounts:
       token: ""
     spool_dir: data/default/onebot/10001/spool
     outbox_dir: data/default/onebot/10001/outbox
+    state_dir: data/default/onebot/10001/state
     reply_policy: fail       # fail | fallback_active
+
+  # Telegram 示例（long polling）：
+  # - tenant: default
+  #   platform: telegram
+  #   account: "123456"
+  #   telegram:
+  #     token: "${TELEGRAM_BOT_TOKEN}"
+  #     poll_timeout: 30s
+
+state:
+  backend: memory           # memory | file | redis
+  # dir: data/state         # file 后端默认按账号 state_dir
+  # addr: 127.0.0.1:6379    # redis 后端；空值回退 spool/lease 地址
 
 ha:
   mode: process             # standalone | process | node

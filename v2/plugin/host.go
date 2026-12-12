@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -23,6 +26,14 @@ type Context struct {
 	State    state.Store
 	Engine   *engine.Engine
 	Services map[string]any
+	// FSM 是多步会话管理器（account scope）。
+	FSM *fsm.Manager
+	// Scheduler 是账号级定时任务（Activate 后启动）。
+	Scheduler *scheduler.Scheduler
+	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
+	Config map[string]any
+	// Logger 是插件日志器；未配置时为 slog.Default()。
+	Logger *slog.Logger
 
 	// Generation 是当前 Host incarnation；0 表示未知。
 	Generation Generation
@@ -42,6 +53,16 @@ type HostConfig struct {
 	Emitter  effect.Emitter
 	State    state.Store
 	Engine   *engine.Engine
+	// FSM 是多步会话管理器（account scope）。
+	FSM *fsm.Manager
+	// Scheduler 是账号级定时任务（Activate 后启动）。
+	Scheduler *scheduler.Scheduler
+	// Config 是 per-plugin 配置（plugins.<name>）。
+	Config map[string]map[string]any
+	// Disabled 列出显式禁用的插件名。
+	Disabled map[string]bool
+	// Logger 是插件日志器；默认 slog.Default()。
+	Logger *slog.Logger
 	// Resolver 解析更宽 scope 的依赖（如 Account 依赖 Node/Cluster）。
 	Resolver Resolver
 	// SetupTimeout 限制单个 Setup/Activate；<=0 表示不限制，默认 10s。
@@ -86,6 +107,9 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}
 	if cfg.SetupTimeout == 0 {
 		cfg.SetupTimeout = 10 * time.Second
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
 	}
 	if err := cfg.Registry.validateDeps(); err != nil {
 		return nil, err
@@ -378,6 +402,9 @@ func (h *Host) orderNames() ([]string, error) {
 		if m.Scope != h.cfg.Scope {
 			return nil
 		}
+		if h.cfg.Disabled[name] {
+			return nil
+		}
 		state[name] = 1
 		for _, dep := range m.Deps {
 			dm, ok := h.cfg.Registry.Manifest(dep)
@@ -387,6 +414,9 @@ func (h *Host) orderNames() ([]string, error) {
 			if dm.Scope != h.cfg.Scope {
 				// 更宽 scope 由 Resolver 提供，不在本 Host 启动。
 				continue
+			}
+			if h.cfg.Disabled[dep] {
+				return fmt.Errorf("plugin %s: dependency %q is disabled", name, dep)
 			}
 			if err := visit(dep); err != nil {
 				return err
@@ -451,6 +481,10 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		State:       h.cfg.State,
 		Engine:      h.cfg.Engine,
 		Services:    services,
+		FSM:         h.cfg.FSM,
+		Scheduler:   h.cfg.Scheduler,
+		Config:      h.cfg.Config[name],
+		Logger:      h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
 		Generation:  generation,
 		Generations: generations,
 		Resolver:    h.cfg.Resolver,

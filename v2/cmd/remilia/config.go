@@ -17,11 +17,20 @@ import (
 
 // Config 是 v2 节点/账号配置。
 type Config struct {
-	Version  int             `yaml:"version"`
-	Node     NodeConfig      `yaml:"node"`
-	Accounts []AccountConfig `yaml:"accounts"`
-	HA       HAConfig        `yaml:"ha"`
-	Admin    AdminConfig     `yaml:"admin"`
+	Version  int                       `yaml:"version"`
+	Node     NodeConfig                `yaml:"node"`
+	Accounts []AccountConfig           `yaml:"accounts"`
+	HA       HAConfig                  `yaml:"ha"`
+	State    StateConfig               `yaml:"state"`
+	Admin    AdminConfig               `yaml:"admin"`
+	Plugins  map[string]map[string]any `yaml:"plugins"`
+}
+
+// StateConfig 是通用插件/FSM 状态存储配置。
+type StateConfig struct {
+	Backend string `yaml:"backend"` // memory | file | redis
+	Dir     string `yaml:"dir"`     // file 后端默认目录（按账号覆盖时用 account.state_dir）
+	Addr    string `yaml:"addr"`    // redis 后端；空值回退 spool/lease 地址
 }
 
 // AdminConfig 是 admin API/metrics 配置。
@@ -37,13 +46,22 @@ type NodeConfig struct {
 
 // AccountConfig 是一个账号的配置。
 type AccountConfig struct {
-	Tenant      string       `yaml:"tenant"`
-	Platform    string       `yaml:"platform"`
-	Account     string       `yaml:"account"`
-	OneBot      OneBotConfig `yaml:"onebot"`
-	SpoolDir    string       `yaml:"spool_dir"`
-	OutboxDir   string       `yaml:"outbox_dir"`
-	ReplyPolicy string       `yaml:"reply_policy"` // fail | fallback_active
+	Tenant      string         `yaml:"tenant"`
+	Platform    string         `yaml:"platform"`
+	Account     string         `yaml:"account"`
+	OneBot      OneBotConfig   `yaml:"onebot"`
+	Telegram    TelegramConfig `yaml:"telegram"`
+	SpoolDir    string         `yaml:"spool_dir"`
+	OutboxDir   string         `yaml:"outbox_dir"`
+	StateDir    string         `yaml:"state_dir"`
+	ReplyPolicy string         `yaml:"reply_policy"` // fail | fallback_active
+}
+
+// TelegramConfig 是 Telegram Bot 配置。
+type TelegramConfig struct {
+	Token       string `yaml:"token"`
+	BaseURL     string `yaml:"base_url"`
+	PollTimeout string `yaml:"poll_timeout"`
 }
 
 // OneBotConfig 是 OneBot 反向 WS 配置。
@@ -153,6 +171,9 @@ func (c *Config) applyDefaults() {
 	if c.HA.Outbox.Backend == "" {
 		c.HA.Outbox.Backend = "file"
 	}
+	if c.State.Backend == "" {
+		c.State.Backend = "memory"
+	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"
 	}
@@ -176,14 +197,24 @@ func (c *Config) applyDefaults() {
 		if a.Platform == "" {
 			a.Platform = "onebot"
 		}
-		if a.OneBot.Path == "" {
-			a.OneBot.Path = "/"
+		switch a.Platform {
+		case "onebot":
+			if a.OneBot.Path == "" {
+				a.OneBot.Path = "/"
+			}
+		case "telegram":
+			if a.Telegram.PollTimeout == "" {
+				a.Telegram.PollTimeout = "30s"
+			}
 		}
 		if a.SpoolDir == "" {
 			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
 		}
 		if a.OutboxDir == "" {
 			a.OutboxDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "outbox")
+		}
+		if a.StateDir == "" {
+			a.StateDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "state")
 		}
 		if a.ReplyPolicy == "" {
 			a.ReplyPolicy = "fail"
@@ -264,11 +295,21 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" {
-			return fmt.Errorf("config: account[%d]: only onebot is supported in this slice", i)
+		if a.Platform != "onebot" && a.Platform != "telegram" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram)", i, a.Platform)
 		}
-		if a.OneBot.Listen == "" {
-			return fmt.Errorf("config: account[%d]: onebot.listen is required", i)
+		switch a.Platform {
+		case "onebot":
+			if a.OneBot.Listen == "" {
+				return fmt.Errorf("config: account[%d]: onebot.listen is required", i)
+			}
+		case "telegram":
+			if a.Telegram.Token == "" {
+				return fmt.Errorf("config: account[%d]: telegram.token is required", i)
+			}
+			if _, err := time.ParseDuration(a.Telegram.PollTimeout); err != nil {
+				return fmt.Errorf("config: account[%d]: invalid telegram.poll_timeout: %w", i, err)
+			}
 		}
 		if _, dup := seen[ref.Key()]; dup {
 			return fmt.Errorf("config: duplicate account %s", ref.Key())
@@ -295,6 +336,28 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("config: unsupported outbox backend %q", c.HA.Outbox.Backend)
 	}
+	switch c.State.Backend {
+	case "memory", "file", "redis":
+	default:
+		return fmt.Errorf("config: unsupported state backend %q", c.State.Backend)
+	}
+	if c.HA.Mode == "node" && c.State.Backend != "redis" {
+		return errors.New("config: ha.mode node requires state.backend redis")
+	}
+	if c.State.Backend == "file" && c.State.Dir == "" {
+		for i, a := range c.Accounts {
+			if a.StateDir == "" {
+				return fmt.Errorf("config: account[%d]: state_dir is required for state.backend file", i)
+			}
+		}
+	}
+	for name, pc := range c.Plugins {
+		if raw, ok := pc["enabled"]; ok {
+			if _, ok := raw.(bool); !ok {
+				return fmt.Errorf("config: plugins.%s.enabled must be a boolean", name)
+			}
+		}
+	}
 	if c.Admin.Token != "" && c.Admin.Listen == "" {
 		return errors.New("config: admin.token requires admin.listen")
 	}
@@ -309,4 +372,23 @@ func (c *Config) validate() error {
 func duration(s string) time.Duration {
 	d, _ := time.ParseDuration(strings.TrimSpace(s))
 	return d
+}
+
+// pluginConfig 返回单个插件的配置（nil 安全）。
+func (c *Config) pluginConfig(name string) map[string]any {
+	if c == nil || c.Plugins == nil {
+		return nil
+	}
+	return c.Plugins[name]
+}
+
+// disabledPlugins 返回显式 enabled: false 的插件集合。
+func (c *Config) disabledPlugins() map[string]bool {
+	out := make(map[string]bool)
+	for name, pc := range c.Plugins {
+		if enabled, ok := pc["enabled"].(bool); ok && !enabled {
+			out[name] = true
+		}
+	}
+	return out
 }

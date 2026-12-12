@@ -27,6 +27,8 @@ const (
 // Message 是平台无关的出站消息。
 type Message struct {
 	Segments []event.Segment `json:"segments,omitempty"`
+	// MessageID 是编辑/撤回/回应的目标消息 ID。
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // Effect 是处理器产出的幂等效果。

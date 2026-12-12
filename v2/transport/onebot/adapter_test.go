@@ -197,3 +197,67 @@ func TestAccessTokenRejected(t *testing.T) {
 		t.Fatalf("status = %v, want 401", resp)
 	}
 }
+
+func TestDecodeNoticeAndRequest(t *testing.T) {
+	a := testAdapter(t)
+	cases := []struct {
+		name string
+		raw  string
+		kind event.Kind
+		chat string
+	}{
+		{"recall", `{"post_type":"notice","notice_type":"group_recall","time":1700000001,"self_id":10001,"group_id":20002,"user_id":30003,"operator_id":30003,"message_id":42}`, event.KindMessageDelete, "20002"},
+		{"join", `{"post_type":"notice","notice_type":"group_increase","sub_type":"approve","time":1700000002,"self_id":10001,"group_id":20002,"user_id":30004}`, event.KindMemberJoin, "20002"},
+		{"friend", `{"post_type":"notice","notice_type":"friend_add","time":1700000003,"self_id":10001,"user_id":30005}`, event.KindFriendAdded, "30005"},
+		{"poke", `{"post_type":"notice","notice_type":"notify","sub_type":"poke","time":1700000004,"self_id":10001,"group_id":20002,"user_id":30003,"target_id":10001}`, event.KindNotice, "20002"},
+		{"request", `{"post_type":"request","request_type":"group","sub_type":"add","time":1700000005,"self_id":10001,"group_id":20002,"user_id":30006,"comment":"let me in","flag":"abc"}`, event.KindRequest, "20002"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := a.parseDelivery([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("parseDelivery: %v", err)
+			}
+			if d.Receipt == "" {
+				t.Fatal("missing receipt")
+			}
+			e, err := a.Decode(d)
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if e.Kind != tc.kind || e.Chat.ID != tc.chat {
+				t.Fatalf("event = %+v", e)
+			}
+			if e.NativeID == "" || e.DedupKey == "" {
+				t.Fatalf("missing ids: %+v", e)
+			}
+		})
+	}
+}
+
+func TestEncodeDelete(t *testing.T) {
+	a := testAdapter(t)
+	raw, err := a.Encode(effect.Effect{
+		Action: effect.ActionDelete,
+		Chat:   event.Chat{ID: "20002", IsGroup: true},
+		Message: effect.Message{
+			MessageID: "42",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode delete: %v", err)
+	}
+	var obj struct {
+		Action string         `json:"action"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(raw.Payload, &obj); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if obj.Action != "delete_msg" || obj.Params["message_id"] != "42" {
+		t.Fatalf("command = %+v", obj)
+	}
+	if _, err := a.Encode(effect.Effect{Action: effect.ActionEdit, Chat: event.Chat{ID: "1"}}); err == nil {
+		t.Fatal("unsupported action should fail")
+	}
+}

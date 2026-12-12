@@ -5,6 +5,8 @@ package transport
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -51,6 +53,27 @@ type RateLimits struct {
 	PerSecond int `json:"per_second,omitempty"`
 	Burst     int `json:"burst,omitempty"`
 }
+
+// RateLimitedError 表示平台限流；After 是最早可重试时间。
+type RateLimitedError struct {
+	After   time.Duration
+	Message string
+}
+
+// Error 实现 error。
+func (e *RateLimitedError) Error() string {
+	msg := e.Message
+	if msg == "" {
+		msg = "rate limited"
+	}
+	if e.After > 0 {
+		return fmt.Sprintf("%s (retry after %s)", msg, e.After)
+	}
+	return msg
+}
+
+// RetryAfter 返回平台建议的重试延迟，供 outbox 识别。
+func (e *RateLimitedError) RetryAfter() time.Duration { return e.After }
 
 // Source 是账号连接与入站投递接口。
 type Source interface {

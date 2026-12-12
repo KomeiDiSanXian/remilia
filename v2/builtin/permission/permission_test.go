@@ -30,11 +30,11 @@ func TestPermissionPlugin(t *testing.T) {
 	if p.Has("u1", "admin") {
 		t.Fatal("unexpected permission before grant")
 	}
-	p.Grant("u1", "admin")
+	p.Grant(context.Background(), "u1", "admin")
 	if !p.Has("u1", "admin") {
 		t.Fatal("permission should be granted")
 	}
-	p.Revoke("u1", "admin")
+	p.Revoke(context.Background(), "u1", "admin")
 	if p.Has("u1", "admin") {
 		t.Fatal("permission should be revoked")
 	}
@@ -64,7 +64,7 @@ func TestPermissionStateIsolatedPerAccount(t *testing.T) {
 	inst2, _ := h2.Get("permission")
 	p1 := inst1.(*Plugin)
 	p2 := inst2.(*Plugin)
-	p1.Grant("u1", "admin")
+	p1.Grant(context.Background(), "u1", "admin")
 	if !p1.Has("u1", "admin") {
 		t.Fatal("account a should have permission")
 	}

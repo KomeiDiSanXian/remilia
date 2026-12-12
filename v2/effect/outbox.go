@@ -262,11 +262,18 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		q.items = append([]outItem{item}, q.items...)
 		o.mu.Unlock()
-		if o.cfg.RetryDelay > 0 {
+		delay := o.cfg.RetryDelay
+		var limited interface{ RetryAfter() time.Duration }
+		if errors.As(err, &limited) {
+			if d := limited.RetryAfter(); d > delay {
+				delay = d
+			}
+		}
+		if delay > 0 {
 			select {
 			case <-o.ctx.Done():
 				return
-			case <-time.After(o.cfg.RetryDelay):
+			case <-time.After(delay):
 			}
 		}
 	}

@@ -74,12 +74,18 @@ type envelope struct {
 type wsMessage struct {
 	PostType    string           `json:"post_type"`
 	MessageType string           `json:"message_type"`
+	NoticeType  string           `json:"notice_type"`
+	RequestType string           `json:"request_type"`
 	SubType     string           `json:"sub_type"`
 	Time        int64            `json:"time"`
 	SelfID      int64            `json:"self_id"`
 	MessageID   int64            `json:"message_id"`
 	GroupID     int64            `json:"group_id"`
 	UserID      int64            `json:"user_id"`
+	OperatorID  int64            `json:"operator_id"`
+	TargetID    int64            `json:"target_id"`
+	Comment     string           `json:"comment"`
+	Flag        string           `json:"flag"`
 	RawMessage  string           `json:"raw_message"`
 	Message     jsonx.RawMessage `json:"message"`
 	Sender      struct {
@@ -329,30 +335,75 @@ func (a *Adapter) parseDelivery(data []byte) (transport.Delivery, error) {
 	if err := jsonx.Unmarshal(data, &msg); err != nil {
 		return transport.Delivery{}, err
 	}
-	if msg.PostType != "message" {
-		return transport.Delivery{}, errors.New("onebot: unsupported post type")
+	info, err := a.classify(msg)
+	if err != nil {
+		return transport.Delivery{}, err
 	}
-	chatID := ""
-	kind := event.KindPrivateMessage
-	if msg.MessageType == "group" {
-		chatID = strconv.FormatInt(msg.GroupID, 10)
-		kind = event.KindGroupMessage
-	} else {
-		chatID = strconv.FormatInt(msg.UserID, 10)
-	}
-	if chatID == "" || msg.MessageID == 0 {
-		return transport.Delivery{}, errors.New("onebot: missing chat/message id")
-	}
-	nativeID := strconv.FormatInt(msg.MessageID, 10)
-	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, chatID, nativeID)
+	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, info.chatID, info.nativeID)
 	if receipt == "" {
 		return transport.Delivery{}, errors.New("onebot: empty dedup key")
 	}
-	_ = kind
 	return transport.Delivery{
 		Receipt: transport.Receipt(receipt),
 		Raw:     transport.RawEvent{Payload: data},
 	}, nil
+}
+
+type inbound struct {
+	kind     event.Kind
+	chatID   string
+	nativeID string
+	group    bool
+}
+
+func (a *Adapter) classify(msg wsMessage) (inbound, error) {
+	switch msg.PostType {
+	case "message":
+		if msg.MessageID == 0 {
+			return inbound{}, errors.New("onebot: missing message id")
+		}
+		if msg.MessageType == "group" {
+			if msg.GroupID == 0 {
+				return inbound{}, errors.New("onebot: missing group id")
+			}
+			return inbound{kind: event.KindGroupMessage, chatID: strconv.FormatInt(msg.GroupID, 10), nativeID: strconv.FormatInt(msg.MessageID, 10), group: true}, nil
+		}
+		if msg.UserID == 0 {
+			return inbound{}, errors.New("onebot: missing user id")
+		}
+		return inbound{kind: event.KindPrivateMessage, chatID: strconv.FormatInt(msg.UserID, 10), nativeID: strconv.FormatInt(msg.MessageID, 10)}, nil
+	case "notice":
+		kind := event.KindNotice
+		switch msg.NoticeType {
+		case "group_recall", "friend_recall":
+			kind = event.KindMessageDelete
+		case "group_increase":
+			kind = event.KindMemberJoin
+		case "group_decrease":
+			kind = event.KindMemberLeave
+		case "group_admin", "group_ban", "group_card":
+			kind = event.KindMemberUpdate
+		case "friend_add":
+			kind = event.KindFriendAdded
+		}
+		group := msg.GroupID != 0
+		chatID := strconv.FormatInt(msg.GroupID, 10)
+		if !group {
+			chatID = strconv.FormatInt(msg.UserID, 10)
+		}
+		native := fmt.Sprintf("notice/%s/%s/%d/%d/%d", msg.NoticeType, msg.SubType, msg.Time, msg.GroupID, msg.UserID)
+		return inbound{kind: kind, chatID: chatID, nativeID: native, group: group}, nil
+	case "request":
+		group := msg.GroupID != 0
+		chatID := strconv.FormatInt(msg.GroupID, 10)
+		if !group {
+			chatID = strconv.FormatInt(msg.UserID, 10)
+		}
+		native := fmt.Sprintf("request/%s/%s/%d/%d/%s", msg.RequestType, msg.SubType, msg.Time, msg.UserID, msg.Flag)
+		return inbound{kind: event.KindRequest, chatID: chatID, nativeID: native, group: group}, nil
+	default:
+		return inbound{}, fmt.Errorf("onebot: unsupported post type %q", msg.PostType)
+	}
 }
 
 // Decode 实现 transport.Codec。
@@ -361,49 +412,57 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if err := jsonx.Unmarshal(d.Raw.Payload, &msg); err != nil {
 		return event.Event{}, err
 	}
-	if msg.PostType != "message" {
-		return event.Event{}, errors.New("onebot: not a message event")
+	info, err := a.classify(msg)
+	if err != nil {
+		return event.Event{}, err
 	}
-	chatID := strconv.FormatInt(msg.UserID, 10)
-	kind := event.KindPrivateMessage
-	if msg.MessageType == "group" {
-		chatID = strconv.FormatInt(msg.GroupID, 10)
-		kind = event.KindGroupMessage
-	}
-	nativeID := strconv.FormatInt(msg.MessageID, 10)
 	dedup := string(d.Receipt)
 	if dedup == "" {
-		dedup = event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, chatID, nativeID)
+		dedup = event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, info.chatID, info.nativeID)
 	}
-	segments, mentions, directed := parseSegments(msg.Message, msg.RawMessage, msg.SelfID)
 	occurred := time.Unix(msg.Time, 0)
 	if msg.Time == 0 {
 		occurred = time.Now()
 	}
+	userID := msg.Sender.UserID
+	if userID == 0 {
+		userID = msg.UserID
+	}
+	if userID == 0 && msg.OperatorID != 0 {
+		userID = msg.OperatorID
+	}
+	segments, mentions, directed := parseSegments(msg.Message, msg.RawMessage, msg.SelfID)
+	if msg.PostType != "message" {
+		segments = nil
+		if msg.Comment != "" {
+			segments = []event.Segment{{Type: event.SegmentText, Text: msg.Comment}}
+		}
+	}
 	return event.Event{
 		Schema:     event.SchemaVersion,
-		ID:         "onebot:" + chatID + ":" + nativeID,
+		ID:         "onebot:" + info.chatID + ":" + info.nativeID,
 		DedupKey:   dedup,
-		NativeID:   nativeID,
+		NativeID:   info.nativeID,
 		Tenant:     a.cfg.Account.Tenant,
 		Platform:   "onebot",
 		Account:    a.cfg.Account.Account,
-		Kind:       kind,
+		Kind:       info.kind,
 		OccurredAt: occurred,
 		ReceivedAt: time.Now(),
 		Seq:        d.Seq,
 		Chat: event.Chat{
-			ID:      chatID,
-			IsGroup: msg.MessageType == "group",
+			ID:      info.chatID,
+			IsGroup: info.group,
+			IsDM:    !info.group,
 		},
 		Sender: event.User{
-			ID:          strconv.FormatInt(msg.Sender.UserID, 10),
+			ID:          strconv.FormatInt(userID, 10),
 			DisplayName: firstNonEmpty(msg.Sender.Card, msg.Sender.Nickname),
 			GroupRole:   role(msg.Sender.Role),
 		},
 		Segments: segments,
 		Caps: event.Caps{
-			MentionAware:  true,
+			MentionAware:  msg.PostType == "message",
 			DirectedAtBot: directed,
 			Mentions:      mentions,
 		},
@@ -412,22 +471,31 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 
 // Encode 实现 transport.Codec。
 func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
-	if e.Action != effect.ActionSend {
+	var action string
+	params := map[string]any{}
+	switch e.Action {
+	case effect.ActionSend:
+		action = "send_private_msg"
+		if e.Chat.IsGroup {
+			action = "send_group_msg"
+			params["group_id"] = e.Chat.ID
+		} else {
+			params["user_id"] = e.Chat.ID
+		}
+		msg, err := encodeSegments(e.Message.Segments)
+		if err != nil {
+			return transport.RawCommand{}, err
+		}
+		params["message"] = msg
+	case effect.ActionDelete:
+		if e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("onebot: delete requires message id")
+		}
+		action = "delete_msg"
+		params["message_id"] = e.Message.MessageID
+	default:
 		return transport.RawCommand{}, fmt.Errorf("onebot: unsupported action %s", e.Action)
 	}
-	action := "send_private_msg"
-	params := map[string]any{}
-	if e.Chat.IsGroup {
-		action = "send_group_msg"
-		params["group_id"] = e.Chat.ID
-	} else {
-		params["user_id"] = e.Chat.ID
-	}
-	msg, err := encodeSegments(e.Message.Segments)
-	if err != nil {
-		return transport.RawCommand{}, err
-	}
-	params["message"] = msg
 	obj := map[string]any{"action": action, "params": params}
 	payload, err := jsonx.Marshal(obj)
 	if err != nil {

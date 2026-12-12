@@ -10,18 +10,19 @@ v2 是面向“多账号 × 多实例”的运行时重构；v1 继续维护，v
 - [v1 → v2 迁移与灰度](../docs/02-user-guides/V2_MIGRATION.md)
 - [v2 运维与故障排查](../docs/02-user-guides/V2_TROUBLESHOOTING.md)
 
-## 已实现（M0–M3 主体 + M4/M5 首片）
+## 已实现（M0–M3 主体 + M4/M5 首片 + 迁移第一批）
 
 - `identity`：账号/租户/实例标识
 - `event`：wire 事件、`DedupKey`、`Seq`、JSON codec
 - `effect`：效果与幂等键、内存 outbox、`fileoutbox`（fsync + commit 帧 + replay）
-- `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向 WS
+- `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向 WS（含 notice/request/撤回）、Telegram long polling
 - `spool`：接口 + 内存、WAL、Redis Streams（commit 水位 + done）
 - `lease`：接口 + 内存、Redis（standard）、etcd（strict）、K8s（strict）、本地文件锁
-- `state`：接口 + 内存、Redis `DedupStore`
+- `state`：接口 + 内存、文件快照、Redis 共享存储、`Scoped` 账号隔离、Redis `DedupStore`
 - `runtime`：`AccountRuntime`、有界 `ChatRunner`、`AccountManager`（续租/self-fence/接管）
-- `engine`：同步 `Engine`
-- `plugin`：Manifest/Registry/Scope 校验、Account Host；内置 `ping`、`permission`
+- `engine`：同步 `Engine`、命令定义/别名/参数/flag/子命令、per-matcher middleware、block、权限执行
+- `command` / `fsm` / `scheduler` / `permission`：命令解析、多步会话、定时任务、账号级权限
+- `plugin`：Manifest/Registry/Scope 校验、Account Host、插件配置/日志/启停；内置 `ping`、`permission`、`help`
 
 ## 测试
 

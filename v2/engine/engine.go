@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 )
@@ -30,9 +31,19 @@ func (e *HandlerError) Error() string {
 
 func (e *HandlerError) Unwrap() error { return e.Err }
 
+// Authorizer 判断事件发送者是否具备所需权限（满足任一）。
+//
+// engine 本身不实现权限模型；插件通过 Engine.SetAuthorizer 注入。
+// 未注入 authorizer 时，带权限要求的 matcher 一律拒绝执行。
+type Authorizer interface {
+	Authorize(ctx context.Context, ev event.Event, permissions ...string) bool
+}
+
 type engineState struct {
 	matchers    []*Matcher
 	middlewares []Middleware
+	authorizer  Authorizer
+	errs        []error
 }
 
 // Engine 是一个纯同步的 matcher 路由/执行器。
@@ -58,6 +69,11 @@ func (e *Engine) OnCommand(kind event.Kind, command string, rules ...Rule) *Matc
 	return &Matcher{engine: e, kind: kind, command: command, rules: rules}
 }
 
+// OnDefinition 创建带命令定义的 matcher（名称/别名/前缀/权限）。
+func (e *Engine) OnDefinition(kind event.Kind, def command.Definition, rules ...Rule) *Matcher {
+	return (&Matcher{engine: e, kind: kind, rules: rules}).Definition(def)
+}
+
 // Use 追加全局中间件。
 func (e *Engine) Use(mw ...Middleware) *Engine {
 	e.write.Lock()
@@ -66,49 +82,102 @@ func (e *Engine) Use(mw ...Middleware) *Engine {
 	next := &engineState{
 		matchers:    cur.matchers,
 		middlewares: append(append([]Middleware(nil), cur.middlewares...), mw...),
+		authorizer:  cur.authorizer,
+		errs:        cur.errs,
 	}
 	e.state.Store(next)
 	return e
+}
+
+// SetAuthorizer 注入权限判定器。
+func (e *Engine) SetAuthorizer(a Authorizer) *Engine {
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	e.state.Store(&engineState{
+		matchers:    cur.matchers,
+		middlewares: cur.middlewares,
+		authorizer:  a,
+		errs:        cur.errs,
+	})
+	return e
+}
+
+// Validate 返回注册阶段记录的定义错误。
+func (e *Engine) Validate() error {
+	cur := e.state.Load().(*engineState)
+	return errors.Join(cur.errs...)
 }
 
 func (e *Engine) register(m *Matcher) {
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
+	if m.err != nil {
+		errs := append(append([]error(nil), cur.errs...), m.err)
+		e.state.Store(&engineState{matchers: cur.matchers, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: errs})
+		return
+	}
 	matchers := append([]*Matcher(nil), cur.matchers...)
 	m.ensureID(len(matchers))
 	matchers = append(matchers, m)
 	sort.SliceStable(matchers, func(i, j int) bool {
 		return matchers[i].priority < matchers[j].priority
 	})
-	e.state.Store(&engineState{matchers: matchers, middlewares: cur.middlewares})
+	e.state.Store(&engineState{matchers: matchers, middlewares: cur.middlewares, authorizer: cur.authorizer, errs: cur.errs})
 }
 
-// Process 同步执行所有命中的 matcher。
+// Process 同步执行所有命中的 matcher；Block 的 matcher 执行后停止后续匹配。
 func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	state := e.state.Load().(*engineState)
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
 	var errs []error
 	for _, m := range state.matchers {
-		if m.handler == nil || !m.match(base) {
+		if m.handler == nil {
 			continue
 		}
-		c := base.forHandler(m.id)
-		chain := compose(m.handler, state.middlewares)
-		if err := invoke(c, chain); err != nil {
-			var he *HandlerError
-			if errors.As(err, &he) {
-				errs = append(errs, err)
+		inv, ok := m.match(base)
+		if !ok {
+			continue
+		}
+		if len(m.perms) > 0 {
+			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
+			if !authorized {
+				if m.denied != nil {
+					c := base.forHandler(m.id)
+					c.inv = inv
+					c.def = m.def
+					if err := invoke(c, m.denied); err != nil {
+						errs = append(errs, handlerError(m, ev, err))
+					}
+				}
 				continue
 			}
-			errs = append(errs, &HandlerError{
-				MatcherID: m.id,
-				EventID:   ev.ID,
-				Err:       err,
-			})
+		}
+		c := base.forHandler(m.id)
+		c.inv = inv
+		c.def = m.def
+		chain := compose(m.handler, append(append([]Middleware(nil), m.mws...), state.middlewares...))
+		if err := invoke(c, chain); err != nil {
+			errs = append(errs, handlerError(m, ev, err))
+		}
+		if m.block {
+			break
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func handlerError(m *Matcher, ev event.Event, err error) error {
+	var he *HandlerError
+	if errors.As(err, &he) {
+		return err
+	}
+	return &HandlerError{
+		MatcherID: m.id,
+		EventID:   ev.ID,
+		Err:       err,
+	}
 }
 
 func compose(h Handler, mws []Middleware) Handler {
@@ -133,6 +202,63 @@ func invoke(c *Context, h Handler) (err error) {
 }
 
 type emitterKey struct{}
+
+// CommandInfo 是 Engine 暴露的命令元数据，供 /help 与 admin 使用。
+type CommandInfo struct {
+	Name        string               `json:"name"`
+	Aliases     []string             `json:"aliases,omitempty"`
+	Prefix      string               `json:"prefix,omitempty"`
+	Usage       string               `json:"usage,omitempty"`
+	Summary     string               `json:"summary,omitempty"`
+	Description string               `json:"description,omitempty"`
+	Category    string               `json:"category,omitempty"`
+	Permissions []string             `json:"permissions,omitempty"`
+	Hidden      bool                 `json:"hidden,omitempty"`
+	Subcommands []command.Subcommand `json:"subcommands,omitempty"`
+	MatcherID   string               `json:"matcher_id"`
+}
+
+// Commands 返回已注册命令的元数据快照（按 category/name 排序）。
+func (e *Engine) Commands() []CommandInfo {
+	state := e.state.Load().(*engineState)
+	out := make([]CommandInfo, 0, len(state.matchers))
+	for _, m := range state.matchers {
+		if m.handler == nil {
+			continue
+		}
+		switch {
+		case m.def != nil:
+			out = append(out, CommandInfo{
+				Name:        m.def.Name,
+				Aliases:     append([]string(nil), m.def.Aliases...),
+				Prefix:      m.prefix,
+				Usage:       m.def.Usage,
+				Summary:     m.def.Summary,
+				Description: m.def.Description,
+				Category:    m.def.Category,
+				Permissions: append([]string(nil), m.def.Permissions...),
+				Hidden:      m.def.Hidden,
+				Subcommands: append([]command.Subcommand(nil), m.def.Subcommands...),
+				MatcherID:   m.id,
+			})
+		case m.command != "":
+			out = append(out, CommandInfo{
+				Name:        m.command,
+				Prefix:      "/",
+				Usage:       "/" + m.command,
+				Permissions: append([]string(nil), m.perms...),
+				MatcherID:   m.id,
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Category == out[j].Category {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Category < out[j].Category
+	})
+	return out
+}
 
 // WithEmitter 把 effect.Emitter 注入 context，供 Engine.Process 使用。
 func WithEmitter(ctx context.Context, emitter effect.Emitter) context.Context {

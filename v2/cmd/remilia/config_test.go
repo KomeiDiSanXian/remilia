@@ -101,6 +101,7 @@ ha:
 ` + base, false},
 		{"node-etcd-redis", `
 version: 1
+state: {backend: redis}
 ha:
   mode: node
   lease: {backend: etcd, endpoints: ["127.0.0.1:2379"]}
@@ -109,6 +110,7 @@ ha:
 ` + base, true},
 		{"node-local-spool", `
 version: 1
+state: {backend: redis}
 ha:
   mode: node
   lease: {backend: etcd, endpoints: ["127.0.0.1:2379"]}
@@ -125,6 +127,7 @@ ha:
 ` + base, false},
 		{"node-redis-unsafe", `
 version: 1
+state: {backend: redis}
 ha:
   mode: node
   profile: standard
@@ -217,5 +220,41 @@ accounts:
 	}
 	if cfg.Admin.Token != "s3cret" || cfg.Accounts[0].OneBot.Token != "s3cret" {
 		t.Fatalf("env not expanded: admin=%q onebot=%q", cfg.Admin.Token, cfg.Accounts[0].OneBot.Token)
+	}
+}
+
+func TestLoadConfigTelegramAccount(t *testing.T) {
+	path := writeConfig(t, `
+state:
+  backend: file
+  dir: data/state
+accounts:
+  - platform: telegram
+    account: "123"
+    telegram:
+      token: "tok"
+      poll_timeout: 5s
+    state_dir: data/tg/state
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Accounts[0].Telegram.PollTimeout != "5s" {
+		t.Fatalf("poll timeout = %q", cfg.Accounts[0].Telegram.PollTimeout)
+	}
+	if cfg.State.Backend != "file" || cfg.Accounts[0].StateDir == "" {
+		t.Fatalf("state = %+v account = %+v", cfg.State, cfg.Accounts[0])
+	}
+}
+
+func TestLoadConfigTelegramRequiresToken(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - platform: telegram
+    account: "123"
+`)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("missing telegram token should fail")
 	}
 }

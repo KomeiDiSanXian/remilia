@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -540,5 +541,86 @@ func TestContextGenerationsAndResolverSwap(t *testing.T) {
 	}
 	if dep.Injected != node1.Generation() || dep.Current != node2.Generation() {
 		t.Fatalf("generations = %d/%d, want %d/%d", dep.Injected, dep.Current, node1.Generation(), node2.Generation())
+	}
+}
+
+func TestHostPluginConfigLoggerAndDisable(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	var seen map[string]any
+	var loggerOK bool
+	factory := func(name string) Factory {
+		return func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest(name, ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					if name == "a" {
+						seen = pctx.Config
+						loggerOK = pctx.Logger != nil && pctx.Logger.Enabled(ctx, slog.LevelInfo)
+					}
+					return name, nil
+				},
+			}
+		}
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := reg.Register(factory(name)); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{
+		Scope:    ScopeAccount,
+		Account:  &account,
+		Registry: reg,
+		Config:   map[string]map[string]any{"a": {"owner": "42"}},
+		Disabled: map[string]bool{"b": true},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+	if seen["owner"] != "42" {
+		t.Fatalf("config = %+v", seen)
+	}
+	if !loggerOK {
+		t.Fatal("logger missing or disabled")
+	}
+	if _, ok := h.Get("b"); ok {
+		t.Fatal("disabled plugin should not start")
+	}
+}
+
+func TestHostRejectsDependencyOnDisabledPlugin(t *testing.T) {
+	reg := NewRegistry()
+	factory := func(name string, deps ...string) Factory {
+		return func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest(name, ScopeAccount, deps...),
+				Setup:    func(*Context) (any, error) { return name, nil },
+			}
+		}
+	}
+	if err := reg.Register(factory("a", "b")); err != nil {
+		t.Fatalf("Register a: %v", err)
+	}
+	if err := reg.Register(factory("b")); err != nil {
+		t.Fatalf("Register b: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{
+		Scope:    ScopeAccount,
+		Account:  &account,
+		Registry: reg,
+		Disabled: map[string]bool{"b": true},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err == nil {
+		t.Fatal("dependency on disabled plugin should fail")
 	}
 }
