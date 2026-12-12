@@ -18,17 +18,17 @@ $out = Join-Path $repo $OutDir
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 $files = @(
-    "core/engine/parity_bench_test.go",
-    "core/permission/parity_bench_test.go",
-    "core/fsm/parity_bench_test.go",
-    "command/parity_bench_test.go",
-    "infra/kv/parity_bench_test.go",
-    "infra/storage/parity_bench_test.go",
-    "platform/onebot/parity_bench_test.go"
+    @{ src = "core/engine/parity_bench_test.go.txt"; dst = "core/engine/parity_bench_test.go" },
+    @{ src = "core/permission/parity_bench_test.go.txt"; dst = "core/permission/parity_bench_test.go" },
+    @{ src = "core/fsm/parity_bench_test.go.txt"; dst = "core/fsm/parity_bench_test.go" },
+    @{ src = "command/parity_bench_test.go.txt"; dst = "command/parity_bench_test.go" },
+    @{ src = "infra/kv/parity_bench_test.go.txt"; dst = "infra/kv/parity_bench_test.go" },
+    @{ src = "infra/storage/parity_bench_test.go.txt"; dst = "infra/storage/parity_bench_test.go" },
+    @{ src = "platform/onebot/parity_bench_test.go.txt"; dst = "platform/onebot/parity_bench_test.go" }
 )
-foreach ($rel in $files) {
-    $src = Join-Path (Join-Path $PSScriptRoot "v1") $rel
-    $dst = Join-Path $v1 $rel
+foreach ($f in $files) {
+    $src = Join-Path (Join-Path $PSScriptRoot "v1") $f.src
+    $dst = Join-Path $v1 $f.dst
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
     Copy-Item -Force $src $dst
 }
