@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // 配置类型已移到 internal/app，供 cmd/remilia-replay 等入口复用（#231）。
@@ -36,6 +37,7 @@ type (
 	OutboxConfig        = app.OutboxConfig
 	LeaseConfig         = app.LeaseConfig
 	SpoolConfig         = app.SpoolConfig
+	PluginTrustConfig   = trust.Config
 )
 
 // LoadConfig 读取并校验 v2 配置。

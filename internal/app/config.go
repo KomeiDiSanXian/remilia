@@ -20,6 +20,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // Config 是 v2 节点/账号配置。
@@ -36,6 +37,9 @@ type Config struct {
 	Admin         AdminConfig               `yaml:"admin"`
 	Observability ObservabilityConfig       `yaml:"observability"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
+	// PluginTrust 对应 plugins.trust（#239）。该键是保留名，不是插件配置，
+	// 在 ParseConfig 中从 Plugins 提取后单独校验。
+	PluginTrust trust.Config `yaml:"-"`
 }
 
 // LoggingConfig 是进程日志配置。
@@ -320,11 +324,54 @@ func ParseConfig(data []byte) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
+	if err := extractPluginTrust(&cfg); err != nil {
+		return nil, err
+	}
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// extractPluginTrust 从 plugins 映射中取出保留键 trust。
+//
+// 配置监听器与 --check 共用 ParseConfig；这里拒绝把 trust 当成普通插件名，
+// 避免 plugins.trust 被静默当作插件配置传给 Host。
+func extractPluginTrust(cfg *Config) error {
+	raw, ok := cfg.Plugins["trust"]
+	if !ok {
+		return nil
+	}
+	delete(cfg.Plugins, "trust")
+	if len(raw) == 0 {
+		return nil
+	}
+	data, err := yaml.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("config: plugins.trust: %w", err)
+	}
+	var tc trust.Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&tc); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("config: plugins.trust: %w", err)
+	}
+	if err := tc.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	cfg.PluginTrust = tc
+	return nil
+}
+
+// PluginTrustPolicy 加载 lockfile 并构造运行期信任策略（#239）。
+// 未配置 plugins.trust 时返回 (nil, nil)。
+func (c *Config) PluginTrustPolicy() (*trust.Policy, error) {
+	policy, err := c.PluginTrust.Policy()
+	if err != nil {
+		return nil, fmt.Errorf("config: plugins.trust: %w", err)
+	}
+	return policy, nil
 }
 
 func (c *Config) applyDefaults() {
@@ -759,6 +806,9 @@ func (c *Config) validate() error {
 				return fmt.Errorf("config: plugins.%s.enabled must be a boolean", name)
 			}
 		}
+	}
+	if err := c.PluginTrust.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
 	if c.Admin.Token != "" && c.Admin.Listen == "" {
 		return errors.New("config: admin.token requires admin.listen")

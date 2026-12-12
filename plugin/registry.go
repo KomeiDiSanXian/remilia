@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // Registry 保存插件工厂与 Manifest。
@@ -13,6 +15,8 @@ type Registry struct {
 	factories map[string]Factory
 	manifests map[string]Manifest
 	deps      map[string]manifestDeps
+	// trust 为 nil 时不启用供应链校验（builtin/native 注册不受影响）。
+	trust *trust.Policy
 }
 
 // NewRegistry 创建空注册表。
@@ -24,10 +28,57 @@ func NewRegistry() *Registry {
 	}
 }
 
+// SetTrustPolicy 设置插件供应链信任策略（#239）。
+//
+// policy 为 nil 表示关闭校验。builtin/native 由构建过程信任，注册时始终
+// 绕过验签；wasm/process 在策略存在时必须在 lockfile 中有匹配条目。
+func (r *Registry) SetTrustPolicy(policy *trust.Policy) {
+	r.mu.Lock()
+	r.trust = policy
+	r.mu.Unlock()
+}
+
+// TrustPolicy 返回当前信任策略；未配置时为 nil。
+func (r *Registry) TrustPolicy() *trust.Policy {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.trust
+}
+
+// Verify 在加载外部插件代码（wasm/process）之前校验 manifest、artifact 与
+// lockfile 签名。builtin/native 直接返回 nil。
+//
+// 这是 #186 的加载门禁：校验失败时调用方不得实例化或执行外部代码。
+func (r *Registry) Verify(desc *Descriptor, artifact []byte) error {
+	if desc == nil {
+		return errors.New("plugin: nil descriptor")
+	}
+	if err := desc.Manifest.Validate(); err != nil {
+		return err
+	}
+	switch desc.Manifest.Source {
+	case SourceBuiltin, SourceNative:
+		return nil
+	case SourceWASM, SourceProcess:
+		policy := r.TrustPolicy()
+		if policy == nil {
+			return fmt.Errorf("plugin %s: %w", desc.Manifest.Name, trust.ErrNoPolicy)
+		}
+		if err := policy.VerifyDescriptor(trustDescriptor(desc.Manifest), desc.Manifest, artifact); err != nil {
+			return fmt.Errorf("plugin %s: %w", desc.Manifest.Name, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("plugin %s: invalid source %q", desc.Manifest.Name, desc.Manifest.Source)
+	}
+}
+
 // Register 注册一个工厂；会调用一次工厂校验 Manifest（工厂必须无副作用）。
 //
 // 注册阶段会快速失败：Manifest 组合非法、依赖声明语法错误（含版本约束）、
-// ConfigSchema 定义非法都会直接返回错误。
+// ConfigSchema 定义非法都会直接返回错误。配置了信任策略时，wasm/process
+// 还会按 lockfile 校验 manifest 签名；artifact 字节的校验在 Registry.Verify
+// 或加载器执行前完成（注册阶段拿不到制品）。
 func (r *Registry) Register(f Factory) error {
 	if f == nil {
 		return errors.New("plugin: nil factory")
@@ -38,6 +89,13 @@ func (r *Registry) Register(f Factory) error {
 	}
 	if err := d.Manifest.Validate(); err != nil {
 		return err
+	}
+	if d.Manifest.Source == SourceWASM || d.Manifest.Source == SourceProcess {
+		if policy := r.TrustPolicy(); policy != nil {
+			if err := policy.VerifyDescriptor(trustDescriptor(d.Manifest), d.Manifest, nil); err != nil {
+				return fmt.Errorf("plugin %s: %w", d.Manifest.Name, err)
+			}
+		}
 	}
 	required, optional, err := d.Manifest.Dependencies()
 	if err != nil {
@@ -99,6 +157,11 @@ func (r *Registry) factory(name string) (Factory, bool) {
 	defer r.mu.RUnlock()
 	f, ok := r.factories[name]
 	return f, ok
+}
+
+// trustDescriptor 把 Manifest 投影为 trust 包需要的标识（避免 trust 导入 plugin）。
+func trustDescriptor(m Manifest) trust.Descriptor {
+	return trust.Descriptor{Name: m.Name, Version: m.Version, Source: string(m.Source)}
 }
 
 func scopeAllows(dependent, dependency Scope) bool {

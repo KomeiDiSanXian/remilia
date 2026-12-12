@@ -163,6 +163,17 @@ i18n:
   # dir: ./locales         # <locale>.yaml
 
 plugins:
+  # #239 插件供应链信任策略。trust 是保留键，不是插件名。
+  # 启用后 wasm/process 插件必须在 lockfile 中有匹配条目；builtin/native
+  # 由构建过程信任（仍用 pluginlint 检查版本/manifest 漂移）。
+  # 签名流程见 docs/06-plugins/SUPPLY_CHAIN.md。
+  # trust:
+  #   keys:
+  #     - id: deploy-2026
+  #       public_key: "base64-ed25519-public-key"
+  #   revoked: ["deploy-2025"]
+  #   lockfile: plugin.lock
+  #   require_signature: true
   # permission:
   #   owners: ["10000"]
   #   admins: ["10001"]
