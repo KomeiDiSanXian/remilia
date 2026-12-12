@@ -66,12 +66,26 @@ accounts:
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
 
-  # 企业微信智能机器人（webhook）示例：
+  # 企业微信智能机器人（推荐长连接）示例：
   # - tenant: default
   #   platform: wechat
   #   account: "botid"
   #   wechat:
   #     bot_id: "${WECHAT_BOT_ID}"
+  #     mode: ws                     # ws | webhook
+  #     secret: "${WECHAT_SECRET}"   # 长连接专用密钥
+  #     endpoint: "wss://openws.work.weixin.qq.com"
+  #     reconnect_delay: "3s"
+  #     max_reconnect: 0             # 0 = 无限
+  #     dial_timeout: "10s"
+  #
+  # URL 回调模式（无媒体上传）：
+  # - tenant: default
+  #   platform: wechat
+  #   account: "botid"
+  #   wechat:
+  #     bot_id: "${WECHAT_BOT_ID}"
+  #     mode: webhook
   #     token: "${WECHAT_TOKEN}"
   #     encoding_aes_key: "${WECHAT_ENCODING_AES_KEY}"
   #     listen: "0.0.0.0:8082"

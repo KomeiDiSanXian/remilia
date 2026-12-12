@@ -258,3 +258,47 @@ accounts:
 		t.Fatal("missing telegram token should fail")
 	}
 }
+
+func TestLoadConfigWeChatModes(t *testing.T) {
+	ws := writeConfig(t, `
+accounts:
+  - platform: wechat
+    account: "bot"
+    wechat:
+      bot_id: bot
+      secret: s
+    state_dir: data/wechat/state
+`)
+	cfg, err := LoadConfig(ws)
+	if err != nil {
+		t.Fatalf("ws config: %v", err)
+	}
+	if cfg.Accounts[0].WeChat.Secret != "s" {
+		t.Fatalf("wechat = %+v", cfg.Accounts[0].WeChat)
+	}
+	missingSecret := writeConfig(t, `
+accounts:
+  - platform: wechat
+    account: "bot"
+    wechat:
+      bot_id: bot
+      mode: ws
+`)
+	if _, err := LoadConfig(missingSecret); err == nil {
+		t.Fatal("ws mode without secret should fail")
+	}
+	webhook := writeConfig(t, `
+accounts:
+  - platform: wechat
+    account: "bot"
+    wechat:
+      bot_id: bot
+      mode: webhook
+      token: t
+      encoding_aes_key: 0123456789012345678901234567890123456789012
+      listen: 127.0.0.1:0
+`)
+	if _, err := LoadConfig(webhook); err != nil {
+		t.Fatalf("webhook config: %v", err)
+	}
+}

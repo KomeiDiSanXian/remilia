@@ -21,15 +21,17 @@
 - **内置插件**：新增 `/help`（分类、别名、权限、子命令详情）、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`、`subscription`、`jobs`、`lang`、`logviewer`、`admin`、`dice`、`pluginctrl`，以及权限管理命令。
 - **Telegram**：新增 `transport/telegram` long polling 适配器，支持 message/edited/callback/成员事件，发送/编辑/撤回/回应，offset 在 spool 落盘后才推进。
 - **Discord / Satori / Milky**：新增对应 `transport` 适配器（message/guild/member/reaction，send/edit/delete/react）。
-- **QQ 官方**：新增 webhook 适配器（Ed25519 校验、op=13 回调验证、passive `msg_id`/`msg_seq`/`event_id`、令牌自动刷新、群/单聊/频道文本与撤回）。
-- **企业微信**：新增 webhook 适配器（AES-256-CBC 验签/解密、`response_url` 被动回复、1 小时窗口、文本/图片/文件入站）。
+- **QQ 官方**：新增 webhook 适配器（Ed25519 校验、op=13 回调验证、passive `msg_id`/`msg_seq`/`event_id`、令牌自动刷新、群/单聊/频道文本与撤回）；本地大文件走 `upload_prepare` 分片上传（≤100MB）。
+- **企业微信**：支持长连接（默认）与 webhook。长连接含订阅、30s 心跳、指数退避重连、被踢下线停止重连；`req_id` 回复授权；素材按 512KB 分片上传换 `media_id`。webhook 模式为 AES-256-CBC 验签/解密 + `response_url` 被动回复，不支持上传。
 - **OneBot**：支持 notice/request（撤回、入群、退群、管理员变更、好友添加、poke、请求）、正向/反向 WS 与 `http_post`（HMAC-SHA1），新增 `delete_msg` 动作与 receipt 合成。
 - **限流错误**：`transport.RateLimitedError` 携带 `RetryAfter`，outbox 会按平台建议延迟重试。
 - **i18n / middleware**：新增 locale bundle、用户 locale 持久化与 `middleware.Cooldown`。
 - **OneBot `http_post`**：事件回调 + HMAC 签名、HTTP API 发送。
 - **antispam / remind**：高频发言撤回提示、持久化一次性提醒（scheduler + Emitter）。
-- **本地媒体**：`event.Segment.Extra["file_path"]` 约定；OneBot 直接使用文件路径，Telegram 以 multipart 发送图片/文件，Discord 以附件发送，QQ 官方走 `/files` 上传 + `msg_type=7` 富媒体消息。避免把二进制写入 WAL/outbox。企业微信 webhook 模式不支持上传/媒体消息。
+- **本地媒体**：`event.Segment.Extra["file_path"]` 约定；OneBot 直接使用文件路径，Telegram 以 multipart 发送图片/文件，Discord 以附件发送，QQ 官方走 `/files` 直传或分片上传 + `msg_type=7` 富媒体消息，企业微信长连接走分片上传 + `media_id`。避免把二进制写入 WAL/outbox。企业微信 webhook 模式不支持上传/媒体消息。
 - **v1 数据导入**：新增 `remilia-import`，导入 v1 permission/ACL 的 SQLite 数据到 v2 file state（`user_roles`、`user_permissions`、ACL 黑名单）。
+- **切换/回滚演练**：新增 `scripts/cutover-drill.ps1` 与 `V2_CUTOVER_DRILL.md`，覆盖 importer、v2 启动/`/ping`、异常退出重启、v1 数据只读隔离；2026-12-12 本地演练 PASS。
+- **性能**：`engine.Process` 增加 per-event 命令解析缓存，400 命令场景约 6.5µs；单命令热路径约 1.6µs / 20 allocs。
 
 ### 修复
 

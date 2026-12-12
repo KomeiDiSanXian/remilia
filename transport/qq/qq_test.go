@@ -1,12 +1,16 @@
 package qq
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +225,91 @@ func TestSendErrorAndTokenRefresh(t *testing.T) {
 	fake.mu.Unlock()
 	if tokens < 2 {
 		t.Fatalf("token requests = %d", tokens)
+	}
+}
+
+func TestChunkedUploadForLargeFile(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		prepared  map[string]any
+		mergeBody map[string]any
+		finishes  []map[string]any
+		putSizes  []int
+		srv       *httptest.Server
+	)
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getAppAccessToken"):
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":"7200"}`))
+		case strings.HasSuffix(r.URL.Path, "/upload_prepare"):
+			raw, _ := io.ReadAll(r.Body)
+			_ = jsonx.Unmarshal(raw, &prepared)
+			_, _ = w.Write([]byte(`{"upload_id":"up-1","block_size":3145728,"parts":[{"index":1,"presigned_url":"` + srv.URL + `/oss/1"},{"index":2,"presigned_url":"` + srv.URL + `/oss/2"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/oss/"):
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			putSizes = append(putSizes, len(raw))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/upload_part_finish"):
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = jsonx.Unmarshal(raw, &body)
+			mu.Lock()
+			finishes = append(finishes, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/files"):
+			raw, _ := io.ReadAll(r.Body)
+			_ = jsonx.Unmarshal(raw, &mergeBody)
+			_, _ = w.Write([]byte(`{"file_info":"fi-chunk"}`))
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			_, _ = w.Write([]byte(`{"id":"m-2"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:   "app", AppSecret: "secret", BaseURL: srv.URL, TokenURL: srv.URL + "/app/getAppAccessToken", ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "big.bin")
+	data := bytes.Repeat([]byte("x"), 5<<20+1)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	a.putTicket("r", "mid-2", "", time.Minute)
+	raw, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentFile, Name: "big.bin", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(path))}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := a.Send(context.Background(), raw); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if prepared["file_size"] != "5242881" || prepared["file_name"] != "big.bin" {
+		t.Fatalf("prepare = %+v", prepared)
+	}
+	if mergeBody["upload_id"] != "up-1" || mergeBody["file_type"] != float64(4) {
+		t.Fatalf("merge = %+v", mergeBody)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(putSizes) != 2 || putSizes[0] != 3145728 || putSizes[1] != 2097153 {
+		t.Fatalf("put sizes = %+v", putSizes)
+	}
+	if len(finishes) != 2 || finishes[0]["part_index"] != float64(1) || finishes[1]["part_index"] != float64(2) {
+		t.Fatalf("finishes = %+v", finishes)
 	}
 }
 

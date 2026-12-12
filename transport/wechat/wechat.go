@@ -1,7 +1,11 @@
-// Package wechat 是 v2 的企业微信智能机器人适配器（URL 回调模式）。
+// Package wechat 是 v2 的企业微信智能机器人适配器。
 //
-// 入站：企业微信 AES-256-CBC 回调（msg_signature 校验 + 解密），
-// 出站：response_url 被动回复（一次一小时内有效），窗口过期返回
+// 入站：
+//   - 长连接（默认）：WebSocket + aibot_subscribe，30s 心跳，断线指数退避；
+//   - URL 回调：企业微信 AES-256-CBC 回调（msg_signature 校验 + 解密）。
+//
+// 出站：长连接用回调帧的 req_id 回复，支持 512KB 分片素材上传换 media_id；
+// URL 回调用 response_url 被动回复（一次一小时内有效）。窗口过期返回
 // effect.ErrReplyWindowExpired，交给 outbox 的 reply_policy 处理。
 package wechat
 
@@ -21,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -38,22 +43,54 @@ const (
 	randomPrefixLen   = 16
 	msgLenFieldLen    = 4
 	passiveTTL        = time.Hour
+	// ModeWS 长连接：适配器主动连接企业微信，支持素材上传与主动推送。
+	ModeWS = "ws"
+	// ModeWebhook URL 回调：需要公网地址与回调加解密，不支持素材上传。
+	ModeWebhook = "webhook"
 )
 
-// Config 是 WeChat 智能机器人配置（webhook 模式）。
+// Config 是 WeChat 智能机器人配置。
 type Config struct {
 	Account identity.AccountRef
 	BotID   string
-	Token   string
-	// EncodingAESKey 是 43 位 Base64（可带 =）。
+	// Mode 为 "ws" 或 "webhook"；留空时按凭证推断：配置 Secret 用 ws，
+	// 否则用 webhook。
+	Mode string
+	// Secret 是长连接专用密钥（ws 模式必填）。
+	Secret string
+	// Token / EncodingAESKey 只用于 webhook 模式。
+	Token          string
 	EncodingAESKey string
-	ListenAddr     string
+	// Endpoint 是长连接地址，默认 wss://openws.work.weixin.qq.com。
+	Endpoint string
+	// ListenAddr 是 webhook 监听地址，如 127.0.0.1:8081。
+	ListenAddr string
 	// Path 默认 /wechat/webhook。
 	Path string
-	// HTTPClient 可选（response_url 回复）。
+	// HTTPClient 可选（response_url 回复、媒体下载）。
 	HTTPClient *http.Client
 	// EventBufferSize 默认 128。
 	EventBufferSize int
+	// ReconnectDelay 是长连接初始重连退避，默认 3s。
+	ReconnectDelay time.Duration
+	// MaxReconnect 是连续重连次数上限，0 表示无限。
+	MaxReconnect int
+	// DialTimeout 默认 10s。
+	DialTimeout time.Duration
+	// RequestTimeout 是单次信令等待回执的超时，默认 15s。
+	RequestTimeout time.Duration
+}
+
+// ResolveMode 返回实际接入方式。
+func (c Config) ResolveMode() string {
+	switch c.Mode {
+	case ModeWS, ModeWebhook:
+		return c.Mode
+	}
+	if c.Secret != "" {
+		return ModeWS
+	}
+	return ModeWebhook
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -61,14 +98,25 @@ type Adapter struct {
 	cfg    Config
 	crypt  *wxCrypt
 	client *http.Client
+	mode   string
 
-	mu      sync.Mutex
-	server  *http.Server
-	ln      net.Listener
-	events  chan transport.Delivery
-	closed  bool
-	tickets map[string]string
-	expires map[string]time.Time
+	mu        sync.Mutex
+	server    *http.Server
+	ln        net.Listener
+	events    chan transport.Delivery
+	closed    bool
+	connected bool
+	ws        *wsClient
+	runCancel context.CancelFunc
+	kicked    bool
+	done      chan struct{}
+	tickets   map[string]*replyTicket
+}
+
+type replyTicket struct {
+	url     string
+	reqID   string
+	expires time.Time
 }
 
 // New 校验配置并创建适配器。
@@ -76,52 +124,109 @@ func New(cfg Config) (*Adapter, error) {
 	if err := cfg.Account.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Token == "" || cfg.EncodingAESKey == "" {
-		return nil, errors.New("wechat: token and encoding_aes_key are required")
+	if cfg.BotID == "" {
+		return nil, errors.New("wechat: bot_id is required")
 	}
-	if cfg.ListenAddr == "" {
-		return nil, errors.New("wechat: listen is required")
+	cfg.Mode = cfg.ResolveMode()
+	var crypt *wxCrypt
+	if cfg.Mode == ModeWebhook {
+		if cfg.Token == "" || cfg.EncodingAESKey == "" {
+			return nil, errors.New("wechat: token and encoding_aes_key are required in webhook mode")
+		}
+		if cfg.ListenAddr == "" {
+			return nil, errors.New("wechat: listen is required in webhook mode")
+		}
+		var err error
+		crypt, err = newWXCrypt(cfg.Token, cfg.EncodingAESKey)
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg.Secret == "" {
+		return nil, errors.New("wechat: secret is required in ws mode")
 	}
 	if cfg.Path == "" {
 		cfg.Path = "/wechat/webhook"
 	}
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = defaultWSEndpoint
+	}
+	if cfg.ReconnectDelay <= 0 {
+		cfg.ReconnectDelay = 3 * time.Second
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = defaultDial
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = defaultRequest
+	}
 	if cfg.EventBufferSize <= 0 {
 		cfg.EventBufferSize = 128
 	}
-	crypt, err := newWXCrypt(cfg.Token, cfg.EncodingAESKey)
-	if err != nil {
-		return nil, err
-	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Adapter{
-		cfg: cfg, crypt: crypt, client: client,
+		cfg: cfg, crypt: crypt, client: client, mode: cfg.Mode,
 		events:  make(chan transport.Delivery, cfg.EventBufferSize),
-		tickets: make(map[string]string),
-		expires: make(map[string]time.Time),
+		tickets: make(map[string]*replyTicket),
+		done:    make(chan struct{}),
 	}, nil
 }
 
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
-// Connect 启动 webhook server。
-func (a *Adapter) Connect(context.Context) error {
+// Connect 启动长连接或 webhook server。
+func (a *Adapter) Connect(ctx context.Context) error {
 	a.mu.Lock()
-	if a.server != nil {
+	if a.connected || a.closed {
 		a.mu.Unlock()
-		return errors.New("wechat: already connected")
+		return errors.New("wechat: already connected or closed")
 	}
+	a.connected = true
+	mode := a.mode
+	a.mu.Unlock()
+
+	if mode == ModeWS {
+		runCtx, cancel := context.WithCancel(context.Background())
+		a.mu.Lock()
+		a.runCancel = cancel
+		a.mu.Unlock()
+		ready := make(chan error, 1)
+		go a.runWS(runCtx, ready)
+		select {
+		case err := <-ready:
+			if err != nil {
+				cancel()
+				a.mu.Lock()
+				a.connected = false
+				a.runCancel = nil
+				a.mu.Unlock()
+				return err
+			}
+			return nil
+		case <-ctx.Done():
+			cancel()
+			a.mu.Lock()
+			a.connected = false
+			a.runCancel = nil
+			a.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
 	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
 	if err != nil {
+		a.mu.Lock()
+		a.connected = false
 		a.mu.Unlock()
 		return fmt.Errorf("wechat: listen: %w", err)
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.mu.Lock()
 	a.server = srv
 	a.ln = ln
 	a.mu.Unlock()
@@ -168,14 +273,22 @@ func (a *Adapter) Limits() transport.RateLimits {
 
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
-	return transport.Capabilities{
+	caps := transport.Capabilities{
 		Actions:      transport.CapSend,
 		MaxTextBytes: 20480,
 		Passive:      transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
 	}
+	if a.mode == ModeWS {
+		caps.MaxMediaBytes = 20 << 20
+		caps.MediaUpload = true
+	}
+	return caps
 }
 
-// Close 关闭 server。
+// ResolveMode 返回实际接入方式。
+func (a *Adapter) ResolveMode() string { return a.mode }
+
+// Close 关闭长连接或 webhook server。
 func (a *Adapter) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
@@ -186,7 +299,19 @@ func (a *Adapter) Close(ctx context.Context) error {
 	srv := a.server
 	a.server = nil
 	a.ln = nil
+	cancel := a.runCancel
+	a.runCancel = nil
+	ws := a.ws
+	a.ws = nil
+	a.connected = false
 	a.mu.Unlock()
+	close(a.done)
+	if cancel != nil {
+		cancel()
+	}
+	if ws != nil {
+		_ = ws.close()
+	}
 	if srv == nil {
 		return nil
 	}
@@ -233,6 +358,9 @@ type callback struct {
 			} `json:"image"`
 		} `json:"msg_item"`
 	} `json:"mixed"`
+	Event *struct {
+		EventType string `json:"event_type"`
+	} `json:"event"`
 }
 
 func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -297,32 +425,38 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Adapter) putTicket(key, url string) {
+	a.putReplyTicket(key, &replyTicket{url: url})
+}
+
+func (a *Adapter) putWSTicket(key, reqID string) {
+	a.putReplyTicket(key, &replyTicket{reqID: reqID})
+}
+
+func (a *Adapter) putReplyTicket(key string, t *replyTicket) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	for k, exp := range a.expires {
-		if now.After(exp) {
-			delete(a.expires, k)
+	for k, cur := range a.tickets {
+		if now.After(cur.expires) {
 			delete(a.tickets, k)
 		}
 	}
-	a.tickets[key] = url
-	a.expires[key] = now.Add(passiveTTL)
+	t.expires = now.Add(passiveTTL)
+	a.tickets[key] = t
 }
 
-func (a *Adapter) getTicket(key string) (string, bool) {
+func (a *Adapter) getTicket(key string) (url, reqID string, ok bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	url, ok := a.tickets[key]
+	t, ok := a.tickets[key]
 	if !ok {
-		return "", false
+		return "", "", false
 	}
-	if time.Now().After(a.expires[key]) {
+	if time.Now().After(t.expires) {
 		delete(a.tickets, key)
-		delete(a.expires, key)
-		return "", false
+		return "", "", false
 	}
-	return url, true
+	return t.url, t.reqID, true
 }
 
 // Decode 实现 transport.Codec。
@@ -404,22 +538,66 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	if e.Action != effect.ActionSend {
 		return transport.RawCommand{}, fmt.Errorf("wechat: unsupported action %s", e.Action)
 	}
-	url, ok := a.getTicket(e.ReplyTo)
+	url, reqID, ok := a.getTicket(e.ReplyTo)
 	if !ok {
 		return transport.RawCommand{}, effect.ErrReplyWindowExpired
 	}
 	text := textOf(e.Message.Segments)
-	if text == "" {
+	mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
+	if text == "" && mediaType == "" {
 		return transport.RawCommand{}, errors.New("wechat: empty content")
 	}
-	body, err := jsonx.Marshal(map[string]any{
-		"msgtype":  "markdown",
-		"markdown": map[string]string{"content": text},
-	})
-	if err != nil {
-		return transport.RawCommand{}, err
+	if a.mode != ModeWS && mediaType != "" {
+		return transport.RawCommand{}, errors.New("wechat: media requires ws mode")
 	}
-	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: body, Headers: map[string]string{"response_url": url}}, nil
+	headers := map[string]string{}
+	if url != "" {
+		headers["response_url"] = url
+	}
+	if reqID != "" {
+		headers["reply_req_id"] = reqID
+	}
+	if mediaType != "" {
+		headers["media_type"] = mediaType
+		headers["media_name"] = mediaName
+		if mediaURL != "" {
+			headers["media_url"] = mediaURL
+		}
+		if mediaPath != "" {
+			headers["media_path"] = mediaPath
+		}
+	}
+	var payload []byte
+	if text != "" {
+		var err error
+		payload, err = jsonx.Marshal(map[string]any{
+			"msgtype":  "markdown",
+			"markdown": map[string]string{"content": text},
+		})
+		if err != nil {
+			return transport.RawCommand{}, err
+		}
+	}
+	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload, Headers: headers}, nil
+}
+
+func mediaOf(segs []event.Segment) (kind, url, path, name string) {
+	for _, s := range segs {
+		switch s.Type {
+		case event.SegmentImage:
+			kind = "image"
+		case event.SegmentAudio:
+			kind = "voice"
+		case event.SegmentVideo:
+			kind = "video"
+		case event.SegmentFile:
+			kind = "file"
+		default:
+			continue
+		}
+		return kind, s.URL, event.SegmentFilePath(s), s.Name
+	}
+	return "", "", "", ""
 }
 
 func textOf(segs []event.Segment) string {
@@ -437,11 +615,81 @@ func textOf(segs []event.Segment) string {
 
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
-	url := cmd.Headers["response_url"]
-	if url == "" {
-		return "", errors.New("wechat: missing response_url")
+	if url := cmd.Headers["response_url"]; url != "" {
+		if len(cmd.Payload) == 0 {
+			return "", errors.New("wechat: empty payload")
+		}
+		return a.sendWebhook(ctx, url, cmd.Payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(cmd.Payload))
+	reqID := cmd.Headers["reply_req_id"]
+	if reqID == "" {
+		return "", errors.New("wechat: missing reply ticket")
+	}
+	client := a.currentWS()
+	if client == nil {
+		return "", errors.New("wechat: long connection is not ready")
+	}
+	if mediaType := cmd.Headers["media_type"]; mediaType != "" {
+		data, err := a.loadMedia(ctx, cmd.Headers)
+		if err != nil {
+			return "", err
+		}
+		name := cmd.Headers["media_name"]
+		mediaID, err := a.uploadMedia(ctx, mediaType, name, data)
+		if err != nil {
+			return "", err
+		}
+		if err := a.replyWS(ctx, client, reqID, mediaMessage(mediaType, mediaID)); err != nil {
+			return "", err
+		}
+	}
+	if len(cmd.Payload) > 0 {
+		var body any
+		if err := jsonx.Unmarshal(cmd.Payload, &body); err != nil {
+			return "", err
+		}
+		if err := a.replyWS(ctx, client, reqID, body); err != nil {
+			return "", err
+		}
+	}
+	return transport.Receipt("wechat:ok"), nil
+}
+
+func (a *Adapter) loadMedia(ctx context.Context, headers map[string]string) ([]byte, error) {
+	if path := headers["media_path"]; path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("wechat: read media: %w", err)
+		}
+		return data, nil
+	}
+	if url := headers["media_url"]; url != "" {
+		return a.fetchMedia(ctx, url, mediaDownloadLimit)
+	}
+	return nil, errors.New("wechat: media requires url or file_path")
+}
+
+func (a *Adapter) replyWS(ctx context.Context, client *wsClient, reqID string, body any) error {
+	replyCtx, cancel := context.WithTimeout(ctx, a.cfg.RequestTimeout)
+	defer cancel()
+	return client.reply(replyCtx, reqID, cmdRespondMsg, body)
+}
+
+func mediaMessage(kind, mediaID string) map[string]any {
+	switch kind {
+	case "image":
+		return map[string]any{"msgtype": "image", "image": map[string]string{"media_id": mediaID}}
+	case "voice":
+		return map[string]any{"msgtype": "voice", "voice": map[string]string{"media_id": mediaID}}
+	case "video":
+		return map[string]any{"msgtype": "video", "video": map[string]string{"media_id": mediaID}}
+	default:
+		return map[string]any{"msgtype": "file", "file": map[string]string{"media_id": mediaID}}
+	}
+}
+
+func (a *Adapter) sendWebhook(ctx context.Context, url string, payload []byte) (transport.Receipt, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return "", err
 	}

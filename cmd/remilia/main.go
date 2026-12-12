@@ -770,10 +770,16 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 		a, err := wechat.New(wechat.Config{
 			Account:        account,
 			BotID:          ac.WeChat.BotID,
+			Mode:           ac.WeChat.Mode,
+			Secret:         ac.WeChat.Secret,
 			Token:          ac.WeChat.Token,
 			EncodingAESKey: ac.WeChat.EncodingAESKey,
+			Endpoint:       ac.WeChat.Endpoint,
 			ListenAddr:     ac.WeChat.Listen,
 			Path:           ac.WeChat.Path,
+			ReconnectDelay: duration(ac.WeChat.ReconnectDelay),
+			MaxReconnect:   ac.WeChat.MaxReconnect,
+			DialTimeout:    duration(ac.WeChat.DialTimeout),
 		})
 		if err != nil {
 			return nil, nil, nil, err
