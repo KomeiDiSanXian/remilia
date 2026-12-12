@@ -33,7 +33,13 @@ func ev(chat, user, text string, role event.GroupRole) event.Event {
 
 func newHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Host) {
 	t.Helper()
-	st, err := filestore.Open(filestore.Config{Dir: filepath.Join(t.TempDir(), "s")})
+	return newHostAt(t, filepath.Join(t.TempDir(), "s"), cfg)
+}
+
+// newHostAt 与 newHost 相同，但使用指定的 state 目录，便于验证重启后的持久化。
+func newHostAt(t *testing.T, dir string, cfg map[string]any) (*engine.Engine, *plugin.Host) {
+	t.Helper()
+	st, err := filestore.Open(filestore.Config{Dir: dir})
 	if err != nil {
 		t.Fatalf("filestore: %v", err)
 	}
@@ -248,6 +254,417 @@ func TestACLRemoveUserEntry(t *testing.T) {
 	processCommand(t, eng, ctx, "g", "bad", "/ping", event.GroupRoleMember)
 	if got := countText(em, "pong"); got != 1 {
 		t.Fatalf("pong replies after remove-user = %d, want 1", got)
+	}
+}
+
+// aclInstance 返回已启动的 ACL 插件实例。
+func aclInstance(t *testing.T, h *plugin.Host) *Plugin {
+	t.Helper()
+	inst, ok := h.Get("acl")
+	if !ok {
+		t.Fatal("acl plugin is not started")
+	}
+	p, ok := inst.(*Plugin)
+	if !ok {
+		t.Fatalf("acl instance type = %T", inst)
+	}
+	return p
+}
+
+// currentMode 在锁内读取当前用户模式。
+func currentMode(p *Plugin) Mode {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.mode
+}
+
+// storedMode 返回持久化的 acl/mode 值。
+func storedMode(t *testing.T, p *Plugin) string {
+	t.Helper()
+	raw, err := p.store.Get(context.Background(), namespace, modeKey)
+	if err != nil {
+		t.Fatalf("read persisted mode: %v", err)
+	}
+	return string(raw)
+}
+
+// TestACLModeTransitions 覆盖 #165：disabled/blacklist/whitelist 三种用户模式
+// 的拦截语义与 /acl mode 切换、持久化。
+func TestACLModeTransitions(t *testing.T) {
+	eng, h := newHost(t, map[string]any{"deny_users": []any{"bad"}})
+	p := aclInstance(t, h)
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+
+	// 默认黑名单：既有配置无需改动即可继续拦截 deny_users。
+	if got := currentMode(p); got != ModeBlacklist {
+		t.Fatalf("default mode = %s, want blacklist", got)
+	}
+	processCommand(t, eng, ctx, "g", "bad", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("blacklisted user got %d pong replies", got)
+	}
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "good", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("normal user got %d pong replies, want 1", got)
+	}
+
+	// disabled：用户名单不生效。
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode disabled", event.GroupRoleAdmin)
+	if got := currentMode(p); got != ModeDisabled {
+		t.Fatalf("mode after disabled = %s", got)
+	}
+	if got := storedMode(t, p); got != "disabled" {
+		t.Fatalf("persisted mode = %q, want disabled", got)
+	}
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "bad", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("disabled mode blocked user: %d pong replies", got)
+	}
+
+	// 恢复黑名单。
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode blacklist", event.GroupRoleAdmin)
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "bad", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("blacklist restore did not block: %d pong replies", got)
+	}
+
+	// 白名单：名单内用户被允许，未列出用户被拒绝。
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode whitelist", event.GroupRoleAdmin)
+	if got := storedMode(t, p); got != "whitelist" {
+		t.Fatalf("persisted mode = %q, want whitelist", got)
+	}
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "bad", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("whitelisted user got %d pong replies, want 1", got)
+	}
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "good", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("unlisted user got %d pong replies in whitelist mode", got)
+	}
+
+	// 自身消息永不被拦截。
+	self := ev("g", "bot", "/ping", event.GroupRoleMember)
+	self.Sender.IsSelf = true
+	em.effects = nil
+	if err := eng.Process(ctx, self); err != nil {
+		t.Fatalf("Process self: %v", err)
+	}
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("self message got %d pong replies, want 1", got)
+	}
+
+	// #223：未列出的管理员仍可在被拦截状态下执行 /acl。
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode disabled", event.GroupRoleAdmin)
+	if got := countText(em, "ACL 模式已设置为：disabled"); got != 1 {
+		t.Fatalf("blocked admin could not change mode: %+v", em.effects)
+	}
+	if got := currentMode(p); got != ModeDisabled {
+		t.Fatalf("mode after admin rescue = %s", got)
+	}
+
+	// 无参数查看当前模式。
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode", event.GroupRoleAdmin)
+	if got := countText(em, "当前模式：disabled"); got != 1 {
+		t.Fatalf("mode query reply = %+v", em.effects)
+	}
+}
+
+// TestACLWhitelistBlocksUnlisted 覆盖 #165：白名单模式必须拒绝未列出用户，
+// 且 deny-user 在白名单模式下表示移出允许名单。
+func TestACLWhitelistBlocksUnlisted(t *testing.T) {
+	eng, h := newHost(t, nil)
+	p := aclInstance(t, h)
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode whitelist", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl allow-user vip", event.GroupRoleAdmin)
+
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "vip", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("whitelisted vip got %d pong replies, want 1", got)
+	}
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "stranger", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("unlisted stranger got %d pong replies, want 0", got)
+	}
+
+	// 白名单模式下 deny-user 等于移出名单。
+	processCommand(t, eng, ctx, "g", "admin", "/acl deny-user vip", event.GroupRoleAdmin)
+	p.mu.RLock()
+	_, listed := p.users["vip"]
+	p.mu.RUnlock()
+	if listed {
+		t.Fatal("deny-user in whitelist mode did not remove the entry")
+	}
+	if keys := storedACL(t, p); keys["user:vip"] {
+		t.Fatalf("deny-user in whitelist mode left persisted entry: %v", keys)
+	}
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "vip", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("vip got %d pong replies after removal, want 0", got)
+	}
+
+	// stats 反映当前模式与条目数量。
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "admin", "/acl stats", event.GroupRoleAdmin)
+	for _, want := range []string{"ACL 模式：whitelist", "用户条目：0"} {
+		if got := countText(em, want); got != 1 {
+			t.Fatalf("stats missing %q: %+v", want, em.effects)
+		}
+	}
+
+	// 与 v1 Rule 一致：没有发送者 ID 的事件不参与用户模式判断。
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("senderless event got %d pong replies in whitelist mode, want 1", got)
+	}
+}
+
+// TestACLLoadsLegacyUserValue 覆盖 #165：旧版本只写 "1" 的用户条目必须
+// 仍能加载，并可在设置备注后改写为 JSON。
+func TestACLLoadsLegacyUserValue(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "s")
+	st, err := filestore.Open(filestore.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	if err := st.Put(context.Background(), namespace, "user:legacy", []byte("1")); err != nil {
+		t.Fatalf("seed legacy entry: %v", err)
+	}
+
+	eng, h := newHostAt(t, dir, nil)
+	p := aclInstance(t, h)
+	p.mu.RLock()
+	mode := p.mode
+	entry, ok := p.users["legacy"]
+	p.mu.RUnlock()
+	if mode != ModeBlacklist {
+		t.Fatalf("mode = %s, want blacklist", mode)
+	}
+	if !ok || entry.Remark != "" {
+		t.Fatalf("legacy entry = %+v ok=%v", entry, ok)
+	}
+
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	processCommand(t, eng, ctx, "g", "legacy", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("legacy blacklisted user got %d pong replies", got)
+	}
+
+	processCommand(t, eng, ctx, "g", "admin", "/acl remark legacy old", event.GroupRoleAdmin)
+	raw, err := p.store.Get(context.Background(), namespace, "user:legacy")
+	if err != nil {
+		t.Fatalf("read rewritten entry: %v", err)
+	}
+	if !strings.Contains(string(raw), `"remark":"old"`) {
+		t.Fatalf("rewritten legacy entry = %s", raw)
+	}
+}
+
+// TestACLModePersistsAcrossRestart 覆盖 #165：模式、名单与备注必须跨 Host 重启保留。
+func TestACLModePersistsAcrossRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "s")
+	eng1, h1 := newHostAt(t, dir, nil)
+	ctx1 := engine.WithEmitter(context.Background(), &emitter{})
+	processCommand(t, eng1, ctx1, "g", "admin", "/acl mode whitelist", event.GroupRoleAdmin)
+	processCommand(t, eng1, ctx1, "g", "admin", "/acl allow-user vip", event.GroupRoleAdmin)
+	processCommand(t, eng1, ctx1, "g", "admin", "/acl remark vip trusted", event.GroupRoleAdmin)
+	p1 := aclInstance(t, h1)
+	if got := storedMode(t, p1); got != "whitelist" {
+		t.Fatalf("mode before restart = %q", got)
+	}
+	if err := h1.Stop(context.Background()); err != nil {
+		t.Fatalf("stop first host: %v", err)
+	}
+
+	// 新的 Host + 新的 filestore 从磁盘重新加载。
+	eng2, h2 := newHostAt(t, dir, nil)
+	p2 := aclInstance(t, h2)
+	if got := currentMode(p2); got != ModeWhitelist {
+		t.Fatalf("mode after restart = %s, want whitelist", got)
+	}
+	p2.mu.RLock()
+	entry, ok := p2.users["vip"]
+	p2.mu.RUnlock()
+	if !ok {
+		t.Fatal("vip entry lost after restart")
+	}
+	if entry.Remark != "trusted" {
+		t.Fatalf("remark after restart = %q, want trusted", entry.Remark)
+	}
+	if entry.AddedAt.IsZero() {
+		t.Fatal("added_at lost after restart")
+	}
+
+	em := &emitter{}
+	ctx2 := engine.WithEmitter(context.Background(), em)
+	processCommand(t, eng2, ctx2, "g", "vip", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 1 {
+		t.Fatalf("vip got %d pong replies after restart, want 1", got)
+	}
+	em.effects = nil
+	processCommand(t, eng2, ctx2, "g", "stranger", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("stranger got %d pong replies after restart, want 0", got)
+	}
+}
+
+// TestACLConfigSeedsBlacklistMode 覆盖 #165：配置中的 deny_users 在默认
+// 黑名单模式下继续生效，并显式断言模式值。
+func TestACLConfigSeedsBlacklistMode(t *testing.T) {
+	_, h := newHost(t, map[string]any{
+		"deny_users":  []any{"bad"},
+		"deny_chats":  []any{"badchat"},
+		"allow_chats": []any{"okchat"},
+	})
+	p := aclInstance(t, h)
+	p.mu.RLock()
+	mode := p.mode
+	_, user := p.users["bad"]
+	denyChat := p.denyChats["badchat"]
+	allowChat := p.allowChats["okchat"]
+	p.mu.RUnlock()
+	if mode != ModeBlacklist {
+		t.Fatalf("config seeded mode = %s, want blacklist", mode)
+	}
+	if !user || !denyChat || !allowChat {
+		t.Fatalf("config seeding incomplete: user=%v denyChat=%v allowChat=%v", user, denyChat, allowChat)
+	}
+}
+
+// TestACLWhitelistIgnoresConfigDenyUsers 覆盖 #165：白名单模式下不能把
+// 配置里的 deny_users 并入同一份名单，否则拒绝名单会被反转成允许名单。
+func TestACLWhitelistIgnoresConfigDenyUsers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "s")
+	st, err := filestore.Open(filestore.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	if err := st.Put(context.Background(), namespace, modeKey, []byte("whitelist")); err != nil {
+		t.Fatalf("seed mode: %v", err)
+	}
+
+	eng, h := newHostAt(t, dir, map[string]any{"deny_users": []any{"bad"}})
+	p := aclInstance(t, h)
+	p.mu.RLock()
+	mode := p.mode
+	_, listed := p.users["bad"]
+	p.mu.RUnlock()
+	if mode != ModeWhitelist {
+		t.Fatalf("mode = %s, want whitelist", mode)
+	}
+	if listed {
+		t.Fatal("config deny_users must not become whitelist entries")
+	}
+
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	processCommand(t, eng, ctx, "g", "bad", "/ping", event.GroupRoleMember)
+	if got := countText(em, "pong"); got != 0 {
+		t.Fatalf("config deny user was accidentally allowed in whitelist mode: %d pong replies", got)
+	}
+}
+
+// TestACLClearStatsAndRemark 覆盖 #165：/acl clear、stats、remark 的
+// 行为与持久化；clear 不应删除模式。
+func TestACLClearStatsAndRemark(t *testing.T) {
+	eng, h := newHost(t, nil)
+	p := aclInstance(t, h)
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode blacklist", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl deny-user bad", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl remark bad spam", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl deny-chat chat1", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl allow-chat chat2", event.GroupRoleAdmin)
+
+	p.mu.RLock()
+	entry := p.users["bad"]
+	p.mu.RUnlock()
+	if entry.Remark != "spam" {
+		t.Fatalf("remark = %q, want spam", entry.Remark)
+	}
+
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "admin", "/acl list", event.GroupRoleAdmin)
+	for _, want := range []string{"ACL 模式：blacklist", "bad（备注：spam）", "拒绝会话：chat1", "仅允许会话：chat2"} {
+		if got := countText(em, want); got != 1 {
+			t.Fatalf("list missing %q: %+v", want, em.effects)
+		}
+	}
+
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "admin", "/acl stats", event.GroupRoleAdmin)
+	for _, want := range []string{"ACL 模式：blacklist", "用户条目：1（含备注 1 条）", "拒绝会话：1", "仅允许会话：1"} {
+		if got := countText(em, want); got != 1 {
+			t.Fatalf("stats missing %q: %+v", want, em.effects)
+		}
+	}
+
+	// clear users 只清用户名单，保留会话名单与模式。
+	processCommand(t, eng, ctx, "g", "admin", "/acl clear users", event.GroupRoleAdmin)
+	p.mu.RLock()
+	users := len(p.users)
+	_, keepDenyChat := p.denyChats["chat1"]
+	_, keepAllowChat := p.allowChats["chat2"]
+	p.mu.RUnlock()
+	if users != 0 || !keepDenyChat || !keepAllowChat {
+		t.Fatalf("clear users left state: users=%d denyChat=%v allowChat=%v", users, keepDenyChat, keepAllowChat)
+	}
+	if keys := storedACL(t, p); keys["user:bad"] {
+		t.Fatalf("clear users left persisted entry: %v", keys)
+	}
+	if got := storedMode(t, p); got != "blacklist" {
+		t.Fatalf("clear users changed mode: %q", got)
+	}
+
+	// clear chats 清空会话黑名单与仅允许会话。
+	processCommand(t, eng, ctx, "g", "admin", "/acl clear chats", event.GroupRoleAdmin)
+	p.mu.RLock()
+	denyChats, allowChats := len(p.denyChats), len(p.allowChats)
+	p.mu.RUnlock()
+	if denyChats != 0 || allowChats != 0 {
+		t.Fatalf("clear chats left state: deny=%d allow=%d", denyChats, allowChats)
+	}
+	if keys := storedACL(t, p); len(keys) != 1 || !keys[modeKey] {
+		t.Fatalf("persisted keys after clear chats = %v, want only mode", keys)
+	}
+
+	// clear all 清空两类名单，模式 key 保留。
+	processCommand(t, eng, ctx, "g", "admin", "/acl deny-user bad", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl deny-chat chat1", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl clear all", event.GroupRoleAdmin)
+	p.mu.RLock()
+	users = len(p.users)
+	denyChats, allowChats = len(p.denyChats), len(p.allowChats)
+	p.mu.RUnlock()
+	if users != 0 || denyChats != 0 || allowChats != 0 {
+		t.Fatalf("clear all left state: users=%d deny=%d allow=%d", users, denyChats, allowChats)
+	}
+	if keys := storedACL(t, p); len(keys) != 1 || !keys[modeKey] {
+		t.Fatalf("persisted keys after clear all = %v, want only mode", keys)
+	}
+
+	// 备注只能用于已有条目。
+	em.effects = nil
+	processCommand(t, eng, ctx, "g", "admin", "/acl remark ghost note", event.GroupRoleAdmin)
+	if got := countText(em, "不在名单中"); got != 1 {
+		t.Fatalf("remark on unknown user reply = %+v", em.effects)
 	}
 }
 

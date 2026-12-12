@@ -4,19 +4,30 @@
 //
 //	user_roles(user_id, role_name)
 //	user_permissions(user_id, resource, action)
-//	acl_config_models(mode) / acl_entry_models(user_id)
+//	acl_config_models(mode) / acl_entry_models(user_id, note)
 //
 // 角色名直接作为 v2 权限（owner/admin/trusted 等）；直接权限写成
-// "resource:action" 与 "resource.*"。v1 ACL 白名单模式无法映射到 v2 的
-// 会话白名单，会给出警告并跳过。
+// "resource:action" 与 "resource.*"。
+//
+// v1 ACL 是“单一用户名单 + 模式”：0 关闭、1 黑名单、2 白名单。v2 现在支持
+// 相同的三种模式，因此三种模式都会映射：
+//   - 0 → mode=disabled：名单保留但不参与拦截；
+//   - 1 → mode=blacklist：名单内用户被拒绝；
+//   - 2 → mode=whitelist：名单内用户被允许，未列出用户被拒绝，不会默认放开。
+//
+// 未知模式会报错终止，避免静默改变访问控制。v1 条目的 note 会写成 v2 备注。
+// v1 从未记录 ACL 模式（没有 acl_config_models 行）时，名单在 v1 中本来就不
+// 生效，导入器不会写 mode 也不会导入条目，避免历史条目在 v2 默认黑名单下
+// 变成拒绝项。
 package main
 
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,6 +36,7 @@ import (
 	_ "github.com/glebarez/go-sqlite"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
@@ -38,14 +50,21 @@ func main() {
 }
 
 func run() error {
-	var (
-		dbPath       = flag.String("db", "data/bot.db", "v1 SQLite database path")
-		stateDir     = flag.String("state-dir", "", "v2 state directory (default data/<tenant>/<platform>/<account>/state)")
-		stateBackend = flag.String("state-backend", "file", "v2 state backend: file | sqlite")
-		account      = flag.String("account", "", "account ref: tenant/platform/account")
-		dryRun       = flag.Bool("dry-run", false, "print changes without writing")
-	)
-	flag.Parse()
+	return runWith(os.Args[1:], os.Stdout, os.Stderr)
+}
+
+// runWith 是 run 的可测试入口：参数与输出显式注入，便于验证 dry-run 报告。
+func runWith(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("remilia-import", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db", "data/bot.db", "v1 SQLite database path")
+	stateDir := fs.String("state-dir", "", "v2 state directory (default data/<tenant>/<platform>/<account>/state)")
+	stateBackend := fs.String("state-backend", "file", "v2 state backend: file | sqlite")
+	account := fs.String("account", "", "account ref: tenant/platform/account")
+	dryRun := fs.Bool("dry-run", false, "print changes without writing")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	if *account == "" {
 		return fmt.Errorf("-account is required (tenant/platform/account)")
 	}
@@ -70,13 +89,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	denyUsers, aclMode, err := loadACL(db)
+	acl, err := loadACL(db)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("account=%s users=%d acl_mode=%d acl_users=%d\n", ref.Key(), len(perms), aclMode, len(denyUsers))
+	fmt.Fprintf(stdout, "account=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
+		ref.Key(), len(perms), acl.Mode, len(acl.Entries), acl.Unmapped)
 	if *dryRun {
-		printPermissions(perms)
+		printPermissions(stdout, perms)
+		printACL(stdout, acl)
 		return nil
 	}
 
@@ -98,17 +119,38 @@ func run() error {
 	default:
 		return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
 	}
-	users, aclUsers, err := writeState(context.Background(), state.Scoped(store, ref.Key()), perms, denyUsers)
+	users, aclUsers, err := writeState(context.Background(), state.Scoped(store, ref.Key()), perms, acl)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("imported permissions=%d acl_users=%d state=%s\n", users, aclUsers, dir)
+	fmt.Fprintf(stdout, "imported permissions=%d acl_users=%d acl_mode=%s state=%s\n",
+		users, aclUsers, acl.Mode, dir)
 	return nil
 }
 
-func writeState(ctx context.Context, scoped state.Store, perms map[string]map[string]bool, denyUsers map[string]bool) (int, int, error) {
+// aclSnapshot 是 v1 ACL 的导入快照。
+type aclSnapshot struct {
+	// RawMode 是 v1 的原始模式值：0 关闭、1 黑名单、2 白名单。
+	RawMode int
+	// HasMode 表示 v1 是否真的记录过 ACL 模式。
+	HasMode bool
+	// Mode 是写回 v2 acl/mode 的规范化模式名。
+	Mode string
+	// Entries 是用户 ID 到 v1 note（v2 备注）的映射。
+	Entries map[string]string
+	// Unmapped 是无法映射的条目数（例如空 user_id 或 v1 未启用 ACL），仅用于报告。
+	Unmapped int
+}
+
+// aclStateEntry 是写入 state 的用户条目；与 builtin/acl 的 userEntry 兼容。
+// 不写 added_at，保证重复导入产生完全相同的值。
+type aclStateEntry struct {
+	Remark string `json:"remark,omitempty"`
+}
+
+func writeState(ctx context.Context, scoped state.Store, perms map[string]map[string]bool, acl aclSnapshot) (int, int, error) {
 	for user, set := range perms {
-		raw, err := json.Marshal(sortedKeys(set))
+		raw, err := jsonx.Marshal(sortedKeys(set))
 		if err != nil {
 			return 0, 0, err
 		}
@@ -116,12 +158,26 @@ func writeState(ctx context.Context, scoped state.Store, perms map[string]map[st
 			return 0, 0, err
 		}
 	}
-	for user := range denyUsers {
-		if err := scoped.Put(ctx, "acl", "user:"+user, []byte("1")); err != nil {
+	// 显式持久化模式：即使 v1 为 disabled 也要写，避免 v2 默认模式改变原语义。
+	if acl.HasMode {
+		if err := scoped.Put(ctx, "acl", "mode", []byte(acl.Mode)); err != nil {
 			return 0, 0, err
 		}
 	}
-	return len(perms), len(denyUsers), nil
+	for user, remark := range acl.Entries {
+		raw := []byte("1")
+		if remark != "" {
+			var err error
+			raw, err = jsonx.Marshal(aclStateEntry{Remark: remark})
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+		if err := scoped.Put(ctx, "acl", "user:"+user, raw); err != nil {
+			return 0, 0, err
+		}
+	}
+	return len(perms), len(acl.Entries), nil
 }
 
 func parseAccount(raw string) (identity.AccountRef, error) {
@@ -212,46 +268,95 @@ func expandV1Role(role string) []string {
 	}
 }
 
-func loadACL(db *sql.DB) (map[string]bool, int, error) {
-	users := make(map[string]bool)
-	mode := 0
+// loadACL 读取 v1 ACL 模式与用户条目。
+//
+// 三种已知模式都会映射：disabled 保留名单但不生效，blacklist/whitelist
+// 原样写入 v2。未知模式返回错误而不是继续导入，确保不会把白名单账号
+// 静默变成默认开放。
+func loadACL(db *sql.DB) (aclSnapshot, error) {
+	snap := aclSnapshot{Mode: "disabled", Entries: make(map[string]string)}
 	if ok, err := tableExists(db, "acl_config_models"); err != nil {
-		return nil, 0, err
+		return snap, err
 	} else if ok {
-		_ = db.QueryRow("SELECT mode FROM acl_config_models ORDER BY id LIMIT 1").Scan(&mode)
+		var mode sql.NullInt64
+		err := db.QueryRow("SELECT mode FROM acl_config_models ORDER BY id LIMIT 1").Scan(&mode)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return snap, fmt.Errorf("query acl mode: %w", err)
+		}
+		if mode.Valid {
+			snap.RawMode = int(mode.Int64)
+			snap.HasMode = true
+		}
+	}
+	switch snap.RawMode {
+	case 0:
+		snap.Mode = "disabled"
+	case 1:
+		snap.Mode = "blacklist"
+	case 2:
+		snap.Mode = "whitelist"
+	default:
+		return snap, fmt.Errorf("v1 ACL mode %d is not supported; refusing to import to avoid changing access control", snap.RawMode)
 	}
 	if ok, err := tableExists(db, "acl_entry_models"); err != nil {
-		return nil, mode, err
-	} else if ok {
-		rows, err := db.Query("SELECT user_id FROM acl_entry_models")
-		if err != nil {
-			return nil, mode, fmt.Errorf("query acl entries: %w", err)
-		}
-		for rows.Next() {
-			var user string
-			if err := rows.Scan(&user); err != nil {
-				_ = rows.Close()
-				return nil, mode, err
+		return snap, err
+	} else if !ok {
+		return snap, nil
+	}
+
+	hasNote, err := columnExists(db, "acl_entry_models", "note")
+	if err != nil {
+		return snap, err
+	}
+	query := "SELECT user_id FROM acl_entry_models"
+	if hasNote {
+		query = "SELECT user_id, note FROM acl_entry_models"
+	}
+	rows, err := db.Query(query)
+	if err != nil {
+		return snap, fmt.Errorf("query acl entries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var user, note string
+		if hasNote {
+			if err := rows.Scan(&user, &note); err != nil {
+				return snap, err
 			}
-			users[user] = true
+		} else if err := rows.Scan(&user); err != nil {
+			return snap, err
 		}
-		_ = rows.Close()
+		user = strings.TrimSpace(user)
+		if user == "" {
+			snap.Unmapped++
+			continue
+		}
+		snap.Entries[user] = note
 	}
-	// mode: 0 disabled, 1 blacklist, 2 whitelist. v2 ACL can only represent blacklist.
-	switch mode {
-	case 0:
-		// 关闭状态下名单不生效，不能导入成永久 deny。
-		users = map[string]bool{}
-	case 2:
-		fmt.Fprintln(os.Stderr, "[warn] v1 ACL is whitelist mode; v2 only supports chat allowlists, ACL entries are skipped")
-		users = map[string]bool{}
+	if err := rows.Err(); err != nil {
+		return snap, err
 	}
-	return users, mode, nil
+	if !snap.HasMode {
+		// v1 没有记录 ACL 模式时名单本来就不生效；导入到 v2 默认黑名单会
+		// 把历史条目变成拒绝项，因此按 unmapped 统计并跳过。
+		snap.Unmapped += len(snap.Entries)
+		snap.Entries = make(map[string]string)
+	}
+	return snap, nil
 }
 
 func tableExists(db *sql.DB, name string) (bool, error) {
 	var count int
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", name).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// columnExists 检查表字段，用于兼容缺少 note 字段的旧 v1 数据库。
+func columnExists(db *sql.DB, table, column string) (bool, error) {
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM pragma_table_info(?) WHERE name=?", table, column).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -266,13 +371,34 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
-func printPermissions(perms map[string]map[string]bool) {
+func printPermissions(w io.Writer, perms map[string]map[string]bool) {
 	users := make([]string, 0, len(perms))
 	for user := range perms {
 		users = append(users, user)
 	}
 	sort.Strings(users)
 	for _, user := range users {
-		fmt.Printf("%s: %s\n", user, strings.Join(sortedKeys(perms[user]), ", "))
+		fmt.Fprintf(w, "%s: %s\n", user, strings.Join(sortedKeys(perms[user]), ", "))
+	}
+}
+
+// printACL 输出 dry-run 的 ACL 报告：模式、条目数以及 mapped/unmapped 汇总。
+func printACL(w io.Writer, acl aclSnapshot) {
+	fmt.Fprintf(w, "acl: v1_mode=%d mode=%s entries=%d mapped=%d unmapped=%d\n",
+		acl.RawMode, acl.Mode, len(acl.Entries), len(acl.Entries), acl.Unmapped)
+	if !acl.HasMode {
+		fmt.Fprintln(w, "  note: v1 未记录 ACL 模式，不覆盖 v2 现有 acl/mode，历史条目跳过")
+	}
+	users := make([]string, 0, len(acl.Entries))
+	for user := range acl.Entries {
+		users = append(users, user)
+	}
+	sort.Strings(users)
+	for _, user := range users {
+		if remark := acl.Entries[user]; remark != "" {
+			fmt.Fprintf(w, "  %s: %s\n", user, remark)
+			continue
+		}
+		fmt.Fprintf(w, "  %s\n", user)
 	}
 }
