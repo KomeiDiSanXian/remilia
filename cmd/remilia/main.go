@@ -12,9 +12,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/acl"
@@ -56,6 +59,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/lease/filelease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/k8slease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/redislease"
+	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
@@ -113,6 +117,51 @@ func run() error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	// tracing provider 必须在 runtime/engine 启动前安装；配置热加载见 #179。
+	sampleRatio := -1.0
+	if cfg.Observability.Tracing.SampleRatio != nil {
+		sampleRatio = *cfg.Observability.Tracing.SampleRatio
+	}
+	if sampleRatio < 0 {
+		sampleRatio = 1.0
+	}
+	shutdownTracing, err := observability.Setup(ctx, observability.Config{
+		Enabled:     cfg.Observability.Tracing.Enabled,
+		Endpoint:    cfg.Observability.Tracing.Endpoint,
+		ServiceName: cfg.Observability.Tracing.ServiceName,
+		SampleRatio: sampleRatio,
+		Insecure:    cfg.Observability.Tracing.Insecure,
+		Headers:     cfg.Observability.Tracing.Headers,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := shutdownTracing(shutdownCtx); err != nil {
+			log.Printf("[remilia] tracing shutdown: %v", err)
+		}
+	}()
+	if cfg.Observability.Tracing.Enabled {
+		log.Printf("[remilia] tracing enabled: endpoint=%s service=%s sample_ratio=%v",
+			cfg.Observability.Tracing.Endpoint, cfg.Observability.Tracing.ServiceName, sampleRatio)
+	}
+	if cfg.Observability.CoreDump.Enabled {
+		stopDump, dumpErr := observability.DumpOnSignal(ctx,
+			observability.DumpConfig{Dir: cfg.Observability.CoreDump.Dir},
+			func(paths []string) {
+				log.Printf("[remilia] coredump written: %s", strings.Join(paths, ", "))
+			},
+			func(err error) { log.Printf("[remilia] coredump: %v", err) },
+		)
+		if dumpErr != nil {
+			return dumpErr
+		}
+		defer stopDump()
+		log.Printf("[remilia] coredump hook enabled: dir=%s (SIGQUIT/SIGABRT)", cfg.Observability.CoreDump.Dir)
+	}
 
 	leases, closeLease, err := buildLease(ctx, cfg)
 	if err != nil {
@@ -256,6 +305,7 @@ func run() error {
 		return err
 	}
 	var admin *control.Server
+	pprofOnAdmin := cfg.Observability.PProf.Enabled && cfg.Observability.PProf.Listen == cfg.Admin.Listen
 	if cfg.Admin.Listen != "" {
 		admin, err = control.New(control.Config{
 			Node:     cfg.Node.ID,
@@ -265,6 +315,7 @@ func run() error {
 			Token:    cfg.Admin.Token,
 			Accounts: mgr.Status,
 			Ready:    readyFunc(mgr),
+			PProf:    pprofOnAdmin,
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -275,6 +326,32 @@ func run() error {
 			return err
 		}
 		log.Printf("[remilia] admin listening on %s", admin.Addr())
+	}
+	var pprofSrv *control.PProfServer
+	if cfg.Observability.PProf.Enabled && !pprofOnAdmin {
+		token := cfg.Observability.PProf.Token
+		if token == "" {
+			token = cfg.Admin.Token
+		}
+		pprofSrv, err = control.NewPProf(control.PProfConfig{
+			Addr:  cfg.Observability.PProf.Listen,
+			Token: token,
+		})
+		if err != nil {
+			if admin != nil {
+				_ = admin.Stop(context.Background())
+			}
+			_ = mgr.Stop(context.Background())
+			return err
+		}
+		if err := pprofSrv.Start(); err != nil {
+			if admin != nil {
+				_ = admin.Stop(context.Background())
+			}
+			_ = mgr.Stop(context.Background())
+			return err
+		}
+		log.Printf("[remilia] pprof listening on %s", pprofSrv.Addr())
 	}
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
@@ -299,6 +376,11 @@ func run() error {
 	if admin != nil {
 		if err := admin.Stop(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("[remilia] admin stop: %v", err)
+		}
+	}
+	if pprofSrv != nil {
+		if err := pprofSrv.Stop(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("[remilia] pprof stop: %v", err)
 		}
 	}
 	if err := mgr.Stop(stopCtx); err != nil {
@@ -435,11 +517,18 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		return nil, fmt.Errorf("sent store: %w", err)
 	}
 	send := func(ctx context.Context, e effect.Effect) error {
+		ctx, span := observability.StartEffectSpan(ctx, e,
+			attribute.String("account.key", account.Key()))
+		defer span.End()
 		cmd, err := codec.Encode(e)
 		if err != nil {
+			span.RecordError(err)
 			return err
 		}
 		_, err = sink.Send(ctx, cmd)
+		if err != nil {
+			span.RecordError(err)
+		}
 		return err
 	}
 	send = effect.DedupSend(sentStore, send, 24*time.Hour)

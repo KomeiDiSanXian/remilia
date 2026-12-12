@@ -72,6 +72,7 @@ nav:
       - Cookbook: 07-cookbook/COOKBOOK.md
   - v2 内置插件: v2/builtin-plugins.md
   - 常见问题: FAQ.md
+  - v2 可观测性: 02-user-guides/OBSERVABILITY.md
   - 版本与发布:
       - v2 版本模型: notes/41-v2-versioning.md
       - 功能对齐审计: notes/40-v1-v2-parity-audit.md
