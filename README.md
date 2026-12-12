@@ -47,9 +47,11 @@ go run ./cmd/remilia --config=config.v2.yaml
 
 - `GET /healthz`、`GET /readyz`
 - `GET /api/v1/accounts`、`GET /api/v1/leases`、`GET /api/v1/shards`
+  - `accounts` 包含本节点未持有的账号（`owned: false`），用于 readiness 观测；
+  - `leases` 只返回本节点实际持有的租约，不会为未持有账号伪造 owner/epoch/expiry（#256）。
 - `GET /metrics`（Prometheus）
 
-设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须设置 token。
+设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须设置 token（`--check` 会提前拒绝缺少 token 的公开监听地址）。
 
 ## 开发与测试
 

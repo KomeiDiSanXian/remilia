@@ -173,6 +173,83 @@ func TestGroupAdminCanModerateButNotAccountWide(t *testing.T) {
 	}
 }
 
+// TestModerationMentionDurationParsed 覆盖 #268：`/mute @user 15m` 必须把
+// mention 解析成禁言目标，并把 15m 作为时长；适配器未填充 Caps.Mentions 时
+// 回退到 mention 段。
+func TestModerationMentionDurationParsed(t *testing.T) {
+	eng, _ := newHost(t)
+	cases := []struct {
+		name     string
+		segments []event.Segment
+		caps     event.Caps
+		target   string
+		duration time.Duration
+	}{
+		{
+			name: "qq caps and segments",
+			// QQ 适配器解出的官方形状：@bot 是 mention 段，目标 u2 也是
+			// mention 段，文本段只剩命令与时长。
+			segments: []event.Segment{
+				{Type: event.SegmentMention, UserID: "bot"},
+				{Type: event.SegmentText, Text: "/mute "},
+				{Type: event.SegmentMention, UserID: "u2"},
+				{Type: event.SegmentText, Text: " 15m"},
+			},
+			caps: event.Caps{
+				MentionAware:  true,
+				DirectedAtBot: true,
+				Mentions:      []event.User{{ID: "bot", IsSelf: true}, {ID: "u2"}},
+			},
+			target:   "u2",
+			duration: 15 * time.Minute,
+		},
+		{
+			name: "segment fallback without caps",
+			// 适配器只产出 mention 段、没有 caps 时的防御回退（#268）。
+			segments: []event.Segment{
+				{Type: event.SegmentText, Text: "/mute "},
+				{Type: event.SegmentMention, UserID: "u2"},
+				{Type: event.SegmentText, Text: " 15m"},
+			},
+			target:   "u2",
+			duration: 15 * time.Minute,
+		},
+		{
+			name:     "literal mention token",
+			segments: []event.Segment{{Type: event.SegmentText, Text: "/mute <@u2> 15m"}},
+			target:   "u2",
+			duration: 15 * time.Minute,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			em := &emitter{}
+			ctx := engine.WithEmitter(context.Background(), em)
+			ev := event.Event{
+				ID: "e", DedupKey: "d", Kind: event.KindGroupMessage, Seq: 1,
+				Tenant: "t", Platform: "p", Account: "a",
+				Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "admin", GroupRole: event.GroupRoleAdmin},
+				Segments: tc.segments,
+				Caps:     tc.caps,
+			}
+			if err := eng.Process(ctx, ev); err != nil {
+				t.Fatalf("Process: %v", err)
+			}
+			if len(em.effects) != 2 { // 禁言效果 + 确认回复
+				t.Fatalf("effects = %+v", em.effects)
+			}
+			mute := em.effects[0]
+			if mute.Action != effect.ActionMute || mute.Target != tc.target || mute.Message.Duration != tc.duration {
+				t.Fatalf("mute = %+v, want target=%s duration=%s", mute, tc.target, tc.duration)
+			}
+			reply := em.effects[1]
+			if len(reply.Message.Segments) == 0 || !strings.Contains(reply.Message.Segments[0].Text, tc.duration.String()) {
+				t.Fatalf("reply = %+v, want duration %s", reply, tc.duration)
+			}
+		})
+	}
+}
+
 // TestMentionTargetAndDuration 覆盖 #204：跳过机器人 mention、剥离 mention
 // token，确保 `/mute <@u2> 30m` 使用 30m 而不是默认时长。
 func TestMentionTargetAndDuration(t *testing.T) {

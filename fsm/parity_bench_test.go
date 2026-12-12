@@ -44,6 +44,21 @@ func BenchmarkParityFSM(b *testing.B) {
 			}
 		}
 	})
+	b.Run("GetCacheMiss", func(b *testing.B) {
+		s, err := m.Get(ctx, c, "form")
+		if err != nil {
+			b.Fatal(err)
+		}
+		k := key(s)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			// 单 goroutine 基准：手动清缓存条目，模拟接管/重启后的首次读取。
+			m.cacheDelete(k)
+			if _, err := m.Get(ctx, c, "form"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run("Save", func(b *testing.B) {
 		s, err := m.Get(ctx, c, "form")
 		if err != nil {

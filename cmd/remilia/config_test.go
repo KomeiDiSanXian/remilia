@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -80,6 +83,115 @@ accounts:
 	}
 }
 
+// TestCheckRejectsPublicAdminWithoutToken 覆盖 #285：--check 使用的 LoadConfig
+// 必须提前拒绝无 token 的公开 admin 监听，而不是等 control.New 在启动时失败。
+func TestCheckRejectsPublicAdminWithoutToken(t *testing.T) {
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	for _, listen := range []string{"0.0.0.0:8090", ":8090", "[::]:8090"} {
+		body := "admin:\n  listen: \"" + listen + "\"\n" + base
+		if _, err := LoadConfig(writeConfig(t, body)); err == nil {
+			t.Errorf("public admin listen %q without token should fail", listen)
+		}
+	}
+	for _, listen := range []string{"127.0.0.1:8090", "localhost:8090", "[::1]:8090"} {
+		body := "admin:\n  listen: \"" + listen + "\"\n" + base
+		if _, err := LoadConfig(writeConfig(t, body)); err != nil {
+			t.Errorf("loopback admin listen %q without token should be allowed: %v", listen, err)
+		}
+	}
+}
+
+// TestConfigPluginNamesMatchManifests 覆盖 #285：plugins.* 必须对应真实 manifest，
+// 历史 plugins.lang 必须别名到 i18n，未知插件名必须被拒绝。
+func TestConfigPluginNamesMatchManifests(t *testing.T) {
+	reg, err := newPluginRegistry()
+	if err != nil {
+		t.Fatalf("newPluginRegistry: %v", err)
+	}
+	known := reg.Names()
+	if len(known) == 0 {
+		t.Fatal("no builtin plugin manifests registered")
+	}
+	for _, name := range known {
+		cfg := &Config{Plugins: map[string]map[string]any{name: {"enabled": false}}}
+		if err := cfg.ValidatePluginNames(known); err != nil {
+			t.Errorf("manifest %q should be accepted: %v", name, err)
+		}
+	}
+
+	path := writeConfig(t, `
+plugins:
+  lang:
+    enabled: false
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig with plugins.lang: %v", err)
+	}
+	if _, ok := cfg.Plugins["lang"]; ok {
+		t.Fatal("plugins.lang should be normalized away")
+	}
+	enabled, ok := cfg.Plugins["i18n"]["enabled"]
+	if !ok || enabled != false {
+		t.Fatalf("plugins.lang should alias to i18n.enabled=false, got %+v", cfg.Plugins["i18n"])
+	}
+	if err := cfg.ValidatePluginNames(known); err != nil {
+		t.Fatalf("aliased plugin config should validate: %v", err)
+	}
+
+	for _, name := range examplePluginNames(t) {
+		if _, ok := reg.Manifest(name); ok {
+			continue
+		}
+		if _, ok := pluginAliases[name]; ok {
+			continue
+		}
+		t.Errorf("config.example.yaml documents unknown plugin %q", name)
+	}
+
+	unknown := &Config{Plugins: map[string]map[string]any{"definitely-missing": {"enabled": false}}}
+	if err := unknown.ValidatePluginNames(known); err == nil {
+		t.Fatal("unknown plugin name should fail validation")
+	}
+}
+
+// examplePluginNames 提取 config.example.yaml 中 plugins 段的两空格注释项。
+func examplePluginNames(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("read config.example.yaml: %v", err)
+	}
+	re := regexp.MustCompile(`^  # ([a-z0-9_]+):`)
+	inPlugins := false
+	var names []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !inPlugins {
+			if line == "plugins:" {
+				inPlugins = true
+			}
+			continue
+		}
+		if line != "" && !strings.HasPrefix(line, " ") {
+			break
+		}
+		if match := re.FindStringSubmatch(line); match != nil {
+			names = append(names, match[1])
+		}
+	}
+	if len(names) == 0 {
+		t.Fatal("no plugin names parsed from config.example.yaml")
+	}
+	return names
+}
+
 func TestLoadConfigNodeModeValidation(t *testing.T) {
 	base := `
 accounts:
@@ -105,7 +217,7 @@ state: {backend: redis}
 ha:
   mode: node
   lease: {backend: etcd, endpoints: ["127.0.0.1:2379"]}
-  spool: {backend: redis, addr: "127.0.0.1:6379"}
+  spool: {backend: redis, addr: "redis.internal:6379"}
   outbox: {backend: redis}
 ` + base, true},
 		{"node-local-spool", `
@@ -131,8 +243,8 @@ state: {backend: redis}
 ha:
   mode: node
   profile: standard
-  lease: {backend: redis, addr: "127.0.0.1:6379", allow_unsafe_redis: true}
-  spool: {backend: redis, addr: "127.0.0.1:6379"}
+  lease: {backend: redis, addr: "redis.internal:6379", allow_unsafe_redis: true}
+  spool: {backend: redis, addr: "redis.internal:6379"}
   outbox: {backend: redis}
 ` + base, true},
 		{"standalone-redis", `
@@ -158,6 +270,92 @@ version: 2
 				t.Fatal("expected error")
 			}
 		})
+	}
+}
+
+// TestNodeModeRequiresSharedRedisAddr 覆盖 #270：etcd/k8s 租约没有 lease.addr
+// 可继承时，node 模式必须显式配置共享 spool Redis 地址。
+func TestNodeModeRequiresSharedRedisAddr(t *testing.T) {
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	leases := []struct {
+		name  string
+		lease string
+	}{
+		{"etcd", `{backend: etcd, endpoints: ["etcd.internal:2379"]}`},
+		{"k8s", `{backend: k8s}`},
+	}
+	for _, tc := range leases {
+		body := fmt.Sprintf(`
+version: 1
+state: {backend: redis}
+ha:
+  mode: node
+  lease: %s
+  spool: {backend: redis}
+  outbox: {backend: redis}
+%s`, tc.lease, base)
+		if _, err := LoadConfig(writeConfig(t, body)); err == nil {
+			t.Errorf("%s node profile without spool.addr should fail", tc.name)
+		}
+	}
+}
+
+// TestNodeModeRejectsLocalhostDefault 覆盖 #270：空地址不能解析成 127.0.0.1，
+// 显式回环地址也不能用于 node 模式的共享 spool/state/dedup/outbox。
+func TestNodeModeRejectsLocalhostDefault(t *testing.T) {
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	for _, lease := range []string{
+		`{backend: etcd, endpoints: ["etcd.internal:2379"]}`,
+		`{backend: k8s}`,
+	} {
+		for _, addr := range []string{"127.0.0.1:6379", "localhost:6379", "[::1]:6379", ":6379"} {
+			body := fmt.Sprintf(`
+version: 1
+state: {backend: redis}
+ha:
+  mode: node
+  lease: %s
+  spool: {backend: redis, addr: "%s"}
+  outbox: {backend: redis}
+%s`, lease, addr, base)
+			if _, err := LoadConfig(writeConfig(t, body)); err == nil {
+				t.Errorf("loopback spool.addr %q should fail for %s lease", addr, lease)
+			}
+		}
+	}
+
+	for _, lease := range []string{
+		`{backend: etcd, endpoints: ["etcd.internal:2379"]}`,
+		`{backend: k8s}`,
+	} {
+		shared := fmt.Sprintf(`
+version: 1
+state: {backend: redis}
+ha:
+  mode: node
+  lease: %s
+  spool: {backend: redis, addr: "redis.internal:6379"}
+  outbox: {backend: redis}
+%s`, lease, base)
+		cfg, err := LoadConfig(writeConfig(t, shared))
+		if err != nil {
+			t.Fatalf("shared Redis config should pass for %s lease: %v", lease, err)
+		}
+		// 一个显式 spool.addr 复用给 state/dedup/outbox，避免 operator 配三份。
+		if cfg.HA.Spool.Addr != "redis.internal:6379" ||
+			cfg.State.Addr != "redis.internal:6379" ||
+			cfg.HA.Outbox.Addr != "redis.internal:6379" {
+			t.Fatalf("shared address not reused for %s lease: spool=%q state=%q outbox=%q",
+				lease, cfg.HA.Spool.Addr, cfg.State.Addr, cfg.HA.Outbox.Addr)
+		}
 	}
 }
 
@@ -281,6 +479,49 @@ accounts:
 `)
 	if _, err := LoadConfig(bad); err == nil {
 		t.Fatal("unsupported state backend should fail")
+	}
+}
+
+// 修复 #181：state.max_entries 只对 file 后端生效，用于给大 namespace 设置硬上限。
+func TestLoadConfigStateMaxEntries(t *testing.T) {
+	path := writeConfig(t, `
+state:
+  backend: file
+  dir: data/state
+  max_entries: 500
+accounts:
+  - platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:8080"
+      path: "/"
+    state_dir: data/state/onebot
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.State.MaxEntries != 500 {
+		t.Fatalf("max_entries = %d, want 500", cfg.State.MaxEntries)
+	}
+
+	bad := writeConfig(t, `
+state:
+  backend: file
+  dir: data/state
+  max_entries: -1
+accounts:
+  - platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:8080"
+      path: "/"
+    state_dir: data/state/onebot
+`)
+	if _, err := LoadConfig(bad); err == nil {
+		t.Fatal("negative state.max_entries should fail")
 	}
 }
 

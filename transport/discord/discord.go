@@ -22,6 +22,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -54,7 +55,8 @@ type Adapter struct {
 	events  chan transport.Delivery
 	closed  bool
 	appID   string
-	tickets map[string]string
+	// tickets 保存 interaction token，带 TTL 与容量上限（#275）。
+	tickets *ttlmap.Cache
 }
 
 // New 校验配置并创建适配器。
@@ -82,7 +84,11 @@ func New(cfg Config) (*Adapter, error) {
 			discordgo.IntentsGuildMembers |
 			discordgo.IntentsGuildMessageReactions
 	}
-	a := &Adapter{cfg: cfg, events: make(chan transport.Delivery, cfg.EventBufferSize), tickets: make(map[string]string)}
+	a := &Adapter{
+		cfg:     cfg,
+		events:  make(chan transport.Delivery, cfg.EventBufferSize),
+		tickets: ttlmap.New(callbackTicketTTL, maxCallbackTickets, nil),
+	}
 	if cfg.Mode == "interactions" {
 		if cfg.ListenAddr == "" {
 			return nil, errors.New("discord: listen is required in interactions mode")
@@ -116,14 +122,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		return fmt.Errorf("discord: new session: %w", err)
 	}
 	s.Identify.Intents = a.cfg.Intents
-	s.AddHandler(a.onMessageCreate)
-	s.AddHandler(a.onMessageUpdate)
-	s.AddHandler(a.onMessageDelete)
-	s.AddHandler(a.onGuildCreate)
-	s.AddHandler(a.onGuildDelete)
-	s.AddHandler(a.onMemberAdd)
-	s.AddHandler(a.onMemberRemove)
-	s.AddHandler(a.onReactionAdd)
+	a.registerHandlers(s)
 	a.mu.Lock()
 	a.session = s
 	a.mu.Unlock()
@@ -149,6 +148,27 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// registerHandlers 注册 gateway 入站处理器（#277）。
+//
+// gateway 模式必须注册 InteractionCreate，否则默认模式下按钮/Modal/斜杠命令
+// 永远到不了 Decode；interactions 模式的交互由 webhook 处理器接收，无需重复注册。
+// 取消回应（MessageReactionRemove）在两种模式下都要交付，reaction-role 类插件
+// 依赖它撤销角色。
+func (a *Adapter) registerHandlers(s *discordgo.Session) {
+	s.AddHandler(a.onMessageCreate)
+	s.AddHandler(a.onMessageUpdate)
+	s.AddHandler(a.onMessageDelete)
+	s.AddHandler(a.onGuildCreate)
+	s.AddHandler(a.onGuildDelete)
+	s.AddHandler(a.onMemberAdd)
+	s.AddHandler(a.onMemberRemove)
+	s.AddHandler(a.onReactionAdd)
+	s.AddHandler(a.onReactionRemove)
+	if a.cfg.Mode == "gateway" {
+		s.AddHandler(a.onInteractionCreate)
 	}
 }
 
@@ -201,7 +221,8 @@ func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return
 func (a *Adapter) Shard() (int, int, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.session == nil {
+	if a.session == nil || a.session.ShardCount < 1 {
+		// #278：未连接或 total 未知时报告 0/1，不能把手里的 total=0 当成合法分片。
 		return 0, 1, false
 	}
 	return a.session.ShardID, a.session.ShardCount, a.session.ShardCount > 1
@@ -370,11 +391,57 @@ func (a *Adapter) onMemberRemove(_ *discordgo.Session, m *discordgo.GuildMemberR
 }
 
 func (a *Adapter) onReactionAdd(_ *discordgo.Session, m *discordgo.MessageReactionAdd) {
-	if m == nil {
+	if m == nil || m.MessageReaction == nil {
 		return
 	}
 	emoji := m.Emoji
 	a.emit(wireEvent{Type: "reaction_add", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
+}
+
+// onReactionRemove 交付取消回应（#277）。nativeKey/Decode 早已支持 reaction_remove，
+// 缺少的只是 gateway 处理器。
+func (a *Adapter) onReactionRemove(_ *discordgo.Session, m *discordgo.MessageReactionRemove) {
+	if m == nil || m.MessageReaction == nil {
+		return
+	}
+	emoji := m.Emoji
+	a.emit(wireEvent{Type: "reaction_remove", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
+}
+
+// onInteractionCreate 交付 gateway 模式的交互（按钮/Modal/斜杠命令，#277）。
+//
+// Discord 要求 3 秒内 ACK，否则客户端显示"交互失败"；这里先发送 deferred 响应，
+// 再走与 webhook 相同的 wireEvent → Decode 路径。ACK 失败不影响事件交付：
+// 插件仍可拿到交互并尝试 followup。
+func (a *Adapter) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i == nil || i.Interaction == nil {
+		return
+	}
+	if s != nil {
+		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: deferredInteractionResponse(i.Type),
+		})
+	}
+	a.emitInteraction(i.Interaction)
+}
+
+func deferredInteractionResponse(t discordgo.InteractionType) discordgo.InteractionResponseType {
+	switch t {
+	case discordgo.InteractionMessageComponent, discordgo.InteractionModalSubmit:
+		return discordgo.InteractionResponseDeferredMessageUpdate
+	case discordgo.InteractionApplicationCommandAutocomplete:
+		return discordgo.InteractionApplicationCommandAutocompleteResult
+	default:
+		return discordgo.InteractionResponseDeferredChannelMessageWithSource
+	}
+}
+
+// emitInteraction 把交互交给统一的事件通道；webhook 与 gateway 共用（#277）。
+func (a *Adapter) emitInteraction(inter *discordgo.Interaction) {
+	if inter == nil {
+		return
+	}
+	a.emit(wireEvent{Type: "interaction_create", Interaction: inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
 }
 
 func userID(m *discordgo.Member) string {
@@ -473,7 +540,8 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	case "member_remove":
 		ev.Kind = event.KindMemberLeave
 		ev.Sender.ID = w.UserID
-	case "reaction_add":
+	case "reaction_add", "reaction_remove":
+		// #277：取消回应同样解码为 KindReaction，与添加回应共用表情/用户语义。
 		ev.Kind = event.KindReaction
 		ev.Sender.ID = w.UserID
 		ev.NativeID = w.MessageID
@@ -518,16 +586,20 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	return ev, nil
 }
 
+// callbackTicketTTL 与 maxCallbackTickets 限定交互 token 的生命周期与总量（#275）：
+// token 只在交互的短回复窗口（Discord 官方 15 分钟）内有效，过期或超限后由缓存
+// 淘汰，避免按钮/Modal 长期使用后 tickets map 无界增长。
+const (
+	callbackTicketTTL  = 15 * time.Minute
+	maxCallbackTickets = 1024
+)
+
 func (a *Adapter) putTicket(key, token string) {
-	a.mu.Lock()
-	a.tickets[key] = token
-	a.mu.Unlock()
+	a.tickets.Put(key, token)
 }
 
 func (a *Adapter) ticket(key string) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.tickets[key]
+	return a.tickets.Get(key)
 }
 
 func (a *Adapter) applicationID(s *discordgo.Session) (string, error) {
@@ -551,7 +623,9 @@ func (a *Adapter) applicationID(s *discordgo.Session) (string, error) {
 func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	params := map[string]any{"channel_id": e.Chat.ID}
 	followupToken := ""
-	if a.cfg.Mode == "interactions" && e.ReplyTo != "" {
+	// #277：gateway 模式现在也接收交互，票据不再按模式限制；只有真正存过
+	// interaction token 的 ReplyTo 才会走 followup。
+	if e.ReplyTo != "" {
 		followupToken = a.ticket(e.ReplyTo)
 	}
 	var method string
@@ -871,17 +945,27 @@ func discordComponents(buttons []effect.Button) []discordgo.MessageComponent {
 	return out
 }
 
+// inboundInteractions 报告当前模式是否有交互入站生产者（#277）：
+// gateway 注册 InteractionCreate，interactions 模式由 webhook 接收。能力声明
+// 必须与之一致——不能出现声明 Buttons/Ephemeral 却收不到组件事件，或反之。
+func (a *Adapter) inboundInteractions() bool {
+	return a.cfg.Mode == "gateway" || a.cfg.Mode == "interactions"
+}
+
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
+	interactions := a.inboundInteractions()
 	return transport.Capabilities{
-		Actions:       transport.CapSend | transport.CapEdit | transport.CapDelete | transport.CapReact,
+		// #278：Encode 实现发送/编辑/撤回/回应/禁言/踢人，声明必须与之一致。
+		Actions:       transport.CapSend | transport.CapEdit | transport.CapDelete | transport.CapReact | transport.CapMute | transport.CapKick,
 		MaxTextBytes:  2000,
 		MaxMediaBytes: 8 << 20,
 		MediaUpload:   true,
 		MultiMedia:    true,
-		Buttons:       true,
+		Buttons:       interactions,
 		Embeds:        true,
-		Ephemeral:     true,
-		Shardable:     true,
+		Ephemeral:     interactions,
+		// #278：只有 gateway 支持分片；interactions（webhook）模式没有 shard。
+		Shardable: a.cfg.Mode == "gateway",
 	}
 }

@@ -57,6 +57,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,8 @@ import (
 const (
 	backendSQLite = "sqlite"
 	backendJSONL  = "jsonl"
+	// maxRetentionDays 防止 retention_days 从 int64 转换到 int 时溢出（#285）。
+	maxRetentionDays = 36500
 )
 
 // Plugin 持久化审计记录并响应 /logs 查询。
@@ -190,8 +193,11 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 	default:
 		return cfg, fmt.Errorf("auditlog: 未知 backend %q（可选 sqlite|jsonl）", cfg.backend)
 	}
-	if raw, ok := pctx.Config["retention_days"].(int); ok && raw > 0 {
-		cfg.retentionDays = raw
+	if raw, ok := configInt(pctx.Config["retention_days"]); ok && raw > 0 {
+		if raw > maxRetentionDays {
+			return cfg, fmt.Errorf("auditlog: retention_days %d exceeds limit %d", raw, maxRetentionDays)
+		}
+		cfg.retentionDays = int(raw)
 	}
 	if raw, ok := pctx.Config["retention_interval"].(string); ok && strings.TrimSpace(raw) != "" {
 		interval, err := time.ParseDuration(strings.TrimSpace(raw))
@@ -208,6 +214,24 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 		cfg.path = filepath.Join(cfg.dir, name)
 	}
 	return cfg, nil
+}
+
+// configInt 把 YAML 数值（int/int64/float64）或字符串安全转换为 int64；
+// retention_days 在转 int 前必须先做上限校验（#285）。
+func configInt(raw any) (int64, bool) {
+	switch value := raw.(type) {
+	case int:
+		return int64(value), true
+	case int64:
+		return value, true
+	case float64:
+		return int64(value), true
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func openStore(cfg config) (auditStore, error) {

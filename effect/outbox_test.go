@@ -160,6 +160,75 @@ func TestOutboxCloseRejectsEnqueue(t *testing.T) {
 	time.Sleep(time.Millisecond)
 }
 
+// TestMemoryOutboxCloseAfterCancelWaits 覆盖 #284：取消生命周期 ctx 后
+// stopLocked 会把 closed 置位；Close 仍必须等待在途 send 结束，不能立即返回。
+func TestMemoryOutboxCloseAfterCancelWaits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var sends, inFlight atomic.Int32
+	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+		Workers: 1,
+		Send: func(context.Context, Effect) error {
+			sends.Add(1)
+			inFlight.Add(1)
+			close(started)
+			<-release
+			inFlight.Add(-1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("send did not start")
+	}
+	cancel()
+	// #229 的停止路径：取消后首次 Enqueue 会拒绝效果并置 closed（#284）。
+	if err := o.Enqueue(context.Background(), eff("b", "s2")); !errors.Is(err, ErrOutboxClosed) {
+		t.Fatalf("Enqueue after cancellation = %v, want ErrOutboxClosed", err)
+	}
+	waitForCondition(t, "outbox stopped after cancellation", func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return o.closed
+	})
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- o.Close(context.Background()) }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before in-flight send finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the send finished")
+	}
+	if got := inFlight.Load(); got != 0 {
+		t.Fatalf("in-flight sends = %d after Close, want 0", got)
+	}
+	sent := sends.Load()
+	if err := o.Close(context.Background()); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if got := sends.Load(); got != sent {
+		t.Fatalf("sends after Close = %d, want %d", got, sent)
+	}
+}
+
 // TestOutboxDoneRetention 覆盖 #228：done 去重标记必须在保留窗口后过期，
 // 否则进程长时间运行会无限增长；窗口内仍保持去重语义。
 func TestOutboxDoneRetention(t *testing.T) {

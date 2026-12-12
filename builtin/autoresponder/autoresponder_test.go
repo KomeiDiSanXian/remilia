@@ -67,7 +67,8 @@ func newEngineHostWithStore(t *testing.T, st *filestore.Store, cfg map[string]an
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
-		Config: map[string]map[string]any{"autoresponder": cfg},
+		// #259：/auto 管理账号级规则，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"autoresponder": cfg, "permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -193,10 +194,11 @@ func TestAutoManage(t *testing.T) {
 	eng, h := newEngineHost(t, nil)
 	em := &emitter{}
 
-	if got := run(t, eng, em, eventFor("/auto add ping pong", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+	// #259：群管理员不能修改账号级自动回复规则。
+	if got := run(t, eng, em, eventFrom("/auto add ping pong", event.GroupRoleAdmin, "gadmin", "g")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
 		t.Fatalf("denied = %+v", got)
 	}
-	if got := run(t, eng, em, eventFor("/auto add ping pong", event.GroupRoleAdmin)); len(got) != 1 || !strings.Contains(got[0], "已保存") {
+	if got := run(t, eng, em, eventFor("/auto add ping pong", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "已保存") {
 		t.Fatalf("add = %+v", got)
 	}
 	if rule, ok := pluginOf(t, h).Find("ping"); !ok || rule.Mode != ModeContains || rule.Reply != "pong" {
@@ -385,14 +387,14 @@ func TestManagePermissions(t *testing.T) {
 	p := pluginOf(t, h)
 	em := &emitter{}
 
-	if got := run(t, eng, em, eventFor("/auto add hi yo", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
-		t.Fatalf("member add = %+v", got)
+	if got := run(t, eng, em, eventFrom("/auto add hi yo", event.GroupRoleAdmin, "gadmin", "g")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+		t.Fatalf("group admin add = %+v", got)
 	}
-	if got := run(t, eng, em, eventFor("/auto remove hi", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
-		t.Fatalf("member remove = %+v", got)
+	if got := run(t, eng, em, eventFrom("/auto remove hi", event.GroupRoleAdmin, "gadmin", "g")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+		t.Fatalf("group admin remove = %+v", got)
 	}
-	if got := run(t, eng, em, eventFor("/auto cooldown hi 10", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
-		t.Fatalf("member cooldown = %+v", got)
+	if got := run(t, eng, em, eventFrom("/auto cooldown hi 10", event.GroupRoleAdmin, "gadmin", "g")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+		t.Fatalf("group admin cooldown = %+v", got)
 	}
 	if len(p.Rules()) != 0 {
 		t.Fatalf("member call mutated state: %+v", p.Rules())

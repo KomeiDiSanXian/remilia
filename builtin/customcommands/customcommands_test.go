@@ -3,8 +3,10 @@ package customcommands
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,7 +70,8 @@ func newEngineHost(t *testing.T, st *filestore.Store, cfg map[string]any) (*engi
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
-		Config: map[string]map[string]any{"customcommands": cfg},
+		// #259：/cmd 写入账号级规则表，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"customcommands": cfg, "permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -176,12 +179,12 @@ func TestConfigCommandAndRuntimeAdd(t *testing.T) {
 		t.Fatalf("texts = %+v", got)
 	}
 
-	if got := run(t, eng, em, eventFor("/cmd add bye see you", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+	// #259：群管理员（即使 group admin）不能修改账号级命令表。
+	if got := run(t, eng, em, eventFrom("/cmd add bye see you", event.GroupRoleAdmin, "gadmin", "", "g", "")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
 		t.Fatalf("denied reply = %+v", got)
 	}
 
-	// 群管理员通过 chat-admin 管理当前会话的自定义命令（#217）。
-	if got := run(t, eng, em, eventFor("/cmd add bye see you", event.GroupRoleAdmin)); len(got) != 1 || !strings.Contains(got[0], "已保存") {
+	if got := run(t, eng, em, eventFor("/cmd add bye see you", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "已保存") {
 		t.Fatalf("add reply = %+v", got)
 	}
 	if reply, ok := pluginOf(t, h).Get("bye"); !ok || reply != "see you" {
@@ -392,11 +395,11 @@ func TestManagePermissionsAndInvalidNames(t *testing.T) {
 	p := pluginOf(t, h)
 	em := &emitter{}
 
-	if got := run(t, eng, em, eventFor("/cmd remove nope", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
-		t.Fatalf("member remove = %+v", got)
+	if got := run(t, eng, em, eventFrom("/cmd remove nope", event.GroupRoleAdmin, "gadmin", "", "g", "")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+		t.Fatalf("group admin remove = %+v", got)
 	}
-	if got := run(t, eng, em, eventFor("/cmd cooldown nope 30", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
-		t.Fatalf("member cooldown = %+v", got)
+	if got := run(t, eng, em, eventFrom("/cmd cooldown nope 30", event.GroupRoleAdmin, "gadmin", "", "g", "")); len(got) != 1 || !strings.Contains(got[0], "权限不足") {
+		t.Fatalf("group admin cooldown = %+v", got)
 	}
 	if got := run(t, eng, em, eventFor("/cmd add bad/name hi", event.GroupRoleAdmin)); len(got) != 1 || !strings.Contains(got[0], "只能包含") {
 		t.Fatalf("invalid name reply = %+v", got)
@@ -475,6 +478,81 @@ func TestConfigRuleUpdatePersists(t *testing.T) {
 	}
 	if got := run(t, eng2, em, eventFor("/greet", event.GroupRoleMember)); len(got) != 1 || got[0] != "new" {
 		t.Fatalf("trigger after restart = %+v", got)
+	}
+}
+
+// TestPluginOffRemovesRuntimeCustomCommands 覆盖 #280：
+// /cmd add 注册的 matcher 必须挂在插件分组下，停用后不再回复。
+func TestPluginOffRemovesRuntimeCustomCommands(t *testing.T) {
+	st, _ := mustStore(t)
+	eng, h := newEngineHost(t, st, nil)
+	em := &emitter{}
+	if got := run(t, eng, em, eventFor("/cmd add tmp hello", event.GroupRoleMember)); len(got) != 1 || !strings.Contains(got[0], "已保存") {
+		t.Fatalf("add reply = %+v", got)
+	}
+	if got := run(t, eng, em, eventFor("/tmp", event.GroupRoleMember)); len(got) != 1 || got[0] != "hello" {
+		t.Fatalf("tmp reply = %+v", got)
+	}
+
+	if err := h.DisablePlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if got := run(t, eng, em, eventFor("/tmp", event.GroupRoleMember)); len(got) != 0 {
+		t.Fatalf("disabled plugin still replied: %+v", got)
+	}
+
+	if err := h.EnablePlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if got := run(t, eng, em, eventFor("/tmp", event.GroupRoleMember)); len(got) != 1 || got[0] != "hello" {
+		t.Fatalf("enabled reply = %+v", got)
+	}
+}
+
+// TestReloadCustomCommandsDoesNotDuplicate 覆盖 #280：reload 后不能注册两份
+// 同名 matcher；事件级去重也应保证只回复一次。
+func TestReloadCustomCommandsDoesNotDuplicate(t *testing.T) {
+	st, _ := mustStore(t)
+	eng, h := newEngineHost(t, st, nil)
+	em := &emitter{}
+	if got := run(t, eng, em, eventFor("/cmd add tmp hello", event.GroupRoleMember)); len(got) != 1 {
+		t.Fatalf("add reply = %+v", got)
+	}
+	if err := h.ReloadPlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := run(t, eng, em, eventFor("/tmp", event.GroupRoleMember)); len(got) != 1 || got[0] != "hello" {
+		t.Fatalf("reload duplicated reply: %+v", got)
+	}
+}
+
+// TestConcurrentCustomCommandSetIsRaceFree 覆盖 #280：并发 /cmd add 不能
+// 读写 registered 竞态，也不能丢命令（配合 -race 运行）。
+func TestConcurrentCustomCommandSetIsRaceFree(t *testing.T) {
+	st, _ := mustStore(t)
+	_, h := newEngineHost(t, st, nil)
+	p := pluginOf(t, h)
+	const n = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := p.Set(context.Background(), fmt.Sprintf("c%d", i), "ok"); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("Set: %v", err)
+	}
+	for i := 0; i < n; i++ {
+		if _, ok := p.Find(fmt.Sprintf("c%d", i)); !ok {
+			t.Fatalf("command c%d lost", i)
+		}
 	}
 }
 

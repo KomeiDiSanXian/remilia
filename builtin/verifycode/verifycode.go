@@ -210,8 +210,9 @@ func (p *Plugin) registerCommand() {
 		Usage:    "/verify <on|off|status>",
 		Summary:  "管理入群验证",
 		Category: "管理",
-		// #217：入群验证是当前会话配置，群角色通过 chat-admin 即可管理。
-		Permissions: []string{"chat-admin"},
+		// #259：验证开关持久化在账号级 key "enabled"，chat-admin 写入会关闭
+		// 所有群的入群验证；在 per-chat state 落地前保持账号级 admin。
+		Permissions: []string{"admin"},
 	}
 	handler := func(c *engine.Context) error {
 		args := c.Args()
@@ -242,7 +243,7 @@ func (p *Plugin) registerCommand() {
 		p.engine.OnDefinition(kind, def).
 			ID("verifycode/cmd/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
 	}

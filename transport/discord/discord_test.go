@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -452,5 +454,144 @@ func TestMemberReceiptsUseStableUserID(t *testing.T) {
 	}
 	if add2 := added("g1", "u2"); add2 == add1 {
 		t.Fatalf("different members share receipt %q", add1)
+	}
+}
+
+func nextDelivery(t *testing.T, a *Adapter) transport.Delivery {
+	t.Helper()
+	select {
+	case d := <-a.events:
+		return d
+	case <-time.After(time.Second):
+		t.Fatal("no delivery emitted")
+		return transport.Delivery{}
+	}
+}
+
+// TestDiscordGatewayInteractionDelivery 回归 #277：gateway 模式的 InteractionCreate
+// 处理器必须把组件交互交给 Decode，并解出 KindInteraction 与交互文本。
+func TestDiscordGatewayInteractionDelivery(t *testing.T) {
+	a := newAdapter(t)
+	a.onInteractionCreate(nil, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+		ID:        "i1",
+		Type:      discordgo.InteractionMessageComponent,
+		Token:     "itok",
+		ChannelID: "c1",
+		GuildID:   "g1",
+		Member:    &discordgo.Member{User: &discordgo.User{ID: "u1", Username: "alice"}},
+		Data:      discordgo.MessageComponentInteractionData{CustomID: "b1", Values: []string{"v1"}},
+	}})
+	d := nextDelivery(t, a)
+	ev, err := a.Decode(d)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.Kind != event.KindInteraction || ev.NativeID != "i1" || ev.Sender.ID != "u1" || ev.Chat.ID != "c1" {
+		t.Fatalf("event = %+v", ev)
+	}
+	if len(ev.Segments) != 1 || ev.Segments[0].Text != "b1 v1" {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	if got := a.ticket(string(d.Receipt)); got != "itok" {
+		t.Fatalf("ticket = %q, want itok", got)
+	}
+}
+
+// TestReactionRemoveDecodesAsReaction 回归 #277：取消回应必须解码为 KindReaction，
+// 保留表情与用户；它不能和添加回应共用 receipt。
+func TestReactionRemoveDecodesAsReaction(t *testing.T) {
+	a := newAdapter(t)
+	remove := &discordgo.MessageReactionRemove{MessageReaction: &discordgo.MessageReaction{
+		UserID: "u1", MessageID: "m1", ChannelID: "c1", GuildID: "g1",
+		Emoji: discordgo.Emoji{ID: "", Name: "👍"},
+	}}
+	a.onReactionRemove(nil, remove)
+	removed := nextDelivery(t, a)
+	ev, err := a.Decode(removed)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.Kind != event.KindReaction || ev.Sender.ID != "u1" || ev.NativeID != "m1" {
+		t.Fatalf("event = %+v", ev)
+	}
+	if len(ev.Segments) != 1 || ev.Segments[0].Text != "👍" {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+
+	a.onReactionAdd(nil, &discordgo.MessageReactionAdd{MessageReaction: remove.MessageReaction})
+	added := nextDelivery(t, a)
+	if added.Receipt == removed.Receipt {
+		t.Fatalf("add and remove share receipt %q", added.Receipt)
+	}
+}
+
+// TestDiscordCapabilitiesMatchMode 回归 #277/#278：能力必须与实际模式一致。
+// gateway 注册 InteractionCreate 且支持分片；interactions 走 webhook、没有 shard；
+// 两种模式都能收到交互，因此都声明 Buttons/Ephemeral。
+func TestDiscordCapabilitiesMatchMode(t *testing.T) {
+	gateway := newAdapter(t)
+	gcaps := gateway.Capabilities()
+	if !gcaps.Shardable || !gcaps.Buttons || !gcaps.Ephemeral {
+		t.Fatalf("gateway caps = %+v", gcaps)
+	}
+	if !gateway.inboundInteractions() {
+		t.Fatal("gateway mode must have an inbound interaction producer")
+	}
+	if _, total, _ := gateway.Shard(); total < 1 {
+		t.Fatalf("gateway Shard total = %d, want >= 1", total)
+	}
+
+	webhook, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "discord", Account: "1"},
+		Token:      "tok",
+		Mode:       "interactions",
+		ListenAddr: "127.0.0.1:0",
+		PublicKey:  hex.EncodeToString(make([]byte, ed25519.PublicKeySize)),
+	})
+	if err != nil {
+		t.Fatalf("New interactions: %v", err)
+	}
+	wcaps := webhook.Capabilities()
+	if wcaps.Shardable {
+		t.Fatal("interactions mode must not advertise sharding")
+	}
+	if !wcaps.Buttons || !wcaps.Ephemeral {
+		t.Fatalf("interactions caps = %+v", wcaps)
+	}
+	if !webhook.inboundInteractions() {
+		t.Fatal("interactions mode must have a webhook interaction producer")
+	}
+	if _, total, sharded := webhook.Shard(); total < 1 || sharded {
+		t.Fatalf("interactions Shard = total %d sharded %v, want valid single shard", total, sharded)
+	}
+}
+
+// TestCallbackTicketsArePruned 回归 #275：interaction token 必须有 TTL 与容量上限，
+// 否则按钮/Modal 长期使用会让 tickets map 无界增长。用假时钟验证过期与淘汰。
+func TestCallbackTicketsArePruned(t *testing.T) {
+	a := newAdapter(t)
+	now := time.Unix(1700000000, 0)
+	a.tickets = ttlmap.New(time.Minute, 8, func() time.Time { return now })
+
+	for i := 0; i < 5; i++ {
+		a.putTicket(fmt.Sprintf("dc:%d", i), fmt.Sprintf("tok%d", i))
+	}
+	if got := a.ticket("dc:3"); got != "tok3" {
+		t.Fatalf("ticket(dc:3) = %q, want tok3", got)
+	}
+	if got := a.tickets.Len(); got != 5 {
+		t.Fatalf("tickets = %d, want 5", got)
+	}
+
+	now = now.Add(2 * time.Minute)
+	if got := a.ticket("dc:3"); got != "" {
+		t.Fatalf("expired ticket = %q, want empty", got)
+	}
+
+	for i := 0; i < 32; i++ {
+		a.putTicket(fmt.Sprintf("dc:bulk:%d", i), "tok")
+	}
+	if got := a.tickets.Len(); got > 8 {
+		t.Fatalf("tickets = %d, want <= 8", got)
 	}
 }

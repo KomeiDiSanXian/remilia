@@ -43,7 +43,7 @@
 //	/cmd show <名称|ID>          （raw 同义）
 //	/cmd cooldown <名称|ID> <30s|off>
 //
-// /cmd 需要 chat-admin 权限；/cc、/custom 是兼容别名，/cc 对应 v1 的写法。
+// /cmd 需要账号级 admin 权限；/cc、/custom 是兼容别名，/cc 对应 v1 的写法。
 // 触发本身公开，不需要权限。flag 采用 `--key=value`：engine 的 command.Parse
 // 不会把下一个 token 当作 flag 值。若命令名与其他插件命令重名，两者会被
 // 分别匹配（v2 引擎不做跨插件去重），因此保留名列表只覆盖本插件与同族命令。
@@ -85,6 +85,10 @@ import (
 
 const (
 	namespace = "customcommands"
+	// pluginName 同时用作 manifest 名与 matcher 生命周期分组（#280）。
+	// 运行期 /cmd add 注册的 matcher 必须挂在同一分组下，/plugin off 与
+	// reload 才能通过 Engine.RemoveGroup 移除它们。
+	pluginName = "customcommands"
 
 	defaultUserName = "用户"
 	defaultChatName = "当前会话"
@@ -149,7 +153,7 @@ func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
-			Name:        "customcommands",
+			Name:        pluginName,
 			Version:     "2.1.0",
 			Description: "自定义命令（变量/别名/冷却 + /cmd 管理 + 持久化）",
 			Scope:       plugin.ScopeAccount,
@@ -243,6 +247,9 @@ func (p *Plugin) registerTriggers() {
 
 // registerNames 为每个名称注册一次命令 matcher。旧别名对应的 matcher 不会被
 // 注销（引擎只支持按分组移除），触发时按当前索引查找，找不到即静默。
+//
+// #280：registered 与规则表共用 p.mu，避免并发 /cmd add 竞态；matcher 显式
+// 挂到插件分组，停用/重载时随 RemoveGroup 移除。
 func (p *Plugin) registerNames(names ...string) {
 	var todo []string
 	p.mu.Lock()
@@ -268,6 +275,7 @@ func (p *Plugin) registerNames(names ...string) {
 				Category: "自定义",
 			}).
 				ID("customcommands/" + string(kind) + "/" + name).
+				Group(pluginName).
 				Handle(func(c *engine.Context) error { return p.trigger(c, name) })
 		}
 	}
@@ -335,8 +343,10 @@ func (p *Plugin) registerManage() {
 		Usage:    usage,
 		Summary:  "管理自定义命令",
 		Category: "管理",
-		// #217：自定义命令属于当前会话配置，群角色通过 chat-admin 即可管理。
-		Permissions: []string{"chat-admin"},
+		// #259：规则表仍是账号级 state（customcommands/rule:<ID>），chat-admin
+		// 写入会影响所有会话；在 master 明确提供 per-chat state 之前保持
+		// 账号级 admin。
+		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "add", Usage: "/cmd add <名称> <回复> [--alias=a,b] [--cooldown=30s]", Summary: "添加或更新命令"},
 			{Name: "remove", Usage: "/cmd remove <名称|ID>", Summary: "删除命令（del/delete 同义）"},
@@ -352,7 +362,7 @@ func (p *Plugin) registerManage() {
 		p.engine.OnDefinition(kind, def).
 			ID("customcommands/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
 	}

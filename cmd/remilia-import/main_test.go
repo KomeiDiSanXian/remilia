@@ -10,8 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 )
@@ -47,6 +51,35 @@ func testDBAt(t *testing.T, path string) *sql.DB {
 	return db
 }
 
+// emptyDB 只建表，不写入任何 v1 数据，供精确授权测试使用。
+func emptyDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "bot.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	stmts := []string{
+		`CREATE TABLE user_roles (id INTEGER PRIMARY KEY, user_id TEXT, role_name TEXT)`,
+		`CREATE TABLE user_permissions (id INTEGER PRIMARY KEY, user_id TEXT, resource TEXT, action TEXT)`,
+		`CREATE TABLE acl_config_models (id INTEGER PRIMARY KEY, mode INTEGER)`,
+		`CREATE TABLE acl_entry_models (id INTEGER PRIMARY KEY, user_id TEXT, note TEXT)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	return db
+}
+
+func execSQL(t *testing.T, db *sql.DB, stmt string) {
+	t.Helper()
+	if _, err := db.Exec(stmt); err != nil {
+		t.Fatalf("exec %q: %v", stmt, err)
+	}
+}
+
 // setACLMode 修改测试库的 v1 ACL 模式。
 func setACLMode(t *testing.T, db *sql.DB, mode int) {
 	t.Helper()
@@ -61,8 +94,12 @@ func TestLoadAndWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadPermissions: %v", err)
 	}
-	if !perms["u1"]["admin"] || !perms["u1"]["command:weather:run"] || !perms["u1"]["command:weather:*"] {
+	if !perms["u1"]["admin"] || !perms["u1"]["command:weather:run"] {
 		t.Fatalf("perms = %+v", perms)
+	}
+	// #263：精确 action 不能扩张成 resource:*。
+	if perms["u1"]["command:weather:*"] {
+		t.Fatalf("exact v1 action expanded to wildcard: %+v", perms)
 	}
 	acl, err := loadACL(db)
 	if err != nil {
@@ -354,6 +391,219 @@ func TestLoadACLWithoutModeConfig(t *testing.T) {
 	if _, err := scoped.Get(context.Background(), "acl", "mode"); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("mode should not be written without v1 config: %v", err)
 	}
+}
+
+// TestImporterPreservesExactV1Permissions 覆盖 #263：
+// v1 的 admin:manage 必须保持精确授予，不能变成 v2 的账号级 admin。
+func TestImporterPreservesExactV1Permissions(t *testing.T) {
+	db := emptyDB(t)
+	execSQL(t, db, `INSERT INTO user_permissions (user_id, resource, action) VALUES ('u1', 'admin', 'manage')`)
+	execSQL(t, db, `INSERT INTO user_permissions (user_id, resource, action) VALUES ('u1', 'command:weather', 'run')`)
+	perms, err := loadPermissions(db)
+	if err != nil {
+		t.Fatalf("loadPermissions: %v", err)
+	}
+	if perms["u1"]["admin:manage"] != true || perms["u1"]["command:weather:run"] != true {
+		t.Fatalf("exact grants missing: %+v", perms)
+	}
+	if perms["u1"]["admin"] || perms["u1"]["admin:*"] || perms["u1"]["command:weather:*"] {
+		t.Fatalf("exact v1 action expanded to wildcard/account admin: %+v", perms)
+	}
+	store := state.NewMemory()
+	if _, _, err := writeState(context.Background(), store, perms, aclSnapshot{}); err != nil {
+		t.Fatalf("writeState: %v", err)
+	}
+	raw, err := store.Get(context.Background(), permissionNamespace, "user:u1")
+	if err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	for _, forbidden := range []string{`"admin"`, `"admin:*"`, `"command:weather:*"`} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("state contains synthesized grant %s: %s", forbidden, raw)
+		}
+	}
+	p := newPermissionPlugin(t, store)
+	ev := event.Event{Sender: event.User{ID: "u1"}}
+	if p.Authorize(context.Background(), ev, "admin") {
+		t.Fatal("v1 admin:manage must not authorize account admin")
+	}
+	if p.Authorize(context.Background(), ev, "admin:kick") {
+		t.Fatal("v1 admin:manage must not authorize admin:kick")
+	}
+	if !p.Authorize(context.Background(), ev, "admin:manage") {
+		t.Fatal("exact v1 grant should still authorize itself")
+	}
+	if !p.Authorize(context.Background(), ev, "command:weather:run") {
+		t.Fatal("exact v1 command grant should still authorize")
+	}
+}
+
+// TestImporterPreservesStarColonStar 覆盖 #263：v1 {*,*} 必须映射为 v2 的 "*"。
+func TestImporterPreservesStarColonStar(t *testing.T) {
+	db := emptyDB(t)
+	execSQL(t, db, `INSERT INTO user_permissions (user_id, resource, action) VALUES ('star', '*', '*')`)
+	perms, err := loadPermissions(db)
+	if err != nil {
+		t.Fatalf("loadPermissions: %v", err)
+	}
+	if !perms["star"]["*"] {
+		t.Fatalf("v1 {*,*} should map to v2 *: %+v", perms)
+	}
+	if perms["star"]["*:*"] {
+		t.Fatalf("v1 {*,*} must not stay inert as *:*: %+v", perms)
+	}
+	store := state.NewMemory()
+	if _, _, err := writeState(context.Background(), store, perms, aclSnapshot{}); err != nil {
+		t.Fatalf("writeState: %v", err)
+	}
+	p := newPermissionPlugin(t, store)
+	ev := event.Event{Sender: event.User{ID: "star"}}
+	for _, want := range []string{"admin", "owner", "chat-admin", "command:weather", "message:delete"} {
+		if !p.Authorize(context.Background(), ev, want) {
+			t.Fatalf("v1 superadmin-equivalent grant should authorize %q", want)
+		}
+	}
+}
+
+// TestImportRerunPreservesV2Grants 覆盖 #269：重跑不能删除 v2 新授权。
+func TestImportRerunPreservesV2Grants(t *testing.T) {
+	ctx := context.Background()
+	perms := map[string]map[string]bool{"u1": {"admin": true}}
+	store := state.NewMemory()
+	if _, _, err := writeState(ctx, store, perms, aclSnapshot{}); err != nil {
+		t.Fatalf("first import: %v", err)
+	}
+	addStoreGrant(t, store, "u1", "trusted")
+	if _, _, err := writeState(ctx, store, perms, aclSnapshot{}); err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	set := readStoreSet(t, store, permissionNamespace, "user:u1")
+	if !set["admin"] || !set["trusted"] {
+		t.Fatalf("rerun lost v2 grant: %+v", set)
+	}
+}
+
+// TestImportRerunDoesNotResurrectRevokedV1Grant 覆盖 #269：
+// 在 v2 撤销过的 v1 授权不能在重跑后复活。
+func TestImportRerunDoesNotResurrectRevokedV1Grant(t *testing.T) {
+	ctx := context.Background()
+	perms := map[string]map[string]bool{"u1": {"admin": true, "trusted": true}}
+	store := state.NewMemory()
+	if _, _, err := writeState(ctx, store, perms, aclSnapshot{}); err != nil {
+		t.Fatalf("first import: %v", err)
+	}
+	removeStoreGrant(t, store, "u1", "admin")
+	if _, _, err := writeState(ctx, store, perms, aclSnapshot{}); err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	set := readStoreSet(t, store, permissionNamespace, "user:u1")
+	if set["admin"] {
+		t.Fatalf("revoked v1 grant resurrected: %+v", set)
+	}
+	if !set["trusted"] {
+		t.Fatalf("unrelated grant lost: %+v", set)
+	}
+}
+
+// failAfterStore 允许前 remaining 次 Put 成功，之后返回错误。
+type failAfterStore struct {
+	state.Store
+	remaining int
+}
+
+func (s *failAfterStore) Put(ctx context.Context, namespace, key string, value []byte, opts ...state.Opt) error {
+	if s.remaining <= 0 {
+		return errors.New("boom")
+	}
+	s.remaining--
+	return s.Store.Put(ctx, namespace, key, value, opts...)
+}
+
+// TestWriteStateRollsBackOnFailure 保证写入失败时不会留下部分 state。
+func TestWriteStateRollsBackOnFailure(t *testing.T) {
+	ctx := context.Background()
+	base := state.NewMemory()
+	store := &failAfterStore{Store: base, remaining: 1}
+	perms := map[string]map[string]bool{
+		"u1": {"admin": true},
+		"u2": {"trusted": true},
+	}
+	if _, _, err := writeState(ctx, store, perms, aclSnapshot{}); err == nil {
+		t.Fatal("expected write failure")
+	}
+	items, err := base.List(ctx, permissionNamespace, "", 0)
+	if err != nil {
+		t.Fatalf("list permission: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("partial permission state after failed import: %+v", items)
+	}
+}
+
+func newPermissionPlugin(t *testing.T, store state.Store) *permission.Plugin {
+	t.Helper()
+	reg := plugin.NewRegistry()
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: engine.New(), State: store,
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	inst, ok := h.Get("permission")
+	if !ok {
+		t.Fatal("permission instance missing")
+	}
+	return inst.(*permission.Plugin)
+}
+
+func readStoreSet(t *testing.T, store state.Store, namespace, key string) map[string]bool {
+	t.Helper()
+	raw, err := store.Get(context.Background(), namespace, key)
+	if err != nil {
+		t.Fatalf("get %s/%s: %v", namespace, key, err)
+	}
+	var list []string
+	if err := jsonx.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("decode %s/%s: %v", namespace, key, err)
+	}
+	set := make(map[string]bool, len(list))
+	for _, item := range list {
+		set[item] = true
+	}
+	return set
+}
+
+func putStoreSet(t *testing.T, store state.Store, namespace, key string, set map[string]bool) {
+	t.Helper()
+	raw, err := marshalStringSet(set)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := store.Put(context.Background(), namespace, key, raw); err != nil {
+		t.Fatalf("put %s/%s: %v", namespace, key, err)
+	}
+}
+
+func addStoreGrant(t *testing.T, store state.Store, user, perm string) {
+	t.Helper()
+	set := readStoreSet(t, store, permissionNamespace, "user:"+user)
+	set[perm] = true
+	putStoreSet(t, store, permissionNamespace, "user:"+user, set)
+}
+
+func removeStoreGrant(t *testing.T, store state.Store, user, perm string) {
+	t.Helper()
+	set := readStoreSet(t, store, permissionNamespace, "user:"+user)
+	delete(set, perm)
+	putStoreSet(t, store, permissionNamespace, "user:"+user, set)
 }
 
 // TestCustomRoleReportUnmapped 覆盖 #166：v1 自定义角色必须在 dry-run

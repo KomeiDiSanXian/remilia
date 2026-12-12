@@ -44,6 +44,10 @@ const (
 	privilegedIntents = 1<<9 | 1<<10 | 1<<12 | 1<<26 | 1<<27 | 1<<28 | 1<<29
 	qqReconnectMin    = time.Second
 	qqReconnectMax    = time.Minute
+	// wsHandshakeTimeout 是 Connect 等待首个 READY/RESUMED（或首个失败）的
+	// 上限，也是连接建立后等待鉴权确认的读超时（#267）。gateway 只回 Hello
+	// 却不下发 READY 时按失败处理，避免 Connect 误报成功。
+	wsHandshakeTimeout = 15 * time.Second
 )
 
 type wsPayload struct {
@@ -156,22 +160,49 @@ func authFrame(token string, intents int, session *wsSession) wsAuthFrame {
 	return identifyFrame(token, intents)
 }
 
-func (a *Adapter) runWS(ctx context.Context, done chan struct{}) {
+// runWS 是 WS 后台重连循环（#267）。
+//
+// ready 用于把首个连接结果交给 Connect：会话建立成功（READY/RESUMED）时
+// 收到 nil，首个失败收到错误。之后的失败只更新 gateway 健康信号，
+// 不阻塞后台重连。
+func (a *Adapter) runWS(ctx context.Context, done chan struct{}, ready chan<- error) {
 	defer close(done)
+	// #267：后台循环退出（Close 或不可恢复错误）后 gateway 不再健康。
+	defer func() {
+		a.wsMu.Lock()
+		a.wsHealthy = false
+		a.wsMu.Unlock()
+	}()
 	session := &wsSession{}
 	delay := qqReconnectMin
+	reported := false
+	report := func(err error) {
+		if reported {
+			return
+		}
+		reported = true
+		select {
+		case ready <- err:
+		default:
+		}
+	}
 	for {
 		if ctx.Err() != nil {
+			report(ctx.Err())
 			return
 		}
 		started := time.Now()
-		err := a.connectWS(ctx, session)
+		err := a.connectWS(ctx, session, func() { report(nil) })
 		if ctx.Err() != nil {
+			report(ctx.Err())
 			return
 		}
 		if err == nil {
 			return
 		}
+		// #267：后台重连失败也要暴露给 readiness，而不是静默重试。
+		a.recordGatewayError(err)
+		report(err)
 		if time.Since(started) >= time.Minute {
 			delay = qqReconnectMin
 		}
@@ -187,7 +218,11 @@ func (a *Adapter) runWS(ctx context.Context, done chan struct{}) {
 	}
 }
 
-func (a *Adapter) connectWS(ctx context.Context, session *wsSession) (retErr error) {
+// connectWS 建立一条 gateway 连接并跑完它的生命周期。
+//
+// onReady 在收到 READY/RESUMED（鉴权确认）后调用一次；非 nil 时由
+// runWS 用于结束 Connect 的等待（#267）。
+func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady func()) (retErr error) {
 	token, err := a.accessToken(ctx)
 	if err != nil {
 		return err
@@ -254,6 +289,9 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession) (retErr err
 	if err := write(auth); err != nil {
 		return err
 	}
+	// #267：鉴权帧发出后必须在有限时间内收到 READY/RESUMED，否则连接视为
+	// 失败（例如错误 intents 被 4014 关闭、gateway 只回 Hello）。
+	_ = conn.SetReadDeadline(time.Now().Add(wsHandshakeTimeout))
 
 	hbCtx, cancelHB := context.WithCancel(ctx)
 	defer cancelHB()
@@ -298,9 +336,19 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession) (retErr err
 				_ = jsonx.Unmarshal(frame.D, &ready)
 				session.begin(ready.SessionID, frame.S)
 				acked = true
+				_ = conn.SetReadDeadline(time.Time{})
+				a.clearGatewayError()
+				if onReady != nil {
+					onReady()
+				}
 				continue
 			case "RESUMED":
 				acked = true
+				_ = conn.SetReadDeadline(time.Time{})
+				a.clearGatewayError()
+				if onReady != nil {
+					onReady()
+				}
 				continue
 			case "":
 				continue

@@ -147,8 +147,12 @@ func TestWebhookValidationAndDispatch(t *testing.T) {
 	if ev.Kind != event.KindGroupMessage || ev.Chat.ID != "g1" || ev.Sender.ID != "u1" || ev.Sender.GroupRole != event.GroupRoleAdmin {
 		t.Fatalf("event = %+v", ev)
 	}
-	if len(ev.Segments) != 1 || ev.Segments[0].Text != "/ping" {
+	// #268：@ 机器人从正文拆成 mention 段，文本段不再包含 <@...>。
+	if len(ev.Segments) != 2 || ev.Segments[0].Type != event.SegmentMention || ev.Segments[0].UserID != "bot" || ev.Segments[1].Text != "/ping" {
 		t.Fatalf("segments = %+v", ev.Segments)
+	}
+	if event.Content(ev) != "/ping" {
+		t.Fatalf("content = %q", event.Content(ev))
 	}
 
 	raw2, err := a.Encode(effect.Effect{
@@ -420,6 +424,13 @@ func TestWebSocketGateway(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 	defer a.Close(context.Background())
+	// #267：会话建立成功后 gateway 健康信号必须为 true 且错误清空。
+	if !a.GatewayHealthy() {
+		t.Fatal("GatewayHealthy = false after successful WS connect")
+	}
+	if err := a.LastGatewayError(); err != nil {
+		t.Fatalf("LastGatewayError after successful connect = %v", err)
+	}
 	items, err := a.Recv(ctx)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("Recv = %d %v", len(items), err)

@@ -26,6 +26,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -66,7 +67,8 @@ type Adapter struct {
 	events      chan transport.Delivery
 	botID       int64
 	botUsername string
-	tickets     map[string]string
+	// tickets 保存 callback_query 票据，带 TTL 与容量上限（#275）。
+	tickets *ttlmap.Cache
 	// 轮询退避与最近一次错误（#218）：getUpdates 瞬时失败时在 Recv 内重试，
 	// 并把最后错误暴露给健康检查，避免轮询静默退出后 /readyz 仍然为真。
 	retryBase time.Duration
@@ -110,7 +112,8 @@ func New(cfg Config) (*Adapter, error) {
 		client = &http.Client{Timeout: cfg.PollTimeout + 15*time.Second}
 	}
 	return &Adapter{
-		cfg: cfg, client: client, events: make(chan transport.Delivery, 128), tickets: make(map[string]string),
+		cfg: cfg, client: client, events: make(chan transport.Delivery, 128),
+		tickets:   ttlmap.New(callbackTicketTTL, maxCallbackTickets, nil),
 		retryBase: time.Second, retryMax: 30 * time.Second,
 	}, nil
 }
@@ -1024,16 +1027,20 @@ func transientPollError(err error) bool {
 	return true
 }
 
+// callbackTicketTTL 与 maxCallbackTickets 限定回调票据的生命周期与总量（#275）：
+// 票据只在 callback_query 的短回复窗口内有用，过期或超限后由缓存淘汰，
+// 避免长跑机器人在大量内联键盘交互后无界增长。
+const (
+	callbackTicketTTL  = 15 * time.Minute
+	maxCallbackTickets = 1024
+)
+
 func (a *Adapter) putTicket(key, callbackID string) {
-	a.mu.Lock()
-	a.tickets[key] = callbackID
-	a.mu.Unlock()
+	a.tickets.Put(key, callbackID)
 }
 
 func (a *Adapter) ticket(key string) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.tickets[key]
+	return a.tickets.Get(key)
 }
 
 func (a *Adapter) sendFile(ctx context.Context, method string, params map[string]any) (transport.Receipt, error) {

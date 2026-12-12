@@ -47,7 +47,8 @@ func newHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Host) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
-		Config: map[string]map[string]any{"keywordfilter": cfg},
+		// #259：/filter 管理账号级禁用词，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"keywordfilter": cfg, "permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)

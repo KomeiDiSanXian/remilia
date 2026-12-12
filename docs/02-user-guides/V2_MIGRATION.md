@@ -204,7 +204,9 @@ ha:
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
 - 权限：已接入命令分发鉴权，支持 owner/admin/trusted、自定义角色/等级、群角色、
   授权通配与持久化；v1 的 Provider（外部权限源）尚未移植，自定义角色需在
-  `plugins.permission.roles` 中给出等价定义（详见 2.1 与 40 审计）。
+  `plugins.permission.roles` 中给出等价定义（详见 2.1 与 40 审计）。群主/群管理员只获得当前会话的
+  chat-admin；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的配置仍是
+  账号级 state，因此其管理命令保持账号级 admin（#259）。
 - ACL：已支持 `disabled`/`blacklist`/`whitelist` 三种模式；v1 白名单账号迁移后
   保持白名单，未列出用户被拒绝（#165）。
 - 已知问题：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
@@ -257,3 +259,5 @@ v1 ACL 的三种模式都会原样映射：`disabled` 保留名单但不拦截�
 v1 没有记录 ACL 模式时不会覆盖 v2 `acl/mode`，历史条目按 unmapped 跳过，
 避免它们在新默认模式下变成拒绝项。导入前请停止 v2 进程或确认它没有持有
 该 state 目录。
+
+> #264 更新：v1 ACL `whitelist` 已通过 #165 迁移为 v2 whitelist，不再中止导入。

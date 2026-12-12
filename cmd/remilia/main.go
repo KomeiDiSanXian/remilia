@@ -136,8 +136,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	registry, err := builtinRegistry()
+	if err != nil {
+		return err
+	}
+	// #285：--check 和启动都拒绝没有对应 manifest 的 plugins.* 配置；
+	// 历史别名（plugins.lang -> i18n）已在 LoadConfig 中归一化。
+	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
+		return err
+	}
 	if *check {
-		log.Printf("[remilia] config %s is valid (version=%d accounts=%d)", *configPath, cfg.Version, len(cfg.Accounts))
+		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d)", *configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins))
 		return nil
 	}
 	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
@@ -145,6 +154,11 @@ func run() error {
 	}
 	if cfg.HA.Lease.Backend == "redis" {
 		log.Printf("[warn] redis lease cannot guarantee fencing across failover; only use with ha.profile=standard + allow_unsafe_redis")
+	}
+	// 修复 #181：filestore 每次写入都重写整个 namespace，key 越多写放大越明显。
+	// 启动时显式警告，并可用 state.max_entries 让误用快速失败。
+	if cfg.State.Backend == "file" {
+		log.Printf("[warn] state.backend=file rewrites the entire namespace file on every write; use state.backend=sqlite or redis for large state (state.max_entries can cap a namespace)")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -208,10 +222,6 @@ func run() error {
 		accounts = append(accounts, ref)
 	}
 
-	registry, err := builtinRegistry()
-	if err != nil {
-		return err
-	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logs := logbuf.New(1000)
 	log.SetOutput(io.MultiWriter(os.Stderr, logs))
@@ -435,6 +445,11 @@ func builtinFactories() []plugin.Factory {
 		verifycode.New,
 		welcome.New,
 	}
+}
+
+// newPluginRegistry 保留给配置名回归测试；等价于 builtinRegistry。
+func newPluginRegistry() (*plugin.Registry, error) {
+	return builtinRegistry()
 }
 
 func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error, error) {
@@ -700,7 +715,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 func buildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
 	switch cfg.State.Backend {
 	case "file":
-		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir})
+		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir, MaxEntries: cfg.State.MaxEntries})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -767,7 +782,12 @@ func buildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() 
 	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" && cfg.HA.Outbox.Backend != "redis" {
 		return state.NewMemorySent(), func() error { return nil }, nil
 	}
-	addr := cfg.HA.Outbox.Addr
+	// #270：file outbox 的 addr 不参与后端选择，不能让残留的 localhost 地址
+	// 在 node 模式里把 sent 去重状态带到本机 Redis。
+	addr := ""
+	if cfg.HA.Outbox.Backend == "redis" {
+		addr = cfg.HA.Outbox.Addr
+	}
 	if addr == "" {
 		addr = cfg.HA.Spool.Addr
 	}

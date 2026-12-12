@@ -43,7 +43,11 @@ type Matcher struct {
 	order      int
 	id         string
 	group      string
-	err        error
+	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
+	groupEpoch uint64
+	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组（#280）。
+	groupExplicit bool
+	err           error
 	// once/ttl 在 Handle 之前配置，注册后只读；运行时状态用原子字段。
 	once      bool
 	ttl       time.Duration
@@ -79,7 +83,9 @@ func (m *Matcher) chainFor(state *engineState) Handler {
 	}
 	mws := make([]Middleware, 0, len(local)+len(state.middlewares))
 	mws = append(mws, local...)
-	mws = append(mws, state.middlewares...)
+	for _, nm := range state.middlewares {
+		mws = append(mws, nm.fn)
+	}
 	h := compose(m.handler, mws)
 	m.chain.Store(&matcherChain{state: state, gen: gen, handler: h})
 	return h
@@ -103,9 +109,14 @@ func (m *Matcher) Priority(p int) *Matcher {
 	return m
 }
 
-// Group 设置分组。
+// Group 显式设置分组。
+//
+// 显式分组用于运行期动态注册的 matcher（如 customcommands 的 /cmd add，见
+// #280）：它们不属于某次 Setup 的注册代次，但仍需要在插件停用/重载时随
+// RemoveGroup 一起移除。
 func (m *Matcher) Group(group string) *Matcher {
 	m.group = group
+	m.groupExplicit = true
 	return m
 }
 
@@ -308,13 +319,18 @@ func (m *Matcher) hasName(name string) bool {
 	return false
 }
 
-func (m *Matcher) ensureID(index int) {
+// ensureID 为未显式设置 ID 的 matcher 生成引擎生命周期内唯一的标识。
+//
+// 修复 #282：旧实现用当前 matcher 数量作为序号，RemoveGroup 缩短切片后重新
+// 注册同名命令会复用存活 matcher 的 ID（effect.ID/DedupKey 冲突）。这里改用
+// Engine 的单调计数器，序号在引擎整个生命周期内只增不减。
+func (m *Matcher) ensureID(seq uint64) {
 	if m.id == "" {
 		name := m.command
 		if m.def != nil {
 			name = m.def.Name
 		}
-		m.id = string(m.kind) + "/" + name + "/" + strconv.Itoa(index)
+		m.id = string(m.kind) + "/" + name + "/" + strconv.FormatUint(seq, 10)
 	}
 }
 

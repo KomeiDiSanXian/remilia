@@ -370,6 +370,8 @@ type AccountStatus struct {
 	Dependencies   []plugin.DependencyStatus `json:"dependencies,omitempty"`
 	Stale          bool                      `json:"stale"`
 	ReplyPolicy    effect.ReplyPolicy        `json:"reply_policy"`
+	// Health 是 source/启动上下文健康快照（#267）。
+	Health Health `json:"health"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -412,6 +414,7 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.ReplyPolicy = e.rt.ReplyPolicy()
 				st.Prepared = e.rt.Prepared()
 				st.Ready = e.rt.Ready()
+				st.Health = e.rt.Health()
 			}
 		} else if rt := prepared[account.Key()]; rt != nil {
 			st.Prepared = true

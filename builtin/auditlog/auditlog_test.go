@@ -3,6 +3,8 @@ package auditlog
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -560,6 +562,87 @@ func TestAuditCloseIsIdempotent(t *testing.T) {
 	}
 	if err := env.plugin.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// TestAuditTailHonorsCount 覆盖 #285：/audit tail N 必须使用 N，而不是固定 20。
+func TestAuditTailHonorsCount(t *testing.T) {
+	env := newTestEnv(t, nil)
+	now := time.Now().UTC().Add(-time.Minute)
+	for i := 0; i < 5; i++ {
+		env.audit(t, Record{
+			Time: now.Add(time.Duration(i) * time.Second), UserID: "u1", ChatID: "g1",
+			Action: "command", Content: fmt.Sprintf("/cmd%d", i),
+		})
+	}
+	em := env.process(t, "/audit tail 2")
+	lines := strings.Split(strings.TrimSpace(strings.Join(em.texts, "\n")), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("tail 2 returned %d lines: %q", len(lines), strings.Join(em.texts, "\n"))
+	}
+}
+
+// TestAuditRetentionRunsPeriodically 覆盖 #285：retention 必须由后台周期任务执行，
+// 不能只在 Setup 时清理一次。
+func TestAuditRetentionRunsPeriodically(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newJSONLStore(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("newJSONLStore: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, rec := range []Record{
+		{Time: now.AddDate(0, 0, -10), UserID: "u1", Action: "command", Content: "old"},
+		{Time: now, UserID: "u1", Action: "command", Content: "keep"},
+	} {
+		if err := store.Append(ctx, rec); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	p := &Plugin{
+		backend:           backendJSONL,
+		dir:               dir,
+		retention:         1,
+		retentionInterval: 5 * time.Millisecond,
+		now:               time.Now,
+		logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		store:             store,
+	}
+	ran := make(chan struct{}, 1)
+	p.onRetention = func() {
+		select {
+		case ran <- struct{}{}:
+		default:
+		}
+	}
+	p.startRetention(ctx)
+	t.Cleanup(func() { _ = p.Close() })
+
+	select {
+	case <-ran:
+	case <-time.After(3 * time.Second):
+		t.Fatal("periodic retention did not run")
+	}
+	recs, err := store.Recent(ctx, 10)
+	if err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	if len(recs) != 1 || recs[0].Content != "keep" {
+		t.Fatalf("records after periodic retention = %+v", recs)
+	}
+}
+
+// TestAuditRetentionDaysBound 覆盖 #285：retention_days 转 int 前必须限制上限。
+func TestAuditRetentionDaysBound(t *testing.T) {
+	cfg, err := loadConfig(&plugin.Context{Config: map[string]any{"retention_days": int64(7)}})
+	if err != nil || cfg.retentionDays != 7 {
+		t.Fatalf("loadConfig retention_days=7 = %+v, %v", cfg, err)
+	}
+	if _, err := loadConfig(&plugin.Context{Config: map[string]any{
+		"retention_days": int64(maxRetentionDays + 1),
+	}}); err == nil {
+		t.Fatal("loadConfig should reject retention_days above maxRetentionDays")
 	}
 }
 

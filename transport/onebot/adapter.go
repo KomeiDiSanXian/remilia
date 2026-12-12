@@ -100,7 +100,11 @@ type wsHeader struct {
 	MessageID   int64  `json:"message_id"`
 	GroupID     int64  `json:"group_id"`
 	UserID      int64  `json:"user_id"`
-	Flag        string `json:"flag"`
+	// OperatorID / TargetID 是通知事件的标识字段（#273）：撤回、禁言、戳一戳等
+	// 在同一秒内可能连续发生，缺少它们会让原生键碰撞、去重丢掉后续事件。
+	OperatorID int64  `json:"operator_id"`
+	TargetID   int64  `json:"target_id"`
+	Flag       string `json:"flag"`
 }
 
 type wsMessage struct {
@@ -139,6 +143,8 @@ func (m wsMessage) header() wsHeader {
 		MessageID:   m.MessageID,
 		GroupID:     m.GroupID,
 		UserID:      m.UserID,
+		OperatorID:  m.OperatorID,
+		TargetID:    m.TargetID,
 		Flag:        m.Flag,
 	}
 }
@@ -653,7 +659,12 @@ func (a *Adapter) classifyHeader(msg wsHeader) (inbound, error) {
 		if !group {
 			chatID = strconv.FormatInt(msg.UserID, 10)
 		}
-		native := fmt.Sprintf("notice/%s/%s/%d/%d/%d", msg.NoticeType, msg.SubType, msg.Time, msg.GroupID, msg.UserID)
+		// #273：通知的原生键必须包含事件标识，否则同一秒内的两次撤回/戳一戳
+		// 会得到相同 receipt，被 WAL/outbox 去重当成重投丢弃。相同载荷重投
+		// 仍产生同一键，保证去重稳定。
+		native := fmt.Sprintf("notice/%s/%s/%d/%d/%d/%d/%d/%d",
+			msg.NoticeType, msg.SubType, msg.Time, msg.GroupID, msg.UserID,
+			msg.MessageID, msg.TargetID, msg.OperatorID)
 		return inbound{kind: kind, chatID: chatID, nativeID: native, group: group}, nil
 	case "request":
 		group := msg.GroupID != 0
@@ -690,7 +701,9 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if userID == 0 {
 		userID = msg.UserID
 	}
-	if userID == 0 && msg.OperatorID != 0 {
+	// #273：通知（撤回/禁言/管理等）的 user_id 往往是被操作对象（如被撤回消息的
+	// 作者），动作发起者是 operator_id；Sender 必须表示操作者，否则审计/风控认错人。
+	if msg.PostType == "notice" && msg.OperatorID != 0 {
 		userID = msg.OperatorID
 	}
 	segments, mentions, directed := parseSegments(msg.Message, msg.RawMessage, msg.SelfID)
@@ -1168,7 +1181,10 @@ func role(s string) event.GroupRole {
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
-		Actions:      transport.CapSend | transport.CapDelete,
+		// #278：Encode 实际实现发送/撤回/禁言/踢人，声明必须与之一致；
+		// 图片/音频/视频/文件段都经 file 字段编码，属于媒体发送能力。
+		Actions:      transport.CapSend | transport.CapDelete | transport.CapMute | transport.CapKick,
 		MaxTextBytes: 4500,
+		MediaUpload:  true,
 	}
 }

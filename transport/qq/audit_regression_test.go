@@ -448,7 +448,7 @@ func TestWSReconnectResumesSession(t *testing.T) {
 	defer cancel()
 
 	session := &wsSession{}
-	if err := a.connectWS(ctx, session); err == nil {
+	if err := a.connectWS(ctx, session, nil); err == nil {
 		t.Fatal("first connectWS should end with op7 reconnect error")
 	}
 	first := <-identifyCh
@@ -459,7 +459,7 @@ func TestWSReconnectResumesSession(t *testing.T) {
 		t.Fatalf("session after first connect = %q/%d, want sess-1/5", session.id(), session.lastSeq())
 	}
 
-	if err := a.connectWS(ctx, session); err == nil {
+	if err := a.connectWS(ctx, session, nil); err == nil {
 		t.Fatal("second connectWS should end with op7 reconnect error")
 	}
 	second := <-resumeCh

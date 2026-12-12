@@ -3,6 +3,12 @@
 // 每个 namespace 一个 JSON 快照文件（临时文件 + fsync + rename），进程内串行写入。
 // 适用单节点/单 owner 场景：同一个 state 目录只能由一个进程持有
 // （HA 下由账号 lease 保证），不支持跨进程并发写。
+//
+// 大 namespace 注意（修复 #181）：每次 Put 都会序列化并重写整个 namespace 文件，
+// 写入成本随 key 数量线性增长（10 key 约 0.8ms，1000 key 约 1.7ms）。ACL/权限/
+// 欢迎词等大状态应使用 state/sqlitestore（单行更新）或 state/redisstore；
+// 必须继续使用 file 时，可用 Config.MaxEntries 给单个 namespace 设置硬上限，
+// 超限 Put 返回 ErrNamespaceFull。
 package filestore
 
 import (
@@ -29,12 +35,20 @@ type Config struct {
 	Dir string
 	// Sync 为 true 时每次写入都 fsync 文件与目录（默认 true）。
 	Sync *bool
+	// MaxEntries 限制单个 namespace 的条目数；0 表示不限制（默认）。
+	// filestore 每次写入都重写整个 namespace 文件，超过几十/几百个 key 后
+	// 写放大明显（修复 #181）；大 namespace 应改用 sqlitestore 或 redisstore。
+	MaxEntries int
 }
+
+// ErrNamespaceFull 表示 namespace 达到 Config.MaxEntries 上限（修复 #181）。
+var ErrNamespaceFull = errors.New("filestore: namespace entry limit reached")
 
 // Store 是文件后端的状态存储。
 type Store struct {
-	dir  string
-	sync bool
+	dir        string
+	sync       bool
+	maxEntries int
 
 	mu         sync.Mutex
 	namespaces map[string]*namespace
@@ -62,6 +76,9 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.Dir == "" {
 		return nil, errors.New("filestore: dir is required")
 	}
+	if cfg.MaxEntries < 0 {
+		return nil, errors.New("filestore: MaxEntries must be >= 0")
+	}
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("filestore: mkdir: %w", err)
 	}
@@ -72,6 +89,7 @@ func Open(cfg Config) (*Store, error) {
 	return &Store{
 		dir:        cfg.Dir,
 		sync:       sync,
+		maxEntries: cfg.MaxEntries,
 		namespaces: make(map[string]*namespace),
 	}, nil
 }
@@ -80,7 +98,10 @@ func Open(cfg Config) (*Store, error) {
 func (s *Store) Dir() string { return s.dir }
 
 // Get 实现 state.Store。
-func (s *Store) Get(_ context.Context, ns, key string) ([]byte, error) {
+func (s *Store) Get(ctx context.Context, ns, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -99,18 +120,24 @@ func (s *Store) Get(_ context.Context, ns, key string) ([]byte, error) {
 		}
 		return nil, state.ErrNotFound
 	}
-	return append([]byte(nil), e.Value...), nil
+	return state.CloneValue(e.Value), nil
 }
 
 // Put 实现 state.Store。
-func (s *Store) Put(_ context.Context, ns, key string, value []byte, opts ...state.Opt) error {
+func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...state.Opt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
 	if err != nil {
 		return err
 	}
-	e := entry{Value: append([]byte(nil), value...)}
+	if err := s.checkCapacity(n, ns, key); err != nil {
+		return err
+	}
+	e := entry{Value: state.CloneValue(value)}
 	if ttl := state.TTL(opts...); ttl > 0 {
 		exp := time.Now().Add(ttl).UTC()
 		e.ExpiresAt = &exp
@@ -121,7 +148,20 @@ func (s *Store) Put(_ context.Context, ns, key string, value []byte, opts ...sta
 }
 
 // CAS 实现 state.Store；old 为 nil 表示期望 key 不存在。
-func (s *Store) CAS(_ context.Context, ns, key string, old, new []byte) (bool, error) {
+func (s *Store) CAS(ctx context.Context, ns, key string, old, new []byte) (bool, error) {
+	return s.cas(ctx, ns, key, old, new, 0)
+}
+
+// CASWithTTL 实现 state.TTLCAS：CAS 成功时用 ttl 刷新过期时间（修复 #279）。
+// ttl <= 0 时保留当前 TTL，与 CAS 行为一致。
+func (s *Store) CASWithTTL(ctx context.Context, ns, key string, old, new []byte, ttl time.Duration) (bool, error) {
+	return s.cas(ctx, ns, key, old, new, ttl)
+}
+
+func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -140,9 +180,16 @@ func (s *Store) CAS(_ context.Context, ns, key string, old, new []byte) (bool, e
 	} else if !ok || !bytes.Equal(cur.Value, old) {
 		return false, nil
 	}
-	e := entry{Value: append([]byte(nil), new...)}
+	if err := s.checkCapacity(n, ns, key); err != nil {
+		return false, err
+	}
+	e := entry{Value: state.CloneValue(new)}
 	if ok {
 		e.ExpiresAt = cur.ExpiresAt
+	}
+	if ttl > 0 {
+		exp := time.Now().Add(ttl).UTC()
+		e.ExpiresAt = &exp
 	}
 	n.entries[key] = e
 	n.dirty = true
@@ -150,7 +197,10 @@ func (s *Store) CAS(_ context.Context, ns, key string, old, new []byte) (bool, e
 }
 
 // Delete 实现 state.Store。
-func (s *Store) Delete(_ context.Context, ns, key string) error {
+func (s *Store) Delete(ctx context.Context, ns, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -165,8 +215,31 @@ func (s *Store) Delete(_ context.Context, ns, key string) error {
 	return s.save(n)
 }
 
+// DeleteIf 实现 state.CondDelete：仅当当前值等于 old 时才删除（修复 #279）。
+func (s *Store) DeleteIf(ctx context.Context, ns, key string, old []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, err := s.namespace(ns)
+	if err != nil {
+		return false, err
+	}
+	e, ok := n.entries[key]
+	if !ok || expired(e, time.Now()) || !bytes.Equal(e.Value, old) {
+		return false, nil
+	}
+	delete(n.entries, key)
+	n.dirty = true
+	return true, s.save(n)
+}
+
 // List 实现 state.Store；结果按 key 升序。
-func (s *Store) List(_ context.Context, ns, prefix string, limit int) ([]state.KV, error) {
+func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state.KV, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -199,9 +272,25 @@ func (s *Store) List(_ context.Context, ns, prefix string, limit int) ([]state.K
 	}
 	out := make([]state.KV, 0, len(keys))
 	for _, key := range keys {
-		out = append(out, state.KV{Key: key, Value: append([]byte(nil), n.entries[key].Value...)})
+		out = append(out, state.KV{Key: key, Value: state.CloneValue(n.entries[key].Value)})
 	}
 	return out, nil
+}
+
+// checkCapacity 阻止 namespace 条目数超过 Config.MaxEntries（修复 #181）。
+// 已存在的 key 仍允许更新，避免容量限制阻断正常的覆盖写。
+func (s *Store) checkCapacity(n *namespace, ns, key string) error {
+	if s.maxEntries <= 0 {
+		return nil
+	}
+	if _, exists := n.entries[key]; exists {
+		return nil
+	}
+	if len(n.entries) >= s.maxEntries {
+		return fmt.Errorf("%w: namespace %q has %d entries (filestore Config.MaxEntries=%d); use sqlitestore or redisstore for large state",
+			ErrNamespaceFull, ns, len(n.entries), s.maxEntries)
+	}
+	return nil
 }
 
 // Namespaces 返回已经加载的 namespace 名称，用于诊断。

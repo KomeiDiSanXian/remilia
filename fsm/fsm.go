@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +31,12 @@ const (
 	// 修复 #203：缓存不再持有到 TTL 结束，而是定期回查 store，保证共享 store 的
 	// 多个 Manager 能在一个较小窗口内观察到其它 Manager 的 End。
 	cacheRevalidate = 5 * time.Second
+	// casRetries 是 Begin/Save 在 CAS 冲突时的最大重试次数。
+	casRetries = 4
 )
+
+// errSessionConflict 表示会话在多次 CAS 重试内持续被并发修改。
+var errSessionConflict = errors.New("fsm: session changed concurrently")
 
 // Scope 决定会话按用户还是按会话（群/频道）隔离。
 type Scope string
@@ -49,6 +56,9 @@ type Session struct {
 	Data      map[string]any `json:"data,omitempty"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
+	// Generation 是会话实例的代数：Begin 时单调递增，End/Save 用它做 CAS，
+	// 过期句柄不能结束或覆盖更新代数的会话（修复 #279）。
+	Generation uint64 `json:"generation,omitempty"`
 
 	ended bool
 }
@@ -186,6 +196,7 @@ func (m *Manager) Attach(eng *engine.Engine) error {
 	return nil
 }
 
+// route 处理会话中的输入。
 func (m *Manager) route(c *engine.Context) error {
 	text := strings.TrimSpace(event.Content(c.Event()))
 	if isExit(text) {
@@ -202,8 +213,8 @@ func (m *Manager) route(c *engine.Context) error {
 		return err
 	}
 	session.UpdatedAt = m.now()
-	// 只更新 store 中仍然存在且未被其它 Manager End 的会话（修复 #203）。
-	return m.saveExisting(c.Context(), session, def.TTL)
+	// 只更新 store 中代数仍然匹配的会话（修复 #203/#279）。
+	return m.save(c.Context(), session, def.TTL)
 }
 
 func (m *Manager) active(c *engine.Context) (string, bool) {
@@ -270,14 +281,50 @@ func (m *Manager) Begin(ctx context.Context, c *engine.Context, machine string) 
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	// Begin 是合法的重新创建：先清除旧墓碑，避免新会话被其它 Manager 当成已结束。
-	if err := m.store.Delete(ctx, endNamespace, key(s)); err != nil {
-		return nil, err
-	}
-	if err := m.save(ctx, s, def.TTL); err != nil {
+	if err := m.begin(ctx, s, def.TTL); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// begin 以单调代数创建（或覆盖）会话。
+//
+// 修复 #279：新代数取 store 中会话代数与 End 墓碑代数的最大值 + 1，并通过
+// CAS 写入；并发到达的旧 End 只能写入更低代数的墓碑，无法遮蔽新会话。
+func (m *Manager) begin(ctx context.Context, s *Session, ttl time.Duration) error {
+	k := key(s)
+	for attempt := 0; attempt < casRetries; attempt++ {
+		old, gen, err := m.storedSession(ctx, k)
+		if err != nil {
+			return err
+		}
+		// 墓碑代数是新代数必须越过的下界（没有墓碑时为 0）。
+		tomb, err := m.tombstoneGen(ctx, k)
+		if err != nil {
+			return err
+		}
+		if tomb > gen {
+			gen = tomb
+		}
+		if gen == math.MaxUint64 {
+			return fmt.Errorf("fsm: session %s generation exhausted", k)
+		}
+		s.Generation = gen + 1
+		raw, err := jsonx.Marshal(s)
+		if err != nil {
+			return err
+		}
+		ok, err := state.CASWithTTL(ctx, m.store, namespace, k, old, raw, ttl)
+		if err != nil {
+			return err
+		}
+		if ok {
+			s.ended = false
+			m.cachePut(k, s, ttl)
+			return nil
+		}
+	}
+	return fmt.Errorf("fsm: create session %s: %w", k, errSessionConflict)
 }
 
 // Get 读取当前事件对应的活动会话。
@@ -293,23 +340,64 @@ func (m *Manager) Get(ctx context.Context, c *engine.Context, machine string) (*
 //
 // 修复 #203：删除 session 后写入 End 墓碑（TTL 覆盖 revalidate + session TTL），
 // 共享同一个 store 的其它 Manager 会在缓存重新校验时看到并丢弃旧会话。
+// 修复 #279：墓碑带会话代数，删除前按代数与原始内容做 CAS；过期句柄既不能
+// 删除也不能墓碑遮蔽 Begin 之后创建的新会话。
 func (m *Manager) End(ctx context.Context, s *Session) error {
-	if s == nil {
+	if s == nil || s.ended {
+		// 同一个句柄重复 End 是幂等的；跨代数的过期句柄在下面按 ErrNotFound 处理。
 		return nil
 	}
-	s.ended = true
 	k := key(s)
-	m.cacheDelete(k)
-	if err := m.store.Delete(ctx, namespace, k); err != nil {
+	old, gen, err := m.storedSession(ctx, k)
+	if err != nil {
+		m.cacheDelete(k)
 		return err
 	}
-	return m.store.Put(ctx, endNamespace, k, []byte("1"), state.WithTTL(m.tombstoneTTL(s.Machine)))
+	if old == nil || gen != s.Generation {
+		m.cacheDelete(k)
+		return fmt.Errorf("fsm: session %s generation %d is stale (store has %d): %w",
+			k, s.Generation, gen, state.ErrNotFound)
+	}
+	// 先写带代数的墓碑，再按原始内容条件删除。并发的 Begin 会读到墓碑并把新
+	// 代数提升到墓碑之上，因此这个墓碑不会遮蔽新会话。
+	tomb := []byte(strconv.FormatUint(s.Generation, 10))
+	if err := m.store.Put(ctx, endNamespace, k, tomb, state.WithTTL(m.tombstoneTTL(s.Machine))); err != nil {
+		return err
+	}
+	for attempt := 0; attempt < casRetries; attempt++ {
+		ok, err := state.DeleteIf(ctx, m.store, namespace, k, old)
+		if err != nil {
+			return err
+		}
+		if ok {
+			s.ended = true
+			m.cacheDelete(k)
+			return nil
+		}
+		// 代数相同但内容被并发 Save 更新：重新读取原始内容后重试删除。
+		old, gen, err = m.storedSession(ctx, k)
+		if err != nil {
+			m.cacheDelete(k)
+			return err
+		}
+		if old == nil {
+			// 其它 End 已经删除成功，当前句柄视为过期。
+			break
+		}
+		if gen != s.Generation {
+			break
+		}
+	}
+	s.ended = true
+	m.cacheDelete(k)
+	return fmt.Errorf("fsm: session %s changed during End: %w", k, state.ErrNotFound)
 }
 
 // Save 持久化会话（End 后调用无效）。
 //
-// 修复 #203：Save 不会重新创建 store 中已不存在的会话，避免第二个 Manager
-// 用旧缓存把已 End 的会话写回。
+// 修复 #203：Save 不会重新创建 store 中已不存在的会话。
+// 修复 #279：Save 以会话代数为条件做 CAS；过期句柄无法覆盖 Begin 之后的新会话，
+// CAS 冲突时重新读取并校验代数，而不是直接 Put。
 func (m *Manager) Save(ctx context.Context, s *Session) error {
 	if s == nil || s.ended {
 		return nil
@@ -317,9 +405,6 @@ func (m *Manager) Save(ctx context.Context, s *Session) error {
 	def, ok := m.definition(s.Machine)
 	if !ok {
 		return fmt.Errorf("fsm: unknown machine %q", s.Machine)
-	}
-	if err := m.ensureActive(ctx, s); err != nil {
-		return err
 	}
 	s.UpdatedAt = m.now()
 	return m.save(ctx, s, def.TTL)
@@ -361,14 +446,7 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if cached, ok := m.cacheGet(key); ok {
 		return cached, nil
 	}
-	// 缓存未命中或已到重新校验时间：先看 End 墓碑，再看 store（修复 #203）。
-	ended, err := m.ended(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if ended {
-		return nil, state.ErrNotFound
-	}
+	// 缓存未命中：读 store，再用墓碑代数判断会话是否已被 End（修复 #203/#279）。
 	raw, err := m.store.Get(ctx, namespace, key)
 	if err != nil {
 		return nil, err
@@ -379,6 +457,14 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	}
 	if s.Machine != def.Name {
 		return nil, errors.New("fsm: session machine mismatch")
+	}
+	tomb, err := m.tombstoneGen(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	// 墓碑只对代数不高于它的会话生效；旧版本墓碑 "1" 也能结束代数为 0 的旧记录。
+	if tomb > 0 && tomb >= s.Generation {
+		return nil, state.ErrNotFound
 	}
 	// 修复 #199：store 的 TTL 从最后一次 Save 的 UpdatedAt 起算，缓存只能用剩余 TTL，
 	// 否则重新加载会把会话寿命再延长一个完整 TTL，超过 store 的实际过期时间。
@@ -392,65 +478,103 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	return cloneSession(&s), nil
 }
 
+// save 以会话代数为条件写入 store（修复 #279）。
 func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error {
 	if s == nil || s.ended {
 		return nil
 	}
-	raw, err := jsonx.Marshal(s)
+	k := key(s)
+	rawNew, err := jsonx.Marshal(s)
 	if err != nil {
 		return err
 	}
-	k := key(s)
-	if err := m.store.Put(ctx, namespace, k, raw, state.WithTTL(ttl)); err != nil {
-		m.cacheDelete(k)
-		return err
-	}
-	m.cachePut(k, s, ttl)
-	return nil
-}
-
-// saveExisting 只更新 store 中仍然存在的会话，避免旧缓存把已删除会话写回。
-func (m *Manager) saveExisting(ctx context.Context, s *Session, ttl time.Duration) error {
-	if s == nil || s.ended {
-		return nil
-	}
-	if err := m.ensureActive(ctx, s); err != nil {
-		return err
-	}
-	return m.save(ctx, s, ttl)
-}
-
-// ensureActive 校验会话未被 End 且仍存在于 store。
-func (m *Manager) ensureActive(ctx context.Context, s *Session) error {
-	k := key(s)
-	ended, err := m.ended(ctx, k)
-	if err != nil {
-		return err
-	}
-	if ended {
-		m.cacheDelete(k)
-		return fmt.Errorf("fsm: session %s already ended: %w", k, state.ErrNotFound)
-	}
-	if _, err := m.store.Get(ctx, namespace, k); err != nil {
-		m.cacheDelete(k)
-		if errors.Is(err, state.ErrNotFound) {
+	for attempt := 0; attempt < casRetries; attempt++ {
+		old, gen, err := m.storedSession(ctx, k)
+		if err != nil {
+			m.cacheDelete(k)
+			return err
+		}
+		if old == nil {
+			m.cacheDelete(k)
 			return fmt.Errorf("fsm: session %s no longer exists: %w", k, state.ErrNotFound)
 		}
-		return err
+		tomb, err := m.tombstoneGen(ctx, k)
+		if err != nil {
+			m.cacheDelete(k)
+			return err
+		}
+		if tomb > 0 && tomb >= s.Generation {
+			m.cacheDelete(k)
+			return fmt.Errorf("fsm: session %s already ended: %w", k, state.ErrNotFound)
+		}
+		if gen != s.Generation {
+			m.cacheDelete(k)
+			return fmt.Errorf("fsm: session %s generation %d is stale (store has %d): %w",
+				k, s.Generation, gen, state.ErrNotFound)
+		}
+		ok, err := m.casWrite(ctx, k, old, rawNew, ttl)
+		if err != nil {
+			m.cacheDelete(k)
+			return err
+		}
+		if ok {
+			m.cachePut(k, s, ttl)
+			return nil
+		}
+		// CAS 冲突：重新读取并校验代数，避免覆盖 Begin 创建的新会话。
 	}
-	return nil
+	m.cacheDelete(k)
+	return fmt.Errorf("fsm: save session %s: %w", k, errSessionConflict)
 }
 
-// ended 检查 End 墓碑是否存在。
-func (m *Manager) ended(ctx context.Context, k string) (bool, error) {
-	_, err := m.store.Get(ctx, endNamespace, k)
+// casWrite 使用后端的原子 CAS+TTL 扩展刷新会话 TTL。
+//
+// 未实现 state.TTLCAS 的自定义 Store 只做普通 CAS（保留旧 TTL），不使用
+// CAS + Put 组合，否则两步之间仍可能覆盖并发 Begin 创建的新会话（修复 #279）。
+func (m *Manager) casWrite(ctx context.Context, k string, old, new []byte, ttl time.Duration) (bool, error) {
+	if _, ok := m.store.(state.TTLCAS); ok {
+		return state.CASWithTTL(ctx, m.store, namespace, k, old, new, ttl)
+	}
+	return m.store.CAS(ctx, namespace, k, old, new)
+}
+
+// storedSession 读取 store 中的原始记录与代数；不存在时返回 (nil, 0, nil)。
+//
+// 只解码 generation 字段，避免 Save 每次都比较整个会话 JSON（#181 基准）。
+func (m *Manager) storedSession(ctx context.Context, k string) ([]byte, uint64, error) {
+	raw, err := m.store.Get(ctx, namespace, k)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
+	}
+	var meta struct {
+		Generation uint64 `json:"generation"`
+	}
+	if err := jsonx.Unmarshal(raw, &meta); err != nil {
+		return nil, 0, fmt.Errorf("fsm: decode stored session: %w", err)
+	}
+	return raw, meta.Generation, nil
+}
+
+// tombstoneGen 返回 End 墓碑记录的会话代数；不存在时返回 0。
+//
+// 旧版本墓碑写的是 "1"，可以正常解析；无法解析的值按“已结束”处理，
+// 返回最大代数，让旧数据仍然生效。
+func (m *Manager) tombstoneGen(ctx context.Context, k string) (uint64, error) {
+	raw, err := m.store.Get(ctx, endNamespace, k)
 	switch {
 	case err == nil:
-		return true, nil
+		gen, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+		if parseErr != nil {
+			return math.MaxUint64, nil
+		}
+		return gen, nil
 	case errors.Is(err, state.ErrNotFound):
-		return false, nil
+		return 0, nil
 	default:
-		return false, err
+		return 0, err
 	}
 }
 

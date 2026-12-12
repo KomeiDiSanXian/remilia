@@ -631,3 +631,65 @@ func TestManagementAPIs(t *testing.T) {
 		t.Fatalf("actions = %+v", actions)
 	}
 }
+
+// TestNoticeReceiptsDistinguishOccurrences 回归 #273：同一秒内两次撤回/戳一戳/
+// 加群请求必须得到不同 receipt，否则 WAL/outbox 去重会静默丢掉后续通知；
+// 同一载荷重投仍必须得到相同 receipt。
+func TestNoticeReceiptsDistinguishOccurrences(t *testing.T) {
+	a := testAdapter(t)
+	receipt := func(raw string) string {
+		t.Helper()
+		d, err := a.parseDelivery([]byte(raw))
+		if err != nil {
+			t.Fatalf("parseDelivery: %v", err)
+		}
+		return string(d.Receipt)
+	}
+	recall111 := `{"post_type":"notice","notice_type":"group_recall","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"operator_id":30004,"message_id":111}`
+	recall222 := `{"post_type":"notice","notice_type":"group_recall","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"operator_id":30004,"message_id":222}`
+	pokeTarget10001 := `{"post_type":"notice","notice_type":"notify","sub_type":"poke","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"target_id":10001}`
+	pokeTarget30005 := `{"post_type":"notice","notice_type":"notify","sub_type":"poke","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"target_id":30005}`
+	requestA := `{"post_type":"request","request_type":"group","sub_type":"add","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30006,"comment":"a","flag":"flag-a"}`
+	requestB := `{"post_type":"request","request_type":"group","sub_type":"add","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30006,"comment":"b","flag":"flag-b"}`
+
+	recallA, recallB := receipt(recall111), receipt(recall222)
+	if recallA == recallB {
+		t.Fatalf("different recalls share receipt %q", recallA)
+	}
+	if again := receipt(recall111); again != recallA {
+		t.Fatalf("redelivered recall receipt = %q, want %q", again, recallA)
+	}
+	if p1, p2 := receipt(pokeTarget10001), receipt(pokeTarget30005); p1 == p2 {
+		t.Fatalf("different poke targets share receipt %q", p1)
+	}
+	if r1, r2 := receipt(requestA), receipt(requestB); r1 == r2 {
+		t.Fatalf("different requests share receipt %q", r1)
+	}
+	// 同类型不同 operator 的管理动作也必须区分。
+	banByAdminA := `{"post_type":"notice","notice_type":"group_ban","sub_type":"ban","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"operator_id":90001,"duration":600}`
+	banByAdminB := `{"post_type":"notice","notice_type":"group_ban","sub_type":"ban","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"operator_id":90002,"duration":600}`
+	if b1, b2 := receipt(banByAdminA), receipt(banByAdminB); b1 == b2 {
+		t.Fatalf("different operators share receipt %q", b1)
+	}
+}
+
+// TestNoticeSenderPrefersOperator 回归 #273：撤回通知的 Sender 必须是操作者
+// （operator_id），而不是被撤回消息的作者（user_id）。
+func TestNoticeSenderPrefersOperator(t *testing.T) {
+	a := testAdapter(t)
+	raw := `{"post_type":"notice","notice_type":"group_recall","time":1700000000,"self_id":10001,"group_id":20002,"user_id":30003,"operator_id":90001,"message_id":111}`
+	d, err := a.parseDelivery([]byte(raw))
+	if err != nil {
+		t.Fatalf("parseDelivery: %v", err)
+	}
+	ev, err := a.Decode(d)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.Sender.ID != "90001" {
+		t.Fatalf("Sender.ID = %q, want operator 90001", ev.Sender.ID)
+	}
+	if ev.Kind != event.KindMessageDelete {
+		t.Fatalf("Kind = %s, want message delete", ev.Kind)
+	}
+}

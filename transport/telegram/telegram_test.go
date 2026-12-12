@@ -3,7 +3,9 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -569,5 +571,37 @@ func TestEncodeKickBanPermanent(t *testing.T) {
 	}
 	if _, ok := call.Params["until_date"]; ok {
 		t.Fatalf("permanent ban must not set until_date: %+v", call.Params)
+	}
+}
+
+// TestCallbackTicketsArePruned 回归 #275：callback_query 票据必须有 TTL 与容量上限，
+// 否则内联键盘长期使用会让 tickets map 无界增长。用假时钟验证过期与淘汰。
+func TestCallbackTicketsArePruned(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	now := time.Unix(1700000000, 0)
+	a.tickets = ttlmap.New(time.Minute, 8, func() time.Time { return now })
+
+	for i := 0; i < 5; i++ {
+		a.putTicket(fmt.Sprintf("tg:%d", i), fmt.Sprintf("cb%d", i))
+	}
+	if got := a.ticket("tg:3"); got != "cb3" {
+		t.Fatalf("ticket(tg:3) = %q, want cb3", got)
+	}
+	if got := a.tickets.Len(); got != 5 {
+		t.Fatalf("tickets = %d, want 5", got)
+	}
+
+	now = now.Add(2 * time.Minute)
+	if got := a.ticket("tg:3"); got != "" {
+		t.Fatalf("expired ticket = %q, want empty", got)
+	}
+
+	// 持续写入不得超过容量上限。
+	for i := 0; i < 32; i++ {
+		a.putTicket(fmt.Sprintf("tg:bulk:%d", i), "cb")
+	}
+	if got := a.tickets.Len(); got > 8 {
+		t.Fatalf("tickets = %d, want <= 8", got)
 	}
 }

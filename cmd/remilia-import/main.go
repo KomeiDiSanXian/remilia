@@ -10,7 +10,8 @@
 //
 // v1 内置角色展开为 v2 权限串；自定义角色写入 roles:<user> 角色分配，
 // 可通过 -roles/-role-level 提供 v2 角色定义，否则在报告中显式标记
-// unmapped。直接权限写成 "resource:action" 与 "resource:*"。
+// unmapped。直接权限按 v1 的 "resource:action" 原样导入，不再合成
+// "resource:*"（#263）；{*,*} 映射为 v2 的 "*"。
 //
 // v1 ACL 是“单一用户名单 + 模式”：0 关闭、1 黑名单、2 白名单。v2 支持
 // 相同的三种模式，因此三种模式都会映射：
@@ -43,8 +44,12 @@
 //
 // 默认 -types=all；可用 -types 只导入部分类型。写入是幂等的：重复执行相同
 // 数据得到相同值。v2 已有不同值时默认保留 v2 并在报告中逐条提示，只有
-// -force 才以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder；
-// permission/acl 行为保持不变）。
+// -force 才以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder）。
+//
+// permission/acl 的重复执行是合并且非破坏性的（#269）：只补充 v2 中不存在
+// 的 v1 授权、角色分配/定义与 ACL 条目，已经在 v2 撤销的 v1 条目不会被重新
+// 加回；v2 新增的数据保留。导入清单保存在 permission-import namespace，
+// 不参与插件加载。
 package main
 
 import (
@@ -66,6 +71,14 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
+)
+
+const (
+	permissionNamespace = "permission"
+	// importNamespace 保存 v1 导入清单，记录历史上由 importer 写入的授权、
+	// 角色与 ACL 条目。插件只加载各自 namespace，不会读到它。
+	importNamespace = "permission-import"
+	aclNamespace    = "acl"
 )
 
 func main() {
@@ -288,60 +301,173 @@ type aclStateEntry struct {
 	Remark string `json:"remark,omitempty"`
 }
 
+type writeOp struct {
+	namespace string
+	key       string
+	value     []byte
+}
+
 // writeImport 写入权限、角色与 ACL 状态。
+//
+// #269：直接授权、角色定义/分配与 ACL 条目都采用合并且非破坏性的语义——
+// 已存在的 v2 数据保留，导入清单中记录过但已被 v2 删除的 v1 条目不会写回。
+// 所有写入先规划成 ops 再执行，失败时按旧值回滚。
 //
 // 返回 permissions 用户数、role_users 用户数、ACL 条目数。
 func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, roles map[string]roleDefinition, acl aclSnapshot) (int, int, int, error) {
 	if plan == nil {
 		plan = &importPlan{}
 	}
-	for user, set := range plan.perms {
-		raw, err := jsonx.Marshal(sortedKeys(set))
+	var ops []writeOp
+
+	// 直接授权。
+	permUsers := make(map[string]bool, len(plan.perms))
+	for user := range plan.perms {
+		permUsers[user] = true
+	}
+	manifestPermUsers, err := listManifestUsers(ctx, scoped, "user:")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for user := range manifestPermUsers {
+		permUsers[user] = true
+	}
+	for _, user := range sortedKeys(permUsers) {
+		desired, newManifest, err := mergeImportedSet(ctx, scoped, "user:"+user, "user:"+user, plan.perms[user])
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		if err := scoped.Put(ctx, "permission", "user:"+user, raw); err != nil {
+		current, _, err := readStringSet(ctx, scoped, permissionNamespace, "user:"+user)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if !equalSet(desired, current) {
+			raw, err := marshalStringSet(desired)
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			ops = append(ops, writeOp{namespace: permissionNamespace, key: "user:" + user, value: raw})
+		}
+		if err := appendManifestSetOp(&ops, ctx, scoped, "user:"+user, newManifest); err != nil {
 			return 0, 0, 0, err
 		}
 	}
+
 	// 角色定义先于分配写入；插件启动时两份状态都会加载。
+	roleDefManifest, _, err := readStringSet(ctx, scoped, importNamespace, "roledef")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	newRoleDefManifest := cloneSet(roleDefManifest)
 	roleNames := make([]string, 0, len(roles))
 	for name := range roles {
 		roleNames = append(roleNames, name)
 	}
 	sort.Strings(roleNames)
 	for _, name := range roleNames {
+		exists, err := keyExists(ctx, scoped, permissionNamespace, "role:"+name)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if exists {
+			// v2 已有定义：保留 v2，不覆盖用户调整过的等级/权限。
+			newRoleDefManifest[name] = true
+			continue
+		}
+		if roleDefManifest[name] {
+			// 曾导入但已在 v2 删除：重跑不复活。
+			continue
+		}
 		def := roles[name]
 		def.Name = name
 		raw, err := jsonx.Marshal(def)
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		if err := scoped.Put(ctx, "permission", "role:"+name, raw); err != nil {
-			return 0, 0, 0, err
-		}
+		ops = append(ops, writeOp{namespace: permissionNamespace, key: "role:" + name, value: raw})
+		newRoleDefManifest[name] = true
 	}
-	roleUsers := make([]string, 0, len(plan.userRoles))
+	if err := appendManifestSetOp(&ops, ctx, scoped, "roledef", newRoleDefManifest); err != nil {
+		return 0, 0, 0, err
+	}
+
+	// 用户角色分配。
+	roleUsers := make(map[string]bool, len(plan.userRoles))
 	for user := range plan.userRoles {
-		roleUsers = append(roleUsers, user)
+		roleUsers[user] = true
 	}
-	sort.Strings(roleUsers)
-	for _, user := range roleUsers {
-		raw, err := jsonx.Marshal(sortedKeys(plan.userRoles[user]))
+	manifestRoleUsers, err := listManifestUsers(ctx, scoped, "roles:")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for user := range manifestRoleUsers {
+		roleUsers[user] = true
+	}
+	for _, user := range sortedKeys(roleUsers) {
+		desired, newManifest, err := mergeImportedSet(ctx, scoped, "roles:"+user, "roles:"+user, plan.userRoles[user])
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		if err := scoped.Put(ctx, "permission", "roles:"+user, raw); err != nil {
+		current, _, err := readStringSet(ctx, scoped, permissionNamespace, "roles:"+user)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if !equalSet(desired, current) {
+			raw, err := marshalStringSet(desired)
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			ops = append(ops, writeOp{namespace: permissionNamespace, key: "roles:" + user, value: raw})
+		}
+		if err := appendManifestSetOp(&ops, ctx, scoped, "roles:"+user, newManifest); err != nil {
 			return 0, 0, 0, err
 		}
 	}
-	// 显式持久化模式：即使 v1 为 disabled 也要写，避免 v2 默认模式改变原语义。
+
+	// ACL 模式：只有 v2 尚未设置时才写入；已存在（包括用户调整过的模式）
+	// 一律保留。清单记录上次导入值，防止 v2 删除后被重跑复活。
 	if acl.HasMode {
-		if err := scoped.Put(ctx, "acl", "mode", []byte(acl.Mode)); err != nil {
+		currentMode, exists, err := readRaw(ctx, scoped, aclNamespace, "mode")
+		if err != nil {
 			return 0, 0, 0, err
 		}
+		manifestMode, hasManifest, err := readRaw(ctx, scoped, importNamespace, "acl-mode")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		switch {
+		case exists:
+			// 保留 v2 当前模式；若清单尚未记录，则记录 v2 值作为基线。
+			if !hasManifest || string(manifestMode) != string(currentMode) {
+				ops = append(ops, writeOp{namespace: importNamespace, key: "acl-mode", value: currentMode})
+			}
+		case !hasManifest:
+			// 首次导入且 v2 未设置模式：显式写入 v1 模式（包括 disabled）。
+			ops = append(ops, writeOp{namespace: aclNamespace, key: "mode", value: []byte(acl.Mode)})
+			ops = append(ops, writeOp{namespace: importNamespace, key: "acl-mode", value: []byte(acl.Mode)})
+		}
 	}
-	for user, remark := range acl.Entries {
+
+	// ACL 条目：逐个合并且不复活已删除条目。
+	aclManifest, _, err := readStringSet(ctx, scoped, importNamespace, "acl")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	newACLManifest := cloneSet(aclManifest)
+	for _, user := range sortedStringKeys(acl.Entries) {
+		exists, err := keyExists(ctx, scoped, aclNamespace, "user:"+user)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if exists {
+			newACLManifest[user] = true
+			continue
+		}
+		if aclManifest[user] {
+			// 曾在 v1 导入但已在 v2 删除：不复活。
+			continue
+		}
+		remark := acl.Entries[user]
 		raw := []byte("1")
 		if remark != "" {
 			var err error
@@ -350,9 +476,15 @@ func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, role
 				return 0, 0, 0, err
 			}
 		}
-		if err := scoped.Put(ctx, "acl", "user:"+user, raw); err != nil {
-			return 0, 0, 0, err
-		}
+		ops = append(ops, writeOp{namespace: aclNamespace, key: "user:" + user, value: raw})
+		newACLManifest[user] = true
+	}
+	if err := appendManifestSetOp(&ops, ctx, scoped, "acl", newACLManifest); err != nil {
+		return 0, 0, 0, err
+	}
+
+	if err := applyOps(ctx, scoped, ops); err != nil {
+		return 0, 0, 0, err
 	}
 	return len(plan.perms), len(plan.userRoles), len(acl.Entries), nil
 }
@@ -362,6 +494,175 @@ func writeState(ctx context.Context, scoped state.Store, perms map[string]map[st
 	plan := &importPlan{perms: perms}
 	users, _, aclUsers, err := writeImport(ctx, scoped, plan, nil, acl)
 	return users, aclUsers, err
+}
+
+// mergeImportedSet 计算一次非破坏性合并。
+//
+// currentKey 与 manifestKey 分别指向 permission 与 permission-import
+// namespace。v1 中已存在于 v2 的条目只记入清单；清单中有但 v2 已删除的
+// 条目视为在 v2 撤销，不重新加回（#269）。
+func mergeImportedSet(ctx context.Context, scoped state.Store, currentKey, manifestKey string, v1 map[string]bool) (map[string]bool, map[string]bool, error) {
+	current, _, err := readStringSet(ctx, scoped, permissionNamespace, currentKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	manifest, _, err := readStringSet(ctx, scoped, importNamespace, manifestKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	desired := cloneSet(current)
+	newManifest := cloneSet(manifest)
+	for item := range v1 {
+		switch {
+		case current[item]:
+			newManifest[item] = true
+		case manifest[item]:
+			// 曾在 v1 导入但在 v2 被撤销：不复活。
+		default:
+			desired[item] = true
+			newManifest[item] = true
+		}
+	}
+	return desired, newManifest, nil
+}
+
+func appendManifestSetOp(ops *[]writeOp, ctx context.Context, scoped state.Store, key string, newManifest map[string]bool) error {
+	manifest, _, err := readStringSet(ctx, scoped, importNamespace, key)
+	if err != nil {
+		return err
+	}
+	if equalSet(newManifest, manifest) {
+		return nil
+	}
+	raw, err := marshalStringSet(newManifest)
+	if err != nil {
+		return err
+	}
+	*ops = append(*ops, writeOp{namespace: importNamespace, key: key, value: raw})
+	return nil
+}
+
+// applyOps 顺序写入并记录旧值；任一写入失败时回滚已写入的 key。
+func applyOps(ctx context.Context, scoped state.Store, ops []writeOp) error {
+	type applied struct {
+		op      writeOp
+		old     []byte
+		existed bool
+	}
+	done := make([]applied, 0, len(ops))
+	rollback := func(cause error) error {
+		var errs []error
+		for i := len(done) - 1; i >= 0; i-- {
+			item := done[i]
+			var err error
+			if item.existed {
+				err = scoped.Put(ctx, item.op.namespace, item.op.key, item.old)
+			} else {
+				err = scoped.Delete(ctx, item.op.namespace, item.op.key)
+			}
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(errs) > 0 {
+			return errors.Join(append([]error{cause}, errs...)...)
+		}
+		return cause
+	}
+	for _, op := range ops {
+		old, err := scoped.Get(ctx, op.namespace, op.key)
+		existed := err == nil
+		if err != nil && !errors.Is(err, state.ErrNotFound) {
+			return rollback(err)
+		}
+		if err := scoped.Put(ctx, op.namespace, op.key, op.value); err != nil {
+			return rollback(err)
+		}
+		done = append(done, applied{op: op, old: old, existed: existed})
+	}
+	return nil
+}
+
+func listManifestUsers(ctx context.Context, scoped state.Store, prefix string) (map[string]bool, error) {
+	items, err := scoped.List(ctx, importNamespace, prefix, 0)
+	if err != nil {
+		return nil, err
+	}
+	users := make(map[string]bool, len(items))
+	for _, item := range items {
+		user := strings.TrimPrefix(item.Key, prefix)
+		if user != "" {
+			users[user] = true
+		}
+	}
+	return users, nil
+}
+
+func readRaw(ctx context.Context, scoped state.Store, namespace, key string) ([]byte, bool, error) {
+	raw, err := scoped.Get(ctx, namespace, key)
+	if errors.Is(err, state.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return raw, true, nil
+}
+
+func keyExists(ctx context.Context, scoped state.Store, namespace, key string) (bool, error) {
+	_, exists, err := readRaw(ctx, scoped, namespace, key)
+	return exists, err
+}
+
+func readStringSet(ctx context.Context, scoped state.Store, namespace, key string) (map[string]bool, bool, error) {
+	set := make(map[string]bool)
+	raw, exists, err := readRaw(ctx, scoped, namespace, key)
+	if err != nil || !exists {
+		return set, false, err
+	}
+	var list []string
+	if err := jsonx.Unmarshal(raw, &list); err != nil {
+		return nil, true, fmt.Errorf("decode %s/%s: %w", namespace, key, err)
+	}
+	for _, item := range list {
+		if item != "" {
+			set[item] = true
+		}
+	}
+	return set, true, nil
+}
+
+func marshalStringSet(set map[string]bool) ([]byte, error) {
+	return jsonx.Marshal(sortedKeys(set))
+}
+
+func cloneSet(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for key := range src {
+		out[key] = true
+	}
+	return out
+}
+
+func equalSet(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key := range a {
+		if !b[key] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedStringKeys(set map[string]string) []string {
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func parseAccount(raw string) (identity.AccountRef, error) {
@@ -450,9 +751,18 @@ func loadImport(db *sql.DB) (*importPlan, error) {
 				_ = rows.Close()
 				return nil, err
 			}
-			add(user, resource+":"+action)
-			if action != "*" {
-				add(user, resource+":*")
+			resource = strings.TrimSpace(resource)
+			action = strings.TrimSpace(action)
+			// #263：精确保留 v1 的 (resource, action)，绝不合成 resource:*。
+			// 旧实现会额外写 resource:*，导致 v1 的 admin:manage 在 v2 变成
+			// 账号级 admin；{*,*} 则被写成 grantMatches 不识别的 "*:*"。
+			switch {
+			case resource == "*" && action == "*":
+				add(user, "*")
+			case resource == "" || action == "":
+				continue
+			default:
+				add(user, resource+":"+action)
 			}
 		}
 		_ = rows.Close()

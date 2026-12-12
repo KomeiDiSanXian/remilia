@@ -144,14 +144,17 @@ func TestRunDoctorCommandFailExitCode(t *testing.T) {
 	if report.Summary.Fail != 1 {
 		t.Fatalf("unexpected summary: %+v", report.Summary)
 	}
+	// #285: a non-loopback admin listener without a token is now rejected by
+	// config validation, so doctor reports a config failure before the admin
+	// check can run. This is the intended fail-fast behavior for --check.
 	found := false
 	for _, check := range report.Checks {
-		if check.Name == "admin" && check.Status == doctor.StatusFail {
+		if check.Name == "config" && check.Status == doctor.StatusFail && strings.Contains(check.Message, "admin.token") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("admin check should fail: %+v", report.Checks)
+		t.Fatalf("config check should reject public admin without token: %+v", report.Checks)
 	}
 }
 

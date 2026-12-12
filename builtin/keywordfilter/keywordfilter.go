@@ -118,8 +118,9 @@ func (p *Plugin) registerManage() {
 		Usage:    "/filter <add|del|list|on|off> [word]",
 		Summary:  "管理关键词过滤",
 		Category: "管理",
-		// #217：关键词过滤是当前会话配置，群角色通过 chat-admin 即可管理。
-		Permissions: []string{"chat-admin"},
+		// #259：禁用词与开关是账号级 state（word:<word>/enabled），chat-admin
+		// 写入会影响所有会话；在 per-chat state 落地前保持账号级 admin。
+		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "add", Usage: "/filter add <word>", Summary: "添加禁用词"},
 			{Name: "del", Usage: "/filter del <word>", Summary: "删除禁用词"},
@@ -168,7 +169,7 @@ func (p *Plugin) registerManage() {
 		p.engine.OnDefinition(kind, def).
 			ID("keywordfilter/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
 	}
