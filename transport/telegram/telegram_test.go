@@ -421,3 +421,37 @@ func TestResolveMedia(t *testing.T) {
 		t.Fatalf("url = %q want %q", url, want)
 	}
 }
+
+func TestUserInfoAvatarAndTyping(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getChat"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"type":"private","username":"alice","photo":{"big_file_id":"p1"}}}`))
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"file_path":"photos/a.jpg"}}`))
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"username":"bot"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "telegram", Account: "1"},
+		Token:   "TOKEN", BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	profile, err := a.GetUserInfo(context.Background(), "1")
+	if err != nil || profile.DisplayName != "alice" {
+		t.Fatalf("profile = %+v %v", profile, err)
+	}
+	url, err := a.GetUserAvatarURL(context.Background(), "1")
+	if err != nil || url != srv.URL+"/file/botTOKEN/photos/a.jpg" {
+		t.Fatalf("avatar = %q %v", url, err)
+	}
+	if err := a.SendTyping(context.Background(), "1"); err != nil {
+		t.Fatalf("SendTyping: %v", err)
+	}
+}

@@ -250,3 +250,53 @@ func TestMilkyFileUploadAndReaction(t *testing.T) {
 		t.Fatalf("reaction = %+v", sent)
 	}
 }
+
+func TestMilkyManagement(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/get_group_info":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"group_id":1,"group_name":"G","member_count":2}}`))
+		case "/api/get_group_member_list":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":[{"user_id":2,"nickname":"bob","role":"admin","join_time":1700000000}]}`))
+		case "/api/get_user_profile":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"nickname":"alice"}}`))
+		case "/api/get_history_messages":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"messages":[{"message_scene":"group","peer_id":1,"message_seq":9,"sender_id":2,"time":1700000000,"segments":[{"type":"text","data":{"text":"hi"}}]}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "milky", Account: "1"},
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	gi, err := a.GetGroupInfo(ctx, "1")
+	if err != nil || gi.Name != "G" || gi.MemberCount != 2 {
+		t.Fatalf("group = %+v %v", gi, err)
+	}
+	members, err := a.GetGroupMemberList(ctx, "1")
+	if err != nil || len(members) != 1 || members[0].Role != event.GroupRoleAdmin {
+		t.Fatalf("members = %+v %v", members, err)
+	}
+	up, err := a.GetUserInfo(ctx, "2")
+	if err != nil || up.DisplayName != "alice" {
+		t.Fatalf("user = %+v %v", up, err)
+	}
+	history, err := a.GetHistory(ctx, "1", "", 10)
+	if err != nil || len(history) != 1 || history[0].Segments[0].Text != "hi" {
+		t.Fatalf("history = %+v %v", history, err)
+	}
+	if err := a.KickMember(ctx, "1", "2", true); err != nil {
+		t.Fatalf("kick: %v", err)
+	}
+	if len(calls) < 5 {
+		t.Fatalf("calls = %+v", calls)
+	}
+}

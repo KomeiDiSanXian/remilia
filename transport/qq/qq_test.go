@@ -468,3 +468,61 @@ func TestEncodeKeyboardAndEmbeds(t *testing.T) {
 		t.Fatalf("rows = %+v", rows)
 	}
 }
+
+func TestGroupAndUserManagement(t *testing.T) {
+	var lastPath, lastBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		lastPath, lastBody = r.URL.Path, string(raw)
+		switch r.URL.Path {
+		case "/app/getAppAccessToken":
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":"7200"}`))
+		case "/v2/groups/g1/info":
+			_, _ = w.Write([]byte(`{"group_openid":"g1","group_name":"G","group_member_num":3,"group_finger_memo":"memo","union_group_openid":"ug"}`))
+		case "/v2/groups/g1/members":
+			_, _ = w.Write([]byte(`{"members":[{"member_openid":"u1","username":"alice","member_role":"owner","joined_at":"2023-11-15T06:13:20Z"},{"member_openid":"u2","username":"bob","member_role":"member"}],"next_cursor":""}`))
+		case "/v2/groups/g1/members/u1":
+			_, _ = w.Write([]byte(`{"member_openid":"u1","username":"alice","member_role":"owner"}`))
+		case "/v2/users/u1/info":
+			_, _ = w.Write([]byte(`{"username":"alice","avatar":"https://example.com/a.png","union_openid":"uu","allow_proactive_msg":true}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:   "app", AppSecret: "secret", BaseURL: srv.URL, TokenURL: srv.URL + "/app/getAppAccessToken", ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	gi, err := a.GetGroupInfo(ctx, "g1")
+	if err != nil || gi.Name != "G" || gi.MemberCount != 3 || gi.UnionID != "ug" {
+		t.Fatalf("group = %+v %v", gi, err)
+	}
+	members, err := a.GetGroupMemberList(ctx, "g1")
+	if err != nil || len(members) != 2 || members[0].Role != event.GroupRoleOwner || members[0].JoinedAt.IsZero() {
+		t.Fatalf("members = %+v %v", members, err)
+	}
+	if _, err := a.GetGroupMember(ctx, "g1", "u1"); err != nil {
+		t.Fatalf("member: %v", err)
+	}
+	up, err := a.GetUserInfo(ctx, "u1")
+	if err != nil || up.DisplayName != "alice" || !up.AllowProactiveMsg {
+		t.Fatalf("user = %+v %v", up, err)
+	}
+	if err := a.KickMember(ctx, "g1", "u1", true); err != nil {
+		t.Fatalf("kick: %v", err)
+	}
+	if lastPath != "/v2/groups/g1/batch_remove_members" || !strings.Contains(lastBody, `"add_to_member_blacklist":true`) {
+		t.Fatalf("kick request = %s %s", lastPath, lastBody)
+	}
+	if err := a.BanMember(ctx, "g1", "u1", time.Minute); err != nil {
+		t.Fatalf("ban: %v", err)
+	}
+	if lastPath != "/v2/groups/g1/restrict_chat_setting" || !strings.Contains(lastBody, `"op":"add"`) {
+		t.Fatalf("ban request = %s %s", lastPath, lastBody)
+	}
+}

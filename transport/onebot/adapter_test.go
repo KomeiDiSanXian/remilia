@@ -475,3 +475,68 @@ func TestDecodeMentionAllFaceAndOutgoingMedia(t *testing.T) {
 		}
 	}
 }
+
+func TestManagementAPIs(t *testing.T) {
+	var actions []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Action string         `json:"action"`
+			Params map[string]any `json:"params"`
+		}
+		_ = jsonx.Unmarshal(raw, &req)
+		actions = append(actions, req.Action)
+		switch req.Action {
+		case "get_group_info":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"group_id":20002,"group_name":"g","member_count":3}}`))
+		case "get_group_member_list":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":[{"user_id":1,"nickname":"a"},{"user_id":2,"nickname":"b","role":"admin"}]}`))
+		case "get_stranger_info":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"user_id":1,"nickname":"a"}}`))
+		case "get_msg":
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"message_id":9,"time":1700000000,"group_id":20002,"user_id":1,"message":[{"type":"text","data":{"text":"hi"}}],"sender":{"user_id":1,"nickname":"a"}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "1"},
+		Mode:    "http_post", ListenAddr: "127.0.0.1:0", APIURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if err := a.KickMember(ctx, "20002", "1", true); err != nil {
+		t.Fatalf("KickMember: %v", err)
+	}
+	if err := a.BanMember(ctx, "20002", "1", time.Minute); err != nil {
+		t.Fatalf("BanMember: %v", err)
+	}
+	if err := a.SetAdmin(ctx, "20002", "1", true); err != nil {
+		t.Fatalf("SetAdmin: %v", err)
+	}
+	if err := a.MuteAll(ctx, "20002", true); err != nil {
+		t.Fatalf("MuteAll: %v", err)
+	}
+	info, err := a.GetGroupInfo(ctx, "20002")
+	if err != nil || info.Name != "g" || info.MemberCount != 3 {
+		t.Fatalf("GetGroupInfo = %+v %v", info, err)
+	}
+	members, err := a.GetGroupMemberList(ctx, "20002")
+	if err != nil || len(members) != 2 || members[1].Role != event.GroupRoleAdmin {
+		t.Fatalf("members = %+v %v", members, err)
+	}
+	user, err := a.GetUserInfo(ctx, "1")
+	if err != nil || user.DisplayName != "a" || user.AvatarURL == "" {
+		t.Fatalf("user = %+v %v", user, err)
+	}
+	msg, err := a.GetMessage(ctx, "20002", "9")
+	if err != nil || msg.Chat.ID != "20002" || msg.Segments[0].Text != "hi" {
+		t.Fatalf("msg = %+v %v", msg, err)
+	}
+	if len(actions) < 7 {
+		t.Fatalf("actions = %+v", actions)
+	}
+}
