@@ -162,13 +162,15 @@ nightly = remilia-v<latest-stable-framework-tag>-nightly.<UTC YYYYMMDD>
 Distribution：
 
 1. Actions → **Release (distribution)** → Run workflow；
-2. 输入已存在的 distribution tag（例如 `remilia-v2.0.0-rc.1`），保持 `dry_run=true`；
-3. 工作流执行 validate + GoReleaser 构建，跳过 release、Docker 与 attestation，
-   上传 `<tag>-dry-run` artifact；
-4. 把 run URL 记录到发布 issue/PR。验收 #245 需要一条这样的记录。
+2. 输入 distribution tag（可以是尚未创建的 `remilia-v2.0.0-rc.1`），保持 `dry_run=true`；
+3. 工作流从触发分支（默认分支）checkout，校验 tag 正则、版本、CHANGELOG 与
+   framework 预检；dry run 不要求 tag 已存在，也跳过 tag 祖先检查；
+4. 执行 GoReleaser 构建（`--skip=publish,docker,announce`），跳过 release、Docker 与
+   attestation，上传 `<tag>-dry-run` artifact；
+5. 把 run URL 记录到发布 issue/PR。验收 #245 需要一条这样的记录。
 
-Framework dry run：Actions → **Release (framework)**，输入已存在的 tag，保持 `dry_run=true`；
-只校验 tag 与 CHANGELOG，不创建/更新 Release。
+Framework dry run：Actions → **Release (framework)**，输入 tag，保持 `dry_run=true`；
+只校验 tag 与 CHANGELOG，不创建/更新 Release。尚未创建的 tag 同样允许试运行。
 
 Fork 运行会被自动强制为 dry-run，可用来演练同一套 guard 和预检逻辑。
 
