@@ -47,6 +47,7 @@ Remilia 基于 Go 1.26+ 构建，核心设计围绕**写时复制（COW）无锁
 | 34 | [v2 缺陷审计](34-v2-defect-audit.md) | 面向同账号多实例 / 多账号多实例的 50 条结构性缺陷、三个缺失层（投递语义/状态所有权/控制面）、MVP 范围与验收矩阵 |
 | 35 | [v2 接口决策（ADR）](35-v2-interface-decisions.md) | A1 拓扑、两阶段入站与 spool、HA 配置矩阵、事件/效果契约、Scope 模型 C、原生插件契约、被动回复策略 |
 | 36 | [v2 MVP 实施计划](36-v2-mvp-plan.md) | M0–M5 里程碑、`v2/` 代码布局、配置草案、测试矩阵、灰度/回滚、首批 PR 与人力估算 |
+| 37 | [v1 → v2 迁移差距](37-v1-v2-migration-gap.md) | 平台/引擎/插件/状态/发布/切换的差距矩阵、P0–P3 工作分解、已定决策与实施进度 |
 | 附 | [Handle 方法设计分析](HANDLE_METHOD_DESIGN_ANALYSIS.md) | 终结点 API 的取舍讨论（由 03-architecture 移入的内部设计文档） |
 | 附 | [OutboundDispatcher 实现方案](OUTBOUND_DISPATCHER_PLAN.md) | 出站调度层的设计方案存档（已实现，配套 21） |
 | 附 | [Trie 前缀树](trie.md) | 命令补全的前缀树实现细节（08 的配套深潜） |
