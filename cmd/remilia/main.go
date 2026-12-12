@@ -84,6 +84,11 @@ import (
 )
 
 func main() {
+	// `remilia doctor` 必须在标准 flag.Parse 之前拦截，避免与主命令的
+	// -config/-check 参数冲突。
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		os.Exit(runDoctorCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
@@ -131,7 +136,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	registry, err := newPluginRegistry()
+	registry, err := builtinRegistry()
 	if err != nil {
 		return err
 	}
@@ -327,6 +332,7 @@ func run() error {
 			Accounts:            mgr.Status,
 			Ready:               readyFunc(mgr),
 			PProf:               pprofOnAdmin,
+			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -400,7 +406,18 @@ func run() error {
 	return nil
 }
 
-// builtinFactories 返回发行版内置插件工厂；run 和配置名回归测试共用同一清单。
+// builtinRegistry 注册 distribution 附带的内置插件；run 与 doctor 共用同一份清单。
+func builtinRegistry() (*plugin.Registry, error) {
+	registry := plugin.NewRegistry()
+	for _, factory := range builtinFactories() {
+		if err := registry.Register(factory); err != nil {
+			return nil, fmt.Errorf("plugin register: %w", err)
+		}
+	}
+	return registry, nil
+}
+
+// builtinFactories 返回内置插件工厂；新增内置插件时只需改这里。
 func builtinFactories() []plugin.Factory {
 	return []plugin.Factory{
 		about.New,
@@ -430,15 +447,9 @@ func builtinFactories() []plugin.Factory {
 	}
 }
 
-// newPluginRegistry 注册所有内置插件；工厂只返回描述符，不产生副作用。
+// newPluginRegistry 保留给配置名回归测试；等价于 builtinRegistry。
 func newPluginRegistry() (*plugin.Registry, error) {
-	registry := plugin.NewRegistry()
-	for _, factory := range builtinFactories() {
-		if err := registry.Register(factory); err != nil {
-			return nil, fmt.Errorf("plugin register: %w", err)
-		}
-	}
-	return registry, nil
+	return builtinRegistry()
 }
 
 func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error, error) {

@@ -62,6 +62,7 @@ nav:
       - 切换/回滚演练: 02-user-guides/V2_CUTOVER_DRILL.md
       - 运维与故障排查: 02-user-guides/V2_TROUBLESHOOTING.md
   - 运维与配置:
+      - 启动前自检（doctor）: 02-user-guides/DOCTOR.md
       - 管理 API（只读）: 02-user-guides/API_SERVER.md
       - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
       - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md

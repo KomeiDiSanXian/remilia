@@ -65,3 +65,40 @@ func TestLogsCommand(t *testing.T) {
 		t.Fatalf("texts = %+v", em.texts)
 	}
 }
+
+// TestLogsIgnoresAuditSubcommands 覆盖 #168：/logs 的审计子命令归 auditlog，
+// logviewer 只处理裸 /logs 与 /logs <n>，避免同一命令被两个插件重复响应。
+func TestLogsIgnoresAuditSubcommands(t *testing.T) {
+	logs := logbuf.New(10)
+	_, _ = logs.Write([]byte("line1\n"))
+	reg := plugin.NewRegistry()
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+		State: state.NewMemory(), Logs: logs,
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(context.Background())
+	for _, command := range []string{"/logs recent", "/logs search user=u", "/logs stats", "/logs export"} {
+		em := &emitter{}
+		if err := eng.Process(engine.WithEmitter(context.Background(), em), ev(command, event.GroupRoleMember)); err != nil {
+			t.Fatalf("Process %q: %v", command, err)
+		}
+		if len(em.texts) != 0 {
+			t.Fatalf("%q should not be handled by logviewer, got %+v", command, em.texts)
+		}
+	}
+}

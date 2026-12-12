@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
@@ -46,6 +47,9 @@ func newHostAt(t *testing.T, dir string, cfg map[string]any) (*engine.Engine, *p
 	reg := plugin.NewRegistry()
 	if err := reg.Register(permission.New); err != nil {
 		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(newAuditSink); err != nil {
+		t.Fatalf("Register auditlog: %v", err)
 	}
 	if err := reg.Register(New); err != nil {
 		t.Fatalf("Register: %v", err)
@@ -696,5 +700,93 @@ func TestACLAdminCanUnlockBlockedChat(t *testing.T) {
 	processCommand(t, eng, ctx, "other", "u", "/ping", event.GroupRoleMember)
 	if got := countText(em, "pong"); got != 1 {
 		t.Fatalf("pong replies after admin unlock = %d, want 1", got)
+	}
+}
+
+// auditSink 是测试用 auditlog 实例，记录 Host 路由过来的审计记录。
+type auditSink struct {
+	mu      sync.Mutex
+	records []plugin.AuditRecord
+}
+
+func (s *auditSink) Audit(rec plugin.AuditRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, rec)
+	return nil
+}
+
+func (s *auditSink) all() []plugin.AuditRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]plugin.AuditRecord(nil), s.records...)
+}
+
+// newAuditSink 注册一个名为 auditlog 的假实现，供 ACL 变更审计测试注入。
+func newAuditSink() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Manifest: plugin.Manifest{
+			APIVersion: "v2", Name: "auditlog", Version: "1.0.0",
+			Scope: plugin.ScopeAccount, Source: plugin.SourceBuiltin, Isolation: plugin.IsolationInProc,
+		},
+		Setup: func(*plugin.Context) (any, error) { return &auditSink{}, nil },
+	}
+}
+
+// TestACLChangesAreAudited 覆盖 #168 + #165：条目、模式、备注与清空操作
+// 必须产生结构化审计记录，只读的 list/stats 不写审计。
+func TestACLChangesAreAudited(t *testing.T) {
+	eng, h := newHost(t, nil)
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	inst, ok := h.Get("auditlog")
+	if !ok {
+		t.Fatal("auditlog instance missing")
+	}
+	sink := inst.(*auditSink)
+
+	processCommand(t, eng, ctx, "g", "admin", "/acl mode whitelist", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl allow-user vip", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl remark vip trusted", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl deny-chat bad", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl clear-allow", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl clear users", event.GroupRoleAdmin)
+	// 只读命令不写审计。
+	processCommand(t, eng, ctx, "g", "admin", "/acl list", event.GroupRoleAdmin)
+	processCommand(t, eng, ctx, "g", "admin", "/acl stats", event.GroupRoleAdmin)
+
+	recs := sink.all()
+	wantActions := []string{
+		"acl.mode", "acl.allow-user", "acl.remark",
+		"acl.deny-chat", "acl.clear-allow", "acl.clear",
+	}
+	if len(recs) != len(wantActions) {
+		t.Fatalf("records = %+v", recs)
+	}
+	for i, want := range wantActions {
+		if recs[i].Action != want {
+			t.Fatalf("record %d action = %q, want %q", i, recs[i].Action, want)
+		}
+		if recs[i].UserID != "admin" || recs[i].ChatID != "g" {
+			t.Fatalf("record %d identity = %+v", i, recs[i])
+		}
+	}
+	if recs[0].Meta["mode"] != "whitelist" || recs[0].Meta["previous"] != "blacklist" {
+		t.Fatalf("mode meta = %+v", recs[0].Meta)
+	}
+	if recs[1].Meta["id"] != "vip" || recs[1].Meta["op"] != "allow-user" {
+		t.Fatalf("allow-user meta = %+v", recs[1].Meta)
+	}
+	if recs[2].Meta["id"] != "vip" || recs[2].Meta["remark"] != "trusted" {
+		t.Fatalf("remark meta = %+v", recs[2].Meta)
+	}
+	if recs[3].Meta["id"] != "bad" || recs[3].Meta["op"] != "deny-chat" {
+		t.Fatalf("deny-chat meta = %+v", recs[3].Meta)
+	}
+	if recs[4].Meta["op"] != "clear-allow" {
+		t.Fatalf("clear-allow meta = %+v", recs[4].Meta)
+	}
+	if recs[5].Meta["target"] != "users" || recs[5].Meta["users"] != 1 {
+		t.Fatalf("clear meta = %+v", recs[5].Meta)
 	}
 }

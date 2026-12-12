@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -43,6 +44,8 @@ type Plugin struct {
 	roles map[string]Role
 	// userRoles 是 user -> 角色名集合，持久化到 roles:<user>。
 	userRoles map[string]map[string]bool
+	// audit 写入结构化审计记录；未启用 auditlog 时为 nil（空操作）。
+	audit func(plugin.AuditRecord)
 }
 
 // New 返回 permission 插件工厂描述符。
@@ -81,6 +84,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		grants:    make(map[string]map[string]bool),
 		roles:     roles,
 		userRoles: make(map[string]map[string]bool),
+		audit:     pctx.Audit,
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
@@ -181,6 +185,10 @@ func (p *Plugin) handleManage(c *engine.Context) error {
 		if err != nil {
 			return err
 		}
+		p.auditChange(c, "permission."+sub, map[string]any{
+			"permission": perm,
+			"target":     user,
+		})
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已%s %s 的 %s 权限。", map[string]string{"grant": "授予", "revoke": "撤销"}[sub], user, perm)})
 	case "list":
 		// #225：list 的 user 可选；缺省时 describe("") 列出全部授权。
@@ -226,30 +234,49 @@ func (p *Plugin) handleRole(c *engine.Context, args []string) error {
 		if err := p.DefineRoleChecked(c.Context(), actor, role); err != nil {
 			return reply("定义角色失败：" + err.Error())
 		}
+		p.auditChange(c, "permission.role.define", map[string]any{
+			"role":        role.Name,
+			"level":       role.Level,
+			"permissions": role.Permissions,
+		})
 		return reply(fmt.Sprintf("已定义角色 %s（等级 %d）。", role.Name, role.Level))
 	case "delete":
 		if len(rest) < 1 {
 			return reply("用法：/perm role delete <name>")
 		}
-		if err := p.DeleteRoleChecked(c.Context(), actor, rest[0]); err != nil {
+		name := rest[0]
+		meta := map[string]any{"role": name}
+		if role, ok := p.lookupRole(name); ok {
+			meta["level"] = role.Level
+			meta["permissions"] = role.Permissions
+		}
+		if err := p.DeleteRoleChecked(c.Context(), actor, name); err != nil {
 			return reply("删除角色失败：" + err.Error())
 		}
-		return reply("已删除角色 " + rest[0] + "。")
+		p.auditChange(c, "permission.role.delete", meta)
+		return reply("已删除角色 " + name + "。")
 	case "assign", "revoke":
 		if len(rest) < 2 {
 			return reply("用法：/perm role " + action + " <user> <role>")
 		}
+		target, roleName := rest[0], rest[1]
 		var err error
 		if action == "assign" {
-			err = p.AssignRoleChecked(c.Context(), actor, rest[0], rest[1])
+			err = p.AssignRoleChecked(c.Context(), actor, target, roleName)
 		} else {
-			err = p.RevokeRoleChecked(c.Context(), actor, rest[0], rest[1])
+			err = p.RevokeRoleChecked(c.Context(), actor, target, roleName)
 		}
 		if err != nil {
 			return reply("操作角色失败：" + err.Error())
 		}
+		meta := map[string]any{"role": roleName, "target": target}
+		if role, ok := p.lookupRole(roleName); ok {
+			meta["level"] = role.Level
+			meta["permissions"] = role.Permissions
+		}
+		p.auditChange(c, "permission.role."+action, meta)
 		done := map[string]string{"assign": "已授予", "revoke": "已撤销"}[action]
-		return reply(fmt.Sprintf("%s %s 的角色 %s。", done, rest[0], rest[1]))
+		return reply(fmt.Sprintf("%s %s 的角色 %s。", done, target, roleName))
 	default:
 		return reply("未知 role 子命令：" + action)
 	}
@@ -257,6 +284,23 @@ func (p *Plugin) handleRole(c *engine.Context, args []string) error {
 
 func (p *Plugin) handleWhoami(c *engine.Context) error {
 	return c.Reply(event.Segment{Type: event.SegmentText, Text: "你的权限：" + strings.Join(p.effective(c.Event()), ", ")})
+}
+
+// auditChange 记录一次成功的权限/角色变更（#168）；未启用 auditlog 时是空操作。
+func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]any) {
+	if p.audit == nil {
+		return
+	}
+	ev := c.Event()
+	p.audit(plugin.AuditRecord{
+		Time:    time.Now().UTC(),
+		UserID:  ev.Sender.ID,
+		ChatID:  ev.Chat.ID,
+		Action:  action,
+		Content: strings.TrimSpace(event.Content(ev)),
+		Account: ev.AccountRef().Key(),
+		Meta:    meta,
+	})
 }
 
 // Authorize 实现 engine.Authorizer。

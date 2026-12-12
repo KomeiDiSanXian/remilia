@@ -37,6 +37,8 @@ type Context struct {
 	I18n *i18n.Bundle
 	// Logs 是进程内日志环形缓冲（只读）。
 	Logs *logbuf.Buffer
+	// Audit 写入结构化审计记录；未启用 auditlog 时是安全的空操作。
+	Audit func(AuditRecord)
 	// PluginNames 返回当前 Host 已启动插件名（排序，实时）。
 	PluginNames func() []string
 	// ReloadPlugin 重新 Setup/Activate 一个同 scope 插件（运行期）。
@@ -586,6 +588,7 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		Scheduler:   h.cfg.Scheduler,
 		I18n:        h.cfg.I18n,
 		Logs:        h.cfg.Logs,
+		Audit:       h.Audit,
 		PluginNames: h.pluginNames,
 		ReloadPlugin: func(name string) error {
 			return h.ReloadPlugin(context.Background(), name)
@@ -635,6 +638,32 @@ func (h *Host) Get(name string) (any, bool) {
 	defer h.mu.Unlock()
 	inst, ok := h.instances[name]
 	return inst, ok
+}
+
+// Audit 把审计记录路由到当前 auditlog 实例。
+//
+// 不缓存实例：每次调用按名字取当前插件，因此 auditlog 重载、停用后立即失效，
+// 也避免包级可变状态。auditlog 未启动、已停用或实例未实现 AuditSink 时静默
+// 丢弃；写入失败只记录日志，绝不向业务路径返回错误（审计不能阻断管理操作）。
+func (h *Host) Audit(rec AuditRecord) {
+	if h == nil {
+		return
+	}
+	inst, ok := h.Get("auditlog")
+	if !ok {
+		return
+	}
+	sink, ok := inst.(AuditSink)
+	if !ok {
+		return
+	}
+	if rec.Time.IsZero() {
+		rec.Time = time.Now().UTC()
+	}
+	if err := sink.Audit(rec); err != nil && h.cfg.Logger != nil {
+		h.cfg.Logger.Warn("plugin: audit sink rejected record",
+			"plugin", "auditlog", "action", rec.Action, "error", err)
+	}
 }
 
 // Generation 返回当前 host incarnation；未 Prepare 或已 Stop 返回 0。

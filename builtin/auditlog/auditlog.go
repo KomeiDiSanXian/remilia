@@ -1,51 +1,106 @@
-// Package auditlog 将命令/交互事件追加写入 JSONL 审计日志。
+// Package auditlog 持久化结构化审计记录，并提供 /logs 查询与保留清理。
+//
+// 与 v1 的记录模型对齐：每条记录包含 {time, user_id, chat_id, action, content,
+// account, meta}（见 [plugin.AuditRecord]）。记录来源：
+//   - 本插件自动抓取以 "/" 开头的命令消息与 interaction 事件
+//     （action=command / interaction；被 Block 的管理命令由各自插件显式写入）；
+//   - 其它插件通过 plugin.Context.Audit 写入的管理动作
+//     （permission.grant、acl.deny-chat、plugin.off 等，见下）。
+//
+// 存储后端由 plugins.auditlog.backend 选择：
+//   - sqlite（默认）：写入 <dir>/audit.db，audit 表在 ts/user_id/chat_id/action
+//     上建索引，支持按用户/动作/时间/关键词检索与统计；
+//   - jsonl（兼容旧版）：继续写 <dir>/audit.jsonl，查询扫描该文件；旧记录缺少
+//     action/content 时按 kind/text 补全。旧配置 path=...jsonl 会自动走该后端。
+//
+// 配置：
+//   - backend: sqlite | jsonl
+//   - dir: 数据目录，默认 data/<tenant>/<platform>/<account>
+//   - path: 数据库/JSONL 文件路径（覆盖 dir 下的默认文件名）
+//   - retention_days: 保留天数，默认 30
+//   - retention_interval: 后台清理周期（如 1h），默认 1h
+//
+// 保留策略：Setup 时先清理一轮，之后按 retention_interval 周期清理；Close 时
+// 取消并等待后台 goroutine，再关闭存储。SQLite 删除 ts < cutoff 的行，JSONL
+// 重写文件保留 cutoff 之后的记录（见 [Plugin.Export] 导出为 JSONL）。
+//
+// 命令（admin 权限）：
+//   - /logs recent [n] / /audit tail [n]   最近 n 条（默认 20，最多 100）
+//   - /logs search [user=][chat=][action=][kw=][since=][until=][limit=]
+//   - /logs user <id> [n] / /logs action <name> [n]
+//   - /logs stats [since=]   按用户/动作/会话统计
+//   - /logs export [limit=]  导出 JSONL 到 <dir>/exports/ 并回复路径与条数
+//
+// 裸 /logs [n] 仍由 logviewer 插件处理进程日志；本插件只接管上述子命令，
+// 两个 matcher 不重叠（logviewer 只匹配无参数或纯数字参数）。
+//
+// 已接入的审计动作：command、interaction、permission.grant、permission.revoke、
+// permission.role.define、permission.role.delete、permission.role.assign、
+// permission.role.revoke、acl.<op>（deny-user/allow-user/remove-user/
+// deny-chat/allow-chat/remove-chat/clear-allow）、acl.mode、acl.clear、
+// acl.remark、plugin.on、plugin.off、plugin.reload。
+//
+// 与 v1 的差异：v1 的 /logs search|user|action|stats 只查 SQLite；v2 同时支持
+// 两种后端，并新增 /logs export。v1 数据不在本 issue 的迁移范围（cmd/remilia-import
+// 由其它工作流维护）；需要时可按 [plugin.AuditRecord] 的字段从 v1 导出 JSONL。
+//
+// 查询 API：[Plugin.Search]、[Plugin.ByUser]、[Plugin.ByAction]、[Plugin.Recent]、
+// [Plugin.Stats]、[Plugin.Export]。依赖方在 Manifest.Deps 声明 "auditlog" 后可从
+// plugin.Context.Services 取实例；只写审计的插件用 plugin.Context.Audit 即可，
+// 记录类型是 [plugin.AuditRecord]（本包导出别名 [Record]）。
 package auditlog
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
-	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 )
 
 const (
-	defaultRetentionDays = 30
-	defaultMaxBytes      = 10 << 20
+	backendSQLite = "sqlite"
+	backendJSONL  = "jsonl"
 	// maxRetentionDays 防止 retention_days 从 int64 转换到 int 时溢出（#285）。
 	maxRetentionDays = 36500
 )
 
-// Plugin 写审计日志。
+// Plugin 持久化审计记录并响应 /logs 查询。
 type Plugin struct {
-	mu            sync.Mutex
-	file          *os.File
-	path          string
-	size          int64
-	retentionDays int
-	maxBytes      int64
-	engine        *engine.Engine
+	backend           string
+	dir               string
+	retention         int
+	retentionInterval time.Duration
+	now               func() time.Time
+	logger            *slog.Logger
+	store             auditStore
+	engine            *engine.Engine
+	account           string
+
+	// onRetention 是测试钩子：每轮保留清理后调用。
+	onRetention func()
+
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
-type record struct {
-	Time    time.Time `json:"time"`
-	EventID string    `json:"event_id"`
-	ChatID  string    `json:"chat_id"`
-	UserID  string    `json:"user_id"`
-	Kind    string    `json:"kind"`
-	Text    string    `json:"text"`
+type config struct {
+	dir               string
+	backend           string
+	path              string
+	retentionDays     int
+	retentionInterval time.Duration
 }
 
 // New 返回插件工厂描述符。
@@ -54,258 +109,115 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "auditlog",
-			Version:     "2.0.0",
-			Description: "命令/交互审计日志（JSONL + /audit tail）",
+			Version:     "2.1.0",
+			Description: "结构化审计日志（SQLite/JSONL + /logs 查询、统计、导出与保留清理）",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
 		},
-		Setup:    setup,
-		Teardown: func(*plugin.Context) error { return nil },
+		Setup: setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
-		return nil, fmt.Errorf("auditlog: engine is required")
+		return nil, errors.New("auditlog: engine is required")
 	}
-	path := ""
-	if raw, ok := pctx.Config["path"].(string); ok {
-		path = raw
+	cfg, err := loadConfig(pctx)
+	if err != nil {
+		return nil, err
 	}
-	if path == "" {
+	store, err := openStore(cfg)
+	if err != nil {
+		return nil, err
+	}
+	logger := pctx.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	account := ""
+	if pctx.Account != nil {
+		account = pctx.Account.Key()
+	}
+	p := &Plugin{
+		backend:           cfg.backend,
+		dir:               cfg.dir,
+		retention:         cfg.retentionDays,
+		retentionInterval: cfg.retentionInterval,
+		now:               time.Now,
+		logger:            logger,
+		store:             store,
+		engine:            pctx.Engine,
+		account:           account,
+	}
+	// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
+	p.runRetention(pctx.Ctx)
+	p.startRetention(pctx.Ctx)
+	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindInteraction} {
+		pctx.Engine.On(kind, p.captureRule).
+			ID("auditlog/" + string(kind)).
+			Priority(3000).
+			Handle(p.capture)
+	}
+	p.registerCommands()
+	return p, nil
+}
+
+func loadConfig(pctx *plugin.Context) (config, error) {
+	cfg := config{
+		backend:           backendSQLite,
+		retentionDays:     defaultRetentionDays,
+		retentionInterval: defaultRetentionInterval,
+	}
+	if raw, ok := pctx.Config["dir"].(string); ok {
+		cfg.dir = strings.TrimSpace(raw)
+	}
+	if cfg.dir == "" {
 		base := filepath.Join("data")
 		if pctx.Account != nil {
 			base = filepath.Join("data", pctx.Account.Tenant, pctx.Account.Platform, pctx.Account.Account)
 		}
-		path = filepath.Join(base, "audit.jsonl")
+		cfg.dir = base
 	}
-	retention := defaultRetentionDays
+	if raw, ok := pctx.Config["path"].(string); ok {
+		cfg.path = strings.TrimSpace(raw)
+	}
+	if raw, ok := pctx.Config["backend"].(string); ok && strings.TrimSpace(raw) != "" {
+		cfg.backend = strings.ToLower(strings.TrimSpace(raw))
+	} else if strings.HasSuffix(strings.ToLower(cfg.path), ".jsonl") {
+		// 兼容旧配置：path 指向 audit.jsonl 时继续使用 JSONL 后端。
+		cfg.backend = backendJSONL
+	}
+	switch cfg.backend {
+	case backendSQLite, backendJSONL:
+	default:
+		return cfg, fmt.Errorf("auditlog: 未知 backend %q（可选 sqlite|jsonl）", cfg.backend)
+	}
 	if raw, ok := configInt(pctx.Config["retention_days"]); ok && raw > 0 {
 		if raw > maxRetentionDays {
-			return nil, fmt.Errorf("auditlog: retention_days %d exceeds limit %d", raw, maxRetentionDays)
+			return cfg, fmt.Errorf("auditlog: retention_days %d exceeds limit %d", raw, maxRetentionDays)
 		}
-		retention = int(raw)
+		cfg.retentionDays = int(raw)
 	}
-	maxBytes := int64(defaultMaxBytes)
-	if raw, ok := configInt(pctx.Config["max_bytes"]); ok && raw > 0 {
-		maxBytes = raw
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("auditlog: mkdir: %w", err)
-	}
-	p := &Plugin{path: path, retentionDays: retention, maxBytes: maxBytes, engine: pctx.Engine}
-	p.mu.Lock()
-	err := p.openLocked()
-	p.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	p.cleanup()
-	// #285：周期清理旧轮转文件，避免长跑进程把审计目录无限撑大。
-	if err := p.scheduleRetention(pctx.Scheduler, time.Hour); err != nil {
-		_ = p.Close()
-		return nil, err
-	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindInteraction} {
-		pctx.Engine.On(kind, func(c *engine.Context) bool {
-			text := strings.TrimSpace(event.Content(c.Event()))
-			return c.Event().Kind == event.KindInteraction || strings.HasPrefix(text, "/")
-		}).
-			ID("auditlog/" + string(kind)).
-			Priority(3000).
-			Handle(p.append)
-	}
-	p.registerCommand()
-	return p, nil
-}
-
-func (p *Plugin) append(c *engine.Context) error {
-	rec := record{
-		Time:    time.Now().UTC(),
-		EventID: c.Event().ID,
-		ChatID:  c.Event().Chat.ID,
-		UserID:  c.Event().Sender.ID,
-		Kind:    string(c.Event().Kind),
-		Text:    strings.TrimSpace(event.Content(c.Event())),
-	}
-	raw, err := jsonx.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.file == nil {
-		return nil
-	}
-	// #285：按大小轮转，先滚动再写入，保证单个文件不会无限增长。
-	if p.maxBytes > 0 && p.size > 0 && p.size+int64(len(raw)) > p.maxBytes {
-		if err := p.rotateLocked(time.Now()); err != nil {
-			return err
+	if raw, ok := pctx.Config["retention_interval"].(string); ok && strings.TrimSpace(raw) != "" {
+		interval, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err != nil || interval <= 0 {
+			return cfg, fmt.Errorf("auditlog: retention_interval 无效：%q", raw)
 		}
+		cfg.retentionInterval = interval
 	}
-	if p.file == nil {
-		return nil
-	}
-	n, err := p.file.Write(raw)
-	if err == nil {
-		p.size += int64(n)
-	}
-	return err
-}
-
-func (p *Plugin) openLocked() error {
-	f, err := os.OpenFile(p.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("auditlog: open: %w", err)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("auditlog: stat: %w", err)
-	}
-	p.file = f
-	p.size = info.Size()
-	return nil
-}
-
-// rotateLocked 把当前文件改名为带时间戳的轮转文件，再打开新的活动文件。
-func (p *Plugin) rotateLocked(now time.Time) error {
-	if p.file == nil {
-		return nil
-	}
-	if err := p.file.Close(); err != nil {
-		p.file = nil
-		_ = p.openLocked()
-		return fmt.Errorf("auditlog: close before rotate: %w", err)
-	}
-	p.file = nil
-	if err := os.Rename(p.path, p.rotatedName(now)); err != nil {
-		_ = p.openLocked()
-		return fmt.Errorf("auditlog: rotate: %w", err)
-	}
-	return p.openLocked()
-}
-
-func (p *Plugin) rotatedName(now time.Time) string {
-	base := strings.TrimSuffix(p.path, ".jsonl")
-	return fmt.Sprintf("%s.%s.jsonl", base, now.UTC().Format("20060102T150405.000000000"))
-}
-
-func (p *Plugin) rotatedGlob() string {
-	base := strings.TrimSuffix(p.path, ".jsonl")
-	if base == p.path {
-		return p.path + ".*.jsonl"
-	}
-	return base + ".*.jsonl"
-}
-
-// scheduleRetention 注册周期清理任务；账号未激活时 scheduler 不会启动（#285）。
-func (p *Plugin) scheduleRetention(s *scheduler.Scheduler, interval time.Duration) error {
-	if s == nil {
-		return nil
-	}
-	return s.Every("auditlog/retention", interval, func(context.Context) error {
-		p.cleanup()
-		return nil
-	})
-}
-
-func (p *Plugin) cleanup() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.cleanupLocked()
-}
-
-func (p *Plugin) cleanupLocked() {
-	if p.retentionDays <= 0 {
-		return
-	}
-	cutoff := time.Now().AddDate(0, 0, -p.retentionDays)
-	matches, err := filepath.Glob(p.rotatedGlob())
-	if err != nil {
-		return
-	}
-	for _, path := range matches {
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
+	if cfg.path == "" {
+		name := "audit.db"
+		if cfg.backend == backendJSONL {
+			name = "audit.jsonl"
 		}
-		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(path)
-		}
+		cfg.path = filepath.Join(cfg.dir, name)
 	}
+	return cfg, nil
 }
 
-func (p *Plugin) registerCommand() {
-	def := command.Definition{
-		Name:        "audit",
-		Usage:       "/audit tail [n]",
-		Summary:     "查看审计日志",
-		Category:    "管理",
-		Permissions: []string{"admin"},
-	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("auditlog/cmd/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(func(c *engine.Context) error {
-				// #285：/audit tail [n] 必须解析数量；原实现忽略所有参数固定 20。
-				n := tailCount(c.Args())
-				lines := p.tail(n)
-				if len(lines) == 0 {
-					return c.Reply(event.Segment{Type: event.SegmentText, Text: "审计日志为空。"})
-				}
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: strings.Join(lines, "\n")})
-			})
-	}
-}
-
-// tail 从活动文件与轮转文件尾部读取最多 n 行，不把整个审计文件读入内存（#285）。
-func (p *Plugin) tail(n int) []string {
-	if n <= 0 {
-		n = 20
-	}
-	p.mu.Lock()
-	if p.file != nil {
-		_ = p.file.Sync()
-	}
-	active := p.path
-	glob := p.rotatedGlob()
-	p.mu.Unlock()
-
-	lines := tailFile(active, n)
-	if len(lines) >= n {
-		return lines
-	}
-	for _, path := range rotatedFiles(glob) {
-		remaining := n - len(lines)
-		if remaining <= 0 {
-			break
-		}
-		part := tailFile(path, remaining)
-		lines = append(part, lines...)
-	}
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return lines
-}
-
-// tailCount 解析 `/audit tail [n]`；args[0] 是 tail，数量在 args[1]（#285）。
-func tailCount(args []string) int {
-	n := 20
-	if len(args) >= 2 && args[0] == "tail" {
-		if parsed, err := strconv.Atoi(args[1]); err == nil && parsed > 0 {
-			n = parsed
-		}
-	}
-	return n
-}
-
+// configInt 把 YAML 数值（int/int64/float64）或字符串安全转换为 int64；
+// retention_days 在转 int 前必须先做上限校验（#285）。
 func configInt(raw any) (int64, bool) {
 	switch value := raw.(type) {
 	case int:
@@ -322,94 +234,164 @@ func configInt(raw any) (int64, bool) {
 	}
 }
 
-// rotatedFiles 返回按修改时间从新到旧排序的轮转文件。
-func rotatedFiles(glob string) []string {
-	matches, err := filepath.Glob(glob)
-	if err != nil || len(matches) == 0 {
-		return nil
+func openStore(cfg config) (auditStore, error) {
+	if cfg.backend == backendJSONL {
+		return newJSONLStore(cfg.path)
 	}
-	type entry struct {
-		path string
-		mod  time.Time
-	}
-	entries := make([]entry, 0, len(matches))
-	for _, path := range matches {
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		entries = append(entries, entry{path: path, mod: info.ModTime()})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].mod.After(entries[j].mod)
-	})
-	out := make([]string, 0, len(entries))
-	for _, item := range entries {
-		out = append(out, item.path)
-	}
-	return out
+	return newSQLiteStore(cfg.path)
 }
 
-// tailFile 从文件末尾按块向前读取，最多返回 n 行；内存上限 8 MiB。
-func tailFile(path string, n int) []string {
+// captureRule 只抓取命令与交互事件，普通聊天不进审计日志。
+func (p *Plugin) captureRule(c *engine.Context) bool {
+	return c.Event().Kind == event.KindInteraction ||
+		strings.HasPrefix(strings.TrimSpace(event.Content(c.Event())), "/")
+}
+
+func (p *Plugin) capture(c *engine.Context) error {
+	return p.Audit(recordFromEvent(c.Event(), p.now()))
+}
+
+// Audit 实现 plugin.AuditSink：写入一条结构化审计记录。
+//
+// 记录的 Time 为零时取当前时间，Account 为空时按本插件所属账号补齐；
+// Action 为空视为调用方错误并返回错误（Host 只记日志，不影响业务）。
+func (p *Plugin) Audit(rec plugin.AuditRecord) error {
+	if rec.Action == "" {
+		return errors.New("auditlog: action is required")
+	}
+	if rec.Time.IsZero() {
+		rec.Time = p.now()
+	}
+	rec.Time = rec.Time.UTC()
+	if rec.Account == "" {
+		rec.Account = p.account
+	}
+	return p.store.Append(context.Background(), rec)
+}
+
+// Search 按 [Filter] 查询审计记录（时间升序，最多 maxQueryLimit 条）。
+//
+// Since 为零时默认只查保留窗口（retention_days）内的记录。
+func (p *Plugin) Search(ctx context.Context, f Filter) ([]Record, error) {
+	return p.store.Search(ctx, f.normalize(p.now(), p.retention, maxQueryLimit))
+}
+
+// ByUser 查询某个操作者的记录。
+func (p *Plugin) ByUser(ctx context.Context, userID string, limit int) ([]Record, error) {
+	return p.Search(ctx, Filter{UserID: userID, Limit: limit})
+}
+
+// ByAction 查询某类动作的记录（如 permission.grant）。
+func (p *Plugin) ByAction(ctx context.Context, action string, limit int) ([]Record, error) {
+	return p.Search(ctx, Filter{Action: action, Limit: limit})
+}
+
+// Recent 返回最新 n 条记录（时间升序）。
+func (p *Plugin) Recent(ctx context.Context, n int) ([]Record, error) {
 	if n <= 0 {
-		return nil
+		n = defaultQueryLimit
 	}
-	f, err := os.Open(path)
+	if n > maxQueryLimit {
+		n = maxQueryLimit
+	}
+	return p.store.Recent(ctx, n)
+}
+
+// Stats 统计 since 之后的记录数；since 为零时按保留窗口。
+func (p *Plugin) Stats(ctx context.Context, since time.Time) (Stats, error) {
+	if since.IsZero() {
+		since = retentionCutoff(p.now(), p.retention)
+	}
+	return p.store.Stats(ctx, since)
+}
+
+// Export 把保留窗口内的记录导出为 JSONL，返回文件路径与条数。
+//
+// limit<=0 时导出至多 maxExportLimit 条；文件落在 <dir>/exports/ 下，
+// 使用 CreateTemp 保证并发/重复导出不会覆盖已有文件。
+func (p *Plugin) Export(ctx context.Context, limit int) (string, int, error) {
+	if limit <= 0 || limit > maxExportLimit {
+		limit = maxExportLimit
+	}
+	f := Filter{Limit: limit}.normalize(p.now(), p.retention, maxExportLimit)
+	recs, err := p.store.Search(ctx, f)
 	if err != nil {
-		return nil
+		return "", 0, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
-		return nil
+	dir := filepath.Join(p.dir, "exports")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", 0, fmt.Errorf("auditlog: export dir: %w", err)
 	}
-	const chunkSize = 32 << 10
-	const maxTailBytes = 8 << 20
-	offset := info.Size()
-	var data []byte
-	for offset > 0 {
-		size := int64(chunkSize)
-		if size > offset {
-			size = offset
+	stamp := p.now().UTC().Format("20060102-150405")
+	out, err := os.CreateTemp(dir, "audit-"+stamp+"-*.jsonl")
+	if err != nil {
+		return "", 0, fmt.Errorf("auditlog: export: %w", err)
+	}
+	path := out.Name()
+	if err := writeJSONL(out, recs); err != nil {
+		_ = out.Close()
+		_ = os.Remove(path)
+		return "", 0, err
+	}
+	if err := out.Close(); err != nil {
+		return "", 0, err
+	}
+	return path, len(recs), nil
+}
+
+// runRetention 执行一轮保留清理。
+func (p *Plugin) runRetention(ctx context.Context) {
+	cutoff := retentionCutoff(p.now(), p.retention)
+	if _, err := p.store.Cleanup(ctx, cutoff); err != nil && p.logger != nil {
+		p.logger.Warn("auditlog: retention cleanup failed", "backend", p.backend, "error", err)
+	}
+	if p.onRetention != nil {
+		p.onRetention()
+	}
+}
+
+// startRetention 启动周期清理；ctx 只用于继承日志等值，生命周期由 Close 控制。
+//
+// Host 会用带超时的 context 包裹 Setup/Activate，并在返回后立即 cancel；
+// 因此后台 goroutine 不能直接使用 pctx.Ctx，否则会在 Setup 结束时被取消。
+func (p *Plugin) startRetention(parent context.Context) {
+	if p.retentionInterval <= 0 {
+		return
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	p.cancel = cancel
+	p.wg.Add(1)
+	go p.retentionLoop(ctx)
+}
+
+func (p *Plugin) retentionLoop(ctx context.Context) {
+	defer p.wg.Done()
+	ticker := time.NewTicker(p.retentionInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.runRetention(ctx)
 		}
-		offset -= size
-		buf := make([]byte, size)
-		if _, err := f.ReadAt(buf, offset); err != nil {
-			return nil
-		}
-		data = append(buf, data...)
-		if bytes.Count(data, []byte{'\n'}) > n || len(data) >= maxTailBytes {
-			break
-		}
 	}
-	// 中途开始时首行可能被截断，丢弃这半行。
-	if offset > 0 {
-		index := bytes.IndexByte(data, '\n')
-		if index < 0 {
-			return nil
-		}
-		data = data[index+1:]
-	}
-	text := strings.TrimSpace(string(data))
-	if text == "" {
-		return nil
-	}
-	lines := strings.Split(text, "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return lines
 }
 
 // Close 实现 io.Closer；Host 在 Teardown 时自动调用。
 func (p *Plugin) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.file == nil {
-		return nil
-	}
-	err := p.file.Close()
-	p.file = nil
-	return err
+	p.closeOnce.Do(func() {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		// 等待后台清理退出，避免 Close 返回后仍访问已关闭的存储。
+		p.wg.Wait()
+		if p.store != nil {
+			p.closeErr = p.store.Close()
+		}
+	})
+	return p.closeErr
 }

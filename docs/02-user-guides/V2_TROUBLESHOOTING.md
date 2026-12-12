@@ -5,15 +5,22 @@
 
 本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal；口径见 `docs/notes/35`、`docs/notes/36`、`docs/notes/37`）。
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
-可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错）。
+可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错），
+再用 `remilia doctor --config=config.v2.yaml` 检查目录、后端、凭据与插件依赖
+（见 [启动前自检（doctor）](DOCTOR.md)）。
 
 ## 1. 快速检查
 
 ```bash
+# 启动前/切换前自检（离线；--online 才探测平台凭据）
+remilia doctor --config=config.v2.yaml
+remilia doctor --config=config.v2.yaml --json --online
+
 # 进程与账号状态（需要 admin.listen）
 curl -s http://127.0.0.1:8090/healthz
 curl -s http://127.0.0.1:8090/readyz
 curl -s http://127.0.0.1:8090/api/v1/accounts
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/api/v1/doctor
 curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 ```
 

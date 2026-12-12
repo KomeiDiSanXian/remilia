@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
@@ -133,6 +134,9 @@ func TestEndpoints(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("metrics = %d %s", status, body)
 	}
+	if status, _ := get(t, base+"/api/v1/doctor", ""); status != http.StatusNotFound {
+		t.Fatalf("doctor without handler = %d, want 404", status)
+	}
 	for _, want := range []string{
 		"remilia_v2_build_info{commit=\"\",distribution_version=\"2.0.0-test\",framework_version=\"v2.0.0\",node=\"node-a\",version=\"test\"} 1",
 		`remilia_v2_account_owned{account="a",node="node-a",platform="p",tenant="t"} 1`,
@@ -253,4 +257,66 @@ func TestNewKeepsLegacyVersionAlias(t *testing.T) {
 	if s.cfg.Version != "legacy" || s.cfg.DistributionVersion != "legacy" {
 		t.Fatalf("version aliases not normalized: %+v", s.cfg)
 	}
+}
+
+func TestDoctorEndpoint(t *testing.T) {
+	passing := doctor.Report{
+		GeneratedAt: time.Now().UTC(),
+		Node:        "node-a",
+		Version:     "test",
+		Summary:     doctor.Summary{Pass: 1},
+		Checks: []doctor.Check{{
+			Name: "config", Status: doctor.StatusPass, Message: "ok",
+		}},
+	}
+	failing := doctor.Report{
+		GeneratedAt: time.Now().UTC(),
+		Node:        "node-a",
+		Summary:     doctor.Summary{Fail: 1},
+		Checks: []doctor.Check{{
+			Name: "admin", Status: doctor.StatusFail, Message: "bad",
+		}},
+	}
+
+	t.Run("pass", func(t *testing.T) {
+		cfg := Config{
+			Node:     "node-a",
+			Addr:     "127.0.0.1:0",
+			Token:    "secret-token",
+			Accounts: func() []runtime.AccountStatus { return nil },
+			Doctor:   func(context.Context) doctor.Report { return passing },
+		}
+		_, base := startServer(t, cfg)
+		if status, _ := get(t, base+"/api/v1/doctor", ""); status != http.StatusUnauthorized {
+			t.Fatalf("unauthorized doctor = %d, want 401", status)
+		}
+		status, body := get(t, base+"/api/v1/doctor", "secret-token")
+		if status != http.StatusOK {
+			t.Fatalf("doctor = %d %s", status, body)
+		}
+		var report doctor.Report
+		if err := jsonx.Unmarshal([]byte(body), &report); err != nil {
+			t.Fatalf("decode doctor report: %v", err)
+		}
+		if report.Summary.Fail != 0 || len(report.Checks) != 1 || report.Checks[0].Status != doctor.StatusPass {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+	})
+
+	t.Run("fail", func(t *testing.T) {
+		cfg := Config{
+			Node:     "node-a",
+			Addr:     "127.0.0.1:0",
+			Accounts: func() []runtime.AccountStatus { return nil },
+			Doctor:   func(context.Context) doctor.Report { return failing },
+		}
+		_, base := startServer(t, cfg)
+		status, body := get(t, base+"/api/v1/doctor", "")
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("failing doctor = %d, want 503", status)
+		}
+		if !strings.Contains(body, `"status":"fail"`) {
+			t.Fatalf("failing doctor body = %s", body)
+		}
+	})
 }

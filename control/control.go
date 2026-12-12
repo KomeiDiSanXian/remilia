@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
@@ -43,6 +44,8 @@ type Config struct {
 	Accounts func() []runtime.AccountStatus
 	// Ready 可选；返回非 nil 时 /readyz 为 503。
 	Ready func(context.Context) error
+	// Doctor 可选；非 nil 时提供 GET /api/v1/doctor（安全子集，离线检查）。
+	Doctor func(context.Context) doctor.Report
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
 	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
@@ -114,6 +117,9 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
 	mux.HandleFunc("GET /api/v1/shards", s.handleShards)
+	if cfg.Doctor != nil {
+		mux.HandleFunc("GET /api/v1/doctor", s.handleDoctor)
+	}
 	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{
 		ErrorHandling: promhttp.ContinueOnError,
 	}))
@@ -269,6 +275,19 @@ func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
 		GeneratedAt: time.Now().UTC(),
 		Shards:      shards,
 	})
+}
+
+// handleDoctor 运行离线自检并返回稳定 JSON 报告；存在 fail 时返回 503。
+func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	// 10 项检查各自有 10s 上限；这里再给整个请求一个总上限，避免慢后端长期占用连接。
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	report := s.cfg.Doctor(ctx)
+	status := http.StatusOK
+	if report.Failed() {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, report)
 }
 
 type healthResponse struct {

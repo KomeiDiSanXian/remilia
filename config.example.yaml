@@ -187,9 +187,10 @@ plugins:
   #   deny_chats: []
   #   allow_chats: []         # 非空时只允许这些会话
   # auditlog:
-  #   path: ""                # 默认 data/v2/<tenant>/<platform>/<account>/audit.jsonl
-  #   retention_days: 30      # 周期清理旧轮转文件（#285）
-  #   max_bytes: 10485760     # 单个活动文件上限，超过后轮转
+  #   backend: sqlite        # sqlite（默认，audit.db）| jsonl（兼容旧版，audit.jsonl）
+  #   dir: ""                # 默认 data/<tenant>/<platform>/<account>
+  #   retention_days: 30      # 审计记录保留天数
+  #   retention_interval: 1h  # 后台清理周期
   # moderation:
   #   default_mute: 10m
   #   max_mute: 1h
