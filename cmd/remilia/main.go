@@ -222,7 +222,7 @@ func run() error {
 		}
 	}
 	clusterResolver := &plugin.DynamicResolver{}
-	nodeHost, err := plugin.NewHost(plugin.HostConfig{
+	nodeHost, err := newPluginHost(plugin.HostConfig{
 		Scope:    plugin.ScopeNode,
 		Registry: registry,
 		Resolver: clusterResolver,
@@ -254,7 +254,7 @@ func run() error {
 			TTL:           duration(cfg.HA.Lease.TTL),
 			RenewInterval: duration(cfg.HA.Lease.Renew),
 			NewHost: func() (*plugin.Host, error) {
-				return plugin.NewHost(plugin.HostConfig{
+				return newPluginHost(plugin.HostConfig{
 					Scope:    plugin.ScopeCluster,
 					Registry: registry,
 					Config:   cfg.Plugins,
@@ -483,6 +483,21 @@ func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error,
 	}
 }
 
+// newPluginHost 创建插件 Host，并为它注入专属的进程内事件总线。
+//
+// 每个 Host（node / cluster / account）各持有一个 plugin.Bus，生命周期与该 Host
+// 一致：Host 停止时其插件订阅随之退订。插件在 Setup/Activate 中通过 Context.Bus
+// 订阅 plugin.loaded / plugin.disabled / plugin.reloaded 或自定义主题。
+//
+// 调用方可以通过 HostConfig.Bus 显式传入总线（例如未来与 runtime 共享），此时沿用它；
+// 否则在这里创建，避免包级共享状态。
+func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
+	if cfg.Bus == nil {
+		cfg.Bus = plugin.NewBus()
+	}
+	return plugin.NewHost(cfg)
+}
+
 func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer) (*runtime.Runtime, error) {
 	account := ac.accountRef()
 	source, codec, sink, err := buildTransport(ac)
@@ -524,7 +539,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
 	}))
 	emitter := &lazyEmitter{}
-	host, err := plugin.NewHost(plugin.HostConfig{
+	host, err := newPluginHost(plugin.HostConfig{
 		Scope:     plugin.ScopeAccount,
 		Account:   &account,
 		Registry:  registry,
