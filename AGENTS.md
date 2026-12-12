@@ -49,5 +49,5 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - v1 → v2 is per-account; one account must never run on v1 and v2 simultaneously.
 - v1 plugin compatibility is intentionally not provided; port to v2 `plugin.Factory`/`Descriptor`.
 - `docs/notes/34–37` describe the pre-promotion layout (`v2/` subdirectory); user guides use root paths.
-- Platform status: OneBot (reverse/forward/http_post), Telegram, Milky, Satori, Discord, QQ official (webhook), WeChat (webhook).
+- Platform status: OneBot (reverse/forward/http_post), Telegram, Milky, Satori, Discord, QQ official (webhook), WeChat (webhook), Terminal.
   Transport capabilities/media declarations exist; cursor commit and full media upload are still tracked in #126.
