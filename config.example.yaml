@@ -94,6 +94,10 @@ plugins:
   #   reply: "发言太快，请稍后再试。"
   # remind: {}                # /remind 10m 喝水
   # stats: {}                 # /stats（每 30s 持久化）
+  # acl:
+  #   deny_users: ["10086"]
+  #   deny_chats: []
+  #   allow_chats: []         # 非空时只允许这些会话
 
 ha:
   mode: process             # standalone | process | node
