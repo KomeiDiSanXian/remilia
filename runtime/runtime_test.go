@@ -42,6 +42,31 @@ func (commandCodec) Encode(e effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{ChatID: e.Chat.ID}, nil
 }
 
+// captureCodec 记录 Encode 收到的效果，用于验证 Runtime.Emit 的入队前处理。
+type captureCodec struct {
+	mu      sync.Mutex
+	effects []effect.Effect
+}
+
+func (c *captureCodec) Decode(d transport.Delivery) (event.Event, error) {
+	return event.Event{DedupKey: string(d.Receipt), Chat: event.Chat{ID: "c"}, Seq: d.Seq}, nil
+}
+
+func (c *captureCodec) Encode(e effect.Effect) (transport.RawCommand, error) {
+	c.mu.Lock()
+	c.effects = append(c.effects, e)
+	c.mu.Unlock()
+	return transport.RawCommand{}, nil
+}
+
+// captureSink 接受任意出站命令，供无 outbox 的 Runtime.Emit 路径使用。
+type captureSink struct{}
+
+func (captureSink) Send(context.Context, transport.RawCommand) (transport.Receipt, error) {
+	return "ok", nil
+}
+func (captureSink) Limits() transport.RateLimits { return transport.RateLimits{} }
+
 type testCodec struct{}
 
 func (testCodec) Decode(d transport.Delivery) (event.Event, error) {
@@ -857,6 +882,48 @@ func TestRuntimeEmitFailureDoesNotCommit(t *testing.T) {
 	}
 	if outbox.calls.Load() != 1 {
 		t.Fatalf("outbox calls = %d, want 1", outbox.calls.Load())
+	}
+}
+
+// TestRuntimeEmitAddsMarkdownTextFallback 覆盖 #183：Runtime.Emit 在入队前
+// 把 Markdown 投影为纯文本段，不认识 Markdown 的适配器不会收到空正文。
+func TestRuntimeEmitAddsMarkdownTextFallback(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	codec := &captureCodec{}
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   codec,
+		Sink:    captureSink{},
+		Spool:   spool.NewMemory(),
+		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(context.Background())
+	if err := rt.Emit(ctx, effect.Effect{
+		DedupKey: "d1",
+		ShardKey: "s1",
+		Action:   effect.ActionSend,
+		Chat:     event.Chat{ID: "chat-1"},
+		Message:  effect.Message{Markdown: "# 标题\n**正文**"},
+	}); err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	codec.mu.Lock()
+	defer codec.mu.Unlock()
+	if len(codec.effects) != 1 {
+		t.Fatalf("encoded effects = %d, want 1", len(codec.effects))
+	}
+	segs := codec.effects[0].Message.Segments
+	if len(segs) != 1 || segs[0].Type != event.SegmentText || segs[0].Text != "标题\n正文" {
+		t.Fatalf("fallback segments = %+v", segs)
 	}
 }
 

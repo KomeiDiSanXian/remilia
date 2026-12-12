@@ -476,6 +476,12 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 	if !r.effectsReady.Load() {
 		return ErrNotActive
 	}
+	// #183：Markdown 是平台相关渲染。这里在入队前给发送效果补一份纯文本
+	// 投影到 Segments，让不认识 Markdown 的适配器自然降级；认识 Markdown 的
+	// 适配器（QQ、Discord 等）仍优先使用 Markdown，不会重复正文。
+	if e.Action == effect.ActionSend {
+		e.Message = e.Message.WithTextFallback()
+	}
 	if e.Epoch == 0 {
 		e.Epoch = r.Epoch()
 	}

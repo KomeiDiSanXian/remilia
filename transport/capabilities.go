@@ -44,7 +44,16 @@ type Capabilities struct {
 	Buttons       bool
 	Embeds        bool
 	Ephemeral     bool
-	Shardable     bool
+	// Markdown 表示适配器接受 effect.Message.Markdown 并按 Markdown 渲染。
+	Markdown bool
+	// ARK 表示适配器接受 effect.Message.ARK（目前仅 QQ 官方）。
+	ARK bool
+	// Materials 表示适配器实现 transport.MaterialManager。
+	Materials bool
+	// ChannelReactions 表示 ActionReact 仅在频道/服务器消息上有效
+	// （QQ 官方频道）。普通群聊回应仍由 CapReact 声明。
+	ChannelReactions bool
+	Shardable        bool
 	// Forward 表示适配器接受 effect.Message.Forward 并发送合并转发。
 	Forward bool
 	// QuoteEnrich 表示入站引用段会附带被引用消息内容

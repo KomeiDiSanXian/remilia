@@ -62,6 +62,36 @@ func TestTerminalRoundTrip(t *testing.T) {
 	}
 }
 
+// TestTerminalMarkdownFallsBackToText 验证不认识 Markdown 的适配器只消费
+// Segments 时仍能发送正文（#183）。生产路径由 Runtime.Emit 自动调用
+// Message.WithTextFallback。
+func TestTerminalMarkdownFallsBackToText(t *testing.T) {
+	var out bytes.Buffer
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "terminal", Account: "local"},
+		Input:   strings.NewReader(""),
+		Output:  &out,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	msg := effect.Message{Markdown: "# 标题\n**正文**"}.WithTextFallback()
+	raw, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		Chat:    event.Chat{ID: "terminal"},
+		Message: msg,
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := a.Send(context.Background(), raw); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "标题\n正文" {
+		t.Fatalf("output = %q", got)
+	}
+}
+
 func terminalAdapter(t *testing.T, in io.Reader) *Adapter {
 	t.Helper()
 	a, err := New(Config{

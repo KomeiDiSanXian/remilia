@@ -93,6 +93,46 @@ type ForwardResolver interface {
 	ResolveForward(ctx context.Context, forwardID string) ([]effect.ForwardNode, error)
 }
 
+// Material 是平台素材库中的一项。
+//
+// 素材与消息媒体不同：它先上传到平台换取可复用的引用（QQ 的
+// qqbot-media:// 图片），随后在 Markdown 等富文本中引用。具体支持的素材
+// 类型由平台决定，QQ 目前只支持图片。
+type Material struct {
+	ID   string
+	URL  string
+	Name string
+	MIME string
+	Size int64
+	// CreatedAt / ExpiresAt 由平台返回时填充；未知时为零值。
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
+// MaterialUpload 是待上传的平台素材。
+//
+// Data 必填；Name 用于平台校验扩展名与 MIME，MIME 留空时由适配器嗅探。
+type MaterialUpload struct {
+	Data []byte
+	Name string
+	MIME string
+}
+
+// MaterialManager 是平台素材库能力。
+//
+// 平台没有素材库或当前账号缺少权限时返回 transport.ErrNotSupported。
+type MaterialManager interface {
+	// UploadMaterial 上传素材并返回平台引用。
+	UploadMaterial(ctx context.Context, material MaterialUpload) (Material, error)
+	// ListMaterials 列出当前账号的有效素材。
+	ListMaterials(ctx context.Context) ([]Material, error)
+	// GetMaterial 按平台素材 ID 查询单项素材；平台没有单项接口时由
+	// 实现方在列表中查找。
+	GetMaterial(ctx context.Context, materialID string) (Material, error)
+	// DeleteMaterial 删除素材并释放配额。
+	DeleteMaterial(ctx context.Context, materialID string) error
+}
+
 // GroupFile 是群文件条目。
 //
 // Uploader 优先是上传者 ID；平台只返回昵称时退化为昵称。

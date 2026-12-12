@@ -31,6 +31,16 @@ const (
 // Message 是平台无关的出站消息。
 type Message struct {
 	Segments []event.Segment `json:"segments,omitempty"`
+	// Markdown 是 Markdown 正文。支持的平台按 Markdown 渲染；不支持的平台
+	// 应使用 Segments 或 PlainTextFromMarkdown 降级为纯文本。两者同时存在时
+	// Markdown 优先，Segments 作为可降级正文。
+	Markdown string `json:"markdown,omitempty"`
+	// ARK 是 QQ 官方 ARK 模板卡片（typed extra，目前仅 QQ 支持）。
+	//
+	// 这是刻意保留的平台专属例外：ARK 没有其他平台的等价物，若强行做成
+	// 通用 Card 只会得到无法映射的字段。不支持的平台必须忽略 ARK，并按
+	// Markdown / Segments / Embeds 降级。
+	ARK *ARKCard `json:"ark,omitempty"`
 	// Forward 非空时表示发送合并转发：每个节点是一条独立消息，顺序即展示顺序。
 	// 支持的平台（如 OneBot）发送合并转发；不支持的平台可以忽略或按文本降级。
 	// Forward 与 Segments 可以同时存在，适配器按自身能力选择一种发送方式。
@@ -43,11 +53,41 @@ type Message struct {
 	Ephemeral bool `json:"ephemeral,omitempty"`
 	// MessageID 是编辑/撤回/回应的目标消息 ID。
 	MessageID string `json:"message_id,omitempty"`
+	// ReactionRemove 为 true 时，ActionReact 表示移除机器人已有的回应；
+	// 为 false 表示添加回应。不支持的平台可忽略或回落为添加。
+	ReactionRemove bool `json:"reaction_remove,omitempty"`
 	// Duration 是禁言时长（ActionMute）。
 	Duration time.Duration `json:"duration,omitempty"`
 	// Ban 表示管理动作附带封禁语义；不支持的平台退化为普通踢出/移除。
 	// 目前用于 ActionKick（踢出并封禁）。
 	Ban bool `json:"ban,omitempty"`
+}
+
+// WithTextFallback 返回一个补全了纯文本兜底的副本。
+//
+// Markdown 非空且 Segments 没有任何文本段时，追加 PlainTextFromMarkdown
+// 的投影，让不认识 Markdown 的适配器仍能按文本发送。返回新值，不修改原
+// Message；已有文本段时原样返回，避免重复正文。
+func (m Message) WithTextFallback() Message {
+	if strings.TrimSpace(m.Markdown) == "" && m.ARK == nil {
+		return m
+	}
+	for _, seg := range m.Segments {
+		if seg.Type == event.SegmentText && strings.TrimSpace(seg.Text) != "" {
+			return m
+		}
+	}
+	text := PlainTextFromMarkdown(m.Markdown)
+	if text == "" {
+		text = m.ARK.PlainText()
+	}
+	if text == "" {
+		return m
+	}
+	segs := make([]event.Segment, len(m.Segments), len(m.Segments)+1)
+	copy(segs, m.Segments)
+	m.Segments = append(segs, event.Segment{Type: event.SegmentText, Text: text})
+	return m
 }
 
 // ForwardNode 是合并转发中的一条消息节点。

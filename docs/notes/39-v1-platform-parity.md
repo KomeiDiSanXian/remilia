@@ -12,7 +12,7 @@
 | Milky | WS 事件 + HTTP API | 文本、图片、音频、视频、文件、@、@全体、表情、引用、撤回、回应、合并转发 | record/video、mention_all/face、`upload_*_file`、群消息回应、群/成员/用户管理、历史消息、群文件目录/移动/重命名、合并转发发送/展开、Embeds 文本降级 | light_app/xml |
 | Satori | WS / webhook | 文本、图片、音频、视频、文件、@、@全体、表情、引用、编辑、撤回、回应、按钮 | webhook、`<at type="all"/>`、emoji/face、link/sharp 降级、button/embed 元素、群/成员/用户查询、历史消息、主动推送、角色管理、proxy/meta/internal | 角色颜色/权限位（协议只表达 id/name） |
 | Discord | gateway / interactions | 文本、图片、音频、视频、文件、@、@全体、引用、编辑、撤回、回应、禁言/踢人、Embeds、Buttons、Ephemeral followup | interactions（Ed25519 + deferred + followup）、音频/视频附件、@everyone、Embeds/Buttons/Ephemeral、服务器/成员/用户查询、历史消息、主动推送、输入中 | Modal 响应、语音/Threads |
-| QQ 官方 | webhook / WebSocket gateway | 文本、图片、文件、引用、撤回、分片媒体、WS 重连、内联键盘 | 分片上传（≤100MB）、按钮键盘、群/成员/用户管理、群主/管理员角色解析、Embeds 文本降级 | Markdown/ARK、素材库 API、频道表情回应、已加入群列表 |
+| QQ 官方 | webhook / WebSocket gateway | 文本、图片、文件、引用、撤回、分片媒体、WS 重连、内联键盘、Markdown、ARK | 分片上传（≤100MB）、按钮键盘、群/成员/用户管理、群主/管理员角色解析、Embeds 文本降级、Markdown/ARK、素材库 API、频道表情回应 | 已加入群列表 |
 | 企业微信 | 长连接 / webhook | 文本、图片、语音、视频、文件、引用、主动推送、模板卡片 | 长连接、分片素材、主动推送、视频/引用/aeskey、模板卡片事件与发送、`DownloadMedia` 解密 | 流式回复、群/成员管理（平台无接口） |
 | Terminal | stdin | 文本 | — | — |
 
@@ -44,7 +44,7 @@ v2 在 `transport/management.go` 提供可选接口，适配器按能力实现�
 ## 说明
 
 - “已补齐”只表示 v2 有对应代码路径与测试；不支持的平台会对 Buttons/Embeds 做忽略或文本降级。
-- 剩余“大项”主要是平台专属 UI 与管理 API：QQ Markdown/ARK、素材库、频道表情；Discord Modal/语音/Threads；
+- 剩余“大项”主要是平台专属 UI 与管理 API：Discord Modal/语音/Threads；
   企业微信流式回复；Telegram 投票；Milky light_app/xml。
 - 管理接口已覆盖群成员管理、群信息、用户资料、历史消息、群文件目录与主动推送；更细的平台专属 API
   （精华消息、公告、权限策略等）仍按账号需求增量实现。
@@ -115,3 +115,49 @@ v2 在 `transport/management.go` 提供可选接口，适配器按能力实现�
   （Milky `apiError`、Satori `callError`），Unwrap 在 404/501 或
   “unsupported/not implemented/不支持”文案时返回 `transport.ErrNotSupported`；
   普通业务错误保持原样。
+
+## 2026-12 增补：QQ Markdown/ARK、素材库与频道表情（#183）
+
+- **出站模型**：`effect.Message` 新增 `Markdown string`、`ARK *effect.ARKCard`
+  与 `ReactionRemove bool`。Markdown 是平台无关正文，支持时按富文本渲染；
+  不支持的平台按 `Segments` 或 `effect.PlainTextFromMarkdown` 降级。
+  `ARK` 是刻意保留的 QQ 专属 typed extra（ARK 没有其他平台等价物），其他
+  平台必须忽略它并按 Markdown/`Segments`/`Embeds` 降级，不得把 QQ 字段
+  扩散到 `event`/`effect` 的其他类型。
+- **QQ Markdown**：群/单聊使用 `msg_type=2` + `markdown.content`，频道消息
+  没有 `msg_type`，使用顶层 `markdown` 字段；按钮随 Markdown 走 `keyboard`。
+  Markdown 超过 4000 字节或为空时降级为纯文本（`msg_type=0` + `content`），
+  并截断到平台上限。
+- **QQ ARK**：`ARKCard{TemplateID, Fields}` 编码为 `ark.template_id` 与
+  `kv`/`obj_kv` 数组（保留模板字段顺序）；群/单聊使用 `msg_type=3`，频道
+  使用顶层 `ark` 字段。ARK 与富媒体互斥，存在图片/文件媒体时正文降级为
+  纯文本并走 `msg_type=7`。无效 ARK（无模板 ID 且无字段）自动忽略。
+- **素材库**：新增可选接口 `transport.MaterialManager`
+  （`UploadMaterial`/`ListMaterials`/`GetMaterial`/`DeleteMaterial`）与
+  `transport.Capabilities.Materials`。QQ 映射官方 Markdown 图片素材
+  `POST /v2/media-images/prepare` → PUT 预签名 URL → `POST
+  /v2/media-images/complete`，列表 `GET /v2/media-images`（跟随
+  `next_cursor`），删除 `DELETE /v2/media-images/{image_id}/delete`。平台没有
+  单项查询接口，`GetMaterial` 在列表结果中按 ID 查找。图片仅接受
+  png/jpeg/gif/webp，单图 ≤10MB；文件名扩展名会按内容嗅探结果校正。
+  缺少 `app_id`/`app_secret` 或接口 404/501 时返回
+  `transport.ErrNotSupported`。
+- **频道表情**：`effect.ActionReact` 在 QQ 频道消息上映射
+  `PUT/DELETE /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}`；
+  `SegmentFace.FaceID` 是系统表情（type=1），文本段是 Unicode emoji
+  （type=2）。`Message.ReactionRemove=true` 使用 DELETE。群聊/单聊没有
+  表情表态接口，返回 `transport.ErrNotSupported`。
+- **能力声明**：`transport.Capabilities` 新增 `Markdown`、`ARK`、
+  `Materials`、`ChannelReactions`；QQ 两种模式都声明为 true，并在
+  `Actions` 中声明 `CapReact`（仅频道，`ChannelReactions` 标明限制）。
+- **文本兜底**：`Runtime.Emit` 在入队前对没有文本段的 Markdown 消息调用
+  `Message.WithTextFallback`，追加 `PlainTextFromMarkdown` 的纯文本投影；
+  认识 Markdown 的适配器优先使用 Markdown，不会重复正文，不认识的适配器
+  按 Segment 文本发送。`PlainTextFromMarkdown` 处理标题、引用、链接、图片、
+  强调与行内代码。
+- **测试**：`TestEncodeMarkdownModes`、`TestEncodeARKModes`、
+  `TestEncodeMarkdownOversizeFallsBackToText`、`TestEncodeARKFallsBackWhenInvalid`、
+  `TestEncodeReactionGuild`、`TestSendChannelReaction`、
+  `TestQQCapabilitiesRichFields`、`TestMaterialUploadListGetDelete`、
+  `TestMaterialRejectsUnsupportedAndOversize`、`TestMaterialTypedNotSupported`、
+  `TestRuntimeEmitAddsMarkdownTextFallback`、`TestTerminalMarkdownFallsBackToText`。
