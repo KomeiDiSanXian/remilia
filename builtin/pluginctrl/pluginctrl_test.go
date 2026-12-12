@@ -36,7 +36,8 @@ func dummy() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
 			APIVersion: "v2", Name: "a", Version: "1.0.0",
-			Scope: plugin.ScopeAccount, Source: plugin.SourceBuiltin, Isolation: plugin.IsolationInProc,
+			Description: "测试插件 A",
+			Scope:       plugin.ScopeAccount, Source: plugin.SourceBuiltin, Isolation: plugin.IsolationInProc,
 		},
 		Setup: func(pctx *plugin.Context) (any, error) {
 			pctx.Engine.OnCommand(event.KindGroupMessage, "a").ID("a/cmd").Handle(func(c *engine.Context) error {

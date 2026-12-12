@@ -44,6 +44,9 @@ type Context struct {
 	Audit func(AuditRecord)
 	// PluginNames 返回当前 Host 已启动插件名（排序，实时）。
 	PluginNames func() []string
+	// PluginManifests 返回当前 Host scope 内已注册插件的 Manifest（含已停用），
+	// 按名称排序；用于 /plugin info 等只读展示。未接线时为 nil，调用方需判空。
+	PluginManifests func() []Manifest
 	// ReloadPlugin 重新 Setup/Activate 一个同 scope 插件（运行期）。
 	ReloadPlugin func(name string) error
 	// DisablePlugin 停用一个同 scope 插件并移除其 matcher。
@@ -689,19 +692,20 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		}
 	}
 	return &Context{
-		Ctx:         ctx,
-		Account:     h.cfg.Account,
-		Scope:       h.cfg.Scope,
-		Emitter:     h.cfg.Emitter,
-		State:       h.cfg.State,
-		Engine:      h.cfg.Engine,
-		Services:    services,
-		FSM:         h.cfg.FSM,
-		Scheduler:   h.cfg.Scheduler,
-		I18n:        h.cfg.I18n,
-		Logs:        h.cfg.Logs,
-		Audit:       h.Audit,
-		PluginNames: h.pluginNames,
+		Ctx:             ctx,
+		Account:         h.cfg.Account,
+		Scope:           h.cfg.Scope,
+		Emitter:         h.cfg.Emitter,
+		State:           h.cfg.State,
+		Engine:          h.cfg.Engine,
+		Services:        services,
+		FSM:             h.cfg.FSM,
+		Scheduler:       h.cfg.Scheduler,
+		I18n:            h.cfg.I18n,
+		Logs:            h.cfg.Logs,
+		Audit:           h.Audit,
+		PluginNames:     h.pluginNames,
+		PluginManifests: h.pluginManifests,
 		ReloadPlugin: func(name string) error {
 			return h.ReloadPlugin(context.Background(), name)
 		},
@@ -743,6 +747,24 @@ func (h *Host) pluginNames() []string {
 	h.mu.Unlock()
 	sort.Strings(names)
 	return names
+}
+
+// pluginManifests 返回当前 Host scope 的已注册插件 Manifest（含未加载/停用）。
+//
+// 注册表在 node/cluster/account Host 之间共享，因此必须按 scope 过滤：
+// 更宽 scope 的插件不在本 Host 启动，展示成 disabled 会误导管理员。
+func (h *Host) pluginManifests() []Manifest {
+	names := h.cfg.Registry.Names()
+	out := make([]Manifest, 0, len(names))
+	for _, name := range names {
+		m, ok := h.cfg.Registry.Manifest(name)
+		if !ok || m.Scope != h.cfg.Scope {
+			continue
+		}
+		m.Deps = append([]string(nil), m.Deps...)
+		out = append(out, m)
+	}
+	return out
 }
 
 // Get 返回已启动插件实例。
