@@ -1,0 +1,382 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/control"
+)
+
+// defaultReloadDebounce 是检测到文件变化后等待文件写入稳定的时长。
+const defaultReloadDebounce = 300 * time.Millisecond
+
+// reloadOptions 是 configReloader 的构造参数。
+type reloadOptions struct {
+	// Enabled 对应 config 的 reload.enabled；false 时 Start 是空操作。
+	Enabled bool
+	Path    string
+	// Interval 是轮询间隔；启动时已经过配置校验（>=1s）。
+	Interval time.Duration
+	// Debounce 是快速连续写入的静默窗口；<=0 表示不防抖。
+	Debounce time.Duration
+	Logger   *slog.Logger
+	// Initial 是启动时已生效的配置；用于计算重启专属字段差异，并让
+	// 未修改的启动文件在首次轮询时被识别为“无变化”。
+	Initial *Config
+	// Apply 应用可热加载子集（当前只有 logging.*）。失败时整份配置被拒绝。
+	Apply func(*Config) error
+	// Parse 可替换解析函数，测试使用；默认 ParseConfig。
+	Parse func([]byte) (*Config, error)
+	// ReadFile 可替换读取函数，测试使用；默认 os.ReadFile。
+	ReadFile func(string) ([]byte, error)
+}
+
+// configReloader 轮询配置文件并把可热加载字段应用到运行中的组件。
+//
+// 语义：
+//   - 只有 parse+apply 全部成功才替换当前配置；否则旧配置继续生效；
+//   - 相同内容（包括上一次被拒绝的内容）只处理一次，避免日志刷屏；
+//   - 应用阶段只改 logging.*，不重启 runtime、不丢弃事件；
+//   - 重启专属字段变化时接受配置但记录 restart_required，由 /healthz 暴露。
+type configReloader struct {
+	enabled  bool
+	path     string
+	interval time.Duration
+	debounce time.Duration
+	parse    func([]byte) (*Config, error)
+	apply    func(*Config) error
+	readFile func(string) ([]byte, error)
+	logger   *slog.Logger
+
+	// applyMu 串行化 Reload，保证解析/应用/记录是一个整体。
+	applyMu sync.Mutex
+
+	mu           sync.Mutex
+	current      *Config
+	lastApplied  []byte
+	lastRejected []byte
+	lastAttempt  time.Time
+	lastSuccess  time.Time
+	lastError    string
+	readError    string
+	restart      []string
+
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// newConfigReloader 构造配置监听器；路径与间隔必须合法。
+func newConfigReloader(opts reloadOptions) (*configReloader, error) {
+	if opts.Path == "" {
+		return nil, errors.New("config reloader: path is required")
+	}
+	if opts.Interval <= 0 {
+		return nil, errors.New("config reloader: interval must be positive")
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Parse == nil {
+		opts.Parse = ParseConfig
+	}
+	if opts.ReadFile == nil {
+		opts.ReadFile = os.ReadFile
+	}
+	if opts.Apply == nil {
+		opts.Apply = func(*Config) error { return nil }
+	}
+	r := &configReloader{
+		enabled:  opts.Enabled,
+		path:     opts.Path,
+		interval: opts.Interval,
+		debounce: opts.Debounce,
+		parse:    opts.Parse,
+		apply:    opts.Apply,
+		readFile: opts.ReadFile,
+		logger:   opts.Logger,
+		current:  opts.Initial,
+	}
+	if r.enabled {
+		r.seed()
+	}
+	return r, nil
+}
+
+// Start 启动轮询协程；enabled=false 时是空操作。
+func (r *configReloader) Start(ctx context.Context) {
+	if r == nil || !r.enabled {
+		return
+	}
+	r.mu.Lock()
+	if r.cancel != nil {
+		r.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	r.cancel = cancel
+	r.done = done
+	r.mu.Unlock()
+	go r.loop(ctx, done)
+}
+
+// Close 停止轮询协程并等待退出；重复调用安全。
+func (r *configReloader) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	cancel, done := r.cancel, r.done
+	r.cancel = nil
+	r.done = nil
+	r.mu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	<-done
+}
+
+// seed 把与启动配置一致的当前文件内容记为已应用，避免启动后立即
+// 触发一次无意义的重载。文件在此期间变化时不记录，交给轮询正常处理。
+func (r *configReloader) seed() {
+	r.mu.Lock()
+	initial := r.current
+	r.mu.Unlock()
+	if initial == nil {
+		return
+	}
+	raw, err := r.readFile(r.path)
+	if err != nil {
+		return
+	}
+	parsed, err := r.parse(raw)
+	if err != nil {
+		return
+	}
+	if !reflect.DeepEqual(parsed, initial) {
+		return
+	}
+	r.mu.Lock()
+	r.lastApplied = append([]byte(nil), raw...)
+	r.mu.Unlock()
+}
+
+// loop 按固定间隔读取配置；检测到变化后等待防抖窗口再应用。
+func (r *configReloader) loop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(r.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		raw, err := r.readFile(r.path)
+		if err != nil {
+			r.recordReadError(err)
+			continue
+		}
+		r.clearReadError()
+		if !r.changed(raw) {
+			continue
+		}
+		stable, ok := r.settle(ctx, raw)
+		if !ok {
+			return
+		}
+		if stable == nil {
+			continue
+		}
+		// 失败已在 Reload 内部记录并打日志；继续等待下一次修改。
+		_ = r.Reload(stable)
+	}
+}
+
+// changed 报告内容是否既不是当前配置也不是上一次被拒绝的内容。
+func (r *configReloader) changed(raw []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastApplied != nil && bytes.Equal(raw, r.lastApplied) {
+		return false
+	}
+	if r.lastRejected != nil && bytes.Equal(raw, r.lastRejected) {
+		return false
+	}
+	return true
+}
+
+// settle 等待文件安静 debounce；期间内容变化则重新计时。
+// 返回 nil,true 表示文件暂时不可读，交给下一轮轮询。
+func (r *configReloader) settle(ctx context.Context, raw []byte) ([]byte, bool) {
+	if r.debounce <= 0 {
+		return raw, true
+	}
+	stable := raw
+	// 上限避免持续写入把监听协程永久卡住。
+	for i := 0; i < 10; i++ {
+		timer := time.NewTimer(r.debounce)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false
+		case <-timer.C:
+		}
+		next, err := r.readFile(r.path)
+		if err != nil {
+			r.recordReadError(err)
+			return nil, true
+		}
+		if bytes.Equal(next, stable) {
+			return stable, true
+		}
+		stable = next
+	}
+	return stable, true
+}
+
+// Reload 解析并应用一份配置内容。
+//
+// 返回 nil 表示内容被接受；返回 error 时旧配置保持不变。内容与上次成功
+// 应用或上次被拒绝的字节完全一致时不做任何事（被拒绝的内容返回原错误）。
+func (r *configReloader) Reload(raw []byte) error {
+	if r == nil {
+		return nil
+	}
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.Lock()
+	if r.lastApplied != nil && bytes.Equal(raw, r.lastApplied) {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.lastRejected != nil && bytes.Equal(raw, r.lastRejected) {
+		errText := r.lastError
+		r.mu.Unlock()
+		if errText == "" {
+			return errors.New("config: previously rejected")
+		}
+		return errors.New(errText)
+	}
+	r.lastAttempt = time.Now().UTC()
+	previous := r.current
+	r.mu.Unlock()
+
+	next, err := r.parse(raw)
+	if err != nil {
+		r.reject(raw, err)
+		return err
+	}
+	if err := r.apply(next); err != nil {
+		err = fmt.Errorf("config: apply: %w", err)
+		r.reject(raw, err)
+		return err
+	}
+	r.accept(raw, next, restartOnlyChanges(previous, next))
+	return nil
+}
+
+// reject 记录失败并保留旧配置。
+func (r *configReloader) reject(raw []byte, err error) {
+	r.mu.Lock()
+	r.lastRejected = append([]byte(nil), raw...)
+	r.lastError = err.Error()
+	r.mu.Unlock()
+	// 只记录错误文本，绝不输出配置内容（可能含 token/secret）。
+	r.logger.Warn("config: reload rejected; keeping previous configuration",
+		"path", r.path, "error", err)
+}
+
+// accept 记录成功；重启专属字段变化只告警，由运维择机重启。
+func (r *configReloader) accept(raw []byte, next *Config, restart []string) {
+	r.mu.Lock()
+	r.lastApplied = append([]byte(nil), raw...)
+	r.lastRejected = nil
+	r.current = next
+	r.lastError = ""
+	r.restart = restart
+	r.lastSuccess = time.Now().UTC()
+	r.mu.Unlock()
+
+	r.logger.Info("config: reloaded", "path", r.path)
+	if len(restart) > 0 {
+		r.logger.Warn("config: restart required for changed fields; hot-reloadable fields were applied",
+			"fields", restart)
+	}
+}
+
+// recordReadError 记录读取失败；只在错误文本变化时打日志，避免刷屏。
+func (r *configReloader) recordReadError(err error) {
+	text := fmt.Sprintf("read config: %v", err)
+	r.mu.Lock()
+	changed := r.readError != text
+	r.readError = text
+	r.mu.Unlock()
+	if changed {
+		r.logger.Warn("config: read failed; keeping previous configuration",
+			"path", r.path, "error", err)
+	}
+}
+
+// clearReadError 在文件重新可读后清掉读取错误。
+func (r *configReloader) clearReadError() {
+	r.mu.Lock()
+	r.readError = ""
+	r.mu.Unlock()
+}
+
+// Health 返回 /healthz 的 config_reload 字段。
+func (r *configReloader) Health() control.ReloadStatus {
+	if r == nil {
+		return control.ReloadStatus{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	errText := r.lastError
+	if errText == "" {
+		errText = r.readError
+	}
+	return control.ReloadStatus{
+		Enabled:         r.enabled,
+		LastAttempt:     r.lastAttempt,
+		LastSuccess:     r.lastSuccess,
+		RestartRequired: append([]string(nil), r.restart...),
+		Error:           errText,
+	}
+}
+
+// restartOnlyChanges 返回发生变化且需要重启才能生效的顶层配置段。
+//
+// 这里只比较“段”而非逐字段：错误信息只需要告诉运维改了什么大类，
+// 同时避免把敏感值写进日志。logging.* 是唯一的可热加载子集。
+func restartOnlyChanges(old, next *Config) []string {
+	if old == nil || next == nil {
+		return nil
+	}
+	var out []string
+	add := func(changed bool, name string) {
+		if changed {
+			out = append(out, name)
+		}
+	}
+	add(!reflect.DeepEqual(old.Node, next.Node), "node")
+	add(!reflect.DeepEqual(old.Accounts, next.Accounts), "accounts")
+	add(!reflect.DeepEqual(old.HA, next.HA), "ha")
+	add(!reflect.DeepEqual(old.State, next.State), "state")
+	add(!reflect.DeepEqual(old.DLQ, next.DLQ), "dlq")
+	add(!reflect.DeepEqual(old.I18N, next.I18N), "i18n")
+	add(!reflect.DeepEqual(old.Admin, next.Admin), "admin")
+	add(!reflect.DeepEqual(old.Observability, next.Observability), "observability")
+	add(!reflect.DeepEqual(old.Plugins, next.Plugins), "plugins")
+	add(old.Reload != next.Reload, "reload")
+	return out
+}

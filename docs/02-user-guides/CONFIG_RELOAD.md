@@ -1,0 +1,151 @@
+# v2 配置热加载与日志配置
+
+> **状态：当前**（适用：framework v2.0.0+ / distribution remilia-v2.0.0+；对应 #179）
+>
+> 本文说明 v2 的可热加载配置子集、配置监听器语义，以及 `logging.*` 的用法。
+> v1 的 `config.NewWatcher` / `hotreload.Bridge` 不适用于 v2，见
+> [v1 配置热更新](CONFIG_HOTRELOAD_QUICKREF.md)。
+
+## 1. 快速开始
+
+```yaml
+logging:
+  level: info               # debug | info | warn | error
+  format: text              # text | json
+  file: ""                  # 非空时同时写入文件
+  add_source: false         # true 时附加 source=<file:line>
+
+reload:
+  enabled: true
+  interval: 2s              # 最小 1s
+```
+
+启动后修改 `logging.level`（或 `format` / `file` / `add_source`），保存文件即可生效，
+无需重启进程。`reload.enabled` 与 `reload.interval` 本身只在启动时读取。
+
+`--check` 会按同一套规则校验配置：
+
+```bash
+go run ./cmd/remilia --config=config.v2.yaml --check
+# [remilia] config config.v2.yaml is valid (version=1 accounts=1 logging=info/text reload=true)
+```
+
+## 2. 日志配置
+
+| 字段 | 取值 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `logging.level` | `debug` / `info` / `warn` / `error` | `info` | 大小写不敏感 |
+| `logging.format` | `text` / `json` | `text` | `json` 适合日志采集 |
+| `logging.file` | 路径 | 空 | 非空时追加写入；目录自动创建（`0755`），文件权限 `0600` |
+| `logging.add_source` | bool | `false` | 输出源码位置 `source=...` |
+
+输出策略：
+
+- **文件和终端同时输出**。配置 `logging.file` 后，slog 与标准库 `log` 都写
+  `stderr` + 文件；前台运行、systemd `journalctl` 与集中采集都能看到完整日志。
+- 文件以 `O_APPEND` 打开；进程重启不会清空历史日志。
+- 标准库 `log`（启动告警、`[manager]`、`[outbox]` 等）和 `/logs` 插件读取的环形缓冲
+  使用同一份 sink；slog 输出不进入环形缓冲（与旧行为一致）。
+
+JSON 形状示例：
+
+```json
+{"time":"2026-12-13T10:00:00.000Z","level":"INFO","msg":"config: reloaded","path":"config.v2.yaml"}
+```
+
+## 3. 配置监听器语义
+
+- **轮询，不引入新依赖**：按 `reload.interval` 读取配置文件，检测到变化后等待
+  **300ms 静默窗口**（防抖）再应用；窗口内继续修改会重新计时。
+- **先校验后应用**：解析、填充默认值、`validate()` 全部通过后才应用；校验与启动
+  完全一致（包括未知字段拒绝、枚举校验、账号重复等）。
+- **失败回滚**：解析或应用失败时保留上一份配置。失败内容只记录一次；在文件再次
+  变化前不会重复解析或刷日志。日志中不会输出配置内容（可能含 token/secret）。
+- **相同内容忽略**：文件内容与上次成功应用（或上次被拒绝）的字节完全一致时不做事。
+- **只应用可热加载子集**：监听器不会重启 runtime、重建账号、重连 transport，也不会
+  丢弃事件；因此热加载期间 `/readyz` 保持不变。
+- **重启专属字段变化**：配置仍会被接受（可热加载字段立即生效），同时在
+  `/healthz` 的 `config_reload.restart_required` 中列出变化的顶层段，并打一条 warn。
+
+## 4. 可热加载 vs 需要重启
+
+| 配置段 | 是否热加载 | 说明 |
+| --- | --- | --- |
+| `logging.level` | ✅ | 立即替换 handler 级别 |
+| `logging.format` | ✅ | text ↔ json 立即切换 |
+| `logging.file` | ✅ | 打开新文件成功后替换；失败则整份配置被拒绝 |
+| `logging.add_source` | ✅ | 立即生效 |
+| `reload.enabled` / `reload.interval` | ⚠️ 重启 | 启动时决定是否启动监听协程与轮询节奏 |
+| `node.*` | ⚠️ 重启 | 节点标识参与 lease/owner 计算 |
+| `accounts[]`（平台、凭据、监听地址、目录、reply_policy） | ⚠️ 重启 | runtime/transport 在启动时构造，运行中重建会打断事件流 |
+| `ha.*`（含 lease/spool/outbox、cluster_leader） | ⚠️ 重启 | 租约与 spool 后端绑定进程生命周期 |
+| `state.*` | ⚠️ 重启 | 状态后端在 runtime 构造时打开 |
+| `dlq.*` / `i18n.*` | ⚠️ 重启 | 文件句柄/locale bundle 在启动时加载 |
+| `admin.*` | ⚠️ 重启 | admin listener 与 token 在启动时绑定 |
+| `observability.*`（tracing/pprof/coredump） | ⚠️ 重启 | tracing provider 必须在 runtime 启动前安装 |
+| `plugins.*` | ⚠️ 重启 | 见下节 |
+
+### 为什么 `plugins.*` 不能热加载
+
+插件配置按账号分发到 account scope 的 `plugin.Host`，host 由 runtime 持有并在
+`Prepare/Activate` 时读取 `Config`。热加载 `plugins.<name>` 需要逐个账号
+`ReloadPlugin`（可能触发 Teardown + Setup），会丢弃运行中的 matcher、定时任务与
+Bus 订阅，甚至短暂停止命令处理；这属于“受控重载”，需要先 drain 事件，不能与一次
+文件保存绑定。因此 v2 将插件配置声明为重启专属；运行期单独重载请使用
+`/plugin reload <name>`（`pluginctrl` 插件，按账号/节点 scope 执行）。
+
+## 5. admin 与 readiness
+
+`/readyz` 的判定只依赖账号 runtime（持有的账号 ready 且无 stale 依赖）。配置监听
+不参与 readiness：
+
+- 重载成功：`/readyz` 状态不变。
+- 重载失败：`/readyz` 状态不变；失败原因写入 `/healthz`。
+
+`/healthz` 新增 `config_reload` 字段（未配置 admin 时不暴露）：
+
+```json
+{
+  "status": "ok",
+  "node": "node-a",
+  "config_reload": {
+    "enabled": true,
+    "last_attempt": "2026-12-13T10:00:00Z",
+    "last_success": "2026-12-13T10:00:00Z",
+    "restart_required": ["accounts"],
+    "error": ""
+  }
+}
+```
+
+- `enabled`：启动时是否开启监听。
+- `last_attempt` / `last_success`：最近一次解析/应用尝试与最近一次成功时间（UTC）。
+- `restart_required`：最近一次成功应用时检测到的重启专属段；编辑掉这些差异后清空。
+- `error`：最近一次失败原因；下一次成功后清空。
+
+读取错误（文件被删除、权限不足）同样只写 `error`，不会让节点退出就绪。
+
+## 6. 运维建议
+
+- 生产环境用 systemd/compose 托管时开启 `reload.enabled`，并保留 `logging.file`
+  便于回溯；`interval` 建议 `2s`~`10s`。
+- 修改配置前先 `--check`；监听器使用相同校验，但 `--check` 能给出更早的反馈。
+- 调整账号/HA/插件配置后仍需滚动重启；`restart_required` 可用于确认差异清单。
+- 失败重试：修好文件后保存即会重新解析，无需重启或手工清理状态。
+
+## 7. 故障排查
+
+| 现象 | 排查 |
+| --- | --- |
+| 改日志级别没反应 | `/healthz` 的 `config_reload.enabled` 是否为 true；`last_attempt` 是否更新 |
+| `error` 一直存在 | 按错误信息修复文件；未知字段/枚举值会被拒绝 |
+| `logging.file` 打不开 | 检查目录权限；应用失败时旧配置保持生效，服务不会中断 |
+| 配置已保存但未生效 | 等待 `interval + 300ms`；确认保存的是 `--config` 指向的文件 |
+| `/readyz` 503 | 与配置监听无关，检查账号租约、spool 与 stale 依赖 |
+
+## 相关
+
+- [v2 配置快速参考](CONFIGURATION_QUICKREF.md)
+- [v2 管理 API](API_SERVER.md)
+- [v2 运维与故障排查](V2_TROUBLESHOOTING.md)
+- [v1 配置热更新（历史）](CONFIG_HOTRELOAD_QUICKREF.md)

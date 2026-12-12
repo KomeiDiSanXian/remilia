@@ -89,7 +89,9 @@ Outbox worker ──Codec.Encode──▶ Sink.Send ──▶ mark/commit
 
 - `control` 提供 `/healthz`、`/readyz`、`/api/v1/accounts|leases|shards`、`/metrics`。
 - 指标包括账号 owned/ready、lease epoch、spool pending、事件/效果计数、被动回复过期、跨 scope stale。
-- 日志用 `slog` + 进程内环形缓冲；OpenTelemetry/pprof/coredump 仍是 #233（计划中）。
+- 日志用 `slog` + 进程内环形缓冲；`logging.*` 支持 level/format/file 配置与热加载
+  （[配置热加载](../02-user-guides/CONFIG_RELOAD.md)）。OpenTelemetry/pprof/coredump 见
+  [可观测性](../02-user-guides/OBSERVABILITY.md)。
 
 ## 8. 设计文档
 
