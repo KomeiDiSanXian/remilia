@@ -212,6 +212,8 @@ func (s *Store) Delete(ctx context.Context, namespace, key string) error {
 //
 // 修复 #195：查询前顺带删除该 namespace 已过期的行（单次最多 listSweepLimit 行），
 // 避免只读路径导致 SQLite 文件和扫描范围无限增长。
+// 修复 #209：substr 的第三个参数按字符计数，必须用 length(prefix) 而不是 len(prefix)
+// 的字节长度，否则中文等非 ASCII 前缀会被截断而查不到任何行。
 func (s *Store) List(ctx context.Context, namespace, prefix string, limit int) ([]state.KV, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -232,9 +234,9 @@ DELETE FROM state WHERE rowid IN (
 	rows, err := s.db.QueryContext(ctx, `
 SELECT key, value FROM state
 WHERE namespace = ? AND (expires_at = 0 OR expires_at > ?)
-  AND substr(key, 1, ?) = ?
+  AND substr(key, 1, length(?)) = ?
 ORDER BY key LIMIT ?`,
-		namespace, now, len(prefix), prefix, limitSQL)
+		namespace, now, prefix, prefix, limitSQL)
 	if err != nil {
 		return nil, err
 	}

@@ -54,6 +54,46 @@ func TestStoreRoundTripAndPersistence(t *testing.T) {
 	}
 }
 
+// 修复 #209：SQLite 的 substr 按字符计数，List 必须用 length(prefix) 过滤，
+// 不能用 len(prefix) 的字节长度，否则非 ASCII 前缀会返回空列表。
+func TestStoreListNonASCIIPrefix(t *testing.T) {
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+	for _, item := range []struct {
+		key   string
+		value string
+	}{
+		{"用户/a", "1"},
+		{"用户/b", "2"},
+		{"other/c", "3"},
+	} {
+		if err := s.Put(ctx, "ns", item.key, []byte(item.value)); err != nil {
+			t.Fatalf("Put %s: %v", item.key, err)
+		}
+	}
+
+	items, err := s.List(ctx, "ns", "用户/", 10)
+	if err != nil {
+		t.Fatalf("List non-ASCII: %v", err)
+	}
+	if len(items) != 2 || items[0].Key != "用户/a" || items[1].Key != "用户/b" {
+		t.Fatalf("List non-ASCII = %+v, want 用户/a and 用户/b", items)
+	}
+
+	items, err = s.List(ctx, "ns", "other/", 10)
+	if err != nil || len(items) != 1 || items[0].Key != "other/c" {
+		t.Fatalf("List ASCII = %+v %v, want other/c", items, err)
+	}
+	items, err = s.List(ctx, "ns", "", 10)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("List all = %+v %v, want 3 items", items, err)
+	}
+}
+
 func TestStoreCAS(t *testing.T) {
 	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
 	if err != nil {
