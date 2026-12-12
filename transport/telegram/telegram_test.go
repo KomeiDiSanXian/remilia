@@ -542,3 +542,32 @@ func TestEncodeKickUsesTemporaryBan(t *testing.T) {
 		}
 	}
 }
+
+// TestEncodeKickBanPermanent 对应 #169：--ban 请求封禁时不能写 until_date，
+// 否则 Telegram 会把永久封禁降级成临时封禁。
+func TestEncodeKickBanPermanent(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionKick,
+		Chat:    event.Chat{ID: "-1001", IsGroup: true},
+		Target:  "42",
+		Message: effect.Message{Ban: true},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if call.Method != "banChatMember" || call.Params["user_id"] != "42" {
+		t.Fatalf("call = %+v", call)
+	}
+	if _, ok := call.Params["until_date"]; ok {
+		t.Fatalf("permanent ban must not set until_date: %+v", call.Params)
+	}
+}

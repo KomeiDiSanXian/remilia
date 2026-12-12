@@ -605,6 +605,10 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			return transport.RawCommand{}, errors.New("discord: kick requires guild and target")
 		}
 		method = "kick"
+		if e.Message.Ban {
+			// #169：--ban 语义为封禁（ban），普通 kick 仍是移出服务器。
+			method = "ban"
+		}
 		params["guild_id"] = e.Chat.ParentID
 		params["user_id"] = e.Target
 	default:
@@ -759,6 +763,10 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		guildID, _ := call.Params["guild_id"].(string)
 		userID, _ := call.Params["user_id"].(string)
 		return "", s.GuildMemberDelete(guildID, userID)
+	case "ban":
+		guildID, _ := call.Params["guild_id"].(string)
+		userID, _ := call.Params["user_id"].(string)
+		return "", s.GuildBanCreate(guildID, userID, 0)
 	default:
 		return "", fmt.Errorf("discord: unsupported method %q", call.Method)
 	}
