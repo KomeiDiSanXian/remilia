@@ -30,8 +30,10 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 
 ### 插件
 
+- [v2 插件开发指南](./v2/plugin-development.md) — Manifest/Descriptor/Host/Context
+- [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口
+- [v2 命令系统](./v2/command-system.md) — Definition/Parse/OnDefinition
 - [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 24 个 builtin 插件的命令/配置入口
-- v2 插件开发指南（Manifest/Host/Context）正在重写；当前以 `plugin/` 源码和 `/help` 为准
 
 ### 性能
 
