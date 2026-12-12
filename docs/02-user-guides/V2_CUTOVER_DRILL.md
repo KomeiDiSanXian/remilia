@@ -63,6 +63,8 @@ DRILL PASS: default/terminal/local
 - [ ] 记录当前 v1 版本、进程管理方式、配置路径、数据目录。
 - [ ] 备份 v1 `data/`（至少 `bot.db`、插件状态目录）。
 - [ ] 准备 v2 发布产物或镜像，确认 `--check` 通过。
+- [ ] 运行 `remilia doctor --config=<v2 配置> --json`（切换前再跑一次 `--online`），
+      确认没有 `fail`；报告留作 #171 证据（见 [doctor](DOCTOR.md)）。
 - [ ] v2 的 `spool_dir` / `outbox_dir` / `state_dir` 与 v1 `data/` 不重叠。
 - [ ] 记录平台侧连接地址（OneBot reverse WS / Telegram token / 等）。
 - [ ] 确认回滚命令：停止 v2 → 平台连接指回 v1 → 启动 v1。
@@ -80,7 +82,8 @@ DRILL PASS: default/terminal/local
 3. 启动 v2，确认日志出现 `v2 running`，admin API `/healthz`、`/readyz` 正常。
 4. 平台侧建立连接，发送 `/ping`，确认 `pong`。
 5. 发送 `/help`、一条权限命令、一条普通消息，确认入站/出站/权限。
-6. 记录证据：时间、v2 版本、账号、`/ping` 延迟、`spool.pending`、错误日志。
+6. 记录证据：时间、v2 版本、账号、`/ping` 延迟、`spool.pending`、错误日志，
+   以及切换前后两次 `remilia doctor --json` 报告（附在 #171）。
 
 ### 2.3 观察（1–2 天）
 
@@ -111,6 +114,7 @@ v2 版本/配置：
 切换开始/结束：
 回滚开始/结束：
 /ping 结果：
++doctor 报告（切换前/回滚前）：
 重复消息：无 / 有（数量、时间）
 spool.pending 峰值：
 DLQ：

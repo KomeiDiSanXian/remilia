@@ -1,0 +1,218 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/doctor"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+)
+
+// doctorOptions 是 remilia doctor 的命令行参数。
+type doctorOptions struct {
+	ConfigPath string
+	JSON       bool
+	Online     bool
+	Account    string
+	Timeout    time.Duration
+}
+
+// parseDoctorArgs 解析 remilia doctor 的参数；helper 单独抽出便于测试。
+func parseDoctorArgs(args []string, stderr io.Writer) (doctorOptions, error) {
+	opts := doctorOptions{Timeout: doctor.DefaultTimeout}
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path")
+	fs.BoolVar(&opts.JSON, "json", false, "print only the JSON report")
+	fs.BoolVar(&opts.Online, "online", false, "probe platform credentials (read-only identity calls)")
+	fs.StringVar(&opts.Account, "account", "", "restrict account-scoped checks to tenant/platform/account")
+	fs.DurationVar(&opts.Timeout, "timeout", doctor.DefaultTimeout, "per-check timeout")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: remilia doctor [--config path] [--json] [--online] [--account tenant/platform/account] [--timeout 10s]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if fs.NArg() > 0 {
+		return opts, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if opts.Timeout <= 0 {
+		return opts, errors.New("--timeout must be positive")
+	}
+	return opts, nil
+}
+
+// runDoctorCommand 执行 remilia doctor 并返回进程退出码：
+// 0 = 无 fail，1 = 至少一项 fail，2 = 用法/参数错误。
+func runDoctorCommand(args []string, stdout, stderr io.Writer) int {
+	opts, err := parseDoctorArgs(args, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "doctor: %v\n", err)
+		return 2
+	}
+
+	input := doctorInputFromFlags(opts)
+	report := doctor.Run(context.Background(), input)
+	if opts.JSON {
+		raw, err := jsonx.Marshal(report)
+		if err != nil {
+			fmt.Fprintf(stderr, "doctor: encode report: %v\n", err)
+			return 2
+		}
+		fmt.Fprintln(stdout, string(raw))
+	} else {
+		printDoctorReport(stdout, report)
+	}
+	if report.Failed() {
+		return 1
+	}
+	return 0
+}
+
+func doctorInputFromFlags(opts doctorOptions) doctor.Input {
+	input := doctor.Input{
+		Version:    version,
+		ConfigPath: opts.ConfigPath,
+		Online:     opts.Online,
+		Account:    opts.Account,
+		Timeout:    opts.Timeout,
+	}
+	registry, err := builtinRegistry()
+	if err != nil {
+		input.RegistryErr = err
+	} else {
+		input.Registry = registry
+	}
+	cfg, err := LoadConfig(opts.ConfigPath)
+	if err != nil {
+		input.ConfigErr = err
+		return input
+	}
+	input.Config = projectDoctorConfig(cfg, opts.ConfigPath)
+	return input
+}
+
+// doctorAdminCheck 是 admin 端点使用的安全子集：强制离线，不探测平台凭据。
+func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry) func(context.Context) doctor.Report {
+	input := doctor.Input{
+		Version:    version,
+		ConfigPath: configPath,
+		Config:     projectDoctorConfig(cfg, configPath),
+		Registry:   registry,
+		Online:     false,
+		Timeout:    doctor.DefaultTimeout,
+	}
+	return func(ctx context.Context) doctor.Report {
+		return doctor.Run(ctx, input)
+	}
+}
+
+// projectDoctorConfig 把 v2 配置投影为 doctor 视图；凭据只用于探测，不进入报告。
+func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
+	out := &doctor.Config{
+		Path: path,
+		Node: cfg.Node.ID,
+		State: doctor.StateBackend{
+			Backend:  cfg.State.Backend,
+			Dir:      cfg.State.Dir,
+			Addr:     redisAddrOrDefault(cfg.State.Backend, stateRedisAddr(cfg)),
+			Username: cfg.HA.Lease.Username,
+			Password: cfg.HA.Lease.Password,
+		},
+		Lease: doctor.LeaseBackend{
+			Backend:   cfg.HA.Lease.Backend,
+			Dir:       cfg.HA.Lease.Dir,
+			Addr:      cfg.HA.Lease.Addr,
+			Username:  cfg.HA.Lease.Username,
+			Password:  cfg.HA.Lease.Password,
+			Endpoints: append([]string(nil), cfg.HA.Lease.Endpoints...),
+			Namespace: cfg.HA.Lease.Namespace,
+		},
+		Spool: doctor.SpoolBackend{
+			Backend: cfg.HA.Spool.Backend,
+			Addr:    redisAddrOrDefault(cfg.HA.Spool.Backend, cfg.HA.Spool.Addr),
+			// 与 buildSpool 保持一致：运行期 redisstream.Open 只传 Addr，
+			// 不传 lease 凭据。doctor 必须复刻真实行为才能提前发现 NOAUTH。
+		},
+		Outbox: doctor.OutboxBackend{
+			Backend:  cfg.HA.Outbox.Backend,
+			Addr:     redisAddrOrDefault(cfg.HA.Outbox.Backend, cfg.HA.Outbox.Addr),
+			Username: cfg.HA.Lease.Username,
+			Password: cfg.HA.Lease.Password,
+		},
+		Admin:   doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token},
+		Plugins: cfg.Plugins,
+	}
+	for _, account := range cfg.Accounts {
+		out.Accounts = append(out.Accounts, projectDoctorAccount(cfg, account))
+	}
+	return out
+}
+
+func projectDoctorAccount(cfg *Config, ac AccountConfig) doctor.Account {
+	out := doctor.Account{
+		Ref:       ac.accountRef(),
+		StateDir:  ac.StateDir,
+		SpoolDir:  ac.SpoolDir,
+		OutboxDir: ac.OutboxDir,
+		DLQDir:    cfg.accountDLQDir(ac),
+		Telegram:  doctor.TelegramCredential{Token: ac.Telegram.Token, BaseURL: ac.Telegram.BaseURL},
+		Discord:   doctor.DiscordCredential{Token: ac.Discord.Token},
+		QQ:        doctor.QQCredential{AppID: ac.QQ.AppID, AppSecret: ac.QQ.AppSecret, TokenURL: ac.QQ.TokenURL},
+		Satori:    doctor.SatoriCredential{ServerURL: ac.Satori.ServerURL, Version: ac.Satori.Version, Token: ac.Satori.Token},
+		Milky:     doctor.MilkyCredential{BaseURL: ac.Milky.BaseURL, AccessToken: ac.Milky.AccessToken},
+	}
+	if cfg.State.Backend == "sqlite" {
+		if cfg.State.Dir != "" {
+			out.StatePath = filepath.Join(cfg.State.Dir, ac.Tenant, ac.Platform, ac.Account, "state.db")
+		} else {
+			out.StatePath = filepath.Join(ac.StateDir, "state.db")
+		}
+	}
+	return out
+}
+
+// stateRedisAddr 复刻 buildState 的 Redis 地址回退顺序。
+func stateRedisAddr(cfg *Config) string {
+	addr := cfg.State.Addr
+	if addr == "" {
+		addr = cfg.HA.Spool.Addr
+	}
+	if addr == "" {
+		addr = cfg.HA.Lease.Addr
+	}
+	if addr == "" {
+		addr = cfg.HA.Outbox.Addr
+	}
+	return addr
+}
+
+// redisAddrOrDefault 复刻各 redis 客户端在 addr 为空时的默认地址。
+func redisAddrOrDefault(backend, addr string) string {
+	if backend == "redis" && addr == "" {
+		return "127.0.0.1:6379"
+	}
+	return addr
+}
+
+func printDoctorReport(w io.Writer, report doctor.Report) {
+	for _, check := range report.Checks {
+		fmt.Fprintf(w, "[%s] %s: %s (%dms)\n", strings.ToUpper(string(check.Status)), check.Name, check.Message, check.DurationMS)
+		if check.Hint != "" {
+			fmt.Fprintf(w, "       hint: %s\n", check.Hint)
+		}
+	}
+	fmt.Fprintf(w, "summary: pass=%d fail=%d skip=%d unknown=%d\n",
+		report.Summary.Pass, report.Summary.Fail, report.Summary.Skip, report.Summary.Unknown)
+}
