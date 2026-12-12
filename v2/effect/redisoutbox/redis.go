@@ -315,6 +315,103 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 	}
 }
 
+// DeadLetter 是一条可观测的 DLQ 记录。
+type DeadLetter struct {
+	StreamID string        `json:"stream_id"`
+	DedupKey string        `json:"dedup_key"`
+	ShardKey string        `json:"shard_key"`
+	Error    string        `json:"error"`
+	Attempts int64         `json:"attempts"`
+	DeadAt   time.Time     `json:"dead_at"`
+	Effect   effect.Effect `json:"effect"`
+}
+
+// ErrDLQNotFound 表示 DLQ 记录不存在。
+var ErrDLQNotFound = errors.New("redisoutbox: dead letter not found")
+
+// DeadLetters 返回 DLQ 中从 from 之后的最多 count 条记录。
+func (o *Outbox) DeadLetters(ctx context.Context, from string, count int64) ([]DeadLetter, error) {
+	if count <= 0 {
+		count = 100
+	}
+	start := "-"
+	if from != "" {
+		start = "(" + from
+	}
+	msgs, err := o.client.XRangeN(ctx, o.prefix+"dlq", start, "+", count).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redisoutbox: dlq range: %w", err)
+	}
+	out := make([]DeadLetter, 0, len(msgs))
+	for _, msg := range msgs {
+		out = append(out, decodeDeadLetter(msg))
+	}
+	return out, nil
+}
+
+// Requeue 把一条 DLQ 效果重新入队，重置 dedup marker、attempts 与 notbefore。
+func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, error) {
+	if streamID == "" {
+		return effect.Effect{}, ErrDLQNotFound
+	}
+	msgs, err := o.client.XRangeN(ctx, o.prefix+"dlq", streamID, streamID, 1).Result()
+	if err != nil {
+		return effect.Effect{}, fmt.Errorf("redisoutbox: dlq lookup: %w", err)
+	}
+	if len(msgs) == 0 {
+		return effect.Effect{}, ErrDLQNotFound
+	}
+	dl := decodeDeadLetter(msgs[0])
+	if dl.DedupKey == "" || dl.ShardKey == "" || dl.Effect.DedupKey == "" {
+		return effect.Effect{}, errors.New("redisoutbox: dlq entry is incomplete")
+	}
+	raw, err := jsonx.Marshal(dl.Effect)
+	if err != nil {
+		return effect.Effect{}, fmt.Errorf("redisoutbox: encode effect: %w", err)
+	}
+	keys := []string{
+		o.prefix + "dlq",
+		o.prefix + "dedup:" + dl.DedupKey,
+		o.prefix + "seq",
+		o.prefix + "e:" + dl.DedupKey,
+		o.listKey(dl.ShardKey),
+		o.prefix + "active",
+	}
+	res, err := requeueScript.Run(ctx, o.client, keys,
+		streamID,
+		dl.DedupKey,
+		dl.ShardKey,
+		string(raw),
+		o.cfg.PendingTTL.Milliseconds(),
+		o.cfg.DedupTTL.Milliseconds(),
+		o.epoch.Load(),
+		time.Now().UnixMilli(),
+	).Int64()
+	if err != nil {
+		return effect.Effect{}, fmt.Errorf("redisoutbox: requeue: %w", err)
+	}
+	if res != 1 {
+		return effect.Effect{}, ErrDLQNotFound
+	}
+	o.signal()
+	return dl.Effect, nil
+}
+
+func decodeDeadLetter(msg redis.XMessage) DeadLetter {
+	dl := DeadLetter{StreamID: msg.ID}
+	dl.DedupKey = fmt.Sprint(msg.Values["dedup"])
+	dl.ShardKey = fmt.Sprint(msg.Values["shard"])
+	dl.Error = fmt.Sprint(msg.Values["error"])
+	dl.Attempts = toInt(msg.Values["attempts"])
+	if deadAt := toInt(msg.Values["dead_at"]); deadAt > 0 {
+		dl.DeadAt = time.UnixMilli(deadAt)
+	}
+	if raw, ok := msg.Values["json"].(string); ok && raw != "" {
+		_ = jsonx.Unmarshal([]byte(raw), &dl.Effect)
+	}
+	return dl
+}
+
 // Close 停止发送并关闭自建 client；未发送效果留给下一个 owner。
 func (o *Outbox) Close(ctx context.Context) error {
 	if o.closed.Swap(true) {

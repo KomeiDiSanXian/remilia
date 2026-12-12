@@ -60,6 +60,26 @@ end
 return 1
 `)
 
+	requeueScript = redis.NewScript(`
+local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[1])
+if #entries == 0 then return 0 end
+
+local seq = redis.call('INCR', KEYS[3])
+local entry = seq .. '|' .. ARGV[2]
+local len = redis.call('LLEN', KEYS[5])
+redis.call('RPUSH', KEYS[5], entry)
+redis.call('HSET', KEYS[4],
+  'j', ARGV[4], 'shard', ARGV[3], 'seq', seq,
+  'attempts', 0, 'epoch', ARGV[7], 'enqueued_at', ARGV[8])
+redis.call('PEXPIRE', KEYS[4], ARGV[5])
+if len == 0 then
+  redis.call('ZADD', KEYS[6], seq, ARGV[3])
+end
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[6])
+redis.call('XDEL', KEYS[1], ARGV[1])
+return 1
+`)
+
 	claimTurnScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if not cur then
