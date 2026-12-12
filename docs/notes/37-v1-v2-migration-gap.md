@@ -184,17 +184,30 @@
 - **日志/可观测**：至少保留 stderr 结构化日志 + health + metrics；tracing/pprof/coredump/log API 可后置但要写入已知限制。
 - **Dashboard/Desktop/Android**：第一阶段 headless；v2 API 只读，无法支持 v1 dashboard/desktop 的管理功能。若要保留 GUI，需要先做 v2 写 API + 前端适配。
 
-## 8. 风险与待决策
+## 8. 已定决策（2026-12）
 
-1. **v1 插件兼容层 vs 重写**：建议重写/移植；兼容层需要 v1 engine/context 全量语义，收益低、维护成本高。
-2. **Dashboard/API 范围**：MVP 只读管理面；是否值得为 v2 重做写 API/dashboard，取决于是否有 GUI 运维需求。
-3. **AI 迁移**：AI 与 v1 权限/存储/FSM/messagelog/平台强耦合，建议最后做；可先保留 v1 AI 账号，或拆独立 AI 服务。
-4. **平台优先级**：按实际账号分布决定；Telegram/Discord 的 ticket/ack 需求会反向推动传输接口设计。
-5. **数据迁移策略**：空状态试点 vs importer；importer 需要先有持久化 State/Storage。
+1. **不实现 v1 插件兼容层**：按 v2 Factory/Manifest/Context 重写/移植；v1 插件保持冻结，v2 不引入 v1 依赖。
+2. **Dashboard/API 第一阶段 headless**：先做只读运维面；写 API + SPA 作为 MIG-11 后置。v1 dashboard/desktop/Android 继续服务 v1，不强行接 v2。
+3. **AI 最后做**：先完成权限、持久化、命令工具发现、消息历史；在此之前使用 AI 的账号继续留在 v1。
+4. **平台优先级**：Telegram → OneBot 完整化 → Discord → Satori → Milky → QQ 官方 → 企业微信 → Terminal；按真实账号分布可调整。
+5. **数据迁移**：第一阶段空状态启动（v1 数据只读保留用于回滚）；MIG-4 完成后为 ACL/权限/欢迎词/自定义命令等提供一次性 importer。
+6. **发布策略**：v2 使用独立产物名、独立镜像名（`remilia-v2`）、独立 tag 前缀/发布流程；避免现有 `v*` 流程把 v1 当 v2 发布。
+7. **v1 冻结**：v1 后续迁到 `v1-archived` 分支，只做安全修复；新功能只进 v2。
+8. **引擎语义**：v2 补齐 v1 的 block/short-circuit、per-matcher middleware、命令定义/别名/参数/help；默认行为按 v1 语义对齐，新增能力用显式 API。
+9. **权限强制点**：命令分发/中间件统一鉴权，不再依赖插件自行调用 `permcheck`；插件仍可做二次校验。
+10. **状态真相**：HA 模式以 Redis 为共享 State/Storage 后端；单机可用内存+文件快照过渡，但迁移账号要求持久化。
+
+## 9. 风险与待跟踪
+
+1. **v1 插件重写成本**：按插件逐个排期，优先真实账号用到的集合。
+2. **Dashboard/API 范围**：headless 期间的运维依赖日志/health/metrics；需要提前确认值守方式。
+3. **AI 迁移**：AI 与 v1 权限/存储/FSM/messagelog/平台强耦合，保持 v1 账号直到 v2 版本可用。
+4. **平台优先级**：按实际账号分布调整；Telegram/Discord 的 ticket/ack 需求会反向推动传输接口设计。
+5. **数据迁移**：importer 需要先有持久化 State/Storage（MIG-4）。
 6. **发布节奏**：v2 独立版本/标签/镜像，避免 `v*` 误发 v1；需要更新 release workflow/CHANGELOG 策略。
-7. **引擎语义**：v2 目前执行所有匹配 matcher、无 block/per-matcher middleware；移植前必须冻结语义，否则插件行为不可预测。
+7. **引擎语义**：补齐 block/per-matcher middleware 前，不开始大规模插件移植。
 
-## 9. 建议的工作分解（issue/PR）
+## 10. 建议的工作分解（issue/PR）
 
 | 工作流 | 内容 | 依赖 |
 |---|---|---|
@@ -213,7 +226,7 @@
 
 > 建议先把 MIG-1/MIG-2/MIG-9 作为第一阶段并行推进；MIG-3..MIG-6 完成后再开始真实账号迁移。
 
-## 10. 最小可用迁移清单（checklist）
+## 11. 最小可用迁移清单（checklist）
 
 - [ ] v2 发布产物/镜像/版本可追溯
 - [ ] 配置严格校验 + env/secret 注入 + 数据目录与 v1 隔离
