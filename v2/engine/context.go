@@ -120,6 +120,11 @@ func (c *Context) Reply(segments ...event.Segment) error {
 
 // Emit 产出效果；effect 的 DedupKey 由事件 + handlerID + ordinal 稳定生成。
 func (c *Context) Emit(action effect.Action, msg effect.Message) error {
+	return c.EmitTo(c.ev.Chat, action, msg)
+}
+
+// EmitTo 向指定会话产出效果（广播/跨会话通知）。
+func (c *Context) EmitTo(chat event.Chat, action effect.Action, msg effect.Message) error {
 	if c.emitter == nil {
 		return errors.New("engine: emitter is nil")
 	}
@@ -129,10 +134,10 @@ func (c *Context) Emit(action effect.Action, msg effect.Message) error {
 		ID:       c.ev.ID + "/" + c.handlerID + "/" + strconv.Itoa(ordinal),
 		DedupKey: effect.MakeDedupKey(c.ev.DedupKey, c.handlerID, ordinal),
 		Seq:      c.ev.Seq,
-		ShardKey: effect.MakeShardKey(c.ev.AccountRef(), c.ev.Chat.ID),
+		ShardKey: effect.MakeShardKey(c.ev.AccountRef(), chat.ID),
 		ReplyTo:  c.ev.DedupKey,
 		Action:   action,
-		Chat:     c.ev.Chat,
+		Chat:     chat,
 		Message:  msg,
 	}
 	return c.emitter.Emit(c.std, eff)
