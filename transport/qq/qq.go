@@ -568,13 +568,16 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		if guild {
 			method = http.MethodPost
 			path = "/channels/" + chatID + "/messages"
-			params["content"] = text
+			params["content"] = withEmbeds(text, e.Message.Embeds)
 			params["msg_type"] = 0
+			if kb := qqKeyboard(e.Message.Buttons); kb != nil {
+				params["keyboard"] = kb
+			}
 		} else {
 			if err := a.applyTicket(params, e.ReplyTo); err != nil {
 				return transport.RawCommand{}, err
 			}
-			params["content"] = text
+			params["content"] = withEmbeds(text, e.Message.Embeds)
 			params["msg_type"] = 0
 			basePath := "/v2/users/" + chatID
 			if group {
@@ -595,6 +598,9 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			} else {
 				method = http.MethodPost
 				path = basePath + "/messages"
+				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
+					params["keyboard"] = kb
+				}
 			}
 		}
 	case effect.ActionDelete:
@@ -654,6 +660,91 @@ func intValue(v any) int {
 	default:
 		return 0
 	}
+}
+
+func withEmbeds(text string, embeds []effect.Embed) string {
+	if len(embeds) == 0 {
+		return text
+	}
+	parts := []string{text}
+	for _, e := range embeds {
+		if e.Title != "" {
+			parts = append(parts, e.Title)
+		}
+		if e.Description != "" {
+			parts = append(parts, e.Description)
+		}
+		for _, f := range e.Fields {
+			parts = append(parts, f.Name+": "+f.Value)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+func qqKeyboard(buttons []effect.Button) map[string]any {
+	if len(buttons) == 0 {
+		return nil
+	}
+	type row struct {
+		key  int
+		list []effect.Button
+	}
+	var rows []row
+	index := make(map[int]int)
+	auto := 0
+	for _, b := range buttons {
+		key := b.Row
+		if key == 0 {
+			auto--
+			key = auto
+		}
+		if _, ok := index[key]; !ok {
+			index[key] = len(rows)
+			rows = append(rows, row{key: key})
+		}
+		rows[index[key]].list = append(rows[index[key]].list, b)
+	}
+	const maxRows, maxPerRow = 5, 5
+	if len(rows) > maxRows {
+		rows = rows[:maxRows]
+	}
+	outRows := make([]any, 0, len(rows))
+	for _, r := range rows {
+		items := r.list
+		if len(items) > maxPerRow {
+			items = items[:maxPerRow]
+		}
+		outButtons := make([]any, 0, len(items))
+		for _, b := range items {
+			style := 0
+			if b.Style == effect.ButtonPrimary {
+				style = 1
+			}
+			actionType, data := 1, b.ID
+			if b.Style == effect.ButtonLink && b.URL != "" {
+				actionType, data = 0, b.URL
+			}
+			if b.Command != "" {
+				actionType, data = 2, b.Command
+			}
+			outButtons = append(outButtons, map[string]any{
+				"id": b.ID,
+				"render_data": map[string]any{
+					"label":         b.Label,
+					"visited_label": b.Label,
+					"style":         style,
+				},
+				"action": map[string]any{
+					"type":           actionType,
+					"data":           data,
+					"permission":     map[string]any{"type": 2},
+					"unsupport_tips": "当前版本不支持此操作",
+				},
+			})
+		}
+		outRows = append(outRows, map[string]any{"buttons": outButtons})
+	}
+	return map[string]any{"content": map[string]any{"rows": outRows}}
 }
 
 func mediaOf(segs []event.Segment) (fileType int, url, path, name string) {
@@ -1113,6 +1204,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxMediaBytes: maxMediaBytes,
 		MediaUpload:   true,
 		Shardable:     a.cfg.Mode == "ws",
+		Buttons:       true,
 		Passive:       transport.PassiveLimits{MaxAge: passiveTTL},
 	}
 }

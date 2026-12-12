@@ -261,3 +261,40 @@ func TestUploadMedia(t *testing.T) {
 		t.Fatalf("UploadMedia = %q %v name=%q", url, err, gotName)
 	}
 }
+
+func TestEncodeButtonsAndEmbeds(t *testing.T) {
+	a, err := New(Config{
+		Account:   identity.AccountRef{Tenant: "t", Platform: "satori", Account: "1"},
+		ServerURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "c1"},
+		Message: effect.Message{
+			Segments: []event.Segment{{Type: event.SegmentText, Text: "hi"}},
+			Embeds:   []effect.Embed{{Title: "T", Description: "D"}},
+			Buttons: []effect.Button{
+				{ID: "b1", Label: "one"},
+				{Label: "link", URL: "https://example.com", Style: effect.ButtonLink},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Params struct {
+			Content string `json:"content"`
+		} `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	content := call.Params.Content
+	if !strings.Contains(content, "<b>T</b>") || !strings.Contains(content, `<button type="action" id="b1">one</button>`) || !strings.Contains(content, `<button type="link" href="https://example.com">link</button>`) {
+		t.Fatalf("content = %q", content)
+	}
+}

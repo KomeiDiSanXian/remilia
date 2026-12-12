@@ -30,6 +30,12 @@ const (
 // Message 是平台无关的出站消息。
 type Message struct {
 	Segments []event.Segment `json:"segments,omitempty"`
+	// Buttons 是交互按钮；不支持的平台忽略或降级。
+	Buttons []Button `json:"buttons,omitempty"`
+	// Embeds 是富文本卡片；不支持的平台降级为文本。
+	Embeds []Embed `json:"embeds,omitempty"`
+	// Ephemeral 请求“仅调用者可见”（Discord interaction followup）。
+	Ephemeral bool `json:"ephemeral,omitempty"`
 	// MessageID 是编辑/撤回/回应的目标消息 ID。
 	MessageID string `json:"message_id,omitempty"`
 	// Duration 是禁言时长（ActionMute）。

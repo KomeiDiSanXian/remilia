@@ -357,3 +357,52 @@ func TestBotCommandSuffixAndMentionEntity(t *testing.T) {
 		t.Fatalf("caps = %+v", e.Caps)
 	}
 }
+
+func TestEncodeButtonsEmbedsAndCallback(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	a.putTicket("cb-receipt", "cb-1")
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "cb-receipt",
+		Chat:    event.Chat{ID: "1", IsDM: true},
+		Message: effect.Message{
+			Segments: []event.Segment{{Type: event.SegmentText, Text: "hi"}},
+			Embeds:   []effect.Embed{{Title: "T", Description: "D"}},
+			Buttons: []effect.Button{
+				{ID: "b1", Label: "one"},
+				{ID: "b2", Label: "two", Row: 1},
+				{Label: "link", URL: "https://example.com", Row: 1},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if call.Method != "sendMessage" || call.Params["callback_query_id"] != "cb-1" {
+		t.Fatalf("call = %+v", call)
+	}
+	if !strings.Contains(call.Params["text"].(string), "T") || !strings.Contains(call.Params["text"].(string), "D") {
+		t.Fatalf("text = %v", call.Params["text"])
+	}
+	markup, ok := call.Params["reply_markup"].(map[string]any)
+	if !ok {
+		t.Fatalf("markup = %+v", call.Params["reply_markup"])
+	}
+	rows, _ := markup["inline_keyboard"].([]any)
+	if len(rows) != 2 || len(rows[0].([]any)) != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	first := rows[0].([]any)[0].(map[string]any)
+	secondRow := rows[1].([]any)
+	if first["callback_data"] != "b1" || secondRow[1].(map[string]any)["url"] != "https://example.com" {
+		t.Fatalf("rows = %+v", rows)
+	}
+}

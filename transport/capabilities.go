@@ -37,6 +37,9 @@ type Capabilities struct {
 	MaxMediaBytes int64
 	MediaUpload   bool
 	MultiMedia    bool
+	Buttons       bool
+	Embeds        bool
+	Ephemeral     bool
 	Shardable     bool
 	Passive       PassiveLimits
 	AckDeadline   time.Duration

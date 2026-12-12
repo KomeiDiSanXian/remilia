@@ -702,7 +702,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		} else {
 			params["user_id"] = e.Chat.ID
 		}
-		msg, err := encodeSegments(e.Message.Segments)
+		msg, err := encodeSegments(withEmbeds(e.Message))
 		if err != nil {
 			return transport.RawCommand{}, err
 		}
@@ -839,6 +839,33 @@ func injectEcho(payload []byte, echo string) ([]byte, error) {
 	}
 	obj["echo"] = jsonx.RawMessage(strconv.Quote(echo))
 	return jsonx.Marshal(obj)
+}
+
+func withEmbeds(msg effect.Message) []event.Segment {
+	if len(msg.Embeds) == 0 {
+		return msg.Segments
+	}
+	parts := make([]string, 0, len(msg.Embeds))
+	for _, e := range msg.Embeds {
+		if e.Title != "" {
+			parts = append(parts, e.Title)
+		}
+		if e.Description != "" {
+			parts = append(parts, e.Description)
+		}
+		for _, f := range e.Fields {
+			parts = append(parts, f.Name+": "+f.Value)
+		}
+		if e.FooterText != "" {
+			parts = append(parts, e.FooterText)
+		}
+	}
+	if len(parts) == 0 {
+		return msg.Segments
+	}
+	segs := append([]event.Segment(nil), msg.Segments...)
+	segs = append(segs, event.Segment{Type: event.SegmentText, Text: strings.Join(parts, "\n")})
+	return segs
 }
 
 func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]event.Segment, []event.User, bool) {

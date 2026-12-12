@@ -66,6 +66,7 @@ type Adapter struct {
 	events      chan transport.Delivery
 	botID       int64
 	botUsername string
+	tickets     map[string]string
 }
 
 // New 校验配置并创建适配器。
@@ -102,7 +103,7 @@ func New(cfg Config) (*Adapter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: cfg.PollTimeout + 15*time.Second}
 	}
-	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128)}, nil
+	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128), tickets: make(map[string]string)}, nil
 }
 
 // Identity 实现 transport.Source。
@@ -426,6 +427,9 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		if u.CallbackQuery.Data != "" {
 			ev.Segments = []event.Segment{{Type: event.SegmentText, Text: u.CallbackQuery.Data}}
 		}
+		if u.CallbackQuery.ID != "" {
+			a.putTicket(string(d.Receipt), u.CallbackQuery.ID)
+		}
 	case u.MyChatMember != nil:
 		fillChat(&ev, u.MyChatMember.Chat)
 		if u.MyChatMember.From != nil {
@@ -631,7 +635,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	var method string
 	switch e.Action {
 	case effect.ActionSend:
-		text := textOf(e.Message.Segments)
+		text := withEmbeds(textOf(e.Message.Segments), e.Message.Embeds)
 		media, hasMedia := mediaOf(e.Message.Segments)
 		if text == "" && !hasMedia {
 			return transport.RawCommand{}, errors.New("telegram: empty message")
@@ -658,6 +662,12 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			} else {
 				params["reply_to_message_id"] = reply
 			}
+		}
+		if markup := inlineKeyboard(e.Message.Buttons); markup != nil {
+			params["reply_markup"] = markup
+		}
+		if id := a.ticket(e.ReplyTo); id != "" {
+			params["callback_query_id"] = id
 		}
 	case effect.ActionEdit:
 		if e.Message.MessageID == "" {
@@ -775,6 +785,79 @@ func replyOf(segs []event.Segment) string {
 	return ""
 }
 
+func withEmbeds(text string, embeds []effect.Embed) string {
+	if len(embeds) == 0 {
+		return text
+	}
+	parts := []string{text}
+	for _, e := range embeds {
+		if e.Title != "" {
+			parts = append(parts, "*"+e.Title+"*")
+		}
+		if e.Description != "" {
+			parts = append(parts, e.Description)
+		}
+		for _, f := range e.Fields {
+			parts = append(parts, f.Name+": "+f.Value)
+		}
+		if e.FooterText != "" {
+			parts = append(parts, e.FooterText)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+func inlineKeyboard(buttons []effect.Button) map[string]any {
+	if len(buttons) == 0 {
+		return nil
+	}
+	type row struct {
+		key  int
+		list []effect.Button
+	}
+	var rows []row
+	index := make(map[int]int)
+	auto := 0
+	for _, b := range buttons {
+		key := b.Row
+		if key == 0 {
+			auto--
+			key = auto
+		}
+		if _, ok := index[key]; !ok {
+			index[key] = len(rows)
+			rows = append(rows, row{key: key})
+		}
+		rows[index[key]].list = append(rows[index[key]].list, b)
+	}
+	keyboard := make([][]map[string]string, 0, len(rows))
+	for _, r := range rows {
+		items := make([]map[string]string, 0, len(r.list))
+		for _, b := range r.list {
+			label := b.Label
+			if label == "" {
+				label = b.ID
+			}
+			item := map[string]string{"text": label}
+			if b.URL != "" {
+				item["url"] = b.URL
+			} else {
+				item["callback_data"] = truncateBytes(b.ID, 64)
+			}
+			items = append(items, item)
+		}
+		keyboard = append(keyboard, items)
+	}
+	return map[string]any{"inline_keyboard": keyboard}
+}
+
+func truncateBytes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
+}
+
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
 	var call struct {
@@ -783,6 +866,10 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	}
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		return "", fmt.Errorf("telegram: decode command: %w", err)
+	}
+	if id, _ := call.Params["callback_query_id"].(string); id != "" {
+		delete(call.Params, "callback_query_id")
+		_ = a.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": id}, nil)
 	}
 	if strings.HasSuffix(call.Method, "File") {
 		return a.sendFile(ctx, call.Method, call.Params)
@@ -812,6 +899,18 @@ type apiResponse struct {
 	} `json:"parameters"`
 }
 
+func (a *Adapter) putTicket(key, callbackID string) {
+	a.mu.Lock()
+	a.tickets[key] = callbackID
+	a.mu.Unlock()
+}
+
+func (a *Adapter) ticket(key string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tickets[key]
+}
+
 func (a *Adapter) sendFile(ctx context.Context, method string, params map[string]any) (transport.Receipt, error) {
 	field := strings.TrimSuffix(method, "File")
 	field = strings.ToLower(strings.TrimPrefix(field, "send"))
@@ -836,6 +935,11 @@ func (a *Adapter) sendFile(ctx context.Context, method string, params map[string
 	if reply, ok := params["reply_to_message_id"]; ok {
 		if s := fmt.Sprint(reply); s != "" && s != "<nil>" {
 			_ = writer.WriteField("reply_to_message_id", s)
+		}
+	}
+	if markup, ok := params["reply_markup"]; ok {
+		if raw, err := jsonx.Marshal(markup); err == nil {
+			_ = writer.WriteField("reply_markup", string(raw))
 		}
 	}
 	part, err := writer.CreateFormFile(field, filepath.Base(path))
@@ -940,5 +1044,6 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxMediaBytes: 50 << 20,
 		MediaUpload:   true,
 		MultiMedia:    false,
+		Buttons:       true,
 	}
 }

@@ -427,3 +427,43 @@ func TestActivePush(t *testing.T) {
 		t.Fatalf("body = %+v", got)
 	}
 }
+
+func TestEncodeTemplateCard(t *testing.T) {
+	_, aesKey := testCrypt(t)
+	a := newAdapter(t, aesKey)
+	a.putTicket("r", "https://example.invalid/hook")
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{
+			Segments: []event.Segment{{Type: event.SegmentText, Text: "标题\n正文"}},
+			Buttons: []effect.Button{
+				{ID: "b1", Label: "按钮"},
+				{Label: "链接", URL: "https://example.com", Style: effect.ButtonLink},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var body struct {
+		MsgType      string `json:"msgtype"`
+		TemplateCard struct {
+			CardType  string `json:"card_type"`
+			MainTitle struct {
+				Title string `json:"title"`
+			} `json:"main_title"`
+			ButtonList []map[string]any `json:"button_list"`
+		} `json:"template_card"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.MsgType != "template_card" || body.TemplateCard.CardType != "button_interaction" || len(body.TemplateCard.ButtonList) != 2 {
+		t.Fatalf("body = %+v", body)
+	}
+	if body.TemplateCard.ButtonList[1]["type"] != float64(1) {
+		t.Fatalf("link button = %+v", body.TemplateCard.ButtonList[1])
+	}
+}

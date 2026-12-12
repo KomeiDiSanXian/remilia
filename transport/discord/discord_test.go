@@ -280,3 +280,51 @@ func TestInteractionsMode(t *testing.T) {
 		t.Fatalf("call = %+v", call)
 	}
 }
+
+func TestEncodeEmbedsButtonsAndEphemeral(t *testing.T) {
+	a := newAdapter(t)
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   event.Chat{ID: "c1", ParentID: "g1", IsGroup: true},
+		Message: effect.Message{
+			Segments:  []event.Segment{{Type: event.SegmentText, Text: "hello"}},
+			Ephemeral: true,
+			Embeds: []effect.Embed{{
+				Title: "t", Description: "d", Color: 0x5865F2,
+				Fields: []effect.EmbedField{{Name: "a", Value: "b"}},
+			}},
+			Buttons: []effect.Button{
+				{ID: "b1", Label: "one", Style: effect.ButtonPrimary},
+				{ID: "b2", Label: "two", Style: effect.ButtonDanger, Row: 1},
+				{Label: "link", URL: "https://example.com", Style: effect.ButtonLink, Row: 1},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Message effect.Message `json:"message"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !call.Message.Ephemeral || len(call.Message.Embeds) != 1 || len(call.Message.Buttons) != 3 {
+		t.Fatalf("message = %+v", call.Message)
+	}
+	embeds := discordEmbeds(call.Message.Embeds)
+	if len(embeds) != 1 || embeds[0].Title != "t" || embeds[0].Color != 0x5865F2 || len(embeds[0].Fields) != 1 {
+		t.Fatalf("embeds = %+v", embeds)
+	}
+	components := discordComponents(call.Message.Buttons)
+	if len(components) != 2 {
+		t.Fatalf("components = %+v", components)
+	}
+	row, ok := components[0].(discordgo.ActionsRow)
+	if !ok || len(row.Components) != 1 {
+		t.Fatalf("row = %+v", components[0])
+	}
+	if _, ok := components[1].(discordgo.ActionsRow); !ok {
+		t.Fatalf("second row = %+v", components[1])
+	}
+}
