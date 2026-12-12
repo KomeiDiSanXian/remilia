@@ -30,3 +30,8 @@
 - 可生产试点：OneBot/Telegram/Milky 单账号 + `ping`/`help`/`about`/权限/自定义命令/自动回复/欢迎/FSM/scheduler。
 - 不建议迁移：依赖 Discord/Satori/QQ 官方/企业微信、ACL/messagelog/AI、Dashboard 的账号。
 - 所有迁移必须遵守：同一账号不得 v1/v2 双跑；v2 数据目录与 v1 `data/` 分离。
+
+### 追加（同批）
+
+- **i18n**：`v2/i18n` bundle（目录加载、fallback、格式化）+ 用户 locale 持久化；已注入 `plugin.Context`。
+- **middleware**：`middleware.Cooldown`（按 handler + 用户冷却，state 持久化）。

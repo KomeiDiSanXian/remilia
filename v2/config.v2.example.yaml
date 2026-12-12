@@ -43,6 +43,27 @@ state:
   # dir: data/state         # file 后端默认按账号 state_dir
   # addr: 127.0.0.1:6379    # redis 后端；空值回退 spool/lease 地址
 
+dlq:
+  enabled: false            # handler 失败写入 data/.../dlq/handler.jsonl
+
+i18n:
+  fallback: zh-CN
+  # dir: ./locales         # <locale>.yaml
+
+plugins:
+  # permission:
+  #   owners: ["10000"]
+  #   admins: ["10001"]
+  # customcommands:
+  #   commands:
+  #     hello: "world"
+  # autoresponder:
+  #   rules:
+  #     ping: "pong"
+  # welcome:
+  #   message: "欢迎 {user} 加入 {chat}！"
+  #   enabled: true
+
 ha:
   mode: process             # standalone | process | node
   profile: standard         # mode: node 默认 strict

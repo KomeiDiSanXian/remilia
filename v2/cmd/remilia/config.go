@@ -23,6 +23,7 @@ type Config struct {
 	HA       HAConfig                  `yaml:"ha"`
 	State    StateConfig               `yaml:"state"`
 	DLQ      DLQConfig                 `yaml:"dlq"`
+	I18N     I18NConfig                `yaml:"i18n"`
 	Admin    AdminConfig               `yaml:"admin"`
 	Plugins  map[string]map[string]any `yaml:"plugins"`
 }
@@ -31,6 +32,12 @@ type Config struct {
 type DLQConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Dir     string `yaml:"dir"` // 每个账号一个 handler.jsonl
+}
+
+// I18NConfig 是 locale bundle 配置。
+type I18NConfig struct {
+	Dir      string `yaml:"dir"`
+	Fallback string `yaml:"fallback"`
 }
 
 // StateConfig 是通用插件/FSM 状态存储配置。
@@ -190,6 +197,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.State.Backend == "" {
 		c.State.Backend = "memory"
+	}
+	if c.I18N.Fallback == "" {
+		c.I18N.Fallback = "zh-CN"
 	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"

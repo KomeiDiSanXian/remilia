@@ -29,6 +29,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
+	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/etcdlease"
@@ -116,6 +117,12 @@ func run() error {
 		}
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	bundle := i18n.New(cfg.I18N.Fallback)
+	if cfg.I18N.Dir != "" {
+		if err := bundle.LoadDir(cfg.I18N.Dir); err != nil {
+			return err
+		}
+	}
 	clusterResolver := &plugin.DynamicResolver{}
 	nodeHost, err := plugin.NewHost(plugin.HostConfig{
 		Scope:    plugin.ScopeNode,
@@ -124,6 +131,7 @@ func run() error {
 		Config:   cfg.Plugins,
 		Disabled: cfg.disabledPlugins(),
 		Logger:   logger,
+		I18n:     bundle,
 	})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
@@ -153,6 +161,7 @@ func run() error {
 					Config:   cfg.Plugins,
 					Disabled: cfg.disabledPlugins(),
 					Logger:   logger,
+					I18n:     bundle,
 				})
 			},
 			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
@@ -182,7 +191,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle)
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
@@ -297,7 +306,7 @@ func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error,
 	}
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle) (*runtime.Runtime, error) {
 	account := ac.accountRef()
 	source, codec, sink, err := buildTransport(ac)
 	if err != nil {
@@ -346,6 +355,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		State:     st,
 		FSM:       fsmMgr,
 		Scheduler: sched,
+		I18n:      bundle,
 		Config:    cfg.Plugins,
 		Disabled:  cfg.disabledPlugins(),
 		Logger:    logger,

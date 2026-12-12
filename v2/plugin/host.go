@@ -12,6 +12,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
+	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -30,6 +31,8 @@ type Context struct {
 	FSM *fsm.Manager
 	// Scheduler 是账号级定时任务（Activate 后启动）。
 	Scheduler *scheduler.Scheduler
+	// I18n 是账号级 locale bundle（只读）。
+	I18n *i18n.Bundle
 	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
 	Config map[string]any
 	// Logger 是插件日志器；未配置时为 slog.Default()。
@@ -57,6 +60,8 @@ type HostConfig struct {
 	FSM *fsm.Manager
 	// Scheduler 是账号级定时任务（Activate 后启动）。
 	Scheduler *scheduler.Scheduler
+	// I18n 是账号级 locale bundle（只读）。
+	I18n *i18n.Bundle
 	// Config 是 per-plugin 配置（plugins.<name>）。
 	Config map[string]map[string]any
 	// Disabled 列出显式禁用的插件名。
@@ -483,6 +488,7 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		Services:    services,
 		FSM:         h.cfg.FSM,
 		Scheduler:   h.cfg.Scheduler,
+		I18n:        h.cfg.I18n,
 		Config:      h.cfg.Config[name],
 		Logger:      h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
 		Generation:  generation,
