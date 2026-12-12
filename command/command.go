@@ -32,6 +32,10 @@ type Definition struct {
 	Hidden bool `json:"hidden,omitempty"`
 	// Subcommands 是子命令说明，仅用于帮助展示与校验。
 	Subcommands []Subcommand `json:"subcommands,omitempty"`
+	// Arguments 是位置参数定义，供 Bind 做类型转换与校验，也用于帮助展示。
+	Arguments []Argument `json:"arguments,omitempty"`
+	// Examples 是使用示例，仅用于帮助展示。
+	Examples []string `json:"examples,omitempty"`
 }
 
 // Subcommand 描述一个子命令。
@@ -57,6 +61,28 @@ func (d Definition) Validate() error {
 		if strings.ContainsAny(alias, " \t\r\n") {
 			return fmt.Errorf("command %q: invalid alias %q", d.Name, alias)
 		}
+	}
+	if err := d.validateArguments(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateArguments 校验位置参数定义及其顺序。
+func (d Definition) validateArguments() error {
+	seen := make(map[string]struct{}, len(d.Arguments))
+	optionalSeen := false
+	for i, arg := range d.Arguments {
+		if err := arg.validate(d.Name, i, seen); err != nil {
+			return err
+		}
+		if arg.Required {
+			if optionalSeen {
+				return fmt.Errorf("command %q: required argument %q must precede optional arguments", d.Name, arg.Name)
+			}
+			continue
+		}
+		optionalSeen = true
 	}
 	return nil
 }
