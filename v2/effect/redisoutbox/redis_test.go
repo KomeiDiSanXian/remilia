@@ -390,3 +390,54 @@ func TestExpiredReplyDeadLettersImmediately(t *testing.T) {
 		t.Fatalf("expired replies = %d, want 1", got)
 	}
 }
+
+func TestDeadLetterRequeue(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	sent := make(chan effect.Effect, 1)
+	o, _ := testOutbox(t, Config{
+		MaxAttempts: 1,
+		Send: func(_ context.Context, e effect.Effect) error {
+			if fail.Load() {
+				return errors.New("platform down")
+			}
+			sent <- e
+			return nil
+		},
+	})
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := eff(o.cfg.Account, "c1", "rq1")
+	if err := o.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitFor(t, "dead letter", func() bool { return o.Stats().DeadLettered == 1 })
+
+	letters, err := o.DeadLetters(context.Background(), "", 10)
+	if err != nil {
+		t.Fatalf("DeadLetters: %v", err)
+	}
+	if len(letters) != 1 || letters[0].DedupKey != e.DedupKey {
+		t.Fatalf("letters = %+v", letters)
+	}
+
+	fail.Store(false)
+	if _, err := o.Requeue(context.Background(), letters[0].StreamID); err != nil {
+		t.Fatalf("Requeue: %v", err)
+	}
+	select {
+	case got := <-sent:
+		if got.DedupKey != e.DedupKey {
+			t.Fatalf("sent = %+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("requeued effect was not sent")
+	}
+	waitFor(t, "commit", func() bool { return o.Stats().Committed == 1 })
+
+	if _, err := o.Requeue(context.Background(), "0-0"); !errors.Is(err, ErrDLQNotFound) {
+		t.Fatalf("Requeue unknown = %v, want ErrDLQNotFound", err)
+	}
+}

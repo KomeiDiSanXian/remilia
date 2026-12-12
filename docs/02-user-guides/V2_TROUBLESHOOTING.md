@@ -37,6 +37,23 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    ```
    字段 `json` 是原始 `Effect`，`error` 是最后一次错误；当前没有自动 requeue
    工具，需要人工确认后重放。
+
+   人工重放（会重置 dedup marker、attempts 与 notbefore）：
+
+   ```bash
+   cd v2
+   go run ./cmd/remilia-dlq \
+     --redis=redis://127.0.0.1:6379/0 \
+     --account=default/onebot/10001 \
+     --list
+
+   go run ./cmd/remilia-dlq \
+     --redis=redis://127.0.0.1:6379/0 \
+     --account=default/onebot/10001 \
+     --requeue=<stream-id>
+   ```
+
+   重放前先确认平台/outbox 已恢复，否则会再次进入 DLQ。
 5. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
    DLQ（策略 `fail`），不会改为主动消息。
 
