@@ -1,9 +1,14 @@
 package app
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // writeConfigFile 写一份临时配置，供 LoadConfig 测试使用。
@@ -129,6 +134,76 @@ accounts:
 				t.Fatal("expected validation error")
 			}
 		})
+	}
+}
+
+func TestParseConfigPluginTrust(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "plugin.lock")
+	if err := trust.SaveLockfile(lockPath, trust.NewLockfile()); err != nil {
+		t.Fatalf("SaveLockfile: %v", err)
+	}
+	pub64 := base64.StdEncoding.EncodeToString(pub)
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+plugins:
+  ping:
+    enabled: true
+  trust:
+    keys:
+      - id: deploy-2026
+        public_key: ` + pub64 + `
+    revoked: [deploy-2025]
+    lockfile: ` + lockPath + `
+    require_signature: true
+`
+	cfg, err := ParseConfig([]byte(base))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if _, ok := cfg.Plugins["trust"]; ok {
+		t.Fatal("plugins.trust must be extracted, not treated as a plugin config")
+	}
+	if _, ok := cfg.Plugins["ping"]; !ok {
+		t.Fatal("plugins.ping should remain")
+	}
+	if len(cfg.PluginTrust.Keys) != 1 || cfg.PluginTrust.Keys[0].ID != "deploy-2026" {
+		t.Fatalf("trust keys = %+v", cfg.PluginTrust.Keys)
+	}
+	policy, err := cfg.PluginTrustPolicy()
+	if err != nil {
+		t.Fatalf("PluginTrustPolicy: %v", err)
+	}
+	if policy == nil || policy.Lockfile == nil || !policy.RequireSignature || !policy.AllowUnsignedBuiltin {
+		t.Fatalf("unexpected policy: %+v", policy)
+	}
+	if len(policy.TrustedKeys) != 1 || len(policy.RevokedKeys) != 1 {
+		t.Fatalf("unexpected policy keys: %+v", policy)
+	}
+
+	unknown := base + "    extra: true\n"
+	if _, err := ParseConfig([]byte(unknown)); err == nil {
+		t.Fatal("unknown plugins.trust field should be rejected")
+	}
+	badKey := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+plugins:
+  trust:
+    keys:
+      - id: broken
+        public_key: "AAAA"
+    lockfile: ` + lockPath + `
+`
+	if _, err := ParseConfig([]byte(badKey)); err == nil {
+		t.Fatal("short public key should be rejected")
 	}
 }
 

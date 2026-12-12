@@ -92,6 +92,15 @@ func run() error {
 	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
 		return err
 	}
+	// #239：启动（含 --check）即加载 plugins.trust 与 lockfile；lockfile
+	// 缺失或签名配置非法时快速失败，而不是等到第一次加载外部插件。
+	trustPolicy, err := cfg.PluginTrustPolicy()
+	if err != nil {
+		return err
+	}
+	if trustPolicy != nil {
+		registry.SetTrustPolicy(trustPolicy)
+	}
 	if *check {
 		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d logging=%s/%s reload=%t)",
 			*configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)

@@ -1,0 +1,155 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "name": "about",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "75708d82640f1ffbcef6b0d38bfa26ac0936393e90c65ff1f1d02433146dc42e"
+    },
+    {
+      "name": "acl",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "9a433afd4c4fc535d08192c48d00db4a2e04c525d9f5428e045552b3d1497d38"
+    },
+    {
+      "name": "admin",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "b95845a2ddf339420b4b9ffa1e3a19bc50a0234bec99f515f3e5936f618a99e8"
+    },
+    {
+      "name": "antispam",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "174dd9ae9166a46f5c08bb2d58f48da466dccb0c800489f13dc711071c0191a0"
+    },
+    {
+      "name": "auditlog",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "7dca4c4d96ebafbcc212786e721df1f1ff9a1edbc20bcc4be971582549186995"
+    },
+    {
+      "name": "autoresponder",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "5b99129e7170a9112d41cf6f19bd6cc73321f57feaafe47d3d17b6b9f45d418d"
+    },
+    {
+      "name": "broadcast",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "130367d3c9ab28773d76f1b115ac74f72517b5f87679032edfe2c173214982e0"
+    },
+    {
+      "name": "customcommands",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "9676e97dba62a59b7575bfa780fe76d5f4d46a205a73a0bf41b0768aeaadd2bd"
+    },
+    {
+      "name": "dice",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "91f5accb2499b1d2db2a62a8ef897372ff04b8c0bddf46cb4421418d0135f75e"
+    },
+    {
+      "name": "help",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "09d747476bbc58469872d450663cc6de2d3ec43d6532e9153cdfa55ca7400b5d"
+    },
+    {
+      "name": "i18n",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "d9d42979a195daa899d2420ae816ecd99e080725df4832077d4d238cc281f071"
+    },
+    {
+      "name": "jobs",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "d789540acd00c8bd1c2237bdf3a8ff8f25b123f6c37efe59d877178ddc2665ed"
+    },
+    {
+      "name": "keywordfilter",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "0d2228465670b28b604c22a4537fae84f46506eef8627128e1579c9ce4c25d38"
+    },
+    {
+      "name": "logviewer",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "36cf5f022bf588915daf642ddbfe1f381b9b3785731062543d390bf844a6dfac"
+    },
+    {
+      "name": "messagelog",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "49e850634bce5db92c3b43d9fbacb519d745a6344e4bab2176d8bad7b8771142"
+    },
+    {
+      "name": "moderation",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "1930db2d33d4943163a2a805683254b83186c6d4ad4c0f245a68b693c4ee2110"
+    },
+    {
+      "name": "permission",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "33b2af8d66f67f3fadf80eac6f4164cc451c002339b13f17da5fe140ae7427b6"
+    },
+    {
+      "name": "ping",
+      "version": "1.0.0",
+      "source": "builtin",
+      "manifest_sha256": "db257c8160df6446a196cae0bb8ff79e38e502d91a228f3a6f69d255c73e2ed7"
+    },
+    {
+      "name": "pluginctrl",
+      "version": "2.1.0",
+      "source": "builtin",
+      "manifest_sha256": "4dbb8c6079148d796df3fac217826db56858a08aade46fa861dfd29f4daad841"
+    },
+    {
+      "name": "ratelimit",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "bc128519b02276de6467e524e8b95d76ae2348c714658814e1f2045569dec914"
+    },
+    {
+      "name": "remind",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "8ab9166cbbd649ff45220d44ccf8823ba69635698564dcbd910579552bbc23b3"
+    },
+    {
+      "name": "stats",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "f8937bac3a62bc7755c01f9201f7e62e6786a848bfa76026eb3209dc52f7cdd1"
+    },
+    {
+      "name": "subscription",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "1eb0698a3ff32536277b98b27ce45cd38136f431920939bec2ef7d1d869f3a06"
+    },
+    {
+      "name": "verifycode",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "ed5a9c5f32bb90d7e50168d8da9127994176bd5baba5d5fde7772e2e1c893f24"
+    },
+    {
+      "name": "welcome",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "6bbc70206781b9d32b9bef4e3e644c279fcfc631cf9eebe8f5f8909ec8dff278"
+    }
+  ]
+}

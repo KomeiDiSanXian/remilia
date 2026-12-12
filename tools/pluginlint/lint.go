@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // Finding 是一条 lint 结果。
@@ -28,17 +30,13 @@ type Finding struct {
 
 func main() {
 	warnOnly := flag.Bool("warn", false, "report findings but exit 0")
+	lockfilePath := flag.String("lockfile", "", "plugin lockfile to check for manifest drift")
+	trustConfigPath := flag.String("trust-config", "", "config containing plugins.trust (or a standalone trust policy YAML)")
+	writeLock := flag.Bool("write-lock", false, "regenerate builtin/native lockfile entries before checking")
 	flag.Parse()
-	dirs := flag.Args()
-	if len(dirs) == 0 {
-		dirs = []string{"."}
-	}
+	dirs := normalizeDirs(flag.Args())
 	var findings []Finding
 	for _, dir := range dirs {
-		dir = strings.TrimSuffix(dir, "...")
-		if dir == "" {
-			dir = "."
-		}
 		got, err := LintDir(dir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
@@ -49,9 +47,86 @@ func main() {
 	for _, f := range findings {
 		fmt.Fprintf(os.Stderr, "%s: package-level var %s is mutable state; use a Factory/Context instead (add //pluginlint:allow to suppress)\n", f.Pos, f.Name)
 	}
-	if len(findings) > 0 && !*warnOnly {
+
+	failed := len(findings) > 0
+
+	var trustCfg *trust.Config
+	if *trustConfigPath != "" {
+		cfg, err := LoadTrustConfig(*trustConfigPath, *lockfilePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
+			os.Exit(2)
+		}
+		trustCfg = cfg
+		if *lockfilePath == "" {
+			*lockfilePath = cfg.Lockfile
+		}
+		if *lockfilePath == "" && cfg.RequireSignature {
+			fmt.Fprintln(os.Stderr, "pluginlint: -trust-config requires a lockfile (set plugins.trust.lockfile or pass -lockfile)")
+			os.Exit(2)
+		}
+	}
+	if *lockfilePath != "" {
+		manifests, err := scanManifestDirs(dirs)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
+			os.Exit(2)
+		}
+		if *writeLock {
+			if err := WriteLockfile(*lockfilePath, manifests); err != nil {
+				fmt.Fprintf(os.Stderr, "pluginlint: write lockfile: %v\n", err)
+				os.Exit(2)
+			}
+		}
+		issues, err := CheckLockfile(*lockfilePath, manifests, trustCfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
+			os.Exit(2)
+		}
+		for _, issue := range issues {
+			fmt.Fprintf(os.Stderr, "%s\n", issue)
+		}
+		if len(issues) > 0 {
+			failed = true
+		}
+	}
+	if failed && !*warnOnly {
 		os.Exit(1)
 	}
+}
+
+// normalizeDirs 展开 `path/...` 参数并去重；没有参数时检查当前目录。
+func normalizeDirs(args []string) []string {
+	if len(args) == 0 {
+		return []string{"."}
+	}
+	seen := make(map[string]struct{}, len(args))
+	out := make([]string, 0, len(args))
+	for _, dir := range args {
+		dir = strings.TrimSuffix(dir, "...")
+		dir = strings.TrimSuffix(dir, string(filepath.Separator))
+		if dir == "" {
+			dir = "."
+		}
+		if _, ok := seen[dir]; ok {
+			continue
+		}
+		seen[dir] = struct{}{}
+		out = append(out, dir)
+	}
+	return out
+}
+
+func scanManifestDirs(dirs []string) ([]ManifestInfo, error) {
+	var out []ManifestInfo
+	for _, dir := range dirs {
+		infos, err := ScanManifests(dir)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, infos...)
+	}
+	return out, nil
 }
 
 // LintDir 递归检查目录下非测试 Go 文件的包级 var。

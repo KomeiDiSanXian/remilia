@@ -129,7 +129,7 @@ jobs:
       - name: Format check
         run: test -z "$(gofmt -l .)"
       - name: Plugin lint
-        run: go run ./tools/pluginlint ./builtin/... ./plugin
+        run: go run ./tools/pluginlint -lockfile plugin.lock ./builtin/... ./plugin
       - name: Download dependencies
         run: go mod download
       - name: Run tests with race and coverage

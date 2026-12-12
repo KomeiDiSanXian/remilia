@@ -35,6 +35,14 @@ func Marshal(v any) ([]byte, error) {
 	return jsonv2.Marshal(v, options)
 }
 
+// MarshalIndent 序列化 v，输出两空格缩进的确定性 JSON。
+//
+// 用于需要人工审查的仓库文件（如 plugin.lock、密钥文件）；字段顺序与
+// Marshal 完全一致，只是增加换行和缩进。
+func MarshalIndent(v any) ([]byte, error) {
+	return jsonv2.Marshal(v, options, jsontext.WithIndent("  "))
+}
+
 // Unmarshal 反序列化并忽略未知成员，保证 schema 只增不改。
 func Unmarshal(data []byte, out any) error {
 	return jsonv2.Unmarshal(data, out, unmarshalOptions)
