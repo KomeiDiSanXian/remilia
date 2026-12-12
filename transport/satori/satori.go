@@ -582,8 +582,10 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 }
 
 var (
-	tagRe  = regexp.MustCompile(`<([a-zA-Z_]+)([^>]*?)/?>`)
-	attrRe = regexp.MustCompile(`([a-zA-Z_]+)="([^"]*)"`)
+	// #212：同时匹配开始标签（含自闭合）与结束标签；结束标签必须单独消费，
+	// 否则 </b>、</i>、</a> 等会作为普通文本泄漏到正文。
+	tagRe  = regexp.MustCompile(`<(/?)([a-zA-Z_][a-zA-Z0-9_-]*)([^>]*)>`)
+	attrRe = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"`)
 )
 
 func parseContent(content string) []event.Segment {
@@ -597,18 +599,26 @@ func parseContent(content string) []event.Segment {
 		if loc[0] > 0 {
 			out = appendText(out, content[:loc[0]])
 		}
-		tag := content[loc[2]:loc[3]]
-		attrsRaw := content[loc[4]:loc[5]]
+		whole := content[loc[0]:loc[1]]
+		closing := loc[2] != loc[3]
+		tag := strings.ToLower(content[loc[4]:loc[5]])
+		attrsRaw := content[loc[6]:loc[7]]
+		content = content[loc[1]:]
+		if closing {
+			// #212：结束标签只负责闭合，直接消费，不能留进正文。
+			continue
+		}
 		attrs := make(map[string]string)
 		for _, m := range attrRe.FindAllStringSubmatch(attrsRaw, -1) {
 			attrs[m[1]] = html.UnescapeString(m[2])
 		}
+		selfClosing := strings.HasSuffix(strings.TrimSpace(whole), "/>")
 		switch tag {
 		case "at":
 			id := attrs["id"]
 			if id == "all" || id == "here" || attrs["type"] == "all" {
 				out = append(out, event.Segment{Type: event.SegmentMentionAll})
-				break
+				continue
 			}
 			out = append(out, event.Segment{Type: event.SegmentMention, UserID: id, Name: attrs["name"]})
 		case "quote":
@@ -624,14 +634,60 @@ func parseContent(content string) []event.Segment {
 		case "emoji", "face":
 			out = append(out, event.Segment{Type: event.SegmentFace, FaceID: firstNonEmpty(attrs["id"], attrs["name"])})
 		case "link", "a":
-			label := firstNonEmpty(attrs["name"], attrs["href"])
-			out = appendText(out, label)
+			if selfClosing {
+				// 自闭合链接没有内层文本，退化为 href/name。
+				out = appendText(out, firstNonEmpty(attrs["name"], attrs["href"]))
+				continue
+			}
+			inner, rest := splitElement(content, tag)
+			innerSegments := parseContent(inner)
+			if len(innerSegments) == 0 {
+				// 空链接元素同样用 href 兜底，避免整段内容消失。
+				out = appendText(out, firstNonEmpty(attrs["name"], attrs["href"]))
+			} else {
+				out = append(out, innerSegments...)
+			}
+			content = rest
 		case "sharp":
 			out = appendText(out, "#"+attrs["name"])
+		case "br":
+			out = appendText(out, "\n")
+		default:
+			// #212：b/i/u/s/code/p 等格式标签不进入正文；开标签在此消费，
+			// 配对的结束标签由循环顶部的 closing 分支统一跳过。
 		}
-		content = content[loc[1]:]
 	}
 	return out
+}
+
+// splitElement 返回 name 元素的内层内容与闭合标签之后的内容。
+//
+// #212：<a href="...">内层文本</a> 必须按内层文本落段，不能输出 href+正文+</a>。
+func splitElement(content, name string) (inner, rest string) {
+	depth := 0
+	for pos := 0; pos < len(content); {
+		loc := tagRe.FindStringSubmatchIndex(content[pos:])
+		if loc == nil {
+			break
+		}
+		start := pos + loc[0]
+		end := pos + loc[1]
+		closing := loc[2] != loc[3]
+		tag := strings.ToLower(content[pos+loc[4] : pos+loc[5]])
+		selfClosing := strings.HasSuffix(strings.TrimSpace(content[start:end]), "/>")
+		if tag == name && !selfClosing {
+			if closing {
+				if depth == 0 {
+					return content[:start], content[end:]
+				}
+				depth--
+			} else {
+				depth++
+			}
+		}
+		pos = end
+	}
+	return content, ""
 }
 
 func appendText(out []event.Segment, text string) []event.Segment {

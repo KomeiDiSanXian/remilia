@@ -910,11 +910,46 @@ func withEmbeds(msg effect.Message) []event.Segment {
 	return segs
 }
 
+// parseSegments 解析入站消息。
+//
+// #211：OneBot v11 的 message 既可能是消息段数组，也可能是 CQ 码字符串。
+// 旧实现只尝试数组反序列化，字符串格式会静默失败，导致 @、回复和 @ 后的命令全部丢失。
+// 现在的顺序是：message 数组 → message 字符串（CQ 码）→ raw_message（CQ 码/纯文本）。
 func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]event.Segment, []event.User, bool) {
 	var segs []segment
+	arrayForm := false
 	if len(raw) > 0 {
-		_ = jsonx.Unmarshal(raw, &segs)
+		if err := jsonx.Unmarshal(raw, &segs); err == nil {
+			arrayForm = true
+		}
 	}
+	if arrayForm {
+		out, mentions, directed := convertSegments(segs, selfID)
+		if len(out) > 0 || rawMessage == "" {
+			return out, mentions, directed
+		}
+		// 数组没有可用段（空数组或未知类型）时仍回退 raw_message，但按 CQ 码解析，
+		// 避免 raw_message 中的 at/reply 再次丢失。
+		return convertSegments(parseCQCode(rawMessage), selfID)
+	}
+	text := ""
+	if len(raw) > 0 {
+		var s string
+		if err := jsonx.Unmarshal(raw, &s); err == nil {
+			text = s
+		}
+	}
+	if text == "" {
+		text = rawMessage
+	}
+	if text == "" {
+		return nil, nil, false
+	}
+	return convertSegments(parseCQCode(text), selfID)
+}
+
+// convertSegments 把 OneBot 消息段模型转换为 v2 事件段，并收集 mention/定向信息。
+func convertSegments(segs []segment, selfID int64) ([]event.Segment, []event.User, bool) {
 	var out []event.Segment
 	var mentions []event.User
 	directed := false
@@ -957,10 +992,91 @@ func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]eve
 			out = append(out, seg)
 		}
 	}
-	if len(out) == 0 && rawMessage != "" {
-		out = append(out, event.Segment{Type: event.SegmentText, Text: rawMessage})
-	}
 	return out, mentions, directed
+}
+
+// parseCQCode 把 CQ 码字符串解析成消息段模型。
+//
+// #211：字符串格式的 message/raw_message 使用 [CQ:type,key=value] 语法；
+// CQ 码的文本与属性值还会做 &#91;、&#93;、&#44;、&amp; 实体转义，需要先反转义再落段。
+func parseCQCode(text string) []segment {
+	var out []segment
+	for len(text) > 0 {
+		start := strings.Index(text, "[CQ:")
+		if start < 0 {
+			return appendCQText(out, text)
+		}
+		if start > 0 {
+			out = appendCQText(out, text[:start])
+		}
+		rest := text[start+len("[CQ:"):]
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			// 缺少右括号时按普通文本处理，避免吞掉后续内容。
+			return appendCQText(out, text[start:])
+		}
+		body := rest[:end]
+		text = rest[end+1:]
+		typ, attrs := parseCQBody(body)
+		switch strings.ToLower(typ) {
+		case "text":
+			out = appendCQText(out, attrs["text"])
+		case "at":
+			if attrs["qq"] != "" {
+				out = append(out, segment{Type: "at", Data: segmentData{QQ: attrs["qq"]}})
+			}
+		case "reply":
+			out = append(out, segment{Type: "reply", Data: segmentData{ID: attrs["id"]}})
+		case "image":
+			out = append(out, segment{Type: "image", Data: segmentData{URL: attrs["url"], File: attrs["file"]}})
+		case "face":
+			out = append(out, segment{Type: "face", Data: segmentData{ID: attrs["id"]}})
+		case "record":
+			out = append(out, segment{Type: "record", Data: segmentData{URL: attrs["url"], File: attrs["file"]}})
+		case "video":
+			out = append(out, segment{Type: "video", Data: segmentData{URL: attrs["url"], File: attrs["file"]}})
+		case "file":
+			out = append(out, segment{Type: "file", Data: segmentData{URL: attrs["url"], File: attrs["file"], Name: attrs["name"]}})
+		case "forward":
+			out = append(out, segment{Type: "forward", Data: segmentData{ID: attrs["id"], Name: attrs["name"]}})
+		}
+	}
+	return out
+}
+
+var cqEscaper = strings.NewReplacer(
+	"&amp;", "&",
+	"&#91;", "[",
+	"&#93;", "]",
+	"&#44;", ",",
+)
+
+func cqUnescape(s string) string { return cqEscaper.Replace(s) }
+
+func appendCQText(out []segment, text string) []segment {
+	text = cqUnescape(text)
+	if text == "" {
+		return out
+	}
+	return append(out, segment{Type: "text", Data: segmentData{Text: text}})
+}
+
+func parseCQBody(body string) (string, map[string]string) {
+	typ, params, _ := strings.Cut(body, ",")
+	attrs := make(map[string]string)
+	for params != "" {
+		var pair string
+		pair, params, _ = strings.Cut(params, ",")
+		if pair == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		attrs[strings.ToLower(key)] = cqUnescape(value)
+	}
+	return typ, attrs
 }
 
 func encodeSegments(segs []event.Segment) ([]map[string]any, error) {

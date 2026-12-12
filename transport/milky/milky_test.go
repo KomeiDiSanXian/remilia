@@ -131,6 +131,44 @@ func TestMilkyURLDerivation(t *testing.T) {
 	}
 }
 
+// TestMilkyMessageIDsUniqueWithinSameSecond 回归 #201：同一秒内不同 message_seq 的
+// message_receive 必须得到不同的事件 ID，旧实现仅用 event_type+time 会碰撞。
+func TestMilkyMessageIDsUniqueWithinSameSecond(t *testing.T) {
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "milky", Account: "1"},
+		BaseURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	payloads := []string{
+		`{"event_type":"message_receive","time":1700000000,"data":{"message_scene":"group","peer_id":20002,"message_seq":42,"sender_id":30003,"segments":[{"type":"text","data":{"text":"first"}}]}}`,
+		`{"event_type":"message_receive","time":1700000000,"data":{"message_scene":"group","peer_id":20002,"message_seq":43,"sender_id":30003,"segments":[{"type":"text","data":{"text":"second"}}]}}`,
+	}
+	wantSeq := []string{"42", "43"}
+	seen := make(map[string]string, len(payloads))
+	for i, payload := range payloads {
+		d, err := a.parseDelivery([]byte(payload))
+		if err != nil {
+			t.Fatalf("parseDelivery[%d]: %v", i, err)
+		}
+		ev, err := a.Decode(d)
+		if err != nil {
+			t.Fatalf("Decode[%d]: %v", i, err)
+		}
+		if ev.NativeID != wantSeq[i] {
+			t.Fatalf("NativeID[%d] = %q, want %q", i, ev.NativeID, wantSeq[i])
+		}
+		if prev, ok := seen[ev.ID]; ok {
+			t.Fatalf("event IDs collide for different message_seq: %q (seq %s and %s)", ev.ID, prev, ev.NativeID)
+		}
+		seen[ev.ID] = ev.NativeID
+	}
+	if len(seen) != len(payloads) {
+		t.Fatalf("distinct event IDs = %d, want %d", len(seen), len(payloads))
+	}
+}
+
 func TestMilkyMentionAllFaceAndMedia(t *testing.T) {
 	a, err := New(Config{
 		Account: identity.AccountRef{Tenant: "t", Platform: "milky", Account: "1"},
