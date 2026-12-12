@@ -156,8 +156,8 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
 
 ## 已知限制
 
-- v2 没有独立的 `logs/`、插件数据目录：日志写 stderr，插件状态走 state 后端。doctor 只检查实际
-  存在的 state/spool/outbox/dlq/lease 目录。
+- v2 没有独立的插件数据目录：日志默认写 stderr，配置 `logging.file` 时同时写文件；
+  插件状态走 state 后端。doctor 只检查实际存在的 state/spool/outbox/dlq/lease 目录。
 - 插件配置没有声明式 schema：doctor 能发现未知插件名、禁用依赖、`enabled` 类型错误，但拼错的
   配置键仍要看启动日志或插件文档。
 - v2 尚未提供 `observability.pprof` 配置，`admin` 检查只覆盖 `admin.listen`/`admin.token`。

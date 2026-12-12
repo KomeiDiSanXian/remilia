@@ -13,6 +13,7 @@
 - [v2 启动前自检（doctor）](DOCTOR.md) — 配置/目录/后端/凭据/插件/时钟偏差
 - [v2 运维与故障排查](V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
 - [v2 管理 API（只读）](API_SERVER.md) — admin/metrics 端点与鉴权
+- [v2 配置热加载与日志配置](CONFIG_RELOAD.md) — 热加载子集、`logging.*`、`/healthz` 状态
 - [v2 平台能力](PLATFORM_CAPABILITIES.md) — `transport.Capabilities` 与可选管理接口
 - [v2 配置快速参考](CONFIGURATION_QUICKREF.md) — `config.example.yaml` 的 v2 字段
 
@@ -32,7 +33,7 @@
 - [v1 错误处理](ERROR_HANDLING.md)
 - [v1 ACL](access-control-list.md)
 - [v1 验证码](verification-code-system.md)
-- [v1 配置热更新](CONFIG_HOTRELOAD_QUICKREF.md)（v2 计划中，#179）
+- [v1 配置热更新](CONFIG_HOTRELOAD_QUICKREF.md)（v2 已由 [配置热加载](CONFIG_RELOAD.md) 取代）
 - [v1 链路追踪](tracing.md)（v2 计划中，#233）
 
 ## 相关

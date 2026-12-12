@@ -114,14 +114,18 @@ go tool pprof -http=:8081 http://127.0.0.1:8090/debug/pprof/heap
 ## 5. 与 Prometheus、日志的关系
 
 - Prometheus 仍由 `control` 独立 registry 暴露，不依赖 tracing 是否启用；
-- tracing 不替代日志。日志级别/输出等配置由 #179（logging config）统一处理；
+- tracing 不替代日志。日志级别/格式/文件由 `logging.*` 配置，详见
+  [配置热加载与日志配置](CONFIG_RELOAD.md)；
 - tracing 与日志配置没有隐式联动：开启 tracing 不会改变 `slog` 输出。
 
 ## 6. 热加载状态
 
-**当前仅支持重启生效。** tracing provider、pprof listener 和 coredump 信号 hook 都在
-`cmd/remilia` 启动阶段初始化，运行期不会重新读取配置。#179 落地后，才可能在不重启的情况下
-调整 tracing 采样/日志等配置；在此之前请通过滚动重启应用变更。
+**tracing/pprof/coredump 仅支持重启生效。** tracing provider、pprof listener 和
+coredump 信号 hook 都在 `cmd/remilia` 启动阶段初始化，运行期不会重新读取配置。
+
+只有 `logging.*` 属于可热加载子集（#179）：修改日志级别/格式/文件不需要重启，
+`/healthz` 的 `config_reload` 字段会显示最近一次重载状态。其余 `observability.*`
+变更请通过滚动重启应用。
 
 ## 7. 验收与排障
 
