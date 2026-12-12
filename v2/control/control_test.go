@@ -26,6 +26,7 @@ func testStatus(pending uint64) []runtime.AccountStatus {
 		Spool:          spool.Stats{Pending: pending},
 		Events:         runtime.Stats{Ingested: 10, Dispatched: 9, Handled: 8, HandlerErrors: 1, Effects: 7},
 		ExpiredReplies: 2,
+		Shard:          runtime.ShardStatus{ID: 1, Total: 2, Supported: true},
 	}}
 }
 
@@ -105,6 +106,18 @@ func TestEndpoints(t *testing.T) {
 	}
 	if len(leases.Leases) != 1 || leases.Leases[0].Key != "account/t/p/a" || leases.Leases[0].Owner != "node-a" {
 		t.Fatalf("unexpected leases: %+v", leases.Leases)
+	}
+
+	status, body = get(t, base+"/api/v1/shards", "")
+	if status != http.StatusOK {
+		t.Fatalf("shards = %d %s", status, body)
+	}
+	var shards shardsResponse
+	if err := jsonx.Unmarshal([]byte(body), &shards); err != nil {
+		t.Fatalf("decode shards: %v", err)
+	}
+	if len(shards.Shards) != 1 || shards.Shards[0].ShardID != 1 || !shards.Shards[0].Supported {
+		t.Fatalf("unexpected shards: %+v", shards.Shards)
 	}
 
 	status, body = get(t, base+"/metrics", "")

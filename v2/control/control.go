@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
@@ -80,6 +81,7 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
+	mux.HandleFunc("GET /api/v1/shards", s.handleShards)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{
 		ErrorHandling: promhttp.ContinueOnError,
 	}))
@@ -207,6 +209,27 @@ func (s *Server) handleLeases(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
+	accounts := append([]runtime.AccountStatus(nil), s.cfg.Accounts()...)
+	sort.Slice(accounts, func(i, j int) bool {
+		return accounts[i].Account.Key() < accounts[j].Account.Key()
+	})
+	shards := make([]shardEntry, 0, len(accounts))
+	for _, st := range accounts {
+		shards = append(shards, shardEntry{
+			Account:   st.Account,
+			ShardID:   st.Shard.ID,
+			Total:     st.Shard.Total,
+			Supported: st.Shard.Supported,
+		})
+	}
+	writeJSON(w, http.StatusOK, shardsResponse{
+		Node:        s.cfg.Node,
+		GeneratedAt: time.Now().UTC(),
+		Shards:      shards,
+	})
+}
+
 type healthResponse struct {
 	Status        string  `json:"status"`
 	Node          string  `json:"node"`
@@ -233,6 +256,22 @@ type leasesResponse struct {
 	Node        string        `json:"node"`
 	GeneratedAt time.Time     `json:"generated_at"`
 	Leases      []LeaseStatus `json:"leases"`
+}
+
+// ShardEntry 是一个账号的 source 分片视图。
+type ShardEntry struct {
+	Account   identity.AccountRef `json:"account"`
+	ShardID   int                 `json:"shard_id"`
+	Total     int                 `json:"shard_total"`
+	Supported bool                `json:"supported"`
+}
+
+type shardEntry = ShardEntry
+
+type shardsResponse struct {
+	Node        string       `json:"node"`
+	GeneratedAt time.Time    `json:"generated_at"`
+	Shards      []ShardEntry `json:"shards"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
