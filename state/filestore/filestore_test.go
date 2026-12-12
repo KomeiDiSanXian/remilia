@@ -84,13 +84,13 @@ func TestStoreTTL(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	ctx := context.Background()
-	if err := s.Put(ctx, "ns", "k", []byte("v"), state.WithTTL(20*time.Millisecond)); err != nil {
+	if err := s.Put(ctx, "ns", "k", []byte("v"), state.WithTTL(100*time.Millisecond)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if _, err := s.Get(ctx, "ns", "k"); err != nil {
 		t.Fatalf("Get before expiry: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(350 * time.Millisecond)
 	if _, err := s.Get(ctx, "ns", "k"); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("Get after expiry = %v", err)
 	}
