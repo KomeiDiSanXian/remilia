@@ -248,13 +248,18 @@ func (m *Matcher) hasName(name string) bool {
 	return false
 }
 
-func (m *Matcher) ensureID(index int) {
+// ensureID 为未显式设置 ID 的 matcher 生成引擎生命周期内唯一的标识。
+//
+// 修复 #282：旧实现用当前 matcher 数量作为序号，RemoveGroup 缩短切片后重新
+// 注册同名命令会复用存活 matcher 的 ID（effect.ID/DedupKey 冲突）。这里改用
+// Engine 的单调计数器，序号在引擎整个生命周期内只增不减。
+func (m *Matcher) ensureID(seq uint64) {
 	if m.id == "" {
 		name := m.command
 		if m.def != nil {
 			name = m.def.Name
 		}
-		m.id = string(m.kind) + "/" + name + "/" + strconv.Itoa(index)
+		m.id = string(m.kind) + "/" + name + "/" + strconv.FormatUint(seq, 10)
 	}
 }
 

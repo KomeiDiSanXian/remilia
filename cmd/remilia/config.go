@@ -45,6 +45,10 @@ type StateConfig struct {
 	Backend string `yaml:"backend"` // memory | file | sqlite | redis
 	Dir     string `yaml:"dir"`     // file/sqlite 后端默认目录（按账号覆盖时用 account.state_dir）
 	Addr    string `yaml:"addr"`    // redis 后端；空值回退 spool/lease 地址
+	// MaxEntries 仅对 file 后端生效：单个 namespace 的条目上限，0 表示不限制。
+	// filestore 每次写入都重写整个 namespace 文件，超过上限后 Put 返回错误，
+	// 用于在误用 file 存大状态时快速失败（修复 #181）。
+	MaxEntries int `yaml:"max_entries"`
 }
 
 // AdminConfig 是 admin API/metrics 配置。
@@ -555,6 +559,9 @@ func (c *Config) validate() error {
 	case "memory", "file", "sqlite", "redis":
 	default:
 		return fmt.Errorf("config: unsupported state backend %q", c.State.Backend)
+	}
+	if c.State.MaxEntries < 0 {
+		return errors.New("config: state.max_entries must be >= 0")
 	}
 	if c.HA.Mode == "node" && c.State.Backend != "redis" {
 		return errors.New("config: ha.mode node requires state.backend redis")

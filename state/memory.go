@@ -46,7 +46,7 @@ func (m *Memory) Get(ctx context.Context, namespace, key string) ([]byte, error)
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return append([]byte(nil), e.value...), nil
+	return CloneValue(e.value), nil
 }
 
 // Put 写入 key，支持 TTL。
@@ -65,7 +65,7 @@ func (m *Memory) Put(ctx context.Context, namespace, key string, value []byte, o
 	if m.data[namespace] == nil {
 		m.data[namespace] = make(map[string]memoryEntry)
 	}
-	e := memoryEntry{value: append([]byte(nil), value...)}
+	e := memoryEntry{value: CloneValue(value)}
 	if o.ttl > 0 {
 		e.expires = m.now().Add(o.ttl)
 	}
@@ -78,6 +78,16 @@ func (m *Memory) Put(ctx context.Context, namespace, key string, value []byte, o
 // 期望值不匹配是正常结果，返回 (false, nil)；只有上下文/存储错误才返回 error。
 // 修复 #230：与 filestore/sqlitestore/redisstore 统一 CAS 失败语义。
 func (m *Memory) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
+	return m.cas(ctx, namespace, key, old, new, 0, false)
+}
+
+// CASWithTTL 实现 state.TTLCAS：CAS 成功时用 ttl 刷新过期时间（修复 #279）。
+// ttl <= 0 时保留当前 TTL，与 CAS 行为一致。
+func (m *Memory) CASWithTTL(ctx context.Context, namespace, key string, old, new []byte, ttl time.Duration) (bool, error) {
+	return m.cas(ctx, namespace, key, old, new, ttl, ttl > 0)
+}
+
+func (m *Memory) cas(ctx context.Context, namespace, key string, old, new []byte, ttl time.Duration, refresh bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -91,13 +101,20 @@ func (m *Memory) CAS(ctx context.Context, namespace, key string, old, new []byte
 		if m.data[namespace] == nil {
 			m.data[namespace] = make(map[string]memoryEntry)
 		}
-		m.data[namespace][key] = memoryEntry{value: append([]byte(nil), new...)}
+		e := memoryEntry{value: CloneValue(new)}
+		if refresh && ttl > 0 {
+			e.expires = m.now().Add(ttl)
+		}
+		m.data[namespace][key] = e
 		return true, nil
 	}
 	if old == nil || !bytes.Equal(current.value, old) {
 		return false, nil
 	}
-	current.value = append([]byte(nil), new...)
+	current.value = CloneValue(new)
+	if refresh && ttl > 0 {
+		current.expires = m.now().Add(ttl)
+	}
 	m.data[namespace][key] = current
 	return true, nil
 }
@@ -111,6 +128,21 @@ func (m *Memory) Delete(ctx context.Context, namespace, key string) error {
 	defer m.mu.Unlock()
 	delete(m.data[namespace], key)
 	return nil
+}
+
+// DeleteIf 实现 state.CondDelete：仅当当前值等于 old 时删除（修复 #279）。
+func (m *Memory) DeleteIf(ctx context.Context, namespace, key string, old []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, ok := m.getLocked(namespace, key)
+	if !ok || !bytes.Equal(current.value, old) {
+		return false, nil
+	}
+	delete(m.data[namespace], key)
+	return true, nil
 }
 
 // List 返回前缀匹配的 key，按字典序排序。
@@ -154,7 +186,7 @@ func (m *Memory) List(ctx context.Context, namespace, prefix string, limit int) 
 	}
 	out := make([]KV, 0, len(keys))
 	for _, key := range keys {
-		out = append(out, KV{Key: key, Value: append([]byte(nil), m.data[namespace][key].value...)})
+		out = append(out, KV{Key: key, Value: CloneValue(m.data[namespace][key].value)})
 	}
 	return out, nil
 }

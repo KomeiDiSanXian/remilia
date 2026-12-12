@@ -111,10 +111,7 @@ func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) 
 		return nil, state.ErrNotFound
 	}
 	// value 列是 BLOB NOT NULL；空 blob 统一读成非 nil 空切片，Put(nil) 与 Put([]byte{}) 结果一致。
-	if value == nil {
-		value = []byte{}
-	}
-	return value, nil
+	return state.CloneValue(value), nil
 }
 
 // Put 实现 state.Store。
@@ -131,9 +128,7 @@ func (s *Store) Put(ctx context.Context, namespace, key string, value []byte, op
 	}
 	// 修复 #197：value 列是 BLOB NOT NULL，nil 必须归一化为空 blob，
 	// 否则 SQLite 报 NOT NULL constraint failed，与 memory/file/redis 后端不一致。
-	if value == nil {
-		value = []byte{}
-	}
+	value = state.CloneValue(value)
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO state(namespace, key, value, expires_at) VALUES(?, ?, ?, ?)
 ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
@@ -143,13 +138,21 @@ ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, expires_at = e
 
 // CAS 实现 state.Store；old 为 nil 表示仅当 key 不存在时创建。
 func (s *Store) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
+	return s.cas(ctx, namespace, key, old, new, 0)
+}
+
+// CASWithTTL 实现 state.TTLCAS：CAS 成功时用 ttl 刷新过期时间（修复 #279）。
+// ttl <= 0 时保留当前 TTL，与 CAS 行为一致。
+func (s *Store) CASWithTTL(ctx context.Context, namespace, key string, old, new []byte, ttl time.Duration) (bool, error) {
+	return s.cas(ctx, namespace, key, old, new, ttl)
+}
+
+func (s *Store) cas(ctx context.Context, namespace, key string, old, new []byte, ttl time.Duration) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	// 新值同样归一化为空 blob，保持与 Put 一致（修复 #197）。
-	if new == nil {
-		new = []byte{}
-	}
+	new = state.CloneValue(new)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -181,14 +184,19 @@ func (s *Store) CAS(ctx context.Context, namespace, key string, old, new []byte)
 	} else if !ok || !bytes.Equal(value, old) {
 		return false, nil
 	}
+	if ttl > 0 {
+		// 修复 #279：Save 的 CAS 必须同时刷新 TTL，否则活跃会话会在 Begin 后
+		// 固定 TTL 到期，行为与旧 Put(WithTTL) 不一致。
+		expiresAt = time.Now().Add(ttl).UnixNano()
+	}
 	if ok {
 		_, err = tx.ExecContext(ctx,
 			"UPDATE state SET value = ?, expires_at = ? WHERE namespace = ? AND key = ?",
 			new, expiresAt, namespace, key)
 	} else {
 		_, err = tx.ExecContext(ctx,
-			"INSERT INTO state(namespace, key, value, expires_at) VALUES(?, ?, ?, 0)",
-			namespace, key, new)
+			"INSERT INTO state(namespace, key, value, expires_at) VALUES(?, ?, ?, ?)",
+			namespace, key, new, expiresAt)
 	}
 	if err != nil {
 		return false, err
@@ -197,6 +205,25 @@ func (s *Store) CAS(ctx context.Context, namespace, key string, old, new []byte)
 		return false, err
 	}
 	return true, nil
+}
+
+// DeleteIf 实现 state.CondDelete：仅当当前值等于 old 时才删除（修复 #279）。
+func (s *Store) DeleteIf(ctx context.Context, namespace, key string, old []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM state
+WHERE namespace = ? AND key = ? AND value = ? AND (expires_at = 0 OR expires_at > ?)`,
+		namespace, key, state.CloneValue(old), time.Now().UnixNano())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // Delete 实现 state.Store。
@@ -250,10 +277,7 @@ ORDER BY key LIMIT ?`,
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
 		}
-		if value == nil {
-			value = []byte{}
-		}
-		out = append(out, state.KV{Key: key, Value: value})
+		out = append(out, state.KV{Key: key, Value: state.CloneValue(value)})
 	}
 	return out, rows.Err()
 }

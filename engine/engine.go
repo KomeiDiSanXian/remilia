@@ -173,6 +173,8 @@ type Engine struct {
 	write     sync.Mutex
 	group     string // 当前插件注册分组（Host 在 Setup 期间设置）
 	nextOrder int
+	// nextAutoID 是自动 matcher ID 的单调计数器，RemoveGroup 后也不回退（修复 #282）。
+	nextAutoID uint64
 }
 
 // New 创建引擎。
@@ -293,7 +295,9 @@ func (e *Engine) register(m *Matcher) {
 	}
 	// 注册阶段保持追加写：排序与索引在首次路由时由 ensureIndex 一次性完成。
 	// 旧 state 的切片长度更小，追加只会写到旧 len 之后，不会修改旧元素。
-	m.ensureID(len(cur.matchers))
+	// 自动 ID 使用单调计数器，避免 RemoveGroup 后复用存活 matcher 的 ID（修复 #282）。
+	e.nextAutoID++
+	m.ensureID(e.nextAutoID)
 	m.indexed = (m.def != nil && m.prefix == "/") || (m.def == nil && m.command != "")
 	m.order = e.nextOrder
 	e.nextOrder++

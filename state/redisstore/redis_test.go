@@ -12,7 +12,24 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/statetest"
 )
+
+// 修复 #276：Redis 与其它后端共享同一套一致性用例；未设置 REDIS_URL 时跳过。
+func redisStore(t *testing.T) state.Store {
+	t.Helper()
+	s, _ := testStore(t)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestStateNilValueParity(t *testing.T) { statetest.NilValueParity(t, redisStore) }
+
+func TestStateListOrderParity(t *testing.T) { statetest.ListOrderParity(t, redisStore) }
+
+func TestStateContextCancellation(t *testing.T) { statetest.ContextCancellation(t, redisStore) }
+
+func TestStateConformance(t *testing.T) { statetest.Run(t, redisStore) }
 
 func testStore(t *testing.T) (*Store, *redis.Client) {
 	t.Helper()

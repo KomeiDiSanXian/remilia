@@ -111,6 +111,34 @@ func (s *fakeStore) CAS(_ context.Context, namespace, key string, old, new []byt
 	return true, nil
 }
 
+// CASWithTTL 实现 state.TTLCAS，供 fsm 的代数 CAS + TTL 刷新使用（修复 #279）。
+func (s *fakeStore) CASWithTTL(_ context.Context, namespace, key string, old, new []byte, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.entry(namespace, key)
+	if old == nil {
+		if ok {
+			return false, nil
+		}
+	} else if !ok || string(cur.value) != string(old) {
+		return false, nil
+	}
+	s.putLocked(namespace, key, new, ttl)
+	return true, nil
+}
+
+// DeleteIf 实现 state.CondDelete（修复 #279）。
+func (s *fakeStore) DeleteIf(_ context.Context, namespace, key string, old []byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.entry(namespace, key)
+	if !ok || string(cur.value) != string(old) {
+		return false, nil
+	}
+	delete(s.data[namespace], key)
+	return true, nil
+}
+
 func (s *fakeStore) Delete(_ context.Context, namespace, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

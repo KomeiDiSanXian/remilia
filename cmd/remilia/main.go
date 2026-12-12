@@ -111,6 +111,11 @@ func run() error {
 	if cfg.HA.Lease.Backend == "redis" {
 		log.Printf("[warn] redis lease cannot guarantee fencing across failover; only use with ha.profile=standard + allow_unsafe_redis")
 	}
+	// 修复 #181：filestore 每次写入都重写整个 namespace，key 越多写放大越明显。
+	// 启动时显式警告，并可用 state.max_entries 让误用快速失败。
+	if cfg.State.Backend == "file" {
+		log.Printf("[warn] state.backend=file rewrites the entire namespace file on every write; use state.backend=sqlite or redis for large state (state.max_entries can cap a namespace)")
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -548,7 +553,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 func buildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
 	switch cfg.State.Backend {
 	case "file":
-		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir})
+		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir, MaxEntries: cfg.State.MaxEntries})
 		if err != nil {
 			return nil, nil, err
 		}

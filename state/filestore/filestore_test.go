@@ -9,7 +9,27 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/statetest"
 )
+
+// 修复 #276：filestore 与其它后端共享同一套一致性用例。
+func filestoreStore(t *testing.T) state.Store {
+	t.Helper()
+	s, err := Open(Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return s
+}
+
+func TestStateNilValueParity(t *testing.T) { statetest.NilValueParity(t, filestoreStore) }
+
+func TestStateListOrderParity(t *testing.T) { statetest.ListOrderParity(t, filestoreStore) }
+
+func TestStateConformance(t *testing.T) { statetest.Run(t, filestoreStore) }
+
+// 修复 #276：filestore 必须和其它后端一样响应 ctx 取消。
+func TestFilestoreHonorsContext(t *testing.T) { statetest.ContextCancellation(t, filestoreStore) }
 
 func TestStoreRoundTripAndPersistence(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
@@ -104,5 +124,36 @@ func TestStoreTTL(t *testing.T) {
 func TestOpenRequiresDir(t *testing.T) {
 	if _, err := Open(Config{}); err == nil {
 		t.Fatal("missing dir should fail")
+	}
+}
+
+// 修复 #181：大 namespace 的写放大应可配置为硬上限；达到上限后拒绝新增 key，
+// 但已有 key 的更新仍然允许，避免 ACL 等覆盖写被容量限制误伤。
+func TestMaxEntriesBlocksLargeNamespace(t *testing.T) {
+	s, err := Open(Config{Dir: t.TempDir(), MaxEntries: 2})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx := context.Background()
+	for _, key := range []string{"a", "b"} {
+		if err := s.Put(ctx, "ns", key, []byte("v")); err != nil {
+			t.Fatalf("Put(%s): %v", key, err)
+		}
+	}
+	if err := s.Put(ctx, "ns", "c", []byte("v")); !errors.Is(err, ErrNamespaceFull) {
+		t.Fatalf("Put over limit = %v, want ErrNamespaceFull", err)
+	}
+	if err := s.Put(ctx, "ns", "a", []byte("v2")); err != nil {
+		t.Fatalf("update existing key: %v", err)
+	}
+	if ok, err := s.CAS(ctx, "ns", "c", nil, []byte("v")); ok || !errors.Is(err, ErrNamespaceFull) {
+		t.Fatalf("CAS create over limit = %v, %v; want false, ErrNamespaceFull", ok, err)
+	}
+	// 其它 namespace 有独立上限。
+	if err := s.Put(ctx, "other", "a", []byte("v")); err != nil {
+		t.Fatalf("Put other namespace: %v", err)
+	}
+	if _, err := Open(Config{Dir: t.TempDir(), MaxEntries: -1}); err == nil {
+		t.Fatal("negative MaxEntries should fail")
 	}
 }
