@@ -8,7 +8,7 @@ go 1.27
 // 需要单独构建时进入该目录并指定 wasm 目标（或使用 build.ps1）。
 use (
 	.
-	v2
 	cmd/bot
 	examples/httpclient-demo
+	v2
 )
