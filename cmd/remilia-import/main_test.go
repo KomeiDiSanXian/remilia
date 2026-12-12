@@ -1,20 +1,29 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 )
 
 func testDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "bot.db"))
+	return testDBAt(t, filepath.Join(t.TempDir(), "bot.db"))
+}
+
+// testDBAt 在指定路径创建 v1 测试库，便于需要重复打开同一数据库的端到端测试。
+func testDBAt(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -37,6 +46,14 @@ func testDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// setACLMode 修改测试库的 v1 ACL 模式。
+func setACLMode(t *testing.T, db *sql.DB, mode int) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE acl_config_models SET mode = ?`, mode); err != nil {
+		t.Fatalf("update mode: %v", err)
+	}
+}
+
 func TestLoadAndWrite(t *testing.T) {
 	db := testDB(t)
 	perms, err := loadPermissions(db)
@@ -46,12 +63,12 @@ func TestLoadAndWrite(t *testing.T) {
 	if !perms["u1"]["admin"] || !perms["u1"]["command:weather:run"] || !perms["u1"]["command:weather:*"] {
 		t.Fatalf("perms = %+v", perms)
 	}
-	users, mode, err := loadACL(db)
+	acl, err := loadACL(db)
 	if err != nil {
 		t.Fatalf("loadACL: %v", err)
 	}
-	if mode != 1 || !users["u2"] {
-		t.Fatalf("acl = %+v mode=%d", users, mode)
+	if acl.RawMode != 1 || acl.Mode != "blacklist" || acl.Entries["u2"] != "spam" {
+		t.Fatalf("acl = %+v", acl)
 	}
 
 	dir := filepath.Join(t.TempDir(), "state")
@@ -61,16 +78,24 @@ func TestLoadAndWrite(t *testing.T) {
 	}
 	ref := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	scoped := state.Scoped(store, ref.Key())
-	if _, _, err := writeState(context.Background(), scoped, perms, users); err != nil {
+	if _, _, err := writeState(context.Background(), scoped, perms, acl); err != nil {
 		t.Fatalf("writeState: %v", err)
 	}
 	raw, err := scoped.Get(context.Background(), "permission", "user:u1")
 	if err != nil || !strings.Contains(string(raw), `"admin"`) {
 		t.Fatalf("permission state = %s %v", raw, err)
 	}
+	raw, err = scoped.Get(context.Background(), "acl", "mode")
+	if err != nil || string(raw) != "blacklist" {
+		t.Fatalf("acl mode state = %s %v", raw, err)
+	}
 	raw, err = scoped.Get(context.Background(), "acl", "user:u2")
-	if err != nil || string(raw) != "1" {
-		t.Fatalf("acl state = %s %v", raw, err)
+	if err != nil {
+		t.Fatalf("acl user state: %v", err)
+	}
+	var entry aclStateEntry
+	if err := jsonx.Unmarshal(raw, &entry); err != nil || entry.Remark != "spam" {
+		t.Fatalf("acl user entry = %s %v", raw, err)
 	}
 }
 
@@ -114,17 +139,219 @@ func TestModeratorExpandsToChatAdmin(t *testing.T) {
 	}
 }
 
-func TestLoadACLDisabledModeSkipsEntries(t *testing.T) {
+// TestLoadACLDisabledModeKeepsEntriesInactive 覆盖 #165：v1 关闭模式下仍然
+// 导入名单与 mode=disabled，名单保留但不参与拦截（可用于日后恢复模式）。
+func TestLoadACLDisabledModeKeepsEntriesInactive(t *testing.T) {
 	db := testDB(t)
-	if _, err := db.Exec(`UPDATE acl_config_models SET mode = 0`); err != nil {
-		t.Fatalf("update mode: %v", err)
-	}
-	users, mode, err := loadACL(db)
+	setACLMode(t, db, 0)
+	acl, err := loadACL(db)
 	if err != nil {
 		t.Fatalf("loadACL: %v", err)
 	}
-	if mode != 0 || len(users) != 0 {
-		t.Fatalf("disabled ACL imported users=%v mode=%d", users, mode)
+	if acl.RawMode != 0 || acl.Mode != "disabled" {
+		t.Fatalf("disabled ACL mode=%q raw=%d", acl.Mode, acl.RawMode)
+	}
+	if len(acl.Entries) != 1 || acl.Entries["u2"] != "spam" || acl.Unmapped != 0 {
+		t.Fatalf("disabled ACL entries = %+v unmapped=%d", acl.Entries, acl.Unmapped)
+	}
+}
+
+// TestLoadACLWhitelistMapped 覆盖 #165：v1 白名单模式必须映射为
+// mode=whitelist 并保留条目，不能跳过（否则会默认放开访问）。
+func TestLoadACLWhitelistMapped(t *testing.T) {
+	db := testDB(t)
+	setACLMode(t, db, 2)
+	acl, err := loadACL(db)
+	if err != nil {
+		t.Fatalf("loadACL: %v", err)
+	}
+	if acl.RawMode != 2 || acl.Mode != "whitelist" {
+		t.Fatalf("whitelist ACL mode=%q raw=%d", acl.Mode, acl.RawMode)
+	}
+	if len(acl.Entries) != 1 || acl.Entries["u2"] != "spam" {
+		t.Fatalf("whitelist ACL entries = %+v", acl.Entries)
+	}
+}
+
+// TestLoadACLRejectsUnknownMode 覆盖 #165：未知模式必须显式报错，而不是
+// 静默导入成默认开放。
+func TestLoadACLRejectsUnknownMode(t *testing.T) {
+	db := testDB(t)
+	setACLMode(t, db, 3)
+	if _, err := loadACL(db); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("unknown mode error = %v", err)
+	}
+}
+
+// TestLoadACLWithoutNoteColumn 验证旧库缺少 note 字段时仍可导入用户。
+func TestLoadACLWithoutNoteColumn(t *testing.T) {
+	db := testDB(t)
+	for _, stmt := range []string{
+		`DROP TABLE acl_entry_models`,
+		`CREATE TABLE acl_entry_models (id INTEGER PRIMARY KEY, user_id TEXT)`,
+		`INSERT INTO acl_entry_models (user_id) VALUES ('u9')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	acl, err := loadACL(db)
+	if err != nil {
+		t.Fatalf("loadACL: %v", err)
+	}
+	if len(acl.Entries) != 1 {
+		t.Fatalf("entries = %+v", acl.Entries)
+	}
+	if _, ok := acl.Entries["u9"]; !ok {
+		t.Fatalf("u9 missing from entries: %+v", acl.Entries)
+	}
+}
+
+// readACLState 返回 acl 命名空间下 key -> 原始值。
+func readACLState(t *testing.T, store state.Store, ref identity.AccountRef) map[string]string {
+	t.Helper()
+	items, err := state.Scoped(store, ref.Key()).List(context.Background(), "acl", "", 0)
+	if err != nil {
+		t.Fatalf("list acl state: %v", err)
+	}
+	out := make(map[string]string, len(items))
+	for _, item := range items {
+		out[item.Key] = string(item.Value)
+	}
+	return out
+}
+
+// TestRunImportsWhitelistIdempotently 覆盖 #165 的端到端导入：白名单模式
+// 写入 mode=whitelist，条目与备注写入 state，重复执行不改变结果。
+func TestRunImportsWhitelistIdempotently(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "bot.db")
+	db := testDBAt(t, dbPath)
+	setACLMode(t, db, 2)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close v1 db: %v", err)
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	ref := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	args := []string{"-db", dbPath, "-account", ref.Key(), "-state-dir", stateDir}
+
+	var first map[string]string
+	for i := 0; i < 2; i++ {
+		var out, errOut bytes.Buffer
+		if err := runWith(args, &out, &errOut); err != nil {
+			t.Fatalf("run %d: %v (stderr=%s)", i, err, errOut.String())
+		}
+		if !strings.Contains(out.String(), "acl_mode=whitelist") {
+			t.Fatalf("run %d output = %s", i, out.String())
+		}
+		store, err := filestore.Open(filestore.Config{Dir: stateDir})
+		if err != nil {
+			t.Fatalf("reopen state: %v", err)
+		}
+		got := readACLState(t, store, ref)
+		if i == 0 {
+			first = got
+			continue
+		}
+		if len(got) != len(first) {
+			t.Fatalf("acl state after rerun = %v, want %v", got, first)
+		}
+		for key, want := range first {
+			if got[key] != want {
+				t.Fatalf("acl state %q after rerun = %q, want %q", key, got[key], want)
+			}
+		}
+	}
+
+	if got := first["mode"]; got != "whitelist" {
+		t.Fatalf("persisted mode = %q, want whitelist", got)
+	}
+	var entry aclStateEntry
+	if err := jsonx.Unmarshal([]byte(first["user:u2"]), &entry); err != nil {
+		t.Fatalf("decode acl entry: %v", err)
+	}
+	if entry.Remark != "spam" {
+		t.Fatalf("acl remark = %q, want spam", entry.Remark)
+	}
+	if len(first) != 2 {
+		t.Fatalf("acl state keys = %v, want mode + user:u2", first)
+	}
+}
+
+// TestDryRunPrintsACLSummary 覆盖 #165：dry-run 必须报告模式、每类数量与
+// mapped/unmapped 汇总，并且不写任何 state。
+func TestDryRunPrintsACLSummary(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "bot.db")
+	db := testDBAt(t, dbPath)
+	setACLMode(t, db, 2)
+	for _, stmt := range []string{
+		`INSERT INTO acl_entry_models (user_id, note) VALUES ('u3', '')`,
+		`INSERT INTO acl_entry_models (user_id, note) VALUES ('', 'broken')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close v1 db: %v", err)
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	var out, errOut bytes.Buffer
+	if err := runWith([]string{
+		"-db", dbPath, "-account", "t/p/a", "-state-dir", stateDir, "-dry-run",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("dry-run: %v (stderr=%s)", err, errOut.String())
+	}
+	report := out.String()
+	for _, want := range []string{
+		"users=1",
+		"acl_mode=whitelist",
+		"acl_users=2",
+		"acl_unmapped=1",
+		"acl: v1_mode=2 mode=whitelist entries=2 mapped=2 unmapped=1",
+		"  u2: spam",
+		"  u3",
+		"u1: admin",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("dry-run report missing %q:\n%s", want, report)
+		}
+	}
+	if entries, err := filepath.Glob(filepath.Join(stateDir, "*.json")); err != nil || len(entries) != 0 {
+		t.Fatalf("dry-run wrote state files: %v %v", entries, err)
+	}
+}
+
+// TestLoadACLWithoutModeConfig 覆盖 #165：v1 没有 ACL 模式记录时名单本来
+// 不生效，导入器必须跳过条目且不写 mode，避免历史条目在 v2 默认黑名单下
+// 变成拒绝项。
+func TestLoadACLWithoutModeConfig(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`DROP TABLE acl_config_models`); err != nil {
+		t.Fatalf("drop acl config: %v", err)
+	}
+	acl, err := loadACL(db)
+	if err != nil {
+		t.Fatalf("loadACL: %v", err)
+	}
+	if acl.HasMode || acl.Mode != "disabled" {
+		t.Fatalf("mode without config = %q has=%v", acl.Mode, acl.HasMode)
+	}
+	if len(acl.Entries) != 0 || acl.Unmapped != 1 {
+		t.Fatalf("entries without mode config = %+v unmapped=%d", acl.Entries, acl.Unmapped)
+	}
+
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := filestore.Open(filestore.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	ref := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	scoped := state.Scoped(store, ref.Key())
+	if _, _, err := writeState(context.Background(), scoped, nil, acl); err != nil {
+		t.Fatalf("writeState: %v", err)
+	}
+	if _, err := scoped.Get(context.Background(), "acl", "mode"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("mode should not be written without v1 config: %v", err)
 	}
 }
 
