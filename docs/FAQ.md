@@ -1,5 +1,8 @@
 # 常见问题 (FAQ)
 
+> **状态：历史（v1）**。本文描述 v1 的 `cmd/bot`、`api/`、插件系统与 updater，不适用于 `master`/v2。
+> v2 文档见 [文档首页](README.md) / [v2 快速开始](v2/getting-started.md)。
+
 本文档汇集部署、配置、插件开发与故障排除中的高频问题。
 
 ## 🚀 部署

@@ -1,8 +1,11 @@
 # Remilia 性能报告
 
+> **状态：历史（v1）**。本文是 v1 性能报告；v2 对照见 [V1_V2_PARITY_2026-12](V1_V2_PARITY_2026-12.md) 与 [V2_BASELINE](V2_BASELINE.md)。
+> 复现命令需在 `v1-archived` 分支执行；v2 根目录没有这些路径。
+
 > **最后更新**: 2026-10-13
 > **引擎基准测试环境**: AMD Ryzen 7 5800H (16 线程), 32 GB RAM, Go 1.26.5, Windows
-> **测试工具**: `examples/benchmark/throughput_bench.go`（端到端压测）+ `go test -benchmem`（micro-benchmark）
+> **测试工具**: `v1-archived:examples/benchmark/throughput_bench.go`（端到端压测）+ `go test -benchmem`（micro-benchmark）
 
 ---
 
@@ -164,7 +167,8 @@ go test -run '^$' -bench . -benchmem -benchtime=1s -count=5 ./builtin/ai/...
 ## 运行基准测试
 
 ```bash
-# 端到端吞吐量压测（推荐）
+# 端到端吞吐量压测（推荐；需在 v1-archived 分支执行）
+git switch v1-archived
 cd examples/benchmark
 go run throughput_bench.go -suite quick              # 快速验证
 go run throughput_bench.go -suite standard            # 完整标准套件

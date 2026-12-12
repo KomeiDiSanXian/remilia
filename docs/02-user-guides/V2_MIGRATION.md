@@ -1,5 +1,7 @@
 # v1 → v2 迁移与灰度手册
 
+> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+
 > 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。
 
 v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻结在
@@ -8,7 +10,7 @@ v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻
 ## 1. 前置条件
 
 - Go 1.27（从源码构建时）。
-- 推荐使用发布产物 `remilia`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia`。
+- v2.0.0 发布后推荐使用发布产物 `remilia`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia`；当前没有 v2 tag，先从源码运行。
 - 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（polling/webhook）、Milky（WS+HTTP）、Satori（WS/webhook）、Discord（gateway/interactions）、QQ 官方（webhook/WS gateway）、企业微信（长连接/ webhook）、Terminal。
 - v2 配置：复制 `config.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
 - v2 数据目录（`spool_dir` / `outbox_dir` / `state_dir`）必须与 v1 的 `data/` 分开，例如
@@ -21,12 +23,12 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 
 | v1 | v2 |
 |---|---|
-| `bot.onebot` 的账号/连接配置 | `accounts[].onebot` + `accounts[].account`（`mode: reverse|forward`） |
+| `bot.onebot` 的账号/连接配置 | `accounts[].onebot` + `accounts[].account`（`mode: reverse|forward|http_post`） |
 | `bot.telegram` | `accounts[].telegram`（`platform: telegram`） |
 | `bot.milky` | `accounts[].milky`（`platform: milky`） |
 | 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
-| `plugins:` map | `plugins.<name>`（配置/日志/启停），内置 `ping`、`help`、`about`、`permission`、`customcommands`、`autoresponder`、`welcome` |
-| 权限/ACL | `plugins.permission.owners/admins/trusted` + `/perm`；群管理员自动获得 admin |
+| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 24 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
+| 权限/ACL | `plugins.permission.owners/admins/trusted` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需 owner/admin 配置或 `/perm grant` |
 | 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
 
 示例（单账号、单进程）：
@@ -64,18 +66,18 @@ ha:
     backend: wal
 ```
 
-启动（推荐发布产物；源码构建见 `README.md`）：
+启动（当前从源码；v2.0.0 发布后使用 `./remilia`）：
 
 ```bash
 # 校验配置（严格字段 + ${ENV} 展开）
-./remilia --config=config.v2.yaml --check
+go run ./cmd/remilia --config=config.v2.yaml --check
 
-./remilia --config=config.v2.yaml
+go run ./cmd/remilia --config=config.v2.yaml
 ```
 
-systemd / 容器部署见 `deploy/v2/remilia.service` 与
-`deploy/v2/docker-compose.yaml`。镜像为
-`ghcr.io/komeidisanxian/remilia`，不要复用 v1 镜像。
+systemd / 容器示例见 `deploy/v2/remilia.service` 与
+`deploy/v2/docker-compose.yaml`。这些示例正在修正（#258），修正前不要直接用于生产。
+镜像为 `ghcr.io/komeidisanxian/remilia`，不要复用 v1 镜像。
 
 把 OneBot 的反向 WS 地址从 v1 改到 `ws://127.0.0.1:8080/`，在群里发送
 `/ping`，确认收到 `pong`。`/help` 可查看当前已注册命令。

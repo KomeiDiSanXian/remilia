@@ -1,5 +1,8 @@
 # 用户指南
 
+> **状态：混合索引（v1 为主）**。本目录多数页面描述 v1；v2 文档见 [文档首页](../README.md)。
+> v2 迁移/切换/排障请直接使用 [V2_MIGRATION](V2_MIGRATION.md)、[V2_CUTOVER_DRILL](V2_CUTOVER_DRILL.md)、[V2_TROUBLESHOOTING](V2_TROUBLESHOOTING.md)。
+
 > **最后更新**: 2026-08-04
 
 本目录包含 Remilia 的使用指南和最佳实践。

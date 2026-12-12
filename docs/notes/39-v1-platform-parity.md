@@ -1,5 +1,7 @@
 # v1 → v2 平台实现对照（2026-12）
 
+> **状态：当前平台对照（部分为两代都缺）**。Telegram 投票/Ephemeral、Discord Modal/语音/Threads 不是 v1→v2 回归；详见 [40](40-v1-v2-parity-audit.md)。
+
 本表按“适配器是否具备该能力”对比 `v1-archived` 与当前 v2。v2 的公共出站消息模型已包含
 按钮、Embeds 与 Ephemeral 标志，平台按能力映射或降级。
 

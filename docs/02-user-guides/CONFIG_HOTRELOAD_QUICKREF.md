@@ -1,5 +1,8 @@
 # Configuration Hot-Reload Quick Reference
 
+> **状态：计划中（v1 文档）**。v2 尚未实现配置热重载（#179）；当前修改配置需要重启。
+> 本文描述 v1 的 Bridge 热更新，不能直接用于 v2。
+
 > **最后更新**: 2026-08-04
 
 
@@ -372,20 +375,14 @@ go test ./config -v -run TestWatcher
 ### 手动测试
 
 ```bash
-# 1. 启动应用
-go run examples/config_hotreload/main.go
-
-# 2. 编辑 config.yaml
-vim config.yaml
-
-# 3. 观察日志输出
-# [ConfigWatcher] Configuration reloaded successfully
+# v1 示例（当前 v2 没有配置热重载）：
+# https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/config_hotreload
 ```
 
 ---
 
 ## 更多资源
 
-- 💡 [使用示例](https://github.com/KomeiDiSanXian/remilia/blob/master/examples/config_hotreload/main.go)
+- 💡 [使用示例（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/config_hotreload)
 - 🔧 [配置模板](https://github.com/KomeiDiSanXian/remilia/blob/master/config.example.yaml)
 

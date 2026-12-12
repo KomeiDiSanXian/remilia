@@ -1,5 +1,8 @@
 # Remilia 故障排查指南
 
+> **状态：历史（v1）**。本文描述 v1 的 `cmd/bot` 与 `infra/` 排查方式，不适用于 `master`/v2。
+> v2 排障见 [V2_TROUBLESHOOTING](../02-user-guides/V2_TROUBLESHOOTING.md) / [v2 快速开始](../v2/getting-started.md)。
+
 > **最后更新**: 2026-08-04  
 
 

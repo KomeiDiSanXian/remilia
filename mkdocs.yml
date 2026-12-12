@@ -55,43 +55,40 @@ extra:
 
 nav:
   - 首页: README.md
-  - 快速开始:
-      - 快速开始指南: 01-getting-started/GETTING_STARTED.md
-      - 故障排除: 01-getting-started/TROUBLESHOOTING.md
-  - 常见问题: FAQ.md
-  - 用户指南:
-      - 最佳实践: 02-user-guides/BEST_PRACTICES.md
-      - FSM 状态机指南: 02-user-guides/FSM_GUIDE.md
-      - Matcher 链式调用: 02-user-guides/MATCHER_CHAINING_BEST_PRACTICES.md
-      - 工厂函数指南: 02-user-guides/FACTORY_FUNCTIONS_GUIDE.md
-      - 错误处理: 02-user-guides/ERROR_HANDLING.md
-      - 配置快速参考: 02-user-guides/CONFIGURATION_QUICKREF.md
-      - 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
-      - API 服务器: 02-user-guides/API_SERVER.md
-      - 访问控制列表: 02-user-guides/access-control-list.md
-      - 验证码系统: 02-user-guides/verification-code-system.md
-      - 链路追踪: 02-user-guides/tracing.md
-  - 插件 Cookbook:
-      - Cookbook 菜谱: 07-cookbook/COOKBOOK.md
-  - 插件文档:
-      - 插件文档索引: 06-plugins/README.md
-      - 插件开发指南: 06-plugins/PLUGIN_DEVELOPMENT_GUIDE.md
-      - 插件接口速查: 06-plugins/PLUGIN_OPTIONAL_INTERFACES.md
-      - 插件增强能力: 06-plugins/PLUGIN_ENHANCEMENTS_GUIDE.md
-      - 命令系统: 06-plugins/COMMAND_SYSTEM.md
-      - infra 工具包: 06-plugins/INFRA_TOOLKIT.md
-      - 插件帮助系统: 06-plugins/PLUGIN_HELP_SYSTEM.md
-      - 插件开发最佳实践: 06-plugins/plugin-best-practices.md
-      - 内置插件指南: 06-plugins/BUILTIN_PLUGINS.md
-      - 应用级插件指南: 06-plugins/APP_PLUGINS.md
-      - AI 对话插件: 06-plugins/AI_PLUGIN.md
-      - WASM 插件开发: 06-plugins/wasm-plugin-development.md
-  - 架构设计:
-      - 分层与依赖约定: 03-architecture/LAYERING.md
-      - 并发事件处理: 03-architecture/CONCURRENT_EVENT_PROCESSING.md
-      - 多平台抽象: 03-architecture/MULTI_PLATFORM.md
-      - 权限系统架构: 03-architecture/permission-system.md
-      - Context 传播模式: 03-architecture/CONTEXT_PROPAGATION.md
-      - 架构演进总览: 03-architecture/ARCHITECTURE_EVOLUTION.md
+  - v2 快速开始: v2/getting-started.md
+  - 迁移与切换:
+      - v1 → v2 迁移: 02-user-guides/V2_MIGRATION.md
+      - 切换/回滚演练: 02-user-guides/V2_CUTOVER_DRILL.md
+      - 运维与故障排查: 02-user-guides/V2_TROUBLESHOOTING.md
+  - v2 内置插件: v2/builtin-plugins.md
+  - 版本与发布:
+      - v2 版本模型: notes/41-v2-versioning.md
+      - 功能对齐审计: notes/40-v1-v2-parity-audit.md
+      - 接口决策: notes/35-v2-interface-decisions.md
+  - v1/v2 迁移历史:
+      - 缺陷审计（v1 基线）: notes/34-v2-defect-audit.md
+      - MVP 计划（pre-promotion）: notes/36-v2-mvp-plan.md
+      - 迁移差距（早期快照）: notes/37-v1-v2-migration-gap.md
+      - 性能（历史稿）: notes/38-v1-v2-performance.md
+      - 平台对照: notes/39-v1-platform-parity.md
   - 性能:
-      - 性能报告: 05-performance/PERFORMANCE_REPORT.md
+      - 性能文档索引: 05-performance/README.md
+      - v1/v2 性能对照: 05-performance/V1_V2_PARITY_2026-12.md
+      - pprof: 05-performance/V1_V2_PPROF_2026-12.md
+      - pprof 第三轮: 05-performance/V1_V2_PPROF_R3_2026-12.md
+      - v2 基线: 05-performance/V2_BASELINE.md
+  - 文档规范: STYLE_GUIDE.md
+  - v1 历史文档:
+      - v1 快速开始: 01-getting-started/GETTING_STARTED.md
+      - v1 用户指南索引: 02-user-guides/README.md
+      - v1 插件索引: 06-plugins/README.md
+      - v1 架构索引: 03-architecture/README.md
+      - v1 性能报告: 05-performance/PERFORMANCE_REPORT.md
+      - v1 Cookbook: 07-cookbook/COOKBOOK.md
+      - 设计笔记索引: notes/README.md
+      - v1 API 服务器: 02-user-guides/API_SERVER.md
+      - v1 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
+      - v1 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
+      - v1 链路追踪: 02-user-guides/tracing.md
+      - v1 WASM: 06-plugins/wasm-plugin-development.md
+      - v1 常见问题: FAQ.md

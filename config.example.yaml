@@ -19,9 +19,9 @@ accounts:
       # secret: "${ONEBOT_SECRET}"     # mode: http_post 的 HMAC-SHA1 密钥
       path: "/"
       token: ""
-    spool_dir: data/default/onebot/10001/spool
-    outbox_dir: data/default/onebot/10001/outbox
-    state_dir: data/default/onebot/10001/state
+    spool_dir: data/v2/default/onebot/10001/spool
+    outbox_dir: data/v2/default/onebot/10001/outbox
+    state_dir: data/v2/default/onebot/10001/state
     reply_policy: fail       # fail | fallback_active
 
   # Telegram 示例（polling 或 webhook）：
@@ -118,11 +118,11 @@ accounts:
 state:
   backend: memory           # memory | file | sqlite | redis
   # sqlite 推荐持久化后端：每次 Put 只改一行；file 会重写整个 namespace 文件
-  # dir: data/state         # file 后端默认按账号 state_dir
+  # dir: data/v2/state         # file 后端默认按账号 state_dir
   # addr: 127.0.0.1:6379    # redis 后端；空值回退 spool/lease 地址
 
 dlq:
-  enabled: false            # handler 失败写入 data/.../dlq/handler.jsonl
+  enabled: false            # handler 失败写入 data/v2/.../dlq/handler.jsonl
 
 i18n:
   fallback: zh-CN
@@ -159,7 +159,7 @@ plugins:
   #   deny_chats: []
   #   allow_chats: []         # 非空时只允许这些会话
   # auditlog:
-  #   path: ""                # 默认 data/<tenant>/<platform>/<account>/audit.jsonl
+  #   path: ""                # 默认 data/v2/<tenant>/<platform>/<account>/audit.jsonl
   # moderation:
   #   default_mute: 10m
   #   max_mute: 1h
@@ -170,7 +170,7 @@ plugins:
   #   action: mute            # mute | kick | none
   #   mute_duration: 10m
   # messagelog:
-  #   dir: ""                 # 默认 data/<tenant>/<platform>/<account>/messages
+  #   dir: ""                 # 默认 data/v2/<tenant>/<platform>/<account>/messages
   #   retention_days: 7
   # subscription:
   #   feeds:
@@ -181,7 +181,7 @@ plugins:
   #       interval: 5m
   #       initial: false
   # jobs: {}                  # /job list | /job run <name>
-  # lang: {}                  # /lang list | /lang set <locale>
+  # i18n: {}                  # 插件 manifest 名为 i18n；命令 /lang list | /lang set <locale>
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
   # dice: {}                  # /r 2d6+3
@@ -197,7 +197,7 @@ ha:
     renew: 3s
     grace: 0s
     # backend: file
-    # dir: data/lease
+    # dir: data/v2/lease
     # backend: redis
     # addr: 127.0.0.1:6379
     # backend: etcd

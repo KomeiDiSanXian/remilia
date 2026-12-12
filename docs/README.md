@@ -1,67 +1,72 @@
 # Remilia 文档
 
-欢迎使用 Remilia 文档！本目录包含框架的完整文档。
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
 
-## 📖 文档导航
+Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中作为迁移参考，但**不再作为当前文档维护**；请以本页的「v2 当前文档」为准。
 
-### 🚀 新手入门
+## 🚀 v2 当前文档
 
-- [快速开始指南](./01-getting-started/GETTING_STARTED.md) — 10 分钟上手
-- [故障排除](./01-getting-started/TROUBLESHOOTING.md) — 常见问题解答
+### 上手与迁移
 
-### 🔌 插件文档
+- [v2 快速开始](./v2/getting-started.md) — 配置、启动、接入 OneBot
+- [v1 → v2 迁移与灰度](./02-user-guides/V2_MIGRATION.md) — 单账号切换、回滚、HA
+- [v2 切换/回滚演练](./02-user-guides/V2_CUTOVER_DRILL.md) — 演练步骤与证据清单
+- [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
 
-- [插件文档索引](./06-plugins/README.md) — 开发与使用总览
-- [插件开发指南](./06-plugins/PLUGIN_DEVELOPMENT_GUIDE.md) — 从零开始写插件
-- [插件接口速查](./06-plugins/PLUGIN_OPTIONAL_INTERFACES.md) — API 签名速查
-- [插件增强能力](./06-plugins/PLUGIN_ENHANCEMENTS_GUIDE.md) — 只读协调器、事件总线等
-- [命令系统](./06-plugins/COMMAND_SYSTEM.md) — 命令定义与解析
-- [infra 工具包](./06-plugins/INFRA_TOOLKIT.md) — kv/future/logger/httpclient 等基础设施
-- [插件帮助系统](./06-plugins/PLUGIN_HELP_SYSTEM.md) — /help 集成与命令元数据
-- [插件开发最佳实践](./06-plugins/plugin-best-practices.md) — 规范与模式
-- [内置插件指南](./06-plugins/BUILTIN_PLUGINS.md) — antispam / moderation / broadcast 等 30+ 内置插件
-- [应用级插件指南](./06-plugins/APP_PLUGINS.md) — updater / pic / sauce / welcome 等
-- [AI 对话插件](./06-plugins/AI_PLUGIN.md) — /ai 对话、工具调用与自定义技能
-- [WASM 插件开发](./06-plugins/wasm-plugin-development.md) — 沙箱插件
+### 版本与发布
 
-### 🍳 插件 Cookbook
+- [41 — v2 版本模型](./notes/41-v2-versioning.md) — framework / distribution / plugin 三条版本线
+- [40 — v1/v2 功能对齐审计](./notes/40-v1-v2-parity-audit.md) — 迁移包络与缺口
+- [35 — v2 接口决策（ADR）](./notes/35-v2-interface-decisions.md) — 部分实现漂移，以源码为准
+- [文档写作与验收规范](./STYLE_GUIDE.md) — 状态标记、链接、验收清单
 
-- [Cookbook 菜谱](./07-cookbook/COOKBOOK.md) — 定时任务 / AI Tool / 消息去重等「问题 → 示例」速查
+### v1/v2 迁移历史（部分过时）
 
-### 📖 用户指南
+- [34 — v1 基线缺陷审计](./notes/34-v2-defect-audit.md) — v1.83.1 基线
+- [36 — pre-promotion MVP 计划](./notes/36-v2-mvp-plan.md) — 旧 `v2/`/go.work/cmd/bot 布局
+- [37 — 早期迁移差距](./notes/37-v1-v2-migration-gap.md) — §1–2 已被当前代码推翻
+- [38 — 性能历史稿](./notes/38-v1-v2-performance.md) — 口径问题，见 05-performance
+- [39 — 平台对照](./notes/39-v1-platform-parity.md) — 部分为两代都缺
 
-- [最佳实践](./02-user-guides/BEST_PRACTICES.md) — 推荐的使用模式
-- [FSM 状态机指南](./02-user-guides/FSM_GUIDE.md) — 声明式多步骤对话
-- [Matcher 链式调用](./02-user-guides/MATCHER_CHAINING_BEST_PRACTICES.md) — 高级模式
-- [工厂函数指南](./02-user-guides/FACTORY_FUNCTIONS_GUIDE.md) — Bot 组装方式
-- [错误处理](./02-user-guides/ERROR_HANDLING.md) — 错误分类与处理策略
-- [配置快速参考](./02-user-guides/CONFIGURATION_QUICKREF.md) — 配置项速查
-- [配置热更新](./02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md) — Bridge API
-- [API 服务器](./02-user-guides/API_SERVER.md) — 管理 REST API 端点
-- [访问控制列表](./02-user-guides/access-control-list.md) — ACL 使用
-- [v2 迁移与灰度](./02-user-guides/V2_MIGRATION.md) — v1 单账号切换 / 回滚 / HA
-- [v1/v2 功能对齐审计](./notes/40-v1-v2-parity-audit.md) — 迁移包络、缺口与影响
-- [v1/v2 独立性能对照](./05-performance/V1_V2_PARITY_2026-12.md) — 热路径/持久化/平台解码
-- [pprof 性能剖析与优化](./05-performance/V1_V2_PPROF_2026-12.md) — CPU/内存/注册/FSM/OneBot
-- [pprof 第三轮复核](./05-performance/V1_V2_PPROF_R3_2026-12.md) — 剩余热点与安全取舍
-- [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox 排查
-- [验证码系统](./02-user-guides/verification-code-system.md) — 验证流程
-- [链路追踪](./02-user-guides/tracing.md) — OpenTelemetry 接入
+### 插件
 
-### 🏗️ 架构设计
+- [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 24 个 builtin 插件的命令/配置入口
+- v2 插件开发指南（Manifest/Host/Context）正在重写；当前以 `plugin/` 源码和 `/help` 为准
 
-- [并发事件处理](./03-architecture/CONCURRENT_EVENT_PROCESSING.md) — COW 并发模型
-- [多平台抽象](./03-architecture/MULTI_PLATFORM.md) — 跨平台适配器设计
-- [权限系统架构](./03-architecture/permission-system.md) — RBAC 权限模型
-- [Context 传播模式](./03-architecture/CONTEXT_PROPAGATION.md) — 生命周期与上下文
-- [架构演进总览](./03-architecture/ARCHITECTURE_EVOLUTION.md) — 7 个阶段演进 + 设计原则
-- [架构笔记](./notes/) 📝 — 各模块 V0→当前 详细迭代记录（含代码对比，适合博客）
+### 性能
 
-### ⚡ 性能
+- [性能文档索引](./05-performance/README.md) — 状态、日期与 pre/post #244 说明
+- [v1/v2 独立性能对照](./05-performance/V1_V2_PARITY_2026-12.md) — pre-#244
+- [pprof 性能剖析](./05-performance/V1_V2_PPROF_2026-12.md) — pre-#244
+- [pprof 第三轮复核](./05-performance/V1_V2_PPROF_R3_2026-12.md) — pre-#244
+- [v2 性能基线](./05-performance/V2_BASELINE.md) — pre-#244
 
-- [性能报告](./05-performance/PERFORMANCE_REPORT.md) — 吞吐/延迟/内存基准
-- [v2 性能基线](./05-performance/V2_BASELINE.md) — WAL 组提交 / Engine 基准
+## 🗄️ v1 历史文档（归档）
+
+以下页面描述 `v1-archived`，不适用于 `master`/v2。保留用于迁移对照与设计历史。
+
+- [v1 快速开始](./01-getting-started/GETTING_STARTED.md)
+- [v1 用户指南索引](./02-user-guides/README.md)
+- [v1 插件索引](./06-plugins/README.md)
+- [v1 架构索引](./03-architecture/README.md)
+- [v1 性能报告](./05-performance/PERFORMANCE_REPORT.md)
+- [v1 插件 Cookbook](./07-cookbook/COOKBOOK.md)
+- [架构笔记索引](./notes/README.md)
+- [v1 API 服务器](./02-user-guides/API_SERVER.md)（v2 只读管理面见根 README）
+- [v1 平台能力矩阵](./02-user-guides/PLATFORM_CAPABILITIES.md)（v2 接口为 `transport/`，待重写）
+- [v1 配置热更新](./02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md)（v2 计划中，见 #179）
+- [v1 链路追踪](./02-user-guides/tracing.md)（v2 计划中，见 #233）
+- [v1 WASM 插件](./06-plugins/wasm-plugin-development.md)（v2 计划中，见 #186）
+- [v1 常见问题](./FAQ.md)
+
+## 📌 文档状态约定
+
+- **当前**：与 `master` 一致，写明了最后验证日期。
+- **计划中**：功能未实现，链接对应 issue。
+- **历史（v1）**：只描述 `v1-archived`，顶部有 banner。
+
+新增或修改文档前请阅读 [文档写作与验收规范](./STYLE_GUIDE.md)。文档构建在 CI 中执行 `mkdocs build --strict`。
 
 ---
 
-*完整文档持续更新中。如有问题请提交 [GitHub Issue](https://github.com/KomeiDiSanXian/remilia/issues)。*
+*文档缺口、过时页面或死链请提交 [GitHub Issue](https://github.com/KomeiDiSanXian/remilia/issues)。*

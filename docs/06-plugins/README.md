@@ -1,5 +1,8 @@
 # 插件文档
 
+> **状态：v1 索引（历史）**。本目录多数页面描述 v1 `plugin.Descriptor`/`infra/`；v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)。
+> v2 文档首页见 [docs/README.md](../README.md)。
+
 > **最后更新**: 2026-08-04
 
 本目录汇集 Remilia 插件的**开发**与**使用**文档：从零编写插件、应用级内置插件的使用方式、插件增强能力与 WASM 跨语言插件。
@@ -153,4 +156,4 @@
 
 - [用户指南](../02-user-guides/)
 - [架构设计](../03-architecture/)
-- [示例代码](../../examples/)
+- [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)

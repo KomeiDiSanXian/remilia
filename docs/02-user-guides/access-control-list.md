@@ -1,5 +1,8 @@
 # 黑白名单功能
 
+> **状态：历史（v1）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
+
 > **最后更新**: 2026-08-04  
 
 
@@ -410,9 +413,8 @@ go test -v -run TestAccessControlList
 ### 运行演示
 
 ```bash
-# 查看 examples/showcase 中的 ACL 使用示例
-cd examples/showcase
-go run .
+# v1 示例（v2 ACL 命令见 docs/v2/builtin-plugins.md）：
+# https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/showcase
 ```
 
 ## 与其他功能的集成

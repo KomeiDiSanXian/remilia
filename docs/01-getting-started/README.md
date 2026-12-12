@@ -1,5 +1,7 @@
 # 快速开始
 
+> **状态：v1 索引（历史）**。本目录描述 v1；v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
+
 > **最后更新**: 2026-08-04
 
 欢迎使用 Remilia！本目录包含帮助你快速上手的文档。
@@ -81,5 +83,5 @@
 - [用户指南](../02-user-guides/)
 - [插件文档](../06-plugins/)
 - [架构设计](../03-architecture/)
-- [示例代码](../../examples/)
+- [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)
 

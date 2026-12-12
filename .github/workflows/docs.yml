@@ -8,6 +8,12 @@ on:
       - "mkdocs.yml"
       - "requirements-docs.txt"
       - "README.md"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "requirements-docs.txt"
+      - "README.md"
   workflow_dispatch:
 
 permissions:
@@ -16,7 +22,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -33,7 +39,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-docs.txt
       - name: Build docs
-        run: mkdocs build
+        run: mkdocs build --strict
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
         with:
@@ -41,6 +47,7 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -1,6 +1,9 @@
 # v2 运维与故障排查
 
-本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord；口径见 `docs/notes/35`、`docs/notes/36`、`docs/notes/37`）。
+> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> 当前已知：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
+
+本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal；口径见 `docs/notes/35`、`docs/notes/36`、`docs/notes/37`）。
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
 可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错）。
 
@@ -41,8 +44,7 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    ```bash
    redis-cli XRANGE '{a:default/onebot/10001}:ob:dlq' - + COUNT 10
    ```
-   字段 `json` 是原始 `Effect`，`error` 是最后一次错误；当前没有自动 requeue
-   工具，需要人工确认后重放。
+   字段 `json` 是原始 `Effect`，`error` 是最后一次错误；可用 `remilia-dlq --list/--requeue` 人工确认后重放。
 
    人工重放（会重置 dedup marker、attempts 与 notbefore）：
 
@@ -66,7 +68,7 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 6. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
    DLQ（策略 `fail`），不会改为主动消息。
 
-5. **其他平台**：
+7. **其他平台**：
    - Telegram：`telegram.token` 是否正确、Bot 是否被踢出群；long polling 不需要公网。
    - Milky：`milky.base_url` 可访问、`access_token` 一致；事件走 WS，发送走 HTTP。
    - Satori：`satori.server_url`/`token`/`version` 与 SDK 一致；WS 断线会按 SN 续传。
@@ -74,7 +76,7 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
 ## 3. 账号接管 / 双 owner
 
-- 接管时间：planned handover 先 drain 再释放，通常 <2s；crash takeover =
+- 接管时间：planned handover 先 drain 再释放（计划中，#236；当前未实现）；crash takeover =
   `lease.ttl + reconcile 间隔`（cmd 默认 2s）。
 - `epoch` 每次接管递增；旧 owner 的下一次 `Renew`/`renewTurn` 失败后停止发送。
 - **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
@@ -134,12 +136,12 @@ v2 是 **at-least-once**：
 ## 7. 本地测试环境
 
 ```bash
-go test -count=1 -race -shuffle=on ./...
+make test
 
 # 集成测试
 REDIS_URL=redis://127.0.0.1:6379/0 \
 ETCD_ENDPOINTS=127.0.0.1:2379 \
-go test -count=1 -race -shuffle=on ./...
+make test
 ```
 
 Redis 集成测试需要 Redis ≥ 6.2（`XTRIM MAXLEN ~`）；未设置 `REDIS_URL`
