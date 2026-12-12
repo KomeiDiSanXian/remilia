@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -660,6 +662,314 @@ func TestPlannedHandoverUnderTwoSeconds(t *testing.T) {
 	}
 	if err := m2.Stop(ctx); err != nil {
 		t.Fatalf("Stop m2: %v", err)
+	}
+}
+
+// TestRuntimeStopDrainsChatsWithEffectsEnabled 覆盖 #262：Stop 必须先排空 chat
+// 队列再禁用效果通道；关闭期间 handler 的 Emit 不能返回 ErrNotActive，
+// 更不能出现“事件已提交但回复被丢弃”。
+func TestRuntimeStopDrainsChatsWithEffectsEnabled(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	sp := spool.NewMemory()
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var (
+		effectsMu sync.Mutex
+		effects   []effect.Effect
+	)
+	outbox, err := effect.NewMemoryOutbox(ctx, effect.OutboxConfig{
+		Workers: 1,
+		Send: func(_ context.Context, e effect.Effect) error {
+			effectsMu.Lock()
+			effects = append(effects, e)
+			effectsMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	var rt *Runtime
+	rt, err = New(Config{
+		Account:     account,
+		Sources:     []transport.Source{src},
+		Codec:       testCodec{},
+		Spool:       sp,
+		Outbox:      outbox,
+		CloseOutbox: true,
+		Handler: HandlerFunc(func(ctx context.Context, e event.Event) error {
+			if e.Seq == 1 {
+				started <- struct{}{}
+				<-release
+			}
+			// 模拟忽略 Emit 错误的 handler：旧代码会提交事件但丢失回复。
+			_ = rt.Emit(ctx, effect.Effect{
+				ID:       fmt.Sprintf("eff-%d", e.Seq),
+				DedupKey: fmt.Sprintf("eff-%d", e.Seq),
+				ShardKey: "s",
+				Seq:      e.Seq,
+				Chat:     e.Chat,
+				Action:   effect.ActionSend,
+			})
+			return nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
+		t.Fatal("Push r1 failed")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	// 第二个事件进入同一 chat 的队列，等待 Stop 期间被排空。
+	if !src.Push(transport.Delivery{Receipt: "r2", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
+		t.Fatal("Push r2 failed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rt.Stats().Dispatched != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("events not dispatched: %+v", rt.Stats())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- rt.Stop(context.Background()) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for rt.Ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("runtime still reports ready while stopping")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Stop 已经进入关闭流程，此时才释放阻塞的 handler。
+	close(release)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not finish")
+	}
+
+	if stats := sp.Stats(); stats.Committed != 2 || stats.Pending != 0 {
+		t.Fatalf("spool stats = %+v, want committed=2 pending=0", stats)
+	}
+	effectsMu.Lock()
+	got := append([]effect.Effect(nil), effects...)
+	effectsMu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("outbox effects = %d, want 2 (both queued events must reply)", len(got))
+	}
+	if got[0].Seq != 1 || got[1].Seq != 2 {
+		t.Fatalf("effect seqs = %d/%d, want 1/2", got[0].Seq, got[1].Seq)
+	}
+	if stats := rt.Stats(); stats.Effects != 2 {
+		t.Fatalf("runtime effects = %d, want 2", stats.Effects)
+	}
+}
+
+// failingOutbox 模拟效果入队失败。
+type failingOutbox struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (o *failingOutbox) Enqueue(context.Context, effect.Effect) error {
+	o.calls.Add(1)
+	return o.err
+}
+func (o *failingOutbox) Close(context.Context) error { return nil }
+
+// emitFailCodec 把 delivery 解码成可被 engine 匹配的群消息。
+type emitFailCodec struct{}
+
+func (emitFailCodec) Decode(d transport.Delivery) (event.Event, error) {
+	return event.Event{
+		ID:       "e1",
+		DedupKey: string(d.Receipt),
+		Kind:     event.KindGroupMessage,
+		Chat:     event.Chat{ID: "chat-1"},
+		Seq:      d.Seq,
+	}, nil
+}
+
+func (emitFailCodec) Encode(effect.Effect) (transport.RawCommand, error) {
+	return transport.RawCommand{}, nil
+}
+
+// TestRuntimeEmitFailureDoesNotCommit 覆盖 #262：handler 忽略 Emit 错误时，
+// 事件也不能提交，必须按 handler 失败重放/进 DLQ。
+func TestRuntimeEmitFailureDoesNotCommit(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	sp := spool.NewMemory()
+	outbox := &failingOutbox{err: errors.New("outbox down")}
+	dead := make(chan error, 1)
+	eng := engine.New()
+	eng.On(event.KindGroupMessage).ID("fail/emit").Handle(func(c *engine.Context) error {
+		_ = c.Reply(event.Segment{Type: event.SegmentText, Text: "pong"})
+		return nil
+	})
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   emitFailCodec{},
+		Spool:   sp,
+		Outbox:  outbox,
+		Handler: eng,
+		DeadLetter: func(_ context.Context, _ event.Event, err error) error {
+			dead <- err
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(context.Background())
+	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
+		t.Fatal("Push failed")
+	}
+	select {
+	case err := <-dead:
+		if !strings.Contains(err.Error(), "emit") {
+			t.Fatalf("dead-letter error = %v, want emit failure", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("emit failure was not reported as a handler failure")
+	}
+	if stats := sp.Stats(); stats.Committed != 0 || stats.Pending != 1 {
+		t.Fatalf("spool stats = %+v, want committed=0 pending=1", stats)
+	}
+	if outbox.calls.Load() != 1 {
+		t.Fatalf("outbox calls = %d, want 1", outbox.calls.Load())
+	}
+}
+
+// errorSource 在 Recv 时返回固定错误，用于模拟 source 死亡。
+type errorSource struct {
+	ref identity.AccountRef
+	err error
+}
+
+func (s *errorSource) Identity() identity.AccountRef                      { return s.ref }
+func (s *errorSource) Connect(context.Context) error                      { return nil }
+func (s *errorSource) Recv(context.Context) ([]transport.Delivery, error) { return nil, s.err }
+func (s *errorSource) Ack(context.Context, transport.Receipt) error       { return nil }
+func (s *errorSource) Nack(context.Context, transport.Receipt, error) error {
+	return nil
+}
+func (s *errorSource) Shard() (int, int, bool)     { return 0, 1, false }
+func (s *errorSource) Close(context.Context) error { return nil }
+
+// TestRuntimeSourceRecvErrorMarksNotReady 覆盖 #267：source 因 Recv 错误退出后，
+// Ready()/readyz 必须变为 false，并暴露最后一次错误。
+func TestRuntimeSourceRecvErrorMarksNotReady(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := &errorSource{ref: account, err: errors.New("source boom")}
+	errCh := make(chan error, 1)
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   testCodec{},
+		Spool:   spool.NewMemory(),
+		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		OnError: func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(context.Background())
+	select {
+	case <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("source recv error was not reported")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rt.Ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("runtime still reports ready after source death")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	health := rt.Health()
+	if health.Ready || health.Reason == "" || !strings.Contains(health.LastError, "source boom") {
+		t.Fatalf("health = %+v, want unready with source boom", health)
+	}
+	if health.SourceErrors == 0 {
+		t.Fatalf("source errors = %d, want >= 1", health.SourceErrors)
+	}
+}
+
+// TestRuntimeStartContextCancelMarksUnready 覆盖 #267：Start 调用方的 ctx 被取消时，
+// runtime 不能继续报告 ready，必须显式暴露原因。
+func TestRuntimeStartContextCancelMarksUnready(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := mock.NewSource(account)
+	errCh := make(chan error, 1)
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   testCodec{},
+		Spool:   spool.NewMemory(),
+		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		OnError: func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	startCtx, cancel := context.WithCancel(context.Background())
+	if err := rt.Start(startCtx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer rt.Stop(context.Background())
+	if !rt.Ready() {
+		t.Fatal("runtime should be ready after Start")
+	}
+	cancel()
+	select {
+	case <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("start context cancellation was not reported")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rt.Ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("runtime still reports ready after Start ctx cancellation")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	health := rt.Health()
+	if health.Ready || !strings.Contains(health.Reason, "context canceled") {
+		t.Fatalf("health = %+v, want unready with canceled context", health)
 	}
 }
 

@@ -137,6 +137,15 @@ type Outbox struct {
 	started   bool
 	wg        sync.WaitGroup
 
+	// now 是时钟，测试可注入以确定性地推进保留窗口（#247）。
+	now func() time.Time
+
+	// 关闭是一次性终态：closing 后 worker 排空队列退出，closeDone 在日志
+	// sync/close 完成后关闭，后续 Close 返回同一个终态结果（#271）。
+	closing   bool
+	closeDone chan struct{}
+	closeErr  error
+
 	// failed 是 poison 状态：日志追加/提交失败后拒绝新效果，避免继续写坏日志（#214）。
 	failed error
 	// logBytes/oldestCommit/lastCompact 用于判断何时压缩日志（#228）。
@@ -188,17 +197,21 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("fileoutbox: mkdir: %w", err)
 	}
+	// 清理上次崩溃/压缩失败留下的 outbox.log.compact-*，避免临时日志副本累积（#228）。
+	removeStaleCompactTemps(cfg.Dir)
 	f, err := os.OpenFile(filepath.Join(cfg.Dir, "outbox.log"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("fileoutbox: open: %w", err)
 	}
 	o := &Outbox{
-		cfg:     cfg,
-		file:    f,
-		queues:  make(map[string]*outQueue),
-		pending: make(map[string]uint64),
-		done:    make(map[string]time.Time),
-		effects: make(map[uint64]effect.Effect),
+		cfg:       cfg,
+		file:      f,
+		queues:    make(map[string]*outQueue),
+		pending:   make(map[string]uint64),
+		done:      make(map[string]time.Time),
+		effects:   make(map[uint64]effect.Effect),
+		now:       time.Now,
+		closeDone: make(chan struct{}),
 	}
 	o.cond = sync.NewCond(&o.mu)
 	if err := o.load(); err != nil {
@@ -254,7 +267,7 @@ func (o *Outbox) load() error {
 		return fmt.Errorf("fileoutbox: load: %w", err)
 	}
 
-	now := time.Now()
+	now := o.now()
 	effects := make(map[uint64]effect.Effect)
 	payloads := make(map[uint64][]byte)
 	commits := make(map[uint64]time.Time)
@@ -586,7 +599,7 @@ func (o *Outbox) finish(seq uint64, key string) error {
 	if o.failed != nil {
 		return o.failed
 	}
-	now := time.Now()
+	now := o.now()
 	o.evictDoneLocked(now)
 	if !o.doneValidLocked(key, now) {
 		if err := o.appendFrame(frameCommit, encodeCommit(seq, now)); err != nil {
@@ -646,7 +659,7 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 	if !o.started {
 		return ErrNotStarted
 	}
-	now := time.Now()
+	now := o.now()
 	o.evictDoneLocked(now)
 	if o.doneValidLocked(key, now) || o.pending[key] != 0 {
 		return nil
@@ -743,7 +756,7 @@ func (o *Outbox) compactIfNeeded() error {
 	if o.logBytes < o.cfg.CompactMinBytes || o.oldestCommit.IsZero() {
 		return nil
 	}
-	now := time.Now()
+	now := o.now()
 	if now.Sub(o.oldestCommit) < o.cfg.DoneRetention {
 		return nil
 	}
@@ -878,6 +891,8 @@ func (o *Outbox) rewriteLocked(frames []logFrame) error {
 		}
 		return fmt.Errorf("fileoutbox: compact rename: %w", err)
 	}
+	// rename 之后同步目录项，避免掉电丢失这次替换（#228）。
+	syncDir(o.cfg.Dir)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		o.failed = fmt.Errorf("fileoutbox: compact reopen: %w", err)
@@ -927,39 +942,81 @@ func (o *Outbox) evictDoneLocked(now time.Time) {
 // ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
 func (o *Outbox) ExpiredReplies() uint64 { return o.expired.Load() }
 
-// Close 拒绝新效果、排空队列并关闭日志。
+// Close 拒绝新效果、排空队列、sync 并关闭日志；重复调用返回同一个终态结果。
+//
+// #271：Close 是终止操作。worker 会先把已入队效果处理完（含在途 send），
+// 因此 Close 返回后不会再有任何发送；日志的 sync/close 也一定会执行。
+// ctx 只用于报告等待超时，不会放弃在途发送或跳过日志关闭。
 func (o *Outbox) Close(ctx context.Context) error {
 	o.mu.Lock()
-	if o.closed {
+	if o.closing {
+		done := o.closeDone
 		o.mu.Unlock()
-		return nil
+		// 等待第一次 Close 完成：无论 ctx 是否过期，返回后都不再有发送（#271）。
+		<-done
+		o.mu.Lock()
+		err := o.closeErr
+		o.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
 	}
+	o.closing = true
 	o.closed = true
 	o.cond.Broadcast()
 	o.mu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		o.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+
+	// 排空队列并等待所有 worker（含在途发送）退出后再关闭日志。
+	o.wg.Wait()
+
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	err := o.closeFileLocked()
+	o.closeErr = err
+	o.mu.Unlock()
+	close(o.closeDone)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return errors.Join(ctxErr, err)
+	}
+	return err
+}
+
+// closeFileLocked 同步并关闭日志；调用方必须持有 o.mu（#271）。
+func (o *Outbox) closeFileLocked() error {
 	if o.file == nil {
 		if o.failed != nil {
 			return fmt.Errorf("%w: %w", ErrPoisoned, o.failed)
 		}
-		return ErrPoisoned
+		return nil
 	}
-	if err := o.file.Sync(); err != nil {
-		_ = o.file.Close()
-		return err
+	f := o.file
+	o.file = nil
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("fileoutbox: close sync: %w", err)
 	}
-	return o.file.Close()
+	return f.Close()
+}
+
+// removeStaleCompactTemps 删除崩溃或压缩失败遗留的 outbox.log.compact-*（#228）。
+func removeStaleCompactTemps(dir string) {
+	matches, err := filepath.Glob(filepath.Join(dir, "outbox.log.compact-*"))
+	if err != nil {
+		return
+	}
+	for _, path := range matches {
+		_ = os.Remove(path)
+	}
+}
+
+// syncDir 同步目录项，保证 rename 在掉电后仍然可见（#228）。
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 func encodeFrame(typ uint16, payload []byte) []byte {

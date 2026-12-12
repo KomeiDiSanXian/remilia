@@ -729,6 +729,143 @@ func TestRecoverInterruptedCompactionFiles(t *testing.T) {
 	}
 }
 
+// TestWALUncommittedHeadDoesNotBlockReclaim 覆盖 #261：一个永远不提交的早期记录
+// 不能钉住后续已提交记录的回收；配额压力下仍能追加，重启后只重放未提交记录。
+func TestWALUncommittedHeadDoesNotBlockReclaim(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	w.mu.Lock()
+	w.maxBytes = 24 << 10
+	w.compactBytes = 1 << 30 // 关闭提交时压缩，强制走配额回收路径
+	w.mu.Unlock()
+
+	for _, r := range []string{"bad", "ok1", "ok2", "ok3"} {
+		if _, err := w.Append(ctx, largeDelivery(r, 4<<10)); err != nil {
+			t.Fatalf("Append(%s): %v", r, err)
+		}
+	}
+	for _, r := range []string{"ok1", "ok2", "ok3"} {
+		if err := w.Commit(ctx, transport.Receipt(r)); err != nil {
+			t.Fatalf("Commit(%s): %v", r, err)
+		}
+	}
+	w.mu.Lock()
+	reclaimable, reclaimableCount := w.reclaimableLocked()
+	w.mu.Unlock()
+	if reclaimable <= 0 || reclaimableCount != 3 {
+		t.Fatalf("reclaimable = %d/%d, want >0/3 with an uncommitted head", reclaimable, reclaimableCount)
+	}
+
+	// 配额压力：已提交尾部占满配额时必须先回收，而不是 ErrQuotaExceeded。
+	if _, err := w.Append(ctx, largeDelivery("ok4", 4<<10)); err != nil {
+		t.Fatalf("Append at quota with committed tail: %v", err)
+	}
+	if err := w.Commit(ctx, "ok4"); err != nil {
+		t.Fatalf("Commit(ok4): %v", err)
+	}
+	w.mu.Lock()
+	entries, logBytes, limit := len(w.entries), w.logBytes, w.maxBytes
+	receipts := make([]transport.Receipt, 0, len(w.entries))
+	for _, e := range w.entries {
+		receipts = append(receipts, e.delivery.Receipt)
+	}
+	w.mu.Unlock()
+	if entries != 2 || len(receipts) != 2 || receipts[0] != "bad" || receipts[1] != "ok4" {
+		t.Fatalf("entries = %d %v, want [bad ok4] (only the uncommitted head)", entries, receipts)
+	}
+	if logBytes >= limit {
+		t.Fatalf("logBytes = %d, want < quota %d", logBytes, limit)
+	}
+	if stats := w.Stats(); stats.Pending != 1 || stats.Committed != 4 {
+		t.Fatalf("stats = %+v, want pending=1 committed=4", stats)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 重启/重放：只有 bad 仍未提交。
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	if stats := w.Stats(); stats.Pending != 1 || stats.Committed < 4 {
+		t.Fatalf("stats after reopen = %+v, want pending=1 committed>=4", stats)
+	}
+	ch, err := w.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var got []transport.Receipt
+	for d := range ch {
+		got = append(got, d.Receipt)
+	}
+	if len(got) != 1 || got[0] != "bad" {
+		t.Fatalf("replay after reopen = %v, want [bad]", got)
+	}
+}
+
+// TestWALStatsCommittedMonotonic 覆盖 #261：Stats.Committed 是累计计数，
+// 压缩和重开都不能让它回退。
+func TestWALStatsCommittedMonotonic(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	w.mu.Lock()
+	w.compactBytes = 1 << 10
+	w.maxBytes = 1 << 20
+	w.mu.Unlock()
+
+	const n = 40
+	for i := 0; i < n; i++ {
+		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 2<<10)); err != nil {
+			t.Fatalf("Append(r-%d): %v", i, err)
+		}
+	}
+	last := uint64(0)
+	for i := 0; i < n; i++ {
+		if err := w.Commit(ctx, transport.Receipt(fmt.Sprintf("r-%d", i))); err != nil {
+			t.Fatalf("Commit(r-%d): %v", i, err)
+		}
+		got := w.Stats().Committed
+		if got < last {
+			t.Fatalf("Stats.Committed went backwards after commit %d: %d -> %d", i, last, got)
+		}
+		last = got
+	}
+	if last != n {
+		t.Fatalf("Stats.Committed = %d, want %d", last, n)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, err = Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer w.Close()
+	if got := w.Stats().Committed; got < last {
+		t.Fatalf("Stats.Committed after reopen = %d, want >= %d", got, last)
+	}
+	if _, err := w.Append(ctx, delivery("after")); err != nil {
+		t.Fatalf("Append after reopen: %v", err)
+	}
+	if err := w.Commit(ctx, "after"); err != nil {
+		t.Fatalf("Commit after reopen: %v", err)
+	}
+	if got := w.Stats().Committed; got <= last {
+		t.Fatalf("Stats.Committed after new commit = %d, want > %d", got, last)
+	}
+}
+
 func BenchmarkAppendSequential(b *testing.B) {
 	w, err := Open(b.TempDir())
 	if err != nil {

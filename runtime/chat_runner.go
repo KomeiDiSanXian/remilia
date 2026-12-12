@@ -210,26 +210,18 @@ func (s *ChatRunnerSet) notifySpace() {
 }
 
 // Close 拒绝新事件并等待 ready 队列排空。
+//
+// #262：即使 ctx 超时也必须等 worker 真正退出后再返回——调用方在 Close 返回后
+// 会禁用效果通道，提前返回会让仍在执行的 handler 丢失回复。ctx 只用于报告超时。
 func (s *ChatRunnerSet) Close(ctx context.Context) error {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
+	if !s.closed {
+		s.closed = true
+		close(s.closedCh)
+		s.cond.Broadcast()
 	}
-	s.closed = true
-	close(s.closedCh)
-	s.cond.Broadcast()
 	s.mu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	s.wg.Wait()
+	return ctx.Err()
 }

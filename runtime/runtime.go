@@ -79,6 +79,26 @@ type Stats struct {
 	Effects       uint64 `json:"effects"`
 }
 
+// Health 是运行时就绪诊断快照（#267）。
+//
+// Ready 与 Ready() 一致；Reason/LastError 说明最近的 source/启动上下文故障，
+// 供 /readyz 与管理接口定位“进程还活着但入口已经停了”的情况。
+type Health struct {
+	Ready        bool      `json:"ready"`
+	Reason       string    `json:"reason,omitempty"`
+	LastError    string    `json:"last_error,omitempty"`
+	LastErrorAt  time.Time `json:"last_error_at,omitempty"`
+	SourceErrors uint64    `json:"source_errors"`
+}
+
+// healthState 是 Health 的内部可变状态，受 Runtime.mu 保护。
+type healthState struct {
+	reason      string
+	lastError   string
+	lastErrorAt time.Time
+	failures    uint64
+}
+
 // Runtime 是单个账号的运行时。
 type Runtime struct {
 	cfg Config
@@ -99,10 +119,15 @@ type Runtime struct {
 	handlerFails atomic.Uint64
 	effects      atomic.Uint64
 	effectsReady atomic.Bool
-	started      bool
-	stopped      bool
-	prepared     bool
-	active       bool
+	// lifeDone 在 Stop/cleanupStart 时关闭，用于结束 Start 调用方 ctx 的监视协程（#267）。
+	lifeDone chan struct{}
+	started  bool
+	stopped  bool
+	prepared bool
+	active   bool
+	// stopping 表示 Start 失败清理或 Stop 已开始，source 退出不算故障（#267）。
+	stopping bool
+	health   healthState
 }
 
 // New 校验配置并创建 Runtime。
@@ -219,11 +244,53 @@ func (r *Runtime) ReplyPolicy() effect.ReplyPolicy {
 	return r.cfg.ReplyPolicy
 }
 
-// Ready 报告运行时是否已启动且未停止。
+// Ready 报告运行时是否已启动、未停止且入口健康（#267）。
 func (r *Runtime) Ready() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.started && !r.stopped && r.active
+	return r.readyLocked()
+}
+
+// readyLocked 报告运行时是否就绪；调用方必须持有 r.mu。
+func (r *Runtime) readyLocked() bool {
+	return r.started && !r.stopped && r.active && r.health.reason == ""
+}
+
+// Health 返回就绪诊断快照；source/启动上下文故障会使其 Ready=false 并带原因（#267）。
+func (r *Runtime) Health() Health {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Health{
+		Ready:        r.readyLocked(),
+		Reason:       r.health.reason,
+		LastError:    r.health.lastError,
+		LastErrorAt:  r.health.lastErrorAt,
+		SourceErrors: r.health.failures,
+	}
+}
+
+// markUnhealthy 记录入口故障并上报；已停止时忽略，避免 shutdown 噪声（#267）。
+func (r *Runtime) markUnhealthy(reason string, err error) {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	r.health.reason = reason
+	if err != nil {
+		r.health.lastError = err.Error()
+	}
+	r.health.lastErrorAt = time.Now()
+	r.health.failures++
+	r.mu.Unlock()
+	r.report(err)
+}
+
+// stopping 报告 source 退出是否来自正常 Stop/Start 清理（#267）。
+func (r *Runtime) isStopping() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopped || r.stopping || !r.started
 }
 
 // Prepare 只构造插件/校验资源，不连接 source、不启动 outbox worker、不发消息。
@@ -277,6 +344,10 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return errors.New("runtime: already stopped")
 	}
 	r.started = true
+	r.health = healthState{}
+	r.stopping = false
+	lifeDone := make(chan struct{})
+	r.lifeDone = lifeDone
 	r.sourceCtx, r.sourceCancel = context.WithCancel(ctx)
 	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(ctx, r))
 	r.dispatch = make(chan dispatchItem, r.cfg.DispatchQueueSize)
@@ -285,6 +356,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.dispatchWG.Add(1)
 	go r.dispatchLoop(sourceCtx)
 	r.mu.Unlock()
+
+	// #267：Start 调用方的 ctx 被取消时必须显式降级/上报，而不是静默停止入口。
+	if ctx.Done() != nil {
+		go r.watchStartContext(ctx, lifeDone)
+	}
 
 	for _, src := range r.cfg.Sources {
 		if err := src.Connect(sourceCtx); err != nil {
@@ -329,7 +405,14 @@ func (r *Runtime) Start(ctx context.Context) error {
 }
 
 func (r *Runtime) cleanupStart() {
-	r.effectsReady.Store(false)
+	r.mu.Lock()
+	r.stopping = true
+	lifeDone := r.lifeDone
+	r.lifeDone = nil
+	r.mu.Unlock()
+	if lifeDone != nil {
+		close(lifeDone)
+	}
 	r.stopSources()
 	if r.dispatch != nil {
 		close(r.dispatch)
@@ -338,6 +421,8 @@ func (r *Runtime) cleanupStart() {
 	if r.chats != nil {
 		_ = r.chats.Close(context.Background())
 	}
+	// chat 队列排空后才禁用效果，保证残余 handler 的 Emit 不会静默失败（#262）。
+	r.effectsReady.Store(false)
 	if r.chatCancel != nil {
 		r.chatCancel()
 	}
@@ -357,6 +442,7 @@ func (r *Runtime) cleanupStart() {
 	r.started = false
 	r.prepared = false
 	r.active = false
+	r.stopping = false
 	r.mu.Unlock()
 }
 
@@ -407,8 +493,10 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 }
 
 // Stop 停止 source、排空 dispatch/chat 队列并关闭连接。
+//
+// #262：效果通道必须保持可用直到 chat 队列真正排空，否则 shutdown 期间
+// 已排队事件产生的回复会被 ErrNotActive 丢弃，却仍然提交 spool。
 func (r *Runtime) Stop(ctx context.Context) error {
-	r.effectsReady.Store(false)
 	r.mu.Lock()
 	if r.stopped {
 		r.mu.Unlock()
@@ -422,6 +510,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		r.stopped = true
 		r.prepared = false
 		r.mu.Unlock()
+		r.effectsReady.Store(false)
 		var err error
 		if r.cfg.Lifecycle != nil {
 			err = r.cfg.Lifecycle.Stop(ctx)
@@ -443,7 +532,13 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	chatCancel := r.chatCancel
 	chats := r.chats
 	dispatch := r.dispatch
+	lifeDone := r.lifeDone
+	r.lifeDone = nil
 	r.mu.Unlock()
+	if lifeDone != nil {
+		// 先结束 Start ctx 监视，避免 shutdown 被误报为入口故障（#267）。
+		close(lifeDone)
+	}
 
 	if sourceCancel != nil {
 		sourceCancel()
@@ -457,6 +552,8 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if chats != nil {
 		closeErr = chats.Close(ctx)
 	}
+	// 队列排空后再禁用效果，随后才关闭 outbox（#262）。
+	r.effectsReady.Store(false)
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
 		if err := r.cfg.Outbox.Close(ctx); err != nil && closeErr == nil {
 			closeErr = err
@@ -487,20 +584,39 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	return closeErr
 }
 
+// watchStartContext 监视 Start 调用方的 ctx：被取消时把 runtime 标记为不健康（#267）。
+// 入口 goroutine 会随 sourceCtx 停止，这里保证 Ready()/readyz 不会继续为 true。
+func (r *Runtime) watchStartContext(ctx context.Context, lifeDone <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		r.markUnhealthy("start context canceled", fmt.Errorf("runtime: start context canceled: %w", ctx.Err()))
+	case <-lifeDone:
+	}
+}
+
 func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 	defer r.wg.Done()
 	for {
 		select {
 		case <-ctx.Done():
+			if !r.isStopping() {
+				r.markUnhealthy("source context canceled",
+					fmt.Errorf("runtime: source %s: %w", src.Identity().Key(), ctx.Err()))
+			}
 			return
 		default:
 		}
 		deliveries, err := src.Recv(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
+				if !r.isStopping() {
+					r.markUnhealthy("source context canceled",
+						fmt.Errorf("runtime: source %s: %w", src.Identity().Key(), ctx.Err()))
+				}
 				return
 			}
-			r.report(fmt.Errorf("runtime: recv: %w", err))
+			// #267：source 退出后 Ready() 必须变为 false，而不是静默停止入口。
+			r.markUnhealthy("source recv error", fmt.Errorf("runtime: recv: %w", err))
 			return
 		}
 		for _, d := range deliveries {
@@ -573,16 +689,44 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	}
 }
 
+// emitTracker 记录 handler 执行期间的效果入队失败（#262）。
+//
+// 只要 handler 期间有任何 Emit 失败，即使 handler 忽略了该错误并返回 nil，
+// 事件也不能提交：否则回复会被静默丢弃且无法重放。
+type emitTracker struct {
+	inner effect.Emitter
+	mu    sync.Mutex
+	err   error
+}
+
+func (t *emitTracker) Emit(ctx context.Context, e effect.Effect) error {
+	err := t.inner.Emit(ctx, e)
+	if err != nil {
+		t.mu.Lock()
+		if t.err == nil {
+			t.err = err
+		}
+		t.mu.Unlock()
+	}
+	return err
+}
+
+func (t *emitTracker) firstError() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.err
+}
+
 func (r *Runtime) wrapHandler() Handler {
 	return HandlerFunc(func(ctx context.Context, e event.Event) error {
+		tracker := &emitTracker{inner: r}
+		ctx = engine.WithEmitter(ctx, tracker)
 		if err := r.cfg.Handler.Process(ctx, e); err != nil {
-			r.handlerFails.Add(1)
-			if r.cfg.DeadLetter != nil {
-				if dlqErr := r.cfg.DeadLetter(ctx, e, err); dlqErr != nil {
-					r.report(fmt.Errorf("runtime: dead-letter: %w", dlqErr))
-				}
-			}
-			return err
+			return r.failHandler(ctx, e, err)
+		}
+		if err := tracker.firstError(); err != nil {
+			// handler 返回成功但效果入队失败：按 handler 失败处理，交给重放/DLQ（#262）。
+			return r.failHandler(ctx, e, fmt.Errorf("runtime: emit: %w", err))
 		}
 		r.handled.Add(1)
 		if e.DedupKey == "" {
@@ -590,6 +734,17 @@ func (r *Runtime) wrapHandler() Handler {
 		}
 		return r.cfg.Spool.Commit(ctx, transport.Receipt(e.DedupKey))
 	})
+}
+
+// failHandler 记录 handler 错误并写入 DLQ（可选）；返回的错误阻止 spool 提交。
+func (r *Runtime) failHandler(ctx context.Context, e event.Event, err error) error {
+	r.handlerFails.Add(1)
+	if r.cfg.DeadLetter != nil {
+		if dlqErr := r.cfg.DeadLetter(ctx, e, err); dlqErr != nil {
+			r.report(fmt.Errorf("runtime: dead-letter: %w", dlqErr))
+		}
+	}
+	return err
 }
 
 func (r *Runtime) report(err error) {

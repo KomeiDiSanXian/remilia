@@ -380,24 +380,15 @@ func (o *MemoryOutbox) send(e Effect) (err error) {
 func (o *MemoryOutbox) ExpiredReplies() uint64 { return o.expired.Load() }
 
 // Close 拒绝新效果并等待已入队效果处理完。
+//
+// #284：stopLocked 在生命周期 ctx 被取消时也会把 closed 置位；Close 不能因此
+// 直接返回，必须等待 worker（含在途 send）退出，保证返回后不再有任何发送。
+// ctx 只用于报告等待超时，不会放弃在途发送。
 func (o *MemoryOutbox) Close(ctx context.Context) error {
 	o.mu.Lock()
-	if o.closed {
-		o.mu.Unlock()
-		return nil
-	}
 	o.closed = true
 	o.cond.Broadcast()
 	o.mu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		o.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	o.wg.Wait()
+	return ctx.Err()
 }
