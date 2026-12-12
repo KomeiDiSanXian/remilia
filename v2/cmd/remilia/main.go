@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -352,11 +353,13 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	sched := scheduler.New(scheduler.WithOnError(func(name string, err error) {
 		log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
 	}))
+	emitter := &lazyEmitter{}
 	host, err := plugin.NewHost(plugin.HostConfig{
 		Scope:     plugin.ScopeAccount,
 		Account:   &account,
 		Registry:  registry,
 		Resolver:  resolver,
+		Emitter:   emitter,
 		Engine:    eng,
 		State:     st,
 		FSM:       fsmMgr,
@@ -496,6 +499,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		_ = closeSpool()
 		return nil, err
 	}
+	emitter.Set(rt)
 	return rt, nil
 }
 
@@ -721,4 +725,26 @@ func buildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event,
 		return nil, nil, err
 	}
 	return f.Append, f.Close, nil
+}
+
+// lazyEmitter 允许插件在 Runtime 创建前拿到 Emitter，Runtime 就绪后再绑定。
+type lazyEmitter struct {
+	mu     sync.RWMutex
+	target effect.Emitter
+}
+
+func (l *lazyEmitter) Set(e effect.Emitter) {
+	l.mu.Lock()
+	l.target = e
+	l.mu.Unlock()
+}
+
+func (l *lazyEmitter) Emit(ctx context.Context, e effect.Effect) error {
+	l.mu.RLock()
+	target := l.target
+	l.mu.RUnlock()
+	if target == nil {
+		return runtime.ErrNotActive
+	}
+	return target.Emit(ctx, e)
 }
