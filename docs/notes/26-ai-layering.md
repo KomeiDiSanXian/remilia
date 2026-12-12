@@ -1,5 +1,8 @@
 # 26 — AI 插件分层：职责边界、语义过载与 Decision 层
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **⚠️ 历史设计稿。** 本文是 11 子包拆分**之前**的目标分层设计，文中的文件路径
 > （`builtin/ai/tool.go`、`select.go`、`toolset.go`、`rag.go`、`tool_context.go`、
 > `context_pipeline.go` 等）与"实现留在单个 `ai` 包内"的前提都已失效，§三 的落地

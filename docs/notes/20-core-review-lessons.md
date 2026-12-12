@@ -1,5 +1,8 @@
 # 20 — Core 深度复查实录：并发缺陷的八个模式
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 2026-07-26 对 `core/{engine,context,fsm,permission}` 全部非测试源码做了一次逐行
 > 复查，确认了约 20 项缺陷，两轮修复后 `go test -race ./...` 全量通过。
 > 这篇笔记不罗列修复清单（见 CHANGELOG [Unreleased]），而是提炼**缺陷背后可复用的

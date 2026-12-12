@@ -1,5 +1,8 @@
 # 命令系统——双索引 O(1) 路由 + 前缀树补全
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **ZeroBot 基因**：ZeroBot 通过 `CommandRule("cmd")` 将命令匹配混入普通 Rule 中，与其他 Matcher 一起线性扫描。Remilia 引入 `commandIndex` 独立索引 + Trie 前缀树，将命令路由从 O(n) 降至 O(1)。参阅 [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md#44-rule规则)。
 
 ## 架构概览

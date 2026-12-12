@@ -1,5 +1,8 @@
 # 多平台适配器体系——平台无关的事件驱动抽象
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > **ZeroBot 基因**：这是 Remilia 与 ZeroBot 最大的结构性差异。ZeroBot 是 QQ/OneBot 单平台框架，`Event` 字段直接对应 OneBot JSON。多平台抽象是 Remilia 从"借鉴"走向"超越"的最关键一步。参阅 [`11-zerobot-inspiration.md`](11-zerobot-inspiration.md#34-关键分叉点-③平台抽象)。
 
 ## 设计动机

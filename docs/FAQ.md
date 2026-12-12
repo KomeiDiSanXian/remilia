@@ -1,110 +1,90 @@
-# 常见问题 (FAQ)
+# v2 常见问题（FAQ）
 
-> **状态：历史（v1）**。本文描述 v1 的 `cmd/bot`、`api/`、插件系统与 updater，不适用于 `master`/v2。
-> v2 文档见 [文档首页](README.md) / [v2 快速开始](v2/getting-started.md)。
+> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
 
-本文档汇集部署、配置、插件开发与故障排除中的高频问题。
+## 部署
 
-## 🚀 部署
+### 如何启动 v2？
 
-### 如何部署一个 Remilia 机器人？
+```bash
+cp config.example.yaml config.v2.yaml
+go run ./cmd/remilia --config=config.v2.yaml --check
+go run ./cmd/remilia --config=config.v2.yaml
+```
 
-1. 克隆仓库：`git clone https://github.com/KomeiDiSanXian/remilia.git`
-2. 参考 `cmd/bot/`（完整可运行的 Bot 示例）与 `cmd/bot/config.default.yaml` 编写配置
-3. 构建：`go build ./...`（或参考 [快速开始](01-getting-started/GETTING_STARTED.md) 以库方式集成）
-4. 运行并查看日志确认平台连接成功
+完整步骤见 [v2 快速开始](v2/getting-started.md)。
 
-### 有什么运行要求？
+### 配置文件在哪？
 
-- **Go 1.27+**（框架与 `cmd/bot` 均要求）
-- Linux / Windows / macOS 均可运行；Windows 下存在大量专项适配（updater 进程管理、控制台等），行为与 Unix 等价
-- 无强制数据库要求：内存态插件（antispam/stats 等）可选对接 LevelDB 持久化
+默认 `config.v2.yaml`；完整示例是仓库根目录的 `config.example.yaml`。v1 的 `config.yaml`/`cmd/bot/config.default.yaml` 不适用于 v2。
 
-### 多实例部署需要注意什么？
+### 为什么 `--check` 报 unknown field？
 
-同一 `data/` 目录被多个实例共用时，使用 LevelDB 的插件（antispam、stats 等）会互相抢占数据库锁，报 `The process cannot access the file because it is being used by another process`。
+v2 使用严格字段校验；v1 的 `bot/log/retry/middleware/dead_letter/engine/tracing/pprof/api` 都不在 v2 schema 里。按 `--check` 的报错删掉/改写字段，参考 [v2 配置](02-user-guides/CONFIGURATION_QUICKREF.md)。
 
-每个实例必须使用**独立的 data 目录**。
+### 支持哪些平台？
 
-### Windows 上更新后新进程没有起来？
+OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、Satori、Discord、QQ 官方（webhook/WS gateway）、企业微信（长连接/webhook）、Terminal。
 
-若启动器/终端把进程放入带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object，父进程退出时会连带杀死子进程。updater 已携带 `CREATE_BREAKAWAY_FROM_JOB` 尝试脱离（不允许脱离时自动回退，行为不劣化）。
+### 多账号怎么配？
 
-另外注意：**不要**将 updater 的 `child_console` 配置为继承父进程控制台（曾导致子进程被连带终止），推荐 `child_console: "new"` 或 `"file"`。
+`accounts[]` 里每个账号一个 `AccountRef` + 平台块 + 独立 `spool_dir`/`outbox_dir`/`state_dir`。同一账号不能让 v1/v2 同时消费。
 
-### 更新后新进程日志不可见？
+### 数据目录可以放 v1 的 `data/` 吗？
 
-将 `plugins.updater.child_console` 配置为 `"new"`（独立控制台窗口）或 `"file"`（输出重定向到 `data/updater/child.log`），并配合 `log.file` 落盘。
+不可以。v2 使用 `data/v2/...`；与 v1 的 `data/` 混用会导致格式/锁/回滚问题。
 
-## ⚙️ 配置
+### HA 需要什么？
 
-### 配置文件在哪？格式是什么？
+跨机 HA：严格 lease（etcd 或 K8s）+ Redis spool + Redis outbox；单机多进程用 file lease。`file` outbox 仍有跨机丢失/重复窗口。
 
-YAML 格式。`cmd/bot/config.default.yaml` 是完整参考；以库方式集成时在 Bot 组装中传入配置（参见 [工厂函数指南](02-user-guides/FACTORY_FUNCTIONS_GUIDE.md)）。
+## 权限与插件
 
-### 配置支持热更新吗？
+### 为什么群管理员不能执行 `/perm`？
 
-支持。fsnotify 监听配置文件变更，Bridge 推模式实时推送；中间件（限流/熔断/降级阈值等）支持热更新阈值。详见 [配置热更新](02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md)。
+群主/群管理员只获得当前会话的 `chat-admin`，可执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs）需要配置的 owner/admin 或 `/perm grant`。
 
-### 环境变量可以覆盖配置吗？
+### 如何启用/禁用插件？
 
-可以，YAML + 环境变量双通道，环境变量优先（详见 [配置快速参考](02-user-guides/CONFIGURATION_QUICKREF.md)）。
+`plugins.<name>.enabled: false` 禁用；运行期用 `/admin disable|enable|reload` 或 `/plugin off|on`（按会话）。插件键是 manifest 名，不是目录名（例如 `i18n`，不是 `lang`）。
 
-### QQ 平台用 webhook 还是 websocket？
+### 有哪些内置插件？
 
-两者都支持：`qq.NewWebhookServerAdapter`（HTTP 回调）或 websocket 适配器。webhook 模式需要公网可达的 HTTPS 回调地址。
+当前 24 个，见 [v2 内置插件](v2/builtin-plugins.md)。以 `builtin/` 和 `/help` 为准。
 
-## 🔌 插件开发
+### 支持 WASM / AI / Dashboard 吗？
 
-### 如何开始写一个插件？
+- WASM/process：只有 Manifest 声明，运行时未实现（#186）。
+- AI/MCP/Knowledgebase：未移植（#188）。
+- 写 API/Dashboard：未实现（#187）；当前 admin 只读。
 
-参考 [插件开发指南](06-plugins/PLUGIN_DEVELOPMENT_GUIDE.md)：函数式 `plugin.Descriptor` + `Setup` 中注册命令/Matcher，无需继承。
+## 运维
 
-### 插件之间如何共享服务和通信？
+### 如何看健康/指标？
 
-- **服务共享**：Setup 返回值自动注入容器，其他插件通过 `ctx.Service[T]` 获取；依赖用 `Deps`/`OptionalDeps` 声明（决定加载顺序与重载级联）
-- **事件通信**：`ctx.EventBus` 发布/订阅，订阅推荐 `ctx.Scope().Subscribe`（插件卸载自动清理）
+配置 `admin.listen` 后访问 `/healthz`、`/readyz`、`/api/v1/accounts|leases|shards`、`/metrics`；非回环监听必须配 `admin.token`。见 [v2 管理 API](02-user-guides/API_SERVER.md)。
 
-### 热重载对插件有什么要求？
+### DLQ 怎么处理？
 
-默认 `ReloadUnloadLoad` 策略（卸载再加载）；无状态插件可声明 `ReloadBlueGreen`（零停机）。需要状态迁移时实现 `SaveState/RestoreState` + `MigrateState`。详见 [插件开发指南](06-plugins/PLUGIN_DEVELOPMENT_GUIDE.md)。
+Redis outbox 的重试耗尽效果在 `{a:<tenant>/<platform>/<account>}:ob:dlq`；用 `remilia-dlq --list` / `--requeue=<stream-id>` 人工处理。handler 失败在 `dlq.enabled: true` 时写 `data/v2/.../dlq/handler.jsonl`。
 
-### 可以用其他语言写插件吗？
+### 为什么回复重复？
 
-可以。WASM 插件支持 TinyGo / Rust / C，经 wazero 沙箱隔离，见 [WASM 插件开发](06-plugins/wasm-plugin-development.md)。
+v2 是 at-least-once；崩溃窗口可能重放。`DedupKey` 是入口去重依据；Redis outbox 的 `sent:` 去重抑制“已发送但 commit 丢失”的重放，但 `Send→Mark` 之间崩溃仍可能重复。
 
-### 为什么我的插件在注册时提示依赖未找到？
+### 如何迁移 v1 账号？
 
-`Deps` 中声明的插件必须在同一批注册或已加载；可选依赖请用 `OptionalDeps` + `TryService`。第三方插件不会被自动探测执行（依赖推断对其为纯静态）。
+见 [v1 → v2 迁移](02-user-guides/V2_MIGRATION.md)。先确认平台/插件在覆盖范围内；ACL 白名单（#165）、自定义角色（#166）、messagelog 查询（#167）等仍有缺口。
 
-## 🛠️ 故障排除
+## 已知问题
 
-### 如何查看日志？
+- #181：FSM/filestore 性能目标未完成。
+- #228：outbox 去重/日志保留的回归测试在 Windows 上不稳定。
+- #247：`TestDoneRetentionCompactsLog` 时序测试。
 
-zerolog 结构化日志输出到 stdout（终端），配置 `log.file` 后同时落盘。WASM/插件内部错误会带插件名前缀。
+验收状态见 #243；文档问题见 #254。
 
-### 健康检查如何确认 Bot 正常？
+## 其他
 
-启动健康 HTTP 端点（默认端口见配置），`/health` 返回多层级健康状态（Bot / Adapter / DLQ）；开启 pprof 后可进一步排查性能问题。
-
-### QQ 平台用 webhook 还是 websocket？
-
-两者都支持：`qq.NewWebhookServerAdapter`（HTTP 回调）或 websocket 适配器（`qq` 包 v1.25.0 起）。
-
-- **webhook 模式**：需要公网可达的 HTTPS 回调地址；回调采用签名校验（`X-Signature`），事件回包必须按协议返回 `op=12`（HTTP Callback ACK），否则平台视为投递未确认而重试
-- **websocket 模式**：由机器人主动建立长连接，无需公网入口，适合内网/无固定公网 IP 的部署
-
-### QQ 平台按钮回调不稳定？
-
-已知问题：QQ webhook 模式下互动回调（type=1）可能不被投递；即便投递成功，事件延迟也可能挤占 3 秒回应窗口，客户端仍显示"请求第三方失败"。内置插件（如 about 的"查看命令列表"、ai 的"重新生成/清空会话"）在 QQ 上使用指令按钮（type=2，点击自动发送文本命令）规避；自研插件请避免依赖 QQ 互动回调。
-
-### 命令没有响应？
-
-1. 确认命令前缀（默认 `/`）与命令名正确
-2. 群消息需 @机器人 或匹配 `OnMentionedBotOrNoMentions` 规则
-3. 检查中间件链是否拦截（限流/黑名单/ACL）
-4. 查看日志中 matcher 匹配与权限判定记录
-
-### 更多问题？
-
-先在 [故障排除](01-getting-started/TROUBLESHOOTING.md) 与 [最佳实践](02-user-guides/BEST_PRACTICES.md) 中查找；仍无法解决请提交 [GitHub Issue](https://github.com/KomeiDiSanXian/remilia/issues)（附日志与复现步骤）。
+- 有 v2 正式发布产物吗？当前没有 v2 tag；`remilia-v2.0.0` 之前从源码运行。
+- 如何报告问题？提交 [GitHub Issue](https://github.com/KomeiDiSanXian/remilia/issues)，附 `--check`、平台、版本/commit 和日志。

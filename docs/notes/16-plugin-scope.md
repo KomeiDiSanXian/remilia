@@ -1,5 +1,8 @@
 # PluginScope——插件级资源追踪与级联清理
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 受 Koishi `ctx.plugin()` 启发。每个 Scope 独立追踪其创建的所有资源，
 > 卸载时自动逆序级联清理。无需在 Teardown 中手动取消订阅。
 

@@ -12,6 +12,12 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v1 → v2 迁移与灰度](./02-user-guides/V2_MIGRATION.md) — 单账号切换、回滚、HA
 - [v2 切换/回滚演练](./02-user-guides/V2_CUTOVER_DRILL.md) — 演练步骤与证据清单
 - [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
+- [v2 常见问题](./FAQ.md) — 部署/权限/插件/运维高频问题
+- [部署示例（deploy/v2）](https://github.com/KomeiDiSanXian/remilia/blob/master/deploy/v2/README.md) — compose/systemd 示例与已知问题
+
+### v2 架构
+
+- [v2 架构总览](./v2/architecture.md) — 包地图、事件路径、HA/租约、state、插件宿主、失败语义
 
 ### 版本与发布
 
@@ -30,8 +36,11 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 
 ### 插件
 
+- [v2 插件开发指南](./v2/plugin-development.md) — Manifest/Descriptor/Host/Context
+- [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口
+- [v2 命令系统](./v2/command-system.md) — Definition/Parse/OnDefinition
+- [v2 Cookbook](./07-cookbook/COOKBOOK.md) — 命令/定时/状态/去重/FSM 配方
 - [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 24 个 builtin 插件的命令/配置入口
-- v2 插件开发指南（Manifest/Host/Context）正在重写；当前以 `plugin/` 源码和 `/help` 为准
 
 ### 性能
 
@@ -46,18 +55,12 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 以下页面描述 `v1-archived`，不适用于 `master`/v2。保留用于迁移对照与设计历史。
 
 - [v1 快速开始](./01-getting-started/GETTING_STARTED.md)
-- [v1 用户指南索引](./02-user-guides/README.md)
-- [v1 插件索引](./06-plugins/README.md)
 - [v1 架构索引](./03-architecture/README.md)
 - [v1 性能报告](./05-performance/PERFORMANCE_REPORT.md)
-- [v1 插件 Cookbook](./07-cookbook/COOKBOOK.md)
 - [架构笔记索引](./notes/README.md)
-- [v1 API 服务器](./02-user-guides/API_SERVER.md)（v2 只读管理面见根 README）
-- [v1 平台能力矩阵](./02-user-guides/PLATFORM_CAPABILITIES.md)（v2 接口为 `transport/`，待重写）
 - [v1 配置热更新](./02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md)（v2 计划中，见 #179）
 - [v1 链路追踪](./02-user-guides/tracing.md)（v2 计划中，见 #233）
 - [v1 WASM 插件](./06-plugins/wasm-plugin-development.md)（v2 计划中，见 #186）
-- [v1 常见问题](./FAQ.md)
 
 ## 📌 文档状态约定
 

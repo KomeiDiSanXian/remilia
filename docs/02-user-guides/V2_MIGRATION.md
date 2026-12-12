@@ -153,8 +153,10 @@ ha:
   v1 的自定义 Role/Level/Provider 尚未等价移植（详见 40 审计）。群主/群管理员只获得当前会话的
   chat-admin；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的配置仍是
   账号级 state，因此其管理命令保持账号级 admin（#259）。
+- ACL 用户白名单模式尚未实现（#165）；v1 白名单账号导入会中止并给出报告，不会静默变成 allow-all（#264）。
 - admin API 只读；没有配置热更新、灰度 API、Dashboard。
 - config 热重载、tracing/pprof/coredump 仍未移植。
+- 当前没有 v2 正式 tag；发布产物在 `remilia-v2.0.0` 之后可用，现阶段从源码运行。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
   做初步检查（可选）。
 
