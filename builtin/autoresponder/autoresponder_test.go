@@ -1,102 +1,115 @@
-package autoresponder_test
+package autoresponder
 
 import (
+	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/KomeiDiSanXian/remilia/builtin/autoresponder"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 )
 
-func TestNewPlugin(t *testing.T) {
-	p := autoresponder.NewPlugin()
-	if p == nil {
-		t.Fatal("NewPlugin returned nil")
+type emitter struct{ texts []string }
+
+func (e *emitter) Emit(_ context.Context, eff effect.Effect) error {
+	for _, seg := range eff.Message.Segments {
+		e.texts = append(e.texts, seg.Text)
+	}
+	return nil
+}
+
+func eventFor(text string, role event.GroupRole) event.Event {
+	return event.Event{
+		ID: "e", DedupKey: "d", Kind: event.KindGroupMessage, Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a",
+		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "u", GroupRole: role},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
 	}
 }
 
-func TestMatchExact(t *testing.T) {
-	p := autoresponder.NewPlugin()
-	// Use the match function directly
-	// Rules are typically added via the command handler, so we test Match with empty rules
-	matches := p.Match("hello")
-	if len(matches) != 0 {
-		t.Errorf("expected no matches for empty rules, got %d", len(matches))
+func newEngineHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Host) {
+	t.Helper()
+	reg := plugin.NewRegistry()
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+		State:  mustStore(t),
+		Config: map[string]map[string]any{"autoresponder": cfg},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	return eng, h
+}
+
+func mustStore(t *testing.T) *filestore.Store {
+	t.Helper()
+	st, err := filestore.Open(filestore.Config{Dir: filepath.Join(t.TempDir(), "state")})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	return st
+}
+
+func TestKeywordReply(t *testing.T) {
+	eng, _ := newEngineHost(t, map[string]any{"rules": map[string]any{"hello": "hi there", "hello world": "long first"}})
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	if err := eng.Process(ctx, eventFor("well hello world!", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if len(em.texts) != 1 || em.texts[0] != "long first" {
+		t.Fatalf("texts = %+v", em.texts)
+	}
+	em.texts = nil
+	if err := eng.Process(ctx, eventFor("/hello", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process slash: %v", err)
+	}
+	if len(em.texts) != 0 {
+		t.Fatalf("slash command replied: %+v", em.texts)
 	}
 }
 
-func TestMatchModeString(t *testing.T) {
-	tests := []struct {
-		mode autoresponder.MatchMode
-		want string
-	}{
-		{autoresponder.MatchExact, "精确"},
-		{autoresponder.MatchContains, "包含"},
-		{autoresponder.MatchPrefix, "前缀"},
-		{autoresponder.MatchRegex, "正则"},
+func TestAutoManage(t *testing.T) {
+	eng, h := newEngineHost(t, nil)
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	if err := eng.Process(ctx, eventFor("/auto add ping pong", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process: %v", err)
 	}
-	for _, tt := range tests {
-		got := tt.mode.String()
-		if got != tt.want {
-			t.Errorf("MatchMode(%d).String() = %q, want %q", tt.mode, got, tt.want)
-		}
+	if len(em.texts) != 1 || !strings.Contains(em.texts[0], "权限不足") {
+		t.Fatalf("denied = %+v", em.texts)
 	}
-}
-
-func TestMatchModeUnknown(t *testing.T) {
-	var m autoresponder.MatchMode = 99
-	if m.String() != "未知" {
-		t.Errorf("expected %q, got %q", "未知", m.String())
+	em.texts = nil
+	if err := eng.Process(ctx, eventFor("/auto add ping pong", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("Process: %v", err)
 	}
-}
-
-func TestCheckCooldownNoRules(t *testing.T) {
-	p := autoresponder.NewPlugin()
-	if !p.CheckCooldown("nonexistent", "user1") {
-		t.Error("expected true for nonexistent rule/user")
+	inst, _ := h.Get("autoresponder")
+	if _, ok := inst.(*Plugin).rules["ping"]; !ok {
+		t.Fatal("rule not added")
 	}
-}
-
-func TestDescriptor(t *testing.T) {
-	d := autoresponder.New()
-	if d == nil {
-		t.Fatal("New returned nil")
+	em.texts = nil
+	if err := eng.Process(ctx, eventFor("say ping", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process ping: %v", err)
 	}
-	if d.Name != "autoresponder" {
-		t.Errorf("expected name %q, got %q", "autoresponder", d.Name)
-	}
-	if d.Meta == nil {
-		t.Fatal("Meta is nil")
-	}
-	if d.Meta.Description != "关键词触发自动回复" {
-		t.Errorf("unexpected description: %q", d.Meta.Description)
-	}
-	if !d.Privileged {
-		t.Error("expected Privileged to be true")
-	}
-}
-
-func TestNewPluginDescriptor(t *testing.T) {
-	d := autoresponder.NewPlugin().Descriptor()
-	if d.Name != "autoresponder" {
-		t.Errorf("expected name %q, got %q", "autoresponder", d.Name)
-	}
-}
-
-func TestNewPluginWithOptions(t *testing.T) {
-	p := autoresponder.NewPlugin(autoresponder.WithStore(t.TempDir()), autoresponder.WithPrefix("!"))
-	if p == nil {
-		t.Fatal("NewPlugin with options returned nil")
-	}
-}
-
-func TestMatchExactMatch(t *testing.T) {
-	p := autoresponder.NewPlugin()
-	_ = p // Matching requires rules which are added via handlers
-}
-
-func TestMiddlewareNoCommand(t *testing.T) {
-	p := autoresponder.NewPlugin()
-	mw := p.Middleware()
-	if mw == nil {
-		t.Fatal("Middleware returned nil")
+	if len(em.texts) != 1 || em.texts[0] != "pong" {
+		t.Fatalf("texts = %+v", em.texts)
 	}
 }

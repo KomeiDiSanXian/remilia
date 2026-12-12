@@ -1,77 +1,109 @@
-package keywordfilter_test
+package keywordfilter
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 
-	"github.com/KomeiDiSanXian/remilia/builtin/keywordfilter"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 )
 
-func TestKeywordFilter_Check(t *testing.T) {
-	p := keywordfilter.NewPlugin(keywordfilter.Config{
-		Keywords: []string{"bad", "evil"},
+type emitter struct{ effects []effect.Effect }
+
+func (e *emitter) Emit(_ context.Context, eff effect.Effect) error {
+	e.effects = append(e.effects, eff)
+	return nil
+}
+
+func msgEvent(text string, role event.GroupRole) event.Event {
+	return event.Event{
+		ID: "e", DedupKey: "d", NativeID: "42", Kind: event.KindGroupMessage, Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a",
+		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "u", GroupRole: role},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
+	}
+}
+
+func newHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Host) {
+	t.Helper()
+	st, err := filestore.Open(filestore.Config{Dir: filepath.Join(t.TempDir(), "s")})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	reg := plugin.NewRegistry()
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
+		Config: map[string]map[string]any{"keywordfilter": cfg},
 	})
-
-	if got := p.Check("this is a bad message"); got != "bad" {
-		t.Fatalf("expected 'bad', got %q", got)
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
 	}
-	if got := p.Check("clean message"); got != "" {
-		t.Fatalf("expected no match, got %q", got)
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	return eng, h
+}
+
+func TestKeywordFilterDeletes(t *testing.T) {
+	eng, _ := newHost(t, map[string]any{"words": []any{"spam"}})
+	em := &emitter{}
+	if err := eng.Process(engine.WithEmitter(context.Background(), em), msgEvent("buy spam now", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if len(em.effects) != 1 || em.effects[0].Action != effect.ActionDelete || em.effects[0].Message.MessageID != "42" {
+		t.Fatalf("effects = %+v", em.effects)
+	}
+	em.effects = nil
+	if err := eng.Process(engine.WithEmitter(context.Background(), em), msgEvent("hello", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process clean: %v", err)
+	}
+	if len(em.effects) != 0 {
+		t.Fatalf("clean effects = %+v", em.effects)
 	}
 }
 
-func TestKeywordFilter_CaseInsensitive(t *testing.T) {
-	p := keywordfilter.NewPlugin(keywordfilter.Config{
-		Keywords:      []string{"spam"},
-		CaseSensitive: false,
-	})
-
-	if got := p.Check("This is SPAM!"); got == "" {
-		t.Fatal("case-insensitive match should work")
+func TestKeywordFilterReplyAndManage(t *testing.T) {
+	eng, h := newHost(t, map[string]any{"action": "reply", "reply": "blocked"})
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	if err := eng.Process(ctx, msgEvent("/filter add bad", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("Process add: %v", err)
 	}
-}
-
-func TestKeywordFilter_PatternMatch(t *testing.T) {
-	p := keywordfilter.NewPlugin(keywordfilter.Config{
-		Patterns: []string{`\d{4}-\d{4}-\d{4}-\d{4}`}, // credit card-like
-	})
-
-	if got := p.Check("card: 1234-5678-9012-3456"); got == "" {
-		t.Fatal("pattern match should work")
+	inst, _ := h.Get("keywordfilter")
+	if _, ok := inst.(*Plugin).words["bad"]; !ok {
+		t.Fatal("word not added")
 	}
-}
-
-func TestKeywordFilter_AddRemoveKeyword(t *testing.T) {
-	p := keywordfilter.NewPlugin(keywordfilter.Config{})
-
-	p.AddKeyword("newkw")
-	if p.KeywordCount() != 1 {
-		t.Fatal("should have 1 keyword after add")
+	em.effects = nil
+	if err := eng.Process(ctx, msgEvent("bad words", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process filter: %v", err)
 	}
-
-	p.RemoveKeyword("newkw")
-	if p.KeywordCount() != 0 {
-		t.Fatal("should have 0 keywords after remove")
+	if len(em.effects) != 1 || em.effects[0].Action != effect.ActionSend || em.effects[0].Message.Segments[0].Text != "blocked" {
+		t.Fatalf("effects = %+v", em.effects)
 	}
-}
-
-func TestKeywordFilter_AddPattern(t *testing.T) {
-	p := keywordfilter.NewPlugin(keywordfilter.Config{})
-
-	if err := p.AddPattern(`\d+`); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	em.effects = nil
+	if err := eng.Process(ctx, msgEvent("/filter off", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("Process off: %v", err)
 	}
-	if p.PatternCount() != 1 {
-		t.Fatal("should have 1 pattern")
+	em.effects = nil
+	if err := eng.Process(ctx, msgEvent("bad words", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process after off: %v", err)
 	}
-
-	if err := p.AddPattern(`[invalid`); err == nil {
-		t.Fatal("invalid regex should return error")
-	}
-}
-
-func TestKeywordFilter_Descriptor(t *testing.T) {
-	desc := keywordfilter.New(keywordfilter.Config{Keywords: []string{"test"}})
-	if desc == nil || desc.Name != "keywordfilter" {
-		t.Fatal("invalid descriptor")
+	if len(em.effects) != 0 {
+		t.Fatalf("effects after off = %+v", em.effects)
 	}
 }

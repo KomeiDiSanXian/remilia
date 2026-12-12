@@ -1,107 +1,103 @@
-package antispam_test
+package antispam
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"github.com/KomeiDiSanXian/remilia/builtin/antispam"
-	"github.com/KomeiDiSanXian/remilia/core/context"
-	"github.com/KomeiDiSanXian/remilia/testbot"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 )
 
-// antispam.Plugin 的初始化全在 NewPlugin() 中完成（不依赖 Setup），
-// 直接构造即可，无需走 manager 注册流程。
-func newAntiSpamPlugin(cfg antispam.Config) *antispam.Plugin {
-	return antispam.NewPlugin(cfg)
+type emitter struct{ effects []effect.Effect }
+
+func (e *emitter) Emit(_ context.Context, eff effect.Effect) error {
+	e.effects = append(e.effects, eff)
+	return nil
 }
 
-// makeC2CCtxPlatform 使用平台无关路径创建测试 Context（推荐）
-func makeC2CCtxPlatform(userID string) *context.Context {
-	event := testbot.MakePlatformC2CEvent(userID, "test")
-	return context.NewContextFromEvent(event, nil)
-}
-
-// makeC2CCtx 使用平台无关路径创建测试 Context
-func makeC2CCtx(userID string) *context.Context {
-	event := testbot.MakePlatformC2CEvent(userID, "test")
-	return context.NewContextFromEvent(event, nil)
-}
-
-func TestAntiSpam_Ban_Unban(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.DefaultConfig())
-	p.Ban("uid1", 1*time.Hour)
-	if !p.IsBanned("uid1") {
-		t.Error("user should be banned")
-	}
-	p.Unban("uid1")
-	if p.IsBanned("uid1") {
-		t.Error("user should not be banned after Unban")
+func ev(chat, user, text string, role event.GroupRole) event.Event {
+	return event.Event{
+		ID: "e", DedupKey: "d", NativeID: "m1", Kind: event.KindGroupMessage, Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a",
+		Chat: event.Chat{ID: chat, IsGroup: true}, Sender: event.User{ID: user, GroupRole: role},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
 	}
 }
-func TestAntiSpam_BanExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := newAntiSpamPlugin(antispam.DefaultConfig())
-		p.Ban("uid_exp", 30*time.Millisecond)
-		if !p.IsBanned("uid_exp") {
-			t.Error("user should be banned initially")
-		}
-		time.Sleep(50 * time.Millisecond)
-		if p.IsBanned("uid_exp") {
-			t.Error("ban should have expired")
-		}
+
+func newHost(t *testing.T) (*engine.Engine, *plugin.Host) {
+	t.Helper()
+	st, err := filestore.Open(filestore.Config{Dir: filepath.Join(t.TempDir(), "s")})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	reg := plugin.NewRegistry()
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
+		Config: map[string]map[string]any{"antispam": {"limit": 2, "window": "1m"}},
 	})
-}
-func TestAntiSpam_PermanentBan(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.DefaultConfig())
-	p.Ban("uid_perm", 0)
-	if !p.IsBanned("uid_perm") {
-		t.Error("permanent ban should hold")
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
 	}
-}
-
-// TestAntiSpam_Rule_BlocksBanned_Platform tests the Rule using the platform-agnostic path.
-func TestAntiSpam_Rule_BlocksBanned_Platform(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.Config{UserRate: 100, UserBurst: 100})
-	rule := p.Rule()
-	p.Ban("banned_user", 1*time.Hour)
-	if rule(makeC2CCtxPlatform("banned_user")) {
-		t.Error("rule should block banned user (platform path)")
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	return eng, h
 }
 
-// TestAntiSpam_Rule_AllowsNormal_Platform tests normal users pass via platform-agnostic path.
-func TestAntiSpam_Rule_AllowsNormal_Platform(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.Config{UserRate: 100, UserBurst: 100})
-	rule := p.Rule()
-	if !rule(makeC2CCtxPlatform("normal_user")) {
-		t.Error("normal user should be allowed (platform path)")
+func TestAntispamDeletesAndWarns(t *testing.T) {
+	eng, h := newHost(t)
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	for i := 0; i < 3; i++ {
+		if err := eng.Process(ctx, ev("g", "u1", "spam", event.GroupRoleMember)); err != nil {
+			t.Fatalf("Process %d: %v", i, err)
+		}
 	}
-}
+	var deletes, replies int
+	for _, eff := range em.effects {
+		switch eff.Action {
+		case effect.ActionDelete:
+			deletes++
+		case effect.ActionSend:
+			replies++
+		}
+	}
+	if deletes != 1 || replies != 1 {
+		t.Fatalf("effects = %+v", em.effects)
+	}
 
-func TestAntiSpam_Rule_BlocksBanned(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.Config{UserRate: 100, UserBurst: 100})
-	rule := p.Rule()
-	p.Ban("banned_user", 1*time.Hour)
-	if rule(makeC2CCtx("banned_user")) {
-		t.Error("rule should block banned user")
+	// 关闭后不再处理。
+	em.effects = nil
+	if err := eng.Process(ctx, ev("g", "admin", "/antispam off", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("off: %v", err)
 	}
-}
-func TestAntiSpam_Rule_AllowsNormal(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.Config{UserRate: 100, UserBurst: 100})
-	rule := p.Rule()
-	if !rule(makeC2CCtx("normal_user")) {
-		t.Error("normal user should be allowed")
+	em.effects = nil
+	for i := 0; i < 3; i++ {
+		if err := eng.Process(ctx, ev("g", "u2", "spam", event.GroupRoleMember)); err != nil {
+			t.Fatalf("post-off %d: %v", i, err)
+		}
 	}
-}
-func TestAntiSpam_Rule_RateLimits(t *testing.T) {
-	p := newAntiSpamPlugin(antispam.Config{UserRate: 1, UserBurst: 1})
-	rule := p.Rule()
-	ctx := makeC2CCtxPlatform("rl_user")
-	if !rule(ctx) {
-		t.Error("first call should be allowed")
+	for _, eff := range em.effects {
+		if eff.Action == effect.ActionDelete {
+			t.Fatalf("delete after off: %+v", em.effects)
+		}
 	}
-	if rule(ctx) {
-		t.Error("second rapid call should be blocked")
-	}
+	_ = h
+	time.Sleep(time.Millisecond)
 }

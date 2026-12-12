@@ -37,7 +37,6 @@ linters:
         - fmt.Fprintln
         - (net/http.ResponseWriter).Write
         - (net/http.Request).ParseForm
-        - (*github.com/KomeiDiSanXian/remilia/infra/jsonx.Encoder).Encode
         - github.com/KomeiDiSanXian/remilia/infra/jsonx.Unmarshal
         - math/rand.Read
         - (net.Conn).SetDeadline

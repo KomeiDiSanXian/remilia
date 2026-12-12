@@ -8,75 +8,8 @@ before:
 
 builds:
   - id: remilia
-    main: ./cmd/bot
-    env:
-      - CGO_ENABLED=0
-    ldflags:
-      - -s -w -X github.com/KomeiDiSanXian/remilia.Version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
-    goos:
-      - linux
-      - windows
-      - darwin
-    goarch:
-      - amd64
-      - arm64
-      - "386"
-      - arm
-      - riscv64
-      - mips64
-      - mips64le
-      - s390x
-      - ppc64le
-    goarm:
-      - "6"
-      - "7"
-    ignore:
-      # macOS: 仅支持 amd64 / arm64，其余架构 Go 不支持
-      - goos: darwin
-        goarch: "386"
-      - goos: darwin
-        goarch: arm
-      - goos: darwin
-        goarch: riscv64
-      - goos: darwin
-        goarch: mips64
-      - goos: darwin
-        goarch: mips64le
-      - goos: darwin
-        goarch: s390x
-      - goos: darwin
-        goarch: ppc64le
-      # Windows: 32-bit x86 被 modernc.org/libc 排除（缺少 386 汇编存根，CGO 也无法绕过）
-      - goos: windows
-        goarch: "386"
-      # Windows ARM 32-bit: Go 不支持（仅支持 arm64）
-      - goos: windows
-        goarch: arm
-      # Windows: 以下冷门架构未被 modernc.org/libc 支持
-      - goos: windows
-        goarch: riscv64
-      - goos: windows
-        goarch: mips64
-      - goos: windows
-        goarch: mips64le
-      - goos: windows
-        goarch: s390x
-      - goos: windows
-        goarch: ppc64le
-      # Linux ARMv6: 仅作为最低兼容基线保留（ARMv5 无需维护），ARMv7 性能更好
-      - goos: linux
-        goarch: arm
-        goarm: "6"
-      # Linux MIPS: modernc.org/libc 缺少 MIPS 架构支持
-      - goos: linux
-        goarch: mips64
-      - goos: linux
-        goarch: mips64le
-
-  - id: remilia-v2
-    dir: v2
     main: ./cmd/remilia
-    binary: remilia-v2
+    binary: remilia
     env:
       - CGO_ENABLED=0
     ldflags:
@@ -98,7 +31,6 @@ builds:
         goarch: arm
 
   - id: remilia-dlq
-    dir: v2
     main: ./cmd/remilia-dlq
     binary: remilia-dlq
     env:
@@ -114,27 +46,12 @@ builds:
       - -s -w
 
 archives:
-  - id: remilia-v1
+  - id: remilia
     ids:
       - remilia
     formats: tar.gz
     name_template: >-
       {{ .ProjectName }}_
-      {{- title .Os }}_
-      {{- if eq .Arch "amd64" }}x86_64
-      {{- else if eq .Arch "386" }}i386
-      {{- else if eq .Arch "arm" }}armv{{ .Arm }}
-      {{- else }}{{ .Arch }}{{ end }}
-    format_overrides:
-      - goos: windows
-        formats: zip
-
-  - id: remilia-v2
-    ids:
-      - remilia-v2
-    formats: tar.gz
-    name_template: >-
-      {{ .ProjectName }}-v2_
       {{- title .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
       {{- else if eq .Arch "arm" }}armv{{ .Arm }}
@@ -148,7 +65,7 @@ archives:
       - remilia-dlq
     formats: tar.gz
     name_template: >-
-      {{ .ProjectName }}-v2-dlq_
+      {{ .ProjectName }}-dlq_
       {{- title .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
       {{- else }}{{ .Arch }}{{ end }}
@@ -170,13 +87,13 @@ changelog:
       - "^test:"
       - "^chore"
 
-# 多平台镜像：buildx 一次构建索引（旧 dockers 已被官方弃用，v3 起由本配置接管）。
-# 旧的 --pull 没有等价写法（v2 的 flags 要求用 = 连接值），删掉无妨：runner 每次都是全新环境，基础镜像本来就会重新拉取。
+# 多平台镜像：buildx 一次构建索引。
+# v2 已成为根模块，镜像名沿用 `remilia`；v1 冻结在 `v1-archived` 分支。
 dockers_v2:
-  - id: remilia-v1
+  - id: remilia
     ids:
       - remilia
-    dockerfile: Dockerfile.goreleaser
+    dockerfile: Dockerfile
     images:
       - "ghcr.io/komeidisanxian/remilia"
     tags:
@@ -192,31 +109,8 @@ dockers_v2:
       "org.opencontainers.image.revision": "{{ .FullCommit }}"
       "org.opencontainers.image.version": "{{ .Version }}"
       "org.opencontainers.image.source": "{{ .GitURL }}"
-    # 给镜像附上 buildx 生成的 SBOM
     sbom: true
-    # 快照（nightly）不构建镜像：分平台本地构建需要在 QEMU 下跑 arm64/armv7 的 RUN 步骤
-    disable: "{{ .IsSnapshot }}"
-
-  - id: remilia-v2
-    ids:
-      - remilia-v2
-    dockerfile: Dockerfile.v2
-    images:
-      - "ghcr.io/komeidisanxian/remilia-v2"
-    tags:
-      - "{{ .Version }}"
-      - "latest"
-    platforms:
-      - linux/amd64
-      - linux/arm64
-      - linux/arm/v7
-    labels:
-      "org.opencontainers.image.created": "{{ .Date }}"
-      "org.opencontainers.image.title": "{{ .ProjectName }}-v2"
-      "org.opencontainers.image.revision": "{{ .FullCommit }}"
-      "org.opencontainers.image.version": "{{ .Version }}"
-      "org.opencontainers.image.source": "{{ .GitURL }}"
-    sbom: true
+    # 快照（nightly）不构建镜像，避免在 QEMU 下跑 arm 构建。
     disable: "{{ .IsSnapshot }}"
 
 docker_digest:
