@@ -18,6 +18,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/acl"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/admin"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/antispam"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/auditlog"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
@@ -128,6 +129,7 @@ func run() error {
 	for _, pluginFactory := range []plugin.Factory{
 		about.New,
 		acl.New,
+		admin.New,
 		antispam.New,
 		auditlog.New,
 		autoresponder.New,

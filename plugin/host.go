@@ -37,6 +37,8 @@ type Context struct {
 	I18n *i18n.Bundle
 	// Logs 是进程内日志环形缓冲（只读）。
 	Logs *logbuf.Buffer
+	// PluginNames 返回当前 Host 已启动插件名（排序，实时）。
+	PluginNames func() []string
 	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
 	Config map[string]any
 	// Logger 是插件日志器；未配置时为 slog.Default()。
@@ -503,6 +505,7 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		Scheduler:   h.cfg.Scheduler,
 		I18n:        h.cfg.I18n,
 		Logs:        h.cfg.Logs,
+		PluginNames: h.pluginNames,
 		Config:      h.cfg.Config[name],
 		Logger:      h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
 		Generation:  generation,
@@ -522,6 +525,18 @@ func (h *Host) recordDep(plugin, name string, scope Scope, gen Generation, prese
 		present: present,
 	}
 	h.mu.Unlock()
+}
+
+// Get 返回已启动插件实例。
+func (h *Host) pluginNames() []string {
+	h.mu.Lock()
+	names := make([]string, 0, len(h.instances))
+	for name := range h.instances {
+		names = append(names, name)
+	}
+	h.mu.Unlock()
+	sort.Strings(names)
+	return names
 }
 
 // Get 返回已启动插件实例。
