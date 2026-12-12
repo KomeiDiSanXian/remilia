@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +32,11 @@ const (
 // Retryable 报告 Send 错误是否值得重试；回复窗口过期默认不重试。
 func Retryable(err error) bool {
 	return err != nil && !errors.Is(err, ErrReplyWindowExpired)
+}
+
+// ExpiredReporter 由 outbox 实现，报告因被动回复窗口过期而终止的效果数。
+type ExpiredReporter interface {
+	ExpiredReplies() uint64
 }
 
 // Outbox 是效果队列；Enqueue 返回后效果已 durable（实现负责语义）。
@@ -78,6 +84,8 @@ type MemoryOutbox struct {
 	done    map[string]bool
 	closed  bool
 	wg      sync.WaitGroup
+
+	expired atomic.Uint64
 }
 
 // NewMemoryOutbox 创建进程内 outbox。
@@ -206,6 +214,9 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 			o.cfg.OnError(item.effect, err)
 		}
 		if !Retryable(err) {
+			if errors.Is(err, ErrReplyWindowExpired) {
+				o.expired.Add(1)
+			}
 			o.mu.Lock()
 			o.done[key] = true
 			delete(o.pending, key)
@@ -245,6 +256,9 @@ func (o *MemoryOutbox) send(e Effect) (err error) {
 	}()
 	return o.cfg.Send(o.ctx, e)
 }
+
+// ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
+func (o *MemoryOutbox) ExpiredReplies() uint64 { return o.expired.Load() }
 
 // Close 拒绝新效果并等待已入队效果处理完。
 func (o *MemoryOutbox) Close(ctx context.Context) error {

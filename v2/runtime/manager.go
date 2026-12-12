@@ -269,14 +269,15 @@ func (m *AccountManager) Accounts() []identity.AccountRef {
 
 // AccountStatus 是 admin/metrics 可见的账号状态。
 type AccountStatus struct {
-	Account      identity.AccountRef `json:"account"`
-	Owned        bool                `json:"owned"`
-	Owner        string              `json:"owner"`
-	Epoch        uint64              `json:"epoch"`
-	LeaseExpires time.Time           `json:"lease_expires"`
-	Ready        bool                `json:"ready"`
-	Spool        spool.Stats         `json:"spool"`
-	Events       Stats               `json:"events"`
+	Account        identity.AccountRef `json:"account"`
+	Owned          bool                `json:"owned"`
+	Owner          string              `json:"owner"`
+	Epoch          uint64              `json:"epoch"`
+	LeaseExpires   time.Time           `json:"lease_expires"`
+	Ready          bool                `json:"ready"`
+	Spool          spool.Stats         `json:"spool"`
+	Events         Stats               `json:"events"`
+	ExpiredReplies uint64              `json:"expired_replies"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -308,6 +309,7 @@ func (m *AccountManager) Status() []AccountStatus {
 			if e.rt != nil {
 				st.Spool = e.rt.SpoolStats()
 				st.Events = e.rt.Stats()
+				st.ExpiredReplies = e.rt.ExpiredReplies()
 				st.Ready = e.rt.Ready()
 			}
 		}

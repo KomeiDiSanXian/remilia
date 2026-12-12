@@ -3,6 +3,7 @@ package control
 import (
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -12,16 +13,17 @@ type accountCollector struct {
 	version  string
 	accounts func() []runtime.AccountStatus
 
-	buildInfo     *prometheus.Desc
-	owned         *prometheus.Desc
-	ready         *prometheus.Desc
-	epoch         *prometheus.Desc
-	pending       *prometheus.Desc
-	ingested      *prometheus.Desc
-	dispatched    *prometheus.Desc
-	handled       *prometheus.Desc
-	handlerErrors *prometheus.Desc
-	effects       *prometheus.Desc
+	buildInfo      *prometheus.Desc
+	owned          *prometheus.Desc
+	ready          *prometheus.Desc
+	epoch          *prometheus.Desc
+	pending        *prometheus.Desc
+	ingested       *prometheus.Desc
+	dispatched     *prometheus.Desc
+	handled        *prometheus.Desc
+	handlerErrors  *prometheus.Desc
+	effects        *prometheus.Desc
+	expiredReplies *prometheus.Desc
 }
 
 func newAccountCollector(node, version string, accounts func() []runtime.AccountStatus) *accountCollector {
@@ -90,6 +92,12 @@ func newAccountCollector(node, version string, accounts func() []runtime.Account
 			labels,
 			nil,
 		),
+		expiredReplies: prometheus.NewDesc(
+			"remilia_v2_effect_expired_total",
+			"Effects terminated because the passive reply window expired",
+			append(append([]string{}, labels...), "policy"),
+			nil,
+		),
 	}
 }
 
@@ -105,6 +113,7 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.handled
 	ch <- c.handlerErrors
 	ch <- c.effects
+	ch <- c.expiredReplies
 }
 
 // Collect 实现 prometheus.Collector。
@@ -129,5 +138,7 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.handled, prometheus.CounterValue, float64(st.Events.Handled), labels...)
 		ch <- prometheus.MustNewConstMetric(c.handlerErrors, prometheus.CounterValue, float64(st.Events.HandlerErrors), labels...)
 		ch <- prometheus.MustNewConstMetric(c.effects, prometheus.CounterValue, float64(st.Events.Effects), labels...)
+		expiredLabels := append(append([]string{}, labels...), string(effect.ReplyPolicyFail))
+		ch <- prometheus.MustNewConstMetric(c.expiredReplies, prometheus.CounterValue, float64(st.ExpiredReplies), expiredLabels...)
 	}
 }
