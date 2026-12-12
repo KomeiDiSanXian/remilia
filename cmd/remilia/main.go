@@ -30,6 +30,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/remind"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/stats"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/subscription"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/verifycode"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
@@ -135,6 +136,7 @@ func run() error {
 		ping.New,
 		remind.New,
 		stats.New,
+		subscription.New,
 		verifycode.New,
 		welcome.New,
 	} {
