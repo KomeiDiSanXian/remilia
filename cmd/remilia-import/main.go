@@ -1,4 +1,6 @@
-// Command remilia-import 将 v1 的权限/ACL 数据导入 v2 的 file state。
+// Command remilia-import 将 v1 的权限/ACL 与插件数据导入 v2 的 file/sqlite state。
+//
+// # SQLite（permission / acl）
 //
 // 只处理 v1 permission 插件写入 SQLite 的结构化表：
 //
@@ -20,6 +22,29 @@
 // v1 从未记录 ACL 模式（没有 acl_config_models 行）时，名单在 v1 中本来就不
 // 生效，导入器不会写 mode 也不会导入条目，避免历史条目在 v2 默认黑名单下
 // 变成拒绝项。
+//
+// # LevelDB（welcome / customcommands / autoresponder）
+//
+// v1 每个插件用 infra/kv 打开自己的 LevelDB，并把 JSON 快照写在键 "state"：
+//
+//	welcome          map[groupID]*GroupConfig（含保留键 __global__）
+//	customcommands   map[命令名]{name,response,author_id,created}
+//	autoresponder    {rules:[{id,keyword,response,mode,created_at,author_id,cooldown}],next_id}
+//
+// welcome 映射到 v2 welcome 命名空间的 global:<field> / chat:<id>:<field>，
+// 只写 v1 显式设置过的字段；customcommands/autoresponder 通过插件的
+// MapLegacy 转成确定性 ID 的 rule:<id>，重复导入幂等。v1 的数字 ID 与
+// next_id 不保留。
+//
+// 导入器以只读方式打开 v1 LevelDB，从不写入 v1 数据；仍建议先停止 v1 bot。
+// 无法映射的记录（非法命令名、未知匹配模式、非法正则、空回复、损坏快照等）
+// 会逐条打印 unmapped 说明，不会静默丢弃。v1 的定时任务/后台作业定义在配置
+// 与插件代码里，不在数据文件中，导入器按 unmapped 报告并给出人工迁移指引。
+//
+// 默认 -types=all；可用 -types 只导入部分类型。写入是幂等的：重复执行相同
+// 数据得到相同值。v2 已有不同值时默认保留 v2 并在报告中逐条提示，只有
+// -force 才以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder；
+// permission/acl 行为保持不变）。
 package main
 
 import (
@@ -45,6 +70,9 @@ import (
 
 func main() {
 	if err := run(); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "remilia-import:", err)
 		os.Exit(1)
 	}
@@ -64,9 +92,19 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	account := fs.String("account", "", "account ref: tenant/platform/account")
 	rolesPath := fs.String("roles", "", "custom v2 role definitions (JSON/YAML)")
 	dryRun := fs.Bool("dry-run", false, "print changes without writing")
+	kvRoot := fs.String("v1-kv-root", "", "v1 data root containing welcome/, customcommands/, autoresponder/ LevelDB directories")
+	welcomeKV := fs.String("v1-welcome-kv", "", "explicit v1 welcome LevelDB directory (overrides -v1-kv-root)")
+	customCommandsKV := fs.String("v1-customcommands-kv", "", "explicit v1 customcommands LevelDB directory (overrides -v1-kv-root)")
+	autoresponderKV := fs.String("v1-autoresponder-kv", "", "explicit v1 autoresponder LevelDB directory (overrides -v1-kv-root)")
+	typesRaw := fs.String("types", "all", "data types: all or comma list of permission,acl,welcome,customcommands,autoresponder")
+	force := fs.Bool("force", false, "overwrite conflicting non-empty v2 values in welcome/customcommands/autoresponder")
 	var roleLevels roleLevelFlags
 	fs.Var(&roleLevels, "role-level", "custom role level name=level (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	types, err := parseImportTypes(*typesRaw)
+	if err != nil {
 		return err
 	}
 	if *account == "" {
@@ -84,30 +122,99 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	if dir == "" {
 		dir = fmt.Sprintf("data/%s/%s/%s/state", ref.Tenant, ref.Platform, ref.Account)
 	}
-	db, err := sql.Open("sqlite", *dbPath)
-	if err != nil {
-		return fmt.Errorf("open v1 db: %w", err)
+
+	// SQLite 只在选中 permission/acl 时打开；只迁移 KV 数据时不需要 v1 数据库。
+	var plan *importPlan
+	acl := aclSnapshot{Entries: make(map[string]string)}
+	var db *sql.DB
+	if types.has(typePermission) || types.has(typeACL) {
+		db, err = sql.Open("sqlite", *dbPath)
+		if err != nil {
+			return fmt.Errorf("open v1 db: %w", err)
+		}
+		defer func() { _ = db.Close() }()
+		if err := db.Ping(); err != nil {
+			return fmt.Errorf("open v1 db: %w", err)
+		}
 	}
-	defer func() { _ = db.Close() }()
-	if err := db.Ping(); err != nil {
-		return fmt.Errorf("open v1 db: %w", err)
+	if types.has(typePermission) {
+		plan, err = loadImport(db)
+		if err != nil {
+			return err
+		}
+	} else {
+		plan = &importPlan{}
+	}
+	if types.has(typeACL) {
+		acl, err = loadACL(db)
+		if err != nil {
+			return err
+		}
+	}
+	aclMode := acl.Mode
+	if !types.has(typeACL) {
+		aclMode = "not-selected"
+	}
+	fmt.Fprintf(stdout, "account=%s types=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
+		ref.Key(), strings.Join(types.names(), ","), len(plan.perms), aclMode, len(acl.Entries), acl.Unmapped)
+	if types.has(typePermission) {
+		printRoleReport(stdout, plan, roleDefs)
 	}
 
-	plan, err := loadImport(db)
-	if err != nil {
-		return err
+	sources := resolveLegacySources(*kvRoot, map[string]string{
+		typeWelcome:        *welcomeKV,
+		typeCustomCommands: *customCommandsKV,
+		typeAutoresponder:  *autoresponderKV,
+	})
+	if *kvRoot != "" && (types.has(typeWelcome) || types.has(typeCustomCommands) || types.has(typeAutoresponder)) {
+		// 根目录本身写错时直接失败；只有根目录存在、某个插件子目录缺失才视为该插件未使用。
+		info, err := os.Stat(*kvRoot)
+		if err != nil {
+			return fmt.Errorf("v1 kv root %s: %w（应指向 v1 的 data/ 目录）", *kvRoot, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("v1 kv root %s 不是目录（应指向 v1 的 data/ 目录）", *kvRoot)
+		}
 	}
-	acl, err := loadACL(db)
-	if err != nil {
-		return err
+	var reports []*legacyReport
+	if types.has(typeWelcome) {
+		report, err := planWelcome(sources[typeWelcome])
+		if err != nil {
+			return err
+		}
+		reports = append(reports, report)
 	}
-	fmt.Fprintf(stdout, "account=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
-		ref.Key(), len(plan.perms), acl.Mode, len(acl.Entries), acl.Unmapped)
-	printRoleReport(stdout, plan, roleDefs)
+	if types.has(typeCustomCommands) {
+		report, err := planCustomCommands(sources[typeCustomCommands])
+		if err != nil {
+			return err
+		}
+		reports = append(reports, report)
+	}
+	if types.has(typeAutoresponder) {
+		report, err := planAutoresponder(sources[typeAutoresponder])
+		if err != nil {
+			return err
+		}
+		reports = append(reports, report)
+	}
+	if types.all {
+		// v1 的 scheduler/job 不在数据文件里；完整迁移时显式报告无法导入。
+		reports = append(reports, jobLegacyReport())
+	}
+
 	if *dryRun {
-		printPermissions(stdout, plan.perms)
-		printACL(stdout, acl)
-		return nil
+		if types.has(typePermission) {
+			printPermissions(stdout, plan.perms)
+		}
+		if types.has(typeACL) {
+			printACL(stdout, acl)
+		}
+		for _, report := range reports {
+			printLegacyReport(stdout, report, true)
+		}
+		fmt.Fprintln(stdout, "dry-run: no state written")
+		return legacyUnmappedError(reports)
 	}
 
 	var store state.Store
@@ -128,13 +235,28 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
 	}
-	users, roleUsers, aclUsers, err := writeImport(context.Background(), state.Scoped(store, ref.Key()), plan, roleDefs, acl)
+	scoped := state.Scoped(store, ref.Key())
+	users, roleUsers, aclUsers := 0, 0, 0
+	if types.has(typePermission) || types.has(typeACL) {
+		var writeRoles map[string]roleDefinition
+		if types.has(typePermission) {
+			writeRoles = roleDefs
+		}
+		users, roleUsers, aclUsers, err = writeImport(context.Background(), scoped, plan, writeRoles, acl)
+		if err != nil {
+			return err
+		}
+	}
+	written, err := writeLegacyReports(context.Background(), scoped, reports, *force)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s state=%s\n",
-		users, roleUsers, aclUsers, acl.Mode, dir)
-	return nil
+	for _, report := range reports {
+		printLegacyReport(stdout, report, false)
+	}
+	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s welcome=%d customcommands=%d autoresponder=%d state=%s\n",
+		users, roleUsers, aclUsers, aclMode, written[typeWelcome], written[typeCustomCommands], written[typeAutoresponder], dir)
+	return legacyUnmappedError(reports)
 }
 
 // importPlan 是 v1 permission 数据的中间表示。
