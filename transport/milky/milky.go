@@ -379,6 +379,10 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			return event.Event{}, err
 		}
 		ev.NativeID = strconv.FormatInt(msg.MessageSeq, 10)
+		// #201：同一秒内到达的多条消息仅用 event_type+time 会得到相同事件 ID，
+		// 导致效果 ID、消息日志和审计链路互相覆盖。message_receive 改用
+		// peer_id + message_seq 作为稳定且唯一的事件 ID；NativeID 仍保留 message_seq。
+		ev.ID = fmt.Sprintf("milky:%s:%d:%s", env.EventType, msg.PeerID, ev.NativeID)
 		ev.Chat.ID = strconv.FormatInt(msg.PeerID, 10)
 		ev.Chat.IsGroup = msg.MessageScene == "group"
 		ev.Chat.IsDM = msg.MessageScene == "friend" || msg.MessageScene == "temp"

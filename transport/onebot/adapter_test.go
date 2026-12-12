@@ -83,6 +83,97 @@ func TestDecodeGroupMessage(t *testing.T) {
 	}
 }
 
+// TestDecodeStringFormatCQMessage 回归 #211：OneBot 字符串格式的 message 是 CQ 码，
+// 必须解析出 at 段、mention、DirectedAtBot，并保留 @ 之后的命令文本。
+func TestDecodeStringFormatCQMessage(t *testing.T) {
+	a := testAdapter(t)
+	payload := []byte(`{
+	  "post_type":"message","message_type":"group","sub_type":"normal",
+	  "time":1700000000,"self_id":10001,"message_id":44,"group_id":20002,"user_id":30003,
+	  "raw_message":"[CQ:at,qq=10001] /ping",
+	  "message":"[CQ:at,qq=10001] /ping",
+	  "sender":{"user_id":30003,"nickname":"alice","role":"member"}
+	}`)
+	e, err := a.Decode(transport.Delivery{Receipt: "r", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(e.Segments) != 2 ||
+		e.Segments[0].Type != event.SegmentMention || e.Segments[0].UserID != "10001" ||
+		e.Segments[1].Type != event.SegmentText || e.Segments[1].Text != " /ping" {
+		t.Fatalf("segments = %+v", e.Segments)
+	}
+	if !e.Caps.MentionAware || !e.Caps.DirectedAtBot {
+		t.Fatalf("caps = %+v", e.Caps)
+	}
+	if len(e.Caps.Mentions) != 1 || e.Caps.Mentions[0].ID != "10001" || !e.Caps.Mentions[0].IsSelf {
+		t.Fatalf("mentions = %+v", e.Caps.Mentions)
+	}
+	if got := event.Content(e); got != "/ping" {
+		t.Fatalf("content = %q, want %q", got, "/ping")
+	}
+}
+
+// TestParseCQCodeStringSegments 回归 #211：字符串格式需覆盖 at/reply/image/face/
+// record/video/file/forward，message 缺失时回退 raw_message，CQ 实体需要反转义。
+func TestParseCQCodeStringSegments(t *testing.T) {
+	a := testAdapter(t)
+	cq := `[CQ:reply,id=41][CQ:at,qq=10002] [CQ:image,file=a.jpg]` +
+		`[CQ:face,id=178][CQ:record,file=a.amr][CQ:video,file=a.mp4]` +
+		`[CQ:file,file=a.txt,name=a.txt][CQ:forward,id=fwd-1][CQ:text,text=a&#44;b]`
+	payload := []byte(`{
+	  "post_type":"message","message_type":"group","sub_type":"normal",
+	  "time":1700000000,"self_id":10001,"message_id":45,"group_id":20002,"user_id":30003,
+	  "message":"` + cq + `",
+	  "sender":{"user_id":30003,"nickname":"alice","role":"member"}
+	}`)
+	e, err := a.Decode(transport.Delivery{Receipt: "r", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	want := []event.SegmentType{
+		event.SegmentReply, event.SegmentMention, event.SegmentText,
+		event.SegmentImage, event.SegmentFace, event.SegmentAudio,
+		event.SegmentVideo, event.SegmentFile, event.SegmentForward,
+		event.SegmentText,
+	}
+	if len(e.Segments) != len(want) {
+		t.Fatalf("segments = %+v", e.Segments)
+	}
+	for i, typ := range want {
+		if e.Segments[i].Type != typ {
+			t.Fatalf("segments[%d] = %+v, want type %s", i, e.Segments[i], typ)
+		}
+	}
+	if e.Segments[0].ReplyToID != "41" || e.Segments[1].UserID != "10002" ||
+		e.Segments[3].URL != "a.jpg" || e.Segments[4].FaceID != "178" ||
+		e.Segments[5].URL != "a.amr" || e.Segments[6].URL != "a.mp4" ||
+		e.Segments[7].Name != "a.txt" || e.Segments[9].Text != "a,b" {
+		t.Fatalf("segments = %+v", e.Segments)
+	}
+	if len(e.Caps.Mentions) != 1 || e.Caps.Mentions[0].IsSelf || e.Caps.DirectedAtBot {
+		t.Fatalf("caps = %+v", e.Caps)
+	}
+
+	// message 缺失时按 raw_message 中的 CQ 码回退，而不是把整段 CQ 文本当正文。
+	fallback := []byte(`{
+	  "post_type":"message","message_type":"group","sub_type":"normal",
+	  "time":1700000000,"self_id":10001,"message_id":46,"group_id":20002,"user_id":30003,
+	  "raw_message":"[CQ:at,qq=10001] /ping",
+	  "sender":{"user_id":30003,"nickname":"alice","role":"member"}
+	}`)
+	e, err = a.Decode(transport.Delivery{Receipt: "r2", Raw: transport.RawEvent{Payload: fallback}})
+	if err != nil {
+		t.Fatalf("Decode fallback: %v", err)
+	}
+	if !e.Caps.DirectedAtBot || len(e.Caps.Mentions) != 1 || !e.Caps.Mentions[0].IsSelf {
+		t.Fatalf("fallback caps = %+v", e.Caps)
+	}
+	if got := event.Content(e); got != "/ping" {
+		t.Fatalf("fallback content = %q, want %q", got, "/ping")
+	}
+}
+
 func TestSourceRecvAndSinkSend(t *testing.T) {
 	a := testAdapter(t)
 	ctx, cancel := context.WithCancel(context.Background())
