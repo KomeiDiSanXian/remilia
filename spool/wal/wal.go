@@ -11,6 +11,10 @@
 // 未提交记录会被重写到 wal.log.tmp，再通过 wal.log → wal.log.bak 与
 // wal.log.tmp → wal.log 的两次 rename 原子换入；commit.json 同时记录 next 序号，
 // 保证日志被清空后 Seq 仍单调递增。Open 会清理/恢复中断压缩留下的临时文件。
+//
+// #261：乱序提交的 Seq 也会持久化到 commit.json，因此回收不再受连续水位限制：
+// 一个永远不提交的早期记录不会钉住后续已提交记录的尾部。Stats.Committed 是
+// 持久化的累计计数，压缩和重开都不会回退。
 package wal
 
 import (
@@ -23,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 
@@ -107,7 +112,6 @@ type WAL struct {
 	nextSeq      uint64
 	committedSeq uint64
 	done         map[uint64]bool
-	committed    uint64
 	stats        spool.Stats
 	closed       bool
 	failed       error
@@ -124,9 +128,15 @@ type WAL struct {
 // Seq 是连续提交水位（不大于该值的记录都已处理）；Next 是最后一次写入水位时的
 // nextSeq。压缩会删除水位以内的记录，因此空日志重开后必须靠 Next 恢复序号，
 // 否则新记录会复用已被提交的 Seq（#213）。
+//
+// Done 是水位之上乱序提交的 Seq 列表（#261）。它只包含仍可能留在日志里的记录；
+// 对应记录被压缩回收后即从列表移除。Committed 是进程生命周期内的累计提交数，
+// 保证 Stats.Committed 在压缩/重开后不回退（#261）。
 type commitState struct {
-	Seq  uint64 `json:"seq"`
-	Next uint64 `json:"next,omitempty"`
+	Seq       uint64   `json:"seq"`
+	Next      uint64   `json:"next,omitempty"`
+	Done      []uint64 `json:"done,omitempty"`
+	Committed uint64   `json:"committed,omitempty"`
 }
 
 // recoverFiles 处理压缩中断留下的 wal.log.bak / wal.log.tmp（#213）。
@@ -331,13 +341,38 @@ func (w *WAL) loadCommit() error {
 		w.nextSeq = st.Next
 	}
 	w.committedSeq = st.Seq
-	for _, e := range w.entries {
-		if e.delivery.Seq <= st.Seq {
-			e.committed = true
-			w.committed++
+	// #261：恢复乱序提交集合；stale Seq（记录已被回收）可以安全地推进连续水位，
+	// 因为它们确实已提交且不会再被重放。
+	w.done = make(map[uint64]bool, len(st.Done))
+	for _, seq := range st.Done {
+		if seq > w.committedSeq {
+			w.done[seq] = true
 		}
 	}
-	w.stats.Committed = w.committed
+	for w.done[w.committedSeq+1] {
+		w.committedSeq++
+	}
+	retained := 0
+	exists := make(map[uint64]bool, len(w.entries))
+	for _, e := range w.entries {
+		exists[e.delivery.Seq] = true
+		if e.delivery.Seq <= w.committedSeq {
+			e.committed = true
+			retained++
+			delete(w.done, e.delivery.Seq)
+		}
+	}
+	// 已无对应记录的乱序提交标记无需保留：记录被回收后不可能再被重放。
+	for seq := range w.done {
+		if !exists[seq] {
+			delete(w.done, seq)
+		}
+	}
+	w.stats.Committed = st.Committed
+	if derived := uint64(retained + len(w.done)); w.stats.Committed < derived {
+		// 旧格式没有累计计数；用仍保留的记录数作为下界，至少保证不回退。
+		w.stats.Committed = derived
+	}
 	return nil
 }
 
@@ -588,8 +623,8 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 
 // compactIfNeededLocked 在达到回收阈值时压缩日志。调用者必须持有 w.mu。
 //
-// 回收条件（#213）：
-//   - 可回收字节数（水位以内的已提交记录）达到 compactBytes；
+// 回收条件（#213/#261）：
+//   - 可回收字节数（已提交记录，包含乱序提交）达到 compactBytes；
 //   - 且可回收字节数不少于存活字节数，保证重写成本摊还 O(1)。
 //
 // 配额不足由 flushChunk 在追加时按需回收，避免在未提交积压很大时
@@ -609,20 +644,21 @@ func (w *WAL) compactIfNeededLocked() error {
 	return w.compactLocked()
 }
 
-// reclaimableLocked 返回水位以内已提交记录的字节数与条数。
-// entries 按 Seq 递增存放，因此已提交记录是前缀，可直接提前结束。
+// reclaimableLocked 返回已提交记录的字节数与条数。
+//
+// #261：乱序提交的 done 记录同样可回收，因此不再在水位处提前结束；
+// 一个未提交的早期记录不会钉住后面已提交的尾部。
 func (w *WAL) reclaimableLocked() (bytes int64, count int) {
 	for _, e := range w.entries {
-		if e.delivery.Seq > w.committedSeq {
-			break
+		if e.committed || w.done[e.delivery.Seq] {
+			bytes += e.size
+			count++
 		}
-		bytes += e.size
-		count++
 	}
 	return bytes, count
 }
 
-// compactLocked 把未提交记录重写到 wal.log.tmp 后原子换入，回收水位以内的记录。
+// compactLocked 把未提交记录重写到 wal.log.tmp 后原子换入，回收所有已提交记录。
 //
 // 崩溃安全（#213）：
 //  1. 先完整写 tmp 并 fsync；
@@ -631,7 +667,10 @@ func (w *WAL) reclaimableLocked() (bytes int64, count int) {
 //  4. 重新打开 wal.log 并清理 bak。
 //
 // 任一步崩溃，Open 都能从 wal.log 或 bak 恢复，未提交记录不会丢失；
-// commit.json 的 Seq/Next 已在水位推进时先行持久化。
+// commit.json 的 Seq/Next/Done 已在水位推进时先行持久化。
+//
+// #261：回收后所有 done 标记对应的记录都已从日志移除，因此清空 done 并重写
+// commit.json；崩溃在两步之间只会留下指向已回收 Seq 的 stale Done，重开时安全忽略。
 func (w *WAL) compactLocked() error {
 	if w.file == nil {
 		if w.failed != nil {
@@ -639,11 +678,11 @@ func (w *WAL) compactLocked() error {
 		}
 		return ErrClosed
 	}
-	// 1. 只序列化水位以上的记录，Seq/Pos 保持不变。
+	// 1. 只序列化未提交记录，Seq/Pos 保持不变。
 	var buf bytes.Buffer
 	tail := make([]*entry, 0, len(w.entries))
 	for _, e := range w.entries {
-		if e.delivery.Seq <= w.committedSeq {
+		if e.committed || w.done[e.delivery.Seq] {
 			continue
 		}
 		payload, err := jsonx.Marshal(e.delivery)
@@ -701,9 +740,10 @@ func (w *WAL) compactLocked() error {
 	for _, e := range tail {
 		w.byReceipt[e.delivery.Receipt] = e
 	}
-	// 水位以内的记录已移出内存，保留的 committed 计数归零。
-	w.committed = 0
-	w.stats.Committed = 0
+	// 已提交记录已移出内存；累计计数 stats.Committed 不回退（#261）。
+	w.done = make(map[uint64]bool)
+	// 持久化裁剪后的 Done；失败不影响日志正确性，后续 Commit 会重试。
+	_ = w.writeCommit(w.committedSeq, w.stats.Committed, 0)
 	_ = os.Remove(bakPath)
 	return nil
 }
@@ -751,6 +791,9 @@ func (w *WAL) Read(ctx context.Context, from transport.Pos) ([]transport.Deliver
 }
 
 // Commit 持久化处理水位；只前进，不后退。
+//
+// #261：乱序提交立即写入 commit.json 的 done 列表，而不是只留在内存里；
+// 这样重启后既不会重放已提交记录，也可以安全回收它们。
 func (w *WAL) Commit(ctx context.Context, receipt transport.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -764,36 +807,41 @@ func (w *WAL) Commit(ctx context.Context, receipt transport.Receipt) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrNotFound, receipt)
 	}
-	if e.delivery.Seq <= w.committedSeq || w.done[e.delivery.Seq] {
+	seq := e.delivery.Seq
+	if e.committed || w.done[seq] {
 		return nil
 	}
-	// 乱序提交先进 done；只有连续水位前进时才写 commit.json。
-	w.done[e.delivery.Seq] = true
+	// 预演连续水位：把本次提交视为已完成，推进到第一个未提交的 Seq 为止。
 	next := w.committedSeq
-	for w.done[next+1] {
-		next++
-	}
-	if next > w.committedSeq {
-		if err := w.writeCommit(next); err != nil {
-			delete(w.done, e.delivery.Seq)
-			return err
+	for {
+		candidate := next + 1
+		if candidate == seq || w.done[candidate] {
+			next = candidate
+			continue
 		}
+		break
+	}
+	committed := w.stats.Committed + 1
+	if err := w.writeCommit(next, committed, seq); err != nil {
+		return err
+	}
+	w.stats.Committed = committed
+	w.done[seq] = true
+	if next > w.committedSeq {
 		w.committedSeq = next
-		for seq := range w.done {
-			if seq <= w.committedSeq {
-				delete(w.done, seq)
+		for doneSeq := range w.done {
+			if doneSeq <= w.committedSeq {
+				delete(w.done, doneSeq)
 			}
 		}
 		for _, entry := range w.entries {
 			if entry.delivery.Seq <= w.committedSeq && !entry.committed {
 				entry.committed = true
-				w.committed++
 			}
 		}
 	}
-	w.stats.Committed = w.committed
-	// #213：水位推进后按阈值回收已提交记录，防止 entries/byReceipt/wal.log 无界增长。
-	// 压缩失败不影响已持久化的水位，下次提交会重试。
+	// #213/#261：水位推进后按阈值回收已提交记录（包括乱序提交），防止
+	// entries/byReceipt/wal.log 无界增长。压缩失败不影响已持久化的水位，下次提交会重试。
 	_ = w.compactIfNeededLocked()
 	return nil
 }
@@ -807,7 +855,7 @@ func (w *WAL) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
 		return nil, err
 	}
 	w.mu.Lock()
-	pending := make([]transport.Delivery, 0, len(w.entries)-int(w.committed)-len(w.done))
+	pending := make([]transport.Delivery, 0, len(w.entries))
 	for _, e := range w.entries {
 		if !e.committed && !w.done[e.delivery.Seq] {
 			pending = append(pending, cloneDelivery(e.delivery))
@@ -897,9 +945,20 @@ func (w *WAL) Close() error {
 	return w.file.Close()
 }
 
-func (w *WAL) writeCommit(seq uint64) error {
+func (w *WAL) writeCommit(seq uint64, committed uint64, extra uint64) error {
 	// #213：同时持久化 Next，压缩把日志清空后仍能恢复单调 Seq。
-	data, err := jsonx.Marshal(commitState{Seq: seq, Next: w.nextSeq})
+	// #261：Done 保存水位之上的乱序提交（包含本次 extra），Committed 保存累计计数。
+	done := make([]uint64, 0, len(w.done)+1)
+	for doneSeq := range w.done {
+		if doneSeq > seq {
+			done = append(done, doneSeq)
+		}
+	}
+	if extra > seq {
+		done = append(done, extra)
+	}
+	sort.Slice(done, func(i, j int) bool { return done[i] < done[j] })
+	data, err := jsonx.Marshal(commitState{Seq: seq, Next: w.nextSeq, Done: done, Committed: committed})
 	if err != nil {
 		return fmt.Errorf("wal: encode commit: %w", err)
 	}

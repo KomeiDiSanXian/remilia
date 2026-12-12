@@ -13,32 +13,46 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
-func testSpool(t *testing.T) (*Spool, *redis.Client) {
+// testRedisClient 优先使用 REDIS_URL；未设置时尝试本机 127.0.0.1:6379，
+// 两者都不可用时干净跳过（#272 的集成测试约定）。
+func testRedisClient(t *testing.T) *redis.Client {
 	t.Helper()
 	raw := os.Getenv("REDIS_URL")
+	var opt *redis.Options
 	if raw == "" {
-		t.Skip("REDIS_URL not set; skipping Redis Streams integration test")
-	}
-	opt, err := redis.ParseURL(raw)
-	if err != nil {
-		t.Fatalf("ParseURL: %v", err)
+		opt = &redis.Options{Addr: "127.0.0.1:6379"}
+	} else {
+		parsed, err := redis.ParseURL(raw)
+		if err != nil {
+			t.Fatalf("ParseURL: %v", err)
+		}
+		opt = parsed
 	}
 	client := redis.NewClient(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
+		if raw == "" {
+			t.Skipf("redis unavailable at 127.0.0.1:6379: %v", err)
+		}
 		t.Fatalf("Ping: %v", err)
 	}
-	s, err := Open(context.Background(), Config{
-		Account: identity.AccountRef{
-			Tenant:   "t",
-			Platform: "p",
-			Account:  fmt.Sprintf("%d", time.Now().UnixNano()),
-		},
-		Client:   client,
-		DedupTTL: time.Hour,
-	})
+	return client
+}
+
+func testSpoolWith(t *testing.T, cfg Config) (*Spool, *redis.Client) {
+	t.Helper()
+	client := testRedisClient(t)
+	cfg.Account = identity.AccountRef{
+		Tenant:   "t",
+		Platform: "p",
+		Account:  fmt.Sprintf("%d", time.Now().UnixNano()),
+	}
+	cfg.Client = client
+	s, err := Open(context.Background(), cfg)
 	if err != nil {
+		_ = client.Close()
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() {
@@ -51,6 +65,11 @@ func testSpool(t *testing.T) (*Spool, *redis.Client) {
 		_ = client.Close()
 	})
 	return s, client
+}
+
+func testSpool(t *testing.T) (*Spool, *redis.Client) {
+	t.Helper()
+	return testSpoolWith(t, Config{DedupTTL: time.Hour})
 }
 
 func delivery(receipt string) transport.Delivery {
@@ -119,10 +138,86 @@ func TestAppendReadCommitReplay(t *testing.T) {
 	}
 }
 
-func TestCommitMissing(t *testing.T) {
+// TestCommitUnknownReceiptIsNoop 覆盖 #272：已提交并裁剪或不存在的 receipt
+// 不应是永久错误；重复 Commit 必须幂等。
+func TestCommitUnknownReceiptIsNoop(t *testing.T) {
 	s, _ := testSpool(t)
-	if err := s.Commit(context.Background(), "nope"); err == nil {
-		t.Fatal("expected error for missing receipt")
+	if err := s.Commit(context.Background(), "nope"); err != nil {
+		t.Fatalf("Commit unknown receipt = %v, want no-op", err)
+	}
+}
+
+// TestRedisStreamCommitAfterDedupTTL 覆盖 #272：dedup key 的 TTL 过期后仍能
+// Commit（持久 ridx 或 Stream 扫描兜底），不会产生永远无法提交的 poison 记录。
+func TestRedisStreamCommitAfterDedupTTL(t *testing.T) {
+	ctx := context.Background()
+	s, client := testSpoolWith(t, Config{
+		DedupTTL:    20 * time.Millisecond,
+		AuditWindow: -1,
+	})
+	if _, err := s.Append(ctx, delivery("late")); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond) // 等待 dedup TTL 过期
+	if err := s.Commit(ctx, "late"); err != nil {
+		t.Fatalf("Commit after dedup TTL: %v", err)
+	}
+	if replayed := collect(t, ctx, s); len(replayed) != 0 {
+		t.Fatalf("replay after late commit = %v, want empty", receipts(replayed))
+	}
+
+	// 再追加一条，并同时删除 dedup 与 ridx，模拟旧版本写入的没有持久索引的记录。
+	if _, err := s.Append(ctx, delivery("legacy")); err != nil {
+		t.Fatalf("Append legacy: %v", err)
+	}
+	if err := client.Del(ctx, s.dedupKey+"legacy", s.ridxKey).Err(); err != nil {
+		t.Fatalf("Del dedup/ridx: %v", err)
+	}
+	if err := s.Commit(ctx, "legacy"); err != nil {
+		t.Fatalf("Commit legacy without dedup/ridx: %v", err)
+	}
+	if replayed := collect(t, ctx, s); len(replayed) != 0 {
+		t.Fatalf("replay after legacy commit = %v, want empty", receipts(replayed))
+	}
+	// 重复提交同样幂等。
+	if err := s.Commit(ctx, "legacy"); err != nil {
+		t.Fatalf("repeat Commit legacy: %v", err)
+	}
+}
+
+// TestRedisStreamTrimsCommittedEntries 覆盖 #272：提交后按审计窗口裁剪已提交
+// 条目，Stream 长度有界且不再重放。
+func TestRedisStreamTrimsCommittedEntries(t *testing.T) {
+	ctx := context.Background()
+	s, client := testSpoolWith(t, Config{AuditWindow: -1}) // 立即裁剪
+	const n = 16
+	for i := 0; i < n; i++ {
+		if _, err := s.Append(ctx, delivery(fmt.Sprintf("r-%d", i))); err != nil {
+			t.Fatalf("Append(r-%d): %v", i, err)
+		}
+	}
+	for i := 0; i < n; i++ {
+		if err := s.Commit(ctx, transport.Receipt(fmt.Sprintf("r-%d", i))); err != nil {
+			t.Fatalf("Commit(r-%d): %v", i, err)
+		}
+	}
+	xlen, err := client.XLen(ctx, s.streamKey).Result()
+	if err != nil {
+		t.Fatalf("XLen: %v", err)
+	}
+	if xlen != 0 {
+		t.Fatalf("stream length after all commits = %d, want 0", xlen)
+	}
+	if replayed := collect(t, ctx, s); len(replayed) != 0 {
+		t.Fatalf("replay after trim = %v, want empty", receipts(replayed))
+	}
+	// 裁剪不影响后续追加：Seq 继续单调递增。
+	stored, err := s.Append(ctx, delivery("after"))
+	if err != nil {
+		t.Fatalf("Append after trim: %v", err)
+	}
+	if stored.Seq != n+1 {
+		t.Fatalf("seq after trim = %d, want %d", stored.Seq, n+1)
 	}
 }
 

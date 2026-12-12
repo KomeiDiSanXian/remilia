@@ -518,14 +518,18 @@ func TestCommitAppendFailureDoesNotMarkDurable(t *testing.T) {
 
 // TestDoneRetentionCompactsLog 覆盖 #228：commit 记录超过保留窗口后，日志压缩
 // 必须删除旧的 effect/commit 对，同时窗口内的新记录仍保留。
+//
+// #247：这里注入时钟并显式调用 compactIfNeeded，不依赖 wall-clock sleep；
+// 断言的是压缩不变量（旧帧被删除、当前帧保留），而不是等待某个时间点。
 func TestDoneRetentionCompactsLog(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	sent := make(chan effect.Effect, 4)
-	o, err := OpenAndStart(ctx, Config{
+	const retention = 30 * time.Minute
+	o, err := Open(ctx, Config{
 		Dir:             dir,
 		Workers:         1,
-		DoneRetention:   30 * time.Millisecond,
+		DoneRetention:   retention,
 		CompactMinBytes: 1,
 		CompactInterval: time.Millisecond,
 		Send: func(_ context.Context, e effect.Effect) error {
@@ -536,6 +540,25 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	// 测试时钟：只有调用方显式推进时间，压缩时机因此完全确定（#247）。
+	base := time.Now()
+	var clockMu sync.Mutex
+	clock := base
+	o.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clock
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clock = clock.Add(d)
+	}
+	if err := o.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = o.Close(context.Background()) }()
+
 	if err := o.Enqueue(ctx, effect.Effect{ID: "e1", DedupKey: "same", ShardKey: "s", Action: effect.ActionSend}); err != nil {
 		t.Fatalf("Enqueue e1: %v", err)
 	}
@@ -544,11 +567,23 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("e1 was not sent")
 	}
+	waitFor(t, func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		_, done := o.done["same"]
+		return done
+	})
 	// 窗口内重复入队应被去重。
 	if err := o.Enqueue(ctx, effect.Effect{ID: "dup", DedupKey: "same", ShardKey: "s", Action: effect.ActionSend}); err != nil {
 		t.Fatalf("duplicate Enqueue: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case e := <-sent:
+		t.Fatalf("unexpected duplicate send: %q", e.ID)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	advance(2 * retention)
 	if err := o.Enqueue(ctx, effect.Effect{ID: "e2", DedupKey: "same", ShardKey: "s", Action: effect.ActionSend}); err != nil {
 		t.Fatalf("Enqueue e2: %v", err)
 	}
@@ -560,10 +595,16 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("e2 was not sent after retention expired")
 	}
-	select {
-	case e := <-sent:
-		t.Fatalf("unexpected extra send: %q", e.ID)
-	case <-time.After(100 * time.Millisecond):
+	waitFor(t, func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		_, done := o.done["same"]
+		return done
+	})
+	// 显式触发压缩：旧 commit 已超出保留窗口。产品路径也可能已在 worker
+	// 内触发过压缩；这里保证在断言前压缩一定完成（#247）。
+	if err := o.compactIfNeeded(); err != nil {
+		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	if err := o.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -575,6 +616,125 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 	}
 	if frames[0].effect.ID != "e2" {
 		t.Fatalf("retained effect = %q, want e2", frames[0].effect.ID)
+	}
+}
+
+// TestFileOutboxRemovesStaleCompactTemps 覆盖 #228 的后续项：Open 必须清理
+// 崩溃/压缩失败遗留的 outbox.log.compact-*，避免每次崩溃循环都泄漏一份完整日志。
+func TestFileOutboxRemovesStaleCompactTemps(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "outbox.log.compact-1700000000")
+	if err := os.WriteFile(stale, []byte("stale log copy"), 0o600); err != nil {
+		t.Fatalf("WriteFile stale: %v", err)
+	}
+	unrelated := filepath.Join(dir, "keep.tmp")
+	if err := os.WriteFile(unrelated, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile unrelated: %v", err)
+	}
+	o, err := OpenAndStart(context.Background(), Config{
+		Dir:  dir,
+		Send: func(context.Context, effect.Effect) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := o.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale compact temp not removed: %v", err)
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated file was removed: %v", err)
+	}
+}
+
+// TestFileOutboxCloseCanceledContextStillTerminal 覆盖 #271：即使 Close 的 ctx
+// 已取消，也必须等待在途/排队的发送结束、sync+close 日志，且第二次 Close 安全。
+func TestFileOutboxCloseCanceledContextStillTerminal(t *testing.T) {
+	dir := t.TempDir()
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var sends, inFlight atomic.Int32
+	o, err := OpenAndStart(context.Background(), Config{
+		Dir:       dir,
+		Workers:   1,
+		QueueSize: 4,
+		Send: func(context.Context, effect.Effect) error {
+			sends.Add(1)
+			inFlight.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			inFlight.Add(-1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
+		t.Fatalf("Enqueue a: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("send did not start")
+	}
+	// b 排在同一个 shard 上；Close 必须把它和在途的 a 一起排空。
+	if err := o.Enqueue(context.Background(), eff("b", "s")); err != nil {
+		t.Fatalf("Enqueue b: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- o.Close(canceled) }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before in-flight send finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-closeDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Close error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after queued sends finished")
+	}
+	if got := inFlight.Load(); got != 0 {
+		t.Fatalf("in-flight sends = %d after Close, want 0", got)
+	}
+	sent := sends.Load()
+	if sent != 2 {
+		t.Fatalf("sends during Close = %d, want 2 (in-flight + queued)", sent)
+	}
+	o.mu.Lock()
+	fileOpen := o.file != nil
+	terminalErr := o.closeErr
+	o.mu.Unlock()
+	if fileOpen {
+		t.Fatal("log file is still open after Close")
+	}
+	if terminalErr != nil {
+		t.Fatalf("terminal close error = %v, want nil", terminalErr)
+	}
+	if err := o.Enqueue(context.Background(), eff("c", "s")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Enqueue after Close = %v, want ErrClosed", err)
+	}
+	if err := o.Close(context.Background()); err != nil {
+		t.Fatalf("second Close = %v, want terminal nil", err)
+	}
+	if got := sends.Load(); got != sent {
+		t.Fatalf("sends after Close = %d, want %d", got, sent)
+	}
+	// 日志已关闭：Windows 上可以直接删除目录（句柄泄漏时这里会失败）。
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("RemoveAll after Close: %v", err)
 	}
 }
 

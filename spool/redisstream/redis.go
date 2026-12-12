@@ -26,13 +26,29 @@ var (
 	ErrNotFound = errors.New("redisstream: receipt not found")
 	// ErrEmptyReceipt 表示 delivery 没有幂等键。
 	ErrEmptyReceipt = errors.New("redisstream: empty receipt")
+	// ErrQuotaExceeded 表示 Stream 已达到配置的最大长度，追加被背压拒绝（#272）。
+	ErrQuotaExceeded = errors.New("redisstream: quota exceeded")
 )
 
+// appendScript 原子完成 receipt 去重、Seq 分配、XADD 与持久 receipt 索引写入。
+//
+// #272：dedup:<receipt> 带 TTL，只承担 24h 发送去重；未提交记录另由持久 hash
+// ridx:<receipt> 索引，dedup 过期后仍可 Commit，也不会重复 XADD。
 const appendScript = `
 local existing = redis.call('GET', KEYS[1])
 if existing then
   local id, seq = string.match(existing, '^(.*)|(%d+)$')
   return {1, tonumber(seq), id}
+end
+local pending = redis.call('HGET', KEYS[4], ARGV[3])
+if pending then
+  local pid, pseq = string.match(pending, '^(.*)|(%d+)$')
+  redis.call('SET', KEYS[1], pending, 'PX', ARGV[1])
+  return {1, tonumber(pseq), pid}
+end
+local maxlen = tonumber(ARGV[4]) or 0
+if maxlen > 0 and redis.call('XLEN', KEYS[3]) >= maxlen then
+  return {2, 0, ''}
 end
 local seq = redis.call('INCR', KEYS[2])
 local ok, id = pcall(redis.call, 'XADD', KEYS[3], '*', 'receipt', ARGV[3], 'seq', seq, 'payload', ARGV[2])
@@ -46,9 +62,20 @@ if not setok then
   redis.call('DECR', KEYS[2])
   return redis.error_reply('dedup set failed')
 end
+local hidok = pcall(redis.call, 'HSET', KEYS[4], ARGV[3], id .. '|' .. seq)
+if not hidok then
+  redis.call('DEL', KEYS[1])
+  redis.call('XDEL', KEYS[3], id)
+  redis.call('DECR', KEYS[2])
+  return redis.error_reply('receipt index set failed')
+end
 return {0, seq, id}
 `
 
+// commitScript 推进连续水位、清理 done/ridx，并裁剪已提交且超出审计窗口的条目。
+//
+// #272：trim 阈值永远不大于 commit 水位，未提交记录不会被裁剪；ARGV[3] < 0
+// 表示立即裁剪已提交记录。
 const commitScript = `
 local function parse_id(id)
   local ms, seq = string.match(id, '^(%d+)%-(%d+)$')
@@ -61,11 +88,13 @@ local function id_le(a, b)
   return am < bm
 end
 local current = redis.call('GET', KEYS[1]) or '0-0'
-if id_le(ARGV[1], current) then
-  redis.call('ZREM', KEYS[2], ARGV[1])
+local id = ARGV[1]
+if id_le(id, current) then
+  redis.call('ZREM', KEYS[2], id)
+  redis.call('HDEL', KEYS[4], ARGV[2])
   return current
 end
-redis.call('ZADD', KEYS[2], 0, ARGV[1])
+redis.call('ZADD', KEYS[2], 0, id)
 while true do
   local next = redis.call('XRANGE', KEYS[3], '(' .. current, '+', 'COUNT', 1)
   if #next == 0 then break end
@@ -78,6 +107,18 @@ while true do
   end
 end
 redis.call('SET', KEYS[1], current)
+redis.call('HDEL', KEYS[4], ARGV[2])
+local ms, seq = parse_id(current)
+local window = tonumber(ARGV[3]) or 0
+local minid
+if window > 0 then
+  local cut = ms - window
+  if cut < 0 then cut = 0 end
+  minid = string.format('%d-0', cut)
+else
+  minid = string.format('%d-%d', ms, seq + 1)
+end
+redis.call('XTRIM', KEYS[3], 'MINID', minid)
 return current
 `
 
@@ -94,6 +135,13 @@ type Config struct {
 
 	DedupTTL    time.Duration
 	ReplayBatch int64
+	// AuditWindow 是已提交条目在 Stream 中的保留窗口（#272）。
+	// 0 表示默认 1h；负数表示提交后立即裁剪。
+	AuditWindow time.Duration
+	// MaxLen 是 Stream 的最大长度配额（#272）：达到后 Append 返回
+	// ErrQuotaExceeded 形成背压，绝不静默裁剪未提交记录。
+	// 0 表示默认 1<<20；负数表示不限制。
+	MaxLen int64
 }
 
 // Spool 是 Redis Streams 实现。
@@ -108,9 +156,12 @@ type Spool struct {
 	streamKey string
 	commitKey string
 	doneKey   string
+	ridxKey   string
 
 	dedupTTL    time.Duration
 	replayBatch int64
+	auditWindow time.Duration
+	maxLen      int64
 
 	appended  atomic.Uint64
 	deduped   atomic.Uint64
@@ -130,6 +181,14 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 	}
 	if cfg.ReplayBatch <= 0 {
 		cfg.ReplayBatch = 1000
+	}
+	if cfg.AuditWindow == 0 {
+		cfg.AuditWindow = time.Hour
+	} else if cfg.AuditWindow < 0 {
+		cfg.AuditWindow = 0
+	}
+	if cfg.MaxLen == 0 {
+		cfg.MaxLen = 1 << 20
 	}
 	client := cfg.Client
 	owns := false
@@ -160,8 +219,11 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 		streamKey:   prefix + "stream",
 		commitKey:   prefix + "commit",
 		doneKey:     prefix + "done",
+		ridxKey:     prefix + "ridx",
 		dedupTTL:    cfg.DedupTTL,
 		replayBatch: cfg.ReplayBatch,
+		auditWindow: cfg.AuditWindow,
+		maxLen:      cfg.MaxLen,
 	}, nil
 }
 
@@ -179,11 +241,14 @@ func (s *Spool) Append(ctx context.Context, d transport.Delivery) (spool.Stored,
 	if err != nil {
 		return spool.Stored{}, fmt.Errorf("redisstream: encode delivery: %w", err)
 	}
-	keys := []string{s.dedupKey + string(d.Receipt), s.seqKey, s.streamKey}
+	keys := []string{s.dedupKey + string(d.Receipt), s.seqKey, s.streamKey, s.ridxKey}
 	res, err := redis.NewScript(appendScript).Run(ctx, s.client, keys,
-		s.dedupTTL.Milliseconds(), string(payload), string(d.Receipt)).Slice()
+		s.dedupTTL.Milliseconds(), string(payload), string(d.Receipt), s.maxLen).Slice()
 	if err != nil {
 		return spool.Stored{}, fmt.Errorf("redisstream: append: %w", err)
+	}
+	if len(res) == 3 && toInt(res[0]) == 2 {
+		return spool.Stored{}, ErrQuotaExceeded
 	}
 	duplicate, seq, pos, err := parseAppendResult(res)
 	if err != nil {
@@ -229,27 +294,87 @@ func (s *Spool) Read(ctx context.Context, from transport.Pos) ([]transport.Deliv
 }
 
 // Commit 推进连续水位；乱序提交先进入 done ZSET。
+//
+// #272：Commit 不依赖带 TTL 的 dedup key。dedup 过期后依次回退到持久 receipt
+// 索引和 Stream 内查找；已提交/已裁剪/不存在的 receipt 视为幂等 no-op，
+// 避免 poison 记录在每次重启时无限重放。
 func (s *Spool) Commit(ctx context.Context, receipt transport.Receipt) error {
 	if receipt == "" {
 		return ErrEmptyReceipt
 	}
-	raw, err := s.client.Get(ctx, s.dedupKey+string(receipt)).Result()
-	if errors.Is(err, redis.Nil) {
-		return fmt.Errorf("%w: %s", ErrNotFound, receipt)
-	}
+	id, err := s.lookupReceiptLocked(ctx, receipt)
 	if err != nil {
-		return fmt.Errorf("redisstream: lookup receipt: %w", err)
+		return err
 	}
-	parts := strings.SplitN(raw, "|", 2)
-	if len(parts) != 2 || parts[0] == "" {
-		return fmt.Errorf("redisstream: invalid dedup value %q", raw)
+	if id == "" {
+		// 已提交并裁剪（或从未存在）：重复 Commit 是 no-op（#272）。
+		return nil
 	}
-	keys := []string{s.commitKey, s.doneKey, s.streamKey}
-	if _, err := redis.NewScript(commitScript).Run(ctx, s.client, keys, parts[0]).Result(); err != nil {
+	keys := []string{s.commitKey, s.doneKey, s.streamKey, s.ridxKey}
+	if _, err := redis.NewScript(commitScript).Run(ctx, s.client, keys,
+		id, string(receipt), s.auditWindow.Milliseconds()).Result(); err != nil {
 		return fmt.Errorf("redisstream: commit: %w", err)
 	}
 	s.committed.Add(1)
 	return nil
+}
+
+// lookupReceiptLocked 返回 receipt 对应的 Stream ID：dedup → 持久索引 → Stream 扫描。
+func (s *Spool) lookupReceiptLocked(ctx context.Context, receipt transport.Receipt) (string, error) {
+	raw, err := s.client.Get(ctx, s.dedupKey+string(receipt)).Result()
+	if err == nil {
+		return parseDedupID(raw)
+	}
+	if !errors.Is(err, redis.Nil) {
+		return "", fmt.Errorf("redisstream: lookup receipt: %w", err)
+	}
+	raw, err = s.client.HGet(ctx, s.ridxKey, string(receipt)).Result()
+	if err == nil {
+		return parseDedupID(raw)
+	}
+	if !errors.Is(err, redis.Nil) {
+		return "", fmt.Errorf("redisstream: lookup receipt index: %w", err)
+	}
+	// 兼容旧版本写入、没有 ridx 的记录：扫描水印之后的未提交条目（#272）。
+	return s.scanReceipt(ctx, receipt)
+}
+
+// parseDedupID 解析 dedup/ridx 的 "id|seq" 值。
+func parseDedupID(raw string) (string, error) {
+	parts := strings.SplitN(raw, "|", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return "", fmt.Errorf("redisstream: invalid dedup value %q", raw)
+	}
+	return parts[0], nil
+}
+
+// scanReceipt 在 commit 水位之后查找 receipt；只用于 dedup/ridx 都缺失的兼容路径。
+func (s *Spool) scanReceipt(ctx context.Context, receipt transport.Receipt) (string, error) {
+	current, err := s.client.Get(ctx, s.commitKey).Result()
+	if errors.Is(err, redis.Nil) {
+		current = "0-0"
+	} else if err != nil {
+		return "", fmt.Errorf("redisstream: read commit: %w", err)
+	}
+	start := "(" + current
+	for {
+		msgs, err := s.client.XRangeN(ctx, s.streamKey, start, "+", s.replayBatch).Result()
+		if err != nil {
+			return "", fmt.Errorf("redisstream: scan receipt: %w", err)
+		}
+		if len(msgs) == 0 {
+			return "", nil
+		}
+		for _, msg := range msgs {
+			if got, ok := msg.Values["receipt"].(string); ok && got == string(receipt) {
+				return msg.ID, nil
+			}
+		}
+		start = "(" + msgs[len(msgs)-1].ID
+		if int64(len(msgs)) < s.replayBatch {
+			return "", nil
+		}
+	}
 }
 
 // Replay 返回 commit 之后、且不在 done 中的记录。
