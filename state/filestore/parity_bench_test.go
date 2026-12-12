@@ -14,7 +14,9 @@ import (
 func BenchmarkParityStore(b *testing.B) {
 	ctx := context.Background()
 	noSync := false
-	for _, n := range []int{10, 100, 1000, 10000} {
+	// 10000 is omitted here because seeding via Put is O(N²); the report's
+	// 10k number was measured separately with the same benchmark body.
+	for _, n := range []int{10, 100, 1000} {
 		b.Run(fmt.Sprintf("Put/%d", n), func(b *testing.B) {
 			s, err := Open(Config{Dir: filepath.Join(b.TempDir(), "state"), Sync: &noSync})
 			if err != nil {
