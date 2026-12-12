@@ -338,3 +338,62 @@ func TestMilkyManagement(t *testing.T) {
 		t.Fatalf("calls = %+v", calls)
 	}
 }
+
+// TestNoticeReceiptsDistinguishOccurrences 回归 #273：同一秒内两次撤回（message_seq
+// 不同）或不同成员变动必须得到不同 receipt；相同载荷重投仍得到相同 receipt。
+func TestNoticeReceiptsDistinguishOccurrences(t *testing.T) {
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "milky", Account: "1"},
+		BaseURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	receipt := func(raw string) string {
+		t.Helper()
+		d, err := a.parseDelivery([]byte(raw))
+		if err != nil {
+			t.Fatalf("parseDelivery: %v", err)
+		}
+		return string(d.Receipt)
+	}
+	recall111 := `{"event_type":"message_recall","time":1700000000,"data":{"message_scene":"group","peer_id":20002,"message_seq":111}}`
+	recall222 := `{"event_type":"message_recall","time":1700000000,"data":{"message_scene":"group","peer_id":20002,"message_seq":222}}`
+	joinA := `{"event_type":"group_member_increase","time":1700000000,"data":{"group_id":20002,"user_id":30003,"operator_id":90001}}`
+	joinB := `{"event_type":"group_member_increase","time":1700000000,"data":{"group_id":20002,"user_id":30004,"operator_id":90001}}`
+
+	r1, r2 := receipt(recall111), receipt(recall222)
+	if r1 == r2 {
+		t.Fatalf("different recalls share receipt %q", r1)
+	}
+	if again := receipt(recall111); again != r1 {
+		t.Fatalf("redelivered recall receipt = %q, want %q", again, r1)
+	}
+	if j1, j2 := receipt(joinA), receipt(joinB); j1 == j2 {
+		t.Fatalf("different members share receipt %q", j1)
+	}
+
+	// 撤回事件本身也要有稳定的原生 ID，且不同 message_seq 不共用事件 ID。
+	d, err := a.parseDelivery([]byte(recall111))
+	if err != nil {
+		t.Fatalf("parseDelivery: %v", err)
+	}
+	ev, err := a.Decode(d)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.Kind != event.KindMessageDelete || ev.NativeID == "" {
+		t.Fatalf("recall event = %+v", ev)
+	}
+	d2, err := a.parseDelivery([]byte(recall222))
+	if err != nil {
+		t.Fatalf("parseDelivery: %v", err)
+	}
+	ev2, err := a.Decode(d2)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.ID == ev2.ID {
+		t.Fatalf("different recalls share event ID %q", ev.ID)
+	}
+}

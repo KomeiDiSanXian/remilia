@@ -535,6 +535,14 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 				ev.Chat.Name = msg.Guild.Name
 			}
 		}
+		// #268：<at> 段必须回填 Caps.Mentions/MentionAware，moderation 的
+		// `/mute @user 15m` 依赖它解析目标；机器人 ID 取事件 login，退回配置账号。
+		selfID := a.cfg.Account.Account
+		if raw.Login != nil && raw.Login.User != nil && raw.Login.User.ID != "" {
+			selfID = raw.Login.User.ID
+		}
+		ev.Caps.MentionAware = true
+		fillMentionCaps(&ev.Caps, ev.Segments, selfID)
 	}
 	switch raw.Type {
 	case "message-created":
@@ -587,6 +595,25 @@ var (
 	tagRe  = regexp.MustCompile(`<(/?)([a-zA-Z_][a-zA-Z0-9_-]*)([^>]*)>`)
 	attrRe = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"`)
 )
+
+// fillMentionCaps 从已解析的段回填 @ 能力（#268）：Caps.Mentions 驱动
+// moderation 的目标解析，DirectedAtBot 判断是否 @ 了机器人。selfID 为空时仍
+// 填充 Mentions，但无法判定 directed。
+func fillMentionCaps(caps *event.Caps, segments []event.Segment, selfID string) {
+	var mentions []event.User
+	for _, seg := range segments {
+		if seg.Type != event.SegmentMention || seg.UserID == "" {
+			continue
+		}
+		mention := event.User{ID: seg.UserID, DisplayName: seg.Name}
+		if selfID != "" && seg.UserID == selfID {
+			mention.IsSelf = true
+			caps.DirectedAtBot = true
+		}
+		mentions = append(mentions, mention)
+	}
+	caps.Mentions = mentions
+}
 
 func parseContent(content string) []event.Segment {
 	var out []event.Segment

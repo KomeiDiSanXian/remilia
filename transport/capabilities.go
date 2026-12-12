@@ -14,6 +14,10 @@ const (
 	CapDelete
 	CapReact
 	CapTyping
+	// CapMute / CapKick 是群管动作。适配器只有真正实现对应 effect.Action
+	// 的 Encode 才能声明，否则能力门控命令会发出无法完成的操作（#278）。
+	CapMute
+	CapKick
 )
 
 // Supports 报告是否支持某个动作。

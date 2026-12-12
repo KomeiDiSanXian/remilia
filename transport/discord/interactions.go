@@ -19,7 +19,6 @@ import (
 	"github.com/bwmarrin/discordgo"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 const maxInteractionBody = 4 << 20
@@ -75,14 +74,8 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	// 命令/组件/Modal 先 deferred，避免 3 秒超时。
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"type":5}`))
-	raw, err := jsonx.Marshal(wireEvent{Type: "interaction_create", Interaction: &inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
-	if err != nil {
-		return
-	}
-	select {
-	case a.events <- transport.Delivery{Receipt: transport.Receipt("discord:interaction:" + inter.ID), Raw: transport.RawEvent{Payload: raw}}:
-	default:
-	}
+	// 与 gateway 共用同一交付路径（#277），receipt/native key 保持一致。
+	a.emitInteraction(&inter)
 }
 
 func interactionText(data discordgo.InteractionData) string {

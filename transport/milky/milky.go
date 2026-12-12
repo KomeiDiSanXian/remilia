@@ -51,6 +51,9 @@ type Adapter struct {
 	wg           sync.WaitGroup
 	closed       bool
 	reconnecting bool
+	// selfID 是 get_login_info 返回的登录账号（#268），作为事件信封 self_id
+	// 缺失时的兜底；两者都未知时无法判定 @ 机器人。
+	selfID int64
 }
 
 // New 校验配置并创建适配器。
@@ -90,11 +93,16 @@ func (a *Adapter) Connect(parent context.Context) error {
 	}
 	a.ctx, a.cancel = context.WithCancel(parent)
 	a.mu.Unlock()
-	var info map[string]any
+	var info struct {
+		UserID int64 `json:"user_id"`
+	}
 	if err := a.call(context.Background(), "get_login_info", nil, &info); err != nil {
 		a.cancel()
 		return fmt.Errorf("milky: get_login_info: %w", err)
 	}
+	a.mu.Lock()
+	a.selfID = info.UserID
+	a.mu.Unlock()
 	conn, err := a.dial()
 	if err != nil {
 		a.cancel()
@@ -267,9 +275,13 @@ func (a *Adapter) Close(ctx context.Context) error {
 }
 
 type envelope struct {
-	EventType string           `json:"event_type"`
-	Time      int64            `json:"time"`
-	Data      jsonx.RawMessage `json:"data"`
+	EventType string `json:"event_type"`
+	Time      int64  `json:"time"`
+	// SelfID 是接收事件的机器人账号 ID（#268）。判断 @ 是否指向机器人必须用它；
+	// 旧实现拿 peer_id（群号）或昵称 "bot" 猜测，会把群号相同/昵称为 bot 的
+	// 普通用户误判成机器人。
+	SelfID int64            `json:"self_id"`
+	Data   jsonx.RawMessage `json:"data"`
 }
 
 type incomingMessage struct {
@@ -305,22 +317,46 @@ type incomingSegment struct {
 	} `json:"data"`
 }
 
+// eventIdentity 是 Milky 非消息事件可携带的标识字段（#273）。不同事件类型的
+// data 结构不同，按字段名宽松解析即可：缺失字段为 0，重复投递仍然稳定。
+type eventIdentity struct {
+	PeerID     int64  `json:"peer_id"`
+	GroupID    int64  `json:"group_id"`
+	UserID     int64  `json:"user_id"`
+	SenderID   int64  `json:"sender_id"`
+	OperatorID int64  `json:"operator_id"`
+	MessageSeq int64  `json:"message_seq"`
+	RequestID  string `json:"request_id"`
+	Flag       string `json:"flag"`
+}
+
+// nativeID 返回事件的原生键（#273）：message_receive 用 message_seq；
+// 其余事件用 event_type + time + 事件标识字段组合，避免同一秒内的两次撤回
+// （message_seq 不同）或不同成员变动的 receipt 碰撞。相同载荷重投得到同一键。
+func nativeID(env envelope) string {
+	if env.EventType == "message_receive" {
+		var msg incomingMessage
+		if jsonx.Unmarshal(env.Data, &msg) == nil && msg.MessageSeq != 0 {
+			return strconv.FormatInt(msg.MessageSeq, 10)
+		}
+	}
+	var id eventIdentity
+	_ = jsonx.Unmarshal(env.Data, &id)
+	if id.PeerID != 0 || id.GroupID != 0 || id.UserID != 0 || id.SenderID != 0 ||
+		id.OperatorID != 0 || id.MessageSeq != 0 || id.RequestID != "" || id.Flag != "" {
+		return fmt.Sprintf("%s/%d/%d/%d/%d/%d/%d/%d/%s/%s", env.EventType, env.Time,
+			id.PeerID, id.GroupID, id.UserID, id.SenderID, id.OperatorID, id.MessageSeq,
+			id.RequestID, id.Flag)
+	}
+	return fmt.Sprintf("%s/%d", env.EventType, env.Time)
+}
+
 func (a *Adapter) parseDelivery(data []byte) (transport.Delivery, error) {
 	var env envelope
 	if err := jsonx.Unmarshal(data, &env); err != nil {
 		return transport.Delivery{}, err
 	}
-	native := ""
-	switch env.EventType {
-	case "message_receive":
-		var msg incomingMessage
-		if err := jsonx.Unmarshal(env.Data, &msg); err != nil {
-			return transport.Delivery{}, err
-		}
-		native = strconv.FormatInt(msg.MessageSeq, 10)
-	default:
-		native = fmt.Sprintf("%s/%d", env.EventType, env.Time)
-	}
+	native := nativeID(env)
 	if native == "" {
 		return transport.Delivery{}, errors.New("milky: missing native id")
 	}
@@ -353,10 +389,12 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		return event.Event{}, err
 	}
 	now := time.Now()
+	native := nativeID(env)
 	ev := event.Event{
 		Schema:     event.SchemaVersion,
-		ID:         fmt.Sprintf("milky:%s:%d", env.EventType, env.Time),
+		ID:         "milky:" + native,
 		DedupKey:   string(d.Receipt),
+		NativeID:   native,
 		Tenant:     a.cfg.Account.Tenant,
 		Platform:   "milky",
 		Account:    a.cfg.Account.Account,
@@ -364,7 +402,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		Seq:        d.Seq,
 	}
 	if ev.DedupKey == "" {
-		ev.DedupKey = event.MakeDedupKey(a.cfg.Account.Tenant, "milky", a.cfg.Account.Account, a.chatFor(env), fmt.Sprintf("%s/%d", env.EventType, env.Time))
+		ev.DedupKey = event.MakeDedupKey(a.cfg.Account.Tenant, "milky", a.cfg.Account.Account, a.chatFor(env), native)
 	}
 	occurred := time.Unix(env.Time, 0)
 	if env.Time == 0 {
@@ -402,15 +440,23 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		if !ev.Chat.IsGroup {
 			ev.Caps.DirectedAtBot = true
 		}
+		// #268：mention 段必须回填 Caps.Mentions/MentionAware，moderation 的
+		// `/mute @user 15m` 依赖它解析目标；DirectedAtBot 只认 self_id。
+		selfID := a.selfIDFor(env.SelfID)
+		ev.Caps.MentionAware = true
 		for _, seg := range msg.Segments {
 			switch seg.Type {
 			case "text":
 				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: seg.Data.Text})
 			case "mention":
-				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMention, UserID: strconv.FormatInt(seg.Data.UserID, 10)})
-				if seg.Data.UserID == msg.PeerID || seg.Data.Name == "bot" {
+				id := strconv.FormatInt(seg.Data.UserID, 10)
+				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMention, UserID: id, Name: seg.Data.Name})
+				mention := event.User{ID: id, DisplayName: seg.Data.Name}
+				if selfID != 0 && seg.Data.UserID == selfID {
+					mention.IsSelf = true
 					ev.Caps.DirectedAtBot = true
 				}
+				ev.Caps.Mentions = append(ev.Caps.Mentions, mention)
 			case "mention_all":
 				ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMentionAll})
 			case "face":
@@ -757,6 +803,17 @@ func role(s string) event.GroupRole {
 	default:
 		return event.GroupRoleUnknown
 	}
+}
+
+// selfIDFor 返回机器人自身账号 ID（#268）：事件信封的 self_id 优先，
+// 缺失时退回 Connect 时 get_login_info 的结果；都未知返回 0。
+func (a *Adapter) selfIDFor(envelopeSelfID int64) int64 {
+	if envelopeSelfID != 0 {
+		return envelopeSelfID
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.selfID
 }
 
 // Capabilities 实现 transport.CapabilityReporter。
