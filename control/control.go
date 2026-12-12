@@ -46,6 +46,9 @@ type Config struct {
 	Ready func(context.Context) error
 	// Doctor 可选；非 nil 时提供 GET /api/v1/doctor（安全子集，离线检查）。
 	Doctor func(context.Context) doctor.Report
+	// Reload 可选；非 nil 时把配置热加载状态写入 /healthz 的 config_reload 字段。
+	// 该状态不影响 /readyz：一次失败的重载不会让节点退出就绪。
+	Reload func() ReloadStatus
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
 	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
@@ -190,7 +193,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, healthResponse{
+	resp := healthResponse{
 		Status:              "ok",
 		Node:                s.cfg.Node,
 		Version:             s.cfg.Version,
@@ -198,7 +201,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		FrameworkVersion:    s.cfg.FrameworkVersion,
 		Commit:              s.cfg.Commit,
 		UptimeSeconds:       time.Since(s.started).Seconds(),
-	})
+	}
+	if s.cfg.Reload != nil {
+		status := s.cfg.Reload()
+		resp.ConfigReload = &status
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
@@ -285,13 +293,30 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 }
 
 type healthResponse struct {
-	Status              string  `json:"status"`
-	Node                string  `json:"node"`
-	Version             string  `json:"version,omitempty"`
-	DistributionVersion string  `json:"distribution_version,omitempty"`
-	FrameworkVersion    string  `json:"framework_version,omitempty"`
-	Commit              string  `json:"commit,omitempty"`
-	UptimeSeconds       float64 `json:"uptime_seconds"`
+	Status              string        `json:"status"`
+	Node                string        `json:"node"`
+	Version             string        `json:"version,omitempty"`
+	DistributionVersion string        `json:"distribution_version,omitempty"`
+	FrameworkVersion    string        `json:"framework_version,omitempty"`
+	Commit              string        `json:"commit,omitempty"`
+	UptimeSeconds       float64       `json:"uptime_seconds"`
+	ConfigReload        *ReloadStatus `json:"config_reload,omitempty"`
+}
+
+// ReloadStatus 是配置热加载的最近状态，写入 /healthz 的 config_reload 字段。
+//
+// 它只用于观测：失败的重载会让 Error 非空，但不会改变 /readyz。
+type ReloadStatus struct {
+	// Enabled 表示启动时是否启用了配置监听。
+	Enabled bool `json:"enabled"`
+	// LastAttempt 是最近一次解析/应用尝试的时间。
+	LastAttempt time.Time `json:"last_attempt,omitzero"`
+	// LastSuccess 是最近一次成功应用的时间。
+	LastSuccess time.Time `json:"last_success,omitzero"`
+	// RestartRequired 列出本次变化中需要重启才能生效的顶层配置段。
+	RestartRequired []string `json:"restart_required,omitempty"`
+	// Error 是最近一次失败原因；成功后清空。
+	Error string `json:"error,omitempty"`
 }
 
 type accountsResponse struct {

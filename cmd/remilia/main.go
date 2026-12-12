@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -137,9 +136,22 @@ func run() error {
 		return err
 	}
 	if *check {
-		log.Printf("[remilia] config %s is valid (version=%d accounts=%d)", *configPath, cfg.Version, len(cfg.Accounts))
+		log.Printf("[remilia] config %s is valid (version=%d accounts=%d logging=%s/%s reload=%t)",
+			*configPath, cfg.Version, len(cfg.Accounts), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)
 		return nil
 	}
+	// 日志器要在其余组件之前建立：启动告警、tracing 初始化等都要走同一 sink。
+	logs := logbuf.New(1000)
+	logMgr, err := newLogManager(cfg.Logging, os.Stderr, logs)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logMgr.Close() }()
+	logger := logMgr.Logger()
+	// 让未显式注入 Logger 的插件回退到同一份可热加载配置。
+	slog.SetDefault(logger)
+	log.SetOutput(logMgr.Writer())
+
 	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
 		log.Printf("[warn] ha.mode=node with outbox backend file: effects may be lost on crash takeover; use outbox backend redis")
 	}
@@ -149,7 +161,30 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// tracing provider 必须在 runtime/engine 启动前安装；配置热加载见 #179。
+	// 配置监听只应用 logging.*；失败时旧配置与 readiness 都不变。
+	reloader, err := newConfigReloader(reloadOptions{
+		Enabled:  cfg.Reload.Enabled,
+		Path:     *configPath,
+		Interval: duration(cfg.Reload.Interval),
+		Debounce: defaultReloadDebounce,
+		Logger:   logger,
+		Initial:  cfg,
+		Apply: func(next *Config) error {
+			// logging 未变化时不要重开文件：重启专属字段的变更不应因日志文件
+			// 偶发不可写而被整体拒绝。
+			if next.Logging == logMgr.Config() {
+				return nil
+			}
+			return logMgr.Apply(next.Logging)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer reloader.Close()
+	reloader.Start(ctx)
+
+	// tracing provider 必须在 runtime/engine 启动前安装；observability.* 仅支持重启生效。
 	sampleRatio := -1.0
 	if cfg.Observability.Tracing.SampleRatio != nil {
 		sampleRatio = *cfg.Observability.Tracing.SampleRatio
@@ -212,9 +247,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	logs := logbuf.New(1000)
-	log.SetOutput(io.MultiWriter(os.Stderr, logs))
 	bundle := i18n.New(cfg.I18N.Fallback)
 	if cfg.I18N.Dir != "" {
 		if err := bundle.LoadDir(cfg.I18N.Dir); err != nil {
@@ -323,6 +355,7 @@ func run() error {
 			Ready:               readyFunc(mgr),
 			PProf:               pprofOnAdmin,
 			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
+			Reload:              reloader.Health,
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())

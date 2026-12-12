@@ -213,6 +213,63 @@ func TestNewKeepsLegacyVersionAlias(t *testing.T) {
 	}
 }
 
+// TestHealthConfigReloadStatus 覆盖 /healthz 的 config_reload 字段。
+func TestHealthConfigReloadStatus(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := Config{
+		Node:     "node-a",
+		Addr:     "127.0.0.1:0",
+		Accounts: func() []runtime.AccountStatus { return nil },
+		Reload: func() ReloadStatus {
+			return ReloadStatus{
+				Enabled:         true,
+				LastAttempt:     now,
+				LastSuccess:     now,
+				RestartRequired: []string{"accounts"},
+				Error:           "bad yaml",
+			}
+		},
+	}
+	_, base := startServer(t, cfg)
+
+	status, body := get(t, base+"/healthz", "")
+	if status != http.StatusOK {
+		t.Fatalf("healthz = %d %s", status, body)
+	}
+	var resp healthResponse
+	if err := jsonx.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("decode healthz: %v", err)
+	}
+	if resp.ConfigReload == nil {
+		t.Fatalf("config_reload missing: %s", body)
+	}
+	if !resp.ConfigReload.Enabled || resp.ConfigReload.Error != "bad yaml" ||
+		!resp.ConfigReload.LastSuccess.Equal(now) ||
+		len(resp.ConfigReload.RestartRequired) != 1 || resp.ConfigReload.RestartRequired[0] != "accounts" {
+		t.Fatalf("unexpected config_reload: %+v", resp.ConfigReload)
+	}
+}
+
+// TestReloadErrorDoesNotAffectReadiness 确认重载失败只影响 /healthz 字段。
+func TestReloadErrorDoesNotAffectReadiness(t *testing.T) {
+	cfg := Config{
+		Node:     "node-a",
+		Addr:     "127.0.0.1:0",
+		Accounts: func() []runtime.AccountStatus { return nil },
+		Ready:    func(context.Context) error { return nil },
+		Reload:   func() ReloadStatus { return ReloadStatus{Enabled: true, Error: "boom"} },
+	}
+	_, base := startServer(t, cfg)
+
+	if status, body := get(t, base+"/readyz", ""); status != http.StatusOK {
+		t.Fatalf("readyz = %d %s", status, body)
+	}
+	if status, body := get(t, base+"/healthz", ""); status != http.StatusOK ||
+		!strings.Contains(body, `"error":"boom"`) {
+		t.Fatalf("healthz = %d %s", status, body)
+	}
+}
+
 func TestDoctorEndpoint(t *testing.T) {
 	passing := doctor.Report{
 		GeneratedAt: time.Now().UTC(),

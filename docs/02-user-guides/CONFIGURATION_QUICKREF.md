@@ -14,6 +14,8 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 |---|---|
 | `version` | 固定为 `1` |
 | `node` | 节点标识：`id` |
+| `logging` | 日志：`level`、`format`、`file`、`add_source`（支持热加载） |
+| `reload` | 配置轮询：`enabled`、`interval`（最小 1s） |
 | `admin` | 只读管理面：`listen`、`token` |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef` |
 | `state` | `backend: memory|file|sqlite|redis`，可选 `dir`/`addr` |
@@ -93,6 +95,24 @@ ha:
 - 单机多进程：`lease: file`；数据目录必须按进程/账号隔离。
 - 跨机 HA：`lease: etcd|k8s` + `spool: redis` + `outbox: redis`。
 - `file` outbox 在 kill -9 下仍有跨机丢失/重复窗口；exactly-once 不是端到端保证。
+
+## 日志与热加载
+
+```yaml
+logging:
+  level: info                # debug | info | warn | error
+  format: text               # text | json
+  file: ""                   # 非空时同时写文件（0600，目录自动创建）
+  add_source: false
+
+reload:
+  enabled: true
+  interval: 2s               # 最小 1s
+```
+
+只有 `logging.*` 可以热加载；账号、HA、state、spool、transport、admin、插件配置
+都需要重启。完整清单与 `/healthz` 的 `config_reload` 字段见
+[配置热加载与日志配置](CONFIG_RELOAD.md)。
 
 ## 插件
 

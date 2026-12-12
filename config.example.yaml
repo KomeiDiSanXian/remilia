@@ -3,11 +3,24 @@ version: 1
 node:
   id: node-a
 
+# 进程日志（level/format/file/add_source 支持热加载）。
+# 详见 docs/02-user-guides/CONFIG_RELOAD.md。
+logging:
+  level: info               # debug | info | warn | error
+  format: text              # text | json
+  file: ""                  # 非空时追加写入该文件（0600，目录自动创建）；stderr 输出保留
+  add_source: false         # true 时附加 source=<file:line>
+
+# 配置热加载：轮询配置文件，只应用 logging.*；其余字段需重启。
+reload:
+  enabled: false            # 默认关闭；生产环境建议开启
+  interval: 2s              # 轮询间隔，最小 1s
+
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
   token: ""                  # 非空时要求 Authorization: Bearer <token>
 
-# 可观测性扩展（默认全部关闭；修改后需要重启，#179 落地后才支持热加载）
+# 可观测性扩展（默认全部关闭；修改后需要重启，不在 logging 热加载子集内）
 observability:
   tracing:
     enabled: false           # true 时启用 OpenTelemetry OTLP/HTTP 追踪

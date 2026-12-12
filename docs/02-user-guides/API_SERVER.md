@@ -21,7 +21,7 @@ admin:
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit` |
+| GET | `/healthz` | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit`、`config_reload` |
 | GET | `/readyz` | 就绪；账号未 ready 或跨 scope 依赖 stale 时返回 503 |
 | GET | `/api/v1/accounts` | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
 | GET | `/api/v1/leases` | 租约视图 |
@@ -31,6 +31,10 @@ admin:
 
 `/api/v1/doctor` 在未配置 `Doctor` 处理器时不存在（404）。报告结构、检查项与脱敏规则见
 [启动前自检（doctor）](DOCTOR.md)。
+
+`/healthz` 在启用配置监听的进程里还会返回 `config_reload`（`enabled`、
+`last_attempt`、`last_success`、`restart_required`、`error`）。它只用于观测：失败的
+热加载不会改变 `/readyz`。字段与语义见[配置热加载与日志配置](CONFIG_RELOAD.md)。
 
 不存在 `/api/v1/version`，也不存在 v1 的 bots/plugins/platforms/config/auditlog/RBAC/FSM/scheduler 写端点。
 

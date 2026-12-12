@@ -20,6 +20,8 @@ import (
 type Config struct {
 	Version       int                       `yaml:"version"`
 	Node          NodeConfig                `yaml:"node"`
+	Logging       LoggingConfig             `yaml:"logging"`
+	Reload        ReloadConfig              `yaml:"reload"`
 	Accounts      []AccountConfig           `yaml:"accounts"`
 	HA            HAConfig                  `yaml:"ha"`
 	State         StateConfig               `yaml:"state"`
@@ -28,6 +30,34 @@ type Config struct {
 	Admin         AdminConfig               `yaml:"admin"`
 	Observability ObservabilityConfig       `yaml:"observability"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
+}
+
+// LoggingConfig 是进程日志配置。
+//
+// 所有字段都属于可热加载子集：修改后由配置监听器原地替换 handler，
+// 已经通过 Logger() 取得的 *slog.Logger 同步生效，不需要重启进程。
+type LoggingConfig struct {
+	// Level 是 debug | info | warn | error；默认 info。
+	Level string `yaml:"level"`
+	// Format 是 text | json；默认 text。
+	Format string `yaml:"format"`
+	// File 非空时把日志追加写入该文件（目录自动创建，文件权限 0600）。
+	// 配置 file 时仍然保留 console 输出：slog 与标准库 log 同时写文件和 stderr，
+	// 这样前台运行和集中采集都能看到完整日志。
+	File string `yaml:"file"`
+	// AddSource 为 true 时每条日志附加 source=<file:line>。
+	AddSource bool `yaml:"add_source"`
+}
+
+// ReloadConfig 是配置热加载（轮询）配置。
+//
+// enabled 与 interval 本身只在启动时读取：关闭状态下不会启动监听协程，
+// 运行期修改这两项需要重启进程（见 docs/02-user-guides/CONFIG_RELOAD.md）。
+type ReloadConfig struct {
+	// Enabled 控制是否启动配置文件轮询监听；默认 false。
+	Enabled bool `yaml:"enabled"`
+	// Interval 是轮询间隔，默认 2s；最小 1s，避免高频 stat/read。
+	Interval string `yaml:"interval"`
 }
 
 // ObservabilityConfig 是 tracing / pprof / coredump 配置。
@@ -251,6 +281,14 @@ func LoadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParseConfig(data)
+}
+
+// ParseConfig 解析、填充默认值并校验配置字节。
+//
+// LoadConfig 与配置热加载共用这一条路径：热加载只会在本函数返回 nil 时
+// 才应用新配置，因此启动校验与运行期校验的语义完全一致。
+func ParseConfig(data []byte) (*Config, error) {
 	// 与 v1 一致：支持 ${VAR}/$VAR 环境变量展开；缺失变量展开为空。
 	data = []byte(os.ExpandEnv(string(data)))
 	var cfg Config
@@ -269,6 +307,11 @@ func LoadConfig(path string) (*Config, error) {
 func (c *Config) applyDefaults() {
 	if c.Version == 0 {
 		c.Version = 1
+	}
+	c.Logging.Level = normalizeLogLevel(c.Logging.Level)
+	c.Logging.Format = normalizeLogFormat(c.Logging.Format)
+	if c.Reload.Interval == "" {
+		c.Reload.Interval = "2s"
 	}
 	if c.HA.Mode == "" {
 		c.HA.Mode = "process"
@@ -625,6 +668,12 @@ func (c *Config) validate() error {
 	if c.Admin.Token != "" && c.Admin.Listen == "" {
 		return errors.New("config: admin.token requires admin.listen")
 	}
+	if err := c.validateLogging(); err != nil {
+		return err
+	}
+	if err := c.validateReload(); err != nil {
+		return err
+	}
 	if err := c.validateObservability(); err != nil {
 		return err
 	}
@@ -632,6 +681,34 @@ func (c *Config) validate() error {
 		if _, err := time.ParseDuration(s); err != nil {
 			return fmt.Errorf("config: invalid duration %q: %w", s, err)
 		}
+	}
+	return nil
+}
+
+// validateLogging 校验 logging.level / logging.format。
+//
+// 具体的 handler 构造与文件打开留给运行期日志管理器；这里只做无副作用的
+// 枚举校验，保证 --check 与热加载使用同一套规则。
+func (c *Config) validateLogging() error {
+	if _, err := parseLogLevel(c.Logging.Level); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	switch normalizeLogFormat(c.Logging.Format) {
+	case "text", "json":
+	default:
+		return fmt.Errorf("config: logging.format: unsupported format %q (text|json)", c.Logging.Format)
+	}
+	return nil
+}
+
+// validateReload 校验轮询间隔；最小 1s，避免把配置监听变成忙轮询。
+func (c *Config) validateReload() error {
+	interval, err := time.ParseDuration(strings.TrimSpace(c.Reload.Interval))
+	if err != nil {
+		return fmt.Errorf("config: reload.interval: %w", err)
+	}
+	if interval < time.Second {
+		return fmt.Errorf("config: reload.interval must be at least 1s, got %s", interval)
 	}
 	return nil
 }
