@@ -58,7 +58,9 @@ func setup(pctx *plugin.Context) (any, error) {
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
 	}
-	pctx.Engine.Use(p.middleware)
+	// #281：具名注册。reload 时同名中间件原位替换，不会叠加读取旧 off 表的
+	// 闭包，也不会泄漏中间件实例。
+	pctx.Engine.UseNamed("pluginctrl", p.middleware)
 	p.register()
 	return p, nil
 }

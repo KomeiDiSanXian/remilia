@@ -40,9 +40,18 @@ type Authorizer interface {
 	Authorize(ctx context.Context, ev event.Event, permissions ...string) bool
 }
 
+// namedMiddleware 是带名字的全局中间件。
+//
+// #281：pluginctrl 重载时会重新注册同一中间件，若只追加就会留下闭包旧
+// off 表的实例并叠加抑制逻辑；具名注册允许原位替换。
+type namedMiddleware struct {
+	name string
+	fn   Middleware
+}
+
 type engineState struct {
 	matchers    []*Matcher
-	middlewares []Middleware
+	middlewares []namedMiddleware
 	authorizer  Authorizer
 	errs        []error
 
@@ -60,7 +69,7 @@ type candidateKey struct {
 	command string
 }
 
-func newEngineState(matchers []*Matcher, middlewares []Middleware, authorizer Authorizer, errs []error) *engineState {
+func newEngineState(matchers []*Matcher, middlewares []namedMiddleware, authorizer Authorizer, errs []error) *engineState {
 	return &engineState{
 		matchers:    matchers,
 		middlewares: middlewares,
@@ -167,49 +176,78 @@ type matcherChain struct {
 	handler Handler
 }
 
+// registrationState 记录一个插件分组的注册代次。
+//
+// #281：超时 Setup 可能在 Host 复位分组之后继续注册 matcher。matcher 在创建
+// 时记录分组代次，Host 超时后关闭该代次；代次不匹配或已关闭的注册一律丢弃。
+type registrationState struct {
+	epoch  uint64
+	closed bool
+	// fenced 表示该插件有一次超时 Setup 仍在运行；期间无分组的迟到注册
+	// 全部丢弃，直到超时 goroutine 真正退出或下一次 Setup 开始。
+	fenced bool
+}
+
 // Engine 是一个纯同步的 matcher 路由/执行器。
 type Engine struct {
-	state     atomic.Value // *engineState
-	write     sync.Mutex
-	group     string // 当前插件注册分组（Host 在 Setup 期间设置）
-	nextOrder int
+	state      atomic.Value // *engineState
+	write      sync.Mutex
+	group      string // 当前插件注册分组（Host 在 Setup 期间设置）
+	groupEpoch uint64
+	groups     map[string]*registrationState
+	// fencedCount 是仍在超时的 Setup 数量；>0 时丢弃无分组 matcher（#281）。
+	fencedCount int
+	epochSeq    uint64
+	nextOrder   int
 }
 
 // New 创建引擎。
 func New() *Engine {
-	e := &Engine{}
+	e := &Engine{groups: make(map[string]*registrationState)}
 	e.state.Store(newEngineState(nil, nil, nil, nil))
 	return e
 }
 
+// bindRegistration 在 matcher 创建时固定当前插件分组与注册代次（#281）。
+//
+// 不能在 Handle 时才读取分组：超时 Setup 的 goroutine 可能在 Host 复位
+// 分组之后才执行注册，那样会得到空分组并永久存活。
+func (e *Engine) bindRegistration(m *Matcher) *Matcher {
+	e.write.Lock()
+	m.group = e.group
+	m.groupEpoch = e.groupEpoch
+	e.write.Unlock()
+	return m
+}
+
 // On 创建 matcher；`.Handle` 才会注册。
 func (e *Engine) On(kind event.Kind, rules ...Rule) *Matcher {
-	return &Matcher{engine: e, kind: kind, rules: rules}
+	return e.bindRegistration(&Matcher{engine: e, kind: kind, rules: rules})
 }
 
 // OnCommand 创建命令 matcher。
 func (e *Engine) OnCommand(kind event.Kind, command string, rules ...Rule) *Matcher {
-	return &Matcher{engine: e, kind: kind, command: command, rules: rules}
+	return e.bindRegistration(&Matcher{engine: e, kind: kind, command: command, rules: rules})
 }
 
 // OnDefinition 创建带命令定义的 matcher（名称/别名/前缀/权限）。
 func (e *Engine) OnDefinition(kind event.Kind, def command.Definition, rules ...Rule) *Matcher {
-	return (&Matcher{engine: e, kind: kind, rules: rules}).Definition(def)
+	return e.bindRegistration((&Matcher{engine: e, kind: kind, rules: rules}).Definition(def))
 }
 
 // OnText 创建精确文本 matcher（不做命令前缀解析）。
 func (e *Engine) OnText(kind event.Kind, text string, rules ...Rule) *Matcher {
-	return &Matcher{engine: e, kind: kind, exact: text, rules: rules}
+	return e.bindRegistration(&Matcher{engine: e, kind: kind, exact: text, rules: rules})
 }
 
 // OnPrefix 创建文本前缀 matcher。
 func (e *Engine) OnPrefix(kind event.Kind, prefix string, rules ...Rule) *Matcher {
-	return &Matcher{engine: e, kind: kind, prefixText: prefix, rules: rules}
+	return e.bindRegistration(&Matcher{engine: e, kind: kind, prefixText: prefix, rules: rules})
 }
 
 // OnRegex 创建正则 matcher；表达式非法时错误由 Engine.Validate 返回。
 func (e *Engine) OnRegex(kind event.Kind, expr string, rules ...Rule) *Matcher {
-	m := &Matcher{engine: e, kind: kind, rules: rules}
+	m := e.bindRegistration(&Matcher{engine: e, kind: kind, rules: rules})
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		m.err = fmt.Errorf("engine: invalid regex %q: %w", expr, err)
@@ -221,17 +259,51 @@ func (e *Engine) OnRegex(kind event.Kind, expr string, rules ...Rule) *Matcher {
 
 // Use 追加全局中间件。
 func (e *Engine) Use(mw ...Middleware) *Engine {
+	if len(mw) == 0 {
+		return e
+	}
 	e.write.Lock()
 	defer e.write.Unlock()
 	cur := e.state.Load().(*engineState)
-	next := newEngineState(
-		cur.matchers,
-		append(append([]Middleware(nil), cur.middlewares...), mw...),
-		cur.authorizer,
-		cur.errs,
-	)
-	e.state.Store(next)
+	middlewares := make([]namedMiddleware, len(cur.middlewares), len(cur.middlewares)+len(mw))
+	copy(middlewares, cur.middlewares)
+	for _, fn := range mw {
+		middlewares = append(middlewares, namedMiddleware{fn: fn})
+	}
+	e.state.Store(newEngineState(cur.matchers, middlewares, cur.authorizer, cur.errs))
 	return e
+}
+
+// UseNamed 追加或替换一组具名全局中间件（#281）。
+//
+// 同名中间件已存在时原位替换，旧闭包立即失效；pluginctrl 重载因此不会
+// 叠加第二个中间件，也不会继续读取旧实例的会话开关表。
+func (e *Engine) UseNamed(name string, fn Middleware) *Engine {
+	if name == "" {
+		return e.Use(fn)
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	middlewares := make([]namedMiddleware, len(cur.middlewares))
+	copy(middlewares, cur.middlewares)
+	for i := range middlewares {
+		if middlewares[i].name == name {
+			middlewares[i].fn = fn
+			e.state.Store(newEngineState(cur.matchers, middlewares, cur.authorizer, cur.errs))
+			return e
+		}
+	}
+	middlewares = append(middlewares, namedMiddleware{name: name, fn: fn})
+	e.state.Store(newEngineState(cur.matchers, middlewares, cur.authorizer, cur.errs))
+	return e
+}
+
+// Authorize 使用注入的 Authorizer 判定权限，供需要分级行为的插件复用
+// 统一权限模型（#260：stats 用同一判定区分账号级与当前会话视图）。
+func (e *Engine) Authorize(ctx context.Context, ev event.Event, permissions ...string) bool {
+	a := e.state.Load().(*engineState).authorizer
+	return a != nil && a.Authorize(ctx, ev, permissions...)
 }
 
 // SetAuthorizer 注入权限判定器。
@@ -250,10 +322,85 @@ func (e *Engine) Validate() error {
 }
 
 // SetRegistrationGroup 设置后续 matcher 的默认分组（由插件 Host 在 Setup 期间调用）。
+//
+// 非空分组会开启一个新注册代次；同名分组再次 Setup 时旧代次自动失效。
 func (e *Engine) SetRegistrationGroup(group string) {
 	e.write.Lock()
+	defer e.write.Unlock()
+	if group == "" {
+		e.group = ""
+		e.groupEpoch = 0
+		return
+	}
+	if e.groups == nil {
+		e.groups = make(map[string]*registrationState)
+	}
+	st := e.groups[group]
+	if st == nil {
+		st = &registrationState{}
+		e.groups[group] = st
+	}
+	if st.fenced {
+		st.fenced = false
+		e.fencedCount--
+	}
+	e.epochSeq++
+	st.epoch = e.epochSeq
+	st.closed = false
 	e.group = group
-	e.write.Unlock()
+	e.groupEpoch = st.epoch
+}
+
+// CloseRegistrationGroup 关闭某个分组的当前注册代次（#281）。
+//
+// Host 在 Setup 超时后调用：之后无论超时 goroutine 何时创建并注册 matcher，
+// 都会因分组已关闭或代次不匹配被 Engine 丢弃。
+func (e *Engine) CloseRegistrationGroup(group string) {
+	if group == "" {
+		return
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	if st := e.groups[group]; st != nil {
+		st.closed = true
+	}
+}
+
+// FenceLateRegistrations 标记某个插件存在仍在运行的超时 Setup（#281）。
+//
+// 在 fence 清除前，创建时已看不到插件分组的迟到 matcher（group 为空）会被
+// 丢弃；Host 在超时 goroutine 返回后调用 ClearLateFence。
+func (e *Engine) FenceLateRegistrations(group string) {
+	if group == "" {
+		return
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	if e.groups == nil {
+		e.groups = make(map[string]*registrationState)
+	}
+	st := e.groups[group]
+	if st == nil {
+		st = &registrationState{}
+		e.groups[group] = st
+	}
+	if !st.fenced {
+		st.fenced = true
+		e.fencedCount++
+	}
+}
+
+// ClearLateFence 在超时 Setup 真正退出后解除迟到注册拦截。
+func (e *Engine) ClearLateFence(group string) {
+	if group == "" {
+		return
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	if st := e.groups[group]; st != nil && st.fenced {
+		st.fenced = false
+		e.fencedCount--
+	}
 }
 
 // RemoveGroup 移除某个分组注册的所有 matcher。
@@ -290,6 +437,23 @@ func (e *Engine) register(m *Matcher) {
 	}
 	if m.group == "" {
 		m.group = e.group
+		m.groupEpoch = e.groupEpoch
+	}
+	// #281：超时 Setup 仍在运行时，分组已被复位；它之后创建的无分组
+	// matcher 会落到这里并被丢弃。
+	if m.group == "" && e.fencedCount > 0 {
+		return
+	}
+	if st, ok := e.groups[m.group]; ok {
+		if st.closed {
+			return
+		}
+		// 显式 .Group() 的生命周期由插件自己负责（如 customcommands 运行期
+		// 命令，见 #280），只受关闭状态约束；Setup 期间绑定的分组还必须
+		// 与当前代次一致。
+		if !m.groupExplicit && m.groupEpoch != st.epoch {
+			return
+		}
 	}
 	// 注册阶段保持追加写：排序与索引在首次路由时由 ensureIndex 一次性完成。
 	// 旧 state 的切片长度更小，追加只会写到旧 len 之后，不会修改旧元素。

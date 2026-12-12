@@ -105,6 +105,9 @@ type Host struct {
 	generation Generation
 	deps       map[string]depRecord
 	disabled   map[string]bool
+	// lateSetups 记录已超时但 Setup goroutine 仍在运行的插件（#281）。
+	// 在它真正退出前禁止 Reload/Enable，避免旧 goroutine 注册到新代次。
+	lateSetups map[string]bool
 }
 
 type depRecord struct {
@@ -138,11 +141,12 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		return nil, err
 	}
 	return &Host{
-		cfg:       cfg,
-		instances: make(map[string]any),
-		descs:     make(map[string]*Descriptor),
-		deps:      make(map[string]depRecord),
-		disabled:  cloneBoolMap(cfg.Disabled),
+		cfg:        cfg,
+		instances:  make(map[string]any),
+		descs:      make(map[string]*Descriptor),
+		deps:       make(map[string]depRecord),
+		disabled:   cloneBoolMap(cfg.Disabled),
+		lateSetups: make(map[string]bool),
 	}, nil
 }
 
@@ -163,6 +167,12 @@ func (h *Host) Prepare(ctx context.Context) error {
 	if h.prepared {
 		h.mu.Unlock()
 		return errors.New("plugin: host already prepared")
+	}
+	for name := range h.lateSetups {
+		// #281：上一次超时 Setup 尚未退出时不能重新启动，否则迟到注册
+		// 可能落进新代次。
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q has a timed-out setup still running", name)
 	}
 	h.prepared = true
 	h.generation = nextGeneration()
@@ -281,6 +291,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	if h.cfg.SetupTimeout <= 0 {
 		inst, err := d.Setup(pctx)
 		if err != nil {
+			h.invalidateSetup(name)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		return inst, nil
@@ -300,11 +311,47 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	select {
 	case r := <-ch:
 		if r.err != nil {
+			h.invalidateSetup(name)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, r.err)
 		}
 		return r.inst, nil
 	case <-timeoutCtx.Done():
+		// #281：关闭本次注册代次并清掉半成品；同时给仍在运行的 Setup
+		// goroutine 加 fence，它在分组复位后创建的 matcher 也不会存活。
+		h.invalidateSetup(name)
+		h.fenceLateSetup(name)
+		go func() {
+			<-ch
+			h.clearLateSetup(name)
+		}()
 		return nil, fmt.Errorf("plugin: setup %q: %w", name, timeoutCtx.Err())
+	}
+}
+
+// invalidateSetup 让一次失败/超时 Setup 的注册全部失效（#281）。
+func (h *Host) invalidateSetup(name string) {
+	if h.cfg.Engine == nil {
+		return
+	}
+	h.cfg.Engine.CloseRegistrationGroup(name)
+	h.cfg.Engine.RemoveGroup(name)
+}
+
+func (h *Host) fenceLateSetup(name string) {
+	h.mu.Lock()
+	h.lateSetups[name] = true
+	h.mu.Unlock()
+	if h.cfg.Engine != nil {
+		h.cfg.Engine.FenceLateRegistrations(name)
+	}
+}
+
+func (h *Host) clearLateSetup(name string) {
+	h.mu.Lock()
+	delete(h.lateSetups, name)
+	h.mu.Unlock()
+	if h.cfg.Engine != nil {
+		h.cfg.Engine.ClearLateFence(name)
 	}
 }
 
@@ -337,6 +384,12 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 
 func (h *Host) rollbackSetup(started []string) {
 	_ = h.teardown(context.Background(), started)
+	// #281：回滚也要移除已启动插件的 matcher，避免启动失败后残留 handler。
+	if h.cfg.Engine != nil {
+		for _, name := range started {
+			h.invalidateSetup(name)
+		}
+	}
 	h.reset()
 }
 
@@ -736,6 +789,10 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 		h.mu.Unlock()
 		return fmt.Errorf("plugin %q is disabled", name)
 	}
+	if h.lateSetups[name] {
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q has a timed-out setup still running", name)
+	}
 	if _, ok := h.descs[name]; !ok {
 		h.mu.Unlock()
 		return fmt.Errorf("plugin %q is not loaded", name)
@@ -769,6 +826,17 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 // 避免出现"未加载且无法重载"的幽灵状态。
 func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activate bool, cause error) error {
 	h.cleanupFailedPrepare(ctx, name)
+	h.mu.Lock()
+	late := h.lateSetups[name]
+	h.mu.Unlock()
+	if late {
+		// #281：超时 Setup 仍在运行，不能立即重新 Setup（否则旧 goroutine
+		// 可能注册到新代次）。标记停用，等它退出后由 EnablePlugin 重试。
+		h.mu.Lock()
+		h.disabled[name] = true
+		h.mu.Unlock()
+		return fmt.Errorf("plugin: reload %q failed: %w; setup timeout still unwinding, plugin marked disabled (use EnablePlugin to retry)", name, cause)
+	}
 	if err := h.prepareOne(ctx, name, activate); err != nil {
 		// 两次都失败：显式标记停用，EnablePlugin 仍可继续重试（例如修好配置后）。
 		h.mu.Lock()
@@ -810,6 +878,10 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 		h.mu.Unlock()
 		return nil
 	}
+	if h.lateSetups[name] {
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q has a timed-out setup still running", name)
+	}
 	if _, ok := h.descs[name]; !ok {
 		h.mu.Unlock()
 		return fmt.Errorf("plugin %q is not loaded", name)
@@ -820,16 +892,15 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 	}
 	h.mu.Unlock()
 
-	if err := h.teardownOne(ctx, name); err != nil {
-		return err
-	}
-	if h.cfg.Engine != nil {
-		h.cfg.Engine.RemoveGroup(name)
-	}
+	// #281：teardownOne 无论成功与否都会把实例移出表。teardown 报错时也
+	// 必须标记停用并移除 matcher，否则插件停在“未加载且未停用”的幽灵态，
+	// EnablePlugin 会误判为“已启用”而直接返回 nil。
+	teardownErr := h.teardownOne(ctx, name)
+	h.invalidateSetup(name)
 	h.mu.Lock()
 	h.disabled[name] = true
 	h.mu.Unlock()
-	return nil
+	return teardownErr
 }
 
 // EnablePlugin 重新启用一个被停用的同 scope 插件。
@@ -839,9 +910,18 @@ func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 		h.mu.Unlock()
 		return errors.New("plugin: host is not prepared")
 	}
+	_, loaded := h.descs[name]
+	if h.lateSetups[name] {
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q has a timed-out setup still running", name)
+	}
 	if !h.disabled[name] {
 		h.mu.Unlock()
-		return nil
+		if loaded {
+			return nil
+		}
+		// #281：未加载且未停用不是“已启用”，必须报错而不是伪装成功。
+		return fmt.Errorf("plugin %q is not loaded", name)
 	}
 	delete(h.disabled, name)
 	activated := h.activated

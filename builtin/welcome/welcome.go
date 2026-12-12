@@ -85,8 +85,10 @@ func (p *Plugin) registerCommand() {
 		Usage:    "/welcome <on|off|status|set> [text]",
 		Summary:  "管理欢迎消息",
 		Category: "管理",
-		// #217：欢迎消息属于当前会话管理，群角色通过 chat-admin 即可操作。
-		Permissions: []string{"chat-admin"},
+		// #259：欢迎开关与模板仍是账号级 state（enabled/template 不含 chatID），
+		// chat-admin 写入会影响所有会话；在 #172/#174 提供 per-chat state 之前
+		// 必须保持账号级 admin，群角色只能走 chat-admin 的会话内命令。
+		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "on", Summary: "开启欢迎"},
 			{Name: "off", Summary: "关闭欢迎"},
@@ -132,7 +134,7 @@ func (p *Plugin) registerCommand() {
 		p.engine.OnDefinition(kind, def).
 			ID("welcome/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
 	}

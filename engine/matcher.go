@@ -42,8 +42,12 @@ type Matcher struct {
 	order      int
 	id         string
 	group      string
-	err        error
-	chain      atomic.Pointer[matcherChain]
+	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
+	groupEpoch uint64
+	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组。
+	groupExplicit bool
+	err           error
+	chain         atomic.Pointer[matcherChain]
 }
 
 // middlewareSnapshot 是 per-matcher 中间件的不可变快照。
@@ -71,7 +75,9 @@ func (m *Matcher) chainFor(state *engineState) Handler {
 	}
 	mws := make([]Middleware, 0, len(local)+len(state.middlewares))
 	mws = append(mws, local...)
-	mws = append(mws, state.middlewares...)
+	for _, nm := range state.middlewares {
+		mws = append(mws, nm.fn)
+	}
 	h := compose(m.handler, mws)
 	m.chain.Store(&matcherChain{state: state, gen: gen, handler: h})
 	return h
@@ -95,9 +101,14 @@ func (m *Matcher) Priority(p int) *Matcher {
 	return m
 }
 
-// Group 设置分组。
+// Group 显式设置分组。
+//
+// 显式分组用于运行期动态注册的 matcher（如 customcommands 的 /cmd add，见
+// #280）：它们不属于某次 Setup 的注册代次，但仍需要在插件停用/重载时随
+// RemoveGroup 一起移除。
 func (m *Matcher) Group(group string) *Matcher {
 	m.group = group
+	m.groupExplicit = true
 	return m
 }
 

@@ -25,10 +25,14 @@ func (e *emitter) Emit(_ context.Context, eff effect.Effect) error {
 }
 
 func eventFor(text string, role event.GroupRole) event.Event {
+	return eventForUser("u", text, role)
+}
+
+func eventForUser(user, text string, role event.GroupRole) event.Event {
 	return event.Event{
 		ID: "e", DedupKey: "d", Kind: event.KindGroupMessage, Seq: 1,
 		Tenant: "t", Platform: "p", Account: "a",
-		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "u", GroupRole: role},
+		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: user, GroupRole: role},
 		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
 	}
 }
@@ -46,8 +50,9 @@ func newEngineHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Ho
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
-		State:  mustStore(t),
-		Config: map[string]map[string]any{"autoresponder": cfg},
+		State: mustStore(t),
+		// #259：/auto 管理账号级规则，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"autoresponder": cfg, "permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -91,14 +96,15 @@ func TestAutoManage(t *testing.T) {
 	eng, h := newEngineHost(t, nil)
 	em := &emitter{}
 	ctx := engine.WithEmitter(context.Background(), em)
-	if err := eng.Process(ctx, eventFor("/auto add ping pong", event.GroupRoleMember)); err != nil {
+	// #259：群管理员不能改账号级自动回复规则。
+	if err := eng.Process(ctx, eventForUser("gadmin", "/auto add ping pong", event.GroupRoleAdmin)); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
 	if len(em.texts) != 1 || !strings.Contains(em.texts[0], "权限不足") {
 		t.Fatalf("denied = %+v", em.texts)
 	}
 	em.texts = nil
-	if err := eng.Process(ctx, eventFor("/auto add ping pong", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, eventFor("/auto add ping pong", event.GroupRoleMember)); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
 	inst, _ := h.Get("autoresponder")

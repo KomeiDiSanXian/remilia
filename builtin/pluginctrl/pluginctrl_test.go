@@ -46,6 +46,66 @@ func dummy() *plugin.Descriptor {
 	}
 }
 
+// TestReloadPluginctrlKeepsPerChatEnableWorking 覆盖 #281：
+// pluginctrl reload 必须替换旧中间件；否则旧闭包仍用旧 off 表抑制插件，
+// /plugin on 回复成功但插件依旧无响应。
+func TestReloadPluginctrlKeepsPerChatEnableWorking(t *testing.T) {
+	reg := plugin.NewRegistry()
+	if err := reg.Register(dummy); err != nil {
+		t.Fatalf("Register a: %v", err)
+	}
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register pluginctrl: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	ctx := context.Background()
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(ctx)
+
+	em := &emitter{}
+	ectx := engine.WithEmitter(ctx, em)
+	if err := eng.Process(ectx, ev("/plugin off a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("off: %v", err)
+	}
+	em.texts = nil
+	if err := eng.Process(ectx, ev("/a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("a disabled: %v", err)
+	}
+	if len(em.texts) != 0 {
+		t.Fatalf("disabled a replied: %+v", em.texts)
+	}
+	if err := h.ReloadPlugin(ctx, "pluginctrl"); err != nil {
+		t.Fatalf("reload pluginctrl: %v", err)
+	}
+	em.texts = nil
+	if err := eng.Process(ectx, ev("/plugin on a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("on: %v", err)
+	}
+	if len(em.texts) != 1 || em.texts[0] != "已启用 a。" {
+		t.Fatalf("on reply = %+v", em.texts)
+	}
+	em.texts = nil
+	if err := eng.Process(ectx, ev("/a", event.GroupRoleMember)); err != nil {
+		t.Fatalf("a enabled: %v", err)
+	}
+	if len(em.texts) != 1 || em.texts[0] != "a-hit" {
+		t.Fatalf("enabled after reload texts = %+v", em.texts)
+	}
+}
+
 func TestPerChatDisable(t *testing.T) {
 	reg := plugin.NewRegistry()
 	if err := reg.Register(dummy); err != nil {

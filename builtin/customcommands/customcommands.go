@@ -16,7 +16,13 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
-const namespace = "customcommands"
+const (
+	namespace = "customcommands"
+	// pluginName 同时用作 manifest 名与 matcher 生命周期分组（#280）。
+	// 运行期 /cmd add 注册的 matcher 必须挂在同一分组下，/plugin off 与
+	// reload 才能通过 Engine.RemoveGroup 移除它们。
+	pluginName = "customcommands"
+)
 
 // Plugin 保存 命令名 -> 回复文本。
 type Plugin struct {
@@ -25,6 +31,7 @@ type Plugin struct {
 	engine *engine.Engine
 	cmds   map[string]string
 	loaded map[string]bool
+	group  string
 }
 
 // New 返回插件工厂描述符。
@@ -32,7 +39,7 @@ func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
-			Name:        "customcommands",
+			Name:        pluginName,
 			Version:     "2.0.0",
 			Description: "自定义命令（配置 + /cmd 管理 + 持久化）",
 			Scope:       plugin.ScopeAccount,
@@ -56,6 +63,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		engine: pctx.Engine,
 		cmds:   make(map[string]string),
 		loaded: make(map[string]bool),
+		group:  pluginName,
 	}
 	for name, reply := range stringMap(pctx.Config["commands"]) {
 		p.cmds[name] = reply
@@ -70,24 +78,36 @@ func setup(pctx *plugin.Context) (any, error) {
 	return p, nil
 }
 
+// register 为运行期命令注册 matcher。
+//
+// #280：`loaded` 与 `cmds` 共用 p.mu，避免并发 /cmd add 触发 concurrent
+// map read/write；matcher 显式挂到插件分组，停用/重载时随 RemoveGroup 移除。
 func (p *Plugin) register(name string) {
-	if name == "" || p.loaded[name] {
+	if name == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.loaded[name] {
+		p.mu.Unlock()
 		return
 	}
 	p.loaded[name] = true
+	p.mu.Unlock()
 	p.engine.OnDefinition(event.KindGroupMessage, command.Definition{
 		Name:     name,
 		Summary:  "自定义命令",
 		Category: "自定义",
-	}).ID("customcommands/" + name).Handle(func(c *engine.Context) error {
-		p.mu.RLock()
-		reply, ok := p.cmds[name]
-		p.mu.RUnlock()
-		if !ok {
-			return nil
-		}
-		return c.Reply(event.Segment{Type: event.SegmentText, Text: reply})
-	})
+	}).ID("customcommands/" + name).
+		Group(p.group).
+		Handle(func(c *engine.Context) error {
+			p.mu.RLock()
+			reply, ok := p.cmds[name]
+			p.mu.RUnlock()
+			if !ok {
+				return nil
+			}
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: reply})
+		})
 }
 
 func (p *Plugin) registerManage() {
@@ -97,8 +117,9 @@ func (p *Plugin) registerManage() {
 		Usage:    "/cmd <add|del|list> [name] [reply]",
 		Summary:  "管理自定义命令",
 		Category: "管理",
-		// #217：自定义命令属于当前会话配置，群角色通过 chat-admin 即可管理。
-		Permissions: []string{"chat-admin"},
+		// #259：自定义命令保存为账号级 cmd:<name>，chat-admin 注入会影响
+		// 所有会话；在 per-chat state 落地前保持账号级 admin。
+		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "add", Usage: "/cmd add <name> <reply>", Summary: "添加/覆盖命令"},
 			{Name: "del", Usage: "/cmd del <name>", Summary: "删除命令"},
@@ -143,7 +164,7 @@ func (p *Plugin) registerManage() {
 		p.engine.OnDefinition(kind, def).
 			ID("customcommands/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
 	}
