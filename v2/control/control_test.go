@@ -18,11 +18,13 @@ import (
 func testStatus(pending uint64) []runtime.AccountStatus {
 	return []runtime.AccountStatus{{
 		Account:      identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"},
+		Owned:        true,
 		Owner:        "node-a",
 		Epoch:        7,
 		LeaseExpires: time.Now().Add(time.Minute),
 		Ready:        true,
 		Spool:        spool.Stats{Pending: pending},
+		Events:       runtime.Stats{Ingested: 10, Dispatched: 9, Handled: 8, HandlerErrors: 1, Effects: 7},
 	}}
 }
 
@@ -114,6 +116,11 @@ func TestEndpoints(t *testing.T) {
 		`remilia_v2_account_ready{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_lease_epoch{account="a",node="node-a",platform="p",tenant="t"} 7`,
 		`remilia_v2_spool_pending{account="a",node="node-a",platform="p",tenant="t"} 3`,
+		`remilia_v2_events_ingested_total{account="a",node="node-a",platform="p",tenant="t"} 10`,
+		`remilia_v2_events_dispatched_total{account="a",node="node-a",platform="p",tenant="t"} 9`,
+		`remilia_v2_events_handled_total{account="a",node="node-a",platform="p",tenant="t"} 8`,
+		`remilia_v2_events_handler_errors_total{account="a",node="node-a",platform="p",tenant="t"} 1`,
+		`remilia_v2_effects_total{account="a",node="node-a",platform="p",tenant="t"} 7`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)

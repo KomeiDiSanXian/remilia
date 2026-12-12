@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,6 +159,14 @@ func TestRuntimeEngineOutbox(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for outbox effect")
 	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && rt.Stats().Handled == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	stats := rt.Stats()
+	if stats.Ingested != 1 || stats.Handled != 1 || stats.Effects != 1 {
+		t.Fatalf("runtime stats = %+v", stats)
+	}
 }
 
 func TestRuntimeDedupClaim(t *testing.T) {
@@ -250,6 +259,9 @@ func TestAccountManagerLifecycle(t *testing.T) {
 	if len(statuses) != 2 || statuses[0].Account.Account != "a" || statuses[0].Epoch == 0 || statuses[0].Owner == "" {
 		t.Fatalf("unexpected statuses: %+v", statuses)
 	}
+	if !statuses[0].Owned {
+		t.Fatalf("owned account should be marked owned: %+v", statuses[0])
+	}
 	if statuses[0].LeaseExpires.IsZero() {
 		t.Fatalf("missing lease expiry: %+v", statuses[0])
 	}
@@ -266,6 +278,10 @@ func TestAccountManagerLifecycle(t *testing.T) {
 	}
 	if got := len(m2.Accounts()); got != 0 {
 		t.Fatalf("second manager accounts = %d, want 0", got)
+	}
+	standby := m2.Status()
+	if len(standby) != 2 || standby[0].Owned || standby[0].Ready {
+		t.Fatalf("standby status = %+v", standby)
 	}
 	if err := m.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -540,5 +556,108 @@ func TestRuntimeStartsAndClosesStarterOutbox(t *testing.T) {
 	outbox.mu.Unlock()
 	if !closed {
 		t.Fatal("outbox was not closed")
+	}
+}
+
+type transientRenewLease struct {
+	failures atomic.Int32
+}
+
+func (*transientRenewLease) Acquire(_ context.Context, key string, ttl time.Duration) (lease.Lease, error) {
+	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Now().Add(ttl)}, nil
+}
+func (l *transientRenewLease) Renew(context.Context, lease.Lease) error {
+	if l.failures.Add(-1) >= 0 {
+		return lease.ErrStale
+	}
+	return nil
+}
+func (*transientRenewLease) Release(context.Context, lease.Lease) error { return nil }
+func (*transientRenewLease) Watch(context.Context) (<-chan lease.Assignment, error) {
+	ch := make(chan lease.Assignment)
+	close(ch)
+	return ch, nil
+}
+
+func TestAccountManagerRenewRecoversWithinGrace(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	leases := &transientRenewLease{}
+	leases.failures.Store(2)
+	factory := func(account identity.AccountRef) (*Runtime, error) {
+		return New(Config{
+			Account: account,
+			Sources: []transport.Source{mock.NewSource(account)},
+			Codec:   testCodec{},
+			Spool:   spool.NewMemory(),
+			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		})
+	}
+	m, err := NewAccountManager(ManagerConfig{
+		Leases:         leases,
+		LeaseTTL:       time.Second,
+		RenewInterval:  10 * time.Millisecond,
+		SelfFenceGrace: 500 * time.Millisecond,
+		NewRuntime:     factory,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	if err := m.Start(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := len(m.Accounts()); got != 1 {
+		t.Fatalf("account was fenced despite grace: %d", got)
+	}
+	status := m.Status()
+	if len(status) != 1 || !status[0].Owned || !status[0].Ready {
+		t.Fatalf("status = %+v", status)
+	}
+	if err := m.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestPlannedHandoverUnderTwoSeconds(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "handover"}
+	leases := lease.NewMemory()
+	defer leases.Close()
+	factory := func(account identity.AccountRef) (*Runtime, error) {
+		return New(Config{
+			Account: account,
+			Sources: []transport.Source{mock.NewSource(account)},
+			Codec:   testCodec{},
+			Spool:   spool.NewMemory(),
+			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		})
+	}
+	m1, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	if err != nil {
+		t.Fatalf("m1: %v", err)
+	}
+	if err := m1.Start(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("Start m1: %v", err)
+	}
+	start := time.Now()
+	if err := m1.Stop(ctx); err != nil {
+		t.Fatalf("Stop m1: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("handover drain took %v, want <2s", elapsed)
+	}
+	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	if err != nil {
+		t.Fatalf("m2: %v", err)
+	}
+	if err := m2.Start(ctx, []identity.AccountRef{account}); err != nil {
+		t.Fatalf("Start m2: %v", err)
+	}
+	if got := len(m2.Accounts()); got != 1 {
+		t.Fatalf("m2 owns %d accounts, want 1", got)
+	}
+	if err := m2.Stop(ctx); err != nil {
+		t.Fatalf("Stop m2: %v", err)
 	}
 }

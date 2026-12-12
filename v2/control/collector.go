@@ -12,11 +12,16 @@ type accountCollector struct {
 	version  string
 	accounts func() []runtime.AccountStatus
 
-	buildInfo *prometheus.Desc
-	owned     *prometheus.Desc
-	ready     *prometheus.Desc
-	epoch     *prometheus.Desc
-	pending   *prometheus.Desc
+	buildInfo     *prometheus.Desc
+	owned         *prometheus.Desc
+	ready         *prometheus.Desc
+	epoch         *prometheus.Desc
+	pending       *prometheus.Desc
+	ingested      *prometheus.Desc
+	dispatched    *prometheus.Desc
+	handled       *prometheus.Desc
+	handlerErrors *prometheus.Desc
+	effects       *prometheus.Desc
 }
 
 func newAccountCollector(node, version string, accounts func() []runtime.AccountStatus) *accountCollector {
@@ -55,6 +60,36 @@ func newAccountCollector(node, version string, accounts func() []runtime.Account
 			labels,
 			nil,
 		),
+		ingested: prometheus.NewDesc(
+			"remilia_v2_events_ingested_total",
+			"Events durably appended to the spool",
+			labels,
+			nil,
+		),
+		dispatched: prometheus.NewDesc(
+			"remilia_v2_events_dispatched_total",
+			"Events submitted to chat actors",
+			labels,
+			nil,
+		),
+		handled: prometheus.NewDesc(
+			"remilia_v2_events_handled_total",
+			"Events handled without error",
+			labels,
+			nil,
+		),
+		handlerErrors: prometheus.NewDesc(
+			"remilia_v2_events_handler_errors_total",
+			"Events whose handler returned an error",
+			labels,
+			nil,
+		),
+		effects: prometheus.NewDesc(
+			"remilia_v2_effects_total",
+			"Effects durably emitted by handlers",
+			labels,
+			nil,
+		),
 	}
 }
 
@@ -65,6 +100,11 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.ready
 	ch <- c.epoch
 	ch <- c.pending
+	ch <- c.ingested
+	ch <- c.dispatched
+	ch <- c.handled
+	ch <- c.handlerErrors
+	ch <- c.effects
 }
 
 // Collect 实现 prometheus.Collector。
@@ -72,7 +112,11 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.buildInfo, prometheus.GaugeValue, 1, c.node, c.version)
 	for _, st := range c.accounts() {
 		labels := []string{c.node, st.Account.Tenant, st.Account.Platform, st.Account.Account}
-		ch <- prometheus.MustNewConstMetric(c.owned, prometheus.GaugeValue, 1, labels...)
+		owned := 0.0
+		if st.Owned {
+			owned = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.owned, prometheus.GaugeValue, owned, labels...)
 		ready := 0.0
 		if st.Ready {
 			ready = 1
@@ -80,5 +124,10 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.ready, prometheus.GaugeValue, ready, labels...)
 		ch <- prometheus.MustNewConstMetric(c.epoch, prometheus.GaugeValue, float64(st.Epoch), labels...)
 		ch <- prometheus.MustNewConstMetric(c.pending, prometheus.GaugeValue, float64(st.Spool.Pending), labels...)
+		ch <- prometheus.MustNewConstMetric(c.ingested, prometheus.CounterValue, float64(st.Events.Ingested), labels...)
+		ch <- prometheus.MustNewConstMetric(c.dispatched, prometheus.CounterValue, float64(st.Events.Dispatched), labels...)
+		ch <- prometheus.MustNewConstMetric(c.handled, prometheus.CounterValue, float64(st.Events.Handled), labels...)
+		ch <- prometheus.MustNewConstMetric(c.handlerErrors, prometheus.CounterValue, float64(st.Events.HandlerErrors), labels...)
+		ch <- prometheus.MustNewConstMetric(c.effects, prometheus.CounterValue, float64(st.Events.Effects), labels...)
 	}
 }

@@ -30,6 +30,7 @@ type AccountManager struct {
 
 	mu      sync.Mutex
 	entries map[string]*accountEntry
+	desired map[string]identity.AccountRef
 	closed  bool
 	renewWG sync.WaitGroup
 }
@@ -64,13 +65,20 @@ func NewAccountManager(cfg ManagerConfig) (*AccountManager, error) {
 	if cfg.SelfFenceGrace >= cfg.LeaseTTL {
 		cfg.SelfFenceGrace = cfg.LeaseTTL / 2
 	}
-	return &AccountManager{cfg: cfg, entries: make(map[string]*accountEntry)}, nil
+	return &AccountManager{
+		cfg:     cfg,
+		entries: make(map[string]*accountEntry),
+		desired: make(map[string]identity.AccountRef),
+	}, nil
 }
 
 // Start 为每个账号抢租约并启动运行时；已被其他 owner 持有的账号会跳过。
 func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountRef) error {
 	m.mu.Lock()
 	m.closed = false
+	for _, account := range accounts {
+		m.desired[account.Key()] = account
+	}
 	m.mu.Unlock()
 	for _, account := range accounts {
 		if err := m.startOne(ctx, account); err != nil {
@@ -88,6 +96,9 @@ func (m *AccountManager) Reconcile(ctx context.Context, desired []identity.Accou
 	if m.closed {
 		m.mu.Unlock()
 		return ErrClosed
+	}
+	for _, account := range desired {
+		m.desired[account.Key()] = account
 	}
 	m.mu.Unlock()
 	for _, account := range desired {
@@ -259,32 +270,46 @@ func (m *AccountManager) Accounts() []identity.AccountRef {
 // AccountStatus 是 admin/metrics 可见的账号状态。
 type AccountStatus struct {
 	Account      identity.AccountRef `json:"account"`
+	Owned        bool                `json:"owned"`
 	Owner        string              `json:"owner"`
 	Epoch        uint64              `json:"epoch"`
 	LeaseExpires time.Time           `json:"lease_expires"`
 	Ready        bool                `json:"ready"`
 	Spool        spool.Stats         `json:"spool"`
+	Events       Stats               `json:"events"`
 }
 
-// Status 返回当前 owner 账号的租约与 spool 快照，按账号 key 排序。
+// Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
+// 未被本节点持有的账号也会返回（Owned=false, Ready=false），用于 readiness 观测。
 func (m *AccountManager) Status() []AccountStatus {
 	m.mu.Lock()
-	entries := make([]*accountEntry, 0, len(m.entries))
-	for _, e := range m.entries {
-		entries = append(entries, e)
+	desired := make([]identity.AccountRef, 0, len(m.desired))
+	for _, account := range m.desired {
+		desired = append(desired, account)
+	}
+	type ownedSnapshot struct {
+		lease lease.Lease
+		rt    *Runtime
+	}
+	owned := make(map[string]ownedSnapshot, len(m.entries))
+	for key, e := range m.entries {
+		owned[key] = ownedSnapshot{lease: e.lease, rt: e.rt}
 	}
 	m.mu.Unlock()
-	out := make([]AccountStatus, 0, len(entries))
-	for _, e := range entries {
-		st := AccountStatus{
-			Account:      e.account,
-			Owner:        e.lease.Owner,
-			Epoch:        e.lease.Epoch,
-			LeaseExpires: e.lease.Expires,
-		}
-		if e.rt != nil {
-			st.Spool = e.rt.SpoolStats()
-			st.Ready = e.rt.Ready()
+
+	out := make([]AccountStatus, 0, len(desired))
+	for _, account := range desired {
+		st := AccountStatus{Account: account}
+		if e, ok := owned[account.Key()]; ok {
+			st.Owned = true
+			st.Owner = e.lease.Owner
+			st.Epoch = e.lease.Epoch
+			st.LeaseExpires = e.lease.Expires
+			if e.rt != nil {
+				st.Spool = e.rt.SpoolStats()
+				st.Events = e.rt.Stats()
+				st.Ready = e.rt.Ready()
+			}
 		}
 		out = append(out, st)
 	}
