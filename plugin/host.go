@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sort"
 	"sync"
@@ -375,11 +376,18 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 	for i := len(order) - 1; i >= 0; i-- {
 		name := order[i]
 		d := h.descs[name]
-		if d == nil || d.Teardown == nil {
-			continue
+		if d != nil && d.Teardown != nil {
+			if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
+				errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
+			}
 		}
-		if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
-			errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
+		h.mu.Lock()
+		inst := h.instances[name]
+		h.mu.Unlock()
+		if closer, ok := inst.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
+			}
 		}
 	}
 	if len(errs) > 0 {
