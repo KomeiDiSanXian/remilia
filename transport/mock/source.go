@@ -14,11 +14,12 @@ import (
 type Source struct {
 	ref identity.AccountRef
 
-	mu     sync.Mutex
-	ch     chan transport.Delivery
-	closed bool
-	acked  []transport.Receipt
-	nacked []transport.Receipt
+	mu      sync.Mutex
+	ch      chan transport.Delivery
+	closed  bool
+	acked   []transport.Receipt
+	nacked  []transport.Receipt
+	cursors []transport.Cursor
 }
 
 // NewSource 创建 mock source。
@@ -77,6 +78,21 @@ func (s *Source) Nack(_ context.Context, receipt transport.Receipt, _ error) err
 	defer s.mu.Unlock()
 	s.nacked = append(s.nacked, receipt)
 	return nil
+}
+
+// CommitCursor 记录游标提交。
+func (s *Source) CommitCursor(_ context.Context, cursor transport.Cursor) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cursors = append(s.cursors, cursor)
+	return nil
+}
+
+// Cursors 返回已提交游标。
+func (s *Source) Cursors() []transport.Cursor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]transport.Cursor(nil), s.cursors...)
 }
 
 // Shard 表示 mock 不支持平台分片。

@@ -24,10 +24,12 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/moderation"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/remind"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/stats"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/verifycode"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/dlq"
@@ -126,10 +128,12 @@ func run() error {
 		customcommands.New,
 		help.New,
 		keywordfilter.New,
+		moderation.New,
 		permission.New,
 		ping.New,
 		remind.New,
 		stats.New,
+		verifycode.New,
 		welcome.New,
 	} {
 		if err := registry.Register(pluginFactory); err != nil {

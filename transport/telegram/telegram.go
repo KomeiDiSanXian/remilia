@@ -127,9 +127,11 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 		if err != nil {
 			continue
 		}
+		cursor := transport.Cursor(fmt.Sprintf("tg:%d", u.UpdateID))
 		out = append(out, transport.Delivery{
 			Receipt: transport.Receipt(fmt.Sprintf("tg:%d", u.UpdateID)),
 			Raw:     transport.RawEvent{Payload: raw},
+			Cursor:  &cursor,
 		})
 	}
 	return out, nil
@@ -151,6 +153,24 @@ func (a *Adapter) Ack(_ context.Context, receipt transport.Receipt) error {
 
 // Nack 是 no-op：offset 不推进，下轮会重投。
 func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
+
+// CommitCursor 在 spool 持久化后推进 offset。
+func (a *Adapter) CommitCursor(_ context.Context, cursor transport.Cursor) error {
+	s := string(cursor)
+	if !strings.HasPrefix(s, "tg:") {
+		return nil
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(s, "tg:"), 10, 64)
+	if err != nil {
+		return nil
+	}
+	a.mu.Lock()
+	if id+1 > a.offset {
+		a.offset = id + 1
+	}
+	a.mu.Unlock()
+	return nil
+}
 
 // Shard 表示 Telegram 无分片。
 func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
@@ -427,6 +447,22 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		params["message_id"] = e.Message.MessageID
 		emoji, _ := flatten(e.Message.Segments)
 		params["reaction"] = []map[string]any{{"type": "emoji", "emoji": strings.TrimSpace(emoji)}}
+	case effect.ActionMute:
+		if e.Target == "" {
+			return transport.RawCommand{}, errors.New("telegram: mute requires target")
+		}
+		method = "restrictChatMember"
+		params["user_id"] = e.Target
+		params["permissions"] = map[string]any{"can_send_messages": false}
+		if e.Message.Duration > 0 {
+			params["until_date"] = time.Now().Add(e.Message.Duration).Unix()
+		}
+	case effect.ActionKick:
+		if e.Target == "" {
+			return transport.RawCommand{}, errors.New("telegram: kick requires target")
+		}
+		method = "banChatMember"
+		params["user_id"] = e.Target
 	default:
 		return transport.RawCommand{}, fmt.Errorf("telegram: unsupported action %s", e.Action)
 	}

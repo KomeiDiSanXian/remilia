@@ -94,6 +94,14 @@ type Codec interface {
 	Encode(e effect.Effect) (RawCommand, error)
 }
 
+// CursorCommitter 由需要显式提交游标的 Source 实现（polling/WebSocket）。
+//
+// Runtime 在 spool durable append 成功后调用；Ack 只表示“事件已持久化”，
+// CursorCommitter 负责推进平台游标（如 Telegram offset、Satori SN）。
+type CursorCommitter interface {
+	CommitCursor(ctx context.Context, cursor Cursor) error
+}
+
 // Sink 是账号级发送器；只由 gateway/AccountRuntime 持有。
 type Sink interface {
 	Send(ctx context.Context, cmd RawCommand) (Receipt, error)

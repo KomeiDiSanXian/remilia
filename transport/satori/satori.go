@@ -185,6 +185,10 @@ func (a *Adapter) readLoop(conn *websocket.Conn) {
 				Receipt: transport.Receipt(receipt),
 				Raw:     transport.RawEvent{Payload: frame.Body},
 			}
+			if ev.SN > 0 {
+				cursor := transport.Cursor("satori:" + strconv.FormatInt(ev.SN, 10))
+				d.Cursor = &cursor
+			}
 			select {
 			case <-a.ctx.Done():
 				return
@@ -261,6 +265,24 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 func (a *Adapter) Ack(_ context.Context, receipt transport.Receipt) error {
 	s := string(receipt)
 	if !strings.HasPrefix(s, "satori:") || strings.HasPrefix(s, "satori:hash:") {
+		return nil
+	}
+	sn, err := strconv.ParseInt(strings.TrimPrefix(s, "satori:"), 10, 64)
+	if err != nil {
+		return nil
+	}
+	a.mu.Lock()
+	if sn > a.lastSN {
+		a.lastSN = sn
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+// CommitCursor 在 spool 持久化后推进 SN。
+func (a *Adapter) CommitCursor(_ context.Context, cursor transport.Cursor) error {
+	s := string(cursor)
+	if !strings.HasPrefix(s, "satori:") {
 		return nil
 	}
 	sn, err := strconv.ParseInt(strings.TrimPrefix(s, "satori:"), 10, 64)

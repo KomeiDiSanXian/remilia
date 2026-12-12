@@ -513,6 +513,13 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			if err := src.Ack(ctx, d.Receipt); err != nil {
 				r.report(fmt.Errorf("runtime: source ack: %w", err))
 			}
+			if d.Cursor != nil {
+				if committer, ok := src.(transport.CursorCommitter); ok {
+					if err := committer.CommitCursor(ctx, *d.Cursor); err != nil {
+						r.report(fmt.Errorf("runtime: source cursor commit: %w", err))
+					}
+				}
+			}
 			r.ingested.Add(1)
 			d.Seq = stored.Seq
 			d.Pos = stored.Pos
