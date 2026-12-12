@@ -13,6 +13,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -659,5 +660,28 @@ func TestPlannedHandoverUnderTwoSeconds(t *testing.T) {
 	}
 	if err := m2.Stop(ctx); err != nil {
 		t.Fatalf("Stop m2: %v", err)
+	}
+}
+
+func TestRuntimeDependencyStaleness(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{mock.NewSource(account)},
+		Codec:   testCodec{},
+		Spool:   spool.NewMemory(),
+		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+		Dependencies: func() []plugin.DependencyStatus {
+			return []plugin.DependencyStatus{{Plugin: "feature", Name: "base", Scope: plugin.ScopeNode, Stale: true}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !rt.Stale() {
+		t.Fatal("runtime should report stale dependencies")
+	}
+	if got := rt.Dependencies(); len(got) != 1 || got[0].Name != "base" {
+		t.Fatalf("dependencies = %+v", got)
 	}
 }

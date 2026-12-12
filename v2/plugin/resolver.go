@@ -32,6 +32,19 @@ func (r Resolvers) Resolve(scope Scope, name string) (any, bool) {
 	return nil, false
 }
 
+// ResolveGeneration 实现 GenerationResolver。
+func (r Resolvers) ResolveGeneration(scope Scope, name string) (ServiceInstance, bool) {
+	for _, resolver := range r {
+		if resolver == nil {
+			continue
+		}
+		if inst, ok := resolveGeneration(resolver, scope, name); ok {
+			return inst, true
+		}
+	}
+	return ServiceInstance{}, false
+}
+
 // Resolve 让 Host 可以作为同 scope 的 Resolver：只暴露已启动的实例。
 func (h *Host) Resolve(scope Scope, name string) (any, bool) {
 	if h == nil || scope != h.cfg.Scope {
@@ -62,4 +75,15 @@ func (d *DynamicResolver) Resolve(scope Scope, name string) (any, bool) {
 		return nil, false
 	}
 	return r.Resolve(scope, name)
+}
+
+// ResolveGeneration 实现 GenerationResolver。
+func (d *DynamicResolver) ResolveGeneration(scope Scope, name string) (ServiceInstance, bool) {
+	d.mu.RLock()
+	r := d.r
+	d.mu.RUnlock()
+	if r == nil {
+		return ServiceInstance{}, false
+	}
+	return resolveGeneration(r, scope, name)
 }

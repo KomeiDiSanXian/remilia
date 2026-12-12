@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -22,6 +23,15 @@ type Context struct {
 	State    state.Store
 	Engine   *engine.Engine
 	Services map[string]any
+
+	// Generation 是当前 Host incarnation；0 表示未知。
+	Generation Generation
+	// Generations 记录 Services 中跨 scope 依赖注入时的 generation。
+	Generations map[string]Generation
+	// Resolver 允许运行期重新解析跨 scope 依赖。
+	Resolver Resolver
+
+	depScopes map[string]Scope
 }
 
 // HostConfig 是 Host 的配置。
@@ -42,13 +52,23 @@ type HostConfig struct {
 type Host struct {
 	cfg HostConfig
 
-	mu        sync.Mutex
-	instances map[string]any
-	descs     map[string]*Descriptor
-	order     []string
-	active    []string
-	prepared  bool
-	activated bool
+	mu         sync.Mutex
+	instances  map[string]any
+	descs      map[string]*Descriptor
+	order      []string
+	active     []string
+	prepared   bool
+	activated  bool
+	generation Generation
+	deps       map[string]depRecord
+}
+
+type depRecord struct {
+	plugin  string
+	name    string
+	scope   Scope
+	gen     Generation
+	present bool
 }
 
 // NewHost 创建并校验 Host。
@@ -74,6 +94,7 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		cfg:       cfg,
 		instances: make(map[string]any),
 		descs:     make(map[string]*Descriptor),
+		deps:      make(map[string]depRecord),
 	}, nil
 }
 
@@ -86,6 +107,7 @@ func (h *Host) Prepare(ctx context.Context) error {
 		return errors.New("plugin: host already prepared")
 	}
 	h.prepared = true
+	h.generation = nextGeneration()
 	h.mu.Unlock()
 
 	names, err := h.orderNames()
@@ -281,6 +303,8 @@ func (h *Host) reset() {
 	h.active = nil
 	h.prepared = false
 	h.activated = false
+	h.generation = 0
+	h.deps = make(map[string]depRecord)
 }
 
 // Stop 逆序 Deactivate，再逆序 Teardown。
@@ -381,31 +405,69 @@ func (h *Host) orderNames() ([]string, error) {
 }
 
 func (h *Host) contextFor(ctx context.Context, name string) *Context {
+	h.mu.Lock()
+	generation := h.generation
+	instances := make(map[string]any, len(h.instances))
+	for dep, inst := range h.instances {
+		instances[dep] = inst
+	}
+	h.mu.Unlock()
+
 	services := make(map[string]any)
+	generations := make(map[string]Generation)
+	scopes := make(map[string]Scope)
 	if m, ok := h.cfg.Registry.Manifest(name); ok {
 		for _, dep := range m.Deps {
-			if inst, ok := h.instances[dep]; ok {
+			if inst, ok := instances[dep]; ok {
 				services[dep] = inst
+				generations[dep] = generation
+				scopes[dep] = h.cfg.Scope
+				h.recordDep(name, dep, h.cfg.Scope, generation, true)
 				continue
 			}
 			dm, ok := h.cfg.Registry.Manifest(dep)
-			if !ok || h.cfg.Resolver == nil {
+			if !ok {
 				continue
 			}
-			if inst, ok := h.cfg.Resolver.Resolve(dm.Scope, dep); ok {
-				services[dep] = inst
+			scopes[dep] = dm.Scope
+			if h.cfg.Resolver == nil {
+				h.recordDep(name, dep, dm.Scope, 0, false)
+				continue
+			}
+			if inst, ok := resolveGeneration(h.cfg.Resolver, dm.Scope, dep); ok {
+				services[dep] = inst.Value
+				generations[dep] = inst.Generation
+				h.recordDep(name, dep, dm.Scope, inst.Generation, true)
+			} else {
+				h.recordDep(name, dep, dm.Scope, 0, false)
 			}
 		}
 	}
 	return &Context{
-		Ctx:      ctx,
-		Account:  h.cfg.Account,
-		Scope:    h.cfg.Scope,
-		Emitter:  h.cfg.Emitter,
-		State:    h.cfg.State,
-		Engine:   h.cfg.Engine,
-		Services: services,
+		Ctx:         ctx,
+		Account:     h.cfg.Account,
+		Scope:       h.cfg.Scope,
+		Emitter:     h.cfg.Emitter,
+		State:       h.cfg.State,
+		Engine:      h.cfg.Engine,
+		Services:    services,
+		Generation:  generation,
+		Generations: generations,
+		Resolver:    h.cfg.Resolver,
+		depScopes:   scopes,
 	}
+}
+
+func (h *Host) recordDep(plugin, name string, scope Scope, gen Generation, present bool) {
+	h.mu.Lock()
+	h.deps[plugin+"|"+name] = depRecord{
+		plugin:  plugin,
+		name:    name,
+		scope:   scope,
+		gen:     gen,
+		present: present,
+	}
+	h.mu.Unlock()
 }
 
 // Get 返回已启动插件实例。
@@ -414,4 +476,138 @@ func (h *Host) Get(name string) (any, bool) {
 	defer h.mu.Unlock()
 	inst, ok := h.instances[name]
 	return inst, ok
+}
+
+// Generation 返回当前 host incarnation；未 Prepare 或已 Stop 返回 0。
+func (h *Host) Generation() Generation {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.prepared {
+		return 0
+	}
+	return h.generation
+}
+
+// ResolveGeneration 实现 GenerationResolver；Stop 后不再对外暴露实例。
+func (h *Host) ResolveGeneration(scope Scope, name string) (ServiceInstance, bool) {
+	if h == nil || scope != h.cfg.Scope {
+		return ServiceInstance{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.prepared {
+		return ServiceInstance{}, false
+	}
+	inst, ok := h.instances[name]
+	if !ok {
+		return ServiceInstance{}, false
+	}
+	return ServiceInstance{Value: inst, Scope: scope, Name: name, Generation: h.generation}, true
+}
+
+// DependencyStatus 对比跨 scope 依赖注入时与当前的 generation。
+func (h *Host) DependencyStatus() []DependencyStatus {
+	h.mu.Lock()
+	records := make([]depRecord, 0, len(h.deps))
+	for _, rec := range h.deps {
+		records = append(records, rec)
+	}
+	generation := h.generation
+	prepared := h.prepared
+	instances := make(map[string]any, len(h.instances))
+	for name, inst := range h.instances {
+		instances[name] = inst
+	}
+	h.mu.Unlock()
+
+	out := make([]DependencyStatus, 0, len(records))
+	for _, rec := range records {
+		status := DependencyStatus{
+			Plugin:   rec.plugin,
+			Name:     rec.name,
+			Scope:    rec.scope,
+			Injected: rec.gen,
+			Present:  rec.present,
+		}
+		if !prepared {
+			status.Present = false
+			status.Stale = true
+			out = append(out, status)
+			continue
+		}
+		if rec.scope == h.cfg.Scope {
+			_, ok := instances[rec.name]
+			status.Current = generation
+			status.Present = status.Present && ok
+			status.Stale = !status.Present || (rec.gen.Valid() && generation.Valid() && rec.gen != generation)
+			status.Known = rec.gen.Valid() && generation.Valid()
+			out = append(out, status)
+			continue
+		}
+		if h.cfg.Resolver != nil {
+			if inst, ok := resolveGeneration(h.cfg.Resolver, rec.scope, rec.name); ok {
+				status.Current = inst.Generation
+				status.Present = rec.present
+				status.Known = rec.gen.Valid() && inst.Generation.Valid()
+				status.Stale = !rec.present || (status.Known && rec.gen != inst.Generation)
+			} else {
+				status.Present = false
+				status.Stale = true
+			}
+		}
+		out = append(out, status)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Plugin == out[j].Plugin {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Plugin < out[j].Plugin
+	})
+	return out
+}
+
+// DependencyStatus 是某个插件跨 scope 依赖的 generation 快照。
+type DependencyStatus struct {
+	Plugin   string     `json:"plugin"`
+	Name     string     `json:"name"`
+	Scope    Scope      `json:"scope"`
+	Injected Generation `json:"injected_generation"`
+	Current  Generation `json:"current_generation"`
+	Present  bool       `json:"present"`
+	Stale    bool       `json:"stale"`
+	Known    bool       `json:"generation_known"`
+}
+
+// ResolveDep 重新解析一个跨 scope 依赖。
+func (c *Context) ResolveDep(name string) (ServiceInstance, bool) {
+	if c == nil || c.Resolver == nil {
+		return ServiceInstance{}, false
+	}
+	scope, ok := c.depScopes[name]
+	if !ok {
+		return ServiceInstance{}, false
+	}
+	return resolveGeneration(c.Resolver, scope, name)
+}
+
+// DepStale 报告依赖是否已不是注入时的 incarnation。
+func (c *Context) DepStale(name string) (stale, known bool) {
+	if c == nil {
+		return false, false
+	}
+	if _, ok := c.depScopes[name]; !ok {
+		return false, false
+	}
+	current, ok := c.ResolveDep(name)
+	if !ok {
+		return true, true
+	}
+	injected, exists := c.Generations[name]
+	if !exists {
+		return true, true
+	}
+	if !injected.Valid() || !current.Generation.Valid() {
+		return false, true
+	}
+	return injected != current.Generation, true
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -40,6 +41,8 @@ type Config struct {
 	ReplayOnStart     *bool
 	CloseOutbox       bool
 	OnStop            func(context.Context) error
+	// Dependencies 返回插件跨 scope 依赖的 generation 快照（可选）。
+	Dependencies func() []plugin.DependencyStatus
 
 	OnError func(error)
 }
@@ -167,6 +170,24 @@ func (r *Runtime) Shard() ShardStatus {
 	}
 	id, total, ok := r.cfg.Sources[0].Shard()
 	return ShardStatus{ID: id, Total: total, Supported: ok}
+}
+
+// Dependencies 返回插件跨 scope 依赖的 generation 快照。
+func (r *Runtime) Dependencies() []plugin.DependencyStatus {
+	if r.cfg.Dependencies == nil {
+		return nil
+	}
+	return r.cfg.Dependencies()
+}
+
+// Stale 报告是否存在已过期的跨 scope 依赖。
+func (r *Runtime) Stale() bool {
+	for _, dep := range r.Dependencies() {
+		if dep.Stale {
+			return true
+		}
+	}
+	return false
 }
 
 // Ready 报告运行时是否已启动且未停止。

@@ -83,7 +83,8 @@ func run() error {
 			return fmt.Errorf("plugin register: %w", err)
 		}
 	}
-	nodeHost, err := plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeNode, Registry: registry})
+	clusterResolver := &plugin.DynamicResolver{}
+	nodeHost, err := plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeNode, Registry: registry, Resolver: clusterResolver})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
 	}
@@ -96,7 +97,6 @@ func run() error {
 		_ = nodeHost.Stop(stopCtx)
 	}()
 
-	clusterResolver := &plugin.DynamicResolver{}
 	if cfg.HA.ClusterLeader {
 		leaderCtx, leaderCancel := context.WithCancel(context.Background())
 		defer leaderCancel()
@@ -107,7 +107,7 @@ func run() error {
 			TTL:           duration(cfg.HA.Lease.TTL),
 			RenewInterval: duration(cfg.HA.Lease.Renew),
 			NewHost: func() (*plugin.Host, error) {
-				return plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeCluster, Registry: registry, Resolver: nodeHost})
+				return plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeCluster, Registry: registry})
 			},
 			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
 			OnInactive: func(*plugin.Host) {
@@ -349,6 +349,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Outbox:            outbox,
 		Handler:           eng,
 		Dedup:             dedup,
+		Dependencies:      host.DependencyStatus,
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
 		DispatchQueueSize: 1024,

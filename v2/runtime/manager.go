@@ -10,6 +10,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
 
@@ -269,16 +270,18 @@ func (m *AccountManager) Accounts() []identity.AccountRef {
 
 // AccountStatus 是 admin/metrics 可见的账号状态。
 type AccountStatus struct {
-	Account        identity.AccountRef `json:"account"`
-	Owned          bool                `json:"owned"`
-	Owner          string              `json:"owner"`
-	Epoch          uint64              `json:"epoch"`
-	LeaseExpires   time.Time           `json:"lease_expires"`
-	Ready          bool                `json:"ready"`
-	Spool          spool.Stats         `json:"spool"`
-	Events         Stats               `json:"events"`
-	ExpiredReplies uint64              `json:"expired_replies"`
-	Shard          ShardStatus         `json:"shard"`
+	Account        identity.AccountRef       `json:"account"`
+	Owned          bool                      `json:"owned"`
+	Owner          string                    `json:"owner"`
+	Epoch          uint64                    `json:"epoch"`
+	LeaseExpires   time.Time                 `json:"lease_expires"`
+	Ready          bool                      `json:"ready"`
+	Spool          spool.Stats               `json:"spool"`
+	Events         Stats                     `json:"events"`
+	ExpiredReplies uint64                    `json:"expired_replies"`
+	Shard          ShardStatus               `json:"shard"`
+	Dependencies   []plugin.DependencyStatus `json:"dependencies,omitempty"`
+	Stale          bool                      `json:"stale"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -312,6 +315,8 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Events = e.rt.Stats()
 				st.ExpiredReplies = e.rt.ExpiredReplies()
 				st.Shard = e.rt.Shard()
+				st.Dependencies = e.rt.Dependencies()
+				st.Stale = e.rt.Stale()
 				st.Ready = e.rt.Ready()
 			}
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
@@ -27,6 +28,9 @@ func testStatus(pending uint64) []runtime.AccountStatus {
 		Events:         runtime.Stats{Ingested: 10, Dispatched: 9, Handled: 8, HandlerErrors: 1, Effects: 7},
 		ExpiredReplies: 2,
 		Shard:          runtime.ShardStatus{ID: 1, Total: 2, Supported: true},
+		Dependencies: []plugin.DependencyStatus{{
+			Plugin: "feature", Name: "base", Scope: plugin.ScopeNode, Stale: true,
+		}},
 	}}
 }
 
@@ -136,6 +140,7 @@ func TestEndpoints(t *testing.T) {
 		`remilia_v2_events_handler_errors_total{account="a",node="node-a",platform="p",tenant="t"} 1`,
 		`remilia_v2_effects_total{account="a",node="node-a",platform="p",tenant="t"} 7`,
 		`remilia_v2_effect_expired_total{account="a",node="node-a",platform="p",policy="fail",tenant="t"} 2`,
+		`remilia_v2_dependency_stale{account="a",name="base",node="node-a",platform="p",plugin="feature",scope="node",tenant="t"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)

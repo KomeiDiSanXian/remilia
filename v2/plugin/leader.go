@@ -104,16 +104,16 @@ func (l *Leader) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		l.setActive(true)
 		if l.cfg.OnActive != nil {
 			l.cfg.OnActive(host)
 		}
+		l.setActive(true)
 
 		lost := l.renewLoop(ctx, &held)
+		l.setActive(false)
 		if l.cfg.OnInactive != nil {
 			l.cfg.OnInactive(host)
 		}
-		l.setActive(false)
 		l.stopHost(host)
 		_ = l.cfg.Leases.Release(context.Background(), held)
 		if !lost {
