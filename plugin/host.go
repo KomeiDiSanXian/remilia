@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -47,9 +50,13 @@ type Context struct {
 	DisablePlugin func(name string) error
 	// EnablePlugin 重新启用一个被停用的同 scope 插件。
 	EnablePlugin func(name string) error
-	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
-	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
+	// Config 是 plugins.<name> 经 ConfigSchema 校验、填充缺省值后的配置（已展开环境变量）。
+	// 未声明 ConfigSchema 时是原始配置的透传。map 形状为 map[string]any（YAML 解码结果）。
 	Config map[string]any
+	// Bus 是 Host 级事件总线；HostConfig.Bus 未配置时为 nil。
+	// 插件可在 Setup/Activate 中订阅内置生命周期事件（TopicPluginLoaded 等），
+	// 也可以自定义主题；Teardown 后该插件的订阅会被 Host 自动退订。
+	Bus *Bus
 	// Logger 是插件日志器；未配置时为 slog.Default()。
 	Logger *slog.Logger
 
@@ -80,6 +87,9 @@ type HostConfig struct {
 	// Logs 是进程内日志环形缓冲（只读）。
 	Logs *logbuf.Buffer
 	// Config 是 per-plugin 配置（plugins.<name>）。
+	//
+	// 配置层的保留键 "enabled"（用于显式停用插件）不受 ConfigSchema 的未知键
+	// 校验影响，并会原样出现在 Context.Config 中。
 	Config map[string]map[string]any
 	// Services 是注入到所有插件 Context.Services 的共享服务（如平台适配器）。
 	Services map[string]any
@@ -87,6 +97,8 @@ type HostConfig struct {
 	Disabled map[string]bool
 	// Logger 是插件日志器；默认 slog.Default()。
 	Logger *slog.Logger
+	// Bus 是可选的进程内事件总线；为 nil 时 Context.Bus 为 nil，Host 不发布事件。
+	Bus *Bus
 	// Resolver 解析更宽 scope 的依赖（如 Account 依赖 Node/Cluster）。
 	Resolver Resolver
 	// SetupTimeout 限制单个 Setup/Activate；<=0 表示不限制，默认 10s。
@@ -100,6 +112,7 @@ type Host struct {
 	mu         sync.Mutex
 	instances  map[string]any
 	descs      map[string]*Descriptor
+	configs    map[string]map[string]any
 	order      []string
 	active     []string
 	prepared   bool
@@ -107,6 +120,10 @@ type Host struct {
 	generation Generation
 	deps       map[string]depRecord
 	disabled   map[string]bool
+
+	// bus 是带本 Host 前缀的总线视图；每个插件再从它派生 owner 视图，
+	// Teardown 时按 owner 退订。cfg.Bus 为 nil 时 bus 也为 nil。
+	bus *Bus
 }
 
 type depRecord struct {
@@ -139,13 +156,37 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	if err := cfg.Registry.validateDeps(); err != nil {
 		return nil, err
 	}
-	return &Host{
+	h := &Host{
 		cfg:       cfg,
 		instances: make(map[string]any),
 		descs:     make(map[string]*Descriptor),
+		configs:   make(map[string]map[string]any),
 		deps:      make(map[string]depRecord),
 		disabled:  cloneBoolMap(cfg.Disabled),
-	}, nil
+	}
+	if cfg.Bus != nil {
+		// 每个 Host 用独立 owner 前缀派生总线视图：多个 Host 共享同一总线时，
+		// 同名插件（如账号级的 ping）的订阅互不影响。generation 序列只保证唯一性，
+		// 这里不复用它的世代语义。
+		h.bus = cfg.Bus.withOwner("host-" + nextGeneration().String())
+	}
+	return h, nil
+}
+
+// Bus 返回 Host 使用的根事件总线；未配置时返回 nil。
+func (h *Host) Bus() *Bus {
+	if h == nil {
+		return nil
+	}
+	return h.cfg.Bus
+}
+
+// busFor 返回某个插件的总线视图（订阅时自动按插件名归属）。
+func (h *Host) busFor(name string) *Bus {
+	if h == nil || h.bus == nil {
+		return nil
+	}
+	return h.bus.withOwner(name)
 }
 
 func cloneBoolMap(src map[string]bool) map[string]bool {
@@ -205,6 +246,11 @@ func (h *Host) Prepare(ctx context.Context) error {
 	h.mu.Lock()
 	h.order = started
 	h.mu.Unlock()
+	// 整批 Setup 成功后再发布 loaded 事件：此前的失败会回滚全部实例，
+	// 提前发布会让订阅者看到随后被拆除的插件。
+	for _, name := range started {
+		h.publishLoaded(ctx, name)
+	}
 	return nil
 }
 
@@ -248,17 +294,17 @@ func (h *Host) Start(ctx context.Context) error {
 	return h.Activate(ctx)
 }
 
-// checkExternal 确保所有更宽 scope 的依赖在启动前可解析。
+// checkExternal 确保所有更宽 scope 的必选依赖在启动前可解析。
+//
+// 可选依赖不参与启动前检查：缺失、未启动或被禁用都视为"不存在"，
+// 插件仍会 Setup，只是不会在 Context.Services 中得到该依赖。
 func (h *Host) checkExternal(names []string) error {
 	for _, name := range names {
-		m, ok := h.cfg.Registry.Manifest(name)
-		if !ok {
-			return fmt.Errorf("plugin: manifest %q missing", name)
-		}
-		for _, dep := range m.Deps {
-			dm, ok := h.cfg.Registry.Manifest(dep)
+		deps := h.cfg.Registry.dependencies(name)
+		for _, dep := range deps.required {
+			dm, ok := h.cfg.Registry.Manifest(dep.Name)
 			if !ok {
-				return fmt.Errorf("plugin %s: missing dependency %q", name, dep)
+				return fmt.Errorf("plugin %s: missing dependency %q", name, dep.Name)
 			}
 			if dm.Scope == h.cfg.Scope {
 				continue
@@ -266,7 +312,7 @@ func (h *Host) checkExternal(names []string) error {
 			if h.cfg.Resolver == nil {
 				return fmt.Errorf("plugin %s: dependency %q requires %s scope resolver", name, dep, dm.Scope)
 			}
-			if _, ok := h.cfg.Resolver.Resolve(dm.Scope, dep); !ok {
+			if _, ok := h.cfg.Resolver.Resolve(dm.Scope, dep.Name); !ok {
 				return fmt.Errorf("plugin %s: dependency %q (%s) is not started", name, dep, dm.Scope)
 			}
 		}
@@ -275,6 +321,9 @@ func (h *Host) checkExternal(names []string) error {
 }
 
 func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any, error) {
+	if err := h.validatePluginConfig(name, d); err != nil {
+		return nil, err
+	}
 	if h.cfg.Engine != nil {
 		h.cfg.Engine.SetRegistrationGroup(name)
 		defer h.cfg.Engine.SetRegistrationGroup("")
@@ -308,6 +357,75 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	case <-timeoutCtx.Done():
 		return nil, fmt.Errorf("plugin: setup %q: %w", name, timeoutCtx.Err())
 	}
+}
+
+// validatePluginConfig 在 Setup 之前按 Descriptor.ConfigSchema 校验 plugins.<name>。
+//
+// 校验结果（含缺省值）写入 Host 的配置快照，之后 contextFor 会用它构造
+// Context.Config，因此插件看到的一定是已校验的配置。未声明 schema 时不校验，
+// 原样透传配置层数据。
+func (h *Host) validatePluginConfig(name string, d *Descriptor) error {
+	raw := h.cfg.Config[name]
+	if d == nil || len(d.ConfigSchema) == 0 {
+		h.mu.Lock()
+		h.configs[name] = raw
+		h.mu.Unlock()
+		return nil
+	}
+	// "enabled" 是配置层保留键（用于显式停用插件）；除非 schema 显式声明，
+	// 否则不参与未知键校验，但会原样保留给插件读取。
+	reserved := map[string]bool{"enabled": true}
+	cfg, err := validateConfig(d.ConfigSchema, raw, reserved)
+	if err != nil {
+		return fmt.Errorf("plugin: config %q: %w", name, err)
+	}
+	h.mu.Lock()
+	h.configs[name] = cfg
+	h.mu.Unlock()
+	return nil
+}
+
+// publish 向 Host 总线同步发布事件；未配置总线时是空操作。
+func (h *Host) publish(ctx context.Context, topic string, payload any) {
+	if h == nil || h.cfg.Bus == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := h.cfg.Bus.Publish(ctx, topic, payload); err != nil {
+		h.cfg.Logger.Warn("plugin: event delivery failed", "topic", topic, "error", err)
+	}
+}
+
+func (h *Host) publishLoaded(ctx context.Context, name string) {
+	if h == nil || h.cfg.Bus == nil {
+		return
+	}
+	event := LoadedEvent{Name: name, Scope: h.cfg.Scope, Generation: h.Generation()}
+	if m, ok := h.cfg.Registry.Manifest(name); ok {
+		event.Version = m.Version
+	}
+	h.publish(ctx, TopicPluginLoaded, event)
+}
+
+func (h *Host) publishDisabled(ctx context.Context, name, reason string) {
+	if h == nil || h.cfg.Bus == nil {
+		return
+	}
+	event := DisabledEvent{Name: name, Scope: h.cfg.Scope, Generation: h.Generation(), Reason: reason}
+	h.publish(ctx, TopicPluginDisabled, event)
+}
+
+func (h *Host) publishReloaded(ctx context.Context, name string, inPlace bool) {
+	if h == nil || h.cfg.Bus == nil {
+		return
+	}
+	event := ReloadedEvent{Name: name, Scope: h.cfg.Scope, Generation: h.Generation(), InPlace: inPlace}
+	if m, ok := h.cfg.Registry.Manifest(name); ok {
+		event.Version = m.Version
+	}
+	h.publish(ctx, TopicPluginReloaded, event)
 }
 
 func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) error {
@@ -346,8 +464,8 @@ func (h *Host) deactivateActive(ctx context.Context) {
 	h.mu.Lock()
 	active := append([]string(nil), h.active...)
 	h.mu.Unlock()
-	for i := len(active) - 1; i >= 0; i-- {
-		name := active[i]
+	for _, name := range slices.Backward(active) {
+
 		d := h.descs[name]
 		if d != nil && d.Deactivate != nil {
 			_ = d.Deactivate(h.contextFor(ctx, name))
@@ -363,6 +481,7 @@ func (h *Host) reset() {
 	defer h.mu.Unlock()
 	h.instances = make(map[string]any)
 	h.descs = make(map[string]*Descriptor)
+	h.configs = make(map[string]map[string]any)
 	h.order = nil
 	h.active = nil
 	h.prepared = false
@@ -385,8 +504,8 @@ func (h *Host) Stop(ctx context.Context) error {
 	h.mu.Unlock()
 
 	var errs []error
-	for i := len(active) - 1; i >= 0; i-- {
-		name := active[i]
+	for _, name := range slices.Backward(active) {
+
 		d := h.descs[name]
 		if d == nil || d.Deactivate == nil {
 			continue
@@ -407,8 +526,8 @@ func (h *Host) Stop(ctx context.Context) error {
 
 func (h *Host) teardown(ctx context.Context, order []string) error {
 	var errs []error
-	for i := len(order) - 1; i >= 0; i-- {
-		name := order[i]
+	for _, name := range slices.Backward(order) {
+
 		d := h.descs[name]
 		if d != nil && d.Teardown != nil {
 			if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
@@ -422,6 +541,10 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 			if err := closer.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
 			}
+		}
+		// Teardown 之后该插件不应再收到事件；订阅随实例一起失效。
+		if h.bus != nil {
+			h.bus.closeOwner(name)
 		}
 	}
 	if len(errs) > 0 {
@@ -453,19 +576,33 @@ func (h *Host) orderNames() ([]string, error) {
 			return nil
 		}
 		state[name] = 1
-		for _, dep := range m.Deps {
-			dm, ok := h.cfg.Registry.Manifest(dep)
+		deps := h.cfg.Registry.dependencies(name)
+		for _, dep := range deps.required {
+			dm, ok := h.cfg.Registry.Manifest(dep.Name)
 			if !ok {
-				return fmt.Errorf("plugin %s: missing dependency %q", name, dep)
+				return fmt.Errorf("plugin %s: missing dependency %q", name, dep.Name)
 			}
 			if dm.Scope != h.cfg.Scope {
 				// 更宽 scope 由 Resolver 提供，不在本 Host 启动。
 				continue
 			}
-			if h.disabled[dep] {
-				return fmt.Errorf("plugin %s: dependency %q is disabled", name, dep)
+			if h.disabled[dep.Name] {
+				return fmt.Errorf("plugin %s: dependency %q is disabled", name, dep.Name)
 			}
-			if err := visit(dep); err != nil {
+			if err := visit(dep.Name); err != nil {
+				return err
+			}
+		}
+		// 可选依赖只影响启动顺序：缺失、被禁用或与必选依赖成环时放弃这条软约束。
+		for _, dep := range deps.optional {
+			dm, ok := h.cfg.Registry.Manifest(dep.Name)
+			if !ok || dm.Scope != h.cfg.Scope || h.disabled[dep.Name] {
+				continue
+			}
+			if state[dep.Name] == 1 || h.requires(dep.Name, name) {
+				continue
+			}
+			if err := visit(dep.Name); err != nil {
 				return err
 			}
 		}
@@ -481,45 +618,73 @@ func (h *Host) orderNames() ([]string, error) {
 	return out, nil
 }
 
+// requires 报告 name 是否（传递地）必选依赖 target，用于避免可选依赖引入软环。
+func (h *Host) requires(name, target string) bool {
+	seen := make(map[string]bool)
+	var walk func(string) bool
+	walk = func(current string) bool {
+		if current == target {
+			return true
+		}
+		if seen[current] {
+			return false
+		}
+		seen[current] = true
+		for _, dep := range h.cfg.Registry.dependencies(current).required {
+			dm, ok := h.cfg.Registry.Manifest(dep.Name)
+			if !ok || dm.Scope != h.cfg.Scope {
+				continue
+			}
+			if walk(dep.Name) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(name)
+}
+
 func (h *Host) contextFor(ctx context.Context, name string) *Context {
 	h.mu.Lock()
 	generation := h.generation
 	instances := make(map[string]any, len(h.instances))
-	for dep, inst := range h.instances {
-		instances[dep] = inst
-	}
+	maps.Copy(instances, h.instances)
+	config, validated := h.configs[name]
 	h.mu.Unlock()
+	if !validated {
+		config = h.cfg.Config[name]
+	}
 
 	services := make(map[string]any)
-	for name, svc := range h.cfg.Services {
-		services[name] = svc
-	}
+	maps.Copy(services, h.cfg.Services)
 	generations := make(map[string]Generation)
 	scopes := make(map[string]Scope)
-	if m, ok := h.cfg.Registry.Manifest(name); ok {
-		for _, dep := range m.Deps {
-			if inst, ok := instances[dep]; ok {
-				services[dep] = inst
-				generations[dep] = generation
-				scopes[dep] = h.cfg.Scope
-				h.recordDep(name, dep, h.cfg.Scope, generation, true)
+	if _, ok := h.cfg.Registry.Manifest(name); ok {
+		deps := h.cfg.Registry.dependencies(name)
+		for _, dep := range deps.all() {
+			if inst, ok := instances[dep.Name]; ok {
+				services[dep.Name] = inst
+				generations[dep.Name] = generation
+				scopes[dep.Name] = h.cfg.Scope
+				h.recordDep(name, dep.Name, h.cfg.Scope, generation, true)
 				continue
 			}
-			dm, ok := h.cfg.Registry.Manifest(dep)
+			dm, ok := h.cfg.Registry.Manifest(dep.Name)
 			if !ok {
+				// 可选依赖可以完全未注册；必选依赖缺失已被 Prepare 拒绝。
 				continue
 			}
-			scopes[dep] = dm.Scope
+			scopes[dep.Name] = dm.Scope
 			if h.cfg.Resolver == nil {
-				h.recordDep(name, dep, dm.Scope, 0, false)
+				h.recordDep(name, dep.Name, dm.Scope, 0, false)
 				continue
 			}
-			if inst, ok := resolveGeneration(h.cfg.Resolver, dm.Scope, dep); ok {
-				services[dep] = inst.Value
-				generations[dep] = inst.Generation
-				h.recordDep(name, dep, dm.Scope, inst.Generation, true)
+			if inst, ok := resolveGeneration(h.cfg.Resolver, dm.Scope, dep.Name); ok {
+				services[dep.Name] = inst.Value
+				generations[dep.Name] = inst.Generation
+				h.recordDep(name, dep.Name, dm.Scope, inst.Generation, true)
 			} else {
-				h.recordDep(name, dep, dm.Scope, 0, false)
+				h.recordDep(name, dep.Name, dm.Scope, 0, false)
 			}
 		}
 	}
@@ -546,7 +711,8 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		EnablePlugin: func(name string) error {
 			return h.EnablePlugin(context.Background(), name)
 		},
-		Config:      h.cfg.Config[name],
+		Config:      config,
+		Bus:         h.busFor(name),
 		Logger:      h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
 		Generation:  generation,
 		Generations: generations,
@@ -650,9 +816,7 @@ func (h *Host) DependencyStatus() []DependencyStatus {
 	generation := h.generation
 	prepared := h.prepared
 	instances := make(map[string]any, len(h.instances))
-	for name, inst := range h.instances {
-		instances[name] = inst
-	}
+	maps.Copy(instances, h.instances)
 	h.mu.Unlock()
 
 	out := make([]DependencyStatus, 0, len(records))
@@ -747,14 +911,32 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 	return injected != current.Generation, true
 }
 
-// ReloadPlugin 重新 Setup/Activate 一个已启动的同 scope 插件。
+// ReloadPlugin 重新加载一个已启动的同 scope 插件。
+//
+// 两种路径：
+//   - 描述符声明了 Reload：原地重载，调用 Reload(prev, ctx)，实例、matcher、
+//     定时任务与事件订阅都保留；
+//   - 未声明 Reload：Teardown + Setup（并重新 Activate）。
+//
+// # 状态保留语义
+//
+// 两条路径都保留 state.Store 中的数据（Host 从不清理状态存储）以及插件自己
+// 写进外部存储/文件的持久化数据。区别在于进程内状态：
+//
+//   - 原地重载：实例由 Reload 返回（可以是 prev 本身），matcher、scheduler 条目
+//     和 Bus 订阅都保留；Reload 必须幂等，重复注册 matcher/订阅会产生重复回调。
+//   - Teardown + Setup：旧的实例、matcher、scheduler 条目（按 "name/" 前缀）
+//     和 Bus 订阅全部丢弃；新实例需要在 Setup 中重新注册并自行从 state.Store 恢复。
+//     Context.Services/Generations 也会按当前依赖快照重建。
 //
 // #207：旧实现先 teardownOne 再 prepareOne，一旦新实例 Setup 失败，插件已被
 // 从 descs/instances 中移除却又没有标记停用，第二次 ReloadPlugin 只会得到
-// "plugin ... is not loaded"，只能重启进程恢复。现在的流程是：
+// "plugin ... is not loaded"，只能重启进程恢复。Teardown + Setup 路径现在的流程是：
 //  1. 拆除旧实例（teardown 出错也继续，因为实例表已经清空）；
 //  2. 准备新实例；失败时清理半成品 matcher/实例，并按注册表重新准备一次；
 //  3. 重建仍然失败才标记为停用，返回可读错误，管理员可用 EnablePlugin 重试。
+//
+// 原地重载路径失败时保留旧实例，不会让插件进入不可用状态。
 func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	h.mu.Lock()
 	if !h.prepared {
@@ -765,7 +947,8 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 		h.mu.Unlock()
 		return fmt.Errorf("plugin %q is disabled", name)
 	}
-	if _, ok := h.descs[name]; !ok {
+	d, ok := h.descs[name]
+	if !ok {
 		h.mu.Unlock()
 		return fmt.Errorf("plugin %q is not loaded", name)
 	}
@@ -774,7 +957,12 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 		return err
 	}
 	activated := h.activated
+	prev := h.instances[name]
 	h.mu.Unlock()
+
+	if d.Reload != nil {
+		return h.reloadInPlace(ctx, name, d, prev)
+	}
 
 	if err := h.teardownOne(ctx, name); err != nil {
 		// teardownOne 无论如何都会把实例移出表；这里只记录错误，继续重建，
@@ -787,7 +975,72 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	if err := h.prepareOne(ctx, name, activated); err != nil {
 		return h.restoreAfterFailedReload(ctx, name, activated, err)
 	}
+	h.publishReloaded(ctx, name, false)
 	return nil
+}
+
+// reloadInPlace 走 Descriptor.Reload：不拆除旧实例，失败时保留旧实例。
+func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, prev any) error {
+	if h.cfg.Engine != nil {
+		// 钩子里新注册的 matcher 仍归属该插件，便于后续 Disable/RemoveGroup 清理。
+		h.cfg.Engine.SetRegistrationGroup(name)
+		defer h.cfg.Engine.SetRegistrationGroup("")
+	}
+	next, err := h.callReload(ctx, name, d, prev)
+	if err != nil {
+		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，尽力回收。
+		if next != nil && !sameInstance(prev, next) {
+			if closer, ok := next.(io.Closer); ok {
+				if cerr := closer.Close(); cerr != nil {
+					h.cfg.Logger.Warn("plugin: close failed instance after reload error", "plugin", name, "error", cerr)
+				}
+			}
+		}
+		return fmt.Errorf("plugin: reload %q: %w", name, err)
+	}
+	h.mu.Lock()
+	h.instances[name] = next
+	h.mu.Unlock()
+	h.publishReloaded(ctx, name, true)
+	return nil
+}
+
+// callReload 在 SetupTimeout 约束下调用 Reload 钩子。
+func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any) (any, error) {
+	pctx := h.contextFor(ctx, name)
+	if h.cfg.SetupTimeout <= 0 {
+		return d.Reload(prev, pctx)
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, h.cfg.SetupTimeout)
+	defer cancel()
+	pctx.Ctx = timeoutCtx
+	type result struct {
+		inst any
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		inst, err := d.Reload(prev, pctx)
+		ch <- result{inst: inst, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.inst, r.err
+	case <-timeoutCtx.Done():
+		return nil, timeoutCtx.Err()
+	}
+}
+
+// sameInstance 比较两个实例是否指向同一对象；不可比较的动态类型一律视为不同。
+func sameInstance(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Kind() != vb.Kind() || !va.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // restoreAfterFailedReload 在重载失败后恢复插件可用性（#207）。
@@ -806,9 +1059,11 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 		if h.cfg.Engine != nil {
 			h.cfg.Engine.RemoveGroup(name)
 		}
+		h.publishDisabled(ctx, name, "reload-failed")
 		return fmt.Errorf("plugin: reload %q failed: %w; restore failed: %v; plugin marked disabled (use EnablePlugin to retry)", name, cause, err)
 	}
 	h.cfg.Logger.Warn("plugin: reload failed, restored plugin from registry", "plugin", name, "error", cause)
+	h.publishReloaded(ctx, name, false)
 	return nil
 }
 
@@ -829,6 +1084,12 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 }
 
 // DisablePlugin 停用一个已启动插件并移除其 matcher；有插件依赖它时拒绝。
+//
+// 只有必选依赖会阻止停用；可选依赖的插件在依赖被停用后继续运行，只是不再被注入
+// 该服务（重新启用后可用 Context.ResolveDep 或重新注入）。
+//
+// 状态语义：state.Store 数据保留；实例、matcher、scheduler 条目与 Bus 订阅被清理，
+// EnablePlugin 会重新 Setup（由插件自行从 state.Store 恢复）。
 func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 	h.mu.Lock()
 	if !h.prepared {
@@ -858,6 +1119,7 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 	h.mu.Lock()
 	h.disabled[name] = true
 	h.mu.Unlock()
+	h.publishDisabled(ctx, name, "disabled")
 	return nil
 }
 
@@ -884,6 +1146,7 @@ func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 		h.mu.Unlock()
 		return err
 	}
+	h.publishLoaded(ctx, name)
 	return nil
 }
 
@@ -920,13 +1183,7 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 	h.mu.Lock()
 	d := h.descs[name]
 	inst := h.instances[name]
-	active := false
-	for _, item := range h.active {
-		if item == name {
-			active = true
-			break
-		}
-	}
+	active := slices.Contains(h.active, name)
 	h.mu.Unlock()
 	if h.cfg.Scheduler != nil {
 		h.cfg.Scheduler.RemoveByPrefix(name + "/")
@@ -947,9 +1204,14 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 			errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
 		}
 	}
+	// 订阅随实例一起失效，避免重载后旧实例仍被事件回调。
+	if h.bus != nil {
+		h.bus.closeOwner(name)
+	}
 	h.mu.Lock()
 	delete(h.instances, name)
 	delete(h.descs, name)
+	delete(h.configs, name)
 	h.order = removeString(h.order, name)
 	h.active = removeString(h.active, name)
 	h.mu.Unlock()
@@ -957,12 +1219,13 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 }
 
 func (h *Host) checkDependentsLocked(name string) error {
-	for other, d := range h.descs {
+	for other := range h.descs {
 		if other == name {
 			continue
 		}
-		for _, dep := range d.Manifest.Deps {
-			if dep == name {
+		// 只有必选依赖阻止停用/重载；可选依赖视为软引用。
+		for _, dep := range h.cfg.Registry.dependencies(other).required {
+			if dep.Name == name {
 				return fmt.Errorf("plugin %q is required by %q", name, other)
 			}
 		}
