@@ -41,6 +41,9 @@ type Message struct {
 	MessageID string `json:"message_id,omitempty"`
 	// Duration 是禁言时长（ActionMute）。
 	Duration time.Duration `json:"duration,omitempty"`
+	// Ban 表示管理动作附带封禁语义；不支持的平台退化为普通踢出/移除。
+	// 目前用于 ActionKick（踢出并封禁）。
+	Ban bool `json:"ban,omitempty"`
 }
 
 // Effect 是处理器产出的幂等效果。

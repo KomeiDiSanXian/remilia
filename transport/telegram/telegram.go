@@ -791,11 +791,16 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		params["user_id"] = e.Target
 		// #220: Telegram 把不带 until_date 的 banChatMember 视为永久封禁。
 		// 用短时临时封禁模拟 kick：到期自动解封，用户可重新加入。
+		// #169: --ban（Message.Ban）要求真正的封禁；没有时长时保持永久封禁。
 		duration := e.Message.Duration
-		if duration <= 0 {
-			duration = 60 * time.Second
+		switch {
+		case e.Message.Ban && duration <= 0:
+			// 永久封禁：不设置 until_date。
+		case duration <= 0:
+			params["until_date"] = time.Now().Add(time.Minute).Unix()
+		default:
+			params["until_date"] = time.Now().Add(duration).Unix()
 		}
-		params["until_date"] = time.Now().Add(duration).Unix()
 	default:
 		return transport.RawCommand{}, fmt.Errorf("telegram: unsupported action %s", e.Action)
 	}

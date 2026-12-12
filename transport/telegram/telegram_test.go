@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +20,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -542,6 +542,35 @@ func TestEncodeKickUsesTemporaryBan(t *testing.T) {
 		if until.Before(before.Add(tc.min)) || until.After(time.Now().Add(tc.max)) {
 			t.Fatalf("%s: until_date = %s, want within [%s, %s]", tc.name, until, before.Add(tc.min), time.Now().Add(tc.max))
 		}
+	}
+}
+
+// TestEncodeKickBanPermanent 对应 #169：--ban 请求封禁时不能写 until_date，
+// 否则 Telegram 会把永久封禁降级成临时封禁。
+func TestEncodeKickBanPermanent(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionKick,
+		Chat:    event.Chat{ID: "-1001", IsGroup: true},
+		Target:  "42",
+		Message: effect.Message{Ban: true},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if call.Method != "banChatMember" || call.Params["user_id"] != "42" {
+		t.Fatalf("call = %+v", call)
+	}
+	if _, ok := call.Params["until_date"]; ok {
+		t.Fatalf("permanent ban must not set until_date: %+v", call.Params)
 	}
 }
 
