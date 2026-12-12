@@ -13,6 +13,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v2 切换/回滚演练](./02-user-guides/V2_CUTOVER_DRILL.md) — 演练步骤与证据清单
 - [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
 - [v2 常见问题](./FAQ.md) — 部署/权限/插件/运维高频问题
+- [部署示例（deploy/v2）](https://github.com/KomeiDiSanXian/remilia/blob/master/deploy/v2/README.md) — compose/systemd 示例与已知问题
 
 ### v2 架构
 
