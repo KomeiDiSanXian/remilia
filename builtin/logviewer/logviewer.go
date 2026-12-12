@@ -55,8 +55,19 @@ func New() *plugin.Descriptor {
 				}
 				return replyChunks(c, strings.Join(lines, "\n"))
 			}
+			// 只处理裸 /logs 与 /logs <n>：/logs recent|search|user|action|stats|export
+			// 由 auditlog 插件接管结构化审计查询（#168）。两个 matcher 不重叠，
+			// 避免同一命令被两个插件重复回复（包括权限不足时的重复提示）。
+			onlyBareOrNumber := func(c *engine.Context) bool {
+				args := c.Args()
+				if len(args) == 0 {
+					return true
+				}
+				parsed, err := strconv.Atoi(args[0])
+				return err == nil && parsed > 0
+			}
 			for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-				pctx.Engine.OnDefinition(kind, def).
+				pctx.Engine.OnDefinition(kind, def, onlyBareOrNumber).
 					ID("logviewer/" + string(kind)).
 					OnDenied(func(c *engine.Context) error {
 						return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})

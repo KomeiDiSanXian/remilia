@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -865,4 +866,193 @@ func TestHostInjectsSharedServices(t *testing.T) {
 	if got != "adapter" {
 		t.Fatalf("service = %#v", got)
 	}
+}
+
+// auditSinkRecorder 是测试用 AuditSink。
+type auditSinkRecorder struct {
+	mu      sync.Mutex
+	records []AuditRecord
+	err     error
+}
+
+func (s *auditSinkRecorder) Audit(rec AuditRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	s.records = append(s.records, rec)
+	return nil
+}
+
+func (s *auditSinkRecorder) all() []AuditRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]AuditRecord(nil), s.records...)
+}
+
+// auditSinkDescriptor 注册一个名为 auditlog、返回 sink 的插件。
+func auditSinkDescriptor(sink *auditSinkRecorder) Factory {
+	return func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("auditlog", ScopeAccount),
+			Setup: func(*Context) (any, error) {
+				return sink, nil
+			},
+		}
+	}
+}
+
+// producerDescriptor 注册一个捕获 pctx.Audit 的普通插件。
+func producerDescriptor(captured *func(AuditRecord)) Factory {
+	return func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("producer", ScopeAccount),
+			Setup: func(c *Context) (any, error) {
+				if c.Audit == nil {
+					return nil, errors.New("pctx.Audit is nil")
+				}
+				*captured = c.Audit
+				return struct{}{}, nil
+			},
+		}
+	}
+}
+
+func TestHostAuditRoutesToCurrentSink(t *testing.T) {
+	reg := NewRegistry()
+	var (
+		sinkMu  sync.Mutex
+		current *auditSinkRecorder
+	)
+	// 每次 Setup 返回新实例，验证 Host 不缓存旧 auditlog 实例。
+	factory := func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("auditlog", ScopeAccount),
+			Setup: func(*Context) (any, error) {
+				sink := &auditSinkRecorder{}
+				sinkMu.Lock()
+				current = sink
+				sinkMu.Unlock()
+				return sink, nil
+			},
+		}
+	}
+	if err := reg.Register(factory); err != nil {
+		t.Fatalf("Register auditlog: %v", err)
+	}
+	var producerAudit func(AuditRecord)
+	if err := reg.Register(producerDescriptor(&producerAudit)); err != nil {
+		t.Fatalf("Register producer: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(context.Background())
+
+	sinkMu.Lock()
+	first := current
+	sinkMu.Unlock()
+
+	h.Audit(AuditRecord{Action: "host.call", UserID: "u1"})
+	producerAudit(AuditRecord{Action: "plugin.call", UserID: "u2"})
+	recs := first.all()
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2", len(recs))
+	}
+	if recs[0].Action != "host.call" || recs[1].Action != "plugin.call" {
+		t.Fatalf("records = %+v", recs)
+	}
+	for _, rec := range recs {
+		if rec.Time.IsZero() {
+			t.Fatalf("record %q should have Time filled by Host", rec.Action)
+		}
+	}
+
+	// 重载后必须路由到新实例，而不是 Setup 时捕获的旧实例。
+	if err := h.ReloadPlugin(context.Background(), "auditlog"); err != nil {
+		t.Fatalf("ReloadPlugin: %v", err)
+	}
+	sinkMu.Lock()
+	second := current
+	sinkMu.Unlock()
+	if second == first {
+		t.Fatal("reload should create a new auditlog instance")
+	}
+	h.Audit(AuditRecord{Action: "after.reload", UserID: "u3"})
+	if got := first.all(); len(got) != 2 {
+		t.Fatalf("old sink received %d records after reload, want 2", len(got))
+	}
+	after := second.all()
+	if len(after) != 1 || after[0].Action != "after.reload" {
+		t.Fatalf("new sink records = %+v", after)
+	}
+}
+
+func TestHostAuditIsNilSafe(t *testing.T) {
+	account := identityForTest()
+	newHost := func(disabled map[string]bool, factory Factory) (*Host, func(AuditRecord)) {
+		t.Helper()
+		reg := NewRegistry()
+		if factory != nil {
+			if err := reg.Register(factory); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+		}
+		var captured func(AuditRecord)
+		if err := reg.Register(producerDescriptor(&captured)); err != nil {
+			t.Fatalf("Register producer: %v", err)
+		}
+		h, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Disabled: disabled,
+		})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		return h, captured
+	}
+
+	t.Run("absent", func(t *testing.T) {
+		h, audit := newHost(nil, nil)
+		h.Audit(AuditRecord{Action: "no.sink"})
+		audit(AuditRecord{Action: "no.sink"})
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		sink := &auditSinkRecorder{}
+		h, audit := newHost(map[string]bool{"auditlog": true}, auditSinkDescriptor(sink))
+		h.Audit(AuditRecord{Action: "disabled"})
+		audit(AuditRecord{Action: "disabled"})
+		if got := sink.all(); len(got) != 0 {
+			t.Fatalf("disabled sink received %+v", got)
+		}
+	})
+
+	t.Run("not-a-sink", func(t *testing.T) {
+		notSink := func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("auditlog", ScopeAccount),
+				Setup:    func(*Context) (any, error) { return struct{}{}, nil },
+			}
+		}
+		h, audit := newHost(nil, notSink)
+		h.Audit(AuditRecord{Action: "not-a-sink"})
+		audit(AuditRecord{Action: "not-a-sink"})
+	})
+
+	t.Run("sink-error", func(t *testing.T) {
+		sink := &auditSinkRecorder{err: errors.New("boom")}
+		h, audit := newHost(nil, auditSinkDescriptor(sink))
+		h.Audit(AuditRecord{Action: "sink-error"})
+		audit(AuditRecord{Action: "sink-error"})
+	})
 }

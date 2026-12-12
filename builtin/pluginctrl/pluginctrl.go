@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -25,6 +26,7 @@ type Plugin struct {
 	engine *engine.Engine
 	names  func() []string
 	reload func(string) error
+	audit  func(plugin.AuditRecord)
 }
 
 // New 返回插件工厂描述符。
@@ -53,7 +55,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	p := &Plugin{
 		store: st, engine: pctx.Engine, off: make(map[string]map[string]bool),
-		names: pctx.PluginNames, reload: pctx.ReloadPlugin,
+		names: pctx.PluginNames, reload: pctx.ReloadPlugin, audit: pctx.Audit,
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
@@ -122,6 +124,11 @@ func (p *Plugin) register() {
 			if err := p.set(c.Context(), name, c.Event().Chat.ID, disabled); err != nil {
 				return err
 			}
+			p.auditChange(c, "plugin."+args[0], map[string]any{
+				"plugin": name,
+				"chat":   c.Event().Chat.ID,
+				"state":  args[0],
+			})
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "已" + map[bool]string{true: "停用", false: "启用"}[disabled] + " " + name + "。"})
 		case "reload":
 			if p.reload == nil {
@@ -130,6 +137,7 @@ func (p *Plugin) register() {
 			if err := p.reload(name); err != nil {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "重载失败：" + err.Error()})
 			}
+			p.auditChange(c, "plugin.reload", map[string]any{"plugin": name})
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "已重载 " + name + "。"})
 		default:
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
@@ -143,6 +151,23 @@ func (p *Plugin) register() {
 			}).
 			Handle(handler)
 	}
+}
+
+// auditChange 记录一次成功的插件控制操作（#168）；未启用 auditlog 时是空操作。
+func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]any) {
+	if p.audit == nil {
+		return
+	}
+	ev := c.Event()
+	p.audit(plugin.AuditRecord{
+		Time:    time.Now().UTC(),
+		UserID:  ev.Sender.ID,
+		ChatID:  ev.Chat.ID,
+		Action:  action,
+		Content: strings.TrimSpace(event.Content(ev)),
+		Account: ev.AccountRef().Key(),
+		Meta:    meta,
+	})
 }
 
 func (p *Plugin) set(ctx context.Context, name, chatID string, disabled bool) error {
