@@ -1,0 +1,173 @@
+# v2 启动前自检（`remilia doctor`）
+
+> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+
+`remilia --check` 只校验配置文件本身。`remilia doctor` 在启动或切换账号前，额外验证数据目录、
+state/lease/spool/outbox 后端、admin 监听规则、平台凭据、插件清单与时钟偏差，并把结果输出为
+稳定的 JSON 报告。它只做只读探测：**不消费事件、不写生产状态、不入队效果**。
+
+## 用法
+
+```bash
+# 离线检查（默认，不联网）
+remilia doctor --config=config.v2.yaml
+
+# 机器可读报告：CI、切换脚本、#171 验收证据
+remilia doctor --config=config.v2.yaml --json
+
+# 只检查一个账号，并验证平台凭据
+remilia doctor --config=config.v2.yaml --online --account=default/telegram/123456
+```
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `config.v2.yaml` | v2 配置路径 |
+| `--json` | `false` | 只输出 JSON 报告；不打印人类可读文本与日志 |
+| `--online` | `false` | 探测平台凭据；默认离线，不发起任何平台请求 |
+| `--account` | 空（全部） | 只检查 `tenant/platform/account`；凭据探测也只用该账号 |
+| `--timeout` | `10s` | 单项检查超时；超时不会中断其余检查 |
+
+退出码：
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 没有 `fail`（可以有 `skip`/`unknown`） |
+| `1` | 至少一项 `fail`；可直接用于 CI 与切换脚本门禁 |
+| `2` | 参数错误（例如 `--timeout 0s`、未知参数） |
+
+`--json` 模式下 stdout 只有一行 JSON；错误只写 stderr。报告中的任何 token、密码、AppSecret、
+Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
+
+## 检查项
+
+| 名称 | 默认执行 | `--online` | 说明 |
+|---|---|---|---|
+| `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail |
+| `data-dir` | 是 | 是 | 在 state/spool/outbox/dlq/lease 目录创建并删除 `.doctor-*` 探针文件，验证可写 |
+| `state-backend` | 是 | 是 | memory 直接通过；file/sqlite 只 `Open` + `List` 诊断 namespace；redis 只 `PING`/`INFO` |
+| `lease-backend` | 是 | 是 | file 目录可写且支持独占锁；redis `PING`；etcd 只读 `Get`；k8s 只检测 in-cluster 标记 |
+| `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
+| `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
+| `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` |
+| `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info` |
+| `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用 |
+| `clock-skew` | 是 | 是 | 配置了 Redis 时比较 Redis `TIME` 与本机时钟，超过 ±5s 判 fail；未配置 Redis 时 skip |
+
+每个检查独立执行并单独计时；一项失败不会阻止其余检查。状态含义：
+
+- `pass`：检查通过。
+- `fail`：确定失败；命令退出码为 1。
+- `skip`：当前配置/模式下不适用（例如离线模式下的凭据检查、尚未初始化的新账号 spool）。
+- `unknown`：无法得出结论（例如 Redis 不可达导致时钟偏差未知），不算失败但需要人工确认。
+
+### 只读保证
+
+- WAL/outbox 检查**不调用** `wal.Open`/`fileoutbox.Open`。后者会在损坏或回收时重写日志；doctor
+  只按帧格式扫描，尾部未写完的帧视为运行期正常现象。
+- state 的 file/sqlite 检查只打开存储并 `List(doctor, "", 1)`；不 `Put`/`Delete`/`CAS`。
+  未初始化的库标记为 skip，不会创建 `state.db`。
+- Redis 只执行 `PING`/`INFO`/`TIME`；etcd 只 `Get` 一个不存在的 `doctor/probe` key。
+- 不连接事件网关、不消费 update/事件、不 `Enqueue` 效果、不获取生产 lease。
+- file lease 探测只对 `doctor-*.lock` 临时文件加锁并立即删除。
+- 数据目录检查会创建目录并写入/删除一个探针文件；file lease 会创建/删除临时锁文件。
+  除此之外 doctor 不写入生产状态（sqlite 的 WAL/SHM 由驱动按只读查询维护）。
+
+## 在线模式与实时账号安全
+
+默认离线模式完全不联网，可在运行中的账号旁边安全执行。`--online` 只做身份/连通性读取：
+
+| 平台 | 探测 | 实时账号 |
+|---|---|---|
+| Telegram | `GET /bot<token>/getMe` | 安全（不消费 update） |
+| Discord | `GET /users/@me`（`Authorization: Bot`） | 安全 |
+| Satori | `GET /<version>/events`，不做 WebSocket 升级 | 安全（只验证可达性/鉴权） |
+| Milky | `POST /api/get_login_info` | 安全 |
+| QQ 官方 | `POST token_url` 申请 app access token | 建议在维护窗口/摘流后执行：会消耗一次 token 签发，可能触发平台频率限制 |
+| OneBot / WeChat / Terminal | 无只读凭据端点 | skip |
+
+结论：**没有任何检查需要先摘流（fence）才能保证安全**。如果切换窗口要求“零额外平台调用”，
+先跑离线模式；`--online` 放在切换前、账号已停止入站但尚未接管的窗口执行即可。
+
+按实时账号划分：
+
+- **运行中可安全执行**：`config`、`data-dir`、`state-backend`、`lease-backend`、`spool`、`outbox`、
+  `admin`、`plugins`、`clock-skew`，以及 Telegram/Discord/Satori/Milky 的 `--online` 探测。
+- **建议先摘流/维护窗口**：QQ 的 `--online` 探测（会签发一次 app access token）。
+- **必须先摘流**：无。所有检查都不消费事件、不获取生产 lease；个别后端（sqlite 第二连接）由驱动
+  自行加锁，可能短暂等待 busy_timeout，但不会改变业务状态。
+
+## JSON 报告
+
+```json
+{
+  "generated_at": "2026-12-13T04:00:00Z",
+  "node": "node-a",
+  "version": "remilia-v2.0.0",
+  "summary": {"pass": 7, "fail": 0, "skip": 3, "unknown": 0},
+  "checks": [
+    {
+      "name": "admin",
+      "status": "pass",
+      "message": "admin listen/token rule is valid",
+      "duration_ms": 0,
+      "details": {"listen": "127.0.0.1:8090", "loopback": true, "token_set": false}
+    }
+  ]
+}
+```
+
+稳定字段：`generated_at`（UTC RFC3339）、`node`、`version`、`summary.{pass,fail,skip,unknown}`、
+`checks[].{name,status,message,duration_ms}`；`hint`、`details` 可选。`details` 只包含计数、路径、
+后端类型、检查结果等非敏感信息，所有字符串仍会经过脱敏。
+
+## CI 与切换门禁
+
+```bash
+# 失败即非零退出；报告留档
+remilia doctor --config=config.v2.yaml --json > doctor-preflight.json || exit 1
+
+# 生成证据指纹
+sha256sum doctor-preflight.json
+```
+
+切换脚本可以只依赖退出码，也可以解析 JSON：
+
+```bash
+remilia doctor --config=config.v2.yaml --json > doctor-before.json
+python -c 'import json,sys; r=json.load(open("doctor-before.json")); sys.exit(1 if r["summary"]["fail"] else 0)'
+```
+
+该报告可直接附到 [#171](https://github.com/KomeiDiSanXian/remilia/issues/171) 的真实账号切换记录：
+保留 `generated_at`、`version`、账号、`--online` 与否、失败项与对应修复。切换后回滚前再跑一次，
+两次报告都无 `fail` 才算通过。
+
+## Admin 端点
+
+启动 admin 后（`admin.listen` 非空）：
+
+```bash
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
+  http://127.0.0.1:8090/api/v1/doctor
+```
+
+- 运行与 CLI 相同的**离线安全子集**；始终跳过平台凭据探测。
+- 无 `fail` 返回 `200`，存在 `fail` 返回 `503`；响应体是同一份 JSON 报告。
+- 和其他 admin 端点一样受 `admin.token` 保护；`/healthz`、`/readyz` 仍公开。
+
+## 已知限制
+
+- v2 没有独立的 `logs/`、插件数据目录：日志写 stderr，插件状态走 state 后端。doctor 只检查实际
+  存在的 state/spool/outbox/dlq/lease 目录。
+- 插件配置没有声明式 schema：doctor 能发现未知插件名、禁用依赖、`enabled` 类型错误，但拼错的
+  配置键仍要看启动日志或插件文档。
+- v2 尚未提供 `observability.pprof` 配置，`admin` 检查只覆盖 `admin.listen`/`admin.token`。
+- Redis spool 探测复刻运行期连接参数；如果实际部署依赖 Redis AUTH 而运行期未传凭据，doctor 会
+  如实报 `NOAUTH`，不会用 lease 凭据掩盖问题。
+- `unknown` 不会让命令失败；切换门禁应以 `summary.fail == 0` 且人工确认 `unknown` 为准。
+
+## 相关
+
+- [管理 API（只读）](API_SERVER.md)
+- [v2 运维与故障排查](V2_TROUBLESHOOTING.md)
+- [v1 → v2 切换 / 回滚演练](V2_CUTOVER_DRILL.md)
+- [v2 配置参考](CONFIGURATION_QUICKREF.md)

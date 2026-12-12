@@ -10,6 +10,7 @@
 
 ## 运维与配置
 
+- [v2 启动前自检（doctor）](DOCTOR.md) — 配置/目录/后端/凭据/插件/时钟偏差
 - [v2 运维与故障排查](V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
 - [v2 管理 API（只读）](API_SERVER.md) — admin/metrics 端点与鉴权
 - [v2 平台能力](PLATFORM_CAPABILITIES.md) — `transport.Capabilities` 与可选管理接口

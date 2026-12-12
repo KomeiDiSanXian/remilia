@@ -26,7 +26,11 @@ admin:
 | GET | `/api/v1/accounts` | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
 | GET | `/api/v1/leases` | 租约视图 |
 | GET | `/api/v1/shards` | 每个账号的 source 分片视图 |
+| GET | `/api/v1/doctor` | 启动前自检报告（离线安全子集）；存在 `fail` 时返回 503 |
 | GET | `/metrics` | Prometheus 文本 |
+
+`/api/v1/doctor` 在未配置 `Doctor` 处理器时不存在（404）。报告结构、检查项与脱敏规则见
+[启动前自检（doctor）](DOCTOR.md)。
 
 不存在 `/api/v1/version`，也不存在 v1 的 bots/plugins/platforms/config/auditlog/RBAC/FSM/scheduler 写端点。
 
@@ -38,6 +42,7 @@ curl -s http://127.0.0.1:8090/readyz
 curl -s http://127.0.0.1:8090/api/v1/accounts
 curl -s http://127.0.0.1:8090/api/v1/leases
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/metrics
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/api/v1/doctor
 ```
 
 Windows PowerShell：

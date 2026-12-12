@@ -12,6 +12,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v1 → v2 迁移与灰度](./02-user-guides/V2_MIGRATION.md) — 单账号切换、回滚、HA
 - [v2 切换/回滚演练](./02-user-guides/V2_CUTOVER_DRILL.md) — 演练步骤与证据清单
 - [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ
+- [v2 启动前自检（doctor）](./02-user-guides/DOCTOR.md) — 配置/目录/后端/凭据/插件/时钟偏差
 - [v2 常见问题](./FAQ.md) — 部署/权限/插件/运维高频问题
 - [部署示例（deploy/v2）](https://github.com/KomeiDiSanXian/remilia/blob/master/deploy/v2/README.md) — compose/systemd 示例与已知问题
 

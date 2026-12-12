@@ -84,6 +84,11 @@ import (
 )
 
 func main() {
+	// `remilia doctor` 必须在标准 flag.Parse 之前拦截，避免与主命令的
+	// -config/-check 参数冲突。
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		os.Exit(runDoctorCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
@@ -203,36 +208,9 @@ func run() error {
 		accounts = append(accounts, ref)
 	}
 
-	registry := plugin.NewRegistry()
-	for _, pluginFactory := range []plugin.Factory{
-		about.New,
-		acl.New,
-		admin.New,
-		antispam.New,
-		auditlog.New,
-		autoresponder.New,
-		broadcast.New,
-		customcommands.New,
-		dice.New,
-		help.New,
-		jobs.New,
-		keywordfilter.New,
-		lang.New,
-		logviewer.New,
-		messagelog.New,
-		moderation.New,
-		permission.New,
-		ping.New,
-		pluginctrl.New,
-		remind.New,
-		stats.New,
-		subscription.New,
-		verifycode.New,
-		welcome.New,
-	} {
-		if err := registry.Register(pluginFactory); err != nil {
-			return fmt.Errorf("plugin register: %w", err)
-		}
+	registry, err := builtinRegistry()
+	if err != nil {
+		return err
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logs := logbuf.New(1000)
@@ -344,6 +322,7 @@ func run() error {
 			Accounts:            mgr.Status,
 			Ready:               readyFunc(mgr),
 			PProf:               pprofOnAdmin,
+			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -415,6 +394,47 @@ func run() error {
 		return fmt.Errorf("stop: %w", err)
 	}
 	return nil
+}
+
+// builtinRegistry 注册 distribution 附带的内置插件；run 与 doctor 共用同一份清单。
+func builtinRegistry() (*plugin.Registry, error) {
+	registry := plugin.NewRegistry()
+	for _, factory := range builtinFactories() {
+		if err := registry.Register(factory); err != nil {
+			return nil, fmt.Errorf("plugin register: %w", err)
+		}
+	}
+	return registry, nil
+}
+
+// builtinFactories 返回内置插件工厂；新增内置插件时只需改这里。
+func builtinFactories() []plugin.Factory {
+	return []plugin.Factory{
+		about.New,
+		acl.New,
+		admin.New,
+		antispam.New,
+		auditlog.New,
+		autoresponder.New,
+		broadcast.New,
+		customcommands.New,
+		dice.New,
+		help.New,
+		jobs.New,
+		keywordfilter.New,
+		lang.New,
+		logviewer.New,
+		messagelog.New,
+		moderation.New,
+		permission.New,
+		ping.New,
+		pluginctrl.New,
+		remind.New,
+		stats.New,
+		subscription.New,
+		verifycode.New,
+		welcome.New,
+	}
 }
 
 func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error, error) {
