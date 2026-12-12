@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -704,6 +705,133 @@ func TestHostReloadDisableEnable(t *testing.T) {
 	}
 	if hits.Load() != 3 {
 		t.Fatalf("reloaded hits = %d", hits.Load())
+	}
+}
+
+func TestHostReloadTransientFailureRestoresPlugin(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	var setups atomic.Int32
+	var hits atomic.Int32
+	var failNext atomic.Bool
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("flaky", ScopeAccount),
+			Setup: func(pctx *Context) (any, error) {
+				setups.Add(1)
+				if pctx.Engine != nil {
+					// 失败之前先注册 matcher，模拟 Setup 失败时留下的半成品。
+					pctx.Engine.OnCommand("group_message", "flaky-cmd").ID("flaky/cmd").Handle(func(*engine.Context) error {
+						hits.Add(1)
+						return nil
+					})
+				}
+				if failNext.CompareAndSwap(true, false) {
+					return nil, errors.New("transient setup failure")
+				}
+				return "flaky", nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+
+	ev := event.Event{
+		ID: "e", DedupKey: "d", Kind: "group_message", Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: "/flaky-cmd"}},
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("initial hits = %d, want 1", hits.Load())
+	}
+
+	// #207：重载的第一次 Setup 失败，Host 应清理残留并按注册表重建。
+	failNext.Store(true)
+	if err := h.ReloadPlugin(ctx, "flaky"); err != nil {
+		t.Fatalf("reload should recover from one transient failure: %v", err)
+	}
+	if _, ok := h.Get("flaky"); !ok {
+		t.Fatal("plugin missing after failed reload rollback")
+	}
+	hits.Store(0)
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process after reload: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("matcher count after rollback = %d, want exactly 1", hits.Load())
+	}
+	// 回滚后仍然可以正常重载，不会退化成 "not loaded"。
+	if err := h.ReloadPlugin(ctx, "flaky"); err != nil {
+		t.Fatalf("reload after rollback: %v", err)
+	}
+	if got := setups.Load(); got != 4 {
+		t.Fatalf("setup count = %d, want 4 (initial + failed + restore + reload)", got)
+	}
+}
+
+func TestHostReloadDoubleFailureMarksDisabled(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	var fail atomic.Bool
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("flaky", ScopeAccount),
+			Setup: func(*Context) (any, error) {
+				if fail.Load() {
+					return nil, errors.New("persistent setup failure")
+				}
+				return "flaky", nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+
+	// #207：首次准备与回滚重建都失败时，插件必须被显式标记停用，
+	// 错误信息要能说明状态，而不是只留下 "not loaded"。
+	fail.Store(true)
+	err = h.ReloadPlugin(ctx, "flaky")
+	if err == nil {
+		t.Fatal("expected reload to fail")
+	}
+	if !strings.Contains(err.Error(), "marked disabled") {
+		t.Fatalf("reload error = %v, want it to mention marked disabled", err)
+	}
+	if _, ok := h.Get("flaky"); ok {
+		t.Fatal("plugin should be unloaded after double failure")
+	}
+	if err := h.ReloadPlugin(ctx, "flaky"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("reload on disabled plugin = %v, want disabled error", err)
+	}
+	// EnablePlugin 是失败后的重试路径。
+	fail.Store(false)
+	if err := h.EnablePlugin(ctx, "flaky"); err != nil {
+		t.Fatalf("EnablePlugin: %v", err)
+	}
+	if _, ok := h.Get("flaky"); !ok {
+		t.Fatal("plugin missing after EnablePlugin")
 	}
 }
 

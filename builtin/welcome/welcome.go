@@ -81,11 +81,12 @@ func setup(pctx *plugin.Context) (any, error) {
 
 func (p *Plugin) registerCommand() {
 	def := command.Definition{
-		Name:        "welcome",
-		Usage:       "/welcome <on|off|status|set> [text]",
-		Summary:     "管理欢迎消息",
-		Category:    "管理",
-		Permissions: []string{"admin"},
+		Name:     "welcome",
+		Usage:    "/welcome <on|off|status|set> [text]",
+		Summary:  "管理欢迎消息",
+		Category: "管理",
+		// #217：欢迎消息属于当前会话管理，群角色通过 chat-admin 即可操作。
+		Permissions: []string{"chat-admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "on", Summary: "开启欢迎"},
 			{Name: "off", Summary: "关闭欢迎"},
@@ -131,7 +132,7 @@ func (p *Plugin) registerCommand() {
 		p.engine.OnDefinition(kind, def).
 			ID("welcome/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
 			}).
 			Handle(handler)
 	}

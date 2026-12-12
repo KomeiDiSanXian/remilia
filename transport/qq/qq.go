@@ -63,6 +63,11 @@ type Config struct {
 	ListenAddr string
 	// Path 默认 /qq/webhook。
 	Path string
+	// Intents 是 WebSocket gateway 订阅的事件位掩码（#219）。
+	// 0 表示使用安全默认值：不含需要平台特批的特权 intent（1<<9、1<<10、
+	// 1<<12、1<<26–1<<29），避免缺少权限的机器人被 gateway 以 4014 关闭。
+	// 显式设置时按位原样使用，例如 1<<25|1<<30 只订阅群/C2C 与公域消息。
+	Intents int
 	// HTTPClient 可选。
 	HTTPClient *http.Client
 	// EventBufferSize 默认 128。
@@ -338,9 +343,14 @@ func (a *Adapter) parseDelivery(env envelope) (transport.Delivery, error) {
 		return transport.Delivery{}, err
 	}
 	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "qq", a.cfg.Account.Account, chat, native)
+	// #194/#216：payload 只保留内层 d，必须把外层 envelope 的 id 一并带进
+	// Delivery，否则 Decode 拿不到事件 ID，被动 event_id 也会退化成 d.id。
 	return transport.Delivery{
 		Receipt: transport.Receipt(receipt),
-		Raw:     transport.RawEvent{Payload: env.D, Headers: map[string]string{"t": env.T}},
+		Raw: transport.RawEvent{
+			Payload: env.D,
+			Headers: map[string]string{"t": env.T, "id": env.ID},
+		},
 	}, nil
 }
 
@@ -348,6 +358,7 @@ func (a *Adapter) classify(env envelope) (chatID, native, kind string, err error
 	var d struct {
 		ID          string `json:"id"`
 		GroupOpenID string `json:"group_openid"`
+		UserOpenID  string `json:"user_openid"`
 		ChannelID   string `json:"channel_id"`
 		GuildID     string `json:"guild_id"`
 		Author      struct {
@@ -367,10 +378,8 @@ func (a *Adapter) classify(env envelope) (chatID, native, kind string, err error
 	case "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MEMBER_ADD", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST":
 		chatID = d.GroupOpenID
 	case "AT_MESSAGE_CREATE", "MESSAGE_CREATE", "DIRECT_MESSAGE_CREATE", "MESSAGE_DELETE", "PUBLIC_MESSAGE_DELETE", "DIRECT_MESSAGE_DELETE", "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE", "INTERACTION_CREATE":
-		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID)
-		if chatID == "" {
-			chatID = d.Author.UserOpenID
-		}
+		// 互动事件把 user_openid 放在顶层，没有 author（#216）。
+		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID, d.UserOpenID, d.Author.UserOpenID)
 	case "FRIEND_ADD", "FRIEND_DEL":
 		chatID = firstNonEmpty(d.Author.UserOpenID, d.Author.ID)
 	default:
@@ -388,10 +397,27 @@ type inboundAttachment struct {
 	Filename    string `json:"filename"`
 }
 
+// msgElement 是 msg_elements 中的单条消息元素（#202）。
+// 回复消息会同时包含当前消息与被引用消息，msg_idx 用于区分。
+type msgElement struct {
+	MsgIdx      string              `json:"msg_idx"`
+	Content     string              `json:"content"`
+	Attachments []inboundAttachment `json:"attachments"`
+}
+
+// messageScene 是 message_scene；ext 中的 msg_idx= 指向当前消息元素，
+// ref_msg_idx= 指向被引用消息元素。
+type messageScene struct {
+	Ext []string `json:"ext"`
+}
+
 // Decode 实现 transport.Codec。
 func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	var env envelope
 	eventType := d.Raw.Headers["t"]
+	// #194/#216：webhook 路径的 payload 只有内层 d，外层 envelope id 由
+	// parseDelivery 放在 header 里；WS 路径没有 header，则从完整 envelope 读取。
+	outerID := d.Raw.Headers["id"]
 	dataRaw := d.Raw.Payload
 	if eventType == "" {
 		if err := jsonx.Unmarshal(d.Raw.Payload, &env); err != nil {
@@ -399,10 +425,10 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 		eventType = env.T
 		dataRaw = env.D
+		outerID = firstNonEmpty(outerID, env.ID)
 	}
 	ev := event.Event{
 		Schema:     event.SchemaVersion,
-		ID:         "qq:" + env.ID,
 		DedupKey:   string(d.Receipt),
 		Tenant:     a.cfg.Account.Tenant,
 		Platform:   "qq",
@@ -412,14 +438,17 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		OccurredAt: time.Now(),
 	}
 	var data struct {
-		ID          string `json:"id"`
-		Content     string `json:"content"`
-		Timestamp   string `json:"timestamp"`
-		GroupOpenID string `json:"group_openid"`
-		ChannelID   string `json:"channel_id"`
-		GuildID     string `json:"guild_id"`
-		ChatType    int    `json:"chat_type"`
-		Author      struct {
+		ID                string           `json:"id"`
+		Content           string           `json:"content"`
+		Timestamp         jsonx.RawMessage `json:"timestamp"`
+		GroupOpenID       string           `json:"group_openid"`
+		GroupMemberOpenID string           `json:"group_member_openid"`
+		UserOpenID        string           `json:"user_openid"`
+		ChannelID         string           `json:"channel_id"`
+		GuildID           string           `json:"guild_id"`
+		ChatType          int              `json:"chat_type"`
+		MessageScene      messageScene     `json:"message_scene"`
+		Author            struct {
 			ID             string `json:"id"`
 			UserOpenID     string `json:"user_openid"`
 			MemberOpenID   string `json:"member_openid"`
@@ -429,20 +458,21 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			Bot            bool   `json:"bot"`
 		} `json:"author"`
 		Attachments []inboundAttachment `json:"attachments"`
-		MsgElements []struct {
-			Content     string              `json:"content"`
-			Attachments []inboundAttachment `json:"attachments"`
-		} `json:"msg_elements"`
+		MsgElements []msgElement        `json:"msg_elements"`
 	}
 	if err := jsonx.Unmarshal(dataRaw, &data); err != nil {
 		return event.Event{}, err
 	}
+	// 事件 ID 优先级：外层 envelope id > 内层 d.id > Delivery receipt（#194）。
+	ev.ID = "qq:" + firstNonEmpty(outerID, data.ID, string(d.Receipt))
 	ev.NativeID = data.ID
 	ev.Sender.ID = firstNonEmpty(data.Author.MemberOpenID, data.Author.UserOpenID, data.Author.ID)
 	ev.Sender.DisplayName = firstNonEmpty(data.Author.MemberNickname, data.Author.Username)
 	ev.Sender.IsBot = data.Author.Bot
 	ev.Sender.GroupRole = groupRole(data.Author.MemberRole)
-	if ts, err := time.Parse(time.RFC3339Nano, data.Timestamp); err == nil {
+	// #215：消息事件 timestamp 是 RFC3339 字符串，非消息事件是 Unix 整数
+	// （秒/毫秒），统一由 parseQQTimestamp 兼容，解析失败时保留当前时间。
+	if ts, ok := parseQQTimestamp(data.Timestamp); ok {
 		ev.OccurredAt = ts
 	}
 	switch eventType {
@@ -491,8 +521,15 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Kind = event.KindFriendRemoved
 	case "INTERACTION_CREATE":
 		ev.Kind = event.KindInteraction
-		ev.Chat.ID = firstNonEmpty(data.ChannelID, data.GroupOpenID, data.Author.UserOpenID)
-		ev.Chat.IsGroup = data.GroupOpenID != "" || data.ChannelID != ""
+		// 互动事件的发送者/会话身份在顶层（#216）：群互动的 sender 是
+		// group_member_openid，C2C 互动的 sender/chat 是 user_openid。
+		ev.Sender.ID = firstNonEmpty(data.GroupMemberOpenID, data.UserOpenID, ev.Sender.ID)
+		ev.Chat.ID = firstNonEmpty(data.ChannelID, data.GroupOpenID, data.UserOpenID, data.Author.UserOpenID)
+		if data.GroupOpenID != "" || data.ChannelID != "" {
+			ev.Chat.IsGroup = true
+		} else if ev.Chat.ID != "" {
+			ev.Chat.IsDM = true
+		}
 	case "C2C_MSG_REJECT", "GROUP_MSG_REJECT":
 		ev.Kind = event.KindMsgPermission
 	case "SUBSCRIBE_MESSAGE_STATUS":
@@ -502,7 +539,9 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	}
 	attachments := data.Attachments
 	content := data.Content
-	for _, elem := range data.MsgElements {
+	// #202：只合并当前消息元素的附件，避免把被引用消息的图片/文件算到当前消息；
+	// 无法从 message_scene.ext 定位时回退第一个元素，绝不合并全部元素。
+	if elem := currentMsgElement(data.MsgElements, data.MessageScene); elem != nil {
 		attachments = append(attachments, elem.Attachments...)
 		if content == "" {
 			content = elem.Content
@@ -539,11 +578,81 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			a.putTicket(string(d.Receipt), data.ID, "", passiveTTL)
 		}
 	case event.KindInteraction:
-		if data.ID != "" {
-			a.putTicket(string(d.Receipt), "", data.ID, passiveTTL)
+		// #216：QQ 被动 event_id 必须使用外层 envelope id，而不是内层 d.id。
+		if eventID := firstNonEmpty(outerID, data.ID); eventID != "" {
+			a.putTicket(string(d.Receipt), "", eventID, passiveTTL)
 		}
 	}
 	return ev, nil
+}
+
+// currentMsgElement 根据 message_scene.ext 中的 msg_idx= 定位当前消息元素（#202）。
+// ext 里还可能带 ref_msg_idx=（被引用消息），不能据此合并附件；找不到时回退
+// 第一个元素，保证只暴露一条消息的附件。
+func currentMsgElement(elems []msgElement, scene messageScene) *msgElement {
+	if len(elems) == 0 {
+		return nil
+	}
+	idx := ""
+	for _, ext := range scene.Ext {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(ext), "msg_idx="); ok {
+			idx = strings.TrimSpace(v)
+			break
+		}
+	}
+	if idx != "" {
+		for i := range elems {
+			if elems[i].MsgIdx == idx {
+				return &elems[i]
+			}
+		}
+	}
+	return &elems[0]
+}
+
+// parseQQTimestamp 兼容 QQ 官方两种时间格式（#215）：
+// 消息事件是 RFC3339 字符串，非消息事件（成员进出、好友、授权等）是 Unix
+// 整数秒/毫秒。解析失败返回 false，由调用方保留默认时间。
+func parseQQTimestamp(raw jsonx.RawMessage) (time.Time, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return time.Time{}, false
+	}
+	var s string
+	if err := jsonx.Unmarshal(raw, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return time.Time{}, false
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+			if ts, err := time.Parse(layout, s); err == nil {
+				return ts, true
+			}
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return unixQQTimestamp(n)
+		}
+		return time.Time{}, false
+	}
+	var n int64
+	if err := jsonx.Unmarshal(raw, &n); err == nil {
+		return unixQQTimestamp(n)
+	}
+	var f float64
+	if err := jsonx.Unmarshal(raw, &f); err == nil {
+		return unixQQTimestamp(int64(f))
+	}
+	return time.Time{}, false
+}
+
+// unixQQTimestamp 按数量级区分 13 位毫秒与 10 位秒时间戳。
+func unixQQTimestamp(n int64) (time.Time, bool) {
+	if n <= 0 {
+		return time.Time{}, false
+	}
+	if n >= 1_000_000_000_000 {
+		return time.UnixMilli(n), true
+	}
+	return time.Unix(n, 0), true
 }
 
 func (a *Adapter) putTicket(key, msgID, eventID string, ttl time.Duration) {

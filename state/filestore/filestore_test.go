@@ -72,9 +72,14 @@ func TestStoreCAS(t *testing.T) {
 	if !bytes.Equal(got, []byte("v2")) {
 		t.Fatalf("value = %q", got)
 	}
-	ok, _ = s.CAS(ctx, "ns", "k", []byte("v1"), []byte("v3"))
-	if ok {
-		t.Fatal("stale CAS should fail")
+	// 修复 #230：普通 CAS 不匹配统一返回 (false, nil)。
+	ok, err = s.CAS(ctx, "ns", "k", []byte("v1"), []byte("v3"))
+	if ok || err != nil {
+		t.Fatalf("stale CAS = %v %v; want false, nil", ok, err)
+	}
+	ok, err = s.CAS(ctx, "ns", "missing", []byte("v1"), []byte("v3"))
+	if ok || err != nil {
+		t.Fatalf("missing CAS = %v %v; want false, nil", ok, err)
 	}
 }
 

@@ -63,3 +63,24 @@ func TestAuthorizeAcceptsImportedColonWildcard(t *testing.T) {
 		t.Fatal("imported colon wildcard must not leak to other resources")
 	}
 }
+
+// TestImportedModeratorAuthorizesChatAdmin 覆盖 #222：v1 importer 写入的
+// chat-admin 授权必须能通过 /mute、/kick、/warn 的鉴权，但不能升级为 admin。
+func TestImportedModeratorAuthorizesChatAdmin(t *testing.T) {
+	p := &Plugin{grants: map[string]map[string]bool{
+		"u1": {
+			"moderator":      true,
+			"chat-admin":     true,
+			"message:delete": true,
+			"user:mute":      true,
+			"user:kick":      true,
+		},
+	}}
+	ev := event.Event{Sender: event.User{ID: "u1"}}
+	if !p.Authorize(context.Background(), ev, permChatAdmin) {
+		t.Fatal("imported moderator should satisfy chat-admin")
+	}
+	if p.Authorize(context.Background(), ev, "admin") {
+		t.Fatal("imported moderator must not satisfy account-wide admin")
+	}
+}

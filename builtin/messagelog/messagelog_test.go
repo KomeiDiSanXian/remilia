@@ -47,7 +47,7 @@ func TestMessageLogWritesAndTails(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
-		Config: map[string]map[string]any{"messagelog": {"dir": dir}},
+		Config: map[string]map[string]any{"messagelog": {"dir": dir}, "permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -63,15 +63,26 @@ func TestMessageLogWritesAndTails(t *testing.T) {
 		t.Fatalf("Process: %v", err)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 {
+	if err != nil || len(entries) == 0 {
 		t.Fatalf("dir = %v %v", entries, err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
-	if err != nil || !strings.Contains(string(raw), `"text":"hello"`) {
-		t.Fatalf("log = %s %v", raw, err)
+	// 本地时间与 UTC 跨日时日志可能落在两个日期文件，遍历分片查找内容。
+	found := false
+	for _, entry := range entries {
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name(), err)
+		}
+		if strings.Contains(string(raw), `"text":"hello"`) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("log does not contain hello: %v", entries)
 	}
 	em.texts = nil
-	if err := eng.Process(ctx, ev("/msglog tail 5", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(ctx, ev("/msglog tail 5", event.GroupRoleMember)); err != nil {
 		t.Fatalf("Process tail: %v", err)
 	}
 	if len(em.texts) == 0 || !strings.Contains(em.texts[0], "hello") {

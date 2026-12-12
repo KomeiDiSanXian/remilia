@@ -42,6 +42,8 @@
 
 ### 修复
 
+- **v2 审计修复（#194–#230）**：修复 QQ/Milky/OneBot/Satori/Discord/Telegram/企业微信事件解析与去重、WAL/outbox 持久化与回收、FSM 缓存一致性、engine Context/索引匹配、权限作用域、ACL、插件 reload、DLQ 启动等问题，并补齐回归测试。
+- **权限模型**：群主/群管理员不再获得账号级 `admin`，改为仅当前会话生效的 `chat-admin`；账号级命令仍需配置的 owner/admin 或显式授权。聊天内管理命令（禁言/踢人/欢迎/过滤等）改用 `chat-admin`。
 - `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
 
 ## V1.83.1 (2026-11-19)

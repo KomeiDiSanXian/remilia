@@ -21,8 +21,10 @@ import (
 func testClient(t *testing.T) *redis.Client {
 	t.Helper()
 	raw := os.Getenv("REDIS_URL")
+	fromEnv := raw != ""
 	if raw == "" {
-		t.Skip("REDIS_URL not set; skipping Redis outbox integration test")
+		// 本地没有 REDIS_URL 时尝试默认实例；不可用则跳过集成测试。
+		raw = "redis://127.0.0.1:6379/0"
 	}
 	opt, err := redis.ParseURL(raw)
 	if err != nil {
@@ -32,7 +34,11 @@ func testClient(t *testing.T) *redis.Client {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
-		t.Fatalf("Ping: %v", err)
+		_ = client.Close()
+		if fromEnv {
+			t.Fatalf("Ping %s: %v", raw, err)
+		}
+		t.Skipf("redis unavailable at %s: %v", raw, err)
 	}
 	return client
 }
@@ -476,4 +482,50 @@ func TestFallbackActive(t *testing.T) {
 	if calls.Load() != 2 || o.ExpiredReplies() != 0 {
 		t.Fatalf("calls=%d expired=%d", calls.Load(), o.ExpiredReplies())
 	}
+}
+
+// TestDispatchPagesPastDelayedShards 覆盖 #210：Workers=1 时，前两个 active shard
+// 处于重试退避，后面的新 shard 仍必须被派发，不能被固定的 2*Workers 扫描窗口饿死。
+func TestDispatchPagesPastDelayedShards(t *testing.T) {
+	var mu sync.Mutex
+	sent := make(map[string]int)
+	o, _ := testOutbox(t, Config{
+		Workers:       1,
+		MaxAttempts:   10,
+		RetryDelay:    30 * time.Second,
+		MaxRetryDelay: 30 * time.Second,
+		PollInterval:  20 * time.Millisecond,
+		Send: func(_ context.Context, e effect.Effect) error {
+			mu.Lock()
+			sent[e.Chat.ID]++
+			mu.Unlock()
+			if e.Chat.ID == "a" || e.Chat.ID == "b" {
+				return errors.New("platform down")
+			}
+			return nil
+		},
+	})
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for _, shard := range []string{"a", "b"} {
+		if err := o.Enqueue(context.Background(), eff(o.cfg.Account, shard, "d-"+shard)); err != nil {
+			t.Fatalf("Enqueue %s: %v", shard, err)
+		}
+	}
+	waitFor(t, "a/b retry backoff", func() bool {
+		o.mu.Lock()
+		delayed := len(o.delayed)
+		o.mu.Unlock()
+		return delayed == 2 && o.Stats().Retries >= 2
+	})
+	if err := o.Enqueue(context.Background(), eff(o.cfg.Account, "c", "d-c")); err != nil {
+		t.Fatalf("Enqueue c: %v", err)
+	}
+	waitFor(t, "fresh shard c sent", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return sent["c"] > 0
+	})
 }

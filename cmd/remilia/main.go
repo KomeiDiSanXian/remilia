@@ -787,6 +787,7 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			TokenURL:   ac.QQ.TokenURL,
 			ListenAddr: ac.QQ.Listen,
 			Path:       ac.QQ.Path,
+			Intents:    ac.QQ.Intents,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -833,7 +834,9 @@ func buildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event,
 	}
 	f, err := dlq.Open(filepath.Join(dir, "handler.jsonl"))
 	if err != nil {
-		return nil, nil, err
+		// #208：失败时也要返回可调用的 closer。buildRuntime 的错误清理路径会直接
+		// 调用 closeDLQ()；返回 nil 会让 nil 函数调用 panic，掩盖真正的配置错误。
+		return nil, func() error { return nil }, err
 	}
 	return f.Append, f.Close, nil
 }

@@ -255,19 +255,7 @@ func (a *Adapter) emit(w wireEvent) {
 	if err != nil {
 		return
 	}
-	native := w.Type
-	switch {
-	case w.Message != nil:
-		native += ":" + w.Message.ID
-	case w.Interaction != nil:
-		native += ":" + w.Interaction.ID
-	case w.MessageID != "":
-		native += ":" + w.MessageID
-	case w.Emoji != nil:
-		native += ":" + w.Emoji.ID
-	default:
-		native += ":" + strconv.FormatInt(w.OccurredAt.UnixNano(), 10)
-	}
+	native := nativeKey(w)
 	chat := w.ChannelID
 	if chat == "" {
 		chat = w.GuildID
@@ -277,6 +265,54 @@ func (a *Adapter) emit(w wireEvent) {
 	case a.events <- transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: raw}}:
 	default:
 		// 队列满时丢弃：Discord gateway 不重投，dedup 仍可防止乱序重复。
+	}
+}
+
+// nativeKey 构造去重用的原生键（#221）。键必须区分同一对象的不同发生次，
+// 同时对 gateway 的重复投递保持稳定：
+//   - message_update 带编辑时间，避免同一消息的后续编辑被首个编辑的 receipt 吞掉；
+//   - reaction 带 message+user+emoji，避免同一消息上的其他用户/表情被忽略；
+//   - member_add/member_remove 带用户 ID，避免用 time.Now 造成重投无法去重。
+func nativeKey(w wireEvent) string {
+	switch w.Type {
+	case "message_update":
+		key := w.Type
+		if w.Message != nil {
+			key += ":" + w.Message.ID
+		}
+		// 编辑时间是 Discord 提供的发生次标识；缺失时退回发生时间（emit 已补 time.Now）。
+		return key + ":" + strconv.FormatInt(w.OccurredAt.UnixNano(), 10)
+	case "reaction_add", "reaction_remove":
+		key := w.Type + ":" + w.MessageID + ":" + w.UserID
+		if w.Emoji != nil {
+			if w.Emoji.ID != "" {
+				key += ":" + w.Emoji.ID
+			} else {
+				key += ":" + w.Emoji.Name
+			}
+		}
+		return key
+	case "member_add", "member_remove":
+		if w.UserID == "" {
+			return w.Type + ":" + strconv.FormatInt(w.OccurredAt.UnixNano(), 10)
+		}
+		key := w.Type
+		if w.GuildID != "" {
+			key += ":" + w.GuildID
+		}
+		return key + ":" + w.UserID
+	}
+	switch {
+	case w.Message != nil:
+		return w.Type + ":" + w.Message.ID
+	case w.Interaction != nil:
+		return w.Type + ":" + w.Interaction.ID
+	case w.MessageID != "":
+		return w.Type + ":" + w.MessageID
+	case w.Emoji != nil:
+		return w.Type + ":" + w.Emoji.ID
+	default:
+		return w.Type + ":" + strconv.FormatInt(w.OccurredAt.UnixNano(), 10)
 	}
 }
 

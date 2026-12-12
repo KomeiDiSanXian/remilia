@@ -128,6 +128,53 @@ func TestSatoriEncodeContent(t *testing.T) {
 	}
 }
 
+// TestParseContentFormattingAndLinks 回归 #212：Satori 内容中的成对格式标签、
+// 结束标签和 <a> 内层文本都必须正确消费，不能把标记泄漏到正文。
+func TestParseContentFormattingAndLinks(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"bold", "hello <b>bold</b> world", "hello bold world"},
+		{"italic", "<i>italic</i>", "italic"},
+		{"code", "<code>x</code>", "x"},
+		{"link-inner-text", `<a href="https://e.com">link</a>`, "link"},
+		{"link-self-closing", `<a href="https://e.com"/>`, "https://e.com"},
+		{"link-nested-format", `<a href="u"><b>link</b></a>`, "link"},
+		{"mixed", `<b>bold</b> <i>it</i> <code>c</code> <a href="u">l</a>`, "bold it c l"},
+		{"paragraph-and-break", `<p>one</p><br/><p>two</p>`, "one\ntwo"},
+		{"command-in-markup", "<b>/ping</b>", "/ping"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			segments := parseContent(tc.in)
+			var text strings.Builder
+			for _, seg := range segments {
+				if seg.Type == event.SegmentText {
+					text.WriteString(seg.Text)
+				}
+			}
+			got := text.String()
+			if got != tc.want {
+				t.Fatalf("parseContent(%q) = %q, want %q (segments %+v)", tc.in, got, tc.want, segments)
+			}
+			if strings.ContainsAny(got, "<>") {
+				t.Fatalf("parseContent(%q) leaked markup: %q", tc.in, got)
+			}
+		})
+	}
+
+	// 格式化标签内部的 mention 仍需保留为独立段。
+	segments := parseContent(`<b>hi</b> <at id="10001"/>`)
+	if len(segments) != 3 ||
+		segments[0].Type != event.SegmentText || segments[0].Text != "hi" ||
+		segments[1].Type != event.SegmentText || segments[1].Text != " " ||
+		segments[2].Type != event.SegmentMention || segments[2].UserID != "10001" {
+		t.Fatalf("segments = %+v", segments)
+	}
+}
+
 func TestWebhookModeAuthAndDispatch(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"id":"m2"}`))

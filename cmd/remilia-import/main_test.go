@@ -93,6 +93,27 @@ func TestExpandV1Role(t *testing.T) {
 	}
 }
 
+// TestModeratorExpandsToChatAdmin 覆盖 #222：v1 moderator 必须获得
+// v2 的 chat-admin，才能继续使用 /mute、/kick、/warn，同时保留细粒度授权。
+func TestModeratorExpandsToChatAdmin(t *testing.T) {
+	got := expandV1Role("moderator")
+	set := make(map[string]bool, len(got))
+	for _, p := range got {
+		set[p] = true
+	}
+	if !set["chat-admin"] {
+		t.Fatalf("moderator should expand to chat-admin, got %v", got)
+	}
+	if set["admin"] || set["owner"] || set["*"] {
+		t.Fatalf("moderator must not become account-wide admin, got %v", got)
+	}
+	for _, want := range []string{"moderator", "message:delete", "message:pin", "user:mute", "user:kick", "command:use"} {
+		if !set[want] {
+			t.Fatalf("moderator lost granular grant %q: %v", want, got)
+		}
+	}
+}
+
 func TestLoadACLDisabledModeSkipsEntries(t *testing.T) {
 	db := testDB(t)
 	if _, err := db.Exec(`UPDATE acl_config_models SET mode = 0`); err != nil {

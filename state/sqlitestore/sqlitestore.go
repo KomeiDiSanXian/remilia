@@ -19,6 +19,11 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
+const (
+	// listSweepLimit 限制单次 List 顺带清理的过期行数，避免大 namespace 的写放大。
+	listSweepLimit = 128
+)
+
 // Config 是 SQLite 状态库配置。
 type Config struct {
 	// Path 是数据库文件路径；父目录会自动创建。
@@ -105,6 +110,10 @@ func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) 
 		_, _ = s.db.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key)
 		return nil, state.ErrNotFound
 	}
+	// value 列是 BLOB NOT NULL；空 blob 统一读成非 nil 空切片，Put(nil) 与 Put([]byte{}) 结果一致。
+	if value == nil {
+		value = []byte{}
+	}
 	return value, nil
 }
 
@@ -120,6 +129,11 @@ func (s *Store) Put(ctx context.Context, namespace, key string, value []byte, op
 	if ttl := state.TTL(opts...); ttl > 0 {
 		expiresAt = time.Now().Add(ttl).UnixNano()
 	}
+	// 修复 #197：value 列是 BLOB NOT NULL，nil 必须归一化为空 blob，
+	// 否则 SQLite 报 NOT NULL constraint failed，与 memory/file/redis 后端不一致。
+	if value == nil {
+		value = []byte{}
+	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO state(namespace, key, value, expires_at) VALUES(?, ?, ?, ?)
 ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
@@ -131,6 +145,10 @@ ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, expires_at = e
 func (s *Store) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	// 新值同样归一化为空 blob，保持与 Put 一致（修复 #197）。
+	if new == nil {
+		new = []byte{}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -191,11 +209,24 @@ func (s *Store) Delete(ctx context.Context, namespace, key string) error {
 }
 
 // List 实现 state.Store。
+//
+// 修复 #195：查询前顺带删除该 namespace 已过期的行（单次最多 listSweepLimit 行），
+// 避免只读路径导致 SQLite 文件和扫描范围无限增长。
+// 修复 #209：substr 的第三个参数按字符计数，必须用 length(prefix) 而不是 len(prefix)
+// 的字节长度，否则中文等非 ASCII 前缀会被截断而查不到任何行。
 func (s *Store) List(ctx context.Context, namespace, prefix string, limit int) ([]state.KV, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixNano()
+	if _, err := s.db.ExecContext(ctx, `
+DELETE FROM state WHERE rowid IN (
+	SELECT rowid FROM state
+	WHERE namespace = ? AND expires_at > 0 AND expires_at <= ?
+	LIMIT ?
+)`, namespace, now, listSweepLimit); err != nil {
+		return nil, err
+	}
 	limitSQL := int64(-1)
 	if limit > 0 {
 		limitSQL = int64(limit)
@@ -203,9 +234,9 @@ func (s *Store) List(ctx context.Context, namespace, prefix string, limit int) (
 	rows, err := s.db.QueryContext(ctx, `
 SELECT key, value FROM state
 WHERE namespace = ? AND (expires_at = 0 OR expires_at > ?)
-  AND substr(key, 1, ?) = ?
+  AND substr(key, 1, length(?)) = ?
 ORDER BY key LIMIT ?`,
-		namespace, now, len(prefix), prefix, limitSQL)
+		namespace, now, prefix, prefix, limitSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +249,9 @@ ORDER BY key LIMIT ?`,
 		)
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
+		}
+		if value == nil {
+			value = []byte{}
 		}
 		out = append(out, state.KV{Key: key, Value: value})
 	}

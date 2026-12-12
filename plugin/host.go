@@ -719,6 +719,13 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 }
 
 // ReloadPlugin 重新 Setup/Activate 一个已启动的同 scope 插件。
+//
+// #207：旧实现先 teardownOne 再 prepareOne，一旦新实例 Setup 失败，插件已被
+// 从 descs/instances 中移除却又没有标记停用，第二次 ReloadPlugin 只会得到
+// "plugin ... is not loaded"，只能重启进程恢复。现在的流程是：
+//  1. 拆除旧实例（teardown 出错也继续，因为实例表已经清空）；
+//  2. 准备新实例；失败时清理半成品 matcher/实例，并按注册表重新准备一次；
+//  3. 重建仍然失败才标记为停用，返回可读错误，管理员可用 EnablePlugin 重试。
 func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	h.mu.Lock()
 	if !h.prepared {
@@ -741,12 +748,55 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	h.mu.Unlock()
 
 	if err := h.teardownOne(ctx, name); err != nil {
-		return err
+		// teardownOne 无论如何都会把实例移出表；这里只记录错误，继续重建，
+		// 否则一次 teardown 失败又会退化成"已卸载且不可重载"（#207）。
+		h.cfg.Logger.Warn("plugin: reload teardown failed", "plugin", name, "error", err)
 	}
 	if h.cfg.Engine != nil {
 		h.cfg.Engine.RemoveGroup(name)
 	}
-	return h.prepareOne(ctx, name, activated)
+	if err := h.prepareOne(ctx, name, activated); err != nil {
+		return h.restoreAfterFailedReload(ctx, name, activated, err)
+	}
+	return nil
+}
+
+// restoreAfterFailedReload 在重载失败后恢复插件可用性（#207）。
+//
+// 失败的 Setup/Activate 可能已经注册了部分 matcher 或留下半初始化实例：
+// 先清理这些残留，再按注册表重新准备一次。重建成功则插件继续可用（返回 nil，
+// 只记录一条 warn）；若重建也失败，则把插件标记为停用并返回带上下文的错误，
+// 避免出现"未加载且无法重载"的幽灵状态。
+func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activate bool, cause error) error {
+	h.cleanupFailedPrepare(ctx, name)
+	if err := h.prepareOne(ctx, name, activate); err != nil {
+		// 两次都失败：显式标记停用，EnablePlugin 仍可继续重试（例如修好配置后）。
+		h.mu.Lock()
+		h.disabled[name] = true
+		h.mu.Unlock()
+		if h.cfg.Engine != nil {
+			h.cfg.Engine.RemoveGroup(name)
+		}
+		return fmt.Errorf("plugin: reload %q failed: %w; restore failed: %v; plugin marked disabled (use EnablePlugin to retry)", name, cause, err)
+	}
+	h.cfg.Logger.Warn("plugin: reload failed, restored plugin from registry", "plugin", name, "error", cause)
+	return nil
+}
+
+// cleanupFailedPrepare 清理一次失败 Setup/Activate 留下的实例与 matcher。
+func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
+	h.mu.Lock()
+	_, hasDesc := h.descs[name]
+	_, hasInstance := h.instances[name]
+	h.mu.Unlock()
+	if hasDesc || hasInstance {
+		if err := h.teardownOne(ctx, name); err != nil {
+			h.cfg.Logger.Warn("plugin: cleanup failed prepare", "plugin", name, "error", err)
+		}
+	}
+	if h.cfg.Engine != nil {
+		h.cfg.Engine.RemoveGroup(name)
+	}
 }
 
 // DisablePlugin 停用一个已启动插件并移除其 matcher；有插件依赖它时拒绝。
@@ -796,7 +846,16 @@ func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 	delete(h.disabled, name)
 	activated := h.activated
 	h.mu.Unlock()
-	return h.prepareOne(ctx, name, activated)
+	if err := h.prepareOne(ctx, name, activated); err != nil {
+		// #207：启用失败时清理半成品并恢复停用标记，
+		// 否则插件会停在"未加载且未停用"的中间态，ReloadPlugin 也无法再碰它。
+		h.cleanupFailedPrepare(ctx, name)
+		h.mu.Lock()
+		h.disabled[name] = true
+		h.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error {

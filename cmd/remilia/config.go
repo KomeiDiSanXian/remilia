@@ -113,7 +113,7 @@ type DiscordConfig struct {
 	PublicKey string `yaml:"public_key"`
 }
 
-// QQConfig 是 QQ 官方机器人（webhook）配置。
+// QQConfig 是 QQ 官方机器人（webhook/ws）配置。
 type QQConfig struct {
 	AppID     string `yaml:"app_id"`
 	AppSecret string `yaml:"app_secret"`
@@ -122,6 +122,9 @@ type QQConfig struct {
 	TokenURL  string `yaml:"token_url"`
 	Listen    string `yaml:"listen"`
 	Path      string `yaml:"path"`
+	// Intents 是 WebSocket gateway 的事件订阅掩码；0 表示使用适配器
+	// 安全默认值（不含需要平台特批的特权 intent）。
+	Intents int `yaml:"intents"`
 }
 
 // WeChatConfig 是企业微信智能机器人（webhook）配置。

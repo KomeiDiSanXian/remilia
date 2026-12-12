@@ -47,6 +47,8 @@ func TestLogsCommand(t *testing.T) {
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
 		State: state.NewMemory(), Logs: logs,
+		// #217：/logs 读取账号日志，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -56,7 +58,7 @@ func TestLogsCommand(t *testing.T) {
 	}
 	defer h.Stop(context.Background())
 	em := &emitter{}
-	if err := eng.Process(engine.WithEmitter(context.Background(), em), ev("/logs 1", event.GroupRoleAdmin)); err != nil {
+	if err := eng.Process(engine.WithEmitter(context.Background(), em), ev("/logs 1", event.GroupRoleMember)); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
 	if len(em.texts) != 1 || em.texts[0] != "line2" {

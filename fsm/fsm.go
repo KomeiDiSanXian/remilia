@@ -19,7 +19,17 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
-const namespace = "fsm"
+const (
+	namespace = "fsm"
+	// endNamespace 存放 End 墓碑，与 session namespace 分开，避免出现在 Sessions 列表里。
+	endNamespace = "fsm-end"
+	// defaultSessionTTL 与 Definition.TTL 的默认值保持一致。
+	defaultSessionTTL = 10 * time.Minute
+	// cacheRevalidate 是本地会话缓存的最长未校验时间。
+	// 修复 #203：缓存不再持有到 TTL 结束，而是定期回查 store，保证共享 store 的
+	// 多个 Manager 能在一个较小窗口内观察到其它 Manager 的 End。
+	cacheRevalidate = 5 * time.Second
+)
 
 // Scope 决定会话按用户还是按会话（群/频道）隔离。
 type Scope string
@@ -80,6 +90,14 @@ type cachedSession struct {
 }
 
 // Manager 管理账号内的会话机与会话。
+//
+// Manager 的本地缓存只为降低读放大，允许与其它 Manager 共享同一个 state.Store：
+//   - 缓存条目最长 cacheRevalidate 后会重新校验 store；
+//   - End 会删除 session 记录并写入墓碑，其它 Manager 在重新校验时丢弃旧缓存；
+//   - Save 不会重新创建已结束/已不存在于 store 的会话。
+//
+// 因此共享 store 时最多存在一个 cacheRevalidate 窗口的旧视图；跨进程读取仍应
+// 接受该有界一致性，而不是假设缓存与 store 强同步。
 type Manager struct {
 	store state.Store
 
@@ -89,9 +107,10 @@ type Manager struct {
 	now    func() time.Time
 	engine *engine.Engine
 
-	cacheMu   sync.Mutex
-	cache     map[string]cachedSession
-	nextSweep time.Time
+	cacheMu    sync.Mutex
+	cache      map[string]cachedSession
+	nextSweep  time.Time
+	revalidate time.Duration
 }
 
 // New 创建 Manager；store 为 nil 时退化为内存。
@@ -100,10 +119,11 @@ func New(store state.Store) *Manager {
 		store = state.NewMemory()
 	}
 	return &Manager{
-		store: store,
-		defs:  make(map[string]Definition),
-		now:   time.Now,
-		cache: make(map[string]cachedSession),
+		store:      store,
+		defs:       make(map[string]Definition),
+		now:        time.Now,
+		cache:      make(map[string]cachedSession),
+		revalidate: cacheRevalidate,
 	}
 }
 
@@ -182,7 +202,8 @@ func (m *Manager) route(c *engine.Context) error {
 		return err
 	}
 	session.UpdatedAt = m.now()
-	return m.save(c.Context(), session, def.TTL)
+	// 只更新 store 中仍然存在且未被其它 Manager End 的会话（修复 #203）。
+	return m.saveExisting(c.Context(), session, def.TTL)
 }
 
 func (m *Manager) active(c *engine.Context) (string, bool) {
@@ -249,6 +270,10 @@ func (m *Manager) Begin(ctx context.Context, c *engine.Context, machine string) 
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	// Begin 是合法的重新创建：先清除旧墓碑，避免新会话被其它 Manager 当成已结束。
+	if err := m.store.Delete(ctx, endNamespace, key(s)); err != nil {
+		return nil, err
+	}
 	if err := m.save(ctx, s, def.TTL); err != nil {
 		return nil, err
 	}
@@ -265,16 +290,26 @@ func (m *Manager) Get(ctx context.Context, c *engine.Context, machine string) (*
 }
 
 // End 结束会话。
+//
+// 修复 #203：删除 session 后写入 End 墓碑（TTL 覆盖 revalidate + session TTL），
+// 共享同一个 store 的其它 Manager 会在缓存重新校验时看到并丢弃旧会话。
 func (m *Manager) End(ctx context.Context, s *Session) error {
 	if s == nil {
 		return nil
 	}
 	s.ended = true
-	m.cacheDelete(key(s))
-	return m.store.Delete(ctx, namespace, key(s))
+	k := key(s)
+	m.cacheDelete(k)
+	if err := m.store.Delete(ctx, namespace, k); err != nil {
+		return err
+	}
+	return m.store.Put(ctx, endNamespace, k, []byte("1"), state.WithTTL(m.tombstoneTTL(s.Machine)))
 }
 
 // Save 持久化会话（End 后调用无效）。
+//
+// 修复 #203：Save 不会重新创建 store 中已不存在的会话，避免第二个 Manager
+// 用旧缓存把已 End 的会话写回。
 func (m *Manager) Save(ctx context.Context, s *Session) error {
 	if s == nil || s.ended {
 		return nil
@@ -282,6 +317,9 @@ func (m *Manager) Save(ctx context.Context, s *Session) error {
 	def, ok := m.definition(s.Machine)
 	if !ok {
 		return fmt.Errorf("fsm: unknown machine %q", s.Machine)
+	}
+	if err := m.ensureActive(ctx, s); err != nil {
+		return err
 	}
 	s.UpdatedAt = m.now()
 	return m.save(ctx, s, def.TTL)
@@ -323,6 +361,14 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if cached, ok := m.cacheGet(key); ok {
 		return cached, nil
 	}
+	// 缓存未命中或已到重新校验时间：先看 End 墓碑，再看 store（修复 #203）。
+	ended, err := m.ended(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if ended {
+		return nil, state.ErrNotFound
+	}
 	raw, err := m.store.Get(ctx, namespace, key)
 	if err != nil {
 		return nil, err
@@ -334,7 +380,15 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if s.Machine != def.Name {
 		return nil, errors.New("fsm: session machine mismatch")
 	}
-	m.cachePut(key, &s, def.TTL)
+	// 修复 #199：store 的 TTL 从最后一次 Save 的 UpdatedAt 起算，缓存只能用剩余 TTL，
+	// 否则重新加载会把会话寿命再延长一个完整 TTL，超过 store 的实际过期时间。
+	remaining := def.TTL
+	if !s.UpdatedAt.IsZero() {
+		remaining = s.UpdatedAt.Add(def.TTL).Sub(m.now())
+	}
+	if remaining > 0 {
+		m.cachePut(key, &s, remaining)
+	}
 	return cloneSession(&s), nil
 }
 
@@ -355,6 +409,63 @@ func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error
 	return nil
 }
 
+// saveExisting 只更新 store 中仍然存在的会话，避免旧缓存把已删除会话写回。
+func (m *Manager) saveExisting(ctx context.Context, s *Session, ttl time.Duration) error {
+	if s == nil || s.ended {
+		return nil
+	}
+	if err := m.ensureActive(ctx, s); err != nil {
+		return err
+	}
+	return m.save(ctx, s, ttl)
+}
+
+// ensureActive 校验会话未被 End 且仍存在于 store。
+func (m *Manager) ensureActive(ctx context.Context, s *Session) error {
+	k := key(s)
+	ended, err := m.ended(ctx, k)
+	if err != nil {
+		return err
+	}
+	if ended {
+		m.cacheDelete(k)
+		return fmt.Errorf("fsm: session %s already ended: %w", k, state.ErrNotFound)
+	}
+	if _, err := m.store.Get(ctx, namespace, k); err != nil {
+		m.cacheDelete(k)
+		if errors.Is(err, state.ErrNotFound) {
+			return fmt.Errorf("fsm: session %s no longer exists: %w", k, state.ErrNotFound)
+		}
+		return err
+	}
+	return nil
+}
+
+// ended 检查 End 墓碑是否存在。
+func (m *Manager) ended(ctx context.Context, k string) (bool, error) {
+	_, err := m.store.Get(ctx, endNamespace, k)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, state.ErrNotFound):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// tombstoneTTL 保证墓碑比任何缓存视图活得更久（revalidation + session TTL）。
+func (m *Manager) tombstoneTTL(machine string) time.Duration {
+	ttl := defaultSessionTTL
+	if def, ok := m.definition(machine); ok && def.TTL > 0 {
+		ttl = def.TTL
+	}
+	if m.revalidate > 0 {
+		ttl += m.revalidate
+	}
+	return ttl
+}
+
 func (m *Manager) cacheGet(key string) (*Session, bool) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
@@ -373,11 +484,17 @@ func (m *Manager) cachePut(key string, s *Session, ttl time.Duration) {
 	if s == nil {
 		return
 	}
-	expires := time.Time{}
-	if ttl > 0 {
-		expires = m.now().Add(ttl)
-	}
 	now := m.now()
+	// 修复 #203：缓存存活时间不超过 revalidation 间隔，保证共享 store 的
+	// 其它 Manager 能在一个小窗口内观察到 End；#199 的剩余 TTL 仍作为上限。
+	life := ttl
+	if life > 0 && m.revalidate > 0 && life > m.revalidate {
+		life = m.revalidate
+	}
+	expires := time.Time{}
+	if life > 0 {
+		expires = now.Add(life)
+	}
 	m.cacheMu.Lock()
 	if m.nextSweep.IsZero() || !now.Before(m.nextSweep) {
 		for k, entry := range m.cache {
@@ -395,20 +512,6 @@ func (m *Manager) cacheDelete(key string) {
 	m.cacheMu.Lock()
 	delete(m.cache, key)
 	m.cacheMu.Unlock()
-}
-
-func cloneSession(s *Session) *Session {
-	if s == nil {
-		return nil
-	}
-	out := *s
-	if s.Data != nil {
-		out.Data = make(map[string]any, len(s.Data))
-		for k, v := range s.Data {
-			out.Data[k] = v
-		}
-	}
-	return &out
 }
 
 func (m *Manager) endAll(c *engine.Context) error {

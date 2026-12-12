@@ -328,3 +328,92 @@ func TestEncodeEmbedsButtonsAndEphemeral(t *testing.T) {
 		t.Fatalf("second row = %+v", components[1])
 	}
 }
+
+func nextReceipt(t *testing.T, a *Adapter) string {
+	t.Helper()
+	select {
+	case d := <-a.events:
+		return string(d.Receipt)
+	case <-time.After(time.Second):
+		t.Fatal("no delivery emitted")
+		return ""
+	}
+}
+
+// TestMessageUpdateReceiptsIncludeEditedTimestamp 对应 #221：同一条消息的两次
+// 编辑必须产生不同 receipt，而同一编辑的重投必须保持 receipt 稳定。
+func TestMessageUpdateReceiptsIncludeEditedTimestamp(t *testing.T) {
+	a := newAdapter(t)
+	edit := func(ts time.Time) string {
+		a.onMessageUpdate(nil, &discordgo.MessageUpdate{Message: &discordgo.Message{
+			ID:              "m1",
+			ChannelID:       "c1",
+			GuildID:         "g1",
+			Content:         "edited",
+			EditedTimestamp: &ts,
+		}})
+		return nextReceipt(t, a)
+	}
+	ts1 := time.Unix(1700000001, 0)
+	ts2 := time.Unix(1700000002, 0)
+	r1 := edit(ts1)
+	r2 := edit(ts2)
+	if r1 == r2 {
+		t.Fatalf("two edits share receipt %q", r1)
+	}
+	if again := edit(ts2); again != r2 {
+		t.Fatalf("redelivered edit receipt = %q, want %q", again, r2)
+	}
+}
+
+// TestReactionReceiptsIncludeUserAndEmoji 对应 #221：同一消息上不同用户/表情的
+// 回应必须产生不同 receipt，同一回应的重投保持稳定。
+func TestReactionReceiptsIncludeUserAndEmoji(t *testing.T) {
+	a := newAdapter(t)
+	react := func(userID, emojiID, emojiName string) string {
+		a.onReactionAdd(nil, &discordgo.MessageReactionAdd{MessageReaction: &discordgo.MessageReaction{
+			UserID:    userID,
+			MessageID: "m1",
+			ChannelID: "c1",
+			GuildID:   "g1",
+			Emoji:     discordgo.Emoji{ID: emojiID, Name: emojiName},
+		}})
+		return nextReceipt(t, a)
+	}
+	r1 := react("u1", "", "👍")
+	r2 := react("u2", "", "👍")
+	r3 := react("u1", "", "🎉")
+	if r1 == r2 || r1 == r3 || r2 == r3 {
+		t.Fatalf("reaction receipts collide: %q %q %q", r1, r2, r3)
+	}
+	if again := react("u2", "", "👍"); again != r2 {
+		t.Fatalf("redelivered reaction receipt = %q, want %q", again, r2)
+	}
+}
+
+// TestMemberReceiptsUseStableUserID 对应 #221：成员事件不能用 time.Now 作为
+// 去重键，否则 gateway 重投会重复处理；add/remove 与不同用户必须可区分。
+func TestMemberReceiptsUseStableUserID(t *testing.T) {
+	a := newAdapter(t)
+	member := func(guildID, userID string) *discordgo.Member {
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}}
+	}
+	added := func(guildID, userID string) string {
+		a.onMemberAdd(nil, &discordgo.GuildMemberAdd{Member: member(guildID, userID)})
+		return nextReceipt(t, a)
+	}
+	removed := func(guildID, userID string) string {
+		a.onMemberRemove(nil, &discordgo.GuildMemberRemove{Member: member(guildID, userID)})
+		return nextReceipt(t, a)
+	}
+	add1 := added("g1", "u1")
+	if redelivered := added("g1", "u1"); redelivered != add1 {
+		t.Fatalf("redelivered member add receipt = %q, want %q", redelivered, add1)
+	}
+	if remove1 := removed("g1", "u1"); remove1 == add1 {
+		t.Fatalf("member add/remove share receipt %q", add1)
+	}
+	if add2 := added("g1", "u2"); add2 == add1 {
+		t.Fatalf("different members share receipt %q", add1)
+	}
+}

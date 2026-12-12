@@ -59,6 +59,10 @@ type Outbox interface {
 // SendFunc 执行一个效果；返回错误会按配置重试。
 type SendFunc func(ctx context.Context, e Effect) error
 
+// defaultDoneRetention 是 MemoryOutbox 去重标记的默认保留窗口，
+// 与 gateway 的 24h 发送去重窗口保持一致（#228）。
+const defaultDoneRetention = 24 * time.Hour
+
 // OutboxConfig 是 MemoryOutbox 的配置。
 type OutboxConfig struct {
 	Workers      int
@@ -69,12 +73,21 @@ type OutboxConfig struct {
 	Send         SendFunc
 	OnError      func(Effect, error)
 	OnDeadLetter func(Effect, error)
+	// DoneRetention 是已发送/永久失败效果的去重保留窗口（#228）。
+	// 超过窗口后同一 DedupKey 可以再次入队；<=0 时使用 24h。
+	DoneRetention time.Duration
 }
 
 type outItem struct {
 	effect   Effect
 	attempts int
 	fallback bool
+}
+
+// doneEntry 记录 done 标记的过期时间，供 FIFO 惰性淘汰使用（#228）。
+type doneEntry struct {
+	key     string
+	expires time.Time
 }
 
 type outQueue struct {
@@ -89,14 +102,15 @@ type MemoryOutbox struct {
 	cfg OutboxConfig
 	ctx context.Context
 
-	mu      sync.Mutex
-	cond    *sync.Cond
-	queues  map[string]*outQueue
-	ready   []*outQueue
-	pending map[string]bool
-	done    map[string]bool
-	closed  bool
-	wg      sync.WaitGroup
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queues    map[string]*outQueue
+	ready     []*outQueue
+	pending   map[string]bool
+	done      map[string]time.Time
+	doneOrder []doneEntry
+	closed    bool
+	wg        sync.WaitGroup
 
 	expired atomic.Uint64
 }
@@ -115,6 +129,9 @@ func NewMemoryOutbox(ctx context.Context, cfg OutboxConfig) (*MemoryOutbox, erro
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 3
 	}
+	if cfg.DoneRetention <= 0 {
+		cfg.DoneRetention = defaultDoneRetention
+	}
 	if cfg.ReplyPolicy == "" {
 		cfg.ReplyPolicy = ReplyPolicyFail
 	}
@@ -129,7 +146,7 @@ func NewMemoryOutbox(ctx context.Context, cfg OutboxConfig) (*MemoryOutbox, erro
 		ctx:     ctx,
 		queues:  make(map[string]*outQueue),
 		pending: make(map[string]bool),
-		done:    make(map[string]bool),
+		done:    make(map[string]time.Time),
 	}
 	o.cond = sync.NewCond(&o.mu)
 	for i := 0; i < cfg.Workers; i++ {
@@ -159,7 +176,15 @@ func (o *MemoryOutbox) Enqueue(ctx context.Context, e Effect) error {
 	if o.closed {
 		return ErrOutboxClosed
 	}
-	if o.done[key] || o.pending[key] {
+	if o.ctx.Err() != nil {
+		// outbox 生命周期 ctx 已取消：立即停止，避免接受不会再被调度的效果（#229）。
+		o.stopLocked(nil)
+		return ErrOutboxClosed
+	}
+	// 惰性淘汰过期的 done 标记，避免去重表随进程生命周期无限增长（#228）。
+	now := time.Now()
+	o.evictDoneLocked(now)
+	if o.doneValidLocked(key, now) || o.pending[key] {
 		return nil
 	}
 	q := o.queues[e.ShardKey]
@@ -203,6 +228,13 @@ func (o *MemoryOutbox) worker() {
 func (o *MemoryOutbox) drain(q *outQueue) {
 	for {
 		o.mu.Lock()
+		// ctx 已取消时不能留下 running=true 的队列：标记 outbox 已停止，
+		// 让后续 Enqueue 明确返回 ErrOutboxClosed，而不是静默吞掉效果（#229）。
+		if o.ctx.Err() != nil {
+			o.stopLocked(q)
+			o.mu.Unlock()
+			return
+		}
 		if len(q.items) == 0 {
 			q.running = false
 			if o.queues[q.shardKey] == q {
@@ -228,7 +260,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		if err == nil {
 			o.mu.Lock()
-			o.done[key] = true
+			o.markDoneLocked(key, time.Now())
 			delete(o.pending, key)
 			o.mu.Unlock()
 			continue
@@ -242,7 +274,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 				o.expired.Add(1)
 			}
 			o.mu.Lock()
-			o.done[key] = true
+			o.markDoneLocked(key, time.Now())
 			delete(o.pending, key)
 			o.mu.Unlock()
 			if o.cfg.OnDeadLetter != nil {
@@ -252,7 +284,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		o.mu.Lock()
 		if item.attempts >= o.cfg.MaxAttempts {
-			o.done[key] = true
+			o.markDoneLocked(key, time.Now())
 			delete(o.pending, key)
 			o.mu.Unlock()
 			if o.cfg.OnDeadLetter != nil {
@@ -272,10 +304,66 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		if delay > 0 {
 			select {
 			case <-o.ctx.Done():
+				o.mu.Lock()
+				// 退避期间 ctx 被取消：保留待发项但清除 running，并关闭 outbox，
+				// 使后续 Enqueue 返回错误而不是进入永远不会被调度的队列（#229）。
+				o.stopLocked(q)
+				o.mu.Unlock()
 				return
 			case <-time.After(delay):
 			}
 		}
+	}
+}
+
+// stopLocked 把 outbox 置为关闭状态并唤醒 worker；调用方必须持有 o.mu（#229）。
+func (o *MemoryOutbox) stopLocked(q *outQueue) {
+	if q != nil {
+		q.running = false
+		q.queued = false
+	}
+	if !o.closed {
+		o.closed = true
+		o.cond.Broadcast()
+	}
+}
+
+// doneValidLocked 报告 key 是否仍在去重窗口内，并顺手删除过期项（#228）。
+func (o *MemoryOutbox) doneValidLocked(key string, now time.Time) bool {
+	expires, ok := o.done[key]
+	if !ok {
+		return false
+	}
+	if now.Before(expires) {
+		return true
+	}
+	delete(o.done, key)
+	return false
+}
+
+// markDoneLocked 写入带过期时间的 done 标记（#228）。
+func (o *MemoryOutbox) markDoneLocked(key string, now time.Time) {
+	o.evictDoneLocked(now)
+	expires := now.Add(o.cfg.DoneRetention)
+	o.done[key] = expires
+	o.doneOrder = append(o.doneOrder, doneEntry{key: key, expires: expires})
+}
+
+// evictDoneLocked 按插入顺序淘汰过期标记；插入时间单调，因此只需从队首扫描（#228）。
+func (o *MemoryOutbox) evictDoneLocked(now time.Time) {
+	drop := 0
+	for drop < len(o.doneOrder) {
+		ent := o.doneOrder[drop]
+		if now.Before(ent.expires) {
+			break
+		}
+		if expires, ok := o.done[ent.key]; ok && expires.Equal(ent.expires) {
+			delete(o.done, ent.key)
+		}
+		drop++
+	}
+	if drop > 0 {
+		o.doneOrder = append(o.doneOrder[:0], o.doneOrder[drop:]...)
 	}
 }
 
