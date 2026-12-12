@@ -68,6 +68,25 @@ func versionInfo() string {
 		resolvedDistributionVersion(), frameworkVersion, commit, date)
 }
 
+// currentVersionInfo 是注入给插件的运行期版本信息。
+func currentVersionInfo() plugin.VersionInfo {
+	return plugin.VersionInfo{
+		Distribution: resolvedDistributionVersion(),
+		Framework:    frameworkVersion,
+		Commit:       commit,
+		Built:        date,
+	}
+}
+
+// runtimeServices 构造注入所有插件 Host 的进程级只读服务。
+func runtimeServices(cancel context.CancelFunc) map[string]any {
+	services := map[string]any{plugin.ServiceVersion: currentVersionInfo()}
+	if cancel != nil {
+		services[plugin.ServiceShutdown] = func() { cancel() }
+	}
+	return services
+}
+
 func run() error {
 	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
 	check := flag.Bool("check", false, "validate config and exit")
@@ -227,6 +246,7 @@ func run() error {
 		Registry: registry,
 		Resolver: clusterResolver,
 		Config:   cfg.Plugins,
+		Services: runtimeServices(cancel),
 		Disabled: cfg.DisabledPlugins(),
 		Logger:   logger,
 		I18n:     bundle,
@@ -258,6 +278,7 @@ func run() error {
 					Scope:    plugin.ScopeCluster,
 					Registry: registry,
 					Config:   cfg.Plugins,
+					Services: runtimeServices(cancel),
 					Disabled: cfg.DisabledPlugins(),
 					Logger:   logger,
 					I18n:     bundle,
@@ -291,7 +312,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, currentVersionInfo(), func() { cancel() })
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
@@ -476,8 +497,16 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer) (*runtime.Runtime, error) {
-	return app.BuildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs)
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, version plugin.VersionInfo, shutdown func()) (*runtime.Runtime, error) {
+	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
+		Registry: registry,
+		Resolver: resolver,
+		Logger:   logger,
+		I18n:     bundle,
+		Logs:     logs,
+		Version:  version,
+		Shutdown: shutdown,
+	}, app.RuntimeOptions{})
 }
 
 func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {

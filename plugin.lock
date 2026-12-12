@@ -140,6 +140,12 @@
       "manifest_sha256": "1eb0698a3ff32536277b98b27ce45cd38136f431920939bec2ef7d1d869f3a06"
     },
     {
+      "name": "updater",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "9f3e4461b095e8ca9eb41413c2eeebde742d3d2f9adf09c5487bfae4568ddc5a"
+    },
+    {
       "name": "verifycode",
       "version": "2.0.0",
       "source": "builtin",

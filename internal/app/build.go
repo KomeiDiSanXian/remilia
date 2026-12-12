@@ -54,6 +54,33 @@ type Deps struct {
 	Logger   *slog.Logger
 	I18n     *i18n.Bundle
 	Logs     *logbuf.Buffer
+	// Version 是注入给插件的运行期版本信息（plugin.ServiceVersion）。
+	Version plugin.VersionInfo
+	// Shutdown 请求进程优雅退出（plugin.ServiceShutdown）；nil 时插件回退到
+	// 平台默认实现。生产入口注入根 context 的 cancel。
+	Shutdown func()
+}
+
+func (d Deps) services() map[string]any {
+	services := map[string]any{plugin.ServiceVersion: d.Version}
+	if d.Shutdown != nil {
+		services[plugin.ServiceShutdown] = d.Shutdown
+	}
+	return services
+}
+
+// accountServices 是账号 Host 的共享服务：平台适配器 + 版本/退出服务。
+func accountServices(source any, deps Deps) map[string]any {
+	services := deps.services()
+	services["platform"] = source
+	return services
+}
+
+// offlineServices 标记离线回放，updater 会拒绝 apply/rollback。
+func offlineServices(deps Deps) map[string]any {
+	services := deps.services()
+	services[plugin.ServiceOffline] = true
+	return services
 }
 
 // newPluginHost 创建账号 Host，并注入专属的进程内事件总线（#180）。
@@ -154,7 +181,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		I18n:      deps.I18n,
 		Logs:      deps.Logs,
 		Config:    cfg.Plugins,
-		Services:  map[string]any{"platform": source},
+		Services:  accountServices(source, deps),
 		Disabled:  cfg.DisabledPlugins(),
 		Logger:    deps.Logger,
 	})
@@ -653,6 +680,7 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 		I18n:      deps.I18n,
 		Logs:      deps.Logs,
 		Config:    cfg.Plugins,
+		Services:  offlineServices(deps),
 		Disabled:  cfg.DisabledPlugins(),
 		Logger:    deps.Logger,
 	})
