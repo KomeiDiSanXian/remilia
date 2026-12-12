@@ -33,48 +33,13 @@ type Context struct {
 
 // NewContext 创建 handler 上下文。
 //
-// Engine.Process 使用内部池复用 Context；handler 只能在本次 Process 调用期间
-// 持有 *Context，异步使用必须复制所需数据（与 v1 的 Context 生命周期一致）。
+// 每个事件使用独立 Context；单次 Process 内多个 matcher 复用同一个 Context，
+// handler 可以安全保留它到事件处理结束之后（异步使用请自行复制可变数据）。
 func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return &Context{std: ctx, ev: ev, emitter: emitter}
-}
-
-var contextPool = sync.Pool{
-	New: func() any {
-		return &Context{}
-	},
-}
-
-func acquireContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	c := contextPool.Get().(*Context)
-	c.std = ctx
-	c.ev = ev
-	c.emitter = emitter
-	return c
-}
-
-func releaseContext(c *Context) {
-	if c == nil {
-		return
-	}
-	c.std = nil
-	c.ev = event.Event{}
-	c.emitter = nil
-	c.handlerID = ""
-	c.ordinal = 0
-	c.group = ""
-	c.inv = nil
-	c.def = nil
-	if c.ext != nil {
-		clear(c.ext)
-	}
-	contextPool.Put(c)
 }
 
 // Context 返回标准 context。
@@ -193,8 +158,8 @@ func (c *Context) EmitToTarget(chat event.Chat, target string, action effect.Act
 
 // prepare 重置当前 matcher 的执行视图。
 //
-// Process 在单次事件内复用同一个 Context（与 v1 语义一致）：handler 不得在
-// 返回后继续持有 *Context；需要异步使用时必须自行复制所需数据。
+// Process 在单次事件内复用同一个 Context（与 v1 语义一致）；事件结束后
+// Context 不再被引擎复用。
 func (c *Context) prepare(id, group string, inv *command.Invocation, def *command.Definition) {
 	c.handlerID = id
 	c.group = group

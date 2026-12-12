@@ -382,6 +382,12 @@ func (a *Adapter) classify(env envelope) (chatID, native, kind string, err error
 	return chatID, native, env.T, nil
 }
 
+type inboundAttachment struct {
+	ContentType string `json:"content_type"`
+	URL         string `json:"url"`
+	Filename    string `json:"filename"`
+}
+
 // Decode 实现 transport.Codec。
 func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	var env envelope
@@ -422,11 +428,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			MemberRole     string `json:"member_role"`
 			Bot            bool   `json:"bot"`
 		} `json:"author"`
-		Attachments []struct {
-			ContentType string `json:"content_type"`
-			URL         string `json:"url"`
-			Filename    string `json:"filename"`
-		} `json:"attachments"`
+		Attachments []inboundAttachment `json:"attachments"`
+		MsgElements []struct {
+			Content     string              `json:"content"`
+			Attachments []inboundAttachment `json:"attachments"`
+		} `json:"msg_elements"`
 	}
 	if err := jsonx.Unmarshal(dataRaw, &data); err != nil {
 		return event.Event{}, err
@@ -494,14 +500,27 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	default:
 		ev.Kind = event.KindNotice
 	}
-	for _, att := range data.Attachments {
+	attachments := data.Attachments
+	content := data.Content
+	for _, elem := range data.MsgElements {
+		attachments = append(attachments, elem.Attachments...)
+		if content == "" {
+			content = elem.Content
+		}
+	}
+	seenMedia := make(map[string]bool, len(attachments))
+	for _, att := range attachments {
+		if att.URL != "" && seenMedia[att.URL] {
+			continue
+		}
+		seenMedia[att.URL] = true
 		segType := event.SegmentFile
 		if strings.HasPrefix(att.ContentType, "image/") {
 			segType = event.SegmentImage
 		}
 		ev.Segments = append(ev.Segments, event.Segment{Type: segType, URL: att.URL, Name: att.Filename})
 	}
-	content := stripMentions(data.Content)
+	content = stripMentions(content)
 	if content != "" {
 		ev.Segments = append([]event.Segment{{Type: event.SegmentText, Text: content}}, ev.Segments...)
 	}
@@ -1161,7 +1180,7 @@ func textOf(segs []event.Segment) string {
 
 func stripMentions(s string) string {
 	for {
-		start := strings.Index(s, "<@!")
+		start := strings.Index(s, "<@")
 		if start < 0 {
 			break
 		}

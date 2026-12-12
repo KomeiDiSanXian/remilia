@@ -305,9 +305,8 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	if len(state.matchers) == 0 {
 		return nil
 	}
-	base := acquireContext(ctx, ev, emitterFromContext(ctx))
+	base := NewContext(ctx, ev, emitterFromContext(ctx))
 	cache := acquireMatchCache(ev)
-	defer releaseContext(base)
 	defer releaseMatchCache(cache)
 	candidates := state.candidateList(ev.Kind, cache.command)
 	var errs []error
