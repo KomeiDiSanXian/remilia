@@ -65,6 +65,7 @@
 - **更新器（#242）**：新增 `builtin/updater` 与 `/update check|status|apply|rollback`：按 stable/rc/beta 频道检查 GitHub Releases、semver/降级策略；`checksums.txt` sha256 强制校验，可选 `gh attestation verify`；`<exe>.new` + `pending.json` 分阶段替换、平台重启脚本、boot grace 失败自动回滚、`last_good`/历史状态；drain/offline 守卫与审计。
 - **QQ 富消息（#183）**：`effect.Message` 新增 `Markdown`/`ARK`/`ReactionRemove` 与统一文本降级；QQ 官方 Markdown/ARK 映射、超长/非法降级、频道表情回应、素材库上传/列表/删除；新增 `Markdown/ARK/Materials/ChannelReactions` 能力位。
 - **出站流式回复（#184）**：`effect.Message.Stream{ID,Seq,Final}` 与 `Context.Stream/StreamTo`，分片采用累计快照语义；企业微信长连接映射 `msgtype=stream`（`stream.id`/`finish`），乱序缓冲、重复忽略、失败可重试、Final 不被中间失败阻塞；无流能力的平台自动降级为“仅 Final 全文”，新增 `Capabilities.Stream`。
+- **适配器一致性套件（#240）**：新增 `transport/conformance` 离线套件（8 平台/12 模式），校验声明的动作与能力位是否有真实编码路径、管理接口与 typed `ErrNotSupported`、每模式解码 fixture 与被动回复往返；`cmd/transport-matrix` 生成 `docs/notes/44-capability-matrix.md`，CI 运行套件并在矩阵漂移时失败。
 
 ### 修复
 
