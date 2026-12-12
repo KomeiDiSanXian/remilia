@@ -52,6 +52,16 @@ type Capabilities struct {
 	QuoteEnrich bool
 	// GroupFiles 表示适配器实现 transport.GroupFileManager。
 	GroupFiles bool
+	// GroupFolders 表示适配器实现 transport.GroupFolderManager / GroupFileMover。
+	GroupFolders bool
+	// GuildRoles 表示适配器实现 transport.RoleManager。
+	GuildRoles bool
+	// ProxyFetch 表示适配器实现 transport.ProxyFetcher。
+	ProxyFetch bool
+	// MetaAPI 表示适配器实现 transport.MetaProvider。
+	MetaAPI bool
+	// InternalAPI 表示适配器实现 transport.InternalCaller。
+	InternalAPI bool
 	// OCR 表示适配器实现 transport.OCRService。
 	OCR         bool
 	Passive     PassiveLimits

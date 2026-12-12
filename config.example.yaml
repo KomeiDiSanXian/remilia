@@ -88,6 +88,8 @@ accounts:
   #     # mode: webhook
   #     # listen: "0.0.0.0:5141"
   #     # path: "/satori/webhook"
+  #     # platform: discord           # 可选：原生 internal 调用的 Satori-Platform
+  #     # user_id: "1234567890"       # 可选：原生 internal 调用的 Satori-User-ID
 
   # Discord gateway / interactions 示例：
   # - tenant: default

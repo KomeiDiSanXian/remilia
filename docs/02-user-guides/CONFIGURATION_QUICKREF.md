@@ -52,7 +52,7 @@ accounts:
 | `onebot` | `mode`、`listen`/`path`（reverse）、`ws_url`（forward）、`api_url`/`secret`（http_post）、`token`、`enrich_quote` |
 | `telegram` | `token`、`mode: polling|webhook`、`poll_timeout`、`listen`/`path`/`webhook_secret` |
 | `milky` | `base_url`、`access_token` |
-| `satori` | `server_url`、`token`、`version`、`mode: ws|webhook` |
+| `satori` | `server_url`、`token`、`version`、`mode: ws|webhook`、`platform`/`user_id`（原生 internal 调用） |
 | `discord` | `token`、`mode: gateway|interactions`、`public_key`（interactions） |
 | `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`listen`/`path`、`intents` |
 | `wechat` | `bot_id`、`mode: ws|webhook`、`secret`（ws）、`token`/`encoding_aes_key`（webhook） |

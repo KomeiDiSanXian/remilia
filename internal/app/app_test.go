@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -217,5 +219,74 @@ func TestBuildRuntimeOptionsDoNotTouchOutbox(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ac.SpoolDir, "history")); err != nil {
 		t.Fatalf("wal history dir should exist: %v", err)
+	}
+}
+
+// TestSatoriNativeHeadersWiredFromConfig 回归 #185 item 4：配置里的
+// satori.platform / satori.user_id 必须经 BuildTransport 传到 satori.Config，
+// 并被原生 internal 调用用作 Satori-Platform / Satori-User-ID 头。
+func TestSatoriNativeHeadersWiredFromConfig(t *testing.T) {
+	headers := make(chan http.Header, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Clone()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	cfg, err := ParseConfig([]byte(`
+accounts:
+  - tenant: default
+    platform: satori
+    account: "10001"
+    satori:
+      server_url: "` + srv.URL + `"
+      token: tok
+      platform: discord
+      user_id: "u-1"
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	ac := cfg.Accounts[0]
+	if ac.Satori.Platform != "discord" || ac.Satori.UserID != "u-1" {
+		t.Fatalf("satori config = %+v", ac.Satori)
+	}
+
+	call := func(ac AccountConfig) http.Header {
+		t.Helper()
+		src, _, _, err := BuildTransport(ac)
+		if err != nil {
+			t.Fatalf("BuildTransport: %v", err)
+		}
+		caller, ok := transport.As[transport.InternalCaller](src)
+		if !ok {
+			t.Fatalf("adapter %T does not implement InternalCaller", src)
+		}
+		if _, err := caller.InternalCall(context.Background(), "channels/1", nil); err != nil {
+			t.Fatalf("InternalCall: %v", err)
+		}
+		select {
+		case got := <-headers:
+			return got
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not receive internal call")
+			return nil
+		}
+	}
+
+	got := call(ac)
+	if got.Get("Satori-Platform") != "discord" || got.Get("Satori-User-ID") != "u-1" {
+		t.Fatalf("native headers = %+v", got)
+	}
+	if got.Get("Authorization") != "Bearer tok" {
+		t.Fatalf("authorization = %q", got.Get("Authorization"))
+	}
+
+	// 未配置时不得凭空发送该头：Satori SDK 会按 header 选择登录。
+	ac.Satori.Platform = ""
+	ac.Satori.UserID = ""
+	got = call(ac)
+	if got.Get("Satori-Platform") != "" || got.Get("Satori-User-ID") != "" {
+		t.Fatalf("unset config sent native headers: %+v", got)
 	}
 }

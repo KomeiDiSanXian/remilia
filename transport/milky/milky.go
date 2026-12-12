@@ -1,4 +1,8 @@
 // Package milky 是 v2 的 Milky（QQ）适配器：WS 事件 + HTTP API。
+//
+// 可选能力：群/成员/用户管理、历史消息、群文件目录（含文件夹与文件移动/
+// 重命名）、合并转发发送与展开（get_forwarded_messages）；服务端没有对应
+// action 时返回 transport.ErrNotSupported，见 files.go 与 forward.go。
 package milky
 
 import (
@@ -508,7 +512,17 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		files := fileSegments(e.Message.Segments)
-		msg := encodeSegments(withEmbeds(e.Message))
+		var msg []map[string]any
+		if len(e.Message.Forward) > 0 {
+			// 合并转发优先：Milky 用 forward 消息段承载，不再发普通文本。
+			forward, err := encodeForwardSegment(e.Message.Forward)
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
+			msg = []map[string]any{forward}
+		} else {
+			msg = encodeSegments(withEmbeds(e.Message))
+		}
 		if len(msg) == 0 && len(files) == 0 {
 			return transport.RawCommand{}, errors.New("milky: empty message")
 		}
@@ -769,11 +783,22 @@ func (a *Adapter) call(ctx context.Context, endpoint string, input, output any) 
 		Message string           `json:"message"`
 		Data    jsonx.RawMessage `json:"data"`
 	}
+	if resp.StatusCode >= 300 {
+		// 服务端不认识该 action 时常以 404/501 返回非 JSON 正文；保留状态码
+		// 让 apiError 判定为 ErrNotSupported。
+		_ = jsonx.Unmarshal(raw, &apiResp)
+		return &apiError{
+			endpoint: endpoint,
+			status:   resp.StatusCode,
+			retcode:  apiResp.Retcode,
+			message:  firstNonEmpty(apiResp.Message, shortBody(raw)),
+		}
+	}
 	if err := jsonx.Unmarshal(raw, &apiResp); err != nil {
 		return fmt.Errorf("milky: decode response: %w", err)
 	}
 	if apiResp.Status != "ok" || apiResp.Retcode != 0 {
-		return fmt.Errorf("milky: %s: %d %s", endpoint, apiResp.Retcode, apiResp.Message)
+		return &apiError{endpoint: endpoint, retcode: apiResp.Retcode, message: apiResp.Message}
 	}
 	if output != nil && len(apiResp.Data) > 0 {
 		if err := jsonx.Unmarshal(apiResp.Data, output); err != nil {
@@ -781,6 +806,70 @@ func (a *Adapter) call(ctx context.Context, endpoint string, input, output any) 
 		}
 	}
 	return nil
+}
+
+// apiError 是 Milky HTTP API 的失败响应。
+//
+// 当错误表示“服务端不认识这个 action”（HTTP 404/501，或 retcode/文案明确说
+// 不支持）时，Unwrap 返回 transport.ErrNotSupported，调用方用 errors.Is 做
+// 能力降级；这与 OneBot 适配器的错误语义一致。
+type apiError struct {
+	endpoint string
+	status   int
+	retcode  int
+	message  string
+}
+
+func (e *apiError) Error() string {
+	switch {
+	case e.status != 0 && e.message != "":
+		return fmt.Sprintf("milky: %s: http %d: %s", e.endpoint, e.status, e.message)
+	case e.status != 0:
+		return fmt.Sprintf("milky: %s: http %d", e.endpoint, e.status)
+	case e.message != "":
+		return fmt.Sprintf("milky: %s: %d %s", e.endpoint, e.retcode, e.message)
+	default:
+		return fmt.Sprintf("milky: %s: %d", e.endpoint, e.retcode)
+	}
+}
+
+// Unwrap 对“不支持该 action”的错误返回 transport.ErrNotSupported。
+func (e *apiError) Unwrap() error {
+	if e.status == http.StatusNotFound || e.status == http.StatusNotImplemented {
+		return transport.ErrNotSupported
+	}
+	if isUnsupportedAPI(e.retcode, e.message) {
+		return transport.ErrNotSupported
+	}
+	return nil
+}
+
+// isUnsupportedAPI 判断 retcode/文案是否表示服务端没有实现该 API。
+func isUnsupportedAPI(retcode int, message string) bool {
+	if retcode == 1404 || retcode == 404 {
+		return true
+	}
+	lower := strings.ToLower(message)
+	for _, needle := range []string{"unsupported", "not implemented", "no such action", "unknown action"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	for _, needle := range []string{"不支持", "未实现", "未知动作"} {
+		if strings.Contains(message, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// shortBody 把非 JSON 错误正文截断到可读长度。
+func shortBody(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 200 {
+		return s[:200] + "…"
+	}
+	return s
 }
 
 func firstNonEmpty(values ...string) string {
@@ -823,5 +912,10 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4500,
 		MaxMediaBytes: 100 << 20,
 		MediaUpload:   true,
+		// Milky 用 forward 消息段发送合并转发，没有独立 action。
+		Forward: true,
+		// 群文件/文件夹/移动重命名见 files.go。
+		GroupFiles:   true,
+		GroupFolders: true,
 	}
 }

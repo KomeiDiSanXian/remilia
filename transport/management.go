@@ -1,6 +1,7 @@
 package transport
 
-// 平台可选管理接口：适配器按能力实现，调用方用类型断言或 As 获取。
+// 平台可选接口：群/用户管理、群文件、角色、资源代理、元信息与原生透传。
+// 适配器按能力实现，调用方用类型断言或 As 获取。
 //
 // 这些接口不参与 Source/Codec/Sink 主链路；不支持的操作返回 ErrNotSupported。
 
@@ -115,18 +116,138 @@ type GroupFileUpload struct {
 	Name string
 	Data []byte
 	URL  string
+	// FolderID 是目标文件夹 ID；空表示根目录。不支持文件夹的适配器忽略它。
+	FolderID string
+}
+
+// GroupFolder 是群文件目录中的文件夹条目。
+//
+// 文件夹不是 GroupFile；只有实现 GroupFolderManager 的适配器才返回它。
+type GroupFolder struct {
+	ID        string
+	Name      string
+	ParentID  string
+	FileCount int
+	// Creator 优先是创建者 ID；平台只返回昵称时退化为昵称。
+	Creator   string
+	CreatedAt time.Time
 }
 
 // GroupFileManager 是群文件管理能力。
 type GroupFileManager interface {
 	// ListGroupFiles 列出群文件；folderID 为空时列出根目录。
 	ListGroupFiles(ctx context.Context, groupID, folderID string) ([]GroupFile, error)
-	// UploadGroupFile 上传文件到群文件根目录。
+	// UploadGroupFile 上传文件到群文件；GroupFileUpload.FolderID 为空时是根目录。
 	UploadGroupFile(ctx context.Context, groupID string, file GroupFileUpload) error
 	// GetGroupFileURL 返回群文件下载 URL（通常有时效）。
 	GetGroupFileURL(ctx context.Context, groupID, fileID string) (string, error)
 	// DeleteGroupFile 删除群文件。
 	DeleteGroupFile(ctx context.Context, groupID, fileID string) error
+}
+
+// GroupFolderManager 是群文件夹管理能力，是 GroupFileManager 的可选增量。
+//
+// 实现方不支持文件夹时不要实现该接口（而不是返回空列表），调用方据此降级。
+type GroupFolderManager interface {
+	// ListGroupFolders 列出 folderID 下的文件夹；folderID 为空时列出根目录。
+	ListGroupFolders(ctx context.Context, groupID, folderID string) ([]GroupFolder, error)
+	// CreateGroupFolder 在群文件根目录下创建文件夹，返回新文件夹 ID。
+	CreateGroupFolder(ctx context.Context, groupID, name string) (string, error)
+	// RenameGroupFolder 重命名文件夹。
+	RenameGroupFolder(ctx context.Context, groupID, folderID, name string) error
+	// DeleteGroupFolder 删除文件夹。
+	DeleteGroupFolder(ctx context.Context, groupID, folderID string) error
+}
+
+// GroupFileMover 是群文件移动/重命名能力，是 GroupFileManager 的可选增量。
+type GroupFileMover interface {
+	// MoveGroupFile 把文件从 parentFolderID 移到 targetFolderID；空 ID 表示根目录。
+	MoveGroupFile(ctx context.Context, groupID, fileID, parentFolderID, targetFolderID string) error
+	// RenameGroupFile 重命名文件；parentFolderID 为空表示根目录。
+	RenameGroupFile(ctx context.Context, groupID, fileID, parentFolderID, name string) error
+}
+
+// GuildRole 是服务器/频道中的成员角色。
+//
+// 字段是各平台能力的并集：Satori 只表达 ID/Name，Discord 才区分颜色、位置
+// 与权限位。实现方对无法表达的字段按自身文档忽略或返回 ErrNotSupported。
+type GuildRole struct {
+	ID       string
+	Name     string
+	Color    int
+	Position int
+	// Permissions 是平台权限名列表（如 "manage_messages"），不是位图。
+	Permissions []string
+	Hoist       bool
+	Mentionable bool
+}
+
+// RolePatch 是角色更新字段；nil 表示不修改该字段。
+type RolePatch struct {
+	Name        *string
+	Color       *int
+	Position    *int
+	Permissions []string
+	Hoist       *bool
+	Mentionable *bool
+}
+
+// RoleManager 是服务器/频道角色管理能力。
+//
+// guildID 对 Satori 是 guild ID；对只有群角色的平台（如 OneBot）不适用，
+// 适配器不实现该接口。
+type RoleManager interface {
+	// ListGuildRoles 返回服务器角色；平台分页时实现方返回单页。
+	ListGuildRoles(ctx context.Context, guildID string) ([]GuildRole, error)
+	// CreateGuildRole 创建角色；返回平台补全后的角色（至少包含 ID）。
+	CreateGuildRole(ctx context.Context, guildID string, role GuildRole) (GuildRole, error)
+	// UpdateGuildRole 按 patch 更新角色；patch 为空返回 ErrNotSupported。
+	UpdateGuildRole(ctx context.Context, guildID, roleID string, patch RolePatch) error
+	// DeleteGuildRole 删除角色。
+	DeleteGuildRole(ctx context.Context, guildID, roleID string) error
+	// SetMemberRole 给成员赋予角色。
+	SetMemberRole(ctx context.Context, guildID, userID, roleID string) error
+	// UnsetMemberRole 移除成员的角色。
+	UnsetMemberRole(ctx context.Context, guildID, userID, roleID string) error
+}
+
+// ProxyResponse 是代理下载的结果。
+type ProxyResponse struct {
+	StatusCode int
+	// ContentType 是响应 Content-Type 的快捷方式，等价于 Headers["Content-Type"]。
+	ContentType string
+	// Headers 是响应头；同名多值按 ", " 合并，避免把 net/http 类型暴露给
+	// 平台无关的调用方。
+	Headers map[string]string
+	Body    []byte
+}
+
+// ProxyFetcher 是通过平台代理路由下载资源的能力。
+//
+// 平台常要求带鉴权/防盗链/内部链接（Satori 的 proxy 路由）才能取到媒体；
+// headers 是调用方附加的请求头（可为 nil）。平台没有该路由时返回 ErrNotSupported。
+type ProxyFetcher interface {
+	ProxyFetch(ctx context.Context, url string, headers map[string]string) (ProxyResponse, error)
+}
+
+// MetaProvider 是 SDK/平台元信息查询能力。
+//
+// 返回值保持平台原始 JSON 结构（如 Satori 的 logins/proxy_urls），因此用
+// map[string]any 而不是固定结构体；调用方自行按平台取值。
+type MetaProvider interface {
+	Meta(ctx context.Context) (map[string]any, error)
+}
+
+// InternalCaller 是平台原生 API 透传能力（逃生通道）。
+//
+// method 是平台原生接口路径（Satori 为 /{version}/internal/ 之后的路径，
+// 如 "channels/111222333"），params 是原生 JSON 请求体。实现方按平台约定
+// 选择 HTTP 方法与鉴权头；返回值是解码后的 JSON，非 JSON 响应退化为 string。
+//
+// 该接口刻意不进入 effect 模型：它返回平台相关数据，只有明确知道目标平台
+// 的调用方才会使用。
+type InternalCaller interface {
+	InternalCall(ctx context.Context, method string, params map[string]any) (any, error)
 }
 
 // OCRService 是图片文字识别能力。
