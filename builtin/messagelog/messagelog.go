@@ -1,9 +1,35 @@
-// Package messagelog 将消息按日写入 JSONL 归档，并提供 /msglog tail。
+// Package messagelog 归档入站消息，并提供 /msglog tail、query、stats 查询。
+//
+// 存储后端由 plugins.messagelog.backend 选择：
+//   - jsonl（默认）：按 UTC 日期写入 <dir>/YYYY-MM-DD.jsonl，查询只扫描相关日文件；
+//   - sqlite：写入 <dir>/messages.db，messages 与 attachments 两表，
+//     带 (chat_id,ts)、(user_id,ts)、event_id 索引。
+//
+// 记录字段见 [record]；附件只保存元数据（type/url/mime/name/size/media_id），
+// 不下载二进制。保留策略 retention_days 同时删除旧日文件/SQLite 行与附件元数据，
+// retention_interval 控制后台清理周期（默认 1h）。
+//
+// 命令（admin 权限）：
+//   - /msglog tail [n]      今日最新 n 条（默认 20，最多 100）；
+//   - /msglog query [...]   按 chat/user/event/kw/since/until/limit 过滤；
+//   - /msglog stats [...]   按会话/用户统计 since 之后的记录数。
+//
+// 出站记录在本 issue（#167）中明确不在范围内：v2 目前没有插件级出站钩子，
+// 本插件看不到其他插件发送的消息，因此 direction 固定为 "in"。等框架提供
+// 出站观察者后再补 outbound 写入与查询。
+//
+// v1 messagelog 数据导入暂缓：#167 的验收不要求导入器。v1 使用 GORM 的
+// message_records / message_mentions / attachment_records 多表结构，并保存
+// request/reply 链、撤回墓碑等 v2 记录模型没有的字段，无法一一映射；同时
+// cmd/remilia-import 由其他工作流维护。需要迁移时可按 [record] 的 JSONL
+// 字段从 v1 导出，再直接写入 JSONL 后端的日文件。
 package messagelog
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"os"
+	"log/slog"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,27 +39,41 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
-// Plugin 写消息归档。
+const (
+	backendJSONL  = "jsonl"
+	backendSQLite = "sqlite"
+	// defaultRetentionInterval 是后台保留清理的默认周期。
+	defaultRetentionInterval = time.Hour
+)
+
+// Plugin 归档消息并响应 /msglog 查询。
 type Plugin struct {
-	mu        sync.Mutex
-	dir       string
-	retention int
-	day       string
-	file      *os.File
-	engine    *engine.Engine
+	backend           string
+	retention         int
+	retentionInterval time.Duration
+	now               func() time.Time
+	logger            *slog.Logger
+	store             historyStore
+	engine            *engine.Engine
+
+	// onRetention 是测试钩子：每轮后台清理后调用。
+	onRetention func()
+
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
-type record struct {
-	Time    time.Time `json:"time"`
-	EventID string    `json:"event_id"`
-	ChatID  string    `json:"chat_id"`
-	UserID  string    `json:"user_id"`
-	Kind    string    `json:"kind"`
-	Text    string    `json:"text"`
+type config struct {
+	dir               string
+	backend           string
+	dbPath            string
+	retentionDays     int
+	retentionInterval time.Duration
 }
 
 // New 返回插件工厂描述符。
@@ -42,8 +82,8 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "messagelog",
-			Version:     "2.0.0",
-			Description: "按日消息归档（JSONL + /msglog tail）",
+			Version:     "2.1.0",
+			Description: "消息历史归档与查询（JSONL/SQLite + /msglog tail/query/stats）",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
@@ -54,31 +94,32 @@ func New() *plugin.Descriptor {
 
 func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
-		return nil, fmt.Errorf("messagelog: engine is required")
+		return nil, errors.New("messagelog: engine is required")
 	}
-	dir := ""
-	if raw, ok := pctx.Config["dir"].(string); ok {
-		dir = raw
-	}
-	if dir == "" {
-		base := filepath.Join("data")
-		if pctx.Account != nil {
-			base = filepath.Join("data", pctx.Account.Tenant, pctx.Account.Platform, pctx.Account.Account)
-		}
-		dir = filepath.Join(base, "messages")
-	}
-	retention := 7
-	if raw, ok := pctx.Config["retention_days"].(int); ok && raw > 0 {
-		retention = raw
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("messagelog: mkdir: %w", err)
-	}
-	p := &Plugin{dir: dir, retention: retention, engine: pctx.Engine}
-	p.cleanup()
-	if err := p.rotateLocked(time.Now()); err != nil {
+	cfg, err := loadConfig(pctx)
+	if err != nil {
 		return nil, err
 	}
+	store, err := openStore(cfg, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	logger := pctx.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	p := &Plugin{
+		backend:           cfg.backend,
+		retention:         cfg.retentionDays,
+		retentionInterval: cfg.retentionInterval,
+		now:               time.Now,
+		logger:            logger,
+		store:             store,
+		engine:            pctx.Engine,
+	}
+	// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
+	p.runRetention(pctx.Ctx)
+	p.startRetention(pctx.Ctx)
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindGuildMessage, event.KindMessageUpdate} {
 		pctx.Engine.On(kind).
 			ID("messagelog/" + string(kind)).
@@ -89,64 +130,95 @@ func setup(pctx *plugin.Context) (any, error) {
 	return p, nil
 }
 
+func loadConfig(pctx *plugin.Context) (config, error) {
+	cfg := config{
+		backend:           backendJSONL,
+		retentionDays:     defaultRetentionDays,
+		retentionInterval: defaultRetentionInterval,
+	}
+	if raw, ok := pctx.Config["dir"].(string); ok {
+		cfg.dir = strings.TrimSpace(raw)
+	}
+	if cfg.dir == "" {
+		base := filepath.Join("data")
+		if pctx.Account != nil {
+			base = filepath.Join("data", pctx.Account.Tenant, pctx.Account.Platform, pctx.Account.Account)
+		}
+		cfg.dir = filepath.Join(base, "messages")
+	}
+	if raw, ok := pctx.Config["backend"].(string); ok {
+		cfg.backend = strings.ToLower(strings.TrimSpace(raw))
+	}
+	switch cfg.backend {
+	case backendJSONL, backendSQLite:
+	default:
+		return cfg, fmt.Errorf("messagelog: 未知 backend %q（可选 jsonl|sqlite）", cfg.backend)
+	}
+	if raw, ok := pctx.Config["retention_days"].(int); ok && raw > 0 {
+		cfg.retentionDays = raw
+	}
+	if raw, ok := pctx.Config["retention_interval"].(string); ok && strings.TrimSpace(raw) != "" {
+		interval, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err != nil || interval <= 0 {
+			return cfg, fmt.Errorf("messagelog: retention_interval 无效：%q", raw)
+		}
+		cfg.retentionInterval = interval
+	}
+	cfg.dbPath = filepath.Join(cfg.dir, "messages.db")
+	return cfg, nil
+}
+
+func openStore(cfg config, now func() time.Time) (historyStore, error) {
+	switch cfg.backend {
+	case backendSQLite:
+		return newSQLiteStore(cfg.dbPath, cfg.retentionDays, now)
+	default:
+		return newJSONLStore(cfg.dir, cfg.retentionDays, now)
+	}
+}
+
 func (p *Plugin) append(c *engine.Context) error {
-	rec := record{
-		Time:    time.Now().UTC(),
-		EventID: c.Event().ID,
-		ChatID:  c.Event().Chat.ID,
-		UserID:  c.Event().Sender.ID,
-		Kind:    string(c.Event().Kind),
-		Text:    event.Content(c.Event()),
-	}
-	raw, err := jsonx.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.rotateLocked(rec.Time); err != nil {
-		return err
-	}
-	if p.file == nil {
-		return nil
-	}
-	_, err = p.file.Write(raw)
-	return err
+	return p.store.Append(c.Context(), recordFromEvent(c.Event(), p.now()))
 }
 
-func (p *Plugin) rotateLocked(now time.Time) error {
-	day := now.Format("2006-01-02")
-	if p.file != nil && day == p.day {
-		return nil
+// runRetention 执行一轮保留清理。
+func (p *Plugin) runRetention(ctx context.Context) {
+	cutoff := retentionCutoff(p.now(), p.retention)
+	if _, err := p.store.Cleanup(ctx, cutoff); err != nil && p.logger != nil {
+		p.logger.Warn("messagelog: retention cleanup failed", "backend", p.backend, "error", err)
 	}
-	if p.file != nil {
-		_ = p.file.Close()
-		p.file = nil
+	if p.onRetention != nil {
+		p.onRetention()
 	}
-	path := filepath.Join(p.dir, day+".jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("messagelog: open: %w", err)
-	}
-	p.file = f
-	p.day = day
-	return nil
 }
 
-func (p *Plugin) cleanup() {
-	entries, err := os.ReadDir(p.dir)
-	if err != nil {
+// startRetention 启动周期清理；ctx 只用于继承日志等值，生命周期由 Close 控制。
+//
+// Host 会用带超时的 context 包裹 Setup/Activate，并在返回后立即 cancel；
+// 因此后台 goroutine 不能直接使用 pctx.Ctx，否则会在 Setup 结束时被取消。
+func (p *Plugin) startRetention(parent context.Context) {
+	if p.retentionInterval <= 0 {
 		return
 	}
-	cutoff := time.Now().AddDate(0, 0, -p.retention)
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-			continue
-		}
-		day := strings.TrimSuffix(entry.Name(), ".jsonl")
-		if t, err := time.Parse("2006-01-02", day); err == nil && t.Before(cutoff) {
-			_ = os.Remove(filepath.Join(p.dir, entry.Name()))
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	p.cancel = cancel
+	p.wg.Add(1)
+	go p.retentionLoop(ctx)
+}
+
+func (p *Plugin) retentionLoop(ctx context.Context) {
+	defer p.wg.Done()
+	ticker := time.NewTicker(p.retentionInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.runRetention(ctx)
 		}
 	}
 }
@@ -154,8 +226,8 @@ func (p *Plugin) cleanup() {
 func (p *Plugin) registerCommand() {
 	def := command.Definition{
 		Name:        "msglog",
-		Usage:       "/msglog tail [n]",
-		Summary:     "查看今日消息归档",
+		Usage:       "/msglog tail [n] | /msglog query [chat=<id>] [user=<id>] [event=<id>] [kw=<text>] [since=<...>] [until=<...>] [limit=<n>] | /msglog stats [since=<...>]",
+		Summary:     "查询消息归档（tail/query/stats）",
 		Category:    "管理",
 		Permissions: []string{"admin"},
 	}
@@ -165,48 +237,112 @@ func (p *Plugin) registerCommand() {
 			OnDenied(func(c *engine.Context) error {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
-			Handle(func(c *engine.Context) error {
-				n := 20
-				if args := c.Args(); len(args) > 0 {
-					if parsed, err := strconv.Atoi(args[0]); err == nil && parsed > 0 {
-						n = parsed
-					}
-				}
-				lines := p.tail(n)
-				if len(lines) == 0 {
-					return c.Reply(event.Segment{Type: event.SegmentText, Text: "今日暂无消息归档。"})
-				}
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: strings.Join(lines, "\n")})
-			})
+			Handle(p.handleCommand)
 	}
 }
 
-func (p *Plugin) tail(n int) []string {
-	p.mu.Lock()
-	if p.file != nil {
-		_ = p.file.Sync()
+func (p *Plugin) handleCommand(c *engine.Context) error {
+	args := c.Args()
+	if len(args) == 0 {
+		return p.tailCommand(c, defaultQueryLimit)
 	}
-	path := filepath.Join(p.dir, p.day+".jsonl")
-	p.mu.Unlock()
-	raw, err := os.ReadFile(path)
+	switch strings.ToLower(args[0]) {
+	case "tail":
+		n, err := parseTailArgs(args[1:])
+		if err != nil {
+			return p.usageReply(c, err)
+		}
+		return p.tailCommand(c, n)
+	case "query":
+		f, err := parseQueryArgs(args[1:])
+		if err != nil {
+			return p.usageReply(c, err)
+		}
+		return p.queryCommand(c, f)
+	case "stats":
+		since, err := parseStatsArgs(args[1:])
+		if err != nil {
+			return p.usageReply(c, err)
+		}
+		return p.statsCommand(c, since)
+	case "help":
+		return replyChunks(c, msglogUsage)
+	default:
+		// 兼容旧用法 /msglog 5（等价于 /msglog tail 5）。
+		if n, err := strconv.Atoi(args[0]); err == nil && n > 0 {
+			if n > maxQueryLimit {
+				n = maxQueryLimit
+			}
+			return p.tailCommand(c, n)
+		}
+		return p.usageReply(c, fmt.Errorf("未知子命令 %q", args[0]))
+	}
+}
+
+func (p *Plugin) usageReply(c *engine.Context, cause error) error {
+	return replyChunks(c, "参数错误："+cause.Error()+"\n"+msglogUsage)
+}
+
+func (p *Plugin) tailCommand(c *engine.Context, n int) error {
+	recs, err := p.store.Tail(c.Context(), n)
 	if err != nil {
-		return nil
+		return p.readError(c, err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if n > 0 && len(lines) > n {
-		lines = lines[len(lines)-n:]
+	if len(recs) == 0 {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "今日暂无消息归档。"})
 	}
-	return lines
+	return p.replyRecords(c, recs)
+}
+
+func (p *Plugin) queryCommand(c *engine.Context, f queryFilter) error {
+	recs, err := p.store.Query(c.Context(), f)
+	if err != nil {
+		return p.readError(c, err)
+	}
+	if len(recs) == 0 {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "没有匹配的消息归档。"})
+	}
+	return p.replyRecords(c, recs)
+}
+
+func (p *Plugin) statsCommand(c *engine.Context, since time.Time) error {
+	if since.IsZero() {
+		since = retentionCutoff(p.now(), p.retention)
+	}
+	st, err := p.store.Stats(c.Context(), since)
+	if err != nil {
+		return p.readError(c, err)
+	}
+	return replyChunks(c, formatStats(st, since))
+}
+
+func (p *Plugin) replyRecords(c *engine.Context, recs []record) error {
+	lines := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		lines = append(lines, formatRecord(rec))
+	}
+	return replyChunks(c, strings.Join(lines, "\n"))
+}
+
+// readError 记录读取失败并返回可读提示，避免把存储错误直接抛给用户。
+func (p *Plugin) readError(c *engine.Context, err error) error {
+	if p.logger != nil {
+		p.logger.Warn("messagelog: query failed", "backend", p.backend, "error", err)
+	}
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: "读取消息归档失败：" + err.Error()})
 }
 
 // Close 实现 io.Closer；Host 在 Teardown 时自动调用。
 func (p *Plugin) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.file == nil {
-		return nil
-	}
-	err := p.file.Close()
-	p.file = nil
-	return err
+	p.closeOnce.Do(func() {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		// 等待后台清理循环退出，避免 Close 返回后仍访问已关闭的存储。
+		p.wg.Wait()
+		if p.store != nil {
+			p.closeErr = p.store.Close()
+		}
+	})
+	return p.closeErr
 }
