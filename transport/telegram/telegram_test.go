@@ -58,6 +58,8 @@ func (f *fakeAPI) handler(w http.ResponseWriter, r *http.Request) {
 		f.method = "deleteMessage"
 		f.params = body
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	case strings.HasSuffix(r.URL.Path, "/getFile"):
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"file_path":"photos/a.jpg"}}`))
 	default:
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	}
@@ -404,5 +406,18 @@ func TestEncodeButtonsEmbedsAndCallback(t *testing.T) {
 	secondRow := rows[1].([]any)
 	if first["callback_data"] != "b1" || secondRow[1].(map[string]any)["url"] != "https://example.com" {
 		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+func TestResolveMedia(t *testing.T) {
+	api := &fakeAPI{}
+	a, srv := newAdapter(t, api)
+	url, err := a.ResolveMedia(context.Background(), "f1")
+	if err != nil {
+		t.Fatalf("ResolveMedia: %v", err)
+	}
+	want := srv.URL + "/file/botTOKEN/photos/a.jpg"
+	if url != want {
+		t.Fatalf("url = %q want %q", url, want)
 	}
 }

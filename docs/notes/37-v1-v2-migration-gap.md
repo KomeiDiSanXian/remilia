@@ -303,5 +303,5 @@
 - MIG-10 真实平台账号切换/回滚：需要操作人持有测试账号并按清单记录证据。
 - MIG-7 剩余运维/应用插件：`cooldown` 独立插件、`scheduler` 插件、`ratelimitui`，以及 weather/websearch/anime/pic/sauce/bilibili/games 等。
 - MIG-11/MIG-12：Dashboard/Desktop/Android、AI/MCP/KB，按决策后置。
-- 企业微信流式回复、入站媒体解密便捷接口；QQ Markdown/ARK/素材库；Discord Modal/语音/Threads；OneBot 合并转发/引用附件/扩展 API；Telegram 投票/文件换链；各平台管理 API（群文件、OCR、历史消息等）仍未实现。
+- 企业微信流式回复；QQ Markdown/ARK/素材库；Discord Modal/语音/Threads；OneBot 合并转发发送/展开、引用附件、扩展 API；Telegram 投票/Ephemeral；各平台管理 API（群文件、OCR、历史消息等）仍未实现。
 

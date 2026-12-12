@@ -1036,6 +1036,23 @@ func (a *Adapter) APIURL(method string) string {
 	return a.cfg.BaseURL + "/bot<token>/" + url.PathEscape(method)
 }
 
+// ResolveMedia 通过 getFile 把 Telegram file_id 换成可下载 URL。
+func (a *Adapter) ResolveMedia(ctx context.Context, fileID string) (string, error) {
+	if fileID == "" {
+		return "", errors.New("telegram: file id is required")
+	}
+	var out struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := a.call(ctx, "getFile", map[string]any{"file_id": fileID}, &out); err != nil {
+		return "", err
+	}
+	if out.FilePath == "" {
+		return "", errors.New("telegram: getFile returned no file_path")
+	}
+	return a.cfg.BaseURL + "/file/bot" + a.cfg.Token + "/" + out.FilePath, nil
+}
+
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{

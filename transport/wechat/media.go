@@ -9,6 +9,8 @@ package wechat
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
@@ -206,4 +208,61 @@ func mediaKindFromMIME(mime, name string) string {
 func md5Hex(data []byte) string {
 	sum := md5.Sum(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// DownloadMedia 下载入站媒体并按消息自带的 aeskey 解密。
+// aesKey 为空时原样返回（部分老回调未加密）。
+func (a *Adapter) DownloadMedia(ctx context.Context, url, aesKey string) ([]byte, error) {
+	if url == "" {
+		return nil, errors.New("wechat: media url is required")
+	}
+	raw, err := a.fetchMedia(ctx, url, mediaDownloadLimit)
+	if err != nil {
+		return nil, err
+	}
+	return DecryptMedia(raw, aesKey)
+}
+
+// DecryptMedia 用单条消息自带的 aeskey 解密媒体。
+func DecryptMedia(data []byte, aesKey string) ([]byte, error) {
+	if aesKey == "" {
+		return data, nil
+	}
+	key, err := decodeMediaKey(aesKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if rem := len(data) % aes.BlockSize; rem != 0 {
+		padded := make([]byte, len(data)+aes.BlockSize-rem)
+		copy(padded, data)
+		data = padded
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(data))
+	cipher.NewCBCDecrypter(block, key[:aes.BlockSize]).CryptBlocks(out, data)
+	if unpadded, err := unpad(out, wecomPadBlockSize); err == nil {
+		return unpadded, nil
+	}
+	return out, nil
+}
+
+func decodeMediaKey(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if pad := len(s) % 4; pad != 0 {
+		s += strings.Repeat("=", 4-pad)
+	}
+	key, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("wechat: invalid media aeskey: %w", err)
+	}
+	if len(key) != 32 {
+		return nil, fmt.Errorf("wechat: media aeskey must decode to 32 bytes, got %d", len(key))
+	}
+	return key, nil
 }
