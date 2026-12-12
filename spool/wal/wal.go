@@ -6,6 +6,11 @@
 //
 // payload 是 transport.Delivery 的 JSON。Append 在返回前完成 fsync；
 // Commit 通过一个小型 commit.json + rename 持久化已处理水位。
+//
+// #213：已提交记录（Seq 不大于 commit.json 水位）不再永久保留。达到回收阈值后，
+// 未提交记录会被重写到 wal.log.tmp，再通过 wal.log → wal.log.bak 与
+// wal.log.tmp → wal.log 的两次 rename 原子换入；commit.json 同时记录 next 序号，
+// 保证日志被清空后 Seq 仍单调递增。Open 会清理/恢复中断压缩留下的临时文件。
 package wal
 
 import (
@@ -35,6 +40,16 @@ const (
 	// 组提交：一批最多 1MiB，写完后一次 fsync。
 	batchBytes     = 1 << 20
 	appendQueueCap = 4096
+
+	// compactMinBytes 是触发回收的最小可回收字节数（#213）。
+	// 只有“已提交字节数 >= 该阈值且已提交字节数 >= 存活字节数”才重写日志，
+	// 这样回收成本摊还，避免每次提交都重写整个文件。
+	compactMinBytes int64 = 1 << 20
+	// maxLogBytes 是单账号 WAL 的默认磁盘配额（#213），对应
+	// docs/notes/35-v2-interface-decisions.md 的“每账号默认 1GiB”。
+	// 超配额时先回收已提交记录；仍超出则 Append 返回 ErrQuotaExceeded，
+	// 由上游以 503 形成背压，禁止静默丢弃未提交记录。
+	maxLogBytes int64 = 1 << 30
 )
 
 var (
@@ -48,6 +63,8 @@ var (
 	ErrRecordTooLarge = errors.New("wal: record too large")
 	// ErrNotFound 表示 receipt 不存在。
 	ErrNotFound = errors.New("wal: receipt not found")
+	// ErrQuotaExceeded 表示未提交记录已占满配额，无法继续追加（#213）。
+	ErrQuotaExceeded = errors.New("wal: quota exceeded")
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -55,6 +72,9 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 type entry struct {
 	delivery  transport.Delivery
 	committed bool
+	// size 是该记录在 wal.log 中的帧字节数（headerSize + payload），
+	// 用于估算可回收空间（#213）。
+	size int64
 }
 
 type appendResult struct {
@@ -74,7 +94,13 @@ type WAL struct {
 
 	dir        string
 	file       *os.File
+	logPath    string
 	commitPath string
+	// logBytes 是 wal.log 当前字节数；maxBytes/compactBytes 是配额与回收阈值，
+	// 默认取 maxLogBytes/compactMinBytes，测试可覆盖（#213）。
+	logBytes     int64
+	maxBytes     int64
+	compactBytes int64
 
 	entries      []*entry
 	byReceipt    map[transport.Receipt]*entry
@@ -93,8 +119,54 @@ type WAL struct {
 	flusherDone chan struct{}
 }
 
+// commitState 是 commit.json 的内容。
+//
+// Seq 是连续提交水位（不大于该值的记录都已处理）；Next 是最后一次写入水位时的
+// nextSeq。压缩会删除水位以内的记录，因此空日志重开后必须靠 Next 恢复序号，
+// 否则新记录会复用已被提交的 Seq（#213）。
 type commitState struct {
-	Seq uint64 `json:"seq"`
+	Seq  uint64 `json:"seq"`
+	Next uint64 `json:"next,omitempty"`
+}
+
+// recoverFiles 处理压缩中断留下的 wal.log.bak / wal.log.tmp（#213）。
+//
+// 压缩顺序保证 wal.log 或 wal.log.bak 至少有一个是完整日志：
+//   - wal.log 存在：它是权威文件，tmp/bak 都是残留，直接清理；
+//   - wal.log 缺失且 bak 存在：崩溃发生在两次 rename 之间，恢复 bak；
+//   - 只剩 tmp：采用 tmp（仅未提交尾部），避免丢失未提交记录。
+func recoverFiles(dir string) error {
+	logPath := filepath.Join(dir, "wal.log")
+	tmpPath := logPath + ".tmp"
+	bakPath := logPath + ".bak"
+	_, err := os.Stat(logPath)
+	switch {
+	case err == nil:
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(bakPath)
+		return nil
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("wal: stat log: %w", err)
+	}
+	if _, err := os.Stat(bakPath); err == nil {
+		if err := os.Rename(bakPath, logPath); err != nil {
+			return fmt.Errorf("wal: recover backup: %w", err)
+		}
+		_ = os.Remove(tmpPath)
+		syncDir(dir)
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("wal: stat backup: %w", err)
+	}
+	if _, err := os.Stat(tmpPath); err == nil {
+		if err := os.Rename(tmpPath, logPath); err != nil {
+			return fmt.Errorf("wal: recover temp: %w", err)
+		}
+		syncDir(dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("wal: stat temp: %w", err)
+	}
+	return nil
 }
 
 // Open 打开或创建目录下的 spool。
@@ -105,29 +177,55 @@ func Open(dir string) (*WAL, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("wal: mkdir: %w", err)
 	}
+	// #213：先恢复/清理上次压缩中断留下的 wal.log.bak / wal.log.tmp。
+	if err := recoverFiles(dir); err != nil {
+		return nil, err
+	}
 	path := filepath.Join(dir, "wal.log")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open: %w", err)
 	}
 	w := &WAL{
-		dir:         dir,
-		file:        f,
-		commitPath:  filepath.Join(dir, "commit.json"),
-		byReceipt:   make(map[transport.Receipt]*entry),
-		done:        make(map[uint64]bool),
-		stats:       spool.Stats{},
-		appendCh:    make(chan *appendRequest, appendQueueCap),
-		stopCh:      make(chan struct{}),
-		flusherDone: make(chan struct{}),
+		dir:          dir,
+		file:         f,
+		logPath:      path,
+		commitPath:   filepath.Join(dir, "commit.json"),
+		maxBytes:     maxLogBytes,
+		compactBytes: compactMinBytes,
+		byReceipt:    make(map[transport.Receipt]*entry),
+		done:         make(map[uint64]bool),
+		stats:        spool.Stats{},
+		appendCh:     make(chan *appendRequest, appendQueueCap),
+		stopCh:       make(chan struct{}),
+		flusherDone:  make(chan struct{}),
 	}
 	if err := w.load(); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("wal: stat: %w", err)
+	}
+	w.logBytes = info.Size()
 	if err := w.loadCommit(); err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+	// #213：启动时也回收一次，避免旧版本遗留的大日志在内存中长期驻留。
+	// 压缩是尽力而为：失败时保留原日志，后续 Commit 会重试。
+	w.mu.Lock()
+	_ = w.compactIfNeededLocked()
+	fatal := w.failed
+	current := w.file
+	w.mu.Unlock()
+	if fatal != nil {
+		if current != nil {
+			_ = current.Close()
+		}
+		return nil, fatal
 	}
 	go w.flushLoop()
 	return w, nil
@@ -193,7 +291,7 @@ func (w *WAL) load() error {
 			// 崩溃重试可能留下重复记录；按 receipt 取第一条。
 			continue
 		}
-		e := &entry{delivery: cloneDelivery(d)}
+		e := &entry{delivery: cloneDelivery(d), size: int64(headerSize) + int64(length)}
 		w.entries = append(w.entries, e)
 		w.byReceipt[d.Receipt] = e
 	}
@@ -215,8 +313,22 @@ func (w *WAL) loadCommit() error {
 	if err := jsonx.Unmarshal(data, &st); err != nil {
 		return fmt.Errorf("wal: decode commit: %w", err)
 	}
-	if st.Seq > w.nextSeq {
+	if st.Next != 0 && st.Next < st.Seq {
+		return fmt.Errorf("%w: commit next %d < seq %d", ErrCorrupt, st.Next, st.Seq)
+	}
+	// 旧格式（无 Next）从未压缩过日志，commit 水位不可能超过日志最大 Seq；
+	// 新格式可能已回收水位以内的记录，因此只对旧格式保留这项校验。
+	if st.Next == 0 && st.Seq > w.nextSeq {
 		return fmt.Errorf("%w: commit seq %d > next seq %d", ErrCorrupt, st.Seq, w.nextSeq)
+	}
+	// #213：压缩后 wal.log 可能已不包含水位以内的记录（甚至为空），
+	// 此时最大记录 Seq 会小于 commit.json 的 Seq/Next。以已 fsync 的
+	// commit.json 为权威恢复序号，保证新记录不复用旧 Seq。
+	if st.Seq > w.nextSeq {
+		w.nextSeq = st.Seq
+	}
+	if st.Next > w.nextSeq {
+		w.nextSeq = st.Next
 	}
 	w.committedSeq = st.Seq
 	for _, e := range w.entries {
@@ -230,6 +342,10 @@ func (w *WAL) loadCommit() error {
 }
 
 // Append 把 delivery 加入组提交；返回前该记录已 fsync。按 receipt 去重。
+//
+// #213：去重索引只保留未提交记录和尚未回收的已提交记录；更早的 receipt
+// 在压缩后不再命中入口去重，跨 epoch 的重复投递由 DedupStore 负责
+// （见 docs/notes/35-v2-interface-decisions.md 的两层去重设计）。
 func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
 	if err := ctx.Err(); err != nil {
 		return spool.Stored{}, err
@@ -260,6 +376,9 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, e
 	req := &appendRequest{delivery: cloneDelivery(d), result: make(chan appendResult, 1)}
 	select {
 	case w.appendCh <- req:
+	case <-ctx.Done():
+		// #200：队列满时也必须响应取消，否则调用方的超时会卡在 fsync 后面。
+		return spool.Stored{}, ctx.Err()
 	case <-w.stopCh:
 		return spool.Stored{}, ErrClosed
 	}
@@ -319,6 +438,17 @@ func frameSize(req *appendRequest) int {
 	return len(req.delivery.Raw.Payload) + 64
 }
 
+// appendFrame 按记录格式追加一帧：magic(4) version(2) flags(2) length(4) crc32c(4) payload。
+func appendFrame(buf *bytes.Buffer, payload []byte) {
+	var header [headerSize]byte
+	binary.BigEndian.PutUint32(header[0:4], magic)
+	binary.BigEndian.PutUint16(header[4:6], version)
+	binary.BigEndian.PutUint32(header[8:12], uint32(len(payload)))
+	binary.BigEndian.PutUint32(header[12:16], crc32.Checksum(payload, castagnoli))
+	buf.Write(header[:])
+	buf.Write(payload)
+}
+
 func (w *WAL) flush(batch []*appendRequest) {
 	var chunk []*appendRequest
 	for _, req := range batch {
@@ -357,9 +487,13 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 	type pending struct {
 		req    *appendRequest
 		stored spool.Stored
+		size   int64
 	}
 	var buf bytes.Buffer
 	out := make([]pending, 0, len(reqs))
+	// #213：先在局部变量上分配 Seq，只有落盘成功后才提交 nextSeq；
+	// 配额拒绝等可恢复错误不能留下 Seq 空洞，否则连续 commit 水位会永远卡住。
+	next := w.nextSeq
 	for _, req := range reqs {
 		d := req.delivery
 		if e, ok := w.byReceipt[d.Receipt]; ok {
@@ -371,7 +505,8 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 			}}
 			continue
 		}
-		d.Seq = w.nextSeq + 1
+		seq := next + 1
+		d.Seq = seq
 		d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
 		payload, err := jsonx.Marshal(d)
 		if err != nil {
@@ -382,14 +517,8 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 			req.result <- appendResult{err: ErrRecordTooLarge}
 			continue
 		}
-		var header [headerSize]byte
-		binary.BigEndian.PutUint32(header[0:4], magic)
-		binary.BigEndian.PutUint16(header[4:6], version)
-		binary.BigEndian.PutUint32(header[8:12], uint32(len(payload)))
-		binary.BigEndian.PutUint32(header[12:16], crc32.Checksum(payload, castagnoli))
-		buf.Write(header[:])
-		buf.Write(payload)
-		w.nextSeq = d.Seq
+		appendFrame(&buf, payload)
+		next = seq
 		out = append(out, pending{
 			req: req,
 			stored: spool.Stored{
@@ -397,11 +526,35 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 				Seq:     d.Seq,
 				Pos:     d.Pos,
 			},
+			size: int64(headerSize) + int64(len(payload)),
 		})
 	}
 	if buf.Len() == 0 {
 		w.mu.Unlock()
 		return
+	}
+	// #213：超过配额时先尝试回收已提交记录；未提交记录绝不丢弃。
+	// 只有回收后确实能放行这一批时才重写，避免未提交积压很大时反复全量重写。
+	// 若回收后仍放不下（消费端长期不 commit），返回错误形成背压。
+	if w.maxBytes > 0 && w.logBytes+int64(buf.Len()) > w.maxBytes {
+		if reclaimable, _ := w.reclaimableLocked(); reclaimable > 0 && w.logBytes-reclaimable+int64(buf.Len()) <= w.maxBytes {
+			_ = w.compactLocked()
+		}
+		if w.failed != nil {
+			err := w.failed
+			w.mu.Unlock()
+			for _, p := range out {
+				p.req.result <- appendResult{err: err}
+			}
+			return
+		}
+		if w.logBytes+int64(buf.Len()) > w.maxBytes {
+			w.mu.Unlock()
+			for _, p := range out {
+				p.req.result <- appendResult{err: ErrQuotaExceeded}
+			}
+			return
+		}
 	}
 	if err := writeAll(w.file, buf.Bytes()); err != nil {
 		w.failed = fmt.Errorf("wal: write: %w", err)
@@ -420,7 +573,7 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		return
 	}
 	for _, p := range out {
-		e := &entry{delivery: cloneDelivery(p.req.delivery)}
+		e := &entry{delivery: cloneDelivery(p.req.delivery), size: p.size}
 		e.delivery.Seq = p.stored.Seq
 		e.delivery.Pos = p.stored.Pos
 		w.entries = append(w.entries, e)
@@ -428,10 +581,156 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		w.stats.Appended++
 		p.req.result <- appendResult{stored: p.stored}
 	}
+	w.nextSeq = next
+	w.logBytes += int64(buf.Len())
 	w.mu.Unlock()
 }
 
+// compactIfNeededLocked 在达到回收阈值时压缩日志。调用者必须持有 w.mu。
+//
+// 回收条件（#213）：
+//   - 可回收字节数（水位以内的已提交记录）达到 compactBytes；
+//   - 且可回收字节数不少于存活字节数，保证重写成本摊还 O(1)。
+//
+// 配额不足由 flushChunk 在追加时按需回收，避免在未提交积压很大时
+// 每次提交都全量重写。
+func (w *WAL) compactIfNeededLocked() error {
+	reclaimable, _ := w.reclaimableLocked()
+	if reclaimable == 0 || reclaimable < w.compactBytes {
+		return nil
+	}
+	live := w.logBytes - reclaimable
+	if live < 0 {
+		live = 0
+	}
+	if reclaimable < live {
+		return nil
+	}
+	return w.compactLocked()
+}
+
+// reclaimableLocked 返回水位以内已提交记录的字节数与条数。
+// entries 按 Seq 递增存放，因此已提交记录是前缀，可直接提前结束。
+func (w *WAL) reclaimableLocked() (bytes int64, count int) {
+	for _, e := range w.entries {
+		if e.delivery.Seq > w.committedSeq {
+			break
+		}
+		bytes += e.size
+		count++
+	}
+	return bytes, count
+}
+
+// compactLocked 把未提交记录重写到 wal.log.tmp 后原子换入，回收水位以内的记录。
+//
+// 崩溃安全（#213）：
+//  1. 先完整写 tmp 并 fsync；
+//  2. 关闭旧句柄，wal.log → wal.log.bak；
+//  3. wal.log.tmp → wal.log，再 syncDir；
+//  4. 重新打开 wal.log 并清理 bak。
+//
+// 任一步崩溃，Open 都能从 wal.log 或 bak 恢复，未提交记录不会丢失；
+// commit.json 的 Seq/Next 已在水位推进时先行持久化。
+func (w *WAL) compactLocked() error {
+	if w.file == nil {
+		if w.failed != nil {
+			return w.failed
+		}
+		return ErrClosed
+	}
+	// 1. 只序列化水位以上的记录，Seq/Pos 保持不变。
+	var buf bytes.Buffer
+	tail := make([]*entry, 0, len(w.entries))
+	for _, e := range w.entries {
+		if e.delivery.Seq <= w.committedSeq {
+			continue
+		}
+		payload, err := jsonx.Marshal(e.delivery)
+		if err != nil {
+			return fmt.Errorf("wal: compact encode: %w", err)
+		}
+		if len(payload) > maxRecord {
+			return fmt.Errorf("%w: compact record %d", ErrRecordTooLarge, e.delivery.Seq)
+		}
+		appendFrame(&buf, payload)
+		tail = append(tail, &entry{
+			delivery: e.delivery,
+			size:     int64(headerSize) + int64(len(payload)),
+		})
+	}
+	tmpPath := w.logPath + ".tmp"
+	bakPath := w.logPath + ".bak"
+	if err := writeFileSync(tmpPath, buf.Bytes()); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	// 2. Windows 不允许 rename 仍打开的日志文件，先关闭旧句柄。
+	if err := w.file.Close(); err != nil {
+		w.file = nil
+		w.failed = fmt.Errorf("wal: compact close: %w", err)
+		return w.failed
+	}
+	w.file = nil
+	_ = os.Remove(bakPath)
+	if err := os.Rename(w.logPath, bakPath); err != nil {
+		return w.recoverAfterCompact(fmt.Errorf("wal: compact rename old: %w", err))
+	}
+	if err := os.Rename(tmpPath, w.logPath); err != nil {
+		// 回滚到旧日志；tmp 只是未提交记录的副本，可安全丢弃。
+		_ = os.Rename(bakPath, w.logPath)
+		return w.recoverAfterCompact(fmt.Errorf("wal: compact swap: %w", err))
+	}
+	syncDir(w.dir)
+	f, err := os.OpenFile(w.logPath, os.O_RDWR, 0o600)
+	if err != nil {
+		// 新日志打不开时回滚到 bak，保证未提交记录仍可加载。
+		_ = os.Rename(bakPath, w.logPath)
+		return w.recoverAfterCompact(fmt.Errorf("wal: compact reopen: %w", err))
+	}
+	// 3. 新文件就是完整尾部，从末尾继续追加。
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
+		_ = os.Rename(bakPath, w.logPath)
+		return w.recoverAfterCompact(fmt.Errorf("wal: compact seek: %w", err))
+	}
+	w.file = f
+	w.logBytes = int64(buf.Len())
+	w.entries = tail
+	w.byReceipt = make(map[transport.Receipt]*entry, len(tail))
+	for _, e := range tail {
+		w.byReceipt[e.delivery.Receipt] = e
+	}
+	// 水位以内的记录已移出内存，保留的 committed 计数归零。
+	w.committed = 0
+	w.stats.Committed = 0
+	_ = os.Remove(bakPath)
+	return nil
+}
+
+// recoverAfterCompact 在压缩换入失败后重新打开仍然存在的 wal.log，
+// 使 WAL 继续可用；只有连旧日志都打不开时才标记为不可用。
+func (w *WAL) recoverAfterCompact(cause error) error {
+	f, err := os.OpenFile(w.logPath, os.O_RDWR, 0o600)
+	if err != nil {
+		w.failed = fmt.Errorf("wal: reopen after compact: %w (cause: %v)", err, cause)
+		return w.failed
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
+		w.failed = fmt.Errorf("wal: seek after compact: %w (cause: %v)", err, cause)
+		return w.failed
+	}
+	w.file = f
+	if info, statErr := f.Stat(); statErr == nil {
+		w.logBytes = info.Size()
+	}
+	return cause
+}
+
 // Read 返回 Pos 大于 from 的记录。
+//
+// #213：已提交且被压缩回收的记录不再返回；未提交记录及其顺序保持不变。
 func (w *WAL) Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -486,17 +785,23 @@ func (w *WAL) Commit(ctx context.Context, receipt transport.Receipt) error {
 			}
 		}
 		for _, entry := range w.entries {
-			if entry.delivery.Seq <= w.committedSeq {
+			if entry.delivery.Seq <= w.committedSeq && !entry.committed {
 				entry.committed = true
+				w.committed++
 			}
 		}
 	}
-	w.committed = uint64(countCommitted(w.entries))
 	w.stats.Committed = w.committed
+	// #213：水位推进后按阈值回收已提交记录，防止 entries/byReceipt/wal.log 无界增长。
+	// 压缩失败不影响已持久化的水位，下次提交会重试。
+	_ = w.compactIfNeededLocked()
 	return nil
 }
 
 // Replay 返回未 commit 的记录。
+//
+// #213：已提交记录可能已被压缩回收，因此内存中保留的只有未提交记录和
+// 乱序提交但尚未越过连续水位的记录；返回值与回收前一致。
 func (w *WAL) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -528,7 +833,14 @@ func (w *WAL) Stats() spool.Stats {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	s := w.stats
-	s.Pending = uint64(len(w.entries)) - w.committed - uint64(len(w.done))
+	// 逐条统计，避免压缩回收后 len(entries)-committed-len(done) 下溢。
+	var pending uint64
+	for _, e := range w.entries {
+		if !e.committed && !w.done[e.delivery.Seq] {
+			pending++
+		}
+	}
+	s.Pending = pending
 	return s
 }
 
@@ -574,6 +886,10 @@ func (w *WAL) Close() error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.file == nil {
+		// 压缩过程中不可恢复的失败可能已经关闭并放弃文件句柄（#213）。
+		return w.failed
+	}
 	if err := w.file.Sync(); err != nil {
 		_ = w.file.Close()
 		return err
@@ -582,7 +898,8 @@ func (w *WAL) Close() error {
 }
 
 func (w *WAL) writeCommit(seq uint64) error {
-	data, err := jsonx.Marshal(commitState{Seq: seq})
+	// #213：同时持久化 Next，压缩把日志清空后仍能恢复单调 Seq。
+	data, err := jsonx.Marshal(commitState{Seq: seq, Next: w.nextSeq})
 	if err != nil {
 		return fmt.Errorf("wal: encode commit: %w", err)
 	}
@@ -620,16 +937,6 @@ func parsePos(p transport.Pos) (uint64, error) {
 	return v, nil
 }
 
-func countCommitted(entries []*entry) int {
-	n := 0
-	for _, e := range entries {
-		if e.committed {
-			n++
-		}
-	}
-	return n
-}
-
 func writeAll(f *os.File, data []byte) error {
 	for len(data) > 0 {
 		n, err := f.Write(data)
@@ -637,6 +944,26 @@ func writeAll(f *os.File, data []byte) error {
 			return err
 		}
 		data = data[n:]
+	}
+	return nil
+}
+
+// writeFileSync 创建并 fsync 一个文件，供压缩临时文件使用（#213）。
+func writeFileSync(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("wal: open temp: %w", err)
+	}
+	if err := writeAll(f, data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("wal: write temp: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("wal: sync temp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("wal: close temp: %w", err)
 	}
 	return nil
 }
