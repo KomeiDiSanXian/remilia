@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/jobs"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/moderation"
@@ -129,6 +130,7 @@ func run() error {
 		broadcast.New,
 		customcommands.New,
 		help.New,
+		jobs.New,
 		keywordfilter.New,
 		messagelog.New,
 		moderation.New,

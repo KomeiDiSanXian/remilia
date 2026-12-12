@@ -114,6 +114,23 @@ func (s *Scheduler) Remove(name string) {
 	}
 }
 
+// RunNow 立即执行一个已注册任务（不影响其周期），用于运维手动触发。
+func (s *Scheduler) RunNow(ctx context.Context, name string) error {
+	s.mu.Lock()
+	var target *job
+	for _, j := range s.jobs {
+		if j.name == name && !j.removed {
+			target = j
+			break
+		}
+	}
+	s.mu.Unlock()
+	if target == nil {
+		return fmt.Errorf("scheduler: job %q not found", name)
+	}
+	return target.fn(ctx)
+}
+
 // Jobs 返回已注册任务名（按注册顺序）。
 func (s *Scheduler) Jobs() []string {
 	s.mu.Lock()

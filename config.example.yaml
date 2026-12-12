@@ -149,6 +149,7 @@ plugins:
   #       group: true
   #       interval: 5m
   #       initial: false
+  # jobs: {}                  # /job list | /job run <name>
 
 ha:
   mode: process             # standalone | process | node

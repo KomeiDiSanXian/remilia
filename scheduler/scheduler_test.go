@@ -103,3 +103,23 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	}
 	t.Fatal("condition not met before timeout")
 }
+
+func TestRunNow(t *testing.T) {
+	var n atomic.Int32
+	s := New()
+	if err := s.Every("manual", time.Hour, func(context.Context) error {
+		n.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatalf("Every: %v", err)
+	}
+	if err := s.RunNow(context.Background(), "manual"); err != nil {
+		t.Fatalf("RunNow: %v", err)
+	}
+	if n.Load() != 1 {
+		t.Fatalf("runs = %d", n.Load())
+	}
+	if err := s.RunNow(context.Background(), "missing"); err == nil {
+		t.Fatal("missing job should fail")
+	}
+}
