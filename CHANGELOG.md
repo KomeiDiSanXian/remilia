@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased（v2 迁移）
+> 版本线：Framework `v2.x.y`（Go module）；Distribution `remilia-v2.x.y`（binary + 内置插件，
+> minor 对齐 framework、patch 独立）；插件版本见各自 `plugin.Manifest.Version`。详见 #243。
+
+## Unreleased（remilia v2.0.0 / framework v2.0.0）
 
 ### 仓库布局
 
 - v2 提升为仓库根模块 `github.com/KomeiDiSanXian/remilia/v2`；v1 冻结在 `v1-archived` 分支。
 - 根目录只保留 v2 代码、文档与发布配置；CI/GoReleaser/Docker/Makefile 全部切到根模块。
-- 标签使用 `v2.x.y`；镜像恢复为 `ghcr.io/komeidisanxian/remilia`。
+- 发布使用两条 tag 线：framework `v2.x.y`、distribution `remilia-v2.x.y`；镜像恢复为 `ghcr.io/komeidisanxian/remilia`。
 
 ### 新增
 
