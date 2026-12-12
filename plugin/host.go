@@ -39,6 +39,13 @@ type Context struct {
 	Logs *logbuf.Buffer
 	// PluginNames 返回当前 Host 已启动插件名（排序，实时）。
 	PluginNames func() []string
+	// ReloadPlugin 重新 Setup/Activate 一个同 scope 插件（运行期）。
+	ReloadPlugin func(name string) error
+	// DisablePlugin 停用一个同 scope 插件并移除其 matcher。
+	DisablePlugin func(name string) error
+	// EnablePlugin 重新启用一个被停用的同 scope 插件。
+	EnablePlugin func(name string) error
+	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
 	// Config 是 plugins.<name> 的原始配置（已展开环境变量）。
 	Config map[string]any
 	// Logger 是插件日志器；未配置时为 slog.Default()。
@@ -95,6 +102,7 @@ type Host struct {
 	activated  bool
 	generation Generation
 	deps       map[string]depRecord
+	disabled   map[string]bool
 }
 
 type depRecord struct {
@@ -132,7 +140,18 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		instances: make(map[string]any),
 		descs:     make(map[string]*Descriptor),
 		deps:      make(map[string]depRecord),
+		disabled:  cloneBoolMap(cfg.Disabled),
 	}, nil
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 // Prepare 按依赖顺序 Setup 所有同 scope 插件，但不 Activate。
@@ -252,6 +271,10 @@ func (h *Host) checkExternal(names []string) error {
 }
 
 func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any, error) {
+	if h.cfg.Engine != nil {
+		h.cfg.Engine.SetRegistrationGroup(name)
+		defer h.cfg.Engine.SetRegistrationGroup("")
+	}
 	pctx := h.contextFor(ctx, name)
 	if h.cfg.SetupTimeout <= 0 {
 		inst, err := d.Setup(pctx)
@@ -422,7 +445,7 @@ func (h *Host) orderNames() ([]string, error) {
 		if m.Scope != h.cfg.Scope {
 			return nil
 		}
-		if h.cfg.Disabled[name] {
+		if h.disabled[name] {
 			return nil
 		}
 		state[name] = 1
@@ -435,7 +458,7 @@ func (h *Host) orderNames() ([]string, error) {
 				// 更宽 scope 由 Resolver 提供，不在本 Host 启动。
 				continue
 			}
-			if h.cfg.Disabled[dep] {
+			if h.disabled[dep] {
 				return fmt.Errorf("plugin %s: dependency %q is disabled", name, dep)
 			}
 			if err := visit(dep); err != nil {
@@ -506,6 +529,15 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		I18n:        h.cfg.I18n,
 		Logs:        h.cfg.Logs,
 		PluginNames: h.pluginNames,
+		ReloadPlugin: func(name string) error {
+			return h.ReloadPlugin(context.Background(), name)
+		},
+		DisablePlugin: func(name string) error {
+			return h.DisablePlugin(context.Background(), name)
+		},
+		EnablePlugin: func(name string) error {
+			return h.EnablePlugin(context.Background(), name)
+		},
 		Config:      h.cfg.Config[name],
 		Logger:      h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
 		Generation:  generation,
@@ -679,4 +711,178 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 		return false, true
 	}
 	return injected != current.Generation, true
+}
+
+// ReloadPlugin 重新 Setup/Activate 一个已启动的同 scope 插件。
+func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
+	h.mu.Lock()
+	if !h.prepared {
+		h.mu.Unlock()
+		return errors.New("plugin: host is not prepared")
+	}
+	if h.disabled[name] {
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q is disabled", name)
+	}
+	if _, ok := h.descs[name]; !ok {
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q is not loaded", name)
+	}
+	if err := h.checkDependentsLocked(name); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	activated := h.activated
+	h.mu.Unlock()
+
+	if err := h.teardownOne(ctx, name); err != nil {
+		return err
+	}
+	if h.cfg.Engine != nil {
+		h.cfg.Engine.RemoveGroup(name)
+	}
+	return h.prepareOne(ctx, name, activated)
+}
+
+// DisablePlugin 停用一个已启动插件并移除其 matcher；有插件依赖它时拒绝。
+func (h *Host) DisablePlugin(ctx context.Context, name string) error {
+	h.mu.Lock()
+	if !h.prepared {
+		h.mu.Unlock()
+		return errors.New("plugin: host is not prepared")
+	}
+	if h.disabled[name] {
+		h.mu.Unlock()
+		return nil
+	}
+	if _, ok := h.descs[name]; !ok {
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q is not loaded", name)
+	}
+	if err := h.checkDependentsLocked(name); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.mu.Unlock()
+
+	if err := h.teardownOne(ctx, name); err != nil {
+		return err
+	}
+	if h.cfg.Engine != nil {
+		h.cfg.Engine.RemoveGroup(name)
+	}
+	h.mu.Lock()
+	h.disabled[name] = true
+	h.mu.Unlock()
+	return nil
+}
+
+// EnablePlugin 重新启用一个被停用的同 scope 插件。
+func (h *Host) EnablePlugin(ctx context.Context, name string) error {
+	h.mu.Lock()
+	if !h.prepared {
+		h.mu.Unlock()
+		return errors.New("plugin: host is not prepared")
+	}
+	if !h.disabled[name] {
+		h.mu.Unlock()
+		return nil
+	}
+	delete(h.disabled, name)
+	activated := h.activated
+	h.mu.Unlock()
+	return h.prepareOne(ctx, name, activated)
+}
+
+func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error {
+	f, ok := h.cfg.Registry.factory(name)
+	if !ok {
+		return fmt.Errorf("plugin: factory %q missing", name)
+	}
+	d := f()
+	if d == nil {
+		return fmt.Errorf("plugin: factory %q returned nil", name)
+	}
+	inst, err := h.setupPlugin(ctx, name, d)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.instances[name] = inst
+	h.descs[name] = d
+	h.order = append(h.order, name)
+	h.mu.Unlock()
+	if activate && d.Activate != nil {
+		if err := h.activatePlugin(ctx, name, d); err != nil {
+			return err
+		}
+		h.mu.Lock()
+		h.active = append(h.active, name)
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *Host) teardownOne(ctx context.Context, name string) error {
+	h.mu.Lock()
+	d := h.descs[name]
+	inst := h.instances[name]
+	active := false
+	for _, item := range h.active {
+		if item == name {
+			active = true
+			break
+		}
+	}
+	h.mu.Unlock()
+	if h.cfg.Scheduler != nil {
+		h.cfg.Scheduler.RemoveByPrefix(name + "/")
+	}
+	var errs []error
+	if d != nil && active && d.Deactivate != nil {
+		if err := d.Deactivate(h.contextFor(ctx, name)); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
+		}
+	}
+	if d != nil && d.Teardown != nil {
+		if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
+		}
+	}
+	if closer, ok := inst.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
+		}
+	}
+	h.mu.Lock()
+	delete(h.instances, name)
+	delete(h.descs, name)
+	h.order = removeString(h.order, name)
+	h.active = removeString(h.active, name)
+	h.mu.Unlock()
+	return errors.Join(errs...)
+}
+
+func (h *Host) checkDependentsLocked(name string) error {
+	for other, d := range h.descs {
+		if other == name {
+			continue
+		}
+		for _, dep := range d.Manifest.Deps {
+			if dep == name {
+				return fmt.Errorf("plugin %q is required by %q", name, other)
+			}
+		}
+	}
+	return nil
+}
+
+func removeString(list []string, target string) []string {
+	out := list[:0]
+	for _, item := range list {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
 }
