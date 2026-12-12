@@ -13,6 +13,7 @@ import (
 	"crypto/ed25519"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -45,6 +47,10 @@ const (
 	chunkedUploadThreshold = 5 << 20
 	// maxMediaBytes 是分片上传允许的单文件上限（官方 100MB）。
 	maxMediaBytes = 100 << 20
+	// maxSeqEntries 是 passive 回复序号缓存的上限（#275）。正常被动回复窗口内
+	// 需要保留每个 msg_id 的已用序号；超过上限时按过期时间淘汰最早的条目，
+	// 避免长期运行后 map 无界增长。
+	maxSeqEntries = 4096
 )
 
 // Config 是 QQ 官方机器人配置。
@@ -87,10 +93,20 @@ type Adapter struct {
 	events  chan transport.Delivery
 	closed  bool
 	tickets map[string]*ticket
-	seqs    map[string]uint64
+	seqs    map[string]*seqEntry
+	// seqTTL 是 seqs 条目的存活时间，默认等于被动回复窗口 passiveTTL；
+	// 测试可以注入更短的值（#275）。
+	seqTTL time.Duration
 
 	wsCancel context.CancelFunc
 	wsDone   chan struct{}
+
+	// wsMu 保护 WS gateway 的健康信号（#267）；与 mu 分开，避免健康查询
+	// 与票据/序号操作互相阻塞。
+	wsMu      sync.Mutex
+	wsErr     error
+	wsErrAt   time.Time
+	wsHealthy bool
 
 	tokenMu     sync.Mutex
 	token       string
@@ -100,6 +116,13 @@ type Adapter struct {
 type ticket struct {
 	msgID   string
 	eventID string
+	expires time.Time
+}
+
+// seqEntry 是某个 msg_id 已使用的最大 passive 回复序号（#275）。
+// expires 与被动回复窗口对齐，过期后可以回收。
+type seqEntry struct {
+	seq     uint64
 	expires time.Time
 }
 
@@ -150,7 +173,8 @@ func New(cfg Config) (*Adapter, error) {
 		publicKey: priv.Public().(ed25519.PublicKey),
 		events:    make(chan transport.Delivery, cfg.EventBufferSize),
 		tickets:   make(map[string]*ticket),
-		seqs:      make(map[string]uint64),
+		seqs:      make(map[string]*seqEntry),
+		seqTTL:    passiveTTL,
 	}, nil
 }
 
@@ -158,20 +182,48 @@ func New(cfg Config) (*Adapter, error) {
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
 // Connect 启动 webhook server 或 WebSocket gateway。
-func (a *Adapter) Connect(context.Context) error {
+//
+// #267：WS 模式下不能只把 runWS 丢到后台就返回 nil，否则不可达的 gateway
+// 或错误的 intents（4014）都会表现为“已连接”。这里同步等待首个会话建立
+// （READY/RESUMED）或首个失败，让上层调度可以判断是否真的连上了；
+// 失败时会记录 gateway 错误并结束本次后台循环，交由上层重试。
+func (a *Adapter) Connect(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a.mu.Lock()
 	if a.server != nil || a.wsCancel != nil {
 		a.mu.Unlock()
 		return errors.New("qq: already connected")
 	}
 	if a.cfg.Mode == "ws" {
-		ctx, cancel := context.WithCancel(context.Background())
+		wsCtx, cancel := context.WithCancel(context.Background())
 		a.wsCancel = cancel
 		a.wsDone = make(chan struct{})
 		done := a.wsDone
+		ready := make(chan error, 1)
 		a.mu.Unlock()
-		go a.runWS(ctx, done)
-		return nil
+		go a.runWS(wsCtx, done, ready)
+		timer := time.NewTimer(wsHandshakeTimeout)
+		defer timer.Stop()
+		select {
+		case err := <-ready:
+			if err != nil {
+				a.failWSConnect(cancel, done)
+				return err
+			}
+			return nil
+		case <-ctx.Done():
+			err := fmt.Errorf("qq: ws connect: %w", ctx.Err())
+			a.recordGatewayError(err)
+			a.failWSConnect(cancel, done)
+			return err
+		case <-timer.C:
+			err := fmt.Errorf("qq: ws connect: gateway handshake timed out after %s", wsHandshakeTimeout)
+			a.recordGatewayError(err)
+			a.failWSConnect(cancel, done)
+			return err
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
@@ -186,6 +238,74 @@ func (a *Adapter) Connect(context.Context) error {
 	a.mu.Unlock()
 	go func() { _ = srv.Serve(ln) }()
 	return nil
+}
+
+// failWSConnect 停止首次握手失败的后台循环，并清理 ws 状态，
+// 以便上层重新调用 Connect（#267）。
+func (a *Adapter) failWSConnect(cancel context.CancelFunc, done chan struct{}) {
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		// 后台 goroutine 未在 1s 内退出时不阻塞调用方；它仍会在 ctx 取消后退出。
+	}
+	a.mu.Lock()
+	a.wsCancel = nil
+	a.wsDone = nil
+	a.mu.Unlock()
+}
+
+// LastGatewayError 返回 WS gateway 最近一次连接/握手失败的错误（#267）。
+// 会话建立成功后会清空，因此非 nil 表示最近一次 gateway 交互失败。
+// webhook 模式下恒为 nil（监听失败由 Connect 直接返回）。
+func (a *Adapter) LastGatewayError() error { return a.LastError() }
+
+// LastGatewayErrorAt 返回最近一次 gateway 失败的时间（#267）。
+func (a *Adapter) LastGatewayErrorAt() time.Time { return a.LastErrorAt() }
+
+// LastError 返回最近一次 gateway 错误，与 telegram 适配器的健康信号同名，
+// 便于 readiness 统一消费（#267）。
+func (a *Adapter) LastError() error {
+	a.wsMu.Lock()
+	defer a.wsMu.Unlock()
+	return a.wsErr
+}
+
+// LastErrorAt 返回最近一次 gateway 失败的时间（#267）。
+func (a *Adapter) LastErrorAt() time.Time {
+	a.wsMu.Lock()
+	defer a.wsMu.Unlock()
+	return a.wsErrAt
+}
+
+// GatewayHealthy 返回 WS gateway 当前是否可用（#267）：最近一次会话建立
+// 成功后为 true，之后的连接失败会置为 false。webhook 模式下恒为 true。
+func (a *Adapter) GatewayHealthy() bool {
+	if a.cfg.Mode != "ws" {
+		return true
+	}
+	a.wsMu.Lock()
+	defer a.wsMu.Unlock()
+	return a.wsHealthy
+}
+
+func (a *Adapter) recordGatewayError(err error) {
+	if err == nil {
+		return
+	}
+	a.wsMu.Lock()
+	a.wsErr = err
+	a.wsErrAt = time.Now()
+	a.wsHealthy = false
+	a.wsMu.Unlock()
+}
+
+func (a *Adapter) clearGatewayError() {
+	a.wsMu.Lock()
+	a.wsErr = nil
+	a.wsErrAt = time.Time{}
+	a.wsHealthy = true
+	a.wsMu.Unlock()
 }
 
 // Addr 返回实际监听地址。
@@ -356,39 +476,54 @@ func (a *Adapter) parseDelivery(env envelope) (transport.Delivery, error) {
 
 func (a *Adapter) classify(env envelope) (chatID, native, kind string, err error) {
 	var d struct {
-		ID          string `json:"id"`
-		GroupOpenID string `json:"group_openid"`
-		UserOpenID  string `json:"user_openid"`
-		ChannelID   string `json:"channel_id"`
-		GuildID     string `json:"guild_id"`
-		Author      struct {
+		ID                string `json:"id"`
+		GroupOpenID       string `json:"group_openid"`
+		GroupMemberOpenID string `json:"group_member_openid"`
+		UserOpenID        string `json:"user_openid"`
+		MemberOpenID      string `json:"member_openid"`
+		OpMemberOpenID    string `json:"op_member_openid"`
+		OpenID            string `json:"openid"`
+		ChannelID         string `json:"channel_id"`
+		GuildID           string `json:"guild_id"`
+		Author            struct {
 			ID           string `json:"id"`
 			UserOpenID   string `json:"user_openid"`
 			MemberOpenID string `json:"member_openid"`
 		} `json:"author"`
 	}
 	_ = jsonx.Unmarshal(env.D, &d)
-	native = d.ID
+	// #266：非消息事件没有内层 d.id，必须用外层 envelope id 作为稳定
+	// native key，否则 webhook 重试会拿到不同 receipt 并被当成新事件。
+	native = firstNonEmpty(d.ID, env.ID)
 	if native == "" {
-		native = fmt.Sprintf("%s/%d", env.T, time.Now().UnixNano())
+		// 连外层 id 都缺失时用 payload 摘要兜底，仍然保持跨重试稳定。
+		native = fmt.Sprintf("%s/%s", env.T, qqPayloadDigest(env.D))
 	}
 	switch env.T {
 	case "C2C_MESSAGE_CREATE":
-		chatID = firstNonEmpty(d.Author.UserOpenID, d.Author.ID)
-	case "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MEMBER_ADD", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST":
+		chatID = firstNonEmpty(d.Author.UserOpenID, d.Author.ID, d.UserOpenID, d.OpenID)
+	case "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MEMBER_ADD", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST", "GROUP_MSG_REJECT":
 		chatID = d.GroupOpenID
 	case "AT_MESSAGE_CREATE", "MESSAGE_CREATE", "DIRECT_MESSAGE_CREATE", "MESSAGE_DELETE", "PUBLIC_MESSAGE_DELETE", "DIRECT_MESSAGE_DELETE", "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE", "INTERACTION_CREATE":
 		// 互动事件把 user_openid 放在顶层，没有 author（#216）。
-		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID, d.UserOpenID, d.Author.UserOpenID)
-	case "FRIEND_ADD", "FRIEND_DEL":
-		chatID = firstNonEmpty(d.Author.UserOpenID, d.Author.ID)
+		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID, d.UserOpenID, d.OpenID, d.Author.UserOpenID)
+	case "FRIEND_ADD", "FRIEND_DEL", "C2C_MSG_REJECT":
+		// 好友/单聊权限事件只有顶层 openid（#266）。
+		chatID = firstNonEmpty(d.OpenID, d.Author.UserOpenID, d.Author.ID, d.UserOpenID)
 	default:
-		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID, d.Author.UserOpenID, d.Author.ID)
+		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID, d.OpenID, d.UserOpenID, d.MemberOpenID, d.OpMemberOpenID, d.Author.UserOpenID, d.Author.ID)
 	}
 	if chatID == "" {
 		chatID = "qq/" + env.T
 	}
 	return chatID, native, env.T, nil
+}
+
+// qqPayloadDigest 返回 payload 的稳定摘要，用于既没有 d.id 也没有外层
+// envelope id 的事件去重回退（#266）。
+func qqPayloadDigest(payload []byte) string {
+	digest := sha256.Sum256(payload)
+	return hex.EncodeToString(digest[:16])
 }
 
 type inboundAttachment struct {
@@ -444,6 +579,9 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		GroupOpenID       string           `json:"group_openid"`
 		GroupMemberOpenID string           `json:"group_member_openid"`
 		UserOpenID        string           `json:"user_openid"`
+		MemberOpenID      string           `json:"member_openid"`
+		OpMemberOpenID    string           `json:"op_member_openid"`
+		OpenID            string           `json:"openid"`
 		ChannelID         string           `json:"channel_id"`
 		GuildID           string           `json:"guild_id"`
 		ChatType          int              `json:"chat_type"`
@@ -466,7 +604,12 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	// 事件 ID 优先级：外层 envelope id > 内层 d.id > Delivery receipt（#194）。
 	ev.ID = "qq:" + firstNonEmpty(outerID, data.ID, string(d.Receipt))
 	ev.NativeID = data.ID
-	ev.Sender.ID = firstNonEmpty(data.Author.MemberOpenID, data.Author.UserOpenID, data.Author.ID)
+	// #266：非消息事件没有 author，身份在顶层 member_openid/openid/
+	// op_member_openid；消息事件仍优先使用 author，保持原有轮换。
+	ev.Sender.ID = firstNonEmpty(
+		data.Author.MemberOpenID, data.Author.UserOpenID, data.Author.ID,
+		data.MemberOpenID, data.OpMemberOpenID, data.OpenID, data.UserOpenID, data.GroupMemberOpenID,
+	)
 	ev.Sender.DisplayName = firstNonEmpty(data.Author.MemberNickname, data.Author.Username)
 	ev.Sender.IsBot = data.Author.Bot
 	ev.Sender.GroupRole = groupRole(data.Author.MemberRole)
@@ -478,7 +621,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	switch eventType {
 	case "C2C_MESSAGE_CREATE":
 		ev.Kind = event.KindPrivateMessage
-		ev.Chat.ID = firstNonEmpty(data.Author.UserOpenID, data.Author.ID)
+		ev.Chat.ID = firstNonEmpty(data.Author.UserOpenID, data.Author.ID, data.UserOpenID, data.OpenID)
 		ev.Chat.IsDM = true
 	case "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE":
 		ev.Kind = event.KindGroupMessage
@@ -503,22 +646,32 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	case "GROUP_ADD_ROBOT":
 		ev.Kind = event.KindBotAdded
 		ev.Chat.ID = data.GroupOpenID
+		ev.Chat.IsGroup = true
 	case "GROUP_DEL_ROBOT":
 		ev.Kind = event.KindBotRemoved
 		ev.Chat.ID = data.GroupOpenID
+		ev.Chat.IsGroup = true
 	case "GROUP_MEMBER_ADD":
 		ev.Kind = event.KindMemberJoin
 		ev.Chat.ID = data.GroupOpenID
+		ev.Chat.IsGroup = true
 	case "GROUP_MEMBER_REMOVE":
 		ev.Kind = event.KindMemberLeave
 		ev.Chat.ID = data.GroupOpenID
+		ev.Chat.IsGroup = true
 	case "GROUP_JOIN_REQUEST":
 		ev.Kind = event.KindRequest
 		ev.Chat.ID = data.GroupOpenID
+		ev.Chat.IsGroup = true
 	case "FRIEND_ADD":
 		ev.Kind = event.KindFriendAdded
+		// #266：好友事件没有 author，会话就是顶层 openid（单聊）。
+		ev.Chat.ID = firstNonEmpty(data.OpenID, data.Author.UserOpenID, data.Author.ID, data.UserOpenID)
+		ev.Chat.IsDM = true
 	case "FRIEND_DEL":
 		ev.Kind = event.KindFriendRemoved
+		ev.Chat.ID = firstNonEmpty(data.OpenID, data.Author.UserOpenID, data.Author.ID, data.UserOpenID)
+		ev.Chat.IsDM = true
 	case "INTERACTION_CREATE":
 		ev.Kind = event.KindInteraction
 		// 互动事件的发送者/会话身份在顶层（#216）：群互动的 sender 是
@@ -532,10 +685,23 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 	case "C2C_MSG_REJECT", "GROUP_MSG_REJECT":
 		ev.Kind = event.KindMsgPermission
+		// #266：消息权限变更同样要落到真实会话，避免合成 qq/<type>。
+		if data.GroupOpenID != "" || eventType == "GROUP_MSG_REJECT" {
+			ev.Chat.ID = data.GroupOpenID
+			ev.Chat.IsGroup = true
+		} else {
+			ev.Chat.ID = firstNonEmpty(data.OpenID, data.UserOpenID, data.Author.UserOpenID, data.Author.ID)
+			ev.Chat.IsDM = true
+		}
 	case "SUBSCRIBE_MESSAGE_STATUS":
 		ev.Kind = event.KindNotice
 	default:
 		ev.Kind = event.KindNotice
+	}
+	// #266：未覆盖的事件类型也要尽量从顶层字段恢复会话，最后的 qq/<type>
+	// 只作为兜底，不再让好友/成员事件落到合成会话。
+	if ev.Chat.ID == "" {
+		ev.Chat.ID = firstNonEmpty(data.ChannelID, data.GroupOpenID, data.OpenID, data.UserOpenID, data.MemberOpenID, data.OpMemberOpenID, data.Author.UserOpenID, data.Author.ID)
 	}
 	attachments := data.Attachments
 	content := data.Content
@@ -564,9 +730,27 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 		ev.Segments = append(ev.Segments, event.Segment{Type: segType, URL: att.URL, Name: att.Filename})
 	}
-	content = stripMentions(content)
-	if content != "" {
-		ev.Segments = append([]event.Segment{{Type: event.SegmentText, Text: content}}, ev.Segments...)
+	// #268：QQ 不单独下发 mention 列表，@ 目标只存在于正文 <@!openid> 中。
+	// 先解析成 mention 段并填充 Caps，再拼正文，避免把目标身份从文本里
+	// 不可恢复地剥掉（旧 stripMentions 的做法）。
+	mentions := parseQQMentions(content)
+	if isMessageKind(ev.Kind) {
+		ev.Caps.MentionAware = true
+		// @机器人事件（群/频道）本身就以机器人为触发对象；QQ 不下发机器人
+		// 自身 openid，因此把首个 mention 视为机器人自身，其余为普通成员。
+		ev.Caps.DirectedAtBot = eventType == "GROUP_AT_MESSAGE_CREATE" || eventType == "AT_MESSAGE_CREATE"
+		if len(mentions) > 0 {
+			ev.Caps.Mentions = make([]event.User, 0, len(mentions))
+			for i, m := range mentions {
+				ev.Caps.Mentions = append(ev.Caps.Mentions, event.User{
+					ID:     m.userID,
+					IsSelf: ev.Caps.DirectedAtBot && i == 0,
+				})
+			}
+		}
+	}
+	if contentSegs := qqContentSegments(content, mentions); len(contentSegs) > 0 {
+		ev.Segments = append(contentSegs, ev.Segments...)
 	}
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "qq/" + eventType
@@ -761,8 +945,61 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 func (a *Adapter) nextSeq(msgID string) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.seqs[msgID]++
-	return a.seqs[msgID]
+	if a.seqs == nil {
+		a.seqs = make(map[string]*seqEntry)
+	}
+	now := time.Now()
+	a.pruneSeqsLocked(now)
+	entry, ok := a.seqs[msgID]
+	if !ok {
+		if len(a.seqs) >= maxSeqEntries {
+			a.evictOldestSeqLocked()
+		}
+		entry = &seqEntry{}
+		a.seqs[msgID] = entry
+	}
+	entry.seq++
+	entry.expires = now.Add(a.seqTTLOrDefault())
+	return entry.seq
+}
+
+// SeqCacheSize 返回 passive 回复序号缓存的当前条目数（#275），
+// 供指标与诊断确认缓存有界。
+func (a *Adapter) SeqCacheSize() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pruneSeqsLocked(time.Now())
+	return len(a.seqs)
+}
+
+func (a *Adapter) seqTTLOrDefault() time.Duration {
+	if a.seqTTL > 0 {
+		return a.seqTTL
+	}
+	return passiveTTL
+}
+
+// pruneSeqsLocked 惰性清理超出被动回复窗口的序号条目（#275）。
+func (a *Adapter) pruneSeqsLocked(now time.Time) {
+	for k, entry := range a.seqs {
+		if now.After(entry.expires) {
+			delete(a.seqs, k)
+		}
+	}
+}
+
+// evictOldestSeqLocked 在缓存达到上限时淘汰最早过期的条目（#275）。
+func (a *Adapter) evictOldestSeqLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for k, entry := range a.seqs {
+		if oldestKey == "" || entry.expires.Before(oldest) {
+			oldestKey, oldest = k, entry.expires
+		}
+	}
+	if oldestKey != "" {
+		delete(a.seqs, oldestKey)
+	}
 }
 
 func (a *Adapter) applyTicket(params map[string]any, replyTo string) error {
@@ -1292,19 +1529,89 @@ func textOf(segs []event.Segment) string {
 	return strings.TrimSpace(b.String())
 }
 
-func stripMentions(s string) string {
-	for {
-		start := strings.Index(s, "<@")
-		if start < 0 {
+// isMessageKind 判断事件是否为可携带 @ 的文本消息（#268）。
+func isMessageKind(kind event.Kind) bool {
+	return kind == event.KindPrivateMessage || kind == event.KindGroupMessage
+}
+
+// qqMentionToken 是正文中一个 <@!openid>/<@openid> 片段的位置（#268）。
+type qqMentionToken struct {
+	userID     string
+	start, end int
+}
+
+// parseQQMentions 解析 QQ 正文中的 @ 片段（#268）。
+//
+// QQ 官方只在 content 里内联 <@!openid>（也兼容 <@openid>），不会像 Telegram
+// 那样下发 entities；因此 mention 目标只能从正文恢复，不能直接丢弃。
+func parseQQMentions(content string) []qqMentionToken {
+	var out []qqMentionToken
+	for i := 0; i < len(content); {
+		rel := strings.Index(content[i:], "<@")
+		if rel < 0 {
 			break
 		}
-		end := strings.Index(s[start:], ">")
-		if end < 0 {
+		start := i + rel
+		j := start + 2
+		if j < len(content) && content[j] == '!' {
+			j++
+		}
+		rel = strings.IndexByte(content[j:], '>')
+		if rel < 0 {
 			break
 		}
-		s = s[:start] + s[start+end+1:]
+		end := j + rel
+		id := content[j:end]
+		if id != "" && !strings.ContainsAny(id, " \t\r\n<@") {
+			out = append(out, qqMentionToken{userID: id, start: start, end: end + 1})
+		}
+		i = end + 1
 	}
-	return strings.TrimSpace(s)
+	return out
+}
+
+// qqContentSegments 按 mention 位置把正文切成 text/mention 段（#268）。
+//
+// 首段只裁掉左侧空白、末段只裁掉右侧空白，段内空格原样保留，
+// 这样 event.Content 拼接后仍与 stripMentions 的结果一致，命令解析不受影响。
+func qqContentSegments(content string, mentions []qqMentionToken) []event.Segment {
+	if len(mentions) == 0 {
+		if content = strings.TrimSpace(content); content != "" {
+			return []event.Segment{{Type: event.SegmentText, Text: content}}
+		}
+		return nil
+	}
+	segs := make([]event.Segment, 0, 2*len(mentions)+1)
+	last := 0
+	for i, m := range mentions {
+		text := content[last:m.start]
+		if i == 0 {
+			text = strings.TrimLeftFunc(text, unicode.IsSpace)
+		}
+		if text != "" {
+			segs = append(segs, event.Segment{Type: event.SegmentText, Text: text})
+		}
+		segs = append(segs, event.Segment{Type: event.SegmentMention, UserID: m.userID})
+		last = m.end
+	}
+	if text := strings.TrimRightFunc(content[last:], unicode.IsSpace); text != "" {
+		segs = append(segs, event.Segment{Type: event.SegmentText, Text: text})
+	}
+	// 正文以 mention 开头时（例如 “@bot /ping”），紧跟其后的文本段才是
+	// 正文起点，需要裁掉左空白；段内空白保持原样，避免把相邻单词粘连。
+	if len(segs) > 0 && segs[0].Type == event.SegmentMention {
+		for i := 1; i < len(segs); i++ {
+			if segs[i].Type == event.SegmentMention {
+				continue
+			}
+			segs[i].Text = strings.TrimLeftFunc(segs[i].Text, unicode.IsSpace)
+			if segs[i].Text == "" {
+				segs = append(segs[:i], segs[i+1:]...)
+			}
+			break
+		}
+	}
+	return segs
 }
 
 func groupRole(s string) event.GroupRole {
