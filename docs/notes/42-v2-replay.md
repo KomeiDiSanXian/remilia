@@ -88,7 +88,11 @@ func OpenHistory(cfg HistoryConfig) (*HistoryReader, error) // 只读
 `redisstream.Spool.History` 用 `XRANGE` 按 Stream ID 的毫秒时间戳扫描：
 
 - `from`/`to` 零值表示开放边界；
-- 解码后用 `ReceivedAt` 精确过滤（Stream ID 只有毫秒精度）；
+- XRANGE 边界向两侧各放宽 1ms（低端钳制在 0），避免 Redis 把不完整结束
+  ID 解释为 `<ms>-0` 时漏掉同毫秒 `seq>0` 的记录，也容忍应用 `ReceivedAt`
+  与 Redis 服务器时钟的 1ms 偏差；
+- 解码后用 `ReceivedAt` 做闭区间过滤：`!Before(from)` / `!After(to)`，
+  等于边界的记录必须保留；
 - 只读：不 `XTRIM`、不读/写 `commit`/`done` 键。
 
 Redis 的历史长度最终受 Stream 自身保留策略（`XTRIM`/`MAXLEN`，见 #213 讨论）

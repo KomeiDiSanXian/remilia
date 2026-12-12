@@ -382,22 +382,52 @@ func (s *Spool) scanReceipt(ctx context.Context, receipt transport.Receipt) (str
 	}
 }
 
+// historyBoundSlack 是 XRANGE 时间边界的宽松量。
+//
+// Stream ID 的毫秒部分来自 Redis 服务器时钟，而 delivery.ReceivedAt 是应用
+// 进程在 Append 时写入的时钟；两者可能相差 1ms（甚至更多，取决于时钟源）。
+// 先按宽松边界扫描，再用 ReceivedAt 做精确闭区间过滤，避免边界记录被
+// Redis 的 ID 范围提前排除。
+const historyBoundSlack = time.Millisecond
+
+// historyStart 返回 History 的 XRANGE 下界（包含）。
+func historyStart(from time.Time) string {
+	if from.IsZero() {
+		return "-"
+	}
+	ms := from.Add(-historyBoundSlack).UnixMilli()
+	if ms < 0 {
+		ms = 0
+	}
+	return strconv.FormatInt(ms, 10)
+}
+
+// historyEnd 返回 History 的 XRANGE 上界（包含）。
+func historyEnd(to time.Time) string {
+	if to.IsZero() {
+		return "+"
+	}
+	ms := to.Add(historyBoundSlack).UnixMilli()
+	if ms < 0 {
+		ms = 0
+	}
+	return strconv.FormatInt(ms, 10)
+}
+
 // History 返回时间窗口内的记录（#231）。
 //
 // 只读：使用 XRANGE 按 Stream ID 的毫秒时间戳扫描，不 trim、不读写 commit
-// 水位/done 集合，因此可以在生产运行时做 shadow replay。窗口按
-// delivery.ReceivedAt 精确过滤（Stream ID 只有毫秒精度）。
+// 水位/done 集合，因此可以在生产运行时做 shadow replay。
+//
+// 窗口按 delivery.ReceivedAt 的闭区间过滤（等于 from/to 的记录必须包含），
+// 而不是直接依赖 Stream ID 的毫秒边界：XRANGE 先用 from-1ms / to+1ms 的
+// 宽松边界扫描，再在解码后精确过滤。这样既不会漏掉边界记录，也不会把
+// 服务器/应用时钟差 1ms 的记录错误排除。
 func (s *Spool) History(ctx context.Context, from, to time.Time) ([]transport.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	start, end := "-", "+"
-	if !from.IsZero() {
-		start = strconv.FormatInt(from.UnixMilli(), 10)
-	}
-	if !to.IsZero() {
-		end = strconv.FormatInt(to.UnixMilli(), 10)
-	}
+	start, end := historyStart(from), historyEnd(to)
 	var out []transport.Delivery
 	cursor := start
 	for {
@@ -413,6 +443,7 @@ func (s *Spool) History(ctx context.Context, from, to time.Time) ([]transport.De
 			if err != nil {
 				return nil, err
 			}
+			// 闭区间：ReceivedAt == from/to 的记录必须保留。
 			if !from.IsZero() && d.ReceivedAt.Before(from) {
 				continue
 			}
