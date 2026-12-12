@@ -66,6 +66,17 @@ accounts:
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
 
+  # 企业微信智能机器人（webhook）示例：
+  # - tenant: default
+  #   platform: wechat
+  #   account: "botid"
+  #   wechat:
+  #     bot_id: "${WECHAT_BOT_ID}"
+  #     token: "${WECHAT_TOKEN}"
+  #     encoding_aes_key: "${WECHAT_ENCODING_AES_KEY}"
+  #     listen: "0.0.0.0:8082"
+  #     path: "/wechat/webhook"
+
 state:
   backend: memory           # memory | file | redis
   # dir: data/state         # file 后端默认按账号 state_dir

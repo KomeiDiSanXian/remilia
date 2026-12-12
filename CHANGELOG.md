@@ -22,6 +22,7 @@
 - **Telegram**：新增 `transport/telegram` long polling 适配器，支持 message/edited/callback/成员事件，发送/编辑/撤回/回应，offset 在 spool 落盘后才推进。
 - **Discord / Satori / Milky**：新增对应 `transport` 适配器（message/guild/member/reaction，send/edit/delete/react）。
 - **QQ 官方**：新增 webhook 适配器（Ed25519 校验、op=13 回调验证、passive `msg_id`/`msg_seq`/`event_id`、令牌自动刷新、群/单聊/频道文本与撤回）。
+- **企业微信**：新增 webhook 适配器（AES-256-CBC 验签/解密、`response_url` 被动回复、1 小时窗口、文本/图片/文件入站）。
 - **OneBot**：支持 notice/request（撤回、入群、退群、管理员变更、好友添加、poke、请求）、正向/反向 WS 与 `http_post`（HMAC-SHA1），新增 `delete_msg` 动作与 receipt 合成。
 - **限流错误**：`transport.RateLimitedError` 携带 `RetryAfter`，outbox 会按平台建议延迟重试。
 - **i18n / middleware**：新增 locale bundle、用户 locale 持久化与 `middleware.Cooldown`。

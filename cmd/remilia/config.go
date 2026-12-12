@@ -69,6 +69,7 @@ type AccountConfig struct {
 	Satori      SatoriConfig   `yaml:"satori"`
 	Discord     DiscordConfig  `yaml:"discord"`
 	QQ          QQConfig       `yaml:"qq"`
+	WeChat      WeChatConfig   `yaml:"wechat"`
 	SpoolDir    string         `yaml:"spool_dir"`
 	OutboxDir   string         `yaml:"outbox_dir"`
 	StateDir    string         `yaml:"state_dir"`
@@ -108,6 +109,15 @@ type QQConfig struct {
 	TokenURL  string `yaml:"token_url"`
 	Listen    string `yaml:"listen"`
 	Path      string `yaml:"path"`
+}
+
+// WeChatConfig 是企业微信智能机器人（webhook）配置。
+type WeChatConfig struct {
+	BotID          string `yaml:"bot_id"`
+	Token          string `yaml:"token"`
+	EncodingAESKey string `yaml:"encoding_aes_key"`
+	Listen         string `yaml:"listen"`
+	Path           string `yaml:"path"`
 }
 
 // OneBotConfig 是 OneBot V11 连接配置。
@@ -275,6 +285,10 @@ func (c *Config) applyDefaults() {
 			if a.QQ.Path == "" {
 				a.QQ.Path = "/qq/webhook"
 			}
+		case "wechat":
+			if a.WeChat.Path == "" {
+				a.WeChat.Path = "/wechat/webhook"
+			}
 		}
 		if a.SpoolDir == "" {
 			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
@@ -364,8 +378,8 @@ func (c *Config) validate() error {
 		if err := ref.Validate(); err != nil {
 			return fmt.Errorf("config: account[%d]: %w", i, err)
 		}
-		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" && a.Platform != "qq" {
-			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord|qq)", i, a.Platform)
+		if a.Platform != "onebot" && a.Platform != "telegram" && a.Platform != "milky" && a.Platform != "satori" && a.Platform != "discord" && a.Platform != "qq" && a.Platform != "wechat" {
+			return fmt.Errorf("config: account[%d]: unsupported platform %q (onebot|telegram|milky|satori|discord|qq|wechat)", i, a.Platform)
 		}
 		switch a.Platform {
 		case "onebot":
@@ -403,6 +417,10 @@ func (c *Config) validate() error {
 		case "qq":
 			if a.QQ.AppID == "" || a.QQ.AppSecret == "" || a.QQ.Listen == "" {
 				return fmt.Errorf("config: account[%d]: qq.app_id, qq.app_secret and qq.listen are required", i)
+			}
+		case "wechat":
+			if a.WeChat.Token == "" || a.WeChat.EncodingAESKey == "" || a.WeChat.Listen == "" {
+				return fmt.Errorf("config: account[%d]: wechat.token, wechat.encoding_aes_key and wechat.listen are required", i)
 			}
 		}
 		if _, dup := seen[ref.Key()]; dup {
