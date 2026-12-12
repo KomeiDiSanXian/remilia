@@ -13,11 +13,11 @@ func Content(e Event) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Command 返回正文的第一个空白分隔 token。
+// Command 返回正文的第一个空白分隔 token，并去掉常见的命令前缀 "/"。
 func Command(e Event) string {
 	fields := strings.Fields(Content(e))
 	if len(fields) == 0 {
 		return ""
 	}
-	return fields[0]
+	return strings.TrimPrefix(fields[0], "/")
 }

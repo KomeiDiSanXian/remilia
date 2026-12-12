@@ -148,3 +148,14 @@ func TestMakeFallbackDedupKey(t *testing.T) {
 		t.Fatal("fallback key should change across minute windows")
 	}
 }
+
+func TestCommandStripsSlashPrefix(t *testing.T) {
+	ev := Event{Segments: []Segment{{Type: SegmentText, Text: "/ping alice"}}}
+	if got := Command(ev); got != "ping" {
+		t.Fatalf("Command = %q, want ping", got)
+	}
+	ev.Segments[0].Text = "ping"
+	if got := Command(ev); got != "ping" {
+		t.Fatalf("Command without prefix = %q, want ping", got)
+	}
+}
