@@ -93,6 +93,7 @@ plugins:
   #   window: 5s
   #   reply: "发言太快，请稍后再试。"
   # remind: {}                # /remind 10m 喝水
+  # stats: {}                 # /stats（每 30s 持久化）
 
 ha:
   mode: process             # standalone | process | node

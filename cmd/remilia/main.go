@@ -25,6 +25,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/remind"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/stats"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/dlq"
@@ -121,6 +122,7 @@ func run() error {
 		permission.New,
 		ping.New,
 		remind.New,
+		stats.New,
 		welcome.New,
 	} {
 		if err := registry.Register(pluginFactory); err != nil {
