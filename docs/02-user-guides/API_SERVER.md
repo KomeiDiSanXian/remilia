@@ -21,7 +21,7 @@ admin:
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | 进程存活 |
+| GET | `/healthz` | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit` |
 | GET | `/readyz` | 就绪；账号未 ready 或跨 scope 依赖 stale 时返回 503 |
 | GET | `/api/v1/accounts` | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
 | GET | `/api/v1/leases` | 租约视图 |
@@ -69,9 +69,10 @@ Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:REMILIA_ADMIN_TOKEN" 
 - `remilia_v2_events_*_total` / `remilia_v2_effects_total`
 - `remilia_v2_effect_expired_total{policy}`
 - `remilia_v2_dependency_stale{plugin,scope,name}`
-- `remilia_v2_build_info`
+- `remilia_v2_build_info{node,version,distribution_version,framework_version,commit}`
 
-label 为 `node/tenant/platform/account`（按指标而定）。
+label 为 `node/tenant/platform/account`（按指标而定）。`version` 与 `distribution_version`
+保持一致，保留旧 label 以免破坏已有面板。
 
 ## 相关
 

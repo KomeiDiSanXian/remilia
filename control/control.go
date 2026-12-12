@@ -27,8 +27,12 @@ import (
 type Config struct {
 	// Node 是节点标识，写入响应与 metrics label。
 	Node string
-	// Version 是构建版本，可为空。
+	// Version 是 distribution 版本的兼容字段，可为空。
 	Version string
+	// DistributionVersion 是 distribution 版本；空时回落到 Version。
+	DistributionVersion string
+	// FrameworkVersion 是 framework 版本（v2.x.y），可为空。
+	FrameworkVersion string
 	// Commit 是构建提交，可为空。
 	Commit string
 	// Addr 是监听地址，如 127.0.0.1:8090。
@@ -68,6 +72,13 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Accounts == nil {
 		cfg.Accounts = func() []runtime.AccountStatus { return nil }
 	}
+	// Version 是旧字段；调用方只传其中任意一个时保持一致。
+	if cfg.Version == "" {
+		cfg.Version = cfg.DistributionVersion
+	}
+	if cfg.DistributionVersion == "" {
+		cfg.DistributionVersion = cfg.Version
+	}
 	// 未配置 token 时只允许绑定回环地址，避免 admin/metrics 意外暴露到公网。
 	// 需要对外提供服务时必须显式配置 token。
 	if cfg.Token == "" && !isLoopbackListen(cfg.Addr) {
@@ -89,7 +100,7 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{cfg: cfg, registry: registry, started: time.Now()}
-	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.Commit, cfg.Accounts)
+	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.DistributionVersion, cfg.FrameworkVersion, cfg.Commit, cfg.Accounts)
 	if err := registry.Register(collector); err != nil {
 		var already prometheus.AlreadyRegisteredError
 		if !errors.As(err, &already) {
@@ -174,11 +185,13 @@ func (s *Server) auth(next http.Handler) http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, healthResponse{
-		Status:        "ok",
-		Node:          s.cfg.Node,
-		Version:       s.cfg.Version,
-		Commit:        s.cfg.Commit,
-		UptimeSeconds: time.Since(s.started).Seconds(),
+		Status:              "ok",
+		Node:                s.cfg.Node,
+		Version:             s.cfg.Version,
+		DistributionVersion: s.cfg.DistributionVersion,
+		FrameworkVersion:    s.cfg.FrameworkVersion,
+		Commit:              s.cfg.Commit,
+		UptimeSeconds:       time.Since(s.started).Seconds(),
 	})
 }
 
@@ -253,11 +266,13 @@ func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
 }
 
 type healthResponse struct {
-	Status        string  `json:"status"`
-	Node          string  `json:"node"`
-	Version       string  `json:"version,omitempty"`
-	Commit        string  `json:"commit,omitempty"`
-	UptimeSeconds float64 `json:"uptime_seconds"`
+	Status              string  `json:"status"`
+	Node                string  `json:"node"`
+	Version             string  `json:"version,omitempty"`
+	DistributionVersion string  `json:"distribution_version,omitempty"`
+	FrameworkVersion    string  `json:"framework_version,omitempty"`
+	Commit              string  `json:"commit,omitempty"`
+	UptimeSeconds       float64 `json:"uptime_seconds"`
 }
 
 type accountsResponse struct {

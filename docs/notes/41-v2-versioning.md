@@ -17,7 +17,7 @@ Remilia 仓库有两条发布线，外加每个插件自己的版本。三者的
 - 插件-only 变更打 `remilia-v2.x.PATCH`，不推 framework minor。
 - framework 变更先打 `v2.x.y`；distribution 发布必须 bundle 对应 minor。
 - distribution tag 前检查：`git diff <framework-tag>..HEAD -- ':!builtin' ':!cmd'` 必须为空；否则先打 framework tag。
-- `--version`、`/health`、`/metrics`、启动日志同时输出 `distribution_version` 和 `framework_version` — **计划中（#245）**；当前只有 `main.version` 和 `/healthz`，尚未暴露两条版本线。
+- `--version`、`/health`、`/metrics`、启动日志同时输出 `distribution_version` 和 `framework_version` — 已实现（#245），见[发布 runbook](../04-operations/RELEASE_RUNBOOK.md)。
 - 破坏性变更需要 framework `v3` + distribution `remilia-v3.0.0`。
 
 ## 2. 为什么不是一套版本
@@ -38,7 +38,8 @@ v1 曾经把 `cmd/bot` 和 framework 放在同一套 `v1.x.y` tag 下。结果�
 | Distribution RC | `remilia-v2.3.0-rc.1` | 只修 blocker；不更新 `latest` |
 | Nightly | `remilia-v2.4.0-nightly.YYYYMMDD` | main 快照，不作为正式发布 |
 
-`latest` / Docker `latest` 只跟随 distribution stable；RC 不得覆盖。
+`latest` / Docker `latest` 只跟随 distribution stable；RC 不得覆盖。流水线实现与操作步骤见
+[发布 runbook](../04-operations/RELEASE_RUNBOOK.md)。
 
 ## 4. 兼容承诺
 
@@ -69,6 +70,7 @@ v2.x 内：
 
 ## 6. 相关文档
 
+- [v2 发布 runbook](../04-operations/RELEASE_RUNBOOK.md)
 - [文档规范](../STYLE_GUIDE.md)
 - [v1 → v2 迁移与灰度](../02-user-guides/V2_MIGRATION.md)
 - [v2 运维与故障排查](../02-user-guides/V2_TROUBLESHOOTING.md)
