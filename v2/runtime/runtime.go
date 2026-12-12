@@ -34,6 +34,8 @@ type Config struct {
 	ClaimTTL time.Duration
 	// Epoch 是 lease 的 fencing epoch，必须进入 claim key。
 	Epoch uint64
+	// ReplyPolicy 是被动回复过期策略。
+	ReplyPolicy effect.ReplyPolicy
 
 	ChatWorkers       int
 	ChatQueueSize     int
@@ -188,6 +190,14 @@ func (r *Runtime) Stale() bool {
 		}
 	}
 	return false
+}
+
+// ReplyPolicy 返回当前被动回复过期策略。
+func (r *Runtime) ReplyPolicy() effect.ReplyPolicy {
+	if r.cfg.ReplyPolicy == "" {
+		return effect.ReplyPolicyFail
+	}
+	return r.cfg.ReplyPolicy
 }
 
 // Ready 报告运行时是否已启动且未停止。

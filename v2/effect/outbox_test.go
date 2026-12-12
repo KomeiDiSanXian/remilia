@@ -184,3 +184,37 @@ func TestOutboxExpiredReplyNotRetried(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestOutboxFallbackActive(t *testing.T) {
+	ctx := context.Background()
+	var calls atomic.Int32
+	var fallback Effect
+	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+		Workers:     1,
+		ReplyPolicy: ReplyPolicyFallbackActive,
+		Send: func(_ context.Context, e Effect) error {
+			if calls.Add(1) == 1 {
+				return ErrReplyWindowExpired
+			}
+			fallback = e
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	e := eff("fallback", "s")
+	e.ReplyTo = "passive"
+	if err := o.Enqueue(ctx, e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if calls.Load() != 2 || fallback.ReplyTo != "" {
+		t.Fatalf("calls=%d replyTo=%q", calls.Load(), fallback.ReplyTo)
+	}
+	if got := o.ExpiredReplies(); got != 0 {
+		t.Fatalf("expired = %d, want 0", got)
+	}
+}

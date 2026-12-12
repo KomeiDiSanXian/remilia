@@ -307,10 +307,15 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	}
 
 	var outbox effect.Outbox
+	replyPolicy := effect.ReplyPolicy(ac.ReplyPolicy)
+	if replyPolicy == "" {
+		replyPolicy = effect.ReplyPolicyFail
+	}
 	switch cfg.HA.Outbox.Backend {
 	case "redis":
 		outbox, err = redisoutbox.Open(ctx, redisoutbox.Config{
 			Account:      account,
+			ReplyPolicy:  replyPolicy,
 			Addr:         cfg.HA.Outbox.Addr,
 			Username:     cfg.HA.Lease.Username,
 			Password:     cfg.HA.Lease.Password,
@@ -324,6 +329,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 	default:
 		outbox, err = fileoutbox.Open(ctx, fileoutbox.Config{
 			Dir:          ac.OutboxDir,
+			ReplyPolicy:  replyPolicy,
 			Workers:      8,
 			QueueSize:    256,
 			MaxAttempts:  3,
@@ -349,6 +355,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Outbox:            outbox,
 		Handler:           eng,
 		Dedup:             dedup,
+		ReplyPolicy:       replyPolicy,
 		Dependencies:      host.DependencyStatus,
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
