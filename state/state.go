@@ -10,7 +10,9 @@ import (
 var (
 	// ErrNotFound 表示 key 不存在。
 	ErrNotFound = errors.New("state: not found")
-	// ErrCASMismatch 表示 CAS 期望值不匹配。
+	// ErrCASMismatch 是旧版内存后端在 CAS 期望值不匹配时返回的错误。
+	//
+	// Deprecated: CAS 期望值不匹配现在统一返回 (false, nil)，仅为兼容旧调用方保留。
 	ErrCASMismatch = errors.New("state: cas mismatch")
 )
 
@@ -48,6 +50,9 @@ type KV struct {
 // Store 是带命名空间的键值状态接口。
 //
 // 只保证单 key 线性一致与 CAS；跨 key 事务通过 outbox + 幂等实现。
+// CAS 的期望值不匹配（old != nil 但 key 不存在、old == nil 但 key 已存在、
+// 当前值与 old 不等）都视为正常结果，所有后端统一返回 (false, nil)；
+// 只有上下文取消或存储错误才返回 error（修复 #230）。
 type Store interface {
 	Get(ctx context.Context, namespace, key string) ([]byte, error)
 	Put(ctx context.Context, namespace, key string, value []byte, opts ...Opt) error

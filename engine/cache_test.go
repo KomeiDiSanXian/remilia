@@ -31,6 +31,42 @@ func TestMiddlewareAddedAfterFirstProcessInvalidatesChain(t *testing.T) {
 	}
 }
 
+// 修复 #198：matcher 在首次 Process 之后追加的中间件必须让 chain 缓存失效。
+func TestMatcherMiddlewareAddedAfterFirstProcessRuns(t *testing.T) {
+	e := New()
+	var hits []string
+	m := e.OnCommand(event.KindGroupMessage, "ping").ID("ping").Use(func(next Handler) Handler {
+		return func(c *Context) error {
+			hits = append(hits, "mw1")
+			return next(c)
+		}
+	}).Handle(func(*Context) error {
+		hits = append(hits, "handler")
+		return nil
+	})
+	if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/ping")); err != nil {
+		t.Fatalf("Process before: %v", err)
+	}
+	m.Use(func(next Handler) Handler {
+		return func(c *Context) error {
+			hits = append(hits, "mw2")
+			return next(c)
+		}
+	})
+	if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/ping")); err != nil {
+		t.Fatalf("Process after: %v", err)
+	}
+	want := []string{"mw1", "handler", "mw1", "mw2", "handler"}
+	if len(hits) != len(want) {
+		t.Fatalf("hits = %v, want %v", hits, want)
+	}
+	for i := range want {
+		if hits[i] != want[i] {
+			t.Fatalf("hits = %v, want %v", hits, want)
+		}
+	}
+}
+
 func TestRegisterAfterFirstProcessInvalidatesCandidates(t *testing.T) {
 	e := New()
 	if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/new")); err != nil {

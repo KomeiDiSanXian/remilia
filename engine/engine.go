@@ -163,6 +163,7 @@ func (s *engineState) candidateList(kind event.Kind, command string) []*Matcher 
 
 type matcherChain struct {
 	state   *engineState
+	gen     uint64
 	handler Handler
 }
 
@@ -301,6 +302,10 @@ func (e *Engine) register(m *Matcher) {
 }
 
 // Process 同步执行所有命中的 matcher；Block 的 matcher 执行后停止后续匹配。
+//
+// 修复 #226：每个命中的 matcher 都拿到一份按自己身份准备过的 Context 副本
+// （HandlerID/Command/Args/Definition 独立，ext 通过共享指针保持事件级可见），
+// 规则也在这份副本上执行，不再看到上一个 matcher 的视图。
 func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	state := e.state.Load().(*engineState)
 	if len(state.matchers) == 0 {
@@ -309,31 +314,33 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
 	cache := acquireMatchCache(ev)
 	defer releaseMatchCache(cache)
-	candidates := state.candidateList(ev.Kind, cache.command)
+	candidates := state.candidateList(ev.Kind, cache.indexCommand)
 	var errs []error
 	for _, m := range candidates {
 		inv, ok := m.match(base, cache)
 		if !ok {
 			continue
 		}
+		c := base.forHandler(m.id, m.group, inv, m.def)
+		if !m.matchRules(c) {
+			continue
+		}
 		if len(m.perms) > 0 {
 			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
 			if !authorized {
 				if m.denied != nil {
-					base.prepare(m.id, m.group, inv, m.def)
-					if err := invoke(base, m.denied); err != nil {
+					if err := invoke(c, m.denied); err != nil {
 						errs = append(errs, handlerError(m, ev, err))
 					}
 				}
 				continue
 			}
 		}
-		base.prepare(m.id, m.group, inv, m.def)
 		handler := m.handler
-		if len(m.mws) > 0 || len(state.middlewares) > 0 {
+		if m.hasMiddleware() || len(state.middlewares) > 0 {
 			handler = m.chainFor(state)
 		}
-		if err := invoke(base, handler); err != nil {
+		if err := invoke(c, handler); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
 		}
 		if m.block {
