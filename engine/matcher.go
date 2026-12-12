@@ -35,7 +35,7 @@ type Matcher struct {
 	rules      []Rule
 	handler    Handler
 	denied     Handler
-	mws        []Middleware
+	mws        atomic.Pointer[middlewareSnapshot]
 	block      bool
 	indexed    bool
 	priority   int
@@ -46,18 +46,41 @@ type Matcher struct {
 	chain      atomic.Pointer[matcherChain]
 }
 
-// chainFor 返回按当前 engineState 组合好的 handler 链。
+// middlewareSnapshot 是 per-matcher 中间件的不可变快照。
+// 修复 #198：Use 通过 CAS 发布新快照并递增代数，chainFor 按代数失效缓存；
+// 原子替换同时避免 Process 并发复制 mws 切片时的数据竞争。
+type middlewareSnapshot struct {
+	gen uint64
+	mws []Middleware
+}
+
+// chainFor 返回按当前 engineState 与 matcher 中间件版本组合好的 handler 链。
 // 中间件/状态未变化时复用缓存，避免每个事件重复构造闭包。
 func (m *Matcher) chainFor(state *engineState) Handler {
-	if cached := m.chain.Load(); cached != nil && cached.state == state {
+	snap := m.mws.Load()
+	var gen uint64
+	if snap != nil {
+		gen = snap.gen
+	}
+	if cached := m.chain.Load(); cached != nil && cached.state == state && cached.gen == gen {
 		return cached.handler
 	}
-	mws := make([]Middleware, 0, len(m.mws)+len(state.middlewares))
-	mws = append(mws, m.mws...)
+	var local []Middleware
+	if snap != nil {
+		local = snap.mws
+	}
+	mws := make([]Middleware, 0, len(local)+len(state.middlewares))
+	mws = append(mws, local...)
 	mws = append(mws, state.middlewares...)
 	h := compose(m.handler, mws)
-	m.chain.Store(&matcherChain{state: state, handler: h})
+	m.chain.Store(&matcherChain{state: state, gen: gen, handler: h})
 	return h
+}
+
+// hasMiddleware 报告是否配置了 per-matcher 中间件。
+func (m *Matcher) hasMiddleware() bool {
+	snap := m.mws.Load()
+	return snap != nil && len(snap.mws) > 0
 }
 
 // ID 设置稳定 handler 标识；必须在 Handle 之前调用。
@@ -91,9 +114,26 @@ func (m *Matcher) Block() *Matcher {
 }
 
 // Use 追加 per-matcher 中间件（在全局中间件之前执行）。
+//
+// 修复 #198：Use 发布新的不可变快照并递增代数，首次 Process 之后追加的中间件
+// 会让 chainFor 的缓存失效，不再被静默忽略。
 func (m *Matcher) Use(mw ...Middleware) *Matcher {
-	m.mws = append(m.mws, mw...)
-	return m
+	if len(mw) == 0 {
+		return m
+	}
+	for {
+		old := m.mws.Load()
+		next := &middlewareSnapshot{gen: 1}
+		if old != nil {
+			next.gen = old.gen + 1
+			next.mws = make([]Middleware, len(old.mws), len(old.mws)+len(mw))
+			copy(next.mws, old.mws)
+		}
+		next.mws = append(next.mws, mw...)
+		if m.mws.CompareAndSwap(old, next) {
+			return m
+		}
+	}
 }
 
 // OnDenied 设置权限不足时的处理器；未设置时静默跳过。
@@ -135,57 +175,68 @@ func (m *Matcher) match(c *Context, cache *matchCache) (*command.Invocation, boo
 	if m.indexed {
 		return m.matchIndexed(c, cache)
 	}
-	if m.kind != "" && m.kind != c.ev.Kind {
+	if !m.matchConstraints(c, cache) {
 		return nil, false
+	}
+	return m.commandInvocation(cache)
+}
+
+// matchIndexed 处理已由命令索引确认过 kind/命令词的 matcher。
+//
+// 修复 #227：索引只保证候选列表包含该 matcher，kind/精确文本/前缀/正则等结构约束
+// 以及命令词约束仍需逐条校验；否则 OnPrefix+Definition 之类的组合会过度匹配。
+func (m *Matcher) matchIndexed(c *Context, cache *matchCache) (*command.Invocation, bool) {
+	if !m.matchConstraints(c, cache) {
+		return nil, false
+	}
+	return m.commandInvocation(cache)
+}
+
+// matchConstraints 校验与命令解析无关的结构约束。
+func (m *Matcher) matchConstraints(c *Context, cache *matchCache) bool {
+	if m.kind != "" && m.kind != c.ev.Kind {
+		return false
 	}
 	content := cache.content
 	if m.exact != "" && content != m.exact {
-		return nil, false
+		return false
 	}
 	if m.prefixText != "" && !strings.HasPrefix(content, m.prefixText) {
-		return nil, false
+		return false
 	}
 	if m.regex != nil && !m.regex.MatchString(content) {
-		return nil, false
+		return false
 	}
-	var inv *command.Invocation
+	return true
+}
+
+// commandInvocation 校验命令/定义约束并返回解析结果。
+func (m *Matcher) commandInvocation(cache *matchCache) (*command.Invocation, bool) {
 	switch {
 	case m.def != nil:
 		parsed, ok := cache.parse(m.prefix)
 		if !ok || !m.hasName(parsed.Name) {
 			return nil, false
 		}
-		inv = &parsed
+		return &parsed, true
 	case m.command != "":
+		// OnCommand 语义保持不变：仍以 CommandFromContent 的结果为准（修复 #205）。
 		if m.command != cache.command {
 			return nil, false
 		}
 	}
-	for _, r := range m.rules {
-		if r != nil && !r(c) {
-			return nil, false
-		}
-	}
-	return inv, true
+	return nil, true
 }
 
-// matchIndexed 处理已由命令索引确认过 kind/命令词的 matcher。
-// 索引在注册阶段建立，候选列表只包含 kind 匹配且命令词命中的 matcher。
-func (m *Matcher) matchIndexed(c *Context, cache *matchCache) (*command.Invocation, bool) {
-	var inv *command.Invocation
-	if m.def != nil {
-		parsed, ok := cache.parse(m.prefix)
-		if !ok || !m.hasName(parsed.Name) {
-			return nil, false
-		}
-		inv = &parsed
-	}
+// matchRules 在已按 matcher 准备好的 handler 视图上执行规则。
+// 修复 #226：规则只能看到自己的 HandlerID/Command/Args/Definition，不能看到上一个 matcher。
+func (m *Matcher) matchRules(c *Context) bool {
 	for _, r := range m.rules {
 		if r != nil && !r(c) {
-			return nil, false
+			return false
 		}
 	}
-	return inv, true
+	return true
 }
 
 func (m *Matcher) hasName(name string) bool {
@@ -210,8 +261,12 @@ func (m *Matcher) ensureID(index int) {
 // matchCache 在单次 Process 内缓存正文/命令解析，避免每个 matcher 重复解析。
 type matchCache struct {
 	content string
+	// command 是 CommandFromContent 的结果，保持 OnCommand 的既有匹配语义。
 	command string
-	parsed  map[string]*command.Invocation
+	// indexCommand 是命令索引键：优先使用 command.Parse(content, "/")，
+	// 修复 #205：CommandFromContent 对 "/ ping" 返回空，而命令解析接受它。
+	indexCommand string
+	parsed       map[string]*command.Invocation
 }
 
 var matchCachePool = sync.Pool{
@@ -225,6 +280,18 @@ func acquireMatchCache(ev event.Event) *matchCache {
 	c := matchCachePool.Get().(*matchCache)
 	c.content = content
 	c.command = event.CommandFromContent(content)
+	// 修复 #205：命令索引使用 command.Parse 的结果，容忍 "/ ping"、"/\tping"
+	// 这类前缀后带空白的输入；解析失败时回退到 CommandFromContent。
+	// 同时把 "/" 的解析结果放进 per-event 缓存，避免 matcher 重复解析。
+	if inv, ok := command.Parse(content, "/"); ok {
+		c.indexCommand = inv.Name
+		if c.parsed == nil {
+			c.parsed = make(map[string]*command.Invocation, 2)
+		}
+		c.parsed["/"] = &inv
+	} else {
+		c.indexCommand = c.command
+	}
 	return c
 }
 
@@ -234,6 +301,7 @@ func releaseMatchCache(c *matchCache) {
 	}
 	c.content = ""
 	c.command = ""
+	c.indexCommand = ""
 	if c.parsed != nil {
 		clear(c.parsed)
 	}

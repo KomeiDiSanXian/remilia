@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// listSweepLimit 限制单次 List 顺带清理的过期条目数，避免超大 namespace 拖慢读请求。
+const listSweepLimit = 128
+
 type memoryEntry struct {
 	value   []byte
 	expires time.Time
@@ -71,6 +74,9 @@ func (m *Memory) Put(ctx context.Context, namespace, key string, value []byte, o
 }
 
 // CAS 比较并交换；old 为 nil 时表示“key 不存在则创建”。
+//
+// 期望值不匹配是正常结果，返回 (false, nil)；只有上下文/存储错误才返回 error。
+// 修复 #230：与 filestore/sqlitestore/redisstore 统一 CAS 失败语义。
 func (m *Memory) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -80,7 +86,7 @@ func (m *Memory) CAS(ctx context.Context, namespace, key string, old, new []byte
 	current, ok := m.getLocked(namespace, key)
 	if !ok {
 		if old != nil {
-			return false, ErrCASMismatch
+			return false, nil
 		}
 		if m.data[namespace] == nil {
 			m.data[namespace] = make(map[string]memoryEntry)
@@ -89,7 +95,7 @@ func (m *Memory) CAS(ctx context.Context, namespace, key string, old, new []byte
 		return true, nil
 	}
 	if old == nil || !bytes.Equal(current.value, old) {
-		return false, ErrCASMismatch
+		return false, nil
 	}
 	current.value = append([]byte(nil), new...)
 	m.data[namespace][key] = current
@@ -108,6 +114,9 @@ func (m *Memory) Delete(ctx context.Context, namespace, key string) error {
 }
 
 // List 返回前缀匹配的 key，按字典序排序。
+//
+// 修复 #195：List 顺带清理过期的 entry（单次最多 listSweepLimit 条），
+// 避免只读路径上的 namespace 无限增长；Get 的过期删除语义保持不变。
 func (m *Memory) List(ctx context.Context, namespace, prefix string, limit int) ([]KV, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -115,12 +124,28 @@ func (m *Memory) List(ctx context.Context, namespace, prefix string, limit int) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	keys := make([]string, 0, len(m.data[namespace]))
-	for key, e := range m.data[namespace] {
-		if e.expires.IsZero() || now.Before(e.expires) {
-			if len(prefix) == 0 || len(key) >= len(prefix) && key[:len(prefix)] == prefix {
-				keys = append(keys, key)
-			}
+	entries := m.data[namespace]
+	swept := 0
+	for key, e := range entries {
+		if swept >= listSweepLimit {
+			break
+		}
+		if !e.expires.IsZero() && !now.Before(e.expires) {
+			delete(entries, key)
+			swept++
+		}
+	}
+	if len(entries) == 0 {
+		delete(m.data, namespace)
+	}
+	keys := make([]string, 0, len(entries))
+	for key, e := range entries {
+		if !e.expires.IsZero() && !now.Before(e.expires) {
+			// 达到清理上限时可能仍有少量过期项，继续过滤但不返回。
+			continue
+		}
+		if len(prefix) == 0 || len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			keys = append(keys, key)
 		}
 	}
 	sort.Strings(keys)

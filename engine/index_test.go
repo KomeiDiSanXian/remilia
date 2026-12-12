@@ -144,3 +144,79 @@ func TestCommandIndexRemoveGroup(t *testing.T) {
 		t.Fatal("removed matcher still ran")
 	}
 }
+
+// 修复 #205：命令索引必须和 command.Parse 一样容忍前缀后的空白，
+// 否则 "/ ping" 这类输入会跳过所有 OnDefinition matcher。
+func TestCommandIndexWhitespaceAfterPrefix(t *testing.T) {
+	e := New()
+	hits := 0
+	e.OnDefinition(event.KindGroupMessage, command.Definition{Name: "ping"}).
+		ID("def-ping").
+		Handle(func(*Context) error {
+			hits++
+			return nil
+		})
+	// OnCommand 的既有语义不能改变：它仍以 CommandFromContent 为准。
+	onCommandHits := 0
+	e.OnCommand(event.KindGroupMessage, "ping").ID("cmd-ping").Handle(func(*Context) error {
+		onCommandHits++
+		return nil
+	})
+
+	for _, text := range []string{"/ping", "/ ping", "/  ping", "/\tping"} {
+		hits, onCommandHits = 0, 0
+		if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, text)); err != nil {
+			t.Fatalf("Process %q: %v", text, err)
+		}
+		if hits != 1 {
+			t.Fatalf("%q ran definition %d times, want 1", text, hits)
+		}
+		wantOnCommand := 0
+		if text == "/ping" {
+			wantOnCommand = 1
+		}
+		if onCommandHits != wantOnCommand {
+			t.Fatalf("%q ran OnCommand %d times, want %d", text, onCommandHits, wantOnCommand)
+		}
+	}
+}
+
+// 修复 #227：索引 matcher 也必须执行 OnPrefix/OnText/OnRegex/kind 等结构约束。
+func TestIndexedMatcherHonorsStructuralConstraints(t *testing.T) {
+	e := New()
+	var hits []string
+	e.OnPrefix(event.KindGroupMessage, "!").
+		ID("deploy").
+		Definition(command.Definition{Name: "deploy"}).
+		Handle(func(*Context) error {
+			hits = append(hits, "deploy")
+			return nil
+		})
+	for _, text := range []string{"/deploy", "/deploy now", "!other"} {
+		hits = nil
+		if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, text)); err != nil {
+			t.Fatalf("Process %q: %v", text, err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("%q matched despite OnPrefix constraint: %v", text, hits)
+		}
+	}
+
+	// 同时满足前缀和命令定义时才应命中。
+	e2 := New()
+	called := false
+	e2.OnPrefix(event.KindGroupMessage, "!").
+		ID("bang").
+		Definition(command.Definition{Name: "bang"}).
+		Handle(func(*Context) error {
+			called = true
+			return nil
+		})
+	// 定义默认前缀为 "/"，因此 "!bang" 能过前缀约束但过不了命令约束。
+	if err := e2.Process(context.Background(), testEvent(event.KindGroupMessage, "!bang")); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if called {
+		t.Fatal("handler ran for mismatched command prefix")
+	}
+}

@@ -27,19 +27,27 @@ type Context struct {
 	inv       *command.Invocation
 	def       *command.Definition
 
-	mu  sync.Mutex
-	ext map[string]any
+	// ext 在单个事件的所有 handler 视图之间共享；身份字段各自独立。
+	ext *contextExt
+}
+
+// contextExt 是事件级共享的扩展值容器。
+type contextExt struct {
+	mu     sync.Mutex
+	values map[string]any
 }
 
 // NewContext 创建 handler 上下文。
 //
-// 每个事件使用独立 Context；单次 Process 内多个 matcher 复用同一个 Context，
-// handler 可以安全保留它到事件处理结束之后（异步使用请自行复制可变数据）。
+// 每个事件创建一个基础 Context；单次 Process 内每个命中的 matcher 会拿到一份
+// 按自己身份准备好的副本（HandlerID/Command/Args/Definition 独立），
+// Context.Get/Set 通过共享 ext 在整条事件内可见。handler 可以安全保留自己的
+// Context 到事件处理结束之后（异步使用请自行复制可变数据）。
 func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &Context{std: ctx, ev: ev, emitter: emitter}
+	return &Context{std: ctx, ev: ev, emitter: emitter, ext: &contextExt{}}
 }
 
 // Context 返回标准 context。
@@ -104,20 +112,26 @@ func (c *Context) Definition() (command.Definition, bool) {
 
 // Get 读取扩展值。
 func (c *Context) Get(key string) (any, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, ok := c.ext[key]
+	if c.ext == nil {
+		return nil, false
+	}
+	c.ext.mu.Lock()
+	defer c.ext.mu.Unlock()
+	v, ok := c.ext.values[key]
 	return v, ok
 }
 
 // Set 写入扩展值。
 func (c *Context) Set(key string, value any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.ext == nil {
-		c.ext = make(map[string]any)
+		c.ext = &contextExt{}
 	}
-	c.ext[key] = value
+	c.ext.mu.Lock()
+	defer c.ext.mu.Unlock()
+	if c.ext.values == nil {
+		c.ext.values = make(map[string]any)
+	}
+	c.ext.values[key] = value
 }
 
 // Reply 发送一条文本/段消息。
@@ -156,14 +170,17 @@ func (c *Context) EmitToTarget(chat event.Chat, target string, action effect.Act
 	return c.emitter.Emit(c.std, eff)
 }
 
-// prepare 重置当前 matcher 的执行视图。
+// forHandler 复制出某个 matcher 专属的执行视图。
 //
-// Process 在单次事件内复用同一个 Context（与 v1 语义一致）；事件结束后
-// Context 不再被引擎复用。
-func (c *Context) prepare(id, group string, inv *command.Invocation, def *command.Definition) {
-	c.handlerID = id
-	c.group = group
-	c.inv = inv
-	c.def = def
-	c.ordinal = 0
+// 修复 #226：HandlerID/group/inv/def/ordinal 按 handler 隔离，ext 指针共享，
+// 既恢复 pre-#189 的“每个 handler 一份 Context”，又保持事件级 Get/Set 语义。
+// 这里不复制锁（Context 本身不再内嵌 mutex），go vet 的 copylocks 检查可通过。
+func (c *Context) forHandler(id, group string, inv *command.Invocation, def *command.Definition) *Context {
+	out := *c
+	out.handlerID = id
+	out.group = group
+	out.inv = inv
+	out.def = def
+	out.ordinal = 0
+	return &out
 }

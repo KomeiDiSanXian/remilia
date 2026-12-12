@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -76,9 +77,111 @@ func TestStoreCAS(t *testing.T) {
 	if !bytes.Equal(got, []byte("v2")) {
 		t.Fatalf("value = %q", got)
 	}
-	ok, _ = s.CAS(ctx, "ns", "k", []byte("v1"), []byte("v3"))
-	if ok {
-		t.Fatal("stale CAS should fail")
+	// 修复 #230：普通 CAS 不匹配统一返回 (false, nil)。
+	ok, err = s.CAS(ctx, "ns", "k", []byte("v1"), []byte("v3"))
+	if ok || err != nil {
+		t.Fatalf("stale CAS = %v %v; want false, nil", ok, err)
+	}
+	ok, err = s.CAS(ctx, "ns", "missing", []byte("v1"), []byte("v3"))
+	if ok || err != nil {
+		t.Fatalf("missing CAS = %v %v; want false, nil", ok, err)
+	}
+}
+
+// 修复 #197：Put(nil) 必须与 memory/file 后端一致，写入空值而不是触发 NOT NULL。
+func TestStorePutNilValue(t *testing.T) {
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+	if err := s.Put(ctx, "ns", "nil", nil); err != nil {
+		t.Fatalf("Put(nil): %v", err)
+	}
+	got, err := s.Get(ctx, "ns", "nil")
+	if err != nil {
+		t.Fatalf("Get(nil): %v", err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Fatalf("Get(nil) = %#v, want empty non-nil value", got)
+	}
+	if err := s.Put(ctx, "ns", "nil", []byte("v")); err != nil {
+		t.Fatalf("overwrite nil: %v", err)
+	}
+	got, err = s.Get(ctx, "ns", "nil")
+	if err != nil || string(got) != "v" {
+		t.Fatalf("Get after overwrite = %q %v", got, err)
+	}
+	if ok, err := s.CAS(ctx, "ns", "nil", []byte("v"), nil); err != nil || !ok {
+		t.Fatalf("CAS to nil = %v %v", ok, err)
+	}
+	got, err = s.Get(ctx, "ns", "nil")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("Get after CAS nil = %#v %v", got, err)
+	}
+}
+
+// 修复 #195：List 必须顺带删除过期的 SQLite 行，而不仅仅是过滤结果。
+func TestListSweepsExpiredRows(t *testing.T) {
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+	if err := s.Put(ctx, "ns", "live", []byte("1")); err != nil {
+		t.Fatalf("Put live: %v", err)
+	}
+	if err := s.Put(ctx, "ns", "dead", []byte("2"), state.WithTTL(20*time.Millisecond)); err != nil {
+		t.Fatalf("Put dead: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	items, err := s.List(ctx, "ns", "", 10)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 1 || items[0].Key != "live" {
+		t.Fatalf("List = %+v, want only live", items)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM state WHERE namespace = ? AND key = ?", "ns", "dead").Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expired row retained after List: %d", count)
+	}
+}
+
+// 过期行很多时清理必须有界，但 List 结果仍不能包含过期行。
+func TestListSweepIsBounded(t *testing.T) {
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+	const total = listSweepLimit + 10
+	for i := 0; i < total; i++ {
+		key := "dead-" + strconv.Itoa(i)
+		if err := s.Put(ctx, "ns", key, []byte("x"), state.WithTTL(10*time.Millisecond)); err != nil {
+			t.Fatalf("Put %s: %v", key, err)
+		}
+	}
+	time.Sleep(25 * time.Millisecond)
+	if items, err := s.List(ctx, "ns", "", 0); err != nil || len(items) != 0 {
+		t.Fatalf("List = %d items, %v", len(items), err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM state WHERE namespace = ?", "ns").Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count == 0 {
+		t.Fatal("sweep was not bounded")
+	}
+	if swept := total - count; swept > listSweepLimit {
+		t.Fatalf("swept %d rows in one List, want at most %d", swept, listSweepLimit)
 	}
 }
 
