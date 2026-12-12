@@ -129,6 +129,15 @@ plugins:
   #   allow_chats: []         # 非空时只允许这些会话
   # auditlog:
   #   path: ""                # 默认 data/<tenant>/<platform>/<account>/audit.jsonl
+  # moderation:
+  #   default_mute: 10m
+  #   max_mute: 1h
+  # verifycode:
+  #   enabled: true
+  #   timeout: 2m
+  #   max_attempts: 3
+  #   action: mute            # mute | kick | none
+  #   mute_duration: 10m
 
 ha:
   mode: process             # standalone | process | node

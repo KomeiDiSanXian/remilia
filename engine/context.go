@@ -125,6 +125,11 @@ func (c *Context) Emit(action effect.Action, msg effect.Message) error {
 
 // EmitTo 向指定会话产出效果（广播/跨会话通知）。
 func (c *Context) EmitTo(chat event.Chat, action effect.Action, msg effect.Message) error {
+	return c.EmitToTarget(chat, "", action, msg)
+}
+
+// EmitToTarget 向指定会话产出带目标用户的效果（禁言/踢人）。
+func (c *Context) EmitToTarget(chat event.Chat, target string, action effect.Action, msg effect.Message) error {
 	if c.emitter == nil {
 		return errors.New("engine: emitter is nil")
 	}
@@ -136,6 +141,7 @@ func (c *Context) EmitTo(chat event.Chat, action effect.Action, msg effect.Messa
 		Seq:      c.ev.Seq,
 		ShardKey: effect.MakeShardKey(c.ev.AccountRef(), chat.ID),
 		ReplyTo:  c.ev.DedupKey,
+		Target:   target,
 		Action:   action,
 		Chat:     chat,
 		Message:  msg,

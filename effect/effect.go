@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -22,6 +23,8 @@ const (
 	ActionEdit   Action = "edit"
 	ActionDelete Action = "delete"
 	ActionReact  Action = "react"
+	ActionMute   Action = "mute"
+	ActionKick   Action = "kick"
 )
 
 // Message 是平台无关的出站消息。
@@ -29,21 +32,26 @@ type Message struct {
 	Segments []event.Segment `json:"segments,omitempty"`
 	// MessageID 是编辑/撤回/回应的目标消息 ID。
 	MessageID string `json:"message_id,omitempty"`
+	// Duration 是禁言时长（ActionMute）。
+	Duration time.Duration `json:"duration,omitempty"`
 }
 
 // Effect 是处理器产出的幂等效果。
 type Effect struct {
-	ID       string     `json:"id"`        // ULID，仅追踪
-	DedupKey string     `json:"dedup_key"` // event.DedupKey + handlerID + ordinal
-	GroupID  string     `json:"group_id,omitempty"`
-	Ordinal  int        `json:"ordinal,omitempty"`
-	ShardKey string     `json:"shard_key"`
-	Seq      uint64     `json:"seq,omitempty"`
-	Epoch    uint64     `json:"epoch,omitempty"`    // 当前 lease fencing epoch
-	ReplyTo  string     `json:"reply_to,omitempty"` // 原事件的 DedupKey
-	Action   Action     `json:"action"`
-	Chat     event.Chat `json:"chat"`
-	Message  Message    `json:"message"`
+	ID       string `json:"id"`        // ULID，仅追踪
+	DedupKey string `json:"dedup_key"` // event.DedupKey + handlerID + ordinal
+	GroupID  string `json:"group_id,omitempty"`
+	Ordinal  int    `json:"ordinal,omitempty"`
+	ShardKey string `json:"shard_key"`
+	Seq      uint64 `json:"seq,omitempty"`
+	Epoch    uint64 `json:"epoch,omitempty"` // 当前 lease fencing epoch
+	// ReplyTo 是原事件的 DedupKey
+	ReplyTo string `json:"reply_to,omitempty"`
+	// Target 是管理动作（mute/kick）的目标用户 ID。
+	Target  string     `json:"target,omitempty"`
+	Action  Action     `json:"action"`
+	Chat    event.Chat `json:"chat"`
+	Message Message    `json:"message"`
 }
 
 // Emitter 是插件/worker 唯一可见的出站接口。

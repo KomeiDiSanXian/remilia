@@ -713,6 +713,22 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		action = "delete_msg"
 		params["message_id"] = e.Message.MessageID
+	case effect.ActionMute:
+		if !e.Chat.IsGroup || e.Target == "" {
+			return transport.RawCommand{}, errors.New("onebot: mute requires group chat and target")
+		}
+		action = "set_group_ban"
+		params["group_id"] = e.Chat.ID
+		params["user_id"] = e.Target
+		params["duration"] = int(e.Message.Duration.Seconds())
+	case effect.ActionKick:
+		if !e.Chat.IsGroup || e.Target == "" {
+			return transport.RawCommand{}, errors.New("onebot: kick requires group chat and target")
+		}
+		action = "set_group_kick"
+		params["group_id"] = e.Chat.ID
+		params["user_id"] = e.Target
+		params["reject_add_request"] = false
 	default:
 		return transport.RawCommand{}, fmt.Errorf("onebot: unsupported action %s", e.Action)
 	}

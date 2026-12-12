@@ -399,6 +399,21 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		method = "react"
 		params["message_id"] = e.Message.MessageID
 		params["emoji"] = textOf(e.Message.Segments)
+	case effect.ActionMute:
+		if e.Target == "" || e.Chat.ParentID == "" {
+			return transport.RawCommand{}, errors.New("discord: timeout requires guild and target")
+		}
+		method = "timeout"
+		params["guild_id"] = e.Chat.ParentID
+		params["user_id"] = e.Target
+		params["until"] = time.Now().Add(e.Message.Duration).UTC().Format(time.RFC3339)
+	case effect.ActionKick:
+		if e.Target == "" || e.Chat.ParentID == "" {
+			return transport.RawCommand{}, errors.New("discord: kick requires guild and target")
+		}
+		method = "kick"
+		params["guild_id"] = e.Chat.ParentID
+		params["user_id"] = e.Target
 	default:
 		return transport.RawCommand{}, fmt.Errorf("discord: unsupported action %s", e.Action)
 	}
@@ -461,6 +476,18 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		messageID, _ := call.Params["message_id"].(string)
 		emoji, _ := call.Params["emoji"].(string)
 		return "", s.MessageReactionAdd(channelID, messageID, emoji)
+	case "timeout":
+		guildID, _ := call.Params["guild_id"].(string)
+		userID, _ := call.Params["user_id"].(string)
+		var until time.Time
+		if raw, ok := call.Params["until"].(string); ok {
+			until, _ = time.Parse(time.RFC3339, raw)
+		}
+		return "", s.GuildMemberTimeout(guildID, userID, &until)
+	case "kick":
+		guildID, _ := call.Params["guild_id"].(string)
+		userID, _ := call.Params["user_id"].(string)
+		return "", s.GuildMemberDelete(guildID, userID)
 	default:
 		return "", fmt.Errorf("discord: unsupported method %q", call.Method)
 	}
