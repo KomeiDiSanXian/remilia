@@ -13,17 +13,18 @@ type accountCollector struct {
 	version  string
 	accounts func() []runtime.AccountStatus
 
-	buildInfo      *prometheus.Desc
-	owned          *prometheus.Desc
-	ready          *prometheus.Desc
-	epoch          *prometheus.Desc
-	pending        *prometheus.Desc
-	ingested       *prometheus.Desc
-	dispatched     *prometheus.Desc
-	handled        *prometheus.Desc
-	handlerErrors  *prometheus.Desc
-	effects        *prometheus.Desc
-	expiredReplies *prometheus.Desc
+	buildInfo       *prometheus.Desc
+	owned           *prometheus.Desc
+	ready           *prometheus.Desc
+	epoch           *prometheus.Desc
+	pending         *prometheus.Desc
+	ingested        *prometheus.Desc
+	dispatched      *prometheus.Desc
+	handled         *prometheus.Desc
+	handlerErrors   *prometheus.Desc
+	effects         *prometheus.Desc
+	expiredReplies  *prometheus.Desc
+	dependencyStale *prometheus.Desc
 }
 
 func newAccountCollector(node, version string, accounts func() []runtime.AccountStatus) *accountCollector {
@@ -98,6 +99,12 @@ func newAccountCollector(node, version string, accounts func() []runtime.Account
 			append(append([]string{}, labels...), "policy"),
 			nil,
 		),
+		dependencyStale: prometheus.NewDesc(
+			"remilia_v2_dependency_stale",
+			"1 when a plugin is bound to a stale cross-scope service generation",
+			append(append([]string{}, labels...), "plugin", "scope", "name"),
+			nil,
+		),
 	}
 }
 
@@ -114,6 +121,7 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.handlerErrors
 	ch <- c.effects
 	ch <- c.expiredReplies
+	ch <- c.dependencyStale
 }
 
 // Collect 实现 prometheus.Collector。
@@ -140,5 +148,13 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.effects, prometheus.CounterValue, float64(st.Events.Effects), labels...)
 		expiredLabels := append(append([]string{}, labels...), string(effect.ReplyPolicyFail))
 		ch <- prometheus.MustNewConstMetric(c.expiredReplies, prometheus.CounterValue, float64(st.ExpiredReplies), expiredLabels...)
+		for _, dep := range st.Dependencies {
+			depLabels := append(append([]string{}, labels...), dep.Plugin, string(dep.Scope), dep.Name)
+			stale := 0.0
+			if dep.Stale {
+				stale = 1
+			}
+			ch <- prometheus.MustNewConstMetric(c.dependencyStale, prometheus.GaugeValue, stale, depLabels...)
+		}
 	}
 }

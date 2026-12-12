@@ -313,9 +313,11 @@ type Manifest struct {
 
 Node 插件如果需要账号行为，只能接收 `AccountRef` 参数，不能持有 Account 实例。
 
-MVP 的跨 scope 依赖在 Account/Node Host 启动时静态解析并注入 `Context.Services`；
-Cluster leader 变更不会热替换已注入的实例。依赖 Cluster 服务的插件应只在
-leader 上启动，或自行订阅 owner/epoch 变化。
+MVP 的跨 scope 依赖在 Host 启动时解析并注入 `Context.Services`；每个 Host incarnation
+有进程内单调递增的 `Generation`，注入值同时记录在 `Context.Generations`。插件可在
+运行期用 `Context.ResolveDep(name)` 重新解析，或用 `Context.DepStale(name)` 检测
+leader/host 替换后的陈旧绑定；`Host.DependencyStatus` 暴露注入/当前 generation 与
+stale 标记，admin/metrics 可见。`DynamicResolver` 在 leader 切换时原子替换 host。
 
 **依赖解析**：`SetupContext.Resolve[T](name)` 在 `Prepare` 期解析并校验作用域；缺失、类型不符、方向非法都返回 error，不 panic；解析结果带 generation，依赖重载后重新解析或重新 `Prepare`。
 

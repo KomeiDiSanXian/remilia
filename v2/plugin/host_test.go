@@ -408,3 +408,137 @@ func TestSetupTimeout(t *testing.T) {
 		t.Fatalf("fast plugin teardown = %d, want 1", torndown)
 	}
 }
+
+func TestHostGenerationLifecycle(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("g", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "g", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	acc := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &acc, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Prepare(ctx); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	g1 := h.Generation()
+	if !g1.Valid() {
+		t.Fatal("generation should be valid after Prepare")
+	}
+	if err := h.Activate(ctx); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	if got := h.Generation(); got != g1 {
+		t.Fatalf("generation changed on Activate: %d -> %d", g1, got)
+	}
+	if err := h.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if got := h.Generation(); got != 0 {
+		t.Fatalf("generation after Stop = %d, want 0", got)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if g2 := h.Generation(); g2 <= g1 {
+		t.Fatalf("restart generation = %d, want > %d", g2, g1)
+	}
+	if err := h.Stop(ctx); err != nil {
+		t.Fatalf("Stop 2: %v", err)
+	}
+}
+
+func TestContextGenerationsAndResolverSwap(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	must := func(f Factory) {
+		t.Helper()
+		if err := reg.Register(f); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	must(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("base", ScopeNode),
+			Setup:    func(*Context) (any, error) { return "base-node", nil },
+		}
+	})
+	var captured *Context
+	must(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("feature", ScopeAccount, "base"),
+			Setup: func(c *Context) (any, error) {
+				captured = c
+				return "feature", nil
+			},
+		}
+	})
+	node1, err := NewHost(HostConfig{Scope: ScopeNode, Registry: reg})
+	if err != nil {
+		t.Fatalf("node1: %v", err)
+	}
+	if err := node1.Start(ctx); err != nil {
+		t.Fatalf("node1 Start: %v", err)
+	}
+	defer node1.Stop(ctx)
+	dyn := &DynamicResolver{}
+	dyn.Set(node1)
+	acc := identityForTest()
+	accHost, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &acc, Registry: reg, Resolver: dyn})
+	if err != nil {
+		t.Fatalf("account host: %v", err)
+	}
+	if err := accHost.Start(ctx); err != nil {
+		t.Fatalf("account Start: %v", err)
+	}
+	defer accHost.Stop(ctx)
+
+	if captured == nil {
+		t.Fatal("Setup did not capture context")
+	}
+	if captured.Generation != accHost.Generation() {
+		t.Fatalf("context generation = %d, host = %d", captured.Generation, accHost.Generation())
+	}
+	if got := captured.Generations["base"]; got != node1.Generation() {
+		t.Fatalf("dep generation = %d, node = %d", got, node1.Generation())
+	}
+	if stale, known := captured.DepStale("base"); !known || stale {
+		t.Fatalf("DepStale = %v/%v, want false/true", stale, known)
+	}
+
+	node2, err := NewHost(HostConfig{Scope: ScopeNode, Registry: reg})
+	if err != nil {
+		t.Fatalf("node2: %v", err)
+	}
+	if err := node2.Start(ctx); err != nil {
+		t.Fatalf("node2 Start: %v", err)
+	}
+	defer node2.Stop(ctx)
+	dyn.Set(node2)
+	if stale, known := captured.DepStale("base"); !known || !stale {
+		t.Fatalf("after swap DepStale = %v/%v, want true/true", stale, known)
+	}
+	inst, ok := captured.ResolveDep("base")
+	if !ok || inst.Value != "base-node" || inst.Generation != node2.Generation() {
+		t.Fatalf("ResolveDep = %+v/%v", inst, ok)
+	}
+
+	status := accHost.DependencyStatus()
+	if len(status) != 1 {
+		t.Fatalf("dependency status = %+v", status)
+	}
+	dep := status[0]
+	if dep.Name != "base" || dep.Scope != ScopeNode || !dep.Stale || !dep.Present {
+		t.Fatalf("dependency status = %+v", dep)
+	}
+	if dep.Injected != node1.Generation() || dep.Current != node2.Generation() {
+		t.Fatalf("generations = %d/%d, want %d/%d", dep.Injected, dep.Current, node1.Generation(), node2.Generation())
+	}
+}
