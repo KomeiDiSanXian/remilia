@@ -2,7 +2,8 @@
 
 > 审计对象：`master`（v2，module `github.com/KomeiDiSanXian/remilia/v2`）与
 > `v1-archived`（tip `430789eb`）。结论以源码为准，不直接采信迁移文档。
-> 性能部分见 [独立性能对照](../05-performance/V1_V2_PARITY_2026-12.md)。
+> 性能部分见 [独立性能对照](../05-performance/V1_V2_PARITY_2026-12.md) 与
+> [pprof 剖析报告](../05-performance/V1_V2_PPROF_2026-12.md)。
 
 ## 0. 结论
 
