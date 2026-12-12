@@ -1,0 +1,732 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/KomeiDiSanXian/remilia/v2/dlq"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
+	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/fsm"
+	"github.com/KomeiDiSanXian/remilia/v2/i18n"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/logbuf"
+	"github.com/KomeiDiSanXian/remilia/v2/observability"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
+	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
+	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
+	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
+	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/satori"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/terminal"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/wechat"
+)
+
+// Deps 是账号构造共享的节点级依赖。
+type Deps struct {
+	Registry *plugin.Registry
+	Resolver plugin.Resolver
+	Logger   *slog.Logger
+	I18n     *i18n.Bundle
+	Logs     *logbuf.Buffer
+}
+
+// newPluginHost 创建账号 Host，并注入专属的进程内事件总线（#180）。
+//
+// node/cluster Host 在 cmd/remilia 中构造；账号 Host 的构造移到这里后，总线
+// 必须仍然由每个 Host 独占：Host 停止时订阅随之退订，不能使用包级共享总线。
+func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
+	if cfg.Bus == nil {
+		cfg.Bus = plugin.NewBus()
+	}
+	return plugin.NewHost(cfg)
+}
+
+// RuntimeOptions 覆盖账号运行时的默认构造（测试/离线工具用）。
+//
+// 生产入口不传任何覆盖，行为与抽取前完全一致。
+type RuntimeOptions struct {
+	// Emitter 覆盖插件可见的 emitter；nil 时使用惰性 Runtime emitter。
+	Emitter effect.Emitter
+	// Outbox 覆盖效果队列；设置后不再构建 sent store/outbox，且由调用方负责关闭。
+	Outbox effect.Outbox
+	// State 覆盖状态存储；设置后不再按配置构建，且由调用方负责关闭。
+	State state.Store
+}
+
+// BuildRuntime 按节点依赖构造单账号运行时（生产路径）。
+func BuildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer) (*runtime.Runtime, error) {
+	return BuildRuntimeWithOptions(ctx, cfg, ac, Deps{
+		Registry: registry,
+		Resolver: resolver,
+		Logger:   logger,
+		I18n:     bundle,
+		Logs:     logs,
+	}, RuntimeOptions{})
+}
+
+// BuildRuntimeWithOptions 是 BuildRuntime 的可覆盖版本。
+func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps, opts RuntimeOptions) (*runtime.Runtime, error) {
+	account := ac.AccountRef()
+	source, codec, sink, err := BuildTransport(ac)
+	if err != nil {
+		return nil, err
+	}
+	sp, closeSpool, err := BuildSpool(ctx, cfg, ac)
+	if err != nil {
+		return nil, err
+	}
+
+	dedup, closeDedup, err := BuildDedup(ctx, cfg)
+	if err != nil {
+		_ = closeSpool()
+		return nil, err
+	}
+
+	st := opts.State
+	closeState := func() error { return nil }
+	if st == nil {
+		st, closeState, err = BuildState(ctx, cfg, ac)
+		if err != nil {
+			_ = closeDedup()
+			_ = closeSpool()
+			return nil, err
+		}
+	}
+	// 共享后端（Redis）必须按账号隔离 namespace；文件后端多一层前缀也无害。
+	st = state.Scoped(st, account.Key())
+
+	deadLetter, closeDLQ, err := BuildDLQ(cfg, ac)
+	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+
+	eng := engine.New()
+	fsmMgr := fsm.New(st)
+	sched := scheduler.New(scheduler.WithOnError(func(name string, err error) {
+		log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
+	}))
+	emitter := opts.Emitter
+	var lazy *lazyEmitter
+	if emitter == nil {
+		lazy = &lazyEmitter{}
+		emitter = lazy
+	}
+	host, err := newPluginHost(plugin.HostConfig{
+		Scope:     plugin.ScopeAccount,
+		Account:   &account,
+		Registry:  deps.Registry,
+		Resolver:  deps.Resolver,
+		Emitter:   emitter,
+		Engine:    eng,
+		State:     st,
+		FSM:       fsmMgr,
+		Scheduler: sched,
+		I18n:      deps.I18n,
+		Logs:      deps.Logs,
+		Config:    cfg.Plugins,
+		Services:  map[string]any{"platform": source},
+		Disabled:  cfg.DisabledPlugins(),
+		Logger:    deps.Logger,
+	})
+	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+	if err := fsmMgr.Attach(eng); err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+
+	replyPolicy := effect.ReplyPolicy(ac.ReplyPolicy)
+	if replyPolicy == "" {
+		replyPolicy = effect.ReplyPolicyFail
+	}
+	outbox := opts.Outbox
+	// 覆盖的 outbox 由调用方负责关闭；默认构建的交给 runtime 关闭。
+	closeOutbox := opts.Outbox == nil
+	closeSent := func() error { return nil }
+	if outbox == nil {
+		var err error
+		sentStore, closeSentFn, err := BuildSentStore(ctx, cfg)
+		if err != nil {
+			_ = closeState()
+			_ = closeDLQ()
+			_ = closeDedup()
+			_ = closeSpool()
+			return nil, fmt.Errorf("sent store: %w", err)
+		}
+		closeSent = closeSentFn
+		send := func(ctx context.Context, e effect.Effect) error {
+			ctx, span := observability.StartEffectSpan(ctx, e,
+				attribute.String("account.key", account.Key()))
+			defer span.End()
+			cmd, err := codec.Encode(e)
+			if err != nil {
+				span.RecordError(err)
+				return err
+			}
+			_, err = sink.Send(ctx, cmd)
+			if err != nil {
+				span.RecordError(err)
+			}
+			return err
+		}
+		send = effect.DedupSend(sentStore, send, 24*time.Hour)
+		onError := func(e effect.Effect, err error) {
+			log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
+		}
+		onDeadLetter := func(e effect.Effect, err error) {
+			log.Printf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
+		}
+
+		switch cfg.HA.Outbox.Backend {
+		case "redis":
+			outbox, err = redisoutbox.Open(ctx, redisoutbox.Config{
+				Account:      account,
+				ReplyPolicy:  replyPolicy,
+				Addr:         cfg.HA.Outbox.Addr,
+				Username:     cfg.HA.Lease.Username,
+				Password:     cfg.HA.Lease.Password,
+				Workers:      8,
+				MaxAttempts:  3,
+				RetryDelay:   time.Second,
+				Send:         send,
+				OnError:      onError,
+				OnDeadLetter: onDeadLetter,
+			})
+		default:
+			outbox, err = fileoutbox.Open(ctx, fileoutbox.Config{
+				Dir:          ac.OutboxDir,
+				ReplyPolicy:  replyPolicy,
+				Workers:      8,
+				QueueSize:    256,
+				MaxAttempts:  3,
+				RetryDelay:   200 * time.Millisecond,
+				Send:         send,
+				OnError:      onError,
+				OnDeadLetter: onDeadLetter,
+			})
+		}
+		if err != nil {
+			_ = host.Stop(context.Background())
+			_ = closeSent()
+			_ = closeState()
+			_ = closeDLQ()
+			_ = closeDedup()
+			_ = closeSpool()
+			return nil, err
+		}
+	}
+
+	replay := true
+	rt, err := runtime.New(runtime.Config{
+		Account:           account,
+		Sources:           []transport.Source{source},
+		Codec:             codec,
+		Spool:             sp,
+		Outbox:            outbox,
+		Handler:           eng,
+		Dedup:             dedup,
+		ReplyPolicy:       replyPolicy,
+		Dependencies:      host.DependencyStatus,
+		Lifecycle:         &accountLifecycle{host: host, sched: sched},
+		ChatWorkers:       16,
+		ChatQueueSize:     64,
+		DispatchQueueSize: 1024,
+		ReplayOnStart:     &replay,
+		CloseOutbox:       closeOutbox,
+		DeadLetter:        deadLetter,
+		OnStop: func(ctx context.Context) error {
+			spoolErr := closeSpool()
+			dedupErr := closeDedup()
+			sentErr := closeSent()
+			stateErr := closeState()
+			dlqErr := closeDLQ()
+			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
+		},
+		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
+	})
+	if err != nil {
+		if closeOutbox && outbox != nil {
+			_ = outbox.Close(context.Background())
+		}
+		_ = host.Stop(context.Background())
+		_ = closeSent()
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+	if err := rt.Prepare(ctx); err != nil {
+		if closeOutbox && outbox != nil {
+			_ = outbox.Close(context.Background())
+		}
+		_ = host.Stop(context.Background())
+		_ = closeSent()
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+	if lazy != nil {
+		lazy.Set(rt)
+	}
+	return rt, nil
+}
+
+// BuildState 按配置构建账号状态存储。
+func BuildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
+	switch cfg.State.Backend {
+	case "file":
+		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir, MaxEntries: cfg.State.MaxEntries})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, func() error { return nil }, nil
+	case "sqlite":
+		path := cfg.State.Dir
+		if path != "" {
+			path = filepath.Join(path, ac.Tenant, ac.Platform, ac.Account, "state.db")
+		} else {
+			path = filepath.Join(ac.StateDir, "state.db")
+		}
+		s, err := sqlitestore.Open(sqlitestore.Config{Path: path})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	case "redis":
+		addr := cfg.State.Addr
+		if addr == "" {
+			addr = cfg.HA.Spool.Addr
+		}
+		if addr == "" {
+			addr = cfg.HA.Lease.Addr
+		}
+		if addr == "" {
+			addr = cfg.HA.Outbox.Addr
+		}
+		s, err := redisstore.Open(ctx, redisstore.Config{
+			Addr:     addr,
+			Username: cfg.HA.Lease.Username,
+			Password: cfg.HA.Lease.Password,
+			Prefix:   "state:",
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	default:
+		return state.NewMemory(), func() error { return nil }, nil
+	}
+}
+
+// BuildDedup 按配置构建 worker-side claim 存储。
+func BuildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() error, error) {
+	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" {
+		return state.NewMemoryDedup(), func() error { return nil }, nil
+	}
+	addr := cfg.HA.Spool.Addr
+	if addr == "" {
+		addr = cfg.HA.Lease.Addr
+	}
+	s, err := redisdedup.Open(ctx, redisdedup.Config{
+		Addr:     addr,
+		Username: cfg.HA.Lease.Username,
+		Password: cfg.HA.Lease.Password,
+		Prefix:   "dedup:",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, s.Close, nil
+}
+
+// BuildSentStore 按配置构建出站去重存储。
+func BuildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() error, error) {
+	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" && cfg.HA.Outbox.Backend != "redis" {
+		return state.NewMemorySent(), func() error { return nil }, nil
+	}
+	// #270：file outbox 的 addr 不参与后端选择，不能让残留的 localhost 地址
+	// 在 node 模式里把 sent 去重状态带到本地 Redis。
+	addr := ""
+	if cfg.HA.Outbox.Backend == "redis" {
+		addr = cfg.HA.Outbox.Addr
+	}
+	if addr == "" {
+		addr = cfg.HA.Spool.Addr
+	}
+	if addr == "" {
+		addr = cfg.HA.Lease.Addr
+	}
+	s, err := redissent.Open(ctx, redissent.Config{
+		Addr:     addr,
+		Username: cfg.HA.Lease.Username,
+		Password: cfg.HA.Lease.Password,
+		Prefix:   "sent:",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, s.Close, nil
+}
+
+// BuildSpool 按配置构建入口 spool。
+func BuildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool, func() error, error) {
+	switch cfg.HA.Spool.Backend {
+	case "wal":
+		if err := os.MkdirAll(filepath.Dir(ac.SpoolDir), 0o755); err != nil {
+			return nil, nil, err
+		}
+		s, err := wal.OpenConfig(wal.Config{
+			Dir:              ac.SpoolDir,
+			HistoryRetention: Duration(cfg.HA.Spool.HistoryRetention),
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	case "redis":
+		s, err := redisstream.Open(ctx, redisstream.Config{
+			Account: ac.AccountRef(),
+			Addr:    cfg.HA.Spool.Addr,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported spool backend %q", cfg.HA.Spool.Backend)
+	}
+}
+
+// BuildTransport 按平台构建账号的 Source/Codec/Sink。
+//
+// 构造过程不连接平台，也不发起任何网络请求。
+func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transport.Sink, error) {
+	account := ac.AccountRef()
+	switch ac.Platform {
+	case "onebot":
+		a, err := onebot.New(onebot.Config{
+			Account:     account,
+			Mode:        ac.OneBot.Mode,
+			ListenAddr:  ac.OneBot.Listen,
+			WSURL:       ac.OneBot.WSURL,
+			APIURL:      ac.OneBot.APIURL,
+			Secret:      ac.OneBot.Secret,
+			Path:        ac.OneBot.Path,
+			AccessToken: ac.OneBot.Token,
+			APITimeout:  10 * time.Second,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "telegram":
+		a, err := telegram.New(telegram.Config{
+			Account:       account,
+			Token:         ac.Telegram.Token,
+			BaseURL:       ac.Telegram.BaseURL,
+			Mode:          ac.Telegram.Mode,
+			ListenAddr:    ac.Telegram.Listen,
+			Path:          ac.Telegram.Path,
+			WebhookSecret: ac.Telegram.WebhookSecret,
+			PollTimeout:   Duration(ac.Telegram.PollTimeout),
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "milky":
+		a, err := milky.New(milky.Config{
+			Account:     account,
+			BaseURL:     ac.Milky.BaseURL,
+			AccessToken: ac.Milky.AccessToken,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "satori":
+		a, err := satori.New(satori.Config{
+			Account:    account,
+			ServerURL:  ac.Satori.ServerURL,
+			Token:      ac.Satori.Token,
+			Version:    ac.Satori.Version,
+			Mode:       ac.Satori.Mode,
+			ListenAddr: ac.Satori.Listen,
+			Path:       ac.Satori.Path,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "discord":
+		a, err := discord.New(discord.Config{
+			Account:    account,
+			Token:      ac.Discord.Token,
+			Mode:       ac.Discord.Mode,
+			ListenAddr: ac.Discord.Listen,
+			Path:       ac.Discord.Path,
+			PublicKey:  ac.Discord.PublicKey,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "qq":
+		a, err := qq.New(qq.Config{
+			Account:    account,
+			AppID:      ac.QQ.AppID,
+			AppSecret:  ac.QQ.AppSecret,
+			Mode:       ac.QQ.Mode,
+			BaseURL:    ac.QQ.BaseURL,
+			TokenURL:   ac.QQ.TokenURL,
+			ListenAddr: ac.QQ.Listen,
+			Path:       ac.QQ.Path,
+			Intents:    ac.QQ.Intents,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "wechat":
+		a, err := wechat.New(wechat.Config{
+			Account:        account,
+			BotID:          ac.WeChat.BotID,
+			Mode:           ac.WeChat.Mode,
+			Secret:         ac.WeChat.Secret,
+			Token:          ac.WeChat.Token,
+			EncodingAESKey: ac.WeChat.EncodingAESKey,
+			Endpoint:       ac.WeChat.Endpoint,
+			ListenAddr:     ac.WeChat.Listen,
+			Path:           ac.WeChat.Path,
+			ReconnectDelay: Duration(ac.WeChat.ReconnectDelay),
+			MaxReconnect:   ac.WeChat.MaxReconnect,
+			DialTimeout:    Duration(ac.WeChat.DialTimeout),
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "terminal":
+		a, err := terminal.New(terminal.Config{
+			Account: account,
+			ChatID:  ac.Terminal.ChatID,
+			Prompt:  ac.Terminal.Prompt,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	default:
+		return nil, nil, nil, fmt.Errorf("unsupported platform %q", ac.Platform)
+	}
+}
+
+// BuildCodec 只构造账号的 Codec；不连接、不发送。
+func BuildCodec(ac AccountConfig) (transport.Codec, error) {
+	_, codec, _, err := BuildTransport(ac)
+	return codec, err
+}
+
+// BuildDLQ 构建 handler 死信追加器；未启用时返回 no-op closer。
+func BuildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event, error) error, func() error, error) {
+	dir := cfg.AccountDLQDir(ac)
+	if dir == "" {
+		return nil, func() error { return nil }, nil
+	}
+	f, err := dlq.Open(filepath.Join(dir, "handler.jsonl"))
+	if err != nil {
+		// #208：失败时也要返回可调用的 closer。buildRuntime 的错误清理路径会直接
+		// 调用 closeDLQ()；返回 nil 会让 nil 函数调用 panic，掩盖真正的配置错误。
+		return nil, func() error { return nil }, err
+	}
+	return f.Append, f.Close, nil
+}
+
+// OfflineOptions 是离线（回放）账号构造选项。
+type OfflineOptions struct {
+	// Emitter 是记录型 emitter（必填）；所有 effect 都会进入它而不是平台。
+	Emitter effect.Emitter
+	// State 覆盖状态存储；nil 时使用进程内 memory store（不读生产状态）。
+	State state.Store
+	// Codec 覆盖编解码器；nil 时按账号平台构造。
+	Codec transport.Codec
+	// Clock 是 engine TTL/one-shot 判定时钟；nil 时使用 time.Now。
+	Clock func() time.Time
+}
+
+// OfflineAccount 是仅供离线回放使用的账号构造结果。
+//
+// 它只 Prepare 插件（注册 matcher），不 Activate：scheduler 不启动、插件
+// 定时器不运行、没有 source/sink/outbox，也不会注入平台 service。
+type OfflineAccount struct {
+	Account   identity.AccountRef
+	Engine    *engine.Engine
+	Host      *plugin.Host
+	FSM       *fsm.Manager
+	Scheduler *scheduler.Scheduler
+	Codec     transport.Codec
+}
+
+// BuildOffline 构造离线回放账号（#231）。
+func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps, opts OfflineOptions) (*OfflineAccount, error) {
+	if opts.Emitter == nil {
+		return nil, errors.New("app: offline emitter is required")
+	}
+	account := ac.AccountRef()
+	st := opts.State
+	if st == nil {
+		st = state.NewMemory()
+	}
+	st = state.Scoped(st, account.Key())
+	codec := opts.Codec
+	if codec == nil {
+		var err error
+		codec, err = BuildCodec(ac)
+		if err != nil {
+			return nil, err
+		}
+	}
+	eng := engine.New()
+	if opts.Clock != nil {
+		eng.SetClock(opts.Clock)
+	}
+	fsmMgr := fsm.New(st)
+	if opts.Clock != nil {
+		fsmMgr.SetClock(opts.Clock)
+	}
+	sched := scheduler.New()
+	host, err := newPluginHost(plugin.HostConfig{
+		Scope:     plugin.ScopeAccount,
+		Account:   &account,
+		Registry:  deps.Registry,
+		Resolver:  deps.Resolver,
+		Emitter:   opts.Emitter,
+		Engine:    eng,
+		State:     st,
+		FSM:       fsmMgr,
+		Scheduler: sched,
+		I18n:      deps.I18n,
+		Logs:      deps.Logs,
+		Config:    cfg.Plugins,
+		Disabled:  cfg.DisabledPlugins(),
+		Logger:    deps.Logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := fsmMgr.Attach(eng); err != nil {
+		_ = host.Stop(context.Background())
+		return nil, err
+	}
+	if err := host.Prepare(ctx); err != nil {
+		_ = host.Stop(context.Background())
+		return nil, fmt.Errorf("plugin prepare: %w", err)
+	}
+	return &OfflineAccount{
+		Account:   account,
+		Engine:    eng,
+		Host:      host,
+		FSM:       fsmMgr,
+		Scheduler: sched,
+		Codec:     codec,
+	}, nil
+}
+
+// Close 逆序拆除离线账号；不触碰 spool/outbox/生产状态。
+func (a *OfflineAccount) Close(ctx context.Context) error {
+	if a == nil || a.Host == nil {
+		return nil
+	}
+	return a.Host.Stop(ctx)
+}
+
+// accountLifecycle 把插件 Host 与账号级 scheduler 绑定到租约生命周期：
+// Prepare 只构造；Activate（拿到租约后）才启动定时任务。
+type accountLifecycle struct {
+	host  *plugin.Host
+	sched *scheduler.Scheduler
+}
+
+func (l *accountLifecycle) Prepare(ctx context.Context) error {
+	return l.host.Prepare(ctx)
+}
+
+func (l *accountLifecycle) Activate(ctx context.Context) error {
+	if err := l.host.Activate(ctx); err != nil {
+		return err
+	}
+	if err := l.sched.Start(); err != nil {
+		_ = l.host.Stop(ctx)
+		return err
+	}
+	return nil
+}
+
+func (l *accountLifecycle) Stop(ctx context.Context) error {
+	schedErr := l.sched.Stop(ctx)
+	hostErr := l.host.Stop(ctx)
+	return errors.Join(schedErr, hostErr)
+}
+
+// lazyEmitter 允许插件在 Runtime 创建前拿到 Emitter，Runtime 就绪后再绑定。
+type lazyEmitter struct {
+	mu     sync.RWMutex
+	target effect.Emitter
+}
+
+func (l *lazyEmitter) Set(e effect.Emitter) {
+	l.mu.Lock()
+	l.target = e
+	l.mu.Unlock()
+}
+
+func (l *lazyEmitter) Emit(ctx context.Context, e effect.Effect) error {
+	l.mu.RLock()
+	target := l.target
+	l.mu.RUnlock()
+	if target == nil {
+		return runtime.ErrNotActive
+	}
+	return target.Emit(ctx, e)
+}

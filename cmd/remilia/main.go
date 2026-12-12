@@ -11,48 +11,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/acl"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/admin"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/antispam"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/auditlog"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/dice"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/jobs"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/lang"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/logviewer"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/moderation"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/ping"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/pluginctrl"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/remind"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/stats"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/subscription"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/verifycode"
-	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/all"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
-	"github.com/KomeiDiSanXian/remilia/v2/dlq"
-	"github.com/KomeiDiSanXian/remilia/v2/effect"
-	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
-	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
-	"github.com/KomeiDiSanXian/remilia/v2/engine"
-	"github.com/KomeiDiSanXian/remilia/v2/event"
-	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/logbuf"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/etcdlease"
@@ -62,25 +29,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
-	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
-	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
-	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
-	"github.com/KomeiDiSanXian/remilia/v2/state"
-	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
-	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
-	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
-	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
-	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/satori"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/terminal"
-	"github.com/KomeiDiSanXian/remilia/v2/transport/wechat"
 )
 
 func main() {
@@ -217,7 +165,7 @@ func run() error {
 	byKey := make(map[string]AccountConfig, len(cfg.Accounts))
 	accounts := make([]identity.AccountRef, 0, len(cfg.Accounts))
 	for _, a := range cfg.Accounts {
-		ref := a.accountRef()
+		ref := a.AccountRef()
 		byKey[ref.Key()] = a
 		accounts = append(accounts, ref)
 	}
@@ -237,7 +185,7 @@ func run() error {
 		Registry: registry,
 		Resolver: clusterResolver,
 		Config:   cfg.Plugins,
-		Disabled: cfg.disabledPlugins(),
+		Disabled: cfg.DisabledPlugins(),
 		Logger:   logger,
 		I18n:     bundle,
 		Logs:     logs,
@@ -268,7 +216,7 @@ func run() error {
 					Scope:    plugin.ScopeCluster,
 					Registry: registry,
 					Config:   cfg.Plugins,
-					Disabled: cfg.disabledPlugins(),
+					Disabled: cfg.DisabledPlugins(),
 					Logger:   logger,
 					I18n:     bundle,
 					Logs:     logs,
@@ -407,9 +355,12 @@ func run() error {
 }
 
 // builtinRegistry 注册 distribution 附带的内置插件；run 与 doctor 共用同一份清单。
+//
+// 清单由 builtin/all 统一维护，remilia-replay 也复用它，避免生产与离线回放
+// 看到的插件集合漂移。
 func builtinRegistry() (*plugin.Registry, error) {
 	registry := plugin.NewRegistry()
-	for _, factory := range builtinFactories() {
+	for _, factory := range all.Factories() {
 		if err := registry.Register(factory); err != nil {
 			return nil, fmt.Errorf("plugin register: %w", err)
 		}
@@ -417,41 +368,10 @@ func builtinRegistry() (*plugin.Registry, error) {
 	return registry, nil
 }
 
-// builtinFactories 返回内置插件工厂；新增内置插件时只需改这里。
-func builtinFactories() []plugin.Factory {
-	return []plugin.Factory{
-		about.New,
-		acl.New,
-		admin.New,
-		antispam.New,
-		auditlog.New,
-		autoresponder.New,
-		broadcast.New,
-		customcommands.New,
-		dice.New,
-		help.New,
-		jobs.New,
-		keywordfilter.New,
-		lang.New,
-		logviewer.New,
-		messagelog.New,
-		moderation.New,
-		permission.New,
-		ping.New,
-		pluginctrl.New,
-		remind.New,
-		stats.New,
-		subscription.New,
-		verifycode.New,
-		welcome.New,
-	}
-}
-
 // newPluginRegistry 保留给配置名回归测试；等价于 builtinRegistry。
 func newPluginRegistry() (*plugin.Registry, error) {
 	return builtinRegistry()
 }
-
 func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error, error) {
 	switch cfg.HA.Lease.Backend {
 	case "memory":
@@ -514,353 +434,9 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 }
 
 func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer) (*runtime.Runtime, error) {
-	account := ac.accountRef()
-	source, codec, sink, err := buildTransport(ac)
-	if err != nil {
-		return nil, err
-	}
-	sp, closeSpool, err := buildSpool(ctx, cfg, ac)
-	if err != nil {
-		return nil, err
-	}
-
-	dedup, closeDedup, err := buildDedup(ctx, cfg)
-	if err != nil {
-		_ = closeSpool()
-		return nil, err
-	}
-
-	st, closeState, err := buildState(ctx, cfg, ac)
-	if err != nil {
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-	// 共享后端（Redis）必须按账号隔离 namespace；文件后端多一层前缀也无害。
-	st = state.Scoped(st, account.Key())
-
-	deadLetter, closeDLQ, err := buildDLQ(cfg, ac)
-	if err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-
-	eng := engine.New()
-	fsmMgr := fsm.New(st)
-	sched := scheduler.New(scheduler.WithOnError(func(name string, err error) {
-		log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
-	}))
-	emitter := &lazyEmitter{}
-	host, err := newPluginHost(plugin.HostConfig{
-		Scope:     plugin.ScopeAccount,
-		Account:   &account,
-		Registry:  registry,
-		Resolver:  resolver,
-		Emitter:   emitter,
-		Engine:    eng,
-		State:     st,
-		FSM:       fsmMgr,
-		Scheduler: sched,
-		I18n:      bundle,
-		Logs:      logs,
-		Config:    cfg.Plugins,
-		Services:  map[string]any{"platform": source},
-		Disabled:  cfg.disabledPlugins(),
-		Logger:    logger,
-	})
-	if err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-	if err := fsmMgr.Attach(eng); err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-
-	sentStore, closeSent, err := buildSentStore(ctx, cfg)
-	if err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, fmt.Errorf("sent store: %w", err)
-	}
-	send := func(ctx context.Context, e effect.Effect) error {
-		ctx, span := observability.StartEffectSpan(ctx, e,
-			attribute.String("account.key", account.Key()))
-		defer span.End()
-		cmd, err := codec.Encode(e)
-		if err != nil {
-			span.RecordError(err)
-			return err
-		}
-		_, err = sink.Send(ctx, cmd)
-		if err != nil {
-			span.RecordError(err)
-		}
-		return err
-	}
-	send = effect.DedupSend(sentStore, send, 24*time.Hour)
-	onError := func(e effect.Effect, err error) {
-		log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
-	}
-	onDeadLetter := func(e effect.Effect, err error) {
-		log.Printf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
-	}
-
-	var outbox effect.Outbox
-	replyPolicy := effect.ReplyPolicy(ac.ReplyPolicy)
-	if replyPolicy == "" {
-		replyPolicy = effect.ReplyPolicyFail
-	}
-	switch cfg.HA.Outbox.Backend {
-	case "redis":
-		outbox, err = redisoutbox.Open(ctx, redisoutbox.Config{
-			Account:      account,
-			ReplyPolicy:  replyPolicy,
-			Addr:         cfg.HA.Outbox.Addr,
-			Username:     cfg.HA.Lease.Username,
-			Password:     cfg.HA.Lease.Password,
-			Workers:      8,
-			MaxAttempts:  3,
-			RetryDelay:   time.Second,
-			Send:         send,
-			OnError:      onError,
-			OnDeadLetter: onDeadLetter,
-		})
-	default:
-		outbox, err = fileoutbox.Open(ctx, fileoutbox.Config{
-			Dir:          ac.OutboxDir,
-			ReplyPolicy:  replyPolicy,
-			Workers:      8,
-			QueueSize:    256,
-			MaxAttempts:  3,
-			RetryDelay:   200 * time.Millisecond,
-			Send:         send,
-			OnError:      onError,
-			OnDeadLetter: onDeadLetter,
-		})
-	}
-	if err != nil {
-		_ = host.Stop(context.Background())
-		_ = closeSent()
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-
-	replay := true
-	rt, err := runtime.New(runtime.Config{
-		Account:           account,
-		Sources:           []transport.Source{source},
-		Codec:             codec,
-		Spool:             sp,
-		Outbox:            outbox,
-		Handler:           eng,
-		Dedup:             dedup,
-		ReplyPolicy:       replyPolicy,
-		Dependencies:      host.DependencyStatus,
-		Lifecycle:         &accountLifecycle{host: host, sched: sched},
-		ChatWorkers:       16,
-		ChatQueueSize:     64,
-		DispatchQueueSize: 1024,
-		ReplayOnStart:     &replay,
-		CloseOutbox:       true,
-		DeadLetter:        deadLetter,
-		OnStop: func(ctx context.Context) error {
-			spoolErr := closeSpool()
-			dedupErr := closeDedup()
-			sentErr := closeSent()
-			stateErr := closeState()
-			dlqErr := closeDLQ()
-			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
-		},
-		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
-	})
-	if err != nil {
-		_ = outbox.Close(context.Background())
-		_ = host.Stop(context.Background())
-		_ = closeSent()
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-	if err := rt.Prepare(ctx); err != nil {
-		_ = outbox.Close(context.Background())
-		_ = host.Stop(context.Background())
-		_ = closeSent()
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
-	}
-	emitter.Set(rt)
-	return rt, nil
+	return app.BuildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs)
 }
 
-func buildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
-	switch cfg.State.Backend {
-	case "file":
-		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir, MaxEntries: cfg.State.MaxEntries})
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, func() error { return nil }, nil
-	case "sqlite":
-		path := cfg.State.Dir
-		if path != "" {
-			path = filepath.Join(path, ac.Tenant, ac.Platform, ac.Account, "state.db")
-		} else {
-			path = filepath.Join(ac.StateDir, "state.db")
-		}
-		s, err := sqlitestore.Open(sqlitestore.Config{Path: path})
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, s.Close, nil
-	case "redis":
-		addr := cfg.State.Addr
-		if addr == "" {
-			addr = cfg.HA.Spool.Addr
-		}
-		if addr == "" {
-			addr = cfg.HA.Lease.Addr
-		}
-		if addr == "" {
-			addr = cfg.HA.Outbox.Addr
-		}
-		s, err := redisstore.Open(ctx, redisstore.Config{
-			Addr:     addr,
-			Username: cfg.HA.Lease.Username,
-			Password: cfg.HA.Lease.Password,
-			Prefix:   "state:",
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, s.Close, nil
-	default:
-		return state.NewMemory(), func() error { return nil }, nil
-	}
-}
-
-func buildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() error, error) {
-	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" {
-		return state.NewMemoryDedup(), func() error { return nil }, nil
-	}
-	addr := cfg.HA.Spool.Addr
-	if addr == "" {
-		addr = cfg.HA.Lease.Addr
-	}
-	s, err := redisdedup.Open(ctx, redisdedup.Config{
-		Addr:     addr,
-		Username: cfg.HA.Lease.Username,
-		Password: cfg.HA.Lease.Password,
-		Prefix:   "dedup:",
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return s, s.Close, nil
-}
-
-func buildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() error, error) {
-	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" && cfg.HA.Outbox.Backend != "redis" {
-		return state.NewMemorySent(), func() error { return nil }, nil
-	}
-	// #270：file outbox 的 addr 不参与后端选择，不能让残留的 localhost 地址
-	// 在 node 模式里把 sent 去重状态带到本机 Redis。
-	addr := ""
-	if cfg.HA.Outbox.Backend == "redis" {
-		addr = cfg.HA.Outbox.Addr
-	}
-	if addr == "" {
-		addr = cfg.HA.Spool.Addr
-	}
-	if addr == "" {
-		addr = cfg.HA.Lease.Addr
-	}
-	s, err := redissent.Open(ctx, redissent.Config{
-		Addr:     addr,
-		Username: cfg.HA.Lease.Username,
-		Password: cfg.HA.Lease.Password,
-		Prefix:   "sent:",
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return s, s.Close, nil
-}
-
-func buildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool, func() error, error) {
-	switch cfg.HA.Spool.Backend {
-	case "wal":
-		if err := os.MkdirAll(filepath.Dir(ac.SpoolDir), 0o755); err != nil {
-			return nil, nil, err
-		}
-		s, err := wal.Open(ac.SpoolDir)
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, s.Close, nil
-	case "redis":
-		s, err := redisstream.Open(ctx, redisstream.Config{
-			Account: ac.accountRef(),
-			Addr:    cfg.HA.Spool.Addr,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, s.Close, nil
-	default:
-		return nil, nil, fmt.Errorf("unsupported spool backend %q", cfg.HA.Spool.Backend)
-	}
-}
-
-// accountLifecycle 把插件 Host 与账号级 scheduler 绑定到租约生命周期：
-// Prepare 只构造；Activate（拿到租约后）才启动定时任务。
-type accountLifecycle struct {
-	host  *plugin.Host
-	sched *scheduler.Scheduler
-}
-
-func (l *accountLifecycle) Prepare(ctx context.Context) error {
-	return l.host.Prepare(ctx)
-}
-
-func (l *accountLifecycle) Activate(ctx context.Context) error {
-	if err := l.host.Activate(ctx); err != nil {
-		return err
-	}
-	if err := l.sched.Start(); err != nil {
-		_ = l.host.Stop(ctx)
-		return err
-	}
-	return nil
-}
-
-func (l *accountLifecycle) Stop(ctx context.Context) error {
-	schedErr := l.sched.Stop(ctx)
-	hostErr := l.host.Stop(ctx)
-	return errors.Join(schedErr, hostErr)
-}
-
-// readyFunc 返回 /readyz 的判定：本节点持有的账号必须全部 ready 且无 stale 依赖；
-// 未持有任何账号的 standby 节点视为 ready（随时可接管）。
 func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
 	return func(context.Context) error {
 		for _, st := range mgr.Status() {
@@ -876,161 +452,4 @@ func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
 		}
 		return nil
 	}
-}
-
-func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transport.Sink, error) {
-	account := ac.accountRef()
-	switch ac.Platform {
-	case "onebot":
-		a, err := onebot.New(onebot.Config{
-			Account:     account,
-			Mode:        ac.OneBot.Mode,
-			ListenAddr:  ac.OneBot.Listen,
-			WSURL:       ac.OneBot.WSURL,
-			APIURL:      ac.OneBot.APIURL,
-			Secret:      ac.OneBot.Secret,
-			Path:        ac.OneBot.Path,
-			AccessToken: ac.OneBot.Token,
-			APITimeout:  10 * time.Second,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "telegram":
-		a, err := telegram.New(telegram.Config{
-			Account:       account,
-			Token:         ac.Telegram.Token,
-			BaseURL:       ac.Telegram.BaseURL,
-			Mode:          ac.Telegram.Mode,
-			ListenAddr:    ac.Telegram.Listen,
-			Path:          ac.Telegram.Path,
-			WebhookSecret: ac.Telegram.WebhookSecret,
-			PollTimeout:   duration(ac.Telegram.PollTimeout),
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "milky":
-		a, err := milky.New(milky.Config{
-			Account:     account,
-			BaseURL:     ac.Milky.BaseURL,
-			AccessToken: ac.Milky.AccessToken,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "satori":
-		a, err := satori.New(satori.Config{
-			Account:    account,
-			ServerURL:  ac.Satori.ServerURL,
-			Token:      ac.Satori.Token,
-			Version:    ac.Satori.Version,
-			Mode:       ac.Satori.Mode,
-			ListenAddr: ac.Satori.Listen,
-			Path:       ac.Satori.Path,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "discord":
-		a, err := discord.New(discord.Config{
-			Account:    account,
-			Token:      ac.Discord.Token,
-			Mode:       ac.Discord.Mode,
-			ListenAddr: ac.Discord.Listen,
-			Path:       ac.Discord.Path,
-			PublicKey:  ac.Discord.PublicKey,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "qq":
-		a, err := qq.New(qq.Config{
-			Account:    account,
-			AppID:      ac.QQ.AppID,
-			AppSecret:  ac.QQ.AppSecret,
-			Mode:       ac.QQ.Mode,
-			BaseURL:    ac.QQ.BaseURL,
-			TokenURL:   ac.QQ.TokenURL,
-			ListenAddr: ac.QQ.Listen,
-			Path:       ac.QQ.Path,
-			Intents:    ac.QQ.Intents,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "wechat":
-		a, err := wechat.New(wechat.Config{
-			Account:        account,
-			BotID:          ac.WeChat.BotID,
-			Mode:           ac.WeChat.Mode,
-			Secret:         ac.WeChat.Secret,
-			Token:          ac.WeChat.Token,
-			EncodingAESKey: ac.WeChat.EncodingAESKey,
-			Endpoint:       ac.WeChat.Endpoint,
-			ListenAddr:     ac.WeChat.Listen,
-			Path:           ac.WeChat.Path,
-			ReconnectDelay: duration(ac.WeChat.ReconnectDelay),
-			MaxReconnect:   ac.WeChat.MaxReconnect,
-			DialTimeout:    duration(ac.WeChat.DialTimeout),
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	case "terminal":
-		a, err := terminal.New(terminal.Config{
-			Account: account,
-			ChatID:  ac.Terminal.ChatID,
-			Prompt:  ac.Terminal.Prompt,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return a, a, a, nil
-	default:
-		return nil, nil, nil, fmt.Errorf("unsupported platform %q", ac.Platform)
-	}
-}
-
-func buildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event, error) error, func() error, error) {
-	dir := cfg.accountDLQDir(ac)
-	if dir == "" {
-		return nil, func() error { return nil }, nil
-	}
-	f, err := dlq.Open(filepath.Join(dir, "handler.jsonl"))
-	if err != nil {
-		// #208：失败时也要返回可调用的 closer。buildRuntime 的错误清理路径会直接
-		// 调用 closeDLQ()；返回 nil 会让 nil 函数调用 panic，掩盖真正的配置错误。
-		return nil, func() error { return nil }, err
-	}
-	return f.Append, f.Close, nil
-}
-
-// lazyEmitter 允许插件在 Runtime 创建前拿到 Emitter，Runtime 就绪后再绑定。
-type lazyEmitter struct {
-	mu     sync.RWMutex
-	target effect.Emitter
-}
-
-func (l *lazyEmitter) Set(e effect.Emitter) {
-	l.mu.Lock()
-	l.target = e
-	l.mu.Unlock()
-}
-
-func (l *lazyEmitter) Emit(ctx context.Context, e effect.Effect) error {
-	l.mu.RLock()
-	target := l.target
-	l.mu.RUnlock()
-	if target == nil {
-		return runtime.ErrNotActive
-	}
-	return target.Emit(ctx, e)
 }

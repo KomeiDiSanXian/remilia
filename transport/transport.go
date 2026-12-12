@@ -38,6 +38,11 @@ type Delivery struct {
 	Pos     Pos      `json:"pos,omitempty"`
 	Raw     RawEvent `json:"raw"`
 	Cursor  *Cursor  `json:"cursor,omitempty"`
+	// ReceivedAt 是 spool 首次持久化这条记录的墙钟时间（UTC）。
+	//
+	// 它只用于历史回放/审计的时间窗口（#231），不参与去重或排序语义；
+	// 旧版本写入的记录可能为零值。由 Append 在为零时填充。
+	ReceivedAt time.Time `json:"received_at,omitzero"`
 }
 
 // RawCommand 是平台相关的出站命令。

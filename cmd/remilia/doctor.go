@@ -162,11 +162,11 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 
 func projectDoctorAccount(cfg *Config, ac AccountConfig) doctor.Account {
 	out := doctor.Account{
-		Ref:       ac.accountRef(),
+		Ref:       ac.AccountRef(),
 		StateDir:  ac.StateDir,
 		SpoolDir:  ac.SpoolDir,
 		OutboxDir: ac.OutboxDir,
-		DLQDir:    cfg.accountDLQDir(ac),
+		DLQDir:    cfg.AccountDLQDir(ac),
 		Telegram:  doctor.TelegramCredential{Token: ac.Telegram.Token, BaseURL: ac.Telegram.BaseURL},
 		Discord:   doctor.DiscordCredential{Token: ac.Discord.Token},
 		QQ:        doctor.QQCredential{AppID: ac.QQ.AppID, AppSecret: ac.QQ.AppSecret, TokenURL: ac.QQ.TokenURL},

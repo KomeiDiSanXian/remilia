@@ -84,6 +84,9 @@ DRILL PASS: default/terminal/local
 5. 发送 `/help`、一条权限命令、一条普通消息，确认入站/出站/权限。
 6. 记录证据：时间、v2 版本、账号、`/ping` 延迟、`spool.pending`、错误日志，
    以及切换前后两次 `remilia doctor --json` 报告（附在 #171）。
+7. （可选，推荐）对切换窗口做离线回放并归档报告，作为 #171 的语义证据：
+   `remilia-replay -config config.v2.yaml -account <ref> -from <日期> -out replay.json`。
+   详见 [`04-operations/REPLAY.md`](../04-operations/REPLAY.md)。
 
 ### 2.3 观察（1–2 天）
 

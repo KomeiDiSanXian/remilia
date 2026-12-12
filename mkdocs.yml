@@ -66,6 +66,9 @@ nav:
       - 管理 API（只读）: 02-user-guides/API_SERVER.md
       - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
       - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md
+  - 回放与审计:
+      - 历史回放与切换验证: 04-operations/REPLAY.md
+      - 回放设计（#231）: notes/42-v2-replay.md
   - v2 插件开发:
       - 插件开发指南: v2/plugin-development.md
       - 插件 API 参考: v2/plugin-api.md

@@ -168,6 +168,8 @@ type Spool struct {
 	committed atomic.Uint64
 }
 
+var _ spool.Historian = (*Spool)(nil)
+
 // Open 连接 Redis 并校验配置。
 func Open(ctx context.Context, cfg Config) (*Spool, error) {
 	if err := cfg.Account.Validate(); err != nil {
@@ -234,6 +236,9 @@ func (s *Spool) Account() identity.AccountRef { return s.account }
 func (s *Spool) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
 	if d.Receipt == "" {
 		return spool.Stored{}, ErrEmptyReceipt
+	}
+	if d.ReceivedAt.IsZero() {
+		d.ReceivedAt = time.Now().UTC()
 	}
 	d.Seq = 0
 	d.Pos = ""
@@ -377,6 +382,53 @@ func (s *Spool) scanReceipt(ctx context.Context, receipt transport.Receipt) (str
 	}
 }
 
+// History 返回时间窗口内的记录（#231）。
+//
+// 只读：使用 XRANGE 按 Stream ID 的毫秒时间戳扫描，不 trim、不读写 commit
+// 水位/done 集合，因此可以在生产运行时做 shadow replay。窗口按
+// delivery.ReceivedAt 精确过滤（Stream ID 只有毫秒精度）。
+func (s *Spool) History(ctx context.Context, from, to time.Time) ([]transport.Delivery, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	start, end := "-", "+"
+	if !from.IsZero() {
+		start = strconv.FormatInt(from.UnixMilli(), 10)
+	}
+	if !to.IsZero() {
+		end = strconv.FormatInt(to.UnixMilli(), 10)
+	}
+	var out []transport.Delivery
+	cursor := start
+	for {
+		msgs, err := s.client.XRangeN(ctx, s.streamKey, cursor, end, s.replayBatch).Result()
+		if err != nil {
+			return nil, fmt.Errorf("redisstream: history: %w", err)
+		}
+		if len(msgs) == 0 {
+			break
+		}
+		for _, msg := range msgs {
+			d, err := decodeMessage(msg)
+			if err != nil {
+				return nil, err
+			}
+			if !from.IsZero() && d.ReceivedAt.Before(from) {
+				continue
+			}
+			if !to.IsZero() && d.ReceivedAt.After(to) {
+				continue
+			}
+			out = append(out, d)
+		}
+		cursor = "(" + msgs[len(msgs)-1].ID
+		if int64(len(msgs)) < s.replayBatch {
+			break
+		}
+	}
+	return out, nil
+}
+
 // Replay 返回 commit 之后、且不在 done 中的记录。
 func (s *Spool) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
 	current, err := s.client.Get(ctx, s.commitKey).Result()
@@ -472,7 +524,22 @@ func decodeMessage(msg redis.XMessage) (transport.Delivery, error) {
 		d.Seq, _ = strconv.ParseUint(fmt.Sprint(seq), 10, 64)
 	}
 	d.Pos = transport.Pos(msg.ID)
+	if d.ReceivedAt.IsZero() {
+		// #231：Stream ID 的毫秒部分就是记录进入 spool 的墙钟时间；旧消息
+		// 没写 received_at 时用它近似，保证历史窗口可用。
+		if ms, err := streamIDMillis(msg.ID); err == nil {
+			d.ReceivedAt = time.UnixMilli(ms).UTC()
+		}
+	}
 	return d, nil
+}
+
+func streamIDMillis(id string) (int64, error) {
+	ms, _, ok := strings.Cut(id, "-")
+	if !ok {
+		return 0, fmt.Errorf("redisstream: invalid stream id %q", id)
+	}
+	return strconv.ParseInt(ms, 10, 64)
 }
 
 func toInt(v interface{}) int64 {
