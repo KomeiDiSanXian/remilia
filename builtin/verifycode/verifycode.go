@@ -1,4 +1,14 @@
 // Package verifycode 实现入群验证码：新成员需在窗口内发送正确验证码。
+//
+// 本包只负责“入群准入”：新成员入群时生成一次性数字验证码，超时或失败
+// 次数过多时按配置禁言/踢出。
+//
+// 注意与 builtin/permission 的 /perm code 区分：
+//   - 本包的验证码只验证“是不是新人本人”，不授予任何角色或权限，状态键为
+//     pending:<chat>:<user>；
+//   - /perm code 发放的是“角色邀请码”，任何用户可兑换并因此获得角色，
+//     状态键为 permission 命名空间的 code:<CODE>；
+//   - 两者互不复用状态，也不互相触发。
 package verifycode
 
 import (

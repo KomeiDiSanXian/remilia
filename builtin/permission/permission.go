@@ -6,6 +6,41 @@
 //   - 运行时 /perm grant 的持久化授权。
 //
 // 授权在命令分发前由 engine.Authorizer 统一执行，插件不再各自调用 Has。
+//
+// # 角色与 /perm role
+//
+// 内置角色 owner/admin/trusted 固定为等级 3/2/1，不写入状态；自定义角色用
+// /perm role define|delete 管理，用 /perm role assign|revoke 分配给用户。
+// 这是 v1 `/perm role` 的显式替代：v1 的 role 子命令语义（定义、分配、撤销）
+// 在这里一一对应，不再有隐式的角色映射表。
+//
+// # 角色邀请码（v1 /code 的对等实现）
+//
+// /perm code create <role> [ttl] 创建单次邀请码，/perm code redeem <code>
+// 兑换角色；create/list/revoke 需要 admin，redeem 对所有用户开放（仍走正常
+// 事件与 ACL 管道）。邀请码大小写不敏感，固定 10 位大写字母数字，持久化在
+// 权限状态的 code:<CODE> 键。无效、过期、已使用、格式错误的错误文本完全
+// 一致（“验证码无效或已过期”），避免被用来探测有效码。
+//
+// 注意与 builtin/verifycode 区分：本包发放的是“角色邀请码”，兑换后授予角色；
+// builtin/verifycode 是入群验证码，只用于新成员准入，两者互不复用状态。
+//
+// # 首次启动与引导（first-run bootstrap）
+//
+// v2 没有隐式 owner，也不会在首次启动时自动把第一个发言者提升为管理员。
+// 安全路径是：在首次启动前于配置中设置
+//
+//	plugins:
+//	  permission:
+//	    owners: ["<平台账号ID>"]
+//
+// 需要多人管理时再配置 admins/trusted，或用 owner 执行 /perm grant、
+// /perm role assign。owners/admins/trusted 为空时，没有任何用户能通过
+// /perm 授予权限、分配角色或创建角色邀请码（都需要 admin 级 rank），
+// 因此不会出现“先到先得”的提权窗口；修改配置后重启（或重载插件）生效。
+//
+// 禁止把 `*`、群主/群管理员身份当作账号级 owner：群角色只授予当前会话的
+// chat-admin（#217），不能改写账号级 rank。
 package permission
 
 import (
@@ -54,8 +89,8 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "permission",
-			Version:     "2.0.0",
-			Description: "账号级权限、角色与 /perm 管理命令",
+			Version:     "2.1.0",
+			Description: "账号级权限、角色、角色邀请码与 /perm 管理命令",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
@@ -100,17 +135,23 @@ func registerCommands(eng *engine.Engine, p *Plugin) {
 	def := command.Definition{
 		Name:        "perm",
 		Aliases:     []string{"permission"},
-		Usage:       "/perm <grant|revoke|list|whoami|role> [user] [permission]",
-		Summary:     "查看或管理权限与角色",
+		Usage:       "/perm <grant|revoke|list|whoami|role|code> [user] [permission]",
+		Summary:     "查看或管理权限、角色与角色邀请码",
 		Category:    "管理",
 		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "grant", Usage: "/perm grant <user> <permission>", Summary: "授予权限"},
 			{Name: "revoke", Usage: "/perm revoke <user> <permission>", Summary: "撤销权限"},
 			{Name: "list", Usage: "/perm list [user]", Summary: "列出授权"},
-			{Name: "whoami", Usage: "/perm whoami", Summary: "查看自己的权限"},
-			{Name: "role", Usage: "/perm role <list|define|delete|assign|revoke> ...", Summary: "管理角色"},
+			{Name: "whoami", Usage: "/perm whoami", Summary: "查看自己的权限（所有人可用）"},
+			{Name: "role", Usage: "/perm role <list|define|delete|assign|revoke> ...", Summary: "管理角色（v1 /perm role 的替代）"},
 			{Name: "roles", Usage: "/perm roles", Summary: "列出角色（同 role list）"},
+			{Name: "code", Usage: "/perm code <create|list|revoke|redeem> ...", Summary: "角色邀请码：create/list/revoke 需 admin，redeem 所有人可用"},
+		},
+		Examples: []string{
+			"/perm role assign @user moderator",
+			"/perm code create moderator 24h",
+			"/perm code redeem ABCD234567",
 		},
 	}
 	eng.OnDefinition(event.KindGroupMessage, def).
@@ -143,6 +184,13 @@ func (p *Plugin) manageDenied(c *engine.Context) error {
 		return nil
 	case "whoami":
 		return p.handleWhoami(c)
+	case "code":
+		// redeem 对所有用户开放；create/list/revoke 仍需要 admin。
+		args := c.Args()
+		if len(args) >= 2 && args[1] == "redeem" {
+			return p.handleCode(c, args[1:])
+		}
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 	default:
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 	}
@@ -199,8 +247,90 @@ func (p *Plugin) handleManage(c *engine.Context) error {
 		return p.handleRole(c, args[1:])
 	case "roles":
 		return p.handleRole(c, []string{"list"})
+	case "code":
+		return p.handleCode(c, args[1:])
 	default:
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + sub})
+	}
+}
+
+// handleCode 处理 /perm code 子命令。
+//
+// create/list/revoke 需要 admin：matcher 已做一次授权，这里再做显式检查，
+// 保证从 manageDenied 或直接调用进入时也不会提权。redeem 对所有用户开放。
+func (p *Plugin) handleCode(c *engine.Context, args []string) error {
+	reply := func(text string) error {
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
+	}
+	if len(args) == 0 {
+		return reply("用法：/perm code <create|list|revoke|redeem> ...")
+	}
+	action := args[0]
+	actor := c.Event().Sender.ID
+	if action != "redeem" && p.rank(actor) < rankAdmin {
+		return reply("权限不足：需要 admin 权限。")
+	}
+	switch action {
+	case "create":
+		if len(args) < 2 {
+			return reply("用法：/perm code create <role> [ttl]")
+		}
+		ttl := defaultCodeTTL
+		if len(args) >= 3 {
+			parsed, err := time.ParseDuration(args[2])
+			if err != nil || parsed <= 0 {
+				return reply("有效期必须是正时长，例如 30m、24h。")
+			}
+			ttl = parsed
+		}
+		record, err := p.createCode(c.Context(), actor, args[1], ttl)
+		if err != nil {
+			return reply("创建邀请码失败：" + err.Error())
+		}
+		p.auditChange(c, "permission.code.create", map[string]any{
+			"code": record.Code,
+			"role": record.Role,
+			"ttl":  ttl.String(),
+		})
+		return reply(fmt.Sprintf("已创建角色邀请码 %s（角色 %s，有效期 %s）。", record.Code, record.Role, ttl))
+	case "list":
+		codes, err := p.listCodes(c.Context())
+		if err != nil {
+			return reply("列取邀请码失败：" + err.Error())
+		}
+		return reply(describeCodes(codes))
+	case "revoke":
+		if len(args) < 2 {
+			return reply("用法：/perm code revoke <code>")
+		}
+		record, err := p.revokeCode(c.Context(), actor, args[1])
+		if err != nil {
+			return reply("撤销邀请码失败：" + err.Error())
+		}
+		p.auditChange(c, "permission.code.revoke", map[string]any{
+			"code": record.Code,
+			"role": record.Role,
+		})
+		return reply("已撤销角色邀请码 " + record.Code + "。")
+	case "redeem":
+		if len(args) < 2 {
+			return reply("用法：/perm code redeem <code>")
+		}
+		role, err := p.redeemCode(c.Context(), actor, args[1])
+		if err != nil {
+			if !errors.Is(err, errCodeInvalid) {
+				return reply("兑换失败，请稍后重试。")
+			}
+			return reply(errCodeInvalid.Error())
+		}
+		p.auditChange(c, "permission.code.redeem", map[string]any{
+			"code":   normalizeCode(args[1]),
+			"role":   role.Name,
+			"target": actor,
+		})
+		return reply("已兑换角色 " + role.Name + "。")
+	default:
+		return reply("未知 code 子命令：" + action)
 	}
 }
 

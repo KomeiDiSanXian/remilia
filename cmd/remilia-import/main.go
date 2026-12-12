@@ -1,4 +1,6 @@
-// Command remilia-import 将 v1 的权限/ACL 数据导入 v2 的 file state。
+// Command remilia-import 将 v1 的权限/ACL 与插件数据导入 v2 的 file/sqlite state。
+//
+// # SQLite（permission / acl）
 //
 // 只处理 v1 permission 插件写入 SQLite 的结构化表：
 //
@@ -22,9 +24,32 @@
 // 生效，导入器不会写 mode 也不会导入条目，避免历史条目在 v2 默认黑名单下
 // 变成拒绝项。
 //
-// 重复执行权限/角色导入是合并且非破坏性的（#269）：只补充 v2 中不存在的
-// v1 授权与角色分配，已经在 v2 撤销过的 v1 条目不会被重新加回；v2 新增的
-// 条目保留。导入清单保存在 permission-import namespace，不参与权限加载。
+// # LevelDB（welcome / customcommands / autoresponder）
+//
+// v1 每个插件用 infra/kv 打开自己的 LevelDB，并把 JSON 快照写在键 "state"：
+//
+//	welcome          map[groupID]*GroupConfig（含保留键 __global__）
+//	customcommands   map[命令名]{name,response,author_id,created}
+//	autoresponder    {rules:[{id,keyword,response,mode,created_at,author_id,cooldown}],next_id}
+//
+// welcome 映射到 v2 welcome 命名空间的 global:<field> / chat:<id>:<field>，
+// 只写 v1 显式设置过的字段；customcommands/autoresponder 通过插件的
+// MapLegacy 转成确定性 ID 的 rule:<id>，重复导入幂等。v1 的数字 ID 与
+// next_id 不保留。
+//
+// 导入器以只读方式打开 v1 LevelDB，从不写入 v1 数据；仍建议先停止 v1 bot。
+// 无法映射的记录（非法命令名、未知匹配模式、非法正则、空回复、损坏快照等）
+// 会逐条打印 unmapped 说明，不会静默丢弃。v1 的定时任务/后台作业定义在配置
+// 与插件代码里，不在数据文件中，导入器按 unmapped 报告并给出人工迁移指引。
+//
+// 默认 -types=all；可用 -types 只导入部分类型。写入是幂等的：重复执行相同
+// 数据得到相同值。v2 已有不同值时默认保留 v2 并在报告中逐条提示，只有
+// -force 才以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder）。
+//
+// permission/acl 的重复执行是合并且非破坏性的（#269）：只补充 v2 中不存在
+// 的 v1 授权、角色分配/定义与 ACL 条目，已经在 v2 撤销的 v1 条目不会被重新
+// 加回；v2 新增的数据保留。导入清单保存在 permission-import namespace，
+// 不参与插件加载。
 package main
 
 import (
@@ -50,14 +75,17 @@ import (
 
 const (
 	permissionNamespace = "permission"
-	// importNamespace 保存 v1 导入清单，记录历史上由 importer 写入的授权
-	// 与角色分配。权限插件只加载 permission namespace，不会读到它。
+	// importNamespace 保存 v1 导入清单，记录历史上由 importer 写入的授权、
+	// 角色与 ACL 条目。插件只加载各自 namespace，不会读到它。
 	importNamespace = "permission-import"
 	aclNamespace    = "acl"
 )
 
 func main() {
 	if err := run(); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "remilia-import:", err)
 		os.Exit(1)
 	}
@@ -77,9 +105,19 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	account := fs.String("account", "", "account ref: tenant/platform/account")
 	rolesPath := fs.String("roles", "", "custom v2 role definitions (JSON/YAML)")
 	dryRun := fs.Bool("dry-run", false, "print changes without writing")
+	kvRoot := fs.String("v1-kv-root", "", "v1 data root containing welcome/, customcommands/, autoresponder/ LevelDB directories")
+	welcomeKV := fs.String("v1-welcome-kv", "", "explicit v1 welcome LevelDB directory (overrides -v1-kv-root)")
+	customCommandsKV := fs.String("v1-customcommands-kv", "", "explicit v1 customcommands LevelDB directory (overrides -v1-kv-root)")
+	autoresponderKV := fs.String("v1-autoresponder-kv", "", "explicit v1 autoresponder LevelDB directory (overrides -v1-kv-root)")
+	typesRaw := fs.String("types", "all", "data types: all or comma list of permission,acl,welcome,customcommands,autoresponder")
+	force := fs.Bool("force", false, "overwrite conflicting non-empty v2 values in welcome/customcommands/autoresponder")
 	var roleLevels roleLevelFlags
 	fs.Var(&roleLevels, "role-level", "custom role level name=level (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	types, err := parseImportTypes(*typesRaw)
+	if err != nil {
 		return err
 	}
 	if *account == "" {
@@ -97,30 +135,99 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	if dir == "" {
 		dir = fmt.Sprintf("data/%s/%s/%s/state", ref.Tenant, ref.Platform, ref.Account)
 	}
-	db, err := sql.Open("sqlite", *dbPath)
-	if err != nil {
-		return fmt.Errorf("open v1 db: %w", err)
+
+	// SQLite 只在选中 permission/acl 时打开；只迁移 KV 数据时不需要 v1 数据库。
+	var plan *importPlan
+	acl := aclSnapshot{Entries: make(map[string]string)}
+	var db *sql.DB
+	if types.has(typePermission) || types.has(typeACL) {
+		db, err = sql.Open("sqlite", *dbPath)
+		if err != nil {
+			return fmt.Errorf("open v1 db: %w", err)
+		}
+		defer func() { _ = db.Close() }()
+		if err := db.Ping(); err != nil {
+			return fmt.Errorf("open v1 db: %w", err)
+		}
 	}
-	defer func() { _ = db.Close() }()
-	if err := db.Ping(); err != nil {
-		return fmt.Errorf("open v1 db: %w", err)
+	if types.has(typePermission) {
+		plan, err = loadImport(db)
+		if err != nil {
+			return err
+		}
+	} else {
+		plan = &importPlan{}
+	}
+	if types.has(typeACL) {
+		acl, err = loadACL(db)
+		if err != nil {
+			return err
+		}
+	}
+	aclMode := acl.Mode
+	if !types.has(typeACL) {
+		aclMode = "not-selected"
+	}
+	fmt.Fprintf(stdout, "account=%s types=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
+		ref.Key(), strings.Join(types.names(), ","), len(plan.perms), aclMode, len(acl.Entries), acl.Unmapped)
+	if types.has(typePermission) {
+		printRoleReport(stdout, plan, roleDefs)
 	}
 
-	plan, err := loadImport(db)
-	if err != nil {
-		return err
+	sources := resolveLegacySources(*kvRoot, map[string]string{
+		typeWelcome:        *welcomeKV,
+		typeCustomCommands: *customCommandsKV,
+		typeAutoresponder:  *autoresponderKV,
+	})
+	if *kvRoot != "" && (types.has(typeWelcome) || types.has(typeCustomCommands) || types.has(typeAutoresponder)) {
+		// 根目录本身写错时直接失败；只有根目录存在、某个插件子目录缺失才视为该插件未使用。
+		info, err := os.Stat(*kvRoot)
+		if err != nil {
+			return fmt.Errorf("v1 kv root %s: %w（应指向 v1 的 data/ 目录）", *kvRoot, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("v1 kv root %s 不是目录（应指向 v1 的 data/ 目录）", *kvRoot)
+		}
 	}
-	acl, err := loadACL(db)
-	if err != nil {
-		return err
+	var reports []*legacyReport
+	if types.has(typeWelcome) {
+		report, err := planWelcome(sources[typeWelcome])
+		if err != nil {
+			return err
+		}
+		reports = append(reports, report)
 	}
-	fmt.Fprintf(stdout, "account=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
-		ref.Key(), len(plan.perms), acl.Mode, len(acl.Entries), acl.Unmapped)
-	printRoleReport(stdout, plan, roleDefs)
+	if types.has(typeCustomCommands) {
+		report, err := planCustomCommands(sources[typeCustomCommands])
+		if err != nil {
+			return err
+		}
+		reports = append(reports, report)
+	}
+	if types.has(typeAutoresponder) {
+		report, err := planAutoresponder(sources[typeAutoresponder])
+		if err != nil {
+			return err
+		}
+		reports = append(reports, report)
+	}
+	if types.all {
+		// v1 的 scheduler/job 不在数据文件里；完整迁移时显式报告无法导入。
+		reports = append(reports, jobLegacyReport())
+	}
+
 	if *dryRun {
-		printPermissions(stdout, plan.perms)
-		printACL(stdout, acl)
-		return nil
+		if types.has(typePermission) {
+			printPermissions(stdout, plan.perms)
+		}
+		if types.has(typeACL) {
+			printACL(stdout, acl)
+		}
+		for _, report := range reports {
+			printLegacyReport(stdout, report, true)
+		}
+		fmt.Fprintln(stdout, "dry-run: no state written")
+		return legacyUnmappedError(reports)
 	}
 
 	var store state.Store
@@ -141,13 +248,28 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
 	}
-	users, roleUsers, aclUsers, err := writeImport(context.Background(), state.Scoped(store, ref.Key()), plan, roleDefs, acl)
+	scoped := state.Scoped(store, ref.Key())
+	users, roleUsers, aclUsers := 0, 0, 0
+	if types.has(typePermission) || types.has(typeACL) {
+		var writeRoles map[string]roleDefinition
+		if types.has(typePermission) {
+			writeRoles = roleDefs
+		}
+		users, roleUsers, aclUsers, err = writeImport(context.Background(), scoped, plan, writeRoles, acl)
+		if err != nil {
+			return err
+		}
+	}
+	written, err := writeLegacyReports(context.Background(), scoped, reports, *force)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s state=%s\n",
-		users, roleUsers, aclUsers, acl.Mode, dir)
-	return nil
+	for _, report := range reports {
+		printLegacyReport(stdout, report, false)
+	}
+	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s welcome=%d customcommands=%d autoresponder=%d state=%s\n",
+		users, roleUsers, aclUsers, aclMode, written[typeWelcome], written[typeCustomCommands], written[typeAutoresponder], dir)
+	return legacyUnmappedError(reports)
 }
 
 // importPlan 是 v1 permission 数据的中间表示。
@@ -187,9 +309,9 @@ type writeOp struct {
 
 // writeImport 写入权限、角色与 ACL 状态。
 //
-// #269：直接授权与角色分配采用合并且非破坏性的语义——已存在的 v2 条目
-// 保留，导入清单中记录过但已被 v2 撤销的 v1 条目不会写回。所有写入先
-// 规划成 ops 再执行，失败时按旧值回滚。
+// #269：直接授权、角色定义/分配与 ACL 条目都采用合并且非破坏性的语义——
+// 已存在的 v2 数据保留，导入清单中记录过但已被 v2 删除的 v1 条目不会写回。
+// 所有写入先规划成 ops 再执行，失败时按旧值回滚。
 //
 // 返回 permissions 用户数、role_users 用户数、ACL 条目数。
 func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, roles map[string]roleDefinition, acl aclSnapshot) (int, int, int, error) {
@@ -198,6 +320,7 @@ func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, role
 	}
 	var ops []writeOp
 
+	// 直接授权。
 	permUsers := make(map[string]bool, len(plan.perms))
 	for user := range plan.perms {
 		permUsers[user] = true
@@ -225,18 +348,36 @@ func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, role
 			}
 			ops = append(ops, writeOp{namespace: permissionNamespace, key: "user:" + user, value: raw})
 		}
-		if err := appendManifestOp(&ops, ctx, scoped, "user:"+user, newManifest); err != nil {
+		if err := appendManifestSetOp(&ops, ctx, scoped, "user:"+user, newManifest); err != nil {
 			return 0, 0, 0, err
 		}
 	}
 
 	// 角色定义先于分配写入；插件启动时两份状态都会加载。
+	roleDefManifest, _, err := readStringSet(ctx, scoped, importNamespace, "roledef")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	newRoleDefManifest := cloneSet(roleDefManifest)
 	roleNames := make([]string, 0, len(roles))
 	for name := range roles {
 		roleNames = append(roleNames, name)
 	}
 	sort.Strings(roleNames)
 	for _, name := range roleNames {
+		exists, err := keyExists(ctx, scoped, permissionNamespace, "role:"+name)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if exists {
+			// v2 已有定义：保留 v2，不覆盖用户调整过的等级/权限。
+			newRoleDefManifest[name] = true
+			continue
+		}
+		if roleDefManifest[name] {
+			// 曾导入但已在 v2 删除：重跑不复活。
+			continue
+		}
 		def := roles[name]
 		def.Name = name
 		raw, err := jsonx.Marshal(def)
@@ -244,8 +385,13 @@ func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, role
 			return 0, 0, 0, err
 		}
 		ops = append(ops, writeOp{namespace: permissionNamespace, key: "role:" + name, value: raw})
+		newRoleDefManifest[name] = true
+	}
+	if err := appendManifestSetOp(&ops, ctx, scoped, "roledef", newRoleDefManifest); err != nil {
+		return 0, 0, 0, err
 	}
 
+	// 用户角色分配。
 	roleUsers := make(map[string]bool, len(plan.userRoles))
 	for user := range plan.userRoles {
 		roleUsers[user] = true
@@ -273,16 +419,54 @@ func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, role
 			}
 			ops = append(ops, writeOp{namespace: permissionNamespace, key: "roles:" + user, value: raw})
 		}
-		if err := appendManifestOp(&ops, ctx, scoped, "roles:"+user, newManifest); err != nil {
+		if err := appendManifestSetOp(&ops, ctx, scoped, "roles:"+user, newManifest); err != nil {
 			return 0, 0, 0, err
 		}
 	}
 
-	// 显式持久化模式：即使 v1 为 disabled 也要写，避免 v2 默认模式改变原语义。
+	// ACL 模式：只有 v2 尚未设置时才写入；已存在（包括用户调整过的模式）
+	// 一律保留。清单记录上次导入值，防止 v2 删除后被重跑复活。
 	if acl.HasMode {
-		ops = append(ops, writeOp{namespace: aclNamespace, key: "mode", value: []byte(acl.Mode)})
+		currentMode, exists, err := readRaw(ctx, scoped, aclNamespace, "mode")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		manifestMode, hasManifest, err := readRaw(ctx, scoped, importNamespace, "acl-mode")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		switch {
+		case exists:
+			// 保留 v2 当前模式；若清单尚未记录，则记录 v2 值作为基线。
+			if !hasManifest || string(manifestMode) != string(currentMode) {
+				ops = append(ops, writeOp{namespace: importNamespace, key: "acl-mode", value: currentMode})
+			}
+		case !hasManifest:
+			// 首次导入且 v2 未设置模式：显式写入 v1 模式（包括 disabled）。
+			ops = append(ops, writeOp{namespace: aclNamespace, key: "mode", value: []byte(acl.Mode)})
+			ops = append(ops, writeOp{namespace: importNamespace, key: "acl-mode", value: []byte(acl.Mode)})
+		}
 	}
+
+	// ACL 条目：逐个合并且不复活已删除条目。
+	aclManifest, _, err := readStringSet(ctx, scoped, importNamespace, "acl")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	newACLManifest := cloneSet(aclManifest)
 	for _, user := range sortedStringKeys(acl.Entries) {
+		exists, err := keyExists(ctx, scoped, aclNamespace, "user:"+user)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if exists {
+			newACLManifest[user] = true
+			continue
+		}
+		if aclManifest[user] {
+			// 曾在 v1 导入但已在 v2 删除：不复活。
+			continue
+		}
 		remark := acl.Entries[user]
 		raw := []byte("1")
 		if remark != "" {
@@ -293,11 +477,23 @@ func writeImport(ctx context.Context, scoped state.Store, plan *importPlan, role
 			}
 		}
 		ops = append(ops, writeOp{namespace: aclNamespace, key: "user:" + user, value: raw})
+		newACLManifest[user] = true
 	}
+	if err := appendManifestSetOp(&ops, ctx, scoped, "acl", newACLManifest); err != nil {
+		return 0, 0, 0, err
+	}
+
 	if err := applyOps(ctx, scoped, ops); err != nil {
 		return 0, 0, 0, err
 	}
 	return len(plan.perms), len(plan.userRoles), len(acl.Entries), nil
+}
+
+// writeState 保留 ACL 导入的旧签名，供只关心权限与 ACL 的调用方使用。
+func writeState(ctx context.Context, scoped state.Store, perms map[string]map[string]bool, acl aclSnapshot) (int, int, error) {
+	plan := &importPlan{perms: perms}
+	users, _, aclUsers, err := writeImport(ctx, scoped, plan, nil, acl)
+	return users, aclUsers, err
 }
 
 // mergeImportedSet 计算一次非破坏性合并。
@@ -330,7 +526,7 @@ func mergeImportedSet(ctx context.Context, scoped state.Store, currentKey, manif
 	return desired, newManifest, nil
 }
 
-func appendManifestOp(ops *[]writeOp, ctx context.Context, scoped state.Store, key string, newManifest map[string]bool) error {
+func appendManifestSetOp(ops *[]writeOp, ctx context.Context, scoped state.Store, key string, newManifest map[string]bool) error {
 	manifest, _, err := readStringSet(ctx, scoped, importNamespace, key)
 	if err != nil {
 		return err
@@ -402,14 +598,27 @@ func listManifestUsers(ctx context.Context, scoped state.Store, prefix string) (
 	return users, nil
 }
 
-func readStringSet(ctx context.Context, scoped state.Store, namespace, key string) (map[string]bool, bool, error) {
-	set := make(map[string]bool)
+func readRaw(ctx context.Context, scoped state.Store, namespace, key string) ([]byte, bool, error) {
 	raw, err := scoped.Get(ctx, namespace, key)
 	if errors.Is(err, state.ErrNotFound) {
-		return set, false, nil
+		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	return raw, true, nil
+}
+
+func keyExists(ctx context.Context, scoped state.Store, namespace, key string) (bool, error) {
+	_, exists, err := readRaw(ctx, scoped, namespace, key)
+	return exists, err
+}
+
+func readStringSet(ctx context.Context, scoped state.Store, namespace, key string) (map[string]bool, bool, error) {
+	set := make(map[string]bool)
+	raw, exists, err := readRaw(ctx, scoped, namespace, key)
+	if err != nil || !exists {
+		return set, false, err
 	}
 	var list []string
 	if err := jsonx.Unmarshal(raw, &list); err != nil {
@@ -447,11 +656,13 @@ func equalSet(a, b map[string]bool) bool {
 	return true
 }
 
-// writeState 保留 ACL 导入的旧签名，供只关心权限与 ACL 的调用方使用。
-func writeState(ctx context.Context, scoped state.Store, perms map[string]map[string]bool, acl aclSnapshot) (int, int, error) {
-	plan := &importPlan{perms: perms}
-	users, _, aclUsers, err := writeImport(ctx, scoped, plan, nil, acl)
-	return users, aclUsers, err
+func sortedStringKeys(set map[string]string) []string {
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func parseAccount(raw string) (identity.AccountRef, error) {
@@ -690,15 +901,6 @@ func columnExists(db *sql.DB, table, column string) (bool, error) {
 }
 
 func sortedKeys(set map[string]bool) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedStringKeys(set map[string]string) []string {
 	out := make([]string, 0, len(set))
 	for k := range set {
 		out = append(out, k)
