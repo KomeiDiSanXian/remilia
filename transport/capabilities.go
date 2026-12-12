@@ -56,6 +56,10 @@ type Capabilities struct {
 	Shardable        bool
 	// Forward 表示适配器接受 effect.Message.Forward 并发送合并转发。
 	Forward bool
+	// Stream 表示适配器接受 effect.Message.Stream 并发送平台原生流式消息。
+	// 未声明时，transport.StreamFallback 会丢弃非 Final 分片，只把 Final
+	// 分片作为普通消息发送；其他平台可以后续逐账号开启（#184）。
+	Stream bool
 	// QuoteEnrich 表示入站引用段会附带被引用消息内容
 	// （event.Segment.Extra["quoted"] 等），通常是适配器可选配置。
 	QuoteEnrich bool

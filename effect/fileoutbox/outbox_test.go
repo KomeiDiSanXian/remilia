@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
@@ -744,4 +746,105 @@ func frameTypes(frames []logFrame) []uint16 {
 		types[i] = fr.typ
 	}
 	return types
+}
+
+// streamEffect 构造一个流式分片效果；DedupKey 与引擎生成的流式键一致（#184）。
+func streamEffect(chat event.Chat, streamID string, seq int, final bool) effect.Effect {
+	shard := effect.MakeShardKey(identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}, chat.ID)
+	return effect.Effect{
+		ID:       "stream/" + strconv.Itoa(seq),
+		DedupKey: effect.MakeStreamDedupKey("event-1", "handler", streamID, seq),
+		ShardKey: shard,
+		Action:   effect.ActionSend,
+		Chat:     chat,
+		Message: effect.Message{
+			Segments: []event.Segment{{Type: event.SegmentText, Text: "chunk-" + strconv.Itoa(seq)}},
+			Stream:   &effect.StreamSpec{ID: streamID, Seq: seq, Final: final},
+		},
+	}
+}
+
+// TestOutboxStreamOrderingAndDedup 对应 #184：同一会话的流式分片按入队顺序
+// 发送；同一 (stream, seq) 重复入队被 DedupKey 去重。
+func TestOutboxStreamOrderingAndDedup(t *testing.T) {
+	ctx := context.Background()
+	chat := event.Chat{ID: "chat-1"}
+	var mu sync.Mutex
+	var seqs []int
+	o, err := OpenAndStart(ctx, Config{
+		Dir:     t.TempDir(),
+		Workers: 2,
+		Send: func(_ context.Context, e effect.Effect) error {
+			mu.Lock()
+			seqs = append(seqs, e.Message.Stream.Seq)
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for seq := 0; seq <= 2; seq++ {
+		if err := o.Enqueue(ctx, streamEffect(chat, "answer", seq, seq == 2)); err != nil {
+			t.Fatalf("Enqueue(%d): %v", seq, err)
+		}
+	}
+	// 重复分片：相同 DedupKey，必须被去重。
+	if err := o.Enqueue(ctx, streamEffect(chat, "answer", 1, false)); err != nil {
+		t.Fatalf("Enqueue duplicate: %v", err)
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seqs) != 3 || seqs[0] != 0 || seqs[1] != 1 || seqs[2] != 2 {
+		t.Fatalf("stream send order = %v, want [0 1 2]", seqs)
+	}
+}
+
+// TestOutboxStreamFinalAfterMiddleFailure 对应 #184：中间分片永久失败（进 DLQ）
+// 不阻塞后续分片，Final 仍然会送达。
+func TestOutboxStreamFinalAfterMiddleFailure(t *testing.T) {
+	ctx := context.Background()
+	chat := event.Chat{ID: "chat-1"}
+	var mu sync.Mutex
+	var seqs []int
+	var dead []int
+	o, err := OpenAndStart(ctx, Config{
+		Dir:         t.TempDir(),
+		Workers:     1,
+		MaxAttempts: 1,
+		Send: func(_ context.Context, e effect.Effect) error {
+			if e.Message.Stream.Seq == 1 {
+				return errors.New("middle chunk failed")
+			}
+			mu.Lock()
+			seqs = append(seqs, e.Message.Stream.Seq)
+			mu.Unlock()
+			return nil
+		},
+		OnDeadLetter: func(e effect.Effect, _ error) {
+			dead = append(dead, e.Message.Stream.Seq)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for seq := 0; seq <= 2; seq++ {
+		if err := o.Enqueue(ctx, streamEffect(chat, "answer", seq, seq == 2)); err != nil {
+			t.Fatalf("Enqueue(%d): %v", seq, err)
+		}
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seqs) != 2 || seqs[0] != 0 || seqs[1] != 2 {
+		t.Fatalf("sent seqs = %v, want [0 2]", seqs)
+	}
+	if len(dead) != 1 || dead[0] != 1 {
+		t.Fatalf("dead letters = %v, want [1]", dead)
+	}
 }

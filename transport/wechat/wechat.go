@@ -44,6 +44,8 @@ const (
 	randomPrefixLen   = 16
 	msgLenFieldLen    = 4
 	passiveTTL        = time.Hour
+	// maxTextBytes 是企业微信单条消息正文上限；流式快照也受同一限制。
+	maxTextBytes = 20480
 	// ModeWS 长连接：适配器主动连接企业微信，支持素材上传与主动推送。
 	ModeWS = "ws"
 	// ModeWebhook URL 回调：需要公网地址与回调加解密，不支持素材上传。
@@ -112,6 +114,9 @@ type Adapter struct {
 	kicked    bool
 	done      chan struct{}
 	tickets   map[string]*replyTicket
+
+	// streams 是流式分片的乱序缓冲与去重状态（#184），零值可用。
+	streams streamRegistry
 }
 
 type replyTicket struct {
@@ -276,13 +281,16 @@ func (a *Adapter) Limits() transport.RateLimits {
 func (a *Adapter) Capabilities() transport.Capabilities {
 	caps := transport.Capabilities{
 		Actions:      transport.CapSend,
-		MaxTextBytes: 20480,
+		MaxTextBytes: maxTextBytes,
 		Buttons:      true,
 		Passive:      transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
 	}
 	if a.mode == ModeWS {
 		caps.MaxMediaBytes = 20 << 20
 		caps.MediaUpload = true
+		// 流式消息只能通过 aibot_respond_msg 主动刷新，webhook 模式没有该通道，
+		// 因此只有长连接声明 Stream；webhook 走 Final-only 降级（#184）。
+		caps.Stream = true
 	}
 	return caps
 }
@@ -605,6 +613,14 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		active = true
 	}
+	if e.Message.Stream != nil {
+		return a.encodeStream(e, url, reqID, active)
+	}
+	return a.encodeMessage(e, url, reqID, active)
+}
+
+// encodeMessage 编码普通（非流式）发送。
+func (a *Adapter) encodeMessage(e effect.Effect, url, reqID string, active bool) (transport.RawCommand, error) {
 	text := textOf(e.Message.Segments)
 	media, hasMedia := mediaOf(e.Message.Segments)
 	if text == "" && !hasMedia && len(e.Message.Buttons) == 0 {
@@ -786,6 +802,13 @@ func textOf(segs []event.Segment) string {
 
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	if cmd.Headers[headerStreamDrop] == "1" {
+		// 非流式模式下的非 Final 分片：按成功丢弃，不重试、不进 DLQ。
+		return transport.Receipt("wechat:ok"), nil
+	}
+	if cmd.Headers[headerStreamID] != "" {
+		return a.sendStream(ctx, cmd)
+	}
 	if url := cmd.Headers["response_url"]; url != "" {
 		if len(cmd.Payload) == 0 {
 			return "", errors.New("wechat: empty payload")

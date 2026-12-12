@@ -151,14 +151,62 @@ func (c *Context) EmitTo(chat event.Chat, action effect.Action, msg effect.Messa
 
 // EmitToTarget 向指定会话产出带目标用户的效果（禁言/踢人）。
 func (c *Context) EmitToTarget(chat event.Chat, target string, action effect.Action, msg effect.Message) error {
+	ordinal := c.nextOrdinal()
+	return c.emit(chat, target, action, msg,
+		effect.MakeDedupKey(c.ev.DedupKey, c.handlerID, ordinal), ordinal)
+}
+
+// Stream 向当前会话发送一段流式文本快照（#184）。
+//
+// 同一 id 的分片按 seq 组成一条流式消息；text 是截至本分片的累计正文，
+// 不是增量。final 必须在最后一片设置，否则不支持流式的平台不会发送任何
+// 内容（见 transport.StreamFallback）。示例：
+//
+//	var b strings.Builder
+//	for i, delta := range deltas {
+//	    b.WriteString(delta)
+//	    if err := ctx.Stream("answer", i, i == len(deltas)-1, b.String()); err != nil {
+//	        return err
+//	    }
+//	}
+//
+// 同一 (id, seq) 重复产出会被 outbox 去重；需要修正内容时请使用新的 seq。
+func (c *Context) Stream(id string, seq int, final bool, text string) error {
+	return c.StreamTo(c.ev.Chat, id, seq, final, text)
+}
+
+// StreamTo 向指定会话发送流式文本快照。
+func (c *Context) StreamTo(chat event.Chat, id string, seq int, final bool, text string) error {
+	if id == "" {
+		return errors.New("engine: stream id is empty")
+	}
+	if seq < 0 {
+		return errors.New("engine: stream seq is negative")
+	}
+	ordinal := c.nextOrdinal()
+	msg := effect.Message{
+		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
+		Stream:   &effect.StreamSpec{ID: id, Seq: seq, Final: final},
+	}
+	return c.emit(chat, "", effect.ActionSend, msg,
+		effect.MakeStreamDedupKey(c.ev.DedupKey, c.handlerID, id, seq), ordinal)
+}
+
+// nextOrdinal 返回当前效果的序号并推进。
+func (c *Context) nextOrdinal() int {
+	ordinal := c.ordinal
+	c.ordinal++
+	return ordinal
+}
+
+// emit 构造并提交效果；dedupKey 已经包含幂等语义。
+func (c *Context) emit(chat event.Chat, target string, action effect.Action, msg effect.Message, dedupKey string, ordinal int) error {
 	if c.emitter == nil {
 		return errors.New("engine: emitter is nil")
 	}
-	ordinal := c.ordinal
-	c.ordinal++
 	eff := effect.Effect{
 		ID:       c.ev.ID + "/" + c.handlerID + "/" + strconv.Itoa(ordinal),
-		DedupKey: effect.MakeDedupKey(c.ev.DedupKey, c.handlerID, ordinal),
+		DedupKey: dedupKey,
 		Seq:      c.ev.Seq,
 		ShardKey: effect.MakeShardKey(c.ev.AccountRef(), chat.ID),
 		ReplyTo:  c.ev.DedupKey,
