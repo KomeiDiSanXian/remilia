@@ -4,9 +4,14 @@
 package onebot
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -33,7 +38,11 @@ type Config struct {
 	ListenAddr string
 	// WSURL 是正向 WS 地址，如 "ws://127.0.0.1:3001"。
 	WSURL string
-	Path  string
+	// APIURL 是 http_post 模式的 OneBot HTTP API 地址，如 "http://127.0.0.1:5700"。
+	APIURL string
+	// Secret 是 http_post 事件签名（HMAC-SHA1）密钥。
+	Secret string
+	Path   string
 	// AccessToken 可选；非零时校验 query 或 Authorization。
 	AccessToken     string
 	EventBufferSize int
@@ -133,6 +142,13 @@ func New(cfg Config) (*Adapter, error) {
 		if cfg.WSURL == "" {
 			return nil, errors.New("onebot: forward mode requires ws_url")
 		}
+	case "http_post":
+		if cfg.ListenAddr == "" {
+			return nil, errors.New("onebot: http_post mode requires listen")
+		}
+		if cfg.APIURL == "" {
+			return nil, errors.New("onebot: http_post mode requires api_url")
+		}
 	default:
 		return nil, fmt.Errorf("onebot: unsupported mode %q", cfg.Mode)
 	}
@@ -171,6 +187,9 @@ func (a *Adapter) Connect(parent context.Context) error {
 	}
 	a.ctx, a.cancel = context.WithCancel(parent)
 	a.mu.Unlock()
+	if a.cfg.Mode == "http_post" {
+		return a.startHTTPPost()
+	}
 	if a.cfg.Mode == "forward" {
 		conn, err := a.dial()
 		if err != nil {
@@ -208,6 +227,86 @@ func (a *Adapter) Connect(parent context.Context) error {
 		_ = a.closeServer()
 	}()
 	return nil
+}
+
+func (a *Adapter) startHTTPPost() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc(a.cfg.Path, a.handleHTTPPost)
+	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+	if err != nil {
+		a.cancel()
+		return fmt.Errorf("onebot: listen: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	a.mu.Lock()
+	a.server = srv
+	a.listener = ln
+	a.addr = ln.Addr().String()
+	ctx := a.ctx
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		_ = srv.Serve(ln)
+	}()
+	go func() {
+		<-ctx.Done()
+		_ = a.closeServer()
+	}()
+	return nil
+}
+
+func (a *Adapter) handleHTTPPost(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	if err != nil {
+		http.Error(w, "read", http.StatusBadRequest)
+		return
+	}
+	if !a.validSignature(body, r.Header.Get("X-Signature")) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	events := []jsonx.RawMessage{}
+	if err := jsonx.Unmarshal(body, &events); err != nil {
+		var single jsonx.RawMessage
+		if err := jsonx.Unmarshal(body, &single); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		events = []jsonx.RawMessage{single}
+	}
+	for _, raw := range events {
+		d, err := a.parseDelivery(raw)
+		if err != nil {
+			continue
+		}
+		select {
+		case a.events <- d:
+		default:
+			// 队列满时返回 503，让 OneBot 重投；dedup 会处理重复。
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Adapter) validSignature(body []byte, header string) bool {
+	if a.cfg.Secret == "" {
+		return true
+	}
+	sig := strings.TrimPrefix(header, "sha1=")
+	if sig == "" {
+		return false
+	}
+	mac := hmac.New(sha1.New, []byte(a.cfg.Secret))
+	mac.Write(body)
+	want := hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(want))
 }
 
 func (a *Adapter) dial() (*wsConn, error) {
@@ -627,6 +726,9 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	if a.cfg.Mode == "http_post" {
+		return a.sendHTTP(ctx, cmd)
+	}
 	a.mu.Lock()
 	var c *wsConn
 	if a.forward != nil {
@@ -679,6 +781,39 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		}
 		return transport.Receipt(echo), nil
 	}
+}
+
+func (a *Adapter) sendHTTP(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	echo := strconv.FormatUint(a.echo.Add(1), 10)
+	payload, err := injectEcho(cmd.Payload, echo)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.APIURL, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if a.cfg.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.AccessToken)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return "", err
+	}
+	var api apiResponse
+	if err := jsonx.Unmarshal(data, &api); err != nil {
+		return "", fmt.Errorf("onebot: http api response (status %d): %w", resp.StatusCode, err)
+	}
+	if api.Retcode != 0 {
+		return "", fmt.Errorf("onebot: http api retcode %d", api.Retcode)
+	}
+	return transport.Receipt(echo), nil
 }
 
 func injectEcho(payload []byte, echo string) ([]byte, error) {

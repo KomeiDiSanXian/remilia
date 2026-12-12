@@ -1,10 +1,16 @@
 package onebot
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,5 +328,75 @@ func TestForwardWSConnectRecvSend(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not receive command")
+	}
+}
+
+func TestHTTPPostMode(t *testing.T) {
+	var gotAction atomic.Value
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			Action string `json:"action"`
+		}
+		_ = jsonx.Unmarshal(raw, &env)
+		gotAction.Store(env.Action)
+		_, _ = w.Write([]byte(`{"status":"ok","retcode":0}`))
+	}))
+	defer apiSrv.Close()
+
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "10001"},
+		Mode:       "http_post",
+		ListenAddr: "127.0.0.1:0",
+		APIURL:     apiSrv.URL,
+		Secret:     "s3cret",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+
+	body := []byte(groupEvent)
+	mac := hmac.New(sha1.New, []byte("s3cret"))
+	mac.Write(body)
+	sig := hex.EncodeToString(mac.Sum(nil))
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+a.Addr()+"/", bytes.NewReader(body))
+	req.Header.Set("X-Signature", "sha1="+sig)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv = %d %v", len(items), err)
+	}
+
+	bad, _ := http.NewRequest(http.MethodPost, "http://"+a.Addr()+"/", bytes.NewReader(body))
+	bad.Header.Set("X-Signature", "sha1=deadbeef")
+	resp, err = http.DefaultClient.Do(bad)
+	if err != nil {
+		t.Fatalf("bad post: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad status = %d", resp.StatusCode)
+	}
+
+	raw, _ := jsonx.Marshal(map[string]any{"action": "send_group_msg", "params": map[string]any{"group_id": "1", "message": []any{}}})
+	if _, err := a.Send(ctx, transport.RawCommand{Payload: raw}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got, _ := gotAction.Load().(string); got != "send_group_msg" {
+		t.Fatalf("action = %q", got)
 	}
 }

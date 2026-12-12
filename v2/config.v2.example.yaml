@@ -12,9 +12,11 @@ accounts:
     platform: onebot
     account: "10001"
     onebot:
-      mode: reverse            # reverse | forward
+      mode: reverse            # reverse | forward | http_post
       listen: "127.0.0.1:8080"
       # ws_url: "ws://127.0.0.1:3001"  # mode: forward 时必填
+      # api_url: "http://127.0.0.1:5700" # mode: http_post 时必填
+      # secret: "${ONEBOT_SECRET}"     # mode: http_post 的 HMAC-SHA1 密钥
       path: "/"
       token: ""
     spool_dir: data/default/onebot/10001/spool
@@ -86,6 +88,11 @@ plugins:
   # broadcast:
   #   groups_only: true
   #   max_chats: 200
+  # antispam:
+  #   limit: 5
+  #   window: 5s
+  #   reply: "发言太快，请稍后再试。"
+  # remind: {}                # /remind 10m 喝水
 
 ha:
   mode: process             # standalone | process | node
