@@ -43,6 +43,27 @@
 - **持久化状态**：新增 `state/sqlitestore` 与 `state.backend: sqlite`；每次 Put 单行更新，避免 `filestore` 整 namespace 重写。`remilia-import` 增加 `--state-backend sqlite`。
 - **权限热路径**：`builtin/permission.Authorize` 改为锁内直接判定，取消每次鉴权的 map/slice/sort。
 - **历史回放与影子执行（#231）**：新增只读历史 `spool.Historian`（WAL 按天归档 + Redis `XRANGE`）、`cmd/remilia-replay` dry-run CLI、机器可读回放报告与基线 diff（`--fail-on-diff` 退出码 3）。效果只进入内存 recorder，不发送、不写生产 outbox；`ha.spool.history_retention` 控制 WAL 归档保留窗口（默认 14 天）。用于切换前按账号回放验证（#171）与插件升级 diff；详见 [`docs/04-operations/REPLAY.md`](docs/04-operations/REPLAY.md)。
+- **ACL 用户白名单（#165）**：用户名单支持 `disabled`/`blacklist`/`whitelist` 三种模式；新增 `/acl mode|clear|stats|remark`，模式、备注与名单持久化；`remilia-import` 映射 v1 三种 ACL 模式与 `note`，未知模式硬失败，重跑幂等。
+- **权限角色与邀请码（#166/#173）**：新增 `Role{name,level,permissions}`、配置/状态加载、`/perm role define|delete|list|assign|revoke`、等级/通配符提权防护；`/perm code create|list|revoke|redeem` 单次角色邀请码（owner 级角色仅 owner 可签发）；`/plugin list|info|unload`，核心插件拒绝卸载；v2 无隐式 owner，需预先配置 `plugins.permission.owners`。
+- **消息历史（#167/#175）**：`builtin/messagelog` 支持 JSONL/SQLite 双后端、`/msglog tail|query|stats [chat/user/event/kw/since/until/limit]`、附件元数据、按天保留期与后台回收；`words=1` 时按历史重建日/会话/用户/词频统计（ASCII 词 + CJK bigram）。
+- **审计日志（#168）**：新增 `plugin.AuditRecord`/`Context.Audit`/`Host.Audit`；`builtin/auditlog` 提供 SQLite/JSONL 后端、`/logs recent|search|user|action|stats|export`、保留期与导出；审计 permission/ACL/plugin/ratelimit 变更，`logviewer` 只保留裸 `/logs` 尾读。
+- **警告与清屏（#169）**：`/warn` 持久化警告历史并支持 `/warnings [user]`；`/clean <n> [user]` 撤回最近消息；`kick --ban` 增加可移植 `Message.Ban`（Telegram 永久封禁、Discord ban，OneBot 等降级为踢出）。
+- **欢迎/告别（#172）**：`/welcome|/farewell on|off|set|status` 与 `global` 子命令；配置默认 → 全局覆盖 → 本群覆盖的分层解析；`{user}` 渲染显示名、`{group}`/`{chat}` 渲染群名，不再自动 @。
+- **自定义命令/自动回复（#174）**：稳定 ID、`{user}/{group}/{time}/{date}/{datetime}` 变量、exact/prefix/regex/contains 匹配、按规则冷却；导出 `MapLegacy` 映射 v1 规则并报告不可映射项。
+- **限流与封禁（#175）**：新增 `builtin/ratelimit`（`/rl status|bans|unban|reset|limit|stats`），按用户/命令分钟窗口限流，违规计数自动封禁并持久化，重启后首条消息即生效。
+- **调度与作业（#176）**：`scheduler` 支持 5 字段 cron（`*`/范围/步长/列表/Sunday=0/7）；新增 `job.Manager`（超时、指数退避重试、链式执行、取消、状态与有界历史）；`/job list|status|run|cancel|history`。
+- **引擎（#177）**：`Matcher.Once()`/`TTL()` 一次性与限时路由；`Engine.DisableGroup/EnableGroup` 运行期启停分组；`command.Definition` 支持类型化参数（text/int/float/bool/duration/user、默认值、choices/pattern/min/max、示例）与 `Bind`；`/help` 渲染参数与示例。
+- **i18n（#178）**：`Bundle.TData` 支持 `text/template`（`{{.name}}`、upper/lower/default），保留 fmt 风格 `T`；`Bundle.Reload` 原子重载，失败保留旧文案；`/lang reload`（admin）。
+- **配置热重载与日志（#179）**：新增 `logging.level|format|file|add_source` 与轮询式 `reload.enabled|interval`（校验、去抖、失败回滚）；`/healthz` 暴露重载状态，`/readyz` 不受影响；`logging.*` 为热重载，其余字段重启生效。
+- **插件宿主（#180）**：`Descriptor.ConfigSchema` 在 Setup 前校验未知键/类型/必填并填默认值；`Manifest.OptionalDeps` 与 `name@constraint` 版本约束；`plugin.Bus`（`Context.Bus`）发布 loaded/disabled/reloaded；`Descriptor.Reload` 原地热重载并保留实例/matcher/订阅；分发侧为每个 Host 注入独立总线。
+- **OneBot 富媒体（#182）**：`effect.Message.Forward` 发送合并转发，`ForwardResolver` 展开；`onebot.enrich_quote` 可选回查引用图片/文件；群文件列表/上传/URL/删除与 `ocr_image`；新增 `Forward/QuoteEnrich/GroupFiles/OCR` 能力位。
+- **Milky/Satori（#185）**：Milky 群文件/目录/移动/重命名、合并转发发送与展开；Satori 角色管理、ProxyFetch、Meta、InternalCall（`satori.platform`/`user_id` 原生头）；新增 `GroupFolders/GuildRoles/ProxyFetch/MetaAPI/InternalAPI` 能力位与 typed `ErrNotSupported`。
+- **管理面预检（#232）**：新增 `remilia doctor [--json] [--online] [--account]`，十项检查（config/env、数据目录、state/lease/spool/outbox、admin 暴露规则、插件、平台凭据、时钟偏差），稳定 JSON 报告、失败退出码、密钥脱敏；`GET /api/v1/doctor`。
+- **可观测性（#233）**：OTel OTLP 链路（spool→ingest→engine→emit→send），受保护 pprof（默认关闭、token/回环限制），可选 coredump dump；新增 `observability.*` 配置与运维文档。
+- **发布双线（#245）**：拆分 framework `v2.x.y` 与 distribution `remilia-v2.x.y` 发布流水线，tag 守卫、distribution framework-tag preflight、nightly 版本、RC 不覆盖 `latest`、双版本注入 `--version`/`/health`/`/metrics`/启动日志。
+- **插件供应链（#239）**：新增 `plugin.lock`（name/version/source/manifest+artifact sha256）、ed25519 签名与信任策略、密钥轮换/吊销、`cmd/plugin-sign`、`pluginlint -lockfile/-trust-config/-write-lock` 与 CI 漂移检查；`Registry.Verify` 作为外部代码加载前的验证闸门。
+- **更新器（#242）**：新增 `builtin/updater` 与 `/update check|status|apply|rollback`：按 stable/rc/beta 频道检查 GitHub Releases、semver/降级策略；`checksums.txt` sha256 强制校验，可选 `gh attestation verify`；`<exe>.new` + `pending.json` 分阶段替换、平台重启脚本、boot grace 失败自动回滚、`last_good`/历史状态；drain/offline 守卫与审计。
+- **QQ 富消息（#183）**：`effect.Message` 新增 `Markdown`/`ARK`/`ReactionRemove` 与统一文本降级；QQ 官方 Markdown/ARK 映射、超长/非法降级、频道表情回应、素材库上传/列表/删除；新增 `Markdown/ARK/Materials/ChannelReactions` 能力位。
 
 ### 修复
 
