@@ -56,6 +56,16 @@ accounts:
   #   discord:
   #     token: "${DISCORD_BOT_TOKEN}"
 
+  # QQ 官方机器人（webhook）示例：
+  # - tenant: default
+  #   platform: qq
+  #   account: "appid"
+  #   qq:
+  #     app_id: "${QQ_APP_ID}"
+  #     app_secret: "${QQ_APP_SECRET}"
+  #     listen: "0.0.0.0:8081"
+  #     path: "/qq/webhook"
+
 state:
   backend: memory           # memory | file | redis
   # dir: data/state         # file 后端默认按账号 state_dir

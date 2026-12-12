@@ -17,7 +17,7 @@ v1 冻结在 `v1-archived` 分支，只做安全修复；`master` 只包含 v2�
 - `identity`：账号/租户/实例标识
 - `event`：wire 事件、`DedupKey`、`Seq`、JSON codec
 - `effect`：效果与幂等键、内存 outbox、`fileoutbox`（fsync + commit 帧 + replay）
-- `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向/正向 WS + `http_post`（含 notice/request/撤回）、Telegram long polling、Milky、Satori、Discord gateway
+- `transport`：`Source`/`Codec`/`Sink` 接口、mock、webhook、OneBot 反向/正向 WS + `http_post`（含 notice/request/撤回）、Telegram long polling、Milky、Satori、Discord gateway、QQ 官方 webhook（Ed25519 + passive msg_id/msg_seq）
 - `spool`：接口 + 内存、WAL、Redis Streams（commit 水位 + done）
 - `lease`：接口 + 内存、Redis（standard）、etcd（strict）、K8s（strict）、本地文件锁
 - `state`：接口 + 内存、文件快照、Redis 共享存储、`Scoped` 账号隔离、Redis `DedupStore`

@@ -1,0 +1,225 @@
+package qq
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+)
+
+func testKey(secret string) ed25519.PrivateKey {
+	seed := []byte(secret)
+	for len(seed) < ed25519.SeedSize {
+		seed = append(seed, seed...)
+	}
+	return ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize])
+}
+
+type fakeQQ struct {
+	mu     sync.Mutex
+	token  int
+	send   map[string]any
+	auth   string
+	status int
+}
+
+func (f *fakeQQ) handler(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/getAppAccessToken"):
+		f.token++
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":"7200"}`))
+	case strings.HasPrefix(r.URL.Path, "/v2/groups/"):
+		raw, _ := io.ReadAll(r.Body)
+		_ = jsonx.Unmarshal(raw, &f.send)
+		f.auth = r.Header.Get("Authorization")
+		if f.status != 0 {
+			w.WriteHeader(f.status)
+			_, _ = w.Write([]byte(`{"code":1,"message":"err"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"sent-1"}`))
+	default:
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}
+}
+
+func newAdapter(t *testing.T, fake *fakeQQ) (*Adapter, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:      "app",
+		AppSecret:  "secret",
+		BaseURL:    srv.URL,
+		TokenURL:   srv.URL + "/app/getAppAccessToken",
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	return a, srv
+}
+
+func signedRequest(t *testing.T, url string, body []byte, ts string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	sig := ed25519.Sign(testKey("secret"), append([]byte(ts), body...))
+	req.Header.Set(headerSignature, hex.EncodeToString(sig))
+	req.Header.Set(headerTimestamp, ts)
+	return req
+}
+
+func TestWebhookValidationAndDispatch(t *testing.T) {
+	fake := &fakeQQ{}
+	a, _ := newAdapter(t, fake)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer a.Close(context.Background())
+	base := "http://" + a.Addr() + a.cfg.Path
+	ts := "1700000000"
+
+	// op=13 validation
+	body := []byte(`{"op":13,"d":{"plain_token":"plain","event_ts":"1700000001"}}`)
+	req := signedRequest(t, base, body, ts)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("validation: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var vr struct {
+		PlainToken string `json:"plain_token"`
+		Signature  string `json:"signature"`
+	}
+	if err := jsonx.Unmarshal(raw, &vr); err != nil || vr.PlainToken != "plain" {
+		t.Fatalf("validation response = %s %v", raw, err)
+	}
+	sig, _ := hex.DecodeString(vr.Signature)
+	if !ed25519.Verify(testKey("secret").Public().(ed25519.PublicKey), []byte("1700000001plain"), sig) {
+		t.Fatal("validation signature mismatch")
+	}
+
+	// op=0 dispatch
+	dispatch := []byte(`{"op":0,"t":"GROUP_AT_MESSAGE_CREATE","id":"evt-1","d":{"id":"msg-1","content":"<@!bot> /ping","timestamp":"2023-11-15T06:13:20Z","group_openid":"g1","author":{"member_openid":"u1","member_nickname":"alice","member_role":"admin"}}}`)
+	req = signedRequest(t, base, dispatch, ts)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatch status = %d", resp.StatusCode)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv = %d %v", len(items), err)
+	}
+	ev, err := a.Decode(items[0])
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.Kind != event.KindGroupMessage || ev.Chat.ID != "g1" || ev.Sender.ID != "u1" || ev.Sender.GroupRole != event.GroupRoleAdmin {
+		t.Fatalf("event = %+v", ev)
+	}
+	if len(ev.Segments) != 1 || ev.Segments[0].Text != "/ping" {
+		t.Fatalf("segments = %+v", ev.Segments)
+	}
+
+	raw2, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: string(items[0].Receipt),
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "pong"}}},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	receipt, err := a.Send(ctx, raw2)
+	if err != nil || receipt != "sent-1" {
+		t.Fatalf("Send = %q %v", receipt, err)
+	}
+	fake.mu.Lock()
+	send := fake.send
+	auth := fake.auth
+	fake.mu.Unlock()
+	if send["msg_id"] != "msg-1" || send["content"] != "pong" {
+		t.Fatalf("send body = %+v", send)
+	}
+	if auth != "QQBot tok" {
+		t.Fatalf("auth = %q", auth)
+	}
+	if _, ok := send["msg_seq"]; !ok {
+		t.Fatalf("missing msg_seq: %+v", send)
+	}
+}
+
+func TestEncodeWithoutTicketExpires(t *testing.T) {
+	fake := &fakeQQ{}
+	a, _ := newAdapter(t, fake)
+	_, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "missing",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "x"}}},
+	})
+	if err != effect.ErrReplyWindowExpired {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSendErrorAndTokenRefresh(t *testing.T) {
+	fake := &fakeQQ{status: http.StatusUnauthorized}
+	a, _ := newAdapter(t, fake)
+	raw, _ := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "missing",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "x"}}},
+	})
+	_ = raw
+	a.putTicket("r", "m1", "", time.Minute)
+	raw, _ = a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "x"}}},
+	})
+	if _, err := a.Send(context.Background(), raw); err == nil || !strings.Contains(err.Error(), "unauthorized") {
+		t.Fatalf("err = %v", err)
+	}
+	// 第二次会重新取 token。
+	a.putTicket("r2", "m2", "", time.Minute)
+	raw, _ = a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r2",
+		Chat:    event.Chat{ID: "g1", IsGroup: true},
+		Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "x"}}},
+	})
+	_, _ = a.Send(context.Background(), raw)
+	fake.mu.Lock()
+	tokens := fake.token
+	fake.mu.Unlock()
+	if tokens < 2 {
+		t.Fatalf("token requests = %d", tokens)
+	}
+}

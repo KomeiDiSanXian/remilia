@@ -145,7 +145,10 @@ func (r *Receiver) Close(ctx context.Context) error {
 	if srv == nil {
 		return nil
 	}
-	return srv.Shutdown(ctx)
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
 }
 
 func (r *Receiver) handle(w http.ResponseWriter, req *http.Request) {

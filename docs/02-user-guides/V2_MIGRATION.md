@@ -9,7 +9,7 @@ v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻
 
 - Go 1.27（从源码构建时）。
 - 推荐使用发布产物 `remilia`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia`。
-- 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（long polling）、Milky（WS+HTTP）、Satori、Discord。
+- 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（long polling）、Milky（WS+HTTP）、Satori、Discord、QQ 官方（webhook）。
 - v2 配置：复制 `config.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
 - v2 数据目录（`spool_dir` / `outbox_dir` / `state_dir`）必须与 v1 的 `data/` 分开，例如
   `data/v2/{tenant}/{platform}/{account}/`。
