@@ -28,12 +28,15 @@ const namespace = "permission"
 
 // Plugin 保存账号内 user -> permission 集合。
 type Plugin struct {
-	mu      sync.RWMutex
-	store   state.Store
-	owners  map[string]bool
-	admins  map[string]bool
-	trusted map[string]bool
-	grants  map[string]map[string]bool
+	mu sync.RWMutex
+	// persistMu 串行化 Grant/Revoke 的“改内存 + 快照 + 持久化”（#265）。
+	// 没有它时并发管理员操作可能把较旧的快照后写，撤销的授权会复活。
+	persistMu sync.Mutex
+	store     state.Store
+	owners    map[string]bool
+	admins    map[string]bool
+	trusted   map[string]bool
+	grants    map[string]map[string]bool
 }
 
 // New 返回 permission 插件工厂描述符。
@@ -258,6 +261,10 @@ const (
 //
 // 群角色不参与这里的 rank（#217），因此群主/群管理员不能通过 /perm
 // 把自己提升为账号级 owner/admin。
+//
+// #265：owner:* 与 * / *:* 一样是 owner 等价授权（grantMatches 会把它
+// 匹配到 owner），必须按 owner 等级校验，不能让 admin 通过 owner:* 自授
+// 最高角色。
 func (p *Plugin) canManagePermission(actor, permission string) bool {
 	p.mu.RLock()
 	rank := 0
@@ -270,15 +277,31 @@ func (p *Plugin) canManagePermission(actor, permission string) bool {
 		rank = rankTrusted
 	}
 	p.mu.RUnlock()
-	if permission == "*" || permission == "*:*" {
-		return rank >= rankOwner
-	}
-	required := permissionRank(permission)
+	required := manageRank(permission)
 	if required == 0 {
 		// 普通权限串（如 command:weather）由 admin 管理。
 		return rank >= rankAdmin
 	}
 	return rank >= required
+}
+
+// manageRank 返回授予该权限所需的账号级等级。
+//
+// 精确角色与等价通配（owner:*）按角色等级计算；* / *:* 是跨资源通配，
+// 只能由 owner 授予。普通权限串返回 0，由 admin 管理。
+func manageRank(permission string) int {
+	switch permission {
+	case "*", "*:*":
+		return rankOwner
+	}
+	if rank := permissionRank(permission); rank > 0 {
+		return rank
+	}
+	if strings.HasSuffix(permission, ":*") {
+		// owner:* 在 grantMatches 中覆盖 owner；admin:* 覆盖 admin。
+		return permissionRank(strings.TrimSuffix(permission, ":*"))
+	}
+	return 0
 }
 
 func permissionRank(name string) int {
@@ -327,10 +350,11 @@ func (p *Plugin) effective(ev event.Event) []string {
 
 // grantMatches 判断一条直接授权是否覆盖 required。
 //
-// 同时接受 v2 的 "prefix.*" 与 v1 importer 写入的 "resource:*"：
-// 后者在 v1 中表示该 resource 下的任意 action，迁移后不应退化为精确匹配。
+// 同时接受 v2 的 "prefix.*" 与旧 importer 曾写入的 "resource:*"：
+// #263 之后 importer 不再合成 resource:*，但已导入的 state 仍需按 v1
+// “该 resource 下任意 action”的语义解释；"*:*" 也按跨资源通配处理。
 func grantMatches(have, required string) bool {
-	if have == "*" || have == required {
+	if have == "*" || have == "*:*" || have == required {
 		return true
 	}
 	if strings.HasSuffix(have, ".*") && strings.HasPrefix(required, strings.TrimSuffix(have, "*")) {
@@ -344,31 +368,101 @@ func grantMatches(have, required string) bool {
 }
 
 // Grant 给用户授予权限并持久化。
+//
+// #265：persistMu 覆盖“改内存 + 快照 + Put”，保证并发 Grant/Revoke 以同一
+// 顺序应用；持久化失败时回滚内存，调用方能得到明确错误而不是内存/磁盘分叉。
 func (p *Plugin) Grant(ctx context.Context, userID, permission string) error {
+	permission = strings.TrimSpace(permission)
+	if permission == "" {
+		return fmt.Errorf("permission: empty permission")
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+
 	p.mu.Lock()
+	if p.grants == nil {
+		p.grants = make(map[string]map[string]bool)
+	}
 	if p.grants[userID] == nil {
 		p.grants[userID] = make(map[string]bool)
 	}
+	_, existed := p.grants[userID][permission]
 	p.grants[userID][permission] = true
+	raw, err := marshalGrantsLocked(p.grants[userID])
 	p.mu.Unlock()
-	return p.save(ctx, userID)
+	if err != nil {
+		p.restoreGrant(userID, permission, existed)
+		return err
+	}
+	if err := p.store.Put(ctx, namespace, "user:"+userID, raw); err != nil {
+		p.restoreGrant(userID, permission, existed)
+		return fmt.Errorf("permission: persist grant %q for %q: %w", permission, userID, err)
+	}
+	return nil
 }
 
-// Revoke 撤销权限并持久化。
+// Revoke 撤销权限并持久化（#265：与 Grant 共用 persistMu，撤销结果不会被
+// 并发写入的旧快照覆盖）。
 func (p *Plugin) Revoke(ctx context.Context, userID, permission string) error {
+	permission = strings.TrimSpace(permission)
+	if permission == "" {
+		return fmt.Errorf("permission: empty permission")
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+
 	p.mu.Lock()
+	_, existed := p.grants[userID][permission]
 	if p.grants[userID] != nil {
 		delete(p.grants[userID], permission)
 	}
 	empty := len(p.grants[userID]) == 0
-	p.mu.Unlock()
-	if empty {
-		if err := p.store.Delete(ctx, namespace, "user:"+userID); err != nil && !errors.Is(err, state.ErrNotFound) {
-			return err
-		}
-		return nil
+	var raw []byte
+	var err error
+	if !empty {
+		raw, err = marshalGrantsLocked(p.grants[userID])
 	}
-	return p.save(ctx, userID)
+	p.mu.Unlock()
+	if err != nil {
+		p.restoreGrant(userID, permission, existed)
+		return err
+	}
+	var persistErr error
+	if empty {
+		persistErr = p.store.Delete(ctx, namespace, "user:"+userID)
+		if errors.Is(persistErr, state.ErrNotFound) {
+			persistErr = nil
+		}
+	} else {
+		persistErr = p.store.Put(ctx, namespace, "user:"+userID, raw)
+	}
+	if persistErr != nil {
+		p.restoreGrant(userID, permission, existed)
+		return fmt.Errorf("permission: persist revoke %q for %q: %w", permission, userID, persistErr)
+	}
+	return nil
+}
+
+// restoreGrant 回滚一次失败的 Grant/Revoke 对内存的修改。
+func (p *Plugin) restoreGrant(userID, permission string, existed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !existed {
+		if set := p.grants[userID]; set != nil {
+			delete(set, permission)
+			if len(set) == 0 {
+				delete(p.grants, userID)
+			}
+		}
+		return
+	}
+	if p.grants == nil {
+		p.grants = make(map[string]map[string]bool)
+	}
+	if p.grants[userID] == nil {
+		p.grants[userID] = make(map[string]bool)
+	}
+	p.grants[userID][permission] = true
 }
 
 // Has 判断用户是否被显式授权。
@@ -378,19 +472,14 @@ func (p *Plugin) Has(userID, permission string) bool {
 	return p.grants[userID][permission]
 }
 
-func (p *Plugin) save(ctx context.Context, userID string) error {
-	p.mu.RLock()
-	set := make([]string, 0, len(p.grants[userID]))
-	for perm := range p.grants[userID] {
+// marshalGrantsLocked 序列化一个用户的授权集合；调用方必须持有 p.mu。
+func marshalGrantsLocked(grants map[string]bool) ([]byte, error) {
+	set := make([]string, 0, len(grants))
+	for perm := range grants {
 		set = append(set, perm)
 	}
-	p.mu.RUnlock()
 	sort.Strings(set)
-	raw, err := jsonx.Marshal(set)
-	if err != nil {
-		return err
-	}
-	return p.store.Put(ctx, namespace, "user:"+userID, raw)
+	return jsonx.Marshal(set)
 }
 
 func (p *Plugin) load(ctx context.Context) error {
@@ -400,6 +489,9 @@ func (p *Plugin) load(ctx context.Context) error {
 	items, err := p.store.List(ctx, namespace, "user:", 0)
 	if err != nil {
 		return fmt.Errorf("permission: load: %w", err)
+	}
+	if p.grants == nil {
+		p.grants = make(map[string]map[string]bool)
 	}
 	for _, item := range items {
 		var perms []string

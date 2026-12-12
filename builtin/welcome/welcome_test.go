@@ -48,7 +48,8 @@ func newHost(t *testing.T, cfg map[string]any) (*engine.Engine, *plugin.Host) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
-		Config: map[string]map[string]any{"welcome": cfg},
+		// #259：welcome 管理命令是账号级 admin（群角色只用于会话内命令）。
+		Config: map[string]map[string]any{"welcome": cfg, "permission": {"admins": []any{"admin"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)

@@ -21,6 +21,12 @@ func TestGrantMatchesV1Wildcard(t *testing.T) {
 		{"command.*", "command:weather", false},
 		{"admin", "admin", true},
 		{"admin", "owner", false},
+		// #263：v1 {*,*} 历史上被写成 *:*，v2 必须把它当作通配授权。
+		{"*:*", "admin", true},
+		{"*:*", "command:weather", true},
+		{"admin:manage", "admin", false},
+		{"admin:manage", "admin:kick", false},
+		{"admin:manage", "admin:manage", true},
 	}
 	for _, c := range cases {
 		if got := grantMatches(c.have, c.required); got != c.want {
@@ -45,6 +51,26 @@ func TestCanManagePermissionPreventsEscalation(t *testing.T) {
 	}
 	if !p.canManagePermission("admin", "command:weather") {
 		t.Fatal("admin should manage ordinary permissions")
+	}
+}
+
+// TestAdminCannotGrantOwnerWildcard 覆盖 #265：owner:* 是 owner 等价授权，
+// admin 不能借此自授/转授最高角色。
+func TestAdminCannotGrantOwnerWildcard(t *testing.T) {
+	p := &Plugin{
+		owners: map[string]bool{"owner": true},
+		admins: map[string]bool{"admin": true},
+	}
+	for _, permission := range []string{"owner", "owner:*", "*", "*:*"} {
+		if p.canManagePermission("admin", permission) {
+			t.Fatalf("admin must not grant %q", permission)
+		}
+		if !p.canManagePermission("owner", permission) {
+			t.Fatalf("owner should grant %q", permission)
+		}
+	}
+	if !p.canManagePermission("admin", "admin:*") {
+		t.Fatal("admin should be able to delegate admin-equivalent wildcard")
 	}
 }
 

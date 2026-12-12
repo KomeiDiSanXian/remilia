@@ -150,7 +150,9 @@ ha:
 - 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ 支持 webhook 与 WebSocket gateway，WeChat 支持长连接与 webhook，Telegram/Satori 支持 polling/WS 与 webhook，Discord 支持 gateway 与 interactions。
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
 - 权限：已接入命令分发鉴权，支持 owner/admin/trusted、群角色、授权通配与持久化；
-  v1 的自定义 Role/Level/Provider 尚未等价移植（详见 40 审计）。
+  v1 的自定义 Role/Level/Provider 尚未等价移植（详见 40 审计）。群主/群管理员只获得当前会话的
+  chat-admin；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的配置仍是
+  账号级 state，因此其管理命令保持账号级 admin（#259）。
 - admin API 只读；没有配置热更新、灰度 API、Dashboard。
 - config 热重载、tracing/pprof/coredump 仍未移植。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
@@ -172,9 +174,16 @@ ha:
 # 确认后去掉 --dry-run
 ```
 
-导入范围：`user_roles`、`user_permissions`（写成 `resource:action` 与
-`resource:*`）、`acl_entry_models` 黑名单。内置角色会展开为 v2 可识别的权限
-（如 `superadmin`→`*`、`moderator`→v1 默认权限）；自定义角色保留角色名，
-需要人工映射。v1 ACL `disabled` 模式的名单不会被导入为 deny；白名单模式
-无法映射到 v2 用户白名单，会跳过并告警。导入前请停止 v2 进程或确认它没有
-持有该 state 目录。
+导入范围：`user_roles`、`user_permissions`、`acl_entry_models` 黑名单。内置角色会
+展开为 v2 可识别的权限（如 `superadmin`→`*`、`moderator`→v1 默认权限）；自定义角色
+保留角色名，需要人工映射。
+
+- v1 直接权限按 `resource:action` **精确**导入，不再额外生成 `resource:*`（#263）。
+  `{*, *}` 授权映射为 v2 的 `*`；`--dry-run` 会打印实际的 v2 授权串。
+- v1 ACL `disabled`（mode=0）的名单不生效，只出现在报告中；黑名单（mode=1）导入为
+  v2 拒绝用户；白名单（mode=2）没有 v2 用户级等价物，**导入整体中止且不写任何
+  state**（#264）。`--dry-run` 会列出 ACL 模式、条目和未映射数据。
+- 重复执行是合并语义（#269）：只补充 v2 中尚不存在的 v1 授权，v2 新增的授权保留；
+  已在 v2 撤销的 v1 授权不会被重新加回。dry-run 会输出 add/skip/revoked-in-v2 决策。
+
+导入前请停止 v2 进程或确认它没有持有该 state 目录。

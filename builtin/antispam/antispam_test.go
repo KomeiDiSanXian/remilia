@@ -48,7 +48,8 @@ func newHost(t *testing.T) (*engine.Engine, *plugin.Host) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: st,
-		Config: map[string]map[string]any{"antispam": {"limit": 2, "window": "1m"}},
+		// #259：/antispam 开关是账号级 state，需要配置的账号级 admin。
+		Config: map[string]map[string]any{"antispam": {"limit": 2, "window": "1m"}, "permission": {"admins": []any{"admin"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)

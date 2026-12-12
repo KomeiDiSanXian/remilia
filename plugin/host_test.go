@@ -835,6 +835,166 @@ func TestHostReloadDoubleFailureMarksDisabled(t *testing.T) {
 	}
 }
 
+// TestSetupTimeoutLeavesNoMatchers 覆盖 #281：忽略 ctx 的 Setup 在超时后
+// 再注册 matcher，不能让它在引擎里继续处理事件。
+func TestSetupTimeoutLeavesNoMatchers(t *testing.T) {
+	reg := NewRegistry()
+	release := make(chan struct{})
+	lateDone := make(chan struct{})
+	var hits atomic.Int32
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("slow", ScopeAccount),
+			Setup: func(c *Context) (any, error) {
+				<-release
+				if c.Engine != nil {
+					c.Engine.OnCommand("group_message", "slowcmd").ID("slow/cmd").Handle(func(*engine.Context) error {
+						hits.Add(1)
+						return nil
+					})
+				}
+				close(lateDone)
+				return nil, errors.New("late setup")
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identityForTest()
+	h, err := NewHost(HostConfig{
+		Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+		SetupTimeout: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err == nil {
+		t.Fatal("expected setup timeout")
+	}
+	close(release)
+	select {
+	case <-lateDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late setup did not finish")
+	}
+	// Engine 的命令索引可能已在迟到注册前构建；Process 会读取最新 state。
+	ev := event.Event{
+		ID: "e", DedupKey: "d", Kind: "group_message", Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: "/slowcmd"}},
+	}
+	if err := eng.Process(context.Background(), ev); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("timed-out setup registered a live matcher: hits=%d", hits.Load())
+	}
+}
+
+// TestDisablePluginTeardownErrorRemainsRecoverable 覆盖 #281：teardown 报错
+// 后插件必须处于“已停用、可 Enable”的状态，而不是未加载且未停用。
+func TestDisablePluginTeardownErrorRemainsRecoverable(t *testing.T) {
+	reg := NewRegistry()
+	var failTeardown atomic.Bool
+	failTeardown.Store(true)
+	var hits atomic.Int32
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("dummy", ScopeAccount),
+			Setup: func(pctx *Context) (any, error) {
+				pctx.Engine.OnCommand("group_message", "dummy").ID("dummy/cmd").Handle(func(*engine.Context) error {
+					hits.Add(1)
+					return nil
+				})
+				return "dummy", nil
+			},
+			Teardown: func(*Context) error {
+				if failTeardown.CompareAndSwap(true, false) {
+					return errors.New("teardown boom")
+				}
+				return nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	ctx := context.Background()
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+
+	ev := event.Event{
+		ID: "e", DedupKey: "d", Kind: "group_message", Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: "/dummy"}},
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("initial hits = %d", hits.Load())
+	}
+	if err := h.DisablePlugin(ctx, "dummy"); err == nil {
+		t.Fatal("expected teardown error from DisablePlugin")
+	}
+	if _, ok := h.Get("dummy"); ok {
+		t.Fatal("failed disable should still unload the instance")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("matcher survived failed disable: hits=%d", hits.Load())
+	}
+	if err := h.EnablePlugin(ctx, "dummy"); err != nil {
+		t.Fatalf("EnablePlugin after failed disable: %v", err)
+	}
+	if _, ok := h.Get("dummy"); !ok {
+		t.Fatal("plugin not loaded after EnablePlugin")
+	}
+	if err := eng.Process(ctx, ev); err != nil {
+		t.Fatalf("process after enable: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("enabled hits = %d, want 2", hits.Load())
+	}
+}
+
+// TestEnablePluginUnloadedReturnsError 覆盖 #281：未加载且未停用的插件不能
+// 把 EnablePlugin 伪装成成功。
+func TestEnablePluginUnloadedReturnsError(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("loaded", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "loaded", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	ctx := context.Background()
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+	if err := h.EnablePlugin(ctx, "missing"); err == nil || !strings.Contains(err.Error(), "not loaded") {
+		t.Fatalf("EnablePlugin missing = %v, want not loaded", err)
+	}
+	if err := h.EnablePlugin(ctx, "loaded"); err != nil {
+		t.Fatalf("EnablePlugin loaded plugins should be idempotent: %v", err)
+	}
+}
+
 func TestHostInjectsSharedServices(t *testing.T) {
 	reg := NewRegistry()
 	var got any

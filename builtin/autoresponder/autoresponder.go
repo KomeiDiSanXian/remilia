@@ -92,8 +92,9 @@ func (p *Plugin) registerManage() {
 		Usage:    "/auto <add|del|list> [keyword] [reply]",
 		Summary:  "管理关键词自动回复",
 		Category: "管理",
-		// #217：自动回复属于当前会话配置，群角色通过 chat-admin 即可管理。
-		Permissions: []string{"chat-admin"},
+		// #259：自动回复保存为账号级 rule:<keyword>，chat-admin 写入会影响
+		// 所有会话；在 per-chat state 落地前保持账号级 admin。
+		Permissions: []string{"admin"},
 		Subcommands: []command.Subcommand{
 			{Name: "add", Usage: "/auto add <keyword> <reply>", Summary: "添加规则"},
 			{Name: "del", Usage: "/auto del <keyword>", Summary: "删除规则"},
@@ -136,7 +137,7 @@ func (p *Plugin) registerManage() {
 		p.engine.OnDefinition(kind, def).
 			ID("autoresponder/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
 	}

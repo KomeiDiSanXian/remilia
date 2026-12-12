@@ -147,9 +147,10 @@ func (p *Plugin) registerCommand() {
 	def := command.Definition{
 		Name:     "stats",
 		Usage:    "/stats",
-		Summary:  "查看今日消息统计",
+		Summary:  "查看今日消息统计（chat-admin 仅当前会话）",
 		Category: "管理",
-		// #217：统计只读取当前会话，群角色通过 chat-admin 即可查看。
+		// #260：chat-admin 只能看到当前会话；账号级全景视图需要在 handler
+		// 里用同一 Authorizer 再判定 admin，绝不把其他会话 ID 暴露给群管理员。
 		Permissions: []string{"chat-admin"},
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
@@ -159,20 +160,39 @@ func (p *Plugin) registerCommand() {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
 			}).
 			Handle(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: p.report(c.Event().Chat.ID)})
+				if p.engine.Authorize(c.Context(), c.Event(), "admin") {
+					return c.Reply(event.Segment{Type: event.SegmentText, Text: p.reportGlobal()})
+				}
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: p.reportCurrent(c.Event().Chat.ID)})
 			})
 	}
 }
 
-func (p *Plugin) report(chatID string) string {
+// reportCurrent 只报告当前会话的消息量，供 chat-admin 使用（#260）。
+func (p *Plugin) reportCurrent(chatID string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var b strings.Builder
+	fmt.Fprintf(&b, "本会话今日消息：%d\n", p.chats[chatID])
+	if users := p.users[chatID]; len(users) > 0 {
+		list := sortedUsers(users)
+		b.WriteString("本会话活跃用户：\n")
+		for i, item := range list {
+			if i >= 5 {
+				break
+			}
+			fmt.Fprintf(&b, "  %s: %d\n", item.key, item.n)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// reportGlobal 是账号级视图，只允许账号 admin 调用（#260）。
+func (p *Plugin) reportGlobal() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var b strings.Builder
 	fmt.Fprintf(&b, "今日消息：%d\n", p.total)
-	type kv struct {
-		key string
-		n   int
-	}
 	chats := make([]kv, 0, len(p.chats))
 	for id, n := range p.chats {
 		chats = append(chats, kv{id, n})
@@ -185,21 +205,21 @@ func (p *Plugin) report(chatID string) string {
 		}
 		fmt.Fprintf(&b, "  %s: %d\n", item.key, item.n)
 	}
-	if users := p.users[chatID]; len(users) > 0 {
-		list := make([]kv, 0, len(users))
-		for id, n := range users {
-			list = append(list, kv{id, n})
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].n > list[j].n })
-		b.WriteString("本会话活跃用户：\n")
-		for i, item := range list {
-			if i >= 5 {
-				break
-			}
-			fmt.Fprintf(&b, "  %s: %d\n", item.key, item.n)
-		}
-	}
 	return strings.TrimSpace(b.String())
+}
+
+type kv struct {
+	key string
+	n   int
+}
+
+func sortedUsers(users map[string]int) []kv {
+	list := make([]kv, 0, len(users))
+	for id, n := range users {
+		list = append(list, kv{id, n})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].n > list[j].n })
+	return list
 }
 
 func cloneIntMap(src map[string]int) map[string]int {

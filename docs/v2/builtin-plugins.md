@@ -17,7 +17,7 @@
 | `admin` | `/admin status\|plugins\|reload\|disable\|enable` | 运行期插件管理（需账号级 admin/owner） |
 | `pluginctrl` | `/plugin list\|off\|on\|reload [name]` | 按会话启停插件 |
 
-权限注意：群主/群管理员只获得 **chat-admin**（会话级），可以执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs）需要配置的 owner/admin 或显式授权。
+权限注意：群主/群管理员只获得 **chat-admin**（会话级），可执行 moderation（`/mute`、`/kick`、`/warn`）与当前会话的 `/stats`。账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs、以及 welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 的管理命令）需要配置的 owner/admin 或显式授权。后者仍使用账号级 state，在 #172/#174 提供 per-chat state 前不会下放给 chat-admin（#259）。
 
 ## 安全与管理
 
