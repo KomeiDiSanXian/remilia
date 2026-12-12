@@ -97,7 +97,20 @@ func TestACLManageAndAllowList(t *testing.T) {
 		t.Fatalf("Process acl: %v", err)
 	}
 	inst, _ := h.Get("acl")
-	if _, ok := inst.(*Plugin).denyChats["bad"]; !ok {
+	p := inst.(*Plugin)
+	if _, ok := p.denyChats["bad"]; !ok {
 		t.Fatal("deny-chat not applied")
+	}
+	if err := eng.Process(ctx, ev("allowed", "admin", "/acl allow-chat other", event.GroupRoleAdmin)); err != nil {
+		t.Fatalf("Process allow-chat: %v", err)
+	}
+	if !p.allowChats["other"] {
+		t.Fatal("allow-chat did not add to allowChats")
+	}
+	if err := eng.Process(ctx, ev("other", "u", "hi", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process other after allow: %v", err)
+	}
+	if len(em.effects) == 0 {
+		t.Fatal("allowed chat was still blocked")
 	}
 }

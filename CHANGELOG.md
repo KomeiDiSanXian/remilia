@@ -34,7 +34,9 @@
 - **平台管理接口**：新增 GroupManager/AutoModerator/GroupInfoProvider/UserInfoProvider/SessionNotifier/MessageHistoryProvider/TypingNotifier；OneBot、Milky、Satori、Discord、QQ、Telegram、企业微信按能力实现；账号 Host 通过 `Services["platform"]` 注入适配器。
 - **v1 数据导入**：新增 `remilia-import`，导入 v1 permission/ACL 的 SQLite 数据到 v2 file state（`user_roles`、`user_permissions`、ACL 黑名单）。
 - **切换/回滚演练**：新增 `scripts/cutover-drill.ps1` 与 `V2_CUTOVER_DRILL.md`，覆盖 importer、v2 启动/`/ping`、异常退出重启、v1 数据只读隔离；2026-12-12 本地演练 PASS。
-- **性能**：`engine.Process` 增加 per-event 命令解析缓存，400 命令场景约 6.5µs；单命令热路径约 1.6µs / 20 allocs。
+- **性能**：`engine.Process` 修复命令分发 O(N) 扫描（新增命令索引/有序归并）、单事件 Context 复用、middleware 链缓存、解析缓存懒分配与正文解析零分配；1000/4000 命令约 0.4–0.7µs，全命中 100 matcher 约 2.2µs。独立对照见 [`V1_V2_PARITY_2026-12.md`](docs/05-performance/V1_V2_PARITY_2026-12.md)。
+- **持久化状态**：新增 `state/sqlitestore` 与 `state.backend: sqlite`；每次 Put 单行更新，避免 `filestore` 整 namespace 重写。`remilia-import` 增加 `--state-backend sqlite`。
+- **权限热路径**：`builtin/permission.Authorize` 改为锁内直接判定，取消每次鉴权的 map/slice/sort。
 
 ### 修复
 

@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
+	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 )
 
 func main() {
@@ -37,10 +39,11 @@ func main() {
 
 func run() error {
 	var (
-		dbPath   = flag.String("db", "data/bot.db", "v1 SQLite database path")
-		stateDir = flag.String("state-dir", "", "v2 file state directory (default data/<tenant>/<platform>/<account>/state)")
-		account  = flag.String("account", "", "account ref: tenant/platform/account")
-		dryRun   = flag.Bool("dry-run", false, "print changes without writing")
+		dbPath       = flag.String("db", "data/bot.db", "v1 SQLite database path")
+		stateDir     = flag.String("state-dir", "", "v2 state directory (default data/<tenant>/<platform>/<account>/state)")
+		stateBackend = flag.String("state-backend", "file", "v2 state backend: file | sqlite")
+		account      = flag.String("account", "", "account ref: tenant/platform/account")
+		dryRun       = flag.Bool("dry-run", false, "print changes without writing")
 	)
 	flag.Parse()
 	if *account == "" {
@@ -77,9 +80,23 @@ func run() error {
 		return nil
 	}
 
-	store, err := filestore.Open(filestore.Config{Dir: dir})
-	if err != nil {
-		return err
+	var store state.Store
+	switch *stateBackend {
+	case "file":
+		s, err := filestore.Open(filestore.Config{Dir: dir})
+		if err != nil {
+			return err
+		}
+		store = s
+	case "sqlite":
+		s, err := sqlitestore.Open(sqlitestore.Config{Path: filepath.Join(dir, "state.db")})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = s.Close() }()
+		store = s
+	default:
+		return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
 	}
 	users, aclUsers, err := writeState(context.Background(), state.Scoped(store, ref.Key()), perms, denyUsers)
 	if err != nil {
@@ -140,7 +157,9 @@ func loadPermissions(db *sql.DB) (map[string]map[string]bool, error) {
 				_ = rows.Close()
 				return nil, err
 			}
-			add(user, strings.ToLower(strings.TrimSpace(role)))
+			for _, permission := range expandV1Role(strings.ToLower(strings.TrimSpace(role))) {
+				add(user, permission)
+			}
 		}
 		_ = rows.Close()
 	}
@@ -165,6 +184,30 @@ func loadPermissions(db *sql.DB) (map[string]map[string]bool, error) {
 		_ = rows.Close()
 	}
 	return perms, nil
+}
+
+// expandV1Role 把 v1 内置角色展开为 v2 可识别的权限串。
+//
+// v2 没有 v1 的 Role 对象/等级，未知自定义角色只能保留角色名；
+// 内置角色的权限按 v1 initExtraRoles 的定义展开，避免 superadmin 变成
+// 一个 v2 永远匹配不到的普通字符串。
+func expandV1Role(role string) []string {
+	switch role {
+	case "":
+		return nil
+	case "superadmin":
+		return []string{"superadmin", "*"}
+	case "admin":
+		return []string{"admin"}
+	case "user":
+		return []string{"user"}
+	case "moderator":
+		return []string{"moderator", "message:delete", "message:pin", "user:mute", "user:kick", "command:use"}
+	case "guest":
+		return []string{"guest"}
+	default:
+		return []string{role}
+	}
 }
 
 func loadACL(db *sql.DB) (map[string]bool, int, error) {
@@ -193,7 +236,11 @@ func loadACL(db *sql.DB) (map[string]bool, int, error) {
 		_ = rows.Close()
 	}
 	// mode: 0 disabled, 1 blacklist, 2 whitelist. v2 ACL can only represent blacklist.
-	if mode == 2 {
+	switch mode {
+	case 0:
+		// 关闭状态下名单不生效，不能导入成永久 deny。
+		users = map[string]bool{}
+	case 2:
 		fmt.Fprintln(os.Stderr, "[warn] v1 ACL is whitelist mode; v2 only supports chat allowlists, ACL entries are skipped")
 		users = map[string]bool{}
 	}

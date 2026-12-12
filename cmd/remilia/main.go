@@ -67,6 +67,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
+	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
@@ -552,6 +553,18 @@ func buildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store
 			return nil, nil, err
 		}
 		return s, func() error { return nil }, nil
+	case "sqlite":
+		path := cfg.State.Dir
+		if path != "" {
+			path = filepath.Join(path, ac.Tenant, ac.Platform, ac.Account, "state.db")
+		} else {
+			path = filepath.Join(ac.StateDir, "state.db")
+		}
+		s, err := sqlitestore.Open(sqlitestore.Config{Path: path})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s, s.Close, nil
 	case "redis":
 		addr := cfg.State.Addr
 		if addr == "" {

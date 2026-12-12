@@ -153,12 +153,14 @@ func (c *Context) EmitToTarget(chat event.Chat, target string, action effect.Act
 	return c.emitter.Emit(c.std, eff)
 }
 
-func (c *Context) forHandler(id string) *Context {
-	return &Context{
-		std:       c.std,
-		ev:        c.ev,
-		emitter:   c.emitter,
-		handlerID: id,
-		ext:       c.ext,
-	}
+// prepare 重置当前 matcher 的执行视图。
+//
+// Process 在单次事件内复用同一个 Context（与 v1 语义一致）：handler 不得在
+// 返回后继续持有 *Context；需要异步使用时必须自行复制所需数据。
+func (c *Context) prepare(id, group string, inv *command.Invocation, def *command.Definition) {
+	c.handlerID = id
+	c.group = group
+	c.inv = inv
+	c.def = def
+	c.ordinal = 0
 }

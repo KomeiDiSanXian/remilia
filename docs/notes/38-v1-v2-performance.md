@@ -1,4 +1,10 @@
-# v1 vs v2 热路径与迁移成本（2026-12）
+# v1 vs v2 热路径与迁移成本（2026-12，历史稿）
+
+> **2026-12 复核**：本文的原始对比存在口径问题（v1 场景含大量同命令 matcher，
+> v2 场景只含不同命令），不能单独作为「无退化」结论。独立复测、修复项与
+> 持久化/FSM/WAL 成本见 [`docs/05-performance/V1_V2_PARITY_2026-12.md`](../05-performance/V1_V2_PARITY_2026-12.md)。
+> 当前结论：命令分发、matcher、权限、解析、OneBot 解码已无相对 v1 的 CPU 退化；
+> filestore 写放大与 FSM 持久化成本仍需按业务取舍。
 
 本记录对应 MIG-10 的性能部分。数据来自本机（AMD Ryzen 7 5800H / Windows / Go 1.27.5），
 只用于相对比较，不是生产容量承诺。
@@ -40,9 +46,17 @@ fsync 通常明显快于本机 Windows。
 
 ## 3. 结论
 
-- 命令分发、matcher、权限检查等 CPU 热路径没有相对 v1 退化。
+- 原始版本命令分发是 O(N) 线性扫描：1000 命令约 9.5 µs、4000 命令约 35 µs，
+  相对 v1 commandIndex 是真实退化。已增加命令索引/有序归并，修复后 1000/4000
+  命令约 0.4–0.7 µs。
+- 原始版本全命中 matcher 每命中一次分配 Context，100 个全命中约 34–51 µs /
+  106 allocs；改为单事件 Context 复用后约 2.2 µs / 2 allocs。
+- 权限鉴权原始版本每次构造 map+slice+sort；改为锁内直接判定后 32–120 ns /
+  0 allocs。
 - 单账号内存占用更高（spool/outbox 窗口、dedup/sent、state）。
 - 单 chat 高并发吞吐低于 v1 `ExecPool`；多 chat 通过 `ChatWorkers` 横向扩展，
   换取同 chat 有序与状态安全。
+- 持久化 `filestore` 每次 Put 重写整个 namespace，10k key 约 6.4 ms/次；
+  已新增 `state/sqlitestore`（约 65 µs/次）并接入配置/导入器。
 - 需要压测时以真实平台消息速率、WAL 所在磁盘和 outbox 后端为准，不要直接用
   本机 µs 数字推算生产 QPS。

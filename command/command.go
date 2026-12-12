@@ -184,6 +184,11 @@ func parseFlag(token string) (name, value string, hasValue bool) {
 
 // split 按空白切分，支持单/双引号与反斜杠转义。
 func split(input string) ([]string, error) {
+	// 绝大多数命令不含引号/转义：strings.Fields 直接返回原串切片，
+	// 不为每个 token 复制字符串。
+	if !strings.ContainsAny(input, "\"'\\") {
+		return strings.Fields(input), nil
+	}
 	var (
 		out     []string
 		b       strings.Builder
