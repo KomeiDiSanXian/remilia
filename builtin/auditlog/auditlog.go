@@ -24,6 +24,8 @@ import (
 const (
 	defaultRetentionDays = 30
 	defaultMaxBytes      = 10 << 20
+	// maxRetentionDays 防止 retention_days 从 int64 转换到 int 时溢出（#285）。
+	maxRetentionDays = 36500
 )
 
 // Plugin 写审计日志。
@@ -80,6 +82,9 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	retention := defaultRetentionDays
 	if raw, ok := configInt(pctx.Config["retention_days"]); ok && raw > 0 {
+		if raw > maxRetentionDays {
+			return nil, fmt.Errorf("auditlog: retention_days %d exceeds limit %d", raw, maxRetentionDays)
+		}
 		retention = int(raw)
 	}
 	maxBytes := int64(defaultMaxBytes)

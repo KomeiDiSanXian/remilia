@@ -172,3 +172,28 @@ func TestAuditRotatesAndRetains(t *testing.T) {
 		t.Fatalf("expired rotated audit file should be removed: %v", err)
 	}
 }
+
+// TestAuditRetentionDaysUpperBound 覆盖 #285 的 CodeQL 整数转换告警：
+// retention_days 必须在转换到 int 前做上限校验。
+func TestAuditRetentionDaysUpperBound(t *testing.T) {
+	dir := t.TempDir()
+	reg := plugin.NewRegistry()
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+		Config: map[string]map[string]any{"auditlog": {
+			"path":           filepath.Join(dir, "audit.jsonl"),
+			"retention_days": int64(maxRetentionDays + 1),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err == nil {
+		t.Fatal("Start should reject retention_days above maxRetentionDays")
+	}
+}
