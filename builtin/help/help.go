@@ -37,6 +37,10 @@ func New() *plugin.Descriptor {
 				Usage:    "/help [command]",
 				Summary:  "查看命令列表或某个命令的用法",
 				Category: "通用",
+				Arguments: []command.Argument{
+					{Name: "command", Type: command.ArgText, Usage: "要查看的命令名或别名"},
+				},
+				Examples: []string{"/help", "/help ban"},
 			}
 			handler := func(c *engine.Context) error {
 				return reply(c, render(pctx.Engine, c.Args()))
@@ -125,11 +129,7 @@ func list(infos []engine.CommandInfo) string {
 
 func describe(info engine.CommandInfo) string {
 	var b strings.Builder
-	usage := info.Usage
-	if usage == "" {
-		usage = info.Prefix + info.Name
-	}
-	fmt.Fprintf(&b, "用法：%s\n", usage)
+	fmt.Fprintf(&b, "用法：%s\n", usageOf(info))
 	if info.Summary != "" {
 		fmt.Fprintf(&b, "说明：%s\n", info.Summary)
 	}
@@ -141,6 +141,42 @@ func describe(info engine.CommandInfo) string {
 	}
 	if len(info.Permissions) > 0 {
 		fmt.Fprintf(&b, "权限：%s\n", strings.Join(info.Permissions, "/"))
+	}
+	if len(info.Arguments) > 0 {
+		b.WriteString("参数：\n")
+		for _, arg := range info.Arguments {
+			b.WriteString("  ")
+			if arg.Required {
+				fmt.Fprintf(&b, "<%s>", arg.Name)
+			} else {
+				fmt.Fprintf(&b, "[%s]", arg.Name)
+			}
+			fmt.Fprintf(&b, " %s", argTypeLabel(arg.Type))
+			if arg.Required {
+				b.WriteString("，必填")
+			} else {
+				b.WriteString("，可选")
+			}
+			if arg.Default != "" {
+				fmt.Fprintf(&b, "，默认 %q", arg.Default)
+			}
+			if len(arg.Choices) > 0 {
+				fmt.Fprintf(&b, "，可选值：%s", strings.Join(arg.Choices, "/"))
+			}
+			if arg.Usage != "" {
+				fmt.Fprintf(&b, " - %s", arg.Usage)
+			}
+			if arg.Example != "" {
+				fmt.Fprintf(&b, "（示例：%s）", arg.Example)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	if len(info.Examples) > 0 {
+		b.WriteString("示例：\n")
+		for _, example := range info.Examples {
+			fmt.Fprintf(&b, "  %s\n", example)
+		}
 	}
 	if len(info.Subcommands) > 0 {
 		b.WriteString("子命令：\n")
@@ -159,6 +195,39 @@ func describe(info engine.CommandInfo) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// usageOf 返回命令用法；未显式声明时按参数定义拼出 <必填> / [可选] 形式。
+func usageOf(info engine.CommandInfo) string {
+	if info.Usage != "" {
+		return info.Usage
+	}
+	usage := info.Prefix + info.Name
+	for _, arg := range info.Arguments {
+		if arg.Required {
+			usage += " <" + arg.Name + ">"
+		} else {
+			usage += " [" + arg.Name + "]"
+		}
+	}
+	return usage
+}
+
+func argTypeLabel(t command.ArgType) string {
+	switch t {
+	case command.ArgInt:
+		return "整数"
+	case command.ArgFloat:
+		return "数字"
+	case command.ArgBool:
+		return "布尔"
+	case command.ArgDuration:
+		return "时长"
+	case command.ArgUser:
+		return "用户"
+	default:
+		return "文本"
+	}
 }
 
 func reply(c *engine.Context, text string) error {

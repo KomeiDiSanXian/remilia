@@ -194,3 +194,32 @@ func TestInvalidRegexSurfacesInValidate(t *testing.T) {
 		t.Fatal("invalid regex should surface via Validate")
 	}
 }
+
+// CommandInfo 是只读快照，调用方修改参数元数据不能反向污染命令定义。
+func TestCommandInfoArgumentsDoNotAliasDefinition(t *testing.T) {
+	e := New()
+	min := 1.0
+	e.OnDefinition(event.KindGroupMessage, command.Definition{
+		Name: "snapshot",
+		Arguments: []command.Argument{{
+			Name:    "mode",
+			Choices: []string{"fast"},
+			Min:     &min,
+		}},
+	}).ID("snapshot").Handle(func(*Context) error { return nil })
+
+	infos := e.Commands()
+	if len(infos) != 1 || len(infos[0].Arguments) != 1 {
+		t.Fatalf("commands = %+v", infos)
+	}
+	infos[0].Arguments[0].Choices[0] = "mutated"
+	*infos[0].Arguments[0].Min = 99
+
+	again := e.Commands()[0].Arguments[0]
+	if again.Choices[0] != "fast" {
+		t.Fatalf("choices aliased definition: %v", again.Choices)
+	}
+	if again.Min == nil || *again.Min != 1 {
+		t.Fatalf("min aliased definition: %v", again.Min)
+	}
+}
