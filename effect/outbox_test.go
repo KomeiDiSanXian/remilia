@@ -13,6 +13,18 @@ func eff(key, shard string) Effect {
 	return Effect{ID: key, DedupKey: key, ShardKey: shard, Action: ActionSend}
 }
 
+func waitForCondition(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
 func TestOutboxDedupAndShardOrder(t *testing.T) {
 	ctx := context.Background()
 	var mu sync.Mutex
@@ -144,6 +156,103 @@ func TestOutboxCloseRejectsEnqueue(t *testing.T) {
 		t.Fatalf("Enqueue after close = %v, want ErrOutboxClosed", err)
 	}
 	time.Sleep(time.Millisecond)
+}
+
+// TestOutboxDoneRetention 覆盖 #228：done 去重标记必须在保留窗口后过期，
+// 否则进程长时间运行会无限增长；窗口内仍保持去重语义。
+func TestOutboxDoneRetention(t *testing.T) {
+	ctx := context.Background()
+	var sends atomic.Int32
+	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+		Workers:       1,
+		DoneRetention: 30 * time.Millisecond,
+		Send: func(context.Context, Effect) error {
+			sends.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitForCondition(t, "first send", func() bool { return sends.Load() == 1 })
+
+	// 窗口内重复入队应被去重。
+	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+		t.Fatalf("duplicate Enqueue: %v", err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("sends within retention = %d, want 1", got)
+	}
+
+	// 窗口过期后同一 DedupKey 可以再次入队并发送。
+	time.Sleep(60 * time.Millisecond)
+	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+		t.Fatalf("Enqueue after retention: %v", err)
+	}
+	waitForCondition(t, "second send", func() bool { return sends.Load() == 2 })
+
+	o.mu.Lock()
+	doneLen := len(o.done)
+	orderLen := len(o.doneOrder)
+	o.mu.Unlock()
+	if doneLen != 1 || orderLen != 1 {
+		t.Fatalf("done=%d order=%d, want 1/1 after eviction", doneLen, orderLen)
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestOutboxCancelDuringBackoffRejectsEnqueue 覆盖 #229：退避期间 ctx 被取消后，
+// outbox 必须停止接收新效果并返回 ErrOutboxClosed，而不是留下永远不会被调度的
+// running 队列、静默吞掉后续效果。
+func TestOutboxCancelDuringBackoffRejectsEnqueue(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{}, 1)
+	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+		Workers:     1,
+		MaxAttempts: 5,
+		RetryDelay:  time.Hour,
+		Send: func(context.Context, Effect) error {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			return errors.New("transient")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryOutbox: %v", err)
+	}
+	if err := o.Enqueue(ctx, eff("a", "s1")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("send did not start")
+	}
+	cancel()
+
+	waitForCondition(t, "outbox closed after cancellation", func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return o.closed
+	})
+	if err := o.Enqueue(context.Background(), eff("b", "s2")); !errors.Is(err, ErrOutboxClosed) {
+		t.Fatalf("Enqueue after cancellation = %v, want ErrOutboxClosed", err)
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer closeCancel()
+	if err := o.Close(closeCtx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 }
 
 func TestOutboxExpiredReplyNotRetried(t *testing.T) {
