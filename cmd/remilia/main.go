@@ -24,6 +24,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/dice"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/jobs"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
@@ -135,6 +136,7 @@ func run() error {
 		autoresponder.New,
 		broadcast.New,
 		customcommands.New,
+		dice.New,
 		help.New,
 		jobs.New,
 		keywordfilter.New,

@@ -18,7 +18,7 @@
 - **插件配置与日志**：`plugin.Manifest` 增加 Description；`plugin.Context` 暴露 `Config`、`Logger`、`FSM`、`Scheduler`；Host 支持 `plugins.<name>.enabled: false`，并拒绝依赖被禁用插件的插件。
 - **FSM**：新增 `v2/fsm`，会话按 machine/chat/user 持久化，活动会话自动接管非命令输入，支持 `/cancel` 等退出命令与 TTL。
 - **Scheduler**：新增 `v2/scheduler`，支持 `Every`/`After`、执行门槛、防重叠、优雅停止；账号 scheduler 只在拿到租约后启动。
-- **内置插件**：新增 `/help`（分类、别名、权限、子命令详情）、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`、`subscription`、`jobs`、`lang`、`logviewer`、`admin`，以及权限管理命令。
+- **内置插件**：新增 `/help`（分类、别名、权限、子命令详情）、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`、`subscription`、`jobs`、`lang`、`logviewer`、`admin`、`dice`，以及权限管理命令。
 - **Telegram**：新增 `transport/telegram` long polling 适配器，支持 message/edited/callback/成员事件，发送/编辑/撤回/回应，offset 在 spool 落盘后才推进。
 - **Discord / Satori / Milky**：新增对应 `transport` 适配器（message/guild/member/reaction，send/edit/delete/react）。
 - **QQ 官方**：新增 webhook 适配器（Ed25519 校验、op=13 回调验证、passive `msg_id`/`msg_seq`/`event_id`、令牌自动刷新、群/单聊/频道文本与撤回）。
