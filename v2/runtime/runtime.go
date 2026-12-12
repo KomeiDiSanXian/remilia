@@ -153,6 +153,22 @@ func (r *Runtime) ExpiredReplies() uint64 {
 	return 0
 }
 
+// ShardStatus 是平台 source 的分片视图。
+type ShardStatus struct {
+	ID        int  `json:"id"`
+	Total     int  `json:"total"`
+	Supported bool `json:"supported"`
+}
+
+// Shard 返回第一个 source 的分片信息；OneBot 等平台不支持时为 supported=false。
+func (r *Runtime) Shard() ShardStatus {
+	if len(r.cfg.Sources) == 0 || r.cfg.Sources[0] == nil {
+		return ShardStatus{}
+	}
+	id, total, ok := r.cfg.Sources[0].Shard()
+	return ShardStatus{ID: id, Total: total, Supported: ok}
+}
+
 // Ready 报告运行时是否已启动且未停止。
 func (r *Runtime) Ready() bool {
 	r.mu.Lock()

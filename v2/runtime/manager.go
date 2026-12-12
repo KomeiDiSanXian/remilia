@@ -278,6 +278,7 @@ type AccountStatus struct {
 	Spool          spool.Stats         `json:"spool"`
 	Events         Stats               `json:"events"`
 	ExpiredReplies uint64              `json:"expired_replies"`
+	Shard          ShardStatus         `json:"shard"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -310,6 +311,7 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Spool = e.rt.SpoolStats()
 				st.Events = e.rt.Stats()
 				st.ExpiredReplies = e.rt.ExpiredReplies()
+				st.Shard = e.rt.Shard()
 				st.Ready = e.rt.Ready()
 			}
 		}
