@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/acl"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/antispam"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/broadcast"
@@ -113,6 +114,7 @@ func run() error {
 	registry := plugin.NewRegistry()
 	for _, pluginFactory := range []plugin.Factory{
 		about.New,
+		acl.New,
 		antispam.New,
 		autoresponder.New,
 		broadcast.New,
