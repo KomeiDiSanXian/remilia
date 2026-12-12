@@ -298,3 +298,53 @@ func TestEncodeButtonsAndEmbeds(t *testing.T) {
 		t.Fatalf("content = %q", content)
 	}
 }
+
+func TestSatoriManagement(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		switch r.URL.Path {
+		case "/v1/guild.get":
+			_, _ = w.Write([]byte(`{"id":"g1","name":"G"}`))
+		case "/v1/guild.member.list":
+			_, _ = w.Write([]byte(`{"data":[{"user":{"id":"u1","name":"alice"},"nick":"A"}]}`))
+		case "/v1/user.get":
+			_, _ = w.Write([]byte(`{"id":"u1","name":"alice"}`))
+		case "/v1/message.list":
+			_, _ = w.Write([]byte(`{"data":[{"id":"m1","content":"hi","channel":{"id":"c1","type":0}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	a, err := New(Config{
+		Account:   identity.AccountRef{Tenant: "t", Platform: "satori", Account: "1"},
+		ServerURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	gi, err := a.GetGroupInfo(ctx, "g1")
+	if err != nil || gi.Name != "G" {
+		t.Fatalf("group = %+v %v", gi, err)
+	}
+	members, err := a.GetGroupMemberList(ctx, "g1")
+	if err != nil || len(members) != 1 || members[0].DisplayName != "A" {
+		t.Fatalf("members = %+v %v", members, err)
+	}
+	up, err := a.GetUserInfo(ctx, "u1")
+	if err != nil || up.DisplayName != "alice" {
+		t.Fatalf("user = %+v %v", up, err)
+	}
+	history, err := a.GetHistory(ctx, "c1", "", 10)
+	if err != nil || len(history) != 1 || history[0].Segments[0].Text != "hi" {
+		t.Fatalf("history = %+v %v", history, err)
+	}
+	if err := a.NotifyGroup(ctx, "c1", effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "x"}}}); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	if len(calls) < 5 {
+		t.Fatalf("calls = %+v", calls)
+	}
+}

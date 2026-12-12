@@ -79,6 +79,8 @@ type HostConfig struct {
 	Logs *logbuf.Buffer
 	// Config 是 per-plugin 配置（plugins.<name>）。
 	Config map[string]map[string]any
+	// Services 是注入到所有插件 Context.Services 的共享服务（如平台适配器）。
+	Services map[string]any
 	// Disabled 列出显式禁用的插件名。
 	Disabled map[string]bool
 	// Logger 是插件日志器；默认 slog.Default()。
@@ -487,6 +489,9 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 	h.mu.Unlock()
 
 	services := make(map[string]any)
+	for name, svc := range h.cfg.Services {
+		services[name] = svc
+	}
 	generations := make(map[string]Generation)
 	scopes := make(map[string]Scope)
 	if m, ok := h.cfg.Registry.Manifest(name); ok {

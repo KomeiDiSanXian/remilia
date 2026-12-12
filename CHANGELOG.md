@@ -31,6 +31,7 @@
 - **本地媒体**：`event.Segment.Extra["file_path"]` 约定；OneBot 直接使用文件路径，Telegram 以 multipart 发送图片/文件，Discord 以附件发送，QQ 官方走 `/files` 直传或分片上传 + `msg_type=7` 富媒体消息，企业微信长连接走分片上传 + `media_id`。避免把二进制写入 WAL/outbox。企业微信 webhook 模式不支持上传/媒体消息。
 - **高级消息形态**：`effect.Message` 新增 `Buttons`、`Embeds`、`Ephemeral`；Discord 映射 Embeds/Buttons/Ephemeral followup，Telegram 映射内联键盘与 callback answer，QQ 映射内联键盘，Satori 映射 button/embed 元素，企业微信映射模板卡片；不支持按钮的平台做文本降级。
 - **媒体与转发**：Telegram `ResolveMedia`（getFile 换链）；企业微信 `DownloadMedia`/`DecryptMedia`（aeskey 解密）；OneBot `forward` 入站段。
+- **平台管理接口**：新增 GroupManager/AutoModerator/GroupInfoProvider/UserInfoProvider/SessionNotifier/MessageHistoryProvider/TypingNotifier；OneBot、Milky、Satori、Discord、QQ、Telegram、企业微信按能力实现；账号 Host 通过 `Services["platform"]` 注入适配器。
 - **v1 数据导入**：新增 `remilia-import`，导入 v1 permission/ACL 的 SQLite 数据到 v2 file state（`user_roles`、`user_permissions`、ACL 黑名单）。
 - **切换/回滚演练**：新增 `scripts/cutover-drill.ps1` 与 `V2_CUTOVER_DRILL.md`，覆盖 importer、v2 启动/`/ping`、异常退出重启、v1 数据只读隔离；2026-12-12 本地演练 PASS。
 - **性能**：`engine.Process` 增加 per-event 命令解析缓存，400 命令场景约 6.5µs；单命令热路径约 1.6µs / 20 allocs。

@@ -406,6 +406,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		I18n:      bundle,
 		Logs:      logs,
 		Config:    cfg.Plugins,
+		Services:  map[string]any{"platform": source},
 		Disabled:  cfg.disabledPlugins(),
 		Logger:    logger,
 	})

@@ -706,3 +706,35 @@ func TestHostReloadDisableEnable(t *testing.T) {
 		t.Fatalf("reloaded hits = %d", hits.Load())
 	}
 }
+
+func TestHostInjectsSharedServices(t *testing.T) {
+	reg := NewRegistry()
+	var got any
+	desc := func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("svc", ScopeAccount),
+			Setup: func(pctx *Context) (any, error) {
+				got = pctx.Services["platform"]
+				return nil, nil
+			},
+		}
+	}
+	if err := reg.Register(desc); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{
+		Scope: ScopeAccount, Account: &account, Registry: reg,
+		Services: map[string]any{"platform": "adapter"},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(context.Background())
+	if got != "adapter" {
+		t.Fatalf("service = %#v", got)
+	}
+}

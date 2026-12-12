@@ -82,6 +82,7 @@ type apiResponse struct {
 	Status  string           `json:"status"`
 	Retcode int              `json:"retcode"`
 	Echo    jsonx.RawMessage `json:"echo"`
+	Data    jsonx.RawMessage `json:"data"`
 }
 
 type envelope struct {
