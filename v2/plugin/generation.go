@@ -52,6 +52,7 @@ func (f GenerationResolverFunc) ResolveGeneration(scope Scope, name string) (Ser
 	return f(scope, name)
 }
 
+//pluginlint:allow: process-local generation allocator is framework state
 var generationSeq atomic.Uint64
 
 func nextGeneration() Generation {
