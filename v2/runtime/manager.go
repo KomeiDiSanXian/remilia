@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
@@ -282,6 +283,7 @@ type AccountStatus struct {
 	Shard          ShardStatus               `json:"shard"`
 	Dependencies   []plugin.DependencyStatus `json:"dependencies,omitempty"`
 	Stale          bool                      `json:"stale"`
+	ReplyPolicy    effect.ReplyPolicy        `json:"reply_policy"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -317,6 +319,7 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Shard = e.rt.Shard()
 				st.Dependencies = e.rt.Dependencies()
 				st.Stale = e.rt.Stale()
+				st.ReplyPolicy = e.rt.ReplyPolicy()
 				st.Ready = e.rt.Ready()
 			}
 		}

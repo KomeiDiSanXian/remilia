@@ -157,3 +157,28 @@ version: 2
 		})
 	}
 }
+
+func TestLoadConfigReplyPolicy(t *testing.T) {
+	path := writeConfig(t, `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+    reply_policy: fallback_active
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Accounts[0].ReplyPolicy != "fallback_active" {
+		t.Fatalf("reply policy = %q", cfg.Accounts[0].ReplyPolicy)
+	}
+	bad := writeConfig(t, `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+    reply_policy: nope
+`)
+	if _, err := LoadConfig(bad); err == nil {
+		t.Fatal("expected invalid reply_policy to fail")
+	}
+}

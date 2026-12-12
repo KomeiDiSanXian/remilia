@@ -17,6 +17,7 @@ accounts:
       token: ""
     spool_dir: data/default/onebot/10001/spool
     outbox_dir: data/default/onebot/10001/outbox
+    reply_policy: fail       # fail | fallback_active
 
 ha:
   mode: process             # standalone | process | node

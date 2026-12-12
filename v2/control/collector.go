@@ -146,7 +146,11 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.handled, prometheus.CounterValue, float64(st.Events.Handled), labels...)
 		ch <- prometheus.MustNewConstMetric(c.handlerErrors, prometheus.CounterValue, float64(st.Events.HandlerErrors), labels...)
 		ch <- prometheus.MustNewConstMetric(c.effects, prometheus.CounterValue, float64(st.Events.Effects), labels...)
-		expiredLabels := append(append([]string{}, labels...), string(effect.ReplyPolicyFail))
+		policy := st.ReplyPolicy
+		if policy == "" {
+			policy = effect.ReplyPolicyFail
+		}
+		expiredLabels := append(append([]string{}, labels...), string(policy))
 		ch <- prometheus.MustNewConstMetric(c.expiredReplies, prometheus.CounterValue, float64(st.ExpiredReplies), expiredLabels...)
 		for _, dep := range st.Dependencies {
 			depLabels := append(append([]string{}, labels...), dep.Plugin, string(dep.Scope), dep.Name)

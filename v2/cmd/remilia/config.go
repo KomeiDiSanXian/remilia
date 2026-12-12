@@ -35,12 +35,13 @@ type NodeConfig struct {
 
 // AccountConfig 是一个账号的配置。
 type AccountConfig struct {
-	Tenant    string       `yaml:"tenant"`
-	Platform  string       `yaml:"platform"`
-	Account   string       `yaml:"account"`
-	OneBot    OneBotConfig `yaml:"onebot"`
-	SpoolDir  string       `yaml:"spool_dir"`
-	OutboxDir string       `yaml:"outbox_dir"`
+	Tenant      string       `yaml:"tenant"`
+	Platform    string       `yaml:"platform"`
+	Account     string       `yaml:"account"`
+	OneBot      OneBotConfig `yaml:"onebot"`
+	SpoolDir    string       `yaml:"spool_dir"`
+	OutboxDir   string       `yaml:"outbox_dir"`
+	ReplyPolicy string       `yaml:"reply_policy"` // fail | fallback_active
 }
 
 // OneBotConfig 是 OneBot 反向 WS 配置。
@@ -178,6 +179,9 @@ func (c *Config) applyDefaults() {
 		if a.OutboxDir == "" {
 			a.OutboxDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "outbox")
 		}
+		if a.ReplyPolicy == "" {
+			a.ReplyPolicy = "fail"
+		}
 		if c.HA.Spool.Backend == "redis" && c.HA.Spool.Addr == "" {
 			c.HA.Spool.Addr = c.HA.Lease.Addr
 		}
@@ -264,6 +268,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("config: duplicate account %s", ref.Key())
 		}
 		seen[ref.Key()] = struct{}{}
+		switch a.ReplyPolicy {
+		case "fail", "fallback_active":
+		default:
+			return fmt.Errorf("config: account[%d]: unsupported reply_policy %q", i, a.ReplyPolicy)
+		}
 	}
 	switch c.HA.Lease.Backend {
 	case "memory", "file", "redis", "etcd", "k8s":

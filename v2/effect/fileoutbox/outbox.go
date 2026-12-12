@@ -48,6 +48,7 @@ type Config struct {
 	QueueSize    int
 	MaxAttempts  int
 	RetryDelay   time.Duration
+	ReplyPolicy  effect.ReplyPolicy
 	Send         effect.SendFunc
 	OnError      func(effect.Effect, error)
 	OnDeadLetter func(effect.Effect, error)
@@ -57,6 +58,7 @@ type outItem struct {
 	effect   effect.Effect
 	seq      uint64
 	attempts int
+	fallback bool
 }
 
 type outQueue struct {
@@ -101,6 +103,12 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 3
+	}
+	if cfg.ReplyPolicy == "" {
+		cfg.ReplyPolicy = effect.ReplyPolicyFail
+	}
+	if !cfg.ReplyPolicy.Valid() {
+		return nil, errors.New("fileoutbox: invalid reply policy")
 	}
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("fileoutbox: mkdir: %w", err)
@@ -263,6 +271,11 @@ func (o *Outbox) drain(q *outQueue) {
 		o.mu.Unlock()
 
 		err := o.send(item.effect)
+		if err != nil && errors.Is(err, effect.ErrReplyWindowExpired) && o.cfg.ReplyPolicy == effect.ReplyPolicyFallbackActive && !item.fallback {
+			item.fallback = true
+			item.effect = effect.AsActive(item.effect)
+			err = o.send(item.effect)
+		}
 		key := item.effect.DedupKey
 		if key == "" {
 			key = item.effect.ID
