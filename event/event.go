@@ -227,6 +227,23 @@ func writeField(h hash.Hash, value string) {
 	_, _ = h.Write([]byte(value))
 }
 
+// SegmentFilePath 返回 Segment.Extra["file_path"]（本地媒体路径）。
+//
+// 约定：插件需要在出站消息中发送本机文件时，把绝对路径写入该扩展；
+// 适配器按平台能力上传或以 multipart 发送。路径不进入事件 wire，只存在于
+// 本进程产生的 Effect/outbox 中。
+func SegmentFilePath(s Segment) string {
+	raw, ok := s.Extra["file_path"]
+	if !ok || len(raw) == 0 {
+		return ""
+	}
+	var path string
+	if jsonx.Unmarshal(raw, &path) != nil {
+		return ""
+	}
+	return path
+}
+
 // IsZero 判断事件是否为零值。
 func (e Event) IsZero() bool {
 	return e.ID == "" && e.DedupKey == "" && e.Chat.ID == "" && e.Kind == ""

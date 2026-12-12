@@ -894,13 +894,21 @@ func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 		case event.SegmentText:
 			out = append(out, map[string]any{"type": "text", "data": map[string]any{"text": s.Text}})
 		case event.SegmentImage:
-			out = append(out, map[string]any{"type": "image", "data": map[string]any{"file": s.URL}})
+			file := s.URL
+			if file == "" {
+				file = event.SegmentFilePath(s)
+			}
+			out = append(out, map[string]any{"type": "image", "data": map[string]any{"file": file}})
 		case event.SegmentReply:
 			out = append(out, map[string]any{"type": "reply", "data": map[string]any{"id": s.ReplyToID}})
 		case event.SegmentMention:
 			out = append(out, map[string]any{"type": "at", "data": map[string]any{"qq": s.UserID}})
 		case event.SegmentFile:
-			out = append(out, map[string]any{"type": "file", "data": map[string]any{"file": s.URL, "name": s.Name}})
+			file := s.URL
+			if file == "" {
+				file = event.SegmentFilePath(s)
+			}
+			out = append(out, map[string]any{"type": "file", "data": map[string]any{"file": file, "name": s.Name}})
 		default:
 			return nil, fmt.Errorf("onebot: unsupported segment %s", s.Type)
 		}
