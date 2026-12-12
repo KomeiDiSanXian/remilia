@@ -41,11 +41,11 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | Milky | 文本/图片/音频/视频/文件/@/@全体/引用 | 撤回/回应 | 按钮降级、Embeds 文本 | ✅ | 群管理、群信息、用户资料、历史、主动推送 |
 | Satori | 文本/图片/音频/视频/文件/@/@全体/引用 | 编辑/撤回/回应 | 按钮/Embeds | ✅ | 群管理、群信息、用户资料、历史、主动推送 |
 | Discord | 文本/图片/音频/视频/文件/引用/@全体 | 编辑/撤回/回应 | Buttons/Embeds/Ephemeral | ✅ | 群管理、群信息、用户资料、历史、主动推送、输入中 |
-| QQ 官方 | 文本/图片/文件/引用 | 撤回 | 按钮、Embeds 文本降级 | ✅ 分片（≤100MB） | 群管理、群信息、用户资料 |
+| QQ 官方 | 文本/Markdown/ARK/图片/文件/引用 | 撤回/频道表情回应 | 按钮、Embeds 文本降级 | ✅ 分片（≤100MB）、素材库 | 群管理、群信息、用户资料 |
 | 企业微信 | 文本/图片/语音/视频/文件/引用 | 引用（不能指定编辑/撤回） | 模板卡片按钮 | ✅ 仅长连接 | 主动推送；无群成员管理 |
 | Terminal | 文本 | ❌ | ❌ | ❌ | ❌ |
 
-> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传；QQ 官方的 Markdown/ARK/素材库仍在 #183，OneBot 合并转发/群文件在 #182，Milky/Satori 高级 API 在 #185，WeChat 流式在 #184。
+> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传；QQ 官方的 Markdown/ARK、素材库与频道表情已由 #183 补齐，OneBot 合并转发/群文件在 #182，Milky/Satori 高级 API 在 #185，WeChat 流式在 #184。
 
 ## 能力探测建议
 

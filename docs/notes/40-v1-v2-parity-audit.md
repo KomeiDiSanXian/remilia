@@ -112,7 +112,7 @@
 | 平台 | v1 有、v2 缺（真实迁移缺口） |
 |---|---|
 | OneBot | 合并转发发送/展开、引用附件回查、群文件/OCR |
-| QQ 官方 | Markdown/ARK、素材库、频道表情/更细管理 API |
+| QQ 官方 | 更细管理 API（Markdown/ARK、素材库、频道表情已由 #183 补齐） |
 | 企业微信 | 流式回复；`effect.Message` 无 stream 字段 |
 | Milky | 群文件目录、合并转发、light_app/xml |
 | Satori | 角色管理、proxy/meta 高级 API |
@@ -157,8 +157,9 @@
   推翻；阅读时应以 40/39 和代码为准。
 - `docs/notes/39` 把 Telegram 投票/Ephemeral、Discord Modal/语音/Threads
   列为 v1→v2 缺口，但 v1 也没有完整实现；应改为“两代都缺”。
-- `effect.Message` 没有 Markdown/ARK/stream 字段，因此 QQ Markdown/ARK、
-  企业微信流式回复不是“适配器没写完”，而是出站模型本身缺能力。
+- `effect.Message` 已有 Markdown 与 QQ 专属 ARK 字段（#183），QQ
+  Markdown/ARK 已补齐；企业微信流式回复仍缺 stream 字段，不是“适配器没写完”，
+  而是出站模型本身缺能力。
 
 ## 5. 建议的补齐顺序
 

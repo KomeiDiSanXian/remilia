@@ -1,10 +1,15 @@
-// Package qq 是 v2 的 QQ 官方机器人适配器（webhook 模式）。
+// Package qq 是 v2 的 QQ 官方机器人适配器（webhook / WebSocket gateway）。
 //
 // 入站：Ed25519 签名校验、op=13 回调地址验证、op=0 Dispatch；
-// 出站：群/单聊/频道文本消息，群与单聊按 passive ticket 带 msg_id/msg_seq，
-// 窗口过期返回 effect.ErrReplyWindowExpired，交给 outbox 的 reply_policy 处理。
+// 出站：群/单聊/频道文本与 Markdown 消息，群与单聊按 passive ticket 带
+// msg_id/msg_seq，窗口过期返回 effect.ErrReplyWindowExpired，交给 outbox 的
+// reply_policy 处理。群/单聊 Markdown 使用 msg_type=2，ARK 使用 msg_type=3；
+// 频道消息没有 msg_type，Markdown/ARK 由对应字段表达。频道消息可用
+// ActionReact 发表或移除表情表态。
+//
 // 本地媒体 ≤5MB 走 /files base64 直传，更大文件走 upload_prepare 分片上传
-// （≤100MB），再以 msg_type=7 富媒体消息发送。
+// （≤100MB），再以 msg_type=7 富媒体消息发送。素材库（material.go）用于把
+// Markdown 图片预上传为 qqbot-media:// 引用。
 package qq
 
 import (
@@ -21,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,6 +34,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -51,6 +58,9 @@ const (
 	// 需要保留每个 msg_id 的已用序号；超过上限时按过期时间淘汰最早的条目，
 	// 避免长期运行后 map 无界增长。
 	maxSeqEntries = 4096
+	// maxMarkdownBytes 是 QQ 群/单聊正文的字节上限（官方文本与 Markdown
+	// 消息共用 4000 字节）。超过时降级为纯文本并截断，避免整条消息被拒绝。
+	maxMarkdownBytes = 4000
 )
 
 // Config 是 QQ 官方机器人配置。
@@ -879,47 +889,98 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	case effect.ActionSend:
 		text := textOf(e.Message.Segments)
 		mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
-		if text == "" && mediaType == 0 {
+		markdown := qqMarkdown(e.Message)
+		ark := qqARK(e.Message.ARK)
+		// Markdown 超长或只含空白时 qqMarkdown 返回空；此时把 Markdown
+		// 降级为纯文本，而不是把空正文发给平台。
+		if markdown == "" && strings.TrimSpace(e.Message.Markdown) != "" && text == "" && mediaType == 0 {
+			text = qqPlainTextFallback(e.Message)
+		}
+		if text == "" && mediaType == 0 && markdown == "" && ark == nil {
 			return transport.RawCommand{}, errors.New("qq: empty content")
 		}
-		if guild {
-			method = http.MethodPost
-			path = "/channels/" + chatID + "/messages"
-			params["content"] = withEmbeds(text, e.Message.Embeds)
-			params["msg_type"] = 0
-			if kb := qqKeyboard(e.Message.Buttons); kb != nil {
-				params["keyboard"] = kb
-			}
-		} else {
+		switch {
+		case mediaType != 0 && !guild:
+			// 富媒体消息（msg_type=7）不能同时携带 Markdown/ARK；正文
+			// 降级为纯文本，保证图片和说明文字都不丢。
 			if err := a.applyTicket(params, e.ReplyTo); err != nil {
 				return transport.RawCommand{}, err
 			}
-			params["content"] = withEmbeds(text, e.Message.Embeds)
-			params["msg_type"] = 0
-			basePath := "/v2/users/" + chatID
-			if group {
-				basePath = "/v2/groups/" + chatID
+			basePath := qqBasePath(chatID, group)
+			method = "send_media"
+			path = basePath + "/messages"
+			params["upload_path"] = basePath + "/files"
+			params["media_type"] = mediaType
+			params["media_name"] = mediaName
+			params["content"] = qqMediaContent(text, e.Message)
+			if mediaURL != "" {
+				params["media_url"] = mediaURL
 			}
-			if mediaType != 0 {
-				method = "send_media"
-				path = basePath + "/messages"
-				params["upload_path"] = basePath + "/files"
-				params["media_type"] = mediaType
-				params["media_name"] = mediaName
-				if mediaURL != "" {
-					params["media_url"] = mediaURL
+			if mediaPath != "" {
+				params["media_path"] = mediaPath
+			}
+		case guild:
+			method = http.MethodPost
+			path = "/channels/" + chatID + "/messages"
+			switch {
+			case ark != nil:
+				// 频道消息没有 msg_type，ARK 由 ark 字段决定消息形态。
+				params["ark"] = ark
+			case markdown != "":
+				params["markdown"] = map[string]any{"content": markdown}
+				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
+					params["keyboard"] = kb
 				}
-				if mediaPath != "" {
-					params["media_path"] = mediaPath
+			default:
+				params["content"] = withEmbeds(text, e.Message.Embeds)
+				params["msg_type"] = 0
+				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
+					params["keyboard"] = kb
 				}
-			} else {
-				method = http.MethodPost
-				path = basePath + "/messages"
+			}
+		default:
+			if err := a.applyTicket(params, e.ReplyTo); err != nil {
+				return transport.RawCommand{}, err
+			}
+			basePath := qqBasePath(chatID, group)
+			method = http.MethodPost
+			path = basePath + "/messages"
+			switch {
+			case ark != nil:
+				params["ark"] = ark
+				params["msg_type"] = 3
+			case markdown != "":
+				params["markdown"] = map[string]any{"content": markdown}
+				params["msg_type"] = 2
+				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
+					params["keyboard"] = kb
+				}
+			default:
+				params["content"] = withEmbeds(text, e.Message.Embeds)
+				params["msg_type"] = 0
 				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
 					params["keyboard"] = kb
 				}
 			}
 		}
+	case effect.ActionReact:
+		// QQ 官方只有频道消息支持表情表态；群聊/单聊没有对应接口。
+		if !guild {
+			return transport.RawCommand{}, fmt.Errorf("%w: qq reactions require a guild channel", transport.ErrNotSupported)
+		}
+		if e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("qq: react requires message id")
+		}
+		emojiType, emojiID := qqReaction(e.Message.Segments)
+		if emojiID == "" {
+			return transport.RawCommand{}, errors.New("qq: react requires emoji")
+		}
+		method = http.MethodPut
+		if e.Message.ReactionRemove {
+			method = http.MethodDelete
+		}
+		path = "/channels/" + chatID + "/messages/" + e.Message.MessageID +
+			"/reactions/" + strconv.Itoa(emojiType) + "/" + url.PathEscape(emojiID)
 	case effect.ActionDelete:
 		if e.Message.MessageID == "" {
 			return transport.RawCommand{}, errors.New("qq: delete requires message id")
@@ -1030,6 +1091,113 @@ func intValue(v any) int {
 	default:
 		return 0
 	}
+}
+
+// qqBasePath 返回群/单聊消息与文件接口的基础路径。
+func qqBasePath(chatID string, group bool) string {
+	if group {
+		return "/v2/groups/" + chatID
+	}
+	return "/v2/users/" + chatID
+}
+
+// qqMarkdown 返回可直接发送的 Markdown 正文；超长或为空时返回空串，
+// 由调用方降级为纯文本。Embeds 在 Markdown 路径下折叠为尾部纯文本。
+func qqMarkdown(msg effect.Message) string {
+	md := strings.TrimSpace(msg.Markdown)
+	if md == "" {
+		return ""
+	}
+	if len(msg.Embeds) > 0 {
+		md = withEmbeds(md, msg.Embeds)
+	}
+	if len(md) > maxMarkdownBytes {
+		return ""
+	}
+	return md
+}
+
+// qqPlainTextFallback 把 Markdown/Embeds 降级为纯文本并截断到 QQ 正文上限。
+func qqPlainTextFallback(msg effect.Message) string {
+	text := effect.PlainTextFromMarkdown(msg.Markdown)
+	return truncateUTF8(withEmbeds(text, msg.Embeds), maxMarkdownBytes)
+}
+
+// qqMediaContent 为富媒体消息选择正文：优先已有文本段，其次 Markdown
+// 降级文本，最后是 Embeds 的纯文本投影。
+func qqMediaContent(text string, msg effect.Message) string {
+	if text != "" {
+		return withEmbeds(text, msg.Embeds)
+	}
+	if strings.TrimSpace(msg.Markdown) != "" {
+		return qqPlainTextFallback(msg)
+	}
+	return withEmbeds("", msg.Embeds)
+}
+
+// qqARK 把平台无关的 ARKCard 编码为 QQ 的 ark 对象。
+//
+// 没有模板 ID 且没有字段时返回 nil，让调用方继续按 Markdown/文本降级。
+func qqARK(card *effect.ARKCard) map[string]any {
+	if card == nil {
+		return nil
+	}
+	if card.TemplateID <= 0 && len(card.Fields) == 0 {
+		return nil
+	}
+	kv := make([]any, 0, len(card.Fields))
+	for _, field := range card.Fields {
+		if field.Key == "" {
+			continue
+		}
+		entry := map[string]any{"key": field.Key}
+		if len(field.Objects) > 0 {
+			objects := make([]any, 0, len(field.Objects))
+			for _, object := range field.Objects {
+				objKV := make([]any, 0, len(object.Fields))
+				for _, nested := range object.Fields {
+					if nested.Key == "" {
+						continue
+					}
+					objKV = append(objKV, map[string]any{"key": nested.Key, "value": nested.Value})
+				}
+				objects = append(objects, map[string]any{"obj_kv": objKV})
+			}
+			entry["obj"] = objects
+		} else {
+			entry["value"] = field.Value
+		}
+		kv = append(kv, entry)
+	}
+	return map[string]any{"template_id": card.TemplateID, "kv": kv}
+}
+
+// qqReaction 从消息段中解析频道表情表态。
+//
+// SegmentFace 是 QQ 系统表情（type=1，FaceID 为表情 ID）；文本段按
+// Unicode emoji 处理（type=2）。
+func qqReaction(segs []event.Segment) (emojiType int, emojiID string) {
+	for _, seg := range segs {
+		if seg.Type == event.SegmentFace && seg.FaceID != "" {
+			return 1, seg.FaceID
+		}
+	}
+	if text := strings.TrimSpace(textOf(segs)); text != "" {
+		return 2, text
+	}
+	return 0, ""
+}
+
+// truncateUTF8 按字节截断且不切断多字节字符。
+func truncateUTF8(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func withEmbeds(text string, embeds []effect.Embed) string {
@@ -1152,7 +1320,8 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	if call.Method == "send_media" {
 		return a.sendMedia(ctx, token, call.Path, call.Params)
 	}
-	body := []byte("{}")
+	// 空 params 的 PUT/DELETE（频道表情表态、撤回）按平台约定不发送请求体。
+	var body []byte
 	if len(call.Params) > 0 {
 		body, err = jsonx.Marshal(call.Params)
 		if err != nil {
@@ -1639,10 +1808,16 @@ func firstNonEmpty(values ...string) string {
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
-		Actions:       transport.CapSend | transport.CapDelete,
-		MaxTextBytes:  4000,
-		MaxMediaBytes: maxMediaBytes,
-		MediaUpload:   true,
+		// CapReact 对应频道消息；群聊/单聊没有表情表态接口，调用方可用
+		// ChannelReactions 判断这一限制。
+		Actions:          transport.CapSend | transport.CapDelete | transport.CapReact,
+		MaxTextBytes:     maxMarkdownBytes,
+		MaxMediaBytes:    maxMediaBytes,
+		MediaUpload:      true,
+		Markdown:         true,
+		ARK:              true,
+		Materials:        true,
+		ChannelReactions: true,
 		// #278：Shard() 始终返回 (0,1,false)，ws Identify 也固定 shard [0,1]，
 		// 因此不能按模式声明可分片；真正实现分片前必须报告不可分片。
 		Shardable: false,
