@@ -45,8 +45,17 @@ type Capabilities struct {
 	Embeds        bool
 	Ephemeral     bool
 	Shardable     bool
-	Passive       PassiveLimits
-	AckDeadline   time.Duration
+	// Forward 表示适配器接受 effect.Message.Forward 并发送合并转发。
+	Forward bool
+	// QuoteEnrich 表示入站引用段会附带被引用消息内容
+	// （event.Segment.Extra["quoted"] 等），通常是适配器可选配置。
+	QuoteEnrich bool
+	// GroupFiles 表示适配器实现 transport.GroupFileManager。
+	GroupFiles bool
+	// OCR 表示适配器实现 transport.OCRService。
+	OCR         bool
+	Passive     PassiveLimits
+	AckDeadline time.Duration
 }
 
 // CapabilityReporter 由平台适配器实现。

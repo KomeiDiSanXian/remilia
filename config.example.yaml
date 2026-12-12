@@ -36,6 +36,7 @@ accounts:
       # secret: "${ONEBOT_SECRET}"     # mode: http_post 的 HMAC-SHA1 密钥
       path: "/"
       token: ""
+      enrich_quote: false      # true 时用 get_msg 回查引用消息附件（每条引用多一次 API 调用）
     spool_dir: data/v2/default/onebot/10001/spool
     outbox_dir: data/v2/default/onebot/10001/outbox
     state_dir: data/v2/default/onebot/10001/state

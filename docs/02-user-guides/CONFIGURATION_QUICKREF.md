@@ -34,6 +34,7 @@ accounts:
       listen: "127.0.0.1:8080"
       path: "/"
       token: ""
+      enrich_quote: false    # true 时用 get_msg 回查引用消息附件（每条引用多一次 API）
     spool_dir: data/v2/default/onebot/10001/spool
     outbox_dir: data/v2/default/onebot/10001/outbox
     state_dir: data/v2/default/onebot/10001/state
@@ -46,7 +47,7 @@ accounts:
 
 | `platform` | 关键字段 |
 |---|---|
-| `onebot` | `mode`、`listen`/`path`（reverse）、`ws_url`（forward）、`api_url`/`secret`（http_post）、`token` |
+| `onebot` | `mode`、`listen`/`path`（reverse）、`ws_url`（forward）、`api_url`/`secret`（http_post）、`token`、`enrich_quote` |
 | `telegram` | `token`、`mode: polling|webhook`、`poll_timeout`、`listen`/`path`/`webhook_secret` |
 | `milky` | `base_url`、`access_token` |
 | `satori` | `server_url`、`token`、`version`、`mode: ws|webhook` |

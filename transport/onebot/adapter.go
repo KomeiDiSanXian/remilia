@@ -1,6 +1,7 @@
-// Package onebot 提供 v2 的最小 OneBot V11 反向 WebSocket 适配器。
+// Package onebot 提供 OneBot V11 的反向/正向 WebSocket 与 http_post 适配器。
 //
-// 只实现消息事件与 send_group_msg/send_private_msg；notice/request 后置。
+// 覆盖消息事件、通知/请求、常用管理 API、合并转发、引用回查、群文件与 OCR；
+// 平台不支持的 action 返回 transport.ErrNotSupported。
 package onebot
 
 import (
@@ -49,6 +50,10 @@ type Config struct {
 	APITimeout      time.Duration
 	ReconnectMin    time.Duration
 	ReconnectMax    time.Duration
+	// EnrichQuote 为 true 时，Decode 通过 get_msg 回查被引用消息，把其中的
+	// 消息段写入 reply 段的 Extra["quoted"]（另附 quoted_sender/quoted_time）。
+	// 默认关闭：每条引用消息会多一次平台 API 调用。
+	EnrichQuote bool
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -81,6 +86,8 @@ type wsConn struct {
 type apiResponse struct {
 	Status  string           `json:"status"`
 	Retcode int              `json:"retcode"`
+	Message string           `json:"message"`
+	Wording string           `json:"wording"`
 	Echo    jsonx.RawMessage `json:"echo"`
 	Data    jsonx.RawMessage `json:"data"`
 }
@@ -712,6 +719,8 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		if msg.Comment != "" {
 			segments = []event.Segment{{Type: event.SegmentText, Text: msg.Comment}}
 		}
+	} else if a.cfg.EnrichQuote {
+		segments = a.enrichQuoted(segments)
 	}
 	return event.Event{
 		Schema:     event.SchemaVersion,
@@ -756,6 +765,19 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["group_id"] = e.Chat.ID
 		} else {
 			params["user_id"] = e.Chat.ID
+		}
+		if len(e.Message.Forward) > 0 {
+			// 合并转发优先于普通消息段：OneBot 用独立的 *_forward_msg action。
+			action = "send_private_forward_msg"
+			if e.Chat.IsGroup {
+				action = "send_group_forward_msg"
+			}
+			nodes, err := encodeForwardNodes(e.Message.Forward)
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
+			params["messages"] = nodes
+			break
 		}
 		msg, err := encodeSegments(withEmbeds(e.Message))
 		if err != nil {
@@ -1093,6 +1115,37 @@ func parseCQBody(body string) (string, map[string]string) {
 	return typ, attrs
 }
 
+// encodeForwardNodes 把平台无关的转发节点转换为 OneBot node 消息段。
+//
+// OneBot v11 的 node 段形如 {"type":"node","data":{"user_id":"...","nickname":"...",
+// "content":[...]}}；content 是消息段数组，不能塞进 map[string]string，因此这里
+// 直接构造嵌套 map。节点没有 Segments 时用 Name 作为单条文本兜底。
+func encodeForwardNodes(nodes []effect.ForwardNode) ([]map[string]any, error) {
+	out := make([]map[string]any, 0, len(nodes))
+	for _, node := range nodes {
+		segs := node.Segments
+		if len(segs) == 0 {
+			segs = []event.Segment{{Type: event.SegmentText, Text: node.Name}}
+		}
+		content, err := encodeSegments(segs)
+		if err != nil {
+			return nil, err
+		}
+		data := map[string]any{"content": content}
+		if node.UserID != "" {
+			data["user_id"] = node.UserID
+		}
+		if node.Name != "" {
+			data["nickname"] = node.Name
+		}
+		out = append(out, map[string]any{"type": "node", "data": data})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("onebot: empty forward")
+	}
+	return out, nil
+}
+
 func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 	if len(segs) == 0 {
 		return nil, errors.New("onebot: empty message")
@@ -1186,5 +1239,11 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		Actions:      transport.CapSend | transport.CapDelete | transport.CapMute | transport.CapKick,
 		MaxTextBytes: 4500,
 		MediaUpload:  true,
+		// #182：Encode 支持合并转发（*_forward_msg），ResolveForward 用
+		// get_forward_msg 展开；群文件与 OCR 由可选接口实现。
+		Forward:     true,
+		QuoteEnrich: a.cfg.EnrichQuote,
+		GroupFiles:  true,
+		OCR:         true,
 	}
 }

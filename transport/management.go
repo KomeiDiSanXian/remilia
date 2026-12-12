@@ -83,6 +83,58 @@ type MessageHistoryProvider interface {
 	GetHistory(ctx context.Context, chatID, before string, limit int) ([]event.Event, error)
 }
 
+// ForwardResolver 是合并转发展开能力。
+//
+// forwardID 来自入站 forward 段（event.SegmentForward）的
+// Extra["forward_id"]；返回节点顺序与平台展示顺序一致。
+// 平台没有该 API 或当前不可用时返回 ErrNotSupported。
+type ForwardResolver interface {
+	ResolveForward(ctx context.Context, forwardID string) ([]effect.ForwardNode, error)
+}
+
+// GroupFile 是群文件条目。
+//
+// Uploader 优先是上传者 ID；平台只返回昵称时退化为昵称。
+// 文件夹不在 GroupFile 中表示，ListGroupFiles 只返回文件。
+type GroupFile struct {
+	ID         string
+	Name       string
+	Size       int64
+	Uploader   string
+	UploadTime time.Time
+	// BusID 是部分 OneBot 实现（如 NapCat/LLB）用于区分文件子系统的标识。
+	BusID int64
+}
+
+// GroupFileUpload 是待上传的群文件，三个来源按 Data > URL > Path 取值。
+//
+// Data 以 base64 发送，Name 必填；URL 的 Name 也必填；Path 的 Name 省略时
+// 使用文件名。
+type GroupFileUpload struct {
+	Path string
+	Name string
+	Data []byte
+	URL  string
+}
+
+// GroupFileManager 是群文件管理能力。
+type GroupFileManager interface {
+	// ListGroupFiles 列出群文件；folderID 为空时列出根目录。
+	ListGroupFiles(ctx context.Context, groupID, folderID string) ([]GroupFile, error)
+	// UploadGroupFile 上传文件到群文件根目录。
+	UploadGroupFile(ctx context.Context, groupID string, file GroupFileUpload) error
+	// GetGroupFileURL 返回群文件下载 URL（通常有时效）。
+	GetGroupFileURL(ctx context.Context, groupID, fileID string) (string, error)
+	// DeleteGroupFile 删除群文件。
+	DeleteGroupFile(ctx context.Context, groupID, fileID string) error
+}
+
+// OCRService 是图片文字识别能力。
+type OCRService interface {
+	// OCRImage 识别图片中的文字；image 是本地路径、URL 或平台媒体 ID。
+	OCRImage(ctx context.Context, image string) (string, error)
+}
+
 // TypingNotifier 是“正在输入”提示能力。
 type TypingNotifier interface {
 	SendTyping(ctx context.Context, chatID string) error

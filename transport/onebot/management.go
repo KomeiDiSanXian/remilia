@@ -24,6 +24,9 @@ func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]
 		return err
 	}
 	if a.cfg.Mode == "http_post" {
+		if a.cfg.APIURL == "" {
+			return fmt.Errorf("%w: onebot http api_url is not configured", transport.ErrNotSupported)
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.APIURL, strings.NewReader(string(payload)))
 		if err != nil {
 			return err
@@ -41,12 +44,15 @@ func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]
 		if err != nil {
 			return err
 		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+			return fmt.Errorf("%w: onebot %s http status %d", transport.ErrNotSupported, action, resp.StatusCode)
+		}
 		var api apiResponse
 		if err := jsonx.Unmarshal(raw, &api); err != nil {
 			return err
 		}
 		if api.Retcode != 0 {
-			return fmt.Errorf("onebot: %s retcode %d", action, api.Retcode)
+			return newAPIError(action, api)
 		}
 		if out != nil && len(api.Data) > 0 {
 			return jsonx.Unmarshal(api.Data, out)
@@ -67,7 +73,7 @@ func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]
 	}
 	a.mu.Unlock()
 	if c == nil {
-		return errors.New("onebot: no active connection")
+		return fmt.Errorf("%w: onebot has no active connection", transport.ErrNotSupported)
 	}
 	echo := strconv.FormatUint(a.echo.Add(1), 10)
 	data, err := injectEcho(payload, echo)
@@ -102,13 +108,63 @@ func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]
 		return errors.New("onebot: api timeout")
 	case resp := <-ch:
 		if resp.Retcode != 0 {
-			return fmt.Errorf("onebot: %s retcode %d", action, resp.Retcode)
+			return newAPIError(action, resp)
 		}
 		if out != nil && len(resp.Data) > 0 {
 			return jsonx.Unmarshal(resp.Data, out)
 		}
 		return nil
 	}
+}
+
+// apiCallError 是带 action/retcode 的 API 错误。
+//
+// 当错误表示“实现方不认识这个 action”（retcode 1404/404 或明确的
+// unsupported/not found 文案）时，Unwrap 返回 transport.ErrNotSupported，
+// 让调用方用 errors.Is 做能力降级。
+type apiCallError struct {
+	action  string
+	retcode int
+	message string
+}
+
+func newAPIError(action string, resp apiResponse) error {
+	msg := firstNonEmpty(resp.Message, resp.Wording)
+	return &apiCallError{action: action, retcode: resp.Retcode, message: msg}
+}
+
+// Error 实现 error。
+func (e *apiCallError) Error() string {
+	if e.message != "" {
+		return fmt.Sprintf("onebot: %s retcode %d: %s", e.action, e.retcode, e.message)
+	}
+	return fmt.Sprintf("onebot: %s retcode %d", e.action, e.retcode)
+}
+
+// Unwrap 对“不支持该 action”的错误返回 transport.ErrNotSupported。
+func (e *apiCallError) Unwrap() error {
+	if isUnsupportedAction(e.retcode, e.message) {
+		return transport.ErrNotSupported
+	}
+	return nil
+}
+
+func isUnsupportedAction(retcode int, message string) bool {
+	if retcode == 1404 || retcode == 404 {
+		return true
+	}
+	lower := strings.ToLower(message)
+	for _, needle := range []string{"unsupported", "not found", "not implemented", "no such action", "action not found"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	for _, needle := range []string{"不支持", "未实现", "未知动作"} {
+		if strings.Contains(message, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // KickMember 实现 transport.GroupManager。
