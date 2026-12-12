@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
+)
+
+func testDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "bot.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	stmts := []string{
+		`CREATE TABLE user_roles (id INTEGER PRIMARY KEY, user_id TEXT, role_name TEXT)`,
+		`CREATE TABLE user_permissions (id INTEGER PRIMARY KEY, user_id TEXT, resource TEXT, action TEXT)`,
+		`CREATE TABLE acl_config_models (id INTEGER PRIMARY KEY, mode INTEGER)`,
+		`CREATE TABLE acl_entry_models (id INTEGER PRIMARY KEY, user_id TEXT, note TEXT)`,
+		`INSERT INTO user_roles (user_id, role_name) VALUES ('u1', 'admin')`,
+		`INSERT INTO user_permissions (user_id, resource, action) VALUES ('u1', 'command:weather', 'run')`,
+		`INSERT INTO acl_config_models (id, mode) VALUES (1, 1)`,
+		`INSERT INTO acl_entry_models (user_id, note) VALUES ('u2', 'spam')`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	return db
+}
+
+func TestLoadAndWrite(t *testing.T) {
+	db := testDB(t)
+	perms, err := loadPermissions(db)
+	if err != nil {
+		t.Fatalf("loadPermissions: %v", err)
+	}
+	if !perms["u1"]["admin"] || !perms["u1"]["command:weather:run"] || !perms["u1"]["command:weather:*"] {
+		t.Fatalf("perms = %+v", perms)
+	}
+	users, mode, err := loadACL(db)
+	if err != nil {
+		t.Fatalf("loadACL: %v", err)
+	}
+	if mode != 1 || !users["u2"] {
+		t.Fatalf("acl = %+v mode=%d", users, mode)
+	}
+
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := filestore.Open(filestore.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	ref := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	scoped := state.Scoped(store, ref.Key())
+	if _, _, err := writeState(context.Background(), scoped, perms, users); err != nil {
+		t.Fatalf("writeState: %v", err)
+	}
+	raw, err := scoped.Get(context.Background(), "permission", "user:u1")
+	if err != nil || !strings.Contains(string(raw), `"admin"`) {
+		t.Fatalf("permission state = %s %v", raw, err)
+	}
+	raw, err = scoped.Get(context.Background(), "acl", "user:u2")
+	if err != nil || string(raw) != "1" {
+		t.Fatalf("acl state = %s %v", raw, err)
+	}
+}
+
+func TestParseAccount(t *testing.T) {
+	ref, err := parseAccount("t/p/a")
+	if err != nil || ref.Key() != "t/p/a" {
+		t.Fatalf("ref = %+v %v", ref, err)
+	}
+	if _, err := parseAccount("bad"); err == nil {
+		t.Fatal("bad account should fail")
+	}
+}
