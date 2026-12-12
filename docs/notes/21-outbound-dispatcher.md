@@ -1,5 +1,8 @@
 # 21 — OutboundDispatcher：以会话为单位的出站调度
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > Handler 里一句 `ctx.Reply(...)` 背后是慢速网络 I/O。若同步执行，一次 2s 的平台
 > API 调用就占住一个事件处理 goroutine；若无脑 `go func` 异步，同一会话的两条回复
 > 可能乱序到达。`OutboundDispatcher`（core/engine/dispatcher.go）的答案是：

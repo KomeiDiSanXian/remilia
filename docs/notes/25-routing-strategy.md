@@ -1,5 +1,8 @@
 # 25 — RoutingStrategy：路由规划的稳定边界
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > [02 — 六路合并匹配器路由](02-six-way-merge-matcher.md) 解决了"从大量 Matcher 中找到候选"
 > 的性能问题，但 V5 的实现把索引组织方式硬编码进了 `processEventMatchers`：
 > 它知道 Permanent / Command / Temp 三个来源、知道 specific / generic 两个维度，

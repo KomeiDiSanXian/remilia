@@ -1,6 +1,6 @@
 # 架构设计
 
-> **状态：v1 索引（历史）**。本目录多数页面描述 v1 的 COW/Adapter/Descriptor；v2 架构见 [notes/34-41](../notes/)。
+> **状态：v1 索引（历史）**。本目录多数页面描述 v1 的 COW/Adapter/Descriptor；v2 架构见 [v2 架构总览](../v2/architecture.md)。
 > v2 文档首页见 [docs/README.md](../README.md)。
 
 > **最后更新**: 2026-09-13

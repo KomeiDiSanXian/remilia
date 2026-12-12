@@ -1,5 +1,8 @@
 # 22 — 自适应执行：谁该进池，谁走同步
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 事件引擎最矛盾的需求：快 handler（回一句 "pong"）走 goroutine 池纯属浪费——
 > 调度开销比执行本身还贵；慢 handler（AI、外部 API）走同步则会卡住平台的
 > 派发 goroutine，一个慢命令拖累整个平台的所有会话。

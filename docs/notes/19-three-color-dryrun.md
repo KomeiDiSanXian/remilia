@@ -1,5 +1,8 @@
 # 19 — 三色标记法与依赖推断
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 ## 问题
 
 插件通过 `ctx.Service[T]()` 在 Setup 闭包内声明依赖。在注册依赖未知前，无法进行拓扑排序。

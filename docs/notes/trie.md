@@ -1,5 +1,8 @@
 # 泛型 Trie 与 Aho-Corasick 自动机
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 源码：[`infra/trie/trie.go`](https://github.com/KomeiDiSanXian/remilia/blob/v1-archived/infra/trie/trie.go)（v1 归档）
 
 ## 目录

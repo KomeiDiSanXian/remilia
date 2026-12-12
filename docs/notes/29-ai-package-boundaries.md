@@ -1,5 +1,8 @@
 # 29 — AI 插件分包边界与归位记录
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 配套 [26 — AI 插件分层](26-ai-layering.md)（目标职责分层）与
 > [28 — 执行进度](28-ai-layering-progress.md)（行为冻结与迁移记录）。
 >

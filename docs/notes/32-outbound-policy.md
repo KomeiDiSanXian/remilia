@@ -1,5 +1,8 @@
 # 32 · 出站 HTTP 策略（infra/outbound）
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 一次"运维配的端点被 SSRF 校验误伤"的排查，最后变成把整个出站策略收进一个包。
 
 ## 1. 问题：策略写在每个组件里

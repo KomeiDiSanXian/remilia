@@ -56,6 +56,7 @@ extra:
 nav:
   - 首页: README.md
   - v2 快速开始: v2/getting-started.md
+  - v2 架构总览: v2/architecture.md
   - 迁移与切换:
       - v1 → v2 迁移: 02-user-guides/V2_MIGRATION.md
       - 切换/回滚演练: 02-user-guides/V2_CUTOVER_DRILL.md

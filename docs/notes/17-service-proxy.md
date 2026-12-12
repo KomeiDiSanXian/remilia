@@ -1,5 +1,8 @@
 # 依赖热重载与引用刷新
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计索引见 [README](README.md)。
+
 > 插件 A 在 Setup 中获取插件 B 的 API，B 热重载后 A 持有的引用可能过期。
 > `ctx.Service[T]` 每次调用都会从容器动态解析最新实现；结合 `OnDependencyReloaded`
 > 通知即可在依赖重载后安全刷新引用。
