@@ -928,3 +928,11 @@ func role(s string) event.GroupRole {
 		return event.GroupRoleUnknown
 	}
 }
+
+// Capabilities 实现 transport.CapabilityReporter。
+func (a *Adapter) Capabilities() transport.Capabilities {
+	return transport.Capabilities{
+		Actions:      transport.CapSend | transport.CapDelete,
+		MaxTextBytes: 4500,
+	}
+}

@@ -1,0 +1,64 @@
+package transport
+
+import (
+	"context"
+	"time"
+)
+
+// ActionMask 是平台支持的效果动作位图。
+type ActionMask uint32
+
+const (
+	CapSend ActionMask = 1 << iota
+	CapEdit
+	CapDelete
+	CapReact
+	CapTyping
+)
+
+// Supports 报告是否支持某个动作。
+func (m ActionMask) Supports(action ActionMask) bool { return m&action != 0 }
+
+// PassiveLimits 描述被动回复窗口。
+type PassiveLimits struct {
+	// MaxAge 是 ticket 的最长有效期；0 表示平台没有被动窗口。
+	MaxAge time.Duration
+	// MaxReplies 是同一入口事件允许的回复条数；0 表示平台不限制/未知。
+	MaxReplies int
+}
+
+// Capabilities 是账号级平台能力声明。
+//
+// 适配器实现 CapabilityReporter 即可让控制面/插件查询；不属于 Source/Codec/Sink
+// 的必需接口，避免破坏已有实现。
+type Capabilities struct {
+	Actions       ActionMask
+	MaxTextBytes  int
+	MaxMediaBytes int64
+	MediaUpload   bool
+	MultiMedia    bool
+	Shardable     bool
+	Passive       PassiveLimits
+	AckDeadline   time.Duration
+}
+
+// CapabilityReporter 由平台适配器实现。
+type CapabilityReporter interface {
+	Capabilities() Capabilities
+}
+
+// Media 是待上传的媒体。
+type Media struct {
+	Data []byte
+	URL  string
+	MIME string
+	Name string
+	Size int64
+}
+
+// MediaUploader 由支持上传的平台实现；返回平台媒体 ID 或可发送 URL。
+//
+// 实现必须按内容哈希幂等：outbox 重试不能重复上传。
+type MediaUploader interface {
+	UploadMedia(ctx context.Context, media Media) (string, error)
+}

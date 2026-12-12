@@ -61,6 +61,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/satori"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/wechat"
 )
 
 func main() {
@@ -730,6 +731,19 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			TokenURL:   ac.QQ.TokenURL,
 			ListenAddr: ac.QQ.Listen,
 			Path:       ac.QQ.Path,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "wechat":
+		a, err := wechat.New(wechat.Config{
+			Account:        account,
+			BotID:          ac.WeChat.BotID,
+			Token:          ac.WeChat.Token,
+			EncodingAESKey: ac.WeChat.EncodingAESKey,
+			ListenAddr:     ac.WeChat.Listen,
+			Path:           ac.WeChat.Path,
 		})
 		if err != nil {
 			return nil, nil, nil, err

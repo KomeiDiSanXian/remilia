@@ -679,3 +679,13 @@ func crc32Hash(raw []byte) string {
 	}
 	return strconv.FormatUint(uint64(h), 16)
 }
+
+// Capabilities 实现 transport.CapabilityReporter。
+func (a *Adapter) Capabilities() transport.Capabilities {
+	return transport.Capabilities{
+		Actions:       transport.CapSend | transport.CapEdit | transport.CapDelete | transport.CapReact,
+		MaxTextBytes:  4000,
+		MaxMediaBytes: 30 << 20,
+		MediaUpload:   true,
+	}
+}

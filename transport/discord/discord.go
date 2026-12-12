@@ -465,3 +465,15 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		return "", fmt.Errorf("discord: unsupported method %q", call.Method)
 	}
 }
+
+// Capabilities 实现 transport.CapabilityReporter。
+func (a *Adapter) Capabilities() transport.Capabilities {
+	return transport.Capabilities{
+		Actions:       transport.CapSend | transport.CapEdit | transport.CapDelete | transport.CapReact,
+		MaxTextBytes:  2000,
+		MaxMediaBytes: 8 << 20,
+		MediaUpload:   true,
+		MultiMedia:    true,
+		Shardable:     true,
+	}
+}
