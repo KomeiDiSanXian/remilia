@@ -428,7 +428,7 @@ func TestManagerHistoryRing(t *testing.T) {
 	if err := m.Register(Spec{ID: "ring"}, func(context.Context) error { return nil }); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if err := m.Run(context.Background(), "ring"); err != nil {
 			t.Fatalf("Run %d: %v", i, err)
 		}

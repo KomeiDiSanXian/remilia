@@ -95,8 +95,7 @@ func signedRequest(t *testing.T, url string, body []byte, ts string) *http.Reque
 func TestWebhookValidationAndDispatch(t *testing.T) {
 	fake := &fakeQQ{}
 	a, _ := newAdapter(t, fake)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

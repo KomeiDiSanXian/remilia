@@ -194,7 +194,7 @@ func TestRuntimeDedupClaim(t *testing.T) {
 		Handler:       HandlerFunc(func(context.Context, event.Event) error { mu.Lock(); calls++; mu.Unlock(); return nil }),
 		Dedup:         dedup,
 		Epoch:         1,
-		ReplayOnStart: boolPtr(true),
+		ReplayOnStart: new(true),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -227,7 +227,8 @@ func TestRuntimeDedupClaim(t *testing.T) {
 	}
 }
 
-func boolPtr(v bool) *bool { return &v }
+//go:fix inline
+func boolPtr(v bool) *bool { return new(v) }
 
 func TestAccountManagerLifecycle(t *testing.T) {
 	ctx := context.Background()

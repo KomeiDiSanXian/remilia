@@ -191,12 +191,12 @@ func TestRedisStreamTrimsCommittedEntries(t *testing.T) {
 	ctx := context.Background()
 	s, client := testSpoolWith(t, Config{AuditWindow: -1}) // 立即裁剪
 	const n = 16
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := s.Append(ctx, delivery(fmt.Sprintf("r-%d", i))); err != nil {
 			t.Fatalf("Append(r-%d): %v", i, err)
 		}
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if err := s.Commit(ctx, transport.Receipt(fmt.Sprintf("r-%d", i))); err != nil {
 			t.Fatalf("Commit(r-%d): %v", i, err)
 		}

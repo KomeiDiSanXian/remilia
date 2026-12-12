@@ -315,8 +315,7 @@ func TestWebhookModeAuthAndDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -582,7 +581,7 @@ func TestCallbackTicketsArePruned(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	a.tickets = ttlmap.New(time.Minute, 8, func() time.Time { return now })
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		a.putTicket(fmt.Sprintf("tg:%d", i), fmt.Sprintf("cb%d", i))
 	}
 	if got := a.ticket("tg:3"); got != "cb3" {
@@ -598,7 +597,7 @@ func TestCallbackTicketsArePruned(t *testing.T) {
 	}
 
 	// 持续写入不得超过容量上限。
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		a.putTicket(fmt.Sprintf("tg:bulk:%d", i), "cb")
 	}
 	if got := a.tickets.Len(); got > 8 {

@@ -451,9 +451,7 @@ func (s *Scheduler) Start() error {
 	s.cancel = cancel
 	s.mu.Unlock()
 
-	s.loopWG.Add(1)
-	go func() {
-		defer s.loopWG.Done()
+	s.loopWG.Go(func() {
 		ticker := time.NewTicker(s.tick())
 		defer ticker.Stop()
 		for {
@@ -464,7 +462,7 @@ func (s *Scheduler) Start() error {
 				s.runDue(ctx)
 			}
 		}
-	}()
+	})
 	return nil
 }
 
@@ -567,10 +565,7 @@ func (s *Scheduler) finish(j *job, start time.Time, err error, scheduled bool) {
 	j.skipMarked = false
 	j.lastStart = start
 	j.lastEnd = s.now()
-	j.lastDuration = j.lastEnd.Sub(start)
-	if j.lastDuration < 0 {
-		j.lastDuration = 0
-	}
+	j.lastDuration = max(j.lastEnd.Sub(start), 0)
 	j.hasRun = true
 	j.runs++
 	j.lastSuccess = err == nil

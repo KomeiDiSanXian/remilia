@@ -14,7 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,10 +187,7 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 		cfg.CompactMinBytes = defaultCompactMinBytes
 	}
 	if cfg.CompactInterval <= 0 {
-		cfg.CompactInterval = cfg.DoneRetention / 4
-		if cfg.CompactInterval < time.Millisecond {
-			cfg.CompactInterval = time.Millisecond
-		}
+		cfg.CompactInterval = max(cfg.DoneRetention/4, time.Millisecond)
 	}
 	if cfg.ReplyPolicy == "" {
 		cfg.ReplyPolicy = effect.ReplyPolicyFail
@@ -299,7 +296,7 @@ func (o *Outbox) load() error {
 	for seq := range effects {
 		seqs = append(seqs, seq)
 	}
-	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	slices.Sort(seqs)
 
 	retained := make([]logFrame, 0, len(frames))
 	for _, seq := range seqs {
@@ -819,7 +816,7 @@ func (o *Outbox) compactLocked(now time.Time) error {
 	for seq := range seqSet {
 		seqs = append(seqs, seq)
 	}
-	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	slices.Sort(seqs)
 
 	retained := make([]logFrame, 0, len(frames))
 	var oldest time.Time

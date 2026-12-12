@@ -2,6 +2,7 @@ package engine
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -311,12 +312,7 @@ func (m *Matcher) matchRules(c *Context) bool {
 }
 
 func (m *Matcher) hasName(name string) bool {
-	for _, candidate := range m.names {
-		if candidate == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.names, name)
 }
 
 // ensureID 为未显式设置 ID 的 matcher 生成引擎生命周期内唯一的标识。

@@ -93,7 +93,7 @@ type Health struct {
 	Ready        bool      `json:"ready"`
 	Reason       string    `json:"reason,omitempty"`
 	LastError    string    `json:"last_error,omitempty"`
-	LastErrorAt  time.Time `json:"last_error_at,omitempty"`
+	LastErrorAt  time.Time `json:"last_error_at"`
 	SourceErrors uint64    `json:"source_errors"`
 }
 

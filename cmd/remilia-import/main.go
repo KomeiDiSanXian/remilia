@@ -61,6 +61,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -552,8 +553,8 @@ func applyOps(ctx context.Context, scoped state.Store, ops []writeOp) error {
 	done := make([]applied, 0, len(ops))
 	rollback := func(cause error) error {
 		var errs []error
-		for i := len(done) - 1; i >= 0; i-- {
-			item := done[i]
+		for _, item := range slices.Backward(done) {
+
 			var err error
 			if item.existed {
 				err = scoped.Put(ctx, item.op.namespace, item.op.key, item.old)

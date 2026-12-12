@@ -69,7 +69,7 @@ func BenchmarkQuery(b *testing.B) {
 		b.Run(backend, func(b *testing.B) {
 			st := benchStore(b, backend, func() time.Time { return base.Add(24 * time.Hour) })
 			defer func() { _ = st.Close() }()
-			for i := 0; i < seed; i++ {
+			for i := range seed {
 				rec := record{
 					Time:    base.Add(time.Duration(i) * time.Second),
 					EventID: "seed-" + strconv.Itoa(i),

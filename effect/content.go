@@ -49,5 +49,5 @@ type Embed struct {
 	ImageURL     string       `json:"image_url,omitempty"`
 	ThumbnailURL string       `json:"thumbnail_url,omitempty"`
 	FooterText   string       `json:"footer_text,omitempty"`
-	Timestamp    time.Time    `json:"timestamp,omitempty"`
+	Timestamp    time.Time    `json:"timestamp"`
 }

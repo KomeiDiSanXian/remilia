@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -297,9 +298,7 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	}
 	m.closed = true
 	entries := make(map[string]*accountEntry, len(m.entries))
-	for key, e := range m.entries {
-		entries[key] = e
-	}
+	maps.Copy(entries, m.entries)
 	m.mu.Unlock()
 
 	var errs []error
@@ -327,9 +326,7 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	prepared := make(map[string]*Runtime, len(m.prepared))
-	for key, rt := range m.prepared {
-		prepared[key] = rt
-	}
+	maps.Copy(prepared, m.prepared)
 	m.prepared = make(map[string]*Runtime)
 	m.mu.Unlock()
 	for key, rt := range prepared {
@@ -391,9 +388,7 @@ func (m *AccountManager) Status() []AccountStatus {
 		owned[key] = ownedSnapshot{lease: e.lease, rt: e.rt}
 	}
 	prepared := make(map[string]*Runtime, len(m.prepared))
-	for key, rt := range m.prepared {
-		prepared[key] = rt
-	}
+	maps.Copy(prepared, m.prepared)
 	m.mu.Unlock()
 
 	out := make([]AccountStatus, 0, len(desired))

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -260,12 +261,7 @@ func TestReplayCLIUsageErrors(t *testing.T) {
 }
 
 func containsString(list []string, target string) bool {
-	for _, item := range list {
-		if item == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, target)
 }
 
 func readReport(t *testing.T, path string) *replay.Report {

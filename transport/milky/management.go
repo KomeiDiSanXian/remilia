@@ -44,10 +44,7 @@ func (a *Adapter) BanMember(ctx context.Context, groupID, userID string, duratio
 	if err != nil {
 		return err
 	}
-	secs := int64(duration.Seconds())
-	if secs < 0 {
-		secs = 0
-	}
+	secs := max(int64(duration.Seconds()), 0)
 	return a.call(ctx, "set_group_member_mute", map[string]any{"group_id": gid, "user_id": uid, "duration": secs}, nil)
 }
 

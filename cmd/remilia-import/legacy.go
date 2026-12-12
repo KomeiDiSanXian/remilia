@@ -60,7 +60,7 @@ func parseImportTypes(raw string) (importTypes, error) {
 		out.all = true
 		return out, nil
 	}
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue

@@ -81,11 +81,12 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 func interactionText(data discordgo.InteractionData) string {
 	switch d := data.(type) {
 	case discordgo.ApplicationCommandInteractionData:
-		text := "/" + d.Name
+		var text strings.Builder
+		text.WriteString("/" + d.Name)
 		for _, opt := range d.Options {
-			text += " " + opt.Name + "=" + jsonValue(opt.Value)
+			text.WriteString(" " + opt.Name + "=" + jsonValue(opt.Value))
 		}
-		return text
+		return text.String()
 	case discordgo.MessageComponentInteractionData:
 		text := d.CustomID
 		if len(d.Values) > 0 {

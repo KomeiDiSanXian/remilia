@@ -25,14 +25,13 @@ func TestTerminalRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	defer a.Close(context.Background())
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		items, err := a.Recv(ctx)
 		if err != nil || len(items) != 1 {
 			t.Fatalf("Recv %d = %d %v", i, len(items), err)
@@ -82,8 +81,7 @@ func TestCloseHonorsContextWithBlockedStdin(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer func() { _ = pw.Close() }()
 	a := terminalAdapter(t, pr)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -132,8 +130,7 @@ func TestCloseReturnsOnUnclosableBlockedInput(t *testing.T) {
 	t.Cleanup(releaseReader)
 
 	a := terminalAdapter(t, blockingReader{release: release})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

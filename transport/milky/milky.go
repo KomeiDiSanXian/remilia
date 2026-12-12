@@ -177,9 +177,7 @@ func (a *Adapter) scheduleReconnect() {
 	}
 	a.reconnecting = true
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
+	a.wg.Go(func() {
 		defer func() {
 			a.mu.Lock()
 			a.reconnecting = false
@@ -214,7 +212,7 @@ func (a *Adapter) scheduleReconnect() {
 			go a.readLoop(conn)
 			return
 		}
-	}()
+	})
 }
 
 // Recv 实现 transport.Source。

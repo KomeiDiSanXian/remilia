@@ -262,7 +262,7 @@ func TestConcurrentAppendUniqueAndReplay(t *testing.T) {
 	var wg sync.WaitGroup
 	seqs := make(chan uint64, n)
 	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -357,7 +357,7 @@ func largeDelivery(receipt string, size int) transport.Delivery {
 func commitAll(t *testing.T, w *WAL, n int) {
 	t.Helper()
 	ctx := context.Background()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if err := w.Commit(ctx, transport.Receipt(fmt.Sprintf("r-%d", i))); err != nil {
 			t.Fatalf("Commit(r-%d): %v", i, err)
 		}
@@ -390,7 +390,7 @@ func TestCommittedRecordsReclaimed(t *testing.T) {
 	w.mu.Unlock()
 
 	const n = 64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 4<<10)); err != nil {
 			t.Fatalf("Append(r-%d): %v", i, err)
 		}
@@ -456,7 +456,7 @@ func TestCompactionKeepsUncommittedAcrossReopen(t *testing.T) {
 	w.mu.Unlock()
 
 	const total, committed = 40, 32
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 2<<10)); err != nil {
 			t.Fatalf("Append(r-%d): %v", i, err)
 		}
@@ -611,7 +611,7 @@ func TestOpenReclaimsCommittedRecords(t *testing.T) {
 	w.mu.Unlock()
 
 	const n = 24
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 64<<10)); err != nil {
 			t.Fatalf("Append(r-%d): %v", i, err)
 		}
@@ -824,13 +824,13 @@ func TestWALStatsCommittedMonotonic(t *testing.T) {
 	w.mu.Unlock()
 
 	const n = 40
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := w.Append(ctx, largeDelivery(fmt.Sprintf("r-%d", i), 2<<10)); err != nil {
 			t.Fatalf("Append(r-%d): %v", i, err)
 		}
 	}
 	last := uint64(0)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if err := w.Commit(ctx, transport.Receipt(fmt.Sprintf("r-%d", i))); err != nil {
 			t.Fatalf("Commit(r-%d): %v", i, err)
 		}

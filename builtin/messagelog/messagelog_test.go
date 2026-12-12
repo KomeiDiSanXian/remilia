@@ -408,7 +408,7 @@ func TestJSONLReverseScanLargeFile(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	const total = 5000
-	for i := 0; i < total; i++ {
+	for i := range total {
 		rec := record{
 			Time: now.Add(time.Duration(i) * time.Second), EventID: "e" + strconv.Itoa(i),
 			ChatID: "g", UserID: "u", Kind: "group_message", Text: "m" + strconv.Itoa(i),

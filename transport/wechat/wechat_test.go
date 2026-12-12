@@ -86,8 +86,7 @@ func TestConfigResolveMode(t *testing.T) {
 func TestWebhookVerifyAndDispatch(t *testing.T) {
 	crypt, aesKey := testCrypt(t)
 	a := newAdapter(t, aesKey)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

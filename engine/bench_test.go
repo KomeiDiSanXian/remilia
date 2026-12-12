@@ -32,7 +32,7 @@ func BenchmarkProcessCommandReply(b *testing.B) {
 
 func BenchmarkProcessManyCommands(b *testing.B) {
 	eng := New()
-	for i := 0; i < 400; i++ {
+	for i := range 400 {
 		cmd := "cmd" + strconv.Itoa(i)
 		eng.OnCommand(event.KindGroupMessage, cmd).ID("bench/" + cmd).Handle(func(c *Context) error {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "ok"})

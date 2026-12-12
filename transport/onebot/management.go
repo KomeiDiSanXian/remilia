@@ -120,10 +120,7 @@ func (a *Adapter) KickMember(ctx context.Context, groupID, userID string, perman
 
 // BanMember 实现 transport.GroupManager。
 func (a *Adapter) BanMember(ctx context.Context, groupID, userID string, duration time.Duration) error {
-	seconds := int(duration.Seconds())
-	if seconds < 0 {
-		seconds = 0
-	}
+	seconds := max(int(duration.Seconds()), 0)
 	return a.callAPI(ctx, "set_group_ban", map[string]any{
 		"group_id": groupID, "user_id": userID, "duration": seconds,
 	}, nil)

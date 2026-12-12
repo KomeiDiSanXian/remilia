@@ -45,12 +45,12 @@ func parityNoop(*Context) error { return nil }
 // buildParity 注册 generic 个普通 matcher（false 前缀）与 commands 个互不相同的命令。
 func buildParity(generic, commands int) *Engine {
 	e := New()
-	for i := 0; i < generic; i++ {
+	for i := range generic {
 		e.On(event.KindGroupMessage, func(*Context) bool { return false }).
 			ID("parity/gen/" + strconv.Itoa(i)).
 			Handle(parityNoop)
 	}
-	for i := 0; i < commands; i++ {
+	for i := range commands {
 		e.OnCommand(event.KindGroupMessage, "cmd"+strconv.Itoa(i)).
 			ID("parity/cmd/" + strconv.Itoa(i)).
 			Handle(parityNoop)
@@ -78,7 +78,7 @@ func BenchmarkParityRegister(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				e := New()
-				for j := 0; j < n; j++ {
+				for j := range n {
 					e.OnCommand(event.KindGroupMessage, "cmd"+strconv.Itoa(j)).
 						ID("register/" + strconv.Itoa(j)).
 						Handle(parityNoop)
@@ -125,7 +125,7 @@ func BenchmarkParityGenericAllMatch(b *testing.B) {
 	for _, n := range []int{10, 100} {
 		b.Run(fmt.Sprintf("%d", n), func(b *testing.B) {
 			e := New()
-			for i := 0; i < n; i++ {
+			for i := range n {
 				e.On(event.KindGroupMessage, func(*Context) bool { return true }).
 					ID("parity/all/" + strconv.Itoa(i)).
 					Handle(parityNoop)
@@ -166,7 +166,7 @@ func BenchmarkParityMiddleware(b *testing.B) {
 	for _, mws := range []int{0, 1, 5, 10} {
 		b.Run(strconv.Itoa(mws), func(b *testing.B) {
 			e := buildParity(20, 100)
-			for i := 0; i < mws; i++ {
+			for range mws {
 				e.Use(func(next Handler) Handler {
 					return func(c *Context) error { return next(c) }
 				})
@@ -179,7 +179,7 @@ func BenchmarkParityMiddleware(b *testing.B) {
 // BenchmarkParityRegex 测量正则 matcher 与命令 matcher 共存时的路径。
 func BenchmarkParityRegex(b *testing.B) {
 	e := buildParity(20, 100)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		e.OnRegex(event.KindGroupMessage, `^order-[0-9]+$`).
 			ID("parity/regex/" + strconv.Itoa(i)).
 			Handle(parityNoop)
@@ -191,7 +191,7 @@ func BenchmarkParityRegex(b *testing.B) {
 // 普通 matcher 全部命中并阻断时应显著低于全量扫描）。
 func BenchmarkParityBlock(b *testing.B) {
 	e := New()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		e.On(event.KindGroupMessage, func(*Context) bool { return true }).
 			ID("parity/block/" + strconv.Itoa(i)).
 			Handle(parityNoop)
