@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"sync"
@@ -72,6 +73,28 @@ func (e *Engine) OnCommand(kind event.Kind, command string, rules ...Rule) *Matc
 // OnDefinition 创建带命令定义的 matcher（名称/别名/前缀/权限）。
 func (e *Engine) OnDefinition(kind event.Kind, def command.Definition, rules ...Rule) *Matcher {
 	return (&Matcher{engine: e, kind: kind, rules: rules}).Definition(def)
+}
+
+// OnText 创建精确文本 matcher（不做命令前缀解析）。
+func (e *Engine) OnText(kind event.Kind, text string, rules ...Rule) *Matcher {
+	return &Matcher{engine: e, kind: kind, exact: text, rules: rules}
+}
+
+// OnPrefix 创建文本前缀 matcher。
+func (e *Engine) OnPrefix(kind event.Kind, prefix string, rules ...Rule) *Matcher {
+	return &Matcher{engine: e, kind: kind, prefixText: prefix, rules: rules}
+}
+
+// OnRegex 创建正则 matcher；表达式非法时错误由 Engine.Validate 返回。
+func (e *Engine) OnRegex(kind event.Kind, expr string, rules ...Rule) *Matcher {
+	m := &Matcher{engine: e, kind: kind, rules: rules}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		m.err = fmt.Errorf("engine: invalid regex %q: %w", expr, err)
+		return m
+	}
+	m.regex = re
+	return m
 }
 
 // Use 追加全局中间件。

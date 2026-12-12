@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -25,6 +26,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/jobs"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/lang"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/logviewer"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/moderation"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
@@ -44,6 +47,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/logbuf"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/etcdlease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/filelease"
@@ -132,6 +136,8 @@ func run() error {
 		help.New,
 		jobs.New,
 		keywordfilter.New,
+		lang.New,
+		logviewer.New,
 		messagelog.New,
 		moderation.New,
 		permission.New,
@@ -147,6 +153,8 @@ func run() error {
 		}
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logs := logbuf.New(1000)
+	log.SetOutput(io.MultiWriter(os.Stderr, logs))
 	bundle := i18n.New(cfg.I18N.Fallback)
 	if cfg.I18N.Dir != "" {
 		if err := bundle.LoadDir(cfg.I18N.Dir); err != nil {
@@ -162,6 +170,7 @@ func run() error {
 		Disabled: cfg.disabledPlugins(),
 		Logger:   logger,
 		I18n:     bundle,
+		Logs:     logs,
 	})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
@@ -192,6 +201,7 @@ func run() error {
 					Disabled: cfg.disabledPlugins(),
 					Logger:   logger,
 					I18n:     bundle,
+					Logs:     logs,
 				})
 			},
 			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
@@ -221,7 +231,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs)
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
@@ -336,7 +346,7 @@ func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error,
 	}
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer) (*runtime.Runtime, error) {
 	account := ac.accountRef()
 	source, codec, sink, err := buildTransport(ac)
 	if err != nil {
@@ -388,6 +398,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		FSM:       fsmMgr,
 		Scheduler: sched,
 		I18n:      bundle,
+		Logs:      logs,
 		Config:    cfg.Plugins,
 		Disabled:  cfg.disabledPlugins(),
 		Logger:    logger,
