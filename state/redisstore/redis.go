@@ -143,23 +143,29 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 	pattern := s.k(ns, prefix) + "*"
 	base := s.prefix + ns + ":"
 	var out []state.KV
-	iter := s.client.Scan(ctx, 0, pattern, 128).Iterator()
-	for iter.Next(ctx) {
-		key := iter.Val()
-		raw, err := s.client.Get(ctx, key).Bytes()
-		if errors.Is(err, redis.Nil) {
-			continue
-		}
+	var cursor uint64
+	for {
+		keys, next, err := s.client.Scan(ctx, cursor, pattern, 128).Result()
 		if err != nil {
-			return nil, fmt.Errorf("redisstore: list get: %w", err)
+			return nil, fmt.Errorf("redisstore: scan: %w", err)
 		}
-		out = append(out, state.KV{Key: strings.TrimPrefix(key, base), Value: raw})
-		if limit > 0 && len(out) >= limit {
+		for _, key := range keys {
+			raw, err := s.client.Get(ctx, key).Bytes()
+			if errors.Is(err, redis.Nil) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("redisstore: list get: %w", err)
+			}
+			out = append(out, state.KV{Key: strings.TrimPrefix(key, base), Value: raw})
+			if limit > 0 && len(out) >= limit {
+				return out, nil
+			}
+		}
+		cursor = next
+		if cursor == 0 {
 			break
 		}
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("redisstore: scan: %w", err)
 	}
 	return out, nil
 }

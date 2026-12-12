@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
@@ -24,7 +23,6 @@ const namespace = "remind"
 
 // Plugin 管理提醒。
 type Plugin struct {
-	mu      sync.Mutex
 	store   state.Store
 	emitter effect.Emitter
 	account identity.AccountRef

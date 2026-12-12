@@ -459,14 +459,6 @@ func (c *Config) accountDLQDir(ac AccountConfig) string {
 	return filepath.Join("data", ac.Tenant, ac.Platform, ac.Account, "dlq")
 }
 
-// pluginConfig 返回单个插件的配置（nil 安全）。
-func (c *Config) pluginConfig(name string) map[string]any {
-	if c == nil || c.Plugins == nil {
-		return nil
-	}
-	return c.Plugins[name]
-}
-
 // disabledPlugins 返回显式 enabled: false 的插件集合。
 func (c *Config) disabledPlugins() map[string]bool {
 	out := make(map[string]bool)

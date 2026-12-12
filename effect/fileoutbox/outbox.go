@@ -337,9 +337,7 @@ func (o *Outbox) drain(q *outQueue) {
 		q.items = append([]outItem{item}, q.items...)
 		o.mu.Unlock()
 		if o.cfg.RetryDelay > 0 {
-			select {
-			case <-time.After(o.cfg.RetryDelay):
-			}
+			time.Sleep(o.cfg.RetryDelay)
 		}
 	}
 }

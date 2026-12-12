@@ -54,7 +54,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -66,7 +66,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer box.Close(context.Background())
+	defer func() { _ = box.Close(context.Background()) }()
 
 	if *requeue != "" {
 		e, err := box.Requeue(ctx, *requeue)

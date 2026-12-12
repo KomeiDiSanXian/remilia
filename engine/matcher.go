@@ -2,7 +2,6 @@ package engine
 
 import (
 	"strconv"
-	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -146,8 +145,4 @@ func (m *Matcher) ensureID(index int) {
 		}
 		m.id = string(m.kind) + "/" + name + "/" + strconv.Itoa(index)
 	}
-}
-
-func (m *Matcher) key() string {
-	return strings.Join([]string{string(m.kind), m.command, m.id}, "|")
 }

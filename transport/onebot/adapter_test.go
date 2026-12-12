@@ -136,7 +136,7 @@ func TestSourceRecvAndSinkSend(t *testing.T) {
 	if err := jsonx.Unmarshal(action, &obj); err != nil {
 		t.Fatalf("action json: %v", err)
 	}
-	var echo jsonx.RawMessage = obj["echo"]
+	echo := obj["echo"]
 	if len(echo) == 0 {
 		t.Fatal("action missing echo")
 	}
