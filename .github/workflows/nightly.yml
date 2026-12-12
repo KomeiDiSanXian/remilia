@@ -30,18 +30,6 @@ jobs:
           cache: true
           check-latest: true
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: dashboard/package-lock.json
-
-      - name: Build dashboard
-        run: |
-          (cd dashboard && npm ci && npm run build)
-          mkdir -p cmd/bot/dashboarddist
-          cp -r dashboard/dist/* cmd/bot/dashboarddist/
-
       - name: Build snapshot packages
         uses: goreleaser/goreleaser-action@v7
         with:

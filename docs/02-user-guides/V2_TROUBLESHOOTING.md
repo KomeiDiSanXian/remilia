@@ -2,7 +2,7 @@
 
 本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord；口径见 `docs/notes/35`、`docs/notes/36`、`docs/notes/37`）。
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
-可用 `remilia-v2 --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错）。
+可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错）。
 
 ## 1. 快速检查
 
@@ -47,7 +47,7 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    人工重放（会重置 dedup marker、attempts 与 notbefore）：
 
    ```bash
-   # 发布产物自带 remilia-dlq；源码构建时用 `cd v2 && go run ./cmd/remilia-dlq`
+   # 发布产物自带 remilia-dlq；源码构建时用 `go run ./cmd/remilia-dlq`
    ./remilia-dlq \
      --redis=redis://127.0.0.1:6379/0 \
      --account=default/onebot/10001 \
@@ -125,7 +125,7 @@ v2 是 **at-least-once**：
   Host 会回滚已启动插件并返回错误。
 - 插件不得有可变包级状态；CI 会跑：
   ```bash
-  cd v2 && go run ./tools/pluginlint ./builtin/... ./plugin
+  go run ./tools/pluginlint ./builtin/... ./plugin
   ```
 - `Cluster` 插件只在 `plugin.Leader` 持有 `cluster/leader` 租约时启动；
   开启 `ha.cluster_leader: true`。
@@ -134,7 +134,6 @@ v2 是 **at-least-once**：
 ## 7. 本地测试环境
 
 ```bash
-cd v2
 go test -count=1 -race -shuffle=on ./...
 
 # 集成测试

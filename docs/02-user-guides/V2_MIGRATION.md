@@ -2,15 +2,15 @@
 
 > 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。
 
-v2 是独立 module、独立二进制，与 v1 不共享进程、配置或数据目录。迁移按
-「单账号灰度 → 观察 → 扩量 → 回滚」推进，任何一步都不要求停机迁移数据。
+v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻结在
+`v1-archived` 分支。迁移按「单账号灰度 → 观察 → 扩量 → 回滚」推进，任何一步都不要求停机迁移数据。
 
 ## 1. 前置条件
 
 - Go 1.27（从源码构建时）。
-- 推荐使用发布产物 `remilia-v2`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia-v2`。
-- 平台连接：OneBot（反向/正向 WS）、Telegram（long polling）、Milky（WS+HTTP）。
-- v2 配置：复制 `v2/config.v2.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
+- 推荐使用发布产物 `remilia`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia`。
+- 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（long polling）、Milky（WS+HTTP）、Satori、Discord。
+- v2 配置：复制 `config.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
 - v2 数据目录（`spool_dir` / `outbox_dir` / `state_dir`）必须与 v1 的 `data/` 分开，例如
   `data/v2/{tenant}/{platform}/{account}/`。
 - HA 模式额外需要 Redis；strict lease 需要 etcd 或 Kubernetes Lease 权限。
@@ -64,18 +64,18 @@ ha:
     backend: wal
 ```
 
-启动（推荐发布产物；源码构建见 `v2/README.md`）：
+启动（推荐发布产物；源码构建见 `README.md`）：
 
 ```bash
 # 校验配置（严格字段 + ${ENV} 展开）
-./remilia-v2 --config=config.v2.yaml --check
+./remilia --config=config.v2.yaml --check
 
-./remilia-v2 --config=config.v2.yaml
+./remilia --config=config.v2.yaml
 ```
 
-systemd / 容器部署见 `deploy/v2/remilia-v2.service` 与
-`deploy/v2/docker-compose.yaml`。镜像为独立的
-`ghcr.io/komeidisanxian/remilia-v2`，不要复用 v1 镜像。
+systemd / 容器部署见 `deploy/v2/remilia.service` 与
+`deploy/v2/docker-compose.yaml`。镜像为
+`ghcr.io/komeidisanxian/remilia`，不要复用 v1 镜像。
 
 把 OneBot 的反向 WS 地址从 v1 改到 `ws://127.0.0.1:8080/`，在群里发送
 `/ping`，确认收到 `pong`。`/help` 可查看当前已注册命令。
@@ -144,5 +144,5 @@ ha:
 - 插件为编译期注册，没有 v1 的配置式插件启停/热重载。
 - 权限插件只提供服务接口，尚未接入命令分发的鉴权。
 - admin API 只读；没有配置热更新、灰度 API。
-- 原生插件必须无包级可变状态；可用 `go run ./v2/tools/pluginlint ./v2/builtin/...`
+- 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
   做初步检查（可选）。

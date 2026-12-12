@@ -2,6 +2,12 @@
 
 ## Unreleased（v2 迁移）
 
+### 仓库布局
+
+- v2 提升为仓库根模块 `github.com/KomeiDiSanXian/remilia/v2`；v1 冻结在 `v1-archived` 分支。
+- 根目录只保留 v2 代码、文档与发布配置；CI/GoReleaser/Docker/Makefile 全部切到根模块。
+- 标签使用 `v2.x.y`；镜像恢复为 `ghcr.io/komeidisanxian/remilia`。
+
 ### 新增
 
 **v2 核心功能层（MIG-2/3/4/5/6/8 第一批）**
@@ -18,6 +24,8 @@
 - **OneBot**：支持 notice/request（撤回、入群、退群、管理员变更、好友添加、poke、请求）、正向/反向 WS 与 `http_post`（HMAC-SHA1），新增 `delete_msg` 动作与 receipt 合成。
 - **限流错误**：`transport.RateLimitedError` 携带 `RetryAfter`，outbox 会按平台建议延迟重试。
 - **i18n / middleware**：新增 locale bundle、用户 locale 持久化与 `middleware.Cooldown`。
+- **OneBot `http_post`**：事件回调 + HMAC 签名、HTTP API 发送。
+- **antispam / remind**：高频发言撤回提示、持久化一次性提醒（scheduler + Emitter）。
 
 ### 修复
 

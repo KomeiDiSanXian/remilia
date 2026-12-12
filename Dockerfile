@@ -1,22 +1,3 @@
-FROM golang:1.27-alpine AS builder
-
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY . .
-
-ARG VERSION=dev
-ARG GIT_COMMIT=unknown
-ARG BUILD_TIME=unknown
-
-RUN CGO_ENABLED=0 go build -ldflags="\
-  -s -w \
-  -X github.com/KomeiDiSanXian/remilia.Version=${VERSION} \
-  -X main.commit=${GIT_COMMIT} \
-  -X main.date=${BUILD_TIME}" \
-  -o /build/remilia ./cmd/bot
-
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata
@@ -24,16 +5,19 @@ RUN apk add --no-cache ca-certificates tzdata
 RUN addgroup -S remilia && adduser -S remilia -G remilia
 
 WORKDIR /app
-COPY --from=builder /build/remilia .
+# dockers_v2 的构建上下文按平台分目录（linux/amd64/remilia 等）。
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/remilia /app/remilia
 
-RUN mkdir -p /app/data/db && chown -R remilia:remilia /app/data
+RUN mkdir -p /app/data && chown -R remilia:remilia /app
 
 USER remilia
 
 VOLUME ["/app/data"]
 
+# OneBot/Telegram/Milky/Satori 等入站端口按配置；admin API/metrics 默认 8090。
 EXPOSE 8080
-EXPOSE 9001
+EXPOSE 8090
 
 ENTRYPOINT ["/app/remilia"]
-CMD ["run"]
+CMD ["--config=/app/config.v2.yaml"]

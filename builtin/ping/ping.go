@@ -1,47 +1,38 @@
+// Package ping 是 v2 的最小内置插件：/ping -> pong。
 package ping
 
 import (
-	"fmt"
-	"time"
+	"errors"
 
-	"github.com/KomeiDiSanXian/remilia/command"
-	eventctx "github.com/KomeiDiSanXian/remilia/core/context"
-	"github.com/KomeiDiSanXian/remilia/platform"
-	"github.com/KomeiDiSanXian/remilia/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
+// Plugin 是无状态插件实例。
+type Plugin struct{}
+
+// New 返回 ping 插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
-		Name:    "ping",
-		Version: "1.0.0",
-		Meta: &plugin.Metadata{
-			Author:      "Remilia Team",
-			Description: "消息处理延迟检测",
-			Category:    "工具",
-			Tags:        []string{"ping", "延迟"},
-			HelpText: `ping — 消息处理延迟检测
-
-衡量 bot 从平台接收到消息到回复的端到端耗时，
-包含网络传输、平台推送、事件排队、中间件链、路由匹配等环节，
-并非纯"服务端处理时间"。
-
-用法：
-  /ping
-
-示例：
-  /ping`,
+		Manifest: plugin.Manifest{
+			APIVersion: "v2",
+			Name:       "ping",
+			Version:    "1.0.0",
+			Scope:      plugin.ScopeAccount,
+			Source:     plugin.SourceBuiltin,
+			Isolation:  plugin.IsolationInProc,
 		},
-		Setup: func(ctx *plugin.SetupContext) (any, error) {
-			pingDef := command.NewDef("ping").Description("消息处理延迟检测").Build()
-			ctx.OnCommandDefWith("", "/ping", pingDef, handlePing, eventctx.OnMentionedBotOrNoMentions())
-			return nil, nil
+		Setup: func(ctx *plugin.Context) (any, error) {
+			if ctx.Engine == nil {
+				return nil, errors.New("ping: engine is required")
+			}
+			handler := func(c *engine.Context) error {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "pong"})
+			}
+			ctx.Engine.OnCommand(event.KindGroupMessage, "ping").ID("ping/group").Handle(handler)
+			ctx.Engine.OnCommand(event.KindPrivateMessage, "ping").ID("ping/private").Handle(handler)
+			return &Plugin{}, nil
 		},
 	}
-}
-
-func handlePing(ctx *eventctx.Context) error {
-	latency := time.Since(ctx.GetPlatformEvent().Timestamp())
-	ctx.Reply(platform.TextMessage(
-		fmt.Sprintf("pong %.3f ms（平台 → bot 端到端延迟）", float64(latency)/float64(time.Millisecond))).WithQuoteTrigger())
-	return nil
 }

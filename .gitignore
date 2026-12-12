@@ -1,13 +1,13 @@
-# 配置文件（不要提交到 Git）
+# 配置文件（不要提交）
 config.yaml
 config.v2.yaml
 config.yml
 
-# 环境变量文件
+# 环境变量
 .env
 .env.local
 
-# 密钥和凭证
+# 密钥/凭证
 *.key
 *.pem
 *.crt
@@ -15,14 +15,12 @@ secrets/
 
 .idea/
 
-# 编辑器/工具本地状态（Serena MCP 等自动创建，不属于仓库内容）
+# 编辑器/工具状态（Serena MCP 会自动生成）
 .serena/
 
 data/
 
-# 性能分析产物。目录名与框架内的 pprof 服务器（infra/pprof）区分开：
-# 默认 PprofConfig.OutputDir 为 ./profiles，pprof/ 是历史遗留写法。
-# 全部根锚定，避免裸 pprof/ 把源码目录 infra/pprof 一并忽略。
+# 性能分析输出
 /profiles/
 /profile/
 /pprof/
@@ -30,44 +28,28 @@ data/
 *.pprof
 *.prof
 
-# Web Dashboard
-dashboard/node_modules/
-dashboard/dist/
-
-# Desktop (Tauri)
-desktop/node_modules/
-desktop/dist/
-desktop/src-tauri/target/
-
-# Sidecar binaries (go build output)
-desktop/src-tauri/binaries/
-cmd/desktop/
-
-# Go-embeddable dashboard build artifact
-cmd/bot/dashboarddist/
-
-# ai
+# AI 工具目录
 .codex/
 .ai/
 
-# 代理工作区笔记（个人记忆，不随项目分发）
+# 本地笔记（个人记忆，不提交）
 MEMORY.md
 
-# coverage output
+# coverage
 coverage
 coverage.out
 coverage.txt
-# Playwright MCP 临时快照目录
 .playwright-mcp/
 
+# 文档构建输出
 site/
 
-# runtime logs
+# 运行日志
 logs/
 
-# 抓取/调研临时产物（http_request 落盘、素材下载、OCR 中间结果）
+# 抓取/导出临时目录
 .fetch/
 
-# GoReleaser / 本地构建输出
+# GoReleaser / 构建产物
 /dist/
 /bin/
