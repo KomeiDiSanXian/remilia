@@ -399,9 +399,16 @@ func TestGroupFileAPIs(t *testing.T) {
 	if err := a.UploadGroupFile(ctx, "20002", transport.GroupFileUpload{Data: []byte("bytes"), Name: "c.bin"}); err != nil {
 		t.Fatalf("UploadGroupFile data: %v", err)
 	}
+	// FolderID 映射到 OneBot v11 的 folder 参数（#185）。
+	if err := a.UploadGroupFile(ctx, "20002", transport.GroupFileUpload{URL: "https://example.com/d.txt", Name: "d.txt", FolderID: "dir-2"}); err != nil {
+		t.Fatalf("UploadGroupFile folder: %v", err)
+	}
 	uploadCalls = api.callsFor("upload_group_file")
-	if len(uploadCalls) != 3 {
+	if len(uploadCalls) != 4 {
 		t.Fatalf("upload calls = %+v", uploadCalls)
+	}
+	if got := paramString(uploadCalls[3], "folder"); got != "dir-2" {
+		t.Fatalf("folder = %q", got)
 	}
 	if got := paramString(uploadCalls[1], "file"); got != "https://example.com/b.txt" {
 		t.Fatalf("url file = %q", got)

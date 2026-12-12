@@ -83,11 +83,16 @@ func (a *Adapter) UploadGroupFile(ctx context.Context, groupID string, file tran
 	if err != nil {
 		return err
 	}
-	return a.callAPI(ctx, "upload_group_file", map[string]any{
+	params := map[string]any{
 		"group_id": groupID,
 		"file":     source,
 		"name":     name,
-	}, nil)
+	}
+	// OneBot v11 的 folder 参数是可选的文件夹 ID；空表示根目录。
+	if file.FolderID != "" {
+		params["folder"] = file.FolderID
+	}
+	return a.callAPI(ctx, "upload_group_file", params, nil)
 }
 
 // groupFileSource 把平台无关的上传源转换成 OneBot 的 file/name 参数。

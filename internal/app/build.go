@@ -495,6 +495,9 @@ func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			Mode:       ac.Satori.Mode,
 			ListenAddr: ac.Satori.Listen,
 			Path:       ac.Satori.Path,
+			// #185：原生 internal 调用的 Satori-Platform/Satori-User-ID。
+			Platform: ac.Satori.Platform,
+			UserID:   ac.Satori.UserID,
 		})
 		if err != nil {
 			return nil, nil, nil, err

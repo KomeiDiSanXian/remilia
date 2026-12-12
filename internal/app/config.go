@@ -178,6 +178,11 @@ type SatoriConfig struct {
 	Mode      string `yaml:"mode"` // ws | webhook
 	Listen    string `yaml:"listen"`
 	Path      string `yaml:"path"`
+	// Platform/UserID 是原生 internal 调用所需的 Satori-Platform /
+	// Satori-User-ID 头。Platform 是 SDK 背后的平台名（如 discord），不是
+	// 适配器名 satori；留空表示不发送该头。
+	Platform string `yaml:"platform"`
+	UserID   string `yaml:"user_id"`
 }
 
 // DiscordConfig 是 Discord 配置。

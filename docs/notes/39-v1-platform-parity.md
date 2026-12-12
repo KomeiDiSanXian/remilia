@@ -9,8 +9,8 @@
 |---|---|---|---|---|
 | OneBot | reverse WS / forward WS / http_post | 文本、图片、音频、视频、文件、@、@全体、表情、引用、合并转发、撤回、禁言、踢人 | `at all`、`face`、record/video 出站、本地文件、forward 入站/发送/展开、引用附件回查、群/成员/用户管理、历史消息、群文件、OCR、Embeds 文本降级 | — |
 | Telegram | polling / webhook | 文本、图片、音频、视频、文件、引用、编辑、撤回、回应、禁言/踢人、内联键盘 | webhook、voice/audio/video/animation/sticker 入站、audio/video 出站、reply_to、inline keyboard、callback answer、getFile 换链、用户资料/头像、输入中、Embeds 文本降级 | 投票、Ephemeral |
-| Milky | WS 事件 + HTTP API | 文本、图片、音频、视频、文件、@、@全体、表情、引用、撤回、回应 | record/video、mention_all/face、`upload_*_file`、群消息回应、群/成员/用户管理、历史消息、Embeds 文本降级 | 群文件目录管理、合并转发、light_app/xml |
-| Satori | WS / webhook | 文本、图片、音频、视频、文件、@、@全体、表情、引用、编辑、撤回、回应、按钮 | webhook、`<at type="all"/>`、emoji/face、link/sharp 降级、button/embed 元素、群/成员/用户查询、历史消息、主动推送 | 角色管理、proxy/meta 高级 API |
+| Milky | WS 事件 + HTTP API | 文本、图片、音频、视频、文件、@、@全体、表情、引用、撤回、回应、合并转发 | record/video、mention_all/face、`upload_*_file`、群消息回应、群/成员/用户管理、历史消息、群文件目录/移动/重命名、合并转发发送/展开、Embeds 文本降级 | light_app/xml |
+| Satori | WS / webhook | 文本、图片、音频、视频、文件、@、@全体、表情、引用、编辑、撤回、回应、按钮 | webhook、`<at type="all"/>`、emoji/face、link/sharp 降级、button/embed 元素、群/成员/用户查询、历史消息、主动推送、角色管理、proxy/meta/internal | 角色颜色/权限位（协议只表达 id/name） |
 | Discord | gateway / interactions | 文本、图片、音频、视频、文件、@、@全体、引用、编辑、撤回、回应、禁言/踢人、Embeds、Buttons、Ephemeral followup | interactions（Ed25519 + deferred + followup）、音频/视频附件、@everyone、Embeds/Buttons/Ephemeral、服务器/成员/用户查询、历史消息、主动推送、输入中 | Modal 响应、语音/Threads |
 | QQ 官方 | webhook / WebSocket gateway | 文本、图片、文件、引用、撤回、分片媒体、WS 重连、内联键盘 | 分片上传（≤100MB）、按钮键盘、群/成员/用户管理、群主/管理员角色解析、Embeds 文本降级 | Markdown/ARK、素材库 API、频道表情回应、已加入群列表 |
 | 企业微信 | 长连接 / webhook | 文本、图片、语音、视频、文件、引用、主动推送、模板卡片 | 长连接、分片素材、主动推送、视频/引用/aeskey、模板卡片事件与发送、`DownloadMedia` 解密 | 流式回复、群/成员管理（平台无接口） |
@@ -26,8 +26,14 @@ v2 在 `transport/management.go` 提供可选接口，适配器按能力实现�
 - `UserInfoProvider`：用户资料、头像
 - `SessionNotifier`：主动私聊/群推送
 - `MessageHistoryProvider`：单条消息、历史消息
-- `ForwardResolver`：展开合并转发（OneBot `get_forward_msg`）
+- `ForwardResolver`：展开合并转发（OneBot `get_forward_msg`、Milky `get_forwarded_messages`）
 - `GroupFileManager`：群文件列表/上传/下载链接/删除
+- `GroupFolderManager`：群文件夹列表/创建/重命名/删除（`GroupFileManager` 的增量）
+- `GroupFileMover`：群文件移动/重命名（`GroupFileManager` 的增量）
+- `RoleManager`：服务器角色列表/创建/更新/删除、成员角色授予/移除
+- `ProxyFetcher`：经平台代理路由下载资源
+- `MetaProvider`：SDK/平台元信息
+- `InternalCaller`：平台原生 API 透传（逃生通道，返回 `any`，不进入 effect 模型）
 - `OCRService`：图片文字识别
 - `TypingNotifier`：正在输入
 
@@ -39,9 +45,9 @@ v2 在 `transport/management.go` 提供可选接口，适配器按能力实现�
 
 - “已补齐”只表示 v2 有对应代码路径与测试；不支持的平台会对 Buttons/Embeds 做忽略或文本降级。
 - 剩余“大项”主要是平台专属 UI 与管理 API：QQ Markdown/ARK、素材库、频道表情；Discord Modal/语音/Threads；
-  企业微信流式回复；Telegram 投票；Milky 群文件目录/合并转发。
-- 管理接口已覆盖群成员管理、群信息、用户资料、历史消息与主动推送；更细的平台专属 API
-  （群文件目录、精华消息、公告、权限策略等）仍按账号需求增量实现。
+  企业微信流式回复；Telegram 投票；Milky light_app/xml。
+- 管理接口已覆盖群成员管理、群信息、用户资料、历史消息、群文件目录与主动推送；更细的平台专属 API
+  （精华消息、公告、权限策略等）仍按账号需求增量实现。
 
 ## 2026-12 增补：OneBot 合并转发 / 引用附件 / 群文件 / OCR（#182）
 
@@ -67,3 +73,45 @@ v2 在 `transport/management.go` 提供可选接口，适配器按能力实现�
 - **错误语义**：未连接、未配置 API、HTTP 404/501，或实现方返回
   `retcode=1404/404`（及 unsupported/not found 文案）时，可选 API 返回
   `transport.ErrNotSupported`；调用方用 `errors.Is` 做能力降级。
+
+## 2026-12 增补：Milky 群文件/合并转发与 Satori 角色/proxy/meta/internal（#185）
+
+- **Milky 群文件**：实现 `transport.GroupFileManager`（`get_group_files`、
+  `upload_group_file`、`get_group_file_download_url`、`delete_group_file`），
+  并按 v1 补齐文件夹与文件移动/重命名：新增可选接口
+  `transport.GroupFolderManager`（`create_group_folder` / `rename_group_folder` /
+  `delete_group_folder`）与 `transport.GroupFileMover`（`move_group_file` /
+  `rename_group_file`）。`GroupFileUpload.FolderID` 映射到
+  `parent_folder_id`（OneBot 映射到 `upload_group_file.folder`）。
+  `get_group_files` 一次返回 files/folders，`ListGroupFiles` 与
+  `ListGroupFolders` 各自调用一次，不缓存。
+- **Milky 合并转发**：`effect.Message.Forward` 编码为 `send_group_message` /
+  `send_private_message` 的 `forward` 消息段（`data.messages` 内每条节点带
+  `user_id`/`sender_name`/`segments`），没有独立 action；节点没有 `Segments`
+  时用 `Name` 作文本兜底。`transport.ForwardResolver` 用
+  `get_forwarded_messages`，Milky 只回 `sender_name`，因此
+  `ForwardNode.UserID` 为空。
+- **Satori 角色管理**：`transport.RoleManager` 映射 `guild.role.list`、
+  `guild.role.create`、`guild.role.update`、`guild.role.delete` 与
+  `guild.member.role.set`、`guild.member.role.unset`。Satori 角色对象只有
+  `id`/`name`，`GuildRole` 的 Color/Position/Permissions/Hoist/Mentionable
+  无法表达：创建/列表时忽略，更新时若 patch 没有 `Name` 返回
+  `transport.ErrNotSupported`（不发空更新）。列表是单页（Satori 用 `next`）。
+- **Satori proxy/meta/internal**：`transport.ProxyFetcher` 走
+  `GET /{version}/proxy/{url}`（url 原样拼接，支持 `internal:` 链接，带
+  `Authorization`，响应体上限 32 MiB）；`transport.MetaProvider` 走
+  `POST /{version}/meta`；`transport.InternalCaller` 走
+  `POST /{version}/internal/{path}`，`method` 是原生路径、`params` 是原生 JSON
+  体，可带 `Satori-Platform`/`Satori-User-ID`（`satori.Config.Platform` /
+  `satori.Config.UserID`，分发配置对应 `satori.platform` / `satori.user_id`；
+  留空则不发送）。返回值是解码后的 JSON，非 JSON 响应退化为 `string`。该接口
+  刻意返回 `any`，不进入 effect 模型；平台无关签名只覆盖 POST + JSON body，
+  v1 的任意原生 HTTP 方法尚未提供入口。
+- **能力声明**：`transport.Capabilities` 新增 `GroupFolders`、`GuildRoles`、
+  `ProxyFetch`、`MetaAPI`、`InternalAPI`；Milky 声明
+  `Forward`/`GroupFiles`/`GroupFolders`，Satori 声明
+  `GuildRoles`/`ProxyFetch`/`MetaAPI`/`InternalAPI`。
+- **错误语义**：两个适配器的 HTTP 失败都改成带状态码的错误类型
+  （Milky `apiError`、Satori `callError`），Unwrap 在 404/501 或
+  “unsupported/not implemented/不支持”文案时返回 `transport.ErrNotSupported`；
+  普通业务错误保持原样。

@@ -2,6 +2,11 @@
 //
 // 支持 message-created/updated/deleted、guild/member/reaction/interaction 事件；
 // 出站支持 send/edit/delete/react。内容使用 Satori 的元素文本格式。
+//
+// 可选能力：群/成员/用户查询、历史消息、主动推送，以及高级 API——角色管理
+// （guild.role.* / guild.member.role.*）、资源代理（proxy）、元信息（meta）与
+// 原生 API 透传（internal），见 advanced.go；SDK 没有对应路由时返回
+// transport.ErrNotSupported。
 package satori
 
 import (
@@ -43,6 +48,11 @@ type Config struct {
 	Path string
 	// Version 默认 "v1"。
 	Version string
+	// Platform/UserID 是原生 internal 调用所需的 Satori-Platform /
+	// Satori-User-ID 请求头。Platform 是 SDK 背后的平台名（如 discord），
+	// 不是适配器名 "satori"；留空表示不发送该头。
+	Platform string
+	UserID   string
 	// HTTPClient 可选。
 	HTTPClient   *http.Client
 	ReconnectMin time.Duration
@@ -878,7 +888,7 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("satori: %s: status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &callError{method: method, status: resp.StatusCode, body: shortBody(raw)}
 	}
 	if out != nil && len(raw) > 0 {
 		if err := jsonx.Unmarshal(raw, out); err != nil {
@@ -886,6 +896,52 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 		}
 	}
 	return nil
+}
+
+// callError 是 Satori HTTP API 的失败响应。
+//
+// 当服务端没有该路由（HTTP 404/501，或正文明确说未实现）时，Unwrap 返回
+// transport.ErrNotSupported：不同 SDK 版本/适配器暴露的高级 API 不同，调用方
+// 用 errors.Is 做能力降级，而不是当成致命错误。
+type callError struct {
+	method string
+	status int
+	body   string
+}
+
+func (e *callError) Error() string {
+	if e.body != "" {
+		return fmt.Sprintf("satori: %s: status %d: %s", e.method, e.status, e.body)
+	}
+	return fmt.Sprintf("satori: %s: status %d", e.method, e.status)
+}
+
+// Unwrap 对“服务端没有该 API”的错误返回 transport.ErrNotSupported。
+func (e *callError) Unwrap() error {
+	if e.status == http.StatusNotFound || e.status == http.StatusNotImplemented {
+		return transport.ErrNotSupported
+	}
+	lower := strings.ToLower(e.body)
+	for _, needle := range []string{"unsupported", "not implemented", "no such api"} {
+		if strings.Contains(lower, needle) {
+			return transport.ErrNotSupported
+		}
+	}
+	for _, needle := range []string{"不支持", "未实现"} {
+		if strings.Contains(e.body, needle) {
+			return transport.ErrNotSupported
+		}
+	}
+	return nil
+}
+
+// shortBody 把错误正文截断到可读长度。
+func shortBody(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 200 {
+		return s[:200] + "…"
+	}
+	return s
 }
 
 func hashPayload(raw []byte) string {
@@ -970,6 +1026,11 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxMediaBytes: 30 << 20,
 		MediaUpload:   true,
 		Buttons:       true,
+		// 高级 API 见 advanced.go；Satori 无合并转发/群文件语义。
+		GuildRoles:  true,
+		ProxyFetch:  true,
+		MetaAPI:     true,
+		InternalAPI: true,
 	}
 }
 
