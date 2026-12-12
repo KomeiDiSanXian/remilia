@@ -266,6 +266,7 @@ type Effect struct {
 - `Outbox`：`Enqueue(Effect)` 按 `ShardKey` 入队，同 shard FIFO、跨 shard 并行；以 `DedupKey` 去重；有界重试（`MaxAttempts`）后进 DLQ。`Runtime.Emit` 优先写 outbox，没有 outbox 时才直接 `Sink.Send`。
 - 持久化 outbox：`fileoutbox.Enqueue` 在返回前 fsync 效果帧；发送成功后追加 commit 帧；启动时重放未 commit 效果。它保证 at-least-once；崩溃发生在“已发送、未 commit”时会重发，跨重启的重复发送需要 gateway 用 `DedupKey` 再兜底。
 - HA outbox：`redisoutbox` 每个 shard 一个 LIST（队首唯一可发送）、效果 JSON 独立 HASH、`active` ZSET 与 `turn` key。`Enqueue` 用 Lua 原子去重+写入；发送前 `renewTurn` 按 `epoch` fencing；commit/dead-letter 只弹出队首并原子删除效果；重试耗尽写入 Redis Stream DLQ。`Open` 只连接，`Start` 在拿到租约后由 `Runtime` 启动。它仍只保证 at-least-once，跨 owner 的重复发送需要 gateway `DedupKey`。
+- 发送侧去重：`effect.DedupSend` 在 `Sink.Send` 前查 `SentStore`，成功后 Mark（默认 24h）；Redis 后端跨进程共享，standalone 用内存。它抑制“已发送但 commit 丢失”的重放；`Send→Mark` 之间崩溃仍可能重复。
 - 账号级限流在 `Sink` 侧统一扣减；worker 不各自限流（D28）。
 
 ### 2.6 插件作用域：模型 C
