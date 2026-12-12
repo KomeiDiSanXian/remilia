@@ -64,15 +64,21 @@ ha:
     backend: wal
 ```
 
-启动：
+启动（推荐发布产物；源码构建见 `v2/README.md`）：
 
 ```bash
-cd v2
-go run ./cmd/remilia --config=config.v2.yaml
+# 校验配置（严格字段 + ${ENV} 展开）
+./remilia-v2 --config=config.v2.yaml --check
+
+./remilia-v2 --config=config.v2.yaml
 ```
 
+systemd / 容器部署见 `deploy/v2/remilia-v2.service` 与
+`deploy/v2/docker-compose.yaml`。镜像为独立的
+`ghcr.io/komeidisanxian/remilia-v2`，不要复用 v1 镜像。
+
 把 OneBot 的反向 WS 地址从 v1 改到 `ws://127.0.0.1:8080/`，在群里发送
-`/ping`，确认收到 `pong`。
+`/ping`，确认收到 `pong`。`/help` 可查看当前已注册命令。
 
 ## 3. 灰度步骤
 
