@@ -64,6 +64,7 @@
 - **插件供应链（#239）**：新增 `plugin.lock`（name/version/source/manifest+artifact sha256）、ed25519 签名与信任策略、密钥轮换/吊销、`cmd/plugin-sign`、`pluginlint -lockfile/-trust-config/-write-lock` 与 CI 漂移检查；`Registry.Verify` 作为外部代码加载前的验证闸门。
 - **更新器（#242）**：新增 `builtin/updater` 与 `/update check|status|apply|rollback`：按 stable/rc/beta 频道检查 GitHub Releases、semver/降级策略；`checksums.txt` sha256 强制校验，可选 `gh attestation verify`；`<exe>.new` + `pending.json` 分阶段替换、平台重启脚本、boot grace 失败自动回滚、`last_good`/历史状态；drain/offline 守卫与审计。
 - **QQ 富消息（#183）**：`effect.Message` 新增 `Markdown`/`ARK`/`ReactionRemove` 与统一文本降级；QQ 官方 Markdown/ARK 映射、超长/非法降级、频道表情回应、素材库上传/列表/删除；新增 `Markdown/ARK/Materials/ChannelReactions` 能力位。
+- **出站流式回复（#184）**：`effect.Message.Stream{ID,Seq,Final}` 与 `Context.Stream/StreamTo`，分片采用累计快照语义；企业微信长连接映射 `msgtype=stream`（`stream.id`/`finish`），乱序缓冲、重复忽略、失败可重试、Final 不被中间失败阻塞；无流能力的平台自动降级为“仅 Final 全文”，新增 `Capabilities.Stream`。
 
 ### 修复
 
