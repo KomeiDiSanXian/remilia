@@ -12,7 +12,14 @@
 // 命令（admin 权限）：
 //   - /msglog tail [n]      今日最新 n 条（默认 20，最多 100）；
 //   - /msglog query [...]   按 chat/user/event/kw/since/until/limit 过滤；
-//   - /msglog stats [...]   按会话/用户统计 since 之后的记录数。
+//   - /msglog stats [since=] [top=<n>] [words=1]
+//     按日/会话/用户统计 since 之后的记录数；top 控制每个维度（含词频）
+//     的展示条数（默认 10、最多 50）；words=1 时从存储的 Text 重建词频。
+//
+// 词频统计完全基于存储中的历史文本，每次查询重新扫描（JSONL 扫描时间窗内的
+// 日文件，SQLite 流式读取 text 列），因此重启后无需额外重建步骤。分词规则：
+// 空白/标点分隔的 ASCII 字母数字词（转小写）、相邻汉字组成的二字组，忽略
+// 单字符 token 和内置的少量中英文停用词；不做词形还原或真正的中文分词。
 //
 // 出站记录在本 issue（#167）中明确不在范围内：v2 目前没有插件级出站钩子，
 // 本插件看不到其他插件发送的消息，因此 direction 固定为 "in"。等框架提供
@@ -226,7 +233,7 @@ func (p *Plugin) retentionLoop(ctx context.Context) {
 func (p *Plugin) registerCommand() {
 	def := command.Definition{
 		Name:        "msglog",
-		Usage:       "/msglog tail [n] | /msglog query [chat=<id>] [user=<id>] [event=<id>] [kw=<text>] [since=<...>] [until=<...>] [limit=<n>] | /msglog stats [since=<...>]",
+		Usage:       "/msglog tail [n] | /msglog query [chat=<id>] [user=<id>] [event=<id>] [kw=<text>] [since=<...>] [until=<...>] [limit=<n>] | /msglog stats [since=<...>] [top=<n>] [words=1]",
 		Summary:     "查询消息归档（tail/query/stats）",
 		Category:    "管理",
 		Permissions: []string{"admin"},
@@ -260,11 +267,11 @@ func (p *Plugin) handleCommand(c *engine.Context) error {
 		}
 		return p.queryCommand(c, f)
 	case "stats":
-		since, err := parseStatsArgs(args[1:])
+		f, err := parseStatsArgs(args[1:])
 		if err != nil {
 			return p.usageReply(c, err)
 		}
-		return p.statsCommand(c, since)
+		return p.statsCommand(c, f)
 	case "help":
 		return replyChunks(c, msglogUsage)
 	default:
@@ -305,15 +312,13 @@ func (p *Plugin) queryCommand(c *engine.Context, f queryFilter) error {
 	return p.replyRecords(c, recs)
 }
 
-func (p *Plugin) statsCommand(c *engine.Context, since time.Time) error {
-	if since.IsZero() {
-		since = retentionCutoff(p.now(), p.retention)
-	}
-	st, err := p.store.Stats(c.Context(), since)
+func (p *Plugin) statsCommand(c *engine.Context, f statsFilter) error {
+	f = f.normalize(p.now(), p.retention)
+	st, err := p.store.Stats(c.Context(), f)
 	if err != nil {
 		return p.readError(c, err)
 	}
-	return replyChunks(c, formatStats(st, since))
+	return replyChunks(c, formatStats(st, f))
 }
 
 func (p *Plugin) replyRecords(c *engine.Context, recs []record) error {

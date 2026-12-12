@@ -194,6 +194,14 @@ plugins:
   #   limit: 5
   #   window: 5s
   #   reply: "发言太快，请稍后再试。"
+  # ratelimit:
+  #   per_minute: 30          # 每个用户在每个会话每分钟允许的消息数
+  #   per_command:            # 命令级覆盖；0 或 /rl limit <cmd> off 表示关闭独立限额
+  #     ping: 5
+  #   ban_after: 5            # 累计超限多少次后自动封禁，0 表示关闭
+  #   ban_duration: 10m       # 0 表示永久封禁
+  #   warn: true              # 窗口内首次被拦截时回复提示
+  #   purge_interval: 1m      # 过期封禁的后台清理周期
   # remind: {}                # /remind 10m 喝水
   # stats: {}                 # /stats（每 30s 持久化）
   # acl:

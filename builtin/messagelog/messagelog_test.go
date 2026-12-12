@@ -291,18 +291,26 @@ func TestParseTailArgs(t *testing.T) {
 }
 
 func TestParseStatsArgs(t *testing.T) {
-	since, err := parseStatsArgs(nil)
-	if err != nil || !since.IsZero() {
-		t.Fatalf("parseStatsArgs(nil) = %v, %v", since, err)
+	f, err := parseStatsArgs(nil)
+	if err != nil || !f.Since.IsZero() || f.Top != 0 || f.Words {
+		t.Fatalf("parseStatsArgs(nil) = %+v, %v", f, err)
 	}
-	since, err = parseStatsArgs([]string{"since=2026-12-01"})
+	f, err = parseStatsArgs([]string{"since=2026-12-01"})
 	if err != nil {
 		t.Fatalf("parseStatsArgs: %v", err)
 	}
-	if want := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC); !since.Equal(want) {
-		t.Fatalf("since = %v, want %v", since, want)
+	if want := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC); !f.Since.Equal(want) {
+		t.Fatalf("since = %v, want %v", f.Since, want)
 	}
-	for _, arg := range []string{"until=2026-12-01", "since=", "since=bad"} {
+	f, err = parseStatsArgs([]string{"top=3", "words=1"})
+	if err != nil || f.Top != 3 || !f.Words {
+		t.Fatalf("parseStatsArgs(top/words) = %+v, %v", f, err)
+	}
+	f, err = parseStatsArgs([]string{"top=999"})
+	if err != nil || f.Top != maxStatsTop {
+		t.Fatalf("parseStatsArgs(top clamp) = %+v, %v", f, err)
+	}
+	for _, arg := range []string{"until=2026-12-01", "since=", "since=bad", "top=0", "top=x", "words=maybe", "bogus"} {
 		if _, err := parseStatsArgs([]string{arg}); err == nil {
 			t.Fatalf("parseStatsArgs(%q) accepted invalid filter", arg)
 		}
@@ -555,7 +563,7 @@ func TestStoreAppendAndQuery(t *testing.T) {
 				t.Fatalf("attachment = %+v, want %+v", recs[0].Attachments[0], wantAtt)
 			}
 			// 统计结果按数量降序，同数量按 ID 升序。
-			stats, err := st.Stats(context.Background(), base)
+			stats, err := st.Stats(context.Background(), statsFilter{Since: base})
 			if err != nil {
 				t.Fatalf("Stats: %v", err)
 			}

@@ -264,32 +264,65 @@ func (s *sqliteStore) Query(ctx context.Context, f queryFilter) ([]record, error
 }
 
 // Stats 实现 historyStore。
-func (s *sqliteStore) Stats(ctx context.Context, since time.Time) (historyStats, error) {
-	if since.IsZero() {
-		since = retentionCutoff(s.now(), s.retention)
-	}
-	cutoff := since.UTC().UnixNano()
+func (s *sqliteStore) Stats(ctx context.Context, f statsFilter) (historyStats, error) {
+	f = f.normalize(s.now(), s.retention)
+	cutoff := f.Since.UTC().UnixNano()
 	out := historyStats{}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE ts >= ?`, cutoff).Scan(&out.Total); err != nil {
 		return historyStats{}, err
 	}
 	var err error
-	out.Chats, err = s.topCounts(ctx, "chat_id", cutoff)
+	out.Days, err = s.dayCounts(ctx, cutoff)
 	if err != nil {
 		return historyStats{}, err
 	}
-	out.Users, err = s.topCounts(ctx, "user_id", cutoff)
+	out.Chats, err = s.topCounts(ctx, "chat_id", cutoff, f.Top)
 	if err != nil {
 		return historyStats{}, err
+	}
+	out.Users, err = s.topCounts(ctx, "user_id", cutoff, f.Top)
+	if err != nil {
+		return historyStats{}, err
+	}
+	if f.Words {
+		out.Words, err = s.topWords(ctx, cutoff, f.Top)
+		if err != nil {
+			return historyStats{}, err
+		}
 	}
 	return out, nil
 }
 
-func (s *sqliteStore) topCounts(ctx context.Context, column string, cutoff int64) ([]countRow, error) {
+// dayCounts 按 UTC 日期聚合，返回日期升序的最近 maxStatsDays 天。
+func (s *sqliteStore) dayCounts(ctx context.Context, cutoff int64) ([]countRow, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT date(ts / 1000000000, 'unixepoch') AS day, COUNT(*) AS n
+FROM messages WHERE ts >= ?
+GROUP BY day ORDER BY day DESC LIMIT ?`, cutoff, maxStatsDays)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []countRow
+	for rows.Next() {
+		var row countRow
+		if err := rows.Scan(&row.ID, &row.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
+func (s *sqliteStore) topCounts(ctx context.Context, column string, cutoff int64, limit int) ([]countRow, error) {
 	// column 只来自本包内的常量，不接受外部输入。
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT %s, COUNT(*) AS n FROM messages WHERE ts >= ?
-GROUP BY %s ORDER BY n DESC, %s ASC LIMIT ?`, column, column, column), cutoff, statsTop)
+GROUP BY %s ORDER BY n DESC, %s ASC LIMIT ?`, column, column, column), cutoff, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +336,27 @@ GROUP BY %s ORDER BY n DESC, %s ASC LIMIT ?`, column, column, column), cutoff, s
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// topWords 逐行读取存储的文本并在 Go 侧分词计数；结果与 JSONL 后端一致。
+func (s *sqliteStore) topWords(ctx context.Context, cutoff int64, limit int) ([]countRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT text FROM messages WHERE ts >= ? ORDER BY ts, id`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	words := make(map[string]int)
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return nil, err
+		}
+		addWordCounts(words, text)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return topCounts(words, limit), nil
 }
 
 // Cleanup 实现 historyStore：同一事务删除旧附件元数据与消息行。
