@@ -1643,8 +1643,10 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4000,
 		MaxMediaBytes: maxMediaBytes,
 		MediaUpload:   true,
-		Shardable:     a.cfg.Mode == "ws",
-		Buttons:       true,
-		Passive:       transport.PassiveLimits{MaxAge: passiveTTL},
+		// #278：Shard() 始终返回 (0,1,false)，ws Identify 也固定 shard [0,1]，
+		// 因此不能按模式声明可分片；真正实现分片前必须报告不可分片。
+		Shardable: false,
+		Buttons:   true,
+		Passive:   transport.PassiveLimits{MaxAge: passiveTTL},
 	}
 }

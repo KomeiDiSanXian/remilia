@@ -38,8 +38,11 @@ type Adapter struct {
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	closed bool
+	// readDone 在 readLoop 退出后关闭；Close 用它按 ctx 限时等待读取循环（#274）。
+	readDone chan struct{}
+	// closeInput 是外部注入且可关闭的 Input；Close 关闭它以解除 Scan 阻塞。
+	closeInput io.Closer
+	closed     bool
 }
 
 // New 校验配置并创建适配器。
@@ -50,13 +53,18 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ChatID == "" {
 		cfg.ChatID = "terminal"
 	}
+	var closeInput io.Closer
 	if cfg.Input == nil {
+		// os.Stdin 是进程级资源，不归适配器所有：Close 不能关闭它，
+		// 否则账号重载后新建的终端适配器将读不到任何输入。
 		cfg.Input = os.Stdin
+	} else if closer, ok := cfg.Input.(io.Closer); ok {
+		closeInput = closer
 	}
 	if cfg.Output == nil {
 		cfg.Output = os.Stdout
 	}
-	return &Adapter{cfg: cfg, events: make(chan transport.Delivery, 64)}, nil
+	return &Adapter{cfg: cfg, events: make(chan transport.Delivery, 64), closeInput: closeInput}, nil
 }
 
 // Identity 实现 transport.Source。
@@ -71,14 +79,15 @@ func (a *Adapter) Connect(parent context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	a.cancel = cancel
+	done := make(chan struct{})
+	a.readDone = done
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go a.readLoop(ctx)
+	go a.readLoop(ctx, done)
 	return nil
 }
 
-func (a *Adapter) readLoop(ctx context.Context) {
-	defer a.wg.Done()
+func (a *Adapter) readLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
 	scanner := bufio.NewScanner(a.cfg.Input)
 	for {
 		if a.cfg.Prompt != "" {
@@ -135,7 +144,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 }
 
 // Close 停止读取。
-func (a *Adapter) Close(context.Context) error {
+func (a *Adapter) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -144,12 +153,28 @@ func (a *Adapter) Close(context.Context) error {
 	a.closed = true
 	cancel := a.cancel
 	a.cancel = nil
+	done := a.readDone
+	closer := a.closeInput
+	a.closeInput = nil
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	a.wg.Wait()
-	return nil
+	// #274：readLoop 阻塞在 scanner.Scan 时不会观察 ctx；关闭注入的 reader/pipe
+	// 让 Scan 立即返回。之后仍按 ctx 限时等待，覆盖不可关闭 reader 的兜底场景，
+	// 避免 Close 无限挂起把 runtime.Stop 一起拖住。
+	if closer != nil {
+		_ = closer.Close()
+	}
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Decode 实现 transport.Codec。
