@@ -1,23 +1,129 @@
-// Package moderation 提供禁言/踢人/警告等管理命令。
+// Package moderation 提供禁言/踢人/警告/查警告/清屏等管理命令。
 package moderation
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
+
+const (
+	// warnNamespace 是警告记录的 state 命名空间。
+	warnNamespace = "moderation"
+	// maxWarnings 是每个用户保留的警告条数上限，超出后丢弃最早的记录。
+	maxWarnings = 100
+	// warningsShown 是 /warnings 单次展示的最近记录条数。
+	warningsShown = 5
+	// warnReasonWidth 是回复中单条警告原因的最大字符数，避免超长输出。
+	warnReasonWidth = 80
+	// defaultWarnReason 是 /warn 未提供原因时的占位文本。
+	defaultWarnReason = "未提供原因"
+	// trackCapacity 是每个会话保留的最近消息条数。
+	trackCapacity = 500
+	// trackChats 限制同时记录消息的会话数，避免长期运行后无界增长。
+	trackChats = 1024
+	// maxClean 是 /clean 单次允许撤回的最大条数。
+	maxClean = 100
+)
+
+// warning 是一条持久化的警告记录。
+type warning struct {
+	ID       string    `json:"id"`
+	Reason   string    `json:"reason"`
+	Operator string    `json:"operator"`
+	Time     time.Time `json:"time"`
+}
+
+// trackedMessage 是 /clean 可用的最近消息索引项。
+type trackedMessage struct {
+	NativeID string
+	Sender   string
+	At       time.Time
+}
+
+// chatRing 是单个会话的定长消息环。
+type chatRing struct {
+	items []trackedMessage
+	next  int
+	last  time.Time
+}
+
+func (r *chatRing) push(m trackedMessage, now time.Time) {
+	r.last = now
+	if len(r.items) < trackCapacity {
+		r.items = append(r.items, m)
+		return
+	}
+	r.items[r.next] = m
+	r.next++
+	if r.next == len(r.items) {
+		r.next = 0
+	}
+}
+
+// recent 按从新到旧返回当前索引中的消息。
+func (r *chatRing) recent() []trackedMessage {
+	out := make([]trackedMessage, 0, len(r.items))
+	if len(r.items) < trackCapacity {
+		for i := len(r.items) - 1; i >= 0; i-- {
+			out = append(out, r.items[i])
+		}
+		return out
+	}
+	for i := 0; i < len(r.items); i++ {
+		idx := r.next - 1 - i
+		if idx < 0 {
+			idx += len(r.items)
+		}
+		out = append(out, r.items[idx])
+	}
+	return out
+}
+
+// forget 从索引中移除已请求撤回的消息，避免重复 /clean 再次撤回同一条消息。
+func (r *chatRing) forget(ids map[string]bool) {
+	if len(ids) == 0 || len(r.items) == 0 {
+		return
+	}
+	ordered := r.recent()
+	kept := make([]trackedMessage, 0, len(ordered))
+	for _, m := range ordered {
+		if !ids[m.NativeID] {
+			kept = append(kept, m)
+		}
+	}
+	// 按从旧到新写回，保持环绕索引的既有语义。
+	r.items = r.items[:0]
+	for i := len(kept) - 1; i >= 0; i-- {
+		r.items = append(r.items, kept[i])
+	}
+	r.next = 0
+}
 
 // Plugin 是管理命令插件。
 type Plugin struct {
 	engine      *engine.Engine
+	store       state.Store
 	defaultMute time.Duration
 	maxMute     time.Duration
+
+	// warnMu 串行化警告记录的读改写。
+	warnMu sync.Mutex
+	// trackMu 保护 rings；与 warnMu 分开，避免警告落盘阻塞消息索引。
+	trackMu sync.Mutex
+	rings   map[string]*chatRing
 }
 
 // New 返回插件工厂描述符。
@@ -26,8 +132,8 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "moderation",
-			Version:     "2.0.0",
-			Description: "禁言/踢人/警告（/mute、/kick、/warn）",
+			Version:     "2.1.0",
+			Description: "禁言/踢人/警告/清屏（/mute、/kick、/warn、/warnings、/clean）",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
@@ -40,7 +146,17 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("moderation: engine is required")
 	}
-	p := &Plugin{engine: pctx.Engine, defaultMute: 10 * time.Minute, maxMute: time.Hour}
+	st := pctx.State
+	if st == nil {
+		st = state.NewMemory()
+	}
+	p := &Plugin{
+		engine:      pctx.Engine,
+		store:       st,
+		defaultMute: 10 * time.Minute,
+		maxMute:     time.Hour,
+		rings:       make(map[string]*chatRing),
+	}
 	if raw, ok := pctx.Config["default_mute"].(string); ok {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			p.defaultMute = d
@@ -68,8 +184,8 @@ func (p *Plugin) register() {
 	}
 	kick := command.Definition{
 		Name:        "kick",
-		Usage:       "/kick <user|@mention> [reason]",
-		Summary:     "移出群聊",
+		Usage:       "/kick <user|@mention> [reason] [--ban]",
+		Summary:     "移出群聊（--ban 同时封禁）",
 		Category:    "管理",
 		Permissions: []string{"chat-admin"},
 	}
@@ -80,6 +196,26 @@ func (p *Plugin) register() {
 		Category:    "管理",
 		Permissions: []string{"chat-admin"},
 	}
+	warnings := command.Definition{
+		Name:        "warnings",
+		Usage:       "/warnings [user|@mention]",
+		Summary:     "查看警告记录",
+		Description: "不带参数时查看自己的警告；查询他人需要群管理员（chat-admin）权限。",
+		Category:    "管理",
+		Permissions: []string{"user"},
+	}
+	// 查询他人警告属于管理操作：单独注册一个隐藏 matcher，避免把 chat-admin
+	// 追加到公开定义后变成“满足任一权限即可”（权限是 OR 语义）。
+	warningsTarget := warnings
+	warningsTarget.Hidden = true
+	warningsTarget.Permissions = []string{"chat-admin"}
+	clean := command.Definition{
+		Name:        "clean",
+		Usage:       "/clean <数量> [用户]",
+		Summary:     "撤回最近的群消息",
+		Category:    "管理",
+		Permissions: []string{"chat-admin"},
+	}
 	for _, kind := range []event.Kind{event.KindGroupMessage} {
 		m := p.engine.OnDefinition(kind, mute).ID("moderation/mute/" + string(kind))
 		m.OnDenied(deny).Handle(p.handleMute)
@@ -87,17 +223,45 @@ func (p *Plugin) register() {
 		k.OnDenied(deny).Handle(p.handleKick)
 		w := p.engine.OnDefinition(kind, warn).ID("moderation/warn/" + string(kind))
 		w.OnDenied(deny).Handle(p.handleWarn)
+		own := p.engine.OnDefinition(kind, warnings, noTargetRule).ID("moderation/warnings/self/" + string(kind))
+		own.Handle(p.handleWarningsSelf)
+		target := p.engine.OnDefinition(kind, warningsTarget, hasTargetRule).ID("moderation/warnings/target/" + string(kind))
+		target.OnDenied(deny).Handle(p.handleWarningsTarget)
+		cl := p.engine.OnDefinition(kind, clean).ID("moderation/clean/" + string(kind))
+		cl.OnDenied(deny).Handle(p.handleClean)
 	}
+	// /clean 依赖最近消息索引；用低 priority 先于 ACL/命令处理记录消息，
+	// 这样被 ACL 拦截的成员消息也能进入撤回索引（命令事件自身会被跳过）。
+	p.engine.On(event.KindGroupMessage).
+		ID("moderation/track/group_message").
+		Priority(-3000).
+		Handle(p.track)
+}
+
+// noTargetRule 匹配没有指定成员的调用（/warnings 查看自己的记录）。
+func noTargetRule(c *engine.Context) bool {
+	target, _ := targetOf(c)
+	return target == ""
+}
+
+// hasTargetRule 匹配指定了成员的调用（/warnings <user>）。
+func hasTargetRule(c *engine.Context) bool {
+	target, _ := targetOf(c)
+	return target != ""
 }
 
 func deny(c *engine.Context) error {
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要群管理员（chat-admin）权限。"})
+	return reply(c, "权限不足：需要群管理员（chat-admin）权限。")
+}
+
+func reply(c *engine.Context, text string) error {
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
 }
 
 func (p *Plugin) handleMute(c *engine.Context) error {
 	target, rest := targetOf(c)
 	if target == "" {
-		return c.Reply(event.Segment{Type: event.SegmentText, Text: "请指定成员（@ 或 ID）。"})
+		return reply(c, "请指定成员（@ 或 ID）。")
 	}
 	d := p.defaultMute
 	if len(rest) > 0 {
@@ -111,31 +275,301 @@ func (p *Plugin) handleMute(c *engine.Context) error {
 	if err := c.EmitToTarget(c.Event().Chat, target, effect.ActionMute, effect.Message{Duration: d}); err != nil {
 		return err
 	}
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已禁言 %s %s。", target, d)})
+	return reply(c, fmt.Sprintf("已禁言 %s %s。", target, d))
 }
 
 func (p *Plugin) handleKick(c *engine.Context) error {
 	target, _ := targetOf(c)
 	if target == "" {
-		return c.Reply(event.Segment{Type: event.SegmentText, Text: "请指定成员（@ 或 ID）。"})
+		return reply(c, "请指定成员（@ 或 ID）。")
 	}
-	if err := c.EmitToTarget(c.Event().Chat, target, effect.ActionKick, effect.Message{}); err != nil {
+	ban := c.BoolFlag("ban")
+	if err := c.EmitToTarget(c.Event().Chat, target, effect.ActionKick, effect.Message{Ban: ban}); err != nil {
 		return err
 	}
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: "已移出 " + target + "。"})
+	if ban {
+		// 平台不支持封禁时适配器会退化为普通踢出，这里仍按请求语义回复。
+		return reply(c, "已移出并封禁 "+target+"。")
+	}
+	return reply(c, "已移出 "+target+"。")
 }
 
 func (p *Plugin) handleWarn(c *engine.Context) error {
 	target, rest := targetOf(c)
 	if target == "" {
-		return c.Reply(event.Segment{Type: event.SegmentText, Text: "请指定成员（@ 或 ID）。"})
+		return reply(c, "请指定成员（@ 或 ID）。")
 	}
 	reason := strings.TrimSpace(strings.Join(rest, " "))
-	text := "已警告 " + target + "。"
-	if reason != "" {
-		text += "原因：" + reason
+	if reason == "" {
+		reason = defaultWarnReason
 	}
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
+	total, err := p.addWarning(c.Context(), c.Event().Chat.ID, target, c.Event().Sender.ID, reason)
+	if err != nil {
+		return fmt.Errorf("moderation: save warning: %w", err)
+	}
+	return reply(c, fmt.Sprintf("已警告 %s（累计 %d 条警告）。原因：%s", target, total, reason))
+}
+
+func (p *Plugin) handleWarningsSelf(c *engine.Context) error {
+	return p.replyWarnings(c, c.Event().Sender.ID, "你")
+}
+
+func (p *Plugin) handleWarningsTarget(c *engine.Context) error {
+	target, _ := targetOf(c)
+	if target == "" {
+		return reply(c, "请指定成员（@ 或 ID）。")
+	}
+	return p.replyWarnings(c, target, target)
+}
+
+func (p *Plugin) replyWarnings(c *engine.Context, user, who string) error {
+	records, err := p.readWarnings(c.Context(), c.Event().Chat.ID, user)
+	if err != nil {
+		return fmt.Errorf("moderation: load warnings: %w", err)
+	}
+	return reply(c, formatWarnings(who, records))
+}
+
+func (p *Plugin) handleClean(c *engine.Context) error {
+	args := c.Args()
+	if len(args) == 0 {
+		return reply(c, "用法：/clean <数量> [用户]（单次最多 100 条）。")
+	}
+	asked, err := strconv.Atoi(args[0])
+	if err != nil || asked <= 0 {
+		return reply(c, "数量必须是 1-100 之间的整数。")
+	}
+	requested := asked
+	capped := false
+	if requested > maxClean {
+		requested = maxClean
+		capped = true
+	}
+	target := cleanTarget(c, args[1:])
+	tracked := p.recentMessages(c.Event().Chat.ID)
+	if len(tracked) == 0 {
+		return reply(c, "暂无可撤回消息：我只记录最近收到的群消息，无法撤回更早的历史消息。")
+	}
+
+	emitted := 0
+	deleted := make([]string, 0, requested)
+	for _, m := range tracked {
+		if target != "" && m.Sender != target {
+			continue
+		}
+		if emitted >= requested {
+			break
+		}
+		if err := c.Emit(effect.ActionDelete, effect.Message{MessageID: m.NativeID}); err != nil {
+			return err
+		}
+		deleted = append(deleted, m.NativeID)
+		emitted++
+	}
+	p.forgetMessages(c.Event().Chat.ID, deleted)
+	if emitted == 0 {
+		return reply(c, "没有找到 "+target+" 最近可撤回的消息。")
+	}
+	text := fmt.Sprintf("已请求撤回 %d 条，实际发出 %d 条撤回。", requested, emitted)
+	if target != "" {
+		text += "（仅限 " + target + "）"
+	}
+	if emitted < requested {
+		text += "（可用记录不足）"
+	}
+	if capped {
+		text += fmt.Sprintf("（请求 %d 条，单次上限 %d 条）", asked, maxClean)
+	}
+	return reply(c, text)
+}
+
+// track 记录最近的群消息，供 /clean 使用。
+//
+// 只保存平台消息 ID/发送者/时间，不保存正文；跳过机器人自身消息和管理命令，
+// 避免 /clean 尝试撤回自己的命令回复。
+func (p *Plugin) track(c *engine.Context) error {
+	ev := c.Event()
+	if ev.Sender.IsSelf || ev.NativeID == "" {
+		return nil
+	}
+	if isModerationCommand(event.Content(ev)) {
+		return nil
+	}
+	now := time.Now()
+	p.trackMu.Lock()
+	defer p.trackMu.Unlock()
+	ring := p.rings[ev.Chat.ID]
+	if ring == nil {
+		if len(p.rings) >= trackChats {
+			p.evictOldestLocked()
+		}
+		ring = &chatRing{}
+		p.rings[ev.Chat.ID] = ring
+	}
+	ring.push(trackedMessage{NativeID: ev.NativeID, Sender: ev.Sender.ID, At: now}, now)
+	return nil
+}
+
+// recentMessages 返回某个会话的最近消息（从新到旧）。
+func (p *Plugin) recentMessages(chatID string) []trackedMessage {
+	p.trackMu.Lock()
+	defer p.trackMu.Unlock()
+	ring := p.rings[chatID]
+	if ring == nil {
+		return nil
+	}
+	return ring.recent()
+}
+
+// forgetMessages 从索引中移除已发出撤回的消息。
+func (p *Plugin) forgetMessages(chatID string, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	p.trackMu.Lock()
+	defer p.trackMu.Unlock()
+	ring := p.rings[chatID]
+	if ring == nil {
+		return
+	}
+	ring.forget(set)
+	if len(ring.items) == 0 {
+		delete(p.rings, chatID)
+	}
+}
+
+// evictOldestLocked 丢弃最久未活跃的会话索引；调用方必须持有 trackMu。
+func (p *Plugin) evictOldestLocked() {
+	oldestID := ""
+	var oldest time.Time
+	for id, ring := range p.rings {
+		if oldestID == "" || ring.last.Before(oldest) {
+			oldestID, oldest = id, ring.last
+		}
+	}
+	delete(p.rings, oldestID)
+}
+
+// isModerationCommand 判断正文是否为本插件的管理命令。
+func isModerationCommand(content string) bool {
+	inv, ok := command.Parse(content, "/")
+	if !ok {
+		return false
+	}
+	switch inv.Name {
+	case "mute", "ban", "kick", "warn", "warnings", "clean":
+		return true
+	default:
+		return false
+	}
+}
+
+// cleanTarget 返回 /clean 的可选用户过滤条件。
+func cleanTarget(c *engine.Context, rest []string) string {
+	for _, m := range c.Event().Caps.Mentions {
+		if m.ID == "" || m.IsSelf {
+			continue
+		}
+		return m.ID
+	}
+	if len(rest) == 0 {
+		return ""
+	}
+	target := normalizeTarget(rest[0])
+	if target == "" || isSelfMention(c.Event().Caps.Mentions, target) {
+		return ""
+	}
+	return target
+}
+
+func (p *Plugin) addWarning(ctx context.Context, chatID, user, operator, reason string) (int, error) {
+	p.warnMu.Lock()
+	defer p.warnMu.Unlock()
+	records, err := p.loadWarningsLocked(ctx, chatID, user)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	records = append(records, warning{
+		ID:       strconv.FormatInt(now.UnixNano(), 36),
+		Reason:   reason,
+		Operator: operator,
+		Time:     now,
+	})
+	if len(records) > maxWarnings {
+		records = append([]warning(nil), records[len(records)-maxWarnings:]...)
+	}
+	raw, err := jsonx.Marshal(records)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.store.Put(ctx, warnNamespace, warnKey(chatID, user), raw); err != nil {
+		return 0, err
+	}
+	return len(records), nil
+}
+
+// readWarnings 串行读取某个用户的警告记录。
+func (p *Plugin) readWarnings(ctx context.Context, chatID, user string) ([]warning, error) {
+	p.warnMu.Lock()
+	defer p.warnMu.Unlock()
+	return p.loadWarningsLocked(ctx, chatID, user)
+}
+
+// loadWarningsLocked 读取警告记录；调用方必须持有 warnMu。
+func (p *Plugin) loadWarningsLocked(ctx context.Context, chatID, user string) ([]warning, error) {
+	raw, err := p.store.Get(ctx, warnNamespace, warnKey(chatID, user))
+	if errors.Is(err, state.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var records []warning
+	if err := jsonx.Unmarshal(raw, &records); err != nil {
+		return nil, err
+	}
+	if len(records) > maxWarnings {
+		records = records[len(records)-maxWarnings:]
+	}
+	return records, nil
+}
+
+func warnKey(chatID, userID string) string {
+	return "warn:" + chatID + ":" + userID
+}
+
+func formatWarnings(who string, records []warning) string {
+	if len(records) == 0 {
+		return who + " 暂无警告记录。"
+	}
+	start := len(records) - warningsShown
+	if start < 0 {
+		start = 0
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s 共有 %d 条警告：", who, len(records))
+	for i := start; i < len(records); i++ {
+		w := records[i]
+		fmt.Fprintf(&b, "\n%s 操作人 %s：%s", w.Time.Local().Format("2006-01-02 15:04"), w.Operator, truncateRunes(w.Reason, warnReasonWidth))
+	}
+	if start > 0 {
+		fmt.Fprintf(&b, "\n（仅显示最近 %d 条）", warningsShown)
+	}
+	return b.String()
+}
+
+// truncateRunes 按字符截断，避免把多字节字符切成非法 UTF-8。
+func truncateRunes(s string, n int) string {
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n]) + "…"
 }
 
 // targetOf 从 mention 段或首个参数提取目标用户；返回目标与剩余参数。

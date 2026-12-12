@@ -111,6 +111,43 @@ func TestEncodeActions(t *testing.T) {
 	}
 }
 
+// TestEncodeKickBan 对应 #169：--ban 编码为 ban 方法，普通 kick 保持 kick。
+func TestEncodeKickBan(t *testing.T) {
+	a := newAdapter(t)
+	cases := []struct {
+		name   string
+		ban    bool
+		method string
+	}{
+		{name: "kick", method: "kick"},
+		{name: "ban", ban: true, method: "ban"},
+	}
+	for _, tc := range cases {
+		raw, err := a.Encode(effect.Effect{
+			Action:  effect.ActionKick,
+			Chat:    event.Chat{ID: "c1", ParentID: "g1"},
+			Target:  "u1",
+			Message: effect.Message{Ban: tc.ban},
+		})
+		if err != nil {
+			t.Fatalf("%s: Encode: %v", tc.name, err)
+		}
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				GuildID string `json:"guild_id"`
+				UserID  string `json:"user_id"`
+			} `json:"params"`
+		}
+		if err := jsonx.Unmarshal(raw.Payload, &call); err != nil {
+			t.Fatalf("%s: decode: %v", tc.name, err)
+		}
+		if call.Method != tc.method || call.Params.GuildID != "g1" || call.Params.UserID != "u1" {
+			t.Fatalf("%s: call = %+v", tc.name, call)
+		}
+	}
+}
+
 func TestEncodeLocalFile(t *testing.T) {
 	a := newAdapter(t)
 	raw, err := a.Encode(effect.Effect{

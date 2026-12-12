@@ -767,6 +767,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		if !e.Chat.IsGroup || e.Target == "" {
 			return transport.RawCommand{}, errors.New("onebot: kick requires group chat and target")
 		}
+		// #169：OneBot 没有封禁 API；Message.Ban 退化为普通踢出（set_group_kick）。
 		action = "set_group_kick"
 		params["group_id"] = e.Chat.ID
 		params["user_id"] = e.Target
