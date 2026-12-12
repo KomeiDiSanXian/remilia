@@ -3,6 +3,8 @@ package wechat
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"io"
@@ -465,5 +467,30 @@ func TestEncodeTemplateCard(t *testing.T) {
 	}
 	if body.TemplateCard.ButtonList[1]["type"] != float64(1) {
 		t.Fatalf("link button = %+v", body.TemplateCard.ButtonList[1])
+	}
+}
+
+func TestDecryptMediaRoundTrip(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	plain := []byte("hello media")
+	padded := pad(append([]byte(nil), plain...), wecomPadBlockSize)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	enc := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, key[:aes.BlockSize]).CryptBlocks(enc, padded)
+	got, err := DecryptMedia(enc, base64.StdEncoding.EncodeToString(key))
+	if err != nil {
+		t.Fatalf("DecryptMedia: %v", err)
+	}
+	if string(got) != string(plain) {
+		t.Fatalf("got = %q", got)
+	}
+	if got, err := DecryptMedia(plain, ""); err != nil || string(got) != string(plain) {
+		t.Fatalf("plain = %q %v", got, err)
 	}
 }

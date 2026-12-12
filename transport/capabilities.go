@@ -65,3 +65,8 @@ type Media struct {
 type MediaUploader interface {
 	UploadMedia(ctx context.Context, media Media) (string, error)
 }
+
+// MediaResolver 由支持把平台媒体 ID 换成可下载 URL 的平台实现。
+type MediaResolver interface {
+	ResolveMedia(ctx context.Context, mediaID string) (string, error)
+}

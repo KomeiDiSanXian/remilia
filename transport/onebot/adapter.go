@@ -907,6 +907,13 @@ func parseSegments(raw jsonx.RawMessage, rawMessage string, selfID int64) ([]eve
 			out = append(out, event.Segment{Type: event.SegmentVideo, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"]))})
 		case "file":
 			out = append(out, event.Segment{Type: event.SegmentFile, URL: firstNonEmpty(rawString(s.Data["url"]), rawString(s.Data["file"])), Name: rawString(s.Data["name"])})
+		case "forward":
+			id := rawString(s.Data["id"])
+			seg := event.Segment{Type: event.SegmentForward, Name: rawString(s.Data["name"])}
+			if id != "" {
+				seg.Extra = map[string]jsonx.RawMessage{"forward_id": jsonx.RawMessage(strconv.Quote(id))}
+			}
+			out = append(out, seg)
 		}
 	}
 	if len(out) == 0 && rawMessage != "" {
