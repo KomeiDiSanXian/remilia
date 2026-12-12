@@ -1,5 +1,8 @@
 # Context 传播模式
 
+> **状态：历史（v1）**。本文描述 `v1-archived` 的架构，不适用于 `master`/v2。
+> v2 架构见 [notes/34-41](../notes/)；v2 文档首页见 [docs/README.md](../README.md)。
+
 > **最后更新**: 2026-08-04
 
 ## 概述

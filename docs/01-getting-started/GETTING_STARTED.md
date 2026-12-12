@@ -407,7 +407,7 @@ func main() {
 - [插件最佳实践](../06-plugins/plugin-best-practices.md)
 - [配置系统](../02-user-guides/CONFIGURATION_QUICKREF.md)
 - [中间件链最佳实践](../02-user-guides/MATCHER_CHAINING_BEST_PRACTICES.md)
-- [示例代码](../../examples/)
+- [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)
 
 ---
 

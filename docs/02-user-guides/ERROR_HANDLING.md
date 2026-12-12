@@ -1,5 +1,8 @@
 # Remilia 错误处理规范
 
+> **状态：历史（v1）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
+
 ## 概述
 
 本文档定义了 Remilia 项目中统一的错误处理规范，基于 `errutil` 包实现。

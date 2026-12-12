@@ -1,5 +1,8 @@
 # 命令系统（command 包）
 
+> **状态：历史（v1）**。本文描述 `v1-archived` 的插件 API，不适用于 `master`/v2。
+> v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)；v2 插件开发指南正在重写。
+
 `command` 包提供命令的定义、注册与解析：声明式 `Definition`（含参数/标志/子命令）、
 命令解析器（`Parser`/`Args`/`Parsed`）与命令注册表。
 
@@ -116,4 +119,4 @@ func (p *Plugin) handleSearch(ctx *eventctx.Context) error {
 
 ---
 
-*完整示例见 `examples/command-bot` 与 `builtin/core/help` 插件。*
+*v1 示例见 [examples/command-bot](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/command-bot)；v2 命令 API 见 `command/command.go` 与 `builtin/help`。*

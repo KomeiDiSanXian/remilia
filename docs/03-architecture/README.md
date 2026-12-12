@@ -143,7 +143,7 @@
 **架构演进总览**
 
 阅读：
-- 7 个阶段的完整演进脉络
+- v1 演进阶段与设计原则
 - 五大核心架构原则
 - 各模块迭代路径一览
 - 架构图与设计模式总结
@@ -181,4 +181,4 @@
 - [用户指南](../02-user-guides/)
 - [插件文档](../06-plugins/)
 - [主文档](../README.md)
-- [示例代码](../../examples/)
+- [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)

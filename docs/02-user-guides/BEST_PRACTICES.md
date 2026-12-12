@@ -1,5 +1,8 @@
 # Remilia 最佳实践
 
+> **状态：历史（v1）**。本文描述 `v1-archived`，不适用于 `master`/v2。
+> v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
+
 > **最后更新**: 2026-08-04  
 
 

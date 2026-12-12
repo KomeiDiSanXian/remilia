@@ -83,5 +83,5 @@
 - [用户指南](../02-user-guides/)
 - [插件文档](../06-plugins/)
 - [架构设计](../03-architecture/)
-- [示例代码](../../examples/)
+- [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)
 

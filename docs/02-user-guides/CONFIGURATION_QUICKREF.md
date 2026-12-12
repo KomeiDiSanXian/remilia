@@ -1,6 +1,9 @@
-> **最后更新**: 2026-08-04
-
 # 配置系统快速参考
+
+> **状态：历史（v1）**。本文是 v1 配置（`bot/log/retry/...`），v2 会以 `KnownFields(true)` 拒绝；请使用 [v2 快速开始](../v2/getting-started.md) 与 `config.example.yaml`。
+> v2 文档见 [文档首页](../README.md)。
+
+> **最后更新**: 2026-08-04
 
 ## 顶层配置总览
 
