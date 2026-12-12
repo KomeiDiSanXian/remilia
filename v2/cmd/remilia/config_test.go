@@ -107,6 +107,14 @@ ha:
   spool: {backend: redis, addr: "127.0.0.1:6379"}
   outbox: {backend: redis}
 ` + base, true},
+		{"node-local-spool", `
+version: 1
+ha:
+  mode: node
+  lease: {backend: etcd, endpoints: ["127.0.0.1:2379"]}
+  spool: {backend: wal}
+  outbox: {backend: file}
+` + base, false},
 		{"node-redis-unsafe-missing", `
 version: 1
 ha:
