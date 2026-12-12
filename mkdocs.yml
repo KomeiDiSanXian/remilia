@@ -60,6 +60,10 @@ nav:
       - v1 → v2 迁移: 02-user-guides/V2_MIGRATION.md
       - 切换/回滚演练: 02-user-guides/V2_CUTOVER_DRILL.md
       - 运维与故障排查: 02-user-guides/V2_TROUBLESHOOTING.md
+  - 运维与配置:
+      - 管理 API（只读）: 02-user-guides/API_SERVER.md
+      - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
+      - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md
   - v2 内置插件: v2/builtin-plugins.md
   - 版本与发布:
       - v2 版本模型: notes/41-v2-versioning.md
@@ -86,8 +90,6 @@ nav:
       - v1 性能报告: 05-performance/PERFORMANCE_REPORT.md
       - v1 Cookbook: 07-cookbook/COOKBOOK.md
       - 设计笔记索引: notes/README.md
-      - v1 API 服务器: 02-user-guides/API_SERVER.md
-      - v1 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
       - v1 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
       - v1 链路追踪: 02-user-guides/tracing.md
       - v1 WASM: 06-plugins/wasm-plugin-development.md

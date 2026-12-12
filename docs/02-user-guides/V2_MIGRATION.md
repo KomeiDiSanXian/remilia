@@ -151,8 +151,11 @@ ha:
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
 - 权限：已接入命令分发鉴权，支持 owner/admin/trusted、群角色、授权通配与持久化；
   v1 的自定义 Role/Level/Provider 尚未等价移植（详见 40 审计）。
+- ACL 用户白名单模式尚未实现（#165）；v1 白名单账号迁移后不会自动变成 v2 白名单，导入器会跳过并告警。
+- 已知问题：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
 - admin API 只读；没有配置热更新、灰度 API、Dashboard。
 - config 热重载、tracing/pprof/coredump 仍未移植。
+- 当前没有 v2 正式 tag；发布产物在 `remilia-v2.0.0` 之后可用，现阶段从源码运行。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
   做初步检查（可选）。
 
