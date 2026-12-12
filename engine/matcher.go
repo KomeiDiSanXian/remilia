@@ -37,6 +37,7 @@ type Matcher struct {
 	denied     Handler
 	mws        []Middleware
 	block      bool
+	indexed    bool
 	priority   int
 	order      int
 	id         string
@@ -131,6 +132,9 @@ func (m *Matcher) Handle(h Handler) *Matcher {
 }
 
 func (m *Matcher) match(c *Context, cache *matchCache) (*command.Invocation, bool) {
+	if m.indexed {
+		return m.matchIndexed(c, cache)
+	}
 	if m.kind != "" && m.kind != c.ev.Kind {
 		return nil, false
 	}
@@ -156,6 +160,25 @@ func (m *Matcher) match(c *Context, cache *matchCache) (*command.Invocation, boo
 		if m.command != cache.command {
 			return nil, false
 		}
+	}
+	for _, r := range m.rules {
+		if r != nil && !r(c) {
+			return nil, false
+		}
+	}
+	return inv, true
+}
+
+// matchIndexed 处理已由命令索引确认过 kind/命令词的 matcher。
+// 索引在注册阶段建立，候选列表只包含 kind 匹配且命令词命中的 matcher。
+func (m *Matcher) matchIndexed(c *Context, cache *matchCache) (*command.Invocation, bool) {
+	var inv *command.Invocation
+	if m.def != nil {
+		parsed, ok := cache.parse(m.prefix)
+		if !ok || !m.hasName(parsed.Name) {
+			return nil, false
+		}
+		inv = &parsed
 	}
 	for _, r := range m.rules {
 		if r != nil && !r(c) {

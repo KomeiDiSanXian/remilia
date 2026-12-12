@@ -200,13 +200,15 @@ func MakeDedupKey(tenant, platform, account, chatID, nativeID string) string {
 		return ""
 	}
 	fields := [...]string{tenant, platform, account, chatID, nativeID}
-	size := 0
-	for _, f := range fields {
-		size += 8 + len(f)
-	}
-	buf := make([]byte, 0, size)
+	var stack [256]byte
+	buf := stack[:0]
 	for _, f := range fields {
 		buf = appendField(buf, f)
+	}
+	if len(buf) > len(stack) {
+		heap := make([]byte, len(buf))
+		copy(heap, buf)
+		buf = heap
 	}
 	sum := sha256.Sum256(buf)
 	return formatDigest(sum)
@@ -225,13 +227,15 @@ func MakeFallbackDedupKey(tenant, platform, account, chatID string, payload []by
 		receivedAt.UTC().Truncate(time.Minute).Format(time.RFC3339),
 		string(payload),
 	}
-	size := 0
-	for _, f := range fields {
-		size += 8 + len(f)
-	}
-	buf := make([]byte, 0, size)
+	var stack [256]byte
+	buf := stack[:0]
 	for _, f := range fields {
 		buf = appendField(buf, f)
+	}
+	if len(buf) > len(stack) {
+		heap := make([]byte, len(buf))
+		copy(heap, buf)
+		buf = heap
 	}
 	sum := sha256.Sum256(buf)
 	return formatDigest(sum)
@@ -246,10 +250,10 @@ func appendField(dst []byte, value string) []byte {
 
 func formatDigest(sum [sha256.Size]byte) string {
 	const prefix = "sha256:"
-	dst := make([]byte, len(prefix)+hex.EncodedLen(len(sum)))
-	copy(dst, prefix)
-	hex.Encode(dst[len(prefix):], sum[:])
-	return string(dst)
+	var out [len(prefix) + 2*sha256.Size]byte
+	copy(out[:], prefix)
+	hex.Encode(out[len(prefix):], sum[:])
+	return string(out[:])
 }
 
 // SegmentFilePath 返回 Segment.Extra["file_path"]（本地媒体路径）。

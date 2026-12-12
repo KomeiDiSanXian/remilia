@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -89,23 +90,54 @@ func (e Effect) Validate() error {
 //
 // handlerID 必须是稳定标识（插件名 + matcher 声明 ID），不能用指针或运行时序号。
 func MakeDedupKey(eventDedupKey, handlerID string, ordinal int) string {
-	buf := make([]byte, 0, 8+len(eventDedupKey)+8+len(handlerID)+8)
+	var stack [256]byte
+	buf := stack[:0]
 	buf = appendField(buf, eventDedupKey)
 	buf = appendField(buf, handlerID)
 	var ordinalBuf [8]byte
 	binary.BigEndian.PutUint64(ordinalBuf[:], uint64(ordinal))
 	buf = append(buf, ordinalBuf[:]...)
+	if len(buf) > len(stack) {
+		heap := make([]byte, len(buf))
+		copy(heap, buf)
+		buf = heap
+	}
 	sum := sha256.Sum256(buf)
 	const prefix = "effect:"
-	dst := make([]byte, len(prefix)+hex.EncodedLen(len(sum)))
-	copy(dst, prefix)
-	hex.Encode(dst[len(prefix):], sum[:])
-	return string(dst)
+	var out [len(prefix) + 2*sha256.Size]byte
+	copy(out[:], prefix)
+	hex.Encode(out[len(prefix):], sum[:])
+	return string(out[:])
 }
 
 // MakeShardKey 返回 chat 级分片键，为 A2 预留。
 func MakeShardKey(account identity.AccountRef, chatID string) string {
-	return account.Key() + "/chat/" + url.PathEscape(chatID)
+	escaped := chatID
+	if !pathSegmentSafe(chatID) {
+		escaped = url.PathEscape(chatID)
+	}
+	var b strings.Builder
+	b.Grow(len(account.Tenant) + len(account.Platform) + len(account.Account) + len(escaped) + 8)
+	b.WriteString(account.Tenant)
+	b.WriteByte('/')
+	b.WriteString(account.Platform)
+	b.WriteByte('/')
+	b.WriteString(account.Account)
+	b.WriteString("/chat/")
+	b.WriteString(escaped)
+	return b.String()
+}
+
+func pathSegmentSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '.' || c == '_' || c == '~' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func appendField(dst []byte, value string) []byte {

@@ -508,12 +508,17 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			content = elem.Content
 		}
 	}
-	seenMedia := make(map[string]bool, len(attachments))
+	var seenMedia map[string]bool
+	if len(attachments) > 1 {
+		seenMedia = make(map[string]bool, len(attachments))
+	}
 	for _, att := range attachments {
-		if att.URL != "" && seenMedia[att.URL] {
-			continue
+		if seenMedia != nil && att.URL != "" {
+			if seenMedia[att.URL] {
+				continue
+			}
+			seenMedia[att.URL] = true
 		}
-		seenMedia[att.URL] = true
 		segType := event.SegmentFile
 		if strings.HasPrefix(att.ContentType, "image/") {
 			segType = event.SegmentImage
