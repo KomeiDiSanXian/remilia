@@ -160,3 +160,37 @@ func TestHandlerErrorStillAggregated(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestTextPrefixAndRegexMatchers(t *testing.T) {
+	e := New()
+	var hits []string
+	e.OnText(event.KindGroupMessage, "exact").ID("exact").Block().Handle(func(*Context) error {
+		hits = append(hits, "exact")
+		return nil
+	})
+	e.OnPrefix(event.KindGroupMessage, "!do ").ID("prefix").Block().Handle(func(*Context) error {
+		hits = append(hits, "prefix")
+		return nil
+	})
+	e.OnRegex(event.KindGroupMessage, `^/roll\s+\d+$`).ID("regex").Block().Handle(func(*Context) error {
+		hits = append(hits, "regex")
+		return nil
+	})
+	ctx := context.Background()
+	for _, text := range []string{"exact", "!do thing", "/roll 6", "nomatch"} {
+		if err := e.Process(ctx, testEvent(event.KindGroupMessage, text)); err != nil {
+			t.Fatalf("Process %q: %v", text, err)
+		}
+	}
+	if len(hits) != 3 || hits[0] != "exact" || hits[1] != "prefix" || hits[2] != "regex" {
+		t.Fatalf("hits = %+v", hits)
+	}
+}
+
+func TestInvalidRegexSurfacesInValidate(t *testing.T) {
+	e := New()
+	e.OnRegex(event.KindGroupMessage, `(`).ID("bad").Handle(func(*Context) error { return nil })
+	if err := e.Validate(); err == nil {
+		t.Fatal("invalid regex should surface via Validate")
+	}
+}

@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -18,22 +20,25 @@ type Middleware func(Handler) Handler
 
 // Matcher 描述一个路由规则。
 type Matcher struct {
-	engine   *Engine
-	kind     event.Kind
-	command  string
-	def      *command.Definition
-	names    []string
-	prefix   string
-	perms    []string
-	rules    []Rule
-	handler  Handler
-	denied   Handler
-	mws      []Middleware
-	block    bool
-	priority int
-	id       string
-	group    string
-	err      error
+	engine     *Engine
+	kind       event.Kind
+	command    string
+	def        *command.Definition
+	names      []string
+	prefix     string
+	exact      string
+	prefixText string
+	regex      *regexp.Regexp
+	perms      []string
+	rules      []Rule
+	handler    Handler
+	denied     Handler
+	mws        []Middleware
+	block      bool
+	priority   int
+	id         string
+	group      string
+	err        error
 }
 
 // ID 设置稳定 handler 标识；必须在 Handle 之前调用。
@@ -107,10 +112,20 @@ func (m *Matcher) match(c *Context) (*command.Invocation, bool) {
 	if m.kind != "" && m.kind != c.ev.Kind {
 		return nil, false
 	}
+	content := event.Content(c.ev)
+	if m.exact != "" && content != m.exact {
+		return nil, false
+	}
+	if m.prefixText != "" && !strings.HasPrefix(content, m.prefixText) {
+		return nil, false
+	}
+	if m.regex != nil && !m.regex.MatchString(content) {
+		return nil, false
+	}
 	var inv *command.Invocation
 	switch {
 	case m.def != nil:
-		parsed, ok := command.Parse(event.Content(c.ev), m.prefix)
+		parsed, ok := command.Parse(content, m.prefix)
 		if !ok || !m.hasName(parsed.Name) {
 			return nil, false
 		}

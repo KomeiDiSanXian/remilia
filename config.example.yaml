@@ -150,6 +150,8 @@ plugins:
   #       interval: 5m
   #       initial: false
   # jobs: {}                  # /job list | /job run <name>
+  # lang: {}                  # /lang list | /lang set <locale>
+  # logviewer: {}             # /logs [n]
 
 ha:
   mode: process             # standalone | process | node
