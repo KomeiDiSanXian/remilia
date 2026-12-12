@@ -141,6 +141,14 @@ plugins:
   # messagelog:
   #   dir: ""                 # 默认 data/<tenant>/<platform>/<account>/messages
   #   retention_days: 7
+  # subscription:
+  #   feeds:
+  #     - name: news
+  #       url: "https://example.com/feed"
+  #       chat_id: "10001"
+  #       group: true
+  #       interval: 5m
+  #       initial: false
 
 ha:
   mode: process             # standalone | process | node

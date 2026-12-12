@@ -24,7 +24,7 @@ v1 冻结在 `v1-archived` 分支，只做安全修复；`master` 只包含 v2�
 - `runtime`：`AccountRuntime`、有界 `ChatRunner`、`AccountManager`（续租/self-fence/接管）
 - `engine`：同步 `Engine`、命令定义/别名/参数/flag/子命令、per-matcher middleware、block、权限执行
 - `command` / `fsm` / `scheduler` / `permission`：命令解析、多步会话、定时任务、账号级权限
-- `plugin`：Manifest/Registry/Scope 校验、Account Host、插件配置/日志/启停；内置 `ping`、`permission`、`help`、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`
+- `plugin`：Manifest/Registry/Scope 校验、Account Host、插件配置/日志/启停；内置 `ping`、`permission`、`help`、`about`、`customcommands`、`autoresponder`、`welcome`、`keywordfilter`、`broadcast`、`antispam`、`remind`、`stats`、`acl`、`auditlog`、`moderation`、`verifycode`、`messagelog`、`subscription`
 
 ## 测试
 
