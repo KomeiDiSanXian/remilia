@@ -114,3 +114,44 @@ func TestStartAndClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+type failSpool struct{}
+
+func (failSpool) Append(context.Context, transport.Delivery) (spool.Stored, error) {
+	return spool.Stored{}, errors.New("spool down")
+}
+func (failSpool) Read(context.Context, transport.Pos) ([]transport.Delivery, error) { return nil, nil }
+func (failSpool) Commit(context.Context, transport.Receipt) error                   { return nil }
+func (failSpool) Replay(context.Context) (<-chan transport.Delivery, error)         { return nil, nil }
+func (failSpool) Stats() spool.Stats                                                { return spool.Stats{} }
+
+func TestHandlerAppendFailureReturns503(t *testing.T) {
+	r, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"},
+		Spool:   failSpool{},
+		Parse: func(_ *http.Request, body []byte) ([]transport.Delivery, error) {
+			return []transport.Delivery{{Receipt: transport.Receipt(string(body))}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if rec := post(t, r.Handler(), "x"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("append failure = %d, want 503", rec.Code)
+	}
+}
+
+func TestHandlerDuplicateThreeTimes(t *testing.T) {
+	s := spool.NewMemory()
+	r := newReceiver(t, s, nil)
+	h := r.Handler()
+	for i := 0; i < 3; i++ {
+		if rec := post(t, h, "same"); rec.Code != http.StatusOK {
+			t.Fatalf("post %d = %d", i, rec.Code)
+		}
+	}
+	stats := s.Stats()
+	if stats.Appended != 1 || stats.Deduped != 2 {
+		t.Fatalf("stats = %+v, want appended=1 deduped=2", stats)
+	}
+}

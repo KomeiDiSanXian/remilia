@@ -49,6 +49,15 @@ type dispatchItem struct {
 	stored   spool.Stored
 }
 
+// Stats 是账号运行时的进程内计数快照。
+type Stats struct {
+	Ingested      uint64 `json:"ingested"`
+	Dispatched    uint64 `json:"dispatched"`
+	Handled       uint64 `json:"handled"`
+	HandlerErrors uint64 `json:"handler_errors"`
+	Effects       uint64 `json:"effects"`
+}
+
 // Runtime 是单个账号的运行时。
 type Runtime struct {
 	cfg Config
@@ -63,6 +72,11 @@ type Runtime struct {
 	dispatchWG   sync.WaitGroup
 	wg           sync.WaitGroup
 	epoch        atomic.Uint64
+	ingested     atomic.Uint64
+	dispatched   atomic.Uint64
+	handled      atomic.Uint64
+	handlerFails atomic.Uint64
+	effects      atomic.Uint64
 	started      bool
 	stopped      bool
 }
@@ -118,6 +132,17 @@ func (r *Runtime) SpoolStats() spool.Stats {
 		return spool.Stats{}
 	}
 	return r.cfg.Spool.Stats()
+}
+
+// Stats 返回事件生命周期计数快照。
+func (r *Runtime) Stats() Stats {
+	return Stats{
+		Ingested:      r.ingested.Load(),
+		Dispatched:    r.dispatched.Load(),
+		Handled:       r.handled.Load(),
+		HandlerErrors: r.handlerFails.Load(),
+		Effects:       r.effects.Load(),
+	}
 }
 
 // Ready 报告运行时是否已启动且未停止。
@@ -233,17 +258,22 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 	if e.Epoch == 0 {
 		e.Epoch = r.Epoch()
 	}
+	var err error
 	if r.cfg.Outbox != nil {
-		return r.cfg.Outbox.Enqueue(ctx, e)
+		err = r.cfg.Outbox.Enqueue(ctx, e)
+	} else {
+		if r.cfg.Sink == nil {
+			return errors.New("runtime: sink is not configured")
+		}
+		var cmd transport.RawCommand
+		cmd, err = r.cfg.Codec.Encode(e)
+		if err == nil {
+			_, err = r.cfg.Sink.Send(ctx, cmd)
+		}
 	}
-	if r.cfg.Sink == nil {
-		return errors.New("runtime: sink is not configured")
+	if err == nil {
+		r.effects.Add(1)
 	}
-	cmd, err := r.cfg.Codec.Encode(e)
-	if err != nil {
-		return err
-	}
-	_, err = r.cfg.Sink.Send(ctx, cmd)
 	return err
 }
 
@@ -320,6 +350,7 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			if err := src.Ack(ctx, d.Receipt); err != nil {
 				r.report(fmt.Errorf("runtime: source ack: %w", err))
 			}
+			r.ingested.Add(1)
 			d.Seq = stored.Seq
 			d.Pos = stored.Pos
 			select {
@@ -367,14 +398,18 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	}
 	if err := r.chats.SubmitWait(ctx, e); err != nil {
 		r.report(fmt.Errorf("runtime: submit: %w", err))
+	} else {
+		r.dispatched.Add(1)
 	}
 }
 
 func (r *Runtime) wrapHandler() Handler {
 	return HandlerFunc(func(ctx context.Context, e event.Event) error {
 		if err := r.cfg.Handler.Process(ctx, e); err != nil {
+			r.handlerFails.Add(1)
 			return err
 		}
+		r.handled.Add(1)
 		if e.DedupKey == "" {
 			return nil
 		}

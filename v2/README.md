@@ -59,10 +59,11 @@ go run ./cmd/remilia --config=config.v2.yaml
 
 - `GET /healthz`：进程存活；
 - `GET /readyz`：就绪（可挂 readiness hook）；
-- `GET /api/v1/accounts`：owner 账号、`owner`、`epoch`、租约过期时间、spool 计数；
+- `GET /api/v1/accounts`：期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期时间、spool 与事件计数；
 - `GET /api/v1/leases`：租约视图；
-- `GET /metrics`：Prometheus 文本，含 `remilia_v2_account_owned`、
-  `remilia_v2_lease_epoch`、`remilia_v2_spool_pending`、`remilia_v2_build_info`，
+- `GET /metrics`：Prometheus 文本，含 `remilia_v2_account_owned`、`remilia_v2_account_ready`、
+  `remilia_v2_lease_epoch`、`remilia_v2_spool_pending`、事件生命周期计数
+  （`remilia_v2_events_*_total`、`remilia_v2_effects_total`）和 `remilia_v2_build_info`，
   label 为 `node/tenant/platform/account`。
 
 设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`。

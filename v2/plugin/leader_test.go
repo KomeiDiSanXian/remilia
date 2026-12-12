@@ -28,13 +28,17 @@ func TestLeaderGatesClusterHost(t *testing.T) {
 	defer leases.Close()
 
 	reg := NewRegistry()
-	var starts, stops atomic.Int32
+	var starts, stops, activates atomic.Int32
 	if err := reg.Register(func() *Descriptor {
 		return &Descriptor{
 			Manifest: testManifest("singleton", ScopeCluster),
 			Setup: func(*Context) (any, error) {
 				starts.Add(1)
 				return "singleton", nil
+			},
+			Activate: func(*Context) error {
+				activates.Add(1)
+				return nil
 			},
 			Teardown: func(*Context) error {
 				stops.Add(1)
@@ -67,8 +71,8 @@ func TestLeaderGatesClusterHost(t *testing.T) {
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- first.Run(ctx) }()
 	waitFor(t, "first leader", first.Active)
-	if starts.Load() != 1 {
-		t.Fatalf("starts = %d, want 1", starts.Load())
+	if starts.Load() != 1 || activates.Load() != 1 {
+		t.Fatalf("starts/activates = %d/%d, want 1/1", starts.Load(), activates.Load())
 	}
 
 	secondCtx, secondCancel := context.WithCancel(context.Background())
@@ -83,6 +87,9 @@ func TestLeaderGatesClusterHost(t *testing.T) {
 	if starts.Load() != 1 {
 		t.Fatalf("starts while held = %d, want 1", starts.Load())
 	}
+	if activates.Load() != 1 {
+		t.Fatalf("activates while held = %d, want 1", activates.Load())
+	}
 
 	cancel()
 	if err := <-firstDone; err != nil {
@@ -92,6 +99,9 @@ func TestLeaderGatesClusterHost(t *testing.T) {
 	waitFor(t, "second leader takeover", second.Active)
 	if starts.Load() != 2 {
 		t.Fatalf("starts after takeover = %d, want 2", starts.Load())
+	}
+	if activates.Load() != 2 {
+		t.Fatalf("activates after takeover = %d, want 2", activates.Load())
 	}
 	secondCancel()
 	if err := <-secondDone; err != nil {
