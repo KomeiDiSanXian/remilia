@@ -171,7 +171,9 @@ plugins:
   #   mute_duration: 10m
   # messagelog:
   #   dir: ""                 # 默认 data/v2/<tenant>/<platform>/<account>/messages
-  #   retention_days: 7
+  #   backend: jsonl          # jsonl（默认，按日文件）| sqlite（<dir>/messages.db）
+  #   retention_days: 7       # 同时删除旧日文件/SQLite 行与附件元数据
+  #   retention_interval: 1h  # 后台清理周期
   # subscription:
   #   feeds:
   #     - name: news
