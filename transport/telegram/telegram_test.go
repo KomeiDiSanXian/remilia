@@ -28,6 +28,8 @@ type fakeAPI struct {
 	method    string
 	params    map[string]any
 	rateLimit bool
+	// getUpdatesFailures 让前 N 次 getUpdates 返回 500，用于重试测试（#218）。
+	getUpdatesFailures int
 }
 
 func (f *fakeAPI) handler(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +44,12 @@ func (f *fakeAPI) handler(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/getUpdates"):
 		if v, ok := body["offset"].(float64); ok {
 			f.offset = int64(v)
+		}
+		if f.getUpdatesFailures > 0 {
+			f.getUpdatesFailures--
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":500,"description":"Internal Server Error"}`))
+			return
 		}
 		result, _ := jsonx.Marshal(f.updates)
 		_, _ = w.Write([]byte(`{"ok":true,"result":` + string(result) + `}`))
@@ -453,5 +461,84 @@ func TestUserInfoAvatarAndTyping(t *testing.T) {
 	}
 	if err := a.SendTyping(context.Background(), "1"); err != nil {
 		t.Fatalf("SendTyping: %v", err)
+	}
+}
+
+// TestPollingRetriesTransientGetUpdatesError 对应 #218：getUpdates 偶发 5xx 后
+// Recv 必须在内部按退避重试并继续返回更新，而不是让轮询永久停止。
+func TestPollingRetriesTransientGetUpdatesError(t *testing.T) {
+	api := &fakeAPI{
+		getUpdatesFailures: 1,
+		updates: []map[string]any{
+			{"update_id": 21, "message": map[string]any{"message_id": 1, "date": 1, "chat": map[string]any{"id": 1, "type": "private"}, "from": map[string]any{"id": 2}, "text": "after retry"}},
+		},
+	}
+	a, _ := newAdapter(t, api)
+	a.retryBase = time.Millisecond
+	a.retryMax = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := a.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	items, err := a.Recv(ctx)
+	if err != nil {
+		t.Fatalf("Recv: %v", err)
+	}
+	if len(items) != 1 || items[0].Receipt != "tg:21" {
+		t.Fatalf("items = %+v", items)
+	}
+	api.mu.Lock()
+	remaining := api.getUpdatesFailures
+	api.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("getUpdatesFailures = %d, want 0 (retry did not happen)", remaining)
+	}
+	if err := a.LastError(); err != nil {
+		t.Fatalf("LastError after successful retry = %v", err)
+	}
+}
+
+// TestEncodeKickUsesTemporaryBan 对应 #220：kick 必须编码为带 until_date 的
+// 临时封禁，否则 Telegram 会把被踢用户永久封禁。
+func TestEncodeKickUsesTemporaryBan(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newAdapter(t, api)
+	cases := []struct {
+		name     string
+		duration time.Duration
+		min, max time.Duration
+	}{
+		{name: "default", min: 55 * time.Second, max: 65 * time.Second},
+		{name: "explicit duration", duration: 2 * time.Minute, min: 115 * time.Second, max: 125 * time.Second},
+	}
+	for _, tc := range cases {
+		before := time.Now()
+		cmd, err := a.Encode(effect.Effect{
+			Action:  effect.ActionKick,
+			Chat:    event.Chat{ID: "-1001", IsGroup: true},
+			Target:  "42",
+			Message: effect.Message{Duration: tc.duration},
+		})
+		if err != nil {
+			t.Fatalf("%s: Encode: %v", tc.name, err)
+		}
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				UserID    string `json:"user_id"`
+				UntilDate int64  `json:"until_date"`
+			} `json:"params"`
+		}
+		if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+			t.Fatalf("%s: decode: %v", tc.name, err)
+		}
+		if call.Method != "banChatMember" || call.Params.UserID != "42" {
+			t.Fatalf("%s: call = %+v", tc.name, call)
+		}
+		until := time.Unix(call.Params.UntilDate, 0)
+		if until.Before(before.Add(tc.min)) || until.After(time.Now().Add(tc.max)) {
+			t.Fatalf("%s: until_date = %s, want within [%s, %s]", tc.name, until, before.Add(tc.min), time.Now().Add(tc.max))
+		}
 	}
 }

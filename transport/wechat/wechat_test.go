@@ -494,3 +494,97 @@ func TestDecryptMediaRoundTrip(t *testing.T) {
 		t.Fatalf("plain = %q %v", got, err)
 	}
 }
+
+func encryptMediaPayload(t *testing.T, key, plain []byte) []byte {
+	t.Helper()
+	padded := pad(append([]byte(nil), plain...), wecomPadBlockSize)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, key[:aes.BlockSize]).CryptBlocks(out, padded)
+	return out
+}
+
+func newWSAdapter(t *testing.T) *Adapter {
+	t.Helper()
+	a, err := New(Config{
+		Account: identity.AccountRef{Tenant: "t", Platform: "wechat", Account: "1"},
+		BotID:   "bot",
+		Mode:    ModeWS,
+		Secret:  "secret",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return a
+}
+
+// TestEncodeEchoMediaCarriesAESKey 对应 #224：入站媒体段的 aeskey 必须写入出站
+// headers，Send 才能先解密再上传；否则回显/转发会发送加密乱码。
+func TestEncodeEchoMediaCarriesAESKey(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	mediaKey := base64.StdEncoding.EncodeToString(key)
+	a := newWSAdapter(t)
+	a.putWSTicket("r", "req-1")
+	payload := []byte(`{"msgid":"m9","create_time":1700000000,"chatid":"g1","chattype":"group","from":{"userid":"u1"},"msgtype":"image","image":{"url":"https://example.com/enc.png","aeskey":"` + mediaKey + `"}}`)
+	ev, err := a.Decode(transport.Delivery{Receipt: "r", Raw: transport.RawEvent{Payload: payload}})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	cmd, err := a.Encode(effect.Effect{
+		Action:  effect.ActionSend,
+		ReplyTo: "r",
+		Chat:    ev.Chat,
+		Message: effect.Message{Segments: ev.Segments},
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if cmd.Headers["media_type"] != "image" || cmd.Headers["media_url"] != "https://example.com/enc.png" {
+		t.Fatalf("headers = %+v", cmd.Headers)
+	}
+	if cmd.Headers["media_aeskey"] != mediaKey {
+		t.Fatalf("media_aeskey = %q, want %q", cmd.Headers["media_aeskey"], mediaKey)
+	}
+}
+
+// TestLoadMediaDecryptsWithAESKey 对应 #224：带 aeskey 的 URL/本地路径媒体必须在
+// loadMedia 阶段解密；没有 aeskey 的普通媒体保持原样。
+func TestLoadMediaDecryptsWithAESKey(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	plain := []byte("decrypted-media-bytes")
+	enc := encryptMediaPayload(t, key, plain)
+	mediaKey := base64.StdEncoding.EncodeToString(key)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(enc)
+	}))
+	defer srv.Close()
+
+	_, aesKey := testCrypt(t)
+	a := newAdapter(t, aesKey)
+	ctx := context.Background()
+	got, err := a.loadMedia(ctx, map[string]string{"media_url": srv.URL, "media_aeskey": mediaKey})
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("decrypted url media = %q %v", got, err)
+	}
+	raw, err := a.loadMedia(ctx, map[string]string{"media_url": srv.URL})
+	if err != nil || !bytes.Equal(raw, enc) {
+		t.Fatalf("plain url media = %q %v", got, err)
+	}
+	path := filepath.Join(t.TempDir(), "enc.bin")
+	if err := os.WriteFile(path, enc, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got, err = a.loadMedia(ctx, map[string]string{"media_path": path, "media_aeskey": mediaKey})
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("decrypted path media = %q %v", got, err)
+	}
+}

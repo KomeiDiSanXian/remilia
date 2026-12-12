@@ -606,11 +606,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		active = true
 	}
 	text := textOf(e.Message.Segments)
-	mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
-	if text == "" && mediaType == "" && len(e.Message.Buttons) == 0 {
+	media, hasMedia := mediaOf(e.Message.Segments)
+	if text == "" && !hasMedia && len(e.Message.Buttons) == 0 {
 		return transport.RawCommand{}, errors.New("wechat: empty content")
 	}
-	if a.mode != ModeWS && mediaType != "" {
+	if a.mode != ModeWS && hasMedia {
 		return transport.RawCommand{}, errors.New("wechat: media requires ws mode")
 	}
 	headers := map[string]string{}
@@ -621,7 +621,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		headers["reply_req_id"] = reqID
 	}
 	if active {
-		if mediaType != "" {
+		if hasMedia {
 			return transport.RawCommand{}, errors.New("wechat: active push does not support media")
 		}
 		headers["active"] = "1"
@@ -631,14 +631,19 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			headers["chat_type"] = "user"
 		}
 	}
-	if mediaType != "" {
-		headers["media_type"] = mediaType
-		headers["media_name"] = mediaName
-		if mediaURL != "" {
-			headers["media_url"] = mediaURL
+	if hasMedia {
+		headers["media_type"] = media.kind
+		headers["media_name"] = media.name
+		if media.url != "" {
+			headers["media_url"] = media.url
 		}
-		if mediaPath != "" {
-			headers["media_path"] = mediaPath
+		if media.path != "" {
+			headers["media_path"] = media.path
+		}
+		// #224: 入站媒体把 per-message aeskey 存在 Segment.Extra，出站必须一并携带，
+		// 否则 Send 会把企业微信返回的加密字节原样上传，收件人看到损坏文件。
+		if media.aesKey != "" {
+			headers["media_aeskey"] = media.aesKey
 		}
 	}
 	var payload []byte
@@ -661,8 +666,19 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload, Headers: headers}, nil
 }
 
-func mediaOf(segs []event.Segment) (kind, url, path, name string) {
+type mediaRef struct {
+	kind   string
+	url    string
+	path   string
+	name   string
+	aesKey string
+}
+
+// mediaOf 提取首个媒体段，并携带入站消息的 aeskey（#224）。
+// aeskey 来自 mediaSegment 写入的 Segment.Extra["aeskey"]，用于出站前解密。
+func mediaOf(segs []event.Segment) (mediaRef, bool) {
 	for _, s := range segs {
+		var kind string
 		switch s.Type {
 		case event.SegmentImage:
 			kind = "image"
@@ -675,9 +691,16 @@ func mediaOf(segs []event.Segment) (kind, url, path, name string) {
 		default:
 			continue
 		}
-		return kind, s.URL, event.SegmentFilePath(s), s.Name
+		ref := mediaRef{kind: kind, url: s.URL, path: event.SegmentFilePath(s), name: s.Name}
+		if raw, ok := s.Extra["aeskey"]; ok {
+			var key string
+			if jsonx.Unmarshal(raw, &key) == nil {
+				ref.aesKey = key
+			}
+		}
+		return ref, true
 	}
-	return "", "", "", ""
+	return mediaRef{}, false
 }
 
 func withEmbeds(text string, embeds []effect.Embed) string {
@@ -807,15 +830,18 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 }
 
 func (a *Adapter) loadMedia(ctx context.Context, headers map[string]string) ([]byte, error) {
+	aesKey := headers["media_aeskey"]
 	if path := headers["media_path"]; path != "" {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("wechat: read media: %w", err)
 		}
-		return data, nil
+		// 本地文件通常是插件生成的明文；只有显式携带 aeskey 时按入站加密媒体解密（#224）。
+		return DecryptMedia(data, aesKey)
 	}
 	if url := headers["media_url"]; url != "" {
-		return a.fetchMedia(ctx, url, mediaDownloadLimit)
+		// #224: 企业微信媒体 URL 返回 AES 加密字节，必须用消息自带 aeskey 解密后再上传。
+		return a.DownloadMedia(ctx, url, aesKey)
 	}
 	return nil, errors.New("wechat: media requires url or file_path")
 }

@@ -67,6 +67,12 @@ type Adapter struct {
 	botID       int64
 	botUsername string
 	tickets     map[string]string
+	// 轮询退避与最近一次错误（#218）：getUpdates 瞬时失败时在 Recv 内重试，
+	// 并把最后错误暴露给健康检查，避免轮询静默退出后 /readyz 仍然为真。
+	retryBase time.Duration
+	retryMax  time.Duration
+	lastErr   error
+	lastErrAt time.Time
 }
 
 // New 校验配置并创建适配器。
@@ -103,7 +109,10 @@ func New(cfg Config) (*Adapter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: cfg.PollTimeout + 15*time.Second}
 	}
-	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128), tickets: make(map[string]string)}, nil
+	return &Adapter{
+		cfg: cfg, client: client, events: make(chan transport.Delivery, 128), tickets: make(map[string]string),
+		retryBase: time.Second, retryMax: 30 * time.Second,
+	}, nil
 }
 
 // Identity 实现 transport.Source。
@@ -195,9 +204,50 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 		"timeout":         int(a.cfg.PollTimeout.Seconds()),
 		"allowed_updates": a.cfg.AllowedUpdates,
 	}
+	// #218: getUpdates 瞬时失败（429/409/5xx/网络）不能直接返回，否则 runtime
+	// 会结束 source goroutine 且 Ready() 仍为 true，造成静默断流。这里按指数退避
+	// 在 Recv 内重试，直到成功、ctx 取消或遇到不可重试的请求错误。
 	var updates []update
-	if err := a.call(ctx, "getUpdates", params, &updates); err != nil {
-		return nil, fmt.Errorf("telegram: getUpdates: %w", err)
+	delay := a.retryBase
+	if delay <= 0 {
+		delay = time.Second
+	}
+	maxDelay := a.retryMax
+	if maxDelay < delay {
+		maxDelay = 30 * time.Second
+	}
+	for {
+		updates = nil
+		err := a.call(ctx, "getUpdates", params, &updates)
+		if err == nil {
+			a.clearPollError()
+			break
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !transientPollError(err) {
+			a.recordPollError(err)
+			return nil, fmt.Errorf("telegram: getUpdates: %w", err)
+		}
+		a.recordPollError(err)
+		wait := delay
+		var limited *transport.RateLimitedError
+		if errors.As(err, &limited) && limited.After > wait {
+			// 429 的 retry_after 优先于本地退避。
+			wait = limited.After
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
 	}
 	out := make([]transport.Delivery, 0, len(updates))
 	for _, u := range updates {
@@ -213,6 +263,36 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 		})
 	}
 	return out, nil
+}
+
+// LastError 返回最近一次 getUpdates 错误；拉取成功后清空（#218）。
+// 这是适配器自身的健康信号，不改变 transport.Source 共享接口。
+func (a *Adapter) LastError() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastErr
+}
+
+// LastErrorAt 返回最近一次 getUpdates 失败的时间（#218）。
+// 仅在 LastError 非空时有意义。
+func (a *Adapter) LastErrorAt() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastErrAt
+}
+
+func (a *Adapter) recordPollError(err error) {
+	a.mu.Lock()
+	a.lastErr = err
+	a.lastErrAt = time.Now()
+	a.mu.Unlock()
+}
+
+func (a *Adapter) clearPollError() {
+	a.mu.Lock()
+	a.lastErr = nil
+	a.lastErrAt = time.Time{}
+	a.mu.Unlock()
 }
 
 // Ack 在 spool 持久化后推进 offset。
@@ -706,6 +786,13 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		method = "banChatMember"
 		params["user_id"] = e.Target
+		// #220: Telegram 把不带 until_date 的 banChatMember 视为永久封禁。
+		// 用短时临时封禁模拟 kick：到期自动解封，用户可重新加入。
+		duration := e.Message.Duration
+		if duration <= 0 {
+			duration = 60 * time.Second
+		}
+		params["until_date"] = time.Now().Add(duration).Unix()
 	default:
 		return transport.RawCommand{}, fmt.Errorf("telegram: unsupported action %s", e.Action)
 	}
@@ -899,6 +986,39 @@ type apiResponse struct {
 	} `json:"parameters"`
 }
 
+// apiError 保留 Telegram 业务错误码，供 #218 判断是否值得重试。
+type apiError struct {
+	Code        int
+	Description string
+}
+
+// Error 实现 error。
+func (e *apiError) Error() string {
+	return fmt.Sprintf("telegram: api error %d: %s", e.Code, e.Description)
+}
+
+// transientPollError 判断 getUpdates 错误是否为瞬时故障（#218）。
+// 401/403/400 等请求错误重试无意义；409（双轮询冲突）、429（限流）、
+// 5xx 与网络/解码错误按瞬时故障处理。
+func transientPollError(err error) bool {
+	var limited *transport.RateLimitedError
+	if errors.As(err, &limited) {
+		return true
+	}
+	var api *apiError
+	if errors.As(err, &api) {
+		switch {
+		case api.Code == http.StatusConflict,
+			api.Code == http.StatusTooManyRequests,
+			api.Code >= http.StatusInternalServerError:
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (a *Adapter) putTicket(key, callbackID string) {
 	a.mu.Lock()
 	a.tickets[key] = callbackID
@@ -1021,7 +1141,7 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 				Message: api.Description,
 			}
 		}
-		return fmt.Errorf("telegram: api error %d: %s", api.ErrorCode, api.Description)
+		return &apiError{Code: api.ErrorCode, Description: api.Description}
 	}
 	if out != nil && len(api.Result) > 0 {
 		if err := jsonx.Unmarshal(api.Result, out); err != nil {
