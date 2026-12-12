@@ -441,3 +441,39 @@ func TestDeadLetterRequeue(t *testing.T) {
 		t.Fatalf("Requeue unknown = %v, want ErrDLQNotFound", err)
 	}
 }
+
+func TestFallbackActive(t *testing.T) {
+	var calls atomic.Int32
+	sent := make(chan effect.Effect, 1)
+	o, _ := testOutbox(t, Config{
+		ReplyPolicy: effect.ReplyPolicyFallbackActive,
+		Send: func(_ context.Context, e effect.Effect) error {
+			if calls.Add(1) == 1 {
+				return effect.ErrReplyWindowExpired
+			}
+			sent <- e
+			return nil
+		},
+	})
+	o.SetEpoch(1)
+	if err := o.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := eff(o.cfg.Account, "c1", "fb1")
+	e.ReplyTo = "passive"
+	if err := o.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case got := <-sent:
+		if got.ReplyTo != "" {
+			t.Fatalf("fallback ReplyTo = %q", got.ReplyTo)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("fallback not sent")
+	}
+	waitFor(t, "commit", func() bool { return o.Stats().Committed == 1 })
+	if calls.Load() != 2 || o.ExpiredReplies() != 0 {
+		t.Fatalf("calls=%d expired=%d", calls.Load(), o.ExpiredReplies())
+	}
+}

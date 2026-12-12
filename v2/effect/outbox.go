@@ -29,6 +29,17 @@ const (
 	ReplyPolicyFallbackActive ReplyPolicy = "fallback_active"
 )
 
+// Valid 报告策略是否合法。
+func (p ReplyPolicy) Valid() bool {
+	return p == ReplyPolicyFail || p == ReplyPolicyFallbackActive
+}
+
+// AsActive 返回清除被动回复关联后的主动消息效果。
+func AsActive(e Effect) Effect {
+	e.ReplyTo = ""
+	return e
+}
+
 // Retryable 报告 Send 错误是否值得重试；回复窗口过期默认不重试。
 func Retryable(err error) bool {
 	return err != nil && !errors.Is(err, ErrReplyWindowExpired)
@@ -54,6 +65,7 @@ type OutboxConfig struct {
 	QueueSize    int
 	MaxAttempts  int
 	RetryDelay   time.Duration
+	ReplyPolicy  ReplyPolicy
 	Send         SendFunc
 	OnError      func(Effect, error)
 	OnDeadLetter func(Effect, error)
@@ -62,6 +74,7 @@ type OutboxConfig struct {
 type outItem struct {
 	effect   Effect
 	attempts int
+	fallback bool
 }
 
 type outQueue struct {
@@ -101,6 +114,12 @@ func NewMemoryOutbox(ctx context.Context, cfg OutboxConfig) (*MemoryOutbox, erro
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 3
+	}
+	if cfg.ReplyPolicy == "" {
+		cfg.ReplyPolicy = ReplyPolicyFail
+	}
+	if !cfg.ReplyPolicy.Valid() {
+		return nil, fmt.Errorf("effect: invalid reply policy %q", cfg.ReplyPolicy)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -198,6 +217,11 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		o.mu.Unlock()
 
 		err := o.send(item.effect)
+		if err != nil && errors.Is(err, ErrReplyWindowExpired) && o.cfg.ReplyPolicy == ReplyPolicyFallbackActive && !item.fallback {
+			item.fallback = true
+			item.effect = AsActive(item.effect)
+			err = o.send(item.effect)
+		}
 		key := item.effect.DedupKey
 		if key == "" {
 			key = item.effect.ID

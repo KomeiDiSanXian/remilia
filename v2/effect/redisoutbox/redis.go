@@ -59,6 +59,7 @@ type Config struct {
 	RetryDelay    time.Duration
 	MaxRetryDelay time.Duration
 	Retryable     func(error) bool
+	ReplyPolicy   effect.ReplyPolicy
 
 	TurnTTL    time.Duration
 	DedupTTL   time.Duration
@@ -159,6 +160,12 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 3
+	}
+	if cfg.ReplyPolicy == "" {
+		cfg.ReplyPolicy = effect.ReplyPolicyFail
+	}
+	if !cfg.ReplyPolicy.Valid() {
+		return nil, fmt.Errorf("redisoutbox: invalid reply policy %q", cfg.ReplyPolicy)
 	}
 	if cfg.RetryDelay <= 0 {
 		cfg.RetryDelay = time.Second
@@ -638,7 +645,12 @@ func (o *Outbox) drainShard(shard string) {
 			return
 		}
 		e.Epoch = o.epoch.Load()
-		if err := o.send(e); err != nil {
+		err = o.send(e)
+		if err != nil && errors.Is(err, effect.ErrReplyWindowExpired) && o.cfg.ReplyPolicy == effect.ReplyPolicyFallbackActive {
+			e = effect.AsActive(e)
+			err = o.send(e)
+		}
+		if err != nil {
 			attempts++
 			if o.cfg.OnError != nil {
 				o.cfg.OnError(e, err)
