@@ -29,3 +29,23 @@ func BenchmarkProcessCommandReply(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkProcessManyCommands(b *testing.B) {
+	eng := New()
+	for i := 0; i < 400; i++ {
+		cmd := "cmd" + strconv.Itoa(i)
+		eng.OnCommand(event.KindGroupMessage, cmd).ID("bench/" + cmd).Handle(func(c *Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "ok"})
+		})
+	}
+	ctx := WithEmitter(context.Background(), nopEmitter{})
+	ev := testEvent(event.KindGroupMessage, "cmd399 arg")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ev.Seq = uint64(i + 1)
+		ev.DedupKey = "dedup-" + strconv.Itoa(i)
+		if err := eng.Process(ctx, ev); err != nil {
+			b.Fatalf("Process: %v", err)
+		}
+	}
+}

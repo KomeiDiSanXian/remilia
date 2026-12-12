@@ -188,12 +188,13 @@ func (e *Engine) register(m *Matcher) {
 func (e *Engine) Process(ctx context.Context, ev event.Event) error {
 	state := e.state.Load().(*engineState)
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
+	cache := newMatchCache(ev)
 	var errs []error
 	for _, m := range state.matchers {
 		if m.handler == nil {
 			continue
 		}
-		inv, ok := m.match(base)
+		inv, ok := m.match(base, cache)
 		if !ok {
 			continue
 		}

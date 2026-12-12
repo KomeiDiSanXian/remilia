@@ -108,11 +108,11 @@ func (m *Matcher) Handle(h Handler) *Matcher {
 	return m
 }
 
-func (m *Matcher) match(c *Context) (*command.Invocation, bool) {
+func (m *Matcher) match(c *Context, cache *matchCache) (*command.Invocation, bool) {
 	if m.kind != "" && m.kind != c.ev.Kind {
 		return nil, false
 	}
-	content := event.Content(c.ev)
+	content := cache.content
 	if m.exact != "" && content != m.exact {
 		return nil, false
 	}
@@ -125,13 +125,13 @@ func (m *Matcher) match(c *Context) (*command.Invocation, bool) {
 	var inv *command.Invocation
 	switch {
 	case m.def != nil:
-		parsed, ok := command.Parse(content, m.prefix)
+		parsed, ok := cache.parse(m.prefix)
 		if !ok || !m.hasName(parsed.Name) {
 			return nil, false
 		}
 		inv = &parsed
 	case m.command != "":
-		if m.command != event.Command(c.ev) {
+		if m.command != cache.command {
 			return nil, false
 		}
 	}
@@ -160,4 +160,35 @@ func (m *Matcher) ensureID(index int) {
 		}
 		m.id = string(m.kind) + "/" + name + "/" + strconv.Itoa(index)
 	}
+}
+
+// matchCache 在单次 Process 内缓存正文/命令解析，避免每个 matcher 重复解析。
+type matchCache struct {
+	content string
+	command string
+	parsed  map[string]*command.Invocation
+}
+
+func newMatchCache(ev event.Event) *matchCache {
+	return &matchCache{
+		content: event.Content(ev),
+		command: event.Command(ev),
+		parsed:  make(map[string]*command.Invocation, 2),
+	}
+}
+
+func (c *matchCache) parse(prefix string) (command.Invocation, bool) {
+	if inv, ok := c.parsed[prefix]; ok {
+		if inv == nil {
+			return command.Invocation{}, false
+		}
+		return *inv, true
+	}
+	parsed, ok := command.Parse(c.content, prefix)
+	if !ok {
+		c.parsed[prefix] = nil
+		return command.Invocation{}, false
+	}
+	c.parsed[prefix] = &parsed
+	return parsed, true
 }
