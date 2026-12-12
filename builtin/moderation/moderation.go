@@ -3,7 +3,6 @@ package moderation
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -57,27 +56,29 @@ func setup(pctx *plugin.Context) (any, error) {
 }
 
 func (p *Plugin) register() {
+	// #217：禁言/踢人/警告属于当前会话内的管理操作，只需 chat-admin；
+	// 账号级 admin 同样满足 chat-admin，但群角色不会再获得账号级权限。
 	mute := command.Definition{
 		Name:        "mute",
 		Aliases:     []string{"ban"},
 		Usage:       "/mute <user|@mention> [duration]",
 		Summary:     "禁言成员",
 		Category:    "管理",
-		Permissions: []string{"admin"},
+		Permissions: []string{"chat-admin"},
 	}
 	kick := command.Definition{
 		Name:        "kick",
 		Usage:       "/kick <user|@mention> [reason]",
 		Summary:     "移出群聊",
 		Category:    "管理",
-		Permissions: []string{"admin"},
+		Permissions: []string{"chat-admin"},
 	}
 	warn := command.Definition{
 		Name:        "warn",
 		Usage:       "/warn <user|@mention> [reason]",
 		Summary:     "警告成员",
 		Category:    "管理",
-		Permissions: []string{"admin"},
+		Permissions: []string{"chat-admin"},
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage} {
 		m := p.engine.OnDefinition(kind, mute).ID("moderation/mute/" + string(kind))
@@ -90,7 +91,7 @@ func (p *Plugin) register() {
 }
 
 func deny(c *engine.Context) error {
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要群管理员（chat-admin）权限。"})
 }
 
 func (p *Plugin) handleMute(c *engine.Context) error {
@@ -138,21 +139,72 @@ func (p *Plugin) handleWarn(c *engine.Context) error {
 }
 
 // targetOf 从 mention 段或首个参数提取目标用户；返回目标与剩余参数。
+//
+// #204：Caps.Mentions 可能包含机器人自身（如“@bot /mute @u2”），
+// 取第一个非自身 mention；使用 mention 作为目标时还要剥离参数开头的
+// mention token，否则 `/mute <@u2> 30m` 会把 30m 当成普通参数而退回默认时长。
 func targetOf(c *engine.Context) (string, []string) {
 	args := c.Args()
-	if m := c.Event().Caps.Mentions; len(m) > 0 && m[0].ID != "" {
-		return m[0].ID, args
+	mentions := c.Event().Caps.Mentions
+	for _, m := range mentions {
+		if m.ID == "" || m.IsSelf {
+			continue
+		}
+		return m.ID, stripLeadingMentions(args, mentions)
 	}
 	if len(args) == 0 {
 		return "", nil
 	}
-	target := strings.TrimSpace(args[0])
+	target := normalizeTarget(args[0])
+	if target == "" || isSelfMention(mentions, target) {
+		return "", args
+	}
+	return target, args[1:]
+}
+
+// normalizeTarget 去掉常见的 mention 包装，返回纯用户 ID/名称。
+func normalizeTarget(token string) string {
+	target := strings.TrimSpace(token)
 	target = strings.TrimPrefix(target, "<@!")
 	target = strings.TrimPrefix(target, "<@")
 	target = strings.TrimPrefix(target, "@")
 	target = strings.TrimSuffix(target, ">")
-	if _, err := strconv.ParseUint(target, 10, 64); err != nil && target == "" {
-		return "", args
+	return strings.TrimSpace(target)
+}
+
+// stripLeadingMentions 剥离参数开头连续的 mention token，保留时长/原因等参数。
+func stripLeadingMentions(args []string, mentions []event.User) []string {
+	ids := make(map[string]bool, len(mentions))
+	for _, m := range mentions {
+		if m.ID != "" {
+			ids[m.ID] = true
+		}
 	}
-	return target, args[1:]
+	i := 0
+	for i < len(args) && isMentionToken(args[i], ids) {
+		i++
+	}
+	return args[i:]
+}
+
+// isMentionToken 判断 token 是否是 @ 语法或某个已解析 mention 的 ID。
+func isMentionToken(token string, ids map[string]bool) bool {
+	raw := strings.TrimSpace(token)
+	if raw == "" {
+		return false
+	}
+	if strings.HasPrefix(raw, "<@") || strings.HasPrefix(raw, "@") {
+		return true
+	}
+	return ids[raw]
+}
+
+// isSelfMention 判断参数是否正好指向机器人自身，避免把 bot 当成处罚目标。
+func isSelfMention(mentions []event.User, target string) bool {
+	for _, m := range mentions {
+		if m.IsSelf && m.ID != "" && m.ID == target {
+			return true
+		}
+	}
+	return false
 }

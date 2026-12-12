@@ -39,6 +39,8 @@ func TestAdminStatus(t *testing.T) {
 	h, err := plugin.NewHost(plugin.HostConfig{
 		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
 		State: state.NewMemory(), Logs: logs,
+		// #217：/admin 是账号级命令，群角色不再自动获得 admin。
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -51,7 +53,7 @@ func TestAdminStatus(t *testing.T) {
 	ev := event.Event{
 		ID: "e", DedupKey: "d", Kind: event.KindGroupMessage, Seq: 1,
 		Tenant: "t", Platform: "p", Account: "a",
-		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "u", GroupRole: event.GroupRoleAdmin},
+		Chat: event.Chat{ID: "g", IsGroup: true}, Sender: event.User{ID: "u", GroupRole: event.GroupRoleMember},
 		Segments: []event.Segment{{Type: event.SegmentText, Text: "/admin status"}},
 	}
 	if err := eng.Process(engine.WithEmitter(context.Background(), em), ev); err != nil {

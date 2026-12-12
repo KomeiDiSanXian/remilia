@@ -145,17 +145,18 @@ func (p *Plugin) load(ctx context.Context) error {
 
 func (p *Plugin) registerCommand() {
 	def := command.Definition{
-		Name:        "stats",
-		Usage:       "/stats",
-		Summary:     "查看今日消息统计",
-		Category:    "管理",
-		Permissions: []string{"admin"},
+		Name:     "stats",
+		Usage:    "/stats",
+		Summary:  "查看今日消息统计",
+		Category: "管理",
+		// #217：统计只读取当前会话，群角色通过 chat-admin 即可查看。
+		Permissions: []string{"chat-admin"},
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
 		p.engine.OnDefinition(kind, def).
 			ID("stats/cmd/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 chat-admin 权限。"})
 			}).
 			Handle(func(c *engine.Context) error {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: p.report(c.Event().Chat.ID)})
