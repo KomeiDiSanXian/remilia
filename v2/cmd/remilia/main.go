@@ -50,8 +50,10 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/satori"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 )
 
@@ -679,6 +681,26 @@ func buildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			Account:     account,
 			BaseURL:     ac.Milky.BaseURL,
 			AccessToken: ac.Milky.AccessToken,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "satori":
+		a, err := satori.New(satori.Config{
+			Account:   account,
+			ServerURL: ac.Satori.ServerURL,
+			Token:     ac.Satori.Token,
+			Version:   ac.Satori.Version,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a, a, a, nil
+	case "discord":
+		a, err := discord.New(discord.Config{
+			Account: account,
+			Token:   ac.Discord.Token,
 		})
 		if err != nil {
 			return nil, nil, nil, err

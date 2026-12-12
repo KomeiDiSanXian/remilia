@@ -38,6 +38,22 @@ accounts:
   #     base_url: "http://127.0.0.1:3000"
   #     access_token: "${MILKY_ACCESS_TOKEN}"
 
+  # Satori 示例（Chronocat/LuckyLilliaBot 等）：
+  # - tenant: default
+  #   platform: satori
+  #   account: "10001"
+  #   satori:
+  #     server_url: "http://127.0.0.1:5140"
+  #     token: "${SATORI_TOKEN}"
+  #     version: v1
+
+  # Discord gateway 示例：
+  # - tenant: default
+  #   platform: discord
+  #   account: "1234567890"
+  #   discord:
+  #     token: "${DISCORD_BOT_TOKEN}"
+
 state:
   backend: memory           # memory | file | redis
   # dir: data/state         # file 后端默认按账号 state_dir

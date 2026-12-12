@@ -1,0 +1,681 @@
+// Package satori 是 v2 的 Satori 协议适配器（WS 事件 + HTTP API）。
+//
+// 支持 message-created/updated/deleted、guild/member/reaction/interaction 事件；
+// 出站支持 send/edit/delete/react。内容使用 Satori 的元素文本格式。
+package satori
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+// Config 是 Satori 适配器配置。
+type Config struct {
+	Account identity.AccountRef
+	// ServerURL 是 Satori SDK 地址，如 http://127.0.0.1:5140。
+	ServerURL string
+	Token     string
+	// Version 默认 "v1"。
+	Version string
+	// HTTPClient 可选。
+	HTTPClient   *http.Client
+	ReconnectMin time.Duration
+	ReconnectMax time.Duration
+}
+
+// Adapter 同时实现 transport.Source、Codec、Sink。
+type Adapter struct {
+	cfg    Config
+	client *http.Client
+
+	mu           sync.Mutex
+	conn         *websocket.Conn
+	events       chan transport.Delivery
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	closed       bool
+	reconnecting bool
+	lastSN       int64
+}
+
+// New 校验配置并创建适配器。
+func New(cfg Config) (*Adapter, error) {
+	if err := cfg.Account.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.ServerURL == "" {
+		return nil, errors.New("satori: server url is required")
+	}
+	cfg.ServerURL = strings.TrimRight(cfg.ServerURL, "/")
+	if cfg.Version == "" {
+		cfg.Version = "v1"
+	}
+	if cfg.ReconnectMin <= 0 {
+		cfg.ReconnectMin = 3 * time.Second
+	}
+	if cfg.ReconnectMax <= 0 {
+		cfg.ReconnectMax = time.Minute
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128)}, nil
+}
+
+// Identity 实现 transport.Source。
+func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
+
+// Connect 建立 WS 连接。
+func (a *Adapter) Connect(parent context.Context) error {
+	a.mu.Lock()
+	if a.conn != nil {
+		a.mu.Unlock()
+		return errors.New("satori: already connected")
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	a.ctx, a.cancel = context.WithCancel(parent)
+	a.mu.Unlock()
+	conn, err := a.dial()
+	if err != nil {
+		a.cancel()
+		return err
+	}
+	a.mu.Lock()
+	a.conn = conn
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go a.readLoop(conn)
+	return nil
+}
+
+func (a *Adapter) wsURL() string {
+	base := strings.Replace(a.cfg.ServerURL, "https://", "wss://", 1)
+	base = strings.Replace(base, "http://", "ws://", 1)
+	return base + "/" + a.cfg.Version + "/events"
+}
+
+func (a *Adapter) dial() (*websocket.Conn, error) {
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	defer cancel()
+	conn, _, err := dialer.DialContext(ctx, a.wsURL(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("satori: dial: %w", err)
+	}
+	body := map[string]any{}
+	if a.cfg.Token != "" {
+		body["token"] = a.cfg.Token
+	}
+	a.mu.Lock()
+	sn := a.lastSN
+	a.mu.Unlock()
+	if sn > 0 {
+		body["sn"] = sn
+	}
+	if err := conn.WriteJSON(map[string]any{"op": 3, "body": body}); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("satori: identify: %w", err)
+	}
+	return conn, nil
+}
+
+func (a *Adapter) readLoop(conn *websocket.Conn) {
+	defer a.wg.Done()
+	defer func() {
+		a.mu.Lock()
+		if a.conn == conn {
+			a.conn = nil
+		}
+		closed := a.closed
+		a.mu.Unlock()
+		_ = conn.Close()
+		if !closed {
+			a.scheduleReconnect()
+		}
+	}()
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var frame struct {
+			Op   int              `json:"op"`
+			Body jsonx.RawMessage `json:"body"`
+		}
+		if err := jsonx.Unmarshal(data, &frame); err != nil {
+			continue
+		}
+		switch frame.Op {
+		case 1: // PING
+			_ = conn.WriteJSON(map[string]any{"op": 2, "body": nil})
+		case 0: // EVENT
+			var ev struct {
+				SN int64 `json:"sn"`
+			}
+			_ = jsonx.Unmarshal(frame.Body, &ev)
+			receipt := ""
+			if ev.SN > 0 {
+				receipt = "satori:" + strconv.FormatInt(ev.SN, 10)
+			} else {
+				receipt = "satori:hash:" + hashPayload(frame.Body)
+			}
+			d := transport.Delivery{
+				Receipt: transport.Receipt(receipt),
+				Raw:     transport.RawEvent{Payload: frame.Body},
+			}
+			select {
+			case <-a.ctx.Done():
+				return
+			case a.events <- d:
+			}
+		}
+	}
+}
+
+func (a *Adapter) scheduleReconnect() {
+	a.mu.Lock()
+	if a.reconnecting || a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.reconnecting = true
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			a.mu.Lock()
+			a.reconnecting = false
+			a.mu.Unlock()
+		}()
+		delay := a.cfg.ReconnectMin
+		for {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			conn, err := a.dial()
+			if err != nil {
+				if delay < a.cfg.ReconnectMax {
+					delay *= 2
+					if delay > a.cfg.ReconnectMax {
+						delay = a.cfg.ReconnectMax
+					}
+				}
+				continue
+			}
+			a.mu.Lock()
+			if a.closed {
+				a.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			a.conn = conn
+			a.mu.Unlock()
+			a.wg.Add(1)
+			go a.readLoop(conn)
+			return
+		}
+	}()
+}
+
+// Recv 实现 transport.Source。
+func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-a.ctx.Done():
+		return nil, errors.New("satori: closed")
+	case d, ok := <-a.events:
+		if !ok {
+			return nil, errors.New("satori: closed")
+		}
+		return []transport.Delivery{d}, nil
+	}
+}
+
+// Ack 在 spool 持久化后推进 SN。
+func (a *Adapter) Ack(_ context.Context, receipt transport.Receipt) error {
+	s := string(receipt)
+	if !strings.HasPrefix(s, "satori:") || strings.HasPrefix(s, "satori:hash:") {
+		return nil
+	}
+	sn, err := strconv.ParseInt(strings.TrimPrefix(s, "satori:"), 10, 64)
+	if err != nil {
+		return nil
+	}
+	a.mu.Lock()
+	if sn > a.lastSN {
+		a.lastSN = sn
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+// Nack 是 no-op。
+func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
+
+// Shard 表示 Satori 无分片。
+func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
+
+// Limits 返回默认配额提示。
+func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{} }
+
+// Close 关闭连接。
+func (a *Adapter) Close(ctx context.Context) error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	if a.cancel != nil {
+		a.cancel()
+	}
+	conn := a.conn
+	a.conn = nil
+	a.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		a.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type satoriEvent struct {
+	SN        int64            `json:"sn"`
+	Type      string           `json:"type"`
+	Timestamp int64            `json:"timestamp"`
+	Login     *satoriLogin     `json:"login"`
+	Channel   *satoriChannel   `json:"channel"`
+	Guild     *satoriGuild     `json:"guild"`
+	Member    *satoriMember    `json:"member"`
+	Message   *satoriMessage   `json:"message"`
+	User      *satoriUser      `json:"user"`
+	Operator  *satoriUser      `json:"operator"`
+	Emoji     *satoriEmoji     `json:"emoji"`
+	Referrer  jsonx.RawMessage `json:"referrer"`
+}
+
+type satoriLogin struct {
+	User *satoriUser `json:"user"`
+}
+
+type satoriChannel struct {
+	ID       string `json:"id"`
+	Type     int    `json:"type"`
+	Name     string `json:"name"`
+	ParentID string `json:"parent_id"`
+}
+
+type satoriGuild struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type satoriMember struct {
+	User *satoriUser `json:"user"`
+	Nick string      `json:"nick"`
+}
+
+type satoriUser struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Nick  string `json:"nick"`
+	IsBot bool   `json:"is_bot"`
+}
+
+func (u *satoriUser) display() string {
+	if u == nil {
+		return ""
+	}
+	if u.Nick != "" {
+		return u.Nick
+	}
+	return u.Name
+}
+
+type satoriMessage struct {
+	ID      string         `json:"id"`
+	Content string         `json:"content"`
+	Channel *satoriChannel `json:"channel"`
+	Guild   *satoriGuild   `json:"guild"`
+	Member  *satoriMember  `json:"member"`
+	User    *satoriUser    `json:"user"`
+}
+
+type satoriEmoji struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Decode 实现 transport.Codec。
+func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
+	var raw satoriEvent
+	if err := jsonx.Unmarshal(d.Raw.Payload, &raw); err != nil {
+		return event.Event{}, err
+	}
+	now := time.Now()
+	ev := event.Event{
+		Schema:     event.SchemaVersion,
+		ID:         fmt.Sprintf("satori:%d", raw.SN),
+		DedupKey:   string(d.Receipt),
+		Tenant:     a.cfg.Account.Tenant,
+		Platform:   "satori",
+		Account:    a.cfg.Account.Account,
+		ReceivedAt: now,
+		Seq:        d.Seq,
+	}
+	if raw.Timestamp > 0 {
+		ev.OccurredAt = time.Unix(raw.Timestamp, 0)
+	} else {
+		ev.OccurredAt = now
+	}
+	if len(raw.Referrer) > 0 && string(raw.Referrer) != "null" {
+		ev.Refs = map[string]jsonx.RawMessage{"satori:referrer": raw.Referrer}
+	}
+	channel := raw.Channel
+	var msg *satoriMessage
+	if raw.Message != nil {
+		msg = raw.Message
+		if msg.Channel != nil {
+			channel = msg.Channel
+		}
+	}
+	if channel != nil {
+		ev.Chat.ID = channel.ID
+		ev.Chat.Name = channel.Name
+		ev.Chat.IsDM = channel.Type == 1
+		ev.Chat.IsGroup = channel.Type != 1
+	}
+	if raw.Guild != nil {
+		ev.Chat.ParentID = raw.Guild.ID
+		if ev.Chat.Name == "" {
+			ev.Chat.Name = raw.Guild.Name
+		}
+	}
+	sender := raw.User
+	if sender == nil && raw.Message != nil {
+		sender = raw.Message.User
+	}
+	if sender == nil && raw.Member != nil {
+		sender = raw.Member.User
+	}
+	if sender == nil && raw.Operator != nil {
+		sender = raw.Operator
+	}
+	if sender != nil {
+		ev.Sender.ID = sender.ID
+		ev.Sender.DisplayName = sender.display()
+		ev.Sender.IsBot = sender.IsBot
+	}
+	if msg != nil {
+		ev.NativeID = msg.ID
+		ev.Segments = parseContent(msg.Content)
+		if msg.Guild != nil {
+			ev.Chat.ParentID = msg.Guild.ID
+			if ev.Chat.Name == "" {
+				ev.Chat.Name = msg.Guild.Name
+			}
+		}
+	}
+	switch raw.Type {
+	case "message-created":
+		if ev.Chat.IsDM {
+			ev.Kind = event.KindPrivateMessage
+		} else {
+			ev.Kind = event.KindGroupMessage
+		}
+	case "message-updated":
+		ev.Kind = event.KindMessageUpdate
+		ev.Caps.Edited = true
+	case "message-deleted":
+		ev.Kind = event.KindMessageDelete
+	case "guild-added":
+		ev.Kind = event.KindBotAdded
+	case "guild-removed":
+		ev.Kind = event.KindBotRemoved
+	case "guild-member-added":
+		ev.Kind = event.KindMemberJoin
+	case "guild-member-removed":
+		ev.Kind = event.KindMemberLeave
+	case "guild-member-updated":
+		ev.Kind = event.KindMemberUpdate
+	case "friend-request":
+		ev.Kind = event.KindRequest
+	case "reaction-added", "reaction-removed":
+		ev.Kind = event.KindReaction
+	case "interaction/button", "interaction/command":
+		ev.Kind = event.KindInteraction
+	case "channel-added", "channel-updated", "channel-removed":
+		ev.Kind = event.KindChannelChange
+	case "guild-updated":
+		ev.Kind = event.KindGuildChange
+	case "login-added", "login-removed", "login-updated":
+		ev.Kind = event.KindSystem
+	default:
+		ev.Kind = event.KindNotice
+	}
+	if ev.Chat.ID == "" {
+		ev.Chat.ID = "satori/" + raw.Type
+	}
+	ev.Caps.CanEdit = true
+	ev.Caps.CanDelete = true
+	return ev, nil
+}
+
+var (
+	tagRe  = regexp.MustCompile(`<([a-zA-Z_]+)([^>]*?)/?>`)
+	attrRe = regexp.MustCompile(`([a-zA-Z_]+)="([^"]*)"`)
+)
+
+func parseContent(content string) []event.Segment {
+	var out []event.Segment
+	for len(content) > 0 {
+		loc := tagRe.FindStringSubmatchIndex(content)
+		if loc == nil {
+			out = appendText(out, content)
+			break
+		}
+		if loc[0] > 0 {
+			out = appendText(out, content[:loc[0]])
+		}
+		tag := content[loc[2]:loc[3]]
+		attrsRaw := content[loc[4]:loc[5]]
+		attrs := make(map[string]string)
+		for _, m := range attrRe.FindAllStringSubmatch(attrsRaw, -1) {
+			attrs[m[1]] = html.UnescapeString(m[2])
+		}
+		switch tag {
+		case "at":
+			out = append(out, event.Segment{Type: event.SegmentMention, UserID: attrs["id"], Name: attrs["name"]})
+		case "quote":
+			out = append(out, event.Segment{Type: event.SegmentReply, ReplyToID: attrs["id"]})
+		case "img":
+			out = append(out, event.Segment{Type: event.SegmentImage, URL: attrs["src"]})
+		case "audio":
+			out = append(out, event.Segment{Type: event.SegmentAudio, URL: attrs["src"]})
+		case "video":
+			out = append(out, event.Segment{Type: event.SegmentVideo, URL: attrs["src"]})
+		case "file":
+			out = append(out, event.Segment{Type: event.SegmentFile, URL: attrs["src"], Name: attrs["name"]})
+		}
+		content = content[loc[1]:]
+	}
+	return out
+}
+
+func appendText(out []event.Segment, text string) []event.Segment {
+	text = html.UnescapeString(text)
+	if text == "" {
+		return out
+	}
+	return append(out, event.Segment{Type: event.SegmentText, Text: text})
+}
+
+// Encode 实现 transport.Codec。
+func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
+	params := map[string]any{"channel_id": e.Chat.ID}
+	var method string
+	switch e.Action {
+	case effect.ActionSend:
+		method = "message.create"
+		params["content"] = encodeContent(e.Message.Segments)
+	case effect.ActionEdit:
+		if e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("satori: edit requires message id")
+		}
+		method = "message.update"
+		params["message_id"] = e.Message.MessageID
+		params["content"] = encodeContent(e.Message.Segments)
+	case effect.ActionDelete:
+		if e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("satori: delete requires message id")
+		}
+		method = "message.delete"
+		params["message_id"] = e.Message.MessageID
+	case effect.ActionReact:
+		if e.Message.MessageID == "" {
+			return transport.RawCommand{}, errors.New("satori: react requires message id")
+		}
+		method = "reaction.create"
+		params["message_id"] = e.Message.MessageID
+		emoji := ""
+		for _, s := range e.Message.Segments {
+			if s.Type == event.SegmentText {
+				emoji += s.Text
+			}
+		}
+		params["emoji_id"] = strings.TrimSpace(emoji)
+	default:
+		return transport.RawCommand{}, fmt.Errorf("satori: unsupported action %s", e.Action)
+	}
+	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
+	if err != nil {
+		return transport.RawCommand{}, err
+	}
+	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
+}
+
+func encodeContent(segs []event.Segment) string {
+	var b strings.Builder
+	for _, s := range segs {
+		switch s.Type {
+		case event.SegmentText:
+			b.WriteString(html.EscapeString(s.Text))
+		case event.SegmentMention:
+			fmt.Fprintf(&b, `<at id="%s"/>`, html.EscapeString(s.UserID))
+		case event.SegmentReply:
+			fmt.Fprintf(&b, `<quote id="%s"/>`, html.EscapeString(s.ReplyToID))
+		case event.SegmentImage:
+			fmt.Fprintf(&b, `<img src="%s"/>`, html.EscapeString(s.URL))
+		case event.SegmentAudio:
+			fmt.Fprintf(&b, `<audio src="%s"/>`, html.EscapeString(s.URL))
+		case event.SegmentVideo:
+			fmt.Fprintf(&b, `<video src="%s"/>`, html.EscapeString(s.URL))
+		case event.SegmentFile:
+			fmt.Fprintf(&b, `<file src="%s" name="%s"/>`, html.EscapeString(s.URL), html.EscapeString(s.Name))
+		}
+	}
+	return b.String()
+}
+
+// Send 实现 transport.Sink。
+func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	var call struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
+		return "", err
+	}
+	var result struct {
+		ID string `json:"id"`
+	}
+	if err := a.call(ctx, call.Method, call.Params, &result); err != nil {
+		return "", err
+	}
+	if result.ID != "" {
+		return transport.Receipt(result.ID), nil
+	}
+	return transport.Receipt("satori:ok"), nil
+}
+
+func (a *Adapter) call(ctx context.Context, method string, params any, out any) error {
+	body, err := jsonx.Marshal(params)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/"+a.cfg.Version+"/"+method, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if a.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("satori: %s: status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		if err := jsonx.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("satori: decode result: %w", err)
+		}
+	}
+	return nil
+}
+
+func hashPayload(raw []byte) string {
+	h := crc32Hash(raw)
+	return h
+}
+
+func crc32Hash(raw []byte) string {
+	var h uint32 = 2166136261
+	for _, b := range raw {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return strconv.FormatUint(uint64(h), 16)
+}
