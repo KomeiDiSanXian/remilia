@@ -128,6 +128,8 @@ jobs:
           check-latest: true
       - name: Format check
         run: test -z "$(gofmt -l .)"
+      - name: Build version check
+        run: go test ./cmd/remilia -run 'TestMakefileVersionDoesNotUseV1Tags|TestBuildVersionNeverReportsV1' -v
       - name: Plugin lint
         run: go run ./tools/pluginlint ./builtin/... ./plugin
       - name: Download dependencies

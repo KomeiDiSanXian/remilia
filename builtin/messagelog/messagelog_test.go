@@ -2,10 +2,12 @@ package messagelog
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -13,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -87,5 +90,90 @@ func TestMessageLogWritesAndTails(t *testing.T) {
 	}
 	if len(em.texts) == 0 || !strings.Contains(em.texts[0], "hello") {
 		t.Fatalf("tail = %+v", em.texts)
+	}
+}
+
+// TestMsglogTailHonorsCount 覆盖 #285：/msglog tail N 必须使用 N，而不是固定 20。
+func TestMsglogTailHonorsCount(t *testing.T) {
+	dir := t.TempDir()
+	reg := plugin.NewRegistry()
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
+		Config: map[string]map[string]any{"messagelog": {"dir": dir}, "permission": {"admins": []any{"u"}}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer h.Stop(context.Background())
+
+	em := &emitter{}
+	ctx := engine.WithEmitter(context.Background(), em)
+	for i := 0; i < 25; i++ {
+		if err := eng.Process(ctx, ev(fmt.Sprintf("m%d", i), event.GroupRoleMember)); err != nil {
+			t.Fatalf("Process m%d: %v", i, err)
+		}
+	}
+	em.texts = nil
+	if err := eng.Process(ctx, ev("/msglog tail 2", event.GroupRoleMember)); err != nil {
+		t.Fatalf("Process tail: %v", err)
+	}
+	if len(em.texts) == 0 {
+		t.Fatal("tail produced no reply")
+	}
+	lines := strings.Split(strings.TrimSpace(em.texts[0]), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("tail 2 returned %d lines: %q", len(lines), em.texts[0])
+	}
+}
+
+// TestMessageLogRetentionRunsPeriodically 覆盖 #285：retention 必须由周期任务执行，
+// 不能只在 setup 时清理一次。
+func TestMessageLogRetentionRunsPeriodically(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, time.Now().AddDate(0, 0, -10).Format("2006-01-02")+".jsonl")
+	keepPath := filepath.Join(dir, time.Now().Format("2006-01-02")+".jsonl")
+	for _, path := range []string{oldPath, keepPath} {
+		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile %s: %v", path, err)
+		}
+	}
+
+	p := &Plugin{dir: dir, retention: 7}
+	sched := scheduler.New()
+	if err := p.scheduleCleanup(sched, 20*time.Millisecond); err != nil {
+		t.Fatalf("scheduleCleanup: %v", err)
+	}
+	if err := sched.Start(); err != nil {
+		t.Fatalf("scheduler Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = sched.Stop(ctx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(oldPath); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("periodic retention did not remove the expired archive")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(keepPath); err != nil {
+		t.Fatalf("retention removed the current archive: %v", err)
 	}
 }

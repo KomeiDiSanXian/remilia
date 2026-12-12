@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -86,23 +87,50 @@ func main() {
 }
 
 // 以下变量由发布流程通过 -X 注入；本地构建保持 dev/unknown。
+// version 是 distribution 版本线，frameworkVersion 是框架版本线（#245/#257）。
 var (
-	version = "dev"
-	commit  = "unknown"
-	date    = "unknown"
+	version          = "dev"
+	frameworkVersion = "dev"
+	commit           = "unknown"
+	date             = "unknown"
 )
+
+// normalizeBuildVersion 保证 v2 二进制不会报告 v1 版本（#257）。
+// Makefile 已只匹配 v2 标签；这里再兜底一次，防止外部 ldflags 注入 v1.*/1.*。
+func normalizeBuildVersion(v string) string {
+	trimmed := strings.TrimSpace(v)
+	if strings.HasPrefix(trimmed, "v1.") || strings.HasPrefix(trimmed, "1.") {
+		return "dev"
+	}
+	if trimmed == "" {
+		return "dev"
+	}
+	return trimmed
+}
 
 func run() error {
 	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
 	check := flag.Bool("check", false, "validate config and exit")
 	flag.Parse()
 
+	version = normalizeBuildVersion(version)
+	frameworkVersion = normalizeBuildVersion(frameworkVersion)
+
 	cfg, err := LoadConfig(*configPath)
 	if err != nil {
 		return err
 	}
+	registry, err := newPluginRegistry()
+	if err != nil {
+		return err
+	}
+	// #285：--check 和启动都拒绝没有对应 manifest 的 plugins.* 配置；
+	// 历史别名（plugins.lang -> i18n）已在 LoadConfig 中归一化。
+	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
+		return err
+	}
 	if *check {
-		log.Printf("[remilia] config %s is valid (version=%d accounts=%d)", *configPath, cfg.Version, len(cfg.Accounts))
+		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d)", *configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins))
 		return nil
 	}
 	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
@@ -128,37 +156,6 @@ func run() error {
 		accounts = append(accounts, ref)
 	}
 
-	registry := plugin.NewRegistry()
-	for _, pluginFactory := range []plugin.Factory{
-		about.New,
-		acl.New,
-		admin.New,
-		antispam.New,
-		auditlog.New,
-		autoresponder.New,
-		broadcast.New,
-		customcommands.New,
-		dice.New,
-		help.New,
-		jobs.New,
-		keywordfilter.New,
-		lang.New,
-		logviewer.New,
-		messagelog.New,
-		moderation.New,
-		permission.New,
-		ping.New,
-		pluginctrl.New,
-		remind.New,
-		stats.New,
-		subscription.New,
-		verifycode.New,
-		welcome.New,
-	} {
-		if err := registry.Register(pluginFactory); err != nil {
-			return fmt.Errorf("plugin register: %w", err)
-		}
-	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logs := logbuf.New(1000)
 	log.SetOutput(io.MultiWriter(os.Stderr, logs))
@@ -290,8 +287,8 @@ func run() error {
 			}
 		}
 	}()
-	log.Printf("[remilia] v2 running: version=%s commit=%s built=%s node=%s accounts=%d lease=%s spool=%s",
-		version, commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
+	log.Printf("[remilia] v2 running: version=%s framework_version=%s commit=%s built=%s node=%s accounts=%d lease=%s spool=%s",
+		version, frameworkVersion, commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
 
 	<-ctx.Done()
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -305,6 +302,47 @@ func run() error {
 		return fmt.Errorf("stop: %w", err)
 	}
 	return nil
+}
+
+// builtinFactories 返回发行版内置插件工厂；run 和配置名回归测试共用同一清单。
+func builtinFactories() []plugin.Factory {
+	return []plugin.Factory{
+		about.New,
+		acl.New,
+		admin.New,
+		antispam.New,
+		auditlog.New,
+		autoresponder.New,
+		broadcast.New,
+		customcommands.New,
+		dice.New,
+		help.New,
+		jobs.New,
+		keywordfilter.New,
+		lang.New,
+		logviewer.New,
+		messagelog.New,
+		moderation.New,
+		permission.New,
+		ping.New,
+		pluginctrl.New,
+		remind.New,
+		stats.New,
+		subscription.New,
+		verifycode.New,
+		welcome.New,
+	}
+}
+
+// newPluginRegistry 注册所有内置插件；工厂只返回描述符，不产生副作用。
+func newPluginRegistry() (*plugin.Registry, error) {
+	registry := plugin.NewRegistry()
+	for _, factory := range builtinFactories() {
+		if err := registry.Register(factory); err != nil {
+			return nil, fmt.Errorf("plugin register: %w", err)
+		}
+	}
+	return registry, nil
 }
 
 func buildLease(ctx context.Context, cfg *Config) (lease.Assigner, func() error, error) {
@@ -615,7 +653,12 @@ func buildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() 
 	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" && cfg.HA.Outbox.Backend != "redis" {
 		return state.NewMemorySent(), func() error { return nil }, nil
 	}
-	addr := cfg.HA.Outbox.Addr
+	// #270：file outbox 的 addr 不参与后端选择，不能让残留的 localhost 地址
+	// 在 node 模式里把 sent 去重状态带到本机 Redis。
+	addr := ""
+	if cfg.HA.Outbox.Backend == "redis" {
+		addr = cfg.HA.Outbox.Addr
+	}
 	if addr == "" {
 		addr = cfg.HA.Spool.Addr
 	}

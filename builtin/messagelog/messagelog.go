@@ -2,6 +2,7 @@
 package messagelog
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 )
 
 // Plugin 写消息归档。
@@ -79,6 +81,11 @@ func setup(pctx *plugin.Context) (any, error) {
 	if err := p.rotateLocked(time.Now()); err != nil {
 		return nil, err
 	}
+	// #285：retention 不能只在 setup 跑一次；持有账号期间按周期清理旧归档。
+	if err := p.scheduleCleanup(pctx.Scheduler, time.Hour); err != nil {
+		_ = p.Close()
+		return nil, err
+	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindGuildMessage, event.KindMessageUpdate} {
 		pctx.Engine.On(kind).
 			ID("messagelog/" + string(kind)).
@@ -134,7 +141,24 @@ func (p *Plugin) rotateLocked(now time.Time) error {
 	return nil
 }
 
+// scheduleCleanup 注册周期清理任务；账号未激活时 scheduler 不会启动（#285）。
+func (p *Plugin) scheduleCleanup(s *scheduler.Scheduler, interval time.Duration) error {
+	if s == nil {
+		return nil
+	}
+	return s.Every("messagelog/cleanup", interval, func(context.Context) error {
+		p.cleanup()
+		return nil
+	})
+}
+
 func (p *Plugin) cleanup() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cleanupLocked()
+}
+
+func (p *Plugin) cleanupLocked() {
 	entries, err := os.ReadDir(p.dir)
 	if err != nil {
 		return
@@ -144,11 +168,26 @@ func (p *Plugin) cleanup() {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
 			continue
 		}
+		// 不要清理当前正在写的归档文件（时钟跳变时仍可能落在 cutoff 之前）。
+		if p.file != nil && entry.Name() == p.day+".jsonl" {
+			continue
+		}
 		day := strings.TrimSuffix(entry.Name(), ".jsonl")
 		if t, err := time.Parse("2006-01-02", day); err == nil && t.Before(cutoff) {
 			_ = os.Remove(filepath.Join(p.dir, entry.Name()))
 		}
 	}
+}
+
+// tailCount 解析 `/msglog tail [n]`；args[0] 是 tail，数量在 args[1]（#285）。
+func tailCount(args []string) int {
+	n := 20
+	if len(args) >= 2 && args[0] == "tail" {
+		if parsed, err := strconv.Atoi(args[1]); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	return n
 }
 
 func (p *Plugin) registerCommand() {
@@ -166,12 +205,8 @@ func (p *Plugin) registerCommand() {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(func(c *engine.Context) error {
-				n := 20
-				if args := c.Args(); len(args) > 0 {
-					if parsed, err := strconv.Atoi(args[0]); err == nil && parsed > 0 {
-						n = parsed
-					}
-				}
+				// #285：/msglog tail N 的数量在 args[1]，原实现误读 args[0] 永远是 20。
+				n := tailCount(c.Args())
 				lines := p.tail(n)
 				if len(lines) == 0 {
 					return c.Reply(event.Segment{Type: event.SegmentText, Text: "今日暂无消息归档。"})
