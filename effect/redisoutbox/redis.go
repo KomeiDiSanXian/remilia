@@ -525,33 +525,70 @@ func (o *Outbox) dispatchLoop() {
 	}
 }
 
+const (
+	// dispatchPageMin/Max 限制单次 ZRange 的页大小：太小会放大 RTT，太大则在
+	// 大量退避 shard 时一次拉取过多元素（#210）。
+	dispatchPageMin = 64
+	dispatchPageMax = 512
+)
+
 func (o *Outbox) dispatchOnce() {
-	shards, err := o.client.ZRange(o.ctx, o.prefix+"active", 0, int64(o.cfg.Workers*2-1)).Result()
-	if err != nil {
-		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: dispatch: %w", err))
-		return
+	// #210：active zset 的 score 是入队序号，失败退避不会把 shard 移到队尾；
+	// 固定扫描前 2*Workers 个会让退避中的 shard 长期占住窗口，后面的 shard
+	// 永远得不到调度。这里分页扫描，跳过 in-flight/退避项，直到凑够可派发
+	// 数量或 active 集合耗尽。
+	pageSize := int64(o.cfg.Workers * 2)
+	if pageSize < dispatchPageMin {
+		pageSize = dispatchPageMin
+	}
+	if pageSize > dispatchPageMax {
+		pageSize = dispatchPageMax
+	}
+	target := o.cfg.Workers * 2
+	if target <= 0 {
+		target = 1
 	}
 	now := time.Now()
-	for _, shard := range shards {
-		o.mu.Lock()
-		if o.inFlight[shard] {
-			o.mu.Unlock()
-			continue
-		}
-		if until, ok := o.delayed[shard]; ok && now.Before(until) {
-			o.mu.Unlock()
-			continue
-		}
-		o.inFlight[shard] = true
-		delete(o.delayed, shard)
-		o.mu.Unlock()
-
-		select {
-		case o.shardCh <- shard:
-		case <-o.ctx.Done():
-			o.finishShard(shard)
+	dispatched := 0
+	var offset int64
+	for dispatched < target {
+		shards, err := o.client.ZRange(o.ctx, o.prefix+"active", offset, offset+pageSize-1).Result()
+		if err != nil {
+			o.report(effect.Effect{}, fmt.Errorf("redisoutbox: dispatch: %w", err))
 			return
 		}
+		if len(shards) == 0 {
+			return
+		}
+		for _, shard := range shards {
+			o.mu.Lock()
+			if o.inFlight[shard] {
+				o.mu.Unlock()
+				continue
+			}
+			if until, ok := o.delayed[shard]; ok && now.Before(until) {
+				o.mu.Unlock()
+				continue
+			}
+			o.inFlight[shard] = true
+			delete(o.delayed, shard)
+			o.mu.Unlock()
+
+			select {
+			case o.shardCh <- shard:
+				dispatched++
+			case <-o.ctx.Done():
+				o.finishShard(shard)
+				return
+			}
+			if dispatched >= target {
+				return
+			}
+		}
+		if int64(len(shards)) < pageSize {
+			return
+		}
+		offset += int64(len(shards))
 	}
 }
 
