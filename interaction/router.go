@@ -1,0 +1,351 @@
+package interaction
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+const (
+	// DefaultDedupTTL 是平台交互 ID 去重窗口。
+	DefaultDedupTTL = 15 * time.Minute
+	// MaxDedupEntries 是去重表的硬上限；超过后清理过期项，仍满则整体重置。
+	MaxDedupEntries = 4096
+	// sweepInterval 是 handler/去重表的清理间隔。
+	sweepInterval = time.Minute
+)
+
+// Handler 处理一次已校验的交互点击。
+//
+// c 是交互事件（KindInteraction）的执行上下文：c.Event() 是点击事件，
+// c.Emit/Reply 会回复到点击发生的会话，c.Event().Sender 是点击者。value 是
+// Record.Payload；记录未设置 Payload 时等于 token 本身。
+type Handler func(c *engine.Context, value string) error
+
+// Options 是 Router 的构造参数。
+type Options struct {
+	// Store 是持久化后端；nil 时使用内存后端（仅测试）。
+	Store state.Store
+	// Registry 可复用已有注册表；nil 时按 Store 创建。
+	Registry *Registry
+	// Logger 是诊断日志器；nil 时丢弃日志。
+	Logger *slog.Logger
+	// Tenant/Platform/Account 是账号标识，写入记录用于审计。
+	Tenant   string
+	Platform string
+	Account  string
+	// Now 覆盖时间源（测试用）。
+	Now func() time.Time
+	// DedupTTL 是交互 ID 去重窗口；<=0 时使用 DefaultDedupTTL。
+	DedupTTL time.Duration
+	// MaxDedup 是去重表上限；<=0 时使用 MaxDedupEntries。
+	MaxDedup int
+}
+
+type handlerEntry struct {
+	handler Handler
+	expires time.Time
+}
+
+// Router 把 KindInteraction 事件按 token 路由到进程内 handler。
+//
+// 记录校验/消费由 Registry 完成（持久化、TTL、单次使用、绑定），Router 只
+// 维护 token → handler 的进程内映射和平台交互 ID 去重。handler 是进程内的，
+// 重启后不会自动恢复；记录本身仍然保留。
+type Router struct {
+	registry *Registry
+	log      *slog.Logger
+	now      func() time.Time
+	tenant   string
+	platform string
+	account  string
+
+	dedupTTL time.Duration
+	maxDedup int
+
+	mu        sync.Mutex
+	handlers  map[string]handlerEntry
+	seen      map[string]time.Time
+	nextSweep time.Time
+	closed    bool
+}
+
+// NewRouter 创建 Router。
+func NewRouter(opts Options) *Router {
+	registry := opts.Registry
+	if registry == nil {
+		registry = NewRegistry(opts.Store)
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	log := opts.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	dedupTTL := opts.DedupTTL
+	if dedupTTL <= 0 {
+		dedupTTL = DefaultDedupTTL
+	}
+	maxDedup := opts.MaxDedup
+	if maxDedup <= 0 {
+		maxDedup = MaxDedupEntries
+	}
+	return &Router{
+		registry: registry,
+		log:      log,
+		now:      now,
+		tenant:   opts.Tenant,
+		platform: opts.Platform,
+		account:  opts.Account,
+		dedupTTL: dedupTTL,
+		maxDedup: maxDedup,
+		handlers: make(map[string]handlerEntry),
+		seen:     make(map[string]time.Time),
+	}
+}
+
+// Registry 返回底层注册表。
+func (r *Router) Registry() *Registry { return r.registry }
+
+// Logger 返回诊断日志器。
+func (r *Router) Logger() *slog.Logger { return r.log }
+
+// Register 把 handler 绑定到已注册的 token；handler 为 nil 时解除绑定。
+//
+// 低层 API 不写记录：token 必须已经由 Registry.Register 或 RegisterInteraction
+// 持久化。handler 的进程内生命周期由调用方负责（Unregister/Close），
+// RegisterInteraction 会自动按记录 TTL 清理。
+func (r *Router) Register(token string, h Handler) {
+	if r == nil || token == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if h == nil {
+		delete(r.handlers, token)
+		return
+	}
+	r.handlers[token] = handlerEntry{handler: h}
+}
+
+// Unregister 解除 token 的 handler 绑定。
+func (r *Router) Unregister(token string) {
+	if r == nil || token == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.handlers, token)
+	r.mu.Unlock()
+}
+
+// Close 释放全部 handler 与去重状态；之后的 Route 不再命中任何 token。
+func (r *Router) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.closed = true
+	r.handlers = make(map[string]handlerEntry)
+	r.seen = make(map[string]time.Time)
+	r.mu.Unlock()
+}
+
+// RegisterInteraction 持久化一条记录并绑定 handler，返回按钮使用的 token。
+//
+// 实现 engine.InteractionService；插件通常通过 engine.Context.OnInteraction
+// 间接调用。spec.Chat/User 为空时使用 ev 中的会话/发送者，保证按钮只能由
+// 发起人点击。
+func (r *Router) RegisterInteraction(ctx context.Context, ev event.Event, spec engine.InteractionSpec, h engine.InteractionHandler) (string, error) {
+	if r == nil {
+		return "", errors.New("interaction: router is nil")
+	}
+	if h == nil {
+		return "", errors.New("interaction: handler is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ttl := spec.TTL
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	rec := Record{
+		Tenant:    firstNonEmpty(r.tenant, ev.Tenant),
+		Platform:  firstNonEmpty(r.platform, ev.Platform),
+		Account:   firstNonEmpty(r.account, ev.Account),
+		Chat:      firstNonEmpty(spec.Chat, ev.Chat.ID),
+		User:      firstNonEmpty(spec.User, ev.Sender.ID),
+		Handler:   spec.Handler,
+		Payload:   spec.Payload,
+		Expires:   r.now().Add(ttl),
+		SingleUse: spec.SingleUse,
+	}
+	stored, err := r.registry.Register(ctx, rec)
+	if err != nil {
+		return "", err
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return "", errors.New("interaction: router is closed")
+	}
+	r.handlers[stored.Token] = handlerEntry{handler: Handler(h), expires: stored.Expires}
+	r.sweepLocked(r.now())
+	r.mu.Unlock()
+	return stored.Token, nil
+}
+
+// DispatchInteraction 实现 engine.InteractionService。
+func (r *Router) DispatchInteraction(c *engine.Context) (bool, error) {
+	res, err := r.Route(c)
+	return res.Handled, err
+}
+
+// Route 路由一次交互事件并返回结构化结果。
+//
+// 未知/过期/错用户/错会话/重放/重复投递都只体现在 Result.Outcome 里，
+// 返回的 error 只表示 handler 失败或存储故障——调用方不应把“用户点错”当成
+// 事件处理失败。
+func (r *Router) Route(c *engine.Context) (Result, error) {
+	if r == nil || c == nil {
+		return Result{Outcome: OutcomeIgnored}, nil
+	}
+	ev := c.Event()
+	if ev.Kind != event.KindInteraction {
+		return Result{Outcome: OutcomeIgnored}, nil
+	}
+	token := TokenFromEvent(ev)
+	if token == "" {
+		return Result{Outcome: OutcomeNoToken}, nil
+	}
+	ctx := c.Context()
+	rec, err := r.registry.Get(ctx, token)
+	if err != nil {
+		return Result{Outcome: outcomeOf(err), Token: token, Err: err}, nil
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return Result{Outcome: OutcomeNoHandler, Token: token, Record: rec, Err: ErrNoHandler}, nil
+	}
+	id := InteractionID(ev)
+	if !r.claim(id) {
+		return Result{Outcome: OutcomeDuplicate, Token: token, Record: rec}, nil
+	}
+	claim := Claim{Chat: ev.Chat.ID, User: ev.Sender.ID, InteractionID: id}
+	r.mu.Lock()
+	entry, ok := r.handlers[token]
+	if ok && !entry.expires.IsZero() && !r.now().Before(entry.expires) {
+		delete(r.handlers, token)
+		ok = false
+	}
+	r.mu.Unlock()
+	if !ok {
+		// 记录有效但当前进程没有闭包（重启/其它实例/并发消费后已被移除）：
+		// 重读记录再校验，避免把“刚被并发消费”误报成 no_handler。
+		if fresh, err := r.registry.Get(ctx, token); err == nil {
+			rec = fresh
+		}
+		if err := r.registry.Check(rec, claim); err != nil {
+			return Result{Outcome: outcomeOf(err), Token: token, Record: rec, Err: err}, nil
+		}
+		return Result{Outcome: OutcomeNoHandler, Token: token, Record: rec, Err: ErrNoHandler}, nil
+	}
+	consumed, err := r.registry.Consume(ctx, token, claim)
+	if err != nil {
+		return Result{Outcome: outcomeOf(err), Token: token, Record: consumed, Err: err}, nil
+	}
+	if consumed.SingleUse {
+		r.Unregister(token)
+	}
+	value := consumed.Payload
+	if value == "" {
+		value = token
+	}
+	result := Result{Handled: true, Outcome: OutcomeHandled, Token: token, Value: value, Record: consumed}
+	if err := entry.handler(c, value); err != nil {
+		result.Outcome = OutcomeFailed
+		result.Err = err
+		return result, fmt.Errorf("interaction: handler for token %s: %w", token, err)
+	}
+	return result, nil
+}
+
+// claim 记录平台交互 ID；重复投递返回 false。
+func (r *Router) claim(id string) bool {
+	if id == "" {
+		return true
+	}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	if at, ok := r.seen[id]; ok && now.Sub(at) < r.dedupTTL {
+		return false
+	}
+	if len(r.seen) >= r.maxDedup {
+		r.sweepLocked(now)
+	}
+	if len(r.seen) >= r.maxDedup {
+		// 仍然满：整体重建，宁可漏掉一次去重也不能无界增长。
+		r.seen = make(map[string]time.Time)
+	}
+	r.seen[id] = now
+	return true
+}
+
+// sweepLocked 清理过期的 handler 与去重项；调用方必须持有 r.mu。
+func (r *Router) sweepLocked(now time.Time) {
+	if !r.nextSweep.IsZero() && now.Before(r.nextSweep) {
+		return
+	}
+	r.nextSweep = now.Add(sweepInterval)
+	for token, entry := range r.handlers {
+		if !entry.expires.IsZero() && !now.Before(entry.expires) {
+			delete(r.handlers, token)
+		}
+	}
+	for id, at := range r.seen {
+		if now.Sub(at) >= r.dedupTTL {
+			delete(r.seen, id)
+		}
+	}
+}
+
+func outcomeOf(err error) Outcome {
+	switch {
+	case errors.Is(err, ErrExpired):
+		return OutcomeExpired
+	case errors.Is(err, ErrWrongUser):
+		return OutcomeWrongUser
+	case errors.Is(err, ErrWrongChat):
+		return OutcomeWrongChat
+	case errors.Is(err, ErrReplayed):
+		return OutcomeReplayed
+	case errors.Is(err, ErrNoHandler):
+		return OutcomeNoHandler
+	default:
+		return OutcomeUnknown
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}

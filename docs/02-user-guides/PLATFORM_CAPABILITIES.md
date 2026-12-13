@@ -30,7 +30,7 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | `Ephemeral` | 是否支持仅调用者可见 |
 | `Shardable` | 是否支持平台级 shard |
 | `Passive` | 被动回复窗口（`MaxAge`/`MaxReplies`） |
-| `AckDeadline` | 平台要求 ack 的截止时间 |
+| `AckDeadline` | 平台要求 ack 的截止时间（Discord 3s、企业微信 5s；对应 `transport.InteractionAcker`） |
 
 ## 平台摘要
 
@@ -53,9 +53,12 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 2. 对 `ErrNotSupported` 做降级（文本/忽略），不要把它当成致命错误。
 3. 媒体上传前检查 `MediaUpload`/`MaxMediaBytes`；需要主动拉取时检查 `MediaResolver`。
 4. 分片/多 source 场景检查 `Shardable` 与 `Source.Shard()`。
+5. 交互按钮用 `engine.Context.OnInteraction`/`interaction.AwaitChoice`，不要解析原始文本；
+   `AckDeadline > 0` 的平台由 runtime 在业务处理前调用 `transport.InteractionAcker`。
 
 ## 相关
 
+- [交互回调与按钮路由](../04-operations/INTERACTIONS.md)
 - [transport/capabilities.go](https://github.com/KomeiDiSanXian/remilia/blob/master/transport/capabilities.go)
 - [transport/management.go](https://github.com/KomeiDiSanXian/remilia/blob/master/transport/management.go)
 - [v2 内置插件](../v2/builtin-plugins.md)

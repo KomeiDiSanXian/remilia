@@ -401,6 +401,9 @@ func discordGatewayAdapter() Adapter {
 			return a, nil
 		},
 		Decode: []Fixture{discordGroupFixture},
+		Unverified: []Unverified{
+			{"ack_deadline", "Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
+		},
 	}
 }
 
@@ -423,6 +426,9 @@ func discordInteractionsAdapter() Adapter {
 			return a, nil
 		},
 		Decode: []Fixture{discordInteractionFixture},
+		Unverified: []Unverified{
+			{"ack_deadline", "Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
+		},
 	}
 }
 
@@ -561,6 +567,7 @@ func wechatWSAdapter() Adapter {
 		Decode: []Fixture{wechatGroupFixture},
 		Unverified: []Unverified{
 			{"passive_window", "被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期"},
+			{"ack_deadline", "企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
 	}
 }
@@ -587,6 +594,7 @@ func wechatWebhookAdapter() Adapter {
 		Decode: []Fixture{wechatGroupFixture},
 		Unverified: []Unverified{
 			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期"},
+			{"ack_deadline", "企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
 	}
 }

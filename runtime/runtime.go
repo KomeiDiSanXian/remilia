@@ -69,6 +69,16 @@ type Config struct {
 	Dependencies func() []plugin.DependencyStatus
 	// DeadLetter 持久化 handler 错误（可选）；返回错误只上报，不阻断。
 	DeadLetter func(context.Context, event.Event, error) error
+	// InteractionAcker 覆盖交互事件的平台 ACK（#235）。
+	//
+	// nil 时按 Sources 顺序查找实现 transport.InteractionAcker 的适配器，再
+	// 尝试 Codec。ACK 在 engine 分发之前执行，业务处理保持异步。
+	InteractionAcker transport.InteractionAcker
+	// AckTimeout 是单次平台 ACK 的超时上限；<=0 时使用 2s。
+	//
+	// Discord 的截止时间是 3 秒、企业微信是 5 秒；ACK 本身必须很快，慢 ACK
+	// 只会上报错误，不会阻塞后面的业务处理超过这个上限。
+	AckTimeout time.Duration
 
 	OnError func(error)
 }
@@ -138,6 +148,8 @@ type Runtime struct {
 	// stopping 表示 Start 失败清理或 Stop 已开始，source 退出不算故障（#267）。
 	stopping bool
 	health   healthState
+	// acker 是交互事件平台 ACK 的实现（#235）；nil 表示平台无需/不支持。
+	acker transport.InteractionAcker
 
 	// drainMu 串行化 Drain 调用，允许 ctx 超时后重试同一次 drain（#236）。
 	drainMu       sync.Mutex
@@ -175,9 +187,31 @@ func New(cfg Config) (*Runtime, error) {
 	if cfg.DispatchQueueSize <= 0 {
 		cfg.DispatchQueueSize = 1024
 	}
-	r := &Runtime{cfg: cfg}
+	if cfg.AckTimeout <= 0 {
+		cfg.AckTimeout = 2 * time.Second
+	}
+	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg)}
 	r.epoch.Store(cfg.Epoch)
 	return r, nil
+}
+
+// resolveInteractionAcker 返回交互平台 ACK 的实现。
+//
+// 显式配置优先；否则按 Sources 顺序发现，最后尝试 Codec（嵌入式场景常把
+// 适配器同时当作 Codec）。适配器不实现 transport.InteractionAcker 时返回 nil。
+func resolveInteractionAcker(cfg Config) transport.InteractionAcker {
+	if cfg.InteractionAcker != nil {
+		return cfg.InteractionAcker
+	}
+	for _, src := range cfg.Sources {
+		if acker, ok := src.(transport.InteractionAcker); ok {
+			return acker
+		}
+	}
+	if acker, ok := cfg.Codec.(transport.InteractionAcker); ok {
+		return acker
+	}
+	return nil
 }
 
 // Account 返回账号标识。
@@ -774,6 +808,9 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			return
 		}
 	}
+	// 交互事件先完成平台 ACK，再进入 engine；业务处理在 chat worker 中异步
+	// 执行，慢 handler 不会拖过 Discord/企业微信的截止时间（#235）。
+	r.ackInteraction(ctx, e)
 	// chatCtx 上原本挂有 emitter；span ctx 来自 sourceCtx，排队前显式补回，
 	// 避免 Engine.Process 在 chat worker 里拿到 nil emitter。
 	//
@@ -853,6 +890,34 @@ func (r *Runtime) failHandler(ctx context.Context, e event.Event, err error) err
 func (r *Runtime) report(err error) {
 	if err != nil && r.cfg.OnError != nil {
 		r.cfg.OnError(err)
+	}
+}
+
+// ackInteraction 在 engine 分发之前给交互事件一个有限的平台 ACK 窗口。
+//
+// ACK 错误只上报、不阻断：交互事件已经持久化在 spool，业务 handler 仍然会
+// 执行；平台侧超时由适配器/运维告警处理。
+func (r *Runtime) ackInteraction(ctx context.Context, ev event.Event) {
+	if r.acker == nil || ev.Kind != event.KindInteraction {
+		return
+	}
+	timeout := r.cfg.AckTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.acker.AckInteraction(ackCtx, ev) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			r.report(fmt.Errorf("runtime: ack interaction: %w", err))
+		}
+	case <-ackCtx.Done():
+		// 适配器不响应 ctx 时也不能拖住 dispatch 循环；goroutine 会随平台
+		// 请求结束自行退出，错误统一上报。
+		r.report(fmt.Errorf("runtime: ack interaction: %w", ackCtx.Err()))
 	}
 }
 

@@ -120,19 +120,32 @@ if v, ok := pctx.Config["greeting"].(string); ok && v != "" {
 
 配置键是 `plugins.<manifest-name>`；没有 typed schema（#180）。类型断言失败时用默认值。
 
-## 7. 发一条带按钮/卡片的回复
+## 7. 发一条带按钮/卡片的回复并接收点击
 
 ```go
+token, err := c.OnInteractionChoice("yes", func(ic *engine.Context, value string) error {
+    return ic.Reply(event.Segment{Type: event.SegmentText, Text: "已选择：" + value})
+}, 5*time.Minute)
+if err != nil {
+    return err
+}
 return c.Emit(effect.ActionSend, effect.Message{
     Segments: []event.Segment{{Type: event.SegmentText, Text: "请选择"}},
     Buttons: []effect.Button{
-        {ID: "yes", Label: "是", Style: effect.ButtonPrimary},
-        {ID: "no", Label: "否"},
+        {ID: token, Label: "是", Style: effect.ButtonPrimary},
     },
 })
 ```
 
-不支持的平台会降级；按钮回调路由仍是 #235（计划中），当前需要自行处理 `KindInteraction`。
+`OnInteractionChoice` 返回一次性 token（默认 10 分钟），点击后框架按 token
+校验会话/用户/TTL 并把业务值交给 handler。多步选择用
+`interaction.AwaitChoice` 直接写回 FSM 会话，不支持按钮的平台用
+`Buttons: false` 发送 `1/2/3` 文本兜底并由 `interaction.ApplyTextChoice` 解析。
+完整生命周期、ACK 截止时间与错误语义见
+[交互回调与按钮路由](../04-operations/INTERACTIONS.md)。
+
+不支持的平台会降级；`builtin/interactions` 必须启用，否则
+`OnInteraction` 返回 `engine.ErrInteractionServiceMissing`。
 
 ## 相关
 

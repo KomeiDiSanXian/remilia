@@ -965,6 +965,9 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		Buttons:       interactions,
 		Embeds:        true,
 		Ephemeral:     interactions,
+		// #235：Discord 要求交互在 3 秒内 ACK；入站路径已发送 deferred 响应，
+		// 这里声明截止时间，供 runtime/运维诊断。
+		AckDeadline: 3 * time.Second,
 		// #278：只有 gateway 支持分片；interactions（webhook）模式没有 shard。
 		Shardable: a.cfg.Mode == "gateway",
 	}

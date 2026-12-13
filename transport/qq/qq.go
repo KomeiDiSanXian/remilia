@@ -607,6 +607,16 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		} `json:"author"`
 		Attachments []inboundAttachment `json:"attachments"`
 		MsgElements []msgElement        `json:"msg_elements"`
+		// #235：INTERACTION_CREATE 的按钮回调数据在 data.resolved 中。
+		Data struct {
+			Type     int `json:"type"`
+			Resolved struct {
+				ButtonData string `json:"button_data"`
+				ButtonID   string `json:"button_id"`
+				MessageID  string `json:"message_id"`
+				UserID     string `json:"user_id"`
+			} `json:"resolved"`
+		} `json:"data"`
 	}
 	if err := jsonx.Unmarshal(dataRaw, &data); err != nil {
 		return event.Event{}, err
@@ -692,6 +702,18 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			ev.Chat.IsGroup = true
 		} else if ev.Chat.ID != "" {
 			ev.Chat.IsDM = true
+		}
+		// #235：按钮点击的回调数据在 data.resolved；写入文本段与 Extra，供
+		// 框架按 token 路由，插件不再需要解析原始 payload。
+		buttonData := firstNonEmpty(data.Data.Resolved.ButtonData, data.Data.Resolved.ButtonID)
+		if buttonData != "" {
+			ev.Segments = append(ev.Segments, event.Segment{
+				Type: event.SegmentText,
+				Text: buttonData,
+				Extra: map[string]jsonx.RawMessage{
+					"button_data": jsonx.RawMessage(strconv.Quote(buttonData)),
+				},
+			})
 		}
 	case "C2C_MSG_REJECT", "GROUP_MSG_REJECT":
 		ev.Kind = event.KindMsgPermission
