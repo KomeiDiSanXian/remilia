@@ -67,11 +67,21 @@
 - **QQ 富消息（#183）**：`effect.Message` 新增 `Markdown`/`ARK`/`ReactionRemove` 与统一文本降级；QQ 官方 Markdown/ARK 映射、超长/非法降级、频道表情回应、素材库上传/列表/删除；新增 `Markdown/ARK/Materials/ChannelReactions` 能力位。
 - **出站流式回复（#184）**：`effect.Message.Stream{ID,Seq,Final}` 与 `Context.Stream/StreamTo`，分片采用累计快照语义；企业微信长连接映射 `msgtype=stream`（`stream.id`/`finish`），乱序缓冲、重复忽略、失败可重试、Final 不被中间失败阻塞；无流能力的平台自动降级为“仅 Final 全文”，新增 `Capabilities.Stream`。
 - **适配器一致性套件（#240）**：新增 `transport/conformance` 离线套件（8 平台/12 模式），校验声明的动作与能力位是否有真实编码路径、管理接口与 typed `ErrNotSupported`、每模式解码 fixture 与被动回复往返；`cmd/transport-matrix` 生成 `docs/notes/44-capability-matrix.md`，CI 运行套件并在矩阵漂移时失败。
+- **WASM 插件运行时（#186）**：`plugin/wasm`（wazero）实现 `alloc`/`handle` ABI、`host_log`/`host_now`、内存/超时/响应/模块大小限制、信任策略校验与 `external_plugins` 配置；`SourceProcess` 明确拒绝；Setup 注册事件 matcher 并把 guest 效果映射到 engine（Markdown/ARK/Forward/Stream/Buttons 等）；`pluginlint` 与文档更新。
+- **账号 drain 与 placement（#236）**：`Runtime.Drain`/`Manager.Drain|DrainAll` 状态机（停摄入→排空 chats/spool/outbox→立即释放 lease，不等 TTL）、`remilia drain` CLI、admin drain endpoint、placement 标签/亲和/容量、drain/handover 指标；updater 通过 `ServiceDraining` 拒绝更新。
+- **QoS 与配额（#241）**：Redis outbox 平滑加权轮询（有界饥饿）、按账号令牌桶/日配额（wait/reject + 503）、interactive/bulk 4:1 调度、队列年龄/限流指标、`qos` 配置与 #210 回归测试。
+- **出站事件订阅（#237）**：`egress` 包，HMAC+timestamp 签名 webhook（密钥轮换）、订阅过滤、重试/退避/DLQ、有界队列与丢弃策略、`remilia-dlq -egress-*`、可选 Redis Stream 后端与指标；egress 故障不影响入口与发送。
+- **媒体缓存（#238）**：`media` 内容寻址存储（sha256 分片）、LRU/TTL/大小限制/GC、可选 AES-GCM、上传缓存与 Satori/WeChat 端到端复用、`MediaHash` 引用、指标；WAL/outbox 不写媒体字节。
+- **跨平台身份图（#234）**：opt-in `identity` 图（租户隔离、CAS、一次性 link code、`/link` 命令、admin bind/unlink/erase、审计），permission/moderation 共享 subject 角色与警告；默认关闭，不影响账号级行为。
+- **交互与回调路由（#235）**：`interaction` token 持久化 + CAS 单次消费、`OnInteraction`/`AwaitChoice`、`builtin/interactions`、Discord/Telegram/QQ/Satori 按钮路径、transport ACK 先于业务处理、文本回退与重放/越权拒绝。
+- **管理写 API（#187）**：RBAC（viewer/operator/owner）、plugin/FSM/job/drain/config reload 端点、`Idempotency-Key` 重放/冲突、审计 JSONL + `/api/v1/logs`、pprof owner 限制；文档记录 headless-first GUI 决策。
+- **AI 路径（#188）**：`ai` 包（OpenAI 兼容/echo provider、工具授权、MCP HTTP、BM25 知识库）、`builtin/ai` `/ai` 命令、messagelog 历史上下文、流式回复、工具调用审计、v1 知识库导入与迁移门禁。
 
 ### 修复
 
 - **v2 审计修复（#194–#230）**：修复 QQ/Milky/OneBot/Satori/Discord/Telegram/企业微信事件解析与去重、WAL/outbox 持久化与回收、FSM 缓存一致性、engine Context/索引匹配、权限作用域、ACL、插件 reload、DLQ 启动等问题，并补齐回归测试。
 - **v2 第二轮审计修复（#181、#228、#247、#256–#285）**：修复 `chat-admin` 跨会话写全局配置、`/stats` 跨会话泄露、importer 权限扩展/ACL 白名单/重跑、权限并发持久化、WAL 回收空洞、Runtime 排空丢失回复、fileoutbox/Redis Stream 关闭与保留、source 健康、QQ/Milky/Satori mention 与票据、Discord 交互、FSM 代数 CAS、state 后端一致性、Makefile/控制面等问题；补齐对应回归测试与性能/迁移文档。
+- **v2 第三轮审计修复（#305–#308、#314）**：Redis spool 继承 lease 凭据、插件必需依赖闭包在 enable/reload 时校验、denied 路径遵守 `Block()`、同 scope 依赖重载后刷新引用、antispam/keywordfilter 改为条件 `Block()`；`TestRuntimeTracePropagation` 的时序抖动仍由 #333 跟踪。
 - **权限模型**：群主/群管理员不再获得账号级 `admin`，仅禁言/踢人等真正会话内命令使用 `chat-admin`；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 等账号级状态命令保持 `admin`，直到按会话存储落地（#259）。账号级命令仍需配置的 owner/admin 或显式授权。
 - `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
 
