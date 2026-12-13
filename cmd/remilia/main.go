@@ -106,11 +106,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// #285：--check 和启动都拒绝没有对应 manifest 的 plugins.* 配置；
-	// 历史别名（plugins.lang -> i18n）已在 LoadConfig 中归一化。
-	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
-		return err
-	}
 	// #239：启动（含 --check）即加载 plugins.trust 与 lockfile；lockfile
 	// 缺失或签名配置非法时快速失败，而不是等到第一次加载外部插件。
 	trustPolicy, err := cfg.PluginTrustPolicy()
@@ -119,6 +114,17 @@ func run() error {
 	}
 	if trustPolicy != nil {
 		registry.SetTrustPolicy(trustPolicy)
+	}
+	// #186：external_plugins 声明的是 WASM 外部插件；注册发生在信任策略
+	// 生效之后、ValidatePluginNames 之前，这样 plugins.<name> 也能引用外部
+	// 插件。加载失败会带插件名/路径/信任错误中止启动。
+	if err := cfg.RegisterExternalPlugins(registry, nil); err != nil {
+		return err
+	}
+	// #285：--check 和启动都拒绝没有对应 manifest 的 plugins.* 配置；
+	// 历史别名（plugins.lang -> i18n）已在 LoadConfig 中归一化。
+	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
+		return err
 	}
 	if *check {
 		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d logging=%s/%s reload=%t)",

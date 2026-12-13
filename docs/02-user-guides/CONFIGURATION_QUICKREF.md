@@ -22,6 +22,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `dlq` | handler 死信日志：`enabled`、`dir` |
 | `i18n` | locale bundle：`dir`、`fallback` |
 | `plugins` | 插件配置 map；键是插件 manifest 名 |
+| `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`（#186） |
 | `ha` | `mode`、`profile`、`cluster_leader`、`lease`、`spool`、`outbox` |
 
 ## 账号

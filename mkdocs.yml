@@ -73,6 +73,8 @@ nav:
   - v2 插件开发:
       - 插件开发指南: v2/plugin-development.md
       - 插件 API 参考: v2/plugin-api.md
+      - WASM 运行时: 06-plugins/WASM_RUNTIME.md
+      - WASM 插件开发: 06-plugins/wasm-plugin-development.md
       - 命令系统: v2/command-system.md
       - Cookbook: 07-cookbook/COOKBOOK.md
   - v2 内置插件: v2/builtin-plugins.md
@@ -103,4 +105,3 @@ nav:
       - 设计笔记索引: notes/README.md
       - v1 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
       - v1 链路追踪: 02-user-guides/tracing.md
-      - v1 WASM: 06-plugins/wasm-plugin-development.md

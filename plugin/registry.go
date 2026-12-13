@@ -31,7 +31,8 @@ func NewRegistry() *Registry {
 // SetTrustPolicy 设置插件供应链信任策略（#239）。
 //
 // policy 为 nil 表示关闭校验。builtin/native 由构建过程信任，注册时始终
-// 绕过验签；wasm/process 在策略存在时必须在 lockfile 中有匹配条目。
+// 绕过验签；wasm 在策略存在时必须在 lockfile 中有匹配条目（process 已被
+// Manifest 校验拒绝）。
 func (r *Registry) SetTrustPolicy(policy *trust.Policy) {
 	r.mu.Lock()
 	r.trust = policy
@@ -45,7 +46,7 @@ func (r *Registry) TrustPolicy() *trust.Policy {
 	return r.trust
 }
 
-// Verify 在加载外部插件代码（wasm/process）之前校验 manifest、artifact 与
+// Verify 在加载外部插件代码（当前只有 wasm）之前校验 manifest、artifact 与
 // lockfile 签名。builtin/native 直接返回 nil。
 //
 // 这是 #186 的加载门禁：校验失败时调用方不得实例化或执行外部代码。
@@ -76,7 +77,7 @@ func (r *Registry) Verify(desc *Descriptor, artifact []byte) error {
 // Register 注册一个工厂；会调用一次工厂校验 Manifest（工厂必须无副作用）。
 //
 // 注册阶段会快速失败：Manifest 组合非法、依赖声明语法错误（含版本约束）、
-// ConfigSchema 定义非法都会直接返回错误。配置了信任策略时，wasm/process
+// ConfigSchema 定义非法都会直接返回错误。配置了信任策略时，wasm
 // 还会按 lockfile 校验 manifest 签名；artifact 字节的校验在 Registry.Verify
 // 或加载器执行前完成（注册阶段拿不到制品）。
 func (r *Registry) Register(f Factory) error {

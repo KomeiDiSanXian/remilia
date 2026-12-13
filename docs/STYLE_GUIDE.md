@@ -21,7 +21,7 @@
 ```
 
 ```markdown
-> **状态：计划中**（对应 #186；当前 Manifest 只声明 WASM/process，Host 仍执行 Go factory）
+> **状态：计划中**（对应 #188；当前只有 Manifest 声明，运行时尚未实现）
 ```
 
 ```markdown

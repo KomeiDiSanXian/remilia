@@ -5,7 +5,7 @@
 //     manifest 漂移，运行期用它拒绝被替换的制品。
 //   - 签名覆盖 domain、插件标识与 manifest/artifact 两个哈希；签名只放在
 //     lockfile 中，插件目录本身无需附带签名文件。
-//   - builtin/native 由构建过程信任，不要求签名；wasm/process 属于外部代码，
+//   - builtin/native 由构建过程信任，不要求签名；wasm 属于外部代码，
 //     在加载前必须通过 Registry.Verify 或 Registry.Register 的信任策略检查。
 //   - 密钥撤销优先于信任列表：被撤销的 key id 即使仍在 keys 中也会被拒绝，
 //     这样轮换时可以保留旧公钥验证历史 lockfile，同时禁止旧私钥继续签名。
@@ -40,7 +40,7 @@ const (
 	SourceProcess = "process"
 )
 
-// 可被 errors.Is 识别的失败原因；调用方（如 #186 的 WASM/进程加载器）
+// 可被 errors.Is 识别的失败原因；调用方（如 plugin/wasm 加载器）
 // 可以据此决定是拒绝加载还是提示配置错误。
 var (
 	// ErrUnsigned 表示外部插件缺少签名。

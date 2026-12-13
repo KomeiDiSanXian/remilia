@@ -19,7 +19,7 @@ type Manifest struct {
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 必须是 `IsolationProcess`。
+`Validate()` 校验 name/scope/source/isolation 组合。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
 
 ## plugin.Descriptor / Factory
 
@@ -142,8 +142,8 @@ plugin.ScopeCluster  // cluster
 
 plugin.SourceBuiltin // builtin
 plugin.SourceNative  // native
-plugin.SourceWASM    // wasm（运行时未实现，#186）
-plugin.SourceProcess // process（运行时未实现，#186）
+plugin.SourceWASM    // wasm（plugin/wasm 沙箱运行时）
+plugin.SourceProcess // process（未实现；Validate 拒绝，使用 wasm）
 
 plugin.IsolationInProc
 plugin.IsolationSandbox

@@ -37,9 +37,29 @@ type Config struct {
 	Admin         AdminConfig               `yaml:"admin"`
 	Observability ObservabilityConfig       `yaml:"observability"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
+	// ExternalPlugins 声明通过 plugin/wasm 加载的外部 WASM 插件（#186）。
+	// 这里只描述定位信息；Manifest 的 source/isolation 由加载器固定为
+	// wasm/sandbox，避免配置绕过运行时校验。
+	ExternalPlugins []ExternalPluginConfig `yaml:"external_plugins"`
 	// PluginTrust 对应 plugins.trust（#239）。该键是保留名，不是插件配置，
 	// 在 ParseConfig 中从 Plugins 提取后单独校验。
 	PluginTrust trust.Config `yaml:"-"`
+}
+
+// ExternalPluginConfig 是一个外部 WASM 插件的配置项。
+//
+// 必须提供 name 与 path；version 默认 0.0.0（配置了 plugins.trust 时必须与
+// 签名用的 manifest 版本一致），scope 默认 account（事件桥接需要 Host 提供
+// engine），events 默认 group_message/private_message/guild_message/interaction。
+// 沙箱资源限制使用 plugin/wasm 的默认值，需要覆盖时通过编程方式传入 wasm.Options。
+type ExternalPluginConfig struct {
+	Name    string `yaml:"name"`
+	Path    string `yaml:"path"`
+	Version string `yaml:"version"`
+	Scope   string `yaml:"scope"`
+	// Events 是投递给 guest 的事件类型；空表示默认的
+	// group_message/private_message/guild_message/interaction。
+	Events []string `yaml:"events"`
 }
 
 // LoggingConfig 是进程日志配置。
@@ -621,6 +641,9 @@ func (c *Config) ValidatePluginNames(known []string) error {
 func (c *Config) validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("config: unsupported version %d", c.Version)
+	}
+	if err := c.validateExternalPlugins(); err != nil {
+		return err
 	}
 	switch c.HA.Mode {
 	case "standalone", "process", "node":

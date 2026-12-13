@@ -54,7 +54,8 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 
 ### 支持 WASM / AI / Dashboard 吗？
 
-- WASM/process：只有 Manifest 声明，运行时未实现（#186）。
+- WASM：已实现 `plugin/wasm`（wazero 沙箱、JSON ABI、`external_plugins` 配置）；见 [WASM 运行时](06-plugins/WASM_RUNTIME.md)。
+- process：未实现，`SourceProcess` 会被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）。
 - AI/MCP/Knowledgebase：未移植（#188）。
 - 写 API/Dashboard：未实现（#187）；当前 admin 只读。
 

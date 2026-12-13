@@ -1,380 +1,225 @@
-# WASM 插件开发指南
+# WASM 插件开发指南（v2）
 
-> **状态：计划中（v1 文档）**。v2 目前只有 `plugin.Manifest` 的 WASM/process 声明，`plugin/wasm` 运行时尚未实现（#186）。
-> 本文描述 v1 的 wazero ABI，不能直接用于 v2。v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)。
+> **状态：当前**（framework v2.0.0 起；实现 #186）
+> **适用版本**：ABI v1（请求/响应 `schema: 1`）
+> **最后更新**：2026-12-13
 
-> **最后更新**: 2026-05-20  
-> **适用版本**: ABI v2
+本文是 v2 的 WASM 插件开发入口：ABI 细节、沙箱限制、生命周期、信任与运维配置
+见 [WASM 运行时](WASM_RUNTIME.md)。v1 的 TLV ABI 和 `plugin_handle` 命名不再
+适用，v1 插件需要按本文重新编译。
 
----
+## 0. 先确认运行时边界
 
-## 概述
+- 只支持 **WASM**。`source: process` 会被 `plugin.Manifest.Validate` 直接拒绝：
+  `process runtime not implemented (use wasm)`。
+- Manifest 必须是 `APIVersion: "v2"`、`Source: plugin.SourceWASM`、
+  `Isolation: plugin.IsolationSandbox`。
+- 默认禁止 WASI 与其他导入；guest 只能导入 `remilia_host.host_log` 和
+  `remilia_host.host_now`。
 
-Remilia 支持通过 **WebAssembly (WASM)** 运行第三方插件，实现语言无关的插件扩展。
-WASM 插件在 **wazero** 沙箱中运行，与宿主进程内存隔离，通过明确定义的 ABI 进行通信。
+## 1. 最小 ABI
 
-### 架构示意
+guest 必须导出：
 
-```
-┌───────────────────────────────────────────────────┐
-│                    Host (Go)                        │
-│  ┌──────────┐  ┌──────────┐  ┌──────────────────┐  │
-│  │  Manager  │  │  Bridge  │  │ HostFuncRegistry │  │
-│  │ (生命周期) │  │ (事件桥接) │  │ (宿主函数)       │  │
-│  └─────┬────┘  └────┬─────┘  └────────┬─────────┘  │
-│        │            │                  │            │
-│  ┌─────▼────────────▼──────────────────▼──────────┐ │
-│  │                Runtime (wazero)                 │ │
-│  │   ┌─────────────────────────────────────────┐   │ │
-│  │   │           WASM Sandbox                   │   │ │
-│  │   │  ┌──────────────┐  ┌──────────────────┐  │   │ │
-│  │   │  │ plugin_init   │  │ plugin_handle    │  │   │ │
-│  │   │  │ plugin_abi_ver│  │ malloc (可选)    │  │   │ │
-│  │   │  └──────────────┘  └──────────────────┘  │   │ │
-│  │   └─────────────────────────────────────────┘   │ │
-│  └─────────────────────────────────────────────────┘ │
-└───────────────────────────────────────────────────────┘
+| 导出 | 签名 | 作用 |
+|------|------|------|
+| `memory` | 线性内存 | 宿主读写请求/响应 |
+| `alloc` | `(i32) -> i32` | 分配请求缓冲区 |
+| `handle` | `(i32, i32) -> i64` | 处理 JSON 请求，返回 `(outPtr<<32)|outLen` |
+
+请求：
+
+```json
+{"schema":1,"op":"event","event":{"schema":1,"id":"...","dedup_key":"...","tenant":"default","platform":"onebot","account":"10001","kind":"group_message","occurred_at":"...","received_at":"...","chat":{"id":"20002"},"sender":{"id":"30003"},"segments":[{"type":"text","text":"ping"}]}}
 ```
 
----
+响应：
 
-## ABI 合约
-
-### WASM 模块必须导出
-
-| 导出函数 | 签名 | 说明 |
-|----------|------|------|
-| `plugin_init` | `() → i32` | 初始化。返回 `0` 表示成功，非零表示错误 |
-| `plugin_handle` | `(ptr: i32, len: i32) → (ptr: i32, len: i32)` | 处理事件。优先多值返回，回退 `i64` 编码。返回 `(0,0)` 表示无回复 |
-
-### WASM 模块可选导出
-
-| 导出函数 | 签名 | 说明 |
-|----------|------|------|
-| `malloc` | `(size: i32) → i32` | 宿主分配事件写入内存。未导出时使用固定通信区 |
-| `plugin_abi_version` | `() → i32` | 声明插件兼容的 ABI 版本，当前为 `2` |
-| `plugin_metadata` | `() → (ptr: i32, len: i32)` | TLV 编码的插件元数据 |
-
-### 宿主模块导入
-
-所有宿主函数通过模块 `remilia_host` 导入：
-
-| 导入函数 | 签名 | 说明 |
-|----------|------|------|
-| `log` | `(ptr: i32, len: i32) → i64` | 日志输出 |
-| `get_config` | `(ptr: i32, len: i32) → i64` | 读取插件配置（TLV 参数 `k`=key，TLV 返回值 `v`=value） |
-| `storage_get` | `(ptr: i32, len: i32) → i64` | 读取持久化存储（TLV 参数 `k`=key，TLV 返回值 `v`=value） |
-| `storage_set` | `(ptr: i32, len: i32) → i64` | 写入持久化存储（TLV 参数 `k`=key, `v`=value） |
-| `__host_abi_version` | `(ptr: i32, len: i32) → i64` | 查询宿主 ABI 版本 |
-| `__host_functions` | `(ptr: i32, len: i32) → i64` | 查询可用宿主函数列表（TLV 多键 `f`=function_name） |
-
-### i64 返回值编码
-
-当 WASM 运行时不支持多值返回时，使用 i64 编码：
-```
-i64 = (len << 32) | ptr
-低32位 = ptr，高32位 = len
+```json
+{"schema":1,"effects":[{"action":"send","message":{"segments":[{"type":"text","text":"pong"}]}}],"error":""}
 ```
 
----
+`chat`、`reply_to`、`ordinal`、`shard_key`、`dedup_key`、`id` 可以省略，宿主会
+按事件补齐；`error` 非空时本次调用失败，不会产生任何效果。
 
-## TLV 序列化格式
-
-所有宿主与插件之间的数据交换使用 **TLV**（Type-Length-Value）格式：
-
-```
-[ key_len:ULEB128 ][ key:bytes ][ val_len:ULEB128 ][ val:bytes ]
-[ key_len:ULEB128 ][ key:bytes ][ val_len:ULEB128 ][ val:bytes ]
-...
-```
-
-### 键名约定
-
-| 键 | 用途 | 出现位置 |
-|----|------|----------|
-| `c` | content（消息内容） | 事件 → 插件 |
-| `s` | sender_id | 事件 → 插件 |
-| `p` | platform | 事件 → 插件 |
-| `i` | chat_id | 事件 → 插件 |
-| `t` | chat_type (`group`/`private`) | 事件 → 插件 |
-| `e` | event_id | 事件 → 插件 |
-| `r` | reply（回复文本） | 插件 → 宿主 |
-| `k` | key（存储/配置键名） | 宿主函数参数 |
-| `v` | value（存储/配置值） | 宿主函数参数/返回值 |
-| `E` | error | 插件 → 宿主 |
-
----
-
-## 开发 WASM 插件（TinyGo）
-
-### 环境要求
-
-- [TinyGo](https://tinygo.org/) 0.31+（推荐 0.34）
-- Go 1.23.x（TinyGo 0.34 兼容版本）
-- [binaryen](https://github.com/WebAssembly/binaryen)（`wasm-opt` 工具）
-
-### 最小示例
-
-```go
-// main.go
-package main
-
-import "unsafe"
-
-// 响应缓冲区（静态分配，避免 GC 回收）
-var respBuf [4096]byte
-
-// ── 宿主函数导入 ──────────────────────────────────────────────────────────
-
-//go:wasmimport remilia_host log
-func hostLog(ptr uint32, len uint32) uint64
-
-// ── ABI 导出 ──────────────────────────────────────────────────────────────
-
-//go:export plugin_abi_version
-func abiVersion() int32 { return 2 }
-
-//go:export plugin_init
-func pluginInit() int32 { return 0 }
-
-//go:export plugin_handle
-func pluginHandle(ptr uint32, length uint32) uint64 {
-    if length == 0 {
-        return 0
-    }
-
-    // 读取 TLV 事件
-    input := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(ptr))), length)
-    content := tlvRead(input, "c")
-
-    // 构建 TLV 响应
-    reply := "收到: " + content
-    respBuf[0] = 1          // key_len
-    respBuf[1] = 'r'        // key: "r"
-    respBuf[2] = byte(len(reply))
-    copy(respBuf[3:], reply)
-    respLen := uint32(3 + len(reply))
-
-    respPtr := uint32(uintptr(unsafe.Pointer(&respBuf[0])))
-    return uint64(respLen)<<32 | uint64(respPtr)
-}
-
-// ── TLV 读取 ─────────────────────────────────────────────────────────────
-
-func tlvRead(data []byte, key string) string {
-    i := 0
-    for i < len(data) {
-        kLen, n := decodeULEB128(data[i:])
-        if n == 0 { break }
-        i += n
-        if i+int(kLen) > len(data) { break }
-        k := string(data[i : i+int(kLen)])
-        i += int(kLen)
-
-        vLen, n := decodeULEB128(data[i:])
-        if n == 0 { break }
-        i += n
-        if i+int(vLen) > len(data) { break }
-        v := string(data[i : i+int(vLen)])
-        i += int(vLen)
-
-        if k == key { return v }
-    }
-    return ""
-}
-
-func decodeULEB128(data []byte) (uint32, int) {
-    var v uint32
-    for i := 0; i < len(data); i++ {
-        c := data[i]
-        v |= uint32(c&0x7f) << (7 * i)
-        if c&0x80 == 0 { return v, i + 1 }
-    }
-    return 0, 0
-}
-
-func main() {}
-```
-
-### 构建
-
-```bash
-# 编译为 WASM
-tinygo build -o plugin.wasm -target=wasi .
-
-# 查看导出的函数
-wasm-opt --print plugin.wasm | grep "export"
-```
-
-### 加载到 Remilia
-
-```go
-package main
-
-import (
-    "context"
-    "os"
-
-    "github.com/KomeiDiSanXian/remilia/plugin/wasm"
-)
-
-func main() {
-    // 创建管理器
-    mgr := wasm.NewManager(eng, nil) // eng = *engine.Engine
-
-    // 注册 WASM 插件
-    desc := &wasm.Descriptor{
-        Name:    "myplugin",
-        Version: "1.0.0",
-        Path:    "./plugin.wasm",
-        Commands: []wasm.CommandDef{
-            {Command: "/hello"},
-        },
-        // 可选：自定义资源限制
-        ResourceLimit: &wasm.ResourceLimit{
-            MaxCallPerSec: 500,
-            CallTimeout:   15 * time.Second,
-        },
-    }
-
-    inst, err := mgr.Register(context.Background(), desc)
-    if err != nil {
-        panic(err)
-    }
-
-    // 查看运行时信息
-    println(inst.Module.CallCount()) // 调用次数
-    println(inst.Module.Uptime())    // 运行时间
-    println(inst.Module.ABICompatible()) // ABI 兼容性
-}
-```
-
-### 使用 `go:embed` 内嵌 WASM
-
-```go
-package main
-
-import (
-	_ "embed"
-
-	"github.com/KomeiDiSanXian/remilia/plugin/wasm"
-)
-
-//go:embed plugin.wasm
-var pluginWasm []byte
-
-func loadWasmPlugin(mgr *wasm.Manager) {
-	desc := &wasm.Descriptor{
-		Name: "myplugin",
-		Commands: []wasm.CommandDef{
-			{Command: "/hello"},
-		},
-	}
-	mgr.Instantiate(context.Background(), desc, pluginWasm)
-}
-```
-
----
-
-## 开发 WASM 插件（其他语言）
-
-### Rust
+## 2. Rust 示例（`wasm32-unknown-unknown`）
 
 ```rust
-// Cargo.toml: [lib] crate-type = ["cdylib"]
-// 构建: cargo build --target wasm32-wasi --release
+use std::cell::RefCell;
 
-extern "C" {
-    fn log(ptr: u32, len: u32) -> u64;
+const RESP: &[u8] = br#"{"schema":1,"effects":[{"action":"send","message":{"segments":[{"type":"text","text":"pong"}]}}]}"#;
+
+thread_local! {
+    static ARENA: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    static OUT: RefCell<Vec<u8>> = RefCell::new(Vec::new());
 }
 
 #[no_mangle]
-pub extern "C" fn plugin_abi_version() -> i32 { 2 }
+pub extern "C" fn alloc(size: u32) -> u32 {
+    ARENA.with(|arena| {
+        let mut arena = arena.borrow_mut();
+        arena.resize(size as usize, 0);
+        arena.as_mut_ptr() as u32
+    })
+}
 
 #[no_mangle]
-pub extern "C" fn plugin_init() -> i32 { 0 }
-
-#[no_mangle]
-pub extern "C" fn plugin_handle(ptr: u32, len: u32) -> u64 {
-    // TLV 读取 + 处理
-    0
+pub extern "C" fn handle(ptr: u32, len: u32) -> u64 {
+    // 读取请求（示例只读不解析）：
+    // unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }
+    OUT.with(|out| {
+        let mut out = out.borrow_mut();
+        out.clear();
+        out.extend_from_slice(RESP);
+        ((out.as_ptr() as u64) << 32) | out.len() as u64
+    })
 }
 ```
 
-### C
+`Cargo.toml`：
+
+```toml
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+```
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+# 产物：target/wasm32-unknown-unknown/release/<crate>.wasm
+```
+
+不要使用 `wasm32-wasip1`/`wasm32-wasi` 目标：它们通常导入
+`wasi_snapshot_preview1.fd_write`/`proc_exit`，会被宿主拒绝
+（`wasm: import denied`）。
+
+## 3. C 示例
 
 ```c
-__attribute__((import_module("remilia_host"), import_name("log")))
-uint64_t log(uint32_t ptr, uint32_t len);
+#include <stdint.h>
+#include <stddef.h>
 
-__attribute__((export_name("plugin_init")))
-int32_t plugin_init(void) { return 0; }
+static uint8_t arena[64 * 1024];
+static const char resp[] =
+  "{\"schema\":1,\"effects\":[{\"action\":\"send\","
+  "\"message\":{\"segments\":[{\"type\":\"text\",\"text\":\"pong\"}]}}]}";
 
-__attribute__((export_name("plugin_handle")))
-uint64_t plugin_handle(uint32_t ptr, uint32_t len) {
-    // TLV 读取 + 处理
-    return 0;
+__attribute__((export_name("alloc")))
+uint32_t alloc(uint32_t size) {
+  (void)size;
+  return (uint32_t)(uintptr_t)arena;
+}
+
+__attribute__((export_name("handle")))
+uint64_t handle(uint32_t ptr, uint32_t len) {
+  (void)ptr;
+  (void)len;
+  return ((uint64_t)(uintptr_t)resp << 32) | (uint64_t)(sizeof(resp) - 1);
 }
 ```
 
----
+```bash
+clang --target=wasm32 -nostdlib \
+  -Wl,--no-entry -Wl,--export-memory \
+  -o plugin.wasm plugin.c
+```
 
-## 安全模型
+用 `wasm-objdump -x plugin.wasm` 或 `wasm-tools print plugin.wasm` 检查导出是否
+包含 `memory`、`alloc`、`handle`，且没有 `wasi_snapshot_preview1` 导入。
 
-| 安全机制 | 说明 | 默认值 |
-|----------|------|--------|
-| **内存隔离** | wazero 沙箱隔离，插件无法访问宿主内存 | — |
-| **宿主函数白名单** | 插件只能调用 `remilia_host` 模块中注册的函数 | — |
-| **WASI 隔离** | 文件系统、网络等需显式配置，默认不可用 | — |
-| **调用限流** | 令牌桶限流，防止 DoS | 1000 次/秒 |
-| **执行超时** | `plugin_handle` 超时自动终止 | 30 秒 |
-| **初始化超时** | `plugin_init` / `_start` 超时自动终止 | 10 秒 |
-| **响应大小上限** | 单次回复最大字节数 | 1 MB |
-| **WASM 文件大小上限** | 拒绝过大的 `.wasm` 文件 | 50 MB |
-| **导入数量上限** | 防止恶意模块声明大量导入 | 100 |
+## 4. TinyGo / Go 的现状
 
-通过 `Descriptor.ResourceLimit` 可逐字段覆盖：
+- `GOOS=wasip1 GOARCH=wasm` 的 Go 程序会导入 WASI 并在 `_start` 后退出，不能
+  作为 poll 式插件。
+- TinyGo `-target=wasip1 -buildmode=c-shared` 生成的 reactor 模块仍可能保留
+  WASI 导入；本运行时默认拒绝。
+- 如果必须使用 TinyGo，请自行移除/替换 WASI 导入，或等待后续提供显式启用
+  WASI 的选项。当前推荐 Rust/C 的 `wasm32-unknown-unknown`。
+
+## 5. 日志与时间
+
+```rust
+#[link(wasm_import_module = "remilia_host")]
+extern "C" {
+    fn host_log(level: i32, ptr: u32, len: u32);
+    fn host_now() -> i64;
+}
+
+pub fn log_info(msg: &str) {
+    unsafe { host_log(1, msg.as_ptr() as u32, msg.len() as u32) };
+}
+```
+
+- `host_log` 的 level：`0=debug`、`1=info`、`2=warn`、`3=error`。
+- `host_now` 返回 Unix 毫秒；测试可用 `wasm.Options.Now` 固定时间。
+- 日志进入插件 logger，带 `plugin=<name>` 属性。
+
+## 6. 在宿主中加载与调用
+
+生产配置（分发版）：
+
+```yaml
+external_plugins:
+  - name: echo
+    path: ./plugins/echo.wasm
+    version: 1.0.0
+    scope: account
+    events: [group_message, private_message]  # 默认四类见 WASM_RUNTIME.md
+```
+
+启用 `plugins.trust` 时，`.wasm` 与 Manifest 都必须被 `cmd/plugin-sign` 签名；
+具体步骤见 [插件供应链](SUPPLY_CHAIN.md)。插件 Setup 时自动注册 engine
+matcher，事件会调用 `Handle` 并提交效果；效果只能发到触发事件的会话。
+
+在 Go 测试/嵌入代码中：
 
 ```go
-desc := &wasm.Descriptor{
-    Name: "myplugin",
-    ResourceLimit: &wasm.ResourceLimit{
-        MaxCallPerSec:    100,     // 降低限流
-        CallTimeout:      5 * time.Second,
-        ResponseSizeMax:  64 * 1024, // 64KB
-        ImportsMax:       20,
-    },
+factory, err := wasm.Factory("plugin.wasm", plugin.Manifest{
+    APIVersion: "v2",
+    Name:       "echo",
+    Version:    "1.0.0",
+    Scope:      plugin.ScopeNode,
+    Source:     plugin.SourceWASM,
+    Isolation:  plugin.IsolationSandbox,
+}, wasm.Options{})
+if err != nil {
+    return err
 }
+registry := plugin.NewRegistry()
+if err := registry.Register(factory); err != nil {
+    return err
+}
+host, err := plugin.NewHost(plugin.HostConfig{Scope: plugin.ScopeNode, Registry: registry})
+if err != nil {
+    return err
+}
+if err := host.Start(ctx); err != nil {
+    return err
+}
+inst, _ := host.Get("echo")
+effects, err := inst.(*wasm.Plugin).Handle(ctx, ev)
 ```
 
----
+`wasm.Factory` 只编译并静态检查 ABI，不执行 guest；`host.Start` 才实例化模块。
+测试中也可以直接用 `wasm.New(ctx, path, manifest, opts)` 跳过 Host。
 
-## 完整示例
+## 7. 本地验证清单
 
-查看 [v1-archived examples/showcase](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/showcase) 获取完整的 WASM 插件演示（v2 尚未实现 WASM 运行时，见 #186）：
+1. `memory`/`alloc`/`handle` 三个导出齐全，`handle` 为 `(i32,i32)->i64`。
+2. 没有 `wasi_snapshot_preview1` 或 `env` 导入。
+3. 模块初始内存不超过 256 页（或显式提高 `MemoryLimitPages`）。
+4. `handle` 在 5s 内返回；死循环会触发超时并关闭实例。
+5. 响应 JSON 的 `schema` 为 `1`，效果字段能被 `effect.Effect` 解析。
+6. 启用信任策略时，`plugin.lock` 中的 version/source/manifest/artifact 哈希与
+   实际文件一致。
 
-- **TinyGo 插件源码**: `examples/showcase/wasm/main.go`
-- **宿主集成代码**: `examples/showcase/wasm_demo.go`
-- **支持的命令**: `/wasmhello` `/wasmping` `/wasmcount` `/wasmecho` `/wasmstore` `/wasmhost` `/wasm`
+## 8. 相关文档
 
----
-
-## 常见问题
-
-### Q: 为什么不用 Go 标准库编译 WASM？
-
-Go 的 `GOOS=wasip1 GOARCH=wasm` 编译的模块在 `_start` 后会调用 `proc_exit(0)` 关闭模块，
-无法保持活跃用于多次调用。因此 WASM 插件必须使用 **TinyGo** 编译。
-
-### Q: 为什么用 TLV 不用 JSON？
-
-TLV 无 GC 分配、无需标准库、极简实现（约 20 行代码/语言），
-插件二进制大小从 ~920KB 降到 ~172KB。
-
-### Q: 插件可以访问网络吗？
-
-默认不可以。WASI 的网络功能默认不开放。需要走宿主提供的 `http_request` 等宿主函数。
-
-### Q: 如何调试 WASM 插件？
-
-通过导入的 `log` 宿主函数输出日志，日志格式为 `[wasm/level] message`。
+- [WASM 运行时：ABI、限制、生命周期、信任](WASM_RUNTIME.md)
+- [插件供应链：lockfile、签名与信任策略](SUPPLY_CHAIN.md)
+- [v2 插件开发指南](../v2/plugin-development.md)
+- [v2 插件 API 参考](../v2/plugin-api.md)
