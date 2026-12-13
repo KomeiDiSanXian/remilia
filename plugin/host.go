@@ -25,12 +25,15 @@ import (
 
 // Context 是插件 Setup/Teardown 可见的窄上下文。
 type Context struct {
-	Ctx      context.Context
-	Account  *identity.AccountRef
-	Scope    Scope
-	Emitter  effect.Emitter
-	State    state.Store
-	Engine   *engine.Engine
+	Ctx     context.Context
+	Account *identity.AccountRef
+	Scope   Scope
+	Emitter effect.Emitter
+	State   state.Store
+	Engine  *engine.Engine
+	// Services 是 Setup 时的依赖/共享服务快照。
+	// 同 scope 依赖插件被 reload/disable/enable 后，这里的旧引用不会自动更新；
+	// 需要持续访问时用 Context.ResolveDep 重新解析（#308）。
 	Services map[string]any
 	// FSM 是多步会话管理器（account scope）。
 	FSM *fsm.Manager
@@ -71,6 +74,12 @@ type Context struct {
 	Resolver Resolver
 
 	depScopes map[string]Scope
+	// depRevisions 记录同 scope 依赖注入时的实例 revision（#308）。
+	// Host generation 只在 Prepare 时变化，同 incarnation 内的 reload 不会改变它，
+	// 因此同 scope 依赖是否被替换只能按实例 revision 判断。
+	depRevisions map[string]uint64
+	// host 是构造该 Context 的 Host；同 scope 依赖的运行期重解析需要它（#308）。
+	host *Host
 }
 
 // HostConfig 是 Host 的配置。
@@ -123,6 +132,10 @@ type Host struct {
 	generation Generation
 	deps       map[string]depRecord
 	disabled   map[string]bool
+	// revisions 记录每个插件实例的安装代次（#308）。
+	// 同 scope 依赖 reload 后 generation 不变，但 revision 递增；
+	// 它只用于判断注入引用是否已经过期，不对外暴露。
+	revisions map[string]uint64
 
 	// bus 是带本 Host 前缀的总线视图；每个插件再从它派生 owner 视图，
 	// Teardown 时按 owner 退订。cfg.Bus 为 nil 时 bus 也为 nil。
@@ -137,6 +150,7 @@ type depRecord struct {
 	name    string
 	scope   Scope
 	gen     Generation
+	rev     uint64
 	present bool
 }
 
@@ -169,6 +183,7 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		configs:    make(map[string]map[string]any),
 		deps:       make(map[string]depRecord),
 		disabled:   cloneBoolMap(cfg.Disabled),
+		revisions:  make(map[string]uint64),
 		lateSetups: make(map[string]bool),
 	}
 	if cfg.Bus != nil {
@@ -229,9 +244,16 @@ func (h *Host) Prepare(ctx context.Context) error {
 		h.reset()
 		return err
 	}
-	if err := h.checkExternal(names); err != nil {
-		h.reset()
-		return err
+	// #306：Prepare 也校验必选依赖闭包，口径与 Enable/Reload 一致。
+	available := make(map[string]bool, len(names))
+	for _, name := range names {
+		available[name] = true
+	}
+	for _, name := range names {
+		if err := h.checkRequiredClosure(name, available, nil); err != nil {
+			h.reset()
+			return err
+		}
 	}
 	var started []string
 	for _, name := range names {
@@ -253,6 +275,7 @@ func (h *Host) Prepare(ctx context.Context) error {
 		h.mu.Lock()
 		h.instances[name] = inst
 		h.descs[name] = d
+		h.bumpRevisionLocked(name)
 		h.mu.Unlock()
 		started = append(started, name)
 	}
@@ -307,30 +330,75 @@ func (h *Host) Start(ctx context.Context) error {
 	return h.Activate(ctx)
 }
 
-// checkExternal 确保所有更宽 scope 的必选依赖在启动前可解析。
+// checkRequiredClosure 校验 name 及其传递必选依赖在 available 中可满足。
 //
-// 可选依赖不参与启动前检查：缺失、未启动或被禁用都视为"不存在"，
-// 插件仍会 Setup，只是不会在 Context.Services 中得到该依赖。
-func (h *Host) checkExternal(names []string) error {
-	for _, name := range names {
-		deps := h.cfg.Registry.dependencies(name)
-		for _, dep := range deps.required {
-			dm, ok := h.cfg.Registry.Manifest(dep.Name)
-			if !ok {
-				return fmt.Errorf("plugin %s: missing dependency %q", name, dep.Name)
+// #306：必选依赖闭包必须在"已加载且已启用"的集合内闭合，Prepare、EnablePlugin
+// 与 ReloadPlugin 共用这一入口，避免出现"依赖被停用后仍能启动依赖方"的窗口。
+//
+// available 是同 scope 可注入插件的集合：Prepare 传本次将要 Setup 的名单，
+// Enable/Reload 传 Host 的实时快照。更宽 scope 的必选依赖必须能被 Resolver
+// 解析。可选依赖完全不参与校验：缺失、被禁用或未启动都只表示"不会被注入"，
+// 插件仍照常启动（#180）。
+func (h *Host) checkRequiredClosure(name string, available map[string]bool, disabled map[string]bool) error {
+	return h.walkRequiredClosure(name, name, available, disabled, map[string]bool{name: true})
+}
+
+func (h *Host) walkRequiredClosure(root, name string, available, disabled map[string]bool, seen map[string]bool) error {
+	for _, dep := range h.cfg.Registry.dependencies(name).required {
+		dm, ok := h.cfg.Registry.Manifest(dep.Name)
+		if !ok {
+			return fmt.Errorf("plugin %s: missing required dependency %q", root, dep.Name)
+		}
+		if dm.Scope == h.cfg.Scope {
+			if !available[dep.Name] {
+				if disabled[dep.Name] {
+					return fmt.Errorf("plugin %s: required dependency %q is disabled; enable %q first", root, dep.Name, dep.Name)
+				}
+				return fmt.Errorf("plugin %s: required dependency %q is not loaded; start or enable %q first", root, dep.Name, dep.Name)
 			}
-			if dm.Scope == h.cfg.Scope {
+			if seen[dep.Name] {
 				continue
 			}
-			if h.cfg.Resolver == nil {
-				return fmt.Errorf("plugin %s: dependency %q requires %s scope resolver", name, dep, dm.Scope)
+			seen[dep.Name] = true
+			if err := h.walkRequiredClosure(root, dep.Name, available, disabled, seen); err != nil {
+				return err
 			}
-			if _, ok := h.cfg.Resolver.Resolve(dm.Scope, dep.Name); !ok {
-				return fmt.Errorf("plugin %s: dependency %q (%s) is not started", name, dep, dm.Scope)
-			}
+			continue
+		}
+		if h.cfg.Resolver == nil {
+			return fmt.Errorf("plugin %s: required dependency %q (%s) needs a %s scope resolver", root, dep.Name, dm.Scope, dm.Scope)
+		}
+		if _, ok := h.cfg.Resolver.Resolve(dm.Scope, dep.Name); !ok {
+			return fmt.Errorf("plugin %s: required dependency %q (%s) is not started; start it first", root, dep.Name, dm.Scope)
 		}
 	}
 	return nil
+}
+
+// loadedLocked 返回当前"已加载且未停用"的同 scope 插件集合；调用方必须持有 h.mu。
+func (h *Host) loadedLocked() map[string]bool {
+	out := make(map[string]bool, len(h.descs))
+	for name := range h.descs {
+		if h.disabled[name] {
+			continue
+		}
+		out[name] = true
+	}
+	return out
+}
+
+// bumpRevisionLocked 在安装新实例时递增插件 revision；调用方必须持有 h.mu（#308）。
+func (h *Host) bumpRevisionLocked(name string) uint64 {
+	h.revisions[name]++
+	return h.revisions[name]
+}
+
+// revision 返回插件实例当前的安装代次；从未安装过时返回 0/false（#308）。
+func (h *Host) revision(name string) (uint64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rev, ok := h.revisions[name]
+	return rev, ok
 }
 
 func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any, error) {
@@ -476,6 +544,64 @@ func (h *Host) publishReloaded(ctx context.Context, name string, inPlace bool) {
 		event.Version = m.Version
 	}
 	h.publish(ctx, TopicPluginReloaded, event)
+}
+
+// publishDependencyChanged 为每个仍加载的依赖方发布一条 TopicPluginDependencyChanged（#308）。
+//
+// 同 scope 依赖在 Setup 时一次性注入到 Context.Services；依赖插件被 reload、
+// disable 或重新 enable 后，已捕获的引用不再指向当前实例。必选依赖方会在操作
+// 入口被拒绝（checkDependentsLocked），可选依赖方不受阻止，因此必须显式通知：
+// 依赖方按事件里的 Plugin 字段过滤自己，然后用 Context.ResolveDep 重新解析。
+// present=false 表示依赖已不可用（disable / reload 失败）。即使未配置事件总线，
+// 也会记录一条日志，避免依赖变化对运维完全不可见。
+func (h *Host) publishDependencyChanged(ctx context.Context, name string, present bool, reason string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	generation := h.generation
+	dependents := make([]string, 0, len(h.descs))
+	for other := range h.descs {
+		if other != name {
+			dependents = append(dependents, other)
+		}
+	}
+	h.mu.Unlock()
+
+	// 注册表查询放在 Host 锁之外，避免与 Registry 锁交叉。
+	var notified []string
+	for _, other := range dependents {
+		if !h.dependsOn(other, name) {
+			continue
+		}
+		notified = append(notified, other)
+		if h.cfg.Bus == nil {
+			continue
+		}
+		event := DependencyChangedEvent{
+			Plugin:     other,
+			Name:       name,
+			Scope:      h.cfg.Scope,
+			Generation: generation,
+			Present:    present,
+			Reason:     reason,
+		}
+		h.publish(ctx, TopicPluginDependencyChanged, event)
+	}
+	if len(notified) > 0 {
+		h.cfg.Logger.Info("plugin: dependency changed; dependents should refresh references",
+			"dependency", name, "dependents", notified, "present", present, "reason", reason)
+	}
+}
+
+// dependsOn 报告 dependent 是否声明了对 name 的依赖（必选或可选）。
+func (h *Host) dependsOn(dependent, name string) bool {
+	for _, dep := range h.cfg.Registry.dependencies(dependent).all() {
+		if dep.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) error {
@@ -643,7 +769,7 @@ func (h *Host) orderNames() ([]string, error) {
 				continue
 			}
 			if h.disabled[dep.Name] {
-				return fmt.Errorf("plugin %s: dependency %q is disabled", name, dep.Name)
+				return fmt.Errorf("plugin %s: dependency %q is disabled; enable %q first", name, dep.Name, dep.Name)
 			}
 			if err := visit(dep.Name); err != nil {
 				return err
@@ -705,6 +831,8 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 	generation := h.generation
 	instances := make(map[string]any, len(h.instances))
 	maps.Copy(instances, h.instances)
+	revisions := make(map[string]uint64, len(h.revisions))
+	maps.Copy(revisions, h.revisions)
 	config, validated := h.configs[name]
 	h.mu.Unlock()
 	if !validated {
@@ -715,6 +843,7 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 	maps.Copy(services, h.cfg.Services)
 	generations := make(map[string]Generation)
 	scopes := make(map[string]Scope)
+	depRevisions := make(map[string]uint64)
 	if _, ok := h.cfg.Registry.Manifest(name); ok {
 		deps := h.cfg.Registry.dependencies(name)
 		for _, dep := range deps.all() {
@@ -722,25 +851,26 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 				services[dep.Name] = inst
 				generations[dep.Name] = generation
 				scopes[dep.Name] = h.cfg.Scope
-				h.recordDep(name, dep.Name, h.cfg.Scope, generation, true)
+				depRevisions[dep.Name] = revisions[dep.Name]
+				h.recordDep(name, dep.Name, h.cfg.Scope, generation, revisions[dep.Name], true)
 				continue
 			}
 			dm, ok := h.cfg.Registry.Manifest(dep.Name)
 			if !ok {
-				// 可选依赖可以完全未注册；必选依赖缺失已被 Prepare 拒绝。
+				// 可选依赖可以完全未注册；必选依赖缺失已被依赖闭包校验拒绝（#306）。
 				continue
 			}
 			scopes[dep.Name] = dm.Scope
 			if h.cfg.Resolver == nil {
-				h.recordDep(name, dep.Name, dm.Scope, 0, false)
+				h.recordDep(name, dep.Name, dm.Scope, 0, 0, false)
 				continue
 			}
 			if inst, ok := resolveGeneration(h.cfg.Resolver, dm.Scope, dep.Name); ok {
 				services[dep.Name] = inst.Value
 				generations[dep.Name] = inst.Generation
-				h.recordDep(name, dep.Name, dm.Scope, inst.Generation, true)
+				h.recordDep(name, dep.Name, dm.Scope, inst.Generation, 0, true)
 			} else {
-				h.recordDep(name, dep.Name, dm.Scope, 0, false)
+				h.recordDep(name, dep.Name, dm.Scope, 0, 0, false)
 			}
 		}
 	}
@@ -768,23 +898,26 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 		EnablePlugin: func(name string) error {
 			return h.EnablePlugin(context.Background(), name)
 		},
-		Config:      config,
-		Bus:         h.busFor(name),
-		Logger:      h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
-		Generation:  generation,
-		Generations: generations,
-		Resolver:    h.cfg.Resolver,
-		depScopes:   scopes,
+		Config:       config,
+		Bus:          h.busFor(name),
+		Logger:       h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
+		Generation:   generation,
+		Generations:  generations,
+		Resolver:     h.cfg.Resolver,
+		depScopes:    scopes,
+		depRevisions: depRevisions,
+		host:         h,
 	}
 }
 
-func (h *Host) recordDep(plugin, name string, scope Scope, gen Generation, present bool) {
+func (h *Host) recordDep(plugin, name string, scope Scope, gen Generation, rev uint64, present bool) {
 	h.mu.Lock()
 	h.deps[plugin+"|"+name] = depRecord{
 		plugin:  plugin,
 		name:    name,
 		scope:   scope,
 		gen:     gen,
+		rev:     rev,
 		present: present,
 	}
 	h.mu.Unlock()
@@ -881,7 +1014,10 @@ func (h *Host) ResolveGeneration(scope Scope, name string) (ServiceInstance, boo
 	return ServiceInstance{Value: inst, Scope: scope, Name: name, Generation: h.generation}, true
 }
 
-// DependencyStatus 对比跨 scope 依赖注入时与当前的 generation。
+// DependencyStatus 对比依赖注入时与当前实例的 generation/revision。
+//
+// 同 scope 依赖在 reload 后 generation 不变、但实例已被替换（#308），
+// 因此这段用 revision 判定 Stale；跨 scope 依赖仍按 Resolver 的 generation 判定。
 func (h *Host) DependencyStatus() []DependencyStatus {
 	h.mu.Lock()
 	records := make([]depRecord, 0, len(h.deps))
@@ -892,6 +1028,8 @@ func (h *Host) DependencyStatus() []DependencyStatus {
 	prepared := h.prepared
 	instances := make(map[string]any, len(h.instances))
 	maps.Copy(instances, h.instances)
+	revisions := make(map[string]uint64, len(h.revisions))
+	maps.Copy(revisions, h.revisions)
 	h.mu.Unlock()
 
 	out := make([]DependencyStatus, 0, len(records))
@@ -913,7 +1051,9 @@ func (h *Host) DependencyStatus() []DependencyStatus {
 			_, ok := instances[rec.name]
 			status.Current = generation
 			status.Present = status.Present && ok
-			status.Stale = !status.Present || (rec.gen.Valid() && generation.Valid() && rec.gen != generation)
+			status.Stale = !status.Present ||
+				(rec.gen.Valid() && generation.Valid() && rec.gen != generation) ||
+				(ok && revisions[rec.name] != rec.rev)
 			status.Known = rec.gen.Valid() && generation.Valid()
 			out = append(out, status)
 			continue
@@ -952,25 +1092,58 @@ type DependencyStatus struct {
 	Known    bool       `json:"generation_known"`
 }
 
-// ResolveDep 重新解析一个跨 scope 依赖。
+// ResolveDep 重新解析一个已声明的依赖。
+//
+// #308：同 scope 依赖由所属 Host 的实时实例表解析，因此依赖插件被 reload、
+// disable 或重新 enable 后，依赖方可以在这里拿到当前实例（拿不到时返回 false）。
+// 更宽 scope 的依赖仍走 Context.Resolver。未在 Manifest.Deps/OptionalDeps 中
+// 声明的名字一律返回 false。
 func (c *Context) ResolveDep(name string) (ServiceInstance, bool) {
-	if c == nil || c.Resolver == nil {
+	if c == nil {
 		return ServiceInstance{}, false
 	}
 	scope, ok := c.depScopes[name]
 	if !ok {
 		return ServiceInstance{}, false
 	}
+	if scope == c.Scope && c.host != nil {
+		if inst, ok := c.host.ResolveGeneration(scope, name); ok {
+			return inst, true
+		}
+	}
+	if c.Resolver == nil {
+		return ServiceInstance{}, false
+	}
 	return resolveGeneration(c.Resolver, scope, name)
 }
 
 // DepStale 报告依赖是否已不是注入时的 incarnation。
+//
+// 同 scope 且由本地 Host 注入的依赖按实例 revision 判断：Host generation 只在
+// Prepare 时变化，依赖插件单独 reload 后 generation 不变但实例已被替换（#308）。
+// 其余情况（含由自定义 Resolver 提供的同 scope 依赖）沿用 generation 比较。
 func (c *Context) DepStale(name string) (stale, known bool) {
 	if c == nil {
 		return false, false
 	}
-	if _, ok := c.depScopes[name]; !ok {
+	scope, ok := c.depScopes[name]
+	if !ok {
 		return false, false
+	}
+	if scope == c.Scope {
+		if injected, local := c.depRevisions[name]; local {
+			if c.host == nil {
+				return false, false
+			}
+			if _, ok := c.host.ResolveGeneration(scope, name); !ok {
+				return true, true
+			}
+			rev, exists := c.host.revision(name)
+			if !exists {
+				return true, true
+			}
+			return injected != rev, true
+		}
 	}
 	current, ok := c.ResolveDep(name)
 	if !ok {
@@ -1012,6 +1185,11 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 //  3. 重建仍然失败才标记为停用，返回可读错误，管理员可用 EnablePlugin 重试。
 //
 // 原地重载路径失败时保留旧实例，不会让插件进入不可用状态。
+//
+// #306：reload 前按当前"已加载且已启用"集合重新校验必选依赖闭包；校验失败时
+// 直接返回错误，不拆除旧实例，避免把一个还能用的插件换到缺依赖的状态。
+// 'reload 时依赖闭包必须仍然成立' 也是 #308 的一部分：依赖被停用后不允许
+// 依赖方通过 reload 重新进入缺服务状态。
 func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	h.mu.Lock()
 	if !h.prepared {
@@ -1035,6 +1213,10 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 		h.mu.Unlock()
 		return err
 	}
+	if err := h.checkRequiredClosure(name, h.loadedLocked(), h.disabled); err != nil {
+		h.mu.Unlock()
+		return err
+	}
 	activated := h.activated
 	prev := h.instances[name]
 	h.mu.Unlock()
@@ -1055,6 +1237,8 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 		return h.restoreAfterFailedReload(ctx, name, activated, err)
 	}
 	h.publishReloaded(ctx, name, false)
+	// #308：新实例已就位，通知仍加载的同 scope 依赖方（可选依赖不会阻止 reload）。
+	h.publishDependencyChanged(ctx, name, true, "reloaded")
 	return nil
 }
 
@@ -1077,10 +1261,18 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		}
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
+	// #308：只有实例真的换了才递增 revision；返回 prev 的幂等重载不算依赖变化。
+	changed := !sameInstance(prev, next)
 	h.mu.Lock()
 	h.instances[name] = next
+	if changed {
+		h.bumpRevisionLocked(name)
+	}
 	h.mu.Unlock()
 	h.publishReloaded(ctx, name, true)
+	if changed {
+		h.publishDependencyChanged(ctx, name, true, "reloaded")
+	}
 	return nil
 }
 
@@ -1140,6 +1332,8 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 		h.disabled[name] = true
 		h.mu.Unlock()
 		h.publishDisabled(ctx, name, "reload-failed")
+		// #308：旧实例已拆除且重建失败，依赖方必须收到"不可用"通知。
+		h.publishDependencyChanged(ctx, name, false, "reload-failed")
 		return fmt.Errorf("plugin: reload %q failed: %w; setup timeout still unwinding, plugin marked disabled (use EnablePlugin to retry)", name, cause)
 	}
 	if err := h.prepareOne(ctx, name, activate); err != nil {
@@ -1151,10 +1345,14 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 			h.cfg.Engine.RemoveGroup(name)
 		}
 		h.publishDisabled(ctx, name, "reload-failed")
+		// #308：同上，依赖方需要知道依赖已不可用。
+		h.publishDependencyChanged(ctx, name, false, "reload-failed")
 		return fmt.Errorf("plugin: reload %q failed: %w; restore failed: %v; plugin marked disabled (use EnablePlugin to retry)", name, cause, err)
 	}
 	h.cfg.Logger.Warn("plugin: reload failed, restored plugin from registry", "plugin", name, "error", cause)
 	h.publishReloaded(ctx, name, false)
+	// #308：重建出的是新实例，依赖方需要刷新引用。
+	h.publishDependencyChanged(ctx, name, true, "reloaded")
 	return nil
 }
 
@@ -1174,10 +1372,11 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 	}
 }
 
-// DisablePlugin 停用一个已启动插件并移除其 matcher；有插件依赖它时拒绝。
+// DisablePlugin 停用一个已启动插件并移除其 matcher；有必选依赖方时拒绝。
 //
 // 只有必选依赖会阻止停用；可选依赖的插件在依赖被停用后继续运行，只是不再被注入
-// 该服务（重新启用后可用 Context.ResolveDep 或重新注入）。
+// 该服务。此时 Host 会为仍加载的依赖方发布 TopicPluginDependencyChanged，
+// 依赖方可用 Context.ResolveDep 重新解析或等待 EnablePlugin 后的通知（#308）。
 //
 // 状态语义：state.Store 数据保留；实例、matcher、scheduler 条目与 Bus 订阅被清理，
 // EnablePlugin 会重新 Setup（由插件自行从 state.Store 恢复）。
@@ -1214,10 +1413,15 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 	h.disabled[name] = true
 	h.mu.Unlock()
 	h.publishDisabled(ctx, name, "disabled")
+	// #308：可选依赖方不受阻止，但必须收到依赖已不可用的通知。
+	h.publishDependencyChanged(ctx, name, false, "disabled")
 	return teardownErr
 }
 
 // EnablePlugin 重新启用一个被停用的同 scope 插件。
+//
+// #306：启用前重新校验必选依赖闭包；依赖被停用或未加载时保持停用状态并返回
+// 可读错误（提示先启用哪个依赖），不再让插件带着缺失服务启动。
 func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 	h.mu.Lock()
 	if !h.prepared {
@@ -1237,6 +1441,11 @@ func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 		// #281：未加载且未停用不是“已启用”，必须报错而不是伪装成功。
 		return fmt.Errorf("plugin %q is not loaded", name)
 	}
+	if err := h.checkRequiredClosure(name, h.loadedLocked(), h.disabled); err != nil {
+		// 保持停用：调用方修好依赖后可以直接重试，不需要再停用一次。
+		h.mu.Unlock()
+		return err
+	}
 	delete(h.disabled, name)
 	activated := h.activated
 	h.mu.Unlock()
@@ -1250,10 +1459,22 @@ func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 		return err
 	}
 	h.publishLoaded(ctx, name)
+	// #308：依赖重新可用，通知仍在运行的可选依赖方刷新引用。
+	h.publishDependencyChanged(ctx, name, true, "enabled")
 	return nil
 }
 
 func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error {
+	// #306：Setup 之前再校验一次必选依赖闭包。Enable/Reload 已经在入口校验过，
+	// 这里兜住 restoreAfterFailedReload 等内部路径，确保任何 Setup 都不会在
+	// 必选依赖缺失时发生。
+	h.mu.Lock()
+	available := h.loadedLocked()
+	disabled := cloneBoolMap(h.disabled)
+	h.mu.Unlock()
+	if err := h.checkRequiredClosure(name, available, disabled); err != nil {
+		return err
+	}
 	f, ok := h.cfg.Registry.factory(name)
 	if !ok {
 		return fmt.Errorf("plugin: factory %q missing", name)
@@ -1270,6 +1491,7 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 	h.instances[name] = inst
 	h.descs[name] = d
 	h.order = append(h.order, name)
+	h.bumpRevisionLocked(name)
 	h.mu.Unlock()
 	if activate && d.Activate != nil {
 		if err := h.activatePlugin(ctx, name, d); err != nil {
@@ -1321,6 +1543,11 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 	return errors.Join(errs...)
 }
 
+// checkDependentsLocked 拒绝停用/重载仍被必选依赖的插件（#308）。
+//
+// 可选依赖方不阻止操作：它们会在依赖变化后收到 TopicPluginDependencyChanged，
+// 并可用 Context.ResolveDep 刷新引用。必选依赖方必须先自行停用，避免出现
+// "reload 成功但依赖方还拿着已拆除实例"的静默状态。
 func (h *Host) checkDependentsLocked(name string) error {
 	for other := range h.descs {
 		if other == name {
@@ -1329,7 +1556,7 @@ func (h *Host) checkDependentsLocked(name string) error {
 		// 只有必选依赖阻止停用/重载；可选依赖视为软引用。
 		for _, dep := range h.cfg.Registry.dependencies(other).required {
 			if dep.Name == name {
-				return fmt.Errorf("plugin %q is required by %q", name, other)
+				return fmt.Errorf("plugin %q is required by %q; disable %q first", name, other, other)
 			}
 		}
 	}
