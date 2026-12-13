@@ -14,6 +14,7 @@
 | `help` | `/help [command]` | 按分类列出命令/别名/权限/子命令 |
 | `about` | `/about` | 版本与运行信息 |
 | `permission` | `/perm grant\|revoke\|list\|whoami`；`/perm role list\|define\|delete\|assign\|revoke` | 账号级权限；owner/admin/trusted + 自定义角色/等级 + 授权 |
+| `identity` | `/link [create\|redeem\|list\|unlink\|erase]`；管理员 `bind` | 跨平台身份关联（opt-in，需 `identity.enabled`），见 [IDENTITY.md](../04-operations/IDENTITY.md) |
 | `admin` | `/admin status\|plugins\|reload\|disable\|enable` | 运行期插件管理（需账号级 admin/owner） |
 | `pluginctrl` | `/plugin list\|off\|on\|reload [name]` | 按会话启停插件 |
 

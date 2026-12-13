@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/customcommands"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/dice"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/jobs"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/keywordfilter"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/lang"
@@ -47,6 +48,7 @@ func Factories() []plugin.Factory {
 		customcommands.New,
 		dice.New,
 		help.New,
+		identity.New,
 		jobs.New,
 		keywordfilter.New,
 		lang.New,

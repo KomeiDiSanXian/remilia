@@ -1,4 +1,8 @@
-// Package identity 定义 v2 的账号、租户与实例标识。
+// Package identity 定义 v2 的账号、租户、实例标识以及跨平台身份图。
+//
+// 账号级标识（AccountRef/InstanceID）用于 spool、lease、state、metrics；
+// 跨平台主体（User/Link/Graph）是 opt-in 的租户级视图（#234），不改变默认的
+// 账号 + 平台 UID 语义。
 package identity
 
 import (

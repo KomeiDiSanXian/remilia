@@ -56,6 +56,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -71,10 +72,15 @@ type Plugin struct {
 	// 没有它时并发管理员操作可能把较旧的快照后写，撤销的授权会复活。
 	persistMu sync.Mutex
 	store     state.Store
-	owners    map[string]bool
-	admins    map[string]bool
-	trusted   map[string]bool
-	grants    map[string]map[string]bool
+	// subjectStore 是租户级共享存储（#234）：usr_ 主体的授权/角色写入这里，
+	// 使同一租户的多个账号实例看到同一份数据。identity 未启用时为 nil。
+	subjectStore state.Store
+	// resolver 是跨平台身份解析器（#234）；nil 表示 identity 未启用。
+	resolver identity.Resolver
+	owners   map[string]bool
+	admins   map[string]bool
+	trusted  map[string]bool
+	grants   map[string]map[string]bool
 	// roles 是自定义角色定义；内置 owner/admin/trusted 不在此表。
 	roles map[string]Role
 	// userRoles 是 user -> 角色名集合，持久化到 roles:<user>。
@@ -89,7 +95,7 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "permission",
-			Version:     "2.1.0",
+			Version:     "2.2.0",
 			Description: "账号级权限、角色、角色邀请码与 /perm 管理命令",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
@@ -112,17 +118,22 @@ func setup(pctx *plugin.Context) (any, error) {
 		roles = make(map[string]Role)
 	}
 	p := &Plugin{
-		store:     st,
-		owners:    stringSet(pctx.Config["owners"]),
-		admins:    stringSet(pctx.Config["admins"]),
-		trusted:   stringSet(pctx.Config["trusted"]),
-		grants:    make(map[string]map[string]bool),
-		roles:     roles,
-		userRoles: make(map[string]map[string]bool),
-		audit:     pctx.Audit,
+		store:        st,
+		subjectStore: identitySubjectStore(pctx),
+		resolver:     identityResolver(pctx),
+		owners:       stringSet(pctx.Config["owners"]),
+		admins:       stringSet(pctx.Config["admins"]),
+		trusted:      stringSet(pctx.Config["trusted"]),
+		grants:       make(map[string]map[string]bool),
+		roles:        roles,
+		userRoles:    make(map[string]map[string]bool),
+		audit:        pctx.Audit,
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
+	}
+	if p.resolver != nil && pctx.Account != nil {
+		p.applyIdentityAliases(pctx.Ctx, *pctx.Account)
 	}
 	if pctx.Engine != nil {
 		pctx.Engine.SetAuthorizer(p)
@@ -215,32 +226,38 @@ func (p *Plugin) handleManage(c *engine.Context) error {
 	if len(args) >= 2 {
 		user = args[1]
 	}
+	actor := p.actor(c.Event(), p.subject(c.Context(), c.Event().AccountRef(), c.Event().Sender.ID))
 	switch sub {
 	case "grant", "revoke":
 		if len(args) < 3 {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/perm " + sub + " <user> <permission>"})
 		}
 		perm := args[2]
-		if !p.canManagePermission(c.Event().Sender.ID, perm) {
+		if !p.canManagePermission(actor, perm) {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "不能授予或撤销高于自身的权限。"})
 		}
+		target := p.targetSubject(c, user)
 		var err error
 		if sub == "grant" {
-			err = p.Grant(c.Context(), user, perm)
+			err = p.Grant(c.Context(), target, perm)
 		} else {
-			err = p.Revoke(c.Context(), user, perm)
+			err = p.Revoke(c.Context(), target, perm)
 		}
 		if err != nil {
 			return err
 		}
-		p.auditChange(c, "permission."+sub, map[string]any{
+		meta := map[string]any{
 			"permission": perm,
-			"target":     user,
-		})
+			"target":     target,
+		}
+		if target != user {
+			meta["uid"] = user
+		}
+		p.auditChange(c, "permission."+sub, meta)
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已%s %s 的 %s 权限。", map[string]string{"grant": "授予", "revoke": "撤销"}[sub], user, perm)})
 	case "list":
 		// #225：list 的 user 可选；缺省时 describe("") 列出全部授权。
-		return c.Reply(event.Segment{Type: event.SegmentText, Text: p.describe(user)})
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: p.describe(p.targetSubject(c, user))})
 	case "whoami":
 		return p.handleWhoami(c)
 	case "role":
@@ -266,7 +283,7 @@ func (p *Plugin) handleCode(c *engine.Context, args []string) error {
 		return reply("用法：/perm code <create|list|revoke|redeem> ...")
 	}
 	action := args[0]
-	actor := c.Event().Sender.ID
+	actor := p.actor(c.Event(), p.subject(c.Context(), c.Event().AccountRef(), c.Event().Sender.ID))
 	if action != "redeem" && p.rank(actor) < rankAdmin {
 		return reply("权限不足：需要 admin 权限。")
 	}
@@ -341,7 +358,7 @@ func (p *Plugin) handleRole(c *engine.Context, args []string) error {
 	}
 	action := args[0]
 	rest := args[1:]
-	actor := c.Event().Sender.ID
+	actor := p.actor(c.Event(), p.subject(c.Context(), c.Event().AccountRef(), c.Event().Sender.ID))
 	reply := func(text string) error {
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
 	}
@@ -389,7 +406,8 @@ func (p *Plugin) handleRole(c *engine.Context, args []string) error {
 		if len(rest) < 2 {
 			return reply("用法：/perm role " + action + " <user> <role>")
 		}
-		target, roleName := rest[0], rest[1]
+		rawTarget, roleName := rest[0], rest[1]
+		target := p.targetSubject(c, rawTarget)
 		var err error
 		if action == "assign" {
 			err = p.AssignRoleChecked(c.Context(), actor, target, roleName)
@@ -400,20 +418,23 @@ func (p *Plugin) handleRole(c *engine.Context, args []string) error {
 			return reply("操作角色失败：" + err.Error())
 		}
 		meta := map[string]any{"role": roleName, "target": target}
+		if target != rawTarget {
+			meta["uid"] = rawTarget
+		}
 		if role, ok := p.lookupRole(roleName); ok {
 			meta["level"] = role.Level
 			meta["permissions"] = role.Permissions
 		}
 		p.auditChange(c, "permission.role."+action, meta)
 		done := map[string]string{"assign": "已授予", "revoke": "已撤销"}[action]
-		return reply(fmt.Sprintf("%s %s 的角色 %s。", done, target, roleName))
+		return reply(fmt.Sprintf("%s %s 的角色 %s。", done, rawTarget, roleName))
 	default:
 		return reply("未知 role 子命令：" + action)
 	}
 }
 
 func (p *Plugin) handleWhoami(c *engine.Context) error {
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: "你的权限：" + strings.Join(p.effective(c.Event()), ", ")})
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: "你的权限：" + strings.Join(p.effectiveCtx(c.Context(), c.Event()), ", ")})
 }
 
 // auditChange 记录一次成功的权限/角色变更（#168）；未启用 auditlog 时是空操作。
@@ -433,6 +454,229 @@ func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]a
 	})
 }
 
+func identityResolver(pctx *plugin.Context) identity.Resolver {
+	if pctx == nil {
+		return nil
+	}
+	resolver, _ := pctx.Services["identity"].(identity.Resolver)
+	return resolver
+}
+
+// identitySubjectStore 返回租户级共享存储；identity 未启用时为 nil。
+func identitySubjectStore(pctx *plugin.Context) state.Store {
+	if pctx == nil || pctx.Account == nil {
+		return nil
+	}
+	manager, ok := pctx.Services["identity"].(identity.Manager)
+	if !ok || manager == nil || !manager.Enabled() {
+		return nil
+	}
+	store, _ := manager.SharedStore(pctx.Account.Tenant)
+	return store
+}
+
+// storeFor 返回用户数据应写入的存储：usr_ 主体写共享存储，平台 UID 写账号本地。
+func (p *Plugin) storeFor(userID string) state.Store {
+	if p.subjectStore != nil && identity.IsUserID(userID) {
+		return p.subjectStore
+	}
+	return p.store
+}
+
+// subject 把账号内的平台 UID 解析成跨平台主体 ID（#234）。
+//
+// identity 未启用或该 UID 尚未关联时返回原始 UID，保持旧行为。目标解析必须
+// 使用事件所属账号：同一个 UID 字符串在不同账号里是不同的人。
+func (p *Plugin) subject(ctx context.Context, account identity.AccountRef, uid string) string {
+	if p.resolver == nil || uid == "" {
+		return uid
+	}
+	if id, ok := p.resolver.ResolveUser(ctx, account, uid); ok && id != "" {
+		return id
+	}
+	return uid
+}
+
+// Subject 返回事件发送者解析后的主体 ID（identity 未启用时是原始 UID）。
+func (p *Plugin) Subject(ev event.Event) string {
+	return p.subject(context.Background(), ev.AccountRef(), ev.Sender.ID)
+}
+
+func (p *Plugin) targetSubject(c *engine.Context, uid string) string {
+	if uid == "" {
+		return ""
+	}
+	return p.subject(c.Context(), c.Event().AccountRef(), uid)
+}
+
+// actor 选择权限判定使用的主体：原始 UID 与解析后的主体中等级更高者。
+//
+// 配置里的 owners/admins/trusted 是账号级平台 UID；已关联用户可能通过主体
+// 角色获得更高等级。两套键都保留，避免启用 identity 后既有管理员失效。
+func (p *Plugin) actor(ev event.Event, subject string) string {
+	raw := ev.Sender.ID
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.rankLocked(subject) > p.rankLocked(raw) {
+		return subject
+	}
+	return raw
+}
+
+// applyIdentityAliases 把配置中的平台 UID 解析成主体并加入对应内置等级集合。
+//
+// 这样管理员在任一已关联账号发言时，配置等级仍然生效；关联关系在启动后
+// 新建时，Authorize 仍会同时检查原始 UID 与主体，命令处理器拿到的 actor
+// 会按实际等级选择。
+func (p *Plugin) applyIdentityAliases(ctx context.Context, account identity.AccountRef) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, set := range []map[string]bool{p.owners, p.admins, p.trusted} {
+		for id := range set {
+			if subject, ok := p.resolver.ResolveUser(ctx, account, id); ok && subject != "" {
+				set[subject] = true
+			}
+		}
+	}
+}
+
+// visibleIDs 返回权限查询需要检查的键：原始 UID 与解析后的主体。
+func (p *Plugin) visibleIDs(raw, subject string) []string {
+	if subject == "" || subject == raw {
+		return []string{raw}
+	}
+	return []string{raw, subject}
+}
+
+func (p *Plugin) rankLockedIDs(ids []string) int {
+	rank := 0
+	for _, id := range ids {
+		if r := p.rankLocked(id); r > rank {
+			rank = r
+		}
+	}
+	return rank
+}
+
+// syncSubject 从租户共享存储刷新主体的授权与角色分配（#234）。
+//
+// 同一租户的多个账号实例各有内存缓存；共享存储是主体数据的权威副本。
+// 授权变更（Grant/Revoke）与同步共用 persistMu，避免旧快照覆盖新写入。
+func (p *Plugin) syncSubject(ctx context.Context, subject string) {
+	if p.subjectStore == nil || !identity.IsUserID(subject) {
+		return
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+
+	raw, err := p.subjectStore.Get(ctx, namespace, "user:"+subject)
+	switch {
+	case err == nil:
+		var perms []string
+		if jsonx.Unmarshal(raw, &perms) == nil {
+			set := make(map[string]bool, len(perms))
+			for _, perm := range perms {
+				if perm != "" {
+					set[perm] = true
+				}
+			}
+			p.mu.Lock()
+			p.grants[subject] = set
+			p.mu.Unlock()
+		}
+	case errors.Is(err, state.ErrNotFound):
+		p.mu.Lock()
+		delete(p.grants, subject)
+		p.mu.Unlock()
+	default:
+		return
+	}
+
+	if raw, err := p.subjectStore.Get(ctx, namespace, rolesKeyPrefix+subject); err == nil {
+		var names []string
+		if jsonx.Unmarshal(raw, &names) == nil {
+			set := make(map[string]bool, len(names))
+			for _, name := range names {
+				if name != "" {
+					set[name] = true
+				}
+			}
+			p.mu.Lock()
+			if len(set) == 0 {
+				delete(p.userRoles, subject)
+			} else {
+				p.userRoles[subject] = set
+			}
+			p.mu.Unlock()
+		}
+	} else if errors.Is(err, state.ErrNotFound) {
+		p.mu.Lock()
+		delete(p.userRoles, subject)
+		p.mu.Unlock()
+	}
+
+	// 角色定义也从共享存储按需补齐，避免另一账号新定义的角色不可见。
+	p.mu.RLock()
+	names := make([]string, 0, len(p.userRoles[subject]))
+	for name := range p.userRoles[subject] {
+		names = append(names, name)
+	}
+	p.mu.RUnlock()
+	for _, name := range names {
+		p.mu.RLock()
+		_, exists := p.roles[name]
+		p.mu.RUnlock()
+		if exists {
+			continue
+		}
+		raw, err := p.subjectStore.Get(ctx, namespace, roleKeyPrefix+name)
+		if err != nil {
+			continue
+		}
+		var role Role
+		if jsonx.Unmarshal(raw, &role) != nil {
+			continue
+		}
+		role.Name = name
+		role = normalizeRole(role)
+		if validateRole(role) != nil {
+			continue
+		}
+		p.mu.Lock()
+		if _, exists := p.roles[name]; !exists {
+			p.roles[name] = role
+		}
+		p.mu.Unlock()
+	}
+}
+
+// allowsLocked 判断直接授权或角色权限是否覆盖 required；调用方持有 p.mu。
+func (p *Plugin) allowsLocked(ids []string, required string) bool {
+	for _, id := range ids {
+		grants := p.grants[id]
+		if grants[required] || grants["*"] {
+			return true
+		}
+		for have := range grants {
+			if permissionAllows(have, required) {
+				return true
+			}
+		}
+		for roleName := range p.userRoles[id] {
+			role, ok := p.roleLocked(roleName)
+			if !ok {
+				continue
+			}
+			for _, have := range role.Permissions {
+				if permissionAllows(have, required) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Authorize 实现 engine.Authorizer。
 //
 // 热路径直接按角色等级与授权表判定，不构造 effective 集合：
@@ -445,7 +689,10 @@ func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]a
 //     关键词过滤等当前会话内的管理命令。
 //
 // 群角色绝不能提升账号级 rank，否则任意群的 admin 都能执行账号级命令。
-func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...string) bool {
+//
+// #234：identity 启用时同时检查原始 UID 与解析后的主体；未关联或未启用
+// 时两者相同，行为与旧版本一致。
+func (p *Plugin) Authorize(ctx context.Context, ev event.Event, permissions ...string) bool {
 	if len(permissions) == 0 {
 		return true
 	}
@@ -453,16 +700,17 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 		return false
 	}
 	user := ev.Sender.ID
+	subject := p.subject(ctx, ev.AccountRef(), user)
+	p.syncSubject(ctx, subject)
+	ids := p.visibleIDs(user, subject)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	// rank 由配置的内置身份与已分配角色的最高等级共同决定；
 	// 角色权限在下面按角色索引直接匹配，不在热路径重建 effective 集合。
-	rank := p.rankLocked(user)
+	rank := p.rankLockedIDs(ids)
 	// #217：群角色只授予当前会话的 chat-admin，不再改写账号级 rank。
 	chatAdmin := ev.Sender.GroupRole == event.GroupRoleOwner || ev.Sender.GroupRole == event.GroupRoleAdmin
-	grants := p.grants[user]
-	userRoles := p.userRoles[user]
 	for _, required := range permissions {
 		if required == "user" {
 			return true
@@ -474,24 +722,8 @@ func (p *Plugin) Authorize(_ context.Context, ev event.Event, permissions ...str
 		if requiredRank > 0 && rank >= requiredRank {
 			return true
 		}
-		if grants[required] || grants["*"] {
+		if p.allowsLocked(ids, required) {
 			return true
-		}
-		for have := range grants {
-			if permissionAllows(have, required) {
-				return true
-			}
-		}
-		for roleName := range userRoles {
-			role, ok := p.roleLocked(roleName)
-			if !ok {
-				continue
-			}
-			for _, have := range role.Permissions {
-				if permissionAllows(have, required) {
-					return true
-				}
-			}
 		}
 	}
 	return false
@@ -549,12 +781,19 @@ func permissionRank(name string) int {
 }
 
 func (p *Plugin) effective(ev event.Event) []string {
+	return p.effectiveCtx(context.Background(), ev)
+}
+
+func (p *Plugin) effectiveCtx(ctx context.Context, ev event.Event) []string {
 	user := ev.Sender.ID
+	subject := p.subject(ctx, ev.AccountRef(), user)
+	p.syncSubject(ctx, subject)
+	ids := p.visibleIDs(user, subject)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	set := make(map[string]bool)
 	add := func(perm string) { set[perm] = true }
-	switch rank := p.rankLocked(user); {
+	switch rank := p.rankLockedIDs(ids); {
 	case rank >= rankOwner:
 		add("owner")
 	case rank >= rankAdmin:
@@ -567,16 +806,18 @@ func (p *Plugin) effective(ev event.Event) []string {
 	case event.GroupRoleOwner, event.GroupRoleAdmin:
 		add(permChatAdmin)
 	}
-	for perm := range p.grants[user] {
-		add(perm)
-	}
-	for roleName := range p.userRoles[user] {
-		role, ok := p.roleLocked(roleName)
-		if !ok {
-			continue
-		}
-		for _, perm := range role.Permissions {
+	for _, id := range ids {
+		for perm := range p.grants[id] {
 			add(perm)
+		}
+		for roleName := range p.userRoles[id] {
+			role, ok := p.roleLocked(roleName)
+			if !ok {
+				continue
+			}
+			for _, perm := range role.Permissions {
+				add(perm)
+			}
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -633,7 +874,8 @@ func (p *Plugin) Grant(ctx context.Context, userID, permission string) error {
 		p.restoreGrant(userID, permission, existed)
 		return err
 	}
-	if err := p.store.Put(ctx, namespace, "user:"+userID, raw); err != nil {
+	persist := p.storeFor(userID)
+	if err := persist.Put(ctx, namespace, "user:"+userID, raw); err != nil {
 		p.restoreGrant(userID, permission, existed)
 		return fmt.Errorf("permission: persist grant %q for %q: %w", permission, userID, err)
 	}
@@ -667,13 +909,14 @@ func (p *Plugin) Revoke(ctx context.Context, userID, permission string) error {
 		return err
 	}
 	var persistErr error
+	persist := p.storeFor(userID)
 	if empty {
-		persistErr = p.store.Delete(ctx, namespace, "user:"+userID)
+		persistErr = persist.Delete(ctx, namespace, "user:"+userID)
 		if errors.Is(persistErr, state.ErrNotFound) {
 			persistErr = nil
 		}
 	} else {
-		persistErr = p.store.Put(ctx, namespace, "user:"+userID, raw)
+		persistErr = persist.Put(ctx, namespace, "user:"+userID, raw)
 	}
 	if persistErr != nil {
 		p.restoreGrant(userID, permission, existed)
@@ -706,6 +949,9 @@ func (p *Plugin) restoreGrant(userID, permission string, existed bool) {
 
 // Has 判断用户是否被显式授权。
 func (p *Plugin) Has(userID, permission string) bool {
+	if identity.IsUserID(userID) {
+		p.syncSubject(context.Background(), userID)
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.grants[userID][permission]
@@ -787,6 +1033,87 @@ func (p *Plugin) load(ctx context.Context) error {
 		}
 		var names []string
 		if err := jsonx.Unmarshal(item.Value, &names); err != nil {
+			continue
+		}
+		set := make(map[string]bool, len(names))
+		for _, name := range names {
+			if name != "" {
+				set[name] = true
+			}
+		}
+		if len(set) > 0 {
+			p.userRoles[user] = set
+		}
+	}
+	if p.subjectStore != nil {
+		return p.loadShared(ctx)
+	}
+	return nil
+}
+
+// loadShared 把租户级共享存储中的主体授权/角色分配并入内存（#234）。
+func (p *Plugin) loadShared(ctx context.Context) error {
+	items, err := p.subjectStore.List(ctx, namespace, "user:", 0)
+	if err != nil {
+		return fmt.Errorf("permission: load shared grants: %w", err)
+	}
+	if p.grants == nil {
+		p.grants = make(map[string]map[string]bool)
+	}
+	for _, item := range items {
+		user := strings.TrimPrefix(item.Key, "user:")
+		if !identity.IsUserID(user) {
+			continue
+		}
+		var perms []string
+		if jsonx.Unmarshal(item.Value, &perms) != nil {
+			continue
+		}
+		set := make(map[string]bool, len(perms))
+		for _, perm := range perms {
+			if perm != "" {
+				set[perm] = true
+			}
+		}
+		p.grants[user] = set
+	}
+	roleItems, err := p.subjectStore.List(ctx, namespace, roleKeyPrefix, 0)
+	if err != nil {
+		return fmt.Errorf("permission: load shared roles: %w", err)
+	}
+	for _, item := range roleItems {
+		name := strings.TrimPrefix(item.Key, roleKeyPrefix)
+		if name == "" {
+			continue
+		}
+		if _, exists := p.roles[name]; exists {
+			continue
+		}
+		var role Role
+		if jsonx.Unmarshal(item.Value, &role) != nil {
+			continue
+		}
+		role.Name = name
+		role = normalizeRole(role)
+		if validateRole(role) != nil {
+			continue
+		}
+		p.roles[name] = role
+	}
+	assignmentItems, err := p.subjectStore.List(ctx, namespace, rolesKeyPrefix, 0)
+	if err != nil {
+		return fmt.Errorf("permission: load shared role assignments: %w", err)
+	}
+	if p.userRoles == nil {
+		p.userRoles = make(map[string]map[string]bool)
+	}
+	for _, item := range assignmentItems {
+		user := strings.TrimPrefix(item.Key, rolesKeyPrefix)
+		if !identity.IsUserID(user) {
+			continue
+		}
+		var names []string
+		if jsonx.Unmarshal(item.Value, &names) != nil {
 			continue
 		}
 		set := make(map[string]bool, len(names))

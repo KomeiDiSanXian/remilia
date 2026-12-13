@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -118,6 +120,10 @@ type Plugin struct {
 	store       state.Store
 	defaultMute time.Duration
 	maxMute     time.Duration
+	// resolver 是跨平台身份解析器（#234）；nil 表示 identity 未启用。
+	resolver identity.Resolver
+	// subjectStore 是租户级共享存储：usr_ 主体的警告写这里，跨账号可见。
+	subjectStore state.Store
 
 	// warnMu 串行化警告记录的读改写。
 	warnMu sync.Mutex
@@ -132,7 +138,7 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "moderation",
-			Version:     "2.1.0",
+			Version:     "2.2.0",
 			Description: "禁言/踢人/警告/清屏（/mute、/kick、/warn、/warnings、/clean）",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
@@ -156,6 +162,12 @@ func setup(pctx *plugin.Context) (any, error) {
 		defaultMute: 10 * time.Minute,
 		maxMute:     time.Hour,
 		rings:       make(map[string]*chatRing),
+	}
+	if resolver, ok := pctx.Services["identity"].(identity.Resolver); ok {
+		p.resolver = resolver
+	}
+	if manager, ok := pctx.Services["identity"].(identity.Manager); ok && manager != nil && manager.Enabled() && pctx.Account != nil {
+		p.subjectStore, _ = manager.SharedStore(pctx.Account.Tenant)
 	}
 	if raw, ok := pctx.Config["default_mute"].(string); ok {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
@@ -303,7 +315,8 @@ func (p *Plugin) handleWarn(c *engine.Context) error {
 	if reason == "" {
 		reason = defaultWarnReason
 	}
-	total, err := p.addWarning(c.Context(), c.Event().Chat.ID, target, c.Event().Sender.ID, reason)
+	subject := p.subjectFor(c, target)
+	total, err := p.addWarning(c.Context(), c.Event().Chat.ID, subject, c.Event().Sender.ID, reason)
 	if err != nil {
 		return fmt.Errorf("moderation: save warning: %w", err)
 	}
@@ -311,7 +324,8 @@ func (p *Plugin) handleWarn(c *engine.Context) error {
 }
 
 func (p *Plugin) handleWarningsSelf(c *engine.Context) error {
-	return p.replyWarnings(c, c.Event().Sender.ID, "你")
+	keys := p.warningKeys(c, c.Event().Sender.ID)
+	return p.replyWarnings(c, keys, "你")
 }
 
 func (p *Plugin) handleWarningsTarget(c *engine.Context) error {
@@ -319,11 +333,37 @@ func (p *Plugin) handleWarningsTarget(c *engine.Context) error {
 	if target == "" {
 		return reply(c, "请指定成员（@ 或 ID）。")
 	}
-	return p.replyWarnings(c, target, target)
+	return p.replyWarnings(c, p.warningKeys(c, target), target)
 }
 
-func (p *Plugin) replyWarnings(c *engine.Context, user, who string) error {
-	records, err := p.readWarnings(c.Context(), c.Event().Chat.ID, user)
+// subjectFor 把当前账号内的平台 UID 解析成跨平台主体（#234）。
+//
+// identity 未启用或 UID 未关联时返回原 UID；警告仍然按 chat 隔离。
+func (p *Plugin) subjectFor(c *engine.Context, uid string) string {
+	if p.resolver == nil || uid == "" {
+		return uid
+	}
+	if subject, ok := p.resolver.ResolveUser(c.Context(), c.Event().AccountRef(), uid); ok && subject != "" {
+		return subject
+	}
+	return uid
+}
+
+// warningKeys 返回要读取的警告键：主体键 + 原始 UID 键。
+//
+// 原始 UID 键用于兼容启用 identity 之前写入的警告；关联后新警告写主体键，
+// 因此两个键合并展示、按 ID 去重。
+func (p *Plugin) warningKeys(c *engine.Context, uid string) []string {
+	raw := uid
+	subject := p.subjectFor(c, raw)
+	if subject == raw {
+		return []string{raw}
+	}
+	return []string{subject, raw}
+}
+
+func (p *Plugin) replyWarnings(c *engine.Context, keys []string, who string) error {
+	records, err := p.readMergedWarnings(c.Context(), c.Event().Chat.ID, keys)
 	if err != nil {
 		return fmt.Errorf("moderation: load warnings: %w", err)
 	}
@@ -507,10 +547,19 @@ func (p *Plugin) addWarning(ctx context.Context, chatID, user, operator, reason 
 	if err != nil {
 		return 0, err
 	}
-	if err := p.store.Put(ctx, warnNamespace, warnKey(chatID, user), raw); err != nil {
+	if err := p.warningStore(user).Put(ctx, warnNamespace, warnKey(chatID, user), raw); err != nil {
 		return 0, err
 	}
 	return len(records), nil
+}
+
+// warningStore 返回警告数据应写入的存储：usr_ 主体写租户共享存储，
+// 平台 UID（含启用 identity 前的历史数据）写账号本地存储（#234）。
+func (p *Plugin) warningStore(user string) state.Store {
+	if p.subjectStore != nil && identity.IsUserID(user) {
+		return p.subjectStore
+	}
+	return p.store
 }
 
 // readWarnings 串行读取某个用户的警告记录。
@@ -520,9 +569,46 @@ func (p *Plugin) readWarnings(ctx context.Context, chatID, user string) ([]warni
 	return p.loadWarningsLocked(ctx, chatID, user)
 }
 
+// readMergedWarnings 合并主体键与原始 UID 键的警告，按时间升序返回。
+//
+// 同一 ID 只保留一条，避免关联前后重复写入的兼容键产生重复展示。
+func (p *Plugin) readMergedWarnings(ctx context.Context, chatID string, keys []string) ([]warning, error) {
+	p.warnMu.Lock()
+	defer p.warnMu.Unlock()
+	seen := make(map[string]bool)
+	out := make([]warning, 0, len(keys)*warningsShown)
+	for _, key := range keys {
+		records, err := p.loadWarningsLocked(ctx, chatID, key)
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range records {
+			id := rec.ID
+			if id == "" {
+				id = rec.Time.String() + "\x00" + rec.Operator + "\x00" + rec.Reason
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, rec)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Time.Equal(out[j].Time) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Time.Before(out[j].Time)
+	})
+	if len(out) > maxWarnings {
+		out = out[len(out)-maxWarnings:]
+	}
+	return out, nil
+}
+
 // loadWarningsLocked 读取警告记录；调用方必须持有 warnMu。
 func (p *Plugin) loadWarningsLocked(ctx context.Context, chatID, user string) ([]warning, error) {
-	raw, err := p.store.Get(ctx, warnNamespace, warnKey(chatID, user))
+	raw, err := p.warningStore(user).Get(ctx, warnNamespace, warnKey(chatID, user))
 	if errors.Is(err, state.ErrNotFound) {
 		return nil, nil
 	}

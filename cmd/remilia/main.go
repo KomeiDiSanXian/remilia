@@ -87,7 +87,7 @@ func currentVersionInfo() plugin.VersionInfo {
 }
 
 // runtimeServices 构造注入所有插件 Host 的进程级只读服务。
-func runtimeServices(cancel context.CancelFunc, draining func() bool) map[string]any {
+func runtimeServices(cancel context.CancelFunc, draining func() bool, mediaCache *media.Cache, identityManager identity.Manager) map[string]any {
 	services := map[string]any{plugin.ServiceVersion: currentVersionInfo()}
 	if cancel != nil {
 		services[plugin.ServiceShutdown] = func() { cancel() }
@@ -95,6 +95,12 @@ func runtimeServices(cancel context.CancelFunc, draining func() bool) map[string
 	if draining != nil {
 		// updater 等插件据此拒绝在 drain 窗口内执行更新（#236）。
 		services[plugin.ServiceDraining] = draining
+	}
+	if mediaCache != nil {
+		services[plugin.ServiceMedia] = mediaCache
+	}
+	if identityManager != nil && identityManager.Enabled() {
+		services["identity"] = identityManager
 	}
 	return services
 }
@@ -179,6 +185,17 @@ func run() error {
 			cfg.Media.Dir, cfg.Media.MaxBytes, cfg.Media.MaxEntries, cfg.Media.TTL, cfg.Media.UploadTTL, cfg.Media.GCInterval)
 		defer func() { _ = mediaCache.Close() }()
 		go runMediaGC(ctx, mediaCache, duration(cfg.Media.GCInterval))
+	}
+
+	// #234：跨平台身份图是节点级、租户作用域的服务。未启用时返回 nil，
+	// 账号插件 Host 不注入 identity 服务，行为保持账号级。
+	identityManager, closeIdentity, err := app.BuildIdentity(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeIdentity() }()
+	if identityManager != nil {
+		log.Printf("[remilia] identity graph enabled: backend=%s (tenant-scoped)", cfg.Identity.Backend)
 	}
 
 	// 配置监听只应用 logging.*；失败时旧配置与 readiness 都不变。
@@ -279,10 +296,7 @@ func run() error {
 		}
 		return false
 	}
-	nodeServices := runtimeServices(cancel, draining)
-	if mediaCache != nil {
-		nodeServices[plugin.ServiceMedia] = mediaCache
-	}
+	nodeServices := runtimeServices(cancel, draining, mediaCache, identityManager)
 	nodeHost, err := newPluginHost(plugin.HostConfig{
 		Scope:    plugin.ScopeNode,
 		Registry: registry,
@@ -354,7 +368,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), func() { cancel() })
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() })
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -557,7 +571,7 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, shutdown func()) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func()) (*runtime.Runtime, error) {
 	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
 		Registry: registry,
 		Resolver: resolver,
@@ -567,6 +581,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Version:  version,
 		Shutdown: shutdown,
 		Media:    mediaCache,
+		Identity: identityManager,
 	}, app.RuntimeOptions{})
 }
 

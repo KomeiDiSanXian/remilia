@@ -53,7 +53,7 @@ func TestBuildRuntimeDLQFailureReturnsError(t *testing.T) {
 				t.Fatalf("buildRuntime panicked instead of returning an error: %v", r)
 			}
 		}()
-		_, err = buildRuntime(context.Background(), cfg, ac, nil, nil, slog.Default(), nil, nil, nil, plugin.VersionInfo{}, nil)
+		_, err = buildRuntime(context.Background(), cfg, ac, nil, nil, slog.Default(), nil, nil, nil, plugin.VersionInfo{}, nil, nil)
 	}()
 	if err == nil {
 		t.Fatal("buildRuntime should fail when dlq.dir is not a directory")
@@ -104,7 +104,7 @@ func TestRuntimeServices(t *testing.T) {
 	date = "2026-12-13T00:00:00Z"
 
 	ctx, cancel := context.WithCancel(context.Background())
-	services := runtimeServices(cancel, nil)
+	services := runtimeServices(cancel, nil, nil, nil)
 	info, ok := services[plugin.ServiceVersion].(plugin.VersionInfo)
 	if !ok || info.Distribution != "2.0.1" || info.Framework != "v2.0.0" ||
 		info.Commit != "abc1234" || info.Built != "2026-12-13T00:00:00Z" {
@@ -121,7 +121,7 @@ func TestRuntimeServices(t *testing.T) {
 		t.Fatal("shutdown service did not cancel the root context")
 	}
 
-	if _, ok := runtimeServices(nil, nil)[plugin.ServiceShutdown]; ok {
+	if _, ok := runtimeServices(nil, nil, nil, nil)[plugin.ServiceShutdown]; ok {
 		t.Fatal("nil cancel must not inject a shutdown service")
 	}
 }

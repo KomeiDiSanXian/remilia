@@ -183,6 +183,16 @@ state:
 #   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
 #   encrypt_key: ""               # 可选 AES-GCM 密钥（base64/hex，解码后 16/24/32 字节）
 
+# 跨平台身份图（#234，opt-in）。默认关闭：/link 不注册，权限/警告继续按
+# 账号 + 平台 UID 存储。启用后同一租户下所有账号共享身份图，/link 关联码
+# 可以跨账号兑换；详见 docs/04-operations/IDENTITY.md。
+identity:
+  enabled: false            # true 时启用跨平台身份图
+  backend: memory           # memory | file | redis；node 模式必须 redis
+  # dir: data/identity      # file 后端目录（按租户 namespace 隔离）
+  # addr: 127.0.0.1:6379    # redis 后端；空值回退 state/spool/lease 地址
+  # max_entries: 1000       # 仅 file：单租户 identity namespace 条目上限
+
 dlq:
   enabled: false            # handler 失败写入 data/v2/.../dlq/handler.jsonl
 
@@ -215,6 +225,8 @@ plugins:
   #       level: 0
   #       permissions: ["command:weather:*"]
   #   # 也可以写成 map：roles: { moderator: { level: 1, permissions: [...] } }
+  # identity:
+  #   code_ttl: 10m           # /link 一次性关联码有效期（默认 10m）
   # customcommands:
   #   commands:
   #     hello: "world"
