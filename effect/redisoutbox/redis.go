@@ -642,10 +642,7 @@ func (o *Outbox) dispatchOnce() {
 // discoverShards 增量扫描 active zset：每个调度周期只读一页，避免 shard 很多时
 // 每轮 O(N) 扫描；一轮完整扫描结束后用 Retain 清掉已经消失的 shard。
 func (o *Outbox) discoverShards(now time.Time) {
-	pageSize := int64(o.cfg.Workers * 8)
-	if pageSize < dispatchPageMin {
-		pageSize = dispatchPageMin
-	}
+	pageSize := max(int64(o.cfg.Workers*8), dispatchPageMin)
 	if pageSize > dispatchPageMax {
 		pageSize = dispatchPageMax
 	}
@@ -707,10 +704,7 @@ func (o *Outbox) dispatchLegacy() {
 	// 固定扫描前 2*Workers 个会让退避中的 shard 长期占住窗口，后面的 shard
 	// 永远得不到调度。这里分页扫描，跳过 in-flight/退避项，直到凑够可派发
 	// 数量或 active 集合耗尽。
-	pageSize := int64(o.cfg.Workers * 2)
-	if pageSize < dispatchPageMin {
-		pageSize = dispatchPageMin
-	}
+	pageSize := max(int64(o.cfg.Workers*2), dispatchPageMin)
 	if pageSize > dispatchPageMax {
 		pageSize = dispatchPageMax
 	}
@@ -1047,7 +1041,7 @@ func defaultInstanceID() string {
 	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b[:]))
 }
 
-func toInt(v interface{}) int64 {
+func toInt(v any) int64 {
 	switch n := v.(type) {
 	case int64:
 		return n

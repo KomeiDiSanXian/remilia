@@ -163,11 +163,9 @@ func (a *Adapter) connectWebhook() error {
 	a.server = srv
 	a.ln = ln
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
+	a.wg.Go(func() {
 		_ = srv.Serve(ln)
-	}()
+	})
 	return nil
 }
 
@@ -277,9 +275,7 @@ func (a *Adapter) scheduleReconnect() {
 	}
 	a.reconnecting = true
 	a.mu.Unlock()
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
+	a.wg.Go(func() {
 		defer func() {
 			a.mu.Lock()
 			a.reconnecting = false
@@ -314,7 +310,7 @@ func (a *Adapter) scheduleReconnect() {
 			go a.readLoop(conn)
 			return
 		}
-	}()
+	})
 }
 
 // Recv 实现 transport.Source。
@@ -783,13 +779,13 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		method = "reaction.create"
 		params["message_id"] = e.Message.MessageID
-		emoji := ""
+		var emoji strings.Builder
 		for _, s := range e.Message.Segments {
 			if s.Type == event.SegmentText {
-				emoji += s.Text
+				emoji.WriteString(s.Text)
 			}
 		}
-		params["emoji_id"] = strings.TrimSpace(emoji)
+		params["emoji_id"] = strings.TrimSpace(emoji.String())
 	default:
 		return transport.RawCommand{}, fmt.Errorf("satori: unsupported action %s", e.Action)
 	}

@@ -75,16 +75,16 @@ func writeTestConfig() Config {
 
 // fakeWrites 汇总写回调调用次数，便于断言“被拒绝的请求没有副作用”。
 type fakeWrites struct {
-	events int32
-	fsm    int32
-	jobs   int32
-	drain  int32
-	config int32
+	events atomic.Int32
+	fsm    atomic.Int32
+	jobs   atomic.Int32
+	drain  atomic.Int32
+	config atomic.Int32
 }
 
 func (f *fakeWrites) install(cfg *Config) {
 	cfg.Plugins = func(ctx context.Context, account identity.AccountRef, action PluginAction, name string) (PluginState, error) {
-		atomic.AddInt32(&f.events, 1)
+		f.events.Add(1)
 		if account.Key() != "default/onebot/10001" {
 			return PluginState{}, NotFoundf("unknown account %s", account.Key())
 		}
@@ -103,14 +103,14 @@ func (f *fakeWrites) install(cfg *Config) {
 		}, nil
 	}
 	cfg.FSMCancel = func(_ context.Context, ref FSMRef) error {
-		atomic.AddInt32(&f.fsm, 1)
+		f.fsm.Add(1)
 		if ref.Machine == "missing" {
 			return NotFoundf("fsm session is not active")
 		}
 		return nil
 	}
 	cfg.JobAction = func(_ context.Context, ref JobRef, action JobAction) (JobState, error) {
-		atomic.AddInt32(&f.jobs, 1)
+		f.jobs.Add(1)
 		if ref.Job == "missing" {
 			return JobState{}, NotFoundf("unknown scheduler job %q", ref.Job)
 		}
@@ -127,19 +127,19 @@ func (f *fakeWrites) install(cfg *Config) {
 		return state, nil
 	}
 	cfg.Drain = func(_ context.Context, account identity.AccountRef) (runtime.DrainResult, error) {
-		atomic.AddInt32(&f.drain, 1)
+		f.drain.Add(1)
 		return runtime.DrainResult{Account: account, Phase: runtime.DrainPhaseStopped}, nil
 	}
 	cfg.ConfigReload = func(context.Context) (ConfigReloadResult, error) {
-		atomic.AddInt32(&f.config, 1)
+		f.config.Add(1)
 		return ConfigReloadResult{Applied: true, RestartRequired: []string{"admin"}}, nil
 	}
 }
 
 func (f *fakeWrites) snapshot() (events, fsm, jobs, drain, config int32) {
-	return atomic.LoadInt32(&f.events), atomic.LoadInt32(&f.fsm),
-		atomic.LoadInt32(&f.jobs), atomic.LoadInt32(&f.drain),
-		atomic.LoadInt32(&f.config)
+	return f.events.Load(), f.fsm.Load(),
+		f.jobs.Load(), f.drain.Load(),
+		f.config.Load()
 }
 
 func decodeMutation(t *testing.T, raw []byte) MutationResponse {
@@ -221,7 +221,7 @@ func TestPluginEndpointsStateAndErrorMapping(t *testing.T) {
 		cfg.WriteTimeout = 20 * time.Millisecond
 		_, slowBase := startServer(t, cfg)
 		slowURL := slowBase + "/api/v1/plugins/slow/reload?account=default/onebot/10001"
-		before := atomic.LoadInt32(&fake.events)
+		before := fake.events.Load()
 		first := do(t, requestSpec{
 			Method: http.MethodPost, URL: slowURL,
 			Headers: map[string]string{HeaderIdempotencyKey: "timeout-key"},
@@ -240,7 +240,7 @@ func TestPluginEndpointsStateAndErrorMapping(t *testing.T) {
 		if second.Status != http.StatusRequestTimeout || second.Header.Get(HeaderIdempotent) != "" {
 			t.Fatalf("timeout replay = %d headers=%v", second.Status, second.Header)
 		}
-		if got := atomic.LoadInt32(&fake.events); got != before+2 {
+		if got := fake.events.Load(); got != before+2 {
 			t.Fatalf("slow callback calls = %d, want %d", got, before+2)
 		}
 	})
@@ -328,10 +328,10 @@ func TestFSMAndJobEndpoints(t *testing.T) {
 }
 
 func TestIdempotencyReplayAndConflict(t *testing.T) {
-	var calls int32
+	var calls atomic.Int32
 	_, base := setupWriteServer(t, func(cfg *Config) {
 		cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
-			atomic.AddInt32(&calls, 1)
+			calls.Add(1)
 			return PluginState{Name: "ping", Enabled: true, Loaded: true}, nil
 		}
 	})
@@ -360,7 +360,7 @@ func TestIdempotencyReplayAndConflict(t *testing.T) {
 	if got := replay.Header.Get(HeaderRequestID); got != "retry-1" {
 		t.Fatalf("replay request id = %q", got)
 	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("callback calls = %d, want 1", got)
 	}
 
@@ -375,14 +375,14 @@ func TestIdempotencyReplayAndConflict(t *testing.T) {
 	if code := decodeError(t, conflict.Body).Code; code != "idempotency_conflict" {
 		t.Fatalf("conflict code = %q", code)
 	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("callback calls after conflict = %d", got)
 	}
 
 	// 没有 key 时不去重。
 	do(t, requestSpec{Method: http.MethodPost, URL: endpoint("reload")})
 	do(t, requestSpec{Method: http.MethodPost, URL: endpoint("reload")})
-	if got := atomic.LoadInt32(&calls); got != 3 {
+	if got := calls.Load(); got != 3 {
 		t.Fatalf("callback calls without key = %d, want 3", got)
 	}
 
@@ -394,7 +394,7 @@ func TestIdempotencyReplayAndConflict(t *testing.T) {
 	if invalid.Status != http.StatusBadRequest {
 		t.Fatalf("invalid key = %d %s", invalid.Status, invalid.Body)
 	}
-	if got := atomic.LoadInt32(&calls); got != 3 {
+	if got := calls.Load(); got != 3 {
 		t.Fatalf("callback calls after invalid key = %d", got)
 	}
 }
@@ -403,7 +403,7 @@ func TestIdempotencyReplayAndConflict(t *testing.T) {
 func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "idempotency.json")
-	var calls int32
+	var calls atomic.Int32
 	store, err := OpenFileIdempotencyStore(path, time.Hour)
 	if err != nil {
 		t.Fatalf("OpenFileIdempotencyStore: %v", err)
@@ -411,7 +411,7 @@ func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 	cfg := writeTestConfig()
 	cfg.Idempotency = store
 	cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
-		atomic.AddInt32(&calls, 1)
+		calls.Add(1)
 		return PluginState{}, NotFoundf("unknown plugin")
 	}
 	server, base := startServer(t, cfg)
@@ -425,7 +425,7 @@ func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 	if replay.Status != http.StatusNotFound || replay.Header.Get(HeaderIdempotent) != "true" {
 		t.Fatalf("replay = %d headers=%v", replay.Status, replay.Header)
 	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("calls = %d, want 1", got)
 	}
 
@@ -440,7 +440,7 @@ func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 	cfg2 := writeTestConfig()
 	cfg2.Idempotency = store2
 	cfg2.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
-		atomic.AddInt32(&calls, 1)
+		calls.Add(1)
 		return PluginState{}, NotFoundf("unknown plugin")
 	}
 	_, base2 := startServer(t, cfg2)
@@ -452,7 +452,7 @@ func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 	if afterRestart.Status != http.StatusNotFound || afterRestart.Header.Get(HeaderIdempotent) != "true" {
 		t.Fatalf("after restart = %d headers=%v", afterRestart.Status, afterRestart.Header)
 	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("calls after restart = %d, want 1", got)
 	}
 }
@@ -460,11 +460,11 @@ func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 func TestIdempotencyExpires(t *testing.T) {
 	now := time.Now()
 	store := newMemoryIdempotencyStore(time.Minute, func() time.Time { return now })
-	var calls int32
+	var calls atomic.Int32
 	cfg := writeTestConfig()
 	cfg.Idempotency = store
 	cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
-		atomic.AddInt32(&calls, 1)
+		calls.Add(1)
 		return PluginState{Name: "ping", Enabled: true, Loaded: true}, nil
 	}
 	_, base := startServer(t, cfg)
@@ -476,17 +476,17 @@ func TestIdempotencyExpires(t *testing.T) {
 	if again.Header.Get(HeaderIdempotent) != "" {
 		t.Fatal("expired record must not be replayed")
 	}
-	if got := atomic.LoadInt32(&calls); got != 2 {
+	if got := calls.Load(); got != 2 {
 		t.Fatalf("calls = %d, want 2", got)
 	}
 }
 
 func TestIdempotencyConcurrentReuse(t *testing.T) {
-	var calls int32
+	var calls atomic.Int32
 	_, base := setupWriteServer(t, func(cfg *Config) {
 		cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
 			time.Sleep(20 * time.Millisecond)
-			atomic.AddInt32(&calls, 1)
+			calls.Add(1)
 			return PluginState{Name: "ping", Enabled: true, Loaded: true}, nil
 		}
 	})
@@ -497,7 +497,7 @@ func TestIdempotencyConcurrentReuse(t *testing.T) {
 	}
 	results := make(chan outcome, workers)
 	endpoint := base + "/api/v1/plugins/ping/reload?account=default/onebot/10001"
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
 			req, err := http.NewRequest(http.MethodPost, endpoint, nil)
 			if err != nil {
@@ -515,7 +515,7 @@ func TestIdempotencyConcurrentReuse(t *testing.T) {
 			results <- outcome{status: resp.StatusCode}
 		}()
 	}
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		result := <-results
 		if result.err != nil {
 			t.Fatalf("worker %d: %v", i, result.err)
@@ -524,7 +524,7 @@ func TestIdempotencyConcurrentReuse(t *testing.T) {
 			t.Fatalf("worker %d status = %d", i, result.status)
 		}
 	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("callback calls = %d, want 1", got)
 	}
 }

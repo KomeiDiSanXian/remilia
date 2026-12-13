@@ -3,6 +3,7 @@ package qos
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -32,9 +33,7 @@ func (p ShardPolicy) Normalize() ShardPolicy {
 	}
 	if len(p.Weights) > 0 {
 		weights := make(map[string]int, len(p.Weights))
-		for key, weight := range p.Weights {
-			weights[key] = weight
-		}
+		maps.Copy(weights, p.Weights)
 		p.Weights = weights
 	}
 	return p

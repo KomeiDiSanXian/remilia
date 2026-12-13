@@ -75,7 +75,7 @@ func TestListSweepIsBoundedButFiltersAllExpired(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	s := newMemoryWithClock(func() time.Time { return now })
 	const total = listSweepLimit + 10
-	for i := 0; i < total; i++ {
+	for i := range total {
 		key := "dead-" + strconv.Itoa(i)
 		if err := s.Put(ctx, "ns", key, []byte("x"), WithTTL(time.Minute)); err != nil {
 			t.Fatalf("Put %s: %v", key, err)

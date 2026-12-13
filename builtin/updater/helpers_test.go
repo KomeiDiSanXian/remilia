@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,9 +128,7 @@ func checksumsFor(files map[string][]byte) []byte {
 func newReleaseServer(t *testing.T, tag string, files map[string][]byte, withChecksums bool, override []byte) *httptest.Server {
 	t.Helper()
 	served := make(map[string][]byte, len(files)+1)
-	for name, data := range files {
-		served[name] = data
-	}
+	maps.Copy(served, files)
 	if withChecksums {
 		sums := override
 		if sums == nil {

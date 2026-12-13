@@ -502,10 +502,7 @@ func appendWindow(times []time.Time, now time.Time, limit int) []time.Time {
 		}
 	}
 	kept = append(kept, now)
-	maxLen := limit + 1
-	if maxLen < 2 {
-		maxLen = 2
-	}
+	maxLen := max(limit+1, 2)
 	if len(kept) > maxLen {
 		kept = kept[len(kept)-maxLen:]
 	}
@@ -697,9 +694,7 @@ func (p *Plugin) startPurge(parent context.Context) {
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	p.cancel = cancel
-	p.wg.Add(1)
-	go func() {
-		defer p.wg.Done()
+	p.wg.Go(func() {
 		ticker := time.NewTicker(p.cfg.purgeInterval)
 		defer ticker.Stop()
 		for {
@@ -710,7 +705,7 @@ func (p *Plugin) startPurge(parent context.Context) {
 				p.purgeExpired(ctx)
 			}
 		}
-	}()
+	})
 }
 
 // Close 停止后台清理循环；Host 在 Teardown 时调用。

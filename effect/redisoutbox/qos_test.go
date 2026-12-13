@@ -35,7 +35,7 @@ func TestFairSchedulingNoisyShardDoesNotStarve(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	enqueueN := func(shard string, n int) {
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if err := o.Enqueue(context.Background(), eff(o.cfg.Account, shard, shard+"-"+itoaN(i))); err != nil {
 				t.Fatalf("Enqueue %s #%d: %v", shard, i, err)
 			}
@@ -118,7 +118,7 @@ func TestFairSchedulingBatchCapYields(t *testing.T) {
 	if err := o.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if err := o.Enqueue(context.Background(), eff(o.cfg.Account, "noisy", "noisy-"+itoaN(i))); err != nil {
 			t.Fatalf("Enqueue noisy #%d: %v", i, err)
 		}
@@ -174,7 +174,7 @@ collected:
 		}
 	}
 	// 对已经结束的轮次，用下一轮开始时已发送数量计算本轮记录数。
-	for i := 0; i < quietIdx; i++ {
+	for i := range quietIdx {
 		records := got[i+1].sentStart - got[i].sentStart
 		if records > got[i].job.batch {
 			t.Fatalf("turn %s sent %d records, batch cap is %d",

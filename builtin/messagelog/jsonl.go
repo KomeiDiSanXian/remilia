@@ -319,10 +319,7 @@ func scanFileLinesReverse(path string, fn func(line []byte) bool) error {
 	var buf []byte
 	pos := size
 	for pos > 0 {
-		readSize := int64(chunkSize)
-		if pos < readSize {
-			readSize = pos
-		}
+		readSize := min(pos, int64(chunkSize))
 		pos -= readSize
 		chunk := make([]byte, readSize)
 		if _, err := f.ReadAt(chunk, pos); err != nil && !errors.Is(err, io.EOF) {
@@ -433,10 +430,7 @@ func tailLines(path string, n int) ([]string, error) {
 	var buf []byte
 	pos := size
 	for pos > 0 {
-		readSize := int64(chunkSize)
-		if pos < readSize {
-			readSize = pos
-		}
+		readSize := min(pos, int64(chunkSize))
 		pos -= readSize
 		chunk := make([]byte, readSize)
 		if _, err := f.ReadAt(chunk, pos); err != nil && !errors.Is(err, io.EOF) {

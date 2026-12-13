@@ -22,6 +22,7 @@ package qos
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -171,10 +172,7 @@ func (c Config) Normalize() Config {
 		c.ShardIdleTTL = DefaultShardIdleTTL
 	}
 	if c.Burst <= 0 && c.PerSecond > 0 {
-		c.Burst = int(c.PerSecond)
-		if c.Burst < 1 {
-			c.Burst = 1
-		}
+		c.Burst = max(int(c.PerSecond), 1)
 	}
 	if c.DispatchBatch <= 0 {
 		c.DispatchBatch = DefaultDispatchBatch
@@ -187,9 +185,7 @@ func (c Config) Normalize() Config {
 	}
 	if len(c.Weights) > 0 {
 		weights := make(map[string]int, len(c.Weights))
-		for key, weight := range c.Weights {
-			weights[key] = weight
-		}
+		maps.Copy(weights, c.Weights)
 		c.Weights = weights
 	}
 	return c

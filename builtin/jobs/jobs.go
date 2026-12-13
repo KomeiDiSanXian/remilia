@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -313,8 +314,8 @@ func formatJobHistory(records []job.Record) string {
 		return "暂无执行历史。"
 	}
 	lines := make([]string, 0, len(records))
-	for i := len(records) - 1; i >= 0; i-- {
-		r := records[i]
+	for _, r := range slices.Backward(records) {
+
 		if r.Skipped {
 			lines = append(lines, fmt.Sprintf("%s 跳过：%s", formatTime(r.Start), r.Error))
 			continue
@@ -334,8 +335,8 @@ func formatSchedulerHistory(records []scheduler.RunRecord) string {
 		return "暂无执行历史。"
 	}
 	lines := make([]string, 0, len(records))
-	for i := len(records) - 1; i >= 0; i-- {
-		r := records[i]
+	for _, r := range slices.Backward(records) {
+
 		if r.Skipped {
 			lines = append(lines, fmt.Sprintf("%s 跳过：%s", formatTime(r.Start), r.Error))
 			continue

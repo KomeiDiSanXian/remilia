@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -325,9 +326,7 @@ func (s *Store) namespace(name string) (*namespace, error) {
 		if data.Namespace != "" && data.Namespace != name {
 			return nil, fmt.Errorf("filestore: namespace hash collision at %s", path)
 		}
-		for key, e := range data.Entries {
-			n.entries[key] = e
-		}
+		maps.Copy(n.entries, data.Entries)
 	case errors.Is(err, os.ErrNotExist):
 	default:
 		return nil, fmt.Errorf("filestore: read %s: %w", path, err)

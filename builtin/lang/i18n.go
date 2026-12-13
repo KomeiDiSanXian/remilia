@@ -7,6 +7,7 @@ package lang
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
@@ -127,10 +128,5 @@ func setup(pctx *plugin.Context) (any, error) {
 }
 
 func (p *Plugin) hasLocale(locale string) bool {
-	for _, candidate := range p.bundle.Locales() {
-		if candidate == locale {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.bundle.Locales(), locale)
 }

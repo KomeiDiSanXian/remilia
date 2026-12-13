@@ -166,7 +166,7 @@ func TestOrderingIsDeterministic(t *testing.T) {
 		t.Fatalf("long contains did not win: %+v %v", rule, ok)
 	}
 	first, _ := p.Match("well hello world!")
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		next, _ := p.Match("well hello world!")
 		if next.ID != first.ID {
 			t.Fatalf("ordering changed: %q != %q", next.ID, first.ID)

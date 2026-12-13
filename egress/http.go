@@ -95,8 +95,7 @@ func (h *HTTP) Deliver(ctx context.Context, d Delivery) error {
 	if err != nil {
 		// 去掉 net/url 包装里的完整 URL，避免接收方地址（可能带临时查询参数）
 		// 进入日志/DLQ。
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
 			err = urlErr.Err
 		}
 		return &RetryableError{Err: fmt.Errorf("egress: post: %w", err)}

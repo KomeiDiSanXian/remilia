@@ -669,10 +669,7 @@ func utf16Slice(text string, offset, length int) string {
 	if offset >= len(units) {
 		return ""
 	}
-	end := offset + length
-	if end > len(units) {
-		end = len(units)
-	}
+	end := min(offset+length, len(units))
 	return string(utf16.Decode(units[offset:end]))
 }
 
@@ -1009,12 +1006,10 @@ func (e *apiError) Error() string {
 // 401/403/400 等请求错误重试无意义；409（双轮询冲突）、429（限流）、
 // 5xx 与网络/解码错误按瞬时故障处理。
 func transientPollError(err error) bool {
-	var limited *transport.RateLimitedError
-	if errors.As(err, &limited) {
+	if _, ok := errors.AsType[*transport.RateLimitedError](err); ok {
 		return true
 	}
-	var api *apiError
-	if errors.As(err, &api) {
+	if api, ok := errors.AsType[*apiError](err); ok {
 		switch {
 		case api.Code == http.StatusConflict,
 			api.Code == http.StatusTooManyRequests,

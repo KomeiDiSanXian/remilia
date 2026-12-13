@@ -141,9 +141,9 @@ func evaluate(expr string, maxDice, maxSides int, roll func(int) int) (int, stri
 
 func parseTerm(raw string) (term, error) {
 	var t term
-	if idx := strings.IndexByte(raw, 'd'); idx >= 0 {
-		countRaw := raw[:idx]
-		sidesRaw := raw[idx+1:]
+	if before, after, ok := strings.Cut(raw, "d"); ok {
+		countRaw := before
+		sidesRaw := after
 		t.count = 1
 		if countRaw != "" {
 			n, err := strconv.Atoi(countRaw)

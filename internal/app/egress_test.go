@@ -263,7 +263,7 @@ func TestPublishEffectAfterSendNotBlockedByEgress(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	send := publishEffectAfterSend(dispatcher, account, func(context.Context, effect.Effect) error { return nil })
 	start := time.Now()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		e := testEffectForApp("eff-" + string(rune('a'+i%26)))
 		if err := send(context.Background(), e); err != nil {
 			t.Fatalf("send %d: %v", i, err)

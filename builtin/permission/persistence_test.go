@@ -63,7 +63,7 @@ func TestConcurrentGrantKeepsAllPermissions(t *testing.T) {
 	const n = 16
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -77,7 +77,7 @@ func TestConcurrentGrantKeepsAllPermissions(t *testing.T) {
 	for err := range errs {
 		t.Fatalf("Grant: %v", err)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if !p.Has("u1", fmt.Sprintf("perm:%d", i)) {
 			t.Fatalf("grant perm:%d lost in memory", i)
 		}
@@ -86,7 +86,7 @@ func TestConcurrentGrantKeepsAllPermissions(t *testing.T) {
 	if err := reloaded.load(ctx); err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if !reloaded.Has("u1", fmt.Sprintf("perm:%d", i)) {
 			t.Fatalf("grant perm:%d lost after reload", i)
 		}

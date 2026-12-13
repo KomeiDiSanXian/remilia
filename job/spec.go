@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -180,10 +181,8 @@ func validateSpec(spec Spec) error {
 	if spec.Retry.MaxBackoff < 0 {
 		return fmt.Errorf("job %s: retry max backoff must not be negative", spec.ID)
 	}
-	for _, next := range spec.Chain {
-		if next == spec.ID {
-			return fmt.Errorf("job %s: chain must not reference itself", spec.ID)
-		}
+	if slices.Contains(spec.Chain, spec.ID) {
+		return fmt.Errorf("job %s: chain must not reference itself", spec.ID)
 	}
 	return nil
 }

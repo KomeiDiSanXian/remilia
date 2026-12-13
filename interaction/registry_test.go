@@ -56,7 +56,7 @@ func TestRegistryMultiUseTokenStaysValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		got, err := reg.Consume(ctx, rec.Token, testClaim("c1", "u1"))
 		if err != nil {
 			t.Fatalf("consume %d: %v", i, err)
@@ -126,10 +126,8 @@ func TestRegistryUnknownAndConcurrentConsume(t *testing.T) {
 	var wins, replays atomic.Int32
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			<-start
 			_, err := reg.Consume(ctx, rec.Token, testClaim("c1", "u1"))
 			switch {
@@ -140,7 +138,7 @@ func TestRegistryUnknownAndConcurrentConsume(t *testing.T) {
 			default:
 				t.Errorf("consume: %v", err)
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

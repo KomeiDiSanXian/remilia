@@ -51,7 +51,7 @@ func (g *StoreGraph) CreateLinkCode(ctx context.Context, tenant string, creator 
 		return LinkCode{}, fmt.Errorf("identity: link code ttl must be positive")
 	}
 	now := g.now().UTC()
-	for attempt := 0; attempt < linkAttempts; attempt++ {
+	for range linkAttempts {
 		code, err := newLinkCode()
 		if err != nil {
 			return LinkCode{}, err
@@ -171,7 +171,7 @@ func newLinkCode() (string, error) {
 	var b strings.Builder
 	b.Grow(codeLength)
 	max := big.NewInt(int64(len(codeAlphabet)))
-	for i := 0; i < codeLength; i++ {
+	for range codeLength {
 		n, err := rand.Int(rand.Reader, max)
 		if err != nil {
 			return "", fmt.Errorf("identity: generate link code: %w", err)

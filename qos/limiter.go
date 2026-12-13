@@ -3,6 +3,7 @@ package qos
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 
@@ -119,12 +120,10 @@ func (l *Limiter) Acquire(ctx context.Context, ref identity.AccountRef) (WaitInf
 		info.Wait = true
 		info.Reason = quota.Reason
 		info.RetryAfter = retry
-		wait := retry
-		if wait > time.Second {
+		wait := min(retry,
 			// 每日配额可能要等数小时；分段等待以便时钟注入/日切在测试与
 			// 长连接场景下都能及时生效。
-			wait = time.Second
-		}
+			time.Second)
 		if wait <= 0 {
 			wait = time.Millisecond
 		}
@@ -298,9 +297,7 @@ func (l *Limiter) Stats(ref identity.AccountRef) AccountStats {
 	out.Throttled = b.throttled
 	if len(b.byReason) > 0 {
 		out.ByReason = make(map[Reason]uint64, len(b.byReason))
-		for reason, count := range b.byReason {
-			out.ByReason[reason] = count
-		}
+		maps.Copy(out.ByReason, b.byReason)
 	}
 	return out
 }

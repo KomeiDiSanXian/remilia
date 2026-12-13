@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -143,13 +144,9 @@ func (p *Plugin) statusCommand(c *engine.Context, args []string) error {
 	}
 	perMinute := p.cfg.perMinute
 	configLimits := make(map[string]int, len(p.cfg.perCommand))
-	for name, n := range p.cfg.perCommand {
-		configLimits[name] = n
-	}
+	maps.Copy(configLimits, p.cfg.perCommand)
 	persisted := make(map[string]limitRecord, len(p.limits))
-	for name, rec := range p.limits {
-		persisted[name] = rec
-	}
+	maps.Copy(persisted, p.limits)
 	p.mu.Unlock()
 
 	sort.Slice(commandWindows, func(i, j int) bool { return commandWindows[i].name < commandWindows[j].name })
@@ -369,13 +366,9 @@ func (p *Plugin) limitCommand(c *engine.Context, args []string) error {
 func (p *Plugin) listLimits(c *engine.Context) error {
 	p.mu.Lock()
 	configLimits := make(map[string]int, len(p.cfg.perCommand))
-	for name, n := range p.cfg.perCommand {
-		configLimits[name] = n
-	}
+	maps.Copy(configLimits, p.cfg.perCommand)
 	persisted := make(map[string]limitRecord, len(p.limits))
-	for name, rec := range p.limits {
-		persisted[name] = rec
-	}
+	maps.Copy(persisted, p.limits)
 	perMinute := p.cfg.perMinute
 	p.mu.Unlock()
 

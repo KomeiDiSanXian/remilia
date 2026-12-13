@@ -137,7 +137,7 @@ func TestHistoryReaderWhileOpen(t *testing.T) {
 	dir := t.TempDir()
 	w := openTestWAL(t, dir, time.Now())
 	at := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		d := fixedDelivery("snap-"+string(rune('0'+i)), at.Add(time.Duration(i)*time.Minute))
 		if _, err := w.Append(ctx, d); err != nil {
 			t.Fatalf("Append: %v", err)

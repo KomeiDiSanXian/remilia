@@ -203,11 +203,9 @@ func TestConcurrentTDataAndReload(t *testing.T) {
 	const iterations = 200
 	errs := make(chan error, readers*iterations+64)
 	var wg sync.WaitGroup
-	for i := 0; i < readers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
+	for range readers {
+		wg.Go(func() {
+			for range iterations {
 				got, err := b.TData("zh-CN", "hello", map[string]any{"name": "Alice"})
 				if err != nil {
 					errs <- fmt.Errorf("TData: %w", err)
@@ -220,12 +218,10 @@ func TestConcurrentTDataAndReload(t *testing.T) {
 					errs <- fmt.Errorf("T = %q", got)
 				}
 			}
-		}()
+		})
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for j := 0; j < 50; j++ {
+	wg.Go(func() {
+		for j := range 50 {
 			text := "你好"
 			if j%2 == 1 {
 				text = "您好"
@@ -236,7 +232,7 @@ func TestConcurrentTDataAndReload(t *testing.T) {
 				return
 			}
 		}
-	}()
+	})
 	wg.Wait()
 	close(errs)
 	for err := range errs {

@@ -260,7 +260,7 @@ func key(chat, user string) string { return "pending:" + chat + ":" + user }
 
 func randomCode(n int) (string, error) {
 	var b strings.Builder
-	for i := 0; i < n; i++ {
+	for range n {
 		v, err := rand.Int(rand.Reader, big.NewInt(10))
 		if err != nil {
 			return "", err

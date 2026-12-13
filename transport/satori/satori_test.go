@@ -65,8 +65,7 @@ func TestSatoriConnectDecodeSend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -190,8 +189,7 @@ func TestWebhookModeAuthAndDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := a.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

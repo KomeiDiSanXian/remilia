@@ -278,7 +278,7 @@ func TestChatAdminCannotChangeAccountWideAntispam(t *testing.T) {
 	requireDenied(t, em)
 
 	em.reset()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		process(t, eng, em, groupMessage("g2", "spammer", "spam", event.GroupRoleMember))
 	}
 	if !em.deleted() {

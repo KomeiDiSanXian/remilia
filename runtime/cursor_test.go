@@ -12,8 +12,7 @@ import (
 )
 
 func TestRuntimeCommitsSourceCursorAfterAppend(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	src := mock.NewSource(account)
 	rt, _ := testRuntime(t, account, src, HandlerFunc(func(context.Context, event.Event) error { return nil }))

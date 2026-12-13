@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -385,9 +386,7 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	}
 	m.closed = true
 	entries := make(map[string]*accountEntry, len(m.entries))
-	for key, e := range m.entries {
-		entries[key] = e
-	}
+	maps.Copy(entries, m.entries)
 	m.mu.Unlock()
 
 	var errs []error
@@ -415,9 +414,7 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	prepared := make(map[string]*Runtime, len(m.prepared))
-	for key, rt := range m.prepared {
-		prepared[key] = rt
-	}
+	maps.Copy(prepared, m.prepared)
 	m.prepared = make(map[string]*Runtime)
 	m.mu.Unlock()
 	for key, rt := range prepared {
@@ -630,9 +627,7 @@ func (m *AccountManager) DrainMetrics() DrainMetrics {
 	for key, stats := range m.drainStats {
 		copied := stats
 		copied.Handover = make(map[string]uint64, len(stats.Handover))
-		for result, count := range stats.Handover {
-			copied.Handover[result] = count
-		}
+		maps.Copy(copied.Handover, stats.Handover)
 		copied.DurationBuckets = append([]uint64(nil), stats.DurationBuckets...)
 		out.Accounts[key] = copied
 	}
@@ -727,17 +722,11 @@ func (m *AccountManager) Status() []AccountStatus {
 		}
 	}
 	prepared := make(map[string]*Runtime, len(m.prepared))
-	for key, rt := range m.prepared {
-		prepared[key] = rt
-	}
+	maps.Copy(prepared, m.prepared)
 	placement := make(map[string]PlacementStatus, len(m.placement))
-	for key, status := range m.placement {
-		placement[key] = status
-	}
+	maps.Copy(placement, m.placement)
 	results := make(map[string]DrainResult, len(m.drainResults))
-	for key, res := range m.drainResults {
-		results[key] = res
-	}
+	maps.Copy(results, m.drainResults)
 	m.mu.Unlock()
 
 	out := make([]AccountStatus, 0, len(desired))

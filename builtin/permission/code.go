@@ -156,7 +156,7 @@ func (p *Plugin) createCode(ctx context.Context, actor, roleName string, ttl tim
 }
 
 func (p *Plugin) uniqueCode(ctx context.Context) (string, error) {
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		code, err := generateCode()
 		if err != nil {
 			return "", err

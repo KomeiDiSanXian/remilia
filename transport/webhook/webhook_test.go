@@ -99,8 +99,7 @@ func TestStartAndClose(t *testing.T) {
 	s := spool.NewMemory()
 	r := newReceiver(t, s, nil)
 	r.cfg.Addr = "127.0.0.1:0"
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := r.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -145,7 +144,7 @@ func TestHandlerDuplicateThreeTimes(t *testing.T) {
 	s := spool.NewMemory()
 	r := newReceiver(t, s, nil)
 	h := r.Handler()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if rec := post(t, h, "same"); rec.Code != http.StatusOK {
 			t.Fatalf("post %d = %d", i, rec.Code)
 		}

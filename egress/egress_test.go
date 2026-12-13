@@ -304,7 +304,7 @@ func TestFiltersMatch(t *testing.T) {
 
 func TestQueueDropOldest(t *testing.T) {
 	q := newEnvelopeQueue(2, DropOldest)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		dropped, ok := q.push(Delivery{Envelope: Envelope{ID: string(rune('a' + i))}})
 		if want := i == 2; dropped != want {
 			t.Fatalf("push %d dropped=%v want %v", i, dropped, want)
@@ -329,14 +329,12 @@ func TestQueueCloseWakesAllWaiters(t *testing.T) {
 	q := newEnvelopeQueue(8, DropOldest)
 	const workers = 4
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			if _, ok := q.pop(context.Background()); ok {
 				t.Error("empty closed queue must not return an item")
 			}
-		}()
+		})
 	}
 	// 让多数 worker 进入等待；即使没赶上 close，也必须立即返回。
 	time.Sleep(10 * time.Millisecond)
@@ -397,7 +395,7 @@ func TestDispatcherSlowSinkDoesNotBlockPublish(t *testing.T) {
 	}
 	d := newTestDispatcher(t, testConfig(t, testSubscription("slow")), table)
 	start := time.Now()
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
 	}
 	elapsed := time.Since(start)
@@ -444,7 +442,7 @@ func TestDispatcherCloseDrainsQueued(t *testing.T) {
 	cfg.QueueSize = 64
 	cfg.Workers = 3
 	d := newTestDispatcher(t, cfg, table)
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		d.PublishEvent(context.Background(), testEvent("e"+string(rune('a'+i))))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

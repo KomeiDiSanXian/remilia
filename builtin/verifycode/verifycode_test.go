@@ -100,7 +100,7 @@ func TestVerifyFailureMutes(t *testing.T) {
 	}
 	_ = codeFromReply(t, em)
 	em.effects = nil
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := eng.Process(ctx, msgEv("u2", "0000")); err != nil {
 			t.Fatalf("wrong %d: %v", i, err)
 		}

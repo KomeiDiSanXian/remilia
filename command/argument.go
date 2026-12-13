@@ -3,6 +3,7 @@ package command
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -232,13 +233,7 @@ func (a Argument) bindValue(raw string) (Value, error) {
 // checkValue 执行 Choices/Pattern/Min/Max 约束。
 func (a Argument) checkValue(raw string, value any) error {
 	if len(a.Choices) > 0 {
-		matched := false
-		for _, choice := range a.Choices {
-			if choice == raw {
-				matched = true
-				break
-			}
-		}
+		matched := slices.Contains(a.Choices, raw)
 		if !matched {
 			return fmt.Errorf("参数 <%s> 的值 %q 不在可选范围（%s）内",
 				a.Name, raw, strings.Join(a.Choices, "、"))

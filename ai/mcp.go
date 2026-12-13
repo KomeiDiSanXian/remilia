@@ -600,8 +600,8 @@ func decodeSSEResponse(r io.Reader, id int64) (jsonx.RawMessage, error) {
 		if strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") || strings.HasPrefix(line, "id:") {
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		if after, ok := strings.CutPrefix(line, "data:"); ok {
+			data = append(data, strings.TrimSpace(after))
 		}
 	}
 	result, found, err := flush()

@@ -53,7 +53,7 @@ func BenchmarkParityMemory(b *testing.B) {
 		}
 	})
 	b.Run("List/100", func(b *testing.B) {
-		for i := 0; i < 100; i++ {
+		for i := range 100 {
 			if err := s.Put(ctx, "list", "key:"+strconv.Itoa(i), small); err != nil {
 				b.Fatal(err)
 			}

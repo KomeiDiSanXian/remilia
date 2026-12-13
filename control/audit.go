@@ -164,7 +164,7 @@ func (l *FileAuditLog) Query(filter AuditFilter) ([]AuditEvent, error) {
 		return nil, fmt.Errorf("control: read audit log: %w", err)
 	}
 	events := make([]AuditEvent, 0, strings.Count(string(raw), "\n"))
-	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue

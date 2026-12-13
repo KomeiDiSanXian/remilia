@@ -24,7 +24,7 @@ func TestShardSchedulerNoisyNeighbor(t *testing.T) {
 
 	first := make(map[string]int, len(keys))
 	counts := make(map[string]int, len(keys))
-	for i := 0; i < 400; i++ {
+	for i := range 400 {
 		turn, ok := s.Next(now, nil)
 		if !ok {
 			t.Fatalf("Next #%d: no shard", i)
@@ -53,7 +53,7 @@ func TestShardSchedulerWeights(t *testing.T) {
 	now := time.Unix(2000, 0).UTC()
 	s.Observe([]string{"t/p/a/chat/noisy", "t/p/a/chat/quiet"}, now)
 	counts := map[string]int{}
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		turn, ok := s.Next(now, nil)
 		if !ok {
 			t.Fatalf("Next #%d: no shard", i)
@@ -79,7 +79,7 @@ func TestShardSchedulerSkipAndRemove(t *testing.T) {
 		t.Fatalf("first turn = %+v, %v", turn, ok)
 	}
 	// 跳过 a：只剩 b，且 a 不累计 credit。
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		turn, ok := s.Next(now, func(key string) bool { return key == "a" })
 		if !ok || turn.Key != "b" {
 			t.Fatalf("skip turn = %+v, %v", turn, ok)
@@ -107,7 +107,7 @@ func TestShardSchedulerRetainAndIdleTTL(t *testing.T) {
 		t.Fatalf("Len after retain = %d", s.Len())
 	}
 	// 空 shard 被移除后不会占用轮次。
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		if turn, ok := s.Next(now, nil); !ok || turn.Key != "a" {
 			t.Fatalf("turn = %+v, ok=%v", turn, ok)
 		}

@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -101,9 +102,7 @@ func newCommandHost(t *testing.T, cfg map[string]any, services map[string]any, v
 		}
 	}
 	allServices := map[string]any{plugin.ServiceVersion: version}
-	for k, v := range services {
-		allServices[k] = v
-	}
+	maps.Copy(allServices, services)
 	eng := engine.New()
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	h, err := plugin.NewHost(plugin.HostConfig{

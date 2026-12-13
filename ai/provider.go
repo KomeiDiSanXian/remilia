@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -167,10 +168,7 @@ func (p *EchoProvider) Stream(ctx context.Context, req Request, fn func(Delta) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		end := start + size
-		if end > len(text) {
-			end = len(text)
-		}
+		end := min(start+size, len(text))
 		if err := fn(Delta{Content: string(text[start:end])}); err != nil {
 			return err
 		}
@@ -203,9 +201,9 @@ func lastMessage(messages []Message) *Message {
 }
 
 func lastUserContent(messages []Message) string {
-	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == RoleUser {
-			return messages[i].Content
+	for _, message := range slices.Backward(messages) {
+		if message.Role == RoleUser {
+			return message.Content
 		}
 	}
 	return ""

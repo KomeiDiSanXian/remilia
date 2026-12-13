@@ -273,7 +273,7 @@ func TestRunImportsWhitelistIdempotently(t *testing.T) {
 	args := []string{"-db", dbPath, "-account", ref.Key(), "-state-dir", stateDir}
 
 	var first map[string]string
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		var out, errOut bytes.Buffer
 		if err := runWith(args, &out, &errOut); err != nil {
 			t.Fatalf("run %d: %v (stderr=%s)", i, err, errOut.String())

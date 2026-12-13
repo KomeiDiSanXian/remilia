@@ -227,7 +227,7 @@ func (r *configReloader) settle(ctx context.Context, raw []byte) ([]byte, bool) 
 	}
 	stable := raw
 	// 上限避免持续写入把监听协程永久卡住。
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		timer := time.NewTimer(r.debounce)
 		select {
 		case <-ctx.Done():

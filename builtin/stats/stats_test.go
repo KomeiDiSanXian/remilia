@@ -93,12 +93,12 @@ func TestStatsReportScopesToCurrentChat(t *testing.T) {
 	}
 	eng, _ := newHost(t, st)
 	ctx := context.Background()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := eng.Process(ctx, evAt(event.KindGroupMessage, "g1", "u1")); err != nil {
 			t.Fatalf("seed g1: %v", err)
 		}
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := eng.Process(ctx, evAt(event.KindGroupMessage, "g2", "u2")); err != nil {
 			t.Fatalf("seed g2: %v", err)
 		}
@@ -158,7 +158,7 @@ func TestStatsCountFlushAndReload(t *testing.T) {
 	}
 	eng, h := newHost(t, st)
 	ctx := context.Background()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := eng.Process(ctx, ev("g1", "u1")); err != nil {
 			t.Fatalf("Process: %v", err)
 		}

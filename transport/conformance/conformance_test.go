@@ -167,7 +167,6 @@ func containsRaw(cmd transport.RawCommand, needle string) bool {
 // 显式记录；声明的动作返回 ErrNotSupported 视为自相矛盾，必须失败。
 func TestDeclaredActionsHaveWorkingPath(t *testing.T) {
 	for _, a := range Adapters() {
-		a := a
 		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
 			h, ticket := prepare(t, a)
 			caps := h.Capabilities()
@@ -197,7 +196,6 @@ func TestDeclaredActionsHaveWorkingPath(t *testing.T) {
 // TestUndeclaredActionsSnapshot 锁定未声明却可编码的动作集合。
 func TestUndeclaredActionsSnapshot(t *testing.T) {
 	for _, a := range Adapters() {
-		a := a
 		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
 			h := mustNew(t, a)
 			got, err := undeclaredActions(h, h.Capabilities())
@@ -539,7 +537,6 @@ var capabilityChecks = []capCheck{
 // TestCapabilityPaths 逐能力位验证“声明 ⇒ 有可执行路径”。
 func TestCapabilityPaths(t *testing.T) {
 	for _, a := range Adapters() {
-		a := a
 		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
 			h, ticket := prepare(t, a)
 			caps := h.Capabilities()
@@ -568,7 +565,6 @@ func TestCapabilityCoverage(t *testing.T) {
 	}
 
 	for _, a := range Adapters() {
-		a := a
 		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
 			h := mustNew(t, a)
 			caps := h.Capabilities()
@@ -622,14 +618,12 @@ func unverifiedReason(a Adapter, capability string) (string, bool) {
 // TestDecodeFixtures 校验每个模式都能把真实 wire 样本解成期望事件。
 func TestDecodeFixtures(t *testing.T) {
 	for _, a := range Adapters() {
-		a := a
 		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
 			if len(a.Decode) == 0 {
 				t.Fatalf("没有登记入站样本：新 wire 形状必须补 fixture")
 			}
 			h := mustNew(t, a)
 			for _, f := range a.Decode {
-				f := f
 				t.Run(f.Name, func(t *testing.T) {
 					ev, err := h.Decode(fixtureDelivery(a, f))
 					if err != nil {
@@ -677,7 +671,6 @@ func TestDecodeFixtures(t *testing.T) {
 // 否则被动回复链路在声明层面就是断的。
 func TestDecodeEncodeReplyRoundTrip(t *testing.T) {
 	for _, a := range Adapters() {
-		a := a
 		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
 			h, ticket := prepare(t, a)
 			if ticket == "" {
@@ -881,7 +874,6 @@ func TestTypedUnsupportedManagement(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			h := tc.build(t)
 			err := tc.call(ctx, h)

@@ -227,7 +227,7 @@ func TestAuditSearchByUserActionTimeKeyword(t *testing.T) {
 func TestAuditRecentLimitAndStats(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Now().UTC().Add(-time.Hour)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		env.audit(t, Record{
 			Time:    now.Add(time.Duration(i) * time.Minute),
 			UserID:  "u1",
@@ -413,7 +413,7 @@ func TestAuditExportFile(t *testing.T) {
 	dir := t.TempDir()
 	env := newTestEnv(t, map[string]any{"dir": dir})
 	now := time.Now().UTC().Add(-time.Minute)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		env.audit(t, Record{
 			Time: now.Add(time.Duration(i) * time.Second), UserID: "u1", ChatID: "g1",
 			Action: "command", Content: "/ping",
@@ -569,7 +569,7 @@ func TestAuditCloseIsIdempotent(t *testing.T) {
 func TestAuditTailHonorsCount(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Now().UTC().Add(-time.Minute)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		env.audit(t, Record{
 			Time: now.Add(time.Duration(i) * time.Second), UserID: "u1", ChatID: "g1",
 			Action: "command", Content: fmt.Sprintf("/cmd%d", i),
