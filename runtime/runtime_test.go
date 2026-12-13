@@ -252,9 +252,6 @@ func TestRuntimeDedupClaim(t *testing.T) {
 	}
 }
 
-//go:fix inline
-func boolPtr(v bool) *bool { return new(v) }
-
 func TestAccountManagerLifecycle(t *testing.T) {
 	ctx := context.Background()
 	leases := lease.NewMemory()

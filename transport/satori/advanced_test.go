@@ -73,9 +73,6 @@ func newSatoriFixture(t *testing.T, responses map[string]string) (*Adapter, *sat
 	return a, rec
 }
 
-//go:fix inline
-func patchPtr[T any](v T) *T { return new(v) }
-
 // TestSatoriRoleManagement 覆盖 guild.role.* 与 guild.member.role.*，
 // 并锁定“Satori 只能表达 id/name”的降级语义。
 func TestSatoriRoleManagement(t *testing.T) {
