@@ -369,6 +369,65 @@ func TestSpoolCorrupt(t *testing.T) {
 	}
 }
 
+// TestSpoolRedisFailureClassification 回归 #305：doctor 必须区分
+// “Redis 拒绝凭据”和“Redis 连不上”，否则 NOAUTH 会被误报成网络问题。
+func TestSpoolRedisFailureClassification(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantMessage string
+		wantHint    string
+		wantFailure string
+	}{
+		{
+			name:        "noauth is an auth failure",
+			err:         errors.New("redis ping: NOAUTH Authentication required."),
+			wantMessage: "rejected the configured credentials",
+			wantHint:    "ha.spool.username/password",
+			wantFailure: "auth",
+		},
+		{
+			name:        "wrongpass is an auth failure",
+			err:         errors.New("redis ping: WRONGPASS invalid username-password pair or user is disabled."),
+			wantMessage: "rejected the configured credentials",
+			wantHint:    "ha.spool.username/password",
+			wantFailure: "auth",
+		},
+		{
+			name:        "connection refusal is a connection failure",
+			err:         errors.New("redis ping: dial tcp 127.0.0.1:6379: connect: connection refused"),
+			wantMessage: "unreachable",
+			wantHint:    "ha.spool.addr",
+			wantFailure: "connection",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInput(t)
+			in.Config.Spool = SpoolBackend{
+				Backend:  "redis",
+				Addr:     "127.0.0.1:6379",
+				Username: "spool-user",
+				Password: "spool-pass",
+			}
+			in.Probe = &fakeProbe{redisErr: tc.err}
+			check := findCheck(t, Run(context.Background(), in), "spool")
+			if check.Status != StatusFail {
+				t.Fatalf("spool = %+v", check)
+			}
+			if !strings.Contains(check.Message, tc.wantMessage) {
+				t.Fatalf("spool message = %q, want %q", check.Message, tc.wantMessage)
+			}
+			if !strings.Contains(check.Hint, tc.wantHint) {
+				t.Fatalf("spool hint = %q, want %q", check.Hint, tc.wantHint)
+			}
+			if got := check.Details["failure"]; got != tc.wantFailure {
+				t.Fatalf("spool failure detail = %v, want %s", got, tc.wantFailure)
+			}
+		})
+	}
+}
+
 func TestOutboxCorrupt(t *testing.T) {
 	in := baseInput(t)
 	dir := in.Config.Accounts[0].OutboxDir

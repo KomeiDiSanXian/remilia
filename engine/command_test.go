@@ -88,6 +88,89 @@ func TestBlockStopsLaterMatchers(t *testing.T) {
 	}
 }
 
+// #307：Block 在拒绝路径上必须与允许路径一致——拒绝处理结束后停止候选循环，
+// 后续 matcher 不再执行，因此不会出现第二份拒绝回复或无需权限的 fallback。
+func TestBlockMatcherStopsOnDeniedPath(t *testing.T) {
+	t.Run("with denial handler", func(t *testing.T) {
+		e := New()
+		em := &captureEmitter{}
+		var fallbackCalls, fallbackDenied int
+		e.OnCommand(event.KindGroupMessage, "cmd").
+			ID("blocked").
+			Priority(0).
+			Block().
+			Permissions("admin").
+			OnDenied(func(c *Context) error {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "denied"})
+			}).
+			Handle(func(*Context) error {
+				t.Fatal("denied matcher handler must not run")
+				return nil
+			})
+		e.OnCommand(event.KindGroupMessage, "cmd").
+			ID("fallback").
+			Priority(1).
+			Permissions("admin").
+			OnDenied(func(c *Context) error {
+				fallbackDenied++
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "denied again"})
+			}).
+			Handle(func(*Context) error {
+				fallbackCalls++
+				return nil
+			})
+		e.SetAuthorizer(stubAuthorizer{})
+
+		if err := e.Process(WithEmitter(context.Background(), em), testEvent(event.KindGroupMessage, "/cmd")); err != nil {
+			t.Fatalf("Process: %v", err)
+		}
+		if fallbackCalls != 0 {
+			t.Fatalf("fallback handler ran %d times, want 0", fallbackCalls)
+		}
+		if fallbackDenied != 0 {
+			t.Fatalf("fallback denial ran %d times, want 0", fallbackDenied)
+		}
+		effects := em.snapshot()
+		if len(effects) != 1 {
+			t.Fatalf("effects = %d, want 1 denial reply", len(effects))
+		}
+		if got := effects[0].Message.Segments[0].Text; got != "denied" {
+			t.Fatalf("reply = %q, want %q", got, "denied")
+		}
+	})
+
+	// 没有 OnDenied 时拒绝是静默的，但 Block 仍必须终止路由：否则无需权限的
+	// 同名 fallback 会被执行，等于绕过权限检查。
+	t.Run("without denial handler", func(t *testing.T) {
+		e := New()
+		var fallbackCalls int
+		e.OnCommand(event.KindGroupMessage, "cmd").
+			ID("blocked").
+			Priority(0).
+			Block().
+			Permissions("admin").
+			Handle(func(*Context) error {
+				t.Fatal("denied matcher handler must not run")
+				return nil
+			})
+		e.OnCommand(event.KindGroupMessage, "cmd").
+			ID("fallback").
+			Priority(1).
+			Handle(func(*Context) error {
+				fallbackCalls++
+				return nil
+			})
+		e.SetAuthorizer(stubAuthorizer{})
+
+		if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/cmd")); err != nil {
+			t.Fatalf("Process: %v", err)
+		}
+		if fallbackCalls != 0 {
+			t.Fatalf("fallback handler ran %d times, want 0", fallbackCalls)
+		}
+	})
+}
+
 func TestPerMatcherMiddlewareRunsBeforeGlobal(t *testing.T) {
 	e := New()
 	var order []string

@@ -175,9 +175,9 @@ func registerCommands(eng *engine.Engine, p *Plugin) {
 
 // manageDenied 处理 /perm 的未授权分支。
 //
-// #206：whoami 对所有用户开放，必须在这里直接回复。被拒绝的 matcher
-// 会 continue 而不是执行 Block，若留到后续开放 matcher 会形成
-// “管理员无回复、普通用户有回复”的倒置行为。
+// #206：whoami 对所有用户开放，必须在这里直接回复；管理 matcher 带 Block，
+// 不能依靠后续开放 matcher 兜底。#307 起拒绝路径同样终止路由，这条约束
+// 不再依赖“拒绝后继续尝试下一个 matcher”的旧行为。
 func (p *Plugin) manageDenied(c *engine.Context) error {
 	switch sub := subcommand(c); sub {
 	case "":

@@ -550,3 +550,224 @@ func TestHostOptionalDependencyCycleDoesNotFail(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(ctx) }()
 }
+
+// dependencyStatusFor 返回某个插件对某个依赖的运维可见状态。
+func dependencyStatusFor(t *testing.T, h *Host, plugin, name string) DependencyStatus {
+	t.Helper()
+	for _, status := range h.DependencyStatus() {
+		if status.Plugin == plugin && status.Name == name {
+			return status
+		}
+	}
+	t.Fatalf("dependency status for %s|%s not found", plugin, name)
+	return DependencyStatus{}
+}
+
+// TestEnablePluginRejectsMissingRequiredDependency 覆盖 #306：disable 依赖方、
+// 再 disable 依赖后，EnablePlugin 必须重新校验必选依赖闭包：报出可读错误、
+// 不执行 Setup、并让插件保持停用，而不是带着缺失的 Context.Services 启动。
+func TestEnablePluginRejectsMissingRequiredDependency(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("base", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "base-instance", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register base: %v", err)
+	}
+	var setups int
+	var injected bool
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("feature", ScopeAccount, "base"),
+			Setup: func(pctx *Context) (any, error) {
+				setups++
+				_, injected = pctx.Services["base"]
+				return "feature", nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register feature: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+	if !injected {
+		t.Fatal("required dependency should be injected on the first start")
+	}
+
+	// 复现 #306 的顺序：依赖方先停用后，依赖才允许停用。
+	if err := h.DisablePlugin(ctx, "feature"); err != nil {
+		t.Fatalf("DisablePlugin(feature): %v", err)
+	}
+	if err := h.DisablePlugin(ctx, "base"); err != nil {
+		t.Fatalf("DisablePlugin(base): %v", err)
+	}
+	err = h.EnablePlugin(ctx, "feature")
+	if err == nil {
+		t.Fatal("EnablePlugin(feature) succeeded without its required dependency")
+	}
+	if !strings.Contains(err.Error(), `required dependency "base"`) || !strings.Contains(err.Error(), `enable "base" first`) {
+		t.Fatalf("EnablePlugin error = %v, want actionable missing-dependency error", err)
+	}
+	if _, ok := h.Get("feature"); ok {
+		t.Fatal("feature must stay disabled after the rejected enable")
+	}
+	if setups != 1 {
+		t.Fatalf("feature setups = %d, want 1 (rejected enable must not run Setup)", setups)
+	}
+	// 失败不改变停用状态：修好依赖后可以直接重试。
+	if again := h.EnablePlugin(ctx, "feature"); again == nil {
+		t.Fatal("second EnablePlugin should still be rejected")
+	}
+
+	if err := h.EnablePlugin(ctx, "base"); err != nil {
+		t.Fatalf("EnablePlugin(base): %v", err)
+	}
+	if err := h.EnablePlugin(ctx, "feature"); err != nil {
+		t.Fatalf("EnablePlugin(feature) after enabling base: %v", err)
+	}
+	if setups != 2 || !injected {
+		t.Fatalf("setups=%d injected=%v, want 2/true", setups, injected)
+	}
+	if _, ok := h.Get("feature"); !ok {
+		t.Fatal("feature should be loaded after a successful enable")
+	}
+}
+
+// TestEnablePluginAllowsMissingOptionalDependency 覆盖 #306 的可选依赖口径：
+// 可选依赖缺失不得阻止 EnablePlugin。
+func TestEnablePluginAllowsMissingOptionalDependency(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("opt", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "opt", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register opt: %v", err)
+	}
+	var injected bool
+	if err := reg.Register(func() *Descriptor {
+		m := testManifest("feature", ScopeAccount)
+		m.OptionalDeps = []string{"opt"}
+		return &Descriptor{
+			Manifest: m,
+			Setup: func(pctx *Context) (any, error) {
+				_, injected = pctx.Services["opt"]
+				return "feature", nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register feature: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+
+	if err := h.DisablePlugin(ctx, "feature"); err != nil {
+		t.Fatalf("DisablePlugin(feature): %v", err)
+	}
+	if err := h.DisablePlugin(ctx, "opt"); err != nil {
+		t.Fatalf("DisablePlugin(opt): %v", err)
+	}
+	if err := h.EnablePlugin(ctx, "feature"); err != nil {
+		t.Fatalf("optional dependency must not block EnablePlugin: %v", err)
+	}
+	if injected {
+		t.Fatal("optional dependency that is disabled must not be injected")
+	}
+	if _, ok := h.Get("feature"); !ok {
+		t.Fatal("feature should be loaded without the optional dependency")
+	}
+}
+
+// TestReloadPluginRejectsMissingRequiredDependency 覆盖 #306 的 reload 路径。
+//
+// #306 修复前，disable 依赖方 -> disable 依赖 -> enable 依赖方会留下
+// "已加载但依赖被停用"的不一致状态；管理员工具也可能把 Host 推进同样的状态。
+// ReloadPlugin 必须在校验阶段拒绝（且不先拆除旧实例），否则一次成功 reload
+// 就会让插件带着缺失的必选服务重新启动。
+func TestReloadPluginRejectsMissingRequiredDependency(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("base", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return "base-instance", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register base: %v", err)
+	}
+	var setups int
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("feature", ScopeAccount, "base"),
+			Setup: func(*Context) (any, error) {
+				setups++
+				return "feature-instance", nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register feature: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+
+	// 构造 #306 描述的遗留状态：依赖方仍加载，但依赖已被标记停用。
+	h.mu.Lock()
+	h.disabled["base"] = true
+	h.mu.Unlock()
+
+	err = h.ReloadPlugin(ctx, "feature")
+	if err == nil {
+		t.Fatal("ReloadPlugin(feature) succeeded without its required dependency")
+	}
+	if !strings.Contains(err.Error(), `required dependency "base"`) {
+		t.Fatalf("ReloadPlugin error = %v, want missing-dependency error", err)
+	}
+	if got, ok := h.Get("feature"); !ok || got != "feature-instance" {
+		t.Fatalf("feature = %#v/%v, want the old instance kept on a rejected reload", got, ok)
+	}
+	if setups != 1 {
+		t.Fatalf("feature setups = %d, want 1 (rejected reload must not tear down or re-setup)", setups)
+	}
+
+	// 依赖自己被停用时，ReloadPlugin 仍然拒绝。
+	if err := h.ReloadPlugin(ctx, "base"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("ReloadPlugin(base) err = %v, want disabled error", err)
+	}
+
+	// 修好依赖后 reload 恢复可用。
+	if err := h.EnablePlugin(ctx, "base"); err != nil {
+		t.Fatalf("EnablePlugin(base): %v", err)
+	}
+	if err := h.ReloadPlugin(ctx, "feature"); err != nil {
+		t.Fatalf("ReloadPlugin(feature) after restoring base: %v", err)
+	}
+	if setups != 2 {
+		t.Fatalf("feature setups = %d, want 2", setups)
+	}
+}
