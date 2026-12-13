@@ -28,6 +28,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -148,6 +149,17 @@ func BuildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 // BuildRuntimeWithOptions 是 BuildRuntime 的可覆盖版本。
 func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps, opts RuntimeOptions) (*runtime.Runtime, error) {
 	account := ac.AccountRef()
+	settings := cfg.QoS.Settings()
+	// #241：配额是 per-account 的，每个 Runtime 持有独立令牌桶；关闭 qos 时
+	// 不创建 Limiter，运行时路径与旧版本一致。
+	var quota *qos.Limiter
+	if cfg.QoS.FairEnabled() && settings.QuotaEnabled() {
+		var err error
+		quota, err = qos.NewLimiter(settings)
+		if err != nil {
+			return nil, fmt.Errorf("qos: %w", err)
+		}
+	}
 	source, codec, sink, err := BuildTransportWithMedia(ac, deps.Media)
 	if err != nil {
 		return nil, err
@@ -286,9 +298,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 				Addr:         cfg.HA.Outbox.Addr,
 				Username:     cfg.HA.Lease.Username,
 				Password:     cfg.HA.Lease.Password,
-				Workers:      8,
+				Workers:      settings.Workers,
 				MaxAttempts:  3,
 				RetryDelay:   time.Second,
+				Fair:         cfg.QoS.FairPolicy(),
 				Send:         send,
 				OnError:      onError,
 				OnDeadLetter: onDeadLetter,
@@ -336,6 +349,11 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
 		DispatchQueueSize: 1024,
+		ChatBatch:         settings.DispatchBatch,
+		InteractiveWeight: settings.InteractiveWeight,
+		BulkWeight:        settings.BulkWeight,
+		Quota:             quota,
+		QuotaMode:         cfg.QoS.QuotaMode(),
 		ReplayOnStart:     &replay,
 		CloseOutbox:       closeOutbox,
 		DeadLetter:        deadLetter,

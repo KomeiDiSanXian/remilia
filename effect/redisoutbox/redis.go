@@ -29,6 +29,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/qos"
 )
 
 var (
@@ -68,6 +69,15 @@ type Config struct {
 
 	InstanceID string
 	KeyPrefix  string
+
+	// Fair 是 shard 公平调度策略（#241）；nil 表示保持旧的固定批次扫描。
+	// 分发版的 qos.enabled 默认开启，因此生产路径总会设置它。
+	Fair *qos.ShardPolicy
+
+	// onTurn 是测试钩子：worker 开始一轮 shard 前调用（同包测试使用）。
+	// 生产路径为 nil；它让测试可以直接观察“每轮选中的 shard + batch”，
+	// 而不依赖 worker/Send 的 goroutine 时序。
+	onTurn func(dispatchJob)
 
 	OnError      func(effect.Effect, error)
 	OnDeadLetter func(effect.Effect, error)
@@ -122,14 +132,25 @@ type Outbox struct {
 	epochOK atomic.Bool
 
 	wake    chan struct{}
-	shardCh chan string
+	shardCh chan dispatchJob
 	wg      sync.WaitGroup
 
 	mu       sync.Mutex
 	inFlight map[string]bool
 	delayed  map[string]time.Time
 
+	// fair 是跨 shard 的平滑加权轮询调度器（#241）；nil 时使用旧的分页批次。
+	fair       *qos.ShardScheduler
+	scanCursor int64
+	sweepSeen  map[string]struct{}
+
 	counters counters
+}
+
+// dispatchJob 是一次 shard 派发；batch 是本轮最多处理的记录数。
+type dispatchJob struct {
+	shard string
+	batch int
 }
 
 // Open 连接 Redis 并校验配置；不会启动发送 worker。
@@ -217,15 +238,28 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 		}
 		return nil, fmt.Errorf("redisoutbox: ping: %w", err)
 	}
+	var fair *qos.ShardScheduler
+	if cfg.Fair != nil {
+		scheduler, err := qos.NewShardScheduler(*cfg.Fair)
+		if err != nil {
+			if owns {
+				_ = client.Close()
+			}
+			return nil, fmt.Errorf("redisoutbox: fair scheduling: %w", err)
+		}
+		fair = scheduler
+	}
 	return &Outbox{
-		cfg:      cfg,
-		client:   client,
-		owns:     owns,
-		prefix:   cfg.KeyPrefix,
-		wake:     make(chan struct{}, 1),
-		shardCh:  make(chan string, cfg.Workers),
-		inFlight: make(map[string]bool),
-		delayed:  make(map[string]time.Time),
+		cfg:       cfg,
+		client:    client,
+		owns:      owns,
+		prefix:    cfg.KeyPrefix,
+		wake:      make(chan struct{}, 1),
+		shardCh:   make(chan dispatchJob, cfg.Workers),
+		inFlight:  make(map[string]bool),
+		delayed:   make(map[string]time.Time),
+		fair:      fair,
+		sweepSeen: make(map[string]struct{}),
 	}, nil
 }
 
@@ -569,7 +603,106 @@ const (
 	dispatchPageMax = 512
 )
 
+// dispatchOnce 派发 shard。
+//
+// 公平调度开启（#241）时使用平滑加权轮询 + 每 shard 批次上限；关闭时退回
+// 旧的分页扫描实现（与 #210 的修复一致）。
 func (o *Outbox) dispatchOnce() {
+	if o.fair == nil {
+		o.dispatchLegacy()
+		return
+	}
+	now := time.Now()
+	o.discoverShards(now)
+	target := o.cfg.Workers
+	if target <= 0 {
+		target = 1
+	}
+	dispatched := 0
+	for dispatched < target {
+		turn, ok := o.fair.Next(now, func(shard string) bool {
+			return o.shardBlocked(shard, now)
+		})
+		if !ok {
+			return
+		}
+		if !o.claimShard(turn.Key) {
+			continue
+		}
+		select {
+		case o.shardCh <- dispatchJob{shard: turn.Key, batch: turn.Batch}:
+			dispatched++
+		case <-o.ctx.Done():
+			o.finishShard(turn.Key)
+			return
+		}
+	}
+}
+
+// discoverShards 增量扫描 active zset：每个调度周期只读一页，避免 shard 很多时
+// 每轮 O(N) 扫描；一轮完整扫描结束后用 Retain 清掉已经消失的 shard。
+func (o *Outbox) discoverShards(now time.Time) {
+	pageSize := int64(o.cfg.Workers * 8)
+	if pageSize < dispatchPageMin {
+		pageSize = dispatchPageMin
+	}
+	if pageSize > dispatchPageMax {
+		pageSize = dispatchPageMax
+	}
+	keys, err := o.client.ZRange(o.ctx, o.prefix+"active", o.scanCursor, o.scanCursor+pageSize-1).Result()
+	if err != nil {
+		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: discover shards: %w", err))
+		return
+	}
+	if len(keys) == 0 {
+		o.finishSweep(now)
+		return
+	}
+	o.fair.Observe(keys, now)
+	for _, key := range keys {
+		o.sweepSeen[key] = struct{}{}
+	}
+	o.scanCursor += int64(len(keys))
+	if int64(len(keys)) < pageSize {
+		o.finishSweep(now)
+	}
+}
+
+// finishSweep 结束一轮 active 扫描并清理已消失的 shard。
+func (o *Outbox) finishSweep(now time.Time) {
+	o.fair.Retain(o.sweepSeen)
+	o.fair.PruneIdle(now)
+	o.sweepSeen = make(map[string]struct{})
+	o.scanCursor = 0
+}
+
+// shardBlocked 报告 shard 当前是否不可派发（in-flight 或退避未到期）。
+func (o *Outbox) shardBlocked(shard string, now time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.inFlight[shard] {
+		return true
+	}
+	if until, ok := o.delayed[shard]; ok && now.Before(until) {
+		return true
+	}
+	return false
+}
+
+// claimShard 原子地把 shard 标记为 in-flight，并清除已到期的退避。
+func (o *Outbox) claimShard(shard string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.inFlight[shard] {
+		return false
+	}
+	o.inFlight[shard] = true
+	delete(o.delayed, shard)
+	return true
+}
+
+// dispatchLegacy 是 qos.enabled=false 时的旧实现：#210 的分页扫描。
+func (o *Outbox) dispatchLegacy() {
 	// #210：active zset 的 score 是入队序号，失败退避不会把 shard 移到队尾；
 	// 固定扫描前 2*Workers 个会让退避中的 shard 长期占住窗口，后面的 shard
 	// 永远得不到调度。这里分页扫描，跳过 in-flight/退避项，直到凑够可派发
@@ -598,21 +731,11 @@ func (o *Outbox) dispatchOnce() {
 			return
 		}
 		for _, shard := range shards {
-			o.mu.Lock()
-			if o.inFlight[shard] {
-				o.mu.Unlock()
+			if !o.claimShardIfReady(shard, now) {
 				continue
 			}
-			if until, ok := o.delayed[shard]; ok && now.Before(until) {
-				o.mu.Unlock()
-				continue
-			}
-			o.inFlight[shard] = true
-			delete(o.delayed, shard)
-			o.mu.Unlock()
-
 			select {
-			case o.shardCh <- shard:
+			case o.shardCh <- dispatchJob{shard: shard}:
 				dispatched++
 			case <-o.ctx.Done():
 				o.finishShard(shard)
@@ -629,15 +752,40 @@ func (o *Outbox) dispatchOnce() {
 	}
 }
 
+// claimShardIfReady 是 dispatchLegacy 的“检查并标记”版本。
+func (o *Outbox) claimShardIfReady(shard string, now time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.inFlight[shard] {
+		return false
+	}
+	if until, ok := o.delayed[shard]; ok && now.Before(until) {
+		return false
+	}
+	o.inFlight[shard] = true
+	delete(o.delayed, shard)
+	return true
+}
+
 func (o *Outbox) worker() {
 	defer o.wg.Done()
 	for {
 		select {
 		case <-o.ctx.Done():
 			return
-		case shard := <-o.shardCh:
-			o.drainShard(shard)
-			o.finishShard(shard)
+		case job := <-o.shardCh:
+			if o.cfg.onTurn != nil {
+				o.cfg.onTurn(job)
+			}
+			empty, yielded := o.drainShard(job)
+			if empty && o.fair != nil {
+				o.fair.Remove(job.shard)
+			}
+			o.finishShard(job.shard)
+			if yielded {
+				// 批次用尽但可能还有积压：立即唤醒 dispatcher，避免等 poll interval。
+				o.signal()
+			}
 		}
 	}
 }
@@ -648,35 +796,49 @@ func (o *Outbox) finishShard(shard string) {
 	o.mu.Unlock()
 }
 
-func (o *Outbox) drainShard(shard string) {
+// drainShard 处理一个 shard，最多 job.batch 条记录。
+//
+// 返回值：
+//   - empty=true：shard 的 list 已为空（已执行 emptyShardScript），调用方可以把
+//     shard 从公平调度集合移除，不占用后续轮次；
+//   - yielded=true：批次用尽但可能还有积压，调用方应立即唤醒 dispatcher。
+//
+// 批次上限只提前结束本轮；记录仍留在 list 中，至少一次/commit 语义不变。
+func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
+	shard := job.shard
+	batch := job.batch
+	if batch <= 0 {
+		// legacy 模式：不限制单轮条数，保持旧行为。
+		batch = 1 << 30
+	}
 	token := o.token()
 	res, err := claimTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard)},
 		token, o.epoch.Load(), o.cfg.TurnTTL.Milliseconds(), o.cfg.InstanceID).Int()
 	if err != nil {
 		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: claim turn: %w", err))
-		return
+		return false, false
 	}
 	if res == 0 {
-		return
+		return false, false
 	}
 	if res == 2 {
 		o.counters.turnStolen.Add(1)
 	}
 	defer o.releaseTurn(shard, token)
 
-	for {
+	for processed := 0; processed < batch; processed++ {
 		if o.ctx.Err() != nil {
-			return
+			return false, false
 		}
 		head, err := o.client.LIndex(o.ctx, o.listKey(shard), 0).Result()
 		if errors.Is(err, redis.Nil) {
 			// 不能直接 ZREM：并发 Enqueue 可能刚把 shard 重新加入 active。
 			_, _ = emptyShardScript.Run(o.ctx, o.client, []string{o.listKey(shard), o.prefix + "active"}, shard).Result()
-			return
+			return true, false
 		}
 		if err != nil {
 			o.report(effect.Effect{}, fmt.Errorf("redisoutbox: lindex: %w", err))
-			return
+			return false, false
 		}
 		_, dedup, ok := parseEntry(head)
 		if !ok {
@@ -689,17 +851,17 @@ func (o *Outbox) drainShard(shard string) {
 		vals, err := o.client.HMGet(o.ctx, effectKey, "j", "attempts", "notbefore").Result()
 		if err != nil {
 			o.report(effect.Effect{}, fmt.Errorf("redisoutbox: hmget: %w", err))
-			return
+			return false, false
 		}
 		if len(vals) != 3 {
-			return
+			return false, false
 		}
 		raw, _ := vals[0].(string)
 		if raw == "" {
 			// PendingTTL 过期或已被 commit；弹出孤儿 list 项。
 			o.counters.expired.Add(1)
 			if res, err := o.finish(shard, dedup); err != nil || res == 0 {
-				return
+				return false, false
 			}
 			continue
 		}
@@ -707,7 +869,7 @@ func (o *Outbox) drainShard(shard string) {
 		notBefore := toInt(vals[2])
 		if notBefore > 0 && time.Now().UnixMilli() < notBefore {
 			o.delay(shard, time.UnixMilli(notBefore))
-			return
+			return false, false
 		}
 		var e effect.Effect
 		if err := jsonx.Unmarshal([]byte(raw), &e); err != nil {
@@ -716,7 +878,7 @@ func (o *Outbox) drainShard(shard string) {
 		}
 		if !o.renewTurn(shard, token) {
 			o.counters.turnLost.Add(1)
-			return
+			return false, false
 		}
 		e.Epoch = o.epoch.Load()
 		err = o.send(e)
@@ -740,19 +902,20 @@ func (o *Outbox) drainShard(shard string) {
 			}
 			o.counters.retries.Add(1)
 			o.delay(shard, time.Now().Add(backoff))
-			return
+			return false, false
 		}
 		o.counters.sent.Add(1)
 		res, err := o.finish(shard, dedup)
 		if err != nil {
 			o.report(e, fmt.Errorf("redisoutbox: commit: %w", err))
-			return
+			return false, false
 		}
 		if res == 0 {
-			return
+			return false, false
 		}
 		o.counters.committed.Add(1)
 	}
+	return false, true
 }
 
 func (o *Outbox) finish(shard, dedup string) (int64, error) {

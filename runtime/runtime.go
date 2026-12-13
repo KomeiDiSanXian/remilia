@@ -18,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -62,9 +63,21 @@ type Config struct {
 	ChatWorkers       int
 	ChatQueueSize     int
 	DispatchQueueSize int
-	ReplayOnStart     *bool
-	CloseOutbox       bool
-	OnStop            func(context.Context) error
+	// ChatBatch 是单个 chat 一轮最多处理的事件数；<=0 使用 qos 默认 32。
+	// 批次用尽后 chat 重新排队，防止噪声 chat 长期占用 worker（#241）。
+	ChatBatch int
+	// InteractiveWeight/BulkWeight 是 interactive/bulk 两档就绪队列的权重；
+	// <=0 使用默认 4:1。
+	InteractiveWeight int
+	BulkWeight        int
+	// Quota 是可选的 per-account 入口配额（#241）；nil 表示不限制。
+	Quota *qos.Limiter
+	// QuotaMode 是配额用尽时的行为：wait（默认，不丢事件）或 reject
+	//（返回 *qos.QuotaError，入口应映射为 503）。
+	QuotaMode     qos.OverQuota
+	ReplayOnStart *bool
+	CloseOutbox   bool
+	OnStop        func(context.Context) error
 	// Dependencies 返回插件跨 scope 依赖的 generation 快照（可选）。
 	Dependencies func() []plugin.DependencyStatus
 	// DeadLetter 持久化 handler 错误（可选）；返回错误只上报，不阻断。
@@ -124,6 +137,68 @@ type healthState struct {
 	failures    uint64
 }
 
+// QueueWaitBuckets 是事件从 spool 到 handler 的等待时间直方图边界（秒）。
+var QueueWaitBuckets = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
+
+// QoSStatus 是账号级 QoS 快照（#241），供 admin API 与 Prometheus 使用。
+//
+// queue_age_seconds 是最近一条被调度事件离开 spool 时的等待时间；持续接近
+// 0 表示队列健康，持续升高表示下游 handler/outbox 变慢。
+type QoSStatus struct {
+	QuotaEnabled bool          `json:"quota_enabled"`
+	OverQuota    qos.OverQuota `json:"over_quota,omitempty"`
+	PerSecond    float64       `json:"per_second"`
+	Burst        int           `json:"burst"`
+	DailyQuota   int64         `json:"daily_quota"`
+	DailyUsed    int64         `json:"daily_used"`
+	Tokens       float64       `json:"tokens"`
+	Throttled    uint64        `json:"throttled"`
+	// ThrottledByReason 是 reason -> 次数（rate/daily_quota）。
+	ThrottledByReason map[string]uint64 `json:"throttled_by_reason,omitempty"`
+	// QueueAgeSeconds 是最近一条已调度事件的排队时长。
+	QueueAgeSeconds float64 `json:"queue_age_seconds"`
+	// QueueWaitCount/QueueWaitSumSeconds/QueueWaitBuckets 是等待时间直方图，
+	// 桶边界与 QueueWaitBuckets 对齐（Prometheus 累积计数）。
+	QueueWaitCount        uint64   `json:"queue_wait_count"`
+	QueueWaitSumSeconds   float64  `json:"queue_wait_sum_seconds"`
+	QueueWaitBuckets      []uint64 `json:"queue_wait_buckets,omitempty"`
+	InteractiveDispatched uint64   `json:"interactive_dispatched"`
+	BulkDispatched        uint64   `json:"bulk_dispatched"`
+}
+
+// queueWaitHistogram 是固定桶的事件排队直方图；写入只在 dispatch 循环，
+// 读取由 admin 并发触发，因此用互斥保护。
+type queueWaitHistogram struct {
+	mu      sync.Mutex
+	count   uint64
+	sumSecs float64
+	buckets []uint64
+}
+
+// observe 记录一次等待时间；buckets 是累积计数（与 Prometheus 语义一致）。
+func (h *queueWaitHistogram) observe(d time.Duration) {
+	secs := d.Seconds()
+	h.mu.Lock()
+	if len(h.buckets) != len(QueueWaitBuckets) {
+		h.buckets = make([]uint64, len(QueueWaitBuckets))
+	}
+	for i, bound := range QueueWaitBuckets {
+		if secs <= bound {
+			h.buckets[i]++
+		}
+	}
+	h.count++
+	h.sumSecs += secs
+	h.mu.Unlock()
+}
+
+// snapshot 返回 count/sum/buckets 的副本。
+func (h *queueWaitHistogram) snapshot() (uint64, float64, []uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.count, h.sumSecs, append([]uint64(nil), h.buckets...)
+}
+
 // Runtime 是单个账号的运行时。
 type Runtime struct {
 	cfg Config
@@ -144,6 +219,14 @@ type Runtime struct {
 	handlerFails atomic.Uint64
 	effects      atomic.Uint64
 	effectsReady atomic.Bool
+	// QoS 计数（#241）：配额拒绝按 delivery 计数，不按轮询次数放大。
+	throttled      atomic.Uint64
+	throttledRate  atomic.Uint64
+	throttledDaily atomic.Uint64
+	interactive    atomic.Uint64
+	bulk           atomic.Uint64
+	queueAgeNanos  atomic.Int64
+	queueWait      queueWaitHistogram
 	// lifeDone 在 Stop/cleanupStart 时关闭，用于结束 Start 调用方 ctx 的监视协程（#267）。
 	lifeDone chan struct{}
 	started  bool
@@ -195,6 +278,27 @@ func New(cfg Config) (*Runtime, error) {
 	if cfg.AckTimeout <= 0 {
 		cfg.AckTimeout = 2 * time.Second
 	}
+	if cfg.ChatBatch <= 0 {
+		cfg.ChatBatch = qos.DefaultDispatchBatch
+	}
+	if cfg.InteractiveWeight <= 0 {
+		cfg.InteractiveWeight = qos.DefaultInteractiveWeight
+	}
+	if cfg.BulkWeight <= 0 {
+		cfg.BulkWeight = qos.DefaultBulkWeight
+	}
+	if cfg.QuotaMode == "" {
+		cfg.QuotaMode = qos.OverQuotaWait
+	}
+	if !cfg.QuotaMode.Valid() {
+		return nil, fmt.Errorf("runtime: invalid quota mode %q", cfg.QuotaMode)
+	}
+	// reject 模式把配额检查放到 spool.Append 之前（GuardedSpool），让所有
+	// 入口（runtime / transport/webhook 等）共享同一条 503 语义；wait 模式
+	// 在 runSource 里阻塞等待，不能包装 spool（否则会立即失败）。
+	if cfg.Quota != nil && cfg.QuotaMode == qos.OverQuotaReject {
+		cfg.Spool = qos.Guard(cfg.Spool, cfg.Quota, cfg.Account)
+	}
 	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg)}
 	r.epoch.Store(cfg.Epoch)
 	return r, nil
@@ -239,6 +343,90 @@ func (r *Runtime) SpoolStats() spool.Stats {
 		return spool.Stats{}
 	}
 	return r.cfg.Spool.Stats()
+}
+
+// acquireQuota 在写入 spool 之前获取入口配额（#241）。
+//
+// wait 模式返回 nil 表示已经等到配额；ctx 取消返回 ctx.Err()。
+// reject 模式由 GuardedSpool 在 Append 时拒绝，这里不再重复检查。
+func (r *Runtime) acquireQuota(ctx context.Context) error {
+	if r.cfg.Quota == nil || !r.cfg.Quota.Enabled() || r.cfg.QuotaMode == qos.OverQuotaReject {
+		return nil
+	}
+	info, err := r.cfg.Quota.Acquire(ctx, r.cfg.Account)
+	if err != nil {
+		return err
+	}
+	if info.Wait {
+		// 按 delivery 计数一次，而不是按 Acquire 的轮询重试次数。
+		r.recordQuotaReason(info.Reason)
+	}
+	return nil
+}
+
+// recordQuotaError 从错误中提取 reason 并计数。
+func (r *Runtime) recordQuotaError(err error) {
+	var quota *qos.QuotaError
+	if errors.As(err, &quota) {
+		r.recordQuotaReason(quota.Reason)
+		return
+	}
+	r.recordQuotaReason(qos.ReasonRate)
+}
+
+// recordQuotaReason 累计入口限流指标。
+func (r *Runtime) recordQuotaReason(reason qos.Reason) {
+	r.throttled.Add(1)
+	switch reason {
+	case qos.ReasonDailyQuota:
+		r.throttledDaily.Add(1)
+	default:
+		r.throttledRate.Add(1)
+	}
+}
+
+// observeQueueAge 记录一条事件从 spool 到 handler 的等待时长。
+func (r *Runtime) observeQueueAge(d transport.Delivery) {
+	if d.ReceivedAt.IsZero() {
+		return
+	}
+	age := time.Since(d.ReceivedAt)
+	if age < 0 {
+		age = 0
+	}
+	r.queueAgeNanos.Store(int64(age))
+	r.queueWait.observe(age)
+}
+
+// QoSStatus 返回账号级 QoS 快照（#241）。
+func (r *Runtime) QoSStatus() QoSStatus {
+	st := QoSStatus{
+		OverQuota:             r.cfg.QuotaMode,
+		Throttled:             r.throttled.Load(),
+		QueueAgeSeconds:       float64(r.queueAgeNanos.Load()) / float64(time.Second),
+		InteractiveDispatched: r.interactive.Load(),
+		BulkDispatched:        r.bulk.Load(),
+	}
+	if rate, daily := r.throttledRate.Load(), r.throttledDaily.Load(); rate > 0 || daily > 0 {
+		st.ThrottledByReason = make(map[string]uint64, 2)
+		if rate > 0 {
+			st.ThrottledByReason[string(qos.ReasonRate)] = rate
+		}
+		if daily > 0 {
+			st.ThrottledByReason[string(qos.ReasonDailyQuota)] = daily
+		}
+	}
+	if r.cfg.Quota != nil {
+		stats := r.cfg.Quota.Stats(r.cfg.Account)
+		st.QuotaEnabled = stats.PerSecond > 0 || stats.DailyQuota > 0
+		st.PerSecond = stats.PerSecond
+		st.Burst = stats.Burst
+		st.DailyQuota = stats.DailyQuota
+		st.DailyUsed = stats.DailyUsed
+		st.Tokens = stats.Tokens
+	}
+	st.QueueWaitCount, st.QueueWaitSumSeconds, st.QueueWaitBuckets = r.queueWait.snapshot()
+	return st
 }
 
 // Stats 返回事件生命周期计数快照。
@@ -414,7 +602,13 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.sourceCtx, r.sourceCancel = context.WithCancel(ctx)
 	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(ctx, r))
 	r.dispatch = make(chan dispatchItem, r.cfg.DispatchQueueSize)
-	r.chats = NewChatRunnerSetWithWorkers(r.chatCtx, r.wrapHandler(), r.cfg.ChatWorkers, r.cfg.ChatQueueSize, r.cfg.OnError)
+	r.chats = NewChatRunnerSetWithOptions(r.chatCtx, r.wrapHandler(), ChatRunnerOptions{
+		Workers:           r.cfg.ChatWorkers,
+		QueueSize:         r.cfg.ChatQueueSize,
+		MaxBatch:          r.cfg.ChatBatch,
+		InteractiveWeight: r.cfg.InteractiveWeight,
+		BulkWeight:        r.cfg.BulkWeight,
+	}, r.cfg.OnError)
 	sourceCtx := r.sourceCtx
 	r.dispatchWG.Add(1)
 	go r.dispatchLoop(sourceCtx)
@@ -722,6 +916,22 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			return
 		}
 		for _, d := range deliveries {
+			// #241：入口配额在 spool.Append 之前检查。wait 模式阻塞到配额恢复
+			//（不丢事件，source 停止读取形成反压）；reject 模式返回
+			// *qos.QuotaError（errors.Is(ErrQuotaExceeded)），由入口映射 503。
+			if err := r.acquireQuota(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				r.report(fmt.Errorf("runtime: ingress quota: %w", err))
+				_ = src.Nack(ctx, d.Receipt, err)
+				continue
+			}
+			// #241：配额等待结束后才标记入口时间，避免把主动限流等待算作
+			// spool 排队时间；spool 会持久化同一个 ReceivedAt。
+			if d.ReceivedAt.IsZero() {
+				d.ReceivedAt = time.Now().UTC()
+			}
 			// spool.append 覆盖“接收 -> 持久化”阶段；span context 随 dispatchItem
 			// 进入 event.ingest，形成同一条 trace。
 			spanCtx, span := observability.StartSpan(ctx, "spool.append",
@@ -733,6 +943,10 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 				span.RecordError(err)
 				span.SetStatus(codes.Error, "spool append")
 				span.End()
+				if errors.Is(err, qos.ErrQuotaExceeded) {
+					// reject 模式：GuardedSpool 返回 *qos.QuotaError。
+					r.recordQuotaError(err)
+				}
 				r.report(fmt.Errorf("runtime: spool append: %w", err))
 				_ = src.Nack(ctx, d.Receipt, err)
 				continue
@@ -778,6 +992,8 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	// 事件已经 durable 写入 spool，处理/提交不能因为 source 取消而中断；
 	// 否则 drain 会看到永远无法归零的 pending（#236）。span/trace 值仍然保留。
 	ctx = context.WithoutCancel(ctx)
+	// #241：spool -> handler 的排队时长。gauge 取最近一条，直方图保留分布。
+	r.observeQueueAge(item.delivery)
 	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
@@ -825,7 +1041,8 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	// 值，由 Chats.Close/outbox 的关闭顺序负责收尾。
 	handlerCtx := context.WithoutCancel(ctx)
 	handlerCtx = engine.WithEmitter(handlerCtx, r)
-	if err := r.chats.SubmitWait(handlerCtx, e); err != nil {
+	class := qos.ClassOf(e)
+	if err := r.chats.SubmitWaitClass(handlerCtx, class, e); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "submit")
 		r.report(fmt.Errorf("runtime: submit: %w", err))
@@ -835,6 +1052,11 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 		// 出口故障只影响订阅者自己的队列/指标，不回压 ingress。
 		if r.cfg.PublishEvent != nil {
 			r.cfg.PublishEvent(handlerCtx, e)
+		}
+		if class == qos.ClassInteractive {
+			r.interactive.Add(1)
+		} else {
+			r.bulk.Add(1)
 		}
 	}
 }

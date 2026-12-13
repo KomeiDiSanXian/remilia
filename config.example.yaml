@@ -382,6 +382,25 @@ plugins:
 #     scope: account         # account | node | cluster；默认 account
 #     events: [group_message, private_message]
 
+# 每账号 QoS（#241）：公平调度、优先级与入口配额。
+# 公平调度默认开启；配额默认关闭，只有配置 per_second/daily_quota 才生效。
+# 公平性/优先级上界、指标与调优见 docs/04-operations/QOS.md。
+qos:
+  enabled: true             # false 退回旧的分片批处理，且入口配额不生效
+  workers: 8                # Redis outbox 并发 shard 数（也是公平调度的并发度）
+  default_weight: 1         # 未单独配置的 shard 权重
+  # weights:                # shard 权重：完整 shard key 或 chat ID，越大越常调度
+  #   "123456": 4
+  max_batch: 64             # 单个 shard 一轮最多处理的效果数
+  shard_idle_ttl: 5m        # 多久未观测到就移出公平调度器（安全网）
+  dispatch_batch: 32        # 单个 chat 一轮最多处理的事件数（慢消费者让出 worker）
+  interactive_weight: 4     # interactive:bulk 调度权重（默认 4:1）
+  bulk_weight: 1
+  per_second: 0             # 每账号入口令牌桶速率；0 表示不启用配额
+  burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))
+  daily_quota: 0            # 每账号每天（UTC）入口条数上限；0 表示不限
+  over_quota: wait          # wait（阻塞等待、不丢事件）| reject（返回 ErrQuotaExceeded/503）
+
 ha:
   mode: process             # standalone | process | node
   profile: standard         # mode: node 默认 strict

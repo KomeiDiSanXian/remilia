@@ -1,0 +1,257 @@
+# QoS、配额与公平调度（#241）
+
+本文说明 v2 节点上多账号共享 Redis spool/outbox 时的公平调度、事件优先级与
+入口配额。目标是让一个 noisy account 或 noisy shard 不能无限推迟其他账号/
+shard，并让交互命令在批量流量下仍然得到响应。
+
+相关背景：#210（固定 `2*Workers` 扫描窗口导致 shard 饿死）、#213（spool 配额）、
+#236（drain/handover）。本文只描述运行期行为，不改变 spool/outbox 的
+at-least-once 与 commit 水位语义。
+
+## 1. 术语与边界
+
+| 术语 | 含义 |
+| --- | --- |
+| account | `tenant/platform/account`；每个账号有独立 Runtime、chat worker 与令牌桶 |
+| shard | Redis outbox 的效果分片（`effect.MakeShardKey`，通常按 chat） |
+| chat | `ChatRunnerSet` 的串行单元；同一 chat 的事件必须有序 |
+| interactive | 命令/交互类事件，目标是低延迟 |
+| bulk | 批量、通知、成员变动等可延后事件 |
+
+节点上真正共享的是 Redis、CPU 与网络。账号 Runtime 之间没有全局 worker 池，
+因此**跨账号公平**由两点保证：
+
+1. 每个账号的入口令牌桶限制它占用共享 Redis/入口带宽的比例；
+2. 每个账号有独立的 source/dispatch/chat worker，不会排队在另一个账号的
+   handler 后面。
+
+**账号内部公平**由 Redis outbox 的 shard 加权轮询与 chat 的两档优先级队列保证。
+`qos.weights` 作用于 outbox shard（键可以是完整 shard key 或 chat ID），不是
+账号权重。
+
+## 2. 配置与默认值
+
+```yaml
+qos:
+  enabled: true             # 公平调度总开关；false 退回旧批处理且配额不生效
+  workers: 8                # Redis outbox 并发 shard 数
+  default_weight: 1         # 未配置权重时的 shard 权重
+  weights:                  # shard 权重表：完整 shard key 或 chat ID
+    "123456": 4
+  max_batch: 64             # 单个 shard 一轮最多处理的效果数
+  shard_idle_ttl: 5m        # 未观测 shard 的淘汰安全窗口
+  dispatch_batch: 32        # 单个 chat 一轮最多处理的事件数
+  interactive_weight: 4     # interactive:bulk 调度权重
+  bulk_weight: 1
+  per_second: 0             # 每账号入口令牌桶速率；0 关闭速率限制
+  burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))
+  daily_quota: 0            # 每账号每天（UTC）入口条数；0 不限制
+  over_quota: wait          # wait | reject
+```
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关闭后 Redis outbox 使用 #210 的旧分页批次，入口配额也不生效 |
+| `workers` | 8 | 同时处理的 outbox shard 数；与 `max_batch` 共同决定吞吐 |
+| `default_weight` | 1 | shard 没有显式权重时使用 |
+| `weights` | 空 | shard key / chat ID → 权重（1–1000）；越大越常被调度 |
+| `max_batch` | 64 | 单个 shard 单轮效果数上限；用尽后重新排队 |
+| `shard_idle_ttl` | 5m | 超过该时间未在 active 集合中观测到就淘汰 |
+| `dispatch_batch` | 32 | 单个 chat 单轮事件数上限；用尽后让出 worker |
+| `interactive_weight` | 4 | interactive 每轮获得的调度信用 |
+| `bulk_weight` | 1 | bulk 每轮获得的调度信用 |
+| `per_second` | 0（关闭） | 每账号入口令牌桶补充速率 |
+| `burst` | 0 | 令牌桶容量；0 时自动取 `max(1, ceil(per_second))` |
+| `daily_quota` | 0（关闭） | 每账号每个 UTC 日允许的入口条数 |
+| `over_quota` | `wait` | `wait` 阻塞等待；`reject` 立即返回 `ErrQuotaExceeded` |
+
+配置校验在 `--check`/热加载阶段完成：负值、`burst` 没有 `per_second`、
+非法 `over_quota`、非法时长都会拒绝启动。`qos.enabled: false` 时其余字段仍会
+校验，避免重新开启后行为突变。
+
+## 3. 公平调度（Redis outbox shards）
+
+### 3.1 算法
+
+开启后 `dispatchOnce` 不再固定扫描前 `2*Workers` 个 shard，而是：
+
+1. **增量发现**：每个调度周期只 `ZRANGE` 一页 active 集合（64–512 个），
+   注册到平滑加权轮询（SWRR）调度器；一轮扫描结束后用 `Retain` 删除已经
+   不在 active 集合里的 shard。
+2. **加权选择**：只给本轮真正可调度的 shard 增加 `weight` 信用，选择信用最高
+   的 shard 并减去本轮总权重。等权时就是严格轮转；`weights: {"123456": 4}`
+   时该 shard 每 5 次获得 4 次。
+3. **批次上限**：worker 单轮最多处理 `max_batch` 条效果；用尽后 shard 留在
+   active 集合，下一轮继续。记录本身不删除、不跳过，commit 水位语义不变。
+4. **退避不占信用**：in-flight 或重试退避未到期的 shard 被 `skip`，不累计
+   信用，恢复后不会获得突发补偿。
+5. **空 shard 不占轮次**：worker 发现 list 为空时执行 `emptyShardScript` 并从
+   调度器移除；扫描结束的 `Retain` 也会清理已消失 shard。
+
+### 3.2 饥饿上界
+
+设可调度 shard 的权重和为 `W = Σw_i`，单轮批次上限为 `B = max_batch`：
+
+- 任意连续 `W` 次调度中，每个 shard 至少被选中一次（SWRR 性质）；
+- 一个就绪 shard 的等待上界是 `W` 次调度，即 **`W × B` 条效果**；
+- 等权、`N` 个 shard 时等待上界是 `N × B` 条效果（`N=4, B=64` → 256 条）；
+  当 `N <= workers` 时等价于 `workers × max_batch`，当 `N > workers` 时单轮只能
+  服务 `workers` 个 shard，因此上界随活跃 shard 数线性增长。
+
+这正是 #210 的回归保证：退避或巨大积压的 shard 不再把后面的 shard 挤出
+扫描窗口。新增 `shard_idle_ttl` 只用于清理异常残留，不参与上界计算。
+
+注意：上界针对“仍在 active 集合中的就绪 shard”。某个 shard 被排空后会立即
+移出调度集合，此后其他 shard 连续获得轮次是正常行为，不是饥饿；同样，SWRR
+只保证权重比例的长期公平，不要求相邻轮次严格交替（等权两 shard 的稳态序列
+是 A/B 交替，但新 shard 加入时的 credit 相位可能让它先等一轮）。
+
+### 3.3 吞吐与发现延迟
+
+- 每轮最多派发 `workers` 个 shard，每个最多 `max_batch` 条，因此单轮吞吐上限
+  是 `workers × max_batch`。
+- active 集合大于一页时，新 shard 需要若干轮才会被发现；发现延迟最多为
+  `ceil(active_shards / page_size) × poll_interval`。极端大集合（> 10 万活跃
+  shard）应同时提高 `workers` 或缩短 `outbox.poll_interval`（当前为内部默认
+  200ms，不在 `qos` 中暴露）。
+
+## 4. 优先级：interactive vs bulk
+
+### 4.1 分类规则
+
+`qos.ClassOf` 使用廉价、保守的分类（解码后判断，不额外解析命令行）：
+
+| 条件 | 类别 |
+| --- | --- |
+| `interaction`、`request`、`private_message` | interactive |
+| `group_message`/`guild_message` 且 `caps.directed_at_bot`（@ 机器人） | interactive |
+| 首条文本段以 `/` 或 `!` 开头 | interactive |
+| 其他（notice、reaction、成员变动、消息编辑/撤回、system 等） | bulk |
+
+插件自定义命令前缀不在内置规则内；这类事件会按 bulk 调度。需要严格优先级时
+可以让命令走独立 chat，或调大 `interactive_weight`。
+
+### 4.2 两档调度与上界
+
+`ChatRunnerSet` 维护 interactive/bulk 两个就绪 FIFO：
+
+- interactive 信用初始为 `interactive_weight`；每次选择 interactive 减 1；
+  选择 bulk 时把信用重置为 `interactive_weight`；
+- bulk 为空时 interactive 不会被信用阻塞，空闲容量不会浪费；
+- 单个 chat 单轮最多处理 `dispatch_batch` 条，然后重新排到对应队列尾部。
+
+因此：
+
+- **interactive 相对 bulk**：只要 interactive 队列非空，最坏只会在信用为 0 时
+  让出 **1 个 bulk 轮次**（≤ `dispatch_batch` 条），bulk 的积压长度不影响它；
+  若同时有多个 interactive chat 排队，它们之间仍是 FIFO（同优先级不做插队）；
+- **bulk 相对 interactive**：最多等 `interactive_weight` 个 interactive 轮次再
+  加 1 个 bulk 轮次；默认 4:1 时最坏约 `(4+1) × dispatch_batch` 条事件，
+  bulk 不会被饿死；
+- 多 worker（`chat_workers` 默认 16）时按并发度放大，但同一 chat 仍严格串行，
+  不会因为优先级打乱事件顺序。
+
+### 4.3 慢消费者
+
+慢消费者由两个批次上限共同约束：
+
+- `dispatch_batch`：一个 chat 的 handler 再慢，也只占一个 worker 的一轮；
+- `max_batch`：一个 outbox shard 的发送再慢，也只占一个 outbox worker 的一轮。
+
+`remilia_v2_account_queue_age_seconds` 持续升高说明 handler/outbox 慢于入口；
+此时应先看 `remilia_v2_outbox_*`/`remilia_v2_spool_pending`，再考虑调小
+`dispatch_batch`/`max_batch` 或增加 worker。
+
+## 5. 入口配额
+
+### 5.1 语义
+
+- 每个账号一个令牌桶：按 `per_second` 补充，容量 `burst`；
+- 可选 `daily_quota`：按 UTC 日累计入口条数，跨日零点重置；
+- 检查点在 `spool.Append` **之前**；被拒绝的 delivery 不会写入 spool；
+- 配额是**进程/租约 owner 级**的：handover 后新 owner 的令牌桶从满额开始，
+  计数不跨节点共享（入口反压仍是端到端的）。
+
+### 5.2 wait 与 reject
+
+`over_quota: wait`（默认）：
+
+- runtime 在 `spool.Append` 前阻塞等待令牌；等待期间不再从 source 读取；
+- 平台适配器的有界队列填满后，webhook 入口自然返回 503，由平台重投；
+- **不会丢事件**，at-least-once 保持；每次等待按 delivery 记一次 throttled。
+
+`over_quota: reject`：
+
+- 立即返回 `*qos.QuotaError`（`errors.Is(err, qos.ErrQuotaExceeded)`），
+  并 Nack 当前 delivery；HTTP 入口应映射为 503；
+- runtime 在 reject 模式下用 `qos.GuardedSpool` 包装 spool，因此错误会走
+  同一条 `spool.Append` 失败路径，任何复用该 spool 的入口都能得到 503 语义；
+- 拉取型平台（Telegram polling）下一轮会重投；推送型适配器的 `Nack` 是
+  no-op，事件可能丢失，只有平台侧重投才能找回；
+- 需要严格保护后端、且平台支持重投时使用。
+
+需要“失败即 503”的非 runtime 入口，可以用 `qos.Guard(spool, limiter, account)`
+包装 spool；`transport/webhook` 会把任意 `Append` 错误映射为 503。
+
+### 5.3 配额与优先级的关系
+
+配额在解码之前执行，此时只有 account 维度，无法可靠区分 interactive/bulk。
+优先级只影响**已进入 spool 之后**的调度顺序。因此：
+
+- bulk 不能通过配额抢占 interactive 的调度名额；
+- 若配额本身被 bulk 打满，interactive 的入口也会被限流（这是账号级硬上限）；
+  需要区分时应给交互命令单独账号/机器人，或提高配额并依赖调度优先级。
+
+## 6. 指标与状态
+
+Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
+
+| 指标 | 类型 | 含义 |
+| --- | --- | --- |
+| `remilia_v2_account_throttled_total{reason}` | counter | 入口配额拒绝/等待次数；`reason=rate\|daily_quota` |
+| `remilia_v2_account_queue_age_seconds` | gauge | 最近一条已调度事件在 spool 中的等待时长 |
+| `remilia_v2_event_queue_wait_seconds` | histogram | spool→handler 等待时间分布（桶 10ms–60s） |
+| `remilia_v2_account_quota_tokens` | gauge | 当前令牌桶余量（仅启用配额时暴露） |
+| `remilia_v2_account_quota_used_today` | gauge | 当前 UTC 日已放行入口条数 |
+| `remilia_v2_events_by_class_total{class}` | counter | 按 interactive/bulk 分派的累计事件数 |
+
+`GET /api/v1/accounts` 的每个账号包含 `qos` 字段：配额配置、令牌余量、当日
+用量、throttled 明细、队列年龄与直方图、两档分派计数。
+
+## 7. 运维调优
+
+**一个账号拖慢其他账号**
+
+1. 看 `remilia_v2_account_throttled_total`：如果该账号没有限流，先配置
+   `per_second`/`daily_quota`；
+2. 看 `remilia_v2_account_queue_age_seconds` 与 `spool_pending`：持续升高说明
+   该账号 handler/outbox 慢，先排查下游平台限流，而不是继续加 worker；
+3. 必要时把该账号的 `qos.weights` 调低（只影响它自己的 outbox shard 之间，
+   不影响其他账号；跨账号请用配额）。
+
+**交互命令变慢**
+
+1. 确认事件被分类为 interactive（私聊、@、`/`/`!` 前缀）；
+2. 看 `remilia_v2_events_by_class_total` 是否 interactive 占比异常低；
+3. 检查是否所有 interactive 事件都挤在同一个 chat（同一 chat 必须串行），
+   或多个账号共享同一平台限流；
+4. 调大 `interactive_weight` 只会改变 bulk 的等待上界，不会降低 interactive
+   的 1 轮延迟；真正有效的是降低 handler 耗时或拆分 chat。
+
+**Redis outbox 积压**
+
+1. 看 active shard 数与每个 shard 的积压；`max_batch` 过小会放大 Redis RTT，
+   过大会让单个 shard 长时间占用 worker；
+2. 默认 8 workers / 64 batch 适合大多数节点；大节点可同步提高两者；
+3. `weights` 用于让重要 chat 获得更多发送机会，但总吞吐仍受 `workers` 限制。
+
+## 8. 已知边界
+
+- 调度状态是进程内的：重启/接管后从当前 spool/outbox 队列重建，不做跨节点
+  配额共享；至少一次语义不受影响。
+- `qos.weights` 是 outbox shard 权重，不是账号权重；账号间公平依赖配额。
+- active shard 的发现是增量的；极大的 active 集合会增加新 shard 的发现延迟，
+  但不会让已发现 shard 超过第 3.2 节的上界。
+- 每日配额按 UTC 零点重置，不是按自然日或滚动 24h。
+- `enabled: false` 是回退开关：此时 `max_batch`/`weights`/配额都不生效，行为
+  与 #210 修复后的旧实现一致。

@@ -695,6 +695,8 @@ type AccountStatus struct {
 	Drain DrainStatus `json:"drain"`
 	// Placement 是放置策略判定（#236）。
 	Placement PlacementStatus `json:"placement"`
+	// QoS 是配额/公平调度快照（#241）。
+	QoS QoSStatus `json:"qos"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -763,6 +765,7 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Prepared = e.rt.Prepared()
 				st.Ready = e.rt.Ready()
 				st.Health = e.rt.Health()
+				st.QoS = e.rt.QoSStatus()
 			}
 			phase := e.phase
 			if phase == "" {
@@ -791,6 +794,7 @@ func (m *AccountManager) Status() []AccountStatus {
 			st.Spool = rt.SpoolStats()
 			st.Events = rt.Stats()
 			st.ExpiredReplies = rt.ExpiredReplies()
+			st.QoS = rt.QoSStatus()
 		}
 		if res, ok := results[key]; ok {
 			st.Drain = DrainStatus{

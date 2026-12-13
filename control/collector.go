@@ -34,6 +34,13 @@ type accountCollector struct {
 	drainDuration   *prometheus.Desc
 	handover        *prometheus.Desc
 	placeable       *prometheus.Desc
+	// QoS（#241）。
+	throttled  *prometheus.Desc
+	queueAge   *prometheus.Desc
+	quotaToken *prometheus.Desc
+	quotaUsed  *prometheus.Desc
+	classTotal *prometheus.Desc
+	queueWait  *prometheus.Desc
 }
 
 func newAccountCollector(node, version, distributionVersion, frameworkVersion, commit string, accounts func() []runtime.AccountStatus, drains func() runtime.DrainMetrics) *accountCollector {
@@ -142,6 +149,42 @@ func newAccountCollector(node, version, distributionVersion, frameworkVersion, c
 			labels,
 			nil,
 		),
+		throttled: prometheus.NewDesc(
+			"remilia_v2_account_throttled_total",
+			"Events rejected or delayed by the per-account ingress quota, by reason",
+			append(append([]string{}, labels...), "reason"),
+			nil,
+		),
+		queueAge: prometheus.NewDesc(
+			"remilia_v2_account_queue_age_seconds",
+			"Queue wait of the most recently dispatched event for the account",
+			labels,
+			nil,
+		),
+		quotaToken: prometheus.NewDesc(
+			"remilia_v2_account_quota_tokens",
+			"Current per-account ingress token bucket level",
+			labels,
+			nil,
+		),
+		quotaUsed: prometheus.NewDesc(
+			"remilia_v2_account_quota_used_today",
+			"Ingress events admitted in the current UTC day",
+			labels,
+			nil,
+		),
+		classTotal: prometheus.NewDesc(
+			"remilia_v2_events_by_class_total",
+			"Events dispatched to chat workers by QoS priority class",
+			append(append([]string{}, labels...), "class"),
+			nil,
+		),
+		queueWait: prometheus.NewDesc(
+			"remilia_v2_event_queue_wait_seconds",
+			"Distribution of spool-to-handler queue wait per account",
+			labels,
+			nil,
+		),
 	}
 }
 
@@ -163,6 +206,12 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.drainDuration
 	ch <- c.handover
 	ch <- c.placeable
+	ch <- c.throttled
+	ch <- c.queueAge
+	ch <- c.quotaToken
+	ch <- c.quotaUsed
+	ch <- c.classTotal
+	ch <- c.queueWait
 }
 
 // Collect 实现 prometheus.Collector。
@@ -212,6 +261,37 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 			placeable = 1
 		}
 		ch <- prometheus.MustNewConstMetric(c.placeable, prometheus.GaugeValue, placeable, labels...)
+		// QoS（#241）：配额、限流与优先级可观测性。
+		ch <- prometheus.MustNewConstMetric(c.queueAge, prometheus.GaugeValue, st.QoS.QueueAgeSeconds, labels...)
+		for _, class := range []string{"interactive", "bulk"} {
+			count := st.QoS.BulkDispatched
+			if class == "interactive" {
+				count = st.QoS.InteractiveDispatched
+			}
+			classLabels := append(append([]string{}, labels...), class)
+			ch <- prometheus.MustNewConstMetric(c.classTotal, prometheus.CounterValue, float64(count), classLabels...)
+		}
+		for _, reason := range []string{"rate", "daily_quota"} {
+			reasonLabels := append(append([]string{}, labels...), reason)
+			ch <- prometheus.MustNewConstMetric(c.throttled, prometheus.CounterValue,
+				float64(st.QoS.ThrottledByReason[reason]), reasonLabels...)
+		}
+		if st.QoS.QuotaEnabled {
+			ch <- prometheus.MustNewConstMetric(c.quotaToken, prometheus.GaugeValue, st.QoS.Tokens, labels...)
+			ch <- prometheus.MustNewConstMetric(c.quotaUsed, prometheus.GaugeValue, float64(st.QoS.DailyUsed), labels...)
+		}
+		if st.QoS.QueueWaitCount > 0 || len(st.QoS.QueueWaitBuckets) > 0 {
+			buckets := make(map[float64]uint64, len(runtime.QueueWaitBuckets))
+			for i, bound := range runtime.QueueWaitBuckets {
+				if i < len(st.QoS.QueueWaitBuckets) {
+					buckets[bound] = st.QoS.QueueWaitBuckets[i]
+				} else {
+					buckets[bound] = 0
+				}
+			}
+			ch <- prometheus.MustNewConstHistogram(c.queueWait, st.QoS.QueueWaitCount,
+				st.QoS.QueueWaitSumSeconds, buckets, labels...)
+		}
 	}
 	if c.drains == nil {
 		return
