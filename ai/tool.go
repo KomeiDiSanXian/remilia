@@ -1,0 +1,202 @@
+package ai
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+)
+
+var (
+	// ErrToolNotFound 表示工具未注册。
+	ErrToolNotFound = errors.New("ai: tool not found")
+	// ErrToolDenied 表示调用者缺少工具声明的权限；执行器不会被调用。
+	ErrToolDenied = errors.New("ai: tool permission denied")
+	// ErrInvalidTool 表示工具定义非法。
+	ErrInvalidTool = errors.New("ai: invalid tool")
+	// ErrInvalidArguments 表示工具参数不是合法的 JSON 对象。
+	ErrInvalidArguments = errors.New("ai: invalid tool arguments")
+)
+
+// Tool 是暴露给模型并受权限约束的工具定义。
+type Tool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	// Schema 是工具参数的 JSON Schema；空值按 {"type":"object"} 处理。
+	Schema jsonx.RawMessage `json:"schema,omitempty"`
+	// Permission 是执行前必须通过的权限串；空表示不额外检查。
+	// MCP 工具固定为 ai.tool.<server>.<name>。
+	Permission string `json:"permission,omitempty"`
+}
+
+// ToolExecutor 执行一次工具调用。
+type ToolExecutor interface {
+	Execute(ctx context.Context, args jsonx.RawMessage) (string, error)
+}
+
+// ToolExecutorFunc 让普通函数实现 ToolExecutor。
+type ToolExecutorFunc func(ctx context.Context, args jsonx.RawMessage) (string, error)
+
+// Execute 实现 ToolExecutor。
+func (f ToolExecutorFunc) Execute(ctx context.Context, args jsonx.RawMessage) (string, error) {
+	if f == nil {
+		return "", errors.New("ai: tool executor is nil")
+	}
+	return f(ctx, args)
+}
+
+// Authorizer 判断当前调用者是否具备某条权限。
+//
+// 插件把 engine.Authorizer + 事件适配成这个窄接口；框架层不依赖 event
+// 或权限插件，因此可以独立测试。
+type Authorizer interface {
+	Authorize(ctx context.Context, permission string) bool
+}
+
+// AuthorizerFunc 让普通函数实现 Authorizer。
+type AuthorizerFunc func(ctx context.Context, permission string) bool
+
+// Authorize 实现 Authorizer。
+func (f AuthorizerFunc) Authorize(ctx context.Context, permission string) bool {
+	if f == nil {
+		return false
+	}
+	return f(ctx, permission)
+}
+
+type toolEntry struct {
+	tool Tool
+	exec ToolExecutor
+}
+
+// Registry 是线程安全的工具注册表。
+type Registry struct {
+	mu      sync.RWMutex
+	entries map[string]toolEntry
+}
+
+// NewRegistry 创建空注册表。
+func NewRegistry() *Registry {
+	return &Registry{entries: make(map[string]toolEntry)}
+}
+
+// Register 注册一个工具；同名工具重复注册返回错误。
+func (r *Registry) Register(tool Tool, exec ToolExecutor) error {
+	if r == nil {
+		return errors.New("ai: registry is nil")
+	}
+	tool.Name = strings.TrimSpace(tool.Name)
+	if !validToolName(tool.Name) {
+		return fmt.Errorf("%w: invalid name %q", ErrInvalidTool, tool.Name)
+	}
+	if exec == nil {
+		return fmt.Errorf("%w: %s has no executor", ErrInvalidTool, tool.Name)
+	}
+	if len(tool.Schema) > 0 {
+		if !tool.Schema.IsValid() {
+			return fmt.Errorf("%w: %s schema is not valid JSON", ErrInvalidTool, tool.Name)
+		}
+		tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+	}
+	tool.Permission = strings.TrimSpace(tool.Permission)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.entries == nil {
+		r.entries = make(map[string]toolEntry)
+	}
+	if _, exists := r.entries[tool.Name]; exists {
+		return fmt.Errorf("%w: %s already registered", ErrInvalidTool, tool.Name)
+	}
+	r.entries[tool.Name] = toolEntry{tool: tool, exec: exec}
+	return nil
+}
+
+// List 返回按名称排序的工具定义快照。
+func (r *Registry) List() []Tool {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	out := make([]Tool, 0, len(r.entries))
+	for _, entry := range r.entries {
+		tool := entry.tool
+		if len(tool.Schema) > 0 {
+			tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+		}
+		out = append(out, tool)
+	}
+	r.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Has 报告工具是否已注册。
+func (r *Registry) Has(name string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.entries[name]
+	return ok
+}
+
+// Execute 在权限检查通过后执行工具。
+//
+// 权限检查发生在执行器之前：未通过时返回包装了 [ErrToolDenied] 的错误，
+// 执行器绝不会被调用。授权器为 nil 且工具声明了权限时一律拒绝。
+func (r *Registry) Execute(ctx context.Context, name string, args jsonx.RawMessage, authorizer Authorizer) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if r == nil {
+		return "", fmt.Errorf("%w: %s", ErrToolNotFound, name)
+	}
+	r.mu.RLock()
+	entry, ok := r.entries[name]
+	r.mu.RUnlock()
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrToolNotFound, name)
+	}
+	if entry.tool.Permission != "" {
+		if authorizer == nil || !authorizer.Authorize(ctx, entry.tool.Permission) {
+			return "", fmt.Errorf("%w: tool %s requires %s", ErrToolDenied, name, entry.tool.Permission)
+		}
+	}
+	normalized, err := normalizeToolArguments(args)
+	if err != nil {
+		return "", err
+	}
+	return entry.exec.Execute(ctx, normalized)
+}
+
+func normalizeToolArguments(raw jsonx.RawMessage) (jsonx.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return jsonx.RawMessage(`{}`), nil
+	}
+	if !jsonx.RawMessage(trimmed).IsValid() || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%w: arguments must be a JSON object", ErrInvalidArguments)
+	}
+	return jsonx.RawMessage(append([]byte(nil), trimmed...)), nil
+}
+
+// validToolName 允许模型函数名常见字符，避免 MCP/工具名把权限串或协议打乱。
+func validToolName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.' || r == ':' {
+			continue
+		}
+		return false
+	}
+	return true
+}

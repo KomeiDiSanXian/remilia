@@ -68,6 +68,7 @@ nav:
       - 交互回调与按钮: 04-operations/INTERACTIONS.md
       - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
       - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md
+      - AI/MCP/知识库: 04-operations/AI.md
       - 媒体缓存: 04-operations/MEDIA_CACHE.md
       - 跨平台身份（#234）: 04-operations/IDENTITY.md
       - 出站事件订阅（egress）: 04-operations/EGRESS.md

@@ -8,6 +8,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/about"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/acl"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/admin"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/antispam"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/auditlog"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/autoresponder"
@@ -42,6 +43,7 @@ func Factories() []plugin.Factory {
 		about.New,
 		acl.New,
 		admin.New,
+		ai.New,
 		antispam.New,
 		auditlog.New,
 		autoresponder.New,

@@ -1,0 +1,18 @@
+// Package ai 提供 v2 的 AI 基础设施原语（#188）。
+//
+// 该包只放框架级、与账号/插件无关的能力，不读取配置、不注册命令、不持有
+// 账号状态，也不发起任何隐式网络请求：
+//
+//   - [Provider]：Chat/Stream 抽象；[EchoProvider] 完全离线，
+//     [OpenAIProvider] 只在被显式调用时访问配置的兼容端点；
+//   - [Tool] / [Registry]：工具发现、权限检查与执行；执行前必须通过
+//     [Authorizer]，拒绝的工具不会运行；
+//   - [MCPClient]：JSON-RPC 2.0 over HTTP 的 MCP 客户端，负责
+//     initialize / tools/list / tools/call，并把远程工具暴露为带
+//     ai.tool.<server>.<name> 权限的 [Tool]；
+//   - [KnowledgeBase]：基于 state.Store 的文档存储与确定性关键词检索
+//     （BM25 近似，无外部嵌入服务）。
+//
+// 账号级配置、命令、消息历史上下文和审计由分发版插件 builtin/ai 组装。
+// 该分层保证框架 API 可独立测试，且永远只依赖注入的 state.Store/HTTP 客户端。
+package ai

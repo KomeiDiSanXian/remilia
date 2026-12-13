@@ -50,7 +50,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 
 ### 有哪些内置插件？
 
-当前 24 个，见 [v2 内置插件](v2/builtin-plugins.md)。以 `builtin/` 和 `/help` 为准。
+当前 25 个，见 [v2 内置插件](v2/builtin-plugins.md)。以 `builtin/` 和 `/help` 为准。
 
 ### 支持 WASM / AI / Dashboard 吗？
 

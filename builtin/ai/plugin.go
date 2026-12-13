@@ -1,0 +1,494 @@
+// Package ai 是 v2 的账号级 AI 插件（#188）。
+//
+// 它把框架包 ai 的 Provider/Tool/MCP/KnowledgeBase 组装成 /ai 命令：
+// 消息历史来自 messagelog 的 RecentHistory 服务，工具调用逐次经过
+// engine.Authorizer（ai.use / admin / ai.tool.<server>.<name>），知识库
+// 落在注入的 state.Store（或 kb.backend=file 的 filestore）。
+//
+// 默认不启用：只有显式配置 plugins.ai.provider 才会注册命令。provider=echo
+// 完全离线；provider=openai 只访问配置的兼容端点。离线回放强制使用 echo，
+// 且不连接任何 MCP 服务器。
+package ai
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
+	"github.com/KomeiDiSanXian/remilia/v2/command"
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+const (
+	permissionUse      = "ai.use"
+	permissionAdmin    = "admin"
+	kbSearchToolName   = "kb_search"
+	kbSearchPermission = "ai.tool.kb.search"
+)
+
+// Plugin 是账号级 AI 插件实例。
+type Plugin struct {
+	enabled      bool
+	provider     coreai.Provider
+	providerName string
+	model        string
+	modelMu      sync.RWMutex
+
+	maxTokens     int
+	historyLimit  int
+	systemPrompt  string
+	maxToolRounds int
+	stream        bool
+	// streamSupported 表示当前账号平台声明了原生流式能力；否则只发送最终
+	// 快照（transport.StreamFallback 也会丢弃非 Final 分片）。
+	streamSupported bool
+
+	registry *coreai.Registry
+	kb       *coreai.KnowledgeBase
+
+	engine *engine.Engine
+	audit  func(plugin.AuditRecord)
+	logger *slog.Logger
+
+	history        historyProvider
+	resolveHistory func() historyProvider
+}
+
+// historyProvider 是 builtin/messagelog 提供的只读历史查询。
+type historyProvider interface {
+	RecentHistory(ctx context.Context, chatID string, limit int) ([]messagelog.HistoryEntry, error)
+}
+
+// New 返回插件工厂描述符。
+func New() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Manifest: plugin.Manifest{
+			APIVersion:   "v2",
+			Name:         "ai",
+			Version:      "2.0.0",
+			Description:  "AI 对话、工具权限、MCP 客户端与知识库（/ai）",
+			Scope:        plugin.ScopeAccount,
+			Source:       plugin.SourceBuiltin,
+			Isolation:    plugin.IsolationInProc,
+			OptionalDeps: []string{"messagelog"},
+		},
+		ConfigSchema: []plugin.ConfigField{
+			{Key: "provider", Type: plugin.ConfigTypeString, Description: "echo|openai；留空=禁用"},
+			{Key: "base_url", Type: plugin.ConfigTypeString, Description: "OpenAI 兼容端点"},
+			{Key: "api_key", Type: plugin.ConfigTypeString, Description: "API key（支持 ${ENV}）"},
+			{Key: "model", Type: plugin.ConfigTypeString, Description: "模型名"},
+			{Key: "timeout", Type: plugin.ConfigTypeDuration, Description: "单次模型请求超时"},
+			{Key: "max_tokens", Type: plugin.ConfigTypeInt, Description: "回复 token 上限"},
+			{Key: "history_limit", Type: plugin.ConfigTypeInt, Description: "历史消息条数，0=不注入"},
+			{Key: "system_prompt", Type: plugin.ConfigTypeString, Description: "系统提示词"},
+			{Key: "max_tool_rounds", Type: plugin.ConfigTypeInt, Description: "工具调用最大轮数"},
+			{Key: "stream", Type: plugin.ConfigTypeBool, Description: "平台支持时使用流式回复"},
+			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单与 permissions 覆盖"},
+			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers 外部工具服务器"},
+			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir 知识库存储"},
+		},
+		Setup: setup,
+	}
+}
+
+func setup(pctx *plugin.Context) (any, error) {
+	if pctx.Engine == nil {
+		return nil, errors.New("ai: engine is required")
+	}
+	cfg, err := loadConfig(pctx.Config)
+	if err != nil {
+		return nil, err
+	}
+	logger := pctx.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	p := &Plugin{
+		enabled:       cfg.enabled,
+		providerName:  cfg.provider,
+		model:         cfg.model,
+		maxTokens:     cfg.maxTokens,
+		historyLimit:  cfg.historyLimit,
+		systemPrompt:  cfg.systemPrompt,
+		maxToolRounds: cfg.maxToolRounds,
+		stream:        cfg.stream,
+		engine:        pctx.Engine,
+		audit:         pctx.Audit,
+		logger:        logger,
+	}
+	if !cfg.enabled {
+		return p, nil
+	}
+	offline := offlineFromServices(pctx.Services)
+	p.streamSupported = platformSupportsStream(pctx.Services["platform"])
+	switch cfg.provider {
+	case providerEcho:
+		p.provider = coreai.NewEchoProvider()
+	case providerOpenAI:
+		provider, err := coreai.NewOpenAIProvider(coreai.OpenAIConfig{
+			BaseURL:   cfg.baseURL,
+			APIKey:    cfg.apiKey,
+			Model:     cfg.model,
+			Timeout:   cfg.timeout,
+			MaxTokens: cfg.maxTokens,
+		})
+		if err != nil {
+			return nil, err
+		}
+		p.provider = provider
+	default:
+		return nil, fmt.Errorf("ai: unsupported provider %q", cfg.provider)
+	}
+	if offline {
+		// 离线回放不允许访问模型/MCP；echo 保证回放可重复且无网络副作用。
+		p.provider = coreai.NewEchoProvider()
+		logger.Warn("ai: offline replay forces echo provider", "configured", cfg.provider)
+	}
+	if p.kb, err = openKnowledgeBase(pctx, cfg.kb); err != nil {
+		return nil, err
+	}
+	p.registry = coreai.NewRegistry()
+	p.registerKnowledgeTool(cfg)
+	if !offline {
+		p.discoverMCP(pctx.Ctx, cfg)
+	}
+	p.bindHistory(pctx)
+	p.registerCommands(pctx.Engine)
+	return p, nil
+}
+
+func openKnowledgeBase(pctx *plugin.Context, cfg kbConfig) (*coreai.KnowledgeBase, error) {
+	store := pctx.State
+	if cfg.backend == "file" {
+		dir := cfg.dir
+		if dir == "" && pctx.Account != nil {
+			dir = filepath.Join("data", pctx.Account.Tenant, pctx.Account.Platform, pctx.Account.Account, "ai", "kb")
+		}
+		if dir == "" {
+			return nil, errors.New("ai: kb.dir is required when kb.backend=file")
+		}
+		fileStore, err := filestore.Open(filestore.Config{Dir: dir})
+		if err != nil {
+			return nil, fmt.Errorf("ai: open kb store: %w", err)
+		}
+		store = fileStore
+		if pctx.Account != nil {
+			store = state.Scoped(store, pctx.Account.Key())
+		}
+	}
+	if store == nil {
+		store = state.NewMemory()
+	}
+	return coreai.NewKnowledgeBase(store, coreai.DefaultKnowledgeNamespace), nil
+}
+
+func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
+	if !cfg.toolAllowed(kbSearchToolName) {
+		return
+	}
+	spec := coreai.Tool{
+		Name:        kbSearchToolName,
+		Description: "检索本账号知识库，返回最相关的文档标题与片段",
+		Schema: jsonx.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"query":{"type":"string","description":"检索词"},
+				"limit":{"type":"integer","minimum":1,"maximum":10,"description":"返回条数"}
+			},
+			"required":["query"]
+		}`),
+		Permission: cfg.toolPermission(kbSearchToolName, kbSearchPermission),
+	}
+	exec := coreai.ToolExecutorFunc(func(ctx context.Context, raw jsonx.RawMessage) (string, error) {
+		var args struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := jsonx.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("ai: kb_search arguments: %w", err)
+		}
+		hits, err := p.kb.Query(ctx, args.Query, args.Limit)
+		if err != nil {
+			return "", err
+		}
+		if len(hits) == 0 {
+			return "知识库没有匹配结果。", nil
+		}
+		var b strings.Builder
+		for i, hit := range hits {
+			fmt.Fprintf(&b, "[%d] %s（score=%.3f）\n%s\n", i+1, hit.Document.Title, hit.Score, truncateRunes(hit.Document.Text, 300))
+		}
+		return strings.TrimSpace(b.String()), nil
+	})
+	if err := p.registry.Register(spec, exec); err != nil {
+		p.logger.Warn("ai: register kb tool failed", "error", err)
+	}
+}
+
+func (p *Plugin) discoverMCP(ctx context.Context, cfg pluginConfig) {
+	for _, server := range cfg.mcp.servers {
+		client, err := coreai.NewMCPClient(coreai.MCPConfig{
+			Name:              server.name,
+			URL:               server.url,
+			Headers:           server.headers,
+			Timeout:           server.timeout,
+			AllowInsecureHTTP: server.allowInsecureHTTP,
+			ClientVersion:     "v2",
+		})
+		if err != nil {
+			p.logger.Warn("ai: mcp server config rejected", "server", server.name, "error", err)
+			continue
+		}
+		if _, err := client.Initialize(ctx); err != nil {
+			p.logger.Warn("ai: mcp initialize failed", "server", server.name, "error", err)
+			continue
+		}
+		tools, err := client.Tools(ctx)
+		if err != nil {
+			p.logger.Warn("ai: mcp tools/list failed", "server", server.name, "error", err)
+			continue
+		}
+		registered := 0
+		for _, tool := range tools {
+			if !server.toolAllowed(tool.Name) {
+				continue
+			}
+			spec := tool.AsTool(server.name)
+			if !cfg.toolAllowed(spec.Name) {
+				continue
+			}
+			spec.Permission = cfg.toolPermission(spec.Name, spec.Permission)
+			if err := p.registry.Register(spec, client.ToolExecutor(tool.Name)); err != nil {
+				p.logger.Warn("ai: mcp tool registration failed", "server", server.name, "tool", tool.Name, "error", err)
+				continue
+			}
+			registered++
+		}
+		p.logger.Info("ai: mcp server discovered", "server", server.name, "tools", registered)
+	}
+}
+
+func (p *Plugin) bindHistory(pctx *plugin.Context) {
+	if source, ok := pctx.Services["messagelog"].(historyProvider); ok {
+		p.history = source
+	}
+	// 可选依赖可能被 reload/disable；每次请求重新解析，避免持有过期实例。
+	p.resolveHistory = func() historyProvider {
+		if instance, ok := pctx.ResolveDep("messagelog"); ok {
+			if source, ok := instance.Value.(historyProvider); ok {
+				return source
+			}
+		}
+		return nil
+	}
+}
+
+func (p *Plugin) registerCommands(eng *engine.Engine) {
+	def := command.Definition{
+		Name:        "ai",
+		Usage:       "/ai <提示词> | /ai status|model <name>|tools|kb <add|query> ...",
+		Summary:     "AI 对话（ai.use）；管理命令需要 admin",
+		Category:    "AI",
+		Description: "对话历史来自 messagelog；工具调用逐次检查 ai.tool.<server>.<name> 权限。",
+		Subcommands: []command.Subcommand{
+			{Name: "status", Usage: "/ai status", Summary: "查看 provider/模型/工具/知识库状态（admin）"},
+			{Name: "model", Usage: "/ai model <name>", Summary: "切换当前模型（admin，重启后恢复配置）"},
+			{Name: "tools", Usage: "/ai tools", Summary: "列出已发现工具及权限（admin）"},
+			{Name: "kb", Usage: "/ai kb add <title> <text> | /ai kb query <text>", Summary: "知识库写入/检索（admin）"},
+		},
+		Examples: []string{
+			"/ai 总结一下今天的讨论",
+			"/ai model gpt-4.1-mini",
+			"/ai kb add 部署 运行 remilia --check 校验配置",
+		},
+	}
+	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
+		eng.OnDefinition(kind, def).
+			ID("ai/" + string(kind)).
+			Block().
+			Handle(p.handleCommand)
+	}
+}
+
+func (p *Plugin) handleCommand(c *engine.Context) error {
+	if p == nil || !p.enabled {
+		return nil
+	}
+	args := c.Args()
+	if len(args) == 0 {
+		return p.replyText(c, "用法："+defUsage(c))
+	}
+	switch strings.ToLower(args[0]) {
+	case "status", "model", "tools", "kb":
+		return p.handleAdmin(c, args)
+	case "help":
+		return p.replyText(c, "用法："+defUsage(c))
+	default:
+		return p.handleChat(c, strings.Join(args, " "))
+	}
+}
+
+func (p *Plugin) handleAdmin(c *engine.Context, args []string) error {
+	if !p.allowed(c, permissionAdmin) {
+		return p.replyText(c, "权限不足：需要 admin 权限。")
+	}
+	switch strings.ToLower(args[0]) {
+	case "status":
+		return p.handleStatus(c)
+	case "model":
+		if len(args) < 2 {
+			return p.replyText(c, "用法：/ai model <name>")
+		}
+		name := strings.TrimSpace(args[1])
+		if name == "" || len([]rune(name)) > 128 {
+			return p.replyText(c, "模型名无效。")
+		}
+		p.modelMu.Lock()
+		p.model = name
+		p.modelMu.Unlock()
+		return p.replyText(c, "已切换模型："+name+"（重启后恢复配置值）")
+	case "tools":
+		return p.handleTools(c)
+	case "kb":
+		return p.handleKB(c, args[1:])
+	default:
+		return p.replyText(c, "未知管理子命令："+args[0])
+	}
+}
+
+func (p *Plugin) handleStatus(c *engine.Context) error {
+	tools := p.registry.List()
+	var b strings.Builder
+	fmt.Fprintf(&b, "AI 状态\nprovider=%s\nmodel=%s\nstream=%t（平台支持=%t）\n",
+		p.providerName, p.currentModel(), p.stream, p.streamSupported)
+	fmt.Fprintf(&b, "history=messagelog limit=%d\nmax_tool_rounds=%d\n", p.historyLimit, p.maxToolRounds)
+	fmt.Fprintf(&b, "tools=%d\n", len(tools))
+	if count, err := p.kb.Count(c.Context()); err == nil {
+		fmt.Fprintf(&b, "kb_documents=%d\n", count)
+	} else {
+		b.WriteString("kb_documents=?\n")
+	}
+	for _, tool := range tools {
+		fmt.Fprintf(&b, "  %s (%s)\n", tool.Name, tool.Permission)
+	}
+	return p.replyText(c, strings.TrimSpace(b.String()))
+}
+
+func (p *Plugin) handleTools(c *engine.Context) error {
+	tools := p.registry.List()
+	if len(tools) == 0 {
+		return p.replyText(c, "未发现任何工具。配置 mcp.servers 或启用 kb_search。")
+	}
+	var b strings.Builder
+	b.WriteString("可用工具：")
+	for _, tool := range tools {
+		fmt.Fprintf(&b, "\n%s  permission=%s", tool.Name, tool.Permission)
+		if tool.Description != "" {
+			fmt.Fprintf(&b, "\n  %s", tool.Description)
+		}
+	}
+	return p.replyText(c, b.String())
+}
+
+func (p *Plugin) handleKB(c *engine.Context, args []string) error {
+	if len(args) == 0 {
+		return p.replyText(c, "用法：/ai kb add <title> <text> | /ai kb query <text>")
+	}
+	switch strings.ToLower(args[0]) {
+	case "add":
+		if len(args) < 3 {
+			return p.replyText(c, "用法：/ai kb add <title> <text>")
+		}
+		title := strings.TrimSpace(args[1])
+		text := strings.TrimSpace(strings.Join(args[2:], " "))
+		if text == "" {
+			return p.replyText(c, "正文不能为空。")
+		}
+		doc, err := p.kb.Upsert(c.Context(), coreai.Document{Title: title, Text: text})
+		if err != nil {
+			return p.replyText(c, "写入知识库失败："+err.Error())
+		}
+		return p.replyText(c, "已写入知识库："+doc.ID)
+	case "query":
+		if len(args) < 2 {
+			return p.replyText(c, "用法：/ai kb query <text>")
+		}
+		query := strings.TrimSpace(strings.Join(args[1:], " "))
+		hits, err := p.kb.Query(c.Context(), query, 5)
+		if err != nil {
+			return p.replyText(c, "检索知识库失败："+err.Error())
+		}
+		if len(hits) == 0 {
+			return p.replyText(c, "知识库没有匹配结果。")
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "知识库结果（%d）：", len(hits))
+		for i, hit := range hits {
+			fmt.Fprintf(&b, "\n[%d] %s（score=%.3f）\n%s", i+1, hit.Document.Title, hit.Score, truncateRunes(hit.Document.Text, 200))
+		}
+		return p.replyText(c, b.String())
+	default:
+		return p.replyText(c, "未知 kb 子命令："+args[0])
+	}
+}
+
+func (p *Plugin) allowed(c *engine.Context, permission string) bool {
+	if p.engine == nil {
+		return false
+	}
+	ev := c.Event()
+	if ev.Sender.IsSelf {
+		return false
+	}
+	return p.engine.Authorize(c.Context(), ev, permission)
+}
+
+func (p *Plugin) currentModel() string {
+	p.modelMu.RLock()
+	defer p.modelMu.RUnlock()
+	return p.model
+}
+
+func (p *Plugin) replyText(c *engine.Context, text string) error {
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
+}
+
+func (p *Plugin) replyMarkdown(c *engine.Context, text string) error {
+	if strings.TrimSpace(text) == "" {
+		text = "（模型没有返回内容）"
+	}
+	return c.Emit(effect.ActionSend, effect.Message{Markdown: text})
+}
+
+func defUsage(c *engine.Context) string {
+	if def, ok := c.Definition(); ok && def.Usage != "" {
+		return def.Usage
+	}
+	return "/ai <提示词>"
+}
+
+func offlineFromServices(services map[string]any) bool {
+	value, _ := services[plugin.ServiceOffline].(bool)
+	return value
+}
+
+func platformSupportsStream(service any) bool {
+	reporter, ok := service.(transport.CapabilityReporter)
+	if !ok || reporter == nil {
+		return false
+	}
+	return reporter.Capabilities().Stream
+}

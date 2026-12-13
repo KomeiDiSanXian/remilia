@@ -1,7 +1,8 @@
 # AI 对话插件指南
 
 > **状态：历史（v1）**。本文描述 `v1-archived` 的插件 API，不适用于 `master`/v2。
-> v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)；v2 插件开发指南正在重写。
+> v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)；v2 AI/MCP/知识库运维见
+> [AI、MCP 与知识库运维](../04-operations/AI.md)。
 
 内置 `ai` 插件（`builtin/ai/`）提供多提供商（OpenAI / Anthropic）的 AI 对话、工具调用与自定义技能管理。
 

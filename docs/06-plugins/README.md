@@ -9,7 +9,7 @@
 - [WASM 插件开发](wasm-plugin-development.md) — Rust/C 最小示例与本地验证
 - [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口
 - [v2 命令系统](../v2/command-system.md) — Definition/Parse/OnDefinition/权限/帮助
-- [v2 内置插件](../v2/builtin-plugins.md) — 当前 24 个 builtin 插件
+- [v2 内置插件](../v2/builtin-plugins.md) — 当前 25 个 builtin 插件
 - [插件供应链：lockfile、签名与信任策略](SUPPLY_CHAIN.md) — builtin 豁免、外部插件签名、密钥轮换与 CI 校验
 
 ## v1 历史文档（不适用于 v2）

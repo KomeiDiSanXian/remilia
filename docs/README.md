@@ -44,7 +44,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口
 - [v2 命令系统](./v2/command-system.md) — Definition/Parse/OnDefinition
 - [v2 Cookbook](./07-cookbook/COOKBOOK.md) — 命令/定时/状态/去重/FSM 配方
-- [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 24 个 builtin 插件的命令/配置入口
+- [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 25 个 builtin 插件的命令/配置入口
 
 ### 性能
 
