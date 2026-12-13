@@ -14,9 +14,9 @@ func TestBindTypedArguments(t *testing.T) {
 		Name: "remind",
 		Arguments: []Argument{
 			{Name: "target", Type: ArgUser, Required: true, Usage: "提醒对象"},
-			{Name: "count", Type: ArgInt, Default: "1", Min: limit(1), Max: limit(10)},
+			{Name: "count", Type: ArgInt, Default: "1", Min: new(float64(1)), Max: new(float64(10))},
 			{Name: "delay", Type: ArgDuration, Default: "5m"},
-			{Name: "ratio", Type: ArgFloat, Default: "0.5", Min: limit(0), Max: limit(1)},
+			{Name: "ratio", Type: ArgFloat, Default: "0.5", Min: new(float64(0)), Max: new(float64(1))},
 			{Name: "loud", Type: ArgBool, Default: "true"},
 			{Name: "mode", Type: ArgText, Default: "fast", Choices: []string{"fast", "slow"}},
 		},
@@ -119,7 +119,7 @@ func TestBindErrors(t *testing.T) {
 	}
 	rangeDef := Definition{
 		Name:      "range",
-		Arguments: []Argument{{Name: "n", Type: ArgInt, Min: limit(1), Max: limit(5), Required: true}},
+		Arguments: []Argument{{Name: "n", Type: ArgInt, Min: new(float64(1)), Max: new(float64(5)), Required: true}},
 	}
 	boolDef := Definition{
 		Name:      "flag",
@@ -167,7 +167,7 @@ func TestDefinitionValidateArguments(t *testing.T) {
 		Name: "valid",
 		Arguments: []Argument{
 			{Name: "user", Type: ArgUser, Required: true},
-			{Name: "count", Type: ArgInt, Default: "2", Min: limit(1), Max: limit(9)},
+			{Name: "count", Type: ArgInt, Default: "2", Min: new(float64(1)), Max: new(float64(9))},
 			{Name: "mode", Default: "a", Choices: []string{"a", "b"}},
 			{Name: "code", Pattern: `^[0-9]+$`},
 		},
@@ -190,8 +190,8 @@ func TestDefinitionValidateArguments(t *testing.T) {
 		{"choices pattern", Argument{Name: "x", Choices: []string{"a"}, Pattern: "a"}, "mutually exclusive"},
 		{"empty choice", Argument{Name: "x", Choices: []string{""}}, "choice must not be empty"},
 		{"bad pattern", Argument{Name: "x", Pattern: "("}, "invalid pattern"},
-		{"bool range", Argument{Name: "x", Type: ArgBool, Min: limit(0)}, "must not declare min/max"},
-		{"min max", Argument{Name: "x", Type: ArgInt, Min: limit(2), Max: limit(1)}, "is greater than max"},
+		{"bool range", Argument{Name: "x", Type: ArgBool, Min: new(float64(0))}, "must not declare min/max"},
+		{"min max", Argument{Name: "x", Type: ArgInt, Min: new(float64(2)), Max: new(float64(1))}, "is greater than max"},
 		{"bad default", Argument{Name: "x", Type: ArgInt, Default: "abc"}, "invalid default"},
 		{"default choices", Argument{Name: "x", Default: "c", Choices: []string{"a", "b"}}, "invalid default"},
 	}
