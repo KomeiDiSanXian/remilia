@@ -72,6 +72,7 @@ nav:
       - 媒体缓存: 04-operations/MEDIA_CACHE.md
       - 跨平台身份（#234）: 04-operations/IDENTITY.md
       - 出站事件订阅（egress）: 04-operations/EGRESS.md
+      - QoS、配额与公平调度: 04-operations/QOS.md
       - 自更新与回滚: 04-operations/UPDATER.md
   - 回放与审计:
       - 历史回放与切换验证: 04-operations/REPLAY.md

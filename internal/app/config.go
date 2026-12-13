@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
+	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -44,6 +45,7 @@ type Config struct {
 	Observability ObservabilityConfig       `yaml:"observability"`
 	Placement     PlacementConfig           `yaml:"placement"`
 	Egress        EgressConfig              `yaml:"egress"`
+	QoS           QoSConfig                 `yaml:"qos"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
 	// ExternalPlugins 声明通过 plugin/wasm 加载的外部 WASM 插件（#186）。
 	// 这里只描述定位信息；Manifest 的 source/isolation 由加载器固定为
@@ -206,7 +208,6 @@ type AdminConfig struct {
 }
 
 // PlacementConfig 是节点放置策略配置（#236）。
-//
 // 语义与 runtime.PlacementPolicy 一致；被策略跳过的账号只跳过，不报错。
 type PlacementConfig struct {
 	// NodeLabels 是本节点标签（如 zone/edge-pool）。
@@ -415,6 +416,101 @@ func (c *Config) validateEgress() error {
 		return fmt.Errorf("config: %w", err)
 	}
 	return nil
+}
+
+// QoSConfig 是公平调度、优先级与入口配额配置（#241）。
+//
+// 公平调度默认开启；配额只有配置了 per_second/burst/daily_quota 才生效。
+// 字段语义、公平性上界与运维调参见 docs/04-operations/QOS.md。
+type QoSConfig struct {
+	// Enabled 是公平调度的总开关；nil/true 表示开启，false 退回旧的分页批次。
+	// 设为 false 时入口配额也不生效，保证“关掉 QoS”的行为可预测。
+	Enabled *bool `yaml:"enabled"`
+	// Workers 是 Redis outbox 公平调度的并发 shard 数；0 使用默认 8。
+	Workers int `yaml:"workers"`
+	// DefaultWeight 是没有显式权重的 shard 权重；0 使用默认 1。
+	DefaultWeight int `yaml:"default_weight"`
+	// Weights 是 shard 权重表：键可以是完整 shard key 或 chat ID。
+	Weights map[string]int `yaml:"weights"`
+	// MaxBatch 是单个 shard 一轮最多处理的效果数；0 使用默认 64。
+	MaxBatch int `yaml:"max_batch"`
+	// ShardIdleTTL 是调度器淘汰未观测 shard 的安全窗口；0 使用默认 5m。
+	ShardIdleTTL string `yaml:"shard_idle_ttl"`
+	// DispatchBatch 是单个 chat 一轮最多处理的事件数；0 使用默认 32。
+	DispatchBatch int `yaml:"dispatch_batch"`
+	// InteractiveWeight/BulkWeight 是 interactive/bulk 的调度权重，默认 4:1。
+	InteractiveWeight int `yaml:"interactive_weight"`
+	BulkWeight        int `yaml:"bulk_weight"`
+	// PerSecond 是每账号入口令牌桶速率；0 表示不做速率限制。
+	PerSecond float64 `yaml:"per_second"`
+	// Burst 是每账号令牌桶容量；0 时取 max(1, ceil(per_second))。
+	Burst int `yaml:"burst"`
+	// DailyQuota 是每账号每天（UTC）允许的入口条数；0 表示不限制。
+	DailyQuota int64 `yaml:"daily_quota"`
+	// OverQuota 是配额用尽时的行为：wait（默认，阻塞等待、不丢事件）或
+	// reject（立即返回 ErrQuotaExceeded，HTTP 入口映射 503）。
+	OverQuota string `yaml:"over_quota"`
+}
+
+// FairEnabled 报告公平调度总开关是否打开。
+func (q QoSConfig) FairEnabled() bool { return q.Enabled == nil || *q.Enabled }
+
+// QuotaMode 返回规范化后的配额用尽行为。
+func (q QoSConfig) QuotaMode() qos.OverQuota {
+	switch qos.OverQuota(q.OverQuota) {
+	case qos.OverQuotaReject:
+		return qos.OverQuotaReject
+	default:
+		return qos.OverQuotaWait
+	}
+}
+
+// Settings 把配置投影为 qos.Config；非法/空时长回落到默认值。
+//
+// 校验由 Config.validateQoS 负责；这里保持无错误返回，便于手工构造 Config 的
+// 测试与离线工具直接使用默认值。
+func (q QoSConfig) Settings() qos.Config {
+	settings := qos.DefaultConfig()
+	if q.Workers > 0 {
+		settings.Workers = q.Workers
+	}
+	if q.DefaultWeight > 0 {
+		settings.DefaultWeight = q.DefaultWeight
+	}
+	if len(q.Weights) > 0 {
+		settings.Weights = make(map[string]int, len(q.Weights))
+		for key, weight := range q.Weights {
+			settings.Weights[key] = weight
+		}
+	}
+	if q.MaxBatch > 0 {
+		settings.MaxBatch = q.MaxBatch
+	}
+	if d, err := time.ParseDuration(strings.TrimSpace(q.ShardIdleTTL)); err == nil && d > 0 {
+		settings.ShardIdleTTL = d
+	}
+	if q.DispatchBatch > 0 {
+		settings.DispatchBatch = q.DispatchBatch
+	}
+	if q.InteractiveWeight > 0 {
+		settings.InteractiveWeight = q.InteractiveWeight
+	}
+	if q.BulkWeight > 0 {
+		settings.BulkWeight = q.BulkWeight
+	}
+	settings.PerSecond = q.PerSecond
+	settings.Burst = q.Burst
+	settings.DailyQuota = q.DailyQuota
+	return settings.Normalize()
+}
+
+// FairPolicy 返回 Redis outbox 的公平调度策略；关闭时返回 nil。
+func (q QoSConfig) FairPolicy() *qos.ShardPolicy {
+	if !q.FairEnabled() {
+		return nil
+	}
+	policy := q.Settings().ShardPolicy()
+	return &policy
 }
 
 // NodeConfig 是节点标识。
@@ -762,6 +858,42 @@ func (c *Config) applyDefaults() {
 			if sub.Retry.MaxBackoff == "" {
 				sub.Retry.MaxBackoff = "30s"
 			}
+		}
+	}
+
+	// #241：公平调度默认开启；配额保持关闭，直到显式配置 per_second/daily_quota。
+	if c.QoS.Enabled == nil {
+		enabled := true
+		c.QoS.Enabled = &enabled
+	}
+	if c.QoS.Workers == 0 {
+		c.QoS.Workers = qos.DefaultWorkers
+	}
+	if c.QoS.DefaultWeight == 0 {
+		c.QoS.DefaultWeight = qos.DefaultWeight
+	}
+	if c.QoS.MaxBatch == 0 {
+		c.QoS.MaxBatch = qos.DefaultMaxBatch
+	}
+	if c.QoS.ShardIdleTTL == "" {
+		c.QoS.ShardIdleTTL = qos.DefaultShardIdleTTL.String()
+	}
+	if c.QoS.DispatchBatch == 0 {
+		c.QoS.DispatchBatch = qos.DefaultDispatchBatch
+	}
+	if c.QoS.InteractiveWeight == 0 {
+		c.QoS.InteractiveWeight = qos.DefaultInteractiveWeight
+	}
+	if c.QoS.BulkWeight == 0 {
+		c.QoS.BulkWeight = qos.DefaultBulkWeight
+	}
+	if c.QoS.OverQuota == "" {
+		c.QoS.OverQuota = string(qos.OverQuotaWait)
+	}
+	if c.QoS.PerSecond > 0 && c.QoS.Burst == 0 {
+		c.QoS.Burst = int(c.QoS.PerSecond)
+		if c.QoS.Burst < 1 {
+			c.QoS.Burst = 1
 		}
 	}
 	if c.HA.Lease.Prefix == "" {
@@ -1214,6 +1346,9 @@ func (c *Config) validate() error {
 	if err := c.validatePlacement(); err != nil {
 		return err
 	}
+	if err := c.validateQoS(); err != nil {
+		return err
+	}
 	if err := c.validateReload(); err != nil {
 		return err
 	}
@@ -1298,6 +1433,67 @@ func (c *Config) validatePlacement() error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// validateQoS 校验公平调度与入口配额配置（#241）。
+//
+// 关闭 qos 时其余字段没有运行时效果，但仍校验取值范围，避免“看起来配置了”
+// 的字段在重新开启后突然生效导致行为漂移。
+func (c *Config) validateQoS() error {
+	q := c.QoS
+	if q.Workers < 1 || q.Workers > 4096 {
+		return fmt.Errorf("config: qos.workers must be between 1 and 4096, got %d", q.Workers)
+	}
+	if q.DefaultWeight < 1 || q.DefaultWeight > 1000 {
+		return fmt.Errorf("config: qos.default_weight must be between 1 and 1000, got %d", q.DefaultWeight)
+	}
+	for key, weight := range q.Weights {
+		if strings.TrimSpace(key) == "" {
+			return errors.New("config: qos.weights key must not be empty")
+		}
+		if weight < 1 || weight > 1000 {
+			return fmt.Errorf("config: qos.weights[%q] must be between 1 and 1000, got %d", key, weight)
+		}
+	}
+	if q.MaxBatch < 1 || q.MaxBatch > 1<<16 {
+		return fmt.Errorf("config: qos.max_batch must be between 1 and 65536, got %d", q.MaxBatch)
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(q.ShardIdleTTL))
+	if err != nil {
+		return fmt.Errorf("config: qos.shard_idle_ttl: %w", err)
+	}
+	if d <= 0 {
+		return fmt.Errorf("config: qos.shard_idle_ttl must be > 0, got %s", q.ShardIdleTTL)
+	}
+	if q.DispatchBatch < 1 || q.DispatchBatch > 1<<16 {
+		return fmt.Errorf("config: qos.dispatch_batch must be between 1 and 65536, got %d", q.DispatchBatch)
+	}
+	if q.InteractiveWeight < 1 || q.InteractiveWeight > 1000 || q.BulkWeight < 1 || q.BulkWeight > 1000 {
+		return fmt.Errorf("config: qos.interactive_weight/qos.bulk_weight must be between 1 and 1000, got %d:%d",
+			q.InteractiveWeight, q.BulkWeight)
+	}
+	if q.PerSecond < 0 {
+		return fmt.Errorf("config: qos.per_second must be >= 0, got %v", q.PerSecond)
+	}
+	if q.Burst < 0 {
+		return fmt.Errorf("config: qos.burst must be >= 0, got %d", q.Burst)
+	}
+	if q.Burst > 0 && q.PerSecond == 0 {
+		return errors.New("config: qos.burst requires qos.per_second > 0")
+	}
+	if q.DailyQuota < 0 {
+		return fmt.Errorf("config: qos.daily_quota must be >= 0, got %d", q.DailyQuota)
+	}
+	switch q.OverQuota {
+	case "", string(qos.OverQuotaWait), string(qos.OverQuotaReject):
+	default:
+		return fmt.Errorf("config: qos.over_quota: unsupported mode %q (wait|reject)", q.OverQuota)
+	}
+	settings := q.Settings()
+	if err := settings.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
 	return nil
 }
