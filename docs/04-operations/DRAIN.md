@@ -104,7 +104,8 @@ remilia drain -account default/onebot/10001 -admin 127.0.0.1:8090 -token "$TOKEN
 ```
 
 CLI 通过 admin API 触发，不直接操作租约，避免绕过程序内“先排空再释放”的顺序。
-退出码：`0` 成功、`1` drain 失败/超时、`2` 用法或配置错误。
+退出码：`0` 成功、`1` drain 失败/超时、`2` 用法或配置错误。未传 `-token` 时会回退
+`admin.token` 或首条 operator/owner 命名 token。
 
 ### Admin API
 
@@ -113,12 +114,15 @@ POST /api/v1/accounts/{tenant}/{platform}/{account}/drain
 Authorization: Bearer <admin.token>
 ```
 
-- 这是 admin API 唯一的写端点；token/回环规则与其余端点一致。
+- 需要 `operator` 或 `owner` 角色；token/回环规则与其余端点一致，详见
+  [写 API 与 RBAC](../02-user-guides/WRITE_API.md)。
+- 支持 `Idempotency-Key`：重试同一个 key 会返回首次的 drain 结果，不会重复执行。
 - 成功 `200`，返回 `runtime.DrainResult`（phase/epoch/next_epoch/duration/spool_pending）。
 - `409`：账号不由本节点持有（`ErrNotOwned`）或 manager 已关闭。
 - `408`：drain 超时（partial drain，可重试）。
 - `500`：Release/Stop 等错误。
-- 每次请求（含参数错误）都会写审计日志：`[audit] {"action":"drain",...}`。
+- 每次请求（含参数错误、401/403）都会写审计：默认
+  `data/admin-audit.jsonl`，未配置 store 时退回 `[audit] {...}` 标准日志。
 
 ### 插件保护
 

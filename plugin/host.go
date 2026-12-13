@@ -961,6 +961,30 @@ func (h *Host) Get(name string) (any, bool) {
 	return inst, ok
 }
 
+// Loaded 报告插件实例当前是否已加载（#187）。
+//
+// 它只反映 Host 的实时实例表：插件被 disable、reload 失败或 Host 未 Prepare 时
+// 都返回 false。admin 写 API 用它生成 reload/enable/disable 后的状态快照。
+func (h *Host) Loaded(name string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.instances[name]
+	return ok
+}
+
+// Disabled 报告插件是否被显式停用（#187）。
+func (h *Host) Disabled(name string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.disabled[name]
+}
+
 // Audit 把审计记录路由到当前 auditlog 实例。
 //
 // 不缓存实例：每次调用按名字取当前插件，因此 auditlog 重载、停用后立即失效，

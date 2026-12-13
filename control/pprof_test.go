@@ -62,6 +62,28 @@ func TestPProfOnAdminMuxRequiresToken(t *testing.T) {
 	}
 }
 
+func TestPProfOnAdminMuxRequiresOwner(t *testing.T) {
+	_, base := startServer(t, Config{
+		Node: "node-a",
+		Addr: "127.0.0.1:0",
+		Tokens: []TokenRule{
+			{Name: "viewer", Token: "viewer-token", Role: RoleViewer},
+			{Name: "operator", Token: "operator-token", Role: RoleOperator},
+			{Name: "owner", Token: "owner-token", Role: RoleOwner},
+		},
+		PProf:    true,
+		Accounts: func() []runtime.AccountStatus { return nil },
+	})
+	for _, token := range []string{"viewer-token", "operator-token"} {
+		if status, _ := get(t, base+"/debug/pprof/", token); status != http.StatusForbidden {
+			t.Fatalf("pprof with %s = %d, want 403", token, status)
+		}
+	}
+	if status, body := get(t, base+"/debug/pprof/", "owner-token"); status != http.StatusOK || !strings.Contains(body, "goroutine") {
+		t.Fatalf("pprof with owner = %d %s", status, body)
+	}
+}
+
 func TestPProfOnAdminMuxLoopbackWithoutToken(t *testing.T) {
 	_, base := startServer(t, Config{
 		Node:     "node-a",

@@ -365,6 +365,38 @@ func (r *configReloader) Health() control.ReloadStatus {
 	}
 }
 
+// ReloadNow 读取当前配置文件并立即应用一次（#187）。
+//
+// 与轮询监听共用 Reload 的校验/应用/去重逻辑；即使 reload.enabled=false 也可
+// 通过 owner-only 的 POST /api/v1/config/reload 手动触发。错误时旧配置保持不变。
+func (r *configReloader) ReloadNow(ctx context.Context) (control.ConfigReloadResult, error) {
+	if r == nil {
+		return control.ConfigReloadResult{}, errors.New("config reloader is not available")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return control.ConfigReloadResult{Status: r.Health()}, err
+		}
+	}
+	raw, err := r.readFile(r.path)
+	if err != nil {
+		r.recordReadError(err)
+		return control.ConfigReloadResult{Status: r.Health()}, err
+	}
+	r.clearReadError()
+	reloadErr := r.Reload(raw)
+	status := r.Health()
+	result := control.ConfigReloadResult{
+		Applied:         reloadErr == nil,
+		RestartRequired: append([]string(nil), status.RestartRequired...),
+		Status:          status,
+	}
+	if reloadErr != nil {
+		return result, reloadErr
+	}
+	return result, nil
+}
+
 // restartOnlyChanges 返回发生变化且需要重启才能生效的顶层配置段。
 //
 // 这里只比较“段”而非逐字段：错误信息只需要告诉运维改了什么大类，

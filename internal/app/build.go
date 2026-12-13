@@ -69,6 +69,8 @@ type Deps struct {
 	Identity identity.Manager
 	// Egress 是可选的出站事件订阅（#237）；nil 表示未启用。
 	Egress EgressPublisher
+	// Admin 是节点级管理句柄注册表（#187）；nil 表示不暴露写 API 回调。
+	Admin *Admin
 }
 
 // EgressPublisher 是可选的事件出口（#237）。
@@ -316,6 +318,8 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	}
 
 	replay := true
+	// handle 在 rt.Prepare 成功后注册；OnStop 只移除自己，避免旧 runtime 抢走新句柄。
+	var handle *AccountAdmin
 	rt, err := runtime.New(runtime.Config{
 		Account:           account,
 		Sources:           []transport.Source{source},
@@ -336,6 +340,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		CloseOutbox:       closeOutbox,
 		DeadLetter:        deadLetter,
 		OnStop: func(ctx context.Context) error {
+			if deps.Admin != nil && handle != nil {
+				deps.Admin.Unregister(account, handle)
+			}
 			spoolErr := closeSpool()
 			dedupErr := closeDedup()
 			sentErr := closeSent()
@@ -368,6 +375,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		_ = closeDedup()
 		_ = closeSpool()
 		return nil, err
+	}
+	if deps.Admin != nil {
+		handle = NewAccountAdmin(account, deps.Registry, host, fsmMgr, sched)
+		deps.Admin.Register(handle)
 	}
 	if lazy != nil {
 		lazy.Set(rt)

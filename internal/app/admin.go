@@ -1,0 +1,235 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/fsm"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+)
+
+// Admin 是本节点的账号管理句柄注册表（#187）。
+//
+// 写 API 需要从账号 key 定位当前运行时的插件 Host / FSM / Scheduler；这些对象由
+// BuildRuntimeWithOptions 构造，生命周期与 runtime 一致。这里只做注册与窄接口
+// 适配，control 仍然不依赖 runtime/plugin/fsm/scheduler 的内部结构。
+type Admin struct {
+	mu       sync.RWMutex
+	accounts map[string]*AccountAdmin
+}
+
+// AccountAdmin 是单个账号的管理句柄。
+type AccountAdmin struct {
+	Account   identity.AccountRef
+	Registry  *plugin.Registry
+	Host      *plugin.Host
+	FSM       *fsm.Manager
+	Scheduler *scheduler.Scheduler
+}
+
+// NewAdmin 创建空的账号管理注册表。
+func NewAdmin() *Admin {
+	return &Admin{accounts: make(map[string]*AccountAdmin)}
+}
+
+// NewAccountAdmin 构造一个账号管理句柄；参数可以为 nil（对应能力会返回 409/500）。
+func NewAccountAdmin(account identity.AccountRef, registry *plugin.Registry, host *plugin.Host, manager *fsm.Manager, sched *scheduler.Scheduler) *AccountAdmin {
+	return &AccountAdmin{
+		Account:   account,
+		Registry:  registry,
+		Host:      host,
+		FSM:       manager,
+		Scheduler: sched,
+	}
+}
+
+// Register 注册/替换某个账号的管理句柄。
+func (a *Admin) Register(handle *AccountAdmin) {
+	if a == nil || handle == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.accounts == nil {
+		a.accounts = make(map[string]*AccountAdmin)
+	}
+	a.accounts[handle.Account.Key()] = handle
+	a.mu.Unlock()
+}
+
+// Unregister 仅在当前注册的仍是 handle 时移除，避免旧 runtime 的 Stop 抢走新句柄。
+func (a *Admin) Unregister(account identity.AccountRef, handle *AccountAdmin) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.accounts[account.Key()] == handle {
+		delete(a.accounts, account.Key())
+	}
+	a.mu.Unlock()
+}
+
+// Handle 返回账号当前的管理句柄。
+func (a *Admin) Handle(account identity.AccountRef) (*AccountAdmin, bool) {
+	if a == nil {
+		return nil, false
+	}
+	a.mu.RLock()
+	handle, ok := a.accounts[account.Key()]
+	a.mu.RUnlock()
+	return handle, ok
+}
+
+// Plugins 实现 control.Config.Plugins。
+func (a *Admin) Plugins(ctx context.Context, account identity.AccountRef, action control.PluginAction, name string) (control.PluginState, error) {
+	handle, ok := a.Handle(account)
+	if !ok {
+		return control.PluginState{}, control.NotFoundf("account %s is not running on this node", account.Key())
+	}
+	return handle.PluginAction(ctx, action, name)
+}
+
+// FSMCancel 实现 control.Config.FSMCancel。
+func (a *Admin) FSMCancel(ctx context.Context, ref control.FSMRef) error {
+	handle, ok := a.Handle(ref.Account)
+	if !ok {
+		return control.NotFoundf("account %s is not running on this node", ref.Account.Key())
+	}
+	return handle.CancelFSM(ctx, ref)
+}
+
+// JobAction 实现 control.Config.JobAction。
+func (a *Admin) JobAction(ctx context.Context, ref control.JobRef, action control.JobAction) (control.JobState, error) {
+	handle, ok := a.Handle(ref.Account)
+	if !ok {
+		return control.JobState{}, control.NotFoundf("account %s is not running on this node", ref.Account.Key())
+	}
+	return handle.JobAction(ctx, ref.Job, action)
+}
+
+// PluginAction 执行插件 reload/enable/disable 并返回操作后的状态。
+func (h *AccountAdmin) PluginAction(ctx context.Context, action control.PluginAction, name string) (control.PluginState, error) {
+	if h == nil || h.Host == nil {
+		return control.PluginState{}, control.Internalf("plugin host is not available")
+	}
+	manifest, ok := h.manifest(name)
+	if !ok {
+		return control.PluginState{}, control.NotFoundf("unknown account plugin %q", name)
+	}
+	switch action {
+	case control.PluginReload:
+		if err := h.Host.ReloadPlugin(ctx, name); err != nil {
+			return control.PluginState{}, pluginError(name, action, err)
+		}
+	case control.PluginEnable:
+		if err := h.Host.EnablePlugin(ctx, name); err != nil {
+			return control.PluginState{}, pluginError(name, action, err)
+		}
+	case control.PluginDisable:
+		if err := h.Host.DisablePlugin(ctx, name); err != nil {
+			return control.PluginState{}, pluginError(name, action, err)
+		}
+	default:
+		return control.PluginState{}, control.Invalidf("unsupported plugin action %q", action)
+	}
+	return control.PluginState{
+		Name:       name,
+		Scope:      string(manifest.Scope),
+		Version:    manifest.Version,
+		Enabled:    !h.Host.Disabled(name),
+		Loaded:     h.Host.Loaded(name),
+		Generation: uint64(h.Host.Generation()),
+	}, nil
+}
+
+// CancelFSM 关闭一个活动会话。
+func (h *AccountAdmin) CancelFSM(ctx context.Context, ref control.FSMRef) error {
+	if h == nil || h.FSM == nil {
+		return control.Internalf("fsm manager is not available")
+	}
+	canceled, err := h.FSM.Cancel(ctx, ref.Machine, ref.Chat, ref.User)
+	if err != nil {
+		switch {
+		case errors.Is(err, fsm.ErrUnknownMachine):
+			return control.NotFoundf("unknown fsm machine %q", ref.Machine)
+		case errors.Is(err, fsm.ErrInvalidSessionRef):
+			return control.Invalidf("%v", err)
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			return err
+		default:
+			return control.Internalf("cancel fsm session: %v", err)
+		}
+	}
+	if !canceled {
+		return control.NotFoundf("fsm session %s/%s/%s is not active", ref.Machine, ref.Chat, ref.User)
+	}
+	return nil
+}
+
+// JobAction 手动运行或取消一个账号级任务。
+func (h *AccountAdmin) JobAction(ctx context.Context, name string, action control.JobAction) (control.JobState, error) {
+	if h == nil || h.Scheduler == nil {
+		return control.JobState{}, control.Internalf("scheduler is not available")
+	}
+	if _, ok := h.Scheduler.Status(name); !ok {
+		return control.JobState{}, control.NotFoundf("unknown scheduler job %q", name)
+	}
+	switch action {
+	case control.JobRun:
+		if err := h.Scheduler.RunNow(ctx, name); err != nil {
+			switch {
+			case errors.Is(err, scheduler.ErrJobRunning):
+				return control.JobState{}, control.Conflictf("job %q is already running", name)
+			case errors.Is(err, scheduler.ErrJobNotFound):
+				return control.JobState{}, control.NotFoundf("unknown scheduler job %q", name)
+			default:
+				return control.JobState{}, control.Internalf("run job %q: %v", name, err)
+			}
+		}
+	case control.JobCancel:
+		h.Scheduler.Remove(name)
+	default:
+		return control.JobState{}, control.Invalidf("unsupported job action %q", action)
+	}
+	status, ok := h.Scheduler.Status(name)
+	if !ok {
+		return control.JobState{}, control.NotFoundf("unknown scheduler job %q", name)
+	}
+	return jobState(status), nil
+}
+
+func (h *AccountAdmin) manifest(name string) (plugin.Manifest, bool) {
+	if h.Registry == nil {
+		return plugin.Manifest{}, false
+	}
+	manifest, ok := h.Registry.Manifest(name)
+	if !ok || manifest.Scope != plugin.ScopeAccount {
+		return plugin.Manifest{}, false
+	}
+	return manifest, true
+}
+
+func pluginError(name string, action control.PluginAction, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return control.Conflictf("plugin %q %s: %v", name, action, err)
+}
+
+func jobState(status scheduler.JobStatus) control.JobState {
+	return control.JobState{
+		Name:      status.Name,
+		Kind:      status.Kind,
+		Schedule:  status.Schedule,
+		Next:      status.Next,
+		Running:   status.Running,
+		Removed:   status.Removed,
+		Canceled:  status.Canceled,
+		Runs:      status.Runs,
+		Failures:  status.Failures,
+		LastError: status.LastError,
+	}
+}

@@ -34,7 +34,7 @@ func parseDrainArgs(args []string, stderr io.Writer) (drainOptions, error) {
 	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.token)")
 	fs.StringVar(&opts.Account, "account", "", "account to drain: tenant/platform/account")
 	fs.StringVar(&opts.Admin, "admin", "", "override admin listen address (host:port)")
-	fs.StringVar(&opts.Token, "token", "", "override admin bearer token")
+	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: admin.token or first operator/owner token)")
 	fs.DurationVar(&opts.Timeout, "timeout", 30*time.Second, "drain timeout")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: remilia drain --account tenant/platform/account [--config path] [--admin host:port] [--token token] [--timeout 30s]")
@@ -81,7 +81,7 @@ func runDrainCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		adminAddr = cfg.Admin.Listen
 		if token == "" {
-			token = cfg.Admin.Token
+			token = cfg.AdminOperatorToken()
 		}
 	}
 	if adminAddr == "" {

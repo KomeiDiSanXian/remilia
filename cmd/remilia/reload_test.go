@@ -614,3 +614,48 @@ func getJSON(t *testing.T, url string) (int, string) {
 	}
 	return resp.StatusCode, string(body)
 }
+
+func TestReloadNowWhenPollingDisabled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	initial := reloadConfigBody("info", "text")
+	if err := os.WriteFile(path, initial, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rec := &loggingRecorder{}
+	r, err := newConfigReloader(reloadOptions{
+		Enabled:  false,
+		Path:     path,
+		Interval: time.Second,
+		Logger:   discardLogger(),
+		Initial:  parseBody(t, initial),
+		Apply:    rec.apply,
+	})
+	if err != nil {
+		t.Fatalf("newConfigReloader: %v", err)
+	}
+	next := reloadConfigBody("debug", "json")
+	if err := os.WriteFile(path, next, 0o600); err != nil {
+		t.Fatalf("WriteFile next: %v", err)
+	}
+	result, err := r.ReloadNow(context.Background())
+	if err != nil {
+		t.Fatalf("ReloadNow: %v", err)
+	}
+	if !result.Applied || rec.count() != 1 || rec.last().Level != "debug" {
+		t.Fatalf("result = %+v applied=%d last=%+v", result, rec.count(), rec.last())
+	}
+	if result.Status.LastSuccess.IsZero() || result.Status.LastAttempt.IsZero() {
+		t.Fatalf("status = %+v", result.Status)
+	}
+
+	if err := os.WriteFile(path, []byte("{not yaml"), 0o600); err != nil {
+		t.Fatalf("WriteFile bad: %v", err)
+	}
+	result, err = r.ReloadNow(context.Background())
+	if err == nil {
+		t.Fatal("invalid config should be rejected")
+	}
+	if result.Applied || rec.count() != 1 || result.Status.Error == "" {
+		t.Fatalf("rejected result = %+v applied=%d last=%+v", result, rec.count(), rec.last())
+	}
+}

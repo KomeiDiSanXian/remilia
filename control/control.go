@@ -1,6 +1,9 @@
 // Package control 提供 v2 的 admin HTTP API 与 Prometheus metrics。
 //
-// 只读：账号/租约/积压/健康状态；不做写操作，避免 admin 面成为第二个副作用源。
+// 读路径暴露账号/租约/积压/健康状态；写路径（#187）只覆盖可安全回滚的运维动作：
+// drain、插件 reload/enable/disable、FSM 会话取消、任务 run/cancel、配置重载。
+// 所有写请求都要通过角色鉴权、可选幂等键与审计落盘，避免 admin 面成为无记录的
+// 第二个副作用源。
 package control
 
 import (
@@ -42,18 +45,35 @@ type Config struct {
 	// Addr 是监听地址，如 127.0.0.1:8090。
 	Addr string
 	// Token 非空时要求 Authorization: Bearer <token>（/healthz、/readyz 除外）。
+	// 它等价于一条 Name="admin"、Role=owner 的兼容规则（#187）。
 	Token string
+	// Tokens 是额外的命名 token 规则（#187）；Token 与 Tokens 至少配置一个时
+	// 所有非健康检查端点都要求 Bearer 鉴权。
+	Tokens []TokenRule
 	// Accounts 返回当前 owner 账号；默认返回空。
 	Accounts func() []runtime.AccountStatus
 	// Drains 可选；返回 drain/handover 累计快照（#236）。
 	Drains func() runtime.DrainMetrics
 	// Drain 可选；非 nil 时提供 POST /api/v1/accounts/{tenant}/{platform}/{account}/drain。
-	// 这是 admin API 中唯一的写操作，复用 admin token 鉴权并写审计日志。
 	Drain func(context.Context, identity.AccountRef) (runtime.DrainResult, error)
 	// DrainTimeout 是单个 drain 请求的上限，默认 30s。
 	DrainTimeout time.Duration
-	// Audit 可选；写操作审计回调；为空时写标准日志。
+	// Audit 可选；写操作审计回调，用于把记录转发到外部 sink。
 	Audit func(AuditEvent)
+	// AuditStore 可选；非 nil 时持久化审计并启用 GET /api/v1/logs。
+	AuditStore AuditStore
+	// Idempotency 可选；为空时使用进程内 24h 存储。
+	Idempotency IdempotencyStore
+	// WriteTimeout 是单个写请求的上限，默认 30s。
+	WriteTimeout time.Duration
+	// Plugins 可选；非 nil 时提供插件 reload/enable/disable 写端点。
+	Plugins func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error)
+	// FSMCancel 可选；非 nil 时提供 FSM 会话取消端点。
+	FSMCancel func(context.Context, FSMRef) error
+	// JobAction 可选；非 nil 时提供任务 run/cancel 端点。
+	JobAction func(context.Context, JobRef, JobAction) (JobState, error)
+	// ConfigReload 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/reload。
+	ConfigReload func(context.Context) (ConfigReloadResult, error)
 	// Ready 可选；返回非 nil 时 /readyz 为 503。
 	Ready func(context.Context) error
 	// Doctor 可选；非 nil 时提供 GET /api/v1/doctor（安全子集，离线检查）。
@@ -77,6 +97,10 @@ type Server struct {
 	cfg      Config
 	registry *prometheus.Registry
 	started  time.Time
+	tokens   []TokenRule
+
+	keyMu    sync.Mutex
+	keyLocks map[string]*keyLock
 
 	mu   sync.Mutex
 	http *http.Server
@@ -100,6 +124,16 @@ func New(cfg Config) (*Server, error) {
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 30 * time.Second
 	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 30 * time.Second
+	}
+	tokens, err := normalizeTokenRules(cfg.Token, cfg.Tokens)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Idempotency == nil {
+		cfg.Idempotency = NewMemoryIdempotencyStore(DefaultIdempotencyTTL)
+	}
 	// Version 是旧字段；调用方只传其中任意一个时保持一致。
 	if cfg.Version == "" {
 		cfg.Version = cfg.DistributionVersion
@@ -109,7 +143,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	// 未配置 token 时只允许绑定回环地址，避免 admin/metrics 意外暴露到公网。
 	// 需要对外提供服务时必须显式配置 token。
-	if cfg.Token == "" && !IsLoopbackListen(cfg.Addr) {
+	if len(tokens) == 0 && !IsLoopbackListen(cfg.Addr) {
 		return nil, fmt.Errorf("control: admin token is required when listening on non-loopback address %q", cfg.Addr)
 	}
 	registry := cfg.Registry
@@ -127,7 +161,7 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 	}
-	s := &Server{cfg: cfg, registry: registry, started: time.Now()}
+	s := &Server{cfg: cfg, registry: registry, started: time.Now(), tokens: tokens, keyLocks: make(map[string]*keyLock)}
 	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.DistributionVersion, cfg.FrameworkVersion, cfg.Commit, cfg.Accounts, cfg.Drains)
 	if err := registry.Register(collector); err != nil {
 		var already prometheus.AlreadyRegisteredError
@@ -162,6 +196,28 @@ func New(cfg Config) (*Server, error) {
 	// 转义 '/' 在某些代理上被重新解码的问题（#236）。
 	if cfg.Drain != nil {
 		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/drain", s.handleDrain)
+	}
+	if cfg.Plugins != nil {
+		mux.HandleFunc("POST /api/v1/plugins/{name}/reload", s.pluginHandler(PluginReload))
+		mux.HandleFunc("POST /api/v1/plugins/{name}/enable", s.pluginHandler(PluginEnable))
+		mux.HandleFunc("POST /api/v1/plugins/{name}/disable", s.pluginHandler(PluginDisable))
+	}
+	if cfg.FSMCancel != nil {
+		// 账号 key 仍用三个 path value，避免代理重新解码 %2F（与 drain 一致）。
+		mux.HandleFunc("POST /api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel", s.fsmCancelHandler)
+		// v1 风格的兼容别名：account 是 URL 转义后的 tenant/platform/account。
+		mux.HandleFunc("POST /api/v1/fsm/{account}/{machine}/{chat}/{user}/cancel", s.fsmCancelHandler)
+	}
+	if cfg.JobAction != nil {
+		// 任务名可能包含 '/'（插件常用 "<plugin>/<job>" 前缀）；用尾部通配捕获后
+		// 在 handler 内解析 canonical / v1 兼容两种账号形态。
+		mux.HandleFunc("POST /api/v1/jobs/{rest...}", s.jobHandler)
+	}
+	if cfg.ConfigReload != nil {
+		mux.HandleFunc("POST /api/v1/config/reload", s.configReloadHandler)
+	}
+	if cfg.AuditStore != nil {
+		mux.HandleFunc("GET /api/v1/logs", s.logsHandler)
 	}
 	if cfg.Doctor != nil {
 		mux.HandleFunc("GET /api/v1/doctor", s.handleDoctor)
@@ -221,17 +277,72 @@ func (s *Server) Stop(ctx context.Context) error {
 	return s.http.Shutdown(ctx)
 }
 
+// auth 解析 Bearer token 并把 Actor 写入请求上下文。
+//
+// 未配置 token 时保持旧的“回环免鉴权”语义：请求以 owner 身份运行，但 New 已经
+// 保证这种模式只能绑定回环地址。配置 token 后，非 GET/HEAD/OPTIONS 请求默认要求
+// operator，否则拒绝；因此新增写端点天然 fail-closed。
 func (s *Server) auth(next http.Handler) http.Handler {
-	if s.cfg.Token == "" {
-		return next
+	if len(s.tokens) == 0 {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			actor := Actor{Name: "loopback", Role: RoleOwner, Source: "loopback"}
+			next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
+		})
 	}
-	protected := tokenAuth(next, s.cfg.Token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		protected.ServeHTTP(w, r)
+		requestID := s.requestID(r)
+		actor, ok := s.identify(r)
+		if !ok {
+			if !isReadMethod(r.Method) {
+				s.audit(AuditEvent{
+					Action: "http." + strings.ToLower(r.Method), Target: r.URL.Path,
+					Actor: "unknown", RemoteAddr: r.RemoteAddr, RequestID: requestID,
+					Result: AuditResultUnauthorized, Status: http.StatusUnauthorized,
+					Error: "missing or invalid bearer token",
+				})
+			}
+			w.Header().Set(HeaderRequestID, requestID)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="remilia-admin"`)
+			writeJSON(w, http.StatusUnauthorized, errorResponse{
+				Error: "unauthorized", Code: "unauthorized", RequestID: requestID,
+			})
+			return
+		}
+		if !isReadMethod(r.Method) && !actor.Role.Allows(RoleOperator) {
+			s.audit(AuditEvent{
+				Action: "http." + strings.ToLower(r.Method), Target: r.URL.Path,
+				Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
+				RequestID: requestID, Result: AuditResultDenied, Status: http.StatusForbidden,
+				Error: "mutation requires operator or owner role",
+			})
+			w.Header().Set(HeaderRequestID, requestID)
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusForbidden, errorResponse{
+				Error: "forbidden", Code: "forbidden", Role: actor.Role,
+				RequiredRole: RoleOperator, RequestID: requestID,
+			})
+			return
+		}
+		// pprof 会暴露堆栈、内存与命令行；即使挂在 admin mux 上也只允许 owner。
+		if strings.HasPrefix(r.URL.Path, "/debug/pprof") && !actor.Role.Allows(RoleOwner) {
+			w.Header().Set(HeaderRequestID, requestID)
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusForbidden, errorResponse{
+				Error: "forbidden", Code: "forbidden", Role: actor.Role,
+				RequiredRole: RoleOwner, RequestID: requestID,
+			})
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
 	})
 }
 
@@ -328,73 +439,98 @@ func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// AuditEvent 是写操作（当前只有 drain）的审计记录（#236）。
-type AuditEvent struct {
-	Action     string              `json:"action"`
-	Account    identity.AccountRef `json:"account"`
-	RemoteAddr string              `json:"remote_addr"`
-	Result     string              `json:"result"`
-	Error      string              `json:"error,omitempty"`
-	At         time.Time           `json:"at"`
-}
-
 // DrainResponse 是 POST /api/v1/accounts/{tenant}/{platform}/{account}/drain 的结果。
 type DrainResponse struct {
-	Account identity.AccountRef `json:"account"`
-	Result  runtime.DrainResult `json:"result"`
-	Error   string              `json:"error,omitempty"`
+	Account   identity.AccountRef `json:"account"`
+	Result    runtime.DrainResult `json:"result"`
+	Error     string              `json:"error,omitempty"`
+	Actor     string              `json:"actor,omitempty"`
+	Role      Role                `json:"role,omitempty"`
+	RequestID string              `json:"request_id,omitempty"`
 }
 
 // handleDrain 触发单个账号的计划内 handover。
 //
-// 这是 admin API 唯一的写端点：鉴权复用 token/回环规则，结果写审计日志。
+// 鉴权/幂等/审计由 handleMutation 统一处理；这里只负责状态码映射。
 func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 	account := identity.AccountRef{
 		Tenant:   r.PathValue("tenant"),
 		Platform: r.PathValue("platform"),
 		Account:  r.PathValue("account"),
 	}
-	if err := account.Validate(); err != nil {
-		s.audit(AuditEvent{
-			Action: "drain", Account: account, RemoteAddr: r.RemoteAddr,
-			Result: "invalid", Error: err.Error(), At: time.Now().UTC(),
-		})
-		writeJSON(w, http.StatusBadRequest, DrainResponse{Account: account, Error: err.Error()})
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.DrainTimeout)
-	defer cancel()
-	res, err := s.cfg.Drain(ctx, account)
-
-	status := http.StatusOK
-	result := "success"
-	switch {
-	case err == nil:
-	case errors.Is(err, runtime.ErrNotOwned):
-		status, result = http.StatusConflict, "not_owned"
-	case errors.Is(err, runtime.ErrClosed):
-		status, result = http.StatusConflict, "closed"
-	case errors.Is(err, runtime.ErrDrainIncomplete), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		status, result = http.StatusRequestTimeout, "incomplete"
-	default:
-		status, result = http.StatusInternalServerError, "error"
-	}
-	errText := ""
-	if err != nil {
-		errText = err.Error()
-	}
-	s.audit(AuditEvent{
-		Action: "drain", Account: account, RemoteAddr: r.RemoteAddr,
-		Result: result, Error: errText, At: time.Now().UTC(),
+	s.handleMutation(w, r, mutation{
+		Action:   "drain",
+		Target:   "account/" + account.Key(),
+		Account:  account,
+		Required: RoleOperator,
+		Timeout:  s.cfg.DrainTimeout,
+		AuditResult: func(_ int, err error) string {
+			switch {
+			case err == nil:
+				return AuditResultSuccess
+			case errors.Is(err, identity.ErrInvalidAccountRef):
+				return "invalid"
+			case errors.Is(err, runtime.ErrNotOwned):
+				return "not_owned"
+			case errors.Is(err, runtime.ErrClosed):
+				return "closed"
+			case errors.Is(err, runtime.ErrDrainIncomplete),
+				errors.Is(err, context.DeadlineExceeded),
+				errors.Is(err, context.Canceled):
+				return "incomplete"
+			default:
+				return "error"
+			}
+		},
+		Run: func(ctx context.Context, _ *http.Request, actor Actor, requestID string) (int, any, error) {
+			resp := DrainResponse{Account: account, Actor: actor.Name, Role: actor.Role, RequestID: requestID}
+			if err := account.Validate(); err != nil {
+				resp.Error = err.Error()
+				return http.StatusBadRequest, resp, err
+			}
+			res, err := s.cfg.Drain(ctx, account)
+			resp.Result = res
+			status := http.StatusOK
+			switch {
+			case err == nil:
+			case errors.Is(err, runtime.ErrNotOwned), errors.Is(err, runtime.ErrClosed):
+				status = http.StatusConflict
+			case errors.Is(err, runtime.ErrDrainIncomplete),
+				errors.Is(err, context.DeadlineExceeded),
+				errors.Is(err, context.Canceled):
+				status = http.StatusRequestTimeout
+			default:
+				status = http.StatusInternalServerError
+			}
+			if err != nil {
+				resp.Error = err.Error()
+			}
+			return status, resp, err
+		},
 	})
-	writeJSON(w, status, DrainResponse{Account: account, Result: res, Error: errText})
 }
 
-// audit 写一条写操作审计日志；未配置回调时使用标准日志。
+// audit 写一条写操作审计日志。
+//
+// 顺序：先脱敏，再写持久化 store，最后回调/标准日志。审计失败绝不改变业务
+// 响应，但会记录一条错误日志。
 func (s *Server) audit(event AuditEvent) {
+	if event.At.IsZero() {
+		event.At = time.Now().UTC()
+	}
+	s.redactEvent(&event)
+	storeFailed := false
+	if s.cfg.AuditStore != nil {
+		if err := s.cfg.AuditStore.Append(event); err != nil {
+			storeFailed = true
+			log.Printf("[audit] append %s result=%s: %v", event.Action, event.Result, err)
+		}
+	}
 	if s.cfg.Audit != nil {
 		s.cfg.Audit(event)
+		return
+	}
+	if s.cfg.AuditStore != nil && !storeFailed {
 		return
 	}
 	raw, err := jsonx.Marshal(event)
