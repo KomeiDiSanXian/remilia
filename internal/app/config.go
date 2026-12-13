@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
@@ -42,6 +43,7 @@ type Config struct {
 	Admin         AdminConfig               `yaml:"admin"`
 	Observability ObservabilityConfig       `yaml:"observability"`
 	Placement     PlacementConfig           `yaml:"placement"`
+	Egress        EgressConfig              `yaml:"egress"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
 	// ExternalPlugins 声明通过 plugin/wasm 加载的外部 WASM 插件（#186）。
 	// 这里只描述定位信息；Manifest 的 source/isolation 由加载器固定为
@@ -287,6 +289,132 @@ func copyLabels(in map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+// EgressConfig 是出站事件订阅配置（#237）。
+//
+// 默认关闭；只有 enabled: true 时才启动 dispatcher。订阅的 secret 只用于
+// HMAC 签名，不写入日志/metrics；secret_previous 用于轮换窗口。
+type EgressConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// QueueSize 是每个订阅的队列上限；0 使用默认 256。
+	QueueSize int `yaml:"queue_size"`
+	// Workers 是每个订阅的并发投递 worker 数；0 使用默认 1（保持顺序）。
+	Workers int `yaml:"workers"`
+	// DropPolicy 是队列满时的丢弃策略：drop_oldest（默认）| drop_newest。
+	DropPolicy string `yaml:"drop_policy"`
+	// DLQDir 是死信目录；空值默认 data/egress/dlq。
+	DLQDir        string                     `yaml:"dlq_dir"`
+	Subscriptions []EgressSubscriptionConfig `yaml:"subscriptions"`
+}
+
+// EgressSubscriptionConfig 是一个 webhook 订阅。
+type EgressSubscriptionConfig struct {
+	Name string `yaml:"name"`
+	URL  string `yaml:"url"`
+	// Secret 是当前 HMAC 密钥；必填。
+	Secret string `yaml:"secret"`
+	// SecretPrevious 是轮换期间的旧密钥；只用于接收方双密钥校验，
+	// 发送端始终使用 Secret 签名。
+	SecretPrevious string `yaml:"secret_previous"`
+	// Timeout 是单次投递超时；默认 10s。
+	Timeout string              `yaml:"timeout"`
+	Retry   EgressRetryConfig   `yaml:"retry"`
+	Filters EgressFiltersConfig `yaml:"filters"`
+}
+
+// EgressRetryConfig 是重试策略。
+type EgressRetryConfig struct {
+	// Max 是最大尝试次数（含首次），默认 5。
+	Max int `yaml:"max"`
+	// Backoff 是首次退避，默认 500ms；之后指数翻倍。
+	Backoff string `yaml:"backoff"`
+	// MaxBackoff 是单次退避上限，默认 30s。
+	MaxBackoff string `yaml:"max_backoff"`
+}
+
+// EgressFiltersConfig 是订阅过滤条件；空列表表示不限制该维度。
+type EgressFiltersConfig struct {
+	Tenants   []string `yaml:"tenants"`
+	Platforms []string `yaml:"platforms"`
+	Accounts  []string `yaml:"accounts"`
+	Kinds     []string `yaml:"kinds"`
+	Types     []string `yaml:"types"`
+}
+
+// EgressSettings 把配置转换为 egress.Config；时长字段非法时返回错误。
+func (c *Config) EgressSettings() (egress.Config, error) {
+	out := egress.Config{
+		Enabled:    c.Egress.Enabled,
+		QueueSize:  c.Egress.QueueSize,
+		Workers:    c.Egress.Workers,
+		DropPolicy: egress.DropPolicy(c.Egress.DropPolicy),
+		DLQDir:     c.Egress.DLQDir,
+	}
+	out.Subscriptions = make([]egress.Subscription, 0, len(c.Egress.Subscriptions))
+	for i, sub := range c.Egress.Subscriptions {
+		timeout, err := parseConfigDuration(fmt.Sprintf("egress.subscriptions[%d].timeout", i), sub.Timeout)
+		if err != nil {
+			return egress.Config{}, err
+		}
+		backoff, err := parseConfigDuration(fmt.Sprintf("egress.subscriptions[%d].retry.backoff", i), sub.Retry.Backoff)
+		if err != nil {
+			return egress.Config{}, err
+		}
+		maxBackoff, err := parseConfigDuration(fmt.Sprintf("egress.subscriptions[%d].retry.max_backoff", i), sub.Retry.MaxBackoff)
+		if err != nil {
+			return egress.Config{}, err
+		}
+		types := make([]egress.Type, 0, len(sub.Filters.Types))
+		for _, typ := range sub.Filters.Types {
+			types = append(types, egress.Type(typ))
+		}
+		out.Subscriptions = append(out.Subscriptions, egress.Subscription{
+			Name:           sub.Name,
+			URL:            sub.URL,
+			Secret:         sub.Secret,
+			SecretPrevious: sub.SecretPrevious,
+			Timeout:        timeout,
+			Retry: egress.RetryPolicy{
+				Max:        sub.Retry.Max,
+				Backoff:    backoff,
+				MaxBackoff: maxBackoff,
+			},
+			Filters: egress.Filters{
+				Tenants:   append([]string(nil), sub.Filters.Tenants...),
+				Platforms: append([]string(nil), sub.Filters.Platforms...),
+				Accounts:  append([]string(nil), sub.Filters.Accounts...),
+				Kinds:     append([]string(nil), sub.Filters.Kinds...),
+				Types:     types,
+			},
+		})
+	}
+	return out, nil
+}
+
+// parseConfigDuration 解析可选时长；空串返回 0，非法值带配置键返回错误。
+func parseConfigDuration(key, raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s: %w", key, err)
+	}
+	return d, nil
+}
+
+// validateEgress 复用 egress 包校验，保证 --check 与启动路径一致。
+func (c *Config) validateEgress() error {
+	settings, err := c.EgressSettings()
+	if err != nil {
+		return err
+	}
+	if err := settings.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	return nil
 }
 
 // NodeConfig 是节点标识。
@@ -606,6 +734,35 @@ func (c *Config) applyDefaults() {
 	}
 	if c.I18N.Fallback == "" {
 		c.I18N.Fallback = "zh-CN"
+	}
+	if c.Egress.Enabled || len(c.Egress.Subscriptions) > 0 {
+		if c.Egress.QueueSize == 0 {
+			c.Egress.QueueSize = egress.DefaultQueueSize
+		}
+		if c.Egress.Workers == 0 {
+			c.Egress.Workers = egress.DefaultWorkers
+		}
+		if c.Egress.DropPolicy == "" {
+			c.Egress.DropPolicy = string(egress.DropOldest)
+		}
+		if c.Egress.DLQDir == "" {
+			c.Egress.DLQDir = filepath.Join("data", "egress", "dlq")
+		}
+		for i := range c.Egress.Subscriptions {
+			sub := &c.Egress.Subscriptions[i]
+			if sub.Timeout == "" {
+				sub.Timeout = "10s"
+			}
+			if sub.Retry.Max == 0 {
+				sub.Retry.Max = egress.DefaultRetryMax
+			}
+			if sub.Retry.Backoff == "" {
+				sub.Retry.Backoff = "500ms"
+			}
+			if sub.Retry.MaxBackoff == "" {
+				sub.Retry.MaxBackoff = "30s"
+			}
+		}
 	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"
@@ -1067,6 +1224,9 @@ func (c *Config) validate() error {
 		if _, err := time.ParseDuration(s); err != nil {
 			return fmt.Errorf("config: invalid duration %q: %w", s, err)
 		}
+	}
+	if err := c.validateEgress(); err != nil {
+		return err
 	}
 	return nil
 }

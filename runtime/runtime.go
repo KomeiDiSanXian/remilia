@@ -79,6 +79,11 @@ type Config struct {
 	// Discord 的截止时间是 3 秒、企业微信是 5 秒；ACK 本身必须很快，慢 ACK
 	// 只会上报错误，不会阻塞后面的业务处理超过这个上限。
 	AckTimeout time.Duration
+	// PublishEvent 在事件成功提交给 chat actor 后调用（#237）。
+	//
+	// 实现必须非阻塞：egress 的慢订阅者不能拖慢 dispatch/ingress。
+	// 回调发生在事件已经 spool append + 派发之后；handler 失败不会撤销回调。
+	PublishEvent func(context.Context, event.Event)
 
 	OnError func(error)
 }
@@ -826,6 +831,11 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 		r.report(fmt.Errorf("runtime: submit: %w", err))
 	} else {
 		r.dispatched.Add(1)
+		// #237：事件已成功派发后发布到 egress；回调契约是非阻塞的，
+		// 出口故障只影响订阅者自己的队列/指标，不回压 ingress。
+		if r.cfg.PublishEvent != nil {
+			r.cfg.PublishEvent(handlerCtx, e)
+		}
 	}
 }
 

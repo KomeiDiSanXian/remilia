@@ -54,6 +54,30 @@ observability:
     enabled: false           # SIGQUIT/SIGABRT 时写 goroutine/heap dump
     dir: ""                  # 空值默认 data/coredump
 
+# 出站事件订阅（#237）：默认关闭。
+# 把已派发的事件/已发送的效果签名后推送给外部系统；慢接收方只影响自己的队列。
+# 配置、签名/轮换、重试/DLQ、过滤与背压见 docs/04-operations/EGRESS.md。
+egress:
+  enabled: false
+  queue_size: 256            # 每个订阅的队列上限；满时按 drop_policy 丢弃并计数
+  workers: 1                 # 每个订阅的并发投递数；1 保持顺序
+  drop_policy: drop_oldest   # drop_oldest | drop_newest
+  dlq_dir: data/v2/egress/dlq
+  subscriptions: []
+  # subscriptions:
+  #   - name: audit
+  #     url: "https://audit.example.com/remilia/events"  # 只允许 https；http 仅回环
+  #     secret: "${EGRESS_AUDIT_SECRET}"
+  #     secret_previous: ""    # 轮换期间填写旧密钥，配合接收方双密钥校验
+  #     timeout: 10s
+  #     retry: {max: 5, backoff: 500ms, max_backoff: 30s}
+  #     filters:
+  #       tenants: [default]
+  #       platforms: [onebot]
+  #       accounts: ["default/onebot/10001"]
+  #       kinds: [group_message]
+  #       types: [event]       # event | effect
+
 accounts:
   - tenant: default
     platform: onebot

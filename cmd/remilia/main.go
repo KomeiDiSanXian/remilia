@@ -18,6 +18,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/all"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
@@ -198,6 +199,25 @@ func run() error {
 		log.Printf("[remilia] identity graph enabled: backend=%s (tenant-scoped)", cfg.Identity.Backend)
 	}
 
+	// #237：节点级出站事件订阅；默认关闭，未启用时不做任何事。
+	egressDispatcher, err := app.BuildEgress(cfg, logger)
+	if err != nil {
+		return err
+	}
+	var egressPublisher app.EgressPublisher
+	if egressDispatcher != nil {
+		egressPublisher = egressDispatcher
+		log.Printf("[remilia] egress enabled: subscriptions=%d workers=%d queue_size=%d drop_policy=%s dlq_dir=%s",
+			len(cfg.Egress.Subscriptions), cfg.Egress.Workers, cfg.Egress.QueueSize, cfg.Egress.DropPolicy, cfg.Egress.DLQDir)
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer closeCancel()
+			if closeErr := egressDispatcher.Close(closeCtx); closeErr != nil {
+				log.Printf("[remilia] egress close: %v", closeErr)
+			}
+		}()
+	}
+
 	// 配置监听只应用 logging.*；失败时旧配置与 readiness 都不变。
 	reloader, err := newConfigReloader(reloadOptions{
 		Enabled:  cfg.Reload.Enabled,
@@ -368,7 +388,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() })
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -419,6 +439,7 @@ func run() error {
 			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
 			Reload:              reloader.Health,
 			MediaStats:          mediaStatsFunc(mediaCache),
+			EgressStats:         egressStatsFunc(egressDispatcher),
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -571,7 +592,7 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func()) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher) (*runtime.Runtime, error) {
 	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
 		Registry: registry,
 		Resolver: resolver,
@@ -582,6 +603,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Shutdown: shutdown,
 		Media:    mediaCache,
 		Identity: identityManager,
+		Egress:   egress,
 	}, app.RuntimeOptions{})
 }
 
@@ -591,6 +613,14 @@ func mediaStatsFunc(cache *media.Cache) func() media.Stats {
 		return nil
 	}
 	return cache.Stats
+}
+
+// egressStatsFunc 把出口订阅统计适配成 control.Config 的回调；未启用时返回 nil。
+func egressStatsFunc(dispatcher *egress.Dispatcher) func() []egress.SubscriptionStats {
+	if dispatcher == nil {
+		return nil
+	}
+	return dispatcher.Stats
 }
 
 // runMediaGC 按 media.gc_interval 周期性清理过期/超限媒体与上传缓存。

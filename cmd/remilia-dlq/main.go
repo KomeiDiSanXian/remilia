@@ -14,6 +14,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
+	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
@@ -37,8 +38,16 @@ func run() error {
 		from     = flag.String("from", "", "list after this stream ID")
 		limit    = flag.Int64("limit", 50, "max entries")
 		requeue  = flag.String("requeue", "", "requeue this stream ID")
+		// egress DLQ（#237）：设置 --egress-dir 后进入文件模式，忽略 Redis 参数。
+		egressDir          = flag.String("egress-dir", "", "egress DLQ directory (enables egress mode)")
+		egressSubscription = flag.String("egress-subscription", "", "egress subscription name")
+		egressList         = flag.Bool("egress-list", false, "list egress dead letters")
+		egressRequeue      = flag.String("egress-requeue", "", "requeue this egress delivery id")
 	)
 	flag.Parse()
+	if *egressDir != "" {
+		return runEgressDLQ(*egressDir, *egressSubscription, *egressList, *egressRequeue)
+	}
 	if *account == "" {
 		return errors.New("--account is required")
 	}
@@ -83,6 +92,48 @@ func run() error {
 		return err
 	}
 	raw, err := jsonx.Marshal(letters)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(raw))
+	return nil
+}
+
+// runEgressDLQ 处理文件型 egress 死信（#237）。
+//
+// requeue 只把记录移入 <subscription>.requeue.jsonl 并打印信封；运行中的
+// 进程不会热加载，重新入队发生在下一次 dispatcher 启动时（见 EGRESS.md）。
+func runEgressDLQ(dir, subscription string, list bool, requeue string) error {
+	if subscription == "" {
+		return errors.New("--egress-subscription is required with --egress-dir")
+	}
+	if !list && requeue == "" {
+		return errors.New("either --egress-list or --egress-requeue is required with --egress-dir")
+	}
+	store, err := egress.OpenDLQ(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if requeue != "" {
+		env, err := store.Requeue(ctx, subscription, requeue)
+		if err != nil {
+			return err
+		}
+		raw, err := jsonx.Marshal(env)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("requeued %s: %s\n", requeue, raw)
+		return nil
+	}
+	records, err := store.List(ctx, subscription)
+	if err != nil {
+		return err
+	}
+	raw, err := jsonx.Marshal(records)
 	if err != nil {
 		return err
 	}
