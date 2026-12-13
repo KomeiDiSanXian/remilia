@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/i18n"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/logbuf"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
@@ -59,12 +60,17 @@ type Deps struct {
 	// Shutdown 请求进程优雅退出（plugin.ServiceShutdown）；nil 时插件回退到
 	// 平台默认实现。生产入口注入根 context 的 cancel。
 	Shutdown func()
+	// Media 是节点级内容寻址媒体缓存（#238）；nil 表示未启用。
+	Media *media.Cache
 }
 
 func (d Deps) services() map[string]any {
 	services := map[string]any{plugin.ServiceVersion: d.Version}
 	if d.Shutdown != nil {
 		services[plugin.ServiceShutdown] = d.Shutdown
+	}
+	if d.Media != nil {
+		services[plugin.ServiceMedia] = d.Media
 	}
 	return services
 }
@@ -120,7 +126,7 @@ func BuildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 // BuildRuntimeWithOptions 是 BuildRuntime 的可覆盖版本。
 func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps, opts RuntimeOptions) (*runtime.Runtime, error) {
 	account := ac.AccountRef()
-	source, codec, sink, err := BuildTransport(ac)
+	source, codec, sink, err := BuildTransportWithMedia(ac, deps.Media)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +303,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		Dedup:             dedup,
 		ReplyPolicy:       replyPolicy,
 		Dependencies:      host.DependencyStatus,
+		Media:             mediaStore(deps.Media),
 		Lifecycle:         &accountLifecycle{host: host, sched: sched},
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
@@ -342,6 +349,32 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		lazy.Set(rt)
 	}
 	return rt, nil
+}
+
+// BuildMedia 按配置构建节点级媒体缓存（#238）；未配置 media.dir 时返回 nil。
+func BuildMedia(cfg *Config) (*media.Cache, error) {
+	if cfg == nil || !cfg.Media.Enabled() {
+		return nil, nil
+	}
+	key, err := cfg.MediaKey()
+	if err != nil {
+		return nil, err
+	}
+	return media.NewCache(media.Config{
+		Dir:        cfg.Media.Dir,
+		MaxBytes:   cfg.Media.MaxBytes,
+		MaxEntries: cfg.Media.MaxEntries,
+		TTL:        Duration(cfg.Media.TTL),
+		UploadTTL:  Duration(cfg.Media.UploadTTL),
+		EncryptKey: key,
+	})
+}
+
+func mediaStore(cache *media.Cache) media.Store {
+	if cache == nil {
+		return nil
+	}
+	return cache.Store
 }
 
 // BuildState 按配置构建账号状态存储。
@@ -477,8 +510,14 @@ func BuildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool
 
 // BuildTransport 按平台构建账号的 Source/Codec/Sink。
 //
-// 构造过程不连接平台，也不发起任何网络请求。
+// 构造过程不连接平台，也不发起任何网络请求。媒体缓存为 nil；需要让
+// Satori/WeChat 的上传路径复用缓存时使用 BuildTransportWithMedia。
 func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transport.Sink, error) {
+	return BuildTransportWithMedia(ac, nil)
+}
+
+// BuildTransportWithMedia 是 BuildTransport 的显式媒体缓存版本（#238）。
+func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transport.Source, transport.Codec, transport.Sink, error) {
 	account := ac.AccountRef()
 	switch ac.Platform {
 	case "onebot":
@@ -533,8 +572,9 @@ func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			ListenAddr: ac.Satori.Listen,
 			Path:       ac.Satori.Path,
 			// #185：原生 internal 调用的 Satori-Platform/Satori-User-ID。
-			Platform: ac.Satori.Platform,
-			UserID:   ac.Satori.UserID,
+			Platform:   ac.Satori.Platform,
+			UserID:     ac.Satori.UserID,
+			MediaCache: mediaCache,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -583,6 +623,7 @@ func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 			ReconnectDelay: Duration(ac.WeChat.ReconnectDelay),
 			MaxReconnect:   ac.WeChat.MaxReconnect,
 			DialTimeout:    Duration(ac.WeChat.DialTimeout),
+			MediaCache:     mediaCache,
 		})
 		if err != nil {
 			return nil, nil, nil, err

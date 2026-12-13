@@ -86,6 +86,11 @@ type Segment struct {
 	FaceID string `json:"face_id,omitempty"`
 	// MediaID 是平台上传后的媒体 ID（QQ/WeChat/Discord/Satori 等）。
 	MediaID string `json:"media_id,omitempty"`
+	// MediaHash 是媒体内容的 sha256 引用（#238）。
+	//
+	// 有 hash 时跨平台转发可以直接从 media.Store 取回字节，不再依赖可能
+	// 已过期的平台 URL；适配器没有字节时可以留空，由运行时/媒体助手补齐。
+	MediaHash string `json:"media_hash,omitempty"`
 	// MIME 是媒体类型，如 image/png。
 	MIME string `json:"mime,omitempty"`
 	// Size 是媒体字节数。

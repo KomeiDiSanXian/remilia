@@ -20,6 +20,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -32,6 +33,7 @@ type Config struct {
 	Accounts      []AccountConfig           `yaml:"accounts"`
 	HA            HAConfig                  `yaml:"ha"`
 	State         StateConfig               `yaml:"state"`
+	Media         MediaConfig               `yaml:"media"`
 	DLQ           DLQConfig                 `yaml:"dlq"`
 	I18N          I18NConfig                `yaml:"i18n"`
 	Admin         AdminConfig               `yaml:"admin"`
@@ -126,6 +128,31 @@ type StateConfig struct {
 	// 用于在误用 file 存大状态时快速失败（修复 #181）。
 	MaxEntries int `yaml:"max_entries"`
 }
+
+// MediaConfig 是内容寻址媒体缓存配置（#238）。
+//
+// 只有 dir 非空时启用；上限/保留时间的 0 值在 applyDefaults 中替换为默认值。
+// encrypt_key 支持 base64/hex；密钥不会写入日志或 metrics。
+type MediaConfig struct {
+	// Dir 是缓存根目录；对象位于 <dir>/ab/cd/<sha256>。
+	Dir string `yaml:"dir"`
+	// MaxBytes 是对象总字节上限；0 使用默认 256MiB。
+	MaxBytes int64 `yaml:"max_bytes"`
+	// MaxEntries 是对象条数上限；0 使用默认 10000。
+	MaxEntries int `yaml:"max_entries"`
+	// TTL 是对象保留时间；0 使用默认 168h。
+	TTL string `yaml:"ttl"`
+	// UploadTTL 是 (platform, account, hash) -> media_id/URL 的缓存保留时间；
+	// 0 使用默认 24h。
+	UploadTTL string `yaml:"upload_ttl"`
+	// EncryptKey 是可选 AES-GCM 密钥（base64/hex/16-32 字节原文）。
+	EncryptKey string `yaml:"encrypt_key"`
+	// GCInterval 是后台 GC 周期；0 使用默认 1h。
+	GCInterval string `yaml:"gc_interval"`
+}
+
+// Enabled 报告媒体缓存是否配置。
+func (m MediaConfig) Enabled() bool { return strings.TrimSpace(m.Dir) != "" }
 
 // AdminConfig 是 admin API/metrics 配置。
 type AdminConfig struct {
@@ -430,6 +457,23 @@ func (c *Config) applyDefaults() {
 	}
 	if c.State.Backend == "" {
 		c.State.Backend = "memory"
+	}
+	if c.Media.Enabled() {
+		if c.Media.MaxBytes == 0 {
+			c.Media.MaxBytes = 256 << 20
+		}
+		if c.Media.MaxEntries == 0 {
+			c.Media.MaxEntries = 10000
+		}
+		if c.Media.TTL == "" {
+			c.Media.TTL = "168h"
+		}
+		if c.Media.UploadTTL == "" {
+			c.Media.UploadTTL = "24h"
+		}
+		if c.Media.GCInterval == "" {
+			c.Media.GCInterval = "1h"
+		}
 	}
 	if c.I18N.Fallback == "" {
 		c.I18N.Fallback = "zh-CN"
@@ -809,6 +853,9 @@ func (c *Config) validate() error {
 	if c.State.MaxEntries < 0 {
 		return errors.New("config: state.max_entries must be >= 0")
 	}
+	if err := c.validateMedia(); err != nil {
+		return err
+	}
 	if c.HA.Mode == "node" && c.State.Backend != "redis" {
 		return errors.New("config: ha.mode node requires state.backend redis")
 	}
@@ -1022,6 +1069,54 @@ func isLoopbackListenAddr(addr string) bool {
 func Duration(s string) time.Duration {
 	d, _ := time.ParseDuration(strings.TrimSpace(s))
 	return d
+}
+
+// MediaKey 解析 media.encrypt_key；未配置时返回 nil。
+func (c *Config) MediaKey() ([]byte, error) {
+	key, err := media.DecodeKey(c.Media.EncryptKey)
+	if err != nil {
+		return nil, fmt.Errorf("config: media.encrypt_key: %w", err)
+	}
+	return key, nil
+}
+
+// validateMedia 校验媒体缓存配置。
+func (c *Config) validateMedia() error {
+	if c.Media.MaxBytes < 0 {
+		return errors.New("config: media.max_bytes must be >= 0")
+	}
+	if c.Media.MaxEntries < 0 {
+		return errors.New("config: media.max_entries must be >= 0")
+	}
+	if !c.Media.Enabled() {
+		if c.Media.EncryptKey != "" || c.Media.TTL != "" || c.Media.UploadTTL != "" || c.Media.GCInterval != "" ||
+			c.Media.MaxBytes != 0 || c.Media.MaxEntries != 0 {
+			return errors.New("config: media.dir is required when other media.* fields are set")
+		}
+		return nil
+	}
+	for key, value := range map[string]string{
+		"media.ttl":         c.Media.TTL,
+		"media.upload_ttl":  c.Media.UploadTTL,
+		"media.gc_interval": c.Media.GCInterval,
+	} {
+		if value == "" {
+			continue
+		}
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return fmt.Errorf("config: invalid %s: %w", key, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("config: %s must be > 0", key)
+		}
+	}
+	if c.Media.EncryptKey != "" {
+		if _, err := c.MediaKey(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AccountDLQDir 返回账号的 handler 死信目录；未启用时为空。

@@ -62,6 +62,10 @@ type Message struct {
 	Ephemeral bool `json:"ephemeral,omitempty"`
 	// MessageID 是编辑/撤回/回应的目标消息 ID。
 	MessageID string `json:"message_id,omitempty"`
+	// MediaHash 是消息级媒体内容引用（#238）；多个媒体段时以各段的
+	// Segment.MediaHash 为准，这里只保存第一个媒体段的 hash，便于不支持
+	// 多媒体的平台快速定位缓存对象。effect/outbox 只持久化 hash，不含字节。
+	MediaHash string `json:"media_hash,omitempty"`
 	// ReactionRemove 为 true 时，ActionReact 表示移除机器人已有的回应；
 	// 为 false 表示添加回应。不支持的平台可忽略或回落为添加。
 	ReactionRemove bool `json:"reaction_remove,omitempty"`

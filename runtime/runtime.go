@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -50,6 +51,9 @@ type Config struct {
 	// Dedup 是可选的 worker-side claim；nil 时退化为 at-least-once。
 	Dedup    state.DedupStore
 	ClaimTTL time.Duration
+	// Media 是可选的内容寻址媒体缓存（#238）；Emit 会用本地文件/URL 引用
+	// 补齐 MediaHash，效果里仍然不携带媒体字节。
+	Media media.Store
 	// Epoch 是 lease 的 fencing epoch，必须进入 claim key。
 	Epoch uint64
 	// ReplyPolicy 是被动回复过期策略。
@@ -480,6 +484,15 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 	// 投影到 Segments，让不认识 Markdown 的适配器自然降级；认识 Markdown 的
 	// 适配器（QQ、Discord 等）仍优先使用 Markdown，不会重复正文。
 	if e.Action == effect.ActionSend {
+		// #238：先把本地媒体写入内容寻址缓存并补 MediaHash；缓存失败只上报，
+		// 不阻断发送。effect/outbox 仍然只有 hash/URL/路径，不含媒体字节。
+		if r.cfg.Media != nil {
+			prepared, prepErr := media.PrepareEffect(ctx, r.cfg.Media, e)
+			if prepErr != nil {
+				r.report(fmt.Errorf("runtime: media prepare: %w", prepErr))
+			}
+			e = prepared
+		}
 		e.Message = e.Message.WithTextFallback()
 	}
 	if e.Epoch == 0 {

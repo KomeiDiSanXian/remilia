@@ -22,6 +22,7 @@ type (
 	DLQConfig           = app.DLQConfig
 	I18NConfig          = app.I18NConfig
 	StateConfig         = app.StateConfig
+	MediaConfig         = app.MediaConfig
 	AdminConfig         = app.AdminConfig
 	NodeConfig          = app.NodeConfig
 	AccountConfig       = app.AccountConfig
