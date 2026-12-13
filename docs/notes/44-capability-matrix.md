@@ -59,8 +59,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 
 | 适配器 | 模式 | 未声明但可编码 | 未验证 | 备注 |
 |---|---|---|---|---|
-| discord | gateway | — | — | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致。 |
-| discord | interactions | — | — | — |
+| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致。 |
+| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | — |
 | milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式。 |
 | onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）。 |
 | qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。 |
@@ -69,8 +69,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN。 |
 | telegram | polling | mute, kick | — | webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick。 |
 | terminal | stdin | — | — | 本地调试终端：只有文本发送，没有平台管理接口。 |
-| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream。 |
-| wechat | ws | — | passive_window: 被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权。 |
+| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream。 |
+| wechat | ws | — | passive_window: 被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权。 |
 
 ## 一致性断言
 
