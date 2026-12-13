@@ -6,9 +6,6 @@ import (
 	"time"
 )
 
-//go:fix inline
-func limit(v float64) *float64 { return new(v) }
-
 func TestBindTypedArguments(t *testing.T) {
 	def := Definition{
 		Name: "remind",

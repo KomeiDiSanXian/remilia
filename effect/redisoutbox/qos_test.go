@@ -14,19 +14,34 @@ import (
 
 // TestFairSchedulingNoisyShardDoesNotStarve 覆盖 #241/#210：一个巨大积压的
 // noisy shard 不能把其他 shard 推迟到整个积压之后。两个 shard 等权时，
-// quiet 的 3 条效果应在 noisy 的 6 条之内完成。
+// quiet 的每一轮之间 noisy 只应获得常数轮次。
+//
+// 用 onTurn 观察调度选择，并在第一条 noisy Send 中阻塞 worker：quiet 入队期间
+// 不会产生任何轮次，避免把“入队窗口内的 noisy 发送”误算成饥饿。
 func TestFairSchedulingNoisyShardDoesNotStarve(t *testing.T) {
-	var mu sync.Mutex
-	sent := make(map[string]int)
+	const (
+		noisyBacklog    = 30
+		quietRecords    = 3
+		maxNoisyBetween = 6 // 等权双 shard 约 1:1；给发现/边界留余量
+	)
+	turns := make(chan string, 256)
+	firstSend := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
 	o, _ := testOutbox(t, Config{
 		Workers:      1,
 		MaxAttempts:  3,
 		PollInterval: 20 * time.Millisecond,
 		Fair:         &qos.ShardPolicy{MaxBatch: 1},
+		onTurn: func(job dispatchJob) {
+			turns <- shardShortName(job.shard)
+		},
 		Send: func(_ context.Context, e effect.Effect) error {
-			mu.Lock()
-			sent[e.Chat.ID]++
-			mu.Unlock()
+			// 第一条 noisy 发送阻塞，保证 quiet 入队完成后才恢复调度。
+			once.Do(func() {
+				close(firstSend)
+				<-release
+			})
 			return nil
 		},
 	})
@@ -41,31 +56,45 @@ func TestFairSchedulingNoisyShardDoesNotStarve(t *testing.T) {
 			}
 		}
 	}
-	enqueueN("noisy", 30)
-	// 等 noisy 的积压真正开始消费，再注入 quiet；否则统计的是“quiet 还不存在
-	// 时 noisy 已经发送”的部分，不能说明公平性。
-	waitFor(t, "noisy backlog active", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return sent["noisy"] >= 2
-	})
-	mu.Lock()
-	noisyBefore := sent["noisy"]
-	mu.Unlock()
-	enqueueN("quiet", 3)
-	waitFor(t, "quiet shard fully sent", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return sent["quiet"] == 3
-	})
-	mu.Lock()
-	noisyDelta := sent["noisy"] - noisyBefore
-	mu.Unlock()
-	// quiet 的 3 条与 noisy 交错：严格 1:1 时 delta 为 3；给调度/在途留出
-	// 2 个 shard 的余量，仍远小于 30 的积压。
-	if noisyDelta > 8 {
-		t.Fatalf("noisy sent %d more effects while quiet drained 3, bound is 8", noisyDelta)
+	enqueueN("noisy", noisyBacklog)
+	select {
+	case <-firstSend:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first noisy send")
 	}
+	// worker 停在第一条 noisy Send 中，此时 quiet 的入队不会被计入轮次。
+	enqueueN("quiet", quietRecords)
+	close(release)
+
+	quietTurns, noisyBetween := 0, 0
+	started := false
+	deadline := time.After(5 * time.Second)
+	for quietTurns < quietRecords {
+		select {
+		case name := <-turns:
+			if name == "quiet" {
+				started = true
+				quietTurns++
+				continue
+			}
+			if started {
+				noisyBetween++
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for quiet turns; got %d/%d", quietTurns, quietRecords)
+		}
+	}
+	if noisyBetween > maxNoisyBetween {
+		t.Fatalf("noisy was selected %d times between quiet turns, bound is %d", noisyBetween, maxNoisyBetween)
+	}
+}
+
+// shardShortName 返回 shard key 的最后一段，用于测试断言。
+func shardShortName(shard string) string {
+	if i := strings.LastIndexByte(shard, '/'); i >= 0 {
+		return shard[i+1:]
+	}
+	return shard
 }
 
 // TestFairSchedulingBatchCapYields 覆盖两个独立契约（#241）：
