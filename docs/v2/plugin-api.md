@@ -98,6 +98,40 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `ReloadPlugin` / `DisablePlugin` / `EnablePlugin` | `func(name string) error` |
 | `Resolver` | `plugin.Resolver` |
 | `Generation` / `Generations` | `plugin.Generation` / `map[string]Generation` |
+| `ResolveDep(name)` | 重新解析已声明的依赖（同 scope 与更宽 scope 都支持） |
+| `DepStale(name)` | 依赖是否已不是注入时的实例 |
+
+## 依赖生命周期
+
+依赖在 `Setup` 时一次性注入 `Context.Services`，之后的生命周期规则如下：
+
+- **必选依赖（`Manifest.Deps`）**：`Prepare`、`EnablePlugin`、`ReloadPlugin` 都会按
+  “已加载且已启用”的插件集合校验必选依赖闭包（#306）。不满足时操作失败、插件保持停用
+  （或保留旧实例），错误会指出缺失的依赖并提示先启用它。
+- **可选依赖（`Manifest.OptionalDeps`）**：永远不阻止启动、启用、reload 或 disable；
+  缺失时只是不会出现在 `Context.Services` 中。
+- **依赖的 reload/disable**：仍有必选依赖方加载时显式拒绝，需先停用依赖方（#308）。
+  可选依赖方不受阻止，`Context.Services` 里的旧引用不会自动更新（文档化的快照语义）；
+  Host 会为每个依赖方发布 `TopicPluginDependencyChanged`，用 `Context.ResolveDep(name)`
+  取当前实例（同 scope 依赖同样可用），`DepStale(name)` 与 `DependencyStatus()` 按实例
+  revision 报告陈旧状态。
+
+```go
+pctx.Bus.Subscribe(plugin.TopicPluginDependencyChanged, func(_ context.Context, payload any) error {
+    event := payload.(plugin.DependencyChangedEvent)
+    if event.Plugin != "hello" || event.Name != "storage" {
+        return nil // 不是我的依赖
+    }
+    if !event.Present {
+        return nil // 依赖暂不可用；等 enabled 通知
+    }
+    inst, ok := pctx.ResolveDep("storage")
+    if ok {
+        store = inst.Value.(*storage.Client)
+    }
+    return nil
+})
+```
 
 ## Scope / Source / Isolation
 

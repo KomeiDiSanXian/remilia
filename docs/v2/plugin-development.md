@@ -80,6 +80,12 @@ if err := reg.Register(hello.New); err != nil {
 
 依赖方向只能向更宽 scope：Account → Node/Cluster，Node → Cluster，Cluster 只能依赖 Cluster。
 
+`Deps` 是必选依赖：`Prepare` / `EnablePlugin` / `ReloadPlugin` 都会校验闭包，缺失或依赖被停用时
+操作失败（#306）。`OptionalDeps` 只影响启动顺序，缺失、停用都不会阻止操作。同 scope 依赖在
+`Setup` 时注入 `Context.Services`，不会随依赖 reload 自动更新；需要持续访问时订阅
+`plugin.TopicPluginDependencyChanged` 并用 `Context.ResolveDep` 重新解析（#308）。依赖仍有
+必选依赖方加载时，reload/disable 会被显式拒绝。详见 [v2 插件 API 参考](plugin-api.md#依赖生命周期)。
+
 > WASM/process 目前只有 Manifest 声明，Host 仍执行 Go factory；运行时见 #186。
 
 ## 3. 生命周期
@@ -105,7 +111,7 @@ if err := reg.Register(hello.New); err != nil {
 | `Emitter` | `effect.Emitter`；异步/定时任务发效果 |
 | `State` | 账号隔离的 `state.Store` |
 | `Engine` | 注册命令/matcher |
-| `Services` | 共享服务 map；账号 Host 注入 `platform` 等 |
+| `Services` | 共享服务 map；账号 Host 注入 `platform` 等；同 scope 依赖是 Setup 时快照（刷新见 `ResolveDep`） |
 | `FSM` | 账号级 `*fsm.Manager` |
 | `Scheduler` | 账号级 `*scheduler.Scheduler`（Activate 后启动） |
 | `I18n` | 账号级 `*i18n.Bundle` |
@@ -114,7 +120,7 @@ if err := reg.Register(hello.New); err != nil {
 | `Logger` | `*slog.Logger` |
 | `PluginNames` | 当前已启动插件名（实时、排序） |
 | `ReloadPlugin` / `DisablePlugin` / `EnablePlugin` | 同 scope 运行期管理 |
-| `Resolver` / `Generation` | 跨 scope 依赖解析与 generation |
+| `Resolver` / `Generation` / `ResolveDep` | 依赖解析、generation 与运行期刷新（#308） |
 
 配置没有 typed schema（#180 计划中）：从 `pctx.Config` 读值并做类型断言/默认值。
 

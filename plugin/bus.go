@@ -22,6 +22,10 @@ const (
 	TopicPluginDisabled = "plugin.disabled"
 	// TopicPluginReloaded 在 ReloadPlugin 成功后发布，负载为 ReloadedEvent。
 	TopicPluginReloaded = "plugin.reloaded"
+	// TopicPluginDependencyChanged 在依赖插件被 reload/disable/enable 后按依赖方发布，
+	// 负载为 DependencyChangedEvent（#308）。每个仍加载的依赖方各收到一条事件；
+	// reload/disable 时必选依赖方会被拒绝，因此通知主要面向可选依赖方。
+	TopicPluginDependencyChanged = "plugin.dependency.changed"
 )
 
 // LoadedEvent 是 TopicPluginLoaded 的负载。
@@ -50,6 +54,24 @@ type ReloadedEvent struct {
 	// InPlace 为 true 表示走 Descriptor.Reload 原地重载（实例/matcher 保留）；
 	// false 表示走 Teardown + Setup。
 	InPlace bool `json:"in_place"`
+}
+
+// DependencyChangedEvent 是 TopicPluginDependencyChanged 的负载（#308）。
+//
+// 依赖方订阅该主题后应先按 Plugin 过滤（Host 会为每个依赖方各发一条），
+// 再用 Context.ResolveDep(Name) 重新解析；Present=false 时依赖当前不可用。
+type DependencyChangedEvent struct {
+	// Plugin 是收到通知的依赖方插件名。
+	Plugin string `json:"plugin"`
+	// Name 是发生变化（reload/disable/enable）的依赖插件名。
+	Name       string     `json:"name"`
+	Scope      Scope      `json:"scope"`
+	Generation Generation `json:"generation"`
+	// Present 表示 Name 当前是否可用：reload/enable 后为 true，disable 或
+	// reload 失败后为 false。
+	Present bool `json:"present"`
+	// Reason 说明变化原因："reloaded"、"disabled"、"enabled" 或 "reload-failed"。
+	Reason string `json:"reason,omitempty"`
 }
 
 // Handler 是事件订阅函数。ctx 是发布者传入的 context，payload 是发布的事件负载。
