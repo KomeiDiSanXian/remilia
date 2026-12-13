@@ -27,7 +27,7 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 | `bot.telegram` | `accounts[].telegram`（`platform: telegram`） |
 | `bot.milky` | `accounts[].milky`（`platform: milky`） |
 | 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
-| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 24 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
+| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 25 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
 | 权限/ACL | `plugins.permission` 的 `owners/admins/trusted`、自定义 `roles` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需配置、角色或 `/perm grant` |
 | 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
 
@@ -148,6 +148,10 @@ plugins:
    或每账号一个进程。
 5. **HA**：需要跨机接管时，再切到 `lease: etcd|k8s` + `spool: redis` +
    Redis `DedupStore`；见第 5 节。
+6. **AI 账号**：使用 v1 AI/MCP/知识库的账号还必须先通过
+   [AI 迁移闸门](../04-operations/AI.md#9-迁移闸门ai-账号)：v2 只提供
+   echo/OpenAI 兼容 provider、MCP HTTP 工具与关键词知识库，会话记忆、技能、
+   计划、多模态和 stdio MCP 尚未移植。
 
 演练脚本、真实账号检查清单与回滚记录模板见
 [`V2_CUTOVER_DRILL.md`](V2_CUTOVER_DRILL.md)。本地进程级演练可随时重复；

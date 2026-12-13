@@ -304,6 +304,33 @@ plugins:
   #   backend: jsonl          # jsonl（默认，按日文件）| sqlite（<dir>/messages.db）
   #   retention_days: 7       # 同时删除旧日文件/SQLite 行与附件元数据
   #   retention_interval: 1h  # 后台清理周期
+  # ai:                       # 留空 provider = 不启用；echo 可完全离线
+  #   provider: echo          # echo | openai（OpenAI 兼容端点）
+  #   base_url: "https://api.openai.com/v1"
+  #   api_key: "${OPENAI_API_KEY}"
+  #   model: "gpt-4.1-mini"
+  #   timeout: 30s
+  #   max_tokens: 1024
+  #   history_limit: 10       # 注入 messagelog 最近 N 条同会话消息；0=不注入
+  #   system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
+  #   max_tool_rounds: 3      # 工具调用最大轮数；0=不执行工具
+  #   stream: true            # 平台支持时使用原生流式回复
+  #   tools:
+  #     allowed: []           # 暴露名白名单；空=全部
+  #     permissions:          # 覆盖工具权限串（按暴露名）
+  #       kb_search: "ai.tool.kb.search"
+  #   mcp:
+  #     servers:
+  #       - name: docs
+  #         url: "https://mcp.example.com/mcp"
+  #         headers: {Authorization: "Bearer ${MCP_TOKEN}"}
+  #         timeout: 10s
+  #         allow_tools: []
+  #         deny_tools: []
+  #         allow_insecure_http: false
+  #   kb:
+  #     backend: state        # state（默认）| file
+  #     dir: ""               # backend=file 时的目录
   # subscription:
   #   feeds:
   #     - name: news

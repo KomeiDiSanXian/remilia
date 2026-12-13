@@ -53,6 +53,12 @@
 | `updater` | `/update check\|status\|apply\|rollback` | 从 GitHub Releases 检查、校验并分阶段替换二进制；失败自动回滚 |
 | `lang`（manifest 名 `i18n`） | `/lang list\|set <locale>\|reset`；配置键 `plugins.i18n` | 用户语言偏好 |
 
+## AI 与知识库
+
+| 插件 | 命令 / 配置 | 说明 |
+|---|---|---|
+| `ai` | `/ai <提示词>`、`/ai status\|model\|tools\|kb ...`；`provider`/`mcp.servers`/`kb` | 可选 OpenAI 兼容/echo provider；工具权限 `ai.use`/`ai.tool.<server>.<tool>`；知识库关键词检索；运维与迁移闸门见 [AI 运维](../04-operations/AI.md) |
+
 ## 其他
 
 | 插件 | 命令 | 说明 |
@@ -70,7 +76,9 @@
 - `messagelog` 的历史查询/附件/保留 → #167。
 - `auditlog` 的结构化查询 → #168。
 - `verifycode` 的 v1 角色验证码 → #173（v2 当前是入群验证码）。
-- `pluginstore`、`vevent`、`i18n` 插件、`sendqueue`、`knowledgebase`、`dev/debug` → 未移植或已由 v2 state/outbox/plugin 机制替代。
+- `pluginstore`、`vevent`、`i18n` 插件、`sendqueue`、`dev/debug` → 未移植或已由 v2 state/outbox/plugin 机制替代。
+  `knowledgebase` 的 v2 替代是 `ai` 插件的 `kb`（state/filestore + 关键词检索），见
+  [AI 运维](../04-operations/AI.md#7-知识库)。
 
 ## 相关文档
 

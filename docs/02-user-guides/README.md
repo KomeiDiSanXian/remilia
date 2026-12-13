@@ -19,7 +19,7 @@
 
 ## 插件
 
-- [v2 内置插件](../v2/builtin-plugins.md) — 当前 24 个 builtin 插件
+- [v2 内置插件](../v2/builtin-plugins.md) — 当前 25 个 builtin 插件
 - v2 插件开发指南正在重写（#250）；当前以 `plugin/` 源码和 `/help` 为准
 
 ## v1 历史文档（不适用于 v2）

@@ -20,6 +20,12 @@
       "manifest_sha256": "b95845a2ddf339420b4b9ffa1e3a19bc50a0234bec99f515f3e5936f618a99e8"
     },
     {
+      "name": "ai",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "5fa618fa6288513696b794e7abd10bf991ef1ed150e508c995d05dc0d47052fd"
+    },
+    {
       "name": "antispam",
       "version": "2.0.0",
       "source": "builtin",

@@ -143,7 +143,7 @@ plugins:
 
 - 插件键是 manifest 名，不是目录名（例如 `builtin/lang` 的 manifest 是 `i18n`）。
 - `plugins.<name>.enabled: false` 可禁用插件。
-- 当前 24 个内置插件的命令/配置入口见 [v2 内置插件](../v2/builtin-plugins.md)。
+- 当前 25 个内置插件的命令/配置入口见 [v2 内置插件](../v2/builtin-plugins.md)。
 
 ## 环境变量与校验
 
