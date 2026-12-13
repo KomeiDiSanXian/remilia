@@ -5,6 +5,8 @@
 ## v2 当前文档
 
 - [v2 插件开发指南](../v2/plugin-development.md) — Manifest/Descriptor/Host/Context/生命周期
+- [WASM 运行时](WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`
+- [WASM 插件开发](wasm-plugin-development.md) — Rust/C 最小示例与本地验证
 - [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口
 - [v2 命令系统](../v2/command-system.md) — Definition/Parse/OnDefinition/权限/帮助
 - [v2 内置插件](../v2/builtin-plugins.md) — 当前 24 个 builtin 插件
@@ -24,7 +26,6 @@
 - [v1 内置插件指南](BUILTIN_PLUGINS.md)
 - [v1 应用级插件](APP_PLUGINS.md)
 - [v1 AI 插件](AI_PLUGIN.md) — v2 AI 见 #188
-- [v1 WASM 插件](wasm-plugin-development.md) — v2 计划中，见 #186
 
 ## 相关
 

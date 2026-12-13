@@ -8,8 +8,8 @@
 //	go run ./cmd/plugin-sign verify -lockfile plugin.lock -key key.pub \
 //	    -artifact plugin.wasm [-manifest manifest.json]
 //
-// builtin/native 由构建过程信任，通常只写 lockfile 条目不签名；wasm/process
-// 必须同时签名 manifest 与 artifact。
+// builtin/native 由构建过程信任，通常只写 lockfile 条目不签名；wasm
+// 必须同时签名 manifest 与 artifact（process 运行时未实现）。
 package main
 
 import (
@@ -92,7 +92,7 @@ Usage:
 Notes:
   - keygen writes both the private and public key (JSON, 0600).
   - sign canonicalizes the manifest through plugin.Manifest; formatting changes do not invalidate signatures.
-  - wasm/process entries always require an artifact; builtin/native entries may omit it.
+  - wasm entries always require an artifact; builtin/native entries may omit it.
   - verify accepts a keygen JSON file or a raw base64 ed25519 public key.`)
 }
 

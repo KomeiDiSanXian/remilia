@@ -88,18 +88,30 @@ func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 		Account:    opts.Account,
 		Timeout:    opts.Timeout,
 	}
-	registry, err := builtinRegistry()
-	if err != nil {
-		input.RegistryErr = err
-	} else {
-		input.Registry = registry
-	}
 	cfg, err := LoadConfig(opts.ConfigPath)
 	if err != nil {
 		input.ConfigErr = err
 		return input
 	}
 	input.Config = projectDoctorConfig(cfg, opts.ConfigPath)
+	registry, err := builtinRegistry()
+	if err != nil {
+		input.RegistryErr = err
+		return input
+	}
+	// #186：doctor 与启动使用同一份插件清单，否则 plugins.<external> 会被
+	// 误报为“没有注册 manifest”。
+	if policy, err := cfg.PluginTrustPolicy(); err != nil {
+		input.RegistryErr = err
+	} else {
+		if policy != nil {
+			registry.SetTrustPolicy(policy)
+		}
+		if err := cfg.RegisterExternalPlugins(registry, nil); err != nil {
+			input.RegistryErr = err
+		}
+	}
+	input.Registry = registry
 	return input
 }
 

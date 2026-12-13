@@ -86,7 +86,9 @@ if err := reg.Register(hello.New); err != nil {
 `plugin.TopicPluginDependencyChanged` 并用 `Context.ResolveDep` 重新解析（#308）。依赖仍有
 必选依赖方加载时，reload/disable 会被显式拒绝。详见 [v2 插件 API 参考](plugin-api.md#依赖生命周期)。
 
-> WASM/process 目前只有 Manifest 声明，Host 仍执行 Go factory；运行时见 #186。
+> WASM 插件由 `plugin/wasm` 在 wazero 沙箱中加载，使用独立的 JSON ABI 与
+> `external_plugins` 配置；见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md)。
+> `SourceProcess` 未实现，Manifest 校验会明确拒绝。
 
 ## 3. 生命周期
 

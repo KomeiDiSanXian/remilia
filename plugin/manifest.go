@@ -21,9 +21,18 @@ type SourceKind string
 const (
 	SourceBuiltin SourceKind = "builtin"
 	SourceNative  SourceKind = "native"
-	SourceWASM    SourceKind = "wasm"
+	// SourceWASM 由 plugin/wasm 沙箱运行时加载（wazero）。
+	SourceWASM SourceKind = "wasm"
+	// SourceProcess 仅为 v1 兼容保留的取值，v2 尚未实现进程插件加载器；
+	// Manifest.Validate 会显式拒绝该来源（#186）。
 	SourceProcess SourceKind = "process"
 )
+
+// ErrProcessNotImplemented 表示插件声明了尚未实现的 process 运行时。
+//
+// v2 目前只提供 WASM 沙箱运行时；声明 SourceProcess 的插件会在 Manifest
+// 校验阶段被拒绝，而不是静默回退到 Go 工厂。
+var ErrProcessNotImplemented = errors.New("process runtime not implemented (use wasm)")
 
 // Isolation 是插件隔离级别。
 type Isolation string
@@ -72,9 +81,9 @@ func (m Manifest) Validate() error {
 			return fmt.Errorf("plugin %s: wasm must use sandbox isolation", m.Name)
 		}
 	case SourceProcess:
-		if m.Isolation != IsolationProcess {
-			return fmt.Errorf("plugin %s: process must use process isolation", m.Name)
-		}
+		// #186：v2 只实现 WASM 沙箱运行时。process 来源即使 isolation 合法
+		// 也必须拒绝，避免 Manifest 声明与真实运行时不符。
+		return fmt.Errorf("plugin %s: %w", m.Name, ErrProcessNotImplemented)
 	default:
 		return fmt.Errorf("plugin %s: invalid source %q", m.Name, m.Source)
 	}

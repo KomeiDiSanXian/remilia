@@ -152,6 +152,8 @@
 - `docs/06-plugins/wasm-plugin-development.md` 描述了 WASM 运行时，但 v2
   没有 `plugin/wasm` 实现；Manifest 只校验 `source=wasm/isolation=sandbox`，
   Host 始终执行 Go factory。文档应标注为“规划中”。
+  （#186 已修复：v2 现提供 `plugin/wasm` wazero 沙箱与 `external_plugins`
+  配置；`SourceProcess` 仍被明确拒绝。以 `docs/06-plugins/WASM_RUNTIME.md` 为准。）
 - `docs/notes/37` §1–2 的“仅 reverse WS、无别名/Block、仅内存 state、
   未执行权限、无 i18n、无插件配置/reload”均为 2026 早期状态，已被当前代码
   推翻；阅读时应以 40/39 和代码为准。

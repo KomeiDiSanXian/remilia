@@ -1,8 +1,12 @@
-// Command pluginlint 检查原生插件包的可变包级状态。
+// Command pluginlint 检查原生插件包的可变包级状态与插件 Manifest。
 //
 // 原生 Go 插件同进程、可信；为保持多账号/多实例隔离，插件不得捕获可变包级
 // 状态。该检查是保守的启发式：只允许 const、空白标识符、哨兵 error 变量和
 // 显式 `//pluginlint:allow` 注释。
+//
+// 同时静态提取 plugin.Manifest 字面量并调用 Manifest.Validate：声明
+// SourceProcess 的插件会直接失败（v2 未实现进程运行时，#186）。提供
+// -lockfile 时还会检查 lockfile 漂移与外部插件签名。
 //
 // 用法：
 //
@@ -66,12 +70,14 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	// Manifest 静态校验与 lockfile 无关：SourceProcess、未知字段、无法静态
+	// 求值的 Manifest 都应让 pluginlint 失败（#186）。
+	manifests, err := scanManifestDirs(dirs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
+		os.Exit(2)
+	}
 	if *lockfilePath != "" {
-		manifests, err := scanManifestDirs(dirs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
-			os.Exit(2)
-		}
 		if *writeLock {
 			if err := WriteLockfile(*lockfilePath, manifests); err != nil {
 				fmt.Fprintf(os.Stderr, "pluginlint: write lockfile: %v\n", err)

@@ -192,7 +192,7 @@ i18n:
 
 plugins:
   # #239 插件供应链信任策略。trust 是保留键，不是插件名。
-  # 启用后 wasm/process 插件必须在 lockfile 中有匹配条目；builtin/native
+  # 启用后 wasm 外部插件必须在 lockfile 中有匹配条目；builtin/native
   # 由构建过程信任（仍用 pluginlint 检查版本/manifest 漂移）。
   # 签名流程见 docs/06-plugins/SUPPLY_CHAIN.md。
   # trust:
@@ -293,6 +293,21 @@ plugins:
   #   data_dir: ""            # 默认 data/<tenant>/<platform>/<account>/updater
   #   restart_args: []        # 默认沿用当前 os.Args[1:]
   #   boot_grace: 60s
+
+# #186 外部 WASM 插件（wazero 沙箱）。source/isolation 固定为 wasm/sandbox，
+# 不需要在配置里声明；沙箱默认 256 页（16 MiB）内存、5s 调用超时、1 MiB 响应。
+# name/version/scope 必须与签名用的 manifest 一致；scope 默认 account
+# （事件桥接需要 Host 提供 engine；分发版目前只有 account Host 持有 engine）。
+# events 默认 [group_message, private_message, guild_message, interaction]。
+# 启用 plugins.trust 时，lockfile 必须同时固定 manifest 与 .wasm 的哈希。
+# 插件在 Host Setup 时注册 matcher；效果只能发到触发事件的会话。
+# 详见 docs/06-plugins/WASM_RUNTIME.md。
+# external_plugins:
+#   - name: echo
+#     path: ./plugins/echo.wasm
+#     version: 1.0.0
+#     scope: account         # account | node | cluster；默认 account
+#     events: [group_message, private_message]
 
 ha:
   mode: process             # standalone | process | node

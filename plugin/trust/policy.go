@@ -65,7 +65,7 @@ func (p *Policy) Revoked(keyID string) bool {
 //
 // builtin/native 由构建过程信任：AllowUnsignedBuiltin 为 true 时允许没有
 // lockfile 条目；如果条目存在，仍然校验 manifest/artifact 哈希以检测漂移。
-// wasm/process 必须有 lockfile 条目；RequireSignature 为 true 时必须有签名。
+// wasm 必须有 lockfile 条目；RequireSignature 为 true 时必须有签名。
 // 只要条目携带签名就一定会验签，未知 key 与被撤销的 key 一律拒绝。
 func (p *Policy) VerifyDescriptor(desc Descriptor, manifest any, artifact []byte) error {
 	if p == nil {
@@ -153,7 +153,7 @@ type Config struct {
 	Revoked []string `yaml:"revoked"`
 	// Lockfile 是插件锁文件路径（相对进程工作目录）。
 	Lockfile string `yaml:"lockfile"`
-	// RequireSignature 要求所有外部插件（wasm/process）必须签名。
+	// RequireSignature 要求所有外部插件（当前只有 wasm）必须签名。
 	RequireSignature bool `yaml:"require_signature"`
 }
 

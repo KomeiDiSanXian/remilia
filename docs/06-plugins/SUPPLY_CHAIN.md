@@ -3,7 +3,8 @@
 > **状态：已实现（framework v2.2.0，issue #239）**；最后验证：2026-12-13
 >
 > 适用对象：分发构建者、插件作者、部署运维。`builtin/native` 插件由构建过程信任；
-> 本文的验签流程针对未来的 `wasm/process` 外部插件（运行时由 #186 实现）。
+> 本文的验签流程针对 `wasm` 外部插件（运行时见 [WASM_RUNTIME.md](WASM_RUNTIME.md)）。
+> `process` 运行时未实现，`SourceProcess` 会被 Manifest 校验拒绝。
 
 ## 1. 威胁模型
 
@@ -12,7 +13,7 @@
 | `builtin` | 与主程序一起编译、发布 | 否，构建期信任；lockfile 只固定版本/manifest 哈希 |
 | `native` | 与主程序一起编译（或由运维显式链接） | 否，构建期信任 |
 | `wasm` | 外部制品，加载后拥有 bot 凭据 | 是，必须命中 lockfile；`require_signature: true` 时必须签名 |
-| `process` | 外部可执行文件，权限更高 | 是，规则同 `wasm` |
+| `process` | 外部可执行文件，权限更高 | 未实现；`Manifest.Validate` 直接拒绝 |
 
 没有 lockfile/签名校验时，替换一个 `.wasm` 文件就能以 bot 身份执行任意操作。
 本机制的目标是：**部署目录里的外部代码必须与签名过的 lockfile 完全一致**。
@@ -161,20 +162,20 @@ plugins:
 policy, err := cfg.PluginTrustPolicy() // 加载 lockfile + 公钥
 registry.SetTrustPolicy(policy)
 
-// 注册阶段：wasm/process 有策略时校验 manifest/version/source 与签名；
+// 注册阶段：wasm 有策略时校验 manifest/version/source 与签名；
 // 此时还没有 artifact 字节，所以只校验 lockfile 中的 artifact 哈希被签名覆盖。
 err = registry.Register(factory)
 
-// 加载外部代码前（#186 必须调用）：
+// 加载外部代码前（plugin/wasm 已内置该调用）：
 err = registry.Verify(desc, artifactBytes)
 if err != nil {
     return fmt.Errorf("external plugin rejected: %w", err)
 }
-// 只有 Verify 返回 nil 才能实例化/执行 wasm 或进程。
+// 只有 Verify 返回 nil 才能实例化/执行 wasm。
 ```
 
 - `builtin/native`：`Register`/`Verify` 直接放行（构建期信任）。
-- `wasm/process`：
+- `wasm`：
   - 未配置策略：`Verify` 返回 `trust.ErrNoPolicy`（fail-closed）；
   - lockfile 缺条目、版本/来源漂移、manifest/artifact 哈希不符：拒绝；
   - `require_signature: true` 且无签名：`trust.ErrUnsigned`；
@@ -241,11 +242,12 @@ go run ./tools/pluginlint -lockfile plugin.lock -write-lock ./builtin/... ./plug
 | `unsigned external plugin` | 外部插件没有签名 | `plugin-sign sign` |
 | `unknown signing key` | 部署配置缺少对应公钥 | 把签名者公钥加入 `plugins.trust.keys` |
 | `signing key is revoked` | key 已撤销 | 用新 key 重签，或恢复 key（不推荐） |
-| `trust policy is not configured` | #186 调用 Verify 但未配置策略 | 配置 `plugins.trust` 并加载 lockfile |
+| `trust policy is not configured` | 调用 `Registry.Verify` 但未配置策略 | 配置 `plugins.trust` 并加载 lockfile，或不要用 Verify 加载外部插件 |
 
 ## 9. 边界与后续
 
-- 本 issue 不实现 WASM/进程运行时；`Registry.Verify` 是 #186 的加载门禁。
+- `wasm` 运行时由 `plugin/wasm` 实现；`Registry.Verify` 在编译/实例化 guest 之前执行。
+- `process` 运行时未实现；声明 `SourceProcess` 的插件会在 Manifest 校验阶段失败。
 - `builtin/native` 不签名；它们由构建与发布流水线保证完整性。
 - 未知 manifest 字段当前由 `internal/jsonx` 忽略（与 v2 的 schema 只增不改一致）；
   manifest schema 扩展时 `pluginlint` 会因 “unknown field” 明确报错，提醒更新工具。

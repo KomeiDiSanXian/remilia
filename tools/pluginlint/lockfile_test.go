@@ -63,6 +63,35 @@ func New() *plugin.Descriptor {
 }
 `
 
+func TestScanManifestsRejectsProcessSource(t *testing.T) {
+	dir := writeFixture(t, processFixture)
+	_, err := ScanManifests(dir)
+	if err == nil {
+		t.Fatal("ScanManifests accepted process source")
+	}
+	if !strings.Contains(err.Error(), "process runtime not implemented (use wasm)") {
+		t.Fatalf("error = %v, want unsupported runtime message", err)
+	}
+}
+
+const processFixture = `package external
+
+import "github.com/KomeiDiSanXian/remilia/v2/plugin"
+
+func New() *plugin.Descriptor {
+	return &plugin.Descriptor{
+		Manifest: plugin.Manifest{
+			APIVersion: "v2",
+			Name:       "legacy",
+			Version:    "1.0.0",
+			Scope:      plugin.ScopeNode,
+			Source:     plugin.SourceProcess,
+			Isolation:  plugin.IsolationProcess,
+		},
+	}
+}
+`
+
 func TestScanManifests(t *testing.T) {
 	dir := writeFixture(t, builtinFixture)
 	infos, err := ScanManifests(dir)

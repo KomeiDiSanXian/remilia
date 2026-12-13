@@ -39,6 +39,8 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 ### 插件
 
 - [v2 插件开发指南](./v2/plugin-development.md) — Manifest/Descriptor/Host/Context
+- [WASM 运行时](./06-plugins/WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、engine 事件桥接与 `external_plugins`
+- [WASM 插件开发](./06-plugins/wasm-plugin-development.md) — Rust/C 最小示例与本地验证
 - [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口
 - [v2 命令系统](./v2/command-system.md) — Definition/Parse/OnDefinition
 - [v2 Cookbook](./07-cookbook/COOKBOOK.md) — 命令/定时/状态/去重/FSM 配方
@@ -62,7 +64,6 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [架构笔记索引](./notes/README.md)
 - [v1 配置热更新](./02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md)（v2 计划中，见 #179）
 - [v1 链路追踪](./02-user-guides/tracing.md)（v2 计划中，见 #233）
-- [v1 WASM 插件](./06-plugins/wasm-plugin-development.md)（v2 计划中，见 #186）
 
 ## 📌 文档状态约定
 

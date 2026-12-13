@@ -82,4 +82,5 @@ v1 文档保留在 `docs/` 中并标注为历史；迁移前请先确认目标�
 - `Effect.DedupKey` 由 `Event.DedupKey + handlerID + ordinal` 组成。
 - 插件作用域为 `Account` / `Node` / `Cluster`，依赖方向只能向更宽作用域。
 - 原生 Go 插件是编译期链接、同进程、可信代码；不承诺隔离。
+- 外部 WASM 插件通过 `plugin/wasm` 在 wazero 沙箱运行（`external_plugins`），`SourceProcess` 未实现。
 - 同一账号不得 v1/v2 双跑；v2 数据目录必须与 v1 `data/` 分离。
