@@ -18,7 +18,12 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
-const namespace = "antispam"
+const (
+	namespace = "antispam"
+	// blockedKey 标记本次事件已被判定为刷屏；只有该标记存在时 gate matcher
+	// 才 Block，避免普通消息吞掉后续 handler（修复 #314）。
+	blockedKey = "antispam.blocked"
+)
 
 // Plugin 维护窗口计数。
 type Plugin struct {
@@ -82,14 +87,30 @@ func setup(pctx *plugin.Context) (any, error) {
 		return nil, err
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
+		// #314：检测与拦截拆成两个 matcher。检测对所有消息运行但不 Block；
+		// 只有真正命中刷屏时设置 blockedKey，第二个 gate matcher 才 Block。
 		pctx.Engine.On(kind).
 			ID("antispam/" + string(kind)).
 			Priority(40).
-			Block().
 			Handle(p.check)
+		pctx.Engine.On(kind, spamBlocked).
+			ID("antispam/gate/" + string(kind)).
+			Priority(41).
+			Block().
+			Handle(func(*engine.Context) error { return nil })
 	}
 	p.registerCommand()
 	return p, nil
+}
+
+// spamBlocked 只在本次事件已被 check 判定为刷屏时返回 true（#314）。
+func spamBlocked(c *engine.Context) bool {
+	v, ok := c.Get(blockedKey)
+	if !ok {
+		return false
+	}
+	blocked, _ := v.(bool)
+	return blocked
 }
 
 func (p *Plugin) check(c *engine.Context) error {
@@ -126,6 +147,8 @@ func (p *Plugin) check(c *engine.Context) error {
 	if !over {
 		return nil
 	}
+	// #314：只有实际命中刷屏时才让 gate matcher Block 后续 handler。
+	c.Set(blockedKey, true)
 	var errs []error
 	if id := c.Event().NativeID; id != "" {
 		if err := c.Emit(effect.ActionDelete, effect.Message{MessageID: id}); err != nil {
