@@ -101,9 +101,17 @@ func TestDrainEndpointAuthAndResult(t *testing.T) {
 	if gotCalls != 1 {
 		t.Fatalf("drain calls = %d, want 1", gotCalls)
 	}
-	if len(gotAudit) != 1 || gotAudit[0].Action != "drain" || gotAudit[0].Result != "success" ||
-		gotAudit[0].Account != account || gotAudit[0].RemoteAddr == "" {
-		t.Fatalf("audit = %+v", gotAudit)
+	// #187：未通过鉴权的写尝试也会写审计；这里只校验 drain 动作本身的记录。
+	var drainAudit []AuditEvent
+	for _, event := range gotAudit {
+		if event.Action == "drain" {
+			drainAudit = append(drainAudit, event)
+		}
+	}
+	if len(drainAudit) != 1 || drainAudit[0].Result != "success" ||
+		drainAudit[0].Account != account || drainAudit[0].RemoteAddr == "" ||
+		drainAudit[0].Actor != "admin" || drainAudit[0].Role != RoleOwner {
+		t.Fatalf("drain audit = %+v (all audit: %+v)", drainAudit, gotAudit)
 	}
 }
 

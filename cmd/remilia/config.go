@@ -24,6 +24,7 @@ type (
 	StateConfig         = app.StateConfig
 	MediaConfig         = app.MediaConfig
 	AdminConfig         = app.AdminConfig
+	AdminTokenConfig    = app.AdminTokenConfig
 	NodeConfig          = app.NodeConfig
 	AccountConfig       = app.AccountConfig
 	TelegramConfig      = app.TelegramConfig

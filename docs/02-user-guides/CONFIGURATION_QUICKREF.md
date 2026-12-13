@@ -16,7 +16,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `node` | 节点标识：`id` |
 | `logging` | 日志：`level`、`format`、`file`、`add_source`（支持热加载） |
 | `reload` | 配置轮询：`enabled`、`interval`（最小 1s） |
-| `admin` | 只读管理面：`listen`、`token` |
+| `admin` | 管理面：`listen`、`token`、`tokens`、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)） |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef` |
 | `state` | `backend: memory|file|sqlite|redis`，可选 `dir`/`addr` |
 | `dlq` | handler 死信日志：`enabled`、`dir` |

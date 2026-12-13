@@ -18,7 +18,17 @@ reload:
 
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
-  token: ""                  # 非空时要求 Authorization: Bearer <token>
+  token: ""                  # 非空时要求 Authorization: Bearer <token>；等价于 owner 规则
+  # 命名 token + RBAC（#187）。token 与 tokens 至少配置一个时，所有非健康检查端点
+  # 都要求 Bearer；单 token 配置保持向后兼容（owner）。
+  # tokens:
+  #   - {name: viewer,   token: "viewer-token",   role: viewer}    # GET only
+  #   - {name: operator, token: "operator-token", role: operator}  # 插件/FSM/任务/drain
+  #   - {name: owner,    token: "owner-token",    role: owner}     # 含 config reload
+  # 写操作审计与幂等记录；省略时落在 data/ 下，24h 后过期。
+  # audit_path: "data/admin-audit.jsonl"
+  # idempotency_path: "data/admin-idempotency.json"
+  # idempotency_ttl: 24h
 
 # 账号放置策略（#236）：本节点参与哪些账号的租约竞争。
 # 被跳过的账号只跳过、不报错；日志、/api/v1/accounts 与 metrics 可见。
@@ -49,7 +59,7 @@ observability:
   pprof:
     enabled: false           # 默认关闭；/debug/pprof/ 只在显式开启时挂载
     listen: ""               # 空值复用 admin.listen；可指定独立回环端口
-    token: ""                # 空值复用 admin.token；非回环监听必须能取到 token
+    token: ""                # 空值复用 admin.token 或首条 owner token；非回环监听必须能取到 token
   coredump:
     enabled: false           # SIGQUIT/SIGABRT 时写 goroutine/heap dump
     dir: ""                  # 空值默认 data/coredump

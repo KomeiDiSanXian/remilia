@@ -261,20 +261,23 @@ func TestAdminRules(t *testing.T) {
 		name   string
 		listen string
 		token  string
+		tokens int
 		want   Status
 	}{
-		{"disabled", "", "", StatusSkip},
-		{"token without listen", "", "secret-token", StatusFail},
-		{"non-loopback without token", "0.0.0.0:8090", "", StatusFail},
-		{"non-loopback with token", "0.0.0.0:8090", "secret-token", StatusPass},
-		{"loopback without token", "127.0.0.1:8090", "", StatusPass},
-		{"localhost without token", "localhost:8090", "", StatusPass},
-		{"invalid listen", "not-a-listen", "", StatusFail},
+		{"disabled", "", "", 0, StatusSkip},
+		{"token without listen", "", "secret-token", 0, StatusFail},
+		{"named token without listen", "", "", 1, StatusFail},
+		{"non-loopback without token", "0.0.0.0:8090", "", 0, StatusFail},
+		{"non-loopback with token", "0.0.0.0:8090", "secret-token", 0, StatusPass},
+		{"non-loopback with named token", "0.0.0.0:8090", "", 1, StatusPass},
+		{"loopback without token", "127.0.0.1:8090", "", 0, StatusPass},
+		{"localhost without token", "localhost:8090", "", 0, StatusPass},
+		{"invalid listen", "not-a-listen", "", 0, StatusFail},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			in := baseInput(t)
-			in.Config.Admin = AdminConfig{Listen: tc.listen, Token: tc.token}
+			in.Config.Admin = AdminConfig{Listen: tc.listen, Token: tc.token, Tokens: tc.tokens}
 			check := findCheck(t, Run(context.Background(), in), "admin")
 			if check.Status != tc.want {
 				t.Fatalf("admin = %s (%s), want %s", check.Status, check.Message, tc.want)

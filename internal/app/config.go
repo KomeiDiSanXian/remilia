@@ -203,6 +203,76 @@ type IdentityConfig struct {
 type AdminConfig struct {
 	Listen string `yaml:"listen"`
 	Token  string `yaml:"token"`
+	// Tokens 是额外的命名 token 规则（#187）；Token 仍等价于 Name="admin" 的
+	// owner 规则，单 token 配置保持向后兼容。
+	Tokens []AdminTokenConfig `yaml:"tokens"`
+	// AuditPath 是写操作审计 JSONL 路径；admin.listen 非空时默认
+	// data/admin-audit.jsonl。
+	AuditPath string `yaml:"audit_path"`
+	// IdempotencyPath 是 Idempotency-Key 记录文件；admin.listen 非空时默认
+	// data/admin-idempotency.json。
+	IdempotencyPath string `yaml:"idempotency_path"`
+	// IdempotencyTTL 是幂等记录保留时间；默认 24h。
+	IdempotencyTTL string `yaml:"idempotency_ttl"`
+}
+
+// AdminTokenConfig 是一条命名 admin token；Role 为空时按 viewer 处理。
+type AdminTokenConfig struct {
+	Name  string `yaml:"name"`
+	Token string `yaml:"token"`
+	Role  string `yaml:"role"` // viewer（默认）| operator | owner
+}
+
+// AdminTokenRules 把配置转换为 control.TokenRule 并校验（含旧 Token 兼容规则）。
+func (c *Config) AdminTokenRules() ([]control.TokenRule, error) {
+	rules := make([]control.TokenRule, 0, len(c.Admin.Tokens))
+	for i, item := range c.Admin.Tokens {
+		role, err := control.ParseRole(item.Role)
+		if err != nil {
+			return nil, fmt.Errorf("config: admin.tokens[%d]: %w", i, err)
+		}
+		rules = append(rules, control.TokenRule{Name: item.Name, Token: item.Token, Role: role})
+	}
+	normalized, err := control.NormalizeTokenRules(c.Admin.Token, rules)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return normalized, nil
+}
+
+// AdminPrimaryToken 返回可复用于 pprof 等旁路监听的 token。
+//
+// 优先旧 admin.token；否则取第一条 owner 规则。没有 owner token 时返回空，
+// 旁路监听必须显式配置自己的 token。
+func (c *Config) AdminPrimaryToken() string {
+	if c.Admin.Token != "" {
+		return c.Admin.Token
+	}
+	return c.firstToken(func(role control.Role) bool { return role == control.RoleOwner })
+}
+
+// AdminOperatorToken 返回本机 CLI（如 remilia drain）可用的第一条 token。
+//
+// 优先旧 admin.token；否则取第一条 operator/owner 规则。没有合适 token 时
+// 返回空，CLI 必须显式传 --token。
+func (c *Config) AdminOperatorToken() string {
+	if c.Admin.Token != "" {
+		return c.Admin.Token
+	}
+	return c.firstToken(func(role control.Role) bool { return role.Allows(control.RoleOperator) })
+}
+
+func (c *Config) firstToken(match func(control.Role) bool) string {
+	for _, rule := range c.Admin.Tokens {
+		role, err := control.ParseRole(rule.Role)
+		if err != nil || !match(role) {
+			continue
+		}
+		if rule.Token != "" {
+			return rule.Token
+		}
+	}
+	return ""
 }
 
 // PlacementConfig 是节点放置策略配置（#236）。
@@ -919,6 +989,17 @@ func (c *Config) applyDefaults() {
 	if c.Observability.CoreDump.Enabled && c.Observability.CoreDump.Dir == "" {
 		c.Observability.CoreDump.Dir = filepath.Join("data", "coredump")
 	}
+	if c.Admin.Listen != "" {
+		if c.Admin.AuditPath == "" {
+			c.Admin.AuditPath = filepath.Join("data", "admin-audit.jsonl")
+		}
+		if c.Admin.IdempotencyPath == "" {
+			c.Admin.IdempotencyPath = filepath.Join("data", "admin-idempotency.json")
+		}
+		if c.Admin.IdempotencyTTL == "" {
+			c.Admin.IdempotencyTTL = "24h"
+		}
+	}
 }
 
 // PluginAliases 把历史配置名映射到插件 manifest 名（#285）。
@@ -1200,13 +1281,8 @@ func (c *Config) validate() error {
 	if err := c.PluginTrust.Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	if c.Admin.Token != "" && c.Admin.Listen == "" {
-		return errors.New("config: admin.token requires admin.listen")
-	}
-	// #285：把 control.New 的公开监听 token 规则前移到配置校验，
-	// 让 --check 能在启动前拒绝 0.0.0.0/:port 等无 token 的 admin 监听。
-	if c.Admin.Listen != "" && c.Admin.Token == "" && !control.IsLoopbackListen(c.Admin.Listen) {
-		return fmt.Errorf("config: admin.token is required when admin.listen %q is not loopback", c.Admin.Listen)
+	if err := c.validateAdmin(); err != nil {
+		return err
 	}
 	if err := c.validateLogging(); err != nil {
 		return err
@@ -1227,6 +1303,39 @@ func (c *Config) validate() error {
 	}
 	if err := c.validateEgress(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateAdmin 校验 admin.token/tokens、审计与幂等配置（#187）。
+//
+// 与 control.New 使用同一套 token 规则校验；public 监听必须至少配置一个 token，
+// 回环监听允许省略 token（沿用旧的本地免鉴权模式）。
+func (c *Config) validateAdmin() error {
+	rules, err := c.AdminTokenRules()
+	if err != nil {
+		return err
+	}
+	if (c.Admin.Token != "" || len(c.Admin.Tokens) > 0) && c.Admin.Listen == "" {
+		return errors.New("config: admin.token/admin.tokens require admin.listen")
+	}
+	if c.Admin.Listen == "" {
+		if c.Admin.AuditPath != "" || c.Admin.IdempotencyPath != "" || c.Admin.IdempotencyTTL != "" {
+			return errors.New("config: admin.audit_path/admin.idempotency_path require admin.listen")
+		}
+		return nil
+	}
+	if len(rules) == 0 && !control.IsLoopbackListen(c.Admin.Listen) {
+		return fmt.Errorf("config: admin.token or admin.tokens is required when admin.listen %q is not loopback", c.Admin.Listen)
+	}
+	if c.Admin.IdempotencyTTL != "" {
+		ttl, err := time.ParseDuration(c.Admin.IdempotencyTTL)
+		if err != nil {
+			return fmt.Errorf("config: admin.idempotency_ttl: %w", err)
+		}
+		if ttl <= 0 {
+			return errors.New("config: admin.idempotency_ttl must be > 0")
+		}
 	}
 	return nil
 }
@@ -1394,7 +1503,7 @@ func (c *Config) validateObservability() error {
 		}
 		token := pp.Token
 		if token == "" {
-			token = c.Admin.Token
+			token = c.AdminPrimaryToken()
 		}
 		// 与 admin 一致：pprof 默认只允许回环监听；对外监听必须显式配置 token。
 		if token == "" && !isLoopbackListenAddr(addr) {

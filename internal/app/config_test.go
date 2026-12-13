@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -226,5 +227,232 @@ accounts:
 	}
 	if parsed.Logging != fromFile.Logging || parsed.Reload != fromFile.Reload {
 		t.Fatalf("ParseConfig/ LoadConfig mismatch: %+v vs %+v", parsed, fromFile)
+	}
+}
+
+// adminBaseConfig 是一份最小的可校验账号配置；admin 测试在其后追加 admin 段。
+const adminBaseConfig = `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+
+func TestLoadConfigAdminDefaults(t *testing.T) {
+	cfg, err := LoadConfig(writeConfigFile(t, adminBaseConfig+`
+admin:
+  listen: "127.0.0.1:8090"
+`))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Admin.AuditPath != filepath.Join("data", "admin-audit.jsonl") {
+		t.Fatalf("audit_path = %q", cfg.Admin.AuditPath)
+	}
+	if cfg.Admin.IdempotencyPath != filepath.Join("data", "admin-idempotency.json") {
+		t.Fatalf("idempotency_path = %q", cfg.Admin.IdempotencyPath)
+	}
+	if cfg.Admin.IdempotencyTTL != "24h" {
+		t.Fatalf("idempotency_ttl = %q", cfg.Admin.IdempotencyTTL)
+	}
+	rules, err := cfg.AdminTokenRules()
+	if err != nil || len(rules) != 0 {
+		t.Fatalf("rules = %+v, %v", rules, err)
+	}
+
+	cfg, err = LoadConfig(writeConfigFile(t, adminBaseConfig+`
+admin:
+  listen: "127.0.0.1:8090"
+  token: "legacy"
+`))
+	if err != nil {
+		t.Fatalf("LoadConfig legacy: %v", err)
+	}
+	rules, err = cfg.AdminTokenRules()
+	if err != nil || len(rules) != 1 || rules[0].Name != "admin" || rules[0].Role != "owner" || rules[0].Token != "legacy" {
+		t.Fatalf("legacy rules = %+v, %v", rules, err)
+	}
+
+	cfg, err = LoadConfig(writeConfigFile(t, adminBaseConfig+`
+admin:
+  listen: "127.0.0.1:8090"
+  tokens:
+    - {name: readonly, token: "viewer-token"}
+`))
+	if err != nil {
+		t.Fatalf("LoadConfig tokens: %v", err)
+	}
+	rules, err = cfg.AdminTokenRules()
+	if err != nil || len(rules) != 1 || rules[0].Role != "viewer" {
+		t.Fatalf("default role rules = %+v, %v", rules, err)
+	}
+}
+
+// TestAdminPrimaryTokenFeedsPProf 确认只配置 admin.tokens 时，pprof 仍能复用
+// owner token 启动独立监听（#187）。
+func TestAdminPrimaryTokenFeedsPProf(t *testing.T) {
+	cfg, err := LoadConfig(writeConfigFile(t, adminBaseConfig+`
+admin:
+  listen: "0.0.0.0:8090"
+  tokens:
+    - {name: viewer, token: "viewer-token", role: viewer}
+    - {name: owner, token: "owner-token", role: owner}
+observability:
+  pprof:
+    enabled: true
+    listen: "0.0.0.0:8091"
+`))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.AdminPrimaryToken(); got != "owner-token" {
+		t.Fatalf("AdminPrimaryToken = %q", got)
+	}
+	if got := cfg.AdminOperatorToken(); got != "owner-token" {
+		t.Fatalf("AdminOperatorToken = %q", got)
+	}
+
+	_, err = LoadConfig(writeConfigFile(t, adminBaseConfig+`
+admin:
+  listen: "0.0.0.0:8090"
+  tokens:
+    - {name: viewer, token: "viewer-token", role: viewer}
+observability:
+  pprof:
+    enabled: true
+    listen: "0.0.0.0:8091"
+`))
+	if err == nil {
+		t.Fatal("pprof without an owner token should fail on non-loopback listen")
+	}
+}
+
+// TestAdminTokenRulesFeedControl 确认配置层输出的规则可以直接交给 control.New，
+// 不会因为旧 token 被规范化两次而触发重复规则错误（#187）。
+func TestAdminTokenRulesFeedControl(t *testing.T) {
+	cfg, err := LoadConfig(writeConfigFile(t, adminBaseConfig+`
+admin:
+  listen: "127.0.0.1:8090"
+  token: "legacy-owner"
+  tokens:
+    - {name: viewer, token: "viewer-token", role: viewer}
+`))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	rules, err := cfg.AdminTokenRules()
+	if err != nil {
+		t.Fatalf("AdminTokenRules: %v", err)
+	}
+	server, err := control.New(control.Config{
+		Node: "node-test", Addr: "127.0.0.1:0", Tokens: rules,
+	})
+	if err != nil {
+		t.Fatalf("control.New: %v", err)
+	}
+	if server == nil {
+		t.Fatal("nil server")
+	}
+}
+
+func TestLoadConfigAdminValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{
+			name: "token without listen",
+			body: adminBaseConfig + `
+admin: {token: "secret"}
+`,
+		},
+		{
+			name: "audit path without listen",
+			body: adminBaseConfig + `
+admin: {audit_path: "data/audit.jsonl"}
+`,
+		},
+		{
+			name: "public listen without token",
+			body: adminBaseConfig + `
+admin: {listen: "0.0.0.0:8090"}
+`,
+		},
+		{
+			name: "public listen with named token",
+			body: adminBaseConfig + `
+admin:
+  listen: "0.0.0.0:8090"
+  tokens:
+    - {name: viewer-bot, token: "v", role: viewer}
+`,
+			ok: true,
+		},
+		{
+			name: "duplicate token names",
+			body: adminBaseConfig + `
+admin:
+  listen: "127.0.0.1:8090"
+  tokens:
+    - {name: a, token: "one", role: viewer}
+    - {name: a, token: "two", role: operator}
+`,
+		},
+		{
+			name: "duplicate secret",
+			body: adminBaseConfig + `
+admin:
+  listen: "127.0.0.1:8090"
+  tokens:
+    - {name: a, token: "same", role: viewer}
+    - {name: b, token: "same", role: operator}
+`,
+		},
+		{
+			name: "legacy duplicate secret",
+			body: adminBaseConfig + `
+admin:
+  listen: "127.0.0.1:8090"
+  token: "legacy"
+  tokens:
+    - {name: ops, token: "legacy", role: operator}
+`,
+		},
+		{
+			name: "invalid role",
+			body: adminBaseConfig + `
+admin:
+  listen: "127.0.0.1:8090"
+  tokens:
+    - {name: ops, token: "ops", role: admin}
+`,
+		},
+		{
+			name: "zero idempotency ttl",
+			body: adminBaseConfig + `
+admin:
+  listen: "127.0.0.1:8090"
+  idempotency_ttl: "0s"
+`,
+		},
+		{
+			name: "invalid idempotency ttl",
+			body: adminBaseConfig + `
+admin:
+  listen: "127.0.0.1:8090"
+  idempotency_ttl: "soon"
+`,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfigFile(t, tt.body))
+			if tt.ok && err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if !tt.ok && err == nil {
+				t.Fatal("LoadConfig should fail")
+			}
+		})
 	}
 }

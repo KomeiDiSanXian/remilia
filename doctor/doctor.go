@@ -160,6 +160,8 @@ type LeaseBackend struct {
 type AdminConfig struct {
 	Listen string
 	Token  string
+	// Tokens 是命名 token 规则数量（#187）；只用于判断是否配置了鉴权。
+	Tokens int
 }
 
 // Account 是参与检查的账号视图。

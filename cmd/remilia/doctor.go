@@ -166,7 +166,7 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 			Username: cfg.HA.Lease.Username,
 			Password: cfg.HA.Lease.Password,
 		},
-		Admin:   doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token},
+		Admin:   doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
 		Plugins: cfg.Plugins,
 	}
 	for _, account := range cfg.Accounts {

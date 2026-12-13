@@ -748,10 +748,11 @@ func (s *session) checkAdmin(context.Context) Check {
 	}
 	listen := strings.TrimSpace(s.cfg.Admin.Listen)
 	token := s.cfg.Admin.Token
+	hasToken := token != "" || s.cfg.Admin.Tokens > 0
 	if listen == "" {
-		if token != "" {
-			check := failCheck("admin.token is set but admin.listen is empty")
-			check.Hint = "set admin.listen or remove admin.token"
+		if hasToken {
+			check := failCheck("admin.token/admin.tokens is set but admin.listen is empty")
+			check.Hint = "set admin.listen or remove admin.token/admin.tokens"
 			return check
 		}
 		return skipCheck("admin API is disabled (admin.listen is empty)")
@@ -763,15 +764,15 @@ func (s *session) checkAdmin(context.Context) Check {
 		return check
 	}
 	loopback := isLoopbackHost(host)
-	details := map[string]any{"listen": listen, "loopback": loopback, "token_set": token != ""}
-	if token == "" && !loopback {
-		check := failCheck("admin.listen %q is not loopback but admin.token is empty", listen)
-		check.Hint = "bind 127.0.0.1/localhost or set admin.token; control.New rejects this at startup"
+	details := map[string]any{"listen": listen, "loopback": loopback, "token_set": hasToken, "token_rules": s.cfg.Admin.Tokens}
+	if !hasToken && !loopback {
+		check := failCheck("admin.listen %q is not loopback but admin.token/admin.tokens is empty", listen)
+		check.Hint = "bind 127.0.0.1/localhost or set admin.token/admin.tokens; control.New rejects this at startup"
 		check.Details = details
 		return check
 	}
 	check := passCheck("admin listen/token rule is valid")
-	if token == "" {
+	if !hasToken {
 		check.Message = "admin listen/token rule is valid (loopback without token)"
 	}
 	check.Details = details

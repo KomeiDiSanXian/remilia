@@ -1,57 +1,82 @@
 # v2 管理 API
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
 
-v2 的 admin 默认是**只读控制面**：查看账号/租约/分片、健康与 Prometheus 指标。唯一的写操作是
-账号 drain（#236）；配置修改、插件启停和 Dashboard 仍属于 #187。
+v2 的 admin 提供只读视图：查看账号/租约/分片、健康与 Prometheus 指标。
+自 #187 起，同一 listener 还提供受 RBAC 保护的运维写端点（插件 reload/enable/disable、
+FSM 取消、任务 run/cancel、账号 drain、owner-only 配置热重载）以及审计查询。
+端点细节、幂等与审计语义见 [v2 写 API 与 RBAC](WRITE_API.md)。
 
 ## 启用
 
 ```yaml
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭
-  token: ""                  # 非空时要求 Authorization: Bearer <token>
+  token: ""                  # 非空时要求 Authorization: Bearer <token>；等价于 owner
+  # tokens:                  # 可选：命名 token + RBAC（#187）
+  #   - {name: viewer,   token: "viewer-token",   role: viewer}
+  #   - {name: operator, token: "operator-token", role: operator}
+  #   - {name: owner,    token: "owner-token",    role: owner}
+  # audit_path: "data/admin-audit.jsonl"
+  # idempotency_path: "data/admin-idempotency.json"
+  # idempotency_ttl: 24h
 ```
 
 - `admin.listen` 为空时不启动 admin/metrics。
-- 绑定非回环地址时必须设置 `admin.token`，否则启动会被拒绝。
-- `token` 为空且只绑定回环时，管理面不鉴权；不要把它暴露到公网。
-- `/healthz`、`/readyz` 始终公开；其余路径在设置 token 后要求 Bearer。
+- 绑定非回环地址时必须设置 `admin.token` 或至少一个 `admin.tokens`，否则启动会被拒绝。
+- 未配置任何 token 且只绑定回环时，管理面不鉴权（本地 owner 模式）；不要把它暴露到公网。
+- `/healthz`、`/readyz` 始终公开；其余路径在配置 token 后要求 Bearer。
+- 单 token 配置保持向后兼容：`admin.token` 是一条 owner 规则。
 
 ## 端点
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/healthz` | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit`、`config_reload` |
-| GET | `/readyz` | 就绪；账号未 ready 或跨 scope 依赖 stale 时返回 503 |
-| GET | `/api/v1/accounts` | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
-| GET | `/api/v1/leases` | 租约视图 |
-| GET | `/api/v1/shards` | 每个账号的 source 分片视图 |
-| GET | `/api/v1/doctor` | 启动前自检报告（离线安全子集）；存在 `fail` 时返回 503 |
-| POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | 触发账号 drain（#236）；200/409/408/500，写审计日志 |
-| GET | `/metrics` | Prometheus 文本 |
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| GET | `/healthz` | 公开 | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit`、`config_reload` |
+| GET | `/readyz` | 公开 | 就绪；账号未 ready 或跨 scope 依赖 stale 时返回 503 |
+| GET | `/api/v1/accounts` | viewer | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
+| GET | `/api/v1/leases` | viewer | 租约视图 |
+| GET | `/api/v1/shards` | viewer | 每个账号的 source 分片视图 |
+| GET | `/api/v1/doctor` | viewer | 启动前自检报告（离线安全子集）；存在 `fail` 时返回 503 |
+| GET | `/api/v1/logs` | viewer | 审计查询（`actor`/`action`/`result`/`since`/`until`/`limit`） |
+| POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 触发账号 drain（#236）；200/409/408/500 |
+| POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
+| POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消 FSM 会话 |
+| POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
+| POST | `/api/v1/config/reload` | owner | 重新读取配置；仅应用可热加载子集 |
+| GET | `/metrics` | viewer | Prometheus 文本 |
 
 `/api/v1/doctor` 在未配置 `Doctor` 处理器时不存在（404）。报告结构、检查项与脱敏规则见
 [启动前自检（doctor）](DOCTOR.md)。drain 的顺序、重复窗口与滚动升级步骤见
-[账号 drain 与滚动升级](../04-operations/DRAIN.md)。
+[账号 drain 与滚动升级](../04-operations/DRAIN.md)。写端点的请求/响应格式、RBAC 矩阵、
+`Idempotency-Key`、审计与脱敏规则见[写 API 与 RBAC](WRITE_API.md)。
 
 `/healthz` 在启用配置监听的进程里还会返回 `config_reload`（`enabled`、
 `last_attempt`、`last_success`、`restart_required`、`error`）。它只用于观测：失败的
 热加载不会改变 `/readyz`。字段与语义见[配置热加载与日志配置](CONFIG_RELOAD.md)。
 
-不存在 `/api/v1/version`，也不存在 v1 的 bots/plugins/platforms/config/auditlog/RBAC/FSM/scheduler 写端点。
+不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
+v2 等价能力以本文与 [写 API](WRITE_API.md) 为准，未实现的能力（如持久化配置写入）
+继续由 #187 跟踪。
 
 ## 示例
 
 ```bash
 curl -s http://127.0.0.1:8090/healthz
 curl -s http://127.0.0.1:8090/readyz
-curl -s http://127.0.0.1:8090/api/v1/accounts
-curl -s http://127.0.0.1:8090/api/v1/leases
-curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/metrics
-curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/api/v1/doctor
-curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/accounts
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/leases
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/metrics
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/doctor
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
   http://127.0.0.1:8090/api/v1/accounts/default/onebot/10001/drain
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  "http://127.0.0.1:8090/api/v1/plugins/antispam/disable?account=default/onebot/10001"
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  http://127.0.0.1:8090/api/v1/config/reload
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
+  "http://127.0.0.1:8090/api/v1/logs?action=plugin.disable&limit=20"
 ```
 
 Windows PowerShell：
@@ -59,6 +84,10 @@ Windows PowerShell：
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8090/api/v1/accounts
 Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:REMILIA_ADMIN_TOKEN" } http://127.0.0.1:8090/metrics
+Invoke-RestMethod -Method Post -Headers @{
+  Authorization = "Bearer $env:REMILIA_ADMIN_OPERATOR"
+  "Idempotency-Key" = [guid]::NewGuid().ToString()
+} "http://127.0.0.1:8090/api/v1/plugins/antispam/disable?account=default/onebot/10001"
 ```
 
 ## `/api/v1/accounts` 关键字段
@@ -97,4 +126,6 @@ label 为 `node/tenant/platform/account`（按指标而定）。`version` 与 `d
 
 - [v2 快速开始](../v2/getting-started.md)
 - [v2 运维与故障排查](V2_TROUBLESHOOTING.md)
-- 写 API / Dashboard：[#187](https://github.com/KomeiDiSanXian/remilia/issues/187)
+- [v2 写 API 与 RBAC](WRITE_API.md)
+- [账号 drain 与滚动升级](../04-operations/DRAIN.md)
+- 管理面后续工作（配置持久化写入、GUI 客户端）：[#187](https://github.com/KomeiDiSanXian/remilia/issues/187)

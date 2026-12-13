@@ -38,6 +38,12 @@ const (
 // errSessionConflict 表示会话在多次 CAS 重试内持续被并发修改。
 var errSessionConflict = errors.New("fsm: session changed concurrently")
 
+// ErrUnknownMachine 表示会话机未注册（admin 写 API 用它映射 404，#187）。
+var ErrUnknownMachine = errors.New("fsm: unknown machine")
+
+// ErrInvalidSessionRef 表示取消会话时 machine/chat/user 组合非法（映射 400）。
+var ErrInvalidSessionRef = errors.New("fsm: invalid session ref")
+
 // Scope 决定会话按用户还是按会话（群/频道）隔离。
 type Scope string
 
@@ -680,6 +686,58 @@ func (m *Manager) Sessions(ctx context.Context, machine string) ([]string, error
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// Cancel 结束指定 machine/chat/user 的活动会话（#187）。
+//
+// 它不走事件路径，而是直接读取 store 中的当前会话并按 Generation 做 CAS，
+// 因此 admin 可以在没有 engine.Context 的情况下取消会话。返回 false 表示
+// 没有活动会话（已结束、已过期或从未开始）；未知 machine 返回
+// ErrUnknownMachine。userID 对 chat-scope 会话被忽略。
+func (m *Manager) Cancel(ctx context.Context, machine, chatID, userID string) (bool, error) {
+	def, ok := m.definition(machine)
+	if !ok {
+		return false, fmt.Errorf("%w: %q", ErrUnknownMachine, machine)
+	}
+	if strings.TrimSpace(chatID) == "" {
+		return false, fmt.Errorf("%w: chat id is required", ErrInvalidSessionRef)
+	}
+	if def.Scope == ScopeUser && strings.TrimSpace(userID) == "" {
+		return false, fmt.Errorf("%w: sender id is required", ErrInvalidSessionRef)
+	}
+	k := sessionKeyRaw(def.Name, def.Scope, chatID, userID)
+	raw, err := m.store.Get(ctx, namespace, k)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			m.cacheDelete(k)
+			return false, nil
+		}
+		return false, err
+	}
+	var session Session
+	if err := jsonx.Unmarshal(raw, &session); err != nil {
+		return false, fmt.Errorf("fsm: decode session: %w", err)
+	}
+	if session.Machine != def.Name {
+		return false, errors.New("fsm: session machine mismatch")
+	}
+	tomb, err := m.tombstoneGen(ctx, k)
+	if err != nil {
+		return false, err
+	}
+	// 墓碑代数不低于当前会话时，会话已经结束（可能是另一个 Manager 写的）。
+	if tomb > 0 && tomb >= session.Generation {
+		m.cacheDelete(k)
+		return false, nil
+	}
+	if err := m.End(ctx, &session); err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			// 并发 End/过期：目标状态已达成。
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func key(s *Session) string { return sessionKeyRaw(s.Machine, s.Scope, s.ChatID, s.UserID) }

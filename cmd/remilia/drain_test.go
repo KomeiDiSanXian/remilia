@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -106,5 +109,46 @@ func TestRunDrainCommandFailure(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "account not owned") {
 		t.Fatalf("stderr = %s", stderr.String())
+	}
+}
+
+func TestRunDrainCommandUsesNamedOperatorToken(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		raw, _ := jsonx.Marshal(control.DrainResponse{
+			Account: account,
+			Result:  runtime.DrainResult{Account: account, Phase: runtime.DrainPhaseStopped},
+		})
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := fmt.Sprintf(`
+admin:
+  listen: %q
+  tokens:
+    - {name: viewer, token: "viewer-token", role: viewer}
+    - {name: operator, token: "operator-token", role: operator}
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`, strings.TrimPrefix(srv.URL, "http://"))
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runDrainCommand([]string{
+		"-config", path,
+		"-account", "t/p/a",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if gotAuth != "Bearer operator-token" {
+		t.Fatalf("authorization = %q", gotAuth)
 	}
 }

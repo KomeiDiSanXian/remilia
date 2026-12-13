@@ -382,13 +382,16 @@ func run() error {
 		}()
 	}
 	resolver := plugin.Resolvers{nodeHost, clusterResolver}
+	// #187：账号级插件 Host/FSM/Scheduler 在 buildRuntime 中构造；用节点级注册表
+	// 把它们接到 admin 写 API，control 仍然只看到窄回调。
+	nodeAdmin := app.NewAdmin()
 
 	factory := func(account identity.AccountRef) (*runtime.Runtime, error) {
 		ac, ok := byKey[account.Key()]
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -422,6 +425,33 @@ func run() error {
 	var admin *control.Server
 	pprofOnAdmin := cfg.Observability.PProf.Enabled && cfg.Observability.PProf.Listen == cfg.Admin.Listen
 	if cfg.Admin.Listen != "" {
+		tokens, tokenErr := cfg.AdminTokenRules()
+		if tokenErr != nil {
+			_ = mgr.Stop(context.Background())
+			return tokenErr
+		}
+		var auditStore control.AuditStore
+		if cfg.Admin.AuditPath != "" {
+			auditLog, err := control.OpenFileAuditLog(cfg.Admin.AuditPath)
+			if err != nil {
+				// 审计不可写不应让节点无法启动；此时退回标准日志，并在启动日志里告警。
+				log.Printf("[warn] admin audit disabled: %v", err)
+			} else {
+				auditStore = auditLog
+				defer func() { _ = auditLog.Close() }()
+				log.Printf("[remilia] admin audit log: %s", cfg.Admin.AuditPath)
+			}
+		}
+		var idempotency control.IdempotencyStore = control.NewMemoryIdempotencyStore(duration(cfg.Admin.IdempotencyTTL))
+		if cfg.Admin.IdempotencyPath != "" {
+			store, storeErr := control.OpenFileIdempotencyStore(cfg.Admin.IdempotencyPath, duration(cfg.Admin.IdempotencyTTL))
+			if storeErr != nil {
+				log.Printf("[warn] admin idempotency using memory store: %v", storeErr)
+			} else {
+				idempotency = store
+				log.Printf("[remilia] admin idempotency store: %s (ttl=%s)", cfg.Admin.IdempotencyPath, duration(cfg.Admin.IdempotencyTTL))
+			}
+		}
 		admin, err = control.New(control.Config{
 			Node:                cfg.Node.ID,
 			Version:             resolvedDistributionVersion(),
@@ -429,11 +459,17 @@ func run() error {
 			FrameworkVersion:    frameworkVersion,
 			Commit:              commit,
 			Addr:                cfg.Admin.Listen,
-			Token:               cfg.Admin.Token,
+			Tokens:              tokens,
 			Accounts:            mgr.Status,
 			Drains:              mgr.DrainMetrics,
 			Drain:               mgr.Drain,
 			DrainTimeout:        30 * time.Second,
+			AuditStore:          auditStore,
+			Idempotency:         idempotency,
+			Plugins:             nodeAdmin.Plugins,
+			FSMCancel:           nodeAdmin.FSMCancel,
+			JobAction:           nodeAdmin.JobAction,
+			ConfigReload:        reloader.ReloadNow,
 			Ready:               readyFunc(mgr),
 			PProf:               pprofOnAdmin,
 			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
@@ -455,7 +491,7 @@ func run() error {
 	if cfg.Observability.PProf.Enabled && !pprofOnAdmin {
 		token := cfg.Observability.PProf.Token
 		if token == "" {
-			token = cfg.Admin.Token
+			token = cfg.AdminPrimaryToken()
 		}
 		pprofSrv, err = control.NewPProf(control.PProfConfig{
 			Addr:  cfg.Observability.PProf.Listen,
@@ -592,7 +628,7 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin) (*runtime.Runtime, error) {
 	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
 		Registry: registry,
 		Resolver: resolver,
@@ -604,6 +640,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Media:    mediaCache,
 		Identity: identityManager,
 		Egress:   egress,
+		Admin:    admin,
 	}, app.RuntimeOptions{})
 }
 

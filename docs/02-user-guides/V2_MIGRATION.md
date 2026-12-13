@@ -215,7 +215,8 @@ ha:
 - ACL：已支持 `disabled`/`blacklist`/`whitelist` 三种模式；v1 白名单账号迁移后
   保持白名单，未列出用户被拒绝（#165）。
 - 已知问题：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
-- admin API 只读；没有配置热更新、灰度 API、Dashboard。
+- admin API 提供只读视图与受 RBAC 保护的运维写端点（#187）；不提供
+  Dashboard/Desktop/Android GUI，配置持久化写入仍待实现（见 [写 API](WRITE_API.md)）。
 - config 热重载、tracing/pprof/coredump 仍未移植。
 - 当前没有 v2 正式 tag；发布产物在 `remilia-v2.0.0` 之后可用，现阶段从源码运行。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
