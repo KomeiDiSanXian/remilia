@@ -127,6 +127,9 @@ func (m *Matcher) Permissions(permissions ...string) *Matcher {
 }
 
 // Block 表示执行后停止后续 matcher（类似 v1 的 SetBlock）。
+//
+// #307：拒绝路径同样生效——权限不足并执行 OnDenied 后立即停止路由，
+// 不会继续尝试同一命令的后续 matcher。
 func (m *Matcher) Block() *Matcher {
 	m.block = true
 	return m

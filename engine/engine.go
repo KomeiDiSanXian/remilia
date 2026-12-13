@@ -682,6 +682,11 @@ func (e *Engine) pruneExpired(state *engineState) *engineState {
 // 修复 #226：每个命中的 matcher 都拿到一份按自己身份准备过的 Context 副本
 // （HandlerID/Command/Args/Definition 独立，ext 通过共享指针保持事件级可见），
 // 规则也在这份副本上执行，不再看到上一个 matcher 的视图。
+//
+// #307：Block 在允许与拒绝两条路径上语义一致。权限不足时先执行 OnDenied
+// （若已配置且赢得 Once 执行权），随后同样终止候选循环；否则同一命令的
+// 后续 matcher 会再发一次拒绝回复，甚至以无需权限的 fallback 绕过 Block。
+// 未配置 OnDenied 时拒绝同样终止路由（静默），但仍不消耗 Once 机会。
 func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 	state := e.state.Load().(*engineState)
 	if len(state.matchers) == 0 {
@@ -731,6 +736,11 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 					if m.once {
 						e.detach(m)
 					}
+				}
+				// #307：拒绝路径与允许路径保持一致，Block 的 matcher 在拒绝处理
+				// 结束后停止路由，避免躲过权限检查的 fallback 或重复拒绝回复。
+				if m.block {
+					break
 				}
 				continue
 			}
