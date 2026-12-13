@@ -152,7 +152,7 @@ func (a *Adapter) ListMaterials(ctx context.Context) ([]transport.Material, erro
 	}
 	var out []transport.Material
 	cursor := ""
-	for page := 0; page < maxMaterialPages; page++ {
+	for range maxMaterialPages {
 		path := "/v2/media-images?limit=" + fmt.Sprint(materialPageLimit)
 		if cursor != "" {
 			path += "&cursor=" + url.QueryEscape(cursor)

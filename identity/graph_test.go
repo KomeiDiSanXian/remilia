@@ -147,7 +147,7 @@ func TestGraphConcurrentLink(t *testing.T) {
 	const workers = 32
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -169,7 +169,7 @@ func TestGraphConcurrentLink(t *testing.T) {
 	if len(got.Links) != workers+1 {
 		t.Fatalf("links = %d, want %d", len(got.Links), workers+1)
 	}
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		link := testLink("telegram", fmt.Sprintf("bot-%d", i), fmt.Sprintf("uid-%d", i))
 		resolved, ok, err := g.Resolve(ctx, "t", link.Platform, link.Account, link.UID)
 		if err != nil || !ok || resolved.ID != user.ID {
@@ -183,14 +183,14 @@ func TestGraphConcurrentContestedLink(t *testing.T) {
 	g := NewStoreGraph(state.NewMemory(), "t")
 	const workers = 8
 	targets := make([]User, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		targets[i] = mustLink(t, g, "t", "", testLink("telegram", fmt.Sprintf("bot-%d", i), "owner"))
 	}
 	contested := testLink("qq", "10001", "111")
 
 	var wg sync.WaitGroup
 	results := make(chan error, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()

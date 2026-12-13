@@ -24,7 +24,7 @@ func TestChatRunnerSerialPerChat(t *testing.T) {
 		return nil
 	}), 8, nil)
 
-	for i := uint64(0); i < 5; i++ {
+	for i := range uint64(5) {
 		if err := set.Submit(ctx, chatEvent("a", i)); err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
@@ -60,7 +60,7 @@ func TestChatRunnerParallelAcrossChats(t *testing.T) {
 	if err := set.Submit(ctx, chatEvent("b", 1)); err != nil {
 		t.Fatalf("Submit b: %v", err)
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case <-started:
 		case <-time.After(time.Second):

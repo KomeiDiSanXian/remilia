@@ -86,10 +86,7 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	if key == "" {
 		return lease.Lease{}, errors.New("etcdlease: empty key")
 	}
-	seconds := int64((ttl + time.Second - 1) / time.Second)
-	if seconds < 1 {
-		seconds = 1
-	}
+	seconds := max(int64((ttl+time.Second-1)/time.Second), 1)
 	grant, err := a.client.Grant(ctx, seconds)
 	if err != nil {
 		return lease.Lease{}, fmt.Errorf("etcdlease: grant: %w", err)

@@ -31,9 +31,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -700,10 +701,7 @@ func (w *WAL) compactIfNeededLocked() error {
 	if reclaimable == 0 || reclaimable < w.compactBytes {
 		return nil
 	}
-	live := w.logBytes - reclaimable
-	if live < 0 {
-		live = 0
-	}
+	live := max(w.logBytes-reclaimable, 0)
 	if reclaimable < live {
 		return nil
 	}
@@ -1037,7 +1035,7 @@ func (w *WAL) writeCommit(seq uint64, committed uint64, extra uint64) error {
 	if extra > seq {
 		done = append(done, extra)
 	}
-	sort.Slice(done, func(i, j int) bool { return done[i] < done[j] })
+	slices.Sort(done)
 	data, err := jsonx.Marshal(commitState{Seq: seq, Next: w.nextSeq, Done: done, Committed: committed})
 	if err != nil {
 		return fmt.Errorf("wal: encode commit: %w", err)
@@ -1121,9 +1119,7 @@ func cloneDelivery(d transport.Delivery) transport.Delivery {
 	c.Raw.Payload = append([]byte(nil), d.Raw.Payload...)
 	if d.Raw.Headers != nil {
 		c.Raw.Headers = make(map[string]string, len(d.Raw.Headers))
-		for k, v := range d.Raw.Headers {
-			c.Raw.Headers[k] = v
-		}
+		maps.Copy(c.Raw.Headers, d.Raw.Headers)
 	}
 	if d.Cursor != nil {
 		cursor := *d.Cursor

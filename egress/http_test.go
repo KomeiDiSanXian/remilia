@@ -258,7 +258,7 @@ func TestBlockedHTTPReceiverDoesNotBlockPublisher(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	start := time.Now()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {

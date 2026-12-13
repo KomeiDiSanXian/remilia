@@ -189,8 +189,7 @@ func TestEventBridgeGuestErrorDoesNotStopLaterEvents(t *testing.T) {
 	if !errors.Is(err, ErrGuest) {
 		t.Fatalf("first Process = %v, want ErrGuest", err)
 	}
-	var handlerErr *engine.HandlerError
-	if !errors.As(err, &handlerErr) {
+	if _, ok := errors.AsType[*engine.HandlerError](err); !ok {
 		t.Fatalf("first Process = %v, want *engine.HandlerError", err)
 	}
 	if !strings.Contains(err.Error(), "boom") {

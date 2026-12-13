@@ -96,7 +96,7 @@ func (g *StoreGraph) Link(ctx context.Context, tenant, userID string, link Link)
 	}
 	link = g.stampLink(link)
 
-	for attempt := 0; attempt < linkAttempts; attempt++ {
+	for range linkAttempts {
 		owner, found, err := g.indexOwner(ctx, link)
 		if err != nil {
 			return User{}, err
@@ -176,7 +176,7 @@ func (g *StoreGraph) attachLink(ctx context.Context, userID string, link Link, c
 		}
 		return user, nil
 	}
-	for attempt := 0; attempt < linkAttempts; attempt++ {
+	for range linkAttempts {
 		raw, err := g.store.Get(ctx, namespace, userKey(userID))
 		if errors.Is(err, state.ErrNotFound) {
 			return User{}, fmt.Errorf("%w: %s", ErrUserNotFound, userID)
@@ -216,7 +216,7 @@ func (g *StoreGraph) Unlink(ctx context.Context, tenant, userID string, link Lin
 	if err := g.checkTenant(tenant); err != nil {
 		return User{}, err
 	}
-	for attempt := 0; attempt < linkAttempts; attempt++ {
+	for range linkAttempts {
 		raw, err := g.store.Get(ctx, namespace, userKey(userID))
 		if errors.Is(err, state.ErrNotFound) {
 			return User{}, fmt.Errorf("%w: %s", ErrUserNotFound, userID)
@@ -359,7 +359,7 @@ func (g *StoreGraph) Erase(ctx context.Context, tenant, userID string) error {
 	if err := g.checkTenant(tenant); err != nil {
 		return err
 	}
-	for attempt := 0; attempt < linkAttempts; attempt++ {
+	for range linkAttempts {
 		raw, err := g.store.Get(ctx, namespace, userKey(userID))
 		if errors.Is(err, state.ErrNotFound) {
 			return nil

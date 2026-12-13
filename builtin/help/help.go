@@ -4,6 +4,7 @@ package help
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -82,10 +83,8 @@ func find(infos []engine.CommandInfo, name string) (engine.CommandInfo, bool) {
 		if info.Name == name {
 			return info, true
 		}
-		for _, alias := range info.Aliases {
-			if alias == name {
-				return info, true
-			}
+		if slices.Contains(info.Aliases, name) {
+			return info, true
 		}
 	}
 	return engine.CommandInfo{}, false
@@ -202,15 +201,16 @@ func usageOf(info engine.CommandInfo) string {
 	if info.Usage != "" {
 		return info.Usage
 	}
-	usage := info.Prefix + info.Name
+	var usage strings.Builder
+	usage.WriteString(info.Prefix + info.Name)
 	for _, arg := range info.Arguments {
 		if arg.Required {
-			usage += " <" + arg.Name + ">"
+			usage.WriteString(" <" + arg.Name + ">")
 		} else {
-			usage += " [" + arg.Name + "]"
+			usage.WriteString(" [" + arg.Name + "]")
 		}
 	}
-	return usage
+	return usage.String()
 }
 
 func argTypeLabel(t command.ArgType) string {

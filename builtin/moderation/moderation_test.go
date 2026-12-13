@@ -2,6 +2,7 @@ package moderation
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -70,8 +71,8 @@ func newHostWithStore(t *testing.T, st state.Store) (*engine.Engine, *plugin.Hos
 // replyText 返回最后一个文本回复效果。
 func replyText(t *testing.T, effects []effect.Effect) string {
 	t.Helper()
-	for i := len(effects) - 1; i >= 0; i-- {
-		e := effects[i]
+	for _, e := range slices.Backward(effects) {
+
 		if e.Action != effect.ActionSend || len(e.Message.Segments) == 0 {
 			continue
 		}
@@ -500,7 +501,7 @@ func TestKickBanEffect(t *testing.T) {
 func TestWarningHistoryCap(t *testing.T) {
 	p := &Plugin{store: state.NewMemory()}
 	ctx := context.Background()
-	for i := 0; i < maxWarnings+5; i++ {
+	for i := range maxWarnings + 5 {
 		if _, err := p.addWarning(ctx, "g", "u2", "admin", "r"+strconv.Itoa(i)); err != nil {
 			t.Fatalf("addWarning %d: %v", i, err)
 		}
@@ -520,7 +521,7 @@ func TestWarningHistoryCap(t *testing.T) {
 // TestChatRingKeepsNewest 验证消息环回绕后仍按从新到旧返回最近 trackCapacity 条。
 func TestChatRingKeepsNewest(t *testing.T) {
 	var ring chatRing
-	for i := 0; i < trackCapacity+5; i++ {
+	for i := range trackCapacity + 5 {
 		ring.push(trackedMessage{NativeID: strconv.Itoa(i)}, time.Unix(int64(i), 0))
 	}
 	got := ring.recent()
@@ -538,7 +539,7 @@ func TestChatRingKeepsNewest(t *testing.T) {
 // TestChatRingForget 验证回绕后的消息环仍能正确删除指定消息并保持顺序。
 func TestChatRingForget(t *testing.T) {
 	var ring chatRing
-	for i := 0; i < trackCapacity+5; i++ {
+	for i := range trackCapacity + 5 {
 		ring.push(trackedMessage{NativeID: strconv.Itoa(i)}, time.Unix(int64(i), 0))
 	}
 	ring.forget(map[string]bool{strconv.Itoa(trackCapacity + 4): true, "5": true})

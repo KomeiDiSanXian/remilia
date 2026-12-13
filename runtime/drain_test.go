@@ -133,7 +133,7 @@ func TestRuntimeDrainSettlesInFlightEffects(t *testing.T) {
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if !src.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("r%d", i)), Raw: transport.RawEvent{Payload: []byte("ping")}}) {
 			t.Fatalf("push r%d failed", i)
 		}
@@ -360,7 +360,7 @@ func TestDrainHandoverFileLease(t *testing.T) {
 	if err := mgrA.Start(ctx, []identity.AccountRef{account}); err != nil {
 		t.Fatalf("Start A: %v", err)
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if !sourceA.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("a%d", i))}) {
 			t.Fatalf("push a%d failed", i)
 		}
@@ -406,7 +406,7 @@ func TestDrainHandoverFileLease(t *testing.T) {
 	}
 	waitRecorder(t, rec, 5)
 	keys := rec.keys()
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if keys[fmt.Sprintf("eff-a%d", i)] != 1 {
 			t.Fatalf("effect eff-a%d count = %d, want exactly once", i, keys[fmt.Sprintf("eff-a%d", i)])
 		}
@@ -443,7 +443,7 @@ func TestDrainDuringTraffic(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	const total = 16
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if !src.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("r%d", i))}) {
 			t.Fatalf("push r%d failed", i)
 		}
@@ -471,7 +471,7 @@ func TestDrainDuringTraffic(t *testing.T) {
 	if len(keys) != total {
 		t.Fatalf("effects = %d, want %d: %v", len(keys), total, keys)
 	}
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if keys[fmt.Sprintf("eff-r%d", i)] != 1 {
 			t.Fatalf("effect eff-r%d = %d, want 1", i, keys[fmt.Sprintf("eff-r%d", i)])
 		}

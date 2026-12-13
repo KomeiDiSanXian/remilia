@@ -84,8 +84,7 @@ func TestAcquireSameAssignerHeld(t *testing.T) {
 }
 
 func TestWatchReportsOwnerChange(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	dir := t.TempDir()
 	a := openTest(t, dir, "node-a")
 	b := openTest(t, dir, "node-b")

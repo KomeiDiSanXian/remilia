@@ -114,7 +114,7 @@ func TestListReleasesPagination(t *testing.T) {
 		var body []release
 		switch page {
 		case "1":
-			for i := 0; i < releasePageSize; i++ {
+			for range releasePageSize {
 				body = append(body, release{TagName: "v2.0.0"})
 			}
 		case "2":

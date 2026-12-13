@@ -155,8 +155,7 @@ func New(cfg Config) (*Server, error) {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
 		if err := registry.Register(c); err != nil {
-			var already prometheus.AlreadyRegisteredError
-			if !errors.As(err, &already) {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
 				return nil, fmt.Errorf("control: register runtime metrics: %w", err)
 			}
 		}
@@ -164,23 +163,20 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, registry: registry, started: time.Now(), tokens: tokens, keyLocks: make(map[string]*keyLock)}
 	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.DistributionVersion, cfg.FrameworkVersion, cfg.Commit, cfg.Accounts, cfg.Drains)
 	if err := registry.Register(collector); err != nil {
-		var already prometheus.AlreadyRegisteredError
-		if !errors.As(err, &already) {
+		if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
 			return nil, fmt.Errorf("control: register metrics: %w", err)
 		}
 	}
 	if cfg.MediaStats != nil {
 		if err := registry.Register(newMediaCollector(cfg.Node, cfg.MediaStats)); err != nil {
-			var already prometheus.AlreadyRegisteredError
-			if !errors.As(err, &already) {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
 				return nil, fmt.Errorf("control: register media metrics: %w", err)
 			}
 		}
 	}
 	if cfg.EgressStats != nil {
 		if err := registry.Register(newEgressCollector(cfg.Node, cfg.EgressStats)); err != nil {
-			var already prometheus.AlreadyRegisteredError
-			if !errors.As(err, &already) {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
 				return nil, fmt.Errorf("control: register egress metrics: %w", err)
 			}
 		}

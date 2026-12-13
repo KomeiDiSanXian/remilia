@@ -73,7 +73,8 @@ func newSatoriFixture(t *testing.T, responses map[string]string) (*Adapter, *sat
 	return a, rec
 }
 
-func patchPtr[T any](v T) *T { return &v }
+//go:fix inline
+func patchPtr[T any](v T) *T { return new(v) }
 
 // TestSatoriRoleManagement 覆盖 guild.role.* 与 guild.member.role.*，
 // 并锁定“Satori 只能表达 id/name”的降级语义。
@@ -122,7 +123,7 @@ func TestSatoriRoleManagement(t *testing.T) {
 		t.Fatalf("create params = %+v", createParams)
 	}
 
-	if err := a.UpdateGuildRole(ctx, "g1", "r1", transport.RolePatch{Name: patchPtr("renamed")}); err != nil {
+	if err := a.UpdateGuildRole(ctx, "g1", "r1", transport.RolePatch{Name: new("renamed")}); err != nil {
 		t.Fatalf("UpdateGuildRole: %v", err)
 	}
 	var updateParams struct {
@@ -142,7 +143,7 @@ func TestSatoriRoleManagement(t *testing.T) {
 	}
 
 	// 颜色/位置/权限位在 Satori 中不可表达：必须返回 ErrNotSupported，且不发请求。
-	err = a.UpdateGuildRole(ctx, "g1", "r1", transport.RolePatch{Color: patchPtr(255), Permissions: []string{"manage_messages"}})
+	err = a.UpdateGuildRole(ctx, "g1", "r1", transport.RolePatch{Color: new(255), Permissions: []string{"manage_messages"}})
 	if !errors.Is(err, transport.ErrNotSupported) {
 		t.Fatalf("UpdateGuildRole(color) err = %v, want ErrNotSupported", err)
 	}

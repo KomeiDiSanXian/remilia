@@ -38,7 +38,7 @@ func TestChatRunnerBatchYieldKeepsNoisyChatBounded(t *testing.T) {
 		return nil
 	}), ChatRunnerOptions{Workers: 1, QueueSize: 64, MaxBatch: maxBatch}, nil)
 
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		if err := set.Submit(ctx, chatEvent("noisy", uint64(i))); err != nil {
 			t.Fatalf("Submit noisy #%d: %v", i, err)
 		}
@@ -93,12 +93,12 @@ func TestChatRunnerInteractiveBoundedUnderBulkLoad(t *testing.T) {
 		t.Fatalf("Submit gate: %v", err)
 	}
 	<-started
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		if err := set.SubmitClass(ctx, qos.ClassBulk, chatEvent("bulk-"+itoa(i), uint64(i))); err != nil {
 			t.Fatalf("Submit bulk #%d: %v", i, err)
 		}
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if err := set.SubmitClass(ctx, qos.ClassInteractive, chatEvent("interactive-"+itoa(i), uint64(i))); err != nil {
 			t.Fatalf("Submit interactive #%d: %v", i, err)
 		}
@@ -172,7 +172,7 @@ func TestRuntimeQuotaReject(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer rt.Stop(ctx)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + itoa(i)), Raw: transport.RawEvent{Payload: []byte("chat")}}) {
 			t.Fatal("Push failed")
 		}
@@ -227,7 +227,7 @@ func TestRuntimeQuotaWaitDoesNotDrop(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer rt.Stop(ctx)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + itoa(i)), Raw: transport.RawEvent{Payload: []byte("chat")}}) {
 			t.Fatal("Push failed")
 		}

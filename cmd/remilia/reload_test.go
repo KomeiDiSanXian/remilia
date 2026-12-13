@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -300,8 +301,7 @@ func TestConfigReloaderWatcherAppliesFileChange(t *testing.T) {
 	}
 	rec := &loggingRecorder{}
 	r := newTestReloader(t, path, parseBody(t, initial), rec, 5*time.Millisecond)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	r.Start(ctx)
 	defer r.Close()
 
@@ -357,8 +357,7 @@ func TestConfigReloaderDebouncesRapidWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newConfigReloader: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	r.Start(ctx)
 	defer r.Close()
 
@@ -407,8 +406,7 @@ func TestConfigReloaderReadErrorKeepsOldConfig(t *testing.T) {
 	}
 	rec := &loggingRecorder{}
 	r := newTestReloader(t, path, parseBody(t, initial), rec, 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	r.Start(ctx)
 	defer r.Close()
 
@@ -455,8 +453,7 @@ func TestConfigReloaderAppliesLoggingToManager(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newConfigReloader: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	r.Start(ctx)
 	defer r.Close()
 
@@ -581,12 +578,7 @@ func TestRestartOnlyChanges(t *testing.T) {
 }
 
 func containsString(list []string, want string) bool {
-	for _, item := range list {
-		if item == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, want)
 }
 
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {

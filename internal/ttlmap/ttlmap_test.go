@@ -12,7 +12,7 @@ func TestCacheExpiresAndBounds(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	c := New(time.Minute, 3, func() time.Time { return now })
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		c.Put(fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
 	}
 	if got := c.Len(); got != 3 {

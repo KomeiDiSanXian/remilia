@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -249,9 +250,7 @@ func (c *UploadCache) load() error {
 
 func (c *UploadCache) persistLocked() error {
 	idx := uploadIndex{Version: uploadIndexVersion, Entries: make(map[string]uploadRecord, len(c.entries))}
-	for key, record := range c.entries {
-		idx.Entries[key] = record
-	}
+	maps.Copy(idx.Entries, c.entries)
 	raw, err := jsonx.MarshalIndent(idx)
 	if err != nil {
 		return fmt.Errorf("media: encode upload cache: %w", err)

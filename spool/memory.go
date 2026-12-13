@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 
@@ -148,9 +149,7 @@ func cloneDelivery(d transport.Delivery) transport.Delivery {
 	c.Raw.Payload = append([]byte(nil), d.Raw.Payload...)
 	if d.Raw.Headers != nil {
 		c.Raw.Headers = make(map[string]string, len(d.Raw.Headers))
-		for k, v := range d.Raw.Headers {
-			c.Raw.Headers[k] = v
-		}
+		maps.Copy(c.Raw.Headers, d.Raw.Headers)
 	}
 	if d.Cursor != nil {
 		cursor := *d.Cursor

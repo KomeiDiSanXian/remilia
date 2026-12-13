@@ -1091,10 +1091,7 @@ func cooldownSeconds(d time.Duration) (int, error) {
 	if d == 0 {
 		return 0, nil
 	}
-	seconds := int((d + time.Second - 1) / time.Second)
-	if seconds < 1 {
-		seconds = 1
-	}
+	seconds := max(int((d+time.Second-1)/time.Second), 1)
 	return seconds, nil
 }
 

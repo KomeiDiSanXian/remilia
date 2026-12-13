@@ -348,7 +348,7 @@ type Subscription struct {
 	SecretPrevious string        `json:"secret_previous,omitempty"`
 	Timeout        time.Duration `json:"timeout"`
 	Retry          RetryPolicy   `json:"retry"`
-	Filters        Filters       `json:"filters,omitempty"`
+	Filters        Filters       `json:"filters"`
 }
 
 // Config 是出口配置。
@@ -813,10 +813,7 @@ func retryDelay(policy RetryPolicy, attempt int) time.Duration {
 			delay = policy.MaxBackoff
 		}
 	}
-	jittered := time.Duration(float64(delay) * (0.8 + randFloat()*0.4))
-	if jittered > policy.MaxBackoff {
-		jittered = policy.MaxBackoff
-	}
+	jittered := min(time.Duration(float64(delay)*(0.8+randFloat()*0.4)), policy.MaxBackoff)
 	if jittered < time.Millisecond {
 		jittered = time.Millisecond
 	}
@@ -840,8 +837,7 @@ func (d *Dispatcher) deadLetter(s *subscriber, item Delivery, attempts int, caus
 		BodyHash:     BodyHash(item.Body),
 		Body:         item.Body,
 	}
-	var status *StatusError
-	if errors.As(cause, &status) {
+	if status, ok := errors.AsType[*StatusError](cause); ok {
 		rec.Status = status.Code
 	}
 	if err := d.dlq.Append(rec); err != nil {

@@ -4,6 +4,7 @@ package stats
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -224,9 +225,7 @@ func sortedUsers(users map[string]int) []kv {
 
 func cloneIntMap(src map[string]int) map[string]int {
 	out := make(map[string]int, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
+	maps.Copy(out, src)
 	return out
 }
 
@@ -234,9 +233,7 @@ func cloneUsers(src map[string]map[string]int) map[string]map[string]int {
 	out := make(map[string]map[string]int, len(src))
 	for chat, users := range src {
 		m := make(map[string]int, len(users))
-		for user, n := range users {
-			m[user] = n
-		}
+		maps.Copy(m, users)
 		out[chat] = m
 	}
 	return out

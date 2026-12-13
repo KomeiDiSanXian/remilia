@@ -266,9 +266,7 @@ func (p *Plugin) registerNames(names ...string) {
 	}
 	p.mu.Unlock()
 	for _, name := range todo {
-		name := name
 		for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-			kind := kind
 			p.engine.OnDefinition(kind, command.Definition{
 				Name:     name,
 				Summary:  "自定义命令",
@@ -1023,10 +1021,7 @@ func cooldownSeconds(d time.Duration) (int, error) {
 	if d == 0 {
 		return 0, nil
 	}
-	seconds := int((d + time.Second - 1) / time.Second)
-	if seconds < 1 {
-		seconds = 1
-	}
+	seconds := max(int((d+time.Second-1)/time.Second), 1)
 	return seconds, nil
 }
 

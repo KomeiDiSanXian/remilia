@@ -106,7 +106,7 @@ func TestDrainDuringTrafficTakeover(t *testing.T) {
 	}
 
 	const total = 8
-	for i := 0; i < total; i++ {
+	for i := range total {
 		push(t, sourceA, fmt.Sprintf("a%d", i))
 	}
 	waitFor(t, "spool append", func() bool { return sp.Stats().Appended >= total })
@@ -149,7 +149,7 @@ func TestDrainDuringTrafficTakeover(t *testing.T) {
 	if len(keys) != total {
 		t.Fatalf("effects = %d, want %d: %v", len(keys), total, keys)
 	}
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if keys[fmt.Sprintf("eff-a%d", i)] != 1 {
 			t.Fatalf("effect eff-a%d = %d, want exactly once", i, keys[fmt.Sprintf("eff-a%d", i)])
 		}
@@ -249,7 +249,7 @@ func TestRedisDrainHandover(t *testing.T) {
 	if err := mgrA.Start(ctx, []identity.AccountRef{account}); err != nil {
 		t.Fatalf("Start A: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		push(t, sourceA, fmt.Sprintf("a%d", i))
 	}
 	waitFor(t, "effects A", func() bool { return len(rec.keys()) == 3 })
@@ -281,7 +281,7 @@ func TestRedisDrainHandover(t *testing.T) {
 	if len(keys) != 3 {
 		t.Fatalf("effects after takeover = %v, want 3", keys)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if keys[fmt.Sprintf("eff-a%d", i)] != 1 {
 			t.Fatalf("effect eff-a%d duplicated: %v", i, keys)
 		}

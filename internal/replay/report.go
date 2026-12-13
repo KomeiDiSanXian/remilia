@@ -312,10 +312,7 @@ func diffEvent(base, cand EventRecord) []DiffChange {
 			AfterHandlers:  sortedCopy(cand.Handlers),
 		})
 	}
-	n := len(base.Effects)
-	if len(cand.Effects) > n {
-		n = len(cand.Effects)
-	}
+	n := max(len(cand.Effects), len(base.Effects))
 	for i := 0; i < n; i++ {
 		switch {
 		case i >= len(base.Effects):

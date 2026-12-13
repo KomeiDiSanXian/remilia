@@ -136,13 +136,13 @@ func TestRuntimeIngressUnaffectedByBlockedEgress(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() { _ = rt.Stop(ctx) }()
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + string(rune('a'+i))), Raw: transport.RawEvent{Payload: []byte("ping")}}) {
 			t.Fatalf("Push %d failed", i)
 		}
 	}
 	deadline := time.After(3 * time.Second)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		select {
 		case <-handled:
 		case <-deadline:

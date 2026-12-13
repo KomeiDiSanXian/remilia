@@ -218,7 +218,7 @@ func TestRouterConcurrentClicksSingleWinner(t *testing.T) {
 	var wins, replays atomic.Int32
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -312,9 +313,7 @@ func (c *Config) PlacementPolicy() runtime.PlacementPolicy {
 	}
 	if len(c.Placement.NodeLabels) > 0 {
 		policy.NodeLabels = make(map[string]string, len(c.Placement.NodeLabels))
-		for key, value := range c.Placement.NodeLabels {
-			policy.NodeLabels[key] = value
-		}
+		maps.Copy(policy.NodeLabels, c.Placement.NodeLabels)
 	}
 	if len(c.Placement.Accounts) > 0 {
 		policy.AccountLabels = make(map[string]map[string]string, len(c.Placement.Accounts))
@@ -323,9 +322,7 @@ func (c *Config) PlacementPolicy() runtime.PlacementPolicy {
 				continue
 			}
 			labels := make(map[string]string, len(account.Labels))
-			for label, value := range account.Labels {
-				labels[label] = value
-			}
+			maps.Copy(labels, account.Labels)
 			policy.AccountLabels[key] = labels
 		}
 	}
@@ -356,9 +353,7 @@ func copyLabels(in map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(in))
-	for key, value := range in {
-		out[key] = value
-	}
+	maps.Copy(out, in)
 	return out
 }
 
@@ -549,9 +544,7 @@ func (q QoSConfig) Settings() qos.Config {
 	}
 	if len(q.Weights) > 0 {
 		settings.Weights = make(map[string]int, len(q.Weights))
-		for key, weight := range q.Weights {
-			settings.Weights[key] = weight
-		}
+		maps.Copy(settings.Weights, q.Weights)
 	}
 	if q.MaxBatch > 0 {
 		settings.MaxBatch = q.MaxBatch
@@ -961,10 +954,7 @@ func (c *Config) applyDefaults() {
 		c.QoS.OverQuota = string(qos.OverQuotaWait)
 	}
 	if c.QoS.PerSecond > 0 && c.QoS.Burst == 0 {
-		c.QoS.Burst = int(c.QoS.PerSecond)
-		if c.QoS.Burst < 1 {
-			c.QoS.Burst = 1
-		}
+		c.QoS.Burst = max(int(c.QoS.PerSecond), 1)
 	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"

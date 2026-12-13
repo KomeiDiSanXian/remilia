@@ -21,7 +21,7 @@ func TestLimiterTokenBucket(t *testing.T) {
 		t.Fatalf("NewLimiter: %v", err)
 	}
 	ref := testRef("a")
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := l.Allow(ref); err != nil {
 			t.Fatalf("Allow #%d: %v", i, err)
 		}
@@ -59,7 +59,7 @@ func TestLimiterDailyQuotaReset(t *testing.T) {
 		t.Fatalf("NewLimiter: %v", err)
 	}
 	ref := testRef("a")
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := l.Allow(ref); err != nil {
 			t.Fatalf("Allow #%d: %v", i, err)
 		}
@@ -118,7 +118,7 @@ func TestLimiterDisabledIsNoop(t *testing.T) {
 	if l.Enabled() {
 		t.Fatal("limiter should be disabled")
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if err := l.Allow(testRef("a")); err != nil {
 			t.Fatalf("Allow: %v", err)
 		}

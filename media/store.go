@@ -729,7 +729,7 @@ func (s *FileStore) rebuildIndex() error {
 			created = now
 		}
 		entry := Entry{
-			Ref:      Ref{Hash: d.Name(), Size: info.Size()},
+			Hash: d.Name(), Size: info.Size(),
 			Created:  created,
 			Accessed: created,
 			Expires:  expiryFor(created, s.cfg.TTL),

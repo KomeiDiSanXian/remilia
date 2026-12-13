@@ -132,7 +132,7 @@ func (r *Registry) Consume(ctx context.Context, token string, claim Claim) (Reco
 		return Record{}, ErrUnknown
 	}
 	now := r.now()
-	for attempt := 0; attempt < casRetries; attempt++ {
+	for range casRetries {
 		raw, err := r.store.Get(ctx, Namespace, Key(token))
 		if err != nil {
 			if errors.Is(err, state.ErrNotFound) {

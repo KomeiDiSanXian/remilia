@@ -181,7 +181,7 @@ func TestCronOverlapIsSkipped(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cron job did not start")
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		s.runDue(context.Background())
 	}
 	st, _ := s.Status("slow")
@@ -379,7 +379,7 @@ func TestSchedulerHistoryLimit(t *testing.T) {
 	if err := s.Every("limited", time.Hour, func(context.Context) error { return nil }); err != nil {
 		t.Fatalf("Every: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := s.RunNow(context.Background(), "limited"); err != nil {
 			t.Fatalf("RunNow: %v", err)
 		}

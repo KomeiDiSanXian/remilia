@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -191,9 +192,7 @@ func testConfig(overrides map[string]any) map[string]any {
 		"warn":           true,
 		"purge_interval": "1h",
 	}
-	for key, value := range overrides {
-		cfg[key] = value
-	}
+	maps.Copy(cfg, overrides)
 	return cfg
 }
 
@@ -529,12 +528,12 @@ func TestConcurrentEnforcement(t *testing.T) {
 	})})
 	var wg sync.WaitGroup
 	const workers, eventsPerWorker = 8, 40
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
 			user := "u" + strconv.Itoa(worker)
-			for i := 0; i < eventsPerWorker; i++ {
+			for range eventsPerWorker {
 				ev := msgEvent("g", user, "hello")
 				if err := eng.Process(engine.WithEmitter(context.Background(), em), ev); err != nil {
 					t.Errorf("Process: %v", err)

@@ -172,7 +172,7 @@ func examplePluginNames(t *testing.T) []string {
 	re := regexp.MustCompile(`^  # ([a-z0-9_]+):`)
 	inPlugins := false
 	var names []string
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		if !inPlugins {
 			if line == "plugins:" {
 				inPlugins = true

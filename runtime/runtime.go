@@ -125,7 +125,7 @@ type Health struct {
 	Ready        bool      `json:"ready"`
 	Reason       string    `json:"reason,omitempty"`
 	LastError    string    `json:"last_error,omitempty"`
-	LastErrorAt  time.Time `json:"last_error_at,omitempty"`
+	LastErrorAt  time.Time `json:"last_error_at"`
 	SourceErrors uint64    `json:"source_errors"`
 }
 
@@ -366,8 +366,7 @@ func (r *Runtime) acquireQuota(ctx context.Context) error {
 
 // recordQuotaError 从错误中提取 reason 并计数。
 func (r *Runtime) recordQuotaError(err error) {
-	var quota *qos.QuotaError
-	if errors.As(err, &quota) {
+	if quota, ok := errors.AsType[*qos.QuotaError](err); ok {
 		r.recordQuotaReason(quota.Reason)
 		return
 	}
@@ -390,10 +389,7 @@ func (r *Runtime) observeQueueAge(d transport.Delivery) {
 	if d.ReceivedAt.IsZero() {
 		return
 	}
-	age := time.Since(d.ReceivedAt)
-	if age < 0 {
-		age = 0
-	}
+	age := max(time.Since(d.ReceivedAt), 0)
 	r.queueAgeNanos.Store(int64(age))
 	r.queueWait.observe(age)
 }

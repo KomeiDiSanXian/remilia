@@ -76,7 +76,7 @@ func TestDedupEmptyDedupKeyDoesNotDedupe(t *testing.T) {
 		Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
 		Segments: []event.Segment{{Type: event.SegmentText, Text: "/once"}},
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := eng.Process(ctx, ev); err != nil {
 			t.Fatalf("process real key #%d: %v", i, err)
 		}

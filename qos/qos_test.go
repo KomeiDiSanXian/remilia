@@ -69,7 +69,7 @@ func TestPickTableWeightBound(t *testing.T) {
 	p := NewPickTable(4, 1)
 	// 两档都持续就绪时，稳态序列是 4 个 interactive + 1 个 bulk。
 	var got []NextIndex
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		idx, ok := p.Next(true, true)
 		if !ok {
 			t.Fatal("Next should be ok")

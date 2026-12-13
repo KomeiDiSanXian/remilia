@@ -332,7 +332,7 @@ func acquireUpdateLock(exePath string, alive func(int) bool) (func(), error) {
 	if alive == nil {
 		alive = processAlive
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		data, err := os.ReadFile(path)
 		if err == nil {
 			var lock updateLock
