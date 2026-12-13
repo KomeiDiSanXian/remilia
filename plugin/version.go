@@ -16,6 +16,13 @@ const (
 	// ServiceMedia 是节点级内容寻址媒体缓存（*media.Cache，#238）。
 	// 未注入表示未启用媒体缓存。
 	ServiceMedia = "media"
+	// ServiceInteractions 是账号级交互回调路由（*interaction.Router，#235）。
+	//
+	// 由 builtin/interactions 插件在 Setup 时导出；需要直接调用 Router（而不是
+	// engine.Context.OnInteraction）的插件声明 Deps: []string{"interactions"}
+	// 后从 Context.Services[ServiceInteractions] 取得。未启用该插件时引擎的
+	// OnInteraction 返回 engine.ErrInteractionServiceMissing。
+	ServiceInteractions = "interactions"
 )
 
 // VersionInfo 是运行期版本信息，由分发版入口注入到

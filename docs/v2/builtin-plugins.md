@@ -58,6 +58,7 @@
 | 插件 | 命令 | 说明 |
 |---|---|---|
 | `dice` | `/r <NdM+K>` | 掷骰 |
+| `interactions` | — | 按钮回调 token 路由（#235）；`KindInteraction` 在框架层按 token 校验会话/用户/TTL 并单次消费。其他插件用 `OnInteraction`/`AwaitChoice` 时启用，详见 [交互回调与按钮路由](../04-operations/INTERACTIONS.md) |
 
 ## 不在 v2 当前范围内的 v1 插件
 

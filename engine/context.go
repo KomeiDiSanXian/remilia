@@ -29,6 +29,10 @@ type Context struct {
 
 	// ext 在单个事件的所有 handler 视图之间共享；身份字段各自独立。
 	ext *contextExt
+
+	// interactions 是引擎注入的交互回调服务（builtin/interactions 注册）；
+	// 通过 Context.OnInteraction 暴露给插件。
+	interactions InteractionService
 }
 
 // contextExt 是事件级共享的扩展值容器。

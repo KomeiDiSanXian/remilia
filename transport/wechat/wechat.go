@@ -270,6 +270,13 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 // Ack 是 no-op：webhook 已在入站时返回 200。
 func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
 
+// AckInteraction 实现 transport.InteractionAcker（#235）。
+//
+// 企业微信要求在 5 秒内响应回调；webhook 路径在入站时立即返回 HTTP 200，
+// 长连接路径在 receive 阶段已经回帧，因此这里不需要再次 ACK。runtime 调用
+// 该方法是幂等的，只用于把“平台 ACK”与异步业务处理分开。
+func (a *Adapter) AckInteraction(context.Context, event.Event) error { return nil }
+
 // Nack 是 no-op。
 func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
 
@@ -288,6 +295,9 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes: maxTextBytes,
 		Buttons:      true,
 		Passive:      transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
+		// #235：企业微信回调要求 5 秒内响应；webhook 入站已返回 200，
+		// 这里声明截止时间供 runtime/运维诊断。
+		AckDeadline: 5 * time.Second,
 	}
 	if a.mode == ModeWS {
 		caps.MaxMediaBytes = 20 << 20

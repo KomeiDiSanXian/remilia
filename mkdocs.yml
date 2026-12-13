@@ -65,6 +65,7 @@ nav:
       - 启动前自检（doctor）: 02-user-guides/DOCTOR.md
       - 管理 API: 02-user-guides/API_SERVER.md
       - 账号 drain 与滚动升级: 04-operations/DRAIN.md
+      - 交互回调与按钮: 04-operations/INTERACTIONS.md
       - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
       - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md
       - 媒体缓存: 04-operations/MEDIA_CACHE.md

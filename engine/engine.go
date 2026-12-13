@@ -61,6 +61,8 @@ type engineState struct {
 	middlewares []namedMiddleware
 	authorizer  Authorizer
 	errs        []error
+	// interactions 是插件注册的交互回调服务（#235）。
+	interactions InteractionService
 
 	// disabled 是已停用的 matcher 分组快照；reindex 会过滤这些分组，
 	// 因此禁用状态在热路径上是零成本（仅切换时分重建索引）。
@@ -98,13 +100,14 @@ func newEngineState(matchers []*Matcher, middlewares []namedMiddleware, authoriz
 // fork 复制配置字段并重建索引状态；索引/候选缓存会按需重新构建。
 func (s *engineState) fork() *engineState {
 	return &engineState{
-		matchers:    s.matchers,
-		middlewares: s.middlewares,
-		authorizer:  s.authorizer,
-		errs:        s.errs,
-		disabled:    s.disabled,
-		temps:       s.temps,
-		clock:       s.clock,
+		matchers:     s.matchers,
+		middlewares:  s.middlewares,
+		authorizer:   s.authorizer,
+		errs:         s.errs,
+		disabled:     s.disabled,
+		temps:        s.temps,
+		clock:        s.clock,
+		interactions: s.interactions,
 	}
 }
 
@@ -708,6 +711,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		return nil
 	}
 	base := NewContext(ctx, ev, emitterFromContext(ctx))
+	base.interactions = state.interactions
 	cache := acquireMatchCache(ev)
 	defer releaseMatchCache(cache)
 	candidates := state.candidateList(ev.Kind, cache.indexCommand)

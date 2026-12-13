@@ -74,6 +74,12 @@
       "manifest_sha256": "a61ba1fd537f806575711a8b11cb9a9c03de5fa58a905874bbf956b6bfe66caf"
     },
     {
+      "name": "interactions",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "224f54d1b3570f7b731845b753c50d538e662b86761cf55d740c9d48371b665a"
+    },
+    {
       "name": "jobs",
       "version": "2.1.0",
       "source": "builtin",

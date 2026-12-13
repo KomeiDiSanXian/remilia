@@ -418,6 +418,7 @@ type satoriEvent struct {
 	Type      string           `json:"type"`
 	Timestamp int64            `json:"timestamp"`
 	Login     *satoriLogin     `json:"login"`
+	Button    *satoriButton    `json:"button"`
 	Channel   *satoriChannel   `json:"channel"`
 	Guild     *satoriGuild     `json:"guild"`
 	Member    *satoriMember    `json:"member"`
@@ -426,6 +427,11 @@ type satoriEvent struct {
 	Operator  *satoriUser      `json:"operator"`
 	Emoji     *satoriEmoji     `json:"emoji"`
 	Referrer  jsonx.RawMessage `json:"referrer"`
+}
+
+// satoriButton 是 interaction/button 事件中的 button 资源。
+type satoriButton struct {
+	ID string `json:"id"`
 }
 
 type satoriLogin struct {
@@ -586,6 +592,17 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Kind = event.KindReaction
 	case "interaction/button", "interaction/command":
 		ev.Kind = event.KindInteraction
+		// #235：Satori 的点击目标在事件顶层 button.id；把它作为回调段放在
+		// 最前面，插件/框架不需要解析消息正文里的 <button> 标记。
+		if raw.Type == "interaction/button" && raw.Button != nil && raw.Button.ID != "" {
+			ev.Segments = append([]event.Segment{{
+				Type: event.SegmentText,
+				Text: raw.Button.ID,
+				Extra: map[string]jsonx.RawMessage{
+					"button_id": jsonx.RawMessage(strconv.Quote(raw.Button.ID)),
+				},
+			}}, ev.Segments...)
+		}
 	case "channel-added", "channel-updated", "channel-removed":
 		ev.Kind = event.KindChannelChange
 	case "guild-updated":

@@ -9,6 +9,7 @@ package discord
 // 出站仍通过 Discord REST API 发送普通频道消息，因此不需要 interaction token。
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
@@ -77,6 +79,14 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	// 与 gateway 共用同一交付路径（#277），receipt/native key 保持一致。
 	a.emitInteraction(&inter)
 }
+
+// AckInteraction 实现 transport.InteractionAcker（#235）。
+//
+// Discord 要求 3 秒内 ACK；适配器已经在入站路径同步发送 deferred 响应
+// （webhook 直接写 type=5，gateway 调用 InteractionRespond）。再次 ACK 会被
+// 平台拒绝，因此这里只返回 nil，让 runtime 的“ACK 先于业务处理”阶段保持
+// 幂等。业务 handler 在 chat worker 里异步执行，不会拖过截止时间。
+func (a *Adapter) AckInteraction(context.Context, event.Event) error { return nil }
 
 func interactionText(data discordgo.InteractionData) string {
 	switch d := data.(type) {
