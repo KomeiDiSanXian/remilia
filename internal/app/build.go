@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,9 @@ type Deps struct {
 	Shutdown func()
 	// Media 是节点级内容寻址媒体缓存（#238）；nil 表示未启用。
 	Media *media.Cache
+	// Identity 是节点级跨平台身份图服务（#234）；nil 表示未启用，插件需要
+	// 按“无解析器”降级到账号 + 平台 UID。
+	Identity identity.Manager
 }
 
 func (d Deps) services() map[string]any {
@@ -71,6 +75,10 @@ func (d Deps) services() map[string]any {
 	}
 	if d.Media != nil {
 		services[plugin.ServiceMedia] = d.Media
+	}
+	if d.Identity != nil && d.Identity.Enabled() {
+		// 插件只按接口取值；具体图实现与租户作用域由 identity.Manager 负责。
+		services["identity"] = d.Identity
 	}
 	return services
 }
@@ -375,6 +383,56 @@ func mediaStore(cache *media.Cache) media.Store {
 		return nil
 	}
 	return cache.Store
+}
+
+// BuildIdentity 按配置构建节点级跨平台身份图（#234）。
+//
+// identity.enabled=false 时返回 (nil, no-op closer, nil)：插件 Host 不注入
+// identity 服务，权限/警告继续按账号 + 平台 UID 存储，行为与旧版本一致。
+// 启用后所有账号共享同一个 Hub；Hub 内部按租户给 namespace 加前缀，因此
+// 同一租户可跨账号解析，不同租户互相不可见。
+func BuildIdentity(ctx context.Context, cfg *Config) (identity.Manager, func() error, error) {
+	noop := func() error { return nil }
+	if cfg == nil || !cfg.Identity.Enabled {
+		return nil, noop, nil
+	}
+	switch cfg.Identity.Backend {
+	case "file":
+		dir := strings.TrimSpace(cfg.Identity.Dir)
+		if dir == "" {
+			dir = filepath.Join("data", "identity")
+		}
+		s, err := filestore.Open(filestore.Config{Dir: dir, MaxEntries: cfg.Identity.MaxEntries})
+		if err != nil {
+			return nil, noop, fmt.Errorf("identity store: %w", err)
+		}
+		return identity.NewHub(s), noop, nil
+	case "redis":
+		addr := cfg.Identity.Addr
+		if addr == "" {
+			addr = cfg.State.Addr
+		}
+		if addr == "" {
+			addr = cfg.HA.Spool.Addr
+		}
+		if addr == "" {
+			addr = cfg.HA.Lease.Addr
+		}
+		s, err := redisstore.Open(ctx, redisstore.Config{
+			Addr:     addr,
+			Username: cfg.HA.Lease.Username,
+			Password: cfg.HA.Lease.Password,
+			Prefix:   "identity:",
+		})
+		if err != nil {
+			return nil, noop, fmt.Errorf("identity store: %w", err)
+		}
+		return identity.NewHub(s), s.Close, nil
+	case "", "memory":
+		return identity.NewHub(state.NewMemory()), noop, nil
+	default:
+		return nil, noop, fmt.Errorf("unsupported identity backend %q", cfg.Identity.Backend)
+	}
 }
 
 // BuildState 按配置构建账号状态存储。

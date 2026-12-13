@@ -68,6 +68,12 @@
       "manifest_sha256": "d9d42979a195daa899d2420ae816ecd99e080725df4832077d4d238cc281f071"
     },
     {
+      "name": "identity",
+      "version": "2.0.0",
+      "source": "builtin",
+      "manifest_sha256": "a61ba1fd537f806575711a8b11cb9a9c03de5fa58a905874bbf956b6bfe66caf"
+    },
+    {
       "name": "jobs",
       "version": "2.1.0",
       "source": "builtin",
@@ -93,15 +99,15 @@
     },
     {
       "name": "moderation",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "source": "builtin",
-      "manifest_sha256": "1930db2d33d4943163a2a805683254b83186c6d4ad4c0f245a68b693c4ee2110"
+      "manifest_sha256": "fd7e369550201ab92dd0ed82bf8c339ec211fe4c1af786f8093cf2a8a0eddbcb"
     },
     {
       "name": "permission",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "source": "builtin",
-      "manifest_sha256": "33b2af8d66f67f3fadf80eac6f4164cc451c002339b13f17da5fe140ae7427b6"
+      "manifest_sha256": "2630cd8d70890e4112a79cc60cf23bf11dec6103a96b64e10f05f132c7ee1b77"
     },
     {
       "name": "ping",

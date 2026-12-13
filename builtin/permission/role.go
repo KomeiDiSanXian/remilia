@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
@@ -357,6 +358,9 @@ func (p *Plugin) RoleLevel(name string) (int, bool) {
 
 // UserRoles 返回用户被分配的角色名（排序）。
 func (p *Plugin) UserRoles(userID string) []string {
+	if identity.IsUserID(userID) {
+		p.syncSubject(context.Background(), userID)
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return sortedKeys(p.userRoles[userID])
@@ -364,6 +368,9 @@ func (p *Plugin) UserRoles(userID string) []string {
 
 // HasRole 判断用户是否被分配了指定角色。
 func (p *Plugin) HasRole(userID, roleName string) bool {
+	if identity.IsUserID(userID) {
+		p.syncSubject(context.Background(), userID)
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.userRoles[userID][roleName]
@@ -482,6 +489,8 @@ func (p *Plugin) DeleteRoleChecked(ctx context.Context, actor, name string) erro
 }
 
 func (p *Plugin) deleteRole(ctx context.Context, name string) error {
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
 	p.mu.Lock()
 	if _, ok := p.roles[name]; !ok {
 		p.mu.Unlock()
@@ -503,6 +512,11 @@ func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 
 	if p.store != nil {
 		if err := p.store.Delete(ctx, namespace, roleKeyPrefix+name); err != nil && !errors.Is(err, state.ErrNotFound) {
+			return err
+		}
+	}
+	if p.subjectStore != nil {
+		if err := p.subjectStore.Delete(ctx, namespace, roleKeyPrefix+name); err != nil && !errors.Is(err, state.ErrNotFound) {
 			return err
 		}
 	}
@@ -543,6 +557,8 @@ func (p *Plugin) AssignRoleChecked(ctx context.Context, actor, target, roleName 
 }
 
 func (p *Plugin) assignRole(ctx context.Context, userID, roleName string) error {
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
 	p.mu.Lock()
 	if _, ok := p.roleLocked(roleName); !ok {
 		p.mu.Unlock()
@@ -591,6 +607,8 @@ func (p *Plugin) RevokeRoleChecked(ctx context.Context, actor, target, roleName 
 }
 
 func (p *Plugin) revokeRole(ctx context.Context, userID, roleName string) error {
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
 	p.mu.Lock()
 	if p.userRoles[userID] != nil {
 		delete(p.userRoles[userID], roleName)
@@ -733,7 +751,17 @@ func (p *Plugin) saveRole(ctx context.Context, role Role) error {
 	if err != nil {
 		return err
 	}
-	return p.store.Put(ctx, namespace, roleKeyPrefix+role.Name, raw)
+	// 本地副本保证关闭 identity 后自定义角色仍可加载；共享副本让同租户
+	// 其他账号实例看到同一份定义。
+	if err := p.store.Put(ctx, namespace, roleKeyPrefix+role.Name, raw); err != nil {
+		return err
+	}
+	if p.subjectStore != nil {
+		if err := p.subjectStore.Put(ctx, namespace, roleKeyPrefix+role.Name, raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *Plugin) saveUserRoles(ctx context.Context, userID string) error {
@@ -743,8 +771,9 @@ func (p *Plugin) saveUserRoles(ctx context.Context, userID string) error {
 	p.mu.RLock()
 	names := sortedKeys(p.userRoles[userID])
 	p.mu.RUnlock()
+	persist := p.storeFor(userID)
 	if len(names) == 0 {
-		if err := p.store.Delete(ctx, namespace, rolesKeyPrefix+userID); err != nil && !errors.Is(err, state.ErrNotFound) {
+		if err := persist.Delete(ctx, namespace, rolesKeyPrefix+userID); err != nil && !errors.Is(err, state.ErrNotFound) {
 			return err
 		}
 		return nil
@@ -753,7 +782,7 @@ func (p *Plugin) saveUserRoles(ctx context.Context, userID string) error {
 	if err != nil {
 		return err
 	}
-	return p.store.Put(ctx, namespace, rolesKeyPrefix+userID, raw)
+	return persist.Put(ctx, namespace, rolesKeyPrefix+userID, raw)
 }
 
 func sortedKeys(set map[string]bool) []string {

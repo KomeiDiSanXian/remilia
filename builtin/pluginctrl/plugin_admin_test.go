@@ -80,7 +80,7 @@ func TestPluginListShowsVersionAndState(t *testing.T) {
 	for _, want := range []string{
 		"a (1.0.0, enabled)",
 		"pluginctrl (2.1.0, enabled)",
-		"permission (2.1.0, enabled)",
+		"permission (2.2.0, enabled)",
 	} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("list missing %q:\n%s", want, list)

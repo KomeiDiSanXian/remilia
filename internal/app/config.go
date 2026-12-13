@@ -27,14 +27,16 @@ import (
 
 // Config 是 v2 节点/账号配置。
 type Config struct {
-	Version       int                       `yaml:"version"`
-	Node          NodeConfig                `yaml:"node"`
-	Logging       LoggingConfig             `yaml:"logging"`
-	Reload        ReloadConfig              `yaml:"reload"`
-	Accounts      []AccountConfig           `yaml:"accounts"`
-	HA            HAConfig                  `yaml:"ha"`
-	State         StateConfig               `yaml:"state"`
-	Media         MediaConfig               `yaml:"media"`
+	Version  int             `yaml:"version"`
+	Node     NodeConfig      `yaml:"node"`
+	Logging  LoggingConfig   `yaml:"logging"`
+	Reload   ReloadConfig    `yaml:"reload"`
+	Accounts []AccountConfig `yaml:"accounts"`
+	HA       HAConfig        `yaml:"ha"`
+	State    StateConfig     `yaml:"state"`
+	Media    MediaConfig     `yaml:"media"`
+	// Identity 是跨平台身份图（#234）的 opt-in 配置；默认关闭，保持账号级隔离。
+	Identity      IdentityConfig            `yaml:"identity"`
 	DLQ           DLQConfig                 `yaml:"dlq"`
 	I18N          I18NConfig                `yaml:"i18n"`
 	Admin         AdminConfig               `yaml:"admin"`
@@ -175,6 +177,25 @@ type MediaConfig struct {
 
 // Enabled 报告媒体缓存是否配置。
 func (m MediaConfig) Enabled() bool { return strings.TrimSpace(m.Dir) != "" }
+
+// IdentityConfig 是跨平台身份图（#234）的节点级配置。
+//
+// identity 默认关闭：关闭时不注入 identity 服务，/link 命令不注册，权限、
+// 警告等数据继续按账号 + 平台 UID 存储。启用后身份图是租户级的，同一租户
+// 下所有账号共享，因此 /link 关联码可以跨账号兑换。
+type IdentityConfig struct {
+	// Enabled 控制是否启用跨平台身份图；默认 false。
+	Enabled bool `yaml:"enabled"`
+	// Backend 是身份图存储：memory | file | redis；默认 memory。
+	Backend string `yaml:"backend"`
+	// Dir 是 file 后端的目录；默认 data/identity。不同租户按 namespace 隔离。
+	Dir string `yaml:"dir"`
+	// Addr 是 redis 后端的地址；空值依次回退 state.addr、ha.spool.addr、
+	// ha.lease.addr。凭据沿用 ha.lease.username/password。
+	Addr string `yaml:"addr"`
+	// MaxEntries 仅对 file 后端生效：单个租户 identity namespace 的条目上限。
+	MaxEntries int `yaml:"max_entries"`
+}
 
 // AdminConfig 是 admin API/metrics 配置。
 type AdminConfig struct {
@@ -707,6 +728,24 @@ func (c *Config) applyDefaults() {
 			c.HA.Outbox.Addr = "127.0.0.1:6379"
 		}
 	}
+	// #234：identity 默认关闭；启用时把节点级存储默认值补齐。identity 是
+	// 租户级共享数据，node 模式必须使用共享 Redis（见 validate）。
+	if c.Identity.Backend == "" {
+		c.Identity.Backend = "memory"
+	}
+	if c.Identity.Enabled && c.Identity.Dir == "" {
+		c.Identity.Dir = filepath.Join("data", "identity")
+	}
+	if c.Identity.Enabled && c.Identity.Addr == "" {
+		switch {
+		case c.State.Addr != "":
+			c.Identity.Addr = c.State.Addr
+		case c.HA.Spool.Addr != "":
+			c.Identity.Addr = c.HA.Spool.Addr
+		default:
+			c.Identity.Addr = c.HA.Lease.Addr
+		}
+	}
 	// #285：config.example.yaml 历史上写的是 plugins.lang，而 manifest 名为 i18n；
 	// 这里把旧配置名归一化，避免 operators 的 enabled:false 静默失效。
 	c.normalizePluginNames()
@@ -966,6 +1005,23 @@ func (c *Config) validate() error {
 	}
 	if err := c.validateMedia(); err != nil {
 		return err
+	}
+	switch c.Identity.Backend {
+	case "memory", "file", "redis":
+	default:
+		return fmt.Errorf("config: unsupported identity backend %q", c.Identity.Backend)
+	}
+	if c.Identity.MaxEntries < 0 {
+		return errors.New("config: identity.max_entries must be >= 0")
+	}
+	if c.Identity.Enabled {
+		if c.Identity.Backend == "file" && strings.TrimSpace(c.Identity.Dir) == "" {
+			return errors.New("config: identity.dir is required for identity backend file")
+		}
+		// node 模式下 memory/file 只对单节点可见，跨节点解析会分裂身份图。
+		if c.HA.Mode == "node" && c.Identity.Backend != "redis" {
+			return fmt.Errorf("config: ha.mode node requires identity.backend redis, got %q", c.Identity.Backend)
+		}
 	}
 	if c.HA.Mode == "node" && c.State.Backend != "redis" {
 		return errors.New("config: ha.mode node requires state.backend redis")
