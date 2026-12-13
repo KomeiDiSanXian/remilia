@@ -813,10 +813,7 @@ func retryDelay(policy RetryPolicy, attempt int) time.Duration {
 			delay = policy.MaxBackoff
 		}
 	}
-	jittered := min(time.Duration(float64(delay)*(0.8+randFloat()*0.4)), policy.MaxBackoff)
-	if jittered < time.Millisecond {
-		jittered = time.Millisecond
-	}
+	jittered := max(min(time.Duration(float64(delay)*(0.8+randFloat()*0.4)), policy.MaxBackoff), time.Millisecond)
 	return jittered
 }
 
