@@ -4,6 +4,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -168,4 +169,68 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.dependencyStale, prometheus.GaugeValue, stale, depLabels...)
 		}
 	}
+}
+
+// mediaCollector 在 scrape 时读取媒体缓存统计（#238）。
+type mediaCollector struct {
+	node  string
+	stats func() media.Stats
+
+	bytes     *prometheus.Desc
+	entries   *prometheus.Desc
+	hits      *prometheus.Desc
+	misses    *prometheus.Desc
+	evictions *prometheus.Desc
+}
+
+func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
+	labels := []string{"node"}
+	return &mediaCollector{
+		node:  node,
+		stats: stats,
+		bytes: prometheus.NewDesc(
+			"remilia_v2_media_cache_bytes",
+			"Bytes currently referenced by the content-addressed media cache",
+			labels, nil,
+		),
+		entries: prometheus.NewDesc(
+			"remilia_v2_media_cache_entries",
+			"Number of objects currently referenced by the media cache",
+			labels, nil,
+		),
+		hits: prometheus.NewDesc(
+			"remilia_v2_media_cache_hits_total",
+			"Media cache read hits",
+			labels, nil,
+		),
+		misses: prometheus.NewDesc(
+			"remilia_v2_media_cache_misses_total",
+			"Media cache read misses",
+			labels, nil,
+		),
+		evictions: prometheus.NewDesc(
+			"remilia_v2_media_cache_evictions_total",
+			"Media cache entries removed by LRU eviction",
+			labels, nil,
+		),
+	}
+}
+
+// Describe 实现 prometheus.Collector。
+func (c *mediaCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.bytes
+	ch <- c.entries
+	ch <- c.hits
+	ch <- c.misses
+	ch <- c.evictions
+}
+
+// Collect 实现 prometheus.Collector。
+func (c *mediaCollector) Collect(ch chan<- prometheus.Metric) {
+	stats := c.stats()
+	ch <- prometheus.MustNewConstMetric(c.bytes, prometheus.GaugeValue, float64(stats.Bytes), c.node)
+	ch <- prometheus.MustNewConstMetric(c.entries, prometheus.GaugeValue, float64(stats.Entries), c.node)
+	ch <- prometheus.MustNewConstMetric(c.hits, prometheus.CounterValue, float64(stats.Hits), c.node)
+	ch <- prometheus.MustNewConstMetric(c.misses, prometheus.CounterValue, float64(stats.Misses), c.node)
+	ch <- prometheus.MustNewConstMetric(c.evictions, prometheus.CounterValue, float64(stats.Evictions), c.node)
 }

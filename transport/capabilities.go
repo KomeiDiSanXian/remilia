@@ -93,6 +93,9 @@ type Media struct {
 	MIME string
 	Name string
 	Size int64
+	// Hash 是内容的 sha256 引用（#238）。media.Uploader 会用它从缓存取回
+	// 字节，避免重新下载已过期/不可达的平台 URL。
+	Hash string
 }
 
 // MediaUploader 由支持上传的平台实现；返回平台媒体 ID 或可发送 URL。

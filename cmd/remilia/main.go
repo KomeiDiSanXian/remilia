@@ -25,6 +25,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/lease/filelease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/k8slease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/redislease"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
@@ -151,6 +152,18 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	// #238：节点级媒体缓存；未配置 media.dir 时为 nil，不改变既有行为。
+	mediaCache, err := app.BuildMedia(cfg)
+	if err != nil {
+		return err
+	}
+	if mediaCache != nil {
+		log.Printf("[remilia] media cache enabled: dir=%s max_bytes=%d max_entries=%d ttl=%s upload_ttl=%s gc_interval=%s",
+			cfg.Media.Dir, cfg.Media.MaxBytes, cfg.Media.MaxEntries, cfg.Media.TTL, cfg.Media.UploadTTL, cfg.Media.GCInterval)
+		defer func() { _ = mediaCache.Close() }()
+		go runMediaGC(ctx, mediaCache, duration(cfg.Media.GCInterval))
+	}
+
 	// 配置监听只应用 logging.*；失败时旧配置与 readiness 都不变。
 	reloader, err := newConfigReloader(reloadOptions{
 		Enabled:  cfg.Reload.Enabled,
@@ -241,12 +254,16 @@ func run() error {
 		}
 	}
 	clusterResolver := &plugin.DynamicResolver{}
+	nodeServices := runtimeServices(cancel)
+	if mediaCache != nil {
+		nodeServices[plugin.ServiceMedia] = mediaCache
+	}
 	nodeHost, err := newPluginHost(plugin.HostConfig{
 		Scope:    plugin.ScopeNode,
 		Registry: registry,
 		Resolver: clusterResolver,
 		Config:   cfg.Plugins,
-		Services: runtimeServices(cancel),
+		Services: nodeServices,
 		Disabled: cfg.DisabledPlugins(),
 		Logger:   logger,
 		I18n:     bundle,
@@ -278,7 +295,7 @@ func run() error {
 					Scope:    plugin.ScopeCluster,
 					Registry: registry,
 					Config:   cfg.Plugins,
-					Services: runtimeServices(cancel),
+					Services: nodeServices,
 					Disabled: cfg.DisabledPlugins(),
 					Logger:   logger,
 					I18n:     bundle,
@@ -312,7 +329,7 @@ func run() error {
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, currentVersionInfo(), func() { cancel() })
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), func() { cancel() })
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
@@ -345,6 +362,7 @@ func run() error {
 			PProf:               pprofOnAdmin,
 			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
 			Reload:              reloader.Health,
+			MediaStats:          mediaStatsFunc(mediaCache),
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -497,7 +515,7 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, version plugin.VersionInfo, shutdown func()) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, shutdown func()) (*runtime.Runtime, error) {
 	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
 		Registry: registry,
 		Resolver: resolver,
@@ -506,7 +524,47 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Logs:     logs,
 		Version:  version,
 		Shutdown: shutdown,
+		Media:    mediaCache,
 	}, app.RuntimeOptions{})
+}
+
+// mediaStatsFunc 把媒体缓存统计适配成 control.Config 的回调；未启用时返回 nil。
+func mediaStatsFunc(cache *media.Cache) func() media.Stats {
+	if cache == nil {
+		return nil
+	}
+	return cache.Stats
+}
+
+// runMediaGC 按 media.gc_interval 周期性清理过期/超限媒体与上传缓存。
+func runMediaGC(ctx context.Context, cache *media.Cache, interval time.Duration) {
+	if cache == nil || interval <= 0 {
+		return
+	}
+	run := func() {
+		result, err := cache.GC(ctx, time.Now())
+		if err != nil {
+			if ctx.Err() == nil && !errors.Is(err, media.ErrClosed) {
+				log.Printf("[remilia] media gc: %v", err)
+			}
+			return
+		}
+		if result.Removed > 0 {
+			log.Printf("[remilia] media gc: removed=%d expired=%d evicted=%d orphans=%d bytes=%d",
+				result.Removed, result.Expired, result.Evicted, result.Orphans, result.Bytes)
+		}
+	}
+	run()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
 }
 
 func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {

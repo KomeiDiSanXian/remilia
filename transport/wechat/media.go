@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -67,6 +68,9 @@ type uploadFinishResponse struct {
 
 // UploadMedia 实现 transport.MediaUploader：上传一份素材并返回 media_id。
 // 只在长连接模式可用。
+//
+// 配置 MediaCache 时，相同 (platform, account, sha256) 会命中上传缓存，
+// 不重复执行分片上传；缓存为 nil 时行为与旧版一致。
 func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (string, error) {
 	if a.ResolveMode() != ModeWS {
 		return "", errors.New("wechat: media upload requires ws mode")
@@ -80,10 +84,35 @@ func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (strin
 		}
 		data = raw
 	}
-	return a.uploadMedia(ctx, mediaKindFromMIME(media.MIME, media.Name), media.Name, data)
+	return a.uploadMediaCached(ctx, mediaKindFromMIME(media.MIME, media.Name), media.Name, data)
 }
 
-func (a *Adapter) uploadMedia(ctx context.Context, kind, filename string, data []byte) (string, error) {
+// uploadMediaCached 在启用 MediaCache 时按内容哈希复用上传结果；否则直接上传。
+func (a *Adapter) uploadMediaCached(ctx context.Context, kind, filename string, data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", errors.New("wechat: empty media")
+	}
+	if a.cfg.MediaCache == nil {
+		return a.uploadMediaRaw(ctx, kind, filename, data)
+	}
+	wrapper, err := mediacache.NewUploader(mediacache.UploaderConfig{
+		Store: a.cfg.MediaCache.Store,
+		Cache: a.cfg.MediaCache.Uploads,
+		Uploader: mediacache.UploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
+			return a.uploadMediaRaw(ctx, kind, filename, m.Data)
+		}),
+	})
+	if err != nil {
+		return "", err
+	}
+	return wrapper.Upload(ctx, a.cfg.Account.Platform, a.cfg.Account.Account, transport.Media{
+		Data: data,
+		Name: filename,
+	})
+}
+
+// uploadMediaRaw 执行实际的分片上传；不查询缓存，供包装器回调。
+func (a *Adapter) uploadMediaRaw(ctx context.Context, kind, filename string, data []byte) (string, error) {
 	client := a.currentWS()
 	if client == nil {
 		return "", errors.New("wechat: long connection is not ready")

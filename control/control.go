@@ -21,6 +21,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -49,6 +50,8 @@ type Config struct {
 	// Reload 可选；非 nil 时把配置热加载状态写入 /healthz 的 config_reload 字段。
 	// 该状态不影响 /readyz：一次失败的重载不会让节点退出就绪。
 	Reload func() ReloadStatus
+	// MediaStats 可选；非 nil 时暴露 media cache 容量/命中指标（#238）。
+	MediaStats func() media.Stats
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
 	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
@@ -111,6 +114,14 @@ func New(cfg Config) (*Server, error) {
 		var already prometheus.AlreadyRegisteredError
 		if !errors.As(err, &already) {
 			return nil, fmt.Errorf("control: register metrics: %w", err)
+		}
+	}
+	if cfg.MediaStats != nil {
+		if err := registry.Register(newMediaCollector(cfg.Node, cfg.MediaStats)); err != nil {
+			var already prometheus.AlreadyRegisteredError
+			if !errors.As(err, &already) {
+				return nil, fmt.Errorf("control: register media metrics: %w", err)
+			}
 		}
 	}
 

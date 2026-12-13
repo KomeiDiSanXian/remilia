@@ -31,6 +31,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -57,6 +58,9 @@ type Config struct {
 	HTTPClient   *http.Client
 	ReconnectMin time.Duration
 	ReconnectMax time.Duration
+	// MediaCache 可选（#238）；非 nil 时 UploadMedia 按
+	// (platform, account, sha256) 复用上传结果，重复图片不再请求 upload.create。
+	MediaCache *mediacache.Cache
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -960,10 +964,34 @@ func crc32Hash(raw []byte) string {
 
 // UploadMedia 实现 transport.MediaUploader：上传二进制素材并返回平台 URL。
 // URL 素材无需上传，直接返回。
+//
+// 配置 MediaCache 时，相同 (platform, account, sha256) 会命中上传缓存，
+// 不会重复请求 upload.create；缓存为 nil 时行为与旧版一致。
 func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (string, error) {
 	if media.URL != "" {
 		return media.URL, nil
 	}
+	if len(media.Data) == 0 {
+		return "", errors.New("satori: upload requires data or url")
+	}
+	if a.cfg.MediaCache == nil {
+		return a.uploadMedia(ctx, media)
+	}
+	wrapper, err := mediacache.NewUploader(mediacache.UploaderConfig{
+		Store: a.cfg.MediaCache.Store,
+		Cache: a.cfg.MediaCache.Uploads,
+		Uploader: mediacache.UploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
+			return a.uploadMedia(ctx, m)
+		}),
+	})
+	if err != nil {
+		return "", err
+	}
+	return wrapper.Upload(ctx, a.cfg.Account.Platform, a.cfg.Account.Account, media)
+}
+
+// uploadMedia 执行实际的 upload.create 请求；不查询缓存，供包装器回调。
+func (a *Adapter) uploadMedia(ctx context.Context, media transport.Media) (string, error) {
 	if len(media.Data) == 0 {
 		return "", errors.New("satori: upload requires data or url")
 	}

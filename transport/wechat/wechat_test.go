@@ -25,6 +25,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -204,6 +205,11 @@ func TestWSSubscribeReplyAndMediaUpload(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	cache, err := media.NewCache(media.Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("media.NewCache: %v", err)
+	}
+	defer cache.Close()
 	a, err := New(Config{
 		Account:    identity.AccountRef{Tenant: "t", Platform: "wechat", Account: "1"},
 		BotID:      "bot",
@@ -211,6 +217,7 @@ func TestWSSubscribeReplyAndMediaUpload(t *testing.T) {
 		Secret:     "secret",
 		Endpoint:   "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws",
 		ListenAddr: "",
+		MediaCache: cache,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -264,15 +271,21 @@ func TestWSSubscribeReplyAndMediaUpload(t *testing.T) {
 	if _, err := a.Send(ctx, raw); err != nil {
 		t.Fatalf("Send image: %v", err)
 	}
+	// 同一图片第二次发送必须命中媒体缓存，不再执行分片上传（#238）。
+	if _, err := a.Send(ctx, raw); err != nil {
+		t.Fatalf("Send image again: %v", err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(replies) != 2 || replies[0]["msgtype"] != "markdown" || replies[1]["msgtype"] != "image" {
+	if len(replies) != 3 || replies[0]["msgtype"] != "markdown" || replies[1]["msgtype"] != "image" || replies[2]["msgtype"] != "image" {
 		t.Fatalf("replies = %+v", replies)
 	}
-	image, _ := replies[1]["image"].(map[string]any)
-	if image["media_id"] != "med-1" {
-		t.Fatalf("image = %+v", replies[1])
+	for _, reply := range replies[1:] {
+		image, _ := reply["image"].(map[string]any)
+		if image["media_id"] != "med-1" {
+			t.Fatalf("image = %+v", reply)
+		}
 	}
 	if len(uploads) != 1 || uploads[0]["type"] != "image" || uploads[0]["total_chunks"] != float64(2) {
 		t.Fatalf("uploads = %+v", uploads)

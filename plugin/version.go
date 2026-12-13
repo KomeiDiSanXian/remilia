@@ -13,6 +13,9 @@ const (
 	ServiceDraining = "draining"
 	// ServiceOffline 为 true 时表示离线回放进程，禁止自更新。
 	ServiceOffline = "offline"
+	// ServiceMedia 是节点级内容寻址媒体缓存（*media.Cache，#238）。
+	// 未注入表示未启用媒体缓存。
+	ServiceMedia = "media"
 )
 
 // VersionInfo 是运行期版本信息，由分发版入口注入到
