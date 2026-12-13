@@ -26,6 +26,10 @@ type ManagerConfig struct {
 	OnError    func(error)
 	// StandbyPrepare 为 true 时在抢租约前预建并 Prepare 期望账号。
 	StandbyPrepare bool
+	// Placement 过滤本节点参与租约竞争的账号（#236）；零值允许所有账号。
+	Placement PlacementPolicy
+	// OnPlacementSkip 在账号被放置策略跳过时调用；Reconcile 每轮都可能重复触发。
+	OnPlacementSkip func(identity.AccountRef, string)
 }
 
 // AccountManager 负责账号租约与运行时启停。
@@ -38,6 +42,16 @@ type AccountManager struct {
 	prepared map[string]*Runtime
 	closed   bool
 	renewWG  sync.WaitGroup
+
+	// drained 记录本节点主动 handover 过的账号：Reconcile 不再重新竞争，
+	// 直到显式 Resume（#236）。
+	drained map[string]bool
+	// placement 保存最近一次放置判定，供 Status/admin 观测。
+	placement map[string]PlacementStatus
+	// drainResults 保存最近一次 drain 结果；账号释放后仍可观测。
+	drainResults map[string]DrainResult
+	// drainStats 是进程生命周期内的 drain/handover 累计指标。
+	drainStats map[string]DrainAccountStats
 }
 
 type accountEntry struct {
@@ -45,6 +59,12 @@ type accountEntry struct {
 	lease   lease.Lease
 	rt      *Runtime
 	cancel  context.CancelFunc
+
+	// drain 状态由 m.mu 保护（#236）。
+	phase         DrainPhase
+	drainStarted  time.Time
+	drainFinished time.Time
+	drainErr      string
 }
 
 // NewAccountManager 创建账号管理器。
@@ -70,11 +90,18 @@ func NewAccountManager(cfg ManagerConfig) (*AccountManager, error) {
 	if cfg.SelfFenceGrace >= cfg.LeaseTTL {
 		cfg.SelfFenceGrace = cfg.LeaseTTL / 2
 	}
+	if cfg.Placement.Capacity < 0 {
+		return nil, errors.New("runtime: placement capacity must be >= 0")
+	}
 	return &AccountManager{
-		cfg:      cfg,
-		entries:  make(map[string]*accountEntry),
-		desired:  make(map[string]identity.AccountRef),
-		prepared: make(map[string]*Runtime),
+		cfg:          cfg,
+		entries:      make(map[string]*accountEntry),
+		desired:      make(map[string]identity.AccountRef),
+		prepared:     make(map[string]*Runtime),
+		drained:      make(map[string]bool),
+		placement:    make(map[string]PlacementStatus),
+		drainResults: make(map[string]DrainResult),
+		drainStats:   make(map[string]DrainAccountStats),
 	}, nil
 }
 
@@ -93,6 +120,10 @@ func (m *AccountManager) Prepare(ctx context.Context, accounts []identity.Accoun
 			return ErrClosed
 		}
 		m.desired[key] = account
+		if m.drained[key] {
+			m.mu.Unlock()
+			continue
+		}
 		_, owned := m.entries[key]
 		_, prepared := m.prepared[key]
 		m.mu.Unlock()
@@ -116,7 +147,7 @@ func (m *AccountManager) Prepare(ctx context.Context, accounts []identity.Accoun
 			continue
 		}
 		m.mu.Lock()
-		if m.closed || m.entries[key] != nil {
+		if m.closed || m.entries[key] != nil || m.drained[key] {
 			m.mu.Unlock()
 			_ = rt.Stop(context.Background())
 			continue
@@ -128,6 +159,9 @@ func (m *AccountManager) Prepare(ctx context.Context, accounts []identity.Accoun
 }
 
 // Start 为每个账号抢租约并启动运行时；已被其他 owner 持有的账号会跳过。
+//
+// Placement 会先过滤本节点不参与的账号；被跳过的账号不会抢租约，
+// 只记录日志并在 Status 中标记原因（#236）。
 func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountRef) error {
 	m.mu.Lock()
 	m.closed = false
@@ -135,12 +169,20 @@ func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountR
 		m.desired[account.Key()] = account
 	}
 	m.mu.Unlock()
+	selected, _ := m.Placement(accounts)
 	if m.cfg.StandbyPrepare {
-		if err := m.Prepare(ctx, accounts); err != nil {
+		if err := m.Prepare(ctx, selected); err != nil {
 			return err
 		}
 	}
-	for _, account := range accounts {
+	for _, account := range selected {
+		key := account.Key()
+		m.mu.Lock()
+		skip := m.drained[key]
+		m.mu.Unlock()
+		if skip {
+			continue
+		}
 		if err := m.startOne(ctx, account); err != nil {
 			_ = m.Stop(context.Background())
 			return err
@@ -161,15 +203,17 @@ func (m *AccountManager) Reconcile(ctx context.Context, desired []identity.Accou
 		m.desired[account.Key()] = account
 	}
 	m.mu.Unlock()
+	selected, _ := m.Placement(desired)
 	if m.cfg.StandbyPrepare {
-		_ = m.Prepare(ctx, desired)
+		_ = m.Prepare(ctx, selected)
 	}
-	for _, account := range desired {
+	for _, account := range selected {
 		key := account.Key()
 		m.mu.Lock()
 		_, owned := m.entries[key]
+		skip := m.drained[key]
 		m.mu.Unlock()
-		if owned {
+		if owned || skip {
 			continue
 		}
 		if err := m.startOne(ctx, account); err != nil {
@@ -179,9 +223,53 @@ func (m *AccountManager) Reconcile(ctx context.Context, desired []identity.Accou
 	return nil
 }
 
+// Placement 对候选账号应用放置策略，返回本节点应参与的账号和被跳过的原因。
+//
+// 已持有的账号始终保留（放置策略不驱逐），并占用 Capacity。被跳过的账号
+// 会通过 OnPlacementSkip 记录日志，但不会报错；没有候选账号时节点保持空转。
+func (m *AccountManager) Placement(accounts []identity.AccountRef) ([]identity.AccountRef, []PlacementSkip) {
+	m.mu.Lock()
+	owned := make(map[string]bool, len(m.entries))
+	for key := range m.entries {
+		owned[key] = true
+	}
+	m.mu.Unlock()
+
+	selected, skipped := m.cfg.Placement.Select(accounts, owned)
+
+	m.mu.Lock()
+	for _, account := range selected {
+		m.placement[account.Key()] = PlacementStatus{
+			Allowed: true,
+			Labels:  m.cfg.Placement.Labels(account),
+		}
+	}
+	for _, skip := range skipped {
+		m.placement[skip.Account.Key()] = PlacementStatus{
+			Allowed: false,
+			Reason:  skip.Reason,
+			Labels:  m.cfg.Placement.Labels(skip.Account),
+		}
+	}
+	m.mu.Unlock()
+
+	if m.cfg.OnPlacementSkip != nil {
+		for _, skip := range skipped {
+			m.cfg.OnPlacementSkip(skip.Account, skip.Reason)
+		}
+	}
+	return selected, skipped
+}
+
 func (m *AccountManager) startOne(ctx context.Context, account identity.AccountRef) error {
 	if err := account.Validate(); err != nil {
 		return err
+	}
+	m.mu.Lock()
+	skip := m.drained[account.Key()]
+	m.mu.Unlock()
+	if skip {
+		return nil
 	}
 	key := "account/" + account.Key()
 	l, err := m.cfg.Leases.Acquire(ctx, key, m.cfg.LeaseTTL)
@@ -222,7 +310,7 @@ func (m *AccountManager) startOne(ctx context.Context, account identity.AccountR
 		_ = m.cfg.Leases.Release(context.Background(), l)
 		return ErrClosed
 	}
-	entry := &accountEntry{account: account, lease: l, rt: rt, cancel: cancel}
+	entry := &accountEntry{account: account, lease: l, rt: rt, cancel: cancel, phase: DrainPhaseRunning}
 	m.entries[account.Key()] = entry
 	m.renewWG.Add(1)
 	m.mu.Unlock()
@@ -343,6 +431,237 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	return nil
 }
 
+// Drain 对一个账号执行计划内 handover（#236）。
+//
+// 顺序：running -> draining（停止 intake）-> 排空 chat/spool/outbox ->
+// drained（立即 Release 租约）-> stopped（关闭运行时资源）。
+// 续租在排空期间保持有效，接任者只能在 Release 之后 Acquire，因此不会出现
+// 双 owner；Release 后 epoch 由接任者的 Acquire 递增，本结果记录预期值。
+//
+// ctx 到期返回 *DrainIncompleteError（errors.Is(err, ErrDrainIncomplete)）：
+// intake 已停止、租约仍由本节点持有，可重试 Drain 或调用 Stop 放弃。
+func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef) (DrainResult, error) {
+	if err := account.Validate(); err != nil {
+		return DrainResult{Account: account}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := account.Key()
+	started := time.Now()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return DrainResult{Account: account}, ErrClosed
+	}
+	entry := m.entries[key]
+	if entry == nil {
+		m.mu.Unlock()
+		res := DrainResult{
+			Account:    account,
+			Phase:      DrainPhaseStopped,
+			Reason:     lease.ReasonDrained,
+			StartedAt:  started.UTC(),
+			FinishedAt: time.Now().UTC(),
+		}
+		res.DurationSeconds = time.Since(started).Seconds()
+		m.recordDrain(res, "not_owned")
+		return res, fmt.Errorf("%w: %s", ErrNotOwned, key)
+	}
+	entry.phase = DrainPhaseDraining
+	if entry.drainStarted.IsZero() {
+		entry.drainStarted = started
+	}
+	entry.drainErr = ""
+	rt := entry.rt
+	l := entry.lease
+	// 先标记 drained，避免 drain 期间 Reconcile 重新抢同一账号。
+	m.drained[key] = true
+	m.mu.Unlock()
+
+	res, drainErr := rt.Drain(ctx)
+	res.Account = account
+	res.Reason = lease.ReasonDrained
+	res.Epoch = l.Epoch
+	res.NextEpoch = l.Epoch + 1
+	if drainErr != nil {
+		res.Error = drainErr.Error()
+		m.mu.Lock()
+		if m.entries[key] == entry {
+			entry.phase = DrainPhaseDraining
+			entry.drainErr = drainErr.Error()
+		}
+		m.drainResults[key] = res
+		m.mu.Unlock()
+		result := "incomplete"
+		if !errors.Is(drainErr, ErrDrainIncomplete) {
+			result = "error"
+		}
+		m.recordDrain(res, result)
+		return res, drainErr
+	}
+
+	// 排空成功：停止续租、移出 active set，并立即释放租约（不等待 TTL）。
+	m.mu.Lock()
+	if m.entries[key] == entry {
+		delete(m.entries, key)
+	}
+	entry.phase = DrainPhaseDrained
+	entry.drainFinished = time.Now()
+	cancel := entry.cancel
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	releaseLease := l
+	releaseLease.Reason = lease.ReasonDrained
+	releaseCtx := ctx
+	var releaseCancel context.CancelFunc
+	if ctx.Err() != nil {
+		// drain 刚好在 deadline 前完成：Release/Stop 不能因为同一个 ctx 而失败，
+		// 否则租约要等 TTL 才能被接管。
+		releaseCtx, releaseCancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer releaseCancel()
+	}
+	releaseErr := m.cfg.Leases.Release(releaseCtx, releaseLease)
+	if releaseErr != nil && (errors.Is(releaseErr, lease.ErrStale) || errors.Is(releaseErr, lease.ErrNotFound)) {
+		// 租约已经过期或被接任者接管：handover 目标已达成。
+		releaseErr = nil
+	}
+	if releaseErr != nil {
+		res.Error = releaseErr.Error()
+	}
+
+	stopErr := rt.Stop(releaseCtx)
+	m.mu.Lock()
+	entry.phase = DrainPhaseStopped
+	res.Phase = DrainPhaseStopped
+	res.FinishedAt = time.Now().UTC()
+	res.DurationSeconds = time.Since(started).Seconds()
+	m.drainResults[key] = res
+	m.mu.Unlock()
+
+	result := "success"
+	if releaseErr != nil {
+		result = "error"
+	}
+	m.recordDrain(res, result)
+	if releaseErr != nil || stopErr != nil {
+		return res, errors.Join(releaseErr, stopErr)
+	}
+	return res, nil
+}
+
+// DrainAll 依次 drain 本节点当前持有的所有账号；同一 ctx 应用于全部账号。
+// 返回每个账号的结果与合并错误；ctx 到期后停止处理剩余账号。
+func (m *AccountManager) DrainAll(ctx context.Context) ([]DrainResult, error) {
+	m.mu.Lock()
+	accounts := make([]identity.AccountRef, 0, len(m.entries))
+	for _, entry := range m.entries {
+		accounts = append(accounts, entry.account)
+	}
+	m.mu.Unlock()
+	sort.Slice(accounts, func(i, j int) bool { return accounts[i].Key() < accounts[j].Key() })
+
+	results := make([]DrainResult, 0, len(accounts))
+	var errs []error
+	for _, account := range accounts {
+		res, err := m.Drain(ctx, account)
+		results = append(results, res)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("runtime: drain %s: %w", account.Key(), err))
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return results, errors.Join(errs...)
+}
+
+// Draining 报告是否有账号正在 drain；供插件服务 draining 与运维检查使用。
+func (m *AccountManager) Draining() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.entries {
+		if entry.phase == DrainPhaseDraining {
+			return true
+		}
+	}
+	return false
+}
+
+// Resume 允许本节点重新参与一个已 drain 账号的租约竞争。
+// 已经停止的运行时不会复用；下一次 Reconcile 会重新创建。
+func (m *AccountManager) Resume(account identity.AccountRef) {
+	m.mu.Lock()
+	delete(m.drained, account.Key())
+	delete(m.drainResults, account.Key())
+	m.mu.Unlock()
+}
+
+// DrainAccountStats 是单个账号的 drain/handover 累计指标（#236）。
+type DrainAccountStats struct {
+	Account identity.AccountRef `json:"account"`
+	// Handover 是 result -> 次数；result 取值 success/incomplete/error/not_owned。
+	Handover map[string]uint64 `json:"handover"`
+	// DurationCount/DurationSumSeconds 是 drain 耗时 summary。
+	DurationCount      uint64  `json:"duration_count"`
+	DurationSumSeconds float64 `json:"duration_sum_seconds"`
+	// DurationBuckets 是与 DrainDurationBuckets 对齐的累计直方图计数。
+	DurationBuckets []uint64 `json:"duration_buckets"`
+}
+
+// DrainMetrics 是 drain/handover 的进程内累计快照。
+type DrainMetrics struct {
+	// Accounts 按账号 key 索引；账号释放后仍保留。
+	Accounts map[string]DrainAccountStats `json:"accounts"`
+}
+
+// DrainDurationBuckets 是 drain_duration_seconds 的直方图边界（秒）。
+var DrainDurationBuckets = []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60}
+
+// DrainMetrics 返回 drain/handover 累计指标快照。
+func (m *AccountManager) DrainMetrics() DrainMetrics {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := DrainMetrics{Accounts: make(map[string]DrainAccountStats, len(m.drainStats))}
+	for key, stats := range m.drainStats {
+		copied := stats
+		copied.Handover = make(map[string]uint64, len(stats.Handover))
+		for result, count := range stats.Handover {
+			copied.Handover[result] = count
+		}
+		copied.DurationBuckets = append([]uint64(nil), stats.DurationBuckets...)
+		out.Accounts[key] = copied
+	}
+	return out
+}
+
+// recordDrain 累计一次 drain 结果；调用方不得持有 m.mu。
+func (m *AccountManager) recordDrain(res DrainResult, result string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stats := m.drainStats[res.Account.Key()]
+	stats.Account = res.Account
+	if stats.Handover == nil {
+		stats.Handover = make(map[string]uint64)
+	}
+	stats.Handover[result]++
+	if len(stats.DurationBuckets) != len(DrainDurationBuckets) {
+		stats.DurationBuckets = make([]uint64, len(DrainDurationBuckets))
+	}
+	for i, bound := range DrainDurationBuckets {
+		if res.DurationSeconds <= bound {
+			stats.DurationBuckets[i]++
+		}
+	}
+	stats.DurationCount++
+	stats.DurationSumSeconds += res.DurationSeconds
+	m.drainStats[res.Account.Key()] = stats
+}
+
 // Accounts 返回当前持有的账号。
 func (m *AccountManager) Accounts() []identity.AccountRef {
 	m.mu.Lock()
@@ -372,6 +691,10 @@ type AccountStatus struct {
 	ReplyPolicy    effect.ReplyPolicy        `json:"reply_policy"`
 	// Health 是 source/启动上下文健康快照（#267）。
 	Health Health `json:"health"`
+	// Drain 是 handover 状态快照（#236）。
+	Drain DrainStatus `json:"drain"`
+	// Placement 是放置策略判定（#236）。
+	Placement PlacementStatus `json:"placement"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -383,23 +706,48 @@ func (m *AccountManager) Status() []AccountStatus {
 		desired = append(desired, account)
 	}
 	type ownedSnapshot struct {
-		lease lease.Lease
-		rt    *Runtime
+		lease         lease.Lease
+		rt            *Runtime
+		phase         DrainPhase
+		drainStarted  time.Time
+		drainFinished time.Time
+		drainErr      string
 	}
 	owned := make(map[string]ownedSnapshot, len(m.entries))
 	for key, e := range m.entries {
-		owned[key] = ownedSnapshot{lease: e.lease, rt: e.rt}
+		owned[key] = ownedSnapshot{
+			lease:         e.lease,
+			rt:            e.rt,
+			phase:         e.phase,
+			drainStarted:  e.drainStarted,
+			drainFinished: e.drainFinished,
+			drainErr:      e.drainErr,
+		}
 	}
 	prepared := make(map[string]*Runtime, len(m.prepared))
 	for key, rt := range m.prepared {
 		prepared[key] = rt
+	}
+	placement := make(map[string]PlacementStatus, len(m.placement))
+	for key, status := range m.placement {
+		placement[key] = status
+	}
+	results := make(map[string]DrainResult, len(m.drainResults))
+	for key, res := range m.drainResults {
+		results[key] = res
 	}
 	m.mu.Unlock()
 
 	out := make([]AccountStatus, 0, len(desired))
 	for _, account := range desired {
 		st := AccountStatus{Account: account}
-		if e, ok := owned[account.Key()]; ok {
+		key := account.Key()
+		if status, ok := placement[key]; ok {
+			st.Placement = status
+		} else {
+			st.Placement = m.cfg.Placement.Status(account)
+		}
+		if e, ok := owned[key]; ok {
 			st.Owned = true
 			st.Owner = e.lease.Owner
 			st.Epoch = e.lease.Epoch
@@ -416,11 +764,50 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Ready = e.rt.Ready()
 				st.Health = e.rt.Health()
 			}
-		} else if rt := prepared[account.Key()]; rt != nil {
+			phase := e.phase
+			if phase == "" {
+				phase = DrainPhaseRunning
+			}
+			reason := ""
+			if phase != DrainPhaseRunning {
+				reason = lease.ReasonDrained
+			}
+			st.Drain = DrainStatus{
+				Phase:         phase,
+				Reason:        reason,
+				StartedAt:     e.drainStarted.UTC(),
+				FinishedAt:    e.drainFinished.UTC(),
+				Epoch:         e.lease.Epoch,
+				NextEpoch:     e.lease.Epoch + 1,
+				SpoolPending:  st.Spool.Pending,
+				OutboxPending: 0,
+				Error:         e.drainErr,
+			}
+			if e.rt != nil {
+				st.Drain.OutboxPending = e.rt.OutboxPending()
+			}
+		} else if rt := prepared[key]; rt != nil {
 			st.Prepared = true
 			st.Spool = rt.SpoolStats()
 			st.Events = rt.Stats()
 			st.ExpiredReplies = rt.ExpiredReplies()
+		}
+		if res, ok := results[key]; ok {
+			st.Drain = DrainStatus{
+				Phase:           res.Phase,
+				Reason:          res.Reason,
+				StartedAt:       res.StartedAt,
+				FinishedAt:      res.FinishedAt,
+				DurationSeconds: res.DurationSeconds,
+				Epoch:           res.Epoch,
+				NextEpoch:       res.NextEpoch,
+				SpoolPending:    res.SpoolPending,
+				OutboxPending:   res.OutboxPending,
+				Error:           res.Error,
+			}
+			if !st.Owned && st.Drain.Phase == "" {
+				st.Drain.Phase = DrainPhaseStopped
+			}
 		}
 		out = append(out, st)
 	}

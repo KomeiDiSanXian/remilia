@@ -42,6 +42,19 @@ func (a AccountRef) Key() string {
 	return a.Tenant + "/" + a.Platform + "/" + a.Account
 }
 
+// ParseKey 解析 tenant/platform/account 形式的账号键（#236）。
+func ParseKey(key string) (AccountRef, error) {
+	parts := strings.Split(key, "/")
+	if len(parts) != 3 {
+		return AccountRef{}, fmt.Errorf("%w: %q must be tenant/platform/account", ErrInvalidAccountRef, key)
+	}
+	ref := AccountRef{Tenant: parts[0], Platform: parts[1], Account: parts[2]}
+	if err := ref.Validate(); err != nil {
+		return AccountRef{}, err
+	}
+	return ref, nil
+}
+
 // InstanceID 是进程实例标识，用于 lease owner、指标和日志。
 type InstanceID string
 

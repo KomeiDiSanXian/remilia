@@ -55,6 +55,7 @@ type ChatRunnerSet struct {
 	cond     *sync.Cond
 	queues   map[string]*chatQueue
 	ready    []*chatQueue
+	active   int
 	closed   bool
 	space    chan struct{}
 	closedCh chan struct{}
@@ -184,6 +185,7 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 			}
 			s.mu.Unlock()
 			s.notifySpace()
+			s.notifyIdle()
 			return
 		}
 		e := q.pending[0]
@@ -196,7 +198,14 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 }
 
 func (s *ChatRunnerSet) invoke(ctx context.Context, e event.Event) {
+	s.mu.Lock()
+	s.active++
+	s.mu.Unlock()
 	defer func() {
+		s.mu.Lock()
+		s.active--
+		s.mu.Unlock()
+		s.notifyIdle()
 		if r := recover(); r != nil {
 			if s.onError != nil {
 				s.onError(&PanicError{Value: r, Stack: debug.Stack()})
@@ -209,6 +218,53 @@ func (s *ChatRunnerSet) invoke(ctx context.Context, e event.Event) {
 	if err := s.handler.Process(ctx, e); err != nil && s.onError != nil {
 		s.onError(err)
 	}
+}
+
+// Pending 返回排队中与正在执行的事件总数（#236）。
+func (s *ChatRunnerSet) Pending() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingLocked()
+}
+
+func (s *ChatRunnerSet) pendingLocked() int {
+	n := s.active
+	for _, q := range s.queues {
+		n += len(q.pending)
+	}
+	return n
+}
+
+// WaitIdle 等待所有 chat 队列排空且没有 handler 在途（#236）。
+//
+// 调用前必须保证不再 Submit；否则排队中的新事件会让等待结果失去意义。
+// ctx 过期返回 ctx.Err()，不会取消已开始的 handler。
+func (s *ChatRunnerSet) WaitIdle(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	defer stop()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for {
+		if s.pendingLocked() == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.cond.Wait()
+	}
+}
+
+func (s *ChatRunnerSet) notifyIdle() {
+	s.mu.Lock()
+	if s.pendingLocked() == 0 {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
 }
 
 func (s *ChatRunnerSet) notifySpace() {

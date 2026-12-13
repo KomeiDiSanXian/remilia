@@ -138,6 +138,15 @@ type Runtime struct {
 	// stopping 表示 Start 失败清理或 Stop 已开始，source 退出不算故障（#267）。
 	stopping bool
 	health   healthState
+
+	// drainMu 串行化 Drain 调用，允许 ctx 超时后重试同一次 drain（#236）。
+	drainMu       sync.Mutex
+	phase         DrainPhase
+	drainStarted  time.Time
+	drainFinished time.Time
+	drainErr      string
+	// dispatchClosed 记录 dispatch 是否已经关闭，Stop/Drain 重复关闭会 panic。
+	dispatchClosed bool
 }
 
 // New 校验配置并创建 Runtime。
@@ -296,11 +305,11 @@ func (r *Runtime) markUnhealthy(reason string, err error) {
 	r.report(err)
 }
 
-// stopping 报告 source 退出是否来自正常 Stop/Start 清理（#267）。
+// stopping 报告 source 退出是否来自正常 Stop/Drain/Start 清理（#267、#236）。
 func (r *Runtime) isStopping() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.stopped || r.stopping || !r.started
+	return r.stopped || r.stopping || !r.started || r.phase == DrainPhaseDraining || r.phase == DrainPhaseDrained
 }
 
 // Prepare 只构造插件/校验资源，不连接 source、不启动 outbox worker、不发消息。
@@ -356,6 +365,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.started = true
 	r.health = healthState{}
 	r.stopping = false
+	r.phase = DrainPhaseRunning
+	r.drainStarted = time.Time{}
+	r.drainFinished = time.Time{}
+	r.drainErr = ""
+	r.dispatchClosed = false
 	lifeDone := make(chan struct{})
 	r.lifeDone = lifeDone
 	r.sourceCtx, r.sourceCancel = context.WithCancel(ctx)
@@ -423,9 +437,17 @@ func (r *Runtime) cleanupStart() {
 	if lifeDone != nil {
 		close(lifeDone)
 	}
-	r.stopSources()
-	if r.dispatch != nil {
-		close(r.dispatch)
+	sourcesDone := r.stopSources()
+	r.mu.Lock()
+	var dispatch chan dispatchItem
+	if sourcesDone {
+		dispatch = r.closeDispatchLocked()
+	}
+	r.mu.Unlock()
+	if dispatch != nil {
+		close(dispatch)
+		// source 未退出时不能关闭 dispatch（否则 runSource 发送会 panic）；
+		// 此时保留协程等待下一次 Stop/进程退出。
 		r.dispatchWG.Wait()
 	}
 	if r.chats != nil {
@@ -453,6 +475,7 @@ func (r *Runtime) cleanupStart() {
 	r.prepared = false
 	r.active = false
 	r.stopping = false
+	r.phase = ""
 	r.mu.Unlock()
 }
 
@@ -547,6 +570,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		}
 		r.stopped = true
 		r.prepared = false
+		r.phase = DrainPhaseStopped
 		r.mu.Unlock()
 		r.effectsReady.Store(false)
 		var err error
@@ -569,7 +593,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	sourceCancel := r.sourceCancel
 	chatCancel := r.chatCancel
 	chats := r.chats
-	dispatch := r.dispatch
+	dispatch := r.closeDispatchLocked()
 	lifeDone := r.lifeDone
 	r.lifeDone = nil
 	r.mu.Unlock()
@@ -584,8 +608,8 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.wg.Wait()
 	if dispatch != nil {
 		close(dispatch)
-		r.dispatchWG.Wait()
 	}
+	r.dispatchWG.Wait()
 	var closeErr error
 	if chats != nil {
 		closeErr = chats.Close(ctx)
@@ -618,6 +642,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.mu.Lock()
 	r.prepared = false
 	r.active = false
+	r.phase = DrainPhaseStopped
 	r.mu.Unlock()
 	return closeErr
 }
@@ -699,10 +724,10 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 
 func (r *Runtime) dispatchLoop(ctx context.Context) {
 	defer r.dispatchWG.Done()
+	// 只由 dispatch channel 关闭结束循环：Stop/Drain 会先停止 source、再关闭
+	// dispatch，因此队列中已 append 的事件必须继续处理，不能因 sourceCtx 取消
+	// 被静默丢弃（#236）。
 	for item := range r.dispatch {
-		if ctx.Err() != nil {
-			return
-		}
 		r.dispatchOne(ctx, item)
 	}
 }
@@ -711,6 +736,9 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	if item.ctx != nil {
 		ctx = item.ctx
 	}
+	// 事件已经 durable 写入 spool，处理/提交不能因为 source 取消而中断；
+	// 否则 drain 会看到永远无法归零的 pending（#236）。span/trace 值仍然保留。
+	ctx = context.WithoutCancel(ctx)
 	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
@@ -828,7 +856,18 @@ func (r *Runtime) report(err error) {
 	}
 }
 
-func (r *Runtime) stopSources() {
+// closeDispatchLocked 关闭 dispatch 队列；重复调用安全（返回 nil），
+// 调用方必须持有 r.mu 并在释放锁后 close 返回值（#236）。
+func (r *Runtime) closeDispatchLocked() chan dispatchItem {
+	if r.dispatchClosed || r.dispatch == nil {
+		return nil
+	}
+	r.dispatchClosed = true
+	return r.dispatch
+}
+
+// stopSources 取消 source 并等待读取协程退出；超时返回 false（#267）。
+func (r *Runtime) stopSources() bool {
 	if r.sourceCancel != nil {
 		r.sourceCancel()
 	}
@@ -839,6 +878,8 @@ func (r *Runtime) stopSources() {
 	}()
 	select {
 	case <-done:
+		return true
 	case <-time.After(5 * time.Second):
+		return false
 	}
 }

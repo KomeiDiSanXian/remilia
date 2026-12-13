@@ -52,6 +52,21 @@ type ExpiredReporter interface {
 	ExpiredReplies() uint64
 }
 
+// IdleWaiter 由 outbox 实现，供账号 drain 等待本进程已入队效果处理完毕（#236）。
+//
+// 实现必须保证：返回 nil 时本进程没有待发送、重试等待中或死信处理中的效果。
+// 分布式 outbox（如 Redis）可以只等待本实例的在途项，剩余积压由接任者继续；
+// 具体语义由实现文档说明。ctx 过期返回 ctx.Err()，不影响已入队效果。
+type IdleWaiter interface {
+	WaitIdle(ctx context.Context) error
+}
+
+// PendingReporter 由 outbox 实现，报告本进程尚未处理完的效果数；
+// 供 drain 超时时的诊断信息使用。
+type PendingReporter interface {
+	Pending() int
+}
+
 // Outbox 是效果队列；Enqueue 返回后效果已 durable（实现负责语义）。
 type Outbox interface {
 	Enqueue(ctx context.Context, e Effect) error
@@ -266,6 +281,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 			o.mu.Lock()
 			o.markDoneLocked(key, time.Now())
 			delete(o.pending, key)
+			o.cond.Broadcast()
 			o.mu.Unlock()
 			continue
 		}
@@ -280,6 +296,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 			o.mu.Lock()
 			o.markDoneLocked(key, time.Now())
 			delete(o.pending, key)
+			o.cond.Broadcast()
 			o.mu.Unlock()
 			if o.cfg.OnDeadLetter != nil {
 				o.cfg.OnDeadLetter(item.effect, err)
@@ -290,6 +307,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		if item.attempts >= o.cfg.MaxAttempts {
 			o.markDoneLocked(key, time.Now())
 			delete(o.pending, key)
+			o.cond.Broadcast()
 			o.mu.Unlock()
 			if o.cfg.OnDeadLetter != nil {
 				o.cfg.OnDeadLetter(item.effect, err)
@@ -394,6 +412,37 @@ func detachedTraceContext(ctx context.Context) context.Context {
 
 // ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
 func (o *MemoryOutbox) ExpiredReplies() uint64 { return o.expired.Load() }
+
+// Pending 返回本进程尚未处理完的效果数（#236）。
+func (o *MemoryOutbox) Pending() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.pending)
+}
+
+// WaitIdle 等待本进程待处理效果清空；ctx 过期返回 ctx.Err()（#236）。
+//
+// 调用方应在停止产生新效果（intake/chat 已排空）之后调用，否则新 Enqueue
+// 会让等待结果失去意义。
+func (o *MemoryOutbox) WaitIdle(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		o.mu.Lock()
+		o.cond.Broadcast()
+		o.mu.Unlock()
+	})
+	defer stop()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for {
+		if len(o.pending) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		o.cond.Wait()
+	}
+}
 
 // Close 拒绝新效果并等待已入队效果处理完。
 //

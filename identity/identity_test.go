@@ -27,6 +27,21 @@ func TestAccountRefValidate(t *testing.T) {
 	}
 }
 
+func TestParseKey(t *testing.T) {
+	ref, err := ParseKey("default/onebot/10001")
+	if err != nil {
+		t.Fatalf("ParseKey: %v", err)
+	}
+	if ref.Tenant != "default" || ref.Platform != "onebot" || ref.Account != "10001" {
+		t.Fatalf("ParseKey = %+v", ref)
+	}
+	for _, key := range []string{"", "default", "default/onebot", "default/onebot/", "a/b/c/d", "/onebot/1"} {
+		if _, err := ParseKey(key); !errors.Is(err, ErrInvalidAccountRef) {
+			t.Fatalf("ParseKey(%q) error = %v, want ErrInvalidAccountRef", key, err)
+		}
+	}
+}
+
 func TestInstanceIDValidate(t *testing.T) {
 	if err := InstanceID("node-a").Validate(); err != nil {
 		t.Fatalf("valid instance rejected: %v", err)

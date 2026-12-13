@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,10 +34,15 @@ import (
 )
 
 func main() {
-	// `remilia doctor` 必须在标准 flag.Parse 之前拦截，避免与主命令的
-	// -config/-check 参数冲突。
-	if len(os.Args) > 1 && os.Args[1] == "doctor" {
-		os.Exit(runDoctorCommand(os.Args[2:], os.Stdout, os.Stderr))
+	// `remilia doctor` / `remilia drain` 必须在标准 flag.Parse 之前拦截，
+	// 避免与主命令的 -config/-check 参数冲突。
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "doctor":
+			os.Exit(runDoctorCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "drain":
+			os.Exit(runDrainCommand(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -80,10 +87,14 @@ func currentVersionInfo() plugin.VersionInfo {
 }
 
 // runtimeServices 构造注入所有插件 Host 的进程级只读服务。
-func runtimeServices(cancel context.CancelFunc) map[string]any {
+func runtimeServices(cancel context.CancelFunc, draining func() bool) map[string]any {
 	services := map[string]any{plugin.ServiceVersion: currentVersionInfo()}
 	if cancel != nil {
 		services[plugin.ServiceShutdown] = func() { cancel() }
+	}
+	if draining != nil {
+		// updater 等插件据此拒绝在 drain 窗口内执行更新（#236）。
+		services[plugin.ServiceDraining] = draining
 	}
 	return services
 }
@@ -254,7 +265,15 @@ func run() error {
 		}
 	}
 	clusterResolver := &plugin.DynamicResolver{}
-	nodeServices := runtimeServices(cancel)
+	// managerRef 让插件（如 updater）看到 drain 状态；manager 在 Host 之后构造。
+	var managerRef atomic.Pointer[runtime.AccountManager]
+	draining := func() bool {
+		if mgr := managerRef.Load(); mgr != nil {
+			return mgr.Draining()
+		}
+		return false
+	}
+	nodeServices := runtimeServices(cancel, draining)
 	if mediaCache != nil {
 		nodeServices[plugin.ServiceMedia] = mediaCache
 	}
@@ -331,6 +350,8 @@ func run() error {
 		}
 		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), func() { cancel() })
 	}
+	var placementMu sync.Mutex
+	lastPlacementSkip := make(map[string]string)
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:         leases,
 		LeaseTTL:       duration(cfg.HA.Lease.TTL),
@@ -339,10 +360,22 @@ func run() error {
 		StandbyPrepare: cfg.HA.Mode == "node",
 		NewRuntime:     factory,
 		OnError:        func(err error) { log.Printf("[manager] %v", err) },
+		Placement:      cfg.PlacementPolicy(),
+		OnPlacementSkip: func(account identity.AccountRef, reason string) {
+			// Reconcile 每 2s 运行一次；只在原因变化时打日志，避免刷屏。
+			placementMu.Lock()
+			previous := lastPlacementSkip[account.Key()]
+			lastPlacementSkip[account.Key()] = reason
+			placementMu.Unlock()
+			if previous != reason {
+				log.Printf("[placement] skip account %s: %s", account.Key(), reason)
+			}
+		},
 	})
 	if err != nil {
 		return err
 	}
+	managerRef.Store(mgr)
 	if err := mgr.Start(ctx, accounts); err != nil {
 		return err
 	}
@@ -358,6 +391,9 @@ func run() error {
 			Addr:                cfg.Admin.Listen,
 			Token:               cfg.Admin.Token,
 			Accounts:            mgr.Status,
+			Drains:              mgr.DrainMetrics,
+			Drain:               mgr.Drain,
+			DrainTimeout:        30 * time.Second,
 			Ready:               readyFunc(mgr),
 			PProf:               pprofOnAdmin,
 			Doctor:              doctorAdminCheck(cfg, *configPath, registry),

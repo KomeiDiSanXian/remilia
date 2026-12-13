@@ -1,13 +1,13 @@
 # Remilia 框架架构笔记
 
-> **状态：混合**。00–33 是 v1 设计史（历史，不适用于 `master`/v2）；34–41 是 v2 设计（当前）。
+> **状态：混合**。00–33 是 v1 设计史（历史，不适用于 `master`/v2）；34–45 是 v2 设计（当前）。
 > v2 文档首页见 [docs/README.md](../README.md)；版本模型见 [41](41-v2-versioning.md)。
 
 > 一个现代化、高性能、易于扩展的多平台机器人框架
 
 ## 总览
 
-Remilia 基于 Go 1.27 构建。00–33 记录 v1 的设计演进；34–41 记录 v2 的运行时/迁移/版本设计。
+Remilia 基于 Go 1.27 构建。00–33 记录 v1 的设计演进；34–45 记录 v2 的运行时/迁移/版本设计。
 
 ## 笔记目录
 
@@ -55,13 +55,14 @@ Remilia 基于 Go 1.27 构建。00–33 记录 v1 的设计演进；34–41 记�
 | 39 | [v1 平台对照](39-v1-platform-parity.md) | v1 各平台能力与 v2 现状的对照表 |
 | 40 | [v1/v2 功能对齐审计](40-v1-v2-parity-audit.md) | 迁移包络、缺口、语义差异与补齐顺序 |
 | 41 | [v2 版本模型与发布线](41-v2-versioning.md) | framework / distribution / plugin 三条版本线、tag 与兼容规则 |
+| 45 | [v2 账号 drain、placement 与 handover](45-v2-drain-placement.md) | 计划内 handover 顺序、lease 释放/fencing、outbox idle、重复窗口、放置策略与指标（#236） |
 | 附 | [Handle 方法设计分析](HANDLE_METHOD_DESIGN_ANALYSIS.md) | 终结点 API 的取舍讨论（由 03-architecture 移入的内部设计文档） |
 | 附 | [OutboundDispatcher 实现方案](OUTBOUND_DISPATCHER_PLAN.md) | 出站调度层的设计方案存档（已实现，配套 21） |
 | 附 | [Trie 前缀树](trie.md) | 命令补全的前缀树实现细节（08 的配套深潜） |
 
 ## 架构思路
 
-> 以下“架构思路”“架构图”“关键技术栈”描述 v1 设计史，不代表当前 v2；v2 架构见 34–41。
+> 以下“架构思路”“架构图”“关键技术栈”描述 v1 设计史，不代表当前 v2；v2 架构见 34–45。
 
 ### 核心理念
 

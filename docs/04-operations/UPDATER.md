@@ -180,8 +180,8 @@ updater 的默认信任链是 **HTTPS + checksums.txt + 可选 attestation**：
 
 - **drain（#236）**：updater 支持 `Context.Services["draining"]`（`bool` 或
   `func() bool`）或 `drain_check`。为 true 时 `/update apply` 与 `/update rollback`
-  都会拒绝，避免账号/节点在迁移、租约交接期间重启。**#236 尚未接线**；在它落地前，
-  operator 必须自行避免在 drain/切换窗口执行更新。
+  都会拒绝，避免账号/节点在迁移、租约交接期间重启。`cmd/remilia` 已注入该服务：
+  任一账号处于 `draining` 时返回 true。drain 步骤见 `docs/04-operations/DRAIN.md`。
 - **容器**：容器内替换二进制会在重建容器后丢失，且镜像才是部署单元。请使用
   `docker pull` / `docker compose pull` 更新镜像；不要在容器内使用 `/update apply`。
 - **离线回放**：`remilia-replay` 注入 `offline=true`，所有 `/update` 子命令都会被

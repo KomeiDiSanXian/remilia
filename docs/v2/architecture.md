@@ -57,7 +57,8 @@ Outbox worker ──Codec.Encode──▶ Sink.Send ──▶ mark/commit
 - 每个账号一把 lease；key 形如 `account/{tenant}/{platform}/{account}`。
 - `epoch` 随接管单调递增，注入 `Effect` 与 dedup claim；旧 owner 的续租失败后 self-fence，停止发送。
 - `AccountManager` 负责续租、reconcile、接管；`Runtime` 只在持有 lease 时 Activate。
-- 当前 takeover = `lease.ttl + reconcile`；主动 drain/placement 仍是 #236（计划中）。
+- 计划内 handover 先 drain（停 intake、排空 spool/outbox）再立即 Release，不 wait TTL；
+  crash takeover 仍是 `lease.ttl + reconcile`。账号放置策略见 `placement.*`（#236）。
 - 多节点必须使用严格 lease（etcd/k8s）+ Redis spool/outbox。
 
 ## 4. 状态

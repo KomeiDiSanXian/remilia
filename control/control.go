@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"sort"
@@ -43,6 +44,15 @@ type Config struct {
 	Token string
 	// Accounts 返回当前 owner 账号；默认返回空。
 	Accounts func() []runtime.AccountStatus
+	// Drains 可选；返回 drain/handover 累计快照（#236）。
+	Drains func() runtime.DrainMetrics
+	// Drain 可选；非 nil 时提供 POST /api/v1/accounts/{tenant}/{platform}/{account}/drain。
+	// 这是 admin API 中唯一的写操作，复用 admin token 鉴权并写审计日志。
+	Drain func(context.Context, identity.AccountRef) (runtime.DrainResult, error)
+	// DrainTimeout 是单个 drain 请求的上限，默认 30s。
+	DrainTimeout time.Duration
+	// Audit 可选；写操作审计回调；为空时写标准日志。
+	Audit func(AuditEvent)
 	// Ready 可选；返回非 nil 时 /readyz 为 503。
 	Ready func(context.Context) error
 	// Doctor 可选；非 nil 时提供 GET /api/v1/doctor（安全子集，离线检查）。
@@ -81,6 +91,12 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Accounts == nil {
 		cfg.Accounts = func() []runtime.AccountStatus { return nil }
 	}
+	if cfg.Drains == nil {
+		cfg.Drains = func() runtime.DrainMetrics { return runtime.DrainMetrics{} }
+	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 30 * time.Second
+	}
 	// Version 是旧字段；调用方只传其中任意一个时保持一致。
 	if cfg.Version == "" {
 		cfg.Version = cfg.DistributionVersion
@@ -109,7 +125,7 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{cfg: cfg, registry: registry, started: time.Now()}
-	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.DistributionVersion, cfg.FrameworkVersion, cfg.Commit, cfg.Accounts)
+	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.DistributionVersion, cfg.FrameworkVersion, cfg.Commit, cfg.Accounts, cfg.Drains)
 	if err := registry.Register(collector); err != nil {
 		var already prometheus.AlreadyRegisteredError
 		if !errors.As(err, &already) {
@@ -131,6 +147,11 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
 	mux.HandleFunc("GET /api/v1/shards", s.handleShards)
+	// 账号 key 是 tenant/platform/account 三段；用三个 path value 避免 URL
+	// 转义 '/' 在某些代理上被重新解码的问题（#236）。
+	if cfg.Drain != nil {
+		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/drain", s.handleDrain)
+	}
 	if cfg.Doctor != nil {
 		mux.HandleFunc("GET /api/v1/doctor", s.handleDoctor)
 	}
@@ -294,6 +315,83 @@ func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
 		GeneratedAt: time.Now().UTC(),
 		Shards:      shards,
 	})
+}
+
+// AuditEvent 是写操作（当前只有 drain）的审计记录（#236）。
+type AuditEvent struct {
+	Action     string              `json:"action"`
+	Account    identity.AccountRef `json:"account"`
+	RemoteAddr string              `json:"remote_addr"`
+	Result     string              `json:"result"`
+	Error      string              `json:"error,omitempty"`
+	At         time.Time           `json:"at"`
+}
+
+// DrainResponse 是 POST /api/v1/accounts/{tenant}/{platform}/{account}/drain 的结果。
+type DrainResponse struct {
+	Account identity.AccountRef `json:"account"`
+	Result  runtime.DrainResult `json:"result"`
+	Error   string              `json:"error,omitempty"`
+}
+
+// handleDrain 触发单个账号的计划内 handover。
+//
+// 这是 admin API 唯一的写端点：鉴权复用 token/回环规则，结果写审计日志。
+func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
+	account := identity.AccountRef{
+		Tenant:   r.PathValue("tenant"),
+		Platform: r.PathValue("platform"),
+		Account:  r.PathValue("account"),
+	}
+	if err := account.Validate(); err != nil {
+		s.audit(AuditEvent{
+			Action: "drain", Account: account, RemoteAddr: r.RemoteAddr,
+			Result: "invalid", Error: err.Error(), At: time.Now().UTC(),
+		})
+		writeJSON(w, http.StatusBadRequest, DrainResponse{Account: account, Error: err.Error()})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.DrainTimeout)
+	defer cancel()
+	res, err := s.cfg.Drain(ctx, account)
+
+	status := http.StatusOK
+	result := "success"
+	switch {
+	case err == nil:
+	case errors.Is(err, runtime.ErrNotOwned):
+		status, result = http.StatusConflict, "not_owned"
+	case errors.Is(err, runtime.ErrClosed):
+		status, result = http.StatusConflict, "closed"
+	case errors.Is(err, runtime.ErrDrainIncomplete), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		status, result = http.StatusRequestTimeout, "incomplete"
+	default:
+		status, result = http.StatusInternalServerError, "error"
+	}
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	s.audit(AuditEvent{
+		Action: "drain", Account: account, RemoteAddr: r.RemoteAddr,
+		Result: result, Error: errText, At: time.Now().UTC(),
+	})
+	writeJSON(w, status, DrainResponse{Account: account, Result: res, Error: errText})
+}
+
+// audit 写一条写操作审计日志；未配置回调时使用标准日志。
+func (s *Server) audit(event AuditEvent) {
+	if s.cfg.Audit != nil {
+		s.cfg.Audit(event)
+		return
+	}
+	raw, err := jsonx.Marshal(event)
+	if err != nil {
+		log.Printf("[audit] %s %s result=%s error=%v", event.Action, event.Account.Key(), event.Result, event.Error)
+		return
+	}
+	log.Printf("[audit] %s", raw)
 }
 
 // handleDoctor 运行离线自检并返回稳定 JSON 报告；存在 fail 时返回 503。

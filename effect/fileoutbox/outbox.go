@@ -630,6 +630,8 @@ func (o *Outbox) finish(seq uint64, key string) error {
 	}
 	delete(o.pending, key)
 	delete(o.effects, seq)
+	// drain 等待者依赖 cond 观察到 pending 归零（#236）。
+	o.cond.Broadcast()
 	return nil
 }
 
@@ -957,6 +959,35 @@ func (o *Outbox) evictDoneLocked(now time.Time) {
 
 // ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
 func (o *Outbox) ExpiredReplies() uint64 { return o.expired.Load() }
+
+// Pending 返回本进程尚未 commit 的效果数（#236）。
+func (o *Outbox) Pending() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.pending)
+}
+
+// WaitIdle 等待本地日志中的待处理效果全部 commit 或进入死信（#236）。
+// ctx 过期返回 ctx.Err()，不会丢弃已入队效果。
+func (o *Outbox) WaitIdle(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		o.mu.Lock()
+		o.cond.Broadcast()
+		o.mu.Unlock()
+	})
+	defer stop()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for {
+		if len(o.pending) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		o.cond.Wait()
+	}
+}
 
 // Close 拒绝新效果、排空队列、sync 并关闭日志；重复调用返回同一个终态结果。
 //
