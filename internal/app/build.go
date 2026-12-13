@@ -18,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
+	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
@@ -66,6 +67,17 @@ type Deps struct {
 	// Identity 是节点级跨平台身份图服务（#234）；nil 表示未启用，插件需要
 	// 按“无解析器”降级到账号 + 平台 UID。
 	Identity identity.Manager
+	// Egress 是可选的出站事件订阅（#237）；nil 表示未启用。
+	Egress EgressPublisher
+}
+
+// EgressPublisher 是可选的事件出口（#237）。
+//
+// 实现必须非阻塞：运行时在派发事件/效果发送成功时直接调用它，慢订阅者
+// 只能反映为自身队列丢弃与 metrics，不能回压 ingress 或消息发送。
+type EgressPublisher interface {
+	PublishEvent(ctx context.Context, ev event.Event)
+	PublishEffect(ctx context.Context, account identity.AccountRef, e effect.Effect)
 }
 
 func (d Deps) services() map[string]any {
@@ -253,6 +265,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			}
 			return err
 		}
+		// 只在实际发送成功后发布 effect；DedupSend 在外层，重复抑制的发送
+		// 不会再产生第二次 egress。
+		send = publishEffectAfterSend(deps.Egress, account, send)
 		send = effect.DedupSend(sentStore, send, 24*time.Hour)
 		onError := func(e effect.Effect, err error) {
 			log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
@@ -312,6 +327,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		ReplyPolicy:       replyPolicy,
 		Dependencies:      host.DependencyStatus,
 		Media:             mediaStore(deps.Media),
+		PublishEvent:      publishEventFunc(deps.Egress),
 		Lifecycle:         &accountLifecycle{host: host, sched: sched},
 		ChatWorkers:       16,
 		ChatQueueSize:     64,
@@ -357,6 +373,47 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		lazy.Set(rt)
 	}
 	return rt, nil
+}
+
+// BuildEgress 按配置构造节点级出口 dispatcher（#237）；未启用时返回 (nil, nil)。
+//
+// dispatcher 由进程持有：账号运行时只通过 Deps.Egress 调用非阻塞的
+// PublishEvent/PublishEffect，不负责关闭。
+func BuildEgress(cfg *Config, logger *slog.Logger) (*egress.Dispatcher, error) {
+	settings, err := cfg.EgressSettings()
+	if err != nil {
+		return nil, err
+	}
+	if !settings.Enabled {
+		return nil, nil
+	}
+	return egress.New(settings, egress.WithLogger(logger))
+}
+
+// publishEventFunc 把 Deps.Egress 适配成 runtime.Config.PublishEvent。
+func publishEventFunc(pub EgressPublisher) func(context.Context, event.Event) {
+	if pub == nil {
+		return nil
+	}
+	return func(ctx context.Context, ev event.Event) {
+		pub.PublishEvent(ctx, ev)
+	}
+}
+
+// publishEffectAfterSend 在发送成功后发布 effect；发送失败不发布。
+//
+// 它必须位于 effect.DedupSend 内层：被去重抑制的重复发送不会再产生 egress。
+func publishEffectAfterSend(pub EgressPublisher, account identity.AccountRef, next effect.SendFunc) effect.SendFunc {
+	if pub == nil {
+		return next
+	}
+	return func(ctx context.Context, e effect.Effect) error {
+		if err := next(ctx, e); err != nil {
+			return err
+		}
+		pub.PublishEffect(ctx, account, e)
+		return nil
+	}
 }
 
 // BuildMedia 按配置构建节点级媒体缓存（#238）；未配置 media.dir 时返回 nil。

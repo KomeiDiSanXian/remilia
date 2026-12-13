@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
+	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
@@ -62,6 +63,8 @@ type Config struct {
 	Reload func() ReloadStatus
 	// MediaStats 可选；非 nil 时暴露 media cache 容量/命中指标（#238）。
 	MediaStats func() media.Stats
+	// EgressStats 可选；非 nil 时暴露出口订阅投递/失败/丢弃/队列/DLQ 指标（#237）。
+	EgressStats func() []egress.SubscriptionStats
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
 	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
@@ -137,6 +140,14 @@ func New(cfg Config) (*Server, error) {
 			var already prometheus.AlreadyRegisteredError
 			if !errors.As(err, &already) {
 				return nil, fmt.Errorf("control: register media metrics: %w", err)
+			}
+		}
+	}
+	if cfg.EgressStats != nil {
+		if err := registry.Register(newEgressCollector(cfg.Node, cfg.EgressStats)); err != nil {
+			var already prometheus.AlreadyRegisteredError
+			if !errors.As(err, &already) {
+				return nil, fmt.Errorf("control: register egress metrics: %w", err)
 			}
 		}
 	}
