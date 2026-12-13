@@ -309,6 +309,45 @@ accounts:
 	}
 }
 
+// TestProjectDoctorConfigSpoolCredentials 回归 #305：doctor 必须复刻
+// BuildSpool 的凭据解析，显式 ha.spool 凭据优先，否则继承 ha.lease。
+func TestProjectDoctorConfigSpoolCredentials(t *testing.T) {
+	cases := []struct {
+		name      string
+		spoolUser string
+		spoolPass string
+		wantUser  string
+		wantPass  string
+	}{
+		{name: "falls back to lease", wantUser: "lease-user", wantPass: "lease-pass"},
+		{
+			name:      "explicit spool credentials win",
+			spoolUser: "spool-user",
+			spoolPass: "spool-pass",
+			wantUser:  "spool-user",
+			wantPass:  "spool-pass",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{HA: HAConfig{
+				Lease: LeaseConfig{Backend: "redis", Username: "lease-user", Password: "lease-pass"},
+				Spool: SpoolConfig{
+					Backend:  "redis",
+					Addr:     "redis.internal:6379",
+					Username: tc.spoolUser,
+					Password: tc.spoolPass,
+				},
+			}}
+			projected := projectDoctorConfig(cfg, "config.yaml")
+			if projected.Spool.Username != tc.wantUser || projected.Spool.Password != tc.wantPass {
+				t.Fatalf("spool credentials = %q/%q, want %q/%q",
+					projected.Spool.Username, projected.Spool.Password, tc.wantUser, tc.wantPass)
+			}
+		})
+	}
+}
+
 func TestProjectDoctorConfigSQLitePath(t *testing.T) {
 	root := t.TempDir()
 	path := writeConfig(t, fmt.Sprintf(`

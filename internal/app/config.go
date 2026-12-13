@@ -287,11 +287,30 @@ type LeaseConfig struct {
 type SpoolConfig struct {
 	Backend string `yaml:"backend"` // wal | redis
 	Addr    string `yaml:"addr"`
+	// Username/Password 是 Redis Streams spool 的显式凭据（#305）。
+	//
+	// 未配置（两者都为空）时回退到 ha.lease.username/password，与
+	// state/outbox/dedup/sent 使用同一份 Redis 凭据；只要配置了其中
+	// 任意一项，就按显式凭据整体生效，避免拼出不同用户的凭据组合。
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
 	// HistoryRetention 是 WAL 已提交记录归档的保留窗口（#231）。
 	//
 	// 空值使用默认 14 天；负值表示永久保留。Redis Streams 的历史由
 	// Stream 自身保留策略决定，不使用该字段。
 	HistoryRetention string `yaml:"history_retention"`
+}
+
+// SpoolRedisCredentials 返回 Redis spool 使用的用户名和密码（#305）。
+//
+// 显式配置 ha.spool.username/password 时优先；否则继承 ha.lease，
+// 与 state/outbox/dedup/sent 保持一致。任一显式字段非空即视为显式
+// 凭据，避免把不同 Redis 用户的用户名和密码拼在一起。
+func (c *Config) SpoolRedisCredentials() (username, password string) {
+	if c.HA.Spool.Username != "" || c.HA.Spool.Password != "" {
+		return c.HA.Spool.Username, c.HA.Spool.Password
+	}
+	return c.HA.Lease.Username, c.HA.Lease.Password
 }
 
 // AccountRef 返回账号标识。

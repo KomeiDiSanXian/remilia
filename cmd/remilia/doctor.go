@@ -120,6 +120,9 @@ func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry)
 
 // projectDoctorConfig 把 v2 配置投影为 doctor 视图；凭据只用于探测，不进入报告。
 func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
+	// #305：spool 凭据与 BuildSpool/OpenHistorian 共用同一套解析：
+	// 显式 ha.spool 凭据优先，否则继承 ha.lease。
+	spoolUser, spoolPass := cfg.SpoolRedisCredentials()
 	out := &doctor.Config{
 		Path: path,
 		Node: cfg.Node.ID,
@@ -140,10 +143,10 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 			Namespace: cfg.HA.Lease.Namespace,
 		},
 		Spool: doctor.SpoolBackend{
-			Backend: cfg.HA.Spool.Backend,
-			Addr:    redisAddrOrDefault(cfg.HA.Spool.Backend, cfg.HA.Spool.Addr),
-			// 与 buildSpool 保持一致：运行期 redisstream.Open 只传 Addr，
-			// 不传 lease 凭据。doctor 必须复刻真实行为才能提前发现 NOAUTH。
+			Backend:  cfg.HA.Spool.Backend,
+			Addr:     redisAddrOrDefault(cfg.HA.Spool.Backend, cfg.HA.Spool.Addr),
+			Username: spoolUser,
+			Password: spoolPass,
 		},
 		Outbox: doctor.OutboxBackend{
 			Backend:  cfg.HA.Outbox.Backend,

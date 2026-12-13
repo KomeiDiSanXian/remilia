@@ -603,9 +603,7 @@ func (s *session) checkSpool(ctx context.Context) Check {
 			Password: s.cfg.Spool.Password,
 		})
 		if err != nil {
-			check := failCheck("spool backend redis is unreachable: %v", err)
-			check.Hint = "verify ha.spool.addr and credentials"
-			return check
+			return spoolRedisFailure(err)
 		}
 		check := passCheck("spool backend redis is reachable (version=%s cluster=%t)", dash(info.Version), info.ClusterEnabled)
 		check.Details = map[string]any{"backend": "redis", "version": info.Version, "cluster": info.ClusterEnabled}
@@ -613,6 +611,49 @@ func (s *session) checkSpool(ctx context.Context) Check {
 	default:
 		return unknownCheck("spool backend %q is not supported by doctor", backend)
 	}
+}
+
+// spoolRedisFailure 把 spool 的 Redis 探测失败区分为凭据错误与连接错误（#305）。
+//
+// NOAUTH/WRONGPASS/NOPERM 说明网络已经连通、Redis 拒绝了凭据或 ACL；
+// 这类错误应提示检查 ha.spool 或继承的 ha.lease 凭据，而不是网络地址。
+func spoolRedisFailure(err error) Check {
+	details := map[string]any{"backend": "redis"}
+	if redisCredentialError(err) {
+		details["failure"] = "auth"
+		check := failCheck("spool backend redis rejected the configured credentials: %v", err)
+		check.Hint = "verify ha.spool.username/password (or the inherited ha.lease credentials); the spool uses ha.lease credentials when ha.spool credentials are unset (#305)"
+		check.Details = details
+		return check
+	}
+	details["failure"] = "connection"
+	check := failCheck("spool backend redis is unreachable: %v", err)
+	check.Hint = "verify ha.spool.addr and network reachability"
+	check.Details = details
+	return check
+}
+
+// redisCredentialError 判断 Redis 探测错误是否表示认证/ACL 拒绝（#305）。
+func redisCredentialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToUpper(err.Error())
+	for _, marker := range []string{
+		"NOAUTH",
+		"WRONGPASS",
+		"NOPERM",
+		"AUTHENTICATION REQUIRED",
+		"INVALID PASSWORD",
+		"INVALID USERNAME-PASSWORD",
+		"USER IS DISABLED",
+		"NO PERMISSIONS",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkOutbox 只读扫描文件 outbox 或 PING Redis outbox。

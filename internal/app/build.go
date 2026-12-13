@@ -457,9 +457,14 @@ func BuildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool
 		}
 		return s, s.Close, nil
 	case "redis":
+		// #305：spool 与 state/outbox 共用 Redis 凭据；显式
+		// ha.spool.username/password 优先，否则继承 ha.lease。
+		username, password := cfg.SpoolRedisCredentials()
 		s, err := redisstream.Open(ctx, redisstream.Config{
-			Account: ac.AccountRef(),
-			Addr:    cfg.HA.Spool.Addr,
+			Account:  ac.AccountRef(),
+			Addr:     cfg.HA.Spool.Addr,
+			Username: username,
+			Password: password,
 		})
 		if err != nil {
 			return nil, nil, err
