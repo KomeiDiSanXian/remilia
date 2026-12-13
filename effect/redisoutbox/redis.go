@@ -462,6 +462,43 @@ func (o *Outbox) Stats() Stats {
 // ExpiredReplies 返回因被动回复窗口过期而终止的效果数。
 func (o *Outbox) ExpiredReplies() uint64 { return o.counters.expiredReplies.Load() }
 
+// Pending 返回本实例正在处理或退避中的 shard 数（#236）。
+func (o *Outbox) Pending() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.inFlight) + len(o.delayed)
+}
+
+// WaitIdle 等待本账号的共享 outbox 排空（#236）。
+//
+// 与本地 outbox 不同，Redis outbox 的积压对所有 owner 可见；drain 需要等到
+// 本实例没有在途 shard 且 active 集合为空，才能把“未发送效果”明确交给接任者。
+// 如果还有其他节点共享同一个账号（异常配置），这里可能等不到空；由 ctx 兜底，
+// 剩余效果仍保留在共享队列中，不会丢失。
+func (o *Outbox) WaitIdle(ctx context.Context) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		o.mu.Lock()
+		busy := len(o.inFlight) > 0 || len(o.delayed) > 0
+		o.mu.Unlock()
+		if !busy {
+			backlog, err := o.Backlog(ctx)
+			if err == nil && backlog.Shards == 0 {
+				return nil
+			}
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 // Backlog 返回 shard 与 DLQ 计数。
 func (o *Outbox) Backlog(ctx context.Context) (Backlog, error) {
 	shards, err := o.client.ZCard(ctx, o.prefix+"active").Result()

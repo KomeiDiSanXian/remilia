@@ -191,7 +191,8 @@ ha:
 - 账号 lease key 为 `account/{tenant}/{platform}/{account}`；`epoch` 随接管
   单调递增，并注入 `DedupStore.Claim` 与 `Effect`。
 - standby 周期性 `Reconcile`；owner 崩溃后接管时间 = lease TTL + 轮询间隔。
-- planned handover 先 drain 再释放 lease，目标 < 2s。
+- planned handover 先 drain 再立即释放 lease（#236），目标 < 2s；运维步骤见
+  `docs/04-operations/DRAIN.md`。
 - **outbox**：HA 使用 `ha.outbox.backend: redis`，效果随账号迁到新 owner；
   本地 `file` 后端仍有跨机丢失/重复窗口。即使使用 Redis outbox，跨 owner 的
   重复发送仍需 OneBot gateway 按 `DedupKey` 去重；exactly-once 目前不是

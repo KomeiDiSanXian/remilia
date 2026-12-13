@@ -16,12 +16,19 @@ var (
 	ErrNotFound = errors.New("lease: not found")
 )
 
+// ReasonDrained 是计划内 handover 的释放原因（#236）。
+// 后端可以忽略该字段；它主要供自定义 Assigner、审计日志和测试观察。
+const ReasonDrained = "drained"
+
 // Lease 是一次所有权声明。
 type Lease struct {
 	Key     string    `json:"key"`
 	Owner   string    `json:"owner"`
 	Epoch   uint64    `json:"epoch"`
 	Expires time.Time `json:"expires"`
+	// Reason 是可选的所有权变更原因；Release 时由调用方填写（如 drained）。
+	// 不是所有后端都会持久化它，租约校验仍然只看 Owner/Epoch。
+	Reason string `json:"reason,omitempty"`
 }
 
 // Expired 判断租约是否过期。

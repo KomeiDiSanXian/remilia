@@ -22,6 +22,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
+	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
 // Config 是 v2 节点/账号配置。
@@ -38,6 +39,7 @@ type Config struct {
 	I18N          I18NConfig                `yaml:"i18n"`
 	Admin         AdminConfig               `yaml:"admin"`
 	Observability ObservabilityConfig       `yaml:"observability"`
+	Placement     PlacementConfig           `yaml:"placement"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
 	// PluginTrust 对应 plugins.trust（#239）。该键是保留名，不是插件配置，
 	// 在 ParseConfig 中从 Plugins 提取后单独校验。
@@ -158,6 +160,92 @@ func (m MediaConfig) Enabled() bool { return strings.TrimSpace(m.Dir) != "" }
 type AdminConfig struct {
 	Listen string `yaml:"listen"`
 	Token  string `yaml:"token"`
+}
+
+// PlacementConfig 是节点放置策略配置（#236）。
+//
+// 语义与 runtime.PlacementPolicy 一致；被策略跳过的账号只跳过，不报错。
+type PlacementConfig struct {
+	// NodeLabels 是本节点标签（如 zone/edge-pool）。
+	NodeLabels map[string]string `yaml:"node_labels"`
+	// Capacity 是本节点最多放置的账号数；0 表示不限制。
+	Capacity int `yaml:"capacity"`
+	// Accounts 按账号 key（tenant/platform/account）提供标签。
+	Accounts map[string]PlacementAccountConfig `yaml:"accounts"`
+	// Affinity 必须全部匹配；AntiAffinity 任意一个匹配即拒绝。
+	Affinity     []PlacementSelectorConfig `yaml:"affinity"`
+	AntiAffinity []PlacementSelectorConfig `yaml:"anti_affinity"`
+}
+
+// PlacementAccountConfig 是单账号的放置标签。
+type PlacementAccountConfig struct {
+	Labels map[string]string `yaml:"labels"`
+}
+
+// PlacementSelectorConfig 是放置选择器配置。
+type PlacementSelectorConfig struct {
+	Tenants            []string          `yaml:"tenants"`
+	Platforms          []string          `yaml:"platforms"`
+	Accounts           []string          `yaml:"accounts"`
+	MatchNodeLabels    map[string]string `yaml:"match_node_labels"`
+	MatchAccountLabels map[string]string `yaml:"match_account_labels"`
+}
+
+// PlacementPolicy 转换为 runtime 放置策略。
+func (c *Config) PlacementPolicy() runtime.PlacementPolicy {
+	policy := runtime.PlacementPolicy{
+		Capacity: c.Placement.Capacity,
+	}
+	if len(c.Placement.NodeLabels) > 0 {
+		policy.NodeLabels = make(map[string]string, len(c.Placement.NodeLabels))
+		for key, value := range c.Placement.NodeLabels {
+			policy.NodeLabels[key] = value
+		}
+	}
+	if len(c.Placement.Accounts) > 0 {
+		policy.AccountLabels = make(map[string]map[string]string, len(c.Placement.Accounts))
+		for key, account := range c.Placement.Accounts {
+			if len(account.Labels) == 0 {
+				continue
+			}
+			labels := make(map[string]string, len(account.Labels))
+			for label, value := range account.Labels {
+				labels[label] = value
+			}
+			policy.AccountLabels[key] = labels
+		}
+	}
+	policy.Affinity = convertSelectors(c.Placement.Affinity)
+	policy.AntiAffinity = convertSelectors(c.Placement.AntiAffinity)
+	return policy
+}
+
+func convertSelectors(in []PlacementSelectorConfig) []runtime.PlacementSelector {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]runtime.PlacementSelector, 0, len(in))
+	for _, selector := range in {
+		out = append(out, runtime.PlacementSelector{
+			Tenants:            append([]string(nil), selector.Tenants...),
+			Platforms:          append([]string(nil), selector.Platforms...),
+			Accounts:           append([]string(nil), selector.Accounts...),
+			MatchNodeLabels:    copyLabels(selector.MatchNodeLabels),
+			MatchAccountLabels: copyLabels(selector.MatchAccountLabels),
+		})
+	}
+	return out
+}
+
+func copyLabels(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
 }
 
 // NodeConfig 是节点标识。
@@ -887,6 +975,9 @@ func (c *Config) validate() error {
 	if err := c.validateLogging(); err != nil {
 		return err
 	}
+	if err := c.validatePlacement(); err != nil {
+		return err
+	}
 	if err := c.validateReload(); err != nil {
 		return err
 	}
@@ -923,6 +1014,50 @@ func (c *Config) validateNodeSharedRedis() error {
 		}
 		if err := validateSharedRedisAddr(check.key, check.addr); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// validatePlacement 校验放置策略（#236）。
+//
+// 空 selector 会匹配所有账号，作为 affinity 无意义、作为 anti_affinity 会拒绝
+// 全部账号；这里直接拒绝，避免配置手误让节点永远不参与竞争。
+func (c *Config) validatePlacement() error {
+	if c.Placement.Capacity < 0 {
+		return errors.New("config: placement.capacity must be >= 0")
+	}
+	configured := make(map[string]bool, len(c.Accounts))
+	for _, account := range c.Accounts {
+		configured[account.AccountRef().Key()] = true
+	}
+	for key := range c.Placement.Accounts {
+		ref, err := identity.ParseKey(key)
+		if err != nil {
+			return fmt.Errorf("config: placement.accounts[%q]: %w", key, err)
+		}
+		if !configured[ref.Key()] {
+			return fmt.Errorf("config: placement.accounts[%q] is not a configured account", key)
+		}
+	}
+	groups := []struct {
+		name      string
+		selectors []PlacementSelectorConfig
+	}{
+		{"affinity", c.Placement.Affinity},
+		{"anti_affinity", c.Placement.AntiAffinity},
+	}
+	for _, group := range groups {
+		for i, selector := range group.selectors {
+			if len(selector.Tenants) == 0 && len(selector.Platforms) == 0 && len(selector.Accounts) == 0 &&
+				len(selector.MatchNodeLabels) == 0 && len(selector.MatchAccountLabels) == 0 {
+				return fmt.Errorf("config: placement.%s[%d] is empty; an empty selector matches every account", group.name, i)
+			}
+			for _, key := range selector.Accounts {
+				if _, err := identity.ParseKey(key); err != nil {
+					return fmt.Errorf("config: placement.%s[%d].accounts: %w", group.name, i, err)
+				}
+			}
 		}
 	}
 	return nil

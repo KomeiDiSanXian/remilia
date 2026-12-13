@@ -83,8 +83,10 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
 ## 3. 账号接管 / 双 owner
 
-- 接管时间：planned handover 先 drain 再释放（计划中，#236；当前未实现）；crash takeover =
-  `lease.ttl + reconcile 间隔`（cmd 默认 2s）。
+- 接管时间：planned handover 先 drain 再释放（#236）；crash takeover =
+  `lease.ttl + reconcile 间隔`（cmd 默认 2s）。drain 用 `remilia drain` 或
+  `POST /api/v1/accounts/{tenant}/{platform}/{account}/drain`，步骤见
+  `docs/04-operations/DRAIN.md`。
 - `epoch` 每次接管递增；旧 owner 的下一次 `Renew`/`renewTurn` 失败后停止发送。
 - **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
   的 owner 标识会混淆排障。

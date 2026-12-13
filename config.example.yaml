@@ -20,6 +20,23 @@ admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
   token: ""                  # 非空时要求 Authorization: Bearer <token>
 
+# 账号放置策略（#236）：本节点参与哪些账号的租约竞争。
+# 被跳过的账号只跳过、不报错；日志、/api/v1/accounts 与 metrics 可见。
+# 语义与滚动升级步骤见 docs/04-operations/DRAIN.md。
+# placement:
+#   node_labels:
+#     zone: edge-a
+#   capacity: 4                # 0/省略 = 不限制；只限制新接管，不驱逐已持有账号
+#   accounts:
+#     "default/onebot/10001":
+#       labels:
+#         tier: hot
+#   affinity:                  # 全部 selector 匹配才参与
+#     - match_node_labels:
+#         zone: edge-a
+#   anti_affinity:             # 任意一个 selector 匹配就跳过
+#     - tenants: [spam]
+
 # 可观测性扩展（默认全部关闭；修改后需要重启，不在 logging 热加载子集内）
 observability:
   tracing:

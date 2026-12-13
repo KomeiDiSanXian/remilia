@@ -848,3 +848,53 @@ func TestOutboxStreamFinalAfterMiddleFailure(t *testing.T) {
 		t.Fatalf("dead letters = %v, want [1]", dead)
 	}
 }
+
+// TestWaitIdleWaitsForCommit 覆盖 drain 依赖的本地 outbox idle 等待（#236）。
+func TestWaitIdleWaitsForCommit(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	o, err := OpenAndStart(ctx, Config{
+		Dir:     t.TempDir(),
+		Workers: 1,
+		Send: func(context.Context, effect.Effect) error {
+			once.Do(func() { close(started) })
+			<-release
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-started
+	done := make(chan error, 1)
+	go func() {
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		done <- o.WaitIdle(waitCtx)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("WaitIdle returned before commit: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitIdle: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitIdle did not observe idle outbox")
+	}
+	if got := o.Pending(); got != 0 {
+		t.Fatalf("Pending = %d, want 0", got)
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

@@ -16,6 +16,7 @@ type accountCollector struct {
 	frameworkVersion    string
 	commit              string
 	accounts            func() []runtime.AccountStatus
+	drains              func() runtime.DrainMetrics
 
 	buildInfo       *prometheus.Desc
 	owned           *prometheus.Desc
@@ -29,9 +30,13 @@ type accountCollector struct {
 	effects         *prometheus.Desc
 	expiredReplies  *prometheus.Desc
 	dependencyStale *prometheus.Desc
+	draining        *prometheus.Desc
+	drainDuration   *prometheus.Desc
+	handover        *prometheus.Desc
+	placeable       *prometheus.Desc
 }
 
-func newAccountCollector(node, version, distributionVersion, frameworkVersion, commit string, accounts func() []runtime.AccountStatus) *accountCollector {
+func newAccountCollector(node, version, distributionVersion, frameworkVersion, commit string, accounts func() []runtime.AccountStatus, drains func() runtime.DrainMetrics) *accountCollector {
 	labels := []string{"node", "tenant", "platform", "account"}
 	return &accountCollector{
 		node:                node,
@@ -40,6 +45,7 @@ func newAccountCollector(node, version, distributionVersion, frameworkVersion, c
 		frameworkVersion:    frameworkVersion,
 		commit:              commit,
 		accounts:            accounts,
+		drains:              drains,
 		buildInfo: prometheus.NewDesc(
 			"remilia_v2_build_info",
 			"Build information for this v2 node",
@@ -112,6 +118,30 @@ func newAccountCollector(node, version, distributionVersion, frameworkVersion, c
 			append(append([]string{}, labels...), "plugin", "scope", "name"),
 			nil,
 		),
+		draining: prometheus.NewDesc(
+			"remilia_v2_accounts_draining",
+			"1 when the account is in the draining handover phase",
+			labels,
+			nil,
+		),
+		drainDuration: prometheus.NewDesc(
+			"remilia_v2_drain_duration_seconds",
+			"Account drain (handover) duration in seconds",
+			labels,
+			nil,
+		),
+		handover: prometheus.NewDesc(
+			"remilia_v2_handover_total",
+			"Account handover attempts by result (success/incomplete/error/not_owned)",
+			append(append([]string{}, labels...), "result"),
+			nil,
+		),
+		placeable: prometheus.NewDesc(
+			"remilia_v2_account_placeable",
+			"1 when the placement policy allows this node to own the account",
+			labels,
+			nil,
+		),
 	}
 }
 
@@ -129,6 +159,10 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.effects
 	ch <- c.expiredReplies
 	ch <- c.dependencyStale
+	ch <- c.draining
+	ch <- c.drainDuration
+	ch <- c.handover
+	ch <- c.placeable
 }
 
 // Collect 实现 prometheus.Collector。
@@ -167,6 +201,35 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 				stale = 1
 			}
 			ch <- prometheus.MustNewConstMetric(c.dependencyStale, prometheus.GaugeValue, stale, depLabels...)
+		}
+		draining := 0.0
+		if st.Drain.Phase == runtime.DrainPhaseDraining {
+			draining = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.draining, prometheus.GaugeValue, draining, labels...)
+		placeable := 0.0
+		if st.Placement.Allowed {
+			placeable = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.placeable, prometheus.GaugeValue, placeable, labels...)
+	}
+	if c.drains == nil {
+		return
+	}
+	for _, stats := range c.drains().Accounts {
+		labels := []string{c.node, stats.Account.Tenant, stats.Account.Platform, stats.Account.Account}
+		buckets := make(map[float64]uint64, len(runtime.DrainDurationBuckets))
+		for i, bound := range runtime.DrainDurationBuckets {
+			if i < len(stats.DurationBuckets) {
+				buckets[bound] = stats.DurationBuckets[i]
+			} else {
+				buckets[bound] = 0
+			}
+		}
+		ch <- prometheus.MustNewConstHistogram(c.drainDuration, stats.DurationCount, stats.DurationSumSeconds, buckets, labels...)
+		for result, count := range stats.Handover {
+			resultLabels := append(append([]string{}, labels...), result)
+			ch <- prometheus.MustNewConstMetric(c.handover, prometheus.CounterValue, float64(count), resultLabels...)
 		}
 	}
 }
