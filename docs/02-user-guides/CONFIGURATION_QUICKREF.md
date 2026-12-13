@@ -88,6 +88,8 @@ ha:
     grace: 0s
   spool:
     backend: wal             # wal | redis
+    # username: redis-user   # #305：Redis spool 显式凭据；留空时复用 ha.lease
+    # password: "${REDIS_PASSWORD}"
     # history_retention: 336h # WAL 已提交记录归档保留窗口（默认 14 天，#231）
   outbox:
     backend: file            # file | redis（HA 推荐 redis）
