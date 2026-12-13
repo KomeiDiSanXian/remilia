@@ -102,3 +102,34 @@ func TestAntispamDeletesAndWarns(t *testing.T) {
 	_ = h
 	time.Sleep(time.Millisecond)
 }
+
+// TestAntispamDoesNotBlockNonSpamForLaterHandlers 对应 #314：
+// 普通消息不能被 antispam 的 Block 吞掉；只有真正超限的消息才停止后续 handler。
+func TestAntispamDoesNotBlockNonSpamForLaterHandlers(t *testing.T) {
+	eng, _ := newHost(t)
+	ran := 0
+	eng.On(event.KindGroupMessage).ID("later").Priority(1000).Handle(func(*engine.Context) error {
+		ran++
+		return nil
+	})
+	ctx := engine.WithEmitter(context.Background(), &emitter{})
+	if err := eng.Process(ctx, ev("g", "u1", "hello", event.GroupRoleMember)); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 1 {
+		t.Fatalf("later handler ran %d times, want 1 for non-spam", ran)
+	}
+	// limit=2：hello 已占 1 条窗口；第一条 spam 仍放行，第二条才触发 gate。
+	if err := eng.Process(ctx, ev("g", "u1", "spam", event.GroupRoleMember)); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 2 {
+		t.Fatalf("later handler ran %d times, want 2 before limit", ran)
+	}
+	if err := eng.Process(ctx, ev("g", "u1", "spam", event.GroupRoleMember)); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 2 {
+		t.Fatalf("later handler ran after spam limit, want blocked (ran=%d)", ran)
+	}
+}

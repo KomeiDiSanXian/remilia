@@ -108,3 +108,27 @@ func TestKeywordFilterReplyAndManage(t *testing.T) {
 		t.Fatalf("effects after off = %+v", em.effects)
 	}
 }
+
+// TestKeywordFilterDoesNotBlockWithoutMatch 对应 #314：
+// 未命中关键词的消息必须继续到后续 handler；命中时才 Block。
+func TestKeywordFilterDoesNotBlockWithoutMatch(t *testing.T) {
+	eng, _ := newHost(t, map[string]any{"words": []any{"evil"}})
+	ran := 0
+	eng.On(event.KindGroupMessage).ID("later").Priority(1000).Handle(func(*engine.Context) error {
+		ran++
+		return nil
+	})
+	ctx := engine.WithEmitter(context.Background(), &emitter{})
+	if err := eng.Process(ctx, msgEvent("hello", event.GroupRoleMember)); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 1 {
+		t.Fatalf("later handler ran %d times, want 1 without keyword hit", ran)
+	}
+	if err := eng.Process(ctx, msgEvent("evil message", event.GroupRoleMember)); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 1 {
+		t.Fatalf("later handler ran after keyword hit, want blocked (ran=%d)", ran)
+	}
+}

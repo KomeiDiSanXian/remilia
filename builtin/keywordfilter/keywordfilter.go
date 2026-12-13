@@ -17,7 +17,12 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
-const namespace = "keywordfilter"
+const (
+	namespace = "keywordfilter"
+	// blockedKey 标记本次事件已命中关键词；只有该标记存在时 gate matcher
+	// 才 Block，避免未命中的普通消息吞掉后续 handler（修复 #314）。
+	blockedKey = "keywordfilter.blocked"
+)
 
 // Plugin 保存禁用词与动作。
 type Plugin struct {
@@ -78,14 +83,30 @@ func setup(pctx *plugin.Context) (any, error) {
 		return nil, err
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
+		// #314：过滤检测对所有消息运行但不 Block；只有真正命中关键词时
+		// 设置 blockedKey，第二个 gate matcher 才 Block 后续 handler。
 		pctx.Engine.On(kind).
 			ID("keywordfilter/" + string(kind)).
 			Priority(50).
-			Block().
 			Handle(p.filter)
+		pctx.Engine.On(kind, keywordBlocked).
+			ID("keywordfilter/gate/" + string(kind)).
+			Priority(51).
+			Block().
+			Handle(func(*engine.Context) error { return nil })
 	}
 	p.registerManage()
 	return p, nil
+}
+
+// keywordBlocked 只在本次事件已命中关键词时返回 true（#314）。
+func keywordBlocked(c *engine.Context) bool {
+	v, ok := c.Get(blockedKey)
+	if !ok {
+		return false
+	}
+	blocked, _ := v.(bool)
+	return blocked
 }
 
 func (p *Plugin) filter(c *engine.Context) error {
@@ -103,6 +124,8 @@ func (p *Plugin) filter(c *engine.Context) error {
 	if !enabled || hit == "" {
 		return nil
 	}
+	// #314：只有实际命中关键词时才让 gate matcher Block 后续 handler。
+	c.Set(blockedKey, true)
 	if action == "delete" && c.Event().NativeID != "" {
 		if err := c.Emit(effect.ActionDelete, effect.Message{MessageID: c.Event().NativeID}); err != nil {
 			return err
