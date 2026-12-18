@@ -30,10 +30,59 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - Build: `go build ./...`; run `go run ./cmd/remilia --config=config.v2.yaml`.
 - Full tests: `make test` = `go test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...`
   (`-p 4` is deliberate to avoid port/CPU contention). Single test:
-  `go test ./engine -run TestName -v`.
+  `go test ./engine -run TestName -v`. Keep the full `-race` suite on PR; do not
+  downgrade it to save time.
 - Redis/etcd integration tests are skipped unless `REDIS_URL` / `ETCD_ENDPOINTS` are set.
 - Verify: `go vet ./...`, `golangci-lint run ./...`, and `go run ./tools/pluginlint ./builtin/... ./plugin`.
 - CI fmt job runs `go fmt ./...` + `go fix ./...` and auto-opens an `auto/fmt-fix` PR.
+- Test layers, determinism, isolation, coverage metrics, fuzz and quality gates are normative in
+  `docs/v2/testing.md`; summaries below are binding for agents.
+
+## Testing
+
+- Tests must prove implementation satisfies design constraints, not merely that code runs. Every
+  test must be traceable to: target, input conditions, expected behavior, invariant, and which
+  wrong implementation it would catch.
+- Layers: **L1 unit** (functions/state transitions/boundaries), **L2 component contract**
+  (backend parity, adapter conformance, plugin lifecycle), **L3 integration** (multi-component
+  flows), **L4 system/fault** (crash, disconnect, partition, lease expiry, reload failure,
+  multi-instance race), **L5 performance/stability** (throughput, latency, memory, goroutine leaks,
+  backlog recovery). L1–L3 are PR gates; L4/L5 are risk-driven (nightly/release) and should not all
+  be stuffed into every PR.
+- For every state-changing feature, consider normal / error / edge / concurrency / cancellation /
+  recovery / idempotency; mark inapplicable items `N/A — <reason>` in Issue/PR evidence.
+- Determinism: do not use `time.Sleep`, tight `time.Now`/`time.Since` thresholds, or scheduler
+  timing to infer completion. Use channels, `sync.WaitGroup`, context cancellation, fake clocks,
+  explicit barriers or controllable hooks. Timeout tests need a controllable clock or explicit
+  time boundary; never rely on machine performance or CI load.
+- Isolation: no test-order dependency, no shared mutable global state, no leaking goroutines,
+  connections, files or temp resources. Apply `t.Cleanup`, use `t.TempDir()`/unique namespaces,
+  and keep parallel tests isolated. `-shuffle=on` does not replace resource isolation.
+- Test effectiveness: high-risk tests must be able to catch deliberate mutations (e.g. remove
+  Lease Epoch check, let stale owner commit, remove Spool dedup, remove Plugin rollback, bypass AI
+  tool auth). No need to run mutation testing on every PR, but high-risk modules need periodic
+  mutation/fault-injection validation and recorded red/green evidence. If a wrong implementation
+  still passes, the test is insufficient.
+- Bug fixes require a deterministic regression test reproducing the original failure (or explicit
+  `Exception: <reason>` in the PR). Tests must assert real outcomes, not just “no panic”; mock only
+  external boundaries, not the module under test.
+- Coverage is managed by (1) overall trend, (2) changed-code coverage, and (3) critical behavior
+  coverage for high-risk modules; there is no repo-wide 80%/90% hard threshold. Never replace
+  behavior contracts with getter-driven coverage or mock-call assertions.
+- Fuzz targets use Go native `testing.F` for wire codecs, config/manifest parsing, command args,
+  transport parsers and AI provider responses; every valid fuzz failure becomes a fixed regression
+  test. Benchmarks must state load, concurrency and measurement target.
+- Never weaken assertions, widen timeouts or skip tests to mask a real issue. If an issue cannot
+  be reproduced in the current environment, record the reason, risk and follow-up work.
+- PR gate summary: `go fmt`/`go fix`, `go vet`, `golangci-lint`, L1 unit, full `go test -race`,
+  relevant L2 contract and L3 integration tests, build/cross-build, pluginlint where applicable.
+  Nightly should cover larger stress, chaos, Redis/etcd faults, multi-node races, soak, goroutine
+  leak checks, fuzz and benchmark trends. Release additionally requires full tests, platform
+  builds, backend contract tests, transport conformance, recovery/migration/critical E2E,
+  high-risk focused tests, performance regression and rollback verification.
+- Test code rules: behavior-oriented `TestXxx` names; external dependencies/skips need explicit
+  config and reason; release resources with `t.Cleanup`; keep test state isolated; convert fuzz
+  failures to regression tests; do not over-mock the module under test.
 
 ## Versioning & release
 
@@ -68,10 +117,14 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 
 - Issue is the problem contract: use `.github/ISSUE_TEMPLATE/`. Acceptance Criteria must be
   observable, verifiable, bounded, traceable and unambiguous; inapplicable items may be marked N/A
-  with a reason.
+  with a reason. Every Issue `## Verification Plan` must declare applicable L1–L5 test layers,
+  coverage scope and behavior matrix (normal/error/edge/concurrency/cancellation/recovery/
+  idempotency), with `N/A — <reason>` where inapplicable.
 - PR is the implementation proof: fill every section of `.github/PULL_REQUEST_TEMPLATE.md`, link the
-  issue, map each acceptance criterion to implementation + verification + result, and give a reason
-  for every N/A. Never mark an unverified criterion as Pass.
+  issue, map each acceptance criterion to test layer/scope + implementation + verification + result,
+  and give a reason for every N/A. Never mark an unverified criterion as Pass. Evidence must be
+  actually executed checks; record test layers exercised and, for high-risk modules, what wrong
+  implementation the tests catch.
 - Bug fixes must add a regression test reproducing the original failure. If no test is added, the PR
   must keep an explicit `Exception: <reason>` line in Regression Tests.
 - PR merge does not mean issue acceptance. Do not close an issue with unfinished criteria, missing
@@ -80,14 +133,17 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - High-risk modules (state/persistence, spool/outbox, lease/runtime/HA, plugin host/lifecycle,
   platform adapters, AI/MCP/KB) require the risk-specific verification matrix in
   `docs/v2/acceptance.md`. Verify each applicable backend/adapter instead of assuming parity;
-  at-least-once is not exactly-once.
+  at-least-once is not exactly-once. Testing standards, deterministic/isolated test requirements,
+  mutation/effectiveness validation, coverage policy and execution gates are normative in
+  `docs/v2/testing.md`.
 - PR governance CI (`.github/workflows/pr-governance.yml`, `scripts/check-pr-governance.mjs`) checks
   that linked issues are open and define Scope/Acceptance Criteria/Verification Plan, template
   sections, AC mapping, bug regression-test/exception, that closing keywords (`Fixes #N`) are used
   only when the issue's acceptance boxes are checked, and that high-risk Go changes check the
   `-race` evidence item. Bot PRs and `auto-fix`/`dependencies` PRs are exempt. Automation checks
-  process completeness only, not business correctness; reviewers must verify the evidence. Run
-  tests locally with `node --test scripts/pr-governance.test.mjs`.
+  process completeness only, not business correctness; reviewers must verify the evidence and
+  test validity. Automation must not try to judge test correctness with regexes. Run tests locally
+  with `node --test scripts/pr-governance.test.mjs`.
 - Issue closure guard (`.github/workflows/issue-closure.yml`, `scripts/check-issue-closure.mjs`)
   checks every `issues: [closed]` bug event: the issue must keep Scope/Acceptance Criteria/
   Verification Plan, all acceptance boxes must be checked, and the repo test files must reference
@@ -104,6 +160,9 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
   follow-up, record the missed scenario, add a regression test, check sibling modules, and reassess
   milestone status. Existing issues missing Scope/Acceptance Criteria/Verification Plan must be
   reconciled per `docs/v2/issue_and_pr.md` Phase 4 before milestone closure.
+- Test coverage gaps and reliability risks are recorded as Issues with the same Scope/Acceptance
+  Criteria/Verification Plan contract; missing evidence is not waived because CI is green or a
+  test exists. Test-only changes still follow the Issue/PR acceptance workflow.
 
 ## Conventions
 

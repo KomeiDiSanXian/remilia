@@ -1,6 +1,6 @@
 # Remilia 文档
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中作为迁移参考，但**不再作为当前文档维护**；请以本页的「v2 当前文档」为准。
 
@@ -26,6 +26,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [41 — v2 版本模型](./notes/41-v2-versioning.md) — framework / distribution / plugin 三条版本线
 - [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、preflight、nightly 与 dry-run
 - [Issue / PR 验收与验证规范](./v2/acceptance.md) — 验收标准、PR 映射、风险验证矩阵与 Milestone 门槛
+- [v2 测试分层与质量门禁规范](./v2/testing.md) — L1-L5 测试责任、行为契约、确定性、覆盖率与执行门禁
 - [40 — v1/v2 功能对齐审计](./notes/40-v1-v2-parity-audit.md) — 迁移包络与缺口
 - [35 — v2 接口决策（ADR）](./notes/35-v2-interface-decisions.md) — 部分实现漂移，以源码为准
 - [文档写作与验收规范](./STYLE_GUIDE.md) — 状态标记、链接、验收清单
