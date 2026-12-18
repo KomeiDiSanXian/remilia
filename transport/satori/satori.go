@@ -761,7 +761,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		method = "message.create"
-		params["content"] = encodeContent(e.Message.Segments) + encodeButtons(e.Message.Buttons) + encodeEmbeds(e.Message.Embeds)
+		content := encodeContent(e.Message.Segments) + encodeButtons(e.Message.Buttons) + encodeEmbeds(e.Message.Embeds)
+		if content == "" {
+			return transport.RawCommand{}, errors.New("satori: empty message")
+		}
+		params["content"] = content
 	case effect.ActionEdit:
 		if e.Message.MessageID == "" {
 			return transport.RawCommand{}, errors.New("satori: edit requires message id")
@@ -791,9 +795,13 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 				emoji.WriteString(s.Text)
 			}
 		}
-		params["emoji_id"] = strings.TrimSpace(emoji.String())
+		emojiID := strings.TrimSpace(emoji.String())
+		if emojiID == "" {
+			return transport.RawCommand{}, errors.New("satori: react requires emoji")
+		}
+		params["emoji_id"] = emojiID
 	default:
-		return transport.RawCommand{}, fmt.Errorf("satori: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: satori: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
 	if err != nil {

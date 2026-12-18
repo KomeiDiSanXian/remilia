@@ -50,20 +50,42 @@ type Env struct {
 	URL string
 }
 
+// SegmentExpect 是 fixture 对单个入站消息段的字段级断言。
+//
+// Extra 里的值按 JSON 字符串解码后比较（例如 telegram_file_id -> "big"）。
+type SegmentExpect struct {
+	Type      event.SegmentType
+	Text      string
+	URL       string
+	Name      string
+	ReplyToID string
+	UserID    string
+	FaceID    string
+	Extra     map[string]string
+}
+
 // Fixture 是一条入站 wire 样本及其期望解码结果。
 //
-// SegmentCount 为 0 表示不检查段数；SenderName 为空表示不检查昵称。
+// OccurredAt 为零时只要求解码后的时间非零（例如 terminal 使用当前时间）；
+// SenderName 为空表示不检查昵称；DedupKey 必须等于 Delivery.Receipt。
 type Fixture struct {
-	Name         string
-	Payload      string
-	Kind         event.Kind
-	ChatID       string
-	ChatIsGroup  bool
-	ParentID     string
-	SenderID     string
-	SenderName   string
-	SegmentCount int
-	FirstSegment event.SegmentType
+	Name          string
+	Payload       string
+	Kind          event.Kind
+	ChatID        string
+	ChatIsGroup   bool
+	ParentID      string
+	SenderID      string
+	SenderName    string
+	SenderRole    event.GroupRole
+	SegmentCount  int
+	FirstSegment  event.SegmentType
+	OccurredAt    time.Time
+	NativeID      string
+	MentionAware  bool
+	DirectedAtBot bool
+	Mentions      []event.User
+	Segments      []SegmentExpect
 }
 
 // Unverified 记录“已声明，但 mock 无法验证”的能力。
@@ -276,7 +298,10 @@ var wechatConformanceAESKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]b
 func Adapters() []Adapter {
 	return []Adapter{
 		oneBotAdapter(),
+		oneBotForwardAdapter(),
+		oneBotHTTPPostAdapter(),
 		telegramAdapter(),
+		telegramWebhookAdapter(),
 		discordGatewayAdapter(),
 		discordInteractionsAdapter(),
 		milkyAdapter(),
@@ -346,7 +371,7 @@ func undeclaredActions(h Handle, caps transport.Capabilities) ([]Undeclared, err
 	return out, nil
 }
 
-// oneBotAdapter：reverse/forward/http_post 三种模式的能力声明相同，用 reverse 代表。
+// oneBotAdapter：reverse 模式（本地监听）。
 func oneBotAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
@@ -366,6 +391,55 @@ func oneBotAdapter() Adapter {
 	}
 }
 
+func oneBotForwardAdapter() Adapter {
+	return Adapter{
+		Name: "onebot",
+		Mode: "forward",
+		Note: "正向 WS 模式，能力声明与 reverse 相同。",
+		New: func(env Env) (Handle, error) {
+			endpoint := env.URL
+			if endpoint == "" {
+				endpoint = "ws://127.0.0.1:1/"
+			}
+			a, err := onebot.New(onebot.Config{
+				Account: account("onebot"),
+				Mode:    "forward",
+				WSURL:   endpoint,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return a, nil
+		},
+		Decode: []Fixture{oneBotGroupFixture},
+	}
+}
+
+func oneBotHTTPPostAdapter() Adapter {
+	return Adapter{
+		Name: "onebot",
+		Mode: "http_post",
+		Note: "HTTP POST 事件模式，能力声明与 reverse 相同。",
+		New: func(env Env) (Handle, error) {
+			apiURL := env.URL
+			if apiURL == "" {
+				apiURL = "http://127.0.0.1:1"
+			}
+			a, err := onebot.New(onebot.Config{
+				Account:    account("onebot"),
+				Mode:       "http_post",
+				ListenAddr: "127.0.0.1:0",
+				APIURL:     apiURL,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return a, nil
+		},
+		Decode: []Fixture{oneBotGroupFixture},
+	}
+}
+
 func telegramAdapter() Adapter {
 	return Adapter{
 		Name: "telegram",
@@ -375,6 +449,27 @@ func telegramAdapter() Adapter {
 			a, err := telegram.New(telegram.Config{
 				Account: account("telegram"),
 				Token:   "conformance-token",
+			})
+			if err != nil {
+				return nil, err
+			}
+			return a, nil
+		},
+		Decode: []Fixture{telegramGroupFixture},
+	}
+}
+
+func telegramWebhookAdapter() Adapter {
+	return Adapter{
+		Name: "telegram",
+		Mode: "webhook",
+		Note: "webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明。",
+		New: func(Env) (Handle, error) {
+			a, err := telegram.New(telegram.Config{
+				Account:    account("telegram"),
+				Token:      "conformance-token",
+				Mode:       "webhook",
+				ListenAddr: "127.0.0.1:0",
 			})
 			if err != nil {
 				return nil, err
@@ -621,6 +716,9 @@ func terminalAdapter() Adapter {
 
 // 入站样本：全部来自各适配器已有测试的真实 wire 形状。
 var (
+	fixtureTime1700000000 = time.Unix(1700000000, 0).UTC()
+	fixtureTimeQQ         = time.Unix(1700028800, 0).UTC()
+
 	oneBotGroupFixture = Fixture{
 		Name: "group-message",
 		Payload: `{
@@ -641,13 +739,25 @@ var (
   ],
   "sender":{"user_id":30003,"nickname":"alice","card":"alice-card","role":"admin"}
 }`,
-		Kind:         event.KindGroupMessage,
-		ChatID:       "20002",
-		ChatIsGroup:  true,
-		SenderID:     "30003",
-		SenderName:   "alice-card",
-		SegmentCount: 4,
-		FirstSegment: event.SegmentText,
+		Kind:          event.KindGroupMessage,
+		ChatID:        "20002",
+		ChatIsGroup:   true,
+		SenderID:      "30003",
+		SenderName:    "alice-card",
+		SenderRole:    event.GroupRoleAdmin,
+		SegmentCount:  4,
+		FirstSegment:  event.SegmentText,
+		OccurredAt:    fixtureTime1700000000,
+		NativeID:      "42",
+		MentionAware:  true,
+		DirectedAtBot: true,
+		Mentions:      []event.User{{ID: "10001", IsSelf: true}},
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "hello "},
+			{Type: event.SegmentMention, UserID: "10001"},
+			{Type: event.SegmentImage, URL: "https://example.com/a.png"},
+			{Type: event.SegmentReply, ReplyToID: "41"},
+		},
 	}
 
 	telegramGroupFixture = Fixture{
@@ -663,11 +773,19 @@ var (
 		SenderName:   "alice",
 		SegmentCount: 2,
 		FirstSegment: event.SegmentText,
+		OccurredAt:   fixtureTime1700000000,
+		NativeID:     "42",
+		MentionAware: true,
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "hi"},
+			{Type: event.SegmentImage, Extra: map[string]string{"telegram_file_id": "big"}},
+		},
 	}
 
 	discordGroupFixture = Fixture{
 		Name: "guild-message-create",
 		Payload: `{"type":"message_create","channel_id":"c1","guild_id":"g1",` +
+			`"occurred_at":"2023-11-14T22:13:20Z",` +
 			`"message":{"id":"m1","channel_id":"c1","guild_id":"g1","content":"hello",` +
 			`"author":{"id":"u1","username":"alice"}}}`,
 		Kind:         event.KindGroupMessage,
@@ -678,18 +796,31 @@ var (
 		SenderName:   "alice",
 		SegmentCount: 1,
 		FirstSegment: event.SegmentText,
+		OccurredAt:   fixtureTime1700000000,
+		NativeID:     "m1",
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "hello"},
+		},
 	}
 
 	discordInteractionFixture = Fixture{
 		Name: "interaction-create",
 		Payload: `{"type":"interaction_create","channel_id":"c1","guild_id":"g1",` +
+			`"occurred_at":"2023-11-14T22:13:20Z",` +
 			`"interaction":{"id":"i1","type":2,"channel_id":"c1","guild_id":"g1",` +
 			`"token":"tok","data":{"name":"ping","custom_id":"btn"},"member":{"user":{"id":"u1","username":"alice"}}}}`,
-		Kind:        event.KindInteraction,
-		ChatID:      "c1",
-		ChatIsGroup: true,
-		ParentID:    "g1",
-		SenderID:    "u1",
+		Kind:         event.KindInteraction,
+		ChatID:       "c1",
+		ChatIsGroup:  true,
+		ParentID:     "g1",
+		SenderID:     "u1",
+		OccurredAt:   fixtureTime1700000000,
+		NativeID:     "i1",
+		SegmentCount: 1,
+		FirstSegment: event.SegmentText,
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "/ping"},
+		},
 	}
 
 	milkyGroupFixture = Fixture{
@@ -716,8 +847,18 @@ var (
 		ChatIsGroup:  true,
 		SenderID:     "30003",
 		SenderName:   "alice-card",
+		SenderRole:   event.GroupRoleAdmin,
 		SegmentCount: 3,
 		FirstSegment: event.SegmentText,
+		OccurredAt:   fixtureTime1700000000,
+		NativeID:     "42",
+		MentionAware: true,
+		Mentions:     []event.User{{ID: "10001"}},
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "hello "},
+			{Type: event.SegmentMention, UserID: "10001"},
+			{Type: event.SegmentImage, URL: "img-1"},
+		},
 	}
 
 	satoriMessageFixture = Fixture{
@@ -742,6 +883,15 @@ var (
 		SenderName:   "alice",
 		SegmentCount: 3,
 		FirstSegment: event.SegmentMention,
+		OccurredAt:   fixtureTime1700000000,
+		NativeID:     "m1",
+		MentionAware: true,
+		Mentions:     []event.User{{ID: "10001"}},
+		Segments: []SegmentExpect{
+			{Type: event.SegmentMention, UserID: "10001"},
+			{Type: event.SegmentText, Text: " hello "},
+			{Type: event.SegmentImage, URL: "https://example.com/a.png"},
+		},
 	}
 
 	qqGroupFixture = Fixture{
@@ -749,13 +899,23 @@ var (
 		Payload: `{"t":"GROUP_AT_MESSAGE_CREATE","id":"evt-1","d":{"id":"msg-1",` +
 			`"content":"<@!bot> /ping","timestamp":"2023-11-15T06:13:20Z","group_openid":"g1",` +
 			`"author":{"member_openid":"u1","member_nickname":"alice","member_role":"admin"}}}`,
-		Kind:         event.KindGroupMessage,
-		ChatID:       "g1",
-		ChatIsGroup:  true,
-		SenderID:     "u1",
-		SenderName:   "alice",
-		SegmentCount: 2,
-		FirstSegment: event.SegmentMention,
+		Kind:          event.KindGroupMessage,
+		ChatID:        "g1",
+		ChatIsGroup:   true,
+		SenderID:      "u1",
+		SenderName:    "alice",
+		SenderRole:    event.GroupRoleAdmin,
+		SegmentCount:  2,
+		FirstSegment:  event.SegmentMention,
+		OccurredAt:    fixtureTimeQQ,
+		NativeID:      "msg-1",
+		MentionAware:  true,
+		DirectedAtBot: true,
+		Mentions:      []event.User{{ID: "bot", IsSelf: true}},
+		Segments: []SegmentExpect{
+			{Type: event.SegmentMention, UserID: "bot"},
+			{Type: event.SegmentText, Text: "/ping"},
+		},
 	}
 
 	wechatGroupFixture = Fixture{
@@ -768,6 +928,11 @@ var (
 		SenderID:     "u1",
 		SegmentCount: 1,
 		FirstSegment: event.SegmentText,
+		OccurredAt:   fixtureTime1700000000,
+		NativeID:     "m1",
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "/ping"},
+		},
 	}
 
 	terminalFixture = Fixture{
@@ -780,5 +945,9 @@ var (
 		SenderName:   "local",
 		SegmentCount: 1,
 		FirstSegment: event.SegmentText,
+		NativeID:     "",
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "hello"},
+		},
 	}
 )

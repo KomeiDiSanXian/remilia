@@ -279,7 +279,11 @@ func (c *wsClient) dispatch(frame Frame) {
 }
 
 func (c *wsClient) pingLoop(ctx context.Context) {
-	ticker := time.NewTicker(pingInterval)
+	interval := c.cfg.PingInterval
+	if interval <= 0 {
+		interval = pingInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {

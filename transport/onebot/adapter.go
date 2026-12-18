@@ -813,7 +813,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		params["user_id"] = e.Target
 		params["reject_add_request"] = false
 	default:
-		return transport.RawCommand{}, fmt.Errorf("onebot: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: onebot: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	obj := map[string]any{"action": action, "params": params}
 	payload, err := jsonx.Marshal(obj)
@@ -1193,7 +1193,7 @@ func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 			}
 			out = append(out, map[string]any{"type": "file", "data": map[string]any{"file": file, "name": s.Name}})
 		default:
-			return nil, fmt.Errorf("onebot: unsupported segment %s", s.Type)
+			return nil, fmt.Errorf("%w: onebot: unsupported segment %s", transport.ErrNotSupported, s.Type)
 		}
 	}
 	return out, nil

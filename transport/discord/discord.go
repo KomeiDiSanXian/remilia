@@ -42,6 +42,8 @@ type Config struct {
 	Intents discordgo.Intent
 	// EventBufferSize 默认 128。
 	EventBufferSize int
+	// HTTPClient 可选；非 nil 时替代 discordgo 默认 HTTP 客户端（测试可注入本地 mock）。
+	HTTPClient *http.Client
 	// Spool 是入站持久化队列；interactions 模式非 nil 时必须在回 type=5 前 Append（#349）。
 	Spool spool.Spool
 }
@@ -124,6 +126,9 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("discord: new session: %w", err)
 	}
+	if a.cfg.HTTPClient != nil {
+		s.Client = a.cfg.HTTPClient
+	}
 	s.Identify.Intents = a.cfg.Intents
 	a.registerHandlers(s)
 	a.mu.Lock()
@@ -150,6 +155,18 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		}
 		return nil
 	case <-ctx.Done():
+		// 取消时立即解除 a.session，避免 Open 仍在后台时后续 Connect 永远报 already connected；
+		// 后台 Open 若最终成功则关闭它，防止泄漏连接。
+		a.mu.Lock()
+		if a.session == s {
+			a.session = nil
+		}
+		a.mu.Unlock()
+		go func() {
+			if err := <-done; err == nil {
+				_ = s.Close()
+			}
+		}()
 		return ctx.Err()
 	}
 }
@@ -226,6 +243,9 @@ func (a *Adapter) Shard() (int, int, bool) {
 	defer a.mu.Unlock()
 	if a.session == nil || a.session.ShardCount < 1 {
 		// #278：未连接或 total 未知时报告 0/1，不能把手里的 total=0 当成合法分片。
+		return 0, 1, false
+	}
+	if a.session.ShardID < 0 || a.session.ShardID >= a.session.ShardCount {
 		return 0, 1, false
 	}
 	return a.session.ShardID, a.session.ShardCount, a.session.ShardCount > 1
@@ -676,19 +696,27 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		method = "send"
-		params["content"] = textOf(e.Message.Segments)
+		content := textOf(e.Message.Segments)
+		params["content"] = content
+		hasMedia := false
 		if path := mediaPath(e.Message.Segments); path != "" {
 			method = "send_file"
 			params["file_path"] = path
+			hasMedia = true
 		} else {
 			for _, s := range e.Message.Segments {
 				switch s.Type {
 				case event.SegmentFile, event.SegmentImage, event.SegmentAudio, event.SegmentVideo:
 					if s.URL != "" {
-						params["content"] = strings.TrimSpace(params["content"].(string) + "\n" + s.URL)
+						content = strings.TrimSpace(content + "\n" + s.URL)
+						hasMedia = true
 					}
 				}
 			}
+			params["content"] = content
+		}
+		if !hasMedia && strings.TrimSpace(content) == "" && len(e.Message.Embeds) == 0 && len(e.Message.Buttons) == 0 {
+			return transport.RawCommand{}, errors.New("discord: empty message")
 		}
 	case effect.ActionEdit:
 		if e.Message.MessageID == "" {
@@ -715,7 +743,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["remove"] = true
 		}
 		params["message_id"] = e.Message.MessageID
-		params["emoji"] = textOf(e.Message.Segments)
+		emoji := strings.TrimSpace(textOf(e.Message.Segments))
+		if emoji == "" {
+			return transport.RawCommand{}, errors.New("discord: react requires emoji")
+		}
+		params["emoji"] = emoji
 	case effect.ActionMute:
 		if e.Target == "" || e.Chat.ParentID == "" {
 			return transport.RawCommand{}, errors.New("discord: timeout requires guild and target")
@@ -736,7 +768,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		params["guild_id"] = e.Chat.ParentID
 		params["user_id"] = e.Target
 	default:
-		return transport.RawCommand{}, fmt.Errorf("discord: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: discord: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	if followupToken != "" && (method == "send" || method == "send_file") {
 		method = "followup"
@@ -896,7 +928,7 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		userID, _ := call.Params["user_id"].(string)
 		return "", s.GuildBanCreate(guildID, userID, 0)
 	default:
-		return "", fmt.Errorf("discord: unsupported method %q", call.Method)
+		return "", fmt.Errorf("%w: discord: unsupported method %q", transport.ErrNotSupported, call.Method)
 	}
 }
 
