@@ -785,7 +785,7 @@ func TestWALPortableCrashDuringHistoryArchiveRecovers(t *testing.T) {
 	if !strings.HasSuffix(string(archive), "\n") {
 		t.Fatalf("archive lacks newline: %q", archive)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(archive)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(archive)), "\n") {
 		var d transport.Delivery
 		if err := jsonx.Unmarshal([]byte(line), &d); err != nil {
 			t.Fatalf("archive line corrupt %q: %v", line, err)

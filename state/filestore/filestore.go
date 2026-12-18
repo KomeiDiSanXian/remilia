@@ -337,9 +337,7 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 		oldDirty := n.dirty
 		n.dirty = true
 		if err := s.save(n); err != nil {
-			for key, e := range removed {
-				n.entries[key] = e
-			}
+			maps.Copy(n.entries, removed)
 			n.dirty = oldDirty
 			return nil, err
 		}
