@@ -60,6 +60,22 @@ func (q *envelopeQueue) push(item Delivery) (dropped, ok bool) {
 	return dropped, true
 }
 
+// tryPush 仅在队列有空位时入队；不应用 DropPolicy，也不会丢弃队列中已有项。
+//
+// 返回 false 表示队列已满或已关闭，调用方应保留该条目（例如 requeue 导入
+// 时留在 requeue 文件中），避免静默丢弃（#378）。
+func (q *envelopeQueue) tryPush(item Delivery) bool {
+	q.mu.Lock()
+	if q.closed || len(q.items) >= q.capacity {
+		q.mu.Unlock()
+		return false
+	}
+	q.items = append(q.items, item)
+	q.mu.Unlock()
+	q.signal()
+	return true
+}
+
 // pop 阻塞取队首；队列关闭且为空、或 ctx 取消时返回 false。
 func (q *envelopeQueue) pop(ctx context.Context) (Delivery, bool) {
 	for {

@@ -20,6 +20,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -27,6 +29,14 @@ import (
 var (
 	// ErrNotActive 表示 runtime 尚未 Activate，不能产生效果。
 	ErrNotActive = errors.New("runtime: not active")
+)
+
+const (
+	// spoolQuotaHealthReason 是 spool 配额耗尽期间的健康原因（#351）。
+	spoolQuotaHealthReason = "spool quota exhausted"
+	// spoolQuotaBackoffMin/Max 是 spool 配额背压的重试退避区间（#351）。
+	spoolQuotaBackoffMin = 10 * time.Millisecond
+	spoolQuotaBackoffMax = 500 * time.Millisecond
 )
 
 // Lifecycle 是插件宿主的生命周期（*plugin.Host 实现）。
@@ -236,6 +246,8 @@ type Runtime struct {
 	// stopping 表示 Start 失败清理或 Stop 已开始，source 退出不算故障（#267）。
 	stopping bool
 	health   healthState
+	// spoolQuotaBlocked 是当前因 spool 配额耗尽而阻塞的 source 派发数（#351）。
+	spoolQuotaBlocked int
 	// acker 是交互事件平台 ACK 的实现（#235）；nil 表示平台无需/不支持。
 	acker transport.InteractionAcker
 
@@ -508,6 +520,85 @@ func (r *Runtime) Health() Health {
 		LastError:    r.health.lastError,
 		LastErrorAt:  r.health.lastErrorAt,
 		SourceErrors: r.health.failures,
+	}
+}
+
+// isSpoolQuotaError 报告 spool 后端配额耗尽错误（#351）。
+func isSpoolQuotaError(err error) bool {
+	return errors.Is(err, wal.ErrQuotaExceeded) || errors.Is(err, redisstream.ErrQuotaExceeded)
+}
+
+// markSpoolQuotaBlocked 标记 spool 配额背压并使 Ready() 变为 false（#351）。
+// 多个 source 同时阻塞时只保留一个健康原因，返回是否由本次调用完成标记。
+func (r *Runtime) markSpoolQuotaBlocked(err error) bool {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return false
+	}
+	r.spoolQuotaBlocked++
+	first := r.spoolQuotaBlocked == 1
+	if first {
+		r.health.reason = spoolQuotaHealthReason
+		if err != nil {
+			r.health.lastError = err.Error()
+		}
+		r.health.lastErrorAt = time.Now()
+		r.health.failures++
+	} else if err != nil {
+		r.health.lastError = err.Error()
+	}
+	r.mu.Unlock()
+	if first {
+		r.report(fmt.Errorf("runtime: spool append quota: %w", err))
+	}
+	return true
+}
+
+// clearSpoolQuotaBlocked 在配额恢复（或背压等待结束）后恢复健康状态（#351）。
+func (r *Runtime) clearSpoolQuotaBlocked() {
+	r.mu.Lock()
+	if r.spoolQuotaBlocked > 0 {
+		r.spoolQuotaBlocked--
+	}
+	if r.spoolQuotaBlocked == 0 && r.health.reason == spoolQuotaHealthReason {
+		r.health.reason = ""
+		r.health.lastError = ""
+	}
+	r.mu.Unlock()
+}
+
+// appendWithSpoolQuotaBackpressure 在 spool 配额耗尽时阻塞重试当前 delivery，
+// 不把推送型入口（Nack 为 no-op）的事件静默丢弃；等待期间 Ready() 为 false（#351）。
+func (r *Runtime) appendWithSpoolQuotaBackpressure(ctx, spanCtx context.Context, d transport.Delivery) (spool.Stored, error) {
+	stored, err := r.cfg.Spool.Append(spanCtx, d)
+	if err == nil || !isSpoolQuotaError(err) {
+		return stored, err
+	}
+	// 按 delivery 计数一次配额背压，并让 readiness 反映当前不可接收入口的状态。
+	r.recordQuotaReason(qos.ReasonRate)
+	if marked := r.markSpoolQuotaBlocked(err); marked {
+		defer r.clearSpoolQuotaBlocked()
+	}
+	delay := spoolQuotaBackoffMin
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return spool.Stored{}, ctx.Err()
+		case <-timer.C:
+		}
+		stored, err = r.cfg.Spool.Append(spanCtx, d)
+		if err == nil || !isSpoolQuotaError(err) {
+			return stored, err
+		}
+		if delay < spoolQuotaBackoffMax {
+			delay *= 2
+			if delay > spoolQuotaBackoffMax {
+				delay = spoolQuotaBackoffMax
+			}
+		}
 	}
 }
 
@@ -934,11 +1025,16 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 				attribute.String("event.receipt", string(d.Receipt)),
 				attribute.Int64("event.seq", int64(d.Seq)),
 			)
-			stored, err := r.cfg.Spool.Append(spanCtx, d)
+			stored, err := r.appendWithSpoolQuotaBackpressure(ctx, spanCtx, d)
 			if err != nil {
 				span.RecordError(err)
 				span.SetStatus(codes.Error, "spool append")
 				span.End()
+				if ctx.Err() != nil {
+					// 等待配额期间上下文取消：直接结束 source，不对当前 delivery
+					// 执行 Nack-and-continue（#351）。
+					return
+				}
 				if errors.Is(err, qos.ErrQuotaExceeded) {
 					// reject 模式：GuardedSpool 返回 *qos.QuotaError。
 					r.recordQuotaError(err)

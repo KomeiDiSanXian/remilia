@@ -37,6 +37,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -96,9 +97,19 @@ type appendResult struct {
 }
 
 type appendRequest struct {
-	delivery transport.Delivery
-	sync     bool
-	result   chan appendResult
+	delivery    transport.Delivery
+	sync        bool
+	result      chan appendResult
+	reservation *appendReservation
+}
+
+// appendReservation 预占同一 receipt 的并发 Append：在首个请求落盘/失败前，
+// 其它相同 receipt 的调用等待同一个结果，避免同一 receipt 被分配多个 Seq。
+type appendReservation struct {
+	done    chan struct{}
+	stored  spool.Stored
+	err     error
+	waiters int
 }
 
 // WAL 是单账号的本地 spool。
@@ -122,12 +133,18 @@ type WAL struct {
 
 	entries      []*entry
 	byReceipt    map[transport.Receipt]*entry
+	pending      map[transport.Receipt]*appendReservation
 	nextSeq      uint64
 	committedSeq uint64
 	done         map[uint64]bool
 	stats        spool.Stats
 	closed       bool
 	failed       error
+
+	// afterReceiveHook/reserveHook 是测试钩子：分别用于在 flushLoop 收集批次前
+	// 以及 receipt 预占/等待时提供确定性同步屏障。
+	afterReceiveHook atomic.Pointer[func()]
+	reserveHook      atomic.Pointer[func(transport.Receipt, bool)]
 
 	// life 保证 Close 等待所有 Append/Sync 完成后再停 flusher。
 	life        sync.RWMutex
@@ -264,6 +281,7 @@ func OpenConfig(cfg Config) (*WAL, error) {
 		maxBytes:         maxLogBytes,
 		compactBytes:     compactMinBytes,
 		byReceipt:        make(map[transport.Receipt]*entry),
+		pending:          make(map[transport.Receipt]*appendReservation),
 		done:             make(map[uint64]bool),
 		stats:            spool.Stats{},
 		appendCh:         make(chan *appendRequest, appendQueueCap),
@@ -468,23 +486,86 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, e
 		w.mu.Unlock()
 		return stored, nil
 	}
+	// #350：同一 receipt 的并发请求在预占表里等待首个请求的结果，不能各自
+	// 进入 appendCh 后分配到不同 Seq/帧。
+	if res, ok := w.pending[d.Receipt]; ok {
+		res.waiters++
+		w.mu.Unlock()
+		if hook := w.reserveHook.Load(); hook != nil {
+			(*hook)(d.Receipt, true)
+		}
+		var stored spool.Stored
+		var err error
+		select {
+		case <-res.done:
+			stored, err = res.stored, res.err
+		case <-ctx.Done():
+			// 第一个请求仍可能落盘；按 receipt 去重可容忍重复投递。
+			err = ctx.Err()
+		}
+		w.mu.Lock()
+		res.waiters--
+		if err == nil {
+			w.stats.Deduped++
+		}
+		w.mu.Unlock()
+		return stored, err
+	}
+	if w.pending == nil {
+		// 兼容测试中直接构造的最小 WAL 字面量。
+		w.pending = make(map[transport.Receipt]*appendReservation)
+	}
+	res := &appendReservation{done: make(chan struct{})}
+	w.pending[d.Receipt] = res
 	w.mu.Unlock()
+	if hook := w.reserveHook.Load(); hook != nil {
+		(*hook)(d.Receipt, false)
+	}
 
-	req := &appendRequest{delivery: cloneDelivery(d), result: make(chan appendResult, 1)}
+	req := &appendRequest{delivery: cloneDelivery(d), reservation: res}
 	select {
 	case w.appendCh <- req:
 	case <-ctx.Done():
 		// #200：队列满时也必须响应取消，否则调用方的超时会卡在 fsync 后面。
+		w.abortReservation(d.Receipt, res, ctx.Err())
 		return spool.Stored{}, ctx.Err()
 	case <-w.stopCh:
+		w.abortReservation(d.Receipt, res, ErrClosed)
 		return spool.Stored{}, ErrClosed
 	}
 	select {
-	case res := <-req.result:
+	case <-res.done:
 		return res.stored, res.err
 	case <-ctx.Done():
 		// 记录可能已经落盘；按 receipt 去重可容忍重复投递。
 		return spool.Stored{}, ctx.Err()
+	}
+}
+
+// abortReservation 在请求尚未进入队列时回滚预占，并唤醒可能已等待的调用方。
+func (w *WAL) abortReservation(receipt transport.Receipt, res *appendReservation, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, ok := w.pending[receipt]; ok && cur == res {
+		delete(w.pending, receipt)
+	}
+	res.stored = spool.Stored{}
+	res.err = err
+	close(res.done)
+}
+
+// completeRequestLocked 完成单个请求的结果与 receipt 预占清理；调用方必须持有 w.mu。
+func (w *WAL) completeRequestLocked(req *appendRequest, stored spool.Stored, err error) {
+	if res := req.reservation; res != nil {
+		if cur, ok := w.pending[req.delivery.Receipt]; ok && cur == res {
+			delete(w.pending, req.delivery.Receipt)
+		}
+		res.stored = stored
+		res.err = err
+		close(res.done)
+	}
+	if req.result != nil {
+		req.result <- appendResult{stored: stored, err: err}
 	}
 }
 
@@ -496,6 +577,9 @@ func (w *WAL) flushLoop() {
 			w.flush(w.drainAll())
 			return
 		case first := <-w.appendCh:
+			if hook := w.afterReceiveHook.Load(); hook != nil {
+				(*hook)()
+			}
 			w.flush(w.collect(first))
 		}
 	}
@@ -567,27 +651,33 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 	w.mu.Lock()
 	if w.failed != nil {
 		err := w.failed
-		w.mu.Unlock()
 		for _, req := range reqs {
-			req.result <- appendResult{err: err}
+			w.completeRequestLocked(req, spool.Stored{}, err)
 		}
+		w.mu.Unlock()
 		return
 	}
 	if w.closed {
-		w.mu.Unlock()
 		for _, req := range reqs {
-			req.result <- appendResult{err: ErrClosed}
+			w.completeRequestLocked(req, spool.Stored{}, ErrClosed)
 		}
+		w.mu.Unlock()
 		return
 	}
 
-	type pending struct {
+	type pendingFrame struct {
 		req    *appendRequest
 		stored spool.Stored
 		size   int64
 	}
+	type duplicateFrame struct {
+		req    *appendRequest
+		target *pendingFrame
+	}
 	var buf bytes.Buffer
-	out := make([]pending, 0, len(reqs))
+	out := make([]*pendingFrame, 0, len(reqs))
+	byReceipt := make(map[transport.Receipt]*pendingFrame, len(reqs))
+	var duplicates []duplicateFrame
 	// #213：先在局部变量上分配 Seq，只有落盘成功后才提交 nextSeq；
 	// 配额拒绝等可恢复错误不能留下 Seq 空洞，否则连续 commit 水位会永远卡住。
 	next := w.nextSeq
@@ -595,11 +685,18 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		d := req.delivery
 		if e, ok := w.byReceipt[d.Receipt]; ok {
 			w.stats.Deduped++
-			req.result <- appendResult{stored: spool.Stored{
+			w.completeRequestLocked(req, spool.Stored{
 				Receipt: e.delivery.Receipt,
 				Seq:     e.delivery.Seq,
 				Pos:     e.delivery.Pos,
-			}}
+			}, nil)
+			continue
+		}
+		// #350：同一批次内相同 receipt 复用同一帧/Seq，避免后一个重复帧覆盖
+		// byReceipt 让前一个 Seq 永远无法 Commit。
+		if target, ok := byReceipt[d.Receipt]; ok {
+			w.stats.Deduped++
+			duplicates = append(duplicates, duplicateFrame{req: req, target: target})
 			continue
 		}
 		// #231：入口时间用于历史回放窗口；旧调用方不设置时由 spool 填充。
@@ -612,16 +709,16 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
 		payload, err := jsonx.Marshal(d)
 		if err != nil {
-			req.result <- appendResult{err: fmt.Errorf("wal: encode delivery: %w", err)}
+			w.completeRequestLocked(req, spool.Stored{}, fmt.Errorf("wal: encode delivery: %w", err))
 			continue
 		}
 		if len(payload) > maxRecord {
-			req.result <- appendResult{err: ErrRecordTooLarge}
+			w.completeRequestLocked(req, spool.Stored{}, ErrRecordTooLarge)
 			continue
 		}
 		appendFrame(&buf, payload)
 		next = seq
-		out = append(out, pending{
+		frame := &pendingFrame{
 			req: req,
 			stored: spool.Stored{
 				Receipt: d.Receipt,
@@ -629,11 +726,21 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 				Pos:     d.Pos,
 			},
 			size: int64(headerSize) + int64(len(payload)),
-		})
+		}
+		out = append(out, frame)
+		byReceipt[d.Receipt] = frame
 	}
 	if buf.Len() == 0 {
 		w.mu.Unlock()
 		return
+	}
+	failAll := func(err error) {
+		for _, p := range out {
+			w.completeRequestLocked(p.req, spool.Stored{}, err)
+		}
+		for _, dup := range duplicates {
+			w.completeRequestLocked(dup.req, spool.Stored{}, err)
+		}
 	}
 	// #213：超过配额时先尝试回收已提交记录；未提交记录绝不丢弃。
 	// 只有回收后确实能放行这一批时才重写，避免未提交积压很大时反复全量重写。
@@ -644,34 +751,26 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		}
 		if w.failed != nil {
 			err := w.failed
+			failAll(err)
 			w.mu.Unlock()
-			for _, p := range out {
-				p.req.result <- appendResult{err: err}
-			}
 			return
 		}
 		if w.logBytes+int64(buf.Len()) > w.maxBytes {
+			failAll(ErrQuotaExceeded)
 			w.mu.Unlock()
-			for _, p := range out {
-				p.req.result <- appendResult{err: ErrQuotaExceeded}
-			}
 			return
 		}
 	}
 	if err := writeAll(w.file, buf.Bytes()); err != nil {
 		w.failed = fmt.Errorf("wal: write: %w", err)
+		failAll(w.failed)
 		w.mu.Unlock()
-		for _, p := range out {
-			p.req.result <- appendResult{err: w.failed}
-		}
 		return
 	}
 	if err := w.file.Sync(); err != nil {
 		w.failed = fmt.Errorf("wal: sync: %w", err)
+		failAll(w.failed)
 		w.mu.Unlock()
-		for _, p := range out {
-			p.req.result <- appendResult{err: w.failed}
-		}
 		return
 	}
 	for _, p := range out {
@@ -681,7 +780,12 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		w.entries = append(w.entries, e)
 		w.byReceipt[e.delivery.Receipt] = e
 		w.stats.Appended++
-		p.req.result <- appendResult{stored: p.stored}
+	}
+	for _, p := range out {
+		w.completeRequestLocked(p.req, p.stored, nil)
+	}
+	for _, dup := range duplicates {
+		w.completeRequestLocked(dup.req, dup.target.stored, nil)
 	}
 	w.nextSeq = next
 	w.logBytes += int64(buf.Len())

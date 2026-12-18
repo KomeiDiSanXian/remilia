@@ -216,6 +216,38 @@ func (q *DLQ) Requeued(subscription string) ([]Envelope, error) {
 	return out, nil
 }
 
+// ReplaceRequeued 原子替换某订阅的 requeue 文件内容（部分导入后只保留未入队
+// 信封，#378）。envelopes 为空时删除 requeue 文件。
+func (q *DLQ) ReplaceRequeued(subscription string, envelopes []Envelope) error {
+	if q == nil {
+		return errors.New("egress: dlq is nil")
+	}
+	if _, err := q.path(subscription); err != nil {
+		return err
+	}
+	path := q.requeuePath(subscription)
+	if len(envelopes) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("egress: requeue remove: %w", err)
+		}
+		return nil
+	}
+	lines := make([][]byte, 0, len(envelopes))
+	for i, env := range envelopes {
+		if err := env.Validate(); err != nil {
+			return fmt.Errorf("egress: requeue %s entry %d: %w", subscription, i+1, err)
+		}
+		raw, err := jsonx.Marshal(env)
+		if err != nil {
+			return fmt.Errorf("egress: requeue %s encode entry %d: %w", subscription, i+1, err)
+		}
+		lines = append(lines, raw)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return rewriteLines(path, lines)
+}
+
 // ClearRequeued 删除某订阅的 requeue 文件（导入完成后调用）。
 func (q *DLQ) ClearRequeued(subscription string) error {
 	if q == nil {
