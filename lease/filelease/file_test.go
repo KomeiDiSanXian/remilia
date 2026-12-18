@@ -573,3 +573,50 @@ func waitClosed(t *testing.T, ch <-chan lease.Assignment) {
 		}
 	}
 }
+
+func TestReplaceFileRetriesTransientRename(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "x.meta")
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatalf("write dst: %v", err)
+	}
+	if err := os.WriteFile(tmp, []byte("new"), 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	calls := 0
+	err := replaceFileWithRename(tmp, dst, func(oldPath, newPath string) error {
+		calls++
+		if calls == 1 {
+			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: os.ErrPermission}
+		}
+		return os.Rename(oldPath, newPath)
+	}, 0)
+	if err != nil {
+		t.Fatalf("replaceFileWithRename: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("rename calls = %d, want 2", calls)
+	}
+	raw, err := os.ReadFile(dst)
+	if err != nil || string(raw) != "new" {
+		t.Fatalf("dst content = %q, %v; want new", raw, err)
+	}
+	if _, err := os.Stat(tmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tmp still exists: %v", err)
+	}
+}
+
+func TestReplaceFilePersistentRenameErrorBounded(t *testing.T) {
+	calls := 0
+	err := replaceFileWithRename("x.tmp", "x.meta", func(oldPath, newPath string) error {
+		calls++
+		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: os.ErrPermission}
+	}, 0)
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("persistent rename err = %v, want permission", err)
+	}
+	if calls != 11 {
+		t.Fatalf("rename calls = %d, want 11 (1 + 10 retries)", calls)
+	}
+}
