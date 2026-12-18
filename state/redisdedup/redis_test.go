@@ -2,6 +2,8 @@ package redisdedup
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -26,14 +28,22 @@ func testStore(t *testing.T) (*Store, *redis.Client) {
 	if err := client.Ping(ctx).Err(); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	s, err := Open(context.Background(), Config{
-		Client: client,
-		Prefix: fmt.Sprintf("testdedup:%d:", time.Now().UnixNano()),
-	})
+	prefix := fmt.Sprintf("testdedup:%d:%s:", os.Getpid(), rand.Text())
+	s, err := Open(context.Background(), Config{Client: client, Prefix: prefix})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		iter := client.Scan(cleanupCtx, 0, prefix+"*", 256).Iterator()
+		var keys []string
+		for key := range iter.Vals(cleanupCtx) {
+			keys = append(keys, key)
+		}
+		if len(keys) > 0 {
+			_ = client.Del(cleanupCtx, keys...).Err()
+		}
 		_ = client.Close()
 	})
 	return s, client
@@ -41,12 +51,14 @@ func testStore(t *testing.T) (*Store, *redis.Client) {
 
 func TestClaimReleaseExpiry(t *testing.T) {
 	ctx := context.Background()
-	s, _ := testStore(t)
-	defer s.Close()
+	s, client := testStore(t)
 
 	ok, err := s.Claim(ctx, "k", time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("first Claim = %v, %v", ok, err)
+	}
+	if ttl, err := client.PTTL(ctx, s.prefix+"k").Result(); err != nil || ttl <= 0 || ttl > time.Minute {
+		t.Fatalf("PTTL after Claim = %v, %v; want (0,1m]", ttl, err)
 	}
 	ok, err = s.Claim(ctx, "k", time.Minute)
 	if err != nil || ok {
@@ -59,17 +71,78 @@ func TestClaimReleaseExpiry(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Claim after release = %v, %v", ok, err)
 	}
+
+	// 确定性模拟过期：把 key 到期时间设在过去，Claim 必须重新成功（不依赖 sleep）。
+	if err := client.PExpireAt(ctx, s.prefix+"k", time.UnixMilli(1)).Err(); err != nil {
+		t.Fatalf("PExpireAt: %v", err)
+	}
+	ok, err = s.Claim(ctx, "k", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("Claim after expiry = %v, %v", ok, err)
+	}
 }
 
-func TestExpiry(t *testing.T) {
+func TestClaimValidationAndContext(t *testing.T) {
 	ctx := context.Background()
 	s, _ := testStore(t)
-	defer s.Close()
-	if ok, err := s.Claim(ctx, "k", 50*time.Millisecond); err != nil || !ok {
-		t.Fatalf("Claim = %v, %v", ok, err)
+
+	if ok, err := s.Claim(ctx, "", time.Minute); err == nil || ok {
+		t.Fatalf("Claim(empty key) = %v, %v; want error", ok, err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	if ok, err := s.Claim(ctx, "k", time.Minute); err != nil || !ok {
-		t.Fatalf("Claim after expiry = %v, %v", ok, err)
+	for _, ttl := range []time.Duration{0, -time.Second} {
+		if ok, err := s.Claim(ctx, "k", ttl); err == nil || ok {
+			t.Fatalf("Claim(ttl=%s) = %v, %v; want error", ttl, ok, err)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if ok, err := s.Claim(canceled, "k", time.Minute); !errors.Is(err, context.Canceled) || ok {
+		t.Fatalf("Claim(canceled) = %v, %v; want context.Canceled", ok, err)
+	}
+	if err := s.Release(canceled, "k"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Release(canceled) = %v; want context.Canceled", err)
+	}
+}
+
+func TestCloseOwnership(t *testing.T) {
+	ctx := context.Background()
+	raw := os.Getenv("REDIS_URL")
+	if raw == "" {
+		t.Skip("REDIS_URL not set; skipping Redis DedupStore ownership test")
+	}
+	opt, err := redis.ParseURL(raw)
+	if err != nil {
+		t.Fatalf("ParseURL: %v", err)
+	}
+
+	shared := redis.NewClient(opt)
+	defer func() { _ = shared.Close() }()
+	s, err := Open(ctx, Config{Client: shared, Prefix: fmt.Sprintf("testdedup:%d:%s:shared:", os.Getpid(), rand.Text())})
+	if err != nil {
+		t.Fatalf("Open shared: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close shared: %v", err)
+	}
+	if err := shared.Ping(ctx).Err(); err != nil {
+		t.Fatalf("injected client was closed by Store.Close: %v", err)
+	}
+
+	owned, err := Open(ctx, Config{
+		Addr:     opt.Addr,
+		Username: opt.Username,
+		Password: opt.Password,
+		DB:       opt.DB,
+		Prefix:   fmt.Sprintf("testdedup:%d:%s:owned:", os.Getpid(), rand.Text()),
+	})
+	if err != nil {
+		t.Fatalf("Open owned: %v", err)
+	}
+	client := owned.client
+	if err := owned.Close(); err != nil {
+		t.Fatalf("Close owned: %v", err)
+	}
+	if err := client.Ping(ctx).Err(); err == nil {
+		t.Fatal("owned client should be closed after Store.Close")
 	}
 }

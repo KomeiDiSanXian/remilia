@@ -92,7 +92,11 @@ local id = ARGV[1]
 if id_le(id, current) then
   redis.call('ZREM', KEYS[2], id)
   redis.call('HDEL', KEYS[4], ARGV[2])
-  return current
+  return 0
+end
+if redis.call('ZSCORE', KEYS[2], id) then
+  redis.call('HDEL', KEYS[4], ARGV[2])
+  return 0
 end
 redis.call('ZADD', KEYS[2], 0, id)
 while true do
@@ -119,7 +123,7 @@ else
   minid = string.format('%d-%d', ms, seq + 1)
 end
 redis.call('XTRIM', KEYS[3], 'MINID', minid)
-return current
+return 1
 `
 
 // Config 是 Redis Streams spool 的配置。
@@ -316,11 +320,14 @@ func (s *Spool) Commit(ctx context.Context, receipt transport.Receipt) error {
 		return nil
 	}
 	keys := []string{s.commitKey, s.doneKey, s.streamKey, s.ridxKey}
-	if _, err := redis.NewScript(commitScript).Run(ctx, s.client, keys,
-		id, string(receipt), s.auditWindow.Milliseconds()).Result(); err != nil {
+	changed, err := redis.NewScript(commitScript).Run(ctx, s.client, keys,
+		id, string(receipt), s.auditWindow.Milliseconds()).Int()
+	if err != nil {
 		return fmt.Errorf("redisstream: commit: %w", err)
 	}
-	s.committed.Add(1)
+	if changed == 1 {
+		s.committed.Add(1)
+	}
 	return nil
 }
 

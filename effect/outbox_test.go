@@ -157,7 +157,6 @@ func TestOutboxCloseRejectsEnqueue(t *testing.T) {
 	if err := o.Enqueue(context.Background(), eff("a", "s")); !errors.Is(err, ErrOutboxClosed) {
 		t.Fatalf("Enqueue after close = %v, want ErrOutboxClosed", err)
 	}
-	time.Sleep(time.Millisecond)
 }
 
 // TestMemoryOutboxCloseAfterCancelWaits 覆盖 #284：取消生命周期 ctx 后

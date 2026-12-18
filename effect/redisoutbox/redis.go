@@ -144,6 +144,10 @@ type Outbox struct {
 	scanCursor int64
 	sweepSeen  map[string]struct{}
 
+	// beforeRenew 是测试钩子：每次 renewTurn 前调用（同包测试用于确定性
+	// 模拟 turn 被抢占后的 TurnLost 计数），生产路径为 nil。
+	beforeRenew func(shard, token string)
+
 	counters counters
 }
 
@@ -404,7 +408,7 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 	}
 	dl := decodeDeadLetter(msgs[0])
 	if dl.DedupKey == "" || dl.ShardKey == "" || dl.Effect.DedupKey == "" {
-		return effect.Effect{}, errors.New("redisoutbox: dlq entry is incomplete")
+		return effect.Effect{}, errors.New("redisoutbox: dlq entry is incomplete or corrupt")
 	}
 	raw, err := jsonx.Marshal(dl.Effect)
 	if err != nil {
@@ -440,9 +444,9 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 
 func decodeDeadLetter(msg redis.XMessage) DeadLetter {
 	dl := DeadLetter{StreamID: msg.ID}
-	dl.DedupKey = fmt.Sprint(msg.Values["dedup"])
-	dl.ShardKey = fmt.Sprint(msg.Values["shard"])
-	dl.Error = fmt.Sprint(msg.Values["error"])
+	dl.DedupKey = valueString(msg.Values["dedup"])
+	dl.ShardKey = valueString(msg.Values["shard"])
+	dl.Error = valueString(msg.Values["error"])
 	dl.Attempts = toInt(msg.Values["attempts"])
 	if deadAt := toInt(msg.Values["dead_at"]); deadAt > 0 {
 		dl.DeadAt = time.UnixMilli(deadAt)
@@ -451,6 +455,19 @@ func decodeDeadLetter(msg redis.XMessage) DeadLetter {
 		_ = jsonx.Unmarshal([]byte(raw), &dl.Effect)
 	}
 	return dl
+}
+
+// valueString 把 Redis 字段转成字符串；缺失字段保持为空，避免 fmt.Sprint(nil)
+// 产生 "<nil>" 被误当作合法 dedup/shard 值（DLQ 损坏条目）。
+func valueString(v any) string {
+	switch s := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return s
+	default:
+		return fmt.Sprint(s)
+	}
 }
 
 // Close 停止发送并关闭自建 client；未发送效果留给下一个 owner。
@@ -863,6 +880,9 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		if err := jsonx.Unmarshal([]byte(raw), &e); err != nil {
 			o.deadLetter(shard, dedup, attempts, fmt.Errorf("redisoutbox: decode effect: %w", err), nil)
 			continue
+		}
+		if hook := o.beforeRenew; hook != nil {
+			hook(shard, token)
 		}
 		if !o.renewTurn(shard, token) {
 			o.counters.turnLost.Add(1)

@@ -133,6 +133,12 @@ type MemoryOutbox struct {
 	done      map[string]time.Time
 	doneOrder []doneEntry
 	closed    bool
+	// closeCh 在 Close 时关闭，唤醒处于重试退避中的 worker，避免 Close 被
+	// 长时间 RetryDelay 阻塞；closeChClosed 由 mu 保护防止重复 close。
+	closeCh       chan struct{}
+	closeChClosed bool
+	// waitRetry 等待重试退避；返回 false 表示被 ctx/Close 中止。测试可注入。
+	waitRetry func(ctx context.Context, stop <-chan struct{}, d time.Duration) bool
 	wg        sync.WaitGroup
 
 	expired atomic.Uint64
@@ -173,12 +179,14 @@ func newMemoryOutboxWithClock(ctx context.Context, cfg OutboxConfig, now func() 
 		ctx = context.Background()
 	}
 	o := &MemoryOutbox{
-		cfg:     cfg,
-		ctx:     ctx,
-		now:     now,
-		queues:  make(map[string]*outQueue),
-		pending: make(map[string]bool),
-		done:    make(map[string]time.Time),
+		cfg:       cfg,
+		ctx:       ctx,
+		now:       now,
+		queues:    make(map[string]*outQueue),
+		pending:   make(map[string]bool),
+		done:      make(map[string]time.Time),
+		closeCh:   make(chan struct{}),
+		waitRetry: waitRetryTimer,
 	}
 	o.cond = sync.NewCond(&o.mu)
 	for i := 0; i < cfg.Workers; i++ {
@@ -337,17 +345,31 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 			}
 		}
 		if delay > 0 {
-			select {
-			case <-o.ctx.Done():
-				o.mu.Lock()
-				// 退避期间 ctx 被取消：保留待发项但清除 running，并关闭 outbox，
-				// 使后续 Enqueue 返回错误而不是进入永远不会被调度的队列（#229）。
-				o.stopLocked(q)
-				o.mu.Unlock()
+			if !o.waitRetry(o.ctx, o.closeCh, delay) {
+				if o.ctx.Err() != nil {
+					o.mu.Lock()
+					// 退避期间 ctx 被取消：保留待发项但清除 running，并关闭 outbox，
+					// 使后续 Enqueue 返回错误而不是进入永远不会被调度的队列（#229）。
+					o.stopLocked(q)
+					o.mu.Unlock()
+				}
 				return
-			case <-time.After(delay):
 			}
 		}
+	}
+}
+
+// waitRetryTimer 是默认的重试退避等待：响应生命周期 ctx 与 Close。
+func waitRetryTimer(ctx context.Context, stop <-chan struct{}, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-stop:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -465,6 +487,10 @@ func (o *MemoryOutbox) WaitIdle(ctx context.Context) error {
 func (o *MemoryOutbox) Close(ctx context.Context) error {
 	o.mu.Lock()
 	o.closed = true
+	if !o.closeChClosed {
+		o.closeChClosed = true
+		close(o.closeCh)
+	}
 	o.cond.Broadcast()
 	o.mu.Unlock()
 	o.wg.Wait()

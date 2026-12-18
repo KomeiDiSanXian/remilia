@@ -148,7 +148,9 @@ func TestReplayUncommittedFromFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	if err := o2.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle after reopen: %v", err)
+	}
 	if again.Load() != 0 {
 		t.Fatalf("committed effect replayed %d times", again.Load())
 	}

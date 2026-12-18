@@ -351,6 +351,9 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 		t.Fatal("epoch 2 did not steal the turn")
 	}
 	waitFor(t, "o2 commit", func() bool { return o2.Stats().Committed == 1 })
+	if got := o2.Stats().TurnStolen; got != 1 {
+		t.Fatalf("o2 Stats.TurnStolen = %d, want 1", got)
+	}
 	close(release)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

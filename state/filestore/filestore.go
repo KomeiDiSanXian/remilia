@@ -42,6 +42,9 @@ type Config struct {
 	MaxEntries int
 }
 
+// listSweepLimit 限制单次 List 顺带清理的过期条目数，与 memory/sqlitestore 一致。
+const listSweepLimit = 128
+
 // ErrNamespaceFull 表示 namespace 达到 Config.MaxEntries 上限（修复 #181）。
 var ErrNamespaceFull = errors.New("filestore: namespace entry limit reached")
 
@@ -53,6 +56,8 @@ type Store struct {
 
 	mu         sync.Mutex
 	namespaces map[string]*namespace
+	// now 用于 TTL 计算；生产固定为 time.Now，测试可在包内注入确定性时钟。
+	now func() time.Time
 }
 
 type namespace struct {
@@ -92,6 +97,7 @@ func Open(cfg Config) (*Store, error) {
 		sync:       sync,
 		maxEntries: cfg.MaxEntries,
 		namespaces: make(map[string]*namespace),
+		now:        time.Now,
 	}, nil
 }
 
@@ -101,6 +107,9 @@ func (s *Store) Dir() string { return s.dir }
 // Get 实现 state.Store。
 func (s *Store) Get(ctx context.Context, ns, key string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := state.ValidateKey(ns, key); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -113,7 +122,7 @@ func (s *Store) Get(ctx context.Context, ns, key string) ([]byte, error) {
 	if !ok {
 		return nil, state.ErrNotFound
 	}
-	if expired(e, time.Now()) {
+	if expired(e, s.now()) {
 		delete(n.entries, key)
 		n.dirty = true
 		if err := s.save(n); err != nil {
@@ -129,6 +138,9 @@ func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := state.ValidateKey(ns, key); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -140,7 +152,7 @@ func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...s
 	}
 	e := entry{Value: state.CloneValue(value)}
 	if ttl := state.TTL(opts...); ttl > 0 {
-		exp := time.Now().Add(ttl).UTC()
+		exp := s.now().Add(ttl).UTC()
 		e.ExpiresAt = &exp
 	}
 	n.entries[key] = e
@@ -163,6 +175,9 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if err := state.ValidateKey(ns, key); err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -170,7 +185,7 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 		return false, err
 	}
 	cur, ok := n.entries[key]
-	if expired(cur, time.Now()) {
+	if expired(cur, s.now()) {
 		delete(n.entries, key)
 		ok = false
 	}
@@ -189,7 +204,7 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 		e.ExpiresAt = cur.ExpiresAt
 	}
 	if ttl > 0 {
-		exp := time.Now().Add(ttl).UTC()
+		exp := s.now().Add(ttl).UTC()
 		e.ExpiresAt = &exp
 	}
 	n.entries[key] = e
@@ -200,6 +215,9 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 // Delete 实现 state.Store。
 func (s *Store) Delete(ctx context.Context, ns, key string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := state.ValidateKey(ns, key); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -221,6 +239,9 @@ func (s *Store) DeleteIf(ctx context.Context, ns, key string, old []byte) (bool,
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if err := state.ValidateKey(ns, key); err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
@@ -228,7 +249,7 @@ func (s *Store) DeleteIf(ctx context.Context, ns, key string, old []byte) (bool,
 		return false, err
 	}
 	e, ok := n.entries[key]
-	if !ok || expired(e, time.Now()) || !bytes.Equal(e.Value, old) {
+	if !ok || expired(e, s.now()) || !bytes.Equal(e.Value, old) {
 		return false, nil
 	}
 	delete(n.entries, key)
@@ -241,17 +262,25 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := state.ValidateNamespace(ns); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, err := s.namespace(ns)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	now := s.now()
 	changed := false
+	swept := 0
 	for key, e := range n.entries {
-		if expired(e, now) {
+		if !expired(e, now) {
+			continue
+		}
+		if swept < listSweepLimit {
 			delete(n.entries, key)
+			swept++
 			changed = true
 		}
 	}
@@ -262,7 +291,11 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 		}
 	}
 	keys := make([]string, 0, len(n.entries))
-	for key := range n.entries {
+	for key, e := range n.entries {
+		if expired(e, now) {
+			// 达到清理上限时仍过滤过期项，不返回给调用方。
+			continue
+		}
 		if strings.HasPrefix(key, prefix) {
 			keys = append(keys, key)
 		}
