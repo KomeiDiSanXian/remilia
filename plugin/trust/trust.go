@@ -18,8 +18,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
@@ -113,13 +115,51 @@ func ParseLockfile(data []byte) (*Lockfile, error) {
 	return &lock, nil
 }
 
-// SaveLockfile 以确定性的缩进 JSON 写入 lockfile（条目按插件名排序）。
+// saveMu 串行化进程内并发 SaveLockfile；临时文件+rename 已保证跨进程不会
+// 留下半截 JSON，但 Windows 上并发 rename 到同一目标会短暂报 Access denied。
+//
+//pluginlint:allow: saveMu is process-local framework state serializing SaveLockfile on Windows.
+var saveMu sync.Mutex
+
+// SaveLockfile 以确定性的缩进 JSON 原子写入 lockfile（条目按插件名排序）。
+//
+// 先写同目录临时文件并 fsync，再 rename 替换目标；写入/落盘失败不会破坏已有
+// lockfile，也不会留下临时文件。
 func SaveLockfile(path string, lock *Lockfile) error {
 	data, err := MarshalLockfile(lock)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
+	if err != nil {
+		return fmt.Errorf("plugin trust: write lockfile %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("plugin trust: write lockfile %s: %w", path, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("plugin trust: write lockfile %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("plugin trust: write lockfile %s: %w", path, err)
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("plugin trust: write lockfile %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("plugin trust: write lockfile %s: %w", path, err)
 	}
 	return nil

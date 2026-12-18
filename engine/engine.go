@@ -298,19 +298,35 @@ type registrationState struct {
 	epoch uint64
 	// previousEpoch 记录上一个注册代次，供失败的原地 Reload 回滚（#358）。
 	previousEpoch uint64
-	closed        bool
+	// validEpochs 记录当前生命周期内仍有效的注册代次。成功原地 Reload 后
+	// 旧实例捕获的 Context.Engine 视图仍可注册运行期 matcher；Close/回滚会
+	// 移除对应代次，使迟到 goroutine 的注册被拒绝。
+	validEpochs map[uint64]struct{}
+	closed      bool
 	// fenced 表示该插件有一次超时 Setup 仍在运行；期间无分组的迟到注册
 	// 全部丢弃，直到超时 goroutine 真正退出或下一次 Setup 开始。
 	fenced bool
 }
 
 // Engine 是一个纯同步的 matcher 路由/执行器。
+//
+// 路由、锁与分组状态在各视图共享的 engineCore 中；视图自身携带默认注册分组
+// （见 ScopedRegistration），因此多个 Host 共享同一 Engine 时不会互相覆盖
+// 全局注册分组。
 type Engine struct {
-	state      atomic.Value // *engineState
-	write      sync.Mutex
-	group      string // 当前插件注册分组（Host 在 Setup 期间设置）
+	*engineCore
+	group      string // 当前视图默认的 matcher 分组标签（MatcherGroup 可见）
 	groupEpoch uint64
-	groups     map[string]*registrationState
+	// groupKey 是注册状态表中的隔离键；通常等于 group，Host 可用带命名空间的
+	// key 隔离同名插件，同时保持 matcher.group 对外仍是插件名。
+	groupKey string
+}
+
+// engineCore 保存同一 Engine 所有视图共享的状态。
+type engineCore struct {
+	state  atomic.Value // *engineState
+	write  sync.Mutex
+	groups map[string]*registrationState
 	// fencedCount 是仍在超时的 Setup 数量；>0 时丢弃无分组 matcher（#281）。
 	fencedCount int
 	epochSeq    uint64
@@ -321,9 +337,43 @@ type Engine struct {
 
 // New 创建引擎。
 func New() *Engine {
-	e := &Engine{groups: make(map[string]*registrationState)}
-	e.state.Store(newEngineState(nil, nil, nil, nil))
-	return e
+	core := &engineCore{groups: make(map[string]*registrationState)}
+	core.state.Store(newEngineState(nil, nil, nil, nil))
+	return &Engine{engineCore: core}
+}
+
+// ScopedRegistration 返回共享同一路由/状态/分组表的 Engine 视图。
+//
+// key 用于在 engineCore.groups 中隔离该插件的注册代次；group 是 matcher
+// 对 Context.MatcherGroup() 暴露的插件分组标签。两者分开后，多个 Host
+// 共享同一 Engine 时可以用唯一 key 隔离同名插件，同时不改变插件可见标签。
+func (e *Engine) ScopedRegistration(key, group string) *Engine {
+	if e == nil || e.engineCore == nil {
+		return nil
+	}
+	if key == "" {
+		key = group
+	}
+	view := &Engine{engineCore: e.engineCore, groupKey: key, group: group}
+	if key == "" {
+		return view
+	}
+	e.write.Lock()
+	if st, ok := e.groups[key]; ok && st != nil {
+		view.groupEpoch = st.epoch
+	}
+	e.write.Unlock()
+	return view
+}
+
+// BeginScopedRegistration 为 key 开启新的注册代次并返回绑定 key/标签的视图。
+func (e *Engine) BeginScopedRegistration(key, group string) *Engine {
+	view := e.ScopedRegistration(key, group)
+	if view == nil {
+		return nil
+	}
+	view.beginRegistrationGroup(key, group)
+	return view
 }
 
 // bindRegistration 在 matcher 创建时固定当前插件分组与注册代次（#281）。
@@ -333,6 +383,10 @@ func New() *Engine {
 func (e *Engine) bindRegistration(m *Matcher) *Matcher {
 	e.write.Lock()
 	m.group = e.group
+	m.groupKey = e.groupKey
+	if m.groupKey == "" {
+		m.groupKey = e.group
+	}
 	m.groupEpoch = e.groupEpoch
 	e.write.Unlock()
 	return m
@@ -486,20 +540,28 @@ func (e *Engine) Validate() error {
 //
 // 非空分组会开启一个新注册代次；同名分组再次 Setup 时旧代次自动失效。
 func (e *Engine) SetRegistrationGroup(group string) {
+	e.beginRegistrationGroup(group, group)
+}
+
+func (e *Engine) beginRegistrationGroup(key, group string) {
 	e.write.Lock()
 	defer e.write.Unlock()
+	if key == "" {
+		key = group
+	}
 	if group == "" {
 		e.group = ""
+		e.groupKey = ""
 		e.groupEpoch = 0
 		return
 	}
 	if e.groups == nil {
 		e.groups = make(map[string]*registrationState)
 	}
-	st := e.groups[group]
+	st := e.groups[key]
 	if st == nil {
 		st = &registrationState{}
-		e.groups[group] = st
+		e.groups[key] = st
 	}
 	if st.fenced {
 		st.fenced = false
@@ -511,7 +573,12 @@ func (e *Engine) SetRegistrationGroup(group string) {
 	e.epochSeq++
 	st.epoch = e.epochSeq
 	st.closed = false
+	if st.validEpochs == nil {
+		st.validEpochs = make(map[uint64]struct{})
+	}
+	st.validEpochs[st.epoch] = struct{}{}
 	e.group = group
+	e.groupKey = key
 	e.groupEpoch = st.epoch
 }
 
@@ -530,9 +597,14 @@ func (e *Engine) RollbackRegistrationGroup(group string) int {
 		return 0
 	}
 	removed := e.removeGroupEpochLocked(group, st.epoch)
+	delete(st.validEpochs, st.epoch)
 	if st.previousEpoch != 0 {
 		st.epoch = st.previousEpoch
-		if e.group == group {
+		if st.validEpochs == nil {
+			st.validEpochs = make(map[uint64]struct{})
+		}
+		st.validEpochs[st.epoch] = struct{}{}
+		if e.groupKey == group {
 			e.groupEpoch = st.epoch
 		}
 	}
@@ -545,7 +617,7 @@ func (e *Engine) removeGroupEpochLocked(group string, epoch uint64) int {
 	kept := make([]*Matcher, 0, len(cur.matchers))
 	removed := 0
 	for _, m := range cur.matchers {
-		if m.group == group && m.groupEpoch == epoch {
+		if m.groupKey == group && m.groupEpoch == epoch {
 			m.removed.Store(true)
 			removed++
 			continue
@@ -557,7 +629,7 @@ func (e *Engine) removeGroupEpochLocked(group string, epoch uint64) int {
 	}
 	keptTemps := make([]*Matcher, 0, len(cur.temps))
 	for _, m := range cur.temps {
-		if m.group == group && m.groupEpoch == epoch {
+		if m.groupKey == group && m.groupEpoch == epoch {
 			continue
 		}
 		keptTemps = append(keptTemps, m)
@@ -581,6 +653,7 @@ func (e *Engine) CloseRegistrationGroup(group string) {
 	defer e.write.Unlock()
 	if st := e.groups[group]; st != nil {
 		st.closed = true
+		clear(st.validEpochs)
 	}
 }
 
@@ -632,7 +705,7 @@ func (e *Engine) RemoveGroup(group string) int {
 	kept := make([]*Matcher, 0, len(cur.matchers))
 	removed := 0
 	for _, m := range cur.matchers {
-		if m.group == group {
+		if m.groupKey == group {
 			m.removed.Store(true)
 			removed++
 			continue
@@ -641,7 +714,7 @@ func (e *Engine) RemoveGroup(group string) int {
 	}
 	keptTemps := make([]*Matcher, 0, len(cur.temps))
 	for _, m := range cur.temps {
-		if m.group == group {
+		if m.groupKey == group {
 			m.removed.Store(true)
 			continue
 		}
@@ -726,22 +799,30 @@ func (e *Engine) register(m *Matcher) {
 	}
 	if m.group == "" {
 		m.group = e.group
+		m.groupKey = e.groupKey
+		if m.groupKey == "" {
+			m.groupKey = m.group
+		}
 		m.groupEpoch = e.groupEpoch
+	} else if m.groupKey == "" {
+		m.groupKey = m.group
 	}
 	// #281：超时 Setup 仍在运行时，分组已被复位；它之后创建的无分组
 	// matcher 会落到这里并被丢弃。
-	if m.group == "" && e.fencedCount > 0 {
+	if m.groupKey == "" && e.fencedCount > 0 {
 		return
 	}
-	if st, ok := e.groups[m.group]; ok {
+	if st, ok := e.groups[m.groupKey]; ok {
 		if st.closed {
 			return
 		}
 		// 显式 .Group() 的生命周期由插件自己负责（如 customcommands 运行期
 		// 命令，见 #280），只受关闭状态约束；Setup 期间绑定的分组还必须
-		// 与当前代次一致。
-		if !m.groupExplicit && m.groupEpoch != st.epoch {
-			return
+		// 属于当前生命周期仍有效的代次。
+		if !m.groupExplicit {
+			if _, ok := st.validEpochs[m.groupEpoch]; !ok {
+				return
+			}
 		}
 	}
 	// 注册阶段保持追加写：排序与索引在首次路由时由 ensureIndex 一次性完成。

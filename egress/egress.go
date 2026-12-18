@@ -235,17 +235,47 @@ func RedactSegments(segments []event.Segment) []event.Segment {
 
 // RedactURL 去掉 URL 中的 userinfo（user:pass@host），保留 scheme/host/path/query。
 //
-// 无法解析的 URL 原样返回；egress 不会猜测或重写平台链接。
+// 对 url.Parse 失败的畸形 URL 仍按 authority 中的最后一个 @ 剥离 userinfo，
+// 避免凭据因非法转义等解析错误原样泄漏；无法识别 authority 时原样返回。
 func RedactURL(raw string) string {
 	if raw == "" {
 		return raw
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.User == nil {
+	if err == nil {
+		if parsed.User == nil {
+			return raw
+		}
+		parsed.User = nil
+		return parsed.String()
+	}
+	return stripRawURLUserinfo(raw)
+}
+
+func stripRawURLUserinfo(raw string) string {
+	prefix := ""
+	start := 0
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		start = idx + 3
+		prefix = raw[:start]
+	} else if strings.HasPrefix(raw, "//") {
+		start = 2
+		prefix = "//"
+	} else {
 		return raw
 	}
-	parsed.User = nil
-	return parsed.String()
+	tail := raw[start:]
+	authority := tail
+	suffix := ""
+	if end := strings.IndexAny(tail, "/?#"); end >= 0 {
+		authority = tail[:end]
+		suffix = tail[end:]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return raw
+	}
+	return prefix + authority[at+1:] + suffix
 }
 
 // Filters 是订阅的过滤条件；空列表表示不限制该维度。
