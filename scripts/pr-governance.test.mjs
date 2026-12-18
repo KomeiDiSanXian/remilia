@@ -371,7 +371,7 @@ test('repository PR template stays aligned with required headings', () => {
     assert.match(bugTemplate, new RegExp(`^##\\s+${heading}\\s*$`, 'm'))
   }
   for (const heading of [
-    'Test Layers and Coverage Scope',
+    'Test Categories and Coverage Scope',
     'Behavior Matrix',
     'Concrete Verification',
   ]) {
@@ -393,14 +393,21 @@ test('repository PR template stays aligned with required headings', () => {
     assert.match(featureTemplate, new RegExp(`^##\\s+${heading.replace('/', '\\/')}\\s*$`, 'm'))
   }
   for (const heading of [
-    'Test Layers and Coverage Scope',
+    'Test Categories and Coverage Scope',
     'Behavior Matrix',
     'Concrete Verification',
   ]) {
     assert.match(featureTemplate, new RegExp(`^###\\s+${heading}\\s*$`, 'm'))
   }
-  assert.match(template, /Test Layer/)
-  for (const layer of ['L1', 'L2', 'L3', 'L4', 'L5']) {
-    assert.match(template, new RegExp(`\\b${layer}\\b`), `PR template missing ${layer}`)
+  assert.match(template, /Test Category/)
+  for (const phrase of [
+    'Unit tests',
+    'Component contract tests',
+    'Integration tests',
+    'System and fault',
+    'Performance and long-term stability tests',
+  ]) {
+    assert.ok(template.includes(phrase), `PR template missing test category: ${phrase}`)
+    assert.ok(featureTemplate.includes(phrase), `feature template missing test category: ${phrase}`)
   }
 })

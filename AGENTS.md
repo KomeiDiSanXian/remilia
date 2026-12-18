@@ -35,7 +35,7 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - Redis/etcd integration tests are skipped unless `REDIS_URL` / `ETCD_ENDPOINTS` are set.
 - Verify: `go vet ./...`, `golangci-lint run ./...`, and `go run ./tools/pluginlint ./builtin/... ./plugin`.
 - CI fmt job runs `go fmt ./...` + `go fix ./...` and auto-opens an `auto/fmt-fix` PR.
-- Test layers, determinism, isolation, coverage metrics, fuzz and quality gates are normative in
+- Test categories, determinism, isolation, coverage metrics, fuzz and quality gates are normative in
   `docs/v2/testing.md`; summaries below are binding for agents.
 
 ## Testing
@@ -43,12 +43,14 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - Tests must prove implementation satisfies design constraints, not merely that code runs. Every
   test must be traceable to: target, input conditions, expected behavior, invariant, and which
   wrong implementation it would catch.
-- Layers: **L1 unit** (functions/state transitions/boundaries), **L2 component contract**
-  (backend parity, adapter conformance, plugin lifecycle), **L3 integration** (multi-component
-  flows), **L4 system/fault** (crash, disconnect, partition, lease expiry, reload failure,
-  multi-instance race), **L5 performance/stability** (throughput, latency, memory, goroutine leaks,
-  backlog recovery). L1–L3 are PR gates; L4/L5 are risk-driven (nightly/release) and should not all
-  be stuffed into every PR.
+- Test categories: **unit** (functions/state transitions/boundaries), **component contract**
+  (backend parity, adapter conformance, plugin lifecycle/outbox semantics), **integration**
+  (multi-component flows), **system and fault** (crash, disconnect, partition, lease expiry, reload
+  failure, multi-instance race), **performance and long-term stability** (throughput, latency,
+  memory, goroutine leaks, backlog recovery). Unit, component contract and integration tests are
+  PR gates; system/fault and performance/stability tests are risk-driven (nightly/release) and
+  should not all be stuffed into every PR. Use these descriptive category names in public docs,
+  Issues and PRs rather than internal shorthand codes.
 - For every state-changing feature, consider normal / error / edge / concurrency / cancellation /
   recovery / idempotency; mark inapplicable items `N/A — <reason>` in Issue/PR evidence.
 - Determinism: do not use `time.Sleep`, tight `time.Now`/`time.Since` thresholds, or scheduler
@@ -74,8 +76,9 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
   test. Benchmarks must state load, concurrency and measurement target.
 - Never weaken assertions, widen timeouts or skip tests to mask a real issue. If an issue cannot
   be reproduced in the current environment, record the reason, risk and follow-up work.
-- PR gate summary: `go fmt`/`go fix`, `go vet`, `golangci-lint`, L1 unit, full `go test -race`,
-  relevant L2 contract and L3 integration tests, build/cross-build, pluginlint where applicable.
+- PR gate summary: `go fmt`/`go fix`, `go vet`, `golangci-lint`, unit tests, full `go test -race`,
+  relevant component contract and integration tests, build/cross-build, pluginlint where
+  applicable.
   Nightly should cover larger stress, chaos, Redis/etcd faults, multi-node races, soak, goroutine
   leak checks, fuzz and benchmark trends. Release additionally requires full tests, platform
   builds, backend contract tests, transport conformance, recovery/migration/critical E2E,
@@ -117,14 +120,15 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 
 - Issue is the problem contract: use `.github/ISSUE_TEMPLATE/`. Acceptance Criteria must be
   observable, verifiable, bounded, traceable and unambiguous; inapplicable items may be marked N/A
-  with a reason. Every Issue `## Verification Plan` must declare applicable L1–L5 test layers,
+  with a reason. Every Issue `## Verification Plan` must declare applicable test categories (unit,
+  component contract, integration, system and fault, performance and long-term stability),
   coverage scope and behavior matrix (normal/error/edge/concurrency/cancellation/recovery/
   idempotency), with `N/A — <reason>` where inapplicable.
 - PR is the implementation proof: fill every section of `.github/PULL_REQUEST_TEMPLATE.md`, link the
-  issue, map each acceptance criterion to test layer/scope + implementation + verification + result,
-  and give a reason for every N/A. Never mark an unverified criterion as Pass. Evidence must be
-  actually executed checks; record test layers exercised and, for high-risk modules, what wrong
-  implementation the tests catch.
+  issue, map each acceptance criterion to test category/scope + implementation + verification +
+  result, and give a reason for every N/A. Never mark an unverified criterion as Pass. Evidence
+  must be actually executed checks; record test categories exercised and, for high-risk modules,
+  what wrong implementation the tests catch.
 - Bug fixes must add a regression test reproducing the original failure. If no test is added, the PR
   must keep an explicit `Exception: <reason>` line in Regression Tests.
 - PR merge does not mean issue acceptance. Do not close an issue with unfinished criteria, missing

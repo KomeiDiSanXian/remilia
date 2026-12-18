@@ -21,23 +21,25 @@ Merging a PR does not automatically mean the issue is accepted. -->
 <!-- Map every acceptance criterion from the linked issue to its implementation and verification.
 Result must be "Pass" or "N/A — <reason>" for a mergeable PR (use "Fail" only while work is incomplete). Never mark an unverified criterion as Pass.
 Do not omit unfinished criteria: if this PR is partial, keep the remaining criteria open in the issue.
-Test Layer / Scope should identify the L1-L5 layers and behavior matrix scope exercised.
+Test Category / Scope should identify the test categories exercised (unit, component contract,
+integration, system and fault, performance and long-term stability) and behavior matrix scope.
 
 Example:
-| Criterion | Test Layer / Scope | Implementation | Verification | Result |
+| Criterion | Test Category / Scope | Implementation | Verification | Result |
 |---|---|---|---|---|
-| AC-1 | L1/L2 — spool CAS, concurrency | `spool.Append` CAS path | `TestSpoolAppendCAS` | Pass |
+| AC-1 | Unit + component contract — spool CAS, concurrency | `spool.Append` CAS path | `TestSpoolAppendCAS` | Pass |
 | AC-2 | N/A — Windows shutdown not supported | — | Manual verification | N/A — platform not supported |
 -->
 
-| Criterion | Test Layer / Scope | Implementation | Verification | Result |
+| Criterion | Test Category / Scope | Implementation | Verification | Result |
 |---|---|---|---|---|
 | AC-1 |  |  |  |  |
 
 ## Regression Tests
 
 <!-- List added/updated tests, the historical failure they cover, and concurrency/error cases.
-State the test layers (L1-L5) and behavior matrix coverage exercised.
+State the test categories (unit, component contract, integration, system and fault, performance
+and long-term stability) and behavior matrix coverage exercised.
 High-risk changes must state which wrong implementation would fail these tests and any
 mutation/fault-injection evidence from docs/v2/testing.md.
 Bug fixes require a regression test that reproduces the original problem.
@@ -47,16 +49,16 @@ If no regression test is added, keep an explicit "Exception: <reason>" line here
 
 <!-- Check only checks actually run for this revision; never check unexecuted checks.
 High-risk module changes (state, spool/effect, lease/runtime, plugin, transport, AI) require the
-`go test -race` item checked. Report test layers exercised and evidence for failures/recovery
+`go test -race` item checked. Report test categories exercised and evidence for failures/recovery
 where applicable. If no listed check applies, write "N/A — <reason>" under Additional evidence. -->
 
 - [ ] `go test ./...`
-- [ ] L1 unit tests (behavioral assertions, deterministic)
-- [ ] L2 contract tests (where applicable)
-- [ ] L3 integration tests (where applicable)
+- [ ] Unit tests (behavioral assertions, deterministic)
+- [ ] Component contract tests (where applicable)
+- [ ] Integration tests (where applicable)
 - [ ] `go test -race` (where applicable)
-- [ ] L4 fault / recovery / chaos tests (where applicable; nightly/release if long-running)
-- [ ] L5 performance / stability tests (where applicable; nightly/release)
+- [ ] System and fault / recovery / chaos tests (where applicable; nightly/release if long-running)
+- [ ] Performance and long-term stability tests (where applicable; nightly/release)
 - [ ] Test effectiveness validation (mutation/fault injection, high-risk modules)
 - [ ] `go vet ./...`
 - [ ] `golangci-lint run ./...`

@@ -1,8 +1,8 @@
-# v2 测试分层、行为契约与质量门禁规范
+# v2 测试分类、行为契约与质量门禁规范
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
-本文定义 Remilia v2 的测试责任、测试分层、行为契约、确定性、隔离性、测试有效性验证、覆盖率约束和执行门禁。它与 [Issue / PR 验收与验证规范](./acceptance.md) 配套：Issue 定义问题与行为契约，PR 证明实现满足契约，测试提供可复核的行为证据，Milestone 按风险验收整体交付。
+本文定义 Remilia v2 的测试责任、测试分类、行为契约、确定性、隔离性、测试有效性验证、覆盖率约束和执行门禁。它与 [Issue / PR 验收与验证规范](./acceptance.md) 配套：Issue 定义问题与行为契约，PR 证明实现满足契约，测试提供可复核的行为证据，Milestone 按风险验收整体交付。
 
 本文的目标不是让代码“跑过测试”，而是让测试能够证明实现满足设计约束。
 
@@ -10,27 +10,29 @@
 
 1. 测试必须证明实现满足设计约束，而不仅仅证明代码能够运行。
 2. 每个测试都必须能够回答：测试对象是什么、输入条件是什么、预期行为是什么、验证了什么不变量、哪种错误实现会导致测试失败。
-3. 测试必须分层、分级执行；L1–L5 不应全部塞进每次 PR，但现有的全量 `-race` 门禁不得因耗时被降级。
+3. 测试必须按类别和风险分级执行；单元测试、组件契约测试、集成测试、系统与故障测试、性能与长期稳定性测试不应全部塞进每次 PR，但现有的全量 `-race` 门禁不得因耗时被降级。
 4. 状态变化功能必须按适用性验证正常、异常、边界、并发、取消、恢复和幂等行为；不适用项必须有明确理由。
 5. 禁止通过削弱断言、扩大超时、跳过测试等方式掩盖真实问题。确实无法在当前环境复现时，记录原因、风险和后续处理方式。
 6. 自动化只能检查流程完整性，不能用正则表达式或脚本判断测试是否真正正确；正确性由代码审查、测试有效性验证和专项证据负责。
 
-## 2. 五个测试层次
+## 2. 五类测试
 
-| 层级 | 名称 | 责任 | 典型内容 | 执行频率 | 门禁属性 |
-|---|---|---|---|---|---|
-| L1 | 单元测试 | 验证单个函数、组件、状态转换和边界条件 | Matcher 匹配结果、Event 路由、State CAS、Command 参数解析、AI Provider 请求序列化 | 每次 PR | 基础门禁 |
-| L2 | 组件契约测试 | 验证模块遵守公开接口与架构约定 | State 后端语义一致、Transport 消息转换一致、Plugin Factory 生命周期、Outbox 持久化与重试语义 | 相关模块 PR 必须通过 | 基础门禁 |
-| L3 | 集成测试 | 验证多个组件组合后的行为 | Transport→Spool→Dedup→ChatRunner、Plugin→Engine→Effect、AccountRuntime→Lease→State、AI→Context→Provider→Tool | 相关模块 PR 必须通过 | 基础门禁 |
-| L4 | 系统与故障测试 | 验证真实运行环境中的可靠性 | 进程突然退出、Redis 断开、网络分区、Lease 过期、插件热重载失败、多实例竞争 | 风险驱动；夜间/Release 专项 | 风险驱动门禁 |
-| L5 | 性能与长期稳定性测试 | 验证负载和持续运行下的约束 | 并发吞吐、延迟分布、内存增长、Goroutine 泄漏、队列积压与恢复 | 夜间/Release 专项 | 专项门禁 |
+| 类别 | 责任 | 典型内容 | 执行频率 | 门禁属性 |
+|---|---|---|---|---|
+| 单元测试（Unit Test） | 验证单个函数、组件、状态转换和边界条件 | Matcher 匹配结果、Event 路由、State CAS、Command 参数解析、AI Provider 请求序列化 | 每次 PR | 基础门禁 |
+| 组件契约测试（Component Contract Test） | 验证模块遵守公开接口与架构约定 | State 后端语义一致、Transport 消息转换一致、Plugin Factory 生命周期、Outbox 持久化与重试语义 | 相关模块 PR 必须通过 | 基础门禁 |
+| 集成测试（Integration Test） | 验证多个组件组合后的行为 | Transport→Spool→Dedup→ChatRunner、Plugin→Engine→Effect、AccountRuntime→Lease→State、AI→Context→Provider→Tool | 相关模块 PR 必须通过 | 基础门禁 |
+| 系统与故障测试（System and Fault Test） | 验证真实运行环境中的可靠性 | 进程突然退出、Redis 断开、网络分区、Lease 过期、插件热重载失败、多实例竞争 | 风险驱动；夜间/Release 专项 | 风险驱动门禁 |
+| 性能与长期稳定性测试（Performance and Long-Term Stability Test） | 验证负载和持续运行下的约束 | 并发吞吐、延迟分布、内存增长、Goroutine 泄漏、队列积压与恢复 | 夜间/Release 专项 | 专项门禁 |
 
 职责边界：
 
-- L1–L3 主要证明功能正确性。
-- L4 证明故障条件下的可靠性、恢复能力和隔离性。
-- L5 证明性能、资源使用和长期稳定性约束。
+- 单元测试、组件契约测试和集成测试主要证明功能正确性。
+- 系统与故障测试证明故障条件下的可靠性、恢复能力和隔离性。
+- 性能与长期稳定性测试证明性能、资源使用和长期稳定性约束。
 - 高风险模块（state/persistence、spool/outbox、lease/runtime/HA、plugin host/lifecycle、platform adapter、AI/MCP/KB）的专项验证矩阵以 [acceptance.md](./acceptance.md) 第 4 节为准。
+
+> 对外文档、Issue 和 PR 中统一使用上述测试类别名称描述测试责任与证据，不使用内部编号简称。
 
 ## 3. 测试行为契约
 
@@ -78,7 +80,7 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 禁止：
 
 - 用 `time.Sleep` 猜测后台任务何时完成。
-- 用 `time.Now()` / `time.Since()` 的紧阈值判断调度或性能；如确需验证超时，应使用可控时钟或明确的时间边界，并将其归入相应测试层级。
+- 用 `time.Now()` / `time.Since()` 的紧阈值判断调度或性能；如确需验证超时，应使用可控时钟或明确的时间边界，并将其归入相应的测试类别（通常是系统与故障测试或性能与长期稳定性测试）。
 - 依赖机器性能、CI 负载或调度时机，导致同一代码随机失败。
 - 为了让测试通过而单纯放大超时或放宽断言。
 
@@ -133,10 +135,10 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 | `go fmt` / `go fix` | 全部 | 必须通过 |
 | `go vet ./...` | 全部 | 必须通过 |
 | `golangci-lint run ./...` | 全部 | 必须通过 |
-| L1 Unit Test | 全部 | 必须通过 |
+| 单元测试 | 全部 | 必须通过 |
 | `go test -race` | 全部 | 必须通过；不以耗时为理由降级 |
-| L2 Contract Test | 相关模块 | 必须通过 |
-| L3 Integration Test | 相关模块 | 必须通过 |
+| 组件契约测试 | 相关模块 | 必须通过 |
+| 集成测试 | 相关模块 | 必须通过 |
 | `go build ./...` / 支持平台构建 | 全部 | 必须通过 |
 | pluginlint | 插件/配置相关 | 必须通过 |
 
@@ -243,18 +245,18 @@ Release 前在 PR 门禁基础上额外执行：
 
 每个 Issue 的 `## Verification Plan` 必须明确：
 
-- 适用的测试层级（L1 / L2 / L3 / L4 / L5），不适用项写 `N/A — <reason>`。
+- 适用的测试类别：单元测试、组件契约测试、集成测试、系统与故障测试、性能与长期稳定性测试；不适用项写 `N/A — <reason>`。
 - 测试覆盖范围与行为矩阵（正常 / 异常 / 边界 / 并发 / 取消 / 恢复 / 幂等）。
 - 具体测试名称或场景及验证命令。
 - 对高风险模块的故障、恢复和测试有效性证据要求。
 
-模板已包含 `Test Layers and Coverage Scope`、`Behavior Matrix` 与 `Concrete Verification` 字段。Issue 的 Acceptance Criteria 必须可观察、可验证、有边界、可追溯且不含糊；验收标准不能只写“完善测试”“提高覆盖率”。
+模板已包含 `Test Categories and Coverage Scope`、`Behavior Matrix` 与 `Concrete Verification` 字段。Issue 的 Acceptance Criteria 必须可观察、可验证、有边界、可追溯且不含糊；验收标准不能只写“完善测试”“提高覆盖率”。
 
 ### 9.2 PR
 
 - 每个 PR 必须关联 Issue；`Fixes #N` 只在关联 Issue 的全部验收项完成后使用，否则使用 `Refs #N` 保持 Issue 开放。
-- Acceptance Criteria Verification 表必须逐条映射实现、测试层级/范围、验证方式和结果；未验证不能标 `Pass`，不适用必须写 `N/A — <reason>`。
-- Regression Tests 必须说明测试层级、行为矩阵覆盖情况和验证的历史问题；Bug 修复必须提供能复现原问题的回归测试，或显式 `Exception: <reason>`。
+- Acceptance Criteria Verification 表必须逐条映射实现、测试类别/范围、验证方式和结果；未验证不能标 `Pass`，不适用必须写 `N/A — <reason>`。
+- Regression Tests 必须说明测试类别、行为矩阵覆盖情况和验证的历史问题；Bug 修复必须提供能复现原问题的回归测试，或显式 `Exception: <reason>`。
 - Verification Evidence 必须如实记录实际运行过的检查（仅勾选真正运行的项），高风险模块至少提供 `-race` 证据和适用的故障/恢复/有效性证据。
 - PR 合并不等于 Issue 验收完成；未完成项不能移入 Limitations 后关闭原 Issue。
 
@@ -271,7 +273,7 @@ Milestone 验收必须检查：
 - 计划范围内必需 Issue 的验收标准全部满足。
 - 已关闭 Bug 均有有效回归测试和证据。
 - 高风险模块专项验证证据覆盖本次实际变更范围。
-- 测试分层证据、夜间趋势与 Release 前专项测试已关联。
+- 测试分类证据、夜间趋势与 Release 前专项测试已关联。
 - 测试缺口或未覆盖场景有明确 Issue、风险评估和后续处理，不得用 CI 绿色掩盖。
 
 详细验收门槛、Issue 状态和关闭规则见 [acceptance.md](./acceptance.md)；历史执行方案见 [issue_and_pr.md](./issue_and_pr.md)。
@@ -280,5 +282,5 @@ Milestone 验收必须检查：
 
 - 本地环境未设置 `REDIS_URL` / `ETCD_ENDPOINTS` 时，Redis/etcd 相关测试会按约定跳过；CI 通过服务容器运行这些集成测试。评估覆盖率时必须区分“测试跳过”和“没有测试”。
 - 2026-12-18 的本地全量测试（不含 Redis/etcd 服务）语句覆盖率约为 71.5%，该数字只作为趋势参考，不是硬性门禁。
-- 当前测试体系中仍存在分层契约不完整、故障/恢复覆盖不足、计时敏感测试、缺少 Fuzz、夜间测试未运行和测试有效性验证未固化等缺口，已按 Issue 模板登记并以 [#408](https://github.com/KomeiDiSanXian/remilia/issues/408) 跟踪，以 #243 作为版本验收关联入口。
+- 当前测试体系中仍存在测试分类契约不完整、故障/恢复覆盖不足、计时敏感测试、缺少 Fuzz、夜间测试未运行和测试有效性验证未固化等缺口，已按 Issue 模板登记并以 [#408](https://github.com/KomeiDiSanXian/remilia/issues/408) 跟踪，以 #243 作为版本验收关联入口。
 - 新增或修改测试时，以本规范为准；发现失效或遗漏的验收证据时，应重新打开相关 Issue 或建立关联后续 Issue，并补充回归测试和专项证据。
