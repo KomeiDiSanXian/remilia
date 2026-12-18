@@ -1,6 +1,6 @@
 # Issue / PR 验收与验证规范
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文是 Remilia v2 质量闭环的执行规范：Issue 是问题契约，PR 是实现证明，Test / Evidence 是行为证据，Milestone 是系统级验收。四层必须可追溯。测试分类（单元测试、组件契约测试、集成测试、系统与故障测试、性能与长期稳定性测试）、行为契约、确定性与测试有效性规则见 [v2 测试分类、行为契约与质量门禁规范](./testing.md)；建设背景与分阶段执行计划见 [Issue / PR / Milestone 完整验收体系建设执行方案](./issue_and_pr.md)；版本级门槛与跨 Issue 依赖以 [#243](https://github.com/KomeiDiSanXian/remilia/issues/243) 为准。
 
@@ -96,7 +96,7 @@ PR 模板位于 `.github/PULL_REQUEST_TEMPLATE.md`，必须包含 Description、
 
 - Bug 修复必须包含能复现原问题的回归测试；确有不适合添加测试的情况，必须在 Regression Tests 中保留 `Exception: <reason>` 说明。
 - Regression Tests 必须说明测试类别（单元、组件契约、集成、系统与故障、性能与长期稳定性）、行为矩阵覆盖（正常/异常/边界/并发/取消/恢复/幂等）和历史问题；高风险管理需说明哪种错误实现会导致测试失败，以及是否执行了变异/故障注入验证。
-- Verification Evidence 必须如实填写实际运行的检查（`go test ./...`、`go test -race`、契约测试、集成测试、Redis/etcd 测试、故障注入、`go vet`、`golangci-lint`、pluginlint 等），不能勾选未运行的检查。现有全量 `-race` 门禁不得因耗时降级。
+- Verification Evidence 必须如实填写实际运行的检查（`go test ./...`、`go test -race`、契约测试、集成测试、Redis/etcd 测试、故障注入、`go vet`、`golangci-lint`、pluginlint 等），不能勾选未运行的检查。现有全量 `-race` 门禁不得因耗时降级。涉及覆盖率时必须区分实际执行与跳过：未设置 `REDIS_URL` / `ETCD_ENDPOINTS` 或其他原因跳过的 Redis/etcd 测试不能表述为已通过；CI 通过 `scripts/check-test-quality.mjs --require-services` 校验服务测试未跳过，并生成包含高风险模块分区参考的覆盖率摘要。
 - 仅测试存在或 CI 绿色不足以证明行为正确；高风险模块的可观察行为、异常/恢复路径、确定性和测试有效性证据必须可追溯。测试类别的执行频率与门禁要求见 [testing.md](./testing.md)。
 - Compatibility 必须说明对 Public API、Config Schema、Event/Effect、State、Plugin、Platform Adapter、Existing Data 的影响。
 - Limitations 必须披露未解决项、已知边界、延期内容和后续 Issue。PR 合并不自动代表 Issue 验收完成。
@@ -165,12 +165,14 @@ CI 全绿只是其中一项条件，不是 Milestone 的充分条件。跨模块
 - 机器人 PR 及带 `auto-fix` / `dependencies` 标签的 PR 豁免检查。
 - `.github/workflows/issue-closure.yml` 调用 `scripts/check-issue-closure.mjs` 在 Bug Issue 被关闭（`issues: [closed]`）时检查：Issue 必须有 Scope / Acceptance Criteria / Verification Plan、验收项全部勾选，且仓库测试文件引用该 Issue 编号或 Issue 命名的 `Test...` 函数（或 Issue 中保留显式 `Exception: <reason>`）。不合规的关闭会被自动 reopen 并留言说明缺失证据。
 - 自动化可以检查模板字段、Issue 关联、验收映射和证据勾选等流程完整性，但不能用正则表达式或脚本判断测试是否真实验证了业务行为、是否覆盖异常/恢复路径、是否具有确定性或是否能抓住错误实现；这些由代码审查、专项验证和变异/故障注入证据负责。不得通过削弱断言、扩大超时或跳过测试使自动化变绿。
-- 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`、`node --test scripts/issue-closure.test.mjs`。
+- `.github/workflows/ci.yml` 的覆盖率高风险分区摘要与 `--require-services` 服务测试跳过检查、`.github/workflows/nightly-tests.yml` 的 nightly 历史 artifact 汇总、`scripts/check-release-ci.mjs` 的 tagged-commit CI 门禁校验与 `release-verify.yml` 的 checklist/证据 manifest 均只检查流程与证据完整性（必需 job/checklist 项/artifact 文件/命令记录是否存在，服务测试是否被跳过），不解析测试源码或用正则判断测试断言是否正确；测试正确性仍由代码审查、专项验证和变异/故障注入证据负责。
+- 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`、`node --test scripts/issue-closure.test.mjs`、`node --test scripts/test-quality.test.mjs`、`node --test scripts/release-evidence.test.mjs`、`node --test scripts/nightly.test.mjs`、`node --test scripts/workflow-gates.test.mjs`；发布前可用 `node scripts/check-release-evidence.mjs --manifest ... --require-ci` 校验本地证据 manifest。
 - 自动化只能检查流程完整性，不能自动证明业务行为正确；不能把模板中存在 Checklist 视为验收完成。代码审查、人工复核证据和 Milestone 人工验收仍不可替代。
 
 ## 7. 相关文档
 
 - [v2 测试分类、行为契约与质量门禁规范](./testing.md)
+- [v2 发布 runbook](../04-operations/RELEASE_RUNBOOK.md)
 - [Issue / PR / Milestone 完整验收体系建设执行方案](./issue_and_pr.md)
 - [文档写作与验收规范](../STYLE_GUIDE.md)
 - [版本模型](../notes/41-v2-versioning.md)

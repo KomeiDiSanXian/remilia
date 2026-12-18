@@ -1,6 +1,6 @@
 # Remilia 文档
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中作为迁移参考，但**不再作为当前文档维护**；请以本页的「v2 当前文档」为准。
 
@@ -37,7 +37,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [出站事件订阅（egress）](./04-operations/EGRESS.md) — 版本化信封、HMAC 签名、过滤、重试与 DLQ（#237）
 - [QoS、配额与公平调度](./04-operations/QOS.md) — shard 公平调度、interactive/bulk 优先级与入口配额（#241）
 - [自更新与回滚](./04-operations/UPDATER.md) — `/update` 检查、校验、分阶段替换与失败回滚（#242）
-- [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、preflight、nightly 与 dry-run
+- [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、CI 门禁校验、release verification、nightly 测试/snapshot 与 dry-run
 
 ### 回放与审计
 
@@ -60,10 +60,10 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 ### 版本与发布
 
 - [41 — v2 版本模型](./notes/41-v2-versioning.md) — framework / distribution / plugin 三条版本线
-- [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、preflight、nightly 与 dry-run
+- [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、CI 门禁校验、release verification、nightly 测试/snapshot 与 dry-run
 - [Issue / PR 验收与验证规范](./v2/acceptance.md) — 验收标准、PR 映射、风险验证矩阵与 Milestone 门槛
 - [Issue / PR 体系建设背景](./v2/issue_and_pr.md) — 质量闭环体系与分阶段执行计划
-- [v2 测试分类与质量门禁规范](./v2/testing.md) — 单元/组件契约/集成/系统与故障/性能与长期稳定性测试责任、行为契约、确定性与执行门禁
+- [v2 测试分类与质量门禁规范](./v2/testing.md) — 单元/组件契约/集成/系统与故障/性能与长期稳定性测试责任、行为契约、确定性、覆盖率策略与 PR/Windows/nightly/release 执行门禁
 - [文档写作与验收规范](./STYLE_GUIDE.md) — 状态标记、版本线、准确性、链接与 CI 验收清单
 
 ### v2 设计笔记

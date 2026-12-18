@@ -1,5 +1,11 @@
+# 覆盖率策略见 docs/v2/testing.md 6.4（#405）：
+#   - 不设全仓库统一的 80%/90 硬阈值；project 状态仅作整体趋势参考（informational）。
+#   - patch 状态用于提示/约束变更代码覆盖率；需在分支保护中把 codecov/patch 设为 required
+#     才具有合并阻塞力（仓库配置无法修改分支保护）。
+#   - CI 的阻塞检查是 scripts/check-test-quality.mjs：coverage profile 必须有效，且配置了
+#     Redis/etcd services 时不得跳过服务测试；高风险模块行为覆盖由 PR/Issue 证据负责。
 coverage:
-  range: 60..80
+  range: "60..80"
   round: down
   precision: 2
   status:
@@ -7,10 +13,12 @@ coverage:
       default:
         target: auto
         threshold: 3%
+        informational: true
     patch:
       default:
         target: auto
         threshold: 10%
+        informational: false
 
 comment:
   layout: header, diff, flags, files, footer

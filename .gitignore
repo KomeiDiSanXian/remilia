@@ -35,10 +35,15 @@ data/
 # 本地笔记（个人记忆，不提交）
 MEMORY.md
 
-# coverage
+# coverage / test evidence artifacts
 coverage
 coverage.out
 coverage.txt
+coverage-summary.json
+test-results.jsonl
+fuzz-smoke.json
+release-artifacts/
+nightly-artifacts/
 .playwright-mcp/
 
 # 文档构建输出

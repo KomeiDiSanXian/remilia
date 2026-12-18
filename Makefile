@@ -1,4 +1,4 @@
-.PHONY: all build build-dlq build-import build-replay test test-short fuzz-seed fuzz-nightly conformance matrix lint clean tidy fmt vet docker-build docker-binary run check release-check print-version help
+.PHONY: all build build-dlq build-import build-replay test test-short coverage fuzz-seed fuzz-nightly fuzz-smoke conformance matrix lint clean tidy fmt vet docker-build docker-binary run check release-check print-version help
 
 APP_NAME              ?= remilia
 
@@ -29,6 +29,7 @@ LDFLAGS                = -s -w \
 CGO_ENABLED ?= 0
 export CGO_ENABLED
 GO          ?= go
+FUZZTIME    ?= 20s
 
 help:
 	@echo "Usage:"
@@ -39,8 +40,10 @@ help:
 	@echo "  make print-version - Print derived distribution/framework versions (fallback: dev)"
 	@echo "  make test         - Run tests with race detection"
 	@echo "  make test-short   - Run tests without -race (faster)"
+	@echo "  make coverage     - Run full race/shuffle tests and write coverage-summary.json"
 	@echo "  make fuzz-seed    - Run only deterministic Go fuzz seed corpora"
 	@echo "  make fuzz-nightly - Run bounded fuzzing per target (FUZZ_TIME=15s)"
+	@echo "  make fuzz-smoke   - Run short native Fuzz smoke targets (FUZZTIME=$(FUZZTIME))"
 	@echo "  make conformance  - Run the transport adapter conformance suite"
 	@echo "  make matrix       - Regenerate docs/notes/44-capability-matrix.md"
 	@echo "  make lint         - Run golangci-lint"
@@ -83,6 +86,17 @@ fuzz-seed:
 FUZZ_TIME ?= 15s
 fuzz-nightly:
 	node scripts/run-fuzz.mjs --fuzz-time=$(FUZZ_TIME) $(if $(FUZZ_PKGS),--pkgs $(FUZZ_PKGS))
+# 覆盖率策略见 docs/v2/testing.md 6.4：整体趋势 advisory、无全仓硬阈值；
+# CI 的阻塞检查还会要求 Redis/etcd services 下的服务测试没有被跳过。
+coverage:
+	node scripts/run-go-test.mjs --results test-results.jsonl \
+		-count=1 -race -shuffle=on -p 4 -coverprofile=coverage.out \
+		-covermode=atomic -timeout 300s ./...
+	node scripts/check-test-quality.mjs --profile coverage.out \
+		--results test-results.jsonl --label local-coverage --summary coverage-summary.json
+
+fuzz-smoke:
+	node scripts/fuzz-smoke.mjs --out fuzz-smoke.json --fuzztime $(FUZZTIME)
 
 conformance:
 	$(GO) test -count=1 -race -shuffle=on ./transport/conformance/...

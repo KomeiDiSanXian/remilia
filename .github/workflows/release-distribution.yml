@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
   packages: write
   # 供应链证明：OIDC + 写入 attestation 存储
   id-token: write
@@ -45,6 +46,9 @@ jobs:
       framework_tag: ${{ steps.info.outputs.framework_tag }}
       framework_version: ${{ steps.info.outputs.framework_version }}
       notes_found: ${{ steps.info.outputs.notes_found }}
+      commit: ${{ steps.context.outputs.sha }}
+      ci_run_url: ${{ steps.ci.outputs.ci_run_url }}
+      ci_run_id: ${{ steps.ci.outputs.ci_run_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -118,6 +122,29 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: node scripts/check-release-tags.mjs --tag "$TAG" --github-output
 
+      - name: Resolve commit
+        id: context
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tagged commit passed CI gates
+        id: ci
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUBLISH: ${{ steps.mode.outputs.publish }}
+        run: |
+          set -euo pipefail
+          mode="dry-run"
+          if [ "$PUBLISH" = "true" ]; then mode="publish"; fi
+          node scripts/check-release-ci.mjs \
+            --repo "$REPOSITORY" \
+            --tag "$TAG" \
+            --default-branch "$DEFAULT_BRANCH" \
+            --mode "$mode" \
+            --github-output
+
       - name: Summarize validation
         run: |
           {
@@ -129,11 +156,30 @@ jobs:
             echo "- Stable: \`${{ steps.info.outputs.stable }}\`"
             echo "- CHANGELOG section: \`${{ steps.info.outputs.notes_found }}\`"
             echo "- Publish: \`${{ steps.mode.outputs.publish }}\`"
+            echo "- Commit: \`${{ steps.context.outputs.sha }}\`"
+            if [ -n "${{ steps.ci.outputs.ci_run_url }}" ]; then
+              echo "- Tagged commit CI run: ${{ steps.ci.outputs.ci_run_url }}"
+            else
+              echo "- Tagged commit CI run: not verified (dry-run)"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Release verification
+    needs: validate
+    uses: ./.github/workflows/release-verify.yml
+    with:
+      tag: ${{ needs.validate.outputs.tag }}
+      kind: distribution
+      ref: ${{ needs.validate.outputs.publish == 'true' && needs.validate.outputs.tag || github.ref }}
+      commit: ${{ needs.validate.outputs.commit }}
+      ci_run_url: ${{ needs.validate.outputs.ci_run_url }}
+      ci_run_id: ${{ needs.validate.outputs.ci_run_id }}
+      publish: ${{ needs.validate.outputs.publish == 'true' }}
 
   goreleaser:
     name: Build, publish and attest
-    needs: validate
+    needs: [validate, verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -201,6 +247,28 @@ jobs:
             rm -f "$notes"
             echo "found=false" >> "$GITHUB_OUTPUT"
             echo "::warning::no CHANGELOG section for $TAG; falling back to generated notes"
+          fi
+
+      - name: Append release verification evidence links
+        env:
+          NOTES_FOUND: ${{ steps.notes.outputs.found }}
+          NOTES_PATH: ${{ steps.notes.outputs.path }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          CI_RUN_URL: ${{ needs.validate.outputs.ci_run_url }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$NOTES_FOUND" = "true" ]; then
+            {
+              echo ""
+              echo "---"
+              echo ""
+              echo "**Release verification evidence**"
+              echo ""
+              echo "- Tagged commit CI run: ${CI_RUN_URL:-not verified (dry-run)}"
+              echo "- Release verification workflow: ${WORKFLOW_RUN_URL}"
+              echo "- Evidence artifact: \`release-evidence-${TAG}\` attached to the verification workflow run"
+            } >> "$NOTES_PATH"
           fi
 
       - name: Check GoReleaser configuration
@@ -329,6 +397,8 @@ jobs:
             echo "- Framework: \`${{ needs.validate.outputs.framework_version }}\`"
             echo "- Stable: \`${{ needs.validate.outputs.stable }}\`"
             echo "- Publish: \`${{ needs.validate.outputs.publish }}\`"
+            echo "- Tagged commit CI run: ${{ needs.validate.outputs.ci_run_url || 'not verified (dry-run)' }}"
+            echo "- Release verification workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             if [ "${{ needs.validate.outputs.stable }}" = "true" ]; then
               echo "- Docker tags: \`$version\`, \`latest\`, \`v${major}\`, \`v${major}.${minor}\`"
             else

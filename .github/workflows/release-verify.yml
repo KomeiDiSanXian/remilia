@@ -1,0 +1,236 @@
+name: Release verification
+
+# 发布前专项验证（#405），由 release-framework.yml / release-distribution.yml 通过
+# workflow_call 在发布前调用。执行 docs/v2/testing.md 6.3 的 Release 验证清单：
+# 全量 race/shuffle/覆盖率、平台构建、State 后端契约、Transport Conformance、
+# 恢复/迁移、关键 E2E、高风险模块、性能基准与回滚测试，并生成/校验机器可读
+# release-evidence.json。脚本只检查证据完整性，不判断测试断言是否正确。
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      kind:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      commit:
+        required: false
+        type: string
+        default: ""
+      ci_run_url:
+        required: false
+        type: string
+        default: ""
+      ci_run_id:
+        required: false
+        type: string
+        default: ""
+      publish:
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GO_VERSION: "1.27.5"
+
+jobs:
+  verify:
+    name: Execute release verification checklist
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.20
+        ports:
+          - 2379:2379
+        env:
+          ETCD_NAME: default
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+          ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+          ETCD_INITIAL_ADVERTISE_PEER_URLS: http://127.0.0.1:2380
+          ETCD_INITIAL_CLUSTER: default=http://127.0.0.1:2380
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      ETCD_ENDPOINTS: 127.0.0.1:2379
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Resolve verification commit
+        id: context
+        env:
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [ -n "$EXPECTED_COMMIT" ] && [ "$EXPECTED_COMMIT" != "$sha" ]; then
+            echo "::error::checked out commit $sha does not match tag commit $EXPECTED_COMMIT"
+            exit 1
+          fi
+          mkdir -p release-artifacts
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "verified commit: $sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Release checklist - full race, shuffle and coverage suite
+        run: >-
+          node scripts/run-go-test.mjs --results release-artifacts/full-race-results.jsonl
+          -count=1 -race -shuffle=on -p 4 -coverprofile=release-artifacts/coverage.out
+          -covermode=atomic -timeout 300s ./...
+      - name: Release checklist - validate coverage and service test evidence
+        run: >-
+          node scripts/check-test-quality.mjs --profile release-artifacts/coverage.out
+          --results release-artifacts/full-race-results.jsonl --require-services
+          --label release-full-race --summary release-artifacts/full-race-summary.json
+
+      - name: Release checklist - platform builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build ./...
+          : > release-artifacts/platform-builds.txt
+          echo "native: go build ./..." >> release-artifacts/platform-builds.txt
+          for target in linux/amd64 linux/arm64 linux/arm windows/amd64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            extra_env=()
+            if [ "$arch" = "arm" ]; then
+              extra_env=(GOARM=7)
+            fi
+            for cmd in ./cmd/remilia ./cmd/remilia-dlq ./cmd/remilia-import ./cmd/remilia-replay; do
+              env GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 "${extra_env[@]}" go build -o /dev/null "$cmd"
+            done
+            echo "$target: go build cmd/remilia cmd/remilia-dlq cmd/remilia-import cmd/remilia-replay" >> release-artifacts/platform-builds.txt
+          done
+          cat release-artifacts/platform-builds.txt
+
+      - name: Release checklist - state backend contract tests
+        run: |
+          set -euo pipefail
+          node scripts/run-go-test.mjs --results release-artifacts/state-results.jsonl \
+            -count=1 -race -shuffle=on -timeout 300s ./state/...
+          node scripts/check-test-quality.mjs --results release-artifacts/state-results.jsonl \
+            --require-services --label release-state-contract \
+            --summary release-artifacts/state-summary.json
+
+      - name: Release checklist - transport conformance and capability matrix
+        run: |
+          set -euo pipefail
+          node scripts/run-go-test.mjs --results release-artifacts/conformance-results.jsonl \
+            -count=1 -race -shuffle=on -timeout 120s ./transport/conformance/...
+          node scripts/check-test-quality.mjs --results release-artifacts/conformance-results.jsonl \
+            --require-services --label release-transport-conformance \
+            --summary release-artifacts/conformance-summary.json
+          go run ./cmd/transport-matrix -out docs/notes/44-capability-matrix.md
+          git diff --exit-code -- docs/notes/44-capability-matrix.md
+          go run ./cmd/transport-matrix -check
+
+      - name: Release checklist - persistence recovery and data migration
+        run: |
+          set -euo pipefail
+          node scripts/run-go-test.mjs --results release-artifacts/recovery-results.jsonl \
+            -count=1 -race -shuffle=on -timeout 600s \
+            ./cmd/remilia-import/... ./cmd/remilia-replay/... ./spool/wal/... ./chaos/...
+          node scripts/check-test-quality.mjs --results release-artifacts/recovery-results.jsonl \
+            --require-services --label release-recovery-migration \
+            --summary release-artifacts/recovery-migration-summary.json
+
+      - name: Release checklist - critical path end-to-end tests
+        run: |
+          set -euo pipefail
+          node scripts/run-go-test.mjs --results release-artifacts/e2e-results.jsonl \
+            -count=1 -race -shuffle=on -timeout 600s \
+            ./internal/app/... ./runtime/... ./engine/... ./control/...
+          node scripts/check-test-quality.mjs --results release-artifacts/e2e-results.jsonl \
+            --require-services --label release-critical-e2e \
+            --summary release-artifacts/critical-e2e-summary.json
+
+      - name: Release checklist - high-risk module focused tests
+        run: |
+          set -euo pipefail
+          node scripts/run-go-test.mjs --results release-artifacts/high-risk-results.jsonl \
+            -count=1 -race -shuffle=on -timeout 600s \
+            ./state/... ./spool/... ./effect/... ./lease/... ./runtime/... ./plugin/... \
+            ./transport/... ./ai/... ./identity/... ./interaction/...
+          node scripts/check-test-quality.mjs --results release-artifacts/high-risk-results.jsonl \
+            --require-services --label release-high-risk \
+            --summary release-artifacts/high-risk-summary.json
+
+      - name: Release checklist - performance benchmark baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -run '^$' -bench . -benchmem -count=1 -timeout 600s ./... | tee release-artifacts/benchmarks.txt
+          node scripts/benchmark-summary.mjs --input release-artifacts/benchmarks.txt \
+            --out release-artifacts/benchmark-summary.json --require-nonempty
+
+      - name: Release checklist - rollback verification
+        run: |
+          set -euo pipefail
+          node scripts/run-go-test.mjs --results release-artifacts/rollback-results.jsonl \
+            -count=1 -race -shuffle=on -timeout 300s ./builtin/updater/... ./cmd/remilia-import/...
+          node scripts/check-test-quality.mjs --results release-artifacts/rollback-results.jsonl \
+            --require-services --label release-rollback \
+            --summary release-artifacts/rollback-summary.json
+
+      - name: Write and validate release evidence manifest
+        env:
+          TAG: ${{ inputs.tag }}
+          KIND: ${{ inputs.kind }}
+          PUBLISH: ${{ inputs.publish }}
+          CI_RUN_URL: ${{ inputs.ci_run_url }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ steps.context.outputs.sha }}
+        run: |
+          set -euo pipefail
+          args=(
+            --out release-artifacts/release-evidence.json
+            --tag "$TAG"
+            --kind "$KIND"
+            --commit "$COMMIT_SHA"
+            --artifact-dir release-artifacts
+            --ci-run-url "$CI_RUN_URL"
+            --ci-run-id "$CI_RUN_ID"
+            --workflow-run-url "$WORKFLOW_RUN_URL"
+          )
+          check_args=(--manifest release-artifacts/release-evidence.json --tag "$TAG" --kind "$KIND")
+          if [ "$PUBLISH" = "true" ]; then
+            args+=(--publish)
+            check_args+=(--require-ci)
+          fi
+          node scripts/write-release-evidence.mjs "${args[@]}"
+          node scripts/check-release-evidence.mjs "${check_args[@]}"
+
+      - name: Upload release verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-evidence-${{ inputs.tag }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 90

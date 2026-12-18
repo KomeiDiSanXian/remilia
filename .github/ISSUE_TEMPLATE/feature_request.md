@@ -87,6 +87,7 @@ Mark inapplicable items explicitly instead of omitting them silently. -->
 - Race tests:
 - Restart / recovery tests:
 - Chaos / fault injection:
+- Coverage / service-test skip note (report skipped Redis/etcd tests honestly):
 - Manual verification:
 
 ## Additional Context

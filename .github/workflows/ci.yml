@@ -58,11 +58,15 @@ jobs:
             This PR was created automatically by the fmt job.
 
             > Merging this PR keeps the main branch clean.
-      - name: Report unformatted code in PR
+      # PR 门禁必须硬失败：格式/现代化漂移不能以 warning 形式合入。
+      # push 分支仍由上面的 auto/fmt-fix PR 流程自动修复。
+      - name: Fail formatting drift on pull requests
         if: steps.detect.outputs.changed == 'true' && github.event_name == 'pull_request'
         run: |
-          echo "::warning::Go code needs gofmt/go fix. Run 'go fmt ./...' and 'go fix ./...' locally and re-push, or merge the auto/fmt-fix PR on master."
           git diff --stat
+          git diff
+          echo "::error::Go code needs gofmt/go fix. Run 'go fmt ./...' and 'go fix ./...' locally and re-push."
+          exit 1
 
   vet:
     name: go vet
@@ -156,7 +160,15 @@ jobs:
       - name: Download dependencies
         run: go mod download
       - name: Run tests with race and coverage
-        run: go test -count=1 -race -shuffle=on -coverprofile=coverage.out -covermode=atomic -timeout 300s ./...
+        run: >-
+          node scripts/run-go-test.mjs --results test-results.jsonl
+          -count=1 -race -shuffle=on -p 4 -coverprofile=coverage.out
+          -covermode=atomic -timeout 300s ./...
+      - name: Validate coverage and service test evidence
+        run: >-
+          node scripts/check-test-quality.mjs --profile coverage.out
+          --results test-results.jsonl --require-services --label pr-linux
+          --summary coverage-summary.json
       - name: Repeat runtime trace determinism (#333)
         run: go test -count=20 -race -shuffle=on -timeout 120s ./runtime -run '^TestRuntimeTracePropagation$' -v
       - name: Repeat Redis outbox fairness (#343)
@@ -167,12 +179,31 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code go.mod go.sum
+      # 主仓库 push/同仓 PR 要求上传失败即阻塞；fork PR 无 secrets，使用 tokenless 上传并保持 advisory。
       - name: Upload coverage
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.out
+          fail_ci_if_error: true
+      - name: Upload coverage (fork PR tokenless)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage.out
           fail_ci_if_error: false
+      - name: Upload test and coverage evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-test-evidence
+          path: |
+            test-results.jsonl
+            coverage.out
+            coverage-summary.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   windows:
     name: Test (Windows)
@@ -188,21 +219,27 @@ jobs:
           check-latest: true
       - name: Download dependencies
         run: go mod download
-      - name: Run tests
+      # Windows 与 Linux 共享全量 -race -shuffle=on 测试矩阵；GitHub Actions 的 Linux service
+      # containers 无法运行在 Windows runner 上，因此 Redis/etcd 集成测试在 Windows 上按约定跳过，
+      # 由 Linux Test job 的 --require-services 检查保证真实执行，不把跳过算作 Windows 通过。
+      - name: Run tests with race and shuffle
+        shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-test.log'
-          go test -count=1 -timeout 300s -v ./... *> $log
+          $results = Join-Path $env:RUNNER_TEMP 'windows-test-results.jsonl'
+          node scripts/run-go-test.mjs --results $results -count=1 -race -shuffle=on -p 4 -timeout 300s ./... *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0 -and (Test-Path $log)) {
-            Write-Host '::group::last started tests'
-            Select-String -Path $log -Pattern '=== RUN' | Select-Object -Last 20 | ForEach-Object { $_.Line }
-            Write-Host '::endgroup::'
             Write-Host '::group::go test output (tail)'
             Get-Content $log -Tail 400
             Write-Host '::endgroup::'
           }
           if ($null -eq $code) { $code = 1 }
           exit $code
+      - name: Plugin lint
+        run: go run ./tools/pluginlint -lockfile plugin.lock ./builtin/... ./plugin
+      - name: Adapter conformance suite
+        run: go test -count=1 -race -shuffle=on -timeout 120s ./transport/conformance/...
       - name: Repeat runtime trace determinism (#333)
         run: go test -count=20 -race -shuffle=on -timeout 120s ./runtime -run '^TestRuntimeTracePropagation$' -v
       - name: Makefile build (Windows)
@@ -224,7 +261,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-test-logs
-          path: ${{ runner.temp }}/windows-test.log
+          path: |
+            ${{ runner.temp }}/windows-test.log
+            ${{ runner.temp }}/windows-test-results.jsonl
           if-no-files-found: ignore
 
   release-config:
@@ -232,13 +271,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check release scripts
+      - name: Check release and quality scripts
         run: |
-          node --check scripts/release-lib.mjs
-          node --check scripts/release-notes.mjs
-          node --check scripts/check-release-tags.mjs
-      - name: Test release scripts
-        run: node --test scripts/release-lib.test.mjs scripts/check-release-tags.test.mjs
+          for file in scripts/*.mjs; do node --check "$file"; done
+      - name: Test release and quality scripts
+        run: >-
+          node --test scripts/release-lib.test.mjs scripts/check-release-tags.test.mjs
+          scripts/release-evidence.test.mjs scripts/test-quality.test.mjs
+          scripts/nightly.test.mjs scripts/workflow-gates.test.mjs
       - name: Validate version.json
         run: |
           node -e "const v=require('./version.json'); if (!/^2\\.\\d+\\.\\d+$/.test(v.framework)) throw new Error('version.json framework must be 2.x.y'); if (!/^2\\.\\d+\\.\\d+$/.test(v.distribution)) throw new Error('version.json distribution must be 2.x.y')"
@@ -305,7 +345,6 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     needs: [fmt, vet, lint, conformance, test, release-config, guardrails]
-    if: github.event_name == 'push'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

@@ -1,0 +1,288 @@
+name: Nightly Tests
+
+# 夜间测试与 nightly 快照构建（nightly.yml）分离（#405）：
+#   - suite: Redis/etcd services 下的全量 -race -shuffle=on 测试与覆盖率证据
+#   - fault: chaos/故障接管、分区与重复确定性测试
+#   - fuzz: Go 原生 Fuzz 目标短时 smoke（当前无目标时明确记录 no-targets）
+#   - benchmark: 基准与机器可读摘要，供历史趋势比较
+#   - report: 汇总各 job 状态、测试/覆盖/benchmark/fuzz 结果与失败频率基础数据
+# 所有 artifact 保留 90 天，作为 Release/Milestone 历史趋势与失败频率证据。
+
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nightly-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.5"
+
+jobs:
+  suite:
+    name: Nightly test suite
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.20
+        ports:
+          - 2379:2379
+        env:
+          ETCD_NAME: default
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+          ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+          ETCD_INITIAL_ADVERTISE_PEER_URLS: http://127.0.0.1:2380
+          ETCD_INITIAL_CLUSTER: default=http://127.0.0.1:2380
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      ETCD_ENDPOINTS: 127.0.0.1:2379
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Download dependencies
+        run: go mod download
+      - name: Run full race and shuffle suite with coverage
+        run: >-
+          node scripts/run-go-test.mjs --results nightly-artifacts/suite-results.jsonl
+          -count=1 -race -shuffle=on -p 4 -coverprofile=nightly-artifacts/coverage.out
+          -covermode=atomic -timeout 300s ./...
+      - name: Validate coverage and service test evidence
+        run: >-
+          node scripts/check-test-quality.mjs --profile nightly-artifacts/coverage.out
+          --results nightly-artifacts/suite-results.jsonl --require-services
+          --label nightly-suite --summary nightly-artifacts/coverage-summary.json
+      - name: Upload nightly suite artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-suite
+          path: nightly-artifacts/*
+          if-no-files-found: ignore
+          retention-days: 90
+
+  fault:
+    name: Chaos, fault and repeated deterministic tests
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.20
+        ports:
+          - 2379:2379
+        env:
+          ETCD_NAME: default
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+          ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+          ETCD_INITIAL_ADVERTISE_PEER_URLS: http://127.0.0.1:2380
+          ETCD_INITIAL_CLUSTER: default=http://127.0.0.1:2380
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      ETCD_ENDPOINTS: 127.0.0.1:2379
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Download dependencies
+        run: go mod download
+      - name: Run chaos and fault tests repeatedly
+        run: >-
+          node scripts/run-go-test.mjs --results nightly-artifacts/chaos-results.jsonl
+          -count=5 -race -shuffle=on -timeout 600s ./chaos/...
+      - name: Validate chaos/fault service evidence
+        run: >-
+          node scripts/check-test-quality.mjs --results nightly-artifacts/chaos-results.jsonl
+          --require-services --label nightly-chaos --summary nightly-artifacts/chaos-summary.json
+      - name: Repeat runtime trace determinism (#333)
+        run: >-
+          node scripts/run-go-test.mjs --results nightly-artifacts/trace-results.jsonl
+          -count=50 -race -shuffle=on -timeout 300s ./runtime
+          -run '^TestRuntimeTracePropagation$'
+      - name: Validate trace repeat evidence
+        run: >-
+          node scripts/check-test-quality.mjs --results nightly-artifacts/trace-results.jsonl
+          --require-services --label nightly-trace-repeat --summary nightly-artifacts/trace-summary.json
+      - name: Repeat Redis outbox fairness (#343)
+        run: >-
+          node scripts/run-go-test.mjs --results nightly-artifacts/fairness-results.jsonl
+          -count=100 -race -shuffle=on -timeout 600s ./effect/redisoutbox
+          -run '^TestFairSchedulingNoisyShardDoesNotStarve$'
+      - name: Validate fairness repeat evidence
+        run: >-
+          node scripts/check-test-quality.mjs --results nightly-artifacts/fairness-results.jsonl
+          --require-services --label nightly-fairness-repeat
+          --summary nightly-artifacts/fairness-summary.json
+      - name: Upload nightly fault artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-fault
+          path: nightly-artifacts/*
+          if-no-files-found: ignore
+          retention-days: 90
+
+  fuzz:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Download dependencies
+        run: go mod download
+      - name: Run fuzz seed corpus
+        run: go test -count=1 -run '^Fuzz' ./...
+      - name: Run fuzz smoke targets
+        run: >-
+          node scripts/fuzz-smoke.mjs --out nightly-artifacts/fuzz-smoke.json
+          --fuzztime 20s
+      - name: Upload nightly fuzz artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-fuzz
+          path: nightly-artifacts/*
+          if-no-files-found: ignore
+          retention-days: 90
+
+  benchmark:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.20
+        ports:
+          - 2379:2379
+        env:
+          ETCD_NAME: default
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+          ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+          ETCD_INITIAL_ADVERTISE_PEER_URLS: http://127.0.0.1:2380
+          ETCD_INITIAL_CLUSTER: default=http://127.0.0.1:2380
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      ETCD_ENDPOINTS: 127.0.0.1:2379
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Download dependencies
+        run: go mod download
+      - name: Run benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p nightly-artifacts
+          go test -run '^$' -bench . -benchmem -count=1 -timeout 600s ./... | tee nightly-artifacts/benchmarks.txt
+      - name: Summarize benchmarks
+        run: >-
+          node scripts/benchmark-summary.mjs --input nightly-artifacts/benchmarks.txt
+          --out nightly-artifacts/benchmark-summary.json --require-nonempty
+      - name: Upload nightly benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-benchmark
+          path: nightly-artifacts/*
+          if-no-files-found: ignore
+          retention-days: 90
+
+  report:
+    name: Nightly history summary
+    if: always()
+    needs: [suite, fault, fuzz, benchmark]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download nightly artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          mkdir -p nightly-artifacts
+          for artifact in nightly-suite nightly-fault nightly-fuzz nightly-benchmark; do
+            if ! gh run download "$RUN_ID" --repo "$REPO" --name "$artifact" --dir nightly-artifacts; then
+              echo "::warning::nightly artifact '$artifact' is unavailable from run $RUN_ID"
+            fi
+          done
+      - name: Build machine-readable nightly summary
+        env:
+          SUITE_STATUS: ${{ needs.suite.result }}
+          FAULT_STATUS: ${{ needs.fault.result }}
+          FUZZ_STATUS: ${{ needs.fuzz.result }}
+          BENCHMARK_STATUS: ${{ needs.benchmark.result }}
+        run: |
+          set -euo pipefail
+          node scripts/nightly-report.mjs \
+            --out nightly-artifacts/nightly-summary.json \
+            --suite-status "$SUITE_STATUS" \
+            --fault-status "$FAULT_STATUS" \
+            --fuzz-status "$FUZZ_STATUS" \
+            --benchmark-status "$BENCHMARK_STATUS" \
+            --suite-results nightly-artifacts/suite-results.jsonl \
+            --coverage-summary nightly-artifacts/coverage-summary.json \
+            --fuzz-summary nightly-artifacts/fuzz-smoke.json \
+            --benchmark-summary nightly-artifacts/benchmark-summary.json \
+            --repository "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --commit "${{ github.sha }}" \
+            --ref "${{ github.ref }}" \
+            --event "${{ github.event_name }}" \
+            --date "$(date -u +%Y%m%d)"
+      - name: Upload nightly history summary
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-summary
+          path: nightly-artifacts/nightly-summary.json
+          if-no-files-found: error
+          retention-days: 90
