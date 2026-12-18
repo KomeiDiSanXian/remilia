@@ -565,7 +565,8 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		params["reaction"] = reaction
 		params["reaction_type"] = kind
-		params["is_add"] = true
+		// #369：ReactionRemove 必须编码为移除，不能静默变成添加。
+		params["is_add"] = !e.Message.ReactionRemove
 	default:
 		return transport.RawCommand{}, fmt.Errorf("milky: unsupported action %s", e.Action)
 	}

@@ -153,7 +153,10 @@ type Event struct {
 	Sender     User      `json:"sender"`
 	Segments   []Segment `json:"segments,omitempty"`
 	Caps       Caps      `json:"caps"`
-	Refs       Refs      `json:"refs,omitempty"`
+	// ReactionRemove 在 KindReaction 事件中区分方向：true 表示取消回应，
+	// false 表示添加回应（#369）。
+	ReactionRemove bool `json:"reaction_remove,omitempty"`
+	Refs           Refs `json:"refs,omitempty"`
 }
 
 // AccountRef 返回事件的账号标识。

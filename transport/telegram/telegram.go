@@ -768,8 +768,13 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		method = "setMessageReaction"
 		params["message_id"] = e.Message.MessageID
-		emoji := strings.TrimSpace(textOf(e.Message.Segments))
-		params["reaction"] = []map[string]any{{"type": "emoji", "emoji": emoji}}
+		if e.Message.ReactionRemove {
+			// #369：Telegram 用空 reaction 数组移除机器人已有的回应。
+			params["reaction"] = []map[string]any{}
+		} else {
+			emoji := strings.TrimSpace(textOf(e.Message.Segments))
+			params["reaction"] = []map[string]any{{"type": "emoji", "emoji": emoji}}
+		}
 	case effect.ActionMute:
 		if e.Target == "" {
 			return transport.RawCommand{}, errors.New("telegram: mute requires target")

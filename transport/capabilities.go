@@ -12,6 +12,7 @@ const (
 	CapSend ActionMask = 1 << iota
 	CapEdit
 	CapDelete
+	// CapReact 表示 ActionReact 的添加与取消回应（ReactionRemove）均可用。
 	CapReact
 	CapTyping
 	// CapMute / CapKick 是群管动作。适配器只有真正实现对应 effect.Action

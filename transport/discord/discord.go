@@ -541,8 +541,10 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Kind = event.KindMemberLeave
 		ev.Sender.ID = w.UserID
 	case "reaction_add", "reaction_remove":
-		// #277：取消回应同样解码为 KindReaction，与添加回应共用表情/用户语义。
+		// #277/#369：取消回应与添加回应共用 KindReaction，用 ReactionRemove
+		// 保留 wire 方向，避免调用方无法区分两种语义。
 		ev.Kind = event.KindReaction
+		ev.ReactionRemove = w.Type == "reaction_remove"
 		ev.Sender.ID = w.UserID
 		ev.NativeID = w.MessageID
 		if w.Emoji != nil {
@@ -664,6 +666,12 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			return transport.RawCommand{}, errors.New("discord: react requires message id")
 		}
 		method = "react"
+		if e.Message.ReactionRemove {
+			// #369：取消回应走独立的 unreact 方法，Send 调用
+			// discordgo.MessageReactionRemove，不能再误调添加接口。
+			method = "unreact"
+			params["remove"] = true
+		}
 		params["message_id"] = e.Message.MessageID
 		params["emoji"] = textOf(e.Message.Segments)
 	case effect.ActionMute:
@@ -825,6 +833,10 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		messageID, _ := call.Params["message_id"].(string)
 		emoji, _ := call.Params["emoji"].(string)
 		return "", s.MessageReactionAdd(channelID, messageID, emoji)
+	case "unreact":
+		messageID, _ := call.Params["message_id"].(string)
+		emoji, _ := call.Params["emoji"].(string)
+		return "", s.MessageReactionRemove(channelID, messageID, emoji, "@me")
 	case "timeout":
 		guildID, _ := call.Params["guild_id"].(string)
 		userID, _ := call.Params["user_id"].(string)
