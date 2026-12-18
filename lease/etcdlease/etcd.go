@@ -40,12 +40,7 @@ func Open(ctx context.Context, cfg Config) (*Assigner, error) {
 	if cfg.Owner == "" {
 		return nil, errors.New("etcdlease: owner is required")
 	}
-	if cfg.Prefix == "" {
-		cfg.Prefix = "lease:"
-	}
-	if cfg.DialTimeout <= 0 {
-		cfg.DialTimeout = 5 * time.Second
-	}
+	cfg = normalizeConfig(cfg)
 	client := cfg.Client
 	owns := false
 	if client == nil {
@@ -75,6 +70,16 @@ func Open(ctx context.Context, cfg Config) (*Assigner, error) {
 	return &Assigner{client: client, owns: owns, owner: cfg.Owner, prefix: cfg.Prefix}, nil
 }
 
+func normalizeConfig(cfg Config) Config {
+	if cfg.Prefix == "" {
+		cfg.Prefix = "lease:"
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 5 * time.Second
+	}
+	return cfg
+}
+
 func (a *Assigner) key(k string) string { return a.prefix + k }
 
 func (a *Assigner) value(id clientv3.LeaseID) string {
@@ -85,6 +90,12 @@ func (a *Assigner) value(id clientv3.LeaseID) string {
 func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (lease.Lease, error) {
 	if key == "" {
 		return lease.Lease{}, errors.New("etcdlease: empty key")
+	}
+	if ttl <= 0 {
+		return lease.Lease{}, errors.New("etcdlease: ttl must be positive")
+	}
+	if err := ctx.Err(); err != nil {
+		return lease.Lease{}, err
 	}
 	seconds := max(int64((ttl+time.Second-1)/time.Second), 1)
 	grant, err := a.client.Grant(ctx, seconds)
@@ -113,6 +124,9 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 
 // Renew 续期；owner/epoch 不匹配返回 lease.ErrStale。
 func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	resp, err := a.client.Get(ctx, a.key(l.Key))
 	if err != nil {
 		return fmt.Errorf("etcdlease: renew get: %w", err)
@@ -132,6 +146,9 @@ func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
 
 // Release 释放租约；owner/epoch 不匹配返回 lease.ErrStale。
 func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	resp, err := a.client.Get(ctx, a.key(l.Key))
 	if err != nil {
 		return fmt.Errorf("etcdlease: release get: %w", err)
@@ -151,6 +168,9 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 
 // Watch 监听授权变化。
 func (a *Assigner) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ch := make(chan lease.Assignment, 16)
 	wch := a.client.Watch(ctx, a.prefix, clientv3.WithPrefix())
 	go func() {

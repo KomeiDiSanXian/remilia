@@ -58,6 +58,8 @@ type Assigner struct {
 	owns   bool
 	owner  string
 	prefix string
+	// watchInterval 是 Watch 轮询间隔；默认 1s，测试可缩短以避免长等待（#397）。
+	watchInterval time.Duration
 }
 
 // Open 连接 Redis。
@@ -91,7 +93,7 @@ func Open(ctx context.Context, cfg Config) (*Assigner, error) {
 		}
 		return nil, fmt.Errorf("redislease: ping: %w", err)
 	}
-	return &Assigner{client: client, owns: owns, owner: cfg.Owner, prefix: cfg.Prefix}, nil
+	return &Assigner{client: client, owns: owns, owner: cfg.Owner, prefix: cfg.Prefix, watchInterval: time.Second}, nil
 }
 
 func (a *Assigner) keys(key string) []string {
@@ -100,8 +102,8 @@ func (a *Assigner) keys(key string) []string {
 	return []string{a.prefix + tag, a.prefix + tag + ":epoch"}
 }
 
-func (a *Assigner) value(epoch uint64) string {
-	return a.owner + "|" + strconv.FormatUint(epoch, 10)
+func encodeValue(owner string, epoch uint64) string {
+	return owner + "|" + strconv.FormatUint(epoch, 10)
 }
 
 // Acquire 抢租约；已被持有返回 lease.ErrHeld。
@@ -112,8 +114,13 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	if ttl <= 0 {
 		return lease.Lease{}, errors.New("redislease: ttl must be positive")
 	}
+	if err := ctx.Err(); err != nil {
+		return lease.Lease{}, err
+	}
+	// Redis PX 单位为毫秒；正的亚毫秒 TTL 至少保留 1ms，避免 PX 0 报错。
+	ttlMillis := max(ttl.Milliseconds(), int64(1))
 	res, err := redis.NewScript(acquireScript).Run(ctx, a.client, a.keys(key),
-		a.owner, ttl.Milliseconds()).Slice()
+		a.owner, ttlMillis).Slice()
 	if err != nil {
 		return lease.Lease{}, fmt.Errorf("redislease: acquire: %w", err)
 	}
@@ -134,12 +141,18 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 
 // Renew 续期；owner/epoch 不匹配返回 lease.ErrStale。
 func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ttl := time.Until(l.Expires)
 	if ttl <= 0 {
 		return lease.ErrStale
 	}
+	ttlMillis := max(ttl.Milliseconds(), int64(1))
+	// 必须校验传入 Lease 的 Owner/Epoch，而不是只用当前 Assigner 的 owner：
+	// 否则伪造 owner 的旧 lease 也能续期/释放（#397）。
 	res, err := redis.NewScript(renewScript).Run(ctx, a.client, a.keys(l.Key),
-		a.value(l.Epoch), ttl.Milliseconds()).Int64()
+		encodeValue(l.Owner, l.Epoch), ttlMillis).Int64()
 	if err != nil {
 		return fmt.Errorf("redislease: renew: %w", err)
 	}
@@ -151,7 +164,10 @@ func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
 
 // Release 释放租约；owner/epoch 不匹配返回 lease.ErrStale。
 func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
-	res, err := redis.NewScript(releaseScript).Run(ctx, a.client, a.keys(l.Key), a.value(l.Epoch)).Int64()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	res, err := redis.NewScript(releaseScript).Run(ctx, a.client, a.keys(l.Key), encodeValue(l.Owner, l.Epoch)).Int64()
 	if err != nil {
 		return fmt.Errorf("redislease: release: %w", err)
 	}
@@ -167,9 +183,13 @@ func (a *Assigner) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
 		return nil, err
 	}
 	ch := make(chan lease.Assignment, 16)
+	interval := a.watchInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
 	go func() {
 		defer close(ch)
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		last := make(map[string]string)
 		for {
