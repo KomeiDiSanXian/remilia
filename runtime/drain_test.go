@@ -192,9 +192,7 @@ func TestRuntimeDrainCompletesWithConcurrentWALDuplicateReceipt(t *testing.T) {
 	errs := make(chan error, workers)
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_, err := sp.Append(ctx, transport.Delivery{
 				Receipt: "dup",
@@ -203,7 +201,7 @@ func TestRuntimeDrainCompletesWithConcurrentWALDuplicateReceipt(t *testing.T) {
 			if err != nil {
 				errs <- err
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

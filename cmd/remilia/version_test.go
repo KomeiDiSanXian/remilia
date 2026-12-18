@@ -76,7 +76,7 @@ func TestMakefileVersionDoesNotUseV1Tags(t *testing.T) {
 	runMake("clean")
 	out := runMake("print-version")
 	values := make(map[string]string, 2)
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if ok {
 			values[key] = value
