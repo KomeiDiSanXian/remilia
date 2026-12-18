@@ -3,6 +3,7 @@ package pluginctrl
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/help"
@@ -187,6 +188,115 @@ func TestPluginUnload(t *testing.T) {
 	}
 	if len(em.texts) != 1 || em.texts[0] != "a-hit" {
 		t.Fatalf("enabled a texts = %+v", em.texts)
+	}
+}
+
+// orderedAuditSink 记录审计写入与插件 teardown 的先后顺序（#360）。
+type orderedAuditSink struct {
+	mu      sync.Mutex
+	events  []string
+	records []plugin.AuditRecord
+}
+
+func (s *orderedAuditSink) Audit(rec plugin.AuditRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, rec)
+	s.events = append(s.events, "audit:"+rec.Action)
+	return nil
+}
+
+func (s *orderedAuditSink) markTeardown() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, "teardown")
+}
+
+func (s *orderedAuditSink) snapshot() ([]string, []plugin.AuditRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.events...), append([]plugin.AuditRecord(nil), s.records...)
+}
+
+// TestUnloadAuditlogWritesAuditRecordBeforeTeardown 覆盖 #360：/plugin unload
+// 必须在 auditlog 自身 teardown 之前把 plugin.unload 记录写入当前 sink。
+func TestUnloadAuditlogWritesAuditRecordBeforeTeardown(t *testing.T) {
+	reg := plugin.NewRegistry()
+	if err := reg.Register(dummy); err != nil {
+		t.Fatalf("Register a: %v", err)
+	}
+	sink := &orderedAuditSink{}
+	if err := reg.Register(func() *plugin.Descriptor {
+		return &plugin.Descriptor{
+			Manifest: plugin.Manifest{
+				APIVersion: "v2", Name: "auditlog", Version: "1.0.0",
+				Scope: plugin.ScopeAccount, Source: plugin.SourceBuiltin, Isolation: plugin.IsolationInProc,
+			},
+			Setup: func(*plugin.Context) (any, error) { return sink, nil },
+			Teardown: func(*plugin.Context) error {
+				sink.markTeardown()
+				return nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register auditlog: %v", err)
+	}
+	if err := reg.Register(permission.New); err != nil {
+		t.Fatalf("Register permission: %v", err)
+	}
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register pluginctrl: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, State: state.NewMemory(),
+		Config: map[string]map[string]any{"permission": {"admins": []any{"u"}}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	ctx := context.Background()
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = h.Stop(ctx) }()
+
+	got := run(t, eng, "/plugin unload auditlog")
+	if !strings.Contains(got, "已卸载 auditlog") {
+		t.Fatalf("unload reply = %q", got)
+	}
+	if _, ok := h.Get("auditlog"); ok {
+		t.Fatal("auditlog instance should be removed after unload")
+	}
+	events, records := sink.snapshot()
+	auditIdx, teardownIdx := -1, -1
+	for i, ev := range events {
+		switch ev {
+		case "audit:plugin.unload":
+			auditIdx = i
+		case "teardown":
+			teardownIdx = i
+		}
+	}
+	if auditIdx < 0 {
+		t.Fatalf("plugin.unload audit record missing from sink: events=%v records=%+v", events, records)
+	}
+	if teardownIdx >= 0 && auditIdx > teardownIdx {
+		t.Fatalf("plugin.unload audited after teardown: events=%v", events)
+	}
+	var found bool
+	for _, rec := range records {
+		if rec.Action != "plugin.unload" {
+			continue
+		}
+		found = true
+		if rec.Meta["plugin"] != "auditlog" || rec.Meta["state"] != "unloaded" || rec.UserID != "u" {
+			t.Fatalf("unload audit record = %+v", rec)
+		}
+	}
+	if !found {
+		t.Fatalf("plugin.unload record missing: %+v", records)
 	}
 }
 

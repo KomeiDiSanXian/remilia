@@ -449,14 +449,18 @@ func (p *Plugin) DefineRoleChecked(ctx context.Context, actor string, role Role)
 	return p.defineRole(ctx, role)
 }
 
+// defineRole 先持久化再发布到内存（#357）：写入失败时内存角色表保持不变。
 func (p *Plugin) defineRole(ctx context.Context, role Role) error {
+	if err := p.saveRole(ctx, role); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	if p.roles == nil {
 		p.roles = make(map[string]Role)
 	}
 	p.roles[role.Name] = role
 	p.mu.Unlock()
-	return p.saveRole(ctx, role)
+	return nil
 }
 
 // DeleteRole 删除自定义角色并移除所有用户的该角色分配。
@@ -556,6 +560,9 @@ func (p *Plugin) AssignRoleChecked(ctx context.Context, actor, target, roleName 
 	return p.assignRole(ctx, target, roleName)
 }
 
+// assignRole 先持久化新的角色集合，再更新内存（#357）。
+//
+// 持久化失败时 HasRole/Authorize 看不到未落盘的授权，重试可在后端恢复后成功。
 func (p *Plugin) assignRole(ctx context.Context, userID, roleName string) error {
 	p.persistMu.Lock()
 	defer p.persistMu.Unlock()
@@ -564,6 +571,17 @@ func (p *Plugin) assignRole(ctx context.Context, userID, roleName string) error 
 		p.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
 	}
+	nextSet := make(map[string]bool, len(p.userRoles[userID])+1)
+	for name := range p.userRoles[userID] {
+		nextSet[name] = true
+	}
+	nextSet[roleName] = true
+	next := sortedKeys(nextSet)
+	p.mu.Unlock()
+	if err := p.persistUserRoles(ctx, userID, next); err != nil {
+		return err
+	}
+	p.mu.Lock()
 	if p.userRoles == nil {
 		p.userRoles = make(map[string]map[string]bool)
 	}
@@ -572,7 +590,7 @@ func (p *Plugin) assignRole(ctx context.Context, userID, roleName string) error 
 	}
 	p.userRoles[userID][roleName] = true
 	p.mu.Unlock()
-	return p.saveUserRoles(ctx, userID)
+	return nil
 }
 
 // RevokeRole 撤销用户的角色分配并持久化。
@@ -606,9 +624,22 @@ func (p *Plugin) RevokeRoleChecked(ctx context.Context, actor, target, roleName 
 	return p.revokeRole(ctx, target, roleName)
 }
 
+// revokeRole 先持久化撤销后的角色集合并检查删除/写入结果，再更新内存（#357）。
 func (p *Plugin) revokeRole(ctx context.Context, userID, roleName string) error {
 	p.persistMu.Lock()
 	defer p.persistMu.Unlock()
+	p.mu.Lock()
+	nextSet := make(map[string]bool, len(p.userRoles[userID]))
+	for name := range p.userRoles[userID] {
+		if name != roleName {
+			nextSet[name] = true
+		}
+	}
+	next := sortedKeys(nextSet)
+	p.mu.Unlock()
+	if err := p.persistUserRoles(ctx, userID, next); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	if p.userRoles[userID] != nil {
 		delete(p.userRoles[userID], roleName)
@@ -617,7 +648,7 @@ func (p *Plugin) revokeRole(ctx context.Context, userID, roleName string) error 
 		}
 	}
 	p.mu.Unlock()
-	return p.saveUserRoles(ctx, userID)
+	return nil
 }
 
 func (p *Plugin) roleLocked(name string) (Role, bool) {
@@ -771,6 +802,14 @@ func (p *Plugin) saveUserRoles(ctx context.Context, userID string) error {
 	p.mu.RLock()
 	names := sortedKeys(p.userRoles[userID])
 	p.mu.RUnlock()
+	return p.persistUserRoles(ctx, userID, names)
+}
+
+// persistUserRoles 写入一份已排序的角色名集合；空集合删除持久化键（#357）。
+func (p *Plugin) persistUserRoles(ctx context.Context, userID string, names []string) error {
+	if p.store == nil {
+		return nil
+	}
 	persist := p.storeFor(userID)
 	if len(names) == 0 {
 		if err := persist.Delete(ctx, namespace, rolesKeyPrefix+userID); err != nil && !errors.Is(err, state.ErrNotFound) {

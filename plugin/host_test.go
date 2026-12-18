@@ -1079,6 +1079,74 @@ func producerDescriptor(captured *func(AuditRecord)) Factory {
 	}
 }
 
+// hostTestAuthorizer 是测试用 Authorizer，始终允许。
+type hostTestAuthorizer struct{}
+
+func (*hostTestAuthorizer) Authorize(context.Context, event.Event, ...string) bool { return true }
+
+// TestAdminDisablePermissionClearsAuthorizer 覆盖 #359：禁用一个持有
+// engine.Authorizer 的插件（permission 路径）后，engine 不得继续引用该实例；
+// Host.DisablePlugin 与 Stop 都必须 fail closed。
+func TestAdminDisablePermissionClearsAuthorizer(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("permission", ScopeAccount),
+			Setup: func(pctx *Context) (any, error) {
+				inst := &hostTestAuthorizer{}
+				if pctx.Engine != nil {
+					pctx.Engine.SetAuthorizer(inst)
+				}
+				return inst, nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identityForTest()
+	h, err := NewHost(HostConfig{
+		Scope:    ScopeAccount,
+		Account:  &account,
+		Registry: reg,
+		Engine:   eng,
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ev := event.Event{Sender: event.User{ID: "owner"}}
+	if !eng.Authorize(ctx, ev, "admin") {
+		t.Fatal("authorizer should allow before disable")
+	}
+	if err := h.DisablePlugin(ctx, "permission"); err != nil {
+		t.Fatalf("DisablePlugin: %v", err)
+	}
+	if _, ok := h.Get("permission"); ok {
+		t.Fatal("disabled plugin instance still resolvable")
+	}
+	if eng.Authorize(ctx, ev, "admin") {
+		t.Fatal("stale authorizer still authorizes after DisablePlugin")
+	}
+
+	// 重新启用后重新注入 Authorizer；Stop 同样必须清除。
+	if err := h.EnablePlugin(ctx, "permission"); err != nil {
+		t.Fatalf("EnablePlugin: %v", err)
+	}
+	if !eng.Authorize(ctx, ev, "admin") {
+		t.Fatal("authorizer should be restored after EnablePlugin")
+	}
+	if err := h.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if eng.Authorize(ctx, ev, "admin") {
+		t.Fatal("stale authorizer still authorizes after Stop")
+	}
+}
+
 func TestHostAuditRoutesToCurrentSink(t *testing.T) {
 	reg := NewRegistry()
 	var (

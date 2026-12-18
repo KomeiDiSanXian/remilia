@@ -148,6 +148,7 @@ func configString(cfg map[string]any, key, def string) string {
 - 需要别名/参数/flag/子命令/帮助/权限：`Eng.OnDefinition(kind, command.Definition{...})`。
 - 详细语法见 [v2 命令系统](command-system.md)。
 - 权限：`Definition.Permissions` 和 `Matcher.Permissions` 由 engine `Authorizer` 统一判定；群主/群管理员只获得会话级 `chat-admin`。
+- Authorizer 所有权：插件实例实现 `engine.Authorizer` 并在 `Setup` 中调用 `Engine.SetAuthorizer(self)` 时，Host 会在停用/卸载/`Stop` 拆除该实例时调用 `Engine.ClearAuthorizer(self)`，清空后 `Engine.Authorize` 按拒绝（fail closed）处理。`permission` 与 `admin`、`pluginctrl` 一样属于受保护核心插件：`/plugin unload` 与 `/admin disable` 都拒绝操作它们。
 - 不要自己解析原始文本；用 `c.Args()`、`c.Flag()`、`c.Invocation()`。
 
 ## 7. 测试与检查

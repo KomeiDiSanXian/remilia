@@ -164,6 +164,11 @@ func run() error {
 		return err
 	}
 	if *check {
+		// #361：--check 复用插件的 ConfigSchema 校验（与启动时 validatePluginConfig
+		// 相同的默认值/类型/未知键策略），只做 schema 校验，不执行 Setup 或 IO。
+		if err := registry.ValidatePluginConfigs(cfg.Plugins); err != nil {
+			return err
+		}
 		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d logging=%s/%s reload=%t)",
 			*configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)
 		return nil

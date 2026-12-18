@@ -15,6 +15,7 @@ type Registry struct {
 	factories map[string]Factory
 	manifests map[string]Manifest
 	deps      map[string]manifestDeps
+	schemas   map[string][]ConfigField
 	// trust 为 nil 时不启用供应链校验（builtin/native 注册不受影响）。
 	trust *trust.Policy
 }
@@ -25,6 +26,7 @@ func NewRegistry() *Registry {
 		factories: make(map[string]Factory),
 		manifests: make(map[string]Manifest),
 		deps:      make(map[string]manifestDeps),
+		schemas:   make(map[string][]ConfigField),
 	}
 }
 
@@ -113,6 +115,7 @@ func (r *Registry) Register(f Factory) error {
 	r.factories[d.Manifest.Name] = f
 	r.manifests[d.Manifest.Name] = d.Manifest
 	r.deps[d.Manifest.Name] = manifestDeps{required: required, optional: optional}
+	r.schemas[d.Manifest.Name] = append([]ConfigField(nil), d.ConfigSchema...)
 	return nil
 }
 
@@ -133,6 +136,42 @@ func (r *Registry) Dependencies(name string) (required, optional []Dependency, o
 		return nil, nil, false
 	}
 	return append([]Dependency(nil), deps.required...), append([]Dependency(nil), deps.optional...), true
+}
+
+// ConfigSchema 返回已注册插件声明的配置 Schema 副本；未声明时返回 nil, false。
+func (r *Registry) ConfigSchema(name string) ([]ConfigField, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	schema, ok := r.schemas[name]
+	if !ok || len(schema) == 0 {
+		return nil, false
+	}
+	return append([]ConfigField(nil), schema...), true
+}
+
+// ValidatePluginConfigs 只按已注册插件的 ConfigSchema 校验 plugins.* 配置。
+//
+// 与 Host.validatePluginConfig 使用同一 validateConfig 语义（默认值、类型、
+// 未知键、保留键 "enabled"）和相同错误格式，但不实例化插件、不执行 Setup
+// 或任何 IO，供 remilia --check 做启动前预检（#361）。未声明 schema 的插件
+// 原样透传，不报未知键错误。
+func (r *Registry) ValidatePluginConfigs(configs map[string]map[string]any) error {
+	names := make([]string, 0, len(configs))
+	for name := range configs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	reserved := map[string]bool{"enabled": true}
+	for _, name := range names {
+		schema, ok := r.ConfigSchema(name)
+		if !ok {
+			continue
+		}
+		if _, err := validateConfig(schema, configs[name], reserved); err != nil {
+			return fmt.Errorf("plugin: config %q: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func (r *Registry) dependencies(name string) manifestDeps {
@@ -178,11 +217,25 @@ func scopeAllows(dependent, dependency Scope) bool {
 	}
 }
 
-// validateDeps 校验全部依赖：必选依赖必须存在且版本满足；可选依赖存在时才校验。
-func (r *Registry) validateDeps() error {
+// validateDeps 校验依赖版本与 scope；disabled 中的插件及指向 disabled 插件的
+// 依赖边不参与版本校验（#362）。
+//
+// 依赖声明的语法与必选/可选重复检查已在 Register 阶段完成；这里只校验本次
+// Host 实际可加载的闭包：被禁用插件本身跳过，被禁用的依赖边跳过版本约束；
+// 启用插件之间的必选/可选依赖版本仍严格校验。
+func (r *Registry) validateDeps(disabled map[string]bool) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for name, m := range r.manifests {
+	names := make([]string, 0, len(r.manifests))
+	for name := range r.manifests {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if disabled[name] {
+			continue
+		}
+		m := r.manifests[name]
 		deps := r.deps[name]
 		for _, dep := range deps.required {
 			dm, ok := r.manifests[dep.Name]
@@ -191,6 +244,9 @@ func (r *Registry) validateDeps() error {
 			}
 			if !scopeAllows(m.Scope, dm.Scope) {
 				return fmt.Errorf("plugin %s (%s) cannot depend on %s (%s)", name, m.Scope, dep.Name, dm.Scope)
+			}
+			if disabled[dep.Name] {
+				continue
 			}
 			if err := dep.SatisfiedBy(dm.Version); err != nil {
 				return fmt.Errorf("plugin %s: dependency %q: %w", name, dep, err)
@@ -204,6 +260,9 @@ func (r *Registry) validateDeps() error {
 			}
 			if !scopeAllows(m.Scope, dm.Scope) {
 				return fmt.Errorf("plugin %s (%s) cannot optionally depend on %s (%s)", name, m.Scope, dep.Name, dm.Scope)
+			}
+			if disabled[dep.Name] {
+				continue
 			}
 			if err := dep.SatisfiedBy(dm.Version); err != nil {
 				return fmt.Errorf("plugin %s: optional dependency %q: %w", name, dep, err)

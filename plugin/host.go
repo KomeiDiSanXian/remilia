@@ -143,6 +143,12 @@ type Host struct {
 	// lateSetups 记录已超时但 Setup goroutine 仍在运行的插件（#281）。
 	// 在它真正退出前禁止 Reload/Enable，避免旧 goroutine 注册到新代次。
 	lateSetups map[string]bool
+
+	// busEpochs 记录每个插件分配过的 Bus 订阅代次（#358）。
+	// 失败的原位 Reload/超时 Setup 只封闭本次新代次的订阅；teardown 时封闭
+	// 该插件的全部历史代次，阻止已拆除实例的迟到 goroutine 继续订阅。
+	busEpochs   map[string][]uint64
+	busEpochSeq uint64
 }
 
 type depRecord struct {
@@ -173,7 +179,9 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if err := cfg.Registry.validateDeps(); err != nil {
+	// #362：依赖版本只校验有效可加载闭包，HostConfig.Disabled 中被禁用的
+	// 插件及指向它们的依赖边不阻止 Host 创建。
+	if err := cfg.Registry.validateDeps(cfg.Disabled); err != nil {
 		return nil, err
 	}
 	h := &Host{
@@ -185,6 +193,7 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		disabled:   cloneBoolMap(cfg.Disabled),
 		revisions:  make(map[string]uint64),
 		lateSetups: make(map[string]bool),
+		busEpochs:  make(map[string][]uint64),
 	}
 	if cfg.Bus != nil {
 		// 每个 Host 用独立 owner 前缀派生总线视图：多个 Host 共享同一总线时，
@@ -209,6 +218,52 @@ func (h *Host) busFor(name string) *Bus {
 		return nil
 	}
 	return h.bus.withOwner(name)
+}
+
+// busForEpoch 返回绑定特定订阅代次的插件总线视图（#358）。
+func (h *Host) busForEpoch(name string, epoch uint64) *Bus {
+	b := h.busFor(name)
+	if b == nil || epoch == 0 {
+		return b
+	}
+	return b.withEpoch(epoch)
+}
+
+// beginBusEpoch 为插件的一次生命周期尝试分配新的 Bus 订阅代次（#358）。
+func (h *Host) beginBusEpoch(name string) uint64 {
+	if h == nil || h.bus == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.busEpochSeq++
+	if h.busEpochs == nil {
+		h.busEpochs = make(map[string][]uint64)
+	}
+	h.busEpochs[name] = append(h.busEpochs[name], h.busEpochSeq)
+	return h.busEpochSeq
+}
+
+// closeBusEpoch 封闭插件某个订阅代次并移除该代已有订阅（#358）。
+func (h *Host) closeBusEpoch(name string, epoch uint64) {
+	if h == nil || h.bus == nil || epoch == 0 {
+		return
+	}
+	h.bus.closeOwnerEpoch(name, epoch)
+}
+
+// closePluginBus 移除插件全部 Host 归属订阅并永久封闭其历史代次（#358）。
+func (h *Host) closePluginBus(name string) {
+	if h == nil || h.bus == nil {
+		return
+	}
+	h.bus.closeOwner(name)
+	h.mu.Lock()
+	epochs := append([]uint64(nil), h.busEpochs[name]...)
+	h.mu.Unlock()
+	for _, epoch := range epochs {
+		h.bus.closeOwnerEpoch(name, epoch)
+	}
 }
 
 func cloneBoolMap(src map[string]bool) map[string]bool {
@@ -405,6 +460,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	if err := h.validatePluginConfig(name, d); err != nil {
 		return nil, err
 	}
+	busEpoch := h.beginBusEpoch(name)
 	if h.cfg.Engine != nil {
 		h.cfg.Engine.SetRegistrationGroup(name)
 		defer h.cfg.Engine.SetRegistrationGroup("")
@@ -414,6 +470,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		inst, err := d.Setup(pctx)
 		if err != nil {
 			h.invalidateSetup(name)
+			h.closeBusEpoch(name, busEpoch)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		return inst, nil
@@ -434,13 +491,15 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	case r := <-ch:
 		if r.err != nil {
 			h.invalidateSetup(name)
+			h.closeBusEpoch(name, busEpoch)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, r.err)
 		}
 		return r.inst, nil
 	case <-timeoutCtx.Done():
-		// #281：关闭本次注册代次并清掉半成品；同时给仍在运行的 Setup
-		// goroutine 加 fence，它在分组复位后创建的 matcher 也不会存活。
+		// #281/#358：关闭本次注册代次、清理已注册 matcher，并封闭本代 Bus
+		// 订阅；仍在运行的 Setup goroutine 之后创建的 matcher/订阅都会被拒绝。
 		h.invalidateSetup(name)
+		h.closeBusEpoch(name, busEpoch)
 		h.fenceLateSetup(name)
 		go func() {
 			<-ch
@@ -724,15 +783,36 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 				errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
 			}
 		}
-		// Teardown 之后该插件不应再收到事件；订阅随实例一起失效。
-		if h.bus != nil {
-			h.bus.closeOwner(name)
+		// #359：若被拆除实例是 engine 当前 Authorizer（如 permission 插件），
+		// 解除其所有权，确保停用后授权判定 fail closed。
+		h.clearPluginAuthorizer(inst)
+		// #358：Stop/Activate 失败回滚也必须清理引擎注册组、调度任务与总线订阅，
+		// 否则重新启动会叠加旧 handler / 定时任务或继续收到事件。
+		h.invalidateSetup(name)
+		if h.cfg.Scheduler != nil {
+			h.cfg.Scheduler.RemoveByPrefix(name + "/")
 		}
+		h.closePluginBus(name)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
 	return nil
+}
+
+// clearPluginAuthorizer 解除被拆除插件实例持有的 engine.Authorizer 所有权（#359）。
+//
+// 契约：插件实例实现 engine.Authorizer 且在 Setup 中通过 SetAuthorizer 注册自己时，
+// Host 在拆除实例时必须清空该 Authorizer，避免已销毁实例继续做授权判定。
+func (h *Host) clearPluginAuthorizer(inst any) {
+	if h == nil || h.cfg.Engine == nil || inst == nil {
+		return
+	}
+	authorizer, ok := inst.(engine.Authorizer)
+	if !ok {
+		return
+	}
+	h.cfg.Engine.ClearAuthorizer(authorizer)
 }
 
 func (h *Host) orderNames() ([]string, error) {
@@ -834,6 +914,10 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 	revisions := make(map[string]uint64, len(h.revisions))
 	maps.Copy(revisions, h.revisions)
 	config, validated := h.configs[name]
+	var busEpoch uint64
+	if epochs := h.busEpochs[name]; len(epochs) > 0 {
+		busEpoch = epochs[len(epochs)-1]
+	}
 	h.mu.Unlock()
 	if !validated {
 		config = h.cfg.Config[name]
@@ -899,7 +983,7 @@ func (h *Host) contextFor(ctx context.Context, name string) *Context {
 			return h.EnablePlugin(context.Background(), name)
 		},
 		Config:       config,
-		Bus:          h.busFor(name),
+		Bus:          h.busForEpoch(name, busEpoch),
 		Logger:       h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
 		Generation:   generation,
 		Generations:  generations,
@@ -1268,6 +1352,7 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 
 // reloadInPlace 走 Descriptor.Reload：不拆除旧实例，失败时保留旧实例。
 func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, prev any) error {
+	busEpoch := h.beginBusEpoch(name)
 	if h.cfg.Engine != nil {
 		// 钩子里新注册的 matcher 仍归属该插件，便于后续 Disable/RemoveGroup 清理。
 		h.cfg.Engine.SetRegistrationGroup(name)
@@ -1275,6 +1360,12 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	}
 	next, err := h.callReload(ctx, name, d, prev)
 	if err != nil {
+		// #358：失败钩子注册的 matcher/订阅属于本次新代次，必须回滚/封闭；
+		// 旧实例在上一代次的 matcher 与订阅保持不变。
+		if h.cfg.Engine != nil {
+			h.cfg.Engine.RollbackRegistrationGroup(name)
+		}
+		h.closeBusEpoch(name, busEpoch)
 		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，尽力回收。
 		if next != nil && !sameInstance(prev, next) {
 			if closer, ok := next.(io.Closer); ok {
@@ -1322,6 +1413,13 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 	case r := <-ch:
 		return r.inst, r.err
 	case <-timeoutCtx.Done():
+		// #358：超时 Reload 的 goroutine 仍可能注册 matcher/订阅；与 Setup
+		// 超时一样 fence 迟到注册，并在 goroutine 真正退出后解除。
+		h.fenceLateSetup(name)
+		go func() {
+			<-ch
+			h.clearLateSetup(name)
+		}()
 		return nil, timeoutCtx.Err()
 	}
 }
@@ -1361,7 +1459,9 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 		return fmt.Errorf("plugin: reload %q failed: %w; setup timeout still unwinding, plugin marked disabled (use EnablePlugin to retry)", name, cause)
 	}
 	if err := h.prepareOne(ctx, name, activate); err != nil {
-		// 两次都失败：显式标记停用，EnablePlugin 仍可继续重试（例如修好配置后）。
+		// 两次都失败：清理第二次失败可能留下的实例/注册，再显式标记停用；
+		// EnablePlugin 仍可继续重试（例如修好配置后）。
+		h.cleanupFailedPrepare(ctx, name)
 		h.mu.Lock()
 		h.disabled[name] = true
 		h.mu.Unlock()
@@ -1519,6 +1619,9 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 	h.mu.Unlock()
 	if activate && d.Activate != nil {
 		if err := h.activatePlugin(ctx, name, d); err != nil {
+			// #358：Activate 失败不能留下已安装实例、注册组或订阅，否则
+			// Get/依赖解析仍能拿到半成品并导致重试重复 handler。
+			h.cleanupFailedPrepare(ctx, name)
 			return err
 		}
 		h.mu.Lock()
@@ -1553,10 +1656,10 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 			errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
 		}
 	}
-	// 订阅随实例一起失效，避免重载后旧实例仍被事件回调。
-	if h.bus != nil {
-		h.bus.closeOwner(name)
-	}
+	h.clearPluginAuthorizer(inst)
+	// #358：关闭注册代次并移除 matcher；同时封闭全部历史 Bus 代次。
+	h.invalidateSetup(name)
+	h.closePluginBus(name)
 	h.mu.Lock()
 	delete(h.instances, name)
 	delete(h.descs, name)

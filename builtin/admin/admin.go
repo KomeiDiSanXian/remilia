@@ -74,8 +74,14 @@ func New() *plugin.Descriptor {
 						return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/admin " + args[0] + " <plugin>"})
 					}
 					name := args[1]
-					if name == "admin" {
+					// 与 builtin/pluginctrl 的核心插件保护对齐（#359）：
+					// admin 是恢复入口，permission 是 engine Authorizer 的所有者，
+					// 停用后管理员可能失去恢复/授权能力。
+					switch name {
+					case "admin":
 						return c.Reply(event.Segment{Type: event.SegmentText, Text: "不能对 admin 插件执行该操作。"})
+					case "permission":
+						return c.Reply(event.Segment{Type: event.SegmentText, Text: "不能对 permission 插件执行该操作。"})
 					}
 					var fn func(string) error
 					switch args[0] {

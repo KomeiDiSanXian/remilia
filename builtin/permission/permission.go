@@ -17,10 +17,12 @@
 // # 角色邀请码（v1 /code 的对等实现）
 //
 // /perm code create <role> [ttl] 创建单次邀请码，/perm code redeem <code>
-// 兑换角色；create/list/revoke 需要 admin，redeem 对所有用户开放（仍走正常
-// 事件与 ACL 管道）。邀请码大小写不敏感，固定 10 位大写字母数字，持久化在
-// 权限状态的 code:<CODE> 键。无效、过期、已使用、格式错误的错误文本完全
-// 一致（“验证码无效或已过期”），避免被用来探测有效码。
+// 兑换角色；create/list/revoke 需要 admin，普通角色 redeem 对所有用户开放
+// （仍走正常事件与 ACL 管道），但 owner 级/全局通配角色只有 owner 可兑换（#372）。
+// list 只展示操作者有权管理的角色邀请码；完整邀请码只在私聊回复中展示，
+// 群聊回复与审计 Meta 只记录掩码/前缀。邀请码大小写不敏感，固定 10 位大写
+// 字母数字，持久化在权限状态的 code:<CODE> 键。无效、过期、已使用、格式错误
+// 的错误文本完全一致（“验证码无效或已过期”），避免被用来探测有效码。
 //
 // 注意与 builtin/verifycode 区分：本包发放的是“角色邀请码”，兑换后授予角色；
 // builtin/verifycode 是入群验证码，只用于新成员准入，两者互不复用状态。
@@ -287,6 +289,7 @@ func (p *Plugin) handleCode(c *engine.Context, args []string) error {
 	if action != "redeem" && p.rank(actor) < rankAdmin {
 		return reply("权限不足：需要 admin 权限。")
 	}
+	private := isPrivateEvent(c.Event())
 	switch action {
 	case "create":
 		if len(args) < 2 {
@@ -305,17 +308,21 @@ func (p *Plugin) handleCode(c *engine.Context, args []string) error {
 			return reply("创建邀请码失败：" + err.Error())
 		}
 		p.auditChange(c, "permission.code.create", map[string]any{
-			"code": record.Code,
-			"role": record.Role,
-			"ttl":  ttl.String(),
+			"code_prefix": codePrefix(record.Code),
+			"role":        record.Role,
+			"ttl":         ttl.String(),
 		})
-		return reply(fmt.Sprintf("已创建角色邀请码 %s（角色 %s，有效期 %s）。", record.Code, record.Role, ttl))
+		if private {
+			return reply(fmt.Sprintf("已创建角色邀请码 %s（角色 %s，有效期 %s）。", record.Code, record.Role, ttl))
+		}
+		return reply(fmt.Sprintf("已创建角色邀请码 %s（角色 %s，有效期 %s；完整邀请码仅私聊可见）。",
+			displayCode(record.Code, false), record.Role, ttl))
 	case "list":
-		codes, err := p.listCodes(c.Context())
+		codes, err := p.listCodes(c.Context(), actor)
 		if err != nil {
 			return reply("列取邀请码失败：" + err.Error())
 		}
-		return reply(describeCodes(codes))
+		return reply(describeCodes(codes, private))
 	case "revoke":
 		if len(args) < 2 {
 			return reply("用法：/perm code revoke <code>")
@@ -325,30 +332,38 @@ func (p *Plugin) handleCode(c *engine.Context, args []string) error {
 			return reply("撤销邀请码失败：" + err.Error())
 		}
 		p.auditChange(c, "permission.code.revoke", map[string]any{
-			"code": record.Code,
-			"role": record.Role,
+			"code_prefix": codePrefix(record.Code),
+			"role":        record.Role,
 		})
-		return reply("已撤销角色邀请码 " + record.Code + "。")
+		return reply("已撤销角色邀请码 " + displayCode(record.Code, private) + "。")
 	case "redeem":
 		if len(args) < 2 {
 			return reply("用法：/perm code redeem <code>")
 		}
 		role, err := p.redeemCode(c.Context(), actor, args[1])
 		if err != nil {
+			if errors.Is(err, errCodeDenied) {
+				return reply(errCodeDenied.Error())
+			}
 			if !errors.Is(err, errCodeInvalid) {
 				return reply("兑换失败，请稍后重试。")
 			}
 			return reply(errCodeInvalid.Error())
 		}
 		p.auditChange(c, "permission.code.redeem", map[string]any{
-			"code":   normalizeCode(args[1]),
-			"role":   role.Name,
-			"target": actor,
+			"code_prefix": codePrefix(normalizeCode(args[1])),
+			"role":        role.Name,
+			"target":      actor,
 		})
 		return reply("已兑换角色 " + role.Name + "。")
 	default:
 		return reply("未知 code 子命令：" + action)
 	}
+}
+
+// isPrivateEvent 报告事件是否来自私聊；完整邀请码只允许在私聊回复中出现（#372）。
+func isPrivateEvent(ev event.Event) bool {
+	return ev.Kind == event.KindPrivateMessage || ev.Chat.IsDM
 }
 
 // handleRole 处理 /perm role 子命令。
