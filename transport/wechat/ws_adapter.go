@@ -7,6 +7,7 @@ package wechat
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -97,6 +98,34 @@ func (a *Adapter) runWSSession(ctx context.Context, onReady func()) error {
 	}
 }
 
+// handleKick 处理 disconnected_event（#375）：标记被踢、清理连接状态并唤醒
+// Recv/健康检查，让 runtime 能把 source 标为不健康；之后 Connect 可重新连接。
+func (a *Adapter) handleKick() {
+	a.mu.Lock()
+	if a.kicked {
+		a.mu.Unlock()
+		return
+	}
+	a.kicked = true
+	a.connected = false
+	a.kickErr = fmt.Errorf("%w (bot_id=%s)", ErrKicked, a.cfg.BotID)
+	a.kickErrAt = time.Now()
+	if a.kickCh != nil {
+		close(a.kickCh)
+	}
+	ws := a.ws
+	a.ws = nil
+	cancel := a.runCancel
+	a.runCancel = nil
+	a.mu.Unlock()
+	if ws != nil {
+		_ = ws.close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (a *Adapter) setWS(client *wsClient) {
 	a.mu.Lock()
 	if a.closed {
@@ -129,13 +158,7 @@ func (a *Adapter) handleWSEvent(reqID string, body jsonx.RawMessage) {
 		return
 	}
 	if cb.MsgType == "event" && cb.Event != nil && cb.Event.EventType == "disconnected_event" {
-		a.mu.Lock()
-		a.kicked = true
-		ws := a.ws
-		a.mu.Unlock()
-		if ws != nil {
-			_ = ws.close()
-		}
+		a.handleKick()
 		return
 	}
 	chat := cb.ChatID
