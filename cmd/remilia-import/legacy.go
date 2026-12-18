@@ -508,7 +508,23 @@ func legacyUnmappedError(reports []*legacyReport) error {
 // 默认遇到 v2 已有不同值的键时保留 v2 值并逐条报告冲突（不静默丢弃 v1 数据）；
 // -force 才以 v1 为准覆盖。相同值仍然写入，保证重复执行结果完全一致。
 func writeLegacyReports(ctx context.Context, scoped state.Store, reports []*legacyReport, force bool) (map[string]int, error) {
+	ops, counts, err := buildLegacyOps(ctx, scoped, reports, force)
+	if err != nil {
+		return nil, err
+	}
+	if err := applyOps(ctx, scoped, ops); err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
+// buildLegacyOps 规划 legacy 写入（含冲突保留语义）并返回原子执行的 ops。
+//
+// 规划阶段只读 state；applyOps 失败会按旧值回滚全部 legacy 写入，避免
+// 部分类型已落盘、后续类型失败的半成品状态。
+func buildLegacyOps(ctx context.Context, scoped state.Store, reports []*legacyReport, force bool) ([]writeOp, map[string]int, error) {
 	counts := make(map[string]int, len(reports))
+	var ops []writeOp
 	for _, report := range reports {
 		if report == nil {
 			continue
@@ -525,11 +541,9 @@ func writeLegacyReports(ctx context.Context, scoped state.Store, reports []*lega
 					write.Namespace, write.Key))
 				continue
 			case err != nil && !errors.Is(err, state.ErrNotFound):
-				return nil, fmt.Errorf("read v2 state %s/%s: %w", write.Namespace, write.Key, err)
+				return nil, nil, fmt.Errorf("read v2 state %s/%s: %w", write.Namespace, write.Key, err)
 			}
-			if err := scoped.Put(ctx, write.Namespace, write.Key, write.Value); err != nil {
-				return nil, fmt.Errorf("write v2 state %s/%s: %w", write.Namespace, write.Key, err)
-			}
+			ops = append(ops, writeOp{namespace: write.Namespace, key: write.Key, value: write.Value})
 			applied[write.Record] = true
 		}
 		report.Conflicts = conflicts
@@ -539,5 +553,28 @@ func writeLegacyReports(ctx context.Context, scoped state.Store, reports []*lega
 				"note: %d 个键与 v2 现有值冲突，默认保留 v2；需要以 v1 为准时重跑并加 -force", conflicts))
 		}
 	}
-	return counts, nil
+	return ops, counts, nil
+}
+
+// writeImportAndLegacy 在同一事务式写入中应用 permission/ACL 与 legacy 计划。
+//
+// 任意写入阶段失败都会通过 applyOps 回滚此前写入的授权、角色/ACL 与 legacy
+// 键，返回错误时 state 保持导入前快照。
+func writeImportAndLegacy(ctx context.Context, scoped state.Store, plan *importPlan, roles map[string]roleDefinition, acl aclSnapshot, reports []*legacyReport, force bool) (int, int, int, map[string]int, error) {
+	if plan == nil {
+		plan = &importPlan{}
+	}
+	importOps, _, err := buildImportOps(ctx, scoped, plan, roles, acl)
+	if err != nil {
+		return 0, 0, 0, nil, err
+	}
+	legacyOps, counts, err := buildLegacyOps(ctx, scoped, reports, force)
+	if err != nil {
+		return 0, 0, 0, nil, err
+	}
+	ops := append(importOps, legacyOps...)
+	if err := applyOps(ctx, scoped, ops); err != nil {
+		return 0, 0, 0, nil, err
+	}
+	return len(plan.perms), len(plan.userRoles), len(acl.Entries), counts, nil
 }
