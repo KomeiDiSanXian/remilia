@@ -118,8 +118,8 @@ func (x *expiryIndex) compact(entries map[string]time.Time) {
 	}
 	kept := make([]expiryRecord, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
-	for i := len(x.order) - 1; i >= 0; i-- {
-		rec := x.order[i]
+	for _, rec := range slices.Backward(x.order) {
+
 		expires, ok := entries[rec.key]
 		if !ok || !expires.Equal(rec.expires) {
 			continue

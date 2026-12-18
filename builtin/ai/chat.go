@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -159,12 +160,7 @@ func (p *Plugin) historyEnabled(chatID string) bool {
 	if chatID == "" {
 		return false
 	}
-	for _, allowed := range p.historyChats {
-		if allowed == chatID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.historyChats, chatID)
 }
 
 func (p *Plugin) historySource() historyProvider {

@@ -374,9 +374,7 @@ func TestStatsConcurrentRolloverFlushAndClose(t *testing.T) {
 	var processed atomic.Int64
 	done := make(chan struct{})
 	var flushWG sync.WaitGroup
-	flushWG.Add(1)
-	go func() {
-		defer flushWG.Done()
+	flushWG.Go(func() {
 		ticker := time.NewTicker(200 * time.Microsecond)
 		defer ticker.Stop()
 		for {
@@ -387,7 +385,7 @@ func TestStatsConcurrentRolloverFlushAndClose(t *testing.T) {
 				_ = p.flush(ctx)
 			}
 		}
-	}()
+	})
 
 	var wg sync.WaitGroup
 	for w := range workers {
