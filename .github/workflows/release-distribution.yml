@@ -50,9 +50,9 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          # workflow_dispatch dry runs validate a synthetic tag that does not exist yet;
-          # check out the branch the workflow was dispatched from instead.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.ref_name }}
+          # workflow_dispatch dry runs validate a synthetic tag that does not exist yet and
+          # use the dispatched branch; publish dispatches must build and validate the tag ref.
+          ref: ${{ github.event_name == 'push' && github.ref_name || (inputs.dry_run == true && github.ref || inputs.tag) }}
 
       - name: Guard distribution tag
         env:

@@ -63,25 +63,43 @@ var (
 	date                = "unknown"
 )
 
+// normalizeBuildVersion 保证 v2 二进制永远不会报告 v1 版本（#257）。
+// Makefile 已只匹配 v2 标签；这里再兜底一次，防止外部 ldflags 注入 v1.*/1.*。
+func normalizeBuildVersion(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "dev"
+	}
+	if strings.HasPrefix(trimmed, "v1.") || strings.HasPrefix(trimmed, "1.") {
+		return "dev"
+	}
+	return trimmed
+}
+
 // resolvedDistributionVersion 返回实际生效的 distribution 版本。
 func resolvedDistributionVersion() string {
 	if distributionVersion != "" {
-		return distributionVersion
+		return normalizeBuildVersion(distributionVersion)
 	}
-	return version
+	return normalizeBuildVersion(version)
+}
+
+// resolvedFrameworkVersion 返回实际生效的 framework 版本。
+func resolvedFrameworkVersion() string {
+	return normalizeBuildVersion(frameworkVersion)
 }
 
 // versionInfo 是 --version 的单行输出；发布流程会分别注入两条版本线。
 func versionInfo() string {
 	return fmt.Sprintf("remilia distribution_version=%s framework_version=%s commit=%s built=%s",
-		resolvedDistributionVersion(), frameworkVersion, commit, date)
+		resolvedDistributionVersion(), resolvedFrameworkVersion(), commit, date)
 }
 
 // currentVersionInfo 是注入给插件的运行期版本信息。
 func currentVersionInfo() plugin.VersionInfo {
 	return plugin.VersionInfo{
 		Distribution: resolvedDistributionVersion(),
-		Framework:    frameworkVersion,
+		Framework:    resolvedFrameworkVersion(),
 		Commit:       commit,
 		Built:        date,
 	}
@@ -456,7 +474,7 @@ func run() error {
 			Node:                cfg.Node.ID,
 			Version:             resolvedDistributionVersion(),
 			DistributionVersion: resolvedDistributionVersion(),
-			FrameworkVersion:    frameworkVersion,
+			FrameworkVersion:    resolvedFrameworkVersion(),
 			Commit:              commit,
 			Addr:                cfg.Admin.Listen,
 			Tokens:              tokens,
@@ -528,7 +546,7 @@ func run() error {
 		}
 	}()
 	log.Printf("[remilia] v2 running: distribution_version=%s framework_version=%s commit=%s built=%s node=%s accounts=%d lease=%s spool=%s",
-		resolvedDistributionVersion(), frameworkVersion, commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
+		resolvedDistributionVersion(), resolvedFrameworkVersion(), commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
 
 	<-ctx.Done()
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)

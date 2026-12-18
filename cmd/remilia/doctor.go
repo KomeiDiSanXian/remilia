@@ -82,11 +82,12 @@ func runDoctorCommand(args []string, stdout, stderr io.Writer) int {
 
 func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 	input := doctor.Input{
-		Version:    version,
-		ConfigPath: opts.ConfigPath,
-		Online:     opts.Online,
-		Account:    opts.Account,
-		Timeout:    opts.Timeout,
+		Version:          resolvedDistributionVersion(),
+		FrameworkVersion: resolvedFrameworkVersion(),
+		ConfigPath:       opts.ConfigPath,
+		Online:           opts.Online,
+		Account:          opts.Account,
+		Timeout:          opts.Timeout,
 	}
 	cfg, err := LoadConfig(opts.ConfigPath)
 	if err != nil {
@@ -118,12 +119,13 @@ func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 // doctorAdminCheck 是 admin 端点使用的安全子集：强制离线，不探测平台凭据。
 func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry) func(context.Context) doctor.Report {
 	input := doctor.Input{
-		Version:    version,
-		ConfigPath: configPath,
-		Config:     projectDoctorConfig(cfg, configPath),
-		Registry:   registry,
-		Online:     false,
-		Timeout:    doctor.DefaultTimeout,
+		Version:          resolvedDistributionVersion(),
+		FrameworkVersion: resolvedFrameworkVersion(),
+		ConfigPath:       configPath,
+		Config:           projectDoctorConfig(cfg, configPath),
+		Registry:         registry,
+		Online:           false,
+		Timeout:          doctor.DefaultTimeout,
 	}
 	return func(ctx context.Context) doctor.Report {
 		return doctor.Run(ctx, input)
@@ -222,6 +224,10 @@ func redisAddrOrDefault(backend, addr string) string {
 }
 
 func printDoctorReport(w io.Writer, report doctor.Report) {
+	if report.Version != "" || report.FrameworkVersion != "" {
+		fmt.Fprintf(w, "version: distribution=%s framework=%s node=%s\n",
+			report.Version, report.FrameworkVersion, report.Node)
+	}
 	for _, check := range report.Checks {
 		fmt.Fprintf(w, "[%s] %s: %s (%dms)\n", strings.ToUpper(string(check.Status)), check.Name, check.Message, check.DurationMS)
 		if check.Hint != "" {
