@@ -52,6 +52,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 ### 性能
 
 - [性能文档索引](./05-performance/README.md) — 状态、日期与 pre/post #244 说明
+- [post-#244 引擎复测](./05-performance/POST_244_ENGINE_2026-12.md) — 当前（#164/#190/#192）
 - [v1/v2 独立性能对照](./05-performance/V1_V2_PARITY_2026-12.md) — pre-#244
 - [pprof 性能剖析](./05-performance/V1_V2_PPROF_2026-12.md) — pre-#244
 - [pprof 第三轮复核](./05-performance/V1_V2_PPROF_R3_2026-12.md) — pre-#244

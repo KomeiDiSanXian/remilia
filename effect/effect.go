@@ -254,16 +254,21 @@ func MakeShardKey(account identity.AccountRef, chatID string) string {
 	if !pathSegmentSafe(chatID) {
 		escaped = url.PathEscape(chatID)
 	}
-	var b strings.Builder
-	b.Grow(len(account.Tenant) + len(account.Platform) + len(account.Account) + len(escaped) + 8)
-	b.WriteString(account.Tenant)
-	b.WriteByte('/')
-	b.WriteString(account.Platform)
-	b.WriteByte('/')
-	b.WriteString(account.Account)
-	b.WriteString("/chat/")
-	b.WriteString(escaped)
-	return b.String()
+	var stack [256]byte
+	buf := stack[:0]
+	buf = append(buf, account.Tenant...)
+	buf = append(buf, '/')
+	buf = append(buf, account.Platform...)
+	buf = append(buf, '/')
+	buf = append(buf, account.Account...)
+	buf = append(buf, "/chat/"...)
+	buf = append(buf, escaped...)
+	if len(buf) > len(stack) {
+		heap := make([]byte, len(buf))
+		copy(heap, buf)
+		buf = heap
+	}
+	return string(buf)
 }
 
 func pathSegmentSafe(s string) bool {

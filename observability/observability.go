@@ -138,10 +138,32 @@ func Tracer(name string) trace.Tracer {
 	return otel.Tracer(name)
 }
 
+// defaultTracerProvider 记录包初始化时的全局 provider。
+//
+// 未调用 Setup(enabled) 且未显式 otel.SetTracerProvider 时，全局 provider
+// 仍是 OTel 的默认代理；此时 Start 仍会分配非录制 span 和 context。
+// 热路径（engine.Process）在默认 no-op provider 下跳过 Start，避免每事件
+// 额外分配；显式安装任何 provider（含测试）后仍走正常追踪路径。
+var defaultTracerProvider = otel.GetTracerProvider()
+
+// noopSpan 是未启用追踪时返回的零值 span。
+var noopSpan = trace.SpanFromContext(context.Background())
+
+// tracingActive 报告当前是否安装了非默认的全局 tracer provider。
+func tracingActive() bool {
+	p := otel.GetTracerProvider()
+	// 默认 provider 的动态类型是包内指针类型；不同的动态类型比较恒为 false，
+	// 不会因不可比较的自定义 provider 类型触发 panic。
+	return p != nil && p != defaultTracerProvider
+}
+
 // StartSpan 是 nil-safe 的 span 起点。
 func StartSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if !tracingActive() {
+		return ctx, noopSpan
 	}
 	return Tracer(instrumentationName).Start(ctx, name, trace.WithAttributes(attrs...))
 }
@@ -153,6 +175,12 @@ func StartEventSpan(ctx context.Context, ev event.Event) (context.Context, trace
 
 // StartEventOp 创建带事件属性的命名 span。
 func StartEventOp(ctx context.Context, name string, ev event.Event) (context.Context, trace.Span) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !tracingActive() {
+		return ctx, noopSpan
+	}
 	return StartSpan(ctx, name, EventAttrs(ev)...)
 }
 
@@ -163,6 +191,12 @@ func StartEffectSpan(ctx context.Context, eff effect.Effect, extra ...attribute.
 
 // StartEffectOp 创建带效果属性的命名 span。
 func StartEffectOp(ctx context.Context, name string, eff effect.Effect, extra ...attribute.KeyValue) (context.Context, trace.Span) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !tracingActive() {
+		return ctx, noopSpan
+	}
 	attrs := append(EffectAttrs(eff), extra...)
 	return StartSpan(ctx, name, attrs...)
 }

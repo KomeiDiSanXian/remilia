@@ -31,8 +31,24 @@ func Command(e Event) string {
 
 // CommandFromContent 从已计算的正文中提取命令，避免重复拼接/裁剪文本。
 func CommandFromContent(content string) string {
-	if idx := strings.IndexFunc(content, unicode.IsSpace); idx >= 0 {
+	if idx := firstWhitespace(content); idx >= 0 {
 		content = content[:idx]
 	}
 	return strings.TrimPrefix(content, "/")
+}
+
+// firstWhitespace 返回首个空白字符的字节偏移；纯 ASCII 快路径避免每个事件
+// 走 unicode.IsSpace 回调，遇到非 ASCII 字节时保守回退到完整 Unicode 语义。
+func firstWhitespace(s string) int {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 {
+			return strings.IndexFunc(s, unicode.IsSpace)
+		}
+		switch b {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+			return i
+		}
+	}
+	return -1
 }

@@ -76,17 +76,35 @@ type engineState struct {
 	clock func() time.Time
 
 	// generic 保存无法按命令词索引的 matcher（正则/前缀/规则/自定义前缀定义），
-	// commands 按 kind + 命令名索引精确命令 matcher。两者都按 priority/order
-	// 有序；candidates 按 kind/命令懒合并，避免每条事件重复归并。
-	indexOnce  sync.Once
-	generic    []*Matcher
-	commands   map[event.Kind]map[string][]*Matcher
-	candidates sync.Map // candidateKey -> []*Matcher
+	// defCommands 按 kind + 命令名索引默认前缀 "/" 的 Definition matcher，
+	// onCommands 按 kind + 命令名索引 OnCommand matcher；OnCommand 使用
+	// CommandFromContent 作为键，Definition 使用 command.Parse 结果作为键，
+	// 两者分离后索引命中的 matcher 无需再做冗余命令检查（#192 / #205）。
+	// 三者都按 priority/order 有序；candidates 按 kind/键懒合并，避免每条事件重复归并。
+	indexOnce       sync.Once
+	generic         []*Matcher
+	defCommands     map[event.Kind]map[string][]*Matcher
+	onCommands      map[event.Kind]map[string][]*Matcher
+	hasCommandIndex bool
+	hasIndexedDefs  bool
+	candidates      sync.Map // candidateKey -> []*Matcher
+	hot             atomic.Pointer[candidateHot]
+}
+
+// candidateHot 缓存最近一次解析好的候选列表，命中时跳过 sync.Map 与命令表查找。
+// 仅保存固定数量的最近项（覆盖重复事件热路径），不会按未知命令无限增长。
+type candidateHot struct {
+	kind       event.Kind
+	onCommand  string
+	defCommand string
+	generic    bool
+	list       []*Matcher
 }
 
 type candidateKey struct {
-	kind    event.Kind
-	command string
+	kind       event.Kind
+	onCommand  string
+	defCommand string
 }
 
 func newEngineState(matchers []*Matcher, middlewares []namedMiddleware, authorizer Authorizer, errs []error) *engineState {
@@ -136,12 +154,22 @@ func (s *engineState) reindex() {
 		return ordered[i].priority < ordered[j].priority
 	})
 	s.generic = make([]*Matcher, 0, len(ordered))
-	s.commands = make(map[event.Kind]map[string][]*Matcher)
-	addCommand := func(kind event.Kind, name string, m *Matcher) {
-		byName := s.commands[kind]
+	s.defCommands = make(map[event.Kind]map[string][]*Matcher)
+	s.onCommands = make(map[event.Kind]map[string][]*Matcher)
+	s.hasIndexedDefs = false
+	addDef := func(kind event.Kind, name string, m *Matcher) {
+		byName := s.defCommands[kind]
 		if byName == nil {
 			byName = make(map[string][]*Matcher)
-			s.commands[kind] = byName
+			s.defCommands[kind] = byName
+		}
+		byName[name] = append(byName[name], m)
+	}
+	addOn := func(kind event.Kind, name string, m *Matcher) {
+		byName := s.onCommands[kind]
+		if byName == nil {
+			byName = make(map[string][]*Matcher)
+			s.onCommands[kind] = byName
 		}
 		byName[name] = append(byName[name], m)
 	}
@@ -156,11 +184,14 @@ func (s *engineState) reindex() {
 		}
 		switch {
 		case m.def != nil && m.prefix == "/":
+			s.hasCommandIndex = true
+			s.hasIndexedDefs = true
 			for _, name := range m.names {
-				addCommand(m.kind, name, m)
+				addDef(m.kind, name, m)
 			}
 		case m.def == nil && m.command != "":
-			addCommand(m.kind, m.command, m)
+			s.hasCommandIndex = true
+			addOn(m.kind, m.command, m)
 		default:
 			s.generic = append(s.generic, m)
 		}
@@ -185,29 +216,63 @@ func (s *engineState) genericCandidates(kind event.Kind) []*Matcher {
 	return list
 }
 
-// candidateList 返回 kind + 命令词对应的候选 matcher，按 priority/order 排序。
-// 只有已注册命令才会生成独立缓存，未知命令共享 genericCandidates。
-func (s *engineState) candidateList(kind event.Kind, command string) []*Matcher {
+// lookupCommands 返回 kind + 命令词对应的 matcher；kind == "" 时只查全 kind 表。
+func lookupCommands(m map[event.Kind]map[string][]*Matcher, kind event.Kind, name string) (specific, all []*Matcher) {
+	if name == "" {
+		return nil, nil
+	}
+	if byName := m[kind]; byName != nil {
+		specific = byName[name]
+	}
+	if kind != "" {
+		if byName := m[""]; byName != nil {
+			all = byName[name]
+		}
+	}
+	return specific, all
+}
+
+// candidateList 返回事件对应的候选 matcher，按 priority/order 排序。
+// Definition 使用 "/" 解析出的命令名查询，OnCommand 使用 CommandFromContent
+// 查询；只有命中已注册命令的输入才生成独立缓存，未知命令共享 genericCandidates。
+func (s *engineState) candidateList(kind event.Kind, cache *matchCache) []*Matcher {
 	s.ensureIndex()
-	if command == "" {
+	if !s.hasCommandIndex {
+		if hot := s.hot.Load(); hot != nil && hot.generic && hot.kind == kind {
+			return hot.list
+		}
+		list := s.genericCandidates(kind)
+		s.hot.Store(&candidateHot{kind: kind, generic: true, list: list})
+		return list
+	}
+	var defName string
+	if s.hasIndexedDefs {
+		if inv, ok := cache.parseSlash(); ok {
+			defName = inv.Name
+		}
+	}
+	if hot := s.hot.Load(); hot != nil && !hot.generic && hot.kind == kind &&
+		hot.onCommand == cache.command && hot.defCommand == defName {
+		return hot.list
+	}
+	defSpecific, defAll := lookupCommands(s.defCommands, kind, defName)
+	onSpecific, onAll := lookupCommands(s.onCommands, kind, cache.command)
+	if len(defSpecific) == 0 && len(defAll) == 0 && len(onSpecific) == 0 && len(onAll) == 0 {
 		return s.genericCandidates(kind)
 	}
-	specific := s.commands[kind][command]
-	allKinds := s.commands[""][command]
-	if len(specific) == 0 && len(allKinds) == 0 {
-		return s.genericCandidates(kind)
-	}
-	key := candidateKey{kind: kind, command: command}
+	key := candidateKey{kind: kind, onCommand: cache.command, defCommand: defName}
 	if cached, ok := s.candidates.Load(key); ok {
-		return cached.([]*Matcher)
+		list := cached.([]*Matcher)
+		s.hot.Store(&candidateHot{kind: kind, onCommand: cache.command, defCommand: defName, list: list})
+		return list
 	}
 	generic := s.genericCandidates(kind)
-	list := make([]*Matcher, 0, len(generic)+len(specific)+len(allKinds))
+	list := make([]*Matcher, 0, len(generic)+len(defSpecific)+len(defAll)+len(onSpecific)+len(onAll))
 	list = append(list, generic...)
-	list = append(list, specific...)
-	if kind != "" {
-		list = append(list, allKinds...)
-	}
+	list = append(list, defSpecific...)
+	list = append(list, defAll...)
+	list = append(list, onSpecific...)
+	list = append(list, onAll...)
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].priority == list[j].priority {
 			return list[i].order < list[j].order
@@ -215,6 +280,7 @@ func (s *engineState) candidateList(kind event.Kind, command string) []*Matcher 
 		return list[i].priority < list[j].priority
 	})
 	s.candidates.Store(key, list)
+	s.hot.Store(&candidateHot{kind: kind, onCommand: cache.command, defCommand: defName, list: list})
 	return list
 }
 
@@ -684,6 +750,8 @@ func (e *Engine) register(m *Matcher) {
 	e.nextAutoID++
 	m.ensureID(e.nextAutoID)
 	m.indexed = (m.def != nil && m.prefix == "/") || (m.def == nil && m.command != "")
+	m.indexedSimple = m.def == nil && m.command != "" && m.exact == "" && m.prefixText == "" && m.regex == nil
+	m.plain = m.def == nil && m.command == "" && m.exact == "" && m.prefixText == "" && m.regex == nil
 	m.order = e.nextOrder
 	e.nextOrder++
 	if m.ttl > 0 {
@@ -808,34 +876,202 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 	if len(state.matchers) == 0 {
 		return nil
 	}
-	base := NewContext(ctx, ev, emitterFromContext(ctx))
-	base.interactions = state.interactions
 	cache := acquireMatchCache(ev)
 	defer releaseMatchCache(cache)
-	candidates := state.candidateList(ev.Kind, cache.indexCommand)
+	candidates := state.candidateList(ev.Kind, cache)
+	if len(candidates) == 0 {
+		return nil
+	}
+	emitter := emitterFromContext(ctx)
+	observer, _ := ctx.Value(matchObserverKey{}).(func(MatchInfo))
+	if n := len(candidates); n >= minArenaContextCandidates && n <= maxInlineContextCandidates {
+		data, slots := newInlineContextArena(candidates, ctx, ev, emitter, state.interactions)
+		if cache.slashState == 1 {
+			data.slashInv = cache.slashInv
+		}
+		return e.dispatchCandidates(ctx, ev, state, cache, candidates, observer, data, slots)
+	}
+	// 少量候选（常见命令路径）与超大候选集合使用按需视图：先只分配一个
+	// scratch Context；未执行 handler 前可跨候选复用，首个真正执行 handler
+	// 的候选接管该视图，之后才按需为剩余候选分配连续视图。
+	data, scratch := newContextBundle(ctx, ev, emitter, state.interactions)
+	data.matchers = candidates
+	if cache.slashState == 1 {
+		data.slashInv = cache.slashInv
+	}
+	return e.dispatchLazyCandidates(ctx, ev, state, cache, candidates, observer, data, scratch)
+}
+
+// dispatchLazyCandidates 是低分配分发路径：在首个真正执行的 handler 之前只
+// 使用一个 scratch Context，之后才为剩余候选按需分配独立视图。
+//
+// 与 dispatchCandidates 保持相同规则：handler 保留的 *Context 身份不会被
+// 后续 matcher 改写（scratch 一旦交给 handler 就不再复用）；规则同步执行时
+// 始终看到当前 matcher 的 HandlerID/Command/Args/Definition。
+func (e *Engine) dispatchLazyCandidates(ctx context.Context, ev event.Event, state *engineState, cache *matchCache, candidates []*Matcher, observer func(MatchInfo), data *contextData, scratch *Context) error {
 	var errs []error
-	for _, m := range candidates {
-		if m.isTemp() && m.expired(state.now()) {
+	hasTemps := len(state.temps) > 0
+	hasGlobalMW := len(state.middlewares) > 0
+	scratchClaimed := false
+	var extra []Context
+	extraIdx := 0
+	for i, m := range candidates {
+		var c *Context
+		if !scratchClaimed {
+			if data.ordCtx == scratch || data.ext.values != nil {
+				data.resetOrdinal(scratch)
+			}
+			scratch.idx = i
+			c = scratch
+		} else {
+			if extra == nil {
+				extra = make([]Context, len(candidates)-i)
+			}
+			c = &extra[extraIdx]
+			extraIdx++
+			c.reset(data, i)
+		}
+		if hasTemps && m.isTemp() && m.expired(state.now()) {
 			e.detach(m)
 			continue
 		}
-		inv, ok := m.match(base, cache)
-		if !ok {
-			continue
+		var inv *command.Invocation
+		switch {
+		case m.indexedSimple:
+		case m.indexed:
+			var ok bool
+			inv, ok = m.matchIndexed(cache)
+			if !ok {
+				continue
+			}
+			if inv != nil {
+				bindCustomInvocation(data, m, inv)
+			}
+		case m.plain:
+		default:
+			var ok bool
+			inv, ok = m.match(cache)
+			if !ok {
+				continue
+			}
+			if inv != nil {
+				bindCustomInvocation(data, m, inv)
+			}
 		}
-		c := base.forHandler(m.id, m.group, inv, m.def)
-		if !m.matchRules(c) {
+		if len(m.rules) > 0 && !m.matchRules(c) {
 			continue
 		}
 		if len(m.perms) > 0 {
 			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
 			if !authorized {
 				if m.denied != nil && m.claim() {
-					notifyMatcher(ctx, MatchInfo{MatcherID: m.id, Group: m.group, Denied: true})
+					if c == scratch {
+						scratchClaimed = true
+					}
+					if observer != nil {
+						observer(MatchInfo{MatcherID: m.id, Group: m.group, Denied: true})
+					}
 					if err := invoke(c, m.denied); err != nil {
 						errs = append(errs, handlerError(m, ev, err))
 					}
-					if m.once {
+					if hasTemps && m.once {
+						e.detach(m)
+					}
+				}
+				if m.block {
+					break
+				}
+				continue
+			}
+		}
+		if hasTemps && m.once && m.used.Load() {
+			continue
+		}
+		if c == scratch {
+			scratchClaimed = true
+		}
+		handler := m.handler
+		if hasTemps && m.once {
+			handler = m.entryHandler()
+		}
+		if hasGlobalMW || m.mws.Load() != nil {
+			handler = m.chainFor(state)
+		}
+		if observer != nil {
+			observer(MatchInfo{MatcherID: m.id, Group: m.group})
+		}
+		if err := invoke(c, handler); err != nil {
+			errs = append(errs, handlerError(m, ev, err))
+		}
+		if hasTemps && m.once && m.used.Load() {
+			e.detach(m)
+		}
+		if m.block {
+			break
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// dispatchCandidates 按候选顺序执行匹配/规则/权限/handler；slots 是由单次
+// 连续 arena 分配的一组独立 Context 视图（调用方保证 len(slots)==len(candidates)）。
+//
+// 修复 #226：每个命中的 matcher 都拿到一份按自己身份准备好的 Context 视图
+// （HandlerID/Command/Args/Definition 独立，ext 通过共享 contextData 保持事件级
+// 可见），规则也在这份视图上执行，不再看到上一个 matcher 的视图。
+//
+// #307：Block 在允许与拒绝两条路径上语义一致。权限不足时先执行 OnDenied
+// （若已配置且赢得 Once 执行权），随后同样终止候选循环；否则同一命令的
+// 后续 matcher 会再发一次拒绝回复，甚至以无需权限的 fallback 绕过 Block。
+// 未配置 OnDenied 时拒绝同样终止路由（静默），但仍不消耗 Once 机会。
+func (e *Engine) dispatchCandidates(ctx context.Context, ev event.Event, state *engineState, cache *matchCache, candidates []*Matcher, observer func(MatchInfo), data *contextData, slots []Context) error {
+	var errs []error
+	hasTemps := len(state.temps) > 0
+	hasGlobalMW := len(state.middlewares) > 0
+	for i, m := range candidates {
+		c := &slots[i]
+		if hasTemps && m.isTemp() && m.expired(state.now()) {
+			e.detach(m)
+			continue
+		}
+		var inv *command.Invocation
+		switch {
+		case m.indexedSimple:
+		case m.indexed:
+			var ok bool
+			inv, ok = m.matchIndexed(cache)
+			if !ok {
+				continue
+			}
+			if inv != nil {
+				bindCustomInvocation(data, m, inv)
+			}
+		case m.plain:
+			// 候选列表已过滤 kind，plain matcher 只有规则需要求值。
+		default:
+			var ok bool
+			inv, ok = m.match(cache)
+			if !ok {
+				continue
+			}
+			if inv != nil {
+				bindCustomInvocation(data, m, inv)
+			}
+		}
+		if len(m.rules) > 0 && !m.matchRules(c) {
+			continue
+		}
+		if len(m.perms) > 0 {
+			authorized := state.authorizer != nil && state.authorizer.Authorize(ctx, ev, m.perms...)
+			if !authorized {
+				if m.denied != nil && m.claim() {
+					if observer != nil {
+						observer(MatchInfo{MatcherID: m.id, Group: m.group, Denied: true})
+					}
+					if err := invoke(c, m.denied); err != nil {
+						errs = append(errs, handlerError(m, ev, err))
+					}
+					if hasTemps && m.once {
 						e.detach(m)
 					}
 				}
@@ -849,20 +1085,25 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		}
 		// #363：已被其它事件认领的 one-shot 直接跳过，避免重复执行中间件；
 		// 真正的 claim 在中间件链最内层，短路中间件不消耗一次性机会。
-		if m.once && m.used.Load() {
+		if hasTemps && m.once && m.used.Load() {
 			continue
 		}
-		handler := m.entryHandler()
-		if m.hasMiddleware() || len(state.middlewares) > 0 {
+		handler := m.handler
+		if hasTemps && m.once {
+			handler = m.entryHandler()
+		}
+		if hasGlobalMW || m.mws.Load() != nil {
 			handler = m.chainFor(state)
 		}
-		notifyMatcher(ctx, MatchInfo{MatcherID: m.id, Group: m.group})
+		if observer != nil {
+			observer(MatchInfo{MatcherID: m.id, Group: m.group})
+		}
 		if err := invoke(c, handler); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
 		}
 		// 只有 handler 真正执行（claim 成功）后才移除 one-shot；中间件短路时
 		// matcher 保留，供后续事件再次命中。
-		if m.once && m.used.Load() {
+		if hasTemps && m.once && m.used.Load() {
 			e.detach(m)
 		}
 		if m.block {
@@ -894,8 +1135,8 @@ func invoke(c *Context, h Handler) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = &HandlerError{
-				MatcherID: c.handlerID,
-				EventID:   c.ev.ID,
+				MatcherID: c.HandlerID(),
+				EventID:   c.Event().ID,
 				Err:       fmt.Errorf("panic: %v", r),
 				Stack:     debug.Stack(),
 			}
@@ -1032,13 +1273,4 @@ func WithMatchObserver(ctx context.Context, fn func(MatchInfo)) context.Context 
 		return ctx
 	}
 	return context.WithValue(ctx, matchObserverKey{}, fn)
-}
-
-func notifyMatcher(ctx context.Context, info MatchInfo) {
-	if ctx == nil {
-		return
-	}
-	if fn, ok := ctx.Value(matchObserverKey{}).(func(MatchInfo)); ok && fn != nil {
-		fn(info)
-	}
 }

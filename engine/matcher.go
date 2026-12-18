@@ -40,10 +40,15 @@ type Matcher struct {
 	mws        atomic.Pointer[middlewareSnapshot]
 	block      bool
 	indexed    bool
-	priority   int
-	order      int
-	id         string
-	group      string
+	// indexedSimple 表示索引命中的 OnCommand 且没有额外结构约束，候选出现即命中。
+	indexedSimple bool
+	// plain 表示没有结构约束与命令约束的普通 matcher；候选列表已过滤 kind，
+	// 分发时可直接执行规则，不必走 match 的通用分支。
+	plain    bool
+	priority int
+	order    int
+	id       string
+	group    string
 	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
 	groupEpoch uint64
 	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组（#280）。
@@ -108,12 +113,6 @@ func (m *Matcher) entryHandler() Handler {
 		}
 		return h(c)
 	}
-}
-
-// hasMiddleware 报告是否配置了 per-matcher 中间件。
-func (m *Matcher) hasMiddleware() bool {
-	snap := m.mws.Load()
-	return snap != nil && len(snap.mws) > 0
 }
 
 // ID 设置稳定 handler 标识；必须在 Handle 之前调用。
@@ -264,11 +263,11 @@ func (m *Matcher) Handle(h Handler) *Matcher {
 	return m
 }
 
-func (m *Matcher) match(c *Context, cache *matchCache) (*command.Invocation, bool) {
+func (m *Matcher) match(cache *matchCache) (*command.Invocation, bool) {
 	if m.indexed {
-		return m.matchIndexed(c, cache)
+		return m.matchIndexed(cache)
 	}
-	if !m.matchConstraints(c, cache) {
+	if !m.matchConstraints(cache) {
 		return nil, false
 	}
 	return m.commandInvocation(cache)
@@ -276,20 +275,40 @@ func (m *Matcher) match(c *Context, cache *matchCache) (*command.Invocation, boo
 
 // matchIndexed 处理已由命令索引确认过 kind/命令词的 matcher。
 //
-// 修复 #227：索引只保证候选列表包含该 matcher，kind/精确文本/前缀/正则等结构约束
-// 以及命令词约束仍需逐条校验；否则 OnPrefix+Definition 之类的组合会过度匹配。
-func (m *Matcher) matchIndexed(c *Context, cache *matchCache) (*command.Invocation, bool) {
-	if !m.matchConstraints(c, cache) {
+// 命令索引在建立候选列表时已经保证：
+//   - matcher 的 kind 与事件匹配（或 matcher 接受所有 kind）；
+//   - Definition matcher 的命令名已在 names 中，且默认前缀 "/" 的解析结果
+//     已缓存在 matchCache.parseSlash 中；
+//   - OnCommand matcher 的 command 等于事件的 CommandFromContent 结果。
+//
+// 因此这里跳过冗余的 kind/命令名检查，只保留索引无法表达的精确文本、
+// 文本前缀与正则约束（#192 / #227）。结构约束仍需完整校验，避免
+// OnPrefix+Definition 之类的组合被索引过度匹配。
+func (m *Matcher) matchIndexed(cache *matchCache) (*command.Invocation, bool) {
+	if m.exact != "" && cache.content != m.exact {
 		return nil, false
 	}
-	return m.commandInvocation(cache)
+	if m.prefixText != "" && !strings.HasPrefix(cache.content, m.prefixText) {
+		return nil, false
+	}
+	if m.regex != nil && !m.regex.MatchString(cache.content) {
+		return nil, false
+	}
+	if m.def != nil {
+		inv, ok := cache.parseSlash()
+		if !ok {
+			return nil, false
+		}
+		return inv, true
+	}
+	return nil, true
 }
 
 // matchConstraints 校验与命令解析无关的结构约束。
-func (m *Matcher) matchConstraints(c *Context, cache *matchCache) bool {
-	if m.kind != "" && m.kind != c.ev.Kind {
-		return false
-	}
+//
+// kind 已由 candidateList（genericCandidates 过滤与按 kind 建索引）保证，
+// 因此这里不再重复检查。
+func (m *Matcher) matchConstraints(cache *matchCache) bool {
 	content := cache.content
 	if m.exact != "" && content != m.exact {
 		return false
@@ -307,11 +326,11 @@ func (m *Matcher) matchConstraints(c *Context, cache *matchCache) bool {
 func (m *Matcher) commandInvocation(cache *matchCache) (*command.Invocation, bool) {
 	switch {
 	case m.def != nil:
-		parsed, ok := cache.parse(m.prefix)
+		parsed, ok := cache.parseInvocation(m.prefix)
 		if !ok || !m.hasName(parsed.Name) {
 			return nil, false
 		}
-		return &parsed, true
+		return parsed, true
 	case m.command != "":
 		// OnCommand 语义保持不变：仍以 CommandFromContent 的结果为准（修复 #205）。
 		if m.command != cache.command {
@@ -354,12 +373,15 @@ func (m *Matcher) ensureID(seq uint64) {
 // matchCache 在单次 Process 内缓存正文/命令解析，避免每个 matcher 重复解析。
 type matchCache struct {
 	content string
-	// command 是 CommandFromContent 的结果，保持 OnCommand 的既有匹配语义。
+	// command 是 CommandFromContent 的结果，保持 OnCommand 的既有匹配语义，
+	// 同时作为 OnCommand 索引键（修复 #205 后与 Definition 索引键分离）。
 	command string
-	// indexCommand 是命令索引键：优先使用 command.Parse(content, "/")，
-	// 修复 #205：CommandFromContent 对 "/ ping" 返回空，而命令解析接受它。
-	indexCommand string
-	parsed       map[string]*command.Invocation
+	// slashState 0=未解析, 1=成功, 2=失败；默认前缀 "/" 的解析结果单独保存，
+	// 避免为每条事件创建 map 或重复解析。
+	slashState uint8
+	slashInv   *command.Invocation
+	// parsed 只缓存非默认前缀（自定义/无前缀 Definition）的解析结果。
+	parsed map[string]*command.Invocation
 }
 
 var matchCachePool = sync.Pool{
@@ -373,18 +395,6 @@ func acquireMatchCache(ev event.Event) *matchCache {
 	c := matchCachePool.Get().(*matchCache)
 	c.content = content
 	c.command = event.CommandFromContent(content)
-	// 修复 #205：命令索引使用 command.Parse 的结果，容忍 "/ ping"、"/\tping"
-	// 这类前缀后带空白的输入；解析失败时回退到 CommandFromContent。
-	// 同时把 "/" 的解析结果放进 per-event 缓存，避免 matcher 重复解析。
-	if inv, ok := command.Parse(content, "/"); ok {
-		c.indexCommand = inv.Name
-		if c.parsed == nil {
-			c.parsed = make(map[string]*command.Invocation, 2)
-		}
-		c.parsed["/"] = &inv
-	} else {
-		c.indexCommand = c.command
-	}
 	return c
 }
 
@@ -394,19 +404,43 @@ func releaseMatchCache(c *matchCache) {
 	}
 	c.content = ""
 	c.command = ""
-	c.indexCommand = ""
+	c.slashState = 0
+	c.slashInv = nil
 	if c.parsed != nil {
 		clear(c.parsed)
 	}
 	matchCachePool.Put(c)
 }
 
-func (c *matchCache) parse(prefix string) (command.Invocation, bool) {
-	if inv, ok := c.parsed[prefix]; ok {
-		if inv == nil {
-			return command.Invocation{}, false
+// parseSlash 解析并缓存默认前缀 "/" 的命令；返回的指针在事件结束后仍稳定，
+// 可被 handler 保留的 Context 安全引用。
+func (c *matchCache) parseSlash() (*command.Invocation, bool) {
+	switch c.slashState {
+	case 1:
+		return c.slashInv, true
+	case 2:
+		return nil, false
+	}
+	parsed, ok := command.Parse(c.content, "/")
+	if !ok {
+		c.slashState = 2
+		return nil, false
+	}
+	inv := &parsed
+	c.slashState = 1
+	c.slashInv = inv
+	return inv, true
+}
+
+// parseInvocation 返回指定前缀的解析结果（指针稳定，供 Context 保留）。
+func (c *matchCache) parseInvocation(prefix string) (*command.Invocation, bool) {
+	if prefix == "/" {
+		return c.parseSlash()
+	}
+	if c.parsed != nil {
+		if inv, ok := c.parsed[prefix]; ok {
+			return inv, inv != nil
 		}
-		return *inv, true
 	}
 	parsed, ok := command.Parse(c.content, prefix)
 	if c.parsed == nil {
@@ -414,8 +448,9 @@ func (c *matchCache) parse(prefix string) (command.Invocation, bool) {
 	}
 	if !ok {
 		c.parsed[prefix] = nil
-		return command.Invocation{}, false
+		return nil, false
 	}
-	c.parsed[prefix] = &parsed
-	return parsed, true
+	inv := &parsed
+	c.parsed[prefix] = inv
+	return inv, true
 }
