@@ -262,6 +262,59 @@ func TestOneBotForwardReconnectBackoffAndClose(t *testing.T) {
 	}
 }
 
+// TestOneBotForwardReconnectSurvivesImmediatePostDialDisconnect 回归 #472：
+// 新连接在调度 goroutine 返回前立即断开时，不能因旧 reconnecting 标志尚未清除而丢失重连。
+func TestOneBotForwardReconnectSurvivesImmediatePostDialDisconnect(t *testing.T) {
+	var attempts atomic.Int32
+	reconnected := make(chan struct{})
+	var reconnectedOnce sync.Once
+	srv := wsTestServer(t, func(conn *websocket.Conn) {
+		if attempts.Add(1) <= 2 {
+			// handler 返回后 wsTestServer 关闭连接，模拟拨号成功后立即断开。
+			// 第 1 次是 Connect 初始连接，第 2 次是首轮重连；第 2 次断开发生在
+			// 旧调度 goroutine 仍被 hook 阻塞期间，复现 #472 的丢失重连竞态。
+			return
+		}
+		reconnectedOnce.Do(func() { close(reconnected) })
+		msg := `{"post_type":"message","message_type":"group","sub_type":"normal","time":1700000000,"self_id":10001,"message_id":99,"group_id":20002,"user_id":30003,"raw_message":"hi","message":[{"type":"text","data":{"text":"hi"}}],"sender":{"user_id":30003,"nickname":"a"}}`
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(msg))
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	a := newForwardTestAdapter(t, wsURL(srv), nil)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
+	var hookRan atomic.Bool
+	a.afterReadLoopStarted = func() {
+		// 阻塞旧调度 goroutine，使其 defer 无法在 readLoop 触发下一轮重连前执行。
+		if hookRan.CompareAndSwap(false, true) {
+			<-release
+		}
+	}
+	if err := a.Connect(t.Context()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	select {
+	case <-reconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("adapter lost reconnect after immediate post-dial disconnect")
+	}
+	if got := attempts.Load(); got < 3 {
+		t.Fatalf("dial attempts = %d, want at least 3", got)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Recv after reconnect = %d %v", len(items), err)
+	}
+}
+
 func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, what string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

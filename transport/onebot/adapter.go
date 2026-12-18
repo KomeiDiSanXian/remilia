@@ -79,6 +79,9 @@ type Adapter struct {
 
 	forward      *wsConn
 	reconnecting bool
+	// afterReadLoopStarted 仅测试使用：成功重连并启动 readLoop 后调用（生产为 nil）。
+	// 用于确定性复现“新连接立即断开时旧调度 goroutine 尚未退出”的竞态（#472）。
+	afterReadLoopStarted func()
 }
 
 type wsConn struct {
@@ -536,15 +539,16 @@ func (a *Adapter) scheduleReconnect() {
 	a.reconnecting = true
 	a.mu.Unlock()
 	a.wg.Go(func() {
-		defer func() {
+		clearReconnecting := func() {
 			a.mu.Lock()
 			a.reconnecting = false
 			a.mu.Unlock()
-		}()
+		}
 		delay := a.cfg.ReconnectMin
 		for {
 			select {
 			case <-a.ctx.Done():
+				clearReconnecting()
 				return
 			case <-time.After(delay):
 			}
@@ -560,14 +564,23 @@ func (a *Adapter) scheduleReconnect() {
 			}
 			a.mu.Lock()
 			if a.closed {
+				a.reconnecting = false
 				a.mu.Unlock()
 				_ = conn.conn.Close()
 				return
 			}
 			a.forward = conn
+			// 先清除 reconnecting 再启动 readLoop：新连接若立即断开，readLoop
+			// 触发的 scheduleReconnect 必须能开启下一轮重连，不能因旧调度 goroutine
+			// 尚未返回（defer 未执行）而永久丢失重连机会（#472）。
+			a.reconnecting = false
+			hook := a.afterReadLoopStarted
 			a.mu.Unlock()
 			a.wg.Add(1)
 			go a.readLoop(conn)
+			if hook != nil {
+				hook()
+			}
 			return
 		}
 	})
