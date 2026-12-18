@@ -79,6 +79,14 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad interaction", http.StatusBadRequest)
 		return
 	}
+	// #349：先在 spool durable append，再入队并回 deferred ACK；append 失败返回
+	// 可重试的 503，让 Discord 重投。
+	if a.cfg.Spool != nil {
+		if _, err := a.cfg.Spool.Append(r.Context(), d); err != nil {
+			http.Error(w, "spool unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	// #376：必须先成功进入事件队列再回 deferred ACK，队列满或适配器关闭时返回
 	// 可重试的 503，让 Discord 重投，不能 ACK 后静默丢弃。
 	if err := a.enqueue(d); err != nil {

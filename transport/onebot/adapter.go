@@ -27,6 +27,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -54,6 +55,8 @@ type Config struct {
 	// 消息段写入 reply 段的 Extra["quoted"]（另附 quoted_sender/quoted_time）。
 	// 默认关闭：每条引用消息会多一次平台 API 调用。
 	EnrichQuote bool
+	// Spool 是入站持久化队列；http_post 模式非 nil 时必须在回 204 前 Append（#349）。
+	Spool spool.Spool
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -331,6 +334,14 @@ func (a *Adapter) handleHTTPPost(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
+		// #349：先 durable append 再回 204；append 失败返回 503 让 OneBot 重投，
+		// 已 append 的前序事件会在重投时由 spool 按 receipt 去重。
+		if a.cfg.Spool != nil {
+			if _, err := a.cfg.Spool.Append(r.Context(), d); err != nil {
+				http.Error(w, "spool unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		select {
 		case a.events <- d:
 		default:
@@ -394,7 +405,7 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	}
 }
 
-// Ack 是 no-op：OneBot WS 没有逐事件 ack。
+// Ack 是 no-op：OneBot WS 没有逐事件 ack；http_post 已在入站时完成 append（#349）。
 func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
 
 // Nack 是 no-op。
