@@ -194,12 +194,10 @@ func TestAppendConcurrentWritesPreserveEveryCompleteLine(t *testing.T) {
 	closeErrCh := make(chan error, 4)
 	var closeWG sync.WaitGroup
 	for range 4 {
-		closeWG.Add(1)
-		go func() {
-			defer closeWG.Done()
+		closeWG.Go(func() {
 			<-closeStart
 			closeErrCh <- file.Close()
-		}()
+		})
 	}
 	close(closeStart)
 	closeWG.Wait()

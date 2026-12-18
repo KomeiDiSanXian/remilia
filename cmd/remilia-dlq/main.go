@@ -45,8 +45,7 @@ func main() {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return
 	}
-	var parseErr *flagParseError
-	if errors.As(err, &parseErr) {
+	if _, ok := errors.AsType[*flagParseError](err); ok {
 		os.Exit(2)
 	}
 	fmt.Fprintln(os.Stderr, "remilia-dlq:", err)

@@ -351,13 +351,11 @@ func TestAuditConcurrentWritesReadsAndRetention(t *testing.T) {
 				err     error
 			}
 			cleanupCh := make(chan cleanupResult, 1)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				removed, err := env.plugin.store.Cleanup(ctx, cutoff)
 				cleanupCh <- cleanupResult{removed: removed, err: err}
-			}()
+			})
 
 			close(start)
 			wg.Wait()

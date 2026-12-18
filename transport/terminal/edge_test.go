@@ -41,8 +41,7 @@ func TestTerminalConnectAndCloseEdgeCases(t *testing.T) {
 		if err := a.Connect(context.Background()); err == nil {
 			t.Fatal("Connect after Close should fail")
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		if _, err := a.Recv(ctx); err == nil {
 			t.Fatal("Recv after Close should fail")
 		}
@@ -76,8 +75,7 @@ func TestTerminalConnectAndCloseEdgeCases(t *testing.T) {
 		if err := a.Close(context.Background()); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		if _, err := a.Recv(ctx); err == nil {
 			t.Fatal("Recv after Close should fail instead of blocking")
 		}

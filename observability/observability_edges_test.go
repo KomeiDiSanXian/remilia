@@ -267,14 +267,12 @@ func TestRunDumpLoopWritesOnSignalAndStopsDeterministically(t *testing.T) {
 		dumps := make(chan []string, 1)
 		errs := make(chan error, 1)
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			runDumpLoop(context.Background(), dir, signals, stop,
 				func(paths []string) { dumps <- paths },
 				func(err error) { errs <- err },
 			)
-		}()
+		})
 		signals <- syscall.SIGQUIT
 		select {
 		case paths := <-dumps:
@@ -307,14 +305,12 @@ func TestRunDumpLoopWritesOnSignalAndStopsDeterministically(t *testing.T) {
 		errs := make(chan error, 1)
 		var dumpCalled atomic.Bool
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			runDumpLoop(context.Background(), "", signals, stop,
 				func([]string) { dumpCalled.Store(true) },
 				func(err error) { errs <- err },
 			)
-		}()
+		})
 		signals <- syscall.SIGABRT
 		select {
 		case err := <-errs:
@@ -336,11 +332,9 @@ func TestRunDumpLoopWritesOnSignalAndStopsDeterministically(t *testing.T) {
 		stop := make(chan struct{})
 		signals := make(chan os.Signal, 1)
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			runDumpLoop(ctx, t.TempDir(), signals, stop, nil, nil)
-		}()
+		})
 		cancel()
 		wg.Wait()
 		close(stop)

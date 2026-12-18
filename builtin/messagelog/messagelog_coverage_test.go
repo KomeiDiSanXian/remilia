@@ -122,7 +122,7 @@ func TestMessageLogRedactionPersisted(t *testing.T) {
 					}
 					assertNoMessageSecrets(t, entry.Name(), raw, secrets)
 					all = append(all, raw...)
-					for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+					for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
 						if strings.TrimSpace(line) != "" {
 							lines++
 						}

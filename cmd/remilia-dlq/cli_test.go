@@ -87,8 +87,7 @@ func TestRunFlagParsingAndHelp(t *testing.T) {
 		if err == nil {
 			t.Fatal("unknown flag must fail")
 		}
-		var parseErr *flagParseError
-		if !errors.As(err, &parseErr) {
+		if _, ok := errors.AsType[*flagParseError](err); !ok {
 			t.Fatalf("error type = %T (%v), want *flagParseError", err, err)
 		}
 		if !strings.Contains(err.Error(), "flag provided but not defined") {

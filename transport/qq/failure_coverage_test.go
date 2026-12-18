@@ -143,14 +143,12 @@ func TestQQTokenRetryAndConcurrentRefresh(t *testing.T) {
 		var wg sync.WaitGroup
 		errs := make(chan error, workers)
 		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				token, err := a.accessToken(context.Background())
 				if err != nil || token != "tok" {
 					errs <- errors.New("bad token result: " + token)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		close(errs)
