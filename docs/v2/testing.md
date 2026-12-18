@@ -1,6 +1,6 @@
 # v2 测试分类、行为契约与质量门禁规范
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文定义 Remilia v2 的测试责任、测试分类、行为契约、确定性、隔离性、测试有效性验证、覆盖率约束和执行门禁。它与 [Issue / PR 验收与验证规范](./acceptance.md) 配套：Issue 定义问题与行为契约，PR 证明实现满足契约，测试提供可复核的行为证据，Milestone 按风险验收整体交付。
 
@@ -132,17 +132,23 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 
 | 检查 | 适用范围 | 要求 |
 |---|---|---|
-| `go fmt` / `go fix` | 全部 | 必须通过 |
+| `go fmt` / `go fix` | 全部 | 必须通过；PR 漂移由 `ci.yml` fmt job 硬失败，push 保留自动修复 PR |
 | `go vet ./...` | 全部 | 必须通过 |
 | `golangci-lint run ./...` | 全部 | 必须通过 |
 | 单元测试 | 全部 | 必须通过 |
 | `go test -race` | 全部 | 必须通过；不以耗时为理由降级 |
-| 组件契约测试 | 相关模块 | 必须通过 |
+| 组件契约测试 | 相关模块 | 必须通过；Linux/Windows 均运行 transport conformance |
 | 集成测试 | 相关模块 | 必须通过 |
-| `go build ./...` / 支持平台构建 | 全部 | 必须通过 |
-| pluginlint | 插件/配置相关 | 必须通过 |
+| `go build ./...` / 支持平台构建 | 全部 | 必须通过；`Build` job 对 PR 与 push 均运行 |
+| pluginlint | 插件/配置相关 | 必须通过；Linux Test 与 Windows job 均运行 |
+| 覆盖率与服务测试证据 | 全部 | coverage profile 必须有效；配置 Redis/etcd services 时服务测试不得跳过 |
 
-当前仓库的 `make test` 执行 `go test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...`，CI 另设 conformance、vet、lint、格式检查、插件 lint 和跨平台构建。后续调整门禁时必须保持或增强这些约束，不能静默删除。
+CI 门禁落地（`.github/workflows/ci.yml`）：
+
+- **Linux 全量测试**：`Test` job 启动 Redis 7 与 etcd v3.5.20 service containers，通过 `scripts/run-go-test.mjs` 执行 `go test -count=1 -race -shuffle=on -p 4 -coverprofile=coverage.out -covermode=atomic -timeout 300s ./...`；随后 `scripts/check-test-quality.mjs --require-services` 校验覆盖率 profile 与测试证据，若 Redis/etcd 服务测试被跳过、测试结果含失败或无法解析事件则阻塞并列出跳过原因。该 job 还保留 pluginlint、版本检查、`go mod tidy` 检查和重复确定性测试（#333/#343），上传 `linux-test-evidence` artifact。
+- **Windows 矩阵**：`Test (Windows)` job 运行同一全量 `-race -shuffle=on -p 4` 测试集、pluginlint、transport conformance 与 #333 重复测试，并执行 Makefile Windows 构建与 `--version` 检查；失败时上传 `windows-test-logs`。Go 1.27 在 windows/amd64 支持 `-race`；GitHub Actions 的 Linux service containers 无法运行在 Windows runner 上，因此 Redis/etcd 集成测试在 Windows 上按约定跳过，由 Linux `Test` job 的 `--require-services` 保证真实执行。这是明确的矩阵例外（不是把跳过算作 Windows 通过）。
+- **其他必需 job**：`go vet`、`golangci-lint`、`Adapter conformance`（含 capability matrix 漂移检查）、`Release config`（Node 脚本检查与单元测试）、`Governance scripts`（PR/Issue 治理脚本测试）、`Makefile build checks`、`Local docker build` 与 `Build`（PR 与 push 均运行 `go build ./...` 及跨平台交叉编译）。
+- **格式门禁**：PR 的 `fmt` job 在 `go fmt`/`go fix` 产生差异时打印 diff 并退出 1；push 分支保留自动创建/更新 `auto/fmt-fix` PR 的修复流程。后续调整门禁必须保持或增强这些约束，不能静默删除或降级全量 `-race`。
 
 ### 6.2 夜间测试
 
@@ -157,32 +163,41 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 - Fuzz Testing。
 - 性能基准和历史趋势对比。
 
-夜间测试必须记录历史结果，特别是失败频率、失败场景和性能趋势，并将结果作为 Release 与 Milestone 验收证据的一部分。当前 nightly 快照构建不等同于夜间测试；测试夜间任务及其历史记录由测试覆盖缺口 Issue 跟踪补齐。
+`nightly.yml` 只负责 nightly 快照构建，不等同于夜间测试；夜间测试由独立的 `.github/workflows/nightly-tests.yml` 每天 01:00 UTC（也支持 `workflow_dispatch`）运行：
+
+- **suite**：配置 Redis/etcd services，执行全量 `-race -shuffle=on -p 4` + coverage，并通过 `--require-services` 校验服务测试未跳过。
+- **fault**：重复执行 `./chaos/...`（`-count=5`）、#333 runtime trace 确定性重复（`-count=50`）与 #343 Redis outbox 公平调度重复（`-count=100`），保留测试 JSONL 与摘要。
+- **fuzz**：运行 `go test -run '^Fuzz'` seed corpus，并由 `scripts/fuzz-smoke.mjs` 对发现的 Go 原生 Fuzz 目标执行短时 fuzz；若当前没有 Fuzz 目标则记录 `status=no-targets`，明确表示“尚未配置”而非通过。
+- **benchmark**：执行 `go test -run '^$' -bench . -benchmem -count=1 ./...`，保留原始 `benchmarks.txt` 与机器可读 `benchmark-summary.json`；单次绝对值不作为正确性门禁，历史趋势比较由后续性能 Issue 细化。
+- **report**：即使部分 job 失败也运行（`if: always()`），聚合各 job 状态、测试/覆盖/fuzz/benchmark 结果与失败频率基础数据，生成 `nightly-summary.json`。
+
+所有 nightly artifact（suite/fault/fuzz/benchmark/summary）保留 90 天，记录历史失败频率、失败场景与性能趋势，并作为 Release 与 Milestone 验收证据的一部分。
 
 ### 6.3 Release 前测试
 
-Release 前在 PR 门禁基础上额外执行：
+Release 前在 PR 门禁基础上额外执行（由 `release-framework.yml` / `release-distribution.yml` 在发布前调用 `release-verify.yml` 执行并记录证据）：
 
-- 全量测试。
-- 支持平台构建。
+- 全量测试（`-race -shuffle=on` + coverage profile + service-skip 校验）。
+- 支持平台构建（linux/amd64、linux/arm64、linux/arm、windows/amd64、darwin/amd64、darwin/arm64 的四个发布二进制）。
 - State 后端契约测试（Memory / File / SQLite / Redis）。
-- Transport Conformance。
-- 持久化恢复测试。
-- 数据迁移测试。
+- Transport Conformance 与 capability matrix 漂移检查。
+- 持久化恢复测试与数据迁移测试（importer/replay/WAL/chaos）。
 - 关键链路 E2E。
-- 高风险模块专项测试与测试有效性检查。
-- 性能回归检查。
-- 发布与回滚验证。
+- 高风险模块专项测试与测试有效性检查（有效性证据由 PR/Issue/Release 记录）。
+- 性能回归检查（捕获 benchmark 基线 artifact 并保留趋势比较记录）。
+- 发布与回滚验证（updater 与 importer 回滚路径测试）。
 
-不能只看 CI 是否绿色；还要检查本次 Release 实际变更范围是否都有对应验证证据。
+发布工作流先由 `scripts/check-release-ci.mjs` 校验被发布 tag 指向的提交存在成功的默认分支 push CI run 且全部必需 job 成功；publish 模式缺少/未完成即阻塞，dry-run 模式（合成 tag/API 不可用等）只告警并记录 `ci_verified=false`，不伪装成已验证。随后 `verify` job 在 Redis/etcd services 下执行上述清单，生成并校验 `release-evidence.json`（tag、commit、CI run URL、verification workflow URL、每个 checklist 项的 commands/artifacts/status），上传 `release-evidence-<tag>` artifact（保留 90 天）；发布步骤把 CI run、verification workflow 与证据 artifact 链接追加到 CHANGELOG 派生的 Release notes。脚本只检查流程/证据字段完整性，不判断测试断言是否正确。
+
+不能只看 CI 是否绿色；还要检查本次 Release 实际变更范围是否都有对应验证证据。操作步骤见 [发布 runbook](../04-operations/RELEASE_RUNBOOK.md)。
 
 ### 6.4 覆盖率约束
 
-不设定全仓库统一的 80%/90% 硬指标。覆盖率按以下三个维度管理：
+不设定全仓库统一的 80%/90% 硬指标。覆盖率与测试证据按以下三个维度管理（实现见 `codecov.yml`、`scripts/check-test-quality.mjs` 与发布 runbook）：
 
-1. **整体覆盖率**：用于观察趋势，防止测试体系退化。
-2. **变更代码覆盖率**：新增或修改的关键逻辑必须有对应测试；不能只靠整体覆盖率掩盖新代码缺口。
-3. **关键行为覆盖率**：每个高风险模块的架构不变量必须有明确的测试证明，不以行覆盖率代替。
+1. **整体覆盖率（趋势、advisory）**：`codecov.yml` 的 `project` 状态使用 `target: auto`、`threshold: 3%` 且 `informational: true`，仅作趋势观察；CI 生成 `coverage-summary.json` artifact（含高风险模块分区行覆盖率参考）。不得用单一全仓百分比替代行为契约测试。
+2. **变更代码覆盖率（patch、受控门禁）**：`codecov.yml` 的 `patch` 状态为 `informational: false`（`target: auto`、`threshold: 10%`）；仓库分支保护把 `codecov/patch` 设为 required 后即成为合并阻塞项（管理员需在 GitHub 分支保护中确认，工作流本身无法修改分支保护）。主仓库 push/同仓 PR 的 Codecov 上传使用 `fail_ci_if_error: true`，fork PR 无 secrets 时使用 tokenless 上传并保持 advisory。CI 同时由 `scripts/check-test-quality.mjs` 阻塞校验 coverage profile 存在且包含可执行语句。
+3. **关键行为覆盖率（人工证据）**：每个高风险模块的架构不变量必须有明确的测试证明，不以行覆盖率代替。`coverage-summary.json` 仅提供 State / Spool/Outbox / Lease/Runtime / Plugin / Transport / AI 等分区行覆盖率参考；关键行为必须由 PR/Issue 中的组件契约、故障/恢复、并发/幂等证据和测试有效性验证证明。
 
 典型关注点：
 
@@ -194,6 +209,8 @@ Release 前在 PR 门禁基础上额外执行：
 | Plugin | 生命周期、失败回滚 |
 | Transport | 协议转换、错误、能力差异 |
 | AI | Context 隔离、权限、工具执行 |
+
+服务测试跳过处理：Linux CI 的 `Test`、nightly `suite` 与 release `verify` 在 Redis/etcd services 已配置时传入 `--require-services`；若相关测试被跳过（如 `REDIS_URL`/`ETCD_ENDPOINTS` 未设置或 Redis/etcd 不可用），校验失败并在日志中列出跳过项与原因。本地 `make coverage` 不传 `--require-services`，但仍会统计并报告跳过的服务测试；任何报告/Issue/PR 都不得把跳过表示为已通过。未配置状态也要显式记录（例如 nightly fuzz 的 `no-targets`）。
 
 反对通过大量 Getter、过度 Mock 内部实现或只验证 Mock 调用来提高覆盖率。整体覆盖率数据可参考 `codecov.yml` 与 CI 上传结果，但不得用单一阈值替代行为契约测试。
 
@@ -288,5 +305,5 @@ Milestone 验收必须检查：
 
 - 本地环境未设置 `REDIS_URL` / `ETCD_ENDPOINTS` 时，Redis/etcd 相关测试会按约定跳过；CI 通过服务容器运行这些集成测试。评估覆盖率时必须区分“测试跳过”和“没有测试”。
 - 2026-12-18 的本地全量测试（不含 Redis/etcd 服务）语句覆盖率约为 71.5%，该数字只作为趋势参考，不是硬性门禁。
-- 当前测试体系中仍存在测试分类契约不完整、故障/恢复覆盖不足、计时敏感测试、缺少 Fuzz、夜间测试未运行和测试有效性验证未固化等缺口，已按 Issue 模板登记并以 [#408](https://github.com/KomeiDiSanXian/remilia/issues/408) 跟踪，以 #243 作为版本验收关联入口。
+- PR/Windows/覆盖率高风险分区/夜间测试/release verification 门禁已接线（#405）；测试内容本身的剩余缺口（故障/恢复覆盖、计时敏感测试、Fuzz 目标、benchmark/soak、测试有效性验证固化等）仍按 Issue 模板登记并以 [#408](https://github.com/KomeiDiSanXian/remilia/issues/408) 跟踪，以 #243 作为版本验收关联入口。
 - 新增或修改测试时，以本规范为准；发现失效或遗漏的验收证据时，应重新打开相关 Issue 或建立关联后续 Issue，并补充回归测试和专项证据。

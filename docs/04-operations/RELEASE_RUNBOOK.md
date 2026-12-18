@@ -1,6 +1,6 @@
 # v2 发布 runbook（framework / distribution / nightly）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文对应 #245 的发布流水线。两条发布线共用版本模型，但 tag、工作流和产物不同；
 版本规则见 [41 — v2 版本模型](../notes/41-v2-versioning.md)。
@@ -11,7 +11,8 @@
 |---|---|---|---|---|
 | Framework | `v2.x.y`、`v2.x.y-beta.N`、`v2.x.y-rc.N` | `release-framework.yml` | 仅 GitHub Release 说明；**不构建二进制/镜像** | 永不更新 |
 | Distribution | `remilia-v2.x.y`、`remilia-v2.x.y-beta.N`、`remilia-v2.x.y-rc.N` | `release-distribution.yml` | `remilia`、`remilia-dlq`、`remilia-import` 归档、checksums、GHCR 镜像、attestation | 仅 stable |
-| Nightly | `remilia-v2.x.y-nightly.YYYYMMDD` | `nightly.yml` | 可下载 snapshot（artifact 名即版本名） | 无 Release |
+| Nightly snapshot | `remilia-v2.x.y-nightly.YYYYMMDD` | `nightly.yml` | 可下载 snapshot（artifact 名即版本名） | 无 Release |
+| Nightly tests | 不发布版本（每天 01:00 UTC 对默认分支运行） | `nightly-tests.yml` | 全量/chaos/fuzz/benchmark 结果与 `nightly-summary.json` artifact（保留 90 天） | 无 Release |
 
 Docker 镜像：`ghcr.io/komeidisanxian/remilia`。
 
@@ -30,12 +31,21 @@ nightly:      ^remilia-v2\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}$
 - `release-distribution.yml` 的 `push` 监听 `remilia-v*`，但 guard 只接受 `remilia-v2.x.y`。
 - 主仓库（`KomeiDiSanXian/remilia`）的 tag push 直接发布；`workflow_dispatch` 默认 `dry_run=true`，只有显式 `dry_run=false` 才发布。fork 运行会被强制为 dry-run。
 
+### 2.1 Tagged commit CI 门禁与 release verification
+
+两个发布工作流的 `validate` job（framework 同名 validate job）都会先运行 `scripts/check-release-ci.mjs`：
+
+- 被发布 tag 指向的提交必须在默认分支（主仓库为 `origin/master`）存在成功的 `ci.yml` push run，且必需 job（fmt、vet、lint、conformance、test、windows、release-config、guardrails、makefile、docker-build、build）全部成功；publish 模式缺少成功 run 或任一必需 job 未成功都会直接失败，不会继续发布。
+- `workflow_dispatch` 的 `dry_run=true`（包括尚不存在的合成 tag、fork 强制 dry-run）使用 dry-run 模式：无成功 CI run 或 API 不可用时只告警并输出 `ci_verified=false`，保留 #245 的 dry-run 试运行能力，但 summary 会明确标注未验证。
+- 发布 job 通过 `needs: verify` 阻塞在 release verification 之后；`verify` 调用 `release-verify.yml` 执行第 8 节 checklist 并生成/校验 `release-evidence.json`，任一 checklist 步骤失败都不会进入发布/GoReleaser 发布动作。
+
 ## 3. 标准发布顺序
 
 1. **先准备 CHANGELOG**。在 `CHANGELOG.md` 增加段落；首次发布可以继续用
    `## Unreleased（remilia v2.0.0 / framework v2.0.0）` 同时承载两条版本线。
    稳定版缺失对应段落时发布会在 validate 阶段失败；RC/beta 才会回退到 GitHub 自动生成的 notes。
-2. **提交并推送 `master`**。发布 tag 必须指向已合并的提交。
+   发布时工作流会把 tagged commit CI run、release verification workflow 与证据 artifact 链接追加到 CHANGELOG 派生的 Release notes（stable 的 notes 文件存在时）；建议在 CHANGELOG/Release issue 中同时链接高风险模块测试有效性证据（如 #406 记录）。
+2. **提交并推送 `master`**。发布 tag 必须指向已合并的提交，且该提交的 `ci.yml` push run 已成功通过全部必需 job（发布 preflight 会校验）。
 3. **切 framework tag**：
 
    ```bash
@@ -43,8 +53,7 @@ nightly:      ^remilia-v2\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}$
    git push origin v2.0.0
    ```
 
-   `release-framework.yml` 只创建/更新 GitHub Release 说明，始终 `--latest=false`，
-   不会构建二进制，也不会覆盖 distribution 的 `latest`。
+   `release-framework.yml` 依次执行 `validate` → `verify` → `framework` 发布；只创建/更新 GitHub Release 说明，始终 `--latest=false`，不会构建二进制，也不会覆盖 distribution 的 `latest`。
 
 4. **切 distribution tag**。必须与 framework tag 处于同一提交，或之后只改过 `builtin/`、`cmd/`：
 
@@ -60,10 +69,11 @@ nightly:      ^remilia-v2\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}$
    ```bash
    node scripts/check-release-tags.mjs --tag remilia-v2.0.0
    make release-check TAG=remilia-v2.0.0
+   node scripts/check-release-ci.mjs --repo KomeiDiSanXian/remilia --tag remilia-v2.0.0 --mode dry-run
    ```
 
-6. **观察工作流**：`validate` → `goreleaser` → attestation → `gh release create`。
-   发布完成后核验版本注入（见第 6 节）。
+6. **观察工作流**：distribution 为 `validate` → `verify` → `goreleaser` → attestation → `gh release create`；framework 为 `validate` → `verify` → `framework`。
+   发布完成后核验版本注入（见第 6 节），并确认 Release notes/summary 中已记录 tagged commit CI run 与 verification workflow/证据 artifact 链接。
 
 ## 4. Distribution preflight
 
@@ -161,24 +171,59 @@ nightly = remilia-v<latest-stable-framework-tag>-nightly.<UTC YYYYMMDD>
 - snapshot 不构建镜像、不创建 GitHub Release；artifact 名就是版本名，例如
   `remilia-v2.0.0-nightly.20261213`，内含 `dist/nightly-version.txt`。
 
-## 8. Dry run
+### 7.1 夜间测试（nightly-tests.yml）
+
+`nightly-tests.yml` 与 snapshot 构建分离，每天 01:00 UTC 及手动触发运行：
+
+- `suite`：Redis/etcd services 下全量 `-race -shuffle=on -p 4` 测试与覆盖率证据，`--require-services` 保证服务测试未被跳过。
+- `fault`：`./chaos/...` 重复 5 次、#333 runtime trace 重复 50 次、#343 Redis outbox 公平调度重复 100 次。
+- `fuzz`：seed corpus 与 `scripts/fuzz-smoke.mjs` 短时 fuzz；当前没有 Fuzz 目标时记录 `status=no-targets`（表示未配置，不表示通过）。
+- `benchmark`：执行 `go test -run '^$' -bench . -benchmem -count=1 ./...`，保留原始 `benchmarks.txt` 与 `benchmark-summary.json`。
+- `report`：即使部分 job 失败也生成 `nightly-summary.json`（各 job 状态、测试/覆盖/fuzz/benchmark 摘要与失败频率基础数据）。
+
+所有 nightly artifact（suite/fault/fuzz/benchmark/summary）保留 90 天；排查失败频率与性能趋势时从同一天或连续几天的 Actions run 下载 `nightly-summary` 与原始 artifact 做对比。nightly 失败应在 Release/Milestone 证据中记录失败场景、关联 Issue 与恢复结果，不能以 snapshot 构建成功替代夜间测试结论。
+
+## 8. Release verification checklist 与证据
+
+发布工作流在发布前调用 `release-verify.yml`（Redis/etcd services 已配置）执行以下 checklist；每一步成功后才生成 `release-evidence.json`：
+
+| Checklist 项 | 执行内容 | 证据 artifact |
+|---|---|---|
+| `full-race-suite` | 全量 `-race -shuffle=on -p 4` + coverage + `--require-services` | `full-race-summary.json` |
+| `platform-builds` | `go build ./...` 与 linux/amd64、linux/arm64、linux/arm、windows/amd64、darwin/amd64、darwin/arm64 四个发布二进制交叉构建 | `platform-builds.txt` |
+| `state-backend-contract` | `./state/...` 契约测试（Memory/File/SQLite/Redis） | `state-summary.json` |
+| `transport-conformance` | `./transport/conformance/...` 与 capability matrix 漂移检查 | `conformance-summary.json` |
+| `recovery-migration` | `./cmd/remilia-import/...`、`./cmd/remilia-replay/...`、`./spool/wal/...`、`./chaos/...` | `recovery-migration-summary.json` |
+| `critical-e2e` | `./internal/app/...`、`./runtime/...`、`./engine/...`、`./control/...` | `critical-e2e-summary.json` |
+| `high-risk` | State/Spool/Effect/Lease/Runtime/Plugin/Transport/AI/Identity/Interaction 高风险包 | `high-risk-summary.json` |
+| `perf-regression` | 全仓 benchmark 基线捕获与机器可读摘要 | `benchmarks.txt`、`benchmark-summary.json` |
+| `rollback` | updater 发布/回滚与 importer 回滚测试 | `rollback-summary.json` |
+
+证据与自动化边界：
+
+- `release-evidence.json` 记录 tag、kind、commit、CI run URL、verification workflow URL、每个 checklist 项的 status/commands/artifacts，并以 `release-evidence-<tag>` artifact 上传保留 90 天；`scripts/write-release-evidence.mjs` 生成前检查每个 checklist 项声明的 artifact 文件是否存在，`scripts/check-release-evidence.mjs` 校验必需项、命令/artifact 记录与 publish 模式的 CI 证据链接。发布 job 把 CI run、verification workflow 与 artifact 链接追加到 Release notes（以及步骤 summary）。
+- 自动化只检查流程/证据完整性（必需 CI job、checklist 项、artifact 文件、命令记录、服务测试是否跳过），不解析测试源码、不用正则判断测试断言是否正确；测试行为正确性、高风险模块测试有效性证据（#406）与失败/回滚判断仍需代码审查与人工验收。
+- 性能回归采用趋势而不是单次绝对值硬阈值：release 捕获并保留 benchmark 基线 artifact，结合 nightly 历史趋势/同机对比评审；如确认回归，记录关联 Issue 与处理/回滚决定，不能仅凭单次机器抖动阻塞发布。
+- 回滚验证覆盖 updater 的 `last_good` 备份/回滚与 importer 写入回滚测试；已发布 tag 不可变，发布后需要回滚时按版本模型切新 patch 或使用 `/update rollback`（见 [UPDATER.md](./UPDATER.md)），RC/beta 不更新 `latest`。发布证据在回滚/重发时更新记录。
+
+## 9. Dry run
 
 Distribution：
 
 1. Actions → **Release (distribution)** → Run workflow；
 2. 输入 distribution tag（可以是尚未创建的 `remilia-v2.0.0-rc.1`），保持 `dry_run=true`；
 3. 工作流从触发分支（默认分支）checkout，校验 tag 正则、版本、CHANGELOG 与
-   framework 预检；dry run 不要求 tag 已存在，也跳过 tag 祖先检查；
-4. 执行 GoReleaser 构建（`--skip=publish,docker,announce`），跳过 release、Docker 与
+   framework 预检；dry run 不要求 tag 已存在，也跳过 tag 祖先检查；CI 门禁使用 dry-run 软校验（未找到成功 run 时告警并记录 `ci_verified=false`，不阻塞合成 tag 演练）；
+4. 执行 release verification（`verify`）与 `release-evidence.json` 证据生成（不发布），随后 GoReleaser 构建（`--skip=publish,docker,announce`），跳过 release、Docker 与
    attestation，上传 `<tag>-dry-run` artifact；
 5. 把 run URL 记录到发布 issue/PR。验收 #245 需要一条这样的记录。
 
 Framework dry run：Actions → **Release (framework)**，输入 tag，保持 `dry_run=true`；
-只校验 tag 与 CHANGELOG，不创建/更新 Release。尚未创建的 tag 同样允许试运行。
+校验 tag、CHANGELOG、CI 门禁软检查并运行 release verification，不创建/更新 Release。尚未创建的 tag 同样允许试运行。
 
 Fork 运行会被自动强制为 dry-run，可用来演练同一套 guard 和预检逻辑。
 
-## 9. 相关
+## 10. 相关
 
 - [v2 版本模型](../notes/41-v2-versioning.md)
 - [v2 运维与故障排查](../02-user-guides/V2_TROUBLESHOOTING.md)

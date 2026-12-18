@@ -85,6 +85,14 @@
 - **权限模型**：群主/群管理员不再获得账号级 `admin`，仅禁言/踢人等真正会话内命令使用 `chat-admin`；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 等账号级状态命令保持 `admin`，直到按会话存储落地（#259）。账号级命令仍需配置的 owner/admin 或显式授权。
 - `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
 
+### CI 与发布质量门禁（#405）
+
+- **PR / Windows 门禁**：CI 保留 Linux Redis/etcd services 下全量 `go test -count=1 -race -shuffle=on -p 4` 与覆盖率上传；PR 的 `gofmt`/`go fix` 漂移改为硬失败（push 仍自动创建 `auto/fmt-fix` PR）；Windows job 增加 `-race -shuffle=on -p 4` 全量测试、pluginlint、transport conformance 与失败日志 artifact，并明确 Windows 无 service containers 的 Redis/etcd 矩阵例外（由 Linux `--require-services` 校验实际执行）。
+- **覆盖率与服务测试证据**：新增 `scripts/run-go-test.mjs`、`scripts/check-test-quality.mjs`，CI 校验 coverage profile 有效、结果无失败/无法解析事件，且在配置 Redis/etcd services 时阻塞被跳过的服务测试并输出高风险模块分区行覆盖率参考（advisory）；`codecov.yml` 将 project 设为 informational 趋势，patch 保持非 informational 受控门禁；不设全仓库 80%/90% 硬阈值。
+- **Nightly 测试**：新增独立 `.github/workflows/nightly-tests.yml`（与 `nightly.yml` snapshot 构建分离），运行全量 race/shuffle suite、chaos/fault 与 #333/#343 重复确定性测试、fuzz smoke（无目标时显式 `no-targets`）与 benchmarks，并生成 `nightly-summary.json`；suite/fault/fuzz/benchmark/summary artifacts 保留 90 天用于趋势与失败频率。
+- **Release verification 与证据**：`release-framework.yml`/`release-distribution.yml` 发布前通过 `scripts/check-release-ci.mjs` 校验 tagged commit 的成功 push CI run 与全部必需 job（dry-run 对合成 tag 软校验并记录 `ci_verified=false`），并调用 `release-verify.yml` 执行完整 Release 验证清单（全量 race/coverage、平台构建、State 后端契约、Transport Conformance、恢复/迁移、关键 E2E、高风险模块、benchmark 基线与回滚测试），生成/校验并上传 `release-evidence-<tag>`，将 CI/verification/证据链接追加到 CHANGELOG 派生 Release notes 与 runbook；保持既有 tag guard、framework/distribution 拆分、RC 不更新 `latest` 与 dry-run 行为。
+- **文档与脚本测试**：更新 `docs/v2/testing.md`、`docs/v2/acceptance.md`、`docs/04-operations/RELEASE_RUNBOOK.md`、`docs/STYLE_GUIDE.md`；新增 release/nightly/quality/workflow Node 测试并接入 CI release-config job；自动化仅检查流程/证据完整性，不判断测试断言正确性。
+
 ### 已知限制与残留缺口（Known limitations / residual gaps）
 
 - **文档验收**：v2 文档站点通过 `mkdocs build --strict`；v1 页面已加历史 banner 并移入「v1 历史文档」导航分组；当前页面统一标注状态/版本/最后验证日期。文档跟踪 issue #248–#254 待验收复核与 #253 签核记录（签核需在 `remilia-v2.0.0` tag 之前完成）。

@@ -2,6 +2,7 @@ name: Release (framework)
 
 # framework tag（v2.x.y）只创建/更新 GitHub Release 说明与 Go module 版本，
 # 不构建二进制、不推送镜像、不更新 latest。二进制与镜像见 release-distribution.yml。
+# 发布前验证 tagged commit 的 CI 门禁并运行 release-verify 清单（#405）。
 
 on:
   push:
@@ -20,15 +21,24 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-framework-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  framework:
-    name: Validate and publish framework release
+  validate:
+    name: Validate framework release
     runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.mode.outputs.publish }}
+      tag: ${{ steps.info.outputs.tag }}
+      stable: ${{ steps.info.outputs.stable }}
+      notes_found: ${{ steps.info.outputs.notes_found }}
+      commit: ${{ steps.context.outputs.sha }}
+      ci_run_url: ${{ steps.ci.outputs.ci_run_url }}
+      ci_run_id: ${{ steps.ci.outputs.ci_run_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,17 +88,100 @@ jobs:
           fi
           echo "dry run on $(git rev-parse --short HEAD) of origin/$DEFAULT_BRANCH"
 
+      - name: Resolve publish mode
+        id: mode
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$REPOSITORY" != "KomeiDiSanXian/remilia" ]; then
+            echo "::warning::fork run: publishing is disabled"
+            publish=false
+          elif [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN_INPUT" = "false" ]; then
+            publish=true
+          else
+            publish=false
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       - name: Validate version and CHANGELOG section
         id: info
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: node scripts/check-release-tags.mjs --tag "$TAG" --github-output
 
+      - name: Resolve commit
+        id: context
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tagged commit passed CI gates
+        id: ci
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUBLISH: ${{ steps.mode.outputs.publish }}
+        run: |
+          set -euo pipefail
+          mode="dry-run"
+          if [ "$PUBLISH" = "true" ]; then mode="publish"; fi
+          node scripts/check-release-ci.mjs \
+            --repo "$REPOSITORY" \
+            --tag "$TAG" \
+            --default-branch "$DEFAULT_BRANCH" \
+            --mode "$mode" \
+            --github-output
+
+      - name: Summarize validation
+        run: |
+          {
+            echo "### Framework release validation"
+            echo ""
+            echo "- Tag: \`${{ steps.info.outputs.tag }}\`"
+            echo "- Stable: \`${{ steps.info.outputs.stable }}\`"
+            echo "- CHANGELOG section: \`${{ steps.info.outputs.notes_found }}\`"
+            echo "- Publish: \`${{ steps.mode.outputs.publish }}\`"
+            echo "- Commit: \`${{ steps.context.outputs.sha }}\`"
+            if [ -n "${{ steps.ci.outputs.ci_run_url }}" ]; then
+              echo "- Tagged commit CI run: ${{ steps.ci.outputs.ci_run_url }}"
+            else
+              echo "- Tagged commit CI run: not verified (dry-run)"
+            fi
+            echo "- Binaries/images: none (framework line only)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Release verification
+    needs: validate
+    uses: ./.github/workflows/release-verify.yml
+    with:
+      tag: ${{ needs.validate.outputs.tag }}
+      kind: framework
+      ref: ${{ github.event_name == 'push' && github.ref_name || (inputs.dry_run == true && github.ref || inputs.tag) }}
+      commit: ${{ needs.validate.outputs.commit }}
+      ci_run_url: ${{ needs.validate.outputs.ci_run_url }}
+      ci_run_id: ${{ needs.validate.outputs.ci_run_id }}
+      publish: ${{ needs.validate.outputs.publish == 'true' }}
+
+  framework:
+    name: Publish framework release
+    runs-on: ubuntu-latest
+    needs: [validate, verify]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ github.event_name == 'push' && github.ref_name || (inputs.dry_run == true && github.ref || inputs.tag) }}
+
       - name: Extract release notes
         id: notes
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-          STABLE: ${{ steps.info.outputs.stable }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          STABLE: ${{ needs.validate.outputs.stable }}
         run: |
           set -euo pipefail
           notes="${RUNNER_TEMP}/release-notes.md"
@@ -106,12 +199,34 @@ jobs:
             echo "::warning::no CHANGELOG section for $TAG; falling back to generated notes"
           fi
 
+      - name: Append release verification evidence links
+        env:
+          NOTES_FOUND: ${{ steps.notes.outputs.found }}
+          NOTES_PATH: ${{ steps.notes.outputs.path }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          CI_RUN_URL: ${{ needs.validate.outputs.ci_run_url }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$NOTES_FOUND" = "true" ]; then
+            {
+              echo ""
+              echo "---"
+              echo ""
+              echo "**Release verification evidence**"
+              echo ""
+              echo "- Tagged commit CI run: ${CI_RUN_URL:-not verified (dry-run)}"
+              echo "- Release verification workflow: ${WORKFLOW_RUN_URL}"
+              echo "- Evidence artifact: \`release-evidence-${TAG}\` attached to the verification workflow run"
+            } >> "$NOTES_PATH"
+          fi
+
       - name: Publish framework release
-        if: ${{ (github.event_name == 'push' || inputs.dry_run == false) && github.repository == 'KomeiDiSanXian/remilia' }}
+        if: ${{ needs.validate.outputs.publish == 'true' && github.repository == 'KomeiDiSanXian/remilia' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-          STABLE: ${{ steps.info.outputs.stable }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          STABLE: ${{ needs.validate.outputs.stable }}
           NOTES_FOUND: ${{ steps.notes.outputs.found }}
           NOTES_PATH: ${{ steps.notes.outputs.path }}
         run: |
@@ -144,9 +259,12 @@ jobs:
           {
             echo "### Framework release"
             echo ""
-            echo "- Tag: \`${{ steps.info.outputs.tag }}\`"
-            echo "- Stable: \`${{ steps.info.outputs.stable }}\`"
-            echo "- CHANGELOG section: \`${{ steps.info.outputs.notes_found }}\`"
+            echo "- Tag: \`${{ needs.validate.outputs.tag }}\`"
+            echo "- Stable: \`${{ needs.validate.outputs.stable }}\`"
+            echo "- CHANGELOG section: \`${{ needs.validate.outputs.notes_found }}\`"
             echo "- Dry run: \`${{ inputs.dry_run || false }}\`"
+            echo "- Publish: \`${{ needs.validate.outputs.publish }}\`"
+            echo "- Tagged commit CI run: ${{ needs.validate.outputs.ci_run_url || 'not verified (dry-run)' }}"
+            echo "- Release verification workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo "- Binaries/images: none (framework line only)"
           } >> "$GITHUB_STEP_SUMMARY"

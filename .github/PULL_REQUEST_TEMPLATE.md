@@ -50,7 +50,9 @@ If no regression test is added, keep an explicit "Exception: <reason>" line here
 <!-- Check only checks actually run for this revision; never check unexecuted checks.
 High-risk module changes (state, spool/effect, lease/runtime, plugin, transport, AI) require the
 `go test -race` item checked. Report test categories exercised and evidence for failures/recovery
-where applicable. If no listed check applies, write "N/A — <reason>" under Additional evidence. -->
+where applicable. Report coverage as an advisory trend and state any skipped Redis/etcd service tests
+honestly (never present skipped tests as passed; CI enforces service execution with --require-services).
+If no listed check applies, write "N/A — <reason>" under Additional evidence. -->
 
 - [ ] `go test ./...`
 - [ ] Unit tests (behavioral assertions, deterministic)
@@ -60,6 +62,7 @@ where applicable. If no listed check applies, write "N/A — <reason>" under Add
 - [ ] System and fault / recovery / chaos tests (where applicable; nightly/release if long-running)
 - [ ] Performance and long-term stability tests (where applicable; nightly/release)
 - [ ] Test effectiveness validation (mutation/fault injection, high-risk modules)
+- [ ] Coverage / service-test skip note (report executed coverage and skipped Redis/etcd tests honestly)
 - [ ] `go vet ./...`
 - [ ] `golangci-lint run ./...`
 - [ ] `go run ./tools/pluginlint ./builtin/... ./plugin` (plugin changes)

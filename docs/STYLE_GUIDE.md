@@ -1,6 +1,6 @@
 # 文档写作与验收规范
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文定义 Remilia 文档的状态标记、写作规则和验收标准。所有新增或修改的文档都必须满足这里的检查项。
 
@@ -85,7 +85,8 @@
 - `.github/workflows/docs.yml` 必须运行 `mkdocs build --strict`。
 - 修改 `docs/**`、`mkdocs.yml`、`README.md` 的 PR 必须触发文档构建。
 - 发布 `remilia-v2.x.y` 前，v2 文档必须通过本规范检查；文档缺口应作为发布说明中的已知限制。
-- 文档验收的最终 sign-off 由文档跟踪 issue 统一记录。
+- 发布流水线按 `docs/04-operations/RELEASE_RUNBOOK.md` 运行 release verification，并把 CI run、verification workflow 与证据 artifact 链接追加到 CHANGELOG 派生的 Release notes；CHANGELOG/Issue/PR 中记录的证据必须来自实际执行的检查。
+- 自动化（CI/nightly/release workflow 脚本）只检查流程与证据完整性，不以正则判断文档/测试内容正确性；文档验收的最终 sign-off 由文档跟踪 issue 统一记录。
 
 ## 8. 页面模板
 
