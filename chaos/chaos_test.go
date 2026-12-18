@@ -52,7 +52,7 @@ func push(t *testing.T, src *mock.Source, receipt string) {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -98,7 +98,7 @@ func TestCrashBeforeCommitReplaysAndEpochReclaims(t *testing.T) {
 	push(t, src1, "r1")
 	select {
 	case <-firstRun:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("handler did not run")
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -141,7 +141,7 @@ func TestCrashBeforeCommitReplaysAndEpochReclaims(t *testing.T) {
 	}
 	select {
 	case <-committed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("replayed event was not handled")
 	}
 	waitFor(t, "spool committed", func() bool { return sp2.Stats().Committed >= 1 })

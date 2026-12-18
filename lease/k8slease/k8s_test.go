@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,9 +18,13 @@ import (
 )
 
 type fakeAPI struct {
-	mu     sync.Mutex
-	nextRV int
-	objs   map[string]*leaseObject
+	mu              sync.Mutex
+	nextRV          int
+	objs            map[string]*leaseObject
+	failGet         atomic.Bool
+	failPut         atomic.Bool
+	failPost        atomic.Bool
+	conflictNextPut atomic.Int32
 }
 
 func newFakeAPI(t *testing.T) (*fakeAPI, *httptest.Server) {
@@ -45,10 +50,29 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := io.ReadAll(r.Body)
 	switch {
+	case r.Method == http.MethodGet && name != "":
+		if f.failGet.Load() {
+			http.Error(w, "injected GET failure", http.StatusServiceUnavailable)
+			return
+		}
+		obj, ok := f.objs[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_ = writeJSON(w, obj)
 	case r.Method == http.MethodPost && name == "":
+		if f.failPost.Load() {
+			http.Error(w, "injected POST failure", http.StatusServiceUnavailable)
+			return
+		}
 		var obj leaseObject
 		if err := jsonx.Unmarshal(body, &obj); err != nil {
 			http.Error(w, err.Error(), 400)
+			return
+		}
+		if _, exists := f.objs[obj.Metadata.Name]; exists {
+			http.Error(w, "already exists", http.StatusConflict)
 			return
 		}
 		obj.Metadata.ResourceVersion = "rv-1"
@@ -56,17 +80,18 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.objs[obj.Metadata.Name] = &obj
 		w.WriteHeader(http.StatusCreated)
 		_ = writeJSON(w, obj)
-	case r.Method == http.MethodGet && name != "":
+	case r.Method == http.MethodPut && name != "":
+		if f.failPut.Load() {
+			http.Error(w, "injected PUT failure", http.StatusServiceUnavailable)
+			return
+		}
 		obj, ok := f.objs[name]
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		_ = writeJSON(w, obj)
-	case r.Method == http.MethodPut && name != "":
-		obj, ok := f.objs[name]
-		if !ok {
-			http.NotFound(w, r)
+		if f.conflictNextPut.Add(-1) >= 0 {
+			http.Error(w, "conflict", http.StatusConflict)
 			return
 		}
 		var next leaseObject

@@ -254,11 +254,13 @@ type Runtime struct {
 	acker transport.InteractionAcker
 
 	// drainMu 串行化 Drain 调用，允许 ctx 超时后重试同一次 drain（#236）。
-	drainMu       sync.Mutex
-	phase         DrainPhase
-	drainStarted  time.Time
-	drainFinished time.Time
-	drainErr      string
+	drainMu sync.Mutex
+	// drainStageHook 是测试观察 Drain 到达阶段边界的钩子；生产为 nil。
+	drainStageHook func(stage string)
+	phase          DrainPhase
+	drainStarted   time.Time
+	drainFinished  time.Time
+	drainErr       string
 	// dispatchClosed 记录 dispatch 是否已经关闭，Stop/Drain 重复关闭会 panic。
 	dispatchClosed bool
 }
@@ -870,14 +872,24 @@ func (r *Runtime) replay(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("runtime: replay: %w", err)
 	}
-	for d := range ch {
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case r.dispatch <- dispatchItem{ctx: ctx, delivery: d, stored: spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}}:
+		case d, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case r.dispatch <- dispatchItem{ctx: ctx, delivery: d, stored: spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos}}:
+			}
 		}
 	}
-	return nil
 }
 
 // Emit 把效果交给 outbox；没有 outbox 时退化为直接 Sink.Send。

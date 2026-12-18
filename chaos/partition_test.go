@@ -71,6 +71,8 @@ func TestOutboxSurvivesRedisPartition(t *testing.T) {
 	}()
 
 	var calls atomic.Int32
+	entered := make(chan struct{})
+	errs := make(chan error, 8)
 	o, err := redisoutbox.Open(context.Background(), redisoutbox.Config{
 		Account:        account,
 		Client:         client,
@@ -79,11 +81,18 @@ func TestOutboxSurvivesRedisPartition(t *testing.T) {
 		RetryDelay:     10 * time.Millisecond,
 		MaxRetryDelay:  20 * time.Millisecond,
 		ShardQueueSize: 16,
+		OnError: func(_ effect.Effect, err error) {
+			select {
+			case errs <- err:
+			default:
+			}
+		},
 		Send: func(context.Context, effect.Effect) error {
 			if calls.Add(1) == 1 {
 				// The send fails, then Redis disappears while the outbox is
 				// recording the failure. The effect must stay in the list.
 				hook.fail.Store(true)
+				close(entered)
 				return errors.New("platform unavailable")
 			}
 			return nil
@@ -92,6 +101,12 @@ func TestOutboxSurvivesRedisPartition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() {
+		hook.fail.Store(false)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = o.Close(closeCtx)
+	})
 	o.SetEpoch(1)
 	if err := o.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -106,26 +121,28 @@ func TestOutboxSurvivesRedisPartition(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && calls.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if calls.Load() == 0 {
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
 		t.Fatal("first send did not run")
 	}
-	time.Sleep(200 * time.Millisecond)
+	// 等待 outbox 在 Redis 不可用时实际进入失败记录路径（不依赖固定 sleep）。
+	select {
+	case <-errs:
+	case <-time.After(10 * time.Second):
+		t.Fatal("outbox did not report failure recording during partition")
+	}
 	hook.fail.Store(false)
 
-	for time.Now().Before(deadline) && o.Stats().Committed == 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, "outbox recovers and commits after Redis partition", func() bool {
+		return o.Stats().Committed == 1
+	})
 	if got := o.Stats(); got.Committed != 1 {
 		t.Fatalf("effect was lost across partition: %+v calls=%d", got, calls.Load())
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := o.Close(ctx); err != nil {
+	if err := o.Close(closeCtx); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("Close: %v", err)
 	}
 }

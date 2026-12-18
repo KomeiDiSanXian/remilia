@@ -72,9 +72,22 @@ func (w *WAL) archiveLocked(entries []*entry) error {
 // writeHistoryFile 追加写一个日期归档并 fsync；文件句柄不跨文件复用，
 // 避免积压跨多天时同时打开过多文件。
 func (w *WAL) writeHistoryFile(path string, entries []*entry) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err := w.testFault("history.open", 0); err != nil {
+		return fmt.Errorf("wal: open history: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("wal: open history: %w", err)
+	}
+	// 崩溃可能留下未写完的归档尾行；追加前先截断到最后一个完整换行，
+	// 否则新归档行会拼接到残行上，令后续所有历史读取永久失败。
+	if err := repairHistoryTail(f); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("wal: repair history: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("wal: seek history: %w", err)
 	}
 	for _, e := range entries {
 		d := cloneDelivery(e.delivery)
@@ -84,10 +97,18 @@ func (w *WAL) writeHistoryFile(path string, entries []*entry) error {
 			return fmt.Errorf("wal: encode history: %w", err)
 		}
 		line = append(line, '\n')
+		if err := w.testFault("history.write", 0); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: write history: %w", err)
+		}
 		if _, err := f.Write(line); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("wal: write history: %w", err)
 		}
+	}
+	if err := w.testFault("history.sync", 0); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("wal: sync history: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
@@ -97,6 +118,42 @@ func (w *WAL) writeHistoryFile(path string, entries []*entry) error {
 		return fmt.Errorf("wal: close history: %w", err)
 	}
 	return nil
+}
+
+// repairHistoryTail 截断末尾未以换行结束的残行，保留之前的完整记录。
+//
+// 归档只追加且按行解码；崩溃可能中断最后一次写入。残行对应的已提交记录
+// 仍留在 wal.log 中（压缩尚未换入），下次压缩会重新归档，因此丢弃残行安全。
+func repairHistoryTail(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	const chunk = 4096
+	buf := make([]byte, chunk)
+	end := size
+	for end > 0 {
+		n := min(int64(len(buf)), end)
+		start := end - n
+		if _, err := f.ReadAt(buf[:n], start); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		for i := n - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				keep := start + int64(i) + 1
+				if keep == size {
+					return nil
+				}
+				return f.Truncate(keep)
+			}
+		}
+		end = start
+	}
+	return f.Truncate(0)
 }
 
 // pruneHistoryLocked 删除完全落在保留窗口之外的归档文件。

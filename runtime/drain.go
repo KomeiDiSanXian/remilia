@@ -198,23 +198,27 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	if dispatch != nil {
 		close(dispatch)
 	}
+	r.notifyDrainStage(DrainStageDispatch)
 	if err := waitGroup(ctx, &r.dispatchWG); err != nil {
 		return r.drainIncomplete(res, DrainStageDispatch, err, started)
 	}
 
 	// 3. 等待所有 chat 队列与在途 handler 完成（有界于 ctx）。
 	if chats != nil {
+		r.notifyDrainStage(DrainStageChats)
 		if err := chats.WaitIdle(ctx); err != nil {
 			return r.drainIncomplete(res, DrainStageChats, err, started)
 		}
 	}
 
 	// 4. 等待 spool pending 归零（handler 成功提交，或 decode 失败显式 commit）。
+	r.notifyDrainStage(DrainStageSpool)
 	if err := r.waitSpoolEmpty(ctx); err != nil {
 		return r.drainIncomplete(res, DrainStageSpool, err, started)
 	}
 
 	// 5. 等待 outbox 排空；分布式 outbox 只保证本实例在途效果结束。
+	r.notifyDrainStage(DrainStageOutbox)
 	if err := r.waitOutboxIdle(ctx); err != nil {
 		return r.drainIncomplete(res, DrainStageOutbox, err, started)
 	}
@@ -233,8 +237,16 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	return finishDrainResult(res, started), nil
 }
 
+// notifyDrainStage 通知测试钩子已进入指定 Drain 阶段。
+func (r *Runtime) notifyDrainStage(stage string) {
+	if r.drainStageHook != nil {
+		r.drainStageHook(stage)
+	}
+}
+
 // waitSources 等待所有 source 读取协程退出；ctx 到期返回其错误。
 func (r *Runtime) waitSources(ctx context.Context) error {
+	r.notifyDrainStage(DrainStageSources)
 	return waitGroup(ctx, &r.wg)
 }
 

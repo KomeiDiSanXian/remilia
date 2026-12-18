@@ -162,6 +162,8 @@ type Outbox struct {
 
 	// appendFault 仅用于测试注入追加失败（#214）。
 	appendFault func(typ uint16) error
+	// hook 是测试故障/崩溃注入点；生产为 nil。
+	hook func(op string) error
 
 	expired atomic.Uint64
 }
@@ -875,6 +877,13 @@ func (o *Outbox) compactLocked(now time.Time) error {
 	return nil
 }
 
+func (o *Outbox) testFault(op string) error {
+	if o.hook == nil {
+		return nil
+	}
+	return o.hook(op)
+}
+
 // rewriteLocked 写临时文件后替换 outbox.log；调用方必须持有 o.mu（#214/#228）。
 func (o *Outbox) rewriteLocked(frames []logFrame) error {
 	path := filepath.Join(o.cfg.Dir, "outbox.log")
@@ -888,6 +897,10 @@ func (o *Outbox) rewriteLocked(frames []logFrame) error {
 		_ = os.Remove(name)
 	}
 	var size int64
+	if err := o.testFault("compact.write"); err != nil {
+		cleanup()
+		return fmt.Errorf("fileoutbox: compact write: %w", err)
+	}
 	for _, fr := range frames {
 		buf := encodeFrame(fr.typ, fr.payload)
 		n, err := tmp.Write(buf)
@@ -900,6 +913,10 @@ func (o *Outbox) rewriteLocked(frames []logFrame) error {
 		}
 		size += int64(len(buf))
 	}
+	if err := o.testFault("compact.sync"); err != nil {
+		cleanup()
+		return fmt.Errorf("fileoutbox: compact sync: %w", err)
+	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
 		return fmt.Errorf("fileoutbox: compact sync: %w", err)
@@ -907,6 +924,10 @@ func (o *Outbox) rewriteLocked(frames []logFrame) error {
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(name)
 		return fmt.Errorf("fileoutbox: compact close: %w", err)
+	}
+	if err := o.testFault("compact.replace"); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("fileoutbox: compact replace: %w", err)
 	}
 	// 先关闭旧句柄再替换：Windows 默认不允许 rename 覆盖已打开的文件。
 	if o.file != nil {
