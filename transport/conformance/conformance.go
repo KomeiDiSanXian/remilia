@@ -248,8 +248,9 @@ func actionEffect(action string) (effect.Effect, error) {
 		DedupKey: "conformance-effect",
 		ShardKey: "conformance-shard",
 		Action:   act,
-		Target:   "conformance-target",
-		Chat:     event.Chat{ID: "conformance-chat", IsGroup: true, ParentID: "conformance-guild"},
+		// 使用数值用户 ID，兼容要求 user_id 为数字的适配器（如 Telegram，#373）。
+		Target: "10001",
+		Chat:   event.Chat{ID: "conformance-chat", IsGroup: true, ParentID: "conformance-guild"},
 		Message: effect.Message{
 			MessageID: "conformance-message",
 			Duration:  time.Minute,
