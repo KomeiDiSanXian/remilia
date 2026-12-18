@@ -24,7 +24,9 @@ admin:
   # tokens:
   #   - {name: viewer,   token: "viewer-token",   role: viewer}    # GET only
   #   - {name: operator, token: "operator-token", role: operator}  # 插件/FSM/任务/drain
-  #   - {name: owner,    token: "owner-token",    role: owner}     # 含 config reload
+  #   - {name: owner,    token: "owner-token",    role: owner}     # 含 config reload/config write
+  # 配置持久化写入（PUT /api/v1/config，owner-only，见 #452）会原子替换 --config 指向的
+  # 文件并保留 <config>.bak 备份；校验/应用失败或取消会回滚，响应/审计/日志不包含密钥。
   # 写操作审计与幂等记录；省略时落在 data/ 下，24h 后过期。
   # audit_path: "data/admin-audit.jsonl"
   # idempotency_path: "data/admin-idempotency.json"

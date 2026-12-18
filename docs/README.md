@@ -24,7 +24,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 
 - [v2 启动前自检（doctor）](./02-user-guides/DOCTOR.md) — 配置/目录/后端/凭据/插件/时钟偏差
 - [v2 管理 API](./02-user-guides/API_SERVER.md) — 只读视图、健康与就绪、RBAC 写端点、指标
-- [v2 写 API 与 RBAC](./02-user-guides/WRITE_API.md) — 插件/FSM/任务/drain/config reload 写端点、幂等、审计与 headless GUI 决策
+- [v2 写 API 与 RBAC](./02-user-guides/WRITE_API.md) — 插件/FSM/任务/drain/config reload/config write 写端点、幂等、审计与 headless GUI 决策
 - [v2 配置热加载与日志配置](./02-user-guides/CONFIG_RELOAD.md) — `logging.*` 热加载、轮询语义、`/healthz` 状态（#179）
 - [v2 可观测性：tracing、pprof 与 coredump](./02-user-guides/OBSERVABILITY.md) — OpenTelemetry OTLP/HTTP、受保护 pprof、coredump hook（#233）
 - [v2 配置快速参考](./02-user-guides/CONFIGURATION_QUICKREF.md) — `config.example.yaml` 的全部顶层配置键

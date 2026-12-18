@@ -21,7 +21,7 @@ const (
 	RoleViewer Role = "viewer"
 	// RoleOperator 可以 reload/enable/disable 插件、cancel FSM、run/cancel 任务、drain 账号。
 	RoleOperator Role = "operator"
-	// RoleOwner 拥有全部权限（包括后续的配置写入）。
+	// RoleOwner 拥有全部权限（包括配置热重载与持久化配置写入）。
 	RoleOwner Role = "owner"
 )
 

@@ -1,10 +1,11 @@
 # v2 写 API 与 RBAC
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
-v2 的 admin 控制面在只读视图（账号/租约/分片/指标）之外，新增了一组**受鉴权、
+v2 的 admin 控制面在只读视图（账号/租约/分片/指标）之外，提供了一组**受鉴权、
 可幂等、可审计**的运维写端点（#187）：插件 reload/enable/disable、FSM 会话取消、
-定时任务 run/cancel、账号 drain，以及 owner-only 的配置热重载。
+定时任务 run/cancel、账号 drain，以及 owner-only 的配置热重载（`POST
+/api/v1/config/reload`）与持久化配置写入（`PUT /api/v1/config`，#452）。
 
 本文同时给出 **headless-first 决策**：本次变更不附带 Dashboard/Desktop/Android
 客户端，GUI 不是 v2 的交付物；写 API 是稳定契约，未来客户端直接基于它实现。
@@ -47,7 +48,7 @@ admin:
 | 任务 run/cancel | ❌ | ✅ | ✅ |
 | 账号 drain | ❌ | ✅ | ✅ |
 | `POST /api/v1/config/reload` | ❌ | ❌ | ✅ |
-| 持久化配置写入（未实现，已从 #187 拆分为后续 #452；当前替代：owner `POST /api/v1/config/reload`，仅 `logging.*` 热加载子集） | ❌ | ❌ | ✅ |
+| `PUT /api/v1/config` 持久化配置写入（#452） | ❌ | ❌ | ✅ |
 
 > 除明确的 owner-only 端点外，任何新的非 GET 端点默认要求 operator；未声明角色的
 > 写端点会 fail-closed。
@@ -69,7 +70,8 @@ admin:
 | POST | `/api/v1/plugins/{name}/disable?account=t/p/a` | operator | 停用并移除 matcher |
 | POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消多步会话 |
 | POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
-| POST | `/api/v1/config/reload` | owner | 重新读取并应用配置文件 |
+| POST | `/api/v1/config/reload` | owner | 重新读取并应用配置文件（行为不变） |
+| PUT | `/api/v1/config` | owner | 校验并原子持久化完整配置，应用热加载子集并报告 `restart_required`（#452） |
 
 ### 账号 key 与特殊字符
 
@@ -201,7 +203,7 @@ curl -s -H "Authorization: Bearer $VIEWER_TOKEN" \
 | 参数 | 说明 |
 |---|---|
 | `actor` | token name，大小写不敏感 |
-| `action` | 精确匹配，如 `plugin.reload`、`fsm.cancel`、`job.run`、`config.reload` |
+| `action` | 精确匹配，如 `plugin.reload`、`fsm.cancel`、`job.run`、`config.reload`、`config.write` |
 | `result` | 精确匹配审计结果 |
 | `since` / `until` | RFC3339 或 Unix 秒；`+08:00` 需要 URL 编码为 `%2B08:00` |
 | `limit` | 1–1000，默认 100 |
@@ -223,6 +225,151 @@ curl -s -H "Authorization: Bearer $VIEWER_TOKEN" \
 - 解析/校验失败返回 409（`config_rejected`），旧配置保持不变；
 - `admin.*` 的任何变更（包括 token 轮换）都需要重启，不能通过该端点生效。
 
+## 持久化配置写入（#452）
+
+`PUT /api/v1/config` 是 owner-only 的配置写入端点：把请求体中的完整 YAML 配置
+校验后原子持久化到 `--config` 指向的配置文件，再走现有热加载路径应用可热加载
+子集并报告需要重启的段。请求体与配置文件格式完全相同（schema 不变），不接受任意
+其他路径；`POST /api/v1/config/reload` 的既有行为保持不变。
+
+```bash
+curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  -H "Content-Type: application/yaml" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  --data-binary @config.v2.yaml \
+  http://127.0.0.1:8090/api/v1/config
+```
+
+### 请求校验与错误
+
+- 请求体上限 1 MiB（超出返回 413 `request_too_large`）；请求体读取失败/为空或仅空白
+  返回 400 `invalid`。
+- 写入前执行与 `--check`/启动一致的校验：`ParseConfig` 严格字段（拒绝未知键、
+  枚举/类型/默认值/环境变量展开）、`plugins.*` manifest 名校验，以及插件
+  `ConfigSchema` 校验。校验失败返回 409 `config_rejected`，磁盘文件、备份、运行期
+  配置与 reload health 都保持不变。
+- 应用阶段失败（例如新 `logging.file` 无法打开）同样返回 409 `config_rejected`，并把
+  目标文件回滚到写入前内容。持久化/回滚 I/O 失败返回 500 `internal`。
+- 取消/超时返回 408 `timeout`，不会产生半写文件或 false success（见下）。
+
+### 原子持久化、备份与回滚
+
+1. 读取当前目标文件与权限位（原文件不存在时新文件权限为 `0600`）。
+2. 先把上一份配置原子写入备份文件 `<config>.bak`（同目录临时文件 + fsync + rename，
+   权限 `0600`）；备份写入失败会在触碰目标文件前中止。
+3. 在目标文件同目录写临时文件（命名模式 `.<config>.tmp-*`，保留原权限位或 `0600`），
+   `fsync` 后 `rename` 原子替换目标文件，并尽力同步目录项。
+4. 目标文件替换后调用运行期应用（当前只有 `logging.*` 热加载）。若应用失败或请求在
+   提交前被取消，则用原内容原子回滚目标文件（原文件不存在时删除新文件），并恢复
+   reloader 的运行期状态/健康字段；不会留下半截文件。
+5. 任何失败路径都会清理本次临时文件；进程在替换前崩溃可能遗留
+   `.<config>.tmp-*` 临时文件，它是隐藏文件且不被配置加载器读取，可由运维直接删除，
+   后续写入也不会读取它。`<config>.bak` 始终是上一份完整配置（含旧密钥，按敏感文件
+   保护）。备份仅用于失败回滚与人工恢复；**不提供**通过 API 回滚到旧备份或自动重启
+   进程（超出 #452 范围）。
+
+写入、手动 reload（`POST /api/v1/config/reload`）与轮询监听共用同一把串行锁：并发
+写入按锁顺序完整落盘，最后一个成功写入生效；`ReloadNow` 与 watcher 持锁后会重读
+文件，不会把加锁前的陈旧快照覆盖到刚完成的写入之上；读取方通过原子 rename 只会看到
+旧或新的完整文件。
+
+### 响应与重启报告
+
+成功响应沿用统一信封（`action: "config.write"`、`target: "config"`），`config_write`
+字段：
+
+```json
+{
+  "action": "config.write",
+  "target": "config",
+  "actor": "owner",
+  "role": "owner",
+  "request_id": "req-...",
+  "config_write": {
+    "persisted": true,
+    "applied": true,
+    "changed_sections": ["logging", "accounts"],
+    "applied_sections": ["logging"],
+    "restart_required": ["accounts"],
+    "changes": [
+      {"path": "logging.level", "previous": "info", "current": "debug"},
+      {"path": "accounts[0].onebot.token", "previous": "[redacted]", "current": "[redacted]", "redacted": true}
+    ],
+    "status": {
+      "enabled": false,
+      "last_attempt": "2026-12-19T00:00:00Z",
+      "last_success": "2026-12-19T00:00:00Z",
+      "restart_required": ["accounts"]
+    }
+  }
+}
+```
+
+- `changed_sections` 是所有发生有效变化的顶层配置段；`applied_sections` 是已通过
+  热加载路径应用的段（当前仅 `logging`）；`restart_required` 是变化但需要重启的段
+  （`node`、`reload`、`accounts`、`ha`、`state`、`media`、`identity`、`dlq`、`i18n`、
+  `admin`、`observability`、`placement`、`egress`、`qos`、`plugins`（含
+  `plugins.trust`）、`external_plugins`）。`logging` 变化立即生效，不会出现在
+  `restart_required`；`admin.*`（含 token 轮换）仍需重启。
+- `changes` 是原始旧文件与新请求体的叶子差异（按路径排序，非敏感值截断到 256 字符）；
+  敏感字段（`token`/`secret`/`password`/`*key`/`headers`/`authorization` 等，含未知
+  插件配置中的敏感键）的旧值/新值统一显示 `[redacted]` 并带 `redacted: true`。
+- 响应、审计文件、`/api/v1/logs` 与无 AuditStore 时的标准日志 fallback 都不包含
+  配置密钥或当前 admin token 原文；校验/应用错误文本也会脱敏。
+
+### 幂等
+
+`PUT /api/v1/config` 复用全局 `Idempotency-Key` 语义：指纹包含方法 + 路径 + 查询 +
+请求体（含不同 YAML 字节差异）；相同 key + 相同 payload 重放原始状态码/响应体并带
+`Idempotency-Replayed: true`，不会再次写盘或应用；相同 key + 不同 payload 返回 409
+`idempotency_conflict`。可确定的成功（2xx）与失败（校验/冲突等 4xx，除 408/504）写入
+配置的幂等文件 `admin.idempotency_path`，进程重启后仍可重放/冲突；5xx 与超时不缓存。
+幂等记录默认保留 24h（`admin.idempotency_ttl`）。
+
+> 崩溃窗口说明：请求在目标文件已替换、幂等记录尚未落盘之间崩溃时，重启后同一 key 的
+> 重试会再次执行写入（幂等语义为至少一次效果；配置校验/应用是幂等的，最终文件内容
+> 一致）。需要严格核对时请结合 `/api/v1/logs` 中的 `config.write` 审计记录。
+
+### 审计
+
+每次到达处理链的 `config.write` 请求（成功、校验/应用失败、角色拒绝 403、未鉴权
+401 的通用 `http.put` 记录、幂等重放/冲突、超时）都有审计记录。审计事件除通用字段外
+还带脱敏的 `config` 摘要：
+
+```json
+{
+  "action": "config.write",
+  "target": "config",
+  "actor": "owner",
+  "role": "owner",
+  "result": "success",
+  "status": 200,
+  "config": {
+    "persisted": true,
+    "applied": true,
+    "changed_sections": ["logging", "accounts"],
+    "applied_sections": ["logging"],
+    "restart_required": ["accounts"],
+    "changes": [{"path": "accounts[0].onebot.token", "previous": "[redacted]", "current": "[redacted]", "redacted": true}]
+  },
+  "at": "2026-12-19T00:00:00Z"
+}
+```
+
+- 可用 `GET /api/v1/logs?action=config.write&result=success|conflict|failure|timeout|replayed|denied`
+  查询。
+- `result` 在 config.write 上沿用通用映射（`success`/`conflict`/`failure`/`timeout`/
+  `replayed`/`denied`）；校验/应用拒绝记录为 `conflict`（HTTP 409）。
+- 审计中绝不保存完整配置内容：只保存段名、标记与脱敏后的差异值；`secret` 字段
+  永远以 `[redacted]` 出现。当前 admin token 也会在落盘/回退日志前做二次替换。
+
+### 安全与边界
+
+- 端点要求 owner；viewer/operator 返回 403，未鉴权返回 401。
+- 只写 `--config` 指向的配置文件，不支持任意路径、自动重启、密钥加密存储（#429）或
+  API 回滚旧备份。`<config>.bak` 可能包含旧密钥，请按敏感文件保护。
+- 配置写入不改变 `POST /api/v1/config/reload` 语义，也不改变只读控制面端点。
+
 ## 安全建议
 
 - 写 API 默认只绑定回环；对外提供服务时使用 HTTPS 反向代理并配置 token。
@@ -239,14 +386,14 @@ curl -s -H "Authorization: Bearer $VIEWER_TOKEN" \
 
 1. v1 的 GUI 与 v1 的 `api/` 内部模型强耦合；v2 的账号、插件 Host 和 FSM 生命周期
    是 per-account、可热重载的，直接复用会让 GUI 变成第二个状态源。
-2. 写 API 已覆盖 GUI 的核心操作（插件管理、FSM 取消、任务、drain、审计查询），
+2. 写 API 已覆盖 GUI 的核心操作（插件管理、FSM 取消、任务、drain、配置写入、审计查询），
    并提供了稳定的 JSON 契约、RBAC、幂等和审计；先固定 API 比先固定 GUI 更可持续。
 3. 维护三套原生 GUI 的成本远高于收益；v2 的运维路径是 CLI（`remilia drain`）、
    curl/脚本、Prometheus 和审计日志。
 
 因此验收项“至少一个 GUI 客户端可用，或记录决策”按**记录决策**满足。未来 Dashboard/
 Desktop/Android 客户端应只依赖本文端点，不读取进程内状态；需要新增能力时先扩展
-API（owner 角色已为后续配置写入预留）。
+API（owner-only 持久化配置写入已通过 #452 提供）。
 
 从 v1 GUI 迁移时：
 

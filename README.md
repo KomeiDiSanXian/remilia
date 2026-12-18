@@ -50,9 +50,9 @@ go run ./cmd/remilia --config=config.v2.yaml
   - `accounts` 包含本节点未持有的账号（`owned: false`），用于 readiness 观测；
   - `leases` 只返回本节点实际持有的租约，不会为未持有账号伪造 owner/epoch/expiry（#256）。
 - 审计与指标：`GET /api/v1/logs`、`GET /metrics`（Prometheus）
-- 写端点（需 operator/owner）：插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain；owner-only `POST /api/v1/config/reload`（当前只应用 `logging.*` 热加载子集）
+- 写端点（需 operator/owner）：插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain；owner-only `POST /api/v1/config/reload`（只应用 `logging.*` 热加载子集）与 `PUT /api/v1/config`（校验后原子持久化完整配置、保留 `<config>.bak`、失败回滚并报告 `restart_required`，#452）
 
-设置 `admin.token`（等价 owner）或 `admin.tokens`（viewer/operator/owner）后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须配置 token（`--check` 会提前拒绝缺少 token 的公开监听地址）。写端点支持 `Idempotency-Key`、JSONL 审计与 `X-Request-Id`；headless-first GUI 决策见 [写 API 与 RBAC](docs/02-user-guides/WRITE_API.md)。
+设置 `admin.token`（等价 owner）或 `admin.tokens`（viewer/operator/owner）后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须配置 token（`--check` 会提前拒绝缺少 token 的公开监听地址）。写端点支持 `Idempotency-Key`、JSONL 审计与 `X-Request-Id`；配置写入的响应/审计/日志不泄露密钥。headless-first GUI 决策见 [写 API 与 RBAC](docs/02-user-guides/WRITE_API.md)。
 
 ## 开发与测试
 

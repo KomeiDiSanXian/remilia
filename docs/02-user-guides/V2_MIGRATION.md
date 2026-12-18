@@ -1,6 +1,6 @@
 # v1 → v2 迁移与灰度手册
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 > 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。
 
@@ -222,11 +222,15 @@ ha:
   `remilia-import` 中（需手工导出 JSONL；v1 messagelog 导入已从 #167 拆分为后续 #453）。
 - 运维写 API：admin 提供只读视图与受 RBAC（viewer/operator/owner）保护的运维写端点
   （插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain、owner-only
-  `POST /api/v1/config/reload`），支持 `Idempotency-Key`、JSONL 审计与 `/api/v1/logs`
-  （#187 实现；见 [写 API](WRITE_API.md)）。不交付 Dashboard/Desktop/Android GUI
-  （headless-first 决策）；持久化配置写入已从 #187 拆分为后续 #452，当前仅支持 `logging.*` 热加载子集。
-- 配置热加载（#179）已实现：`logging.*` 可热加载，其余配置段需要重启，`/healthz` 暴露
-  `config_reload` 状态，见 [配置热加载](CONFIG_RELOAD.md)。
+  `POST /api/v1/config/reload` 与 `PUT /api/v1/config`），支持 `Idempotency-Key`、JSONL
+  审计与 `/api/v1/logs`（#187/#452；见 [写 API](WRITE_API.md)）。`PUT /api/v1/config` 以
+  owner-only 校验 schema/插件后原子持久化完整配置（临时文件+fsync+rename、保留
+  `<config>.bak`，校验/应用失败或取消回滚），返回已热加载段与 `restart_required`，响应、
+  审计与日志均不暴露密钥；幂等记录支持跨重启重放/冲突。不交付 Dashboard/Desktop/Android
+  GUI（headless-first 决策；GUI/脚本迁移按写 API 文档）。
+- 配置热加载（#179）已实现：`logging.*` 可热加载，其余配置段需要重启（`PUT /api/v1/config`
+  会在 `restart_required` 中报告），`/healthz` 暴露 `config_reload` 状态，见
+  [配置热加载](CONFIG_RELOAD.md)。
 - 可观测性（#233）已实现：OpenTelemetry OTLP/HTTP tracing、受保护的 pprof 与可选
   coredump hook，见 [可观测性](OBSERVABILITY.md)；`observability.*` 修改需重启生效。
 - 当前没有 v2 正式 tag；发布流水线与 runbook 已就绪（#245），现阶段从源码运行，

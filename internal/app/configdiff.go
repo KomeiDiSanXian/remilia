@@ -1,0 +1,367 @@
+package app
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/KomeiDiSanXian/remilia/v2/control"
+)
+
+const (
+	// configRedactedValue 与 control 审计脱敏占位符保持一致。
+	configRedactedValue = "[redacted]"
+	// maxConfigDiffValueRunes 限制单个非敏感值的审计长度，避免大配置撑爆审计行。
+	maxConfigDiffValueRunes = 256
+)
+
+type configSectionSpec struct {
+	name    string
+	changed func(old, next *Config) bool
+}
+
+// configSectionSpecs 是顶层配置段的固定顺序；新增配置段时必须同步加入，
+// 避免 restart_required/审计差异漏报。
+var configSectionSpecs = []configSectionSpec{
+	{"node", func(old, next *Config) bool { return !reflect.DeepEqual(old.Node, next.Node) }},
+	{"logging", func(old, next *Config) bool { return !reflect.DeepEqual(old.Logging, next.Logging) }},
+	{"reload", func(old, next *Config) bool { return old.Reload != next.Reload }},
+	{"accounts", func(old, next *Config) bool { return !reflect.DeepEqual(old.Accounts, next.Accounts) }},
+	{"ha", func(old, next *Config) bool { return !reflect.DeepEqual(old.HA, next.HA) }},
+	{"state", func(old, next *Config) bool { return !reflect.DeepEqual(old.State, next.State) }},
+	{"media", func(old, next *Config) bool { return !reflect.DeepEqual(old.Media, next.Media) }},
+	{"identity", func(old, next *Config) bool { return !reflect.DeepEqual(old.Identity, next.Identity) }},
+	{"dlq", func(old, next *Config) bool { return !reflect.DeepEqual(old.DLQ, next.DLQ) }},
+	{"i18n", func(old, next *Config) bool { return !reflect.DeepEqual(old.I18N, next.I18N) }},
+	{"admin", func(old, next *Config) bool { return !reflect.DeepEqual(old.Admin, next.Admin) }},
+	{"observability", func(old, next *Config) bool { return !reflect.DeepEqual(old.Observability, next.Observability) }},
+	{"placement", func(old, next *Config) bool { return !reflect.DeepEqual(old.Placement, next.Placement) }},
+	{"egress", func(old, next *Config) bool { return !reflect.DeepEqual(old.Egress, next.Egress) }},
+	{"qos", func(old, next *Config) bool { return !reflect.DeepEqual(old.QoS, next.QoS) }},
+	{"plugins", func(old, next *Config) bool {
+		// plugins.trust 在 ParseConfig 中被提取到 PluginTrust 并保留键删除；
+		// 只比较 Plugins 会漏报 trust/lockfile 变更。
+		return !reflect.DeepEqual(old.Plugins, next.Plugins) || !reflect.DeepEqual(old.PluginTrust, next.PluginTrust)
+	}},
+	{"external_plugins", func(old, next *Config) bool { return !reflect.DeepEqual(old.ExternalPlugins, next.ExternalPlugins) }},
+}
+
+// ChangedConfigSections 返回 old 与 next 之间发生变化的所有顶层配置段（固定顺序）。
+func ChangedConfigSections(old, next *Config) []string {
+	if old == nil || next == nil {
+		return nil
+	}
+	var out []string
+	for _, spec := range configSectionSpecs {
+		if spec.changed(old, next) {
+			out = append(out, spec.name)
+		}
+	}
+	return out
+}
+
+// RestartRequiredConfigSections 返回 old 与 next 之间发生变化且需要重启才能生效的
+// 顶层配置段；当前唯一可热加载子集是 logging.*。
+func RestartRequiredConfigSections(old, next *Config) []string {
+	if old == nil || next == nil {
+		return nil
+	}
+	var out []string
+	for _, spec := range configSectionSpecs {
+		if spec.name == "logging" {
+			continue
+		}
+		if spec.changed(old, next) {
+			out = append(out, spec.name)
+		}
+	}
+	return out
+}
+
+// HotAppliedConfigSections 返回本次变更中通过热加载路径实际应用的可热加载段。
+func HotAppliedConfigSections(old, next *Config) []string {
+	if old == nil || next == nil {
+		return nil
+	}
+	if !reflect.DeepEqual(old.Logging, next.Logging) {
+		return []string{"logging"}
+	}
+	return nil
+}
+
+// IsSensitiveConfigKey 报告配置键名是否属于凭据/密钥类字段。
+//
+// 这是保守判定：宁可多脱敏也不让 token/secret/password/key/header 类值进入
+// 响应、审计或日志。未知插件配置里的敏感键也会被覆盖。
+func IsSensitiveConfigKey(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	if normalized == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"token", "secret", "password", "passwd", "credential",
+		"api_key", "apikey", "access_key", "private_key", "encrypt_key",
+		"authorization", "cookie",
+	} {
+		if strings.Contains(normalized, needle) {
+			return true
+		}
+	}
+	switch {
+	case normalized == "key", strings.HasSuffix(normalized, "_key"), strings.HasSuffix(normalized, "-key"):
+		return true
+	case strings.Contains(normalized, "header"):
+		return true
+	case normalized == "username", strings.HasSuffix(normalized, "_username"):
+		return true
+	case normalized == "auth", strings.HasSuffix(normalized, "_auth"):
+		return true
+	default:
+		return false
+	}
+}
+
+type yamlConfigLeaf struct {
+	value     string
+	sensitive bool
+}
+
+// flattenConfigYAML 把 YAML 文档展开成“路径 -> 标量叶子”的表。
+//
+// 解析失败/空文档返回空表；展开失败返回 nil 以便调用方区分（不输出猜测差异）。
+func flattenConfigYAML(raw []byte) map[string]yamlConfigLeaf {
+	out := make(map[string]yamlConfigLeaf)
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var root yaml.Node
+	if err := dec.Decode(&root); err != nil {
+		if errors.Is(err, io.EOF) {
+			return out
+		}
+		return nil
+	}
+	var walk func(node *yaml.Node, path []string, sensitive bool)
+	walk = func(node *yaml.Node, path []string, sensitive bool) {
+		if node == nil {
+			return
+		}
+		if node.Kind == yaml.AliasNode {
+			walk(node.Alias, path, sensitive)
+			return
+		}
+		if node.Kind == yaml.DocumentNode {
+			for _, child := range node.Content {
+				walk(child, path, sensitive)
+			}
+			return
+		}
+		switch node.Kind {
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				keyNode, valueNode := node.Content[i], node.Content[i+1]
+				key := keyNode.Value
+				childPath := append(append([]string(nil), path...), key)
+				walk(valueNode, childPath, sensitive || IsSensitiveConfigKey(key))
+			}
+		case yaml.SequenceNode:
+			for i, child := range node.Content {
+				childPath := append(append([]string(nil), path...), "["+strconv.Itoa(i)+"]")
+				walk(child, childPath, sensitive)
+			}
+		case yaml.ScalarNode:
+			pathString := joinConfigPath(path)
+			out[pathString] = yamlConfigLeaf{
+				value:     node.Value,
+				sensitive: sensitive || IsSensitiveConfigKey(pathString),
+			}
+		}
+	}
+	walk(&root, nil, false)
+	return out
+}
+
+func joinConfigPath(segments []string) string {
+	var builder strings.Builder
+	for _, segment := range segments {
+		if strings.HasPrefix(segment, "[") {
+			builder.WriteString(segment)
+			continue
+		}
+		if builder.Len() > 0 {
+			builder.WriteByte('.')
+		}
+		builder.WriteString(segment)
+	}
+	return builder.String()
+}
+
+func truncateConfigValue(value string) string {
+	runes := []rune(value)
+	if len(runes) <= maxConfigDiffValueRunes {
+		return value
+	}
+	return string(runes[:maxConfigDiffValueRunes]) + "..."
+}
+
+// ConfigYAMLDiff 返回两份原始 YAML 配置之间的脱敏叶子差异。
+//
+// 使用未展开环境变量的原始 YAML 文本，因此 `${ENV}` 占位符保持原样，敏感字段
+// 统一替换为 [redacted]；结果按路径排序，保证响应/审计可重复。
+func ConfigYAMLDiff(previousRaw, nextRaw []byte) []control.ConfigChange {
+	previous := flattenConfigYAML(previousRaw)
+	next := flattenConfigYAML(nextRaw)
+	if previous == nil || next == nil {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(previous)+len(next))
+	for key := range previous {
+		keys[key] = struct{}{}
+	}
+	for key := range next {
+		keys[key] = struct{}{}
+	}
+	ordered := make([]string, 0, len(keys))
+	for key := range keys {
+		ordered = append(ordered, key)
+	}
+	sort.Strings(ordered)
+
+	var changes []control.ConfigChange
+	for _, path := range ordered {
+		oldLeaf, oldOK := previous[path]
+		newLeaf, newOK := next[path]
+		if oldOK && newOK && oldLeaf.value == newLeaf.value && oldLeaf.sensitive == newLeaf.sensitive {
+			continue
+		}
+		if !oldOK && !newOK {
+			continue
+		}
+		sensitive := (oldOK && oldLeaf.sensitive) || (newOK && newLeaf.sensitive) || IsSensitiveConfigKey(path)
+		change := control.ConfigChange{Path: path}
+		if sensitive {
+			change.Redacted = true
+			if oldOK {
+				change.Previous = configRedactedValue
+			}
+			if newOK {
+				change.Current = configRedactedValue
+			}
+		} else {
+			if oldOK {
+				change.Previous = truncateConfigValue(oldLeaf.value)
+			}
+			if newOK {
+				change.Current = truncateConfigValue(newLeaf.value)
+			}
+		}
+		changes = append(changes, change)
+	}
+	return changes
+}
+
+// CollectConfigSecretsFromYAML 从原始 YAML 中收集敏感字段值（含 ${ENV} 展开后的值）。
+//
+// 用于在配置校验/应用失败时对返回错误与审计日志做兜底脱敏，确保即使错误文本
+// 引用了配置值也不会泄露密钥。
+func CollectConfigSecretsFromYAML(raw []byte) []string {
+	seen := make(map[string]struct{})
+	collectSensitiveLeafValues([]byte(os.ExpandEnv(string(raw))), seen)
+	collectSensitiveLeafValues(raw, seen)
+	return sortedSecretValues(seen)
+}
+
+// CollectConfigSecrets 从已解析的配置中收集敏感字段值。
+func CollectConfigSecrets(cfg *Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	collectSensitiveLeafValues(raw, seen)
+	return sortedSecretValues(seen)
+}
+
+func collectSensitiveLeafValues(raw []byte, seen map[string]struct{}) {
+	leaves := flattenConfigYAML(raw)
+	for _, leaf := range leaves {
+		if leaf.sensitive && leaf.value != "" && leaf.value != configRedactedValue {
+			seen[leaf.value] = struct{}{}
+		}
+	}
+}
+
+func sortedSecretValues(seen map[string]struct{}) []string {
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for secret := range seen {
+		out = append(out, secret)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RedactSecrets 把文本中出现的敏感值替换为 [redacted]（优先匹配较长值）。
+func RedactSecrets(text string, secrets []string) string {
+	if text == "" || len(secrets) == 0 {
+		return text
+	}
+	ordered := make([]string, 0, len(secrets))
+	seen := make(map[string]struct{}, len(secrets))
+	for _, secret := range secrets {
+		if secret == "" || secret == configRedactedValue {
+			continue
+		}
+		if _, ok := seen[secret]; ok {
+			continue
+		}
+		seen[secret] = struct{}{}
+		ordered = append(ordered, secret)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if len(ordered[i]) != len(ordered[j]) {
+			return len(ordered[i]) > len(ordered[j])
+		}
+		return ordered[i] < ordered[j]
+	})
+	for _, secret := range ordered {
+		text = strings.ReplaceAll(text, secret, configRedactedValue)
+	}
+	return text
+}
+
+// sanitizeConfigChanges 对差异做兜底脱敏：即使非敏感字段里出现了旧/新配置的
+// 密钥值，也会被替换并标记 Redacted。
+func sanitizeConfigChanges(changes []control.ConfigChange, secrets []string) []control.ConfigChange {
+	if len(changes) == 0 {
+		return changes
+	}
+	out := make([]control.ConfigChange, len(changes))
+	for i, change := range changes {
+		change.Path = RedactSecrets(change.Path, secrets)
+		if !change.Redacted {
+			previous := RedactSecrets(change.Previous, secrets)
+			current := RedactSecrets(change.Current, secrets)
+			if previous != change.Previous || current != change.Current {
+				change.Redacted = true
+			}
+			change.Previous = previous
+			change.Current = current
+		}
+		out[i] = change
+	}
+	return out
+}

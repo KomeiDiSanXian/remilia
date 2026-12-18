@@ -1,7 +1,8 @@
 // Package control 提供 v2 的 admin HTTP API 与 Prometheus metrics。
 //
 // 读路径暴露账号/租约/积压/健康状态；写路径（#187）只覆盖可安全回滚的运维动作：
-// drain、插件 reload/enable/disable、FSM 会话取消、任务 run/cancel、配置重载。
+// drain、插件 reload/enable/disable、FSM 会话取消、任务 run/cancel、配置重载与
+// 持久化配置写入（#452）。
 // 所有写请求都要通过角色鉴权、可选幂等键与审计落盘，避免 admin 面成为无记录的
 // 第二个副作用源。
 package control
@@ -74,6 +75,11 @@ type Config struct {
 	JobAction func(context.Context, JobRef, JobAction) (JobState, error)
 	// ConfigReload 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/reload。
 	ConfigReload func(context.Context) (ConfigReloadResult, error)
+	// ConfigWrite 可选；非 nil 时提供 owner-only 的 PUT /api/v1/config。
+	// raw 是请求体中的完整 YAML 配置；回调负责校验、原子持久化、备份/回滚与
+	// 热加载，返回脱敏后的结果。校验拒绝用 *OpError{Kind: OpConflict}，持久化
+	// 失败用 OpInternal，取消/超时返回包装后的 context 错误。
+	ConfigWrite func(context.Context, []byte) (ConfigWriteResult, error)
 	// Ready 可选；返回非 nil 时 /readyz 为 503，错误文本写入响应 error 字段。
 	// #267 生产接线会把未就绪账号的 runtime Health reason/last_error 带入错误。
 	Ready func(context.Context) error
@@ -212,6 +218,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.ConfigReload != nil {
 		mux.HandleFunc("POST /api/v1/config/reload", s.configReloadHandler)
+	}
+	if cfg.ConfigWrite != nil {
+		mux.HandleFunc("PUT /api/v1/config", s.configWriteHandler)
 	}
 	if cfg.AuditStore != nil {
 		mux.HandleFunc("GET /api/v1/logs", s.logsHandler)

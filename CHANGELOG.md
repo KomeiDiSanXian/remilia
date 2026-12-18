@@ -75,6 +75,7 @@
 - **跨平台身份图（#234）**：opt-in `identity` 图（租户隔离、CAS、一次性 link code、`/link` 命令、admin bind/unlink/erase、审计），permission/moderation 共享 subject 角色与警告；默认关闭，不影响账号级行为。
 - **交互与回调路由（#235）**：`interaction` token 持久化 + CAS 单次消费、`OnInteraction`/`AwaitChoice`、`builtin/interactions`、Discord/Telegram/QQ/Satori 按钮路径、transport ACK 先于业务处理、文本回退与重放/越权拒绝。
 - **管理写 API（#187）**：RBAC（viewer/operator/owner）、plugin/FSM/job/drain/config reload 端点、`Idempotency-Key` 重放/冲突、审计 JSONL + `/api/v1/logs`、pprof owner 限制；文档记录 headless-first GUI 决策。
+- **配置持久化写入 API（#452）**：owner-only `PUT /api/v1/config` 校验 schema/插件 manifest/ConfigSchema 后原子持久化完整 YAML 配置（同目录临时文件+fsync+rename，保留 `<config>.bak`，校验/应用失败或取消回滚，错误脱敏），通过现有热加载路径应用 `logging.*` 并返回 `applied_sections`/`restart_required` 与脱敏差异；复用 `Idempotency-Key`（记录跨重启重放/冲突）和 `config.write` 审计（响应/审计/fallback 日志不含密钥），与 `POST /api/v1/config/reload`/watcher 串行化；文档更新写 API/管理 API/迁移说明。
 - **AI 路径（#188）**：`ai` 包（OpenAI 兼容/echo provider、工具授权、MCP HTTP、BM25 知识库）、`builtin/ai` `/ai` 命令、messagelog 历史上下文、流式回复、工具调用审计、v1 知识库导入与迁移门禁。
 
 ### 修复
@@ -105,7 +106,7 @@
 - **部署示例**：#258 的 compose/systemd/config.example 修复已合并（#420）；部署示例不再作为残留文档缺口。
 - **真实切换证据**：本地进程级切换演练 PASS；真实平台账号/HA 切换证据尚未记录（#171）。
 - **v1 数据迁移**：permission/ACL/welcome/customcommands/autoresponder 与 AI 知识库 JSON 导入已支持；v1 messagelog 导入已从 #167 拆分为后续 #453（当前需手工导出 JSONL）。
-- **配置管理与 GUI**：admin 已提供只读视图 + RBAC 写 API（插件/FSM/job/drain/owner-only config reload、幂等、审计、`/api/v1/logs`）；持久化配置写入已从 #187 拆分为后续 #452；Dashboard/Desktop/Android GUI 不交付（headless-first 决策，见 `docs/02-user-guides/WRITE_API.md`；原始需求 #187）。
+- **配置管理与 GUI**：admin 已提供只读视图 + RBAC 写 API（插件/FSM/job/drain、owner-only config reload 与 `PUT /api/v1/config` 持久化配置写入 #452、幂等、审计、`/api/v1/logs`）；Dashboard/Desktop/Android GUI 不交付（headless-first 决策，见 `docs/02-user-guides/WRITE_API.md`；原始需求 #187）。
 - **AI**：v2 提供 OpenAI 兼容/echo provider、工具权限、MCP Streamable HTTP、关键词知识库、opt-in 历史与流式；Anthropic provider、MCP stdio、技能/待办/计划/审批、多模态附件与部分 `/ai` 子命令尚未移植（#188 已交付最小路径，缺口见 `docs/04-operations/AI.md`）。
 - **插件运行时**：WASM 已实现（`plugin/wasm` + `plugin/trust`）；process 运行时未实现，`SourceProcess` 被 Manifest 校验拒绝。
 - **平台能力**：Telegram 投票/Ephemeral、Discord Modal/语音/Threads 为两代都缺；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。

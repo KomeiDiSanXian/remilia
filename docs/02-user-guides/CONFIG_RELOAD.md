@@ -1,6 +1,6 @@
 # v2 配置热加载与日志配置
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #179）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #179/#452）
 >
 > 本文说明 v2 的可热加载配置子集、配置监听器语义，以及 `logging.*` 的用法。
 > v1 的 `config.NewWatcher` / `hotreload.Bridge` 不适用于 v2，见
@@ -125,15 +125,26 @@ Bus 订阅，甚至短暂停止命令处理；这属于“受控重载”，需�
 
 读取错误（文件被删除、权限不足）同样只写 `error`，不会让节点退出就绪。
 
-## 6. 运维建议
+## 6. 通过 admin API 写入配置（#452）
+
+除直接编辑文件外，owner 可调用 `PUT /api/v1/config` 提交完整 YAML 配置：服务端用与
+`--check`/监听器相同的 schema、插件 manifest 与插件 ConfigSchema 校验，然后原子
+持久化（临时文件 + fsync + rename，上一份配置保存到 `<config>.bak`），成功时通过同一
+热加载路径应用 `logging.*` 并返回 `applied_sections` / `restart_required`；校验、应用
+失败或取消都会回滚并保留旧配置。写入、手动 `POST /api/v1/config/reload` 与轮询监听
+串行化，幂等/审计/脱敏细节见 [v2 写 API 与 RBAC](WRITE_API.md)。
+
+## 7. 运维建议
 
 - 生产环境用 systemd/compose 托管时开启 `reload.enabled`，并保留 `logging.file`
   便于回溯；`interval` 建议 `2s`~`10s`。
 - 修改配置前先 `--check`；监听器使用相同校验，但 `--check` 能给出更早的反馈。
 - 调整账号/HA/插件配置后仍需滚动重启；`restart_required` 可用于确认差异清单。
 - 失败重试：修好文件后保存即会重新解析，无需重启或手工清理状态。
+- 通过 `PUT /api/v1/config` 写入时建议带 `Idempotency-Key`；响应、审计与日志不包含
+  密钥原文，`<config>.bak` 含旧配置，请按敏感文件保护。
 
-## 7. 故障排查
+## 8. 故障排查
 
 | 现象 | 排查 |
 | --- | --- |

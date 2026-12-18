@@ -33,7 +33,10 @@ type AuditEvent struct {
 	IdempotencyKey string              `json:"idempotency_key,omitempty"`
 	DurationMS     int64               `json:"duration_ms,omitempty"`
 	Error          string              `json:"error,omitempty"`
-	At             time.Time           `json:"at"`
+	// Config 是 config.write 的结构化审计摘要（段名 + 脱敏后的差异）；
+	// 其他写操作为空。不得在其中写入完整配置或未脱敏的敏感值。
+	Config *ConfigAudit `json:"config,omitempty"`
+	At     time.Time    `json:"at"`
 }
 
 // 审计结果取值。
@@ -294,6 +297,29 @@ func (s *Server) redactEvent(event *AuditEvent) {
 		event.Account.Tenant = redactValue(event.Account.Tenant, rule.Token)
 		event.Account.Platform = redactValue(event.Account.Platform, rule.Token)
 		event.Account.Account = redactValue(event.Account.Account, rule.Token)
+		if event.Config != nil {
+			redactConfigAudit(event.Config, rule.Token)
+		}
+	}
+}
+
+func redactConfigAudit(audit *ConfigAudit, secret string) {
+	if audit == nil || secret == "" {
+		return
+	}
+	for i := range audit.ChangedSections {
+		audit.ChangedSections[i] = redactValue(audit.ChangedSections[i], secret)
+	}
+	for i := range audit.AppliedSections {
+		audit.AppliedSections[i] = redactValue(audit.AppliedSections[i], secret)
+	}
+	for i := range audit.RestartRequired {
+		audit.RestartRequired[i] = redactValue(audit.RestartRequired[i], secret)
+	}
+	for i := range audit.Changes {
+		audit.Changes[i].Path = redactValue(audit.Changes[i].Path, secret)
+		audit.Changes[i].Previous = redactValue(audit.Changes[i].Previous, secret)
+		audit.Changes[i].Current = redactValue(audit.Changes[i].Current, secret)
 	}
 }
 

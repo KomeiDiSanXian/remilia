@@ -28,8 +28,9 @@
    - v1 外部权限 Provider 未移植；自定义角色/等级/授权与 importer 已覆盖常见场景；
    - v1 messagelog 导入未包含在 `remilia-import` 中（需手工导出 JSONL；相关 scope 决定见 #167）；
    - process 插件运行时未实现（`SourceProcess` 被 Manifest 校验拒绝）；WASM 已实现；
-   - Dashboard/Desktop/Android GUI 不交付（headless-first 决策）；持久化配置写入未实现，
-     当前配置管理为 owner-only `POST /api/v1/config/reload`（仅 `logging.*` 热加载子集）；
+   - Dashboard/Desktop/Android GUI 不交付（headless-first 决策）；配置管理由 owner-only
+     `PUT /api/v1/config`（#452：原子持久化/备份/回滚/脱敏审计）与 `POST /api/v1/config/reload`
+     （仅 `logging.*` 热加载子集）提供；
    - Telegram 投票/Ephemeral、Discord Modal/语音/Threads 等属于两代都缺的平台能力；
    - 真实平台账号/HA 切换演练证据尚未记录（#171）。
 4. **性能**：当前 HEAD 的引擎与 FSM/state 复测见 05-performance 的 POST_244 与 FSM_STATE；
@@ -54,7 +55,7 @@
 | 审计 | auditlog SQLite/JSONL、结构化查询/导出/保留、管理动作审计 | ✅ 对齐 |
 | moderation / welcome / ratelimit / 规则命令 | 警告/清理/kick --ban；欢迎/告别/global/会话覆盖；`/rl`；`/cmd`、`/auto` 变量/模式/冷却/持久化 | ✅ 对齐 |
 | 可观测/配置 | Prometheus、OTel tracing、受保护 pprof、coredump、`logging.*` 热加载、doctor | ✅ 对齐 |
-| 控制面 | 只读视图 + RBAC（viewer/operator/owner）写端点、幂等、审计、`/api/v1/logs`、headless GUI 决策 | ✅ 对齐；无 GUI/持久化配置写入 |
+| 控制面 | 只读视图 + RBAC（viewer/operator/owner）写端点、持久化配置写入（#452）、幂等、审计、`/api/v1/logs`、headless GUI 决策 | ✅ 对齐；无 GUI |
 | AI/MCP/KB | `ai` 框架包 + `builtin/ai`：OpenAI 兼容/echo、工具权限、MCP HTTP、state/filestore 关键词 KB、opt-in 历史、流式 | ✅ 新最小路径；v1 高级功能部分缺口 |
 | 数据迁移 | permission/ACL/welcome/customcommands/autoresponder + KB JSON Import；v1 messagelog 导入未包含 | ⚠️ 按账号评估 |
 | 发布/部署 | GoReleaser/Docker/systemd/版本双线/runbook；当前尚无 v2 正式 tag | ✅ 流水线就绪 |
@@ -67,7 +68,7 @@
 | 外部权限 Provider | 支持 owner/admin/trusted、自定义角色/等级、`/perm grant`、群角色与 importer；v1 Provider 未移植 | 依赖外部权限源的账号需映射到角色/授权 |
 | messagelog v1 导入 | 查询/统计/附件/保留已实现；`remilia-import` 未包含 messagelog 导入，可手工导出 JSONL（#167 scope 决定） | 历史数据需人工迁移 |
 | process 插件运行时 | `SourceProcess` 被 Manifest 校验拒绝；外部插件使用 `plugin/wasm`（wazero）+ `plugins.trust` | v1 进程插件需改写为 WASM 或原生插件 |
-| GUI / 配置写入 | headless-first 决策（不交付 Dashboard/Desktop/Android）；持久化配置写入未实现，owner 可热加载 `logging.*`（[写 API](../02-user-guides/WRITE_API.md)） | GUI 依赖方按 WRITE_API 脚本化迁移 |
+| GUI / 配置写入 | GUI 采用 headless-first 决策（不交付 Dashboard/Desktop/Android）；配置写入由 owner-only `PUT /api/v1/config` 提供（原子持久化/备份/回滚/重启报告，`logging.*` 热加载，[写 API](../02-user-guides/WRITE_API.md)） | GUI 依赖方按 WRITE_API 脚本化迁移；配置可用写 API 或脚本化管理 |
 | 平台两代都缺 | Telegram 投票/Ephemeral、Discord Modal/语音/Threads、QQ 频道本地图片/文件（仅图片 URL）等 | 属平台限制，非 v1→v2 回归；见 [44 能力矩阵](44-capability-matrix.md) |
 | 真实切换证据 | 本地进程级演练 PASS；真实平台账号/HA 演练待记录（#171） | 切换前需按 [V2_CUTOVER_DRILL](../02-user-guides/V2_CUTOVER_DRILL.md) 记录证据 |
 | 发布 tag | 发布流水线与 runbook 已就绪；当前无 `remilia-v2.0.0` tag | 现阶段从源码运行 |
@@ -103,7 +104,8 @@
   角色/ACL、常见管理插件、FSM、scheduler/job、sqlite/Redis state；不依赖 v1 外部权限 Provider、
   v1 messagelog 历史导入、process 插件或未移植 AI 高级能力的账号。
 - **需先确认**：使用 AI 高级能力的账号（先过 [AI 迁移闸门](../04-operations/AI.md)）、使用
-  GUI/配置写入的运维流程（按 [写 API](../02-user-guides/WRITE_API.md) headless 迁移）、依赖
+  GUI 的运维流程（配置管理改用 owner-only 写 API/脚本，按
+  [写 API](../02-user-guides/WRITE_API.md) headless 迁移）、依赖
   v1 进程插件的账号（改写为 WASM/原生插件）。
 - **硬约束**：同一账号不得 v1/v2 双跑；v2 数据目录必须与 v1 `data/` 分离；v2 是 at-least-once，
   重复回复窗口需接受；真实账号切换前按 `V2_CUTOVER_DRILL.md` 记录证据。

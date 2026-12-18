@@ -188,16 +188,17 @@ type ConfigReloadResult struct {
 
 // MutationResponse 是所有写端点的统一响应信封。
 type MutationResponse struct {
-	Action    string              `json:"action"`
-	Target    string              `json:"target,omitempty"`
-	Actor     string              `json:"actor"`
-	Role      Role                `json:"role"`
-	RequestID string              `json:"request_id"`
-	Plugin    *PluginState        `json:"plugin,omitempty"`
-	FSM       *FSMCancelResult    `json:"fsm,omitempty"`
-	Job       *JobState           `json:"job,omitempty"`
-	Config    *ConfigReloadResult `json:"config,omitempty"`
-	Error     string              `json:"error,omitempty"`
+	Action      string              `json:"action"`
+	Target      string              `json:"target,omitempty"`
+	Actor       string              `json:"actor"`
+	Role        Role                `json:"role"`
+	RequestID   string              `json:"request_id"`
+	Plugin      *PluginState        `json:"plugin,omitempty"`
+	FSM         *FSMCancelResult    `json:"fsm,omitempty"`
+	Job         *JobState           `json:"job,omitempty"`
+	Config      *ConfigReloadResult `json:"config,omitempty"`
+	ConfigWrite *ConfigWriteResult  `json:"config_write,omitempty"`
+	Error       string              `json:"error,omitempty"`
 }
 
 // mutation 描述一次写请求的执行与审计语义。
@@ -212,6 +213,9 @@ type mutation struct {
 	Run func(ctx context.Context, r *http.Request, actor Actor, requestID string) (int, any, error)
 	// AuditResult 可覆盖默认的 success/failure/conflict/timeout/denied 映射。
 	AuditResult func(status int, err error) string
+	// AuditExtra 可选；在业务执行结束、审计落盘前补充结构化字段（例如
+	// config.write 的脱敏差异摘要）。403/幂等冲突等未进入 Run 的路径不会调用。
+	AuditExtra func(event *AuditEvent, status int, err error)
 }
 
 type keyLock struct {
@@ -365,6 +369,9 @@ func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutat
 	}
 	if opErr != nil {
 		event.Error = opErr.Error()
+	}
+	if m.AuditExtra != nil {
+		m.AuditExtra(&event, status, opErr)
 	}
 	s.audit(event)
 
