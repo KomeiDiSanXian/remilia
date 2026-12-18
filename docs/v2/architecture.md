@@ -1,6 +1,6 @@
 # v2 架构总览
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时、spool、outbox 和 state；同一账号在任一时刻只由一个持有 lease 的节点消费。本文覆盖当前 `go list ./...` 中的主要包与事件/效果/运维路径；实现细节以源码为准。
 
@@ -23,17 +23,18 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 | `egress` | 出站事件/效果订阅：版本化 `Envelope`、过滤、HMAC+timestamp 签名、重试与 JSONL DLQ；`egress/redis` 可选 Redis Stream sink |
 | `connector` | 非平台入站连接器 SDK：`Source` 契约/错误分类/状态、`Codec` 包装、模板映射、`conformance` 一致性套件；`connector/webhook`（HMAC+timestamp 签名 webhook）与 `connector/poll`（RSS/Atom 条件轮询，ETag/Last-Modified、退避与持久游标） |
 | `observability` | OpenTelemetry OTLP/HTTP tracing、span/属性辅助、受保护 pprof 与 coredump dump hook（Prometheus 仍由 `control` 暴露） |
-| `doctor` | 启动前只读自检（10 项检查：config/data-dir/state/lease/spool/outbox/admin/platform-credentials/plugins/clock-skew）与 JSON 报告 |
+| `doctor` | 启动前只读自检（11 项检查：config/data-dir/state/lease/spool/outbox/admin/platform-credentials/plugins/plugin-installations/clock-skew）与 JSON 报告 |
 | `ai` | 框架级 AI 原语：`Provider`（echo/OpenAI 兼容）、`Tool`/`Registry`（权限检查）、`MCPClient`（Streamable HTTP）、`KnowledgeBase`（state 关键词 BM25 近似） |
 | `plugin` | `Manifest`/`Descriptor`/`Registry`/`Scope`/`Host`/`Context`、`ConfigSchema`/`ValidateConfig`、`Deps`/`OptionalDeps`、`Bus`、`Reload`、Leader、依赖 generation/revision |
 | `plugin/wasm` | wazero 沙箱运行时：JSON ABI（`alloc`/`handle`）、`remilia_host.host_log|host_now`、内存/超时/响应/模块大小限制、事件桥接、`external_plugins` |
 | `plugin/trust` | 插件供应链：`plugin.lock`、manifest/artifact sha256、ed25519 签名、密钥撤销、`require_signature`、CI `pluginlint` 漂移校验 |
+| `plugin/pkgmgr` | 插件包管理器：本地/HTTPS 注册表 schema 1、semver/通道解析、签名/校验和/归档安全、事务 journal 原子提交/恢复、有界回滚、离线 verify/list/outdated、审计与 SBOM（#427） |
 | `control` | admin HTTP API：只读视图（accounts/leases/shards/connectors/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload/config write）、幂等、审计、pprof（owner） |
 | `dlq` | handler 失败持久化死信日志（JSONL） |
 | `chaos` | drain/接管等故障注入测试辅助 |
 | `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring |
 | `internal/jsonx` / `internal/logbuf` / `internal/replay` / `internal/ttlmap` | JSON v2 封装、日志环形缓冲、离线回放报告/diff、TTL map |
-| `cmd/remilia` | 发行版入口：`--check`、`doctor`、`drain`、`--version`、服务启动与信号处理 |
+| `cmd/remilia` | 发行版入口：`--check`、`doctor`、`drain`、`plugin`（安装/更新/回滚/移除/列表/过期/离线校验/恢复）、`--version`、服务启动与信号处理 |
 | `cmd/remilia-dlq` / `cmd/remilia-import` / `cmd/remilia-replay` | DLQ 列表/重放、v1 数据导入、离线历史回放与基线 diff |
 | `cmd/plugin-sign` / `cmd/transport-matrix` / `tools/pluginlint` | 插件签名/验签、能力矩阵生成与校验、插件 Manifest/状态/锁文件 lint |
 
@@ -109,11 +110,12 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 - 插件通过 `plugin.Context` 访问 Engine/State/Emitter/FSM/Scheduler/I18n/Config/Logger/Bus/Audit/Services；`Services` 包含账号 `platform` 适配器、版本/退出/离线标记、节点级 `media`，以及依赖插件导出的 `identity`/`interactions`/`messagelog`/`jobs` 等服务。
 - 原生 Go 插件为编译期链接、同进程可信代码；外部代码通过 `plugin/wasm` 在 wazero 纯 Go 沙箱运行：JSON ABI `alloc`/`handle`、`remilia_host.host_log|host_now`、默认 256 页内存/5s 超时/1MiB 响应/50MiB 模块限制、拒绝 WASI/其他导入；`external_plugins` 在 Setup 时注册 engine matcher，效果只能发到触发事件的会话；`SourceProcess` 被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）。
 - `plugin/trust`：`plugin.lock` 固定 name/version/source/manifest_sha256/artifact_sha256；外部插件 ed25519 签名，`plugins.trust` 配置 keys/revoked/lockfile/require_signature；撤销优先；`Registry.Verify` 在加载 WASM 前校验；`cmd/plugin-sign` 与 `tools/pluginlint -lockfile` 维护 lockfile/CI 漂移。
+- `plugin/pkgmgr`（#427）：`remilia plugin` 从本地目录或 HTTPS 注册表索引（schema 1）解析 semver/通道并校验签名/校验和/安全归档；经 `transaction.json` journal 原子提交/回滚 artifact、manifest、`external_plugins`、lockfile 与状态；`--check`/启动恢复挂起事务并拒绝漂移，doctor 新增只读 `plugin-installations` 检查；详见 [插件包管理器](../06-plugins/PACKAGE_MANAGER.md)。
 
 ## 7. 可观测性、doctor 与控制面
 
 - **Tracing/pprof/coredump（#233）**：`observability.Setup` 按配置安装 OTLP/HTTP exporter；未启用时 helper 走 no-op。span 链：`spool.append → event.ingest → engine.process → effect.emit → outbox.send`，属性含 event/effect/account 与 dedup key；`Event.TraceID` 跨持久化关联。pprof 默认关闭，挂 admin listener 时要求 owner token，独立 listener 需 token；coredump 在 SIGQUIT/SIGABRT 写 goroutine/heap dump（Windows 仅 Interrupt）。
-- **doctor（#232）**：`remilia doctor [--json] [--online] [--account] [--timeout]` 与 `GET /api/v1/doctor`（operator/owner）；10 项独立只读检查、脱敏输出、稳定 JSON、fail 退出码 1；`/api/v1/doctor` 有 fail 时返回 503。
+- **doctor（#232）**：`remilia doctor [--json] [--online] [--account] [--timeout]` 与 `GET /api/v1/doctor`（operator/owner）；11 项独立只读检查（含 `plugin-installations` 外部插件安装健康）、脱敏输出、稳定 JSON、fail 退出码 1；`/api/v1/doctor` 有 fail 时返回 503。
 - **control admin API**：`/healthz`（存活 + `config_reload`）、`/readyz`（持有账号健康 + stale 依赖，未就绪 503）；只读视图 `/api/v1/accounts|leases|shards|logs`、`/metrics`（Prometheus）；RBAC admin write API（viewer/operator/owner）：插件 reload/enable/disable、FSM 取消、job run/cancel、账号 drain、owner-only `POST /api/v1/config/reload`（仅 `logging.*` 热加载子集）与 `PUT /api/v1/config`（#452：schema/插件校验 + 原子持久化/`<config>.bak` 备份/失败回滚 + 脱敏差异与 `restart_required`，与 reload 串行化），带 `Idempotency-Key`、JSONL 审计、`X-Request-Id` 与脱敏；`/debug/pprof/` 仅 owner。Dashboard/Desktop/Android GUI 不交付（headless-first 决策），配置管理由写 API 提供。
 - **配置热加载（#179）**：`reload.enabled` 轮询 + 防抖；只有 `logging.*` 可热加载，其余段变化在 `/healthz` 的 `restart_required` 中列出；失败保留旧配置且不影响 `/readyz`。`PUT /api/v1/config` 复用同一校验/应用路径并原子替换配置文件。
 
@@ -137,4 +139,4 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 - [40 — v1/v2 功能对齐审计](../notes/40-v1-v2-parity-audit.md)
 - [41 — v2 版本模型](../notes/41-v2-versioning.md)
 - [42 — 历史回放](../notes/42-v2-replay.md)、[43 — 出站流式](../notes/43-outbound-streaming.md)、[44 — 能力矩阵](../notes/44-capability-matrix.md)、[45 — drain/placement](../notes/45-v2-drain-placement.md)
-- [v2 插件开发指南](plugin-development.md)、[WASM 运行时](../06-plugins/WASM_RUNTIME.md)、[插件供应链](../06-plugins/SUPPLY_CHAIN.md)
+- [v2 插件开发指南](plugin-development.md)、[WASM 运行时](../06-plugins/WASM_RUNTIME.md)、[插件供应链](../06-plugins/SUPPLY_CHAIN.md)、[插件包管理器](../06-plugins/PACKAGE_MANAGER.md)

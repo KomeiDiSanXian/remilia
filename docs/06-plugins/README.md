@@ -1,6 +1,6 @@
 # 插件文档
 
-> **状态：当前索引**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前索引**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 ## v2 当前文档
 
@@ -11,6 +11,7 @@
 - [v2 命令系统](../v2/command-system.md) — Definition/Argument/Bind/Validated/Parse/OnDefinition/权限/帮助
 - [v2 内置插件](../v2/builtin-plugins.md) — 当前 29 个 builtin 插件（命令/配置/源码链接）
 - [插件供应链：lockfile、签名与信任策略](SUPPLY_CHAIN.md) — builtin 豁免、外部插件签名、密钥轮换与 CI 校验
+- [插件包管理器与注册表 CLI](PACKAGE_MANAGER.md) — `remilia plugin` 安装/更新/回滚/验证、注册表 schema 1、事务恢复与审计（#427）
 
 ## v1 历史文档（不适用于 v2）
 

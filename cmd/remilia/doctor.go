@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -170,12 +171,33 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 			Username: cfg.HA.Lease.Username,
 			Password: cfg.HA.Lease.Password,
 		},
-		Admin:   doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
-		Plugins: cfg.Plugins,
+		Admin:          doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
+		Plugins:        cfg.Plugins,
+		PluginPackages: inspectPluginPackages(cfg, path),
 	}
 	for _, account := range cfg.Accounts {
 		out.Accounts = append(out.Accounts, projectDoctorAccount(cfg, account))
 		out.Secrets = append(out.Secrets, connectorSecrets(account)...)
+	}
+	out.Secrets = append(out.Secrets, pluginRegistrySecrets(cfg)...)
+	return out
+}
+
+// pluginRegistrySecrets 收集注册表 token_env 指向的环境变量值，供 doctor
+// 统一脱敏输出使用（值本身不写入报告）。
+func pluginRegistrySecrets(cfg *Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var out []string
+	for _, source := range cfg.PluginRegistry.Sources {
+		env := strings.TrimSpace(source.TokenEnv)
+		if env == "" {
+			continue
+		}
+		if value, ok := os.LookupEnv(env); ok && strings.TrimSpace(value) != "" {
+			out = append(out, strings.TrimSpace(value))
+		}
 	}
 	return out
 }

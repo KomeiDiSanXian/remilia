@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/pkgmgr"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/wasm"
 )
 
@@ -15,7 +16,7 @@ import (
 //
 // 配置 plugins.trust 时必须把它改成签名时使用的版本，否则 lockfile 的
 // version drift 检查会失败。
-const DefaultExternalPluginVersion = "0.0.0"
+const DefaultExternalPluginVersion = pkgmgr.DefaultExternalPluginVersion
 
 // RegisterExternalPlugins 编译并注册 external_plugins 声明的 WASM 插件。
 //
@@ -41,14 +42,15 @@ func (c *Config) RegisterExternalPlugins(registry *plugin.Registry, logger *slog
 		if _, err := os.Stat(path); err != nil {
 			return fmt.Errorf("config: external plugin %q: wasm module %s is not readable: %w (build the module or fix external_plugins[].path)", name, path, err)
 		}
-		manifest := plugin.Manifest{
-			APIVersion: wasm.APIVersion,
-			Name:       name,
-			Version:    externalVersion(ep.Version),
-			Scope:      externalScope(ep.Scope),
-			Source:     plugin.SourceWASM,
-			Isolation:  plugin.IsolationSandbox,
-		}
+		// 与包管理器使用同一 manifest 构造函数，保证安装后的 lockfile
+		// manifest 哈希在启动加载时仍然一致（#427）。
+		manifest := pkgmgr.RuntimeManifest(pkgmgr.ExternalPlugin{
+			Name:    name,
+			Path:    path,
+			Version: ep.Version,
+			Scope:   ep.Scope,
+			Events:  ep.Events,
+		})
 		kinds, err := wasm.ParseEventKinds(ep.Events)
 		if err != nil {
 			return fmt.Errorf("config: external_plugins[%d] (%s): %w", i, name, err)
@@ -78,8 +80,8 @@ func (c *Config) validateExternalPlugins() error {
 		if strings.TrimSpace(ep.Path) == "" {
 			return fmt.Errorf("config: external_plugins[%d] (%s): path is required", i, name)
 		}
-		if name == "trust" {
-			return fmt.Errorf("config: external_plugins[%d]: %q is reserved for plugins.trust", i, name)
+		if name == "trust" || name == "registry" {
+			return fmt.Errorf("config: external_plugins[%d]: %q is reserved for plugins.%s", i, name, name)
 		}
 		if _, dup := seen[name]; dup {
 			return fmt.Errorf("config: external_plugins[%d]: duplicate plugin name %q", i, name)

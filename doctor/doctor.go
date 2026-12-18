@@ -126,9 +126,22 @@ type Config struct {
 	Outbox  OutboxBackend
 	Admin   AdminConfig
 	Plugins map[string]map[string]any
+	// PluginPackages 是包管理器/外部插件安装健康投影（#427）。
+	PluginPackages []PluginPackage
 	// Secrets 是调用方投影的额外敏感值（如连接器 secret/凭据头值），报告输出前统一脱敏。
 	Secrets  []string
 	Accounts []Account
+}
+
+// PluginPackage 是外部插件安装健康条目（#427）。
+type PluginPackage struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Managed bool   `json:"managed"`
+	Status  string `json:"status"` // ok | fail | manual
+	Message string `json:"message,omitempty"`
 }
 
 // StateBackend 是状态存储配置。
@@ -353,6 +366,7 @@ func (s *session) checks() []checkSpec {
 		{"admin", s.checkAdmin},
 		{"platform-credentials", s.checkCredentials},
 		{"plugins", s.checkPlugins},
+		{"plugin-installations", s.checkPluginInstallations},
 		{"clock-skew", s.checkClockSkew},
 	}
 }
