@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +103,7 @@ func (r *Router) AwaitChoice(c *engine.Context, mgr *fsm.Manager, machine string
 			return nil, fmt.Errorf("interaction: begin session %q: %w", machine, err)
 		}
 	}
+	prevRaw, hadPrev := sess.Get(pendingChoiceKey)
 	ev := c.Event()
 	tokens := make([]string, 0, len(opts.Options))
 	labels := make([]string, 0, len(opts.Options))
@@ -129,20 +131,25 @@ func (r *Router) AwaitChoice(c *engine.Context, mgr *fsm.Manager, machine string
 			return ic.Reply(event.Segment{Type: event.SegmentText, Text: "已选择：" + label})
 		})
 		if err != nil {
-			for _, registered := range tokens {
-				r.Unregister(registered)
-			}
-			return nil, err
+			cleanupErr := r.rollbackTokens(ctx, tokens)
+			return nil, errors.Join(err, cleanupErr)
 		}
 		tokens = append(tokens, token)
 	}
 	raw, err := jsonx.Marshal(pendingChoice{Options: opts.Options, Tokens: tokens})
 	if err != nil {
-		return nil, fmt.Errorf("interaction: encode pending choice: %w", err)
+		cleanupErr := r.rollbackTokens(ctx, tokens)
+		return nil, errors.Join(fmt.Errorf("interaction: encode pending choice: %w", err), cleanupErr)
 	}
 	sess.Set(pendingChoiceKey, string(raw))
 	if err := mgr.Save(ctx, sess); err != nil {
-		return nil, fmt.Errorf("interaction: save pending choice: %w", err)
+		if hadPrev {
+			sess.Set(pendingChoiceKey, prevRaw)
+		} else {
+			delete(sess.Data, pendingChoiceKey)
+		}
+		cleanupErr := r.rollbackTokens(ctx, tokens)
+		return nil, errors.Join(fmt.Errorf("interaction: save pending choice: %w", err), cleanupErr)
 	}
 	msg := effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: choicePrompt(opts.Prompt, labels)}}}
 	if opts.Buttons {
@@ -156,10 +163,18 @@ func (r *Router) AwaitChoice(c *engine.Context, mgr *fsm.Manager, machine string
 		}
 	}
 	if err := c.Emit(effect.ActionSend, msg); err != nil {
-		for _, token := range tokens {
-			r.Unregister(token)
+		cleanupErr := r.rollbackTokens(ctx, tokens)
+		restoreCtx := context.WithoutCancel(ctx)
+		if hadPrev {
+			sess.Set(pendingChoiceKey, prevRaw)
+		} else {
+			delete(sess.Data, pendingChoiceKey)
 		}
-		return nil, err
+		rollbackErr := mgr.Save(restoreCtx, sess)
+		if rollbackErr != nil {
+			rollbackErr = fmt.Errorf("interaction: rollback pending choice: %w", rollbackErr)
+		}
+		return nil, errors.Join(err, cleanupErr, rollbackErr)
 	}
 	return tokens, nil
 }
@@ -196,12 +211,8 @@ func ApplyTextChoice(ctx context.Context, mgr *fsm.Manager, sess *fsm.Session, t
 	if !ok {
 		return "", false, nil
 	}
-	encoded, ok := raw.(string)
-	if !ok || encoded == "" {
-		return "", false, nil
-	}
-	var pending pendingChoice
-	if err := jsonx.Unmarshal([]byte(encoded), &pending); err != nil || len(pending.Options) == 0 {
+	pending, ok := decodePendingChoice(raw)
+	if !ok {
 		return "", false, nil
 	}
 	text = strings.TrimSpace(text)
@@ -212,11 +223,19 @@ func ApplyTextChoice(ctx context.Context, mgr *fsm.Manager, sess *fsm.Session, t
 	if !ok {
 		return "", false, nil
 	}
-	sess.State = chosen.Value
-	delete(sess.Data, pendingChoiceKey)
-	if err := mgr.Save(ctx, sess); err != nil {
+	// 先保存副本，Save 成功后再更新调用方持有的会话视图，避免持久化失败时
+	// 内存中的 sess 已被半提交修改。
+	next := *sess
+	next.Data = make(map[string]any, len(sess.Data))
+	maps.Copy(next.Data, sess.Data)
+	next.State = chosen.Value
+	delete(next.Data, pendingChoiceKey)
+	if err := mgr.Save(ctx, &next); err != nil {
 		return "", false, err
 	}
+	sess.State = next.State
+	sess.UpdatedAt = next.UpdatedAt
+	sess.Data = next.Data
 	return chosen.Value, true, nil
 }
 
@@ -229,15 +248,30 @@ func PendingChoices(sess *fsm.Session) ([]Choice, bool) {
 	if !ok {
 		return nil, false
 	}
-	encoded, ok := raw.(string)
-	if !ok || encoded == "" {
-		return nil, false
-	}
-	var pending pendingChoice
-	if err := jsonx.Unmarshal([]byte(encoded), &pending); err != nil || len(pending.Options) == 0 {
+	pending, ok := decodePendingChoice(raw)
+	if !ok {
 		return nil, false
 	}
 	return append([]Choice(nil), pending.Options...), true
+}
+
+// decodePendingChoice 解析并校验会话中的待选数据；损坏、类型不符、空列表或
+// 含空白 Value 的记录都按“没有待选项”处理，避免损坏会话把状态推进成空值。
+func decodePendingChoice(raw any) (pendingChoice, bool) {
+	encoded, ok := raw.(string)
+	if !ok || encoded == "" {
+		return pendingChoice{}, false
+	}
+	var pending pendingChoice
+	if err := jsonx.Unmarshal([]byte(encoded), &pending); err != nil || len(pending.Options) == 0 {
+		return pendingChoice{}, false
+	}
+	for _, option := range pending.Options {
+		if strings.TrimSpace(option.Value) == "" {
+			return pendingChoice{}, false
+		}
+	}
+	return pending, true
 }
 
 // SupportsButtons 报告插件上下文里的平台适配器是否声明了按钮能力。

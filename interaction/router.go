@@ -189,6 +189,12 @@ func (r *Router) RegisterInteraction(ctx context.Context, ev event.Event, spec e
 		Expires:   r.now().Add(ttl),
 		SingleUse: spec.SingleUse,
 	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return "", errors.New("interaction: router is closed")
+	}
 	stored, err := r.registry.Register(ctx, rec)
 	if err != nil {
 		return "", err
@@ -196,12 +202,35 @@ func (r *Router) RegisterInteraction(ctx context.Context, ev event.Event, spec e
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
+		// 持久化期间 Router 被关闭：回滚已写入的 token，避免留下无 handler 的孤儿记录。
+		rollbackErr := r.registry.Delete(context.WithoutCancel(ctx), stored.Token)
+		if rollbackErr != nil {
+			return "", errors.Join(errors.New("interaction: router is closed"),
+				fmt.Errorf("interaction: rollback closed registration: %w", rollbackErr))
+		}
 		return "", errors.New("interaction: router is closed")
 	}
 	r.handlers[stored.Token] = handlerEntry{handler: Handler(h), expires: stored.Expires}
 	r.sweepLocked(r.now())
 	r.mu.Unlock()
 	return stored.Token, nil
+}
+
+// rollbackTokens 撤销一组刚注册但尚未对外发出的交互 token：同时移除进程内
+// handler 并删除持久化记录，避免失败路径留下可被命中的孤儿回调。
+func (r *Router) rollbackTokens(ctx context.Context, tokens []string) error {
+	if r == nil || len(tokens) == 0 {
+		return nil
+	}
+	cleanupCtx := context.WithoutCancel(ctx)
+	var errs []error
+	for _, token := range tokens {
+		r.Unregister(token)
+		if err := r.registry.Delete(cleanupCtx, token); err != nil {
+			errs = append(errs, fmt.Errorf("interaction: rollback token %s: %w", token, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // DispatchInteraction 实现 engine.InteractionService。

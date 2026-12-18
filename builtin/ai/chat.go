@@ -116,7 +116,7 @@ func (p *Plugin) historyMessages(c *engine.Context) []coreai.Message {
 	entries, err := source.RecentHistory(c.Context(), ev.Chat.ID, p.historyLimit)
 	if err != nil {
 		if p.logger != nil {
-			p.logger.Warn("ai: load message history failed", "chat", ev.Chat.ID, "error", err)
+			p.logger.Warn("ai: load message history failed", "chat", ev.Chat.ID, "error", p.redactError(err))
 		}
 		return nil
 	}
@@ -183,10 +183,11 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 	for round := 0; ; round++ {
 		resp, err := p.complete(c.Context(), c, req, fmt.Sprintf("ai-%d", round))
 		if err != nil {
+			redactedErr := p.redactError(err)
 			if p.logger != nil {
-				p.logger.Warn("ai: provider call failed", "provider", p.providerName, "error", err)
+				p.logger.Warn("ai: provider call failed", "provider", p.providerName, "error", redactedErr)
 			}
-			return p.replyText(c, "AI 调用失败："+err.Error())
+			return p.replyText(c, "AI 调用失败："+redactedErr)
 		}
 		if len(resp.Message.ToolCalls) == 0 {
 			return p.replyMarkdown(c, resp.Message.Content)
@@ -211,7 +212,7 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 			}
 			output, execErr := p.registry.Execute(c.Context(), call.Name, call.Arguments, authorizer)
 			status := "ok"
-			content := output
+			content := p.redact(output)
 			switch {
 			case execErr == nil:
 			case errors.Is(execErr, coreai.ErrToolDenied):
@@ -219,7 +220,7 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 				content = "工具调用被拒绝：当前用户没有所需权限，工具未执行。"
 			default:
 				status = "error"
-				content = "工具执行失败：" + execErr.Error()
+				content = p.redact("工具执行失败：" + execErr.Error())
 			}
 			p.auditTool(c, call, status, execErr)
 			req.Messages = append(req.Messages, coreai.Message{
@@ -239,7 +240,12 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 // Stream 能力时直接走 Chat，把整条回复作为普通消息发送。
 func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Request, id string) (coreai.Response, error) {
 	if !p.stream || !p.streamSupported {
-		return p.provider.Chat(ctx, req)
+		resp, err := p.provider.Chat(ctx, req)
+		if err != nil {
+			return coreai.Response{}, err
+		}
+		resp.Message.Content = p.redact(resp.Message.Content)
+		return resp, nil
 	}
 	var text strings.Builder
 	seq := 0
@@ -247,7 +253,7 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 	err := p.provider.Stream(ctx, req, func(delta coreai.Delta) error {
 		if delta.Content != "" {
 			text.WriteString(delta.Content)
-			if err := c.Stream(id, seq, false, text.String()); err != nil {
+			if err := c.Stream(id, seq, false, p.redact(text.String())); err != nil {
 				return err
 			}
 			seq++
@@ -264,18 +270,18 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 		return coreai.Response{}, err
 	}
 	resp.Message.Role = coreai.RoleAssistant
-	resp.Message.Content = text.String()
+	resp.Message.Content = p.redact(text.String())
 	resp.Model = req.Model
 	if len(resp.Message.ToolCalls) == 0 {
 		if seq == 0 {
 			text.WriteString("（模型没有返回内容）")
 		}
-		if err := c.Stream(id, seq, true, text.String()); err != nil {
+		if err := c.Stream(id, seq, true, p.redact(text.String())); err != nil {
 			return coreai.Response{}, err
 		}
 	} else if seq > 0 {
 		// 模型同时给了正文与工具调用：先结束本条流，下一轮使用新的流 ID。
-		if err := c.Stream(id, seq, true, text.String()); err != nil {
+		if err := c.Stream(id, seq, true, p.redact(text.String())); err != nil {
 			return coreai.Response{}, err
 		}
 	}
@@ -287,9 +293,9 @@ func (p *Plugin) auditTool(c *engine.Context, call coreai.ToolCall, status strin
 		return
 	}
 	ev := c.Event()
-	meta := map[string]any{"tool": call.Name, "status": status}
+	meta := map[string]any{"tool": p.redact(call.Name), "status": status}
 	if execErr != nil {
-		meta["error"] = execErr.Error()
+		meta["error"] = p.redactError(execErr)
 	}
 	p.audit(plugin.AuditRecord{
 		Time:    time.Now().UTC(),

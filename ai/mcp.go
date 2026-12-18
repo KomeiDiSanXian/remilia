@@ -105,7 +105,7 @@ func NewMCPClient(cfg MCPConfig) (*MCPClient, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = newEndpointHTTPClient(timeout, cfg.AllowInsecureHTTP)
 	}
 	clientName := strings.TrimSpace(cfg.ClientName)
 	if clientName == "" {
@@ -612,7 +612,7 @@ func decodeSSEResponse(r io.Reader, id int64) (jsonx.RawMessage, error) {
 		return result, nil
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, err)
 	}
 	return nil, fmt.Errorf("%w: sse stream ended without response %d", ErrMCPProtocol, id)
 }

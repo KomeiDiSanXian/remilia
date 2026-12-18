@@ -28,6 +28,8 @@ type fixtureOptions struct {
 	badHandleSig bool
 	// badRespPtr 让 handle 返回越界指针，用于验证内存边界检查。
 	badRespPtr bool
+	// badLogPtr 让 host_log 传入越界地址，用于验证宿主函数内存边界检查。
+	badLogPtr  bool
 	trap       bool
 	loop       bool
 	importWASI bool
@@ -137,8 +139,12 @@ func buildModule(t *testing.T, opts fixtureOptions) []byte {
 					opI32Const,
 				)
 				code = appendSleb32(code, 3) // error 级别
+				logPtr := opts.logPtr
+				if opts.badLogPtr {
+					logPtr = 65530
+				}
 				code = append(code, opI32Const)
-				code = appendSleb32(code, int32(opts.logPtr))
+				code = appendSleb32(code, int32(logPtr))
 				code = append(code, opI32Const)
 				code = appendSleb32(code, int32(len(opts.logText)))
 				code = append(code, opCall, 0x00) // host_log
