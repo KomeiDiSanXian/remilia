@@ -47,7 +47,7 @@ admin:
 | 任务 run/cancel | ❌ | ✅ | ✅ |
 | 账号 drain | ❌ | ✅ | ✅ |
 | `POST /api/v1/config/reload` | ❌ | ❌ | ✅ |
-| 持久化配置写入（未实现；当前替代：owner `POST /api/v1/config/reload`，仅 `logging.*` 热加载子集） | ❌ | ❌ | ✅ |
+| 持久化配置写入（未实现，已从 #187 拆分为后续 #452；当前替代：owner `POST /api/v1/config/reload`，仅 `logging.*` 热加载子集） | ❌ | ❌ | ✅ |
 
 > 除明确的 owner-only 端点外，任何新的非 GET 端点默认要求 operator；未声明角色的
 > 写端点会 fail-closed。

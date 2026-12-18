@@ -25,7 +25,8 @@
 // 本插件看不到其他插件发送的消息，因此 direction 固定为 "in"。等框架提供
 // 出站观察者后再补 outbound 写入与查询。
 //
-// v1 messagelog 数据导入暂缓：#167 的验收不要求导入器。v1 使用 GORM 的
+// v1 messagelog 数据导入作为 #167 的 scope 拆分由后续 issue #453 跟踪（当前版本
+// 未提供导入器）。v1 使用 GORM 的
 // message_records / message_mentions / attachment_records 多表结构，并保存
 // request/reply 链、撤回墓碑等 v2 记录模型没有的字段，无法一一映射；同时
 // cmd/remilia-import 由其他工作流维护。需要迁移时可按 [record] 的 JSONL
