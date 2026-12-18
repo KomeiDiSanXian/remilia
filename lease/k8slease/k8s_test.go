@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,9 +89,7 @@ func (f *fakeAPI) object(key string) (*leaseObject, bool) {
 	cp := *obj
 	if obj.Metadata.Labels != nil {
 		cp.Metadata.Labels = make(map[string]string, len(obj.Metadata.Labels))
-		for k, v := range obj.Metadata.Labels {
-			cp.Metadata.Labels[k] = v
-		}
+		maps.Copy(cp.Metadata.Labels, obj.Metadata.Labels)
 	}
 	return &cp, true
 }

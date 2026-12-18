@@ -75,6 +75,20 @@ type etcdTestBackend struct {
 	prefix string
 }
 
+// testAssigner 兼容故障测试辅助：返回默认 owner 的 assigner、客户端与唯一前缀。
+func testAssigner(t *testing.T) (*Assigner, *clientv3.Client, string) {
+	t.Helper()
+	client, _ := testClient(t)
+	prefix := uniqueEtcdPrefix()
+	cleanupEtcdPrefix(t, client, prefix)
+	a, err := Open(context.Background(), Config{Client: client, Owner: "test-owner", Prefix: prefix})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	return a, client, prefix
+}
+
 func newEtcdTestBackend(t *testing.T) *etcdTestBackend {
 	t.Helper()
 	client, _ := testClient(t)
