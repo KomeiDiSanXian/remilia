@@ -42,6 +42,7 @@ type Adapter struct {
 	readDone chan struct{}
 	// closeInput 是外部注入且可关闭的 Input；Close 关闭它以解除 Scan 阻塞。
 	closeInput io.Closer
+	done       chan struct{}
 	closed     bool
 }
 
@@ -64,7 +65,7 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Output == nil {
 		cfg.Output = os.Stdout
 	}
-	return &Adapter{cfg: cfg, events: make(chan transport.Delivery, 64), closeInput: closeInput}, nil
+	return &Adapter{cfg: cfg, events: make(chan transport.Delivery, 64), closeInput: closeInput, done: make(chan struct{})}, nil
 }
 
 // Identity 实现 transport.Source。
@@ -73,6 +74,10 @@ func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 // Connect 启动 stdin 读取循环。
 func (a *Adapter) Connect(parent context.Context) error {
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return errors.New("terminal: closed")
+	}
 	if a.cancel != nil {
 		a.mu.Unlock()
 		return errors.New("terminal: already connected")
@@ -115,9 +120,17 @@ func (a *Adapter) readLoop(ctx context.Context, done chan struct{}) {
 
 // Recv 实现 transport.Source。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return nil, errors.New("terminal: closed")
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-a.done:
+		return nil, errors.New("terminal: closed")
 	case d, ok := <-a.events:
 		if !ok {
 			return nil, errors.New("terminal: closed")
@@ -151,6 +164,9 @@ func (a *Adapter) Close(ctx context.Context) error {
 		return nil
 	}
 	a.closed = true
+	if a.done != nil {
+		close(a.done)
+	}
 	cancel := a.cancel
 	a.cancel = nil
 	done := a.readDone
@@ -209,13 +225,16 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 // Encode 实现 transport.Codec。
 func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	if e.Action != effect.ActionSend {
-		return transport.RawCommand{}, fmt.Errorf("terminal: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: terminal: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	var text strings.Builder
 	for _, seg := range e.Message.Segments {
 		if seg.Type == event.SegmentText {
 			text.WriteString(seg.Text)
 		}
+	}
+	if text.Len() == 0 {
+		return transport.RawCommand{}, errors.New("terminal: empty message")
 	}
 	payload, _ := jsonx.Marshal(map[string]string{"text": text.String()})
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil

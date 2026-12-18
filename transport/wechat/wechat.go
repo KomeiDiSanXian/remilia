@@ -84,6 +84,8 @@ type Config struct {
 	DialTimeout time.Duration
 	// RequestTimeout 是单次信令等待回执的超时，默认 15s。
 	RequestTimeout time.Duration
+	// PingInterval 是长连接心跳间隔，默认 30s；测试可缩短以覆盖心跳失败路径。
+	PingInterval time.Duration
 	// MediaCache 可选（#238）；非 nil 时 UploadMedia 与发送路径按
 	// (platform, account, sha256) 复用素材上传结果，相同图片只上传一次。
 	MediaCache *mediacache.Cache
@@ -125,6 +127,8 @@ type Adapter struct {
 	kickCh    chan struct{}
 	done      chan struct{}
 	tickets   map[string]*replyTicket
+	// now 是可替换时钟（测试注入假时钟验证 ticket 过期）；nil 时使用 time.Now。
+	now func() time.Time
 
 	// streams 是流式分片的乱序缓冲与去重状态（#184），零值可用。
 	streams streamRegistry
@@ -176,6 +180,9 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = defaultRequest
 	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = pingInterval
+	}
 	if cfg.EventBufferSize <= 0 {
 		cfg.EventBufferSize = 128
 	}
@@ -189,6 +196,7 @@ func New(cfg Config) (*Adapter, error) {
 		kickCh:  make(chan struct{}),
 		tickets: make(map[string]*replyTicket),
 		done:    make(chan struct{}),
+		now:     time.Now,
 	}, nil
 }
 
@@ -555,10 +563,17 @@ func (a *Adapter) putWSTicket(key, reqID string) {
 	a.putReplyTicket(key, &replyTicket{reqID: reqID})
 }
 
+func (a *Adapter) timeNow() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
 func (a *Adapter) putReplyTicket(key string, t *replyTicket) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now()
+	now := a.timeNow()
 	for k, cur := range a.tickets {
 		if now.After(cur.expires) {
 			delete(a.tickets, k)
@@ -575,7 +590,7 @@ func (a *Adapter) getTicket(key string) (url, reqID string, ok bool) {
 	if !ok {
 		return "", "", false
 	}
-	if time.Now().After(t.expires) {
+	if a.timeNow().After(t.expires) {
 		delete(a.tickets, key)
 		return "", "", false
 	}
@@ -690,7 +705,7 @@ func mediaSegment(kind event.SegmentType, url, aesKey, name string, size int64) 
 // Encode 实现 transport.Codec。
 func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	if e.Action != effect.ActionSend {
-		return transport.RawCommand{}, fmt.Errorf("wechat: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: wechat: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	url, reqID, ok := a.getTicket(e.ReplyTo)
 	active := false

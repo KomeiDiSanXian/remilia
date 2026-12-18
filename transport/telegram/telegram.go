@@ -796,9 +796,15 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["reaction"] = []map[string]any{}
 		} else {
 			emoji := strings.TrimSpace(textOf(e.Message.Segments))
+			if emoji == "" {
+				return transport.RawCommand{}, errors.New("telegram: react requires emoji")
+			}
 			params["reaction"] = []map[string]any{{"type": "emoji", "emoji": emoji}}
 		}
 	case effect.ActionMute:
+		if !e.Chat.IsGroup {
+			return transport.RawCommand{}, errors.New("telegram: mute requires group chat")
+		}
 		if e.Target == "" {
 			return transport.RawCommand{}, errors.New("telegram: mute requires target")
 		}
@@ -814,6 +820,9 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["until_date"] = time.Now().Add(e.Message.Duration).Unix()
 		}
 	case effect.ActionKick:
+		if !e.Chat.IsGroup {
+			return transport.RawCommand{}, errors.New("telegram: kick requires group chat")
+		}
 		if e.Target == "" {
 			return transport.RawCommand{}, errors.New("telegram: kick requires target")
 		}
@@ -835,7 +844,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			params["until_date"] = time.Now().Add(duration).Unix()
 		}
 	default:
-		return transport.RawCommand{}, fmt.Errorf("telegram: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: telegram: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
 	if err != nil {

@@ -110,6 +110,8 @@ type Adapter struct {
 	// seqTTL 是 seqs 条目的存活时间，默认等于被动回复窗口 passiveTTL；
 	// 测试可以注入更短的值（#275）。
 	seqTTL time.Duration
+	// now 是可替换时钟（测试注入假时钟验证 ticket/seq 过期）；nil 时使用 time.Now。
+	now func() time.Time
 
 	wsCancel context.CancelFunc
 	wsDone   chan struct{}
@@ -188,6 +190,7 @@ func New(cfg Config) (*Adapter, error) {
 		tickets:   make(map[string]*ticket),
 		seqs:      make(map[string]*seqEntry),
 		seqTTL:    passiveTTL,
+		now:       time.Now,
 	}, nil
 }
 
@@ -896,10 +899,17 @@ func unixQQTimestamp(n int64) (time.Time, bool) {
 	return time.Unix(n, 0), true
 }
 
+func (a *Adapter) timeNow() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
 func (a *Adapter) putTicket(key, msgID, eventID string, ttl time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now()
+	now := a.timeNow()
 	for k, t := range a.tickets {
 		if now.After(t.expires) {
 			delete(a.tickets, k)
@@ -915,7 +925,7 @@ func (a *Adapter) getTicket(key string) (*ticket, bool) {
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(t.expires) {
+	if a.timeNow().After(t.expires) {
 		delete(a.tickets, key)
 		return nil, false
 	}
@@ -1057,7 +1067,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			path = "/channels/" + chatID + "/messages/" + e.Message.MessageID
 		}
 	default:
-		return transport.RawCommand{}, fmt.Errorf("qq: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: qq: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	payload, err := jsonx.Marshal(map[string]any{"method": method, "path": path, "params": params})
 	if err != nil {
@@ -1072,7 +1082,7 @@ func (a *Adapter) nextSeq(msgID string) uint64 {
 	if a.seqs == nil {
 		a.seqs = make(map[string]*seqEntry)
 	}
-	now := time.Now()
+	now := a.timeNow()
 	a.pruneSeqsLocked(now)
 	entry, ok := a.seqs[msgID]
 	if !ok {
@@ -1092,7 +1102,7 @@ func (a *Adapter) nextSeq(msgID string) uint64 {
 func (a *Adapter) SeqCacheSize() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.pruneSeqsLocked(time.Now())
+	a.pruneSeqsLocked(a.timeNow())
 	return len(a.seqs)
 }
 

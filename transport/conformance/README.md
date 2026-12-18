@@ -33,39 +33,44 @@ make matrix                                          # 重新生成矩阵
 | 测试 | 锁定什么 |
 |---|---|
 | `TestDeclaredActionsHaveWorkingPath` | `Capabilities().Actions` 里置位的动作必须能被 `Encode` 完成；声明的动作不得返回 `ErrNotSupported` |
+| `TestActionPrerequisitesRejectMissingFields` | 每个动作缺少必要输入（message_id / target / group / emoji / 空正文）时必须失败，不能编码出残缺请求 |
+| `TestUnsupportedActionsReturnTypedError` | 未声明且不支持的动作、以及未知动作必须能用 `errors.Is(err, transport.ErrNotSupported)` 识别 |
 | `TestUndeclaredActionsSnapshot` | “`Encode` 能完成但未声明能力位”的动作集合必须与 `knownUndeclared` 快照一致，防止声明继续漂移 |
-| `TestCapabilityPaths` | 每个布尔能力位都必须有可执行路径（编码结果里出现平台字段，或实现了对应可选接口） |
+| `TestCapabilityPaths` | 每个布尔能力位都必须有可执行路径；按钮/embed/ephemeral/markdown/ARK/forward/stream/media 按平台解码结构化字段校验（回调 ID、forward 节点、stream seq/final 等） |
+| `TestCapabilityLimitBoundaries` | 文本/媒体上限声明自洽且合法，恰好达到 `MaxTextBytes` 的正文不会被拒绝或丢弃，媒体上限存在时可编码媒体 |
 | `TestCapabilityCoverage` | 新增能力位不能绕过套件：没有检查就必须在 `Adapter.Unverified` 里说明；被动窗口/ack 期限必须显式登记 |
-| `TestDecodeFixtures` | 每个模式至少一条真实 wire 样本，解码后的事件类型/会话/发送者/消息段符合预期 |
+| `TestShardContract` | 未声明 `Shardable` 不得报告已分片；声明 `Shardable` 的适配器未连接时不得报告已完成分片；`Shard()` 返回值始终自洽 |
+| `TestPassiveAndAckDeadlineContract` | 声明被动窗口的适配器无 ticket 时必须返回 `ErrReplyWindowExpired`（或明确走主动推送），有 ticket 时可编码；声明 `AckDeadline` 必须实现幂等的 `InteractionAcker` |
+| `TestDecodeFixtures` | 每个模式至少一条真实 wire 样本，字段级校验 Schema/Validate、OccurredAt、NativeID、DedupKey、会话、发送者/角色、Mention 能力与每个段（text/URL/Extra） |
 | `TestDecodeEncodeReplyRoundTrip` | 入站样本解出的 receipt 能作为被动回复凭据编码一次发送 |
 | `TestTypedUnsupportedManagement` | 平台明确不支持的管理调用必须能用 `errors.Is(err, transport.ErrNotSupported)` 识别 |
-| `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证 |
+| `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证；webhook `UploadMedia` 返回 typed `ErrNotSupported` |
 | `TestDiscordInteractionRoundTrip` | interactions 模式解码交互后能编码 followup，且 `Ephemeral` 进入载荷 |
-| `TestMatrixRows` | 矩阵覆盖 8 个平台、每个模式一行、两次生成结果一致 |
+| `TestMatrixRows` | 矩阵覆盖 8 个平台、全部模式（含 onebot/forward、onebot/http_post、telegram/webhook）、两次生成结果一致 |
 
 Telegram、WeChat、Terminal 没有登记 typed-unsupported：它们没有“平台明确不支持”的
 管理接口调用（Terminal 没有可选接口；Telegram 的可选接口要么完整实现，要么失败原因是
-平台业务错误；WeChat 的 `UploadMedia` 在 webhook 模式返回普通错误，见“已知缺口”）。
+平台业务错误；WeChat webhook 的 `UploadMedia` 现在返回 typed `ErrNotSupported`）。
 
 能力位与验证方式：
 
 | 能力位 | 套件如何验证 |
 |---|---|
-| `MediaUpload` | `Encode` 发送图片段，编码结果（payload 或 headers）必须出现媒体 URL；`MediaUploader` 是可选的预上传接口，不强制实现 |
-| `MultiMedia` | 一次编码两个媒体 URL，两个都要出现在编码结果里 |
-| `Buttons` / `Embeds` / `Ephemeral` | 按钮标签、Embed 标题、`"ephemeral":true` 必须出现在编码结果里 |
-| `Markdown` / `ARK` | Markdown 正文 / ARK 字段必须出现在编码结果里 |
+| `MediaUpload` | `Encode` 发送图片段后按平台解码结构化字段/headers：onebot message[].data.file、telegram params.photo、discord params.content、milky data.resource_id、satori `<img>` 内容、qq media_url/image、wechat media_url 头；群聊与频道两种会话都要通过 |
+| `MultiMedia` | 一次编码两个媒体 URL，解码后两行/两个字段必须与输入一致 |
+| `Buttons` / `Embeds` / `Ephemeral` | 按平台结构化校验：Discord message.buttons/embeds/ephemeral 与 followup 方法、Telegram inline_keyboard 的 callback_data/text、QQ keyboard button 的 id/render_data/action.data、Satori `<button id=...>` 标记、WeChat template_card.button_list 的 key/text |
+| `Markdown` / `ARK` | QQ 解码校验 msg_type=2 与 markdown.content、msg_type=3 与 ark.template_id/kv |
 | `Materials` | 实现 `transport.MaterialManager` |
 | `ChannelReactions` | 频道消息的 `ActionReact` 能编码；普通群聊必须返回 `ErrNotSupported` |
-| `Shardable` | `Shard()` 返回值自洽（`total >= 1`；报告分片时 `total >= 2`）；是否已连上 gateway 由平台决定 |
-| `Forward` | 实现 `transport.ForwardResolver`，或合并转发正文出现在编码结果里 |
-| `Stream` | 流式分片编码结果带 stream 标记与正文 |
+| `Shardable` | `Shard()` 返回值自洽（`total >= 1`；报告分片时 `total >= 2`）；未连接不得报告 sharded |
+| `Forward` | 声明即必须能编码；onebot 校验 send_*_forward_msg 的 node/content，milky 校验 forward 段 messages[].segments |
+| `Stream` | 非 Final 与 Final 两个分片：msgtype=stream、同一 stream.id、finish 跟随 Final、seq/id 与 headers 一致、正文为快照 |
 | `GroupFiles` / `GroupFolders` | 实现 `GroupFileManager` / `GroupFolderManager`（`GroupFolders` 还要求 `GroupFileMover`） |
 | `GuildRoles` | 实现 `RoleManager` |
 | `ProxyFetch` / `MetaAPI` / `InternalAPI` / `OCR` | 分别实现 `ProxyFetcher` / `MetaProvider` / `InternalCaller` / `OCRService` |
 | `QuoteEnrich` | 依赖平台 `get_msg` 回查，只能在 `Unverified` 中说明后跳过（默认配置下为 false） |
 | `Actions.CapTyping` | 没有对应的 `effect.Action`，由 `transport.TypingNotifier` 承担；声明即要求实现该接口 |
-| `Passive` / `AckDeadline` | 数值声明，mock 只能验证 ticket 存在；必须在 `Unverified` 里说明平台侧语义 |
+| `Passive` / `AckDeadline` | 套件校验无 ticket / 有 ticket 契约与 `InteractionAcker` 幂等；平台侧过期时间仍必须在 `Unverified` 里说明，并由适配器测试用注入时钟验证 |
 
 ## 新增适配器清单
 
@@ -76,7 +81,9 @@ Telegram、WeChat、Terminal 没有登记 typed-unsupported：它们没有“平
    - `New` 只做构造：不监听端口、不拨号、不读环境变量；不可达端点写 `127.0.0.1:1`。
    - 能力依赖 mock 端点的模式用 `Env.URL` 注入地址，`Matrix()` 会以零值调用。
 2. **补入站样本**：每个模式至少一条 `Fixture`，payload 用真实 wire 形状，
-   断言 `Kind`、`ChatID`/`IsGroup`/`ParentID`、`Sender`、段数与首段类型。
+   字段级断言 `OccurredAt`/`NativeID`/`DedupKey`、`Kind`、`ChatID`/`IsGroup`/`ParentID`、
+   `Sender`/角色、`Caps`（MentionAware/DirectedAtBot/Mentions）与每个消息段
+   （类型、文本、URL、Extra 键值）。
 3. **补能力路径**：声明的每个布尔能力位都必须在 `capabilityChecks` 里有检查；
    `TestCapabilityCoverage` 会拦住漏掉的能力位。
 4. **补 typed unsupported**：平台明确不支持的 `GroupManager`/`AutoModerator`/
@@ -127,19 +134,16 @@ func myPlatformAdapter() Adapter {
 | 平台 | 模式 | 差异 |
 |---|---|---|
 | Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致 |
-| WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体不支持 |
+| WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体不支持且 `UploadMedia` 返回 typed `ErrNotSupported` |
 | QQ | webhook / ws | 能力声明相同，差别只在入站传输；`CapReact` 仅频道消息有效（`ChannelReactions`） |
 | Satori | ws / webhook | 能力声明相同；ws 靠 `CommitCursor` 提交 SN |
-| OneBot | reverse / forward / http_post | 能力声明相同，矩阵用 reverse 代表；`QuoteEnrich` 跟随 `enrich_quote` 配置 |
+| OneBot | reverse / forward / http_post | 三种模式各占一行；能力声明相同，`QuoteEnrich` 跟随 `enrich_quote` 配置 |
+| Telegram | polling / webhook | 两种模式各占一行；能力声明相同，`Mute`/`Kick` 仍为保守未声明 |
 
-## 已知缺口（套件暂不强制，已报告）
+## 已知保守声明
 
 - **Telegram**：`Encode` 实现 `mute`/`kick`（`restrictChatMember`/`banChatMember`），
   但 `Capabilities().Actions` 没有声明 `CapMute`/`CapKick`。这属于保守声明：
   命令门控会拒绝这两个动作，但平台其实能完成。快照登记在 `knownUndeclared`。
-- **WeChat webhook**：实现了 `MediaUploader`，但 `UploadMedia` 在非 ws 模式返回普通
-  `error`（"media upload requires ws mode"），不是 `transport.ErrNotSupported`。
-- **各适配器 `Encode` 的“不支持动作”分支**大多返回普通 `error`（如
-  `"onebot: unsupported action edit"`），而不是 `transport.ErrNotSupported`。
-  套件只在“已声明能力位”方向强制错误语义，避免把这类历史行为一次性判死；
-  若要统一，应在全部适配器上一起改，并同步 `TestUndeclaredActionsSnapshot`。
+- 各适配器 `Encode` 的不支持动作分支已统一返回 `transport.ErrNotSupported`，
+  由 `TestUnsupportedActionsReturnTypedError` 锁定。

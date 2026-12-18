@@ -73,7 +73,7 @@ type uploadFinishResponse struct {
 // 不重复执行分片上传；缓存为 nil 时行为与旧版一致。
 func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (string, error) {
 	if a.ResolveMode() != ModeWS {
-		return "", errors.New("wechat: media upload requires ws mode")
+		return "", fmt.Errorf("%w: wechat media upload requires ws mode", transport.ErrNotSupported)
 	}
 	data := media.Data
 	if len(data) == 0 && media.URL != "" {

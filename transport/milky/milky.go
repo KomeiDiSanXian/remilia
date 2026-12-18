@@ -603,7 +603,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		// #369：ReactionRemove 必须编码为移除，不能静默变成添加。
 		params["is_add"] = !e.Message.ReactionRemove
 	default:
-		return transport.RawCommand{}, fmt.Errorf("milky: unsupported action %s", e.Action)
+		return transport.RawCommand{}, fmt.Errorf("%w: milky: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
 	payload, err := jsonx.Marshal(map[string]any{"method": method, "params": params})
 	if err != nil {

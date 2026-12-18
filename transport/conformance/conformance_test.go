@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,7 @@ type sharder interface {
 // 目前只有 Telegram 的使能路径晚于能力声明（#240 报告），属于待修正的保守声明。
 var knownUndeclared = map[string][]string{
 	"telegram/polling": {"mute", "kick"},
+	"telegram/webhook": {"mute", "kick"},
 }
 
 func mustNew(t *testing.T, a Adapter) Handle {
@@ -146,21 +148,6 @@ func probeEffect() effect.Effect {
 	return e
 }
 
-func containsRaw(cmd transport.RawCommand, needle string) bool {
-	if needle == "" {
-		return true
-	}
-	if strings.Contains(string(cmd.Payload), needle) {
-		return true
-	}
-	for _, v := range cmd.Headers {
-		if strings.Contains(v, needle) {
-			return true
-		}
-	}
-	return false
-}
-
 // TestDeclaredActionsHaveWorkingPath 锁定“声明的动作必须能编码”。
 //
 // 反向（能编码但未声明）不在这里失败，由 TestUndeclaredActionsSnapshot 与矩阵
@@ -193,6 +180,92 @@ func TestDeclaredActionsHaveWorkingPath(t *testing.T) {
 	}
 }
 
+// TestActionPrerequisitesRejectMissingFields 验证每个动作缺少必要输入时必须失败，
+// 不能编码出缺少 message_id / target / group / emoji 或空正文的请求。
+func TestActionPrerequisitesRejectMissingFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		action string
+		mutate func(*effect.Effect)
+	}{
+		{"send/empty", "send", func(e *effect.Effect) { e.Message = effect.Message{} }},
+		{"edit/missing-message-id", "edit", func(e *effect.Effect) { e.Message.MessageID = "" }},
+		{"delete/missing-message-id", "delete", func(e *effect.Effect) { e.Message.MessageID = "" }},
+		{"react/missing-message-id", "react", func(e *effect.Effect) { e.Message.MessageID = "" }},
+		{"react/missing-emoji", "react", func(e *effect.Effect) { e.Message.Segments = nil }},
+		{"mute/missing-target", "mute", func(e *effect.Effect) { e.Target = "" }},
+		{"mute/without-group", "mute", func(e *effect.Effect) {
+			e.Chat = event.Chat{ID: "conformance-chat"}
+		}},
+		{"kick/missing-target", "kick", func(e *effect.Effect) { e.Target = "" }},
+		{"kick/without-group", "kick", func(e *effect.Effect) {
+			e.Chat = event.Chat{ID: "conformance-chat"}
+		}},
+	}
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			h, ticket := prepare(t, a)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					e, err := actionEffect(tc.action)
+					if err != nil {
+						t.Fatalf("actionEffect(%s): %v", tc.action, err)
+					}
+					if ticket != "" {
+						e.ReplyTo = ticket
+					}
+					tc.mutate(&e)
+					if _, err := h.Encode(e); err == nil {
+						t.Fatalf("缺少前置条件的 %s 被成功编码", tc.name)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestUnsupportedActionsReturnTypedError 要求未支持的动作必须能用
+// errors.Is(err, transport.ErrNotSupported) 识别，而不是普通 error。
+func TestUnsupportedActionsReturnTypedError(t *testing.T) {
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			h, ticket := prepare(t, a)
+			caps := h.Capabilities()
+			for _, spec := range actionSpecs {
+				e, err := actionEffect(spec.name)
+				if err != nil {
+					t.Fatalf("actionEffect(%s): %v", spec.name, err)
+				}
+				if ticket != "" {
+					e.ReplyTo = ticket
+				}
+				_, encErr := h.Encode(e)
+				if encErr == nil {
+					continue
+				}
+				if !encodeDropsUnsupported(encErr) {
+					t.Errorf("动作 %s 失败但不是 typed ErrNotSupported（declared=%v）: %v",
+						spec.name, caps.Actions.Supports(spec.mask), encErr)
+				}
+			}
+			unknown := effect.Effect{
+				ID:       "conformance-unknown",
+				DedupKey: "conformance-unknown",
+				ShardKey: "conformance-shard",
+				Action:   effect.Action("conformance-unknown"),
+				Chat:     event.Chat{ID: "conformance-chat", IsGroup: true},
+				Message:  effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "x"}}},
+			}
+			if ticket != "" {
+				unknown.ReplyTo = ticket
+			}
+			if _, err := h.Encode(unknown); err == nil || !encodeDropsUnsupported(err) {
+				t.Errorf("未知动作 err = %v，want errors.Is(err, transport.ErrNotSupported)", err)
+			}
+		})
+	}
+}
+
 // TestUndeclaredActionsSnapshot 锁定未声明却可编码的动作集合。
 func TestUndeclaredActionsSnapshot(t *testing.T) {
 	for _, a := range Adapters() {
@@ -220,14 +293,122 @@ func TestUndeclaredActionsSnapshot(t *testing.T) {
 type capCheck struct {
 	name     string
 	declared func(transport.Capabilities) bool
-	check    func(t *testing.T, h Handle, ticket string)
+	check    func(t *testing.T, a Adapter, h Handle, ticket string)
+}
+
+// decodeCommandPayload 断言编码结果是合法 JSON 并解出结构化字段。
+func decodeCommandPayload(t *testing.T, cmd transport.RawCommand, out any) {
+	t.Helper()
+	if len(cmd.Payload) == 0 {
+		t.Fatalf("编码 payload 为空")
+	}
+	if err := jsonx.Unmarshal(cmd.Payload, out); err != nil {
+		t.Fatalf("编码 payload 不是 JSON: %v (%s)", err, cmd.Payload)
+	}
+}
+
+// assertStructuredMedia 按平台校验媒体 URL 落在正确的结构化字段/头里。
+func assertStructuredMedia(t *testing.T, platform, chatName string, cmd transport.RawCommand, mediaURL string, chat event.Chat) {
+	t.Helper()
+	switch platform {
+	case "onebot":
+		var call struct {
+			Action string `json:"action"`
+			Params struct {
+				Message []struct {
+					Type string            `json:"type"`
+					Data map[string]string `json:"data"`
+				} `json:"message"`
+			} `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		if call.Action != "send_group_msg" || len(call.Params.Message) != 1 ||
+			call.Params.Message[0].Type != "image" || call.Params.Message[0].Data["file"] != mediaURL {
+			t.Fatalf("%s 媒体编码结构不对: %s", chatName, cmd.Payload)
+		}
+	case "telegram":
+		var call struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		if call.Method != "sendPhoto" || call.Params["photo"] != mediaURL {
+			t.Fatalf("%s 媒体编码结构不对: %s", chatName, cmd.Payload)
+		}
+	case "discord":
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				Content string `json:"content"`
+			} `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		if (call.Method != "send" && call.Method != "followup") || strings.TrimSpace(call.Params.Content) != mediaURL {
+			t.Fatalf("%s 媒体编码结构不对: %s", chatName, cmd.Payload)
+		}
+	case "milky":
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				Message []struct {
+					Type string `json:"type"`
+					Data struct {
+						ResourceID string `json:"resource_id"`
+					} `json:"data"`
+				} `json:"message"`
+			} `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		if call.Method != "send_group_message" || len(call.Params.Message) != 1 ||
+			call.Params.Message[0].Type != "image" || call.Params.Message[0].Data.ResourceID != mediaURL {
+			t.Fatalf("%s 媒体编码结构不对: %s", chatName, cmd.Payload)
+		}
+	case "satori":
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				Content string `json:"content"`
+			} `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		want := `<img src="` + mediaURL + `"/>`
+		if call.Method != "message.create" || call.Params.Content != want {
+			t.Fatalf("%s 媒体编码结构不对: %s", chatName, cmd.Payload)
+		}
+	case "qq":
+		var call struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+			Params struct {
+				MsgType  int    `json:"msg_type"`
+				MediaURL string `json:"media_url"`
+				Image    string `json:"image"`
+			} `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		if chat.ParentID != "" {
+			if call.Method != "POST" || call.Path != "/channels/"+chat.ID+"/messages" ||
+				call.Params.Image != mediaURL || call.Params.MsgType != 0 {
+				t.Fatalf("%s 频道媒体编码结构不对: %s", chatName, cmd.Payload)
+			}
+		} else if call.Method != "send_media" || call.Path != "/v2/groups/"+chat.ID+"/messages" ||
+			call.Params.MediaURL != mediaURL {
+			t.Fatalf("%s 群媒体编码结构不对: %s", chatName, cmd.Payload)
+		}
+	case "wechat":
+		if cmd.Headers["media_url"] != mediaURL || cmd.Headers["media_type"] != "image" {
+			t.Fatalf("%s 媒体编码头不对: %v", chatName, cmd.Headers)
+		}
+	default:
+		t.Fatalf("未覆盖的平台媒体结构化断言: %s", platform)
+	}
 }
 
 var capabilityChecks = []capCheck{
 	{
 		name:     "media_upload",
 		declared: func(c transport.Capabilities) bool { return c.MediaUpload },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			const mediaURL = "https://conformance.example/media.png"
 			// #371：媒体探针同时覆盖普通群聊与频道（ParentID 非空）两种会话，
 			// 防止适配器只在群聊路径保留媒体、频道路径静默丢图。
@@ -245,23 +426,16 @@ var capabilityChecks = []capCheck{
 				e.Message.Segments = []event.Segment{{Type: event.SegmentImage, URL: mediaURL}}
 				cmd, err := h.Encode(e)
 				if err != nil {
-					// 平台明确不支持该会话形态时允许返回 typed ErrNotSupported，
-					// 但不能静默返回不带媒体的成功结果。
-					if errors.Is(err, transport.ErrNotSupported) {
-						continue
-					}
 					t.Fatalf("%s 媒体发送编码失败: %v", tc.name, err)
 				}
-				if !containsRaw(cmd, mediaURL) {
-					t.Fatalf("%s 媒体 URL 没有出现在编码结果中: payload=%s headers=%v", tc.name, cmd.Payload, cmd.Headers)
-				}
+				assertStructuredMedia(t, a.Name, tc.name, cmd, mediaURL, tc.chat)
 			}
 		},
 	},
 	{
 		name:     "multi_media",
 		declared: func(c transport.Capabilities) bool { return c.MultiMedia },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			const first, second = "https://conformance.example/a.png", "https://conformance.example/b.png"
 			e := probeEffect()
 			e.ReplyTo = ticket
@@ -273,15 +447,29 @@ var capabilityChecks = []capCheck{
 			if err != nil {
 				t.Fatalf("多媒编码失败: %v", err)
 			}
-			if !containsRaw(cmd, first) || !containsRaw(cmd, second) {
-				t.Fatalf("多媒 URL 没有全部出现在编码结果中: payload=%s", cmd.Payload)
+			var call struct {
+				Method string `json:"method"`
+				Params struct {
+					Content string `json:"content"`
+				} `json:"params"`
+			}
+			if a.Name != "discord" {
+				t.Fatalf("未覆盖的平台多媒结构化断言: %s", a.Name)
+			}
+			decodeCommandPayload(t, cmd, &call)
+			if call.Method != "send" && call.Method != "followup" {
+				t.Fatalf("多媒方法 = %q", call.Method)
+			}
+			lines := strings.Split(strings.TrimSpace(call.Params.Content), "\n")
+			if len(lines) != 2 || lines[0] != first || lines[1] != second {
+				t.Fatalf("多媒编码结果 = %q，want 两行 URL", call.Params.Content)
 			}
 		},
 	},
 	{
 		name:     "buttons",
 		declared: func(c transport.Capabilities) bool { return c.Buttons },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e := probeEffect()
 			e.ReplyTo = ticket
 			e.Message.Buttons = []effect.Button{{ID: "conformance-button", Label: "ConformanceButton"}}
@@ -289,31 +477,142 @@ var capabilityChecks = []capCheck{
 			if err != nil {
 				t.Fatalf("按钮编码失败: %v", err)
 			}
-			if !containsRaw(cmd, "ConformanceButton") {
-				t.Fatalf("按钮标签没有出现在编码结果中: payload=%s", cmd.Payload)
+			switch a.Name {
+			case "discord":
+				var call struct {
+					Method  string         `json:"method"`
+					Message effect.Message `json:"message"`
+				}
+				decodeCommandPayload(t, cmd, &call)
+				if (call.Method != "send" && call.Method != "followup") ||
+					len(call.Message.Buttons) != 1 ||
+					call.Message.Buttons[0].ID != "conformance-button" ||
+					call.Message.Buttons[0].Label != "ConformanceButton" {
+					t.Fatalf("discord 按钮编码结构不对: %s", cmd.Payload)
+				}
+			case "telegram":
+				var call struct {
+					Method string `json:"method"`
+					Params struct {
+						ReplyMarkup struct {
+							InlineKeyboard [][]struct {
+								Text         string `json:"text"`
+								CallbackData string `json:"callback_data"`
+							} `json:"inline_keyboard"`
+						} `json:"reply_markup"`
+					} `json:"params"`
+				}
+				decodeCommandPayload(t, cmd, &call)
+				if call.Method != "sendMessage" || len(call.Params.ReplyMarkup.InlineKeyboard) != 1 ||
+					len(call.Params.ReplyMarkup.InlineKeyboard[0]) != 1 ||
+					call.Params.ReplyMarkup.InlineKeyboard[0][0].Text != "ConformanceButton" ||
+					call.Params.ReplyMarkup.InlineKeyboard[0][0].CallbackData != "conformance-button" {
+					t.Fatalf("telegram 按钮编码结构不对: %s", cmd.Payload)
+				}
+			case "qq":
+				var call struct {
+					Method string `json:"method"`
+					Path   string `json:"path"`
+					Params struct {
+						Keyboard struct {
+							Content struct {
+								Rows []struct {
+									Buttons []struct {
+										ID         string `json:"id"`
+										RenderData struct {
+											Label string `json:"label"`
+										} `json:"render_data"`
+										Action struct {
+											Data string `json:"data"`
+										} `json:"action"`
+									} `json:"buttons"`
+								} `json:"rows"`
+							} `json:"content"`
+						} `json:"keyboard"`
+					} `json:"params"`
+				}
+				decodeCommandPayload(t, cmd, &call)
+				if call.Method != "POST" || call.Path != "/v2/groups/conformance-chat/messages" ||
+					len(call.Params.Keyboard.Content.Rows) != 1 ||
+					len(call.Params.Keyboard.Content.Rows[0].Buttons) != 1 {
+					t.Fatalf("qq 按钮编码结构不对: %s", cmd.Payload)
+				}
+				btn := call.Params.Keyboard.Content.Rows[0].Buttons[0]
+				if btn.ID != "conformance-button" || btn.RenderData.Label != "ConformanceButton" ||
+					btn.Action.Data != "conformance-button" {
+					t.Fatalf("qq 按钮字段不对: %+v", btn)
+				}
+			case "satori":
+				var call struct {
+					Method string `json:"method"`
+					Params struct {
+						Content string `json:"content"`
+					} `json:"params"`
+				}
+				decodeCommandPayload(t, cmd, &call)
+				want := `<button type="action" id="conformance-button">ConformanceButton</button>`
+				if call.Method != "message.create" || !strings.Contains(call.Params.Content, want) {
+					t.Fatalf("satori 按钮编码结构不对: %s", cmd.Payload)
+				}
+			case "wechat":
+				var body struct {
+					MsgType      string `json:"msgtype"`
+					TemplateCard struct {
+						ButtonList []struct {
+							Text string `json:"text"`
+							Key  string `json:"key"`
+						} `json:"button_list"`
+					} `json:"template_card"`
+				}
+				decodeCommandPayload(t, cmd, &body)
+				if body.MsgType != "template_card" || len(body.TemplateCard.ButtonList) != 1 ||
+					body.TemplateCard.ButtonList[0].Text != "ConformanceButton" ||
+					body.TemplateCard.ButtonList[0].Key != "conformance-button" {
+					t.Fatalf("wechat 按钮编码结构不对: %s", cmd.Payload)
+				}
+			default:
+				t.Fatalf("未覆盖的平台按钮结构化断言: %s", a.Name)
 			}
 		},
 	},
 	{
 		name:     "embeds",
 		declared: func(c transport.Capabilities) bool { return c.Embeds },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e := probeEffect()
 			e.ReplyTo = ticket
-			e.Message.Embeds = []effect.Embed{{Title: "ConformanceEmbed", Description: "body"}}
+			e.Message.Embeds = []effect.Embed{{
+				Title:       "ConformanceEmbed",
+				Description: "body",
+				Fields:      []effect.EmbedField{{Name: "field", Value: "value"}},
+			}}
 			cmd, err := h.Encode(e)
 			if err != nil {
 				t.Fatalf("Embeds 编码失败: %v", err)
 			}
-			if !containsRaw(cmd, "ConformanceEmbed") {
-				t.Fatalf("Embed 标题没有出现在编码结果中: payload=%s", cmd.Payload)
+			if a.Name != "discord" {
+				t.Fatalf("未覆盖的平台 Embeds 结构化断言: %s", a.Name)
+			}
+			var call struct {
+				Method  string         `json:"method"`
+				Message effect.Message `json:"message"`
+			}
+			decodeCommandPayload(t, cmd, &call)
+			if (call.Method != "send" && call.Method != "followup") ||
+				len(call.Message.Embeds) != 1 ||
+				call.Message.Embeds[0].Title != "ConformanceEmbed" ||
+				call.Message.Embeds[0].Description != "body" ||
+				len(call.Message.Embeds[0].Fields) != 1 ||
+				call.Message.Embeds[0].Fields[0].Name != "field" ||
+				call.Message.Embeds[0].Fields[0].Value != "value" {
+				t.Fatalf("discord Embed 编码结构不对: %s", cmd.Payload)
 			}
 		},
 	},
 	{
 		name:     "ephemeral",
 		declared: func(c transport.Capabilities) bool { return c.Ephemeral },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e := probeEffect()
 			e.ReplyTo = ticket
 			e.Message.Ephemeral = true
@@ -321,15 +620,23 @@ var capabilityChecks = []capCheck{
 			if err != nil {
 				t.Fatalf("Ephemeral 编码失败: %v", err)
 			}
-			if !containsRaw(cmd, `"ephemeral":true`) {
-				t.Fatalf("Ephemeral 标志没有进入编码结果: payload=%s", cmd.Payload)
+			var call struct {
+				Method  string         `json:"method"`
+				Message effect.Message `json:"message"`
+			}
+			decodeCommandPayload(t, cmd, &call)
+			if !call.Message.Ephemeral || (call.Method != "send" && call.Method != "followup") {
+				t.Fatalf("Ephemeral 编码结构不对: %s", cmd.Payload)
+			}
+			if a.Mode == "interactions" && call.Method != "followup" {
+				t.Fatalf("interactions 回复 method = %q，want followup", call.Method)
 			}
 		},
 	},
 	{
 		name:     "markdown",
 		declared: func(c transport.Capabilities) bool { return c.Markdown },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e := probeEffect()
 			e.ReplyTo = ticket
 			e.Message.Segments = nil
@@ -338,15 +645,29 @@ var capabilityChecks = []capCheck{
 			if err != nil {
 				t.Fatalf("Markdown 编码失败: %v", err)
 			}
-			if !containsRaw(cmd, "conformance-markdown") {
-				t.Fatalf("Markdown 正文没有出现在编码结果中: payload=%s", cmd.Payload)
+			if a.Name != "qq" {
+				t.Fatalf("未覆盖的平台 Markdown 结构化断言: %s", a.Name)
+			}
+			var call struct {
+				Method string `json:"method"`
+				Params struct {
+					MsgType  int `json:"msg_type"`
+					Markdown struct {
+						Content string `json:"content"`
+					} `json:"markdown"`
+				} `json:"params"`
+			}
+			decodeCommandPayload(t, cmd, &call)
+			if call.Method != "POST" || call.Params.MsgType != 2 ||
+				call.Params.Markdown.Content != "**conformance-markdown**" {
+				t.Fatalf("qq Markdown 编码结构不对: %s", cmd.Payload)
 			}
 		},
 	},
 	{
 		name:     "ark",
 		declared: func(c transport.Capabilities) bool { return c.ARK },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e := probeEffect()
 			e.ReplyTo = ticket
 			e.Message.Segments = nil
@@ -358,15 +679,34 @@ var capabilityChecks = []capCheck{
 			if err != nil {
 				t.Fatalf("ARK 编码失败: %v", err)
 			}
-			if !containsRaw(cmd, "conformance-ark") {
-				t.Fatalf("ARK 字段没有出现在编码结果中: payload=%s", cmd.Payload)
+			if a.Name != "qq" {
+				t.Fatalf("未覆盖的平台 ARK 结构化断言: %s", a.Name)
+			}
+			var call struct {
+				Method string `json:"method"`
+				Params struct {
+					MsgType int `json:"msg_type"`
+					ARK     struct {
+						TemplateID int `json:"template_id"`
+						KV         []struct {
+							Key   string `json:"key"`
+							Value string `json:"value"`
+						} `json:"kv"`
+					} `json:"ark"`
+				} `json:"params"`
+			}
+			decodeCommandPayload(t, cmd, &call)
+			if call.Method != "POST" || call.Params.MsgType != 3 ||
+				call.Params.ARK.TemplateID != 23 || len(call.Params.ARK.KV) != 1 ||
+				call.Params.ARK.KV[0].Key != "title" || call.Params.ARK.KV[0].Value != "conformance-ark" {
+				t.Fatalf("qq ARK 编码结构不对: %s", cmd.Payload)
 			}
 		},
 	},
 	{
 		name:     "materials",
 		declared: func(c transport.Capabilities) bool { return c.Materials },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.MaterialManager); !ok {
 				t.Fatalf("声明 Materials 但未实现 transport.MaterialManager")
 			}
@@ -375,7 +715,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "channel_reactions",
 		declared: func(c transport.Capabilities) bool { return c.ChannelReactions },
-		check: func(t *testing.T, h Handle, ticket string) {
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e, err := actionEffect("react")
 			if err != nil {
 				t.Fatalf("ActionEffect: %v", err)
@@ -395,7 +735,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "shardable",
 		declared: func(c transport.Capabilities) bool { return c.Shardable },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			s, ok := h.(sharder)
 			if !ok {
 				t.Fatalf("声明 Shardable 但未实现 Shard()")
@@ -420,8 +760,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "forward",
 		declared: func(c transport.Capabilities) bool { return c.Forward },
-		check: func(t *testing.T, h Handle, ticket string) {
-			resolver, hasResolver := h.(transport.ForwardResolver)
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			e := probeEffect()
 			e.ReplyTo = ticket
 			e.Message.Forward = []effect.ForwardNode{{
@@ -430,63 +769,128 @@ var capabilityChecks = []capCheck{
 			}}
 			cmd, err := h.Encode(e)
 			if err != nil {
-				// 规范允许“只有展开（ResolveForward）、没有出站合并转发”的适配器。
-				if hasResolver && resolver != nil {
-					t.Logf("仅实现 ResolveForward，出站合并转发不可用: %v", err)
-					return
-				}
-				t.Fatalf("合并转发编码失败: %v", err)
+				t.Fatalf("合并转发编码失败（声明 Forward 就必须能编码）: %v", err)
 			}
-			if !containsRaw(cmd, "conformance-forward-body") {
-				t.Fatalf("合并转发正文没有出现在编码结果中: payload=%s", cmd.Payload)
+			switch a.Name {
+			case "onebot":
+				var call struct {
+					Action string `json:"action"`
+					Params struct {
+						Messages []struct {
+							Type string `json:"type"`
+							Data struct {
+								Nickname string `json:"nickname"`
+								Content  []struct {
+									Type string            `json:"type"`
+									Data map[string]string `json:"data"`
+								} `json:"content"`
+							} `json:"data"`
+						} `json:"messages"`
+					} `json:"params"`
+				}
+				decodeCommandPayload(t, cmd, &call)
+				if call.Action != "send_group_forward_msg" || len(call.Params.Messages) != 1 ||
+					call.Params.Messages[0].Type != "node" ||
+					call.Params.Messages[0].Data.Nickname != "conformance-node" ||
+					len(call.Params.Messages[0].Data.Content) != 1 ||
+					call.Params.Messages[0].Data.Content[0].Type != "text" ||
+					call.Params.Messages[0].Data.Content[0].Data["text"] != "conformance-forward-body" {
+					t.Fatalf("onebot 合并转发结构不对: %s", cmd.Payload)
+				}
+			case "milky":
+				var call struct {
+					Method string `json:"method"`
+					Params struct {
+						Message []struct {
+							Type string `json:"type"`
+							Data struct {
+								Messages []struct {
+									SenderName string `json:"sender_name"`
+									Segments   []struct {
+										Type string            `json:"type"`
+										Data map[string]string `json:"data"`
+									} `json:"segments"`
+								} `json:"messages"`
+							} `json:"data"`
+						} `json:"message"`
+					} `json:"params"`
+				}
+				decodeCommandPayload(t, cmd, &call)
+				if call.Method != "send_group_message" || len(call.Params.Message) != 1 ||
+					call.Params.Message[0].Type != "forward" ||
+					len(call.Params.Message[0].Data.Messages) != 1 ||
+					call.Params.Message[0].Data.Messages[0].SenderName != "conformance-node" ||
+					len(call.Params.Message[0].Data.Messages[0].Segments) != 1 ||
+					call.Params.Message[0].Data.Messages[0].Segments[0].Type != "text" ||
+					call.Params.Message[0].Data.Messages[0].Segments[0].Data["text"] != "conformance-forward-body" {
+					t.Fatalf("milky 合并转发结构不对: %s", cmd.Payload)
+				}
+			default:
+				t.Fatalf("未覆盖的平台合并转发结构化断言: %s", a.Name)
 			}
 		},
 	},
 	{
 		name:     "stream",
 		declared: func(c transport.Capabilities) bool { return c.Stream },
-		check: func(t *testing.T, h Handle, ticket string) {
-			e := probeEffect()
-			e.ReplyTo = ticket
-			e.Message.Stream = &effect.StreamSpec{ID: "conformance-stream", Seq: 0, Final: true}
-			e.Message.Segments = []event.Segment{{Type: event.SegmentText, Text: "conformance-body"}}
-			cmd, err := h.Encode(e)
-			if err != nil {
-				t.Fatalf("流式编码失败: %v", err)
+		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
+			if a.Name != "wechat" || a.Mode != "ws" {
+				t.Fatalf("未覆盖的平台流式结构化断言: %s/%s", a.Name, a.Mode)
 			}
-			// 平台原生流式消息必须承载在 "stream" 对象里（企业微信 msgtype=stream），
-			// 只出现正文不算：那可能只是把流式当普通消息发送。
-			var body map[string]any
-			if err := jsonx.Unmarshal(cmd.Payload, &body); err != nil {
-				t.Fatalf("流式 payload 不是 JSON: %v (%s)", err, cmd.Payload)
-			}
-			stream, ok := body["stream"].(map[string]any)
-			if !ok {
-				t.Fatalf("流式 payload 缺少 stream 对象: %s", cmd.Payload)
-			}
-			if stream["id"] == nil || stream["id"] == "" {
-				t.Fatalf("流式 payload 缺少 stream.id: %s", cmd.Payload)
-			}
-			content, _ := stream["content"].(string)
-			if !strings.Contains(content, "conformance-body") {
-				t.Fatalf("流式 payload 缺少累计快照正文: %s", cmd.Payload)
-			}
-			if !containsRaw(cmd, "stream") {
-				t.Fatalf("流式标记没有出现在 headers 中: %v", cmd.Headers)
+			var firstID string
+			for i, final := range []bool{false, true} {
+				e := probeEffect()
+				e.ReplyTo = ticket
+				e.Message.Stream = &effect.StreamSpec{ID: "conformance-stream", Seq: i, Final: final}
+				e.Message.Segments = []event.Segment{{Type: event.SegmentText, Text: "conformance-body"}}
+				cmd, err := h.Encode(e)
+				if err != nil {
+					t.Fatalf("流式分片 %d 编码失败: %v", i, err)
+				}
+				// 平台原生流式消息必须承载在 "stream" 对象里（企业微信 msgtype=stream），
+				// 只出现正文不算：那可能只是把流式当普通消息发送。
+				var body struct {
+					MsgType string `json:"msgtype"`
+					Stream  struct {
+						ID      string `json:"id"`
+						Finish  bool   `json:"finish"`
+						Content string `json:"content"`
+					} `json:"stream"`
+				}
+				decodeCommandPayload(t, cmd, &body)
+				if body.MsgType != "stream" || !strings.HasPrefix(body.Stream.ID, "stream-") {
+					t.Fatalf("流式 payload 结构不对: %s", cmd.Payload)
+				}
+				if i == 0 {
+					firstID = body.Stream.ID
+				} else if body.Stream.ID != firstID {
+					t.Fatalf("同一流的 stream.id 不一致: %q != %q", body.Stream.ID, firstID)
+				}
+				if body.Stream.Finish != final {
+					t.Fatalf("Seq=%d final=%v 但 stream.finish=%v", i, final, body.Stream.Finish)
+				}
+				if body.Stream.Content != "conformance-body" {
+					t.Fatalf("流式 payload 缺少累计快照正文: %s", cmd.Payload)
+				}
+				if cmd.Headers["stream_id"] != body.Stream.ID ||
+					cmd.Headers["stream_seq"] != strconv.Itoa(i) ||
+					cmd.Headers["reply_req_id"] == "" {
+					t.Fatalf("流式 headers 不一致: %v", cmd.Headers)
+				}
 			}
 		},
 	},
 	{
 		name:     "quote_enrich",
 		declared: func(c transport.Capabilities) bool { return c.QuoteEnrich },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			t.Fatalf("QuoteEnrich 依赖平台 get_msg 回查，必须在 descriptor.Unverified 中说明原因")
 		},
 	},
 	{
 		name:     "group_files",
 		declared: func(c transport.Capabilities) bool { return c.GroupFiles },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.GroupFileManager); !ok {
 				t.Fatalf("声明 GroupFiles 但未实现 transport.GroupFileManager")
 			}
@@ -495,7 +899,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "group_folders",
 		declared: func(c transport.Capabilities) bool { return c.GroupFolders },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.GroupFolderManager); !ok {
 				t.Fatalf("声明 GroupFolders 但未实现 transport.GroupFolderManager")
 			}
@@ -507,7 +911,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "guild_roles",
 		declared: func(c transport.Capabilities) bool { return c.GuildRoles },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.RoleManager); !ok {
 				t.Fatalf("声明 GuildRoles 但未实现 transport.RoleManager")
 			}
@@ -516,7 +920,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "proxy_fetch",
 		declared: func(c transport.Capabilities) bool { return c.ProxyFetch },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.ProxyFetcher); !ok {
 				t.Fatalf("声明 ProxyFetch 但未实现 transport.ProxyFetcher")
 			}
@@ -525,7 +929,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "meta_api",
 		declared: func(c transport.Capabilities) bool { return c.MetaAPI },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.MetaProvider); !ok {
 				t.Fatalf("声明 MetaAPI 但未实现 transport.MetaProvider")
 			}
@@ -534,7 +938,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "internal_api",
 		declared: func(c transport.Capabilities) bool { return c.InternalAPI },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.InternalCaller); !ok {
 				t.Fatalf("声明 InternalAPI 但未实现 transport.InternalCaller")
 			}
@@ -543,7 +947,7 @@ var capabilityChecks = []capCheck{
 	{
 		name:     "ocr",
 		declared: func(c transport.Capabilities) bool { return c.OCR },
-		check: func(t *testing.T, h Handle, _ string) {
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
 			if _, ok := h.(transport.OCRService); !ok {
 				t.Fatalf("声明 OCR 但未实现 transport.OCRService")
 			}
@@ -567,7 +971,7 @@ func TestCapabilityPaths(t *testing.T) {
 				}
 				check := check
 				t.Run(check.name, func(t *testing.T) {
-					check.check(t, h, ticket)
+					check.check(t, a, h, ticket)
 				})
 			}
 		})
@@ -642,15 +1046,42 @@ func TestDecodeFixtures(t *testing.T) {
 			h := mustNew(t, a)
 			for _, f := range a.Decode {
 				t.Run(f.Name, func(t *testing.T) {
-					ev, err := h.Decode(fixtureDelivery(a, f))
+					d := fixtureDelivery(a, f)
+					ev, err := h.Decode(d)
 					if err != nil {
 						t.Fatalf("Decode: %v", err)
+					}
+					if ev.Schema != event.SchemaVersion {
+						t.Errorf("Schema = %d，want %d", ev.Schema, event.SchemaVersion)
+					}
+					if err := ev.Validate(); err != nil {
+						t.Errorf("event Validate: %v（%+v）", err, ev)
+					}
+					if ev.ID == "" {
+						t.Errorf("ID 为空")
+					}
+					if ev.Tenant != "conformance" || ev.Account != "1" {
+						t.Errorf("Tenant/Account = %q/%q，want conformance/1", ev.Tenant, ev.Account)
 					}
 					if ev.Platform != a.Name {
 						t.Errorf("Platform = %q，want %q", ev.Platform, a.Name)
 					}
 					if ev.Kind != f.Kind {
 						t.Errorf("Kind = %q，want %q", ev.Kind, f.Kind)
+					}
+					if ev.NativeID != f.NativeID {
+						t.Errorf("NativeID = %q，want %q", ev.NativeID, f.NativeID)
+					}
+					if ev.DedupKey == "" || ev.DedupKey != string(d.Receipt) {
+						t.Errorf("DedupKey = %q，want delivery receipt %q", ev.DedupKey, d.Receipt)
+					}
+					if ev.OccurredAt.IsZero() {
+						t.Errorf("OccurredAt 为零")
+					} else if !f.OccurredAt.IsZero() && !ev.OccurredAt.Equal(f.OccurredAt) {
+						t.Errorf("OccurredAt = %s，want %s", ev.OccurredAt.Format(time.RFC3339), f.OccurredAt.Format(time.RFC3339))
+					}
+					if ev.ReceivedAt.IsZero() {
+						t.Errorf("ReceivedAt 为零")
 					}
 					if ev.Chat.ID != f.ChatID {
 						t.Errorf("Chat.ID = %q，want %q", ev.Chat.ID, f.ChatID)
@@ -667,12 +1098,75 @@ func TestDecodeFixtures(t *testing.T) {
 					if f.SenderName != "" && ev.Sender.DisplayName != f.SenderName {
 						t.Errorf("Sender.DisplayName = %q，want %q", ev.Sender.DisplayName, f.SenderName)
 					}
+					if ev.Sender.GroupRole != f.SenderRole {
+						t.Errorf("Sender.GroupRole = %q，want %q", ev.Sender.GroupRole, f.SenderRole)
+					}
+					if ev.Caps.MentionAware != f.MentionAware {
+						t.Errorf("Caps.MentionAware = %v，want %v", ev.Caps.MentionAware, f.MentionAware)
+					}
+					if ev.Caps.DirectedAtBot != f.DirectedAtBot {
+						t.Errorf("Caps.DirectedAtBot = %v，want %v", ev.Caps.DirectedAtBot, f.DirectedAtBot)
+					}
+					if len(ev.Caps.Mentions) != len(f.Mentions) {
+						t.Errorf("Caps.Mentions = %+v，want %+v", ev.Caps.Mentions, f.Mentions)
+					} else {
+						for i, want := range f.Mentions {
+							got := ev.Caps.Mentions[i]
+							if got.ID != want.ID || got.DisplayName != want.DisplayName || got.IsSelf != want.IsSelf {
+								t.Errorf("Caps.Mentions[%d] = %+v，want %+v", i, got, want)
+							}
+						}
+					}
 					if f.SegmentCount > 0 && len(ev.Segments) != f.SegmentCount {
 						t.Errorf("len(Segments) = %d，want %d（%+v）", len(ev.Segments), f.SegmentCount, ev.Segments)
 					}
 					if f.FirstSegment != "" {
 						if len(ev.Segments) == 0 || ev.Segments[0].Type != f.FirstSegment {
 							t.Errorf("Segments[0].Type = %v，want %v", ev.Segments, f.FirstSegment)
+						}
+					}
+					if len(f.Segments) > 0 {
+						if len(ev.Segments) != len(f.Segments) {
+							t.Fatalf("len(Segments) = %d，want %d（%+v）", len(ev.Segments), len(f.Segments), ev.Segments)
+						}
+						for i, want := range f.Segments {
+							got := ev.Segments[i]
+							if got.Type != want.Type {
+								t.Errorf("Segments[%d].Type = %q，want %q", i, got.Type, want.Type)
+							}
+							if want.Text != "" && got.Text != want.Text {
+								t.Errorf("Segments[%d].Text = %q，want %q", i, got.Text, want.Text)
+							}
+							if want.URL != "" && got.URL != want.URL {
+								t.Errorf("Segments[%d].URL = %q，want %q", i, got.URL, want.URL)
+							}
+							if want.Name != "" && got.Name != want.Name {
+								t.Errorf("Segments[%d].Name = %q，want %q", i, got.Name, want.Name)
+							}
+							if want.ReplyToID != "" && got.ReplyToID != want.ReplyToID {
+								t.Errorf("Segments[%d].ReplyToID = %q，want %q", i, got.ReplyToID, want.ReplyToID)
+							}
+							if want.UserID != "" && got.UserID != want.UserID {
+								t.Errorf("Segments[%d].UserID = %q，want %q", i, got.UserID, want.UserID)
+							}
+							if want.FaceID != "" && got.FaceID != want.FaceID {
+								t.Errorf("Segments[%d].FaceID = %q，want %q", i, got.FaceID, want.FaceID)
+							}
+							for key, wantValue := range want.Extra {
+								raw, ok := got.Extra[key]
+								if !ok {
+									t.Errorf("Segments[%d].Extra[%q] 缺失（got=%v）", i, key, got.Extra)
+									continue
+								}
+								var gotValue string
+								if err := jsonx.Unmarshal(raw, &gotValue); err != nil {
+									t.Errorf("Segments[%d].Extra[%q] 不是字符串: %s", i, key, raw)
+									continue
+								}
+								if gotValue != wantValue {
+									t.Errorf("Segments[%d].Extra[%q] = %q，want %q", i, key, gotValue, wantValue)
+								}
+							}
 						}
 					}
 				})
@@ -1011,6 +1505,16 @@ func TestWeChatModeDependence(t *testing.T) {
 	if _, err := hookHandle.Encode(e); err == nil {
 		t.Fatalf("webhook 模式媒体编码应当失败")
 	}
+	uploader, ok := hookHandle.(transport.MediaUploader)
+	if !ok {
+		t.Fatalf("wechat 应实现 MediaUploader（webhook 模式返回 typed ErrNotSupported）")
+	}
+	if _, err := uploader.UploadMedia(context.Background(), transport.Media{Data: []byte("x"), Name: "a.png"}); !errors.Is(err, transport.ErrNotSupported) {
+		t.Fatalf("webhook UploadMedia err = %v，want ErrNotSupported", err)
+	}
+	if _, ok := wsHandle.(transport.MediaUploader); !ok {
+		t.Fatalf("wechat ws 应实现 MediaUploader")
+	}
 }
 
 // TestDiscordInteractionRoundTrip 验证 interactions 模式解码交互后能编码 followup。
@@ -1043,6 +1547,135 @@ func TestDiscordInteractionRoundTrip(t *testing.T) {
 	}
 }
 
+// TestCapabilityLimitBoundaries 校验声明的文本/媒体上限一致，且边界正文可编码。
+func TestCapabilityLimitBoundaries(t *testing.T) {
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			h, ticket := prepare(t, a)
+			caps := h.Capabilities()
+			if caps.MaxTextBytes < 0 || caps.MaxMediaBytes < 0 {
+				t.Fatalf("上限为负: text=%d media=%d", caps.MaxTextBytes, caps.MaxMediaBytes)
+			}
+			if caps.MaxMediaBytes > 0 && !caps.MediaUpload {
+				t.Fatalf("声明 MaxMediaBytes=%d 但未声明 MediaUpload", caps.MaxMediaBytes)
+			}
+			if caps.MaxTextBytes > 0 && caps.Actions.Supports(transport.CapSend) {
+				atLimit := strings.Repeat("a", caps.MaxTextBytes)
+				for name, text := range map[string]string{
+					"at-limit": atLimit,
+					"over":     atLimit + "b",
+				} {
+					e := probeEffect()
+					e.ReplyTo = ticket
+					e.Message.Segments = []event.Segment{{Type: event.SegmentText, Text: text}}
+					cmd, err := h.Encode(e)
+					if name == "at-limit" {
+						if err != nil {
+							t.Fatalf("正文恰好 %d 字节被拒绝: %v", caps.MaxTextBytes, err)
+						}
+						if len(cmd.Payload) == 0 && len(cmd.Headers) == 0 {
+							t.Fatalf("正文恰好 %d 字节编码结果为空", caps.MaxTextBytes)
+						}
+					} else if err == nil && len(cmd.Payload) == 0 && len(cmd.Headers) == 0 {
+						t.Fatalf("超限正文既未报错也未产生命令")
+					}
+				}
+			}
+			if caps.MaxMediaBytes > 0 && caps.MediaUpload {
+				const mediaURL = "https://conformance.example/limit.png"
+				e := probeEffect()
+				e.ReplyTo = ticket
+				e.Message.Segments = []event.Segment{{Type: event.SegmentImage, URL: mediaURL}}
+				cmd, err := h.Encode(e)
+				if err != nil {
+					t.Fatalf("声明 MaxMediaBytes=%d 但媒体编码失败: %v", caps.MaxMediaBytes, err)
+				}
+				assertStructuredMedia(t, a.Name, "limit", cmd, mediaURL, e.Chat)
+			}
+		})
+	}
+}
+
+// TestShardContract 校验 Shard() 在未连接状态下的取值约定：未声明可分片不得报告已分片，
+// 声明可分片的适配器在 Connect 前也不得声称已完成分片。
+func TestShardContract(t *testing.T) {
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			h := mustNew(t, a)
+			caps := h.Capabilities()
+			s, ok := h.(sharder)
+			if !ok {
+				if caps.Shardable {
+					t.Fatalf("声明 Shardable 但未实现 Shard()")
+				}
+				return
+			}
+			id, total, sharded := s.Shard()
+			if total < 1 {
+				t.Fatalf("Shard() total = %d，want >= 1", total)
+			}
+			if id < 0 || id >= total {
+				t.Fatalf("Shard() = %d/%d，id 越界", id, total)
+			}
+			if sharded && total < 2 {
+				t.Fatalf("Shard() 报告分片但 total = %d", total)
+			}
+			if !caps.Shardable && sharded {
+				t.Fatalf("未声明 Shardable 却报告 sharded=true (%d/%d)", id, total)
+			}
+			if caps.Shardable && sharded {
+				t.Fatalf("未连接时不应报告 sharded=true (%d/%d)", id, total)
+			}
+		})
+	}
+}
+
+// TestPassiveAndAckDeadlineContract 校验被动窗口与交互 ACK 的契约：
+// 必须凭 ticket 回复（或明确走主动推送），没有 ticket 时返回 ErrReplyWindowExpired；
+// 声明 AckDeadline 的适配器必须实现幂等的 InteractionAcker。
+func TestPassiveAndAckDeadlineContract(t *testing.T) {
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			h, ticket := prepare(t, a)
+			caps := h.Capabilities()
+			if caps.Passive.MaxAge > 0 {
+				e := probeEffect()
+				cmd, err := h.Encode(e)
+				activePush := a.Name == "wechat" && a.Mode == "ws"
+				if activePush {
+					if err != nil {
+						t.Fatalf("长期连接模式无 ticket 的主动推送编码失败: %v", err)
+					}
+					if cmd.Headers["active"] != "1" {
+						t.Fatalf("主动推送缺少 active=1 头: %v", cmd.Headers)
+					}
+				} else if !errors.Is(err, effect.ErrReplyWindowExpired) {
+					t.Fatalf("无 ticket 编码 err = %v，want ErrReplyWindowExpired", err)
+				}
+				if ticket == "" {
+					t.Fatalf("声明被动窗口但 prepare 未产生 ticket")
+				}
+				reply := probeEffect()
+				reply.ReplyTo = ticket
+				if _, err := h.Encode(reply); err != nil {
+					t.Fatalf("ticket=%q 编码失败: %v", ticket, err)
+				}
+			}
+			if caps.AckDeadline > 0 {
+				acker, ok := h.(transport.InteractionAcker)
+				if !ok {
+					t.Fatalf("声明 AckDeadline=%s 但未实现 transport.InteractionAcker", caps.AckDeadline)
+				}
+				for i := range 2 {
+					if err := acker.AckInteraction(context.Background(), event.Event{}); err != nil {
+						t.Fatalf("AckInteraction[%d] = %v，want nil（幂等）", i, err)
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestMatrixRows 校验矩阵覆盖全部平台且稳定。
 func TestMatrixRows(t *testing.T) {
 	rows, err := Matrix()
@@ -1053,8 +1686,10 @@ func TestMatrixRows(t *testing.T) {
 		t.Fatalf("矩阵 %d 行，want %d", len(rows), len(Adapters()))
 	}
 	platforms := make(map[string]struct{}, len(rows))
+	rowKeys := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		platforms[row.Adapter] = struct{}{}
+		rowKeys[row.Adapter+"/"+row.Mode] = struct{}{}
 		if row.Mode == "" {
 			t.Errorf("%s 缺少模式", row.Adapter)
 		}
@@ -1072,6 +1707,14 @@ func TestMatrixRows(t *testing.T) {
 	}
 	if len(platforms) != 8 {
 		t.Errorf("矩阵平台数 = %d，want 8: %v", len(platforms), platforms)
+	}
+	for _, want := range []string{
+		"onebot/reverse", "onebot/forward", "onebot/http_post",
+		"telegram/polling", "telegram/webhook",
+	} {
+		if _, ok := rowKeys[want]; !ok {
+			t.Errorf("矩阵缺少模式 %s", want)
+		}
 	}
 
 	again, err := Matrix()
