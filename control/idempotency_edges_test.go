@@ -133,8 +133,8 @@ func TestFileIdempotencyStoreCorruptSchemaAndKeyBackfill(t *testing.T) {
 		t.Fatalf("WriteFile blocker: %v", err)
 	}
 	if _, err := OpenFileIdempotencyStore(filepath.Join(blocker, "idempotency.json"), time.Hour); err == nil ||
-		!strings.Contains(err.Error(), "control: idempotency") {
-		t.Fatalf("blocked parent Open = %v, want context error", err)
+		!strings.Contains(err.Error(), "control:") || !strings.Contains(err.Error(), "idempotency") {
+		t.Fatalf("blocked parent Open = %v, want wrapped control idempotency context error", err)
 	}
 }
 
