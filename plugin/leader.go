@@ -104,10 +104,10 @@ func (l *Leader) Run(ctx context.Context) error {
 			}
 			continue
 		}
+		l.setActive(true)
 		if l.cfg.OnActive != nil {
 			l.cfg.OnActive(host)
 		}
-		l.setActive(true)
 
 		lost := l.renewLoop(ctx, &held)
 		l.setActive(false)
