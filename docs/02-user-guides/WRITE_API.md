@@ -59,7 +59,8 @@ admin:
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
 | GET | `/healthz`、`/readyz` | 公开 | 存活/就绪 |
-| GET | `/api/v1/accounts`、`/leases`、`/shards`、`/doctor` | viewer | 只读视图，语义不变 |
+| GET | `/api/v1/accounts`、`/leases`、`/shards` | viewer | 只读视图，语义不变 |
+| GET | `/api/v1/doctor` | operator | 启动前自检（含目录探针/本地 state 打开，viewer 不可调用，#354） |
 | GET | `/metrics` | viewer | Prometheus |
 | GET | `/api/v1/logs` | viewer | 审计查询（需配置 audit store） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 账号 handover（#236） |

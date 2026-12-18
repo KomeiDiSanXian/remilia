@@ -37,7 +37,7 @@ admin:
 | GET | `/api/v1/accounts` | viewer | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
 | GET | `/api/v1/leases` | viewer | 租约视图 |
 | GET | `/api/v1/shards` | viewer | 每个账号的 source 分片视图 |
-| GET | `/api/v1/doctor` | viewer | 启动前自检报告（离线安全子集）；存在 `fail` 时返回 503 |
+| GET | `/api/v1/doctor` | operator | 启动前自检报告（离线安全子集）；含目录探针与本地 state 打开，存在 `fail` 时返回 503 |
 | GET | `/api/v1/logs` | viewer | 审计查询（`actor`/`action`/`result`/`since`/`until`/`limit`） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 触发账号 drain（#236）；200/409/408/500 |
 | POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
@@ -67,7 +67,7 @@ curl -s http://127.0.0.1:8090/readyz
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/accounts
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/leases
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/metrics
-curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/doctor
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" http://127.0.0.1:8090/api/v1/doctor
 curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
   http://127.0.0.1:8090/api/v1/accounts/default/onebot/10001/drain
 curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \

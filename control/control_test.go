@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -374,6 +376,100 @@ func TestDoctorEndpoint(t *testing.T) {
 		}
 		if !strings.Contains(body, `"status":"fail"`) {
 			t.Fatalf("failing doctor body = %s", body)
+		}
+	})
+}
+
+// TestDoctorEndpointViewerCannotMutate 覆盖 #354：viewer token 不能触发
+// GET /api/v1/doctor 的探针副作用；operator 调用真实 doctor 时也必须只读，
+// 且响应反映缺失的 state_dir 为未初始化。
+func TestDoctorEndpointViewerCannotMutate(t *testing.T) {
+	t.Run("viewer denied before probe", func(t *testing.T) {
+		root := t.TempDir()
+		marker := filepath.Join(root, "mutated")
+		calls := 0
+		cfg := Config{
+			Node:     "node-a",
+			Addr:     "127.0.0.1:0",
+			Accounts: func() []runtime.AccountStatus { return nil },
+			Tokens: []TokenRule{
+				{Name: "viewer", Token: "viewer-token", Role: RoleViewer},
+				{Name: "operator", Token: "operator-token", Role: RoleOperator},
+			},
+			Doctor: func(context.Context) doctor.Report {
+				calls++
+				_ = os.WriteFile(marker, []byte("mutated"), 0o600)
+				return doctor.Report{}
+			},
+		}
+		_, base := startServer(t, cfg)
+		status, body := get(t, base+"/api/v1/doctor", "viewer-token")
+		if status != http.StatusForbidden {
+			t.Fatalf("viewer doctor = %d %s, want 403", status, body)
+		}
+		if calls != 0 {
+			t.Fatalf("viewer invoked doctor callback %d times", calls)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("viewer triggered filesystem mutation: %v", err)
+		}
+	})
+
+	t.Run("operator doctor is read-only and reports missing state", func(t *testing.T) {
+		root := t.TempDir()
+		account := doctor.Account{
+			Ref:       identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"},
+			StateDir:  filepath.Join(root, "state"),
+			SpoolDir:  filepath.Join(root, "spool"),
+			OutboxDir: filepath.Join(root, "outbox"),
+		}
+		input := doctor.Input{
+			Version: "test",
+			Config: &doctor.Config{
+				Node:     "node-a",
+				State:    doctor.StateBackend{Backend: "file"},
+				Lease:    doctor.LeaseBackend{Backend: "memory"},
+				Spool:    doctor.SpoolBackend{Backend: "wal"},
+				Outbox:   doctor.OutboxBackend{Backend: "file"},
+				Admin:    doctor.AdminConfig{Listen: "127.0.0.1:8090"},
+				Accounts: []doctor.Account{account},
+			},
+		}
+		cfg := Config{
+			Node:     "node-a",
+			Addr:     "127.0.0.1:0",
+			Accounts: func() []runtime.AccountStatus { return nil },
+			Tokens: []TokenRule{
+				{Name: "viewer", Token: "viewer-token", Role: RoleViewer},
+				{Name: "operator", Token: "operator-token", Role: RoleOperator},
+			},
+			Doctor: func(ctx context.Context) doctor.Report {
+				return doctor.Run(ctx, input)
+			},
+		}
+		_, base := startServer(t, cfg)
+		if status, body := get(t, base+"/api/v1/doctor", "viewer-token"); status != http.StatusForbidden {
+			t.Fatalf("viewer doctor = %d %s, want 403", status, body)
+		}
+		status, body := get(t, base+"/api/v1/doctor", "operator-token")
+		if status != http.StatusOK {
+			t.Fatalf("operator doctor = %d %s, want 200 (missing dirs are skip/not initialized)", status, body)
+		}
+		if !strings.Contains(body, `"not_initialized":1`) ||
+			!strings.Contains(body, `"data directories are not initialized`) {
+			t.Fatalf("doctor report does not reflect missing state dir: %s", body)
+		}
+		for _, path := range []string{account.StateDir, account.SpoolDir, account.OutboxDir} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("doctor created missing path %s: %v", path, err)
+			}
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatalf("ReadDir(root): %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("doctor created files under missing root: %v", entries)
 		}
 	})
 }
