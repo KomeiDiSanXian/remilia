@@ -2,7 +2,7 @@
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
-本文是 Remilia v2 质量闭环的执行规范：Issue 是问题契约，PR 是实现证明，Test / Evidence 是行为证据，Milestone 是系统级验收。四层必须可追溯。建设背景与分阶段执行计划见 [Issue / PR / Milestone 完整验收体系建设执行方案](./issue_and_pr.md)；版本级门槛与跨 Issue 依赖以 [#243](https://github.com/KomeiDiSanXian/remilia/issues/243) 为准。
+本文是 Remilia v2 质量闭环的执行规范：Issue 是问题契约，PR 是实现证明，Test / Evidence 是行为证据，Milestone 是系统级验收。四层必须可追溯。测试分层、行为契约、确定性与测试有效性规则见 [v2 测试分层、行为契约与质量门禁规范](./testing.md)；建设背景与分阶段执行计划见 [Issue / PR / Milestone 完整验收体系建设执行方案](./issue_and_pr.md)；版本级门槛与跨 Issue 依赖以 [#243](https://github.com/KomeiDiSanXian/remilia/issues/243) 为准。
 
 核心原则：**代码提交、PR 合并、CI 通过都不等于问题已解决，关闭是验收结果而不是开发进度。**
 
@@ -40,7 +40,16 @@ Issue 模板位于 `.github/ISSUE_TEMPLATE/`：
 
 Acceptance Criteria 必须针对具体问题填写，不能用通用 Checklist 代替。不适用项可以标记 N/A，但必须写明理由；不能通过静默省略来获得“完整”状态。
 
-### 2.2 Issue 状态与关闭规则
+### 2.2 Verification Plan 与测试层级
+
+每个 Issue 的 `## Verification Plan` 必须明确测试层级与覆盖范围，不能只写“添加测试”：
+
+- 按适用性声明 L1 单元 / L2 组件契约 / L3 集成 / L4 系统与故障 / L5 性能与稳定性；不适用项写 `N/A — <reason>`。
+- 对涉及状态变化的功能，说明正常、异常、边界、并发、取消、恢复、幂等行为中哪些适用、哪些不适用及理由。
+- 列出具体测试名称或场景、验证命令，以及高风险模块所需的故障、恢复、Race 和有效性证据。
+- 测试必须证明显式行为约束和不变量，而不仅是代码可以运行；确定性、隔离性和测试有效性要求见 [testing.md](./testing.md)。
+
+### 2.3 Issue 状态与关闭规则
 
 优先复用现有 GitHub Project 状态字段，不重复建字段：
 
@@ -75,10 +84,10 @@ PR 模板位于 `.github/PULL_REQUEST_TEMPLATE.md`，必须包含 Description、
 - 只有完成了某 Issue 的全部验收标准时才使用 `Fixes #N`；Issue 需要多个 PR 时使用 `Refs #N`，并在 Issue 中保留整体验收状态。
 - Acceptance Criteria Verification 必须逐条映射：
 
-| Criterion | Implementation | Verification | Result |
-|---|---|---|---|
-| AC-1 | 对应实现 | `TestXXX` | Pass |
-| AC-2 | 对应实现 | Manual verification | N/A — 原因 |
+| Criterion | Test Layer / Scope | Implementation | Verification | Result |
+|---|---|---|---|---|
+| AC-1 | L1/L2/L3… | 对应实现 | `TestXXX` | Pass |
+| AC-2 | L4（或 N/A） | 对应实现 | Manual verification | N/A — 原因 |
 
 - 每项 Acceptance Criteria 都必须有对应结果；无法验证的项目不能标记为 Pass；不适用项必须说明原因（`N/A — <reason>`）。
 - 不允许省略未完成项目，也不允许把未完成项移到 Limitations 后仍然关闭原 Issue。
@@ -86,7 +95,9 @@ PR 模板位于 `.github/PULL_REQUEST_TEMPLATE.md`，必须包含 Description、
 ### 3.2 回归测试与验证证据
 
 - Bug 修复必须包含能复现原问题的回归测试；确有不适合添加测试的情况，必须在 Regression Tests 中保留 `Exception: <reason>` 说明。
-- Verification Evidence 必须如实填写实际运行的检查（`go test ./...`、`go test -race`、集成测试、Redis/etcd 测试、故障注入、`go vet`、`golangci-lint`、pluginlint 等），不能勾选未运行的检查。
+- Regression Tests 必须说明测试层级（L1–L5）、行为矩阵覆盖（正常/异常/边界/并发/取消/恢复/幂等）和历史问题；高风险管理需说明哪种错误实现会导致测试失败，以及是否执行了变异/故障注入验证。
+- Verification Evidence 必须如实填写实际运行的检查（`go test ./...`、`go test -race`、契约测试、集成测试、Redis/etcd 测试、故障注入、`go vet`、`golangci-lint`、pluginlint 等），不能勾选未运行的检查。现有全量 `-race` 门禁不得因耗时降级。
+- 仅测试存在或 CI 绿色不足以证明行为正确；高风险模块的可观察行为、异常/恢复路径、确定性和测试有效性证据必须可追溯。测试层级的执行频率与门禁要求见 [testing.md](./testing.md)。
 - Compatibility 必须说明对 Public API、Config Schema、Event/Effect、State、Plugin、Platform Adapter、Existing Data 的影响。
 - Limitations 必须披露未解决项、已知边界、延期内容和后续 Issue。PR 合并不自动代表 Issue 验收完成。
 
@@ -153,11 +164,13 @@ CI 全绿只是其中一项条件，不是 Milestone 的充分条件。跨模块
 - 使用 `Fixes/Closes/Resolves #N` 时，关联 Issue 的验收复选框必须全部勾选；否则必须使用 `Refs #N` 保持 Issue 开放。高风险模块（state、spool/effect、lease/runtime、plugin、transport、AI）的 Go 变更必须勾选 `go test -race` 证据。
 - 机器人 PR 及带 `auto-fix` / `dependencies` 标签的 PR 豁免检查。
 - `.github/workflows/issue-closure.yml` 调用 `scripts/check-issue-closure.mjs` 在 Bug Issue 被关闭（`issues: [closed]`）时检查：Issue 必须有 Scope / Acceptance Criteria / Verification Plan、验收项全部勾选，且仓库测试文件引用该 Issue 编号或 Issue 命名的 `Test...` 函数（或 Issue 中保留显式 `Exception: <reason>`）。不合规的关闭会被自动 reopen 并留言说明缺失证据。
+- 自动化可以检查模板字段、Issue 关联、验收映射和证据勾选等流程完整性，但不能用正则表达式或脚本判断测试是否真实验证了业务行为、是否覆盖异常/恢复路径、是否具有确定性或是否能抓住错误实现；这些由代码审查、专项验证和变异/故障注入证据负责。不得通过削弱断言、扩大超时或跳过测试使自动化变绿。
 - 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`、`node --test scripts/issue-closure.test.mjs`。
 - 自动化只能检查流程完整性，不能自动证明业务行为正确；不能把模板中存在 Checklist 视为验收完成。代码审查、人工复核证据和 Milestone 人工验收仍不可替代。
 
 ## 7. 相关文档
 
+- [v2 测试分层、行为契约与质量门禁规范](./testing.md)
 - [Issue / PR / Milestone 完整验收体系建设执行方案](./issue_and_pr.md)
 - [文档写作与验收规范](../STYLE_GUIDE.md)
 - [版本模型](../notes/41-v2-versioning.md)

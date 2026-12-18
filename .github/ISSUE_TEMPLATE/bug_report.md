@@ -50,13 +50,40 @@ Mark inapplicable items explicitly instead of omitting them silently. -->
 
 ## Verification Plan
 
-<!-- Keep the applicable verification types and name the concrete tests/scenarios.
+<!-- Required (see docs/v2/testing.md):
+1. Test layers and coverage scope: mark applicable L1-L5; write "N/A — <reason>" for inapplicable layers.
+2. Behavior matrix: mark applicable behaviors; write "N/A — <reason>" for inapplicable ones.
+3. Test contract for each scenario: object, input, expected behavior, invariant, and which wrong
+   implementation the test must catch.
+4. Concrete tests/scenarios and commands. -->
+
+### Test Layers and Coverage Scope
+
+- L1 Unit:
+- L2 Contract:
+- L3 Integration:
+- L4 System / fault / recovery:
+- L5 Performance / stability:
+
+### Behavior Matrix
+
+- Normal:
+- Error:
+- Edge:
+- Concurrency:
+- Cancellation:
+- Recovery:
+- Idempotency:
+
+### Concrete Verification
+
 - Unit tests:
+- Contract tests:
 - Integration tests:
 - Race tests:
 - Restart / recovery tests:
 - Chaos / fault injection:
-- Manual verification: -->
+- Manual verification:
 
 ## Additional Context
 

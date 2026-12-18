@@ -370,6 +370,13 @@ test('repository PR template stays aligned with required headings', () => {
   ]) {
     assert.match(bugTemplate, new RegExp(`^##\\s+${heading}\\s*$`, 'm'))
   }
+  for (const heading of [
+    'Test Layers and Coverage Scope',
+    'Behavior Matrix',
+    'Concrete Verification',
+  ]) {
+    assert.match(bugTemplate, new RegExp(`^###\\s+${heading}\\s*$`, 'm'))
+  }
   const featureTemplate = readFileSync(
     new URL('../.github/ISSUE_TEMPLATE/feature_request.md', import.meta.url),
     'utf8',
@@ -384,5 +391,16 @@ test('repository PR template stays aligned with required headings', () => {
     'Verification Plan',
   ]) {
     assert.match(featureTemplate, new RegExp(`^##\\s+${heading.replace('/', '\\/')}\\s*$`, 'm'))
+  }
+  for (const heading of [
+    'Test Layers and Coverage Scope',
+    'Behavior Matrix',
+    'Concrete Verification',
+  ]) {
+    assert.match(featureTemplate, new RegExp(`^###\\s+${heading}\\s*$`, 'm'))
+  }
+  assert.match(template, /Test Layer/)
+  for (const layer of ['L1', 'L2', 'L3', 'L4', 'L5']) {
+    assert.match(template, new RegExp(`\\b${layer}\\b`), `PR template missing ${layer}`)
   }
 })
