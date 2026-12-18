@@ -33,7 +33,7 @@ admin:
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
 | GET | `/healthz` | 公开 | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit`、`config_reload` |
-| GET | `/readyz` | 公开 | 就绪；账号未 ready 或跨 scope 依赖 stale 时返回 503 |
+| GET | `/readyz` | 公开 | 就绪；本节点持有的账号未 ready（含 source Recv/连接失败、适配器永久错误、WS gateway 故障）或跨 scope 依赖 stale 时返回 503，`error` 暴露原因与 last error |
 | GET | `/api/v1/accounts` | viewer | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
 | GET | `/api/v1/leases` | viewer | 租约视图 |
 | GET | `/api/v1/shards` | viewer | 每个账号的 source 分片视图 |
@@ -54,6 +54,13 @@ admin:
 `/healthz` 在启用配置监听的进程里还会返回 `config_reload`（`enabled`、
 `last_attempt`、`last_success`、`restart_required`、`error`）。它只用于观测：失败的
 热加载不会改变 `/readyz`。字段与语义见[配置热加载与日志配置](CONFIG_RELOAD.md)。
+
+`/healthz` 只表示进程存活；`/readyz` 读取各持有账号 runtime 的就绪状态（#267）：
+source `Recv`/`Connect` 错误、Telegram 永久非重试鉴权/轮询错误、QQ WS gateway
+连接后断开/重连失败（500/4014/op9 等）都会让对应账号未就绪并返回 503，响应
+`error` 包含 `health.reason` 与 `health.last_error`。适配器恢复轮询或重新收到
+READY/RESUMED 后 runtime 自动恢复就绪，`/readyz` 回到 200；`/healthz` 始终保持
+200 liveness。
 
 不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
 v2 等价能力以本文与 [写 API](WRITE_API.md) 为准，未实现的能力（如持久化配置写入）
@@ -96,10 +103,11 @@ Invoke-RestMethod -Method Post -Headers @{
 |---|---|
 | `tenant` / `platform` / `account` | 账号标识 |
 | `owned` | 本节点当前持有该账号 lease |
-| `ready` | 账号 runtime 已启动且未停止 |
+| `ready` | 账号 runtime 已启动、未停止且 source/适配器入口健康（#267） |
 | `owner` | 当前 owner 节点 |
 | `epoch` | fencing epoch，接管后单调递增 |
 | `lease_expires` | 租约观测过期时间 |
+| `health` | 运行时健康快照：`ready`、`reason`、`last_error`、`last_error_at`、`source_errors` |
 | `spool.pending` | 已 append、未 commit 的事件数 |
 | `drain.phase` | `running` / `draining` / `drained` / `stopped` |
 | `drain.epoch` / `drain.next_epoch` | 释放前 epoch / 接任者预期 epoch |

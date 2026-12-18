@@ -714,6 +714,10 @@ func runMediaGC(ctx context.Context, cache *media.Cache, interval time.Duration)
 	}
 }
 
+// readyFunc 返回 /readyz 使用的生产就绪检查。
+//
+// #267：账号未 ready 时把 runtime.Health 的 reason/last_error 带进错误文本，
+// 让 /readyz 503 响应能定位 source Recv/适配器永久错误/gateway 故障。
 func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
 	return func(context.Context) error {
 		for _, st := range mgr.Status() {
@@ -721,12 +725,28 @@ func readyFunc(mgr *runtime.AccountManager) func(context.Context) error {
 				continue
 			}
 			if !st.Ready {
-				return fmt.Errorf("account %s owned but not ready", st.Account.Key())
+				return fmt.Errorf("account %s owned but not ready%s", st.Account.Key(), readinessDetail(st.Health))
 			}
 			if st.Stale {
 				return fmt.Errorf("account %s has stale cross-scope dependencies", st.Account.Key())
 			}
 		}
 		return nil
+	}
+}
+
+// readinessDetail 格式化 runtime 健康原因与最后错误。
+func readinessDetail(h runtime.Health) string {
+	reason := strings.TrimSpace(h.Reason)
+	lastErr := strings.TrimSpace(h.LastError)
+	switch {
+	case reason != "" && lastErr != "":
+		return ": " + reason + ": " + lastErr
+	case reason != "":
+		return ": " + reason
+	case lastErr != "":
+		return ": " + lastErr
+	default:
+		return ""
 	}
 }

@@ -23,7 +23,9 @@ import (
 
 // startKickWSServer 启动模拟企业微信长连接：首个连接在订阅后发送
 // disconnected_event 并断线；后续连接在订阅后推送一条普通消息。
-func startKickWSServer(t *testing.T) (endpoint string, kicked <-chan struct{}) {
+// kickAfter 非 nil 时在订阅确认后等待它关闭再发送踢下线事件（#267：runtime
+// 已消费适配器健康信号，测试需要先观察 kick 前的 ready 状态，不能靠时序竞争）。
+func startKickWSServer(t *testing.T, kickAfter <-chan struct{}) (endpoint string, kicked <-chan struct{}) {
 	t.Helper()
 	upgrader := websocket.Upgrader{}
 	kickedCh := make(chan struct{})
@@ -59,6 +61,13 @@ func startKickWSServer(t *testing.T) (endpoint string, kicked <-chan struct{}) {
 				return
 			}
 			if n == 1 {
+				if kickAfter != nil {
+					select {
+					case <-kickAfter:
+					case <-t.Context().Done():
+						return
+					}
+				}
 				_ = write(Frame{
 					Cmd:     cmdEventCallback,
 					Headers: FrameHeaders{ReqID: "kick-1"},
@@ -104,7 +113,7 @@ func newKickTestAdapter(t *testing.T, endpoint string) *Adapter {
 // 让 runtime 将 source 标为不健康并反映到 Ready()/Health()，且 Connect 可无需重启重连。
 func TestWeChatKickedMarksSourceUnhealthyAndAllowsReconnect(t *testing.T) {
 	t.Run("adapter recv and reconnect", func(t *testing.T) {
-		endpoint, kicked := startKickWSServer(t)
+		endpoint, kicked := startKickWSServer(t, nil)
 		a := newKickTestAdapter(t, endpoint)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -164,7 +173,11 @@ func TestWeChatKickedMarksSourceUnhealthyAndAllowsReconnect(t *testing.T) {
 	})
 
 	t.Run("runtime marks source unhealthy", func(t *testing.T) {
-		endpoint, kicked := startKickWSServer(t)
+		allowKick := make(chan struct{})
+		var kickOnce sync.Once
+		releaseKick := func() { kickOnce.Do(func() { close(allowKick) }) }
+		t.Cleanup(releaseKick)
+		endpoint, kicked := startKickWSServer(t, allowKick)
 		a := newKickTestAdapter(t, endpoint)
 		errCh := make(chan error, 8)
 		rt, err := runtime.New(runtime.Config{
@@ -193,6 +206,9 @@ func TestWeChatKickedMarksSourceUnhealthyAndAllowsReconnect(t *testing.T) {
 		if !rt.Ready() {
 			t.Fatalf("runtime not ready before kick: %+v", rt.Health())
 		}
+		// #267：runtime 会实时消费适配器健康信号，先确认 kick 前 ready，
+		// 再由测试显式放行踢下线事件，避免事件早于断言到达造成时序竞争。
+		releaseKick()
 		<-kicked
 
 		timer := time.NewTimer(5 * time.Second)

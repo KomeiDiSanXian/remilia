@@ -74,7 +74,8 @@ type Config struct {
 	JobAction func(context.Context, JobRef, JobAction) (JobState, error)
 	// ConfigReload 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/reload。
 	ConfigReload func(context.Context) (ConfigReloadResult, error)
-	// Ready 可选；返回非 nil 时 /readyz 为 503。
+	// Ready 可选；返回非 nil 时 /readyz 为 503，错误文本写入响应 error 字段。
+	// #267 生产接线会把未就绪账号的 runtime Health reason/last_error 带入错误。
 	Ready func(context.Context) error
 	// Doctor 可选；非 nil 时提供 GET /api/v1/doctor（安全子集，离线检查）。
 	Doctor func(context.Context) doctor.Report

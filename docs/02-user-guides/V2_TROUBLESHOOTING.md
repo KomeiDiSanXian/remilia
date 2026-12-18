@@ -24,8 +24,11 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/ap
 curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 ```
 
-`/healthz` 只表示进程存活；`/readyz` 会检查本节点持有的账号是否 ready，
-以及跨 scope 依赖是否 stale。`admin.listen` 绑定非回环地址时必须配置
+`/healthz` 只表示进程存活；`/readyz` 会检查本节点持有的账号是否 ready
+（包括 source `Recv`/`Connect` 失败、适配器永久鉴权/轮询错误与 WS gateway
+连接后故障，见 `health` 字段），以及跨 scope 依赖是否 stale。未就绪时
+`/readyz` 返回 503，`error` 中带 `health.reason` 与 `health.last_error`；
+适配器重连/成功轮询后自动恢复。`admin.listen` 绑定非回环地址时必须配置
 `admin.token`，否则启动会被拒绝。
 
 `/api/v1/accounts` 关键字段：
@@ -35,7 +38,8 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 | `owner` | 当前持有账号 lease 的节点 |
 | `epoch` | fencing epoch，接管后单调递增 |
 | `lease_expires` | 租约观测过期时间 |
-| `ready` | 该账号 runtime 已启动且未停止 |
+| `ready` | 该账号 runtime 已启动、未停止且 source/适配器入口健康 |
+| `health` | 健康诊断：`reason`、`last_error`、`last_error_at`、`source_errors` |
 | `spool.pending` | 已 append、未 commit 的事件数 |
 
 ## 2. 收不到回复 / `/ping` 无响应

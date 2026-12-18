@@ -137,8 +137,14 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		Username string `json:"username"`
 	}
 	if err := a.call(ctx, "getMe", nil, &me); err != nil {
+		// #267：401/403/400 等不可重试的鉴权/请求错误必须暴露给健康检查，
+		// 让 Connect 失败在 LastError/LastErrorAt 中可见。
+		if !transientPollError(err) {
+			a.recordPollError(err)
+		}
 		return fmt.Errorf("telegram: getMe: %w", err)
 	}
+	a.clearPollError()
 	a.mu.Lock()
 	a.connected = true
 	a.botID = me.ID
@@ -1169,6 +1175,15 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 	}
 	var api apiResponse
 	if err := jsonx.Unmarshal(raw, &api); err != nil {
+		// #267：非 JSON 的 4xx/5xx 响应也要保留 HTTP 错误码，避免永久鉴权失败
+		// 被当成可重试的解码/网络错误。
+		if resp.StatusCode >= http.StatusBadRequest {
+			description := strings.TrimSpace(string(raw))
+			if description == "" {
+				description = http.StatusText(resp.StatusCode)
+			}
+			return &apiError{Code: resp.StatusCode, Description: description}
+		}
 		return fmt.Errorf("telegram: decode response (status %d): %w", resp.StatusCode, err)
 	}
 	if !api.OK {
