@@ -229,15 +229,32 @@ var capabilityChecks = []capCheck{
 		declared: func(c transport.Capabilities) bool { return c.MediaUpload },
 		check: func(t *testing.T, h Handle, ticket string) {
 			const mediaURL = "https://conformance.example/media.png"
-			e := probeEffect()
-			e.ReplyTo = ticket
-			e.Message.Segments = []event.Segment{{Type: event.SegmentImage, URL: mediaURL}}
-			cmd, err := h.Encode(e)
-			if err != nil {
-				t.Fatalf("媒体发送编码失败: %v", err)
+			// #371：媒体探针同时覆盖普通群聊与频道（ParentID 非空）两种会话，
+			// 防止适配器只在群聊路径保留媒体、频道路径静默丢图。
+			chats := []struct {
+				name string
+				chat event.Chat
+			}{
+				{"group", event.Chat{ID: "conformance-chat", IsGroup: true}},
+				{"guild", event.Chat{ID: "conformance-chat", IsGroup: true, ParentID: "conformance-guild"}},
 			}
-			if !containsRaw(cmd, mediaURL) {
-				t.Fatalf("媒体 URL 没有出现在编码结果中: payload=%s headers=%v", cmd.Payload, cmd.Headers)
+			for _, tc := range chats {
+				e := probeEffect()
+				e.Chat = tc.chat
+				e.ReplyTo = ticket
+				e.Message.Segments = []event.Segment{{Type: event.SegmentImage, URL: mediaURL}}
+				cmd, err := h.Encode(e)
+				if err != nil {
+					// 平台明确不支持该会话形态时允许返回 typed ErrNotSupported，
+					// 但不能静默返回不带媒体的成功结果。
+					if errors.Is(err, transport.ErrNotSupported) {
+						continue
+					}
+					t.Fatalf("%s 媒体发送编码失败: %v", tc.name, err)
+				}
+				if !containsRaw(cmd, mediaURL) {
+					t.Fatalf("%s 媒体 URL 没有出现在编码结果中: payload=%s headers=%v", tc.name, cmd.Payload, cmd.Headers)
+				}
 			}
 		},
 	},

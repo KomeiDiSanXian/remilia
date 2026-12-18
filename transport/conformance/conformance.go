@@ -497,7 +497,7 @@ func qqWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "webhook",
-		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。",
+		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）。",
 		New: func(Env) (Handle, error) {
 			a, err := qq.New(qq.Config{
 				Account:    account("qq"),
