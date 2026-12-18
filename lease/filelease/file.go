@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,11 +321,39 @@ func writeAtomic(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := replaceFile(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+// replaceFile 原子替换目标文件；Windows 上 Watcher 轮询读取目标文件时
+// os.Rename 可能短暂返回 Access is denied（共享冲突），这里做有界重试（#491）。
+func replaceFile(tmp, dst string) error {
+	return replaceFileWithRename(tmp, dst, os.Rename, 2*time.Millisecond)
+}
+
+func replaceFileWithRename(tmp, dst string, rename func(string, string) error, delay time.Duration) error {
+	const attempts = 10
+	err := rename(tmp, dst)
+	if err == nil {
+		return nil
+	}
+	if runtime.GOOS != "windows" && !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	for range attempts {
+		if delay > 0 {
+			time.Sleep(delay)
+		} else {
+			runtime.Gosched()
+		}
+		if err = rename(tmp, dst); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func hashKey(key string) string {
