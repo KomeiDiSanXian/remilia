@@ -121,6 +121,40 @@ func TestShardSchedulerRetainAndIdleTTL(t *testing.T) {
 	}
 }
 
+// TestShardSchedulerRetainRemovesAllDeadShards 覆盖 #381：Retain 必须检查
+// 快照中的全部 shard，不能在遍历 s.order 时修改切片导致跳过后续死 shard。
+func TestShardSchedulerRetainRemovesAllDeadShards(t *testing.T) {
+	s := newTestScheduler(t, ShardPolicy{DefaultWeight: 1, MaxBatch: 1})
+	now := time.Unix(5000, 0).UTC()
+	s.Observe([]string{"a", "b", "c"}, now)
+	s.Retain(map[string]struct{}{})
+	if s.Len() != 0 {
+		t.Fatalf("Len after Retain(empty) = %d, want 0; snapshot=%+v", s.Len(), s.Snapshot())
+	}
+	if len(s.Snapshot()) != 0 {
+		t.Fatalf("Snapshot after Retain(empty) = %+v, want empty", s.Snapshot())
+	}
+}
+
+// TestShardSchedulerPruneIdleRemovesAllExpired 覆盖 #381：PruneIdle 必须
+// 移除所有过期 shard，混合 live/dead 时保持存活 shard 的相对顺序。
+func TestShardSchedulerPruneIdleRemovesAllExpired(t *testing.T) {
+	s := newTestScheduler(t, ShardPolicy{DefaultWeight: 1, MaxBatch: 1, IdleTTL: time.Minute})
+	start := time.Unix(6000, 0).UTC()
+	s.Observe([]string{"a", "b", "c"}, start)
+	// 交错刷新 b（存活）：b 在 prune 前 50s 仍新鲜，a/c 已超过 60s TTL。
+	s.Observe([]string{"b"}, start.Add(60*time.Second))
+	pruneAt := start.Add(110 * time.Second)
+	s.PruneIdle(pruneAt)
+	snap := s.Snapshot()
+	if s.Len() != 1 || len(snap) != 1 || snap[0].Key != "b" {
+		t.Fatalf("after PruneIdle Len=%d snapshot=%+v, want only b", s.Len(), snap)
+	}
+	if turn, ok := s.Next(pruneAt, nil); !ok || turn.Key != "b" {
+		t.Fatalf("Next after PruneIdle = %+v, %v; want b", turn, ok)
+	}
+}
+
 func TestShardPolicyValidate(t *testing.T) {
 	if err := (ShardPolicy{DefaultWeight: 1, MaxBatch: 1, IdleTTL: time.Second}).Validate(); err != nil {
 		t.Fatalf("valid policy: %v", err)
