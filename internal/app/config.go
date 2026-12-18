@@ -47,6 +47,7 @@ type Config struct {
 	Placement     PlacementConfig           `yaml:"placement"`
 	Egress        EgressConfig              `yaml:"egress"`
 	QoS           QoSConfig                 `yaml:"qos"`
+	Replay        ReplayConfig              `yaml:"replay"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
 	// ExternalPlugins 声明通过 plugin/wasm 加载的外部 WASM 插件（#186）。
 	// 这里只描述定位信息；Manifest 的 source/isolation 由加载器固定为
@@ -481,6 +482,38 @@ func (c *Config) validateEgress() error {
 		return fmt.Errorf("config: %w", err)
 	}
 	return nil
+}
+
+// ReplayConfig 是 remilia-replay 的默认确定性/外部调用录制回放配置（#441）。
+//
+// 生产入口不读取该配置；remilia-replay 命令行参数可覆盖对应字段。所有字段
+// 可选，缺省保持旧的非确定性回放行为。
+type ReplayConfig struct {
+	Deterministic bool           `yaml:"deterministic"`
+	Seed          uint64         `yaml:"seed"`
+	VirtualStart  string         `yaml:"virtual_start"`
+	VirtualEnd    string         `yaml:"virtual_end"`
+	Cassette      CassetteConfig `yaml:"cassette"`
+}
+
+// CassetteConfig 是外部 HTTP/MCP/AI Provider 调用 cassette 配置（#441）。
+type CassetteConfig struct {
+	// Dir 是 cassette 目录（每个服务一个 <service>.json 版本化文件）。
+	Dir string `yaml:"dir"`
+	// Mode 是 off | record | replay。
+	Mode string `yaml:"mode"`
+	// MissPolicy 是 replay 缓存缺失策略：fail | record | passthrough | fallback。
+	MissPolicy string `yaml:"miss_policy"`
+	// MaxResponseBytes/MaxRequestBytes 是响应/请求正文大小上限；0 使用默认 4 MiB。
+	MaxResponseBytes int64 `yaml:"max_response_bytes"`
+	MaxRequestBytes  int64 `yaml:"max_request_bytes"`
+	// MaxEntries 是单个服务磁带条目上限；0 使用默认 10000。
+	MaxEntries int `yaml:"max_entries"`
+	// RedactHeaders/RedactQuery 是额外需要脱敏的头/查询参数名。
+	RedactHeaders []string `yaml:"redact_headers"`
+	RedactQuery   []string `yaml:"redact_query"`
+	// RedactValues 是额外需要从磁带中抹除的显式秘密值。
+	RedactValues []string `yaml:"redact_values"`
 }
 
 // QoSConfig 是公平调度、优先级与入口配额配置（#241）。
@@ -1435,7 +1468,69 @@ func (c *Config) validate() error {
 	if err := c.validateEgress(); err != nil {
 		return err
 	}
+	if err := c.validateReplay(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateReplay 校验 #441 回放/确定性/cassette 配置。
+func (c *Config) validateReplay() error {
+	r := c.Replay
+	if r.VirtualStart != "" {
+		if _, err := parseReplayTime(r.VirtualStart, false); err != nil {
+			return fmt.Errorf("config: replay.virtual_start: %w", err)
+		}
+	}
+	if r.VirtualEnd != "" {
+		if _, err := parseReplayTime(r.VirtualEnd, true); err != nil {
+			return fmt.Errorf("config: replay.virtual_end: %w", err)
+		}
+	}
+	if r.VirtualStart != "" && r.VirtualEnd != "" {
+		start, _ := parseReplayTime(r.VirtualStart, false)
+		end, _ := parseReplayTime(r.VirtualEnd, true)
+		if end.Before(start) {
+			return errors.New("config: replay.virtual_end must not be before replay.virtual_start")
+		}
+	}
+	switch r.Cassette.Mode {
+	case "", "off", "record", "replay":
+	default:
+		return fmt.Errorf("config: replay.cassette.mode must be off|record|replay, got %q", r.Cassette.Mode)
+	}
+	switch r.Cassette.MissPolicy {
+	case "", "fail", "record", "passthrough", "fallback":
+	default:
+		return fmt.Errorf("config: replay.cassette.miss_policy must be fail|record|passthrough|fallback, got %q", r.Cassette.MissPolicy)
+	}
+	if r.Cassette.MaxResponseBytes < 0 {
+		return errors.New("config: replay.cassette.max_response_bytes must be >= 0")
+	}
+	if r.Cassette.MaxRequestBytes < 0 {
+		return errors.New("config: replay.cassette.max_request_bytes must be >= 0")
+	}
+	if r.Cassette.MaxEntries < 0 {
+		return errors.New("config: replay.cassette.max_entries must be >= 0")
+	}
+	return nil
+}
+
+func parseReplayTime(raw string, endOfDay bool) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", raw, time.UTC); err == nil {
+		if endOfDay {
+			return t.Add(24*time.Hour - time.Nanosecond), nil
+		}
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("invalid time %q (want RFC3339 or YYYY-MM-DD)", raw)
 }
 
 // validateAdmin 校验 admin.token/tokens、审计与幂等配置（#187）。

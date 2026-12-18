@@ -92,6 +92,24 @@ egress:
   #       kinds: [group_message]
   #       types: [event]       # event | effect
 
+# 离线回放默认配置（#441）：仅 remilia-replay 使用，生产入口忽略。
+# 命令行同名参数优先；未启用时保持旧的墙钟/实时随机行为。
+# replay:
+#   deterministic: false
+#   seed: 0
+#   virtual_start: "2026-12-01T00:00:00Z"
+#   virtual_end: "2026-12-13T23:59:59Z"
+#   cassette:
+#     dir: data/v2/replay/cassettes
+#     mode: off              # off | record | replay
+#     miss_policy: fail      # fail | record | passthrough | fallback
+#     max_response_bytes: 4194304
+#     max_request_bytes: 4194304
+#     max_entries: 10000
+#     redact_headers: []     # 额外敏感头名（默认已覆盖 Authorization/Cookie/Token 等）
+#     redact_query: []       # 额外敏感查询参数名
+#     redact_values: []      # 额外需要从磁带存储中抹除的显式秘密值
+
 accounts:
   - tenant: default
     platform: onebot

@@ -43,6 +43,8 @@ type (
 	ConnectorWebhookConfig = app.ConnectorWebhookConfig
 	ConnectorPollConfig    = app.ConnectorPollConfig
 	ConnectorMappingConfig = app.ConnectorMappingConfig
+	ReplayConfig           = app.ReplayConfig
+	CassetteConfig         = app.CassetteConfig
 	PluginTrustConfig      = trust.Config
 )
 

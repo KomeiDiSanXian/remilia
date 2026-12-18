@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 )
@@ -80,17 +81,18 @@ type contextArena100 struct {
 	slots [100]Context
 }
 
-func initContextData(d *contextData, std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService, matchers []*Matcher) {
+func initContextData(d *contextData, std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService, matchers []*Matcher, primitives clock.Source) {
 	d.std = std
 	d.ev = ev
 	d.emitter = emitter
 	d.interactions = interactions
 	d.matchers = matchers
+	d.primitives = primitives
 }
 
 // newInlineContextArena 按候选数量选择最小的连续 arena，返回共享数据与
 // 指向同一分配的 n 个 Context 视图；slots 的 data/idx 在分配阶段一次性填好。
-func newInlineContextArena(candidates []*Matcher, std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService) (*contextData, []Context) {
+func newInlineContextArena(candidates []*Matcher, std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService, primitives clock.Source) (*contextData, []Context) {
 	n := len(candidates)
 	initSlots := func(slots []Context, data *contextData) {
 		for i := range candidates {
@@ -101,71 +103,71 @@ func newInlineContextArena(candidates []*Matcher, std context.Context, ev event.
 	switch {
 	case n <= 1:
 		a := &contextArena1{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 2:
 		a := &contextArena2{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 4:
 		a := &contextArena4{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 8:
 		a := &contextArena8{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 16:
 		a := &contextArena16{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 20:
 		a := &contextArena20{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 24:
 		a := &contextArena24{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 32:
 		a := &contextArena32{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 48:
 		a := &contextArena48{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 64:
 		a := &contextArena64{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	case n <= 80:
 		a := &contextArena80{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	default:
 		a := &contextArena100{}
-		initContextData(&a.data, std, ev, emitter, interactions, candidates)
+		initContextData(&a.data, std, ev, emitter, interactions, candidates, primitives)
 		initSlots(a.slots[:n], &a.data)
 		return &a.data, a.slots[:n]
 	}
 }
 
 // newContextBundle 分配事件共享数据与一个 scratch Context 视图（用于按需路径）。
-func newContextBundle(std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService) (*contextData, *Context) {
+func newContextBundle(std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService, primitives clock.Source) (*contextData, *Context) {
 	b := &contextBundle{}
-	initContextData(&b.data, std, ev, emitter, interactions, nil)
+	initContextData(&b.data, std, ev, emitter, interactions, nil, primitives)
 	b.ctx.data = &b.data
 	return &b.data, &b.ctx
 }

@@ -71,9 +71,13 @@ func setup(pctx *plugin.Context) (any, error) {
 	if st == nil {
 		st = state.NewMemory()
 	}
+	client := pctx.HTTPClient("subscription")
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
 	p := &Plugin{
 		store: st, emitter: pctx.Emitter, engine: pctx.Engine,
-		client: &http.Client{Timeout: 15 * time.Second},
+		client: client,
 		feeds:  make(map[string]Feed),
 	}
 	if pctx.Account != nil {

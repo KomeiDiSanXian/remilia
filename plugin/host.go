@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
@@ -66,6 +67,11 @@ type Context struct {
 	Bus *Bus
 	// Logger 是插件日志器；未配置时为 slog.Default()。
 	Logger *slog.Logger
+	// Clock/Random/IDGenerator 是注入的时间、随机与 ID 原语（#441）；
+	// 缺省使用真实实现，既有插件不受影响。
+	Clock       clock.Clock
+	Random      clock.Random
+	IDGenerator clock.IDGenerator
 
 	// Generation 是当前 Host incarnation；0 表示未知。
 	Generation Generation
@@ -116,6 +122,8 @@ type HostConfig struct {
 	Resolver Resolver
 	// SetupTimeout 限制单个 Setup/Activate；<=0 表示不限制，默认 10s。
 	SetupTimeout time.Duration
+	// Primitives 是注入的时间/随机/ID 原语（#441）；缺省字段补齐为真实实现。
+	Primitives clock.Source
 }
 
 // hostRegistrationSeq 为每个 Host 生成进程内唯一的注册分组命名空间。
@@ -168,6 +176,9 @@ type Host struct {
 	// 该插件的全部历史代次，阻止已拆除实例的迟到 goroutine 继续订阅。
 	busEpochs   map[string][]uint64
 	busEpochSeq uint64
+
+	// primitives 是 Host 级时间/随机/ID 原语（#441）。
+	primitives clock.Source
 }
 
 type depRecord struct {
@@ -215,9 +226,11 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 	if timeoutCtx == nil {
 		timeoutCtx = context.WithTimeout
 	}
+	primitives := clock.Normalize(cfg.Primitives)
 	h := &Host{
 		cfg:        cfg,
 		timeoutCtx: timeoutCtx,
+		primitives: primitives,
 		hostID:     hostRegistrationSeq.Add(1),
 		instances:  make(map[string]any),
 		descs:      make(map[string]*Descriptor),
@@ -1082,6 +1095,9 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Generation:   generation,
 		Generations:  generations,
 		Resolver:     h.cfg.Resolver,
+		Clock:        h.primitives.Clock,
+		Random:       h.primitives.Random,
+		IDGenerator:  h.primitives.IDGenerator,
 		depScopes:    scopes,
 		depRevisions: depRevisions,
 		host:         h,
@@ -1181,7 +1197,7 @@ func (h *Host) Audit(rec AuditRecord) {
 		return
 	}
 	if rec.Time.IsZero() {
-		rec.Time = time.Now().UTC()
+		rec.Time = h.primitives.Now().UTC()
 	}
 	if err := sink.Audit(rec); err != nil && h.cfg.Logger != nil {
 		h.cfg.Logger.Warn("plugin: audit sink rejected record",

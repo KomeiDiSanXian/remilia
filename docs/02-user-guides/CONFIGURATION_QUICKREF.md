@@ -31,6 +31,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239） |
 | `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`（#186） |
 | `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
+| `replay` | 仅 `remilia-replay` 读取的可选默认配置：`deterministic`、`seed`、`virtual_start`、`virtual_end`、`cassette`（`dir`、`mode`、`miss_policy`、大小上限/脱敏列表，#441） |
 | `ha` | `mode`、`profile`、`cluster_leader`、`lease`、`spool`、`outbox` |
 
 ## 账号

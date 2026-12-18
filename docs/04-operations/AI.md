@@ -18,8 +18,13 @@
 
 - **没有隐式网络请求**。只有显式配置 `plugins.ai.provider` 才启用插件；`provider: echo`
   完全离线。`provider` 留空时插件不注册命令、不构造 Provider、不连接 MCP。
-- 离线回放（`remilia-replay`，`plugin.ServiceOffline=true`）强制使用 `EchoProvider`，
-  并跳过 MCP 发现，保证回放可重复且无外部副作用。
+- 离线回放（`remilia-replay`，`plugin.ServiceOffline=true`）默认强制使用 `EchoProvider`，
+  并跳过 MCP 发现，保证回放可重复且无外部副作用。当 `remilia-replay` 配置/传入
+  `-cassette-mode record|replay`（或确定性 reject guard）时，`builtin/ai` 通过
+  `pctx.HTTPClient("openai")`/`pctx.HTTPClient("mcp:<server>")` 使用注入的外部调用
+  客户端：replay 只读脱敏 cassette、不访问网络，record 录制真实响应；确定性模式下
+  没有 cassette 的调用被 reject guard 阻断并列入报告 `nondeterminism`（#441，详见
+  [REPLAY.md](./REPLAY.md)）。
 - framework 包不 import `builtin/`；`builtin/ai` 可以 import `builtin/messagelog` 的
   查询接口，反向依赖不存在。
 

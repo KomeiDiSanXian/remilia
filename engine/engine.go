@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -74,6 +75,8 @@ type engineState struct {
 	temps []*Matcher
 	// clock 是 TTL 判定使用的时钟，默认 time.Now（测试可注入）。
 	clock func() time.Time
+	// primitives 是可注入的时间/随机/ID 原语，默认真实实现；SetClock 会同步 Clock。
+	primitives clock.Source
 
 	// generic 保存无法按命令词索引的 matcher（正则/前缀/规则/自定义前缀定义），
 	// defCommands 按 kind + 命令名索引默认前缀 "/" 的 Definition matcher，
@@ -108,12 +111,14 @@ type candidateKey struct {
 }
 
 func newEngineState(matchers []*Matcher, middlewares []namedMiddleware, authorizer Authorizer, errs []error) *engineState {
+	primitives := clock.Normalize(clock.Source{})
 	return &engineState{
 		matchers:    matchers,
 		middlewares: middlewares,
 		authorizer:  authorizer,
 		errs:        errs,
-		clock:       time.Now,
+		clock:       primitives.Clock.Now,
+		primitives:  primitives,
 	}
 }
 
@@ -127,6 +132,7 @@ func (s *engineState) fork() *engineState {
 		disabled:     s.disabled,
 		temps:        s.temps,
 		clock:        s.clock,
+		primitives:   s.primitives,
 		interactions: s.interactions,
 	}
 }
@@ -864,6 +870,37 @@ func (e *Engine) SetClock(now func() time.Time) *Engine {
 	cur := e.state.Load().(*engineState)
 	next := cur.fork()
 	next.clock = now
+	if next.primitives.Clock == nil || next.primitives.Random == nil || next.primitives.IDGenerator == nil {
+		next.primitives = clock.Normalize(next.primitives)
+	}
+	next.primitives.Clock = clock.Func(now)
+	e.state.Store(next)
+	return e
+}
+
+// SetPrimitives 注入运行时时间/随机/ID 原语（#441）。
+//
+// 未设置的字段保留当前实现（默认真实实现），因此可以只覆盖随机源或 ID 生成器。
+// 与 SetClock 一样应尽量在注册 TTL matcher/handler 之前调用；已注册 handler
+// 通过 Context 动态读取共享 engineState 中的原语。
+func (e *Engine) SetPrimitives(src clock.Source) *Engine {
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	next := cur.fork()
+	if next.primitives.Clock == nil || next.primitives.Random == nil || next.primitives.IDGenerator == nil {
+		next.primitives = clock.Normalize(next.primitives)
+	}
+	if src.Clock != nil {
+		next.primitives.Clock = src.Clock
+		next.clock = src.Clock.Now
+	}
+	if src.Random != nil {
+		next.primitives.Random = src.Random
+	}
+	if src.IDGenerator != nil {
+		next.primitives.IDGenerator = src.IDGenerator
+	}
 	e.state.Store(next)
 	return e
 }
@@ -966,7 +1003,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 	emitter := emitterFromContext(ctx)
 	observer, _ := ctx.Value(matchObserverKey{}).(func(MatchInfo))
 	if n := len(candidates); n >= minArenaContextCandidates && n <= maxInlineContextCandidates {
-		data, slots := newInlineContextArena(candidates, ctx, ev, emitter, state.interactions)
+		data, slots := newInlineContextArena(candidates, ctx, ev, emitter, state.interactions, state.primitives)
 		if cache.slashState == 1 {
 			data.slashInv = cache.slashInv
 		}
@@ -975,7 +1012,7 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 	// 少量候选（常见命令路径）与超大候选集合使用按需视图：先只分配一个
 	// scratch Context；未执行 handler 前可跨候选复用，首个真正执行 handler
 	// 的候选接管该视图，之后才按需为剩余候选分配连续视图。
-	data, scratch := newContextBundle(ctx, ev, emitter, state.interactions)
+	data, scratch := newContextBundle(ctx, ev, emitter, state.interactions, state.primitives)
 	data.matchers = candidates
 	if cache.slashState == 1 {
 		data.slashInv = cache.slashInv

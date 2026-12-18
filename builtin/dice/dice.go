@@ -3,7 +3,6 @@ package dice
 
 import (
 	"fmt"
-	"math/rand/v2"
 	"strconv"
 	"strings"
 
@@ -59,7 +58,7 @@ func setup(pctx *plugin.Context) (any, error) {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：" + def.Usage})
 		}
 		total, detail, err := evaluate(expr, p.maxDice, p.maxSides, func(sides int) int {
-			return rand.IntN(sides) + 1
+			return c.RandIntN(sides) + 1
 		})
 		if err != nil {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "表达式错误：" + err.Error()})

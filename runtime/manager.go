@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -32,6 +33,8 @@ type ManagerConfig struct {
 	Placement PlacementPolicy
 	// OnPlacementSkip 在账号被放置策略跳过时调用；Reconcile 每轮都可能重复触发。
 	OnPlacementSkip func(identity.AccountRef, string)
+	// Primitives 是可注入的时间/随机/ID 原语（#441）；零值使用真实实现。
+	Primitives clock.Source
 }
 
 // AccountManager 负责账号租约与运行时启停。
@@ -117,7 +120,11 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 	}
 	now := hooks.now
 	if now == nil {
-		now = time.Now
+		if cfg.Primitives.Clock != nil {
+			now = cfg.Primitives.Clock.Now
+		} else {
+			now = time.Now
+		}
 	}
 	newTicker := hooks.newTicker
 	if newTicker == nil {
@@ -480,7 +487,7 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		ctx = context.Background()
 	}
 	key := account.Key()
-	started := time.Now()
+	started := m.now()
 
 	m.mu.Lock()
 	if m.closed {
@@ -495,7 +502,7 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 			Phase:      DrainPhaseStopped,
 			Reason:     lease.ReasonDrained,
 			StartedAt:  started.UTC(),
-			FinishedAt: time.Now().UTC(),
+			FinishedAt: m.now().UTC(),
 		}
 		res.DurationSeconds = time.Since(started).Seconds()
 		m.recordDrain(res, "not_owned")
@@ -540,7 +547,7 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		delete(m.entries, key)
 	}
 	entry.phase = DrainPhaseDrained
-	entry.drainFinished = time.Now()
+	entry.drainFinished = m.now()
 	cancel := entry.cancel
 	m.mu.Unlock()
 	if cancel != nil {
@@ -570,7 +577,7 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 	m.mu.Lock()
 	entry.phase = DrainPhaseStopped
 	res.Phase = DrainPhaseStopped
-	res.FinishedAt = time.Now().UTC()
+	res.FinishedAt = m.now().UTC()
 	res.DurationSeconds = time.Since(started).Seconds()
 	m.drainResults[key] = res
 	m.mu.Unlock()

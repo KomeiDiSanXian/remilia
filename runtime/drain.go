@@ -137,7 +137,7 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 		ctx = context.Background()
 	}
 
-	started := time.Now()
+	started := r.cfg.Primitives.Now()
 	res := DrainResult{
 		Account:   r.cfg.Account,
 		Reason:    lease.ReasonDrained,
@@ -150,7 +150,7 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	if r.stopped {
 		r.mu.Unlock()
 		res.Phase = DrainPhaseStopped
-		return finishDrainResult(res, started), nil
+		return r.finishDrainResult(res, started), nil
 	}
 	if !r.active {
 		switch r.phase {
@@ -159,16 +159,16 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 			r.mu.Unlock()
 			res.Phase = r.phase
 			res.SpoolPending, res.OutboxPending = r.drainProgress()
-			return finishDrainResult(res, started), nil
+			return r.finishDrainResult(res, started), nil
 		case DrainPhaseDraining:
 			// ctx 超时后的重试：intake 已停止，继续等待剩余阶段。
 		default:
 			r.phase = DrainPhaseDrained
-			r.drainFinished = time.Now()
+			r.drainFinished = r.cfg.Primitives.Now()
 			r.mu.Unlock()
 			res.Phase = DrainPhaseDrained
 			res.SpoolPending, res.OutboxPending = r.drainProgress()
-			return finishDrainResult(res, started), nil
+			return r.finishDrainResult(res, started), nil
 		}
 	} else {
 		r.phase = DrainPhaseDraining
@@ -228,13 +228,13 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 		r.phase = DrainPhaseStopped
 	} else {
 		r.phase = DrainPhaseDrained
-		r.drainFinished = time.Now()
+		r.drainFinished = r.cfg.Primitives.Now()
 	}
 	phase := r.phase
 	r.mu.Unlock()
 	res.Phase = phase
 	res.SpoolPending, res.OutboxPending = r.drainProgress()
-	return finishDrainResult(res, started), nil
+	return r.finishDrainResult(res, started), nil
 }
 
 // notifyDrainStage 通知测试钩子已进入指定 Drain 阶段。
@@ -319,7 +319,7 @@ func (r *Runtime) drainIncomplete(res DrainResult, stage string, cause error, st
 	r.drainErr = cause.Error()
 	res.Phase = r.phase
 	r.mu.Unlock()
-	finish := finishDrainResult(res, started)
+	finish := r.finishDrainResult(res, started)
 	return finish, &DrainIncompleteError{
 		Account:       r.cfg.Account,
 		Stage:         stage,
@@ -330,8 +330,8 @@ func (r *Runtime) drainIncomplete(res DrainResult, stage string, cause error, st
 }
 
 // finishDrainResult 填充完成时间与耗时。
-func finishDrainResult(res DrainResult, started time.Time) DrainResult {
-	finished := time.Now()
+func (r *Runtime) finishDrainResult(res DrainResult, started time.Time) DrainResult {
+	finished := r.cfg.Primitives.Now()
 	res.FinishedAt = finished.UTC()
 	res.DurationSeconds = finished.Sub(started).Seconds()
 	return res

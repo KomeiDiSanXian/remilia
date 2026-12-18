@@ -101,7 +101,7 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `ReloadPlugin(ctx, name)` | 同 scope 运行期 reload |
 | `DisablePlugin(ctx, name)` / `EnablePlugin(ctx, name)` | 运行期启停 |
 
-`HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`。
+`HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`、`Primitives`（`clock.Source`，#441；缺省为真实实现）。
 
 ## plugin.Context
 
@@ -129,6 +129,9 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `Generation` / `Generations` | `plugin.Generation` / `map[string]Generation` |
 | `ResolveDep(name)` | 重新解析已声明的依赖（同 scope 与更宽 scope 都支持） |
 | `DepStale(name)` | 依赖是否已不是注入时的实例 |
+| `Clock` / `Random` / `IDGenerator` | 可注入的 `clock.Clock` / `clock.Random` / `clock.IDGenerator`；默认真实实现（#441） |
+| `Now()` / `NewID(prefix)` / `RandIntN(n)` / `RandFloat64()` | 使用注入原语的便捷方法 |
+| `HTTPClient(service)` | 读取 `Context.Services[ServiceHTTPClient]` 注入的外部 HTTP 客户端（`HTTPClientProvider` / `func(string) *http.Client` / `*http.Client`），未配置返回 nil；用于 cassette 录制/回放边界（#441） |
 
 ## 依赖生命周期
 
@@ -220,6 +223,10 @@ type Emitter interface {
 | `Get(key) (any, bool)` / `Set(key, value)` | 请求内扩展 |
 | `Context() context.Context` | 标准 context |
 | `HandlerID()` / `MatcherGroup()` | 稳定标识/插件分组 |
+| `Clock()` / `Random()` / `IDGenerator()` | 注入的时间/随机/ID 原语（#441）；默认真实实现 |
+| `Now()` / `NewID(prefix)` / `RandIntN(n)` / `RandFloat64()` | 使用注入原语的便捷方法 |
+
+`Engine.SetPrimitives(clock.Source)` / `Engine.SetClock(func() time.Time)` 用于在测试或确定性回放中注入这些原语；`SetPrimitives` 未设置字段保留现有实现。插件 handler 应优先使用 `engine.Context`/`plugin.Context` 的便捷方法或 `HTTPClient(service)`，而不是直接调用 `time.Now`、`math/rand` 或自建 `http.Client`，这样确定性模式和 cassette record/replay 才能覆盖该行为。
 
 ## 命令参数绑定（command）
 
@@ -252,9 +259,11 @@ func (b Bound) Validated() bool
 | `After(name, delay, fn) error` | 一次性延迟任务 |
 | `Remove(name)` / `RemoveByPrefix(prefix)` | 删除 |
 | `RunNow(ctx, name) error` | 立即执行 |
+| `RunDue(ctx) error` | 同步执行全部到期任务并等待完成（按注册顺序；确定性回放/测试使用，#441） |
+| `NextDue() (time.Time, bool)` | 下一个待执行计划时间（确定性回放按虚拟时间推进，#441） |
 | `Jobs() []string` / `Names() []string` | 查看 |
 
-账号 scheduler 在 `Activate` 后启动；`fn` 应使用 `pctx.Emitter` 发效果。
+账号 scheduler 在 `Activate` 后启动；`fn` 应使用 `pctx.Emitter` 发效果。`scheduler.New` 支持 `WithClock`、`WithPrimitives(clock.Source)` 与 `WithTimeSource(clock.TimerSource)`；传入 `*clock.Virtual` 时 ticker 也由虚拟时间驱动。
 
 ## transport 可选接口
 
