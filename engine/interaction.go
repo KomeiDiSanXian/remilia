@@ -71,10 +71,10 @@ func (e *Engine) InteractionService() InteractionService {
 
 // InteractionService 返回当前 Context 可用的交互回调服务。
 func (c *Context) InteractionService() InteractionService {
-	if c == nil {
+	if c == nil || c.data == nil {
 		return nil
 	}
-	return c.interactions
+	return c.data.interactions
 }
 
 // OnInteraction 注册一个单次交互回调并返回按钮 token。
@@ -106,10 +106,10 @@ func (c *Context) OnInteractionChoice(value string, h InteractionHandler, ttl ti
 }
 
 func (c *Context) registerInteraction(value string, h InteractionHandler, ttl time.Duration) (string, error) {
-	if c == nil {
+	if c == nil || c.data == nil {
 		return "", ErrInteractionServiceMissing
 	}
-	svc := c.interactions
+	svc := c.data.interactions
 	if svc == nil {
 		return "", ErrInteractionServiceMissing
 	}
@@ -120,12 +120,12 @@ func (c *Context) registerInteraction(value string, h InteractionHandler, ttl ti
 		ttl = DefaultInteractionTTL
 	}
 	spec := InteractionSpec{
-		Chat:      c.ev.Chat.ID,
-		User:      c.ev.Sender.ID,
-		Handler:   c.handlerID,
+		Chat:      c.data.ev.Chat.ID,
+		User:      c.data.ev.Sender.ID,
+		Handler:   c.HandlerID(),
 		Payload:   value,
 		TTL:       ttl,
 		SingleUse: true,
 	}
-	return svc.RegisterInteraction(c.std, c.ev, spec, h)
+	return svc.RegisterInteraction(c.data.std, c.data.ev, spec, h)
 }
