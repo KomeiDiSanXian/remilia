@@ -20,6 +20,13 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 )
 
+func mediaBackendLabel(backend string) string {
+	if strings.TrimSpace(backend) == "" {
+		return "local"
+	}
+	return strings.ToLower(strings.TrimSpace(backend))
+}
+
 const (
 	// clockSkewThreshold 是允许的本机与 Redis 时钟偏差。
 	clockSkewThreshold = 5 * time.Second
@@ -53,6 +60,7 @@ func (s *session) checkConfig(context.Context) Check {
 			"lease":  s.cfg.Lease.Backend,
 			"spool":  s.cfg.Spool.Backend,
 			"outbox": s.cfg.Outbox.Backend,
+			"media":  mediaBackendLabel(s.cfg.Media.Backend),
 		},
 	}
 	refs, missing, err := scanEnvRefs(s.configPath())

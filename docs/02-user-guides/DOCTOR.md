@@ -48,6 +48,7 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 | `lease-backend` | 是 | 是 | file 目录可写且支持独占锁；redis `PING`；etcd 只读 `Get`；k8s 只检测 in-cluster 标记 |
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
+| `media-backend` | 是 | 是 | 媒体缓存关闭时 skip；local 通过；object 离线只校验配置（不联网），`--online` 执行只读 `HEAD bucket` 连通性/凭据探测；不输出 endpoint/凭据 |
 | `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` |
 | `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info` |
 | `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用 |
@@ -69,6 +70,9 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
   未初始化的库标记为 skip，不会创建 `state.db`。
 - Redis 只执行 `PING`/`INFO`/`TIME`；etcd 只 `Get` 一个不存在的 `doctor/probe` key。
 - 不连接事件网关、不消费 update/事件、不 `Enqueue` 效果、不获取生产 lease。
+- `media-backend` 离线模式只做对象存储配置/凭据字段校验（不访问 endpoint）；`--online`
+  仅对对象存储执行只读 `HEAD bucket`（无 Put/Delete/List 写入副作用），错误与报告隐藏
+  endpoint 与凭据。
 - file lease 探测只对 `doctor-*.lock` 临时文件加锁并立即删除。
 - 数据目录检查只在**已存在**的目录中写入/删除一个探针文件；缺失目录不会被
   `MkdirAll` 创建，而是报告为不可用/未初始化。file lease 只会在已存在的目录中创建/删除

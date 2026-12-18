@@ -163,12 +163,16 @@ type StateConfig struct {
 	MaxEntries int `yaml:"max_entries"`
 }
 
-// MediaConfig 是内容寻址媒体缓存配置（#238）。
+// MediaConfig 是内容寻址媒体缓存配置（#238 / 对象存储 #432）。
 //
-// 只有 dir 非空时启用；上限/保留时间的 0 值在 applyDefaults 中替换为默认值。
+// backend=local（默认）时只有 dir 非空才启用；backend=object 时使用
+// object_store 配置的共享 S3 兼容对象存储（dir 可留空，本地文件不自动迁移）。
+// 上限/保留时间的 0 值在 applyDefaults 中替换为默认值。
 // encrypt_key 支持 base64/hex；密钥不会写入日志或 metrics。
 type MediaConfig struct {
-	// Dir 是缓存根目录；对象位于 <dir>/ab/cd/<sha256>。
+	// Backend 选择缓存后端：local（默认）或 object。
+	Backend string `yaml:"backend"`
+	// Dir 是本地缓存根目录；对象后端模式下忽略（不会自动迁移旧文件）。
 	Dir string `yaml:"dir"`
 	// MaxBytes 是对象总字节上限；0 使用默认 256MiB。
 	MaxBytes int64 `yaml:"max_bytes"`
@@ -183,10 +187,21 @@ type MediaConfig struct {
 	EncryptKey string `yaml:"encrypt_key"`
 	// GCInterval 是后台 GC 周期；0 使用默认 1h。
 	GCInterval string `yaml:"gc_interval"`
+	// ObjectStore 是 backend=object 时的共享对象存储配置。
+	ObjectStore MediaObjectStoreConfig `yaml:"object_store"`
 }
 
 // Enabled 报告媒体缓存是否配置。
-func (m MediaConfig) Enabled() bool { return strings.TrimSpace(m.Dir) != "" }
+func (m MediaConfig) Enabled() bool {
+	switch m.BackendKind() {
+	case "object":
+		return true
+	case "local":
+		return strings.TrimSpace(m.Dir) != ""
+	default:
+		return false
+	}
+}
 
 // IdentityConfig 是跨平台身份图（#234）的节点级配置。
 //
@@ -949,6 +964,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.State.Backend == "" {
 		c.State.Backend = "memory"
+	}
+	if c.Media.Backend == "" {
+		c.Media.Backend = "local"
+	}
+	if c.Media.BackendKind() == "object" {
+		applyMediaObjectStoreDefaults(&c.Media.ObjectStore)
 	}
 	if c.Media.Enabled() {
 		if c.Media.MaxBytes == 0 {
@@ -1901,12 +1922,26 @@ func (c *Config) validateMedia() error {
 	if c.Media.MaxEntries < 0 {
 		return errors.New("config: media.max_entries must be >= 0")
 	}
+	backend := c.Media.BackendKind()
+	switch backend {
+	case "local", "object":
+	default:
+		return fmt.Errorf("config: unsupported media.backend %q (local|object)", c.Media.Backend)
+	}
+	if backend != "object" && c.Media.ObjectStore.configured() {
+		return errors.New("config: media.object_store requires media.backend: object")
+	}
 	if !c.Media.Enabled() {
 		if c.Media.EncryptKey != "" || c.Media.TTL != "" || c.Media.UploadTTL != "" || c.Media.GCInterval != "" ||
 			c.Media.MaxBytes != 0 || c.Media.MaxEntries != 0 {
 			return errors.New("config: media.dir is required when other media.* fields are set")
 		}
 		return nil
+	}
+	if backend == "object" {
+		if err := c.validateMediaObjectStore(); err != nil {
+			return err
+		}
 	}
 	for key, value := range map[string]string{
 		"media.ttl":         c.Media.TTL,

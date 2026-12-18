@@ -24,7 +24,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`subscriptions[]`（#237） |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef`，可选 `connectors[]` 配置账号级入站连接器（#439） |
 | `state` | `backend: memory\|file\|sqlite\|redis`，可选 `dir`/`addr`/`max_entries` |
-| `media` | 媒体缓存：`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encrypt_key`（#238） |
+| `media` | 媒体缓存：`backend: local|object`、`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encrypt_key`，以及 `object_store`（S3-compatible endpoint/bucket/region/凭据/重试，#238/#432） |
 | `identity` | 跨平台身份图：`enabled`、`backend`、`dir`、`addr`、`max_entries`（#234） |
 | `dlq` | handler 死信日志：`enabled`、`dir` |
 | `i18n` | locale bundle：`dir`、`fallback` |
@@ -148,13 +148,25 @@ placement:
   anti_affinity: []          # 任一 selector 匹配即跳过
 
 media:
-  dir: data/v2/media         # 必填；为空表示关闭
+  backend: local             # local（默认）| object（共享 S3-compatible）
+  dir: data/v2/media         # local 必填；object 时忽略旧本地目录
   max_bytes: 268435456       # 0 使用默认 256MiB
   max_entries: 10000
   ttl: 168h
   upload_ttl: 24h
   gc_interval: 1h
   encrypt_key: ""            # 可选 AES-GCM 密钥
+  # object_store:            # 仅 backend: object
+  #   endpoint: "https://s3.example.com" # 必须 https（回环/显式 allow_insecure_http 例外）
+  #   bucket: "remilia-media"
+  #   region: "us-east-1"
+  #   prefix: "remilia-media"
+  #   access_key: "${MEDIA_S3_ACCESS_KEY}"
+  #   secret_key: "${MEDIA_S3_SECRET_KEY}"
+  #   timeout: 30s
+  #   max_retries: 3
+  #   retry_backoff: 200ms
+  #   max_backoff: 5s
 
 identity:
   enabled: false             # 默认关闭；启用后 /link 注册

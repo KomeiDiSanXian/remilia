@@ -1,6 +1,7 @@
 package media
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -52,14 +54,20 @@ type UploadCacheConfig struct {
 // UploadCache 持久化 (platform, account, hash) -> media_id/URL。
 //
 // 缓存只减少重复上传，不参与正确性：文件损坏或丢失时回退为重新上传。
+// object 非 nil 时映射存放在共享对象存储中（#432），与内容缓存跨节点共享。
 type UploadCache struct {
-	path string
-	ttl  time.Duration
-	now  func() time.Time
+	path   string
+	ttl    time.Duration
+	now    func() time.Time
+	object keyClient
 
 	mu      sync.Mutex
 	entries map[string]uploadRecord
 	closed  bool
+
+	hits   atomic.Uint64
+	misses atomic.Uint64
+	errors atomic.Uint64
 }
 
 type uploadRecord struct {
@@ -69,6 +77,37 @@ type uploadRecord struct {
 type uploadIndex struct {
 	Version int                     `json:"version"`
 	Entries map[string]uploadRecord `json:"entries"`
+}
+
+// uploadObjectValue 是共享对象存储中的单条上传映射（#432）。
+type uploadObjectValue struct {
+	Version  int         `json:"version"`
+	Key      string      `json:"key,omitempty"`
+	Platform string      `json:"platform,omitempty"`
+	Account  string      `json:"account,omitempty"`
+	Hash     string      `json:"hash,omitempty"`
+	Entry    UploadEntry `json:"entry"`
+}
+
+// openObjectUploadCache 创建共享对象存储上传缓存。
+func openObjectUploadCache(backend keyClient, cfg UploadCacheConfig) (*UploadCache, error) {
+	if backend == nil {
+		return nil, errors.New("media: upload cache object backend is required")
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	ttl := cfg.TTL
+	if ttl <= 0 {
+		ttl = defaultUploadCacheTTL
+	}
+	return &UploadCache{
+		ttl:     ttl,
+		now:     now,
+		object:  backend,
+		entries: make(map[string]uploadRecord),
+	}, nil
 }
 
 // OpenUploadCache 打开上传缓存；文件损坏时隔离旧文件，以空缓存启动。
@@ -110,26 +149,100 @@ func (c *UploadCache) Key(platform, account, hash string) string {
 
 // Lookup 查询未过期的上传结果；过期条目会被惰性删除。
 func (c *UploadCache) Lookup(platform, account, hash string) (UploadEntry, bool) {
+	return c.LookupContext(context.Background(), platform, account, hash)
+}
+
+// LookupContext 查询未过期的上传结果；对象后端模式使用调用方 context。
+func (c *UploadCache) LookupContext(ctx context.Context, platform, account, hash string) (UploadEntry, bool) {
 	if _, err := NormalizeHash(hash); err != nil {
 		return UploadEntry{}, false
 	}
+	if c == nil {
+		return UploadEntry{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := c.Key(platform, account, hash)
+	if c.object != nil {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return UploadEntry{}, false
+		}
+		obj, err := c.object.getKey(ctx, uploadObjectKey(key), 64<<10)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				c.misses.Add(1)
+				c.mu.Lock()
+				delete(c.entries, key)
+				c.mu.Unlock()
+				return UploadEntry{}, false
+			}
+			c.errors.Add(1)
+			return UploadEntry{}, false
+		}
+		entry, ok := decodeUploadObject(obj.Data)
+		if !ok {
+			_ = c.object.deleteKey(ctx, uploadObjectKey(key), obj.Info.ETag)
+			c.misses.Add(1)
+			return UploadEntry{}, false
+		}
+		if !entry.Expires.IsZero() && !c.now().Before(entry.Expires) {
+			_ = c.object.deleteKey(ctx, uploadObjectKey(key), obj.Info.ETag)
+			c.misses.Add(1)
+			c.mu.Lock()
+			delete(c.entries, key)
+			c.mu.Unlock()
+			return UploadEntry{}, false
+		}
+		c.hits.Add(1)
+		c.mu.Lock()
+		if !c.closed {
+			c.entries[key] = uploadRecord{UploadEntry: entry}
+		}
+		c.mu.Unlock()
+		return entry, true
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return UploadEntry{}, false
+	}
 	record, ok := c.entries[key]
 	if !ok {
+		c.misses.Add(1)
 		return UploadEntry{}, false
 	}
 	if record.Expires.IsZero() || c.now().Before(record.Expires) {
+		c.hits.Add(1)
 		return record.UploadEntry, true
 	}
 	delete(c.entries, key)
 	_ = c.persistLocked()
+	c.misses.Add(1)
 	return UploadEntry{}, false
+}
+
+func decodeUploadObject(raw []byte) (UploadEntry, bool) {
+	var value uploadObjectValue
+	if err := jsonx.Unmarshal(raw, &value); err != nil {
+		return UploadEntry{}, false
+	}
+	if value.Version != 1 || (value.Entry.MediaID == "" && value.Entry.URL == "") {
+		return UploadEntry{}, false
+	}
+	return value.Entry, true
 }
 
 // Remember 写入上传结果；value 可以是 media_id 或 URL。
 func (c *UploadCache) Remember(platform, account, hash, value string) error {
+	return c.RememberContext(context.Background(), platform, account, hash, value)
+}
+
+// RememberContext 写入上传结果；对象后端模式使用调用方 context。
+func (c *UploadCache) RememberContext(ctx context.Context, platform, account, hash, value string) error {
 	if value == "" {
 		return errors.New("media: upload cache value is required")
 	}
@@ -137,17 +250,25 @@ func (c *UploadCache) Remember(platform, account, hash, value string) error {
 	if isHTTPURL(value) {
 		entry = UploadEntry{URL: value}
 	}
-	return c.RememberEntry(platform, account, hash, entry)
+	return c.RememberEntryContext(ctx, platform, account, hash, entry)
 }
 
 // RememberEntry 写入显式 media_id/URL；适用于平台同时返回两者的情况。
 func (c *UploadCache) RememberEntry(platform, account, hash string, entry UploadEntry) error {
+	return c.RememberEntryContext(context.Background(), platform, account, hash, entry)
+}
+
+// RememberEntryContext 写入显式 media_id/URL；对象后端模式使用调用方 context。
+func (c *UploadCache) RememberEntryContext(ctx context.Context, platform, account, hash string, entry UploadEntry) error {
 	normalized, err := NormalizeHash(hash)
 	if err != nil {
 		return err
 	}
 	if entry.MediaID == "" && entry.URL == "" {
 		return errors.New("media: upload cache entry requires media_id or url")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	key := c.Key(platform, account, normalized)
 	now := c.now()
@@ -157,18 +278,71 @@ func (c *UploadCache) RememberEntry(platform, account, hash string, entry Upload
 	if entry.Expires.IsZero() {
 		entry.Expires = now.Add(c.ttl)
 	}
+	if c.object != nil {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
+		raw, err := jsonx.Marshal(uploadObjectValue{
+			Version: 1, Key: key, Platform: platform, Account: account, Hash: normalized, Entry: entry,
+		})
+		if err != nil {
+			c.errors.Add(1)
+			return fmt.Errorf("media: encode upload mapping: %w", err)
+		}
+		if err := c.object.putKey(ctx, uploadObjectKey(key), raw, nil); err != nil {
+			c.errors.Add(1)
+			return err
+		}
+		c.mu.Lock()
+		if !c.closed {
+			c.entries[key] = uploadRecord{UploadEntry: entry}
+		}
+		c.mu.Unlock()
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClosed
 	}
 	c.entries[key] = uploadRecord{UploadEntry: entry}
-	return c.persistLocked()
+	if err := c.persistLocked(); err != nil {
+		c.errors.Add(1)
+		return err
+	}
+	return nil
 }
 
 // Invalidate 删除单个上传结果。
 func (c *UploadCache) Invalidate(platform, account, hash string) error {
+	return c.InvalidateContext(context.Background(), platform, account, hash)
+}
+
+// InvalidateContext 删除单个上传结果；对象后端模式使用调用方 context。
+func (c *UploadCache) InvalidateContext(ctx context.Context, platform, account, hash string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := c.Key(platform, account, hash)
+	if c.object != nil {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
+		if err := c.object.deleteKey(ctx, uploadObjectKey(key), ""); err != nil {
+			c.errors.Add(1)
+			return err
+		}
+		c.mu.Lock()
+		delete(c.entries, key)
+		c.mu.Unlock()
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -178,18 +352,79 @@ func (c *UploadCache) Invalidate(platform, account, hash string) error {
 		return nil
 	}
 	delete(c.entries, key)
-	return c.persistLocked()
+	if err := c.persistLocked(); err != nil {
+		c.errors.Add(1)
+		return err
+	}
+	return nil
 }
 
 // GC 删除过期上传结果并返回删除数量。
 func (c *UploadCache) GC(now time.Time) int {
+	removed, _ := c.GCContext(context.Background(), now)
+	return removed
+}
+
+// GCContext 删除过期上传结果；返回删除数量与对象后端错误（本地缓存错误为 nil）。
+func (c *UploadCache) GCContext(ctx context.Context, now time.Time) (int, error) {
+	if c == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if now.IsZero() {
 		now = c.now()
+	}
+	if c.object != nil {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return 0, nil
+		}
+		items, err := c.object.listKeys(ctx, objectUploadPrefix)
+		if err != nil {
+			c.errors.Add(1)
+			return 0, err
+		}
+		removed := 0
+		var errs []error
+		for _, item := range items {
+			if err := ctx.Err(); err != nil {
+				return removed, objectContextError(err)
+			}
+			obj, getErr := c.object.getKey(ctx, item.Key, 64<<10)
+			if getErr != nil {
+				if errors.Is(getErr, ErrNotFound) {
+					continue
+				}
+				c.errors.Add(1)
+				errs = append(errs, getErr)
+				continue
+			}
+			value, ok := decodeUploadObjectValue(obj.Data)
+			if !ok || (!value.Entry.Expires.IsZero() && !now.Before(value.Entry.Expires)) {
+				if err := c.object.deleteKey(ctx, item.Key, obj.Info.ETag); err != nil {
+					if errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrNotFound) {
+						continue
+					}
+					c.errors.Add(1)
+					errs = append(errs, err)
+					continue
+				}
+				removed++
+				c.mu.Lock()
+				delete(c.entries, value.Key)
+				c.mu.Unlock()
+			}
+		}
+		return removed, errors.Join(errs...)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return 0
+		return 0, nil
 	}
 	removed := 0
 	for key, record := range c.entries {
@@ -199,26 +434,61 @@ func (c *UploadCache) GC(now time.Time) int {
 		}
 	}
 	if removed > 0 {
-		_ = c.persistLocked()
+		if err := c.persistLocked(); err != nil {
+			c.errors.Add(1)
+			return removed, err
+		}
 	}
-	return removed
+	return removed, nil
 }
 
-// Len 返回当前缓存条目数（包含尚未清理的过期项）。
+func decodeUploadObjectValue(raw []byte) (uploadObjectValue, bool) {
+	var value uploadObjectValue
+	if err := jsonx.Unmarshal(raw, &value); err != nil {
+		return uploadObjectValue{}, false
+	}
+	if value.Version != 1 || (value.Entry.MediaID == "" && value.Entry.URL == "") {
+		return uploadObjectValue{}, false
+	}
+	return value, true
+}
+
+// Len 返回当前节点已知的缓存条目数（包含尚未清理的过期项）。
 func (c *UploadCache) Len() int {
+	if c == nil {
+		return 0
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.entries)
 }
 
-// Close 把缓存落盘并拒绝后续写入。
+// Stats 返回上传缓存命中/未命中/错误统计。
+func (c *UploadCache) Stats() Stats {
+	if c == nil {
+		return Stats{}
+	}
+	return Stats{
+		UploadHits:   c.hits.Load(),
+		UploadMisses: c.misses.Load(),
+		UploadErrors: c.errors.Load(),
+	}
+}
+
+// Close 把缓存落盘并拒绝后续写入；对象后端模式只关闭本地句柄。
 func (c *UploadCache) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
 	}
 	c.closed = true
+	if c.object != nil {
+		return nil
+	}
 	return c.persistLocked()
 }
 

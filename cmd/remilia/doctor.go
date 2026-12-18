@@ -175,6 +175,9 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		Plugins:        cfg.Plugins,
 		PluginPackages: inspectPluginPackages(cfg, path),
 	}
+	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
+	out.Media = mediaCfg
+	out.Secrets = append(out.Secrets, mediaSecrets...)
 	for _, account := range cfg.Accounts {
 		out.Accounts = append(out.Accounts, projectDoctorAccount(cfg, account))
 		out.Secrets = append(out.Secrets, connectorSecrets(account)...)
@@ -200,6 +203,44 @@ func pluginRegistrySecrets(cfg *Config) []string {
 		}
 	}
 	return out
+}
+
+// projectDoctorMedia 把媒体后端配置投影到 doctor，并收集需要脱敏的凭据/
+// endpoint（不把 endpoint 或凭据写入报告）。
+func projectDoctorMedia(cfg *Config) (doctor.MediaConfig, []string) {
+	out := doctor.MediaConfig{
+		Enabled: cfg.Media.Enabled(),
+		Backend: cfg.Media.BackendKind(),
+	}
+	var secrets []string
+	if !out.Enabled {
+		if out.Backend == "object" {
+			if _, err := cfg.MediaObjectStoreSettings(); err != nil {
+				out.ConfigErr = err.Error()
+			}
+		}
+		return out, secrets
+	}
+	if out.Backend != "object" {
+		return out, secrets
+	}
+	settings, err := cfg.MediaObjectStoreSettings()
+	if err != nil {
+		out.ConfigErr = err.Error()
+		return out, secrets
+	}
+	out.ObjectStore = settings
+	secrets = append(secrets, settings.Endpoint, settings.AccessKey, settings.SecretKey, settings.SessionToken)
+	if cfg.Media.ObjectStore.AccessKey != "" {
+		secrets = append(secrets, cfg.Media.ObjectStore.AccessKey)
+	}
+	if cfg.Media.ObjectStore.SecretKey != "" {
+		secrets = append(secrets, cfg.Media.ObjectStore.SecretKey)
+	}
+	if cfg.Media.ObjectStore.SessionToken != "" {
+		secrets = append(secrets, cfg.Media.ObjectStore.SessionToken)
+	}
+	return out, secrets
 }
 
 // connectorSecrets 收集连接器配置中的敏感值供 doctor 报告统一脱敏（#439）。

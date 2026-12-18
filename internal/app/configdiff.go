@@ -181,12 +181,18 @@ func flattenConfigYAML(raw []byte) map[string]yamlConfigLeaf {
 			pathString := joinConfigPath(path)
 			out[pathString] = yamlConfigLeaf{
 				value:     node.Value,
-				sensitive: sensitive || IsSensitiveConfigKey(pathString),
+				sensitive: sensitive || IsSensitiveConfigKey(pathString) || sensitiveConfigPath(pathString),
 			}
 		}
 	}
 	walk(&root, nil, false)
 	return out
+}
+
+// sensitiveConfigPath 标记路径本身属于敏感值（如对象存储 endpoint 按秘密端点
+// 处理，配置差异/审计只显示 [redacted]）。
+func sensitiveConfigPath(path string) bool {
+	return path == "media.object_store.endpoint"
 }
 
 func joinConfigPath(segments []string) string {
@@ -245,7 +251,7 @@ func ConfigYAMLDiff(previousRaw, nextRaw []byte) []control.ConfigChange {
 		if !oldOK && !newOK {
 			continue
 		}
-		sensitive := (oldOK && oldLeaf.sensitive) || (newOK && newLeaf.sensitive) || IsSensitiveConfigKey(path)
+		sensitive := (oldOK && oldLeaf.sensitive) || (newOK && newLeaf.sensitive) || IsSensitiveConfigKey(path) || sensitiveConfigPath(path)
 		change := control.ConfigChange{Path: path}
 		if sensitive {
 			change.Redacted = true

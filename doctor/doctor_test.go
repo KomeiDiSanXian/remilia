@@ -124,6 +124,7 @@ func TestRunOfflineNoFailures(t *testing.T) {
 		"lease-backend":        StatusPass,
 		"spool":                StatusSkip,
 		"outbox":               StatusSkip,
+		"media-backend":        StatusSkip,
 		"admin":                StatusPass,
 		"platform-credentials": StatusSkip,
 		"plugins":              StatusPass,

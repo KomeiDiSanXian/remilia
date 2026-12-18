@@ -47,6 +47,10 @@ type Config struct {
 	EncryptKey []byte
 	// ObjectStore 是可选的镜像后端；本地文件仍然是权威缓存。
 	ObjectStore Backend
+	// Backend 选择缓存后端：local（默认）或 object（#432）。
+	Backend string
+	// ObjectStoreConfig 在 Backend=object 时配置共享 S3 兼容对象存储。
+	ObjectStoreConfig *ObjectStoreConfig
 	// Now 覆盖时钟，测试使用；nil 时使用 time.Now。
 	Now func() time.Time
 }
@@ -72,6 +76,13 @@ type FileStore struct {
 	inboundFailures  atomic.Uint64
 	inboundCacheHits atomic.Uint64
 	inboundBytes     atomic.Int64
+
+	gcRuns    atomic.Uint64
+	gcRemoved atomic.Uint64
+	gcBytes   atomic.Int64
+	gcExpired atomic.Uint64
+	gcEvicted atomic.Uint64
+	gcOrphans atomic.Uint64
 }
 
 type indexFile struct {
@@ -122,6 +133,22 @@ func Open(cfg Config) (*FileStore, error) {
 
 // Dir 返回缓存根目录。
 func (s *FileStore) Dir() string { return s.cfg.Dir }
+
+// BackendKind 返回后端类型标签（#432）。
+func (s *FileStore) BackendKind() string { return "local" }
+
+// Health 检查本地缓存状态（#432）。
+func (s *FileStore) Health(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return nil
+}
 
 // Close 把索引落盘并拒绝后续操作。
 func (s *FileStore) Close() error {
@@ -414,6 +441,12 @@ func (s *FileStore) GC(ctx context.Context, now time.Time) (GCResult, error) {
 	result.Removed += result.Evicted
 	result.Orphans = s.gcOrphansLocked()
 	result.Removed += result.Orphans
+	s.gcRuns.Add(1)
+	s.gcRemoved.Add(uint64(result.Removed))
+	s.gcBytes.Add(result.Bytes)
+	s.gcExpired.Add(uint64(result.Expired))
+	s.gcEvicted.Add(uint64(result.Evicted))
+	s.gcOrphans.Add(uint64(result.Orphans))
 	if err := s.persistLocked(); err != nil {
 		return result, err
 	}
@@ -440,6 +473,13 @@ func (s *FileStore) Stats() Stats {
 		InboundFailures:  s.inboundFailures.Load(),
 		InboundCacheHits: s.inboundCacheHits.Load(),
 		InboundBytes:     s.inboundBytes.Load(),
+		Backend:          "local",
+		GCRuns:           s.gcRuns.Load(),
+		GCRemoved:        s.gcRemoved.Load(),
+		GCBytes:          s.gcBytes.Load(),
+		GCExpired:        s.gcExpired.Load(),
+		GCEvicted:        s.gcEvicted.Load(),
+		GCOrphans:        s.gcOrphans.Load(),
 	}
 }
 

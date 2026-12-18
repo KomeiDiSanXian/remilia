@@ -33,11 +33,12 @@ admin:
 
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
-| GET | `/healthz` | 公开 | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit`、`config_reload` |
+| GET | `/healthz` | 公开 | 进程存活；返回 `version`、`distribution_version`、`framework_version`、`commit`、`config_reload`；启用媒体缓存时返回 `media`（`enabled`/`backend`/`healthy`/脱敏 `error`） |
 | GET | `/readyz` | 公开 | 就绪；本节点持有的账号未 ready（含 source Recv/连接失败、适配器永久错误、WS gateway 故障）或跨 scope 依赖 stale 时返回 503，`error` 暴露原因与 last error |
 | GET | `/api/v1/accounts` | viewer | 期望账号的 `owned`/`ready`、`owner`、`epoch`、租约过期、spool/事件计数 |
 | GET | `/api/v1/leases` | viewer | 租约视图 |
 | GET | `/api/v1/shards` | viewer | 每个账号的 source 分片视图 |
+| GET | `/api/v1/media` | viewer | 媒体缓存容量/命中/错误/GC/上传/入站统计与后端健康（#432）；后端降级仍返回 200 且 `health: "error"` |
 | GET | `/api/v1/doctor` | operator | 启动前自检报告（离线安全子集）；含目录探针与本地 state 打开，存在 `fail` 时返回 503 |
 | GET | `/api/v1/logs` | viewer | 审计查询（`actor`/`action`/`result`/`since`/`until`/`limit`） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 触发账号 drain（#236）；200/409/408/500 |
@@ -79,6 +80,7 @@ curl -s http://127.0.0.1:8090/readyz
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/accounts
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/leases
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/metrics
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" http://127.0.0.1:8090/api/v1/media
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" http://127.0.0.1:8090/api/v1/doctor
 curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
   http://127.0.0.1:8090/api/v1/accounts/default/onebot/10001/drain

@@ -1,13 +1,16 @@
 # 媒体缓存（#238 / 入站媒体下载 #433）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 v2 的媒体缓存把入站/出站媒体按内容哈希（sha256）保存一份，跨平台转发、重试和
 重复发送时复用同一份字节，不再反复下载已经过期或不稳定的平台 URL。入站媒体下载/
 解密通过可选的 `transport.MediaDownloader` 统一接入内容缓存（#433）。
+支持本地文件（默认）或共享 S3 兼容对象存储（#432）；后端选择、布局、GC 与多节点
+运维见下文。
 
-默认关闭：只有配置 `media.dir` 才会启用，未配置时所有媒体路径保持原有行为。
-缓存是**辅助能力**：读写失败不会改变平台发送结果，只会退化成重新上传/下载。
+默认关闭：只有配置 `media.dir`（local）或 `media.backend: object` 才会启用，未配置时
+所有媒体路径保持原有行为。缓存是**辅助能力**：读写失败不会改变平台发送结果，只会
+退化成重新上传/下载。
 
 ## 1. 目录布局
 
@@ -32,48 +35,88 @@ v2 的媒体缓存把入站/出站媒体按内容哈希（sha256）保存一份�
 
 ```yaml
 media:
-  dir: data/v2/media            # 必填；为空表示关闭
+  backend: local                # local（默认）| object
+  dir: data/v2/media            # local 必填；object 时本地目录可留空并忽略
   max_bytes: 268435456          # 总字节上限；0 使用默认 256MiB
   max_entries: 10000            # 条目上限；0 使用默认 10000
   ttl: 168h                     # 对象保留时间；0 使用默认 7 天
   upload_ttl: 24h               # 上传结果缓存 TTL；0 使用默认 24h
   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
   encrypt_key: ""               # 可选：base64/hex，解码后 16/24/32 字节
+  # backend: object 时的共享对象存储（#432）：
+  object_store:
+    endpoint: "https://s3.example.com" # 必须 https；仅回环或 allow_insecure_http 允许 http
+    bucket: "remilia-media"
+    region: "us-east-1"                # 默认 us-east-1
+    prefix: "remilia-media"            # bucket 内前缀；默认 remilia-media/
+    access_key: "${MEDIA_S3_ACCESS_KEY}" # 支持 ${ENV} 展开；或 access_key_file（互斥）
+    secret_key: "${MEDIA_S3_SECRET_KEY}" # 支持 ${ENV} 展开；或 secret_key_file（互斥）
+    # session_token: "${MEDIA_S3_SESSION_TOKEN}" # 可选；或 session_token_file
+    virtual_host: false                # 默认 path-style
+    allow_insecure_http: false         # 显式允许非回环 http；回环 http 默认允许
+    timeout: 30s
+    max_retries: 3
+    retry_backoff: 200ms
+    max_backoff: 5s
 ```
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `dir` | 空（关闭） | 缓存根目录；不要指向 v1 的 `data/` |
-| `max_bytes` | 256 MiB | 索引对象字节总量上限 |
-| `max_entries` | 10000 | 索引对象条数上限 |
+| `backend` | `local` | `local` 本地分片目录；`object` 共享 S3 兼容对象存储 |
+| `dir` | 空 | local 根目录；不要指向 v1 的 `data/`；object 模式下忽略旧本地文件 |
+| `max_bytes` | 256 MiB | 对象字节总量上限（明文大小） |
+| `max_entries` | 10000 | 对象条数上限 |
 | `ttl` | 168h | 从写入时间起算的保留时间 |
 | `upload_ttl` | 24h | 平台上传结果（media_id/URL）缓存时间 |
 | `gc_interval` | 1h | `cmd/remilia` 后台 GC ticker 周期 |
 | `encrypt_key` | 空 | AES-GCM 密钥；为空时明文保存 |
+| `object_store.endpoint` | 必需 | S3-compatible HTTP API 端点；默认强制 HTTPS，仅回环或显式 `allow_insecure_http` 允许 HTTP |
+| `object_store.bucket` / `region` / `prefix` | 必需 / `us-east-1` / `remilia-media/` | bucket、SigV4 region 与 key 前缀 |
+| `object_store.access_key` / `secret_key` | 必需 | 支持 `${ENV}` 展开；或 `*_file` 引用本地文件（与直接值互斥）；`session_token` 可选 |
+| `object_store.virtual_host` | `false` | 默认 path-style；`true` 使用 `bucket.host` 虚拟主机 |
+| `object_store.allow_insecure_http` | `false` | 显式允许非回环 HTTP；生产应保持 `false` |
+| `object_store.timeout` | `30s` | 单次对象存储请求超时 |
+| `object_store.max_retries` | `3` | 5xx/429/网络错误重试次数；`0` 表示不重试 |
+| `object_store.retry_backoff` / `max_backoff` | `200ms` / `5s` | 指数退避初始值与上限 |
 
 `encrypt_key` 建议使用环境变量展开，例如 `encrypt_key: "${MEDIA_ENCRYPT_KEY}"`；
 密钥不会写入日志、metrics 或缓存索引。开启加密后仍可读取历史明文对象；没有
 密钥时读取加密对象会返回错误，而不是输出密文。
 
+`--check` 只做静态字段与凭据文件校验，不访问 endpoint；`media.object_store` 的未知键
+会像其他配置段一样被严格 YAML 拒绝。对象存储凭据/endpoint 不会进入日志、错误文本、
+metrics 或 doctor 报告。
+
 ## 3. 容量与淘汰
 
 - **对象去重**：`Put` 先计算 sha256；相同字节只保留一个条目，重复写入只刷新
-  元数据/访问时间。
+  元数据/访问时间。对象后端下同一 hash 对应 `<prefix>records/ab/cd/<sha256>`
+  单个记录对象，跨节点幂等。
 - **写前淘汰**：`max_bytes` 或 `max_entries` 超限时，按最近访问时间（LRU）
-  淘汰最旧条目，再写入新对象；被淘汰对象的本地文件和对象存储镜像都会删除。
+  淘汰最旧条目，再写入新对象；local 后端淘汰本地文件（若配置了 mirror 也删除镜像），
+  object 后端删除共享记录对象并清理对应 access 索引。object 后端每次 `Put` 后按
+  本节点投影触发检查，其他节点写入导致的全局超限由后台 GC 兜底淘汰。
 - **单对象上限**：对象本身大于 `max_bytes` 时返回 `media.ErrTooLarge`。上传包装器
   仍允许直接上传这类对象，只是不进入内容缓存。
-- **TTL**：对象从写入起算 `ttl`；过期后 `Get/Stat/Open` 立即按未命中处理，后台
-  GC 会删除磁盘文件。
-- **GC**：`media.Cache.GC` 依次执行过期删除、超限淘汰、孤儿文件清理。`cmd/remilia`
-  在启动时立即执行一次，随后按 `gc_interval` 运行，进程退出时停止 ticker。
+- **TTL**：对象从写入起算 `ttl`；过期后 `Get/Stat/Open` 立即按未命中处理，local 后端
+  删除本地对象，object 后端用带 ETag 的条件删除清理记录（避免误删并发刷新）；
+  GC 会补删过期条目。
+- **GC**：`media.Cache.GC` 依次执行上传缓存过期清理、内容过期删除、容量淘汰与孤儿清理。
+  `cmd/remilia` 在启动时立即执行一次，随后按 `gc_interval` 运行，进程退出时停止 ticker。
+  local 后端清理分片目录中未索引对象/临时文件；object 后端清理孤儿 `access/`、
+  `lookup/` 索引并返回有界计数（单次 `List` 上限 100000 个对象/页数有界）。
+  并发 GC 与读取/写入/上传缓存刷新通过单对象原子提交 + `If-Match` 条件删除保证
+  不删除已被并发刷新/引用的对象；失败 GC 不破坏已提交状态，可安全重跑。
 
-容量上限只统计索引中的对象；`index.json`、`uploads.json` 和原子写入临时文件不
-计入 `max_bytes`。
+容量上限只统计对象字节；local 的 `index.json`、`uploads.json` 和原子写入临时文件不
+计入 `max_bytes`；object 的元数据头、access/lookup/upload 索引对象不占内容额度。
 
 ## 4. 上传缓存与跨平台转发
 
-上传缓存键为 `(platform, account, sha256)`，值为平台 `media_id` 或 URL：
+上传缓存键为 `(platform, account, sha256)`，值为平台 `media_id` 或 URL。
+local 后端持久化在 `<media.dir>/uploads.json`；object 后端为共享对象
+`<prefix>uploads/xx/<sha256(key)>.json`，多节点共享同一映射（last-write-wins，
+TTL 到期由 GC/惰性读取清理，条件删除避免删除并发刷新）。
 
 ```go
 uploader := cache.Uploader(adapter) // adapter 实现 transport.MediaUploader
@@ -193,36 +236,131 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   不进入 event/effect/spool/outbox/WAL/state。入站包装器不会把原始 URL 写入索引 `source_url`
   （通用 `media.Fetcher` 的既有行为保持不变）。
 
-## 6. 指标
+## 6. 对象存储后端（#432）
+
+`media.backend: object` 启用共享 S3-compatible 后端（`media.S3Backend` 实现
+`media.Backend` 与扩展 `media.ObjectBackend` 的 `Put/Get/Delete/List/Stat/Health`）。
+不依赖云厂商 SDK，只使用标准库 SigV4 + S3 HTTP API（path-style 默认，支持
+`virtual_host`、`session_token`）。
+
+### 6.1 Key 布局与内容寻址
+
+```text
+<prefix>/
+  records/ab/cd/<sha256>        # 单对象记录：header(len+JSON元数据) + 原始/加密字节
+  uploads/xx/<sha256(key)>.json # (platform,account,hash) -> media_id/URL 上传映射
+  access/<sha256>.json          # 访问时间/命中计数（非关键 sidecar）
+  lookup/url/<sha256(url)>.json # 来源 URL -> hash 索引
+  lookup/source/<sha256(key)>.json # 入站来源键 -> hash 索引
+```
+
+- 元数据（MIME/Name/Created/Accessed/Expires/SourceURL/SourceKey）与内容字节在同一个
+  S3 PUT 中原子提交；只有完整对象可见，**partial upload 不会成为可见条目**。
+- 读取时重新计算 sha256：缺失返回 typed `media.ErrNotFound`（miss），内容不匹配返回
+  typed `media.ErrCorrupt` 并隔离删除该记录，之后访问按 miss 处理；损坏/截断 header
+  同样归类为 `ErrCorrupt`。
+- 对象体积受 `max_bytes`（明文）限制；超限返回 `ErrTooLarge`。写入/读取/List 使用
+  有界缓冲与单次响应上限，避免无界内存。
+- 对象后端同样支持可选 `encrypt_key` AES-GCM；密文字节随记录对象存储，无密钥读取
+  返回 `ErrNoKey`。日志/错误/metrics 不包含媒体字节。
+
+### 6.2 多节点、GC 与迁移语义
+
+- 内容缓存与上传缓存都在对象存储中共享：同一 hash 在所有节点映射到同一对象，
+  节点 A 上传后的 `(platform, account, hash)` 映射可被节点 B 直接复用；重启后仍可回放。
+- 并发 `Put` 相同 hash 幂等：单记录 PUT 覆盖为完整有效记录；不会产生重复条目。
+- 后台 GC 与 `Put`/上传缓存刷新并发时，所有记录/上传删除携带 HEAD 得到的 ETag 并走
+  `If-Match` 条件删除；对象被并发刷新导致 412 时跳过，不删除新对象。S3-compatible
+  服务需支持条件 `If-Match` 删除（AWS S3 / MinIO 等）；不支持的服务会退化为普通
+  删除语义，需在更严格维护窗口运行 GC。
+- `media.backend` 切换不会自动迁移本地 `media.dir` 中的旧文件：从 local 切到 object
+  后旧本地缓存不再读取，对象存储从空开始（warm-up；需要时可通过现有 `Store.Put`
+  重新写入/由平台重新下载），切回 local 时原目录仍可继续使用。effect/outbox/spool/
+  state 始终只保存 hash/URL/路径引用，不写媒体字节。
+- 程序化 API 仍可给 `media.Config.ObjectStore` 注入 `media.Backend` 作为 local 镜像
+  （兼容原有行为）；配置文件的 `media.backend: object` 使用上述共享记录布局。
+
+### 6.3 安全与错误模型
+
+- 默认强制 HTTPS；只有回环地址（`localhost`/`127.0.0.0/8`/`::1`）或显式
+  `allow_insecure_http: true` 允许 HTTP。endpoint 不允许内嵌 userinfo、query 或 fragment。
+- 凭据通过 `${ENV}` 展开或 `*_file` 文件引用提供；`--check` 只校验字段与凭据文件可读，
+  不发起网络请求；doctor 离线只校验配置，`--online` 才执行只读 `HEAD bucket` 连通性/
+  凭据检查。
+- Typed error：`ErrBackendUnavailable`（5xx/网络重试耗尽）、`ErrBackendAuth`（401/403）、
+  `ErrBackendTimeout`（超时/deadline）、`ErrBackendProtocol`（畸形响应/拒绝重定向）、
+  `ErrCorrupt`、`ErrTooLarge`、`ErrNotFound`。错误文本只包含操作/状态/分类，不包含
+  endpoint、bucket 路径、access/secret key、签名、Authorization 或响应正文；HTTP 客户端
+  不跟随重定向，防止凭据泄露或 HTTPS→HTTP 降级。
+- 5xx/429/网络错误按指数退避重试（默认 3 次，200ms 起、5s 上限，支持注入 sleep 测试）；
+  4xx（401/403/404/412 等）不重试。请求带 per-request timeout 并响应 context 取消。
+- `S3Backend.Close`/`Cache.Close` 幂等，不启动后台 goroutine，不持有文件句柄；
+  重复构造/关闭不泄漏 goroutine 或连接（Close 关闭空闲连接）。
+
+### 6.4 迁移与运维建议
+
+- 清理对象存储前缀前先停节点或确认没有其它节点引用同一前缀；不要手工编辑记录。
+- 多节点部署使用共享 bucket + 唯一 `prefix`（例如环境/集群名），并保证所有节点
+  `encrypt_key` 一致（否则跨节点读取加密对象会返回 `ErrNoKey`）；凭据建议使用环境变量或
+  只读 secret 文件挂载，轮换时滚动更新。
+- 对象存储不可用时缓存读写退化为错误/未命中，平台发送/入站下载仍按原有回退路径执行
+  （缓存是辅助能力）；`/healthz` 中 `media.healthy=false` 与 `/api/v1/media` 的
+  `health=error` 仅表示缓存降级，不影响 `/readyz`。
+
+## 7. 指标
 
 admin `/metrics` 暴露（仅在启用媒体缓存时；所有指标 label 只有 `node`，避免按媒体 ID/URL
 产生高基数）：
 
 | 指标 | 类型 | 说明 |
 | --- | --- | --- |
-| `remilia_v2_media_cache_bytes` | gauge | 索引对象总字节 |
-| `remilia_v2_media_cache_entries` | gauge | 索引对象条数 |
+| `remilia_v2_media_cache_bytes` | gauge | 内容对象总字节（object 后端为记录对象明文字节） |
+| `remilia_v2_media_cache_entries` | gauge | 内容对象条数 |
 | `remilia_v2_media_cache_hits_total` | counter | 缓存读命中 |
 | `remilia_v2_media_cache_misses_total` | counter | 缓存读未命中 |
 | `remilia_v2_media_cache_evictions_total` | counter | LRU 淘汰条数 |
+| `remilia_v2_media_backend_errors_total` | counter | 媒体后端操作错误数 |
+| `remilia_v2_media_gc_runs_total` | counter | GC 运行次数 |
+| `remilia_v2_media_gc_removed_total` | counter | GC 删除对象总数（含过期/超限/孤儿/过期上传映射） |
+| `remilia_v2_media_gc_bytes_total` | counter | GC 回收的内容字节 |
+| `remilia_v2_media_gc_expired_total` | counter | TTL 过期删除数 |
+| `remilia_v2_media_gc_evicted_total` | counter | 容量超限淘汰数 |
+| `remilia_v2_media_gc_orphans_total` | counter | 孤儿索引/文件清理数 |
+| `remilia_v2_media_upload_hits_total` | counter | 上传缓存命中 |
+| `remilia_v2_media_upload_misses_total` | counter | 上传缓存未命中 |
+| `remilia_v2_media_upload_errors_total` | counter | 上传缓存读写错误 |
 | `remilia_v2_media_inbound_downloads_total` | counter | 入站下载/解密调用总数（含缓存命中） |
 | `remilia_v2_media_inbound_download_success_total` | counter | 入站下载/解密成功次数（含缓存命中） |
 | `remilia_v2_media_inbound_download_failures_total` | counter | 入站下载/解密失败次数 |
 | `remilia_v2_media_inbound_cache_hits_total` | counter | 未触发适配器下载的缓存命中次数 |
 | `remilia_v2_media_inbound_download_bytes_total` | counter | 实际从适配器下载成功的字节数（缓存命中不计） |
 
-## 7. 隐私与运维建议
+admin 还提供：
+
+- `GET /api/v1/media`（viewer）：返回 `enabled`、`backend`、`health`（`ok`/`error`/`disabled`）、
+  `stats`（条目/字节/命中/未命中/错误/GC/上传/入站计数）与脱敏后的 `error`。
+- `/healthz` 的 `media` 字段：启用媒体缓存时包含 `enabled`、`backend`、`healthy` 与脱敏
+  `error`；对象后端健康探测有 2s 上限，失败不影响 `/healthz` 200（缓存辅助能力）。
+
+## 8. 隐私与运维建议
 
 - 缓存内容是原始媒体字节，可能包含用户图片/语音/文件。`media.dir` 应按敏感数据
-  目录管理：限制权限、纳入磁盘配额与备份策略，必要时启用 `encrypt_key`。
+  目录管理：限制权限、纳入磁盘配额与备份策略，必要时启用 `encrypt_key`；对象存储
+  bucket/prefix 同样应启用访问控制、服务端加密与生命周期策略，凭据只赋予所需
+  Get/Put/Delete/List/HeadBucket 权限。
 - 入站下载的 `AESKey`、平台 token、认证头不会写入缓存索引、日志或错误文本；来源键只保存
   摘要。错误与 metrics 不包含媒体 ID、URL、文件名或内容，排查时请结合调用方上下文。
+- 对象存储 endpoint/凭据/签名不会写入日志、错误文本、metrics、doctor 报告或 `/api/v1/media`；
+  endpoint 按敏感配置处理（错误中仅保留操作/状态码/错误分类）。
 - 缓存不替代审计/消息日志；TTL 到期后无法再从缓存恢复内容。
-- 多节点部署时文件缓存是节点本地的；如需共享，可给 `media.Config.ObjectStore`
-  注入对象存储 `Backend`，本地文件仍作为热缓存。
-- 升级/回滚不会删除 `media.dir`；需要清空时先停进程再删除目录即可。不要手工编辑
-  `index.json`/`uploads.json`，损坏后交给自动重建/隔离逻辑处理。
+- 多节点部署使用 `media.backend: object` 共享内容与上传缓存；local 后端的
+  `media.dir` 是节点本地的，跨节点需要各自缓存或切换对象后端（`media.Config.ObjectStore`
+  仍可作为 local 路径的程序化镜像）。
+- 升级/回滚不会删除 `media.dir`；需要清空时先停进程再删除本地目录或对象前缀即可。
+  不要手工编辑 `index.json`/`uploads.json` 或对象记录，损坏后交给自动重建/隔离/GC 逻辑处理。
 - 媒体缓存不参与 WAL/outbox 的正确性；effect/outbox 只持久化 hash/URL/路径引用。
   清空内容缓存后，仍在 `upload_ttl` 内的平台上传结果仍可直接使用；上传缓存也
   过期/清空时，有可用 URL 会在下一次转发时重新下载，只有 hash 时会返回
   `media.ErrNotFound`，需要上游重新提供 URL 或字节以重建缓存。
+- 对象后端为有界内存流：`Store.Get`/`Open` 在内存中校验 sha256，单对象受
+  `max_bytes` 限制；不支持本地文件式随机访问。
