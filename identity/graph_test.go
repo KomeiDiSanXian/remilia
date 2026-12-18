@@ -11,6 +11,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
+	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 )
 
 func testLink(platform, account, uid string) Link {
@@ -490,6 +491,90 @@ func TestEraseRevokesOutstandingLinkCodes(t *testing.T) {
 
 // TestUnlinkRevokesOutstandingLinkCodes 回归 #379：Unlink 同样撤销被解除
 // 身份签发的关联码。
+// TestEraseRevokesOutstandingLinkCodesAcrossReopen 覆盖 #234 验证计划中的
+// 持久化后端重开场景：file/sqlite 上创建关联码后重开 store 再 Erase，再重开
+// 确认遗留码不可兑换、被擦除身份不复活、其他主体关联码不受影响。
+func TestEraseRevokesOutstandingLinkCodesAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+	}{{name: "file"}, {name: "sqlite"}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openStore := func() (state.Store, func()) {
+				switch tc.name {
+				case "file":
+					st, err := filestore.Open(filestore.Config{Dir: dir})
+					if err != nil {
+						t.Fatalf("filestore.Open: %v", err)
+					}
+					return st, func() {}
+				case "sqlite":
+					st, err := sqlitestore.Open(sqlitestore.Config{Path: filepath.Join(dir, "state.db")})
+					if err != nil {
+						t.Fatalf("sqlitestore.Open: %v", err)
+					}
+					return st, func() { _ = st.Close() }
+				default:
+					t.Fatalf("unknown store kind %q", tc.name)
+					return nil, nil
+				}
+			}
+			var closeCurrent func()
+			openGraph := func() *StoreGraph {
+				if closeCurrent != nil {
+					closeCurrent()
+				}
+				st, closeFn := openStore()
+				closeCurrent = closeFn
+				return NewStoreGraph(st, "t")
+			}
+			defer func() {
+				if closeCurrent != nil {
+					closeCurrent()
+				}
+			}()
+
+			g := openGraph()
+			victimLink := testLink("qq", "10001", "111")
+			victim := mustLink(t, g, "t", "", victimLink)
+			victimCode, err := g.CreateLinkCode(ctx, "t", victimLink, "111", 10*time.Minute)
+			if err != nil {
+				t.Fatalf("CreateLinkCode(victim): %v", err)
+			}
+			otherLink := testLink("discord", "guild", "333")
+			other := mustLink(t, g, "t", "", otherLink)
+			otherCode, err := g.CreateLinkCode(ctx, "t", otherLink, "333", 10*time.Minute)
+			if err != nil {
+				t.Fatalf("CreateLinkCode(other): %v", err)
+			}
+
+			// 重开存储后执行 Erase，再次重开验证持久化结果。
+			g = openGraph()
+			if err := g.Erase(ctx, "t", victim.ID); err != nil {
+				t.Fatalf("Erase after reopen: %v", err)
+			}
+			g = openGraph()
+			attacker := testLink("telegram", "bot", "222")
+			if _, err := g.RedeemLinkCode(ctx, "t", attacker, victimCode.Code); !errors.Is(err, ErrInvalidCode) {
+				t.Fatalf("redeem erased code after reopen err = %v, want ErrInvalidCode", err)
+			}
+			if _, ok, err := g.Resolve(ctx, "t", victimLink.Platform, victimLink.Account, victimLink.UID); err != nil || ok {
+				t.Fatalf("victim link recreated after reopen: ok=%v err=%v", ok, err)
+			}
+			if _, ok, err := g.Resolve(ctx, "t", attacker.Platform, attacker.Account, attacker.UID); err != nil || ok {
+				t.Fatalf("attacker link created after reopen: ok=%v err=%v", ok, err)
+			}
+			redeemer := testLink("telegram", "bot", "444")
+			redeemed, err := g.RedeemLinkCode(ctx, "t", redeemer, otherCode.Code)
+			if err != nil || redeemed.ID != other.ID {
+				t.Fatalf("other redeem after reopen = (%+v, %v), want %s", redeemed, err, other.ID)
+			}
+		})
+	}
+}
+
 func TestUnlinkRevokesOutstandingLinkCodes(t *testing.T) {
 	ctx := context.Background()
 	g := NewStoreGraph(state.NewMemory(), "t")

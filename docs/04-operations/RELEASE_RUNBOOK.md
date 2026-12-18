@@ -72,10 +72,14 @@ nightly:      ^remilia-v2\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}$
 - 优先使用精确 framework tag `v<distribution-version>`（例如 `remilia-v2.0.1` → `v2.0.1`）。
 - 精确 tag 不存在时，使用同一 `major.minor` 的最新 stable framework tag
   （distribution patch 可以独立于 framework patch）。
-- 以下命令必须无输出、退出码 0：
+- preflight 只把 framework-owned 路径（Go framework 包、`go.mod`/`go.sum` 等）视为
+  阻塞变更；distribution/文档/CI 变更（`builtin/`、`cmd/`、`docs/`、`site/`、`deploy/`、
+  `.github/`、`scripts/`、`CHANGELOG.md`、`README.md`、`Makefile`、`Dockerfile`、
+  `.dockerignore`、`mkdocs.yml`、`requirements-docs.txt`、`config.example.yaml` 等）
+  不阻塞 distribution tag。校验命令退出码 0（失败时输出阻塞的 framework 文件及退出码 4）：
 
   ```bash
-  git diff <framework-tag>..HEAD -- ':!builtin' ':!cmd'
+  node scripts/check-release-tags.mjs --tag <distribution-tag>
   ```
 
 - 完全没有 framework tag 时：stable distribution **失败**；RC/beta 允许跳过 diff 并给出警告

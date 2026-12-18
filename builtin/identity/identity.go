@@ -459,6 +459,17 @@ func formatUser(user coreidentity.User) string {
 	return b.String()
 }
 
+// redactAuditContent 在审计正文中遮蔽 /link redeem 的一次性关联码。
+// 关联码是 bearer 凭据，审计记录不得保存完整明文（#234/#379）。
+func redactAuditContent(content string) string {
+	fields := strings.Fields(strings.TrimSpace(content))
+	if len(fields) >= 3 && strings.EqualFold(fields[0], "/link") && strings.EqualFold(fields[1], "redeem") {
+		fields[2] = "<redacted>"
+		return strings.Join(fields, " ")
+	}
+	return strings.TrimSpace(content)
+}
+
 func (p *Plugin) auditEvent(c *engine.Context, action string, meta map[string]any) {
 	if p.audit == nil {
 		return
@@ -469,7 +480,7 @@ func (p *Plugin) auditEvent(c *engine.Context, action string, meta map[string]an
 		UserID:  ev.Sender.ID,
 		ChatID:  ev.Chat.ID,
 		Action:  action,
-		Content: strings.TrimSpace(event.Content(ev)),
+		Content: redactAuditContent(event.Content(ev)),
 		Account: ev.AccountRef().Key(),
 		Meta:    meta,
 	})
