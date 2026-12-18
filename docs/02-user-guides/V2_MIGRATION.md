@@ -219,12 +219,12 @@ ha:
   保持白名单，未列出用户被拒绝（#165）。
 - 消息与审计：messagelog 支持 JSONL/SQLite、`/msglog tail|query|stats`、附件元数据与保留；
   auditlog 支持 SQLite/JSONL、结构化查询与保留。v1 messagelog 导入未包含在
-  `remilia-import` 中（需手工导出 JSONL；相关 scope 决定见 #167）。
+  `remilia-import` 中（需手工导出 JSONL；v1 messagelog 导入已从 #167 拆分为后续 #453）。
 - 运维写 API：admin 提供只读视图与受 RBAC（viewer/operator/owner）保护的运维写端点
   （插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain、owner-only
   `POST /api/v1/config/reload`），支持 `Idempotency-Key`、JSONL 审计与 `/api/v1/logs`
   （#187 实现；见 [写 API](WRITE_API.md)）。不交付 Dashboard/Desktop/Android GUI
-  （headless-first 决策）；持久化配置写入尚未实现，当前仅支持 `logging.*` 热加载子集。
+  （headless-first 决策）；持久化配置写入已从 #187 拆分为后续 #452，当前仅支持 `logging.*` 热加载子集。
 - 配置热加载（#179）已实现：`logging.*` 可热加载，其余配置段需要重启，`/healthz` 暴露
   `config_reload` 状态，见 [配置热加载](CONFIG_RELOAD.md)。
 - 可观测性（#233）已实现：OpenTelemetry OTLP/HTTP tracing、受保护的 pprof 与可选

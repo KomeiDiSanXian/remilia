@@ -90,8 +90,8 @@
 - **文档验收**：v2 文档站点通过 `mkdocs build --strict`；v1 页面已加历史 banner 并移入「v1 历史文档」导航分组；当前页面统一标注状态/版本/最后验证日期。文档跟踪 issue #248–#254 待验收复核与 #253 签核记录（签核需在 `remilia-v2.0.0` tag 之前完成）。
 - **部署示例**：#258 的 compose/systemd/config.example 修复已合并（#420）；部署示例不再作为残留文档缺口。
 - **真实切换证据**：本地进程级切换演练 PASS；真实平台账号/HA 切换证据尚未记录（#171）。
-- **v1 数据迁移**：permission/ACL/welcome/customcommands/autoresponder 与 AI 知识库 JSON 导入已支持；v1 messagelog 导入未包含（手工导出 JSONL；scope 决定见 #167）。
-- **配置管理与 GUI**：admin 已提供只读视图 + RBAC 写 API（插件/FSM/job/drain/owner-only config reload、幂等、审计、`/api/v1/logs`）；持久化配置写入未实现；Dashboard/Desktop/Android GUI 不交付（headless-first 决策，见 `docs/02-user-guides/WRITE_API.md`；跟踪 #187）。
+- **v1 数据迁移**：permission/ACL/welcome/customcommands/autoresponder 与 AI 知识库 JSON 导入已支持；v1 messagelog 导入已从 #167 拆分为后续 #453（当前需手工导出 JSONL）。
+- **配置管理与 GUI**：admin 已提供只读视图 + RBAC 写 API（插件/FSM/job/drain/owner-only config reload、幂等、审计、`/api/v1/logs`）；持久化配置写入已从 #187 拆分为后续 #452；Dashboard/Desktop/Android GUI 不交付（headless-first 决策，见 `docs/02-user-guides/WRITE_API.md`；原始需求 #187）。
 - **AI**：v2 提供 OpenAI 兼容/echo provider、工具权限、MCP Streamable HTTP、关键词知识库、opt-in 历史与流式；Anthropic provider、MCP stdio、技能/待办/计划/审批、多模态附件与部分 `/ai` 子命令尚未移植（#188 已交付最小路径，缺口见 `docs/04-operations/AI.md`）。
 - **插件运行时**：WASM 已实现（`plugin/wasm` + `plugin/trust`）；process 运行时未实现，`SourceProcess` 被 Manifest 校验拒绝。
 - **平台能力**：Telegram 投票/Ephemeral、Discord Modal/语音/Threads 为两代都缺；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。

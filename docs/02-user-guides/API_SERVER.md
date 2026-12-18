@@ -63,10 +63,10 @@ READY/RESUMED 后 runtime 自动恢复就绪，`/readyz` 回到 200；`/healthz`
 200 liveness。
 
 不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
-v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。持久化配置写入尚未实现：当前配置管理是
-owner-only `POST /api/v1/config/reload`（只应用 `logging.*` 热加载子集，见
+v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。持久化配置写入已从 #187 拆分为后续 issue #452：
+当前配置管理是 owner-only `POST /api/v1/config/reload`（只应用 `logging.*` 热加载子集，见
 [配置热加载](CONFIG_RELOAD.md)）；Dashboard/Desktop/Android GUI 不交付，采用
-[写 API](WRITE_API.md) 记录的 headless-first 决策，相关跟踪见 #187。
+[写 API](WRITE_API.md) 记录的 headless-first 决策（原始需求追踪见 #187）。
 
 ## 示例
 
