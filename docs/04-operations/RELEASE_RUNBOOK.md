@@ -202,7 +202,7 @@ nightly = remilia-v<latest-stable-framework-tag>-nightly.<UTC YYYYMMDD>
 证据与自动化边界：
 
 - `release-evidence.json` 记录 tag、kind、commit、CI run URL、verification workflow URL、每个 checklist 项的 status/commands/artifacts，并以 `release-evidence-<tag>` artifact 上传保留 90 天；`scripts/write-release-evidence.mjs` 生成前检查每个 checklist 项声明的 artifact 文件是否存在，`scripts/check-release-evidence.mjs` 校验必需项、命令/artifact 记录与 publish 模式的 CI 证据链接。发布 job 把 CI run、verification workflow 与 artifact 链接追加到 Release notes（以及步骤 summary）。
-- 自动化只检查流程/证据完整性（必需 CI job、checklist 项、artifact 文件、命令记录、服务测试是否跳过），不解析测试源码、不用正则判断测试断言是否正确；测试行为正确性、高风险模块测试有效性证据（#406）与失败/回滚判断仍需代码审查与人工验收。
+- 自动化只检查流程/证据完整性（必需 CI job、checklist 项、artifact 文件、命令记录、服务测试是否跳过），不解析测试源码、不用正则判断测试断言是否正确；测试行为正确性、高风险模块测试有效性证据（#406，目录与周期见 [变异与故障注入验证规范](../v2/mutation-validation.md)）与失败/回滚判断仍需代码审查与人工验收。每次 Release 前复核该目录中本版本涉及的高风险模块证据并在 Release/Milestone 记录链接。
 - 性能回归采用趋势而不是单次绝对值硬阈值：release 捕获并保留 benchmark 基线 artifact，结合 nightly 历史趋势/同机对比评审；如确认回归，记录关联 Issue 与处理/回滚决定，不能仅凭单次机器抖动阻塞发布。
 - 回滚验证覆盖 updater 的 `last_good` 备份/回滚与 importer 写入回滚测试；已发布 tag 不可变，发布后需要回滚时按版本模型切新 patch 或使用 `/update rollback`（见 [UPDATER.md](./UPDATER.md)），RC/beta 不更新 `latest`。发布证据在回滚/重发时更新记录。
 

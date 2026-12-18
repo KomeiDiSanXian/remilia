@@ -172,6 +172,7 @@ CI 全绿只是其中一项条件，不是 Milestone 的充分条件。跨模块
 ## 7. 相关文档
 
 - [v2 测试分类、行为契约与质量门禁规范](./testing.md)
+- [v2 变异与故障注入验证规范](./mutation-validation.md)
 - [v2 发布 runbook](../04-operations/RELEASE_RUNBOOK.md)
 - [Issue / PR / Milestone 完整验收体系建设执行方案](./issue_and_pr.md)
 - [文档写作与验收规范](../STYLE_GUIDE.md)

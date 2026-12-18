@@ -99,6 +99,7 @@ nav:
       - Issue / PR 验收与验证规范: v2/acceptance.md
       - Issue / PR 体系建设背景: v2/issue_and_pr.md
       - 测试分类与质量门禁: v2/testing.md
+      - 变异与故障注入验证: v2/mutation-validation.md
   - v2 设计笔记:
       - 设计笔记索引: notes/README.md
       - 34 — v2 缺陷审计（v1 基线）: notes/34-v2-defect-audit.md
