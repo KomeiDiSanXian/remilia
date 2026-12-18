@@ -419,6 +419,7 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 	}
 	errCh := make(chan error, 1)
 	renewCalls := make(chan struct{}, 4)
+	renewProcessed := make(chan struct{}, 4)
 	ticker := newManagerManualTicker()
 	var clockNS atomic.Int64
 	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -441,6 +442,7 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 		newTicker: func(time.Duration) (<-chan time.Time, func()) {
 			return ticker.source(time.Second)
 		},
+		afterRenewFailure: func() { renewProcessed <- struct{}{} },
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)
@@ -450,8 +452,10 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 	}
 	ticker.Tick()
 	waitManagerSignal(t, "first renew failure", renewCalls)
+	waitManagerSignal(t, "first renew failure processed", renewProcessed)
 	ticker.Tick()
 	waitManagerSignal(t, "second renew failure", renewCalls)
+	waitManagerSignal(t, "second renew failure processed", renewProcessed)
 	if got := len(m.Accounts()); got != 1 {
 		t.Fatalf("account fenced before grace elapsed: %d", got)
 	}

@@ -56,6 +56,9 @@ type AccountManager struct {
 	drainResults map[string]DrainResult
 	// drainStats 是进程生命周期内的 drain/handover 累计指标。
 	drainStats map[string]DrainAccountStats
+
+	// afterRenewFailure 仅测试使用：一次续租失败完成 grace 判定后通知（未触发自围栏时）。
+	afterRenewFailure func()
 }
 
 type accountEntry struct {
@@ -72,8 +75,9 @@ type accountEntry struct {
 }
 
 type managerHooks struct {
-	now       func() time.Time
-	newTicker func(time.Duration) (<-chan time.Time, func())
+	now               func() time.Time
+	newTicker         func(time.Duration) (<-chan time.Time, func())
+	afterRenewFailure func()
 }
 
 func defaultManagerTicker(d time.Duration) (<-chan time.Time, func()) {
@@ -120,16 +124,17 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 		newTicker = defaultManagerTicker
 	}
 	return &AccountManager{
-		cfg:          cfg,
-		now:          now,
-		newTicker:    newTicker,
-		entries:      make(map[string]*accountEntry),
-		desired:      make(map[string]identity.AccountRef),
-		prepared:     make(map[string]*Runtime),
-		drained:      make(map[string]bool),
-		placement:    make(map[string]PlacementStatus),
-		drainResults: make(map[string]DrainResult),
-		drainStats:   make(map[string]DrainAccountStats),
+		cfg:               cfg,
+		now:               now,
+		newTicker:         newTicker,
+		entries:           make(map[string]*accountEntry),
+		desired:           make(map[string]identity.AccountRef),
+		prepared:          make(map[string]*Runtime),
+		drained:           make(map[string]bool),
+		placement:         make(map[string]PlacementStatus),
+		drainResults:      make(map[string]DrainResult),
+		drainStats:        make(map[string]DrainAccountStats),
+		afterRenewFailure: hooks.afterRenewFailure,
 	}, nil
 }
 
@@ -373,6 +378,9 @@ func (m *AccountManager) renewLoop(ctx context.Context, entry *accountEntry) {
 			if m.now().Sub(failingSince) >= m.cfg.SelfFenceGrace {
 				m.failAccount(key, entry, err)
 				return
+			}
+			if m.afterRenewFailure != nil {
+				m.afterRenewFailure()
 			}
 			continue
 		}
