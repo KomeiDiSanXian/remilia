@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"event_type\":\"message_receive\",\"time\":1700000000,\"self_id\":10001,\"data\":{\"message_scene\":\"group\",\"peer_id\":20002,\"message_seq\":42,\"sender_id\":30003,\"segments\":[{\"type\":\"text\",\"data\":{\"text\":\"hi\"}}]}}")

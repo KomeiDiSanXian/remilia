@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"sn\":11,\"type\":\"message-created\",\"timestamp\":1700000000,\"message\":{\"id\":\"m1\",\"content\":\"<at id=\\\"10001\\\"/> hello\",\"channel\":{\"id\":\"c1\",\"type\":0},\"user\":{\"id\":\"u1\",\"name\":\"alice\"}}}")

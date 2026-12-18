@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"id\":\"e1\",\"dedup_key\":\"d1\",\"shard_key\":\"s1\",\"action\":\"send\",\"chat\":{\"id\":\"c1\"},\"message\":{\"segments\":[{\"type\":\"text\",\"text\":\"hi\"}],\"stream\":{\"id\":\"st\",\"seq\":0,\"final\":true}}}")

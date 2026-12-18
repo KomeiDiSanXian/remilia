@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"mode\":\"fast\",\"count\":4,\"ratio\":2.5,\"enabled\":true,\"timeout\":\"5s\",\"tags\":[\"x\"],\"extra\":{}}")

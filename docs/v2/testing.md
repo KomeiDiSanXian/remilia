@@ -215,6 +215,12 @@ Release 前在 PR 门禁基础上额外执行：
 - seed corpus 随仓库提交，PR 中运行 seed 用例；扩展 fuzz 执行安排在夜间或专项任务。
 - Fuzz 测试本身不得依赖本机性能或不确定时间。
 
+当前执行入口（#403）：
+
+- `make fuzz-seed` 或 `go test -count=1 -run '^Fuzz' ./...`：以确定性方式运行全部 `Fuzz*` 的 `f.Add` 种子与 `testdata/fuzz/<FuzzName>/` 回归语料，PR/push 门禁使用。
+- `make fuzz-nightly FUZZ_TIME=15s` 或 `node scripts/run-fuzz.mjs`：逐包逐目标限时执行 `go test -fuzz=^FuzzX$ -fuzztime=...`，每个目标附带 Go test 超时与子进程硬截止时间；失败输入由 Go 写入对应包的 `testdata/fuzz/<FuzzName>/`。
+- `.github/workflows/fuzz.yml`：PR/push 运行种子语料；夜间定时与手动触发按包矩阵运行扩展 fuzz，并在失败时上传日志与语料制品。
+
 ## 8. 测试代码规范
 
 | 规则 | 约束 |

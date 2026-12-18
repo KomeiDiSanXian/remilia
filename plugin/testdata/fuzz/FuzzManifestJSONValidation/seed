@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"api_version\":\"v2\",\"name\":\"ping\",\"version\":\"1.0.0\",\"scope\":\"account\",\"source\":\"builtin\",\"isolation\":\"inproc\"}")

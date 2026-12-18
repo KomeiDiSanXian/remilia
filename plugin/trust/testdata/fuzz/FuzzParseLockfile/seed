@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"schema\":1,\"entries\":[{\"name\":\"ping\",\"version\":\"1.0.0\",\"source\":\"builtin\",\"manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}")

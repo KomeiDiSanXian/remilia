@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"update_id\":1,\"message\":{\"message_id\":2,\"date\":1700000000,\"chat\":{\"id\":10,\"type\":\"private\"},\"from\":{\"id\":20,\"first_name\":\"Alice\"},\"text\":\"/start hi\"}}")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"msgid\":\"m1\",\"aibotid\":\"bot-id\",\"create_time\":1700000000,\"chatid\":\"c1\",\"chattype\":\"group\",\"from\":{\"userid\":\"u1\"},\"msgtype\":\"text\",\"text\":{\"content\":\"/help\"}}")

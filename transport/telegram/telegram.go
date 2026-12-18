@@ -681,8 +681,12 @@ func utf16Slice(text string, offset, length int) string {
 	if offset >= len(units) {
 		return ""
 	}
-	end := min(offset+length, len(units))
-	return string(utf16.Decode(units[offset:end]))
+	// Clamp before adding offset+length so malicious or corrupt entity ranges
+	// cannot overflow int and panic on slicing (#403).
+	if length > len(units)-offset {
+		length = len(units) - offset
+	}
+	return string(utf16.Decode(units[offset : offset+length]))
 }
 
 func mediaSegment(kind event.SegmentType, m *media) event.Segment {

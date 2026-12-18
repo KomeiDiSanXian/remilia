@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"schema\":1,\"id\":\"e1\",\"dedup_key\":\"k1\",\"native_id\":\"n1\",\"tenant\":\"t\",\"platform\":\"onebot\",\"account\":\"1\",\"kind\":\"group_message\",\"occurred_at\":\"2026-01-02T03:04:05Z\",\"received_at\":\"2026-01-02T03:04:06Z\",\"chat\":{\"id\":\"c1\"},\"sender\":{\"id\":\"u1\"},\"segments\":[{\"type\":\"text\",\"text\":\"hi\"}],\"caps\":{}}")

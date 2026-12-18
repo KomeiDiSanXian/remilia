@@ -1,0 +1,2 @@
+go test fuzz v1
+string("hello [CQ:at,qq=10001] [CQ:image,file=a.png]")

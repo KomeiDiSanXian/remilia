@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("keys:\n  - id: k1\n    public_key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\nlockfile: plugin.lock\n")

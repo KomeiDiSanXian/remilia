@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"message\":[{\"type\":\"node\",\"data\":{\"user_id\":10001,\"nickname\":\"alice\",\"content\":[{\"type\":\"text\",\"data\":{\"text\":\"hi\"}}]}}]}")

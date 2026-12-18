@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("accounts:\n  - account: \"10001\"\n    onebot: {listen: \"127.0.0.1:8080\"}\n")

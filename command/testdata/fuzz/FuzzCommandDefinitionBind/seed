@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"definition\":{\"name\":\"remind\",\"arguments\":[{\"name\":\"target\",\"type\":\"user\",\"required\":true},{\"name\":\"count\",\"type\":\"int\",\"default\":\"1\"}]},\"invocation\":{\"name\":\"remind\",\"args\":[\"@alice\",\"3\"]}}")
