@@ -224,11 +224,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check PR governance scripts
+      - name: Check governance scripts
         run: |
           node --check scripts/pr-governance-lib.mjs
           node --check scripts/check-pr-governance.mjs
+          node --check scripts/issue-closure-lib.mjs
+          node --check scripts/check-issue-closure.mjs
           node --test scripts/pr-governance.test.mjs
+          node --test scripts/issue-closure.test.mjs
 
   build:
     name: Build

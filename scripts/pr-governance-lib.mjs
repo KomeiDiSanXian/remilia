@@ -26,9 +26,66 @@ export const COMPATIBILITY_FIELDS = [
   'Existing Data',
 ]
 
+export const HIGH_RISK_MODULES = [
+  { name: 'state/persistence', prefixes: ['state/'] },
+  { name: 'spool/outbox', prefixes: ['spool/', 'effect/'] },
+  { name: 'lease/runtime/HA', prefixes: ['lease/', 'runtime/'] },
+  { name: 'plugin host/lifecycle', prefixes: ['plugin/', 'builtin/pluginctrl/'] },
+  { name: 'platform adapters', prefixes: ['transport/'] },
+  { name: 'AI/MCP/KB', prefixes: ['ai/', 'builtin/ai/'] },
+]
+
 const CHECKBOX_RE = /^\s*[-*]\s*\[([ xX])\]\s*(.*?)\s*$/
 const TEST_FILE_RE =
   /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)[^/]*[._-]test\.[^/]+$/i
+const CLOSING_KEYWORD_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b/i
+
+export function normalizeFilePath(file) {
+  const value = typeof file === 'string' ? file : file?.filename
+  return value ? String(value).replaceAll('\\', '/') : ''
+}
+
+export function isTestFile(file) {
+  const path = normalizeFilePath(file)
+  return path !== '' && TEST_FILE_RE.test(path)
+}
+
+export function highRiskModulesForFiles(files = []) {
+  const modules = new Set()
+  for (const file of files) {
+    const path = normalizeFilePath(file)
+    if (!path || isTestFile(path) || !path.endsWith('.go')) continue
+    for (const module of HIGH_RISK_MODULES) {
+      if (module.prefixes.some((prefix) => path.startsWith(prefix))) {
+        modules.add(module.name)
+      }
+    }
+  }
+  return [...modules]
+}
+
+// extractIssueReferences 从 Related Issues 章节提取 #N 引用，并标记是否为 closing keyword。
+export function extractIssueReferences(body = '') {
+  const sections = parseSections(body)
+  const related = sections.get('related issues')?.content
+  if (!related) return []
+  const references = new Map()
+  for (const line of related.split(/\r?\n/)) {
+    for (const match of line.matchAll(
+      /(?:\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|references?)\b[^\n#]*)?#(\d+)/gi,
+    )) {
+      const number = Number(match[1])
+      const prefix = match[0].slice(0, match[0].lastIndexOf('#'))
+      const closing = CLOSING_KEYWORD_RE.test(prefix)
+      const previous = references.get(number)
+      references.set(number, {
+        number,
+        closing: closing || Boolean(previous?.closing),
+      })
+    }
+  }
+  return [...references.values()].sort((a, b) => a.number - b.number)
+}
 
 export function stripHtmlComments(markdown) {
   return String(markdown ?? '').replace(/<!--[\s\S]*?-->/g, '')
@@ -303,9 +360,16 @@ function validateVerificationEvidence(content) {
   return []
 }
 
-export function isBugFix({ sections, labels = [] }) {
+export function isBugFix({ sections, labels = [], issues = [] }) {
   const normalized = labels.map((label) => String(label).trim().toLowerCase())
   if (normalized.includes('bug')) return true
+  if (
+    issues.some((issue) =>
+      (issue?.labels ?? []).some((label) => String(label).trim().toLowerCase() === 'bug'),
+    )
+  ) {
+    return true
+  }
   const description = sections.get('description')?.content ?? ''
   return parseCheckboxes(description).some(
     (item) => item.checked && /^bug fix\b/i.test(item.text),
@@ -313,11 +377,70 @@ export function isBugFix({ sections, labels = [] }) {
 }
 
 export function hasTestFileChange(files = []) {
-  return files
-    .map((file) => (typeof file === 'string' ? file : file?.filename))
-    .filter(Boolean)
-    .map((name) => String(name).replaceAll('\\', '/'))
-    .some((name) => TEST_FILE_RE.test(name))
+  return files.some((file) => isTestFile(file))
+}
+
+function issueAcceptanceContent(sections) {
+  return (
+    sections.get('acceptance criteria')?.content ??
+    sections.get('acceptance')?.content ??
+    undefined
+  )
+}
+
+function validateLinkedIssues(references, issues) {
+  const errors = []
+  const byNumber = new Map(
+    (issues ?? []).map((issue) => [Number(issue?.number), { ...issue }]),
+  )
+  for (const reference of references) {
+    const issue = byNumber.get(reference.number)
+    if (!issue) {
+      errors.push(`Related issue #${reference.number} could not be verified.`)
+      continue
+    }
+    const state = String(issue.state ?? '').toLowerCase()
+    if (state !== 'open') {
+      errors.push(
+        `Related Issues must reference open issues; #${reference.number} is ${state || 'unknown'}. ` +
+          'Open/reopen the issue or create a linked follow-up before merging this PR.',
+      )
+    }
+    const sections = parseSections(issue.body ?? '')
+    const missing = []
+    if (!sections.has('scope')) missing.push('## Scope')
+    if (!sections.has('acceptance') && !sections.has('acceptance criteria')) {
+      missing.push('## Acceptance Criteria')
+    }
+    if (!sections.has('verification plan')) missing.push('## Verification Plan')
+    if (missing.length > 0) {
+      errors.push(
+        `Linked issue #${reference.number} must define ${missing.join(', ')} before a PR can reference it.`,
+      )
+    }
+    if (reference.closing) {
+      const acceptance = issueAcceptanceContent(sections) ?? ''
+      const unchecked = (acceptance.match(/^\s*[-*]\s*\[ \]/gm) ?? []).length
+      if (unchecked > 0) {
+        errors.push(
+          `Closing reference #${reference.number} requires all acceptance criteria in the issue to be checked ` +
+            `(found ${unchecked} unchecked). Verify them and check the boxes, or use Refs #${reference.number}.`,
+        )
+      }
+    }
+  }
+  return errors
+}
+
+function validateHighRiskEvidence(content, files) {
+  const modules = highRiskModulesForFiles(files)
+  if (modules.length === 0) return []
+  const checkedRace = /^\s*[-*]\s*\[[xX]\]\s*[^\n]*-race/im.test(String(content ?? ''))
+  if (checkedRace) return []
+  return [
+    `High-risk modules changed (${modules.join(', ')}): Verification Evidence must check the ` +
+      '`-race` test item. High-risk changes require race verification per docs/v2/acceptance.md.',
+  ]
 }
 
 function validateRegressionTests(content, { bugFix, files }) {
@@ -356,6 +479,7 @@ export function validatePullRequest({
   labels = [],
   files = [],
   author = '',
+  issues = [],
 } = {}) {
   const exemption = exemptionFor({ labels, author })
   if (exemption) {
@@ -378,17 +502,22 @@ export function validatePullRequest({
   if (content('Related Issues') !== undefined) {
     errors.push(...validateRelatedIssues(content('Related Issues')))
   }
+  const references = extractIssueReferences(body)
+  if (references.length > 0) {
+    errors.push(...validateLinkedIssues(references, issues))
+  }
   if (content('Acceptance Criteria Verification') !== undefined) {
     errors.push(...validateAcceptanceCriteria(content('Acceptance Criteria Verification')))
   }
   if (content('Regression Tests') !== undefined) {
-    const bugFix = isBugFix({ sections, labels })
+    const bugFix = isBugFix({ sections, labels, issues })
     errors.push(
       ...validateRegressionTests(content('Regression Tests'), { bugFix, files }),
     )
   }
   if (content('Verification Evidence') !== undefined) {
     errors.push(...validateVerificationEvidence(content('Verification Evidence')))
+    errors.push(...validateHighRiskEvidence(content('Verification Evidence'), files))
   }
   if (content('Compatibility') !== undefined) {
     errors.push(...validateCompatibility(content('Compatibility')))

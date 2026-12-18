@@ -11,10 +11,10 @@
 
 ## Related Issues
 
-<!-- Every PR must link at least one issue.
-Use "Fixes #N" only when this PR completes all acceptance criteria of that issue.
-Use "Refs #N" when an issue spans multiple PRs. Merging a PR does not automatically mean
-the issue is accepted. -->
+<!-- Every PR must link at least one open issue that defines Scope, Acceptance Criteria and
+Verification Plan. Use "Fixes #N" only when this PR completes all acceptance criteria of that
+issue AND those criteria are checked in the issue; otherwise use "Refs #N" and keep the issue open.
+Merging a PR does not automatically mean the issue is accepted. -->
 
 ## Acceptance Criteria Verification
 
@@ -42,6 +42,8 @@ If no regression test is added, keep an explicit "Exception: <reason>" line here
 ## Verification Evidence
 
 <!-- Check only checks actually run for this revision; never check unexecuted checks.
+High-risk module changes (state, spool/effect, lease/runtime, plugin, transport, AI) require the
+`go test -race` item checked.
 If no listed check applies, write "N/A — <reason>" under Additional evidence. -->
 
 - [ ] `go test ./...`

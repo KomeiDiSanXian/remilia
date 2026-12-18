@@ -149,9 +149,11 @@ CI 全绿只是其中一项条件，不是 Milestone 的充分条件。跨模块
 
 ## 6. 自动化边界
 
-- `.github/workflows/pr-governance.yml` 调用 `scripts/check-pr-governance.mjs` 进行轻量检查：PR 是否关联 Issue、模板必需章节是否存在、验收映射表是否填写结果、Bug 修复是否包含测试文件变更或 `Exception: <reason>`。
+- `.github/workflows/pr-governance.yml` 调用 `scripts/check-pr-governance.mjs` 进行轻量检查：PR 是否关联**开放** Issue、关联 Issue 是否包含 `## Scope` / Acceptance Criteria / `## Verification Plan`、模板必需章节是否存在、验收映射表是否填写结果、Bug 修复是否包含测试文件变更或 `Exception: <reason>`。
+- 使用 `Fixes/Closes/Resolves #N` 时，关联 Issue 的验收复选框必须全部勾选；否则必须使用 `Refs #N` 保持 Issue 开放。高风险模块（state、spool/effect、lease/runtime、plugin、transport、AI）的 Go 变更必须勾选 `go test -race` 证据。
 - 机器人 PR 及带 `auto-fix` / `dependencies` 标签的 PR 豁免检查。
-- 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`。
+- `.github/workflows/issue-closure.yml` 调用 `scripts/check-issue-closure.mjs` 在 Bug Issue 被关闭（`issues: [closed]`）时检查：Issue 必须有 Scope / Acceptance Criteria / Verification Plan、验收项全部勾选，且仓库测试文件引用该 Issue 编号或 Issue 命名的 `Test...` 函数（或 Issue 中保留显式 `Exception: <reason>`）。不合规的关闭会被自动 reopen 并留言说明缺失证据。
+- 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`、`node --test scripts/issue-closure.test.mjs`。
 - 自动化只能检查流程完整性，不能自动证明业务行为正确；不能把模板中存在 Checklist 视为验收完成。代码审查、人工复核证据和 Milestone 人工验收仍不可替代。
 
 ## 7. 相关文档

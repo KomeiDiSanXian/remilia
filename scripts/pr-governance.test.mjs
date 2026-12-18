@@ -7,7 +7,9 @@ import {
   COMPATIBILITY_FIELDS,
   REQUIRED_SECTIONS,
   exemptionFor,
+  extractIssueReferences,
   hasTestFileChange,
+  highRiskModulesForFiles,
   isBugFix,
   parseSections,
   validatePullRequest,
@@ -64,12 +66,34 @@ Notes: none
 
 const VALID_FILES = ['spool/append.go', 'spool/append_test.go']
 
+const VALID_ISSUE = {
+  number: 123,
+  state: 'open',
+  labels: [],
+  body: `## Scope
+
+- In scope: fix the spool append race
+- Out of scope: unrelated refactors
+- Dependencies: none
+
+## Acceptance Criteria
+
+- [x] Concurrent append produces one record
+- [x] Regression test reproduces the race
+
+## Verification Plan
+
+- Run \`go test ./spool -run TestSpoolAppendCAS\`
+`,
+}
+
 function validate(overrides = {}) {
   return validatePullRequest({
     body: VALID_BODY,
     files: VALID_FILES,
     labels: [],
     author: 'developer',
+    issues: [VALID_ISSUE],
     ...overrides,
   })
 }
@@ -212,6 +236,88 @@ test('exempts bot PRs and dependency/auto-fix labels', () => {
   const result = validate({ body: 'empty', labels: ['auto-fix'] })
   assert.equal(result.ok, true)
   assert.equal(result.exempt, true)
+})
+
+test('validates linked issue existence, state and acceptance contract', () => {
+  const refs = extractIssueReferences(
+    '## Related Issues\n\nFixes #123, Refs #456\nCloses #789',
+  )
+  assert.deepEqual(refs, [
+    { number: 123, closing: true },
+    { number: 456, closing: false },
+    { number: 789, closing: true },
+  ])
+
+  const closed = validate({
+    issues: [{ ...VALID_ISSUE, state: 'closed' }],
+  })
+  assert.equal(closed.ok, false)
+  assert.ok(closed.errors.some((error) => error.includes('reference open issues')))
+
+  const missing = validate({ issues: [] })
+  assert.equal(missing.ok, false)
+  assert.ok(missing.errors.some((error) => error.includes('could not be verified')))
+
+  const missingPlan = validate({
+    issues: [{ ...VALID_ISSUE, body: '## Scope\n\nx\n\n## Acceptance Criteria\n\n- [x] y\n' }],
+  })
+  assert.equal(missingPlan.ok, false)
+  assert.ok(missingPlan.errors.some((error) => error.includes('## Verification Plan')))
+
+  const uncheckedClosing = validate({
+    issues: [
+      {
+        ...VALID_ISSUE,
+        body: VALID_ISSUE.body.replace('- [x] Regression test reproduces the race', '- [ ] Regression test reproduces the race'),
+      },
+    ],
+  })
+  assert.equal(uncheckedClosing.ok, false)
+  assert.ok(uncheckedClosing.errors.some((error) => error.includes('unchecked')))
+
+  const uncheckedButRefs = validate({
+    body: VALID_BODY.replace('Fixes #123', 'Refs #123'),
+    issues: [
+      {
+        ...VALID_ISSUE,
+        body: VALID_ISSUE.body.replace('- [x] Regression test reproduces the race', '- [ ] Regression test reproduces the race'),
+      },
+    ],
+  })
+  assert.equal(uncheckedButRefs.ok, true)
+})
+
+test('linked bug issue label triggers regression-test requirement', () => {
+  const body = VALID_BODY.replace('- [x] Bug fix', '- [ ] Bug fix')
+  const result = validate({
+    body,
+    labels: [],
+    files: ['spool/append.go'],
+    issues: [{ ...VALID_ISSUE, labels: ['bug'] }],
+  })
+  assert.equal(result.ok, false)
+  assert.ok(result.errors.some((error) => error.includes('Exception: <reason>')))
+})
+
+test('requires -race evidence for high-risk production Go changes', () => {
+  assert.deepEqual(highRiskModulesForFiles(['state/memory.go', 'state/memory_test.go', 'docs/x.md']), [
+    'state/persistence',
+  ])
+  const body = VALID_BODY.replace('- [x] `go test -race`', '- [ ] `go test -race`')
+  const blocked = validate({
+    body,
+    files: ['state/memory.go', 'state/memory_test.go'],
+  })
+  assert.equal(blocked.ok, false)
+  assert.ok(blocked.errors.some((error) => error.includes('High-risk modules changed')))
+  const nonBugBody = body
+    .replace('- [x] Bug fix', '- [ ] Bug fix')
+    .replace('- [ ] New feature', '- [x] New feature')
+  const docsOnly = validate({
+    body: nonBugBody,
+    files: ['docs/state.md'],
+  })
+  assert.equal(docsOnly.ok, true)
 })
 
 test('detects test file paths across supported styles', () => {

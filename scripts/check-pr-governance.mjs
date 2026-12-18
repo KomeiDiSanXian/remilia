@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs'
 
 import {
   exemptionFor,
+  extractIssueReferences,
   validatePullRequest,
 } from './pr-governance-lib.mjs'
 
@@ -51,17 +52,21 @@ function readJson(path, label) {
   }
 }
 
+function apiHeaders(token) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'remilia-pr-governance',
+  }
+  if (token) headers.Authorization = `Bearer ${token}`
+  return headers
+}
+
 async function fetchPullRequestFiles(repo, number, token) {
-  if (!repo) fail('GITHUB_REPOSITORY (or event.repository.full_name) is required to fetch files', 2)
+  if (!repo) fail('GITHUB_REPOSITORY (or --repo / event.repository.full_name) is required to fetch files', 2)
   const files = []
   for (let page = 1; ; page++) {
     const url = `https://api.github.com/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'remilia-pr-governance',
-    }
-    if (token) headers.Authorization = `Bearer ${token}`
-    const response = await fetch(url, { headers })
+    const response = await fetch(url, { headers: apiHeaders(token) })
     if (!response.ok) {
       fail(
         `GitHub API ${response.status} while fetching PR #${number} files: ${await response.text()}`,
@@ -74,6 +79,30 @@ async function fetchPullRequestFiles(repo, number, token) {
     if (batch.length < 100) break
   }
   return files
+}
+
+async function fetchIssue(repo, number, token) {
+  if (!repo) fail('GITHUB_REPOSITORY (or --repo) is required to fetch linked issues', 2)
+  const url = `https://api.github.com/repos/${repo}/issues/${number}`
+  const response = await fetch(url, { headers: apiHeaders(token) })
+  if (response.status === 404) fail(`linked issue #${number} was not found in ${repo}`, 2)
+  if (!response.ok) {
+    fail(
+      `GitHub API ${response.status} while fetching issue #${number}: ${await response.text()}`,
+      2,
+    )
+  }
+  const data = await response.json()
+  if (data.pull_request) fail(`#${number} is a pull request, not an issue`, 2)
+  return {
+    number: data.number,
+    state: String(data.state ?? '').toLowerCase(),
+    labels: (data.labels ?? [])
+      .map((label) => (typeof label === 'string' ? label : label?.name))
+      .filter(Boolean),
+    body: data.body ?? '',
+    title: data.title ?? '',
+  }
 }
 
 function emitAnnotation(level, message) {
@@ -95,6 +124,8 @@ if (has('help') || has('h')) {
       '  --files-file <path>  JSON array of changed files ({filename} objects also accepted)',
       '  --labels <list>      Comma-separated label override',
       '  --author <login>     PR author login override',
+      '  --issues-file <path> JSON array of linked issue objects (local override)',
+      '  --repo <owner/name>  Repository for API fetches (defaults to GITHUB_REPOSITORY)',
       '  --force              Ignore draft skip from the event payload',
     ].join('\n'),
   )
@@ -123,6 +154,13 @@ const labels = has('labels')
 
 const author = arg('author') || pull?.user?.login || pull?.author || ''
 
+const repo =
+  arg('repo') ||
+  process.env.GITHUB_REPOSITORY ||
+  event?.repository?.full_name ||
+  event?.repository?.name ||
+  ''
+
 let files = []
 if (has('files-file')) {
   const loaded = readJson(arg('files-file'), 'files file')
@@ -131,12 +169,26 @@ if (has('files-file')) {
 } else if (has('files')) {
   files = splitList(arg('files'))
 } else if (pull?.number) {
-  const repo =
-    process.env.GITHUB_REPOSITORY || event?.repository?.full_name || event?.repository?.name || ''
   files = await fetchPullRequestFiles(repo, pull.number, process.env.GITHUB_TOKEN || '')
 }
 
-const result = validatePullRequest({ body, labels, files, author })
+let issues = []
+if (has('issues-file')) {
+  const loaded = readJson(arg('issues-file'), 'issues file')
+  if (!Array.isArray(loaded)) fail('issues file must contain a JSON array', 2)
+  issues = loaded
+} else {
+  const references = extractIssueReferences(body)
+  if (references.length > 0) {
+    issues = await Promise.all(
+      references.map((reference) =>
+        fetchIssue(repo, reference.number, process.env.GITHUB_TOKEN || ''),
+      ),
+    )
+  }
+}
+
+const result = validatePullRequest({ body, labels, files, author, issues })
 if (result.exempt) {
   console.log(`pr-governance: skipped (${result.exemption || exemptionFor({ labels, author })})`)
   process.exit(0)

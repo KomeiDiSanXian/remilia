@@ -82,10 +82,18 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
   `docs/v2/acceptance.md`. Verify each applicable backend/adapter instead of assuming parity;
   at-least-once is not exactly-once.
 - PR governance CI (`.github/workflows/pr-governance.yml`, `scripts/check-pr-governance.mjs`) checks
-  the linked issue, template sections, AC mapping and bug regression-test/exception. Bot PRs and
-  `auto-fix`/`dependencies` PRs are exempt. Automation checks process completeness only, not
-  business correctness; reviewers must verify the evidence. Run its tests locally with
-  `node --test scripts/pr-governance.test.mjs`.
+  that linked issues are open and define Scope/Acceptance Criteria/Verification Plan, template
+  sections, AC mapping, bug regression-test/exception, that closing keywords (`Fixes #N`) are used
+  only when the issue's acceptance boxes are checked, and that high-risk Go changes check the
+  `-race` evidence item. Bot PRs and `auto-fix`/`dependencies` PRs are exempt. Automation checks
+  process completeness only, not business correctness; reviewers must verify the evidence. Run
+  tests locally with `node --test scripts/pr-governance.test.mjs`.
+- Issue closure guard (`.github/workflows/issue-closure.yml`, `scripts/check-issue-closure.mjs`)
+  checks every `issues: [closed]` bug event: the issue must keep Scope/Acceptance Criteria/
+  Verification Plan, all acceptance boxes must be checked, and the repo test files must reference
+  the issue number or a named `Test...` (or the issue records `Exception: <reason>`). Noncompliant
+  closures are reopened automatically with an audit comment. Run tests with
+  `node --test scripts/issue-closure.test.mjs`.
 - Issue states: Open / In Progress / Review / Blocked / Closed (reuse the existing GitHub Project
   status field if present). Closed means all acceptance criteria are satisfied.
 - Milestone close gate: every required issue accepted (not merely closed), every closed bug linked to
