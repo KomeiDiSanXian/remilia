@@ -35,6 +35,9 @@ func (p *Plugin) fetchLatest(ctx context.Context) (*candidate, error) {
 // 只有重启器成功拉起后才会保留 updater.lock；其他任何失败都清理 .new 与
 // 标记，当前二进制保持原样。
 func (p *Plugin) applyUpdate(ctx context.Context, exePath string) (*updateOutcome, error) {
+	if err := p.checkDrain(); err != nil {
+		return nil, err
+	}
 	exePath, err := filepath.Abs(exePath)
 	if err != nil {
 		return nil, err
@@ -114,6 +117,10 @@ func (p *Plugin) applyUpdate(ctx context.Context, exePath string) (*updateOutcom
 	if err != nil {
 		return nil, err
 	}
+	// #388: 下载/解压可能持续较久，进入 drain 后不得暂存或重启。
+	if err := p.checkDrain(); err != nil {
+		return nil, err
+	}
 	if err := stageBinary(exePath, binaryPath); err != nil {
 		return nil, err
 	}
@@ -131,9 +138,18 @@ func (p *Plugin) applyUpdate(ctx context.Context, exePath string) (*updateOutcom
 	if previous, _ := readPending(pendingPath(p.dataDir)); previous != nil && previous.To == pending.To {
 		pending.Attempts = previous.Attempts + 1
 	}
+	if err := p.checkDrain(); err != nil {
+		_ = os.Remove(stagedPath(exePath))
+		return nil, err
+	}
 	if err := writePending(pendingPath(p.dataDir), pending); err != nil {
 		_ = os.Remove(stagedPath(exePath))
 		return nil, fmt.Errorf("写入更新标记失败: %w", err)
+	}
+	if err := p.checkDrain(); err != nil {
+		_ = removePending(pendingPath(p.dataDir))
+		_ = os.Remove(stagedPath(exePath))
+		return nil, err
 	}
 	if err := p.spawnRestarter(p.restartPlan(exePath, pending)); err != nil {
 		_ = removePending(pendingPath(p.dataDir))

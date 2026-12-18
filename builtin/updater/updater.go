@@ -478,12 +478,22 @@ func (p *Plugin) verificationSummary() string {
 	return strings.Join(parts, " + ")
 }
 
+var errNodeDraining = errors.New("节点正在 drain（#236），拒绝更新；请等待迁移/租约释放完成")
+
 func (p *Plugin) preflightUpdate() error {
 	if p.offline {
 		return errors.New("离线回放模式禁止自更新")
 	}
+	if err := p.checkDrain(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkDrain 在更新/回滚关键写入点前重新确认节点未进入 drain。
+func (p *Plugin) checkDrain() error {
 	if p.isDraining() {
-		return errors.New("节点正在 drain（#236），拒绝更新；请等待迁移/租约释放完成")
+		return errNodeDraining
 	}
 	return nil
 }

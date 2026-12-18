@@ -2,10 +2,19 @@ package updater
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
 func TestApplyStagesVerifiedBinaryAndFinalizes(t *testing.T) {
@@ -214,6 +223,126 @@ func TestApplySpawnFailureCleansUp(t *testing.T) {
 	}
 	if exists(pendingPath(dataDir)) || exists(stagedPath(exePath)) || exists(lockPath(exePath)) {
 		t.Fatal("spawn failure must clean marker/.new/lock")
+	}
+}
+
+// TestUpdaterRechecksDrainBeforeStaging 覆盖 #388：命令入口放行后，
+// 下载期间进入 drain（由测试服务器在处理归档请求时确定性翻转），
+// 必须在暂存/写 pending/拉起重启器前重新检查并中止，且清理全部临时与锁产物。
+func TestUpdaterRechecksDrainBeforeStaging(t *testing.T) {
+	name, archive := archiveForRuntime(t, []byte("new-binary"))
+	served := map[string][]byte{
+		name:            archive,
+		"checksums.txt": checksumsFor(map[string][]byte{name: archive}),
+	}
+	var draining atomic.Bool
+	var drainCalls atomic.Int32
+	var downloadReached atomic.Bool
+	var flipOnce sync.Once
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases"):
+			assets := make([]releaseAsset, 0, len(served))
+			for assetName := range served {
+				assets = append(assets, releaseAsset{
+					Name:               assetName,
+					BrowserDownloadURL: srv.URL + "/download/" + path.Base(assetName),
+				})
+			}
+			body, _ := jsonx.Marshal([]release{{TagName: "remilia-v2.1.0", Assets: assets}})
+			_, _ = w.Write(body)
+		case strings.HasPrefix(r.URL.Path, "/download/"):
+			key := path.Base(r.URL.Path)
+			data, ok := served[key]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			if key == name {
+				flipOnce.Do(func() {
+					draining.Store(true)
+					downloadReached.Store(true)
+				})
+			}
+			_, _ = w.Write(data)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	exePath := exePathForTest(t)
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h, eng, em, _ := newCommandHost(t, map[string]any{
+		"api_base": srv.URL,
+	}, map[string]any{
+		plugin.ServiceDraining: func() bool {
+			drainCalls.Add(1)
+			return draining.Load()
+		},
+	}, plugin.VersionInfo{Distribution: "2.0.0", Framework: "v2.0.0"})
+	instAny, ok := h.Get("updater")
+	if !ok {
+		t.Fatal("updater instance not started")
+	}
+	inst := instAny.(*Plugin)
+	fake := &fakeRestarter{}
+	after := false
+	inst.executable = func() (string, error) { return exePath, nil }
+	inst.spawnRestarter = fake.spawn
+	inst.alive = func(int) bool { return false }
+	inst.afterUpdate = func() { after = true }
+	inst.shutdown = func() {}
+
+	runCommand(t, eng, em, "/update apply", "admin")
+
+	reply := em.joined()
+	if !strings.Contains(reply, "更新失败") || !strings.Contains(reply, "drain") {
+		t.Fatalf("apply reply = %q, want drain abort", reply)
+	}
+	if got := drainCalls.Load(); got < 2 {
+		t.Fatalf("drain checks = %d, want entry check plus post-download recheck", got)
+	}
+	if !downloadReached.Load() {
+		t.Fatal("test did not reach archive download")
+	}
+	if len(fake.plans) != 0 {
+		t.Fatalf("restarter plans = %d, want none", len(fake.plans))
+	}
+	if got := readFileString(t, exePath); got != "old-binary" {
+		t.Fatalf("exe changed despite drain abort: %q", got)
+	}
+	if exists(stagedPath(exePath)) {
+		t.Fatal("drain abort must not leave .new staged binary")
+	}
+	if exists(pendingPath(inst.dataDir)) {
+		t.Fatal("drain abort must not leave pending marker")
+	}
+	if exists(lockPath(exePath)) {
+		t.Fatal("drain abort must release updater.lock")
+	}
+	if exists(failedPath(inst.dataDir)) {
+		t.Fatal("drain abort must not write failed marker")
+	}
+	if after {
+		t.Fatal("drain abort must not trigger afterUpdate/shutdown")
+	}
+	entries, err := os.ReadDir(inst.dataDir)
+	if err != nil {
+		t.Fatalf("ReadDir(dataDir): %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "update-") || strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("drain abort left temp artifact %q", entry.Name())
+		}
+	}
+	if backups, err := filepath.Glob(exePath + ".bak-*"); err != nil || len(backups) != 0 {
+		t.Fatalf("drain abort left backup artifacts: %v (err=%v)", backups, err)
 	}
 }
 
