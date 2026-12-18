@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -123,10 +124,15 @@ func (p *Plugin) check(ctx context.Context, feed Feed) error {
 	hash := hex.EncodeToString(sum[:])
 	key := "feed:" + feed.Name
 	old, err := p.store.Get(ctx, namespace, key)
+	if err != nil && !errors.Is(err, state.ErrNotFound) {
+		// #380：除 ErrNotFound 外的读取错误必须返回给调度器重试，
+		// 不能当成首次运行而提前写入新哈希丢失本次更新。
+		return fmt.Errorf("subscription: read state %s: %w", key, err)
+	}
 	if err == nil && string(old) == hash {
 		return nil
 	}
-	first := err != nil
+	first := errors.Is(err, state.ErrNotFound)
 	if first && !feed.Initial {
 		return p.store.Put(ctx, namespace, key, []byte(hash))
 	}
