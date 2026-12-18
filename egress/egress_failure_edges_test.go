@@ -179,9 +179,9 @@ func TestDLQAppendAndOperationsAfterCloseRejected(t *testing.T) {
 	}
 }
 
-type errorDoer struct{ err error }
+type staticErrorDoer struct{ err error }
 
-func (d errorDoer) Do(*http.Request) (*http.Response, error) { return nil, d.err }
+func (d staticErrorDoer) Do(*http.Request) (*http.Response, error) { return nil, d.err }
 
 // TestHTTPNetworkErrorRedactionAndRetryBoundaries 覆盖 #401：HTTP 网络错误不得
 // 泄漏 URL query/userinfo；Retry-After 与状态码/退避边界确定。
@@ -197,7 +197,7 @@ func TestHTTPNetworkErrorRedactionAndRetryBoundaries(t *testing.T) {
 	sink, err := NewHTTP(HTTPConfig{
 		URL:    rawURL,
 		Secret: "signing-secret",
-		Client: errorDoer{err: &url.Error{
+		Client: staticErrorDoer{err: &url.Error{
 			Op:  "Post",
 			URL: rawURL,
 			Err: errors.New("dial failed"),

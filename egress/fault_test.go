@@ -92,9 +92,13 @@ func TestDispatcherCloseTimeoutDeadLettersInFlightAndQueued(t *testing.T) {
 	if stats.DLQ != 2 {
 		t.Fatalf("stats after timeout close = %+v, want DLQ=2", stats)
 	}
-	records, err := d.DLQ().List(context.Background(), "webhook")
+	reopened, err := OpenDLQ(d.DLQ().Dir())
 	if err != nil {
-		t.Fatalf("DLQ List: %v", err)
+		t.Fatalf("reopen DLQ: %v", err)
+	}
+	records, err := reopened.List(context.Background(), "webhook")
+	if err != nil {
+		t.Fatalf("DLQ List after reopen: %v", err)
 	}
 	if len(records) != 2 {
 		t.Fatalf("DLQ records = %d, want 2: %+v", len(records), records)
@@ -187,9 +191,13 @@ func TestDispatcherShutdownDuringRetryDeadLetters(t *testing.T) {
 	if sink.attempts.Load() != 1 || sink.closes.Load() != 1 {
 		t.Fatalf("sink attempts=%d closes=%d, want 1/1", sink.attempts.Load(), sink.closes.Load())
 	}
-	records, err := d.DLQ().List(context.Background(), "sub")
+	reopened, err := OpenDLQ(d.DLQ().Dir())
 	if err != nil {
-		t.Fatalf("DLQ List: %v", err)
+		t.Fatalf("reopen DLQ: %v", err)
+	}
+	records, err := reopened.List(context.Background(), "sub")
+	if err != nil {
+		t.Fatalf("DLQ List after reopen: %v", err)
 	}
 	if len(records) != 1 || records[0].DeliveryID != "retry-shutdown" || records[0].Attempts != 1 ||
 		!strings.Contains(records[0].Reason, "shutdown") {
