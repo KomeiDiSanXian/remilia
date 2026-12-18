@@ -15,7 +15,30 @@ var (
 	//
 	// Deprecated: CAS 期望值不匹配现在统一返回 (false, nil)，仅为兼容旧调用方保留。
 	ErrCASMismatch = errors.New("state: cas mismatch")
+	// ErrEmptyNamespace 表示 namespace 为空；所有后端统一拒绝。
+	ErrEmptyNamespace = errors.New("state: empty namespace")
+	// ErrEmptyKey 表示 key 为空；所有后端统一拒绝（List 的 prefix 可以为空）。
+	ErrEmptyKey = errors.New("state: empty key")
 )
+
+// ValidateNamespace 校验 namespace 非空。
+func ValidateNamespace(namespace string) error {
+	if namespace == "" {
+		return ErrEmptyNamespace
+	}
+	return nil
+}
+
+// ValidateKey 校验 namespace 与 key 非空。
+func ValidateKey(namespace, key string) error {
+	if err := ValidateNamespace(namespace); err != nil {
+		return err
+	}
+	if key == "" {
+		return ErrEmptyKey
+	}
+	return nil
+}
 
 // Opt 是 Put 的可选参数。
 type Opt func(*putOptions)

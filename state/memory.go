@@ -28,6 +28,16 @@ func NewMemory() *Memory {
 	return newMemoryWithClock(time.Now)
 }
 
+// NewMemoryWithClock 创建使用指定时钟的内存 Store，供确定性 TTL 测试/回放使用。
+//
+// now 为 nil 时回退到 time.Now；生产代码通常使用 NewMemory。
+func NewMemoryWithClock(now func() time.Time) *Memory {
+	if now == nil {
+		now = time.Now
+	}
+	return newMemoryWithClock(now)
+}
+
 func newMemoryWithClock(now func() time.Time) *Memory {
 	return &Memory{
 		now:  now,
@@ -38,6 +48,9 @@ func newMemoryWithClock(now func() time.Time) *Memory {
 // Get 读取 key；过期视为不存在。
 func (m *Memory) Get(ctx context.Context, namespace, key string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateKey(namespace, key); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -52,6 +65,9 @@ func (m *Memory) Get(ctx context.Context, namespace, key string) ([]byte, error)
 // Put 写入 key，支持 TTL。
 func (m *Memory) Put(ctx context.Context, namespace, key string, value []byte, opts ...Opt) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ValidateKey(namespace, key); err != nil {
 		return err
 	}
 	var o putOptions
@@ -91,6 +107,9 @@ func (m *Memory) cas(ctx context.Context, namespace, key string, old, new []byte
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if err := ValidateKey(namespace, key); err != nil {
+		return false, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current, ok := m.getLocked(namespace, key)
@@ -124,6 +143,9 @@ func (m *Memory) Delete(ctx context.Context, namespace, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := ValidateKey(namespace, key); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.data[namespace], key)
@@ -133,6 +155,9 @@ func (m *Memory) Delete(ctx context.Context, namespace, key string) error {
 // DeleteIf 实现 state.CondDelete：仅当当前值等于 old 时删除（修复 #279）。
 func (m *Memory) DeleteIf(ctx context.Context, namespace, key string, old []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := ValidateKey(namespace, key); err != nil {
 		return false, err
 	}
 	m.mu.Lock()
@@ -151,6 +176,9 @@ func (m *Memory) DeleteIf(ctx context.Context, namespace, key string, old []byte
 // 避免只读路径上的 namespace 无限增长；Get 的过期删除语义保持不变。
 func (m *Memory) List(ctx context.Context, namespace, prefix string, limit int) ([]KV, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateNamespace(namespace); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()

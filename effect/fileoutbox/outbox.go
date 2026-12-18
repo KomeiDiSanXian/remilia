@@ -149,6 +149,9 @@ type Outbox struct {
 	closing   bool
 	closeDone chan struct{}
 	closeErr  error
+	// closeCh 在 Close 时关闭，唤醒处于重试退避等待中的 worker，避免 Close
+	// 被 RetryDelay 拖住；未 commit 的效果保留在日志中等待下次打开重放。
+	closeCh chan struct{}
 
 	// failed 是 poison 状态：日志追加/提交失败后拒绝新效果，避免继续写坏日志（#214）。
 	failed error
@@ -213,6 +216,7 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 		effects:   make(map[uint64]effect.Effect),
 		now:       time.Now,
 		closeDone: make(chan struct{}),
+		closeCh:   make(chan struct{}),
 	}
 	o.cond = sync.NewCond(&o.mu)
 	if err := o.load(); err != nil {
@@ -578,9 +582,22 @@ func (o *Outbox) drain(q *outQueue) {
 		o.mu.Lock()
 		q.items = append([]outItem{item}, q.items...)
 		o.mu.Unlock()
-		if o.cfg.RetryDelay > 0 {
-			time.Sleep(o.cfg.RetryDelay)
+		if o.cfg.RetryDelay > 0 && !o.waitRetry(o.cfg.RetryDelay) {
+			// Close 中断退避：效果仍未 commit，保留在日志中等待下次打开重放。
+			return
 		}
+	}
+}
+
+// waitRetry 等待重试退避；返回 false 表示 Close 已发生，应中止本轮 drain。
+func (o *Outbox) waitRetry(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-o.closeCh:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -1008,6 +1025,7 @@ func (o *Outbox) Close(ctx context.Context) error {
 	}
 	o.closing = true
 	o.closed = true
+	close(o.closeCh)
 	o.cond.Broadcast()
 	o.mu.Unlock()
 

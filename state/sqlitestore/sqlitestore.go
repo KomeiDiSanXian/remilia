@@ -35,6 +35,8 @@ type Config struct {
 // Store 是基于 SQLite 的 state.Store。
 type Store struct {
 	db *sql.DB
+	// now 用于 TTL 计算；生产固定为 time.Now，测试可在包内注入确定性时钟。
+	now func() time.Time
 }
 
 // Open 打开/创建状态库。
@@ -81,7 +83,7 @@ CREATE INDEX IF NOT EXISTS state_expires_idx ON state(expires_at);
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlitestore: schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, now: time.Now}, nil
 }
 
 // Close 关闭数据库。
@@ -90,6 +92,9 @@ func (s *Store) Close() error { return s.db.Close() }
 // Get 实现 state.Store。
 func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := state.ValidateKey(namespace, key); err != nil {
 		return nil, err
 	}
 	var (
@@ -106,7 +111,7 @@ func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	if expired(expiresAt, time.Now()) {
+	if expired(expiresAt, s.now()) {
 		_, _ = s.db.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key)
 		return nil, state.ErrNotFound
 	}
@@ -119,12 +124,12 @@ func (s *Store) Put(ctx context.Context, namespace, key string, value []byte, op
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if namespace == "" {
-		return errors.New("sqlitestore: namespace is required")
+	if err := state.ValidateKey(namespace, key); err != nil {
+		return err
 	}
 	expiresAt := int64(0)
 	if ttl := state.TTL(opts...); ttl > 0 {
-		expiresAt = time.Now().Add(ttl).UnixNano()
+		expiresAt = s.now().Add(ttl).UnixNano()
 	}
 	// 修复 #197：value 列是 BLOB NOT NULL，nil 必须归一化为空 blob，
 	// 否则 SQLite 报 NOT NULL constraint failed，与 memory/file/redis 后端不一致。
@@ -151,6 +156,9 @@ func (s *Store) cas(ctx context.Context, namespace, key string, old, new []byte,
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if err := state.ValidateKey(namespace, key); err != nil {
+		return false, err
+	}
 	// 新值同样归一化为空 blob，保持与 Put 一致（修复 #197）。
 	new = state.CloneValue(new)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -171,7 +179,7 @@ func (s *Store) cas(ctx context.Context, namespace, key string, old, new []byte,
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if ok && expired(expiresAt, time.Now()) {
+	if ok && expired(expiresAt, s.now()) {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key); err != nil {
 			return false, err
 		}
@@ -187,7 +195,7 @@ func (s *Store) cas(ctx context.Context, namespace, key string, old, new []byte,
 	if ttl > 0 {
 		// 修复 #279：Save 的 CAS 必须同时刷新 TTL，否则活跃会话会在 Begin 后
 		// 固定 TTL 到期，行为与旧 Put(WithTTL) 不一致。
-		expiresAt = time.Now().Add(ttl).UnixNano()
+		expiresAt = s.now().Add(ttl).UnixNano()
 	}
 	if ok {
 		_, err = tx.ExecContext(ctx,
@@ -212,10 +220,13 @@ func (s *Store) DeleteIf(ctx context.Context, namespace, key string, old []byte)
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if err := state.ValidateKey(namespace, key); err != nil {
+		return false, err
+	}
 	res, err := s.db.ExecContext(ctx, `
 DELETE FROM state
 WHERE namespace = ? AND key = ? AND value = ? AND (expires_at = 0 OR expires_at > ?)`,
-		namespace, key, state.CloneValue(old), time.Now().UnixNano())
+		namespace, key, state.CloneValue(old), s.now().UnixNano())
 	if err != nil {
 		return false, err
 	}
@@ -229,6 +240,9 @@ WHERE namespace = ? AND key = ? AND value = ? AND (expires_at = 0 OR expires_at 
 // Delete 实现 state.Store。
 func (s *Store) Delete(ctx context.Context, namespace, key string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := state.ValidateKey(namespace, key); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key)
@@ -245,7 +259,10 @@ func (s *Store) List(ctx context.Context, namespace, prefix string, limit int) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	now := time.Now().UnixNano()
+	if err := state.ValidateNamespace(namespace); err != nil {
+		return nil, err
+	}
+	now := s.now().UnixNano()
 	if _, err := s.db.ExecContext(ctx, `
 DELETE FROM state WHERE rowid IN (
 	SELECT rowid FROM state

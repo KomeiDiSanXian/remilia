@@ -3,8 +3,14 @@ package filestore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,11 +28,23 @@ func filestoreStore(t *testing.T) state.Store {
 	return s
 }
 
+func filestoreStoreWithClock(t *testing.T, now func() time.Time) state.Store {
+	t.Helper()
+	s, err := Open(Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	s.now = now
+	return s
+}
+
 func TestStateNilValueParity(t *testing.T) { statetest.NilValueParity(t, filestoreStore) }
 
 func TestStateListOrderParity(t *testing.T) { statetest.ListOrderParity(t, filestoreStore) }
 
-func TestStateConformance(t *testing.T) { statetest.Run(t, filestoreStore) }
+func TestStateConformance(t *testing.T) {
+	statetest.RunSuite(t, statetest.Suite{New: filestoreStore, NewClocked: filestoreStoreWithClock})
+}
 
 // 修复 #276：filestore 必须和其它后端一样响应 ctx 取消。
 func TestFilestoreHonorsContext(t *testing.T) { statetest.ContextCancellation(t, filestoreStore) }
@@ -104,10 +122,14 @@ func TestStoreCAS(t *testing.T) {
 }
 
 func TestStoreTTL(t *testing.T) {
-	s, err := Open(Config{Dir: t.TempDir()})
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
+	dir := t.TempDir()
+	s, err := Open(Config{Dir: dir})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	s.now = func() time.Time { return now }
 	ctx := context.Background()
 	if err := s.Put(ctx, "ns", "k", []byte("v"), state.WithTTL(2*time.Second)); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -115,8 +137,14 @@ func TestStoreTTL(t *testing.T) {
 	if _, err := s.Get(ctx, "ns", "k"); err != nil {
 		t.Fatalf("Get before expiry: %v", err)
 	}
-	time.Sleep(3 * time.Second)
-	if _, err := s.Get(ctx, "ns", "k"); !errors.Is(err, state.ErrNotFound) {
+	// 落盘时间在重启后仍然按同一时钟生效。
+	s2, err := Open(Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	s2.now = func() time.Time { return now }
+	now = base.Add(3 * time.Second)
+	if _, err := s2.Get(ctx, "ns", "k"); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("Get after expiry = %v", err)
 	}
 }
@@ -155,5 +183,167 @@ func TestMaxEntriesBlocksLargeNamespace(t *testing.T) {
 	}
 	if _, err := Open(Config{Dir: t.TempDir(), MaxEntries: -1}); err == nil {
 		t.Fatal("negative MaxEntries should fail")
+	}
+}
+
+func filePathFor(dir, ns string) string {
+	sum := sha256.Sum256([]byte(ns))
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")
+}
+
+func TestFileCorruptJSONAndNamespaceMismatch(t *testing.T) {
+	ctx := context.Background()
+	t.Run("corrupt-json", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filePathFor(dir, "ns"), []byte("{not-json"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		s, err := Open(Config{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := s.Get(ctx, "ns", "k"); err == nil {
+			t.Fatal("Get on corrupt namespace file should fail")
+		}
+		if err := s.Put(ctx, "ns", "k", []byte("v")); err == nil {
+			t.Fatal("Put on corrupt namespace file should fail")
+		}
+		if got := s.Namespaces(); len(got) != 0 {
+			t.Fatalf("Namespaces after failed load = %v, want empty", got)
+		}
+	})
+
+	t.Run("namespace-mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := Open(Config{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := s.Put(ctx, "ns", "k", []byte("v")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		path := filePathFor(dir, "ns")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if !bytes.Contains(raw, []byte(`"namespace":"ns"`)) {
+			t.Fatalf("unexpected namespace file content: %s", raw)
+		}
+		tampered := bytes.Replace(raw, []byte(`"namespace":"ns"`), []byte(`"namespace":"other"`), 1)
+		if err := os.WriteFile(path, tampered, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		s2, err := Open(Config{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open 2: %v", err)
+		}
+		if _, err := s2.Get(ctx, "ns", "k"); err == nil || !strings.Contains(err.Error(), "hash collision") {
+			t.Fatalf("Get with mismatched namespace = %v, want hash collision error", err)
+		}
+	})
+}
+
+func TestFileNamespacesReportsLoadedNamespaces(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s1, err := Open(Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, ns := range []string{"b", "a", "c"} {
+		if err := s1.Put(ctx, ns, "k", []byte(ns)); err != nil {
+			t.Fatalf("Put(%s): %v", ns, err)
+		}
+	}
+	s2, err := Open(Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	if got := s2.Namespaces(); len(got) != 0 {
+		t.Fatalf("fresh Namespaces = %v, want empty before lazy load", got)
+	}
+	if _, err := s2.Get(ctx, "b", "k"); err != nil {
+		t.Fatalf("Get b: %v", err)
+	}
+	if got := s2.Namespaces(); len(got) != 1 || got[0] != "b" {
+		t.Fatalf("Namespaces after loading b = %v, want [b]", got)
+	}
+	if _, err := s2.List(ctx, "a", "", 0); err != nil {
+		t.Fatalf("List a: %v", err)
+	}
+	if got := s2.Namespaces(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("Namespaces = %v, want sorted [a b]", got)
+	}
+	if got := s2.Namespaces(); !sort.StringsAreSorted(got) {
+		t.Fatalf("Namespaces not sorted: %v", got)
+	}
+}
+
+func TestFileSyncFalseStillPersists(t *testing.T) {
+	ctx := context.Background()
+	dis := false
+	dir := t.TempDir()
+	s, err := Open(Config{Dir: dir, Sync: &dis})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s.Put(ctx, "ns", "k", []byte("v")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	s2, err := Open(Config{Dir: dir, Sync: &dis})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got, err := s2.Get(ctx, "ns", "k")
+	if err != nil || string(got) != "v" {
+		t.Fatalf("Get after reopen = %q, %v; want v", got, err)
+	}
+}
+
+func TestFileListSweepIsBounded(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
+	s, err := Open(Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	s.now = func() time.Time { return now }
+	const total = listSweepLimit + 10
+	if err := s.Put(ctx, "ns", "live", []byte("1")); err != nil {
+		t.Fatalf("Put live: %v", err)
+	}
+	for i := range total {
+		if err := s.Put(ctx, "ns", "dead-"+strconv.Itoa(i), []byte("x"), state.WithTTL(time.Minute)); err != nil {
+			t.Fatalf("Put dead-%d: %v", i, err)
+		}
+	}
+	now = base.Add(2 * time.Minute)
+	items, err := s.List(ctx, "ns", "", 0)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 1 || items[0].Key != "live" {
+		t.Fatalf("List = %+v, want only live", items)
+	}
+	s.mu.Lock()
+	remaining := len(s.namespaces["ns"].entries)
+	s.mu.Unlock()
+	if remaining == 0 {
+		t.Fatal("sweep was not bounded")
+	}
+	if swept := total - (remaining - 1); swept > listSweepLimit {
+		t.Fatalf("swept %d expired entries in one List, want at most %d", swept, listSweepLimit)
+	}
+	// 第二次 List 继续回收剩余过期项。
+	if _, err := s.List(ctx, "ns", "", 0); err != nil {
+		t.Fatalf("List 2: %v", err)
+	}
+	s.mu.Lock()
+	remaining = len(s.namespaces["ns"].entries)
+	s.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("entries after second sweep = %d, want 1", remaining)
 	}
 }

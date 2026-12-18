@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,13 +26,26 @@ func sqliteStore(t *testing.T) state.Store {
 	return s
 }
 
+func sqliteStoreWithClock(t *testing.T, now func() time.Time) state.Store {
+	t.Helper()
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	s.now = now
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
 func TestStateNilValueParity(t *testing.T) { statetest.NilValueParity(t, sqliteStore) }
 
 func TestStateListOrderParity(t *testing.T) { statetest.ListOrderParity(t, sqliteStore) }
 
 func TestStateContextCancellation(t *testing.T) { statetest.ContextCancellation(t, sqliteStore) }
 
-func TestStateConformance(t *testing.T) { statetest.Run(t, sqliteStore) }
+func TestStateConformance(t *testing.T) {
+	statetest.RunSuite(t, statetest.Suite{New: sqliteStore, NewClocked: sqliteStoreWithClock})
+}
 
 func TestStoreRoundTripAndPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
@@ -184,19 +199,22 @@ func TestStorePutNilValue(t *testing.T) {
 
 // 修复 #195：List 必须顺带删除过期的 SQLite 行，而不仅仅是过滤结果。
 func TestListSweepsExpiredRows(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
 	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return now }
 	ctx := context.Background()
 	if err := s.Put(ctx, "ns", "live", []byte("1")); err != nil {
 		t.Fatalf("Put live: %v", err)
 	}
-	if err := s.Put(ctx, "ns", "dead", []byte("2"), state.WithTTL(20*time.Millisecond)); err != nil {
+	if err := s.Put(ctx, "ns", "dead", []byte("2"), state.WithTTL(time.Minute)); err != nil {
 		t.Fatalf("Put dead: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
+	now = base.Add(2 * time.Minute)
 	items, err := s.List(ctx, "ns", "", 10)
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -216,20 +234,23 @@ func TestListSweepsExpiredRows(t *testing.T) {
 
 // 过期行很多时清理必须有界，但 List 结果仍不能包含过期行。
 func TestListSweepIsBounded(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
 	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return now }
 	ctx := context.Background()
 	const total = listSweepLimit + 10
 	for i := range total {
 		key := "dead-" + strconv.Itoa(i)
-		if err := s.Put(ctx, "ns", key, []byte("x"), state.WithTTL(10*time.Millisecond)); err != nil {
+		if err := s.Put(ctx, "ns", key, []byte("x"), state.WithTTL(time.Minute)); err != nil {
 			t.Fatalf("Put %s: %v", key, err)
 		}
 	}
-	time.Sleep(25 * time.Millisecond)
+	now = base.Add(2 * time.Minute)
 	if items, err := s.List(ctx, "ns", "", 0); err != nil || len(items) != 0 {
 		t.Fatalf("List = %d items, %v", len(items), err)
 	}
@@ -246,19 +267,22 @@ func TestListSweepIsBounded(t *testing.T) {
 }
 
 func TestStoreTTL(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
 	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return now }
 	ctx := context.Background()
-	if err := s.Put(ctx, "ns", "k", []byte("v"), state.WithTTL(50*time.Millisecond)); err != nil {
+	if err := s.Put(ctx, "ns", "k", []byte("v"), state.WithTTL(time.Minute)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if _, err := s.Get(ctx, "ns", "k"); err != nil {
 		t.Fatalf("Get before expiry: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	now = base.Add(2 * time.Minute)
 	if _, err := s.Get(ctx, "ns", "k"); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("Get after expiry = %v", err)
 	}
@@ -271,5 +295,176 @@ func TestStoreTTL(t *testing.T) {
 func TestOpenRequiresPath(t *testing.T) {
 	if _, err := Open(Config{}); err == nil {
 		t.Fatal("missing path should fail")
+	}
+}
+
+func TestOpenCorruptDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "corrupt.db")
+	if err := os.WriteFile(path, []byte("this is not a sqlite database"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if s, err := Open(Config{Path: path}); err == nil {
+		_ = s.Close()
+		t.Fatal("Open on corrupt database should fail")
+	}
+}
+
+func TestBusyTimeoutPragma(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db"), BusyTimeout: 1234 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	var got int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&got); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if got != 1234 {
+		t.Fatalf("busy_timeout = %d, want 1234", got)
+	}
+
+	def, err := Open(Config{Path: filepath.Join(t.TempDir(), "default.db")})
+	if err != nil {
+		t.Fatalf("Open default: %v", err)
+	}
+	defer func() { _ = def.Close() }()
+	var gotDefault int
+	if err := def.db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&gotDefault); err != nil {
+		t.Fatalf("PRAGMA default busy_timeout: %v", err)
+	}
+	if gotDefault != 5000 {
+		t.Fatalf("default busy_timeout = %d, want 5000", gotDefault)
+	}
+}
+
+// DeleteIf 不得删除过期行，且过期值必须返回 false（不能被 CAS/DeleteIf 误判为匹配）。
+func TestDeleteIfExpiredValue(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := s.Put(ctx, "ns", "k", []byte("v"), state.WithTTL(time.Minute)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	now = base.Add(2 * time.Minute)
+	ok, err := s.DeleteIf(ctx, "ns", "k", []byte("v"))
+	if err != nil || ok {
+		t.Fatalf("DeleteIf(expired) = %v, %v; want false, nil", ok, err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM state WHERE namespace = ? AND key = ?", "ns", "k").Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expired row count = %d, want 1 (DeleteIf must not delete expired rows)", count)
+	}
+	if _, err := s.Get(ctx, "ns", "k"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("Get expired = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListLimitAndClosedErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(Config{Path: path})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx := context.Background()
+	for _, key := range []string{"c", "a", "b"} {
+		if err := s.Put(ctx, "ns", key, []byte(key)); err != nil {
+			t.Fatalf("Put %s: %v", key, err)
+		}
+	}
+	items, err := s.List(ctx, "ns", "", 2)
+	if err != nil {
+		t.Fatalf("List limit: %v", err)
+	}
+	if len(items) != 2 || items[0].Key != "a" || items[1].Key != "b" {
+		t.Fatalf("List limit = %+v, want [a b]", items)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// 关闭后所有方法都必须返回错误而不是 panic/静默成功。
+	if _, err := s.Get(ctx, "ns", "a"); err == nil {
+		t.Fatal("Get after Close should fail")
+	}
+	if err := s.Put(ctx, "ns", "d", []byte("d")); err == nil {
+		t.Fatal("Put after Close should fail")
+	}
+	if _, err := s.CAS(ctx, "ns", "a", []byte("a"), []byte("x")); err == nil {
+		t.Fatal("CAS after Close should fail")
+	}
+	if _, err := s.DeleteIf(ctx, "ns", "a", []byte("a")); err == nil {
+		t.Fatal("DeleteIf after Close should fail")
+	}
+	if err := s.Delete(ctx, "ns", "a"); err == nil {
+		t.Fatal("Delete after Close should fail")
+	}
+	if _, err := s.List(ctx, "ns", "", 0); err == nil {
+		t.Fatal("List after Close should fail")
+	}
+}
+
+func TestConcurrentOpenCloseSameDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	// 先建立 schema，避免把首次建库的锁竞争混入并发开关测试。
+	init, err := Open(Config{Path: path})
+	if err != nil {
+		t.Fatalf("Open init: %v", err)
+	}
+	if err := init.Close(); err != nil {
+		t.Fatalf("Close init: %v", err)
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			s, err := Open(Config{Path: path, BusyTimeout: 5 * time.Second})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			ctx := context.Background()
+			if err := s.Put(ctx, "ns", "k"+strconv.Itoa(i), []byte("v")); err != nil {
+				errCh <- err
+				_ = s.Close()
+				return
+			}
+			if err := s.Close(); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent open/put/close: %v", err)
+	}
+
+	final, err := Open(Config{Path: path})
+	if err != nil {
+		t.Fatalf("Open final: %v", err)
+	}
+	defer func() { _ = final.Close() }()
+	items, err := final.List(context.Background(), "ns", "", 0)
+	if err != nil {
+		t.Fatalf("List final: %v", err)
+	}
+	if len(items) != workers {
+		t.Fatalf("final items = %d, want %d", len(items), workers)
 	}
 }

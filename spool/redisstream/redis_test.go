@@ -2,6 +2,7 @@ package redisstream
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/spooltest"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -47,7 +50,7 @@ func testSpoolWith(t *testing.T, cfg Config) (*Spool, *redis.Client) {
 	cfg.Account = identity.AccountRef{
 		Tenant:   "t",
 		Platform: "p",
-		Account:  fmt.Sprintf("%d", time.Now().UnixNano()),
+		Account:  fmt.Sprintf("%d-%s", os.Getpid(), rand.Text()),
 	}
 	cfg.Client = client
 	s, err := Open(context.Background(), cfg)
@@ -58,7 +61,11 @@ func testSpoolWith(t *testing.T, cfg Config) (*Spool, *redis.Client) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		keys, _ := client.Keys(ctx, s.prefix+"*").Result()
+		iter := client.Scan(ctx, 0, escapePattern(s.prefix)+"*", 256).Iterator()
+		var keys []string
+		for key := range iter.Vals(ctx) {
+			keys = append(keys, key)
+		}
 		if len(keys) > 0 {
 			_ = client.Del(ctx, keys...).Err()
 		}
@@ -67,9 +74,32 @@ func testSpoolWith(t *testing.T, cfg Config) (*Spool, *redis.Client) {
 	return s, client
 }
 
+func escapePattern(s string) string {
+	var out []byte
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '*', '?', '[', ']', '\\':
+			out = append(out, '\\')
+		}
+		out = append(out, s[i])
+	}
+	return string(out)
+}
+
 func testSpool(t *testing.T) (*Spool, *redis.Client) {
 	t.Helper()
 	return testSpoolWith(t, Config{DedupTTL: time.Hour})
+}
+
+func TestRedisStreamSpoolContract(t *testing.T) {
+	spooltest.Run(t, spooltest.Options{
+		New: func(t *testing.T) spool.Spool {
+			t.Helper()
+			s, _ := testSpool(t)
+			return s
+		},
+		UnknownCommitReturnsNotFound: false,
+	})
 }
 
 func delivery(receipt string) transport.Delivery {
@@ -158,7 +188,10 @@ func TestRedisStreamCommitAfterDedupTTL(t *testing.T) {
 	if _, err := s.Append(ctx, delivery("late")); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond) // 等待 dedup TTL 过期
+	// 确定性模拟 dedup TTL 过期（不依赖 sleep）：把 dedup key 到期时间设在过去。
+	if err := client.PExpireAt(ctx, s.dedupKey+"late", time.UnixMilli(1)).Err(); err != nil {
+		t.Fatalf("PExpireAt dedup: %v", err)
+	}
 	if err := s.Commit(ctx, "late"); err != nil {
 		t.Fatalf("Commit after dedup TTL: %v", err)
 	}

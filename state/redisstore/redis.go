@@ -177,8 +177,8 @@ func (s *Store) Delete(ctx context.Context, ns, key string) error {
 // 升序排序后再截断 limit；旧实现直接返回 SCAN 遇到的任意子集，顺序和
 // limit 语义都与其它后端不同。
 func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state.KV, error) {
-	if ns == "" {
-		return nil, errors.New("redisstore: namespace is required")
+	if err := state.ValidateNamespace(ns); err != nil {
+		return nil, fmt.Errorf("redisstore: namespace is required: %w", err)
 	}
 	pattern := escapeGlob(s.k(ns, prefix)) + "*"
 	base := s.prefix + ns + ":"
@@ -257,11 +257,11 @@ func escapeGlob(s string) string {
 }
 
 func validate(ns, key string) error {
-	if ns == "" {
-		return errors.New("redisstore: namespace is required")
+	if err := state.ValidateNamespace(ns); err != nil {
+		return fmt.Errorf("redisstore: namespace is required: %w", err)
 	}
-	if key == "" {
-		return errors.New("redisstore: key is required")
+	if err := state.ValidateKey(ns, key); err != nil {
+		return fmt.Errorf("redisstore: key is required: %w", err)
 	}
 	return nil
 }

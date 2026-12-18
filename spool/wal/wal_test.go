@@ -325,16 +325,29 @@ func TestAppendCancelWhileQueueFull(t *testing.T) {
 	w.appendCh <- &appendRequest{delivery: delivery("occupied"), result: make(chan appendResult, 1)}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	started := make(chan struct{})
+	reserved := make(chan struct{}, 1)
+	hook := func(_ transport.Receipt, waiting bool) {
+		if !waiting {
+			select {
+			case reserved <- struct{}{}:
+			default:
+			}
+		}
+	}
+	w.reserveHook.Store(&hook)
+	defer w.reserveHook.Store(nil)
+
 	done := make(chan error, 1)
 	go func() {
-		close(started)
 		_, err := w.Append(ctx, delivery("blocked"))
 		done <- err
 	}()
-	<-started
-	// 让 Append 走到 select 的发送分支后再取消。
-	time.Sleep(20 * time.Millisecond)
+	// 等 Append 完成预占并进入 select，再取消：不依赖固定 sleep。
+	select {
+	case <-reserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Append did not reach reservation")
+	}
 	cancel()
 
 	select {
