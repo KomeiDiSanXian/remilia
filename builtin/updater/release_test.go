@@ -146,6 +146,38 @@ func TestListReleasesPagination(t *testing.T) {
 	}
 }
 
+// TestFetchJSONRejectsPlaintextIntermediateRedirect 直接覆盖 #383 验证计划
+// 指定的 fetchJSON https → http → https 中间明文跳转拒绝语义。
+func TestFetchJSONRejectsPlaintextIntermediateRedirect(t *testing.T) {
+	var finalHits atomic.Int32
+	finalSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		finalHits.Add(1)
+		_, _ = w.Write([]byte("[]"))
+	}))
+	t.Cleanup(finalSrv.Close)
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, finalSrv.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(plainSrv.Close)
+
+	startSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainSrv.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(startSrv.Close)
+
+	client := newGitHubClient(startSrv.URL, "owner/repo", true)
+	client.hc = newTLSClientTrusting(t, startSrv, finalSrv)
+	var out []release
+	err := client.fetchJSON(context.Background(), startSrv.URL+"/repos/owner/repo/releases", &out)
+	if err == nil || !strings.Contains(err.Error(), "非 HTTPS") {
+		t.Fatalf("fetchJSON err = %v, want plaintext intermediate redirect rejection", err)
+	}
+	if hits := finalHits.Load(); hits != 0 {
+		t.Fatalf("plaintext redirect target requested %d times, want 0", hits)
+	}
+}
+
 // #383 JSON 客户端回归：requireHTTPS=true 时，Release API 的
 // https → http → https 中间明文跳转必须被拒绝，且不得请求明文跳转后的目标。
 func TestListReleasesRejectsPlaintextIntermediateRedirect(t *testing.T) {

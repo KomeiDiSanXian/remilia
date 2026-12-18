@@ -182,6 +182,20 @@ Discord 要求 3 秒内 ACK，企业微信要求 5 秒内响应。runtime 在 **
 `nil`，不会 Enter Block 或中断其它 handler；`no_handler` 记录 `warn`，便于
 发现重启后仍在使用的旧按钮。
 
+### 存储错误与重试（#385 / #234 / #235）
+
+- 只有上述业务域拒绝（`unknown/expired/wrong_user/wrong_chat/replayed/no_handler/no_token`）
+  以及重复投递属于非 error 结果；`registry.Get`/`registry.Consume` 的存储后端错误
+  必须原样包装为 `Route` 的非 nil error，由 runtime 重试或进入 DLQ，不能被当作
+  `unknown` 静默提交事件。
+- 暂态存储失败（包括 `Get` 与 `Consume` 的 CAS 失败）会释放本次平台交互 ID 的
+  去重 claim，后端恢复后同一投递重试可以正常命中 handler；一旦消费成功或明确
+  拒绝，claim 保留，同交互 ID 的重复投递返回 `duplicate`，single-use token 换新
+  交互 ID 重放返回 `replayed`。
+- handler 在记录已被消费后返回错误时，`Route` 返回 `OutcomeFailed` 与非 nil error，
+  不会回滚已消费 token；同一交互 ID 重投仍按 `duplicate` 去重，不会重复执行
+  handler。`builtin/interactions` 会把 handler/存储 error 向上传播给 runtime。
+
 ## 7. 运维提示
 
 - token 记录会随按钮数量增长；单次 token 在成功后不再命中，记录由后端 TTL

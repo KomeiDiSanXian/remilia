@@ -95,8 +95,10 @@ GitHub 的 "latest release" 不能直接使用：它可能是 framework tag，�
 
 updater 的默认信任链是 **HTTPS + checksums.txt + 可选 attestation**：
 
-1. **HTTPS**：API 与资产下载都要求 HTTPS，重定向后的最终 URL 也必须是 HTTPS。
-   只有显式把 `api_base` 配成回环 `http://127.0.0.1:...`（本地镜像/测试）才关闭该检查。
+1. **HTTPS**：API 与资产下载要求初始 URL 以及**每一次重定向跳**都是 HTTPS；
+   `https → http → https` 这类明文中间跳会在发出下一跳请求前被拒绝，`https → https`
+   正常跟随。只有显式把 `api_base` 配成回环 `http://127.0.0.1:...`（本地镜像/测试）
+   才关闭该检查。
 2. **checksums.txt（基线）**：Release 必须包含 `checksums.txt`，且其中必须有当前
    平台资产名；下载后必须匹配 sha256。缺失 checksums、缺少条目或哈希不匹配都会
    在替换前中止。checksums 能发现传输损坏、错误平台/错误资产，但它与归档来自同一

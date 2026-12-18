@@ -315,6 +315,20 @@ func (s *transientGetStore) setFailFrom(failFrom int) {
 	s.mu.Unlock()
 }
 
+// transientCASStore 拦截 Consume 阶段的 CAS 失败（#234/#235 验证计划）。
+type transientCASStore struct {
+	state.Store
+	fail atomic.Bool
+	err  error
+}
+
+func (s *transientCASStore) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
+	if s.fail.Load() {
+		return false, s.err
+	}
+	return s.Store.CAS(ctx, namespace, key, old, new)
+}
+
 // TestInteractionStorageErrorReturnsErrorAndIsRetryable 覆盖 #385：Consume
 // 阶段的存储故障必须返回非 nil error，且不能留下 InteractionID 去重 claim
 // 阻止同一点击重试；业务域错误保持 nil error。
@@ -434,6 +448,86 @@ func TestInteractionStorageErrorReturnsErrorAndIsRetryable(t *testing.T) {
 		}
 		res, err = r.Route(engine.NewContext(ctx, clickEvent(token, "c1", "u1", "d-replay-2", "i-replay-2"), nil))
 		check(t, "replayed", res, err, OutcomeReplayed, ErrReplayed)
+	})
+
+	// #234/#235 验证计划：Consume/CAS 阶段存储错误同样必须返回可重试 error，
+	// 且不得留下 InteractionID 去重 claim。
+	t.Run("consume CAS failure is retryable", func(t *testing.T) {
+		casErr := errors.New("transient cas backend")
+		st := &transientCASStore{Store: state.NewMemory(), err: casErr}
+		r := NewRouter(Options{Store: st, Tenant: "t", Platform: "test", Account: "a"})
+		var called atomic.Int32
+		token, err := r.RegisterInteraction(ctx, groupEvent(), engine.InteractionSpec{
+			Payload: "single", TTL: time.Minute, SingleUse: true,
+		}, func(*engine.Context, string) error {
+			called.Add(1)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("RegisterInteraction: %v", err)
+		}
+		click := clickEvent(token, "c1", "u1", "d-cas", "i-cas")
+		st.fail.Store(true)
+		res, err := r.Route(engine.NewContext(ctx, click, nil))
+		if !errors.Is(err, casErr) || res.Handled || res.Outcome == OutcomeHandled {
+			t.Fatalf("CAS failure Route = %+v, %v; want non-nil backend error, not handled", res, err)
+		}
+		if called.Load() != 0 {
+			t.Fatalf("handler called on CAS failure: %d", called.Load())
+		}
+		st.fail.Store(false)
+		res, err = r.Route(engine.NewContext(ctx, click, nil))
+		if err != nil || !res.Handled || res.Outcome != OutcomeHandled || res.Value != "single" {
+			t.Fatalf("retry after CAS recovery = %+v, %v; want handled single", res, err)
+		}
+		if called.Load() != 1 {
+			t.Fatalf("handler calls after retry = %d, want 1", called.Load())
+		}
+		// 成功消费后重复投递仍按去重拒绝，不重复执行 handler。
+		res, err = r.Route(engine.NewContext(ctx, click, nil))
+		if err != nil || res.Handled || res.Outcome != OutcomeDuplicate {
+			t.Fatalf("duplicate after CAS recovery = %+v, %v; want OutcomeDuplicate", res, err)
+		}
+		if called.Load() != 1 {
+			t.Fatalf("handler calls after duplicate = %d, want 1", called.Load())
+		}
+	})
+
+	// #235 验证计划：handler 在消费后失败不得导致同一点击重复执行。
+	t.Run("handler failure does not double execute", func(t *testing.T) {
+		r := newTestRouter()
+		handlerErr := errors.New("handler boom")
+		var called atomic.Int32
+		token, err := r.RegisterInteraction(ctx, groupEvent(), engine.InteractionSpec{
+			Payload: "once", TTL: time.Minute, SingleUse: true,
+		}, func(*engine.Context, string) error {
+			called.Add(1)
+			return handlerErr
+		})
+		if err != nil {
+			t.Fatalf("RegisterInteraction: %v", err)
+		}
+		click := clickEvent(token, "c1", "u1", "d-handler-fail", "i-handler-fail")
+		res, err := r.Route(engine.NewContext(ctx, click, nil))
+		if !errors.Is(err, handlerErr) || res.Outcome != OutcomeFailed || !res.Handled {
+			t.Fatalf("first failing click = %+v, %v; want OutcomeFailed wrapping handler error", res, err)
+		}
+		if called.Load() != 1 {
+			t.Fatalf("handler calls = %d, want 1", called.Load())
+		}
+		// 同一交互 ID 重复投递必须被去重，不再次执行 handler。
+		res, err = r.Route(engine.NewContext(ctx, click, nil))
+		if err != nil || res.Handled || res.Outcome != OutcomeDuplicate {
+			t.Fatalf("duplicate failing click = %+v, %v; want OutcomeDuplicate", res, err)
+		}
+		// 换新交互 ID 重放同一 single-use token 必须是 OutcomeReplayed，不执行 handler。
+		res, err = r.Route(engine.NewContext(ctx, clickEvent(token, "c1", "u1", "d-handler-fail-2", "i-handler-fail-2"), nil))
+		if err != nil || res.Handled || res.Outcome != OutcomeReplayed {
+			t.Fatalf("replayed after failed handler = %+v, %v; want OutcomeReplayed", res, err)
+		}
+		if called.Load() != 1 {
+			t.Fatalf("handler calls after duplicate/replay = %d, want 1", called.Load())
+		}
 	})
 }
 

@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync"
@@ -53,6 +54,26 @@ func (s *auditSink) actions() []string {
 		out = append(out, rec.Action)
 	}
 	return out
+}
+
+// containsText 检查审计记录正文或 Meta 是否泄露给定文本（#234）。
+func (s *auditSink) containsText(text string) bool {
+	if text == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.records {
+		if strings.Contains(rec.Content, text) {
+			return true
+		}
+		for _, value := range rec.Meta {
+			if strings.Contains(fmt.Sprint(value), text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func auditDescriptor(sink *auditSink) plugin.Factory {
@@ -369,6 +390,10 @@ func TestLinkSelfFlowAudited(t *testing.T) {
 		if !strings.Contains(actions, want) {
 			t.Fatalf("audit actions = %q, missing %s", actions, want)
 		}
+	}
+	// #234/#445：关联码是 bearer 凭据，审计正文与 Meta 均不得记录完整 code。
+	if sink.containsText(code) {
+		t.Fatalf("audit records leaked link code %q", code)
 	}
 }
 
