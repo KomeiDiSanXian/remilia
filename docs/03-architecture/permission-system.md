@@ -1,7 +1,7 @@
 # 权限系统架构
 
 > **状态：历史（v1）**。本文描述 `v1-archived` 的架构，不适用于 `master`/v2。
-> v2 架构见 [notes/34-41](../notes/)；v2 文档首页见 [docs/README.md](../README.md)。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；设计笔记索引见 [notes/README.md](../notes/README.md)；v2 文档首页见 [docs/README.md](../README.md)。
 
 Remilia 的权限系统分为**两个层次**，包名相同但职责完全不同。初次使用时请先阅读本文档。
 

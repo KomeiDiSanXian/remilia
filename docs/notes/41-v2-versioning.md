@@ -1,6 +1,6 @@
 # 41 — v2 版本模型与发布线
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 Remilia 仓库有两条发布线，外加每个插件自己的版本。三者的变更理由不同，不能混用。
 

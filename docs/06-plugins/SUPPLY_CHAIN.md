@@ -1,6 +1,6 @@
 # 插件供应链：lockfile、签名与信任策略
 
-> **状态：已实现（framework v2.2.0，issue #239）**；最后验证：2026-12-13
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #239）
 >
 > 适用对象：分发构建者、插件作者、部署运维。`builtin/native` 插件由构建过程信任；
 > 本文的验签流程针对 `wasm` 外部插件（运行时见 [WASM_RUNTIME.md](WASM_RUNTIME.md)）。

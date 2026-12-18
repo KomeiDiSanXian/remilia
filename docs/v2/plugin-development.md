@@ -1,6 +1,6 @@
 # v2 插件开发指南
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 v2 插件是**函数式 Descriptor**：一个 `plugin.Factory` 返回全新的 `*plugin.Descriptor`，由 `plugin.Registry` 注册、`plugin.Host` 按 scope 管理生命周期。没有 v1 的 `SetupContext`、`ctx.Service[T]`、`EventBus`、`Privileged`。
 
@@ -75,8 +75,9 @@ if err := reg.Register(hello.New); err != nil {
 | `Description` | 帮助/展示 |
 | `Scope` | `account` / `node` / `cluster` |
 | `Source` | `builtin` / `native` / `wasm` / `process` |
-| `Isolation` | `inproc` / `sandbox` / `process`；builtin/native 必须 `inproc` |
-| `Deps` | 同 scope 或更宽 scope 的插件名 |
+| `Isolation` | `inproc` / `sandbox` / `process`；builtin/native 必须 `inproc`，wasm 必须 `sandbox` |
+| `Deps` | 必选依赖（支持 `name@constraint` 版本约束），缺失/禁用/版本不满足时拒绝启动 |
+| `OptionalDeps` | 可选依赖；存在时先于本插件启动并注入，缺失/禁用不阻塞 |
 
 依赖方向只能向更宽 scope：Account → Node/Cluster，Node → Cluster，Cluster 只能依赖 Cluster。
 
@@ -92,14 +93,16 @@ if err := reg.Register(hello.New); err != nil {
 
 ## 3. 生命周期
 
-`Descriptor` 的四个钩子：
+`Descriptor` 的钩子：
 
 | 钩子 | 执行时机 | 约束 |
 |---|---|---|
+| `ConfigSchema` | `Setup` 之前由 Host 校验 | 非空时拒绝未知键/类型不符/必填缺失并填入默认值；空表示原始透传 |
 | `Setup` | Prepare（standby 也会执行） | 只构造状态、注册 matcher；**不要**连接平台、起定时器、发消息 |
 | `Activate` | 拿到租约/成为 leader 后 | 启动连接、定时器、后台任务 |
 | `Deactivate` | 失去租约/停用前 | 停止定时器/连接 |
 | `Teardown` | Host 停止/卸载 | 释放资源；可发送最后一条消息 |
+| `Reload` | `ReloadPlugin` 时（可选） | 原地重载：接收当前实例并返回新实例；失败保留旧实例；matcher/定时器/Bus 订阅保留，需保证幂等 |
 
 `Factory` 必须返回新 Descriptor；不要在包级变量里保存可变状态。
 
@@ -118,13 +121,44 @@ if err := reg.Register(hello.New); err != nil {
 | `Scheduler` | 账号级 `*scheduler.Scheduler`（Activate 后启动） |
 | `I18n` | 账号级 `*i18n.Bundle` |
 | `Logs` | 进程内日志环形缓冲 |
-| `Config` | `plugins.<name>` 的原始 `map[string]any` |
+| `Config` | `plugins.<name>` 经 `ConfigSchema` 校验、填充缺省值后的 `map[string]any`；未声明 schema 时原始透传 |
 | `Logger` | `*slog.Logger` |
+| `Bus` | Host 级事件总线（`HostConfig.Bus` 未配置时为 nil） |
+| `Audit` | 结构化审计写入函数（未启用 auditlog 时为空操作） |
 | `PluginNames` | 当前已启动插件名（实时、排序） |
+| `PluginManifests` | 当前 scope 已注册插件 Manifest（含已停用） |
 | `ReloadPlugin` / `DisablePlugin` / `EnablePlugin` | 同 scope 运行期管理 |
-| `Resolver` / `Generation` / `ResolveDep` | 依赖解析、generation 与运行期刷新（#308） |
+| `Resolver` / `Generation` / `Generations` / `ResolveDep` / `DepStale` | 依赖解析、generation 与运行期刷新（#308） |
 
-配置没有 typed schema（#180 计划中）：从 `pctx.Config` 读值并做类型断言/默认值。
+### 配置 Schema（`ConfigSchema` / `ValidateConfig`）
+
+v2 支持类型化插件配置（#180）：在 `Descriptor.ConfigSchema` 声明字段后，Host 会在
+`Setup` 之前按 `plugin.ValidateConfig` 校验 `plugins.<name>`，未知键、类型不符、必填缺失
+都会让插件在激活前失败；默认值会被填入 `Context.Config`。`plugins.<name>.enabled` 是配置层
+保留键，不受未知键校验影响。`Registry.Register` 会拒绝非法 schema（重复键、未知类型、
+`Required` 与 `Default` 同时声明、默认值类型不符）；`remilia --check` 复用同一套校验。
+
+```go
+import "github.com/KomeiDiSanXian/remilia/v2/plugin"
+
+Descriptor{
+    Manifest: plugin.Manifest{/* ... */},
+    ConfigSchema: []plugin.ConfigField{
+        {Key: "mode", Type: plugin.ConfigTypeString, Required: true, Description: "运行模式"},
+        {Key: "timeout", Type: plugin.ConfigTypeDuration, Default: "10s"},
+        {Key: "limit", Type: plugin.ConfigTypeInt, Default: 100},
+        {Key: "allowed", Type: plugin.ConfigTypeStringList},
+    },
+    Setup: func(pctx *plugin.Context) (any, error) {
+        mode, _ := pctx.Config["mode"].(string) // 已校验且填好默认值
+        // ...
+    },
+}
+```
+
+可用类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、
+`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeAny`（空串等价 `any`）。
+未声明 `ConfigSchema` 的插件保持原始透传，读取时仍需类型断言与默认值回退。
 
 ```go
 func configString(cfg map[string]any, key, def string) string {
@@ -140,12 +174,12 @@ func configString(cfg map[string]any, key, def string) string {
 - **状态**：`pctx.State` 是账号隔离的 `state.Store`，接口为 `Get/Put/CAS/Delete/List`（`namespace,key`）。大状态用 sqlite/Redis 后端；不要自己开文件。
 - **效果**：handler 内用 `engine.Context.Reply/Emit/EmitTo`；异步/定时任务用 `pctx.Emitter.Emit(ctx, effect.Effect{...})`。
 - **定时任务**：`pctx.Scheduler.Every(name, interval, fn)` / `After`；在 `Activate` 后才会启动。`fn` 里用 `pctx.Emitter`。
-- **FSM**：`pctx.FSM` 是账号级多步会话；用法见 `fsm/` 源码与 `builtin/` 示例（v2 FSM 文档待补，#251）。
+- **FSM**：`pctx.FSM` 是账号级多步会话；用法见 `fsm/` 源码、`builtin/` 示例与 [v2 Cookbook](../07-cookbook/COOKBOOK.md) 的 FSM 配方。
 
 ## 6. 命令与权限
 
 - 简单命令：`Eng.OnCommand(kind, "ping")`。
-- 需要别名/参数/flag/子命令/帮助/权限：`Eng.OnDefinition(kind, command.Definition{...})`。
+- 需要别名/参数/flag/子命令/帮助/权限/类型化参数校验：`Eng.OnDefinition(kind, command.Definition{...})`，参数声明见 [v2 命令系统](command-system.md)（`command.Argument` / `Definition.Bind` / `Bound.Validated`）。
 - 详细语法见 [v2 命令系统](command-system.md)。
 - 权限：`Definition.Permissions` 和 `Matcher.Permissions` 由 engine `Authorizer` 统一判定；群主/群管理员只获得会话级 `chat-admin`。
 - Authorizer 所有权：插件实例实现 `engine.Authorizer` 并在 `Setup` 中调用 `Engine.SetAuthorizer(self)` 时，Host 会在停用/卸载/`Stop` 拆除该实例时调用 `Engine.ClearAuthorizer(self)`，清空后 `Engine.Authorize` 按拒绝（fail closed）处理。`permission` 与 `admin`、`pluginctrl` 一样属于受保护核心插件：`/plugin unload` 与 `/admin disable` 都拒绝操作它们。

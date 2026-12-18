@@ -1,15 +1,15 @@
 # 插件文档
 
-> **状态：当前索引**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前索引**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 ## v2 当前文档
 
-- [v2 插件开发指南](../v2/plugin-development.md) — Manifest/Descriptor/Host/Context/生命周期
+- [v2 插件开发指南](../v2/plugin-development.md) — Manifest/Descriptor/Host/Context/生命周期、ConfigSchema、Reload
 - [WASM 运行时](WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`
 - [WASM 插件开发](wasm-plugin-development.md) — Rust/C 最小示例与本地验证
-- [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口
-- [v2 命令系统](../v2/command-system.md) — Definition/Parse/OnDefinition/权限/帮助
-- [v2 内置插件](../v2/builtin-plugins.md) — 当前 25 个 builtin 插件
+- [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口（含 ConfigSchema、依赖生命周期、命令参数绑定）
+- [v2 命令系统](../v2/command-system.md) — Definition/Argument/Bind/Validated/Parse/OnDefinition/权限/帮助
+- [v2 内置插件](../v2/builtin-plugins.md) — 当前 29 个 builtin 插件（命令/配置/源码链接）
 - [插件供应链：lockfile、签名与信任策略](SUPPLY_CHAIN.md) — builtin 豁免、外部插件签名、密钥轮换与 CI 校验
 
 ## v1 历史文档（不适用于 v2）
@@ -25,7 +25,7 @@
 - [v1 插件最佳实践](plugin-best-practices.md)
 - [v1 内置插件指南](BUILTIN_PLUGINS.md)
 - [v1 应用级插件](APP_PLUGINS.md)
-- [v1 AI 插件](AI_PLUGIN.md) — v2 AI 见 #188
+- [v1 AI 插件](AI_PLUGIN.md) — v2 AI/MCP/知识库见 [AI 运维](../04-operations/AI.md)
 
 ## 相关
 

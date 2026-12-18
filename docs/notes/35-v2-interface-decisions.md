@@ -1,6 +1,7 @@
 # 35 — v2 接口决策（ADR）
 
-> **状态**：当前 ADR（部分实现漂移；以当前 `plugin/`/`transport/` 源码为准）；验收见 #243。
+> **状态：当前**（v2 接口决策 ADR；适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **说明**：部分实现漂移，以当前 `plugin/`/`transport/` 源码为准；验收见 #243。
 > **基线**：v1.83.1（`77f8a1a3`）
 > **关联**：[34 v2 缺陷审计](34-v2-defect-audit.md)、[36 v2 MVP 实施计划](36-v2-mvp-plan.md)
 > **目标**：在“同账号 active-passive + 多账号 × 多实例”的前提下，冻结 v2 的接口语义；active-active 只做预留，不进入 MVP。

@@ -1,104 +1,139 @@
 # v2 架构总览
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
-v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时、spool、outbox 和 state；同一账号在任一时刻只由一个持有 lease 的节点消费。
+v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时、spool、outbox 和 state；同一账号在任一时刻只由一个持有 lease 的节点消费。本文覆盖当前 `go list ./...` 中的主要包与事件/效果/运维路径；实现细节以源码为准。
 
 ## 1. 包地图
 
 | 包 | 职责 |
 |---|---|
-| `identity` | `AccountRef`、`InstanceID` |
-| `event` | 不可变 wire 事件、`DedupKey`、`Seq`、Segment/Chat/User |
-| `effect` | 效果模型、幂等键、`Emitter`；`memory`/`fileoutbox`/`redisoutbox` |
-| `transport` | `Source`/`Codec`/`Sink`、capabilities、management 接口；平台适配器 |
-| `spool` | 入口持久化队列；`memory`/`wal`/`redisstream` |
-| `lease` | 账号租约；`memory`/`file`/`redis`/`etcd`/`k8s` |
-| `state` | 通用状态；`memory`/`filestore`/`sqlitestore`/`redisstore`、`Scoped` |
-| `runtime` | `Runtime`、`AccountRuntime`、`AccountManager`、`ChatRunnerSet` |
-| `engine` / `command` / `fsm` / `scheduler` / `middleware` | 命令/匹配/会话/定时/中间件 |
-| `plugin` | Manifest/Registry/Scope/Host、插件 Context |
-| `control` | 只读 admin API + Prometheus |
-| `dlq` | handler/效果死信辅助 |
-| `cmd/remilia` | 发行版入口与装配 |
+| `identity` | `AccountRef`/`InstanceID` 标识；opt-in 租户级跨平台身份图（`User`/`Link`/`Graph`/`Hub`、一次性关联码、CAS link/unlink/bind/erase） |
+| `event` | 不可变 wire 事件、`DedupKey`、`Seq`、Segment/Chat/User、命令文本提取 |
+| `effect` | 效果模型、幂等键、`Emitter`、`Outbox`；`effect/fileoutbox` 与 `effect/redisoutbox`（重试、`sent:` 去重、DLQ） |
+| `transport` | `Source`/`Codec`/`Sink`、`Capabilities`、management 接口、`ErrNotSupported`、`As[T]`；平台适配器 `onebot`/`telegram`/`milky`/`satori`/`discord`/`qq`/`wechat`/`terminal`/`webhook`/`mock`；`transport/conformance` 一致性套件 |
+| `spool` | 入口持久化队列；`spool/wal`（组提交 + 历史归档 `Historian`）、`spool/redisstream`、`memory` |
+| `lease` | 账号租约与 fencing epoch；`memory`/`file`/`redis`/`etcd`/`k8s` 后端 |
+| `state` | 通用状态 `Get/Put/CAS/Delete/List`、TTL、`Scoped`；`memory`/`filestore`/`sqlitestore`/`redisstore`、dedup/sent 辅助 |
+| `runtime` | `Runtime`（账号运行时）、`AccountManager`（reconcile/接管/drain/placement）、`ChatRunnerSet`（同 chat 串行 + interactive/bulk 调度）、健康与 drain 状态机 |
+| `engine` / `command` / `fsm` / `scheduler` / `job` / `middleware` / `i18n` | 同步 COW 匹配/执行引擎、命令定义与 `Argument`/`Bind`/`Validated`、多步会话（缓存/世代 CAS/墓碑）、定时与 cron、后台作业（重试/退避/链式/历史）、中间件（Dedup/Cooldown）、locale 模板与热重载 |
+| `qos` | 每账号入口令牌桶/日配额、Redis outbox shard 的平滑加权轮询（SWRR）、interactive/bulk 分类与权重、`GuardedSpool` |
+| `media` | 内容寻址（sha256）媒体缓存：分片文件、LRU/TTL/上限/GC、AES-GCM 可选加密、上传缓存 `(platform, account, hash)`、`PrepareEffect` 与 `Uploader`/`Fetcher`/`Resolver` |
+| `interaction` | 按钮回调 token 持久化注册表与 `Router`：绑定 chat/user/TTL、单次消费 CAS、去重、`AwaitChoice`/`ApplyTextChoice` |
+| `egress` | 出站事件/效果订阅：版本化 `Envelope`、过滤、HMAC+timestamp 签名、重试与 JSONL DLQ；`egress/redis` 可选 Redis Stream sink |
+| `observability` | OpenTelemetry OTLP/HTTP tracing、span/属性辅助、受保护 pprof 与 coredump dump hook（Prometheus 仍由 `control` 暴露） |
+| `doctor` | 启动前只读自检（10 项检查：config/data-dir/state/lease/spool/outbox/admin/platform-credentials/plugins/clock-skew）与 JSON 报告 |
+| `ai` | 框架级 AI 原语：`Provider`（echo/OpenAI 兼容）、`Tool`/`Registry`（权限检查）、`MCPClient`（Streamable HTTP）、`KnowledgeBase`（state 关键词 BM25 近似） |
+| `plugin` | `Manifest`/`Descriptor`/`Registry`/`Scope`/`Host`/`Context`、`ConfigSchema`/`ValidateConfig`、`Deps`/`OptionalDeps`、`Bus`、`Reload`、Leader、依赖 generation/revision |
+| `plugin/wasm` | wazero 沙箱运行时：JSON ABI（`alloc`/`handle`）、`remilia_host.host_log|host_now`、内存/超时/响应/模块大小限制、事件桥接、`external_plugins` |
+| `plugin/trust` | 插件供应链：`plugin.lock`、manifest/artifact sha256、ed25519 签名、密钥撤销、`require_signature`、CI `pluginlint` 漂移校验 |
+| `control` | admin HTTP API：只读视图（accounts/leases/shards/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload）、幂等、审计、pprof（owner） |
+| `dlq` | handler 失败持久化死信日志（JSONL） |
+| `chaos` | drain/接管等故障注入测试辅助 |
+| `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring |
+| `internal/jsonx` / `internal/logbuf` / `internal/replay` / `internal/ttlmap` | JSON v2 封装、日志环形缓冲、离线回放报告/diff、TTL map |
+| `cmd/remilia` | 发行版入口：`--check`、`doctor`、`drain`、`--version`、服务启动与信号处理 |
+| `cmd/remilia-dlq` / `cmd/remilia-import` / `cmd/remilia-replay` | DLQ 列表/重放、v1 数据导入、离线历史回放与基线 diff |
+| `cmd/plugin-sign` / `cmd/transport-matrix` / `tools/pluginlint` | 插件签名/验签、能力矩阵生成与校验、插件 Manifest/状态/锁文件 lint |
 
 ## 2. 事件路径
 
 ```text
-平台
-  │  Source.Recv
+平台适配器 Source.Recv
+  │ Delivery（Receipt/Pos/Cursor/ReceivedAt）
   ▼
-Delivery ──Codec.Decode──▶ event.Event
+qos.Limiter（per_second / daily_quota；wait 或 reject）
   │
   ▼
-Spool.Append（WAL/Redis，durable）
+Spool.Append（WAL/Redis Streams，durable；spool.append span）
+  │ 成功后 Source.Ack / CursorCommitter.CommitCursor
+  ▼
+dispatchLoop ──▶ dispatchOne
+  │ Codec.Decode → event.Event（补 Seq/DedupKey/TraceID）
+  │ Dedup.Claim（receipt + epoch，fencing）
+  │ 若 KindInteraction 且适配器实现 InteractionAcker：先执行平台 ACK（默认 2s 超时）
+  │ qos.ClassOf（interactive/bulk）→ ChatRunnerSet.SubmitWaitClass
+  │ 事件成功交给 chat actor 后：egress PublishEvent（非阻塞）
+  ▼
+ChatRunnerSet（同 chat 严格串行；不同 chat 并行；interactive/bulk 加权队列与批量上限）
   │
   ▼
-dispatchLoop ──▶ ChatRunnerSet（同 chat 串行、不同 chat 并行）
-  │
-  ▼
-engine.Process
-  │  handler: Context.Reply/Emit/EmitTo
+engine.Process（同步执行命中 handler/middleware/Authorizer/FSM/交互路由）
+  │ handler: Context.Reply/Emit/EmitTo/EmitToTarget/Stream
   ▼
 Runtime.Emit
+  ├─ media.PrepareEffect（可选：本地媒体入缓存、补 MediaHash；失败仅上报）
+  ├─ Markdown 纯文本投影；Epoch 注入；effect.emit span
   ├─ Outbox != nil ──▶ Outbox.Enqueue（file/Redis）
-  └─ Outbox == nil ──▶ Codec.Encode ──▶ Sink.Send
+  └─ Outbox == nil ──▶ StreamFallback → Codec.Encode → Sink.Send
   │
   ▼
-Outbox worker ──Codec.Encode──▶ Sink.Send ──▶ mark/commit
+Outbox worker ──▶ Codec.Encode ──▶ Sink.Send（成功/重试/退避/DLQ；成功后可发布 egress effect）
+  │
+  ▼
+handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（可重放）
 ```
 
 - `Spool.Commit` 表示事件已处理、效果已进入 outbox（或已发送），不是“平台已收到”。
-- 同 chat 串行由 `ChatRunnerSet` 保证；不同 chat 可并行。
-- 事件是 at-least-once：崩溃窗口可能重放；`DedupKey` 是最终去重依据。
+- 同 chat 串行由 `ChatRunnerSet` 保证；不同 chat 可并行。interactive/bulk 调度与 `dispatch_batch`/`max_batch` 限制避免慢消费者/大积压饿死其他 chat/shard。
+- 事件是 at-least-once：崩溃窗口可能重放；`DedupKey` 是最终去重依据。`Effect.DedupKey = Event.DedupKey + handlerID + ordinal`。
+- 交互按钮：`interaction.Router` 按 token 校验会话/用户/TTL、CAS 单次消费并调用 handler；`builtin/interactions` 提供账号级 `KindInteraction` matcher；`OnInteraction`/`OnInteractionChoice` 注册回调，`AwaitChoice`/`ApplyTextChoice` 与 FSM 协作；平台 ACK 在 engine 之前执行。
 
-## 3. HA 与租约
+## 3. QoS、媒体与出站订阅
+
+- **QoS（#241）**：账号入口令牌桶/日配额在 `spool.Append` 前检查；`over_quota: wait` 阻塞反压、`reject` 返回 `qos.ErrQuotaExceeded`（HTTP 入口 503）。账号内部，Redis outbox shard 使用 SWRR 加权调度（`qos.weights`、`max_batch`、`shard_idle_ttl`），chat 队列按 interactive:bulk（默认 4:1，`dispatch_batch`）调度。相关指标：`remilia_v2_account_*`、outbox/spool 积压、queue age。
+- **媒体缓存（#238）**：`media.dir` 非空时启用。对象按 sha256 存于 `<dir>/ab/cd/<hash>`，索引/上传缓存原子写入，LRU/TTL/容量/条目上限与后台 GC；`encrypt_key` 可选 AES-GCM。`Runtime.Emit` 对发送效果调用 `media.PrepareEffect`，把本地媒体写入缓存并补 `MediaHash`，effect/outbox 只保存 hash/URL/路径，不写媒体字节。`media.Uploader` 复用 `(platform, account, hash)` 上传缓存；Satori/WeChat 适配器自动注入；缓存失败不阻断发送。
+- **egress（#237）**：默认关闭；启用后 `PublishEvent` 在事件成功提交给 chat actor 后、`PublishEffect` 在平台发送成功后调用。每个订阅有独立有界队列（`queue_size`、`workers`、`drop_policy`），发布非阻塞 best-effort；投递按 `retry` 指数退避，失败/不可重试/关闭时写 JSONL DLQ（`dlq_dir`）或可选 Redis Stream；HMAC + timestamp 签名与 `secret_previous` 轮换；`Envelope` schema=1 并剥离平台扩展与媒体字节；egress 故障不影响 ingress/发送。
+
+## 4. HA、租约与 drain/placement
 
 - 每个账号一把 lease；key 形如 `account/{tenant}/{platform}/{account}`。
 - `epoch` 随接管单调递增，注入 `Effect` 与 dedup claim；旧 owner 的续租失败后 self-fence，停止发送。
-- `AccountManager` 负责续租、reconcile、接管；`Runtime` 只在持有 lease 时 Activate。
-- 计划内 handover 先 drain（停 intake、排空 spool/outbox）再立即 Release，不 wait TTL；
-  crash takeover 仍是 `lease.ttl + reconcile`。账号放置策略见 `placement.*`（#236）。
-- 多节点必须使用严格 lease（etcd/k8s）+ Redis spool/outbox。
+- `AccountManager` 负责续租、reconcile、接管、placement 过滤与 drain；`Runtime` 只在持有 lease 时 Activate。
+- 计划内 handover 先 drain：停 intake → 排空 dispatch/chat → 等待 spool pending 归零 → 等待 outbox idle → 带 `lease.Reason="drained"` 立即 Release（不 wait TTL）→ 停止资源；接任者下一次 Acquire 递增 epoch。crash takeover 仍是 `lease.ttl + reconcile`。放置策略 `placement.*`（node_labels/capacity/accounts/affinity/anti_affinity）在启动/接管前过滤账号。
+- 多节点必须使用严格 lease（etcd/k8s）+ Redis spool/outbox；`mode: node` 使用 Redis lease 需显式 `allow_unsafe_redis` 并接受 failover 窗口风险。
 
-## 4. 状态
+## 5. 状态与身份
 
-- `state.Store`：`Get/Put/CAS/Delete/List`，按 `namespace/key` 隔离。
-- `state.Scoped` 做账号/租户 namespace 隔离。
-- 单机推荐 `sqlite`；小状态可用 `file`；HA 用 `redis`。
-- FSM 会话、scheduler 任务、permission/ACL、插件状态都走 `state.Store`。
+- `state.Store`：`Get/Put/CAS/Delete/List`，按 `namespace/key` 隔离，支持 TTL/CAS；`state.Scoped` 做账号/租户 namespace 隔离。
+- 单机推荐 `sqlite`；小状态可用 `file`（写放大，`state.max_entries` 限制单 namespace）；HA 用 `redis`（node 模式强制 Redis）。FSM 会话、scheduler/job、permission/ACL、interaction token、插件状态、AI 知识库、auditlog/messagelog 元数据都走 state 或专用持久化。
+- `identity`：默认按账号 + 平台 UID 识别。启用 `identity.enabled` 后使用租户级 `Graph`（`User` + `Link`，CAS 写、唯一反向索引）；`/link` 关联码仅在私聊签发/兑换、单次使用、带 TTL，`bind` 是唯一显式合并入口，`erase` 撤销未使用关联码；permission/moderation 通过租户共享存储按主体 ID 共享角色/警告，unlink 不删除平台本地状态；`ResolveUser` 供上层按主体解析。
 
-## 5. 插件宿主
+## 6. 插件宿主、WASM 与供应链
 
-- `plugin.Factory` 返回全新 `Descriptor`；`Registry` 校验 Manifest/依赖；`Host` 按 scope 管理实例。
-- 生命周期：`Setup(Prepare) → Activate → Deactivate → Teardown`。
-- `Setup` 可在 standby 执行（只构造，不连接）；`Activate` 只在拿到 lease 后执行。
+- `plugin.Factory` 返回全新 `Descriptor`；`Registry` 校验 Manifest/依赖/ConfigSchema；`Host` 按 scope 管理实例。
+- 生命周期：`Setup(Prepare) → Activate → Deactivate → Teardown`；`Setup` 可在 standby 执行（只构造，不连接）；`Activate` 只在拿到 lease 后执行。`Descriptor.Reload` 支持原地重载，失败保留旧实例；`Deps`/`OptionalDeps` 支持版本约束与运行期依赖刷新（`ResolveDep`/`DepStale`/Bus 事件）。
+- `ConfigSchema` + `plugin.ValidateConfig`：Host 在 `Setup` 前校验未知键/类型/必填并填默认值；`--check` 复用同一校验。
 - Scope：Account → Node → Cluster；依赖只能向更宽 scope。
-- 插件通过 `plugin.Context` 访问 Engine/State/Emitter/FSM/Scheduler/Config/Logger/Services。
+- 插件通过 `plugin.Context` 访问 Engine/State/Emitter/FSM/Scheduler/I18n/Config/Logger/Bus/Audit/Services；`Services` 包含账号 `platform` 适配器、版本/退出/离线标记、节点级 `media`，以及依赖插件导出的 `identity`/`interactions`/`messagelog`/`jobs` 等服务。
+- 原生 Go 插件为编译期链接、同进程可信代码；外部代码通过 `plugin/wasm` 在 wazero 纯 Go 沙箱运行：JSON ABI `alloc`/`handle`、`remilia_host.host_log|host_now`、默认 256 页内存/5s 超时/1MiB 响应/50MiB 模块限制、拒绝 WASI/其他导入；`external_plugins` 在 Setup 时注册 engine matcher，效果只能发到触发事件的会话；`SourceProcess` 被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）。
+- `plugin/trust`：`plugin.lock` 固定 name/version/source/manifest_sha256/artifact_sha256；外部插件 ed25519 签名，`plugins.trust` 配置 keys/revoked/lockfile/require_signature；撤销优先；`Registry.Verify` 在加载 WASM 前校验；`cmd/plugin-sign` 与 `tools/pluginlint -lockfile` 维护 lockfile/CI 漂移。
 
-详见 [v2 插件开发指南](plugin-development.md)。
+## 7. 可观测性、doctor 与控制面
 
-## 6. 失败语义
+- **Tracing/pprof/coredump（#233）**：`observability.Setup` 按配置安装 OTLP/HTTP exporter；未启用时 helper 走 no-op。span 链：`spool.append → event.ingest → engine.process → effect.emit → outbox.send`，属性含 event/effect/account 与 dedup key；`Event.TraceID` 跨持久化关联。pprof 默认关闭，挂 admin listener 时要求 owner token，独立 listener 需 token；coredump 在 SIGQUIT/SIGABRT 写 goroutine/heap dump（Windows 仅 Interrupt）。
+- **doctor（#232）**：`remilia doctor [--json] [--online] [--account] [--timeout]` 与 `GET /api/v1/doctor`（operator/owner）；10 项独立只读检查、脱敏输出、稳定 JSON、fail 退出码 1；`/api/v1/doctor` 有 fail 时返回 503。
+- **control admin API**：`/healthz`（存活 + `config_reload`）、`/readyz`（持有账号健康 + stale 依赖，未就绪 503）；只读视图 `/api/v1/accounts|leases|shards|logs`、`/metrics`（Prometheus）；RBAC admin write API（viewer/operator/owner）：插件 reload/enable/disable、FSM 取消、job run/cancel、账号 drain、owner-only `POST /api/v1/config/reload`（当前仅 `logging.*` 热加载子集），带 `Idempotency-Key`、JSONL 审计、`X-Request-Id` 与脱敏；`/debug/pprof/` 仅 owner。Dashboard/Desktop/Android GUI 不交付（headless-first 决策），持久化配置写入未实现。
+- **配置热加载（#179）**：`reload.enabled` 轮询 + 防抖；只有 `logging.*` 可热加载，其余段变化在 `/healthz` 的 `restart_required` 中列出；失败保留旧配置且不影响 `/readyz`。
 
-- **入站**：spool durable append 成功后才 ack 平台；平台侧可能重投，`DedupKey` 去重。
-- **处理**：handler 失败可写 handler DLQ（`dlq.enabled`）；不要静默吞错。
-- **出站**：outbox 重试；Redis outbox 用 `sent:` 去重抑制“已发送但 commit 丢失”的重放；`Send→Mark` 之间崩溃仍可能重复。
-- **被动回复**：过期默认进 DLQ（`reply_policy: fail`），不会自动改主动消息；`fallback_active` 是显式策略。
+## 8. AI 与知识库
+
+- `ai` 框架包只提供与账号/插件无关的原语：`Provider`（`EchoProvider` 离线、`OpenAIProvider` OpenAI Chat Completions 兼容）、`Tool`/`Registry`（执行前经 `Authorizer` 权限检查）、`MCPClient`（JSON-RPC over HTTP Streamable HTTP：initialize/tools/list/tools/call）、`KnowledgeBase`（state/filestore 文档存储 + 确定性关键词 BM25 近似检索）。
+- `builtin/ai` 组装账号级配置、`/ai` 命令、按会话 opt-in 的 messagelog 历史（过滤命令/敏感信息）、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、流式回复（`Capabilities.Stream` 或回退）、审计（`ai.tool`）与离线回放强制 echo；详见 [AI 运维](../04-operations/AI.md)。
+
+## 9. 失败语义与就绪
+
+- **入站**：spool durable append 成功后才 ack 平台；平台侧可能重投，`DedupKey` 去重。配额 reject 返回 `ErrQuotaExceeded`（HTTP 503）；spool 配额背压会阻塞重试并反映到 readiness。
+- **处理**：handler 失败写 handler DLQ（`dlq.enabled`）且不提交 spool，事件可重放；不要静默吞错。Emit 失败即使 handler 返回 nil 也按失败处理（emitTracker）。
+- **出站**：outbox 重试；Redis outbox 用 `sent:` 去重抑制“已发送但 commit 丢失”的重放；`Send→Mark` 之间崩溃仍可能重复。被动回复过期默认进 DLQ（`reply_policy: fail`），`fallback_active` 是显式策略。
+- **就绪**：`/readyz` 检查本节点持有账号的 source/适配器健康（Recv/Connect 错误、永久鉴权/轮询错误、WS gateway 故障等）与跨 scope stale 依赖；drain 期间账号不 ready，恢复后自动回到 200。
 - **exactly-once**：当前不是端到端保证；文档和验收都按 at-least-once 描述。
 
-## 7. 可观测性
+## 10. 设计文档
 
-- `control` 提供 `/healthz`、`/readyz`、`/api/v1/accounts|leases|shards`、`/metrics`。
-- 指标包括账号 owned/ready、lease epoch、spool pending、事件/效果计数、被动回复过期、跨 scope stale。
-- 日志用 `slog` + 进程内环形缓冲；`logging.*` 支持 level/format/file 配置与热加载
-  （[配置热加载](../02-user-guides/CONFIG_RELOAD.md)）。OpenTelemetry/pprof/coredump 见
-  [可观测性](../02-user-guides/OBSERVABILITY.md)。
-
-## 8. 设计文档
-
-- [34 — v1 基线缺陷审计](../notes/34-v2-defect-audit.md)（历史）
+- [34 — v1 基线缺陷审计](../notes/34-v2-defect-audit.md)（历史基线）
 - [35 — v2 接口决策（ADR）](../notes/35-v2-interface-decisions.md)
-- [36 — pre-promotion MVP 计划](../notes/36-v2-mvp-plan.md)（历史）
-- [37 — 早期迁移差距](../notes/37-v1-v2-migration-gap.md)（部分过时）
 - [40 — v1/v2 功能对齐审计](../notes/40-v1-v2-parity-audit.md)
 - [41 — v2 版本模型](../notes/41-v2-versioning.md)
+- [42 — 历史回放](../notes/42-v2-replay.md)、[43 — 出站流式](../notes/43-outbound-streaming.md)、[44 — 能力矩阵](../notes/44-capability-matrix.md)、[45 — drain/placement](../notes/45-v2-drain-placement.md)
+- [v2 插件开发指南](plugin-development.md)、[WASM 运行时](../06-plugins/WASM_RUNTIME.md)、[插件供应链](../06-plugins/SUPPLY_CHAIN.md)

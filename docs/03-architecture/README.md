@@ -1,6 +1,6 @@
 # 架构设计
 
-> **状态：v1 索引（历史）**。本目录多数页面描述 v1 的 COW/Adapter/Descriptor；v2 架构见 [v2 架构总览](../v2/architecture.md)。
+> **状态：历史（v1 索引）**。本目录页面描述 `v1-archived` 的 COW/Adapter/Descriptor 架构，不适用于 `master`/v2；v2 架构见 [v2 架构总览](../v2/architecture.md)。
 > v2 文档首页见 [docs/README.md](../README.md)。
 
 > **最后更新**: 2026-09-13
@@ -135,7 +135,7 @@
 ### 高级：参与架构演进
 1. **[架构演进总览](./ARCHITECTURE_EVOLUTION.md)** — 理解"为什么"
 
-> 每个模块的 V0→当前 详细迭代记录在 [docs/notes/](../notes/) 目录中（含代码对比），强烈建议结合阅读。
+> 每个模块的 V0→当前 详细迭代记录在 [docs/notes/](../notes/README.md) 目录中（含代码对比），强烈建议结合阅读。
 
 ---
 
@@ -178,7 +178,7 @@
 
 ## 🔗 相关资源
 
-- [用户指南](../02-user-guides/)
-- [插件文档](../06-plugins/)
+- [用户指南](../02-user-guides/README.md)
+- [插件文档](../06-plugins/README.md)
 - [主文档](../README.md)
 - [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)

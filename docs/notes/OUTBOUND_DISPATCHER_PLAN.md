@@ -1,11 +1,10 @@
 # OutboundDispatcher 实现方案
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived` 的 `core/engine/dispatcher.go` + `infra/future` 实现方案，
+> 不适用于 `master`/v2；v2 架构见 [v2 架构总览](../v2/architecture.md)，设计索引见 [README](README.md)。
 > **最后更新**: 2026-08-04  
-
-
-> **状态：已实现**（`core/engine/dispatcher.go` + `infra/future`）。
 > 本文是当时的设计方案存档；最终实现与演进（含 worker 自删除竞态的修复）
-> 见架构笔记 [`./21-outbound-dispatcher.md`](./21-outbound-dispatcher.md)。
+> 见架构笔记 [`./21-outbound-dispatcher.md`](./21-outbound-dispatcher.md)（历史）。
 
 ## 概述
 

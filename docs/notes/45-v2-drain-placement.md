@@ -1,7 +1,8 @@
 # 45 · v2 账号 drain、placement 与 handover 指标（#236）
 
-状态：已实现（framework v2.1.0 线）。
-关联：`runtime/manager.go`、`runtime/drain.go`、`runtime/placement.go`、`effect/outbox.go`、
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #236）
+>
+> 关联：`runtime/manager.go`、`runtime/drain.go`、`runtime/placement.go`、`effect/outbox.go`、
 `effect/fileoutbox`、`effect/redisoutbox`、`control`、`cmd/remilia`、`docs/04-operations/DRAIN.md`。
 
 ## 1. 问题

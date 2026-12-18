@@ -1,6 +1,6 @@
 # 快速开始
 
-> **状态：v1 索引（历史）**。本目录描述 v1；v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
+> **状态：历史（v1 索引）**。本目录描述 `v1-archived`，不适用于 `master`/v2；v2 文档见 [文档首页](../README.md) / [v2 快速开始](../v2/getting-started.md)。
 
 > **最后更新**: 2026-08-04
 
@@ -49,7 +49,7 @@
 4. 理解核心概念
 
 ### 第二步：深入学习
-👉 前往 [用户指南](../02-user-guides/)
+👉 前往 [用户指南](../02-user-guides/README.md)
 
 学习：
 - 最佳实践
@@ -58,7 +58,7 @@
 - 插件开发
 
 ### 第三步：了解架构
-👉 前往 [架构设计](../03-architecture/)
+👉 前往 [架构设计](../03-architecture/README.md)
 
 深入理解：
 - 并发模型
@@ -72,7 +72,7 @@
 
 - **遇到问题**: 查看 [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)
 - **配置疑问**: 查看 [配置快速参考](../02-user-guides/CONFIGURATION_QUICKREF.md)
-- **深入学习**: 查看 [用户指南](../02-user-guides/)
+- **深入学习**: 查看 [用户指南](../02-user-guides/README.md)
 - **报告问题**: 提交 GitHub Issue
 
 ---
@@ -80,8 +80,8 @@
 ## 📚 相关资源
 
 - [主文档目录](../README.md)
-- [用户指南](../02-user-guides/)
-- [插件文档](../06-plugins/)
-- [架构设计](../03-architecture/)
+- [用户指南](../02-user-guides/README.md)
+- [插件文档](../06-plugins/README.md)
+- [架构设计](../03-architecture/README.md)
 - [示例代码（v1-archived）](https://github.com/KomeiDiSanXian/remilia/tree/v1-archived/examples/)
 

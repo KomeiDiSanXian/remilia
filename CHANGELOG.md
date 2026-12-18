@@ -85,6 +85,18 @@
 - **权限模型**：群主/群管理员不再获得账号级 `admin`，仅禁言/踢人等真正会话内命令使用 `chat-admin`；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 等账号级状态命令保持 `admin`，直到按会话存储落地（#259）。账号级命令仍需配置的 owner/admin 或显式授权。
 - `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
 
+### 已知限制与残留缺口（Known limitations / residual gaps）
+
+- **文档验收**：v2 文档站点通过 `mkdocs build --strict`；v1 页面已加历史 banner 并移入「v1 历史文档」导航分组；当前页面统一标注状态/版本/最后验证日期。文档跟踪 issue #248–#254 待验收复核与 #253 签核记录（签核需在 `remilia-v2.0.0` tag 之前完成）。
+- **部署示例**：#258 的 compose/systemd/config.example 修复已合并（#420）；部署示例不再作为残留文档缺口。
+- **真实切换证据**：本地进程级切换演练 PASS；真实平台账号/HA 切换证据尚未记录（#171）。
+- **v1 数据迁移**：permission/ACL/welcome/customcommands/autoresponder 与 AI 知识库 JSON 导入已支持；v1 messagelog 导入未包含（手工导出 JSONL；scope 决定见 #167）。
+- **配置管理与 GUI**：admin 已提供只读视图 + RBAC 写 API（插件/FSM/job/drain/owner-only config reload、幂等、审计、`/api/v1/logs`）；持久化配置写入未实现；Dashboard/Desktop/Android GUI 不交付（headless-first 决策，见 `docs/02-user-guides/WRITE_API.md`；跟踪 #187）。
+- **AI**：v2 提供 OpenAI 兼容/echo provider、工具权限、MCP Streamable HTTP、关键词知识库、opt-in 历史与流式；Anthropic provider、MCP stdio、技能/待办/计划/审批、多模态附件与部分 `/ai` 子命令尚未移植（#188 已交付最小路径，缺口见 `docs/04-operations/AI.md`）。
+- **插件运行时**：WASM 已实现（`plugin/wasm` + `plugin/trust`）；process 运行时未实现，`SourceProcess` 被 Manifest 校验拒绝。
+- **平台能力**：Telegram 投票/Ephemeral、Discord Modal/语音/Threads 为两代都缺；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。
+- **发布**：framework/distribution/nightly 发布流水线与 runbook 已就绪；当前尚无 `remilia-v2.0.0` tag；验收跟踪见 #243。
+
 ## V1.83.1 (2026-11-19)
 
 ### 🐛 修复

@@ -1,8 +1,8 @@
 # v2 Cookbook
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
-每条配方都是 v2 API 的最小片段；代码片段是示意，不保证单独编译。完整可运行插件见 `builtin/`。
+每条配方都是 v2 API 的最小片段；代码片段是示意/伪代码，不保证单独编译。完整可运行插件见 `builtin/`。
 
 ## 1. 注册带参数与 flag 的命令
 
@@ -109,16 +109,27 @@ eng.OnCommand(event.KindGroupMessage, "signup").Handle(func(c *engine.Context) e
 
 Host 负责 FSM 与 Engine 的 `Attach`；插件只注册 `Definition`。`Save` 会刷新 TTL。
 
-## 6. 读取插件配置
+## 6. 读取插件配置（ConfigSchema）
+
+在 `Descriptor.ConfigSchema` 声明字段后，Host 在 `Setup` 之前校验未知键/类型/必填并填入默认值（`plugin.ValidateConfig`，`--check` 复用）：
 
 ```go
-greeting := "hello"
-if v, ok := pctx.Config["greeting"].(string); ok && v != "" {
-    greeting = v
+Descriptor{
+    Manifest: plugin.Manifest{/* ... */},
+    ConfigSchema: []plugin.ConfigField{
+        {Key: "greeting", Type: plugin.ConfigTypeString, Default: "hello"},
+        {Key: "limit", Type: plugin.ConfigTypeInt, Default: 10},
+    },
+    Setup: func(pctx *plugin.Context) (any, error) {
+        greeting, _ := pctx.Config["greeting"].(string)
+        limit, _ := pctx.Config["limit"].(int)
+        _, _ = greeting, limit
+        return &Plugin{}, nil
+    },
 }
 ```
 
-配置键是 `plugins.<manifest-name>`；没有 typed schema（#180）。类型断言失败时用默认值。
+配置键是 `plugins.<manifest-name>`；`plugins.<name>.enabled` 是保留键。未声明 `ConfigSchema` 的旧插件保持原始透传，类型断言失败时仍需回退默认值。详见 [v2 插件开发指南](../v2/plugin-development.md)。
 
 ## 7. 发一条带按钮/卡片的回复并接收点击
 

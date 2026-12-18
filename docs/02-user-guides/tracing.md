@@ -1,8 +1,8 @@
 # 分布式追踪配置
 
-> **状态：v1 历史文档**。v2 已通过 #233 恢复 OpenTelemetry/pprof/coredump，
-> 配置与安全约束见 [v2 可观测性](OBSERVABILITY.md)；本文仅描述 v1 的 `tracing:` 配置，
-> 不能直接用于 v2。
+> **状态：历史（v1）**。本文描述 `v1-archived` 的 `tracing:` 配置，不适用于 `master`/v2。
+> v2 已通过 #233 恢复 OpenTelemetry/pprof/coredump，配置与安全约束见
+> [v2 可观测性](OBSERVABILITY.md)。
 
 > **最后更新**: 2026-08-04  
 

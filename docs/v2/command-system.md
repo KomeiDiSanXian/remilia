@@ -1,6 +1,6 @@
 # v2 命令系统
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 v2 命令由两层组成：
 
@@ -23,6 +23,8 @@ type Definition struct {
     Permissions []string
     Hidden      bool
     Subcommands []Subcommand
+    Arguments   []Argument
+    Examples    []string
 }
 
 type Subcommand struct {
@@ -110,6 +112,40 @@ inv, _ := c.Invocation()     // 完整结果
 def, _ := c.Definition()     // 命中定义
 ```
 
+## 类型化参数与校验（#177）
+
+`command.Definition.Arguments` 声明位置参数，`Definition.Bind(inv)` 完成类型转换与校验，
+`Bound.Validated()` 报告绑定是否通过全部校验：
+
+```go
+minSec, maxSec := 1.0, 3600.0
+def := command.Definition{
+    Name: "warn",
+    Arguments: []command.Argument{
+        {Name: "user", Type: command.ArgUser, Required: true, Usage: "目标用户"},
+        {Name: "duration", Type: command.ArgDuration, Default: "10m", Min: &minSec, Max: &maxSec},
+        {Name: "mode", Type: command.ArgText, Choices: []string{"mute", "kick"}, Default: "mute"},
+    },
+}
+// handler 内：
+bound, err := def.Bind(inv) // inv 来自 c.Invocation()
+if err != nil {
+    return c.Reply(event.Segment{Type: event.SegmentText, Text: err.Error()})
+}
+if !bound.Validated() {
+    return errors.New("command: bound value was not validated")
+}
+user, _ := bound.String("user")
+duration, _ := bound.Duration("duration")
+mode, _ := bound.String("mode")
+```
+
+- 参数类型：`text`（默认）、`int`（int64）、`float`（float64）、`bool`（true/false、yes/no、on/off、1/0）、`duration`（`time.ParseDuration`，纯数字按秒）、`user`（@ 或用户 ID 文本）。
+- 约束：`Required` 与 `Default` 互斥；`Choices` 与 `Pattern` 互斥；`Min`/`Max` 约束数值范围（`int`/`float`/`duration` 秒）或文本字符数（`text`/`user`），`bool` 不允许范围。
+- 必填参数必须排在可选参数之前（`Definition.Validate` 拒绝歧义定义）；`Bind` 拒绝未声明的多余位置参数；缺失的可选参数使用 `Default`，否则取类型零值。
+- `Bound` 提供 `Validated()`、`Definition()`、`Len()`、`Positional()`、`At(i)`、`Lookup(name)`、`String/Int/Float/Bool/Duration(name)`。
+- `/help <command>` 会渲染参数名、类型、必填/可选、默认值、可选值、说明与 `Examples`。
+
 ## Matcher 选项
 
 | 方法 | 说明 |
@@ -129,7 +165,7 @@ def, _ := c.Definition()     // 命中定义
 
 - engine 用注入的 `Authorizer` 统一判定 `Definition.Permissions` / `Matcher.Permissions`。
 - 群主/群管理员只获得会话级 `chat-admin`；账号级命令需要 owner/admin 配置或 `/perm grant`。
-- `builtin/help` 读取 `Engine.Commands()` 的 `Definition` 元数据；`Category`/`Summary`/`Usage`/`Subcommands`/`Hidden` 会直接影响 `/help` 展示。
+- `builtin/help` 读取 `Engine.Commands()` 的 `Definition` 元数据；`Category`/`Summary`/`Usage`/`Subcommands`/`Arguments`/`Examples`/`Hidden` 会直接影响 `/help` 展示。
 - 命令名/别名不能含空白；非法正则/定义由 `Engine.Validate()` 返回。
 
 ## 内置规则命令：自定义命令与自动回复
@@ -184,7 +220,7 @@ v1 数据到 v2 规则的映射由各包的 `MapLegacy` 提供；无法映射的
 | `SetDescription`/`SetBlock` | `Definition.Description` / `Matcher.Block()` |
 | `OnCommandDef` | `Engine.OnDefinition(kind, def)` |
 | `/cc`、`/ar` | `/cmd`、`/auto`（保留为命令别名） |
-| typed args/defaults/validators | 尚未实现（#177）；当前在 handler 内校验 |
+| typed args/defaults/validators | 已实现：`Definition.Arguments` + `Definition.Bind` + `Bound.Validated`（#177） |
 
 ## 相关
 

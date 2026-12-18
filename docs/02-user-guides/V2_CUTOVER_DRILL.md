@@ -1,6 +1,6 @@
 # v1 → v2 切换 / 回滚演练（MIG-10）
 
-> **状态：当前（本地演练）**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 > 本地进程级演练 2026-12-12 PASS；真实平台账号/HA 演练尚未记录（#171）。
 
 本文是 `V2_MIGRATION.md` 第 3、4 节的执行版，分为两部分：

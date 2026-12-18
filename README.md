@@ -36,22 +36,23 @@ go run ./cmd/remilia --config=config.v2.yaml
 |---|---|
 | 运行时 | durable spool（WAL/Redis Stream）、lease/fencing（memory/file/Redis/etcd/K8s）、file/Redis outbox + DLQ、AccountRuntime/AccountManager、多账号隔离 |
 | 传输 | OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、Satori（WS/webhook）、Discord（gateway/interactions）、QQ 官方（webhook/WS gateway）、企业微信（长连接/webhook）、Terminal |
-| 功能层 | 命令/别名/参数/flag/子命令、权限、FSM、scheduler、i18n、state（memory/file/sqlite/Redis）、24 个 builtin 插件 |
-| 运维 | 只读 admin API、Prometheus metrics、`--check`、`remilia-dlq`、`remilia-import`、`remilia-replay`（离线回放/diff） |
+| 功能层 | 命令/别名/类型化参数与校验/flag/子命令、权限、FSM、scheduler/job、i18n、state（memory/file/sqlite/Redis）、AI/MCP/知识库、29 个 builtin 插件 |
+| 运维 | admin API（只读视图 + RBAC 写端点）、Prometheus metrics、OpenTelemetry tracing/pprof/coredump、`--check`、`remilia doctor`、`remilia-dlq`、`remilia-import`、`remilia-replay`（离线回放/diff） |
 
 平台/插件细节见 [v2 文档](docs/README.md)。
 
 ## Admin API 与 metrics
 
-配置 `admin.listen` 后启动只读管理面：
+配置 `admin.listen` 后启动管理面（只读视图 + RBAC 写 API）：
 
-- `GET /healthz`、`GET /readyz`
-- `GET /api/v1/accounts`、`GET /api/v1/leases`、`GET /api/v1/shards`
+- 只读/健康：`GET /healthz`、`GET /readyz`
+- 只读视图：`GET /api/v1/accounts`、`GET /api/v1/leases`、`GET /api/v1/shards`
   - `accounts` 包含本节点未持有的账号（`owned: false`），用于 readiness 观测；
   - `leases` 只返回本节点实际持有的租约，不会为未持有账号伪造 owner/epoch/expiry（#256）。
-- `GET /metrics`（Prometheus）
+- 审计与指标：`GET /api/v1/logs`、`GET /metrics`（Prometheus）
+- 写端点（需 operator/owner）：插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain；owner-only `POST /api/v1/config/reload`（当前只应用 `logging.*` 热加载子集）
 
-设置 `admin.token` 后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须设置 token（`--check` 会提前拒绝缺少 token 的公开监听地址）。
+设置 `admin.token`（等价 owner）或 `admin.tokens`（viewer/operator/owner）后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须配置 token（`--check` 会提前拒绝缺少 token 的公开监听地址）。写端点支持 `Idempotency-Key`、JSONL 审计与 `X-Request-Id`；headless-first GUI 决策见 [写 API 与 RBAC](docs/02-user-guides/WRITE_API.md)。
 
 ## 开发与测试
 
@@ -70,7 +71,9 @@ Redis/etcd 集成测试通过 `REDIS_URL` / `ETCD_ENDPOINTS` 启用，未设置�
 - [v2 快速开始](docs/v2/getting-started.md)
 - [v1 → v2 迁移与灰度](docs/02-user-guides/V2_MIGRATION.md)
 - [v2 运维与故障排查](docs/02-user-guides/V2_TROUBLESHOOTING.md)
+- [v2 管理 API](docs/02-user-guides/API_SERVER.md) 与 [写 API/RBAC](docs/02-user-guides/WRITE_API.md)
 - [v2 内置插件](docs/v2/builtin-plugins.md)
+- [v2 架构总览](docs/v2/architecture.md)
 - [文档规范](docs/STYLE_GUIDE.md)
 
 v1 文档保留在 `docs/` 中并标注为历史；迁移前请先确认目标账号的平台/插件在 v2 的覆盖范围内。

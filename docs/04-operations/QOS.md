@@ -1,5 +1,7 @@
 # QoS、配额与公平调度（#241）
 
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+
 本文说明 v2 节点上多账号共享 Redis spool/outbox 时的公平调度、事件优先级与
 入口配额。目标是让一个 noisy account 或 noisy shard 不能无限推迟其他账号/
 shard，并让交互命令在批量流量下仍然得到响应。

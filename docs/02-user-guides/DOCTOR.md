@@ -1,6 +1,6 @@
 # v2 启动前自检（`remilia doctor`）
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 `remilia --check` 只校验配置文件本身。`remilia doctor` 在启动或切换账号前，额外验证数据目录、
 state/lease/spool/outbox 后端、admin 监听规则、平台凭据、插件清单与时钟偏差，并把结果输出为

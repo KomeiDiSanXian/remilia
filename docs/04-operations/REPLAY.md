@@ -1,7 +1,8 @@
 # v2 历史回放与切换前验证（remilia-replay）
 
-> 适用版本：`remilia-v2.x`（框架 `v2.x`）。设计说明见
-> [`docs/notes/42-v2-replay.md`](../notes/42-v2-replay.md)，前置记录回收策略见 #213，
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+>
+> 设计说明见 [`docs/notes/42-v2-replay.md`](../notes/42-v2-replay.md)，前置记录回收策略见 #213，
 > 切换门禁见 #171。
 
 `remilia-replay` 读取账号 spool 中**已经记录过**的入口事件，用账号 Codec 解码后

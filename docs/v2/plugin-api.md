@@ -1,6 +1,6 @@
 # v2 插件 API 参考
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 本文只列插件作者最常用的 v2 符号；以 `plugin/` 源码为准。
 
@@ -8,28 +8,31 @@
 
 ```go
 type Manifest struct {
-    APIVersion  string
-    Name        string
-    Version     string
-    Description string
-    Scope       Scope
-    Source      SourceKind
-    Isolation   Isolation
-    Deps        []string
+    APIVersion   string
+    Name         string
+    Version      string
+    Description  string
+    Scope        Scope
+    Source       SourceKind
+    Isolation    Isolation
+    Deps         []string // 必选依赖，支持 "name@>=1.2.0"
+    OptionalDeps []string // 可选依赖，缺失/禁用不阻塞
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+`Validate()` 校验 name/scope/source/isolation 组合与依赖语法。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
 
 ## plugin.Descriptor / Factory
 
 ```go
 type Descriptor struct {
-    Manifest   Manifest
-    Setup      func(*Context) (any, error)
-    Activate   func(*Context) error
-    Deactivate func(*Context) error
-    Teardown   func(*Context) error
+    Manifest     Manifest
+    ConfigSchema []ConfigField
+    Setup        func(*Context) (any, error)
+    Activate     func(*Context) error
+    Deactivate   func(*Context) error
+    Teardown     func(*Context) error
+    Reload       func(prev any, ctx *Context) (any, error)
 }
 
 type Factory func() *Descriptor
@@ -38,15 +41,38 @@ type Factory func() *Descriptor
 - `Setup` 返回插件实例（`any`），可被其他插件通过依赖解析使用。
 - `Setup` 在 standby 也会执行；`Activate` 只在拿到租约后执行。
 - `Factory` 每次返回新 Descriptor；不得捕获共享可变状态。
+- `ConfigSchema` 非空时，Host 在 `Setup` 前用 `plugin.ValidateConfig` 校验 `plugins.<name>`（未知键/类型/必填），并把填好默认值的新 map 放入 `Context.Config`；`plugins.<name>.enabled` 是保留键。
+- `Reload` 可选：原地重载并返回替换实例；返回 error 时保留旧实例，matcher/定时器/Bus 订阅保留。
+
+## plugin.ConfigSchema / ValidateConfig
+
+```go
+type ConfigField struct {
+    Key         string
+    Type        string // string | int | float | bool | duration | string_list | any
+    Required    bool
+    Default     any
+    Description string
+}
+
+func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, error)
+```
+
+- 类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeAny`（空串等价 `any`）。
+- 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）。
+- `ValidateConfig` 不修改 `raw`，返回独立 map；schema 定义非法（重复键、未知类型、`Required`+`Default`、默认值类型不符）会在 `Registry.Register` 阶段被拒绝。
+- Host 校验（`validatePluginConfig`）与 `remilia --check` 复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema。
 
 ## plugin.Registry
 
 | 方法 | 说明 |
 |---|---|
 | `NewRegistry() *Registry` | 创建空注册表 |
-| `Register(Factory) error` | 调用一次工厂校验 Manifest；重名/非法组合报错 |
+| `Register(Factory) error` | 调用一次工厂校验 Manifest 与 ConfigSchema；重名/非法组合报错 |
 | `Names() []string` | 排序后的插件名 |
 | `Manifest(name) (Manifest, bool)` | 查询已注册 Manifest |
+| `ConfigSchema(name) ([]ConfigField, bool)` | 查询已注册配置 schema |
+| `ValidatePluginConfigs(configs map[string]map[string]any) error` | 按已注册 schema 校验全部 `plugins.*`（`--check` 复用） |
 
 ## plugin.Host
 
@@ -75,7 +101,7 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `ReloadPlugin(ctx, name)` | 同 scope 运行期 reload |
 | `DisablePlugin(ctx, name)` / `EnablePlugin(ctx, name)` | 运行期启停 |
 
-`HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Config`、`Services`、`Disabled`、`Logger`、`Resolver`、`SetupTimeout`。
+`HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`。
 
 ## plugin.Context
 
@@ -92,9 +118,12 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `Scheduler` | `*scheduler.Scheduler` |
 | `I18n` | `*i18n.Bundle` |
 | `Logs` | `*logbuf.Buffer` |
-| `Config` | `map[string]any`（`plugins.<name>`） |
+| `Audit` | `func(AuditRecord)` 结构化审计写入（未启用 auditlog 时为空操作） |
+| `Config` | `map[string]any`（`plugins.<name>`，经 ConfigSchema 校验/填默认值） |
 | `Logger` | `*slog.Logger` |
+| `Bus` | `*plugin.Bus`（HostConfig.Bus 未配置时为 nil） |
 | `PluginNames` | `func() []string` |
+| `PluginManifests` | `func() []Manifest` |
 | `ReloadPlugin` / `DisablePlugin` / `EnablePlugin` | `func(name string) error` |
 | `Resolver` | `plugin.Resolver` |
 | `Generation` / `Generations` | `plugin.Generation` / `map[string]Generation` |
@@ -191,6 +220,29 @@ type Emitter interface {
 | `Get(key) (any, bool)` / `Set(key, value)` | 请求内扩展 |
 | `Context() context.Context` | 标准 context |
 | `HandlerID()` / `MatcherGroup()` | 稳定标识/插件分组 |
+
+## 命令参数绑定（command）
+
+```go
+type Argument struct {
+    Name     string
+    Type     ArgType // text | int | float | bool | duration | user
+    Required bool
+    Default  string
+    Choices  []string
+    Pattern  string
+    Min, Max *float64
+    Usage    string
+    Example  string
+}
+
+func (d Definition) Bind(inv Invocation) (Bound, error)
+func (b Bound) Validated() bool
+```
+
+- `Definition.Arguments` 声明位置参数（必填参数必须在可选参数之前）；`Definition.Bind` 按 `Invocation.Args` 消费、应用默认值、类型转换并执行 `Choices`/`Pattern`/`Min`/`Max` 校验；多余位置参数会被拒绝。
+- `Bound` 提供 `Validated()`、`Definition()`、`Len()`、`Positional()`、`At(i)`、`Lookup(name)`、`String/Int/Float/Bool/Duration(name)`；只有成功绑定返回的 `Bound` 才满足 `Validated()`。
+- handler 内可通过 `c.Invocation()` 取原始解析结果，或 `c.Definition()` 取定义后调用 `Bind`。
 
 ## scheduler.Scheduler
 

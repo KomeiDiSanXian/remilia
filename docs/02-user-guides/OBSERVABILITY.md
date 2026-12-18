@@ -1,7 +1,9 @@
 # v2 可观测性：tracing、pprof 与 coredump
 
-> **状态：v2 当前能力**（2026-12）。Prometheus 指标路径不变，新增 OpenTelemetry OTLP/HTTP
-> 追踪、受保护的 pprof 和可选 coredump hook。配置变更需要重启；热加载统一由 #179 处理。
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #233）
+>
+> Prometheus 指标路径不变，新增 OpenTelemetry OTLP/HTTP 追踪、受保护的 pprof 和可选 coredump hook。
+> 配置变更需要重启；`logging.*` 热加载统一由 [配置热加载](CONFIG_RELOAD.md) 处理。
 
 v2 保留 `control` 包的 Prometheus `/metrics`，并在其上补齐 v1 的排障能力：
 

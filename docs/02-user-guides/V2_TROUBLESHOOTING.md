@@ -1,9 +1,8 @@
 # v2 运维与故障排查
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
-> 当前已知：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
-本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal；口径见 `docs/notes/35`、`docs/notes/36`、`docs/notes/37`）。
+本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal；接口与迁移背景见 [40 — 功能对齐审计](../notes/40-v1-v2-parity-audit.md) 与 [35 — 接口决策](../notes/35-v2-interface-decisions.md)）。
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
 可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错），
 再用 `remilia doctor --config=config.v2.yaml` 检查目录、后端、凭据与插件依赖
@@ -24,12 +23,11 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" http://127.0.0.1:8090/ap
 curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 ```
 
-`/healthz` 只表示进程存活；`/readyz` 会检查本节点持有的账号是否 ready
-（包括 source `Recv`/`Connect` 失败、适配器永久鉴权/轮询错误与 WS gateway
-连接后故障，见 `health` 字段），以及跨 scope 依赖是否 stale。未就绪时
-`/readyz` 返回 503，`error` 中带 `health.reason` 与 `health.last_error`；
-适配器重连/成功轮询后自动恢复。`admin.listen` 绑定非回环地址时必须配置
-`admin.token`，否则启动会被拒绝。
+- 管理面健康与就绪：`/healthz` 只看进程存活并暴露 `config_reload`；`/readyz` 检查本节点持有账号的
+  source/适配器健康与跨 scope stale，未就绪时返回 503 并在 `error` 中带 `health.reason`/`health.last_error`。
+  `admin.listen` 绑定非回环地址时必须配置 `admin.token` 或至少一个 `admin.tokens`，否则启动会被拒绝。
+  `remilia doctor` 可在启动前离线检查目录/后端/凭据/插件/时钟偏差。
+  详见 [管理 API](API_SERVER.md)、[doctor](DOCTOR.md)、[配置热加载](CONFIG_RELOAD.md) 与 [可观测性](OBSERVABILITY.md)。
 
 `/api/v1/accounts` 关键字段：
 
@@ -74,8 +72,9 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
    重放前先确认平台/outbox 已恢复，否则会再次进入 DLQ。
 5. **scheduler/插件 handler 失败**：`dlq.enabled: true` 时，事件级 handler
-   错误写入 `data/{tenant}/{platform}/{account}/dlq/handler.jsonl`
-   （每行一条 JSON，含事件与错误）。
+   错误写入 `handler.jsonl`（默认 `data/<tenant>/<platform>/<account>/dlq/handler.jsonl`，
+   `dlq.dir` 非空时为 `<dlq.dir>/<tenant>/<platform>/<account>/handler.jsonl`；
+   每行一条 JSON，含事件与错误）。
 6. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
    DLQ（策略 `fail`），不会改为主动消息。
 
@@ -87,10 +86,10 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
 ## 3. 账号接管 / 双 owner
 
-- 接管时间：planned handover 先 drain 再释放（#236）；crash takeover =
-  `lease.ttl + reconcile 间隔`（cmd 默认 2s）。drain 用 `remilia drain` 或
-  `POST /api/v1/accounts/{tenant}/{platform}/{account}/drain`，步骤见
-  `docs/04-operations/DRAIN.md`。
+- 接管时间：计划内移交先 drain 停 intake、排空 chats/spool/outbox 再释放 lease（#236
+  已实现，快路径 < 2s）；crash takeover = `lease.ttl + reconcile 间隔`（cmd 默认 2s）。
+  drain 用 `remilia drain` 或 `POST /api/v1/accounts/{tenant}/{platform}/{account}/drain`，
+  步骤见 [账号 drain 与滚动升级](../04-operations/DRAIN.md)。
 - `epoch` 每次接管递增；旧 owner 的下一次 `Renew`/`renewTurn` 失败后停止发送。
 - **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
   的 owner 标识会混淆排障。

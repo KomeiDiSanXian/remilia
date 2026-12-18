@@ -64,6 +64,8 @@ func render(rows []conformance.Row) []byte {
 	var b bytes.Buffer
 	b.WriteString("<!-- 代码生成文件，请勿手工编辑。重新生成：go run ./cmd/transport-matrix -->\n")
 	b.WriteString("# 适配器能力矩阵（生成，v2）\n\n")
+	b.WriteString("> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）\n")
+	b.WriteString(">\n")
 	b.WriteString("> **本文件由 `cmd/transport-matrix` 从 `transport/conformance` 的适配器声明生成，不要手工编辑。**\n")
 	b.WriteString("> 手工对照表见 [39-v1-platform-parity.md](39-v1-platform-parity.md)；本表只描述当前 v2 代码里\n")
 	b.WriteString("> `Capabilities()` 的声明与 `Encode`/可选接口的实际能力。\n\n")
