@@ -145,6 +145,8 @@ type WAL struct {
 	// 以及 receipt 预占/等待时提供确定性同步屏障。
 	afterReceiveHook atomic.Pointer[func()]
 	reserveHook      atomic.Pointer[func(transport.Receipt, bool)]
+	// hook 是测试故障/崩溃注入点；生产为 nil。
+	hook func(op string, off int64) error
 
 	// life 保证 Close 等待所有 Append/Sync 完成后再停 flusher。
 	life        sync.RWMutex
@@ -644,6 +646,13 @@ func (w *WAL) flush(batch []*appendRequest) {
 	w.flushChunk(chunk)
 }
 
+func (w *WAL) testFault(op string, off int64) error {
+	if w.hook == nil {
+		return nil
+	}
+	return w.hook(op, off)
+}
+
 func (w *WAL) flushChunk(reqs []*appendRequest) {
 	if len(reqs) == 0 {
 		return
@@ -761,8 +770,20 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 			return
 		}
 	}
+	if err := w.testFault("append.write", w.logBytes); err != nil {
+		w.failed = fmt.Errorf("wal: write: %w", err)
+		failAll(w.failed)
+		w.mu.Unlock()
+		return
+	}
 	if err := writeAll(w.file, buf.Bytes()); err != nil {
 		w.failed = fmt.Errorf("wal: write: %w", err)
+		failAll(w.failed)
+		w.mu.Unlock()
+		return
+	}
+	if err := w.testFault("append.sync", w.logBytes+int64(buf.Len())); err != nil {
+		w.failed = fmt.Errorf("wal: sync: %w", err)
 		failAll(w.failed)
 		w.mu.Unlock()
 		return
@@ -856,6 +877,9 @@ func (w *WAL) compactLocked() error {
 			reclaimed = append(reclaimed, e)
 		}
 	}
+	if err := w.testFault("compact.archive", 0); err != nil {
+		return err
+	}
 	if err := w.archiveLocked(reclaimed); err != nil {
 		return err
 	}
@@ -880,6 +904,9 @@ func (w *WAL) compactLocked() error {
 	}
 	tmpPath := w.logPath + ".tmp"
 	bakPath := w.logPath + ".bak"
+	if err := w.testFault("compact.tmp", 0); err != nil {
+		return fmt.Errorf("wal: write temp: %w", err)
+	}
 	if err := writeFileSync(tmpPath, buf.Bytes()); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -892,8 +919,15 @@ func (w *WAL) compactLocked() error {
 	}
 	w.file = nil
 	_ = os.Remove(bakPath)
+	if err := w.testFault("compact.rename_old", 0); err != nil {
+		return w.recoverAfterCompact(fmt.Errorf("wal: compact rename old: %w", err))
+	}
 	if err := os.Rename(w.logPath, bakPath); err != nil {
 		return w.recoverAfterCompact(fmt.Errorf("wal: compact rename old: %w", err))
+	}
+	if err := w.testFault("compact.rename_new", 0); err != nil {
+		_ = os.Rename(bakPath, w.logPath)
+		return w.recoverAfterCompact(fmt.Errorf("wal: compact swap: %w", err))
 	}
 	if err := os.Rename(tmpPath, w.logPath); err != nil {
 		// 回滚到旧日志；tmp 只是未提交记录的副本，可安全丢弃。
@@ -1145,13 +1179,26 @@ func (w *WAL) writeCommit(seq uint64, committed uint64, extra uint64) error {
 		return fmt.Errorf("wal: encode commit: %w", err)
 	}
 	tmp := w.commitPath + ".tmp"
+	if err := w.testFault("commit.open", 0); err != nil {
+		return fmt.Errorf("wal: open commit tmp: %w", err)
+	}
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("wal: open commit tmp: %w", err)
 	}
+	if err := w.testFault("commit.write", 0); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("wal: write commit: %w", err)
+	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("wal: write commit: %w", err)
+	}
+	if err := w.testFault("commit.sync", 0); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("wal: sync commit: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
@@ -1159,6 +1206,10 @@ func (w *WAL) writeCommit(seq uint64, committed uint64, extra uint64) error {
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("wal: close commit: %w", err)
+	}
+	if err := w.testFault("commit.rename", 0); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("wal: rename commit: %w", err)
 	}
 	if err := os.Rename(tmp, w.commitPath); err != nil {
 		return fmt.Errorf("wal: rename commit: %w", err)

@@ -34,6 +34,10 @@ type Suite struct {
 	New Factory
 	// NewClocked 可选；实现后启用基于注入时钟的确定性 TTL 契约。
 	NewClocked ClockedFactory
+	// TTLFallback 可选：后端无法注入时钟时（例如 Redis 服务端过期），
+	// 为 TTLCAS/TTLPreservation/ExpiredValueCAS/CASWithTTLNonPositive 提供
+	// 后端特定的确定性等价验证，避免以 t.Skip 跳过服务测试。
+	TTLFallback func(t *testing.T, name string)
 }
 
 // Run 执行全部后端一致性用例（无时钟注入）。
@@ -55,18 +59,23 @@ func RunSuite(t *testing.T, suite Suite) {
 	t.Run("CASLinearizability", func(t *testing.T) { CASLinearizability(t, suite.New) })
 	t.Run("ValueImmutability", func(t *testing.T) { ValueImmutability(t, suite.New) })
 	t.Run("ValidationParity", func(t *testing.T) { ValidationParity(t, suite.New) })
-	t.Run("TTLCAS", func(t *testing.T) { ttlOrSkip(t, suite, TTLCAS) })
-	t.Run("TTLPreservation", func(t *testing.T) { ttlOrSkip(t, suite, TTLPreservation) })
-	t.Run("ExpiredValueCAS", func(t *testing.T) { ttlOrSkip(t, suite, ExpiredValueCAS) })
-	t.Run("CASWithTTLNonPositive", func(t *testing.T) { ttlOrSkip(t, suite, CASWithTTLNonPositive) })
+	t.Run("TTLCAS", func(t *testing.T) { ttlOrSkip(t, suite, "TTLCAS", TTLCAS) })
+	t.Run("TTLPreservation", func(t *testing.T) { ttlOrSkip(t, suite, "TTLPreservation", TTLPreservation) })
+	t.Run("ExpiredValueCAS", func(t *testing.T) { ttlOrSkip(t, suite, "ExpiredValueCAS", ExpiredValueCAS) })
+	t.Run("CASWithTTLNonPositive", func(t *testing.T) { ttlOrSkip(t, suite, "CASWithTTLNonPositive", CASWithTTLNonPositive) })
 }
 
-func ttlOrSkip(t *testing.T, suite Suite, fn func(*testing.T, ClockedFactory)) {
+func ttlOrSkip(t *testing.T, suite Suite, name string, fn func(*testing.T, ClockedFactory)) {
 	t.Helper()
-	if suite.NewClocked == nil {
-		t.Skip("store has no injectable clock; deterministic TTL contract is covered by backend-specific tests")
+	if suite.NewClocked != nil {
+		fn(t, suite.NewClocked)
+		return
 	}
-	fn(t, suite.NewClocked)
+	if suite.TTLFallback != nil {
+		suite.TTLFallback(t, name)
+		return
+	}
+	t.Skip("store has no injectable clock; provide NewClocked or TTLFallback instead of skipping service tests")
 }
 
 // NilValueParity 校验 Put(nil)/Put([]byte{}) 在所有后端产生相同的可观察结果：

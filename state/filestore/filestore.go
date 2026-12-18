@@ -58,6 +58,8 @@ type Store struct {
 	namespaces map[string]*namespace
 	// now 用于 TTL 计算；生产固定为 time.Now，测试可在包内注入确定性时钟。
 	now func() time.Time
+	// hook 是测试故障/崩溃注入点；生产为 nil。
+	hook func(op string) error
 }
 
 type namespace struct {
@@ -88,6 +90,12 @@ func Open(cfg Config) (*Store, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("filestore: mkdir: %w", err)
 	}
+	// 单 owner 语义下，上次崩溃留下的临时快照没有价值，打开时清理避免累积。
+	if stale, err := filepath.Glob(filepath.Join(cfg.Dir, ".state-*.tmp")); err == nil {
+		for _, path := range stale {
+			_ = os.Remove(path)
+		}
+	}
 	sync := true
 	if cfg.Sync != nil {
 		sync = *cfg.Sync
@@ -103,6 +111,23 @@ func Open(cfg Config) (*Store, error) {
 
 // Dir 返回状态目录。
 func (s *Store) Dir() string { return s.dir }
+
+func (s *Store) testFault(op string) error {
+	if s.hook == nil {
+		return nil
+	}
+	return s.hook(op)
+}
+
+// rollbackEntry 撤销一次未成功落盘的内存修改。
+func rollbackEntry(n *namespace, key string, old entry, existed, oldDirty bool) {
+	if existed {
+		n.entries[key] = old
+	} else {
+		delete(n.entries, key)
+	}
+	n.dirty = oldDirty
+}
 
 // Get 实现 state.Store。
 func (s *Store) Get(ctx context.Context, ns, key string) ([]byte, error) {
@@ -123,9 +148,12 @@ func (s *Store) Get(ctx context.Context, ns, key string) ([]byte, error) {
 		return nil, state.ErrNotFound
 	}
 	if expired(e, s.now()) {
+		oldDirty := n.dirty
 		delete(n.entries, key)
 		n.dirty = true
 		if err := s.save(n); err != nil {
+			n.entries[key] = e
+			n.dirty = oldDirty
 			return nil, err
 		}
 		return nil, state.ErrNotFound
@@ -150,6 +178,8 @@ func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...s
 	if err := s.checkCapacity(n, ns, key); err != nil {
 		return err
 	}
+	old, existed := n.entries[key]
+	oldDirty := n.dirty
 	e := entry{Value: state.CloneValue(value)}
 	if ttl := state.TTL(opts...); ttl > 0 {
 		exp := s.now().Add(ttl).UTC()
@@ -157,7 +187,11 @@ func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...s
 	}
 	n.entries[key] = e
 	n.dirty = true
-	return s.save(n)
+	if err := s.save(n); err != nil {
+		rollbackEntry(n, key, old, existed, oldDirty)
+		return err
+	}
+	return nil
 }
 
 // CAS 实现 state.Store；old 为 nil 表示期望 key 不存在。
@@ -199,6 +233,8 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 	if err := s.checkCapacity(n, ns, key); err != nil {
 		return false, err
 	}
+	oldEntry, existed := n.entries[key]
+	oldDirty := n.dirty
 	e := entry{Value: state.CloneValue(new)}
 	if ok {
 		e.ExpiresAt = cur.ExpiresAt
@@ -209,7 +245,11 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 	}
 	n.entries[key] = e
 	n.dirty = true
-	return true, s.save(n)
+	if err := s.save(n); err != nil {
+		rollbackEntry(n, key, oldEntry, existed, oldDirty)
+		return false, err
+	}
+	return true, nil
 }
 
 // Delete 实现 state.Store。
@@ -229,9 +269,15 @@ func (s *Store) Delete(ctx context.Context, ns, key string) error {
 	if _, ok := n.entries[key]; !ok {
 		return nil
 	}
+	old, _ := n.entries[key]
+	oldDirty := n.dirty
 	delete(n.entries, key)
 	n.dirty = true
-	return s.save(n)
+	if err := s.save(n); err != nil {
+		rollbackEntry(n, key, old, true, oldDirty)
+		return err
+	}
+	return nil
 }
 
 // DeleteIf 实现 state.CondDelete：仅当当前值等于 old 时才删除（修复 #279）。
@@ -252,9 +298,14 @@ func (s *Store) DeleteIf(ctx context.Context, ns, key string, old []byte) (bool,
 	if !ok || expired(e, s.now()) || !bytes.Equal(e.Value, old) {
 		return false, nil
 	}
+	oldDirty := n.dirty
 	delete(n.entries, key)
 	n.dirty = true
-	return true, s.save(n)
+	if err := s.save(n); err != nil {
+		rollbackEntry(n, key, e, true, oldDirty)
+		return false, err
+	}
+	return true, nil
 }
 
 // List 实现 state.Store；结果按 key 升序。
@@ -272,21 +323,22 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 		return nil, err
 	}
 	now := s.now()
-	changed := false
-	swept := 0
+	removed := make(map[string]entry)
 	for key, e := range n.entries {
 		if !expired(e, now) {
 			continue
 		}
-		if swept < listSweepLimit {
+		if len(removed) < listSweepLimit {
+			removed[key] = e
 			delete(n.entries, key)
-			swept++
-			changed = true
 		}
 	}
-	if changed {
+	if len(removed) > 0 {
+		oldDirty := n.dirty
 		n.dirty = true
 		if err := s.save(n); err != nil {
+			maps.Copy(n.entries, removed)
+			n.dirty = oldDirty
 			return nil, err
 		}
 	}
@@ -372,37 +424,63 @@ func (s *Store) save(n *namespace) error {
 	if !n.dirty {
 		return nil
 	}
+	if err := s.testFault("save.encode"); err != nil {
+		return fmt.Errorf("filestore: encode: %w", err)
+	}
 	raw, err := jsonx.Marshal(fileData{Namespace: n.name, Entries: n.entries})
 	if err != nil {
 		return fmt.Errorf("filestore: encode: %w", err)
 	}
-	if err := writeFileAtomic(n.path, raw, s.sync); err != nil {
+	if err := writeFileAtomic(n.path, raw, s.sync, s.testFault); err != nil {
 		return err
 	}
 	n.dirty = false
 	return nil
 }
 
-func writeFileAtomic(path string, data []byte, sync bool) error {
+func writeFileAtomic(path string, data []byte, sync bool, hook func(string) error) error {
+	fault := func(op string) error {
+		if hook == nil {
+			return nil
+		}
+		return hook(op)
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
 	if err != nil {
 		return fmt.Errorf("filestore: temp: %w", err)
 	}
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(data); err != nil {
+	cleanup := func() {
 		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := fault("save.write"); err != nil {
+		cleanup()
+		return fmt.Errorf("filestore: write: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
 		return fmt.Errorf("filestore: write: %w", err)
 	}
 	if sync {
+		if err := fault("save.sync"); err != nil {
+			cleanup()
+			return fmt.Errorf("filestore: fsync: %w", err)
+		}
 		if err := tmp.Sync(); err != nil {
-			_ = tmp.Close()
+			cleanup()
 			return fmt.Errorf("filestore: fsync: %w", err)
 		}
 	}
 	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("filestore: close: %w", err)
+	}
+	if err := fault("save.rename"); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("filestore: rename: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("filestore: rename: %w", err)

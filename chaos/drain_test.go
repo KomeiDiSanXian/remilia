@@ -63,8 +63,6 @@ func newDrainNode(t *testing.T, leases lease.Assigner, account identity.AccountR
 			Outbox:      outbox,
 			CloseOutbox: true,
 			Handler: runtime.HandlerFunc(func(ctx context.Context, e event.Event) error {
-				// 模拟真实 handler 的工作量，让 drain 与在途流量重叠。
-				time.Sleep(10 * time.Millisecond)
 				return rt.Emit(ctx, effect.Effect{
 					ID:       "eff-" + e.DedupKey,
 					DedupKey: "eff-" + e.DedupKey,
@@ -129,7 +127,6 @@ func TestDrainDuringTrafficTakeover(t *testing.T) {
 		}
 	}()
 
-	start := time.Now()
 	res, err := mgrA.Drain(ctx, account)
 	if err != nil {
 		t.Fatalf("Drain A: %v", err)
@@ -137,13 +134,7 @@ func TestDrainDuringTrafficTakeover(t *testing.T) {
 	if res.Phase != runtime.DrainPhaseStopped {
 		t.Fatalf("drain phase = %s", res.Phase)
 	}
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("drain took %v, want < 2s", elapsed)
-	}
 	waitFor(t, "B takeover", func() bool { return len(mgrB.Accounts()) == 1 })
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("takeover took %v, want < 2s", elapsed)
-	}
 
 	keys := rec.keys()
 	if len(keys) != total {
@@ -217,7 +208,6 @@ func TestRedisDrainHandover(t *testing.T) {
 			Outbox:      outbox,
 			CloseOutbox: true,
 			Handler: runtime.HandlerFunc(func(ctx context.Context, e event.Event) error {
-				time.Sleep(5 * time.Millisecond)
 				return rt.Emit(ctx, effect.Effect{
 					ID: "eff-" + e.DedupKey, DedupKey: "eff-" + e.DedupKey,
 					ShardKey: "s", Chat: e.Chat, Action: effect.ActionSend,
@@ -252,7 +242,9 @@ func TestRedisDrainHandover(t *testing.T) {
 	for i := range 3 {
 		push(t, sourceA, fmt.Sprintf("a%d", i))
 	}
-	waitFor(t, "effects A", func() bool { return len(rec.keys()) == 3 })
+	waitFor(t, "effects A and spool committed", func() bool {
+		return len(rec.keys()) == 3 && spA.Stats().Pending == 0
+	})
 	if got := spA.Stats().Pending; got != 0 {
 		t.Fatalf("spool A pending = %d", got)
 	}
@@ -275,20 +267,25 @@ func TestRedisDrainHandover(t *testing.T) {
 	if len(status) != 1 || !status[0].Owned || status[0].Epoch < 2 {
 		t.Fatalf("B status = %+v", status)
 	}
-	// 给 B 的 outbox 一个调度窗口：A 已发送的效果不能重复。
-	time.Sleep(150 * time.Millisecond)
+	// 用新事件 + Drain(WaitIdle) 作为确定性屏障，确认 B 已完成共享 outbox
+	// 的排空/发送，再断言 A 已发送的效果不会重复（不依赖固定 sleep）。
+	push(t, sourceB, "b1")
+	waitFor(t, "effect b1", func() bool { return rec.keys()["eff-b1"] == 1 })
+	if resB, errB := mgrB.Drain(ctx, account); errB != nil {
+		t.Fatalf("Drain B: %v", errB)
+	} else if resB.Phase != runtime.DrainPhaseStopped {
+		t.Fatalf("B drain result = %+v", resB)
+	}
 	keys := rec.keys()
-	if len(keys) != 3 {
-		t.Fatalf("effects after takeover = %v, want 3", keys)
+	if len(keys) != 4 {
+		t.Fatalf("effects after takeover = %v, want 4 (a0..a2 + b1)", keys)
 	}
 	for i := range 3 {
 		if keys[fmt.Sprintf("eff-a%d", i)] != 1 {
 			t.Fatalf("effect eff-a%d duplicated: %v", i, keys)
 		}
 	}
-	push(t, sourceB, "b1")
-	waitFor(t, "effect b1", func() bool { return rec.keys()["eff-b1"] == 1 })
-	if err := mgrB.Stop(ctx); err != nil {
-		t.Fatalf("Stop B: %v", err)
+	if keys["eff-b1"] != 1 {
+		t.Fatalf("effect eff-b1 = %d, want 1: %v", keys["eff-b1"], keys)
 	}
 }

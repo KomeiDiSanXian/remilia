@@ -1,5 +1,8 @@
 //go:build linux
 
+// Linux 的 kill -9 进程崩溃测试。Windows 使用 TerminateProcess 的等价
+// 强制终止路径由 chaos/crash_portable_test.go 与各存储包的 *_fault_test.go
+// 子进程测试覆盖；这些可移植测试不依赖 Unix 信号或 shell 命令。
 package chaos
 
 import (

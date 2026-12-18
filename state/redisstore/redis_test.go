@@ -29,7 +29,155 @@ func TestStateListOrderParity(t *testing.T) { statetest.ListOrderParity(t, redis
 
 func TestStateContextCancellation(t *testing.T) { statetest.ContextCancellation(t, redisStore) }
 
-func TestStateConformance(t *testing.T) { statetest.RunSuite(t, statetest.Suite{New: redisStore}) }
+func TestStateConformance(t *testing.T) {
+	statetest.RunSuite(t, statetest.Suite{New: redisStore, TTLFallback: redisTTLContract})
+}
+
+// redisTTLContract 是 redisstore 的确定性 TTL 契约验证（#402/#405）：
+// Redis 过期由服务端控制，不能注入时钟，因此用 PEXPIREAT(1) 固定过期时间
+// 与 TTL 查询验证与内存/文件/SQLite 契约等价的语义，不依赖 sleep。
+func redisTTLContract(t *testing.T, name string) {
+	t.Helper()
+	ctx := context.Background()
+	s, client := testStore(t)
+	expireNow := func(ns, key string) {
+		t.Helper()
+		if err := client.PExpireAt(ctx, s.k(ns, key), time.UnixMilli(1)).Err(); err != nil {
+			t.Fatalf("PExpireAt(%s/%s): %v", ns, key, err)
+		}
+	}
+	ttlOf := func(ns, key string) time.Duration {
+		t.Helper()
+		ttl, err := s.TTL(ctx, ns, key)
+		if err != nil {
+			t.Fatalf("TTL(%s/%s): %v", ns, key, err)
+		}
+		return ttl
+	}
+	switch name {
+	case "TTLCAS":
+		if ok, err := state.CASWithTTL(ctx, s, "ttl", "k", nil, []byte("v1"), time.Hour); err != nil || !ok {
+			t.Fatalf("create = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttl", "k"); ttl <= 0 || ttl > time.Hour {
+			t.Fatalf("TTL after create = %v, want (0, 1h]", ttl)
+		}
+		expireNow("ttl", "k")
+		if _, err := s.Get(ctx, "ttl", "k"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("Get expired = %v, want ErrNotFound", err)
+		}
+		if ok, err := state.CASWithTTL(ctx, s, "ttl", "k", nil, []byte("v1"), time.Minute); err != nil || !ok {
+			t.Fatalf("recreate = %v, %v", ok, err)
+		}
+		if ok, err := state.CASWithTTL(ctx, s, "ttl", "k", []byte("v1"), []byte("v2"), 2*time.Hour); err != nil || !ok {
+			t.Fatalf("refresh = %v, %v", ok, err)
+		}
+		if got, err := s.Get(ctx, "ttl", "k"); err != nil || string(got) != "v2" {
+			t.Fatalf("Get after refresh = %q, %v; want v2", got, err)
+		}
+		if ttl := ttlOf("ttl", "k"); ttl <= time.Hour || ttl > 2*time.Hour {
+			t.Fatalf("TTL after refresh = %v, want (1h, 2h]", ttl)
+		}
+	case "TTLPreservation":
+		if err := s.Put(ctx, "ttlkeep", "cas", []byte("v1"), state.WithTTL(time.Hour)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if ok, err := s.CAS(ctx, "ttlkeep", "cas", []byte("v1"), []byte("v2")); err != nil || !ok {
+			t.Fatalf("CAS = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttlkeep", "cas"); ttl <= 0 || ttl > time.Hour {
+			t.Fatalf("TTL after CAS = %v, want preserved", ttl)
+		}
+		if err := s.Put(ctx, "ttlkeep", "mismatch", []byte("v1"), state.WithTTL(time.Hour)); err != nil {
+			t.Fatalf("Put mismatch: %v", err)
+		}
+		if ok, err := s.CAS(ctx, "ttlkeep", "mismatch", []byte("wrong"), []byte("v2")); err != nil || ok {
+			t.Fatalf("CAS mismatch = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttlkeep", "mismatch"); ttl <= 0 || ttl > time.Hour {
+			t.Fatalf("TTL after failed CAS = %v, want preserved", ttl)
+		}
+		if ok, err := state.DeleteIf(ctx, s, "ttlkeep", "mismatch", []byte("wrong")); err != nil || ok {
+			t.Fatalf("DeleteIf mismatch = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttlkeep", "mismatch"); ttl <= 0 || ttl > time.Hour {
+			t.Fatalf("TTL after failed DeleteIf = %v, want preserved", ttl)
+		}
+		for _, key := range []string{"zero", "negative"} {
+			if err := s.Put(ctx, "ttlkeep", key, []byte("v1"), state.WithTTL(time.Hour)); err != nil {
+				t.Fatalf("Put %s: %v", key, err)
+			}
+			ttl := 0 * time.Second
+			if key == "negative" {
+				ttl = -time.Minute
+			}
+			if ok, err := state.CASWithTTL(ctx, s, "ttlkeep", key, []byte("v1"), []byte("v2"), ttl); err != nil || !ok {
+				t.Fatalf("CASWithTTL(%s) = %v, %v", key, ok, err)
+			}
+			if got := ttlOf("ttlkeep", key); got <= 0 || got > time.Hour {
+				t.Fatalf("TTL after CASWithTTL(%s) = %v, want preserved", key, got)
+			}
+		}
+		expireNow("ttlkeep", "cas")
+		if _, err := s.Get(ctx, "ttlkeep", "cas"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("Get expired = %v, want ErrNotFound", err)
+		}
+	case "ExpiredValueCAS":
+		if err := s.Put(ctx, "expired", "k", []byte("v1"), state.WithTTL(time.Hour)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		expireNow("expired", "k")
+		if ok, err := s.CAS(ctx, "expired", "k", []byte("v1"), []byte("v2")); err != nil || ok {
+			t.Fatalf("CAS(expired old) = %v, %v; want false, nil", ok, err)
+		}
+		if _, err := s.Get(ctx, "expired", "k"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("Get after expired CAS = %v, want ErrNotFound", err)
+		}
+		if ok, err := state.DeleteIf(ctx, s, "expired", "k", []byte("v1")); err != nil || ok {
+			t.Fatalf("DeleteIf(expired) = %v, %v; want false, nil", ok, err)
+		}
+		if ok, err := s.CAS(ctx, "expired", "k", nil, []byte("v3")); err != nil || !ok {
+			t.Fatalf("CAS(create after expiry) = %v, %v; want true, nil", ok, err)
+		}
+		if got, err := s.Get(ctx, "expired", "k"); err != nil || string(got) != "v3" {
+			t.Fatalf("Get after recreate = %q, %v; want v3", got, err)
+		}
+		if err := s.Put(ctx, "expired", "k2", []byte("old"), state.WithTTL(time.Hour)); err != nil {
+			t.Fatalf("Put k2: %v", err)
+		}
+		expireNow("expired", "k2")
+		if ok, err := state.CASWithTTL(ctx, s, "expired", "k2", nil, []byte("new"), time.Minute); err != nil || !ok {
+			t.Fatalf("CASWithTTL(create over expired) = %v, %v; want true, nil", ok, err)
+		}
+		if got, err := s.Get(ctx, "expired", "k2"); err != nil || string(got) != "new" {
+			t.Fatalf("Get k2 = %q, %v; want new", got, err)
+		}
+	case "CASWithTTLNonPositive":
+		if ok, err := state.CASWithTTL(ctx, s, "ttl", "new-zero", nil, []byte("v"), 0); err != nil || !ok {
+			t.Fatalf("CASWithTTL new-zero = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttl", "new-zero"); ttl >= 0 {
+			t.Fatalf("TTL(new-zero) = %v, want no expiry (-1)", ttl)
+		}
+		if ok, err := state.CASWithTTL(ctx, s, "ttl", "new-pos", nil, []byte("v"), 2*time.Hour); err != nil || !ok {
+			t.Fatalf("CASWithTTL new-pos = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttl", "new-pos"); ttl <= time.Hour || ttl > 2*time.Hour {
+			t.Fatalf("TTL(new-pos) = %v, want (1h, 2h]", ttl)
+		}
+		if err := s.Put(ctx, "ttl", "keep", []byte("v1"), state.WithTTL(time.Hour)); err != nil {
+			t.Fatalf("Put keep: %v", err)
+		}
+		if ok, err := state.CASWithTTL(ctx, s, "ttl", "keep", []byte("v1"), []byte("v2"), -time.Minute); err != nil || !ok {
+			t.Fatalf("CASWithTTL keep = %v, %v", ok, err)
+		}
+		if ttl := ttlOf("ttl", "keep"); ttl <= 0 || ttl > time.Hour {
+			t.Fatalf("TTL after CASWithTTL(negative) = %v, want preserved", ttl)
+		}
+	default:
+		t.Fatalf("unknown redis TTL contract case %q", name)
+	}
+}
 
 func testStore(t *testing.T) (*Store, *redis.Client) {
 	t.Helper()
