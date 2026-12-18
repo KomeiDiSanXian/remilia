@@ -496,6 +496,41 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if jsonx.Unmarshal(env.Data, &raw) == nil && raw.PeerID != 0 {
 		ev.Chat.ID = strconv.FormatInt(raw.PeerID, 10)
 		ev.Chat.IsGroup = raw.MessageScene == "group"
+		ev.Chat.IsDM = raw.MessageScene == "friend" || raw.MessageScene == "temp"
+	}
+	// #374：群通知（成员进出/管理变更/禁言/撤回）没有 message_receive 的
+	// peer_id，但 data 携带 group_id 与 user_id/sender_id/operator_id。不能
+	// 退回合成会话，否则 IsGroup 永远为 false 且插件无法区分目标群/成员。
+	if env.EventType != "message_receive" {
+		var id eventIdentity
+		if jsonx.Unmarshal(env.Data, &id) == nil {
+			if id.GroupID != 0 {
+				ev.Chat.ID = strconv.FormatInt(id.GroupID, 10)
+				ev.Chat.IsGroup = true
+				ev.Chat.IsDM = false
+			}
+			if ev.Chat.ID == "" && id.PeerID != 0 {
+				ev.Chat.ID = strconv.FormatInt(id.PeerID, 10)
+			}
+			if strings.HasPrefix(env.EventType, "group_") && ev.Chat.ID != "" {
+				ev.Chat.IsGroup = true
+				ev.Chat.IsDM = false
+			}
+			if ev.Chat.ID != "" && ev.Chat.IsGroup {
+				ev.Chat.IsDM = false
+			}
+			// 优先直接发送者，其次成员 user_id，最后操作者 operator_id。
+			actor := id.SenderID
+			if actor == 0 {
+				actor = id.UserID
+			}
+			if actor == 0 {
+				actor = id.OperatorID
+			}
+			if actor != 0 {
+				ev.Sender.ID = strconv.FormatInt(actor, 10)
+			}
+		}
 	}
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "milky/" + env.EventType
@@ -565,7 +600,8 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		}
 		params["reaction"] = reaction
 		params["reaction_type"] = kind
-		params["is_add"] = true
+		// #369：ReactionRemove 必须编码为移除，不能静默变成添加。
+		params["is_add"] = !e.Message.ReactionRemove
 	default:
 		return transport.RawCommand{}, fmt.Errorf("milky: unsupported action %s", e.Action)
 	}

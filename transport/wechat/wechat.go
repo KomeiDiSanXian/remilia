@@ -116,6 +116,10 @@ type Adapter struct {
 	ws        *wsClient
 	runCancel context.CancelFunc
 	kicked    bool
+	// kickErr/kickCh 向 Recv 与健康访问器暴露 disconnected_event 踢下线（#375）。
+	kickErr   error
+	kickErrAt time.Time
+	kickCh    chan struct{}
 	done      chan struct{}
 	tickets   map[string]*replyTicket
 
@@ -179,10 +183,14 @@ func New(cfg Config) (*Adapter, error) {
 	return &Adapter{
 		cfg: cfg, crypt: crypt, client: client, mode: cfg.Mode,
 		events:  make(chan transport.Delivery, cfg.EventBufferSize),
+		kickCh:  make(chan struct{}),
 		tickets: make(map[string]*replyTicket),
 		done:    make(chan struct{}),
 	}, nil
 }
+
+// ErrKicked 表示企业微信通知同一 BotID 在另一进程订阅，当前连接被踢下线（#375）。
+var ErrKicked = errors.New("wechat: kicked by another connection (disconnected_event)")
 
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
@@ -194,6 +202,13 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		a.mu.Unlock()
 		return errors.New("wechat: already connected or closed")
 	}
+	// #375：被踢下线后允许重新连接；为新的连接周期重置健康错误与唤醒通道。
+	if a.kicked || a.kickErr != nil || a.kickCh == nil {
+		a.kickCh = make(chan struct{})
+	}
+	a.kicked = false
+	a.kickErr = nil
+	a.kickErrAt = time.Time{}
 	a.connected = true
 	mode := a.mode
 	a.mu.Unlock()
@@ -256,15 +271,63 @@ func (a *Adapter) Addr() string {
 
 // Recv 实现 transport.Source。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	a.mu.Lock()
+	kicked := a.kicked
+	kickErr := a.kickErr
+	kickCh := a.kickCh
+	a.mu.Unlock()
+	if kicked && kickErr != nil {
+		return nil, kickErr
+	}
 	select {
 	case <-ctx.Done():
+		// #375：被踢下线的健康错误优先于 context 超时，runtime 必须能观察到。
+		if err := a.kickError(); err != nil {
+			return nil, err
+		}
 		return nil, ctx.Err()
+	case <-kickCh:
+		if err := a.kickError(); err != nil {
+			return nil, err
+		}
+		return nil, ErrKicked
 	case d, ok := <-a.events:
 		if !ok {
 			return nil, errors.New("wechat: closed")
 		}
 		return []transport.Delivery{d}, nil
 	}
+}
+
+// kickError 返回当前连接周期的被踢健康错误；未处于被踢状态时返回 nil。
+func (a *Adapter) kickError() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.kicked && a.kickErr != nil {
+		return a.kickErr
+	}
+	return nil
+}
+
+// LastError 返回最近一次导致连接不健康的错误（#375，与 telegram/qq 同名）。
+func (a *Adapter) LastError() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.kickErr
+}
+
+// LastErrorAt 返回最近一次健康错误的时间。
+func (a *Adapter) LastErrorAt() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.kickErrAt
+}
+
+// Kicked 报告当前连接是否已被 disconnected_event 踢下线。
+func (a *Adapter) Kicked() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.kicked
 }
 
 // Ack 是 no-op：webhook 已在入站时返回 200。

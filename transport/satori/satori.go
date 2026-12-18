@@ -585,7 +585,9 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	case "friend-request":
 		ev.Kind = event.KindRequest
 	case "reaction-added", "reaction-removed":
+		// #369：保留回应方向，KindReaction 保持不变以兼容既有消费者。
 		ev.Kind = event.KindReaction
+		ev.ReactionRemove = raw.Type == "reaction-removed"
 	case "interaction/button", "interaction/command":
 		ev.Kind = event.KindInteraction
 		// #235：Satori 的点击目标在事件顶层 button.id；把它作为回调段放在
@@ -778,6 +780,10 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			return transport.RawCommand{}, errors.New("satori: react requires message id")
 		}
 		method = "reaction.create"
+		if e.Message.ReactionRemove {
+			// #369：取消回应必须走 reaction.delete，不能复用创建接口。
+			method = "reaction.delete"
+		}
 		params["message_id"] = e.Message.MessageID
 		var emoji strings.Builder
 		for _, s := range e.Message.Segments {

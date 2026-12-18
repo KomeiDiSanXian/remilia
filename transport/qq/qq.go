@@ -592,6 +592,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		MemberOpenID      string           `json:"member_openid"`
 		OpMemberOpenID    string           `json:"op_member_openid"`
 		OpenID            string           `json:"openid"`
+		UserID            string           `json:"user_id"`
+		MessageID         string           `json:"message_id"`
+		EmojiID           string           `json:"emoji_id"`
+		EmojiName         string           `json:"emoji_name"`
+		EmojiType         int              `json:"type"`
 		ChannelID         string           `json:"channel_id"`
 		GuildID           string           `json:"guild_id"`
 		ChatType          int              `json:"chat_type"`
@@ -661,8 +666,17 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Kind = event.KindMessageDelete
 		ev.Chat.ID = data.ChannelID
 	case "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE":
+		// #369：保留回应方向与表情/消息标识，KindReaction 保持不变。
 		ev.Kind = event.KindReaction
+		ev.ReactionRemove = eventType == "MESSAGE_REACTION_REMOVE"
 		ev.Chat.ID = data.ChannelID
+		ev.NativeID = firstNonEmpty(data.MessageID, data.ID, ev.NativeID)
+		ev.Sender.ID = firstNonEmpty(data.UserID, ev.Sender.ID)
+		if data.EmojiType == 1 && data.EmojiID != "" {
+			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFace, FaceID: data.EmojiID})
+		} else if emoji := firstNonEmpty(data.EmojiName, data.EmojiID); emoji != "" {
+			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: emoji})
+		}
 	case "GROUP_ADD_ROBOT":
 		ev.Kind = event.KindBotAdded
 		ev.Chat.ID = data.GroupOpenID
