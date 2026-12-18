@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -226,9 +227,7 @@ func ApplyTextChoice(ctx context.Context, mgr *fsm.Manager, sess *fsm.Session, t
 	// 内存中的 sess 已被半提交修改。
 	next := *sess
 	next.Data = make(map[string]any, len(sess.Data))
-	for key, value := range sess.Data {
-		next.Data[key] = value
-	}
+	maps.Copy(next.Data, sess.Data)
 	next.State = chosen.Value
 	delete(next.Data, pendingChoiceKey)
 	if err := mgr.Save(ctx, &next); err != nil {

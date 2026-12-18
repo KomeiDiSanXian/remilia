@@ -87,9 +87,7 @@ func TestRegistryConcurrentRegisterListExecute(t *testing.T) {
 	duplicateStart := make(chan struct{})
 	dupErrs := make(chan error, contenders)
 	for range contenders {
-		cwg.Add(1)
-		go func() {
-			defer cwg.Done()
+		cwg.Go(func() {
 			<-duplicateStart
 			err := registry.Register(Tool{Name: "contested"}, ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
 				return "ok", nil
@@ -102,7 +100,7 @@ func TestRegistryConcurrentRegisterListExecute(t *testing.T) {
 			default:
 				dupErrs <- err
 			}
-		}()
+		})
 	}
 	close(duplicateStart)
 	cwg.Wait()

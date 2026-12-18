@@ -102,8 +102,8 @@ func (s *hookStore) tokensPut() []string {
 	var out []string
 	prefix := Namespace + "|token:"
 	for _, entry := range s.putKeys {
-		if strings.HasPrefix(entry, prefix) {
-			out = append(out, strings.TrimPrefix(entry, prefix))
+		if after, ok := strings.CutPrefix(entry, prefix); ok {
+			out = append(out, after)
 		}
 	}
 	return out
