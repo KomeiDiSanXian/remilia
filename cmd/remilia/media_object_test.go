@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -181,6 +182,37 @@ func TestDoctorMediaBackendOnlineAndRedaction(t *testing.T) {
 	for _, secret := range []string{"CMD_ACCESS_SECRET", "CMD_SECRET_SECRET", server.URL} {
 		if strings.Contains(stdout.String(), secret) {
 			t.Fatalf("failure doctor output leaked %q: %s", secret, stdout.String())
+		}
+	}
+}
+
+// TestProjectDoctorMediaSecretFileErrorRedactsRawValues 验证凭据文件解析失败时
+// 仍把原始 endpoint/凭据加入 doctor 脱敏集合，且错误不包含文件路径或凭据值。
+func TestProjectDoctorMediaSecretFileErrorRedactsRawValues(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-access-key")
+	rawSecret := "RAW_SECRET_VALUE_FOR_REDACTION"
+	rawEndpoint := "https://s3.example.com"
+	cfg := &Config{Media: MediaConfig{
+		Backend: "object",
+		ObjectStore: MediaObjectStoreConfig{
+			Endpoint:      rawEndpoint,
+			Bucket:        "media-bucket",
+			AccessKeyFile: filepath.ToSlash(missing),
+			SecretKey:     rawSecret,
+		},
+	}}
+	projected := projectDoctorConfig(cfg, "")
+	if projected.Media.ConfigErr == "" {
+		t.Fatal("expected secret file config error")
+	}
+	for _, leaked := range []string{rawEndpoint, rawSecret, missing} {
+		if strings.Contains(projected.Media.ConfigErr, leaked) {
+			t.Fatalf("ConfigErr leaked %q: %s", leaked, projected.Media.ConfigErr)
+		}
+	}
+	for _, want := range []string{rawEndpoint, rawSecret} {
+		if !slices.Contains(projected.Secrets, want) {
+			t.Fatalf("doctor secrets missing %q: %v", want, projected.Secrets)
 		}
 	}
 }

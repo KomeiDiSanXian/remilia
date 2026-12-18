@@ -564,7 +564,6 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			ConnectorStats:           connectorStatsFunc(mgr),
 			Extensions:               extensions,
 			PluginHealthAffectsReady: cfg.Admin.PluginHealthAffectsReady,
-
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())

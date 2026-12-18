@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -87,6 +89,7 @@ func TestObjectStoreConfigValidationAndHTTPSPolicy(t *testing.T) {
 		{"negative max backoff", func(c *ObjectStoreConfig) { c.MaxBackoff = -time.Second }, "max_backoff"},
 		{"negative max bytes", func(c *ObjectStoreConfig) { c.MaxBytes = -1 }, "max_bytes"},
 		{"prefix traversal", func(c *ObjectStoreConfig) { c.Prefix = "../escape" }, "must not contain '..'"},
+		{"invalid region", func(c *ObjectStoreConfig) { c.Region = "us/east" }, "region is invalid"},
 		{"virtual host ip", func(c *ObjectStoreConfig) {
 			c.Endpoint = "https://127.0.0.1:9000"
 			c.VirtualHost = true
@@ -196,11 +199,12 @@ func TestS3BackendContractPutGetStatListDeleteHealth(t *testing.T) {
 	if err := b.Delete(ctx, Ref{Hash: missing}); err != nil {
 		t.Fatalf("Delete missing = %v, want nil (idempotent)", err)
 	}
-	f.corrupt = map[string][]byte{"tenant-a/objects/" + hash[:2] + "/" + hash[2:4] + "/" + hash: []byte("tampered")}
+	corruptKey := "tenant-a/objects/" + hash[:2] + "/" + hash[2:4] + "/" + hash
+	f.setCorrupt(corruptKey, []byte("tampered"))
 	if _, err := b.Get(ctx, Ref{Hash: hash}); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Get corrupt = %v, want ErrCorrupt", err)
 	}
-	delete(f.corrupt, "tenant-a/objects/"+hash[:2]+"/"+hash[2:4]+"/"+hash)
+	f.clearCorrupt(corruptKey)
 
 	if err := b.Delete(ctx, Ref{Hash: hash}); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -588,5 +592,61 @@ func TestS3BackendInvalidListAndErrorClassification(t *testing.T) {
 	defer b.Close()
 	if _, err := b.List(context.Background(), ""); !errors.Is(err, ErrBackendProtocol) {
 		t.Fatalf("invalid list = %v, want ErrBackendProtocol", err)
+	}
+}
+
+// TestS3BackendEncryptedMirrorCompatibility 验证 S3Backend 作为现有
+// media.Backend 镜像时兼容 FileStore AES-GCM 密文：密文按 ref.Hash 原样存取，
+// 本地文件丢失后由镜像恢复并解密；明文对象仍严格校验内容哈希。
+func TestS3BackendEncryptedMirrorCompatibility(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeS3(t, "mirror-bucket")
+	cfg := f.objectConfig("mirror")
+	cfg.MaxBytes = 1 << 20
+	backend, err := NewS3Backend(*cfg)
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	key := bytes.Repeat([]byte{0x42}, 32)
+	dir := t.TempDir()
+	store, err := Open(Config{Dir: dir, MaxBytes: 1 << 20, EncryptKey: key, ObjectStore: backend})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	data := []byte("encrypted mirror media payload")
+	ref, err := store.Put(ctx, data, Meta{MIME: "image/png", Name: "mirror.png"})
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	objectKey := "mirror/objects/" + ref.Hash[:2] + "/" + ref.Hash[2:4] + "/" + ref.Hash
+	raw, ok := f.rawObject(objectKey)
+	if !ok {
+		t.Fatal("encrypted mirror object missing")
+	}
+	if !bytes.HasPrefix(raw.data, encryptMagic) {
+		t.Fatal("mirror object is not AES-GCM ciphertext")
+	}
+	if bytes.Contains(raw.data, data) {
+		t.Fatal("plaintext leaked into encrypted mirror object")
+	}
+	mirrored, err := backend.Get(ctx, ref)
+	if err != nil || !bytes.Equal(mirrored, raw.data) {
+		t.Fatalf("mirror Get = %d bytes, %v; want ciphertext", len(mirrored), err)
+	}
+
+	localPath := filepath.Join(dir, ref.Hash[:2], ref.Hash[2:4], ref.Hash)
+	if err := os.Remove(localPath); err != nil {
+		t.Fatalf("remove local object: %v", err)
+	}
+	got, err := store.Get(ctx, ref)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("Get after local loss = %q, %v", got, err)
+	}
+	if restored, err := os.ReadFile(localPath); err != nil || !bytes.Equal(restored, raw.data) {
+		t.Fatalf("local ciphertext not restored from mirror: %d bytes, %v", len(restored), err)
 	}
 }

@@ -212,35 +212,39 @@ func projectDoctorMedia(cfg *Config) (doctor.MediaConfig, []string) {
 		Enabled: cfg.Media.Enabled(),
 		Backend: cfg.Media.BackendKind(),
 	}
-	var secrets []string
-	if !out.Enabled {
-		if out.Backend == "object" {
-			if _, err := cfg.MediaObjectStoreSettings(); err != nil {
-				out.ConfigErr = err.Error()
-			}
-		}
-		return out, secrets
-	}
+	secrets := nonEmptySecrets(
+		cfg.Media.ObjectStore.Endpoint,
+		cfg.Media.ObjectStore.AccessKey,
+		cfg.Media.ObjectStore.SecretKey,
+		cfg.Media.ObjectStore.SessionToken,
+	)
 	if out.Backend != "object" {
 		return out, secrets
 	}
 	settings, err := cfg.MediaObjectStoreSettings()
 	if err != nil {
+		// 即使凭据文件缺失也保留原始 endpoint/凭据用于脱敏。
 		out.ConfigErr = err.Error()
 		return out, secrets
 	}
 	out.ObjectStore = settings
-	secrets = append(secrets, settings.Endpoint, settings.AccessKey, settings.SecretKey, settings.SessionToken)
-	if cfg.Media.ObjectStore.AccessKey != "" {
-		secrets = append(secrets, cfg.Media.ObjectStore.AccessKey)
-	}
-	if cfg.Media.ObjectStore.SecretKey != "" {
-		secrets = append(secrets, cfg.Media.ObjectStore.SecretKey)
-	}
-	if cfg.Media.ObjectStore.SessionToken != "" {
-		secrets = append(secrets, cfg.Media.ObjectStore.SessionToken)
-	}
+	secrets = append(secrets, nonEmptySecrets(
+		settings.Endpoint,
+		settings.AccessKey,
+		settings.SecretKey,
+		settings.SessionToken,
+	)...)
 	return out, secrets
+}
+
+func nonEmptySecrets(values ...string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != "" {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 // connectorSecrets 收集连接器配置中的敏感值供 doctor 报告统一脱敏（#439）。

@@ -37,6 +37,10 @@ const (
 	objectUploadPrefix     = "uploads/"
 )
 
+// errObjectDecrypt 标记解密/认证失败（可能是密文损坏或密钥不一致）。
+// 这类错误归类为 ErrCorrupt 但不自动隔离删除对象，避免错误密钥误删共享数据。
+var errObjectDecrypt = errors.New("media: object decrypt failed")
+
 type objectRecord struct {
 	Version int   `json:"version"`
 	Entry   Entry `json:"entry"`
@@ -586,7 +590,7 @@ func (s *ObjectStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, err
 		s.writeLookupIndex(ctx, "source", entry.SourceKey, hash)
 	}
 	s.touchLocal(entry)
-	s.enforcePutLimits(ctx, hash, now)
+	s.enforcePutLimits(ctx, hash)
 	return entryCopyRef(entry), nil
 }
 
@@ -594,8 +598,7 @@ func (s *ObjectStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, err
 //
 // 跨节点写入可能让单节点本地镜像暂时未超限而全局已超限；后台 GC 会兜底，
 // 但单节点/测试写入路径在每次 Put 后按本地投影检查，超限即淘汰最旧对象。
-func (s *ObjectStore) enforcePutLimits(ctx context.Context, protect string, now time.Time) {
-	_ = now
+func (s *ObjectStore) enforcePutLimits(ctx context.Context, protect string) {
 	if s.cfg.MaxBytes <= 0 && s.cfg.MaxEntries <= 0 {
 		return
 	}
@@ -620,7 +623,6 @@ func (s *ObjectStore) enforcePutLimits(ctx context.Context, protect string, now 
 	var victims []victim
 	totalBytes := int64(0)
 	totalEntries := 0
-	initial := make(map[string]struct{}, len(records))
 	for _, item := range records {
 		if ctx.Err() != nil {
 			return
@@ -643,7 +645,6 @@ func (s *ObjectStore) enforcePutLimits(ctx context.Context, protect string, now 
 		if accessObj, ok := s.accessRecord(ctx, hash); ok {
 			entry.Accessed = timeFromUnixNano(accessObj.Accessed)
 		}
-		initial[hash] = struct{}{}
 		totalBytes += entry.Size
 		totalEntries++
 		if hash != protect {
@@ -684,7 +685,6 @@ func (s *ObjectStore) enforcePutLimits(ctx context.Context, protect string, now 
 		s.mu.Unlock()
 		_ = s.backend.deleteKey(ctx, accessKeyForHash(victim.hash), "")
 	}
-	_ = initial
 }
 
 func entryCopyRef(entry Entry) Ref {
@@ -713,7 +713,10 @@ func (s *ObjectStore) fetchAndVerify(ctx context.Context, hash string, entry Ent
 	}
 	plain, err := decryptData(s.cfg.EncryptKey, raw)
 	if err != nil {
-		return nil, info, err
+		if errors.Is(err, ErrNoKey) {
+			return nil, info, err
+		}
+		return nil, info, fmt.Errorf("%w: %w", ErrCorrupt, errObjectDecrypt)
 	}
 	if HashBytes(plain) != hash {
 		return nil, info, fmt.Errorf("%w: content hash mismatch", ErrCorrupt)
@@ -785,7 +788,7 @@ func (s *ObjectStore) Get(ctx context.Context, ref Ref) ([]byte, error) {
 			s.mu.Unlock()
 			return nil, ErrNotFound
 		}
-		if errors.Is(err, ErrCorrupt) {
+		if errors.Is(err, ErrCorrupt) && !errors.Is(err, errObjectDecrypt) {
 			s.quarantine(ctx, hash, info.ETag)
 		}
 		return nil, s.fail(err)

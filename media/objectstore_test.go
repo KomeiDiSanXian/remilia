@@ -987,6 +987,29 @@ func TestObjectStoreCancellationFaultRecoveryAndLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("health propagates typed errors and recovers", func(t *testing.T) {
+		f := newFakeS3(t, "media-bucket")
+		cache := newObjectTestCache(t, f, "health", func(c *Config) { c.ObjectStoreConfig.MaxRetries = 0 })
+		var fail atomic.Bool
+		fail.Store(true)
+		f.setIntercept(func(method, key string, r *http.Request) (int, bool) {
+			if fail.Load() && method == http.MethodHead && key == "" {
+				return http.StatusServiceUnavailable, true
+			}
+			return 0, false
+		})
+		err := cache.Health(ctx)
+		if !errors.Is(err, ErrBackendUnavailable) {
+			t.Fatalf("Health during outage = %v, want ErrBackendUnavailable", err)
+		}
+		assertNoSecretLeak(t, err, f.server.URL, "media-bucket", "test-access-key", "test-secret-key")
+		fail.Store(false)
+		f.setIntercept(nil)
+		if err := cache.Health(ctx); err != nil {
+			t.Fatalf("Health after recovery: %v", err)
+		}
+	})
+
 	t.Run("repeated init close no goroutine leak", func(t *testing.T) {
 		baseline := runtime.NumGoroutine()
 		cfg := ObjectStoreConfig{
@@ -1011,4 +1034,93 @@ func TestObjectStoreCancellationFaultRecoveryAndLifecycle(t *testing.T) {
 			t.Fatalf("goroutines grew: before=%d after=%d", baseline, after)
 		}
 	})
+}
+
+// TestObjectStoreEncryptedAuthFailureTypedAndNonDestructive 验证密文损坏/密钥
+// 不一致返回 typed ErrCorrupt，但不会把可能仍有效的共享对象隔离删除。
+func TestObjectStoreEncryptedAuthFailureTypedAndNonDestructive(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeS3(t, "media-bucket")
+	key := bytes.Repeat([]byte{0x11}, 32)
+	wrongKey := bytes.Repeat([]byte{0x22}, 32)
+	cache := newObjectTestCache(t, f, "encfail", func(c *Config) { c.EncryptKey = key })
+	data := []byte("encrypted typed corruption payload")
+	ref, err := cache.Store.Put(ctx, data, Meta{MIME: "application/octet-stream"})
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	fullKey := recordFullKey("encfail", ref.Hash)
+
+	wrong := newObjectTestCache(t, f, "encfail", func(c *Config) { c.EncryptKey = wrongKey })
+	if _, err := wrong.Store.Get(ctx, ref); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Get with wrong key = %v, want ErrCorrupt", err)
+	}
+	if _, ok := f.rawObject(fullKey); !ok {
+		t.Fatal("wrong-key read destructively quarantined shared object")
+	}
+
+	obj, ok := f.rawObject(fullKey)
+	if !ok || len(obj.data) == 0 {
+		t.Fatal("encrypted record missing")
+	}
+	obj.data[len(obj.data)-1] ^= 0xff
+	f.rawPut(fullKey, obj.data, obj.meta)
+	if _, err := cache.Store.Get(ctx, ref); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Get corrupted ciphertext = %v, want ErrCorrupt", err)
+	}
+	if _, ok := f.rawObject(fullKey); !ok {
+		t.Fatal("corrupted ciphertext was destructively quarantined")
+	}
+	if cache.Stats().BackendErrors == 0 {
+		t.Fatalf("backend errors not counted: %+v", cache.Stats())
+	}
+}
+
+// TestNewCacheBackendSelection 验证公开构造入口对 backend 的大小写/空值/
+// 未知值处理与向后兼容。
+func TestNewCacheBackendSelection(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeS3(t, "media-bucket")
+	objectCfg := func() Config {
+		return Config{
+			Backend:           " OBJECT ",
+			MaxBytes:          1 << 20,
+			ObjectStoreConfig: f.objectConfig("norm"),
+		}
+	}
+	cache, err := NewCache(objectCfg())
+	if err != nil {
+		t.Fatalf("NewCache(object): %v", err)
+	}
+	defer func() { _ = cache.Close() }()
+	if kind, ok := cache.Store.(interface{ BackendKind() string }); !ok || kind.BackendKind() != "object" {
+		t.Fatalf("object backend kind missing: %T", cache.Store)
+	}
+	data := []byte("normalized backend bytes")
+	ref, err := cache.Store.Put(ctx, data, Meta{})
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got, err := cache.Store.Get(ctx, ref); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("Get = %q, %v", got, err)
+	}
+
+	emptyBackend, err := NewCache(Config{MaxBytes: 1 << 20, ObjectStoreConfig: f.objectConfig("norm2")})
+	if err != nil {
+		t.Fatalf("NewCache(empty backend + object config): %v", err)
+	}
+	_ = emptyBackend.Close()
+
+	local, err := NewCache(Config{Backend: " LOCAL ", Dir: t.TempDir(), MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("NewCache(local): %v", err)
+	}
+	if kind, ok := local.Store.(interface{ BackendKind() string }); !ok || kind.BackendKind() != "local" {
+		t.Fatalf("local backend kind missing: %T", local.Store)
+	}
+	_ = local.Close()
+
+	if _, err := NewCache(Config{Backend: "cloud", Dir: t.TempDir()}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewCache(unknown backend) = %v, want ErrInvalidConfig", err)
+	}
 }

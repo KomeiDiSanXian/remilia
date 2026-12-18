@@ -45,6 +45,9 @@ const (
 	maxObjectRetriesLimit     = 10
 	maxListKeys               = 100000
 	listPageSize              = 1000
+	// maxEncryptMirrorOverhead 是加密镜像对象（magic + GCM nonce/tag）相对明文
+	// 大小上限的额外空间；S3Backend 作为 media.Backend 镜像时需兼容密文字节。
+	maxEncryptMirrorOverhead = 64
 )
 
 // ObjectStoreConfig 是 S3 兼容对象存储配置（#432）。
@@ -235,6 +238,9 @@ func normalizeObjectStoreConfig(cfg *ObjectStoreConfig) (parsed *url.URL, basePa
 	} else {
 		cfg.Region = strings.TrimSpace(cfg.Region)
 	}
+	if !validObjectRegion(cfg.Region) {
+		return nil, "", fmt.Errorf("%w: object_store.region is invalid", ErrInvalidConfig)
+	}
 	if strings.TrimSpace(cfg.AccessKey) == "" {
 		return nil, "", fmt.Errorf("%w: object_store.access_key is required", ErrInvalidConfig)
 	}
@@ -305,6 +311,21 @@ func validBucketName(bucket string) bool {
 	return bucket != "." && bucket != ".."
 }
 
+// validObjectRegion 校验 SigV4 region 只含安全字符，防止拼接 scope 时注入分隔符。
+func validObjectRegion(region string) bool {
+	if len(region) == 0 || len(region) > 64 {
+		return false
+	}
+	for i := 0; i < len(region); i++ {
+		c := region[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func normalizeObjectPrefix(prefix string) string {
 	prefix = strings.TrimSpace(prefix)
 	prefix = strings.TrimLeft(prefix, "/")
@@ -368,6 +389,26 @@ func contentObjectKey(hash string) string {
 	return "objects/" + hash[:2] + "/" + hash[2:4] + "/" + hash
 }
 
+// rawEncryptedObject 判断是否为 FileStore 写入的 AES-GCM 密文镜像对象。
+// media.Backend 契约要求镜像按 Ref.Hash 原样保存 at-rest 字节，而密文无法再与
+// 明文 hash 比对，因此 S3Backend 对密文只校验大小、不校验 sha256，由解密层
+// (GCM 认证) 校验完整性；明文对象仍严格校验内容哈希。
+func rawEncryptedObject(data []byte) bool {
+	return bytes.HasPrefix(data, encryptMagic)
+}
+
+func (b *S3Backend) allowsRawObjectSize(data []byte) bool {
+	limit := b.cfg.MaxBytes
+	if rawEncryptedObject(data) {
+		limit += maxEncryptMirrorOverhead
+	}
+	return int64(len(data)) <= limit
+}
+
+func (b *S3Backend) rawReadLimit() int64 {
+	return b.cfg.MaxBytes + maxEncryptMirrorOverhead
+}
+
 func (b *S3Backend) objectURL(key string, query url.Values) string {
 	var path string
 	if b.cfg.VirtualHost {
@@ -400,10 +441,10 @@ func (b *S3Backend) Put(ctx context.Context, ref Ref, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) > b.cfg.MaxBytes {
+	if !b.allowsRawObjectSize(data) {
 		return b.fail(ErrTooLarge)
 	}
-	if HashBytes(data) != normalized.Hash {
+	if !rawEncryptedObject(data) && HashBytes(data) != normalized.Hash {
 		return b.fail(fmt.Errorf("%w: ref hash does not match content", ErrHashMismatch))
 	}
 	if err := b.putKey(ctx, contentObjectKey(normalized.Hash), data, nil); err != nil {
@@ -424,14 +465,14 @@ func (b *S3Backend) Get(ctx context.Context, ref Ref) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	obj, err := b.getKey(ctx, contentObjectKey(normalized.Hash), b.cfg.MaxBytes)
+	obj, err := b.getKey(ctx, contentObjectKey(normalized.Hash), b.rawReadLimit())
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(obj.Data)) > b.cfg.MaxBytes {
+	if !b.allowsRawObjectSize(obj.Data) {
 		return nil, b.fail(ErrTooLarge)
 	}
-	if HashBytes(obj.Data) != normalized.Hash {
+	if !rawEncryptedObject(obj.Data) && HashBytes(obj.Data) != normalized.Hash {
 		return nil, b.fail(fmt.Errorf("%w: stored bytes do not match sha256", ErrCorrupt))
 	}
 	return obj.Data, nil
@@ -546,7 +587,7 @@ func (b *S3Backend) Health(ctx context.Context) error {
 func (b *S3Backend) health(ctx context.Context) error {
 	_, err := b.do(ctx, http.MethodHead, "", nil, nil, nil, 0, false)
 	if errors.Is(err, ErrNotFound) {
-		return b.fail(fmt.Errorf("%w: bucket not found", ErrBackendUnavailable))
+		return b.fail(fmt.Errorf("%w: bucket not found: %w", ErrBackendUnavailable, ErrNotFound))
 	}
 	return err
 }
@@ -583,7 +624,7 @@ func (b *S3Backend) putKey(ctx context.Context, key string, data []byte, meta ma
 	if key == "" && b.prefix == "" {
 		return fmt.Errorf("%w: object key is required", ErrInvalidConfig)
 	}
-	if int64(len(data)) > b.cfg.MaxBytes {
+	if !b.allowsRawObjectSize(data) {
 		return b.fail(ErrTooLarge)
 	}
 	headers := make(map[string]string, len(meta))
@@ -607,7 +648,7 @@ func (b *S3Backend) getKey(ctx context.Context, key string, limit int64) (keyObj
 		return keyObject{}, err
 	}
 	info := objectInfoFromResponse(key, resp)
-	if int64(len(resp.body)) > b.cfg.MaxBytes {
+	if !b.allowsRawObjectSize(resp.body) {
 		return keyObject{}, b.fail(ErrTooLarge)
 	}
 	return keyObject{Data: resp.body, Info: info}, nil
@@ -868,15 +909,6 @@ func (b *S3Backend) do(ctx context.Context, method, key string, query url.Values
 				continue
 			}
 			return objectResponse{}, b.fail(lastErr)
-		case status == http.StatusTooManyRequests:
-			lastErr = fmt.Errorf("%w: HTTP %d", ErrBackendUnavailable, status)
-			if attempt+1 < attempts {
-				if sleepErr := b.backoff(ctx, attempt); sleepErr != nil {
-					return objectResponse{}, objectContextError(sleepErr)
-				}
-				continue
-			}
-			return objectResponse{}, b.fail(lastErr)
 		case status >= 300 && status < 400:
 			return objectResponse{}, b.fail(fmt.Errorf("%w: redirects are not allowed (HTTP %d)", ErrBackendProtocol, status))
 		default:
@@ -891,7 +923,9 @@ func (b *S3Backend) do(ctx context.Context, method, key string, query url.Values
 
 func retryableObjectStatus(status int) bool {
 	switch status {
-	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return true
 	default:
 		return false

@@ -288,9 +288,21 @@ type Cache struct {
 // 这是适配器/插件最常用的构造入口；只需要内容缓存时也可以分别调用 Open
 // 与 OpenUploadCache。Backend="object" 时使用 S3 兼容共享对象存储（#432）。
 func NewCache(cfg Config) (*Cache, error) {
-	if cfg.Backend == "object" || (cfg.Backend == "" && cfg.ObjectStoreConfig != nil) {
-		return openObjectCache(cfg)
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "" && cfg.ObjectStoreConfig != nil {
+		backend = "object"
 	}
+	switch backend {
+	case "", "local":
+		return openLocalCache(cfg)
+	case "object":
+		return openObjectCache(cfg)
+	default:
+		return nil, fmt.Errorf("%w: unsupported media backend %q", ErrInvalidConfig, cfg.Backend)
+	}
+}
+
+func openLocalCache(cfg Config) (*Cache, error) {
 	store, err := Open(cfg)
 	if err != nil {
 		return nil, err

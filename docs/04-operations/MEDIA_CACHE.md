@@ -258,7 +258,9 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   S3 PUT 中原子提交；只有完整对象可见，**partial upload 不会成为可见条目**。
 - 读取时重新计算 sha256：缺失返回 typed `media.ErrNotFound`（miss），内容不匹配返回
   typed `media.ErrCorrupt` 并隔离删除该记录，之后访问按 miss 处理；损坏/截断 header
-  同样归类为 `ErrCorrupt`。
+  同样归类为 `ErrCorrupt`。加密对象解密认证失败（密文损坏或节点 `encrypt_key`
+  不一致）同样返回 typed `ErrCorrupt`，但不会自动隔离删除共享对象，避免错误密钥
+  误删仍有效的数据；需先核对各节点密钥与对象存储完整性。
 - 对象体积受 `max_bytes`（明文）限制；超限返回 `ErrTooLarge`。写入/读取/List 使用
   有界缓冲与单次响应上限，避免无界内存。
 - 对象后端同样支持可选 `encrypt_key` AES-GCM；密文字节随记录对象存储，无密钥读取
@@ -278,7 +280,8 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   重新写入/由平台重新下载），切回 local 时原目录仍可继续使用。effect/outbox/spool/
   state 始终只保存 hash/URL/路径引用，不写媒体字节。
 - 程序化 API 仍可给 `media.Config.ObjectStore` 注入 `media.Backend` 作为 local 镜像
-  （兼容原有行为）；配置文件的 `media.backend: object` 使用上述共享记录布局。
+  （兼容原有行为，含 `encrypt_key` 密文镜像；`media.S3Backend` 可直接充当该镜像）；
+  配置文件的 `media.backend: object` 使用上述共享记录布局。
 
 ### 6.3 安全与错误模型
 
