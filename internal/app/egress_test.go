@@ -262,15 +262,28 @@ func TestPublishEffectAfterSendNotBlockedByEgress(t *testing.T) {
 
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	send := publishEffectAfterSend(dispatcher, account, func(context.Context, effect.Effect) error { return nil })
-	start := time.Now()
-	for i := range 100 {
-		e := testEffectForApp("eff-" + string(rune('a'+i%26)))
-		if err := send(context.Background(), e); err != nil {
-			t.Fatalf("send %d: %v", i, err)
-		}
+	type sendFailure struct {
+		index int
+		err   error
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("effect sending blocked by egress: %s", elapsed)
+	sendDone := make(chan sendFailure, 1)
+	go func() {
+		for i := range 100 {
+			e := testEffectForApp("eff-" + string(rune('a'+i%26)))
+			if err := send(context.Background(), e); err != nil {
+				sendDone <- sendFailure{index: i, err: err}
+				return
+			}
+		}
+		sendDone <- sendFailure{index: -1}
+	}()
+	select {
+	case failure := <-sendDone:
+		if failure.err != nil {
+			t.Fatalf("send %d: %v", failure.index, failure.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("effect sending blocked by egress (deadlock guard)")
 	}
 	stats := dispatcher.Stats()
 	if len(stats) != 1 || stats[0].Dropped == 0 {

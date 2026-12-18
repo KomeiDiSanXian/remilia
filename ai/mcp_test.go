@@ -17,7 +17,6 @@ type mcpTestServer struct {
 	mu      sync.Mutex
 	session string
 	sseList bool
-	delay   time.Duration
 	calls   []string
 }
 
@@ -36,11 +35,7 @@ func (s *mcpTestServer) handler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.calls = append(s.calls, req.Method)
 	session := s.session
-	delay := s.delay
 	s.mu.Unlock()
-	if delay > 0 {
-		time.Sleep(delay)
-	}
 	if req.Method == "initialize" {
 		s.mu.Lock()
 		s.session = "session-1"
@@ -195,15 +190,46 @@ func TestMCPClientSSEResponse(t *testing.T) {
 }
 
 func TestMCPClientTimeout(t *testing.T) {
-	server := &mcpTestServer{delay: 200 * time.Millisecond}
-	httpServer := httptest.NewServer(http.HandlerFunc(server.handler))
-	defer httpServer.Close()
-	client, err := NewMCPClient(MCPConfig{Name: "srv", URL: httpServer.URL, Timeout: 20 * time.Millisecond})
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(httpServer.Close)
+	t.Cleanup(releaseHandler)
+	client, err := NewMCPClient(MCPConfig{Name: "srv", URL: httpServer.URL, Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatalf("NewMCPClient: %v", err)
 	}
-	if _, err := client.Initialize(context.Background()); !errors.Is(err, ErrMCPTimeout) {
-		t.Fatalf("timeout error = %v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Initialize(ctx)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server handler did not receive request (deadlock guard)")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrMCPTimeout) {
+			t.Fatalf("timeout error = %v, want ErrMCPTimeout", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Initialize did not return after cancel (deadlock guard)")
 	}
 }
 

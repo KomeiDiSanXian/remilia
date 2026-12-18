@@ -153,7 +153,7 @@ func TestFileIdempotencyStorePutFailureAfterDirBlocked(t *testing.T) {
 	if err := os.WriteFile(dir, []byte("blocker"), 0o600); err != nil {
 		t.Fatalf("WriteFile blocker: %v", err)
 	}
-	err = store.Put(IdempotencyRecord{Key: "k", Status: http.StatusOK, Body: `{}`, CreatedAt: time.Now()})
+	err = store.Put(IdempotencyRecord{Key: "k", Status: http.StatusOK, Body: `{}`, CreatedAt: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)})
 	if err == nil || !strings.Contains(err.Error(), "control: idempotency dir") {
 		t.Fatalf("Put with blocked dir = %v, want idempotency dir error", err)
 	}

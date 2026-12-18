@@ -38,12 +38,26 @@ type LeaderConfig struct {
 type Leader struct {
 	cfg LeaderConfig
 
+	now       func() time.Time
+	newTicker func(time.Duration) (<-chan time.Time, func())
+	sleepFn   func(context.Context, time.Duration) bool
+
 	mu     sync.Mutex
 	active bool
 }
 
+type leaderHooks struct {
+	now       func() time.Time
+	newTicker func(time.Duration) (<-chan time.Time, func())
+	sleepFn   func(context.Context, time.Duration) bool
+}
+
 // NewLeader 校验配置。
 func NewLeader(cfg LeaderConfig) (*Leader, error) {
+	return newLeaderWithHooks(cfg, leaderHooks{})
+}
+
+func newLeaderWithHooks(cfg LeaderConfig, hooks leaderHooks) (*Leader, error) {
 	if cfg.Leases == nil {
 		return nil, errors.New("plugin: leader lease assigner is required")
 	}
@@ -65,7 +79,22 @@ func NewLeader(cfg LeaderConfig) (*Leader, error) {
 	if cfg.RetryInterval <= 0 {
 		cfg.RetryInterval = 2 * time.Second
 	}
-	return &Leader{cfg: cfg}, nil
+	now := hooks.now
+	if now == nil {
+		now = time.Now
+	}
+	newTicker := hooks.newTicker
+	if newTicker == nil {
+		newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+			ticker := time.NewTicker(d)
+			return ticker.C, ticker.Stop
+		}
+	}
+	sleepFn := hooks.sleepFn
+	if sleepFn == nil {
+		sleepFn = sleep
+	}
+	return &Leader{cfg: cfg, now: now, newTicker: newTicker, sleepFn: sleepFn}, nil
 }
 
 // Active 报告当前是否为 leader 且 Cluster Host 已启动。
@@ -80,14 +109,14 @@ func (l *Leader) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		held, err := l.cfg.Leases.Acquire(ctx, l.cfg.Key, l.cfg.TTL)
 		if errors.Is(err, lease.ErrHeld) {
-			if !sleep(ctx, l.cfg.RetryInterval) {
+			if !l.sleepFn(ctx, l.cfg.RetryInterval) {
 				return nil
 			}
 			continue
 		}
 		if err != nil {
 			l.report(err)
-			if !sleep(ctx, l.cfg.RetryInterval) {
+			if !l.sleepFn(ctx, l.cfg.RetryInterval) {
 				return nil
 			}
 			continue
@@ -99,7 +128,7 @@ func (l *Leader) Run(ctx context.Context) error {
 		if err != nil {
 			l.report(fmt.Errorf("plugin: leader host: %w", err))
 			_ = l.cfg.Leases.Release(ctx, held)
-			if !sleep(ctx, l.cfg.RetryInterval) {
+			if !l.sleepFn(ctx, l.cfg.RetryInterval) {
 				return nil
 			}
 			continue
@@ -124,15 +153,15 @@ func (l *Leader) Run(ctx context.Context) error {
 }
 
 func (l *Leader) renewLoop(ctx context.Context, held *lease.Lease) bool {
-	ticker := time.NewTicker(l.cfg.RenewInterval)
-	defer ticker.Stop()
+	ticks, stop := l.newTicker(l.cfg.RenewInterval)
+	defer stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-ticker.C:
+		case <-ticks:
 			next := *held
-			next.Expires = time.Now().Add(l.cfg.TTL)
+			next.Expires = l.now().Add(l.cfg.TTL)
 			if err := l.cfg.Leases.Renew(ctx, next); err != nil {
 				l.report(fmt.Errorf("plugin: leader lease lost: %w", err))
 				return true

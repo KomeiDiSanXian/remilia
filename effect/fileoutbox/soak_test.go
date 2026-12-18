@@ -28,7 +28,7 @@ func TestFileOutboxSoakBacklogAndCompactBounds(t *testing.T) {
 	var releaseOnce, startedOnce sync.Once
 	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
 	var sent atomic.Int32
-	o, err := Open(ctx, Config{
+	o, err := openWithHooks(ctx, Config{
 		Dir:             dir,
 		Workers:         1,
 		QueueSize:       6,
@@ -42,11 +42,10 @@ func TestFileOutboxSoakBacklogAndCompactBounds(t *testing.T) {
 			sent.Add(1)
 			return nil
 		},
-	})
+	}, openHooks{now: func() time.Time { return time.Unix(0, clockNS.Load()).UTC() }})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	o.now = func() time.Time { return time.Unix(0, clockNS.Load()).UTC() }
 	if err := o.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

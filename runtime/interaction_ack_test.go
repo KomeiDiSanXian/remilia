@@ -21,7 +21,7 @@ type interactionCodec struct {
 }
 
 func (c interactionCodec) Decode(d transport.Delivery) (event.Event, error) {
-	now := time.Now()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	return event.Event{
 		Schema: event.SchemaVersion, ID: "e1", DedupKey: string(d.Receipt), NativeID: "i1",
 		Tenant: "t", Platform: "p", Account: "a",
@@ -40,7 +40,8 @@ type recordingAcker struct {
 	mu        sync.Mutex
 	events    []event.Event
 	calls     int
-	delay     time.Duration
+	block     <-chan struct{}
+	started   chan<- struct{}
 	ignoreCtx bool
 	err       error
 	acked     chan struct{}
@@ -52,12 +53,18 @@ func newRecordingAcker() *recordingAcker {
 }
 
 func (a *recordingAcker) AckInteraction(ctx context.Context, ev event.Event) error {
-	if a.delay > 0 {
+	if a.started != nil {
+		select {
+		case a.started <- struct{}{}:
+		default:
+		}
+	}
+	if a.block != nil {
 		if a.ignoreCtx {
-			time.Sleep(a.delay)
+			<-a.block
 		} else {
 			select {
-			case <-time.After(a.delay):
+			case <-a.block:
 			case <-ctx.Done():
 				a.mu.Lock()
 				a.calls++
@@ -84,7 +91,12 @@ func (a *recordingAcker) snapshot() (int, []event.Event) {
 
 func newAckRuntime(t *testing.T, account identity.AccountRef, src transport.Source, codec transport.Codec, handler Handler, acker transport.InteractionAcker, timeout time.Duration, onError func(error)) *Runtime {
 	t.Helper()
-	rt, err := New(Config{
+	return newAckRuntimeWithHooks(t, account, src, codec, handler, acker, timeout, onError, runtimeHooks{})
+}
+
+func newAckRuntimeWithHooks(t *testing.T, account identity.AccountRef, src transport.Source, codec transport.Codec, handler Handler, acker transport.InteractionAcker, timeout time.Duration, onError func(error), hooks runtimeHooks) *Runtime {
+	t.Helper()
+	rt, err := newRuntimeWithHooks(Config{
 		Account:           account,
 		Sources:           []transport.Source{src},
 		Codec:             codec,
@@ -96,7 +108,7 @@ func newAckRuntime(t *testing.T, account identity.AccountRef, src transport.Sour
 		ChatQueueSize:     4,
 		DispatchQueueSize: 4,
 		OnError:           onError,
-	})
+	}, hooks)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -154,12 +166,23 @@ func TestRuntimeAcksInteractionBeforeHandler(t *testing.T) {
 func TestRuntimeAckTimeoutDoesNotBlockHandler(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	src := mock.NewSource(account)
+	block := make(chan struct{})
+	ackStarted := make(chan struct{}, 1)
 	acker := newRecordingAcker()
-	acker.delay = 300 * time.Millisecond
+	acker.block = block
+	acker.started = ackStarted
 	acker.ignoreCtx = true
 	errs := make(chan error, 4)
 	handled := make(chan struct{})
-	rt := newAckRuntime(t, account, src, interactionCodec{kind: event.KindInteraction},
+	timeoutCtxs := make(chan context.CancelFunc, 2)
+	hooks := runtimeHooks{
+		ackTimeoutCtx: func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			timeoutCtxs <- cancel
+			return ctx, cancel
+		},
+	}
+	rt := newAckRuntimeWithHooks(t, account, src, interactionCodec{kind: event.KindInteraction},
 		HandlerFunc(func(context.Context, event.Event) error {
 			close(handled)
 			return nil
@@ -168,32 +191,41 @@ func TestRuntimeAckTimeoutDoesNotBlockHandler(t *testing.T) {
 			case errs <- err:
 			default:
 			}
-		})
+		}, hooks)
 	ctx := context.Background()
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	defer rt.Stop(ctx)
-	start := time.Now()
 	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
 		t.Fatal("Push failed")
 	}
 	select {
-	case <-handled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler blocked by slow ack")
+	case cancel := <-timeoutCtxs:
+		select {
+		case <-ackStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ack did not start (deadlock guard)")
+		}
+		cancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("ack timeout context was not created (deadlock guard)")
 	}
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("handler delayed %v by slow ack", elapsed)
+	// ack 仍阻塞且忽略 ctx；超时取消后 handler 必须立即继续执行。
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler blocked by slow ack")
 	}
 	select {
 	case err := <-errs:
 		if err == nil || !strings.Contains(err.Error(), "ack interaction") {
 			t.Fatalf("reported error = %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("ack timeout was not reported")
 	}
+	close(block)
 }
 
 // TestRuntimeDoesNotAckOtherKinds 验证只有 KindInteraction 走 ACK 阶段。

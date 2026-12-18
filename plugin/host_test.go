@@ -31,6 +31,18 @@ func testManifest(name string, scope Scope, deps ...string) Manifest {
 	}
 }
 
+// manualTimeoutHook 返回可手动取消的超时 context，并把 cancel 交给测试。
+func manualTimeoutHook() (hostHooks, <-chan context.CancelFunc) {
+	cancels := make(chan context.CancelFunc, 8)
+	return hostHooks{
+		timeoutCtx: func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			cancels <- cancel
+			return ctx, cancel
+		},
+	}, cancels
+}
+
 func TestRegistryAndHostLifecycle(t *testing.T) {
 	ctx := context.Background()
 	reg := NewRegistry()
@@ -369,6 +381,7 @@ func TestActivateFailureRollsBack(t *testing.T) {
 
 func TestSetupTimeout(t *testing.T) {
 	reg := NewRegistry()
+	slowStarted := make(chan struct{})
 	var torndown int
 	if err := reg.Register(func() *Descriptor {
 		return &Descriptor{
@@ -386,6 +399,7 @@ func TestSetupTimeout(t *testing.T) {
 		return &Descriptor{
 			Manifest: testManifest("slow", ScopeAccount, "fast"),
 			Setup: func(c *Context) (any, error) {
+				close(slowStarted)
 				<-c.Ctx.Done()
 				return nil, c.Ctx.Err()
 			},
@@ -394,21 +408,42 @@ func TestSetupTimeout(t *testing.T) {
 		t.Fatalf("Register slow: %v", err)
 	}
 	acc := identityForTest()
-	h, err := NewHost(HostConfig{
+	hooks, cancels := manualTimeoutHook()
+	h, err := newHostWithHooks(HostConfig{
 		Scope:        ScopeAccount,
 		Account:      &acc,
 		Registry:     reg,
 		SetupTimeout: 20 * time.Millisecond,
-	})
+	}, hooks)
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
-	start := time.Now()
-	if err := h.Start(context.Background()); err == nil {
-		t.Fatal("expected setup timeout")
+	started := make(chan error, 1)
+	go func() { started <- h.Start(context.Background()) }()
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow setup did not start (deadlock guard)")
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("timeout took %v", elapsed)
+	select {
+	case fastCancel := <-cancels:
+		fastCancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("fast setup timeout context missing")
+	}
+	select {
+	case slowCancel := <-cancels:
+		slowCancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow setup timeout context missing")
+	}
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Fatal("expected setup timeout")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after setup timeout (deadlock guard)")
 	}
 	if torndown != 1 {
 		t.Fatalf("fast plugin teardown = %d, want 1", torndown)
@@ -841,12 +876,14 @@ func TestHostReloadDoubleFailureMarksDisabled(t *testing.T) {
 func TestSetupTimeoutLeavesNoMatchers(t *testing.T) {
 	reg := NewRegistry()
 	release := make(chan struct{})
+	started := make(chan struct{})
 	lateDone := make(chan struct{})
 	var hits atomic.Int32
 	if err := reg.Register(func() *Descriptor {
 		return &Descriptor{
 			Manifest: testManifest("slow", ScopeAccount),
 			Setup: func(c *Context) (any, error) {
+				close(started)
 				<-release
 				if c.Engine != nil {
 					c.Engine.OnCommand("group_message", "slowcmd").ID("slow/cmd").Handle(func(*engine.Context) error {
@@ -863,15 +900,34 @@ func TestSetupTimeoutLeavesNoMatchers(t *testing.T) {
 	}
 	eng := engine.New()
 	account := identityForTest()
-	h, err := NewHost(HostConfig{
+	hooks, cancels := manualTimeoutHook()
+	h, err := newHostWithHooks(HostConfig{
 		Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng,
 		SetupTimeout: 20 * time.Millisecond,
-	})
+	}, hooks)
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
-	if err := h.Start(context.Background()); err == nil {
-		t.Fatal("expected setup timeout")
+	startDone := make(chan error, 1)
+	go func() { startDone <- h.Start(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow setup did not start (deadlock guard)")
+	}
+	select {
+	case cancel := <-cancels:
+		cancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("setup timeout context missing")
+	}
+	select {
+	case err := <-startDone:
+		if err == nil {
+			t.Fatal("expected setup timeout")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after setup timeout (deadlock guard)")
 	}
 	close(release)
 	select {

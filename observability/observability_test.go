@@ -75,10 +75,12 @@ func installTestProvider(t *testing.T) (*sdktrace.TracerProvider, *tracetest.InM
 		t.Fatalf("newTracerProvider: %v", err)
 	}
 	prev := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
 	otel.SetTracerProvider(tp)
 	t.Cleanup(func() {
 		_ = tp.Shutdown(context.Background())
 		otel.SetTracerProvider(prev)
+		otel.SetTextMapPropagator(prevPropagator)
 	})
 	return tp, exp
 }

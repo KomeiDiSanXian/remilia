@@ -73,7 +73,9 @@ type Plugin struct {
 	// persistMu 串行化 Grant/Revoke 的“改内存 + 快照 + 持久化”（#265）。
 	// 没有它时并发管理员操作可能把较旧的快照后写，撤销的授权会复活。
 	persistMu sync.Mutex
-	store     state.Store
+	// persistGate 是包内测试注入的通道信号量（#402）；nil 时使用 persistMu。
+	persistGate chan struct{}
+	store       state.Store
 	// subjectStore 是租户级共享存储（#234）：usr_ 主体的授权/角色写入这里，
 	// 使同一租户的多个账号实例看到同一份数据。identity 未启用时为 nil。
 	subjectStore state.Store
@@ -581,8 +583,7 @@ func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 	if p.subjectStore == nil || !identity.IsUserID(subject) {
 		return
 	}
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+	defer p.lockPersist()()
 
 	raw, err := p.subjectStore.Get(ctx, namespace, "user:"+subject)
 	switch {
@@ -862,6 +863,16 @@ func grantMatches(have, required string) bool {
 	return false
 }
 
+// lockPersist 获取持久化串行化锁；默认使用 persistMu，测试可注入 persistGate。
+func (p *Plugin) lockPersist() func() {
+	if p.persistGate != nil {
+		p.persistGate <- struct{}{}
+		return func() { <-p.persistGate }
+	}
+	p.persistMu.Lock()
+	return p.persistMu.Unlock
+}
+
 // Grant 给用户授予权限并持久化。
 //
 // #265：persistMu 覆盖“改内存 + 快照 + Put”，保证并发 Grant/Revoke 以同一
@@ -871,8 +882,7 @@ func (p *Plugin) Grant(ctx context.Context, userID, permission string) error {
 	if permission == "" {
 		return fmt.Errorf("permission: empty permission")
 	}
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+	defer p.lockPersist()()
 
 	p.mu.Lock()
 	if p.grants == nil {
@@ -904,8 +914,7 @@ func (p *Plugin) Revoke(ctx context.Context, userID, permission string) error {
 	if permission == "" {
 		return fmt.Errorf("permission: empty permission")
 	}
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+	defer p.lockPersist()()
 
 	p.mu.Lock()
 	_, existed := p.grants[userID][permission]

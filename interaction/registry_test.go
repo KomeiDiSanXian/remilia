@@ -13,6 +13,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 )
 
+var fixedInteractionTestTime = time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
+
 func testClaim(chat, user string) Claim {
 	return Claim{Chat: chat, User: user, InteractionID: "i-" + user}
 }
@@ -22,7 +24,7 @@ func TestRegistryRegisterGetConsume(t *testing.T) {
 	ctx := context.Background()
 	rec, err := reg.Register(ctx, Record{
 		Chat: "c1", User: "u1", Payload: "a", SingleUse: true,
-		Expires: time.Now().Add(time.Minute),
+		Expires: fixedInteractionTestTime.Add(time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
@@ -52,7 +54,7 @@ func TestRegistryRegisterGetConsume(t *testing.T) {
 func TestRegistryMultiUseTokenStaysValid(t *testing.T) {
 	reg := NewRegistry(state.NewMemory())
 	ctx := context.Background()
-	rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", Expires: time.Now().Add(time.Minute)})
+	rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", Expires: fixedInteractionTestTime.Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -93,7 +95,7 @@ func TestRegistryExpiry(t *testing.T) {
 func TestRegistryWrongUserAndChat(t *testing.T) {
 	reg := NewRegistry(state.NewMemory())
 	ctx := context.Background()
-	rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", Expires: time.Now().Add(time.Minute)})
+	rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", Expires: fixedInteractionTestTime.Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -118,7 +120,7 @@ func TestRegistryUnknownAndConcurrentConsume(t *testing.T) {
 	if _, err := reg.Consume(ctx, "missing", testClaim("c1", "u1")); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("unknown = %v, want ErrUnknown", err)
 	}
-	rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: time.Now().Add(time.Minute)})
+	rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: fixedInteractionTestTime.Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -160,12 +162,12 @@ func TestRegistryPersistsAcrossRestart(t *testing.T) {
 	reg := NewRegistry(first)
 	rec, err := reg.Register(ctx, Record{
 		Chat: "c1", User: "u1", Payload: "resume", SingleUse: true,
-		Expires: time.Now().Add(time.Minute),
+		Expires: fixedInteractionTestTime.Add(time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	other, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: time.Now().Add(time.Minute)})
+	other, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: fixedInteractionTestTime.Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}

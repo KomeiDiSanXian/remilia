@@ -83,7 +83,17 @@ func TestLimiterDailyQuotaReset(t *testing.T) {
 
 func TestLimiterAcquireWaitsAndCancels(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	l, err := NewLimiter(Config{PerSecond: 1000, Burst: 1}, WithClock(func() time.Time { return now }))
+	waitEntered := make(chan time.Duration, 1)
+	l, err := NewLimiter(Config{PerSecond: 1000, Burst: 1},
+		WithClock(func() time.Time { return now }),
+		withWait(func(ctx context.Context, d time.Duration) error {
+			select {
+			case waitEntered <- d:
+			default:
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}))
 	if err != nil {
 		t.Fatalf("NewLimiter: %v", err)
 	}
@@ -91,20 +101,40 @@ func TestLimiterAcquireWaitsAndCancels(t *testing.T) {
 	if err := l.Allow(ref); err != nil {
 		t.Fatalf("Allow: %v", err)
 	}
-	// 令牌补充由真实时间驱动（clock 固定时不会前进）：Acquire 会一直等到 ctx
-	// 超时；这里验证取消路径。
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	info, err := l.Acquire(ctx, ref)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Acquire = %v, want deadline exceeded", err)
+	// 配额耗尽且时钟固定：Acquire 必须进入等待并响应显式取消，而不是依赖真实超时。
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct {
+		info WaitInfo
+		err  error
 	}
-	if !info.Wait || info.Reason != ReasonRate {
-		t.Fatalf("wait info = %+v", info)
+	done := make(chan result, 1)
+	go func() {
+		info, err := l.Acquire(ctx, ref)
+		done <- result{info: info, err: err}
+	}()
+	select {
+	case d := <-waitEntered:
+		if d <= 0 || d > time.Second {
+			t.Fatalf("wait duration = %s, want (0, 1s]", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Acquire did not enter wait (deadlock guard)")
 	}
-	// 推进时钟后 Acquire 立即成功。
+	cancel()
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("Acquire = %v, want context.Canceled", res.err)
+		}
+		if !res.info.Wait || res.info.Reason != ReasonRate {
+			t.Fatalf("wait info = %+v", res.info)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Acquire did not return after cancel (deadlock guard)")
+	}
+	// 显式推进时钟补充令牌后，下一次 Acquire 立即成功。
 	now = now.Add(time.Millisecond)
-	info, err = l.Acquire(context.Background(), ref)
+	info, err := l.Acquire(context.Background(), ref)
 	if err != nil || info.Wait {
 		t.Fatalf("Acquire after refill = %+v, %v", info, err)
 	}

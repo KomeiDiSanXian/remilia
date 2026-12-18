@@ -46,6 +46,9 @@ test('CI PR gate keeps full race suite, services, hard fmt failure and coverage 
   assert.match(testJob, /--require-services/)
   assert.match(testJob, /fail_ci_if_error: true/)
   assert.match(testJob, /pluginlint/)
+  assert.match(testJob, /Repeat deterministic timing tests \(#402\)/)
+  assert.match(testJob, /-count=20 -race -shuffle=on -timeout 300s \.\/scheduler/)
+  assert.match(testJob, /-count=20 -race -shuffle=on -timeout 300s \.\/lease\/etcdlease/)
   const conformance = jobBlock(ci, 'conformance')
   assert.match(conformance, /go test -count=1 -race -shuffle=on -timeout 120s \.\/transport\/conformance\/\.\.\./)
 

@@ -262,14 +262,15 @@ func TestQQSeqCacheBounded(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	// 注入短 TTL，验证过期条目在下一次分配时被惰性清理。
-	a.seqTTL = 20 * time.Millisecond
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
 	if got := a.nextSeq("msg-1"); got != 1 {
 		t.Fatalf("first seq = %d, want 1", got)
 	}
 	if got := a.nextSeq("msg-1"); got != 2 {
 		t.Fatalf("second seq = %d, want 2", got)
 	}
-	time.Sleep(30 * time.Millisecond)
+	now = now.Add(passiveTTL + time.Second)
 	if got := a.nextSeq("msg-2"); got != 1 {
 		t.Fatalf("new message seq = %d, want 1", got)
 	}
@@ -278,24 +279,33 @@ func TestQQSeqCacheBounded(t *testing.T) {
 	}
 
 	// 缓存达到上限时必须淘汰最旧条目，而不是继续增长。
-	a.seqTTL = time.Hour
-	a.seqs = make(map[string]*seqEntry, maxSeqEntries)
-	now := time.Now()
+	b, err := New(Config{
+		Account:   identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:     "app",
+		AppSecret: "secret",
+		Mode:      "ws",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	evictNow := now.Add(2 * passiveTTL)
+	b.now = func() time.Time { return evictNow }
 	for i := range maxSeqEntries {
-		a.seqs[fmt.Sprintf("old-%d", i)] = &seqEntry{
-			seq:     1,
-			expires: now.Add(time.Duration(i) * time.Millisecond),
-		}
+		b.nextSeq(fmt.Sprintf("old-%d", i))
+		evictNow = evictNow.Add(time.Millisecond)
 	}
-	a.nextSeq("overflow")
-	if got := a.SeqCacheSize(); got > maxSeqEntries {
+	b.nextSeq("overflow")
+	if got := b.SeqCacheSize(); got != maxSeqEntries {
+		t.Fatalf("seq cache size = %d, want %d", got, maxSeqEntries)
+	}
+	if got := b.nextSeq("old-0"); got != 1 {
+		t.Fatalf("evicted oldest seq restarted at %d, want 1", got)
+	}
+	if got := b.nextSeq("overflow"); got != 2 {
+		t.Fatalf("new entry seq = %d, want 2", got)
+	}
+	if got := b.SeqCacheSize(); got > maxSeqEntries {
 		t.Fatalf("seq cache size = %d, want <= %d", got, maxSeqEntries)
-	}
-	if _, ok := a.seqs["old-0"]; ok {
-		t.Fatal("oldest seq entry was not evicted")
-	}
-	if _, ok := a.seqs["overflow"]; !ok {
-		t.Fatal("new seq entry was not stored")
 	}
 }
 
@@ -389,7 +399,7 @@ func TestWSConnectFailsOnInvalidIntents(t *testing.T) {
 		default:
 		}
 		_ = conn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(4014, "invalid intents"), time.Now().Add(time.Second))
+			websocket.FormatCloseMessage(4014, "invalid intents"), time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC))
 	})
 	srv = httptest.NewServer(mux)
 	defer srv.Close()

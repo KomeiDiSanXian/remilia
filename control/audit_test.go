@@ -30,7 +30,8 @@ func TestFileAuditLogAppendAndQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFileAuditLog: %v", err)
 	}
-	now := time.Now().UTC()
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	events := []AuditEvent{
 		auditEvent(now.Add(-2*time.Minute), "alice", "plugin.reload", AuditResultSuccess),
 		auditEvent(now.Add(-time.Minute), "bob", "plugin.disable", AuditResultConflict),
@@ -95,7 +96,8 @@ func TestFileAuditLogSkipsMalformedLines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFileAuditLog: %v", err)
 	}
-	if err := store.Append(auditEvent(time.Now().UTC(), "alice", "plugin.reload", AuditResultSuccess)); err != nil {
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Append(auditEvent(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), "alice", "plugin.reload", AuditResultSuccess)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -114,7 +116,7 @@ func TestFileAuditLogSkipsMalformedLines(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Append(auditEvent(time.Now().UTC(), "bob", "job.run", AuditResultFailure)); err != nil {
+	if err := store.Append(auditEvent(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), "bob", "job.run", AuditResultFailure)); err != nil {
 		t.Fatalf("Append after reopen: %v", err)
 	}
 	events, err := store.Query(AuditFilter{})
@@ -181,7 +183,7 @@ func TestAuditQueryEndpointFilters(t *testing.T) {
 	if got := query("actor=operator-bot&limit=1"); len(got.Events) != 1 {
 		t.Fatalf("limit events = %d", len(got.Events))
 	}
-	future := time.Now().Add(time.Hour).Format(time.RFC3339)
+	future := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	if got := query("since=" + url.QueryEscape(future)); len(got.Events) != 0 {
 		t.Fatalf("future since events = %d", len(got.Events))
 	}
@@ -208,14 +210,15 @@ func TestFileAuditLogSurvivesRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFileAuditLog: %v", err)
 	}
-	if err := store.Append(auditEvent(time.Now().UTC(), "alice", "plugin.reload", AuditResultSuccess)); err != nil {
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Append(auditEvent(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), "alice", "plugin.reload", AuditResultSuccess)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	// 模拟 logrotate：重命名旧文件后，下一条记录应写入新文件而不是旧 inode。
 	if err := os.Rename(path, path+".1"); err != nil {
 		t.Fatalf("Rename: %v", err)
 	}
-	if err := store.Append(auditEvent(time.Now().UTC(), "bob", "job.run", AuditResultFailure)); err != nil {
+	if err := store.Append(auditEvent(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), "bob", "job.run", AuditResultFailure)); err != nil {
 		t.Fatalf("Append after rotation: %v", err)
 	}
 	events, err := store.Query(AuditFilter{})

@@ -35,7 +35,9 @@ type ManagerConfig struct {
 
 // AccountManager 负责账号租约与运行时启停。
 type AccountManager struct {
-	cfg ManagerConfig
+	cfg       ManagerConfig
+	now       func() time.Time
+	newTicker func(time.Duration) (<-chan time.Time, func())
 
 	mu       sync.Mutex
 	entries  map[string]*accountEntry
@@ -68,8 +70,22 @@ type accountEntry struct {
 	drainErr      string
 }
 
+type managerHooks struct {
+	now       func() time.Time
+	newTicker func(time.Duration) (<-chan time.Time, func())
+}
+
+func defaultManagerTicker(d time.Duration) (<-chan time.Time, func()) {
+	ticker := time.NewTicker(d)
+	return ticker.C, ticker.Stop
+}
+
 // NewAccountManager 创建账号管理器。
 func NewAccountManager(cfg ManagerConfig) (*AccountManager, error) {
+	return newAccountManagerWithHooks(cfg, managerHooks{})
+}
+
+func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*AccountManager, error) {
 	if cfg.Leases == nil {
 		return nil, errors.New("runtime: lease assigner is required")
 	}
@@ -94,8 +110,18 @@ func NewAccountManager(cfg ManagerConfig) (*AccountManager, error) {
 	if cfg.Placement.Capacity < 0 {
 		return nil, errors.New("runtime: placement capacity must be >= 0")
 	}
+	now := hooks.now
+	if now == nil {
+		now = time.Now
+	}
+	newTicker := hooks.newTicker
+	if newTicker == nil {
+		newTicker = defaultManagerTicker
+	}
 	return &AccountManager{
 		cfg:          cfg,
+		now:          now,
+		newTicker:    newTicker,
 		entries:      make(map[string]*accountEntry),
 		desired:      make(map[string]identity.AccountRef),
 		prepared:     make(map[string]*Runtime),
@@ -321,15 +347,15 @@ func (m *AccountManager) startOne(ctx context.Context, account identity.AccountR
 
 func (m *AccountManager) renewLoop(ctx context.Context, entry *accountEntry) {
 	defer m.renewWG.Done()
-	ticker := time.NewTicker(m.cfg.RenewInterval)
-	defer ticker.Stop()
+	ticks, stop := m.newTicker(m.cfg.RenewInterval)
+	defer stop()
 	key := entry.account.Key()
 	var failingSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 		}
 		m.mu.Lock()
 		if m.entries[key] != entry {
@@ -338,12 +364,12 @@ func (m *AccountManager) renewLoop(ctx context.Context, entry *accountEntry) {
 		}
 		l := entry.lease
 		m.mu.Unlock()
-		l.Expires = time.Now().Add(m.cfg.LeaseTTL)
+		l.Expires = m.now().Add(m.cfg.LeaseTTL)
 		if err := m.cfg.Leases.Renew(ctx, l); err != nil {
 			if failingSince.IsZero() {
-				failingSince = time.Now()
+				failingSince = m.now()
 			}
-			if time.Since(failingSince) >= m.cfg.SelfFenceGrace {
+			if m.now().Sub(failingSince) >= m.cfg.SelfFenceGrace {
 				m.failAccount(key, entry, err)
 				return
 			}

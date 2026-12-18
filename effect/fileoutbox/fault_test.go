@@ -16,6 +16,8 @@ import (
 
 var outboxENOSPC = errors.New("inject ENOSPC: no space left on device")
 
+var outboxCrashBaseTime = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
 // faultFile 包装真实日志文件，按测试需要注入短写、sync 失败或崩溃阻塞。
 type faultFile struct {
 	logFile
@@ -341,26 +343,36 @@ func TestOutboxFaultCompactionFailuresPreserveLogAndRetry(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()
-			o, err := Open(ctx, Config{
+			base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+			var clockMu sync.Mutex
+			clock := base
+			now := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return clock
+			}
+			var hookMu sync.Mutex
+			var failOp string
+			hook := func(got string) error {
+				hookMu.Lock()
+				defer hookMu.Unlock()
+				if failOp != "" && got == failOp {
+					return outboxENOSPC
+				}
+				return nil
+			}
+			o, err := openWithHooks(ctx, Config{
 				Dir:             dir,
 				Workers:         1,
 				DoneRetention:   time.Hour,
 				CompactMinBytes: 1,
 				CompactInterval: time.Millisecond,
 				Send:            func(context.Context, effect.Effect) error { return nil },
-			})
+			}, openHooks{now: now, hook: hook})
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
 			t.Cleanup(func() { _ = o.Close(context.Background()) })
-			base := time.Now()
-			var clockMu sync.Mutex
-			clock := base
-			o.now = func() time.Time {
-				clockMu.Lock()
-				defer clockMu.Unlock()
-				return clock
-			}
 			if err := o.Start(ctx); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
@@ -374,14 +386,9 @@ func TestOutboxFaultCompactionFailuresPreserveLogAndRetry(t *testing.T) {
 			clock = base.Add(2 * time.Hour)
 			clockMu.Unlock()
 
-			o.mu.Lock()
-			o.hook = func(got string) error {
-				if got == op {
-					return outboxENOSPC
-				}
-				return nil
-			}
-			o.mu.Unlock()
+			hookMu.Lock()
+			failOp = op
+			hookMu.Unlock()
 			if err := o.compactIfNeeded(); !errors.Is(err, outboxENOSPC) {
 				t.Fatalf("compactIfNeeded error = %v, want ENOSPC via %s", err, op)
 			}
@@ -393,9 +400,9 @@ func TestOutboxFaultCompactionFailuresPreserveLogAndRetry(t *testing.T) {
 				t.Fatalf("old log corrupted after %s: %+v", op, frames)
 			}
 
-			o.mu.Lock()
-			o.hook = nil
-			o.mu.Unlock()
+			hookMu.Lock()
+			failOp = ""
+			hookMu.Unlock()
 			if err := o.Enqueue(ctx, eff("new", "s")); err != nil {
 				t.Fatalf("Enqueue new after compaction failure: %v", err)
 			}
@@ -500,13 +507,29 @@ func TestOutboxCrashHelper(t *testing.T) {
 		close(releaseSend)
 		blockOutboxForever()
 	case "compact_replace":
-		o, err := Open(ctx, Config{
+		var clockMu sync.Mutex
+		base := outboxCrashBaseTime
+		clock := base
+		o, err := openWithHooks(ctx, Config{
 			Dir:             dir,
 			Workers:         1,
 			DoneRetention:   time.Hour,
 			CompactMinBytes: 1,
 			CompactInterval: time.Millisecond,
 			Send:            func(context.Context, effect.Effect) error { return nil },
+		}, openHooks{
+			now: func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return clock
+			},
+			hook: func(op string) error {
+				if op == "compact.replace" {
+					signalOutboxReady(t, ready)
+					blockOutboxForever()
+				}
+				return nil
+			},
 		})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -520,17 +543,9 @@ func TestOutboxCrashHelper(t *testing.T) {
 		if err := o.WaitIdle(ctx); err != nil {
 			t.Fatalf("WaitIdle: %v", err)
 		}
-		future := time.Now().Add(2 * time.Hour)
-		o.now = func() time.Time { return future }
-		o.mu.Lock()
-		o.hook = func(op string) error {
-			if op == "compact.replace" {
-				signalOutboxReady(t, ready)
-				blockOutboxForever()
-			}
-			return nil
-		}
-		o.mu.Unlock()
+		clockMu.Lock()
+		clock = base.Add(2 * time.Hour)
+		clockMu.Unlock()
 		if err := o.compactIfNeeded(); err == nil {
 			t.Fatal("blocked compaction unexpectedly returned nil")
 		}
@@ -719,7 +734,9 @@ func TestOutboxPortableCrashDuringCompactionPreservesLog(t *testing.T) {
 	if files := tempCompactFiles(t, dir); len(files) == 0 {
 		t.Fatal("expected stale compact temp to exist before Open cleanup")
 	}
-	o, err := Open(ctx, Config{Dir: dir, Send: func(context.Context, effect.Effect) error { return nil }})
+	o, err := openWithHooks(ctx, Config{Dir: dir, Send: func(context.Context, effect.Effect) error { return nil }}, openHooks{
+		now: func() time.Time { return outboxCrashBaseTime },
+	})
 	if err != nil {
 		t.Fatalf("Open after compaction crash: %v", err)
 	}

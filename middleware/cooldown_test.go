@@ -146,11 +146,13 @@ func TestCooldownRejectsNonPositiveTTL(t *testing.T) {
 }
 
 func TestCooldownExpires(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	store := state.NewMemoryWithClock(func() time.Time { return now })
 	eng := engine.New()
 	var runs int
 	eng.OnCommand(event.KindGroupMessage, "x").
 		ID("x").
-		Use(Cooldown(state.NewMemory(), 20*time.Millisecond)).
+		Use(Cooldown(store, 20*time.Millisecond)).
 		Handle(func(*engine.Context) error {
 			runs++
 			return nil
@@ -159,7 +161,7 @@ func TestCooldownExpires(t *testing.T) {
 	if err := eng.Process(ctx, ev("u", "/x")); err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
+	now = now.Add(20 * time.Millisecond)
 	if err := eng.Process(ctx, ev("u", "/x")); err != nil {
 		t.Fatalf("second: %v", err)
 	}

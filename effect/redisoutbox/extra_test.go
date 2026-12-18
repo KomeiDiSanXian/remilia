@@ -382,7 +382,6 @@ func TestRedisOutboxFairDiscoveryPagination(t *testing.T) {
 		Workers: 1,
 		Fair:    &qos.ShardPolicy{MaxBatch: 1},
 	})
-	o.ctx = context.Background()
 	const total = 150
 	z := make([]redis.Z, 0, total)
 	for i := range total {
@@ -391,7 +390,7 @@ func TestRedisOutboxFairDiscoveryPagination(t *testing.T) {
 	if err := client.ZAdd(ctx, o.prefix+"active", z...).Err(); err != nil {
 		t.Fatalf("ZAdd active: %v", err)
 	}
-	now := time.Now()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	pageSize := int64(64) // min(max(Workers(1)*8, 64), 512)
 	if size := min(max(int64(o.cfg.Workers*8), int64(dispatchPageMin)), int64(dispatchPageMax)); size != pageSize {
 		pageSize = size

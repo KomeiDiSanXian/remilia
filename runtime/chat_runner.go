@@ -102,6 +102,9 @@ type ChatRunnerSet struct {
 
 	// afterPop 仅用于测试在“弹出事件后、调用 invoke 前”同步（#389）；生产为 nil。
 	afterPop func()
+	// onSubmitWait/onWaitIdle 是包内测试观察点；生产为 nil。
+	onSubmitWait func()
+	onWaitIdle   func()
 }
 
 // pendingEvent 保留入队时的 context，使 trace/日志等 value 能跨 worker 传播。
@@ -207,6 +210,9 @@ func (s *ChatRunnerSet) SubmitWaitClass(ctx context.Context, class qos.Class, e 
 		err := s.SubmitClass(ctx, class, e)
 		if err != ErrQueueFull {
 			return err
+		}
+		if s.onSubmitWait != nil {
+			s.onSubmitWait()
 		}
 		select {
 		case <-ctx.Done():
@@ -367,12 +373,17 @@ func (s *ChatRunnerSet) WaitIdle(ctx context.Context) error {
 	defer stop()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	notified := false
 	for {
 		if s.pendingLocked() == 0 {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !notified && s.onWaitIdle != nil {
+			notified = true
+			s.onWaitIdle()
 		}
 		s.cond.Wait()
 	}

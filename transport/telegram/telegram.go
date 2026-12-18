@@ -78,6 +78,9 @@ type Adapter struct {
 	retryMax  time.Duration
 	lastErr   error
 	lastErrAt time.Time
+	// now 是包内测试可替换时钟；生产为 nil 时使用 time.Now。
+	// #402：until_date 编码依赖固定时钟验证，生产语义不变。
+	now func() time.Time
 }
 
 // New 校验配置并创建适配器。
@@ -821,7 +824,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		params["user_id"] = strings.TrimSpace(e.Target)
 		params["permissions"] = map[string]any{"can_send_messages": false}
 		if e.Message.Duration > 0 {
-			params["until_date"] = time.Now().Add(e.Message.Duration).Unix()
+			params["until_date"] = a.timeNow().Add(e.Message.Duration).Unix()
 		}
 	case effect.ActionKick:
 		if !e.Chat.IsGroup {
@@ -843,9 +846,9 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		case e.Message.Ban && duration <= 0:
 			// 永久封禁：不设置 until_date。
 		case duration <= 0:
-			params["until_date"] = time.Now().Add(time.Minute).Unix()
+			params["until_date"] = a.timeNow().Add(time.Minute).Unix()
 		default:
-			params["until_date"] = time.Now().Add(duration).Unix()
+			params["until_date"] = a.timeNow().Add(duration).Unix()
 		}
 	default:
 		return transport.RawCommand{}, fmt.Errorf("%w: telegram: unsupported action %s", transport.ErrNotSupported, e.Action)
@@ -1248,4 +1251,11 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MultiMedia:    false,
 		Buttons:       true,
 	}
+}
+
+func (a *Adapter) timeNow() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }

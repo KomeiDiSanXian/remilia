@@ -21,7 +21,7 @@ import (
 
 // emitEventFor 构造“发送按钮时”的事件，用于绑定 token。
 func emitEventFor(platform, chat, user string) event.Event {
-	now := time.Now()
+	now := fixedInteractionTestTime
 	return event.Event{
 		Schema: event.SchemaVersion, ID: "emit", DedupKey: "emit",
 		Tenant: "t", Platform: platform, Account: "1",

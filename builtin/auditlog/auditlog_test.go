@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,7 +25,31 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
+var fixedAuditTestNow = time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
+
 type emitter struct{ texts []string }
+
+type manualRetentionTicker struct {
+	ticks   chan time.Time
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func newManualRetentionTicker() *manualRetentionTicker {
+	return &manualRetentionTicker{ticks: make(chan time.Time, 8), stopped: make(chan struct{})}
+}
+
+func (m *manualRetentionTicker) source(time.Duration) (<-chan time.Time, func()) {
+	return m.ticks, func() { m.once.Do(func() { close(m.stopped) }) }
+}
+
+func (m *manualRetentionTicker) Tick() {
+	m.ticks <- time.Time{}
+}
+
+func (m *manualRetentionTicker) Stopped() <-chan struct{} {
+	return m.stopped
+}
 
 func (e *emitter) Emit(_ context.Context, eff effect.Effect) error {
 	for _, seg := range eff.Message.Segments {
@@ -90,7 +115,9 @@ func newTestEnv(t *testing.T, cfg map[string]any) *testEnv {
 	if !ok {
 		t.Fatal("auditlog instance missing")
 	}
-	return &testEnv{engine: eng, host: h, plugin: inst.(*Plugin)}
+	p := inst.(*Plugin)
+	p.now = func() time.Time { return fixedAuditTestNow }
+	return &testEnv{engine: eng, host: h, plugin: p}
 }
 
 func (e *testEnv) process(t *testing.T, text string) *emitter {
@@ -152,7 +179,7 @@ func TestAuditWritesCommands(t *testing.T) {
 
 func TestAuditSearchByUserActionTimeKeyword(t *testing.T) {
 	env := newTestEnv(t, nil)
-	now := time.Now().UTC().Add(-time.Hour)
+	now := fixedAuditTestNow.UTC().Add(-time.Hour)
 	records := []Record{
 		{Time: now, UserID: "u1", ChatID: "g1", Action: "permission.grant", Content: "/perm grant u2 admin"},
 		{Time: now.Add(time.Hour), UserID: "u2", ChatID: "g1", Action: "command", Content: "/ping"},
@@ -228,7 +255,7 @@ func TestAuditSearchByUserActionTimeKeyword(t *testing.T) {
 
 func TestAuditRecentLimitAndStats(t *testing.T) {
 	env := newTestEnv(t, nil)
-	now := time.Now().UTC().Add(-time.Hour)
+	now := fixedAuditTestNow.UTC().Add(-time.Hour)
 	for i := range 5 {
 		env.audit(t, Record{
 			Time:    now.Add(time.Duration(i) * time.Minute),
@@ -280,7 +307,7 @@ func TestAuditRetentionSQLite(t *testing.T) {
 	dir := t.TempDir()
 	env := newTestEnv(t, map[string]any{"dir": dir, "retention_days": 7})
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := fixedAuditTestNow.UTC()
 	env.audit(t, Record{Time: now.AddDate(0, 0, -30), UserID: "old", Action: "command", Content: "/old"})
 	env.audit(t, Record{Time: now, UserID: "new", Action: "command", Content: "/new"})
 
@@ -306,7 +333,7 @@ func TestAuditRetentionSQLite(t *testing.T) {
 func TestAuditRetentionJSONL(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
-	now := time.Now().UTC()
+	now := fixedAuditTestNow.UTC()
 	oldLine := mustMarshalLine(t, Record{Time: now.AddDate(0, 0, -30), UserID: "old", Action: "command", Content: "/old"})
 	newLine := mustMarshalLine(t, Record{Time: now, UserID: "new", Action: "command", Content: "/new"})
 	if err := os.WriteFile(path, []byte(oldLine+newLine), 0o600); err != nil {
@@ -342,9 +369,9 @@ func TestAuditJSONLLegacyTail(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
 	legacy := fmt.Sprintf(`{"time":%q,"event_id":"e1","chat_id":"g","user_id":"u","kind":"group_message","text":"/legacy"}`,
-		time.Now().UTC().Add(-time.Hour).Format(time.RFC3339))
+		fixedAuditTestNow.UTC().Add(-time.Hour).Format(time.RFC3339))
 	fresh := mustMarshalLine(t, Record{
-		Time: time.Now().UTC(), UserID: "u2", ChatID: "g", Action: "permission.grant", Content: "/perm grant u3 admin",
+		Time: fixedAuditTestNow.UTC(), UserID: "u2", ChatID: "g", Action: "permission.grant", Content: "/perm grant u3 admin",
 	})
 	if err := os.WriteFile(path, []byte(legacy+"\n"+fresh), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
@@ -375,7 +402,7 @@ func TestAuditJSONLLegacyTail(t *testing.T) {
 func TestAuditLogAdoptsExistingJSONLWhenNoBackendConfigured(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
-	now := time.Now().UTC()
+	now := fixedAuditTestNow.UTC()
 	legacy := fmt.Sprintf(`{"time":%q,"event_id":"e1","chat_id":"g","user_id":"u","kind":"group_message","text":"/legacy"}`,
 		now.Add(-2*time.Hour).Format(time.RFC3339))
 	fresh := mustMarshalLine(t, Record{
@@ -456,7 +483,7 @@ func TestAuditExplicitSQLiteIgnoresLegacyJSONLAdoption(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
 	line := mustMarshalLine(t, Record{
-		Time: time.Now().UTC().Add(-time.Hour), UserID: "u", Action: ActionCommand, Content: "/legacy",
+		Time: fixedAuditTestNow.UTC().Add(-time.Hour), UserID: "u", Action: ActionCommand, Content: "/legacy",
 	})
 	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
 		t.Fatalf("write legacy audit.jsonl: %v", err)
@@ -522,7 +549,7 @@ func TestAuditRestartPersistenceSQLite(t *testing.T) {
 func TestAuditExportFile(t *testing.T) {
 	dir := t.TempDir()
 	env := newTestEnv(t, map[string]any{"dir": dir})
-	now := time.Now().UTC().Add(-time.Minute)
+	now := fixedAuditTestNow.UTC().Add(-time.Minute)
 	for i := range 3 {
 		env.audit(t, Record{
 			Time: now.Add(time.Duration(i) * time.Second), UserID: "u1", ChatID: "g1",
@@ -566,7 +593,7 @@ func TestAuditExportFile(t *testing.T) {
 func TestLogsCommands(t *testing.T) {
 	dir := t.TempDir()
 	env := newTestEnv(t, map[string]any{"dir": dir})
-	now := time.Now().UTC().Add(-time.Minute)
+	now := fixedAuditTestNow.UTC().Add(-time.Minute)
 	env.audit(t, Record{Time: now, UserID: "u1", ChatID: "g1", Action: "permission.grant", Content: "/perm grant u2 admin"})
 	env.audit(t, Record{Time: now.Add(time.Second), UserID: "u2", ChatID: "g1", Action: "command", Content: "/ping"})
 
@@ -678,7 +705,7 @@ func TestAuditCloseIsIdempotent(t *testing.T) {
 // TestAuditTailHonorsCount 覆盖 #285：/audit tail N 必须使用 N，而不是固定 20。
 func TestAuditTailHonorsCount(t *testing.T) {
 	env := newTestEnv(t, nil)
-	now := time.Now().UTC().Add(-time.Minute)
+	now := fixedAuditTestNow.UTC().Add(-time.Minute)
 	for i := range 5 {
 		env.audit(t, Record{
 			Time: now.Add(time.Duration(i) * time.Second), UserID: "u1", ChatID: "g1",
@@ -700,8 +727,9 @@ func TestAuditRetentionRunsPeriodically(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newJSONLStore: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	for _, rec := range []Record{
 		{Time: now.AddDate(0, 0, -10), UserID: "u1", Action: "command", Content: "old"},
 		{Time: now, UserID: "u1", Action: "command", Content: "keep"},
@@ -710,29 +738,27 @@ func TestAuditRetentionRunsPeriodically(t *testing.T) {
 			t.Fatalf("Append: %v", err)
 		}
 	}
+	ticker := newManualRetentionTicker()
 	p := &Plugin{
 		backend:           backendJSONL,
 		dir:               dir,
 		retention:         1,
-		retentionInterval: 5 * time.Millisecond,
-		now:               time.Now,
+		retentionInterval: time.Hour,
+		now:               func() time.Time { return now },
 		logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		store:             store,
+		newTicker:         ticker.source,
 	}
 	ran := make(chan struct{}, 1)
-	p.onRetention = func() {
-		select {
-		case ran <- struct{}{}:
-		default:
-		}
-	}
+	p.onRetention = func() { ran <- struct{}{} }
 	p.startRetention(ctx)
 	t.Cleanup(func() { _ = p.Close() })
 
+	ticker.Tick()
 	select {
 	case <-ran:
-	case <-time.After(3 * time.Second):
-		t.Fatal("periodic retention did not run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("periodic retention did not run (deadlock guard)")
 	}
 	recs, err := store.Recent(ctx, 10)
 	if err != nil {
@@ -740,6 +766,20 @@ func TestAuditRetentionRunsPeriodically(t *testing.T) {
 	}
 	if len(recs) != 1 || recs[0].Content != "keep" {
 		t.Fatalf("records after periodic retention = %+v", recs)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-ticker.Stopped():
+	case <-time.After(5 * time.Second):
+		t.Fatal("retention ticker was not stopped")
+	}
+	ticker.Tick()
+	select {
+	case <-ran:
+		t.Fatal("retention loop ran after Close")
+	default:
 	}
 }
 
@@ -801,7 +841,7 @@ func TestAuditCaptureStoreFailureDoesNotFailEvent(t *testing.T) {
 				backend:   backendSQLite,
 				dir:       t.TempDir(),
 				retention: defaultRetentionDays,
-				now:       time.Now,
+				now:       func() time.Time { return fixedAuditTestNow },
 				logger:    logger,
 				store:     store,
 				engine:    eng,

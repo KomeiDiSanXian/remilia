@@ -425,8 +425,8 @@ func TestGraphCorruptStoredRecordsAndCodeStore(t *testing.T) {
 		Platform:  "qq",
 		Account:   "10001",
 		UID:       "",
-		CreatedAt: time.Now().UTC(),
-		Expires:   time.Now().Add(time.Minute).UTC(),
+		CreatedAt: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC),
+		Expires:   time.Date(2099, 1, 1, 12, 1, 0, 0, time.UTC),
 	})
 	if err != nil {
 		t.Fatalf("marshal bad code: %v", err)

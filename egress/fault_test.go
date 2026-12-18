@@ -284,7 +284,7 @@ func TestDispatcherCapsRetryAfterHTTPDate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		if attempts.Add(1) == 1 {
-			w.Header().Set("Retry-After", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
+			w.Header().Set("Retry-After", time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC).Format(http.TimeFormat))
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}

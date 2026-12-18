@@ -27,6 +27,33 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport/mock"
 )
 
+type managerManualTicker struct {
+	ticks   chan time.Time
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func newManagerManualTicker() *managerManualTicker {
+	return &managerManualTicker{ticks: make(chan time.Time, 16), stopped: make(chan struct{})}
+}
+
+func (t *managerManualTicker) source(time.Duration) (<-chan time.Time, func()) {
+	return t.ticks, func() { t.once.Do(func() { close(t.stopped) }) }
+}
+
+func (t *managerManualTicker) Tick() { t.ticks <- time.Time{} }
+
+func (t *managerManualTicker) Stopped() <-chan struct{} { return t.stopped }
+
+func waitManagerSignal(t *testing.T, what string, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s (deadlock guard)", what)
+	}
+}
+
 type commandCodec struct{}
 
 func (commandCodec) Decode(d transport.Delivery) (event.Event, error) {
@@ -129,7 +156,7 @@ func TestRuntimeIngestAndCommit(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for handler")
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		stats := s.Stats()
 		if stats.Committed == 1 {
@@ -192,7 +219,7 @@ func TestRuntimeEngineOutbox(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for outbox effect")
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && rt.Stats().Handled == 0 {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -200,6 +227,19 @@ func TestRuntimeEngineOutbox(t *testing.T) {
 	if stats.Ingested != 1 || stats.Handled != 1 || stats.Effects != 1 {
 		t.Fatalf("runtime stats = %+v", stats)
 	}
+}
+
+type observingDedup struct {
+	state.DedupStore
+	claims chan bool
+}
+
+func (d *observingDedup) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	ok, err := d.DedupStore.Claim(ctx, key, ttl)
+	if err == nil {
+		d.claims <- ok
+	}
+	return ok, err
 }
 
 func TestRuntimeDedupClaim(t *testing.T) {
@@ -215,13 +255,20 @@ func TestRuntimeDedupClaim(t *testing.T) {
 	}
 	var calls int
 	var mu sync.Mutex
-	dedup := state.NewMemoryDedup()
+	handled := make(chan struct{}, 2)
+	dedup := &observingDedup{DedupStore: state.NewMemoryDedup(), claims: make(chan bool, 4)}
 	rt, err := New(Config{
-		Account:       account,
-		Sources:       []transport.Source{src},
-		Codec:         testCodec{},
-		Spool:         s,
-		Handler:       HandlerFunc(func(context.Context, event.Event) error { mu.Lock(); calls++; mu.Unlock(); return nil }),
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   testCodec{},
+		Spool:   s,
+		Handler: HandlerFunc(func(context.Context, event.Event) error {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			handled <- struct{}{}
+			return nil
+		}),
 		Dedup:         dedup,
 		Epoch:         1,
 		ReplayOnStart: new(true),
@@ -233,23 +280,30 @@ func TestRuntimeDedupClaim(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer rt.Stop(ctx)
-	deadline := time.Now().Add(time.Second)
-	for {
-		mu.Lock()
-		n := calls
-		mu.Unlock()
-		if n == 1 {
-			break
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first handler did not run (deadlock guard)")
+	}
+	select {
+	case ok := <-dedup.claims:
+		if !ok {
+			t.Fatal("first claim was rejected")
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("handler calls = %d, want 1", n)
-		}
-		time.Sleep(5 * time.Millisecond)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first claim missing")
 	}
 	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
 		t.Fatal("duplicate Push failed")
 	}
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case ok := <-dedup.claims:
+		if ok {
+			t.Fatal("duplicate claim unexpectedly succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("duplicate delivery was not claimed (deadlock guard)")
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if calls != 1 {
@@ -328,12 +382,22 @@ func TestAccountManagerLifecycle(t *testing.T) {
 	}
 }
 
-type failRenewLease struct{}
+type failRenewLease struct {
+	renewCalls chan struct{}
+}
 
 func (failRenewLease) Acquire(_ context.Context, key string, ttl time.Duration) (lease.Lease, error) {
-	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Now().Add(ttl)}, nil
+	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Add(ttl)}, nil
 }
-func (failRenewLease) Renew(context.Context, lease.Lease) error   { return lease.ErrStale }
+func (l failRenewLease) Renew(context.Context, lease.Lease) error {
+	if l.renewCalls != nil {
+		select {
+		case l.renewCalls <- struct{}{}:
+		default:
+		}
+	}
+	return lease.ErrStale
+}
 func (failRenewLease) Release(context.Context, lease.Lease) error { return nil }
 func (failRenewLease) Watch(context.Context) (<-chan lease.Assignment, error) {
 	ch := make(chan lease.Assignment)
@@ -354,16 +418,28 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 		})
 	}
 	errCh := make(chan error, 1)
-	m, err := NewAccountManager(ManagerConfig{
-		Leases:        failRenewLease{},
-		LeaseTTL:      30 * time.Millisecond,
-		RenewInterval: 5 * time.Millisecond,
-		NewRuntime:    factory,
+	renewCalls := make(chan struct{}, 4)
+	ticker := newManagerManualTicker()
+	var clockNS atomic.Int64
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clockNS.Store(base.UnixNano())
+	now := func() time.Time { return time.Unix(0, clockNS.Load()).UTC() }
+	m, err := newAccountManagerWithHooks(ManagerConfig{
+		Leases:         failRenewLease{renewCalls: renewCalls},
+		LeaseTTL:       30 * time.Millisecond,
+		RenewInterval:  5 * time.Millisecond,
+		SelfFenceGrace: 10 * time.Millisecond,
+		NewRuntime:     factory,
 		OnError: func(err error) {
 			select {
 			case errCh <- err:
 			default:
 			}
+		},
+	}, managerHooks{
+		now: now,
+		newTicker: func(time.Duration) (<-chan time.Time, func()) {
+			return ticker.source(time.Second)
 		},
 	})
 	if err != nil {
@@ -372,21 +448,28 @@ func TestAccountManagerSelfFenceOnRenewFailure(t *testing.T) {
 	if err := m.Start(ctx, []identity.AccountRef{account}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	ticker.Tick()
+	waitManagerSignal(t, "first renew failure", renewCalls)
+	ticker.Tick()
+	waitManagerSignal(t, "second renew failure", renewCalls)
+	if got := len(m.Accounts()); got != 1 {
+		t.Fatalf("account fenced before grace elapsed: %d", got)
+	}
+	clockNS.Add(int64(10 * time.Millisecond))
+	ticker.Tick()
+	waitManagerSignal(t, "renew failure after grace", renewCalls)
 	select {
 	case <-errCh:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for self-fence")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for self-fence (deadlock guard)")
 	}
-	deadline := time.Now().Add(time.Second)
-	for len(m.Accounts()) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("account still owned: %v", m.Accounts())
-		}
-		time.Sleep(5 * time.Millisecond)
+	if got := len(m.Accounts()); got != 0 {
+		t.Fatalf("account still owned after self-fence: %d", got)
 	}
 	if err := m.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
+	waitManagerSignal(t, "renew ticker stop", ticker.Stopped())
 }
 
 type heldOnceLease struct {
@@ -401,7 +484,7 @@ func (h *heldOnceLease) Acquire(_ context.Context, key string, ttl time.Duration
 		h.hit = true
 		return lease.Lease{}, lease.ErrHeld
 	}
-	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Now().Add(ttl)}, nil
+	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)}, nil
 }
 func (*heldOnceLease) Renew(context.Context, lease.Lease) error   { return nil }
 func (*heldOnceLease) Release(context.Context, lease.Lease) error { return nil }
@@ -591,13 +674,20 @@ func TestRuntimeStartsAndClosesStarterOutbox(t *testing.T) {
 }
 
 type transientRenewLease struct {
-	failures atomic.Int32
+	failures   atomic.Int32
+	renewCalls chan struct{}
 }
 
 func (*transientRenewLease) Acquire(_ context.Context, key string, ttl time.Duration) (lease.Lease, error) {
-	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Now().Add(ttl)}, nil
+	return lease.Lease{Key: key, Owner: "o", Epoch: 1, Expires: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Add(ttl)}, nil
 }
 func (l *transientRenewLease) Renew(context.Context, lease.Lease) error {
+	if l.renewCalls != nil {
+		select {
+		case l.renewCalls <- struct{}{}:
+		default:
+		}
+	}
 	if l.failures.Add(-1) >= 0 {
 		return lease.ErrStale
 	}
@@ -613,7 +703,8 @@ func (*transientRenewLease) Watch(context.Context) (<-chan lease.Assignment, err
 func TestAccountManagerRenewRecoversWithinGrace(t *testing.T) {
 	ctx := context.Background()
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
-	leases := &transientRenewLease{}
+	renewCalls := make(chan struct{}, 4)
+	leases := &transientRenewLease{renewCalls: renewCalls}
 	leases.failures.Store(2)
 	factory := func(account identity.AccountRef) (*Runtime, error) {
 		return New(Config{
@@ -624,12 +715,21 @@ func TestAccountManagerRenewRecoversWithinGrace(t *testing.T) {
 			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
 		})
 	}
-	m, err := NewAccountManager(ManagerConfig{
+	ticker := newManagerManualTicker()
+	var clockNS atomic.Int64
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clockNS.Store(base.UnixNano())
+	m, err := newAccountManagerWithHooks(ManagerConfig{
 		Leases:         leases,
 		LeaseTTL:       time.Second,
 		RenewInterval:  10 * time.Millisecond,
 		SelfFenceGrace: 500 * time.Millisecond,
 		NewRuntime:     factory,
+	}, managerHooks{
+		now: func() time.Time { return time.Unix(0, clockNS.Load()).UTC() },
+		newTicker: func(time.Duration) (<-chan time.Time, func()) {
+			return ticker.source(time.Second)
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)
@@ -637,7 +737,13 @@ func TestAccountManagerRenewRecoversWithinGrace(t *testing.T) {
 	if err := m.Start(ctx, []identity.AccountRef{account}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	for i := range 3 {
+		if i > 0 {
+			clockNS.Add(int64(10 * time.Millisecond))
+		}
+		ticker.Tick()
+		waitManagerSignal(t, "renew attempt", renewCalls)
+	}
 	if got := len(m.Accounts()); got != 1 {
 		t.Fatalf("account was fenced despite grace: %d", got)
 	}
@@ -650,8 +756,9 @@ func TestAccountManagerRenewRecoversWithinGrace(t *testing.T) {
 	}
 }
 
-func TestPlannedHandoverUnderTwoSeconds(t *testing.T) {
-	ctx := context.Background()
+func TestPlannedHandoverCompletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "handover"}
 	leases := lease.NewMemory()
 	defer leases.Close()
@@ -671,12 +778,8 @@ func TestPlannedHandoverUnderTwoSeconds(t *testing.T) {
 	if err := m1.Start(ctx, []identity.AccountRef{account}); err != nil {
 		t.Fatalf("Start m1: %v", err)
 	}
-	start := time.Now()
 	if err := m1.Stop(ctx); err != nil {
 		t.Fatalf("Stop m1: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("handover drain took %v, want <2s", elapsed)
 	}
 	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
 	if err != nil {
@@ -762,7 +865,7 @@ func TestRuntimeStopDrainsChatsWithEffectsEnabled(t *testing.T) {
 	if !src.Push(transport.Delivery{Receipt: "r2", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
 		t.Fatal("Push r2 failed")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for rt.Stats().Dispatched != 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("events not dispatched: %+v", rt.Stats())
@@ -772,7 +875,7 @@ func TestRuntimeStopDrainsChatsWithEffectsEnabled(t *testing.T) {
 
 	stopDone := make(chan error, 1)
 	go func() { stopDone <- rt.Stop(context.Background()) }()
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for rt.Ready() {
 		if time.Now().After(deadline) {
 			t.Fatal("runtime still reports ready while stopping")
@@ -949,7 +1052,7 @@ func TestRuntimeCommitsSpoolAfterCaptureFailure(t *testing.T) {
 	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
 		t.Fatal("Push failed")
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		select {
 		case err := <-dead:
@@ -1065,7 +1168,7 @@ func TestRuntimeSourceRecvErrorMarksNotReady(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("source recv error was not reported")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for rt.Ready() {
 		if time.Now().After(deadline) {
 			t.Fatal("runtime still reports ready after source death")

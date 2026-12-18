@@ -41,10 +41,8 @@ func TestArchiveOnCompactionAndHistoryWindow(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	w := openTestWAL(t, dir, now)
-	w.mu.Lock()
-	w.compactBytes = 1
-	w.maxBytes = 1 << 30
-	w.mu.Unlock()
+	w.setTestCompactBytes(1)
+	w.setTestMaxBytes(1 << 30)
 
 	day1 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
@@ -135,7 +133,7 @@ func TestArchiveOnCompactionAndHistoryWindow(t *testing.T) {
 func TestHistoryReaderWhileOpen(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	w := openTestWAL(t, dir, time.Now())
+	w := openTestWAL(t, dir, time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
 	at := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	for i := range 3 {
 		d := fixedDelivery("snap-"+string(rune('0'+i)), at.Add(time.Duration(i)*time.Minute))

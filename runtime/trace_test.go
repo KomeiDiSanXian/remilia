@@ -33,10 +33,12 @@ func TestRuntimeTracePropagation(t *testing.T) {
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 	)
 	prev := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
 	otel.SetTracerProvider(tp)
 	t.Cleanup(func() {
 		_ = tp.Shutdown(context.Background())
 		otel.SetTracerProvider(prev)
+		otel.SetTextMapPropagator(prevPropagator)
 	})
 
 	ctx := context.Background()

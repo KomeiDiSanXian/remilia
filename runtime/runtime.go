@@ -252,6 +252,8 @@ type Runtime struct {
 	spoolQuotaBlocked int
 	// acker 是交互事件平台 ACK 的实现（#235）；nil 表示平台无需/不支持。
 	acker transport.InteractionAcker
+	// ackTimeoutCtx 构造单次 ACK 超时 context；测试可注入可控实现。
+	ackTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 
 	// drainMu 串行化 Drain 调用，允许 ctx 超时后重试同一次 drain（#236）。
 	drainMu sync.Mutex
@@ -266,7 +268,15 @@ type Runtime struct {
 }
 
 // New 校验配置并创建 Runtime。
+type runtimeHooks struct {
+	ackTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+}
+
 func New(cfg Config) (*Runtime, error) {
+	return newRuntimeWithHooks(cfg, runtimeHooks{})
+}
+
+func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 	if err := cfg.Account.Validate(); err != nil {
 		return nil, err
 	}
@@ -315,7 +325,11 @@ func New(cfg Config) (*Runtime, error) {
 	if cfg.Quota != nil && cfg.QuotaMode == qos.OverQuotaReject {
 		cfg.Spool = qos.Guard(cfg.Spool, cfg.Quota, cfg.Account)
 	}
-	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg)}
+	ackTimeoutCtx := hooks.ackTimeoutCtx
+	if ackTimeoutCtx == nil {
+		ackTimeoutCtx = context.WithTimeout
+	}
+	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg), ackTimeoutCtx: ackTimeoutCtx}
 	r.epoch.Store(cfg.Epoch)
 	return r, nil
 }
@@ -1287,7 +1301,7 @@ func (r *Runtime) ackInteraction(ctx context.Context, ev event.Event) {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	ackCtx, cancel := r.ackTimeoutCtx(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- r.acker.AckInteraction(ackCtx, ev) }()

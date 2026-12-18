@@ -50,6 +50,8 @@ type Config struct {
 	Client   *redis.Client
 	Owner    string
 	Prefix   string
+	// WatchInterval 是 Watch 轮询间隔；<=0 时使用 1s。可选，向后兼容。
+	WatchInterval time.Duration
 }
 
 // Assigner 是 Redis 租约实现。
@@ -93,7 +95,11 @@ func Open(ctx context.Context, cfg Config) (*Assigner, error) {
 		}
 		return nil, fmt.Errorf("redislease: ping: %w", err)
 	}
-	return &Assigner{client: client, owns: owns, owner: cfg.Owner, prefix: cfg.Prefix, watchInterval: time.Second}, nil
+	watchInterval := cfg.WatchInterval
+	if watchInterval <= 0 {
+		watchInterval = time.Second
+	}
+	return &Assigner{client: client, owns: owns, owner: cfg.Owner, prefix: cfg.Prefix, watchInterval: watchInterval}, nil
 }
 
 func (a *Assigner) keys(key string) []string {

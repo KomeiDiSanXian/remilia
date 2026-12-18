@@ -11,6 +11,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
 
+var fixedDiffTestTime = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
 func testReport(effects []EffectRecord, handlers []string, errText string) *Report {
 	return &Report{
 		Schema:      Schema,
@@ -65,7 +67,7 @@ func TestDiffEffectsAndHandlers(t *testing.T) {
 	candEffect.MessageDigest = "sha256:b"
 	base := testReport([]EffectRecord{baseEffect}, []string{"ping/group"}, "")
 	cand := testReport([]EffectRecord{candEffect}, []string{"ping/group", "extra/group"}, "boom")
-	diff, err := Diff(base, cand, "base.json", "cand.json", time.Now())
+	diff, err := Diff(base, cand, "base.json", "cand.json", fixedDiffTestTime)
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -100,14 +102,14 @@ func TestDiffEffectAddedRemoved(t *testing.T) {
 		{Action: effect.ActionSend, ChatID: "chat", MessageDigest: "sha256:a", DedupKey: "a"},
 		{Action: effect.ActionSend, ChatID: "chat", MessageDigest: "sha256:b", DedupKey: "b"},
 	}, []string{"h"}, "")
-	diff, err := Diff(base, cand, "", "", time.Now())
+	diff, err := Diff(base, cand, "", "", fixedDiffTestTime)
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
 	if diff.Summary.EffectsAdded != 1 || diff.Summary.EffectsRemoved != 0 {
 		t.Fatalf("added=%d removed=%d", diff.Summary.EffectsAdded, diff.Summary.EffectsRemoved)
 	}
-	diff, err = Diff(cand, base, "", "", time.Now())
+	diff, err = Diff(cand, base, "", "", fixedDiffTestTime)
 	if err != nil {
 		t.Fatalf("Diff reverse: %v", err)
 	}
@@ -120,14 +122,14 @@ func TestDiffAddedRemovedEvents(t *testing.T) {
 	base := testReport(nil, nil, "")
 	cand := testReport(nil, nil, "")
 	cand.Events = append(cand.Events, EventRecord{Seq: 2, Receipt: "r-2", EventID: "r-2", DedupKey: "r-2", Handlers: []string{}, Effects: []EffectRecord{}})
-	diff, err := Diff(base, cand, "", "", time.Now())
+	diff, err := Diff(base, cand, "", "", fixedDiffTestTime)
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
 	if diff.Summary.Added != 1 || diff.Summary.Removed != 0 {
 		t.Fatalf("added=%d removed=%d", diff.Summary.Added, diff.Summary.Removed)
 	}
-	diff, err = Diff(cand, base, "", "", time.Now())
+	diff, err = Diff(cand, base, "", "", fixedDiffTestTime)
 	if err != nil {
 		t.Fatalf("Diff reverse: %v", err)
 	}
@@ -139,7 +141,7 @@ func TestDiffAddedRemovedEvents(t *testing.T) {
 func TestDiffNoChanges(t *testing.T) {
 	base := testReport([]EffectRecord{{Action: effect.ActionSend, ChatID: "c", MessageDigest: "sha256:a", DedupKey: "a"}}, []string{"h"}, "")
 	cand := testReport([]EffectRecord{{Action: effect.ActionSend, ChatID: "c", MessageDigest: "sha256:a", DedupKey: "a"}}, []string{"h"}, "")
-	diff, err := Diff(base, cand, "", "", time.Now())
+	diff, err := Diff(base, cand, "", "", fixedDiffTestTime)
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}

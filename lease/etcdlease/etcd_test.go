@@ -296,37 +296,22 @@ func TestWatchOwnershipAndDeleteEvents(t *testing.T) {
 	}
 }
 
-// TestExpiryAllowsTakeoverByPolling 用条件轮询（显式 deadline）等待真实 1s TTL
-// 过期，不使用固定 sleep（#397）。
-func TestExpiryAllowsTakeoverByPolling(t *testing.T) {
+// TestExpiryAllowsTakeover 通过确定性撤销 etcd lease 模拟到期，
+// 验证接管后旧 owner 的 Renew/Release 被 epoch fencing 拒绝（#397）。
+func TestExpiryAllowsTakeover(t *testing.T) {
 	ctx := context.Background()
 	b := newEtcdTestBackend(t)
 	a := b.Open(t, "owner-a")
 	other := b.Open(t, "owner-b")
 	const key = "account/ttl"
-	l1, err := a.Acquire(ctx, key, time.Second)
+	l1, err := a.Acquire(ctx, key, time.Minute)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	var l2 lease.Lease
-	for l2.Key == "" {
-		got, err := other.Acquire(waitCtx, key, time.Second)
-		if err == nil {
-			l2 = got
-			break
-		}
-		if !errors.Is(err, lease.ErrHeld) {
-			t.Fatalf("Acquire while waiting for expiry: %v", err)
-		}
-		select {
-		case <-waitCtx.Done():
-			t.Fatalf("lease did not expire before deadline: %v", waitCtx.Err())
-		case <-ticker.C:
-		}
+	b.Expire(t, key)
+	l2, err := other.Acquire(ctx, key, time.Second)
+	if err != nil {
+		t.Fatalf("Acquire after expiry: %v", err)
 	}
 	if l2.Epoch <= l1.Epoch {
 		t.Fatalf("takeover epoch = %d, want > %d", l2.Epoch, l1.Epoch)

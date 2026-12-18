@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
+
+var fixedMessageLogTestNow = time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
 
 type emitter struct{ texts []string }
 
@@ -676,34 +679,66 @@ func TestStoreRetentionDeletesRecordsAndAttachments(t *testing.T) {
 	}
 }
 
+type manualRetentionTicker struct {
+	ticks   chan time.Time
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func newManualRetentionTicker() *manualRetentionTicker {
+	return &manualRetentionTicker{ticks: make(chan time.Time, 8), stopped: make(chan struct{})}
+}
+
+func (m *manualRetentionTicker) source(time.Duration) (<-chan time.Time, func()) {
+	return m.ticks, func() { m.once.Do(func() { close(m.stopped) }) }
+}
+
+func (m *manualRetentionTicker) Tick() {
+	m.ticks <- time.Time{}
+}
+
+func (m *manualRetentionTicker) Stopped() <-chan struct{} {
+	return m.stopped
+}
+
 func TestRetentionLoopStopsOnClose(t *testing.T) {
 	dir := t.TempDir()
-	st, err := newJSONLStore(dir, 1, time.Now)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	st, err := newJSONLStore(dir, 1, clock)
 	if err != nil {
 		t.Fatalf("newJSONLStore: %v", err)
 	}
+	ticker := newManualRetentionTicker()
 	p := &Plugin{
 		backend:           backendJSONL,
 		retention:         1,
-		retentionInterval: 5 * time.Millisecond,
-		now:               time.Now,
+		retentionInterval: time.Hour,
+		now:               clock,
 		logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		store:             st,
+		newTicker:         ticker.source,
 	}
 	var runs atomic.Int64
-	p.onRetention = func() { runs.Add(1) }
+	ran := make(chan struct{}, 1)
+	p.onRetention = func() {
+		runs.Add(1)
+		select {
+		case ran <- struct{}{}:
+		default:
+		}
+	}
 
 	old := filepath.Join(dir, "2000-01-01.jsonl")
 	if err := os.WriteFile(old, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("write old: %v", err)
 	}
 	p.startRetention(context.Background())
-	deadline := time.Now().Add(3 * time.Second)
-	for runs.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if runs.Load() == 0 {
-		t.Fatal("retention loop did not run")
+	ticker.Tick()
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retention loop did not run (deadlock guard)")
 	}
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
 		t.Fatalf("old file was not removed by periodic retention: %v", err)
@@ -714,15 +749,22 @@ func TestRetentionLoopStopsOnClose(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
+	select {
+	case <-ticker.Stopped():
+	case <-time.After(5 * time.Second):
+		t.Fatal("retention ticker was not stopped")
+	}
 	afterClose := runs.Load()
 
 	late := filepath.Join(dir, "2000-01-02.jsonl")
 	if err := os.WriteFile(late, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("write late: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
-	if runs.Load() != afterClose {
+	ticker.Tick()
+	select {
+	case <-ran:
 		t.Fatalf("retention loop still running after Close: %d -> %d", afterClose, runs.Load())
+	default:
 	}
 	if _, err := os.Stat(late); err != nil {
 		t.Fatalf("late file removed after Close: %v", err)
@@ -768,7 +810,7 @@ func TestMessageLogAppendStoreFailureDoesNotFailEvent(t *testing.T) {
 			p := &Plugin{
 				backend:   backendJSONL,
 				retention: defaultRetentionDays,
-				now:       time.Now,
+				now:       func() time.Time { return fixedMessageLogTestNow },
 				logger:    logger,
 				store:     store,
 				engine:    eng,

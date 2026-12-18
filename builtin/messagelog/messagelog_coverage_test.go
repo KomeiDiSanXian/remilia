@@ -65,7 +65,7 @@ func TestMessageLogRedactionPersisted(t *testing.T) {
 			cfg := map[string]any{"dir": dir, "backend": backend}
 			eng, h, em := startHost(t, cfg)
 			p := messagelogPlugin(t, h)
-			base := time.Now().UTC()
+			base := fixedMessageLogTestNow.UTC()
 			setMessageLogClock(t, p, func() time.Time { return base })
 			ctx := context.Background()
 

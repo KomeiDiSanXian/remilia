@@ -18,6 +18,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
+var fixedInteractionTestTime = time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
+
 type testEmitter struct {
 	mu      sync.Mutex
 	effects []effect.Effect
@@ -37,7 +39,7 @@ func (e *testEmitter) count() int {
 }
 
 func newMessage(text string) event.Event {
-	now := time.Now()
+	now := fixedInteractionTestTime
 	return event.Event{
 		Schema: event.SchemaVersion, ID: "e-" + text, DedupKey: "d-" + text,
 		Tenant: "t", Platform: "test", Account: "a",
@@ -48,7 +50,7 @@ func newMessage(text string) event.Event {
 }
 
 func newClick(token, dedup string) event.Event {
-	now := time.Now()
+	now := fixedInteractionTestTime
 	return event.Event{
 		Schema: event.SchemaVersion, ID: "e-" + dedup, DedupKey: dedup, NativeID: "i-" + dedup,
 		Tenant: "t", Platform: "test", Account: "a",

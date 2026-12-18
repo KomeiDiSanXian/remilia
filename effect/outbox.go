@@ -140,6 +140,10 @@ type MemoryOutbox struct {
 	// waitRetry 等待重试退避；返回 false 表示被 ctx/Close 中止。测试可注入。
 	waitRetry func(ctx context.Context, stop <-chan struct{}, d time.Duration) bool
 	wg        sync.WaitGroup
+	closedCh  chan struct{}
+	// onWaitIdle/onCloseWait are package-test observation hooks.
+	onWaitIdle  func()
+	onCloseWait func()
 
 	expired atomic.Uint64
 }
@@ -186,6 +190,7 @@ func newMemoryOutboxWithClock(ctx context.Context, cfg OutboxConfig, now func() 
 		pending:   make(map[string]bool),
 		done:      make(map[string]time.Time),
 		closeCh:   make(chan struct{}),
+		closedCh:  make(chan struct{}),
 		waitRetry: waitRetryTimer,
 	}
 	o.cond = sync.NewCond(&o.mu)
@@ -381,6 +386,7 @@ func (o *MemoryOutbox) stopLocked(q *outQueue) {
 	}
 	if !o.closed {
 		o.closed = true
+		close(o.closedCh)
 		o.cond.Broadcast()
 	}
 }
@@ -468,12 +474,17 @@ func (o *MemoryOutbox) WaitIdle(ctx context.Context) error {
 	defer stop()
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	notified := false
 	for {
 		if len(o.pending) == 0 {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !notified && o.onWaitIdle != nil {
+			notified = true
+			o.onWaitIdle()
 		}
 		o.cond.Wait()
 	}
@@ -486,13 +497,19 @@ func (o *MemoryOutbox) WaitIdle(ctx context.Context) error {
 // ctx 只用于报告等待超时，不会放弃在途发送。
 func (o *MemoryOutbox) Close(ctx context.Context) error {
 	o.mu.Lock()
-	o.closed = true
+	if !o.closed {
+		o.closed = true
+		close(o.closedCh)
+	}
 	if !o.closeChClosed {
 		o.closeChClosed = true
 		close(o.closeCh)
 	}
 	o.cond.Broadcast()
 	o.mu.Unlock()
+	if o.onCloseWait != nil {
+		o.onCloseWait()
+	}
 	o.wg.Wait()
 	return ctx.Err()
 }

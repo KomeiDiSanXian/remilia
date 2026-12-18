@@ -3,7 +3,6 @@ package etcdlease
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -11,8 +10,43 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 )
+
+func expireEtcdKey(t *testing.T, client *clientv3.Client, prefix, key string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := client.Get(ctx, prefix+key)
+	if err != nil {
+		t.Fatalf("expire get: %v", err)
+	}
+	if len(resp.Kvs) != 1 {
+		t.Fatalf("expire %s: found %d keys, want 1", key, len(resp.Kvs))
+	}
+	_, id, err := parseValue(string(resp.Kvs[0].Value))
+	if err != nil {
+		t.Fatalf("expire parse value: %v", err)
+	}
+	if _, err := client.Revoke(ctx, id); err != nil {
+		t.Fatalf("expire revoke %d: %v", id, err)
+	}
+}
+
+func cleanupEtcdPrefixWithEndpoints(t *testing.T, endpoints []string, prefix string) {
+	t.Helper()
+	t.Cleanup(func() {
+		client, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialTimeout: 5 * time.Second})
+		if err != nil {
+			return
+		}
+		defer func() { _ = client.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = client.Delete(ctx, prefix, clientv3.WithPrefix())
+	})
+}
 
 // TestStaleOwnerRejectedAfterExpiryAndTakeover 覆盖 etcd lease 过期后新 owner
 // 接管、epoch 递增，旧 owner 的 Renew/Release 被 ErrStale 拒绝。
@@ -26,25 +60,14 @@ func TestStaleOwnerRejectedAfterExpiryAndTakeover(t *testing.T) {
 		t.Fatalf("Open other owner: %v", err)
 	}
 	defer b.Close()
-	l1, err := a.Acquire(ctx, "account/ha", time.Second)
+	l1, err := a.Acquire(ctx, "account/ha", time.Minute)
 	if err != nil {
 		t.Fatalf("A Acquire: %v", err)
 	}
-	var l2 lease.Lease
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		l, acquireErr := b.Acquire(ctx, "account/ha", 5*time.Second)
-		if acquireErr == nil {
-			l2 = l
-			break
-		}
-		if !errors.Is(acquireErr, lease.ErrHeld) {
-			t.Fatalf("B Acquire: %v", acquireErr)
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for etcd lease expiry takeover")
-		}
-		time.Sleep(100 * time.Millisecond)
+	expireEtcdKey(t, client, prefix, "account/ha")
+	l2, err := b.Acquire(ctx, "account/ha", 5*time.Second)
+	if err != nil {
+		t.Fatalf("B Acquire after expiry: %v", err)
 	}
 	if l2.Epoch <= l1.Epoch {
 		t.Fatalf("takeover epoch = %d, want > %d", l2.Epoch, l1.Epoch)
@@ -73,7 +96,8 @@ func TestEtcdUnavailableErrorsAndRecovery(t *testing.T) {
 	endpoints := strings.Split(raw, ",")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	prefix := fmt.Sprintf("testlease:unavail:%d:", time.Now().UnixNano())
+	prefix := testutil.UniqueName(t, "testlease:unavail-") + ":"
+	cleanupEtcdPrefixWithEndpoints(t, endpoints, prefix)
 
 	client1, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialTimeout: 5 * time.Second})
 	if err != nil {
@@ -115,12 +139,7 @@ func TestEtcdUnavailableErrorsAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("clientv3.New 2: %v", err)
 	}
-	t.Cleanup(func() {
-		cleanup, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancelCleanup()
-		_, _ = client2.Delete(cleanup, prefix, clientv3.WithPrefix())
-		_ = client2.Close()
-	})
+	t.Cleanup(func() { _ = client2.Close() })
 	a2, err := Open(ctx, Config{Client: client2, Owner: "node-a", Prefix: prefix})
 	if err != nil {
 		t.Fatalf("Open 2: %v", err)

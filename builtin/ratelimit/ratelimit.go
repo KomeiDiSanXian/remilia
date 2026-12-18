@@ -122,6 +122,10 @@ type Plugin struct {
 	stats      counters
 	startedAt  time.Time
 
+	// newTicker/onPurge 允许包内测试注入确定性 ticker 并观察清理完成。
+	newTicker func(time.Duration) (<-chan time.Time, func())
+	onPurge   func()
+
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -709,14 +713,24 @@ func (p *Plugin) startPurge(parent context.Context) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	p.cancel = cancel
 	p.wg.Go(func() {
-		ticker := time.NewTicker(p.cfg.purgeInterval)
-		defer ticker.Stop()
+		var ticks <-chan time.Time
+		var stop func()
+		if p.newTicker != nil {
+			ticks, stop = p.newTicker(p.cfg.purgeInterval)
+		} else {
+			ticker := time.NewTicker(p.cfg.purgeInterval)
+			ticks, stop = ticker.C, ticker.Stop
+		}
+		defer stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-ticks:
 				p.purgeExpired(ctx)
+				if p.onPurge != nil {
+					p.onPurge()
+				}
 			}
 		}
 	})

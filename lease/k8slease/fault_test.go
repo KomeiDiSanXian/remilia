@@ -116,7 +116,7 @@ func TestK8sStaleOwnerRejectedAfterTakeover(t *testing.T) {
 	}
 	fake.mu.Lock()
 	obj := fake.objs[leaseName("account/ha")]
-	obj.Spec.RenewTime = time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	obj.Spec.RenewTime = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Add(-2 * time.Minute).Format(time.RFC3339)
 	fake.mu.Unlock()
 	l2, err := b.Acquire(ctx, "account/ha", time.Minute)
 	if err != nil {

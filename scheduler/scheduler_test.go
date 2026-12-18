@@ -4,16 +4,99 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
+// manualTickerSource 是可控 ticker 源，仅用于测试 Start 循环。
+type manualTickerSource struct {
+	ticks   chan time.Time
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func newManualTickerSource() *manualTickerSource {
+	return &manualTickerSource{
+		ticks:   make(chan time.Time, 64),
+		stopped: make(chan struct{}),
+	}
+}
+
+func (m *manualTickerSource) source(time.Duration) (<-chan time.Time, func()) {
+	return m.ticks, func() {
+		m.once.Do(func() { close(m.stopped) })
+	}
+}
+
+func (m *manualTickerSource) Tick() {
+	m.ticks <- time.Time{}
+}
+
+func (m *manualTickerSource) Stopped() <-chan struct{} {
+	return m.stopped
+}
+
+// tickDriver 将手动 ticker 与 runDue 完成屏障绑定，避免测试依赖真实时间。
+type tickDriver struct {
+	ticker    *manualTickerSource
+	processed chan struct{}
+}
+
+func newTickDriver() *tickDriver {
+	return &tickDriver{
+		ticker:    newManualTickerSource(),
+		processed: make(chan struct{}, 64),
+	}
+}
+
+func (d *tickDriver) options() []Option {
+	return []Option{
+		withTickSource(d.ticker.source),
+		withAfterTick(func() {
+			d.processed <- struct{}{}
+		}),
+	}
+}
+
+func (d *tickDriver) tick(t *testing.T) {
+	t.Helper()
+	d.ticker.Tick()
+	select {
+	case <-d.processed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler loop did not process tick (deadlock guard)")
+	}
+}
+
+func stopScheduler(t *testing.T, s *Scheduler) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func waitLoopDeadlock(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not finish (deadlock guard)", what)
+	}
+}
+
 func TestEveryRunsRepeatedly(t *testing.T) {
+	clock := newFakeClock(at(0, 0, 0))
+	driver := newTickDriver()
 	var n atomic.Int32
-	s := New()
+	ran := make(chan struct{}, 8)
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.Every("tick", 20*time.Millisecond, func(context.Context) error {
 		n.Add(1)
+		ran <- struct{}{}
 		return nil
 	}); err != nil {
 		t.Fatalf("Every: %v", err)
@@ -21,22 +104,33 @@ func TestEveryRunsRepeatedly(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	waitFor(t, 500*time.Millisecond, func() bool { return n.Load() >= 3 })
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
+	defer stopScheduler(t, s)
+
+	for i := range 3 {
+		clock.Set(at(0, 0, 0).Add(time.Duration(i+1) * 20 * time.Millisecond))
+		driver.tick(t)
+		waitLoopDeadlock(t, ran, "job run")
+		s.jobsWG.Wait()
 	}
-	stopped := n.Load()
-	time.Sleep(60 * time.Millisecond)
-	if n.Load() != stopped {
-		t.Fatal("job kept running after Stop")
+	if got := n.Load(); got != 3 {
+		t.Fatalf("runs = %d, want 3", got)
+	}
+	stopScheduler(t, s)
+	waitLoopDeadlock(t, driver.ticker.Stopped(), "ticker stop")
+	if got := n.Load(); got != 3 {
+		t.Fatalf("job kept running after Stop: runs = %d", got)
 	}
 }
 
 func TestAfterRunsOnce(t *testing.T) {
+	clock := newFakeClock(at(0, 0, 0))
+	driver := newTickDriver()
 	var n atomic.Int32
-	s := New()
+	ran := make(chan struct{}, 2)
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.After("once", 10*time.Millisecond, func(context.Context) error {
 		n.Add(1)
+		ran <- struct{}{}
 		return nil
 	}); err != nil {
 		t.Fatalf("After: %v", err)
@@ -44,20 +138,38 @@ func TestAfterRunsOnce(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	waitFor(t, 500*time.Millisecond, func() bool { return n.Load() == 1 })
-	time.Sleep(80 * time.Millisecond)
+	defer stopScheduler(t, s)
+
+	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+	driver.tick(t)
+	waitLoopDeadlock(t, ran, "once job")
+	s.jobsWG.Wait()
+	st, ok := s.Status("once")
+	if !ok || st.Runs != 1 || !st.Removed {
+		t.Fatalf("once status = %+v, ok=%v", st, ok)
+	}
+
+	clock.Set(at(0, 0, 0).Add(20 * time.Millisecond))
+	driver.tick(t)
+	s.jobsWG.Wait()
 	if n.Load() != 1 {
 		t.Fatalf("once job ran %d times", n.Load())
 	}
-	_ = s.Stop(context.Background())
 }
 
 func TestShouldRunGatesJobs(t *testing.T) {
+	clock := newFakeClock(at(0, 0, 0))
+	driver := newTickDriver()
 	var n atomic.Int32
 	var allowed atomic.Bool
-	s := New(WithShouldRun(func() bool { return allowed.Load() }))
+	ran := make(chan struct{}, 2)
+	s := New(append([]Option{
+		WithClock(clock.Now),
+		WithShouldRun(func() bool { return allowed.Load() }),
+	}, driver.options()...)...)
 	if err := s.Every("gated", 10*time.Millisecond, func(context.Context) error {
 		n.Add(1)
+		ran <- struct{}{}
 		return nil
 	}); err != nil {
 		t.Fatalf("Every: %v", err)
@@ -65,13 +177,20 @@ func TestShouldRunGatesJobs(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	defer stopScheduler(t, s)
+
+	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+	driver.tick(t)
 	if n.Load() != 0 {
 		t.Fatalf("gated job ran %d times", n.Load())
 	}
 	allowed.Store(true)
-	waitFor(t, 500*time.Millisecond, func() bool { return n.Load() > 0 })
-	_ = s.Stop(context.Background())
+	driver.tick(t)
+	waitLoopDeadlock(t, ran, "gated job after gate opened")
+	s.jobsWG.Wait()
+	if n.Load() != 1 {
+		t.Fatalf("gated job runs after open = %d, want 1", n.Load())
+	}
 }
 
 func TestDuplicateAndInvalidJobs(t *testing.T) {
@@ -94,7 +213,7 @@ func TestDuplicateAndInvalidJobs(t *testing.T) {
 	}
 }
 
-// 修复 #365：移除/完成的任务必须按上限回收，避免 s.jobs 与保留历史无限增长。
+// 修复 #365：移除/完成的任务按上限回收，s.jobs 与保存的历史数量有界。
 func TestSchedulerPrunesRemovedJobs(t *testing.T) {
 	const historyLimit = 2
 	cycles := maxRetainedRemovedJobs*3 + 5
@@ -161,7 +280,6 @@ func TestSchedulerPrunesRemovedJobs(t *testing.T) {
 		t.Fatalf("RunNow after remove = %v, want ErrJobNotFound", err)
 	}
 
-	// RemoveByPrefix 删除的插件任务必须同样被回收，而不是永久保留。
 	prefixTotal := maxRetainedRemovedJobs + 4
 	for i := range prefixTotal {
 		name := fmt.Sprintf("plugin/%02d", i)
@@ -191,7 +309,6 @@ func TestSchedulerPrunesRemovedJobs(t *testing.T) {
 		t.Fatal("prefix-removed job was not reclaimed")
 	}
 
-	// 一次性 After 正常完成后先保留可观测状态，超过上限后再被回收。
 	clock := newFakeClock(at(0, 0, 0))
 	once := New(WithClock(clock.Now), WithHistoryLimit(historyLimit))
 	if err := once.After("once", time.Second, func(context.Context) error { return nil }); err != nil {
@@ -199,12 +316,9 @@ func TestSchedulerPrunesRemovedJobs(t *testing.T) {
 	}
 	clock.Set(at(0, 0, 5))
 	once.runDue(context.Background())
-	waitFor(t, 2*time.Second, func() bool {
-		st, ok := once.Status("once")
-		return ok && st.Removed && !st.Running && st.Runs == 1
-	})
+	once.jobsWG.Wait()
 	st, ok := once.Status("once")
-	if !ok || st.Canceled || !st.Removed {
+	if !ok || st.Canceled || !st.Removed || st.Runs != 1 {
 		t.Fatalf("completed one-shot status = %+v, ok=%v", st, ok)
 	}
 	onceHistory, ok := once.History("once", 0)
@@ -236,11 +350,7 @@ func TestSchedulerPrunesRemovedJobs(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- rs.RunNow(context.Background(), "running") }()
-		select {
-		case <-started:
-		case <-time.After(time.Second):
-			t.Fatal("job did not start")
-		}
+		waitLoopDeadlock(t, started, "job start")
 		rs.Remove("running")
 		for i := range maxRetainedRemovedJobs + 4 {
 			name := fmt.Sprintf("while-running-%02d", i)
@@ -278,18 +388,6 @@ func TestSchedulerPrunesRemovedJobs(t *testing.T) {
 			t.Fatalf("RunNow after running finish = %v, want ErrJobNotFound", err)
 		}
 	})
-}
-
-func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("condition not met before timeout")
 }
 
 func TestRunNow(t *testing.T) {

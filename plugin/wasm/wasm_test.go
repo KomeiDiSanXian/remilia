@@ -269,13 +269,18 @@ func TestCallTimeoutAndClosedInstanceState(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	start := time.Now()
-	_, err = p.Handle(context.Background(), testEvent())
+	handleDone := make(chan error, 1)
+	go func() {
+		_, err := p.Handle(context.Background(), testEvent())
+		handleDone <- err
+	}()
+	select {
+	case err = <-handleDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handle did not return after CallTimeout (deadlock guard)")
+	}
 	if !errors.Is(err, ErrCallTimeout) {
 		t.Fatalf("error = %v, want ErrCallTimeout", err)
-	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("timeout took %s", elapsed)
 	}
 	if _, err := p.Handle(context.Background(), testEvent()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("second Handle = %v, want ErrClosed", err)

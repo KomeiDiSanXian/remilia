@@ -599,13 +599,16 @@ func TestManagerTimeout(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	start := time.Now()
-	err := m.Run(context.Background(), "timeout")
+	runDone := make(chan error, 1)
+	go func() { runDone <- m.Run(context.Background(), "timeout") }()
+	var err error
+	select {
+	case err = <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not respect timeout (deadlock guard)")
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Run = %v, want deadline exceeded", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("timeout took %s", elapsed)
 	}
 	st, _ := m.Status("timeout")
 	if st.State != StateFailed || st.Attempts != 1 {

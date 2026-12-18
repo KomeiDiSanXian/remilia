@@ -24,7 +24,7 @@ func TestInspectCounts(t *testing.T) {
 	dir := t.TempDir()
 	raw := effectFrame(t, 1, eff("a", "s"))
 	raw = append(raw, effectFrame(t, 2, eff("b", "s"))...)
-	commit := encodeFrame(frameCommit, encodeCommit(1, time.Now()))
+	commit := encodeFrame(frameCommit, encodeCommit(1, time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)))
 	raw = append(raw, commit...)
 	if err := os.WriteFile(filepath.Join(dir, "outbox.log"), raw, 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)

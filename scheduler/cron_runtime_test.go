@@ -37,8 +37,9 @@ func at(hour, minute, second int) time.Time {
 
 func TestAddCronRunsOncePerMinute(t *testing.T) {
 	clock := newFakeClock(at(0, 0, 30))
+	driver := newTickDriver()
 	var runs atomic.Int32
-	s := New(WithClock(clock.Now))
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.AddCron("minute", "* * * * *", func(context.Context) error {
 		runs.Add(1)
 		return nil
@@ -48,27 +49,30 @@ func TestAddCronRunsOncePerMinute(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
+	defer stopScheduler(t, s)
 
-	time.Sleep(80 * time.Millisecond)
+	driver.tick(t)
 	if runs.Load() != 0 {
 		t.Fatalf("cron ran before its first tick: %d", runs.Load())
 	}
 
 	clock.Set(at(0, 1, 5))
-	waitFor(t, 3*time.Second, func() bool {
-		st, _ := s.Status("minute")
-		return runs.Load() == 1 && !st.Running
-	})
+	driver.tick(t)
+	s.jobsWG.Wait()
+	if runs.Load() != 1 {
+		t.Fatalf("cron runs after first tick = %d, want 1", runs.Load())
+	}
 
 	clock.Set(at(0, 1, 50))
-	time.Sleep(350 * time.Millisecond)
+	driver.tick(t)
+	s.jobsWG.Wait()
 	if runs.Load() != 1 {
 		t.Fatalf("cron ran more than once in the same minute: %d", runs.Load())
 	}
 
 	clock.Set(at(0, 2, 1))
-	waitFor(t, 3*time.Second, func() bool { return runs.Load() == 2 })
+	driver.tick(t)
+	s.jobsWG.Wait()
 
 	st, ok := s.Status("minute")
 	if !ok {
@@ -88,9 +92,13 @@ func TestAddCronRunsOncePerMinute(t *testing.T) {
 
 func TestCronGateDoesNotReplayMissedTicks(t *testing.T) {
 	clock := newFakeClock(at(0, 0, 30))
+	driver := newTickDriver()
 	var allowed atomic.Bool
 	var runs atomic.Int32
-	s := New(WithClock(clock.Now), WithShouldRun(func() bool { return allowed.Load() }))
+	s := New(append([]Option{
+		WithClock(clock.Now),
+		WithShouldRun(func() bool { return allowed.Load() }),
+	}, driver.options()...)...)
 	if err := s.AddCron("gated", "* * * * *", func(context.Context) error {
 		runs.Add(1)
 		return nil
@@ -100,14 +108,15 @@ func TestCronGateDoesNotReplayMissedTicks(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
+	defer stopScheduler(t, s)
 
 	clock.Set(at(0, 5, 30))
 	wantNext := at(0, 6, 0)
-	waitFor(t, 3*time.Second, func() bool {
-		next, ok := s.Next("gated")
-		return ok && next.Equal(wantNext)
-	})
+	driver.tick(t)
+	next, ok := s.Next("gated")
+	if !ok || !next.Equal(wantNext) {
+		t.Fatalf("next = %s, ok=%v; want %s", next, ok, wantNext)
+	}
 	if runs.Load() != 0 {
 		t.Fatalf("gated cron ran %d times", runs.Load())
 	}
@@ -117,19 +126,25 @@ func TestCronGateDoesNotReplayMissedTicks(t *testing.T) {
 	}
 
 	allowed.Store(true)
-	time.Sleep(450 * time.Millisecond)
+	driver.tick(t)
+	s.jobsWG.Wait()
 	if runs.Load() != 0 {
 		t.Fatalf("missed cron tick was replayed after gate opened: %d", runs.Load())
 	}
 
 	clock.Set(at(0, 6, 1))
-	waitFor(t, 3*time.Second, func() bool { return runs.Load() == 1 })
+	driver.tick(t)
+	s.jobsWG.Wait()
+	if runs.Load() != 1 {
+		t.Fatalf("cron after next tick = %d, want 1", runs.Load())
+	}
 }
 
 func TestCronStartDropsExpiredTick(t *testing.T) {
 	clock := newFakeClock(at(0, 0, 30))
+	driver := newTickDriver()
 	var runs atomic.Int32
-	s := New(WithClock(clock.Now))
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.AddCron("later", "* * * * *", func(context.Context) error {
 		runs.Add(1)
 		return nil
@@ -140,13 +155,14 @@ func TestCronStartDropsExpiredTick(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
+	defer stopScheduler(t, s)
 
 	next, ok := s.Next("later")
 	if !ok || !next.Equal(at(0, 4, 0)) {
 		t.Fatalf("next = %s, ok=%v", next, ok)
 	}
-	time.Sleep(450 * time.Millisecond)
+	driver.tick(t)
+	s.jobsWG.Wait()
 	if runs.Load() != 0 {
 		t.Fatalf("expired cron tick was replayed: %d", runs.Load())
 	}
@@ -176,11 +192,7 @@ func TestCronOverlapIsSkipped(t *testing.T) {
 
 	clock.Set(at(0, 1, 0))
 	s.runDue(context.Background())
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("cron job did not start")
-	}
+	waitLoopDeadlock(t, started, "cron job start")
 	for range 3 {
 		s.runDue(context.Background())
 	}
@@ -189,10 +201,10 @@ func TestCronOverlapIsSkipped(t *testing.T) {
 		t.Fatalf("running=%v skips=%d", st.Running, st.Skips)
 	}
 	close(release)
-	waitFor(t, 2*time.Second, func() bool {
-		st, _ := s.Status("slow")
-		return !st.Running && st.Runs == 1
-	})
+	s.jobsWG.Wait()
+	if st, _ := s.Status("slow"); st.Running || st.Runs != 1 {
+		t.Fatalf("status after finish = %+v", st)
+	}
 	if peak.Load() != 1 {
 		t.Fatalf("peak concurrency = %d", peak.Load())
 	}
@@ -215,11 +227,7 @@ func TestRunNowRespectsOverlap(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.RunNow(context.Background(), "manual") }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("job did not start")
-	}
+	waitLoopDeadlock(t, started, "job start")
 	if err := s.RunNow(context.Background(), "manual"); !errors.Is(err, ErrJobRunning) {
 		t.Fatalf("second RunNow = %v, want ErrJobRunning", err)
 	}
@@ -239,7 +247,9 @@ func TestRunNowRespectsOverlap(t *testing.T) {
 
 func TestSchedulerStatusAndHistory(t *testing.T) {
 	sentinel := errors.New("boom")
-	s := New()
+	clock := newFakeClock(at(0, 0, 0))
+	driver := newTickDriver()
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.Every("flaky", 10*time.Millisecond, func(context.Context) error {
 		return sentinel
 	}); err != nil {
@@ -248,13 +258,15 @@ func TestSchedulerStatusAndHistory(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
-	waitFor(t, 3*time.Second, func() bool {
-		st, _ := s.Status("flaky")
-		return st.Runs >= 2
-	})
+	defer stopScheduler(t, s)
+
+	for i := 1; i <= 2; i++ {
+		clock.Set(at(0, 0, 0).Add(time.Duration(i) * 10 * time.Millisecond))
+		driver.tick(t)
+		s.jobsWG.Wait()
+	}
 	st, _ := s.Status("flaky")
-	if st.Failures < 2 || st.LastError != sentinel.Error() || st.LastSuccess {
+	if st.Runs < 2 || st.Failures < 2 || st.LastError != sentinel.Error() || st.LastSuccess {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 	history, ok := s.History("flaky", 0)
@@ -271,7 +283,9 @@ func TestSchedulerStatusAndHistory(t *testing.T) {
 }
 
 func TestSchedulerRecoversPanic(t *testing.T) {
-	s := New()
+	clock := newFakeClock(at(0, 0, 0))
+	driver := newTickDriver()
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.Every("panic", 10*time.Millisecond, func(context.Context) error {
 		panic("kaboom")
 	}); err != nil {
@@ -280,12 +294,15 @@ func TestSchedulerRecoversPanic(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
-	waitFor(t, 2*time.Second, func() bool {
-		st, _ := s.Status("panic")
-		return st.Failures >= 1 && !st.Running
-	})
+	defer stopScheduler(t, s)
+
+	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+	driver.tick(t)
+	s.jobsWG.Wait()
 	st, _ := s.Status("panic")
+	if st.Failures < 1 || st.Running {
+		t.Fatalf("status after panic = %+v", st)
+	}
 	if !strings.Contains(st.LastError, "panic") {
 		t.Fatalf("last error = %q", st.LastError)
 	}
@@ -320,19 +337,24 @@ func TestSchedulerStatusAfterRemove(t *testing.T) {
 }
 
 func TestAfterStatusRetainedAfterCompletion(t *testing.T) {
-	s := New()
+	clock := newFakeClock(at(0, 0, 0))
+	driver := newTickDriver()
+	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
 	if err := s.After("once", 10*time.Millisecond, func(context.Context) error { return nil }); err != nil {
 		t.Fatalf("After: %v", err)
 	}
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
-	waitFor(t, 2*time.Second, func() bool {
-		st, ok := s.Status("once")
-		return ok && st.Removed && st.Runs == 1
-	})
-	st, _ := s.Status("once")
+	defer stopScheduler(t, s)
+
+	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+	driver.tick(t)
+	s.jobsWG.Wait()
+	st, ok := s.Status("once")
+	if !ok || !st.Removed || st.Runs != 1 {
+		t.Fatalf("status after completion = %+v, ok=%v", st, ok)
+	}
 	if st.Canceled {
 		t.Fatalf("completed one-shot marked canceled: %+v", st)
 	}

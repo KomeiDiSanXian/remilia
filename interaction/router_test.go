@@ -39,7 +39,7 @@ func (e *captureEmitter) last() (effect.Effect, bool) {
 }
 
 func groupEvent() event.Event {
-	now := time.Now()
+	now := fixedInteractionTestTime
 	return event.Event{
 		Schema: event.SchemaVersion, ID: "e1", DedupKey: "d1",
 		Tenant: "t", Platform: "test", Account: "a",
@@ -49,7 +49,7 @@ func groupEvent() event.Event {
 }
 
 func clickEvent(token, chat, user, dedupKey, nativeID string) event.Event {
-	now := time.Now()
+	now := fixedInteractionTestTime
 	return event.Event{
 		Schema: event.SchemaVersion, ID: "e-" + dedupKey, DedupKey: dedupKey, NativeID: nativeID,
 		Tenant: "t", Platform: "test", Account: "a",
@@ -182,7 +182,7 @@ func TestRouterNoHandlerDoesNotConsume(t *testing.T) {
 	r := newTestRouter()
 	rec, err := r.Registry().Register(context.Background(), Record{
 		Chat: "c1", User: "u1", Payload: "resume", SingleUse: true,
-		Expires: time.Now().Add(time.Minute),
+		Expires: fixedInteractionTestTime.Add(time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("Register: %v", err)

@@ -493,8 +493,7 @@ func (p *Plugin) DeleteRoleChecked(ctx context.Context, actor, name string) erro
 }
 
 func (p *Plugin) deleteRole(ctx context.Context, name string) error {
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+	defer p.lockPersist()()
 	p.mu.Lock()
 	if _, ok := p.roles[name]; !ok {
 		p.mu.Unlock()
@@ -564,8 +563,7 @@ func (p *Plugin) AssignRoleChecked(ctx context.Context, actor, target, roleName 
 //
 // 持久化失败时 HasRole/Authorize 看不到未落盘的授权，重试可在后端恢复后成功。
 func (p *Plugin) assignRole(ctx context.Context, userID, roleName string) error {
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+	defer p.lockPersist()()
 	p.mu.Lock()
 	if _, ok := p.roleLocked(roleName); !ok {
 		p.mu.Unlock()
@@ -626,8 +624,7 @@ func (p *Plugin) RevokeRoleChecked(ctx context.Context, actor, target, roleName 
 
 // revokeRole 先持久化撤销后的角色集合并检查删除/写入结果，再更新内存（#357）。
 func (p *Plugin) revokeRole(ctx context.Context, userID, roleName string) error {
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+	defer p.lockPersist()()
 	p.mu.Lock()
 	nextSet := make(map[string]bool, len(p.userRoles[userID]))
 	for name := range p.userRoles[userID] {

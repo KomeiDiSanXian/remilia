@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 )
 
 type egressFailHook struct {
@@ -94,7 +94,7 @@ func egressDelivery(t *testing.T, id string) egress.Delivery {
 func TestSinkUnavailableThenRecoversAndStreamCanRestart(t *testing.T) {
 	hook := &egressFailHook{}
 	client := redisEgressClient(t, hook)
-	stream := fmt.Sprintf("remilia:egress:fault:%d:%d", os.Getpid(), time.Now().UnixNano())
+	stream := testutil.UniqueName(t, "remilia:egress:fault-")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -105,6 +105,7 @@ func TestSinkUnavailableThenRecoversAndStreamCanRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open sink: %v", err)
 	}
+	t.Cleanup(func() { _ = sink.Close(context.Background()) })
 	d1 := egressDelivery(t, "e1")
 	hook.fail.Store(true)
 	err = sink.Deliver(ctx, d1)
@@ -147,7 +148,7 @@ func TestSinkUnavailableThenRecoversAndStreamCanRestart(t *testing.T) {
 func TestSinkCanceledContextMapsRetryableError(t *testing.T) {
 	hook := &egressFailHook{}
 	client := redisEgressClient(t, hook)
-	stream := fmt.Sprintf("remilia:egress:cancel:%d:%d", os.Getpid(), time.Now().UnixNano())
+	stream := testutil.UniqueName(t, "remilia:egress:cancel-")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -157,6 +158,7 @@ func TestSinkCanceledContextMapsRetryableError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = sink.Close(context.Background()) })
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	err = sink.Deliver(canceled, egressDelivery(t, "canceled"))

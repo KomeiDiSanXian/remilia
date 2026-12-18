@@ -55,7 +55,6 @@ func TestMCPClientTimeoutCleanupLeavesNoGoroutines(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	closeRelease := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(closeRelease)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case started <- struct{}{}:
@@ -69,6 +68,7 @@ func TestMCPClientTimeoutCleanupLeavesNoGoroutines(t *testing.T) {
 		}
 	}))
 	t.Cleanup(httpServer.Close)
+	t.Cleanup(closeRelease)
 	client, err := NewMCPClient(MCPConfig{
 		Name:       "slow",
 		URL:        httpServer.URL,
@@ -78,16 +78,26 @@ func TestMCPClientTimeoutCleanupLeavesNoGoroutines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMCPClient: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err = client.Initialize(ctx)
-	if !errors.Is(err, ErrMCPTimeout) {
-		t.Fatalf("Initialize error = %v, want ErrMCPTimeout", err)
-	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Initialize(ctx)
+		done <- err
+	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("server handler never received request")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrMCPTimeout) {
+			t.Fatalf("Initialize error = %v, want ErrMCPTimeout", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Initialize did not return after cancel (deadlock guard)")
 	}
 	closeRelease()
 }

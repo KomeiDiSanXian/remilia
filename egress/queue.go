@@ -18,6 +18,8 @@ type envelopeQueue struct {
 	closed   bool
 	notify   chan struct{}
 	done     chan struct{}
+	// onPopWait 是包内测试观察点：pop 进入阻塞等待前调用；生产为 nil。
+	onPopWait func()
 }
 
 func newEnvelopeQueue(capacity int, policy DropPolicy) *envelopeQueue {
@@ -94,6 +96,9 @@ func (q *envelopeQueue) pop(ctx context.Context) (Delivery, bool) {
 		q.mu.Unlock()
 		if ctx != nil && ctx.Err() != nil {
 			return Delivery{}, false
+		}
+		if q.onPopWait != nil {
+			q.onPopWait()
 		}
 		select {
 		case <-q.notify:

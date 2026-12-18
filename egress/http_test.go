@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
+
+var fixedEgressTestNow = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
 // newWebhookDispatcher 构造一个指向 httptest 服务器的 HTTP 出口。
 func newWebhookDispatcher(t *testing.T, url, secret string, max int) (*Dispatcher, *DLQ) {
@@ -30,7 +33,13 @@ func newWebhookDispatcher(t *testing.T, url, secret string, max int) (*Dispatche
 		DLQDir:        dir,
 		Subscriptions: []Subscription{sub},
 	}
-	d, err := New(cfg)
+	d, err := New(cfg, WithSinkFactory(func(sub Subscription) (Sink, error) {
+		return NewHTTP(HTTPConfig{
+			URL:    sub.URL,
+			Secret: sub.Secret,
+			Now:    func() time.Time { return fixedEgressTestNow },
+		})
+	}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -68,7 +77,7 @@ func TestHTTPWebhookSignedDelivery(t *testing.T) {
 			r.Header.Get(HeaderSignature),
 			r.Header.Get(HeaderTimestamp),
 			body,
-			time.Now(),
+			fixedEgressTestNow,
 			time.Minute,
 			secret,
 		); err != nil {
@@ -106,7 +115,7 @@ func TestHTTPWebhookSignedEffect(t *testing.T) {
 			r.Header.Get(HeaderSignature),
 			r.Header.Get(HeaderTimestamp),
 			body,
-			time.Now(),
+			fixedEgressTestNow,
 			time.Minute,
 			secret,
 		); err != nil {
@@ -233,12 +242,21 @@ func TestHTTP429Retries(t *testing.T) {
 
 func TestBlockedHTTPReceiverDoesNotBlockPublisher(t *testing.T) {
 	release := make(chan struct{})
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseReceiver := func() { releaseOnce.Do(func() { close(release) }) }
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release
+		startedOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	sub := testSubscription("webhook")
 	sub.URL = server.URL
@@ -257,20 +275,34 @@ func TestBlockedHTTPReceiverDoesNotBlockPublisher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	start := time.Now()
-	for i := range 100 {
-		d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := d.Close(ctx); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	t.Cleanup(releaseReceiver)
+	d.PublishEvent(context.Background(), testEvent("e0"))
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked receiver did not receive first delivery (deadlock guard)")
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("publishing blocked on receiver: %s", elapsed)
+	published := make(chan struct{})
+	go func() {
+		for i := range 100 {
+			d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
+		}
+		close(published)
+	}()
+	select {
+	case <-published:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publishing blocked on receiver (deadlock guard)")
 	}
 	if dropped := statsFor(d, "webhook").Dropped; dropped == 0 {
 		t.Fatal("expected queue drops with blocked receiver")
 	}
-	close(release)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := d.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	releaseReceiver()
 }

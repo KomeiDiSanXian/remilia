@@ -66,18 +66,20 @@ func msg(text string) event.Event {
 
 func TestRemindFire(t *testing.T) {
 	eng, h, em := newHost(t)
-	if err := eng.Process(engine.WithEmitter(context.Background(), em), msg("/remind 10m 喝水")); err != nil {
-		t.Fatalf("Process: %v", err)
-	}
 	inst, _ := h.Get("remind")
 	p := inst.(*Plugin)
 	if p.emitter == nil {
 		t.Fatal("emitter not injected")
 	}
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return base }
+	if err := eng.Process(engine.WithEmitter(context.Background(), em), msg("/remind 10m 喝水")); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
 	em.mu.Lock()
 	em.effects = nil
 	em.mu.Unlock()
-	p.now = func() time.Time { return time.Now().Add(11 * time.Minute) }
+	p.now = func() time.Time { return base.Add(11 * time.Minute) }
 	if err := p.due(context.Background()); err != nil {
 		t.Fatalf("due: %v", err)
 	}

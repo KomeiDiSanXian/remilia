@@ -375,7 +375,7 @@ func TestRegistryCASExhaustion(t *testing.T) {
 	t.Run("persistent CAS mismatch replays after retry bound", func(t *testing.T) {
 		store := &conflictStore{Store: state.NewMemory()}
 		reg := NewRegistry(store)
-		rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: time.Now().Add(time.Minute)})
+		rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: fixedInteractionTestTime.Add(time.Minute)})
 		if err != nil {
 			t.Fatalf("Register: %v", err)
 		}
@@ -402,7 +402,7 @@ func TestRegistryCASExhaustion(t *testing.T) {
 		casErr := errors.New("cas backend failed")
 		store := &conflictStore{Store: state.NewMemory(), casErr: casErr}
 		reg := NewRegistry(store)
-		rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: time.Now().Add(time.Minute)})
+		rec, err := reg.Register(ctx, Record{Chat: "c1", User: "u1", SingleUse: true, Expires: fixedInteractionTestTime.Add(time.Minute)})
 		if err != nil {
 			t.Fatalf("Register: %v", err)
 		}

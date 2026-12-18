@@ -39,6 +39,10 @@ type reloadOptions struct {
 	Parse func([]byte) (*Config, error)
 	// ReadFile 可替换读取函数，测试使用；默认 os.ReadFile。
 	ReadFile func(string) ([]byte, error)
+	// NewTicker 可注入确定性 ticker 源，仅测试使用；nil 时使用 time.NewTicker。
+	NewTicker func(time.Duration) (<-chan time.Time, func())
+	// WaitDebounce 可注入 debounce 等待，仅测试使用；nil 时使用 time.NewTimer。
+	WaitDebounce func(ctx context.Context, d time.Duration) bool
 }
 
 // configReloader 轮询配置文件并把可热加载字段应用到运行中的组件。
@@ -49,15 +53,17 @@ type reloadOptions struct {
 //   - 应用阶段只改 logging.*，不重启 runtime、不丢弃事件；
 //   - 重启专属字段变化时接受配置但记录 restart_required，由 /healthz 暴露。
 type configReloader struct {
-	enabled  bool
-	path     string
-	interval time.Duration
-	debounce time.Duration
-	parse    func([]byte) (*Config, error)
-	apply    func(*Config) error
-	validate func(*Config) error
-	readFile func(string) ([]byte, error)
-	logger   *slog.Logger
+	enabled      bool
+	path         string
+	interval     time.Duration
+	debounce     time.Duration
+	parse        func([]byte) (*Config, error)
+	apply        func(*Config) error
+	validate     func(*Config) error
+	readFile     func(string) ([]byte, error)
+	newTicker    func(time.Duration) (<-chan time.Time, func())
+	waitDebounce func(ctx context.Context, d time.Duration) bool
+	logger       *slog.Logger
 
 	// applyMu 串行化 Reload，保证解析/应用/记录是一个整体。
 	applyMu sync.Mutex
@@ -96,17 +102,26 @@ func newConfigReloader(opts reloadOptions) (*configReloader, error) {
 	if opts.Apply == nil {
 		opts.Apply = func(*Config) error { return nil }
 	}
+	newTicker := opts.NewTicker
+	if newTicker == nil {
+		newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+			ticker := time.NewTicker(d)
+			return ticker.C, ticker.Stop
+		}
+	}
 	r := &configReloader{
-		enabled:  opts.Enabled,
-		path:     opts.Path,
-		interval: opts.Interval,
-		debounce: opts.Debounce,
-		parse:    opts.Parse,
-		apply:    opts.Apply,
-		validate: opts.Validate,
-		readFile: opts.ReadFile,
-		logger:   opts.Logger,
-		current:  opts.Initial,
+		enabled:      opts.Enabled,
+		path:         opts.Path,
+		interval:     opts.Interval,
+		debounce:     opts.Debounce,
+		parse:        opts.Parse,
+		apply:        opts.Apply,
+		validate:     opts.Validate,
+		readFile:     opts.ReadFile,
+		newTicker:    newTicker,
+		waitDebounce: opts.WaitDebounce,
+		logger:       opts.Logger,
+		current:      opts.Initial,
 	}
 	if r.enabled {
 		r.seed()
@@ -177,13 +192,13 @@ func (r *configReloader) seed() {
 // loop 按固定间隔读取配置；检测到变化后等待防抖窗口再应用。
 func (r *configReloader) loop(ctx context.Context, done chan struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(r.interval)
-	defer ticker.Stop()
+	ticks, stop := r.newTicker(r.interval)
+	defer stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 		}
 		raw, err := r.readFile(r.path)
 		if err != nil {
@@ -228,12 +243,18 @@ func (r *configReloader) settle(ctx context.Context, raw []byte) ([]byte, bool) 
 	stable := raw
 	// 上限避免持续写入把监听协程永久卡住。
 	for range 10 {
-		timer := time.NewTimer(r.debounce)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, false
-		case <-timer.C:
+		if r.waitDebounce != nil {
+			if !r.waitDebounce(ctx, r.debounce) {
+				return nil, false
+			}
+		} else {
+			timer := time.NewTimer(r.debounce)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, false
+			case <-timer.C:
+			}
 		}
 		next, err := r.readFile(r.path)
 		if err != nil {

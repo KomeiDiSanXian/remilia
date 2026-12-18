@@ -164,12 +164,27 @@ type Outbox struct {
 	appendFault func(typ uint16) error
 	// hook 是测试故障/崩溃注入点；生产为 nil。
 	hook func(op string) error
+	// onWaitIdle/onCloseWait 是包内测试观察点；生产为 nil。
+	onWaitIdle  func()
+	onCloseWait func()
 
 	expired atomic.Uint64
 }
 
+type openHooks struct {
+	now         func() time.Time
+	appendFault func(typ uint16) error
+	hook        func(op string) error
+	onWaitIdle  func()
+	onCloseWait func()
+}
+
 // Open 打开或创建 outbox，并重放未 commit 的效果。
 func Open(ctx context.Context, cfg Config) (*Outbox, error) {
+	return openWithHooks(ctx, cfg, openHooks{})
+}
+
+func openWithHooks(ctx context.Context, cfg Config, hooks openHooks) (*Outbox, error) {
 	if cfg.Dir == "" {
 		return nil, errors.New("fileoutbox: empty dir")
 	}
@@ -209,16 +224,24 @@ func Open(ctx context.Context, cfg Config) (*Outbox, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fileoutbox: open: %w", err)
 	}
+	now := hooks.now
+	if now == nil {
+		now = time.Now
+	}
 	o := &Outbox{
-		cfg:       cfg,
-		file:      f,
-		queues:    make(map[string]*outQueue),
-		pending:   make(map[string]uint64),
-		done:      make(map[string]time.Time),
-		effects:   make(map[uint64]effect.Effect),
-		now:       time.Now,
-		closeDone: make(chan struct{}),
-		closeCh:   make(chan struct{}),
+		cfg:         cfg,
+		file:        f,
+		queues:      make(map[string]*outQueue),
+		pending:     make(map[string]uint64),
+		done:        make(map[string]time.Time),
+		effects:     make(map[uint64]effect.Effect),
+		now:         now,
+		closeDone:   make(chan struct{}),
+		closeCh:     make(chan struct{}),
+		appendFault: hooks.appendFault,
+		hook:        hooks.hook,
+		onWaitIdle:  hooks.onWaitIdle,
+		onCloseWait: hooks.onCloseWait,
 	}
 	o.cond = sync.NewCond(&o.mu)
 	if err := o.load(); err != nil {
@@ -253,7 +276,11 @@ func (o *Outbox) Start(ctx context.Context) error {
 
 // OpenAndStart 等价于 Open + Start，供不需要两阶段生命周期的调用方使用。
 func OpenAndStart(ctx context.Context, cfg Config) (*Outbox, error) {
-	o, err := Open(ctx, cfg)
+	return openAndStartWithHooks(ctx, cfg, openHooks{})
+}
+
+func openAndStartWithHooks(ctx context.Context, cfg Config, hooks openHooks) (*Outbox, error) {
+	o, err := openWithHooks(ctx, cfg, hooks)
 	if err != nil {
 		return nil, err
 	}
@@ -1013,12 +1040,17 @@ func (o *Outbox) WaitIdle(ctx context.Context) error {
 	defer stop()
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	notified := false
 	for {
 		if len(o.pending) == 0 {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !notified && o.onWaitIdle != nil {
+			notified = true
+			o.onWaitIdle()
 		}
 		o.cond.Wait()
 	}
@@ -1049,6 +1081,9 @@ func (o *Outbox) Close(ctx context.Context) error {
 	close(o.closeCh)
 	o.cond.Broadcast()
 	o.mu.Unlock()
+	if o.onCloseWait != nil {
+		o.onCloseWait()
+	}
 
 	// 排空队列并等待所有 worker（含在途发送）退出后再关闭日志。
 	o.wg.Wait()

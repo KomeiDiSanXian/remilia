@@ -177,7 +177,7 @@ func TestRuntimeQuotaReject(t *testing.T) {
 			t.Fatal("Push failed")
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for quotaErrs.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -232,7 +232,7 @@ func TestRuntimeQuotaWaitDoesNotDrop(t *testing.T) {
 			t.Fatal("Push failed")
 		}
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for (handled.Load() < 5 || sp.Stats().Committed < 5) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}

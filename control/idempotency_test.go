@@ -12,7 +12,7 @@ import (
 )
 
 func TestMemoryIdempotencyStoreTTLAndOverwrite(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
 	store := newMemoryIdempotencyStore(time.Hour, func() time.Time { return now })
 	record := IdempotencyRecord{Key: "k", RequestHash: "h", Status: 200, Body: `{"ok":true}`, CreatedAt: now}
 	if err := store.Put(record); err != nil {
@@ -41,7 +41,7 @@ func TestMemoryIdempotencyStoreTTLAndOverwrite(t *testing.T) {
 
 func TestFileIdempotencyStoreRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "idempotency.json")
-	now := time.Now()
+	now := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
 	store, err := OpenFileIdempotencyStore(path, time.Hour)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

@@ -22,14 +22,35 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// withWait 替换 Acquire 的等待实现，仅供包内测试确定性验证取消与重试。
+func withWait(wait func(context.Context, time.Duration) error) Option {
+	return func(l *Limiter) {
+		if wait != nil {
+			l.wait = wait
+		}
+	}
+}
+
+func waitTimer(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // Limiter 是 per-account 入口配额。
 //
 // 一个 Limiter 可以管理多个账号（按 AccountRef.Key 分桶），也可以每个 Runtime
 // 各持有一个；两种方式语义相同。令牌桶只在 PerSecond > 0 时生效，每日配额只在
 // DailyQuota > 0 时生效，两者可以独立或同时使用。
 type Limiter struct {
-	cfg Config
-	now func() time.Time
+	cfg  Config
+	now  func() time.Time
+	wait func(context.Context, time.Duration) error
 
 	mu       sync.Mutex
 	accounts map[string]*bucket
@@ -57,6 +78,7 @@ func NewLimiter(cfg Config, opts ...Option) (*Limiter, error) {
 	l := &Limiter{
 		cfg:      cfg,
 		now:      func() time.Time { return time.Now().UTC() },
+		wait:     waitTimer,
 		accounts: make(map[string]*bucket),
 	}
 	for _, opt := range opts {
@@ -127,12 +149,8 @@ func (l *Limiter) Acquire(ctx context.Context, ref identity.AccountRef) (WaitInf
 		if wait <= 0 {
 			wait = time.Millisecond
 		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return info, ctx.Err()
-		case <-timer.C:
+		if err := l.wait(ctx, wait); err != nil {
+			return info, err
 		}
 	}
 }

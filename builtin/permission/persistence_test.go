@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -94,47 +95,55 @@ func TestConcurrentGrantKeepsAllPermissions(t *testing.T) {
 }
 
 func TestGrantRevokePersistenceRaceDoesNotResurrect(t *testing.T) {
-	ctx := context.Background()
-	base := state.NewMemory()
-	gate := &gateStore{
-		Store:   base,
-		gate:    make(chan struct{}),
-		entered: make(chan struct{}),
-	}
-	p := newPersistencePlugin(gate)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		base := state.NewMemory()
+		gate := &gateStore{
+			Store:   base,
+			gate:    make(chan struct{}),
+			entered: make(chan struct{}),
+		}
+		p := newPersistencePlugin(gate)
+		p.persistGate = make(chan struct{}, 1)
 
-	grantDone := make(chan error, 1)
-	go func() { grantDone <- p.Grant(ctx, "u1", "admin") }()
-	select {
-	case <-gate.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("grant did not reach store.Put")
-	}
+		grantDone := make(chan error, 1)
+		go func() { grantDone <- p.Grant(ctx, "u1", "admin") }()
+		select {
+		case <-gate.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("grant did not reach store.Put")
+		}
 
-	revokeDone := make(chan error, 1)
-	go func() { revokeDone <- p.Revoke(ctx, "u1", "admin") }()
-	select {
-	case err := <-revokeDone:
-		t.Fatalf("revoke completed before grant persisted: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(gate.gate)
-	if err := <-grantDone; err != nil {
-		t.Fatalf("grant: %v", err)
-	}
-	if err := <-revokeDone; err != nil {
-		t.Fatalf("revoke: %v", err)
-	}
-	if p.Has("u1", "admin") {
-		t.Fatal("revoked grant still in memory")
-	}
-	reloaded := newPersistencePlugin(base)
-	if err := reloaded.load(ctx); err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if reloaded.Has("u1", "admin") {
-		t.Fatal("revoked grant resurrected after reload")
-	}
+		revokeDone := make(chan error, 1)
+		go func() { revokeDone <- p.Revoke(ctx, "u1", "admin") }()
+		// synctest.Wait 保证 Grant 阻塞在 store gate、Revoke 持久阻塞在
+		// persistGate 信号量上，再断言 Revoke 未完成（无需 sleep/负向等待）。
+		synctest.Wait()
+		select {
+		case err := <-revokeDone:
+			close(gate.gate)
+			<-grantDone
+			t.Fatalf("revoke completed before grant persisted: %v", err)
+		default:
+		}
+		close(gate.gate)
+		if err := <-grantDone; err != nil {
+			t.Fatalf("grant: %v", err)
+		}
+		if err := <-revokeDone; err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		if p.Has("u1", "admin") {
+			t.Fatal("revoked grant still in memory")
+		}
+		reloaded := newPersistencePlugin(base)
+		if err := reloaded.load(ctx); err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if reloaded.Has("u1", "admin") {
+			t.Fatal("revoked grant resurrected after reload")
+		}
+	})
 }
 
 func TestGrantStoreFailureRollsBack(t *testing.T) {

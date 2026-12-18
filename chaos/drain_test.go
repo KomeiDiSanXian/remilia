@@ -11,6 +11,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/redislease"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
@@ -92,7 +93,7 @@ func newDrainNode(t *testing.T, leases lease.Assigner, account identity.AccountR
 func TestDrainDuringTrafficTakeover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	account := identity.AccountRef{Tenant: "chaos", Platform: "drain", Account: fmt.Sprintf("h-%d", time.Now().UnixNano())}
+	account := identity.AccountRef{Tenant: "chaos", Platform: "drain", Account: testutil.UniqueName(t, "h-")}
 	leases := lease.NewMemory()
 	defer leases.Close()
 	sp := spool.NewMemory()
@@ -158,7 +159,7 @@ func TestDrainDuringTrafficTakeover(t *testing.T) {
 func TestRedisDrainHandover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	account := identity.AccountRef{Tenant: "chaos", Platform: "drain", Account: fmt.Sprintf("redis-%d", time.Now().UnixNano())}
+	account := identity.AccountRef{Tenant: "chaos", Platform: "drain", Account: testutil.UniqueName(t, "redis-")}
 	client := redisClient(t)
 	defer client.Close()
 	defer func() {

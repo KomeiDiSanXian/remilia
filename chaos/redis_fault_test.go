@@ -48,7 +48,7 @@ func cleanupRedisPatterns(t *testing.T, client *redis.Client, patterns ...string
 }
 
 func chaosEgressDelivery(id string) egress.Delivery {
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	ev := event.Event{
 		Schema:     event.SchemaVersion,
 		ID:         id,

@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/permission"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -62,7 +61,7 @@ func newHost(t *testing.T) (*engine.Engine, *plugin.Host) {
 }
 
 func TestAntispamDeletesAndWarns(t *testing.T) {
-	eng, h := newHost(t)
+	eng, _ := newHost(t)
 	em := &emitter{}
 	ctx := engine.WithEmitter(context.Background(), em)
 	for i := range 3 {
@@ -99,8 +98,6 @@ func TestAntispamDeletesAndWarns(t *testing.T) {
 			t.Fatalf("delete after off: %+v", em.effects)
 		}
 	}
-	_ = h
-	time.Sleep(time.Millisecond)
 }
 
 // TestAntispamDoesNotBlockNonSpamForLaterHandlers 对应 #314：

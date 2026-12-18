@@ -95,7 +95,7 @@ func TestMediaStoreGCAfterFailedPutRemovesStaleTemps(t *testing.T) {
 			t.Fatalf("WriteFile %s: %v", name, err)
 		}
 	}
-	res, err := store.GC(ctx, time.Now())
+	res, err := store.GC(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
