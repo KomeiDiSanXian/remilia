@@ -75,8 +75,7 @@ func mcpResponseError(err error, allowToolError bool) bool {
 	if errors.Is(err, ErrMCPProtocol) {
 		return true
 	}
-	var rpcErr *MCPError
-	if errors.As(err, &rpcErr) {
+	if _, ok := errors.AsType[*MCPError](err); ok {
 		return true
 	}
 	return allowToolError && errors.Is(err, ErrMCPToolError)
