@@ -251,9 +251,9 @@ func TestEgressRetryDLQRequeueRestartSignedDelivery(t *testing.T) {
 		t.Fatalf("initial failed delivery signature: %v", err)
 	}
 
-	dlq := dispatcher.DLQ()
-	if dlq == nil {
-		t.Fatal("dispatcher has no DLQ")
+	dlq, err := egress.OpenDLQ(dlqDir)
+	if err != nil {
+		t.Fatalf("OpenDLQ: %v", err)
 	}
 	records, err := dlq.List(context.Background(), "audit")
 	if err != nil {
@@ -325,7 +325,11 @@ func TestEgressRetryDLQRequeueRestartSignedDelivery(t *testing.T) {
 	); err != nil {
 		t.Fatalf("requeued signature: %v", err)
 	}
-	if pending, err := restarted.DLQ().Requeued("audit"); err != nil || len(pending) != 0 {
+	reopenedDLQ, err := egress.OpenDLQ(dlqDir)
+	if err != nil {
+		t.Fatalf("OpenDLQ after restart: %v", err)
+	}
+	if pending, err := reopenedDLQ.Requeued("audit"); err != nil || len(pending) != 0 {
 		t.Fatalf("requeue file after restart = %v, %v; want empty", pending, err)
 	}
 	if stale, err := app.BuildEgress(cfg2, nil); err != nil {
