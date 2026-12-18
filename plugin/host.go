@@ -73,6 +73,15 @@ type Context struct {
 	Random      clock.Random
 	IDGenerator clock.IDGenerator
 
+	// Metrics 注册插件命名空间内的 Prometheus 指标（可选、nil-safe；#426）。
+	Metrics *MetricsRegistrar
+	// Health 上报当前插件实例的结构化健康状态（可选、nil-safe；#426）。
+	Health *HealthRegistrar
+	// DoctorChecks 注册插件 doctor 检查（可选、nil-safe；#426）。
+	DoctorChecks *DoctorRegistrar
+	// AdminRoutes 注册受 RBAC 保护的插件 admin 路由（可选、nil-safe；#426）。
+	AdminRoutes *AdminRouteRegistrar
+
 	// Generation 是当前 Host incarnation；0 表示未知。
 	Generation Generation
 	// Generations 记录 Services 中跨 scope 依赖注入时的 generation。
@@ -124,6 +133,9 @@ type HostConfig struct {
 	SetupTimeout time.Duration
 	// Primitives 是注入的时间/随机/ID 原语（#441）；缺省字段补齐为真实实现。
 	Primitives clock.Source
+	// Extensions 是共享的插件扩展注册表（#426）；nil 时 Host 自建独立注册表，
+	// 可通过 Host.Extensions() 接入 control/doctor。
+	Extensions *ExtensionRegistry
 }
 
 // hostRegistrationSeq 为每个 Host 生成进程内唯一的注册分组命名空间。
@@ -179,6 +191,11 @@ type Host struct {
 
 	// primitives 是 Host 级时间/随机/ID 原语（#441）。
 	primitives clock.Source
+
+	// extensions/extSessions 保存插件扩展注册表与当前生命周期会话（#426）；
+	// 会话按 opMu 串行发布/关闭，健康上报按会话锁 + 注册表锁更新。
+	extensions  *ExtensionRegistry
+	extSessions map[string]*extensionSession
 }
 
 type depRecord struct {
@@ -227,19 +244,25 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 		timeoutCtx = context.WithTimeout
 	}
 	primitives := clock.Normalize(cfg.Primitives)
+	extensions := cfg.Extensions
+	if extensions == nil {
+		extensions = NewExtensionRegistry()
+	}
 	h := &Host{
-		cfg:        cfg,
-		timeoutCtx: timeoutCtx,
-		primitives: primitives,
-		hostID:     hostRegistrationSeq.Add(1),
-		instances:  make(map[string]any),
-		descs:      make(map[string]*Descriptor),
-		configs:    make(map[string]map[string]any),
-		deps:       make(map[string]depRecord),
-		disabled:   cloneBoolMap(cfg.Disabled),
-		revisions:  make(map[string]uint64),
-		lateSetups: make(map[string]bool),
-		busEpochs:  make(map[string][]uint64),
+		cfg:         cfg,
+		timeoutCtx:  timeoutCtx,
+		primitives:  primitives,
+		hostID:      hostRegistrationSeq.Add(1),
+		instances:   make(map[string]any),
+		descs:       make(map[string]*Descriptor),
+		configs:     make(map[string]map[string]any),
+		deps:        make(map[string]depRecord),
+		disabled:    cloneBoolMap(cfg.Disabled),
+		revisions:   make(map[string]uint64),
+		lateSetups:  make(map[string]bool),
+		busEpochs:   make(map[string][]uint64),
+		extensions:  extensions,
+		extSessions: make(map[string]*extensionSession),
 	}
 	if cfg.Bus != nil {
 		// 每个 Host 用独立 owner 前缀派生总线视图：多个 Host 共享同一总线时，
@@ -256,6 +279,17 @@ func (h *Host) Bus() *Bus {
 		return nil
 	}
 	return h.cfg.Bus
+}
+
+// Extensions 返回本 Host 使用的插件扩展注册表（#426）。
+//
+// HostConfig.Extensions 未配置时返回 Host 自建的注册表，因此直接把
+// host.Extensions() 传给 control.Config/doctor.Input 也可工作。
+func (h *Host) Extensions() *ExtensionRegistry {
+	if h == nil {
+		return nil
+	}
+	return h.extensions
 }
 
 // busFor 返回某个插件的总线视图（订阅时自动按插件名归属）。
@@ -544,12 +578,21 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	}
 	busEpoch := h.beginBusEpoch(name)
 	regEngine := h.beginRegistrationEngine(name)
-	pctx := h.contextForEngine(ctx, name, regEngine)
+	session := h.newExtensionSession(name, false)
+	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
 		inst, err := d.Setup(pctx)
 		if err != nil {
+			session.close(false)
 			h.invalidateSetup(name)
 			h.closeBusEpoch(name, busEpoch)
+			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
+		}
+		if err := h.commitExtensionSession(name, session); err != nil {
+			session.close(false)
+			h.invalidateSetup(name)
+			h.closeBusEpoch(name, busEpoch)
+			closeInstance(inst)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		return inst, nil
@@ -569,14 +612,23 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	select {
 	case r := <-ch:
 		if r.err != nil {
+			session.close(false)
 			h.invalidateSetup(name)
 			h.closeBusEpoch(name, busEpoch)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, r.err)
 		}
+		if err := h.commitExtensionSession(name, session); err != nil {
+			session.close(false)
+			h.invalidateSetup(name)
+			h.closeBusEpoch(name, busEpoch)
+			closeInstance(r.inst)
+			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
+		}
 		return r.inst, nil
 	case <-timeoutCtx.Done():
-		// #281/#358：关闭本次注册代次、清理已注册 matcher，并封闭本代 Bus
-		// 订阅；仍在运行的 Setup goroutine 之后创建的 matcher/订阅都会被拒绝。
+		// #281/#358/#426：关闭本次注册代次、清理已注册 matcher/扩展，并封闭
+		// 本代 Bus 订阅；仍在运行的 Setup goroutine 之后的迟到注册都会被拒绝。
+		session.close(false)
 		h.invalidateSetup(name)
 		h.closeBusEpoch(name, busEpoch)
 		h.fenceLateSetup(name)
@@ -591,6 +643,50 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		}()
 		return nil, fmt.Errorf("plugin: setup %q: %w", name, timeoutCtx.Err())
 	}
+}
+
+func closeInstance(inst any) {
+	if inst == nil {
+		return
+	}
+	if closer, ok := inst.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+// commitExtensionSession 原子发布会话注册并关闭被替换的旧会话（#426）。
+func (h *Host) commitExtensionSession(name string, session *extensionSession) error {
+	if session == nil {
+		return nil
+	}
+	if err := session.commit(); err != nil {
+		return err
+	}
+	if h.extSessions == nil {
+		h.extSessions = make(map[string]*extensionSession)
+	}
+	prev := h.extSessions[name]
+	h.extSessions[name] = session
+	if prev != nil && prev != session {
+		if prev.healthToken == session.healthToken {
+			// Setup→Activate 或同实例重载：旧实例持有的 Health 句柄继续有效，
+			// 通过后继会话落到当前生效注册（#426）。
+			prev.linkSuccessor(session)
+		} else {
+			prev.close(false)
+		}
+	}
+	return nil
+}
+
+// removeExtensionSession 立即移除插件的生效扩展，防止拆除后路由/指标继续命中（#426）。
+func (h *Host) removeExtensionSession(name string) {
+	session := h.extSessions[name]
+	if session == nil {
+		return
+	}
+	session.close(true)
+	delete(h.extSessions, name)
 }
 
 // invalidateSetup 让一次失败/超时 Setup 的注册全部失效（#281）。
@@ -757,9 +853,15 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 		return nil
 	}
 	regEngine := h.beginRegistrationEngine(name)
-	pctx := h.contextForEngine(ctx, name, regEngine)
+	session := h.newExtensionSession(name, true)
+	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
 		if err := d.Activate(pctx); err != nil {
+			session.close(false)
+			return fmt.Errorf("plugin: activate %q: %w", name, err)
+		}
+		if err := h.commitExtensionSession(name, session); err != nil {
+			session.close(false)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
 		}
 		return nil
@@ -772,12 +874,18 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 	select {
 	case err := <-ch:
 		if err != nil {
+			session.close(false)
+			return fmt.Errorf("plugin: activate %q: %w", name, err)
+		}
+		if err := h.commitExtensionSession(name, session); err != nil {
+			session.close(false)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
 		}
 		return nil
 	case <-timeoutCtx.Done():
-		// 超时 Activate 的 goroutine 仍可能注册 matcher/订阅：关闭本视图注册代次
-		// 并 fence 迟到副作用，直到 goroutine 真正退出后才解除 Host 阻塞标记。
+		// 超时 Activate 的 goroutine 仍可能注册 matcher/订阅/扩展：关闭本次
+		// 会话与注册代次，并 fence 迟到副作用，直到 goroutine 真正退出。
+		session.close(false)
 		h.fenceLateSetup(name)
 		go func() {
 			if err := <-ch; err != nil {
@@ -818,6 +926,9 @@ func (h *Host) deactivateActive(ctx context.Context) {
 }
 
 func (h *Host) reset() {
+	for name := range h.extSessions {
+		h.removeExtensionSession(name)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.instances = make(map[string]any)
@@ -871,7 +982,8 @@ func (h *Host) Stop(ctx context.Context) error {
 func (h *Host) teardown(ctx context.Context, order []string) error {
 	var errs []error
 	for _, name := range slices.Backward(order) {
-
+		// #426：先撤销指标/健康检查/路由，再调用 Teardown，避免拆除期间继续命中。
+		h.removeExtensionSession(name)
 		d := h.descs[name]
 		if d != nil && d.Teardown != nil {
 			if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
@@ -1010,10 +1122,10 @@ func (h *Host) requires(name, target string) bool {
 }
 
 func (h *Host) contextFor(ctx context.Context, name string) *Context {
-	return h.contextForEngine(ctx, name, h.scopedEngine(name))
+	return h.contextForEngine(ctx, name, h.scopedEngine(name), nil)
 }
 
-func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *engine.Engine) *Context {
+func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *engine.Engine, session *extensionSession) *Context {
 	h.mu.Lock()
 	generation := h.generation
 	instances := make(map[string]any, len(h.instances))
@@ -1065,6 +1177,16 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 			}
 		}
 	}
+	var metricsReg *MetricsRegistrar
+	var healthReg *HealthRegistrar
+	var doctorReg *DoctorRegistrar
+	var routesReg *AdminRouteRegistrar
+	if session != nil {
+		metricsReg = &MetricsRegistrar{session: session}
+		healthReg = &HealthRegistrar{session: session}
+		doctorReg = &DoctorRegistrar{session: session}
+		routesReg = &AdminRouteRegistrar{session: session}
+	}
 	return &Context{
 		Ctx:             ctx,
 		Account:         h.cfg.Account,
@@ -1098,6 +1220,10 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Clock:        h.primitives.Clock,
 		Random:       h.primitives.Random,
 		IDGenerator:  h.primitives.IDGenerator,
+		Metrics:      metricsReg,
+		Health:       healthReg,
+		DoctorChecks: doctorReg,
+		AdminRoutes:  routesReg,
 		depScopes:    scopes,
 		depRevisions: depRevisions,
 		host:         h,
@@ -1468,21 +1594,35 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	// 钩子里新注册的 matcher 归属该插件新代次；成功后旧实例的有效代次仍保留，
 	// 失败则回滚到上一代次并拒绝本次钩子 goroutine 的迟到注册。
 	regEngine := h.beginRegistrationEngine(name)
-	next, err := h.callReload(ctx, name, d, prev, regEngine)
+	session := h.newExtensionSession(name, true)
+	next, err := h.callReload(ctx, name, d, prev, regEngine, session)
 	if err != nil {
 		// #358：失败钩子注册的 matcher/订阅属于本次新代次，必须回滚/封闭；
 		// 旧实例在上一代次的 matcher 与订阅保持不变。
+		session.close(false)
 		if h.cfg.Engine != nil {
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
 		h.closeBusEpoch(name, busEpoch)
 		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，尽力回收。
 		if next != nil && !sameInstance(prev, next) {
-			if closer, ok := next.(io.Closer); ok {
-				if cerr := closer.Close(); cerr != nil {
-					h.cfg.Logger.Warn("plugin: close failed instance after reload error", "plugin", name, "error", cerr)
-				}
-			}
+			closeInstance(next)
+		}
+		return fmt.Errorf("plugin: reload %q: %w", name, err)
+	}
+	// #426：仅当钩子成功且扩展注册可原子发布时才提交；冲突/失败时保留旧注册。
+	// 新实例替换旧实例时轮换健康令牌，旧实例句柄立即失效；幂等重载保留句柄。
+	if !sameInstance(prev, next) {
+		session.freshHealthToken()
+	}
+	if err := h.commitExtensionSession(name, session); err != nil {
+		session.close(false)
+		if h.cfg.Engine != nil {
+			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
+		}
+		h.closeBusEpoch(name, busEpoch)
+		if next != nil && !sameInstance(prev, next) {
+			closeInstance(next)
 		}
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
@@ -1502,10 +1642,14 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 }
 
 // callReload 在 SetupTimeout 约束下调用 Reload 钩子。
-func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine) (any, error) {
-	pctx := h.contextForEngine(ctx, name, regEngine)
+func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine, session *extensionSession) (any, error) {
+	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
-		return d.Reload(prev, pctx)
+		next, err := d.Reload(prev, pctx)
+		if err != nil {
+			session.close(false)
+		}
+		return next, err
 	}
 	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
 	defer cancel()
@@ -1521,11 +1665,15 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 	}()
 	select {
 	case r := <-ch:
+		if r.err != nil {
+			session.close(false)
+		}
 		return r.inst, r.err
 	case <-timeoutCtx.Done():
-		// #358：超时 Reload 的 goroutine 仍可能注册 matcher/订阅；Host 侧标记
-		// 迟到运行中并阻塞后续生命周期操作，注册代次由 RollbackRegistrationGroup
-		// 失效，迟到副作用会在真正退出后清理。
+		// #358/#426：超时 Reload 的 goroutine 仍可能注册 matcher/订阅/扩展；
+		// 立即关闭本次扩展会话并把迟到运行中标记，注册代次由
+		// RollbackRegistrationGroup 失效，迟到副作用会在真正退出后清理。
+		session.close(false)
 		h.fenceLateSetup(name)
 		go func() {
 			r := <-ch
@@ -1752,6 +1900,8 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 }
 
 func (h *Host) teardownOne(ctx context.Context, name string) error {
+	// #426：在 Deactivate/Teardown 之前立即撤销扩展注册，保证拆除后不再命中。
+	h.removeExtensionSession(name)
 	h.mu.Lock()
 	d := h.descs[name]
 	inst := h.instances[name]

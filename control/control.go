@@ -29,6 +29,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -100,6 +101,14 @@ type Config struct {
 	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
 	// 端点复用 admin 的 token/回环校验；默认关闭。
 	PProf bool
+	// Extensions 可选；插件扩展注册表（#426）。非 nil 时暴露插件命名空间
+	// 指标（并入 GET /metrics）、GET /api/v1/plugins/health 与插件 admin 路由。
+	Extensions *plugin.ExtensionRegistry
+	// PluginMetricTimeout 是单个插件指标采集回调的超时；<=0 使用默认 2s。
+	PluginMetricTimeout time.Duration
+	// PluginHealthAffectsReady 为 true 时，任一插件上报 unhealthy 会让 /readyz
+	// 返回 503；默认 false（插件健康只用于观测，不静默影响运行时就绪）。
+	PluginHealthAffectsReady bool
 }
 
 // Server 是 admin HTTP server。
@@ -136,6 +145,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.WriteTimeout <= 0 {
 		cfg.WriteTimeout = 30 * time.Second
+	}
+	if cfg.PluginMetricTimeout <= 0 {
+		cfg.PluginMetricTimeout = 2 * time.Second
+	}
+	if cfg.PluginMetricTimeout > 30*time.Second {
+		cfg.PluginMetricTimeout = 30 * time.Second
 	}
 	tokens, err := normalizeTokenRules(cfg.Token, cfg.Tokens)
 	if err != nil {
@@ -198,6 +213,14 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 	}
+	if cfg.Extensions != nil {
+		pluginMetrics := newPluginMetricsCollector(cfg.Node, cfg.Extensions, tokenSecretValues(tokens), cfg.PluginMetricTimeout)
+		if err := registry.Register(pluginMetrics); err != nil {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
+				return nil, fmt.Errorf("control: register plugin metrics: %w", err)
+			}
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -240,6 +263,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Doctor != nil {
 		mux.HandleFunc("GET /api/v1/doctor", s.handleDoctor)
+	}
+	if cfg.Extensions != nil {
+		mux.HandleFunc("GET /api/v1/plugins/health", s.handlePluginHealth)
+		// 插件自定义 admin 路由统一挂在 /api/v1/plugins/<plugin>/<relative...>；
+		// 固定端点的更具体 pattern 优先级更高，动态路由按请求时注册表快照分派。
+		mux.HandleFunc("/api/v1/plugins/", s.handlePluginAdminRoute)
 	}
 	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{
 		ErrorHandling: promhttp.ContinueOnError,
@@ -399,6 +428,15 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := s.cfg.Ready(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "not_ready",
+				"error":  err.Error(),
+			})
+			return
+		}
+	}
+	if s.cfg.PluginHealthAffectsReady {
+		if err := s.pluginHealthReadyError(); err != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"status": "not_ready",
 				"error":  err.Error(),

@@ -97,6 +97,9 @@ type Input struct {
 	Registry *plugin.Registry
 	// RegistryErr 是内置插件注册失败的错误。
 	RegistryErr error
+	// Extensions 可选；运行中插件扩展注册表（#426）。非 nil 时追加插件
+	// 通过 Context.DoctorChecks 注册的检查，单项超时/panic/失败互不影响。
+	Extensions *plugin.ExtensionRegistry
 	// Online 为 true 时探测平台凭据；默认只做离线检查。
 	Online bool
 	// Account 是 tenant/platform/account 过滤；空表示全部账号。
@@ -239,15 +242,21 @@ func Run(ctx context.Context, in Input) Report {
 		in.Timeout = DefaultTimeout
 	}
 	s := newSession(in)
+	pluginChecks := s.pluginChecks()
 	report := Report{
 		GeneratedAt:      s.now().UTC(),
 		Node:             s.node,
 		Version:          in.Version,
 		FrameworkVersion: in.FrameworkVersion,
-		Checks:           make([]Check, 0, len(s.checks())),
+		Checks:           make([]Check, 0, len(s.checks())+len(pluginChecks)),
 	}
 	for _, spec := range s.checks() {
 		check := s.runCheck(ctx, spec.name, spec.fn)
+		s.sanitizeCheck(&check)
+		report.Checks = append(report.Checks, check)
+	}
+	for _, reg := range pluginChecks {
+		check := s.runPluginCheck(ctx, reg)
 		s.sanitizeCheck(&check)
 		report.Checks = append(report.Checks, check)
 	}
@@ -325,6 +334,9 @@ func newSession(in Input) *session {
 	}
 	s.accounts, s.accountsErr = selectAccounts(in.Config, in.Account)
 	secrets := collectSecrets(in.Config)
+	if in.Extensions != nil {
+		secrets = append(secrets, in.Extensions.Secrets()...)
+	}
 	secrets = append(secrets, scanSecretValues(s.configPath())...)
 	s.red = newRedactor(uniqueStrings(secrets))
 	return s
@@ -460,6 +472,9 @@ func collectSecrets(cfg *Config) []string {
 		cfg.Admin.Token,
 	}
 	secrets = append(secrets, cfg.Secrets...)
+	for _, pluginCfg := range cfg.Plugins {
+		secrets = append(secrets, plugin.ConfigSecrets(pluginCfg)...)
+	}
 	for _, a := range cfg.Accounts {
 		secrets = append(secrets,
 			a.Telegram.Token,

@@ -75,6 +75,12 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 - `GET /api/v1/doctor` 会执行上述目录探针与本地 state 打开，因此要求 operator/owner
   token；viewer token 调用返回 `403`，不会触发任何文件系统写入或 SQLite 打开（#354）。
 
+## 插件 doctor 检查（#426）
+
+运行中的插件可通过 `pctx.DoctorChecks.Add(plugin.DoctorCheck{...})` 注册检查；`doctor.Run` 在十项固定检查之后按名称顺序追加插件检查（报告名称 `plugin.<plugin>.<check>`，account scope 含 `tenant/platform/account` 段）。每个插件检查有独立超时（注册声明的超时或 `--timeout` 取较小值，最大 10s）、panic 恢复与 goroutine 隔离：单项失败、超时或 panic 只影响该条目，不中止其他检查；`details` 限制深度/条目/字符串长度。插件检查输出与固定检查一样经过密钥脱敏（配置凭据与注册表密钥）。
+
+`GET /api/v1/doctor`（operator/owner）把运行中 Host 的注册表传入 doctor，因此会包含插件检查；离线 CLI `remilia doctor` 没有运行中的插件 Host，只执行固定十项检查。插件 Disable/Reload/Teardown 会原子移除/替换其检查条目。
+
 ## 在线模式与实时账号安全
 
 默认离线模式完全不联网，可在运行中的账号旁边安全执行。`--online` 只做身份/连通性读取：

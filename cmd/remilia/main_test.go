@@ -53,7 +53,7 @@ func TestBuildRuntimeDLQFailureReturnsError(t *testing.T) {
 				t.Fatalf("buildRuntime panicked instead of returning an error: %v", r)
 			}
 		}()
-		_, err = buildRuntime(context.Background(), cfg, ac, nil, nil, slog.Default(), nil, nil, nil, plugin.VersionInfo{}, nil, nil, nil, nil)
+		_, err = buildRuntime(context.Background(), cfg, ac, nil, nil, slog.Default(), nil, nil, nil, plugin.VersionInfo{}, nil, nil, nil, nil, nil)
 	}()
 	if err == nil {
 		t.Fatal("buildRuntime should fail when dlq.dir is not a directory")

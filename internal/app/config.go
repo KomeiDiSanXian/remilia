@@ -218,6 +218,9 @@ type AdminConfig struct {
 	IdempotencyPath string `yaml:"idempotency_path"`
 	// IdempotencyTTL 是幂等记录保留时间；默认 24h。
 	IdempotencyTTL string `yaml:"idempotency_ttl"`
+	// PluginHealthAffectsReady 为 true 时，插件上报 unhealthy 会让 /readyz 返回
+	// 503（#426）；默认 false，插件健康只用于观测，不静默影响运行时/账号就绪。
+	PluginHealthAffectsReady bool `yaml:"plugin_health_affects_ready"`
 }
 
 // AdminTokenConfig 是一条命名 admin token；Role 为空时按 viewer 处理。

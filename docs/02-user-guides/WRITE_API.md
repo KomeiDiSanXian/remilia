@@ -43,6 +43,7 @@ admin:
 | GET 账号/租约/分片/指标/健康 | ✅ | ✅ | ✅ |
 | GET `/api/v1/logs` 审计查询 | ✅ | ✅ | ✅ |
 | GET `/debug/pprof/`（挂在 admin listener 时） | ❌ | ❌ | ✅ |
+| 插件自定义 admin 路由（`/api/v1/plugins/<plugin>/...`） | 按路由声明 | 按路由声明 | 按路由声明 |
 | 插件 reload/enable/disable | ❌ | ✅ | ✅ |
 | FSM 会话取消 | ❌ | ✅ | ✅ |
 | 任务 run/cancel | ❌ | ✅ | ✅ |
@@ -64,6 +65,8 @@ admin:
 | GET | `/api/v1/doctor` | operator | 启动前自检（含目录探针/本地 state 打开，viewer 不可调用，#354） |
 | GET | `/metrics` | viewer | Prometheus |
 | GET | `/api/v1/logs` | viewer | 审计查询（需配置 audit store） |
+| GET | `/api/v1/plugins/health` | viewer | 插件上报的结构化健康状态（`healthy`/`degraded`/`unhealthy` + 脱敏原因，仅上报过的插件；#426） |
+| * | `/api/v1/plugins/<plugin>/<relative>` | 路由声明 | 插件注册的 RBAC admin 路由；account scope 前缀为 `/accounts/<tenant>/<platform>/<account>`；方法/路径/角色在注册时校验（#426） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 账号 handover（#236） |
 | POST | `/api/v1/plugins/{name}/reload?account=t/p/a` | operator | 重新 Setup/Activate 账号插件 |
 | POST | `/api/v1/plugins/{name}/enable?account=t/p/a` | operator | 重新启用被停用插件 |
@@ -99,8 +102,12 @@ admin:
 | 404 | 账号/插件/FSM 会话/任务/端点不存在，或未配置对应回调 |
 | 408 | 操作超时（写操作默认 30s 上限；drain 使用同一量级的上限） |
 | 409 | 当前状态不允许：插件被依赖、插件已停用、任务正在运行、配置被拒绝、幂等冲突 |
-| 413 | 带 Idempotency-Key 的请求体超过 1MiB |
-| 500 | 内部错误（回调 panic 也会被捕获为 500） |
+| 413 | 带 Idempotency-Key 的请求体超过 1MiB，或插件 admin 路由请求体超过 1MiB |
+| 500 | 内部错误（回调 panic/插件路由 panic 也会被捕获为 500，插件路由错误码 `plugin_panic`） |
+| 502 | 插件 admin 路由响应超过 256KiB（`plugin_response_too_large`） |
+| 504 | 插件 admin 路由超过声明的超时（默认 10s，最大 30s；客户端取消映射 408） |
+
+插件 admin 路由（#426）在 `/api/v1/plugins/<plugin>/` 命名空间下注册，注册时拒绝空路径、通配符、路径穿越、保留前缀与 nil handler；派发前再次校验路由声明的 `RequiredRole`（viewer `<` operator `<` owner），非 GET 方法仍受全局 operator 下限约束。响应在独立超时内缓冲并统一脱敏（admin token、插件配置密钥与 Bearer/userinfo/query 凭据形态替换为 `<redacted>`），非法/危险响应头被丢弃。插件健康默认不影响 `/readyz`；显式配置 `admin.plugin_health_affects_ready: true` 后，`unhealthy` 插件会让 `/readyz` 返回 503（`degraded` 不阻塞，`/healthz` 不受影响）。
 
 错误响应统一为：
 
