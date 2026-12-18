@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
@@ -718,6 +719,8 @@ type AccountStatus struct {
 	Placement PlacementStatus `json:"placement"`
 	// QoS 是配额/公平调度快照（#241）。
 	QoS QoSStatus `json:"qos"`
+	// Connectors 是账号附加连接器的状态/计数快照（#439）；未配置时为 nil。
+	Connectors []connector.Stats `json:"connectors,omitempty"`
 }
 
 // Status 返回所有期望账号的租约/运行时快照，按账号 key 排序。
@@ -781,6 +784,7 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.Ready = e.rt.Ready()
 				st.Health = e.rt.Health()
 				st.QoS = e.rt.QoSStatus()
+				st.Connectors = e.rt.ConnectorStatuses()
 			}
 			phase := e.phase
 			if phase == "" {
@@ -810,6 +814,7 @@ func (m *AccountManager) Status() []AccountStatus {
 			st.Events = rt.Stats()
 			st.ExpiredReplies = rt.ExpiredReplies()
 			st.QoS = rt.QoSStatus()
+			st.Connectors = rt.ConnectorStatuses()
 		}
 		if res, ok := results[key]; ok {
 			st.Drain = DrainStatus{

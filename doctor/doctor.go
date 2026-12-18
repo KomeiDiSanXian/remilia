@@ -115,14 +115,16 @@ type Input struct {
 
 // Config 是 doctor 需要的配置快照。
 type Config struct {
-	Path     string
-	Node     string
-	State    StateBackend
-	Lease    LeaseBackend
-	Spool    SpoolBackend
-	Outbox   OutboxBackend
-	Admin    AdminConfig
-	Plugins  map[string]map[string]any
+	Path    string
+	Node    string
+	State   StateBackend
+	Lease   LeaseBackend
+	Spool   SpoolBackend
+	Outbox  OutboxBackend
+	Admin   AdminConfig
+	Plugins map[string]map[string]any
+	// Secrets 是调用方投影的额外敏感值（如连接器 secret/凭据头值），报告输出前统一脱敏。
+	Secrets  []string
 	Accounts []Account
 }
 
@@ -457,6 +459,7 @@ func collectSecrets(cfg *Config) []string {
 		cfg.Outbox.Password,
 		cfg.Admin.Token,
 	}
+	secrets = append(secrets, cfg.Secrets...)
 	for _, a := range cfg.Accounts {
 		secrets = append(secrets,
 			a.Telegram.Token,

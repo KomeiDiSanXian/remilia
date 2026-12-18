@@ -22,7 +22,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`、`affinity`、`anti_affinity`（#236） |
 | `observability` | `tracing`、`pprof`、`coredump`（[可观测性](OBSERVABILITY.md)） |
 | `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`subscriptions[]`（#237） |
-| `accounts[]` | 账号列表；每个账号一个 `AccountRef` |
+| `accounts[]` | 账号列表；每个账号一个 `AccountRef`，可选 `connectors[]` 配置账号级入站连接器（#439） |
 | `state` | `backend: memory\|file\|sqlite\|redis`，可选 `dir`/`addr`/`max_entries` |
 | `media` | 媒体缓存：`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encrypt_key`（#238） |
 | `identity` | 跨平台身份图：`enabled`、`backend`、`dir`、`addr`、`max_entries`（#234） |
@@ -53,6 +53,46 @@ accounts:
 ```
 
 数据目录必须与 v1 的 `data/` 隔离；不要复用 v1 的 DB/LevelDB/状态文件。
+
+### 账号连接器（#439）
+
+每个账号可在 `connectors[]` 下附加非平台入站源（`type: webhook` 或 `type: poll`）；事件使用标准 `event.Event` wire 并进入普通 spool/engine 路径。`enabled` 省略默认启用，`secret` 支持 `${ENV}` 展开，也可用 `secret_file`（互斥）。完整字段、签名头、映射模板、游标与回滚见 [通用入站连接器](../04-operations/CONNECTORS.md)。
+
+```yaml
+    connectors:
+      - name: ci
+        type: webhook
+        webhook:
+          listen: "127.0.0.1:9001"
+          path: "/connectors/ci"
+          secret: "${CI_WEBHOOK_SECRET}"
+          replay_window: 5m
+          max_body_bytes: 1048576
+          content_types: [application/json]
+        mapping:
+          kind: notice
+          chat_id: "ci/{{ .repo }}"
+          user_id: "{{ .sender }}"
+          text: "{{ .action }}: {{ .summary }}"
+          native_id: "{{ .delivery_id }}"
+          occurred_at: "{{ .occurred_at }}"
+      - name: feed
+        type: poll
+        poll:
+          url: "https://example.com/feed.xml"
+          headers: {Accept: "application/rss+xml"}
+          interval: 30s
+          backoff_initial: 1s
+          backoff_max: 30s
+          max_seen: 1024
+        mapping:
+          kind: notice
+          chat_id: "connector:feed"
+          user_id: "{{ .author }}"
+          text: "{{ .title }}"
+          native_id: "{{ .dedup_id }}"
+          occurred_at: "{{ .published }}"
+```
 
 ## 平台配置
 
@@ -205,7 +245,7 @@ reload:
   interval: 2s               # 最小 1s
 ```
 
-只有 `logging.*` 可以热加载；账号、HA、state、spool、transport、admin、插件配置、observability、placement、egress、media、identity、qos 都需要重启。完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
+只有 `logging.*` 可以热加载；账号、HA、state、spool、transport、admin、插件配置、observability、placement、egress、media、identity、qos、connectors 都需要重启。完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
 
 ## 插件与外部插件
 
@@ -251,7 +291,8 @@ external_plugins:
 
 ## 环境变量与校验
 
-- 配置支持 `${ENV}` 展开；secrets 建议通过环境变量注入。
+- 配置支持 `${ENV}` 展开；secrets 建议通过环境变量注入；连接器还支持 `secret_file`（与 `secret` 互斥）。
+- 账号级 `connectors[]` 的合法性与 --check 共用同一严格校验；未知字段、非法模板/URL/头/时长会在启动前失败。详见 [通用入站连接器](../04-operations/CONNECTORS.md)。
 - `--check` 只校验配置（含插件 `ConfigSchema`），不启动平台连接。
 - 非回环 `admin.listen` 必须设置 `admin.token` 或至少一个 `admin.tokens`。
 - `remilia doctor --config=config.v2.yaml` 额外检查目录、后端、凭据、插件与时钟偏差（[doctor](DOCTOR.md)）。

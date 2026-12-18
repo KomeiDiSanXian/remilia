@@ -14,6 +14,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/dlq"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/effect/fileoutbox"
@@ -190,6 +191,22 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	// 共享后端（Redis）必须按账号隔离 namespace；文件后端多一层前缀也无害。
 	st = state.Scoped(st, account.Key())
 
+	// #439：账号级非平台入站连接器复用 Runtime 的 source 循环（spool append →
+	// Ack → CommitCursor）与平台 Codec 包装；未配置连接器时保持原有单 Source/Codec。
+	connectorSources, err := buildAccountConnectors(ac, st)
+	if err != nil {
+		_ = closeDedup()
+		_ = closeSpool()
+		_ = closeState()
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	releaseConnectorsOnError := true
+	defer func() {
+		if releaseConnectorsOnError && len(connectorSources) > 0 {
+			_ = connector.CloseSources(connectorSources)
+		}
+	}()
+
 	deadLetter, closeDLQ, err := BuildDLQ(cfg, ac)
 	if err != nil {
 		_ = closeState()
@@ -334,10 +351,16 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 
 	replay := true
 	// handle 在 rt.Prepare 成功后注册；OnStop 只移除自己，避免旧 runtime 抢走新句柄。
+	sources := make([]transport.Source, 0, 1+len(connectorSources))
+	sources = append(sources, source)
+	sources = append(sources, connectorSources...)
+	if len(connectorSources) > 0 {
+		codec = connector.WrapPlatformCodec(codec, len(connectorSources))
+	}
 	var handle *AccountAdmin
 	rt, err := runtime.New(runtime.Config{
 		Account:           account,
-		Sources:           []transport.Source{source},
+		Sources:           sources,
 		Codec:             codec,
 		Spool:             sp,
 		Outbox:            outbox,
@@ -403,6 +426,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	if lazy != nil {
 		lazy.Set(rt)
 	}
+	releaseConnectorsOnError = false
 	return rt, nil
 }
 

@@ -35,6 +35,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [媒体缓存](./04-operations/MEDIA_CACHE.md) — 内容寻址缓存、上传缓存与 `PrepareEffect`（#238）
 - [跨平台身份图](./04-operations/IDENTITY.md) — opt-in 身份图、`/link` 关联码与共享权限/警告（#234）
 - [出站事件订阅（egress）](./04-operations/EGRESS.md) — 版本化信封、HMAC 签名、过滤、重试与 DLQ（#237）
+- [通用入站连接器（connectors）](./04-operations/CONNECTORS.md) — Source 契约、一致性套件、签名 webhook、RSS/Atom 轮询与状态（#439）
 - [QoS、配额与公平调度](./04-operations/QOS.md) — shard 公平调度、interactive/bulk 优先级与入口配额（#241）
 - [自更新与回滚](./04-operations/UPDATER.md) — `/update` 检查、校验、分阶段替换与失败回滚（#242）
 - [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、CI 门禁校验、release verification、nightly 测试/snapshot 与 dry-run

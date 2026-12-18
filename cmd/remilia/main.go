@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/all"
+	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/i18n"
@@ -527,6 +528,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			Reload:              reloader.Health,
 			MediaStats:          mediaStatsFunc(mediaCache),
 			EgressStats:         egressStatsFunc(egressDispatcher),
+			ConnectorStats:      connectorStatsFunc(mgr),
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -709,6 +711,21 @@ func egressStatsFunc(dispatcher *egress.Dispatcher) func() []egress.Subscription
 		return nil
 	}
 	return dispatcher.Stats
+}
+
+// connectorStatsFunc 把各账号 Runtime 的连接器状态汇总成 control.Config 的回调（#439）。
+// 状态只包含计数/健康快照，不含 URL、请求头、secret 或游标内容。
+func connectorStatsFunc(mgr *runtime.AccountManager) func() []connector.Stats {
+	if mgr == nil {
+		return nil
+	}
+	return func() []connector.Stats {
+		var out []connector.Stats
+		for _, st := range mgr.Status() {
+			out = append(out, st.Connectors...)
+		}
+		return out
+	}
 }
 
 // runMediaGC 按 media.gc_interval 周期性清理过期/超限媒体与上传缓存。
