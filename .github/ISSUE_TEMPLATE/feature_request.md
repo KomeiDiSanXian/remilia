@@ -53,19 +53,21 @@ Mark inapplicable items explicitly instead of omitting them silently. -->
 ## Verification Plan
 
 <!-- Required (see docs/v2/testing.md):
-1. Test layers and coverage scope: mark applicable L1-L5; write "N/A — <reason>" for inapplicable layers.
+1. Test categories and coverage scope: mark applicable test categories (unit, component contract,
+   integration, system and fault, performance and long-term stability); write "N/A — <reason>"
+   for inapplicable categories.
 2. Behavior matrix: mark applicable behaviors; write "N/A — <reason>" for inapplicable ones.
 3. Test contract for each scenario: object, input, expected behavior, invariant, and which wrong
    implementation the test must catch.
 4. Concrete tests/scenarios and commands. -->
 
-### Test Layers and Coverage Scope
+### Test Categories and Coverage Scope
 
-- L1 Unit:
-- L2 Contract:
-- L3 Integration:
-- L4 System / fault / recovery:
-- L5 Performance / stability:
+- Unit tests (functions, components, state transitions, boundaries):
+- Component contract tests (backend parity, adapter conformance, plugin lifecycle, outbox semantics):
+- Integration tests (multi-component flows):
+- System and fault tests (crash, disconnect, partition, lease expiry, reload failure, multi-instance race):
+- Performance and long-term stability tests (throughput, latency, memory, goroutine leaks, backlog recovery):
 
 ### Behavior Matrix
 
