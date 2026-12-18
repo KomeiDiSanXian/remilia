@@ -1248,6 +1248,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4096,
 		MaxMediaBytes: 50 << 20,
 		MediaUpload:   true,
+		MediaDownload: true,
 		MultiMedia:    false,
 		Buttons:       true,
 	}

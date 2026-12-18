@@ -182,5 +182,6 @@ var (
 	_ transport.Codec              = (*Adapter)(nil)
 	_ transport.Sink               = (*Adapter)(nil)
 	_ transport.MediaUploader      = (*Adapter)(nil)
+	_ transport.MediaDownloader    = (*Adapter)(nil)
 	_ transport.CapabilityReporter = (*Adapter)(nil)
 )

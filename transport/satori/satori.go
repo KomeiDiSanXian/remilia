@@ -1080,6 +1080,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4000,
 		MaxMediaBytes: 30 << 20,
 		MediaUpload:   true,
+		MediaDownload: true,
 		Buttons:       true,
 		// 高级 API 见 advanced.go；Satori 无合并转发/群文件语义。
 		GuildRoles:  true,

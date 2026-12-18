@@ -16,7 +16,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -27,10 +26,10 @@ import (
 )
 
 const (
-	mediaChunkSize     = 512 << 10
-	mediaMaxChunks     = 100
-	mediaUploadTimeout = 120 * time.Second
-	mediaDownloadLimit = 20 << 20
+	mediaChunkSize           = 512 << 10
+	mediaMaxChunks           = 100
+	mediaUploadTimeout       = 120 * time.Second
+	mediaDownloadLimit int64 = 20 << 20
 )
 
 var mediaLimits = map[string]int64{
@@ -185,31 +184,33 @@ func (a *Adapter) uploadMediaRaw(ctx context.Context, kind, filename string, dat
 }
 
 func (a *Adapter) fetchMedia(ctx context.Context, url string, limit int64) ([]byte, error) {
-	if limit <= 0 {
-		limit = mediaDownloadLimit
-	}
-	dlCtx, cancel := context.WithTimeout(ctx, mediaUploadTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, url, nil)
+	payload, err := a.fetchMediaPayload(ctx, url, limit, mediaUploadTimeout, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := a.client.Do(req)
+	return payload.Data, nil
+}
+
+// fetchMediaPayload 走共享的适配器 HTTP 策略：仅 http/https、拒绝 HTTPS→HTTP
+// 降级、跨主机重定向剥离敏感头、TLS >=1.2、有界读取与超时。
+func (a *Adapter) fetchMediaPayload(ctx context.Context, rawURL string, limit int64, timeout time.Duration, headers map[string]string) (transport.HTTPMediaPayload, error) {
+	if limit <= 0 {
+		limit = mediaDownloadLimit
+	}
+	if timeout <= 0 {
+		timeout = mediaUploadTimeout
+	}
+	payload, err := transport.HTTPMediaDownload(ctx, transport.HTTPMediaDownloadOptions{
+		Client:   a.client,
+		URL:      rawURL,
+		MaxBytes: limit,
+		Timeout:  timeout,
+		Headers:  headers,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("wechat: download media: %w", err)
+		return transport.HTTPMediaPayload{}, fmt.Errorf("wechat: download media: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("wechat: download media status %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("wechat: read media: %w", err)
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("wechat: media exceeds %d bytes", limit)
-	}
-	return data, nil
+	return payload, nil
 }
 
 func mediaKindFromMIME(mime, name string) string {
@@ -242,7 +243,7 @@ func md5Hex(data []byte) string {
 // DownloadMedia 下载入站媒体并按消息自带的 aeskey 解密。
 // aesKey 为空时原样返回（部分老回调未加密）。
 func (a *Adapter) DownloadMedia(ctx context.Context, url, aesKey string) ([]byte, error) {
-	if url == "" {
+	if strings.TrimSpace(url) == "" {
 		return nil, errors.New("wechat: media url is required")
 	}
 	raw, err := a.fetchMedia(ctx, url, mediaDownloadLimit)
@@ -250,6 +251,82 @@ func (a *Adapter) DownloadMedia(ctx context.Context, url, aesKey string) ([]byte
 		return nil, err
 	}
 	return DecryptMedia(raw, aesKey)
+}
+
+// DownloadInboundMedia 实现 transport.MediaDownloader（#433）。
+//
+// 企业微信入站媒体在事件段中携带 URL 与 aeskey；本方法按适配器 HTTP 策略
+// 下载并按 aeskey 解密（空密钥视为明文）。失败不返回未解密/截断内容，且
+// 错误文本不包含 aeskey 或响应正文。
+func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaDownloadRequest) (transport.MediaDownloadResult, error) {
+	rawURL := strings.TrimSpace(req.URL)
+	if rawURL == "" {
+		rawURL = strings.TrimSpace(req.MediaID)
+	}
+	if rawURL == "" {
+		return transport.MediaDownloadResult{}, fmt.Errorf("%w: wechat media url is required", transport.ErrMediaInvalid)
+	}
+	limit := mediaDownloadLimit
+	if req.MaxBytes > 0 && req.MaxBytes < limit {
+		limit = req.MaxBytes
+	}
+	timeout := mediaUploadTimeout
+	if req.Timeout > 0 && req.Timeout < timeout {
+		timeout = req.Timeout
+	}
+	payload, err := a.fetchMediaPayload(ctx, rawURL, limit, timeout, req.Headers)
+	if err != nil {
+		return transport.MediaDownloadResult{}, err
+	}
+	plain, err := decryptMediaStrict(payload.Data, req.AESKey)
+	if err != nil {
+		return transport.MediaDownloadResult{}, err
+	}
+	if int64(len(plain)) > limit {
+		return transport.MediaDownloadResult{}, fmt.Errorf("%w", transport.ErrMediaTooLarge)
+	}
+	mimeType := req.MIME
+	if mimeType == "" && payload.MIME != "" && payload.MIME != "application/octet-stream" {
+		mimeType = payload.MIME
+	}
+	if mimeType == "" && len(plain) > 0 {
+		mimeType = http.DetectContentType(plain)
+	}
+	filename := req.Filename
+	if filename == "" {
+		filename = payload.Filename
+	}
+	return transport.NewMediaDownloadResult(plain, mimeType, filename), nil
+}
+
+// decryptMediaStrict 是入站媒体接口使用的严格解密：密文必须按 AES 块对齐，
+// 且 PKCS#7（32 字节块）填充必须合法；密钥/填充错误统一返回 ErrMediaDecrypt。
+// 遗留的 DecryptMedia 保持宽松行为以兼容历史调用。
+func decryptMediaStrict(data []byte, aesKey string) ([]byte, error) {
+	if aesKey == "" {
+		return data, nil
+	}
+	key, err := decodeMediaKey(aesKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid media decrypt key", transport.ErrMediaDecrypt)
+	}
+	if len(data) == 0 {
+		return []byte{}, nil
+	}
+	if len(data)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("%w: ciphertext is not block aligned", transport.ErrMediaDecrypt)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cipher init failed", transport.ErrMediaDecrypt)
+	}
+	out := make([]byte, len(data))
+	cipher.NewCBCDecrypter(block, key[:aes.BlockSize]).CryptBlocks(out, data)
+	unpadded, err := unpad(out, wecomPadBlockSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid padding", transport.ErrMediaDecrypt)
+	}
+	return unpadded, nil
 }
 
 // DecryptMedia 用单条消息自带的 aeskey 解密媒体。

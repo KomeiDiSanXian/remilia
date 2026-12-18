@@ -365,10 +365,11 @@ func (a *Adapter) Limits() transport.RateLimits {
 // Capabilities 实现 transport.CapabilityReporter。
 func (a *Adapter) Capabilities() transport.Capabilities {
 	caps := transport.Capabilities{
-		Actions:      transport.CapSend,
-		MaxTextBytes: maxTextBytes,
-		Buttons:      true,
-		Passive:      transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
+		Actions:       transport.CapSend,
+		MaxTextBytes:  maxTextBytes,
+		Buttons:       true,
+		MediaDownload: true,
+		Passive:       transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
 		// #235：企业微信回调要求 5 秒内响应；webhook 入站已返回 200，
 		// 这里声明截止时间供 runtime/运维诊断。
 		AckDeadline: 5 * time.Second,
@@ -965,8 +966,12 @@ func (a *Adapter) loadMedia(ctx context.Context, headers map[string]string) ([]b
 		return DecryptMedia(data, aesKey)
 	}
 	if url := headers["media_url"]; url != "" {
-		// #224: 企业微信媒体 URL 返回 AES 加密字节，必须用消息自带 aeskey 解密后再上传。
-		return a.DownloadMedia(ctx, url, aesKey)
+		// #224/#433: 企业微信媒体 URL 返回 AES 加密字节，必须用消息自带 aeskey 解密后再上传。
+		res, err := a.DownloadInboundMedia(ctx, transport.MediaDownloadRequest{URL: url, AESKey: aesKey})
+		if err != nil {
+			return nil, err
+		}
+		return res.Data, nil
 	}
 	return nil, errors.New("wechat: media requires url or file_path")
 }
