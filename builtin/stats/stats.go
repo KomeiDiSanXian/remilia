@@ -100,6 +100,11 @@ func (p *Plugin) count(c *engine.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if day := p.today(); day != p.day {
+		// #367：跨日时先落盘旧日累计，再重置内存状态；整个过程持锁，
+		// 保证与并发 flush 的顺序一致，不会把旧日快照写到新日键下。
+		if err := p.flushLocked(c.Context()); err != nil {
+			return err
+		}
 		p.day = day
 		p.total = 0
 		p.chats = make(map[string]int)
@@ -116,13 +121,25 @@ func (p *Plugin) count(c *engine.Context) error {
 
 func (p *Plugin) flush(ctx context.Context) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.flushLocked(ctx)
+}
+
+// flushLocked 持久化当前日记录；调用方必须持有 p.mu。
+func (p *Plugin) flushLocked(ctx context.Context) error {
 	rec := dayRecord{Day: p.day, Total: p.total, Chats: cloneIntMap(p.chats), Users: cloneUsers(p.users)}
-	p.mu.Unlock()
 	raw, err := jsonx.Marshal(rec)
 	if err != nil {
 		return err
 	}
 	return p.store.Put(ctx, namespace, "day:"+rec.Day, raw)
+}
+
+// Close 实现 io.Closer：关闭/重载前落盘尚未刷新的计数（#367）。
+func (p *Plugin) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.flushLocked(context.Background())
 }
 
 func (p *Plugin) load(ctx context.Context) error {

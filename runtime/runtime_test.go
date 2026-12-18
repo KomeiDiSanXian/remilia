@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -880,6 +885,93 @@ func TestRuntimeEmitFailureDoesNotCommit(t *testing.T) {
 	}
 	if outbox.calls.Load() != 1 {
 		t.Fatalf("outbox calls = %d, want 1", outbox.calls.Load())
+	}
+}
+
+// TestRuntimeCommitsSpoolAfterCaptureFailure 覆盖 #346：观测型插件的归档/
+// 捕获 handler 遇到存储故障时已记录错误并返回 nil，runtime 必须提交 spool，
+// 不能把事件送入 DLQ 或阻止命令执行。
+func TestRuntimeCommitsSpoolAfterCaptureFailure(t *testing.T) {
+	ctx := context.Background()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	dir := filepath.Join(t.TempDir(), "messages")
+	reg := plugin.NewRegistry()
+	if err := reg.Register(messagelog.New); err != nil {
+		t.Fatalf("Register messagelog: %v", err)
+	}
+	eng := engine.New()
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+		State:  state.NewMemory(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Config: map[string]map[string]any{"messagelog": {"dir": dir}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start host: %v", err)
+	}
+	defer func() { _ = h.Stop(context.Background()) }()
+
+	src := mock.NewSource(account)
+	sp := spool.NewMemory()
+	dead := make(chan error, 1)
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   emitFailCodec{},
+		Spool:   sp,
+		Handler: eng,
+		DeadLetter: func(_ context.Context, _ event.Event, err error) error {
+			select {
+			case dead <- err:
+			default:
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start runtime: %v", err)
+	}
+	defer func() { _ = rt.Stop(context.Background()) }()
+
+	// 让 JSONL 归档目录在运行期失效，模拟磁盘/挂载故障导致 capture 写入失败。
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove messages dir: %v", err)
+	}
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("replace dir with file: %v", err)
+	}
+	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat-1")}}) {
+		t.Fatal("Push failed")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		select {
+		case err := <-dead:
+			t.Fatalf("capture failure routed to DLQ: %v", err)
+		default:
+		}
+		stats := sp.Stats()
+		if stats.Committed == 1 && stats.Pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("spool not committed after capture failure: spool=%+v runtime=%+v", stats, rt.Stats())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := rt.Stats(); got.Handled != 1 || got.HandlerErrors != 0 {
+		t.Fatalf("runtime stats = %+v, want handled=1 handler_errors=0", got)
+	}
+	select {
+	case err := <-dead:
+		t.Fatalf("capture failure routed to DLQ: %v", err)
+	default:
 	}
 }
 

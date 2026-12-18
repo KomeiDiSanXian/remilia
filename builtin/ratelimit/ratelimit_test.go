@@ -344,6 +344,79 @@ func TestBanThresholdDurationAndPersistence(t *testing.T) {
 	}
 }
 
+// TestRebanPersistsNewBanRecord 覆盖 #368：过期封禁清理不得删除同一判定中
+// 新写入的封禁记录，且重启后新封禁仍然生效。
+func TestRebanPersistsNewBanRecord(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	st, err := filestore.Open(filestore.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("filestore: %v", err)
+	}
+	cfg := testConfig(map[string]any{
+		"per_minute":     1,
+		"ban_after":      1,
+		"ban_duration":   "10s",
+		"warn":           false,
+		"purge_interval": "1h",
+	})
+	eng, h, em, p := startHost(t, hostOptions{state: st, config: cfg})
+	base := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	now := base
+	p.setClock(func() time.Time { return now })
+	ctx := context.Background()
+
+	process(t, eng, em, msgEvent("g", "u", "one"))
+	process(t, eng, em, msgEvent("g", "u", "two"))
+	if _, ok := p.Bans()["u"]; !ok {
+		t.Fatal("first ban not issued")
+	}
+
+	// 11s 后仍在 1m 窗口内：旧封禁过期并立即触发新封禁。
+	now = base.Add(11 * time.Second)
+	process(t, eng, em, msgEvent("g", "u", "three"))
+	reban, ok := p.Bans()["u"]
+	if !ok {
+		t.Fatal("re-ban not issued in memory")
+	}
+	wantUntil := now.Add(10 * time.Second)
+	if reban.Until == nil || !reban.Until.Equal(wantUntil) {
+		t.Fatalf("re-ban until = %v, want %v", reban.Until, wantUntil)
+	}
+	raw, err := st.Get(ctx, namespace, "ban:u")
+	if err != nil {
+		t.Fatalf("re-ban record missing from state: %v", err)
+	}
+	var persisted banRecord
+	if err := jsonx.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("unmarshal persisted ban: %v", err)
+	}
+	if persisted.Until == nil || !persisted.Until.Equal(wantUntil) {
+		t.Fatalf("persisted ban until = %v, want %v", persisted.Until, wantUntil)
+	}
+
+	// 重新打开状态与插件，验证新封禁在重启后仍存在并继续拦截。
+	if err := h.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st2, err := filestore.Open(filestore.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen filestore: %v", err)
+	}
+	eng2, _, em2, p2 := startHost(t, hostOptions{state: st2, config: cfg})
+	restored, ok := p2.Bans()["u"]
+	if !ok {
+		t.Fatal("re-ban did not survive restart")
+	}
+	if restored.Until == nil || !restored.Until.Equal(wantUntil) {
+		t.Fatalf("restored ban until = %v, want %v", restored.Until, wantUntil)
+	}
+	handled := countDownstream(eng2)
+	process(t, eng2, em2, msgEvent("g", "u", "after restart"))
+	if handled.Load() != 0 {
+		t.Fatalf("restored ban did not block message: %d", handled.Load())
+	}
+}
+
 func TestCommandsPermissionsAuditAndLimitPersistence(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	st, err := filestore.Open(filestore.Config{Dir: dir})

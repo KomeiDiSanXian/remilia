@@ -1,7 +1,9 @@
 package messagelog
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -724,6 +726,69 @@ func TestRetentionLoopStopsOnClose(t *testing.T) {
 	}
 	if _, err := os.Stat(late); err != nil {
 		t.Fatalf("late file removed after Close: %v", err)
+	}
+}
+
+type appendFailStore struct {
+	err     error
+	appends int
+}
+
+func (s *appendFailStore) Append(context.Context, record) error {
+	s.appends++
+	return s.err
+}
+func (s *appendFailStore) Tail(context.Context, int) ([]record, error) { return nil, nil }
+func (s *appendFailStore) Query(context.Context, queryFilter) ([]record, error) {
+	return nil, nil
+}
+func (s *appendFailStore) Stats(context.Context, statsFilter) (historyStats, error) {
+	return historyStats{}, nil
+}
+func (s *appendFailStore) Cleanup(context.Context, time.Time) (int, error) { return 0, nil }
+func (s *appendFailStore) Close() error                                    { return nil }
+
+// TestMessageLogAppendStoreFailureDoesNotFailEvent 覆盖 #346：消息归档存储
+// 失败只上报一次，append handler 返回 nil，不得让业务事件失败。
+func TestMessageLogAppendStoreFailureDoesNotFailEvent(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"disk full", errors.New("disk full")},
+		{"sqlite busy", errors.New("SQLITE_BUSY")},
+		{"read-only", errors.New("read-only file system")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			store := &appendFailStore{err: tc.err}
+			eng := engine.New()
+			p := &Plugin{
+				backend:   backendJSONL,
+				retention: defaultRetentionDays,
+				now:       time.Now,
+				logger:    logger,
+				store:     store,
+				engine:    eng,
+			}
+			eng.On(event.KindGroupMessage).
+				ID("messagelog/test").
+				Priority(4000).
+				Handle(p.append)
+			em := &emitter{}
+			if err := eng.Process(engine.WithEmitter(context.Background(), em),
+				ev("hello", event.GroupRoleMember)); err != nil {
+				t.Fatalf("append store failure failed event: %v", err)
+			}
+			if store.appends != 1 {
+				t.Fatalf("store appends = %d, want 1", store.appends)
+			}
+			if got := strings.Count(logs.String(), "messagelog: append failed"); got != 1 {
+				t.Fatalf("append failure log count = %d, want 1: %s", got, logs.String())
+			}
+		})
 	}
 }
 
