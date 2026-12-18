@@ -14,10 +14,16 @@ test('make docker-build output matches Dockerfile COPY path and .dockerignore', 
   const dockerignore = readFileSync(resolve(root, '.dockerignore'), 'utf8')
 
   const dockerTarget = makefile.split(/^docker-build:\s*$/m)[1]?.split(/^\S/m)[0] ?? ''
+  const dockerBinary = makefile.split(/^docker-binary:\s*$/m)[1]?.split(/^\S/m)[0] ?? ''
   assert.match(
     dockerTarget,
+    /\$\(MAKE\).*docker-binary.*GOOS=linux GOARCH=amd64 CGO_ENABLED=0/,
+    'docker-build must invoke docker-binary with linux/amd64 build environment',
+  )
+  assert.match(
+    dockerBinary,
     /-o build\/linux\/amd64\/remilia \.\/cmd\/remilia/,
-    'docker-build must build build/linux/amd64/remilia',
+    'docker-binary must build build/linux/amd64/remilia',
   )
   assert.match(
     dockerTarget,
