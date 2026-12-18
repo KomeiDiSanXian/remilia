@@ -203,14 +203,23 @@ func (s *ShardScheduler) Remove(key string) {
 }
 
 // Retain 只保留 live 中的 shard；用于一次完整 active 扫描结束后清理已消失项。
+//
+// #381：先按快照重建 kept slice 并一次性赋值，不能在 range s.order 时经 removeLocked
+// 修改底层切片，否则 range 仍按旧长度/旧内容遍历，部分死 shard 会被跳过。
 func (s *ShardScheduler) Retain(live map[string]struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	kept := make([]string, 0, len(s.order))
 	for _, key := range s.order {
-		if _, ok := live[key]; !ok {
-			s.removeLocked(key)
+		if _, ok := live[key]; ok {
+			if _, exists := s.shards[key]; exists {
+				kept = append(kept, key)
+			}
+			continue
 		}
+		delete(s.shards, key)
 	}
+	s.order = kept
 }
 
 // PruneIdle 淘汰超过 IdleTTL 没有被 Observe 的 shard。
@@ -224,12 +233,20 @@ func (s *ShardScheduler) pruneIdleLocked(now time.Time) {
 	if s.policy.IdleTTL <= 0 {
 		return
 	}
+	// #381：用新 slice 收集存活 shard 后一次性赋值，避免边 range 边 removeLocked。
+	kept := make([]string, 0, len(s.order))
 	for _, key := range s.order {
 		st := s.shards[key]
-		if st != nil && now.Sub(st.lastSeen) > s.policy.IdleTTL {
-			s.removeLocked(key)
+		if st == nil {
+			continue
 		}
+		if now.Sub(st.lastSeen) > s.policy.IdleTTL {
+			delete(s.shards, key)
+			continue
+		}
+		kept = append(kept, key)
 	}
+	s.order = kept
 }
 
 func (s *ShardScheduler) removeLocked(key string) {
