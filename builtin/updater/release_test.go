@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -142,6 +143,62 @@ func TestListReleasesPagination(t *testing.T) {
 	}
 	if cand.release.TagName != "remilia-v2.1.0" {
 		t.Fatalf("tag = %q", cand.release.TagName)
+	}
+}
+
+// #383 JSON 客户端回归：requireHTTPS=true 时，Release API 的
+// https → http → https 中间明文跳转必须被拒绝，且不得请求明文跳转后的目标。
+func TestListReleasesRejectsPlaintextIntermediateRedirect(t *testing.T) {
+	var finalHits atomic.Int32
+	finalSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		finalHits.Add(1)
+		body, _ := jsonx.Marshal([]release{{TagName: "remilia-v2.1.0"}})
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(finalSrv.Close)
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, finalSrv.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(plainSrv.Close)
+
+	startSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainSrv.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(startSrv.Close)
+
+	client := newGitHubClient(startSrv.URL, "owner/repo", true)
+	client.hc = newTLSClientTrusting(t, startSrv, finalSrv)
+	_, err := client.listReleases(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "非 HTTPS") {
+		t.Fatalf("err = %v, want plaintext intermediate redirect rejection", err)
+	}
+	if hits := finalHits.Load(); hits != 0 {
+		t.Fatalf("plaintext redirect target requested %d times, want 0", hits)
+	}
+}
+
+// #383 JSON 客户端正向兼容：https → https 重定向仍可取得 Release 元数据。
+func TestListReleasesFollowsHTTPSRedirect(t *testing.T) {
+	finalSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := jsonx.Marshal([]release{{TagName: "remilia-v2.1.0"}})
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(finalSrv.Close)
+
+	startSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, finalSrv.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(startSrv.Close)
+
+	client := newGitHubClient(startSrv.URL, "owner/repo", true)
+	client.hc = newTLSClientTrusting(t, startSrv, finalSrv)
+	releases, err := client.listReleases(context.Background())
+	if err != nil {
+		t.Fatalf("listReleases: %v", err)
+	}
+	if len(releases) != 1 || releases[0].TagName != "remilia-v2.1.0" {
+		t.Fatalf("releases = %+v", releases)
 	}
 }
 

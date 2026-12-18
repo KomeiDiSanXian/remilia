@@ -118,7 +118,11 @@ func (c *githubClient) fetchJSON(ctx context.Context, endpoint string, out any) 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "remilia-updater")
-	resp, err := c.hc.Do(req)
+	client := c.hc
+	if c.requireHTTPS {
+		client = httpsRedirectClient(c.hc)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("请求 GitHub API 失败（网络不可用或代理拦截；离线安装见 docs/04-operations/UPDATER.md）: %w", err)
 	}

@@ -100,6 +100,63 @@ func TestDownloadFileRejectsNonHTTPS(t *testing.T) {
 	}
 }
 
+// #383 回归：https → http → https 链中的明文中间跳转必须被拒绝，
+// 且不得写出目标文件或 .part 临时文件。
+func TestDownloadRejectsPlaintextIntermediateRedirect(t *testing.T) {
+	payload := []byte("served-over-tls")
+	finalSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(finalSrv.Close)
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, finalSrv.URL+"/asset", http.StatusFound)
+	}))
+	t.Cleanup(plainSrv.Close)
+
+	startSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainSrv.URL+"/hop", http.StatusFound)
+	}))
+	t.Cleanup(startSrv.Close)
+
+	client := newTLSClientTrusting(t, startSrv, finalSrv)
+	dest := filepath.Join(t.TempDir(), "asset")
+	_, err := downloadFile(context.Background(), client, startSrv.URL+"/asset", dest, true)
+	if err == nil || !strings.Contains(err.Error(), "非 HTTPS") {
+		t.Fatalf("err = %v, want plaintext intermediate redirect rejection", err)
+	}
+	if exists(dest) {
+		t.Fatal("rejected download must not write destination")
+	}
+	if exists(dest + ".part") {
+		t.Fatal("rejected download must not leave .part file")
+	}
+}
+
+// #383 正向兼容：https → https 重定向仍然成功并写出完整内容。
+func TestDownloadFollowsHTTPSRedirect(t *testing.T) {
+	payload := []byte("served-over-tls")
+	finalSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(finalSrv.Close)
+
+	startSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, finalSrv.URL+"/asset", http.StatusFound)
+	}))
+	t.Cleanup(startSrv.Close)
+
+	client := newTLSClientTrusting(t, startSrv, finalSrv)
+	dest := filepath.Join(t.TempDir(), "asset")
+	n, err := downloadFile(context.Background(), client, startSrv.URL+"/asset", dest, true)
+	if err != nil {
+		t.Fatalf("downloadFile: %v", err)
+	}
+	if n != int64(len(payload)) || readFileString(t, dest) != string(payload) {
+		t.Fatalf("n=%d content mismatch", n)
+	}
+}
+
 func TestDownloadFileWritesAndVerifies(t *testing.T) {
 	payload := []byte("downloaded-payload")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
