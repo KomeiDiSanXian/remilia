@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +22,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
+	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 )
 
 func testDB(t *testing.T) *sql.DB {
@@ -784,4 +789,560 @@ func TestParseAccount(t *testing.T) {
 	if _, err := parseAccount("bad"); err == nil {
 		t.Fatal("bad account should fail")
 	}
+}
+
+// openTestStateStore 按后端打开 v2 state，返回的 close 函数必须显式调用。
+func openTestStateStore(t *testing.T, backend, dir string) (state.Store, func()) {
+	t.Helper()
+	switch backend {
+	case "file":
+		store, err := filestore.Open(filestore.Config{Dir: dir})
+		if err != nil {
+			t.Fatalf("open file state: %v", err)
+		}
+		return store, func() {}
+	case "sqlite":
+		store, err := sqlitestore.Open(sqlitestore.Config{Path: filepath.Join(dir, "state.db")})
+		if err != nil {
+			t.Fatalf("open sqlite state: %v", err)
+		}
+		return store, func() { _ = store.Close() }
+	default:
+		t.Fatalf("unsupported test backend %q", backend)
+		return nil, nil
+	}
+}
+
+// snapshotStateDir 返回目录下所有文件的相对路径 -> 长度+sha256，用于确认
+// dry-run 没有创建或修改任何文件。目录不存在时返回空 map。
+func snapshotStateDir(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return out
+	} else if err != nil {
+		t.Fatalf("stat %s: %v", dir, err)
+	}
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(raw)
+		out[rel] = fmt.Sprintf("%d:%x", len(raw), sum)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+	return out
+}
+
+func readTestStateContents(t *testing.T, backend, dir string) map[string]string {
+	t.Helper()
+	store, closeStore := openTestStateStore(t, backend, dir)
+	defer closeStore()
+	scoped := state.Scoped(store, "t/p/a")
+	ctx := context.Background()
+	out := make(map[string]string)
+	for _, namespace := range []string{permissionNamespace, importNamespace, aclNamespace, typeWelcome, typeCustomCommands, typeAutoresponder} {
+		items, err := scoped.List(ctx, namespace, "", 0)
+		if err != nil {
+			t.Fatalf("list %s/%s: %v", backend, namespace, err)
+		}
+		for _, item := range items {
+			out[namespace+"/"+item.Key] = string(item.Value)
+		}
+	}
+	return out
+}
+
+// TestDryRunReportsRerunAddRemoveSkipDecisions 覆盖 #269：重跑 dry-run 必须
+// 相对现有 v2 state 报告 add/remove/skip 决策，保留 v2-only 授权、不复活 v2
+// 已撤销的 v1 授权，并且不修改/创建任何 state 文件（file 与 sqlite 后端）。
+func TestDryRunReportsRerunAddRemoveSkipDecisions(t *testing.T) {
+	for _, backend := range []string{"file", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			f := newLegacyFixture(t)
+			firstOut, firstErr, err := runImportCLI(t, f.args("-state-backend", backend)...)
+			if err != nil {
+				t.Fatalf("first import: %v (stderr=%s stdout=%s)", err, firstErr, firstOut)
+			}
+
+			ctx := context.Background()
+			store, closeStore := openTestStateStore(t, backend, f.stateDir)
+			scoped := state.Scoped(store, "t/p/a")
+			// v2-only grant
+			addStoreGrant(t, scoped, "u1", "trusted")
+			// 在 v2 撤销曾导入的 v1 grant，以及撤销一个 ACL 条目
+			removeStoreGrant(t, scoped, "u1", "admin")
+			if err := scoped.Delete(ctx, aclNamespace, "user:u2"); err != nil {
+				t.Fatalf("delete acl u2: %v", err)
+			}
+			// v2-only ACL 条目
+			if err := scoped.Put(ctx, aclNamespace, "user:v2only", []byte(`{"remark":"v2"}`)); err != nil {
+				t.Fatalf("seed v2 acl entry: %v", err)
+			}
+			// legacy 冲突记录与 v2-only 规则
+			if err := scoped.Put(ctx, typeWelcome, "global:welcome", []byte("v2 手工欢迎")); err != nil {
+				t.Fatalf("seed welcome conflict: %v", err)
+			}
+			if err := scoped.Put(ctx, typeAutoresponder, "rule:auto-user", []byte(`{"id":"auto-user"}`)); err != nil {
+				t.Fatalf("seed v2-only rule: %v", err)
+			}
+			closeStore()
+
+			// 首次导入后 v1 新增授权：重跑 dry-run 应报告 add。
+			db, err := sql.Open("sqlite", f.dbPath)
+			if err != nil {
+				t.Fatalf("open v1 db: %v", err)
+			}
+			execSQL(t, db, `INSERT INTO user_permissions (user_id, resource, action) VALUES ('u1', 'new', 'grant')`)
+			if err := db.Close(); err != nil {
+				t.Fatalf("close v1 db: %v", err)
+			}
+
+			before := snapshotStateDir(t, f.stateDir)
+			stdout, stderr, err := runImportCLI(t, f.args("-state-backend", backend, "-dry-run")...)
+			if err != nil {
+				t.Fatalf("dry-run: %v (stderr=%s stdout=%s)", err, stderr, stdout)
+			}
+			for _, want := range []string{
+				"decisions:",
+				"remove=0",
+				"preserved=",
+				"decision: add namespace=permission key=user:u1 item=new:grant reason=missing-in-v2",
+				"decision: skip namespace=permission key=user:u1 item=command:weather:run reason=already-in-v2",
+				"decision: skip namespace=permission key=user:u1 item=admin reason=revoked-in-v2-not-resurrected",
+				"decision: skip namespace=permission key=user:u1 item=trusted reason=preserved-v2-only",
+				"decision: skip namespace=acl key=user:u2 item=u2 reason=deleted-in-v2-not-resurrected",
+				"decision: skip namespace=acl key=user:v2only item=v2only reason=preserved-v2-only",
+				"decision: skip namespace=welcome key=global:welcome item=__global__ reason=conflict-keep-v2",
+				"conflict: welcome/global:welcome",
+				"decision: skip namespace=autoresponder key=rule:auto-user reason=preserved-v2-only",
+			} {
+				if !strings.Contains(stdout, want) {
+					t.Fatalf("dry-run report missing %q:\n%s", want, stdout)
+				}
+			}
+			if after := snapshotStateDir(t, f.stateDir); !maps.Equal(before, after) {
+				t.Fatalf("dry-run modified state:\nbefore=%v\nafter=%v", before, after)
+			}
+
+			// -force dry-run 应报告 overwrite 决策且仍不写入任何 state。
+			forceOut, forceErr, err := runImportCLI(t, f.args("-state-backend", backend, "-dry-run", "-force")...)
+			if err != nil {
+				t.Fatalf("dry-run -force: %v (stderr=%s)", err, forceErr)
+			}
+			for _, want := range []string{
+				"decision: overwrite namespace=welcome key=global:welcome item=__global__ reason=overwrite-with-force",
+				"remove=0",
+			} {
+				if !strings.Contains(forceOut, want) {
+					t.Fatalf("dry-run -force report missing %q:\n%s", want, forceOut)
+				}
+			}
+			if strings.Contains(forceOut, "decision: skip namespace=welcome key=global:welcome item=__global__ reason=conflict-keep-v2") {
+				t.Fatalf("dry-run -force still reports keep-v2 skip:\n%s", forceOut)
+			}
+			if after := snapshotStateDir(t, f.stateDir); !maps.Equal(before, after) {
+				t.Fatalf("dry-run -force modified state:\nbefore=%v\nafter=%v", before, after)
+			}
+
+			// 全新 state 目录的 dry-run 不得创建任何文件或目录。
+			fresh := *f
+			fresh.stateDir = filepath.Join(t.TempDir(), "fresh-state")
+			freshOut, freshErr, err := runImportCLI(t, fresh.args("-state-backend", backend, "-dry-run")...)
+			if err != nil {
+				t.Fatalf("fresh dry-run: %v (stderr=%s)", err, freshErr)
+			}
+			if !strings.Contains(freshOut, "decision: add namespace=permission key=user:u1 item=new:grant reason=missing-in-v2") {
+				t.Fatalf("fresh dry-run missing add decision:\n%s", freshOut)
+			}
+			if snap := snapshotStateDir(t, fresh.stateDir); len(snap) != 0 {
+				t.Fatalf("fresh dry-run wrote files: %v", snap)
+			}
+			if entries, err := os.ReadDir(fresh.stateDir); err == nil && len(entries) != 0 {
+				t.Fatalf("fresh dry-run created entries: %v", entries)
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("read fresh state dir: %v", err)
+			}
+
+			// 实际重跑两次：第二次必须是 no-op，v2-only 保留、已撤销 v1 授权不复活。
+			if out, errOut, err := runImportCLI(t, f.args("-state-backend", backend)...); err != nil {
+				t.Fatalf("rerun 1: %v (stderr=%s stdout=%s)", err, errOut, out)
+			}
+			snap1 := readTestStateContents(t, backend, f.stateDir)
+			if out, errOut, err := runImportCLI(t, f.args("-state-backend", backend)...); err != nil {
+				t.Fatalf("rerun 2: %v (stderr=%s stdout=%s)", err, errOut, out)
+			}
+			snap2 := readTestStateContents(t, backend, f.stateDir)
+			if !maps.Equal(snap1, snap2) {
+				t.Fatalf("second rerun changed state:\nfirst=%v\nsecond=%v", snap1, snap2)
+			}
+
+			store, closeStore = openTestStateStore(t, backend, f.stateDir)
+			defer closeStore()
+			scoped = state.Scoped(store, "t/p/a")
+			set := readStoreSet(t, scoped, permissionNamespace, "user:u1")
+			if !set["trusted"] || !set["new:grant"] || !set["command:weather:run"] {
+				t.Fatalf("expected grants missing after rerun: %+v", set)
+			}
+			if set["admin"] {
+				t.Fatalf("revoked v1 grant resurrected after rerun: %+v", set)
+			}
+			gotWelcome, err := scoped.Get(ctx, typeWelcome, "global:welcome")
+			if err != nil || string(gotWelcome) != "v2 手工欢迎" {
+				t.Fatalf("legacy conflict overwritten: %q %v", gotWelcome, err)
+			}
+			gotMode, err := scoped.Get(ctx, aclNamespace, "mode")
+			if err != nil || string(gotMode) != "blacklist" {
+				t.Fatalf("acl mode = %q %v", gotMode, err)
+			}
+			if _, err := scoped.Get(ctx, aclNamespace, "user:u2"); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("deleted v1 acl entry resurrected: %v", err)
+			}
+			if _, err := scoped.Get(ctx, aclNamespace, "user:v2only"); err != nil {
+				t.Fatalf("v2-only acl entry lost: %v", err)
+			}
+		})
+	}
+}
+
+// TestImportACLModeMismatchDoesNotInvertEntries 覆盖 #347：当现有 v2 acl/mode
+// 与 v1 模式不一致时拒绝合并，汇总打印实际生效的 v2 模式，且不写入任何
+// 反向语义的 acl/user:* 条目（覆盖 blacklist↔whitelist/disabled）。
+func TestImportACLModeMismatchDoesNotInvertEntries(t *testing.T) {
+	cases := []struct {
+		name    string
+		v1Mode  int
+		v2Mode  string
+		v1Entry string
+	}{
+		{"whitelist-v1-on-blacklist-v2", 2, "blacklist", "allowed-user"},
+		{"blacklist-v1-on-whitelist-v2", 1, "whitelist", "denied-user"},
+		{"disabled-v1-on-blacklist-v2", 0, "blacklist", "disabled-user"},
+		{"whitelist-v1-on-disabled-v2", 2, "disabled", "allowed-user"},
+		{"blacklist-v1-on-disabled-v2", 1, "disabled", "denied-user"},
+		{"disabled-v1-on-whitelist-v2", 0, "whitelist", "disabled-user"},
+	}
+	for _, backend := range []string{"file", "sqlite"} {
+		for _, tc := range cases {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				base := t.TempDir()
+				dbPath := filepath.Join(base, "bot.db")
+				db := testDBAt(t, dbPath)
+				setACLMode(t, db, tc.v1Mode)
+				execSQL(t, db, `DELETE FROM acl_entry_models`)
+				execSQL(t, db, fmt.Sprintf(`INSERT INTO acl_entry_models (user_id, note) VALUES ('%s', 'v1')`, tc.v1Entry))
+				if err := db.Close(); err != nil {
+					t.Fatalf("close v1 db: %v", err)
+				}
+				stateDir := filepath.Join(base, "state")
+				ctx := context.Background()
+				store, closeStore := openTestStateStore(t, backend, stateDir)
+				scoped := state.Scoped(store, "t/p/a")
+				if err := scoped.Put(ctx, aclNamespace, "mode", []byte(tc.v2Mode)); err != nil {
+					t.Fatalf("seed v2 acl mode: %v", err)
+				}
+				if err := scoped.Put(ctx, aclNamespace, "user:v2only", []byte(`{"remark":"v2"}`)); err != nil {
+					t.Fatalf("seed v2 acl entry: %v", err)
+				}
+				closeStore()
+
+				args := []string{
+					"-db", dbPath,
+					"-account", "t/p/a",
+					"-state-dir", stateDir,
+					"-state-backend", backend,
+					"-types", "permission,acl",
+				}
+				before := snapshotStateDir(t, stateDir)
+
+				dryOut, dryErr, err := runImportCLI(t, append(append([]string(nil), args...), "-dry-run")...)
+				if err == nil || !strings.Contains(err.Error(), "acl mode mismatch") {
+					t.Fatalf("dry-run mismatch error = %v (stdout=%s stderr=%s)", err, dryOut, dryErr)
+				}
+				if !strings.Contains(dryOut, "acl_mode="+tc.v2Mode) {
+					t.Fatalf("dry-run summary must print effective mode %q:\n%s", tc.v2Mode, dryOut)
+				}
+				if strings.Contains(dryOut, "acl_mode="+modeNameForTest(tc.v1Mode)) {
+					t.Fatalf("dry-run summary printed v1 mode instead of effective mode:\n%s", dryOut)
+				}
+				if after := snapshotStateDir(t, stateDir); !maps.Equal(before, after) {
+					t.Fatalf("dry-run mismatch modified state:\nbefore=%v\nafter=%v", before, after)
+				}
+
+				stdout, stderr, err := runImportCLI(t, args...)
+				if err == nil || !strings.Contains(err.Error(), "acl mode mismatch") {
+					t.Fatalf("mismatch error = %v (stdout=%s stderr=%s)", err, stdout, stderr)
+				}
+				if !strings.Contains(stdout, "acl_mode="+tc.v2Mode) {
+					t.Fatalf("summary must print effective mode %q:\n%s", tc.v2Mode, stdout)
+				}
+				if strings.Contains(stdout, "acl_mode="+modeNameForTest(tc.v1Mode)) {
+					t.Fatalf("summary printed v1 mode instead of effective mode:\n%s", stdout)
+				}
+				if after := snapshotStateDir(t, stateDir); !maps.Equal(before, after) {
+					t.Fatalf("mismatch import modified state:\nbefore=%v\nafter=%v", before, after)
+				}
+
+				store, closeStore = openTestStateStore(t, backend, stateDir)
+				defer closeStore()
+				scoped = state.Scoped(store, "t/p/a")
+				rawMode, err := scoped.Get(ctx, aclNamespace, "mode")
+				if err != nil || string(rawMode) != tc.v2Mode {
+					t.Fatalf("persisted mode = %q %v, want %q", rawMode, err, tc.v2Mode)
+				}
+				if _, err := scoped.Get(ctx, aclNamespace, "user:"+tc.v1Entry); !errors.Is(err, state.ErrNotFound) {
+					t.Fatalf("mismatched import created inverted acl entry %q: %v", tc.v1Entry, err)
+				}
+				if _, err := scoped.Get(ctx, aclNamespace, "user:v2only"); err != nil {
+					t.Fatalf("v2-only acl entry lost: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func modeNameForTest(mode int) string {
+	switch mode {
+	case 0:
+		return "disabled"
+	case 1:
+		return "blacklist"
+	case 2:
+		return "whitelist"
+	default:
+		return "unknown"
+	}
+}
+
+// TestImportRejectsMissingSQLiteDatabase 覆盖 #348：缺失/空/无请求表的 v1
+// SQLite 必须以可操作错误失败，只读打开且绝不创建新数据库。
+func TestImportRejectsMissingSQLiteDatabase(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry-run=%t", dryRun), func(t *testing.T) {
+			base := t.TempDir()
+			stateDir := filepath.Join(base, "state")
+			runArgs := func(dbPath string) []string {
+				args := []string{
+					"-db", dbPath,
+					"-account", "t/p/a",
+					"-state-dir", stateDir,
+					"-types", "permission,acl",
+				}
+				if dryRun {
+					args = append(args, "-dry-run")
+				}
+				return args
+			}
+			assertStateAbsent := func() {
+				t.Helper()
+				if snap := snapshotStateDir(t, stateDir); len(snap) != 0 {
+					t.Fatalf("failed import wrote state: %v", snap)
+				}
+			}
+
+			missing := filepath.Join(base, "missing.db")
+			out, _, err := runImportCLI(t, runArgs(missing)...)
+			if err == nil || !strings.Contains(err.Error(), "does not exist") {
+				t.Fatalf("missing db error = %v (stdout=%s)", err, out)
+			}
+			if _, statErr := os.Stat(missing); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("missing db was created: %v", statErr)
+			}
+			assertStateAbsent()
+
+			empty := filepath.Join(base, "empty.db")
+			if err := os.WriteFile(empty, nil, 0o600); err != nil {
+				t.Fatalf("write empty db: %v", err)
+			}
+			out, _, err = runImportCLI(t, runArgs(empty)...)
+			if err == nil || !strings.Contains(err.Error(), "empty") {
+				t.Fatalf("empty db error = %v (stdout=%s)", err, out)
+			}
+			if info, statErr := os.Stat(empty); statErr != nil || info.Size() != 0 {
+				t.Fatalf("empty db was modified: info=%v err=%v", info, statErr)
+			}
+			assertStateAbsent()
+
+			noTables := filepath.Join(base, "other.db")
+			db, err := sql.Open("sqlite", noTables)
+			if err != nil {
+				t.Fatalf("open other db: %v", err)
+			}
+			if _, err := db.Exec(`CREATE TABLE unrelated (x INTEGER)`); err != nil {
+				_ = db.Close()
+				t.Fatalf("create unrelated table: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close other db: %v", err)
+			}
+			before := snapshotStateDir(t, base)
+			out, _, err = runImportCLI(t, runArgs(noTables)...)
+			if err == nil || !strings.Contains(err.Error(), "none of the requested tables") {
+				t.Fatalf("no requested tables error = %v (stdout=%s)", err, out)
+			}
+			if after := snapshotStateDir(t, base); !maps.Equal(before, after) {
+				t.Fatalf("read-only open created/modified files:\nbefore=%v\nafter=%v", before, after)
+			}
+			assertStateAbsent()
+		})
+	}
+}
+
+// TestImportReservedRoleReturnsError 覆盖 #348：v1 保留名角色（如 owner）
+// 在正常导入与 dry-run 中都必须导致非零错误。
+func TestImportReservedRoleReturnsError(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry-run=%t", dryRun), func(t *testing.T) {
+			base := t.TempDir()
+			dbPath := filepath.Join(base, "bot.db")
+			db := testDBAt(t, dbPath)
+			execSQL(t, db, `INSERT INTO user_roles (user_id, role_name) VALUES ('u9', 'owner')`)
+			if err := db.Close(); err != nil {
+				t.Fatalf("close v1 db: %v", err)
+			}
+			stateDir := filepath.Join(base, "state")
+			args := []string{"-db", dbPath, "-account", "t/p/a", "-state-dir", stateDir, "-types", "permission"}
+			if dryRun {
+				args = append(args, "-dry-run")
+			}
+			stdout, stderr, err := runImportCLI(t, args...)
+			if err == nil {
+				t.Fatalf("reserved role must fail (stdout=%s stderr=%s)", stdout, stderr)
+			}
+			if !strings.Contains(err.Error(), "role report") || !strings.Contains(err.Error(), "owner") {
+				t.Fatalf("reserved role error = %v", err)
+			}
+			if !strings.Contains(stdout, "role owner: unmapped") ||
+				!strings.Contains(stdout, "role report: custom=1 mapped=0 unmapped=1") {
+				t.Fatalf("reserved role report:\n%s", stdout)
+			}
+			if dryRun {
+				if snap := snapshotStateDir(t, stateDir); len(snap) != 0 {
+					t.Fatalf("failed dry-run wrote state: %v", snap)
+				}
+				return
+			}
+			store, closeStore := openTestStateStore(t, "file", stateDir)
+			defer closeStore()
+			if _, err := state.Scoped(store, "t/p/a").Get(context.Background(), permissionNamespace, "roles:u9"); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("reserved role assignment should not be written: %v", err)
+			}
+		})
+	}
+}
+
+// TestImportUnmappedRoleReturnsError 覆盖 #348：未定义的自定义角色在正常
+// 导入与 dry-run 中都必须导致非零错误，而不是静默退出 0。
+func TestImportUnmappedRoleReturnsError(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry-run=%t", dryRun), func(t *testing.T) {
+			base := t.TempDir()
+			dbPath := filepath.Join(base, "bot.db")
+			db := testDBAt(t, dbPath)
+			execSQL(t, db, `INSERT INTO user_roles (user_id, role_name) VALUES ('u9', 'vip')`)
+			if err := db.Close(); err != nil {
+				t.Fatalf("close v1 db: %v", err)
+			}
+			stateDir := filepath.Join(base, "state")
+			args := []string{"-db", dbPath, "-account", "t/p/a", "-state-dir", stateDir, "-types", "permission"}
+			if dryRun {
+				args = append(args, "-dry-run")
+			}
+			stdout, stderr, err := runImportCLI(t, args...)
+			if err == nil {
+				t.Fatalf("unmapped role must fail (stdout=%s stderr=%s)", stdout, stderr)
+			}
+			if !strings.Contains(err.Error(), "role report") || !strings.Contains(err.Error(), "vip") {
+				t.Fatalf("unmapped role error = %v", err)
+			}
+			if !strings.Contains(stdout, "role vip: unmapped (define it in plugins.permission.roles)") ||
+				!strings.Contains(stdout, "role report: custom=1 mapped=0 unmapped=1") {
+				t.Fatalf("unmapped role report:\n%s", stdout)
+			}
+			if dryRun {
+				if snap := snapshotStateDir(t, stateDir); len(snap) != 0 {
+					t.Fatalf("failed dry-run wrote state: %v", snap)
+				}
+				return
+			}
+			store, closeStore := openTestStateStore(t, "file", stateDir)
+			defer closeStore()
+			set := readStoreSet(t, state.Scoped(store, "t/p/a"), permissionNamespace, "roles:u9")
+			if !set["vip"] {
+				t.Fatalf("unmapped custom role assignment should remain for later role definition: %+v", set)
+			}
+		})
+	}
+}
+
+// TestDryRunFailsOnCorruptStateStore 覆盖 #269 验证计划：已有损坏/不可读
+// state 时 dry-run 必须报错且不写入任何内容。
+func TestDryRunFailsOnCorruptStateStore(t *testing.T) {
+	t.Run("file", func(t *testing.T) {
+		base := t.TempDir()
+		dbPath := filepath.Join(base, "bot.db")
+		db := testDBAt(t, dbPath)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close v1 db: %v", err)
+		}
+		stateDir := filepath.Join(base, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("mkdir state: %v", err)
+		}
+		sum := sha256.Sum256([]byte("t/p/a/" + permissionNamespace))
+		corrupt := filepath.Join(stateDir, fmt.Sprintf("%x.json", sum[:16]))
+		if err := os.WriteFile(corrupt, []byte("{not-json"), 0o600); err != nil {
+			t.Fatalf("write corrupt state: %v", err)
+		}
+		before := snapshotStateDir(t, stateDir)
+		_, _, err := runImportCLI(t,
+			"-db", dbPath, "-account", "t/p/a", "-state-dir", stateDir,
+			"-types", "permission", "-dry-run")
+		if err == nil || !strings.Contains(err.Error(), "v2 state") {
+			t.Fatalf("corrupt file state dry-run error = %v", err)
+		}
+		if after := snapshotStateDir(t, stateDir); !maps.Equal(before, after) {
+			t.Fatalf("dry-run modified corrupt state:\nbefore=%v\nafter=%v", before, after)
+		}
+	})
+
+	t.Run("sqlite", func(t *testing.T) {
+		base := t.TempDir()
+		dbPath := filepath.Join(base, "bot.db")
+		db := testDBAt(t, dbPath)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close v1 db: %v", err)
+		}
+		stateDir := filepath.Join(base, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("mkdir state: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "state.db"), []byte("not a database"), 0o600); err != nil {
+			t.Fatalf("write corrupt state db: %v", err)
+		}
+		before := snapshotStateDir(t, stateDir)
+		_, _, err := runImportCLI(t,
+			"-db", dbPath, "-account", "t/p/a", "-state-dir", stateDir,
+			"-state-backend", "sqlite", "-types", "permission", "-dry-run")
+		if err == nil || !strings.Contains(err.Error(), "v2 sqlite state") {
+			t.Fatalf("corrupt sqlite state dry-run error = %v", err)
+		}
+		if after := snapshotStateDir(t, stateDir); !maps.Equal(before, after) {
+			t.Fatalf("dry-run modified corrupt sqlite state:\nbefore=%v\nafter=%v", before, after)
+		}
+	})
 }

@@ -240,10 +240,21 @@ ha:
 # 确认后去掉 --dry-run
 ```
 
-导入范围：`user_roles`、`user_permissions`（写成 `resource:action` 与
-`resource:*`）、`acl_config_models` 模式与 `acl_entry_models` 名单/备注。
+导入范围：`user_roles`、`user_permissions`（精确保留 `resource:action`，`{*,*}` 映射为
+`*`，不再合成 `resource:*`）、`acl_config_models` 模式与 `acl_entry_models` 名单/备注。
 内置 v1 角色会展开为 v2 可识别的权限（如 `superadmin`→`*`、
 `moderator`→chat-admin 与 v1 默认权限）。
+
+`-db` 以只读/immutable 方式打开；路径不存在、空文件或所选 `-types` 没有任何对应 v1 表时
+直接失败且不会创建新数据库或 `-wal`/`-shm` 文件。仅迁移 KV 类型时不会打开 `-db`。
+
+permission/role/ACL 重跑采用合并且非破坏性语义（#269）：只补充 v2 中缺失的 v1 条目，
+保留 v2 新增授权/条目以及调整过的角色定义和 `acl/mode`，已导入后在 v2 撤销/删除的条目不会
+复活（导入清单保存在 `permission-import` namespace）。welcome/customcommands/autoresponder
+幂等写入，v2 冲突值默认保留并报告，只有 `-force` 才以 v1 覆盖；`-force` 不影响
+permission/acl。`-dry-run` 只读加载现有 v2 state（不创建/修改任何文件），逐项输出
+`decision: add|skip|overwrite ...`（permission/acl 合并从不删除，`remove=0`）和
+`decisions: add=... remove=... skip=... overwrite=... preserved=...` 汇总，便于预演重跑结果。
 
 自定义角色不会被静默丢弃：
 
@@ -258,12 +269,15 @@ ha:
   自定义角色无法安全映射，报告会标记 `cannot be imported safely`，需要
   人工改名后重新配置。
 - 无论 dry-run 还是实际导入都会打印 `role report: custom=... mapped=...
-  unmapped=...` 汇总。
+  unmapped=...` 汇总；任何 `unmapped` 角色（未定义自定义角色或保留名冲突角色）都会使
+  正常导入和 `-dry-run` 以非零退出码失败（`role report: unmapped=...`），避免自动化误判为成功。
 
 v1 ACL 的三种模式都会原样映射：`disabled` 保留名单但不拦截，`blacklist`
 拒绝名单内用户，`whitelist` 只允许名单内用户；条目 `note` 写成 v2 备注。
 v1 没有记录 ACL 模式时不会覆盖 v2 `acl/mode`，历史条目按 unmapped 跳过，
-避免它们在新默认模式下变成拒绝项。导入前请停止 v2 进程或确认它没有持有
-该 state 目录。
+避免它们在新默认模式下变成拒绝项。汇总与 dry-run 中的 `acl_mode=` 始终打印实际生效的
+v2 模式；如果现有 v2 `acl/mode` 与 v1 模式不一致（`blacklist`↔`whitelist`/`disabled`），
+导入会在写入任何 ACL 条目之前以 `acl mode mismatch` 失败，不会静默反转访问控制。
+导入前请停止 v2 进程或确认它没有持有该 state 目录。
 
 > #264 更新：v1 ACL `whitelist` 已通过 #165 迁移为 v2 whitelist，不再中止导入。
