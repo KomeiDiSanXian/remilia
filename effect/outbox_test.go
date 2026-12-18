@@ -229,46 +229,75 @@ func TestMemoryOutboxCloseAfterCancelWaits(t *testing.T) {
 	}
 }
 
-// TestOutboxDoneRetention 覆盖 #228：done 去重标记必须在保留窗口后过期，
-// 否则进程长时间运行会无限增长；窗口内仍保持去重语义。
+// TestOutboxDoneRetention 覆盖 #228/#413：done 去重标记必须在保留窗口后过期，
+// 否则进程长时间运行会无限增长；窗口内仍保持去重语义。测试使用 fake clock 与
+// WaitIdle 同步，不依赖真实耗时或 time.Sleep，避免慢 runner 上的时序抖动。
 func TestOutboxDoneRetention(t *testing.T) {
 	ctx := context.Background()
 	var sends atomic.Int32
-	o, err := NewMemoryOutbox(ctx, OutboxConfig{
+	var clockNS atomic.Int64
+	clockNS.Store(time.Unix(1000, 0).UTC().UnixNano())
+	clock := func() time.Time { return time.Unix(0, clockNS.Load()).UTC() }
+
+	o, err := newMemoryOutboxWithClock(ctx, OutboxConfig{
 		Workers:       1,
-		DoneRetention: 30 * time.Millisecond,
+		DoneRetention: time.Minute,
 		Send: func(context.Context, Effect) error {
 			sends.Add(1)
 			return nil
 		},
-	})
+	}, clock)
 	if err != nil {
-		t.Fatalf("NewMemoryOutbox: %v", err)
+		t.Fatalf("newMemoryOutboxWithClock: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := o.Close(context.Background()); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForCondition(t, "first send", func() bool { return sends.Load() == 1 })
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle after first send: %v", err)
+	}
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("sends after first enqueue = %d, want 1", got)
+	}
 
-	// 窗口内重复入队应被去重。
+	// 保留窗口内重复入队必须在 Enqueue 内同步丢弃，不能产生第二次发送。
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("duplicate Enqueue: %v", err)
 	}
-	time.Sleep(10 * time.Millisecond)
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle after duplicate: %v", err)
+	}
 	if got := sends.Load(); got != 1 {
 		t.Fatalf("sends within retention = %d, want 1", got)
 	}
+	o.mu.Lock()
+	doneLen, orderLen := len(o.done), len(o.doneOrder)
+	o.mu.Unlock()
+	if doneLen != 1 || orderLen != 1 {
+		t.Fatalf("done=%d order=%d within retention, want 1/1", doneLen, orderLen)
+	}
 
-	// 窗口过期后同一 DedupKey 可以再次入队并发送。
-	time.Sleep(60 * time.Millisecond)
+	// 将 fake clock 推进到保留窗口之后：同一 DedupKey 可以再次入队并发送，
+	// 同时惰性淘汰旧 done 标记，done map/order 仍只保留当前标记。
+	clockNS.Add(int64(time.Minute + time.Nanosecond))
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue after retention: %v", err)
 	}
-	waitForCondition(t, "second send", func() bool { return sends.Load() == 2 })
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle after second send: %v", err)
+	}
+	if got := sends.Load(); got != 2 {
+		t.Fatalf("sends after retention = %d, want 2", got)
+	}
 
 	o.mu.Lock()
-	doneLen := len(o.done)
-	orderLen := len(o.doneOrder)
+	doneLen, orderLen = len(o.done), len(o.doneOrder)
 	o.mu.Unlock()
 	if doneLen != 1 || orderLen != 1 {
 		t.Fatalf("done=%d order=%d, want 1/1 after eviction", doneLen, orderLen)

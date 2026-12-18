@@ -121,6 +121,10 @@ type MemoryOutbox struct {
 	cfg OutboxConfig
 	ctx context.Context
 
+	// now 是 done 保留期使用的时钟；生产固定为 time.Now，测试通过
+	// newMemoryOutboxWithClock 注入 fake clock 以确定性验证过期边界（#413）。
+	now func() time.Time
+
 	mu        sync.Mutex
 	cond      *sync.Cond
 	queues    map[string]*outQueue
@@ -136,6 +140,14 @@ type MemoryOutbox struct {
 
 // NewMemoryOutbox 创建进程内 outbox。
 func NewMemoryOutbox(ctx context.Context, cfg OutboxConfig) (*MemoryOutbox, error) {
+	return newMemoryOutboxWithClock(ctx, cfg, time.Now)
+}
+
+// newMemoryOutboxWithClock 是 NewMemoryOutbox 的内部时钟注入入口（#413）。
+func newMemoryOutboxWithClock(ctx context.Context, cfg OutboxConfig, now func() time.Time) (*MemoryOutbox, error) {
+	if now == nil {
+		now = time.Now
+	}
 	if cfg.Send == nil {
 		return nil, errors.New("effect: outbox send func is required")
 	}
@@ -163,6 +175,7 @@ func NewMemoryOutbox(ctx context.Context, cfg OutboxConfig) (*MemoryOutbox, erro
 	o := &MemoryOutbox{
 		cfg:     cfg,
 		ctx:     ctx,
+		now:     now,
 		queues:  make(map[string]*outQueue),
 		pending: make(map[string]bool),
 		done:    make(map[string]time.Time),
@@ -201,7 +214,7 @@ func (o *MemoryOutbox) Enqueue(ctx context.Context, e Effect) error {
 		return ErrOutboxClosed
 	}
 	// 惰性淘汰过期的 done 标记，避免去重表随进程生命周期无限增长（#228）。
-	now := time.Now()
+	now := o.now()
 	o.evictDoneLocked(now)
 	if o.doneValidLocked(key, now) || o.pending[key] {
 		return nil
@@ -279,7 +292,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		if err == nil {
 			o.mu.Lock()
-			o.markDoneLocked(key, time.Now())
+			o.markDoneLocked(key, o.now())
 			delete(o.pending, key)
 			o.cond.Broadcast()
 			o.mu.Unlock()
@@ -294,7 +307,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 				o.expired.Add(1)
 			}
 			o.mu.Lock()
-			o.markDoneLocked(key, time.Now())
+			o.markDoneLocked(key, o.now())
 			delete(o.pending, key)
 			o.cond.Broadcast()
 			o.mu.Unlock()
@@ -305,7 +318,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		o.mu.Lock()
 		if item.attempts >= o.cfg.MaxAttempts {
-			o.markDoneLocked(key, time.Now())
+			o.markDoneLocked(key, o.now())
 			delete(o.pending, key)
 			o.cond.Broadcast()
 			o.mu.Unlock()
