@@ -27,7 +27,7 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 | `plugin` | `Manifest`/`Descriptor`/`Registry`/`Scope`/`Host`/`Context`、`ConfigSchema`/`ValidateConfig`、`Deps`/`OptionalDeps`、`Bus`、`Reload`、Leader、依赖 generation/revision |
 | `plugin/wasm` | wazero 沙箱运行时：JSON ABI（`alloc`/`handle`）、`remilia_host.host_log|host_now`、内存/超时/响应/模块大小限制、事件桥接、`external_plugins` |
 | `plugin/trust` | 插件供应链：`plugin.lock`、manifest/artifact sha256、ed25519 签名、密钥撤销、`require_signature`、CI `pluginlint` 漂移校验 |
-| `control` | admin HTTP API：只读视图（accounts/leases/shards/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload）、幂等、审计、pprof（owner） |
+| `control` | admin HTTP API：只读视图（accounts/leases/shards/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload/config write）、幂等、审计、pprof（owner） |
 | `dlq` | handler 失败持久化死信日志（JSONL） |
 | `chaos` | drain/接管等故障注入测试辅助 |
 | `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring |
@@ -113,8 +113,8 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 
 - **Tracing/pprof/coredump（#233）**：`observability.Setup` 按配置安装 OTLP/HTTP exporter；未启用时 helper 走 no-op。span 链：`spool.append → event.ingest → engine.process → effect.emit → outbox.send`，属性含 event/effect/account 与 dedup key；`Event.TraceID` 跨持久化关联。pprof 默认关闭，挂 admin listener 时要求 owner token，独立 listener 需 token；coredump 在 SIGQUIT/SIGABRT 写 goroutine/heap dump（Windows 仅 Interrupt）。
 - **doctor（#232）**：`remilia doctor [--json] [--online] [--account] [--timeout]` 与 `GET /api/v1/doctor`（operator/owner）；10 项独立只读检查、脱敏输出、稳定 JSON、fail 退出码 1；`/api/v1/doctor` 有 fail 时返回 503。
-- **control admin API**：`/healthz`（存活 + `config_reload`）、`/readyz`（持有账号健康 + stale 依赖，未就绪 503）；只读视图 `/api/v1/accounts|leases|shards|logs`、`/metrics`（Prometheus）；RBAC admin write API（viewer/operator/owner）：插件 reload/enable/disable、FSM 取消、job run/cancel、账号 drain、owner-only `POST /api/v1/config/reload`（当前仅 `logging.*` 热加载子集），带 `Idempotency-Key`、JSONL 审计、`X-Request-Id` 与脱敏；`/debug/pprof/` 仅 owner。Dashboard/Desktop/Android GUI 不交付（headless-first 决策），持久化配置写入未实现。
-- **配置热加载（#179）**：`reload.enabled` 轮询 + 防抖；只有 `logging.*` 可热加载，其余段变化在 `/healthz` 的 `restart_required` 中列出；失败保留旧配置且不影响 `/readyz`。
+- **control admin API**：`/healthz`（存活 + `config_reload`）、`/readyz`（持有账号健康 + stale 依赖，未就绪 503）；只读视图 `/api/v1/accounts|leases|shards|logs`、`/metrics`（Prometheus）；RBAC admin write API（viewer/operator/owner）：插件 reload/enable/disable、FSM 取消、job run/cancel、账号 drain、owner-only `POST /api/v1/config/reload`（仅 `logging.*` 热加载子集）与 `PUT /api/v1/config`（#452：schema/插件校验 + 原子持久化/`<config>.bak` 备份/失败回滚 + 脱敏差异与 `restart_required`，与 reload 串行化），带 `Idempotency-Key`、JSONL 审计、`X-Request-Id` 与脱敏；`/debug/pprof/` 仅 owner。Dashboard/Desktop/Android GUI 不交付（headless-first 决策），配置管理由写 API 提供。
+- **配置热加载（#179）**：`reload.enabled` 轮询 + 防抖；只有 `logging.*` 可热加载，其余段变化在 `/healthz` 的 `restart_required` 中列出；失败保留旧配置且不影响 `/readyz`。`PUT /api/v1/config` 复用同一校验/应用路径并原子替换配置文件。
 
 ## 8. AI 与知识库
 

@@ -57,7 +57,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 - WASM：已实现 `plugin/wasm`（wazero 沙箱、JSON ABI、`external_plugins` 配置）；外部插件可用 `plugin.lock` + ed25519 签名与 `plugins.trust` 做供应链校验，见 [WASM 运行时](06-plugins/WASM_RUNTIME.md) 与 [插件供应链](06-plugins/SUPPLY_CHAIN.md)。
 - process：未实现，`SourceProcess` 会被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）。
 - AI/MCP/Knowledgebase：已实现（#188）：`ai` 框架包 + `builtin/ai` 插件支持 OpenAI 兼容/echo provider、MCP Streamable HTTP 工具、state/filestore 关键词知识库与 opt-in 消息历史；Anthropic provider、MCP stdio、技能/待办/计划/审批、多模态附件等 v1 能力尚未移植，见 [AI、MCP 与知识库运维](04-operations/AI.md)。
-- 写 API/Dashboard：admin 保留只读视图，并提供 RBAC（viewer/operator/owner）运维写端点、`Idempotency-Key`、审计与 `/api/v1/logs`，见 [写 API 与 RBAC](02-user-guides/WRITE_API.md)。Dashboard/Desktop/Android GUI 不交付，采用 headless-first 决策（见 WRITE_API）；持久化配置写入尚未实现，owner 可通过 `POST /api/v1/config/reload` 应用 `logging.*` 热加载子集。
+- 写 API/Dashboard：admin 保留只读视图，并提供 RBAC（viewer/operator/owner）运维写端点、`Idempotency-Key`、审计与 `/api/v1/logs`，见 [写 API 与 RBAC](02-user-guides/WRITE_API.md)。Dashboard/Desktop/Android GUI 不交付，采用 headless-first 决策（见 WRITE_API）；持久化配置写入已由 owner-only `PUT /api/v1/config` 提供（校验 schema/插件、原子持久化并保留 `<config>.bak`、失败回滚、返回已热加载段与 `restart_required`、密钥脱敏，#452），既有 `POST /api/v1/config/reload` 继续应用 `logging.*` 热加载子集。
 - 热加载与可观测性：`logging.*` 支持热加载（[配置热加载](02-user-guides/CONFIG_RELOAD.md)）；OpenTelemetry tracing、受保护 pprof 与 coredump hook 已实现（[可观测性](02-user-guides/OBSERVABILITY.md)），`observability.*` 修改需重启。
 
 ## 运维
@@ -80,13 +80,13 @@ v2 是 at-least-once；崩溃窗口可能重放。`DedupKey` 是入口去重依�
 
 ### 如何迁移 v1 账号？
 
-见 [v1 → v2 迁移](02-user-guides/V2_MIGRATION.md)。当前已支持 ACL 白名单/黑名单/disabled 模式、自定义角色与等级、messagelog 查询/统计/保留、auditlog 结构化查询、moderation 警告/清理、welcome/farewell 全局与会话覆盖、scheduler cron 与 job 重试/链式任务、类型化命令参数、插件 ConfigSchema/事件总线、WASM 与信任策略、AI/MCP/知识库等。仍需注意的限制：v1 外部权限 Provider 未移植；v1 messagelog 导入未包含（需手工导出 JSONL，相关 scope 决定见 #167）；process 插件运行时未实现；Dashboard/GUI 与持久化配置写入未实现（headless 决策见 [写 API](02-user-guides/WRITE_API.md)）；AI 部分 v1 能力未移植（见 [AI 运维](04-operations/AI.md)）。
+见 [v1 → v2 迁移](02-user-guides/V2_MIGRATION.md)。当前已支持 ACL 白名单/黑名单/disabled 模式、自定义角色与等级、messagelog 查询/统计/保留、auditlog 结构化查询、moderation 警告/清理、welcome/farewell 全局与会话覆盖、scheduler cron 与 job 重试/链式任务、类型化命令参数、插件 ConfigSchema/事件总线、WASM 与信任策略、AI/MCP/知识库等。仍需注意的限制：v1 外部权限 Provider 未移植；v1 messagelog 导入未包含（需手工导出 JSONL，相关 scope 决定见 #167）；process 插件运行时未实现；Dashboard/GUI 不交付，配置管理使用 owner-only `PUT /api/v1/config`/`POST /api/v1/config/reload` 与脚本化流程（headless 决策见 [写 API](02-user-guides/WRITE_API.md)）；AI 部分 v1 能力未移植（见 [AI 运维](04-operations/AI.md)）。
 
 ## 已知限制
 
 - 当前没有 v2 正式 tag（`remilia-v2.0.0` 发布前从源码运行）；发布流水线与 runbook 已就绪，见 [发布 runbook](04-operations/RELEASE_RUNBOOK.md)。
 - 真实平台账号/HA 切换演练证据：见 [切换/回滚演练](02-user-guides/V2_CUTOVER_DRILL.md)（本地演练 PASS；真实账号/HA 演练待记录，#171）。
-- v1 AI 功能的已知缺口、process 插件未实现、配置持久化写入未实现等见上文及 [V2_MIGRATION §6](02-user-guides/V2_MIGRATION.md)。
+- v1 AI 功能的已知缺口、process 插件未实现、无 GUI 等见上文及 [V2_MIGRATION §6](02-user-guides/V2_MIGRATION.md)。
 - 验收状态见 #243；文档状态见 #254。
 
 ## 其他

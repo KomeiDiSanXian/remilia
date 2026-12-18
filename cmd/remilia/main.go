@@ -274,6 +274,9 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		Logger:   logger,
 		Initial:  cfg,
 		Validate: func(next *Config) error { return next.ValidatePluginNames(registry.Names()) },
+		// API 持久化写入额外复用插件 ConfigSchema 校验（与 --check/启动一致），
+		// 避免把未知键/错误类型写进配置文件；轮询热加载保持既有校验范围。
+		WriteValidate: func(next *Config) error { return registry.ValidatePluginConfigs(next.Plugins) },
 		Apply: func(next *Config) error {
 			// logging 未变化时不要重开文件：重启专属字段的变更不应因日志文件
 			// 偶发不可写而被整体拒绝。
@@ -517,6 +520,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			FSMCancel:           nodeAdmin.FSMCancel,
 			JobAction:           nodeAdmin.JobAction,
 			ConfigReload:        reloader.ReloadNow,
+			ConfigWrite:         reloader.WriteConfig,
 			Ready:               readyFunc(mgr),
 			PProf:               pprofOnAdmin,
 			Doctor:              doctorAdminCheck(cfg, *configPath, registry),

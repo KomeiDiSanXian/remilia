@@ -1,10 +1,11 @@
 # v2 管理 API
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 v2 的 admin 提供只读视图：查看账号/租约/分片、健康与 Prometheus 指标。
 自 #187 起，同一 listener 还提供受 RBAC 保护的运维写端点（插件 reload/enable/disable、
-FSM 取消、任务 run/cancel、账号 drain、owner-only 配置热重载）以及审计查询。
+FSM 取消、任务 run/cancel、账号 drain、owner-only 配置热重载）；#452 新增 owner-only
+的持久化配置写入 `PUT /api/v1/config` 以及审计查询。
 端点细节、幂等与审计语义见 [v2 写 API 与 RBAC](WRITE_API.md)。
 
 ## 启用
@@ -43,7 +44,8 @@ admin:
 | POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
 | POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消 FSM 会话 |
 | POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
-| POST | `/api/v1/config/reload` | owner | 重新读取配置；仅应用可热加载子集 |
+| POST | `/api/v1/config/reload` | owner | 重新读取配置；仅应用可热加载子集（行为不变） |
+| PUT | `/api/v1/config` | owner | 校验并原子持久化完整 YAML 配置（保留 `<config>.bak`，失败回滚），应用热加载子集并报告 `restart_required`（#452） |
 | GET | `/metrics` | viewer | Prometheus 文本 |
 
 `/api/v1/doctor` 在未配置 `Doctor` 处理器时不存在（404）。报告结构、检查项与脱敏规则见
@@ -63,10 +65,11 @@ READY/RESUMED 后 runtime 自动恢复就绪，`/readyz` 回到 200；`/healthz`
 200 liveness。
 
 不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
-v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。持久化配置写入已从 #187 拆分为后续 issue #452：
-当前配置管理是 owner-only `POST /api/v1/config/reload`（只应用 `logging.*` 热加载子集，见
-[配置热加载](CONFIG_RELOAD.md)）；Dashboard/Desktop/Android GUI 不交付，采用
-[写 API](WRITE_API.md) 记录的 headless-first 决策（原始需求追踪见 #187）。
+v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。配置管理提供 owner-only
+`PUT /api/v1/config`（#452：校验 schema/插件后原子持久化并保留备份，应用 `logging.*`
+热加载子集并报告 `restart_required`，失败/取消回滚，带幂等与脱敏审计）与既有
+`POST /api/v1/config/reload`（[配置热加载](CONFIG_RELOAD.md)）。Dashboard/Desktop/Android
+GUI 不交付，采用 [写 API](WRITE_API.md) 记录的 headless-first 决策（原始需求追踪见 #187）。
 
 ## 示例
 
@@ -84,6 +87,11 @@ curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
   "http://127.0.0.1:8090/api/v1/plugins/antispam/disable?account=default/onebot/10001"
 curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
   http://127.0.0.1:8090/api/v1/config/reload
+curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  -H "Content-Type: application/yaml" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  --data-binary @config.v2.yaml \
+  http://127.0.0.1:8090/api/v1/config
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
   "http://127.0.0.1:8090/api/v1/logs?action=plugin.disable&limit=20"
 ```

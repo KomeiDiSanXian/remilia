@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 )
 
 // defaultReloadDebounce 是检测到文件变化后等待文件写入稳定的时长。
@@ -35,6 +36,11 @@ type reloadOptions struct {
 	// Validate 是启动路径附加的校验（例如 plugins.* 必须匹配已注册 manifest）。
 	// 为空时只使用 ParseConfig 的 schema 校验。
 	Validate func(*Config) error
+	// WriteValidate 是 PUT /api/v1/config 额外的校验（例如插件 ConfigSchema）；
+	// 在 Validate 之后执行。热加载轮询不调用它，保持既有 reload 语义不变。
+	WriteValidate func(*Config) error
+	// WriteOps 可注入配置原子写入/重命名的失败与取消钩子，仅测试使用。
+	WriteOps *app.ConfigWriteOps
 	// Parse 可替换解析函数，测试使用；默认 ParseConfig。
 	Parse func([]byte) (*Config, error)
 	// ReadFile 可替换读取函数，测试使用；默认 os.ReadFile。
@@ -53,17 +59,19 @@ type reloadOptions struct {
 //   - 应用阶段只改 logging.*，不重启 runtime、不丢弃事件；
 //   - 重启专属字段变化时接受配置但记录 restart_required，由 /healthz 暴露。
 type configReloader struct {
-	enabled      bool
-	path         string
-	interval     time.Duration
-	debounce     time.Duration
-	parse        func([]byte) (*Config, error)
-	apply        func(*Config) error
-	validate     func(*Config) error
-	readFile     func(string) ([]byte, error)
-	newTicker    func(time.Duration) (<-chan time.Time, func())
-	waitDebounce func(ctx context.Context, d time.Duration) bool
-	logger       *slog.Logger
+	enabled       bool
+	path          string
+	interval      time.Duration
+	debounce      time.Duration
+	parse         func([]byte) (*Config, error)
+	apply         func(*Config) error
+	validate      func(*Config) error
+	writeValidate func(*Config) error
+	writeOps      *app.ConfigWriteOps
+	readFile      func(string) ([]byte, error)
+	newTicker     func(time.Duration) (<-chan time.Time, func())
+	waitDebounce  func(ctx context.Context, d time.Duration) bool
+	logger        *slog.Logger
 
 	// applyMu 串行化 Reload，保证解析/应用/记录是一个整体。
 	applyMu sync.Mutex
@@ -110,18 +118,20 @@ func newConfigReloader(opts reloadOptions) (*configReloader, error) {
 		}
 	}
 	r := &configReloader{
-		enabled:      opts.Enabled,
-		path:         opts.Path,
-		interval:     opts.Interval,
-		debounce:     opts.Debounce,
-		parse:        opts.Parse,
-		apply:        opts.Apply,
-		validate:     opts.Validate,
-		readFile:     opts.ReadFile,
-		newTicker:    newTicker,
-		waitDebounce: opts.WaitDebounce,
-		logger:       opts.Logger,
-		current:      opts.Initial,
+		enabled:       opts.Enabled,
+		path:          opts.Path,
+		interval:      opts.Interval,
+		debounce:      opts.Debounce,
+		parse:         opts.Parse,
+		apply:         opts.Apply,
+		validate:      opts.Validate,
+		writeValidate: opts.WriteValidate,
+		writeOps:      opts.WriteOps,
+		readFile:      opts.ReadFile,
+		newTicker:     newTicker,
+		waitDebounce:  opts.WaitDebounce,
+		logger:        opts.Logger,
+		current:       opts.Initial,
 	}
 	if r.enabled {
 		r.seed()
@@ -216,9 +226,31 @@ func (r *configReloader) loop(ctx context.Context, done chan struct{}) {
 		if stable == nil {
 			continue
 		}
-		// 失败已在 Reload 内部记录并打日志；继续等待下一次修改。
-		_ = r.Reload(stable)
+		// 失败已在 reloadLocked 内部记录并打日志；继续等待下一次修改。
+		_ = r.reloadWatched(stable)
 	}
+}
+
+// reloadWatched 在串行化锁内重新读取当前文件并应用已防抖的快照。
+//
+// 持锁后重读文件，避免 watcher 在读取/防抖与拿锁之间被并发配置写入替换后，
+// 用陈旧快照覆盖新配置；若文件在 settle 后又变化，则交给下一轮轮询重新防抖。
+func (r *configReloader) reloadWatched(stable []byte) error {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	current, err := r.readFile(r.path)
+	if err != nil {
+		r.recordReadError(err)
+		return err
+	}
+	r.clearReadError()
+	if !r.changed(current) {
+		return nil
+	}
+	if !bytes.Equal(current, stable) {
+		return nil
+	}
+	return r.reloadLocked(stable)
 }
 
 // changed 报告内容是否既不是当前配置也不是上一次被拒绝的内容。
@@ -279,7 +311,11 @@ func (r *configReloader) Reload(raw []byte) error {
 	}
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
+	return r.reloadLocked(raw)
+}
 
+// reloadLocked 是 Reload 的持锁实现；调用方必须持有 applyMu。
+func (r *configReloader) reloadLocked(raw []byte) error {
 	r.mu.Lock()
 	if r.lastApplied != nil && bytes.Equal(raw, r.lastApplied) {
 		r.mu.Unlock()
@@ -399,13 +435,27 @@ func (r *configReloader) ReloadNow(ctx context.Context) (control.ConfigReloadRes
 			return control.ConfigReloadResult{Status: r.Health()}, err
 		}
 	}
-	raw, err := r.readFile(r.path)
+	if _, err := r.readFile(r.path); err != nil {
+		r.recordReadError(err)
+		return control.ConfigReloadResult{Status: r.Health()}, err
+	}
+	r.clearReadError()
+	// 与配置写入/监听器共用 applyMu；持锁后重读文件，避免把加锁前读到的
+	// 陈旧快照覆盖到刚完成的配置写入之上。
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return control.ConfigReloadResult{Status: r.Health()}, err
+		}
+	}
+	latest, err := r.readFile(r.path)
 	if err != nil {
 		r.recordReadError(err)
 		return control.ConfigReloadResult{Status: r.Health()}, err
 	}
 	r.clearReadError()
-	reloadErr := r.Reload(raw)
+	reloadErr := r.reloadLocked(latest)
 	status := r.Health()
 	result := control.ConfigReloadResult{
 		Applied:         reloadErr == nil,
@@ -423,24 +473,5 @@ func (r *configReloader) ReloadNow(ctx context.Context) (control.ConfigReloadRes
 // 这里只比较“段”而非逐字段：错误信息只需要告诉运维改了什么大类，
 // 同时避免把敏感值写进日志。logging.* 是唯一的可热加载子集。
 func restartOnlyChanges(old, next *Config) []string {
-	if old == nil || next == nil {
-		return nil
-	}
-	var out []string
-	add := func(changed bool, name string) {
-		if changed {
-			out = append(out, name)
-		}
-	}
-	add(!reflect.DeepEqual(old.Node, next.Node), "node")
-	add(!reflect.DeepEqual(old.Accounts, next.Accounts), "accounts")
-	add(!reflect.DeepEqual(old.HA, next.HA), "ha")
-	add(!reflect.DeepEqual(old.State, next.State), "state")
-	add(!reflect.DeepEqual(old.DLQ, next.DLQ), "dlq")
-	add(!reflect.DeepEqual(old.I18N, next.I18N), "i18n")
-	add(!reflect.DeepEqual(old.Admin, next.Admin), "admin")
-	add(!reflect.DeepEqual(old.Observability, next.Observability), "observability")
-	add(!reflect.DeepEqual(old.Plugins, next.Plugins), "plugins")
-	add(old.Reload != next.Reload, "reload")
-	return out
+	return app.RestartRequiredConfigSections(old, next)
 }
