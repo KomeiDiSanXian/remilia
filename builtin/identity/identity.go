@@ -3,8 +3,8 @@
 // 身份图本体在 framework identity 包中，是节点级、按租户隔离的服务；
 // 本插件只处理聊天侧的显式关联流程：
 //
-//   - /link                 在当前账号签发一次性关联码（10 分钟，单次使用）
-//   - /link redeem <code>   在另一个账号兑换，显式建立关联
+//   - /link                 在当前账号私聊签发一次性关联码（10 分钟，单次使用）
+//   - /link redeem <code>   在另一个账号私聊兑换，显式建立关联
 //   - /link list            查看自己（或管理员指定主体）的关联
 //   - /link unlink [账号]    解除当前身份或某个账号的关联
 //   - /link erase confirm   删除自己的全部身份图关联
@@ -206,7 +206,21 @@ func (p *Plugin) handlePublic(c *engine.Context) error {
 	}
 }
 
+// isPrivateChat 报告事件是否来自私聊/DM 会话。
+//
+// 关联码是 bearer 凭据：只要在群聊/频道中生成或兑换，消息本身就会对所有成员
+// 可见。因此默认拒绝非私聊会话，而不是依赖消息可见性（#379）。
+func isPrivateChat(ev event.Event) bool {
+	if ev.Chat.IsGroup {
+		return false
+	}
+	return ev.Kind == event.KindPrivateMessage || ev.Chat.IsDM
+}
+
 func (p *Plugin) createCode(c *engine.Context) error {
+	if !isPrivateChat(c.Event()) {
+		return reply(c, "关联码只能在私聊中生成：群聊消息对所有成员可见，会泄露一次性关联码。请在与机器人的私聊中发送 /link。")
+	}
 	link := p.selfLink(c)
 	if link.UID == "" {
 		return reply(c, "无法识别当前账号的用户 ID。")
@@ -222,6 +236,9 @@ func (p *Plugin) createCode(c *engine.Context) error {
 func (p *Plugin) redeemCode(c *engine.Context, args []string) error {
 	if len(args) < 1 {
 		return reply(c, "用法：/link redeem <code>")
+	}
+	if !isPrivateChat(c.Event()) {
+		return reply(c, "关联码只能在私聊中兑换：群聊消息会暴露关联码。请在另一个账号的私聊中发送 /link redeem <code>。")
 	}
 	link := p.selfLink(c)
 	if link.UID == "" {

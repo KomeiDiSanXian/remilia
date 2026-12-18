@@ -36,6 +36,7 @@ type pluginConfig struct {
 	timeout       time.Duration
 	maxTokens     int
 	historyLimit  int
+	historyChats  []string
 	systemPrompt  string
 	maxToolRounds int
 	stream        bool
@@ -127,6 +128,9 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 	if cfg.historyLimit < 0 || cfg.historyLimit > maxHistoryLimit {
 		return cfg, fmt.Errorf("ai: history_limit must be in [0, %d]", maxHistoryLimit)
 	}
+	if cfg.historyChats, err = parseHistoryChats(values["history_chats"]); err != nil {
+		return cfg, err
+	}
 	if cfg.maxToolRounds, err = optionalInt(values, "max_tool_rounds", defaultMaxToolRounds); err != nil {
 		return cfg, err
 	}
@@ -171,6 +175,49 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// parseHistoryChats 解析按会话 opt-in 的历史白名单（#386）。
+//
+// 缺省或空列表表示不向任何会话注入历史；每项必须是去空白后非空的会话 ID，
+// 重复项去重，非法类型/空白项直接报错。
+func parseHistoryChats(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var values []string
+	switch list := raw.(type) {
+	case []string:
+		values = list
+	case []any:
+		values = make([]string, 0, len(list))
+		for i, item := range list {
+			value, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("ai: history_chats[%d]: expected string, got %T", i, item)
+			}
+			values = append(values, value)
+		}
+	default:
+		return nil, fmt.Errorf("ai: history_chats must be a string list, got %T", raw)
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for i, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil, fmt.Errorf("ai: history_chats[%d]: chat id is empty", i)
+		}
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out, nil
 }
 
 // toolAllowed 报告暴露给模型的工具是否在白名单内；空白名单表示全部允许。

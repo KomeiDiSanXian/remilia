@@ -321,7 +321,8 @@ plugins:
   #   model: "gpt-4.1-mini"
   #   timeout: 30s
   #   max_tokens: 1024
-  #   history_limit: 10       # 注入 messagelog 最近 N 条同会话消息；0=不注入
+  #   history_limit: 10       # opt-in 会话注入 messagelog 最近 N 条消息；0=不注入
+  #   history_chats: []       # 允许注入历史的会话 ID 白名单（默认空=不注入）
   #   system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
   #   max_tool_rounds: 3      # 工具调用最大轮数；0=不执行工具
   #   stream: true            # 平台支持时使用原生流式回复

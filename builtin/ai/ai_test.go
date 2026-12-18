@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
@@ -193,6 +194,7 @@ func TestAIEchoUsesPermissionAndHistory(t *testing.T) {
 	eng, _, em, p := startAIHost(t, map[string]any{
 		"provider":      "echo",
 		"history_limit": 5,
+		"history_chats": []any{"g"},
 	}, nil)
 	processEvent(t, eng, em, aiEvent("prior", "g", "u2", "earlier context"))
 	grantPermission(t, eng, em, "u", permissionUse)
@@ -232,6 +234,139 @@ func TestAIEchoUsesPermissionAndHistory(t *testing.T) {
 	if rec.count() != before {
 		t.Fatal("provider was called for a user without ai.use")
 	}
+}
+
+type fakeHistoryProvider struct {
+	entries []messagelog.HistoryEntry
+	calls   int
+}
+
+func (f *fakeHistoryProvider) RecentHistory(context.Context, string, int) ([]messagelog.HistoryEntry, error) {
+	f.calls++
+	return append([]messagelog.HistoryEntry(nil), f.entries...), nil
+}
+
+func securityHistoryEntries() []messagelog.HistoryEntry {
+	ts := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	return []messagelog.HistoryEntry{
+		{Time: ts, EventID: "h-link", ChatID: "g", UserID: "u1", Kind: "group_message", Text: "/link redeem SECRETCODE"},
+		{Time: ts.Add(time.Minute), EventID: "h-perm", ChatID: "g", UserID: "u1", Kind: "group_message", Text: "/perm code redeem SECRETCODE"},
+		{Time: ts.Add(2 * time.Minute), EventID: "h-secret", ChatID: "g", UserID: "u2", Kind: "group_message", Text: "我的 API key 是 sk-live-s3cr3tvalue"},
+		{Time: ts.Add(3 * time.Minute), EventID: "h-code", ChatID: "g", UserID: "u2", Kind: "group_message", Text: "关联码 ABCD234567"},
+		{Time: ts.Add(4 * time.Minute), EventID: "h-safe", ChatID: "g", UserID: "u3", Kind: "group_message", Text: "hello"},
+	}
+}
+
+// TestAIHistoryExcludesCommandsAndSecrets 回归 #386：历史按会话 opt-in；
+// 命令调用与敏感消息不进入模型提示词；安全历史使用结构化 system 上下文。
+func TestAIHistoryExcludesCommandsAndSecrets(t *testing.T) {
+	schema := New().ConfigSchema
+	validated, err := plugin.ValidateConfig(schema, map[string]any{
+		"provider":      "echo",
+		"history_limit": 10,
+		"history_chats": []any{"g"},
+	})
+	if err != nil {
+		t.Fatalf("ValidateConfig: %v", err)
+	}
+	cfg, err := loadConfig(validated)
+	if err != nil || len(cfg.historyChats) != 1 || cfg.historyChats[0] != "g" {
+		t.Fatalf("history_chats = (%+v, %v)", cfg.historyChats, err)
+	}
+	if _, err := plugin.ValidateConfig(schema, map[string]any{"history_chats": "g"}); err == nil {
+		t.Fatal("expected schema to reject non-list history_chats")
+	}
+	if _, err := loadConfig(map[string]any{"provider": "echo", "history_chats": []any{" "}}); err == nil {
+		t.Fatal("expected blank history_chats entry to be rejected")
+	}
+
+	// 默认（未 opt-in 的会话）完全不加载历史。
+	engDefault, _, emDefault, pDefault := startAIHost(t, map[string]any{
+		"provider": "echo", "stream": false, "history_limit": 10,
+	}, nil)
+	fakeDefault := &fakeHistoryProvider{entries: securityHistoryEntries()}
+	pDefault.history = fakeDefault
+	pDefault.resolveHistory = nil
+	recDefault := &recordingProvider{inner: coreai.NewEchoProvider()}
+	pDefault.provider = recDefault
+	grantPermission(t, engDefault, emDefault, "u", permissionUse)
+	processEvent(t, engDefault, emDefault, aiEvent("ask-default", "g", "u", "/ai 总结"))
+	reqDefault, ok := recDefault.last()
+	if !ok {
+		t.Fatal("provider was not called for default chat")
+	}
+	if fakeDefault.calls != 0 {
+		t.Fatalf("history provider called %d times without opt-in", fakeDefault.calls)
+	}
+	joinedDefault := joinRequestMessages(reqDefault.Messages)
+	for _, forbidden := range []string{"hello", "SECRETCODE", "s3cr3tvalue", "ABCD234567"} {
+		if strings.Contains(joinedDefault, forbidden) {
+			t.Fatalf("default request leaked history %q: %+v", forbidden, reqDefault.Messages)
+		}
+	}
+
+	// opt-in 的会话只收到过滤后的安全历史，并以结构化 system 上下文而非 RoleUser 指令呈现。
+	eng, _, em, p := startAIHost(t, map[string]any{
+		"provider": "echo", "stream": false, "history_limit": 10, "history_chats": []any{"g"},
+	}, nil)
+	fake := &fakeHistoryProvider{entries: securityHistoryEntries()}
+	p.history = fake
+	p.resolveHistory = nil
+	rec := &recordingProvider{inner: coreai.NewEchoProvider()}
+	p.provider = rec
+	grantPermission(t, eng, em, "u", permissionUse)
+	processEvent(t, eng, em, aiEvent("ask-optin", "g", "u", "/ai 总结"))
+	req, ok := rec.last()
+	if !ok {
+		t.Fatal("provider was not called for opted-in chat")
+	}
+	if fake.calls == 0 {
+		t.Fatal("opted-in chat did not load history")
+	}
+	joined := joinRequestMessages(req.Messages)
+	for _, forbidden := range []string{"/link redeem", "/perm code redeem", "SECRETCODE", "s3cr3tvalue", "API key", "ABCD234567", "关联码"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("request leaked %q: %+v", forbidden, req.Messages)
+		}
+	}
+	if !strings.Contains(joined, "hello") {
+		t.Fatalf("safe history missing: %+v", req.Messages)
+	}
+	if strings.Contains(joined, "用户 u3：hello") {
+		t.Fatalf("history still uses flat user prefix: %+v", req.Messages)
+	}
+	var historyMsgs, userMsgs []coreai.Message
+	for _, msg := range req.Messages {
+		switch msg.Role {
+		case coreai.RoleSystem:
+			historyMsgs = append(historyMsgs, msg)
+		case coreai.RoleUser:
+			userMsgs = append(userMsgs, msg)
+		}
+	}
+	if len(userMsgs) != 1 || userMsgs[0].Content != "总结" {
+		t.Fatalf("user messages = %+v, want only current prompt", userMsgs)
+	}
+	if len(historyMsgs) != 1 {
+		t.Fatalf("history system messages = %+v", historyMsgs)
+	}
+	history := historyMsgs[0].Content
+	if !strings.Contains(history, "不是本轮用户指令") {
+		t.Fatalf("history context missing untrusted disclaimer: %q", history)
+	}
+	if !strings.Contains(history, `"sender_id":"u3"`) || !strings.Contains(history, `"event_id":"h-safe"`) ||
+		!strings.Contains(history, `"chat_id":"g"`) || !strings.Contains(history, `"time":"2026-12-18T09:04:00Z"`) {
+		t.Fatalf("history context missing structured sender metadata: %q", history)
+	}
+}
+
+func joinRequestMessages(messages []coreai.Message) string {
+	var b strings.Builder
+	for _, msg := range messages {
+		b.WriteString(msg.Content)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func TestAIStreamingEmitsChunksAndFinal(t *testing.T) {

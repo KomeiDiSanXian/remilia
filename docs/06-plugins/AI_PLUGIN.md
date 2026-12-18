@@ -3,6 +3,16 @@
 > **状态：历史（v1）**。本文描述 `v1-archived` 的插件 API，不适用于 `master`/v2。
 > v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)；v2 AI/MCP/知识库运维见
 > [AI、MCP 与知识库运维](../04-operations/AI.md)。
+>
+> **v2 历史与隐私（#386）**：`master` 的 v2 `builtin/ai` 默认**不向模型注入聊天
+> 历史**。历史按会话显式 opt-in：`plugins.ai.history_chats: ["<chat_id>", ...]`
+> （空列表/缺省=不注入，schema 校验为字符串列表）。开启后，AI 会从
+> `builtin/messagelog` 读取该会话最近 `history_limit` 条记录，整条排除 `/` 开头
+> 的命令调用（包括 `/link redeem`、`/perm code redeem`）与含密钥/密码/token/
+> 验证码/关联码等已知敏感内容的消息或一次性码，再把剩余记录以带发送者元数据
+> （`chat_id`/`event_id`/`sender_id`/`time`）的 JSON `system` 上下文发送给配置的
+> provider，并声明其不是本轮用户指令；当前 `/ai` 提示词仍是唯一的 `user` 消息。
+> 数据流与配置详见 [AI.md §4](../04-operations/AI.md#4-消息历史按会话-opt-in-386)。
 
 内置 `ai` 插件（`builtin/ai/`）提供多提供商（OpenAI / Anthropic）的 AI 对话、工具调用与自定义技能管理。
 

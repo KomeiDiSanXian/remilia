@@ -18,6 +18,8 @@ const (
 	codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	// codeLength 是关联码长度；约 49 bit 熵，配合 10 分钟 TTL 与单次使用。
 	codeLength = 10
+	// codeKeyPrefix 是关联码记录在 identity namespace 中的键前缀。
+	codeKeyPrefix = "code:"
 )
 
 // LinkCode 是绑定某个平台身份的一次性关联码。
@@ -165,7 +167,42 @@ func (g *StoreGraph) RedeemLinkCode(ctx context.Context, tenant string, redeemer
 	}
 }
 
-func codeKey(code string) string { return "code:" + code }
+func codeKey(code string) string { return codeKeyPrefix + code }
+
+// revokeLinkCodes 删除由给定平台身份签发的全部未使用/未过期关联码（#379）。
+//
+// Erase/Unlink 在改变身份图前调用：即使调用方随后未完成删除，最坏结果也只是
+// 让用户重新生成关联码；反过来若先删除身份再撤销，失败时重试会因主体不存在
+// 提前返回，遗留关联码仍可重新关联已擦除的身份。
+func (g *StoreGraph) revokeLinkCodes(ctx context.Context, links []Link) error {
+	if len(links) == 0 {
+		return nil
+	}
+	items, err := g.store.List(ctx, namespace, codeKeyPrefix, 0)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		var record LinkCode
+		if err := jsonx.Unmarshal(item.Value, &record); err != nil {
+			continue
+		}
+		matched := false
+		for _, link := range links {
+			if record.Creator().SameIdentity(link) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if _, err := state.DeleteIf(ctx, g.store, namespace, item.Key, item.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func newLinkCode() (string, error) {
 	var b strings.Builder

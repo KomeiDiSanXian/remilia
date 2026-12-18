@@ -33,6 +33,9 @@ func TestLoadConfigEchoDefaults(t *testing.T) {
 		cfg.maxToolRounds != 3 || !cfg.stream {
 		t.Fatalf("defaults = %+v", cfg)
 	}
+	if len(cfg.historyChats) != 0 {
+		t.Fatalf("history must be opt-in by default, chats = %+v", cfg.historyChats)
+	}
 	if cfg.kb.backend != "state" {
 		t.Fatalf("kb = %+v", cfg.kb)
 	}
@@ -68,6 +71,9 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{"timeout", map[string]any{"provider": "echo", "timeout": "0s"}, "timeout"},
 		{"max_tokens", map[string]any{"provider": "echo", "max_tokens": 99999}, "max_tokens"},
 		{"history", map[string]any{"provider": "echo", "history_limit": 101}, "history_limit"},
+		{"history chats type", map[string]any{"provider": "echo", "history_chats": "g"}, "history_chats"},
+		{"history chats blank", map[string]any{"provider": "echo", "history_chats": []any{" "}}, "history_chats"},
+		{"history chats element", map[string]any{"provider": "echo", "history_chats": []any{1}}, "history_chats"},
 		{"rounds", map[string]any{"provider": "echo", "max_tool_rounds": 11}, "max_tool_rounds"},
 		{"kb backend", map[string]any{"provider": "echo", "kb": map[string]any{"backend": "redis"}}, "kb.backend"},
 		{"tools unknown", map[string]any{"provider": "echo", "tools": map[string]any{"nope": true}}, "unknown key"},
@@ -148,6 +154,7 @@ func TestConfigSchemaValidatesTopLevel(t *testing.T) {
 	cfg, err := plugin.ValidateConfig(schema, map[string]any{
 		"provider":      "echo",
 		"history_limit": 5,
+		"history_chats": []any{"g1", "g2", "g1"},
 		"stream":        false,
 	})
 	if err != nil {
@@ -157,13 +164,24 @@ func TestConfigSchemaValidatesTopLevel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if parsed.historyLimit != 5 || parsed.stream {
+	if parsed.historyLimit != 5 || parsed.stream || len(parsed.historyChats) != 2 ||
+		parsed.historyChats[0] != "g1" || parsed.historyChats[1] != "g2" {
 		t.Fatalf("parsed = %+v", parsed)
+	}
+	empty, err := loadConfig(map[string]any{"provider": "echo", "history_chats": []any{}})
+	if err != nil || len(empty.historyChats) != 0 {
+		t.Fatalf("empty history_chats = (%+v, %v)", empty.historyChats, err)
 	}
 	if _, err := plugin.ValidateConfig(schema, map[string]any{"unknown": true}); err == nil {
 		t.Fatal("expected unknown top-level key to fail")
 	}
 	if _, err := plugin.ValidateConfig(schema, map[string]any{"provider": 1}); err == nil {
 		t.Fatal("expected provider type error")
+	}
+	if _, err := plugin.ValidateConfig(schema, map[string]any{"history_chats": "g"}); err == nil {
+		t.Fatal("expected history_chats type error")
+	}
+	if _, err := plugin.ValidateConfig(schema, map[string]any{"history_chats": []any{1}}); err == nil {
+		t.Fatal("expected history_chats element type error")
 	}
 }

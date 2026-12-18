@@ -49,6 +49,7 @@ type Plugin struct {
 
 	maxTokens     int
 	historyLimit  int
+	historyChats  []string
 	systemPrompt  string
 	maxToolRounds int
 	stream        bool
@@ -93,6 +94,7 @@ func New() *plugin.Descriptor {
 			{Key: "timeout", Type: plugin.ConfigTypeDuration, Description: "单次模型请求超时"},
 			{Key: "max_tokens", Type: plugin.ConfigTypeInt, Description: "回复 token 上限"},
 			{Key: "history_limit", Type: plugin.ConfigTypeInt, Description: "历史消息条数，0=不注入"},
+			{Key: "history_chats", Type: plugin.ConfigTypeStringList, Description: "允许注入历史的会话 ID 列表（按会话 opt-in；默认空=不注入）"},
 			{Key: "system_prompt", Type: plugin.ConfigTypeString, Description: "系统提示词"},
 			{Key: "max_tool_rounds", Type: plugin.ConfigTypeInt, Description: "工具调用最大轮数"},
 			{Key: "stream", Type: plugin.ConfigTypeBool, Description: "平台支持时使用流式回复"},
@@ -122,6 +124,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		model:         cfg.model,
 		maxTokens:     cfg.maxTokens,
 		historyLimit:  cfg.historyLimit,
+		historyChats:  cfg.historyChats,
 		systemPrompt:  cfg.systemPrompt,
 		maxToolRounds: cfg.maxToolRounds,
 		stream:        cfg.stream,
@@ -302,7 +305,7 @@ func (p *Plugin) registerCommands(eng *engine.Engine) {
 		Usage:       "/ai <提示词> | /ai status|model <name>|tools|kb <add|query> ...",
 		Summary:     "AI 对话（ai.use）；管理命令需要 admin",
 		Category:    "AI",
-		Description: "对话历史来自 messagelog；工具调用逐次检查 ai.tool.<server>.<name> 权限。",
+		Description: "对话历史按会话 opt-in 来自 messagelog；工具调用逐次检查 ai.tool.<server>.<name> 权限。",
 		Subcommands: []command.Subcommand{
 			{Name: "status", Usage: "/ai status", Summary: "查看 provider/模型/工具/知识库状态（admin）"},
 			{Name: "model", Usage: "/ai model <name>", Summary: "切换当前模型（admin，重启后恢复配置）"},
@@ -374,7 +377,8 @@ func (p *Plugin) handleStatus(c *engine.Context) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "AI 状态\nprovider=%s\nmodel=%s\nstream=%t（平台支持=%t）\n",
 		p.providerName, p.currentModel(), p.stream, p.streamSupported)
-	fmt.Fprintf(&b, "history=messagelog limit=%d\nmax_tool_rounds=%d\n", p.historyLimit, p.maxToolRounds)
+	fmt.Fprintf(&b, "history=messagelog limit=%d chats=%d (opt-in)\nmax_tool_rounds=%d\n",
+		p.historyLimit, len(p.historyChats), p.maxToolRounds)
 	fmt.Fprintf(&b, "tools=%d\n", len(tools))
 	if count, err := p.kb.Count(c.Context()); err == nil {
 		fmt.Fprintf(&b, "kb_documents=%d\n", count)
