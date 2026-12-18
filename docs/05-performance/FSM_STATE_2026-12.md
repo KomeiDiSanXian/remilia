@@ -1,6 +1,10 @@
 # FSM 会话缓存与 state 后端复测（2026-12）
 
-> 状态：post-#244 / #181 收尾，2026-12-13。
+> **状态：当前**（post-#244 专项复测；适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+>
+> **采集元数据**：日期 2026-12-13；v2 采集提交 `5855fdd9`（post-#244 修复/复测；文件引入提交）；硬件 Windows 11 / AMD Ryzen 7 5800H（8C/16T）/ 32 GB RAM；Go 1.27.5；构建参数：关闭 `-race`，FSM `-benchmem -count=5`、filestore/sqlite `-benchmem -count=3`（见 §5 复现命令）。
+>
+> **范围**：post-#244 / #181 收尾专项（FSM 缓存与 state 后端复测；相关修复 #196/#199/#203/#276/#279）。
 > 目标：复核 #181 的 FSM 缓存命中目标，记录 filestore 的写放大与大 namespace
 > 限制，并给出按状态规模选择后端的建议。
 > 相关修复：#196/#199/#203（FSM 缓存正确性）、#276（state 后端一致性）、

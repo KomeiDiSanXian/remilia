@@ -1,8 +1,8 @@
 # WASM 插件开发指南（v2）
 
-> **状态：当前**（framework v2.0.0 起；实现 #186）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #186）
 > **适用版本**：ABI v1（请求/响应 `schema: 1`）
-> **最后更新**：2026-12-13
+> **最后更新**：2026-12-18
 
 本文是 v2 的 WASM 插件开发入口：ABI 细节、沙箱限制、生命周期、信任与运维配置
 见 [WASM 运行时](WASM_RUNTIME.md)。v1 的 TLV ABI 和 `plugin_handle` 命名不再

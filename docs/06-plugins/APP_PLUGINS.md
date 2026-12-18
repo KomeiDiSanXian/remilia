@@ -1,7 +1,7 @@
 # 应用级插件指南
 
 > **状态：历史（v1）**。本文描述 `v1-archived` 的插件 API，不适用于 `master`/v2。
-> v2 插件清单见 [v2 内置插件](../v2/builtin-plugins.md)；v2 插件开发指南正在重写。
+> v2 插件文档见 [v2 插件开发指南](../v2/plugin-development.md) 与 [v2 内置插件](../v2/builtin-plugins.md)。
 
 本文档覆盖随 `cmd/bot`（完整可运行的机器人）与应用发行版附带的插件：
 **updater / pic / sauce / welcome / messagelog / about** 等。

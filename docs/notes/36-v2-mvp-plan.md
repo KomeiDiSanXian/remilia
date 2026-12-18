@@ -1,6 +1,7 @@
 # 36 — v2 MVP 实施计划
 
-> **状态**：历史（pre-promotion 计划，2026-12-11）；旧 `v2/` 目录/go.work/cmd/bot 布局已不存在。
+> **状态：当前**（v2 设计笔记：pre-promotion 历史计划；适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **历史说明**：旧 `v2/` 目录/go.work/cmd/bot 布局已不存在，本文仅作历史计划参考。
 > **关联**：[34 缺陷审计](34-v2-defect-audit.md)、[35 接口决策](35-v2-interface-decisions.md)
 > **范围**：A1（账号内聚）+ 两阶段入站 + spool + 账号租约 + 同 chat 串行 + Effect/outbox + Scope 模型 + 原生插件
 > **非目标**：A2 chat 分片、WASM 运行时、全部插件移植、控制面 UI、多租户 SaaS

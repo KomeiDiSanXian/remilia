@@ -1,6 +1,6 @@
 # 文档写作与验收规范
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 本文定义 Remilia 文档的状态标记、写作规则和验收标准。所有新增或修改的文档都必须满足这里的检查项。
 
@@ -21,7 +21,7 @@
 ```
 
 ```markdown
-> **状态：计划中**（对应 #188；当前只有 Manifest 声明，运行时尚未实现）
+> **状态：计划中**（对应 #NNN；当前替代方案/已实现子集说明）
 ```
 
 ```markdown
@@ -44,7 +44,8 @@
 - 命令、参数、配置键、端口、路径必须从当前仓库验证，不得凭记忆编写。
 - 配置键必须出现在 `config.example.yaml` 或代码中；示例必须能通过 `--check`。
 - 平台能力必须与 `transport/capabilities.go`、`transport/management.go` 和适配器实现对齐。
-  手工维护的矩阵要标注日期；长期应由 #240 的 conformance 套件生成。
+  生成的矩阵见 `docs/notes/44-capability-matrix.md`（`go run ./cmd/transport-matrix -check`
+  校验漂移）；手工摘要须标注日期，并与生成矩阵一致。
 - 不得把「计划中」的功能写成可用；计划中功能必须链接 issue，并说明当前替代方案。
 - 历史文档中的 v1 代码路径不要伪装成当前路径；必要时链接 `v1-archived` 分支。
 

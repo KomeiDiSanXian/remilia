@@ -58,6 +58,7 @@ nav:
   - v2 快速开始: v2/getting-started.md
   - v2 架构总览: v2/architecture.md
   - 迁移与切换:
+      - 用户指南索引: 02-user-guides/README.md
       - v1 → v2 迁移: 02-user-guides/V2_MIGRATION.md
       - 切换/回滚演练: 02-user-guides/V2_CUTOVER_DRILL.md
       - 运维与故障排查: 02-user-guides/V2_TROUBLESHOOTING.md
@@ -65,10 +66,12 @@ nav:
       - 启动前自检（doctor）: 02-user-guides/DOCTOR.md
       - 管理 API: 02-user-guides/API_SERVER.md
       - 写 API 与 RBAC: 02-user-guides/WRITE_API.md
+      - 配置热加载与日志: 02-user-guides/CONFIG_RELOAD.md
+      - 可观测性（tracing/pprof/coredump）: 02-user-guides/OBSERVABILITY.md
+      - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md
+      - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
       - 账号 drain 与滚动升级: 04-operations/DRAIN.md
       - 交互回调与按钮: 04-operations/INTERACTIONS.md
-      - 平台能力: 02-user-guides/PLATFORM_CAPABILITIES.md
-      - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md
       - AI/MCP/知识库: 04-operations/AI.md
       - 媒体缓存: 04-operations/MEDIA_CACHE.md
       - 跨平台身份（#234）: 04-operations/IDENTITY.md
@@ -80,40 +83,111 @@ nav:
       - 回放设计（#231）: notes/42-v2-replay.md
       - drain/placement 设计（#236）: notes/45-v2-drain-placement.md
   - v2 插件开发:
+      - 插件文档索引: 06-plugins/README.md
       - 插件开发指南: v2/plugin-development.md
       - 插件 API 参考: v2/plugin-api.md
       - WASM 运行时: 06-plugins/WASM_RUNTIME.md
       - WASM 插件开发: 06-plugins/wasm-plugin-development.md
+      - 插件供应链: 06-plugins/SUPPLY_CHAIN.md
       - 命令系统: v2/command-system.md
       - Cookbook: 07-cookbook/COOKBOOK.md
   - v2 内置插件: v2/builtin-plugins.md
   - 常见问题: FAQ.md
-  - v2 可观测性: 02-user-guides/OBSERVABILITY.md
   - 版本与发布:
       - v2 版本模型: notes/41-v2-versioning.md
       - 发布 runbook: 04-operations/RELEASE_RUNBOOK.md
       - Issue / PR 验收与验证规范: v2/acceptance.md
+      - Issue / PR 体系建设背景: v2/issue_and_pr.md
       - 测试分类与质量门禁: v2/testing.md
-      - 功能对齐审计: notes/40-v1-v2-parity-audit.md
-      - 接口决策: notes/35-v2-interface-decisions.md
-  - v1/v2 迁移历史:
-      - 缺陷审计（v1 基线）: notes/34-v2-defect-audit.md
-      - MVP 计划（pre-promotion）: notes/36-v2-mvp-plan.md
-      - 迁移差距（早期快照）: notes/37-v1-v2-migration-gap.md
-      - 性能（历史稿）: notes/38-v1-v2-performance.md
-      - 平台对照: notes/39-v1-platform-parity.md
+  - v2 设计笔记:
+      - 设计笔记索引: notes/README.md
+      - 34 — v2 缺陷审计（v1 基线）: notes/34-v2-defect-audit.md
+      - 35 — v2 接口决策（ADR）: notes/35-v2-interface-decisions.md
+      - 36 — v2 MVP 计划（pre-promotion）: notes/36-v2-mvp-plan.md
+      - 37 — 迁移差距（早期快照）: notes/37-v1-v2-migration-gap.md
+      - 38 — 性能（历史稿）: notes/38-v1-v2-performance.md
+      - 39 — 平台对照: notes/39-v1-platform-parity.md
+      - 40 — v1/v2 功能对齐审计: notes/40-v1-v2-parity-audit.md
+      - 43 — 出站流式消息: notes/43-outbound-streaming.md
+      - 44 — 适配器能力矩阵（生成）: notes/44-capability-matrix.md
   - 性能:
       - 性能文档索引: 05-performance/README.md
       - post-#244 引擎复测: 05-performance/POST_244_ENGINE_2026-12.md
-      - v1/v2 性能对照: 05-performance/V1_V2_PARITY_2026-12.md
-      - pprof: 05-performance/V1_V2_PPROF_2026-12.md
-      - pprof 第三轮: 05-performance/V1_V2_PPROF_R3_2026-12.md
-      - v2 基线: 05-performance/V2_BASELINE.md
+      - FSM 会话缓存与 state 复测: 05-performance/FSM_STATE_2026-12.md
+      - v1/v2 性能对照（pre-#244）: 05-performance/V1_V2_PARITY_2026-12.md
+      - pprof（pre-#244）: 05-performance/V1_V2_PPROF_2026-12.md
+      - pprof 第三轮（pre-#244）: 05-performance/V1_V2_PPROF_R3_2026-12.md
+      - v2 基线（pre-#244）: 05-performance/V2_BASELINE.md
   - 文档规范: STYLE_GUIDE.md
   - v1 历史文档:
+      - v1 快速开始索引: 01-getting-started/README.md
       - v1 快速开始: 01-getting-started/GETTING_STARTED.md
-      - v1 架构索引: 03-architecture/README.md
+      - v1 故障排查: 01-getting-started/TROUBLESHOOTING.md
+      - v1 用户指南:
+          - v1 最佳实践: 02-user-guides/BEST_PRACTICES.md
+          - v1 Matcher 链式调用: 02-user-guides/MATCHER_CHAINING_BEST_PRACTICES.md
+          - v1 FSM 指南: 02-user-guides/FSM_GUIDE.md
+          - v1 工厂函数: 02-user-guides/FACTORY_FUNCTIONS_GUIDE.md
+          - v1 错误处理: 02-user-guides/ERROR_HANDLING.md
+          - v1 ACL: 02-user-guides/access-control-list.md
+          - v1 验证码: 02-user-guides/verification-code-system.md
+          - v1 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
+          - v1 链路追踪: 02-user-guides/tracing.md
+      - v1 架构:
+          - v1 架构索引: 03-architecture/README.md
+          - v1 架构演进: 03-architecture/ARCHITECTURE_EVOLUTION.md
+          - v1 并发事件处理: 03-architecture/CONCURRENT_EVENT_PROCESSING.md
+          - v1 Context 传播: 03-architecture/CONTEXT_PROPAGATION.md
+          - v1 分层约定: 03-architecture/LAYERING.md
+          - v1 多平台架构: 03-architecture/MULTI_PLATFORM.md
+          - v1 权限系统: 03-architecture/permission-system.md
       - v1 性能报告: 05-performance/PERFORMANCE_REPORT.md
-      - 设计笔记索引: notes/README.md
-      - v1 配置热更新: 02-user-guides/CONFIG_HOTRELOAD_QUICKREF.md
-      - v1 链路追踪: 02-user-guides/tracing.md
+      - v1 插件文档:
+          - v1 插件开发指南: 06-plugins/PLUGIN_DEVELOPMENT_GUIDE.md
+          - v1 插件接口速查: 06-plugins/PLUGIN_OPTIONAL_INTERFACES.md
+          - v1 插件增强能力: 06-plugins/PLUGIN_ENHANCEMENTS_GUIDE.md
+          - v1 命令系统: 06-plugins/COMMAND_SYSTEM.md
+          - v1 infra 工具包: 06-plugins/INFRA_TOOLKIT.md
+          - v1 插件帮助系统: 06-plugins/PLUGIN_HELP_SYSTEM.md
+          - v1 插件最佳实践: 06-plugins/plugin-best-practices.md
+          - v1 内置插件指南: 06-plugins/BUILTIN_PLUGINS.md
+          - v1 应用级插件: 06-plugins/APP_PLUGINS.md
+          - v1 AI 插件: 06-plugins/AI_PLUGIN.md
+      - v1 设计笔记（00–33）:
+          - 00 架构演进: notes/00-evolution.md
+          - 01 COW 无锁引擎: notes/01-cow-engine.md
+          - 02 六路合并匹配器: notes/02-six-way-merge-matcher.md
+          - 03 插件系统 v2: notes/03-plugin-system-v2.md
+          - 04 中间件链: notes/04-middleware-chain.md
+          - 05 生命周期管理: notes/05-lifecycle-management.md
+          - 06 多平台适配器: notes/06-multi-platform-adapter.md
+          - 07 可观测性: notes/07-observability.md
+          - 08 命令系统: notes/08-command-system.md
+          - 09 配置热更新: notes/09-config-hotreload.md
+          - 10 基础设施工具包: notes/10-infra-toolkit.md
+          - 11 ZeroBot 基因溯源: notes/11-zerobot-inspiration.md
+          - 12 FSM 引擎: notes/12-fsm-engine.md
+          - 13 Adaptive Router: notes/13-adaptive-router.md
+          - 14 WASM 插件沙箱: notes/14-wasm-plugin.md
+          - 15 Per-Channel Engine（已归档）: notes/15-per-channel-engine.md
+          - 16 PluginScope: notes/16-plugin-scope.md
+          - 17 依赖热重载: notes/17-service-proxy.md
+          - 18 状态迁移: notes/18-state-migration.md
+          - 19 三色标记法: notes/19-three-color-dryrun.md
+          - 20 Core 深度复查: notes/20-core-review-lessons.md
+          - 21 OutboundDispatcher: notes/21-outbound-dispatcher.md
+          - 22 自适应执行: notes/22-adaptive-execution.md
+          - 23 Context 设计: notes/23-context-design.md
+          - 24 Bot 装配层: notes/24-bot-assembly.md
+          - 25 RoutingStrategy: notes/25-routing-strategy.md
+          - 26 AI 插件分层: notes/26-ai-layering.md
+          - 27 AI 插件冻结清单: notes/27-ai-freeze-checklist.md
+          - 28 AI 分层重构进度: notes/28-ai-layering-progress.md
+          - 29 AI 包边界: notes/29-ai-package-boundaries.md
+          - 30 AI 接入 MCP 架构评审: notes/30-ai-mcp-architecture.md
+          - 31 通用 Agent 架构设计: notes/31-ai-agent.md
+          - 32 出站 HTTP 策略: notes/32-outbound-policy.md
+          - 33 AI 上下文通道: notes/33-ai-context-channels.md
+          - 附 Handle 方法设计分析: notes/HANDLE_METHOD_DESIGN_ANALYSIS.md
+          - 附 OutboundDispatcher 实现方案: notes/OUTBOUND_DISPATCHER_PLAN.md
+          - 附 Trie 前缀树: notes/trie.md

@@ -1,6 +1,7 @@
 # 出站流式消息模型（#184）
 
-> 状态：已实现企业微信长连接流式回复；其他平台通过
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #184）
+> 已实现企业微信长连接流式回复；其他平台通过
 > `transport.Capabilities.Stream` 逐个 opt-in。
 
 ## 目标

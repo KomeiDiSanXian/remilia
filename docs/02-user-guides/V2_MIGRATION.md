@@ -1,6 +1,6 @@
 # v1 → v2 迁移与灰度手册
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 > 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。
 
@@ -10,7 +10,7 @@ v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻
 ## 1. 前置条件
 
 - Go 1.27（从源码构建时）。
-- v2.0.0 发布后推荐使用发布产物 `remilia`（GoReleaser/nightly）或镜像 `ghcr.io/komeidisanxian/remilia`；当前没有 v2 tag，先从源码运行。
+- 发布流水线已实现（framework `v2.x.y` / distribution `remilia-v2.x.y`，见 [发布 runbook](../04-operations/RELEASE_RUNBOOK.md)），当前尚无 v2 正式 tag；发布后推荐使用发布产物 `remilia` 或镜像 `ghcr.io/komeidisanxian/remilia`，现阶段从源码运行。
 - 平台连接：OneBot（反向/正向 WS、`http_post`）、Telegram（polling/webhook）、Milky（WS+HTTP）、Satori（WS/webhook）、Discord（gateway/interactions）、QQ 官方（webhook/WS gateway）、企业微信（长连接/ webhook）、Terminal。
 - v2 配置：复制 `config.example.yaml` 为 `config.v2.yaml`；支持 `${ENV}` 展开与 `--check` 校验。
 - v2 数据目录（`spool_dir` / `outbox_dir` / `state_dir`）必须与 v1 的 `data/` 分开，例如
@@ -27,7 +27,7 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 | `bot.telegram` | `accounts[].telegram`（`platform: telegram`） |
 | `bot.milky` | `accounts[].milky`（`platform: milky`） |
 | 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
-| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 25 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
+| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 29 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
 | 权限/ACL | `plugins.permission` 的 `owners/admins/trusted`、自定义 `roles` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需配置、角色或 `/perm grant` |
 | 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
 
@@ -149,14 +149,15 @@ plugins:
    或每账号一个进程。
 5. **HA**：需要跨机接管时，再切到 `lease: etcd|k8s` + `spool: redis` +
    Redis `DedupStore`；见第 5 节。
-6. **AI 账号**：使用 v1 AI/MCP/知识库的账号还必须先通过
-   [AI 迁移闸门](../04-operations/AI.md#9-迁移闸门ai-账号)：v2 只提供
-   echo/OpenAI 兼容 provider、MCP HTTP 工具与关键词知识库，会话记忆、技能、
-   计划、多模态和 stdio MCP 尚未移植。
+6. **AI 账号**：使用 v1 AI/MCP/知识库的账号需先阅读
+   [AI 迁移闸门](../04-operations/AI.md)：v2 已实现新的最小路径（OpenAI 兼容/echo
+   provider、MCP Streamable HTTP 工具、state/filestore 关键词知识库、按会话 opt-in 的
+   messagelog 历史注入、流式回复与工具权限）；Anthropic provider、MCP stdio、技能、
+   待办/计划/审批、多模态附件及部分 `/ai` 子命令尚未移植。
 
 演练脚本、真实账号检查清单与回滚记录模板见
-[`V2_CUTOVER_DRILL.md`](V2_CUTOVER_DRILL.md)。本地进程级演练可随时重复；
-真实账号演练必须由操作人持有测试账号并记录证据。
+[`V2_CUTOVER_DRILL.md`](V2_CUTOVER_DRILL.md)。本地进程级演练已于 2026-12-12 PASS，
+可随时重复；真实平台账号/HA 演练尚未记录（#171），必须由操作人持有测试账号并记录证据。
 
 ## 4. 回滚
 
@@ -196,8 +197,9 @@ ha:
 - 账号 lease key 为 `account/{tenant}/{platform}/{account}`；`epoch` 随接管
   单调递增，并注入 `DedupStore.Claim` 与 `Effect`。
 - standby 周期性 `Reconcile`；owner 崩溃后接管时间 = lease TTL + 轮询间隔。
-- planned handover 先 drain 再立即释放 lease（#236），目标 < 2s；运维步骤见
-  `docs/04-operations/DRAIN.md`。
+- 计划内移交（planned handover）：先 drain 停 intake、排空 chats/spool/outbox，再立即
+  释放 lease（#236 已实现），快路径目标 < 2s；运维步骤见
+  `docs/04-operations/DRAIN.md`。crash takeover 仍为 `lease.ttl + reconcile`。
 - **outbox**：HA 使用 `ha.outbox.backend: redis`，效果随账号迁到新 owner；
   本地 `file` 后端仍有跨机丢失/重复窗口。即使使用 Redis outbox，跨 owner 的
   重复发送仍需 OneBot gateway 按 `DedupKey` 去重；exactly-once 目前不是
@@ -215,13 +217,24 @@ ha:
   账号级 state，因此其管理命令保持账号级 admin（#259）。
 - ACL：已支持 `disabled`/`blacklist`/`whitelist` 三种模式；v1 白名单账号迁移后
   保持白名单，未列出用户被拒绝（#165）。
-- 已知问题：#181（FSM/filestore 性能）、#228（outbox 去重测试稳定性）、#247（Windows 时序测试）。
-- admin API 提供只读视图与受 RBAC 保护的运维写端点（#187）；不提供
-  Dashboard/Desktop/Android GUI，配置持久化写入仍待实现（见 [写 API](WRITE_API.md)）。
-- config 热重载、tracing/pprof/coredump 仍未移植。
-- 当前没有 v2 正式 tag；发布产物在 `remilia-v2.0.0` 之后可用，现阶段从源码运行。
+- 消息与审计：messagelog 支持 JSONL/SQLite、`/msglog tail|query|stats`、附件元数据与保留；
+  auditlog 支持 SQLite/JSONL、结构化查询与保留。v1 messagelog 导入未包含在
+  `remilia-import` 中（需手工导出 JSONL；相关 scope 决定见 #167）。
+- 运维写 API：admin 提供只读视图与受 RBAC（viewer/operator/owner）保护的运维写端点
+  （插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain、owner-only
+  `POST /api/v1/config/reload`），支持 `Idempotency-Key`、JSONL 审计与 `/api/v1/logs`
+  （#187 实现；见 [写 API](WRITE_API.md)）。不交付 Dashboard/Desktop/Android GUI
+  （headless-first 决策）；持久化配置写入尚未实现，当前仅支持 `logging.*` 热加载子集。
+- 配置热加载（#179）已实现：`logging.*` 可热加载，其余配置段需要重启，`/healthz` 暴露
+  `config_reload` 状态，见 [配置热加载](CONFIG_RELOAD.md)。
+- 可观测性（#233）已实现：OpenTelemetry OTLP/HTTP tracing、受保护的 pprof 与可选
+  coredump hook，见 [可观测性](OBSERVABILITY.md)；`observability.*` 修改需重启生效。
+- 当前没有 v2 正式 tag；发布流水线与 runbook 已就绪（#245），现阶段从源码运行，
+  见 [发布 runbook](../04-operations/RELEASE_RUNBOOK.md)。
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
   做初步检查（可选）。
+- 外部插件运行时：WASM 已通过 `plugin/wasm`（wazero）实现并支持 `plugins.trust`
+  lockfile/签名校验；`SourceProcess` 未实现，Manifest 校验会明确拒绝。
 
 ### 6.1 v1 数据导入
 

@@ -1,7 +1,8 @@
 # post-#244 引擎性能回归修复与复测（2026-12）
 
-> **状态：当前（post-#244，2026-12-18）**。
-> 修复提交：`2b28aaed`（基于 `master` `305bd060`）；本文记录该提交在当前 HEAD 上的复测结果。
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> 修复提交：`2b28aaed`（基于 `master` `305bd060`；合并/文档提交 `b12a83a6`）；本文记录该提交在当前 HEAD 上的复测结果。
+> **采集元数据**：日期 2026-12-18；硬件 AMD Ryzen 7 5800H / 32 GB / Windows 11；Go `go1.27.5 windows/amd64`；构建参数：关闭 `-race`，`-benchmem -count=3 -benchtime=500ms -cpu=1`（pprof 见 §1）；范围：post-#244 #164/#190/#192 回归修复与引擎/模块复测。
 > 历史快照仍保留在 [`V1_V2_PARITY_2026-12.md`](V1_V2_PARITY_2026-12.md)、
 > [`V1_V2_PPROF_2026-12.md`](V1_V2_PPROF_2026-12.md) 与
 > [`V1_V2_PPROF_R3_2026-12.md`](V1_V2_PPROF_R3_2026-12.md)，不再作为当前 HEAD 的证据。

@@ -1,6 +1,6 @@
 # Remilia 性能报告
 
-> **状态：历史（v1）**。本文是 v1 性能报告；v2 对照见 [V1_V2_PARITY_2026-12](V1_V2_PARITY_2026-12.md) 与 [V2_BASELINE](V2_BASELINE.md)。
+> **状态：历史（v1）**。本文是 v1 性能报告，描述 `v1-archived`，不适用于 `master`/v2；v2 对照见 [V1_V2_PARITY_2026-12](V1_V2_PARITY_2026-12.md) 与 [V2_BASELINE](V2_BASELINE.md)。
 > 复现命令需在 `v1-archived` 分支执行；v2 根目录没有这些路径。
 
 > **最后更新**: 2026-10-13

@@ -1,5 +1,7 @@
 # 出站事件订阅（egress，#237）
 
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+
 v2 的 ingress（webhook / WS）把平台事件规范化后进入 spool 与 handler；egress 是它的
 另一半：把**已解码、已派发的事件**和**已成功发送的效果**以版本化 JSON 信封推送给外部
 系统。外部审计、检索、告警、数据仓库不再需要抓日志、轮询 metrics 或从插件代码里发

@@ -1,6 +1,6 @@
 # v2 发布 runbook（framework / distribution / nightly）
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 本文对应 #245 的发布流水线。两条发布线共用版本模型，但 tag、工作流和产物不同；
 版本规则见 [41 — v2 版本模型](../notes/41-v2-versioning.md)。

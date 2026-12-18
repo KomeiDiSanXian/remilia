@@ -1,14 +1,16 @@
 # v2 配置快速参考
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
-完整示例见仓库根目录 [`config.example.yaml`](https://github.com/KomeiDiSanXian/remilia/blob/master/config.example.yaml)。修改后用 `--check` 做严格校验；未知字段会直接报错。
+完整示例见仓库根目录 [`config.example.yaml`](https://github.com/KomeiDiSanXian/remilia/blob/master/config.example.yaml)。修改后用 `--check` 做严格校验；未知字段会直接报错，`--check` 也会按插件的 `ConfigSchema` 校验 `plugins.<name>`。
 
 ```bash
 go run ./cmd/remilia --config=config.v2.yaml --check
 ```
 
 ## 顶层结构
+
+`internal/app.Config` 使用严格字段校验，顶层只接受以下键：
 
 | 键 | 说明 |
 |---|---|
@@ -17,12 +19,18 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `logging` | 日志：`level`、`format`、`file`、`add_source`（支持热加载） |
 | `reload` | 配置轮询：`enabled`、`interval`（最小 1s） |
 | `admin` | 管理面：`listen`、`token`、`tokens`、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)） |
+| `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`、`affinity`、`anti_affinity`（#236） |
+| `observability` | `tracing`、`pprof`、`coredump`（[可观测性](OBSERVABILITY.md)） |
+| `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`subscriptions[]`（#237） |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef` |
-| `state` | `backend: memory|file|sqlite|redis`，可选 `dir`/`addr` |
+| `state` | `backend: memory\|file\|sqlite\|redis`，可选 `dir`/`addr`/`max_entries` |
+| `media` | 媒体缓存：`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encrypt_key`（#238） |
+| `identity` | 跨平台身份图：`enabled`、`backend`、`dir`、`addr`、`max_entries`（#234） |
 | `dlq` | handler 死信日志：`enabled`、`dir` |
 | `i18n` | locale bundle：`dir`、`fallback` |
-| `plugins` | 插件配置 map；键是插件 manifest 名 |
+| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239） |
 | `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`（#186） |
+| `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
 | `ha` | `mode`、`profile`、`cluster_leader`、`lease`、`spool`、`outbox` |
 
 ## 账号
@@ -51,12 +59,12 @@ accounts:
 | `platform` | 关键字段 |
 |---|---|
 | `onebot` | `mode`、`listen`/`path`（reverse）、`ws_url`（forward）、`api_url`/`secret`（http_post）、`token`、`enrich_quote` |
-| `telegram` | `token`、`mode: polling|webhook`、`poll_timeout`、`listen`/`path`/`webhook_secret` |
+| `telegram` | `token`、`base_url`、`mode: polling|webhook`、`poll_timeout`、`listen`/`path`/`webhook_secret` |
 | `milky` | `base_url`、`access_token` |
-| `satori` | `server_url`、`token`、`version`、`mode: ws|webhook`、`platform`/`user_id`（原生 internal 调用） |
-| `discord` | `token`、`mode: gateway|interactions`、`public_key`（interactions） |
-| `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`listen`/`path`、`intents` |
-| `wechat` | `bot_id`、`mode: ws|webhook`、`secret`（ws）、`token`/`encoding_aes_key`（webhook） |
+| `satori` | `server_url`、`token`、`version`、`mode: ws|webhook`、`listen`/`path`、`platform`/`user_id`（原生 internal 调用） |
+| `discord` | `token`、`mode: gateway|interactions`、`listen`/`path`、`public_key`（interactions） |
+| `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`base_url`、`token_url`、`listen`/`path`、`intents` |
+| `wechat` | `bot_id`、`mode: ws|webhook`、`secret`（ws）、`token`/`encoding_aes_key`（webhook）、`endpoint`、`listen`/`path`、`reconnect_delay`、`max_reconnect`、`dial_timeout` |
 | `terminal` | `chat_id`、`prompt` |
 
 各平台的完整示例见 `config.example.yaml` 中被注释的块。
@@ -68,12 +76,90 @@ state:
   backend: sqlite            # memory | file | sqlite | redis
   # dir: data/v2/state       # file/sqlite 默认目录
   # addr: 127.0.0.1:6379    # redis
+  # max_entries: 1000       # 仅 file：单 namespace 条目上限，0 不限制
 ```
 
 - `memory`：仅单进程、重启丢失，适合测试。
-- `file`：原子快照，大 namespace 有写放大；小状态可用。
+- `file`：原子快照，大 namespace 有写放大；小状态可用，可用 `max_entries` 快速失败。
 - `sqlite`：单行更新，推荐的单机持久化后端。
 - `redis`：HA/多节点共享；node 模式强制 Redis。
+
+## 放置、媒体、身份与 QoS
+
+```yaml
+placement:
+  node_labels:
+    zone: edge-a
+  capacity: 4
+  accounts:
+    "default/onebot/10001":
+      labels: {tier: hot}
+  affinity: []               # 所有 selector 匹配才允许
+  anti_affinity: []          # 任一 selector 匹配即跳过
+
+media:
+  dir: data/v2/media         # 必填；为空表示关闭
+  max_bytes: 268435456       # 0 使用默认 256MiB
+  max_entries: 10000
+  ttl: 168h
+  upload_ttl: 24h
+  gc_interval: 1h
+  encrypt_key: ""            # 可选 AES-GCM 密钥
+
+identity:
+  enabled: false             # 默认关闭；启用后 /link 注册
+  backend: memory            # memory | file | redis；node 模式必须 redis
+  # dir: data/identity
+  # addr: 127.0.0.1:6379
+  # max_entries: 1000
+
+qos:
+  enabled: true
+  workers: 8
+  default_weight: 1
+  # weights: {"123456": 4}
+  max_batch: 64
+  shard_idle_ttl: 5m
+  dispatch_batch: 32
+  interactive_weight: 4
+  bulk_weight: 1
+  per_second: 0              # 0 关闭入口速率限制
+  burst: 0
+  daily_quota: 0
+  over_quota: wait           # wait | reject
+```
+
+字段语义与指标见 [账号 drain](../04-operations/DRAIN.md)、[媒体缓存](../04-operations/MEDIA_CACHE.md)、[跨平台身份](../04-operations/IDENTITY.md)、[QoS](../04-operations/QOS.md)。
+
+## 可观测性与出站订阅
+
+```yaml
+observability:
+  tracing:
+    enabled: false
+    endpoint: "http://127.0.0.1:4318"
+    service_name: remilia
+    sample_ratio: 1.0
+    insecure: true
+    headers: {}
+  pprof:
+    enabled: false
+    listen: ""
+    token: ""
+  coredump:
+    enabled: false
+    dir: ""
+
+egress:
+  enabled: false
+  queue_size: 256
+  workers: 1
+  drop_policy: drop_oldest   # drop_oldest | drop_newest
+  dlq_dir: data/v2/egress/dlq
+  subscriptions: []          # 每项含 name/url/secret/timeout/retry/filters
+```
+
+`observability.*` 修改需要重启；只有 `logging.*` 支持热加载。egress 默认关闭，订阅校验、签名与 DLQ 见 [出站事件订阅](../04-operations/EGRESS.md)。
 
 ## HA
 
@@ -84,16 +170,20 @@ ha:
   cluster_leader: false
   lease:
     backend: memory          # memory | file | redis | etcd | k8s
+    # addr / username / password / endpoints / namespace / prefix / dir
+    # allow_unsafe_redis: false
     ttl: 10s
     renew: 3s
     grace: 0s
   spool:
     backend: wal             # wal | redis
-    # username: redis-user   # #305：Redis spool 显式凭据；留空时复用 ha.lease
+    # addr: redis.internal:6379
+    # username: redis-user   # #305：显式凭据；留空时复用 ha.lease
     # password: "${REDIS_PASSWORD}"
     # history_retention: 336h # WAL 已提交记录归档保留窗口（默认 14 天，#231）
   outbox:
     backend: file            # file | redis（HA 推荐 redis）
+    # addr: redis.internal:6379
 ```
 
 - 单进程：`lease: memory` + `spool: wal` + `outbox: file`。
@@ -115,11 +205,9 @@ reload:
   interval: 2s               # 最小 1s
 ```
 
-只有 `logging.*` 可以热加载；账号、HA、state、spool、transport、admin、插件配置
-都需要重启。完整清单与 `/healthz` 的 `config_reload` 字段见
-[配置热加载与日志配置](CONFIG_RELOAD.md)。
+只有 `logging.*` 可以热加载；账号、HA、state、spool、transport、admin、插件配置、observability、placement、egress、media、identity、qos 都需要重启。完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
 
-## 插件
+## 插件与外部插件
 
 ```yaml
 plugins:
@@ -139,17 +227,34 @@ plugins:
     deny_users: ["10086"]
     allow_chats: []
   i18n: {}                   # manifest 名是 i18n；命令 /lang
+  trust:                     # 保留键，不是插件名（#239）
+    keys:
+      - id: deploy-2026
+        public_key: "base64-ed25519-public-key"
+    revoked: []
+    lockfile: plugin.lock
+    require_signature: true
+
+external_plugins:
+  - name: echo
+    path: ./plugins/echo.wasm
+    version: 1.0.0
+    scope: account           # account | node | cluster
+    events: [group_message, private_message]
 ```
 
 - 插件键是 manifest 名，不是目录名（例如 `builtin/lang` 的 manifest 是 `i18n`）。
 - `plugins.<name>.enabled: false` 可禁用插件。
-- 当前 25 个内置插件的命令/配置入口见 [v2 内置插件](../v2/builtin-plugins.md)。
+- 插件 `ConfigSchema` 声明了配置字段时，Host 在 `Setup` 前校验未知键、类型与必填项并填入默认值；`plugins.<name>.enabled` 是配置层保留键。
+- 当前 29 个内置插件的命令/配置入口见 [v2 内置插件](../v2/builtin-plugins.md)。
+- 外部 WASM 插件的 ABI、沙箱限制与信任策略见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md) 与 [插件供应链](../06-plugins/SUPPLY_CHAIN.md)。
 
 ## 环境变量与校验
 
 - 配置支持 `${ENV}` 展开；secrets 建议通过环境变量注入。
-- `--check` 只校验配置，不启动平台连接。
-- 非回环 `admin.listen` 必须设置 `admin.token`。
+- `--check` 只校验配置（含插件 `ConfigSchema`），不启动平台连接。
+- 非回环 `admin.listen` 必须设置 `admin.token` 或至少一个 `admin.tokens`。
+- `remilia doctor --config=config.v2.yaml` 额外检查目录、后端、凭据、插件与时钟偏差（[doctor](DOCTOR.md)）。
 
 ## 常见错误
 
@@ -159,7 +264,7 @@ plugins:
 | OneBot 连不上 | `onebot.listen`/`path`/token 不一致，或反向 WS 指向了 v1 |
 | 账号不 ready | lease 被其他节点持有、后端不可用，或账号配置被禁用 |
 | 数据混在一起 | `spool_dir`/`outbox_dir`/`state_dir` 指向了 v1 `data/` |
-| admin 启动被拒绝 | 非回环监听没有配 `admin.token` |
+| admin 启动被拒绝 | 非回环监听没有配 `admin.token`/`admin.tokens` |
 
 ## 相关
 
@@ -167,3 +272,4 @@ plugins:
 - [v2 迁移](V2_MIGRATION.md)
 - [v2 运维与故障排查](V2_TROUBLESHOOTING.md)
 - [v2 管理 API](API_SERVER.md)
+- [v2 写 API 与 RBAC](WRITE_API.md)

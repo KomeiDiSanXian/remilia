@@ -376,5 +376,5 @@ func main() {
 
 - [快速开始](../01-getting-started/GETTING_STARTED.md)
 - [最佳实践](./BEST_PRACTICES.md)
-- [架构设计](../03-architecture/)
+- [架构设计](../03-architecture/README.md)
 

@@ -1,6 +1,6 @@
 # v2 写 API 与 RBAC
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 v2 的 admin 控制面在只读视图（账号/租约/分片/指标）之外，新增了一组**受鉴权、
 可幂等、可审计**的运维写端点（#187）：插件 reload/enable/disable、FSM 会话取消、
@@ -47,7 +47,7 @@ admin:
 | 任务 run/cancel | ❌ | ✅ | ✅ |
 | 账号 drain | ❌ | ✅ | ✅ |
 | `POST /api/v1/config/reload` | ❌ | ❌ | ✅ |
-| 后续的配置写入（未实现） | ❌ | ❌ | ✅ |
+| 持久化配置写入（未实现；当前替代：owner `POST /api/v1/config/reload`，仅 `logging.*` 热加载子集） | ❌ | ❌ | ✅ |
 
 > 除明确的 owner-only 端点外，任何新的非 GET 端点默认要求 operator；未声明角色的
 > 写端点会 fail-closed。
@@ -257,7 +257,7 @@ API（owner 角色已为后续配置写入预留）。
 
 ## 相关
 
-- [v2 管理 API（只读视图）](API_SERVER.md)
+- [v2 管理 API（只读视图与 RBAC 写端点）](API_SERVER.md)
 - [账号 drain 与滚动升级](../04-operations/DRAIN.md)
 - [配置热加载与日志配置](CONFIG_RELOAD.md)
 - [v1 → v2 迁移](V2_MIGRATION.md)

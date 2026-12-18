@@ -1,5 +1,7 @@
 # 跨平台身份图（#234）
 
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+
 v2 默认按「账号 + 平台 UID」识别用户：同一个人的 QQ、Telegram、Discord 账号
 是三个互不相关的数据主体。启用 **identity** 后，运行时可以显式地把这些平台
 身份关联到一个平台中立的主体 `identity.User`，权限、警告（以及后续的冷却、

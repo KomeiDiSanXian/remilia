@@ -1,6 +1,6 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（issue #188；适用 framework v2.1 / distribution remilia-v2.1）。
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #188）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
 > MCP 客户端 + state 知识库。使用 AI 能力的账号必须走本文末尾的迁移闸门，

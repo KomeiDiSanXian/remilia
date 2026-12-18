@@ -1,5 +1,7 @@
 # Remilia Issue / PR / Milestone 完整验收体系建设执行方案
 
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+
 **文档类型：** 工程治理与仓库改造执行文档  
 **适用范围：** Remilia `master`（V2）  
 **目标：** 建立从问题提出到修复验收的完整质量闭环  

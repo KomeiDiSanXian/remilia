@@ -1,12 +1,14 @@
 # v2 平台能力
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
-> 这是人工摘要；最终以 `transport.Capabilities()` 和适配器实现为准。长期由 #240 的 conformance 套件生成矩阵。
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+>
+> 最终以 `transport.Capabilities()`、适配器实现与生成的 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md) 为准；
+> 一致性套件位于 `transport/conformance`，漂移校验命令为 `go run ./cmd/transport-matrix -check`。
 
 v2 的平台能力分两层：
 
 1. **平台无关能力**：`transport.CapabilityReporter` 返回的 `transport.Capabilities`，以及 `transport.MediaUploader`/`MediaResolver`、`transport.Source`/`Codec`/`Sink`。
-2. **可选管理接口**：`GroupManager`、`AutoModerator`、`GroupInfoProvider`、`UserInfoProvider`、`SessionNotifier`、`MessageHistoryProvider`、`TypingNotifier`。
+2. **可选管理接口**：`GroupManager`、`AutoModerator`、`GroupInfoProvider`、`UserInfoProvider`、`SessionNotifier`、`MessageHistoryProvider`、`TypingNotifier`、`ForwardResolver`、`MaterialManager`、`GroupFileManager`、`GroupFolderManager`/`GroupFileMover`、`RoleManager`、`ProxyFetcher`、`MetaProvider`、`InternalCaller`、`OCRService`、`CursorCommitter`。
 
 插件通过账号 Host 注入的 `pctx.Services["platform"]` 获取适配器，用 `transport.As[T]` 做能力探测；不支持时返回 `transport.ErrNotSupported`。
 
@@ -21,33 +23,35 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 
 | 字段 | 含义 |
 |---|---|
-| `Actions` | 位图：`CapSend`、`CapEdit`、`CapDelete`、`CapReact`、`CapTyping` |
+| `Actions` | 位图：`CapSend`、`CapEdit`、`CapDelete`、`CapReact`、`CapTyping`、`CapMute`、`CapKick` |
 | `MaxTextBytes` | 单条文本上限，0 表示未知 |
 | `MaxMediaBytes` | 单个媒体上限 |
-| `MediaUpload` | 是否支持上传媒体 |
-| `MultiMedia` | 是否支持一条消息多个附件 |
-| `Buttons` / `Embeds` | 是否支持按钮/富文本卡片 |
-| `Ephemeral` | 是否支持仅调用者可见 |
+| `MediaUpload` / `MultiMedia` | 是否支持上传媒体 / 一条消息多个附件 |
+| `Buttons` / `Embeds` / `Ephemeral` | 按钮 / 富文本卡片 / 仅调用者可见 |
+| `Markdown` / `ARK` / `Materials` / `ChannelReactions` | QQ 官方 Markdown、ARK、素材库、频道表情回应 |
+| `Forward` / `Stream` / `QuoteEnrich` | 合并转发 / 原生流式消息 / 入站引用回查 |
+| `GroupFiles` / `GroupFolders` / `GuildRoles` | 群文件 / 群文件目录 / 角色管理 |
+| `ProxyFetch` / `MetaAPI` / `InternalAPI` / `OCR` | Satori 与 OneBot 的平台高级能力 |
 | `Shardable` | 是否支持平台级 shard |
 | `Passive` | 被动回复窗口（`MaxAge`/`MaxReplies`） |
 | `AckDeadline` | 平台要求 ack 的截止时间（Discord 3s、企业微信 5s；对应 `transport.InteractionAcker`） |
 
-## 平台摘要
+## 平台摘要（人工摘要，以生成矩阵为准）
 
-| 平台 | 核心消息 | 编辑/撤回/回应 | 按钮/Embeds | 媒体上传 | 管理接口 |
-|---|---|---|---|---|---|
-| OneBot | 文本/图片/音频/视频/文件/@/@全体/引用 | 撤回 | 按钮降级、Embeds 文本 | ✅ 本地文件/URL | 群管理、群信息、用户资料、历史、主动推送 |
-| Telegram | 文本/图片/音频/视频/文件/引用/投票入站 | 编辑/撤回/回应 | 按钮、Embeds 文本降级 | ✅ | 踢禁、用户资料/头像、输入中 |
-| Milky | 文本/图片/音频/视频/文件/@/@全体/引用 | 撤回/回应 | 按钮降级、Embeds 文本 | ✅ | 群管理、群信息、用户资料、历史、主动推送 |
-| Satori | 文本/图片/音频/视频/文件/@/@全体/引用 | 编辑/撤回/回应 | 按钮/Embeds | ✅ | 群管理、群信息、用户资料、历史、主动推送 |
-| Discord | 文本/图片/音频/视频/文件/引用/@全体 | 编辑/撤回/回应 | Buttons/Embeds/Ephemeral | ✅ | 群管理、群信息、用户资料、历史、主动推送、输入中 |
-| QQ 官方 | 文本/Markdown/ARK/图片/文件/引用 | 撤回/频道表情回应 | 按钮、Embeds 文本降级 | ✅ 分片（≤100MB）、素材库 | 群管理、群信息、用户资料 |
-| 企业微信 | 文本/图片/语音/视频/文件/引用 | 引用（不能指定编辑/撤回） | 模板卡片按钮 | ✅ 仅长连接 | 主动推送；无群成员管理 |
-| Terminal | 文本 | ❌ | ❌ | ❌ | ❌ |
+| 平台 | 模式 | 核心消息/能力 | 管理接口摘要 |
+|---|---|---|---|
+| OneBot | reverse / forward / http_post | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件/OCR；撤回/禁言/踢人 | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager、OCRService |
+| Telegram | polling / webhook | 文本/图片/音频/视频/文件/引用/按钮；编辑/撤回/回应 | 用户资料、输入中、MediaResolver、CursorCommitter |
+| Milky | WS + HTTP | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件目录；撤回/回应 | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager/GroupFolderManager/GroupFileMover |
+| Satori | ws / webhook | 文本/图片/音频/视频/文件/@/@全体/引用/按钮；编辑/撤回/回应；角色/proxy/meta/internal | 群管理、群信息、用户资料、历史、主动推送、RoleManager、ProxyFetcher、MetaProvider、InternalCaller、CursorCommitter |
+| Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体；编辑/撤回/回应；Buttons/Embeds/Ephemeral | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
+| QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库 | 群管理、群信息、用户资料、MaterialManager；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
+| 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复 | 主动推送、SessionNotifier；无群成员管理 |
+| Terminal | stdin | 文本 | 无 |
 
-> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传；QQ 官方的 Markdown/ARK、素材库与频道表情已由 #183 补齐，OneBot 合并转发/群文件在 #182，Milky/Satori 高级 API 在 #185，WeChat 流式在 #184。
+> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传/Stream；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
 
-## 能力探测建议
+## 能力探测与一致性
 
 1. 不要假设平台支持某个动作；先查 `CapabilityReporter` 或类型断言。
 2. 对 `ErrNotSupported` 做降级（文本/忽略），不要把它当成致命错误。
@@ -55,10 +59,17 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 4. 分片/多 source 场景检查 `Shardable` 与 `Source.Shard()`。
 5. 交互按钮用 `engine.Context.OnInteraction`/`interaction.AwaitChoice`，不要解析原始文本；
    `AckDeadline > 0` 的平台由 runtime 在业务处理前调用 `transport.InteractionAcker`。
+6. 新增/修改适配器时同步更新 `transport/conformance` 的登记与 fixture，并运行：
+   ```bash
+   go test -count=1 -race ./transport/conformance/...
+   go run ./cmd/transport-matrix -check
+   ```
+   步骤见 `transport/conformance/README.md`。
 
 ## 相关
 
 - [交互回调与按钮路由](../04-operations/INTERACTIONS.md)
+- [44 — 适配器能力矩阵（生成）](../notes/44-capability-matrix.md)
 - [transport/capabilities.go](https://github.com/KomeiDiSanXian/remilia/blob/master/transport/capabilities.go)
 - [transport/management.go](https://github.com/KomeiDiSanXian/remilia/blob/master/transport/management.go)
 - [v2 内置插件](../v2/builtin-plugins.md)

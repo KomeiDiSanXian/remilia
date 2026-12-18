@@ -1,6 +1,6 @@
 # v2 管理 API
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 v2 的 admin 提供只读视图：查看账号/租约/分片、健康与 Prometheus 指标。
 自 #187 起，同一 listener 还提供受 RBAC 保护的运维写端点（插件 reload/enable/disable、
@@ -63,8 +63,10 @@ READY/RESUMED 后 runtime 自动恢复就绪，`/readyz` 回到 200；`/healthz`
 200 liveness。
 
 不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
-v2 等价能力以本文与 [写 API](WRITE_API.md) 为准，未实现的能力（如持久化配置写入）
-继续由 #187 跟踪。
+v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。持久化配置写入尚未实现：当前配置管理是
+owner-only `POST /api/v1/config/reload`（只应用 `logging.*` 热加载子集，见
+[配置热加载](CONFIG_RELOAD.md)）；Dashboard/Desktop/Android GUI 不交付，采用
+[写 API](WRITE_API.md) 记录的 headless-first 决策，相关跟踪见 #187。
 
 ## 示例
 
@@ -134,6 +136,7 @@ label 为 `node/tenant/platform/account`（按指标而定）。`version` 与 `d
 
 - [v2 快速开始](../v2/getting-started.md)
 - [v2 运维与故障排查](V2_TROUBLESHOOTING.md)
-- [v2 写 API 与 RBAC](WRITE_API.md)
+- [v2 写 API 与 RBAC](WRITE_API.md)（含 headless-first GUI 决策）
+- [v2 配置热加载与日志配置](CONFIG_RELOAD.md)
 - [账号 drain 与滚动升级](../04-operations/DRAIN.md)
-- 管理面后续工作（配置持久化写入、GUI 客户端）：[#187](https://github.com/KomeiDiSanXian/remilia/issues/187)
+- [v2 启动前自检（doctor）](DOCTOR.md)

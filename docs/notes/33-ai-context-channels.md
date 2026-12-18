@@ -1,5 +1,8 @@
 # 33 — AI 上下文通道：从"字符串后缀"到"语义分道"
 
+> **状态：历史（v1 设计史）**。本文描述 `v1-archived` 的 AI 上下文通道设计，不适用于 `master`/v2。
+> v2 架构见 [v2 架构总览](../v2/architecture.md)；AI 当前实现见 [AI 运维](../04-operations/AI.md)；设计索引见 [README](README.md)。
+
 > 本文是 `builtin/ai` 上下文体系的**新一轮迭代**的设计文档，接替
 > [26](26-ai-layering.md) / [27](27-ai-freeze-checklist.md) 中与 Prompt 前缀、
 > 动态上下文相关的部分。26–29 记录的是上一轮"分层与分包"重构，其中

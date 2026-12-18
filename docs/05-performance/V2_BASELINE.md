@@ -1,7 +1,10 @@
-# v2 性能基线（历史）
+# v2 性能基线
 
-> **状态：历史（pre-#244，2026-12-12）**。PR #244（2026-12-13）修改了 engine/FSM/state/WAL/fileoutbox；本文数字需在 post-#244 复测后再引用。当前已知 #181/#228/#247。
-
+> **状态：当前**（pre-#244 历史快照；适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+>
+> **采集元数据**：日期 2026-12-12；v2 采集提交 `fddbecc0`（首次记录基线，pre-promotion 布局）；硬件 Windows 11 / AMD Ryzen 7 5800H（8C/16T）/ 32 GB RAM；Go 1.27；构建参数：关闭 `-race`，`go test -run '^$' -bench . -benchtime=2s ./spool/wal ./engine`（未开启 `-benchmem`）。
+>
+> **范围**：pre-#244 历史快照；PR #244（2026-12-13）修改了 engine/FSM/state/WAL/fileoutbox，本文数字需在 post-#244 复测后再引用；当前 HEAD 证据见 [POST_244_ENGINE_2026-12](POST_244_ENGINE_2026-12.md) 与 [FSM_STATE_2026-12](FSM_STATE_2026-12.md)。
 > 2026-12 独立复测与 v1 对照见 [`V1_V2_PARITY_2026-12.md`](V1_V2_PARITY_2026-12.md)。
 > 数字采集于 pre-promotion 布局；当前模块在仓库根目录，命令可直接在根目录复跑。
 

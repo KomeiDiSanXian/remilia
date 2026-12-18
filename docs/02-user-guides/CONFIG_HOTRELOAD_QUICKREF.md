@@ -1,7 +1,7 @@
 # Configuration Hot-Reload Quick Reference
 
-> **状态：历史（v1 文档）**。v2 已实现配置热加载（#179），用法见
-> [v2 配置热加载与日志配置](CONFIG_RELOAD.md)。本文描述 v1 的 Bridge 热更新，不能直接用于 v2。
+> **状态：历史（v1 文档）**。本文描述 `v1-archived` 的 Bridge 热更新，不适用于 `master`/v2；
+> v2 已实现配置热加载（#179），用法见 [v2 配置热加载与日志配置](CONFIG_RELOAD.md)。
 
 > **最后更新**: 2026-08-04
 

@@ -1,5 +1,7 @@
 # v1 vs v2 热路径与迁移成本（2026-12，历史稿）
 
+> **状态：当前**（v2 设计笔记：历史性能稿；适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+>
 > **2026-12 复核**：本文的原始对比存在口径问题（v1 场景含大量同命令 matcher，
 > v2 场景只含不同命令），不能单独作为「无退化」结论。独立复测、修复项与
 > 持久化/FSM/WAL 成本见 [`docs/05-performance/V1_V2_PARITY_2026-12.md`](../05-performance/V1_V2_PARITY_2026-12.md)。

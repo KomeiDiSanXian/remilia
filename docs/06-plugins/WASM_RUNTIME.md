@@ -1,8 +1,8 @@
 # WASM 插件运行时（`plugin/wasm`）
 
-> **状态：当前**（framework v2.0.0 起；实现 #186）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #186）
 > **适用版本**：ABI v1（请求/响应 `schema: 1`）
-> **最后更新**：2026-12-13
+> **最后更新**：2026-12-18
 
 v2 通过 `plugin/wasm` 在 [wazero](https://wazero.io/) 纯 Go 沙箱中运行 WebAssembly
 插件。wazero 不需要 cgo，也不依赖宿主操作系统的 WASM 运行时；插件与宿主共享

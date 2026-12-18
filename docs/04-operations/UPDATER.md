@@ -1,6 +1,6 @@
 # 自更新与回滚（updater）
 
-> **状态：当前**（适用：distribution remilia-v2.0.0+；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 本文对应 #242：把 v1 的 updater 插件移植到 v2。v2 通过 GoReleaser 产出
 `remilia_<OS>_<arch>.tar.gz|zip`、`checksums.txt` 与 GitHub artifact attestation；

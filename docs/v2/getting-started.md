@@ -1,6 +1,6 @@
 # v2 快速开始
 
-> **状态：当前**（适用：framework v2.0.0 / distribution remilia-v2.0.0；最后验证：2026-12-13）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
 
 v2 是配置驱动的多账号运行时。标准使用不需要写 Go 代码：准备 YAML、启动 `remilia`、把平台连接指过来即可。
 

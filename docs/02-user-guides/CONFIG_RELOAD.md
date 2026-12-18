@@ -1,6 +1,6 @@
 # v2 配置热加载与日志配置
 
-> **状态：当前**（适用：framework v2.0.0+ / distribution remilia-v2.0.0+；对应 #179）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #179）
 >
 > 本文说明 v2 的可热加载配置子集、配置监听器语义，以及 `logging.*` 的用法。
 > v1 的 `config.NewWatcher` / `hotreload.Bridge` 不适用于 v2，见
