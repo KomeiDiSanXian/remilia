@@ -118,6 +118,7 @@ go tool pprof -http=:8081 http://127.0.0.1:8090/debug/pprof/heap
 ## 5. 与 Prometheus、日志的关系
 
 - Prometheus 仍由 `control` 独立 registry 暴露，不依赖 tracing 是否启用；
+- 插件可通过 `plugin.Context.Metrics` 注册命名空间指标（`remilia_v2_plugin_<plugin>_<name>`，自动附 `node/plugin/scope/account` 标签，单族 256 样本上限，采集超时默认 2s 且 panic 隔离），随插件生命周期原子注册/移除，详见 [v2 插件 API 参考](../v2/plugin-api.md)；
 - tracing 不替代日志。日志级别/格式/文件由 `logging.*` 配置，详见
   [配置热加载与日志配置](CONFIG_RELOAD.md)；
 - tracing 与日志配置没有隐式联动：开启 tracing 不会改变 `slog` 输出。

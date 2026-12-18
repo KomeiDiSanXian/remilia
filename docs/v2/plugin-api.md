@@ -275,9 +275,83 @@ gm, ok := transport.As[transport.GroupManager](pctx.Services["platform"])
 
 接口：`GroupManager`、`AutoModerator`、`GroupInfoProvider`、`UserInfoProvider`、`SessionNotifier`、`MessageHistoryProvider`、`TypingNotifier`、`MediaUploader`、`MediaResolver`。不支持时返回 `transport.ErrNotSupported`。
 
+## 插件可观测性、健康、doctor 与受保护 admin 路由（#426）
+
+`plugin.Context` 提供四个可选、nil-safe 的扩展注册器；未使用它们的既有插件行为不变：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `Metrics` | `*plugin.MetricsRegistrar` | `Add(MetricFamily) error` 注册命名空间指标族（counter/gauge） |
+| `Health` | `*plugin.HealthRegistrar` | `Set(HealthState, reason string) error` 上报 `healthy`/`degraded`/`unhealthy` |
+| `DoctorChecks` | `*plugin.DoctorRegistrar` | `Add(DoctorCheck) error` 注册带超时的 doctor 检查 |
+| `AdminRoutes` | `*plugin.AdminRouteRegistrar` | `Add(AdminRoute) error` 注册显式角色保护的 admin 路由 |
+
+宿主通过 `HostConfig.Extensions` 共享 `plugin.ExtensionRegistry`（nil 时 Host 自建，可用
+`Host.Extensions()` 取出）；`control.Config.Extensions` 与 `doctor.Input.Extensions` 接入同一注册表。
+`cmd/remilia` 已为 node/cluster/account Host、admin server 与 doctor 端点接线。
+
+### 指标
+
+```go
+pctx.Metrics.Add(plugin.MetricFamily{
+    Name: "pending_jobs",          // 最终名称：remilia_v2_plugin_<plugin>_pending_jobs
+    Help: "当前积压任务数",
+    Type: plugin.MetricGauge,      // counter | gauge
+    Labels: []string{"queue"},     // 最多 8 个；禁止 node/plugin/scope/account 与凭据类标签名
+    Collect: func(ctx context.Context) ([]plugin.MetricSample, error) {
+        return []plugin.MetricSample{{Labels: map[string]string{"queue": "default"}, Value: 3}}, nil
+    },
+})
+```
+
+- 全名自动加前缀 `remilia_v2_plugin_` 并附加 `node`/`plugin`/`scope`/`account` 隐式标签；跨实例同名指标要求 help/type/标签一致，否则发布冲突被拒绝。
+- 保护上限：每实例 64 个指标族、每族每次抓取最多 256 个样本（按标签确定性排序后截断并去重）、标签值截断 256 字节；标签/help/原因中的 admin token 与插件配置密钥被替换为 `<redacted>`。
+- 采集回调在独立超时（`control.Config.PluginMetricTimeout`，默认 2s）和 panic 恢复下运行；单个采集器 panic/超时只跳过该族，不使 `/metrics` 失败。
+- Setup/Activate/Reload 会话暂存后原子发布；失败、超时、Disable、Teardown 移除，无重复采集。
+
+### 健康
+
+`pctx.Health.Set(state, reason)` 注册/更新当前实例健康：`healthy` 可空原因，`degraded`/`unhealthy` 必须带非空原因，原因截断至 512 字节。`GET /api/v1/plugins/health` 返回按插件/scope/账号稳定排序的条目（仅包含显式上报过的插件），原因经过 token/配置密钥脱敏。健康默认**不影响** `/readyz`；只有显式设置 `admin.plugin_health_affects_ready: true`（`control.Config.PluginHealthAffectsReady`）时，存在 `unhealthy` 插件才让 `/readyz` 返回 503（`degraded` 不阻塞）。`/healthz` 始终不受影响。
+
+### Doctor 检查
+
+```go
+pctx.DoctorChecks.Add(plugin.DoctorCheck{
+    Name:    "backlog",             // 报告名称：plugin.<plugin>.<name>（account scope 含账号 key 段）
+    Timeout: 5 * time.Second,       // 0 默认 5s，最大 10s；仍受 doctor --timeout 约束
+    Check: func(ctx context.Context) plugin.DoctorResult {
+        return plugin.DoctorResult{Status: plugin.DoctorPass, Message: "ok"}
+    },
+})
+```
+
+`doctor.Run` 在固定检查之后追加按名称排序的插件检查；单项 panic 隔离为 `unknown`、超时/失败不中断其余检查，details 限制深度/条目/字符串长度，输出统一按配置与注册表密钥脱敏。`GET /api/v1/doctor` 使用运行中的注册表执行插件检查；离线 CLI `remilia doctor` 没有运行中 Host，不包含插件运行时检查。
+
+### Admin 路由
+
+```go
+pctx.AdminRoutes.Add(plugin.AdminRoute{
+    Method:       http.MethodGet,
+    Path:         "status",          // 相对路径；禁止空段//通配符/{}/?/#/%/..与 reload/enable/disable/accounts 首段
+    RequiredRole: plugin.AdminRoleViewer, // viewer | operator | owner（必填）
+    Timeout:      10 * time.Second,  // 0 默认 10s，最大 30s
+    Handler: func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) },
+})
+```
+
+- 挂载路径：`/api/v1/plugins/<plugin>/<path>`；account scope 为 `/api/v1/plugins/<plugin>/accounts/<tenant>/<platform>/<account>/<path>`，天然按插件/账号命名空间隔离，冲突在发布时以 `ErrExtensionConflict` 拒绝。
+- 派发沿用 admin auth 中间件，并再次校验 `RequiredRole`（viewer < operator < owner）；非 GET 方法仍受全局 operator 下限保护。未授权/缺 token 请求返回 401/403 并写审计，不进入 handler。
+- 安全边界：请求体最多 1 MiB（超限 413）；响应在独立超时内缓冲，最多 256 KiB（超限 502）；handler panic 恢复为 500 `plugin_panic`；错误、响应头与响应体（含常见 Bearer/userinfo/query 凭据形态与 token/配置密钥）统一脱敏为 `<redacted>`；危险/非法响应头被丢弃。
+
+### 生命周期
+
+所有扩展注册属于当前 Setup/Activate/Reload 生命周期会话：`Setup`/`Activate`/`Reload` 成功后才原子替换当前生效集合；失败或超时丢弃暂存并关闭会话（迟到注册返回 `ErrExtensionClosed`），不留下指标/健康/检查/路由。Disable/Teardown 立即撤销全部注册；旧实例保存的 `Health` 句柄随后失效（返回 `ErrExtensionClosed`）。同实例 `Setup→Activate` 与幂等 `Reload` 保留健康句柄，替换实例的 `Reload` 轮换健康代次。
+
+完整可运行示例与测试见 `examples/plugins/opsstatus`（[源码](https://github.com/KomeiDiSanXian/remilia/tree/master/examples/plugins/opsstatus)，含指标、健康状态、doctor 检查、viewer/operator admin 路由及 httptest 验收）。
+
 ## 相关
 
 - [v2 插件开发指南](plugin-development.md)
 - [v2 命令系统](command-system.md)
 - [v2 平台能力](../02-user-guides/PLATFORM_CAPABILITIES.md)
-- `plugin/manifest.go`、`plugin/host.go`、`plugin/registry.go`
+- `plugin/manifest.go`、`plugin/host.go`、`plugin/registry.go`、`plugin/extensions.go`

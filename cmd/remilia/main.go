@@ -368,16 +368,18 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		return false
 	}
 	nodeServices := runtimeServices(cancel, draining, mediaCache, identityManager)
+	extensions := plugin.NewExtensionRegistry()
 	nodeHost, err := newPluginHost(plugin.HostConfig{
-		Scope:    plugin.ScopeNode,
-		Registry: registry,
-		Resolver: clusterResolver,
-		Config:   cfg.Plugins,
-		Services: nodeServices,
-		Disabled: cfg.DisabledPlugins(),
-		Logger:   logger,
-		I18n:     bundle,
-		Logs:     logs,
+		Scope:      plugin.ScopeNode,
+		Registry:   registry,
+		Resolver:   clusterResolver,
+		Config:     cfg.Plugins,
+		Services:   nodeServices,
+		Disabled:   cfg.DisabledPlugins(),
+		Logger:     logger,
+		I18n:       bundle,
+		Logs:       logs,
+		Extensions: extensions,
 	})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
@@ -402,14 +404,15 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			RenewInterval: duration(cfg.HA.Lease.Renew),
 			NewHost: func() (*plugin.Host, error) {
 				return newPluginHost(plugin.HostConfig{
-					Scope:    plugin.ScopeCluster,
-					Registry: registry,
-					Config:   cfg.Plugins,
-					Services: nodeServices,
-					Disabled: cfg.DisabledPlugins(),
-					Logger:   logger,
-					I18n:     bundle,
-					Logs:     logs,
+					Scope:      plugin.ScopeCluster,
+					Registry:   registry,
+					Config:     cfg.Plugins,
+					Services:   nodeServices,
+					Disabled:   cfg.DisabledPlugins(),
+					Logger:     logger,
+					I18n:       bundle,
+					Logs:       logs,
+					Extensions: extensions,
 				})
 			},
 			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
@@ -442,7 +445,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -504,31 +507,33 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			}
 		}
 		admin, err = control.New(control.Config{
-			Node:                cfg.Node.ID,
-			Version:             resolvedDistributionVersion(),
-			DistributionVersion: resolvedDistributionVersion(),
-			FrameworkVersion:    resolvedFrameworkVersion(),
-			Commit:              commit,
-			Addr:                cfg.Admin.Listen,
-			Tokens:              tokens,
-			Accounts:            mgr.Status,
-			Drains:              mgr.DrainMetrics,
-			Drain:               mgr.Drain,
-			DrainTimeout:        30 * time.Second,
-			AuditStore:          auditStore,
-			Idempotency:         idempotency,
-			Plugins:             nodeAdmin.Plugins,
-			FSMCancel:           nodeAdmin.FSMCancel,
-			JobAction:           nodeAdmin.JobAction,
-			ConfigReload:        reloader.ReloadNow,
-			ConfigWrite:         reloader.WriteConfig,
-			Ready:               readyFunc(mgr),
-			PProf:               pprofOnAdmin,
-			Doctor:              doctorAdminCheck(cfg, *configPath, registry),
-			Reload:              reloader.Health,
-			MediaStats:          mediaStatsFunc(mediaCache),
-			EgressStats:         egressStatsFunc(egressDispatcher),
-			ConnectorStats:      connectorStatsFunc(mgr),
+			Node:                     cfg.Node.ID,
+			Version:                  resolvedDistributionVersion(),
+			DistributionVersion:      resolvedDistributionVersion(),
+			FrameworkVersion:         resolvedFrameworkVersion(),
+			Commit:                   commit,
+			Addr:                     cfg.Admin.Listen,
+			Tokens:                   tokens,
+			Accounts:                 mgr.Status,
+			Drains:                   mgr.DrainMetrics,
+			Drain:                    mgr.Drain,
+			DrainTimeout:             30 * time.Second,
+			AuditStore:               auditStore,
+			Idempotency:              idempotency,
+			Plugins:                  nodeAdmin.Plugins,
+			FSMCancel:                nodeAdmin.FSMCancel,
+			JobAction:                nodeAdmin.JobAction,
+			ConfigReload:             reloader.ReloadNow,
+			ConfigWrite:              reloader.WriteConfig,
+			Ready:                    readyFunc(mgr),
+			PProf:                    pprofOnAdmin,
+			Doctor:                   doctorAdminCheck(cfg, *configPath, registry, extensions),
+			Reload:                   reloader.Health,
+			MediaStats:               mediaStatsFunc(mediaCache),
+			EgressStats:              egressStatsFunc(egressDispatcher),
+			ConnectorStats:           connectorStatsFunc(mgr),
+			Extensions:               extensions,
+			PluginHealthAffectsReady: cfg.Admin.PluginHealthAffectsReady,
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())
@@ -681,19 +686,20 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry) (*runtime.Runtime, error) {
 	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
-		Registry: registry,
-		Resolver: resolver,
-		Logger:   logger,
-		I18n:     bundle,
-		Logs:     logs,
-		Version:  version,
-		Shutdown: shutdown,
-		Media:    mediaCache,
-		Identity: identityManager,
-		Egress:   egress,
-		Admin:    admin,
+		Registry:   registry,
+		Resolver:   resolver,
+		Logger:     logger,
+		I18n:       bundle,
+		Logs:       logs,
+		Version:    version,
+		Shutdown:   shutdown,
+		Media:      mediaCache,
+		Identity:   identityManager,
+		Egress:     egress,
+		Admin:      admin,
+		Extensions: extensions,
 	}, app.RuntimeOptions{})
 }
 

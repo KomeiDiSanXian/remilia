@@ -117,13 +117,15 @@ func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 }
 
 // doctorAdminCheck 是 admin 端点使用的安全子集：强制离线，不探测平台凭据。
-func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry) func(context.Context) doctor.Report {
+// 运行中的插件注册表通过 extensions 传入，使插件 doctor 检查随 admin 端点执行（#426）。
+func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry, extensions *plugin.ExtensionRegistry) func(context.Context) doctor.Report {
 	input := doctor.Input{
 		Version:          resolvedDistributionVersion(),
 		FrameworkVersion: resolvedFrameworkVersion(),
 		ConfigPath:       configPath,
 		Config:           projectDoctorConfig(cfg, configPath),
 		Registry:         registry,
+		Extensions:       extensions,
 		Online:           false,
 		Timeout:          doctor.DefaultTimeout,
 	}

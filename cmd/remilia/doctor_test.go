@@ -263,7 +263,7 @@ func TestDoctorAdminCheckOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("builtinRegistry: %v", err)
 	}
-	report := doctorAdminCheck(cfg, path, registry)(context.Background())
+	report := doctorAdminCheck(cfg, path, registry, nil)(context.Background())
 	if report.Summary.Fail != 0 {
 		t.Fatalf("unexpected failures: %+v", report.Summary)
 	}

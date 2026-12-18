@@ -31,6 +31,8 @@ admin:
   # audit_path: "data/admin-audit.jsonl"
   # idempotency_path: "data/admin-idempotency.json"
   # idempotency_ttl: 24h
+  # 插件上报 unhealthy 时是否让 /readyz 返回 503（#426）；默认 false，仅观测不影响就绪。
+  # plugin_health_affects_ready: false
 
 # 账号放置策略（#236）：本节点参与哪些账号的租约竞争。
 # 被跳过的账号只跳过、不报错；日志、/api/v1/accounts 与 metrics 可见。

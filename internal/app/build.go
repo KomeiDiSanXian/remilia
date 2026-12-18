@@ -79,6 +79,9 @@ type Deps struct {
 	// HTTPClient 按边界名称提供外部 HTTP 客户端（#441 cassette record/replay）；
 	// nil 时插件使用各自默认客户端（生产行为不变）。
 	HTTPClient plugin.HTTPClientProvider
+	// Extensions 是节点级共享的插件扩展注册表（#426）；nil 时各 Host 使用独立
+	// 注册表，插件扩展仍可工作但不跨 Host/控制面共享。
+	Extensions *plugin.ExtensionRegistry
 }
 
 // EgressPublisher 是可选的事件出口（#237）。
@@ -259,6 +262,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		Disabled:   cfg.DisabledPlugins(),
 		Logger:     deps.Logger,
 		Primitives: primitives,
+		Extensions: deps.Extensions,
 	})
 	if err != nil {
 		_ = closeState()
@@ -937,6 +941,7 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 		Disabled:   cfg.DisabledPlugins(),
 		Logger:     deps.Logger,
 		Primitives: primitives,
+		Extensions: deps.Extensions,
 	})
 	if err != nil {
 		return nil, err
