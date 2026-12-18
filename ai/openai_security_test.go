@@ -405,7 +405,7 @@ func TestOpenAIProviderCancellationAndDeadline(t *testing.T) {
 		if _, err := provider.Chat(ctx, Request{Messages: []Message{{Role: RoleUser, Content: "hi"}}}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Chat error = %v, want context.Canceled", err)
 		}
-		deadline := time.Now().Add(-time.Second)
+		deadline := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 		ctx, cancel = context.WithDeadline(context.Background(), deadline)
 		defer cancel()
 		err = provider.Stream(ctx, Request{Messages: []Message{{Role: RoleUser, Content: "hi"}}}, func(Delta) error { return nil })

@@ -270,7 +270,7 @@ func TestAuditConcurrentWritesReadsAndRetention(t *testing.T) {
 			dir := t.TempDir()
 			env := newTestEnv(t, map[string]any{"dir": dir, "backend": backend})
 			ctx := context.Background()
-			base := time.Now().UTC()
+			base := fixedAuditTestNow.UTC()
 			oldBase := base.AddDate(0, 0, -2)
 			freshBase := base.Add(-2 * time.Hour)
 			cutoff := base.AddDate(0, 0, -1)
@@ -435,7 +435,7 @@ func TestAuditConcurrentWritesReadsAndRetention(t *testing.T) {
 func TestAuditMalformedJSONLAndCleanupPreservesCorruptLine(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
-	now := time.Now().UTC()
+	now := fixedAuditTestNow.UTC()
 	oldLine := mustMarshalLine(t, Record{
 		Time: now.AddDate(0, 0, -2), UserID: "old", ChatID: "g", Action: "command", Content: "/old",
 	})
@@ -659,8 +659,9 @@ func TestAuditConfigValidationAndReload(t *testing.T) {
 		t.Cleanup(func() { _ = h.Stop(context.Background()) })
 		inst1, _ := h.Get("auditlog")
 		p1 := inst1.(*Plugin)
+		p1.now = func() time.Time { return fixedAuditTestNow }
 		if err := p1.Audit(Record{
-			Time: time.Now().UTC().Add(-time.Hour), UserID: "u", Action: "command", Content: "/before",
+			Time: fixedAuditTestNow.UTC().Add(-time.Hour), UserID: "u", Action: "command", Content: "/before",
 		}); err != nil {
 			t.Fatalf("Audit: %v", err)
 		}
@@ -672,6 +673,7 @@ func TestAuditConfigValidationAndReload(t *testing.T) {
 		}
 		inst2, _ := h.Get("auditlog")
 		p2 := inst2.(*Plugin)
+		p2.now = func() time.Time { return fixedAuditTestNow }
 		if p2 == p1 {
 			t.Fatal("reload did not create a new auditlog instance")
 		}

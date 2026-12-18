@@ -81,9 +81,11 @@ func TestHandlePendingSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := newTestPlugin(t, "http://127.0.0.1:1", dataDir, exePath, "2.0.0")
+	fixedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return fixedNow }
 	marker := &PendingUpdate{
 		From: "1.9.0", To: "2.0.0", Backup: backup, New: stagedPath(exePath),
-		PID: 1, StartedAt: time.Now().Add(-time.Minute), Attempts: 1,
+		PID: 1, StartedAt: fixedNow.Add(-time.Minute), Attempts: 1,
 	}
 	if err := writePending(pendingPath(dataDir), marker); err != nil {
 		t.Fatal(err)
@@ -127,10 +129,12 @@ func TestHandlePendingRollbackAfterGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := newTestPlugin(t, "http://127.0.0.1:1", dataDir, exePath, "1.95.0")
+	fixedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return fixedNow }
 	p.cfg.bootGrace = 10 * time.Second
 	marker := &PendingUpdate{
 		From: "1.95.0", To: "2.0.0", Backup: backup, New: stagedPath(exePath),
-		PID: 1, StartedAt: time.Now().Add(-time.Minute), Attempts: 1,
+		PID: 1, StartedAt: fixedNow.Add(-time.Minute), Attempts: 1,
 	}
 	if err := writePending(pendingPath(dataDir), marker); err != nil {
 		t.Fatal(err)
@@ -157,13 +161,15 @@ func TestHandlePendingYoungMarkerDeferred(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := newTestPlugin(t, "http://127.0.0.1:1", dataDir, exePath, "1.95.0")
+	fixedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return fixedNow }
 	p.cfg.bootGrace = time.Minute
 	if err := os.WriteFile(stagedPath(exePath), []byte("staged"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	marker := &PendingUpdate{
 		From: "1.95.0", To: "2.0.0", Backup: backup, New: stagedPath(exePath),
-		PID: 1, StartedAt: time.Now(), Attempts: 1,
+		PID: 1, StartedAt: fixedNow, Attempts: 1,
 	}
 	if err := writePending(pendingPath(dataDir), marker); err != nil {
 		t.Fatal(err)
@@ -185,11 +191,13 @@ func TestHandlePendingRollbackWhenSwapAlreadyApplied(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := newTestPlugin(t, "http://127.0.0.1:1", dataDir, exePath, "1.95.0")
+	fixedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return fixedNow }
 	p.cfg.bootGrace = time.Minute
 	// New 不存在：模拟重启器在宽限内已经完成替换，但新二进制版本错误。
 	marker := &PendingUpdate{
 		From: "1.95.0", To: "2.0.0", Backup: backup, New: stagedPath(exePath),
-		PID: 1, StartedAt: time.Now(), Attempts: 1,
+		PID: 1, StartedAt: fixedNow, Attempts: 1,
 	}
 	if err := writePending(pendingPath(dataDir), marker); err != nil {
 		t.Fatal(err)
@@ -254,11 +262,16 @@ func TestAcquireUpdateLock(t *testing.T) {
 
 func TestSelectBackupPrefersLastGood(t *testing.T) {
 	exePath := exePathForTest(t)
-	for _, version := range []string{"1.9.0", "2.0.0", "2.1.0"} {
-		if err := os.WriteFile(backupPathFor(exePath, version), []byte(version), 0o755); err != nil {
+	base := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	for i, version := range []string{"1.9.0", "2.0.0", "2.1.0"} {
+		path := backupPathFor(exePath, version)
+		if err := os.WriteFile(path, []byte(version), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(2 * time.Millisecond)
+		stamp := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
 	}
 	backup, ok := selectBackup(exePath, "2.2.0", "2.0.0")
 	if !ok || !sameVersion(backup.Version, "2.0.0") {
@@ -276,7 +289,7 @@ func TestSelectBackupPrefersLastGood(t *testing.T) {
 
 func TestPruneBackups(t *testing.T) {
 	exePath := exePathForTest(t)
-	now := time.Now()
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
 	for i, version := range []string{"1.0.0", "1.1.0", "1.2.0", "1.3.0"} {
 		path := backupPathFor(exePath, version)
 		if err := os.WriteFile(path, []byte(version), 0o755); err != nil {

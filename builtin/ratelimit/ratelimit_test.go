@@ -107,11 +107,34 @@ func auditFactory(sink *auditSink) plugin.Factory {
 	}
 }
 
+type manualPurgeTicker struct {
+	ticks   chan time.Time
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func newManualPurgeTicker() *manualPurgeTicker {
+	return &manualPurgeTicker{ticks: make(chan time.Time, 8), stopped: make(chan struct{})}
+}
+
+func (m *manualPurgeTicker) source(time.Duration) (<-chan time.Time, func()) {
+	return m.ticks, func() { m.once.Do(func() { close(m.stopped) }) }
+}
+
+func (m *manualPurgeTicker) Tick() {
+	m.ticks <- time.Time{}
+}
+
+func (m *manualPurgeTicker) Stopped() <-chan struct{} {
+	return m.stopped
+}
+
 type hostOptions struct {
 	state  state.Store
 	config map[string]any
 	audit  *auditSink
 	admins []string
+	ticker func(time.Duration) (<-chan time.Time, func())
 }
 
 func startHost(t *testing.T, opts hostOptions) (*engine.Engine, *plugin.Host, *emitter, *Plugin) {
@@ -122,7 +145,22 @@ func startHost(t *testing.T, opts hostOptions) (*engine.Engine, *plugin.Host, *e
 			t.Fatalf("Register auditlog: %v", err)
 		}
 	}
-	if err := reg.Register(New); err != nil {
+	factory := func() *plugin.Descriptor {
+		d := New()
+		if opts.ticker != nil {
+			origSetup := d.Setup
+			d.Setup = func(pctx *plugin.Context) (any, error) {
+				inst, err := origSetup(pctx)
+				if err != nil {
+					return nil, err
+				}
+				inst.(*Plugin).newTicker = opts.ticker
+				return inst, nil
+			}
+		}
+		return d
+	}
+	if err := reg.Register(factory); err != nil {
 		t.Fatalf("Register ratelimit: %v", err)
 	}
 	st := opts.state
@@ -259,7 +297,7 @@ func TestWindowResetWithInjectedClock(t *testing.T) {
 		"per_minute": 1,
 		"warn":       false,
 	})})
-	base := time.Now().UTC()
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	now := base
 	p.setClock(func() time.Time { return now })
 
@@ -289,7 +327,7 @@ func TestBanThresholdDurationAndPersistence(t *testing.T) {
 		"ban_duration": "10m",
 	})
 	eng, h, em, p := startHost(t, hostOptions{state: st, config: cfg})
-	base := time.Now().UTC()
+	base := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
 	p.setClock(func() time.Time { return base })
 
 	process(t, eng, em, msgEvent("g", "u", "one"))
@@ -360,7 +398,7 @@ func TestRebanPersistsNewBanRecord(t *testing.T) {
 		"purge_interval": "1h",
 	})
 	eng, h, em, p := startHost(t, hostOptions{state: st, config: cfg})
-	base := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	base := time.Date(2099, 1, 1, 13, 0, 0, 0, time.UTC)
 	now := base
 	p.setClock(func() time.Time { return now })
 	ctx := context.Background()
@@ -524,7 +562,7 @@ func TestCommandsPermissionsAuditAndLimitPersistence(t *testing.T) {
 }
 
 func TestExpiredBansPurged(t *testing.T) {
-	past := time.Now().Add(-time.Minute).UTC()
+	past := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	raw, err := jsonx.Marshal(banRecord{Until: &past, Reason: "expired", At: past.Add(-time.Minute)})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -542,7 +580,7 @@ func TestExpiredBansPurged(t *testing.T) {
 	}
 
 	// 运行期惰性/后台清理：推进时钟后 purgeExpired 必须删除 state key。
-	future := time.Now().UTC()
+	future := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	p.setClock(func() time.Time { return future })
 	p.mu.Lock()
 	until := future.Add(time.Minute)
@@ -562,11 +600,16 @@ func TestExpiredBansPurged(t *testing.T) {
 
 func TestPeriodicPurgeAndClose(t *testing.T) {
 	st := state.NewMemory()
-	_, _, _, p := startHost(t, hostOptions{state: st, config: testConfig(map[string]any{
-		"purge_interval": "10ms",
-	})})
-	past := time.Now().Add(-time.Minute).UTC()
-	raw, err := jsonx.Marshal(banRecord{Until: &past, At: past.Add(-time.Minute)})
+	ticker := newManualPurgeTicker()
+	_, _, _, p := startHost(t, hostOptions{
+		state:  st,
+		config: testConfig(map[string]any{"purge_interval": "1h"}),
+		ticker: ticker.source,
+	})
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	p.setClock(func() time.Time { return base })
+	past := base.Add(-time.Minute)
+	raw, err := jsonx.Marshal(banRecord{Until: &past, Reason: "expired", At: past.Add(-time.Minute)})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -574,23 +617,35 @@ func TestPeriodicPurgeAndClose(t *testing.T) {
 		t.Fatalf("put: %v", err)
 	}
 	p.mu.Lock()
-	p.bans["ticker"] = banRecord{Until: &past, At: past.Add(-time.Minute)}
+	p.bans["ticker"] = banRecord{Until: &past, Reason: "expired", At: past.Add(-time.Minute)}
 	p.mu.Unlock()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if _, err := st.Get(context.Background(), namespace, "ban:ticker"); errors.Is(err, state.ErrNotFound) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("periodic purge did not delete expired ban")
-		}
-		time.Sleep(10 * time.Millisecond)
+	purged := make(chan struct{}, 1)
+	p.onPurge = func() { purged <- struct{}{} }
+	ticker.Tick()
+	select {
+	case <-purged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("periodic purge did not run (deadlock guard)")
+	}
+	if _, err := st.Get(context.Background(), namespace, "ban:ticker"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("periodic purge did not delete expired ban: %v", err)
 	}
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if err := p.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+	select {
+	case <-ticker.Stopped():
+	case <-time.After(5 * time.Second):
+		t.Fatal("purge ticker was not stopped")
+	}
+	ticker.Tick()
+	select {
+	case <-purged:
+		t.Fatal("periodic purge ran after Close")
+	default:
 	}
 }
 

@@ -30,7 +30,7 @@ func TestRunEgressDLQ(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenDLQ: %v", err)
 	}
-	at := time.Now().UTC()
+	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	env := egress.Envelope{
 		Schema:     egress.SchemaVersion,
 		ID:         "e1",

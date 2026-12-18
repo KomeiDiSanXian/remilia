@@ -279,7 +279,7 @@ func TestRollbackFailurePaths(t *testing.T) {
 		missingBackup := backupPathFor(exePath, "1.9.0")
 		marker := &PendingUpdate{
 			From: "1.95.0", To: "2.0.0", Backup: missingBackup, New: stagedPath(exePath),
-			PID: 1, StartedAt: time.Now().Add(-time.Minute), Attempts: 1,
+			PID: 1, StartedAt: time.Date(2026, 12, 13, 11, 59, 0, 0, time.UTC), Attempts: 1,
 		}
 		if err := writePending(pendingPath(dataDir), marker); err != nil {
 			t.Fatalf("writePending: %v", err)

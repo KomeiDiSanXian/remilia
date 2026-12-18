@@ -79,8 +79,14 @@ func TestTestOutboxAccountNamespaceUnique(t *testing.T) {
 
 func testOutbox(t *testing.T, cfg Config) (*Outbox, *redis.Client) {
 	t.Helper()
+	return testOutboxWithAccount(t, uniqueTestAccount(), cfg)
+}
+
+func testOutboxWithAccount(t *testing.T, account identity.AccountRef, cfg Config) (*Outbox, *redis.Client) {
+	t.Helper()
 	client := testClient(t)
-	cfg.Account = uniqueTestAccount()
+	t.Cleanup(func() { _ = client.Close() })
+	cfg.Account = account
 	cfg.Client = client
 	if cfg.Send == nil {
 		cfg.Send = func(context.Context, effect.Effect) error { return nil }
@@ -97,7 +103,6 @@ func testOutbox(t *testing.T, cfg Config) (*Outbox, *redis.Client) {
 		if len(keys) > 0 {
 			_ = client.Del(ctx, keys...).Err()
 		}
-		_ = client.Close()
 	})
 	return o, client
 }
@@ -187,10 +192,16 @@ func TestEnqueueDedupAndEpochRestamp(t *testing.T) {
 		t.Fatal("effect was not sent")
 	}
 	waitFor(t, "commit", func() bool { return o.Stats().Committed == 1 })
+	if err := o.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	select {
 	case extra := <-sent:
 		t.Fatalf("duplicate send: %+v", extra)
-	case <-time.After(200 * time.Millisecond):
+	default:
+	}
+	if got := o.Stats(); got.Sent != 1 {
+		t.Fatalf("sent = %d, want 1", got.Sent)
 	}
 	if o.Stats().Deduped == 0 {
 		t.Fatal("expected dedup counter")
@@ -246,7 +257,8 @@ func TestSameShardFIFO(t *testing.T) {
 
 func TestReplayAfterClose(t *testing.T) {
 	entered := make(chan struct{})
-	o1, _ := testOutbox(t, Config{
+	account := uniqueTestAccount()
+	o1, _ := testOutboxWithAccount(t, account, Config{
 		Send: func(ctx context.Context, _ effect.Effect) error {
 			select {
 			case entered <- struct{}{}:
@@ -260,7 +272,7 @@ func TestReplayAfterClose(t *testing.T) {
 	if err := o1.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	e := eff(o1.cfg.Account, "c1", "r1")
+	e := eff(account, "c1", "r1")
 	if err := o1.Enqueue(context.Background(), e); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -276,14 +288,12 @@ func TestReplayAfterClose(t *testing.T) {
 	}
 
 	got := make(chan effect.Effect, 1)
-	o2, _ := testOutbox(t, Config{
+	o2, _ := testOutboxWithAccount(t, account, Config{
 		Send: func(_ context.Context, e effect.Effect) error {
 			got <- e
 			return nil
 		},
 	})
-	o2.cfg.Account = o1.cfg.Account
-	o2.prefix = o1.prefix
 	o2.SetEpoch(2)
 	if err := o2.Start(context.Background()); err != nil {
 		t.Fatalf("Start o2: %v", err)
@@ -301,8 +311,12 @@ func TestReplayAfterClose(t *testing.T) {
 
 func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseSend)
 	entered := make(chan struct{})
-	o1, _ := testOutbox(t, Config{
+	account := uniqueTestAccount()
+	o1, _ := testOutboxWithAccount(t, account, Config{
 		SendTimeout: 30 * time.Second,
 		TurnTTL:     30 * time.Second,
 		Send: func(context.Context, effect.Effect) error {
@@ -318,17 +332,17 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	if err := o1.Start(context.Background()); err != nil {
 		t.Fatalf("Start o1: %v", err)
 	}
-	if err := o1.Enqueue(context.Background(), eff(o1.cfg.Account, "c1", "t1")); err != nil {
+	if err := o1.Enqueue(context.Background(), eff(account, "c1", "t1")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("o1 send did not start")
 	}
 
 	got := make(chan effect.Effect, 1)
-	o2, _ := testOutbox(t, Config{
+	o2, _ := testOutboxWithAccount(t, account, Config{
 		SendTimeout: 30 * time.Second,
 		TurnTTL:     30 * time.Second,
 		Send: func(_ context.Context, e effect.Effect) error {
@@ -336,8 +350,6 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 			return nil
 		},
 	})
-	o2.cfg.Account = o1.cfg.Account
-	o2.prefix = o1.prefix
 	o2.SetEpoch(2)
 	if err := o2.Start(context.Background()); err != nil {
 		t.Fatalf("Start o2: %v", err)
@@ -354,7 +366,7 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	if got := o2.Stats().TurnStolen; got != 1 {
 		t.Fatalf("o2 Stats.TurnStolen = %d, want 1", got)
 	}
-	close(release)
+	releaseSend()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -377,7 +389,8 @@ func TestStaleEpochCannotClaimTurnOrRenewWhileNewOwnerActive(t *testing.T) {
 	defer releaseTurn()
 
 	var oldSends atomic.Int32
-	oOld, _ := testOutbox(t, Config{
+	account := uniqueTestAccount()
+	oOld, _ := testOutboxWithAccount(t, account, Config{
 		PollInterval: time.Hour,
 		Send: func(context.Context, effect.Effect) error {
 			oldSends.Add(1)
@@ -389,7 +402,7 @@ func TestStaleEpochCannotClaimTurnOrRenewWhileNewOwnerActive(t *testing.T) {
 		t.Fatalf("Start old: %v", err)
 	}
 
-	oNew, _ := testOutbox(t, Config{
+	oNew, _ := testOutboxWithAccount(t, account, Config{
 		PollInterval: 5 * time.Millisecond,
 		Send: func(context.Context, effect.Effect) error {
 			select {
@@ -400,13 +413,11 @@ func TestStaleEpochCannotClaimTurnOrRenewWhileNewOwnerActive(t *testing.T) {
 			return nil
 		},
 	})
-	oNew.cfg.Account = oOld.cfg.Account
-	oNew.prefix = oOld.prefix
 	oNew.SetEpoch(2)
 	if err := oNew.Start(context.Background()); err != nil {
 		t.Fatalf("Start new: %v", err)
 	}
-	e := eff(oNew.cfg.Account, "c1", "stale")
+	e := eff(account, "c1", "stale")
 	if err := oNew.Enqueue(context.Background(), e); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}

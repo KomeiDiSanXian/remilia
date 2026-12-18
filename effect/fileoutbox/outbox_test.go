@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -74,15 +75,18 @@ func (f *shortWriteFile) Write(p []byte) (int, error) {
 	return f.logFile.Write(p)
 }
 
-func waitFor(t *testing.T, cond func() bool) {
+func waitFileSignal(t *testing.T, what string, ch <-chan struct{}) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out")
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s (deadlock guard)", what)
 	}
+}
+
+func cleanupFileOutbox(t *testing.T, o *Outbox) {
+	t.Helper()
+	t.Cleanup(func() { _ = o.Close(context.Background()) })
 }
 
 func TestEnqueueDedupAndOrder(t *testing.T) {
@@ -102,6 +106,7 @@ func TestEnqueueDedupAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	for _, key := range []string{"a", "b", "a"} {
 		if err := o.Enqueue(ctx, eff(key, "s1")); err != nil {
 			t.Fatalf("Enqueue(%s): %v", key, err)
@@ -121,17 +126,20 @@ func TestReplayUncommittedFromFile(t *testing.T) {
 	dir := t.TempDir()
 	writeEffectFrame(t, dir, 1, eff("replay", "s"))
 	var got atomic.Int32
+	sent := make(chan struct{}, 1)
 	o, err := OpenAndStart(context.Background(), Config{
 		Dir: dir,
 		Send: func(context.Context, effect.Effect) error {
 			got.Add(1)
+			sent <- struct{}{}
 			return nil
 		},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	waitFor(t, func() bool { return got.Load() == 1 })
+	cleanupFileOutbox(t, o)
+	waitFileSignal(t, "replayed effect", sent)
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -148,6 +156,7 @@ func TestReplayUncommittedFromFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
+	cleanupFileOutbox(t, o2)
 	if err := o2.WaitIdle(context.Background()); err != nil {
 		t.Fatalf("WaitIdle after reopen: %v", err)
 	}
@@ -173,6 +182,7 @@ func TestRetryDeadLetter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -200,6 +210,10 @@ func TestBackpressure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseSend)
 	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
 		t.Fatalf("first Enqueue: %v", err)
 	}
@@ -210,7 +224,7 @@ func TestBackpressure(t *testing.T) {
 	if err := o.Enqueue(context.Background(), eff("c", "s")); !errors.Is(err, ErrBackpressure) {
 		t.Fatalf("third Enqueue = %v, want ErrBackpressure", err)
 	}
-	close(release)
+	releaseSend()
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -224,6 +238,7 @@ func TestClosedRejectsEnqueue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -246,10 +261,9 @@ func TestOpenDefersWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	select {
-	case <-sent:
-		t.Fatal("Open must not start sending")
-	case <-time.After(100 * time.Millisecond):
+	cleanupFileOutbox(t, o)
+	if o.started {
+		t.Fatal("Open must defer worker startup until Start")
 	}
 	if err := o.Enqueue(context.Background(), effect.Effect{
 		ID: "e1", DedupKey: "d1", ShardKey: "s", Action: effect.ActionSend, Chat: event.Chat{ID: "c"},
@@ -258,6 +272,11 @@ func TestOpenDefersWorkers(t *testing.T) {
 	}
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-sent:
+		t.Fatal("Open sent an effect without Start")
+	default:
 	}
 }
 
@@ -269,6 +288,7 @@ func TestStartOnceAndAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	if err := o.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -296,6 +316,7 @@ func TestAppendRollsBackShortWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 
 	o.mu.Lock()
 	base := o.file
@@ -353,18 +374,22 @@ func TestLoadRecoversTornTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open after torn tail: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	select {
 	case e := <-sent:
 		if e.DedupKey != "one" {
 			t.Fatalf("replayed %q, want one", e.DedupKey)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("first effect was not replayed")
+	}
+	if err := o.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
 	}
 	select {
 	case e := <-sent:
 		t.Fatalf("torn effect replayed: %q", e.DedupKey)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -400,18 +425,22 @@ func TestLoadSkipsCorruptedFrameAndKeepsLaterEffects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open with corrupted frame: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	select {
 	case e := <-sent:
 		if e.DedupKey != "kept" {
 			t.Fatalf("replayed %q, want kept", e.DedupKey)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("valid frame after corruption was not replayed")
+	}
+	if err := o.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
 	}
 	select {
 	case e := <-sent:
 		t.Fatalf("corrupted effect replayed: %q", e.DedupKey)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -429,8 +458,10 @@ func TestCommitAppendFailureDoesNotMarkDurable(t *testing.T) {
 	dir := t.TempDir()
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
 	errCh := make(chan error, 4)
-	o, err := OpenAndStart(context.Background(), Config{
+	o, err := openAndStartWithHooks(context.Background(), Config{
 		Dir:     dir,
 		Workers: 1,
 		Send: func(context.Context, effect.Effect) error {
@@ -442,34 +473,35 @@ func TestCommitAppendFailureDoesNotMarkDurable(t *testing.T) {
 			return nil
 		},
 		OnError: func(_ effect.Effect, err error) { errCh <- err },
+	}, openHooks{
+		appendFault: func(typ uint16) error {
+			if typ == frameCommit {
+				return errors.New("injected commit failure")
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	o.mu.Lock()
-	o.appendFault = func(typ uint16) error {
-		if typ == frameCommit {
-			return errors.New("injected commit failure")
-		}
-		return nil
-	}
-	o.mu.Unlock()
+	cleanupFileOutbox(t, o)
+	t.Cleanup(releaseSend)
 
 	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("send did not start")
 	}
-	close(release)
+	releaseSend()
 	select {
 	case err := <-errCh:
 		if !strings.Contains(err.Error(), "commit") {
 			t.Fatalf("OnError = %v, want commit error", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("commit error was not reported")
 	}
 
@@ -507,12 +539,13 @@ func TestCommitAppendFailureDoesNotMarkDurable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
+	cleanupFileOutbox(t, o2)
 	select {
 	case e := <-replayed:
 		if e.DedupKey != "a" {
 			t.Fatalf("replayed %q, want a", e.DedupKey)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("uncommitted effect was not replayed after restart")
 	}
 	if err := o2.Close(context.Background()); err != nil {
@@ -530,25 +563,10 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 	dir := t.TempDir()
 	sent := make(chan effect.Effect, 4)
 	const retention = 30 * time.Minute
-	o, err := Open(ctx, Config{
-		Dir:             dir,
-		Workers:         1,
-		DoneRetention:   retention,
-		CompactMinBytes: 1,
-		CompactInterval: time.Millisecond,
-		Send: func(_ context.Context, e effect.Effect) error {
-			sent <- e
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// 测试时钟：只有调用方显式推进时间，压缩时机因此完全确定（#247）。
-	base := time.Now()
 	var clockMu sync.Mutex
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	clock := base
-	o.now = func() time.Time {
+	now := func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return clock
@@ -558,33 +576,47 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 		defer clockMu.Unlock()
 		clock = clock.Add(d)
 	}
+	o, err := openWithHooks(ctx, Config{
+		Dir:             dir,
+		Workers:         1,
+		DoneRetention:   retention,
+		CompactMinBytes: 1,
+		CompactInterval: time.Millisecond,
+		Send: func(_ context.Context, e effect.Effect) error {
+			sent <- e
+			return nil
+		},
+	}, openHooks{now: now})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	cleanupFileOutbox(t, o)
 	if err := o.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = o.Close(context.Background()) }()
 
 	if err := o.Enqueue(ctx, effect.Effect{ID: "e1", DedupKey: "same", ShardKey: "s", Action: effect.ActionSend}); err != nil {
 		t.Fatalf("Enqueue e1: %v", err)
 	}
 	select {
 	case <-sent:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("e1 was not sent")
 	}
-	waitFor(t, func() bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		_, done := o.done["same"]
-		return done
-	})
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle e1: %v", err)
+	}
 	// 窗口内重复入队应被去重。
 	if err := o.Enqueue(ctx, effect.Effect{ID: "dup", DedupKey: "same", ShardKey: "s", Action: effect.ActionSend}); err != nil {
 		t.Fatalf("duplicate Enqueue: %v", err)
 	}
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle duplicate: %v", err)
+	}
 	select {
 	case e := <-sent:
 		t.Fatalf("unexpected duplicate send: %q", e.ID)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 
 	advance(2 * retention)
@@ -596,15 +628,12 @@ func TestDoneRetentionCompactsLog(t *testing.T) {
 		if e.ID != "e2" {
 			t.Fatalf("sent %q, want e2", e.ID)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("e2 was not sent after retention expired")
 	}
-	waitFor(t, func() bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		_, done := o.done["same"]
-		return done
-	})
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle e2: %v", err)
+	}
 	// 显式触发压缩：旧 commit 已超出保留窗口。产品路径也可能已在 worker
 	// 内触发过压缩；这里保证在断言前压缩一定完成（#247）。
 	if err := o.compactIfNeeded(); err != nil {
@@ -642,6 +671,7 @@ func TestFileOutboxRemovesStaleCompactTemps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -659,8 +689,12 @@ func TestFileOutboxCloseCanceledContextStillTerminal(t *testing.T) {
 	dir := t.TempDir()
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+	var closeWaitOnce sync.Once
+	closeWaiting := make(chan struct{})
 	var sends, inFlight atomic.Int32
-	o, err := OpenAndStart(context.Background(), Config{
+	o, err := openAndStartWithHooks(context.Background(), Config{
 		Dir:       dir,
 		Workers:   1,
 		QueueSize: 4,
@@ -675,16 +709,18 @@ func TestFileOutboxCloseCanceledContextStillTerminal(t *testing.T) {
 			inFlight.Add(-1)
 			return nil
 		},
-	})
+	}, openHooks{onCloseWait: func() { closeWaitOnce.Do(func() { close(closeWaiting) }) }})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
+	t.Cleanup(releaseSend)
 	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue a: %v", err)
 	}
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("send did not start")
 	}
 	// b 排在同一个 shard 上；Close 必须把它和在途的 a 一起排空。
@@ -696,18 +732,19 @@ func TestFileOutboxCloseCanceledContextStillTerminal(t *testing.T) {
 	cancel()
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- o.Close(canceled) }()
+	waitFileSignal(t, "Close reaching in-flight wait", closeWaiting)
 	select {
 	case err := <-closeDone:
 		t.Fatalf("Close returned before in-flight send finished: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
-	close(release)
+	releaseSend()
 	select {
 	case err := <-closeDone:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Close error = %v, want context.Canceled", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return after queued sends finished")
 	}
 	if got := inFlight.Load(); got != 0 {
@@ -786,6 +823,7 @@ func TestOutboxStreamOrderingAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	for seq := 0; seq <= 2; seq++ {
 		if err := o.Enqueue(ctx, streamEffect(chat, "answer", seq, seq == 2)); err != nil {
 			t.Fatalf("Enqueue(%d): %v", seq, err)
@@ -833,6 +871,7 @@ func TestOutboxStreamFinalAfterMiddleFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	cleanupFileOutbox(t, o)
 	for seq := 0; seq <= 2; seq++ {
 		if err := o.Enqueue(ctx, streamEffect(chat, "answer", seq, seq == 2)); err != nil {
 			t.Fatalf("Enqueue(%d): %v", seq, err)
@@ -853,50 +892,57 @@ func TestOutboxStreamFinalAfterMiddleFailure(t *testing.T) {
 
 // TestWaitIdleWaitsForCommit 覆盖 drain 依赖的本地 outbox idle 等待（#236）。
 func TestWaitIdleWaitsForCommit(t *testing.T) {
-	ctx := context.Background()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	o, err := OpenAndStart(ctx, Config{
-		Dir:     t.TempDir(),
-		Workers: 1,
-		Send: func(context.Context, effect.Effect) error {
-			once.Do(func() { close(started) })
-			<-release
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	<-started
-	done := make(chan error, 1)
-	go func() {
-		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		done <- o.WaitIdle(waitCtx)
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("WaitIdle returned before commit: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(release)
-	select {
-	case err := <-done:
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		var releaseOnce sync.Once
+		releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+		waiting := make(chan struct{})
+		o, err := openAndStartWithHooks(ctx, Config{
+			Dir:     t.TempDir(),
+			Workers: 1,
+			Send: func(context.Context, effect.Effect) error {
+				once.Do(func() { close(started) })
+				<-release
+				return nil
+			},
+		}, openHooks{onWaitIdle: func() { close(waiting) }})
 		if err != nil {
-			t.Fatalf("WaitIdle: %v", err)
+			t.Fatalf("Open: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("WaitIdle did not observe idle outbox")
-	}
-	if got := o.Pending(); got != 0 {
-		t.Fatalf("Pending = %d, want 0", got)
-	}
-	if err := o.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+		defer func() {
+			releaseSend()
+			_ = o.Close(context.Background())
+		}()
+		if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		waitFileSignal(t, "send start", started)
+		done := make(chan error, 1)
+		go func() { done <- o.WaitIdle(context.Background()) }()
+		waitFileSignal(t, "WaitIdle entering wait", waiting)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("WaitIdle returned before commit: %v", err)
+		default:
+		}
+		releaseSend()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("WaitIdle: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitIdle did not observe idle outbox")
+		}
+		if got := o.Pending(); got != 0 {
+			t.Fatalf("Pending = %d, want 0", got)
+		}
+		if err := o.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
 }

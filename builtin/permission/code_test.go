@@ -224,7 +224,7 @@ func TestRoleCodeInvalidIndistinguishable(t *testing.T) {
 	if err := jsonx.Unmarshal(raw, &record); err != nil {
 		t.Fatalf("unmarshal code: %v", err)
 	}
-	record.ExpiresAt = time.Now().Add(-time.Minute)
+	record.ExpiresAt = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	raw, err = jsonx.Marshal(record)
 	if err != nil {
 		t.Fatalf("marshal code: %v", err)

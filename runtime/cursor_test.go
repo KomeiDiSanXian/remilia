@@ -25,7 +25,7 @@ func TestRuntimeCommitsSourceCursorAfterAppend(t *testing.T) {
 	if !src.Push(transport.Delivery{Receipt: "r1", Cursor: &cursor, Raw: transport.RawEvent{Payload: []byte("chat")}}) {
 		t.Fatal("push failed")
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		cursors := src.Cursors()
 		if len(cursors) == 1 && cursors[0] == cursor {

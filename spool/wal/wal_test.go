@@ -398,10 +398,8 @@ func TestCommittedRecordsReclaimed(t *testing.T) {
 	}
 	// 调小阈值，让测试中的提交能触发多次压缩；阈值小于单条记录，
 	// 保证最后一次提交也能把仅剩的已提交记录回收干净。
-	w.mu.Lock()
-	w.compactBytes = 1 << 10
-	w.maxBytes = 1 << 20
-	w.mu.Unlock()
+	w.setTestCompactBytes(1 << 10)
+	w.setTestMaxBytes(1 << 20)
 
 	const n = 64
 	for i := range n {
@@ -464,10 +462,8 @@ func TestCompactionKeepsUncommittedAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	w.mu.Lock()
-	w.compactBytes = 16 << 10
-	w.maxBytes = 1 << 20
-	w.mu.Unlock()
+	w.setTestCompactBytes(16 << 10)
+	w.setTestMaxBytes(1 << 20)
 
 	const total, committed = 40, 32
 	for i := range total {
@@ -538,10 +534,8 @@ func TestAppendQuotaExceeded(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer w.Close()
-	w.mu.Lock()
-	w.maxBytes = 8 << 10
-	w.compactBytes = 1 << 30 // 不触发压缩，模拟消费端长期不 commit
-	w.mu.Unlock()
+	w.setTestMaxBytes(8 << 10)
+	w.setTestCompactBytes(1 << 30)
 
 	if _, err := w.Append(ctx, largeDelivery("r-0", 4<<10)); err != nil {
 		t.Fatalf("Append r-0: %v", err)
@@ -562,9 +556,7 @@ func TestAppendQuotaExceeded(t *testing.T) {
 	}
 
 	// 配额恢复后，被拒绝的记录不得留下空洞：新记录应拿到连续 Seq。
-	w.mu.Lock()
-	w.maxBytes = 1 << 20
-	w.mu.Unlock()
+	w.setTestMaxBytes(1 << 20)
 	stored, err := w.Append(ctx, largeDelivery("r-1", 4<<10))
 	if err != nil {
 		t.Fatalf("Append after quota increase: %v", err)
@@ -582,10 +574,8 @@ func TestAppendAtQuotaReclaimsCommitted(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer w.Close()
-	w.mu.Lock()
-	w.maxBytes = 16 << 10
-	w.compactBytes = 1 << 30 // 提交时不压缩，强制走配额回收路径
-	w.mu.Unlock()
+	w.setTestMaxBytes(16 << 10)
+	w.setTestCompactBytes(1 << 30)
 
 	for _, r := range []string{"r-0", "r-1"} {
 		if _, err := w.Append(ctx, largeDelivery(r, 4<<10)); err != nil {
@@ -619,10 +609,8 @@ func TestOpenReclaimsCommittedRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	w.mu.Lock()
-	w.compactBytes = 1 << 30 // 关闭提交时压缩，模拟旧版本留下的日志
-	w.maxBytes = 1 << 40
-	w.mu.Unlock()
+	w.setTestCompactBytes(1 << 30)
+	w.setTestMaxBytes(1 << 40)
 
 	const n = 24
 	for i := range n {
@@ -752,10 +740,8 @@ func TestWALUncommittedHeadDoesNotBlockReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	w.mu.Lock()
-	w.maxBytes = 24 << 10
-	w.compactBytes = 1 << 30 // 关闭提交时压缩，强制走配额回收路径
-	w.mu.Unlock()
+	w.setTestMaxBytes(24 << 10)
+	w.setTestCompactBytes(1 << 30)
 
 	for _, r := range []string{"bad", "ok1", "ok2", "ok3"} {
 		if _, err := w.Append(ctx, largeDelivery(r, 4<<10)); err != nil {
@@ -832,10 +818,8 @@ func TestWALStatsCommittedMonotonic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	w.mu.Lock()
-	w.compactBytes = 1 << 10
-	w.maxBytes = 1 << 20
-	w.mu.Unlock()
+	w.setTestCompactBytes(1 << 10)
+	w.setTestMaxBytes(1 << 20)
 
 	const n = 40
 	for i := range n {
@@ -1032,16 +1016,14 @@ func TestWALAppendSameReceiptConcurrentDedupes(t *testing.T) {
 		t.Fatalf("pending after reopen commit = %d, want 0", stats.Pending)
 	}
 	// 失败回滚不能毒化 receipt 预占：配额拒绝后同一 receipt 必须可以重试。
-	reopened.mu.Lock()
-	reopened.maxBytes = 1
-	reopened.mu.Unlock()
+	reopened.setTestMaxBytes(1)
 	if _, err := reopened.Append(ctx, largeDelivery("poison", 128)); !errors.Is(err, ErrQuotaExceeded) {
 		t.Fatalf("Append over quota = %v, want ErrQuotaExceeded", err)
 	}
 	reopened.mu.Lock()
 	reservations := len(reopened.pending)
-	reopened.maxBytes = maxLogBytes
 	reopened.mu.Unlock()
+	reopened.setTestMaxBytes(maxLogBytes)
 	if reservations != 0 {
 		t.Fatalf("pending reservations after failed append = %d, want 0", reservations)
 	}

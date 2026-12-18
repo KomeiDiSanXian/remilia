@@ -116,18 +116,18 @@ func TestCloseHonorsContextWithBlockedStdin(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 
-	closeCtx, closeCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer closeCancel()
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	closeCancel()
 	closed := make(chan error, 1)
 	go func() { closed <- a.Close(closeCtx) }()
 	var err error
 	select {
 	case err = <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Close blocked forever on blocked stdin")
 	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Close = %v, want nil or context deadline", err)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close = %v, want nil or context.Canceled", err)
 	}
 
 	// Close 必须关闭注入的 pipe：writer 端应观察到 ErrClosedPipe。
@@ -136,8 +136,8 @@ func TestCloseHonorsContextWithBlockedStdin(t *testing.T) {
 	}
 	select {
 	case <-a.readDone:
-	default:
-		t.Fatal("read loop still running after Close")
+	case <-time.After(5 * time.Second):
+		t.Fatal("read loop still running after Close (deadlock guard)")
 	}
 }
 
@@ -165,24 +165,24 @@ func TestCloseReturnsOnUnclosableBlockedInput(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 
-	closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer closeCancel()
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	closeCancel()
 	closed := make(chan error, 1)
 	go func() { closed <- a.Close(closeCtx) }()
 	var err error
 	select {
 	case err = <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Close ignored ctx on unclosable blocked input")
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Close = %v, want context deadline exceeded", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close = %v, want context canceled", err)
 	}
 
 	releaseReader()
 	select {
 	case <-a.readDone:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("read loop did not exit after reader released")
 	}
 }

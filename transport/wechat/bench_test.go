@@ -21,7 +21,7 @@ func benchWechatAdapter(b *testing.B) *Adapter {
 	if err != nil {
 		b.Fatal(err)
 	}
-	a.putReplyTicket("reply-1", &replyTicket{url: "https://example.com/reply", expires: time.Now().Add(time.Hour)})
+	a.putReplyTicket("reply-1", &replyTicket{url: "https://example.com/reply", expires: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)})
 	return a
 }
 

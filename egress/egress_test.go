@@ -101,11 +101,15 @@ type fakeSink struct {
 	deliveries []Delivery
 	fail       func(attempt int, d Delivery) error
 	block      <-chan struct{}
+	onBlock    func()
 	closed     bool
 }
 
 func (s *fakeSink) Deliver(ctx context.Context, d Delivery) error {
 	if s.block != nil {
+		if s.onBlock != nil {
+			s.onBlock()
+		}
 		select {
 		case <-s.block:
 		case <-ctx.Done():
@@ -328,6 +332,8 @@ func TestQueueDropOldest(t *testing.T) {
 func TestQueueCloseWakesAllWaiters(t *testing.T) {
 	q := newEnvelopeQueue(8, DropOldest)
 	const workers = 4
+	waiting := make(chan struct{}, workers)
+	q.onPopWait = func() { waiting <- struct{}{} }
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
@@ -336,8 +342,13 @@ func TestQueueCloseWakesAllWaiters(t *testing.T) {
 			}
 		})
 	}
-	// 让多数 worker 进入等待；即使没赶上 close，也必须立即返回。
-	time.Sleep(10 * time.Millisecond)
+	for range workers {
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not enter pop wait (deadlock guard)")
+		}
+	}
 	q.close()
 	done := make(chan struct{})
 	go func() {
@@ -346,7 +357,7 @@ func TestQueueCloseWakesAllWaiters(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("close did not wake all workers")
 	}
 }
@@ -390,22 +401,40 @@ func TestDispatcherFiltersAndStats(t *testing.T) {
 
 func TestDispatcherSlowSinkDoesNotBlockPublish(t *testing.T) {
 	release := make(chan struct{})
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseSink := func() { releaseOnce.Do(func() { close(release) }) }
 	table := map[string]*fakeSink{
-		"slow": {block: release},
+		"slow": {
+			block:   release,
+			onBlock: func() { startedOnce.Do(func() { close(started) }) },
+		},
 	}
 	d := newTestDispatcher(t, testConfig(t, testSubscription("slow")), table)
-	start := time.Now()
-	for i := range 200 {
-		d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
+	t.Cleanup(releaseSink)
+	d.PublishEvent(context.Background(), testEvent("e0"))
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow sink did not block worker (deadlock guard)")
 	}
-	elapsed := time.Since(start)
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("publishing blocked on slow sink: %s", elapsed)
+	published := make(chan struct{})
+	go func() {
+		for i := range 200 {
+			d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
+		}
+		close(published)
+	}()
+	select {
+	case <-published:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publishing blocked on slow sink (deadlock guard)")
 	}
 	if got := statsFor(d, "slow").Dropped; got == 0 {
 		t.Fatal("expected queue drops with blocked sink, got none")
 	}
-	close(release)
+	releaseSink()
 }
 
 func TestDispatcherPermanentErrorGoesToDLQ(t *testing.T) {

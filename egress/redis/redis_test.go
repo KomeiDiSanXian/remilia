@@ -2,7 +2,6 @@ package redis
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 )
 
 // redisClient 读取 REDIS_URL；未设置时跳过，与仓库其他 Redis 集成测试一致。
@@ -39,7 +39,7 @@ func redisClient(t *testing.T) goredis.UniversalClient {
 
 func TestRedisSinkDeliversEnvelope(t *testing.T) {
 	client := redisClient(t)
-	stream := fmt.Sprintf("remilia:test:egress:%d", time.Now().UnixNano())
+	stream := testutil.UniqueName(t, "remilia:test:egress-")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -50,9 +50,9 @@ func TestRedisSinkDeliversEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer func() { _ = sink.Close(context.Background()) }()
+	t.Cleanup(func() { _ = sink.Close(context.Background()) })
 
-	at := time.Now().UTC()
+	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	env := egress.Envelope{
 		Schema:     egress.SchemaVersion,
 		ID:         "e1",

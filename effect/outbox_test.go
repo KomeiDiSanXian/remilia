@@ -15,16 +15,18 @@ func eff(key, shard string) Effect {
 	return Effect{ID: key, DedupKey: key, ShardKey: shard, Action: ActionSend}
 }
 
-func waitForCondition(t *testing.T, what string, cond func() bool) {
+func waitTestSignal(t *testing.T, what string, ch <-chan struct{}) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s (deadlock guard)", what)
 	}
-	t.Fatalf("timed out waiting for %s", what)
+}
+
+func cleanupMemoryOutbox(t *testing.T, o *MemoryOutbox) {
+	t.Helper()
+	t.Cleanup(func() { _ = o.Close(context.Background()) })
 }
 
 func TestOutboxDedupAndShardOrder(t *testing.T) {
@@ -43,6 +45,7 @@ func TestOutboxDedupAndShardOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	for _, key := range []string{"a", "b", "a"} {
 		if err := o.Enqueue(ctx, eff(key, "s1")); err != nil {
 			t.Fatalf("Enqueue(%s): %v", key, err)
@@ -76,6 +79,7 @@ func TestOutboxRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -101,6 +105,7 @@ func TestOutboxDeadLetter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -128,6 +133,10 @@ func TestOutboxBackpressure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseSend)
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("first Enqueue: %v", err)
 	}
@@ -138,7 +147,7 @@ func TestOutboxBackpressure(t *testing.T) {
 	if err := o.Enqueue(ctx, eff("c", "s")); !errors.Is(err, ErrBackpressure) {
 		t.Fatalf("third Enqueue = %v, want ErrBackpressure", err)
 	}
-	close(release)
+	releaseSend()
 	if err := o.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -151,6 +160,7 @@ func TestOutboxCloseRejectsEnqueue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	if err := o.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -167,6 +177,10 @@ func TestMemoryOutboxCloseAfterCancelWaits(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var sends, inFlight atomic.Int32
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+	var closeWaitOnce sync.Once
+	closeWaiting := make(chan struct{})
 	o, err := NewMemoryOutbox(ctx, OutboxConfig{
 		Workers: 1,
 		Send: func(context.Context, Effect) error {
@@ -181,39 +195,35 @@ func TestMemoryOutboxCloseAfterCancelWaits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
+	t.Cleanup(releaseSend)
+	o.onCloseWait = func() { closeWaitOnce.Do(func() { close(closeWaiting) }) }
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("send did not start")
-	}
+	waitTestSignal(t, "send start", started)
 	cancel()
 	// #229 的停止路径：取消后首次 Enqueue 会拒绝效果并置 closed（#284）。
 	if err := o.Enqueue(context.Background(), eff("b", "s2")); !errors.Is(err, ErrOutboxClosed) {
 		t.Fatalf("Enqueue after cancellation = %v, want ErrOutboxClosed", err)
 	}
-	waitForCondition(t, "outbox stopped after cancellation", func() bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		return o.closed
-	})
+	waitTestSignal(t, "outbox closed after cancellation", o.closedCh)
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- o.Close(context.Background()) }()
+	waitTestSignal(t, "Close reaching in-flight wait", closeWaiting)
 	select {
 	case err := <-closeDone:
 		t.Fatalf("Close returned before in-flight send finished: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
-	close(release)
+	releaseSend()
 	select {
 	case err := <-closeDone:
 		if err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return after the send finished")
 	}
 	if got := inFlight.Load(); got != 0 {
@@ -328,21 +338,14 @@ func TestOutboxCancelDuringBackoffRejectsEnqueue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	if err := o.Enqueue(ctx, eff("a", "s1")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("send did not start")
-	}
+	waitTestSignal(t, "send start", started)
 	cancel()
 
-	waitForCondition(t, "outbox closed after cancellation", func() bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		return o.closed
-	})
+	waitTestSignal(t, "outbox closed after cancellation", o.closedCh)
 	if err := o.Enqueue(context.Background(), eff("b", "s2")); !errors.Is(err, ErrOutboxClosed) {
 		t.Fatalf("Enqueue after cancellation = %v, want ErrOutboxClosed", err)
 	}
@@ -356,7 +359,8 @@ func TestOutboxCancelDuringBackoffRejectsEnqueue(t *testing.T) {
 
 func TestOutboxExpiredReplyNotRetried(t *testing.T) {
 	ctx := context.Background()
-	var calls, dead atomic.Int32
+	var calls atomic.Int32
+	dead := make(chan struct{}, 1)
 	o, err := NewMemoryOutbox(ctx, OutboxConfig{
 		Workers:     1,
 		MaxAttempts: 3,
@@ -366,21 +370,20 @@ func TestOutboxExpiredReplyNotRetried(t *testing.T) {
 			return ErrReplyWindowExpired
 		},
 		OnDeadLetter: func(Effect, error) {
-			dead.Add(1)
+			dead <- struct{}{}
 		},
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	if err := o.Enqueue(ctx, eff("x", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && dead.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if dead.Load() != 1 {
-		t.Fatalf("dead-letter = %d, want 1", dead.Load())
+	select {
+	case <-dead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dead-letter was not reported (deadlock guard)")
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("send calls = %d, want 1", calls.Load())
@@ -411,6 +414,7 @@ func TestOutboxFallbackActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	e := eff("fallback", "s")
 	e.ReplyTo = "passive"
 	if err := o.Enqueue(ctx, e); err != nil {
@@ -449,6 +453,7 @@ func TestOutboxSendInheritsTraceContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
 	if err := o.Enqueue(enqueueCtx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -457,7 +462,7 @@ func TestOutboxSendInheritsTraceContext(t *testing.T) {
 		if sendCtx.SpanID() != spanID || sendCtx.TraceID() != traceID {
 			t.Fatalf("send span = %s/%s, want %s/%s", sendCtx.TraceID(), sendCtx.SpanID(), traceID, spanID)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for send")
 	}
 	if err := o.Close(ctx); err != nil {
@@ -471,6 +476,8 @@ func TestMemoryOutboxWaitIdle(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
 	o, err := NewMemoryOutbox(ctx, OutboxConfig{
 		Workers: 1,
 		Send: func(context.Context, Effect) error {
@@ -482,28 +489,29 @@ func TestMemoryOutboxWaitIdle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
+	t.Cleanup(releaseSend)
+	waiting := make(chan struct{})
+	o.onWaitIdle = func() { close(waiting) }
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	<-started
+	waitTestSignal(t, "send start", started)
 	done := make(chan error, 1)
-	go func() {
-		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		done <- o.WaitIdle(waitCtx)
-	}()
+	go func() { done <- o.WaitIdle(context.Background()) }()
+	waitTestSignal(t, "WaitIdle entering wait", waiting)
 	select {
 	case err := <-done:
 		t.Fatalf("WaitIdle returned before send finished: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
-	close(release)
+	releaseSend()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("WaitIdle: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("WaitIdle did not observe idle outbox")
 	}
 	if got := o.Pending(); got != 0 {
@@ -514,12 +522,14 @@ func TestMemoryOutboxWaitIdle(t *testing.T) {
 	}
 }
 
-// TestMemoryOutboxWaitIdleContext 覆盖 ctx 到期返回错误（#236）。
+// TestMemoryOutboxWaitIdleContext 覆盖 ctx 取消返回错误（#236）。
 func TestMemoryOutboxWaitIdleContext(t *testing.T) {
 	ctx := context.Background()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
 	o, err := NewMemoryOutbox(ctx, OutboxConfig{
 		Workers: 1,
 		Send: func(context.Context, Effect) error {
@@ -531,16 +541,29 @@ func TestMemoryOutboxWaitIdleContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryOutbox: %v", err)
 	}
+	cleanupMemoryOutbox(t, o)
+	t.Cleanup(releaseSend)
+	waiting := make(chan struct{})
+	o.onWaitIdle = func() { close(waiting) }
 	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	<-started
-	waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	waitTestSignal(t, "send start", started)
+	waitCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := o.WaitIdle(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("WaitIdle = %v, want deadline exceeded", err)
+	done := make(chan error, 1)
+	go func() { done <- o.WaitIdle(waitCtx) }()
+	waitTestSignal(t, "WaitIdle entering wait", waiting)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("WaitIdle = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitIdle did not return after cancellation")
 	}
-	close(release)
+	releaseSend()
 	if err := o.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

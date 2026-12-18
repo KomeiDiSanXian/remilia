@@ -164,9 +164,7 @@ func TestWALHistoryArchiveFailureAbortsCompaction(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	w := openWALForTest(t, Config{Dir: dir, Now: func() time.Time { return now }})
-	w.mu.Lock()
-	w.compactBytes = 1
-	w.mu.Unlock()
+	w.setTestCompactBytes(1)
 
 	day := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	if _, err := w.Append(ctx, fixedDelivery("r1", day)); err != nil {
@@ -240,9 +238,7 @@ func TestWALHistoryDisabledAndNegativeRetention(t *testing.T) {
 		if w.historyDir != "" {
 			t.Fatalf("historyDir = %q, want empty when disabled", w.historyDir)
 		}
-		w.mu.Lock()
-		w.compactBytes = 1
-		w.mu.Unlock()
+		w.setTestCompactBytes(1)
 		if _, err := w.Append(ctx, fixedDelivery("r1", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))); err != nil {
 			t.Fatalf("Append: %v", err)
 		}

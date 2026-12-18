@@ -155,7 +155,7 @@ func TestRuntimeReflectsSourceLastError(t *testing.T) {
 	}
 
 	failure := errors.New("telegram: api error 401: Unauthorized")
-	failedAt := time.Now().UTC().Add(-time.Second)
+	failedAt := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	src.setError(failure, failedAt)
 	if rt.Ready() {
 		t.Fatal("runtime Ready = true after source LastError")

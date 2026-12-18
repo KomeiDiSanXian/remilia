@@ -102,7 +102,7 @@ func (f *fakeAPI) backdateRenew(t *testing.T, key string, age time.Duration) {
 	if !ok {
 		t.Fatalf("backdateRenew: object for %q not found", key)
 	}
-	obj.Spec.RenewTime = time.Now().Add(-age).UTC().Format(time.RFC3339)
+	obj.Spec.RenewTime = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Add(-age).Format(time.RFC3339)
 }
 
 func (f *fakeAPI) seed(t *testing.T, key, holder string, transitions int32, renewAgo time.Duration) {
@@ -116,7 +116,7 @@ func (f *fakeAPI) seed(t *testing.T, key, holder string, transitions int32, rene
 	obj.Metadata.ResourceVersion = "rv-" + strconv.Itoa(f.nextRV)
 	obj.Spec.HolderIdentity = holder
 	obj.Spec.LeaseDurationSeconds = 60
-	now := time.Now().UTC()
+	now := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	obj.Spec.AcquireTime = now.Add(-renewAgo).Format(time.RFC3339)
 	obj.Spec.RenewTime = now.Add(-renewAgo).Format(time.RFC3339)
 	obj.Spec.LeaseTransitions = transitions
@@ -540,7 +540,7 @@ func TestRenewErrorPaths(t *testing.T) {
 	})
 	t.Run("not-found", func(t *testing.T) {
 		a, _, _ := setup(t)
-		l := lease.Lease{Key: "missing", Owner: "me", Epoch: 1, Expires: time.Now().Add(time.Minute)}
+		l := lease.Lease{Key: "missing", Owner: "me", Epoch: 1, Expires: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)}
 		if err := a.Renew(ctx, l); !errors.Is(err, lease.ErrStale) {
 			t.Fatalf("Renew missing = %v, want ErrStale", err)
 		}
@@ -632,7 +632,7 @@ func TestReleaseErrorPaths(t *testing.T) {
 	})
 	t.Run("not-found", func(t *testing.T) {
 		a, _, _ := setup(t)
-		l := lease.Lease{Key: "missing", Owner: "me", Epoch: 1, Expires: time.Now().Add(time.Minute)}
+		l := lease.Lease{Key: "missing", Owner: "me", Epoch: 1, Expires: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)}
 		if err := a.Release(ctx, l); !errors.Is(err, lease.ErrStale) {
 			t.Fatalf("Release missing = %v, want ErrStale", err)
 		}

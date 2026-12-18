@@ -505,16 +505,17 @@ func TestPollingRetriesTransientGetUpdatesError(t *testing.T) {
 func TestEncodeKickUsesTemporaryBan(t *testing.T) {
 	api := &fakeAPI{}
 	a, _ := newAdapter(t, api)
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return base }
 	cases := []struct {
 		name     string
 		duration time.Duration
-		min, max time.Duration
+		want     time.Duration
 	}{
-		{name: "default", min: 55 * time.Second, max: 65 * time.Second},
-		{name: "explicit duration", duration: 2 * time.Minute, min: 115 * time.Second, max: 125 * time.Second},
+		{name: "default", want: time.Minute},
+		{name: "explicit duration", duration: 2 * time.Minute, want: 2 * time.Minute},
 	}
 	for _, tc := range cases {
-		before := time.Now()
 		cmd, err := a.Encode(effect.Effect{
 			Action:  effect.ActionKick,
 			Chat:    event.Chat{ID: "-1001", IsGroup: true},
@@ -537,9 +538,9 @@ func TestEncodeKickUsesTemporaryBan(t *testing.T) {
 		if call.Method != "banChatMember" || call.Params.UserID != "42" {
 			t.Fatalf("%s: call = %+v", tc.name, call)
 		}
-		until := time.Unix(call.Params.UntilDate, 0)
-		if until.Before(before.Add(tc.min)) || until.After(time.Now().Add(tc.max)) {
-			t.Fatalf("%s: until_date = %s, want within [%s, %s]", tc.name, until, before.Add(tc.min), time.Now().Add(tc.max))
+		want := base.Add(tc.want).Unix()
+		if call.Params.UntilDate != want {
+			t.Fatalf("%s: until_date = %d, want %d", tc.name, call.Params.UntilDate, want)
 		}
 	}
 }

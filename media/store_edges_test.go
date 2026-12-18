@@ -83,7 +83,7 @@ func TestStoreClosedRejectsOperationsAndCloseIdempotent(t *testing.T) {
 	if err := store.Delete(ctx, ref); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Delete after close = %v, want ErrClosed", err)
 	}
-	if _, err := store.GC(ctx, time.Now()); !errors.Is(err, ErrClosed) {
+	if _, err := store.GC(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)); !errors.Is(err, ErrClosed) {
 		t.Fatalf("GC after close = %v, want ErrClosed", err)
 	}
 
@@ -122,7 +122,7 @@ func TestStoreCancellationInvalidHashAndLookupURL(t *testing.T) {
 	if err := store.Delete(canceled, ref); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Delete canceled = %v, want context.Canceled", err)
 	}
-	if _, err := store.GC(canceled, time.Now()); !errors.Is(err, context.Canceled) {
+	if _, err := store.GC(canceled, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("GC canceled = %v, want context.Canceled", err)
 	}
 	if _, found := store.LookupURL(canceled, "https://cdn.example/m.png"); found {
@@ -519,7 +519,7 @@ func TestStoreGCRemovesTempFilesPreservesNonObjects(t *testing.T) {
 			t.Fatalf("WriteFile(%s): %v", name, err)
 		}
 	}
-	result, err := store.GC(ctx, time.Now())
+	result, err := store.GC(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -546,7 +546,7 @@ func TestCacheNilSafeAndNewCacheLifecycle(t *testing.T) {
 	if got := nilCache.Stats(); got != (Stats{}) {
 		t.Fatalf("nil Cache.Stats = %+v", got)
 	}
-	if result, err := nilCache.GC(ctx, time.Now()); err != nil || result != (GCResult{}) {
+	if result, err := nilCache.GC(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil || result != (GCResult{}) {
 		t.Fatalf("nil Cache.GC = %+v, %v", result, err)
 	}
 	if err := nilCache.Close(); err != nil {

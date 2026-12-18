@@ -3,7 +3,6 @@ package chaos
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -18,6 +17,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect/redisoutbox"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 )
 
 type tcpProxy struct {
@@ -131,7 +131,7 @@ func TestOutboxSurvivesTCPPartition(t *testing.T) {
 	})
 	defer client.Close()
 
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: fmt.Sprintf("tcppart-%d", time.Now().UnixNano())}
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: testutil.UniqueName(t, "tcppart-")}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

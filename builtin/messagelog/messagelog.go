@@ -69,6 +69,7 @@ type Plugin struct {
 
 	// onRetention 是测试钩子：每轮后台清理后调用。
 	onRetention func()
+	newTicker   func(time.Duration) (<-chan time.Time, func())
 
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -242,13 +243,20 @@ func (p *Plugin) startRetention(parent context.Context) {
 
 func (p *Plugin) retentionLoop(ctx context.Context) {
 	defer p.wg.Done()
-	ticker := time.NewTicker(p.retentionInterval)
-	defer ticker.Stop()
+	var ticks <-chan time.Time
+	var stop func()
+	if p.newTicker != nil {
+		ticks, stop = p.newTicker(p.retentionInterval)
+	} else {
+		ticker := time.NewTicker(p.retentionInterval)
+		ticks, stop = ticker.C, ticker.Stop
+	}
+	defer stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 			p.runRetention(ctx)
 		}
 	}

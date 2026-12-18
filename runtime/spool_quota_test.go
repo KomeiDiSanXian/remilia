@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
@@ -232,7 +232,7 @@ func TestRuntimeSpoolQuotaAppliesBackpressure(t *testing.T) {
 		}
 		account := identity.AccountRef{
 			Tenant: "t", Platform: "p",
-			Account: fmt.Sprintf("quota-%d", time.Now().UnixNano()),
+			Account: testutil.UniqueName(t, "quota-"),
 		}
 		pattern := "{a:" + account.Key() + "}:*"
 		t.Cleanup(func() {

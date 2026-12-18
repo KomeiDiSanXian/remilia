@@ -129,6 +129,9 @@ var hostRegistrationSeq atomic.Uint64
 type Host struct {
 	cfg HostConfig
 
+	// timeoutCtx allows package tests to inject a controllable timeout context.
+	timeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+
 	// opMu 串行化 Host 生命周期变更（Prepare/Activate/Stop/
 	// Reload/Disable/Enable），防止并发调用在同一 Engine 注册组、
 	// 实例表与 Bus 代次上交错而产生重复 matcher/订阅或残留实例。
@@ -176,8 +179,16 @@ type depRecord struct {
 	present bool
 }
 
+type hostHooks struct {
+	timeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+}
+
 // NewHost 创建并校验 Host。
 func NewHost(cfg HostConfig) (*Host, error) {
+	return newHostWithHooks(cfg, hostHooks{})
+}
+
+func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 	if cfg.Registry == nil {
 		return nil, errors.New("plugin: registry is required")
 	}
@@ -200,8 +211,13 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	if err := cfg.Registry.validateDeps(cfg.Disabled); err != nil {
 		return nil, err
 	}
+	timeoutCtx := hooks.timeoutCtx
+	if timeoutCtx == nil {
+		timeoutCtx = context.WithTimeout
+	}
 	h := &Host{
 		cfg:        cfg,
+		timeoutCtx: timeoutCtx,
 		hostID:     hostRegistrationSeq.Add(1),
 		instances:  make(map[string]any),
 		descs:      make(map[string]*Descriptor),
@@ -525,7 +541,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		}
 		return inst, nil
 	}
-	timeoutCtx, cancel := context.WithTimeout(ctx, h.cfg.SetupTimeout)
+	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
 	defer cancel()
 	pctx.Ctx = timeoutCtx
 	type result struct {
@@ -735,7 +751,7 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 		}
 		return nil
 	}
-	timeoutCtx, cancel := context.WithTimeout(ctx, h.cfg.SetupTimeout)
+	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
 	defer cancel()
 	pctx.Ctx = timeoutCtx
 	ch := make(chan error, 1)
@@ -1475,7 +1491,7 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 	if h.cfg.SetupTimeout <= 0 {
 		return d.Reload(prev, pctx)
 	}
-	timeoutCtx, cancel := context.WithTimeout(ctx, h.cfg.SetupTimeout)
+	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
 	defer cancel()
 	pctx.Ctx = timeoutCtx
 	type result struct {

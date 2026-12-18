@@ -74,6 +74,22 @@ func WithHistoryLimit(n int) Option {
 	}
 }
 
+// withTickSource replaces the Start loop ticker source; test-only seam.
+func withTickSource(fn func(time.Duration) (<-chan time.Time, func())) Option {
+	return func(s *Scheduler) {
+		if fn != nil {
+			s.newTicker = fn
+		}
+	}
+}
+
+// withAfterTick is a test observation hook called after each runDue pass.
+func withAfterTick(fn func()) Option {
+	return func(s *Scheduler) {
+		s.afterTick = fn
+	}
+}
+
 // RunRecord 是一次任务执行记录。
 type RunRecord struct {
 	Name     string        `json:"name"`
@@ -143,9 +159,16 @@ type Scheduler struct {
 	shouldRun func() bool
 	onError   func(string, error)
 	now       func() time.Time
+	newTicker func(time.Duration) (<-chan time.Time, func())
+	afterTick func()
 
 	historyLimit int
 	removeSeq    uint64
+}
+
+func defaultTickerSource(d time.Duration) (<-chan time.Time, func()) {
+	ticker := time.NewTicker(d)
+	return ticker.C, ticker.Stop
 }
 
 // New 创建 Scheduler。
@@ -154,6 +177,7 @@ func New(opts ...Option) *Scheduler {
 		shouldRun:    func() bool { return true },
 		onError:      func(string, error) {},
 		now:          time.Now,
+		newTicker:    defaultTickerSource,
 		historyLimit: defaultHistoryLimit,
 	}
 	for _, opt := range opts {
@@ -503,14 +527,17 @@ func (s *Scheduler) Start() error {
 	s.mu.Unlock()
 
 	s.loopWG.Go(func() {
-		ticker := time.NewTicker(s.tick())
-		defer ticker.Stop()
+		ticks, stop := s.newTicker(s.tick())
+		defer stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-ticks:
 				s.runDue(ctx)
+				if s.afterTick != nil {
+					s.afterTick()
+				}
 			}
 		}
 	})

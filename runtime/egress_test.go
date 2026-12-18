@@ -25,7 +25,7 @@ func (egressCodec) Decode(d transport.Delivery) (event.Event, error) {
 	if err != nil {
 		return ev, err
 	}
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	ev.OccurredAt = now
 	ev.ReceivedAt = now
 	return ev, nil
@@ -152,7 +152,7 @@ func TestRuntimeIngressUnaffectedByBlockedEgress(t *testing.T) {
 	if stats := dispatcher.Stats(); len(stats) != 1 || stats[0].Dropped == 0 {
 		// PublishEvent 发生在 SubmitWait 之后；handler 完成信号可能早于
 		// dispatchOne 的发布调用，这里短暂等待计数落盘。
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			if stats = dispatcher.Stats(); len(stats) == 1 && stats[0].Dropped > 0 {
 				break

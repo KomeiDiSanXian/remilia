@@ -2,7 +2,6 @@ package chaos
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
@@ -63,7 +63,7 @@ func redisClient(t *testing.T) *redis.Client {
 
 func TestTwoNodeTakeoverDeliversPendingEffects(t *testing.T) {
 	ctx := context.Background()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: fmt.Sprintf("takeover-%d", time.Now().UnixNano())}
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: testutil.UniqueName(t, "takeover-")}
 	client := redisClient(t)
 	defer client.Close()
 	defer func() {

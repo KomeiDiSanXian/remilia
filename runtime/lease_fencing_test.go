@@ -232,7 +232,7 @@ func TestStaleHolderRuntimeFencedAfterTakeover(t *testing.T) {
 		Key:     staleA.Key,
 		Owner:   statusB.Owner,
 		Epoch:   statusB.Epoch,
-		Expires: time.Now().Add(time.Minute),
+		Expires: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC),
 	}
 	if err := leases.Renew(ctx, renewB); err != nil {
 		t.Fatalf("B lease damaged by stale holder: %v", err)

@@ -78,15 +78,14 @@ func newRedisTestBackend(t *testing.T) *redisTestBackend {
 func (b *redisTestBackend) Open(t *testing.T, owner string) lease.Assigner {
 	t.Helper()
 	a, err := Open(context.Background(), Config{
-		Client: b.client,
-		Owner:  owner,
-		Prefix: b.prefix,
+		Client:        b.client,
+		Owner:         owner,
+		Prefix:        b.prefix,
+		WatchInterval: 2 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("Open(%s): %v", owner, err)
 	}
-	// 测试把 Watch 轮询间隔缩短到 2ms，避免依赖 1s 固定 tick 拖慢套件（#397）。
-	a.watchInterval = 2 * time.Millisecond
 	t.Cleanup(func() { _ = a.Close() })
 	return a
 }
@@ -165,37 +164,22 @@ func TestTinyPositiveTTLAccepted(t *testing.T) {
 	}
 }
 
-// TestExpiryAllowsTakeoverByPolling 用条件轮询（显式 deadline）等待 Redis TTL
-// 自然过期，不再使用固定 sleep；旧持有者过期后无法续约/释放（#397）。
-func TestExpiryAllowsTakeoverByPolling(t *testing.T) {
+// TestExpiryAllowsTakeover 通过确定性删除租约 key 模拟 TTL 到期，
+// 验证接管后旧 owner 的 Renew/Release 被 epoch fencing 拒绝（#397）。
+func TestExpiryAllowsTakeover(t *testing.T) {
 	ctx := context.Background()
 	b := newRedisTestBackend(t)
 	a := b.Open(t, "owner-a")
 	other := b.Open(t, "owner-b")
-	l1, err := a.Acquire(ctx, "account/expiry", 50*time.Millisecond)
+	l1, err := a.Acquire(ctx, "account/expiry", time.Hour)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
+	b.Expire(t, "account/expiry")
 
-	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	var l2 lease.Lease
-	for l2.Key == "" {
-		got, err := other.Acquire(waitCtx, "account/expiry", time.Minute)
-		if err == nil {
-			l2 = got
-			break
-		}
-		if !errors.Is(err, lease.ErrHeld) {
-			t.Fatalf("Acquire while waiting for expiry: %v", err)
-		}
-		select {
-		case <-waitCtx.Done():
-			t.Fatalf("lease did not expire before deadline: %v", waitCtx.Err())
-		case <-ticker.C:
-		}
+	l2, err := other.Acquire(ctx, "account/expiry", time.Minute)
+	if err != nil {
+		t.Fatalf("Acquire after expiry: %v", err)
 	}
 	if l2.Epoch != l1.Epoch+1 {
 		t.Fatalf("takeover epoch = %d, want %d", l2.Epoch, l1.Epoch+1)

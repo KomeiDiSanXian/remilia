@@ -100,6 +100,8 @@ func TestChatRunnerQueueFull(t *testing.T) {
 func TestChatRunnerSubmitWait(t *testing.T) {
 	ctx := context.Background()
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 	started := make(chan struct{}, 1)
 	var mu sync.Mutex
 	var order []uint64
@@ -113,6 +115,13 @@ func TestChatRunnerSubmitWait(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}), 1, 1, nil)
+	t.Cleanup(func() {
+		releaseHandler()
+		_ = set.Close(context.Background())
+	})
+	waitSpace := make(chan struct{})
+	var waitOnce sync.Once
+	set.onSubmitWait = func() { waitOnce.Do(func() { close(waitSpace) }) }
 
 	if err := set.Submit(ctx, chatEvent("a", 1)); err != nil {
 		t.Fatalf("Submit 1: %v", err)
@@ -124,17 +133,22 @@ func TestChatRunnerSubmitWait(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- set.SubmitWait(ctx, chatEvent("a", 3)) }()
 	select {
+	case <-waitSpace:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitWait did not enter wait (deadlock guard)")
+	}
+	select {
 	case err := <-done:
 		t.Fatalf("SubmitWait returned before space: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
-	close(release)
+	releaseHandler()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("SubmitWait: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("SubmitWait did not return")
 	}
 	if err := set.Close(ctx); err != nil {
@@ -152,12 +166,18 @@ func TestChatRunnerSubmitWait(t *testing.T) {
 func TestChatRunnerWaitIdleCoversPoppedEvent(t *testing.T) {
 	ctx := context.Background()
 	entered := make(chan struct{})
-	releaseHandler := make(chan struct{})
+	releaseHandlerCh := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(releaseHandlerCh) }) }
 	set := NewChatRunnerSet(ctx, HandlerFunc(func(context.Context, event.Event) error {
 		close(entered)
-		<-releaseHandler
+		<-releaseHandlerCh
 		return nil
 	}), 1, nil)
+	t.Cleanup(func() {
+		releaseHandler()
+		_ = set.Close(context.Background())
+	})
 
 	// 在 worker 弹出事件后、调用 invoke 前确定性暂停，命中 #389 的窗口。
 	popped := make(chan struct{})
@@ -166,13 +186,15 @@ func TestChatRunnerWaitIdleCoversPoppedEvent(t *testing.T) {
 		close(popped)
 		<-resumePop
 	}
+	waiting := make(chan struct{})
+	set.onWaitIdle = func() { close(waiting) }
 
 	if err := set.Submit(ctx, chatEvent("a", 1)); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
 	select {
 	case <-popped:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("worker did not pop event")
 	}
 
@@ -184,9 +206,14 @@ func TestChatRunnerWaitIdleCoversPoppedEvent(t *testing.T) {
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- set.WaitIdle(ctx) }()
 	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitIdle did not enter wait (deadlock guard)")
+	}
+	select {
 	case err := <-waitDone:
 		t.Fatalf("WaitIdle returned during popped window: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	if got := set.Pending(); got != 1 {
 		t.Fatalf("Pending after WaitIdle probe = %d, want 1", got)
@@ -195,7 +222,7 @@ func TestChatRunnerWaitIdleCoversPoppedEvent(t *testing.T) {
 	close(resumePop)
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("handler did not enter")
 	}
 	select {
@@ -207,13 +234,13 @@ func TestChatRunnerWaitIdleCoversPoppedEvent(t *testing.T) {
 		t.Fatalf("Pending while handler blocked = %d, want 1", got)
 	}
 
-	close(releaseHandler)
+	releaseHandler()
 	select {
 	case err := <-waitDone:
 		if err != nil {
 			t.Fatalf("WaitIdle: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("WaitIdle did not return after handler finished")
 	}
 	if got := set.Pending(); got != 0 {

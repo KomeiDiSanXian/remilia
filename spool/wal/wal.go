@@ -227,6 +227,18 @@ type Config struct {
 	Now func() time.Time
 }
 
+func (w *WAL) setTestCompactBytes(n int64) {
+	w.mu.Lock()
+	w.compactBytes = n
+	w.mu.Unlock()
+}
+
+func (w *WAL) setTestMaxBytes(n int64) {
+	w.mu.Lock()
+	w.maxBytes = n
+	w.mu.Unlock()
+}
+
 // Open 打开或创建目录下的 spool，并在 <dir>/history 启用归档。
 //
 // 需要自定义归档目录/保留窗口时使用 OpenConfig。
@@ -263,6 +275,7 @@ func OpenConfig(cfg Config) (*WAL, error) {
 	if now == nil {
 		now = time.Now
 	}
+
 	// #213：先恢复/清理上次压缩中断留下的 wal.log.bak / wal.log.tmp。
 	if err := recoverFiles(dir); err != nil {
 		return nil, err

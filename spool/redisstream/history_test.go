@@ -158,7 +158,7 @@ func (s *Spool) HistoryTo(t *testing.T, ctx context.Context, to time.Time) []tra
 func TestHistoryIncludesSameMillisecondEntryAtTo(t *testing.T) {
 	ctx := context.Background()
 	s, client := testSpool(t)
-	at := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	at := time.Date(2026, 12, 13, 11, 0, 0, 0, time.UTC)
 	// 故意使用 seq=5：旧的 end=<ms> 边界会解析成 <ms>-0，从而排除该记录。
 	id := fmt.Sprintf("%d-5", at.UnixMilli())
 	xaddAt(t, ctx, client, s.streamKey, id, atDelivery("same-ms", at))
@@ -176,7 +176,7 @@ func TestHistoryIncludesSameMillisecondEntryAtTo(t *testing.T) {
 // from/to 恰好等于 ReceivedAt 时，放宽后的 XRANGE 边界仍必须命中记录。
 func TestHistoryWindowStreamClockSkew(t *testing.T) {
 	ctx := context.Background()
-	received := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Millisecond)
+	received := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 	cases := []struct {
 		name   string
 		from   time.Time

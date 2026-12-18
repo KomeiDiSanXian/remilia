@@ -25,7 +25,7 @@ func testStatus(pending uint64) []runtime.AccountStatus {
 		Owned:          true,
 		Owner:          "node-a",
 		Epoch:          7,
-		LeaseExpires:   time.Now().Add(time.Minute),
+		LeaseExpires:   time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC),
 		Ready:          true,
 		Spool:          spool.Stats{Pending: pending},
 		Events:         runtime.Stats{Ingested: 10, Dispatched: 9, Handled: 8, HandlerErrors: 1, Effects: 7},
@@ -263,7 +263,7 @@ func TestNewKeepsLegacyVersionAlias(t *testing.T) {
 
 // TestHealthConfigReloadStatus 覆盖 /healthz 的 config_reload 字段。
 func TestHealthConfigReloadStatus(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	cfg := Config{
 		Node:     "node-a",
 		Addr:     "127.0.0.1:0",
@@ -320,7 +320,7 @@ func TestReloadErrorDoesNotAffectReadiness(t *testing.T) {
 
 func TestDoctorEndpoint(t *testing.T) {
 	passing := doctor.Report{
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC),
 		Node:        "node-a",
 		Version:     "test",
 		Summary:     doctor.Summary{Pass: 1},
@@ -329,7 +329,7 @@ func TestDoctorEndpoint(t *testing.T) {
 		}},
 	}
 	failing := doctor.Report{
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC),
 		Node:        "node-a",
 		Summary:     doctor.Summary{Fail: 1},
 		Checks: []doctor.Check{{

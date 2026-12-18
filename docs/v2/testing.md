@@ -96,6 +96,20 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 - `-shuffle=on` 是很好的基础，但不能替代资源隔离。
 - 避免直接修改被测对象私有字段来模拟时序；优先使用注入时钟、依赖或测试 Hook。确需内部测试时，必须说明不会掩盖真实行为。
 
+### 4.3 确定性测试基础设施与真实时间边界（#402）
+
+- **唯一命名空间**：`internal/testutil.UniqueName(t, prefix)` 组合清洗后的测试名、进程 PID、进程内原子序号与 `crypto/rand.Text()`，不依赖 `time.Now().UnixNano()`；Redis/etcd/文件集成测试使用它并通过 `t.Cleanup` 删除自己的前缀。
+- **可控时钟与 Hook**：`scheduler`（tick/after 注入）、`plugin`（host/leader 超时上下文与时钟/ticker）、`builtin/auditlog`/`messagelog`/`ratelimit`（retention/purge ticker 与触发信号）、`cmd/remilia`（reloader ticker/debounce）、`effect`/`effect/fileoutbox`（outbox 关闭/空闲/落盘 Hook）、`egress`（队列关闭信号、`HTTPConfig.Now`）、`qos`（`WithClock`/等待器注入）、`lease/redislease`（可选 `Config.WatchInterval` 与确定性过期）、`runtime`（ack 超时上下文、manager 时钟/ticker、drain 阶段信号）、`spool/wal`（测试用容量限制 setter）、`transport/telegram`（until_date 编码时钟）均通过默认生产语义不变的注入点验证时序；租约过期接管测试通过撤销 key/lease 而不是等待 TTL。
+- **负向并发断言**：`builtin/permission` 的 Grant/Revoke 持久化竞态测试通过包内 `persistGate` 信号量与 `testing/synctest` 的 `synctest.Wait()` 证明 Revoke 在 Grant 持久化期间阻塞，不使用负向 `time.Sleep`。
+- **全局状态恢复**：OTel provider 与 propagator、标准库 `log` 输出/flags、环境变量、`cmd/remilia` 版本变量等都在 `t.Cleanup` 中恢复，测试不依赖进程全局可变状态。
+- **明确保留的真实时间边界**（静态 grep 审计时逐项归类，禁止把短睡眠重新当作正确性判据）：
+  - 系统与故障测试的子进程阻塞/崩溃模拟（如 `time.Sleep(time.Hour)` 停放子进程）、外部 Redis/etcd 服务断连/恢复、网络分区、`chaos` 信号 kill 等待与外部服务就绪轮询。
+  - 等待异步组件完成的**条件轮询**（`waitFor`/`waitRuntimeCond` 等）只保留宽裕死锁保护（3–15 秒），断言条件本身基于可观察状态，不以轮询时长判定性能。
+  - 明确的运行时硬超时边界：WASM guest 死循环由 wazero `CallTimeout` 终止、updater Windows 重启脚本的子进程保活 sleep、故障测试子进程驻留；测试只验证错误分类与恢复结果，不断言耗时。
+  - `egress` 签名新鲜度测试通过 `HTTPConfig.Now` 注入固定时间，`VerifySignature` 边界测试使用固定时间，不读取墙上时钟作为夹具。
+
+CI 的 `Test` job 在 `Repeat deterministic timing tests (#402)` 步骤中以 `-count=20 -race -shuffle=on` 重复执行 scheduler、retention、reload、outbox、egress、limiter、runtime 与 Redis/etcd lease 的确定性计时测试集合。
+
 ## 5. 测试有效性验证
 
 “测试存在”不等于“测试有效”。对高风险测试必须额外思考：如果故意引入错误实现，测试会失败吗？
@@ -146,7 +160,7 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 
 CI 门禁落地（`.github/workflows/ci.yml`）：
 
-- **Linux 全量测试**：`Test` job 启动 Redis 7 与 etcd v3.5.20 service containers，通过 `scripts/run-go-test.mjs` 执行 `go test -count=1 -race -shuffle=on -p 4 -coverprofile=coverage.out -covermode=atomic -timeout 300s ./...`；随后 `scripts/check-test-quality.mjs --require-services` 校验覆盖率 profile 与测试证据，若 Redis/etcd 服务测试被跳过、测试结果含失败或无法解析事件则阻塞并列出跳过原因。该 job 还保留 pluginlint、版本检查、`go mod tidy` 检查和重复确定性测试（#333/#343），上传 `linux-test-evidence` artifact。
+- **Linux 全量测试**：`Test` job 启动 Redis 7 与 etcd v3.5.20 service containers，通过 `scripts/run-go-test.mjs` 执行 `go test -count=1 -race -shuffle=on -p 4 -coverprofile=coverage.out -covermode=atomic -timeout 300s ./...`；随后 `scripts/check-test-quality.mjs --require-services` 校验覆盖率 profile 与测试证据，若 Redis/etcd 服务测试被跳过、测试结果含失败或无法解析事件则阻塞并列出跳过原因。该 job 还保留 pluginlint、版本检查、`go mod tidy` 检查和重复确定性测试（#333/#343/#402），上传 `linux-test-evidence` artifact。
 - **Windows 矩阵**：`Test (Windows)` job 运行同一全量 `-race -shuffle=on -p 4` 测试集、pluginlint、transport conformance 与 #333 重复测试，并执行 Makefile Windows 构建与 `--version` 检查；失败时上传 `windows-test-logs`。Go 1.27 在 windows/amd64 支持 `-race`；GitHub Actions 的 Linux service containers 无法运行在 Windows runner 上，因此 Redis/etcd 集成测试在 Windows 上按约定跳过，由 Linux `Test` job 的 `--require-services` 保证真实执行。这是明确的矩阵例外（不是把跳过算作 Windows 通过）。
 - **其他必需 job**：`go vet`、`golangci-lint`、`Adapter conformance`（含 capability matrix 漂移检查）、`Release config`（Node 脚本检查与单元测试）、`Governance scripts`（PR/Issue 治理脚本测试）、`Makefile build checks`、`Local docker build` 与 `Build`（PR 与 push 均运行 `go build ./...` 及跨平台交叉编译）。
 - **格式门禁**：PR 的 `fmt` job 在 `go fmt`/`go fix` 产生差异时打印 diff 并退出 1；push 分支保留自动创建/更新 `auto/fmt-fix` PR 的修复流程。后续调整门禁必须保持或增强这些约束，不能静默删除或降级全量 `-race`。

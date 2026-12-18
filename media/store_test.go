@@ -246,7 +246,7 @@ func TestStoreGCEnforcesLimitsAfterConfigChange(t *testing.T) {
 	if stats := reopened.Stats(); stats.Entries != 3 {
 		t.Fatalf("entries before GC = %d", stats.Entries)
 	}
-	result, err := reopened.GC(ctx, time.Now())
+	result, err := reopened.GC(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestStoreGCRemovesOrphans(t *testing.T) {
 	if err := os.WriteFile(orphan, []byte("orphan"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	result, err := store.GC(ctx, time.Now())
+	result, err := store.GC(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}

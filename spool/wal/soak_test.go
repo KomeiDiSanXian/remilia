@@ -70,10 +70,8 @@ func TestWALSoakCompactionAndHistoryBounds(t *testing.T) {
 	if _, err := os.Stat(recentPath); err != nil {
 		t.Fatalf("recent history file removed: %v", err)
 	}
-	w.mu.Lock()
-	w.compactBytes = 4 << 10
-	w.maxBytes = 1 << 20
-	w.mu.Unlock()
+	w.setTestCompactBytes(4 << 10)
+	w.setTestMaxBytes(1 << 20)
 
 	const n = 96
 	for i := range n {
@@ -175,10 +173,8 @@ func TestWALSoakBacklogQuotaAndRecovery(t *testing.T) {
 	}
 	defer func() { _ = w.Close() }()
 	const limit = 32 << 10
-	w.mu.Lock()
-	w.maxBytes = limit
-	w.compactBytes = 1 << 30 // 禁用压缩，确保在配额边界观察 backlog
-	w.mu.Unlock()
+	w.setTestMaxBytes(limit)
+	w.setTestCompactBytes(1 << 30)
 
 	var receipts []transport.Receipt
 	hitQuota := false
@@ -228,9 +224,7 @@ func TestWALSoakBacklogQuotaAndRecovery(t *testing.T) {
 	}
 
 	// 提高配额并向已提交日志追加，确认配额拒绝后状态可恢复且 Seq 连续。
-	w.mu.Lock()
-	w.maxBytes = 2 << 20
-	w.mu.Unlock()
+	w.setTestMaxBytes(2 << 20)
 	after, err := w.Append(ctx, soakWALDelivery("after-recovery", 512, time.Time{}))
 	if err != nil {
 		t.Fatalf("Append after recovery: %v", err)

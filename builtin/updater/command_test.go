@@ -299,7 +299,7 @@ func TestStatusShowsVersionsAndPending(t *testing.T) {
 	inst := instAny.(*Plugin)
 	inst.setLastGood(context.Background(), "2.0.0")
 	if err := writePending(pendingPath(inst.dataDir), &PendingUpdate{
-		From: "2.0.0", To: "2.1.0", StartedAt: time.Now(), Attempts: 1,
+		From: "2.0.0", To: "2.1.0", StartedAt: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), Attempts: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}

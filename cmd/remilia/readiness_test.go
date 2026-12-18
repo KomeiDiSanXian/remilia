@@ -125,7 +125,7 @@ func TestRuntimeReadyzReflectsSourceHealthAndRecovery(t *testing.T) {
 		t.Fatalf("initial healthz = %d %s, want 200", status, body)
 	}
 
-	failedAt := time.Now().UTC().Add(-time.Second)
+	failedAt := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	src.setError(errors.New("telegram: api error 401: Unauthorized"), failedAt)
 	statuses := mgr.Status()
 	if len(statuses) != 1 || !statuses[0].Owned || statuses[0].Ready {

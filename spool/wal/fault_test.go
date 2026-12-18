@@ -269,9 +269,7 @@ func TestWALFaultCompactionFailureKeepsDurabilityAndLogReadable(t *testing.T) {
 			if _, err := w.Append(ctx, delivery("r2")); err != nil {
 				t.Fatalf("Append r2: %v", err)
 			}
-			w.mu.Lock()
-			w.compactBytes = 1
-			w.mu.Unlock()
+			w.setTestCompactBytes(1)
 			setWALHook(t, w, func(got string, _ int64) error {
 				if got == op {
 					return enospcErr
@@ -325,9 +323,7 @@ func TestWALFaultHistoryArchiveFailureAbortsCompaction(t *testing.T) {
 			if _, err := w.Append(ctx, fixedDelivery("r1", at)); err != nil {
 				t.Fatalf("Append r1: %v", err)
 			}
-			w.mu.Lock()
-			w.compactBytes = 1
-			w.mu.Unlock()
+			w.setTestCompactBytes(1)
 			setWALHook(t, w, func(got string, _ int64) error {
 				if got == op {
 					return enospcErr
@@ -364,9 +360,7 @@ func TestWALFaultHistoryArchiveFailureAbortsCompaction(t *testing.T) {
 			}
 
 			// 归档恢复后压缩可以回收日志，且历史仍恰好一条。
-			reopened.mu.Lock()
-			reopened.compactBytes = 1
-			reopened.mu.Unlock()
+			reopened.setTestCompactBytes(1)
 			if _, err := reopened.Append(ctx, fixedDelivery("r2", at.Add(time.Minute))); err != nil {
 				t.Fatalf("Append r2: %v", err)
 			}
@@ -407,9 +401,7 @@ func TestWALRepairsTornHistoryTailBeforeAppend(t *testing.T) {
 		t.Fatalf("OpenConfig: %v", err)
 	}
 	defer func() { _ = w.Close() }()
-	w.mu.Lock()
-	w.compactBytes = 1
-	w.mu.Unlock()
+	w.setTestCompactBytes(1)
 	if _, err := w.Append(ctx, fixedDelivery("r1", at)); err != nil {
 		t.Fatalf("Append r1: %v", err)
 	}
@@ -487,9 +479,7 @@ func TestWALCrashHelper(t *testing.T) {
 				t.Fatalf("Append %s: %v", r, err)
 			}
 		}
-		w.mu.Lock()
-		w.compactBytes = w.logBytes
-		w.mu.Unlock()
+		w.setTestCompactBytes(w.logBytes)
 		if err := w.Commit(ctx, "r1"); err != nil {
 			t.Fatalf("Commit r1: %v", err)
 		}
@@ -514,9 +504,7 @@ func TestWALCrashHelper(t *testing.T) {
 		if _, err := w.Append(ctx, delivery("r2")); err != nil {
 			t.Fatalf("Append r2: %v", err)
 		}
-		w.mu.Lock()
-		w.compactBytes = 1
-		w.mu.Unlock()
+		w.setTestCompactBytes(1)
 		setWALHook(t, w, func(op string, _ int64) error {
 			if op == "compact.rename_new" {
 				signalCrashReady(t, ready)
@@ -539,9 +527,7 @@ func TestWALCrashHelper(t *testing.T) {
 		if _, err := w.Append(ctx, delivery("r2")); err != nil {
 			t.Fatalf("Append r2: %v", err)
 		}
-		w.mu.Lock()
-		w.compactBytes = 1
-		w.mu.Unlock()
+		w.setTestCompactBytes(1)
 		setWALHook(t, w, func(op string, _ int64) error {
 			if op == "history.sync" {
 				signalCrashReady(t, ready)
@@ -792,9 +778,7 @@ func TestWALPortableCrashDuringHistoryArchiveRecovers(t *testing.T) {
 		}
 	}
 	// 恢复后继续提交触发压缩，日志与归档可读且不重复。
-	w.mu.Lock()
-	w.compactBytes = 1
-	w.mu.Unlock()
+	w.setTestCompactBytes(1)
 	if err := w.Commit(ctx, "r2"); err != nil {
 		t.Fatalf("Commit r2: %v", err)
 	}

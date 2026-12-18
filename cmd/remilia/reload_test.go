@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,15 +56,23 @@ func discardLogger() *slog.Logger {
 
 // loggingRecorder 记录被应用的 logging 配置，并可注入失败。
 type loggingRecorder struct {
-	mu      sync.Mutex
-	applied []LoggingConfig
-	failOn  string
+	mu        sync.Mutex
+	applied   []LoggingConfig
+	failOn    string
+	appliedCh chan struct{}
 }
 
 func (r *loggingRecorder) apply(cfg *Config) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.applied = append(r.applied, cfg.Logging)
+	ch := r.appliedCh
+	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	if r.failOn != "" && cfg.Logging.Level == r.failOn {
 		return fmt.Errorf("injected failure for level %s", cfg.Logging.Level)
 	}
@@ -319,40 +328,65 @@ func TestConfigReloaderWatcherAppliesFileChange(t *testing.T) {
 
 // sequenceReader 按顺序返回预置内容，之后重复最后一项，用于确定性防抖测试。
 type sequenceReader struct {
-	mu     sync.Mutex
-	values [][]byte
-	index  int
+	mu         sync.Mutex
+	values     [][]byte
+	index      int
+	readSignal chan struct{}
 }
 
 func (s *sequenceReader) read(string) ([]byte, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var value []byte
 	if len(s.values) == 0 {
+		s.mu.Unlock()
 		return nil, os.ErrNotExist
 	}
 	if s.index < len(s.values)-1 {
-		value := s.values[s.index]
+		value = s.values[s.index]
 		s.index++
-		return value, nil
+	} else {
+		value = s.values[len(s.values)-1]
 	}
-	return s.values[len(s.values)-1], nil
+	signal := s.readSignal
+	s.mu.Unlock()
+	if signal != nil {
+		select {
+		case signal <- struct{}{}:
+		default:
+		}
+	}
+	return value, nil
 }
 
 // TestConfigReloaderDebouncesRapidWrites 确认防抖窗口内只应用最终内容。
 func TestConfigReloaderDebouncesRapidWrites(t *testing.T) {
 	first := reloadConfigBody("debug", "text")
 	second := reloadConfigBody("warn", "json")
-	reader := &sequenceReader{values: [][]byte{first, second}}
-	rec := &loggingRecorder{}
+	ticks := make(chan time.Time)
+	var stopOnce sync.Once
+	stopped := make(chan struct{})
+	reader := &sequenceReader{values: [][]byte{first, second}, readSignal: make(chan struct{}, 16)}
+	rec := &loggingRecorder{appliedCh: make(chan struct{}, 4)}
 	r, err := newConfigReloader(reloadOptions{
 		Enabled:  true,
 		Path:     "config.yaml",
-		Interval: 5 * time.Millisecond,
-		Debounce: 20 * time.Millisecond,
+		Interval: time.Hour,
+		Debounce: time.Hour,
 		Logger:   discardLogger(),
 		Initial:  parseBody(t, first),
 		Apply:    rec.apply,
 		ReadFile: reader.read,
+		NewTicker: func(time.Duration) (<-chan time.Time, func()) {
+			return ticks, func() { stopOnce.Do(func() { close(stopped) }) }
+		},
+		WaitDebounce: func(ctx context.Context, _ time.Duration) bool {
+			select {
+			case <-ctx.Done():
+				return false
+			default:
+				return true
+			}
+		},
 	})
 	if err != nil {
 		t.Fatalf("newConfigReloader: %v", err)
@@ -361,20 +395,44 @@ func TestConfigReloaderDebouncesRapidWrites(t *testing.T) {
 	r.Start(ctx)
 	defer r.Close()
 
-	waitFor(t, 3*time.Second, func() bool { return rec.count() >= 1 })
-	// 再等几个轮询周期，确认中途内容没有被单独应用。
-	time.Sleep(50 * time.Millisecond)
+	sendTick := func() {
+		t.Helper()
+		select {
+		case ticks <- time.Time{}:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watcher did not receive tick (deadlock guard)")
+		}
+	}
+	// 第一次轮询读取 first，settle 再读到 second，第二轮 settle 稳定后应用 second。
+	sendTick()
+	select {
+	case <-rec.appliedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rapid writes were not applied (deadlock guard)")
+	}
 	if rec.count() != 1 {
-		t.Fatalf("rapid writes applied %d times, want 1", rec.count())
+		t.Fatalf("apply count after rapid writes = %d, want 1", rec.count())
 	}
 	if got := rec.last(); got.Level != "warn" || got.Format != "json" {
 		t.Fatalf("applied logging = %+v, want final content", got)
+	}
+	// 第二次 tick 读取相同内容不得再次应用；第三次 tick 阻塞确认上一轮已完成。
+	sendTick()
+	select {
+	case <-reader.readSignal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not read stable content")
+	}
+	sendTick()
+	if rec.count() != 1 {
+		t.Fatalf("rapid writes applied %d times, want 1", rec.count())
 	}
 }
 
 func TestConfigReloaderDisabledIsNoop(t *testing.T) {
 	reader := &sequenceReader{values: [][]byte{reloadConfigBody("debug", "text")}}
 	rec := &loggingRecorder{}
+	var tickerCreated atomic.Int32
 	r, err := newConfigReloader(reloadOptions{
 		Enabled:  false,
 		Path:     "config.yaml",
@@ -382,6 +440,11 @@ func TestConfigReloaderDisabledIsNoop(t *testing.T) {
 		Logger:   discardLogger(),
 		Apply:    rec.apply,
 		ReadFile: reader.read,
+		NewTicker: func(time.Duration) (<-chan time.Time, func()) {
+			tickerCreated.Add(1)
+			ticks := make(chan time.Time)
+			return ticks, func() {}
+		},
 	})
 	if err != nil {
 		t.Fatalf("newConfigReloader: %v", err)
@@ -389,7 +452,9 @@ func TestConfigReloaderDisabledIsNoop(t *testing.T) {
 	r.Start(context.Background())
 	defer r.Close()
 
-	time.Sleep(50 * time.Millisecond)
+	if got := tickerCreated.Load(); got != 0 {
+		t.Fatalf("disabled reloader started %d tickers, want 0", got)
+	}
 	if rec.count() != 0 {
 		t.Fatalf("disabled reloader applied %d changes", rec.count())
 	}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,7 +118,7 @@ func (f *fakeWrites) install(cfg *Config) {
 		if ref.Job == "busy" {
 			return JobState{}, Conflictf("job %q is already running", ref.Job)
 		}
-		state := JobState{Name: ref.Job, Kind: "every", Next: time.Now().Add(time.Minute)}
+		state := JobState{Name: ref.Job, Kind: "every", Next: time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)}
 		if action == JobCancel {
 			state.Removed = true
 			state.Canceled = true
@@ -458,7 +459,7 @@ func TestIdempotencyStoresFailuresAndSurvivesRestart(t *testing.T) {
 }
 
 func TestIdempotencyExpires(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
 	store := newMemoryIdempotencyStore(time.Minute, func() time.Time { return now })
 	var calls atomic.Int32
 	cfg := writeTestConfig()
@@ -483,13 +484,20 @@ func TestIdempotencyExpires(t *testing.T) {
 
 func TestIdempotencyConcurrentReuse(t *testing.T) {
 	var calls atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 	_, base := setupWriteServer(t, func(cfg *Config) {
 		cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
-			time.Sleep(20 * time.Millisecond)
-			calls.Add(1)
+			if calls.Add(1) == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			}
 			return PluginState{Name: "ping", Enabled: true, Loaded: true}, nil
 		}
 	})
+	t.Cleanup(release)
 	const workers = 8
 	type outcome struct {
 		status int
@@ -497,24 +505,45 @@ func TestIdempotencyConcurrentReuse(t *testing.T) {
 	}
 	results := make(chan outcome, workers)
 	endpoint := base + "/api/v1/plugins/ping/reload?account=default/onebot/10001"
-	for range workers {
+	send := func() {
+		req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+		if err != nil {
+			results <- outcome{err: err}
+			return
+		}
+		req.Header.Set(HeaderIdempotencyKey, "same-key")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			results <- outcome{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		results <- outcome{status: resp.StatusCode}
+	}
+	go send()
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first mutation did not start (deadlock guard)")
+	}
+	start := make(chan struct{})
+	var startOnce sync.Once
+	launch := func() { startOnce.Do(func() { close(start) }) }
+	t.Cleanup(launch)
+	launched := make(chan struct{}, workers-1)
+	for range workers - 1 {
 		go func() {
-			req, err := http.NewRequest(http.MethodPost, endpoint, nil)
-			if err != nil {
-				results <- outcome{err: err}
-				return
-			}
-			req.Header.Set(HeaderIdempotencyKey, "same-key")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				results <- outcome{err: err}
-				return
-			}
-			defer resp.Body.Close()
-			_, _ = io.Copy(io.Discard, resp.Body)
-			results <- outcome{status: resp.StatusCode}
+			launched <- struct{}{}
+			<-start
+			send()
 		}()
 	}
+	for range workers - 1 {
+		<-launched
+	}
+	launch()
+	release()
 	for i := range workers {
 		result := <-results
 		if result.err != nil {

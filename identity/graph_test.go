@@ -259,6 +259,7 @@ func TestGraphPersistenceAcrossReopen(t *testing.T) {
 	}
 	user := mustLink(t, NewHub(first).Graph("t"), "t", "", testLink("qq", "10001", "111"))
 
+	// filestore 无长驻句柄/Close；重新打开同一目录验证持久化恢复。
 	second, err := filestore.Open(filestore.Config{Dir: dir})
 	if err != nil {
 		t.Fatalf("filestore.Open second: %v", err)
@@ -391,7 +392,8 @@ func TestLinkCodeRedeemAndSingleUse(t *testing.T) {
 	if _, err := g.RedeemLinkCode(ctx, "t", redeemer, code.Code); !errors.Is(err, ErrInvalidCode) {
 		t.Fatalf("second redeem err = %v, want ErrInvalidCode", err)
 	}
-	if _, err := (&StoreGraph{store: state.NewMemory(), tenant: "t", now: time.Now}).RedeemLinkCode(ctx, "t", redeemer, "SHORT"); !errors.Is(err, ErrInvalidCode) {
+	fixedNow := func() time.Time { return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) }
+	if _, err := (&StoreGraph{store: state.NewMemory(), tenant: "t", now: fixedNow}).RedeemLinkCode(ctx, "t", redeemer, "SHORT"); !errors.Is(err, ErrInvalidCode) {
 		t.Fatalf("malformed code err = %v", err)
 	}
 }
