@@ -12,17 +12,24 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 )
 
-// TestFairSchedulingNoisyShardDoesNotStarve 覆盖 #241/#210：一个巨大积压的
+// TestFairSchedulingNoisyShardDoesNotStarve 覆盖 #241/#210/#343：一个巨大积压的
 // noisy shard 不能把其他 shard 推迟到整个积压之后。两个 shard 等权时，
-// quiet 的每一轮之间 noisy 只应获得常数轮次。
+// quiet 必须在其首次可调度后的 SWRR 上界内被选中，且 quiet 各轮之间 noisy
+// 只应获得常数轮次。
 //
 // 用 onTurn 观察调度选择，并在第一条 noisy Send 中阻塞 worker：quiet 入队期间
-// 不会产生任何轮次，避免把“入队窗口内的 noisy 发送”误算成饥饿。
+// 不会产生任何轮次，避免把“入队窗口内的 noisy 发送”误算成饥饿。所有断言只基于
+// onTurn 序列，不依赖入队耗时或发送计数。
 func TestFairSchedulingNoisyShardDoesNotStarve(t *testing.T) {
 	const (
-		noisyBacklog    = 30
-		quietRecords    = 3
-		maxNoisyBetween = 6 // 等权双 shard 约 1:1；给发现/边界留余量
+		noisyBacklog = 30
+		quietRecords = 3
+		// 等权双 shard 的 SWRR 上界为 sum(weights)=2。序列中的第 1 个 noisy
+		// 轮次是测试主动阻塞在 Send 中的预热轮次（早于 quiet 入队）；quiet 首次
+		// 可调度后在最多 2 次选择内必被选中，因此 quiet 首次出现下标最迟为 2。
+		maxFirstQuietTurn = 2
+		// quiet 的 3 轮之间理想为 1:1 交替（2 个 noisy 轮次）；常数 6 留余量。
+		maxNoisyBetween = 6
 	)
 	turns := make(chan string, 256)
 	firstSend := make(chan struct{})
@@ -66,26 +73,49 @@ func TestFairSchedulingNoisyShardDoesNotStarve(t *testing.T) {
 	enqueueN("quiet", quietRecords)
 	close(release)
 
-	quietTurns, noisyBetween := 0, 0
-	started := false
+	var seq []string
+	quietTurns := 0
 	deadline := time.After(5 * time.Second)
 	for quietTurns < quietRecords {
 		select {
 		case name := <-turns:
+			seq = append(seq, name)
 			if name == "quiet" {
-				started = true
 				quietTurns++
-				continue
-			}
-			if started {
-				noisyBetween++
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for quiet turns; got %d/%d", quietTurns, quietRecords)
+			t.Fatalf("timed out waiting for quiet turns; got %d/%d, turns=%v", quietTurns, quietRecords, seq)
+		}
+	}
+
+	firstQuiet, lastQuiet := -1, -1
+	for i, name := range seq {
+		switch name {
+		case "quiet":
+			if firstQuiet < 0 {
+				firstQuiet = i
+			}
+			lastQuiet = i
+		case "noisy":
+		default:
+			t.Fatalf("unexpected shard turn %q (turns=%v)", name, seq)
+		}
+	}
+	if firstQuiet < 0 {
+		t.Fatalf("no quiet turn observed (turns=%v)", seq)
+	}
+	// quiet 入队前的预热 noisy 轮次已计入下标；quiet 首次出现仍必须在 SWRR 上界内。
+	if firstQuiet > maxFirstQuietTurn {
+		t.Fatalf("quiet first selected at turn %d, SWRR bound is %d (turns=%v)", firstQuiet, maxFirstQuietTurn, seq)
+	}
+	noisyBetween := 0
+	for _, name := range seq[firstQuiet+1 : lastQuiet] {
+		if name == "noisy" {
+			noisyBetween++
 		}
 	}
 	if noisyBetween > maxNoisyBetween {
-		t.Fatalf("noisy was selected %d times between quiet turns, bound is %d", noisyBetween, maxNoisyBetween)
+		t.Fatalf("noisy was selected %d times between quiet turns, bound is %d (turns=%v)", noisyBetween, maxNoisyBetween, seq)
 	}
 }
 
