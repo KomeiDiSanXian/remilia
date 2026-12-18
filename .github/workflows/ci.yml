@@ -149,6 +149,8 @@ jobs:
           check-latest: true
       - name: Format check
         run: test -z "$(gofmt -l .)"
+      - name: Build version check
+        run: go test ./cmd/remilia -run 'TestMakefileVersionDoesNotUseV1Tags|TestBuildVersionNeverReportsV1' -v
       - name: Plugin lint
         run: go run ./tools/pluginlint -lockfile plugin.lock ./builtin/... ./plugin
       - name: Download dependencies
@@ -195,6 +197,20 @@ jobs:
           }
           if ($null -eq $code) { $code = 1 }
           exit $code
+      - name: Makefile build (Windows)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command make -ErrorAction SilentlyContinue)) {
+            choco install make -y --no-progress
+            $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:Path
+          }
+          make --no-print-directory print-version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          make build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .\bin\remilia.exe)) { Write-Error 'bin/remilia.exe missing'; exit 1 }
+          & .\bin\remilia.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload Windows test logs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -214,7 +230,7 @@ jobs:
           node --check scripts/release-notes.mjs
           node --check scripts/check-release-tags.mjs
       - name: Test release scripts
-        run: node --test scripts/release-lib.test.mjs
+        run: node --test scripts/release-lib.test.mjs scripts/check-release-tags.test.mjs
       - name: Validate version.json
         run: |
           node -e "const v=require('./version.json'); if (!/^2\\.\\d+\\.\\d+$/.test(v.framework)) throw new Error('version.json framework must be 2.x.y'); if (!/^2\\.\\d+\\.\\d+$/.test(v.distribution)) throw new Error('version.json distribution must be 2.x.y')"
@@ -232,6 +248,50 @@ jobs:
           node --check scripts/check-issue-closure.mjs
           node --test scripts/pr-governance.test.mjs
           node --test scripts/issue-closure.test.mjs
+
+  makefile:
+    name: Makefile build checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Version detection is quiet and side-effect free
+        run: |
+          set -euo pipefail
+          err="$(mktemp)"
+          make clean 2>"$err"
+          test ! -s "$err" || { cat "$err"; exit 1; }
+          make -n build 2>"$err"
+          test ! -s "$err" || { cat "$err"; exit 1; }
+          make build
+          make build
+          test ! -e NUL
+          test -z "$(git status --porcelain)" || { git status --short; exit 1; }
+          versions="$(make --no-print-directory print-version)"
+          echo "$versions"
+          echo "$versions" | grep -q '^distribution='
+          echo "$versions" | grep -q '^framework='
+          if echo "$versions" | grep -Eq '=(v?1\.)'; then echo "v1 version leaked"; exit 1; fi
+          ./bin/remilia --version
+      - name: Docker build config paths check
+        run: node --test scripts/docker-build-config.test.mjs
+
+  docker-build:
+    name: Local docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Build local image with Makefile docker-build
+        run: make docker-build
 
   build:
     name: Build

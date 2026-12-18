@@ -34,8 +34,9 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          # workflow_dispatch dry runs may name a tag that does not exist yet.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.ref_name }}
+          # workflow_dispatch dry runs may name a tag that does not exist yet and use the
+          # dispatched branch; publish dispatches must validate the requested tag ref.
+          ref: ${{ github.event_name == 'push' && github.ref_name || (inputs.dry_run == true && github.ref || inputs.tag) }}
 
       - name: Guard framework tag
         env:

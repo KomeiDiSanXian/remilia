@@ -62,11 +62,12 @@ type Summary struct {
 
 // Report 是 doctor 的稳定 JSON 报告。
 type Report struct {
-	GeneratedAt time.Time `json:"generated_at"`
-	Node        string    `json:"node"`
-	Version     string    `json:"version,omitempty"`
-	Summary     Summary   `json:"summary"`
-	Checks      []Check   `json:"checks"`
+	GeneratedAt      time.Time `json:"generated_at"`
+	Node             string    `json:"node"`
+	Version          string    `json:"version,omitempty"`
+	FrameworkVersion string    `json:"framework_version,omitempty"`
+	Summary          Summary   `json:"summary"`
+	Checks           []Check   `json:"checks"`
 }
 
 // Failed 报告是否存在失败项。
@@ -79,6 +80,8 @@ func (r Report) Failed() bool { return r.Summary.Fail > 0 }
 type Input struct {
 	// Version 是 distribution 版本（ldflags 注入，可为空）。
 	Version string
+	// FrameworkVersion 是 framework 版本（v2.x.y，ldflags 注入；为空则省略）。
+	FrameworkVersion string
 	// Node 是节点标识；为空时回退到 Config.Node 或主机名。
 	Node string
 	// ConfigPath 是原始配置文件路径，用于扫描环境变量引用。
@@ -232,10 +235,11 @@ func Run(ctx context.Context, in Input) Report {
 	}
 	s := newSession(in)
 	report := Report{
-		GeneratedAt: s.now().UTC(),
-		Node:        s.node,
-		Version:     in.Version,
-		Checks:      make([]Check, 0, len(s.checks())),
+		GeneratedAt:      s.now().UTC(),
+		Node:             s.node,
+		Version:          in.Version,
+		FrameworkVersion: in.FrameworkVersion,
+		Checks:           make([]Check, 0, len(s.checks())),
 	}
 	for _, spec := range s.checks() {
 		check := s.runCheck(ctx, spec.name, spec.fn)
@@ -244,6 +248,7 @@ func Run(ctx context.Context, in Input) Report {
 	}
 	report.Node = s.red.redact(report.Node)
 	report.Version = s.red.redact(report.Version)
+	report.FrameworkVersion = s.red.redact(report.FrameworkVersion)
 	report.Summary = summarize(report.Checks)
 	return report
 }

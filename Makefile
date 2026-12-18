@@ -1,13 +1,25 @@
-.PHONY: all build build-dlq test test-short conformance matrix lint clean tidy fmt vet docker-build run check release-check help
+.PHONY: all build build-dlq build-import build-replay test test-short conformance matrix lint clean tidy fmt vet docker-build docker-binary run check release-check print-version help
 
 APP_NAME              ?= remilia
-RAW_VERSION           ?= $(shell git describe --tags --match "remilia-v*" --always --dirty)
-RAW_FRAMEWORK_VERSION ?= $(shell git describe --tags --match "v2.*" --abbrev=0)
-VERSION               ?= $(if $(RAW_VERSION),$(patsubst remilia-v%,%,$(RAW_VERSION)),dev)
-FRAMEWORK_VERSION     ?= $(if $(RAW_FRAMEWORK_VERSION),$(RAW_FRAMEWORK_VERSION),dev)
-GIT_COMMIT            ?= $(shell git rev-parse --short HEAD 2>NUL || echo "unknown")
-BUILD_TIME            ?= $(shell powershell -Command "Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ'" 2>NUL || date -u +%Y-%m-%dT%H:%M:%SZ)
-LDFLAGS               := -s -w \
+
+# 版本号只从 v2 版本线 tag 派生（#257）；没有匹配 tag 时显式回落到 dev（#387）。
+# 使用 `git tag --list` 而不是 `git describe`，缺失 tag 时不会向 stderr 打印 fatal；
+# 变量是递归求值，`make clean`/`help` 不会触发版本探测，也无需平台相关的重定向语法。
+DIST_TAG              ?= $(firstword $(shell git tag --list "remilia-v2*" --sort=-version:refname))
+FRAMEWORK_TAG         ?= $(firstword $(shell git tag --list "v2.*" --sort=-version:refname))
+VERSION               ?= $(if $(DIST_TAG),$(patsubst remilia-v%,%,$(DIST_TAG)),$(if $(FRAMEWORK_TAG),$(patsubst v%,%,$(FRAMEWORK_TAG)),dev))
+FRAMEWORK_VERSION     ?= $(if $(FRAMEWORK_TAG),$(FRAMEWORK_TAG),dev)
+GIT_COMMIT            ?= $(if $(shell git rev-parse --verify --quiet --short HEAD),$(shell git rev-parse --verify --quiet --short HEAD),unknown)
+ifeq ($(OS),Windows_NT)
+BIN_SUFFIX            := .exe
+BUILD_TIME            ?= $(shell powershell -NoProfile -Command "Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ'")
+else
+BIN_SUFFIX            :=
+BUILD_TIME            ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+endif
+
+# #257：同时注入 distribution/framework 两条版本线，并保留 legacy main.version 兼容字段。
+LDFLAGS                = -s -w \
 	-X main.version=$(VERSION) \
 	-X main.distributionVersion=$(VERSION) \
 	-X main.frameworkVersion=$(FRAMEWORK_VERSION) \
@@ -15,14 +27,8 @@ LDFLAGS               := -s -w \
 	-X main.date=$(BUILD_TIME)
 
 CGO_ENABLED ?= 0
+export CGO_ENABLED
 GO          ?= go
-ifeq ($(OS),Windows_NT)
-BIN_SUFFIX  := .exe
-GO_BUILD    := set CGO_ENABLED=$(CGO_ENABLED) && $(GO) build -trimpath -ldflags="$(LDFLAGS)"
-else
-BIN_SUFFIX  :=
-GO_BUILD    := CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)"
-endif
 
 help:
 	@echo "Usage:"
@@ -30,6 +36,7 @@ help:
 	@echo "  make build-dlq    - Build bin/remilia-dlq"
 	@echo "  make build-import - Build bin/remilia-import (v1 permission/ACL import)"
 	@echo "  make build-replay - Build bin/remilia-replay (offline spool replay)"
+	@echo "  make print-version - Print derived distribution/framework versions (fallback: dev)"
 	@echo "  make test         - Run tests with race detection"
 	@echo "  make test-short   - Run tests without -race (faster)"
 	@echo "  make conformance  - Run the transport adapter conformance suite"
@@ -45,17 +52,22 @@ help:
 
 all: tidy fmt vet test build
 
+# print-version 不依赖其它目标，供测试和发布前检查确认两条版本线的显式回落值。
+print-version:
+	@echo distribution=$(VERSION)
+	@echo framework=$(FRAMEWORK_VERSION)
+
 build:
-	$(GO_BUILD) -o bin/$(APP_NAME)$(BIN_SUFFIX) ./cmd/remilia
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/$(APP_NAME)$(BIN_SUFFIX) ./cmd/remilia
 
 build-dlq:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-dlq$(BIN_SUFFIX) ./cmd/remilia-dlq
+	$(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-dlq$(BIN_SUFFIX) ./cmd/remilia-dlq
 
 build-import:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-import$(BIN_SUFFIX) ./cmd/remilia-import
+	$(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-import$(BIN_SUFFIX) ./cmd/remilia-import
 
 build-replay:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-replay$(BIN_SUFFIX) ./cmd/remilia-replay
+	$(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-replay$(BIN_SUFFIX) ./cmd/remilia-replay
 
 test:
 	$(GO) test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...
@@ -85,10 +97,15 @@ tidy:
 check: build
 	./bin/$(APP_NAME)$(BIN_SUFFIX) --config=config.v2.yaml --check
 
+# #384：本地镜像上下文布局与 dockers_v2 保持一致（<ctx>/<platform>/remilia），
+# 构建上下文固定为 build/，其下的 build/linux/amd64/remilia 不被根 .dockerignore 排除。
+# 通过递归 make 的命令行变量导出 GOOS/GOARCH/CGO_ENABLED，兼容 cmd 与 POSIX shell。
 docker-build:
-	mkdir -p dist/linux/amd64
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o dist/linux/amd64/remilia ./cmd/remilia
-	docker build --build-arg TARGETPLATFORM=linux/amd64 -t remilia:dev .
+	$(MAKE) --no-print-directory docker-binary GOOS=linux GOARCH=amd64 CGO_ENABLED=0
+	docker build -f Dockerfile --build-arg TARGETPLATFORM=linux/amd64 -t remilia:dev build
+
+docker-binary:
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o build/linux/amd64/remilia ./cmd/remilia
 
 run:
 	$(GO) run ./cmd/remilia --config=config.v2.yaml
@@ -101,8 +118,4 @@ endif
 
 clean:
 	@echo "Cleaning..."
-ifeq ($(OS),Windows_NT)
-	@if exist bin rmdir /s /q bin
-else
-	@rm -rf bin
-endif
+	@git clean -fdqX -- bin build

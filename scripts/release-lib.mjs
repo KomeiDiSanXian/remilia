@@ -245,6 +245,71 @@ function headingMatches(title, info) {
   )
 }
 
+// headingVersions 提取组合标题中的 distribution / framework 版本 token。
+function headingVersions(title) {
+  const version = '(\\d+\\.\\d+\\.\\d+(?:-(?:beta|rc)\\.\\d+)?)(?![0-9A-Za-z.-])'
+  const distribution = new RegExp(`(?:^|\\b)remilia[-\\s]+v?${version}`, 'i').exec(title)
+  const framework =
+    new RegExp(`(?:^|\\b)framework[-\\s]+v?${version}`, 'i').exec(title) ||
+    new RegExp(`^v?${version}`, 'i').exec(title.trim())
+  return {
+    distribution: distribution?.[1] ?? '',
+    framework: framework?.[1] ?? '',
+  }
+}
+
+// matchScore 对匹配到的标题排序：#355 中 framework tag 必须优先选择
+// distribution 版本与 framework 版本一致的原始段落，不能被后续
+// remilia-v2.0.x / framework v2.0.0 的补丁段落抢走。
+function matchScore(title, info) {
+  const tokens = headingVersions(title)
+  if (info.kind === 'distribution') {
+    return tokens.distribution === info.fullVersion ? 2 : 1
+  }
+  if (info.kind === 'framework') {
+    if (tokens.distribution === info.fullVersion) return 3
+    if (!tokens.distribution) return 2
+    return 1
+  }
+  return 1
+}
+
+// isFrameworkOwnedPath 判断 distribution preflight 必须校验的 framework 代码路径。
+// docs、CHANGELOG、CI、Makefile、部署示例等 distribution/文档变更不阻塞 distribution tag。
+export function isFrameworkOwnedPath(file) {
+  const path = String(file ?? '').replaceAll('\\', '/').replace(/^\.\//, '')
+  if (!path) return false
+  const nonFrameworkDirs = [
+    'builtin/',
+    'cmd/',
+    'docs/',
+    'site/',
+    'deploy/',
+    '.github/',
+    'scripts/',
+    '.serena/',
+  ]
+  if (nonFrameworkDirs.some((prefix) => path.startsWith(prefix))) return false
+  const nonFrameworkRoot = new Set([
+    '.dockerignore',
+    '.gitattributes',
+    '.gitignore',
+    '.golangci.yml',
+    'CHANGELOG.md',
+    'Dockerfile',
+    'LICENSE',
+    'Makefile',
+    'README.md',
+    'codecov.yml',
+    'config.example.yaml',
+    'mkdocs.yml',
+    'plugin.lock',
+    'requirements-docs.txt',
+    'version.json',
+  ])
+  return !nonFrameworkRoot.has(path)
+}
+
 function previousTag(headings, info) {
   for (const { title } of headings) {
     if (info.kind === 'distribution') {
@@ -282,8 +347,12 @@ export function selectSection(markdown, tag, { repoUrl = REPO_URL } = {}) {
 
   const { lines, headings } = parseChangelog(markdown)
   const matches = headings
-    .map((heading, position) => ({ heading, position, match: headingMatches(heading.title, info) }))
-    .filter((item) => item.match)
+    .map((heading, position) => ({
+      heading,
+      position,
+      score: headingMatches(heading.title, info) ? matchScore(heading.title, info) : 0,
+    }))
+    .filter((item) => item.score > 0)
   if (matches.length === 0) {
     throw sectionError(
       `CHANGELOG.md has no section for ${tag}; expected "## ${info.tag} ..." or a matching ` +
@@ -293,12 +362,14 @@ export function selectSection(markdown, tag, { repoUrl = REPO_URL } = {}) {
   }
 
   const released = (item) => !/^unreleased\b/i.test(item.heading.title)
-  const exact = matches.filter(({ heading }) =>
+  const bestScore = Math.max(...matches.map((item) => item.score))
+  const best = matches.filter((item) => item.score === bestScore)
+  const exact = best.filter(({ heading }) =>
     heading.title.toLowerCase().startsWith(info.tag.toLowerCase()),
   )
-  // 优先已发布的同名标题，其次才是仍标记 Unreleased 的待发布段落。
+  // 优先匹配度最高的已发布标题，其次同名标题，再到 Unreleased 段落。
   const chosen =
-    exact.find(released) ?? exact[0] ?? matches.find(released) ?? matches[0]
+    exact.find(released) ?? exact[0] ?? best.find(released) ?? best[0]
 
   const start = chosen.heading.index
   const end =

@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 import {
   classifyTag,
   githubOutputLines,
+  isFrameworkOwnedPath,
   nightlyVersion,
   resolveFrameworkTag,
   selectLatestFrameworkTag,
@@ -251,16 +252,12 @@ if (framework) {
     if (!tagExists(framework.frameworkTag)) {
       fail(`framework tag ${framework.frameworkTag} does not exist locally`, 4)
     }
-    try {
-      git([
-        'diff',
-        '--quiet',
-        `${framework.frameworkTag}..HEAD`,
-        '--',
-        ':!builtin',
-        ':!cmd',
-      ])
-    } catch {
+    const changed = git(['diff', '--name-only', `${framework.frameworkTag}..HEAD`])
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const frameworkChanged = changed.filter(isFrameworkOwnedPath)
+    if (frameworkChanged.length > 0) {
       let stat = ''
       try {
         stat = git([
@@ -268,8 +265,7 @@ if (framework) {
           '--stat',
           `${framework.frameworkTag}..HEAD`,
           '--',
-          ':!builtin',
-          ':!cmd',
+          ...frameworkChanged,
         ])
       } catch {
         // 差异统计只是诊断信息，失败时保留空字符串。

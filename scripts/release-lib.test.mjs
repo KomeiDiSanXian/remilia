@@ -164,6 +164,33 @@ test('selectSection picks framework section from combined heading', () => {
   assert.equal(notes.previousTag, '')
 })
 
+// #355：framework release notes 必须选择版本完全匹配的原始段落，
+// 不能被文件顺序在前的后续 distribution patch 段落抢走。
+test('selectSection prefers exact framework/distribution match over backfilled patch', () => {
+  const markdown = `# Changelog
+
+## remilia v2.0.2 / framework v2.0.0 (2026-12-10)
+
+- backfilled patch body
+
+## remilia v2.0.0 / framework v2.0.0 (2026-12-01)
+
+- original framework body
+`
+  assert.equal(selectSection(markdown, 'v2.0.0').body, '- original framework body')
+  assert.equal(selectSection(markdown, 'remilia-v2.0.2').body, '- backfilled patch body')
+})
+
+test('selectSection falls back to a matching framework token when no exact section exists', () => {
+  const markdown = `# Changelog
+
+## remilia v2.0.2 / framework v2.0.0 (2026-12-10)
+
+- backfilled patch body
+`
+  assert.equal(selectSection(markdown, 'v2.0.0').body, '- backfilled patch body')
+})
+
 test('selectSection does not match another version prefix', () => {
   assert.throws(() => selectSection(changelog, 'remilia-v2.0.10'), /no section/)
   assert.throws(() => selectSection(changelog, 'remilia-v2.0.0-rc.1'), /no section/)

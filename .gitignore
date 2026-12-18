@@ -53,4 +53,5 @@ logs/
 # GoReleaser / 构建产物
 /dist/
 /bin/
+/build/
 /perf-out/
