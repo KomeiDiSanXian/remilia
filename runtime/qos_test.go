@@ -178,7 +178,7 @@ func TestRuntimeQuotaReject(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for quotaErrs.Load() < 2 && time.Now().Before(deadline) {
+	for (quotaErrs.Load() < 2 || handled.Load() < 1) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if quotaErrs.Load() < 2 {
