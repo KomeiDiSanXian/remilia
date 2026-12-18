@@ -117,7 +117,11 @@ func TestSetupEnabledRequiresEndpoint(t *testing.T) {
 
 func TestSetupEnabledInstallsProvider(t *testing.T) {
 	prev := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	prevPropagator := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		otel.SetTextMapPropagator(prevPropagator)
+	})
 
 	shutdown, err := Setup(context.Background(), Config{
 		Enabled:     true,

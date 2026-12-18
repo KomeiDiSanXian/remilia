@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -23,41 +24,51 @@ import (
 const defaultOut = "docs/notes/44-capability-matrix.md"
 
 func main() {
-	out := flag.String("out", defaultOut, "输出文件；- 表示 stdout")
-	check := flag.Bool("check", false, "只校验目标文件是否与生成结果一致")
-	flag.Parse()
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run 是可测试的 CLI 入口，返回进程退出码。
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("transport-matrix", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	out := fs.String("out", defaultOut, "输出文件；- 表示 stdout")
+	check := fs.Bool("check", false, "只校验目标文件是否与生成结果一致")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 
 	rows, err := conformance.Matrix()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "transport-matrix: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "transport-matrix: %v\n", err)
+		return 1
 	}
 	generated := render(rows)
 
 	if *check {
 		current, err := os.ReadFile(*out)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "transport-matrix: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "transport-matrix: %v\n", err)
+			return 1
 		}
 		if !bytes.Equal(current, generated) {
-			fmt.Fprintf(os.Stderr, "transport-matrix: %s 已过期，请运行 go run ./cmd/transport-matrix 后提交\n", *out)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "transport-matrix: %s 已过期，请运行 go run ./cmd/transport-matrix 后提交\n", *out)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	if *out == "-" {
-		if _, err := os.Stdout.Write(generated); err != nil {
-			fmt.Fprintf(os.Stderr, "transport-matrix: %v\n", err)
-			os.Exit(1)
+		if _, err := stdout.Write(generated); err != nil {
+			fmt.Fprintf(stderr, "transport-matrix: %v\n", err)
+			return 1
 		}
-		return
+		return 0
 	}
 	if err := os.WriteFile(*out, generated, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "transport-matrix: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "transport-matrix: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
 func render(rows []conformance.Row) []byte {

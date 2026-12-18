@@ -56,6 +56,8 @@ func (s *jsonlStore) Append(ctx context.Context, rec record) error {
 	if rec.Direction == "" {
 		rec.Direction = directionIn
 	}
+	// 落盘前统一脱敏正文与附件元数据中的一次性码和凭据。
+	rec = redactRecord(rec)
 	raw, err := jsonx.Marshal(rec)
 	if err != nil {
 		return err

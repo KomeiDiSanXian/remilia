@@ -80,31 +80,42 @@ func DumpOnSignal(ctx context.Context, cfg DumpConfig, onDump func([]string), on
 	signal.Notify(ch, syscall.SIGQUIT, syscall.SIGABRT)
 	stop := make(chan struct{})
 	var once sync.Once
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-stop:
-				return
-			case <-ch:
-				paths, err := Dump(cfg.Dir)
-				if err != nil {
-					if onError != nil {
-						onError(err)
-					}
-					continue
-				}
-				if onDump != nil {
-					onDump(paths)
-				}
-			}
-		}
-	}()
+	go runDumpLoop(ctx, cfg.Dir, ch, stop, onDump, onError)
 	return func() {
 		once.Do(func() {
 			signal.Stop(ch)
 			close(stop)
 		})
 	}, nil
+}
+
+// runDumpLoop 是 DumpOnSignal 的信号处理循环；独立成参数化函数便于测试注入
+// 可控的信号 channel 并确定性验证 dump 写文件、错误回调与退出路径。
+func runDumpLoop(
+	ctx context.Context,
+	dir string,
+	signals <-chan os.Signal,
+	stop <-chan struct{},
+	onDump func([]string),
+	onError func(error),
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-signals:
+			paths, err := Dump(dir)
+			if err != nil {
+				if onError != nil {
+					onError(err)
+				}
+				continue
+			}
+			if onDump != nil {
+				onDump(paths)
+			}
+		}
+	}
 }

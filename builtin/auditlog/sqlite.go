@@ -81,6 +81,7 @@ VALUES(?, ?, ?, ?, ?, ?, ?)`
 
 // Append 实现 auditStore。
 func (s *sqliteStore) Append(ctx context.Context, rec Record) error {
+	rec = redactRecord(rec)
 	meta := ""
 	if len(rec.Meta) > 0 {
 		raw, err := jsonx.Marshal(rec.Meta)

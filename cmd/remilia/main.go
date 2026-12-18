@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -46,6 +47,10 @@ func main() {
 		}
 	}
 	if err := run(); err != nil {
+		// 保留标准 flag 的参数错误退出码（2）；flag 包已输出错误与用法。
+		if errors.Is(err, errFlagUsage) {
+			os.Exit(2)
+		}
 		log.Fatal(err)
 	}
 }
@@ -124,14 +129,33 @@ func runtimeServices(cancel context.CancelFunc, draining func() bool, mediaCache
 	return services
 }
 
+// errFlagUsage 标记命令行参数解析失败，供 main 保持与标准 flag 一致的退出码。
+var errFlagUsage = errors.New("flag usage error")
+
 func run() error {
-	configPath := flag.String("config", "config.v2.yaml", "v2 config path")
-	check := flag.Bool("check", false, "validate config and exit")
-	showVersion := flag.Bool("version", false, "print version information and exit")
-	flag.Parse()
+	return runWith(context.Background(), os.Args[1:], os.Stdout, os.Stderr)
+}
+
+// runWith 是 run 的可测试入口：使用局部 FlagSet 避免污染全局 flag 状态，
+// 并注入根 context 与输出目标；run 保持原有调用约定。
+func runWith(parent context.Context, args []string, stdout, stderr io.Writer) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	fs := flag.NewFlagSet("remilia", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "config.v2.yaml", "v2 config path")
+	check := fs.Bool("check", false, "validate config and exit")
+	showVersion := fs.Bool("version", false, "print version information and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", errFlagUsage, err)
+	}
 
 	if *showVersion {
-		fmt.Println(versionInfo())
+		fmt.Fprintln(stdout, versionInfo())
 		return nil
 	}
 
@@ -175,7 +199,7 @@ func run() error {
 	}
 	// 日志器要在其余组件之前建立：启动告警、tracing 初始化等都要走同一 sink。
 	logs := logbuf.New(1000)
-	logMgr, err := newLogManager(cfg.Logging, os.Stderr, logs)
+	logMgr, err := newLogManager(cfg.Logging, stderr, logs)
 	if err != nil {
 		return err
 	}
@@ -196,7 +220,7 @@ func run() error {
 	if cfg.State.Backend == "file" {
 		log.Printf("[warn] state.backend=file rewrites the entire namespace file on every write; use state.backend=sqlite or redis for large state (state.max_entries can cap a namespace)")
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	// #238：节点级媒体缓存；未配置 media.dir 时为 nil，不改变既有行为。

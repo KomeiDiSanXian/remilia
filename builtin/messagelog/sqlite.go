@@ -110,6 +110,8 @@ func (s *sqliteStore) Append(ctx context.Context, rec record) error {
 	if rec.Direction == "" {
 		rec.Direction = directionIn
 	}
+	// 落盘前统一脱敏正文与附件元数据中的一次性码和凭据。
+	rec = redactRecord(rec)
 	args := []any{
 		rec.Time.UTC().UnixNano(), rec.EventID, rec.NativeID, rec.ChatID,
 		rec.UserID, rec.Kind, rec.Direction, rec.Text,

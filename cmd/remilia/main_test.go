@@ -61,6 +61,8 @@ func TestBuildRuntimeDLQFailureReturnsError(t *testing.T) {
 	if !strings.Contains(strings.ToLower(err.Error()), "dlq") {
 		t.Fatalf("error should mention dlq, got %v", err)
 	}
+	// 部分失败清理也必须关闭已创建的 WAL spool，避免 flushLoop 协程泄漏。
+	assertNoGoroutineRunning(t, "wal.(*WAL).flushLoop")
 }
 
 // TestVersionInfo 覆盖两条版本线的注入与旧 main.version 回落。

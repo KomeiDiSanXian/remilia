@@ -329,6 +329,8 @@ func (p *Plugin) Audit(rec plugin.AuditRecord) error {
 	if rec.Account == "" {
 		rec.Account = p.account
 	}
+	// 落盘前统一脱敏一次性码与凭据，避免敏感内容进入 JSONL/SQLite。
+	rec = redactRecord(rec)
 	return p.store.Append(context.Background(), rec)
 }
 
