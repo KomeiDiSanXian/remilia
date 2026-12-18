@@ -108,6 +108,8 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
   - 明确的运行时硬超时边界：WASM guest 死循环由 wazero `CallTimeout` 终止、updater Windows 重启脚本的子进程保活 sleep、故障测试子进程驻留；测试只验证错误分类与恢复结果，不断言耗时。
   - `egress` 签名新鲜度测试通过 `HTTPConfig.Now` 注入固定时间，`VerifySignature` 边界测试使用固定时间，不读取墙上时钟作为夹具。
 
+- **可注入运行时原语与确定性回放（#441）**：`clock` 包提供 `Clock`/`Random`/`IDGenerator`/`Source` 接口、真实默认实现 `clock.Real()` 以及可复现实现 `clock.Deterministic(seed)`、`*clock.Virtual`（支持并发定时器、边界触发、取消/Stop 与 ticker 合并）。`engine`（`SetPrimitives`/`SetClock` 与 `engine.Context`）、`scheduler`（`WithPrimitives`/`WithTimeSource`/`RunDue`/`NextDue`）、`plugin.Host`/`plugin.Context`、`runtime.Config` 均接受注入；既有插件使用默认真实实现时行为不变。`remilia-replay -deterministic -seed ... -virtual-start ... -virtual-end ...` 使用虚拟时钟与归一化报告（`generated_at` 为虚拟时间，`duration_ms`/`latency_ms` 为 0，事件时间为 UTC），并在虚拟时间边界同步推进 `Scheduler.RunDue`；相同历史/seed/时区下规范化报告字节一致。外部 HTTP/MCP/AI Provider 调用通过 `cassette` 包按服务录制/回放（`remilia.cassette/v1`，请求指纹匹配、响应/请求大小上限、`fail`/`record`/`passthrough`/`fallback` miss 策略、敏感头/查询/JSON 字段与显式秘密脱敏）；确定性模式未配置 cassette 时安装 reject guard，阻断网络并把每次未录制调用列入报告 `nondeterminism`。`determinism`/`nondeterminism`/`scheduled_effects` 是附加报告字段，默认非确定性回放行为保持不变。
+
 CI 的 `Test` job 在 `Repeat deterministic timing tests (#402)` 步骤中以 `-count=20 -race -shuffle=on` 重复执行 scheduler、retention、reload、outbox、egress、limiter、runtime 与 Redis/etcd lease 的确定性计时测试集合。
 
 ## 5. 测试有效性验证

@@ -14,6 +14,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/dlq"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -73,6 +74,11 @@ type Deps struct {
 	Egress EgressPublisher
 	// Admin 是节点级管理句柄注册表（#187）；nil 表示不暴露写 API 回调。
 	Admin *Admin
+	// Primitives 是可注入的时间/随机/ID 原语（#441）；零值使用真实实现。
+	Primitives clock.Source
+	// HTTPClient 按边界名称提供外部 HTTP 客户端（#441 cassette record/replay）；
+	// nil 时插件使用各自默认客户端（生产行为不变）。
+	HTTPClient plugin.HTTPClientProvider
 }
 
 // EgressPublisher 是可选的事件出口（#237）。
@@ -95,6 +101,9 @@ func (d Deps) services() map[string]any {
 	if d.Identity != nil && d.Identity.Enabled() {
 		// 插件只按接口取值；具体图实现与租户作用域由 identity.Manager 负责。
 		services["identity"] = d.Identity
+	}
+	if d.HTTPClient != nil {
+		services[plugin.ServiceHTTPClient] = d.HTTPClient
 	}
 	return services
 }
@@ -216,11 +225,17 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		return nil, err
 	}
 
+	primitives := clock.Normalize(deps.Primitives)
 	eng := engine.New()
+	eng.SetPrimitives(primitives)
 	fsmMgr := fsm.New(st)
-	sched := scheduler.New(scheduler.WithOnError(func(name string, err error) {
-		log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
-	}))
+	fsmMgr.SetClock(primitives.Now)
+	sched := scheduler.New(
+		scheduler.WithPrimitives(primitives),
+		scheduler.WithOnError(func(name string, err error) {
+			log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
+		}),
+	)
 	emitter := opts.Emitter
 	var lazy *lazyEmitter
 	if emitter == nil {
@@ -228,21 +243,22 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		emitter = lazy
 	}
 	host, err := newPluginHost(plugin.HostConfig{
-		Scope:     plugin.ScopeAccount,
-		Account:   &account,
-		Registry:  deps.Registry,
-		Resolver:  deps.Resolver,
-		Emitter:   emitter,
-		Engine:    eng,
-		State:     st,
-		FSM:       fsmMgr,
-		Scheduler: sched,
-		I18n:      deps.I18n,
-		Logs:      deps.Logs,
-		Config:    cfg.Plugins,
-		Services:  accountServices(source, deps),
-		Disabled:  cfg.DisabledPlugins(),
-		Logger:    deps.Logger,
+		Scope:      plugin.ScopeAccount,
+		Account:    &account,
+		Registry:   deps.Registry,
+		Resolver:   deps.Resolver,
+		Emitter:    emitter,
+		Engine:     eng,
+		State:      st,
+		FSM:        fsmMgr,
+		Scheduler:  sched,
+		I18n:       deps.I18n,
+		Logs:       deps.Logs,
+		Config:     cfg.Plugins,
+		Services:   accountServices(source, deps),
+		Disabled:   cfg.DisabledPlugins(),
+		Logger:     deps.Logger,
+		Primitives: primitives,
 	})
 	if err != nil {
 		_ = closeState()
@@ -393,7 +409,8 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			dlqErr := closeDLQ()
 			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
 		},
-		OnError: func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
+		Primitives: primitives,
+		OnError:    func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
 		if closeOutbox && outbox != nil {
@@ -855,7 +872,10 @@ type OfflineOptions struct {
 	// Codec 覆盖编解码器；nil 时按账号平台构造。
 	Codec transport.Codec
 	// Clock 是 engine TTL/one-shot 判定时钟；nil 时使用 time.Now。
+	// 兼容旧调用；若同时设置 Primitives.Clock 则 Clock 优先。
 	Clock func() time.Time
+	// Primitives 是注入的时间/随机/ID 原语（#441）；零值字段补齐真实实现。
+	Primitives clock.Source
 }
 
 // OfflineAccount 是仅供离线回放使用的账号构造结果。
@@ -890,31 +910,33 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 			return nil, err
 		}
 	}
+	primitives := opts.Primitives
+	if opts.Clock != nil {
+		primitives.Clock = clock.Func(opts.Clock)
+	}
+	primitives = clock.Normalize(primitives)
 	eng := engine.New()
-	if opts.Clock != nil {
-		eng.SetClock(opts.Clock)
-	}
+	eng.SetPrimitives(primitives)
 	fsmMgr := fsm.New(st)
-	if opts.Clock != nil {
-		fsmMgr.SetClock(opts.Clock)
-	}
-	sched := scheduler.New()
+	fsmMgr.SetClock(primitives.Now)
+	sched := scheduler.New(scheduler.WithPrimitives(primitives))
 	host, err := newPluginHost(plugin.HostConfig{
-		Scope:     plugin.ScopeAccount,
-		Account:   &account,
-		Registry:  deps.Registry,
-		Resolver:  deps.Resolver,
-		Emitter:   opts.Emitter,
-		Engine:    eng,
-		State:     st,
-		FSM:       fsmMgr,
-		Scheduler: sched,
-		I18n:      deps.I18n,
-		Logs:      deps.Logs,
-		Config:    cfg.Plugins,
-		Services:  offlineServices(deps),
-		Disabled:  cfg.DisabledPlugins(),
-		Logger:    deps.Logger,
+		Scope:      plugin.ScopeAccount,
+		Account:    &account,
+		Registry:   deps.Registry,
+		Resolver:   deps.Resolver,
+		Emitter:    opts.Emitter,
+		Engine:     eng,
+		State:      st,
+		FSM:        fsmMgr,
+		Scheduler:  sched,
+		I18n:       deps.I18n,
+		Logs:       deps.Logs,
+		Config:     cfg.Plugins,
+		Services:   offlineServices(deps),
+		Disabled:   cfg.DisabledPlugins(),
+		Logger:     deps.Logger,
+		Primitives: primitives,
 	})
 	if err != nil {
 		return nil, err

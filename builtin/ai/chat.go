@@ -297,8 +297,12 @@ func (p *Plugin) auditTool(c *engine.Context, call coreai.ToolCall, status strin
 	if execErr != nil {
 		meta["error"] = p.redactError(execErr)
 	}
+	now := time.Now()
+	if p.now != nil {
+		now = p.now()
+	}
 	p.audit(plugin.AuditRecord{
-		Time:    time.Now().UTC(),
+		Time:    now.UTC(),
 		UserID:  ev.Sender.ID,
 		ChatID:  ev.Chat.ID,
 		Action:  "ai.tool",

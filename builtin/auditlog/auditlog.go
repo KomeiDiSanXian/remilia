@@ -171,7 +171,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		dir:               cfg.dir,
 		retention:         cfg.retentionDays,
 		retentionInterval: cfg.retentionInterval,
-		now:               time.Now,
+		now:               pctx.Now,
 		logger:            logger,
 		store:             store,
 		engine:            pctx.Engine,

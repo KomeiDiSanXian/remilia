@@ -129,6 +129,11 @@ if err := reg.Register(hello.New); err != nil {
 | `PluginManifests` | 当前 scope 已注册插件 Manifest（含已停用） |
 | `ReloadPlugin` / `DisablePlugin` / `EnablePlugin` | 同 scope 运行期管理 |
 | `Resolver` / `Generation` / `Generations` / `ResolveDep` / `DepStale` | 依赖解析、generation 与运行期刷新（#308） |
+| `Clock` / `Random` / `IDGenerator` | 可注入的时间/随机/ID 原语（#441）；默认真实实现，测试/确定性回放可注入固定种子或虚拟时钟 |
+| `Now()` / `NewID(prefix)` / `RandIntN(n)` / `RandFloat64()` | 原语便捷方法 |
+| `HTTPClient(service)` | 获取边界注入的外部 HTTP 客户端（cassette record/replay，#441）；未配置返回 nil，插件应回退到默认客户端 |
+
+插件应优先使用 `pctx.Now()`/`c.Now()`、`pctx.NewID`/`c.NewID`、`pctx.RandIntN`/`c.RandIntN`、`pctx.Random`/`c.Random` 以及 `pctx.HTTPClient("openai"|"mcp:<name>"|"subscription"|"http")`，不要直接调用 `time.Now`、`math/rand` 或自建 `http.Client`；这样单元测试和 `remilia-replay -deterministic`/cassette 才能覆盖插件行为。`pctx.HTTPClient` 读取 `Services[plugin.ServiceHTTPClient]`；生产未配置时返回 nil，既有插件继续使用默认客户端。
 
 ### 配置 Schema（`ConfigSchema` / `ValidateConfig`）
 

@@ -115,7 +115,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		// #345：离线回放使用空存储，Setup 与事件处理都不得触碰生产归档目录。
 		store = offlineStore{}
 	} else {
-		store, err = openStore(cfg, time.Now)
+		store, err = openStore(cfg, pctx.Now)
 		if err != nil {
 			return nil, err
 		}
@@ -128,7 +128,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		backend:           cfg.backend,
 		retention:         cfg.retentionDays,
 		retentionInterval: cfg.retentionInterval,
-		now:               time.Now,
+		now:               pctx.Now,
 		logger:            logger,
 		store:             store,
 		engine:            pctx.Engine,

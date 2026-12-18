@@ -81,7 +81,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	p := &Plugin{
 		store: st, engine: pctx.Engine, enabled: true,
 		timeout: 2 * time.Minute, maxAttempts: 3, action: "mute", mute: 10 * time.Minute,
-		now: time.Now,
+		now: pctx.Now,
 	}
 	if raw, ok := pctx.Config["enabled"].(bool); ok {
 		p.enabled = raw

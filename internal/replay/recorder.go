@@ -82,6 +82,18 @@ func (r *Recorder) Orphans() []EffectRecord {
 	return append([]EffectRecord(nil), r.orphan...)
 }
 
+// DrainOrphans 返回并清空没有事件上下文的效果（确定性回放用于归属定时任务）。
+func (r *Recorder) DrainOrphans() []EffectRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.orphan) == 0 {
+		return nil
+	}
+	out := append([]EffectRecord(nil), r.orphan...)
+	r.orphan = nil
+	return out
+}
+
 // Emitted 返回已记录的效果总数。
 func (r *Recorder) Emitted() int {
 	r.mu.Lock()

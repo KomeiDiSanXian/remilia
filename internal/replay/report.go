@@ -36,10 +36,41 @@ type Report struct {
 	GeneratedAt time.Time           `json:"generated_at"`
 	// DistributionVersion/FrameworkVersion 记录生成报告的构建版本（#345）；
 	// 属于报告元数据，不参与 diff。
-	DistributionVersion string        `json:"distribution_version,omitempty"`
-	FrameworkVersion    string        `json:"framework_version,omitempty"`
-	Summary             Summary       `json:"summary"`
-	Events              []EventRecord `json:"events"`
+	DistributionVersion string `json:"distribution_version,omitempty"`
+	FrameworkVersion    string `json:"framework_version,omitempty"`
+	// Determinism 是 #441 确定性回放模式元数据；非确定性回放省略。
+	Determinism *Determinism `json:"determinism,omitempty"`
+	// Nondeterminism 明确列出未录制外部调用、未虚拟化边界与非确定性限制（#441）。
+	Nondeterminism []NondeterminismRecord `json:"nondeterminism,omitempty"`
+	// ScheduledEffects 是确定性回放期间由虚拟时间触发的定时任务效果（#441）。
+	ScheduledEffects []ScheduledEffectRecord `json:"scheduled_effects,omitempty"`
+	Summary          Summary                 `json:"summary"`
+	Events           []EventRecord           `json:"events"`
+}
+
+// Determinism 描述确定性回放模式（#441）。
+type Determinism struct {
+	Enabled      bool      `json:"enabled"`
+	Seed         string    `json:"seed,omitempty"`
+	VirtualClock bool      `json:"virtual_clock,omitempty"`
+	VirtualStart time.Time `json:"virtual_start,omitzero"`
+	VirtualEnd   time.Time `json:"virtual_end,omitzero"`
+	Normalized   bool      `json:"normalized,omitempty"`
+}
+
+// NondeterminismRecord 描述一个未录制/非确定性交互或虚拟化边界（#441）。
+type NondeterminismRecord struct {
+	Kind     string `json:"kind"`
+	Boundary string `json:"boundary,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Count    int    `json:"count,omitzero"`
+}
+
+// ScheduledEffectRecord 是虚拟时间触发的定时任务效果。
+type ScheduledEffectRecord struct {
+	Seq    int          `json:"seq"`
+	At     time.Time    `json:"at"`
+	Effect EffectRecord `json:"effect"`
 }
 
 // Summary 是回放聚合计数。
@@ -54,7 +85,9 @@ type Summary struct {
 	Errors int `json:"errors"`
 	// Effects 是记录到的效果总数。
 	Effects int `json:"effects"`
-	// DurationMS 是回放墙钟耗时（报告元数据，不参与 diff）。
+	// ScheduledEffects 是虚拟时间触发的定时任务效果数（#441）。
+	ScheduledEffects int `json:"scheduled_effects,omitzero"`
+	// DurationMS 是回放墙钟耗时（报告元数据，不参与 diff）；确定性模式固定为 0。
 	DurationMS int64 `json:"duration_ms"`
 }
 
@@ -75,7 +108,8 @@ type EventRecord struct {
 	Effects []EffectRecord `json:"effects"`
 	// Error 是 engine.Process 返回的错误文本（空表示成功）。
 	Error string `json:"error,omitempty"`
-	// LatencyMS 是单条事件的墙钟处理耗时（报告元数据，不参与 diff）。
+	// LatencyMS 是单条事件的墙钟处理耗时（报告元数据，不参与 diff）；
+	// 确定性模式固定为 0。
 	LatencyMS int64 `json:"latency_ms"`
 }
 

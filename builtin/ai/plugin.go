@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
@@ -60,9 +62,11 @@ type Plugin struct {
 	registry *coreai.Registry
 	kb       *coreai.KnowledgeBase
 
-	engine *engine.Engine
-	audit  func(plugin.AuditRecord)
-	logger *slog.Logger
+	engine     *engine.Engine
+	audit      func(plugin.AuditRecord)
+	logger     *slog.Logger
+	now        func() time.Time
+	httpClient func(string) *http.Client
 
 	redactor *secretRedactor
 
@@ -133,23 +137,27 @@ func setup(pctx *plugin.Context) (any, error) {
 		engine:        pctx.Engine,
 		audit:         pctx.Audit,
 		logger:        logger,
+		now:           pctx.Now,
+		httpClient:    pctx.HTTPClient,
 		redactor:      newSecretRedactor(cfg),
 	}
 	if !cfg.enabled {
 		return p, nil
 	}
 	offline := offlineFromServices(pctx.Services)
+	_, injectedHTTP := pctx.Services[plugin.ServiceHTTPClient]
 	p.streamSupported = platformSupportsStream(pctx.Services["platform"])
 	switch cfg.provider {
 	case providerEcho:
 		p.provider = coreai.NewEchoProvider()
 	case providerOpenAI:
 		provider, err := coreai.NewOpenAIProvider(coreai.OpenAIConfig{
-			BaseURL:   cfg.baseURL,
-			APIKey:    cfg.apiKey,
-			Model:     cfg.model,
-			Timeout:   cfg.timeout,
-			MaxTokens: cfg.maxTokens,
+			BaseURL:    cfg.baseURL,
+			APIKey:     cfg.apiKey,
+			Model:      cfg.model,
+			Timeout:    cfg.timeout,
+			MaxTokens:  cfg.maxTokens,
+			HTTPClient: pctx.HTTPClient("openai"),
 		})
 		if err != nil {
 			return nil, err
@@ -158,8 +166,9 @@ func setup(pctx *plugin.Context) (any, error) {
 	default:
 		return nil, fmt.Errorf("ai: unsupported provider %q", cfg.provider)
 	}
-	if offline {
-		// 离线回放不允许访问模型/MCP；echo 保证回放可重复且无网络副作用。
+	if offline && !injectedHTTP {
+		// 离线回放且未注入外部调用边界（cassette/guard）时禁止访问模型/MCP；
+		// echo 保证回放可重复且无网络副作用。
 		p.provider = coreai.NewEchoProvider()
 		logger.Warn("ai: offline replay forces echo provider", "configured", cfg.provider)
 	}
@@ -168,7 +177,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	p.registry = coreai.NewRegistry()
 	p.registerKnowledgeTool(cfg)
-	if !offline {
+	if !offline || injectedHTTP {
 		p.discoverMCP(pctx.Ctx, cfg)
 	}
 	p.bindHistory(pctx)
@@ -247,6 +256,10 @@ func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
 
 func (p *Plugin) discoverMCP(ctx context.Context, cfg pluginConfig) {
 	for _, server := range cfg.mcp.servers {
+		var httpClient *http.Client
+		if p.httpClient != nil {
+			httpClient = p.httpClient("mcp:" + server.name)
+		}
 		client, err := coreai.NewMCPClient(coreai.MCPConfig{
 			Name:              server.name,
 			URL:               server.url,
@@ -254,6 +267,7 @@ func (p *Plugin) discoverMCP(ctx context.Context, cfg pluginConfig) {
 			Timeout:           server.timeout,
 			AllowInsecureHTTP: server.allowInsecureHTTP,
 			ClientVersion:     "v2",
+			HTTPClient:        httpClient,
 		})
 		if err != nil {
 			p.logger.Warn("ai: mcp server config rejected", "server", server.name, "error", p.redactError(err))

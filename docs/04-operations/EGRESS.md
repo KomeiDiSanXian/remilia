@@ -318,6 +318,10 @@ stats := d.Stats()
 err = d.Close(ctx)
 ```
 
+默认 HTTP webhook Sink 也支持 `egress.WithHTTPClient(client)` 注入自定义 `HTTPDoer`（例如
+`cassette.Manager.Client("egress")`）；用于测试或 #441 外部调用录制/回放时不会改变生产默认
+的真实 `http.Client` 行为。
+
 默认后端是 HTTP webhook。需要 Redis Streams 时使用 `egress/redis` 适配器（纯编程接口，
 YAML 不提供 backend 开关，避免一个订阅同时出现 `url`/`stream`）：
 

@@ -197,7 +197,7 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 		store:      st,
 		engine:     pctx.Engine,
 		cfg:        cfg,
-		now:        time.Now,
+		now:        pctx.Now,
 		audit:      pctx.Audit,
 		logger:     logger,
 		windows:    make(map[string][]time.Time),
@@ -206,7 +206,7 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 		violations: make(map[string]int),
 		bans:       make(map[string]banRecord),
 		limits:     make(map[string]limitRecord),
-		startedAt:  time.Now().UTC(),
+		startedAt:  pctx.Now().UTC(),
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err

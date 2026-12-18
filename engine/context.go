@@ -9,7 +9,9 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -35,6 +37,8 @@ type contextData struct {
 	ev           event.Event
 	emitter      effect.Emitter
 	interactions InteractionService
+	// primitives 是注入的时钟/随机/ID 原语；缺省真实实现。
+	primitives clock.Source
 	// matchers 是本次事件解析出的候选列表，Context.idx 通过它取得 matcher 身份。
 	matchers []*Matcher
 	// slashInv 是默认前缀 "/" 的解析结果（事件内共享、指针稳定，分发前写入）。
@@ -79,10 +83,60 @@ func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Co
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	b := &contextBundle{data: contextData{std: ctx, ev: ev, emitter: emitter}}
+	b := &contextBundle{data: contextData{
+		std:        ctx,
+		ev:         ev,
+		emitter:    emitter,
+		primitives: clock.Normalize(clock.Source{}),
+	}}
 	b.ctx.data = &b.data
 	return &b.ctx
 }
+
+// Clock 返回注入的时钟（默认真实时钟）。
+func (c *Context) Clock() clock.Clock {
+	if c == nil || c.data == nil {
+		return clock.System{}
+	}
+	if c.data.primitives.Clock == nil {
+		return clock.System{}
+	}
+	return c.data.primitives.Clock
+}
+
+// Random 返回注入的随机源（默认真实随机源）。
+func (c *Context) Random() clock.Random {
+	if c == nil || c.data == nil {
+		return clock.NewRandom()
+	}
+	if c.data.primitives.Random == nil {
+		return clock.NewRandom()
+	}
+	return c.data.primitives.Random
+}
+
+// IDGenerator 返回注入的 ID 生成器（默认真实生成器）。
+func (c *Context) IDGenerator() clock.IDGenerator {
+	if c == nil || c.data == nil {
+		return clock.NewIDGenerator()
+	}
+	if c.data.primitives.IDGenerator == nil {
+		return clock.NewIDGenerator()
+	}
+	return c.data.primitives.IDGenerator
+}
+
+// Now 返回当前时间（来自注入时钟）。
+func (c *Context) Now() time.Time { return c.Clock().Now() }
+
+// NewID 使用注入的 ID 生成器生成带前缀 ID。
+func (c *Context) NewID(prefix string) string { return c.IDGenerator().NewID(prefix) }
+
+// RandIntN 从注入随机源返回 [0,n) 随机数。
+func (c *Context) RandIntN(n int) int { return c.Random().IntN(n) }
+
+// RandFloat64 从注入随机源返回 [0,1) 随机数。
+func (c *Context) RandFloat64() float64 { return c.Random().Float64() }
 
 // Context 返回标准 context。
 func (c *Context) Context() context.Context {

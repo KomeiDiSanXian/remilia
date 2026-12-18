@@ -88,6 +88,17 @@ type options struct {
 	failOnDiff  bool
 	stateDir    string
 	showVersion bool
+
+	deterministic            bool
+	seed                     uint64
+	virtualStart             string
+	virtualEnd               string
+	cassetteDir              string
+	cassetteMode             string
+	cassetteMiss             string
+	cassetteMaxResponseBytes int64
+	cassetteMaxRequestBytes  int64
+	cassetteMaxEntries       int
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -109,12 +120,24 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	fs.BoolVar(&opts.failOnDiff, "fail-on-diff", false, "exit with code 3 when the diff is non-empty")
 	fs.StringVar(&opts.stateDir, "state-dir", "", "optional copied state dir for file store (default: in-memory)")
 	fs.BoolVar(&opts.showVersion, "version", false, "print version information and exit")
+	fs.BoolVar(&opts.deterministic, "deterministic", false, "enable opt-in deterministic mode (seed, virtual clock, normalized report)")
+	fs.Uint64Var(&opts.seed, "seed", 0, "deterministic seed for random/IDs (requires -deterministic or config replay.deterministic)")
+	fs.StringVar(&opts.virtualStart, "virtual-start", "", "virtual clock start (RFC3339 or YYYY-MM-DD, UTC)")
+	fs.StringVar(&opts.virtualEnd, "virtual-end", "", "virtual clock end (RFC3339 or YYYY-MM-DD, UTC end-of-day)")
+	fs.StringVar(&opts.cassetteDir, "cassette-dir", "", "external-call cassette directory (record/replay)")
+	fs.StringVar(&opts.cassetteMode, "cassette-mode", "", "external-call cassette mode: off|record|replay")
+	fs.StringVar(&opts.cassetteMiss, "cassette-miss", "", "cassette cache miss policy: fail|record|passthrough|fallback")
+	fs.Int64Var(&opts.cassetteMaxResponseBytes, "cassette-max-response-bytes", 0, "max recorded response body bytes (0 = default 4 MiB)")
+	fs.Int64Var(&opts.cassetteMaxRequestBytes, "cassette-max-request-bytes", 0, "max request body bytes read for matching (0 = default 4 MiB)")
+	fs.IntVar(&opts.cassetteMaxEntries, "cassette-max-entries", 0, "max cassette entries per service (0 = default 10000)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
 		}
 		return exitUsage
 	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	if opts.showVersion {
 		fmt.Fprintln(stdout, versionInfo())
 		return exitOK
@@ -160,6 +183,19 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	if cfg.HA.Spool.Backend != "wal" && cfg.HA.Spool.Backend != "redis" {
 		fmt.Fprintf(stderr, "remilia-replay: unsupported spool backend %q\n", cfg.HA.Spool.Backend)
 		return exitError
+	}
+	detCLI, err := resolveDeterministicCLI(cfg.Replay, opts, setFlags)
+	if err != nil {
+		fmt.Fprintln(stderr, "remilia-replay:", err)
+		return exitUsage
+	}
+	cassetteMgr, err := detCLI.openManager()
+	if err != nil {
+		fmt.Fprintln(stderr, "remilia-replay: cassette:", err)
+		return exitError
+	}
+	if cassetteMgr != nil {
+		defer func() { _ = cassetteMgr.Close() }()
 	}
 
 	registry := plugin.NewRegistry()
@@ -221,10 +257,21 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		State:               st,
 		DistributionVersion: resolvedDistributionVersion(),
 		FrameworkVersion:    frameworkVersion,
+		Deterministic:       detCLI.Enabled,
+		Seed:                detCLI.Seed,
+		VirtualStart:        detCLI.VirtualStart,
+		VirtualEnd:          detCLI.VirtualEnd,
+		Cassette:            cassetteMgr,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "remilia-replay:", err)
 		return exitError
+	}
+	if cassetteMgr != nil {
+		if err := cassetteMgr.Close(); err != nil {
+			fmt.Fprintln(stderr, "remilia-replay: cassette:", err)
+			return exitError
+		}
 	}
 
 	if opts.baseline != "" {
@@ -238,7 +285,11 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			fmt.Fprintln(stderr, "remilia-replay: baseline:", err)
 			return exitError
 		}
-		diff, err := replay.Diff(baseline, report, opts.baseline, "replay", time.Now().UTC())
+		generatedAt := time.Now().UTC()
+		if detCLI.Enabled {
+			generatedAt = report.GeneratedAt
+		}
+		diff, err := replay.Diff(baseline, report, opts.baseline, "replay", generatedAt)
 		if err != nil {
 			fmt.Fprintln(stderr, "remilia-replay:", err)
 			return exitError

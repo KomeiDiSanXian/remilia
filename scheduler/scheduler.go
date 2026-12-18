@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 )
 
 // 默认每个任务保留的执行历史条数。
@@ -61,6 +63,47 @@ func WithClock(now func() time.Time) Option {
 	return func(s *Scheduler) {
 		if now != nil {
 			s.now = now
+			s.primitives.Clock = clock.Func(now)
+		}
+	}
+}
+
+// WithPrimitives 注入时间/随机/ID 原语（#441）。
+//
+// Clock 用于到期判定；若来源同时实现 clock.TimerSource（如 *clock.Virtual），
+// Start 的轮询 ticker 也改用它，便于确定性测试/回放。
+func WithPrimitives(src clock.Source) Option {
+	return func(s *Scheduler) {
+		if src.Clock != nil {
+			s.now = src.Clock.Now
+			s.primitives.Clock = src.Clock
+			if timerSource, ok := src.Clock.(clock.TimerSource); ok {
+				s.newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+					ticker := timerSource.NewTicker(d)
+					return ticker.Chan(), ticker.Stop
+				}
+			}
+		}
+		if src.Random != nil {
+			s.primitives.Random = src.Random
+		}
+		if src.IDGenerator != nil {
+			s.primitives.IDGenerator = src.IDGenerator
+		}
+	}
+}
+
+// WithTimeSource 注入时钟与 ticker 来源（通常是 *clock.Virtual）。
+func WithTimeSource(src clock.TimerSource) Option {
+	return func(s *Scheduler) {
+		if src == nil {
+			return
+		}
+		s.now = src.Now
+		s.primitives.Clock = src
+		s.newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+			ticker := src.NewTicker(d)
+			return ticker.Chan(), ticker.Stop
 		}
 	}
 }
@@ -150,17 +193,18 @@ type job struct {
 
 // Scheduler 是单进程定时器。
 type Scheduler struct {
-	mu        sync.Mutex
-	jobs      []*job
-	started   bool
-	cancel    context.CancelFunc
-	loopWG    sync.WaitGroup
-	jobsWG    sync.WaitGroup
-	shouldRun func() bool
-	onError   func(string, error)
-	now       func() time.Time
-	newTicker func(time.Duration) (<-chan time.Time, func())
-	afterTick func()
+	mu         sync.Mutex
+	jobs       []*job
+	started    bool
+	cancel     context.CancelFunc
+	loopWG     sync.WaitGroup
+	jobsWG     sync.WaitGroup
+	shouldRun  func() bool
+	onError    func(string, error)
+	now        func() time.Time
+	newTicker  func(time.Duration) (<-chan time.Time, func())
+	afterTick  func()
+	primitives clock.Source
 
 	historyLimit int
 	removeSeq    uint64
@@ -173,11 +217,13 @@ func defaultTickerSource(d time.Duration) (<-chan time.Time, func()) {
 
 // New 创建 Scheduler。
 func New(opts ...Option) *Scheduler {
+	primitives := clock.Normalize(clock.Source{})
 	s := &Scheduler{
 		shouldRun:    func() bool { return true },
 		onError:      func(string, error) {},
-		now:          time.Now,
+		now:          primitives.Clock.Now,
 		newTicker:    defaultTickerSource,
+		primitives:   primitives,
 		historyLimit: defaultHistoryLimit,
 	}
 	for _, opt := range opts {
@@ -526,8 +572,10 @@ func (s *Scheduler) Start() error {
 	s.cancel = cancel
 	s.mu.Unlock()
 
+	// 在启动循环 goroutine 之前同步创建 ticker：虚拟时钟下测试/回放调用
+	// Start 后立刻 Advance 时，ticker 必须已经登记（#441）。
+	ticks, stop := s.newTicker(s.tick())
 	s.loopWG.Go(func() {
-		ticks, stop := s.newTicker(s.tick())
 		defer stop()
 		for {
 			select {
@@ -740,6 +788,107 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// NextDue 返回下一个待执行任务的计划时间。
+//
+// 用于确定性回放/测试按虚拟时间逐点推进；没有待执行任务或租约门关闭时返回
+// false。
+func (s *Scheduler) NextDue() (time.Time, bool) {
+	if s == nil || !s.shouldRun() {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var earliest time.Time
+	for _, j := range s.jobs {
+		if j.removed || j.running || j.next.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || j.next.Before(earliest) {
+			earliest = j.next
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
+// RunDue 同步执行所有已到期任务并逐个等待完成（按注册顺序，确定性）。
+//
+// 生产调度循环使用异步 goroutine（runDue）；本方法供确定性回放/测试按虚拟
+// 时间手动推进使用：调用方先把注入时钟推进到 now，再调用 RunDue。它与生产
+// 语义一致：不重叠、cron 门关闭时丢弃错过触发点、Once 完成后移除。返回所有
+// 任务错误的 join（同时仍触发 OnError）。
+func (s *Scheduler) RunDue(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := s.now()
+	allowed := s.shouldRun()
+	s.mu.Lock()
+	var due []*job
+	for _, j := range s.jobs {
+		if j.removed || j.next.After(now) {
+			continue
+		}
+		if j.schedule != nil && !allowed {
+			missed := j.next
+			j.next = j.schedule.Next(now)
+			if j.next.IsZero() {
+				s.markRemovedLocked(j)
+			}
+			j.skips++
+			s.appendHistoryLocked(j, RunRecord{
+				Name:    j.name,
+				Start:   missed,
+				End:     missed,
+				Skipped: true,
+				Error:   "lease gate closed; missed cron tick dropped",
+			})
+			continue
+		}
+		if !allowed {
+			continue
+		}
+		if j.running {
+			if !j.skipMarked {
+				j.skipMarked = true
+				j.skips++
+				s.appendHistoryLocked(j, RunRecord{
+					Name:    j.name,
+					Start:   now,
+					End:     now,
+					Skipped: true,
+					Error:   "previous run still active; tick skipped",
+				})
+			}
+			continue
+		}
+		j.running = true
+		j.skipMarked = false
+		j.lastStart = now
+		due = append(due, j)
+	}
+	s.compactLocked()
+	s.mu.Unlock()
+
+	var errs []error
+	for _, j := range due {
+		if err := ctx.Err(); err != nil {
+			s.finish(j, now, err, true)
+			errs = append(errs, err)
+			continue
+		}
+		err := runFunc(ctx, j.fn)
+		if err != nil {
+			s.onError(j.name, err)
+			errs = append(errs, fmt.Errorf("scheduler: job %s: %w", j.name, err))
+		}
+		s.finish(j, now, err, true)
+	}
+	return errors.Join(errs...)
 }
 
 // Names 便于测试/诊断：返回未删除任务名（稳定排序）。

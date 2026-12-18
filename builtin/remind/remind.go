@@ -28,6 +28,7 @@ type Plugin struct {
 	account identity.AccountRef
 	engine  *engine.Engine
 	now     func() time.Time
+	newID   func(string) string
 }
 
 type reminder struct {
@@ -65,7 +66,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	p := &Plugin{
 		store: st, emitter: pctx.Emitter, engine: pctx.Engine,
-		now: time.Now,
+		now: pctx.Now, newID: pctx.NewID,
 	}
 	if pctx.Account != nil {
 		p.account = *pctx.Account
@@ -165,8 +166,15 @@ func (p *Plugin) registerCommands() {
 
 func (p *Plugin) add(ctx context.Context, ev event.Event, text string, d time.Duration) (reminder, error) {
 	now := p.now()
+	id := ""
+	if p.newID != nil {
+		id = p.newID("remind")
+	}
+	if id == "" {
+		id = strconv.FormatInt(now.UnixNano(), 36)
+	}
 	r := reminder{
-		ID:     strconv.FormatInt(now.UnixNano(), 36),
+		ID:     id,
 		ChatID: ev.Chat.ID,
 		Group:  ev.Chat.IsGroup,
 		UserID: ev.Sender.ID,

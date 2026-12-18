@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -107,6 +108,8 @@ type Config struct {
 	// 实现必须非阻塞：egress 的慢订阅者不能拖慢 dispatch/ingress。
 	// 回调发生在事件已经 spool append + 派发之后；handler 失败不会撤销回调。
 	PublishEvent func(context.Context, event.Event)
+	// Primitives 是可注入的时间/随机/ID 原语（#441）；零值使用真实实现。
+	Primitives clock.Source
 
 	OnError func(error)
 }
@@ -313,6 +316,7 @@ func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 	if cfg.BulkWeight <= 0 {
 		cfg.BulkWeight = qos.DefaultBulkWeight
 	}
+	cfg.Primitives = clock.Normalize(cfg.Primitives)
 	if cfg.QuotaMode == "" {
 		cfg.QuotaMode = qos.OverQuotaWait
 	}
@@ -623,7 +627,7 @@ func (r *Runtime) markSpoolQuotaBlocked(err error) bool {
 		if err != nil {
 			r.health.lastError = err.Error()
 		}
-		r.health.lastErrorAt = time.Now()
+		r.health.lastErrorAt = r.cfg.Primitives.Now()
 		r.health.failures++
 	} else if err != nil {
 		r.health.lastError = err.Error()
@@ -693,7 +697,7 @@ func (r *Runtime) markUnhealthy(reason string, err error) {
 	if err != nil {
 		r.health.lastError = err.Error()
 	}
-	r.health.lastErrorAt = time.Now()
+	r.health.lastErrorAt = r.cfg.Primitives.Now()
 	r.health.failures++
 	r.mu.Unlock()
 	r.report(err)
@@ -1089,7 +1093,7 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			// #241：配额等待结束后才标记入口时间，避免把主动限流等待算作
 			// spool 排队时间；spool 会持久化同一个 ReceivedAt。
 			if d.ReceivedAt.IsZero() {
-				d.ReceivedAt = time.Now().UTC()
+				d.ReceivedAt = r.cfg.Primitives.Now().UTC()
 			}
 			// spool.append 覆盖“接收 -> 持久化”阶段；span context 随 dispatchItem
 			// 进入 event.ingest，形成同一条 trace。
