@@ -421,15 +421,15 @@ func (p *Plugin) check(chatID, userID, cmd string) decision {
 	now := p.nowValue()
 	chatKey := chatID + "\x00" + userID
 	var (
-		d           decision
-		expiredUser string
-		saveBan     *banRecord
+		d        decision
+		staleBan *banRecord
+		saveBan  *banRecord
 	)
 	p.mu.Lock()
 	if rec, ok := p.bans[userID]; ok {
 		if rec.expired(now) {
 			delete(p.bans, userID)
-			expiredUser = userID
+			staleBan = copyBan(rec)
 		} else {
 			p.stats.blocked++
 			d = decision{blocked: true, banned: true, ban: copyBan(rec)}
@@ -438,9 +438,11 @@ func (p *Plugin) check(chatID, userID, cmd string) decision {
 			return d
 		}
 	}
-	if expiredUser != "" {
+	if staleBan != nil {
 		// 过期封禁在本次消息上惰性清除，本消息按正常流程计数。
-		defer p.deleteBanState(expiredUser)
+		// #368：仅在持久化值仍等于旧记录时才删除，避免清理旧封禁时误删
+		// 同一判定或并发判定刚写入的新封禁记录。
+		defer p.deleteBanStateIfUnchanged(context.Background(), userID, *staleBan)
 	}
 	p.windows[chatKey] = appendWindow(p.windows[chatKey], now, p.cfg.perMinute)
 	over := len(p.windows[chatKey]) > p.cfg.perMinute
@@ -608,11 +610,21 @@ func (p *Plugin) saveBanState(userID string, rec banRecord) {
 	}
 }
 
-func (p *Plugin) deleteBanState(userID string) {
+// deleteBanStateIfUnchanged 仅当存储中仍是 old 对应的旧封禁时才删除。
+// 条件删除保证过期清理不会覆盖或删除并发写入的新封禁（#368）。
+func (p *Plugin) deleteBanStateIfUnchanged(ctx context.Context, userID string, old banRecord) {
 	if userID == "" {
 		return
 	}
-	if err := p.store.Delete(context.Background(), namespace, "ban:"+userID); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, err := jsonx.Marshal(old)
+	if err != nil {
+		p.logger.Warn("ratelimit: marshal expired ban failed", "user", userID, "error", err)
+		return
+	}
+	if _, err := state.DeleteIf(ctx, p.store, namespace, "ban:"+userID, raw); err != nil {
 		p.logger.Warn("ratelimit: delete ban failed", "user", userID, "error", err)
 	}
 }
@@ -641,19 +653,21 @@ func (p *Plugin) purgeExpired(ctx context.Context) int {
 	}
 	p.mu.Lock()
 	now := p.now()
-	var expired []string
+	type expiredBan struct {
+		user string
+		rec  banRecord
+	}
+	var expired []expiredBan
 	for user, rec := range p.bans {
 		if rec.expired(now) {
 			delete(p.bans, user)
-			expired = append(expired, user)
+			expired = append(expired, expiredBan{user: user, rec: *copyBan(rec)})
 		}
 	}
 	p.pruneWindowsLocked(now)
 	p.mu.Unlock()
-	for _, user := range expired {
-		if err := p.store.Delete(ctx, namespace, "ban:"+user); err != nil {
-			p.logger.Warn("ratelimit: purge ban failed", "user", user, "error", err)
-		}
+	for _, item := range expired {
+		p.deleteBanStateIfUnchanged(ctx, item.user, item.rec)
 	}
 	return len(expired)
 }
