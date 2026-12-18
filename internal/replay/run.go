@@ -31,6 +31,9 @@ type Options struct {
 	Codec transport.Codec
 	// Historian 可选覆盖历史源（测试/自定义归档）；nil 时按 spool 配置打开。
 	Historian spool.Historian
+	// DistributionVersion/FrameworkVersion 写入报告元数据（#345）。
+	DistributionVersion string
+	FrameworkVersion    string
 	// Now 用于报告时间戳；默认 time.Now（测试可注入）。
 	Now func() time.Time
 }
@@ -57,7 +60,7 @@ func (c *mutableClock) Now() time.Time {
 //
 // 它只读取 spool 历史；效果进入 Recorder，没有 source/sink/outbox，也不会
 // 触碰生产状态（默认 memory state）。插件在 Setup 注册 matcher 后即开始处理，
-// scheduler 不会启动。
+// scheduler 不会启动；Host 标记 offline，持久化插件使用空存储并跳过保留清理。
 func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.Config == nil {
 		return nil, errors.New("replay: config is required")
@@ -115,12 +118,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	report := &Report{
-		Schema:      Schema,
-		Account:     account,
-		From:        opts.From.UTC(),
-		To:          opts.To.UTC(),
-		GeneratedAt: now().UTC(),
-		Events:      make([]EventRecord, 0, len(deliveries)),
+		Schema:              Schema,
+		Account:             account,
+		From:                opts.From.UTC(),
+		To:                  opts.To.UTC(),
+		GeneratedAt:         now().UTC(),
+		DistributionVersion: firstNonEmpty(opts.DistributionVersion, opts.Deps.Version.Distribution),
+		FrameworkVersion:    firstNonEmpty(opts.FrameworkVersion, opts.Deps.Version.Framework),
+		Events:              make([]EventRecord, 0, len(deliveries)),
 	}
 	began := time.Now()
 	for _, d := range deliveries {
@@ -225,4 +230,13 @@ func uniqueStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

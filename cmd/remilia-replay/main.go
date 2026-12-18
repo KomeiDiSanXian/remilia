@@ -36,20 +36,58 @@ const (
 	dateLayout = "2006-01-02"
 )
 
+// 以下变量由发布流程通过 -X 注入；本地构建保持 dev/unknown。
+//
+// distributionVersion 对应 distribution 版本（remilia-v2.x.y 去掉 remilia-v 前缀），
+// frameworkVersion 对应 framework 版本（v2.x.y）。version 是旧的单一注入点，保留为
+// distributionVersion 的兼容别名（#345）。
+var (
+	version             = "dev"
+	distributionVersion = ""
+	frameworkVersion    = "dev"
+	commit              = "unknown"
+	date                = "unknown"
+)
+
+// resolvedDistributionVersion 返回实际生效的 distribution 版本。
+func resolvedDistributionVersion() string {
+	if distributionVersion != "" {
+		return distributionVersion
+	}
+	return version
+}
+
+// versionInfo 是 --version 的单行输出；与 remilia 主程序保持同一格式。
+func versionInfo() string {
+	return fmt.Sprintf("remilia-replay distribution_version=%s framework_version=%s commit=%s built=%s",
+		resolvedDistributionVersion(), frameworkVersion, commit, date)
+}
+
+// currentVersionInfo 是注入给插件 Host 的运行期版本信息。
+func currentVersionInfo() plugin.VersionInfo {
+	return plugin.VersionInfo{
+		Distribution: resolvedDistributionVersion(),
+		Framework:    frameworkVersion,
+		Commit:       commit,
+		Built:        date,
+	}
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 type options struct {
-	configPath string
-	account    string
-	from       string
-	to         string
-	limit      int
-	out        string
-	baseline   string
-	failOnDiff bool
-	stateDir   string
+	configPath  string
+	account     string
+	from        string
+	to          string
+	limit       int
+	out         string
+	baseline    string
+	failOnDiff  bool
+	stateDir    string
+	showVersion bool
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -65,11 +103,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.baseline, "baseline", "", "baseline replay report to diff against ('-' for stdin)")
 	fs.BoolVar(&opts.failOnDiff, "fail-on-diff", false, "exit with code 3 when the diff is non-empty")
 	fs.StringVar(&opts.stateDir, "state-dir", "", "optional copied state dir for file store (default: in-memory)")
+	fs.BoolVar(&opts.showVersion, "version", false, "print version information and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
 		}
 		return exitUsage
+	}
+	if opts.showVersion {
+		fmt.Fprintln(stdout, versionInfo())
+		return exitOK
 	}
 	if opts.account == "" {
 		fmt.Fprintln(stderr, "remilia-replay: --account is required")
@@ -121,6 +164,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return exitError
 		}
 	}
+	// #345：与生产入口保持一致的插件加载顺序：先加载并设置 plugins.trust
+	// 信任策略，再注册 external_plugins（WASM），最后校验 plugins.* 名称；
+	// 任一环节失败都 fail closed，不能带着缺失的生产 handler 输出报告。
+	trustPolicy, err := cfg.PluginTrustPolicy()
+	if err != nil {
+		fmt.Fprintln(stderr, "remilia-replay:", err)
+		return exitError
+	}
+	if trustPolicy != nil {
+		registry.SetTrustPolicy(trustPolicy)
+	}
+	if err := cfg.RegisterExternalPlugins(registry, nil); err != nil {
+		fmt.Fprintln(stderr, "remilia-replay:", err)
+		return exitError
+	}
+	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
+		fmt.Fprintln(stderr, "remilia-replay:", err)
+		return exitError
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	logs := logbuf.New(1000)
 	bundle := i18n.New(cfg.I18N.Fallback)
@@ -130,7 +192,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return exitError
 		}
 	}
-	deps := app.Deps{Registry: registry, Logger: logger, I18n: bundle, Logs: logs}
+	deps := app.Deps{Registry: registry, Logger: logger, I18n: bundle, Logs: logs, Version: currentVersionInfo()}
 
 	var st state.Store
 	if opts.stateDir != "" {
@@ -145,13 +207,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	report, err := replay.Run(ctx, replay.Options{
-		Config:  cfg,
-		Account: ac,
-		From:    from,
-		To:      to,
-		Limit:   opts.limit,
-		Deps:    deps,
-		State:   st,
+		Config:              cfg,
+		Account:             ac,
+		From:                from,
+		To:                  to,
+		Limit:               opts.limit,
+		Deps:                deps,
+		State:               st,
+		DistributionVersion: resolvedDistributionVersion(),
+		FrameworkVersion:    frameworkVersion,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "remilia-replay:", err)

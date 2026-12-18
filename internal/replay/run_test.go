@@ -4,9 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/auditlog"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/messagelog"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -193,6 +199,104 @@ func (errorCodec) Decode(transport.Delivery) (event.Event, error) {
 
 func (errorCodec) Encode(effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{}, nil
+}
+
+// snapshotTree 记录目录下所有相对路径、类型与内容，用于证明回放前后完全一致。
+func snapshotTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			out[rel+"/"] = "<dir>"
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out[rel] = string(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+	return out
+}
+
+// #345：回放使用真实 messagelog/auditlog 插件与生产风格数据目录时，不得在
+// Prepare 阶段执行保留清理，也不得把回放事件追加为新的墙钟记录或改动旧文件。
+func TestReplayDoesNotWriteOrPrunePluginData(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "data", "default", "terminal", "local")
+	msgDir := filepath.Join(base, "messages")
+	auditDir := base
+	if err := os.MkdirAll(msgDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll msg: %v", err)
+	}
+	if err := os.MkdirAll(auditDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll audit: %v", err)
+	}
+	oldMsgPath := filepath.Join(msgDir, "2000-01-01.jsonl")
+	oldMsg := []byte("{}\n")
+	if err := os.WriteFile(oldMsgPath, oldMsg, 0o600); err != nil {
+		t.Fatalf("write old messagelog: %v", err)
+	}
+	oldAuditPath := filepath.Join(auditDir, "audit.jsonl")
+	oldAudit := []byte(`{"time":"2000-01-01T00:00:00Z","user_id":"old","chat_id":"old","action":"command","content":"/old"}` + "\n")
+	if err := os.WriteFile(oldAuditPath, oldAudit, 0o600); err != nil {
+		t.Fatalf("write old auditlog: %v", err)
+	}
+	before := snapshotTree(t, base)
+
+	opts := testOptions(t)
+	reg := plugin.NewRegistry()
+	for _, factory := range []plugin.Factory{messagelog.New, auditlog.New} {
+		if err := reg.Register(factory); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	opts.Deps = app.Deps{Registry: reg, Logger: slog.Default()}
+	opts.Config.Plugins = map[string]map[string]any{
+		"messagelog": {"dir": msgDir},
+		"auditlog":   {"dir": auditDir, "backend": "jsonl"},
+	}
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	opts.From = at
+	opts.To = at.Add(time.Hour)
+	opts.Now = func() time.Time { return at.Add(2 * time.Hour) }
+	opts.Historian = testHistorian{
+		{Receipt: "r-1", Seq: 1, Raw: transport.RawEvent{Payload: []byte("/ping")}, ReceivedAt: at},
+		{Receipt: "r-2", Seq: 2, Raw: transport.RawEvent{Payload: []byte("hello")}, ReceivedAt: at.Add(time.Minute)},
+	}
+
+	report, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// 插件必须真的在离线 Host 中注册并处理事件，否则“无写入”可能只是插件被跳过。
+	handlers := report.Events[0].Handlers
+	if !slices.Contains(handlers, "messagelog/group_message") || !slices.Contains(handlers, "auditlog/group_message") {
+		t.Fatalf("plugin handlers missing: %v", handlers)
+	}
+	after := snapshotTree(t, base)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("replay mutated plugin data:\nbefore=%v\nafter=%v", before, after)
+	}
+	if got, err := os.ReadFile(oldMsgPath); err != nil || string(got) != string(oldMsg) {
+		t.Fatalf("old messagelog archive changed: data=%q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(oldAuditPath); err != nil || string(got) != string(oldAudit) {
+		t.Fatalf("old auditlog archive changed: data=%q err=%v", got, err)
+	}
 }
 
 var _ spool.Historian = testHistorian(nil)

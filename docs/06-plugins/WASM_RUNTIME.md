@@ -296,8 +296,9 @@ systemd/Docker 部署请使用绝对路径。
 > 自动调用 `Plugin.Handle` 并提交效果。需要手动调用时也可以从 Host 取出实例：
 > `inst, _ := host.Get("echo"); effects, err := inst.(*wasm.Plugin).Handle(ctx, ev)`。
 >
-> 当前 `remilia-replay` 只注册 builtin 插件，不会执行 `external_plugins`；
-> 需要回放外部插件效果时应在后续版本接入。
+> `remilia-replay` 会按与生产一致的顺序加载 `plugins.trust` 与
+> `external_plugins`；加载或信任校验失败时直接报错退出，不会静默忽略外部
+> handler 后输出“生产等价”报告（#345）。
 
 ---
 

@@ -34,8 +34,12 @@ type Report struct {
 	From        time.Time           `json:"from,omitzero"`
 	To          time.Time           `json:"to,omitzero"`
 	GeneratedAt time.Time           `json:"generated_at"`
-	Summary     Summary             `json:"summary"`
-	Events      []EventRecord       `json:"events"`
+	// DistributionVersion/FrameworkVersion 记录生成报告的构建版本（#345）；
+	// 属于报告元数据，不参与 diff。
+	DistributionVersion string        `json:"distribution_version,omitempty"`
+	FrameworkVersion    string        `json:"framework_version,omitempty"`
+	Summary             Summary       `json:"summary"`
+	Events              []EventRecord `json:"events"`
 }
 
 // Summary 是回放聚合计数。
@@ -215,6 +219,14 @@ func (d DiffReport) HasChanges() bool {
 	return len(d.Events) > 0
 }
 
+// formatWindowBound 把零值时间格式化为 "-" 便于错误提示。
+func formatWindowBound(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
 // Diff 比较基线与候选报告；baselineLabel/candidateLabel 只用于展示。
 func Diff(baseline, candidate *Report, baselineLabel, candidateLabel string, generatedAt time.Time) (*DiffReport, error) {
 	if baseline == nil || candidate == nil {
@@ -225,6 +237,17 @@ func Diff(baseline, candidate *Report, baselineLabel, candidateLabel string, gen
 	}
 	if err := candidate.Validate(); err != nil {
 		return nil, err
+	}
+	// #345：不同账号或不同时间窗口的报告不可比较，否则会把错误账号的基线
+	// 误报为“无变化”。
+	if baseline.Account != candidate.Account {
+		return nil, fmt.Errorf("replay: diff account mismatch: baseline=%s candidate=%s",
+			baseline.Account.Key(), candidate.Account.Key())
+	}
+	if !baseline.From.Equal(candidate.From) || !baseline.To.Equal(candidate.To) {
+		return nil, fmt.Errorf("replay: diff window mismatch: baseline=[%s,%s] candidate=[%s,%s]",
+			formatWindowBound(baseline.From), formatWindowBound(baseline.To),
+			formatWindowBound(candidate.From), formatWindowBound(candidate.To))
 	}
 	d := &DiffReport{
 		Schema:      DiffSchema,

@@ -105,7 +105,8 @@ func accountServices(source any, deps Deps) map[string]any {
 	return services
 }
 
-// offlineServices 标记离线回放，updater 会拒绝 apply/rollback。
+// offlineServices 标记离线回放，updater 会拒绝 apply/rollback，
+// messagelog/auditlog 等持久化插件改用空存储并跳过保留清理（#345）。
 func offlineServices(deps Deps) map[string]any {
 	services := deps.services()
 	services[plugin.ServiceOffline] = true

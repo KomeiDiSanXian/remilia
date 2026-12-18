@@ -117,7 +117,9 @@ Redis 的历史长度最终受 Stream 自身保留策略（`XTRIM`/`MAXLEN`，�
 
 `remilia-replay` 默认使用**进程内 memory state**，避免回放写生产状态。需要
 接近生产语义时，显式传 `-state-dir` 指向生产状态目录的**副本**（file store）。
-Redis state 不在回放路径中自动打开。
+Redis state 不在回放路径中自动打开。离线 Host 注入 `offline=true`（#345）：
+`messagelog`/`auditlog` 使用空存储并跳过保留清理，AI 文件知识库改用内存存储，
+插件数据目录不会被创建、修改或删除。
 
 ## 5. 确定性与已知非确定性
 
@@ -154,6 +156,8 @@ Redis state 不在回放路径中自动打开。
   "from": "2026-12-01T00:00:00Z",
   "to": "2026-12-13T23:59:59.999999999Z",
   "generated_at": "2026-12-13T12:00:00Z",
+  "distribution_version": "2.0.1",
+  "framework_version": "v2.0.0",
   "summary": {"events": 2, "handled": 2, "matched": 2, "errors": 0, "effects": 2, "duration_ms": 4},
   "events": [{
     "seq": 1,
@@ -177,8 +181,8 @@ Redis state 不在回放路径中自动打开。
 }
 ```
 
-diff 报告（`remilia.replay-diff/v1`）按 `receipt`（缺失时 dedup key/seq）匹配
-事件，逐事件输出：
+diff 报告（`remilia.replay-diff/v1`）要求基线与候选的账号、`from`/`to` 窗口一致，
+否则返回错误（#345）；按 `receipt`（缺失时 dedup key/seq）匹配事件，逐事件输出：
 
 - `handlers_changed`（排序后的 handler 集合）；
 - `effect_added`/`effect_removed`/`effect_changed`（按序位置）；

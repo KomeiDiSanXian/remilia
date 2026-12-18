@@ -67,7 +67,7 @@ build-import:
 	$(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-import$(BIN_SUFFIX) ./cmd/remilia-import
 
 build-replay:
-	$(GO) build -trimpath -ldflags="-s -w" -o bin/remilia-replay$(BIN_SUFFIX) ./cmd/remilia-replay
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/remilia-replay$(BIN_SUFFIX) ./cmd/remilia-replay
 
 test:
 	$(GO) test -count=1 -race -shuffle=on -p 4 -timeout 300s ./...
