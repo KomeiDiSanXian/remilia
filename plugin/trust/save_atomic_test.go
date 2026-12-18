@@ -1,5 +1,7 @@
 package trust_test
 
+// Regression coverage for #485 (atomic lockfile save, failure cleanup and concurrent writers).
+
 import (
 	"os"
 	"path/filepath"
