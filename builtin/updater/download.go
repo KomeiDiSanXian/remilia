@@ -24,10 +24,36 @@ const (
 	maxAttestationOutput = 1024
 )
 
+// httpsRedirectClient 返回 hc 的浅拷贝，并在每一跳重定向前强制要求 HTTPS。
+//
+// 直接修改共享的 http.Client 会与并发请求竞争，因此每次请求复制客户端并
+// 组合既有 CheckRedirect，保留调用方的 Transport/Timeout/Jar（例如测试自签证书）。
+func httpsRedirectClient(hc *http.Client) *http.Client {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	clone := *hc
+	prev := hc.CheckRedirect
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req == nil || req.URL == nil || !isHTTPS(req.URL.String()) {
+			return errors.New("拒绝重定向到非 HTTPS 地址")
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		return nil
+	}
+	return &clone
+}
+
 // downloadFile 将 rawURL 下载到 dest（.part → rename），并限制大小。
 //
-// HTTPS 校验在重定向前后各做一次，防止 302 逃逸到明文通道；测试使用
-// http://127.0.0.1 时由调用方显式关闭 requireHTTPS。
+// requireHTTPS=true 时在初始地址及每一跳重定向上都强制 HTTPS，防止
+// https → http → https 链经明文中间跳转被篡改；测试使用 http://127.0.0.1
+// 时由调用方显式关闭 requireHTTPS。
 func downloadFile(ctx context.Context, hc *http.Client, rawURL, dest string, requireHTTPS bool) (int64, error) {
 	if requireHTTPS && !isHTTPS(rawURL) {
 		return 0, errors.New("拒绝非 HTTPS 下载地址")
@@ -37,7 +63,11 @@ func downloadFile(ctx context.Context, hc *http.Client, rawURL, dest string, req
 		return 0, err
 	}
 	req.Header.Set("User-Agent", "remilia-updater")
-	resp, err := hc.Do(req)
+	client := hc
+	if requireHTTPS {
+		client = httpsRedirectClient(hc)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("下载失败（%s）: %w", redactURL(rawURL), err)
 	}

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -121,6 +123,25 @@ func checksumsFor(files map[string][]byte) []byte {
 		fmt.Fprintf(&b, "%s  %s\n", hex.EncodeToString(sum[:]), name)
 	}
 	return []byte(b.String())
+}
+
+// newTLSClientTrusting 返回信任给定 httptest TLS 服务器证书的客户端，
+// 用于验证重定向链中每一跳的 TLS/HTTPS 判定（不依赖系统根证书或跳过校验）。
+func newTLSClientTrusting(t *testing.T, servers ...*httptest.Server) *http.Client {
+	t.Helper()
+	pool := x509.NewCertPool()
+	for _, srv := range servers {
+		cert := srv.Certificate()
+		if cert == nil {
+			t.Fatalf("server %s does not expose a TLS certificate", srv.URL)
+		}
+		pool.AddCert(cert)
+	}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Timeout: 30 * time.Second, Transport: tr}
 }
 
 // newReleaseServer 提供分页 Release API 与资产下载；withChecksums 决定是否发布
