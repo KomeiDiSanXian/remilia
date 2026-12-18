@@ -129,8 +129,10 @@ type Stats struct {
 
 // Health 是运行时就绪诊断快照（#267）。
 //
-// Ready 与 Ready() 一致；Reason/LastError 说明最近的 source/启动上下文故障，
-// 供 /readyz 与管理接口定位“进程还活着但入口已经停了”的情况。
+// Ready 与 Ready() 一致；Reason/LastError 说明最近的 source Recv 错误、
+// 启动连接失败、spool 配额背压或适配器通过 LastError/LastErrorAt 与
+// GatewayHealthy 暴露的入口/gateway 故障，供 /readyz 与管理接口定位
+// “进程还活着但入口已经停了”的情况。
 type Health struct {
 	Ready        bool      `json:"ready"`
 	Reason       string    `json:"reason,omitempty"`
@@ -237,8 +239,8 @@ type Runtime struct {
 	bulk           atomic.Uint64
 	queueAgeNanos  atomic.Int64
 	queueWait      queueWaitHistogram
-	// lifeDone 在 Stop/cleanupStart 时关闭，用于结束 Start 调用方 ctx 的监视协程（#267）。
-	lifeDone chan struct{}
+	// started/stopped/prepared/active 由 mu 保护；Start 调用方 ctx 不再绑定
+	// source/chat 生命周期（#267）。
 	started  bool
 	stopped  bool
 	prepared bool
@@ -499,10 +501,10 @@ func (r *Runtime) ReplyPolicy() effect.ReplyPolicy {
 }
 
 // Ready 报告运行时是否已启动、未停止且入口健康（#267）。
+// 适配器通过 LastError/LastErrorAt 或 GatewayHealthy 暴露的入口故障同样
+// 会使 Ready 为 false，恢复后自动回到 true。
 func (r *Runtime) Ready() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.readyLocked()
+	return r.Health().Ready
 }
 
 // readyLocked 报告运行时是否就绪；调用方必须持有 r.mu。
@@ -510,17 +512,79 @@ func (r *Runtime) readyLocked() bool {
 	return r.started && !r.stopped && r.active && r.health.reason == ""
 }
 
-// Health 返回就绪诊断快照；source/启动上下文故障会使其 Ready=false 并带原因（#267）。
+// sourceHealthReporter 是 Source 可选实现的入口健康信号（#267）。
+//
+// Telegram 的 LastError/LastErrorAt、WeChat 的踢下线错误共享同一语义：
+// 非 nil 表示最近一次平台入口错误尚未恢复。Runtime 在 Ready()/Health()
+// 中实时读取，适配器成功拉取/重连后自动恢复，不需要重启 runtime。
+type sourceHealthReporter interface {
+	LastError() error
+	LastErrorAt() time.Time
+}
+
+// sourceGatewayHealthReporter 是 WS gateway 适配器额外暴露的健康信号（#267）。
+type sourceGatewayHealthReporter interface {
+	GatewayHealthy() bool
+	LastGatewayError() error
+	LastGatewayErrorAt() time.Time
+}
+
+// sourceHealth 返回单个 source 当前的健康状态；健康时 unhealthy=false。
+func sourceHealth(src transport.Source) (reason, lastError string, at time.Time, unhealthy bool) {
+	if gw, ok := src.(sourceGatewayHealthReporter); ok && !gw.GatewayHealthy() {
+		at = gw.LastGatewayErrorAt()
+		if err := gw.LastGatewayError(); err != nil {
+			return "source gateway unhealthy", err.Error(), at, true
+		}
+		return "source gateway unhealthy", "", at, true
+	}
+	if rep, ok := src.(sourceHealthReporter); ok {
+		if err := rep.LastError(); err != nil {
+			return "source unhealthy", err.Error(), rep.LastErrorAt(), true
+		}
+	}
+	return "", "", time.Time{}, false
+}
+
+// Health 返回就绪诊断快照；runtime 内部故障（source Recv 错误、source
+// 连接失败、spool 配额背压）或适配器暴露的入口/gateway 故障都会使
+// Ready=false，并带原因、最后错误与发生时间（#267）。适配器恢复后自动
+// 清除其错误；Start 调用方 ctx 取消不会停止运行期入口，因此不算故障。
 func (r *Runtime) Health() Health {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return Health{
+	h := Health{
 		Ready:        r.readyLocked(),
 		Reason:       r.health.reason,
 		LastError:    r.health.lastError,
 		LastErrorAt:  r.health.lastErrorAt,
 		SourceErrors: r.health.failures,
 	}
+	active := r.started && !r.stopped && r.active
+	sources := r.cfg.Sources
+	r.mu.Unlock()
+	if !active {
+		return h
+	}
+	for _, src := range sources {
+		if src == nil {
+			continue
+		}
+		reason, lastErr, at, unhealthy := sourceHealth(src)
+		if !unhealthy {
+			continue
+		}
+		h.Ready = false
+		if h.Reason == "" {
+			h.Reason = reason
+		}
+		if h.LastError == "" {
+			h.LastError = lastErr
+		}
+		if !at.IsZero() && (h.LastErrorAt.IsZero() || at.After(h.LastErrorAt)) {
+			h.LastErrorAt = at
+		}
+	}
+	return h
 }
 
 // isSpoolQuotaError 报告 spool 后端配额耗尽错误（#351）。
@@ -684,10 +748,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.drainFinished = time.Time{}
 	r.drainErr = ""
 	r.dispatchClosed = false
-	lifeDone := make(chan struct{})
-	r.lifeDone = lifeDone
-	r.sourceCtx, r.sourceCancel = context.WithCancel(ctx)
-	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(ctx, r))
+	// #267：运行期 source/dispatch/chat 使用独立于 Start 调用方 ctx 的生命周期，
+	// 调用方取消 ctx 不会停止入口或排空队列；只有显式 Stop/Drain 才取消它们。
+	lifetime := context.WithoutCancel(ctx)
+	r.sourceCtx, r.sourceCancel = context.WithCancel(lifetime)
+	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(lifetime, r))
 	r.dispatch = make(chan dispatchItem, r.cfg.DispatchQueueSize)
 	r.chats = NewChatRunnerSetWithOptions(r.chatCtx, r.wrapHandler(), ChatRunnerOptions{
 		Workers:           r.cfg.ChatWorkers,
@@ -701,15 +766,17 @@ func (r *Runtime) Start(ctx context.Context) error {
 	go r.dispatchLoop(sourceCtx)
 	r.mu.Unlock()
 
-	// #267：Start 调用方的 ctx 被取消时必须显式降级/上报，而不是静默停止入口。
-	if ctx.Done() != nil {
-		go r.watchStartContext(ctx, lifeDone)
+	if err := ctx.Err(); err != nil {
+		r.cleanupStart()
+		return fmt.Errorf("runtime: start context: %w", err)
 	}
-
 	for _, src := range r.cfg.Sources {
-		if err := src.Connect(sourceCtx); err != nil {
+		if err := src.Connect(ctx); err != nil {
+			connectErr := fmt.Errorf("runtime: connect source: %w", err)
+			// #267：连接失败也要留下健康诊断，避免运行时静默不可用。
+			r.markUnhealthy("source connect error", connectErr)
 			r.cleanupStart()
-			return fmt.Errorf("runtime: connect source: %w", err)
+			return connectErr
 		}
 	}
 
@@ -751,12 +818,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 func (r *Runtime) cleanupStart() {
 	r.mu.Lock()
 	r.stopping = true
-	lifeDone := r.lifeDone
-	r.lifeDone = nil
 	r.mu.Unlock()
-	if lifeDone != nil {
-		close(lifeDone)
-	}
 	sourcesDone := r.stopSources()
 	r.mu.Lock()
 	var dispatch chan dispatchItem
@@ -914,13 +976,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	chatCancel := r.chatCancel
 	chats := r.chats
 	dispatch := r.closeDispatchLocked()
-	lifeDone := r.lifeDone
-	r.lifeDone = nil
 	r.mu.Unlock()
-	if lifeDone != nil {
-		// 先结束 Start ctx 监视，避免 shutdown 被误报为入口故障（#267）。
-		close(lifeDone)
-	}
 
 	if sourceCancel != nil {
 		sourceCancel()
@@ -965,16 +1021,6 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.phase = DrainPhaseStopped
 	r.mu.Unlock()
 	return closeErr
-}
-
-// watchStartContext 监视 Start 调用方的 ctx：被取消时把 runtime 标记为不健康（#267）。
-// 入口 goroutine 会随 sourceCtx 停止，这里保证 Ready()/readyz 不会继续为 true。
-func (r *Runtime) watchStartContext(ctx context.Context, lifeDone <-chan struct{}) {
-	select {
-	case <-ctx.Done():
-		r.markUnhealthy("start context canceled", fmt.Errorf("runtime: start context canceled: %w", ctx.Err()))
-	case <-lifeDone:
-	}
 }
 
 func (r *Runtime) runSource(ctx context.Context, src transport.Source) {

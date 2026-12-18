@@ -1081,24 +1081,23 @@ func TestRuntimeSourceRecvErrorMarksNotReady(t *testing.T) {
 	}
 }
 
-// TestRuntimeStartContextCancelMarksUnready 覆盖 #267：Start 调用方的 ctx 被取消时，
-// runtime 不能继续报告 ready，必须显式暴露原因。
-func TestRuntimeStartContextCancelMarksUnready(t *testing.T) {
+// TestRuntimeStartContextCancelDoesNotStopIngestion 覆盖 #267：Start 调用方 ctx
+// 只在启动阶段生效；运行开始后取消调用方 ctx 不能停止 source/dispatch/chat，
+// 事件仍必须被接收并处理，只有显式 Stop 才让 Ready() 变为 false。
+// 旧实现把 sourceCtx/chatCtx 直接派生自调用方 ctx，取消后入口静默停止。
+func TestRuntimeStartContextCancelDoesNotStopIngestion(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	src := mock.NewSource(account)
-	errCh := make(chan error, 1)
+	handled := make(chan event.Event, 1)
 	rt, err := New(Config{
 		Account: account,
 		Sources: []transport.Source{src},
 		Codec:   testCodec{},
 		Spool:   spool.NewMemory(),
-		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
-		OnError: func(err error) {
-			select {
-			case errCh <- err:
-			default:
-			}
-		},
+		Handler: HandlerFunc(func(_ context.Context, e event.Event) error {
+			handled <- e
+			return nil
+		}),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1107,26 +1106,192 @@ func TestRuntimeStartContextCancelMarksUnready(t *testing.T) {
 	if err := rt.Start(startCtx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer rt.Stop(context.Background())
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	})
 	if !rt.Ready() {
 		t.Fatal("runtime should be ready after Start")
 	}
 	cancel()
-	select {
-	case <-errCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("start context cancellation was not reported")
+	if !src.Push(transport.Delivery{
+		Receipt: "r-after-start-cancel",
+		Raw:     transport.RawEvent{Payload: []byte("chat-after-cancel")},
+	}) {
+		t.Fatal("Push failed after Start ctx cancellation")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for rt.Ready() {
-		if time.Now().After(deadline) {
-			t.Fatal("runtime still reports ready after Start ctx cancellation")
+	select {
+	case e := <-handled:
+		if e.Chat.ID != "chat-after-cancel" || e.DedupKey != "r-after-start-cancel" {
+			t.Fatalf("handled event = %+v, want event after Start ctx cancellation", e)
 		}
-		time.Sleep(5 * time.Millisecond)
+	case <-time.After(2 * time.Second):
+		t.Fatal("event was not handled after Start ctx cancellation")
+	}
+	if got := rt.Stats().Ingested; got != 1 {
+		t.Fatalf("ingested = %d, want 1 after Start ctx cancellation", got)
+	}
+	if !rt.Ready() {
+		t.Fatalf("runtime unready after Start ctx cancellation: %+v", rt.Health())
 	}
 	health := rt.Health()
-	if health.Ready || !strings.Contains(health.Reason, "context canceled") {
-		t.Fatalf("health = %+v, want unready with canceled context", health)
+	if !health.Ready || health.Reason != "" || health.LastError != "" {
+		t.Fatalf("health after Start ctx cancellation = %+v, want ready without error", health)
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if rt.Ready() {
+		t.Fatal("runtime still reports ready after explicit Stop")
+	}
+}
+
+// failingConnectSource 在 Connect 时返回固定错误，用于验证启动失败清理（#267）。
+type failingConnectSource struct {
+	ref    identity.AccountRef
+	err    error
+	closes atomic.Int32
+}
+
+func (s *failingConnectSource) Identity() identity.AccountRef { return s.ref }
+func (s *failingConnectSource) Connect(context.Context) error { return s.err }
+func (s *failingConnectSource) Recv(context.Context) ([]transport.Delivery, error) {
+	return nil, errors.New("recv should not be called after failed connect")
+}
+func (s *failingConnectSource) Ack(context.Context, transport.Receipt) error { return nil }
+func (s *failingConnectSource) Nack(context.Context, transport.Receipt, error) error {
+	return nil
+}
+func (s *failingConnectSource) Shard() (int, int, bool) { return 0, 1, false }
+func (s *failingConnectSource) Close(context.Context) error {
+	s.closes.Add(1)
+	return nil
+}
+
+// TestRuntimeStartConnectFailureCleansUp 覆盖 #267：启动期 Connect 失败仍由
+// 调用方 ctx 中止，并完成 source/outbox/lifecycle 清理，不留下半启动状态。
+func TestRuntimeStartConnectFailureCleansUp(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := &failingConnectSource{ref: account, err: errors.New("connect boom")}
+	sp := &countingSpool{Memory: spool.NewMemory()}
+	box := &countingOutbox{}
+	lc := &fakeLifecycle{}
+	rt, err := New(Config{
+		Account:     account,
+		Sources:     []transport.Source{src},
+		Codec:       testCodec{},
+		Spool:       sp,
+		Outbox:      box,
+		Lifecycle:   lc,
+		CloseOutbox: true,
+		Handler:     HandlerFunc(func(context.Context, event.Event) error { return nil }),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = rt.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "connect boom") {
+		t.Fatalf("Start error = %v, want connect boom", err)
+	}
+	if rt.Ready() {
+		t.Fatal("runtime ready after failed Connect")
+	}
+	health := rt.Health()
+	if health.Ready || health.Reason == "" || !strings.Contains(health.LastError, "connect boom") {
+		t.Fatalf("health after failed Connect = %+v, want unready with connect error", health)
+	}
+	if src.closes.Load() != 1 || box.closes.Load() != 1 || lc.stops.Load() != 1 {
+		t.Fatalf("cleanup counts: source=%d outbox=%d lifecycle=%d, want 1/1/1",
+			src.closes.Load(), box.closes.Load(), lc.stops.Load())
+	}
+	if sp.replays.Load() != 0 || box.starts.Load() != 0 || lc.activates.Load() != 0 {
+		t.Fatalf("post-connect side effects: replay=%d start=%d activate=%d, want 0",
+			sp.replays.Load(), box.starts.Load(), lc.activates.Load())
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop after failed Start: %v", err)
+	}
+}
+
+// replayFailSpool 在 Replay 时返回固定错误，用于验证启动 replay 失败清理（#267）。
+type replayFailSpool struct {
+	*spool.Memory
+	err error
+}
+
+func (s *replayFailSpool) Replay(context.Context) (<-chan transport.Delivery, error) {
+	return nil, s.err
+}
+
+// TestRuntimeStartReplayFailureCleansUp 覆盖 #267：启动期 replay 失败必须
+// 取消已建立的 source、关闭 outbox/lifecycle，且不能把 runtime 留在半启动态。
+func TestRuntimeStartReplayFailureCleansUp(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := &countingSource{}
+	sp := &replayFailSpool{Memory: spool.NewMemory(), err: errors.New("replay boom")}
+	box := &countingOutbox{}
+	lc := &fakeLifecycle{}
+	rt, err := New(Config{
+		Account:     account,
+		Sources:     []transport.Source{src},
+		Codec:       testCodec{},
+		Spool:       sp,
+		Outbox:      box,
+		Lifecycle:   lc,
+		CloseOutbox: true,
+		Handler:     HandlerFunc(func(context.Context, event.Event) error { return nil }),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = rt.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "replay boom") {
+		t.Fatalf("Start error = %v, want replay boom", err)
+	}
+	if rt.Ready() {
+		t.Fatal("runtime ready after failed replay")
+	}
+	if src.connects.Load() != 1 || src.closes.Load() != 1 || box.closes.Load() != 1 || lc.stops.Load() != 1 {
+		t.Fatalf("cleanup counts: connect=%d source_close=%d outbox_close=%d lifecycle_stop=%d, want 1/1/1/1",
+			src.connects.Load(), src.closes.Load(), box.closes.Load(), lc.stops.Load())
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop after failed Start: %v", err)
+	}
+}
+
+// TestRuntimeStartCanceledContextFails 覆盖 #267：启动调用方 ctx 已取消时
+// Start 必须以 ctx 错误失败并清理资源，而不是创建一个不可取消的运行期。
+func TestRuntimeStartCanceledContextFails(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	src := &countingSource{}
+	box := &countingOutbox{}
+	lc := &fakeLifecycle{}
+	rt, err := New(Config{
+		Account:     account,
+		Sources:     []transport.Source{src},
+		Codec:       testCodec{},
+		Spool:       spool.NewMemory(),
+		Outbox:      box,
+		Lifecycle:   lc,
+		CloseOutbox: true,
+		Handler:     HandlerFunc(func(context.Context, event.Event) error { return nil }),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := rt.Start(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start with canceled ctx = %v, want context.Canceled", err)
+	}
+	if rt.Ready() {
+		t.Fatal("runtime ready after canceled Start")
+	}
+	if src.closes.Load() != 1 || box.closes.Load() != 1 || lc.stops.Load() != 1 {
+		t.Fatalf("cleanup counts: source=%d outbox=%d lifecycle=%d, want 1/1/1",
+			src.closes.Load(), box.closes.Load(), lc.stops.Load())
 	}
 }
 
