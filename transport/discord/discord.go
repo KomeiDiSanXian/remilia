@@ -268,13 +268,16 @@ type wireEvent struct {
 	OccurredAt  time.Time              `json:"occurred_at"`
 }
 
-func (a *Adapter) emit(w wireEvent) {
+// makeDelivery 把 wireEvent 编码成统一的 Delivery；不触碰事件队列。
+//
+// webhook 路径需要在写平台 ACK 之前先完成持久化再入队，因此把构造与入队拆开。
+func (a *Adapter) makeDelivery(w wireEvent) (transport.Delivery, error) {
 	if w.OccurredAt.IsZero() {
 		w.OccurredAt = time.Now()
 	}
 	raw, err := jsonx.Marshal(w)
 	if err != nil {
-		return
+		return transport.Delivery{}, err
 	}
 	native := nativeKey(w)
 	chat := w.ChannelID
@@ -282,11 +285,38 @@ func (a *Adapter) emit(w wireEvent) {
 		chat = w.GuildID
 	}
 	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "discord", a.cfg.Account.Account, chat, native)
-	select {
-	case a.events <- transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: raw}}:
-	default:
-		// 队列满时丢弃：Discord gateway 不重投，dedup 仍可防止乱序重复。
+	return transport.Delivery{
+		Receipt: transport.Receipt(receipt),
+		Raw:     transport.RawEvent{Payload: raw},
+	}, nil
+}
+
+// enqueue 在适配器未关闭时尝试把 Delivery 放进事件通道。
+//
+// 队列满或已关闭返回错误，由调用方决定平台错误响应；webhook 交互路径绝不能
+// ACK 成功后再静默丢弃（#376）。
+func (a *Adapter) enqueue(d transport.Delivery) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return errors.New("discord: closed")
 	}
+	select {
+	case a.events <- d:
+		return nil
+	default:
+		return errors.New("discord: event queue full")
+	}
+}
+
+// emit 尝试把 gateway 事件交给事件通道；gateway 无逐事件平台 ACK，
+// 队列满/关闭时错误由调用方忽略。
+func (a *Adapter) emit(w wireEvent) error {
+	d, err := a.makeDelivery(w)
+	if err != nil {
+		return err
+	}
+	return a.enqueue(d)
 }
 
 // nativeKey 构造去重用的原生键（#221）。键必须区分同一对象的不同发生次，
@@ -422,7 +452,7 @@ func (a *Adapter) onInteractionCreate(s *discordgo.Session, i *discordgo.Interac
 			Type: deferredInteractionResponse(i.Type),
 		})
 	}
-	a.emitInteraction(i.Interaction)
+	_ = a.emitInteraction(i.Interaction)
 }
 
 func deferredInteractionResponse(t discordgo.InteractionType) discordgo.InteractionResponseType {
@@ -436,12 +466,21 @@ func deferredInteractionResponse(t discordgo.InteractionType) discordgo.Interact
 	}
 }
 
-// emitInteraction 把交互交给统一的事件通道；webhook 与 gateway 共用（#277）。
-func (a *Adapter) emitInteraction(inter *discordgo.Interaction) {
+// interactionDelivery 构造交互事件的 Delivery；webhook 与 gateway 共用（#277）。
+func (a *Adapter) interactionDelivery(inter *discordgo.Interaction) (transport.Delivery, error) {
 	if inter == nil {
-		return
+		return transport.Delivery{}, errors.New("discord: nil interaction")
 	}
-	a.emit(wireEvent{Type: "interaction_create", Interaction: inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
+	return a.makeDelivery(wireEvent{Type: "interaction_create", Interaction: inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
+}
+
+// emitInteraction 把交互交给统一的事件通道；webhook 与 gateway 共用（#277）。
+func (a *Adapter) emitInteraction(inter *discordgo.Interaction) error {
+	d, err := a.interactionDelivery(inter)
+	if err != nil {
+		return err
+	}
+	return a.enqueue(d)
 }
 
 func userID(m *discordgo.Member) string {

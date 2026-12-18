@@ -73,11 +73,21 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad interaction", http.StatusBadRequest)
 		return
 	}
-	// 命令/组件/Modal 先 deferred，避免 3 秒超时。
+	// 与 gateway 共用同一交付路径（#277），receipt/native key 保持一致。
+	d, err := a.interactionDelivery(&inter)
+	if err != nil {
+		http.Error(w, "bad interaction", http.StatusBadRequest)
+		return
+	}
+	// #376：必须先成功进入事件队列再回 deferred ACK，队列满或适配器关闭时返回
+	// 可重试的 503，让 Discord 重投，不能 ACK 后静默丢弃。
+	if err := a.enqueue(d); err != nil {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
+	// 命令/组件/Modal 在事件已入队后 deferred，避免 3 秒超时。
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"type":5}`))
-	// 与 gateway 共用同一交付路径（#277），receipt/native key 保持一致。
-	a.emitInteraction(&inter)
 }
 
 // AckInteraction 实现 transport.InteractionAcker（#235）。
