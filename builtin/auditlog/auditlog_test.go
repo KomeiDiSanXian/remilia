@@ -369,6 +369,114 @@ func TestAuditJSONLLegacyTail(t *testing.T) {
 	}
 }
 
+// TestAuditLogAdoptsExistingJSONLWhenNoBackendConfigured 覆盖 #353：未显式
+// 配置 backend/path 时，若目录中已有旧版 audit.jsonl，必须自动采用 JSONL，
+// 避免升级后静默创建空 audit.db 导致历史不可见。
+func TestAuditLogAdoptsExistingJSONLWhenNoBackendConfigured(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	now := time.Now().UTC()
+	legacy := fmt.Sprintf(`{"time":%q,"event_id":"e1","chat_id":"g","user_id":"u","kind":"group_message","text":"/legacy"}`,
+		now.Add(-2*time.Hour).Format(time.RFC3339))
+	fresh := mustMarshalLine(t, Record{
+		Time: now.Add(-time.Hour), UserID: "u2", ChatID: "g", Action: "permission.grant", Content: "/perm grant u3 admin",
+	})
+	if err := os.WriteFile(path, []byte(legacy+"\n"+fresh), 0o600); err != nil {
+		t.Fatalf("write legacy audit.jsonl: %v", err)
+	}
+
+	ctx := context.Background()
+	env := newTestEnv(t, map[string]any{"dir": dir})
+	if env.plugin.backend != backendJSONL {
+		t.Fatalf("backend = %q, want %q", env.plugin.backend, backendJSONL)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "audit.db")); !os.IsNotExist(err) {
+		t.Fatalf("audit.db should not be created when adopting legacy JSONL: %v", err)
+	}
+	recs, err := env.plugin.Recent(ctx, 10)
+	if err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("legacy recent records = %+v, want 2", recs)
+	}
+	if recs[0].Action != ActionCommand || recs[0].Content != "/legacy" {
+		t.Fatalf("legacy record = %+v", recs[0])
+	}
+	if recs[1].Action != "permission.grant" || recs[1].Content != "/perm grant u3 admin" {
+		t.Fatalf("fresh record = %+v", recs[1])
+	}
+	byAction, err := env.plugin.ByAction(ctx, "permission.grant", 10)
+	if err != nil || len(byAction) != 1 || byAction[0].Content != "/perm grant u3 admin" {
+		t.Fatalf("ByAction = %+v, %v", byAction, err)
+	}
+
+	// 新记录继续追加到旧 JSONL，历史不被覆盖或重复。
+	env.process(t, "/ping")
+	recs, err = env.plugin.Recent(ctx, 10)
+	if err != nil {
+		t.Fatalf("Recent after append: %v", err)
+	}
+	if len(recs) != 3 || recs[2].Content != "/ping" {
+		t.Fatalf("records after append = %+v", recs)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	for _, want := range []string{"/legacy", "/perm grant u3 admin", "/ping"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("audit.jsonl missing %q: %s", want, raw)
+		}
+	}
+
+	// 重复启动仍采用同一 JSONL，不重复导入、不生成空库。
+	if err := env.host.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	env2 := newTestEnv(t, map[string]any{"dir": dir})
+	if env2.plugin.backend != backendJSONL {
+		t.Fatalf("restart backend = %q, want %q", env2.plugin.backend, backendJSONL)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "audit.db")); !os.IsNotExist(err) {
+		t.Fatalf("restart created audit.db: %v", err)
+	}
+	recs, err = env2.plugin.Recent(ctx, 10)
+	if err != nil {
+		t.Fatalf("restart Recent: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("restart recent count = %d, want 3 (no duplicates): %+v", len(recs), recs)
+	}
+}
+
+// TestAuditExplicitSQLiteIgnoresLegacyJSONLAdoption 确认显式配置语义不变：
+// 即使目录中存在旧版 audit.jsonl，显式 backend=sqlite 仍使用 audit.db。
+func TestAuditExplicitSQLiteIgnoresLegacyJSONLAdoption(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	line := mustMarshalLine(t, Record{
+		Time: time.Now().UTC().Add(-time.Hour), UserID: "u", Action: ActionCommand, Content: "/legacy",
+	})
+	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+		t.Fatalf("write legacy audit.jsonl: %v", err)
+	}
+	env := newTestEnv(t, map[string]any{"dir": dir, "backend": "sqlite"})
+	if env.plugin.backend != backendSQLite {
+		t.Fatalf("explicit backend = %q, want %q", env.plugin.backend, backendSQLite)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "audit.db")); err != nil {
+		t.Fatalf("explicit sqlite did not create audit.db: %v", err)
+	}
+	recs, err := env.plugin.Recent(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("explicit sqlite unexpectedly read legacy JSONL: %+v", recs)
+	}
+}
+
 func TestAuditRestartPersistenceSQLite(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

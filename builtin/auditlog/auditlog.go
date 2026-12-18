@@ -13,6 +13,10 @@
 //   - jsonl（兼容旧版）：继续写 <dir>/audit.jsonl，查询扫描该文件；旧记录缺少
 //     action/content 时按 kind/text 补全。旧配置 path=...jsonl 会自动走该后端。
 //
+// 未显式配置 backend/path 时，若 <dir>/audit.jsonl 已存在，会自动采用旧版
+// JSONL 后端（#353），避免升级后静默创建空 audit.db 导致历史不可见；显式
+// backend/path 配置语义保持不变。
+//
 // 配置：
 //   - backend: sqlite | jsonl
 //   - dir: 数据目录，默认 data/<tenant>/<platform>/<account>
@@ -101,6 +105,8 @@ type config struct {
 	path              string
 	retentionDays     int
 	retentionInterval time.Duration
+	// adoptedLegacyJSONL 记录未显式配置 backend/path 时自动采用的旧版 JSONL 路径。
+	adoptedLegacyJSONL string
 }
 
 // New 返回插件工厂描述符。
@@ -134,6 +140,16 @@ func setup(pctx *plugin.Context) (any, error) {
 	logger := pctx.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if cfg.adoptedLegacyJSONL != "" {
+		logger.Warn("auditlog: 检测到旧版 audit.jsonl，未显式配置 backend/path，已自动采用 JSONL 后端；如需改用 SQLite 请设置 backend: sqlite 并迁移历史记录",
+			"path", cfg.adoptedLegacyJSONL)
+	} else if cfg.backend == backendSQLite {
+		legacy := filepath.Join(cfg.dir, "audit.jsonl")
+		if info, err := os.Stat(legacy); err == nil && !info.IsDir() {
+			logger.Warn("auditlog: 检测到旧版 audit.jsonl 但当前使用 SQLite 后端，旧历史不会自动可见；如需保留旧历史请设置 plugins.auditlog.backend: jsonl 或迁移到 SQLite",
+				"path", legacy)
+		}
 	}
 	account := ""
 	if pctx.Account != nil {
@@ -179,14 +195,30 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 		}
 		cfg.dir = base
 	}
+	pathConfigured := false
 	if raw, ok := pctx.Config["path"].(string); ok {
-		cfg.path = strings.TrimSpace(raw)
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			cfg.path = trimmed
+			pathConfigured = true
+		}
 	}
+	backendConfigured := false
 	if raw, ok := pctx.Config["backend"].(string); ok && strings.TrimSpace(raw) != "" {
 		cfg.backend = strings.ToLower(strings.TrimSpace(raw))
+		backendConfigured = true
 	} else if strings.HasSuffix(strings.ToLower(cfg.path), ".jsonl") {
 		// 兼容旧配置：path 指向 audit.jsonl 时继续使用 JSONL 后端。
 		cfg.backend = backendJSONL
+	}
+	if !backendConfigured && !pathConfigured {
+		// #353：升级时未显式配置 backend/path 且目录里已有旧版 audit.jsonl，
+		// 自动采用 JSONL 后端，避免静默创建空 audit.db 丢失历史可见性。
+		legacy := filepath.Join(cfg.dir, "audit.jsonl")
+		if info, err := os.Stat(legacy); err == nil && !info.IsDir() {
+			cfg.backend = backendJSONL
+			cfg.path = legacy
+			cfg.adoptedLegacyJSONL = legacy
+		}
 	}
 	switch cfg.backend {
 	case backendSQLite, backendJSONL:
