@@ -2,9 +2,11 @@ package redisoutbox
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -43,10 +45,42 @@ func testClient(t *testing.T) *redis.Client {
 	return client
 }
 
+// uniqueTestAccount 生成跨调用/跨进程唯一的 Redis outbox 测试账号。
+//
+// #421：不能用 time.Now().UnixNano()；Windows 时钟粒度较粗且并发测试进程
+// 共享 Redis 时可能得到相同账号，导致前缀和 cleanup 相互覆盖。
+func uniqueTestAccount() identity.AccountRef {
+	return identity.AccountRef{
+		Tenant:   "t",
+		Platform: "p",
+		Account:  fmt.Sprintf("%d-%s", os.Getpid(), rand.Text()),
+	}
+}
+
+// TestTestOutboxAccountNamespaceUnique 覆盖 #421：大量快速生成的测试命名空间
+// 必须互不重复且满足 account/key 校验，不依赖 Redis 或时钟。
+func TestTestOutboxAccountNamespaceUnique(t *testing.T) {
+	const n = 1000
+	seen := make(map[string]struct{}, n)
+	for i := range n {
+		ref := uniqueTestAccount()
+		if err := ref.Validate(); err != nil {
+			t.Fatalf("account %d invalid: %v", i, err)
+		}
+		if strings.ContainsAny(ref.Key(), "{}") {
+			t.Fatalf("account %d key contains braces: %q", i, ref.Key())
+		}
+		if _, dup := seen[ref.Account]; dup {
+			t.Fatalf("account namespace collision at %d: %q", i, ref.Account)
+		}
+		seen[ref.Account] = struct{}{}
+	}
+}
+
 func testOutbox(t *testing.T, cfg Config) (*Outbox, *redis.Client) {
 	t.Helper()
 	client := testClient(t)
-	cfg.Account = identity.AccountRef{Tenant: "t", Platform: "p", Account: fmt.Sprintf("%d", time.Now().UnixNano())}
+	cfg.Account = uniqueTestAccount()
 	cfg.Client = client
 	if cfg.Send == nil {
 		cfg.Send = func(context.Context, effect.Effect) error { return nil }
