@@ -36,7 +36,8 @@ const (
 var kvImportTypes = []string{typeWelcome, typeCustomCommands, typeAutoresponder}
 
 // allImportTypes 是 -types=all 展开后的完整顺序，也是报告与帮助文本的顺序。
-var allImportTypes = []string{typePermission, typeACL, typeWelcome, typeCustomCommands, typeAutoresponder}
+// messagelog 追加在末尾，保持既有类型的报告顺序兼容。
+var allImportTypes = []string{typePermission, typeACL, typeWelcome, typeCustomCommands, typeAutoresponder, typeMessagelog}
 
 // legacyStateKey 是 v1 各插件写入 LevelDB 的唯一快照键。
 const legacyStateKey = "state"

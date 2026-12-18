@@ -11,8 +11,9 @@ const directionIn = "in"
 
 // record 是一条消息归档记录。
 //
-// direction 目前固定为 "in"：v2 还没有插件级出站钩子，本插件看不到其他
-// 插件发送的消息，出站记录在 #167 中明确不在范围内（见包注释）。
+// 实时捕获的 direction 固定为 "in"：v2 还没有插件级出站钩子，本插件看不到其他
+// 插件发送的消息，在线出站记录在 #167 中明确不在范围内（见包注释）。v1
+// messagelog 导入可保留历史出站记录为 direction="out"（#453）。
 type record struct {
 	Time        time.Time    `json:"time"`
 	EventID     string       `json:"event_id"`

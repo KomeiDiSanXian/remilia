@@ -1,8 +1,8 @@
 # remilia-import
 
-把 v1 的权限/ACL 与插件数据迁移到 v2 的 `file`/`sqlite` state。工具只读取 v1 数据，
-从不写入 v1 侧；permission/acl 采用非破坏性合并，legacy 数据幂等写入并默认保留 v2
-冲突值，可以安全地重复执行。
+把 v1 的权限/ACL、插件数据与 messagelog 历史迁移到 v2 的 `file`/`sqlite` state 和
+messagelog JSONL/SQLite 后端。工具只读取 v1 数据，从不写入 v1 侧；permission/acl 采用
+非破坏性合并，legacy 数据与 messagelog 记录幂等写入并默认保留 v2 冲突值，可以安全地重复执行。
 
 ```bash
 go run ./cmd/remilia-import \
@@ -13,8 +13,21 @@ go run ./cmd/remilia-import \
   -dry-run
 ```
 
-去掉 `-dry-run` 才会真正写入。迁移前请先停止 v1 bot，并备份 v1 `data/` 与 v2 state 目录。
-v1 的 SQLite 默认位于 `<v1 data>/db/bot.db`（各插件的 LevelDB 位于 `<v1 data>/welcome` 等目录）。
+去掉 `-dry-run` 才会真正写入。迁移前请先停止 v1 bot，并备份 v1 `data/` 与 v2 state / messages 目录。
+v1 的 SQLite 默认位于 `<v1 data>/db/bot.db`，messagelog 位于 `<v1 data>/db/messagelog.db`
+（各插件的 LevelDB 位于 `<v1 data>/welcome` 等目录）。
+
+仅导入 v1 messagelog 时不需要 v2 state 目录：
+
+```bash
+go run ./cmd/remilia-import \
+  -types=messagelog \
+  -account=t/p/a \
+  -msglog-db=/srv/v1/data/db/messagelog.db \
+  -msglog-dir=data/v2/t/p/a/messages \
+  -msglog-backend=jsonl \
+  -dry-run
+```
 
 ## 参数
 
@@ -30,9 +43,12 @@ v1 的 SQLite 默认位于 `<v1 data>/db/bot.db`（各插件的 LevelDB 位于 `
 | `-v1-welcome-kv` | 空 | 显式指定 v1 welcome 的 LevelDB 目录（优先于 `-v1-kv-root`） |
 | `-v1-customcommands-kv` | 空 | 显式指定 v1 customcommands 的 LevelDB 目录（优先于 `-v1-kv-root`） |
 | `-v1-autoresponder-kv` | 空 | 显式指定 v1 autoresponder 的 LevelDB 目录（优先于 `-v1-kv-root`） |
-| `-types` | `all` | `all` 或逗号列表：`permission,acl,welcome,customcommands,autoresponder` |
-| `-dry-run` | `false` | 只读打开现有 v2 state，逐项打印 `add`/`remove`/`skip`/`overwrite` 决策与汇总计数；不创建或修改任何 state 文件/目录 |
-| `-force` | `false` | v2 已有不同值时以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder；dry-run 同样显示 `overwrite` 决策，permission/acl 不受影响） |
+| `-msglog-db` | 空 | v1 messagelog SQLite 数据库路径；省略时取 `<-db 所在目录>/messagelog.db` 或 `<-v1-kv-root>/db/messagelog.db`（若该默认路径不存在且 `-db` 本身含 `message_records` 表则回退到 `-db`；v1 配置了 `messagelog.db_path` 时传该路径） |
+| `-msglog-dir` | `data/<tenant>/<platform>/<account>/messages` | v2 messagelog 数据目录（与 `plugins.messagelog.dir` 相同） |
+| `-msglog-backend` | `jsonl` | v2 messagelog 后端：`jsonl` 或 `sqlite`（必须与插件配置一致） |
+| `-types` | `all` | `all` 或逗号列表：`permission,acl,welcome,customcommands,autoresponder,messagelog` |
+| `-dry-run` | `false` | 只读打开现有 v2 state，逐项打印 `add`/`remove`/`skip`/`overwrite` 决策与汇总计数；选择 messagelog 时只读 v1 源并打印映射计划/字段报告，不打开/创建目标目录、`messages.db` 或 state 文件/目录 |
+| `-force` | `false` | v2 已有不同值时以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder；dry-run 同样显示 `overwrite` 决策，permission/acl 与 messagelog 不受影响） |
 
 `-db` 指定的 v1 SQLite 必须以只读/immutable 方式存在且非空：路径不存在、0 字节文件、
 或所选 `-types` 没有任何对应 v1 表时直接失败并给出可操作错误，导入器不会通过
@@ -44,6 +60,9 @@ v1 的 SQLite 默认位于 `<v1 data>/db/bot.db`（各插件的 LevelDB 位于 `
 
 只迁移 KV 数据时不需要 v1 SQLite：`-types welcome` 不会打开/创建 `-db` 指定的文件，报告中的
 `acl_mode` 显示为 `not-selected`。反过来，`-types permission` 不会读取任何 v1 LevelDB。
+`-types messagelog` 只读取 `-msglog-db` 指定的 v1 messagelog SQLite，不打开 v1 permission
+`-db` 也不读取 LevelDB/state；`-msglog-db` 显式指定但文件不存在、为空或不是 SQLite 直接报错，
+`-types=all` 且未显式指定时缺失默认路径按“该插件从未使用”报告空数据。
 
 ## 导入范围
 
@@ -79,6 +98,41 @@ message:delete,message:pin,user:mute,user:kick,command:use`。
 不再打印 v1 模式伪装成结果。如果现有 v2 `acl/mode` 与 v1 模式不一致（`blacklist`、`whitelist`、
 `disabled` 之间任意不同），导入会在写入任何条目之前失败并返回 `acl mode mismatch: ...`；
 需要在 v2 中先对齐 `acl/mode` 再重跑，拒绝把白名单条目合并成黑名单拒绝项（或反之）。
+
+### messagelog（v1 SQLite → v2 JSONL/SQLite，#453）
+
+v1 messagelog 默认在 `<v1 data>/db/messagelog.db`，包含 `message_records`、
+`message_attachments`（旧库/测试夹具兼容 `attachment_records`）与 `message_mentions` 表。
+导入器以只读/immutable 方式打开 v1 数据库（不写入 v1，也不创建 `-wal`/`-shm`），流式分批
+写入 v2 的 JSONL 日文件或 SQLite `messages.db`。
+
+| v1 字段/表 | v2 messagelog | 说明 |
+| --- | --- | --- |
+| `message_records.timestamp`（UnixNano） | `time`（UTC） | 保留原始时间戳；NULL/0/非法整数/文本视为 malformed 行（`unmapped`，不中断合法行） |
+| `event_id` | `event_id` | 原样保留；空/空白的旧行按 platform/消息 ID/chat/user/时间/正文生成确定性 `v1-msg-<hash>` |
+| `platform_message_id` | `native_id` | 旧库缺列时为空 |
+| `chat_id` / `user_id` | `chat_id` / `user_id` | 原样保留 |
+| `kind` | `kind` | 小写归一化（`GROUP_MESSAGE`→`group_message`，`OUTBOUND`→`outbound`） |
+| `content` | `text` | 按 v2 统一脱敏规则处理一次性码/凭据 |
+| `is_outbound` | `direction` | `0`→`in`，非 0→`out`（历史出站语义保留） |
+| `message_attachments` / `attachment_records` | `attachments[]` | 按 `message_id` 优先、`event_id` 回退关联；保留 `type/url/mime/name/size`，`mime_type` 或 `mime` 列均识别，存在 `media_id` 列时保留；仅元数据不下载二进制；重复附件行确定性去重 |
+| `message_mentions` | — | 报告 `mentions=<行数>`（v2 record schema 无 mentions 字段） |
+
+以下 v1-only 字段无法映射，会在报告中以 `note: unmappable v1 fields: <category>=<count> (...)` 显式列出
+（含字段名与样例行号），**不会中止有效记录**：
+
+- request/reply 链：`request_id`、`reply_to_id`、`reply_to_event_id`、`reply_to_message_id`
+- 墓碑与状态：`is_recalled`/`recalled_at`（撤回记录仍导入基础字段，不保留隐藏墓碑）、`is_edited`/`edited_at`、
+  `send_status`/`last_error`/`triggered_by`
+- 消息元数据：`platform`、`raw_type`、`chat_name`、`user_name`、`user_role`、`parent_id`、`created_at`
+- `message_mentions` 行（v2 schema 无字段，不导入）
+
+导入按 `event_id` 幂等：同一批内重复、目标中已存在的记录会被跳过（`skipped` 计数）；
+JSONL 后端按 UTC 日文件用临时文件 + rename 原子替换并按时间排序，SQLite 后端按事务批次
+提交，批内任意失败/取消都会整批回滚；中断后重跑保持幂等且不会留下半批记录。
+`-dry-run` 不打开或创建目标目录/数据库，只输出计划计数（`note: dry-run: planned records=...`）
+与字段报告。导入后的记录可由 `/msglog tail|query|stats` 立即查询，并受 v2
+`plugins.messagelog.retention_days` 保留策略清理（包括附件元数据）。
 
 ### welcome（LevelDB）
 
@@ -160,7 +214,7 @@ type=customcommands total=1 mapped=1 unmapped=0 skipped=0
 type=autoresponder total=1 mapped=1 unmapped=0 skipped=0
 type=job total=1 mapped=0 unmapped=1 skipped=0
   unmapped: v1 的定时任务/后台作业在配置与插件代码中注册……
-imported permissions=1 role_users=0 acl_users=1 acl_mode=blacklist welcome=2 customcommands=1 autoresponder=1 state=/srv/v2/data/t/p/a/state
+imported permissions=1 role_users=0 acl_users=1 acl_mode=blacklist welcome=2 customcommands=1 autoresponder=1 messagelog=0 msglog_backend=jsonl msglog_dir=data/t/p/a/messages state=/srv/v2/data/t/p/a/state
 ```
 
 `-dry-run` 除了打印 legacy 计划写入的 `namespace/key/value`（`plan:` 行），还会只读读取
@@ -191,7 +245,9 @@ v2 数据，所以汇总里的 `remove=` 恒为 0。`preserved=` 统计因保留
 时直接报错且不写入。
 
 `mapped` 是成功映射的记录数；`welcome`/`customcommands`/`autoresponder` 的最终计数是实际写入的
-记录数（同一条 welcome 记录可能对应多个 state key）。
+记录数（同一条 welcome 记录可能对应多个 state key）。`messagelog` 报告的 `mapped` 是本次实际新写入
+的记录数，重跑已存在的记录计入 `skipped` 并输出 `note: already present in v2 messagelog and skipped=N`；
+dry-run 的 `mapped` 是计划导入的有效记录数。
 
 存在无法映射的 v1 数据时，工具会先完成可映射部分并打印全部说明，最后以非零退出码失败：
 
@@ -215,6 +271,8 @@ remilia-import: v1 数据中有 3 条无法映射（customcommands=1 autorespond
   “曾在 v2 撤销/删除”。各状态条目互不删除，`remove=0`。
 - **ACL 模式一致性（#347）**：现有 v2 `acl/mode` 与 v1 模式不同时导入直接失败（`acl mode mismatch`），
   不合并任何条目；汇总与 `-dry-run` 中的 `acl_mode=` 始终显示实际生效的 v2 模式。
+- **messagelog 按 `event_id` 幂等（#453）**：重复导入不会新增重复记录/附件；JSONL 按 UTC 日文件、
+  SQLite 按事务批次原子写入，取消/失败只回滚当前批，已提交批在重跑时被跳过，因此中断后可直接重跑。
 - **welcome / customcommands / autoresponder 幂等且默认保留 v2 冲突**：写入的值是确定性的
   （JSON 由 `internal/jsonx` 稳定序列化，welcome 直接写原始字符串/布尔）；同一份 v1 数据重复
   执行结果相同。默认（不带 `-force`）遇到 v2 已存在**不同**值时保留 v2 值，逐条打印
@@ -229,10 +287,12 @@ remilia-import: v1 数据中有 3 条无法映射（customcommands=1 autorespond
 - 同一个 v1 群/规则的部分 key 冲突、部分 key 成功写入时，该记录仍计入实际导入数；冲突 key 的
   说明会单独列出。
 
-## v1 LevelDB 只读说明
+## v1 LevelDB / SQLite 只读说明
 
 - `welcome`/`customcommands`/`autoresponder` 都用 `leveldb.OpenFile(path, &opt.Options{ReadOnly: true})`
   打开，读取键 `state` 后立即关闭；只读打开不会写入、压缩或修改 v1 数据文件。
+- `-msglog-db` 以 `mode=ro&immutable=1` 打开 v1 messagelog SQLite，只读且不创建
+  `-wal`/`-shm` 等旁路文件；仍请先停止 v1 bot，且不要让 v1 与 v2 同时运行同一账号。
 - goleveldb 仍会短暂持有目录锁，因此迁移期间必须先停止 v1 bot。
 - `-v1-kv-root` 应指向 v1 的 `data/` 根目录（其下就是各插件的 LevelDB 目录）；不要把
-  `-state-dir` 指到 v1 的 `data/` 下，二者必须分离。
+  `-state-dir`/`-msglog-dir` 指到 v1 的 `data/` 下，二者必须分离。

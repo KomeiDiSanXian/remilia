@@ -21,16 +21,22 @@
 // 空白/标点分隔的 ASCII 字母数字词（转小写）、相邻汉字组成的二字组，忽略
 // 单字符 token 和内置的少量中英文停用词；不做词形还原或真正的中文分词。
 //
-// 出站记录在本 issue（#167）中明确不在范围内：v2 目前没有插件级出站钩子，
-// 本插件看不到其他插件发送的消息，因此 direction 固定为 "in"。等框架提供
-// 出站观察者后再补 outbound 写入与查询。
+// 在线捕获的出站记录仍不在本插件范围内：#167 明确 v2 目前没有插件级出站钩子，
+// 本插件看不到其他插件发送的消息，因此实时归档的 direction 固定为 "in"（等框架
+// 提供出站观察者后再补 outbound 捕获与查询）。v1 导入的出站历史记录会保留
+// direction="out"（见下）。
 //
-// v1 messagelog 数据导入作为 #167 的 scope 拆分由后续 issue #453 跟踪（当前版本
-// 未提供导入器）。v1 使用 GORM 的
-// message_records / message_mentions / attachment_records 多表结构，并保存
-// request/reply 链、撤回墓碑等 v2 记录模型没有的字段，无法一一映射；同时
-// cmd/remilia-import 由其他工作流维护。需要迁移时可按 [record] 的 JSONL
-// 字段从 v1 导出，再直接写入 JSONL 后端的日文件。
+// v1 messagelog 数据由 cmd/remilia-import -types messagelog 导入（#453）：以只读/
+// immutable 方式读取 v1 SQLite 的 message_records / message_attachments（旧库兼容
+// attachment_records）与 message_mentions，映射 timestamp、chat/user/event ID、
+// platform_message_id→native_id、kind、text、direction 与附件元数据
+// type/url/mime/name/size/media_id，并写入 v2 JSONL 或 SQLite 后端
+// （-msglog-backend/-msglog-dir，默认与插件 dir 相同）。v1 的 request/reply 链、
+// 撤回/编辑墓碑、出站发送状态与 mentions 无法由 v2 [record] schema 表达，导入器
+// 在报告中逐项显式列出（不会中止有效记录）。导入按 event_id 幂等、按批原子提交，
+// -dry-run 不打开或创建目标存储，重跑/中断恢复不会产生重复记录；导入后的数据
+// 直接由 /msglog tail/query/stats 与保留策略读取。框架/外部转换器也可通过
+// [OpenImporter]/[Importer.ImportBatch] 使用同一套原子导入目标写入接口。
 package messagelog
 
 import (

@@ -1,4 +1,4 @@
-// Command remilia-import 将 v1 的权限/ACL 与插件数据导入 v2 的 file/sqlite state。
+// Command remilia-import 将 v1 的权限/ACL、插件数据与 messagelog 历史导入 v2。
 //
 // # SQLite（permission / acl）
 //
@@ -42,6 +42,21 @@
 // 会逐条打印 unmapped 说明，不会静默丢弃。v1 的定时任务/后台作业定义在配置
 // 与插件代码里，不在数据文件中，导入器按 unmapped 报告并给出人工迁移指引。
 //
+// # SQLite（messagelog，#453）
+//
+// 读取 v1 messagelog 的只读 SQLite（默认与 -db 同目录的 messagelog.db，或
+// -msglog-db 显式指定；v1 配置 messagelog.db_path 可指向其他路径），把
+// message_records / message_attachments（旧库兼容 attachment_records）与
+// message_mentions 映射到 v2 messagelog 的 JSONL 或 SQLite 后端（-msglog-backend，
+// 目录 -msglog-dir，默认 data/<tenant>/<platform>/<account>/messages）：
+// timestamp、chat/user/event ID、platform_message_id→native_id、kind、text、
+// direction（is_outbound→out）与附件元数据 type/url/mime/name/size/media_id
+// 保留；v1 的 request/reply 链、撤回/编辑墓碑、出站发送状态、消息提及
+// （mentions）等无法映射的字段在报告中显式列出（note: unmappable v1 fields），
+// 不会中止有效记录。导入按 event_id 幂等、-dry-run 不打开/创建目标存储、按批
+// 原子提交，中断后重跑不会产生重复记录或半批数据。v1 数据库以只读/immutable
+// 打开，绝不写入 v1 数据；v1 与 v2 不要同时运行同一账号。
+//
 // 默认 -types=all；可用 -types 只导入部分类型。写入是幂等的：重复执行相同
 // 数据得到相同值。v2 已有不同值时默认保留 v2 并在报告中逐条提示，只有
 // -force 才以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder）。
@@ -60,6 +75,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -93,11 +109,21 @@ func main() {
 }
 
 func run() error {
-	return runWith(os.Args[1:], os.Stdout, os.Stderr)
+	// 信号取消会经由原子批次写入传播：当前批回滚，已提交批保留，重跑幂等。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return runWithContext(ctx, os.Args[1:], os.Stdout, os.Stderr)
 }
 
 // runWith 是 run 的可测试入口：参数与输出显式注入，便于验证 dry-run 报告。
 func runWith(args []string, stdout, stderr io.Writer) error {
+	return runWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fs := flag.NewFlagSet("remilia-import", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dbPath := fs.String("db", "data/bot.db", "v1 SQLite database path")
@@ -110,13 +136,22 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	welcomeKV := fs.String("v1-welcome-kv", "", "explicit v1 welcome LevelDB directory (overrides -v1-kv-root)")
 	customCommandsKV := fs.String("v1-customcommands-kv", "", "explicit v1 customcommands LevelDB directory (overrides -v1-kv-root)")
 	autoresponderKV := fs.String("v1-autoresponder-kv", "", "explicit v1 autoresponder LevelDB directory (overrides -v1-kv-root)")
-	typesRaw := fs.String("types", "all", "data types: all or comma list of permission,acl,welcome,customcommands,autoresponder")
+	msglogDB := fs.String("msglog-db", "", "v1 messagelog SQLite database path (default <dir of -db>/messagelog.db or <v1-kv-root>/db/messagelog.db)")
+	msglogDir := fs.String("msglog-dir", "", "v2 messagelog messages directory (default data/<tenant>/<platform>/<account>/messages)")
+	msglogBackend := fs.String("msglog-backend", "jsonl", "v2 messagelog backend: jsonl | sqlite")
+	typesRaw := fs.String("types", "all", "data types: all or comma list of permission,acl,welcome,customcommands,autoresponder,messagelog")
 	force := fs.Bool("force", false, "overwrite conflicting non-empty v2 values in welcome/customcommands/autoresponder")
 	var roleLevels roleLevelFlags
 	fs.Var(&roleLevels, "role-level", "custom role level name=level (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	msglogDBExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "msglog-db" {
+			msglogDBExplicit = true
+		}
+	})
 	types, err := parseImportTypes(*typesRaw)
 	if err != nil {
 		return err
@@ -132,15 +167,48 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := *stateDir
 	if dir == "" {
 		dir = fmt.Sprintf("data/%s/%s/%s/state", ref.Tenant, ref.Platform, ref.Account)
 	}
-	// dry-run 与正常导入都需要读取现有 v2 state（只读快照），用于报告有效的
-	// acl/mode 以及逐项 add/remove/skip 差异决策（#269/#347）。
-	snapshot, err := loadStateSnapshot(context.Background(), *stateBackend, dir, ref.Key())
-	if err != nil {
-		return err
+	msglogDBPath := strings.TrimSpace(*msglogDB)
+	if msglogDBPath == "" {
+		if root := strings.TrimSpace(*kvRoot); root != "" {
+			msglogDBPath = filepath.Join(root, "db", "messagelog.db")
+		} else {
+			msglogDBPath = filepath.Join(filepath.Dir(*dbPath), "messagelog.db")
+		}
+		// 兼容把 message_records 表放在 -db 同一 SQLite 文件中的导出/夹具。
+		if _, statErr := os.Stat(msglogDBPath); errors.Is(statErr, os.ErrNotExist) &&
+			sqliteFileHasTable(*dbPath, "message_records") {
+			msglogDBPath = strings.TrimSpace(*dbPath)
+		}
+	}
+	msglogDirPath := strings.TrimSpace(*msglogDir)
+	if msglogDirPath == "" {
+		msglogDirPath = filepath.Join("data", ref.Tenant, ref.Platform, ref.Account, "messages")
+	}
+	msglogBackendName := strings.ToLower(strings.TrimSpace(*msglogBackend))
+	if msglogBackendName == "" {
+		msglogBackendName = "jsonl"
+	}
+	// permission/acl/welcome/customcommands/autoresponder 依赖 v2 state 快照；
+	// 只导入 messagelog 时不读取也不创建 state。
+	needState := types.has(typePermission) || types.has(typeACL) || types.has(typeWelcome) ||
+		types.has(typeCustomCommands) || types.has(typeAutoresponder)
+	var snapshot *snapshotStore
+	if needState {
+		// dry-run 与正常导入都需要读取现有 v2 state（只读快照），用于报告有效的
+		// acl/mode 以及逐项 add/remove/skip 差异决策（#269/#347）。
+		snapshot, err = loadStateSnapshot(ctx, *stateBackend, dir, ref.Key())
+		if err != nil {
+			return err
+		}
+	} else {
+		snapshot = newSnapshotStore()
 	}
 	snapshotScoped := state.Scoped(snapshot, ref.Key())
 
@@ -171,7 +239,7 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	}
 	aclMode := "not-selected"
 	if types.has(typeACL) {
-		aclMode, err = effectiveACLMode(context.Background(), snapshotScoped, acl)
+		aclMode, err = effectiveACLMode(ctx, snapshotScoped, acl)
 		if err != nil {
 			return err
 		}
@@ -224,6 +292,30 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 		reports = append(reports, jobLegacyReport())
 	}
 
+	msglogImported := 0
+	var msglogReport *legacyReport
+	var msglogErr error
+	if types.has(typeMessagelog) {
+		msglogReport, msglogImported, msglogErr = importV1Messagelog(ctx, msglogImportOptions{
+			sourcePath:      msglogDBPath,
+			targetDir:       msglogDirPath,
+			targetBackend:   msglogBackendName,
+			dryRun:          *dryRun,
+			missingSourceOK: !msglogDBExplicit && types.all,
+		})
+		if msglogReport != nil {
+			reports = append(reports, msglogReport)
+		}
+		if msglogErr != nil {
+			if !*dryRun {
+				for _, report := range reports {
+					printLegacyReport(stdout, report, false)
+				}
+			}
+			return msglogErr
+		}
+	}
+
 	writeRoles := roleDefs
 	if !types.has(typePermission) {
 		writeRoles = nil
@@ -237,13 +329,13 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 		}
 		var decisions []importDecision
 		if types.has(typePermission) || types.has(typeACL) {
-			_, importDecisions, err := buildImportOps(context.Background(), snapshotScoped, plan, writeRoles, acl)
+			_, importDecisions, err := buildImportOps(ctx, snapshotScoped, plan, writeRoles, acl)
 			if err != nil {
 				return err
 			}
 			decisions = append(decisions, importDecisions...)
 		}
-		legacyDecisions, err := planLegacyDecisions(context.Background(), snapshotScoped, reports, *force)
+		legacyDecisions, err := planLegacyDecisions(ctx, snapshotScoped, reports, *force)
 		if err != nil {
 			return err
 		}
@@ -252,49 +344,55 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 			printLegacyReport(stdout, report, true)
 		}
 		printDecisions(stdout, decisions)
+		if types.has(typeMessagelog) {
+			fmt.Fprintln(stdout, "dry-run: no messages written")
+		}
 		fmt.Fprintln(stdout, "dry-run: no state written")
 		return errors.Join(roleReportError(plan, roleDefs), legacyUnmappedError(reports))
 	}
 
-	var store state.Store
-	switch *stateBackend {
-	case "file":
-		s, err := filestore.Open(filestore.Config{Dir: dir})
-		if err != nil {
-			return err
-		}
-		store = s
-	case "sqlite":
-		s, err := sqlitestore.Open(sqlitestore.Config{Path: filepath.Join(dir, "state.db")})
-		if err != nil {
-			return err
-		}
-		defer func() { _ = s.Close() }()
-		store = s
-	default:
-		return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
-	}
-	scoped := state.Scoped(store, ref.Key())
 	users, roleUsers, aclUsers := 0, 0, 0
-	var written map[string]int
-	if types.has(typePermission) || types.has(typeACL) {
-		// 同一事务式应用 permission/ACL 与 legacy 写入：任一键失败时整体回滚，
-		// 不留下“授权/ACL 已写、legacy 失败”的半成品 state。
-		users, roleUsers, aclUsers, written, err = writeImportAndLegacy(context.Background(), scoped, plan, writeRoles, acl, reports, *force)
-		if err != nil {
-			return err
+	written := map[string]int{}
+	if needState {
+		var store state.Store
+		switch *stateBackend {
+		case "file":
+			s, err := filestore.Open(filestore.Config{Dir: dir})
+			if err != nil {
+				return err
+			}
+			store = s
+		case "sqlite":
+			s, err := sqlitestore.Open(sqlitestore.Config{Path: filepath.Join(dir, "state.db")})
+			if err != nil {
+				return err
+			}
+			defer func() { _ = s.Close() }()
+			store = s
+		default:
+			return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
 		}
-	} else {
-		written, err = writeLegacyReports(context.Background(), scoped, reports, *force)
-		if err != nil {
-			return err
+		scoped := state.Scoped(store, ref.Key())
+		if types.has(typePermission) || types.has(typeACL) {
+			// 同一事务式应用 permission/ACL 与 legacy 写入：任一键失败时整体回滚，
+			// 不留下“授权/ACL 已写、legacy 失败”的半成品 state。
+			users, roleUsers, aclUsers, written, err = writeImportAndLegacy(ctx, scoped, plan, writeRoles, acl, reports, *force)
+			if err != nil {
+				return err
+			}
+		} else {
+			written, err = writeLegacyReports(ctx, scoped, reports, *force)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	for _, report := range reports {
 		printLegacyReport(stdout, report, false)
 	}
-	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s welcome=%d customcommands=%d autoresponder=%d state=%s\n",
-		users, roleUsers, aclUsers, aclMode, written[typeWelcome], written[typeCustomCommands], written[typeAutoresponder], dir)
+	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s welcome=%d customcommands=%d autoresponder=%d messagelog=%d msglog_backend=%s msglog_dir=%s state=%s\n",
+		users, roleUsers, aclUsers, aclMode, written[typeWelcome], written[typeCustomCommands], written[typeAutoresponder],
+		msglogImported, msglogBackendName, msglogDirPath, dir)
 	return errors.Join(roleReportError(plan, roleDefs), legacyUnmappedError(reports))
 }
 

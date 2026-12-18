@@ -30,6 +30,7 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 | `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 29 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
 | 权限/ACL | `plugins.permission` 的 `owners/admins/trusted`、自定义 `roles` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需配置、角色或 `/perm grant` |
 | 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
+| v1 messagelog（`data/db/messagelog.db`） | v2 `plugins.messagelog.dir`/`backend`；历史记录由 `remilia-import -types messagelog` 导入（#453） |
 
 示例（单账号、单进程）：
 
@@ -218,8 +219,11 @@ ha:
 - ACL：已支持 `disabled`/`blacklist`/`whitelist` 三种模式；v1 白名单账号迁移后
   保持白名单，未列出用户被拒绝（#165）。
 - 消息与审计：messagelog 支持 JSONL/SQLite、`/msglog tail|query|stats`、附件元数据与保留；
-  auditlog 支持 SQLite/JSONL、结构化查询与保留。v1 messagelog 导入未包含在
-  `remilia-import` 中（需手工导出 JSONL；v1 messagelog 导入已从 #167 拆分为后续 #453）。
+  auditlog 支持 SQLite/JSONL、结构化查询与保留。v1 messagelog 历史由
+  `remilia-import -types messagelog` 导入 v2 JSONL/SQLite（#453）；timestamp、chat/user/event ID、
+  text、direction（v1 出站记录保留为 `direction=out`）与附件元数据可迁移，v1 的 request/reply 链、
+  撤回/编辑墓碑、出站发送状态与 mentions 在报告中显式列出（不中止有效记录）。在线出站捕获仍不在
+  #167 范围内。
 - 运维写 API：admin 提供只读视图与受 RBAC（viewer/operator/owner）保护的运维写端点
   （插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain、owner-only
   `POST /api/v1/config/reload` 与 `PUT /api/v1/config`），支持 `Idempotency-Key`、JSONL
@@ -242,8 +246,9 @@ ha:
 
 ### 6.1 v1 数据导入
 
-`remilia-import` 可把 v1 permission/ACL 的 SQLite 数据导入 v2 state。
-大账号请使用 `--state-backend sqlite`（file 后端会随 key 数量放大写入）：
+`remilia-import` 可把 v1 permission/ACL 的 SQLite 数据导入 v2 state，也可把 v1
+messagelog SQLite 历史导入 v2 JSONL/SQLite 后端（#453）。大账号请使用 `--state-backend sqlite`
+（file 后端会随 key 数量放大写入）：
 
 ```bash
 ./remilia-import \
@@ -297,5 +302,40 @@ v1 没有记录 ACL 模式时不会覆盖 v2 `acl/mode`，历史条目按 unmapp
 v2 模式；如果现有 v2 `acl/mode` 与 v1 模式不一致（`blacklist`↔`whitelist`/`disabled`），
 导入会在写入任何 ACL 条目之前以 `acl mode mismatch` 失败，不会静默反转访问控制。
 导入前请停止 v2 进程或确认它没有持有该 state 目录。
+
+#### messagelog 历史导入（#453）
+
+v1 的 messagelog 默认位于 `<v1 data>/db/messagelog.db`（若 v1 配置了 `messagelog.db_path` 则用该路径）。
+先停止 v1 bot 并备份 v1 的 `messagelog.db` 与 v2 的 `messages` 目录，然后按账号执行：
+
+```bash
+./remilia-import \
+  --types messagelog \
+  --account=default/onebot/10001 \
+  --msglog-db=/srv/v1/data/db/messagelog.db \
+  --msglog-dir=data/v2/default/onebot/10001/messages \
+  --msglog-backend sqlite \
+  --dry-run
+
+# 确认报告后去掉 --dry-run 再执行一次；重复执行是幂等的。
+```
+
+- `--msglog-db` 省略时默认取 `--db` 同目录的 `messagelog.db`（或 `--v1-kv-root/db/messagelog.db`；
+  若默认路径不存在且 `--db` 本身含 `message_records` 表则回退到 `--db`）；
+  源库以只读/immutable 打开，不写入 v1，也不会创建 `-wal`/`-shm`。v1 与 v2 不要同时运行同一账号。
+- `--msglog-dir` 默认 `data/<tenant>/<platform>/<account>/messages`，语义与
+  `plugins.messagelog.dir` 相同；`--msglog-backend`（`jsonl` 默认 / `sqlite`）必须与 v2 插件配置一致。
+- 读取 v1 的 `message_records`、`message_attachments`（旧库兼容 `attachment_records`）与
+  `message_mentions`；保留时间戳、chat/user/event ID、`platform_message_id`→`native_id`、kind、text、
+  `is_outbound`→`direction`（`in`/`out`）以及附件元数据 `type/url/mime/name/size/media_id`（仅元数据，
+  不下载二进制）。缺少 `event_id` 的旧行按平台/消息 ID/会话/用户/时间/正文生成确定性 `v1-msg-*` ID。
+- v1 的 request/reply 链、撤回/编辑墓碑、出站发送状态与 `message_mentions` 无法由 v2 record schema
+  表达，报告以 `note: unmappable v1 fields: ...` 逐项列出计数与样例行号，不会中止有效记录；
+  无法解析的行（例如非法时间戳）计入 `unmapped` 并以非零退出码结束，合法行仍会导入。
+- `--dry-run` 只读源库并输出计划与字段报告，不打开/创建目标目录、`messages.db` 或 state。
+  实际导入按批原子写入、按 `event_id` 幂等；中断或写入失败后重跑不会产生重复记录或半批数据。
+- 导入后的记录可立即由 `/msglog tail|query|stats` 查询，并在重启/重新打开后保留；v2 的
+  `plugins.messagelog.retention_days` 仍会按时间清理超过保留窗口的导入记录（含附件元数据），
+  迁移近期历史时请按需调整保留天数。
 
 > #264 更新：v1 ACL `whitelist` 已通过 #165 迁移为 v2 whitelist，不再中止导入。
