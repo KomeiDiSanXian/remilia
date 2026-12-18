@@ -1,0 +1,30 @@
+name: PR Governance
+
+on:
+  pull_request:
+    branches: [master, main]
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-governance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  governance:
+    name: PR description & acceptance mapping
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    steps:
+      # Use the base branch's checker so a PR cannot relax its own governance check.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+      - name: Validate PR governance
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/check-pr-governance.mjs --event "$GITHUB_EVENT_PATH"

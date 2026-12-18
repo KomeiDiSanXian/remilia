@@ -62,8 +62,40 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - Planning uses distribution milestones `remilia v2.x.0`; each description pins `Framework: v2.x.0`,
   the plugin set and the exit gate.
 - Every issue gets `framework`, `distribution` or `plugin`; a feature issue may carry more than one.
-- Acceptance gates and dependency ordering live in #243. Do not close a milestone with open bugs or
-  unverified fixes: every closed bug needs a linked regression test.
+- Acceptance gates and dependency ordering live in #243.
+
+## Issue & PR acceptance
+
+- Issue is the problem contract: use `.github/ISSUE_TEMPLATE/`. Acceptance Criteria must be
+  observable, verifiable, bounded, traceable and unambiguous; inapplicable items may be marked N/A
+  with a reason.
+- PR is the implementation proof: fill every section of `.github/PULL_REQUEST_TEMPLATE.md`, link the
+  issue, map each acceptance criterion to implementation + verification + result, and give a reason
+  for every N/A. Never mark an unverified criterion as Pass.
+- Bug fixes must add a regression test reproducing the original failure. If no test is added, the PR
+  must keep an explicit `Exception: <reason>` line in Regression Tests.
+- PR merge does not mean issue acceptance. Do not close an issue with unfinished criteria, missing
+  tests/evidence, or by moving remaining work into Limitations. Splitting an issue requires a linked
+  follow-up issue and an explicit scope adjustment.
+- High-risk modules (state/persistence, spool/outbox, lease/runtime/HA, plugin host/lifecycle,
+  platform adapters, AI/MCP/KB) require the risk-specific verification matrix in
+  `docs/v2/acceptance.md`. Verify each applicable backend/adapter instead of assuming parity;
+  at-least-once is not exactly-once.
+- PR governance CI (`.github/workflows/pr-governance.yml`, `scripts/check-pr-governance.mjs`) checks
+  the linked issue, template sections, AC mapping and bug regression-test/exception. Bot PRs and
+  `auto-fix`/`dependencies` PRs are exempt. Automation checks process completeness only, not
+  business correctness; reviewers must verify the evidence. Run its tests locally with
+  `node --test scripts/pr-governance.test.mjs`.
+- Issue states: Open / In Progress / Review / Blocked / Closed (reuse the existing GitHub Project
+  status field if present). Closed means all acceptance criteria are satisfied.
+- Milestone close gate: every required issue accepted (not merely closed), every closed bug linked to
+  a regression test, dependencies verified or explicitly waived, high-risk evidence present, no open
+  blocking bug, docs/version info updated, release/rollback verified, evidence linked. CI green
+  alone is not sufficient.
+- If a later failure shows a closed issue was not actually solved, reopen it or open a linked
+  follow-up, record the missed scenario, add a regression test, check sibling modules, and reassess
+  milestone status. Existing issues missing Scope/Acceptance Criteria/Verification Plan must be
+  reconciled per `docs/v2/issue_and_pr.md` Phase 4 before milestone closure.
 
 ## Conventions
 

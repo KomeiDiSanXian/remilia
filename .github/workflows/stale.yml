@@ -15,19 +15,20 @@ jobs:
     steps:
       - uses: actions/stale@v11
         with:
-          days-before-stale: 90
-          days-before-close: 14
+          days-before-issue-stale: 90
+          days-before-issue-close: -1
+          days-before-pr-stale: 90
+          days-before-pr-close: 14
           stale-issue-label: stale
           stale-pr-label: stale
           stale-issue-message: >
-            This issue has been automatically marked as stale because it has not seen
-            activity in 90 days. It will be closed in 14 days if no further activity occurs.
+            This issue has been marked stale because it has not seen activity in 90 days.
+            It will not be closed automatically: an issue is closed only when its acceptance
+            criteria are satisfied and verified (see docs/v2/acceptance.md).
           stale-pr-message: >
-            This PR has been automatically marked as stale because it has not seen
-            activity in 90 days. It will be closed in 14 days if no further activity occurs.
-          close-issue-message: >
-            This issue has been closed automatically due to inactivity.
+            This PR has been marked stale because it has not seen activity in 90 days.
+            It will be closed in 14 days if no further activity occurs.
           close-pr-message: >
             This PR has been closed automatically due to inactivity.
-          exempt-issue-labels: pinned,security,enhancement
+          exempt-issue-labels: pinned,security,enhancement,tracking
           exempt-pr-labels: pinned
