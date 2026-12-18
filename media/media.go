@@ -58,6 +58,9 @@ type Meta struct {
 	// SourceURL 记录对象最近一次下载/引用来源，供 Uploader 在 URL 未过期
 	// 但尚未知 hash 时复用；它不是平台媒体 ID。
 	SourceURL string
+	// SourceKey 是可选的入站来源索引键（#433，由 InboundDownloader 生成，
+	// 通常是不含密钥明文的摘要），用于同一来源重复下载时命中内容缓存。
+	SourceKey string
 }
 
 // Entry 是缓存条目快照。
@@ -68,6 +71,7 @@ type Entry struct {
 	Expires   time.Time `json:"expires,omitzero"`
 	Hits      uint64    `json:"hits,omitempty"`
 	SourceURL string    `json:"source_url,omitempty"`
+	SourceKey string    `json:"source_key,omitempty"`
 }
 
 // Stats 是缓存统计快照，供 metrics/诊断使用。
@@ -80,6 +84,13 @@ type Stats struct {
 	Misses     uint64 `json:"misses"`
 	Evictions  uint64 `json:"evictions"`
 	Expired    uint64 `json:"expired"`
+
+	// 入站下载/解密统计（#433）；由 media.InboundDownloader 在 FileStore 上累加。
+	InboundAttempts  uint64 `json:"inbound_attempts,omitempty"`
+	InboundSuccess   uint64 `json:"inbound_success,omitempty"`
+	InboundFailures  uint64 `json:"inbound_failures,omitempty"`
+	InboundCacheHits uint64 `json:"inbound_cache_hits,omitempty"`
+	InboundBytes     int64  `json:"inbound_bytes,omitempty"`
 }
 
 // GCResult 是一次垃圾回收的结果。

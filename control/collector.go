@@ -324,6 +324,12 @@ type mediaCollector struct {
 	hits      *prometheus.Desc
 	misses    *prometheus.Desc
 	evictions *prometheus.Desc
+	// 入站媒体下载/解密（#433），label 只有 node（有界）。
+	inboundAttempts  *prometheus.Desc
+	inboundSuccess   *prometheus.Desc
+	inboundFailures  *prometheus.Desc
+	inboundCacheHits *prometheus.Desc
+	inboundBytes     *prometheus.Desc
 }
 
 func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
@@ -356,6 +362,31 @@ func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
 			"Media cache entries removed by LRU eviction",
 			labels, nil,
 		),
+		inboundAttempts: prometheus.NewDesc(
+			"remilia_v2_media_inbound_downloads_total",
+			"Inbound media download/decrypt attempts (including cache hits)",
+			labels, nil,
+		),
+		inboundSuccess: prometheus.NewDesc(
+			"remilia_v2_media_inbound_download_success_total",
+			"Inbound media download/decrypt calls satisfied successfully",
+			labels, nil,
+		),
+		inboundFailures: prometheus.NewDesc(
+			"remilia_v2_media_inbound_download_failures_total",
+			"Inbound media download/decrypt calls that failed",
+			labels, nil,
+		),
+		inboundCacheHits: prometheus.NewDesc(
+			"remilia_v2_media_inbound_cache_hits_total",
+			"Inbound media calls satisfied from the content cache without downloading",
+			labels, nil,
+		),
+		inboundBytes: prometheus.NewDesc(
+			"remilia_v2_media_inbound_download_bytes_total",
+			"Bytes downloaded by inbound media calls",
+			labels, nil,
+		),
 	}
 }
 
@@ -366,6 +397,11 @@ func (c *mediaCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.hits
 	ch <- c.misses
 	ch <- c.evictions
+	ch <- c.inboundAttempts
+	ch <- c.inboundSuccess
+	ch <- c.inboundFailures
+	ch <- c.inboundCacheHits
+	ch <- c.inboundBytes
 }
 
 // Collect 实现 prometheus.Collector。
@@ -376,4 +412,9 @@ func (c *mediaCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.hits, prometheus.CounterValue, float64(stats.Hits), c.node)
 	ch <- prometheus.MustNewConstMetric(c.misses, prometheus.CounterValue, float64(stats.Misses), c.node)
 	ch <- prometheus.MustNewConstMetric(c.evictions, prometheus.CounterValue, float64(stats.Evictions), c.node)
+	ch <- prometheus.MustNewConstMetric(c.inboundAttempts, prometheus.CounterValue, float64(stats.InboundAttempts), c.node)
+	ch <- prometheus.MustNewConstMetric(c.inboundSuccess, prometheus.CounterValue, float64(stats.InboundSuccess), c.node)
+	ch <- prometheus.MustNewConstMetric(c.inboundFailures, prometheus.CounterValue, float64(stats.InboundFailures), c.node)
+	ch <- prometheus.MustNewConstMetric(c.inboundCacheHits, prometheus.CounterValue, float64(stats.InboundCacheHits), c.node)
+	ch <- prometheus.MustNewConstMetric(c.inboundBytes, prometheus.CounterValue, float64(stats.InboundBytes), c.node)
 }

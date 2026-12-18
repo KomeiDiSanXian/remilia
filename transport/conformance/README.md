@@ -3,7 +3,7 @@
 适配器一致性套件与能力矩阵数据源（#240）。
 
 平台适配器用 `transport.CapabilityReporter` 声明能力，用 `transport.Codec` 编解码，
-用 `transport/management.go` 的可选接口提供平台 API。三者之间没有任何机制保证一致：
+用 `transport/management.go` 与 `transport/media.go` 的可选接口提供平台 API。三者之间没有任何机制保证一致：
 声明了 `CapDelete` 却没有 `delete` 编码路径、声明了 `GroupFiles` 却没实现
 `GroupFileManager`、或者平台不支持时返回了无法用 `errors.Is` 识别的错误，都只会在
 线上以“命令发出去了但平台拒绝/丢弃”的形式暴露。
@@ -44,19 +44,23 @@ make matrix                                          # 重新生成矩阵
 | `TestDecodeFixtures` | 每个模式至少一条真实 wire 样本，字段级校验 Schema/Validate、OccurredAt、NativeID、DedupKey、会话、发送者/角色、Mention 能力与每个段（text/URL/Extra） |
 | `TestDecodeEncodeReplyRoundTrip` | 入站样本解出的 receipt 能作为被动回复凭据编码一次发送 |
 | `TestTypedUnsupportedManagement` | 平台明确不支持的管理调用必须能用 `errors.Is(err, transport.ErrNotSupported)` 识别 |
-| `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证；webhook `UploadMedia` 返回 typed `ErrNotSupported` |
+| `TestMediaDownloadConformance` | 声明 `MediaDownload` 的适配器必须实现 `transport.MediaDownloader` 并通过本地 mock `MediaFixtures` 的字节/hash/MIME/filename/size 校验；未声明能力的适配器调用必须返回 typed `ErrNotSupported`，不能静默回退 |
+| `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证；webhook `UploadMedia` 返回 typed `ErrNotSupported`；两种模式 MediaDownload 均可用 |
 | `TestDiscordInteractionRoundTrip` | interactions 模式解码交互后能编码 followup，且 `Ephemeral` 进入载荷 |
 | `TestMatrixRows` | 矩阵覆盖 8 个平台、全部模式（含 onebot/forward、onebot/http_post、telegram/webhook）、两次生成结果一致 |
 
-Telegram、WeChat、Terminal 没有登记 typed-unsupported：它们没有“平台明确不支持”的
-管理接口调用（Terminal 没有可选接口；Telegram 的可选接口要么完整实现，要么失败原因是
+Telegram、WeChat、Terminal 没有登记管理接口的 typed-unsupported：它们没有“平台明确不支持”的
+管理接口调用（Terminal 没有管理接口；Telegram 的可选接口要么完整实现，要么失败原因是
 平台业务错误；WeChat webhook 的 `UploadMedia` 现在返回 typed `ErrNotSupported`）。
+入站媒体下载的 typed-unsupported 覆盖全部未声明 `MediaDownload` 的适配器，登记在
+`TestMediaDownloadConformance`。
 
 能力位与验证方式：
 
 | 能力位 | 套件如何验证 |
 |---|---|
 | `MediaUpload` | `Encode` 发送图片段后按平台解码结构化字段/headers：onebot message[].data.file、telegram params.photo、discord params.content、milky data.resource_id、satori `<img>` 内容、qq media_url/image、wechat media_url 头；群聊与频道两种会话都要通过 |
+| `MediaDownload` | 实现 `transport.MediaDownloader`，并在描述符 `MediaFixtures` 中登记本地 mock 下载/解密样本（当前：wechat ws/webhook 的 URL+aeskey 解密、telegram polling/webhook 的 getFile 下载、satori ws/webhook 的 proxy 下载）；未声明能力的适配器调用必须返回 typed `ErrNotSupported` |
 | `MultiMedia` | 一次编码两个媒体 URL，解码后两行/两个字段必须与输入一致 |
 | `Buttons` / `Embeds` / `Ephemeral` | 按平台结构化校验：Discord message.buttons/embeds/ephemeral 与 followup 方法、Telegram inline_keyboard 的 callback_data/text、QQ keyboard button 的 id/render_data/action.data、Satori `<button id=...>` 标记、WeChat template_card.button_list 的 key/text |
 | `Markdown` / `ARK` | QQ 解码校验 msg_type=2 与 markdown.content、msg_type=3 与 ark.template_id/kv |
@@ -85,10 +89,12 @@ Telegram、WeChat、Terminal 没有登记 typed-unsupported：它们没有“平
    `Sender`/角色、`Caps`（MentionAware/DirectedAtBot/Mentions）与每个消息段
    （类型、文本、URL、Extra 键值）。
 3. **补能力路径**：声明的每个布尔能力位都必须在 `capabilityChecks` 里有检查；
-   `TestCapabilityCoverage` 会拦住漏掉的能力位。
+   `TestCapabilityCoverage` 会拦住漏掉的能力位。声明 `MediaDownload` 时还必须在描述符登记
+   `MediaFixtures` 本地样本；未声明能力时 `DownloadInboundMedia` 必须返回 typed `ErrNotSupported`。
 4. **补 typed unsupported**：平台明确不支持的 `GroupManager`/`AutoModerator`/
    `GroupInfoProvider`/`RoleManager`/`MaterialManager` 等调用，登记到
-   `TestTypedUnsupportedManagement`；需要 404/501 的用 `httptest` mock。
+   `TestTypedUnsupportedManagement`；需要 404/501 的用 `httptest` mock。入站媒体下载的
+   typed unsupported 由 `TestMediaDownloadConformance` 统一覆盖。
 5. **处理未声明动作**：`Encode` 实现了但 `Capabilities()` 不声明时，登记到
    `knownUndeclared` 并在 `Adapter.Note` 写明原因；能声明就直接声明。
 6. **记录无法验证的声明**：只能在 `Unverified` 里登记两种情况：
@@ -134,11 +140,11 @@ func myPlatformAdapter() Adapter {
 | 平台 | 模式 | 差异 |
 |---|---|---|
 | Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致 |
-| WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体不支持且 `UploadMedia` 返回 typed `ErrNotSupported` |
+| WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体上传不支持且 `UploadMedia` 返回 typed `ErrNotSupported`；两种模式都声明 `MediaDownload`（入站 URL + aeskey 解密） |
 | QQ | webhook / ws | 能力声明相同，差别只在入站传输；`CapReact` 仅频道消息有效（`ChannelReactions`） |
-| Satori | ws / webhook | 能力声明相同；ws 靠 `CommitCursor` 提交 SN |
-| OneBot | reverse / forward / http_post | 三种模式各占一行；能力声明相同，`QuoteEnrich` 跟随 `enrich_quote` 配置 |
-| Telegram | polling / webhook | 两种模式各占一行；能力声明相同，`Mute`/`Kick` 仍为保守未声明 |
+| Satori | ws / webhook | 能力声明相同；ws 靠 `CommitCursor` 提交 SN；两种模式都通过 proxy 路由实现 `MediaDownload` |
+| OneBot | reverse / forward / http_post | 三种模式各占一行；能力声明相同，`QuoteEnrich` 跟随 `enrich_quote` 配置；不支持统一入站媒体下载 |
+| Telegram | polling / webhook | 两种模式各占一行；能力声明相同，`Mute`/`Kick` 仍为保守未声明；两种模式都支持 getFile 下载（`MediaDownload`） |
 
 ## 已知保守声明
 

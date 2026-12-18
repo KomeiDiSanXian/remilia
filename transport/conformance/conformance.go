@@ -108,6 +108,9 @@ type Adapter struct {
 	New func(Env) (Handle, error)
 	// Decode 是入站样本；每条样本都必须解出期望的事件。
 	Decode []Fixture
+	// MediaFixtures 是入站媒体下载/解密样本；声明 MediaDownload 的适配器
+	// 至少登记一条，未声明能力的适配器不得登记。
+	MediaFixtures []MediaFixture
 	// Unverified 是无法用 mock 验证的已声明能力。
 	Unverified []Unverified
 	// Note 是矩阵附注（配置相关项、模式差异说明）。
@@ -156,6 +159,7 @@ var flagSpecs = []struct {
 	get  func(transport.Capabilities) bool
 }{
 	{"media_upload", func(c transport.Capabilities) bool { return c.MediaUpload }},
+	{"media_download", func(c transport.Capabilities) bool { return c.MediaDownload }},
 	{"multi_media", func(c transport.Capabilities) bool { return c.MultiMedia }},
 	{"buttons", func(c transport.Capabilities) bool { return c.Buttons }},
 	{"embeds", func(c transport.Capabilities) bool { return c.Embeds }},
@@ -184,6 +188,7 @@ var interfaceSpecs = []struct {
 }{
 	{"MediaUploader", func(v any) bool { _, ok := v.(transport.MediaUploader); return ok }},
 	{"MediaResolver", func(v any) bool { _, ok := v.(transport.MediaResolver); return ok }},
+	{"MediaDownloader", func(v any) bool { _, ok := v.(transport.MediaDownloader); return ok }},
 	{"GroupManager", func(v any) bool { _, ok := v.(transport.GroupManager); return ok }},
 	{"AutoModerator", func(v any) bool { _, ok := v.(transport.AutoModerator); return ok }},
 	{"GroupInfoProvider", func(v any) bool { _, ok := v.(transport.GroupInfoProvider); return ok }},
@@ -376,7 +381,7 @@ func oneBotAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
 		Mode: "reverse",
-		Note: "forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）。",
+		Note: "forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := onebot.New(onebot.Config{
 				Account:    account("onebot"),
@@ -395,7 +400,7 @@ func oneBotForwardAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
 		Mode: "forward",
-		Note: "正向 WS 模式，能力声明与 reverse 相同。",
+		Note: "正向 WS 模式，能力声明与 reverse 相同；不支持统一入站媒体下载。",
 		New: func(env Env) (Handle, error) {
 			endpoint := env.URL
 			if endpoint == "" {
@@ -419,7 +424,7 @@ func oneBotHTTPPostAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
 		Mode: "http_post",
-		Note: "HTTP POST 事件模式，能力声明与 reverse 相同。",
+		Note: "HTTP POST 事件模式，能力声明与 reverse 相同；不支持统一入站媒体下载。",
 		New: func(env Env) (Handle, error) {
 			apiURL := env.URL
 			if apiURL == "" {
@@ -444,18 +449,24 @@ func telegramAdapter() Adapter {
 	return Adapter{
 		Name: "telegram",
 		Mode: "polling",
-		Note: "webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick。",
-		New: func(Env) (Handle, error) {
+		Note: "webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick；MediaDownload 通过 getFile 解析 file_id 后下载（50MiB 上限，错误脱敏 bot token）。",
+		New: func(env Env) (Handle, error) {
+			baseURL := env.URL
+			if baseURL == "" {
+				baseURL = "http://127.0.0.1:1"
+			}
 			a, err := telegram.New(telegram.Config{
 				Account: account("telegram"),
 				Token:   "conformance-token",
+				BaseURL: baseURL,
 			})
 			if err != nil {
 				return nil, err
 			}
 			return a, nil
 		},
-		Decode: []Fixture{telegramGroupFixture},
+		Decode:        []Fixture{telegramGroupFixture},
+		MediaFixtures: []MediaFixture{telegramMediaFixture()},
 	}
 }
 
@@ -463,11 +474,16 @@ func telegramWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "telegram",
 		Mode: "webhook",
-		Note: "webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明。",
-		New: func(Env) (Handle, error) {
+		Note: "webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明；MediaDownload 与 polling 相同。",
+		New: func(env Env) (Handle, error) {
+			baseURL := env.URL
+			if baseURL == "" {
+				baseURL = "http://127.0.0.1:1"
+			}
 			a, err := telegram.New(telegram.Config{
 				Account:    account("telegram"),
 				Token:      "conformance-token",
+				BaseURL:    baseURL,
 				Mode:       "webhook",
 				ListenAddr: "127.0.0.1:0",
 			})
@@ -476,7 +492,8 @@ func telegramWebhookAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{telegramGroupFixture},
+		Decode:        []Fixture{telegramGroupFixture},
+		MediaFixtures: []MediaFixture{telegramMediaFixture()},
 	}
 }
 
@@ -484,7 +501,7 @@ func discordGatewayAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "gateway",
-		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致。",
+		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account: account("discord"),
@@ -507,6 +524,7 @@ func discordInteractionsAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "interactions",
+		Note: "不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account:    account("discord"),
@@ -532,7 +550,7 @@ func milkyAdapter() Adapter {
 	return Adapter{
 		Name: "milky",
 		Mode: "ws",
-		Note: "Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式。",
+		Note: "Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := milky.New(milky.Config{
 				Account: account("milky"),
@@ -551,11 +569,15 @@ func satoriWSAdapter() Adapter {
 	return Adapter{
 		Name: "satori",
 		Mode: "ws",
-		Note: "ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN。",
-		New: func(Env) (Handle, error) {
+		Note: "ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN；MediaDownload 通过 Satori proxy 路由（Bearer 鉴权、30MiB 上限、错误脱敏 token）。",
+		New: func(env Env) (Handle, error) {
+			serverURL := env.URL
+			if serverURL == "" {
+				serverURL = "http://127.0.0.1:1"
+			}
 			a, err := satori.New(satori.Config{
 				Account:   account("satori"),
-				ServerURL: "http://127.0.0.1:1",
+				ServerURL: serverURL,
 				Token:     "conformance-token",
 			})
 			if err != nil {
@@ -563,7 +585,8 @@ func satoriWSAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{satoriMessageFixture},
+		Decode:        []Fixture{satoriMessageFixture},
+		MediaFixtures: []MediaFixture{satoriMediaFixture()},
 	}
 }
 
@@ -571,10 +594,15 @@ func satoriWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "satori",
 		Mode: "webhook",
-		New: func(Env) (Handle, error) {
+		Note: "MediaDownload 与 ws 相同，通过 Satori proxy 路由下载。",
+		New: func(env Env) (Handle, error) {
+			serverURL := env.URL
+			if serverURL == "" {
+				serverURL = "http://127.0.0.1:1"
+			}
 			a, err := satori.New(satori.Config{
 				Account:    account("satori"),
-				ServerURL:  "http://127.0.0.1:1",
+				ServerURL:  serverURL,
 				Token:      "conformance-token",
 				Mode:       "webhook",
 				ListenAddr: "127.0.0.1:0",
@@ -584,7 +612,8 @@ func satoriWebhookAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{satoriMessageFixture},
+		Decode:        []Fixture{satoriMessageFixture},
+		MediaFixtures: []MediaFixture{satoriMediaFixture()},
 	}
 }
 
@@ -592,7 +621,7 @@ func qqWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "webhook",
-		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）。",
+		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := qq.New(qq.Config{
 				Account:    account("qq"),
@@ -617,6 +646,7 @@ func qqWSAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "ws",
+		Note: "不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := qq.New(qq.Config{
 				Account:   account("qq"),
@@ -640,7 +670,7 @@ func wechatWSAdapter() Adapter {
 	return Adapter{
 		Name: "wechat",
 		Mode: "ws",
-		Note: "只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权。",
+		Note: "只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）。",
 		New: func(env Env) (Handle, error) {
 			endpoint := env.URL
 			if endpoint == "" {
@@ -660,7 +690,8 @@ func wechatWSAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{wechatGroupFixture},
+		Decode:        []Fixture{wechatGroupFixture},
+		MediaFixtures: []MediaFixture{wechatMediaFixture()},
 		Unverified: []Unverified{
 			{"passive_window", "被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期"},
 			{"ack_deadline", "企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
@@ -672,7 +703,7 @@ func wechatWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "wechat",
 		Mode: "webhook",
-		Note: "webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream。",
+		Note: "webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密。",
 		New: func(Env) (Handle, error) {
 			a, err := wechat.New(wechat.Config{
 				Account:        account("wechat"),
@@ -687,7 +718,8 @@ func wechatWebhookAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{wechatGroupFixture},
+		Decode:        []Fixture{wechatGroupFixture},
+		MediaFixtures: []MediaFixture{wechatMediaFixture()},
 		Unverified: []Unverified{
 			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期"},
 			{"ack_deadline", "企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
@@ -699,7 +731,7 @@ func terminalAdapter() Adapter {
 	return Adapter{
 		Name: "terminal",
 		Mode: "stdin",
-		Note: "本地调试终端：只有文本发送，没有平台管理接口。",
+		Note: "本地调试终端：只有文本发送，没有平台管理接口；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := terminal.New(terminal.Config{
 				Account: account("terminal"),

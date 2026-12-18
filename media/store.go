@@ -66,6 +66,12 @@ type FileStore struct {
 	misses    atomic.Uint64
 	evictions atomic.Uint64
 	expired   atomic.Uint64
+
+	inboundAttempts  atomic.Uint64
+	inboundSuccesses atomic.Uint64
+	inboundFailures  atomic.Uint64
+	inboundCacheHits atomic.Uint64
+	inboundBytes     atomic.Int64
 }
 
 type indexFile struct {
@@ -154,6 +160,9 @@ func (s *FileStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, error
 			if meta.SourceURL != "" {
 				entry.SourceURL = meta.SourceURL
 			}
+			if meta.SourceKey != "" {
+				entry.SourceKey = meta.SourceKey
+			}
 			s.entries[hash] = entry
 			if err := s.persistLocked(); err != nil {
 				return Ref{}, err
@@ -198,6 +207,7 @@ func (s *FileStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, error
 		Accessed:  now,
 		Expires:   s.expiry(now),
 		SourceURL: meta.SourceURL,
+		SourceKey: meta.SourceKey,
 	}
 	if err := s.trimLocked(now, hash); err != nil {
 		return Ref{}, err
@@ -342,13 +352,35 @@ func (s *FileStore) LookupURL(ctx context.Context, rawURL string) (Ref, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 	for _, entry := range s.entries {
-		if entry.SourceURL == rawURL {
+		if entry.SourceURL == rawURL && !s.expiredLocked(entry, now) {
 			return s.entryRef(entry), true
 		}
 	}
 	return Ref{}, false
 }
+
+// LookupKey 按入站来源键查找已经缓存的对象（#433）；过期条目不命中。
+func (s *FileStore) LookupKey(ctx context.Context, key string) (Ref, bool) {
+	if err := ctx.Err(); err != nil || key == "" {
+		return Ref{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for _, entry := range s.entries {
+		if entry.SourceKey == key && !s.expiredLocked(entry, now) {
+			return s.entryRef(entry), true
+		}
+	}
+	return Ref{}, false
+}
+
+func (s *FileStore) inboundAttempt()            { s.inboundAttempts.Add(1) }
+func (s *FileStore) inboundFailure()            { s.inboundFailures.Add(1) }
+func (s *FileStore) inboundCacheHit()           { s.inboundCacheHits.Add(1) }
+func (s *FileStore) inboundSuccess(bytes int64) { s.inboundSuccesses.Add(1); s.inboundBytes.Add(bytes) }
 
 // GC 删除过期条目、执行容量淘汰并清理没有索引的孤儿对象。
 func (s *FileStore) GC(ctx context.Context, now time.Time) (GCResult, error) {
@@ -395,14 +427,19 @@ func (s *FileStore) Stats() Stats {
 	bytes := s.bytes
 	s.mu.Unlock()
 	return Stats{
-		Entries:    entries,
-		Bytes:      bytes,
-		MaxBytes:   s.cfg.MaxBytes,
-		MaxEntries: s.cfg.MaxEntries,
-		Hits:       s.hits.Load(),
-		Misses:     s.misses.Load(),
-		Evictions:  s.evictions.Load(),
-		Expired:    s.expired.Load(),
+		Entries:          entries,
+		Bytes:            bytes,
+		MaxBytes:         s.cfg.MaxBytes,
+		MaxEntries:       s.cfg.MaxEntries,
+		Hits:             s.hits.Load(),
+		Misses:           s.misses.Load(),
+		Evictions:        s.evictions.Load(),
+		Expired:          s.expired.Load(),
+		InboundAttempts:  s.inboundAttempts.Load(),
+		InboundSuccess:   s.inboundSuccesses.Load(),
+		InboundFailures:  s.inboundFailures.Load(),
+		InboundCacheHits: s.inboundCacheHits.Load(),
+		InboundBytes:     s.inboundBytes.Load(),
 	}
 }
 

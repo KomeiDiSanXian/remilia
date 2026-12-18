@@ -19,6 +19,8 @@ func TestMediaMetrics(t *testing.T) {
 		MediaStats: func() media.Stats {
 			return media.Stats{
 				Entries: 3, Bytes: 4096, Hits: 5, Misses: 2, Evictions: 1,
+				InboundAttempts: 4, InboundSuccess: 3, InboundFailures: 1,
+				InboundCacheHits: 2, InboundBytes: 2048,
 			}
 		},
 	}
@@ -33,6 +35,11 @@ func TestMediaMetrics(t *testing.T) {
 		`remilia_v2_media_cache_hits_total{node="node-a"} 5`,
 		`remilia_v2_media_cache_misses_total{node="node-a"} 2`,
 		`remilia_v2_media_cache_evictions_total{node="node-a"} 1`,
+		`remilia_v2_media_inbound_downloads_total{node="node-a"} 4`,
+		`remilia_v2_media_inbound_download_success_total{node="node-a"} 3`,
+		`remilia_v2_media_inbound_download_failures_total{node="node-a"} 1`,
+		`remilia_v2_media_inbound_cache_hits_total{node="node-a"} 2`,
+		`remilia_v2_media_inbound_download_bytes_total{node="node-a"} 2048`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)

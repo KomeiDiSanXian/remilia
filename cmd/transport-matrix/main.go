@@ -103,7 +103,7 @@ func render(rows []conformance.Row) []byte {
 	}
 
 	b.WriteString("\n## 可选管理接口\n\n")
-	b.WriteString("接口定义见 `transport/management.go`；能力位为 true 时适配器\n")
+	b.WriteString("接口定义见 `transport/management.go` 与 `transport/media.go`；能力位为 true 时适配器\n")
 	b.WriteString("必须实现对应接口（见一致性套件）。\n\n")
 	b.WriteString("| 适配器 | 模式 | 已实现的接口 |\n")
 	b.WriteString("|---|---|---|\n")
@@ -144,6 +144,8 @@ func render(rows []conformance.Row) []byte {
 	b.WriteString("   `Buttons`/`Embeds`/`Ephemeral`/`Markdown`/`ARK`/`Forward`/`Stream` 必须按平台解码出的结构化字段\n")
 	b.WriteString("   校验（回调 ID、embed 字段、forward 节点、stream seq/final）；`GroupFiles`/`GroupFolders`/\n")
 	b.WriteString("   `GuildRoles`/`ProxyFetch`/`MetaAPI`/`InternalAPI`/`OCR`/`Materials` 必须实现对应接口；\n")
+	b.WriteString("   `MediaDownload` 必须实现 `transport.MediaDownloader`、通过 `MediaFixtures` 本地样本，未声明能力的\n")
+	b.WriteString("   适配器调用必须返回 typed `ErrNotSupported`；\n")
 	b.WriteString("   `Shardable` 与 `Shard()` 自洽且未连接不得报告 sharded；`ChannelReactions` 频道可编码、群聊返回 `ErrNotSupported`。\n")
 	b.WriteString("3. **入站样本**：每个模式至少解码一条真实 wire 样本，字段级校验 Schema/Validate、OccurredAt、NativeID、\n")
 	b.WriteString("   DedupKey、会话、发送者/角色、Mention 能力与每个消息段（文本/URL/Extra）。\n")

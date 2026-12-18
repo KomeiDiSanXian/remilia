@@ -72,6 +72,7 @@
 - **QoS 与配额（#241）**：Redis outbox 平滑加权轮询（有界饥饿）、按账号令牌桶/日配额（wait/reject + 503）、interactive/bulk 4:1 调度、队列年龄/限流指标、`qos` 配置与 #210 回归测试。
 - **出站事件订阅（#237）**：`egress` 包，HMAC+timestamp 签名 webhook（密钥轮换）、订阅过滤、重试/退避/DLQ、有界队列与丢弃策略、`remilia-dlq -egress-*`、可选 Redis Stream 后端与指标；egress 故障不影响入口与发送。
 - **媒体缓存（#238）**：`media` 内容寻址存储（sha256 分片）、LRU/TTL/大小限制/GC、可选 AES-GCM、上传缓存与 Satori/WeChat 端到端复用、`MediaHash` 引用、指标；WAL/outbox 不写媒体字节。
+- **入站媒体下载/解密接口（#433）**：`transport.MediaDownloader` 可选接口与 `Capabilities.MediaDownload` 能力位，返回 hash/MIME/filename/size 元数据并支持有界/流式读取、大小/超时上限、context 取消、typed error 与错误脱敏；WeChat（URL+aeskey 解密，ws/webhook）、Telegram（`getFile` 下载，token 脱敏）、Satori（proxy 路由，Bearer 鉴权）实现，其余适配器返回 typed `ErrNotSupported`。`media.InboundDownloader` 将下载结果接入内容寻址缓存（来源键摘要命中、并发去重、完整性校验、失败/截断不留脏条目、重启复用、跨平台按 `MediaHash` 复用）；指标新增入站下载尝试/成功/失败/缓存命中/字节；一致性套件新增 `MediaFixtures` 与能力声明矩阵校验。
 - **跨平台身份图（#234）**：opt-in `identity` 图（租户隔离、CAS、一次性 link code、`/link` 命令、admin bind/unlink/erase、审计），permission/moderation 共享 subject 角色与警告；默认关闭，不影响账号级行为。
 - **交互与回调路由（#235）**：`interaction` token 持久化 + CAS 单次消费、`OnInteraction`/`AwaitChoice`、`builtin/interactions`、Discord/Telegram/QQ/Satori 按钮路径、transport ACK 先于业务处理、文本回退与重放/越权拒绝。
 - **管理写 API（#187）**：RBAC（viewer/operator/owner）、plugin/FSM/job/drain/config reload 端点、`Idempotency-Key` 重放/冲突、审计 JSONL + `/api/v1/logs`、pprof owner 限制；文档记录 headless-first GUI 决策。

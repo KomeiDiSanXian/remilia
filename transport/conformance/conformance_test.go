@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -429,6 +430,18 @@ var capabilityChecks = []capCheck{
 					t.Fatalf("%s 媒体发送编码失败: %v", tc.name, err)
 				}
 				assertStructuredMedia(t, a.Name, tc.name, cmd, mediaURL, tc.chat)
+			}
+		},
+	},
+	{
+		name:     "media_download",
+		declared: func(c transport.Capabilities) bool { return c.MediaDownload },
+		check: func(t *testing.T, a Adapter, h Handle, _ string) {
+			if _, ok := h.(transport.MediaDownloader); !ok {
+				t.Fatalf("声明 MediaDownload 但未实现 transport.MediaDownloader")
+			}
+			if len(a.MediaFixtures) == 0 {
+				t.Fatalf("声明 MediaDownload 但 descriptor 没有登记 MediaFixtures")
 			}
 		},
 	},
@@ -1544,6 +1557,93 @@ func TestDiscordInteractionRoundTrip(t *testing.T) {
 	}
 	if !call.Message.Ephemeral {
 		t.Fatalf("interaction 回复丢失 Ephemeral: %s", cmd.Payload)
+	}
+}
+
+// TestMediaDownloadConformance 锁定入站媒体下载/解密的组件契约（#433）：
+//   - 声明 MediaDownload 的适配器必须实现接口，并在本地 mock 下通过字节、
+//     hash/MIME/filename/size 与 MediaFixtures 描述符校验；
+//   - 未声明的适配器必须返回 typed ErrNotSupported，不能静默回退或成功；
+//   - 能力位与 MediaFixtures 一一对应，避免声明漂移。
+func TestMediaDownloadConformance(t *testing.T) {
+	baseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			probe := mustNew(t, a)
+			caps := probe.Capabilities()
+			if !caps.MediaDownload {
+				if len(a.MediaFixtures) != 0 {
+					t.Fatalf("未声明 MediaDownload 却登记了 MediaFixtures")
+				}
+				downloader, ok := probe.(transport.MediaDownloader)
+				if !ok {
+					t.Fatalf("适配器 %T 必须实现 transport.MediaDownloader 并在不支持时返回 ErrNotSupported", probe)
+				}
+				_, err := downloader.DownloadInboundMedia(baseCtx, transport.MediaDownloadRequest{
+					MediaID: "conformance-unsupported",
+					URL:     "https://conformance.example/unsupported.png",
+				})
+				if err == nil || !errors.Is(err, transport.ErrNotSupported) {
+					t.Fatalf("未声明 MediaDownload 的适配器调用 err = %v, want errors.Is(err, transport.ErrNotSupported)", err)
+				}
+				return
+			}
+			if len(a.MediaFixtures) == 0 {
+				t.Fatalf("声明 MediaDownload 但未登记 MediaFixtures")
+			}
+			for _, f := range a.MediaFixtures {
+				t.Run(f.Name, func(t *testing.T) {
+					var serverURL string
+					if f.Serve != nil {
+						srv := httptest.NewServer(f.Serve)
+						t.Cleanup(srv.Close)
+						serverURL = srv.URL
+					}
+					h, err := a.New(Env{URL: serverURL})
+					if err != nil {
+						t.Fatalf("New: %v", err)
+					}
+					downloader, ok := h.(transport.MediaDownloader)
+					if !ok {
+						t.Fatalf("%T 未实现 transport.MediaDownloader", h)
+					}
+					ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+					defer cancel()
+					result, err := downloader.DownloadInboundMedia(ctx, f.Request(serverURL))
+					if err != nil {
+						t.Fatalf("DownloadInboundMedia: %v", err)
+					}
+					body, err := result.Reader(ctx)
+					if err != nil {
+						t.Fatalf("Reader: %v", err)
+					}
+					got, readErr := io.ReadAll(body)
+					closeErr := body.Close()
+					if readErr != nil || closeErr != nil {
+						t.Fatalf("ReadAll/Close: %v / %v", readErr, closeErr)
+					}
+					if !bytes.Equal(got, f.WantBytes) {
+						t.Fatalf("downloaded bytes = %q, want %q", got, f.WantBytes)
+					}
+					if result.Size != int64(len(f.WantBytes)) {
+						t.Fatalf("Size = %d, want %d", result.Size, len(f.WantBytes))
+					}
+					if want := mediaFixtureHash(f.WantBytes); result.Hash != want {
+						t.Fatalf("Hash = %q, want %q", result.Hash, want)
+					}
+					if f.WantMIME != "" && result.MIME != f.WantMIME {
+						t.Fatalf("MIME = %q, want %q", result.MIME, f.WantMIME)
+					}
+					if f.WantName != "" && result.Filename != f.WantName {
+						t.Fatalf("Filename = %q, want %q", result.Filename, f.WantName)
+					}
+					if result.Data != nil && !bytes.Equal(result.Data, f.WantBytes) {
+						t.Fatalf("Data 与 Reader 字节不一致")
+					}
+				})
+			}
+		})
 	}
 }
 

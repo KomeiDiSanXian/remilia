@@ -41,6 +41,10 @@ type Capabilities struct {
 	MaxTextBytes  int
 	MaxMediaBytes int64
 	MediaUpload   bool
+	// MediaDownload 表示适配器实现 transport.MediaDownloader，支持把入站媒体
+	// 下载（并按平台规则解密）为内容寻址引用（#433）。未声明的适配器调用
+	// DownloadInboundMedia 必须返回 typed ErrNotSupported。
+	MediaDownload bool
 	MultiMedia    bool
 	Buttons       bool
 	Embeds        bool

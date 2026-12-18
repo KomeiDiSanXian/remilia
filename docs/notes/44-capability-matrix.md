@@ -29,36 +29,36 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | onebot | reverse | send, delete, mute, kick | media_upload, forward, group_files, ocr | 4500 字节 | — | — |
 | qq | webhook | send, delete, react | media_upload, buttons, markdown, ark, materials, channel_reactions | 4000 字节 | 100 MiB | 5m |
 | qq | ws | send, delete, react | media_upload, buttons, markdown, ark, materials, channel_reactions | 4000 字节 | 100 MiB | 5m |
-| satori | webhook | send, edit, delete, react | media_upload, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
-| satori | ws | send, edit, delete, react | media_upload, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
-| telegram | polling | send, edit, delete, react | media_upload, buttons | 4096 字节 | 50 MiB | — |
-| telegram | webhook | send, edit, delete, react | media_upload, buttons | 4096 字节 | 50 MiB | — |
+| satori | webhook | send, edit, delete, react | media_upload, media_download, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
+| satori | ws | send, edit, delete, react | media_upload, media_download, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
+| telegram | polling | send, edit, delete, react | media_upload, media_download, buttons | 4096 字节 | 50 MiB | — |
+| telegram | webhook | send, edit, delete, react | media_upload, media_download, buttons | 4096 字节 | 50 MiB | — |
 | terminal | stdin | send | — | 不限/未知 | — | — |
-| wechat | webhook | send | buttons | 20480 字节 | — | 1h / 1 条 |
-| wechat | ws | send | media_upload, buttons, stream | 20480 字节 | 20 MiB | 1h / 1 条 |
+| wechat | webhook | send | media_download, buttons | 20480 字节 | — | 1h / 1 条 |
+| wechat | ws | send | media_upload, media_download, buttons, stream | 20480 字节 | 20 MiB | 1h / 1 条 |
 
 ## 可选管理接口
 
-接口定义见 `transport/management.go`；能力位为 true 时适配器
+接口定义见 `transport/management.go` 与 `transport/media.go`；能力位为 true 时适配器
 必须实现对应接口（见一致性套件）。
 
 | 适配器 | 模式 | 已实现的接口 |
 |---|---|---|
-| discord | gateway | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, TypingNotifier |
-| discord | interactions | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, TypingNotifier |
-| milky | ws | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, GroupFolderManager, GroupFileMover |
-| onebot | forward | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
-| onebot | http_post | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
-| onebot | reverse | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
-| qq | webhook | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
-| qq | ws | GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
-| satori | webhook | MediaUploader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
-| satori | ws | MediaUploader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
-| telegram | polling | MediaResolver, UserInfoProvider, TypingNotifier, CursorCommitter |
-| telegram | webhook | MediaResolver, UserInfoProvider, TypingNotifier, CursorCommitter |
-| terminal | stdin | — |
-| wechat | webhook | MediaUploader, SessionNotifier |
-| wechat | ws | MediaUploader, SessionNotifier |
+| discord | gateway | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, TypingNotifier |
+| discord | interactions | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, TypingNotifier |
+| milky | ws | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, GroupFolderManager, GroupFileMover |
+| onebot | forward | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
+| onebot | http_post | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
+| onebot | reverse | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
+| qq | webhook | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
+| qq | ws | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
+| satori | webhook | MediaUploader, MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
+| satori | ws | MediaUploader, MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
+| telegram | polling | MediaResolver, MediaDownloader, UserInfoProvider, TypingNotifier, CursorCommitter |
+| telegram | webhook | MediaResolver, MediaDownloader, UserInfoProvider, TypingNotifier, CursorCommitter |
+| terminal | stdin | MediaDownloader |
+| wechat | webhook | MediaUploader, MediaDownloader, SessionNotifier |
+| wechat | ws | MediaUploader, MediaDownloader, SessionNotifier |
 
 ## 声明缺口与未验证项
 
@@ -67,21 +67,21 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 
 | 适配器 | 模式 | 未声明但可编码 | 未验证 | 备注 |
 |---|---|---|---|---|
-| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致。 |
-| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | — |
-| milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式。 |
-| onebot | forward | — | — | 正向 WS 模式，能力声明与 reverse 相同。 |
-| onebot | http_post | — | — | HTTP POST 事件模式，能力声明与 reverse 相同。 |
-| onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）。 |
-| qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）。 |
-| qq | ws | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | — |
-| satori | webhook | — | — | — |
-| satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN。 |
-| telegram | polling | mute, kick | — | webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick。 |
-| telegram | webhook | mute, kick | — | webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明。 |
-| terminal | stdin | — | — | 本地调试终端：只有文本发送，没有平台管理接口。 |
-| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream。 |
-| wechat | ws | — | passive_window: 被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权。 |
+| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| onebot | forward | — | — | 正向 WS 模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
+| onebot | http_post | — | — | HTTP POST 事件模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
+| onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| qq | ws | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | 不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| satori | webhook | — | — | MediaDownload 与 ws 相同，通过 Satori proxy 路由下载。 |
+| satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN；MediaDownload 通过 Satori proxy 路由（Bearer 鉴权、30MiB 上限、错误脱敏 token）。 |
+| telegram | polling | mute, kick | — | webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick；MediaDownload 通过 getFile 解析 file_id 后下载（50MiB 上限，错误脱敏 bot token）。 |
+| telegram | webhook | mute, kick | — | webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明；MediaDownload 与 polling 相同。 |
+| terminal | stdin | — | — | 本地调试终端：只有文本发送，没有平台管理接口；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密。 |
+| wechat | ws | — | passive_window: 被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）。 |
 
 ## 一致性断言
 
@@ -95,6 +95,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
    `Buttons`/`Embeds`/`Ephemeral`/`Markdown`/`ARK`/`Forward`/`Stream` 必须按平台解码出的结构化字段
    校验（回调 ID、embed 字段、forward 节点、stream seq/final）；`GroupFiles`/`GroupFolders`/
    `GuildRoles`/`ProxyFetch`/`MetaAPI`/`InternalAPI`/`OCR`/`Materials` 必须实现对应接口；
+   `MediaDownload` 必须实现 `transport.MediaDownloader`、通过 `MediaFixtures` 本地样本，未声明能力的
+   适配器调用必须返回 typed `ErrNotSupported`；
    `Shardable` 与 `Shard()` 自洽且未连接不得报告 sharded；`ChannelReactions` 频道可编码、群聊返回 `ErrNotSupported`。
 3. **入站样本**：每个模式至少解码一条真实 wire 样本，字段级校验 Schema/Validate、OccurredAt、NativeID、
    DedupKey、会话、发送者/角色、Mention 能力与每个消息段（文本/URL/Extra）。

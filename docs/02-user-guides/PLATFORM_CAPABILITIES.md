@@ -7,8 +7,8 @@
 
 v2 的平台能力分两层：
 
-1. **平台无关能力**：`transport.CapabilityReporter` 返回的 `transport.Capabilities`，以及 `transport.MediaUploader`/`MediaResolver`、`transport.Source`/`Codec`/`Sink`。
-2. **可选管理接口**：`GroupManager`、`AutoModerator`、`GroupInfoProvider`、`UserInfoProvider`、`SessionNotifier`、`MessageHistoryProvider`、`TypingNotifier`、`ForwardResolver`、`MaterialManager`、`GroupFileManager`、`GroupFolderManager`/`GroupFileMover`、`RoleManager`、`ProxyFetcher`、`MetaProvider`、`InternalCaller`、`OCRService`、`CursorCommitter`。
+1. **平台无关能力**：`transport.CapabilityReporter` 返回的 `transport.Capabilities`，以及 `transport.MediaUploader`/`MediaResolver`/`MediaDownloader`、`transport.Source`/`Codec`/`Sink`。
+2. **可选管理接口**：`GroupManager`、`AutoModerator`、`GroupInfoProvider`、`UserInfoProvider`、`SessionNotifier`、`MessageHistoryProvider`、`TypingNotifier`、`ForwardResolver`、`MaterialManager`、`GroupFileManager`、`GroupFolderManager`/`GroupFileMover`、`RoleManager`、`ProxyFetcher`、`MetaProvider`、`InternalCaller`、`OCRService`、`CursorCommitter`、`MediaDownloader`（入站媒体下载/解密，定义见 `transport/media.go`）。
 
 插件通过账号 Host 注入的 `pctx.Services["platform"]` 获取适配器，用 `transport.As[T]` 做能力探测；不支持时返回 `transport.ErrNotSupported`。
 
@@ -27,6 +27,7 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | `MaxTextBytes` | 单条文本上限，0 表示未知 |
 | `MaxMediaBytes` | 单个媒体上限 |
 | `MediaUpload` / `MultiMedia` | 是否支持上传媒体 / 一条消息多个附件 |
+| `MediaDownload` | 是否实现 `transport.MediaDownloader`（入站媒体下载/解密）；未声明的适配器调用 `DownloadInboundMedia` 返回 typed `transport.ErrNotSupported` |
 | `Buttons` / `Embeds` / `Ephemeral` | 按钮 / 富文本卡片 / 仅调用者可见 |
 | `Markdown` / `ARK` / `Materials` / `ChannelReactions` | QQ 官方 Markdown、ARK、素材库、频道表情回应 |
 | `Forward` / `Stream` / `QuoteEnrich` | 合并转发 / 原生流式消息 / 入站引用回查 |
@@ -40,22 +41,22 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 
 | 平台 | 模式 | 核心消息/能力 | 管理接口摘要 |
 |---|---|---|---|
-| OneBot | reverse / forward / http_post | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件/OCR；撤回/禁言/踢人 | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager、OCRService |
-| Telegram | polling / webhook | 文本/图片/音频/视频/文件/引用/按钮；编辑/撤回/回应 | 用户资料、输入中、MediaResolver、CursorCommitter |
-| Milky | WS + HTTP | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件目录；撤回/回应 | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager/GroupFolderManager/GroupFileMover |
-| Satori | ws / webhook | 文本/图片/音频/视频/文件/@/@全体/引用/按钮；编辑/撤回/回应；角色/proxy/meta/internal | 群管理、群信息、用户资料、历史、主动推送、RoleManager、ProxyFetcher、MetaProvider、InternalCaller、CursorCommitter |
-| Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体；编辑/撤回/回应；Buttons/Embeds/Ephemeral | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
-| QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库 | 群管理、群信息、用户资料、MaterialManager；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
-| 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复 | 主动推送、SessionNotifier；无群成员管理 |
-| Terminal | stdin | 文本 | 无 |
+| OneBot | reverse / forward / http_post | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件/OCR；撤回/禁言/踢人；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager、OCRService |
+| Telegram | polling / webhook | 文本/图片/音频/视频/文件/引用/按钮；编辑/撤回/回应；入站媒体下载（`getFile` -> HTTP，50 MiB 上限，token 脱敏） | 用户资料、输入中、MediaResolver、MediaDownloader、CursorCommitter |
+| Milky | WS + HTTP | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件目录；撤回/回应；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager/GroupFolderManager/GroupFileMover |
+| Satori | ws / webhook | 文本/图片/音频/视频/文件/@/@全体/引用/按钮；编辑/撤回/回应；角色/proxy/meta/internal；入站媒体经 proxy 下载（30 MiB 上限，Bearer 鉴权） | 群管理、群信息、用户资料、历史、主动推送、RoleManager、ProxyFetcher、MediaDownloader、MetaProvider、InternalCaller、CursorCommitter |
+| Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体；编辑/撤回/回应；Buttons/Embeds/Ephemeral；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
+| QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、MaterialManager；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
+| 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复；两种模式都支持入站媒体下载 + `aeskey` 解密（20 MiB 上限） | 主动推送、SessionNotifier、MediaDownloader；无群成员管理 |
+| Terminal | stdin | 文本；不支持入站媒体下载 | 无 |
 
-> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传/Stream；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
+> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传/Stream（但支持入站媒体下载/解密）；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。入站媒体下载/解密的缓存集成、安全策略与限制见 [媒体缓存](../04-operations/MEDIA_CACHE.md)。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
 
 ## 能力探测与一致性
 
 1. 不要假设平台支持某个动作；先查 `CapabilityReporter` 或类型断言。
 2. 对 `ErrNotSupported` 做降级（文本/忽略），不要把它当成致命错误。
-3. 媒体上传前检查 `MediaUpload`/`MaxMediaBytes`；需要主动拉取时检查 `MediaResolver`。
+3. 媒体上传前检查 `MediaUpload`/`MaxMediaBytes`；需要主动拉取 URL 时检查 `MediaResolver`；需要适配器下载/解密入站媒体时检查 `MediaDownload` 并用 `transport.As[transport.MediaDownloader]` 断言，未声明能力的平台会返回 typed `ErrNotSupported`；结果应交给 `media.InboundDownloader` 落内容缓存。
 4. 分片/多 source 场景检查 `Shardable` 与 `Source.Shard()`。
 5. 交互按钮用 `engine.Context.OnInteraction`/`interaction.AwaitChoice`，不要解析原始文本；
    `AckDeadline > 0` 的平台由 runtime 在业务处理前调用 `transport.InteractionAcker`。
