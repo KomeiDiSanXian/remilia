@@ -98,7 +98,7 @@ func (m *Memory) Release(ctx context.Context, l Lease) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrNotFound, l.Key)
 	}
-	if current.Owner != l.Owner || current.Epoch != l.Epoch {
+	if current.Owner != l.Owner || current.Epoch != l.Epoch || current.Expired(m.now()) {
 		return fmt.Errorf("%w: key=%s owner=%s epoch=%d", ErrStale, l.Key, l.Owner, l.Epoch)
 	}
 	delete(m.leases, l.Key)

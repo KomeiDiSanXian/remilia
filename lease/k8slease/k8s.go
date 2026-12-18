@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+	defaultServiceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 )
 
 // Config 是 K8s Lease 配置。
@@ -35,7 +35,8 @@ type Config struct {
 	BaseURL   string
 	Token     string
 	CAFile    string
-	// HTTPClient 可注入测试 client；注入后忽略 Token/CAFile。
+	// HTTPClient 可注入测试 client；注入后跳过 ServiceAccount Token/CA 文件读取，
+	// 显式 Token 仍会作为 Authorization 头发送。
 	HTTPClient *http.Client
 }
 
@@ -68,6 +69,12 @@ type leaseSpec struct {
 
 // New 创建 K8s Lease assigner。
 func New(cfg Config) (*Assigner, error) {
+	return newWithServiceAccountDir(cfg, defaultServiceAccountDir)
+}
+
+// newWithServiceAccountDir 是内部 ServiceAccount 目录注入入口，测试用它验证
+// token/ca 文件读取而无需真实集群挂载（#397）。
+func newWithServiceAccountDir(cfg Config, serviceAccountDir string) (*Assigner, error) {
 	if cfg.Owner == "" {
 		return nil, errors.New("k8slease: owner is required")
 	}
@@ -87,27 +94,25 @@ func New(cfg Config) (*Assigner, error) {
 	if client == nil {
 		caFile := cfg.CAFile
 		if caFile == "" {
-			caFile = filepath.Join(saDir, "ca.crt")
+			caFile = filepath.Join(serviceAccountDir, "ca.crt")
 		}
 		if token == "" {
-			b, err := os.ReadFile(filepath.Join(saDir, "token"))
+			b, err := os.ReadFile(filepath.Join(serviceAccountDir, "token"))
 			if err != nil {
 				return nil, fmt.Errorf("k8slease: read token: %w", err)
 			}
 			token = strings.TrimSpace(string(b))
 		}
 		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-		if caFile != "" {
-			pem, err := os.ReadFile(caFile)
-			if err != nil {
-				return nil, fmt.Errorf("k8slease: read ca: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pem) {
-				return nil, errors.New("k8slease: invalid ca")
-			}
-			tlsConfig.RootCAs = pool
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("k8slease: read ca: %w", err)
 		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("k8slease: invalid ca")
+		}
+		tlsConfig.RootCAs = pool
 		client = &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -188,6 +193,9 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	if ttl <= 0 {
 		return lease.Lease{}, errors.New("k8slease: ttl must be positive")
 	}
+	if err := ctx.Err(); err != nil {
+		return lease.Lease{}, err
+	}
 	seconds := max(int32((ttl+time.Second-1)/time.Second), 1)
 	for range 5 {
 		obj, code, err := a.get(ctx, key)
@@ -247,8 +255,11 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	return lease.Lease{}, lease.ErrHeld
 }
 
-// Renew 续期；owner/epoch 不匹配返回 lease.ErrStale。
+// Renew 续期；owner/epoch 不匹配或已过期返回 lease.ErrStale。
 func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	obj, code, err := a.get(ctx, l.Key)
 	if err != nil {
 		return err
@@ -278,8 +289,11 @@ func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
 	return nil
 }
 
-// Release 释放租约；owner/epoch 不匹配返回 lease.ErrStale。
+// Release 释放租约；owner/epoch 不匹配或已过期返回 lease.ErrStale。
 func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	obj, code, err := a.get(ctx, l.Key)
 	if err != nil {
 		return err
@@ -290,7 +304,7 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 	if code != http.StatusOK {
 		return fmt.Errorf("k8slease: release get status %d", code)
 	}
-	if obj.Spec.HolderIdentity != l.Owner || uint64(obj.Spec.LeaseTransitions) != l.Epoch {
+	if obj.Spec.HolderIdentity != l.Owner || uint64(obj.Spec.LeaseTransitions) != l.Epoch || expired(obj, time.Now().UTC()) {
 		return lease.ErrStale
 	}
 	obj.Spec.HolderIdentity = ""
@@ -310,6 +324,9 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 
 // Watch 暂不支持，返回一个随 ctx 关闭的空 channel。
 func (a *Assigner) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ch := make(chan lease.Assignment)
 	go func() {
 		defer close(ch)
@@ -329,5 +346,5 @@ func expired(obj *leaseObject, now time.Time) bool {
 	if err != nil {
 		return true
 	}
-	return now.After(renew.Add(time.Duration(obj.Spec.LeaseDurationSeconds) * time.Second))
+	return !now.Before(renew.Add(time.Duration(obj.Spec.LeaseDurationSeconds) * time.Second))
 }

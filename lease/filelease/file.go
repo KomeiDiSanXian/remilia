@@ -37,6 +37,8 @@ type Config struct {
 // Assigner 是本地文件租约实现。
 type Assigner struct {
 	cfg Config
+	// now 是观测用过期时间的时钟；生产固定为 time.Now，测试可注入假时钟（#397）。
+	now func() time.Time
 
 	mu     sync.Mutex
 	held   map[string]*heldLease
@@ -50,6 +52,11 @@ type heldLease struct {
 
 // Open 创建本地文件租约目录。
 func Open(cfg Config) (*Assigner, error) {
+	return openWithClock(cfg, time.Now)
+}
+
+// openWithClock 是内部时钟注入入口；now 为 nil 时回退 time.Now（#397）。
+func openWithClock(cfg Config, now func() time.Time) (*Assigner, error) {
 	if cfg.Dir == "" {
 		return nil, errors.New("filelease: dir is required")
 	}
@@ -59,10 +66,13 @@ func Open(cfg Config) (*Assigner, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = time.Second
 	}
+	if now == nil {
+		now = time.Now
+	}
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("filelease: mkdir: %w", err)
 	}
-	return &Assigner{cfg: cfg, held: make(map[string]*heldLease)}, nil
+	return &Assigner{cfg: cfg, now: now, held: make(map[string]*heldLease)}, nil
 }
 
 // Acquire 尝试锁住 key；已被其他进程持有返回 lease.ErrHeld。
@@ -105,7 +115,7 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 		Key:     key,
 		Owner:   a.cfg.Owner,
 		Epoch:   epoch,
-		Expires: time.Now().Add(ttl),
+		Expires: a.now().Add(ttl),
 	}
 	if err := a.writeMeta(id, l); err != nil {
 		_ = fl.Unlock()
@@ -133,10 +143,17 @@ func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
 	if !h.lock.Locked() {
 		return lease.ErrStale
 	}
-	if l.Expires.After(h.lease.Expires) {
-		h.lease.Expires = l.Expires
+	updated := h.lease
+	if l.Expires.After(updated.Expires) {
+		updated.Expires = l.Expires
 	}
-	return a.writeMeta(hashKey(l.Key), h.lease)
+	// 先持久化再更新内存状态：写盘失败时不能留下“内存已延长期限但磁盘未写”
+	// 的分叉（#397）。
+	if err := a.writeMeta(hashKey(l.Key), updated); err != nil {
+		return err
+	}
+	h.lease = updated
+	return nil
 }
 
 // Release 释放锁并让 epoch 保留在磁盘上。
@@ -151,6 +168,11 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 		return lease.ErrStale
 	}
 	if h.lease.Owner != l.Owner || h.lease.Epoch != l.Epoch {
+		return lease.ErrStale
+	}
+	// 锁已丢失（例如文件锁被外部释放/替换）时，旧持有者不能再释放或删除
+	// 可能属于新 owner 的 meta 文件（#397）。
+	if !h.lock.Locked() {
 		return lease.ErrStale
 	}
 	delete(a.held, l.Key)
@@ -226,13 +248,18 @@ func (a *Assigner) Close() error {
 	a.closed = true
 	var errs []error
 	for key, h := range a.held {
-		if err := h.lock.Unlock(); err != nil {
-			errs = append(errs, fmt.Errorf("filelease: unlock %s: %w", key, err))
+		locked := h.lock.Locked()
+		unlockErr := h.lock.Unlock()
+		if unlockErr != nil {
+			errs = append(errs, fmt.Errorf("filelease: unlock %s: %w", key, unlockErr))
 		}
 		if err := h.lock.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("filelease: close lock %s: %w", key, err))
 		}
-		_ = removeMeta(a.cfg.Dir, hashKey(key))
+		// 锁已丢失时 meta 可能属于接任者，不能误删（#397）。
+		if locked && unlockErr == nil {
+			_ = removeMeta(a.cfg.Dir, hashKey(key))
+		}
 		delete(a.held, key)
 	}
 	return errors.Join(errs...)

@@ -366,6 +366,72 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	}
 }
 
+// TestStaleEpochCannotClaimTurnOrRenewWhileNewOwnerActive 覆盖 #397：
+// 新 owner（更高 epoch）持有 turn 时，旧 epoch 不能 claim turn、不能续约旧 token，
+// 也不能发送队列中的效果。
+func TestStaleEpochCannotClaimTurnOrRenewWhileNewOwnerActive(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseTurn := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseTurn()
+
+	var oldSends atomic.Int32
+	oOld, _ := testOutbox(t, Config{
+		PollInterval: time.Hour,
+		Send: func(context.Context, effect.Effect) error {
+			oldSends.Add(1)
+			return nil
+		},
+	})
+	oOld.SetEpoch(1)
+	if err := oOld.Start(context.Background()); err != nil {
+		t.Fatalf("Start old: %v", err)
+	}
+
+	oNew, _ := testOutbox(t, Config{
+		PollInterval: 5 * time.Millisecond,
+		Send: func(context.Context, effect.Effect) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		},
+	})
+	oNew.cfg.Account = oOld.cfg.Account
+	oNew.prefix = oOld.prefix
+	oNew.SetEpoch(2)
+	if err := oNew.Start(context.Background()); err != nil {
+		t.Fatalf("Start new: %v", err)
+	}
+	e := eff(oNew.cfg.Account, "c1", "stale")
+	if err := oNew.Enqueue(context.Background(), e); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("new owner did not claim turn")
+	}
+
+	// 新 owner 正持有 turn（epoch=2）并阻塞在 Send 内。
+	before := oOld.Stats().Sent
+	if empty, yielded := oOld.drainShard(dispatchJob{shard: e.ShardKey, batch: 1}); empty || yielded {
+		t.Fatalf("stale drainShard = empty:%v yielded:%v, want false/false", empty, yielded)
+	}
+	if got := oOld.Stats().Sent; got != before || oldSends.Load() != 0 {
+		t.Fatalf("stale owner sent effects: sent=%d oldSends=%d", got, oldSends.Load())
+	}
+	if oOld.renewTurn(e.ShardKey, "node-old|1|stale-token") {
+		t.Fatal("stale turn token was renewed")
+	}
+
+	releaseTurn()
+	waitFor(t, "new owner commit", func() bool { return oNew.Stats().Committed == 1 })
+}
+
 func TestDeadLetter(t *testing.T) {
 	o, client := testOutbox(t, Config{
 		MaxAttempts:   2,
