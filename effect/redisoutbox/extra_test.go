@@ -382,6 +382,8 @@ func TestRedisOutboxFairDiscoveryPagination(t *testing.T) {
 		Workers: 1,
 		Fair:    &qos.ShardPolicy{MaxBatch: 1},
 	})
+	// 直接调用 discoverShards 绕过 Start，需要与 Start 相同的上下文初始化。
+	o.ctx = context.Background()
 	const total = 150
 	z := make([]redis.Z, 0, total)
 	for i := range total {
