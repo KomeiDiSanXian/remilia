@@ -87,9 +87,27 @@ func (m *Matcher) chainFor(state *engineState) Handler {
 	for _, nm := range state.middlewares {
 		mws = append(mws, nm.fn)
 	}
-	h := compose(m.handler, mws)
+	h := compose(m.entryHandler(), mws)
 	m.chain.Store(&matcherChain{state: state, gen: gen, handler: h})
 	return h
+}
+
+// entryHandler 返回中间件链最内层的 handler。
+//
+// 修复 #363：one-shot 的 claim 必须发生在中间件真正调用 next 到达 handler 时，
+// 这样 cooldown/插件禁用等短路中间件不会提前消耗一次性机会；claim 仍使用原子
+// CAS，保证并发事件只有一个执行者。
+func (m *Matcher) entryHandler() Handler {
+	if !m.once {
+		return m.handler
+	}
+	h := m.handler
+	return func(c *Context) error {
+		if !m.claim() {
+			return nil
+		}
+		return h(c)
+	}
 }
 
 // hasMiddleware 报告是否配置了 per-matcher 中间件。

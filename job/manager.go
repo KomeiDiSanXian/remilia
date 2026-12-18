@@ -78,8 +78,9 @@ func NewManager(opts ...Option) *Manager {
 
 // Register 注册作业；重复 ID 在未取消时返回 ErrAlreadyRegistered。
 //
-// 已取消的 ID 可以重新注册（历史与计数重置）。Start 之后注册的 cron 作业
-// 会立即挂到调度器上。
+// 已取消的 ID 在旧 run 真正退出后可以重新注册（历史与计数重置）；若旧 run
+// 仍在执行（例如任务函数忽略取消），返回 ErrOverlap，避免同一 ID 并发执行（#382）。
+// Start 之后注册的 cron 作业会立即挂到调度器上。
 func (m *Manager) Register(spec Spec, fn Func) error {
 	if fn == nil {
 		return fmt.Errorf("job %s: fn is required", spec.ID)
@@ -107,6 +108,11 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 	previous, exists := m.entries[spec.ID]
 	if exists && previous.state != StateCanceled {
 		return fmt.Errorf("%w: %s", ErrAlreadyRegistered, spec.ID)
+	}
+	// 修复 #382：已取消任务的旧 run 可能尚未退出（非协作任务忽略 ctx）。
+	// 旧 run 结束前拒绝重注册，确保同一 ID 永不并发执行。
+	if exists && previous.running {
+		return fmt.Errorf("%w: %s: canceled run still active", ErrOverlap, spec.ID)
 	}
 	e := &entry{spec: spec, fn: fn, state: StatePending}
 	m.entries[spec.ID] = e

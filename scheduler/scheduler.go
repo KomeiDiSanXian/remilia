@@ -20,6 +20,12 @@ import (
 // 默认每个任务保留的执行历史条数。
 const defaultHistoryLimit = 20
 
+// maxRetainedRemovedJobs 是已移除/已完成任务保留的上限（#365）。
+//
+// 超过上限时按移除顺序回收最旧的非运行中条目，既保留最近移除任务的
+// Status/History 可观测性，又避免插件 reload 或重复注册让 s.jobs 无界增长。
+const maxRetainedRemovedJobs = 32
+
 // ErrJobRunning 表示任务正在执行，本次调用被跳过（不重叠策略）。
 var ErrJobRunning = errors.New("scheduler: job is already running")
 
@@ -112,6 +118,7 @@ type job struct {
 	removed      bool
 	canceled     bool
 	skipMarked   bool
+	removedSeq   uint64
 
 	runs         int64
 	failures     int64
@@ -138,6 +145,7 @@ type Scheduler struct {
 	now       func() time.Time
 
 	historyLimit int
+	removeSeq    uint64
 }
 
 // New 创建 Scheduler。
@@ -262,10 +270,11 @@ func (s *Scheduler) Remove(name string) {
 		if j.name == name {
 			if !j.removed {
 				j.canceled = true
+				s.markRemovedLocked(j)
 			}
-			j.removed = true
 		}
 	}
+	s.compactLocked()
 }
 
 // RemoveByPrefix 删除名称以 prefix 开头的任务（插件 reload/disable 使用）。
@@ -279,10 +288,51 @@ func (s *Scheduler) RemoveByPrefix(prefix string) {
 		if strings.HasPrefix(j.name, prefix) {
 			if !j.removed {
 				j.canceled = true
+				s.markRemovedLocked(j)
 			}
-			j.removed = true
 		}
 	}
+	s.compactLocked()
+}
+
+// markRemovedLocked 把任务标记为已移除并记录移除顺序（#365）；调用方持锁。
+func (s *Scheduler) markRemovedLocked(j *job) {
+	if j.removed {
+		return
+	}
+	j.removed = true
+	s.removeSeq++
+	j.removedSeq = s.removeSeq
+}
+
+// compactLocked 回收超过 maxRetainedRemovedJobs 的最旧非运行中已移除任务（#365）。
+// 运行中的任务保留到 finish 后再参与回收，避免丢失在途状态或重复条目。
+func (s *Scheduler) compactLocked() {
+	candidates := make([]*job, 0)
+	for _, j := range s.jobs {
+		if j.removed && !j.running {
+			candidates = append(candidates, j)
+		}
+	}
+	excess := len(candidates) - maxRetainedRemovedJobs
+	if excess <= 0 {
+		return
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].removedSeq < candidates[j].removedSeq
+	})
+	drop := make(map[*job]struct{}, excess)
+	for _, j := range candidates[:excess] {
+		drop[j] = struct{}{}
+	}
+	kept := make([]*job, 0, len(s.jobs)-excess)
+	for _, j := range s.jobs {
+		if _, ok := drop[j]; ok {
+			continue
+		}
+		kept = append(kept, j)
+	}
+	s.jobs = kept
 }
 
 // RunNow 立即执行一个已注册任务（不影响其周期），用于运维手动触发。
@@ -443,10 +493,11 @@ func (s *Scheduler) Start() error {
 		if !j.next.After(now) {
 			j.next = j.schedule.Next(now)
 			if j.next.IsZero() {
-				j.removed = true
+				s.markRemovedLocked(j)
 			}
 		}
 	}
+	s.compactLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.mu.Unlock()
@@ -508,7 +559,7 @@ func (s *Scheduler) runDue(ctx context.Context) {
 			missed := j.next
 			j.next = j.schedule.Next(now)
 			if j.next.IsZero() {
-				j.removed = true
+				s.markRemovedLocked(j)
 			}
 			j.skips++
 			s.appendHistoryLocked(j, RunRecord{
@@ -543,6 +594,7 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		j.lastStart = now
 		due = append(due, j)
 	}
+	s.compactLocked()
 	s.mu.Unlock()
 
 	for _, j := range due {
@@ -587,16 +639,17 @@ func (s *Scheduler) finish(j *job, start time.Time, err error, scheduled bool) {
 	case !scheduled:
 		// 手动触发只记录状态/历史，不改变周期或一次性任务的计划。
 	case j.once:
-		j.removed = true
+		s.markRemovedLocked(j)
 	case j.schedule != nil:
 		// 从完成时间重新计算，执行期间错过的分钟不会补跑。
 		j.next = j.schedule.Next(j.lastEnd)
 		if j.next.IsZero() {
-			j.removed = true
+			s.markRemovedLocked(j)
 		}
 	default:
 		j.next = j.lastEnd.Add(j.interval)
 	}
+	s.compactLocked()
 }
 
 func runFunc(ctx context.Context, fn func(context.Context) error) (err error) {

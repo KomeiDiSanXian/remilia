@@ -181,6 +181,91 @@ func TestManagerCancelDuringBackoff(t *testing.T) {
 	}
 }
 
+// 修复 #382：Cancel 后旧 run 仍在不配合取消地执行时，重新注册同一 ID 不得
+// 创建新条目并启动并发执行；必须拒绝直到旧 run 退出。
+func TestReRegisterCanceledJobRejectsOverlap(t *testing.T) {
+	m := NewManager()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseJob := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseJob()
+
+	var current, maxRunning atomic.Int32
+	track := func(block bool) Func {
+		return func(context.Context) error {
+			n := current.Add(1)
+			for {
+				p := maxRunning.Load()
+				if n <= p || maxRunning.CompareAndSwap(p, n) {
+					break
+				}
+			}
+			if block {
+				close(started)
+				<-release
+			}
+			current.Add(-1)
+			return nil
+		}
+	}
+
+	if err := m.Register(Spec{ID: "reload"}, track(true)); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- m.Run(context.Background(), "reload") }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("job did not start")
+	}
+	if !m.Cancel("reload") {
+		t.Fatal("Cancel = false")
+	}
+
+	regErr := m.Register(Spec{ID: "reload"}, track(false))
+	if regErr == nil {
+		// 旧实现接受重注册；立即 Run 复现新条目与原 run 并发执行。
+		_ = m.Run(context.Background(), "reload")
+	}
+	if got := maxRunning.Load(); got != 1 {
+		releaseJob()
+		<-firstDone
+		t.Fatalf("maxRunning = %d, want 1 (re-Register err=%v)", got, regErr)
+	}
+	if !errors.Is(regErr, ErrOverlap) {
+		releaseJob()
+		<-firstDone
+		t.Fatalf("Register while canceled run active = %v, want ErrOverlap", regErr)
+	}
+	if err := m.Run(context.Background(), "reload"); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("Run while canceled run active = %v, want ErrCanceled", err)
+	}
+	releaseJob()
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	if got := maxRunning.Load(); got != 1 {
+		t.Fatalf("maxRunning = %d after old run, want 1", got)
+	}
+
+	// 旧 run 真正退出后，同一 ID 可以重新注册并正常执行。
+	if err := m.Register(Spec{ID: "reload"}, track(false)); err != nil {
+		t.Fatalf("Register after old run exit: %v", err)
+	}
+	if err := m.Run(context.Background(), "reload"); err != nil {
+		t.Fatalf("Run after re-register: %v", err)
+	}
+	if got := maxRunning.Load(); got != 1 {
+		t.Fatalf("maxRunning = %d after re-register run, want 1", got)
+	}
+	st, ok := m.Status("reload")
+	if !ok || st.State != StateSucceeded || st.Runs != 1 || st.Running {
+		t.Fatalf("status = %+v, ok=%v", st, ok)
+	}
+}
+
 func TestManagerChainSuccess(t *testing.T) {
 	var order []string
 	m := NewManager()

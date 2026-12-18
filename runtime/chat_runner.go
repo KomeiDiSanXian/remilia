@@ -99,6 +99,9 @@ type ChatRunnerSet struct {
 	space    chan struct{}
 	closedCh chan struct{}
 	wg       sync.WaitGroup
+
+	// afterPop 仅用于测试在“弹出事件后、调用 invoke 前”同步（#389）；生产为 nil。
+	afterPop func()
 }
 
 // pendingEvent 保留入队时的 context，使 trace/日志等 value 能跨 worker 传播。
@@ -276,7 +279,13 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 		e := q.pending[0]
 		q.pending[0] = pendingEvent{}
 		q.pending = q.pending[1:]
+		// 修复 #389：在同一临界区预占 active，覆盖 pop→invoke 窗口，
+		// 使 Pending/WaitIdle 不会在 handler 即将执行时短暂读到 0。
+		s.active++
 		s.mu.Unlock()
+		if s.afterPop != nil {
+			s.afterPop()
+		}
 		s.notifySpace()
 		s.invoke(e.ctx, e.ev)
 		handled++
@@ -308,10 +317,9 @@ func (s *ChatRunnerSet) finishLocked(q *chatQueue) {
 	}
 }
 
+// invoke 执行一条已由 drain 预占 active 的事件；调用方必须在弹出事件的同一
+// 临界区内先递增 active（#389）。
 func (s *ChatRunnerSet) invoke(ctx context.Context, e event.Event) {
-	s.mu.Lock()
-	s.active++
-	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		s.active--

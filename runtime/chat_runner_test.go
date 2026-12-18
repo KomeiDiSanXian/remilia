@@ -147,6 +147,83 @@ func TestChatRunnerSubmitWait(t *testing.T) {
 	}
 }
 
+// 修复 #389：Pending 必须覆盖从队列弹出事件到 invoke 增加 active 之间的窗口；
+// WaitIdle 不能在该事件即将执行时提前返回。
+func TestChatRunnerWaitIdleCoversPoppedEvent(t *testing.T) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	set := NewChatRunnerSet(ctx, HandlerFunc(func(context.Context, event.Event) error {
+		close(entered)
+		<-releaseHandler
+		return nil
+	}), 1, nil)
+
+	// 在 worker 弹出事件后、调用 invoke 前确定性暂停，命中 #389 的窗口。
+	popped := make(chan struct{})
+	resumePop := make(chan struct{})
+	set.afterPop = func() {
+		close(popped)
+		<-resumePop
+	}
+
+	if err := set.Submit(ctx, chatEvent("a", 1)); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	select {
+	case <-popped:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not pop event")
+	}
+
+	// 事件已在 pop 与 invoke 之间：Pending 必须仍为 1。
+	if got := set.Pending(); got != 1 {
+		t.Fatalf("Pending in popped window = %d, want 1", got)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- set.WaitIdle(ctx) }()
+	select {
+	case err := <-waitDone:
+		t.Fatalf("WaitIdle returned during popped window: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if got := set.Pending(); got != 1 {
+		t.Fatalf("Pending after WaitIdle probe = %d, want 1", got)
+	}
+
+	close(resumePop)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not enter")
+	}
+	select {
+	case err := <-waitDone:
+		t.Fatalf("WaitIdle returned while handler blocked: %v", err)
+	default:
+	}
+	if got := set.Pending(); got != 1 {
+		t.Fatalf("Pending while handler blocked = %d, want 1", got)
+	}
+
+	close(releaseHandler)
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("WaitIdle: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitIdle did not return after handler finished")
+	}
+	if got := set.Pending(); got != 0 {
+		t.Fatalf("Pending after handler finished = %d, want 0", got)
+	}
+	if err := set.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestChatRunnerCloseRejectsSubmit(t *testing.T) {
 	ctx := context.Background()
 	set := NewChatRunnerSet(ctx, HandlerFunc(func(context.Context, event.Event) error { return nil }), 1, nil)

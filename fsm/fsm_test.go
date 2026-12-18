@@ -89,6 +89,54 @@ func TestFSMRoutesInputAndExit(t *testing.T) {
 	}
 }
 
+// 修复 #364：步骤 Handler 调用 Begin 重启会话后，route 不能再用旧句柄 save
+// 返回 stale-generation 错误，也不能覆盖新代数的会话。
+func TestFSMRouteAfterBeginInHandler(t *testing.T) {
+	withSessionStores(t, func(t *testing.T, st state.Store) {
+		ctx := context.Background()
+		m := New(st)
+		restarts := 0
+		if err := m.Register(Definition{
+			Name: "flow", Initial: "step1", TTL: time.Minute,
+			Handler: func(c *engine.Context, s *Session) error {
+				s.Set("stale", "must-not-persist")
+				restarts++
+				_, err := m.Begin(c.Context(), c, "flow")
+				return err
+			},
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		eng := engine.New()
+		if err := m.Attach(eng); err != nil {
+			t.Fatalf("Attach: %v", err)
+		}
+		first, err := m.Begin(ctx, engine.NewContext(ctx, ev("init"), nil), "flow")
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		if err := eng.Process(ctx, ev("restart")); err != nil {
+			t.Fatalf("Process after handler restart: %v", err)
+		}
+		if restarts != 1 {
+			t.Fatalf("handler calls = %d, want 1", restarts)
+		}
+		got, err := m.Get(ctx, engine.NewContext(ctx, ev("read"), nil), "flow")
+		if err != nil {
+			t.Fatalf("Get after restart: %v", err)
+		}
+		if got.Generation != first.Generation+1 {
+			t.Fatalf("generation = %d, want %d", got.Generation, first.Generation+1)
+		}
+		if got.State != "step1" {
+			t.Fatalf("state = %q, want initial step1", got.State)
+		}
+		if _, ok := got.Get("stale"); ok {
+			t.Fatalf("old handle overwrote restarted session: %#v", got.Data)
+		}
+	})
+}
+
 func TestFSMCancelCommand(t *testing.T) {
 	m, eng, em := setup(t, state.NewMemory())
 	ctx := engine.WithEmitter(context.Background(), em)
