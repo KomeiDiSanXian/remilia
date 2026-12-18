@@ -114,8 +114,8 @@ func TestSinkUnavailableThenRecoversAndStreamCanRestart(t *testing.T) {
 	if !egress.IsRetryable(err) {
 		t.Fatalf("unavailable error not retryable: %v", err)
 	}
-	if got, lerr := Read(ctx, client, stream, "-", 10); lerr != nil || len(got) != 0 {
-		t.Fatalf("stream while unavailable = %v, %v; want empty", got, lerr)
+	if got, lerr := Read(ctx, client, stream, "-", 10); lerr == nil || len(got) != 0 {
+		t.Fatalf("stream while unavailable = %v, %v; want error and empty result", got, lerr)
 	}
 	hook.fail.Store(false)
 	if err := sink.Deliver(ctx, d1); err != nil {

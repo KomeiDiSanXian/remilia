@@ -242,7 +242,9 @@ func TestRedisDrainHandover(t *testing.T) {
 	for i := range 3 {
 		push(t, sourceA, fmt.Sprintf("a%d", i))
 	}
-	waitFor(t, "effects A", func() bool { return len(rec.keys()) == 3 })
+	waitFor(t, "effects A and spool committed", func() bool {
+		return len(rec.keys()) == 3 && spA.Stats().Pending == 0
+	})
 	if got := spA.Stats().Pending; got != 0 {
 		t.Fatalf("spool A pending = %d", got)
 	}
