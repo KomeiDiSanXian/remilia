@@ -22,6 +22,10 @@ import (
 // TestRuntimeTracePropagation 验证一条事件从 spool 到 outbox 的 span 链：
 // spool.append -> event.ingest -> engine.process -> effect.emit，且发送回调
 // 拿到同一个 trace context。
+//
+// #333：engine.process 在 engine.Process 返回时才由 defer span.End 结束；
+// 用 wrapper 在 Process 返回后显式关闭 processed，避免 outbox Send 先完成时
+// ForceFlush 与 span 结束竞争导致导出集合缺少 engine.process。
 func TestRuntimeTracePropagation(t *testing.T) {
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(
@@ -42,6 +46,14 @@ func TestRuntimeTracePropagation(t *testing.T) {
 	eng.OnCommand(event.KindGroupMessage, "ping").ID("test/ping").Handle(func(c *engine.Context) error {
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "pong"})
 	})
+	// #333：handler 同步执行 engine.Process；返回后 processed 才关闭，确保
+	// engine.process span 已经 End，再执行 ForceFlush。
+	processed := make(chan struct{})
+	handler := HandlerFunc(func(ctx context.Context, e event.Event) error {
+		err := eng.Process(ctx, e)
+		close(processed)
+		return err
+	})
 	sent := make(chan trace.SpanContext, 1)
 	outbox, err := effect.NewMemoryOutbox(ctx, effect.OutboxConfig{
 		Workers: 1,
@@ -61,7 +73,7 @@ func TestRuntimeTracePropagation(t *testing.T) {
 		Codec:   commandCodec{},
 		Spool:   spool.NewMemory(),
 		Outbox:  outbox,
-		Handler: eng,
+		Handler: handler,
 		Epoch:   1,
 	})
 	if err != nil {
@@ -83,6 +95,16 @@ func TestRuntimeTracePropagation(t *testing.T) {
 	}
 	if !sendCtx.IsValid() {
 		t.Fatal("outbox send context lost the trace span")
+	}
+	select {
+	case <-processed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for engine.Process to complete")
+	}
+	// 等待 dispatch/chat 等 goroutine 收尾，保证 event.ingest 等其余 span 也都已 End。
+	// Stop 可重复调用，defer 中仍保留兜底清理。
+	if err := rt.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

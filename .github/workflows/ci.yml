@@ -157,6 +157,12 @@ jobs:
         run: go mod download
       - name: Run tests with race and coverage
         run: go test -count=1 -race -shuffle=on -coverprofile=coverage.out -covermode=atomic -timeout 300s ./...
+      - name: Repeat runtime trace determinism (#333)
+        run: go test -count=20 -race -shuffle=on -timeout 120s ./runtime -run '^TestRuntimeTracePropagation$' -v
+      - name: Repeat Redis outbox fairness (#343)
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/0
+        run: go test -count=50 -race -timeout 300s ./effect/redisoutbox -run '^TestFairSchedulingNoisyShardDoesNotStarve$' -v
       - name: Check tidy
         run: |
           go mod tidy
@@ -197,6 +203,8 @@ jobs:
           }
           if ($null -eq $code) { $code = 1 }
           exit $code
+      - name: Repeat runtime trace determinism (#333)
+        run: go test -count=20 -race -shuffle=on -timeout 120s ./runtime -run '^TestRuntimeTracePropagation$' -v
       - name: Makefile build (Windows)
         shell: pwsh
         run: |
