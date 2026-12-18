@@ -649,7 +649,10 @@ func parseMentions(text string, entities []entity, botID int64, botUsername stri
 				continue
 			}
 			isSelf := botUsername != "" && strings.EqualFold(raw, "@"+botUsername)
-			out = append(out, event.User{ID: raw, DisplayName: raw, IsSelf: isSelf})
+			// #373：Telegram 的 mention 实体只有 @username 文本，没有数值用户 ID。
+			// 不能把 @username 冒充 event.User.ID，否则 /mute 等调用会拼出非法 user_id；
+			// 保留 DisplayName 供展示，ID 留给 text_mention 或显式解析结果。
+			out = append(out, event.User{DisplayName: raw, IsSelf: isSelf})
 		case "text_mention":
 			if ent.User == nil {
 				continue
@@ -687,6 +690,17 @@ func mediaSegment(kind event.SegmentType, m *media) event.Segment {
 		MIME:  m.MimeType,
 		Extra: extra,
 	}
+}
+
+// ErrInvalidTarget 表示 Telegram 管制动作用户目标不是数值用户 ID（#373）。
+var ErrInvalidTarget = errors.New("telegram: target must be a positive numeric user id")
+
+func validateTelegramUserID(target string) error {
+	id, err := strconv.ParseInt(strings.TrimSpace(target), 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("%w: %q", ErrInvalidTarget, target)
+	}
+	return nil
 }
 
 func fillChat(ev *event.Event, c chat) {
@@ -779,8 +793,13 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		if e.Target == "" {
 			return transport.RawCommand{}, errors.New("telegram: mute requires target")
 		}
+		// #373：Telegram user_id 必须是数值 ID；@username 不能直接进入
+		// restrictChatMember/banChatMember，必须在编码阶段显式拒绝。
+		if err := validateTelegramUserID(e.Target); err != nil {
+			return transport.RawCommand{}, err
+		}
 		method = "restrictChatMember"
-		params["user_id"] = e.Target
+		params["user_id"] = strings.TrimSpace(e.Target)
 		params["permissions"] = map[string]any{"can_send_messages": false}
 		if e.Message.Duration > 0 {
 			params["until_date"] = time.Now().Add(e.Message.Duration).Unix()
@@ -789,8 +808,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		if e.Target == "" {
 			return transport.RawCommand{}, errors.New("telegram: kick requires target")
 		}
+		if err := validateTelegramUserID(e.Target); err != nil {
+			return transport.RawCommand{}, err
+		}
 		method = "banChatMember"
-		params["user_id"] = e.Target
+		params["user_id"] = strings.TrimSpace(e.Target)
 		// #220: Telegram 把不带 until_date 的 banChatMember 视为永久封禁。
 		// 用短时临时封禁模拟 kick：到期自动解封，用户可重新加入。
 		// #169: --ban（Message.Ban）要求真正的封禁；没有时长时保持永久封禁。

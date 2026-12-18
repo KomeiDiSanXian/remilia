@@ -276,6 +276,11 @@ func (p *Plugin) handleMute(c *engine.Context) error {
 	if target == "" {
 		return reply(c, "请指定成员（@ 或 ID）。")
 	}
+	if c.Event().Platform == "telegram" && !numericUserID(target) {
+		// #373：Telegram 的 @username mention 没有数值 ID，不能作为 user_id
+		// 发给平台；直接给出可操作的回复而不是产生非法请求。
+		return reply(c, "Telegram 无法用 @用户名 执行禁言，请使用数字用户 ID 或 text_mention 艾特目标成员。")
+	}
 	d := p.defaultMute
 	if len(rest) > 0 {
 		if parsed, err := time.ParseDuration(rest[0]); err == nil && parsed > 0 {
@@ -295,6 +300,9 @@ func (p *Plugin) handleKick(c *engine.Context) error {
 	target, _ := targetOf(c)
 	if target == "" {
 		return reply(c, "请指定成员（@ 或 ID）。")
+	}
+	if c.Event().Platform == "telegram" && !numericUserID(target) {
+		return reply(c, "Telegram 无法用 @用户名 执行踢出，请使用数字用户 ID 或 text_mention 艾特目标成员。")
 	}
 	ban := c.BoolFlag("ban")
 	if err := c.EmitToTarget(c.Event().Chat, target, effect.ActionKick, effect.Message{Ban: ban}); err != nil {
@@ -699,6 +707,12 @@ func mentionCandidates(ev event.Event) []event.User {
 		out = append(out, event.User{ID: seg.UserID})
 	}
 	return out
+}
+
+// numericUserID 报告目标是否为 Telegram 可接受的数值用户 ID（#373）。
+func numericUserID(target string) bool {
+	id, err := strconv.ParseInt(strings.TrimSpace(target), 10, 64)
+	return err == nil && id > 0
 }
 
 // normalizeTarget 去掉常见的 mention 包装，返回纯用户 ID/名称。
