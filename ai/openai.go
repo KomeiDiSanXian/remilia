@@ -76,7 +76,7 @@ func NewOpenAIProvider(cfg OpenAIConfig) (*OpenAIProvider, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = newEndpointHTTPClient(timeout, false)
 	}
 	return &OpenAIProvider{
 		baseURL:   strings.TrimRight(base, "/"),
@@ -505,4 +505,47 @@ func isLoopbackHost(host string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+// newEndpointHTTPClient 构造带重定向策略的默认客户端。
+//
+// 初始端点已校验为 https 或回环 http；重定向同样必须留在兼容端点边界内，
+// 避免 https→http 降级或把请求（及自定义头）重定向到其它主机。调用方注入的
+// HTTPClient 保持原样，由调用方自行负责其传输与重定向策略。
+func newEndpointHTTPClient(timeout time.Duration, allowInsecureHTTP bool) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return checkEndpointRedirect(req, via, allowInsecureHTTP)
+		},
+	}
+}
+
+func checkEndpointRedirect(req *http.Request, via []*http.Request, allowInsecureHTTP bool) error {
+	if len(via) >= 10 {
+		return errors.New("ai: stopped after 10 redirects")
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("ai: invalid redirect")
+	}
+	switch scheme := strings.ToLower(req.URL.Scheme); scheme {
+	case "https":
+	case "http":
+		if !allowInsecureHTTP && !isLoopbackHost(req.URL.Hostname()) {
+			return fmt.Errorf("ai: redirect to insecure endpoint rejected: %s", req.URL.Host)
+		}
+	default:
+		return fmt.Errorf("ai: redirect scheme %q rejected", req.URL.Scheme)
+	}
+	host := strings.TrimSpace(req.URL.Hostname())
+	if host == "" {
+		return errors.New("ai: redirect has no host")
+	}
+	if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+		origin := strings.TrimSpace(via[0].URL.Hostname())
+		if origin != "" && !strings.EqualFold(origin, host) {
+			return fmt.Errorf("ai: redirect to different host rejected: %s", req.URL.Host)
+		}
+	}
+	return nil
 }

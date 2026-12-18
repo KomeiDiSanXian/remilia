@@ -173,7 +173,19 @@ func (r *Registry) Execute(ctx context.Context, name string, args jsonx.RawMessa
 	if err != nil {
 		return "", err
 	}
-	return entry.exec.Execute(ctx, normalized)
+	return executeTool(ctx, entry.exec, normalized)
+}
+
+// executeTool 把 executor 的 panic 转成普通错误，避免单个工具故障逃逸到引擎
+// 事件循环并中断整轮 AI 对话/审计。
+func executeTool(ctx context.Context, exec ToolExecutor, args jsonx.RawMessage) (out string, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			out = ""
+			err = fmt.Errorf("ai: tool executor panic: %v", recovered)
+		}
+	}()
+	return exec.Execute(ctx, args)
 }
 
 func normalizeToolArguments(raw jsonx.RawMessage) (jsonx.RawMessage, error) {

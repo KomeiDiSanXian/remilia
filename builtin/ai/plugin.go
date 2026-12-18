@@ -64,6 +64,8 @@ type Plugin struct {
 	audit  func(plugin.AuditRecord)
 	logger *slog.Logger
 
+	redactor *secretRedactor
+
 	history        historyProvider
 	resolveHistory func() historyProvider
 }
@@ -131,6 +133,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		engine:        pctx.Engine,
 		audit:         pctx.Audit,
 		logger:        logger,
+		redactor:      newSecretRedactor(cfg),
 	}
 	if !cfg.enabled {
 		return p, nil
@@ -238,7 +241,7 @@ func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
 		return strings.TrimSpace(b.String()), nil
 	})
 	if err := p.registry.Register(spec, exec); err != nil {
-		p.logger.Warn("ai: register kb tool failed", "error", err)
+		p.logger.Warn("ai: register kb tool failed", "error", p.redactError(err))
 	}
 }
 
@@ -253,16 +256,16 @@ func (p *Plugin) discoverMCP(ctx context.Context, cfg pluginConfig) {
 			ClientVersion:     "v2",
 		})
 		if err != nil {
-			p.logger.Warn("ai: mcp server config rejected", "server", server.name, "error", err)
+			p.logger.Warn("ai: mcp server config rejected", "server", server.name, "error", p.redactError(err))
 			continue
 		}
 		if _, err := client.Initialize(ctx); err != nil {
-			p.logger.Warn("ai: mcp initialize failed", "server", server.name, "error", err)
+			p.logger.Warn("ai: mcp initialize failed", "server", server.name, "error", p.redactError(err))
 			continue
 		}
 		tools, err := client.Tools(ctx)
 		if err != nil {
-			p.logger.Warn("ai: mcp tools/list failed", "server", server.name, "error", err)
+			p.logger.Warn("ai: mcp tools/list failed", "server", server.name, "error", p.redactError(err))
 			continue
 		}
 		registered := 0
@@ -276,7 +279,7 @@ func (p *Plugin) discoverMCP(ctx context.Context, cfg pluginConfig) {
 			}
 			spec.Permission = cfg.toolPermission(spec.Name, spec.Permission)
 			if err := p.registry.Register(spec, client.ToolExecutor(tool.Name)); err != nil {
-				p.logger.Warn("ai: mcp tool registration failed", "server", server.name, "tool", tool.Name, "error", err)
+				p.logger.Warn("ai: mcp tool registration failed", "server", server.name, "tool", tool.Name, "error", p.redactError(err))
 				continue
 			}
 			registered++
@@ -468,10 +471,11 @@ func (p *Plugin) currentModel() string {
 }
 
 func (p *Plugin) replyText(c *engine.Context, text string) error {
-	return c.Reply(event.Segment{Type: event.SegmentText, Text: text})
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: p.redact(text)})
 }
 
 func (p *Plugin) replyMarkdown(c *engine.Context, text string) error {
+	text = p.redact(text)
 	if strings.TrimSpace(text) == "" {
 		text = "（模型没有返回内容）"
 	}

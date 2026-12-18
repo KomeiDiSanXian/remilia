@@ -164,6 +164,9 @@ func (kb *KnowledgeBase) Delete(ctx context.Context, id string) error {
 
 // Count 返回文档数量。
 func (kb *KnowledgeBase) Count(ctx context.Context) (int, error) {
+	if kb == nil || kb.store == nil {
+		return 0, ErrKnowledgeBaseUnavailable
+	}
 	docs, err := kb.list(ctx)
 	if err != nil {
 		return 0, err
@@ -348,6 +351,9 @@ func (kb *KnowledgeBase) Import(ctx context.Context, data []byte) (ImportResult,
 }
 
 func (kb *KnowledgeBase) list(ctx context.Context) ([]Document, error) {
+	if kb == nil || kb.store == nil {
+		return nil, ErrKnowledgeBaseUnavailable
+	}
 	items, err := kb.store.List(ctx, kb.namespace, "doc:", 0)
 	if err != nil {
 		return nil, fmt.Errorf("ai: list knowledgebase documents: %w", err)

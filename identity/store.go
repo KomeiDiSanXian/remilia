@@ -254,6 +254,11 @@ func (g *StoreGraph) Unlink(ctx context.Context, tenant, userID string, link Lin
 		}
 		// 索引只在仍指向本主体时删除；其他主体的同键索引不应被误删。
 		if _, err := state.DeleteIf(ctx, g.store, namespace, linkKey(link), []byte(userID)); err != nil {
+			// 回滚刚提交的主体更新，避免出现“主体已不含该身份但反向索引仍指向它”
+			// 的半提交状态；管理员/用户可以重试 Unlink。
+			if _, rollbackErr := g.Link(ctx, tenant, userID, link); rollbackErr != nil {
+				return User{}, errors.Join(err, fmt.Errorf("identity: rollback unlink %s: %w", link.Key(), rollbackErr))
+			}
 			return User{}, err
 		}
 		return user, nil
@@ -307,6 +312,11 @@ func (g *StoreGraph) Bind(ctx context.Context, tenant, targetID, sourceID string
 				return User{}, err
 			}
 			if _, err := g.Link(ctx, tenant, targetID, link); err != nil {
+				// 搬迁失败时尽力把身份恢复回 source，避免两边都不再拥有该身份；
+				// 管理员可在存储恢复后重试整个 Bind。
+				if _, rollbackErr := g.Link(ctx, tenant, sourceID, link); rollbackErr != nil {
+					return User{}, errors.Join(err, fmt.Errorf("identity: rollback bind link %s: %w", link.Key(), rollbackErr))
+				}
 				return User{}, err
 			}
 			continue
