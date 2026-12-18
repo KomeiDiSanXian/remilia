@@ -42,6 +42,8 @@ type Plugin struct {
 	maxAttempts int
 	action      string
 	mute        time.Duration
+	// now 返回当前时间；默认 time.Now，测试可注入可控时钟。
+	now func() time.Time
 }
 
 type challenge struct {
@@ -79,6 +81,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	p := &Plugin{
 		store: st, engine: pctx.Engine, enabled: true,
 		timeout: 2 * time.Minute, maxAttempts: 3, action: "mute", mute: 10 * time.Minute,
+		now: time.Now,
 	}
 	if raw, ok := pctx.Config["enabled"].(bool); ok {
 		p.enabled = raw
@@ -130,7 +133,7 @@ func (p *Plugin) onJoin(c *engine.Context) error {
 	if err != nil {
 		return err
 	}
-	ch := challenge{ChatID: chat, UserID: user, Code: code, Expires: time.Now().Add(p.timeout)}
+	ch := challenge{ChatID: chat, UserID: user, Code: code, Expires: p.now().Add(p.timeout)}
 	raw, err := jsonx.Marshal(ch)
 	if err != nil {
 		return err
@@ -170,7 +173,7 @@ func (p *Plugin) answer(c *engine.Context) error {
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "验证失败次数过多，已处理。"})
 	}
 	raw, _ := jsonx.Marshal(ch)
-	_ = p.store.Put(c.Context(), namespace, key(ch.ChatID, ch.UserID), raw, state.WithTTL(time.Until(ch.Expires)))
+	_ = p.store.Put(c.Context(), namespace, key(ch.ChatID, ch.UserID), raw, state.WithTTL(ch.Expires.Sub(p.now())))
 	return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("验证码错误，还可尝试 %d 次。", p.maxAttempts-ch.Attempts)})
 }
 
@@ -197,7 +200,7 @@ func (p *Plugin) loadChallenge(ctx context.Context, chat, user string) (challeng
 	if err := jsonx.Unmarshal(raw, &ch); err != nil {
 		return challenge{}, err
 	}
-	if time.Now().After(ch.Expires) {
+	if p.now().After(ch.Expires) {
 		_ = p.store.Delete(ctx, namespace, key(chat, user))
 		return challenge{}, state.ErrNotFound
 	}

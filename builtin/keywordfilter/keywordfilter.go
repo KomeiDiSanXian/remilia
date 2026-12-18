@@ -109,11 +109,29 @@ func keywordBlocked(c *engine.Context) bool {
 	return blocked
 }
 
+// isManageCommand 报告事件是否为本插件的 /filter 管理命令。
+//
+// 管理命令必须绕过禁用词匹配，避免禁用词命中命令文本后经 gate matcher
+// 阻断管理操作（例如 /filter del <word> 或 /filter off 自锁）。
+func isManageCommand(ev event.Event, text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	return strings.EqualFold(event.CommandFromContent(trimmed), "filter")
+}
+
 func (p *Plugin) filter(c *engine.Context) error {
 	p.mu.RLock()
 	enabled, action, reply := p.enabled, p.action, p.reply
 	hit := ""
 	text := event.Content(c.Event())
+	// 管理命令本身不能被禁用词命中：否则 /filter del <word>、/filter off 等
+	// 会先被 filter matcher 标记 blocked 并在 gate 处阻断，导致无法管理。
+	if isManageCommand(c.Event(), text) {
+		p.mu.RUnlock()
+		return nil
+	}
 	for word := range p.words {
 		if strings.Contains(text, word) {
 			hit = word
@@ -250,14 +268,26 @@ func (p *Plugin) Words() []string {
 
 func (p *Plugin) load(ctx context.Context) error {
 	if raw, err := p.store.Get(ctx, namespace, "enabled"); err == nil {
-		p.enabled = strings.TrimSpace(string(raw)) == "true"
+		// 损坏的开关值忽略并保留配置默认，避免静默停用过滤。
+		switch strings.TrimSpace(string(raw)) {
+		case "true":
+			p.enabled = true
+		case "false":
+			p.enabled = false
+		}
 	}
 	items, err := p.store.List(ctx, namespace, "word:", 0)
 	if err != nil {
 		return err
 	}
 	for _, item := range items {
-		p.words[strings.TrimPrefix(item.Key, "word:")] = true
+		// 键名是禁用词本体；损坏或空白的残留键（如 "word:"）不能变成
+		// 空串匹配，否则所有消息都会被误判命中。
+		word := strings.TrimSpace(strings.TrimPrefix(item.Key, "word:"))
+		if word == "" {
+			continue
+		}
+		p.words[word] = true
 	}
 	return nil
 }
@@ -265,12 +295,20 @@ func (p *Plugin) load(ctx context.Context) error {
 func stringList(raw any) []string {
 	switch v := raw.(type) {
 	case []string:
-		return v
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if item = strings.TrimSpace(item); item != "" {
+				out = append(out, item)
+			}
+		}
+		return out
 	case []any:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
-			if s, ok := item.(string); ok && s != "" {
-				out = append(out, s)
+			if s, ok := item.(string); ok {
+				if s = strings.TrimSpace(s); s != "" {
+					out = append(out, s)
+				}
 			}
 		}
 		return out

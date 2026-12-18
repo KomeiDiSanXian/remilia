@@ -91,6 +91,11 @@ type options struct {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithInput(args, os.Stdin, stdout, stderr)
+}
+
+// runWithInput 是 run 的可测试入口：显式注入 stdin，便于验证 -baseline - 而不修改全局 os.Stdin。
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("remilia-replay", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var opts options
@@ -223,7 +228,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if opts.baseline != "" {
-		baseData, err := readInput(opts.baseline)
+		baseData, err := readInput(opts.baseline, stdin)
 		if err != nil {
 			fmt.Fprintln(stderr, "remilia-replay: baseline:", err)
 			return exitError
@@ -306,9 +311,12 @@ func parseBoundary(raw string, endOfDay bool) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid time %q (want RFC3339 or YYYY-MM-DD)", raw)
 }
 
-func readInput(path string) ([]byte, error) {
+func readInput(path string, stdin io.Reader) ([]byte, error) {
 	if path == "-" {
-		return io.ReadAll(os.Stdin)
+		if stdin == nil {
+			return nil, errors.New("stdin is unavailable")
+		}
+		return io.ReadAll(stdin)
 	}
 	return os.ReadFile(path)
 }

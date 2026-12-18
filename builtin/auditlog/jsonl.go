@@ -49,6 +49,7 @@ func (s *jsonlStore) Append(ctx context.Context, rec Record) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	rec = redactRecord(rec)
 	raw, err := jsonx.Marshal(rec)
 	if err != nil {
 		return err

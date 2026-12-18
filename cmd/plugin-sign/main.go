@@ -55,30 +55,36 @@ func (s *stringList) Set(value string) error {
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		usage(os.Stderr)
-		os.Exit(2)
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// runCLI 分发子命令并返回进程退出码：0=成功，1=运行错误，2=用法错误。
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		usage(stderr)
+		return 2
 	}
 	var err error
-	switch os.Args[1] {
+	switch args[0] {
 	case "keygen":
-		err = runKeygen(os.Args[2:])
+		err = runKeygenIO(args[1:], stdout, stderr)
 	case "sign":
-		err = runSign(os.Args[2:])
+		err = runSignIO(args[1:], stdout, stderr)
 	case "verify":
-		err = runVerify(os.Args[2:])
+		err = runVerifyIO(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
-		usage(os.Stdout)
-		return
+		usage(stdout)
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "plugin-sign: unknown command %q\n", os.Args[1])
-		usage(os.Stderr)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "plugin-sign: unknown command %q\n", args[0])
+		usage(stderr)
+		return 2
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "plugin-sign: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "plugin-sign: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
 func usage(w io.Writer) {
@@ -97,7 +103,12 @@ Notes:
 }
 
 func runKeygen(args []string) error {
+	return runKeygenIO(args, os.Stdout, os.Stderr)
+}
+
+func runKeygenIO(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	out := fs.String("out", "", "output key file (JSON)")
 	id := fs.String("id", "", "key id (default: derived from the public key)")
 	if err := fs.Parse(args); err != nil {
@@ -129,7 +140,7 @@ func runKeygen(args []string) error {
 	if err := os.WriteFile(*out, data, 0o600); err != nil {
 		return fmt.Errorf("keygen: write %s: %w", *out, err)
 	}
-	fmt.Printf("wrote %s (key_id=%s)\n", *out, keyID)
+	fmt.Fprintf(stdout, "wrote %s (key_id=%s)\n", *out, keyID)
 	return nil
 }
 
@@ -145,8 +156,9 @@ type signOptions struct {
 	LockfilePath string
 }
 
-func runSign(args []string) error {
+func runSignIO(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	opts := signOptions{}
 	fs.StringVar(&opts.KeyPath, "key", "", "private key JSON from keygen")
 	fs.StringVar(&opts.ManifestPath, "manifest", "", "plugin manifest JSON")
@@ -155,10 +167,14 @@ func runSign(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return signPlugin(opts)
+	return signPluginWithOutput(opts, stdout)
 }
 
 func signPlugin(opts signOptions) error {
+	return signPluginWithOutput(opts, os.Stdout)
+}
+
+func signPluginWithOutput(opts signOptions, stdout io.Writer) error {
 	if opts.KeyPath == "" || opts.ManifestPath == "" || opts.LockfilePath == "" {
 		return errors.New("sign: -key, -manifest and -lockfile are required")
 	}
@@ -208,7 +224,7 @@ func signPlugin(opts signOptions) error {
 	if err := trust.SaveLockfile(opts.LockfilePath, lock); err != nil {
 		return fmt.Errorf("sign: %w", err)
 	}
-	fmt.Printf("signed %s@%s source=%s key=%s -> %s\n",
+	fmt.Fprintf(stdout, "signed %s@%s source=%s key=%s -> %s\n",
 		entry.Name, entry.Version, entry.Source, entry.KeyID, opts.LockfilePath)
 	return nil
 }
@@ -222,8 +238,9 @@ type verifyOptions struct {
 	Revoked      stringList
 }
 
-func runVerify(args []string) error {
+func runVerifyIO(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	opts := verifyOptions{}
 	fs.StringVar(&opts.LockfilePath, "lockfile", "", "plugin lockfile")
 	fs.StringVar(&opts.ManifestPath, "manifest", "", "optional plugin manifest JSON")
@@ -234,10 +251,14 @@ func runVerify(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return verifyPlugin(opts)
+	return verifyPluginWithOutput(opts, stdout)
 }
 
 func verifyPlugin(opts verifyOptions) error {
+	return verifyPluginWithOutput(opts, os.Stdout)
+}
+
+func verifyPluginWithOutput(opts verifyOptions, stdout io.Writer) error {
 	if opts.LockfilePath == "" {
 		return errors.New("verify: -lockfile is required")
 	}
@@ -309,7 +330,7 @@ func verifyPlugin(opts verifyOptions) error {
 	if err := trust.VerifyEntrySignature(entry, trusted, revoked); err != nil {
 		return err
 	}
-	fmt.Printf("verified %s@%s source=%s key=%s\n", entry.Name, entry.Version, entry.Source, entry.KeyID)
+	fmt.Fprintf(stdout, "verified %s@%s source=%s key=%s\n", entry.Name, entry.Version, entry.Source, entry.KeyID)
 	return nil
 }
 
