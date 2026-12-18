@@ -179,13 +179,11 @@ func ConcurrentDuplicateReceipt(t *testing.T, newSpool func(*testing.T) spool.Sp
 	results := make(chan res, n)
 	var wg sync.WaitGroup
 	for range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			st, err := s.Append(ctx, Delivery("dup"))
 			results <- res{st: st, err: err}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

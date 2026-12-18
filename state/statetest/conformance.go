@@ -353,9 +353,7 @@ func CASLinearizability(t *testing.T, newStore Factory) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for range n {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				for {
 					cur, err := s.Get(ctx, "cas", key)
@@ -377,7 +375,7 @@ func CASLinearizability(t *testing.T, newStore Factory) {
 						return
 					}
 				}
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
