@@ -185,7 +185,21 @@ func openStore(cfg config, now func() time.Time) (historyStore, error) {
 }
 
 func (p *Plugin) append(c *engine.Context) error {
-	return p.store.Append(c.Context(), recordFromEvent(c.Event(), p.now()))
+	rec := recordFromEvent(c.Event(), p.now())
+	if err := p.store.Append(c.Context(), rec); err != nil {
+		// #346：归档是观测路径，存储故障只上报一次，不能让业务事件失败。
+		logger := p.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("messagelog: append failed",
+			"event_id", c.Event().ID,
+			"chat_id", rec.ChatID,
+			"user_id", rec.UserID,
+			"backend", p.backend,
+			"error", err)
+	}
+	return nil
 }
 
 // runRetention 执行一轮保留清理。

@@ -1,7 +1,9 @@
 package auditlog
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -653,4 +655,64 @@ func mustMarshalLine(t *testing.T, rec Record) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(raw) + "\n"
+}
+
+type captureFailStore struct {
+	err     error
+	appends int
+}
+
+func (s *captureFailStore) Append(context.Context, Record) error {
+	s.appends++
+	return s.err
+}
+func (s *captureFailStore) Search(context.Context, Filter) ([]Record, error) { return nil, nil }
+func (s *captureFailStore) Recent(context.Context, int) ([]Record, error)    { return nil, nil }
+func (s *captureFailStore) Stats(context.Context, time.Time) (Stats, error)  { return Stats{}, nil }
+func (s *captureFailStore) Cleanup(context.Context, time.Time) (int, error)  { return 0, nil }
+func (s *captureFailStore) Close() error                                     { return nil }
+
+// TestAuditCaptureStoreFailureDoesNotFailEvent 覆盖 #346：审计存储失败只上报
+// 一次，capture handler 返回 nil，不得让业务事件失败。
+func TestAuditCaptureStoreFailureDoesNotFailEvent(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"disk full", errors.New("disk full")},
+		{"sqlite busy", errors.New("SQLITE_BUSY")},
+		{"read-only", errors.New("read-only file system")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			store := &captureFailStore{err: tc.err}
+			eng := engine.New()
+			p := &Plugin{
+				backend:   backendSQLite,
+				dir:       t.TempDir(),
+				retention: defaultRetentionDays,
+				now:       time.Now,
+				logger:    logger,
+				store:     store,
+				engine:    eng,
+			}
+			eng.On(event.KindGroupMessage, p.captureRule).
+				ID("auditlog/test").
+				Priority(3000).
+				Handle(p.capture)
+			em := &emitter{}
+			if err := eng.Process(engine.WithEmitter(context.Background(), em),
+				ev("/ping", event.GroupRoleMember)); err != nil {
+				t.Fatalf("capture store failure failed event: %v", err)
+			}
+			if store.appends != 1 {
+				t.Fatalf("store appends = %d, want 1", store.appends)
+			}
+			if got := strings.Count(logs.String(), "auditlog: capture failed"); got != 1 {
+				t.Fatalf("capture failure log count = %d, want 1: %s", got, logs.String())
+			}
+		})
+	}
 }

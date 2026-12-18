@@ -248,7 +248,21 @@ func (p *Plugin) captureRule(c *engine.Context) bool {
 }
 
 func (p *Plugin) capture(c *engine.Context) error {
-	return p.Audit(recordFromEvent(c.Event(), p.now()))
+	rec := recordFromEvent(c.Event(), p.now())
+	if err := p.Audit(rec); err != nil {
+		// #346：审计是观测路径，存储故障只上报一次，不能让业务事件失败。
+		logger := p.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("auditlog: capture failed",
+			"event_id", c.Event().ID,
+			"chat_id", rec.ChatID,
+			"user_id", rec.UserID,
+			"action", rec.Action,
+			"error", err)
+	}
+	return nil
 }
 
 // Audit 实现 plugin.AuditSink：写入一条结构化审计记录。
