@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"model\":\"m1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}")

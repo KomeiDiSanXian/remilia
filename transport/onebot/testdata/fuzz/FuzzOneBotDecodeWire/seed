@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"post_type\":\"message\",\"message_type\":\"group\",\"time\":1700000000,\"self_id\":10001,\"message_id\":42,\"group_id\":20002,\"user_id\":30003,\"message\":\"[CQ:at,qq=10001] /ping\",\"sender\":{\"user_id\":30003,\"nickname\":\"alice\"}}")

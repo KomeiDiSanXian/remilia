@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"cmd\":\"aibot_msg_callback\",\"headers\":{\"req_id\":\"r1\"},\"body\":{\"msgid\":\"m1\"}}")

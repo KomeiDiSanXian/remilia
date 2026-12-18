@@ -1,0 +1,2 @@
+go test fuzz v1
+string("<at id=\"10001\"/> hello <a href=\"https://e/x\">link</a>")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"op\":0,\"id\":\"evt1\",\"t\":\"GROUP_AT_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"group_openid\":\"g1\",\"content\":\"<@!bot> /help\",\"timestamp\":1700000000,\"author\":{\"member_openid\":\"u1\",\"username\":\"alice\"}}}")

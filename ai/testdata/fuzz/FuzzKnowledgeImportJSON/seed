@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[{\"id\":\"c1\",\"source\":\"doc.md\",\"heading\":\"Intro\",\"content\":\"hello world\"}]")

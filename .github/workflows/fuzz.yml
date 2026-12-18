@@ -1,0 +1,94 @@
+name: Fuzz
+
+on:
+  pull_request:
+    branches: [master, main]
+  push:
+    branches: [master, main]
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: Per-target fuzz duration (Go -fuzztime)
+        required: false
+        default: "20s"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.5"
+
+jobs:
+  seed:
+    name: Fuzz seed corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Run deterministic fuzz seed corpus
+        run: go test -count=1 -run '^Fuzz' -timeout 180s ./...
+
+  extended:
+    name: Extended fuzz (${{ matrix.pkg }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg:
+          - ./event
+          - ./effect
+          - ./internal/jsonx
+          - ./internal/app
+          - ./command
+          - ./transport/onebot
+          - ./transport/telegram
+          - ./transport/discord
+          - ./transport/qq
+          - ./transport/satori
+          - ./transport/milky
+          - ./transport/wechat
+          - ./transport/webhook
+          - ./transport/terminal
+          - ./ai
+          - ./plugin
+          - ./plugin/trust
+          - ./plugin/wasm
+          - ./tools/pluginlint
+          - ./spool/wal
+          - ./effect/fileoutbox
+    env:
+      FUZZ_TIME: ${{ github.event.inputs.fuzz_time || '20s' }}
+      FUZZ_PKGS: ${{ matrix.pkg }}
+      FUZZ_LOG_DIR: fuzz-logs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          check-latest: true
+      - name: Fuzz package targets
+        run: node scripts/run-fuzz.mjs
+      - name: Upload fuzz logs and failing corpus
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failure-${{ strategy.job-index }}
+          path: |
+            fuzz-logs
+            ${{ matrix.pkg }}/testdata/fuzz
+          if-no-files-found: ignore
+          retention-days: 14

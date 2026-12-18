@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"type\":\"message_create\",\"channel_id\":\"c1\",\"guild_id\":\"g1\",\"message\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"id\":\"u1\",\"username\":\"alice\"}}}")

@@ -152,7 +152,7 @@ func Parse(content, prefix string) (Invocation, bool) {
 		return Invocation{Content: content, Name: content}, true
 	}
 	tokens, err := split(content)
-	if err != nil || len(tokens) == 0 {
+	if err != nil || len(tokens) == 0 || tokens[0] == "" {
 		return Invocation{}, false
 	}
 	inv := Invocation{Content: content, Name: tokens[0], Args: make([]string, 0, len(tokens)-1)}

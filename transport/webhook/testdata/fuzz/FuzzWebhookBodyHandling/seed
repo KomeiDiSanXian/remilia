@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"events\":[1,2]}")

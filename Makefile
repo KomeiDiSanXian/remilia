@@ -1,4 +1,4 @@
-.PHONY: all build build-dlq build-import build-replay test test-short conformance matrix lint clean tidy fmt vet docker-build docker-binary run check release-check print-version help
+.PHONY: all build build-dlq build-import build-replay test test-short fuzz-seed fuzz-nightly conformance matrix lint clean tidy fmt vet docker-build docker-binary run check release-check print-version help
 
 APP_NAME              ?= remilia
 
@@ -39,6 +39,8 @@ help:
 	@echo "  make print-version - Print derived distribution/framework versions (fallback: dev)"
 	@echo "  make test         - Run tests with race detection"
 	@echo "  make test-short   - Run tests without -race (faster)"
+	@echo "  make fuzz-seed    - Run only deterministic Go fuzz seed corpora"
+	@echo "  make fuzz-nightly - Run bounded fuzzing per target (FUZZ_TIME=15s)"
 	@echo "  make conformance  - Run the transport adapter conformance suite"
 	@echo "  make matrix       - Regenerate docs/notes/44-capability-matrix.md"
 	@echo "  make lint         - Run golangci-lint"
@@ -74,6 +76,13 @@ test:
 
 test-short:
 	$(GO) test -count=1 -shuffle=on -p 4 -timeout 300s ./...
+
+fuzz-seed:
+	$(GO) test -count=1 -run '^Fuzz' -p 4 -timeout 180s ./...
+
+FUZZ_TIME ?= 15s
+fuzz-nightly:
+	node scripts/run-fuzz.mjs --fuzz-time=$(FUZZ_TIME) $(if $(FUZZ_PKGS),--pkgs $(FUZZ_PKGS))
 
 conformance:
 	$(GO) test -count=1 -race -shuffle=on ./transport/conformance/...
