@@ -64,6 +64,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [Issue / PR 验收与验证规范](./v2/acceptance.md) — 验收标准、PR 映射、风险验证矩阵与 Milestone 门槛
 - [Issue / PR 体系建设背景](./v2/issue_and_pr.md) — 质量闭环体系与分阶段执行计划
 - [v2 测试分类与质量门禁规范](./v2/testing.md) — 单元/组件契约/集成/系统与故障/性能与长期稳定性测试责任、行为契约、确定性、覆盖率策略与 PR/Windows/nightly/release 执行门禁
+- [v2 变异与故障注入验证规范](./v2/mutation-validation.md) — 高风险模块变异目录、红/绿证据、Exception、重复执行方法与周期
 - [文档写作与验收规范](./STYLE_GUIDE.md) — 状态标记、版本线、准确性、链接与 CI 验收清单
 
 ### v2 设计笔记

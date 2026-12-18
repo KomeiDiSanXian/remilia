@@ -93,6 +93,12 @@
 - **Release verification 与证据**：`release-framework.yml`/`release-distribution.yml` 发布前通过 `scripts/check-release-ci.mjs` 校验 tagged commit 的成功 push CI run 与全部必需 job（dry-run 对合成 tag 软校验并记录 `ci_verified=false`），并调用 `release-verify.yml` 执行完整 Release 验证清单（全量 race/coverage、平台构建、State 后端契约、Transport Conformance、恢复/迁移、关键 E2E、高风险模块、benchmark 基线与回滚测试），生成/校验并上传 `release-evidence-<tag>`，将 CI/verification/证据链接追加到 CHANGELOG 派生 Release notes 与 runbook；保持既有 tag guard、framework/distribution 拆分、RC 不更新 `latest` 与 dry-run 行为。
 - **文档与脚本测试**：更新 `docs/v2/testing.md`、`docs/v2/acceptance.md`、`docs/04-operations/RELEASE_RUNBOOK.md`、`docs/STYLE_GUIDE.md`；新增 release/nightly/quality/workflow Node 测试并接入 CI release-config job；自动化仅检查流程/证据完整性，不判断测试断言正确性。
 
+### 测试有效性：变异与故障注入验证（#406）
+
+- **变异目录与周期**：新增 [`docs/v2/mutation-validation.md`](docs/v2/mutation-validation.md)，覆盖 State/持久化、Spool/Outbox、Lease/Runtime/HA、Egress、Plugin trust/signing、Transport/Adapter、AI/MCP/KB、Identity/Interaction、JSON/CLI/插件等高危模块的变异点、应失败测试/命令、历史红/绿证据与已知 Exception；明确每次 Release 前复核、每季度/重大状态机变更后全量复核，结果记录在 Release/Issue/Milestone 证据中。
+- **初始验证证据**：汇总 #394/#395/#396/#397/#398/#400/#403/#449/#457/#460/#470/#471/#473/#477/#479 合并前的变异红/绿记录（含 OneBot 重连假信心测试修正、CAS/TTL/去重/提交持久化/epoch fencing/授权与密钥脱敏/回滚等），确认已执行目录中无未处理存活变异；`Exception` 覆盖真实平台/全量 Redis 数据丢失等设计边界，不以跳过或正则脚本判断测试正确性。
+- **文档链接**：`docs/v2/testing.md`、`docs/v2/acceptance.md`、`docs/04-operations/RELEASE_RUNBOOK.md`、`docs/README.md` 与 `mkdocs.yml` 导航同步引用变异规范。
+
 ### 已知限制与残留缺口（Known limitations / residual gaps）
 
 - **文档验收**：v2 文档站点通过 `mkdocs build --strict`；v1 页面已加历史 banner 并移入「v1 历史文档」导航分组；当前页面统一标注状态/版本/最后验证日期。文档跟踪 issue #248–#254 待验收复核与 #253 签核记录（签核需在 `remilia-v2.0.0` tag 之前完成）。
