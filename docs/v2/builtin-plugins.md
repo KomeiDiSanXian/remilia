@@ -1,6 +1,6 @@
 # v2 内置插件清单
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文列出 `master`/v2 的 `builtin/` 插件（共 **29** 个，按 `builtin/all` 的 `Factories()` 注册）。
 以 `builtin/` 源码和机器人内 `/help` 为准；本文是导航，不是 API 契约。v1 插件文档已归档，见
@@ -55,7 +55,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 |---|---|---|---|
 | `auditlog` | `/audit tail [n]`、`/audit recent\|search\|user\|action\|stats\|export [...]`；`/logs recent\|search\|user\|action\|stats\|export\|help [...]`；`backend`（`sqlite` 默认 \| `jsonl`）、`dir`、`path`、`retention_days`、`retention_interval` | 结构化审计记录与保留清理；记录命令/交互及 permission/ACL/plugin 等管理动作；SQLite 带索引，旧 JSONL 可自动识别；`/logs [n]` 由 `logviewer` 处理 | [`builtin/auditlog`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/auditlog) |
 | `logviewer` | `/logs [n]`；`logviewer: {}` | 查看进程内最近日志尾部（内存缓冲） | [`builtin/logviewer`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/logviewer) |
-| `messagelog` | `/msglog tail [n]`、`/msglog query [chat=][user=][event=][kw=][since=][until=][limit=]`、`/msglog stats [since=][top=][words=1]`；`dir`、`backend`（`jsonl` 默认 \| `sqlite`）、`retention_days`、`retention_interval` | 入站消息归档（附件只存元数据，出站记录不在范围内）；保留策略同时清理记录与附件；v1 messagelog 导入未包含（可手工导出 JSONL；已从 #167 拆分为后续 #453） | [`builtin/messagelog`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/messagelog) |
+| `messagelog` | `/msglog tail [n]`、`/msglog query [chat=][user=][event=][kw=][since=][until=][limit=]`、`/msglog stats [since=][top=][words=1]`；`dir`、`backend`（`jsonl` 默认 \| `sqlite`）、`retention_days`、`retention_interval` | 入站消息归档（附件只存元数据，在线出站捕获不在范围内）；保留策略同时清理记录与附件；v1 messagelog 历史由 `remilia-import -types messagelog` 幂等导入 JSONL/SQLite（#453，保留时间/IDs/text/`direction=out`/附件元数据，request/reply 链、撤回墓碑、mentions 在报告中显式列出），详见 [迁移手册](../02-user-guides/V2_MIGRATION.md) | [`builtin/messagelog`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/messagelog) |
 | `updater` | `/update check\|status\|apply\|rollback`；`repo`/`channel`/`api_base`/`allow_prerelease`/`allow_downgrade`/`checksum`/`attestation_command`/`data_dir`/`restart_args`/`boot_grace` | 从 GitHub Releases 检查、校验、分阶段替换二进制并在失败时回滚；需 admin 或 `updater.manage`；见 [UPDATER.md](../04-operations/UPDATER.md) | [`builtin/updater`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/updater) |
 | `i18n`（目录 `lang`） | `/lang list\|set <locale>\|reset\|reload`；配置键 `plugins.i18n`（locale 目录/回退在顶层 `i18n.*`） | 用户语言偏好；`/lang reload` 需要 admin，重新读取 locale 文件，失败保留旧文案 | [`builtin/lang`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/lang) |
 
@@ -77,7 +77,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 - `scheduler` / `job`：v2 有 `scheduler` 包（Every/After/Cron）与 `job.Manager`（超时、重试、退避、链式、状态/历史），由 `jobs` 插件暴露管理命令。
 - `cooldown`：由 `middleware.Cooldown` 提供库能力，没有独立插件；`customcommands`/`autoresponder` 也有按规则冷却。
 - `ratelimit`：已实现（`/rl`）；`logviewer` 的检索能力由 `auditlog` 的 `/logs recent|search|user|action|stats|export` 提供，`/logs [n]` 仍查看进程日志。
-- `messagelog`：已支持 JSONL/SQLite、查询、统计、附件元数据与保留；v1 messagelog 导入未包含（可手工导出 JSONL；已从 #167 拆分为后续 #453）。
+- `messagelog`：已支持 JSONL/SQLite、查询、统计、附件元数据与保留；v1 messagelog 历史可通过 `remilia-import -types messagelog` 导入（#453）；在线出站记录仍不在范围内（v1 导入的历史出站记录保留 `direction=out`）。
 - `auditlog`：已支持 SQLite/JSONL 结构化审计、查询、导出与保留。
 - `verifycode`：v2 是入群验证码；v1 角色验证码由 `permission` 的 `/perm code create|list|revoke|redeem` 提供。
 - `welcome`：已支持欢迎/告别、global 默认与会话级覆盖、`{user}`/`{group}`/`{chat}` 模板。

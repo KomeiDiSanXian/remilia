@@ -26,7 +26,7 @@
    - v1 AI 的部分高级能力（Anthropic provider、MCP stdio、技能/待办/计划/审批、多模态附件、
      部分 `/ai` 子命令）未移植；见 [AI 运维](../04-operations/AI.md)；
    - v1 外部权限 Provider 未移植；自定义角色/等级/授权与 importer 已覆盖常见场景；
-   - v1 messagelog 导入未包含在 `remilia-import` 中（需手工导出 JSONL；相关 scope 决定见 #167）；
+   - v1 messagelog 历史由 `remilia-import -types messagelog` 导入 v2 JSONL/SQLite（#453）；request/reply 链、撤回/编辑墓碑、send_status 与 mentions 等 v1-only 字段在报告中显式列出；在线出站捕获仍不在 #167 范围内。
    - process 插件运行时未实现（`SourceProcess` 被 Manifest 校验拒绝）；WASM 已实现；
    - Dashboard/Desktop/Android GUI 不交付（headless-first 决策）；配置管理由 owner-only
      `PUT /api/v1/config`（#452：原子持久化/备份/回滚/脱敏审计）与 `POST /api/v1/config/reload`
@@ -51,13 +51,13 @@
 | i18n | bundle + 用户 locale + 模板（`TData`）+ 热重载 + `/lang` | ✅ 对齐 |
 | Plugin host | Manifest/Descriptor/Registry/Scope/Host、ConfigSchema、OptionalDeps、Bus、Reload、Leader、WASM、信任策略 | ✅ 对齐 |
 | 内置插件 | 29 个 builtin 插件 | ✅ 当前清单见 [v2 内置插件](../v2/builtin-plugins.md) |
-| 消息历史 | messagelog JSONL/SQLite、`/msglog tail|query|stats`、附件元数据、保留 | ✅ 主体对齐；v1 数据导入未包含 |
+| 消息历史 | messagelog JSONL/SQLite、`/msglog tail|query|stats`、附件元数据、保留；`remilia-import -types messagelog` | ✅ 已实现（v1 导入见 #453） |
 | 审计 | auditlog SQLite/JSONL、结构化查询/导出/保留、管理动作审计 | ✅ 对齐 |
 | moderation / welcome / ratelimit / 规则命令 | 警告/清理/kick --ban；欢迎/告别/global/会话覆盖；`/rl`；`/cmd`、`/auto` 变量/模式/冷却/持久化 | ✅ 对齐 |
 | 可观测/配置 | Prometheus、OTel tracing、受保护 pprof、coredump、`logging.*` 热加载、doctor | ✅ 对齐 |
 | 控制面 | 只读视图 + RBAC（viewer/operator/owner）写端点、持久化配置写入（#452）、幂等、审计、`/api/v1/logs`、headless GUI 决策 | ✅ 对齐；无 GUI |
 | AI/MCP/KB | `ai` 框架包 + `builtin/ai`：OpenAI 兼容/echo、工具权限、MCP HTTP、state/filestore 关键词 KB、opt-in 历史、流式 | ✅ 新最小路径；v1 高级功能部分缺口 |
-| 数据迁移 | permission/ACL/welcome/customcommands/autoresponder + KB JSON Import；v1 messagelog 导入未包含 | ⚠️ 按账号评估 |
+| 数据迁移 | permission/ACL/welcome/customcommands/autoresponder/messagelog + KB JSON Import | ✅ 单账号可迁移 |
 | 发布/部署 | GoReleaser/Docker/systemd/版本双线/runbook；当前尚无 v2 正式 tag | ✅ 流水线就绪 |
 
 ## 2. 剩余缺口与限制
@@ -66,7 +66,6 @@
 |---|---|---|
 | v1 AI 高级能力 | 已实现 OpenAI 兼容/echo、MCP Streamable HTTP、state/filestore 关键词 KB、opt-in 历史、工具权限与流式；Anthropic、MCP stdio、技能/待办/计划/审批、多模态、部分 `/ai` 子命令未移植（[AI 运维](../04-operations/AI.md)） | 依赖上述能力的账号需继续留在 v1 或改写 |
 | 外部权限 Provider | 支持 owner/admin/trusted、自定义角色/等级、`/perm grant`、群角色与 importer；v1 Provider 未移植 | 依赖外部权限源的账号需映射到角色/授权 |
-| messagelog v1 导入 | 查询/统计/附件/保留已实现；`remilia-import` 未包含 messagelog 导入，可手工导出 JSONL（#167 scope 决定） | 历史数据需人工迁移 |
 | process 插件运行时 | `SourceProcess` 被 Manifest 校验拒绝；外部插件使用 `plugin/wasm`（wazero）+ `plugins.trust` | v1 进程插件需改写为 WASM 或原生插件 |
 | GUI / 配置写入 | GUI 采用 headless-first 决策（不交付 Dashboard/Desktop/Android）；配置写入由 owner-only `PUT /api/v1/config` 提供（原子持久化/备份/回滚/重启报告，`logging.*` 热加载，[写 API](../02-user-guides/WRITE_API.md)） | GUI 依赖方按 WRITE_API 脚本化迁移；配置可用写 API 或脚本化管理 |
 | 平台两代都缺 | Telegram 投票/Ephemeral、Discord Modal/语音/Threads、QQ 频道本地图片/文件（仅图片 URL）等 | 属平台限制，非 v1→v2 回归；见 [44 能力矩阵](44-capability-matrix.md) |
@@ -102,7 +101,7 @@
 
 - **可直接试点**：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 常规账号；命令、权限/
   角色/ACL、常见管理插件、FSM、scheduler/job、sqlite/Redis state；不依赖 v1 外部权限 Provider、
-  v1 messagelog 历史导入、process 插件或未移植 AI 高级能力的账号。
+  process 插件或未移植 AI 高级能力的账号。
 - **需先确认**：使用 AI 高级能力的账号（先过 [AI 迁移闸门](../04-operations/AI.md)）、使用
   GUI 的运维流程（配置管理改用 owner-only 写 API/脚本，按
   [写 API](../02-user-guides/WRITE_API.md) headless 迁移）、依赖

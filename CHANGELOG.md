@@ -46,6 +46,7 @@
 - **ACL 用户白名单（#165）**：用户名单支持 `disabled`/`blacklist`/`whitelist` 三种模式；新增 `/acl mode|clear|stats|remark`，模式、备注与名单持久化；`remilia-import` 映射 v1 三种 ACL 模式与 `note`，未知模式硬失败，重跑幂等。
 - **权限角色与邀请码（#166/#173）**：新增 `Role{name,level,permissions}`、配置/状态加载、`/perm role define|delete|list|assign|revoke`、等级/通配符提权防护；`/perm code create|list|revoke|redeem` 单次角色邀请码（owner 级角色仅 owner 可签发）；`/plugin list|info|unload`，核心插件拒绝卸载；v2 无隐式 owner，需预先配置 `plugins.permission.owners`。
 - **消息历史（#167/#175）**：`builtin/messagelog` 支持 JSONL/SQLite 双后端、`/msglog tail|query|stats [chat/user/event/kw/since/until/limit]`、附件元数据、按天保留期与后台回收；`words=1` 时按历史重建日/会话/用户/词频统计（ASCII 词 + CJK bigram）。
+- **v1 messagelog 历史导入（#453）**：`remilia-import -types messagelog` 以只读/immutable 打开 v1 `messagelog.db`，把 `message_records` / `message_attachments`（旧库兼容 `attachment_records`）/ `message_mentions` 映射到 v2 JSONL 或 SQLite `messagelog`（`-msglog-db/-msglog-dir/-msglog-backend`）：保留 timestamp、chat/user/event ID、`platform_message_id→native_id`、kind、text、`direction`（v1 出站历史 → `out`）与附件元数据 type/url/mime/name/size/media_id；v1-only 的 request/reply 链、撤回/编辑墓碑、send_status/last_error/triggered_by、mentions 等逐项报告为 `unmappable v1 fields` 且不中止有效记录。缺 `event_id` 的旧行生成确定性 `v1-msg-*` ID；`--dry-run` 不打开/创建目标或 state；JSONL 按 UTC 日文件原子替换、SQLite 按事务批次提交，按 `event_id` 幂等，取消/失败不留下半批记录，中断后可幂等重跑；导入结果可由 `/msglog tail|query|stats` 查询并通过重启/保留清理测试（`builtin/messagelog.OpenImporter`/`ImportBatch` 为外部转换器提供同一套接口）。
 - **审计日志（#168）**：新增 `plugin.AuditRecord`/`Context.Audit`/`Host.Audit`；`builtin/auditlog` 提供 SQLite/JSONL 后端、`/logs recent|search|user|action|stats|export`、保留期与导出；审计 permission/ACL/plugin/ratelimit 变更，`logviewer` 只保留裸 `/logs` 尾读。
 - **警告与清屏（#169）**：`/warn` 持久化警告历史并支持 `/warnings [user]`；`/clean <n> [user]` 撤回最近消息；`kick --ban` 增加可移植 `Message.Ban`（Telegram 永久封禁、Discord ban，OneBot 等降级为踢出）。
 - **欢迎/告别（#172）**：`/welcome|/farewell on|off|set|status` 与 `global` 子命令；配置默认 → 全局覆盖 → 本群覆盖的分层解析；`{user}` 渲染显示名、`{group}`/`{chat}` 渲染群名，不再自动 @。
@@ -106,7 +107,7 @@
 - **文档验收**：v2 文档站点通过 `mkdocs build --strict`；v1 页面已加历史 banner 并移入「v1 历史文档」导航分组；当前页面统一标注状态/版本/最后验证日期。文档跟踪 issue #248–#254 待验收复核与 #253 签核记录（签核需在 `remilia-v2.0.0` tag 之前完成）。
 - **部署示例**：#258 的 compose/systemd/config.example 修复已合并（#420）；部署示例不再作为残留文档缺口。
 - **真实切换证据**：本地进程级切换演练 PASS；真实平台账号/HA 切换证据尚未记录（#171）。
-- **v1 数据迁移**：permission/ACL/welcome/customcommands/autoresponder 与 AI 知识库 JSON 导入已支持；v1 messagelog 导入已从 #167 拆分为后续 #453（当前需手工导出 JSONL）。
+- **v1 数据迁移**：permission/ACL/welcome/customcommands/autoresponder、v1 messagelog 历史（#453）与 AI 知识库 JSON 导入已支持；v1 messagelog 的 request/reply 链、撤回/编辑墓碑、出站发送状态与 mentions 不进入 v2 record schema（导入报告显式列出），在线出站捕获仍不在 #167 范围内。
 - **配置管理与 GUI**：admin 已提供只读视图 + RBAC 写 API（插件/FSM/job/drain、owner-only config reload 与 `PUT /api/v1/config` 持久化配置写入 #452、幂等、审计、`/api/v1/logs`）；Dashboard/Desktop/Android GUI 不交付（headless-first 决策，见 `docs/02-user-guides/WRITE_API.md`；原始需求 #187）。
 - **AI**：v2 提供 OpenAI 兼容/echo provider、工具权限、MCP Streamable HTTP、关键词知识库、opt-in 历史与流式；Anthropic provider、MCP stdio、技能/待办/计划/审批、多模态附件与部分 `/ai` 子命令尚未移植（#188 已交付最小路径，缺口见 `docs/04-operations/AI.md`）。
 - **插件运行时**：WASM 已实现（`plugin/wasm` + `plugin/trust`）；process 运行时未实现，`SourceProcess` 被 Manifest 校验拒绝。
