@@ -20,40 +20,84 @@ type DumpConfig struct {
 	Dir string
 }
 
+// dumpMu 串行化进程内 dump 文件命名检查，避免同一时间戳并发覆盖。
+var dumpMu sync.Mutex
+
 // Dump 把 goroutine 栈和 heap profile 写入 dir，返回生成的文件路径。
 //
 // 不产生 core 文件，也不依赖 cgo：goroutine dump 是文本，heap 是
 // runtime/pprof 的 protobuf profile，可直接用 go tool pprof 分析。
 func Dump(dir string) ([]string, error) {
+	return dumpAt(dir, time.Now().UTC())
+}
+
+// dumpAt 用指定时间生成 dump 文件；同一目录内时间戳碰撞时追加序号，绝不覆盖
+// 已有 dump。写 heap 失败时清理已写的 goroutine 文件，避免留下半套 dump。
+func dumpAt(dir string, now time.Time) ([]string, error) {
 	if dir == "" {
 		return nil, errors.New("observability: coredump dir is required")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("observability: create coredump dir: %w", err)
 	}
-	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+	stamp := now.UTC().Format("20060102T150405.000000000Z")
 
-	stackPath := filepath.Join(dir, "goroutine-"+stamp+".txt")
+	dumpMu.Lock()
+	defer dumpMu.Unlock()
+	var (
+		stackPath string
+		heapPath  string
+		suffix    int
+	)
+	for {
+		base := stamp
+		if suffix > 0 {
+			base = fmt.Sprintf("%s-%d", stamp, suffix)
+		}
+		stackPath = filepath.Join(dir, "goroutine-"+base+".txt")
+		heapPath = filepath.Join(dir, "heap-"+base+".pprof")
+		_, stackErr := os.Lstat(stackPath)
+		_, heapErr := os.Lstat(heapPath)
+		if errors.Is(stackErr, os.ErrNotExist) && errors.Is(heapErr, os.ErrNotExist) {
+			break
+		}
+		suffix++
+	}
+
 	buf := make([]byte, 1<<20)
 	n := runtime.Stack(buf, true)
 	for n == len(buf) {
 		buf = make([]byte, 2*len(buf))
 		n = runtime.Stack(buf, true)
 	}
-	if err := os.WriteFile(stackPath, buf[:n], 0o600); err != nil {
+	stackFile, err := os.OpenFile(stackPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("observability: write goroutine dump: %w", err)
+	}
+	if _, err := stackFile.Write(buf[:n]); err != nil {
+		_ = stackFile.Close()
+		_ = os.Remove(stackPath)
+		return nil, fmt.Errorf("observability: write goroutine dump: %w", err)
+	}
+	if err := stackFile.Close(); err != nil {
+		_ = os.Remove(stackPath)
 		return nil, fmt.Errorf("observability: write goroutine dump: %w", err)
 	}
 
-	heapPath := filepath.Join(dir, "heap-"+stamp+".pprof")
-	f, err := os.OpenFile(heapPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(heapPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
+		_ = os.Remove(stackPath)
 		return nil, fmt.Errorf("observability: create heap dump: %w", err)
 	}
 	if err := pprof.Lookup("heap").WriteTo(f, 0); err != nil {
 		_ = f.Close()
+		_ = os.Remove(stackPath)
+		_ = os.Remove(heapPath)
 		return nil, fmt.Errorf("observability: write heap dump: %w", err)
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(stackPath)
+		_ = os.Remove(heapPath)
 		return nil, fmt.Errorf("observability: close heap dump: %w", err)
 	}
 	return []string{stackPath, heapPath}, nil

@@ -124,7 +124,7 @@ func (c *githubClient) fetchJSON(ctx context.Context, endpoint string, out any) 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("请求 GitHub API 失败（网络不可用或代理拦截；离线安装见 docs/04-operations/UPDATER.md）: %w", err)
+		return fmt.Errorf("请求 GitHub API 失败（网络不可用或代理拦截；离线安装见 docs/04-operations/UPDATER.md）: %w", unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 

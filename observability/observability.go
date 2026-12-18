@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -65,8 +66,12 @@ func Setup(ctx context.Context, cfg Config) (Shutdown, error) {
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		return nil, errors.New("observability: tracing endpoint is required when tracing is enabled")
 	}
+	endpoint := normalizeEndpoint(cfg.Endpoint, cfg.Insecure)
+	if err := validateEndpoint(endpoint); err != nil {
+		return nil, err
+	}
 	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpointURL(normalizeEndpoint(cfg.Endpoint, cfg.Insecure)),
+		otlptracehttp.WithEndpointURL(endpoint),
 	}
 	if cfg.Insecure {
 		opts = append(opts, otlptracehttp.WithInsecure())
@@ -128,6 +133,17 @@ func normalizeEndpoint(endpoint string, insecure bool) string {
 		return "http://" + ep
 	}
 	return "https://" + ep
+}
+
+// validateEndpoint 在创建 exporter 前校验 URL 结构；错误信息不回显原始
+// endpoint，避免端点中的 userinfo/query 凭据进入日志或错误文本。
+func validateEndpoint(endpoint string) error {
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Host == "" ||
+		(!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
+		return errors.New("observability: invalid tracing endpoint URL (want http(s) URL with host)")
+	}
+	return nil
 }
 
 // Tracer 返回指定名称的 tracer；未启用时由全局 no-op provider 兜底。

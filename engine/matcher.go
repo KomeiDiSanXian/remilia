@@ -49,6 +49,8 @@ type Matcher struct {
 	order    int
 	id       string
 	group    string
+	// groupKey 是注册状态隔离键；Host 可见分组标签仍是 group。
+	groupKey string
 	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
 	groupEpoch uint64
 	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组（#280）。
@@ -134,6 +136,7 @@ func (m *Matcher) Priority(p int) *Matcher {
 // RemoveGroup 一起移除。
 func (m *Matcher) Group(group string) *Matcher {
 	m.group = group
+	m.groupKey = group
 	m.groupExplicit = true
 	return m
 }

@@ -411,11 +411,14 @@ func (g *StoreGraph) Erase(ctx context.Context, tenant, userID string) error {
 }
 
 // List 实现 Graph。
+//
+// limit 在过滤损坏记录与其他租户记录之后应用，避免排序靠前的坏记录占满
+// 查询上限导致合法用户被漏掉。
 func (g *StoreGraph) List(ctx context.Context, tenant string, limit int) ([]User, error) {
 	if err := g.checkTenant(tenant); err != nil {
 		return nil, err
 	}
-	items, err := g.store.List(ctx, namespace, "user:", limit)
+	items, err := g.store.List(ctx, namespace, "user:", 0)
 	if err != nil {
 		return nil, err
 	}
@@ -431,6 +434,9 @@ func (g *StoreGraph) List(ctx context.Context, tenant string, limit int) ([]User
 		out = append(out, normalizeUser(user, g.tenant))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
 }
 

@@ -69,7 +69,7 @@ func downloadFile(ctx context.Context, hc *http.Client, rawURL, dest string, req
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("下载失败（%s）: %w", redactURL(rawURL), err)
+		return 0, fmt.Errorf("下载失败（%s）: %w", redactURL(rawURL), unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 
@@ -121,11 +121,59 @@ func isHTTPS(raw string) bool {
 	return err == nil && strings.EqualFold(u.Scheme, "https")
 }
 
+// redactURL 去掉 URL 中的 userinfo 与查询串，避免凭据/令牌进入错误文本或日志。
 func redactURL(raw string) string {
+	parseFailed := false
+	if parsed, err := url.Parse(raw); err == nil {
+		if parsed.User != nil {
+			parsed.User = nil
+			raw = parsed.String()
+		}
+	} else {
+		parseFailed = true
+	}
 	if before, _, ok := strings.Cut(raw, "?"); ok {
-		return before
+		raw = before
+	}
+	if parseFailed {
+		raw = stripMalformedURLUserinfo(raw)
 	}
 	return raw
+}
+
+func stripMalformedURLUserinfo(raw string) string {
+	idx := strings.Index(raw, "://")
+	prefix := ""
+	start := 0
+	if idx >= 0 {
+		prefix = raw[:idx+3]
+		start = idx + 3
+	} else if strings.HasPrefix(raw, "//") {
+		prefix = "//"
+		start = 2
+	} else {
+		return raw
+	}
+	tail := raw[start:]
+	authority := tail
+	suffix := ""
+	if end := strings.IndexAny(tail, "/?#"); end >= 0 {
+		authority = tail[:end]
+		suffix = tail[end:]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return raw
+	}
+	return prefix + authority[at+1:] + suffix
+}
+
+// unwrapURLError 去掉 net/url 包装中的完整 URL，避免查询参数或 userinfo 泄漏。
+func unwrapURLError(err error) error {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		return urlErr.Err
+	}
+	return err
 }
 
 // parseChecksums 解析 goreleaser 的 checksums.txt：

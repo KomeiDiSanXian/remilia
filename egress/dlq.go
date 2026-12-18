@@ -47,8 +47,9 @@ type DLQRecord struct {
 //
 // 文件权限 0600，目录权限 0700。多个进程共享同一目录不受支持。
 type DLQ struct {
-	dir string
-	mu  sync.Mutex
+	dir    string
+	mu     sync.Mutex
+	closed bool
 }
 
 // OpenDLQ 创建/打开死信目录。
@@ -71,8 +72,16 @@ func (q *DLQ) Dir() string {
 	return q.dir
 }
 
-// Close 关闭 DLQ；当前实现不持有文件句柄。
-func (q *DLQ) Close() error { return nil }
+// Close 关闭 DLQ；关闭后写入/查询返回明确错误，可安全重复调用。
+func (q *DLQ) Close() error {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	return nil
+}
 
 // Append 追加一条死信并 fsync。
 func (q *DLQ) Append(rec DLQRecord) error {
@@ -92,6 +101,9 @@ func (q *DLQ) Append(rec DLQRecord) error {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return errors.New("egress: dlq is closed")
+	}
 	if err := appendLine(path, raw); err != nil {
 		return err
 	}
@@ -112,6 +124,9 @@ func (q *DLQ) List(ctx context.Context, subscription string) ([]DLQRecord, error
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return nil, errors.New("egress: dlq is closed")
+	}
 	lines, err := readLines(path)
 	if err != nil {
 		return nil, err
@@ -144,6 +159,9 @@ func (q *DLQ) Requeue(ctx context.Context, subscription, deliveryID string) (Env
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return Envelope{}, errors.New("egress: dlq is closed")
+	}
 	lines, err := readLines(path)
 	if err != nil {
 		return Envelope{}, err
@@ -198,6 +216,9 @@ func (q *DLQ) Requeued(subscription string) ([]Envelope, error) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return nil, errors.New("egress: dlq is closed")
+	}
 	lines, err := readLines(q.requeuePath(subscription))
 	if err != nil {
 		return nil, err
@@ -227,6 +248,11 @@ func (q *DLQ) ReplaceRequeued(subscription string, envelopes []Envelope) error {
 	}
 	path := q.requeuePath(subscription)
 	if len(envelopes) == 0 {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if q.closed {
+			return errors.New("egress: dlq is closed")
+		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("egress: requeue remove: %w", err)
 		}
@@ -245,6 +271,9 @@ func (q *DLQ) ReplaceRequeued(subscription string, envelopes []Envelope) error {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return errors.New("egress: dlq is closed")
+	}
 	return rewriteLines(path, lines)
 }
 
@@ -255,6 +284,11 @@ func (q *DLQ) ClearRequeued(subscription string) error {
 	}
 	if _, err := q.path(subscription); err != nil {
 		return err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return errors.New("egress: dlq is closed")
 	}
 	if err := os.Remove(q.requeuePath(subscription)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("egress: requeue remove: %w", err)
