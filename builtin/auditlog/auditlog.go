@@ -89,6 +89,7 @@ type Plugin struct {
 	store             auditStore
 	engine            *engine.Engine
 	account           string
+	offline           bool
 
 	// onRetention 是测试钩子：每轮保留清理后调用。
 	onRetention func()
@@ -129,26 +130,35 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, errors.New("auditlog: engine is required")
 	}
-	cfg, err := loadConfig(pctx)
+	offline := offlineFromServices(pctx.Services)
+	cfg, err := loadConfigFor(pctx, offline)
 	if err != nil {
 		return nil, err
 	}
-	store, err := openStore(cfg)
-	if err != nil {
-		return nil, err
+	var store auditStore
+	if offline {
+		// #345：离线回放使用空存储，Setup 与事件处理都不得触碰生产审计目录。
+		store = offlineStore{}
+	} else {
+		store, err = openStore(cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	logger := pctx.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if cfg.adoptedLegacyJSONL != "" {
-		logger.Warn("auditlog: 检测到旧版 audit.jsonl，未显式配置 backend/path，已自动采用 JSONL 后端；如需改用 SQLite 请设置 backend: sqlite 并迁移历史记录",
-			"path", cfg.adoptedLegacyJSONL)
-	} else if cfg.backend == backendSQLite {
-		legacy := filepath.Join(cfg.dir, "audit.jsonl")
-		if info, err := os.Stat(legacy); err == nil && !info.IsDir() {
-			logger.Warn("auditlog: 检测到旧版 audit.jsonl 但当前使用 SQLite 后端，旧历史不会自动可见；如需保留旧历史请设置 plugins.auditlog.backend: jsonl 或迁移到 SQLite",
-				"path", legacy)
+	if !offline {
+		if cfg.adoptedLegacyJSONL != "" {
+			logger.Warn("auditlog: 检测到旧版 audit.jsonl，未显式配置 backend/path，已自动采用 JSONL 后端；如需改用 SQLite 请设置 backend: sqlite 并迁移历史记录",
+				"path", cfg.adoptedLegacyJSONL)
+		} else if cfg.backend == backendSQLite {
+			legacy := filepath.Join(cfg.dir, "audit.jsonl")
+			if info, err := os.Stat(legacy); err == nil && !info.IsDir() {
+				logger.Warn("auditlog: 检测到旧版 audit.jsonl 但当前使用 SQLite 后端，旧历史不会自动可见；如需保留旧历史请设置 plugins.auditlog.backend: jsonl 或迁移到 SQLite",
+					"path", legacy)
+			}
 		}
 	}
 	account := ""
@@ -165,10 +175,13 @@ func setup(pctx *plugin.Context) (any, error) {
 		store:             store,
 		engine:            pctx.Engine,
 		account:           account,
+		offline:           offline,
 	}
-	// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
-	p.runRetention(pctx.Ctx)
-	p.startRetention(pctx.Ctx)
+	if !offline {
+		// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
+		p.runRetention(pctx.Ctx)
+		p.startRetention(pctx.Ctx)
+	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindInteraction} {
 		pctx.Engine.On(kind, p.captureRule).
 			ID("auditlog/" + string(kind)).
@@ -180,6 +193,10 @@ func setup(pctx *plugin.Context) (any, error) {
 }
 
 func loadConfig(pctx *plugin.Context) (config, error) {
+	return loadConfigFor(pctx, offlineFromServices(pctx.Services))
+}
+
+func loadConfigFor(pctx *plugin.Context, offline bool) (config, error) {
 	cfg := config{
 		backend:           backendSQLite,
 		retentionDays:     defaultRetentionDays,
@@ -210,7 +227,7 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 		// 兼容旧配置：path 指向 audit.jsonl 时继续使用 JSONL 后端。
 		cfg.backend = backendJSONL
 	}
-	if !backendConfigured && !pathConfigured {
+	if !offline && !backendConfigured && !pathConfigured {
 		// #353：升级时未显式配置 backend/path 且目录里已有旧版 audit.jsonl，
 		// 自动采用 JSONL 后端，避免静默创建空 audit.db 丢失历史可见性。
 		legacy := filepath.Join(cfg.dir, "audit.jsonl")
@@ -356,6 +373,10 @@ func (p *Plugin) Stats(ctx context.Context, since time.Time) (Stats, error) {
 // limit<=0 时导出至多 maxExportLimit 条；文件落在 <dir>/exports/ 下，
 // 使用 CreateTemp 保证并发/重复导出不会覆盖已有文件。
 func (p *Plugin) Export(ctx context.Context, limit int) (string, int, error) {
+	if p.offline {
+		// #345：离线回放禁止向生产数据目录写导出文件。
+		return "", 0, errors.New("auditlog: 离线回放模式禁止导出")
+	}
 	if limit <= 0 || limit > maxExportLimit {
 		limit = maxExportLimit
 	}

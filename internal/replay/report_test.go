@@ -148,6 +148,49 @@ func TestDiffNoChanges(t *testing.T) {
 	}
 }
 
+// #345：diff 必须拒绝不同账号或不同时间窗口，不能把错误账号的基线当成“无变化”。
+func TestDiffRejectsMismatchedAccounts(t *testing.T) {
+	base := testReport([]EffectRecord{{Action: effect.ActionSend, ChatID: "c", MessageDigest: "sha256:a", DedupKey: "a"}}, []string{"h"}, "")
+	cand := testReport([]EffectRecord{{Action: effect.ActionSend, ChatID: "c", MessageDigest: "sha256:a", DedupKey: "a"}}, []string{"h"}, "")
+	cand.Account = identity.AccountRef{Tenant: "t", Platform: "p", Account: "b"}
+	if diff, err := Diff(base, cand, "base.json", "cand.json", time.Time{}); err == nil || diff != nil {
+		t.Fatalf("mismatched accounts accepted: diff=%+v err=%v", diff, err)
+	}
+
+	// 账号一致但窗口起点不同也必须拒绝。
+	base = testReport(nil, []string{"h"}, "")
+	cand = testReport(nil, []string{"h"}, "")
+	base.From = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	cand.From = time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	if _, err := Diff(base, cand, "", "", time.Time{}); err == nil {
+		t.Fatal("mismatched from window accepted")
+	}
+
+	// 窗口终点不同同样拒绝；仅时区表示不同但时刻相同仍可比较。
+	base = testReport(nil, []string{"h"}, "")
+	cand = testReport(nil, []string{"h"}, "")
+	base.To = time.Date(2026, 12, 13, 23, 59, 59, 0, time.UTC)
+	cand.To = time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	if _, err := Diff(base, cand, "", "", time.Time{}); err == nil {
+		t.Fatal("mismatched to window accepted")
+	}
+
+	// 账号与窗口一致时正常比较。
+	same := testReport(nil, []string{"h"}, "")
+	same.From = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	same.To = time.Date(2026, 12, 13, 23, 59, 59, 0, time.UTC)
+	base = testReport(nil, []string{"h"}, "")
+	base.From = same.From
+	base.To = same.To
+	diff, err := Diff(base, same, "", "", time.Time{})
+	if err != nil {
+		t.Fatalf("Diff identical reports: %v", err)
+	}
+	if diff.HasChanges() {
+		t.Fatalf("unexpected changes: %+v", diff)
+	}
+}
+
 func TestRecorderNeverSends(t *testing.T) {
 	rec := NewRecorder()
 	ctx := WithEvent(context.Background(), "event-1")

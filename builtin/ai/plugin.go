@@ -160,7 +160,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		p.provider = coreai.NewEchoProvider()
 		logger.Warn("ai: offline replay forces echo provider", "configured", cfg.provider)
 	}
-	if p.kb, err = openKnowledgeBase(pctx, cfg.kb); err != nil {
+	if p.kb, err = openKnowledgeBase(pctx, cfg.kb, offline); err != nil {
 		return nil, err
 	}
 	p.registry = coreai.NewRegistry()
@@ -173,9 +173,9 @@ func setup(pctx *plugin.Context) (any, error) {
 	return p, nil
 }
 
-func openKnowledgeBase(pctx *plugin.Context, cfg kbConfig) (*coreai.KnowledgeBase, error) {
+func openKnowledgeBase(pctx *plugin.Context, cfg kbConfig, offline bool) (*coreai.KnowledgeBase, error) {
 	store := pctx.State
-	if cfg.backend == "file" {
+	if cfg.backend == "file" && !offline {
 		dir := cfg.dir
 		if dir == "" && pctx.Account != nil {
 			dir = filepath.Join("data", pctx.Account.Tenant, pctx.Account.Platform, pctx.Account.Account, "ai", "kb")
@@ -192,6 +192,7 @@ func openKnowledgeBase(pctx *plugin.Context, cfg kbConfig) (*coreai.KnowledgeBas
 			store = state.Scoped(store, pctx.Account.Key())
 		}
 	}
+	// #345：离线回放不复用文件知识库目录，避免在 Prepare 阶段触碰生产数据。
 	if store == nil {
 		store = state.NewMemory()
 	}

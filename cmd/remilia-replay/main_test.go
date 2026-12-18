@@ -13,6 +13,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/replay"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -70,6 +71,20 @@ func (e testEnv) record(t *testing.T, deliveries ...transport.Delivery) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close WAL: %v", err)
 	}
+}
+
+// configWith 在基础配置后追加顶层 YAML 片段，返回新配置文件路径。
+func (e testEnv) configWith(t *testing.T, extra string) string {
+	t.Helper()
+	raw, err := os.ReadFile(e.configPath)
+	if err != nil {
+		t.Fatalf("ReadFile config: %v", err)
+	}
+	path := filepath.Join(e.dir, "config-extra.yaml")
+	if err := os.WriteFile(path, append(raw, []byte("\n"+extra)...), 0o600); err != nil {
+		t.Fatalf("WriteFile config extra: %v", err)
+	}
+	return path
 }
 
 func pingDelivery(receipt string, at time.Time) transport.Delivery {
@@ -257,6 +272,146 @@ func TestReplayCLIUsageErrors(t *testing.T) {
 	}
 	if code := run([]string{"-config", env.configPath, "-account", "default/terminal/local", "-limit", "-1"}, &stdout, &stderr); code != exitUsage {
 		t.Fatalf("negative limit code = %d, want %d", code, exitUsage)
+	}
+}
+
+// #345：外部插件无法加载或信任策略无法执行时必须 fail closed，不能静默
+// 忽略外部 handler 后仍输出“生产等价”的报告。
+func TestReplayRejectsUnloadableExternalPlugin(t *testing.T) {
+	t.Run("missing module", func(t *testing.T) {
+		env := newTestEnv(t)
+		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		env.record(t, pingDelivery("r-1", at))
+		missing := filepath.Join(env.dir, "plugins", "missing.wasm")
+		cfgPath := env.configWith(t, fmt.Sprintf(
+			"external_plugins:\n  - name: missing\n    path: %q\n    version: 1.0.0\n",
+			filepath.ToSlash(missing)))
+		out := filepath.Join(env.dir, "missing-report.json")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-config", cfgPath,
+			"-account", "default/terminal/local",
+			"-out", out,
+		}, &stdout, &stderr)
+		if code != exitError {
+			t.Fatalf("run code = %d, want %d (stderr: %s)", code, exitError, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "missing") || !strings.Contains(stderr.String(), "missing.wasm") {
+			t.Fatalf("stderr = %q, want plugin name and path", stderr.String())
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("failed run still wrote report: %v", err)
+		}
+	})
+
+	t.Run("trust policy lockfile unreadable", func(t *testing.T) {
+		env := newTestEnv(t)
+		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		env.record(t, pingDelivery("r-1", at))
+		missingLock := filepath.Join(env.dir, "missing.lock")
+		cfgPath := env.configWith(t, fmt.Sprintf(
+			"plugins:\n  trust:\n    lockfile: %q\n",
+			filepath.ToSlash(missingLock)))
+		out := filepath.Join(env.dir, "trust-report.json")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-config", cfgPath,
+			"-account", "default/terminal/local",
+			"-out", out,
+		}, &stdout, &stderr)
+		if code != exitError {
+			t.Fatalf("run code = %d, want %d (stderr: %s)", code, exitError, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "lockfile") {
+			t.Fatalf("stderr = %q, want trust lockfile error", stderr.String())
+		}
+	})
+
+	t.Run("unsigned external plugin rejected by trust policy", func(t *testing.T) {
+		env := newTestEnv(t)
+		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		env.record(t, pingDelivery("r-1", at))
+		wasmPath := filepath.Join(env.dir, "dummy.wasm")
+		if err := os.WriteFile(wasmPath, []byte("not wasm"), 0o600); err != nil {
+			t.Fatalf("WriteFile wasm: %v", err)
+		}
+		lockPath := filepath.Join(env.dir, "plugin.lock")
+		if err := trust.SaveLockfile(lockPath, trust.NewLockfile()); err != nil {
+			t.Fatalf("SaveLockfile: %v", err)
+		}
+		cfgPath := env.configWith(t, fmt.Sprintf(
+			"external_plugins:\n  - name: unsigned\n    path: %q\n    version: 1.0.0\nplugins:\n  trust:\n    lockfile: %q\n",
+			filepath.ToSlash(wasmPath), filepath.ToSlash(lockPath)))
+		out := filepath.Join(env.dir, "unsigned-report.json")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-config", cfgPath,
+			"-account", "default/terminal/local",
+			"-out", out,
+		}, &stdout, &stderr)
+		if code != exitError {
+			t.Fatalf("run code = %d, want %d (stderr: %s)", code, exitError, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "unsigned") || !strings.Contains(stderr.String(), "lockfile") {
+			t.Fatalf("stderr = %q, want unsigned/lockfile trust error", stderr.String())
+		}
+	})
+}
+
+// #345：--version 与回放报告都必须暴露 distribution_version 与 framework_version。
+func TestReplayVersionFlag(t *testing.T) {
+	oldVersion, oldDistribution, oldFramework := version, distributionVersion, frameworkVersion
+	oldCommit, oldDate := commit, date
+	t.Cleanup(func() {
+		version, distributionVersion, frameworkVersion = oldVersion, oldDistribution, oldFramework
+		commit, date = oldCommit, oldDate
+	})
+
+	version = "dev"
+	distributionVersion = "2.0.1"
+	frameworkVersion = "v2.0.0"
+	commit = "abc1234"
+	date = "2026-12-13T00:00:00Z"
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--version"}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("--version code = %d (stderr: %s)", code, stderr.String())
+	}
+	want := "remilia-replay distribution_version=2.0.1 framework_version=v2.0.0 commit=abc1234 built=2026-12-13T00:00:00Z"
+	if got := strings.TrimSpace(stdout.String()); got != want {
+		t.Fatalf("--version = %q, want %q", got, want)
+	}
+
+	env := newTestEnv(t)
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	env.record(t, pingDelivery("r-1", at))
+	out := filepath.Join(env.dir, "versioned-report.json")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{
+		"-config", env.configPath,
+		"-account", "default/terminal/local",
+		"-out", out,
+	}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("run code = %d (stderr: %s)", code, stderr.String())
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("ReadFile report: %v", err)
+	}
+	report, err := replay.ParseReport(raw)
+	if err != nil {
+		t.Fatalf("ParseReport: %v", err)
+	}
+	if report.DistributionVersion != "2.0.1" || report.FrameworkVersion != "v2.0.0" {
+		t.Fatalf("report versions = %q/%q", report.DistributionVersion, report.FrameworkVersion)
+	}
+	var fields map[string]any
+	if err := jsonx.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("decode raw report: %v", err)
+	}
+	if fields["distribution_version"] != "2.0.1" || fields["framework_version"] != "v2.0.0" {
+		t.Fatalf("raw report versions = %v/%v", fields["distribution_version"], fields["framework_version"])
 	}
 }
 

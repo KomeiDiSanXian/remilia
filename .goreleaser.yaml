@@ -91,7 +91,13 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w
+      - >-
+        -s -w
+        -X main.version={{ if .Env.DISTRIBUTION_VERSION }}{{ .Env.DISTRIBUTION_VERSION }}{{ else }}{{ .Version }}{{ end }}
+        -X main.distributionVersion={{ if .Env.DISTRIBUTION_VERSION }}{{ .Env.DISTRIBUTION_VERSION }}{{ else }}{{ .Version }}{{ end }}
+        -X main.frameworkVersion={{ if .Env.FRAMEWORK_VERSION }}{{ .Env.FRAMEWORK_VERSION }}{{ else }}dev{{ end }}
+        -X main.commit={{ .Commit }}
+        -X main.date={{ .Date }}
 
 archives:
   - id: remilia

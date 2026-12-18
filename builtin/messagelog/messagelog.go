@@ -107,9 +107,16 @@ func setup(pctx *plugin.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	store, err := openStore(cfg, time.Now)
-	if err != nil {
-		return nil, err
+	offline := offlineFromServices(pctx.Services)
+	var store historyStore
+	if offline {
+		// #345：离线回放使用空存储，Setup 与事件处理都不得触碰生产归档目录。
+		store = offlineStore{}
+	} else {
+		store, err = openStore(cfg, time.Now)
+		if err != nil {
+			return nil, err
+		}
 	}
 	logger := pctx.Logger
 	if logger == nil {
@@ -124,9 +131,11 @@ func setup(pctx *plugin.Context) (any, error) {
 		store:             store,
 		engine:            pctx.Engine,
 	}
-	// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
-	p.runRetention(pctx.Ctx)
-	p.startRetention(pctx.Ctx)
+	if !offline {
+		// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
+		p.runRetention(pctx.Ctx)
+		p.startRetention(pctx.Ctx)
+	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindGuildMessage, event.KindMessageUpdate} {
 		pctx.Engine.On(kind).
 			ID("messagelog/" + string(kind)).
