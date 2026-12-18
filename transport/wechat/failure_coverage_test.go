@@ -165,8 +165,7 @@ func TestWeChatWSMaxReconnectStops(t *testing.T) {
 		c.ReconnectDelay = time.Millisecond
 		c.MaxReconnect = 2
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	ready := make(chan error, 1)
 	done := make(chan struct{})
 	go func() {

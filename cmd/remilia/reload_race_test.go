@@ -39,12 +39,10 @@ func TestConfigReloaderConcurrentReloadSameContentAppliesOnce(t *testing.T) {
 	errs := make(chan error, workers)
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			errs <- r.Reload(raw)
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

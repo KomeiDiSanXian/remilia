@@ -35,9 +35,7 @@ func TestMarshalDeterministicKeyOrder(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 16)
 	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			out, marshalErr := Marshal(value)
 			if marshalErr != nil {
 				errs <- marshalErr
@@ -47,7 +45,7 @@ func TestMarshalDeterministicKeyOrder(t *testing.T) {
 				errs <- &mismatchError{got: string(out), want: want}
 				return
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
