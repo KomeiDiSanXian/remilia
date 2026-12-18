@@ -9,10 +9,15 @@ Type=simple
 User=remilia
 Group=remilia
 WorkingDirectory=/var/lib/remilia
+ExecStartPre=/usr/local/bin/remilia --config=/etc/remilia/config.v2.yaml --check
 ExecStart=/usr/local/bin/remilia --config=/etc/remilia/config.v2.yaml
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
+# 可选环境变量文件（${ENV} 展开在 --check/启动时由进程读取）；
+# 不存在时 systemd 不报错。
+EnvironmentFile=-/etc/remilia/remilia.env
+# 注意：二进制只处理 SIGINT/SIGTERM，不支持 SIGHUP 热加载；
+# 没有 ExecReload，变更配置后使用 systemctl restart remilia。
 # 至少保留 shim 日志/退出信息，结构化日志由 journald 收集。
 StandardOutput=journal
 StandardError=journal

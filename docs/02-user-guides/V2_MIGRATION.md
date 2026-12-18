@@ -76,8 +76,9 @@ go run ./cmd/remilia --config=config.v2.yaml
 ```
 
 systemd / 容器示例见 `deploy/v2/remilia.service` 与
-`deploy/v2/docker-compose.yaml`。这些示例正在修正（#258），修正前不要直接用于生产。
-镜像为 `ghcr.io/komeidisanxian/remilia`，不要复用 v1 镜像。
+`deploy/v2/docker-compose.yaml`，使用说明、容器内监听地址与 `admin.token` 配置见
+仓库中的 `deploy/v2/README.md`。镜像为
+`ghcr.io/komeidisanxian/remilia`，不要复用 v1 镜像。
 
 把 OneBot 的反向 WS 地址从 v1 改到 `ws://127.0.0.1:8080/`，在群里发送
 `/ping`，确认收到 `pong`。`/help` 可查看当前已注册命令。
