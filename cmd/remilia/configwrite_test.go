@@ -920,17 +920,15 @@ func TestConfigWriteAtomicFailureRollsBack(t *testing.T) {
 		fx := newConfigWriteFixture(t, configWriteBody("info", "text", "old-onebot-token"))
 		rec := &loggingRecorder{}
 		atTarget := make(chan struct{})
-		releaseTarget := make(chan struct{})
 		var once sync.Once
 		reloader := newConfigWriteReloader(t, fx.path, fx.initialCfg, func(opts *reloadOptions) {
 			opts.Apply = rec.apply
 			opts.WriteOps = &app.ConfigWriteOps{
-				BeforeRename: func(_ string, target string) error {
+				BeforeRenameCtx: func(ctx context.Context, tempPath, target string) error {
 					if target == fx.path {
-						once.Do(func() {
-							close(atTarget)
-							<-releaseTarget
-						})
+						once.Do(func() { close(atTarget) })
+						<-ctx.Done()
+						return ctx.Err()
 					}
 					return nil
 				},
@@ -967,7 +965,6 @@ func TestConfigWriteAtomicFailureRollsBack(t *testing.T) {
 			t.Fatal("config write did not reach target rename (deadlock guard)")
 		}
 		cancel()
-		close(releaseTarget)
 		select {
 		case <-requestDone:
 			// 客户端取消后请求通常以 context canceled 结束；无论客户端错误类型如何，

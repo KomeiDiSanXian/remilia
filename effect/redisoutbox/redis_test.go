@@ -256,7 +256,7 @@ func TestSameShardFIFO(t *testing.T) {
 }
 
 func TestReplayAfterClose(t *testing.T) {
-	entered := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	account := uniqueTestAccount()
 	o1, _ := testOutboxWithAccount(t, account, Config{
 		Send: func(ctx context.Context, _ effect.Effect) error {
@@ -314,7 +314,7 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseSend)
-	entered := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	account := uniqueTestAccount()
 	o1, _ := testOutboxWithAccount(t, account, Config{
 		SendTimeout: 30 * time.Second,
