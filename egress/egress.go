@@ -848,6 +848,10 @@ func (d *Dispatcher) deadLetter(s *subscriber, item Delivery, attempts int, caus
 }
 
 // importRequeue 把 remilia-dlq 手动 requeue 的信封重新入队（重启后生效）。
+//
+// #378：requeue 导入绝不能通过会触发 DropOldest/DropNewest 的非阻塞 push
+// 丢弃信封，也不能在队列已满时清空整个 requeue 文件。这里只在队列表有空位
+// 时入队，剩余未入队的信封按原顺序原子写回 requeue 文件，下次启动继续导入。
 func (d *Dispatcher) importRequeue() {
 	if d.dlq == nil {
 		return
@@ -863,6 +867,8 @@ func (d *Dispatcher) importRequeue() {
 		}
 		imported := 0
 		skipped := 0
+		var retained []Envelope
+		queueFull := false
 		for _, env := range envelopes {
 			if !s.filters.Match(env) {
 				skipped++
@@ -873,14 +879,27 @@ func (d *Dispatcher) importRequeue() {
 				skipped++
 				continue
 			}
-			dropped, ok := s.queue.push(Delivery{Envelope: env, Body: body})
-			if dropped {
-				s.dropped.Add(1)
+			if queueFull {
+				retained = append(retained, env)
+				continue
 			}
-			if !ok {
+			if !s.queue.tryPush(Delivery{Envelope: env, Body: body}) {
+				// 队列已满或已关闭：保留当前及后续条目，绝不触发队列丢弃策略。
+				queueFull = true
+				retained = append(retained, env)
 				continue
 			}
 			imported++
+		}
+		if len(retained) > 0 {
+			if err := d.dlq.ReplaceRequeued(s.cfg.Name, retained); err != nil {
+				d.logf(slog.LevelWarn, "egress requeue retain",
+					"subscription", s.cfg.Name, "retained", len(retained), "error", err)
+				continue
+			}
+			d.logf(slog.LevelInfo, "egress requeue imported partially",
+				"subscription", s.cfg.Name, "count", imported, "skipped", skipped, "retained", len(retained))
+			continue
 		}
 		if err := d.dlq.ClearRequeued(s.cfg.Name); err != nil {
 			d.logf(slog.LevelWarn, "egress requeue clear", "subscription", s.cfg.Name, "error", err)

@@ -99,16 +99,23 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// #377：hash 已知时先查上传缓存。内容可能已被 GC/TTL 驱逐，但缓存的
+	// platform media_id/URL 仍足以完成发送，不能先让 Store.Get 报 not found。
+	if m.Hash != "" && u.Cache != nil {
+		normalized, err := NormalizeHash(m.Hash)
+		if err != nil {
+			return "", err
+		}
+		if value, ok := u.cachedValue(platform, account, normalized); ok {
+			return value, nil
+		}
+	}
 	hash, data, err := u.resolve(ctx, m)
 	if err != nil {
 		return "", err
 	}
-	if u.Cache != nil {
-		if entry, ok := u.Cache.Lookup(platform, account, hash); ok {
-			if value := entry.Value(); value != "" {
-				return value, nil
-			}
-		}
+	if value, ok := u.cachedValue(platform, account, hash); ok {
+		return value, nil
 	}
 	if data == nil && u.Store != nil {
 		data, err = u.Store.Get(ctx, Ref{Hash: hash})
@@ -138,6 +145,22 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 		_ = u.Cache.Remember(platform, account, hash, out)
 	}
 	return out, nil
+}
+
+// cachedValue 查询上传缓存中可直接发送的 media_id/URL；哈希非法或未命中返回 false。
+func (u *Uploader) cachedValue(platform, account, hash string) (string, bool) {
+	if u == nil || u.Cache == nil || hash == "" {
+		return "", false
+	}
+	entry, ok := u.Cache.Lookup(platform, account, hash)
+	if !ok {
+		return "", false
+	}
+	value := entry.Value()
+	if value == "" {
+		return "", false
+	}
+	return value, true
 }
 
 // resolve 返回内容哈希与对应字节；必要时下载 URL 并写入缓存。

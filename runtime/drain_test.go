@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/filelease"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/mock"
 )
@@ -171,6 +172,76 @@ func TestRuntimeDrainSettlesInFlightEffects(t *testing.T) {
 	}
 	if got := rt.DrainPhase(); got != DrainPhaseStopped {
 		t.Fatalf("phase after Stop = %s", got)
+	}
+}
+
+// TestRuntimeDrainCompletesWithConcurrentWALDuplicateReceipt 覆盖 #350 的
+// runtime 验收：并发同 receipt Append 写入 WAL 后，重放由 runtime 处理并提交，
+// Drain 必须等待 Pending 归零并正常完成，而不是卡在 ErrDrainIncomplete。
+func TestRuntimeDrainCompletesWithConcurrentWALDuplicateReceipt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sp, err := wal.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer sp.Close()
+
+	const workers = 8
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := sp.Append(ctx, transport.Delivery{
+				Receipt: "dup",
+				Raw:     transport.RawEvent{Payload: []byte("chat-1")},
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent WAL Append: %v", err)
+	}
+	if stats := sp.Stats(); stats.Appended != 1 || stats.Pending != 1 {
+		t.Fatalf("WAL stats after concurrent append = %+v, want appended=1 pending=1", stats)
+	}
+
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "wal-drain"}
+	src := mock.NewSource(account)
+	rt, err := New(Config{
+		Account: account,
+		Sources: []transport.Source{src},
+		Codec:   drainCodec{},
+		Spool:   sp,
+		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	res, err := rt.Drain(ctx)
+	if err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if res.Phase != DrainPhaseDrained || res.SpoolPending != 0 {
+		t.Fatalf("drain result = %+v, want drained with spool pending 0", res)
+	}
+	if stats := sp.Stats(); stats.Pending != 0 || stats.Committed < 1 {
+		t.Fatalf("WAL stats after drain = %+v, want pending=0 committed>=1", stats)
+	}
+	if err := rt.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }
 

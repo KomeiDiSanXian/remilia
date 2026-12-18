@@ -32,9 +32,10 @@ func ClaimKey(receipt string, epoch uint64) string {
 
 // MemoryDedup 是线程安全的进程内 DedupStore，仅用于单机/M0。
 type MemoryDedup struct {
-	mu   sync.Mutex
-	now  func() time.Time
-	seen map[string]time.Time
+	mu    sync.Mutex
+	now   func() time.Time
+	seen  map[string]time.Time
+	index expiryIndex
 }
 
 // NewMemoryDedup 创建内存 DedupStore。
@@ -44,12 +45,15 @@ func NewMemoryDedup() *MemoryDedup {
 
 func newMemoryDedupWithClock(now func() time.Time) *MemoryDedup {
 	return &MemoryDedup{
-		now:  now,
-		seen: make(map[string]time.Time),
+		now:   now,
+		seen:  make(map[string]time.Time),
+		index: newExpiryIndex(),
 	}
 }
 
 // Claim 尝试占用 key；true 表示首次，false 表示已被占用且未过期。
+//
+// #352：Claim 会回收已过期记录并限制表大小，避免长期运行后 map 无限增长。
 func (m *MemoryDedup) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -63,10 +67,14 @@ func (m *MemoryDedup) Claim(ctx context.Context, key string, ttl time.Duration) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
+	m.index.sweep(m.seen, now)
 	if expires, ok := m.seen[key]; ok && now.Before(expires) {
 		return false, nil
 	}
-	m.seen[key] = now.Add(ttl)
+	m.index.ensureCapacity(m.seen, key)
+	expires := now.Add(ttl)
+	m.seen[key] = expires
+	m.index.mark(key, expires)
 	return true, nil
 }
 
@@ -77,6 +85,6 @@ func (m *MemoryDedup) Release(ctx context.Context, key string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.seen, key)
+	m.index.remove(m.seen, key)
 	return nil
 }

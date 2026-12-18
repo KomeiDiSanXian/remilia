@@ -2,6 +2,7 @@ package interactions
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -59,11 +60,16 @@ func newClick(token, dedup string) event.Event {
 
 func setupPlugin(t *testing.T) (*engine.Engine, *interaction.Router, *plugin.Context) {
 	t.Helper()
+	return setupPluginWithState(t, state.NewMemory())
+}
+
+func setupPluginWithState(t *testing.T, st state.Store) (*engine.Engine, *interaction.Router, *plugin.Context) {
+	t.Helper()
 	eng := engine.New()
 	pctx := &plugin.Context{
 		Ctx:     context.Background(),
 		Engine:  eng,
-		State:   state.NewMemory(),
+		State:   st,
 		Account: &testAccount,
 		Logger:  slog.New(slog.DiscardHandler),
 	}
@@ -168,6 +174,78 @@ func TestDuplicateDeliveryIgnored(t *testing.T) {
 	}
 	if called.Load() != 1 {
 		t.Fatalf("handler calls = %d, want 1", called.Load())
+	}
+}
+
+// transientInteractionStore 从第 failFrom 次 Get 起返回临时后端错误（#385）。
+type transientInteractionStore struct {
+	state.Store
+	mu       sync.Mutex
+	gets     int
+	failFrom int
+	err      error
+}
+
+func (s *transientInteractionStore) Get(ctx context.Context, namespace, key string) ([]byte, error) {
+	s.mu.Lock()
+	s.gets++
+	fail := s.err != nil && s.failFrom > 0 && s.gets >= s.failFrom
+	failErr := s.err
+	s.mu.Unlock()
+	if fail {
+		return nil, failErr
+	}
+	return s.Store.Get(ctx, namespace, key)
+}
+
+func (s *transientInteractionStore) setFailFrom(failFrom int) {
+	s.mu.Lock()
+	s.failFrom = failFrom
+	s.mu.Unlock()
+}
+
+// TestInteractionStorageErrorReturnsErrorAndIsRetryable 覆盖 #385：交互插件
+// 的 dispatch 必须把存储错误返回给 engine/runtime（而不是吞掉导致事件提交），
+// 且故障清除后同一点击可重试并命中多击 token handler。
+func TestInteractionStorageErrorReturnsErrorAndIsRetryable(t *testing.T) {
+	ctx := context.Background()
+	st := &transientInteractionStore{Store: state.NewMemory(), err: errors.New("transient backend unavailable")}
+	// Get #1 为 Route 预读成功，Get #2 在 Consume 中失败。
+	st.setFailFrom(2)
+	eng, router, _ := setupPluginWithState(t, st)
+	var called atomic.Int32
+	token, err := router.RegisterInteraction(ctx, newMessage("emit"), engine.InteractionSpec{
+		Payload: "multi", TTL: time.Minute, SingleUse: false,
+	}, func(*engine.Context, string) error {
+		called.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterInteraction: %v", err)
+	}
+	click := newClick(token, "d-storage")
+	if err := eng.Process(ctx, click); err == nil {
+		t.Fatal("Process on storage failure returned nil, want propagated backend error")
+	} else if !errors.Is(err, st.err) {
+		t.Fatalf("Process error = %v, want backend error %v", err, st.err)
+	}
+	if called.Load() != 0 {
+		t.Fatalf("handler called on storage failure = %d, want 0", called.Load())
+	}
+
+	st.setFailFrom(0)
+	if err := eng.Process(ctx, click); err != nil {
+		t.Fatalf("Process retry after recovery: %v", err)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("handler calls after retry = %d, want 1", called.Load())
+	}
+	// 成功后真正重复投递仍按平台交互 ID 去重且不报错。
+	if err := eng.Process(ctx, click); err != nil {
+		t.Fatalf("Process duplicate: %v", err)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("handler calls after duplicate = %d, want 1", called.Load())
 	}
 }
 

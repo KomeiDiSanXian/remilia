@@ -230,7 +230,12 @@ func (r *Router) Route(c *engine.Context) (Result, error) {
 	ctx := c.Context()
 	rec, err := r.registry.Get(ctx, token)
 	if err != nil {
-		return Result{Outcome: outcomeOf(err), Token: token, Err: err}, nil
+		res := Result{Outcome: outcomeOf(err), Token: token, Err: err}
+		if isDomainError(err) {
+			return res, nil
+		}
+		// #385：存储故障必须返回 error，由调用方重试/DLQ，而不是当作未知 token 吞掉。
+		return res, err
 	}
 	r.mu.Lock()
 	closed := r.closed
@@ -253,8 +258,14 @@ func (r *Router) Route(c *engine.Context) (Result, error) {
 	if !ok {
 		// 记录有效但当前进程没有闭包（重启/其它实例/并发消费后已被移除）：
 		// 重读记录再校验，避免把“刚被并发消费”误报成 no_handler。
-		if fresh, err := r.registry.Get(ctx, token); err == nil {
+		fresh, freshErr := r.registry.Get(ctx, token)
+		switch {
+		case freshErr == nil:
 			rec = fresh
+		case !isDomainError(freshErr):
+			r.unclaim(id)
+			res := Result{Outcome: outcomeOf(freshErr), Token: token, Record: rec, Err: freshErr}
+			return res, freshErr
 		}
 		if err := r.registry.Check(rec, claim); err != nil {
 			return Result{Outcome: outcomeOf(err), Token: token, Record: rec, Err: err}, nil
@@ -263,7 +274,14 @@ func (r *Router) Route(c *engine.Context) (Result, error) {
 	}
 	consumed, err := r.registry.Consume(ctx, token, claim)
 	if err != nil {
-		return Result{Outcome: outcomeOf(err), Token: token, Record: consumed, Err: err}, nil
+		res := Result{Outcome: outcomeOf(err), Token: token, Record: consumed, Err: err}
+		if isDomainError(err) {
+			return res, nil
+		}
+		// #385：消费阶段的存储故障不能留下 InteractionID claim，否则重试会被
+		// 当成重复投递丢弃。
+		r.unclaim(id)
+		return res, err
 	}
 	if consumed.SingleUse {
 		r.Unregister(token)
@@ -304,6 +322,25 @@ func (r *Router) claim(id string) bool {
 	}
 	r.seen[id] = now
 	return true
+}
+
+// unclaim 撤销尚未形成确定消费/拒绝结果的 InteractionID 去重标记（#385）。
+func (r *Router) unclaim(id string) {
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.seen, id)
+	r.mu.Unlock()
+}
+
+// isDomainError 报告 error 是否属于可转成非错误 Outcome 的业务拒绝域错误。
+func isDomainError(err error) bool {
+	return errors.Is(err, ErrUnknown) ||
+		errors.Is(err, ErrExpired) ||
+		errors.Is(err, ErrWrongUser) ||
+		errors.Is(err, ErrWrongChat) ||
+		errors.Is(err, ErrReplayed)
 }
 
 // sweepLocked 清理过期的 handler 与去重项；调用方必须持有 r.mu。

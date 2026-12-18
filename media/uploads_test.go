@@ -303,6 +303,188 @@ func TestUploaderPropagatesAdapterErrorWithoutCaching(t *testing.T) {
 	}
 }
 
+// TestUploadUsesCachedMediaIDAfterContentEviction 覆盖 #377：内容被删除/GC/
+// TTL 驱逐后，只要上传缓存仍有 media_id，Upload 不应要求内容仍存在，也不应
+// 调用平台适配器；缓存未命中时才回退到 Store.Get/下载/上传。
+func TestUploadUsesCachedMediaIDAfterContentEviction(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("delete", func(t *testing.T) {
+		store := newTestStore(t, Config{})
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		cache := newTestUploadCache(t, t.TempDir(), &now)
+		adapter := &fakeUploader{}
+		uploader, err := NewUploader(UploaderConfig{Store: store, Cache: cache, Uploader: adapter})
+		if err != nil {
+			t.Fatalf("NewUploader: %v", err)
+		}
+		data := []byte("image bytes evicted by delete")
+		ref, err := store.Put(ctx, data, Meta{MIME: "image/png", Name: "a.png"})
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if err := cache.Remember("telegram", "bot-1", ref.Hash, "media-id-1"); err != nil {
+			t.Fatalf("Remember: %v", err)
+		}
+		if err := store.Delete(ctx, ref); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if _, err := store.Get(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get after Delete = %v, want ErrNotFound", err)
+		}
+		got, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{Hash: ref.Hash})
+		if err != nil || got != "media-id-1" {
+			t.Fatalf("Upload after Delete = %q, %v; want media-id-1, nil", got, err)
+		}
+		if adapter.callCount() != 0 {
+			t.Fatalf("adapter calls = %d, want 0 on cache hit", adapter.callCount())
+		}
+	})
+
+	t.Run("gc-ttl", func(t *testing.T) {
+		clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		store := newTestStore(t, Config{
+			TTL: time.Minute,
+			Now: func() time.Time { return clock },
+		})
+		cache := newTestUploadCache(t, t.TempDir(), &clock)
+		adapter := &fakeUploader{}
+		uploader, err := NewUploader(UploaderConfig{Store: store, Cache: cache, Uploader: adapter})
+		if err != nil {
+			t.Fatalf("NewUploader: %v", err)
+		}
+		data := []byte("image bytes evicted by ttl")
+		ref, err := store.Put(ctx, data, Meta{MIME: "image/png", Name: "ttl.png"})
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if err := cache.Remember("telegram", "bot-1", ref.Hash, "media-id-ttl"); err != nil {
+			t.Fatalf("Remember: %v", err)
+		}
+		clock = clock.Add(2 * time.Minute)
+		result, err := store.GC(ctx, clock)
+		if err != nil {
+			t.Fatalf("GC: %v", err)
+		}
+		if result.Expired == 0 || result.Removed == 0 {
+			t.Fatalf("GC result = %+v, want expired content removed", result)
+		}
+		if _, err := store.Get(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get after TTL GC = %v, want ErrNotFound", err)
+		}
+		got, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{Hash: ref.Hash})
+		if err != nil || got != "media-id-ttl" {
+			t.Fatalf("Upload after TTL eviction = %q, %v; want media-id-ttl, nil", got, err)
+		}
+		if adapter.callCount() != 0 {
+			t.Fatalf("adapter calls = %d, want 0 on cache hit", adapter.callCount())
+		}
+	})
+
+	t.Run("gc-capacity", func(t *testing.T) {
+		store := newTestStore(t, Config{MaxEntries: 1})
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		cache := newTestUploadCache(t, t.TempDir(), &now)
+		adapter := &fakeUploader{}
+		uploader, err := NewUploader(UploaderConfig{Store: store, Cache: cache, Uploader: adapter})
+		if err != nil {
+			t.Fatalf("NewUploader: %v", err)
+		}
+		first, err := store.Put(ctx, []byte("first image"), Meta{})
+		if err != nil {
+			t.Fatalf("Put first: %v", err)
+		}
+		if err := cache.Remember("discord", "bot-2", first.Hash, "media-id-gc"); err != nil {
+			t.Fatalf("Remember: %v", err)
+		}
+		if _, err := store.Put(ctx, []byte("second image"), Meta{}); err != nil {
+			t.Fatalf("Put second: %v", err)
+		}
+		if _, err := store.Get(ctx, first); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get evicted first = %v, want ErrNotFound", err)
+		}
+		got, err := uploader.Upload(ctx, "discord", "bot-2", transport.Media{Hash: first.Hash})
+		if err != nil || got != "media-id-gc" {
+			t.Fatalf("Upload after capacity eviction = %q, %v; want media-id-gc, nil", got, err)
+		}
+		if adapter.callCount() != 0 {
+			t.Fatalf("adapter calls = %d, want 0 on cache hit", adapter.callCount())
+		}
+	})
+
+	t.Run("cache-miss-content-present", func(t *testing.T) {
+		store := newTestStore(t, Config{})
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		cache := newTestUploadCache(t, t.TempDir(), &now)
+		adapter := &fakeUploader{}
+		uploader, err := NewUploader(UploaderConfig{Store: store, Cache: cache, Uploader: adapter})
+		if err != nil {
+			t.Fatalf("NewUploader: %v", err)
+		}
+		data := []byte("miss then upload")
+		ref, err := store.Put(ctx, data, Meta{MIME: "image/png"})
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		want := "media-" + HashBytes(data)
+		got, err := uploader.Upload(ctx, "satori", "acct", transport.Media{Hash: ref.Hash})
+		if err != nil || got != want {
+			t.Fatalf("Upload miss = %q, %v; want %q, nil", got, err, want)
+		}
+		if adapter.callCount() != 1 {
+			t.Fatalf("adapter calls = %d, want 1 on cache miss", adapter.callCount())
+		}
+		// 上传成功后写入缓存；再次发送即使内容被删也应命中缓存。
+		if err := store.Delete(ctx, ref); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		got, err = uploader.Upload(ctx, "satori", "acct", transport.Media{Hash: ref.Hash})
+		if err != nil || got != want {
+			t.Fatalf("Upload cached after miss = %q, %v; want %q, nil", got, err, want)
+		}
+		if adapter.callCount() != 1 {
+			t.Fatalf("adapter calls after cached retry = %d, want 1", adapter.callCount())
+		}
+	})
+
+	t.Run("cache-miss-content-missing", func(t *testing.T) {
+		var downloads atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			downloads.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("downloaded after miss"))
+		}))
+		defer server.Close()
+
+		store := newTestStore(t, Config{})
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		cache := newTestUploadCache(t, t.TempDir(), &now)
+		adapter := &fakeUploader{}
+		uploader, err := NewUploader(UploaderConfig{Store: store, Cache: cache, Uploader: adapter})
+		if err != nil {
+			t.Fatalf("NewUploader: %v", err)
+		}
+		missing := HashBytes([]byte("never stored"))
+		if _, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{Hash: missing}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Upload missing without URL = %v, want ErrNotFound", err)
+		}
+		if adapter.callCount() != 0 {
+			t.Fatalf("adapter calls on missing content = %d, want 0", adapter.callCount())
+		}
+		// 有 URL 时缓存未命中会按设计尝试下载（而不是因 hash 无内容提前失败）。
+		got, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{Hash: missing, URL: server.URL + "/a.png"})
+		if err != nil {
+			t.Fatalf("Upload URL download fallback: %v", err)
+		}
+		if downloads.Load() != 1 || adapter.callCount() != 1 {
+			t.Fatalf("downloads=%d adapter calls=%d, want 1/1", downloads.Load(), adapter.callCount())
+		}
+		if want := "media-" + HashBytes([]byte("downloaded after miss")); got != want {
+			t.Fatalf("URL upload = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestFetcherRejectsOversizeDownload(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("0123456789"))

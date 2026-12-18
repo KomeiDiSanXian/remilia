@@ -287,6 +287,156 @@ func TestRouterIgnoresOtherKinds(t *testing.T) {
 	}
 }
 
+// transientGetStore 包装 state.Store，在第 failFrom 次起的 Get 返回临时后端错误，
+// 用于模拟 Redis/状态后端瞬时故障（#385）。
+type transientGetStore struct {
+	state.Store
+	mu       sync.Mutex
+	gets     int
+	failFrom int
+	err      error
+}
+
+func (s *transientGetStore) Get(ctx context.Context, namespace, key string) ([]byte, error) {
+	s.mu.Lock()
+	s.gets++
+	fail := s.err != nil && s.failFrom > 0 && s.gets >= s.failFrom
+	failErr := s.err
+	s.mu.Unlock()
+	if fail {
+		return nil, failErr
+	}
+	return s.Store.Get(ctx, namespace, key)
+}
+
+func (s *transientGetStore) setFailFrom(failFrom int) {
+	s.mu.Lock()
+	s.failFrom = failFrom
+	s.mu.Unlock()
+}
+
+// TestInteractionStorageErrorReturnsErrorAndIsRetryable 覆盖 #385：Consume
+// 阶段的存储故障必须返回非 nil error，且不能留下 InteractionID 去重 claim
+// 阻止同一点击重试；业务域错误保持 nil error。
+func TestInteractionStorageErrorReturnsErrorAndIsRetryable(t *testing.T) {
+	ctx := context.Background()
+	st := &transientGetStore{Store: state.NewMemory(), err: errors.New("transient backend unavailable")}
+	// 第 1 次 Get 是 Route 预读，第 2 次 Get 在 Consume 内应失败。
+	st.setFailFrom(2)
+	r := NewRouter(Options{Store: st, Tenant: "t", Platform: "test", Account: "a"})
+	var called atomic.Int32
+	var value atomic.Value
+	token, err := r.RegisterInteraction(ctx, groupEvent(), engine.InteractionSpec{
+		Payload: "multi", TTL: time.Minute, SingleUse: false,
+	}, func(_ *engine.Context, v string) error {
+		called.Add(1)
+		value.Store(v)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterInteraction: %v", err)
+	}
+	click := clickEvent(token, "c1", "u1", "d-transient", "i-transient")
+	res, err := r.Route(engine.NewContext(ctx, click, nil))
+	if err == nil {
+		t.Fatalf("Route on storage failure = %+v, nil; want non-nil error", res)
+	}
+	if !errors.Is(err, st.err) {
+		t.Fatalf("Route error = %v, want backend failure %v", err, st.err)
+	}
+	if res.Handled || called.Load() != 0 {
+		t.Fatalf("storage failure handled=%v called=%d, want false/0", res.Handled, called.Load())
+	}
+	if res.Outcome == OutcomeHandled {
+		t.Fatalf("storage failure outcome = %s, must not be handled", res.Outcome)
+	}
+
+	// 清除故障后，同一点击（同一 InteractionID）必须可重试，而不是 Duplicate。
+	st.setFailFrom(0)
+	res, err = r.Route(engine.NewContext(ctx, click, nil))
+	if err != nil || !res.Handled || res.Outcome != OutcomeHandled {
+		t.Fatalf("retry after storage recovery = %+v, %v; want OutcomeHandled, nil", res, err)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("handler calls = %d, want 1", called.Load())
+	}
+	if got, _ := value.Load().(string); got != "multi" {
+		t.Fatalf("handler value = %q, want multi", got)
+	}
+	// 真正重复投递仍必须去重。
+	res, err = r.Route(engine.NewContext(ctx, click, nil))
+	if err != nil || res.Handled || res.Outcome != OutcomeDuplicate {
+		t.Fatalf("duplicate delivery = %+v, %v; want OutcomeDuplicate, nil", res, err)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("handler calls after duplicate = %d, want 1", called.Load())
+	}
+
+	t.Run("domain outcomes stay non-error", func(t *testing.T) {
+		newRouterAt := func(now *time.Time) *Router {
+			clock := func() time.Time { return *now }
+			r := NewRouter(Options{Store: state.NewMemory(), Now: clock, Tenant: "t", Platform: "test", Account: "a"})
+			r.Registry().SetClock(clock)
+			return r
+		}
+		handler := func(*engine.Context, string) error { return nil }
+		check := func(t *testing.T, name string, res Result, err error, want Outcome, wantErr error) {
+			t.Helper()
+			if err != nil || res.Handled || res.Outcome != want {
+				t.Fatalf("%s = %+v, %v; want outcome=%s, err=nil", name, res, err, want)
+			}
+			if !errors.Is(res.Err, wantErr) {
+				t.Fatalf("%s Err = %v, want %v", name, res.Err, wantErr)
+			}
+		}
+
+		now := time.Unix(1_700_000_000, 0)
+		r := newRouterAt(&now)
+		res, err := r.Route(engine.NewContext(ctx, clickEvent("unknown-token", "c1", "u1", "d-unknown", "i-unknown"), nil))
+		check(t, "unknown", res, err, OutcomeUnknown, ErrUnknown)
+
+		now = time.Unix(1_700_000_000, 0)
+		r = newRouterAt(&now)
+		expiredToken, err := r.RegisterInteraction(ctx, groupEvent(), engine.InteractionSpec{
+			Payload: "v", TTL: time.Minute, SingleUse: true,
+		}, handler)
+		if err != nil {
+			t.Fatalf("RegisterInteraction expired: %v", err)
+		}
+		now = now.Add(2 * time.Minute)
+		res, err = r.Route(engine.NewContext(ctx, clickEvent(expiredToken, "c1", "u1", "d-expired", "i-expired"), nil))
+		check(t, "expired", res, err, OutcomeExpired, ErrExpired)
+
+		now = time.Unix(1_700_000_000, 0)
+		r = newRouterAt(&now)
+		token, err := r.RegisterInteraction(ctx, groupEvent(), engine.InteractionSpec{
+			Payload: "v", TTL: time.Minute, SingleUse: true,
+		}, handler)
+		if err != nil {
+			t.Fatalf("RegisterInteraction bound: %v", err)
+		}
+		res, err = r.Route(engine.NewContext(ctx, clickEvent(token, "c1", "u2", "d-wrong-user", "i-wrong-user"), nil))
+		check(t, "wrong-user", res, err, OutcomeWrongUser, ErrWrongUser)
+		res, err = r.Route(engine.NewContext(ctx, clickEvent(token, "c2", "u1", "d-wrong-chat", "i-wrong-chat"), nil))
+		check(t, "wrong-chat", res, err, OutcomeWrongChat, ErrWrongChat)
+
+		now = time.Unix(1_700_000_000, 0)
+		r = newRouterAt(&now)
+		token, err = r.RegisterInteraction(ctx, groupEvent(), engine.InteractionSpec{
+			Payload: "v", TTL: time.Minute, SingleUse: true,
+		}, handler)
+		if err != nil {
+			t.Fatalf("RegisterInteraction replay: %v", err)
+		}
+		first := clickEvent(token, "c1", "u1", "d-replay-1", "i-replay-1")
+		if res, err := r.Route(engine.NewContext(ctx, first, nil)); err != nil || !res.Handled {
+			t.Fatalf("first click = %+v, %v; want handled", res, err)
+		}
+		res, err = r.Route(engine.NewContext(ctx, clickEvent(token, "c1", "u1", "d-replay-2", "i-replay-2"), nil))
+		check(t, "replayed", res, err, OutcomeReplayed, ErrReplayed)
+	})
+}
+
 func TestRouterCloseReleasesHandlers(t *testing.T) {
 	r := newTestRouter()
 	token, err := r.RegisterInteraction(context.Background(), groupEvent(), engine.InteractionSpec{

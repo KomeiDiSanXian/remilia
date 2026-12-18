@@ -83,9 +83,18 @@ func teardown(pctx *plugin.Context) error {
 func dispatch(router *interaction.Router, log *slog.Logger) engine.Handler {
 	return func(c *engine.Context) error {
 		res, err := router.Route(c)
+		if err != nil {
+			// #385：存储故障/handler 失败必须返回给 engine/runtime，触发重试/DLQ，
+			// 不能在前端按“用户点错”静默吞掉并提交事件。
+			if res.Outcome != interaction.OutcomeFailed {
+				log.Warn("interactions: interaction route failed",
+					"token", res.Token, "outcome", string(res.Outcome), "error", err)
+			}
+			return err
+		}
 		switch res.Outcome {
 		case interaction.OutcomeHandled, interaction.OutcomeFailed:
-			return err
+			return nil
 		case interaction.OutcomeIgnored, interaction.OutcomeNoToken:
 			return nil
 		case interaction.OutcomeDuplicate:

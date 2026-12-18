@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -878,6 +879,253 @@ func BenchmarkAppendSequential(b *testing.B) {
 		if _, err := w.Append(ctx, delivery(fmt.Sprintf("seq-%d", i))); err != nil {
 			b.Fatalf("Append: %v", err)
 		}
+	}
+}
+
+// TestWALAppendSameReceiptConcurrentDedupes 覆盖 #350：同一 receipt 的并发
+// Append 必须返回同一个 Seq 且只落盘一帧；提交后 Pending 归零，重启后索引一致。
+func TestWALAppendSameReceiptConcurrentDedupes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	var releaseOnce, enteredOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+	hook := func() {
+		enteredOnce.Do(func() { close(entered) })
+		<-gate
+	}
+	w.afterReceiveHook.Store(&hook)
+	defer w.afterReceiveHook.Store(nil)
+
+	type reservationSignal struct {
+		waiting bool
+	}
+	signals := make(chan reservationSignal, 2)
+	reserveHook := func(_ transport.Receipt, waiting bool) {
+		signals <- reservationSignal{waiting: waiting}
+	}
+	w.reserveHook.Store(&reserveHook)
+	defer w.reserveHook.Store(nil)
+
+	type result struct {
+		stored spool.Stored
+		err    error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			<-start
+			stored, err := w.Append(ctx, delivery("dup"))
+			results <- result{stored: stored, err: err}
+		}()
+	}
+	close(start)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush loop did not receive the first append")
+	}
+
+	// 等两个调用都完成预检：一个持有 receipt 预占，另一个在等待同一结果。
+	seenReserve, seenWait := false, false
+	for !seenReserve || !seenWait {
+		select {
+		case sig := <-signals:
+			if sig.waiting {
+				seenWait = true
+			} else {
+				seenReserve = true
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("reservation signals reserve=%v wait=%v, want both", seenReserve, seenWait)
+		}
+	}
+	release()
+
+	var got []result
+	for range 2 {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("Append: %v", res.err)
+			}
+			got = append(got, res)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for concurrent Append")
+		}
+	}
+	if got[0].stored.Seq == 0 || got[0].stored.Seq != got[1].stored.Seq {
+		t.Fatalf("concurrent same-receipt seqs = %d and %d, want one non-zero seq",
+			got[0].stored.Seq, got[1].stored.Seq)
+	}
+	if got[0].stored.Receipt != "dup" || got[1].stored.Receipt != "dup" {
+		t.Fatalf("stored receipts = %q/%q", got[0].stored.Receipt, got[1].stored.Receipt)
+	}
+	stats := w.Stats()
+	if stats.Appended != 1 || stats.Deduped < 1 || stats.Pending != 1 {
+		t.Fatalf("stats after concurrent append = %+v, want appended=1 deduped>=1 pending=1", stats)
+	}
+	items, err := w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 1 || items[0].Seq != got[0].stored.Seq || items[0].Receipt != "dup" {
+		t.Fatalf("persisted frames = %+v, want exactly one dup frame", items)
+	}
+	if err := w.Commit(ctx, "dup"); err != nil {
+		t.Fatalf("Commit(dup): %v", err)
+	}
+	if stats := w.Stats(); stats.Pending != 0 {
+		t.Fatalf("pending after commit = %d, want 0", stats.Pending)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer reopened.Close()
+	items, err = reopened.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read after reopen: %v", err)
+	}
+	if len(items) != 1 || items[0].Receipt != "dup" || items[0].Seq != got[0].stored.Seq {
+		t.Fatalf("persisted frames after reopen = %+v, want one dup frame", items)
+	}
+	dup, err := reopened.Append(ctx, delivery("dup"))
+	if err != nil {
+		t.Fatalf("Append duplicate after reopen: %v", err)
+	}
+	if dup.Seq != got[0].stored.Seq {
+		t.Fatalf("duplicate seq after reopen = %d, want %d", dup.Seq, got[0].stored.Seq)
+	}
+	if err := reopened.Commit(ctx, "dup"); err != nil {
+		t.Fatalf("Commit(dup) after reopen: %v", err)
+	}
+	if stats := reopened.Stats(); stats.Pending != 0 {
+		t.Fatalf("pending after reopen commit = %d, want 0", stats.Pending)
+	}
+	// 失败回滚不能毒化 receipt 预占：配额拒绝后同一 receipt 必须可以重试。
+	reopened.mu.Lock()
+	reopened.maxBytes = 1
+	reopened.mu.Unlock()
+	if _, err := reopened.Append(ctx, largeDelivery("poison", 128)); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("Append over quota = %v, want ErrQuotaExceeded", err)
+	}
+	reopened.mu.Lock()
+	reservations := len(reopened.pending)
+	reopened.maxBytes = maxLogBytes
+	reopened.mu.Unlock()
+	if reservations != 0 {
+		t.Fatalf("pending reservations after failed append = %d, want 0", reservations)
+	}
+	stored, err := reopened.Append(ctx, largeDelivery("poison", 128))
+	if err != nil {
+		t.Fatalf("retry poisoned receipt: %v", err)
+	}
+	if stored.Seq == got[0].stored.Seq {
+		t.Fatalf("retry seq = %d, want new seq after rollback", stored.Seq)
+	}
+	if err := reopened.Commit(ctx, "poison"); err != nil {
+		t.Fatalf("Commit(poison): %v", err)
+	}
+	if stats := reopened.Stats(); stats.Pending != 0 {
+		t.Fatalf("pending after poison commit = %d, want 0", stats.Pending)
+	}
+}
+
+// TestWALDuplicateReceiptInBatchStaysCommittable 覆盖 #350：同一批次出现
+// [dup, other, dup] 时重复帧映射到同一个 Seq/帧，所有已接受 Seq 都可提交。
+func TestWALDuplicateReceiptInBatchStaysCommittable(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	makeReq := func(receipt string) *appendRequest {
+		return &appendRequest{
+			delivery: delivery(receipt),
+			result:   make(chan appendResult, 1),
+		}
+	}
+	reqs := []*appendRequest{makeReq("dup"), makeReq("other"), makeReq("dup")}
+	w.flushChunk(reqs)
+	results := make([]appendResult, len(reqs))
+	for i, req := range reqs {
+		select {
+		case results[i] = <-req.result:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for result %d", i)
+		}
+		if results[i].err != nil {
+			t.Fatalf("flush result %d: %v", i, results[i].err)
+		}
+	}
+	if results[0].stored.Seq != results[2].stored.Seq {
+		t.Fatalf("duplicate receipts in batch got seqs %d and %d, want same seq",
+			results[0].stored.Seq, results[2].stored.Seq)
+	}
+	if results[1].stored.Seq == results[0].stored.Seq {
+		t.Fatalf("other receipt reused dup seq %d", results[1].stored.Seq)
+	}
+	if results[0].stored.Receipt != "dup" || results[2].stored.Receipt != "dup" {
+		t.Fatalf("unexpected stored receipts: %+v / %+v", results[0].stored, results[2].stored)
+	}
+	stats := w.Stats()
+	if stats.Appended != 2 || stats.Deduped != 1 || stats.Pending != 2 {
+		t.Fatalf("stats = %+v, want appended=2 deduped=1 pending=2", stats)
+	}
+	items, err := w.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(items) != 2 || items[0].Receipt != "dup" || items[1].Receipt != "other" {
+		t.Fatalf("persisted frames = %+v, want [dup other]", items)
+	}
+	for _, receipt := range []transport.Receipt{results[0].stored.Receipt, results[1].stored.Receipt} {
+		if err := w.Commit(ctx, receipt); err != nil {
+			t.Fatalf("Commit(%s): %v", receipt, err)
+		}
+	}
+	if stats := w.Stats(); stats.Pending != 0 || stats.Committed != 2 {
+		t.Fatalf("stats after commits = %+v, want pending=0 committed=2", stats)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer reopened.Close()
+	if stats := reopened.Stats(); stats.Pending != 0 {
+		t.Fatalf("pending after reopen = %d, want 0", stats.Pending)
+	}
+	items, err = reopened.Read(ctx, "")
+	if err != nil {
+		t.Fatalf("Read after reopen: %v", err)
+	}
+	if len(items) != 2 || items[0].Receipt != "dup" || items[1].Receipt != "other" {
+		t.Fatalf("persisted frames after reopen = %+v, want [dup other]", items)
+	}
+	dup, err := reopened.Append(ctx, delivery("dup"))
+	if err != nil {
+		t.Fatalf("Append dup after reopen: %v", err)
+	}
+	if dup.Seq != results[0].stored.Seq {
+		t.Fatalf("dup seq after reopen = %d, want %d", dup.Seq, results[0].stored.Seq)
 	}
 }
 

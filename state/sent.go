@@ -11,23 +11,36 @@ type MemorySent struct {
 	mu      sync.Mutex
 	entries map[string]time.Time
 	now     func() time.Time
+	index   expiryIndex
 }
 
 // NewMemorySent 创建内存 SentStore。
 func NewMemorySent() *MemorySent {
-	return &MemorySent{entries: make(map[string]time.Time), now: time.Now}
+	return newMemorySentWithClock(time.Now)
+}
+
+func newMemorySentWithClock(now func() time.Time) *MemorySent {
+	return &MemorySent{
+		entries: make(map[string]time.Time),
+		now:     now,
+		index:   newExpiryIndex(),
+	}
 }
 
 // Seen 报告 key 是否仍在 TTL 内。
+//
+// #352：读取路径也会回收已过期条目，避免 MemorySent 只删被查询的 key。
 func (m *MemorySent) Seen(_ context.Context, key string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.now()
+	m.index.sweep(m.entries, now)
 	expires, ok := m.entries[key]
 	if !ok {
 		return false, nil
 	}
-	if m.now().After(expires) {
-		delete(m.entries, key)
+	if !now.Before(expires) {
+		m.index.remove(m.entries, key)
 		return false, nil
 	}
 	return true, nil
@@ -39,7 +52,12 @@ func (m *MemorySent) Mark(_ context.Context, key string, ttl time.Duration) erro
 		return nil
 	}
 	m.mu.Lock()
-	m.entries[key] = m.now().Add(ttl)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	now := m.now()
+	m.index.sweep(m.entries, now)
+	m.index.ensureCapacity(m.entries, key)
+	expires := now.Add(ttl)
+	m.entries[key] = expires
+	m.index.mark(key, expires)
 	return nil
 }
