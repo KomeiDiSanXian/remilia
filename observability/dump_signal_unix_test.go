@@ -75,13 +75,11 @@ func TestDumpOnSignalConcurrentStopAndDump(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if _, err := Dump(dir); err != nil {
 				t.Errorf("concurrent Dump: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	stop()
