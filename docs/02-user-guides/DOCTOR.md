@@ -43,8 +43,8 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 | 名称 | 默认执行 | `--online` | 说明 |
 |---|---|---|---|
 | `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail |
-| `data-dir` | 是 | 是 | 在 state/spool/outbox/dlq/lease 目录创建并删除 `.doctor-*` 探针文件，验证可写 |
-| `state-backend` | 是 | 是 | memory 直接通过；file/sqlite 只 `Open` + `List` 诊断 namespace；redis 只 `PING`/`INFO` |
+| `data-dir` | 是 | 是 | 只探测已存在的 state/spool/outbox/dlq/lease 目录：在其中创建并删除 `.doctor-*` 探针文件验证可写；缺失目录不创建，按未初始化/不可用报告 |
+| `state-backend` | 是 | 是 | memory 直接通过；file/sqlite 只 `Open` + `List` 诊断 namespace；缺失的 state 路径报告为未初始化（skip）；redis 只 `PING`/`INFO` |
 | `lease-backend` | 是 | 是 | file 目录可写且支持独占锁；redis `PING`；etcd 只读 `Get`；k8s 只检测 in-cluster 标记 |
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
@@ -69,8 +69,11 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 - Redis 只执行 `PING`/`INFO`/`TIME`；etcd 只 `Get` 一个不存在的 `doctor/probe` key。
 - 不连接事件网关、不消费 update/事件、不 `Enqueue` 效果、不获取生产 lease。
 - file lease 探测只对 `doctor-*.lock` 临时文件加锁并立即删除。
-- 数据目录检查会创建目录并写入/删除一个探针文件；file lease 会创建/删除临时锁文件。
-  除此之外 doctor 不写入生产状态（sqlite 的 WAL/SHM 由驱动按只读查询维护）。
+- 数据目录检查只在**已存在**的目录中写入/删除一个探针文件；缺失目录不会被
+  `MkdirAll` 创建，而是报告为不可用/未初始化。file lease 只会在已存在的目录中创建/删除
+  临时锁文件。除此之外 doctor 不写入生产状态（sqlite 的 WAL/SHM 由驱动按只读查询维护）。
+- `GET /api/v1/doctor` 会执行上述目录探针与本地 state 打开，因此要求 operator/owner
+  token；viewer token 调用返回 `403`，不会触发任何文件系统写入或 SQLite 打开（#354）。
 
 ## 在线模式与实时账号安全
 
@@ -152,7 +155,8 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
 
 - 运行与 CLI 相同的**离线安全子集**；始终跳过平台凭据探测。
 - 无 `fail` 返回 `200`，存在 `fail` 返回 `503`；响应体是同一份 JSON 报告。
-- 和其他 admin 端点一样受 `admin.token` 保护；`/healthz`、`/readyz` 仍公开。
+- 和其他 admin 端点一样受 token 保护；由于会执行目录探针和本地 state 打开，
+  需要 **operator 或 owner** 角色，viewer token 返回 `403`（#354）。`/healthz`、`/readyz` 仍公开。
 
 ## 已知限制
 

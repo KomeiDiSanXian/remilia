@@ -62,6 +62,12 @@ func testAccount(t *testing.T, root string, ref identity.AccountRef) Account {
 func baseInput(t *testing.T) Input {
 	t.Helper()
 	root := t.TempDir()
+	account := testAccount(t, root, identity.AccountRef{Tenant: "default", Platform: "onebot", Account: "10001"})
+	for _, dir := range []string{account.StateDir, account.SpoolDir, account.OutboxDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	}
 	return Input{
 		Version: "test",
 		Config: &Config{
@@ -72,7 +78,7 @@ func baseInput(t *testing.T) Input {
 			Outbox: OutboxBackend{Backend: "file"},
 			Admin:  AdminConfig{Listen: "127.0.0.1:8090"},
 			Accounts: []Account{
-				testAccount(t, root, identity.AccountRef{Tenant: "default", Platform: "onebot", Account: "10001"}),
+				account,
 			},
 		},
 		Registry: testRegistry(t),
@@ -288,7 +294,11 @@ func TestAdminRules(t *testing.T) {
 
 func TestLeaseFileBackend(t *testing.T) {
 	in := baseInput(t)
-	in.Config.Lease = LeaseBackend{Backend: "file", Dir: filepath.Join(t.TempDir(), "lease")}
+	leaseDir := filepath.Join(t.TempDir(), "lease")
+	if err := os.MkdirAll(leaseDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(lease): %v", err)
+	}
+	in.Config.Lease = LeaseBackend{Backend: "file", Dir: leaseDir}
 	check := findCheck(t, Run(context.Background(), in), "lease-backend")
 	if check.Status != StatusPass {
 		t.Fatalf("lease = %+v", check)
@@ -740,5 +750,72 @@ func TestStateSQLiteBackendReadOnly(t *testing.T) {
 	got, err := reopened.Get(ctx, "keep", "k")
 	if err != nil || string(got) != "v" {
 		t.Fatalf("production key changed: %q, %v", got, err)
+	}
+}
+
+// TestDoctorDoesNotCreateMissingStateDir 覆盖 #354：file 后端缺少 state_dir
+// 时 doctor 不得创建目录/锁/SQLite 文件，state-backend 应报告未初始化而不是
+// “opened read-only”。
+func TestDoctorDoesNotCreateMissingStateDir(t *testing.T) {
+	in := baseInput(t)
+	root := t.TempDir()
+	account := testAccount(t, root, identity.AccountRef{Tenant: "default", Platform: "onebot", Account: "10001"})
+	in.Config.State = StateBackend{Backend: "file"}
+	in.Config.Accounts = []Account{account}
+
+	report := Run(context.Background(), in)
+	for _, path := range []string{account.StateDir, account.SpoolDir, account.OutboxDir} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("doctor created missing path %s: %v", path, err)
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("ReadDir(root): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("doctor must not create anything under missing root: %v", entries)
+	}
+
+	dataDir := findCheck(t, report, "data-dir")
+	if dataDir.Status != StatusSkip || !strings.Contains(dataDir.Message, "not initialized") {
+		t.Fatalf("missing data dirs = %+v, want skip not initialized", dataDir)
+	}
+	if got := dataDir.Details["not_initialized"]; got != 3 {
+		t.Fatalf("data-dir not_initialized = %v, want 3 (details=%+v)", got, dataDir.Details)
+	}
+	state := findCheck(t, report, "state-backend")
+	if state.Status != StatusSkip || !strings.Contains(state.Message, "not initialized") {
+		t.Fatalf("state-backend = %+v, want skip not initialized", state)
+	}
+	if strings.Contains(state.Message, "opened read-only") {
+		t.Fatalf("missing state dir must not be reported as opened read-only: %+v", state)
+	}
+	if got := state.Details["not_initialized"]; got != 1 {
+		t.Fatalf("not_initialized = %v, want 1 (details=%+v)", got, state.Details)
+	}
+}
+
+// TestDoctorExistingUnwritableDirFailsWithoutMutation 验证已存在的不可写目标
+// （以文件占据目录位置模拟）会失败且不会修改现有路径。
+func TestDoctorExistingUnwritableDirFailsWithoutMutation(t *testing.T) {
+	in := baseInput(t)
+	blocker := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocker, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.MkdirAll(in.Config.Accounts[0].StateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll state: %v", err)
+	}
+	in.Config.State = StateBackend{Backend: "file"}
+	in.Config.Accounts[0].SpoolDir = blocker
+	report := Run(context.Background(), in)
+	check := findCheck(t, report, "data-dir")
+	if check.Status != StatusFail {
+		t.Fatalf("data-dir = %+v, want fail", check)
+	}
+	raw, err := os.ReadFile(blocker)
+	if err != nil || string(raw) != "keep" {
+		t.Fatalf("existing path changed: %q %v", raw, err)
 	}
 }

@@ -277,7 +277,9 @@ func (s *Server) Stop(ctx context.Context) error {
 //
 // 未配置 token 时保持旧的“回环免鉴权”语义：请求以 owner 身份运行，但 New 已经
 // 保证这种模式只能绑定回环地址。配置 token 后，非 GET/HEAD/OPTIONS 请求默认要求
-// operator，否则拒绝；因此新增写端点天然 fail-closed。
+// operator，否则拒绝；因此新增写端点天然 fail-closed。GET /api/v1/doctor 会执行
+// 目录探针和本地 state 打开（可能短暂创建探针文件/锁），不是纯只读检查，因此
+// 同样要求 operator 及以上，viewer 不能触发（#354）。
 func (s *Server) auth(next http.Handler) http.Handler {
 	if len(s.tokens) == 0 {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -335,6 +337,16 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, errorResponse{
 				Error: "forbidden", Code: "forbidden", Role: actor.Role,
 				RequiredRole: RoleOwner, RequestID: requestID,
+			})
+			return
+		}
+		// doctor 会探测现有目录可写性并打开本地 state，viewer 不得触发（#354）。
+		if r.URL.Path == "/api/v1/doctor" && !actor.Role.Allows(RoleOperator) {
+			w.Header().Set(HeaderRequestID, requestID)
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusForbidden, errorResponse{
+				Error: "forbidden", Code: "forbidden", Role: actor.Role,
+				RequiredRole: RoleOperator, RequestID: requestID,
 			})
 			return
 		}

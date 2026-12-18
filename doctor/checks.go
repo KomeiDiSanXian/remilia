@@ -188,7 +188,10 @@ type dirTarget struct {
 	path string
 }
 
-// checkDataDir 在状态/spool/outbox/dlq/lease 目录创建并删除临时探针文件。
+// checkDataDir 探测现有状态/spool/outbox/dlq/lease 目录是否可写。
+//
+// 只探测已存在的目录：缺失目录不会被创建，全部缺失时报告为未初始化
+// （skip）；若父路径被文件占据或权限错误导致不可用，则报告失败（#354）。
 func (s *session) checkDataDir(context.Context) Check {
 	accounts, skip := s.accountScope()
 	if skip != nil {
@@ -199,9 +202,16 @@ func (s *session) checkDataDir(context.Context) Check {
 		return skipCheck("no local data directories are used by the configured backends")
 	}
 	entries := make([]any, 0, len(targets))
-	failed := 0
+	failed, missing := 0, 0
 	for _, target := range targets {
 		entry := map[string]any{"kind": target.kind, "path": target.path}
+		if missingDirPath(target.path) {
+			missing++
+			entry["exists"] = false
+			entry["initialized"] = false
+			entries = append(entries, entry)
+			continue
+		}
 		if err := probeWritableDir(target.path); err != nil {
 			failed++
 			entry["writable"] = false
@@ -211,16 +221,49 @@ func (s *session) checkDataDir(context.Context) Check {
 		}
 		entries = append(entries, entry)
 	}
-	details := map[string]any{"directories": entries}
-	if failed > 0 {
+	details := map[string]any{"directories": entries, "not_initialized": missing}
+	switch {
+	case failed > 0:
 		check := failCheck("%d of %d data directories are not writable", failed, len(targets))
-		check.Hint = "check ownership/permissions and free disk space; probe files are listed in details"
+		check.Hint = "check ownership/permissions and free disk space; doctor never creates missing directories"
+		check.Details = details
+		return check
+	case missing == len(targets):
+		check := skipCheck("data directories are not initialized for any target (first start)")
+		check.Hint = "start the node once to create the directories, then re-run doctor"
+		check.Details = details
+		return check
+	default:
+		check := passCheck("all %d existing data directories are writable", len(targets)-missing)
+		if missing > 0 {
+			check.Message += fmt.Sprintf(" (%d not initialized)", missing)
+		}
 		check.Details = details
 		return check
 	}
-	check := passCheck("all %d data directories are writable", len(targets))
-	check.Details = details
-	return check
+}
+
+// missingDirPath 报告 path 是否只是尚未创建（父路径中没有被文件/权限阻塞）。
+// 父路径是普通文件时按失败而不是“未初始化”处理。
+func missingDirPath(path string) bool {
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	for {
+		info, err := os.Stat(dir)
+		switch {
+		case err == nil:
+			return info.IsDir()
+		case !errors.Is(err, os.ErrNotExist):
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true
+		}
+		dir = parent
+	}
 }
 
 // dataDirs 返回当前后端实际使用的本地目录，路径与 buildRuntime/buildLease 一致。
@@ -265,13 +308,23 @@ func (s *session) dataDirs(accounts []Account) []dirTarget {
 	return deduped
 }
 
-// probeWritableDir 创建目录并在其中写入、同步、删除一个临时文件。
+// probeWritableDir 在已存在的目录中写入、同步、删除一个临时文件。
+//
+// 不调用 os.MkdirAll：缺失路径直接返回错误，保持 doctor 只读（#354）。
+// 临时探针文件只用于验证现有目录可写，退出前会删除。
 func probeWritableDir(dir string) error {
 	if dir == "" {
 		return errors.New("directory is empty")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	info, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("directory %s does not exist (doctor is read-only and will not create it)", dir)
+	}
+	if err != nil {
 		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
 	}
 	f, err := os.CreateTemp(dir, ".doctor-*")
 	if err != nil {
