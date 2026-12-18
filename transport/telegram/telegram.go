@@ -27,6 +27,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -51,6 +52,8 @@ type Config struct {
 	HTTPClient *http.Client
 	// AllowedUpdates 可选；默认 ["message","edited_message","callback_query","my_chat_member"]。
 	AllowedUpdates []string
+	// Spool 是入站持久化队列；webhook 模式非 nil 时必须在回 200 前 Append（#349）。
+	Spool spool.Spool
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。

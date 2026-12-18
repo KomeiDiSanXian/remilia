@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -41,6 +42,8 @@ type Config struct {
 	Intents discordgo.Intent
 	// EventBufferSize 默认 128。
 	EventBufferSize int
+	// Spool 是入站持久化队列；interactions 模式非 nil 时必须在回 type=5 前 Append（#349）。
+	Spool spool.Spool
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -211,7 +214,7 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	}
 }
 
-// Ack 是 no-op：gateway 在事件交付时已确认。
+// Ack 是 no-op：gateway 在事件交付时已确认，interactions 在入站时完成 append（#349）。
 func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
 
 // Nack 是 no-op。
@@ -268,13 +271,16 @@ type wireEvent struct {
 	OccurredAt  time.Time              `json:"occurred_at"`
 }
 
-func (a *Adapter) emit(w wireEvent) {
+// makeDelivery 把 wireEvent 编码成统一的 Delivery；不触碰事件队列。
+//
+// webhook 路径需要在写平台 ACK 之前先完成持久化再入队，因此把构造与入队拆开。
+func (a *Adapter) makeDelivery(w wireEvent) (transport.Delivery, error) {
 	if w.OccurredAt.IsZero() {
 		w.OccurredAt = time.Now()
 	}
 	raw, err := jsonx.Marshal(w)
 	if err != nil {
-		return
+		return transport.Delivery{}, err
 	}
 	native := nativeKey(w)
 	chat := w.ChannelID
@@ -282,11 +288,38 @@ func (a *Adapter) emit(w wireEvent) {
 		chat = w.GuildID
 	}
 	receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "discord", a.cfg.Account.Account, chat, native)
-	select {
-	case a.events <- transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: raw}}:
-	default:
-		// 队列满时丢弃：Discord gateway 不重投，dedup 仍可防止乱序重复。
+	return transport.Delivery{
+		Receipt: transport.Receipt(receipt),
+		Raw:     transport.RawEvent{Payload: raw},
+	}, nil
+}
+
+// enqueue 在适配器未关闭时尝试把 Delivery 放进事件通道。
+//
+// 队列满或已关闭返回错误，由调用方决定平台错误响应；webhook 交互路径绝不能
+// ACK 成功后再静默丢弃（#376）。
+func (a *Adapter) enqueue(d transport.Delivery) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return errors.New("discord: closed")
 	}
+	select {
+	case a.events <- d:
+		return nil
+	default:
+		return errors.New("discord: event queue full")
+	}
+}
+
+// emit 尝试把 gateway 事件交给事件通道；gateway 无逐事件平台 ACK，
+// 队列满/关闭时错误由调用方忽略。
+func (a *Adapter) emit(w wireEvent) error {
+	d, err := a.makeDelivery(w)
+	if err != nil {
+		return err
+	}
+	return a.enqueue(d)
 }
 
 // nativeKey 构造去重用的原生键（#221）。键必须区分同一对象的不同发生次，
@@ -341,7 +374,7 @@ func (a *Adapter) onMessageCreate(_ *discordgo.Session, m *discordgo.MessageCrea
 	if m == nil || m.Message == nil {
 		return
 	}
-	a.emit(wireEvent{Type: "message_create", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: m.Timestamp})
+	_ = a.emit(wireEvent{Type: "message_create", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: m.Timestamp})
 }
 
 func (a *Adapter) onMessageUpdate(_ *discordgo.Session, m *discordgo.MessageUpdate) {
@@ -352,42 +385,42 @@ func (a *Adapter) onMessageUpdate(_ *discordgo.Session, m *discordgo.MessageUpda
 	if m.EditedTimestamp != nil {
 		ts = *m.EditedTimestamp
 	}
-	a.emit(wireEvent{Type: "message_update", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: ts})
+	_ = a.emit(wireEvent{Type: "message_update", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: ts})
 }
 
 func (a *Adapter) onMessageDelete(_ *discordgo.Session, m *discordgo.MessageDelete) {
 	if m == nil {
 		return
 	}
-	a.emit(wireEvent{Type: "message_delete", MessageID: m.ID, ChannelID: m.ChannelID, GuildID: m.GuildID})
+	_ = a.emit(wireEvent{Type: "message_delete", MessageID: m.ID, ChannelID: m.ChannelID, GuildID: m.GuildID})
 }
 
 func (a *Adapter) onGuildCreate(_ *discordgo.Session, g *discordgo.GuildCreate) {
 	if g == nil || g.Guild == nil {
 		return
 	}
-	a.emit(wireEvent{Type: "guild_create", Guild: g.Guild, GuildID: g.ID})
+	_ = a.emit(wireEvent{Type: "guild_create", Guild: g.Guild, GuildID: g.ID})
 }
 
 func (a *Adapter) onGuildDelete(_ *discordgo.Session, g *discordgo.GuildDelete) {
 	if g == nil {
 		return
 	}
-	a.emit(wireEvent{Type: "guild_delete", GuildID: g.ID})
+	_ = a.emit(wireEvent{Type: "guild_delete", GuildID: g.ID})
 }
 
 func (a *Adapter) onMemberAdd(_ *discordgo.Session, m *discordgo.GuildMemberAdd) {
 	if m == nil {
 		return
 	}
-	a.emit(wireEvent{Type: "member_add", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
+	_ = a.emit(wireEvent{Type: "member_add", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
 }
 
 func (a *Adapter) onMemberRemove(_ *discordgo.Session, m *discordgo.GuildMemberRemove) {
 	if m == nil {
 		return
 	}
-	a.emit(wireEvent{Type: "member_remove", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
+	_ = a.emit(wireEvent{Type: "member_remove", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
 }
 
 func (a *Adapter) onReactionAdd(_ *discordgo.Session, m *discordgo.MessageReactionAdd) {
@@ -395,7 +428,7 @@ func (a *Adapter) onReactionAdd(_ *discordgo.Session, m *discordgo.MessageReacti
 		return
 	}
 	emoji := m.Emoji
-	a.emit(wireEvent{Type: "reaction_add", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
+	_ = a.emit(wireEvent{Type: "reaction_add", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
 }
 
 // onReactionRemove 交付取消回应（#277）。nativeKey/Decode 早已支持 reaction_remove，
@@ -405,7 +438,7 @@ func (a *Adapter) onReactionRemove(_ *discordgo.Session, m *discordgo.MessageRea
 		return
 	}
 	emoji := m.Emoji
-	a.emit(wireEvent{Type: "reaction_remove", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
+	_ = a.emit(wireEvent{Type: "reaction_remove", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
 }
 
 // onInteractionCreate 交付 gateway 模式的交互（按钮/Modal/斜杠命令，#277）。
@@ -422,7 +455,7 @@ func (a *Adapter) onInteractionCreate(s *discordgo.Session, i *discordgo.Interac
 			Type: deferredInteractionResponse(i.Type),
 		})
 	}
-	a.emitInteraction(i.Interaction)
+	_ = a.emitInteraction(i.Interaction)
 }
 
 func deferredInteractionResponse(t discordgo.InteractionType) discordgo.InteractionResponseType {
@@ -436,12 +469,21 @@ func deferredInteractionResponse(t discordgo.InteractionType) discordgo.Interact
 	}
 }
 
-// emitInteraction 把交互交给统一的事件通道；webhook 与 gateway 共用（#277）。
-func (a *Adapter) emitInteraction(inter *discordgo.Interaction) {
+// interactionDelivery 构造交互事件的 Delivery；webhook 与 gateway 共用（#277）。
+func (a *Adapter) interactionDelivery(inter *discordgo.Interaction) (transport.Delivery, error) {
 	if inter == nil {
-		return
+		return transport.Delivery{}, errors.New("discord: nil interaction")
 	}
-	a.emit(wireEvent{Type: "interaction_create", Interaction: inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
+	return a.makeDelivery(wireEvent{Type: "interaction_create", Interaction: inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
+}
+
+// emitInteraction 把交互交给统一的事件通道；webhook 与 gateway 共用（#277）。
+func (a *Adapter) emitInteraction(inter *discordgo.Interaction) error {
+	d, err := a.interactionDelivery(inter)
+	if err != nil {
+		return err
+	}
+	return a.enqueue(d)
 }
 
 func userID(m *discordgo.Member) string {

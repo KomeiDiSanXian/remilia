@@ -63,7 +63,7 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | — |
 | milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式。 |
 | onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）。 |
-| qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。 |
+| qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）。 |
 | qq | ws | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | — |
 | satori | webhook | — | — | — |
 | satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN。 |

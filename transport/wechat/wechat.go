@@ -37,6 +37,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -86,6 +87,8 @@ type Config struct {
 	// MediaCache 可选（#238）；非 nil 时 UploadMedia 与发送路径按
 	// (platform, account, sha256) 复用素材上传结果，相同图片只上传一次。
 	MediaCache *mediacache.Cache
+	// Spool 是入站持久化队列；webhook 模式非 nil 时必须在回 200 前 Append（#349）。
+	Spool spool.Spool
 }
 
 // ResolveMode 返回实际接入方式。
@@ -330,7 +333,7 @@ func (a *Adapter) Kicked() bool {
 	return a.kicked
 }
 
-// Ack 是 no-op：webhook 已在入站时返回 200。
+// Ack 是 no-op：webhook 已在入站时完成 spool append 并返回 200（#349）。
 func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
 
 // AckInteraction 实现 transport.InteractionAcker（#235）。
@@ -523,10 +526,17 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			chat = cb.From.UserID
 		}
 		receipt := event.MakeDedupKey(a.cfg.Account.Tenant, "wechat", a.cfg.Account.Account, chat, cb.MsgID)
+		d := transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: []byte(plain)}}
+		// #349：先持久化再回 200，失败返回 503 让企业微信重投。
+		if a.cfg.Spool != nil {
+			if _, err := a.cfg.Spool.Append(r.Context(), d); err != nil {
+				http.Error(w, "spool unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		if cb.ResponseURL != "" {
 			a.putTicket(receipt, cb.ResponseURL)
 		}
-		d := transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: []byte(plain)}}
 		select {
 		case a.events <- d:
 		default:

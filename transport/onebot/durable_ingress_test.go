@@ -1,0 +1,169 @@
+package onebot
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+type onebotDurableSpool struct {
+	*spool.Memory
+	calls     atomic.Int32
+	appendErr error
+	onAppend  func()
+}
+
+func newOnebotDurableSpool(err error) *onebotDurableSpool {
+	return &onebotDurableSpool{Memory: spool.NewMemory(), appendErr: err}
+}
+
+func (s *onebotDurableSpool) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
+	s.calls.Add(1)
+	if s.onAppend != nil {
+		s.onAppend()
+	}
+	if s.appendErr != nil {
+		return spool.Stored{}, s.appendErr
+	}
+	return s.Memory.Append(ctx, d)
+}
+
+type onebotTestResponseWriter struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+	wrote  chan struct{}
+	once   sync.Once
+}
+
+func newOnebotTestResponseWriter() *onebotTestResponseWriter {
+	return &onebotTestResponseWriter{header: make(http.Header), wrote: make(chan struct{})}
+}
+
+func (w *onebotTestResponseWriter) Header() http.Header { return w.header }
+func (w *onebotTestResponseWriter) WriteHeader(code int) {
+	w.code = code
+	w.once.Do(func() { close(w.wrote) })
+}
+func (w *onebotTestResponseWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	w.once.Do(func() { close(w.wrote) })
+	return w.body.Write(p)
+}
+
+func newOnebotDurableAdapter(t *testing.T, sp spool.Spool) *Adapter {
+	t.Helper()
+	a, err := New(Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "10001"},
+		Mode:       "http_post",
+		ListenAddr: "127.0.0.1:0",
+		APIURL:     "http://127.0.0.1:1",
+		Spool:      sp,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return a
+}
+
+func onebotDurableRequest(t *testing.T) *http.Request {
+	t.Helper()
+	return httptest.NewRequest(http.MethodPost, "/", strings.NewReader(groupEvent))
+}
+
+// TestWebhookAdapterDoesNotAckBeforeDurableAppend 回归 #349：OneBot http_post 必须
+// 先完成 spool durable append 再回 204；append 失败返回可重试的 503，不能成功
+// ACK 后丢事件。
+func TestWebhookAdapterDoesNotAckBeforeDurableAppend(t *testing.T) {
+	t.Run("AppendFailureReturns503WithoutACK", func(t *testing.T) {
+		sp := newOnebotDurableSpool(errors.New("spool: disk full"))
+		a := newOnebotDurableAdapter(t, sp)
+		rec := httptest.NewRecorder()
+		a.handleHTTPPost(rec, onebotDurableRequest(t))
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("append failure status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if got := sp.calls.Load(); got != 1 {
+			t.Fatalf("Spool.Append calls = %d, want 1", got)
+		}
+		if got := len(a.events); got != 0 {
+			t.Fatalf("append failure enqueued %d event(s)", got)
+		}
+	})
+
+	t.Run("AppendBeforeACK", func(t *testing.T) {
+		sp := newOnebotDurableSpool(nil)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+		sp.onAppend = func() {
+			close(started)
+			<-release
+		}
+		a := newOnebotDurableAdapter(t, sp)
+		req := onebotDurableRequest(t)
+		w := newOnebotTestResponseWriter()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.handleHTTPPost(w, req)
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Spool.Append was not called")
+		}
+		select {
+		case <-w.wrote:
+			t.Fatal("platform ACK written before durable append completed")
+		default:
+		}
+		releaseFn()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("webhook handler did not finish after append")
+		}
+
+		if w.code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204 (body=%s)", w.code, w.body.String())
+		}
+		if got := sp.calls.Load(); got != 1 {
+			t.Fatalf("Spool.Append calls = %d, want 1", got)
+		}
+		stats := sp.Stats()
+		if stats.Appended != 1 || stats.Deduped != 0 {
+			t.Fatalf("spool stats = %+v, want appended=1 deduped=0", stats)
+		}
+		items, err := sp.Read(context.Background(), "")
+		if err != nil || len(items) != 1 {
+			t.Fatalf("spool read = %d %v, want 1 persisted delivery", len(items), err)
+		}
+		var delivered transport.Delivery
+		select {
+		case delivered = <-a.events:
+		default:
+			t.Fatal("delivery not enqueued after append")
+		}
+		if items[0].Receipt != delivered.Receipt || delivered.Receipt == "" {
+			t.Fatalf("persisted receipt = %q, enqueued receipt = %q", items[0].Receipt, delivered.Receipt)
+		}
+	})
+}

@@ -40,6 +40,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -88,6 +89,8 @@ type Config struct {
 	HTTPClient *http.Client
 	// EventBufferSize 默认 128。
 	EventBufferSize int
+	// Spool 是入站持久化队列；非 nil 时 webhook 必须在回 op=12 前完成 Append（#349）。
+	Spool spool.Spool
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -341,7 +344,7 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	}
 }
 
-// Ack 是 no-op：webhook 已在入站时回复 ACK。
+// Ack 是 no-op：webhook 已在入站时完成 spool append 并回复 ACK（#349）。
 func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
 
 // Nack 是 no-op。
@@ -437,6 +440,14 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	case 0: // dispatch
 		if d, err := a.parseDelivery(env); err == nil {
+			// #349：先在 spool durable append，再回 op=12；append 失败返回 503，
+			// 让平台重投而不是成功 ACK 后丢事件。
+			if a.cfg.Spool != nil {
+				if _, err := a.cfg.Spool.Append(r.Context(), d); err != nil {
+					http.Error(w, "spool unavailable", http.StatusServiceUnavailable)
+					return
+				}
+			}
 			select {
 			case a.events <- d:
 			default:
@@ -958,6 +969,22 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		case guild:
 			method = http.MethodPost
 			path = "/channels/" + chatID + "/messages"
+			// #371：频道消息接口不做 /files 富媒体上传，图片通过 image URL 字段
+			// 由平台转存；不能静默丢掉图片只发正文。频道文件/本地图片当前没有
+			// 可用的 JSON 发送通道，必须返回 typed ErrNotSupported。
+			if mediaType != 0 {
+				if mediaType != 1 || mediaURL == "" {
+					return transport.RawCommand{}, fmt.Errorf("%w: qq guild channel media supports image URLs only", transport.ErrNotSupported)
+				}
+				if content := qqMediaContent(text, e.Message); content != "" {
+					params["content"] = content
+				}
+				params["image"] = mediaURL
+				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
+					params["keyboard"] = kb
+				}
+				break
+			}
 			switch {
 			case ark != nil:
 				// 频道消息没有 msg_type，ARK 由 ark 字段决定消息形态。

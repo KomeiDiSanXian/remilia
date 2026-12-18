@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,69 @@ func decodeQQCommand(t *testing.T, cmd transport.RawCommand) qqEncodedCall {
 		t.Fatalf("decode command: %v (%s)", err, cmd.Payload)
 	}
 	return call
+}
+
+// TestQQGuildSendKeepsImage 回归 #371：频道消息携带图片时不能静默退化成
+// 只有 content/msg_type 的纯文本；图片 URL 必须进入频道消息的 image 字段，
+// 无法通过频道 JSON 接口发送的本地图片/文件必须返回 typed ErrNotSupported。
+func TestQQGuildSendKeepsImage(t *testing.T) {
+	a, _ := newAdapter(t, &fakeQQ{})
+	const mediaURL = "https://example.com/a.png"
+	chat := event.Chat{ID: "c1", ParentID: "g1"}
+	cmd, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   chat,
+		Message: effect.Message{Segments: []event.Segment{
+			{Type: event.SegmentText, Text: "看图"},
+			{Type: event.SegmentImage, URL: mediaURL},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Encode guild image: %v", err)
+	}
+	call := decodeQQCommand(t, cmd)
+	if call.Method != http.MethodPost || call.Path != "/channels/c1/messages" {
+		t.Fatalf("guild image call = %s %s, want POST /channels/c1/messages", call.Method, call.Path)
+	}
+	if call.Params["image"] != mediaURL {
+		t.Fatalf("guild image URL dropped: params=%+v", call.Params)
+	}
+	if call.Params["content"] != "看图" {
+		t.Fatalf("guild content = %v, want 看图", call.Params["content"])
+	}
+	if _, ok := call.Params["msg_type"]; ok {
+		t.Fatalf("guild message must not send msg_type: %+v", call.Params)
+	}
+
+	unsupported := []struct {
+		name string
+		seg  event.Segment
+	}{
+		{
+			name: "local-image",
+			seg: event.Segment{
+				Type:  event.SegmentImage,
+				Name:  "a.png",
+				Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote("C:/tmp/a.png"))},
+			},
+		},
+		{
+			name: "remote-file",
+			seg:  event.Segment{Type: event.SegmentFile, URL: "https://example.com/a.bin", Name: "a.bin"},
+		},
+	}
+	for _, tc := range unsupported {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := a.Encode(effect.Effect{
+				Action:  effect.ActionSend,
+				Chat:    chat,
+				Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "看图"}, tc.seg}},
+			})
+			if !errors.Is(err, transport.ErrNotSupported) {
+				t.Fatalf("err = %v, want ErrNotSupported", err)
+			}
+		})
+	}
 }
 
 func TestEncodeMarkdownModes(t *testing.T) {

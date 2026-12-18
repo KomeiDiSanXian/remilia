@@ -2,8 +2,8 @@ package telegram
 
 // webhook.go 实现 Telegram webhook 入站。
 //
-// Telegram 对非 2xx 响应会重投，因此事件通道满时返回 503，让平台稍后重试；
-// 持久化由 runtime/spool 负责，这里只做有界入队。
+// Telegram 对非 2xx 响应会重投。配置了 Spool 时先在返回 2xx 前 durable Append，
+// append 失败或事件通道满都返回 503，让平台稍后重试（#349）。
 
 import (
 	"crypto/subtle"
@@ -44,8 +44,16 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	receipt := transport.Receipt("tg:" + strconv.FormatInt(u.UpdateID, 10))
+	d := transport.Delivery{Receipt: receipt, Raw: transport.RawEvent{Payload: body}}
+	// #349：先持久化再回 200，失败返回 503 让 Telegram 重投。
+	if a.cfg.Spool != nil {
+		if _, err := a.cfg.Spool.Append(r.Context(), d); err != nil {
+			http.Error(w, "spool unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	select {
-	case a.events <- transport.Delivery{Receipt: receipt, Raw: transport.RawEvent{Payload: body}}:
+	case a.events <- d:
 		w.WriteHeader(http.StatusOK)
 	default:
 		http.Error(w, "busy", http.StatusServiceUnavailable)

@@ -161,12 +161,13 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			return nil, fmt.Errorf("qos: %w", err)
 		}
 	}
-	source, codec, sink, err := BuildTransportWithMedia(ac, deps.Media)
+	sp, closeSpool, err := BuildSpool(ctx, cfg, ac)
 	if err != nil {
 		return nil, err
 	}
-	sp, closeSpool, err := BuildSpool(ctx, cfg, ac)
+	source, codec, sink, err := buildTransportWithMediaAndSpool(ac, deps.Media, sp)
 	if err != nil {
+		_ = closeSpool()
 		return nil, err
 	}
 
@@ -663,6 +664,12 @@ func BuildTransport(ac AccountConfig) (transport.Source, transport.Codec, transp
 
 // BuildTransportWithMedia 是 BuildTransport 的显式媒体缓存版本（#238）。
 func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transport.Source, transport.Codec, transport.Sink, error) {
+	return buildTransportWithMediaAndSpool(ac, mediaCache, nil)
+}
+
+// buildTransportWithMediaAndSpool 构造账号传输适配器，并把 spool 注入自包含
+// webhook/interactions 适配器，使它们在返回平台 ACK 前完成 durable append（#349）。
+func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, sp spool.Spool) (transport.Source, transport.Codec, transport.Sink, error) {
 	account := ac.AccountRef()
 	switch ac.Platform {
 	case "onebot":
@@ -677,6 +684,7 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 			AccessToken: ac.OneBot.Token,
 			APITimeout:  10 * time.Second,
 			EnrichQuote: ac.OneBot.EnrichQuote,
+			Spool:       sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -692,6 +700,7 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 			Path:          ac.Telegram.Path,
 			WebhookSecret: ac.Telegram.WebhookSecret,
 			PollTimeout:   Duration(ac.Telegram.PollTimeout),
+			Spool:         sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -733,6 +742,7 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 			ListenAddr: ac.Discord.Listen,
 			Path:       ac.Discord.Path,
 			PublicKey:  ac.Discord.PublicKey,
+			Spool:      sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -749,6 +759,7 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 			ListenAddr: ac.QQ.Listen,
 			Path:       ac.QQ.Path,
 			Intents:    ac.QQ.Intents,
+			Spool:      sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -769,6 +780,7 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 			MaxReconnect:   ac.WeChat.MaxReconnect,
 			DialTimeout:    Duration(ac.WeChat.DialTimeout),
 			MediaCache:     mediaCache,
+			Spool:          sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err

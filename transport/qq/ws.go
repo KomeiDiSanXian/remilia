@@ -357,7 +357,14 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 			if err != nil {
 				continue
 			}
-			receipt := transport.Receipt("qq:ws:" + strconv.FormatInt(frame.S, 10) + ":" + frame.T)
+			// #370：gateway 序号只在单个 session 内单调，重新 Identify 后会从 1
+			// 开始。receipt 必须带上 session_id，否则新会话的事件会与旧会话同序
+			// 号事件撞键，被 Redis Streams/内存 spool 当作重复投递丢弃。
+			sessionID := session.id()
+			if sessionID == "" {
+				sessionID = "no-session"
+			}
+			receipt := transport.Receipt("qq:ws:" + sessionID + ":" + strconv.FormatInt(frame.S, 10) + ":" + frame.T)
 			select {
 			case a.events <- transport.Delivery{Receipt: receipt, Raw: transport.RawEvent{Payload: payload}}:
 			case <-ctx.Done():
