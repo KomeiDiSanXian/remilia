@@ -23,6 +23,9 @@ type ConfigWriteOps struct {
 	Rename       func(oldPath, newPath string) error
 	Remove       func(path string) error
 	BeforeRename func(tempPath, targetPath string) error
+	// BeforeRenameCtx 可选：携带请求上下文的重命名前钩子（仅正向写入/备份，
+	// 不用于回滚）；测试用它确定性地等待取消传播后再返回 ctx.Err()。
+	BeforeRenameCtx func(ctx context.Context, tempPath, targetPath string) error
 }
 
 func (o ConfigWriteOps) normalized() ConfigWriteOps {
@@ -165,7 +168,7 @@ func (s *ConfigFileStore) Write(
 		return meta, fmt.Errorf("config write canceled: %w", err)
 	}
 	if exists {
-		if err := writeConfigAtomic(ops, backupPath, original, 0o600); err != nil {
+		if err := writeConfigAtomic(ctx, ops, backupPath, original, 0o600, true); err != nil {
 			if isContextError(err) {
 				return meta, fmt.Errorf("config write canceled: %w", err)
 			}
@@ -176,7 +179,7 @@ func (s *ConfigFileStore) Write(
 	if err := ctx.Err(); err != nil {
 		return meta, fmt.Errorf("config write canceled: %w", err)
 	}
-	if err := writeConfigAtomic(ops, path, raw, mode); err != nil {
+	if err := writeConfigAtomic(ctx, ops, path, raw, mode, true); err != nil {
 		if isContextError(err) {
 			return meta, fmt.Errorf("config write canceled: %w", err)
 		}
@@ -239,7 +242,7 @@ func readConfigOriginal(ops ConfigWriteOps, path string) ([]byte, bool, os.FileM
 	return raw, true, mode, nil
 }
 
-func writeConfigAtomic(ops ConfigWriteOps, target string, data []byte, mode os.FileMode) error {
+func writeConfigAtomic(ctx context.Context, ops ConfigWriteOps, target string, data []byte, mode os.FileMode, ctxHook bool) error {
 	if mode == 0 {
 		mode = 0o600
 	}
@@ -260,6 +263,14 @@ func writeConfigAtomic(ops ConfigWriteOps, target string, data []byte, mode os.F
 			return err
 		}
 	}
+	if ctxHook && ops.BeforeRenameCtx != nil {
+		if err := ops.BeforeRenameCtx(ctx, temp, target); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if err := ops.Rename(temp, target); err != nil {
 		return err
 	}
@@ -270,7 +281,7 @@ func writeConfigAtomic(ops ConfigWriteOps, target string, data []byte, mode os.F
 
 func rollbackConfigFile(ops ConfigWriteOps, path string, original []byte, exists bool, mode os.FileMode) error {
 	if exists {
-		return writeConfigAtomic(ops, path, original, mode)
+		return writeConfigAtomic(context.Background(), ops, path, original, mode, false)
 	}
 	if err := ops.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
