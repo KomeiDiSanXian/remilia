@@ -152,3 +152,46 @@ accounts:
 		t.Fatalf("authorization = %q", gotAuth)
 	}
 }
+
+// TestRunDrainCommandUsesConfigTokenWithAdminOverride 覆盖文档承诺：
+// 显式传 -admin 但未传 -token 时，仍从配置文件回退 admin.token/operator token。
+func TestRunDrainCommandUsesConfigTokenWithAdminOverride(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		raw, _ := jsonx.Marshal(control.DrainResponse{
+			Account: account,
+			Result:  runtime.DrainResult{Account: account, Phase: runtime.DrainPhaseStopped},
+		})
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := `
+admin:
+  listen: "127.0.0.1:1"
+  tokens:
+    - {name: operator, token: "config-operator-token", role: operator}
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runDrainCommand([]string{
+		"-config", path,
+		"-admin", strings.TrimPrefix(srv.URL, "http://"),
+		"-account", "t/p/a",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if gotAuth != "Bearer config-operator-token" {
+		t.Fatalf("authorization = %q", gotAuth)
+	}
+}

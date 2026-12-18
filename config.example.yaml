@@ -65,11 +65,13 @@ observability:
     dir: ""                  # 空值默认 data/coredump
 
 # 出站事件订阅（#237）：默认关闭。
-# 把已派发的事件/已发送的效果签名后推送给外部系统；慢接收方只影响自己的队列。
-# 配置、签名/轮换、重试/DLQ、过滤与背压见 docs/04-operations/EGRESS.md。
+# 把已派发的事件/已发送的效果按版本化信封（wire schema=1）签名后推送给外部系统；
+# 慢接收方只影响自己的队列。配置、签名/轮换、重试/DLQ、过滤与背压见
+# docs/04-operations/EGRESS.md。
 egress:
   enabled: false
-  queue_size: 256            # 每个订阅的队列上限；满时按 drop_policy 丢弃并计数
+  queue_size: 256            # 每个订阅的队列上限；实时发布满时按 drop_policy 丢弃并计数
+                             # （remilia-dlq requeue 导入只填可用槽位，剩余保留在 .requeue.jsonl）
   workers: 1                 # 每个订阅的并发投递数；1 保持顺序
   drop_policy: drop_oldest   # drop_oldest | drop_newest
   dlq_dir: data/v2/egress/dlq
@@ -214,6 +216,7 @@ state:
 #   max_entries: 10000            # 条目上限，0 使用默认 10000；超限按 LRU 淘汰
 #   ttl: 168h                     # 对象保留时间，0 使用默认 7 天；GC 会删除过期项
 #   upload_ttl: 24h               # (platform,account,hash)->media_id/URL 上传缓存 TTL
+#                                 # 内容对象被淘汰后，upload_ttl 内仍可直接复用上传结果
 #   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
 #   encrypt_key: ""               # 可选 AES-GCM 密钥（base64/hex，解码后 16/24/32 字节）
 

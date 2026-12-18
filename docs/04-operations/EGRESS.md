@@ -22,6 +22,8 @@ egress 默认关闭。未配置 `egress.enabled: true` 时不会创建 dispatche
 
 - egress 停机、接收方挂起或网络故障**不会**回压 ingress、spool、handler 或消息发送；
   症状是 `remilia_v2_egress_dropped_total` / `queue_depth` 增长。
+- 运维通过 `remilia-dlq` 重新入队的信封不会因队列已满而触发 `drop_policy` 丢弃：
+  导入只填充当前可用队列槽位，未入队条目保留在 requeue 文件等待下次启动。
 - 需要“绝不丢失”的消费者应直接消费 spool/outbox；egress 是外部推送通道，不是第二份
   durable 事件日志。
 - 由于进程崩溃、队列丢弃、订阅被移除，发布侧是 best-effort；投递侧的重试与 DLQ 只保证
@@ -250,10 +252,17 @@ remilia-dlq -egress-dir data/v2/egress/dlq -egress-subscription audit -egress-re
 
 1. `-egress-requeue` 从 `audit.jsonl` 移除该记录，并把原始信封追加到
    `audit.requeue.jsonl`。
-2. 重启进程时 `egress.New` 读取 requeue 文件，按订阅当前 filter 重新入队，然后清空
-   文件。
-3. filter 已不再匹配的信封会被跳过（不再投递）。
-4. 队列满时仍按 `drop_policy` 丢弃并计数；requeue 不是“绕过背压”的通道。
+2. 重启进程时 `egress.New` 读取 requeue 文件，按订阅当前 filter 重新入队。
+   导入只写入队列当前可用槽位，**不走实时发布的 `drop_policy` 丢弃路径**，
+   因此 requeue 导入不会增加 `remilia_v2_egress_dropped_total`。
+3. 只有实际入队（以及 filter 已不匹配而跳过）的信封才会从 requeue 文件移除；
+   队列已满或已关闭时，当前及后续匹配信封按原顺序原子写回
+   `audit.requeue.jsonl`，留待下次启动继续导入。任何情况下都不会在未投递且
+   未写入 DLQ 时清空 requeue 文件。
+4. filter 已不再匹配的信封会被跳过（不再投递）。
+5. 实时发布（`PublishEvent`/`PublishEffect`）队列满时仍按 `drop_policy` 丢弃并
+   计数；requeue 不是“绕过背压”的通道——它通过保留未导入条目等待容量，
+   不会无限占用内存队列。
 
 运行中的进程不会热加载 requeue 文件；如果不想重启，可先把节点从负载摘除，执行
 requeue 后再恢复。
@@ -262,7 +271,7 @@ requeue 后再恢复。
 
 - 发布路径只做一次 JSON 序列化和每订阅入队；不等待网络、不等待 worker。
 - 每个订阅独立队列与 worker，互相隔离；一个慢订阅者不会影响其他订阅或 ingress。
-- 队列满时的丢弃策略：
+- 队列满时的丢弃策略（仅作用于实时发布；requeue 导入按第 5 节保留未入队条目）：
   - `drop_oldest`（默认）：保留最新事件，适合“只要最新状态”的消费者。
   - `drop_newest`：保留队列中已有事件，适合严格 FIFO 但不能丢失已接受事件的场景
     （仍然可能丢新事件）。

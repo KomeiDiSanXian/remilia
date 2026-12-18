@@ -73,15 +73,22 @@ func runDrainCommand(args []string, stdout, stderr io.Writer) int {
 
 	adminAddr := opts.Admin
 	token := opts.Token
-	if adminAddr == "" {
+	// 未传 -token 时回退到配置文件中的 admin.token 或首条 operator/owner token；
+	// 即使显式传了 -admin，也仍可复用同一份配置里的默认 token。
+	if adminAddr == "" || token == "" {
 		cfg, loadErr := LoadConfig(opts.ConfigPath)
 		if loadErr != nil {
-			fmt.Fprintf(stderr, "drain: load config: %v\n", loadErr)
-			return 2
-		}
-		adminAddr = cfg.Admin.Listen
-		if token == "" {
-			token = cfg.AdminOperatorToken()
+			if adminAddr == "" {
+				fmt.Fprintf(stderr, "drain: load config: %v\n", loadErr)
+				return 2
+			}
+		} else {
+			if adminAddr == "" {
+				adminAddr = cfg.Admin.Listen
+			}
+			if token == "" {
+				token = cfg.AdminOperatorToken()
+			}
 		}
 	}
 	if adminAddr == "" {

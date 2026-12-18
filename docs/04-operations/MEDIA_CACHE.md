@@ -84,9 +84,15 @@ id, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{
 - 转发时优先使用 `event.Segment.MediaHash` / `effect.Message.MediaHash`；
   `transport.Media.Hash` 让 `media.Uploader` 从 `Store` 读取字节，平台 URL 过期
   也不影响发送。
+- **内容淘汰与上传缓存**：`media.Uploader.Upload` 在 hash 已知时先查上传缓存，
+  再读取内容对象。因此内容对象被 `Delete`/GC/TTL/LRU 淘汰后，只要
+  `(platform, account, sha256)` 的上传结果仍在 `upload_ttl` 内，发送会直接复用
+  缓存的 `media_id`/URL，不要求内容还存在，也不会调用适配器或重新下载。
 - 只有 URL、没有 hash 时，`media.Uploader` 先按 `SourceURL` 查索引；命中则直接
   复用，否则下载一次并写入缓存。
-- 上传缓存 TTL 到期后只触发一次重新上传；上传失败不会写缓存。
+- 上传缓存 TTL 到期或未命中时才回退：内容仍在 `Store` 则重新上传并刷新缓存
+  （失败不会写缓存）；内容已不在缓存但还有可用 URL 时下载并重建内容缓存；
+  两者都缺失且没有 URL 时，仅凭 hash 的请求返回 `media.ErrNotFound`。
 - 插件可以通过 `plugin.Context.Services[plugin.ServiceMedia]` 拿到 `*media.Cache`，
   用 `Store` 保存/读取字节，用 `Uploads` 或 `Cache.Uploader` 复用平台上传结果。
 - `satori.Config.MediaCache` 与 `wechat.Config.MediaCache` 由
@@ -128,4 +134,7 @@ admin `/metrics` 暴露（仅在启用媒体缓存时）：
   注入对象存储 `Backend`，本地文件仍作为热缓存。
 - 升级/回滚不会删除 `media.dir`；需要清空时先停进程再删除目录即可。不要手工编辑
   `index.json`/`uploads.json`，损坏后交给自动重建/隔离逻辑处理。
-- 媒体缓存不参与 WAL/outbox 的正确性：清空缓存只会导致下一次转发重新下载。
+- 媒体缓存不参与 WAL/outbox 的正确性；effect/outbox 只持久化 hash/URL/路径引用。
+  清空内容缓存后，仍在 `upload_ttl` 内的平台上传结果仍可直接使用；上传缓存也
+  过期/清空时，有可用 URL 会在下一次转发时重新下载，只有 hash 时会返回
+  `media.ErrNotFound`，需要上游重新提供 URL 或字节以重建缓存。
