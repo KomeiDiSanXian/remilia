@@ -7,6 +7,10 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -160,6 +164,127 @@ accounts:
 	if err := unknown.ValidatePluginNames(known); err == nil {
 		t.Fatal("unknown plugin name should fail validation")
 	}
+}
+
+// TestCheckRejectsInvalidPluginConfig 覆盖 #361：--check 路径必须按
+// ConfigSchema 校验 plugins.<name>，错误文本与启动时 validatePluginConfig 一致；
+// 未知键对声明 schema 的插件报错，对无 schema 插件透传，合法配置仍通过。
+func TestCheckRejectsInvalidPluginConfig(t *testing.T) {
+	reg, err := newPluginRegistry()
+	if err != nil {
+		t.Fatalf("newPluginRegistry: %v", err)
+	}
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	check := func(t *testing.T, body string) error {
+		t.Helper()
+		cfg, err := LoadConfig(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if err := cfg.ValidatePluginNames(reg.Names()); err != nil {
+			return err
+		}
+		return reg.ValidatePluginConfigs(cfg.Plugins)
+	}
+
+	t.Run("invalid duration", func(t *testing.T) {
+		err := check(t, `plugins:
+  updater:
+    boot_grace: not-a-duration
+`+base)
+		if err == nil {
+			t.Fatal("--check should reject invalid plugin duration")
+		}
+		for _, want := range []string{`plugin: config "updater"`, `invalid duration "not-a-duration"`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %v, want it to contain %q", err, want)
+			}
+		}
+	})
+
+	t.Run("unknown key", func(t *testing.T) {
+		err := check(t, `plugins:
+  updater:
+    unknown_key: true
+`+base)
+		if err == nil || !strings.Contains(err.Error(), `unknown config key(s) "unknown_key"`) {
+			t.Fatalf("error = %v, want unknown config key rejection", err)
+		}
+	})
+
+	t.Run("wrong type", func(t *testing.T) {
+		err := check(t, `plugins:
+  ratelimit:
+    per_minute: "many"
+`+base)
+		if err == nil || !strings.Contains(err.Error(), `plugin: config "ratelimit"`) {
+			t.Fatalf("error = %v, want wrong type rejection", err)
+		}
+	})
+
+	t.Run("valid config and schema-less passthrough", func(t *testing.T) {
+		err := check(t, `plugins:
+  updater:
+    enabled: false
+    boot_grace: 5s
+  permission:
+    some_future_key: true
+`+base)
+		if err != nil {
+			t.Fatalf("valid plugin config rejected: %v", err)
+		}
+	})
+
+	t.Run("same error as startup", func(t *testing.T) {
+		schemaReg := plugin.NewRegistry()
+		if err := schemaReg.Register(func() *plugin.Descriptor {
+			return &plugin.Descriptor{
+				Manifest: plugin.Manifest{
+					APIVersion: "v2", Name: "conf", Version: "1.0.0",
+					Scope: plugin.ScopeAccount, Source: plugin.SourceBuiltin, Isolation: plugin.IsolationInProc,
+				},
+				ConfigSchema: []plugin.ConfigField{
+					{Key: "timeout", Type: plugin.ConfigTypeDuration},
+				},
+				Setup: func(*plugin.Context) (any, error) { return "conf", nil },
+			}
+		}); err != nil {
+			t.Fatalf("Register conf: %v", err)
+		}
+		cfg, err := LoadConfig(writeConfig(t, `plugins:
+  conf:
+    timeout: nope
+`+base))
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		checkErr := schemaReg.ValidatePluginConfigs(cfg.Plugins)
+		if checkErr == nil {
+			t.Fatal("ValidatePluginConfigs should reject invalid duration")
+		}
+		account := identity.AccountRef{Tenant: "default", Platform: "onebot", Account: "10001"}
+		h, err := plugin.NewHost(plugin.HostConfig{
+			Scope:    plugin.ScopeAccount,
+			Account:  &account,
+			Registry: schemaReg,
+			Engine:   engine.New(),
+			Config:   cfg.Plugins,
+		})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		startErr := h.Start(t.Context())
+		if startErr == nil {
+			t.Fatal("Start should reject invalid plugin config")
+		}
+		if startErr.Error() != checkErr.Error() {
+			t.Fatalf("startup error = %q, check error = %q, want identical", startErr, checkErr)
+		}
+	})
 }
 
 // examplePluginNames 提取 config.example.yaml 中 plugins 段的两空格注释项。

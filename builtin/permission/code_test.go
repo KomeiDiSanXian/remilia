@@ -3,6 +3,7 @@ package permission
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -87,13 +88,13 @@ func TestRoleCodeCreateRedeemSingleUse(t *testing.T) {
 	p := permissionPlugin(t, h)
 	ctx := context.Background()
 
-	createReply := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code create ops 1h"))
+	createReply := processText(t, eng, makePrivateEvent("mod", "/perm code create ops 1h"))
 	code := createdCode(t, createReply)
 	if !strings.Contains(createReply, "角色 ops") || !strings.Contains(createReply, "有效期 1h0m0s") {
 		t.Fatalf("create reply = %q", createReply)
 	}
 
-	list := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code list"))
+	list := processText(t, eng, makePrivateEvent("mod", "/perm code list"))
 	for _, want := range []string{"角色邀请码：", code, "角色=ops", "创建者=mod", "未使用"} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("list missing %q:\n%s", want, list)
@@ -126,17 +127,20 @@ func TestRoleCodeCreateRedeemSingleUse(t *testing.T) {
 		t.Fatalf("used list = %q", list)
 	}
 
-	// 审计：create + redeem，只记录成功操作。
+	// 审计：create + redeem，只记录成功操作，且 Meta 只保存前缀（#372）。
 	var actions []string
 	for _, rec := range sink.all() {
 		actions = append(actions, rec.Action)
+		if strings.Contains(fmt.Sprint(rec.Meta), code) {
+			t.Fatalf("audit meta leaks raw code: %+v", rec)
+		}
 		if rec.Action == "permission.code.create" {
-			if rec.UserID != "mod" || rec.Meta["code"] != code || rec.Meta["role"] != "ops" {
+			if rec.UserID != "mod" || rec.Meta["code_prefix"] != codePrefix(code) || rec.Meta["role"] != "ops" {
 				t.Fatalf("create audit = %+v", rec)
 			}
 		}
 		if rec.Action == "permission.code.redeem" {
-			if rec.UserID != "u1" || rec.Meta["code"] != code || rec.Meta["role"] != "ops" || rec.Meta["target"] != "u1" {
+			if rec.UserID != "u1" || rec.Meta["code_prefix"] != codePrefix(code) || rec.Meta["role"] != "ops" || rec.Meta["target"] != "u1" {
 				t.Fatalf("redeem audit = %+v", rec)
 			}
 		}
@@ -202,7 +206,7 @@ func TestRoleCodeInvalidIndistinguishable(t *testing.T) {
 	malformed := processText(t, eng, makeEvent("u1", event.GroupRoleMember, "/perm code redeem short"))
 	missing := processText(t, eng, makeEvent("u1", event.GroupRoleMember, "/perm code redeem"))
 
-	createReply := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code create ops 1h"))
+	createReply := processText(t, eng, makePrivateEvent("mod", "/perm code create ops 1h"))
 	usedCode := createdCode(t, createReply)
 	if got := processText(t, eng, makeEvent("u2", event.GroupRoleMember, "/perm code redeem "+usedCode)); got != "已兑换角色 ops。" {
 		t.Fatalf("first redeem = %q", got)
@@ -210,7 +214,7 @@ func TestRoleCodeInvalidIndistinguishable(t *testing.T) {
 	used := processText(t, eng, makeEvent("u3", event.GroupRoleMember, "/perm code redeem "+usedCode))
 
 	// 手工写入一个已过期但仍在存储中的邀请码（模拟不支持 TTL 的后端）。
-	expiredReply := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code create ops 1h"))
+	expiredReply := processText(t, eng, makePrivateEvent("mod", "/perm code create ops 1h"))
 	expiredCode := createdCode(t, expiredReply)
 	raw, err := p.store.Get(ctx, namespace, codeKeyPrefix+expiredCode)
 	if err != nil {
@@ -244,7 +248,7 @@ func TestRoleCodeInvalidIndistinguishable(t *testing.T) {
 		t.Fatalf("missing code reply = %q", missing)
 	}
 
-	list := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code list"))
+	list := processText(t, eng, makePrivateEvent("mod", "/perm code list"))
 	if strings.Contains(list, expiredCode) {
 		t.Fatalf("expired code should not be listed: %q", list)
 	}
@@ -257,21 +261,21 @@ func TestRoleCodeListRevoke(t *testing.T) {
 	eng, h, sink := newCodeHost(t, codeConfig())
 	p := permissionPlugin(t, h)
 
-	opsCode := createdCode(t, processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code create ops")))
-	list := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code list"))
+	opsCode := createdCode(t, processText(t, eng, makePrivateEvent("mod", "/perm code create ops")))
+	list := processText(t, eng, makePrivateEvent("mod", "/perm code list"))
 	if !strings.Contains(list, opsCode) || !strings.Contains(list, "过期=") {
 		t.Fatalf("list = %q", list)
 	}
 
 	// admin 不能撤销 owner 创建的 owner 级邀请码。
-	ownerCode := createdCode(t, processText(t, eng, makeEvent("boss", event.GroupRoleMember, "/perm code create owner")))
+	ownerCode := createdCode(t, processText(t, eng, makePrivateEvent("boss", "/perm code create owner")))
 	got := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code revoke "+ownerCode))
 	if !strings.Contains(got, "撤销邀请码失败") || !strings.Contains(got, "不能操作该角色邀请码") {
 		t.Fatalf("admin revoke owner code = %q", got)
 	}
 
 	// admin 可以撤销自己权限范围内的邀请码。
-	got = processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code revoke "+strings.ToLower(opsCode)))
+	got = processText(t, eng, makePrivateEvent("mod", "/perm code revoke "+strings.ToLower(opsCode)))
 	if got != "已撤销角色邀请码 "+opsCode+"。" {
 		t.Fatalf("revoke reply = %q", got)
 	}
@@ -293,8 +297,11 @@ func TestRoleCodeListRevoke(t *testing.T) {
 	var actions []string
 	for _, rec := range sink.all() {
 		actions = append(actions, rec.Action)
+		if strings.Contains(fmt.Sprint(rec.Meta), opsCode) || strings.Contains(fmt.Sprint(rec.Meta), ownerCode) {
+			t.Fatalf("audit meta leaks raw code: %+v", rec)
+		}
 		if rec.Action == "permission.code.revoke" {
-			if rec.Meta["code"] != opsCode || rec.Meta["role"] != "ops" || rec.UserID != "mod" {
+			if rec.Meta["code_prefix"] != codePrefix(opsCode) || rec.Meta["role"] != "ops" || rec.UserID != "mod" {
 				t.Fatalf("revoke audit = %+v", rec)
 			}
 		}
@@ -365,7 +372,7 @@ func TestRoleCodePersistsAcrossReload(t *testing.T) {
 		t.Fatalf("filestore: %v", err)
 	}
 	eng1, h1, _ := open(store1)
-	code := createdCode(t, processText(t, eng1, makeEvent("mod", event.GroupRoleMember, "/perm code create ops 1h")))
+	code := createdCode(t, processText(t, eng1, makePrivateEvent("mod", "/perm code create ops 1h")))
 	_ = h1.Stop(ctx)
 
 	store2, err := filestore.Open(filestore.Config{Dir: dir})
@@ -373,7 +380,7 @@ func TestRoleCodePersistsAcrossReload(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	eng2, h2, p2 := open(store2)
-	if list := processText(t, eng2, makeEvent("mod", event.GroupRoleMember, "/perm code list")); !strings.Contains(list, code) {
+	if list := processText(t, eng2, makePrivateEvent("mod", "/perm code list")); !strings.Contains(list, code) {
 		t.Fatalf("code did not persist: %q", list)
 	}
 	if got := processText(t, eng2, makeEvent("u1", event.GroupRoleMember, "/perm code redeem "+code)); got != "已兑换角色 ops。" {
@@ -395,6 +402,116 @@ func TestRoleCodePersistsAcrossReload(t *testing.T) {
 	}
 	if list := processText(t, eng3, makeEvent("mod", event.GroupRoleMember, "/perm code list")); !strings.Contains(list, "已使用（u1）") {
 		t.Fatalf("used code list after reopen = %q", list)
+	}
+}
+
+// TestRoleCodeListHidesRolesActorCannotManage 覆盖 #372：list 按
+// checkCodeRole(actor, record.Role) 过滤，admin 看不到 owner 级邀请码；
+// 群聊回复不打印任何可兑换的原始邀请码，审计 Meta 只保存前缀。
+func TestRoleCodeListHidesRolesActorCannotManage(t *testing.T) {
+	eng, _, sink := newCodeHost(t, codeConfig())
+
+	ownerCreate := processText(t, eng, makePrivateEvent("boss", "/perm code create owner 1h"))
+	ownerCode := createdCode(t, ownerCreate)
+	opsCreate := processText(t, eng, makePrivateEvent("mod", "/perm code create ops 1h"))
+	opsCode := createdCode(t, opsCreate)
+
+	// admin 的私聊列表只显示自己可管理的 ops 邀请码，不显示 owner 邀请码。
+	modList := processText(t, eng, makePrivateEvent("mod", "/perm code list"))
+	if !strings.Contains(modList, "角色=ops") || !strings.Contains(modList, opsCode) {
+		t.Fatalf("admin list missing manageable ops code:\n%s", modList)
+	}
+	if strings.Contains(modList, "角色=owner") || strings.Contains(modList, ownerCode) {
+		t.Fatalf("admin list leaked owner code:\n%s", modList)
+	}
+
+	// admin 的群聊列表保留可管理角色的条目但掩码原始邀请码。
+	modGroupList := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code list"))
+	if !strings.Contains(modGroupList, "角色=ops") {
+		t.Fatalf("admin group list missing ops entry:\n%s", modGroupList)
+	}
+	if codePattern.MatchString(modGroupList) || strings.Contains(modGroupList, opsCode) || strings.Contains(modGroupList, ownerCode) {
+		t.Fatalf("admin group list exposed raw code:\n%s", modGroupList)
+	}
+
+	// owner 可以看到全部（owner 级与普通级）邀请码；群聊仍掩码。
+	ownerList := processText(t, eng, makePrivateEvent("boss", "/perm code list"))
+	for _, want := range []string{"角色=owner", "角色=ops", ownerCode, opsCode} {
+		if !strings.Contains(ownerList, want) {
+			t.Fatalf("owner list missing %q:\n%s", want, ownerList)
+		}
+	}
+	ownerGroupList := processText(t, eng, makeEvent("boss", event.GroupRoleMember, "/perm code list"))
+	if codePattern.MatchString(ownerGroupList) || strings.Contains(ownerGroupList, ownerCode) || strings.Contains(ownerGroupList, opsCode) {
+		t.Fatalf("owner group list exposed raw code:\n%s", ownerGroupList)
+	}
+
+	// 普通成员不能列出邀请码。
+	memberList := processText(t, eng, makeEvent("u1", event.GroupRoleMember, "/perm code list"))
+	if !strings.Contains(memberList, "权限不足") {
+		t.Fatalf("member list reply = %q", memberList)
+	}
+
+	// 创建/列表/撤销的审计 Meta 不得包含原始邀请码。
+	for _, rec := range sink.all() {
+		meta := fmt.Sprint(rec.Meta)
+		if strings.Contains(meta, ownerCode) || strings.Contains(meta, opsCode) {
+			t.Fatalf("audit meta leaks raw code: %+v", rec)
+		}
+	}
+}
+
+// TestAdminCannotRedeemOwnerInvitationCode 覆盖 #372：admin 不能通过 list+redeem
+// 获得 owner；普通成员也不能兑换 owner 级邀请码；未消耗的码仍可被 owner 兑换。
+func TestAdminCannotRedeemOwnerInvitationCode(t *testing.T) {
+	eng, h, sink := newCodeHost(t, codeConfig())
+	p := permissionPlugin(t, h)
+	ctx := context.Background()
+
+	ownerCreate := processText(t, eng, makePrivateEvent("boss", "/perm code create owner 1h"))
+	ownerCode := createdCode(t, ownerCreate)
+	modEvent := makeEvent("mod", event.GroupRoleMember, "/perm whoami")
+
+	// admin 尝试兑换 owner 码：必须被拒绝且不获得 owner 授权。
+	modReply := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code redeem "+ownerCode))
+	if modReply == "已兑换角色 owner。" || !strings.Contains(modReply, "不能操作该角色邀请码") {
+		t.Fatalf("admin redeem owner code reply = %q", modReply)
+	}
+	if p.HasRole("mod", "owner") || p.Authorize(ctx, modEvent, "owner") {
+		t.Fatal("admin obtained owner via invitation code")
+	}
+
+	// 普通成员同样不能兑换 owner 级邀请码。
+	memberReply := processText(t, eng, makeEvent("u1", event.GroupRoleMember, "/perm code redeem "+ownerCode))
+	if memberReply == "已兑换角色 owner。" || !strings.Contains(memberReply, "不能操作该角色邀请码") {
+		t.Fatalf("member redeem owner code reply = %q", memberReply)
+	}
+	if p.HasRole("u1", "owner") || p.Authorize(ctx, roleEvent("u1"), "owner") {
+		t.Fatal("member obtained owner via invitation code")
+	}
+
+	// 被拒绝的兑换不能消耗邀请码。
+	bossList := processText(t, eng, makePrivateEvent("boss", "/perm code list"))
+	if !strings.Contains(bossList, ownerCode) || !strings.Contains(bossList, "未使用") {
+		t.Fatalf("owner code was consumed by rejected redeem:\n%s", bossList)
+	}
+
+	// owner 自己仍可兑换，且成功后会标记已使用。
+	ownerReply := processText(t, eng, makeEvent("boss", event.GroupRoleMember, "/perm code redeem "+ownerCode))
+	if ownerReply != "已兑换角色 owner。" {
+		t.Fatalf("owner redeem reply = %q", ownerReply)
+	}
+	if !p.HasRole("boss", "owner") {
+		t.Fatal("owner redeem did not assign role")
+	}
+	if again := processText(t, eng, makeEvent("mod", event.GroupRoleMember, "/perm code redeem "+ownerCode)); again != errCodeInvalid.Error() {
+		t.Fatalf("redeem consumed owner code reply = %q", again)
+	}
+
+	for _, rec := range sink.all() {
+		if strings.Contains(fmt.Sprint(rec.Meta), ownerCode) {
+			t.Fatalf("audit meta leaks raw owner code: %+v", rec)
+		}
 	}
 }
 

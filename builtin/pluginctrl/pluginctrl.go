@@ -166,14 +166,17 @@ func (p *Plugin) register() {
 			if p.disable == nil {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "插件卸载不可用。"})
 			}
-			if err := p.disable(name); err != nil {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "卸载失败：" + err.Error()})
-			}
+			// #360：必须在停用/拆除之前写入 plugin.unload 审计记录。否则
+			// 卸载 auditlog 自身时 sink 与 capture matcher 会先被移除，卸载
+			// 动作以及后续管理操作都会失去审计痕迹。
 			p.auditChange(c, "plugin.unload", map[string]any{
 				"plugin": name,
 				"chat":   c.Event().Chat.ID,
 				"state":  "unloaded",
 			})
+			if err := p.disable(name); err != nil {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "卸载失败：" + err.Error()})
+			}
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "已卸载 " + name + "（账号级停用，可用 /admin enable " + name + " 恢复）。"})
 		default:
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})

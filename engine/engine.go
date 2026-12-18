@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -228,8 +229,10 @@ type matcherChain struct {
 // #281：超时 Setup 可能在 Host 复位分组之后继续注册 matcher。matcher 在创建
 // 时记录分组代次，Host 超时后关闭该代次；代次不匹配或已关闭的注册一律丢弃。
 type registrationState struct {
-	epoch  uint64
-	closed bool
+	epoch uint64
+	// previousEpoch 记录上一个注册代次，供失败的原地 Reload 回滚（#358）。
+	previousEpoch uint64
+	closed        bool
 	// fenced 表示该插件有一次超时 Setup 仍在运行；期间无分组的迟到注册
 	// 全部丢弃，直到超时 goroutine 真正退出或下一次 Setup 开始。
 	fenced bool
@@ -360,6 +363,10 @@ func (e *Engine) Authorize(ctx context.Context, ev event.Event, permissions ...s
 }
 
 // SetAuthorizer 注入权限判定器。
+//
+// 所有权约定：插件实例实现 Authorizer 并在 Setup 中调用
+// SetAuthorizer(self) 时，Host 在拆除该实例时会调用 ClearAuthorizer(self)
+// 解除所有权；已停用/卸载的插件不能继续作为 Authorizer 生效（fail closed，#359）。
 func (e *Engine) SetAuthorizer(a Authorizer) *Engine {
 	e.write.Lock()
 	defer e.write.Unlock()
@@ -368,6 +375,39 @@ func (e *Engine) SetAuthorizer(a Authorizer) *Engine {
 	next.authorizer = a
 	e.state.Store(next)
 	return e
+}
+
+// ClearAuthorizer 仅在当前 Authorizer 与 expected 是同一实例时清空它。
+//
+// 用于插件 Host 拆除插件时解除该实例的授权器所有权，避免误清除其它插件
+// 后来注入的 Authorizer；清空后 Engine.Authorize 返回 false（fail closed）。
+func (e *Engine) ClearAuthorizer(expected Authorizer) bool {
+	if expected == nil {
+		return false
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	if cur.authorizer == nil || !sameAuthorizer(cur.authorizer, expected) {
+		return false
+	}
+	next := cur.fork()
+	next.authorizer = nil
+	e.state.Store(next)
+	return true
+}
+
+// sameAuthorizer 安全比较两个 Authorizer 是否指向同一实例；不可比较的动态
+// 类型一律视为不同。
+func sameAuthorizer(a, b Authorizer) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
+		return false
+	}
+	return va.Interface() == vb.Interface()
 }
 
 // Validate 返回注册阶段记录的定义错误。
@@ -399,11 +439,68 @@ func (e *Engine) SetRegistrationGroup(group string) {
 		st.fenced = false
 		e.fencedCount--
 	}
+	if st.epoch != 0 {
+		st.previousEpoch = st.epoch
+	}
 	e.epochSeq++
 	st.epoch = e.epochSeq
 	st.closed = false
 	e.group = group
 	e.groupEpoch = st.epoch
+}
+
+// RollbackRegistrationGroup 丢弃分组当前注册代次的 matcher 并恢复上一代次（#358）。
+//
+// 用于原地 Reload 失败：新钩子注册的 matcher 被移除，旧实例在上一代次注册的
+// matcher 继续生效；fenced/closed 等生命周期状态保持不变。
+func (e *Engine) RollbackRegistrationGroup(group string) int {
+	if group == "" {
+		return 0
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	st := e.groups[group]
+	if st == nil {
+		return 0
+	}
+	removed := e.removeGroupEpochLocked(group, st.epoch)
+	if st.previousEpoch != 0 {
+		st.epoch = st.previousEpoch
+		if e.group == group {
+			e.groupEpoch = st.epoch
+		}
+	}
+	return removed
+}
+
+// removeGroupEpochLocked 移除 group 中指定 epoch 的 matcher；调用方持有 e.write。
+func (e *Engine) removeGroupEpochLocked(group string, epoch uint64) int {
+	cur := e.state.Load().(*engineState)
+	kept := make([]*Matcher, 0, len(cur.matchers))
+	removed := 0
+	for _, m := range cur.matchers {
+		if m.group == group && m.groupEpoch == epoch {
+			m.removed.Store(true)
+			removed++
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if removed == 0 {
+		return 0
+	}
+	keptTemps := make([]*Matcher, 0, len(cur.temps))
+	for _, m := range cur.temps {
+		if m.group == group && m.groupEpoch == epoch {
+			continue
+		}
+		keptTemps = append(keptTemps, m)
+	}
+	next := cur.fork()
+	next.matchers = kept
+	next.temps = keptTemps
+	e.state.Store(next)
+	return removed
 }
 
 // CloseRegistrationGroup 关闭某个分组的当前注册代次（#281）。

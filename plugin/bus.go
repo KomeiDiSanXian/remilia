@@ -93,23 +93,38 @@ type Handler func(ctx context.Context, payload any) error
 type Bus struct {
 	core  *busCore
 	owner string
+	// epoch 是 Host 为一次插件生命周期尝试分配的订阅代次（#358）。
+	// 0 表示普通/根总线视图，不参与迟到订阅 fence。
+	epoch uint64
+}
+
+type busEpochKey struct {
+	owner string
+	epoch uint64
 }
 
 type busCore struct {
 	mu   sync.RWMutex
 	subs map[string][]*busSubscription
+	// closedEpochs 保存已封闭的 (owner, epoch)：之后通过这些 Bus 视图发起
+	// 的迟到订阅会被直接丢弃（#358）。
+	closedEpochs map[busEpochKey]struct{}
 }
 
 type busSubscription struct {
 	topic  string
 	owner  string
+	epoch  uint64
 	handle Handler
 	closed atomic.Bool
 }
 
 // NewBus 创建空事件总线。
 func NewBus() *Bus {
-	return &Bus{core: &busCore{subs: make(map[string][]*busSubscription)}}
+	return &Bus{core: &busCore{
+		subs:         make(map[string][]*busSubscription),
+		closedEpochs: make(map[busEpochKey]struct{}),
+	}}
 }
 
 // withOwner 返回共享同一份订阅表、但带所有者前缀的 Bus 视图。
@@ -117,7 +132,15 @@ func (b *Bus) withOwner(owner string) *Bus {
 	if b == nil || b.core == nil {
 		return nil
 	}
-	return &Bus{core: b.core, owner: joinOwner(b.owner, owner)}
+	return &Bus{core: b.core, owner: joinOwner(b.owner, owner), epoch: b.epoch}
+}
+
+// withEpoch 返回同一所有者、指定订阅代次的 Bus 视图（#358）。
+func (b *Bus) withEpoch(epoch uint64) *Bus {
+	if b == nil || b.core == nil {
+		return nil
+	}
+	return &Bus{core: b.core, owner: b.owner, epoch: epoch}
 }
 
 func joinOwner(prefix, owner string) string {
@@ -138,9 +161,16 @@ func (b *Bus) Subscribe(topic string, handle func(ctx context.Context, payload a
 	sub := &busSubscription{
 		topic:  topic,
 		owner:  b.owner,
+		epoch:  b.epoch,
 		handle: handle,
 	}
 	b.core.mu.Lock()
+	if b.epoch != 0 {
+		if _, closed := b.core.closedEpochs[busEpochKey{owner: b.owner, epoch: b.epoch}]; closed {
+			b.core.mu.Unlock()
+			return func() {}
+		}
+	}
 	b.core.subs[topic] = append(b.core.subs[topic], sub)
 	b.core.mu.Unlock()
 	return func() { b.core.remove(sub) }
@@ -230,6 +260,45 @@ func (b *Bus) closeOwner(owner string) int {
 		kept := make([]*busSubscription, 0, len(list))
 		for _, sub := range list {
 			if sub.owner != owner && !strings.HasPrefix(sub.owner, prefix) {
+				kept = append(kept, sub)
+				continue
+			}
+			if sub.closed.CompareAndSwap(false, true) {
+				removed++
+			}
+		}
+		if len(kept) == 0 {
+			delete(c.subs, topic)
+		} else {
+			c.subs[topic] = kept
+		}
+	}
+	return removed
+}
+
+// closeOwnerEpoch 封闭某个所有者指定代的订阅视图并退订该代已有订阅（#358）。
+//
+// 与 closeOwner 不同，它只影响指定 epoch，因此失败的原地 Reload 可以清理新
+// 钩子的订阅而保留旧实例的订阅；封闭标记保证迟到 goroutine 之后用同一视图
+// Subscribe 也不会再注册。
+func (b *Bus) closeOwnerEpoch(owner string, epoch uint64) int {
+	if b == nil || b.core == nil || owner == "" || epoch == 0 {
+		return 0
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	key := busEpochKey{owner: fullOwner, epoch: epoch}
+	c := b.core
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closedEpochs == nil {
+		c.closedEpochs = make(map[busEpochKey]struct{})
+	}
+	c.closedEpochs[key] = struct{}{}
+	removed := 0
+	for topic, list := range c.subs {
+		kept := make([]*busSubscription, 0, len(list))
+		for _, sub := range list {
+			if sub.owner != fullOwner || sub.epoch != epoch {
 				kept = append(kept, sub)
 				continue
 			}

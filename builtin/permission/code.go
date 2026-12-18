@@ -20,8 +20,10 @@ import (
 //
 // 安全约束：
 //   - 只有 admin 及以上可以创建/列出/撤销；
-//   - 只能为操作者有权分配的角色创建（owner 级角色只有 owner 可以）；
-//   - 兑换对所有用户开放，但必须走正常事件/ACL 管道；
+//   - 只能为操作者有权分配的角色创建/列出/撤销（owner 级角色只有 owner 可以）；
+//   - 普通角色邀请码对所有用户开放兑换，但覆盖 owner/全局通配的角色
+//     只有 owner 级可以兑换，防止 admin/成员通过 list+redeem 提权（#372）；
+//   - 完整邀请码只在私聊回复中展示，群聊回复与审计 Meta 只记录掩码/前缀；
 //   - 无效、过期、已使用、格式错误的错误文本完全一致，避免探测。
 
 // RoleCode 是持久化的角色邀请码。
@@ -170,12 +172,39 @@ func (p *Plugin) uniqueCode(ctx context.Context) (string, error) {
 	return "", errors.New("permission: failed to generate a unique code")
 }
 
+// roleRequiresOwner 报告角色是否只能由 owner 级操作者授予/兑换。
+//
+// 等级 >= owner 或权限覆盖 owner/全局通配（owner、owner:*、*、*:*）的角色
+// 受 #166/#173 的不提权约束保护，非 owner 不能通过邀请码获得（#372）。
+func roleRequiresOwner(role Role) bool {
+	if role.Level >= rankOwner {
+		return true
+	}
+	for _, perm := range role.Permissions {
+		if permissionAllows(perm, "owner") {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRedeemRole 阻止非 owner 兑换 owner 级/全局通配角色邀请码（#372）。
+func (p *Plugin) checkRedeemRole(actor string, role Role) error {
+	if !roleRequiresOwner(role) {
+		return nil
+	}
+	if p.rank(actor) < rankOwner {
+		return errCodeDenied
+	}
+	return nil
+}
+
 // redeemCode 校验并消耗邀请码，把角色分配给兑换者。
 //
 // 兑换与角色分配在同一把写锁内完成：既防止并发双花，也保证角色在校验后
-// 不会被并发删除（角色删除同样需要 writeMu）。授权在创建时已完成——只有
-// 能分配该角色的操作者才能创建邀请码，兑换者无需再满足分配者等级，这正是
-// 邀请码的委派语义。
+// 不会被并发删除（角色删除同样需要 writeMu）。普通角色沿用邀请码的委派
+// 语义（兑换者无需达到分配者等级）；owner 级/全局通配角色只有 owner 可兑换，
+// 避免 admin 或普通成员借邀请码提权（#372）。
 func (p *Plugin) redeemCode(ctx context.Context, user, raw string) (Role, error) {
 	code := normalizeCode(raw)
 	if !validCodeFormat(code) {
@@ -195,9 +224,13 @@ func (p *Plugin) redeemCode(ctx context.Context, user, raw string) (Role, error)
 	if record.UsedBy != "" || !now.Before(record.ExpiresAt) {
 		return Role{}, errCodeInvalid
 	}
-	if _, ok := p.lookupRole(record.Role); !ok {
+	role, ok := p.lookupRole(record.Role)
+	if !ok {
 		// 角色已被删除：邀请码失效，不泄露具体原因。
 		return Role{}, errCodeInvalid
+	}
+	if err := p.checkRedeemRole(user, role); err != nil {
+		return Role{}, err
 	}
 	record.UsedBy = user
 	record.UsedAt = now
@@ -205,14 +238,15 @@ func (p *Plugin) redeemCode(ctx context.Context, user, raw string) (Role, error)
 	if err != nil {
 		return Role{}, errCodeInvalid
 	}
+	// #357：先分配角色再标记邀请码已使用。角色持久化失败时邀请码保持未使用，
+	// 后端恢复后可重试兑换，不会出现“码被烧掉但角色未授予”。
+	if err := p.assignRole(ctx, user, record.Role); err != nil {
+		return Role{}, err
+	}
 	ttl := time.Until(record.ExpiresAt)
 	if err := p.store.Put(ctx, namespace, codeKeyPrefix+code, rawRecord, state.WithTTL(ttl)); err != nil {
 		return Role{}, err
 	}
-	if err := p.assignRole(ctx, user, record.Role); err != nil {
-		return Role{}, err
-	}
-	role, _ := p.lookupRole(record.Role)
 	return role, nil
 }
 
@@ -250,8 +284,11 @@ func (p *Plugin) revokeCode(ctx context.Context, actor, raw string) (RoleCode, e
 	return record, nil
 }
 
-// listCodes 返回仍在有效期内的邀请码（含已使用），按创建时间排序。
-func (p *Plugin) listCodes(ctx context.Context) ([]RoleCode, error) {
+// listCodes 返回操作者有权管理的、仍在有效期内的邀请码（含已使用），按创建时间排序。
+//
+// #372：按 checkCodeRole(actor, record.Role) 过滤，admin 看不到 owner 级或
+// 超出自身权限范围的邀请码；角色已删除的孤儿邀请码对所有人隐藏。
+func (p *Plugin) listCodes(ctx context.Context, actor string) ([]RoleCode, error) {
 	items, err := p.store.List(ctx, namespace, codeKeyPrefix, 0)
 	if err != nil {
 		return nil, err
@@ -269,6 +306,9 @@ func (p *Plugin) listCodes(ctx context.Context) ([]RoleCode, error) {
 		if !now.Before(record.ExpiresAt) {
 			continue
 		}
+		if err := p.checkCodeRole(actor, record.Role); err != nil {
+			continue
+		}
 		out = append(out, record)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -280,8 +320,24 @@ func (p *Plugin) listCodes(ctx context.Context) ([]RoleCode, error) {
 	return out, nil
 }
 
-// describeCodes 渲染 /perm code list 的回复。
-func describeCodes(codes []RoleCode) string {
+// codePrefix 返回邀请码的不可兑换前缀，用于审计元数据与群聊掩码（#372）。
+func codePrefix(code string) string {
+	if len(code) > 4 {
+		return code[:4]
+	}
+	return code
+}
+
+// displayCode 返回可展示的邀请码：仅私聊展示完整码，群聊使用掩码。
+func displayCode(code string, reveal bool) string {
+	if reveal {
+		return code
+	}
+	return codePrefix(code) + "******"
+}
+
+// describeCodes 渲染 /perm code list 的回复；reveal=false（群聊）时掩码完整码。
+func describeCodes(codes []RoleCode, reveal bool) string {
 	if len(codes) == 0 {
 		return "暂无角色邀请码。"
 	}
@@ -293,7 +349,7 @@ func describeCodes(codes []RoleCode) string {
 			status = "已使用（" + record.UsedBy + "）"
 		}
 		fmt.Fprintf(&b, "\n%s 角色=%s 创建者=%s 过期=%s %s",
-			record.Code, record.Role, record.CreatedBy,
+			displayCode(record.Code, reveal), record.Role, record.CreatedBy,
 			record.ExpiresAt.UTC().Format(time.RFC3339), status)
 	}
 	return b.String()
