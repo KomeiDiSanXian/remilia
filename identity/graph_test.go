@@ -443,6 +443,80 @@ func TestLinkCodeConflictSupportsExplicitBind(t *testing.T) {
 	}
 }
 
+// TestEraseRevokesOutstandingLinkCodes 回归 #379：Erase 必须撤销该主体全部
+// 身份签发的未使用关联码，攻击者无法用遗留关联码重新创建被擦除的身份。
+func TestEraseRevokesOutstandingLinkCodes(t *testing.T) {
+	ctx := context.Background()
+	g := NewStoreGraph(state.NewMemory(), "t")
+	victimLink := testLink("qq", "10001", "111")
+	victim := mustLink(t, g, "t", "", victimLink)
+	victimCode, err := g.CreateLinkCode(ctx, "t", victimLink, "111", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("CreateLinkCode(victim): %v", err)
+	}
+
+	// 另一个主体的关联码不应被误撤销。
+	otherLink := testLink("discord", "guild", "333")
+	other := mustLink(t, g, "t", "", otherLink)
+	otherCode, err := g.CreateLinkCode(ctx, "t", otherLink, "333", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("CreateLinkCode(other): %v", err)
+	}
+
+	if err := g.Erase(ctx, "t", victim.ID); err != nil {
+		t.Fatalf("Erase: %v", err)
+	}
+	attacker := testLink("telegram", "bot", "222")
+	if _, err := g.RedeemLinkCode(ctx, "t", attacker, victimCode.Code); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("redeem after erase err = %v, want ErrInvalidCode", err)
+	}
+	if _, ok, err := g.Resolve(ctx, "t", victimLink.Platform, victimLink.Account, victimLink.UID); err != nil || ok {
+		t.Fatalf("victim link recreated after erase: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := g.Resolve(ctx, "t", attacker.Platform, attacker.Account, attacker.UID); err != nil || ok {
+		t.Fatalf("attacker link created after erase: ok=%v err=%v", ok, err)
+	}
+	users, err := g.List(ctx, "t", 0)
+	if err != nil || len(users) != 1 || users[0].ID != other.ID {
+		t.Fatalf("users after erase = (%+v, %v), want only %s", users, err, other.ID)
+	}
+	// 其他主体的关联码仍可正常兑换。
+	redeemer := testLink("telegram", "bot", "444")
+	redeemed, err := g.RedeemLinkCode(ctx, "t", redeemer, otherCode.Code)
+	if err != nil || redeemed.ID != other.ID {
+		t.Fatalf("other redeem = (%+v, %v), want %s", redeemed, err, other.ID)
+	}
+}
+
+// TestUnlinkRevokesOutstandingLinkCodes 回归 #379：Unlink 同样撤销被解除
+// 身份签发的关联码。
+func TestUnlinkRevokesOutstandingLinkCodes(t *testing.T) {
+	ctx := context.Background()
+	g := NewStoreGraph(state.NewMemory(), "t")
+	creator := testLink("qq", "10001", "111")
+	kept := testLink("discord", "guild", "333")
+	user := mustLink(t, g, "t", "", creator)
+	user = mustLink(t, g, "t", user.ID, kept)
+	code, err := g.CreateLinkCode(ctx, "t", creator, "111", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("CreateLinkCode: %v", err)
+	}
+	if _, err := g.Unlink(ctx, "t", user.ID, creator); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	attacker := testLink("telegram", "bot", "222")
+	if _, err := g.RedeemLinkCode(ctx, "t", attacker, code.Code); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("redeem after unlink err = %v, want ErrInvalidCode", err)
+	}
+	if _, ok, err := g.Resolve(ctx, "t", creator.Platform, creator.Account, creator.UID); err != nil || ok {
+		t.Fatalf("unlinked identity recreated: ok=%v err=%v", ok, err)
+	}
+	got, ok, err := g.Get(ctx, "t", user.ID)
+	if err != nil || !ok || len(got.Links) != 1 || !hasLink(got.Links, kept) {
+		t.Fatalf("user after unlink = (%+v, ok=%v, err=%v)", got, ok, err)
+	}
+}
+
 func TestLinkCodeSelfAndTenantIsolation(t *testing.T) {
 	ctx := context.Background()
 	hub := NewHub(state.NewMemory())

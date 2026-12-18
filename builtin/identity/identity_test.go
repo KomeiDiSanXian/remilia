@@ -136,6 +136,13 @@ func linkEvent(account, sender, text string) event.Event {
 	}
 }
 
+func privateLinkEvent(account, sender, text string) event.Event {
+	ev := linkEvent(account, sender, text)
+	ev.Kind = event.KindPrivateMessage
+	ev.Chat = event.Chat{ID: "dm-" + account, IsDM: true}
+	return ev
+}
+
 func process(t *testing.T, eng *engine.Engine, em *emitter, ev event.Event) {
 	t.Helper()
 	ctx := engine.WithEmitter(context.Background(), em)
@@ -164,14 +171,14 @@ func TestLinkCreateAndRedeemAcrossAccounts(t *testing.T) {
 	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{})
 	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{})
 
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	reply := emA.last()
 	if !strings.Contains(reply, "关联码") {
 		t.Fatalf("create reply = %q", reply)
 	}
 	code := codeFromReply(t, reply)
 
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 	if !strings.Contains(emB.last(), "已关联") {
 		t.Fatalf("redeem reply = %q", emB.last())
 	}
@@ -200,21 +207,21 @@ func TestLinkCodeSingleUseAndDisabled(t *testing.T) {
 	hub := coreidentity.NewHub(state.NewMemory())
 	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{})
 	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{})
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	code := codeFromReply(t, emA.last())
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 	if !strings.Contains(emB.last(), "已关联") {
 		t.Fatalf("redeem reply = %q", emB.last())
 	}
 	emB.texts = nil
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 	if !strings.Contains(emB.last(), "无效或已过期") {
 		t.Fatalf("second redeem reply = %q", emB.last())
 	}
 
 	// 未注入 identity 服务时 /link 不注册：处理事件不产生任何回复。
 	engOff, emOff, _ := newLinkHost(t, account("c"), nil, hostOptions{})
-	process(t, engOff, emOff, linkEvent("c", "u3", "/link"))
+	process(t, engOff, emOff, privateLinkEvent("c", "u3", "/link"))
 	if emOff.last() != "" {
 		t.Fatalf("disabled plugin replied: %q", emOff.last())
 	}
@@ -233,9 +240,9 @@ func TestLinkConflictRequiresExplicitBind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed u2: %v", err)
 	}
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	code := codeFromReply(t, emA.last())
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 	if !strings.Contains(emB.last(), "关联冲突") || !strings.Contains(emB.last(), "/link bind") {
 		t.Fatalf("conflict reply = %q", emB.last())
 	}
@@ -255,9 +262,9 @@ func TestLinkUnlinkKeepsPlatformLocalState(t *testing.T) {
 	hub := coreidentity.NewHub(st)
 	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{state: st})
 	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{})
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	code := codeFromReply(t, emA.last())
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 
 	// 模拟平台本地状态（例如权限/警告），解除关联不应删除它。
 	platformKey := "permission"
@@ -352,9 +359,9 @@ func TestLinkSelfFlowAudited(t *testing.T) {
 	sink := &auditSink{}
 	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{audit: sink})
 	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{audit: sink})
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	code := codeFromReply(t, emA.last())
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 	process(t, engB, emB, linkEvent("b", "u2", "/link unlink"))
 	process(t, engA, emA, linkEvent("a", "u1", "/link erase confirm"))
 	actions := strings.Join(sink.actions(), ",")
@@ -371,10 +378,10 @@ func TestLinkTenantIsolation(t *testing.T) {
 	tenantB := coreidentity.AccountRef{Tenant: "tb", Platform: "p", Account: "a"}
 	engA, emA, _ := newLinkHost(t, tenantA, hub, hostOptions{})
 	engB, emB, _ := newLinkHost(t, tenantB, hub, hostOptions{})
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	code := codeFromReply(t, emA.last())
 	// 事件里的租户与 Host 不一致不会改变图作用域：插件始终使用 Host 账号租户。
-	process(t, engB, emB, linkEvent("a", "u1", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("a", "u1", "/link redeem "+code))
 	if !strings.Contains(emB.last(), "无效或已过期") {
 		t.Fatalf("cross-tenant redeem reply = %q", emB.last())
 	}
@@ -388,13 +395,123 @@ func TestLinkExpiredCode(t *testing.T) {
 	hub := coreidentity.NewHubWithClock(state.NewMemory(), func() time.Time { return now })
 	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{})
 	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{})
-	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
 	code := codeFromReply(t, emA.last())
 	now = now.Add(11 * time.Minute)
-	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
 	if !strings.Contains(emB.last(), "无效或已过期") {
 		t.Fatalf("expired redeem reply = %q", emB.last())
 	}
+}
+
+// TestLinkCodeRequiresPrivateChannel 回归 #379：关联码只能在私聊生成/兑换，
+// 群聊回复绝不能包含可兑换的关联码，也不应留下关联码记录。
+func TestLinkCodeRequiresPrivateChannel(t *testing.T) {
+	base := state.NewMemory()
+	hub := coreidentity.NewHub(base)
+	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{})
+	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{})
+
+	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	reply := emA.last()
+	if codePattern.MatchString(reply) {
+		t.Fatalf("group /link reply exposed a code: %q", reply)
+	}
+	if !strings.Contains(reply, "私聊") {
+		t.Fatalf("group /link refusal reply = %q, want private-chat guidance", reply)
+	}
+	codes, err := base.List(context.Background(), "tenant:t/identity", "code:", 0)
+	if err != nil {
+		t.Fatalf("list link codes: %v", err)
+	}
+	if len(codes) != 0 {
+		t.Fatalf("group /link created code records: %+v", codes)
+	}
+	if list, err := hub.Graph("t").List(context.Background(), "t", 0); err != nil || len(list) != 0 {
+		t.Fatalf("group /link changed graph: %+v, %v", list, err)
+	}
+
+	// 即使事件 kind 声称私聊，带 IsGroup 标志的会话仍按群聊处理。
+	mixed := linkEvent("a", "u1", "/link")
+	mixed.Kind = event.KindPrivateMessage
+	emA.texts = nil
+	process(t, engA, emA, mixed)
+	if codePattern.MatchString(emA.last()) {
+		t.Fatalf("IsGroup event exposed a code: %q", emA.last())
+	}
+
+	// 私聊仍能正常生成关联码。
+	emA.texts = nil
+	process(t, engA, emA, privateLinkEvent("a", "u1", "/link"))
+	code := codeFromReply(t, emA.last())
+
+	// 在群聊中兑换同样被拒绝，且不会消耗关联码。
+	process(t, engB, emB, linkEvent("b", "u2", "/link redeem "+code))
+	if !strings.Contains(emB.last(), "私聊") || strings.Contains(emB.last(), "已关联") {
+		t.Fatalf("group redeem reply = %q", emB.last())
+	}
+	// 同一关联码随后可在私聊中正常兑换。
+	emB.texts = nil
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+code))
+	if !strings.Contains(emB.last(), "已关联") {
+		t.Fatalf("private redeem reply = %q", emB.last())
+	}
+}
+
+// TestObserverCannotRedeemGroupLinkCode 回归 #379：受害者在群聊尝试 /link
+// 不会暴露关联码；另一账号/UID 的观察者无法借此加入受害者主体。
+func TestObserverCannotRedeemGroupLinkCode(t *testing.T) {
+	ctx := context.Background()
+	base := state.NewMemory()
+	hub := coreidentity.NewHub(base)
+	graph := hub.Graph("t")
+
+	victim := mustLinkForTest(t, graph, "t", coreidentity.Link{Platform: "p", Account: "a", UID: "u1"})
+	engA, emA, _ := newLinkHost(t, account("a"), hub, hostOptions{})
+	engB, emB, _ := newLinkHost(t, account("b"), hub, hostOptions{})
+
+	process(t, engA, emA, linkEvent("a", "u1", "/link"))
+	reply := emA.last()
+	code := codePattern.FindString(reply)
+	if code != "" {
+		t.Fatalf("group /link exposed redeemable code %q: %q", code, reply)
+	}
+	if !strings.Contains(reply, "私聊") {
+		t.Fatalf("group /link reply = %q, want private-chat refusal", reply)
+	}
+	codes, err := base.List(ctx, "tenant:t/identity", "code:", 0)
+	if err != nil {
+		t.Fatalf("list link codes: %v", err)
+	}
+	if len(codes) != 0 {
+		t.Fatalf("group /link left code records: %+v", codes)
+	}
+
+	// 观察者在自己的私聊里尝试兑换（若泄漏则用泄漏的码，否则使用格式合法的探测码）。
+	probe := code
+	if probe == "" {
+		probe = "ABCD234567"
+	}
+	process(t, engB, emB, privateLinkEvent("b", "u2", "/link redeem "+probe))
+	if !strings.Contains(emB.last(), "无效或已过期") {
+		t.Fatalf("observer redeem reply = %q, want invalid code", emB.last())
+	}
+	if _, ok, err := graph.Resolve(ctx, "t", "p", "b", "u2"); err != nil || ok {
+		t.Fatalf("observer joined a subject: ok=%v err=%v", ok, err)
+	}
+	gotVictim, ok, err := graph.Get(ctx, "t", victim.ID)
+	if err != nil || !ok || len(gotVictim.Links) != 1 {
+		t.Fatalf("victim subject changed: %+v, ok=%v, err=%v", gotVictim, ok, err)
+	}
+}
+
+func mustLinkForTest(t *testing.T, graph coreidentity.Graph, tenant string, link coreidentity.Link) coreidentity.User {
+	t.Helper()
+	user, err := graph.Link(context.Background(), tenant, "", link)
+	if err != nil {
+		t.Fatalf("seed Link(%s): %v", link.Key(), err)
+	}
+	return user
 }
 
 // 确保测试没有意外依赖具体错误文本之外的错误值。

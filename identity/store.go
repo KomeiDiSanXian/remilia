@@ -235,6 +235,10 @@ func (g *StoreGraph) Unlink(ctx context.Context, tenant, userID string, link Lin
 		if !ok {
 			return User{}, fmt.Errorf("%w: %s", ErrLinkNotFound, link.Key())
 		}
+		// 解除关联前撤销该身份尚未使用的关联码（#379），避免旧码把身份重新关联。
+		if err := g.revokeLinkCodes(ctx, []Link{link}); err != nil {
+			return User{}, err
+		}
 		user.Links = next
 		user = normalizeUser(user, g.tenant)
 		encoded, err := jsonx.Marshal(user)
@@ -373,6 +377,11 @@ func (g *StoreGraph) Erase(ctx context.Context, tenant, userID string) error {
 		}
 		if !sameTenant(user, g.tenant) {
 			return nil
+		}
+		// 擦除主体前撤销由其全部身份签发的关联码（#379）；
+		// 否则遗留关联码可在擦除后重新创建该身份。
+		if err := g.revokeLinkCodes(ctx, user.Links); err != nil {
+			return err
 		}
 		for _, link := range user.Links {
 			if _, err := state.DeleteIf(ctx, g.store, namespace, linkKey(link), []byte(userID)); err != nil {
