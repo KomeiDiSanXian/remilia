@@ -37,7 +37,7 @@ type fixtureOptions struct {
 	noHostImports bool
 }
 
-func writeFixture(t *testing.T, opts fixtureOptions) string {
+func writeFixture(t testing.TB, opts fixtureOptions) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "plugin.wasm")
 	if err := os.WriteFile(path, buildModule(t, opts), 0o600); err != nil {
@@ -46,7 +46,7 @@ func writeFixture(t *testing.T, opts fixtureOptions) string {
 	return path
 }
 
-func buildModule(t *testing.T, opts fixtureOptions) []byte {
+func buildModule(t testing.TB, opts fixtureOptions) []byte {
 	t.Helper()
 	if opts.pages == 0 {
 		opts.pages = 1

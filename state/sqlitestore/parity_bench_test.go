@@ -7,7 +7,9 @@ import (
 	"testing"
 )
 
-// BenchmarkParityStore 与 filestore 的写入放大对照：SQLite 每次 Put 只改一行。
+// BenchmarkParityStore 与 filestore 的写入放大对照：单个 goroutine，namespace
+// 预置 10/100/1000/10000 个 19B key；每次迭代测量单 key Put 或 Get（SQLite
+// 单行写入/读取 + 查询）的延迟与分配（b.ReportAllocs）。
 func BenchmarkParityStore(b *testing.B) {
 	ctx := context.Background()
 	for _, n := range []int{10, 100, 1000, 10000} {

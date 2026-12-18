@@ -880,6 +880,9 @@ func TestWALStatsCommittedMonotonic(t *testing.T) {
 	}
 }
 
+// BenchmarkAppendSequential 测量 WAL 顺序追加：单个 goroutine，固定 2 个
+// 字段的 delivery、每迭代唯一 receipt，测量 Append 入队到 flusher 批量写帧的
+// 延迟与分配（不显式调用 Sync）。
 func BenchmarkAppendSequential(b *testing.B) {
 	w, err := Open(b.TempDir())
 	if err != nil {
@@ -1142,6 +1145,9 @@ func TestWALDuplicateReceiptInBatchStaysCommittable(t *testing.T) {
 	}
 }
 
+// BenchmarkAppendParallel 测量 WAL 并发追加扩展性：b.RunParallel 默认按
+// GOMAXPROCS 并发调用 Append，原子计数器生成唯一 receipt，测量锁竞争与
+// flusher 队列批量写入下的并发追加吞吐与分配。
 func BenchmarkAppendParallel(b *testing.B) {
 	w, err := Open(b.TempDir())
 	if err != nil {

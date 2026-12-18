@@ -32,6 +32,9 @@ func benchEvent(user string, role event.GroupRole) event.Event {
 	}
 }
 
+// BenchmarkParityAuthorize 测量权限判定热路径：单个 goroutine，预置 owner/
+// admin/trusted/grants（含 10 条 grant）内存角色表，覆盖 11 种用户/权限组合
+// （命中、通配、未命中），每次迭代测量 Authorize 的分支与 map 查找延迟及分配。
 func BenchmarkParityAuthorize(b *testing.B) {
 	p := benchPermission()
 	ctx := context.Background()

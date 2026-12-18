@@ -121,6 +121,11 @@ type HostConfig struct {
 type Host struct {
 	cfg HostConfig
 
+	// opMu 串行化 Host 生命周期变更（Prepare/Activate/Stop/
+	// Reload/Disable/Enable），防止并发调用在同一 Engine 注册组、
+	// 实例表与 Bus 代次上交错而产生重复 matcher/订阅或残留实例。
+	opMu sync.Mutex
+
 	mu         sync.Mutex
 	instances  map[string]any
 	descs      map[string]*Descriptor
@@ -279,6 +284,12 @@ func cloneBoolMap(src map[string]bool) map[string]bool {
 // Prepare 按依赖顺序 Setup 所有同 scope 插件，但不 Activate。
 // standby 可安全调用：插件不得在 Setup 中连接、起定时器或发消息。
 func (h *Host) Prepare(ctx context.Context) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	return h.prepare(ctx)
+}
+
+func (h *Host) prepare(ctx context.Context) error {
 	h.mu.Lock()
 	if h.prepared {
 		h.mu.Unlock()
@@ -347,6 +358,12 @@ func (h *Host) Prepare(ctx context.Context) error {
 
 // Activate 按依赖顺序激活已 Prepare 的插件。
 func (h *Host) Activate(ctx context.Context) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	return h.activate(ctx)
+}
+
+func (h *Host) activate(ctx context.Context) error {
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()
@@ -377,12 +394,14 @@ func (h *Host) Activate(ctx context.Context) error {
 	return nil
 }
 
-// Start 等价于 Prepare + Activate。
+// Start 等价于 Prepare + Activate；同一 Host 上的生命周期变更整体串行化。
 func (h *Host) Start(ctx context.Context) error {
-	if err := h.Prepare(ctx); err != nil {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	if err := h.prepare(ctx); err != nil {
 		return err
 	}
-	return h.Activate(ctx)
+	return h.activate(ctx)
 }
 
 // checkRequiredClosure 校验 name 及其传递必选依赖在 available 中可满足。
@@ -733,6 +752,8 @@ func (h *Host) reset() {
 
 // Stop 逆序 Deactivate，再逆序 Teardown。
 func (h *Host) Stop(ctx context.Context) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()
@@ -1299,6 +1320,8 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 // 'reload 时依赖闭包必须仍然成立' 也是 #308 的一部分：依赖被停用后不允许
 // 依赖方通过 reload 重新进入缺服务状态。
 func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()
@@ -1505,6 +1528,8 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 // 状态语义：state.Store 数据保留；实例、matcher、scheduler 条目与 Bus 订阅被清理，
 // EnablePlugin 会重新 Setup（由插件自行从 state.Store 恢复）。
 func (h *Host) DisablePlugin(ctx context.Context, name string) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()
@@ -1547,6 +1572,8 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 // #306：启用前重新校验必选依赖闭包；依赖被停用或未加载时保持停用状态并返回
 // 可读错误（提示先启用哪个依赖），不再让插件带着缺失服务启动。
 func (h *Host) EnablePlugin(ctx context.Context, name string) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()

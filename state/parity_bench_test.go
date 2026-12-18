@@ -6,6 +6,9 @@ import (
 	"testing"
 )
 
+// BenchmarkParityMemory 测量内存 State Store 基础操作：单个 goroutine，
+// 分别覆盖 Put/Get 32B 与 4KB 值以及 100 个 key 的 namespace 上 List(prefix,10)，
+// 每次迭代测量值拷贝、map 查找/排序与锁开销（b.ReportAllocs）。
 func BenchmarkParityMemory(b *testing.B) {
 	ctx := context.Background()
 	s := NewMemory()

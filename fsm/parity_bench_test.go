@@ -33,6 +33,10 @@ func benchFSM(b *testing.B) (*Manager, *engine.Context) {
 	return m, c
 }
 
+// BenchmarkParityFSM 测量 FSM 会话缓存与状态读写：单个 goroutine，内存
+// state.Store 上注册 1 个 definition，子基准分别测量缓存命中 Get、强制
+// GetCacheMiss、Save（代数 CAS + TTL 刷新）与 Begin（新建会话），记录延迟与
+// 分配（b.ReportAllocs）。
 func BenchmarkParityFSM(b *testing.B) {
 	ctx := context.Background()
 	m, c := benchFSM(b)

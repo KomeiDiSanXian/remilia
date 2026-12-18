@@ -14,6 +14,9 @@ func parityQQAdapter() *Adapter {
 	}
 }
 
+// BenchmarkParityQQDecode 测量 QQ 官方 Webhook/Gateway 事件解码：单个
+// goroutine，3 组固定 JSON 负载（群文本、群图片引用、ARK 卡片），每次迭代
+// 调用 Adapter.Decode，测量 JSON 解码、媒体/时间解析与 Event 构造的延迟和分配。
 func BenchmarkParityQQDecode(b *testing.B) {
 	cases := []struct {
 		name string

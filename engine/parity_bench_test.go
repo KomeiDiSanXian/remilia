@@ -9,6 +9,11 @@ package engine
 //
 //	go test ./engine -run '^$' -bench 'BenchmarkParity' -benchmem -count=5
 //
+// 负载、并发与测量对象：除 BenchmarkParityConcurrent（b.RunParallel，按
+// GOMAXPROCS 并发读同一 Engine）外均为单 goroutine；每次迭代测量一次
+// Engine.Process（注册/首次索引/空事件/命中回复等各自注明的对象），
+// 使用 b.ReportAllocs 记录每事件分配与字节数。
+//
 // 注意：不要在 -race 下采集对照数据；race 会显著放大分配与锁成本。
 
 import (
