@@ -347,28 +347,28 @@ func TestRedisOutboxSameEpochOwnerConflicts(t *testing.T) {
 	ctx := context.Background()
 	o, client := testOutbox(t, Config{InstanceID: "inst-a"})
 	key := o.turnKey("shard-1")
-	claim := func(token, instance string) int64 {
+	claim := func(token string, epoch int64, instance string) int64 {
 		t.Helper()
 		res, err := claimTurnScript.Run(ctx, client, []string{key},
-			token, int64(1), int64(time.Minute/time.Millisecond), instance).Int64()
+			token, epoch, int64(time.Minute/time.Millisecond), instance).Int64()
 		if err != nil {
 			t.Fatalf("claimTurn(%s): %v", token, err)
 		}
 		return res
 	}
-	if got := claim("inst-a|1|one", "inst-a"); got != 1 {
+	if got := claim("inst-a|1|one", 1, "inst-a"); got != 1 {
 		t.Fatalf("initial claim = %d, want 1", got)
 	}
-	if got := claim("inst-b|1|two", "inst-b"); got != 0 {
+	if got := claim("inst-b|1|two", 1, "inst-b"); got != 0 {
 		t.Fatalf("same-epoch other-owner claim = %d, want 0", got)
 	}
-	if got := claim("inst-a|1|three", "inst-a"); got != 1 {
+	if got := claim("inst-a|1|three", 1, "inst-a"); got != 1 {
 		t.Fatalf("same-owner same-epoch reclaim = %d, want 1", got)
 	}
 	if got := client.Get(ctx, key).Val(); got != "inst-a|1|three" {
 		t.Fatalf("turn key = %q, want reclaimed token", got)
 	}
-	if got := claim("inst-a|2|four", "inst-a"); got != 2 {
+	if got := claim("inst-a|2|four", 2, "inst-a"); got != 2 {
 		t.Fatalf("higher-epoch claim = %d, want 2 (stolen)", got)
 	}
 	if got := client.Get(ctx, key).Val(); got != "inst-a|2|four" {
