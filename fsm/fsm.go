@@ -105,6 +105,13 @@ type cachedSession struct {
 	expires time.Time
 }
 
+// routeHandle 跟踪正在执行 route 的会话句柄（#364）。
+// Begin 成功覆盖同一 key 时把旧句柄标记为 superseded，route 随后跳过 save。
+type routeHandle struct {
+	key        string
+	superseded bool
+}
+
 // Manager 管理账号内的会话机与会话。
 //
 // Manager 的本地缓存只为降低读放大，允许与其它 Manager 共享同一个 state.Store：
@@ -127,6 +134,10 @@ type Manager struct {
 	cache      map[string]cachedSession
 	nextSweep  time.Time
 	revalidate time.Duration
+
+	// routeMu 保护 routeHandles，仅用于识别 handler 内的 Begin 重启（#364）。
+	routeMu      sync.Mutex
+	routeHandles map[*Session]*routeHandle
 }
 
 // New 创建 Manager；store 为 nil 时退化为内存。
@@ -225,12 +236,52 @@ func (m *Manager) route(c *engine.Context) error {
 	if !ok {
 		return nil
 	}
+	m.trackRouteHandle(session)
+	defer m.untrackRouteHandle(session)
 	if err := def.Handler(c, session); err != nil {
 		return err
+	}
+	// 修复 #364：handler 通过 Begin 重启会话后，旧句柄已被新代数替代，
+	// 跳过旧句柄的 save，避免 stale-generation 错误或覆盖新会话。
+	if m.routeHandleSuperseded(session) {
+		return nil
 	}
 	session.UpdatedAt = m.now()
 	// 只更新 store 中代数仍然匹配的会话（修复 #203/#279）。
 	return m.save(c.Context(), session, def.TTL)
+}
+
+func (m *Manager) trackRouteHandle(s *Session) {
+	m.routeMu.Lock()
+	if m.routeHandles == nil {
+		m.routeHandles = make(map[*Session]*routeHandle)
+	}
+	m.routeHandles[s] = &routeHandle{key: key(s)}
+	m.routeMu.Unlock()
+}
+
+func (m *Manager) untrackRouteHandle(s *Session) {
+	m.routeMu.Lock()
+	delete(m.routeHandles, s)
+	m.routeMu.Unlock()
+}
+
+// markSuperseded 在 Begin 成功替换会话后标记同 key 的旧 route 句柄。
+func (m *Manager) markSuperseded(k string) {
+	m.routeMu.Lock()
+	for _, h := range m.routeHandles {
+		if h.key == k {
+			h.superseded = true
+		}
+	}
+	m.routeMu.Unlock()
+}
+
+func (m *Manager) routeHandleSuperseded(s *Session) bool {
+	m.routeMu.Lock()
+	defer m.routeMu.Unlock()
+	h := m.routeHandles[s]
+	return h != nil && h.superseded
 }
 
 func (m *Manager) active(c *engine.Context) (string, bool) {
@@ -300,6 +351,7 @@ func (m *Manager) Begin(ctx context.Context, c *engine.Context, machine string) 
 	if err := m.begin(ctx, s, def.TTL); err != nil {
 		return nil, err
 	}
+	m.markSuperseded(key(s))
 	return s, nil
 }
 

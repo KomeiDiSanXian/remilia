@@ -91,6 +91,131 @@ func TestOnceMatcherPriorityBlockAndMiddleware(t *testing.T) {
 	}
 }
 
+// 修复 #363：一次性 matcher 只能在中间件链真正调用 next 到达 handler 时消费；
+// 全局或 per-matcher 短路中间件返回 nil 时不得消耗 Once。
+func TestOnceMatcherNotConsumedByShortCircuitMiddleware(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		perMatcher bool
+	}{
+		{name: "global"},
+		{name: "per-matcher", perMatcher: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New()
+			var blocked atomic.Bool
+			blocked.Store(true)
+			mw := func(next Handler) Handler {
+				return func(c *Context) error {
+					if blocked.Load() {
+						return nil
+					}
+					return next(c)
+				}
+			}
+			var calls atomic.Int32
+			m := e.OnCommand(event.KindGroupMessage, "confirm").
+				ID("confirm").
+				Once()
+			if tc.perMatcher {
+				m.Use(mw)
+			} else {
+				e.Use(mw)
+			}
+			m.Handle(func(*Context) error {
+				calls.Add(1)
+				return nil
+			})
+
+			if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/confirm")); err != nil {
+				t.Fatalf("Process short-circuited: %v", err)
+			}
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("handler ran despite short-circuit: %d", got)
+			}
+			if got := len(e.Commands()); got != 1 {
+				t.Fatalf("one-shot consumed by short-circuit middleware: commands=%d", got)
+			}
+
+			blocked.Store(false)
+			if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/confirm")); err != nil {
+				t.Fatalf("Process handler: %v", err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("handler calls = %d, want 1", got)
+			}
+			if got := len(e.Commands()); got != 0 {
+				t.Fatalf("one-shot matcher still listed after invocation: %d", got)
+			}
+
+			if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, "/confirm")); err != nil {
+				t.Fatalf("Process after consumed: %v", err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("one-shot handler ran again: %d", got)
+			}
+		})
+	}
+}
+
+// 修复 #363：claim 移到中间件链最内层后仍必须是原子的：并发事件中只有一个
+// 能进入 handler，其余事件不能重复执行。
+func TestOnceMatcherConcurrentProcessWithMiddlewareRunsOnce(t *testing.T) {
+	e := New()
+	e.Use(func(next Handler) Handler {
+		return func(c *Context) error { return next(c) }
+	})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	e.OnCommand(event.KindGroupMessage, "race").
+		ID("race").
+		Once().
+		Handle(func(*Context) error {
+			calls.Add(1)
+			close(started)
+			<-release
+			return nil
+		})
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- e.Process(context.Background(), testEvent(event.KindGroupMessage, "/race"))
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- e.Process(context.Background(), testEvent(event.KindGroupMessage, "/race"))
+	}()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second Process: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second Process did not finish while first handler blocked")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls while first handler running = %d, want 1", got)
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Process: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1", got)
+	}
+	if got := len(e.Commands()); got != 0 {
+		t.Fatalf("one-shot matcher still listed: %d", got)
+	}
+}
+
 func TestOnceMatcherNotConsumedByFailedRulesOrDenied(t *testing.T) {
 	e := New()
 	var calls int

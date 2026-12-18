@@ -750,11 +750,12 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 				continue
 			}
 		}
-		// one-shot matcher 在并发 Process 下由 claim 保证只有一个执行者。
-		if !m.claim() {
+		// #363：已被其它事件认领的 one-shot 直接跳过，避免重复执行中间件；
+		// 真正的 claim 在中间件链最内层，短路中间件不消耗一次性机会。
+		if m.once && m.used.Load() {
 			continue
 		}
-		handler := m.handler
+		handler := m.entryHandler()
 		if m.hasMiddleware() || len(state.middlewares) > 0 {
 			handler = m.chainFor(state)
 		}
@@ -762,7 +763,9 @@ func (e *Engine) Process(ctx context.Context, ev event.Event) (err error) {
 		if err := invoke(c, handler); err != nil {
 			errs = append(errs, handlerError(m, ev, err))
 		}
-		if m.once {
+		// 只有 handler 真正执行（claim 成功）后才移除 one-shot；中间件短路时
+		// matcher 保留，供后续事件再次命中。
+		if m.once && m.used.Load() {
 			e.detach(m)
 		}
 		if m.block {
