@@ -10,6 +10,10 @@ func parityAdapter() *Adapter {
 	return &Adapter{cfg: Config{Account: identity.AccountRef{Tenant: "t", Platform: "onebot", Account: "1"}}}
 }
 
+// BenchmarkParityOneBotDecode 测量 OneBot 事件解析：单个 goroutine，3 组
+// 固定 JSON 负载（私聊文本、群 @+文本、群图片+文本），每次迭代执行
+// parseDelivery + Decode，测量 JSON 解码、segment/CQ 映射与 Event 构造的
+// 延迟和分配。
 func BenchmarkParityOneBotDecode(b *testing.B) {
 	a := parityAdapter()
 	cases := []struct {

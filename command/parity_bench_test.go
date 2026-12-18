@@ -2,7 +2,9 @@ package command
 
 import "testing"
 
-// BenchmarkParityParse 与 v1 command.ParseCommandLine 的同输入对照基准。
+// BenchmarkParityParse 与 v1 command.ParseCommandLine 的同输入对照基准：
+// 单个 goroutine，覆盖简单命令、位置参数、flag、引号与长参数 5 种输入，每次
+// 迭代测量 command.Parse 的 token 化、flag/引号解析与分配（b.ReportAllocs）。
 func BenchmarkParityParse(b *testing.B) {
 	cases := []struct {
 		name string

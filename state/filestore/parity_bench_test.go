@@ -9,7 +9,9 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
-// BenchmarkParityStore 测量持久化 KV 的写入放大：
+// BenchmarkParityStore 测量持久化 KV 的写入放大：单个 goroutine，关闭 Sync，
+// namespace 预置 10/100/1000 个 19B key；每次迭代测量单 key 更新 Put 或单 key
+// Get（含整文件快照重写/JSON 编码与解码）的延迟和分配（b.ReportAllocs）。
 // filestore 每次 Put 都会重写整个 namespace 文件，成本随 namespace 大小线性增长。
 func BenchmarkParityStore(b *testing.B) {
 	ctx := context.Background()

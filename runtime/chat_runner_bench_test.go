@@ -21,9 +21,9 @@ func benchEvent(chat string) event.Event {
 	}
 }
 
-// BenchmarkChatRunner measures per-chat serialized dispatch, including queue
-// admission and worker handoff. The handler is a no-op so the result isolates
-// the runner itself.
+// BenchmarkChatRunner 测量每会话串行分发路径：单个 goroutine 提交事件，
+// 分别覆盖 1 个与 16 个 chat、no-op handler 和 SubmitWait 同步屏障，测量队列
+// 准入、worker 唤醒与按 chat 串行化的每事件延迟和分配（b.ReportAllocs）。
 func BenchmarkChatRunner(b *testing.B) {
 	for _, chats := range []int{1, 16} {
 		b.Run(strconv.Itoa(chats)+"Chat", func(b *testing.B) {

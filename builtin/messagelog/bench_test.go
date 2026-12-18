@@ -27,7 +27,9 @@ func benchStore(b *testing.B, backend string, now func() time.Time) historyStore
 	}
 }
 
-// BenchmarkAppend 衡量单条追加的写放大（JSONL vs SQLite，纯文本与带附件）。
+// BenchmarkAppend 衡量单条追加的写放大：单个 goroutine，JSONL 与 SQLite
+// 两种 backend、纯文本与带 1 个图片附件两种记录，每次迭代追加一条唯一
+// EventID 的记录，测量延迟与分配（b.ReportAllocs）。
 func BenchmarkAppend(b *testing.B) {
 	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for _, backend := range []string{backendJSONL, backendSQLite} {
@@ -61,7 +63,9 @@ func BenchmarkAppend(b *testing.B) {
 	}
 }
 
-// BenchmarkQuery 衡量带会话过滤与 limit 的查询（JSONL 只扫相关日文件，SQLite 走索引）。
+// BenchmarkQuery 衡量带会话过滤与 limit 的查询：单个 goroutine，预置 500
+// 条分布在 5 个会话的记录，查询 chat=g1 且 Limit=默认值（JSONL 只扫相关日
+// 文件，SQLite 走索引），测量每次查询延迟与分配（b.ReportAllocs）。
 func BenchmarkQuery(b *testing.B) {
 	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	const seed = 500

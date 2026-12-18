@@ -9,6 +9,10 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 )
 
+// BenchmarkParityEnqueue 测量文件 outbox 的持久化入队成本：单个 goroutine，
+// 1 个 worker、QueueSize 1<<20、no-op Send，每次迭代用唯一 DedupKey/shard
+// 入队一条发送效果；测量 Enqueue 的 JSON 编码、日志帧追加与 fsync-before-return
+// 延迟和分配（worker 异步发送并行执行，不等待其完成）。
 func BenchmarkParityEnqueue(b *testing.B) {
 	ctx := context.Background()
 	o, err := OpenAndStart(ctx, Config{
