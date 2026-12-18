@@ -276,15 +276,19 @@ func runWith(args []string, stdout, stderr io.Writer) error {
 	}
 	scoped := state.Scoped(store, ref.Key())
 	users, roleUsers, aclUsers := 0, 0, 0
+	var written map[string]int
 	if types.has(typePermission) || types.has(typeACL) {
-		users, roleUsers, aclUsers, err = writeImport(context.Background(), scoped, plan, writeRoles, acl)
+		// 同一事务式应用 permission/ACL 与 legacy 写入：任一键失败时整体回滚，
+		// 不留下“授权/ACL 已写、legacy 失败”的半成品 state。
+		users, roleUsers, aclUsers, written, err = writeImportAndLegacy(context.Background(), scoped, plan, writeRoles, acl, reports, *force)
 		if err != nil {
 			return err
 		}
-	}
-	written, err := writeLegacyReports(context.Background(), scoped, reports, *force)
-	if err != nil {
-		return err
+	} else {
+		written, err = writeLegacyReports(context.Background(), scoped, reports, *force)
+		if err != nil {
+			return err
+		}
 	}
 	for _, report := range reports {
 		printLegacyReport(stdout, report, false)
