@@ -86,6 +86,30 @@ unknown_top_level: true
     onebot: {listen: "127.0.0.1:8080"}
     reply_policy: bogus
 `,
+		`accounts:
+  - tenant: t
+    platform: terminal
+    account: a
+    connectors:
+      - name: ci
+        type: webhook
+        enabled: false
+        webhook: {listen: "127.0.0.1:0", secret: "s"}
+        mapping: {kind: notice, chat_id: "c", native_id: "n"}
+      - name: feed
+        type: poll
+        enabled: false
+        poll: {url: "https://example.com/feed.xml"}
+`,
+		`accounts:
+  - tenant: t
+    platform: terminal
+    account: a
+    connectors:
+      - name: bad
+        type: poll
+        poll: {url: "http://example.com/feed.xml"}
+`,
 		"accounts:\n  - account: [unterminated\n",
 		`::not yaml: [`,
 		`null`,

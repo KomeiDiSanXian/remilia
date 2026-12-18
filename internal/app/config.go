@@ -583,21 +583,24 @@ type NodeConfig struct {
 
 // AccountConfig 是一个账号的配置。
 type AccountConfig struct {
-	Tenant      string         `yaml:"tenant"`
-	Platform    string         `yaml:"platform"`
-	Account     string         `yaml:"account"`
-	OneBot      OneBotConfig   `yaml:"onebot"`
-	Telegram    TelegramConfig `yaml:"telegram"`
-	Milky       MilkyConfig    `yaml:"milky"`
-	Satori      SatoriConfig   `yaml:"satori"`
-	Discord     DiscordConfig  `yaml:"discord"`
-	QQ          QQConfig       `yaml:"qq"`
-	WeChat      WeChatConfig   `yaml:"wechat"`
-	Terminal    TerminalConfig `yaml:"terminal"`
-	SpoolDir    string         `yaml:"spool_dir"`
-	OutboxDir   string         `yaml:"outbox_dir"`
-	StateDir    string         `yaml:"state_dir"`
-	ReplyPolicy string         `yaml:"reply_policy"` // fail | fallback_active
+	Tenant   string         `yaml:"tenant"`
+	Platform string         `yaml:"platform"`
+	Account  string         `yaml:"account"`
+	OneBot   OneBotConfig   `yaml:"onebot"`
+	Telegram TelegramConfig `yaml:"telegram"`
+	Milky    MilkyConfig    `yaml:"milky"`
+	Satori   SatoriConfig   `yaml:"satori"`
+	Discord  DiscordConfig  `yaml:"discord"`
+	QQ       QQConfig       `yaml:"qq"`
+	WeChat   WeChatConfig   `yaml:"wechat"`
+	Terminal TerminalConfig `yaml:"terminal"`
+	// Connectors 是附加到该账号 Runtime 的非平台入站连接器（#439）；默认空，
+	// 未配置时行为与旧版本完全一致。
+	Connectors  []ConnectorConfig `yaml:"connectors"`
+	SpoolDir    string            `yaml:"spool_dir"`
+	OutboxDir   string            `yaml:"outbox_dir"`
+	StateDir    string            `yaml:"state_dir"`
+	ReplyPolicy string            `yaml:"reply_policy"` // fail | fallback_active
 }
 
 // TelegramConfig 是 Telegram Bot 配置。
@@ -1324,6 +1327,9 @@ func (c *Config) validate() error {
 			default:
 				return fmt.Errorf("config: account[%d]: unsupported wechat.mode %q", i, mode)
 			}
+		}
+		if err := validateAccountConnectors(i, a); err != nil {
+			return err
 		}
 		if _, dup := seen[ref.Key()]; dup {
 			return fmt.Errorf("config: duplicate account %s", ref.Key())

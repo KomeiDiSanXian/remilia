@@ -21,13 +21,14 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 | `media` | 内容寻址（sha256）媒体缓存：分片文件、LRU/TTL/上限/GC、AES-GCM 可选加密、上传缓存 `(platform, account, hash)`、`PrepareEffect` 与 `Uploader`/`Fetcher`/`Resolver` |
 | `interaction` | 按钮回调 token 持久化注册表与 `Router`：绑定 chat/user/TTL、单次消费 CAS、去重、`AwaitChoice`/`ApplyTextChoice` |
 | `egress` | 出站事件/效果订阅：版本化 `Envelope`、过滤、HMAC+timestamp 签名、重试与 JSONL DLQ；`egress/redis` 可选 Redis Stream sink |
+| `connector` | 非平台入站连接器 SDK：`Source` 契约/错误分类/状态、`Codec` 包装、模板映射、`conformance` 一致性套件；`connector/webhook`（HMAC+timestamp 签名 webhook）与 `connector/poll`（RSS/Atom 条件轮询，ETag/Last-Modified、退避与持久游标） |
 | `observability` | OpenTelemetry OTLP/HTTP tracing、span/属性辅助、受保护 pprof 与 coredump dump hook（Prometheus 仍由 `control` 暴露） |
 | `doctor` | 启动前只读自检（10 项检查：config/data-dir/state/lease/spool/outbox/admin/platform-credentials/plugins/clock-skew）与 JSON 报告 |
 | `ai` | 框架级 AI 原语：`Provider`（echo/OpenAI 兼容）、`Tool`/`Registry`（权限检查）、`MCPClient`（Streamable HTTP）、`KnowledgeBase`（state 关键词 BM25 近似） |
 | `plugin` | `Manifest`/`Descriptor`/`Registry`/`Scope`/`Host`/`Context`、`ConfigSchema`/`ValidateConfig`、`Deps`/`OptionalDeps`、`Bus`、`Reload`、Leader、依赖 generation/revision |
 | `plugin/wasm` | wazero 沙箱运行时：JSON ABI（`alloc`/`handle`）、`remilia_host.host_log|host_now`、内存/超时/响应/模块大小限制、事件桥接、`external_plugins` |
 | `plugin/trust` | 插件供应链：`plugin.lock`、manifest/artifact sha256、ed25519 签名、密钥撤销、`require_signature`、CI `pluginlint` 漂移校验 |
-| `control` | admin HTTP API：只读视图（accounts/leases/shards/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload/config write）、幂等、审计、pprof（owner） |
+| `control` | admin HTTP API：只读视图（accounts/leases/shards/connectors/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload/config write）、幂等、审计、pprof（owner） |
 | `dlq` | handler 失败持久化死信日志（JSONL） |
 | `chaos` | drain/接管等故障注入测试辅助 |
 | `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring |

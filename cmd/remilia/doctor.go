@@ -173,6 +173,47 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 	}
 	for _, account := range cfg.Accounts {
 		out.Accounts = append(out.Accounts, projectDoctorAccount(cfg, account))
+		out.Secrets = append(out.Secrets, connectorSecrets(account)...)
+	}
+	return out
+}
+
+// connectorSecrets 收集连接器配置中的敏感值供 doctor 报告统一脱敏（#439）。
+// 不读取 secret_file 文件内容；报告本身也不应该输出 secret_file 内容。
+func connectorSecrets(ac AccountConfig) []string {
+	var secrets []string
+	sensitiveHeader := func(name string) bool {
+		lower := strings.ToLower(name)
+		return strings.Contains(lower, "auth") || strings.Contains(lower, "token") ||
+			strings.Contains(lower, "secret") || strings.Contains(lower, "cookie") ||
+			strings.Contains(lower, "key") || strings.Contains(lower, "password")
+	}
+	for _, cc := range ac.Connectors {
+		if cc.Webhook != nil {
+			secrets = append(secrets, cc.Webhook.Secret, cc.Webhook.SecretPrevious)
+		}
+		if cc.Poll != nil {
+			secrets = append(secrets, cc.Poll.Secret)
+			for name, value := range cc.Poll.Headers {
+				if sensitiveHeader(name) {
+					secrets = append(secrets, credentialVariants(value)...)
+				}
+			}
+		}
+	}
+	return secrets
+}
+
+// credentialVariants 返回完整头值及去掉 Bearer/Basic/Token 前缀后的凭据本体，
+// 使错误文本中只出现裸 token 时也能被 doctor 脱敏。
+func credentialVariants(value string) []string {
+	out := []string{value}
+	fields := strings.Fields(value)
+	if len(fields) >= 2 {
+		switch strings.ToLower(fields[0]) {
+		case "bearer", "basic", "token":
+			out = append(out, fields[1])
+		}
 	}
 	return out
 }

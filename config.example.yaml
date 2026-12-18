@@ -109,6 +109,59 @@ accounts:
     outbox_dir: data/v2/default/onebot/10001/outbox
     state_dir: data/v2/default/onebot/10001/state
     reply_policy: fail       # fail | fallback_active
+    # 通用入站连接器（#439）：非平台入站源，事件进入标准 spool/engine 路径。
+    # 契约、映射模板、签名/防重放、游标/健康状态与回滚见
+    # docs/04-operations/CONNECTORS.md。
+    # connectors:
+    #   - name: ci
+    #     type: webhook
+    #     enabled: true
+    #     webhook:
+    #       listen: "127.0.0.1:9001"           # 必须显式配置；建议置于反向代理后
+    #       path: "/connectors/ci"
+    #       secret: "${CI_WEBHOOK_SECRET}"     # 或 secret_file（互斥）
+    #       # secret_file: /run/secrets/ci-hmac
+    #       # secret_previous: "${CI_WEBHOOK_SECRET_OLD}"  # 轮换期间可接受旧密钥
+    #       replay_window: 5m
+    #       max_body_bytes: 1048576
+    #       content_types: [application/json]
+    #       queue_size: 256
+    #       read_header_timeout: 10s
+    #       shutdown_timeout: 10s
+    #     mapping:
+    #       kind: notice
+    #       chat_id: "ci/{{ .repo }}"
+    #       chat_name: "{{ .repo }}"
+    #       user_id: "{{ .sender }}"
+    #       user_name: "{{ .sender }}"
+    #       text: "{{ .action }}: {{ .summary }}"
+    #       native_id: "{{ .delivery_id }}"
+    #       occurred_at: "{{ .occurred_at }}"
+    #   - name: feed
+    #     type: poll
+    #     enabled: true
+    #     poll:
+    #       url: "https://example.com/feed.xml"  # https 或回环 http；不得内嵌 user:pass@
+    #       headers:
+    #         Accept: "application/rss+xml"
+    #       secret: "${FEED_TOKEN}"             # 可选；写入 secret_header
+    #       secret_header: "Authorization"
+    #       secret_prefix: "Bearer "
+    #       interval: 30s
+    #       timeout: 10s
+    #       max_body_bytes: 4194304
+    #       max_items: 100
+    #       max_seen: 1024
+    #       backoff_initial: 1s
+    #       backoff_max: 30s
+    #     mapping:
+    #       kind: notice
+    #       chat_id: "connector:feed"
+    #       user_id: "{{ .author }}"
+    #       user_name: "{{ .author }}"
+    #       text: "{{ .title }}{{ if .summary }}: {{ .summary }}{{ end }}"
+    #       native_id: "{{ .dedup_id }}"
+    #       occurred_at: "{{ .published }}"
 
   # Telegram 示例（polling 或 webhook）：
   # - tenant: default

@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -92,6 +93,8 @@ type Config struct {
 	MediaStats func() media.Stats
 	// EgressStats 可选；非 nil 时暴露出口订阅投递/失败/丢弃/队列/DLQ 指标（#237）。
 	EgressStats func() []egress.SubscriptionStats
+	// ConnectorStats 可选；非 nil 时暴露账号连接器状态指标与 GET /api/v1/connectors（#439）。
+	ConnectorStats func() []connector.Stats
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
 	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
@@ -188,6 +191,13 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 	}
+	if cfg.ConnectorStats != nil {
+		if err := registry.Register(newConnectorCollector(cfg.Node, cfg.ConnectorStats)); err != nil {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
+				return nil, fmt.Errorf("control: register connector metrics: %w", err)
+			}
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -195,6 +205,9 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
 	mux.HandleFunc("GET /api/v1/shards", s.handleShards)
+	if cfg.ConnectorStats != nil {
+		mux.HandleFunc("GET /api/v1/connectors", s.handleConnectors)
+	}
 	// 账号 key 是 tenant/platform/account 三段；用三个 path value 避免 URL
 	// 转义 '/' 在某些代理上被重新解码的问题（#236）。
 	if cfg.Drain != nil {
@@ -454,6 +467,24 @@ func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
 		Node:        s.cfg.Node,
 		GeneratedAt: time.Now().UTC(),
 		Shards:      shards,
+	})
+}
+
+type connectorsResponse struct {
+	Node        string            `json:"node"`
+	GeneratedAt time.Time         `json:"generated_at"`
+	Connectors  []connector.Stats `json:"connectors"`
+}
+
+func (s *Server) handleConnectors(w http.ResponseWriter, _ *http.Request) {
+	stats := []connector.Stats{}
+	if s.cfg.ConnectorStats != nil {
+		stats = sortedConnectorStats(s.cfg.ConnectorStats())
+	}
+	writeJSON(w, http.StatusOK, connectorsResponse{
+		Node:        s.cfg.Node,
+		GeneratedAt: time.Now().UTC(),
+		Connectors:  stats,
 	})
 }
 
