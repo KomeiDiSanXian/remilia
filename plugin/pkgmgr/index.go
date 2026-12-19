@@ -20,7 +20,6 @@ const IndexSchema = 1
 const (
 	maxIndexPackages       = 10000
 	maxIndexVersionsPerPkg = 1000
-	maxPluginNameLen       = 100
 )
 
 // Index 是版本化注册表索引。
@@ -241,32 +240,7 @@ func deriveChannel(v plugin.Version) string {
 }
 
 func validatePluginName(name string) error {
-	if err := validateIdentifier(name); err != nil {
-		return err
-	}
-	if name == "trust" || name == "registry" {
-		return fmt.Errorf("name %q is reserved by plugins.%s", name, name)
-	}
-	return nil
-}
-
-func validateIdentifier(name string) error {
-	if name == "" {
-		return errors.New("name is required")
-	}
-	if len(name) > maxPluginNameLen {
-		return fmt.Errorf("name %q exceeds %d characters", name, maxPluginNameLen)
-	}
-	for _, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
-			continue
-		}
-		return fmt.Errorf("name %q contains invalid character %q", name, r)
-	}
-	if strings.HasPrefix(name, ".") && strings.Trim(name, ".") == "" {
-		return fmt.Errorf("name %q is not allowed", name)
-	}
-	return nil
+	return plugin.ValidatePluginName(name)
 }
 
 func validateHash(value, field string) error {

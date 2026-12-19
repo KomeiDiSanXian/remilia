@@ -189,8 +189,11 @@ egress:
 - **离线（默认）**：不发起任何外部网络请求；校验 provider 静态配置、本地 env/file 引用
   缺失/过期、加密 key id/密钥解码与 active key 就绪；外部 provider 连通性标记为 skipped 并
   提示使用 `--online`。缺失/过期/损坏本地密钥使 `secrets` 检查 fail（退出码 1）。
-- **在线（`--online`）**：解析所有引用并检查外部 provider 连通性/健康路径（按 `secrets.timeout`
-  与单项超时限制），校验外部密钥引用的加密 key 就绪。
+- **在线（`--online`）**：先按在线配置加载路径解析所有引用（遵循 `secrets.timeout`），
+  再检查外部 provider 连通性/健康路径并校验外部密钥引用的加密 key 就绪；`doctor`
+  的平台凭据与媒体对象存储探测只在解析成功后发起，不会把 `secret:<provider>/...`
+  引用原文发送给外部端点。provider 拒绝/超时/缺失时 `secrets` 检查失败，平台/媒体
+  检查明确报告密钥解析失败且不发起探测请求（#550）。
 - 报告 details 包含引用路径/provider/name/version、provider 状态、加密 `active_key_id`/`key_ids`/
   `encrypt_*`/`ready`，**不包含密钥值、密钥材料或认证头**；`--json` 输出经统一 redactor 清洗。
 - 离线解析外部引用时保留占位字符串（不影响配置静态校验），不写入 `SecretValues`；

@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -321,10 +320,23 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	var managerRef atomic.Pointer[runtime.AccountManager]
 
 	// 配置监听应用 logging.*（既有热加载子集）与 plugins.workflow 规则的
-	// 原子热替换（#440）；校验/应用失败时旧配置与旧规则保持不变。
-	var appliedWorkflowMu sync.Mutex
-	appliedWorkflow := cfg.Plugins["workflow"]
-	_, appliedHasWorkflow := cfg.Plugins["workflow"]
+	// 原子热替换（#440）；校验/应用失败时旧配置、旧规则与已应用的运行期副作用
+	// 都保持不变（#607）。
+	workflowReload := func(ctx context.Context, raw map[string]any) error {
+		mgr := managerRef.Load()
+		if mgr == nil {
+			return errors.New("config: workflow reload requested before runtime manager started")
+		}
+		return mgr.ReloadPluginConfig(ctx, "workflow", raw)
+	}
+	applier := newConfigRuntimeApplier(
+		cfg,
+		logMgr,
+		egressDispatcher,
+		secretRegistry,
+		func() bool { return managerRef.Load() != nil },
+		workflowReload,
+	)
 	reloader, err := newConfigReloader(reloadOptions{
 		Enabled:  cfg.Reload.Enabled,
 		Path:     *configPath,
@@ -342,67 +354,9 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		},
 		// API 持久化写入额外复用插件 ConfigSchema 校验（与 --check/启动一致），
 		// 避免把未知键/错误类型写进配置文件；轮询热加载保持既有校验范围。
-		WriteValidate: func(next *Config) error { return registry.ValidatePluginConfigs(next.Plugins) },
-		Apply: func(next *Config) error {
-			workflowRaw, workflowPresent := next.Plugins["workflow"]
-			appliedWorkflowMu.Lock()
-			previousWorkflow := appliedWorkflow
-			previousPresent := appliedHasWorkflow
-			appliedWorkflowMu.Unlock()
-			workflowChanged := workflowPresent != previousPresent ||
-				(workflowPresent && !reflect.DeepEqual(previousWorkflow, workflowRaw))
-			loggingChanged := next.Logging != logMgr.Config()
-			mgr := managerRef.Load()
-			if workflowChanged && mgr == nil {
-				return errors.New("config: workflow reload requested before runtime manager started")
-			}
-			if workflowChanged {
-				reloadCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				err := mgr.ReloadPluginConfig(reloadCtx, "workflow", workflowRaw)
-				cancel()
-				if err != nil {
-					rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					rollbackErr := mgr.ReloadPluginConfig(rollbackCtx, "workflow", previousWorkflow)
-					rollbackCancel()
-					if rollbackErr != nil {
-						return fmt.Errorf("config: apply plugins.workflow: %w (rollback failed: %v)", err, rollbackErr)
-					}
-					return fmt.Errorf("config: apply plugins.workflow: %w", err)
-				}
-			}
-			if loggingChanged {
-				if err := logMgr.Apply(next.Logging); err != nil {
-					if workflowChanged {
-						rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-						rollbackErr := mgr.ReloadPluginConfig(rollbackCtx, "workflow", previousWorkflow)
-						cancel()
-						if rollbackErr != nil {
-							return fmt.Errorf("config: apply logging: %w (workflow rollback failed: %v)", err, rollbackErr)
-						}
-					}
-					return err
-				}
-			}
-			appliedWorkflowMu.Lock()
-			appliedWorkflow = workflowRaw
-			appliedHasWorkflow = workflowPresent
-			appliedWorkflowMu.Unlock()
-			return nil
-		},
-		ApplyConfig: func(previous, next *Config) error {
-			// 安全地累积脱敏值：轮换窗口内旧值与新值都不应出现在日志中。
-			secretRegistry.Add(next.SecretValues()...)
-			if egressDispatcher != nil && app.SecretOnlyEgressChange(previous, next) {
-				settings, err := next.EgressSettings()
-				if err != nil {
-					return err
-				}
-				if err := egressDispatcher.UpdateSecrets(settings); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
+		WriteValidate:     func(next *Config) error { return registry.ValidatePluginConfigs(next.Plugins) },
+		ApplyWithRollback: applier.ApplyWithRollback,
+		ApplyConfig:       applier.ApplyConfig,
 	})
 	if err != nil {
 		return err

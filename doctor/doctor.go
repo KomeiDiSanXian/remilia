@@ -117,6 +117,10 @@ type Input struct {
 	Now func() time.Time
 	// SecretCheck 由调用方投影密钥 provider/引用/加密诊断（#429）；nil 表示未接入。
 	SecretCheck func(ctx context.Context, online bool) SecretCheckResult
+	// SecretResolveErr 是 --online 模式下解析外部密钥引用失败的错误（#550）。
+	// 非 nil 时平台/媒体凭据探测不得使用未解析引用发起请求，而应报告明确的
+	// 密钥解析失败；离线模式不设置该字段。
+	SecretResolveErr error
 }
 
 // SecretCheckResult 是密钥 provider/引用/信封加密的诊断快照（不含密钥值）。

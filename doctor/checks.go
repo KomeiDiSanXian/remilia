@@ -899,19 +899,53 @@ func (s *session) checkPlugins(context.Context) Check {
 		if !ok {
 			continue
 		}
-		for _, dep := range manifest.Deps {
-			depManifest, ok := s.in.Registry.Manifest(dep)
+		required, optional, depErr := manifest.Dependencies()
+		if depErr != nil {
+			problems = append(problems, fmt.Sprintf("plugin %q has invalid dependency declaration: %v", name, depErr))
+			continue
+		}
+		for _, dep := range required {
+			depManifest, ok := s.in.Registry.Manifest(dep.Name)
 			if !ok {
-				problems = append(problems, fmt.Sprintf("plugin %q depends on unknown plugin %q", name, dep))
+				if dep.String() == dep.Name {
+					problems = append(problems, fmt.Sprintf("plugin %q depends on unknown plugin %q", name, dep.Name))
+				} else {
+					problems = append(problems, fmt.Sprintf("plugin %q depends on unknown plugin %q (dependency %q)", name, dep.Name, dep.String()))
+				}
 				continue
 			}
-			if disabled[dep] {
-				problems = append(problems, fmt.Sprintf("plugin %q depends on %q which is disabled", name, dep))
-			}
 			if !scopeAllows(manifest.Scope, depManifest.Scope) {
-				problems = append(problems, fmt.Sprintf("plugin %q (%s) cannot depend on %q (%s)", name, manifest.Scope, dep, depManifest.Scope))
+				problems = append(problems, fmt.Sprintf("plugin %q (%s) cannot depend on %q (%s)", name, manifest.Scope, dep.Name, depManifest.Scope))
+				continue
+			}
+			if disabled[dep.Name] {
+				problems = append(problems, fmt.Sprintf("plugin %q depends on %q which is disabled", name, dep.Name))
+				continue
+			}
+			if err := dep.SatisfiedBy(depManifest.Version); err != nil {
+				problems = append(problems, fmt.Sprintf("plugin %q dependency %q: %v", name, dep.String(), err))
 			}
 		}
+		for _, dep := range optional {
+			depManifest, ok := s.in.Registry.Manifest(dep.Name)
+			if !ok {
+				// 可选依赖缺失不阻塞启动（与 Host.Prepare/validateDeps 一致）。
+				continue
+			}
+			if !scopeAllows(manifest.Scope, depManifest.Scope) {
+				problems = append(problems, fmt.Sprintf("plugin %q (%s) cannot optionally depend on %q (%s)", name, manifest.Scope, dep.Name, depManifest.Scope))
+				continue
+			}
+			if disabled[dep.Name] {
+				continue
+			}
+			if err := dep.SatisfiedBy(depManifest.Version); err != nil {
+				problems = append(problems, fmt.Sprintf("plugin %q optional dependency %q: %v", name, dep.String(), err))
+			}
+		}
+	}
+	if cycle := requiredDependencyCycle(s.in.Registry, known, disabled); len(cycle) > 0 {
+		problems = append(problems, fmt.Sprintf("dependency cycle: %s", strings.Join(cycle, " -> ")))
 	}
 
 	// #361/#551：与 --check/启动一致，按插件声明的 ConfigSchema 校验配置；
@@ -991,6 +1025,60 @@ func (s *session) checkPluginInstallations(context.Context) Check {
 	check := passCheck("%d external plugin installations are healthy (%d managed, %d manual)", len(entries), healthy, manual)
 	check.Details = details
 	return check
+}
+
+// requiredDependencyCycle 按 Host.orderNames 的必选依赖规则检测启用插件的环：
+// 仅追踪已注册、未禁用且同 scope 的必选依赖边（可选依赖不构成硬环，#610）。
+func requiredDependencyCycle(registry *plugin.Registry, names []string, disabled map[string]bool) []string {
+	if registry == nil {
+		return nil
+	}
+	state := make(map[string]uint8, len(names))
+	stack := make([]string, 0, len(names))
+	var visit func(string) []string
+	visit = func(name string) []string {
+		switch state[name] {
+		case 2:
+			return nil
+		case 1:
+			start := 0
+			for i, item := range stack {
+				if item == name {
+					start = i
+					break
+				}
+			}
+			cycle := append([]string(nil), stack[start:]...)
+			return append(cycle, name)
+		}
+		state[name] = 1
+		stack = append(stack, name)
+		if manifest, ok := registry.Manifest(name); ok {
+			if required, _, err := manifest.Dependencies(); err == nil {
+				for _, dep := range required {
+					dm, ok := registry.Manifest(dep.Name)
+					if !ok || disabled[dep.Name] || dm.Scope != manifest.Scope {
+						continue
+					}
+					if cycle := visit(dep.Name); len(cycle) > 0 {
+						return cycle
+					}
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[name] = 2
+		return nil
+	}
+	for _, name := range names {
+		if disabled[name] {
+			continue
+		}
+		if cycle := visit(name); len(cycle) > 0 {
+			return cycle
+		}
+	}
+	return nil
 }
 
 // scopeAllows 与 plugin.Registry.validateDeps 的 scope 规则保持一致。

@@ -70,7 +70,7 @@ if err := reg.Register(hello.New); err != nil {
 | 字段 | 说明 |
 |---|---|
 | `APIVersion` | 固定 `v2` |
-| `Name` | 唯一插件名；配置键 `plugins.<name>` 用的就是它 |
+| `Name` | 唯一插件名；共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余字母/数字/`_`/`.`/`-`，禁止 `..`，保留 `trust`/`registry`）；配置键 `plugins.<name>` 用的就是它（#609） |
 | `Version` | 插件 semver，独立于 framework/distribution |
 | `Description` | 帮助/展示 |
 | `Scope` | `account` / `node` / `cluster` |

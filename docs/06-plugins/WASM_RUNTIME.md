@@ -452,7 +452,10 @@ Descriptor.Teardown / Plugin.Close（幂等）
   停止定时器，状态不会跨 reload 保留（state.Store 数据仍在）。
 - **Teardown/Close**：停止本实例定时器（`RemoveByPrefix(name+"/wasm-timer/")`）、
   清理 HTTP idle 连接、关闭 runtime；`*Plugin.Close` 幂等；超时关闭路径也会立即
-  停止定时器并释放 runtime。
+  停止定时器并释放 runtime。Host 的 Disable/Reload/Stop 会在调用 Teardown/Deactivate
+  前关闭该插件的 Bus 订阅并等待在途 handler 退出，旧实例不会在销毁后继续收到事件
+  （#608）；外部插件/Manifest 名称使用共享标识符规则（首字符 ASCII 字母/数字，仅
+  `A-Za-z0-9._-`，禁止 `..`，保留 `trust`/`registry`，#609）。
 - 直接嵌入：`wasm.New(ctx, path, manifest, opts)` 可传入 `Options` 直接提供
   config/state/scheduler/emitter/i18n/media/audit/account 等依赖；需要 engine
   matcher 或显式 Host 生命周期时使用 `Factory`/`Load` + `plugin.Host`。

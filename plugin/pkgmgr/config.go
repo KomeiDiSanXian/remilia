@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
 // 默认配置值。
@@ -203,7 +205,7 @@ func (s SourceConfig) validate() error {
 	if name == "" {
 		return errors.New("name is required")
 	}
-	if err := validateIdentifier(name); err != nil {
+	if err := plugin.ValidateIdentifier(name); err != nil {
 		return fmt.Errorf("name %q: %w", name, err)
 	}
 	switch strings.ToLower(strings.TrimSpace(s.Type)) {

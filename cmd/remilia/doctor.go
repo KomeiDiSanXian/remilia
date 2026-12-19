@@ -91,10 +91,29 @@ func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 		Account:          opts.Account,
 		Timeout:          opts.Timeout,
 	}
-	cfg, err := app.LoadConfigForDoctor(opts.ConfigPath)
-	if err != nil {
-		input.ConfigErr = err
-		return input
+	var cfg *Config
+	var err error
+	if opts.Online {
+		// #550：--online 必须使用在线配置加载路径解析外部密钥引用，避免把
+		// `secret:<provider>/...` 引用原文发送给平台/对象存储探测端点。
+		cfg, err = app.LoadConfigWithOptions(opts.ConfigPath, app.ParseOptions{})
+		if err != nil {
+			input.SecretResolveErr = err
+			// 保留离线投影以便其余静态检查继续执行并给出 secrets 诊断；
+			// 平台/媒体探测由 SecretResolveErr 阻止。
+			offlineCfg, offlineErr := app.LoadConfigForDoctor(opts.ConfigPath)
+			if offlineErr != nil {
+				input.ConfigErr = offlineErr
+				return input
+			}
+			cfg = offlineCfg
+		}
+	} else {
+		cfg, err = app.LoadConfigForDoctor(opts.ConfigPath)
+		if err != nil {
+			input.ConfigErr = err
+			return input
+		}
 	}
 	input.Config = projectDoctorConfig(cfg, opts.ConfigPath)
 	input.SecretCheck = func(ctx context.Context, online bool) doctor.SecretCheckResult {

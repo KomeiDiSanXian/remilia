@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // 内置生命周期事件的主题。
@@ -83,13 +82,15 @@ type Handler func(ctx context.Context, payload any) error
 // 语义：
 //   - 同一主题的订阅者按订阅顺序同步调用；Publish 返回时所有处理已完成；
 //   - 单个订阅者 panic 会被恢复为 error，并继续投递给后续订阅者；
-//   - 退订函数幂等、并发安全；退订后即使 Publish 已取到快照也不会再调用该订阅者；
+//   - 退订函数幂等、并发安全；退订后即使 Publish 已取到快照也不会再调用该订阅者
+//     （快照捕获后、真正投递前的 ctx 检查会与退订同步：#608）；
 //   - 主题为空、handler 为 nil 时订阅返回空操作，Publish 到未订阅主题返回 nil；
 //   - nil *Bus 是合法的空总线（Subscribe 返回空操作，Publish 返回 nil），
 //     因此插件可以在 ctx.Bus == nil 时安全调用。
 //
 // Host 会为每个插件派生带所有者前缀的视图（Bus.withOwner），插件 Teardown 时
-// Host 调用 closeOwner 一并退订该插件的全部订阅，避免悬挂订阅指向已销毁实例。
+// Host 调用 closeOwner 一并退订该插件的全部订阅并等待在途 handler 退出，避免
+// 悬挂订阅或旧 handler 在实例销毁后继续运行（#608）。
 type Bus struct {
 	core  *busCore
 	owner string
@@ -109,6 +110,9 @@ type busCore struct {
 	// closedEpochs 保存已封闭的 (owner, epoch)：之后通过这些 Bus 视图发起
 	// 的迟到订阅会被直接丢弃（#358）。
 	closedEpochs map[busEpochKey]struct{}
+	// active 记录正在执行 handler 的订阅；closeOwner/waitOwnerIdle 据此等待
+	// 在途 handler 退出（#608）。closed 与 active 均由 mu 保护。
+	active map[*busSubscription]int
 }
 
 type busSubscription struct {
@@ -116,7 +120,16 @@ type busSubscription struct {
 	owner  string
 	epoch  uint64
 	handle Handler
-	closed atomic.Bool
+	closed bool
+	// idle 在 active>0 时非 nil；active 归零时关闭并置 nil。
+	idle chan struct{}
+}
+
+type busInvocationKey struct{}
+
+type busInvocation struct {
+	sub    *busSubscription
+	parent *busInvocation
 }
 
 // NewBus 创建空事件总线。
@@ -124,6 +137,7 @@ func NewBus() *Bus {
 	return &Bus{core: &busCore{
 		subs:         make(map[string][]*busSubscription),
 		closedEpochs: make(map[busEpochKey]struct{}),
+		active:       make(map[*busSubscription]int),
 	}}
 }
 
@@ -153,7 +167,8 @@ func joinOwner(prefix, owner string) string {
 // Subscribe 订阅主题，返回幂等的退订函数。
 //
 // 同一主题的订阅者按订阅顺序接收事件。退订函数可以重复调用，也可以与 Publish
-// 并发调用；退订后不会再收到新的投递（已在执行的 handler 不受影响）。
+// 并发调用；退订后不会再收到新的投递（已在执行的 handler 不受影响），即使
+// Publish 已经取到了包含该订阅的快照。
 func (b *Bus) Subscribe(topic string, handle func(ctx context.Context, payload any) error) (unsubscribe func()) {
 	if b == nil || b.core == nil || handle == nil || topic == "" {
 		return func() {}
@@ -179,7 +194,8 @@ func (b *Bus) Subscribe(topic string, handle func(ctx context.Context, payload a
 // Publish 同步投递给主题的所有订阅者，按订阅顺序执行。
 //
 // 所有订阅者都会收到本次事件；处理错误与 panic 会聚合为 joined error 返回。
-// ctx 被取消时停止继续投递，并在返回错误中包含 ctx.Err()。
+// ctx 被取消时停止继续投递，并在返回错误中包含 ctx.Err()。订阅在快照捕获后
+// 被退订时，即使 ctx.Err() 阻塞后返回也不会再调用该 handler（#608）。
 func (b *Bus) Publish(ctx context.Context, topic string, payload any) error {
 	if b == nil || b.core == nil || topic == "" {
 		return nil
@@ -195,18 +211,66 @@ func (b *Bus) Publish(ctx context.Context, topic string, payload any) error {
 	}
 	var errs []error
 	for _, sub := range snapshot {
-		if sub.closed.Load() {
+		if b.core.isClosed(sub) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
-		if err := invokeHandler(sub, ctx, payload); err != nil {
+		if !b.core.beginInvoke(sub) {
+			continue
+		}
+		invokeCtx := withBusInvocation(ctx, sub)
+		err := func() error {
+			defer b.core.finishInvoke(sub)
+			return invokeHandler(sub, invokeCtx, payload)
+		}()
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (c *busCore) isClosed(sub *busSubscription) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return sub.closed
+}
+
+// beginInvoke 在 core 锁内再次检查 closed 并登记在途 handler；退订只会在
+// 此登记之后发生的调用才被视为“已开始”，因此快照捕获后被退订的订阅不会
+// 在退订返回后开始执行 handler（#608）。
+func (c *busCore) beginInvoke(sub *busSubscription) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sub.closed {
+		return false
+	}
+	if c.active == nil {
+		c.active = make(map[*busSubscription]int)
+	}
+	if c.active[sub] == 0 {
+		sub.idle = make(chan struct{})
+	}
+	c.active[sub]++
+	return true
+}
+
+func (c *busCore) finishInvoke(sub *busSubscription) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	remaining := c.active[sub] - 1
+	if remaining > 0 {
+		c.active[sub] = remaining
+		return
+	}
+	delete(c.active, sub)
+	if sub.idle != nil {
+		close(sub.idle)
+		sub.idle = nil
+	}
 }
 
 func invokeHandler(sub *busSubscription, ctx context.Context, payload any) (err error) {
@@ -221,12 +285,32 @@ func invokeHandler(sub *busSubscription, ctx context.Context, payload any) (err 
 	return nil
 }
 
-func (c *busCore) remove(sub *busSubscription) {
-	if !sub.closed.CompareAndSwap(false, true) {
-		return
+func withBusInvocation(ctx context.Context, sub *busSubscription) context.Context {
+	parent, _ := ctx.Value(busInvocationKey{}).(*busInvocation)
+	return context.WithValue(ctx, busInvocationKey{}, &busInvocation{sub: sub, parent: parent})
+}
+
+func currentBusInvocation(ctx context.Context, sub *busSubscription) bool {
+	if ctx == nil {
+		return false
 	}
+	inv, _ := ctx.Value(busInvocationKey{}).(*busInvocation)
+	for inv != nil {
+		if inv.sub == sub {
+			return true
+		}
+		inv = inv.parent
+	}
+	return false
+}
+
+func (c *busCore) remove(sub *busSubscription) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	sub.closed = true
 	list := c.subs[sub.topic]
 	for i, item := range list {
 		if item != sub {
@@ -245,16 +329,21 @@ func (c *busCore) remove(sub *busSubscription) {
 }
 
 // closeOwner 退订某个所有者（含其子所有者）的全部订阅，返回退订数量。
-// owner 相对于当前 Bus 视图的所有者前缀解析。
+// owner 相对于当前 Bus 视图的所有者前缀解析。在途 handler 不受影响；
+// Host teardown 使用 closeOwner + waitOwnerIdle 确保旧 handler 在实例销毁前退出。
 func (b *Bus) closeOwner(owner string) int {
 	if b == nil || b.core == nil || owner == "" {
 		return 0
 	}
 	owner = joinOwner(b.owner, owner)
-	prefix := owner + "/"
 	c := b.core
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.closeOwnerLocked(owner)
+}
+
+func (c *busCore) closeOwnerLocked(owner string) int {
+	prefix := owner + "/"
 	removed := 0
 	for topic, list := range c.subs {
 		kept := make([]*busSubscription, 0, len(list))
@@ -263,7 +352,8 @@ func (b *Bus) closeOwner(owner string) int {
 				kept = append(kept, sub)
 				continue
 			}
-			if sub.closed.CompareAndSwap(false, true) {
+			if !sub.closed {
+				sub.closed = true
 				removed++
 			}
 		}
@@ -274,6 +364,56 @@ func (b *Bus) closeOwner(owner string) int {
 		}
 	}
 	return removed
+}
+
+// waitOwnerIdle 等待某个所有者（含子所有者/历史代次，即使订阅已从表中移除）
+// 的在途 handler 全部退出。ctx 取消时返回 ctx.Err()（#608）。
+//
+// 若调用栈本身处于该订阅的 handler 回调中（handler 同步触发 Host 停用），
+// 会跳过对当前调用链上订阅的等待，避免自死锁。
+func (b *Bus) waitOwnerIdle(ctx context.Context, owner string) error {
+	if b == nil || b.core == nil || owner == "" {
+		return nil
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	type waiter struct {
+		sub  *busSubscription
+		idle <-chan struct{}
+	}
+	c.mu.Lock()
+	var candidates []waiter
+	for sub := range c.active {
+		if busOwnerMatches(sub.owner, fullOwner) && sub.idle != nil {
+			candidates = append(candidates, waiter{sub: sub, idle: sub.idle})
+		}
+	}
+	c.mu.Unlock()
+	waits := make([]<-chan struct{}, 0, len(candidates))
+	for _, candidate := range candidates {
+		if currentBusInvocation(ctx, candidate.sub) {
+			continue
+		}
+		waits = append(waits, candidate.idle)
+	}
+	if len(waits) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, ch := range waits {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func busOwnerMatches(owner, fullOwner string) bool {
+	return owner == fullOwner || strings.HasPrefix(owner, fullOwner+"/")
 }
 
 // closeOwnerEpoch 封闭某个所有者指定代的订阅视图并退订该代已有订阅（#358）。
@@ -302,7 +442,8 @@ func (b *Bus) closeOwnerEpoch(owner string, epoch uint64) int {
 				kept = append(kept, sub)
 				continue
 			}
-			if sub.closed.CompareAndSwap(false, true) {
+			if !sub.closed {
+				sub.closed = true
 				removed++
 			}
 		}

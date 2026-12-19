@@ -50,11 +50,11 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 | `lease-backend` | 是 | 是 | file 目录可写且支持独占锁；redis `PING`；etcd 只读 `Get`；k8s 只检测 in-cluster 标记 |
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
-| `media-backend` | 是 | 是 | 媒体缓存关闭时 skip；local 通过；object 离线只校验配置（不联网），`--online` 执行只读 `HEAD bucket` 连通性/凭据探测；不输出 endpoint/凭据 |
+| `media-backend` | 是 | 是 | 媒体缓存关闭时 skip；local 通过；object 离线只校验配置（不联网），`--online` 先解析外部密钥引用再执行只读 `HEAD bucket` 连通性/凭据探测；密钥解析失败不访问 endpoint；不输出 endpoint/凭据 |
 | `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` 或至少一个 `admin.tokens` |
-| `secrets` | 仅配置了密钥引用/provider/加密时 | 是 | 校验 provider 静态配置、本地 env/file 引用缺失/过期、provider 连通性（`--online` 才联网）与信封加密密钥（key id/解码/active）就绪；离线模式跳过外部 provider 网络检查并提示 `--online`；报告不包含任何密钥值。仅设置 `secrets.timeout` 不会追加此行 |
-| `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info` |
-| `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用，并按插件声明的 `ConfigSchema` 校验配置（类型/必填/枚举/未知键等，与 `--check`/启动一致；不执行插件 Setup） |
+| `secrets` | 仅配置了密钥引用/provider/加密时 | 是 | 校验 provider 静态配置、本地 env/file 引用缺失/过期、provider 连通性（`--online` 才联网）与信封加密密钥（key id/解码/active）就绪；离线模式跳过外部 provider 网络检查并提示 `--online`；`--online` 在平台/媒体探测前解析全部外部引用；报告不包含任何密钥值。仅设置 `secrets.timeout` 不会追加此行 |
+| `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info`；`--online` 外部密钥解析失败时直接失败并跳过所有平台请求（#550） |
+| `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖声明（`name@constraint` 版本约束、必选缺失/禁用、scope、必选依赖环与可选依赖缺失/禁用语义，与 Host 启动校验一致；#610），并按插件声明的 `ConfigSchema` 校验配置（类型/必填/枚举/未知键等，与 `--check`/启动一致；不执行插件 Setup） |
 | `plugin-installations` | 是 | 是 | 只读报告 `external_plugins`/包管理器安装健康：配置/lockfile/制品哈希/manifest 副本/签名漂移与挂起事务（`fail`），手工条目无信任策略时标 `manual`；不执行 guest 代码、不恢复事务 |
 | `clock-skew` | 是 | 是 | 配置了 Redis 时比较 Redis `TIME` 与本机时钟，超过 ±5s 判 fail；未配置 Redis 时 skip |
 
@@ -91,7 +91,13 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 
 ## 在线模式与实时账号安全
 
-默认离线模式完全不联网，可在运行中的账号旁边安全执行。`--online` 只做身份/连通性读取：
+默认离线模式完全不联网，可在运行中的账号旁边安全执行。`--online` 先通过在线配置加载
+路径解析所有 `secret:<provider>/<name>` 引用（遵循 `secrets.timeout`），再探测平台凭据
+与媒体对象存储；外部 provider 拒绝/超时/缺失时 `secrets` 与相应凭据检查报告明确的
+密钥解析失败，不向平台或对象存储发送含引用路径的请求（#550）。所有解析值只进入
+报告脱敏集合，不会出现在 JSON/文本输出中。离线模式不访问任何外部 provider。
+
+`--online` 只做身份/连通性读取：
 
 | 平台 | 探测 | 实时账号 |
 |---|---|---|

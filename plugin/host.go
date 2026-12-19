@@ -365,10 +365,11 @@ func (h *Host) closeBusEpoch(name string, epoch uint64) {
 	h.bus.closeOwnerEpoch(name, epoch)
 }
 
-// closePluginBus 移除插件全部 Host 归属订阅并永久封闭其历史代次（#358）。
-func (h *Host) closePluginBus(name string) {
+// closePluginBus 移除插件全部 Host 归属订阅、永久封闭其历史代次，并等待
+// 已在途的旧 handler 退出（#358/#608）。
+func (h *Host) closePluginBus(ctx context.Context, name string) error {
 	if h == nil || h.bus == nil {
-		return
+		return nil
 	}
 	h.bus.closeOwner(name)
 	h.mu.Lock()
@@ -377,6 +378,10 @@ func (h *Host) closePluginBus(name string) {
 	for _, epoch := range epochs {
 		h.bus.closeOwnerEpoch(name, epoch)
 	}
+	if err := h.bus.waitOwnerIdle(ctx, name); err != nil {
+		return fmt.Errorf("plugin: wait bus handlers for %q: %w", name, err)
+	}
+	return nil
 }
 
 func cloneBoolMap(src map[string]bool) map[string]bool {
@@ -1045,7 +1050,9 @@ func (h *Host) deactivateActive(ctx context.Context) {
 	active := append([]string(nil), h.active...)
 	h.mu.Unlock()
 	for _, name := range slices.Backward(active) {
-
+		if err := h.closePluginBus(ctx, name); err != nil && h.cfg.Logger != nil {
+			h.cfg.Logger.Warn("plugin: close bus before deactivate failed", "plugin", name, "error", err)
+		}
 		d := h.descs[name]
 		if d != nil && d.Deactivate != nil {
 			_ = d.Deactivate(h.contextFor(ctx, name))
@@ -1091,7 +1098,9 @@ func (h *Host) Stop(ctx context.Context) error {
 
 	var errs []error
 	for _, name := range slices.Backward(active) {
-
+		if err := h.closePluginBus(ctx, name); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: close bus %q: %w", name, err))
+		}
 		d := h.descs[name]
 		if d == nil || d.Deactivate == nil {
 			continue
@@ -1115,6 +1124,11 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 	for _, name := range slices.Backward(order) {
 		// #426：先撤销指标/健康检查/路由，再调用 Teardown，避免拆除期间继续命中。
 		h.removeExtensionSession(name)
+		// #608：在调用插件 Teardown 之前关闭并等待 Bus 旧 handler 退出，
+		// 防止实例销毁后旧 handler 继续访问插件资源。
+		if err := h.closePluginBus(ctx, name); err != nil {
+			errs = append(errs, err)
+		}
 		d := h.descs[name]
 		if d != nil && d.Teardown != nil {
 			if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
@@ -1136,7 +1150,6 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 		// 否则重新启动会叠加旧 handler / 定时任务或继续收到事件。
 		h.invalidateSetup(name)
 		h.removeSchedulerJobs(name)
-		h.closePluginBus(name)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -2169,15 +2182,19 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 }
 
 func (h *Host) teardownOne(ctx context.Context, name string) error {
+	var errs []error
 	// #426：在 Deactivate/Teardown 之前立即撤销扩展注册，保证拆除后不再命中。
 	h.removeExtensionSession(name)
+	// #608：先关闭该插件的 Bus 订阅并等待在途 handler，再执行 Deactivate/Teardown。
+	if err := h.closePluginBus(ctx, name); err != nil {
+		errs = append(errs, err)
+	}
 	h.mu.Lock()
 	d := h.descs[name]
 	inst := h.instances[name]
 	active := slices.Contains(h.active, name)
 	h.mu.Unlock()
 	h.removeSchedulerJobs(name)
-	var errs []error
 	if d != nil && active && d.Deactivate != nil {
 		if err := d.Deactivate(h.contextFor(ctx, name)); err != nil {
 			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
@@ -2196,7 +2213,6 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 	h.clearPluginAuthorizer(inst)
 	// #358：关闭注册代次并移除 matcher；同时封闭全部历史 Bus 代次。
 	h.invalidateSetup(name)
-	h.closePluginBus(name)
 	h.mu.Lock()
 	delete(h.instances, name)
 	delete(h.descs, name)

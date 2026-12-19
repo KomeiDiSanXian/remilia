@@ -21,7 +21,9 @@ type Manifest struct {
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+
+依赖校验与 doctor/`Host.Prepare` 一致（#610）：`Deps` 必选依赖缺失、同 scope 禁用、scope 方向非法、版本约束不满足或必选依赖成环导致启动失败；`OptionalDeps` 缺失或被禁用允许启动，但存在且同 scope 时版本约束/scope 仍被校验。`remilia doctor --online` 先解析外部密钥引用再探测平台/对象存储，解析失败时不发送探测请求（#550）。
 
 能力类型与解析：
 
@@ -79,6 +81,10 @@ type Factory func() *Descriptor
 ```
 
 - `Setup` 返回插件实例（`any`），可被其他插件通过依赖解析使用。
+- `Bus` 订阅按订阅顺序同步投递；退订函数幂等且并发安全，退订/`closeOwner` 返回后即使
+  `Publish` 已捕获快照也不会再调用该订阅的 handler（#608）。Host 在 `Disable`/`Reload`/
+  `Stop` 的 `Teardown`/`Deactivate` 前关闭并等待在途 Bus handler 退出，避免旧实例销毁后
+  继续收到事件；handler 内同步退订自身或触发 Host 停用不会自锁。
 - `Setup` 在 standby 也会执行；`Activate` 只在拿到租约后执行。
 - `Factory` 每次返回新 Descriptor；不得捕获共享可变状态。
 - `ConfigSchema` 非空时，Host 在 `Setup` 前用 `plugin.ValidateConfig` 校验 `plugins.<name>`（未知键/类型/必填），并把填好默认值的新 map 放入 `Context.Config`；`plugins.<name>.enabled` 是保留键。

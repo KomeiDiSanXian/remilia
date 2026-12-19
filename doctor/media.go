@@ -59,6 +59,12 @@ func (s *session) checkMediaBackend(ctx context.Context) Check {
 		check.Details = details
 		return check
 	}
+	if s.in.SecretResolveErr != nil {
+		check := failCheck("media object backend credentials were not probed: external secret resolution failed: %v", s.in.SecretResolveErr)
+		check.Hint = "fix the secret provider/reference reported by the secrets check; no media endpoint request was sent"
+		check.Details = details
+		return check
+	}
 	cfg.HTTPClient = s.client
 	backend, err := media.NewS3Backend(cfg)
 	if err != nil {
