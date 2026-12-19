@@ -1,5 +1,7 @@
 package app
 
+// 回归 #549：重启专属配置段（scheduler/replay/version 等）在 config diff 与 reload/write API 中完整分类报告。
+
 import (
 	"bytes"
 	"reflect"
