@@ -1,5 +1,7 @@
 package benchmetrics
 
+// 回归/基线 #642：性能审计负载、对等回放与持久化基准的确定性测试。
+
 import (
 	"sync"
 	"testing"

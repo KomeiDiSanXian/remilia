@@ -1,5 +1,7 @@
 package loadtest
 
+// 回归/基线 #640, #641：性能审计负载、对等回放与持久化基准的确定性测试。
+
 import (
 	"context"
 	"os"
