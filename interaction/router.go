@@ -80,12 +80,17 @@ type Router struct {
 // NewRouter 创建 Router。
 func NewRouter(opts Options) *Router {
 	registry := opts.Registry
-	if registry == nil {
-		registry = NewRegistry(opts.Store)
-	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
+	}
+	if registry == nil {
+		registry = NewRegistry(opts.Store)
+		if opts.Now != nil {
+			// Router 以注入时钟计算 Record.Expires，内部 Registry 必须使用同一时钟，
+			// 否则持久化 TTL 校验会与真实时间比较而提前过期（#624）。
+			registry.SetClock(now)
+		}
 	}
 	log := opts.Logger
 	if log == nil {
