@@ -131,6 +131,15 @@ type Outbox struct {
 	epoch   atomic.Uint64
 	epochOK atomic.Bool
 
+	// stateMu 保护 Start/Enqueue/Close 的状态转换：Close 一旦开始，新的
+	// Start/Enqueue 立即被拒绝；清理协程等待在途 Enqueue 与 worker 全部退出后
+	// 再关闭自建 client（#534）。closeDone 在首次 Close 时初始化并最终关闭。
+	stateMu   sync.Mutex
+	closing   bool
+	closeDone chan struct{}
+	closeErr  error
+	enqWG     sync.WaitGroup
+
 	wake    chan struct{}
 	shardCh chan dispatchJob
 	wg      sync.WaitGroup
@@ -147,6 +156,9 @@ type Outbox struct {
 	// beforeRenew 是测试钩子：每次 renewTurn 前调用（同包测试用于确定性
 	// 模拟 turn 被抢占后的 TurnLost 计数），生产路径为 nil。
 	beforeRenew func(shard, token string)
+	// onCloseWait 是测试钩子：每次 Close 开始等待清理完成前调用（同包测试
+	// 用于确定性验证重复 Close 不会提前返回），生产路径为 nil。
+	onCloseWait func()
 
 	counters counters
 }
@@ -284,14 +296,25 @@ func (o *Outbox) Start(ctx context.Context) error {
 	if !o.epochOK.Load() {
 		return errors.New("redisoutbox: SetEpoch must be called before Start")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	o.stateMu.Lock()
+	if o.closing {
+		o.stateMu.Unlock()
+		return effect.ErrOutboxClosed
+	}
 	if !o.started.CompareAndSwap(false, true) {
+		o.stateMu.Unlock()
 		return ErrAlreadyStarted
 	}
 	o.ctx, o.cancel = context.WithCancel(ctx)
-	o.wg.Add(1)
+	// 在 stateMu 内完成 wg.Add，保证 Close 的清理协程不会与 Add 竞态。
+	o.wg.Add(1 + o.cfg.Workers)
+	o.stateMu.Unlock()
+
 	go o.dispatchLoop()
 	for i := 0; i < o.cfg.Workers; i++ {
-		o.wg.Add(1)
 		go o.worker()
 	}
 	if err := o.GC(o.ctx); err != nil && o.cfg.OnError != nil {
@@ -305,8 +328,21 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 	if o.closed.Load() {
 		return effect.ErrOutboxClosed
 	}
+	o.stateMu.Lock()
+	if o.closing {
+		o.stateMu.Unlock()
+		return effect.ErrOutboxClosed
+	}
 	if !o.started.Load() {
+		o.stateMu.Unlock()
 		return ErrNotStarted
+	}
+	o.enqWG.Add(1)
+	o.stateMu.Unlock()
+	defer o.enqWG.Done()
+
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	dedup := e.DedupKey
 	if dedup == "" {
@@ -471,27 +507,85 @@ func valueString(v any) string {
 }
 
 // Close 停止发送并关闭自建 client；未发送效果留给下一个 owner。
+//
+// #534：Close 是终止操作且可重复调用。首次调用立即拒绝新的 Start/Enqueue，
+// 取消运行 ctx，并启动唯一的清理协程：等待在途 Enqueue/worker 退出后关闭
+// 自建 client。ctx 只决定本次调用等待多久：超时返回 ctx 错误但清理继续；
+// 重复调用会等待同一个终态，资源仍打开时不会返回成功。
 func (o *Outbox) Close(ctx context.Context) error {
-	if o.closed.Swap(true) {
-		return nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if o.cancel != nil {
-		o.cancel()
+	o.stateMu.Lock()
+	reentrant := o.closing
+	var done chan struct{}
+	if o.closing {
+		done = o.closeDone
+	} else {
+		o.closing = true
+		o.closed.Store(true)
+		if o.cancel != nil {
+			o.cancel()
+		}
+		o.closeDone = make(chan struct{})
+		done = o.closeDone
+		go o.closeCleanup(done)
 	}
-	done := make(chan struct{})
-	go func() {
-		o.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
+	o.stateMu.Unlock()
+
+	if hook := o.onCloseWait; hook != nil {
+		hook()
+	}
+	if reentrant {
+		// 重复调用必须等到首次清理真正完成，不能对仍在运行的 client/worker
+		// 报告成功；返回终态错误，否则反映本次调用 ctx 是否已过期。
+		<-done
+		err := o.closeResult()
+		if err != nil {
+			return err
+		}
 		return ctx.Err()
 	}
-	if o.owns {
-		return o.client.Close()
+	select {
+	case <-done:
+		if err := o.closeResult(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	case <-ctx.Done():
+		// 若清理刚好完成，优先返回终态结果。
+		select {
+		case <-done:
+			if err := o.closeResult(); err != nil {
+				return err
+			}
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
-	return nil
+}
+
+// closeCleanup 是唯一清理协程：等待在途 Enqueue 与全部 worker 退出后关闭
+// 自建 client 并发布终态（#534）。
+func (o *Outbox) closeCleanup(done chan struct{}) {
+	o.enqWG.Wait()
+	o.wg.Wait()
+	var err error
+	if o.owns && o.client != nil {
+		err = o.client.Close()
+	}
+	o.stateMu.Lock()
+	o.closeErr = err
+	o.stateMu.Unlock()
+	close(done)
+}
+
+// closeResult 返回清理协程记录的终态错误。
+func (o *Outbox) closeResult() error {
+	o.stateMu.Lock()
+	defer o.stateMu.Unlock()
+	return o.closeErr
 }
 
 // Stats 返回计数快照。
