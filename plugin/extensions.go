@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -809,6 +810,7 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 	if config == nil {
 		config = h.cfg.Config[name]
 	}
+	desc := h.descs[name]
 	accountRef := identity.AccountRef{}
 	account := ""
 	if h.cfg.Scope == ScopeAccount && h.cfg.Account != nil {
@@ -816,6 +818,13 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 		account = accountRef.Key()
 	}
 	h.mu.Unlock()
+	var schema []ConfigField
+	if h.cfg.Registry != nil {
+		schema, _ = h.cfg.Registry.ConfigSchema(name)
+	}
+	if len(schema) == 0 && desc != nil {
+		schema = desc.ConfigSchema
+	}
 
 	key := extensionOwnerKey(h.hostID, name)
 	healthToken := h.extensions.nextSessionID()
@@ -835,7 +844,7 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 		account:      account,
 		accountRef:   accountRef,
 		generation:   generation,
-		secrets:      configSecrets(config),
+		secrets:      configSecrets(config, schema),
 		metrics:      make(map[string]MetricFamily),
 		addedMetrics: make(map[string]bool),
 		checks:       make(map[string]DoctorCheck),
@@ -1350,27 +1359,153 @@ func isSensitiveKey(key string) bool {
 
 // ConfigSecrets 从插件配置 map 中提取可能为凭据的字符串值（用于输出脱敏）。
 // 返回排序去重后的结果；短于 4 字节的值不会被当作 secret，避免误伤普通文本。
+//
+// 该函数只做键名启发式判断（secret/token/password/...）。已知 ConfigSchema 的
+// 调用方应使用 ConfigSecretsWithSchema / ConfigSchemaSecrets，以覆盖任意键名下
+// 声明为 ConfigTypeSecret 或 Secret:true 的字段值（#606）。
 func ConfigSecrets(root map[string]any) []string {
 	if len(root) == 0 {
 		return nil
 	}
 	found := make(map[string]struct{})
-	var walk func(value any, sensitive bool, depth int)
-	add := func(v string) {
-		v = strings.TrimSpace(v)
-		if len(v) < 4 {
-			return
-		}
-		found[v] = struct{}{}
-		for _, prefix := range []string{"bearer ", "basic ", "token "} {
-			if len(v) > len(prefix) && strings.EqualFold(v[:len(prefix)], prefix) {
-				rest := strings.TrimSpace(v[len(prefix):])
-				if len(rest) >= 4 {
-					found[rest] = struct{}{}
-				}
+	collectHeuristicConfigSecrets(root, found)
+	return sortedSecretStrings(found)
+}
+
+// ConfigSchemaSecrets 收集 ConfigSchema 中声明为 secret（ConfigTypeSecret 或
+// Secret:true）的字段值；任意键名、空值/非字符串值都安全处理。返回排序去重结果。
+func ConfigSchemaSecrets(root map[string]any, schema []ConfigField) []string {
+	if len(root) == 0 || len(schema) == 0 {
+		return nil
+	}
+	found := make(map[string]struct{})
+	collectSchemaSecretValues(root, schema, found)
+	return sortedSecretStrings(found)
+}
+
+// ConfigSecretsWithSchema 合并 ConfigSchema 声明的 secret 字段值与键名启发式结果。
+// Schema 声明的 secret 值不经过“短于 4 字节忽略”的启发式过滤（仅跳过空值），
+// 确保任意非空声明秘密都会被控制面/扩展输出脱敏。
+func ConfigSecretsWithSchema(root map[string]any, schema []ConfigField) []string {
+	if len(root) == 0 {
+		return nil
+	}
+	found := make(map[string]struct{})
+	collectSchemaSecretValues(root, schema, found)
+	collectHeuristicConfigSecrets(root, found)
+	return sortedSecretStrings(found)
+}
+
+func sortedSecretStrings(found map[string]struct{}) []string {
+	if len(found) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(found))
+	for secret := range found {
+		out = append(out, secret)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func addConfigSecretString(value string, found map[string]struct{}, minLen int) {
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) < minLen {
+		return
+	}
+	found[trimmed] = struct{}{}
+	for _, prefix := range []string{"bearer ", "basic ", "token "} {
+		if len(trimmed) > len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			rest := strings.TrimSpace(trimmed[len(prefix):])
+			if len(rest) >= minLen {
+				found[rest] = struct{}{}
 			}
 		}
 	}
+}
+
+func addConfigSecretScalar(value any, found map[string]struct{}) {
+	switch v := value.(type) {
+	case nil:
+		return
+	case string:
+		addConfigSecretString(v, found, 1)
+	case time.Duration:
+		addConfigSecretString(v.String(), found, 1)
+	case bool:
+		addConfigSecretString(strconv.FormatBool(v), found, 1)
+	case float64:
+		addConfigSecretString(strconv.FormatFloat(v, 'g', -1, 64), found, 1)
+	case float32:
+		addConfigSecretString(strconv.FormatFloat(float64(v), 'g', -1, 32), found, 1)
+	case int:
+		addConfigSecretString(strconv.Itoa(v), found, 1)
+	case int8:
+		addConfigSecretString(strconv.FormatInt(int64(v), 10), found, 1)
+	case int16:
+		addConfigSecretString(strconv.FormatInt(int64(v), 10), found, 1)
+	case int32:
+		addConfigSecretString(strconv.FormatInt(int64(v), 10), found, 1)
+	case int64:
+		addConfigSecretString(strconv.FormatInt(v, 10), found, 1)
+	case uint:
+		addConfigSecretString(strconv.FormatUint(uint64(v), 10), found, 1)
+	case uint8:
+		addConfigSecretString(strconv.FormatUint(uint64(v), 10), found, 1)
+	case uint16:
+		addConfigSecretString(strconv.FormatUint(uint64(v), 10), found, 1)
+	case uint32:
+		addConfigSecretString(strconv.FormatUint(uint64(v), 10), found, 1)
+	case uint64:
+		addConfigSecretString(strconv.FormatUint(v, 10), found, 1)
+	}
+}
+
+// collectSchemaSecretValues 按 schema 的声明字段提取 secret 值；对 nil、空字符串、
+// 空白值安全跳过，并支持标量及列表/嵌套结构中的标量叶子（有界深度）。
+func collectSchemaSecretValues(root map[string]any, schema []ConfigField, found map[string]struct{}) {
+	if len(root) == 0 || len(schema) == 0 || len(found) > 4096 {
+		return
+	}
+	for _, field := range schema {
+		if !field.IsSecret() {
+			continue
+		}
+		value, ok := root[field.Key]
+		if !ok || value == nil {
+			continue
+		}
+		var walk func(any, int)
+		walk = func(v any, depth int) {
+			if v == nil || depth > 8 || len(found) > 4096 {
+				return
+			}
+			switch typed := v.(type) {
+			case []string:
+				for _, item := range typed {
+					addConfigSecretScalar(item, found)
+				}
+			case []any:
+				for _, item := range typed {
+					walk(item, depth+1)
+				}
+			case map[string]any:
+				for _, item := range typed {
+					walk(item, depth+1)
+				}
+			default:
+				addConfigSecretScalar(typed, found)
+			}
+		}
+		walk(value, 0)
+	}
+}
+
+func collectHeuristicConfigSecrets(root map[string]any, found map[string]struct{}) {
+	add := func(v string) {
+		addConfigSecretString(v, found, 4)
+	}
+	var walk func(value any, sensitive bool, depth int)
 	walk = func(value any, sensitive bool, depth int) {
 		if depth > 8 || value == nil {
 			return
@@ -1401,16 +1536,17 @@ func ConfigSecrets(root map[string]any) []string {
 	for k, v := range root {
 		walk(v, isSensitiveKey(k), 0)
 	}
-	out := make([]string, 0, len(found))
-	for secret := range found {
-		out = append(out, secret)
-	}
-	sort.Strings(out)
-	return out
 }
 
-func configSecrets(config map[string]any) []string {
-	return ConfigSecrets(config)
+func configSecrets(config map[string]any, schema ...[]ConfigField) []string {
+	var fields []ConfigField
+	if len(schema) > 0 {
+		fields = schema[0]
+	}
+	if len(fields) == 0 {
+		return ConfigSecrets(config)
+	}
+	return ConfigSecretsWithSchema(config, fields)
 }
 
 func truncateText(s string, maxBytes int) string {

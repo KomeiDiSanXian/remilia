@@ -185,7 +185,7 @@ func TestAIApprovalFlowApproveDenyReplayAndAuditShape(t *testing.T) {
 		t.Fatalf("pending audit leaked args or extra meta: %+v", pendingAudits[0])
 	}
 
-	// 交互 token 记录持久化在既有 interaction namespace：单次、绑定 user/chat、TTL、无秘密参数。
+	// 交互 token 记录持久化在既有 interaction namespace：单次、绑定 user/chat、TTL、不含秘密参数。
 	items, err := store.List(ctx, interaction.Namespace, "token:", 10)
 	if err != nil || len(items) == 0 {
 		t.Fatalf("interaction token state = (%+v, %v)", items, err)
@@ -210,7 +210,8 @@ func TestAIApprovalFlowApproveDenyReplayAndAuditShape(t *testing.T) {
 	if wantExpire := now.Add(5 * time.Minute); !approveRec.Expires.Equal(wantExpire) {
 		t.Fatalf("approve expires = %v, want %v", approveRec.Expires, wantExpire)
 	}
-	// 整个 state 中没有出现秘密参数（审批不持久化参数）。
+	// token 记录不含秘密参数；待审批请求状态独立保存在 interaction namespace 的
+	// approval:<request_key>（可恢复审批，#559），终态清空参数。
 	for _, ns := range []string{"approval", "ai.approval"} {
 		if keys, err := store.List(ctx, ns, "", 10); err == nil && len(keys) > 0 {
 			t.Fatalf("unexpected approval state namespace %q: %+v", ns, keys)
@@ -762,7 +763,7 @@ func TestAIApprovalCancellationBeforePromptEmitAndRestartStorage(t *testing.T) {
 		}
 	})
 
-	t.Run("restart loses in-memory approval handler safely and expiry stays rejected", func(t *testing.T) {
+	t.Run("restart resumes persisted approval once and expiry stays rejected", func(t *testing.T) {
 		store := state.NewMemory()
 		now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 		var nowMu sync.Mutex
@@ -785,20 +786,49 @@ func TestAIApprovalCancellationBeforePromptEmitAndRestartStorage(t *testing.T) {
 			"provider": "echo", "stream": false, "max_tool_rounds": 2,
 			"tools": map[string]any{"approval": map[string]any{"ttl": "5m"}},
 		}, aiToolHostOptions{extras: []plugin.Factory{approvalTestFactory(func() { calls2.Add(1) })}, store: store, now: nowFn})
+		var auditMu sync.Mutex
 		var audits2 []plugin.AuditRecord
-		p2.audit = func(rec plugin.AuditRecord) { audits2 = append(audits2, rec) }
-		// 重启后旧 token 存在持久化记录但没有 handler：不执行旧 handler、不崩溃。
+		p2.audit = func(rec plugin.AuditRecord) {
+			auditMu.Lock()
+			audits2 = append(audits2, rec)
+			auditMu.Unlock()
+		}
+		takeAudits2 := func() []plugin.AuditRecord {
+			auditMu.Lock()
+			defer auditMu.Unlock()
+			out := append([]plugin.AuditRecord(nil), audits2...)
+			audits2 = nil
+			return out
+		}
+		// 重启后持久化描述符重建 handler：旧 token 仍由新实例执行一次。
 		em2.reset()
 		processEvent(t, eng2, em2, aiInteractionEvent("restart-click", "g", "u", oldToken))
-		if calls1.Load() != 0 || calls2.Load() != 0 {
-			t.Fatalf("old token executed handler after restart: calls1=%d calls2=%d", calls1.Load(), calls2.Load())
+		if calls1.Load() != 0 || calls2.Load() != 1 {
+			t.Fatalf("restart token calls1=%d calls2=%d, want 0/1", calls1.Load(), calls2.Load())
+		}
+		if !strings.Contains(em2.text(), "approved-result") {
+			t.Fatalf("restart approval reply = %q", em2.text())
+		}
+		restartAudits := takeAudits2()
+		if len(restartAudits) != 1 || restartAudits[0].Meta["status"] != "ok" {
+			t.Fatalf("restart approval audits = %+v", restartAudits)
+		}
+		// 同一 token 再点击：单次消费拒绝、不执行，审计 approval_replayed。
+		em2.reset()
+		processEvent(t, eng2, em2, aiInteractionEvent("restart-replay-click", "g", "u", oldToken))
+		if calls2.Load() != 1 {
+			t.Fatalf("replayed restart token calls2 = %d, want 1", calls2.Load())
+		}
+		replayAudits := takeAudits2()
+		if len(replayAudits) != 1 || replayAudits[0].Meta["status"] != "approval_replayed" {
+			t.Fatalf("restart replay audits = %+v", replayAudits)
 		}
 		// 推进过期时间后再次点击仍安全拒绝。
 		nowMu.Lock()
 		now = now.Add(10 * time.Minute)
 		nowMu.Unlock()
 		processEvent(t, eng2, em2, aiInteractionEvent("restart-expired-click", "g", "u", oldToken))
-		if calls1.Load() != 0 || calls2.Load() != 0 {
+		if calls1.Load() != 0 || calls2.Load() != 1 {
 			t.Fatalf("expired old token executed handler after restart: calls1=%d calls2=%d", calls1.Load(), calls2.Load())
 		}
 		// 重启后的新审批仍可正常完成。
@@ -809,10 +839,9 @@ func TestAIApprovalCancellationBeforePromptEmitAndRestartStorage(t *testing.T) {
 		newToken, _, _ := takeApprovalPrompt(t, em2)
 		em2.reset()
 		processEvent(t, eng2, em2, aiInteractionEvent("restart-new-click", "g", "u", newToken))
-		if calls2.Load() != 1 {
-			t.Fatalf("new approval after restart calls = %d, want 1", calls2.Load())
+		if calls2.Load() != 2 {
+			t.Fatalf("new approval after restart calls = %d, want 2", calls2.Load())
 		}
-		_ = audits2
 	})
 }
 

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -35,6 +37,10 @@ type Options struct {
 	Store state.Store
 	// Registry 可复用已有注册表；nil 时按 Store 创建。
 	Registry *Registry
+	// Engine 可选地提供跨 Router 生命周期共享的可恢复 handler kind 解析工厂（#559）。
+	Engine *engine.Engine
+	// FSM 是 AwaitChoice 持久化 token 跨重启重建 handler 时使用的会话管理器（#559）。
+	FSM *fsm.Manager
 	// Logger 是诊断日志器；nil 时丢弃日志。
 	Logger *slog.Logger
 	// Tenant/Platform/Account 是账号标识，写入记录用于审计。
@@ -61,6 +67,8 @@ type handlerEntry struct {
 // 重启后不会自动恢复；记录本身仍然保留。
 type Router struct {
 	registry *Registry
+	engine   *engine.Engine
+	fsm      *fsm.Manager
 	log      *slog.Logger
 	now      func() time.Time
 	tenant   string
@@ -72,6 +80,7 @@ type Router struct {
 
 	mu        sync.Mutex
 	handlers  map[string]handlerEntry
+	resumable map[string]engine.ResumableInteractionHandlerFactory
 	seen      map[string]time.Time
 	nextSweep time.Time
 	closed    bool
@@ -105,17 +114,57 @@ func NewRouter(opts Options) *Router {
 		maxDedup = MaxDedupEntries
 	}
 	return &Router{
-		registry: registry,
-		log:      log,
-		now:      now,
-		tenant:   opts.Tenant,
-		platform: opts.Platform,
-		account:  opts.Account,
-		dedupTTL: dedupTTL,
-		maxDedup: maxDedup,
-		handlers: make(map[string]handlerEntry),
-		seen:     make(map[string]time.Time),
+		registry:  registry,
+		engine:    opts.Engine,
+		fsm:       opts.FSM,
+		log:       log,
+		now:       now,
+		tenant:    opts.Tenant,
+		platform:  opts.Platform,
+		account:   opts.Account,
+		dedupTTL:  dedupTTL,
+		maxDedup:  maxDedup,
+		handlers:  make(map[string]handlerEntry),
+		resumable: make(map[string]engine.ResumableInteractionHandlerFactory),
+		seen:      make(map[string]time.Time),
 	}
+}
+
+// SetFSM 设置用于重建持久化 AwaitChoice handler 的 FSM 管理器（#559）。
+// 可在 Router 创建后由 Host/interactions 插件注入；nil 清除。
+func (r *Router) SetFSM(mgr *fsm.Manager) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.fsm = mgr
+	r.mu.Unlock()
+}
+
+// RegisterResumableHandler 在 Router 本地注册 kind 的恢复工厂（#559）。
+// 查找顺序为 Router 本地工厂优先、其次 Engine 共享工厂；传 nil factory 移除。
+func (r *Router) RegisterResumableHandler(kind string, factory engine.ResumableInteractionHandlerFactory) error {
+	if r == nil {
+		return errors.New("interaction: router is nil")
+	}
+	if kind == HandlerKindChoice {
+		return fmt.Errorf("%w: choice handler is built in", ErrInvalidHandlerDescriptor)
+	}
+	desc := HandlerDescriptor{Version: HandlerDescriptorVersion, Kind: kind}
+	if err := desc.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if factory == nil {
+		delete(r.resumable, kind)
+	} else {
+		if r.resumable == nil {
+			r.resumable = make(map[string]engine.ResumableInteractionHandlerFactory)
+		}
+		r.resumable[kind] = factory
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 // Registry 返回底层注册表。
@@ -170,12 +219,12 @@ func (r *Router) Close() {
 // 间接调用。spec.Chat/User 为空时使用 ev 中的会话/发送者，保证按钮只能由
 // 发起人点击。
 func (r *Router) RegisterInteraction(ctx context.Context, ev event.Event, spec engine.InteractionSpec, h engine.InteractionHandler) (string, error) {
-	return r.registerInteraction(ctx, ev, spec, h, "", "", 0)
+	return r.registerInteraction(ctx, ev, spec, h, "", "", "", 0)
 }
 
-// registerInteraction 是 RegisterInteraction 的内部实现；choice 参数用于
-// AwaitChoice 的 token 绑定持久化代次与选项下标。
-func (r *Router) registerInteraction(ctx context.Context, ev event.Event, spec engine.InteractionSpec, h engine.InteractionHandler, token, choiceGeneration string, choiceIndex int) (string, error) {
+// registerInteraction 是 RegisterInteraction 的内部实现；token/generation/index/label
+// 参数用于 AwaitChoice 的 token 绑定持久化代次、选项与显示文字。
+func (r *Router) registerInteraction(ctx context.Context, ev event.Event, spec engine.InteractionSpec, h engine.InteractionHandler, token, choiceGeneration, choiceLabel string, choiceIndex int) (string, error) {
 	if r == nil {
 		return "", errors.New("interaction: router is nil")
 	}
@@ -189,19 +238,33 @@ func (r *Router) registerInteraction(ctx context.Context, ev event.Event, spec e
 	if ttl <= 0 {
 		ttl = DefaultTTL
 	}
+	var descriptor *HandlerDescriptor
+	if spec.HandlerDescriptor != nil {
+		if err := spec.HandlerDescriptor.Validate(); err != nil {
+			return "", err
+		}
+		cloned := *spec.HandlerDescriptor
+		if spec.HandlerDescriptor.Params != nil {
+			cloned.Params = make(map[string]string, len(spec.HandlerDescriptor.Params))
+			maps.Copy(cloned.Params, spec.HandlerDescriptor.Params)
+		}
+		descriptor = &cloned
+	}
 	rec := Record{
-		Token:            token,
-		Tenant:           firstNonEmpty(r.tenant, ev.Tenant),
-		Platform:         firstNonEmpty(r.platform, ev.Platform),
-		Account:          firstNonEmpty(r.account, ev.Account),
-		Chat:             firstNonEmpty(spec.Chat, ev.Chat.ID),
-		User:             firstNonEmpty(spec.User, ev.Sender.ID),
-		Handler:          spec.Handler,
-		Payload:          spec.Payload,
-		Expires:          r.now().Add(ttl),
-		SingleUse:        spec.SingleUse,
-		ChoiceGeneration: choiceGeneration,
-		ChoiceIndex:      choiceIndex,
+		Token:             token,
+		Tenant:            firstNonEmpty(r.tenant, ev.Tenant),
+		Platform:          firstNonEmpty(r.platform, ev.Platform),
+		Account:           firstNonEmpty(r.account, ev.Account),
+		Chat:              firstNonEmpty(spec.Chat, ev.Chat.ID),
+		User:              firstNonEmpty(spec.User, ev.Sender.ID),
+		Handler:           spec.Handler,
+		Payload:           spec.Payload,
+		Expires:           r.now().Add(ttl),
+		SingleUse:         spec.SingleUse,
+		ChoiceGeneration:  choiceGeneration,
+		ChoiceIndex:       choiceIndex,
+		ChoiceLabel:       choiceLabel,
+		HandlerDescriptor: descriptor,
 	}
 	r.mu.Lock()
 	closed := r.closed
@@ -339,7 +402,20 @@ func (r *Router) Route(c *engine.Context) (Result, error) {
 		if err := r.registry.Check(rec, claim); err != nil {
 			return Result{Outcome: outcomeOf(err), Token: token, Record: rec, Err: err}, nil
 		}
-		return Result{Outcome: OutcomeNoHandler, Token: token, Record: rec, Err: ErrNoHandler}, nil
+		// #559：尝试从持久化 handler 描述符重建可恢复 handler（choice/审批等）。
+		rehydrated, resolveErr := r.resolveResumable(ctx, rec)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, ErrNoHandler) || isDomainError(resolveErr) {
+				r.log.Warn("interaction: no handler available for token",
+					"token", token, "handler", rec.Handler, "kind", descriptorKind(rec.HandlerDescriptor), "error", resolveErr)
+				return Result{Outcome: OutcomeNoHandler, Token: token, Record: rec, Err: resolveErr}, nil
+			}
+			// 恢复工厂的存储/系统失败必须释放平台交互 ID claim，允许重试。
+			r.unclaim(id)
+			res := Result{Outcome: OutcomeNoHandler, Token: token, Record: rec, Err: resolveErr}
+			return res, resolveErr
+		}
+		entry.handler = rehydrated
 	}
 	consumed, err := r.registry.Consume(ctx, token, claim)
 	if err != nil {
@@ -374,6 +450,89 @@ func (r *Router) Route(c *engine.Context) (Result, error) {
 		return result, fmt.Errorf("interaction: handler for token %s: %w", token, err)
 	}
 	return result, nil
+}
+
+// resolveResumable 按持久化描述符重建可恢复 handler（#559）。
+//
+// 旧记录/无描述符 token 返回 ErrNoHandler；描述符损坏/版本不支持返回 join 了
+// ErrNoHandler 的 typed error；未注册 kind 返回 ErrNoHandler + Engine 类型的
+// ErrInteractionHandlerNotRegistered；存储/系统错误原样返回以触发重试。
+func (r *Router) resolveResumable(ctx context.Context, rec Record) (Handler, error) {
+	if rec.descriptorErr != nil {
+		return nil, errors.Join(ErrNoHandler, rec.descriptorErr)
+	}
+	desc := rec.HandlerDescriptor
+	if desc == nil {
+		return nil, ErrNoHandler
+	}
+	if err := desc.Validate(); err != nil {
+		return nil, errors.Join(ErrNoHandler, err)
+	}
+	if desc.Kind == HandlerKindChoice {
+		return r.resolveChoiceHandler(*desc, rec)
+	}
+	var factory engine.ResumableInteractionHandlerFactory
+	r.mu.Lock()
+	factory = r.resumable[desc.Kind]
+	r.mu.Unlock()
+	if factory == nil && r.engine != nil {
+		factory, _ = r.engine.ResumableInteractionHandler(desc.Kind)
+	}
+	if factory == nil {
+		return nil, errors.Join(ErrNoHandler, ErrHandlerKindUnregistered)
+	}
+	handler, err := factory(ctx, *desc)
+	if err != nil {
+		if errors.Is(err, ErrInvalidHandlerDescriptor) ||
+			errors.Is(err, ErrUnsupportedHandlerDescriptor) ||
+			errors.Is(err, ErrHandlerKindUnregistered) {
+			return nil, errors.Join(ErrNoHandler, err)
+		}
+		if errors.Is(err, engine.ErrInteractionDescriptorInvalid) ||
+			errors.Is(err, engine.ErrInteractionDescriptorUnsupported) ||
+			errors.Is(err, engine.ErrInteractionHandlerNotRegistered) {
+			return nil, errors.Join(ErrNoHandler, err)
+		}
+		return nil, err
+	}
+	if handler == nil {
+		return nil, errors.Join(ErrNoHandler, ErrInvalidHandlerDescriptor)
+	}
+	return Handler(handler), nil
+}
+
+// resolveChoiceHandler 从描述符与持久化记录重建 AwaitChoice 回调（#559）。
+func (r *Router) resolveChoiceHandler(desc HandlerDescriptor, rec Record) (Handler, error) {
+	machine := desc.Params["machine"]
+	if machine == "" || rec.Token == "" || rec.ChoiceGeneration == "" || rec.Payload == "" {
+		return nil, errors.Join(ErrNoHandler, ErrInvalidHandlerDescriptor)
+	}
+	r.mu.Lock()
+	mgr := r.fsm
+	r.mu.Unlock()
+	if mgr == nil {
+		return nil, errors.Join(ErrNoHandler, ErrHandlerKindUnregistered)
+	}
+	binding := choiceBinding{
+		Generation: rec.ChoiceGeneration,
+		Index:      rec.ChoiceIndex,
+		Token:      rec.Token,
+		Value:      rec.Payload,
+		Label:      rec.ChoiceLabel,
+	}
+	if binding.Label == "" {
+		binding.Label = binding.Value
+	}
+	return func(ic *engine.Context, chosen string) error {
+		return applyChoice(ic, mgr, machine, binding, chosen)
+	}, nil
+}
+
+func descriptorKind(desc *HandlerDescriptor) string {
+	if desc == nil {
+		return ""
+	}
+	return desc.Kind
 }
 
 // claim 记录平台交互 ID；重复投递返回 false。
@@ -417,7 +576,11 @@ func isDomainError(err error) bool {
 		errors.Is(err, ErrExpired) ||
 		errors.Is(err, ErrWrongUser) ||
 		errors.Is(err, ErrWrongChat) ||
-		errors.Is(err, ErrReplayed)
+		errors.Is(err, ErrReplayed) ||
+		errors.Is(err, ErrNoHandler) ||
+		errors.Is(err, ErrInvalidHandlerDescriptor) ||
+		errors.Is(err, ErrUnsupportedHandlerDescriptor) ||
+		errors.Is(err, ErrHandlerKindUnregistered)
 }
 
 // sweepLocked 清理过期的 handler 与去重项；调用方必须持有 r.mu。

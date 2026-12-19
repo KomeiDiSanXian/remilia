@@ -21,9 +21,9 @@
     },
     {
       "name": "ai",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "5fa618fa6288513696b794e7abd10bf991ef1ed150e508c995d05dc0d47052fd"
+      "manifest_sha256": "9358af7710c077a45666e54eb41aa69c9361e134c21cf7ed66435982f6fcb68c"
     },
     {
       "name": "antispam",
@@ -81,9 +81,9 @@
     },
     {
       "name": "interactions",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "224f54d1b3570f7b731845b753c50d538e662b86761cf55d740c9d48371b665a"
+      "manifest_sha256": "54f1880571a89fd3ea2ee6ed665aca7cd83f9b27f04b1d50d2d51e4def281930"
     },
     {
       "name": "jobs",
