@@ -108,7 +108,8 @@ eng.OnCommand(event.KindGroupMessage, "ping").
 | `BoolFlags` | 最终一次出现为无值 flag（如 `--dry-run`）的标记；后续显式取值（如 `--dry-run=false`）会清除旧标记 |
 | `Sub` | 首个位置参数（子命令） |
 
-- 支持单/双引号与反斜杠转义。
+- 支持单/双引号与反斜杠转义；引号/转义/空 token 规则对无空白的单 token 输入同样生效
+  （例如空引号 `""` 与未闭合引号被拒绝，合法 `"ping"` 归一化为 `ping`）。
 - `--` 之后的 token 全部作为位置参数，不再解析为 flag。
 - 同名 flag 重复出现时最后一次生效：`Flags`/`BoolFlags`/`BoolFlag()` 始终反映最终结果；例如 `/cmd --ban --ban=false` 的 `Flag("ban")` 为 `"false"` 且 `BoolFlag("ban")` 为 `false`，`/cmd --ban=false --ban` 则为 `"true"`/`true`。
 - 负数（`-1`）不当作 flag。

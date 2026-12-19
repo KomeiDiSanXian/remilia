@@ -21,7 +21,8 @@ const (
 	ConfigTypeString = "string"
 	// ConfigTypeInt 表示整数；接受 YAML 解析出的 int 以及取值为整数的 float。
 	ConfigTypeInt = "int"
-	// ConfigTypeFloat 表示浮点数；接受 float 以及整数（归一化为 float64）。
+	// ConfigTypeFloat 表示有限浮点数；接受有限 float 以及整数（归一化为 float64），
+	// NaN/±Inf 一律拒绝（#574）。
 	ConfigTypeFloat = "float"
 	// ConfigTypeBool 表示布尔值。
 	ConfigTypeBool = "bool"
@@ -824,13 +825,20 @@ func floatToInt(f float64) (int, bool) {
 	return int(f), true
 }
 
-// toFloat 接受浮点族与整数族。
+// toFloat 接受有限浮点族与整数族；NaN/±Inf 无法满足 Min/Max 比较，必须拒绝（#574）。
 func toFloat(value any) (float64, bool) {
 	switch v := value.(type) {
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, false
+		}
 		return v, true
 	case float32:
-		return float64(v), true
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
 	default:
 		n, ok := toInt(value)
 		if !ok {
