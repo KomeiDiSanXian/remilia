@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -395,6 +396,12 @@ func (s *SwitchStore) Put(ctx context.Context, namespace, key string, value []by
 // CAS 实现 state.Store。
 func (s *SwitchStore) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
 	return s.current().CAS(ctx, namespace, key, old, new)
+}
+
+// CASWithTTL 实现 state.TTLCAS：把原子 CAS+TTL 转发给同一时刻的底层 store。
+// middleware.Dedup 依赖该扩展避免非原子的 Get+Put claim。
+func (s *SwitchStore) CASWithTTL(ctx context.Context, namespace, key string, old, new []byte, ttl time.Duration) (bool, error) {
+	return state.CASWithTTL(ctx, s.current(), namespace, key, old, new, ttl)
 }
 
 // Delete 实现 state.Store。
