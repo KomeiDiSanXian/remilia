@@ -77,19 +77,30 @@ engine.On(string(platform.EventKindGroupMessage), spam.Rule()).Handle(myHandler)
 
 ### auditlog — 审计日志
 
-记录命令调用、配置变更与权限操作，供合规审查（配套 API：`/api/v1/auditlog/*`）。
-
-### logviewer — 日志查询
-
-`/logs` 在聊天中查询运行日志（需 `logs.view` 权限；依赖 `auditlog` 插件）。
+记录命令调用、配置变更与权限操作，供合规审查（配套 API：`/api/v1/logs` 审计查询）。
+提供结构化审计子命令（均需账号级 `admin` 权限）：
 
 | 子命令 | 用途 |
 |---|---|
-| `/logs search <关键词>` | 搜索日志内容/操作类型 |
+| `/logs recent [数量]`、`/audit tail [数量]` | 最近 n 条审计记录 |
+| `/logs search [user=][chat=][action=][kw=][since=][until=][limit=]` | 搜索审计记录 |
 | `/logs user <用户ID> [数量]` | 查看某用户的操作记录 |
 | `/logs action <类型> [数量]` | 按操作类型过滤 |
-| `/logs stats` | 按操作类型的分布统计 |
-| `/logs recent [数量]` | 查看最近日志 |
+| `/logs stats [since=]` | 按用户/动作/会话统计 |
+| `/logs export [limit=]` | 导出 JSONL 到插件数据目录 |
+
+### logviewer — 当前账号日志查看
+
+裸 `/logs [n]`（默认 50 行、最多 200 行）查看**当前账号作用域**内最近写入的日志尾部，
+不会返回其他账号或进程全局日志。日志按账号隔离保存在共享的有界环形缓冲中，
+写入环形缓冲前已按配置密钥值脱敏。
+
+- 权限：需要账号级 `admin`；会话级 `chat-admin`（群主/群管理员）不能查看账号日志，
+  权限不足时回复明确说明。
+- 不依赖 `auditlog`；结构化审计查询请使用上面的 auditlog 子命令。
+- 插件 reload / disable-enable 后仍使用同一账号作用域视图。
+- 进程级日志流由管理 API 的 SSE 端点 `/api/v1/events?types=log`（viewer 及以上 token）
+  提供，属于节点运维能力，不对账号级聊天命令开放。
 
 ### ratelimitui — 限流状态
 

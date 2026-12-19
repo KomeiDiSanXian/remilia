@@ -42,7 +42,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 
 ### 为什么群管理员不能执行 `/perm`？
 
-群主/群管理员只获得当前会话的 `chat-admin`，可执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs、updater）需要配置的 owner/admin 或 `/perm grant`。自定义角色/等级用 `plugins.permission.roles` 或 `/perm role define|assign` 管理。
+群主/群管理员只获得当前会话的 `chat-admin`，可执行 moderation/welcome/filter 等会话命令；账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、logs、updater）需要配置的 owner/admin 或 `/perm grant`；裸 `/logs [n]` 只能查看当前账号作用域日志，不能读取其他账号或进程全局日志。自定义角色/等级用 `plugins.permission.roles` 或 `/perm role define|assign` 管理。
 
 ### 如何启用/禁用插件？
 

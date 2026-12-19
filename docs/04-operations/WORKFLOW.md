@@ -118,6 +118,13 @@ plugins:
 | `text` | `op`（`equals/not_equals/contains/not_contains/prefix/suffix/regex`）、`pattern`、可选 `value` 模板（默认事件正文）、`case_sensitive` | `regex` 在配置校验阶段预编译 |
 | `expression` | `expr` | 白名单表达式语言，见第 5 节 |
 
+`state` 条件的缺失/空值语义：
+
+- `equals`/`not_equals` 是否生效取决于字段是否在配置中显式出现，而不是字符串是否非空；显式写 `equals: ""` / `not_equals: ""` 同样会编译并参与比较，省略字段才表示不比较。
+- `equals` 要求 key 存在且值等于渲染后的模板结果；key 缺失时恒为 false，因此 `equals: ""` 只匹配“存在的空值”，不匹配缺失 key。
+- `not_equals` 在 key 缺失或存在值不等于渲染结果时为 true；存在空值时 `not_equals: ""` 为 false，缺失 key 时 `not_equals: ""` 为 true。
+- 同时配置 `exists` 与比较字段时按 AND 依次判断（先满足 `exists` 再比较）；同时显式出现 `equals` 与 `not_equals`（包括空字符串）仍在校验阶段拒绝。
+
 ## 4. 动作
 
 动作在规则内按声明顺序执行。所有动作错误都**不向 engine 返回错误**（不阻塞其它 matcher、
@@ -133,7 +140,7 @@ plugins:
 | `fsm` | `machine`、`state` 模板、可选 `data` 模板 map | 通过 `fsm.Manager` 获取/创建（`Begin`，需在 `machines` 声明或已由其它插件注册）并保存会话状态；`dry_run` 不触碰 FSM |
 | `ai` | `prompt` 模板、可选 `system` 模板、`model`、`max_tokens`、`permission`（默认 `ai.use`）、`reply`（默认 true） | 先按事件发送者执行 `engine.Authorizer`；通过 `Services["ai"]`/可选依赖 `ai` 调用 `workflow.AIService`（`builtin/ai` 实现 `Complete`，复用 Provider 与秘密脱敏）；请求携带账号/会话/规则作用域；离线模式不调用 |
 | `http` | `url` 模板、`method`（默认 GET）、`headers`（值可为模板或 `secret://name` 引用）、`body` 模板、`timeout`、可选 `permission` | 只允许 `https` 或回环 `http`，拒绝 URL 内嵌凭据；响应体与请求体受 `max_http_body_bytes` 限制；优先使用注入的 `plugin.ServiceHTTPClient`（离线 cassette/拒绝守卫兼容，保留调用方重定向策略），未注入时默认客户端对每一跳重定向重新执行 `parseHTTPURL` 端点准入并只允许同源（scheme/host/有效端口一致，拒绝 HTTPS→HTTP 降级与跨源，最多 10 跳），拒绝前清除自定义/秘密头且不把目标 URL 写入错误；请求 context 带账号/会话作用域；错误不包含秘密或响应正文 |
-| `state` | `op`（`set/delete/increment`）、`scope`（`chat` 默认/`account`）、`key` 模板、`set` 的 `value` 模板、`increment` 的 `delta`（默认 1）、可选 `ttl` | 使用版本化键与账号作用域 `state.Store`；键渲染后限制为 `[A-Za-z0-9_.:-]{1,256}` |
+| `state` | `op`（`set/delete/increment`）、`scope`（`chat` 默认/`account`）、`key` 模板、`set` 的 `value` 模板、`increment` 的 `delta`（默认 1）、可选 `ttl` | 使用版本化键与账号作用域 `state.Store`；键渲染后限制为 `[A-Za-z0-9_.:-]{1,256}`；`increment` 通过有界 CAS 重试循环原子读取并写回，带 `ttl` 时使用原子 `CASWithTTL` 刷新过期时间，冲突耗尽返回明确错误，目标值非整数时返回错误且不修改原值 |
 | `egress` | `text` 模板、可选 `kind`（默认 `notice`）、`chat_id`/`user_id` 模板、可选 `permission` | 通过注入的 `Services["egress"]` 发布合成标准 `event.Event`（账号/平台/会话/发送者作用域）；未注入即为动作失败，不静默回退为消息发送 |
 
 ### 4.1 非阻塞与死信策略
@@ -217,7 +224,7 @@ plugins:
      旧规则与旧定时器不变，并把脱敏后的校验错误保留到 `LastValidationErrors()`/dry-run 报告；
   2. 同步定时器：先移除 `workflow/` 前缀任务，再按新文档注册；注册失败恢复旧定时器并返回错误；使用 durable scheduler 时同名重新注册会清除旧的 canceled/removed 终态并按当前定义重新激活，重载/停用启用/优雅重启后定时器继续触发；
   3. 原子替换执行器文档指针（并发事件读取不可变快照，不会看到半套规则），同步并发上限、
-     限流配置并清空 dry-run 预览/计划；
+     限流配置并清空 dry-run 预览/计划/事件规则去重 claim；
   4. 新配置引入 matcher/命令/指标时在 Host 的内联重载注册代次内注册；Host 回滚会移除失败尝试。
 - `plugin.Host.ReloadPlugin` 在内联 Reload 前会重新执行 ConfigSchema + `ValidateConfig`；
   校验失败时保留旧实例与旧规则。重复重载同一文档不重复注册 matcher/命令/定时器。
@@ -246,6 +253,8 @@ plugins:
       仍返回按 key 首次变更顺序的聚合视图（首次 `Before` 与最终 `After`/`Op`），`Reset`/重载会
       清空 overlay、变更日志与聚合差异；报告输出仍应用秘密脱敏与长度截断；
   - `rate` 使用隔离限流状态；秘密不解析到请求、报告只包含头名与布尔标记。
+  - `state increment` 在预览层复用同一 CAS 重试语义，只写 overlay 并报告逐次预期值，不写入基础 store。
+  - `ResetReport` 同时清空计划、校验错误、预览层（含 middleware dedup 的 dry-run claim）、限流状态与执行器事件规则去重 claim，因此同一事件/规则可在 reset 后重新预览并与首次运行一致；同一次预览运行内重复事件仍按 `dedup_ttl` 抑制，`Install`/热重载也清理这些运行期 claim。
 - 报告 schema `remilia.workflow.report/v1` 包含规则数、逐事件/规则 `PlanRecord`
   （匹配规则、条件结果、计划动作状态/摘要、状态差异 `state_diffs`、脱敏错误），
   以及 `Stats` 计数。`workflow.ValidateReport(raw, prefix)` 可在不加载插件时返回带路径的

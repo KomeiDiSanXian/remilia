@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -33,6 +32,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
@@ -59,7 +59,10 @@ type Deps struct {
 	Resolver plugin.Resolver
 	Logger   *slog.Logger
 	I18n     *i18n.Bundle
-	Logs     *logbuf.Buffer
+	// Logs 是进程级日志环形缓冲；账号 Runtime 会派生自己的账号视图（#563）。
+	Logs *logbuf.Buffer
+	// Redactor 是配置密钥脱敏注册表；写入账号日志视图前用于二次脱敏。
+	Redactor *secret.Registry
 	// Version 是注入给插件的运行期版本信息（plugin.ServiceVersion）。
 	Version plugin.VersionInfo
 	// Shutdown 请求进程优雅退出（plugin.ServiceShutdown）；nil 时插件回退到
@@ -169,6 +172,7 @@ func BuildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 // BuildRuntimeWithOptions 是 BuildRuntime 的可覆盖版本。
 func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps, opts RuntimeOptions) (*runtime.Runtime, error) {
 	account := ac.AccountRef()
+	accountLogs, accountLogger, logf := accountLogging(deps.Logs, deps.Logger, deps.Redactor, account.Key())
 	settings := cfg.QoS.Settings()
 	// #241：配额是 per-account 的，每个 Runtime 持有独立令牌桶；关闭 qos 时
 	// 不创建 Limiter，运行时路径与旧版本一致。
@@ -183,6 +187,13 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	sp, closeSpool, err := BuildSpool(ctx, cfg, ac)
 	if err != nil {
 		return nil, err
+	}
+	// #533：先按配额模式包装 spool，再把同一个 GuardedSpool 交给传输适配器与
+	// runtime。直接 append 的 webhook 适配器因此在返回平台 ACK 前完成配额
+	// 检查（reject 503 / wait 有界阻塞或取消 503），runtime 收到同一 receipt
+	// 时只做内层去重，不会重复扣配额或把已接受事件留在 spool 中悬挂。
+	if quota != nil {
+		sp = qos.GuardWithMode(sp, quota, account, cfg.QoS.QuotaMode())
 	}
 	source, codec, sink, err := buildTransportWithMediaAndSpool(ac, deps.Media, sp)
 	if err != nil {
@@ -261,10 +272,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		scheduler.WithClaimRetention(schedSettings.ClaimRetention),
 		scheduler.WithCronDefaults(schedSettings.CronDefaults),
 		scheduler.WithPersistError(func(err error) {
-			log.Printf("[scheduler %s] persist: %v", account.Key(), err)
+			logf("[scheduler %s] persist: %v", account.Key(), err)
 		}),
 		scheduler.WithOnError(func(name string, err error) {
-			log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
+			logf("[scheduler %s] %s: %v", account.Key(), name, err)
 		}),
 	)
 	emitter := opts.Emitter
@@ -286,11 +297,11 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		FSM:        fsmMgr,
 		Scheduler:  sched,
 		I18n:       deps.I18n,
-		Logs:       deps.Logs,
+		Logs:       accountLogs,
 		Config:     cfg.Plugins,
 		Services:   services,
 		Disabled:   cfg.DisabledPlugins(),
-		Logger:     deps.Logger,
+		Logger:     accountLogger,
 		Primitives: primitives,
 		Extensions: deps.Extensions,
 	})
@@ -353,10 +364,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		send = publishEffectAfterSend(deps.Egress, account, send)
 		send = effect.DedupSend(sentStore, send, 24*time.Hour)
 		onError := func(e effect.Effect, err error) {
-			log.Printf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
+			logf("[outbox %s] %s: %v", account.Key(), e.DedupKey, err)
 		}
 		onDeadLetter := func(e effect.Effect, err error) {
-			log.Printf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
+			logf("[outbox %s] dead-letter %s: %v", account.Key(), e.DedupKey, err)
 		}
 
 		switch cfg.HA.Outbox.Backend {
@@ -448,7 +459,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		Primitives:    primitives,
 		EventDispatch: eventDispatchFunc(deps.EventDispatcher),
 		Fence:         fence,
-		OnError:       func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
+		OnError:       func(err error) { logf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
 		if closeOutbox && outbox != nil {
@@ -743,6 +754,9 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 
 // buildTransportWithMediaAndSpool 构造账号传输适配器，并把 spool 注入自包含
 // webhook/interactions 适配器，使它们在返回平台 ACK 前完成 durable append（#349）。
+//
+// sp 必须是 BuildRuntimeWithOptions 按配额模式包装后的 GuardedSpool（#533）；
+// 直接调用该函数的测试/离线路径可传任意 spool，不强制要求已包装。
 func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, sp spool.Spool) (transport.Source, transport.Codec, transport.Sink, error) {
 	account := ac.AccountRef()
 	switch ac.Platform {
@@ -966,6 +980,7 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 		schedOpts = append(schedOpts, scheduler.WithCronDefaults(schedSettings.CronDefaults))
 	}
 	sched := scheduler.New(schedOpts...)
+	accountLogs, accountLogger, _ := accountLogging(deps.Logs, deps.Logger, deps.Redactor, account.Key())
 	host, err := newPluginHost(plugin.HostConfig{
 		Scope:      plugin.ScopeAccount,
 		Account:    &account,
@@ -977,11 +992,11 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 		FSM:        fsmMgr,
 		Scheduler:  sched,
 		I18n:       deps.I18n,
-		Logs:       deps.Logs,
+		Logs:       accountLogs,
 		Config:     cfg.Plugins,
 		Services:   offlineServices(deps),
 		Disabled:   cfg.DisabledPlugins(),
-		Logger:     deps.Logger,
+		Logger:     accountLogger,
 		Primitives: primitives,
 		Extensions: deps.Extensions,
 	})

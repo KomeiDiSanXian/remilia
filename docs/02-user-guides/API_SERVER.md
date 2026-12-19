@@ -43,7 +43,7 @@ admin:
 | GET | `/api/v1/shards` | viewer | 每个账号的 source 分片视图 |
 | GET | `/api/v1/media` | viewer | 媒体缓存容量/命中/错误/GC/上传/入站统计与后端健康（#432）；后端降级仍返回 200 且 `health: "error"` |
 | GET | `/api/v1/doctor` | operator | 启动前自检报告（离线安全子集）；含目录探针与本地 state 打开，存在 `fail` 时返回 503 |
-| GET | `/api/v1/logs` | viewer | 审计查询（`actor`/`action`/`result`/`since`/`until`/`limit`） |
+| GET | `/api/v1/logs` | viewer | 审计查询（`actor`/`action`/`result`/`since`/`until`/`limit`）；明文审计记录中出现的 `remilia_encrypted`/`sealed` 文本不参与加密判定，畸形/伪加密行跳过并记录日志 |
 | GET | `/api/v1/plugins`、`/api/v1/jobs`、`/api/v1/fsm`、`/api/v1/spool`、`/api/v1/dlq`、`/api/v1/egress`、`/api/v1/media/entries`、`/api/v1/identity`、`/api/v1/placement` | viewer | #430 统一分页只读端点：`schema_version: 1`、`limit` 1–200（默认 50）、不透明 `cursor`、稳定排序/脱敏；详见 [TOP_TUI.md](../04-operations/TOP_TUI.md) |
 | GET | `/api/v1/events` | viewer | #430 SSE 控制事件/日志流（`types=control,log`、`tail=0..100`）；有界订阅/背压/取消清理/脱敏 |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 触发账号 drain（#236）；200/409/408/500 |
