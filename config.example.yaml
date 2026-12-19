@@ -41,7 +41,7 @@ secrets:
     keys: []
     # keys:
     #   - id: "2026-12"      # 轮换期间保留旧 key 读取历史密文
-    #     key: "${REMILIA_ENCRYPTION_KEY}" # base64/hex 32 字节（或其他 16/24/32 字节）；支持 secret 引用
+    #     key: "${REMILIA_ENCRYPTION_KEY}" # 16/24/32 字节；hex:/base64:/raw: 可消歧（无前缀按 hex→base64→原文）；支持 secret 引用
     # encrypt_state: true   # 默认 true：账号状态记录加密（按账号作用域绑定）
     # encrypt_audit: true   # 默认 true：admin 审计记录逐行信封加密
     # encrypt_backups: true # 默认 true：状态备份记录加密

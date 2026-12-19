@@ -155,6 +155,61 @@ func TestFilestoreReplaceScopeFaultsPreserveOldOrCommitCompleteTarget(t *testing
 	}
 }
 
+// TestFilestoreReplaceScopeActivatedFailureInvalidatesStaleCache603 覆盖 #603：
+// 激活 rename 成功后即使 journal/清理/fault 失败，内存缓存也必须立即失效，
+// 读取与后续写入只能作用于新激活快照，不能继续提供旧值或把旧缓存写回磁盘。
+func TestFilestoreReplaceScopeActivatedFailureInvalidatesStaleCache603(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := Open(Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := store.Put(ctx, "ns", "old", []byte("old-value")); err != nil {
+		t.Fatalf("Put old: %v", err)
+	}
+	// 触发懒加载，使旧 namespace 缓存存在。
+	if got, err := store.Get(ctx, "ns", "old"); err != nil || string(got) != "old-value" {
+		t.Fatalf("Get old before replace = (%q, %v)", got, err)
+	}
+	store.replaceHook = func(op string) error {
+		if op == "replace.activated" {
+			return storeENOSPC
+		}
+		return nil
+	}
+	err = store.ReplaceScope(ctx, "", []state.Entry{{Namespace: "ns", Key: "new", Value: []byte("new-value")}})
+	if !errors.Is(err, storeENOSPC) {
+		t.Fatalf("ReplaceScope error = %v, want ENOSPC", err)
+	}
+	if got, err := store.Get(ctx, "ns", "new"); err != nil || string(got) != "new-value" {
+		t.Fatalf("Get new after activated failure = (%q, %v), want new-value", got, err)
+	}
+	if _, err := store.Get(ctx, "ns", "old"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("Get old after activated failure = %v, want ErrNotFound", err)
+	}
+	// 后续写入不得用旧缓存覆盖新激活目录中已有的 new key。
+	if err := store.Put(ctx, "ns", "after", []byte("after-value")); err != nil {
+		t.Fatalf("Put after activated failure: %v", err)
+	}
+	reopened, err := Open(Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open recovery: %v", err)
+	}
+	for key, want := range map[string]string{"new": "new-value", "after": "after-value"} {
+		got, err := reopened.Get(ctx, "ns", key)
+		if err != nil || string(got) != want {
+			t.Fatalf("reopened Get %s = (%q, %v), want %q", key, got, err, want)
+		}
+	}
+	if _, err := reopened.Get(ctx, "ns", "old"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("reopened Get old = %v, want ErrNotFound", err)
+	}
+	if leftovers := replaceLeftovers(t, dir); len(leftovers) != 0 {
+		t.Fatalf("recovery leaked journal/stage/old: %v", leftovers)
+	}
+}
+
 func TestFilestoreReplaceScopeRenameFailureRollsBackOldTarget(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "state")
