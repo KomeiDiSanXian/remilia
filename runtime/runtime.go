@@ -273,7 +273,9 @@ type Runtime struct {
 	handlerFails atomic.Uint64
 	effects      atomic.Uint64
 	effectsReady atomic.Bool
-	// QoS 计数（#241）：配额拒绝按 delivery 计数，不按轮询次数放大。
+	// QoS 指标（#241/#533）：这里的计数器只累计 spool 后端配额背压（#351）；
+	// 入口配额（Limiter）的拒绝/等待统一从 Limiter.Stats 合并到 QoSStatus，
+	// 覆盖 runtime 拉取与 webhook 直接 append 两条入口且避免重复计数。
 	throttled      atomic.Uint64
 	throttledRate  atomic.Uint64
 	throttledDaily atomic.Uint64
@@ -366,12 +368,11 @@ func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 	if !cfg.QuotaMode.Valid() {
 		return nil, fmt.Errorf("runtime: invalid quota mode %q", cfg.QuotaMode)
 	}
-	// reject 模式把配额检查放到 spool.Append 之前（GuardedSpool），让所有
-	// 入口（runtime / transport/webhook 等）共享同一条 503 语义；wait 模式
-	// 在 runSource 里阻塞等待，不能包装 spool（否则会立即失败）。
-	if cfg.Quota != nil && cfg.QuotaMode == qos.OverQuotaReject {
-		cfg.Spool = qos.Guard(cfg.Spool, cfg.Quota, cfg.Account)
-	}
+	// #533：reject/wait 两种模式都把配额检查放到 spool.Append 之前
+	// （GuardedSpool），让 runtime 与直接 append 的 webhook 适配器共享同一
+	// 配额检查点和 503/阻塞语义；GuardWithMode 对同 limiter/account/mode
+	// 幂等，app 预先包装的 spool 不会二次扣配额。
+	cfg.Spool = qos.GuardWithMode(cfg.Spool, cfg.Quota, cfg.Account, cfg.QuotaMode)
 	ackTimeoutCtx := hooks.ackTimeoutCtx
 	if ackTimeoutCtx == nil {
 		ackTimeoutCtx = context.WithTimeout
@@ -465,35 +466,9 @@ func (r *Runtime) SpoolStats() spool.Stats {
 	return r.cfg.Spool.Stats()
 }
 
-// acquireQuota 在写入 spool 之前获取入口配额（#241）。
+// recordQuotaReason 累计 spool 后端配额背压指标（#351）。
 //
-// wait 模式返回 nil 表示已经等到配额；ctx 取消返回 ctx.Err()。
-// reject 模式由 GuardedSpool 在 Append 时拒绝，这里不再重复检查。
-func (r *Runtime) acquireQuota(ctx context.Context) error {
-	if r.cfg.Quota == nil || !r.cfg.Quota.Enabled() || r.cfg.QuotaMode == qos.OverQuotaReject {
-		return nil
-	}
-	info, err := r.cfg.Quota.Acquire(ctx, r.cfg.Account)
-	if err != nil {
-		return err
-	}
-	if info.Wait {
-		// 按 delivery 计数一次，而不是按 Acquire 的轮询重试次数。
-		r.recordQuotaReason(info.Reason)
-	}
-	return nil
-}
-
-// recordQuotaError 从错误中提取 reason 并计数。
-func (r *Runtime) recordQuotaError(err error) {
-	if quota, ok := errors.AsType[*qos.QuotaError](err); ok {
-		r.recordQuotaReason(quota.Reason)
-		return
-	}
-	r.recordQuotaReason(qos.ReasonRate)
-}
-
-// recordQuotaReason 累计入口限流指标。
+// 入口配额拒绝/等待由 Limiter.Stats 记录，QoSStatus 会合并它。
 func (r *Runtime) recordQuotaReason(reason qos.Reason) {
 	r.throttled.Add(1)
 	switch reason {
@@ -516,21 +491,16 @@ func (r *Runtime) observeQueueAge(d transport.Delivery) {
 
 // QoSStatus 返回账号级 QoS 快照（#241）。
 func (r *Runtime) QoSStatus() QoSStatus {
+	// spool 后端配额背压（#351）与入口 Limiter 统计合并；入口计数以
+	// Limiter.Stats 为唯一来源，webhook 直接 append 被拒绝也会进入指标。
+	throttled := r.throttled.Load()
+	rate := r.throttledRate.Load()
+	daily := r.throttledDaily.Load()
 	st := QoSStatus{
 		OverQuota:             r.cfg.QuotaMode,
-		Throttled:             r.throttled.Load(),
 		QueueAgeSeconds:       float64(r.queueAgeNanos.Load()) / float64(time.Second),
 		InteractiveDispatched: r.interactive.Load(),
 		BulkDispatched:        r.bulk.Load(),
-	}
-	if rate, daily := r.throttledRate.Load(), r.throttledDaily.Load(); rate > 0 || daily > 0 {
-		st.ThrottledByReason = make(map[string]uint64, 2)
-		if rate > 0 {
-			st.ThrottledByReason[string(qos.ReasonRate)] = rate
-		}
-		if daily > 0 {
-			st.ThrottledByReason[string(qos.ReasonDailyQuota)] = daily
-		}
 	}
 	if r.cfg.Quota != nil {
 		stats := r.cfg.Quota.Stats(r.cfg.Account)
@@ -540,6 +510,19 @@ func (r *Runtime) QoSStatus() QoSStatus {
 		st.DailyQuota = stats.DailyQuota
 		st.DailyUsed = stats.DailyUsed
 		st.Tokens = stats.Tokens
+		throttled += stats.Throttled
+		rate += stats.ByReason[qos.ReasonRate]
+		daily += stats.ByReason[qos.ReasonDailyQuota]
+	}
+	st.Throttled = throttled
+	if rate > 0 || daily > 0 {
+		st.ThrottledByReason = make(map[string]uint64, 2)
+		if rate > 0 {
+			st.ThrottledByReason[string(qos.ReasonRate)] = rate
+		}
+		if daily > 0 {
+			st.ThrottledByReason[string(qos.ReasonDailyQuota)] = daily
+		}
 	}
 	st.QueueWaitCount, st.QueueWaitSumSeconds, st.QueueWaitBuckets = r.queueWait.snapshot()
 	return st
@@ -1189,19 +1172,9 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			return
 		}
 		for _, d := range deliveries {
-			// #241：入口配额在 spool.Append 之前检查。wait 模式阻塞到配额恢复
-			//（不丢事件，source 停止读取形成反压）；reject 模式返回
-			// *qos.QuotaError（errors.Is(ErrQuotaExceeded)），由入口映射 503。
-			if err := r.acquireQuota(ctx); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				r.report(fmt.Errorf("runtime: ingress quota: %w", err))
-				_ = src.Nack(ctx, d.Receipt, err)
-				continue
-			}
-			// #241：配额等待结束后才标记入口时间，避免把主动限流等待算作
-			// spool 排队时间；spool 会持久化同一个 ReceivedAt。
+			// #241/#533：入口配额统一由 GuardedSpool.Append 在持久化前检查。
+			// wait 模式阻塞到配额恢复（source 停止读取形成反压）；reject 模式
+			// 返回 *qos.QuotaError（errors.Is(ErrQuotaExceeded)）。
 			if d.ReceivedAt.IsZero() {
 				d.ReceivedAt = r.cfg.Primitives.Now().UTC()
 			}
@@ -1221,10 +1194,8 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 					// 执行 Nack-and-continue（#351）。
 					return
 				}
-				if errors.Is(err, qos.ErrQuotaExceeded) {
-					// reject 模式：GuardedSpool 返回 *qos.QuotaError。
-					r.recordQuotaError(err)
-				}
+				// reject 模式由 GuardedSpool 返回 *qos.QuotaError；Limiter
+				// 已记录 throttled，这里只上报错误并 Nack。
 				r.report(fmt.Errorf("runtime: spool append: %w", err))
 				_ = src.Nack(ctx, d.Receipt, err)
 				continue

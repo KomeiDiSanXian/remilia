@@ -184,6 +184,13 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	if err != nil {
 		return nil, err
 	}
+	// #533：先按配额模式包装 spool，再把同一个 GuardedSpool 交给传输适配器与
+	// runtime。直接 append 的 webhook 适配器因此在返回平台 ACK 前完成配额
+	// 检查（reject 503 / wait 有界阻塞或取消 503），runtime 收到同一 receipt
+	// 时只做内层去重，不会重复扣配额或把已接受事件留在 spool 中悬挂。
+	if quota != nil {
+		sp = qos.GuardWithMode(sp, quota, account, cfg.QoS.QuotaMode())
+	}
 	source, codec, sink, err := buildTransportWithMediaAndSpool(ac, deps.Media, sp)
 	if err != nil {
 		_ = closeSpool()
@@ -743,6 +750,9 @@ func BuildTransportWithMedia(ac AccountConfig, mediaCache *media.Cache) (transpo
 
 // buildTransportWithMediaAndSpool 构造账号传输适配器，并把 spool 注入自包含
 // webhook/interactions 适配器，使它们在返回平台 ACK 前完成 durable append（#349）。
+//
+// sp 必须是 BuildRuntimeWithOptions 按配额模式包装后的 GuardedSpool（#533）；
+// 直接调用该函数的测试/离线路径可传任意 spool，不强制要求已包装。
 func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, sp spool.Spool) (transport.Source, transport.Codec, transport.Sink, error) {
 	account := ac.AccountRef()
 	switch ac.Platform {

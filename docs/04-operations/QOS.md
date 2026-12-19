@@ -171,6 +171,11 @@ qos:
 - 每个账号一个令牌桶：按 `per_second` 补充，容量 `burst`；
 - 可选 `daily_quota`：按 UTC 日累计入口条数，跨日零点重置；
 - 检查点在 `spool.Append` **之前**；被拒绝的 delivery 不会写入 spool；
+- `BuildRuntimeWithOptions` 在构造传输适配器前按 `over_quota` 模式用
+  `qos.GuardedSpool` 包装账号 spool，并把**同一个** guard 同时交给 runtime
+  与直接 append 的 webhook 适配器（OneBot http_post、Telegram/Satori/QQ/
+  WeChat webhook、Discord interactions）；runtime 收到同一 receipt 时只做
+  内层去重，不再重复扣配额（#533）；
 - 配额是**进程/租约 owner 级**的：handover 后新 owner 的令牌桶从满额开始，
   计数不跨节点共享（入口反压仍是端到端的）。
 
@@ -178,22 +183,28 @@ qos:
 
 `over_quota: wait`（默认）：
 
-- runtime 在 `spool.Append` 前阻塞等待令牌；等待期间不再从 source 读取；
-- 平台适配器的有界队列填满后，webhook 入口自然返回 503，由平台重投；
-- **不会丢事件**，at-least-once 保持；每次等待按 delivery 记一次 throttled。
+- 直接 append 的 webhook 适配器在返回 2xx 前阻塞在 `GuardedSpool.Append`
+  的配额等待中；请求 context 取消/超时返回 `Append` 错误并映射为 503，不会
+  提前返回成功或留下未处理记录；
+- runtime 拉取型入口同样在 `spool.Append` 前阻塞等待令牌；等待期间不再从
+  source 读取，平台适配器的有界队列填满后自然形成端到端反压；
+- **不会丢事件**，at-least-once 保持；每次等待序列只记一次 throttled。
 
 `over_quota: reject`：
 
 - 立即返回 `*qos.QuotaError`（`errors.Is(err, qos.ErrQuotaExceeded)`），
-  并 Nack 当前 delivery；HTTP 入口应映射为 503；
-- runtime 在 reject 模式下用 `qos.GuardedSpool` 包装 spool，因此错误会走
-  同一条 `spool.Append` 失败路径，任何复用该 spool 的入口都能得到 503 语义；
+  并 Nack 当前 delivery；HTTP 入口映射为 503；
+- 共享的 `GuardedSpool` 让直接 append 的 webhook 适配器在返回 204/200/
+  deferred ACK 前就得到配额错误并返回可重试 503，不会出现平台已 ACK 但
+  spool 记录一直 pending、等待重启回放的情况；
 - 拉取型平台（Telegram polling）下一轮会重投；推送型适配器的 `Nack` 是
   no-op，事件可能丢失，只有平台侧重投才能找回；
 - 需要严格保护后端、且平台支持重投时使用。
 
-需要“失败即 503”的非 runtime 入口，可以用 `qos.Guard(spool, limiter, account)`
-包装 spool；`transport/webhook` 会把任意 `Append` 错误映射为 503。
+需要“失败即 503”的自定义非 runtime 入口，可以用
+`qos.Guard(spool, limiter, account)`（reject）或
+`qos.GuardWithMode(spool, limiter, account, qos.OverQuotaWait)` 包装 spool；
+`transport/webhook` 会把任意 `Append` 错误映射为 503。
 
 ### 5.3 配额与优先级的关系
 
@@ -210,7 +221,7 @@ Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
 
 | 指标 | 类型 | 含义 |
 | --- | --- | --- |
-| `remilia_v2_account_throttled_total{reason}` | counter | 入口配额拒绝/等待次数；`reason=rate\|daily_quota` |
+| `remilia_v2_account_throttled_total{reason}` | counter | 入口配额拒绝/等待次数；`reason=rate\|daily_quota`（含 webhook 直接 append 被拒绝；每次等待序列只计一次） |
 | `remilia_v2_account_queue_age_seconds` | gauge | 最近一条已调度事件在 spool 中的等待时长 |
 | `remilia_v2_event_queue_wait_seconds` | histogram | spool→handler 等待时间分布（桶 10ms–60s） |
 | `remilia_v2_account_quota_tokens` | gauge | 当前令牌桶余量（仅启用配额时暴露） |
@@ -218,7 +229,8 @@ Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
 | `remilia_v2_events_by_class_total{class}` | counter | 按 interactive/bulk 分派的累计事件数 |
 
 `GET /api/v1/accounts` 的每个账号包含 `qos` 字段：配额配置、令牌余量、当日
-用量、throttled 明细、队列年龄与直方图、两档分派计数。
+用量、throttled 明细、队列年龄与直方图、两档分派计数。入口限流明细以
+`Limiter.Stats` 为单一来源，与 `remilia_v2_account_throttled_total` 一致。
 
 ## 7. 运维调优
 
