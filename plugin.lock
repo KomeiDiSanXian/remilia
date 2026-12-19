@@ -23,7 +23,7 @@
       "name": "ai",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "5fa618fa6288513696b794e7abd10bf991ef1ed150e508c995d05dc0d47052fd"
+      "manifest_sha256": "6753169151d6ebf7dd8e98405561421a9742e1537535ad676ed092ce0a7c6d4b"
     },
     {
       "name": "antispam",
