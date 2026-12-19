@@ -398,6 +398,11 @@ curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
 - 端点要求 owner；viewer/operator 返回 403，未鉴权返回 401。
 - 只写 `--config` 指向的配置文件，不支持任意路径、自动重启、密钥加密存储（#429）或
   API 回滚旧备份。`<config>.bak` 可能包含旧密钥，请按敏感文件保护。
+- 原子写入要求配置目录可写（需要创建同目录临时文件、`<config>.bak` 并 rename）：
+  仓库 `deploy/v2/remilia.service` 通过 `ReadWritePaths` 包含 `/etc/remilia` 且安装步骤让
+  目录对 `remilia` 可写；`deploy/v2/docker-compose.yaml` 挂载可写配置目录
+  `deploy/v2/config` 到 `/app/config`。单文件只读挂载或只读配置目录会让写入失败并返回
+  `500 internal`；只读部署应明确采用手工编辑 + 重启流程。
 - 配置写入不改变 `POST /api/v1/config/reload` 语义，也不改变只读控制面端点。
 
 ## #430 只读 API、SSE 与运维流程

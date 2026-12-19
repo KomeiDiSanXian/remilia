@@ -51,10 +51,10 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
 | `media-backend` | 是 | 是 | 媒体缓存关闭时 skip；local 通过；object 离线只校验配置（不联网），`--online` 执行只读 `HEAD bucket` 连通性/凭据探测；不输出 endpoint/凭据 |
-| `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` |
-| `secrets` | 仅配置了密钥引用/provider/加密时 | 是 | 校验 provider 静态配置、本地 env/file 引用缺失/过期、provider 连通性（`--online` 才联网）与信封加密密钥（key id/解码/active）就绪；离线模式跳过外部 provider 网络检查并提示 `--online`；报告不包含任何密钥值 |
+| `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` 或至少一个 `admin.tokens` |
+| `secrets` | 仅配置了密钥引用/provider/加密时 | 是 | 校验 provider 静态配置、本地 env/file 引用缺失/过期、provider 连通性（`--online` 才联网）与信封加密密钥（key id/解码/active）就绪；离线模式跳过外部 provider 网络检查并提示 `--online`；报告不包含任何密钥值。仅设置 `secrets.timeout` 不会追加此行 |
 | `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info` |
-| `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用 |
+| `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用，并按插件声明的 `ConfigSchema` 校验配置（类型/必填/枚举/未知键等，与 `--check`/启动一致；不执行插件 Setup） |
 | `plugin-installations` | 是 | 是 | 只读报告 `external_plugins`/包管理器安装健康：配置/lockfile/制品哈希/manifest 副本/签名漂移与挂起事务（`fail`），手工条目无信任策略时标 `manual`；不执行 guest 代码、不恢复事务 |
 | `clock-skew` | 是 | 是 | 配置了 Redis 时比较 Redis `TIME` 与本机时钟，超过 ±5s 判 fail；未配置 Redis 时 skip |
 
@@ -85,9 +85,9 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 
 ## 插件 doctor 检查（#426）
 
-运行中的插件可通过 `pctx.DoctorChecks.Add(plugin.DoctorCheck{...})` 注册检查；`doctor.Run` 在十项固定检查之后按名称顺序追加插件检查（报告名称 `plugin.<plugin>.<check>`，account scope 含 `tenant/platform/account` 段）。每个插件检查有独立超时（注册声明的超时或 `--timeout` 取较小值，最大 10s）、panic 恢复与 goroutine 隔离：单项失败、超时或 panic 只影响该条目，不中止其他检查；`details` 限制深度/条目/字符串长度。插件检查输出与固定检查一样经过密钥脱敏（配置凭据与注册表密钥）。
+运行中的插件可通过 `pctx.DoctorChecks.Add(plugin.DoctorCheck{...})` 注册检查；`doctor.Run` 在固定检查（12 项，配置了密钥/provider/加密时为 13 项）之后按名称顺序追加插件检查（报告名称 `plugin.<plugin>.<check>`，account scope 含 `tenant/platform/account` 段）。每个插件检查有独立超时（注册声明的超时或 `--timeout` 取较小值，最大 10s）、panic 恢复与 goroutine 隔离：单项失败、超时或 panic 只影响该条目，不中止其他检查；`details` 限制深度/条目/字符串长度。插件检查输出与固定检查一样经过密钥脱敏（配置凭据与注册表密钥）。
 
-`GET /api/v1/doctor`（operator/owner）把运行中 Host 的注册表传入 doctor，因此会包含插件检查；离线 CLI `remilia doctor` 没有运行中的插件 Host，只执行固定十项检查。插件 Disable/Reload/Teardown 会原子移除/替换其检查条目。
+`GET /api/v1/doctor`（operator/owner）把运行中 Host 的注册表传入 doctor，因此会包含插件检查；离线 CLI `remilia doctor` 没有运行中的插件 Host，只执行固定 12 项检查（配置了密钥/provider/加密时追加 secrets 为 13 项）。插件 Disable/Reload/Teardown 会原子移除/替换其检查条目。
 
 ## 在线模式与实时账号安全
 
@@ -176,9 +176,15 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
 
 - v2 没有独立的插件数据目录：日志默认写 stderr，配置 `logging.file` 时同时写文件；
   插件状态走 state 后端。doctor 只检查实际存在的 state/spool/outbox/dlq/lease 目录。
-- 插件配置没有声明式 schema：doctor 能发现未知插件名、禁用依赖、`enabled` 类型错误，但拼错的
-  配置键仍要看启动日志或插件文档。
-- v2 尚未提供 `observability.pprof` 配置，`admin` 检查只覆盖 `admin.listen`/`admin.token`。
+- 插件配置支持声明式 `ConfigSchema`（`plugin/config_schema.go`）：`--check`、启动/Host
+  加载和 `doctor` 的 `plugins` 检查都会校验 `plugins.<name>` 的类型、必填、枚举、模式、
+  条件字段与未知键；`doctor` 不实例化插件、不执行 `Setup` 或依赖运行环境的插件自定义检查。
+- v2 已提供 `observability.pprof` 配置（见 [可观测性](OBSERVABILITY.md)），其字段、token
+  规则与非回环监听约束由 `config` 检查（与 `--check` 同一加载校验路径）检查；`admin`
+  检查只验证 `admin.listen` 与 `admin.token`/`admin.tokens` 规则，不探测 pprof listener 连通性。
+- `secrets` 检查只在配置了密钥引用、provider（`providers.file.dir`、`providers.vault.url/token`）
+  或 `secrets.encryption` 时追加；仅设置 `secrets.timeout` 不改变默认检查数量与输出
+  （见 [密钥引用与信封加密](../04-operations/SECRETS.md)）。
 - Redis spool 探测复刻运行期连接参数；如果实际部署依赖 Redis AUTH 而运行期未传凭据，doctor 会
   如实报 `NOAUTH`，不会用 lease 凭据掩盖问题。
 - `unknown` 不会让命令失败；切换门禁应以 `summary.fail == 0` 且人工确认 `unknown` 为准。

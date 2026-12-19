@@ -84,6 +84,7 @@ import (
 	_ "github.com/glebarez/go-sqlite"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
@@ -127,8 +128,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs := flag.NewFlagSet("remilia-import", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dbPath := fs.String("db", "data/bot.db", "v1 SQLite database path")
-	stateDir := fs.String("state-dir", "", "v2 state directory (default data/<tenant>/<platform>/<account>/state)")
-	stateBackend := fs.String("state-backend", "file", "v2 state backend: file | sqlite")
+	stateDir := fs.String("state-dir", "", "v2 state directory (default data/<tenant>/<platform>/<account>/state; must match runtime state_dir/state.dir)")
+	stateBackend := fs.String("state-backend", "file", "v2 state backend: file | sqlite (must match runtime state.backend; recommended: sqlite)")
+	configPath := fs.String("config", "", "optional v2 config path; infer and verify -state-backend/-state-dir against runtime state.backend/accounts[].state_dir")
 	account := fs.String("account", "", "account ref: tenant/platform/account")
 	rolesPath := fs.String("roles", "", "custom v2 role definitions (JSON/YAML)")
 	dryRun := fs.Bool("dry-run", false, "print changes without writing")
@@ -147,12 +149,23 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		return err
 	}
 	msglogDBExplicit := false
+	stateDirExplicit := false
+	stateBackendExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "msglog-db" {
+		switch f.Name {
+		case "msglog-db":
 			msglogDBExplicit = true
+		case "state-dir":
+			stateDirExplicit = true
+		case "state-backend":
+			stateBackendExplicit = true
 		}
 	})
 	types, err := parseImportTypes(*typesRaw)
+	if err != nil {
+		return err
+	}
+	stateBackendName, err := normalizeImportStateBackend(*stateBackend)
 	if err != nil {
 		return err
 	}
@@ -199,11 +212,42 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	// 只导入 messagelog 时不读取也不创建 state。
 	needState := types.has(typePermission) || types.has(typeACL) || types.has(typeWelcome) ||
 		types.has(typeCustomCommands) || types.has(typeAutoresponder)
+	if needState && strings.TrimSpace(*configPath) != "" {
+		// #647：显式传入运行时配置时，校验（或推断）目标后端/目录与 v2 配置一致，
+		// 避免把 state 写入 v2 永远不会读取的后端或目录。
+		cfg, cfgErr := app.LoadConfigForDoctor(*configPath)
+		if cfgErr != nil {
+			return fmt.Errorf("load -config %s: %w", *configPath, cfgErr)
+		}
+		target, targetErr := resolveRuntimeStateTarget(cfg, ref)
+		if targetErr != nil {
+			return targetErr
+		}
+		if !stateBackendExplicit {
+			stateBackendName = target.Backend
+		}
+		if !stateDirExplicit {
+			dir = target.Dir
+		}
+		if stateBackendName != target.Backend {
+			return fmt.Errorf("state backend mismatch: -state-backend=%s but config %s has state.backend=%s for account %s; import with -state-backend %s (or omit it with -config) so v2 can read the imported state",
+				stateBackendName, *configPath, target.Backend, ref.Key(), target.Backend)
+		}
+		if !sameStateDir(dir, target.Dir) {
+			return fmt.Errorf("state dir mismatch: target %s but config %s expects account %s state dir %s; pass -state-dir %s (or omit it with -config)",
+				dir, *configPath, ref.Key(), target.Dir, target.Dir)
+		}
+	}
+	if needState {
+		if err := guardStateDirBackend(dir, stateBackendName); err != nil {
+			return err
+		}
+	}
 	var snapshot *snapshotStore
 	if needState {
 		// dry-run 与正常导入都需要读取现有 v2 state（只读快照），用于报告有效的
 		// acl/mode 以及逐项 add/remove/skip 差异决策（#269/#347）。
-		snapshot, err = loadStateSnapshot(ctx, *stateBackend, dir, ref.Key())
+		snapshot, err = loadStateSnapshot(ctx, stateBackendName, dir, ref.Key())
 		if err != nil {
 			return err
 		}
@@ -244,8 +288,13 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 			return err
 		}
 	}
-	fmt.Fprintf(stdout, "account=%s types=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
-		ref.Key(), strings.Join(types.names(), ","), len(plan.perms), aclMode, len(acl.Entries), acl.Unmapped)
+	if needState {
+		fmt.Fprintf(stdout, "account=%s types=%s state_backend=%s state_dir=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
+			ref.Key(), strings.Join(types.names(), ","), stateBackendName, dir, len(plan.perms), aclMode, len(acl.Entries), acl.Unmapped)
+	} else {
+		fmt.Fprintf(stdout, "account=%s types=%s users=%d acl_mode=%s acl_users=%d acl_unmapped=%d\n",
+			ref.Key(), strings.Join(types.names(), ","), len(plan.perms), aclMode, len(acl.Entries), acl.Unmapped)
+	}
 	if types.has(typePermission) {
 		printRoleReport(stdout, plan, roleDefs)
 	}
@@ -347,6 +396,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		if types.has(typeMessagelog) {
 			fmt.Fprintln(stdout, "dry-run: no messages written")
 		}
+		if needState {
+			fmt.Fprintf(stdout, "dry-run: state backend=%s dir=%s\n", stateBackendName, dir)
+		}
 		fmt.Fprintln(stdout, "dry-run: no state written")
 		return errors.Join(roleReportError(plan, roleDefs), legacyUnmappedError(reports))
 	}
@@ -355,14 +407,14 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	written := map[string]int{}
 	if needState {
 		var store state.Store
-		switch *stateBackend {
-		case "file":
+		switch stateBackendName {
+		case importStateBackendFile:
 			s, err := filestore.Open(filestore.Config{Dir: dir})
 			if err != nil {
 				return err
 			}
 			store = s
-		case "sqlite":
+		case importStateBackendSQLite:
 			s, err := sqlitestore.Open(sqlitestore.Config{Path: filepath.Join(dir, "state.db")})
 			if err != nil {
 				return err
@@ -370,7 +422,7 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 			defer func() { _ = s.Close() }()
 			store = s
 		default:
-			return fmt.Errorf("unsupported state backend %q (want file or sqlite)", *stateBackend)
+			return fmt.Errorf("unsupported state backend %q (want file or sqlite)", stateBackendName)
 		}
 		scoped := state.Scoped(store, ref.Key())
 		if types.has(typePermission) || types.has(typeACL) {
@@ -390,9 +442,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	for _, report := range reports {
 		printLegacyReport(stdout, report, false)
 	}
-	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s welcome=%d customcommands=%d autoresponder=%d messagelog=%d msglog_backend=%s msglog_dir=%s state=%s\n",
+	fmt.Fprintf(stdout, "imported permissions=%d role_users=%d acl_users=%d acl_mode=%s welcome=%d customcommands=%d autoresponder=%d messagelog=%d msglog_backend=%s msglog_dir=%s state_backend=%s state=%s\n",
 		users, roleUsers, aclUsers, aclMode, written[typeWelcome], written[typeCustomCommands], written[typeAutoresponder],
-		msglogImported, msglogBackendName, msglogDirPath, dir)
+		msglogImported, msglogBackendName, msglogDirPath, stateBackendName, dir)
 	return errors.Join(roleReportError(plan, roleDefs), legacyUnmappedError(reports))
 }
 
