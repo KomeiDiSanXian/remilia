@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
@@ -63,6 +64,8 @@ type Plugin struct {
 	// 快照（transport.StreamFallback 也会丢弃非 Final 分片）。
 	streamSupported bool
 
+	// timeout 用于预算预留过期时间（崩溃/挂起预留自动释放）。
+	timeout  time.Duration
 	registry *coreai.Registry
 	kb       *coreai.KnowledgeBase
 	media    media.Store
@@ -82,6 +85,23 @@ type Plugin struct {
 
 	history        historyProvider
 	resolveHistory func() historyProvider
+
+	// 会话记忆、每会话策略与预算（#434）。
+	sessionCfg      sessionConfig
+	sessions        *SessionStore
+	policies        *PolicyStore
+	budgets         *BudgetStore
+	cleanupInterval time.Duration
+	cleanupStop     chan struct{}
+	cleanupDone     chan struct{}
+	cleanupStopOnce sync.Once
+	runLocks        *keyedLock
+	runSeq          atomic.Uint64
+	activeMu        sync.Mutex
+	activeRuns      map[string]map[string]context.CancelFunc
+	logMu           sync.Mutex
+	logWindows      map[string]logWindowState
+	metrics         aiMetrics
 
 	mcpMu         sync.Mutex
 	mcpCtx        context.Context
@@ -136,6 +156,7 @@ func New() *plugin.Descriptor {
 			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单与 permissions 覆盖"},
 			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers（streamable_http|sse|stdio、stdio command/args/env/env_allowlist/cwd、headers、reconnect、allow/deny_tools）外部工具服务器"},
 			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
+			{Key: "session", Type: plugin.ConfigTypeAny, Description: "会话记忆/policy：enabled/history_mode/history_limit/max_messages/retention_days/cleanup_interval/max_chats/allowed_models/cost_per_1k_tokens/default_budget_tokens/default_budget_cost/default_rate_limit/rate_window"},
 		},
 		ValidateConfig: validateConfigHook,
 		Setup:          setup,
@@ -167,12 +188,18 @@ func setup(pctx *plugin.Context) (any, error) {
 		reasoningEffort: cfg.reasoningEffort,
 		contentLimits:   cfg.contentLimits,
 		tools:           cfg.tools,
+		timeout:         cfg.timeout,
 		engine:          pctx.Engine,
 		audit:           pctx.Audit,
 		logger:          logger,
 		now:             pctx.Now,
 		httpClient:      pctx.HTTPClient,
 		redactor:        newSecretRedactor(cfg),
+		sessionCfg:      cfg.session,
+		cleanupInterval: cfg.session.cleanupInterval,
+		runLocks:        newKeyedLock(),
+		activeRuns:      make(map[string]map[string]context.CancelFunc),
+		logWindows:      make(map[string]logWindowState),
 	}
 	if cache, ok := pctx.Services[plugin.ServiceMedia].(*media.Cache); ok && cache != nil && cache.Store != nil {
 		p.media = cache.Store
@@ -226,9 +253,51 @@ func setup(pctx *plugin.Context) (any, error) {
 	if !offline || injectedHTTP {
 		p.setupMCP(pctx.Ctx, cfg)
 	}
+	if err := p.initSessionStores(pctx); err != nil {
+		return nil, err
+	}
 	p.bindHistory(pctx)
 	p.registerCommands(pctx.Engine)
+	if pctx.Metrics != nil {
+		if err := p.registerMetrics(pctx.Metrics); err != nil && p.logger != nil {
+			p.logger.Warn("ai: register session metrics failed", "error", p.redactError(err))
+		}
+	}
+	_, _ = p.CleanupExpired(context.Background())
+	p.startCleanupLoop()
 	return p, nil
+}
+
+// initSessionStores 初始化会话/策略/预算存储；默认配置也允许管理员按会话
+// 显式启用策略，但不会自动记录或注入任何历史。
+func (p *Plugin) initSessionStores(pctx *plugin.Context) error {
+	if p == nil || pctx == nil {
+		return errors.New("ai: plugin context is required")
+	}
+	store := pctx.State
+	if store == nil {
+		store = state.NewMemory()
+	}
+	sessions, err := NewSessionStore(store, SessionStoreConfig{
+		MaxMessages: p.sessionCfg.maxMessages,
+		Now:         p.nowTime,
+	})
+	if err != nil {
+		return err
+	}
+	defaults := p.defaultPolicy()
+	policies, err := NewPolicyStore(store, defaults, PolicyStoreConfig{Now: p.nowTime})
+	if err != nil {
+		return err
+	}
+	budgets, err := NewBudgetStore(store, BudgetStoreConfig{Now: p.nowTime})
+	if err != nil {
+		return err
+	}
+	p.sessions = sessions
+	p.policies = policies
+	p.budgets = budgets
+	return nil
 }
 
 func buildProvider(cfg pluginConfig, pctx *plugin.Context) (coreai.Provider, error) {
@@ -454,19 +523,31 @@ func (p *Plugin) bindHistory(pctx *plugin.Context) {
 func (p *Plugin) registerCommands(eng *engine.Engine) {
 	def := command.Definition{
 		Name:        "ai",
-		Usage:       "/ai <提示词> | /ai status|model <name>|tools|kb <add|query|list|delete|reindex|import|stats> ...",
-		Summary:     "AI 对话（ai.use）；管理命令需要 admin",
+		Usage:       "/ai <提示词> | /ai reset|undo|retry|stop|summary|status|model <name>|tools|policy ...|kb ...",
+		Summary:     "AI 对话（ai.use）；会话控制（ai.use）；管理命令/策略需要 admin",
 		Category:    "AI",
-		Description: "对话历史按会话 opt-in 来自 messagelog；工具调用逐次检查 ai.tool.<server>.<name> 权限。",
+		Description: "对话历史按会话 opt-in（messagelog 或 session 策略）；工具调用逐次检查 ai.tool.<server>.<name> 权限；/ai stop 取消进行中请求。",
 		Subcommands: []command.Subcommand{
-			{Name: "status", Usage: "/ai status", Summary: "查看 provider/模型/工具/知识库状态（admin）"},
+			{Name: "reset", Usage: "/ai reset", Summary: "重置当前会话记录（ai.use）"},
+			{Name: "undo", Usage: "/ai undo", Summary: "撤销最近一轮对话（ai.use）"},
+			{Name: "retry", Usage: "/ai retry", Summary: "重试最近一条用户消息（ai.use）"},
+			{Name: "stop", Usage: "/ai stop", Summary: "停止当前会话进行中的请求（ai.use）"},
+			{Name: "summary", Usage: "/ai summary", Summary: "查看当前会话的确定性本地摘要（ai.use）"},
+			{Name: "status", Usage: "/ai status", Summary: "查看 provider/模型/工具/知识库/会话状态（admin）"},
 			{Name: "model", Usage: "/ai model <name>", Summary: "切换当前模型（admin，重启后恢复配置）"},
 			{Name: "tools", Usage: "/ai tools", Summary: "列出已发现工具及权限（admin）"},
+			{Name: "policy", Usage: "/ai policy ...", Summary: "查看/管理当前会话策略：开关、历史模式/上限、模型白名单、预算/限速（admin）"},
 			{Name: "kb", Usage: "/ai kb add|query|list|delete|reindex|import|stats ...", Summary: "知识库管理与混合检索（admin）"},
 		},
 		Examples: []string{
 			"/ai 总结一下今天的讨论",
+			"/ai reset",
+			"/ai retry",
+			"/ai stop",
 			"/ai model gpt-4.1-mini",
+			"/ai policy enable",
+			"/ai policy history session 20",
+			"/ai policy budget 10000 0.5",
 			"/ai kb add 部署 运行 remilia --check 校验配置",
 			"/ai kb list 20 0",
 			"/ai kb import <v1 或 v2 JSON>",
@@ -489,7 +570,9 @@ func (p *Plugin) handleCommand(c *engine.Context) error {
 		return p.replyText(c, "用法："+defUsage(c))
 	}
 	switch strings.ToLower(args[0]) {
-	case "status", "model", "tools", "kb":
+	case "reset", "undo", "retry", "stop", "summary":
+		return p.handleSessionCommand(c, strings.ToLower(args[0]))
+	case "status", "model", "tools", "kb", "policy":
 		return p.handleAdmin(c, args)
 	case "help":
 		return p.replyText(c, "用法："+defUsage(c))
@@ -500,12 +583,19 @@ func (p *Plugin) handleCommand(c *engine.Context) error {
 
 func (p *Plugin) handleAdmin(c *engine.Context, args []string) error {
 	if !p.allowed(c, permissionAdmin) {
-		if strings.EqualFold(args[0], "kb") {
+		switch strings.ToLower(args[0]) {
+		case "kb":
 			sub := "unknown"
 			if len(args) > 1 {
 				sub = strings.ToLower(strings.TrimSpace(args[1]))
 			}
 			p.auditKB(c, sub, "denied", nil)
+		case "policy":
+			sub := "show"
+			if len(args) > 1 {
+				sub = strings.ToLower(strings.TrimSpace(args[1]))
+			}
+			p.auditPolicy(c, sub, "denied", map[string]any{"reason": "permission"})
 		}
 		return p.replyText(c, "权限不足：需要 admin 权限。")
 	}
@@ -528,6 +618,8 @@ func (p *Plugin) handleAdmin(c *engine.Context, args []string) error {
 		return p.handleTools(c)
 	case "kb":
 		return p.handleKB(c, args[1:])
+	case "policy":
+		return p.handlePolicy(c, args[1:])
 	default:
 		return p.replyText(c, "未知管理子命令："+args[0])
 	}
@@ -540,6 +632,11 @@ func (p *Plugin) handleStatus(c *engine.Context) error {
 		p.providerName, p.currentModel(), p.stream, p.streamSupported)
 	fmt.Fprintf(&b, "history=messagelog limit=%d chats=%d (opt-in)\nmax_tool_rounds=%d\n",
 		p.historyLimit, len(p.historyChats), p.maxToolRounds)
+	policy, stored := p.effectivePolicy(c.Context(), c.Event().Chat.ID)
+	fmt.Fprintf(&b, "session.enabled=%t session.mode=%s session.limit=%d stored_policy=%t\n",
+		p.sessionCfg.enabled, p.sessionCfg.historyMode, p.sessionCfg.historyLimit, stored)
+	fmt.Fprintf(&b, "chat.policy.enabled=%t chat.history_mode=%s chat.history_limit=%d chat.model=%s\n",
+		policy.Enabled, policy.HistoryMode, policy.HistoryLimit, displayOrDash(policy.Model))
 	fmt.Fprintf(&b, "tools=%d\n", len(tools))
 	if stats, err := p.kb.Stats(c.Context()); err == nil {
 		fmt.Fprintf(&b, "kb_documents=%d kb_chunks=%d kb_index_state=%s\n",

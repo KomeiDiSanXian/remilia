@@ -122,7 +122,7 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 ## 8. AI 与知识库
 
 - `ai` 框架包只提供与账号/插件无关的原语：`Provider`（`EchoProvider` 离线、`OpenAIProvider`、`AnthropicProvider`）、`Tool`/`Registry`（执行前经 `Authorizer` 权限检查，`Replace` 原子替换）、`MCPClient`（Streamable HTTP/旧版 SSE/stdio：initialize/分页 tools/list/tools/call、`tools/list_changed` 通知与有界重连）、`EmbeddingProvider`（none/fake/OpenAI 兼容嵌入）与 `VectorIndex`（in-state 版本化向量索引）、`KnowledgeBase`（state/filestore 文档存储 + 确定性分块/嵌入/BM25+向量混合检索，默认无嵌入回退关键词）。
-- `builtin/ai` 组装账号级配置、`/ai` 命令、按会话 opt-in 的 messagelog 历史（过滤命令/敏感信息）、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、流式回复（`Capabilities.Stream` 或回退）、审计（`ai.tool`/`ai.kb`）、知识库指标（`plugin.StatsProvider`）与离线回放强制 echo；详见 [AI 运维](../04-operations/AI.md)。
+- `builtin/ai` 组装账号级配置、`/ai` 命令、按会话 opt-in 的 messagelog 历史与会话记忆（默认关闭；过滤命令/敏感信息/PII；会话控制 reset/undo/retry/stop/summary、每会话策略/模型白名单/预算/限速与保留清理/擦除）、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、流式回复（`Capabilities.Stream` 或回退）、审计（`ai.session`/`ai.policy`/`ai.tool`/`ai.kb`）、知识库与会话指标（`plugin.StatsProvider`）与离线回放强制 echo；详见 [AI 运维](../04-operations/AI.md)。
 
 ## 9. 失败语义与就绪
 

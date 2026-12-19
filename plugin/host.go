@@ -1612,7 +1612,7 @@ func (h *Host) ReloadPluginConfig(ctx context.Context, name string, raw map[stri
 		h.mu.Unlock()
 		return fmt.Errorf("plugin %q is not loaded", name)
 	}
-	if err := h.reloadPluginLocked(ctx, name); err != nil {
+	if err := h.reloadPluginLockedWithFallback(ctx, name, oldConfig); err != nil {
 		h.mu.Lock()
 		h.cfg.Config = oldConfig
 		h.mu.Unlock()
@@ -1649,6 +1649,12 @@ func validateNamedPluginConfig(registry *Registry, name string, raw map[string]a
 }
 
 func (h *Host) reloadPluginLocked(ctx context.Context, name string) error {
+	return h.reloadPluginLockedWithFallback(ctx, name, nil)
+}
+
+// reloadPluginLockedWithFallback 执行重载；fallbackConfig 非空时在失败回滚前先恢复旧配置，
+// 避免 restoreAfterFailedReload 使用导致失败的新配置重试 Setup。
+func (h *Host) reloadPluginLockedWithFallback(ctx context.Context, name string, fallbackConfig map[string]map[string]any) error {
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()
@@ -1692,6 +1698,11 @@ func (h *Host) reloadPluginLocked(ctx context.Context, name string) error {
 		h.cfg.Engine.RemoveGroup(h.registrationGroup(name))
 	}
 	if err := h.prepareOne(ctx, name, activated); err != nil {
+		if fallbackConfig != nil {
+			h.mu.Lock()
+			h.cfg.Config = fallbackConfig
+			h.mu.Unlock()
+		}
 		return h.restoreAfterFailedReload(ctx, name, activated, err)
 	}
 	h.publishReloaded(ctx, name, false)

@@ -423,7 +423,7 @@ func (p *Plugin) PluginStats() plugin.Stats {
 	if kbStats.Fallbacks > 0 {
 		fallbackFlag = 1
 	}
-	stats.Metrics = map[string]float64{
+	metrics := map[string]float64{
 		"kb_documents":             float64(kbStats.Documents),
 		"kb_chunks":                float64(kbStats.Chunks),
 		"kb_index_bytes":           float64(kbStats.IndexBytes),
@@ -440,5 +440,61 @@ func (p *Plugin) PluginStats() plugin.Stats {
 		"kb_last_query_latency_ms": kbStats.LastQueryLatencyMS,
 		"kb_avg_query_latency_ms":  kbStats.AvgQueryLatencyMS,
 	}
+	p.addSessionMetrics(metrics)
+	stats.Metrics = metrics
 	return stats
+}
+
+// addSessionMetrics 填充 #434 会话记忆/策略/预算指标；不包含会话内容、密钥
+// 或高基数 chat 标签，存储读取失败只降级为错误计数。
+func (p *Plugin) addSessionMetrics(metrics map[string]float64) {
+	if p == nil || metrics == nil {
+		return
+	}
+	if p.sessionCfg.enabled {
+		metrics["session_enabled"] = 1
+	}
+	metrics["session_storage_errors"] = float64(p.metrics.storageErrors.Load())
+	metrics["session_corrupt_records"] = float64(p.metrics.corruptRecords.Load())
+	metrics["session_corrupt_policies"] = float64(p.metrics.corruptPolicies.Load())
+	metrics["session_corrupt_budgets"] = float64(p.metrics.corruptBudgets.Load())
+	metrics["session_resets"] = float64(p.metrics.resets.Load())
+	metrics["session_undos"] = float64(p.metrics.undos.Load())
+	metrics["session_retries"] = float64(p.metrics.retries.Load())
+	metrics["session_stops"] = float64(p.metrics.stops.Load())
+	metrics["session_summaries"] = float64(p.metrics.summaries.Load())
+	metrics["session_commands"] = float64(p.metrics.sessionCommands())
+	metrics["budget_denied"] = float64(p.metrics.budgetDenied.Load())
+	metrics["rate_limited"] = float64(p.metrics.rateLimited.Load())
+	metrics["model_override_rejected"] = float64(p.metrics.modelRejected.Load())
+	metrics["session_cleanup_runs"] = float64(p.metrics.cleanupRuns.Load())
+	metrics["session_cleanup_deleted"] = float64(p.metrics.cleanupDeleted.Load())
+	metrics["policy_updates"] = float64(p.metrics.policyUpdates.Load())
+	metrics["session_allowed_models"] = float64(len(p.sessionCfg.allowedModels))
+	ctx := context.Background()
+	if p.sessions != nil {
+		if sessStats, err := p.sessions.Stats(ctx); err == nil {
+			metrics["session_chats"] = float64(sessStats.Chats)
+			metrics["session_messages"] = float64(sessStats.Entries)
+			metrics["session_corrupt_chats"] = float64(sessStats.Corrupt)
+		} else {
+			metrics["session_stats_error"] = 1
+		}
+	}
+	if p.policies != nil {
+		if count, corrupt, err := p.policies.Stats(ctx); err == nil {
+			metrics["session_policies"] = float64(count)
+			metrics["session_corrupt_policy_records"] = float64(corrupt)
+		} else {
+			metrics["session_stats_error"] = 1
+		}
+	}
+	if p.budgets != nil {
+		if count, corrupt, err := p.budgets.Stats(ctx); err == nil {
+			metrics["session_budgets"] = float64(count)
+			metrics["session_corrupt_budget_records"] = float64(corrupt)
+		} else {
+			metrics["session_stats_error"] = 1
+		}
+	}
 }
