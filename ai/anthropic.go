@@ -224,7 +224,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			}
 		}
 		usage := toAnthropicUsage(decoded.Usage)
-		return fn(Delta{ToolCalls: msg.ToolCalls, Usage: &usage, Done: true})
+		return fn(Delta{ToolCalls: msg.ToolCalls, ThinkingBlocks: msg.ThinkingBlocks, Usage: &usage, Done: true})
 	}
 
 	decoder := newSSEDecoder(resp.Body)
@@ -233,7 +233,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 		name string
 		args bytes.Buffer
 	}
+	type thinkingState struct {
+		kind      string
+		thinking  strings.Builder
+		signature strings.Builder
+		data      string
+	}
 	toolStates := make(map[int]*toolState)
+	thinkingStates := make(map[int]*thinkingState)
 	blockKinds := make(map[int]string)
 	var (
 		usage    anthropicUsage
@@ -258,8 +265,36 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				Arguments: normalizeArguments(jsonx.RawMessage(state.args.Bytes())),
 			})
 		}
+		thinkingIndexes := make([]int, 0, len(thinkingStates))
+		for index := range thinkingStates {
+			thinkingIndexes = append(thinkingIndexes, index)
+		}
+		sort.Ints(thinkingIndexes)
+		var thinkingBlocks []ThinkingBlock
+		for _, index := range thinkingIndexes {
+			state := thinkingStates[index]
+			if state == nil {
+				continue
+			}
+			switch state.kind {
+			case "thinking":
+				if state.thinking.Len() == 0 && state.signature.Len() == 0 {
+					continue
+				}
+				thinkingBlocks = append(thinkingBlocks, ThinkingBlock{
+					Type:      "thinking",
+					Thinking:  state.thinking.String(),
+					Signature: state.signature.String(),
+				})
+			case "redacted_thinking":
+				if state.data == "" {
+					continue
+				}
+				thinkingBlocks = append(thinkingBlocks, ThinkingBlock{Type: "redacted_thinking", Data: state.data})
+			}
+		}
 		converted := toAnthropicUsage(usage)
-		return fn(Delta{ToolCalls: finalCalls, Usage: &converted, Done: true})
+		return fn(Delta{ToolCalls: finalCalls, ThinkingBlocks: thinkingBlocks, Usage: &converted, Done: true})
 	}
 	for {
 		frame, decodeErr := decoder.Next(ctx)
@@ -312,12 +347,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			var payload struct {
 				Index        int `json:"index"`
 				ContentBlock struct {
-					Type     string           `json:"type"`
-					Text     string           `json:"text,omitempty"`
-					Thinking string           `json:"thinking,omitempty"`
-					ID       string           `json:"id,omitempty"`
-					Name     string           `json:"name,omitempty"`
-					Input    jsonx.RawMessage `json:"input,omitempty"`
+					Type      string           `json:"type"`
+					Text      string           `json:"text,omitempty"`
+					Thinking  string           `json:"thinking,omitempty"`
+					Signature string           `json:"signature,omitempty"`
+					Data      string           `json:"data,omitempty"`
+					ID        string           `json:"id,omitempty"`
+					Name      string           `json:"name,omitempty"`
+					Input     jsonx.RawMessage `json:"input,omitempty"`
 				} `json:"content_block"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
@@ -325,6 +362,16 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			}
 			index := payload.Index
 			blockKinds[index] = payload.ContentBlock.Type
+			switch payload.ContentBlock.Type {
+			case "thinking", "redacted_thinking":
+				state := &thinkingState{
+					kind: payload.ContentBlock.Type,
+					data: payload.ContentBlock.Data,
+				}
+				state.thinking.WriteString(payload.ContentBlock.Thinking)
+				state.signature.WriteString(payload.ContentBlock.Signature)
+				thinkingStates[index] = state
+			}
 			switch payload.ContentBlock.Type {
 			case "tool_use":
 				state := &toolState{id: payload.ContentBlock.ID, name: payload.ContentBlock.Name}
@@ -364,6 +411,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 					Text        string `json:"text,omitempty"`
 					PartialJSON string `json:"partial_json,omitempty"`
 					Thinking    string `json:"thinking,omitempty"`
+					Signature   string `json:"signature,omitempty"`
 				} `json:"delta"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
@@ -392,13 +440,25 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 					return err
 				}
 			case "thinking_delta":
+				if state := thinkingStates[index]; state != nil {
+					state.thinking.WriteString(payload.Delta.Thinking)
+				} else {
+					state = &thinkingState{kind: "thinking"}
+					state.thinking.WriteString(payload.Delta.Thinking)
+					thinkingStates[index] = state
+				}
 				if payload.Delta.Thinking != "" {
 					if err := fn(Delta{Reasoning: payload.Delta.Thinking}); err != nil {
 						return err
 					}
 				}
 			case "signature_delta":
-				// 签名不进入用户可见内容。
+				state := thinkingStates[index]
+				if state == nil {
+					state = &thinkingState{kind: "thinking"}
+					thinkingStates[index] = state
+				}
+				state.signature.WriteString(payload.Delta.Signature)
 			default:
 				// 未知 delta 类型忽略，保持流可继续。
 			}
@@ -491,6 +551,9 @@ type anthropicMessage struct {
 type anthropicBlock struct {
 	Type      string           `json:"type"`
 	Text      string           `json:"text,omitempty"`
+	Thinking  string           `json:"thinking,omitempty"`
+	Signature string           `json:"signature,omitempty"`
+	Data      string           `json:"data,omitempty"`
 	Source    *anthropicSource `json:"source,omitempty"`
 	ID        string           `json:"id,omitempty"`
 	Name      string           `json:"name,omitempty"`
@@ -571,6 +634,21 @@ func (p *AnthropicProvider) buildRequest(req Request, stream bool) (anthropicReq
 			appendMessage("user", blocks)
 		case RoleAssistant:
 			var blocks []anthropicBlock
+			for _, block := range msg.ThinkingBlocks {
+				switch block.Type {
+				case "thinking":
+					blocks = append(blocks, anthropicBlock{
+						Type:      "thinking",
+						Thinking:  block.Thinking,
+						Signature: block.Signature,
+					})
+				case "redacted_thinking":
+					blocks = append(blocks, anthropicBlock{Type: "redacted_thinking", Data: block.Data})
+				}
+			}
+			if len(msg.ThinkingBlocks) == 0 && msg.Reasoning != "" {
+				blocks = append(blocks, anthropicBlock{Type: "thinking", Thinking: msg.Reasoning})
+			}
 			for _, part := range MessageParts(msg) {
 				if part.Type != PartText {
 					return anthropicRequest{}, fmt.Errorf("%w: assistant message only supports text and tool calls", ErrInvalidContent)
@@ -621,20 +699,7 @@ func (p *AnthropicProvider) buildRequest(req Request, stream bool) (anthropicReq
 		})
 	}
 	if req.Reasoning != nil {
-		budget := req.Reasoning.BudgetTokens
-		if budget == 0 {
-			switch strings.ToLower(strings.TrimSpace(req.Reasoning.Effort)) {
-			case "high":
-				budget = 8192
-			case "medium":
-				budget = 4096
-			default:
-				budget = 1024
-			}
-		}
-		if budget < 1024 {
-			budget = 1024
-		}
+		budget := AnthropicReasoningBudget(req.Reasoning.Effort, req.Reasoning.BudgetTokens)
 		if maxTokens <= 1024 {
 			return anthropicRequest{}, fmt.Errorf("%w: anthropic reasoning requires max_tokens > 1024", ErrInvalidRequest)
 		}
@@ -644,6 +709,27 @@ func (p *AnthropicProvider) buildRequest(req Request, stream bool) (anthropicReq
 		out.Thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
 	}
 	return out, nil
+}
+
+// AnthropicReasoningBudget 返回 Anthropic extended thinking 的有效预算：
+// 显式 BudgetTokens 优先，否则按 low/medium/high 映射 1024/4096/8192，
+// 最小 1024。调用方可用它保证预算严格小于 max_tokens。
+func AnthropicReasoningBudget(effort string, budgetTokens int) int {
+	budget := budgetTokens
+	if budget <= 0 {
+		switch strings.ToLower(strings.TrimSpace(effort)) {
+		case "high":
+			budget = 8192
+		case "medium":
+			budget = 4096
+		default:
+			budget = 1024
+		}
+	}
+	if budget < 1024 {
+		budget = 1024
+	}
+	return budget
 }
 
 func encodeAnthropicParts(parts []ContentPart) ([]anthropicBlock, error) {
@@ -727,12 +813,14 @@ type anthropicResponse struct {
 }
 
 type anthropicResponseBlock struct {
-	Type     string           `json:"type"`
-	Text     string           `json:"text,omitempty"`
-	Thinking string           `json:"thinking,omitempty"`
-	ID       string           `json:"id,omitempty"`
-	Name     string           `json:"name,omitempty"`
-	Input    jsonx.RawMessage `json:"input,omitempty"`
+	Type      string           `json:"type"`
+	Text      string           `json:"text,omitempty"`
+	Thinking  string           `json:"thinking,omitempty"`
+	Signature string           `json:"signature,omitempty"`
+	Data      string           `json:"data,omitempty"`
+	ID        string           `json:"id,omitempty"`
+	Name      string           `json:"name,omitempty"`
+	Input     jsonx.RawMessage `json:"input,omitempty"`
 }
 
 func toAnthropicMessage(decoded anthropicResponse) (Message, string, error) {
@@ -745,6 +833,16 @@ func toAnthropicMessage(decoded anthropicResponse) (Message, string, error) {
 			text.WriteString(block.Text)
 		case "thinking":
 			reasoning.WriteString(block.Thinking)
+			out.ThinkingBlocks = append(out.ThinkingBlocks, ThinkingBlock{
+				Type:      "thinking",
+				Thinking:  block.Thinking,
+				Signature: block.Signature,
+			})
+		case "redacted_thinking":
+			out.ThinkingBlocks = append(out.ThinkingBlocks, ThinkingBlock{
+				Type: "redacted_thinking",
+				Data: block.Data,
+			})
 		case "tool_use":
 			id := strings.TrimSpace(block.ID)
 			if id == "" {

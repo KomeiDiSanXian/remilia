@@ -618,8 +618,89 @@ func bodyHash(body []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// fingerprint 规范化请求：方法、scheme/host/path、排序 query、非敏感 headers、body hash。
+// fingerprint 规范化请求：方法、scheme/host/path、排序并按 Options 脱敏的 query、
+// 非敏感 headers、body hash。配置的红名单 header/query 与默认敏感项一致地从
+// 指纹中归一化，旋转被脱敏的值不会导致回放失配。
 func requestFingerprint(req *http.Request, body []byte) string {
+	return requestFingerprintWithOptions(req, body, Options{})
+}
+
+func (m *Manager) requestFingerprint(req *http.Request, body []byte) string {
+	return requestFingerprintWithOptions(req, body, m.opts)
+}
+
+func requestFingerprintWithOptions(req *http.Request, body []byte, opts Options) string {
+	var b strings.Builder
+	b.WriteString(strings.ToUpper(req.Method))
+	b.WriteByte('\n')
+	if req.URL != nil {
+		b.WriteString(strings.ToLower(req.URL.Scheme))
+		b.WriteByte('\n')
+		b.WriteString(strings.ToLower(req.URL.Host))
+		b.WriteByte('\n')
+		b.WriteString(req.URL.EscapedPath())
+		b.WriteByte('\n')
+		if q := req.URL.Query(); len(q) > 0 {
+			keys := make([]string, 0, len(q))
+			for k := range q {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if isSensitiveQuery(k, opts.RedactQuery) {
+					b.WriteString(k)
+					b.WriteByte('=')
+					b.WriteString(Redacted)
+					b.WriteByte('&')
+					continue
+				}
+				vals := append([]string(nil), q[k]...)
+				for i := range vals {
+					vals[i] = redactValue(vals[i], opts.RedactValues)
+				}
+				sort.Strings(vals)
+				for _, v := range vals {
+					b.WriteString(k)
+					b.WriteByte('=')
+					b.WriteString(v)
+					b.WriteByte('&')
+				}
+			}
+		}
+	}
+	b.WriteByte('\n')
+	names := make([]string, 0, len(req.Header))
+	for name := range req.Header {
+		lower := strings.ToLower(name)
+		if isSkippedHeader(lower) || isSensitiveHeader(lower, opts.RedactHeaders) {
+			continue
+		}
+		names = append(names, lower)
+	}
+	sort.Strings(names)
+	for _, lower := range names {
+		var vals []string
+		for name, v := range req.Header {
+			if strings.ToLower(name) == lower {
+				for _, value := range v {
+					vals = append(vals, redactValue(value, opts.RedactValues))
+				}
+			}
+		}
+		sort.Strings(vals)
+		b.WriteString(lower)
+		b.WriteByte(':')
+		b.WriteString(strings.Join(vals, "\x00"))
+		b.WriteByte('\n')
+	}
+	b.WriteString(bodyHash(body))
+	sum := sha256.Sum256([]byte(b.String()))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// legacyRequestFingerprint 保留旧版指纹算法，用于兼容读取不含自定义 redaction
+// 配置的既有磁带文件；新录制始终写入新指纹。
+func legacyRequestFingerprint(req *http.Request, body []byte) string {
 	var b strings.Builder
 	b.WriteString(strings.ToUpper(req.Method))
 	b.WriteByte('\n')
@@ -795,24 +876,29 @@ func (m *Manager) storedHeaders(h http.Header) map[string][]string {
 }
 
 func (m *Manager) storedBody(contentType string, body []byte) []byte {
-	// 先替换显式秘密值。
-	replaced := body
-	changed := false
-	for _, secret := range m.opts.RedactValues {
-		if secret != "" && bytes.Contains(replaced, []byte(secret)) {
-			replaced = bytes.ReplaceAll(replaced, []byte(secret), []byte(Redacted))
-			changed = true
+	looksJSON := strings.Contains(strings.ToLower(contentType), "json") || looksLikeJSON(body)
+	if looksJSON {
+		var value any
+		if err := jsonx.Unmarshal(body, &value); err == nil {
+			if newValue, changed := redactJSONNode(value, m.opts.RedactValues); changed {
+				if raw, err := jsonx.Marshal(newValue); err == nil {
+					return raw
+				}
+			}
+			// 解析成功但显式秘密以转义/数字等非字符串形态出现时，尝试原始字节替换，
+			// 仅在仍保持合法 JSON 时采用。
+			replaced := redactRawBody(body, m.opts.RedactValues)
+			if !bytes.Equal(replaced, body) {
+				var check any
+				if jsonx.Unmarshal(replaced, &check) == nil {
+					return replaced
+				}
+			}
+			return body
 		}
 	}
-	if !changed {
-		replaced = body
-	}
-	if strings.Contains(strings.ToLower(contentType), "json") || looksLikeJSON(replaced) {
-		if redacted, ok := redactJSONSecrets(replaced, m.opts.RedactValues); ok {
-			return redacted
-		}
-	}
-	return replaced
+	// 非 JSON 或畸形 JSON：按原始字节与 JSON 转义形态替换显式秘密。
+	return redactRawBody(body, m.opts.RedactValues)
 }
 
 func looksLikeJSON(body []byte) bool {
@@ -823,56 +909,123 @@ func looksLikeJSON(body []byte) bool {
 	return trimmed[0] == '{' || trimmed[0] == '['
 }
 
+func rawSecretVariants(secrets []string) []string {
+	seen := make(map[string]struct{}, len(secrets)*2)
+	add := func(value string) {
+		if value == "" {
+			return
+		}
+		if _, ok := seen[value]; ok {
+			return
+		}
+		seen[value] = struct{}{}
+	}
+	for _, secret := range secrets {
+		add(secret)
+		encoded, err := jsonx.Marshal(secret)
+		if err != nil || len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+			continue
+		}
+		escaped := string(encoded[1 : len(encoded)-1])
+		add(escaped)
+		if strings.Contains(escaped, "/") {
+			add(strings.ReplaceAll(escaped, "/", `\/`))
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for value := range seen {
+		out = append(out, value)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+func redactRawBody(body []byte, secrets []string) []byte {
+	variants := rawSecretVariants(secrets)
+	if len(variants) == 0 || len(body) == 0 {
+		return body
+	}
+	out := body
+	for _, variant := range variants {
+		if !bytes.Contains(out, []byte(variant)) {
+			continue
+		}
+		out = bytes.ReplaceAll(out, []byte(variant), []byte(Redacted))
+	}
+	return out
+}
+
 func redactJSONSecrets(body []byte, secrets []string) ([]byte, bool) {
 	var value any
 	if err := jsonx.Unmarshal(body, &value); err != nil {
 		return nil, false
 	}
-	changed := redactJSONValue(value, secrets)
+	redacted, changed := redactJSONNode(value, secrets)
 	if !changed {
 		return nil, false
 	}
-	raw, err := jsonx.Marshal(value)
+	raw, err := jsonx.Marshal(redacted)
 	if err != nil {
 		return nil, false
 	}
 	return raw, true
 }
 
-func redactJSONValue(value any, secrets []string) bool {
+func redactJSONNode(value any, secrets []string) (any, bool) {
 	switch v := value.(type) {
 	case map[string]any:
 		changed := false
 		for key, item := range v {
 			if isSensitiveJSONKey(key) {
-				if _, isMap := item.(map[string]any); !isMap {
-					if _, isSlice := item.([]any); !isSlice {
-						v[key] = Redacted
+				switch item.(type) {
+				case map[string]any, []any:
+					newItem, childChanged := redactJSONNode(item, secrets)
+					if childChanged {
+						v[key] = newItem
 						changed = true
 					}
+				default:
+					v[key] = Redacted
+					changed = true
 				}
 				continue
 			}
-			if redactJSONValue(item, secrets) {
+			newItem, childChanged := redactJSONNode(item, secrets)
+			if childChanged {
+				v[key] = newItem
 				changed = true
 			}
 		}
-		return changed
+		return v, changed
 	case []any:
 		changed := false
-		for _, item := range v {
-			if redactJSONValue(item, secrets) {
+		for i, item := range v {
+			newItem, childChanged := redactJSONNode(item, secrets)
+			if childChanged {
+				v[i] = newItem
 				changed = true
 			}
 		}
-		return changed
+		return v, changed
 	case string:
-		// 字符串值中的显式秘密由上层 storedBody 的 bytes.ReplaceAll 处理；
-		// 这里只需要在需要时递归（没有子节点）。
-		return false
+		redacted := redactValue(v, secrets)
+		if redacted != v {
+			return redacted, true
+		}
+		return v, false
 	default:
-		return false
+		return value, false
 	}
+}
+
+func redactJSONValue(value any, secrets []string) bool {
+	_, changed := redactJSONNode(value, secrets)
+	return changed
 }
 
 func isSensitiveJSONKey(key string) bool {

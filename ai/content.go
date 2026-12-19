@@ -495,16 +495,76 @@ func redactPromptText(text string, req Request) string {
 			if part.Type != PartText {
 				continue
 			}
-			trimmed := strings.TrimSpace(part.Text)
-			if utf8.RuneCountInString(trimmed) >= 8 {
-				prompts = append(prompts, trimmed)
-			}
+			prompts = append(prompts, part.Text)
+		}
+	}
+	return redactPromptValues(text, prompts)
+}
+
+// redactPromptValues 从文本中移除显式输入文本（嵌入输入、文档/查询片段）。
+func redactPromptValues(text string, values []string) string {
+	if text == "" {
+		return text
+	}
+	prompts := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if utf8.RuneCountInString(trimmed) >= 8 {
+			prompts = append(prompts, trimmed)
 		}
 	}
 	for _, prompt := range sortedSecrets(prompts) {
+		if encoded, err := jsonx.Marshal(prompt); err == nil && len(encoded) >= 2 && encoded[0] == '"' && encoded[len(encoded)-1] == '"' {
+			if escaped := string(encoded[1 : len(encoded)-1]); escaped != prompt {
+				text = strings.ReplaceAll(text, escaped, redactedPromptPlaceholder)
+			}
+		}
 		text = strings.ReplaceAll(text, prompt, redactedPromptPlaceholder)
 	}
 	return text
+}
+
+// embeddingRedactionRequest 把嵌入输入包装为请求消息，以复用 Chat 相同的
+// 提示词/文档文本脱敏策略。
+func embeddingRedactionRequest(texts []string) Request {
+	messages := make([]Message, 0, len(texts))
+	for _, text := range texts {
+		messages = append(messages, Message{Role: RoleUser, Content: text})
+	}
+	return Request{Messages: messages}
+}
+
+// redactedError 保留原始 Unwrap 语义（供错误分类/重试判断），但 Error() 返回
+// 脱敏文本。
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+func (e *redactedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+// redactErrorText 在不改变错误链分类的前提下脱敏错误文本；无变化时返回原错误。
+func redactErrorText(err error, redact func(string) string) error {
+	if err == nil || redact == nil {
+		return err
+	}
+	msg := redact(err.Error())
+	if msg == err.Error() {
+		return err
+	}
+	return &redactedError{msg: msg, err: err}
 }
 
 // redactSecrets 替换给定秘密（API key）并兼容 "Bearer <key>" 形式。

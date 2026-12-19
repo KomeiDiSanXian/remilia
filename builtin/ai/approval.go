@@ -200,6 +200,12 @@ func (p *Plugin) pruneApprovalsLocked(now time.Time) {
 		}
 		req := entry.request
 		if req.status == approvalStatusPending || req.status == approvalStatusInitializing {
+			if !req.expires.IsZero() && !now.Before(req.expires) {
+				req.status = approvalStatusExpired
+				req.args = nil
+				req.baseEvent = event.Event{}
+				p.metrics.approvalsExpired.Add(1)
+			}
 			continue
 		}
 		if !req.expires.IsZero() && now.After(req.expires.Add(approvalTombstoneRetention)) {
@@ -332,6 +338,7 @@ func (p *Plugin) handleApprovalDecision(ic *engine.Context, request *approvalReq
 			p.auditToolForEvent(ev, request.tool, "approval_replayed", nil)
 			_ = ic.Reply(event.Segment{Type: event.SegmentText, Text: "该审批已处理，不会重复执行。"})
 		case approvalStatusExpired:
+			p.auditToolForEvent(baseEventOr(ev, request.baseEvent), request.tool, "approval_expired", nil)
 			_ = ic.Reply(event.Segment{Type: event.SegmentText, Text: "审批已过期，工具未执行。"})
 		case approvalStatusCancelled:
 			_ = ic.Reply(event.Segment{Type: event.SegmentText, Text: "审批已取消，工具未执行。"})
@@ -345,6 +352,7 @@ func (p *Plugin) handleApprovalDecision(ic *engine.Context, request *approvalReq
 		baseEvent := request.baseEvent
 		request.args = nil
 		request.baseEvent = event.Event{}
+		p.metrics.approvalsExpired.Add(1)
 		p.approvalMu.Unlock()
 		p.auditToolForEvent(baseEvent, toolName, "approval_expired", nil)
 		_ = ic.Reply(event.Segment{Type: event.SegmentText, Text: "审批已过期，工具未执行。"})
@@ -468,6 +476,7 @@ func (p *Plugin) observeApprovalInteraction(c *engine.Context) error {
 			statusToAudit = "approval_expired"
 			req.args = nil
 			req.baseEvent = event.Event{}
+			p.metrics.approvalsExpired.Add(1)
 		case ev.Sender.ID != req.user:
 			statusToAudit = "approval_wrong_user"
 			auditEvent = ev

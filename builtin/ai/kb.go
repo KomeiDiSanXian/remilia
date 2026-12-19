@@ -64,7 +64,7 @@ func (p *Plugin) handleKBAdd(c *engine.Context, args []string) error {
 		Content: []byte(text),
 	})
 	if err != nil {
-		p.auditKB(c, "add", "error", map[string]any{"error": err.Error()})
+		p.auditKB(c, "add", "error", map[string]any{"error": p.redactError(err)})
 		return p.replyText(c, "写入知识库失败："+p.redactError(err))
 	}
 	meta := map[string]any{
@@ -94,7 +94,7 @@ func (p *Plugin) handleKBQuery(c *engine.Context, args []string) error {
 	query := strings.TrimSpace(strings.Join(args, " "))
 	hits, err := p.kb.Query(c.Context(), query, 5)
 	if err != nil {
-		p.auditKB(c, "query", "error", map[string]any{"error": err.Error()})
+		p.auditKB(c, "query", "error", map[string]any{"error": p.redactError(err)})
 		return p.replyText(c, "检索知识库失败："+p.redactError(err))
 	}
 	meta := map[string]any{"hits": len(hits)}
@@ -138,7 +138,7 @@ func (p *Plugin) handleKBList(c *engine.Context, args []string) error {
 	}
 	result, err := p.kb.List(c.Context(), opts)
 	if err != nil {
-		p.auditKB(c, "list", "error", map[string]any{"error": err.Error()})
+		p.auditKB(c, "list", "error", map[string]any{"error": p.redactError(err)})
 		return p.replyText(c, "列出知识库失败："+p.redactError(err))
 	}
 	p.auditKB(c, "list", "ok", map[string]any{
@@ -174,7 +174,7 @@ func (p *Plugin) handleKBDelete(c *engine.Context, args []string) error {
 		return p.replyText(c, "文档 ID 不能为空。")
 	}
 	if err := p.kb.Delete(c.Context(), id); err != nil {
-		p.auditKB(c, "delete", "error", map[string]any{"document_id": id, "error": err.Error()})
+		p.auditKB(c, "delete", "error", map[string]any{"document_id": id, "error": p.redactError(err)})
 		return p.replyText(c, "删除知识库文档失败："+p.redactError(err))
 	}
 	p.auditKB(c, "delete", "ok", map[string]any{"document_id": id})
@@ -188,7 +188,7 @@ func (p *Plugin) handleKBReindex(c *engine.Context, args []string) error {
 	}
 	stats, err := p.kb.Reindex(c.Context())
 	if err != nil {
-		p.auditKB(c, "reindex", "error", map[string]any{"error": err.Error()})
+		p.auditKB(c, "reindex", "error", map[string]any{"error": p.redactError(err)})
 		return p.replyText(c, "重建知识库索引失败："+p.redactError(err))
 	}
 	p.auditKB(c, "reindex", "ok", map[string]any{
@@ -206,7 +206,7 @@ func (p *Plugin) handleKBStats(c *engine.Context, args []string) error {
 	}
 	stats, err := p.kb.Stats(c.Context())
 	if err != nil {
-		p.auditKB(c, "stats", "error", map[string]any{"error": err.Error()})
+		p.auditKB(c, "stats", "error", map[string]any{"error": p.redactError(err)})
 		return p.replyText(c, "读取知识库统计失败："+p.redactError(err))
 	}
 	p.auditKB(c, "stats", "ok", map[string]any{
@@ -250,7 +250,7 @@ func (p *Plugin) handleKBImport(c *engine.Context, args []string) error {
 			Metadata: req.Metadata,
 		})
 		if err != nil {
-			p.auditKB(c, "import", "error", map[string]any{"error": err.Error()})
+			p.auditKB(c, "import", "error", map[string]any{"error": p.redactError(err)})
 			return p.replyText(c, "导入知识库失败："+p.redactError(err))
 		}
 		p.auditKB(c, "import", "ok", map[string]any{
@@ -271,7 +271,7 @@ func (p *Plugin) handleKBImport(c *engine.Context, args []string) error {
 		p.auditKB(c, "import", "error", map[string]any{
 			"imported": result.Imported,
 			"skipped":  result.Skipped,
-			"error":    err.Error(),
+			"error":    p.redactError(err),
 		})
 		return p.replyText(c, fmt.Sprintf("导入知识库失败（已导入 %d 篇）：%s", result.Imported, p.redactError(err)))
 	}
@@ -469,6 +469,9 @@ func (p *Plugin) addSessionMetrics(metrics map[string]float64) {
 	metrics["model_override_rejected"] = float64(p.metrics.modelRejected.Load())
 	metrics["session_cleanup_runs"] = float64(p.metrics.cleanupRuns.Load())
 	metrics["session_cleanup_deleted"] = float64(p.metrics.cleanupDeleted.Load())
+	metrics["session_cleanup_released_pending"] = float64(p.metrics.cleanupReleased.Load())
+	metrics["approvals_expired"] = float64(p.metrics.approvalsExpired.Load())
+	metrics["budget_settled_after_expiry"] = float64(p.metrics.budgetSettledExpired.Load())
 	metrics["policy_updates"] = float64(p.metrics.policyUpdates.Load())
 	metrics["session_allowed_models"] = float64(len(p.sessionCfg.allowedModels))
 	ctx := context.Background()
