@@ -1,0 +1,769 @@
+package workflow
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+func (x *Executor) aiService() AIService {
+	if x.cfg.AIResolver != nil {
+		if svc := x.cfg.AIResolver(); svc != nil {
+			return svc
+		}
+	}
+	return x.cfg.AI
+}
+
+func (x *Executor) httpClient() *http.Client {
+	if x.cfg.HTTPClient != nil {
+		if client := x.cfg.HTTPClient("workflow"); client != nil {
+			return client
+		}
+	}
+	return http.DefaultClient
+}
+
+// doAction 执行一个真实动作；失败返回状态与错误（调用方负责审计/指标/死信）。
+func (x *Executor) doAction(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, index int, ev event.Event, data map[string]any, dry bool) (string, error) {
+	action := ca.action
+	switch action.Type {
+	case ActionReply:
+		text, err := x.renderTemplate(ctx, comp, ca.text, data)
+		if err != nil {
+			return "error", err
+		}
+		if text == "" {
+			return "error", errors.New("workflow: rendered reply text is empty")
+		}
+		msg := effect.Message{}
+		if action.Markdown {
+			msg.Markdown = text
+		} else {
+			msg.Segments = []event.Segment{{Type: event.SegmentText, Text: text}}
+		}
+		if err := c.Emit(effect.ActionSend, msg); err != nil {
+			return "error", err
+		}
+		return "ok", nil
+	case ActionSend:
+		text, err := x.renderTemplate(ctx, comp, ca.text, data)
+		if err != nil {
+			return "error", err
+		}
+		if text == "" {
+			return "error", errors.New("workflow: rendered send text is empty")
+		}
+		chat := ev.Chat
+		if ca.chatID != nil {
+			chatID, err := x.renderTemplate(ctx, comp, ca.chatID, data)
+			if err != nil {
+				return "error", err
+			}
+			chatID = strings.TrimSpace(chatID)
+			if chatID == "" {
+				return "error", errors.New("workflow: rendered chat_id is empty")
+			}
+			chat = event.Chat{ID: chatID, IsGroup: ev.Chat.IsGroup && chatID == ev.Chat.ID}
+		}
+		msg := effect.Message{}
+		if action.Markdown {
+			msg.Markdown = text
+		} else {
+			msg.Segments = []event.Segment{{Type: event.SegmentText, Text: text}}
+		}
+		if err := c.EmitTo(chat, effect.ActionSend, msg); err != nil {
+			return "error", err
+		}
+		return "ok", nil
+	case ActionCommand:
+		return x.doCommandAction(ctx, c, comp, cr, ca, index, ev, data)
+	case ActionFSM:
+		return x.doFSMAction(ctx, c, comp, ca, ev, data)
+	case ActionAI:
+		return x.doAIAction(ctx, c, comp, cr, ca, ev, data)
+	case ActionHTTP:
+		return x.doHTTPAction(ctx, comp, cr, ca, ev, data)
+	case ActionState:
+		if err := x.doStateAction(ctx, comp, ca, ev, data, dry); err != nil {
+			return stateErrorStatus(err), err
+		}
+		return "ok", nil
+	case ActionEgress:
+		return x.doEgressAction(ctx, comp, cr, ca, ev, data)
+	default:
+		return "error", fmt.Errorf("workflow: unsupported action type %q", action.Type)
+	}
+}
+
+func stateErrorStatus(err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "error"
+}
+
+func (x *Executor) doCommandAction(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, index int, ev event.Event, data map[string]any) (string, error) {
+	action := ca.action
+	exposed, ok := comp.exposedDefs[action.Command]
+	if !ok {
+		return "error", fmt.Errorf("workflow: command %q is not exposed", action.Command)
+	}
+	if len(exposed.Permissions) > 0 && !x.authorize(ctx, ev, exposed.Permissions...) {
+		return "denied", fmt.Errorf("workflow: command %q requires exposure permission", action.Command)
+	}
+	if x.cfg.Engine == nil {
+		return "error", errors.New("workflow: engine is unavailable for command action")
+	}
+	info, ok := findCommandInfo(x.cfg.Engine.Commands(), action.Command)
+	if !ok {
+		return "error", fmt.Errorf("workflow: exposed command %q is not registered", action.Command)
+	}
+	args := make([]string, 0, len(ca.args))
+	for i, argTmpl := range ca.args {
+		rendered, err := x.renderTemplate(ctx, comp, argTmpl, data)
+		if err != nil {
+			return "error", fmt.Errorf("workflow: command arg %d: %w", i, err)
+		}
+		args = append(args, rendered)
+	}
+	var b strings.Builder
+	b.WriteString(info.Prefix)
+	b.WriteString(action.Command)
+	for _, arg := range args {
+		b.WriteByte(' ')
+		b.WriteString(quoteCommandArg(arg))
+	}
+	content := strings.TrimSpace(b.String())
+	now := x.now().UTC()
+	synthetic := ev
+	synthetic.ID = "wf-cmd:" + trimHash(deterministicDigest(ev.DedupKey, ev.ID, cr.rule.ID, strconv.Itoa(index)), 24)
+	synthetic.DedupKey = "wf-cmd:" + trimHash(deterministicDigest(ev.DedupKey, cr.rule.ID, strconv.Itoa(index)), 24)
+	synthetic.NativeID = ""
+	switch ev.Kind {
+	case event.KindGroupMessage, event.KindPrivateMessage, event.KindGuildMessage:
+	default:
+		if ev.Chat.IsGroup {
+			synthetic.Kind = event.KindGroupMessage
+		} else {
+			synthetic.Kind = event.KindPrivateMessage
+		}
+	}
+	synthetic.Segments = []event.Segment{{Type: event.SegmentText, Text: content}}
+	synthetic.Refs = nil
+	synthetic.Caps = event.Caps{}
+	synthetic.OccurredAt = now
+	synthetic.ReceivedAt = now
+	if synthetic.Tenant == "" {
+		synthetic.Tenant = x.cfg.Account.Tenant
+	}
+	if synthetic.Platform == "" {
+		synthetic.Platform = x.cfg.Account.Platform
+	}
+	if synthetic.Account == "" {
+		synthetic.Account = x.cfg.Account.Account
+	}
+	nestedCtx := WithInvocationBypass(ctx)
+	nestedCtx = withWorkflowDepth(nestedCtx, workflowDepth(ctx)+1, append(workflowStack(ctx), cr.rule.ID))
+	nestedCtx = x.scopeContext(nestedCtx, ev, cr.rule.ID)
+	if x.cfg.Emitter != nil {
+		nestedCtx = engine.WithEmitter(nestedCtx, x.cfg.Emitter)
+	}
+	if err := x.cfg.Engine.Process(nestedCtx, synthetic); err != nil {
+		return "error", err
+	}
+	return "ok", nil
+}
+
+func findCommandInfo(commands []engine.CommandInfo, name string) (engine.CommandInfo, bool) {
+	for _, info := range commands {
+		if info.Name == name {
+			return info, true
+		}
+	}
+	for _, info := range commands {
+		if slices.Contains(info.Aliases, name) {
+			return info, true
+		}
+	}
+	return engine.CommandInfo{}, false
+}
+
+func quoteCommandArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	needs := false
+	for _, r := range arg {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == '"' || r == '\'' || r == '\\' {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return arg
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range arg {
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func (x *Executor) doFSMAction(ctx context.Context, c *engine.Context, comp *compiledDocument, ca *compiledAction, ev event.Event, data map[string]any) (string, error) {
+	if x.cfg.FSM == nil {
+		return "error", errors.New("workflow: fsm manager is unavailable")
+	}
+	stateName, err := x.renderTemplate(ctx, comp, ca.state, data)
+	if err != nil {
+		return "error", err
+	}
+	stateName = strings.TrimSpace(stateName)
+	if !validStateName(stateName) {
+		return "error", errors.New("workflow: rendered fsm state is invalid")
+	}
+	dataValues := make(map[string]any, len(ca.data))
+	keys := make([]string, 0, len(ca.data))
+	for key := range ca.data {
+		keys = append(keys, key)
+	}
+	sortStrings(keys)
+	for _, key := range keys {
+		rendered, err := x.renderTemplate(ctx, comp, ca.data[key], data)
+		if err != nil {
+			return "error", fmt.Errorf("workflow: fsm data %s: %w", key, err)
+		}
+		dataValues[key] = rendered
+	}
+	machine := ca.action.Machine
+	session, err := x.cfg.FSM.Get(ctx, c, machine)
+	if err != nil {
+		if !errors.Is(err, state.ErrNotFound) {
+			return "error", err
+		}
+		session, err = x.cfg.FSM.Begin(ctx, c, machine)
+		if err != nil {
+			return "error", err
+		}
+	}
+	session.State = stateName
+	for key, value := range dataValues {
+		session.Set(key, value)
+	}
+	if err := x.cfg.FSM.Save(ctx, session); err != nil {
+		return "error", err
+	}
+	return "ok", nil
+}
+
+func (x *Executor) doAIAction(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, ev event.Event, data map[string]any) (string, error) {
+	action := ca.action
+	if !x.authorize(ctx, ev, action.Permission) {
+		return "denied", fmt.Errorf("workflow: AI action requires permission %q", action.Permission)
+	}
+	service := x.aiService()
+	if service == nil {
+		return "error", errors.New("workflow: ai service is unavailable")
+	}
+	prompt, err := x.renderTemplate(ctx, comp, ca.prompt, data)
+	if err != nil {
+		return "error", err
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return "error", errors.New("workflow: rendered AI prompt is empty")
+	}
+	system := ""
+	if ca.system != nil {
+		system, err = x.renderTemplate(ctx, comp, ca.system, data)
+		if err != nil {
+			return "error", err
+		}
+	}
+	req := AIRequest{
+		Account:   x.cfg.Account,
+		ChatID:    ev.Chat.ID,
+		UserID:    ev.Sender.ID,
+		EventID:   ev.ID,
+		RuleID:    cr.rule.ID,
+		System:    system,
+		Prompt:    prompt,
+		Model:     action.Model,
+		MaxTokens: action.MaxTokens,
+		MaxOutput: comp.doc.Limits.MaxOutputBytes,
+	}
+	actionCtx := x.scopeContext(ctx, ev, cr.rule.ID)
+	if ca.timeout > 0 {
+		var cancel func()
+		actionCtx, cancel = x.contextWithTimeout(actionCtx, minDuration(ca.timeout, comp.doc.Limits.RuleTimeout))
+		defer cancel()
+	}
+	response, err := service.Complete(actionCtx, req)
+	if err != nil {
+		if actionCtx.Err() != nil && ctx.Err() == nil {
+			return "timeout", err
+		}
+		return "error", err
+	}
+	if len(response) > comp.doc.Limits.MaxOutputBytes {
+		return "error", fmt.Errorf("workflow: AI response exceeds %d bytes", comp.doc.Limits.MaxOutputBytes)
+	}
+	if ca.reply {
+		if response == "" {
+			response = "（没有返回内容）"
+		}
+		if err := c.Emit(effect.ActionSend, effect.Message{Markdown: response}); err != nil {
+			return "error", err
+		}
+	}
+	return "ok", nil
+}
+
+func (x *Executor) doHTTPAction(ctx context.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, ev event.Event, data map[string]any) (string, error) {
+	action := ca.action
+	if action.Permission != "" && !x.authorize(ctx, ev, action.Permission) {
+		return "denied", fmt.Errorf("workflow: http action requires permission %q", action.Permission)
+	}
+	rawURL, err := x.renderTemplate(ctx, comp, ca.url, data)
+	if err != nil {
+		return "error", err
+	}
+	if _, err := parseHTTPURL(rawURL); err != nil {
+		return "error", err
+	}
+	var body []byte
+	if ca.body != nil {
+		rendered, err := x.renderTemplate(ctx, comp, ca.body, data)
+		if err != nil {
+			return "error", err
+		}
+		if len(rendered) > comp.doc.Limits.MaxHTTPBodyBytes {
+			return "error", fmt.Errorf("workflow: http body exceeds %d bytes", comp.doc.Limits.MaxHTTPBodyBytes)
+		}
+		body = []byte(rendered)
+	}
+	actionCtx := x.scopeContext(ctx, ev, cr.rule.ID)
+	if ca.timeout > 0 {
+		var cancel func()
+		actionCtx, cancel = x.contextWithTimeout(actionCtx, minDuration(ca.timeout, comp.doc.Limits.RuleTimeout))
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(actionCtx, action.Method, rawURL, bytes.NewReader(body))
+	if err != nil {
+		return "error", errors.New("workflow: build http request failed")
+	}
+	for _, header := range ca.headers {
+		value := ""
+		if header.literal {
+			value = resolveSecretSegments(header.segments, comp.doc.Secrets)
+		} else if header.tmpl != nil {
+			value, err = x.renderTemplate(ctx, comp, header.tmpl, data)
+			if err != nil {
+				return "error", fmt.Errorf("workflow: http header %s: %w", header.name, err)
+			}
+		}
+		req.Header.Set(header.name, value)
+	}
+	resp, err := x.httpClient().Do(req)
+	if err != nil {
+		status := "error"
+		if actionCtx.Err() != nil && ctx.Err() == nil {
+			status = "timeout"
+		}
+		return status, err
+	}
+	defer resp.Body.Close()
+	limited := io.LimitReader(resp.Body, int64(comp.doc.Limits.MaxHTTPBodyBytes)+1)
+	dataRead, readErr := io.ReadAll(limited)
+	if readErr != nil {
+		return "error", readErr
+	}
+	if len(dataRead) > comp.doc.Limits.MaxHTTPBodyBytes {
+		return "error", fmt.Errorf("workflow: http response exceeds %d bytes", comp.doc.Limits.MaxHTTPBodyBytes)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "error", fmt.Errorf("workflow: http status %d", resp.StatusCode)
+	}
+	return "ok", nil
+}
+
+func (x *Executor) doStateAction(ctx context.Context, comp *compiledDocument, ca *compiledAction, ev event.Event, data map[string]any, dry bool) error {
+	action := ca.action
+	key, err := x.renderTemplate(ctx, comp, ca.stateKey, data)
+	if err != nil {
+		return err
+	}
+	if err := validateStateKey(key); err != nil {
+		return err
+	}
+	fullKey := StateKey(action.Scope, x.cfg.Account, ev.Chat.ID, key)
+	store := x.cfg.Store
+	if dry || x.DryRun() {
+		store = x.preview
+	} else if x.cfg.StoreSwitch != nil {
+		// 正常模式始终使用基础 store；dry-run 切换不影响真实写入。
+		store = x.cfg.Store
+	}
+	var opts []state.Opt
+	if ca.ttl > 0 {
+		opts = append(opts, state.WithTTL(ca.ttl))
+	}
+	switch action.Op {
+	case "set":
+		value, err := x.renderTemplate(ctx, comp, ca.value, data)
+		if err != nil {
+			return err
+		}
+		return store.Put(ctx, DefaultNamespace, fullKey, []byte(value), opts...)
+	case "delete":
+		if err := store.Delete(ctx, DefaultNamespace, fullKey); err != nil && !errors.Is(err, state.ErrNotFound) {
+			return err
+		}
+		return nil
+	case "increment":
+		current := 0
+		raw, err := store.Get(ctx, DefaultNamespace, fullKey)
+		if err == nil {
+			parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if parseErr != nil {
+				return errors.New("workflow: state increment target is not an integer")
+			}
+			current = parsed
+		} else if !errors.Is(err, state.ErrNotFound) {
+			return err
+		}
+		next := current + action.Delta
+		return store.Put(ctx, DefaultNamespace, fullKey, []byte(strconv.Itoa(next)), opts...)
+	default:
+		return fmt.Errorf("workflow: unsupported state op %q", action.Op)
+	}
+}
+
+func (x *Executor) doEgressAction(ctx context.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, ev event.Event, data map[string]any) (string, error) {
+	action := ca.action
+	if action.Permission != "" && !x.authorize(ctx, ev, action.Permission) {
+		return "denied", fmt.Errorf("workflow: egress action requires permission %q", action.Permission)
+	}
+	if x.cfg.Egress == nil {
+		return "error", errors.New("workflow: egress publisher is unavailable")
+	}
+	text, err := x.renderTemplate(ctx, comp, ca.text, data)
+	if err != nil {
+		return "error", err
+	}
+	chatID := ev.Chat.ID
+	if ca.chatID != nil {
+		rendered, err := x.renderTemplate(ctx, comp, ca.chatID, data)
+		if err != nil {
+			return "error", err
+		}
+		chatID = strings.TrimSpace(rendered)
+	}
+	if chatID == "" {
+		return "error", errors.New("workflow: egress chat_id is empty")
+	}
+	userID := ev.Sender.ID
+	if ca.userID != nil {
+		rendered, err := x.renderTemplate(ctx, comp, ca.userID, data)
+		if err != nil {
+			return "error", err
+		}
+		userID = strings.TrimSpace(rendered)
+	}
+	now := x.now().UTC()
+	dedup := "wf-egress:" + trimHash(deterministicDigest(ev.DedupKey, cr.rule.ID, strconv.Itoa(ca.actionIndex())), 24)
+	synth := event.Event{
+		Schema:     event.SchemaVersion,
+		ID:         dedup,
+		DedupKey:   dedup,
+		TraceID:    ev.TraceID,
+		Tenant:     firstNonEmpty(ev.Tenant, x.cfg.Account.Tenant),
+		Platform:   firstNonEmpty(ev.Platform, x.cfg.Account.Platform),
+		Account:    firstNonEmpty(ev.Account, x.cfg.Account.Account),
+		Kind:       event.Kind(action.Kind),
+		OccurredAt: now,
+		ReceivedAt: now,
+		Seq:        ev.Seq,
+		Chat:       event.Chat{ID: chatID, Name: ev.Chat.Name, IsGroup: ev.Chat.IsGroup && chatID == ev.Chat.ID},
+		Sender:     event.User{ID: userID},
+		Segments:   []event.Segment{{Type: event.SegmentText, Text: text}},
+		Caps:       event.Caps{},
+	}
+	if err := synth.Validate(); err != nil {
+		return "error", fmt.Errorf("workflow: build egress event: %w", err)
+	}
+	x.cfg.Egress.PublishEvent(x.scopeContext(ctx, ev, cr.rule.ID), synth)
+	return "ok", nil
+}
+
+// actionIndex 在编译后保留配置下标；通过动作在规则内的位置传入。
+func (a *compiledAction) actionIndex() int {
+	if a == nil {
+		return 0
+	}
+	return a.index
+}
+
+func (x *Executor) planAction(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, index int, ev event.Event, data map[string]any) PlannedAction {
+	action := ca.action
+	planned := PlannedAction{Index: index, Type: action.Type, Status: "planned"}
+	redactor := comp.redactor
+	fail := func(status string, err error) PlannedAction {
+		planned.Status = status
+		if err != nil {
+			planned.Error = redactor.ErrorText(err)
+		}
+		return planned
+	}
+	switch action.Type {
+	case ActionReply:
+		text, err := x.renderTemplate(ctx, comp, ca.text, data)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		planned.TargetChat = ev.Chat.ID
+		planned.Summary = redactor.Redact(truncateText(text, 160))
+	case ActionSend:
+		text, err := x.renderTemplate(ctx, comp, ca.text, data)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		chatID := ev.Chat.ID
+		if ca.chatID != nil {
+			rendered, err := x.renderTemplate(ctx, comp, ca.chatID, data)
+			if err != nil {
+				return fail("invalid", err)
+			}
+			chatID = strings.TrimSpace(rendered)
+			if chatID == "" {
+				return fail("invalid", errors.New("workflow: rendered chat_id is empty"))
+			}
+		}
+		planned.TargetChat = chatID
+		planned.Summary = redactor.Redact(truncateText(text, 160))
+	case ActionCommand:
+		exposed, ok := comp.exposedDefs[action.Command]
+		if !ok {
+			return fail("invalid", fmt.Errorf("workflow: command %q is not exposed", action.Command))
+		}
+		if len(exposed.Permissions) > 0 && !x.authorize(ctx, ev, exposed.Permissions...) {
+			planned.Permission = strings.Join(exposed.Permissions, "|")
+			return fail("denied", fmt.Errorf("workflow: command %q requires exposure permission", action.Command))
+		}
+		if x.cfg.Engine == nil {
+			return fail("invalid", errors.New("workflow: engine is unavailable for command action"))
+		}
+		if _, ok := findCommandInfo(x.cfg.Engine.Commands(), action.Command); !ok {
+			return fail("invalid", fmt.Errorf("workflow: exposed command %q is not registered", action.Command))
+		}
+		args := make([]string, 0, len(ca.args))
+		for i, argTmpl := range ca.args {
+			rendered, err := x.renderTemplate(ctx, comp, argTmpl, data)
+			if err != nil {
+				return fail("invalid", fmt.Errorf("workflow: command arg %d: %w", i, err))
+			}
+			args = append(args, rendered)
+		}
+		planned.Summary = redactor.Redact(truncateText("/"+action.Command+" "+commandDisplay(args), 160))
+		planned.Detail = map[string]any{"command": action.Command, "args": len(args), "exposed": true}
+	case ActionFSM:
+		stateName, err := x.renderTemplate(ctx, comp, ca.state, data)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		if !validStateName(strings.TrimSpace(stateName)) {
+			return fail("invalid", errors.New("workflow: rendered fsm state is invalid"))
+		}
+		planned.Summary = action.Machine + " -> " + strings.TrimSpace(stateName)
+		planned.Detail = map[string]any{"machine": action.Machine, "state": strings.TrimSpace(stateName), "data_keys": len(ca.data)}
+	case ActionAI:
+		if !x.authorize(ctx, ev, action.Permission) {
+			planned.Permission = action.Permission
+			return fail("denied", fmt.Errorf("workflow: AI action requires permission %q", action.Permission))
+		}
+		prompt, err := x.renderTemplate(ctx, comp, ca.prompt, data)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		if strings.TrimSpace(prompt) == "" {
+			return fail("invalid", errors.New("workflow: rendered AI prompt is empty"))
+		}
+		system := ""
+		if ca.system != nil {
+			system, err = x.renderTemplate(ctx, comp, ca.system, data)
+			if err != nil {
+				return fail("invalid", err)
+			}
+		}
+		planned.Permission = action.Permission
+		planned.TargetChat = ev.Chat.ID
+		planned.Summary = redactor.Redact(truncateText(prompt, 120))
+		planned.Detail = map[string]any{
+			"prompt_sha256": digestString(prompt),
+			"system_bytes":  len(system),
+			"model":         action.Model,
+			"reply":         ca.reply,
+		}
+	case ActionHTTP:
+		if action.Permission != "" {
+			planned.Permission = action.Permission
+			if !x.authorize(ctx, ev, action.Permission) {
+				return fail("denied", fmt.Errorf("workflow: http action requires permission %q", action.Permission))
+			}
+		}
+		rawURL, err := x.renderTemplate(ctx, comp, ca.url, data)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		safeURL, err := parseHTTPURL(rawURL)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		bodyLen := 0
+		bodyDigest := ""
+		if ca.body != nil {
+			rendered, err := x.renderTemplate(ctx, comp, ca.body, data)
+			if err != nil {
+				return fail("invalid", err)
+			}
+			if len(rendered) > comp.doc.Limits.MaxHTTPBodyBytes {
+				return fail("limit", fmt.Errorf("workflow: http body exceeds %d bytes", comp.doc.Limits.MaxHTTPBodyBytes))
+			}
+			bodyLen = len(rendered)
+			bodyDigest = digestString(rendered)
+		}
+		headers := make([]string, 0, len(ca.headers))
+		hasSecret := false
+		for _, header := range ca.headers {
+			if header.literal {
+				hasSecret = true
+			} else if header.tmpl != nil {
+				if _, err := x.renderTemplate(ctx, comp, header.tmpl, data); err != nil {
+					return fail("invalid", fmt.Errorf("workflow: http header %s: %w", header.name, err))
+				}
+			}
+			headers = append(headers, header.name)
+		}
+		planned.Summary = action.Method + " " + safeURL
+		planned.Detail = map[string]any{
+			"method":      action.Method,
+			"url":         safeURL,
+			"headers":     headers,
+			"secret_refs": hasSecret,
+			"body_bytes":  bodyLen,
+			"body_sha256": bodyDigest,
+		}
+	case ActionState:
+		if err := x.doStateAction(ctx, comp, ca, ev, data, true); err != nil {
+			return fail(statePlanErrorStatus(err), err)
+		}
+		planned.Summary = action.Op + " " + action.Scope + ":" + redactor.Redact(strings.TrimSpace(action.Key))
+		planned.Detail = map[string]any{"op": action.Op, "scope": action.Scope}
+	case ActionEgress:
+		if action.Permission != "" {
+			planned.Permission = action.Permission
+			if !x.authorize(ctx, ev, action.Permission) {
+				return fail("denied", fmt.Errorf("workflow: egress action requires permission %q", action.Permission))
+			}
+		}
+		text, err := x.renderTemplate(ctx, comp, ca.text, data)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		chatID := ev.Chat.ID
+		if ca.chatID != nil {
+			rendered, err := x.renderTemplate(ctx, comp, ca.chatID, data)
+			if err != nil {
+				return fail("invalid", err)
+			}
+			chatID = strings.TrimSpace(rendered)
+		}
+		if chatID == "" {
+			return fail("invalid", errors.New("workflow: egress chat_id is empty"))
+		}
+		if ca.userID != nil {
+			if _, err := x.renderTemplate(ctx, comp, ca.userID, data); err != nil {
+				return fail("invalid", err)
+			}
+		}
+		planned.TargetChat = chatID
+		planned.Summary = "egress " + action.Kind + " " + digestString(text)[:12]
+		planned.Detail = map[string]any{"kind": action.Kind, "text_sha256": digestString(text)}
+	default:
+		return fail("invalid", fmt.Errorf("workflow: unsupported action type %q", action.Type))
+	}
+	return planned
+}
+
+func statePlanErrorStatus(err error) string {
+	if errors.Is(err, state.ErrNotFound) {
+		return "invalid"
+	}
+	return "invalid"
+}
+
+func digestString(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func trimHash(hash string, n int) string {
+	if len(hash) <= n {
+		return hash
+	}
+	return hash[:n]
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
+}
+
+func sortStrings(values []string) {
+	for i := 1; i < len(values); i++ {
+		for j := i; j > 0 && values[j] < values[j-1]; j-- {
+			values[j], values[j-1] = values[j-1], values[j]
+		}
+	}
+}

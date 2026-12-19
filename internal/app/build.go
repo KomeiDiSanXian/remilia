@@ -52,6 +52,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/terminal"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/wechat"
+	"github.com/KomeiDiSanXian/remilia/v2/workflow"
 )
 
 // Deps 是账号构造共享的节点级依赖。
@@ -111,6 +112,9 @@ func (d Deps) services() map[string]any {
 	}
 	if d.HTTPClient != nil {
 		services[plugin.ServiceHTTPClient] = d.HTTPClient
+	}
+	if d.Egress != nil {
+		services[workflow.ServiceEgress] = d.Egress
 	}
 	return services
 }
@@ -1061,6 +1065,14 @@ func (l *accountLifecycle) Stop(ctx context.Context) error {
 	schedErr := l.sched.Stop(ctx)
 	hostErr := l.host.Stop(ctx)
 	return errors.Join(schedErr, hostErr)
+}
+
+// ReloadPluginConfig 把运行期新插件配置交给 Host 原子校验/替换（#440）。
+func (l *accountLifecycle) ReloadPluginConfig(ctx context.Context, name string, raw map[string]any) error {
+	if l == nil || l.host == nil {
+		return nil
+	}
+	return l.host.ReloadPluginConfig(ctx, name, raw)
 }
 
 // lazyEmitter 允许插件在 Runtime 创建前拿到 Emitter，Runtime 就绪后再绑定。

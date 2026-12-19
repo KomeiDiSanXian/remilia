@@ -2,7 +2,7 @@
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
-本文列出 `master`/v2 的 `builtin/` 插件（共 **29** 个，按 `builtin/all` 的 `Factories()` 注册）。
+本文列出 `master`/v2 的 `builtin/` 插件（共 **30** 个，按 `builtin/all` 的 `Factories()` 注册）。
 以 `builtin/` 源码和机器人内 `/help` 为准；本文是导航，不是 API 契约。v1 插件文档已归档，见
 [v1 插件索引](../06-plugins/README.md)。
 
@@ -48,6 +48,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 | `remind` | `/remind <duration> <text>`、`/remind list`、`/remind del <id>` | 持久化一次性提醒（scheduler + Emitter） | [`builtin/remind`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/remind) |
 | `jobs` | `/job list\|status <id>\|run <id>\|cancel <id>\|history <id>`；`jobs: {}` | 账号级 scheduler 与 `job.Manager` 检查/运维（cron、重试、链式、状态与历史） | [`builtin/jobs`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/jobs) |
 | `stats` | `/stats`；`stats: {}` | 消息量日计数统计（每 30s 持久化） | [`builtin/stats`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/stats) |
+| `workflow` | `/workflow status\|report`；`version`/`dry_run`/`priority`/`dead_letter`/`limits`/`secrets`/`machines`/`exposed_commands`/`rules` | 声明式工作流规则引擎（#440）：event/command/timer/connector 触发器 + platform/chat/user/role/permission/state/time/rate/text/expression 条件 + reply/send/command/fsm/ai/http/state/egress 动作；白名单确定性模板/表达式、路径化严格校验、逐规则超时/动作预算/并发/递归护栏、审计与 Prometheus 指标、有界死信诊断、原子热重载与停用清理；`dry_run`/离线回放无副作用输出计划与状态差异；详见 [WORKFLOW.md](../04-operations/WORKFLOW.md) | [`builtin/workflow`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/workflow) |
 
 ## 记录与运维
 

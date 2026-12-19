@@ -102,6 +102,7 @@ remilia-replay -config config.v2.yaml -account default/telegram/123 \
   `distribution_version`/`framework_version` 同样是报告元数据，不参与 diff。
 - 确定性模式（#441）追加 `determinism`（enabled/seed/virtual_clock/virtual_start/virtual_end/normalized）、`scheduled_effects`（虚拟时间触发的定时任务效果序列）和 `nondeterminism`（未录制外部调用、passthrough/fallback、未虚拟化的平台 service/插件直接系统调用等边界）；`summary.scheduled_effects` 仅在非零时出现。`generated_at` 取虚拟时间，`duration_ms`/`latency_ms` 为 0，事件时间统一为 UTC，使相同历史/seed/时区下报告字节一致。
 - 外部调用录制/回放的计数与未录制调用列表通过 `nondeterminism` 明确展示，不会静默回退到真实网络（默认 miss 策略 `fail`）。
+- 配置了 `plugins.workflow` 规则时，离线回放自动进入工作流 dry-run 预览（不发送消息/HTTP/egress、不写外部状态），报告追加可选 `workflow` 字段（`remilia.workflow.report/v1`：规则数、逐事件/规则计划动作、条件结果、隔离状态 `state_diffs`、虚拟时钟定时器计划与脱敏错误）；未配置 workflow 规则时省略该字段，旧报告字节保持不变（#440）。
 
 快速检查：
 

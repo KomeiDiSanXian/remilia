@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 
@@ -11,11 +12,12 @@ import (
 
 // Registry 保存插件工厂与 Manifest。
 type Registry struct {
-	mu        sync.RWMutex
-	factories map[string]Factory
-	manifests map[string]Manifest
-	deps      map[string]manifestDeps
-	schemas   map[string][]ConfigField
+	mu         sync.RWMutex
+	factories  map[string]Factory
+	manifests  map[string]Manifest
+	deps       map[string]manifestDeps
+	schemas    map[string][]ConfigField
+	validators map[string]func(map[string]any) error
 	// trust 为 nil 时不启用供应链校验（builtin/native 注册不受影响）。
 	trust *trust.Policy
 }
@@ -23,10 +25,11 @@ type Registry struct {
 // NewRegistry 创建空注册表。
 func NewRegistry() *Registry {
 	return &Registry{
-		factories: make(map[string]Factory),
-		manifests: make(map[string]Manifest),
-		deps:      make(map[string]manifestDeps),
-		schemas:   make(map[string][]ConfigField),
+		factories:  make(map[string]Factory),
+		manifests:  make(map[string]Manifest),
+		deps:       make(map[string]manifestDeps),
+		schemas:    make(map[string][]ConfigField),
+		validators: make(map[string]func(map[string]any) error),
 	}
 }
 
@@ -116,6 +119,7 @@ func (r *Registry) Register(f Factory) error {
 	r.manifests[d.Manifest.Name] = d.Manifest
 	r.deps[d.Manifest.Name] = manifestDeps{required: required, optional: optional}
 	r.schemas[d.Manifest.Name] = append([]ConfigField(nil), d.ConfigSchema...)
+	r.validators[d.Manifest.Name] = d.ValidateConfig
 	return nil
 }
 
@@ -163,15 +167,40 @@ func (r *Registry) ValidatePluginConfigs(configs map[string]map[string]any) erro
 	sort.Strings(names)
 	reserved := map[string]bool{"enabled": true}
 	for _, name := range names {
-		schema, ok := r.ConfigSchema(name)
-		if !ok {
+		schema, hasSchema := r.ConfigSchema(name)
+		validator := r.configValidator(name)
+		if !hasSchema && validator == nil {
 			continue
 		}
-		if _, err := validateConfig(schema, configs[name], reserved); err != nil {
-			return fmt.Errorf("plugin: config %q: %w", name, err)
+		var validated map[string]any
+		if hasSchema {
+			cfg, err := validateConfig(schema, configs[name], reserved)
+			if err != nil {
+				return fmt.Errorf("plugin: config %q: %w", name, err)
+			}
+			validated = cfg
+		} else {
+			validated = cloneRawConfig(configs[name])
+		}
+		if validator != nil {
+			if err := validator(validated); err != nil {
+				return fmt.Errorf("plugin: config %q: %w", name, err)
+			}
 		}
 	}
 	return nil
+}
+
+func (r *Registry) configValidator(name string) func(map[string]any) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.validators[name]
+}
+
+func cloneRawConfig(raw map[string]any) map[string]any {
+	out := make(map[string]any, len(raw))
+	maps.Copy(out, raw)
+	return out
 }
 
 func (r *Registry) dependencies(name string) manifestDeps {

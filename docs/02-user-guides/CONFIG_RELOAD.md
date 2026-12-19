@@ -57,8 +57,9 @@ JSON 形状示例：
 
 - **轮询，不引入新依赖**：按 `reload.interval` 读取配置文件，检测到变化后等待
   **300ms 静默窗口**（防抖）再应用；窗口内继续修改会重新计时。
-- **先校验后应用**：解析、填充默认值、`validate()` 与插件名校验全部通过后才应用；
-  校验与启动完全一致（包括未知字段拒绝、枚举校验、账号重复、`plugins.*` manifest 等）。
+- **先校验后应用**：解析、填充默认值、`validate()`、插件名校验与插件 `ConfigSchema` +
+  `ValidateConfig` 深层校验全部通过后才应用；校验与启动/`--check` 完全一致（包括未知字段
+  拒绝、枚举校验、账号重复、`plugins.*` manifest 与嵌套规则文档路径错误等）。
 - **失败回滚**：解析或应用失败时保留上一份配置。失败内容只记录一次；在文件再次
   变化前不会重复解析或刷日志。日志中不会输出配置内容（可能含 token/secret）。
 - **相同内容忽略**：文件内容与上次成功应用（或上次被拒绝）的字节完全一致时不做事。
@@ -83,7 +84,8 @@ JSON 形状示例：
 | `dlq.*` / `i18n.*` | ⚠️ 重启 | 文件句柄/locale bundle 在启动时加载 |
 | `admin.*` | ⚠️ 重启 | admin listener 与 token 在启动时绑定 |
 | `observability.*`（tracing/pprof/coredump） | ⚠️ 重启 | tracing provider 必须在 runtime 启动前安装 |
-| `plugins.*` | ⚠️ 重启 | 见下节 |
+| `plugins.workflow` | ✅（规则） | 经 `Host.ReloadPluginConfig` 原子校验/替换规则与定时器；失败保留旧规则（#440，见下节） |
+| `plugins.*`（其他插件配置） | ⚠️ 重启 | 见下节；运行期单插件重载用 `/plugin reload <name>` |
 | `egress.subscriptions[].secret` / `secret_previous` | ✅ | 密钥引用重新解析后原子替换 HTTP sink 签名密钥，不丢队列 |
 | `egress` 其他字段 | ⚠️ 重启 | 队列/workers/URL/过滤等结构变更 |
 | `secrets.*`（provider/加密配置） | ⚠️ 重启 | provider 配置、信封加密 keys/active_key_id/加密范围变更 |
@@ -94,11 +96,18 @@ JSON 形状示例：
 ### 为什么 `plugins.*` 不能热加载
 
 插件配置按账号分发到 account scope 的 `plugin.Host`，host 由 runtime 持有并在
-`Prepare/Activate` 时读取 `Config`。热加载 `plugins.<name>` 需要逐个账号
+`Prepare/Activate` 时读取 `Config`。一般插件配置热加载需要逐个账号
 `ReloadPlugin`（可能触发 Teardown + Setup），会丢弃运行中的 matcher、定时任务与
 Bus 订阅，甚至短暂停止命令处理；这属于“受控重载”，需要先 drain 事件，不能与一次
-文件保存绑定。因此 v2 将插件配置声明为重启专属；运行期单独重载请使用
-`/plugin reload <name>`（`pluginctrl` 插件，按账号/节点 scope 执行）。
+文件保存绑定。因此除声明了原地 `Reload` 能力且显式接入的 `plugins.workflow` 外，
+v2 仍将插件配置声明为重启专属；运行期单独重载请使用 `/plugin reload <name>`
+（`pluginctrl` 插件，按账号/节点 scope 执行）。
+
+`plugins.workflow` 是例外：其 `Descriptor.Reload` 先完整校验并同步定时器，再原子
+替换不可变规则快照；失败时旧规则/定时器继续生效。配置监听器发现 `plugins.workflow`
+变化时对所有持有/待命账号调用 `AccountManager.ReloadPluginConfig("workflow", raw)`，
+即使该段在 `config_reload.restart_required` 中仍按通用差异检查保守列出，规则已即时
+生效；其它插件配置变更仍需重启。
 
 ## 5. admin 与 readiness
 

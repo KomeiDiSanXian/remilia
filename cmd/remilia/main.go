@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,7 +300,15 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		}()
 	}
 
-	// 配置监听只应用 logging.*；失败时旧配置与 readiness 都不变。
+	// managerRef 让插件（如 updater）看到 drain 状态，也让配置热加载在运行期
+	// 把 plugins.workflow 规则原子应用到所有账号 Host；manager 在后续构造。
+	var managerRef atomic.Pointer[runtime.AccountManager]
+
+	// 配置监听应用 logging.*（既有热加载子集）与 plugins.workflow 规则的
+	// 原子热替换（#440）；校验/应用失败时旧配置与旧规则保持不变。
+	var appliedWorkflowMu sync.Mutex
+	appliedWorkflow := cfg.Plugins["workflow"]
+	_, appliedHasWorkflow := cfg.Plugins["workflow"]
 	reloader, err := newConfigReloader(reloadOptions{
 		Enabled:  cfg.Reload.Enabled,
 		Path:     *configPath,
@@ -307,17 +316,62 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		Debounce: defaultReloadDebounce,
 		Logger:   logger,
 		Initial:  cfg,
-		Validate: func(next *Config) error { return next.ValidatePluginNames(registry.Names()) },
+		Validate: func(next *Config) error {
+			if err := next.ValidatePluginNames(registry.Names()); err != nil {
+				return err
+			}
+			// #440：轮询/写入都在应用前执行完整 ConfigSchema + ValidateConfig，
+			// 非法工作流规则不会进入 Apply，旧规则继续生效。
+			return registry.ValidatePluginConfigs(next.Plugins)
+		},
 		// API 持久化写入额外复用插件 ConfigSchema 校验（与 --check/启动一致），
 		// 避免把未知键/错误类型写进配置文件；轮询热加载保持既有校验范围。
 		WriteValidate: func(next *Config) error { return registry.ValidatePluginConfigs(next.Plugins) },
 		Apply: func(next *Config) error {
-			// logging 未变化时不要重开文件：重启专属字段的变更不应因日志文件
-			// 偶发不可写而被整体拒绝。
-			if next.Logging == logMgr.Config() {
-				return nil
+			workflowRaw, workflowPresent := next.Plugins["workflow"]
+			appliedWorkflowMu.Lock()
+			previousWorkflow := appliedWorkflow
+			previousPresent := appliedHasWorkflow
+			appliedWorkflowMu.Unlock()
+			workflowChanged := workflowPresent != previousPresent ||
+				(workflowPresent && !reflect.DeepEqual(previousWorkflow, workflowRaw))
+			loggingChanged := next.Logging != logMgr.Config()
+			mgr := managerRef.Load()
+			if workflowChanged && mgr == nil {
+				return errors.New("config: workflow reload requested before runtime manager started")
 			}
-			return logMgr.Apply(next.Logging)
+			if workflowChanged {
+				reloadCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				err := mgr.ReloadPluginConfig(reloadCtx, "workflow", workflowRaw)
+				cancel()
+				if err != nil {
+					rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					rollbackErr := mgr.ReloadPluginConfig(rollbackCtx, "workflow", previousWorkflow)
+					rollbackCancel()
+					if rollbackErr != nil {
+						return fmt.Errorf("config: apply plugins.workflow: %w (rollback failed: %v)", err, rollbackErr)
+					}
+					return fmt.Errorf("config: apply plugins.workflow: %w", err)
+				}
+			}
+			if loggingChanged {
+				if err := logMgr.Apply(next.Logging); err != nil {
+					if workflowChanged {
+						rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						rollbackErr := mgr.ReloadPluginConfig(rollbackCtx, "workflow", previousWorkflow)
+						cancel()
+						if rollbackErr != nil {
+							return fmt.Errorf("config: apply logging: %w (workflow rollback failed: %v)", err, rollbackErr)
+						}
+					}
+					return err
+				}
+			}
+			appliedWorkflowMu.Lock()
+			appliedWorkflow = workflowRaw
+			appliedHasWorkflow = workflowPresent
+			appliedWorkflowMu.Unlock()
+			return nil
 		},
 		ApplyConfig: func(previous, next *Config) error {
 			// 安全地累积脱敏值：轮换窗口内旧值与新值都不应出现在日志中。
@@ -338,7 +392,6 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	defer reloader.Close()
-	reloader.Start(ctx)
 
 	// tracing provider 必须在 runtime/engine 启动前安装；observability.* 仅支持重启生效。
 	sampleRatio := -1.0
@@ -406,8 +459,6 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 	clusterResolver := &plugin.DynamicResolver{}
-	// managerRef 让插件（如 updater）看到 drain 状态；manager 在 Host 之后构造。
-	var managerRef atomic.Pointer[runtime.AccountManager]
 	draining := func() bool {
 		if mgr := managerRef.Load(); mgr != nil {
 			return mgr.Draining()
@@ -567,6 +618,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	if err := mgr.Start(ctx, accounts); err != nil {
 		return err
 	}
+	reloader.Start(ctx)
 	var admin *control.Server
 	pprofOnAdmin := cfg.Observability.PProf.Enabled && cfg.Observability.PProf.Listen == cfg.Admin.Listen
 	if cfg.Admin.Listen != "" {

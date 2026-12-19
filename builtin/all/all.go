@@ -34,6 +34,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/updater"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/verifycode"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/welcome"
+	"github.com/KomeiDiSanXian/remilia/v2/builtin/workflow"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
@@ -69,5 +70,6 @@ func Factories() []plugin.Factory {
 		updater.New,
 		verifycode.New,
 		welcome.New,
+		workflow.New,
 	}
 }

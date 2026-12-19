@@ -710,6 +710,45 @@ func (m *AccountManager) Accounts() []identity.AccountRef {
 	return out
 }
 
+// ReloadPluginConfig 将新配置应用到所有已持有或待命账号的运行时（#440）。
+//
+// 各账号 Host 独立校验/原子重载；任一账号失败时返回聚合错误。
+func (m *AccountManager) ReloadPluginConfig(ctx context.Context, name string, raw map[string]any) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	seen := make(map[*Runtime]struct{})
+	runtimes := make([]*Runtime, 0, len(m.entries)+len(m.prepared))
+	for _, entry := range m.entries {
+		if entry.rt != nil {
+			if _, ok := seen[entry.rt]; !ok {
+				seen[entry.rt] = struct{}{}
+				runtimes = append(runtimes, entry.rt)
+			}
+		}
+	}
+	for _, rt := range m.prepared {
+		if rt != nil {
+			if _, ok := seen[rt]; !ok {
+				seen[rt] = struct{}{}
+				runtimes = append(runtimes, rt)
+			}
+		}
+	}
+	m.mu.Unlock()
+	var errs []error
+	for _, rt := range runtimes {
+		if err := rt.ReloadPluginConfig(ctx, name, raw); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // AccountStatus 是 admin/metrics 可见的账号状态。
 type AccountStatus struct {
 	Account        identity.AccountRef       `json:"account"`

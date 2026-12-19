@@ -16,6 +16,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/workflow"
 )
 
 // Options 是一次离线回放的输入。
@@ -344,7 +345,31 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 		report.Nondeterminism = buildNondeterminism(deterministic, opts.Cassette == nil, stats, drainer, recorder)
 	}
+	attachWorkflowReport(acct, report)
 	return report, nil
+}
+
+type workflowReporter interface {
+	DryRunReport() workflow.Report
+}
+
+func attachWorkflowReport(acct *app.OfflineAccount, report *Report) {
+	if acct == nil || acct.Host == nil || report == nil {
+		return
+	}
+	inst, ok := acct.Host.Get("workflow")
+	if !ok {
+		return
+	}
+	reporter, ok := inst.(workflowReporter)
+	if !ok {
+		return
+	}
+	wf := reporter.DryRunReport()
+	if wf.Rules == 0 && len(wf.Plans) == 0 && len(wf.ValidationErrors) == 0 {
+		return
+	}
+	report.Workflow = &wf
 }
 
 func virtualStart(opts Options, fallback time.Time) time.Time {

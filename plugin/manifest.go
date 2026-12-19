@@ -121,10 +121,14 @@ type Descriptor struct {
 	// 校验配置：未知键、类型不符、必填缺失都会让插件在激活前失败，缺省值会被填入
 	// Context.Config。空表示不校验，Context.Config 原样透传。
 	ConfigSchema []ConfigField
-	Setup        func(*Context) (any, error)
-	Activate     func(*Context) error
-	Deactivate   func(*Context) error
-	Teardown     func(*Context) error
+	// ValidateConfig 是可选的插件级语义校验钩子（#440）：在 ConfigSchema
+	// 通用校验通过后执行，输入是填充缺省值后的配置副本。钩子必须无 IO/无副作用，
+	// 供 --check 与 Host Setup 使用；返回带配置路径的错误。
+	ValidateConfig func(map[string]any) error
+	Setup          func(*Context) (any, error)
+	Activate       func(*Context) error
+	Deactivate     func(*Context) error
+	Teardown       func(*Context) error
 	// Reload 是可选的原地重载钩子。非 nil 时 ReloadPlugin 调用它而不是
 	// Teardown + Setup：
 	//   - prev 是当前实例（Setup 或上一次 Reload 的返回值）；

@@ -1,0 +1,408 @@
+package workflow
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+// StateKey 返回版本化的账号/会话作用域状态键。
+//
+// 账本 backend 已由 app 做账号级 Scoped；这里仍在键中保留版本与作用域，
+// 使 dry-run 差异、清理和跨账号隔离可验证：
+//
+//	v1/<scope>/<owner>/<key>
+func StateKey(scope string, account identity.AccountRef, chatID, key string) string {
+	if scope == "" {
+		scope = "chat"
+	}
+	owner := url.PathEscape(chatID)
+	if scope == "account" {
+		owner = url.PathEscape(account.Key())
+	}
+	return "v1/" + scope + "/" + owner + "/" + key
+}
+
+func validateStateKey(key string) error {
+	if key == "" {
+		return errors.New("state key is empty")
+	}
+	if len(key) > HardMaxStateKeyBytes {
+		return errors.New("state key exceeds maximum length")
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == ':' {
+			continue
+		}
+		return errors.New("state key contains unsupported characters")
+	}
+	return nil
+}
+
+type previewEntry struct {
+	value   []byte
+	deleted bool
+}
+
+// PreviewStore 是 dry-run 使用的隔离状态预览层。
+//
+// 读取先查 overlay（含删除墓碑）再回落到基础 store；所有写入只落在 overlay
+// 并记录差异，绝不修改基础 store，报告结束后由执行器丢弃。
+type PreviewStore struct {
+	mu     sync.Mutex
+	base   state.Store
+	values map[string]previewEntry
+	diffs  []StateDiff
+	order  []string
+}
+
+// NewPreviewStore 创建基于 base 的隔离预览层；base 可为 nil（空预览）。
+func NewPreviewStore(base state.Store) *PreviewStore {
+	return &PreviewStore{
+		base:   base,
+		values: make(map[string]previewEntry),
+	}
+}
+
+func previewMapKey(namespace, key string) string {
+	return namespace + "\x00" + key
+}
+
+func (p *PreviewStore) currentLocked(ctx context.Context, namespace, key string) ([]byte, bool, error) {
+	mapKey := previewMapKey(namespace, key)
+	if entry, ok := p.values[mapKey]; ok {
+		if entry.deleted {
+			return nil, false, nil
+		}
+		return append([]byte(nil), entry.value...), true, nil
+	}
+	if p.base == nil {
+		return nil, false, nil
+	}
+	value, err := p.base.Get(ctx, namespace, key)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return append([]byte(nil), value...), true, nil
+}
+
+func (p *PreviewStore) recordLocked(namespace, key, op string, before []byte, beforeOK bool, after []byte, afterOK bool) {
+	mapKey := previewMapKey(namespace, key)
+	diff := StateDiff{
+		Namespace: namespace,
+		Key:       key,
+		Op:        op,
+	}
+	if beforeOK {
+		diff.Before = string(before)
+	}
+	if afterOK {
+		diff.After = string(after)
+	}
+	for i := range p.diffs {
+		if p.diffs[i].Namespace == namespace && p.diffs[i].Key == key {
+			p.diffs[i].After = diff.After
+			p.diffs[i].Op = op
+			return
+		}
+	}
+	p.diffs = append(p.diffs, diff)
+	p.order = append(p.order, mapKey)
+}
+
+// Get 实现 state.Store。
+func (p *PreviewStore) Get(ctx context.Context, namespace, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	value, ok, err := p.currentLocked(ctx, namespace, key)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, state.ErrNotFound
+	}
+	return value, nil
+}
+
+// Put 实现 state.Store；只写预览层。
+func (p *PreviewStore) Put(ctx context.Context, namespace, key string, value []byte, _ ...state.Opt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	before, beforeOK, err := p.currentLocked(ctx, namespace, key)
+	if err != nil {
+		return err
+	}
+	stored := append([]byte(nil), value...)
+	if stored == nil {
+		stored = []byte{}
+	}
+	p.values[previewMapKey(namespace, key)] = previewEntry{value: stored}
+	p.recordLocked(namespace, key, "set", before, beforeOK, stored, true)
+	return nil
+}
+
+// CAS 实现 state.Store；仅在预览当前值等于 old 时写入。
+func (p *PreviewStore) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current, currentOK, err := p.currentLocked(ctx, namespace, key)
+	if err != nil {
+		return false, err
+	}
+	if old == nil {
+		if currentOK {
+			return false, nil
+		}
+	} else if !currentOK || !bytes.Equal(current, old) {
+		return false, nil
+	}
+	stored := append([]byte(nil), new...)
+	if stored == nil {
+		stored = []byte{}
+	}
+	p.values[previewMapKey(namespace, key)] = previewEntry{value: stored}
+	p.recordLocked(namespace, key, "set", current, currentOK, stored, true)
+	return true, nil
+}
+
+// Delete 实现 state.Store；写入删除墓碑。
+func (p *PreviewStore) Delete(ctx context.Context, namespace, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	before, beforeOK, err := p.currentLocked(ctx, namespace, key)
+	if err != nil {
+		return err
+	}
+	p.values[previewMapKey(namespace, key)] = previewEntry{deleted: true}
+	if beforeOK {
+		p.recordLocked(namespace, key, "delete", before, true, nil, false)
+	}
+	return nil
+}
+
+// DeleteIf 实现 state.CondDelete 的语义。
+func (p *PreviewStore) DeleteIf(ctx context.Context, namespace, key string, old []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current, currentOK, err := p.currentLocked(ctx, namespace, key)
+	if err != nil {
+		return false, err
+	}
+	if !currentOK || !bytes.Equal(current, old) {
+		return false, nil
+	}
+	p.values[previewMapKey(namespace, key)] = previewEntry{deleted: true}
+	p.recordLocked(namespace, key, "delete", current, true, nil, false)
+	return true, nil
+}
+
+// List 实现 state.Store；合并基础列表与预览层并按 key 排序。
+func (p *PreviewStore) List(ctx context.Context, namespace, prefix string, limit int) ([]state.KV, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	merged := make(map[string][]byte)
+	if p.base != nil {
+		items, err := p.base.List(ctx, namespace, prefix, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			merged[item.Key] = append([]byte(nil), item.Value...)
+		}
+	}
+	p.mu.Lock()
+	for mapKey, entry := range p.values {
+		ns, key, ok := strings.Cut(mapKey, "\x00")
+		if !ok || ns != namespace || !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if entry.deleted {
+			delete(merged, key)
+			continue
+		}
+		merged[key] = append([]byte(nil), entry.value...)
+	}
+	p.mu.Unlock()
+	keys := make([]string, 0, len(merged))
+	for key := range merged {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	out := make([]state.KV, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, state.KV{Key: key, Value: merged[key]})
+	}
+	return out, nil
+}
+
+// Diffs 返回预览写入的变更副本（按首次变更顺序）。
+func (p *PreviewStore) Diffs() []StateDiff {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]StateDiff, len(p.diffs))
+	for i, diff := range p.diffs {
+		diff.Before = truncatePreviewValue(diff.Before, nil)
+		diff.After = truncatePreviewValue(diff.After, nil)
+		out[i] = diff
+	}
+	return out
+}
+
+// DryRun 返回预览写入的变更数量（用于按规则切分 diff）。
+func (p *PreviewStore) Mark() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.diffs)
+}
+
+// DiffsFrom 返回 mark 之后新增/更新（索引 >= mark）的差异副本。
+func (p *PreviewStore) DiffsFrom(mark int) []StateDiff {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if mark < 0 {
+		mark = 0
+	}
+	if mark > len(p.diffs) {
+		mark = len(p.diffs)
+	}
+	out := make([]StateDiff, len(p.diffs)-mark)
+	copy(out, p.diffs[mark:])
+	return out
+}
+
+// RedactedDiffs 返回按脱敏器和长度截断后的差异副本。
+func (p *PreviewStore) RedactedDiffs(redactor *Redactor) []StateDiff {
+	diffs := p.Diffs()
+	for i := range diffs {
+		diffs[i].Before = truncatePreviewValue(diffs[i].Before, redactor)
+		diffs[i].After = truncatePreviewValue(diffs[i].After, redactor)
+	}
+	return diffs
+}
+
+// Reset 丢弃全部预览写入与差异。
+func (p *PreviewStore) Reset() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	clear(p.values)
+	p.diffs = nil
+	p.order = nil
+}
+
+func truncatePreviewValue(value string, redactor *Redactor) string {
+	if redactor != nil {
+		value = redactor.Redact(value)
+	}
+	const maxPreview = 128
+	if len(value) <= maxPreview {
+		return value
+	}
+	cut := maxPreview
+	for cut > 0 && value[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return value[:cut] + "…"
+}
+
+type storeHolder struct {
+	store state.Store
+}
+
+// SwitchStore 是可原子切换底层 store 的适配器（middleware.Dedup 与 dry-run 使用）。
+type SwitchStore struct {
+	ptr atomic.Pointer[storeHolder]
+}
+
+// NewSwitchStore 创建指向 initial 的切换存储。
+func NewSwitchStore(initial state.Store) *SwitchStore {
+	s := &SwitchStore{}
+	s.Set(initial)
+	return s
+}
+
+// Set 原子替换底层 store；nil 使用空内存存储。
+func (s *SwitchStore) Set(store state.Store) {
+	if store == nil {
+		store = state.NewMemory()
+	}
+	s.ptr.Store(&storeHolder{store: store})
+}
+
+func (s *SwitchStore) current() state.Store {
+	if s == nil {
+		return state.NewMemory()
+	}
+	if holder := s.ptr.Load(); holder != nil && holder.store != nil {
+		return holder.store
+	}
+	return state.NewMemory()
+}
+
+// Get 实现 state.Store。
+func (s *SwitchStore) Get(ctx context.Context, namespace, key string) ([]byte, error) {
+	return s.current().Get(ctx, namespace, key)
+}
+
+// Put 实现 state.Store。
+func (s *SwitchStore) Put(ctx context.Context, namespace, key string, value []byte, opts ...state.Opt) error {
+	return s.current().Put(ctx, namespace, key, value, opts...)
+}
+
+// CAS 实现 state.Store。
+func (s *SwitchStore) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
+	return s.current().CAS(ctx, namespace, key, old, new)
+}
+
+// Delete 实现 state.Store。
+func (s *SwitchStore) Delete(ctx context.Context, namespace, key string) error {
+	return s.current().Delete(ctx, namespace, key)
+}
+
+// List 实现 state.Store。
+func (s *SwitchStore) List(ctx context.Context, namespace, prefix string, limit int) ([]state.KV, error) {
+	return s.current().List(ctx, namespace, prefix, limit)
+}

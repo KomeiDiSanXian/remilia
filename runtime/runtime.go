@@ -47,6 +47,25 @@ type Lifecycle interface {
 	Stop(ctx context.Context) error
 }
 
+// PluginConfigReloader 是可选 lifecycle 能力：热替换指定插件配置（#440）。
+//
+// 不支持该能力的生命周期（如测试 fake）在 ReloadPluginConfig 中保持 no-op。
+type PluginConfigReloader interface {
+	ReloadPluginConfig(ctx context.Context, name string, raw map[string]any) error
+}
+
+// ReloadPluginConfig 把新插件配置应用到运行中的账号生命周期；旧配置在失败时保留。
+func (r *Runtime) ReloadPluginConfig(ctx context.Context, name string, raw map[string]any) error {
+	if r == nil || r.cfg.Lifecycle == nil {
+		return nil
+	}
+	loader, ok := r.cfg.Lifecycle.(PluginConfigReloader)
+	if !ok {
+		return nil
+	}
+	return loader.ReloadPluginConfig(ctx, name, raw)
+}
+
 // Config 是单账号运行时配置。
 type Config struct {
 	Account identity.AccountRef
