@@ -186,6 +186,9 @@ type job struct {
 
 	orphan       bool
 	persistedRaw []byte
+	// reactivated 表示该任务以终态（canceled/removed）持久记录重新注册，
+	// 本地已激活但尚未把 active 记录写回共享状态（非 owner 预准备阶段）。
+	reactivated  bool
 	singleton    bool
 	missedPolicy MissedPolicy
 	maxBackfill  int
@@ -326,10 +329,7 @@ func (s *Scheduler) AddCronWithOptions(name, expr string, opts CronJobOptions, f
 		maxBackfill:  maxBackfill,
 	}
 	if persisted != nil {
-		s.applyPersistedLocked(j, *persisted, raw)
-		if j.canceled {
-			j.removed = true
-		}
+		s.applyPersistedRegistrationLocked(j, *persisted, raw)
 	}
 	s.jobs = append(s.jobs, j)
 	s.metrics.scheduled.Add(1)
@@ -396,10 +396,7 @@ func (s *Scheduler) add(name string, interval time.Duration, once bool, fn func(
 	s.removeOrphanLocked(name)
 	j := &job{name: name, interval: interval, next: next, fn: fn, once: once}
 	if persisted != nil {
-		s.applyPersistedLocked(j, *persisted, raw)
-		if j.canceled {
-			j.removed = true
-		}
+		s.applyPersistedRegistrationLocked(j, *persisted, raw)
 	}
 	s.jobs = append(s.jobs, j)
 	s.metrics.scheduled.Add(1)
@@ -451,21 +448,23 @@ func (s *Scheduler) findAnyLocked(name string) *job {
 }
 
 // Remove 删除任务；正在执行的任务不会被中断。
+//
+// 持久化模式下取消/移除会落盘，重启后在未重新注册的情况下保持终态；
+// 后续以同名重新注册（Add/Every/After/AddCron*）会清除终态并按新定义激活。
 func (s *Scheduler) Remove(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadDurableLocked()
 	for _, j := range s.jobs {
-		if j.name == name {
-			if !j.removed {
-				j.canceled = true
-				s.markRemovedLocked(j)
-			}
-			if s.durableEnabled() && j.fn != nil {
-				if owned, _, _ := s.ownedNow(); owned {
-					if err := s.persistJobLocked(j, "", 0); err != nil {
-						s.reportPersistError(err)
-					}
+		if j.name != name || j.removed {
+			continue
+		}
+		j.canceled = true
+		s.markRemovedLocked(j)
+		if s.durableEnabled() {
+			if owned, _, _ := s.ownedNow(); owned {
+				if err := s.persistJobLocked(j, "", 0); err != nil {
+					s.reportPersistError(err)
 				}
 			}
 		}
@@ -474,6 +473,9 @@ func (s *Scheduler) Remove(name string) {
 }
 
 // RemoveByPrefix 删除名称以 prefix 开头的任务（插件 reload/disable 使用）。
+//
+// 终态持久化语义与 Remove 一致：显式移除不会被后台静默复活，但同一名称
+// 重新注册时会清除终态并恢复调度。
 func (s *Scheduler) RemoveByPrefix(prefix string) {
 	if prefix == "" {
 		return
@@ -482,16 +484,15 @@ func (s *Scheduler) RemoveByPrefix(prefix string) {
 	defer s.mu.Unlock()
 	s.loadDurableLocked()
 	for _, j := range s.jobs {
-		if strings.HasPrefix(j.name, prefix) {
-			if !j.removed {
-				j.canceled = true
-				s.markRemovedLocked(j)
-			}
-			if s.durableEnabled() && j.fn != nil {
-				if owned, _, _ := s.ownedNow(); owned {
-					if err := s.persistJobLocked(j, "", 0); err != nil {
-						s.reportPersistError(err)
-					}
+		if !strings.HasPrefix(j.name, prefix) || j.removed {
+			continue
+		}
+		j.canceled = true
+		s.markRemovedLocked(j)
+		if s.durableEnabled() {
+			if owned, _, _ := s.ownedNow(); owned {
+				if err := s.persistJobLocked(j, "", 0); err != nil {
+					s.reportPersistError(err)
 				}
 			}
 		}
@@ -747,6 +748,18 @@ func (s *Scheduler) Start() error {
 	owned, _, _ := s.ownedNow()
 	s.dur.lastOwned = owned
 	s.dur.ownershipInit = true
+	// 非 owner 预准备阶段重新注册的终态任务在取得所有权后补写 active 记录，
+	// 避免共享状态仍保留旧的 canceled/removed 终态。
+	if owned && s.durableEnabled() {
+		for _, j := range s.jobs {
+			if !j.reactivated || j.removed || j.canceled || j.fn == nil {
+				continue
+			}
+			if err := s.persistJobLocked(j, "", 0); err != nil {
+				s.reportPersistError(err)
+			}
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.mu.Unlock()

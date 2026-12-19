@@ -269,13 +269,14 @@ type testHarness struct {
 }
 
 type harnessOptions struct {
-	config         map[string]any
-	clock          *clock.Virtual
-	offline        bool
-	authorizer     *stubAuthorizer
-	start          time.Time
-	omitHTTPClient bool
-	store          state.Store
+	config           map[string]any
+	clock            *clock.Virtual
+	offline          bool
+	authorizer       *stubAuthorizer
+	start            time.Time
+	omitHTTPClient   bool
+	store            state.Store
+	durableScheduler bool
 }
 
 func newHarness(t *testing.T, opts harnessOptions) *testHarness {
@@ -302,7 +303,11 @@ func newHarness(t *testing.T, opts harnessOptions) *testHarness {
 	eng.SetPrimitives(primitives)
 	fsmMgr := fsm.New(st)
 	fsmMgr.SetClock(primitives.Now)
-	sched := scheduler.New(scheduler.WithPrimitives(primitives))
+	schedOpts := []scheduler.Option{scheduler.WithPrimitives(primitives)}
+	if opts.durableScheduler {
+		schedOpts = append(schedOpts, scheduler.WithState(st))
+	}
+	sched := scheduler.New(schedOpts...)
 	emitter := &effectRecorder{}
 	audit := &auditCapture{}
 	authorizer := opts.authorizer

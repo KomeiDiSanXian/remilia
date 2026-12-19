@@ -103,7 +103,8 @@ admin:
   通配捕获，最后一段作为动作：
   `.../jobs/default/onebot/10001/reminder/tick/run` 表示任务 `reminder/tick`。
 - `cancel` 只移除调度并标记 `removed/canceled`，不会中断正在执行的那一次任务
-  （与 `scheduler.Remove` 的语义一致）。
+  （与 `scheduler.Remove` 的语义一致）。持久化模式下终态会落盘，重启后未重新注册同名任务时不会自动恢复；
+  同名重新注册会清除终态并按新定义重新激活。
 - 读接口路径尾部为 `list`/`status`/`history` 动作；`history` 的 `limit` 超过 500 会被钳制并在响应 `retention.max_returned` 说明。任务 run/cancel 优先作用于 `jobs` 插件管理的后台作业，其次 scheduler 任务。持久化 schema、missed policy、cluster-singleton epoch fencing 与指标见 [持久化调度器与作业](../04-operations/SCHEDULER.md)。
 
 ### 状态码
