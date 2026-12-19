@@ -33,6 +33,8 @@ const (
 	cacheRevalidate = 5 * time.Second
 	// casRetries 是 Begin/Save 在 CAS 冲突时的最大重试次数。
 	casRetries = 4
+	// sessionLockBuckets 是会话级互斥锁的分片数，避免为每个会话维护可增长的锁表。
+	sessionLockBuckets = 64
 )
 
 // errSessionConflict 表示会话在多次 CAS 重试内持续被并发修改。
@@ -138,6 +140,10 @@ type Manager struct {
 	// routeMu 保护 routeHandles，仅用于识别 handler 内的 Begin 重启（#364）。
 	routeMu      sync.Mutex
 	routeHandles map[*Session]*routeHandle
+
+	// sessionLocks 按会话键分片串行化“读取-校验-保存”组合操作（#538）。
+	// 不同会话可并行；固定分片保证锁表有界。
+	sessionLocks [sessionLockBuckets]sync.Mutex
 }
 
 // New 创建 Manager；store 为 nil 时退化为内存。
@@ -459,6 +465,101 @@ func (m *Manager) End(ctx context.Context, s *Session) error {
 	s.ended = true
 	m.cacheDelete(k)
 	return fmt.Errorf("fsm: session %s changed during End: %w", k, state.ErrNotFound)
+}
+
+// WithSessionLock 在会话键对应的互斥锁内执行 fn。
+//
+// 同一账号内同一 machine/chat/user 会话的选择推进等组合操作串行执行，保证
+// 先读取并校验待选数据、再保存状态的过程不会被并发点击或新提示插入；不同
+// 会话之间不互相阻塞（#538）。
+func (m *Manager) WithSessionLock(c *engine.Context, machine string, fn func() error) error {
+	if m == nil || c == nil {
+		return errors.New("fsm: context is required")
+	}
+	def, ok := m.definition(machine)
+	if !ok {
+		return fmt.Errorf("fsm: unknown machine %q", machine)
+	}
+	k, err := sessionKey(def, c.Event())
+	if err != nil {
+		return err
+	}
+	return m.withSessionKeyLock(k, fn)
+}
+
+// WithSessionKeyLock 按已加载会话的键串行执行 fn（用于无事件上下文的会话更新）。
+func (m *Manager) WithSessionKeyLock(s *Session, fn func() error) error {
+	if m == nil || s == nil {
+		return errors.New("fsm: session is required")
+	}
+	return m.withSessionKeyLock(key(s), fn)
+}
+
+func (m *Manager) withSessionKeyLock(k string, fn func() error) error {
+	if fn == nil {
+		return nil
+	}
+	lock := &m.sessionLocks[sessionLockIndex(k)]
+	lock.Lock()
+	defer lock.Unlock()
+	return fn()
+}
+
+func sessionLockIndex(k string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range len(k) {
+		h ^= uint64(k[i])
+		h *= prime64
+	}
+	return h % sessionLockBuckets
+}
+
+// Reload 按会话标识从 store 重新读取当前会话，不返回本地缓存中的旧视图。
+//
+// 交互回调等没有最新事件会话句柄的路径用它获取待选数据后再决定是否保存；
+// 会话不存在、已结束或墓碑代数不低于会话代数时返回 state.ErrNotFound。
+func (m *Manager) Reload(ctx context.Context, s *Session) (*Session, error) {
+	if m == nil || s == nil {
+		return nil, errors.New("fsm: session is required")
+	}
+	def, ok := m.definition(s.Machine)
+	if !ok {
+		return nil, fmt.Errorf("fsm: unknown machine %q", s.Machine)
+	}
+	k := key(s)
+	raw, err := m.store.Get(ctx, namespace, k)
+	if err != nil {
+		return nil, err
+	}
+	var latest Session
+	if err := jsonx.Unmarshal(raw, &latest); err != nil {
+		return nil, fmt.Errorf("fsm: decode session: %w", err)
+	}
+	if latest.Machine != def.Name {
+		return nil, errors.New("fsm: session machine mismatch")
+	}
+	tomb, err := m.tombstoneGen(ctx, k)
+	if err != nil {
+		return nil, err
+	}
+	if tomb > 0 && tomb >= latest.Generation {
+		m.cacheDelete(k)
+		return nil, state.ErrNotFound
+	}
+	remaining := def.TTL
+	if !latest.UpdatedAt.IsZero() {
+		remaining = latest.UpdatedAt.Add(def.TTL).Sub(m.now())
+	}
+	if remaining > 0 {
+		m.cachePut(k, &latest, remaining)
+	} else {
+		m.cacheDelete(k)
+	}
+	return cloneSession(&latest), nil
 }
 
 // Save 持久化会话（End 后调用无效）。

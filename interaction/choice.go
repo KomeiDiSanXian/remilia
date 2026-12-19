@@ -58,8 +58,46 @@ type AwaitInteractionOptions struct {
 }
 
 type pendingChoice struct {
-	Options []Choice `json:"options"`
-	Tokens  []string `json:"tokens,omitempty"`
+	// Generation 是本次提示的唯一代次；按钮回调必须与当前待选代次和选项一致。
+	// 旧数据缺少该字段时按 legacy 记录解析，但新的代次 token 不会匹配空代次。
+	Generation string   `json:"generation,omitempty"`
+	Options    []Choice `json:"options"`
+	Tokens     []string `json:"tokens,omitempty"`
+}
+
+// choiceBinding 固定一次 AwaitChoice 按钮 token 对应的提示代次、选项与 token。
+type choiceBinding struct {
+	Generation string
+	Index      int
+	Token      string
+	Value      string
+	Label      string
+}
+
+func (p pendingChoice) accepts(b choiceBinding) bool {
+	if p.Generation == "" || b.Generation == "" || p.Generation != b.Generation {
+		return false
+	}
+	if b.Index < 0 || b.Index >= len(p.Options) || b.Index >= len(p.Tokens) {
+		return false
+	}
+	if p.Options[b.Index].Value != b.Value || b.Token == "" || p.Tokens[b.Index] != b.Token {
+		return false
+	}
+	return true
+}
+
+func newChoiceGeneration(prev string) (string, error) {
+	for range 4 {
+		generation, err := NewToken()
+		if err != nil {
+			return "", err
+		}
+		if generation != "" && generation != prev {
+			return generation, nil
+		}
+	}
+	return "", errors.New("interaction: generate choice generation")
 }
 
 // AwaitChoice 发送一条选择消息，并把点击结果写回 FSM 会话。
@@ -93,88 +131,115 @@ func (r *Router) AwaitChoice(c *engine.Context, mgr *fsm.Manager, machine string
 		ttl = defaultChoiceTTL
 	}
 	ctx := c.Context()
-	sess, err := mgr.Get(ctx, c, machine)
-	if err != nil {
-		if !errors.Is(err, state.ErrNotFound) {
-			return nil, fmt.Errorf("interaction: load session %q: %w", machine, err)
-		}
-		sess, err = mgr.Begin(ctx, c, machine)
+	var tokens []string
+	err := mgr.WithSessionLock(c, machine, func() error {
+		sess, err := mgr.Get(ctx, c, machine)
 		if err != nil {
-			return nil, fmt.Errorf("interaction: begin session %q: %w", machine, err)
-		}
-	}
-	prevRaw, hadPrev := sess.Get(pendingChoiceKey)
-	ev := c.Event()
-	tokens := make([]string, 0, len(opts.Options))
-	labels := make([]string, 0, len(opts.Options))
-	for _, opt := range opts.Options {
-		label := choiceLabel(opt)
-		labels = append(labels, label)
-		value := opt.Value
-		token, err := r.RegisterInteraction(ctx, ev, engine.InteractionSpec{
-			Chat:      ev.Chat.ID,
-			User:      ev.Sender.ID,
-			Handler:   c.HandlerID(),
-			Payload:   value,
-			TTL:       ttl,
-			SingleUse: true,
-		}, func(ic *engine.Context, chosen string) error {
-			current, err := mgr.Get(ic.Context(), ic, machine)
+			if !errors.Is(err, state.ErrNotFound) {
+				return fmt.Errorf("interaction: load session %q: %w", machine, err)
+			}
+			sess, err = mgr.Begin(ctx, c, machine)
 			if err != nil {
-				return err
+				return fmt.Errorf("interaction: begin session %q: %w", machine, err)
 			}
-			current.State = chosen
-			delete(current.Data, pendingChoiceKey)
-			if err := mgr.Save(ic.Context(), current); err != nil {
-				return err
-			}
-			return ic.Reply(event.Segment{Type: event.SegmentText, Text: "已选择：" + label})
-		})
+		}
+		prevRaw, hadPrev := sess.Get(pendingChoiceKey)
+		var prevPending pendingChoice
+		if hadPrev {
+			prevPending, _ = decodePendingChoice(prevRaw)
+		}
+		generation, err := newChoiceGeneration(prevPending.Generation)
 		if err != nil {
-			cleanupErr := r.rollbackTokens(ctx, tokens)
-			return nil, errors.Join(err, cleanupErr)
+			return fmt.Errorf("interaction: generate choice generation: %w", err)
 		}
-		tokens = append(tokens, token)
-	}
-	raw, err := jsonx.Marshal(pendingChoice{Options: opts.Options, Tokens: tokens})
-	if err != nil {
-		cleanupErr := r.rollbackTokens(ctx, tokens)
-		return nil, errors.Join(fmt.Errorf("interaction: encode pending choice: %w", err), cleanupErr)
-	}
-	sess.Set(pendingChoiceKey, string(raw))
-	if err := mgr.Save(ctx, sess); err != nil {
-		if hadPrev {
-			sess.Set(pendingChoiceKey, prevRaw)
-		} else {
-			delete(sess.Data, pendingChoiceKey)
-		}
-		cleanupErr := r.rollbackTokens(ctx, tokens)
-		return nil, errors.Join(fmt.Errorf("interaction: save pending choice: %w", err), cleanupErr)
-	}
-	msg := effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: choicePrompt(opts.Prompt, labels)}}}
-	if opts.Buttons {
-		msg.Buttons = make([]effect.Button, 0, len(opts.Options))
+		ev := c.Event()
+		currentTokens := make([]string, 0, len(opts.Options))
+		labels := make([]string, 0, len(opts.Options))
 		for i, opt := range opts.Options {
-			msg.Buttons = append(msg.Buttons, effect.Button{
-				ID:    tokens[i],
-				Label: labels[i],
-				Style: opt.Style,
-			})
+			label := choiceLabel(opt)
+			labels = append(labels, label)
+			token, err := NewToken()
+			if err != nil {
+				cleanupErr := r.rollbackTokens(ctx, currentTokens)
+				return errors.Join(fmt.Errorf("interaction: generate token: %w", err), cleanupErr)
+			}
+			binding := choiceBinding{
+				Generation: generation,
+				Index:      i,
+				Token:      token,
+				Value:      opt.Value,
+				Label:      label,
+			}
+			spec := engine.InteractionSpec{
+				Chat:      ev.Chat.ID,
+				User:      ev.Sender.ID,
+				Handler:   c.HandlerID(),
+				Payload:   opt.Value,
+				TTL:       ttl,
+				SingleUse: true,
+			}
+			_, err = r.registerInteraction(ctx, ev, spec, func(ic *engine.Context, chosen string) error {
+				return r.applyChoice(ic, mgr, machine, binding, chosen)
+			}, token, generation, i)
+			if err != nil {
+				cleanupErr := r.rollbackTokens(ctx, currentTokens)
+				return errors.Join(err, cleanupErr)
+			}
+			currentTokens = append(currentTokens, token)
 		}
-	}
-	if err := c.Emit(effect.ActionSend, msg); err != nil {
-		cleanupErr := r.rollbackTokens(ctx, tokens)
-		restoreCtx := context.WithoutCancel(ctx)
+		raw, err := jsonx.Marshal(pendingChoice{Generation: generation, Options: opts.Options, Tokens: currentTokens})
+		if err != nil {
+			cleanupErr := r.rollbackTokens(ctx, currentTokens)
+			return errors.Join(fmt.Errorf("interaction: encode pending choice: %w", err), cleanupErr)
+		}
+		sess.Set(pendingChoiceKey, string(raw))
+		if err := mgr.Save(ctx, sess); err != nil {
+			if hadPrev {
+				sess.Set(pendingChoiceKey, prevRaw)
+			} else {
+				delete(sess.Data, pendingChoiceKey)
+			}
+			cleanupErr := r.rollbackTokens(ctx, currentTokens)
+			return errors.Join(fmt.Errorf("interaction: save pending choice: %w", err), cleanupErr)
+		}
+		msg := effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: choicePrompt(opts.Prompt, labels)}}}
+		if opts.Buttons {
+			msg.Buttons = make([]effect.Button, 0, len(opts.Options))
+			for i, opt := range opts.Options {
+				msg.Buttons = append(msg.Buttons, effect.Button{
+					ID:    currentTokens[i],
+					Label: labels[i],
+					Style: opt.Style,
+				})
+			}
+		}
+		if err := c.Emit(effect.ActionSend, msg); err != nil {
+			cleanupErr := r.rollbackTokens(ctx, currentTokens)
+			restoreCtx := context.WithoutCancel(ctx)
+			if hadPrev {
+				sess.Set(pendingChoiceKey, prevRaw)
+			} else {
+				delete(sess.Data, pendingChoiceKey)
+			}
+			rollbackErr := mgr.Save(restoreCtx, sess)
+			if rollbackErr != nil {
+				rollbackErr = fmt.Errorf("interaction: rollback pending choice: %w", rollbackErr)
+			}
+			return errors.Join(err, cleanupErr, rollbackErr)
+		}
+		tokens = currentTokens
+		// 新提示已发送后撤销旧提示 token；清理失败仍由 generation 校验兜底。
 		if hadPrev {
-			sess.Set(pendingChoiceKey, prevRaw)
-		} else {
-			delete(sess.Data, pendingChoiceKey)
+			keep := make(map[string]struct{}, len(currentTokens))
+			for _, token := range currentTokens {
+				keep[token] = struct{}{}
+			}
+			r.revokeTokens(ctx, prevPending.Tokens, keep)
 		}
-		rollbackErr := mgr.Save(restoreCtx, sess)
-		if rollbackErr != nil {
-			rollbackErr = fmt.Errorf("interaction: rollback pending choice: %w", rollbackErr)
-		}
-		return nil, errors.Join(err, cleanupErr, rollbackErr)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return tokens, nil
 }
@@ -202,41 +267,135 @@ func (r *Router) AwaitInteraction(c *engine.Context, mgr *fsm.Manager, machine s
 //
 // 接受 "1".."N"、选项 Value 或选项 Label（忽略大小写）。命中时把会话状态
 // 推进到选项 Value、清除待选标记并保存，返回命中的值；未命中返回
-// (\"\", false, nil)，调用方可以继续按普通消息处理。
+// ("", false, nil)，调用方可以继续按普通消息处理。
+//
+// 更新前在会话锁内重新读取最新持久化会话，避免与新 AwaitChoice/按钮点击
+// 并发时覆盖对方已提交的状态；清除待选标记同时使该提示的按钮 token 因
+// generation 不匹配而失效（#538）。
 func ApplyTextChoice(ctx context.Context, mgr *fsm.Manager, sess *fsm.Session, text string) (string, bool, error) {
 	if mgr == nil || sess == nil {
-		return "", false, nil
-	}
-	raw, ok := sess.Get(pendingChoiceKey)
-	if !ok {
-		return "", false, nil
-	}
-	pending, ok := decodePendingChoice(raw)
-	if !ok {
 		return "", false, nil
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return "", false, nil
 	}
-	chosen, ok := matchChoice(pending.Options, text)
+	callerRaw, ok := sess.Get(pendingChoiceKey)
 	if !ok {
 		return "", false, nil
 	}
-	// 先保存副本，Save 成功后再更新调用方持有的会话视图，避免持久化失败时
-	// 内存中的 sess 已被半提交修改。
-	next := *sess
-	next.Data = make(map[string]any, len(sess.Data))
-	maps.Copy(next.Data, sess.Data)
-	next.State = chosen.Value
-	delete(next.Data, pendingChoiceKey)
-	if err := mgr.Save(ctx, &next); err != nil {
+	callerEncoded, ok := callerRaw.(string)
+	if !ok || callerEncoded == "" {
+		return "", false, nil
+	}
+	var chosen Choice
+	matched := false
+	err := mgr.WithSessionKeyLock(sess, func() error {
+		latest, err := mgr.Reload(ctx, sess)
+		if err != nil {
+			if errors.Is(err, state.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		latestRaw, ok := latest.Get(pendingChoiceKey)
+		if !ok {
+			return nil
+		}
+		latestEncoded, ok := latestRaw.(string)
+		if !ok || latestEncoded != callerEncoded {
+			// 调用方会话视图的待选提示已被解决或替换，旧文本不能应用到新提示。
+			return nil
+		}
+		pending, ok := decodePendingChoice(latestEncoded)
+		if !ok {
+			return nil
+		}
+		choice, ok := matchChoice(pending.Options, text)
+		if !ok {
+			return nil
+		}
+		// 先保存副本，Save 成功后再更新调用方持有的会话视图，避免持久化失败时
+		// 内存中的 sess 已被半提交修改。
+		next := *latest
+		next.Data = make(map[string]any, len(latest.Data))
+		maps.Copy(next.Data, latest.Data)
+		next.State = choice.Value
+		delete(next.Data, pendingChoiceKey)
+		if err := mgr.Save(ctx, &next); err != nil {
+			return err
+		}
+		sess.State = next.State
+		sess.UpdatedAt = next.UpdatedAt
+		sess.Data = next.Data
+		chosen = choice
+		matched = true
+		return nil
+	})
+	if err != nil {
 		return "", false, err
 	}
-	sess.State = next.State
-	sess.UpdatedAt = next.UpdatedAt
-	sess.Data = next.Data
+	if !matched {
+		return "", false, nil
+	}
 	return chosen.Value, true, nil
+}
+
+// applyChoice 是 AwaitChoice 按钮 token 的回调：只有当前会话待选提示的
+// generation、token 与选项都匹配时才推进状态；否则返回 ErrChoiceStale。
+func (r *Router) applyChoice(ic *engine.Context, mgr *fsm.Manager, machine string, binding choiceBinding, chosen string) error {
+	if ic == nil || mgr == nil {
+		return ErrChoiceStale
+	}
+	ctx := ic.Context()
+	if chosen != binding.Value {
+		return ErrChoiceStale
+	}
+	stale := false
+	err := mgr.WithSessionLock(ic, machine, func() error {
+		current, err := mgr.Get(ctx, ic, machine)
+		if err != nil {
+			if errors.Is(err, state.ErrNotFound) {
+				stale = true
+				return nil
+			}
+			return err
+		}
+		latest, err := mgr.Reload(ctx, current)
+		if err != nil {
+			if errors.Is(err, state.ErrNotFound) {
+				stale = true
+				return nil
+			}
+			return err
+		}
+		raw, ok := latest.Get(pendingChoiceKey)
+		if !ok {
+			stale = true
+			return nil
+		}
+		pending, ok := decodePendingChoice(raw)
+		if !ok || !pending.accepts(binding) {
+			stale = true
+			return nil
+		}
+		next := *latest
+		next.Data = make(map[string]any, len(latest.Data))
+		maps.Copy(next.Data, latest.Data)
+		next.State = binding.Value
+		delete(next.Data, pendingChoiceKey)
+		if err := mgr.Save(ctx, &next); err != nil {
+			return err
+		}
+		return ic.Reply(event.Segment{Type: event.SegmentText, Text: "已选择：" + binding.Label})
+	})
+	if err != nil {
+		return err
+	}
+	if stale {
+		return ErrChoiceStale
+	}
+	return nil
 }
 
 // PendingChoices 返回会话中待选的选项列表。

@@ -165,6 +165,12 @@ func (r *Router) Close() {
 // 间接调用。spec.Chat/User 为空时使用 ev 中的会话/发送者，保证按钮只能由
 // 发起人点击。
 func (r *Router) RegisterInteraction(ctx context.Context, ev event.Event, spec engine.InteractionSpec, h engine.InteractionHandler) (string, error) {
+	return r.registerInteraction(ctx, ev, spec, h, "", "", 0)
+}
+
+// registerInteraction 是 RegisterInteraction 的内部实现；choice 参数用于
+// AwaitChoice 的 token 绑定持久化代次与选项下标。
+func (r *Router) registerInteraction(ctx context.Context, ev event.Event, spec engine.InteractionSpec, h engine.InteractionHandler, token, choiceGeneration string, choiceIndex int) (string, error) {
 	if r == nil {
 		return "", errors.New("interaction: router is nil")
 	}
@@ -179,15 +185,18 @@ func (r *Router) RegisterInteraction(ctx context.Context, ev event.Event, spec e
 		ttl = DefaultTTL
 	}
 	rec := Record{
-		Tenant:    firstNonEmpty(r.tenant, ev.Tenant),
-		Platform:  firstNonEmpty(r.platform, ev.Platform),
-		Account:   firstNonEmpty(r.account, ev.Account),
-		Chat:      firstNonEmpty(spec.Chat, ev.Chat.ID),
-		User:      firstNonEmpty(spec.User, ev.Sender.ID),
-		Handler:   spec.Handler,
-		Payload:   spec.Payload,
-		Expires:   r.now().Add(ttl),
-		SingleUse: spec.SingleUse,
+		Token:            token,
+		Tenant:           firstNonEmpty(r.tenant, ev.Tenant),
+		Platform:         firstNonEmpty(r.platform, ev.Platform),
+		Account:          firstNonEmpty(r.account, ev.Account),
+		Chat:             firstNonEmpty(spec.Chat, ev.Chat.ID),
+		User:             firstNonEmpty(spec.User, ev.Sender.ID),
+		Handler:          spec.Handler,
+		Payload:          spec.Payload,
+		Expires:          r.now().Add(ttl),
+		SingleUse:        spec.SingleUse,
+		ChoiceGeneration: choiceGeneration,
+		ChoiceIndex:      choiceIndex,
 	}
 	r.mu.Lock()
 	closed := r.closed
@@ -231,6 +240,32 @@ func (r *Router) rollbackTokens(ctx context.Context, tokens []string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// revokeTokens 尽力撤销旧提示的按钮 token：删除持久化记录并移除进程内 handler。
+//
+// 删除失败时保留 handler，让 generation 校验继续把残留旧 token 拒绝为
+// ErrChoiceStale；清理失败只记录诊断日志，不影响已经发送的新提示。
+func (r *Router) revokeTokens(ctx context.Context, tokens []string, keep map[string]struct{}) {
+	if r == nil || len(tokens) == 0 {
+		return
+	}
+	cleanupCtx := context.WithoutCancel(ctx)
+	for _, token := range tokens {
+		if token == "" {
+			continue
+		}
+		if _, ok := keep[token]; ok {
+			continue
+		}
+		if err := r.registry.Delete(cleanupCtx, token); err != nil {
+			if r.log != nil {
+				r.log.Warn("interaction: revoke stale choice token failed", "token", token, "error", err)
+			}
+			continue
+		}
+		r.Unregister(token)
+	}
 }
 
 // DispatchInteraction 实现 engine.InteractionService。
@@ -321,6 +356,14 @@ func (r *Router) Route(c *engine.Context) (Result, error) {
 	}
 	result := Result{Handled: true, Outcome: OutcomeHandled, Token: token, Value: value, Record: consumed}
 	if err := entry.handler(c, value); err != nil {
+		if errors.Is(err, ErrChoiceStale) {
+			// 旧提示按钮等业务域拒绝：不执行状态推进，也不当作存储/业务错误重试。
+			result.Handled = false
+			result.Value = ""
+			result.Outcome = OutcomeStale
+			result.Err = err
+			return result, nil
+		}
 		result.Outcome = OutcomeFailed
 		result.Err = err
 		return result, fmt.Errorf("interaction: handler for token %s: %w", token, err)

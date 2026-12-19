@@ -91,6 +91,8 @@ tokens, err := router.AwaitChoice(c, pctx.FSM, "confirm", interaction.AwaitChoic
 })
 ```
 
+`AwaitChoice` 发送的选择消息带唯一提示代次（generation），每个选项 token 绑定该代次与选项下标；点击时必须在会话锁内校验当前待选记录的代次、token 与选项都匹配，否则返回 `stale` 且不修改状态。新 `AwaitChoice` 替换旧提示后撤销旧 token 记录；`ApplyTextChoice` 命中并清除待选标记后，旧按钮 token 同样因待选记录消失/代次不匹配而失效。#538
+
 `AwaitInteraction` 是单选项特例（确认按钮）。
 
 ### 3.3 文本兜底（1/2/3）
@@ -176,6 +178,7 @@ Discord 要求 3 秒内 ACK，企业微信要求 5 秒内响应。runtime 在 **
 | `replayed` | 单次 token 已消费 | 否 |
 | `duplicate` | 平台交互 ID 重复投递 | 否 |
 | `no_handler` | 记录有效但当前进程无闭包（重启） | 否（不消费记录） |
+| `stale` | `AwaitChoice` 提示已解决/被替换或待选数据失效（`ErrChoiceStale`） | 否（状态不变） |
 | `no_token` | 事件中没有回调 ID（如斜杠命令） | 否 |
 
 `builtin/interactions` 对未知/过期/错用户/重放只记录 `debug` 日志并返回
