@@ -115,11 +115,8 @@ func clearRedisTestAccountKeys(t *testing.T, opts cliTestConfigOptions) {
 	pattern := "state:*" + opts.Accounts[0].Tenant + "*"
 	iter := client.Scan(ctx, 0, pattern, 128).Iterator()
 	var keys []string
-	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
-	}
-	if err := iter.Err(); err != nil {
-		t.Fatalf("scan Redis test keys: %v", err)
+	for key := range iter.Vals(ctx) {
+		keys = append(keys, key)
 	}
 	if len(keys) > 0 {
 		if err := client.Del(ctx, keys...).Err(); err != nil {
