@@ -17,6 +17,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -114,6 +115,53 @@ type Input struct {
 	DiscordAPIBase string
 	// Now 覆盖当前时间（测试注入）。
 	Now func() time.Time
+	// SecretCheck 由调用方投影密钥 provider/引用/加密诊断（#429）；nil 表示未接入。
+	SecretCheck func(ctx context.Context, online bool) SecretCheckResult
+}
+
+// SecretCheckResult 是密钥 provider/引用/信封加密的诊断快照（不含密钥值）。
+type SecretCheckResult struct {
+	Refs       []SecretRefCheck
+	Providers  []SecretProviderCheck
+	Encryption SecretEncryptionCheck
+}
+
+// SecretRefCheck 是单条密钥引用状态。
+type SecretRefCheck struct {
+	Path     string
+	Provider string
+	Name     string
+	Version  string
+	Local    bool
+	Resolved bool
+	Pending  bool
+	Error    string
+}
+
+// SecretProviderCheck 是 provider 配置/连通性状态。
+type SecretProviderCheck struct {
+	Name       string
+	Local      bool
+	Configured bool
+	Checked    bool
+	OK         bool
+	Skipped    bool
+	SkipReason string
+	Error      string
+}
+
+// SecretEncryptionCheck 是信封加密就绪状态。
+type SecretEncryptionCheck struct {
+	Enabled              bool
+	ActiveKeyID          string
+	KeyIDs               []string
+	EncryptState         bool
+	EncryptAudit         bool
+	EncryptBackups       bool
+	AllowLegacyPlaintext bool
+	Ready                bool
+	Pending              bool
+	Error                string
 }
 
 // Config 是 doctor 需要的配置快照。
@@ -129,8 +177,10 @@ type Config struct {
 	// PluginPackages 是包管理器/外部插件安装健康投影（#427）。
 	PluginPackages []PluginPackage
 	// Secrets 是调用方投影的额外敏感值（如连接器 secret/凭据头值），报告输出前统一脱敏。
-	Secrets  []string
-	Accounts []Account
+	Secrets []string
+	// SecretConfigured 报告配置是否存在密钥引用/provider/加密设置（#429）。
+	SecretConfigured bool
+	Accounts         []Account
 	// Media 是媒体缓存后端快照（#432）。
 	Media MediaConfig
 }
@@ -358,7 +408,7 @@ func newSession(in Input) *session {
 }
 
 func (s *session) checks() []checkSpec {
-	return []checkSpec{
+	checks := []checkSpec{
 		{"config", s.checkConfig},
 		{"data-dir", s.checkDataDir},
 		{"state-backend", s.checkState},
@@ -372,6 +422,11 @@ func (s *session) checks() []checkSpec {
 		{"plugin-installations", s.checkPluginInstallations},
 		{"clock-skew", s.checkClockSkew},
 	}
+	// 未配置任何密钥引用/provider/加密时保持既有检查数量与行为不变（#429）。
+	if s.cfg != nil && s.cfg.SecretConfigured {
+		checks = slices.Insert(checks, 7, checkSpec{"secrets", s.checkSecrets})
+	}
+	return checks
 }
 
 // runCheck 执行单项检查并强制超时/panic 隔离。

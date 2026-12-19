@@ -28,6 +28,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 )
 
 // Config 是 v2 节点/账号配置。
@@ -61,6 +62,9 @@ type Config struct {
 	// PluginRegistry 对应 plugins.registry（#427）。同为保留键，配置插件包
 	// 管理器源/目录/通道；未配置时保持手工 external_plugins 工作流不变。
 	PluginRegistry pkgmgr.Config `yaml:"-"`
+	// Secrets 是密钥 provider/引用解析与可选信封加密配置（#429）；默认零值不改变行为。
+	Secrets    secret.Config `yaml:"secrets"`
+	secretMeta *secretMeta   `yaml:"-"`
 }
 
 // ExternalPluginConfig 是一个外部 WASM 插件的配置项。
@@ -857,44 +861,6 @@ func (a AccountConfig) AccountRef() identity.AccountRef {
 	return identity.AccountRef{Tenant: a.Tenant, Platform: a.Platform, Account: a.Account}
 }
 
-// LoadConfig 读取并填充默认值。
-func LoadConfig(path string) (*Config, error) {
-	if path == "" {
-		return nil, errors.New("config path is required")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return ParseConfig(data)
-}
-
-// ParseConfig 解析、填充默认值并校验配置字节。
-//
-// LoadConfig 与配置热加载共用这一条路径：热加载只会在本函数返回 nil 时
-// 才应用新配置，因此启动校验与运行期校验的语义完全一致。
-func ParseConfig(data []byte) (*Config, error) {
-	// 与 v1 一致：支持 ${VAR}/$VAR 环境变量展开；缺失变量展开为空。
-	data = []byte(os.ExpandEnv(string(data)))
-	var cfg Config
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("config: %w", err)
-	}
-	if err := extractPluginTrust(&cfg); err != nil {
-		return nil, err
-	}
-	if err := extractPluginRegistry(&cfg); err != nil {
-		return nil, err
-	}
-	cfg.applyDefaults()
-	if err := cfg.validate(); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
-}
-
 // extractPluginTrust 从 plugins 映射中取出保留键 trust。
 //
 // 配置监听器与 --check 共用 ParseConfig；这里拒绝把 trust 当成普通插件名，
@@ -1571,6 +1537,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.validateReplay(); err != nil {
+		return err
+	}
+	if err := c.validateSecrets(c.secretMeta != nil && c.secretMeta.offline); err != nil {
 		return err
 	}
 	return nil

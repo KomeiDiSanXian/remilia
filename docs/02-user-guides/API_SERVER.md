@@ -55,8 +55,10 @@ admin:
 `Idempotency-Key`、审计与脱敏规则见[写 API 与 RBAC](WRITE_API.md)。
 
 `/healthz` 在启用配置监听的进程里还会返回 `config_reload`（`enabled`、
-`last_attempt`、`last_success`、`restart_required`、`error`）。它只用于观测：失败的
-热加载不会改变 `/readyz`。字段与语义见[配置热加载与日志配置](CONFIG_RELOAD.md)。
+`last_attempt`、`last_success`、`restart_required`、`restart_diagnostics`、`error`）。它只用于观测：失败的
+热加载不会改变 `/readyz`。字段与语义见[配置热加载与日志配置](CONFIG_RELOAD.md)。启用
+`secrets.encryption`（`encrypt_audit`）时 admin 审计文件逐行信封加密；响应/审计/doctor
+对解析后的密钥值统一脱敏，见[密钥引用与信封加密](../04-operations/SECRETS.md)。
 
 `/healthz` 只表示进程存活；`/readyz` 读取各持有账号 runtime 的就绪状态（#267）：
 source `Recv`/`Connect` 错误、Telegram 永久非重试鉴权/轮询错误、QQ WS gateway

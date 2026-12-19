@@ -51,6 +51,7 @@ var configSectionSpecs = []configSectionSpec{
 		return !reflect.DeepEqual(old.Plugins, next.Plugins) || !reflect.DeepEqual(old.PluginTrust, next.PluginTrust)
 	}},
 	{"external_plugins", func(old, next *Config) bool { return !reflect.DeepEqual(old.ExternalPlugins, next.ExternalPlugins) }},
+	{"secrets", func(old, next *Config) bool { return !reflect.DeepEqual(old.Secrets, next.Secrets) }},
 }
 
 // ChangedConfigSections 返回 old 与 next 之间发生变化的所有顶层配置段（固定顺序）。
@@ -68,7 +69,7 @@ func ChangedConfigSections(old, next *Config) []string {
 }
 
 // RestartRequiredConfigSections 返回 old 与 next 之间发生变化且需要重启才能生效的
-// 顶层配置段；当前唯一可热加载子集是 logging.*。
+// 顶层配置段；可热加载子集是 logging.* 与仅涉及订阅密钥轮换的 egress.*。
 func RestartRequiredConfigSections(old, next *Config) []string {
 	if old == nil || next == nil {
 		return nil
@@ -76,6 +77,9 @@ func RestartRequiredConfigSections(old, next *Config) []string {
 	var out []string
 	for _, spec := range configSectionSpecs {
 		if spec.name == "logging" {
+			continue
+		}
+		if spec.name == "egress" && SecretOnlyEgressChange(old, next) {
 			continue
 		}
 		if spec.changed(old, next) {
@@ -90,10 +94,66 @@ func HotAppliedConfigSections(old, next *Config) []string {
 	if old == nil || next == nil {
 		return nil
 	}
+	var out []string
 	if !reflect.DeepEqual(old.Logging, next.Logging) {
-		return []string{"logging"}
+		out = append(out, "logging")
 	}
-	return nil
+	if SecretOnlyEgressChange(old, next) {
+		out = append(out, "egress")
+	}
+	return out
+}
+
+// SecretOnlyEgressChange 报告 egress 段是否只有订阅 secret/secret_previous 变化。
+func SecretOnlyEgressChange(old, next *Config) bool {
+	if old == nil || next == nil {
+		return false
+	}
+	if reflect.DeepEqual(old.Egress, next.Egress) {
+		return false
+	}
+	return reflect.DeepEqual(egressWithoutSecrets(old.Egress), egressWithoutSecrets(next.Egress))
+}
+
+func egressWithoutSecrets(cfg EgressConfig) EgressConfig {
+	out := cfg
+	if len(cfg.Subscriptions) > 0 {
+		out.Subscriptions = make([]EgressSubscriptionConfig, len(cfg.Subscriptions))
+		copy(out.Subscriptions, cfg.Subscriptions)
+		for i := range out.Subscriptions {
+			out.Subscriptions[i].Secret = ""
+			out.Subscriptions[i].SecretPrevious = ""
+		}
+	}
+	return out
+}
+
+// RestartRequiredDiagnostics 为每个需要重启的配置段给出可读诊断（不含敏感值）。
+func RestartRequiredDiagnostics(old, next *Config) []string {
+	sections := RestartRequiredConfigSections(old, next)
+	if len(sections) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(sections))
+	for _, section := range sections {
+		switch section {
+		case "accounts":
+			out = append(out, "accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)")
+		case "plugins":
+			out = append(out, "plugins: plugin/trust/updater configuration or keys changed; restart required")
+		case "secrets":
+			out = append(out, "secrets: provider or encryption configuration changed; restart required")
+		case "admin":
+			out = append(out, "admin: admin tokens/listeners/audit paths changed; restart required")
+		case "egress":
+			out = append(out, "egress: non-secret egress settings changed; restart required (only subscription secrets hot-reload)")
+		case "state", "media":
+			out = append(out, section+": encryption/backend configuration changed; restart required")
+		default:
+			out = append(out, section+": configuration changed; restart required")
+		}
+	}
+	return out
 }
 
 // IsSensitiveConfigKey 报告配置键名是否属于凭据/密钥类字段。
@@ -115,7 +175,8 @@ func IsSensitiveConfigKey(key string) bool {
 		}
 	}
 	switch {
-	case normalized == "key", strings.HasSuffix(normalized, "_key"), strings.HasSuffix(normalized, "-key"):
+	case normalized == "key", strings.HasSuffix(normalized, "_key"), strings.HasSuffix(normalized, "-key"),
+		strings.HasSuffix(normalized, ".key"):
 		return true
 	case strings.Contains(normalized, "header"):
 		return true
@@ -131,6 +192,7 @@ func IsSensitiveConfigKey(key string) bool {
 type yamlConfigLeaf struct {
 	value     string
 	sensitive bool
+	isString  bool
 }
 
 // flattenConfigYAML 把 YAML 文档展开成“路径 -> 标量叶子”的表。
@@ -182,6 +244,7 @@ func flattenConfigYAML(raw []byte) map[string]yamlConfigLeaf {
 			out[pathString] = yamlConfigLeaf{
 				value:     node.Value,
 				sensitive: sensitive || IsSensitiveConfigKey(pathString) || sensitiveConfigPath(pathString),
+				isString:  node.Tag == "!!str",
 			}
 		}
 	}
@@ -296,13 +359,20 @@ func CollectConfigSecrets(cfg *Config) []string {
 	}
 	seen := make(map[string]struct{})
 	collectSensitiveLeafValues(raw, seen)
+	if cfg.secretMeta != nil {
+		for _, value := range cfg.secretMeta.values {
+			if value != "" {
+				seen[value] = struct{}{}
+			}
+		}
+	}
 	return sortedSecretValues(seen)
 }
 
 func collectSensitiveLeafValues(raw []byte, seen map[string]struct{}) {
 	leaves := flattenConfigYAML(raw)
 	for _, leaf := range leaves {
-		if leaf.sensitive && leaf.value != "" && leaf.value != configRedactedValue {
+		if leaf.sensitive && leaf.isString && leaf.value != "" && leaf.value != configRedactedValue {
 			seen[leaf.value] = struct{}{}
 		}
 	}

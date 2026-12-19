@@ -187,13 +187,15 @@ if err != nil { http.Error(w, "bad signature", http.StatusUnauthorized); return 
 发送端始终用 `secret` 签名。轮换步骤：
 
 1. 接收方同时接受新旧密钥（例如上面的 `VerifySignature(..., current, previous)`）。
-2. 配置 `secret_previous: <旧值>`、`secret: <新值>` 并重启/重载节点；
+2. 配置 `secret_previous: <旧引用/旧值>`、`secret: <新引用/新值>`；
+   密钥引用（`secret:file/...@v2`）变更可由配置热加载原子应用到发送端，无需重启；
    此后所有请求都用新密钥签名。
 3. 观察接收方旧密钥命中归零（至少覆盖最长重试窗口 + 队列排空时间）后，删除
    `secret_previous`，接收方删除旧密钥。
 
 `secret_previous` 只影响接收方校验示例/文档，不改变发送端签名；配置里保留它是为了
-让轮换状态在单一配置中可见、可审计。
+让轮换状态在单一配置中可见、可审计。引用解析失败/超时会拒绝整份配置并保留旧密钥。
+密钥引用/provider 与轮换详见 [密钥引用与信封加密](SECRETS.md)。
 
 ## 5. 重试与 DLQ
 

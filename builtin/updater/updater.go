@@ -72,6 +72,7 @@ type config struct {
 	allowDowngrade     bool
 	checksum           bool
 	attestationCommand string
+	apiToken           string
 	dataDir            string
 	restartArgs        []string
 	bootGrace          time.Duration
@@ -139,6 +140,8 @@ func New() *plugin.Descriptor {
 				Description: "要求 checksums.txt 的 sha256 校验（关闭时必须配置 attestation_command）"},
 			{Key: "attestation_command", Type: plugin.ConfigTypeString, Default: "",
 				Description: "来源校验命令（如 gh）；执行 <cmd> attestation verify <file> --repo <repo>"},
+			{Key: "api_token", Type: plugin.ConfigTypeString, Default: "",
+				Description: "可选 GitHub API Bearer token（支持 secret 引用；不写入日志/错误/审计）"},
 			{Key: "data_dir", Type: plugin.ConfigTypeString, Default: "",
 				Description: "pending 标记/重启器日志目录；默认 data/<tenant>/<platform>/<account>/updater"},
 			{Key: "restart_args", Type: plugin.ConfigTypeStringList, Default: []string{},
@@ -199,7 +202,7 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 		shutdownDelay:  shutdownDelay,
 		now:            time.Now,
 	}
-	p.client = newGitHubClient(cfg.apiBase, cfg.repo, p.requireHTTPS)
+	p.client = newGitHubClientWithToken(cfg.apiBase, cfg.repo, p.requireHTTPS, cfg.apiToken)
 	p.spawnRestarter = p.startRestarter
 	p.afterUpdate = p.defaultAfterUpdate
 	if !offline {
@@ -569,6 +572,7 @@ func loadConfig(raw map[string]any) (config, error) {
 		cfg.allowDowngrade = configBool(raw, "allow_downgrade", cfg.allowDowngrade)
 		cfg.checksum = configBool(raw, "checksum", cfg.checksum)
 		cfg.attestationCommand = strings.TrimSpace(configString(raw, "attestation_command", ""))
+		cfg.apiToken = strings.TrimSpace(configString(raw, "api_token", ""))
 		cfg.dataDir = strings.TrimSpace(configString(raw, "data_dir", ""))
 		cfg.restartArgs = configStrings(raw, "restart_args")
 		if value, ok := raw["boot_grace"]; ok {
@@ -603,6 +607,9 @@ func loadConfig(raw map[string]any) (config, error) {
 	}
 	if !cfg.checksum && cfg.attestationCommand == "" {
 		return config{}, errors.New("updater: checksum=false 时必须配置 attestation_command（至少保留一种来源校验）")
+	}
+	if strings.ContainsAny(cfg.apiToken, "\r\n") {
+		return config{}, errors.New("updater: api_token 不能包含换行")
 	}
 	if err := validateAPIBase(cfg.apiBase); err != nil {
 		return config{}, err

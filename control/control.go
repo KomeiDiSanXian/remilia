@@ -111,6 +111,10 @@ type Config struct {
 	// PluginHealthAffectsReady 为 true 时，任一插件上报 unhealthy 会让 /readyz
 	// 返回 503；默认 false（插件健康只用于观测，不静默影响运行时就绪）。
 	PluginHealthAffectsReady bool
+	// Secrets 是静态敏感值列表（#429）；额外用于脱敏响应、审计与错误。
+	Secrets []string
+	// SecretValues 可选动态敏感值源（配置热加载后可更新）；与 Secrets 合并。
+	SecretValues func() []string
 }
 
 // Server 是 admin HTTP server。
@@ -282,11 +286,77 @@ func New(cfg Config) (*Server, error) {
 		registerPProf(mux)
 	}
 	s.http = &http.Server{
-		Handler:           s.auth(mux),
+		Handler:           s.auth(s.redactMiddleware(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	return s, nil
 }
+
+// redactionSecrets 汇总 admin token、配置密钥值与扩展密钥（去重排序）。
+func (s *Server) redactionSecrets() []string {
+	set := make(map[string]struct{})
+	add := func(values []string) {
+		for _, v := range values {
+			if v != "" {
+				set[v] = struct{}{}
+			}
+		}
+	}
+	for _, rule := range s.tokens {
+		add([]string{rule.Token})
+	}
+	if s.cfg.Secrets != nil {
+		add(s.cfg.Secrets)
+	}
+	if s.cfg.SecretValues != nil {
+		add(s.cfg.SecretValues())
+	}
+	if s.cfg.Extensions != nil {
+		add(s.cfg.Extensions.Secrets())
+	}
+	out := make([]string, 0, len(set))
+	for v := range set {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// redactMiddleware 对 API/指标响应正文做纵深脱敏（pprof 二进制输出除外）。
+func (s *Server) redactMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/debug/pprof") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(&redactResponseWriter{ResponseWriter: w, s: s}, r)
+	})
+}
+
+type redactResponseWriter struct {
+	http.ResponseWriter
+	s *Server
+}
+
+func (w *redactResponseWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// 默认以纯文本 + nosniff 输出，防止未显式设置 Content-Type 的响应被浏览器嗅探为 HTML。
+	if w.Header().Get("X-Content-Type-Options") == "" {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+	}
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	out := []byte(w.s.scrubTokens(string(p)))
+	if _, err := w.ResponseWriter.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *redactResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Start 监听端口并在后台服务。
 func (s *Server) Start() error {
@@ -740,6 +810,8 @@ type ReloadStatus struct {
 	RestartRequired []string `json:"restart_required,omitempty"`
 	// Error 是最近一次失败原因；成功后清空。
 	Error string `json:"error,omitempty"`
+	// RestartDiagnostics 为需要重启的变更提供可读诊断（不含敏感值，#429）。
+	RestartDiagnostics []string `json:"restart_diagnostics,omitempty"`
 }
 
 type accountsResponse struct {

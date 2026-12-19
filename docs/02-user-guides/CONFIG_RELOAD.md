@@ -84,6 +84,12 @@ JSON 形状示例：
 | `admin.*` | ⚠️ 重启 | admin listener 与 token 在启动时绑定 |
 | `observability.*`（tracing/pprof/coredump） | ⚠️ 重启 | tracing provider 必须在 runtime 启动前安装 |
 | `plugins.*` | ⚠️ 重启 | 见下节 |
+| `egress.subscriptions[].secret` / `secret_previous` | ✅ | 密钥引用重新解析后原子替换 HTTP sink 签名密钥，不丢队列 |
+| `egress` 其他字段 | ⚠️ 重启 | 队列/workers/URL/过滤等结构变更 |
+| `secrets.*`（provider/加密配置） | ⚠️ 重启 | provider 配置、信封加密 keys/active_key_id/加密范围变更 |
+
+密钥引用语法、provider、轮换与信封加密见 [密钥引用与信封加密](../04-operations/SECRETS.md)。
+需要重启的变更在 `/healthz` 的 `config_reload.restart_diagnostics` 中给出可读原因。
 
 ### 为什么 `plugins.*` 不能热加载
 
@@ -113,6 +119,7 @@ Bus 订阅，甚至短暂停止命令处理；这属于“受控重载”，需�
     "last_attempt": "2026-12-13T10:00:00Z",
     "last_success": "2026-12-13T10:00:00Z",
     "restart_required": ["accounts"],
+    "restart_diagnostics": ["accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)"],
     "error": ""
   }
 }

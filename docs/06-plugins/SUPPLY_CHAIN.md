@@ -144,8 +144,9 @@ plugins:
 
 加载路径：
 
-1. `internal/app.ParseConfig` 从 `plugins` 映射中提取 `plugins.trust`，
-   并对字段做严格解码（未知字段立即报错），`trust` 不会再被当成插件配置。
+1. `internal/app.ParseConfig` 在从 `plugins` 映射中提取 `plugins.trust` 前会先解析配置中的
+   `secret:` 引用（`public_key` 可用 `secret:file/...` 引用，解析失败仅报告配置路径）；
+   随后对字段做严格解码（未知字段立即报错），`trust` 不会再被当成插件配置。
 2. 启动/`--check` 调用 `Config.PluginTrustPolicy()`：解析公钥、加载 lockfile、
    构造 `trust.Policy`。
 3. `cmd/remilia` 调用 `Registry.SetTrustPolicy(policy)`。

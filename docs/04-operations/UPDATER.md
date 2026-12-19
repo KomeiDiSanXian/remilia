@@ -37,6 +37,7 @@ plugins:
     allow_downgrade: false     # true 时允许 apply 安装更低版本
     checksum: true             # 必须通过 checksums.txt 的 sha256
     attestation_command: ""    # 如 "gh"；非空时必须通过 provenance 校验
+    api_token: ""              # 可选 GitHub API Bearer token；支持 secret 引用，不写日志/审计
     data_dir: ""               # 默认 data/<tenant>/<platform>/<account>/updater
     restart_args: []           # 默认沿用当前进程 os.Args[1:]
     boot_grace: 60s            # 新进程启动确认宽限
@@ -51,6 +52,7 @@ plugins:
 | `allow_downgrade` | `false` | 允许安装低于当前 distribution 版本的 Release |
 | `checksum` | `true` | 要求 `checksums.txt` 中存在当前资产且 sha256 匹配 |
 | `attestation_command` | 空 | 来源校验命令；执行 `<cmd> attestation verify <file> --repo <repo>` |
+| `api_token` | 空 | 可选 GitHub API Bearer token（`Authorization: Bearer`）；支持 `secret:` 引用，不写入日志/错误/审计；轮换/变更需重启 |
 | `data_dir` | 账号 data 目录 | `pending.json`、`update-failed`、重启器脚本/日志所在目录 |
 | `restart_args` | 空 | 重启新进程的参数；空表示沿用当前参数。建议使用绝对配置路径 |
 | `boot_grace` | `60s` | 新进程启动后等待多久再判定成功/失败 |

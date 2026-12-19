@@ -37,6 +37,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/encrypted"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
@@ -604,14 +605,21 @@ func BuildIdentity(ctx context.Context, cfg *Config) (identity.Manager, func() e
 }
 
 // BuildState 按配置构建账号状态存储。
+//
+// 启用 secrets.encryption（且 encrypt_state 未关闭）时用账号作用域信封加密包装
+// 返回的存储；历史未加密记录按 allow_legacy_plaintext 策略兼容读取。
 func BuildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
+	var (
+		store  state.Store
+		closer = func() error { return nil }
+	)
 	switch cfg.State.Backend {
 	case "file":
 		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir, MaxEntries: cfg.State.MaxEntries})
 		if err != nil {
 			return nil, nil, err
 		}
-		return s, func() error { return nil }, nil
+		store = s
 	case "sqlite":
 		path := cfg.State.Dir
 		if path != "" {
@@ -623,7 +631,8 @@ func BuildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store
 		if err != nil {
 			return nil, nil, err
 		}
-		return s, s.Close, nil
+		store = s
+		closer = s.Close
 	case "redis":
 		addr := cfg.State.Addr
 		if addr == "" {
@@ -644,10 +653,29 @@ func BuildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store
 		if err != nil {
 			return nil, nil, err
 		}
-		return s, s.Close, nil
+		store = s
+		closer = s.Close
 	default:
-		return state.NewMemory(), func() error { return nil }, nil
+		store = state.NewMemory()
 	}
+	if cfg.EncryptsState() {
+		ring, err := cfg.EncryptionKeyring()
+		if err != nil {
+			_ = closer()
+			return nil, nil, err
+		}
+		wrapped, err := encrypted.New(store, encrypted.Config{
+			Scope:                ac.AccountRef().Key(),
+			Keyring:              ring,
+			AllowLegacyPlaintext: cfg.Secrets.Encryption.AllowsLegacyPlaintext(),
+		})
+		if err != nil {
+			_ = closer()
+			return nil, nil, err
+		}
+		return wrapped, closer, nil
+	}
+	return store, closer, nil
 }
 
 // BuildDedup 按配置构建 worker-side claim 存储。

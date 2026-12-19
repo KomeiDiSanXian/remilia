@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 )
 
 // normalizeLogFormat 归一化日志格式；空值回落到 text。
@@ -36,6 +37,7 @@ type logManager struct {
 	sink      logSink
 	swappable *swappableHandler
 	logger    *slog.Logger
+	redactor  *secret.Registry
 }
 
 // logSink 是一次配置生成的全部输出状态；整体替换保证一致。
@@ -50,10 +52,15 @@ type logSink struct {
 // console 通常是 os.Stderr；ring 是进程内日志环形缓冲（可为 nil）。
 // file 非空时目录自动创建，文件以 0600 追加写入；console 输出始终保留。
 func newLogManager(cfg LoggingConfig, console, ring io.Writer) (*logManager, error) {
+	return newLogManagerWithRedactor(cfg, console, ring, nil)
+}
+
+// newLogManagerWithRedactor 构造带密钥脱敏的日志管理器（#429）。
+func newLogManagerWithRedactor(cfg LoggingConfig, console, ring io.Writer, redactor *secret.Registry) (*logManager, error) {
 	if console == nil {
 		console = io.Discard
 	}
-	m := &logManager{console: console, ring: ring}
+	m := &logManager{console: console, ring: ring, redactor: redactor}
 	sink, err := m.build(cfg)
 	if err != nil {
 		return nil, err
@@ -93,12 +100,14 @@ func (m *logManager) build(cfg LoggingConfig) (logSink, error) {
 	}
 
 	opts := &slog.HandlerOptions{Level: level, AddSource: cfg.AddSource}
+	handlerWriter := secret.NewRedactingWriter(io.MultiWriter(handlerWriters...), m.redactor)
 	var handler slog.Handler
 	if format == "json" {
-		handler = slog.NewJSONHandler(io.MultiWriter(handlerWriters...), opts)
+		handler = slog.NewJSONHandler(handlerWriter, opts)
 	} else {
-		handler = slog.NewTextHandler(io.MultiWriter(handlerWriters...), opts)
+		handler = slog.NewTextHandler(handlerWriter, opts)
 	}
+	handler = secret.NewRedactingHandler(handler, m.redactor)
 
 	stdWriters := []io.Writer{m.console}
 	if m.ring != nil {
@@ -107,7 +116,8 @@ func (m *logManager) build(cfg LoggingConfig) (logSink, error) {
 	if file != nil {
 		stdWriters = append(stdWriters, file)
 	}
-	return logSink{handler: handler, file: file, writer: io.MultiWriter(stdWriters...)}, nil
+	stdWriter := secret.NewRedactingWriter(io.MultiWriter(stdWriters...), m.redactor)
+	return logSink{handler: handler, file: file, writer: stdWriter}, nil
 }
 
 // Logger 返回进程日志器；热加载后无需重新获取。

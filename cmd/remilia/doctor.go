@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
@@ -90,12 +91,15 @@ func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 		Account:          opts.Account,
 		Timeout:          opts.Timeout,
 	}
-	cfg, err := LoadConfig(opts.ConfigPath)
+	cfg, err := app.LoadConfigForDoctor(opts.ConfigPath)
 	if err != nil {
 		input.ConfigErr = err
 		return input
 	}
 	input.Config = projectDoctorConfig(cfg, opts.ConfigPath)
+	input.SecretCheck = func(ctx context.Context, online bool) doctor.SecretCheckResult {
+		return projectDoctorSecrets(cfg.SecretStatus(ctx, online))
+	}
 	registry, err := builtinRegistry()
 	if err != nil {
 		input.RegistryErr = err
@@ -129,6 +133,11 @@ func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry,
 		Extensions:       extensions,
 		Online:           false,
 		Timeout:          doctor.DefaultTimeout,
+	}
+	if cfg != nil {
+		input.SecretCheck = func(ctx context.Context, _ bool) doctor.SecretCheckResult {
+			return projectDoctorSecrets(cfg.SecretStatus(ctx, false))
+		}
 	}
 	return func(ctx context.Context) doctor.Report {
 		return doctor.Run(ctx, input)
@@ -171,9 +180,11 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 			Username: cfg.HA.Lease.Username,
 			Password: cfg.HA.Lease.Password,
 		},
-		Admin:          doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
-		Plugins:        cfg.Plugins,
-		PluginPackages: inspectPluginPackages(cfg, path),
+		Admin:            doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
+		Plugins:          cfg.Plugins,
+		PluginPackages:   inspectPluginPackages(cfg, path),
+		Secrets:          cfg.SecretValues(),
+		SecretConfigured: cfg.CheckSecretsConfigured() == nil,
 	}
 	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
 	out.Media = mediaCfg
@@ -183,6 +194,37 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		out.Secrets = append(out.Secrets, connectorSecrets(account)...)
 	}
 	out.Secrets = append(out.Secrets, pluginRegistrySecrets(cfg)...)
+	return out
+}
+
+// projectDoctorSecrets 把 app 密钥诊断投影为 doctor 类型（不含密钥值）。
+func projectDoctorSecrets(report app.SecretStatusReport) doctor.SecretCheckResult {
+	out := doctor.SecretCheckResult{
+		Encryption: doctor.SecretEncryptionCheck{
+			Enabled:              report.Encryption.Enabled,
+			ActiveKeyID:          report.Encryption.ActiveKeyID,
+			KeyIDs:               append([]string(nil), report.Encryption.KeyIDs...),
+			EncryptState:         report.Encryption.EncryptState,
+			EncryptAudit:         report.Encryption.EncryptAudit,
+			EncryptBackups:       report.Encryption.EncryptBackups,
+			AllowLegacyPlaintext: report.Encryption.AllowLegacyPlaintext,
+			Ready:                report.Encryption.Ready,
+			Pending:              report.Encryption.Pending,
+			Error:                report.Encryption.Error,
+		},
+	}
+	for _, ref := range report.Refs {
+		out.Refs = append(out.Refs, doctor.SecretRefCheck{
+			Path: ref.Path, Provider: ref.Provider, Name: ref.Name, Version: ref.Version,
+			Local: ref.Local, Resolved: ref.Resolved, Pending: ref.Pending, Error: ref.Error,
+		})
+	}
+	for _, p := range report.Providers {
+		out.Providers = append(out.Providers, doctor.SecretProviderCheck{
+			Name: p.Name, Local: p.Local, Configured: p.Configured, Checked: p.Checked,
+			OK: p.OK, Skipped: p.Skipped, SkipReason: p.SkipReason, Error: p.Error,
+		})
+	}
 	return out
 }
 

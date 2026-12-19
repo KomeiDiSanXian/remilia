@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,10 +41,11 @@ type HTTPConfig struct {
 // 一次 Deliver 只尝试一次，重试/退避由 Dispatcher 统一负责，这样指标、
 // 死信与关闭语义只有一份实现。
 type HTTP struct {
-	cfg  HTTPConfig
-	now  func() time.Time
-	own  bool
-	http HTTPDoer
+	cfg    HTTPConfig
+	now    func() time.Time
+	own    bool
+	http   HTTPDoer
+	secret atomic.Value // string；支持热重载密钥轮换（#429）
 }
 
 // NewHTTP 构造 HTTP Sink；URL 必须是 https 或回环 http。
@@ -55,6 +57,7 @@ func NewHTTP(cfg HTTPConfig) (*HTTP, error) {
 		return nil, errors.New("egress: http sink secret is required")
 	}
 	h := &HTTP{cfg: cfg, now: cfg.Now}
+	h.secret.Store(cfg.Secret)
 	if h.now == nil {
 		h.now = time.Now
 	}
@@ -76,6 +79,18 @@ func NewHTTP(cfg HTTPConfig) (*HTTP, error) {
 	return h, nil
 }
 
+// UpdateSecret 原子替换 HMAC 密钥，供配置热加载轮换使用（#429）。
+func (h *HTTP) UpdateSecret(secret string) error {
+	if h == nil {
+		return errors.New("egress: nil http sink")
+	}
+	if strings.TrimSpace(secret) == "" {
+		return errors.New("egress: http sink secret is required")
+	}
+	h.secret.Store(secret)
+	return nil
+}
+
 // Deliver 发送一次带签名的 POST；2xx 视为成功，其余按状态码分类。
 func (h *HTTP) Deliver(ctx context.Context, d Delivery) error {
 	timestamp := strconv.FormatInt(h.now().Unix(), 10)
@@ -83,10 +98,11 @@ func (h *HTTP) Deliver(ctx context.Context, d Delivery) error {
 	if err != nil {
 		return &PermanentError{Err: fmt.Errorf("egress: build request: %w", err)}
 	}
+	secret, _ := h.secret.Load().(string)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", fmt.Sprintf("remilia-egress/%d", d.Envelope.Schema))
 	req.Header.Set(HeaderTimestamp, timestamp)
-	req.Header.Set(HeaderSignature, Sign(h.cfg.Secret, timestamp, d.Body))
+	req.Header.Set(HeaderSignature, Sign(secret, timestamp, d.Body))
 	req.Header.Set(HeaderEvent, string(d.Envelope.Type)+"."+d.Envelope.Kind)
 	req.Header.Set(HeaderDelivery, d.Envelope.ID)
 	req.Header.Set(HeaderSchema, strconv.FormatUint(uint64(d.Envelope.Schema), 10))

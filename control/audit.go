@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 )
 
 // AuditEvent 是一条管理面写操作审计记录（#187）。
@@ -78,13 +80,41 @@ type AuditStore interface {
 // 每次 Append 都按路径重新打开并 fsync，避免 logrotate 重命名文件后仍写旧 inode；
 // 查询按最新在前返回。文件只追加，不会自动轮转，运维应使用 logrotate 或定期归档。
 type FileAuditLog struct {
-	mu     sync.Mutex
-	path   string
-	closed bool
+	mu      sync.Mutex
+	path    string
+	closed  bool
+	keyring *envelope.Keyring
+	scope   string
+}
+
+const encryptedAuditSchema = 1
+
+type encryptedAuditLine struct {
+	Schema int    `json:"remilia_encrypted"`
+	Sealed string `json:"sealed"`
 }
 
 // OpenFileAuditLog 打开（或创建）审计 JSONL 文件。
 func OpenFileAuditLog(path string) (*FileAuditLog, error) {
+	return openFileAuditLog(path, nil, "")
+}
+
+// OpenEncryptedFileAuditLog 打开审计日志并在追加时使用信封加密（#429）。
+//
+// 每条记录以明文 JSON 经 Keyring.Seal(scope, ...) 加密后写入带 key id 的
+// 密文行；历史明文行仍可查询（兼容），key 轮换期间 Keyring 保留旧 key 即可
+// 继续读取旧密文。
+func OpenEncryptedFileAuditLog(path string, keyring *envelope.Keyring, scope string) (*FileAuditLog, error) {
+	if keyring == nil {
+		return nil, fmt.Errorf("control: encrypted audit log requires keyring: %w", envelope.ErrNoKey)
+	}
+	if strings.TrimSpace(scope) == "" {
+		return nil, fmt.Errorf("control: encrypted audit log requires scope: %w", envelope.ErrScopeMismatch)
+	}
+	return openFileAuditLog(path, keyring, scope)
+}
+
+func openFileAuditLog(path string, keyring *envelope.Keyring, scope string) (*FileAuditLog, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("control: audit path is required")
@@ -99,7 +129,12 @@ func OpenFileAuditLog(path string) (*FileAuditLog, error) {
 	if err := file.Close(); err != nil {
 		return nil, fmt.Errorf("control: close audit log: %w", err)
 	}
-	return &FileAuditLog{path: path}, nil
+	return &FileAuditLog{path: path, keyring: keyring, scope: scope}, nil
+}
+
+// Encrypted 报告审计日志是否启用信封加密写入。
+func (l *FileAuditLog) Encrypted() bool {
+	return l != nil && l.keyring != nil
 }
 
 // Path 返回审计文件路径。
@@ -118,6 +153,22 @@ func (l *FileAuditLog) Append(event AuditEvent) error {
 	raw, err := jsonx.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("control: encode audit event: %w", err)
+	}
+	l.mu.Lock()
+	keyring, scope := l.keyring, l.scope
+	l.mu.Unlock()
+	if keyring != nil {
+		sealed, sealErr := keyring.Seal(scope, raw)
+		if sealErr != nil {
+			return fmt.Errorf("control: encrypt audit event: %w", sealErr)
+		}
+		raw, err = jsonx.Marshal(encryptedAuditLine{
+			Schema: encryptedAuditSchema,
+			Sealed: base64.StdEncoding.EncodeToString(sealed),
+		})
+		if err != nil {
+			return fmt.Errorf("control: encode encrypted audit event: %w", err)
+		}
 	}
 	raw = append(raw, '\n')
 	l.mu.Lock()
@@ -173,7 +224,10 @@ func (l *FileAuditLog) Query(filter AuditFilter) ([]AuditEvent, error) {
 			continue
 		}
 		var event AuditEvent
-		if err := jsonx.Unmarshal(line, &event); err != nil {
+		if err := decodeAuditLine(line, l.keyring, l.scope, &event); err != nil {
+			if isEncryptedAuditError(err) {
+				return nil, fmt.Errorf("control: decrypt audit record: %w", err)
+			}
 			// 单行损坏不应让整个查询失败；损坏行也绝不会被当作有效记录返回。
 			log.Printf("[audit] skip malformed record: %v", err)
 			continue
@@ -281,25 +335,29 @@ func parseAuditTime(raw string) (time.Time, error) {
 
 const redactedValue = "[redacted]"
 
-// redactEvent 用当前 token 规则表清洗字符串字段；只替换完整 token 值。
+// redactEvent 用当前 token 规则表与配置密钥值清洗字符串字段。
 func (s *Server) redactEvent(event *AuditEvent) {
-	for _, rule := range s.tokens {
-		if rule.Token == "" {
-			continue
-		}
-		event.Action = redactValue(event.Action, rule.Token)
-		event.Target = redactValue(event.Target, rule.Token)
-		event.Actor = redactValue(event.Actor, rule.Token)
-		event.RemoteAddr = redactValue(event.RemoteAddr, rule.Token)
-		event.RequestID = redactValue(event.RequestID, rule.Token)
-		event.IdempotencyKey = redactValue(event.IdempotencyKey, rule.Token)
-		event.Error = redactValue(event.Error, rule.Token)
-		event.Account.Tenant = redactValue(event.Account.Tenant, rule.Token)
-		event.Account.Platform = redactValue(event.Account.Platform, rule.Token)
-		event.Account.Account = redactValue(event.Account.Account, rule.Token)
-		if event.Config != nil {
-			redactConfigAudit(event.Config, rule.Token)
-		}
+	for _, secret := range s.redactionSecrets() {
+		redactAuditEvent(event, secret)
+	}
+}
+
+func redactAuditEvent(event *AuditEvent, secret string) {
+	if secret == "" {
+		return
+	}
+	event.Action = redactValue(event.Action, secret)
+	event.Target = redactValue(event.Target, secret)
+	event.Actor = redactValue(event.Actor, secret)
+	event.RemoteAddr = redactValue(event.RemoteAddr, secret)
+	event.RequestID = redactValue(event.RequestID, secret)
+	event.IdempotencyKey = redactValue(event.IdempotencyKey, secret)
+	event.Error = redactValue(event.Error, secret)
+	event.Account.Tenant = redactValue(event.Account.Tenant, secret)
+	event.Account.Platform = redactValue(event.Account.Platform, secret)
+	event.Account.Account = redactValue(event.Account.Account, secret)
+	if event.Config != nil {
+		redactConfigAudit(event.Config, secret)
 	}
 }
 
@@ -315,6 +373,9 @@ func redactConfigAudit(audit *ConfigAudit, secret string) {
 	}
 	for i := range audit.RestartRequired {
 		audit.RestartRequired[i] = redactValue(audit.RestartRequired[i], secret)
+	}
+	for i := range audit.RestartDiagnostics {
+		audit.RestartDiagnostics[i] = redactValue(audit.RestartDiagnostics[i], secret)
 	}
 	for i := range audit.Changes {
 		audit.Changes[i].Path = redactValue(audit.Changes[i].Path, secret)
@@ -336,4 +397,167 @@ type logsResponse struct {
 	GeneratedAt time.Time    `json:"generated_at"`
 	Filter      AuditFilter  `json:"filter"`
 	Events      []AuditEvent `json:"events"`
+}
+
+func decodeAuditLine(line []byte, keyring *envelope.Keyring, scope string, out *AuditEvent) error {
+	var wrapper encryptedAuditLine
+	looksEncrypted := bytes.Contains(line, []byte("remilia_encrypted")) || bytes.Contains(line, []byte(`"sealed"`))
+	if looksEncrypted {
+		if err := jsonx.Unmarshal(line, &wrapper); err != nil || wrapper.Schema != encryptedAuditSchema || wrapper.Sealed == "" {
+			return envelope.ErrCorrupt
+		}
+		blob, err := base64.StdEncoding.DecodeString(wrapper.Sealed)
+		if err != nil {
+			return envelope.ErrCorrupt
+		}
+		if keyring == nil {
+			return fmt.Errorf("%w: encrypted audit record requires a keyring", envelope.ErrNoKey)
+		}
+		plain, err := keyring.Open(scope, blob)
+		if err != nil {
+			return err
+		}
+		if err := jsonx.Unmarshal(plain, out); err != nil {
+			return envelope.ErrCorrupt
+		}
+		return nil
+	}
+	if err := jsonx.Unmarshal(line, out); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isEncryptedAuditError(err error) bool {
+	return errors.Is(err, envelope.ErrCorrupt) || errors.Is(err, envelope.ErrUnknownKey) ||
+		errors.Is(err, envelope.ErrWrongKey) || errors.Is(err, envelope.ErrScopeMismatch) ||
+		errors.Is(err, envelope.ErrNoKey) || errors.Is(err, envelope.ErrPlaintext) ||
+		errors.Is(err, envelope.ErrInvalidKey)
+}
+
+func encodeEncryptedAuditLine(keyring *envelope.Keyring, scope string, plain []byte) ([]byte, error) {
+	sealed, err := keyring.Seal(scope, plain)
+	if err != nil {
+		return nil, err
+	}
+	return jsonx.Marshal(encryptedAuditLine{
+		Schema: encryptedAuditSchema,
+		Sealed: base64.StdEncoding.EncodeToString(sealed),
+	})
+}
+
+// MigrateFileAuditLog 把审计日志中的历史明文行与旧 key 密文行迁移到 active key
+// 加密格式；已使用 active key 的行保持字节不变，可重复执行（幂等）。
+// 迁移写入同目录临时文件并原子替换；失败不破坏原文件。
+func MigrateFileAuditLog(path string, keyring *envelope.Keyring, scope string) (int, error) {
+	if strings.TrimSpace(path) == "" {
+		return 0, errors.New("control: audit path is required")
+	}
+	if keyring == nil {
+		return 0, fmt.Errorf("control: migrate audit log requires keyring: %w", envelope.ErrNoKey)
+	}
+	if strings.TrimSpace(scope) == "" {
+		return 0, fmt.Errorf("control: migrate audit log requires scope: %w", envelope.ErrScopeMismatch)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("control: read audit log: %w", err)
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".audit-migrate-*")
+	if err != nil {
+		return 0, fmt.Errorf("control: create audit migration temp: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	migrated := 0
+	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var wrapper encryptedAuditLine
+		encrypted := jsonx.Unmarshal(trimmed, &wrapper) == nil && wrapper.Schema == encryptedAuditSchema && wrapper.Sealed != ""
+		if encrypted {
+			blob, decodeErr := base64.StdEncoding.DecodeString(wrapper.Sealed)
+			if decodeErr != nil {
+				return 0, fmt.Errorf("control: migrate audit record: %w", envelope.ErrCorrupt)
+			}
+			id, idErr := envelope.HeaderKeyID(blob)
+			plain, openErr := keyring.Open(scope, blob)
+			if openErr != nil {
+				return 0, fmt.Errorf("control: migrate audit record: %w", openErr)
+			}
+			if idErr == nil && id == keyring.ActiveKeyID() && jsonx.Unmarshal(plain, &AuditEvent{}) == nil {
+				if _, writeErr := tmp.Write(append(append([]byte(nil), trimmed...), '\n')); writeErr != nil {
+					return 0, fmt.Errorf("control: write migrated audit record: %w", writeErr)
+				}
+				continue
+			}
+			normalized, marshalErr := normalizeAuditEventJSON(plain)
+			if marshalErr != nil {
+				return 0, marshalErr
+			}
+			encoded, encErr := encodeEncryptedAuditLine(keyring, scope, normalized)
+			if encErr != nil {
+				return 0, fmt.Errorf("control: re-encrypt audit record: %w", encErr)
+			}
+			if _, writeErr := tmp.Write(append(encoded, '\n')); writeErr != nil {
+				return 0, fmt.Errorf("control: write migrated audit record: %w", writeErr)
+			}
+			migrated++
+			continue
+		}
+		var event AuditEvent
+		if unmarshalErr := jsonx.Unmarshal(trimmed, &event); unmarshalErr != nil {
+			return 0, fmt.Errorf("control: migrate audit record: malformed legacy record: %w", envelope.ErrCorrupt)
+		}
+		normalized, marshalErr := jsonx.Marshal(event)
+		if marshalErr != nil {
+			return 0, fmt.Errorf("control: encode audit record: %w", marshalErr)
+		}
+		encoded, encErr := encodeEncryptedAuditLine(keyring, scope, normalized)
+		if encErr != nil {
+			return 0, fmt.Errorf("control: encrypt legacy audit record: %w", encErr)
+		}
+		if _, writeErr := tmp.Write(append(encoded, '\n')); writeErr != nil {
+			return 0, fmt.Errorf("control: write migrated audit record: %w", writeErr)
+		}
+		migrated++
+	}
+	if err := tmp.Sync(); err != nil {
+		return 0, fmt.Errorf("control: sync migrated audit log: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, fmt.Errorf("control: close migrated audit log: %w", err)
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return 0, fmt.Errorf("control: chmod migrated audit log: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return 0, fmt.Errorf("control: replace audit log: %w", err)
+	}
+	cleanup = false
+	return migrated, nil
+}
+
+func normalizeAuditEventJSON(plain []byte) ([]byte, error) {
+	var event AuditEvent
+	if err := jsonx.Unmarshal(plain, &event); err != nil {
+		return nil, fmt.Errorf("control: decode audit record: %w", envelope.ErrCorrupt)
+	}
+	raw, err := jsonx.Marshal(event)
+	if err != nil {
+		return nil, fmt.Errorf("control: encode audit record: %w", err)
+	}
+	return raw, nil
 }

@@ -31,25 +31,27 @@ type ConfigChange struct {
 
 // ConfigWriteResult 是 PUT /api/v1/config 的响应数据。
 type ConfigWriteResult struct {
-	Persisted       bool           `json:"persisted"`
-	Applied         bool           `json:"applied"`
-	ChangedSections []string       `json:"changed_sections,omitempty"`
-	AppliedSections []string       `json:"applied_sections,omitempty"`
-	RestartRequired []string       `json:"restart_required,omitempty"`
-	Changes         []ConfigChange `json:"changes,omitempty"`
-	Status          ReloadStatus   `json:"status"`
+	Persisted          bool           `json:"persisted"`
+	Applied            bool           `json:"applied"`
+	ChangedSections    []string       `json:"changed_sections,omitempty"`
+	AppliedSections    []string       `json:"applied_sections,omitempty"`
+	RestartRequired    []string       `json:"restart_required,omitempty"`
+	RestartDiagnostics []string       `json:"restart_diagnostics,omitempty"`
+	Changes            []ConfigChange `json:"changes,omitempty"`
+	Status             ReloadStatus   `json:"status"`
 }
 
 // ConfigAudit 是 config.write 写操作审计的结构化摘要。
 //
 // 只保存段名与脱敏后的差异，不保存完整配置内容；敏感字段只保留 [redacted]。
 type ConfigAudit struct {
-	Persisted       bool           `json:"persisted"`
-	Applied         bool           `json:"applied"`
-	ChangedSections []string       `json:"changed_sections,omitempty"`
-	AppliedSections []string       `json:"applied_sections,omitempty"`
-	RestartRequired []string       `json:"restart_required,omitempty"`
-	Changes         []ConfigChange `json:"changes,omitempty"`
+	Persisted          bool           `json:"persisted"`
+	Applied            bool           `json:"applied"`
+	ChangedSections    []string       `json:"changed_sections,omitempty"`
+	AppliedSections    []string       `json:"applied_sections,omitempty"`
+	RestartRequired    []string       `json:"restart_required,omitempty"`
+	RestartDiagnostics []string       `json:"restart_diagnostics,omitempty"`
+	Changes            []ConfigChange `json:"changes,omitempty"`
 }
 
 // configWriteHandler 处理 PUT /api/v1/config（owner-only）。
@@ -71,12 +73,13 @@ func (s *Server) configWriteHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			audit := ConfigAudit{
-				Persisted:       captured.Persisted,
-				Applied:         captured.Applied,
-				ChangedSections: append([]string(nil), captured.ChangedSections...),
-				AppliedSections: append([]string(nil), captured.AppliedSections...),
-				RestartRequired: append([]string(nil), captured.RestartRequired...),
-				Changes:         append([]ConfigChange(nil), captured.Changes...),
+				Persisted:          captured.Persisted,
+				Applied:            captured.Applied,
+				ChangedSections:    append([]string(nil), captured.ChangedSections...),
+				AppliedSections:    append([]string(nil), captured.AppliedSections...),
+				RestartRequired:    append([]string(nil), captured.RestartRequired...),
+				RestartDiagnostics: append([]string(nil), captured.RestartDiagnostics...),
+				Changes:            append([]ConfigChange(nil), captured.Changes...),
 			}
 			event.Config = &audit
 		},
@@ -170,7 +173,21 @@ func (s *Server) redactConfigWriteResult(result *ConfigWriteResult) {
 	result.ChangedSections = s.scrubTokenSlice(result.ChangedSections)
 	result.AppliedSections = s.scrubTokenSlice(result.AppliedSections)
 	result.RestartRequired = s.scrubTokenSlice(result.RestartRequired)
+	if len(result.RestartDiagnostics) > 0 {
+		diags := make([]string, len(result.RestartDiagnostics))
+		for i, diag := range result.RestartDiagnostics {
+			diags[i] = s.scrubTokens(diag)
+		}
+		result.RestartDiagnostics = diags
+	}
 	result.Status.RestartRequired = s.scrubTokenSlice(result.Status.RestartRequired)
+	if len(result.Status.RestartDiagnostics) > 0 {
+		diags := make([]string, len(result.Status.RestartDiagnostics))
+		for i, diag := range result.Status.RestartDiagnostics {
+			diags[i] = s.scrubTokens(diag)
+		}
+		result.Status.RestartDiagnostics = diags
+	}
 	result.Status.Error = s.scrubTokens(result.Status.Error)
 	if result.Changes != nil {
 		changes := make([]ConfigChange, len(result.Changes))
@@ -188,11 +205,8 @@ func (s *Server) redactConfigWriteResult(result *ConfigWriteResult) {
 
 // scrubTokens 用当前 token 规则表替换字符串中的 token 原文。
 func (s *Server) scrubTokens(value string) string {
-	for _, rule := range s.tokens {
-		if rule.Token == "" {
-			continue
-		}
-		value = redactValue(value, rule.Token)
+	for _, secret := range s.redactionSecrets() {
+		value = redactValue(value, secret)
 	}
 	return value
 }
