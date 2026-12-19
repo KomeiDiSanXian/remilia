@@ -1689,6 +1689,52 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	return h.reloadPluginLocked(ctx, name)
 }
 
+// SchedulerConfigReloader 是插件实例可选实现的声明式调度配置热替换能力（#554）。
+//
+// builtin jobs 插件实现该接口以原子替换 scheduler.jobs；其他插件不需要实现。
+type SchedulerConfigReloader interface {
+	ReloadSchedulerConfig(scheduler.ServiceConfig) error
+}
+
+// ReloadSchedulerJobs 将新的 scheduler.jobs 配置交给内置 jobs 插件热替换（#554）。
+//
+// Host 生命周期变更（reload/disable/stop）与作业替换由 opMu 串行化；jobs 未加载
+// 或被显式停用时为 no-op（不会创建隐藏作业），其他实例不支持时返回明确错误。
+func (h *Host) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if h == nil {
+		return nil
+	}
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	h.mu.Lock()
+	prepared := h.prepared
+	disabled := h.disabled["jobs"]
+	inst := h.instances["jobs"]
+	h.mu.Unlock()
+	if !prepared {
+		return errors.New("plugin: host is not prepared")
+	}
+	if disabled || inst == nil {
+		return nil
+	}
+	reloader, ok := inst.(SchedulerConfigReloader)
+	if !ok {
+		return fmt.Errorf("plugin %q does not support declarative scheduler reload", "jobs")
+	}
+	if err := reloader.ReloadSchedulerConfig(cfg); err != nil {
+		return err
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // ReloadPluginConfig 使用一份新配置重载插件（#440）。
 //
 // 配置先按 ConfigSchema + ValidateConfig 无副作用校验；校验失败或重载失败时

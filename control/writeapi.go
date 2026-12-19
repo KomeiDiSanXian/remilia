@@ -23,6 +23,8 @@ const (
 	HeaderRequestID      = "X-Request-Id"
 	HeaderIdempotencyKey = "Idempotency-Key"
 	HeaderIdempotent     = "Idempotency-Replayed"
+	// HeaderIfMatch 是配置写入/回滚/校验的乐观并发令牌（配置 revision 或 ETag）。
+	HeaderIfMatch = "If-Match"
 
 	maxIdempotencyKeyLen = 200
 	maxFingerprintBody   = 1 << 20
@@ -208,25 +210,30 @@ type JobRecord struct {
 
 // ConfigReloadResult 是手动配置重载的结果。
 type ConfigReloadResult struct {
-	Applied            bool         `json:"applied"`
-	RestartRequired    []string     `json:"restart_required,omitempty"`
-	RestartDiagnostics []string     `json:"restart_diagnostics,omitempty"`
-	Status             ReloadStatus `json:"status"`
+	Applied                bool         `json:"applied"`
+	AppliedSections        []string     `json:"applied_sections,omitempty"`
+	AppliedPlugins         []string     `json:"applied_plugins,omitempty"`
+	RestartRequired        []string     `json:"restart_required,omitempty"`
+	RestartRequiredPlugins []string     `json:"restart_required_plugins,omitempty"`
+	RestartDiagnostics     []string     `json:"restart_diagnostics,omitempty"`
+	Status                 ReloadStatus `json:"status"`
 }
 
 // MutationResponse 是所有写端点的统一响应信封。
 type MutationResponse struct {
-	Action      string              `json:"action"`
-	Target      string              `json:"target,omitempty"`
-	Actor       string              `json:"actor"`
-	Role        Role                `json:"role"`
-	RequestID   string              `json:"request_id"`
-	Plugin      *PluginState        `json:"plugin,omitempty"`
-	FSM         *FSMCancelResult    `json:"fsm,omitempty"`
-	Job         *JobState           `json:"job,omitempty"`
-	Config      *ConfigReloadResult `json:"config,omitempty"`
-	ConfigWrite *ConfigWriteResult  `json:"config_write,omitempty"`
-	Error       string              `json:"error,omitempty"`
+	Action         string                `json:"action"`
+	Target         string                `json:"target,omitempty"`
+	Actor          string                `json:"actor"`
+	Role           Role                  `json:"role"`
+	RequestID      string                `json:"request_id"`
+	Plugin         *PluginState          `json:"plugin,omitempty"`
+	FSM            *FSMCancelResult      `json:"fsm,omitempty"`
+	Job            *JobState             `json:"job,omitempty"`
+	Config         *ConfigReloadResult   `json:"config,omitempty"`
+	ConfigWrite    *ConfigWriteResult    `json:"config_write,omitempty"`
+	ConfigValidate *ConfigValidateResult `json:"config_validate,omitempty"`
+	ConfigRollback *ConfigRollbackResult `json:"config_rollback,omitempty"`
+	Error          string                `json:"error,omitempty"`
 }
 
 // mutation 描述一次写请求的执行与审计语义。
@@ -501,6 +508,8 @@ func requestFingerprint(r *http.Request) (string, error) {
 	builder.WriteByte(0)
 	builder.WriteString(r.URL.Query().Encode())
 	builder.WriteByte(0)
+	builder.WriteString(r.Header.Get(HeaderIfMatch))
+	builder.WriteByte(0)
 	builder.WriteString(strconv.FormatInt(r.ContentLength, 10))
 	builder.WriteByte(0)
 	builder.Write(body)
@@ -686,12 +695,32 @@ func parseJobPath(raw string) (identity.AccountRef, string, string) {
 
 // configReloadHandler 处理 POST /api/v1/config/reload（owner）。
 func (s *Server) configReloadHandler(w http.ResponseWriter, r *http.Request) {
+	var (
+		captured  ConfigReloadResult
+		hasResult bool
+	)
 	s.handleMutation(w, r, mutation{
 		Action:   "config.reload",
 		Target:   "config",
 		Required: RoleOwner,
+		AuditExtra: func(event *AuditEvent, _ int, _ error) {
+			if !hasResult {
+				return
+			}
+			event.Config = &ConfigAudit{
+				Applied:                captured.Applied,
+				AppliedSections:        append([]string(nil), captured.AppliedSections...),
+				AppliedPlugins:         append([]string(nil), captured.AppliedPlugins...),
+				RestartRequired:        append([]string(nil), captured.RestartRequired...),
+				RestartRequiredPlugins: append([]string(nil), captured.RestartRequiredPlugins...),
+				RestartDiagnostics:     append([]string(nil), captured.RestartDiagnostics...),
+			}
+		},
 		Run: func(ctx context.Context, _ *http.Request, actor Actor, requestID string) (int, any, error) {
 			result, err := s.cfg.ConfigReload(ctx)
+			s.redactConfigReloadResult(&result)
+			captured = result
+			hasResult = true
 			if err != nil {
 				status, code := statusForError(err)
 				if code == "timeout" {
@@ -700,7 +729,7 @@ func (s *Server) configReloadHandler(w http.ResponseWriter, r *http.Request) {
 				// 读取/解析/校验失败都不会应用新配置；对调用方统一是“被拒绝”，
 				// 用 409 让客户端可以修正文件后重试。
 				return http.StatusConflict, errorResponse{
-					Error: err.Error(), Code: "config_rejected", RequestID: requestID,
+					Error: s.scrubTokens(err.Error()), Code: "config_rejected", RequestID: requestID,
 				}, err
 			}
 			return http.StatusOK, MutationResponse{

@@ -11,7 +11,9 @@ logging:
   file: ""                  # 非空时追加写入该文件（0600，目录自动创建）；stderr 输出保留
   add_source: false         # true 时附加 source=<file:line>
 
-# 配置热加载：轮询配置文件，只应用 logging.*；其余字段需重启。
+# 配置热加载（#179/#554）：轮询配置文件；logging.*、仅密钥轮换的 egress、仅 jobs[]
+# 变化的 scheduler.jobs 与声明 Descriptor.Reload 的账号级插件热应用，其余字段需重启。
+# 可热加载清单、失败回滚与 /healthz config_reload 字段见 docs/02-user-guides/CONFIG_RELOAD.md。
 reload:
   enabled: false            # 默认关闭；生产环境建议开启
   interval: 2s              # 轮询间隔，最小 1s
@@ -56,8 +58,10 @@ admin:
   #   - {name: viewer,   token: "viewer-token",   role: viewer}    # GET only
   #   - {name: operator, token: "operator-token", role: operator}  # 插件/FSM/任务/drain
   #   - {name: owner,    token: "owner-token",    role: owner}     # 含 config reload/config write
-  # 配置持久化写入（PUT /api/v1/config，owner-only，见 #452）会原子替换 --config 指向的
-  # 文件并保留 <config>.bak 备份；校验/应用失败或取消会回滚，响应/审计/日志不包含密钥。
+  # 配置管理（owner-only）：PUT /api/v1/config（#452）原子替换 --config 指向文件并保留
+  # <config>.bak，支持 If-Match revision/幂等/失败回滚；GET /api/v1/config、POST
+  # /api/v1/config/validate 与 POST /api/v1/config/rollback（#555）提供脱敏快照/diff/
+  # 校验/回滚（回滚前当前配置保留到 <config>.bad）；响应/审计/日志不包含密钥。
   # 写操作审计与幂等记录；省略时落在 data/ 下，24h 后过期。
   # audit_path: "data/admin-audit.jsonl"
   # idempotency_path: "data/admin-idempotency.json"
@@ -455,8 +459,10 @@ plugins:
   #   rules:
   #     ping: "pong"
   # #440 声明式工作流规则引擎。默认留空不注册 matcher/命令/定时器；
-  # 完整字段、安全边界、热重载、dry-run 与回放报告见
-  # docs/04-operations/WORKFLOW.md。
+  # 完整字段、安全边界、热重载（Descriptor.Reload 原地事务，跨账号失败回滚）、
+  # dry-run 与回放报告见 docs/04-operations/WORKFLOW.md。
+  # 通用插件配置热加载（#554）：声明 Descriptor.Reload 的账号级插件支持文件 reload 与
+  # PUT /api/v1/config 原位重载；无 Reload 钩子的插件在 restart_required_plugins 报告。
   # workflow:
   #   version: 1               # 规则文档版本（当前仅 1）
   #   dry_run: false           # true 时只规划计划/差异，不发消息/HTTP/egress/写状态
@@ -797,6 +803,8 @@ qos:
 # 持久化调度器与后台作业（#431；全部字段可选，默认保持旧行为）。
 # 状态写入账号作用域 state.Store 的 scheduler/jobs namespace；详见
 # docs/04-operations/SCHEDULER.md。
+# 热重载（#554）：仅 jobs[] 变化时可原子热替换声明式作业（失败回滚旧作业）；
+# timezone/jitter/missed_policy/限额等其他 scheduler 字段变化需要重启。
 scheduler:
   # timezone: Asia/Shanghai  # 默认 IANA 时区；空值沿用旧行为（任务/时钟所在时区）
   jitter: 0s                 # 默认 cron 确定性抖动上限（0..24h）；建议小于调度周期

@@ -119,6 +119,19 @@ type Config struct {
 	// 热加载，返回脱敏后的结果。校验拒绝用 *OpError{Kind: OpConflict}，持久化
 	// 失败用 OpInternal，取消/超时返回包装后的 context 错误。
 	ConfigWrite func(context.Context, []byte) (ConfigWriteResult, error)
+	// ConfigWriteConditional 可选；提供带 If-Match 乐观并发令牌的 PUT /api/v1/config。
+	// 与 ConfigWrite 语义一致，但必须先校验 expectedRevision 与当前配置摘要匹配
+	// （不匹配返回 ErrRevisionConflict），再执行写入。
+	ConfigWriteConditional func(context.Context, []byte, string) (ConfigWriteResult, error)
+	// ConfigRead 可选；非 nil 时提供 owner-only 的 GET /api/v1/config。
+	// 返回脱敏配置快照、revision、secret-ref 元数据与最近重载状态。
+	ConfigRead func(context.Context) (ConfigReadResult, error)
+	// ConfigValidate 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/validate。
+	// 只校验与 diff，不持久化、不触达运行期状态；错误应为脱敏后的 *OpError。
+	ConfigValidate func(context.Context, []byte, string) (ConfigValidateResult, error)
+	// ConfigRollback 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/rollback。
+	// 原子恢复 <config>.bak 并校验/应用；expectedRevision 非空时先校验当前修订。
+	ConfigRollback func(context.Context, string) (ConfigRollbackResult, error)
 	// Ready 可选；返回非 nil 时 /readyz 为 503，错误文本写入响应 error 字段。
 	// #267 生产接线会把未就绪账号的 runtime Health reason/last_error 带入错误。
 	Ready func(context.Context) error
@@ -363,6 +376,15 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.ConfigReload != nil {
 		mux.HandleFunc("POST /api/v1/config/reload", s.configReloadHandler)
+	}
+	if cfg.ConfigRead != nil {
+		mux.HandleFunc("GET /api/v1/config", s.configReadHandler)
+	}
+	if cfg.ConfigValidate != nil {
+		mux.HandleFunc("POST /api/v1/config/validate", s.configValidateHandler)
+	}
+	if cfg.ConfigRollback != nil {
+		mux.HandleFunc("POST /api/v1/config/rollback", s.configRollbackHandler)
 	}
 	if cfg.ConfigWrite != nil {
 		mux.HandleFunc("PUT /api/v1/config", s.configWriteHandler)
@@ -983,8 +1005,14 @@ type ReloadStatus struct {
 	LastAttempt time.Time `json:"last_attempt,omitzero"`
 	// LastSuccess 是最近一次成功应用的时间。
 	LastSuccess time.Time `json:"last_success,omitzero"`
+	// AppliedSections 是最近一次成功应用时通过热加载生效的顶层配置段。
+	AppliedSections []string `json:"applied_sections,omitempty"`
+	// AppliedPlugins 是最近一次成功应用时原地重载的插件名。
+	AppliedPlugins []string `json:"applied_plugins,omitempty"`
 	// RestartRequired 列出本次变化中需要重启才能生效的顶层配置段。
 	RestartRequired []string `json:"restart_required,omitempty"`
+	// RestartRequiredPlugins 列出本次变化中需要重启才能生效的插件名。
+	RestartRequiredPlugins []string `json:"restart_required_plugins,omitempty"`
 	// Error 是最近一次失败原因；成功后清空。
 	Error string `json:"error,omitempty"`
 	// RestartDiagnostics 为需要重启的变更提供可读诊断（不含敏感值，#429）。

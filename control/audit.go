@@ -374,8 +374,14 @@ func redactConfigAudit(audit *ConfigAudit, secret string) {
 	for i := range audit.AppliedSections {
 		audit.AppliedSections[i] = redactValue(audit.AppliedSections[i], secret)
 	}
+	for i := range audit.AppliedPlugins {
+		audit.AppliedPlugins[i] = redactValue(audit.AppliedPlugins[i], secret)
+	}
 	for i := range audit.RestartRequired {
 		audit.RestartRequired[i] = redactValue(audit.RestartRequired[i], secret)
+	}
+	for i := range audit.RestartRequiredPlugins {
+		audit.RestartRequiredPlugins[i] = redactValue(audit.RestartRequiredPlugins[i], secret)
 	}
 	for i := range audit.RestartDiagnostics {
 		audit.RestartDiagnostics[i] = redactValue(audit.RestartDiagnostics[i], secret)

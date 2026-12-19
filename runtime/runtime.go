@@ -20,6 +20,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
@@ -67,6 +68,25 @@ func (r *Runtime) ReloadPluginConfig(ctx context.Context, name string, raw map[s
 		return nil
 	}
 	return loader.ReloadPluginConfig(ctx, name, raw)
+}
+
+// SchedulerJobsReloader 是可选 lifecycle 能力：热替换声明式 scheduler.jobs（#554）。
+//
+// 不支持该能力的生命周期（如测试 fake）在 ReloadSchedulerJobs 中保持 no-op。
+type SchedulerJobsReloader interface {
+	ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error
+}
+
+// ReloadSchedulerJobs 把新的 declarative scheduler.jobs 应用到运行中的账号生命周期。
+func (r *Runtime) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if r == nil || r.cfg.Lifecycle == nil {
+		return nil
+	}
+	loader, ok := r.cfg.Lifecycle.(SchedulerJobsReloader)
+	if !ok {
+		return nil
+	}
+	return loader.ReloadSchedulerJobs(ctx, cfg)
 }
 
 // Config 是单账号运行时配置。

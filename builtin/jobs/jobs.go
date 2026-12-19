@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/command"
@@ -68,21 +69,14 @@ func New() *plugin.Descriptor {
 				}))
 			}
 			manager = job.NewManager(opts...)
-			for _, def := range serviceCfg.Jobs {
-				spec := job.Spec{
-					ID:           def.Name,
-					Schedule:     def.Schedule,
-					Timezone:     def.Timezone,
-					Jitter:       def.Jitter,
-					Singleton:    def.Singleton,
-					MissedPolicy: def.MissedPolicy,
-					MaxBackfill:  def.MaxBackfill,
+			declarativeIDs := make([]string, 0, len(serviceCfg.Jobs))
+			for _, spec := range declarativeSpecs(serviceCfg.Jobs) {
+				if err := manager.Register(spec, noopJob); err != nil {
+					return nil, fmt.Errorf("jobs: scheduler job %s: %w", spec.ID, err)
 				}
-				if err := manager.Register(spec, func(context.Context) error { return nil }); err != nil {
-					return nil, fmt.Errorf("jobs: scheduler job %s: %w", def.Name, err)
-				}
+				declarativeIDs = append(declarativeIDs, spec.ID)
 			}
-			p := &Plugin{manager: manager}
+			p := &Plugin{manager: manager, declarativeIDs: declarativeIDs}
 			def := command.Definition{
 				Name:        "job",
 				Usage:       "/job <list|status <id>|run <id>|cancel <id>|history <id>>",
@@ -134,6 +128,61 @@ func New() *plugin.Descriptor {
 // Plugin 持有本账号的后台作业管理器（无包级可变状态）。
 type Plugin struct {
 	manager *job.Manager
+
+	reloadMu       sync.Mutex
+	declarativeIDs []string
+}
+
+func noopJob(context.Context) error { return nil }
+
+func declarativeSpecs(jobs []scheduler.DeclarativeJob) []job.Spec {
+	specs := make([]job.Spec, 0, len(jobs))
+	for _, def := range jobs {
+		specs = append(specs, job.Spec{
+			ID:           def.Name,
+			Schedule:     def.Schedule,
+			Timezone:     def.Timezone,
+			Jitter:       def.Jitter,
+			Singleton:    def.Singleton,
+			MissedPolicy: def.MissedPolicy,
+			MaxBackfill:  def.MaxBackfill,
+		})
+	}
+	return specs
+}
+
+// ReloadSchedulerConfig 用于配置声明式 scheduler.jobs 热替换（#554）。
+//
+// 只替换此前由 scheduler.jobs 注册的作业，非声明式后台作业不受影响；失败时
+// job.Manager 保持旧作业集合与调度状态。重复应用相同定义是幂等 no-op。
+func (p *Plugin) ReloadSchedulerConfig(cfg scheduler.ServiceConfig) error {
+	if p == nil || p.manager == nil {
+		return nil
+	}
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	specs := declarativeSpecs(cfg.Jobs)
+	if err := p.manager.ReplaceDeclarative(p.declarativeIDs, specs, noopJob); err != nil {
+		return fmt.Errorf("jobs: reload scheduler jobs: %w", err)
+	}
+	ids := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		ids = append(ids, spec.ID)
+	}
+	p.declarativeIDs = ids
+	return nil
+}
+
+// DeclarativeJobIDs 返回当前已应用的声明式调度作业 ID（排序副本）。
+func (p *Plugin) DeclarativeJobIDs() []string {
+	if p == nil {
+		return nil
+	}
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	out := append([]string(nil), p.declarativeIDs...)
+	slices.Sort(out)
+	return out
 }
 
 // Manager 返回账号级后台作业管理器，供其他插件注册带重试/链/超时的作业。

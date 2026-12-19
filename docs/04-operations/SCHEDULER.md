@@ -99,6 +99,32 @@
   - `remilia_v2_scheduler_jobs_corrupt_records_total`：隔离的损坏持久记录数
   - `remilia_v2_scheduler_jobs_stale_commit_rejections_total`：被 epoch fencing 拒绝的陈旧提交数
 
+### 声明式 `scheduler.jobs` 热重载（#554）
+
+- 文件监听、`PUT /api/v1/config` 与 `POST /api/v1/config/reload` 共享同一配置事务；
+  仅当 `scheduler` 段中**只有 `jobs[]` 变化**时热应用，响应/`/healthz` 的
+  `applied_sections` 包含 `scheduler`；`timezone`/`jitter`/`missed_policy`/
+  `max_backfill`/`history_*`/`max_jobs`/`claim_retention` 等字段任意变化仍进入
+  `restart_required`（即使同时改了 jobs 也不热改，统一等重启）。
+- 校验先行：`ParseConfig` 在应用前校验 job `name`/`schedule`（无效表达式/永不触发）/
+  `timezone`/`jitter`/`missed_policy`/`max_backfill`/重复名并给出字段路径；
+  `job.Manager.ReplaceDeclarative` 在提交前再次校验全部新定义与冲突。
+- 应用链路：`AccountManager.ReloadSchedulerJobs` 遍历所有持有/待命账号 →
+  `Runtime.ReloadSchedulerJobs` → `plugin.Host.ReloadSchedulerJobs`（`opMu` 与插件
+  reload/disable/stop 串行）→ builtin `jobs` 插件的 `ReloadSchedulerConfig` →
+  `job.Manager.ReplaceDeclarative(oldIDs, specs, fn)`。
+- 原子替换语义：
+  - 仅声明式作业（`scheduler.jobs[]` 注册的 ID）被替换/移除；插件通过
+    `(*jobs.Plugin).Manager()` 注册的非声明式后天作业保持不变；
+  - 定义完全相同的作业不重建定时器/不重置计数与历史（重复应用/相同配置为 no-op）；
+  - 变更/移除的作业若仍在运行则以 `job.ErrOverlap` 拒绝整次替换；成功后添加新 cron
+    注册并写入持久化记录，移除的声明式作业删除其持久化记录；
+  - 校验、持久化或调度注册失败时回滚内存实例、顺序、定时器与尽力恢复持久化记录；
+    多账号任一失败由配置事务按逆序回滚其他账号的旧作业集合，旧配置/旧作业继续生效。
+- 事务边界仍为 at-least-once：热替换不改变保险丝/claim 语义；失败回滚不能替代多实例
+  lease fencing（见第 4 节）。Redis 集成测试仍仅在 `REDIS_URL` 设置时执行，否则按约定
+  显式 skip。
+
 ## 7. 关闭与资源回收
 
 - `Scheduler.Stop` 取消并等待调度循环与在途任务 goroutine，释放 ticker；虚拟时钟测试断言 `Pending()==0`。

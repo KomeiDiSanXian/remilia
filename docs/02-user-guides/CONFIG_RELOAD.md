@@ -1,6 +1,6 @@
 # v2 配置热加载与日志配置
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #179/#452）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #179/#440/#452/#554/#555）
 >
 > 本文说明 v2 的可热加载配置子集、配置监听器语义，以及 `logging.*` 的用法。
 > v1 的 `config.NewWatcher` / `hotreload.Bridge` 不适用于 v2，见
@@ -64,9 +64,22 @@ JSON 形状示例：
   变化前不会重复解析或刷日志。日志中不会输出配置内容（可能含 token/secret）。
 - **相同内容忽略**：文件内容与上次成功应用（或上次被拒绝）的字节完全一致时不做事。
 - **只应用可热加载子集**：监听器不会重启 runtime、重建账号、重连 transport，也不会
-  丢弃事件；因此热加载期间 `/readyz` 保持不变。
+  丢弃事件；因此热加载期间 `/readyz` 保持不变。可热加载子集包括 `logging.*`、仅
+  订阅密钥轮换的 `egress.*`、仅 `jobs[]` 变化的 `scheduler`，以及声明了
+  `Descriptor.Reload` 的账号级插件配置（如 `plugins.workflow`、`plugins.jobs` 的
+  `scheduler.jobs` 替换由内置 jobs 插件承载）。
+- **插件事务与回滚**：变更的插件先按 `ConfigSchema`/`ValidateConfig` 校验，再经
+  `AccountManager.ReloadPluginConfig` 遍历所有持有/待命账号原位重载；任一账号失败会
+  对该插件及此前已应用插件按逆序恢复旧配置，旧实例继续服务。没有 `Descriptor.Reload`
+  的插件不做 Teardown+Setup，只在 `restart_required_plugins` 中列出等待重启。
+- **声明式 scheduler.jobs 热替换**：只有 `jobs[]` 变化时，`AccountManager.ReloadSchedulerJobs`
+  把新定义交给内置 jobs 插件，由 `job.Manager.ReplaceDeclarative` 原子替换声明式作业
+  （非声明式后台作业保留；重复定义幂等；非法表达式/时区在校验阶段拒绝；多账号部分失败
+  回滚旧作业集合）。`timezone`/`jitter`/`missed_policy`/限额等其他 `scheduler.*` 字段
+  仍要求重启。
 - **重启专属字段变化**：配置仍会被接受（可热加载字段立即生效），同时在
-  `/healthz` 的 `config_reload.restart_required` 中列出变化的顶层段，并打一条 warn。
+  `/healthz` 的 `config_reload.restart_required` / `restart_required_plugins` 与
+  `restart_diagnostics` 中列出变化段/插件及原因（不含密钥值），并打一条 warn。
 
 ## 4. 可热加载 vs 需要重启
 
@@ -91,9 +104,11 @@ JSON 形状示例：
 | `tui.*` | ⚠️ 重启 | `remilia top` 默认参数在启动/CLI 读取 |
 | `qos.*` | ⚠️ 重启 | 公平调度与配额在运行时构造时生效 |
 | `replay.*` | ⚠️ 重启 | 仅 `remilia-replay` 启动时读取的确定性/虚拟时间/cassette 默认值 |
-| `scheduler.*`（时区/jitter/missed policy/jobs/limits） | ⚠️ 重启 | 持久化调度器与作业管理在启动时加载，运行期不热改 |
-| `plugins.workflow` | ✅（规则） | 经 `Host.ReloadPluginConfig` 原子校验/替换规则与定时器；失败保留旧规则（#440，见下节） |
-| `plugins.*`（其他插件配置，含 `plugins.trust` / `plugins.registry`） | ⚠️ 重启 | 见下节；运行期单插件重载用 `/plugin reload <name>` |
+| `scheduler.jobs[]`（仅声明式作业列表变化） | ✅（#554） | 经 `AccountManager.ReloadSchedulerJobs` → builtin `jobs` 插件原子替换作业集合；失败保留旧作业，非法定义在校验阶段拒绝 |
+| `scheduler.*`（`timezone`/`jitter`/`missed_policy`/`max_backfill`/`max_jobs`/`history_*`/`claim_retention`） | ⚠️ 重启 | 调度器/作业管理器构造期默认值与保留边界；变更即使同时含 `jobs[]` 也整体按 restart_required 处理，不热改 |
+| `plugins.<name>`（声明 `Descriptor.Reload` 且为 account scope 的插件，如 `workflow`） | ✅（#554） | 按插件校验后跨所有账号原位重载；多插件/多账号失败按逆序回滚旧配置；未变更插件不受影响 |
+| `plugins.<name>`（未声明 `Descriptor.Reload`、切换 `enabled` 开关，或 node/cluster scope 插件） | ⚠️ 重启 | 列入 `restart_required_plugins` 与逐插件诊断；不做 Teardown+Setup，旧实例继续服务；运行期单插件重载仍用 `/plugin reload <name>` |
+| `plugins.trust` / `plugins.registry` | ⚠️ 重启 | 信任策略/注册表/外部插件管理配置在启动时装配 |
 | `external_plugins[]` | ⚠️ 重启 | WASM 外部插件在启动时装配并校验签名/能力 |
 | `egress.subscriptions[].secret` / `secret_previous` | ✅ | 密钥引用重新解析后原子替换 HTTP sink 签名密钥，不丢队列 |
 | `egress` 其他字段 | ⚠️ 重启 | 队列/workers/URL/过滤等结构变更 |
@@ -104,21 +119,31 @@ JSON 形状示例：
 `version`/`replay`/`scheduler` 等所有未列在可热加载子集中的顶层段都会进入
 `changed_sections`（写 API）与 `restart_required`，不会静默当作已应用。
 
-### 为什么 `plugins.*` 不能热加载
+### 通用插件热加载与声明式 `scheduler.jobs`（#554）
 
-插件配置按账号分发到 account scope 的 `plugin.Host`，host 由 runtime 持有并在
-`Prepare/Activate` 时读取 `Config`。一般插件配置热加载需要逐个账号
-`ReloadPlugin`（可能触发 Teardown + Setup），会丢弃运行中的 matcher、定时任务与
-Bus 订阅，甚至短暂停止命令处理；这属于“受控重载”，需要先 drain 事件，不能与一次
-文件保存绑定。因此除声明了原地 `Reload` 能力且显式接入的 `plugins.workflow` 外，
-v2 仍将插件配置声明为重启专属；运行期单独重载请使用 `/plugin reload <name>`
-（`pluginctrl` 插件，按账号/节点 scope 执行）。
+插件配置按账号分发到 account scope 的 `plugin.Host`。为避免一次文件保存静默
+Teardown+Setup 所有插件并丢失 matcher、定时器和 Bus 订阅：
 
-`plugins.workflow` 是例外：其 `Descriptor.Reload` 先完整校验并同步定时器，再原子
-替换不可变规则快照；失败时旧规则/定时器继续生效。配置监听器发现 `plugins.workflow`
-变化时对所有持有/待命账号调用 `AccountManager.ReloadPluginConfig("workflow", raw)`，
-即使该段在 `config_reload.restart_required` 中仍按通用差异检查保守列出，规则已即时
-生效；其它插件配置变更仍需重启。
+- **按需 opt-in**：只有描述符声明 `Reload` 的账号级插件参与原地热加载；插件在失败时
+  保留旧实例、旧配置与 state namespace。`plugins.workflow` 仍先完整校验并同步定时器，
+  再原子替换不可变规则快照。其余插件（含 `enabled` 开关变化、`plugins.trust` /
+  `plugins.registry`）不做隐式重建，而是进入 `restart_required_plugins`，由
+  `restart_diagnostics` 逐插件给出 `plugins.<name>: configuration changed; plugin does
+  not support in-place reload; restart required`（不含配置值/密钥）。
+- **原子事务**：多插件变更按插件名排序应用；任一插件/账号失败时回滚该插件及之前已
+  应用的插件（逆序调用旧配置），再拒绝整份配置，运行期保持上一份已接受配置。插件
+  配置校验（`ValidatePluginNames` + `ConfigSchema`/`ValidateConfig`）在写入/应用前
+  完成；热加载成功时 `applied_plugins` 列出应用插件、`applied_sections` 含
+  `plugins`，失败时 `/healthz` 记录脱敏错误。
+- **手动路径不变**：`/plugin reload <name>`（`pluginctrl`/admin API）仍可对任意插件
+  执行受控重载（包括无 `Reload` 钩子的 Teardown+Setup 路径）。
+- **声明式作业**：仅 `scheduler.jobs[]` 变化时走
+  `AccountManager.ReloadSchedulerJobs` → `Host.ReloadSchedulerJobs` → builtin `jobs`
+  `ReloadSchedulerConfig` → `job.Manager.ReplaceDeclarative`。作业先在解析/校验阶段
+  验证 cron、时区、jitter、missed policy、重复名，再在所有账号原子替换；非声明式
+  后台作业保留、相同定义重复应用为 no-op、移除的声明式作业清理持久化记录；失败
+  （包括多账号部分失败或持久化失败）回滚旧作业集合与调度。修改其他 `scheduler.*`
+  字段仍按重启专属段报告，不会部分热改作业。
 
 ## 5. admin 与 readiness
 
@@ -138,8 +163,14 @@ v2 仍将插件配置声明为重启专属；运行期单独重载请使用 `/pl
     "enabled": true,
     "last_attempt": "2026-12-13T10:00:00Z",
     "last_success": "2026-12-13T10:00:00Z",
+    "applied_sections": ["logging", "plugins"],
+    "applied_plugins": ["workflow"],
     "restart_required": ["accounts"],
-    "restart_diagnostics": ["accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)"],
+    "restart_required_plugins": ["ai"],
+    "restart_diagnostics": [
+      "accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)",
+      "plugins.ai: configuration changed; plugin does not support in-place reload; restart required"
+    ],
     "error": ""
   }
 }
@@ -147,19 +178,34 @@ v2 仍将插件配置声明为重启专属；运行期单独重载请使用 `/pl
 
 - `enabled`：启动时是否开启监听。
 - `last_attempt` / `last_success`：最近一次解析/应用尝试与最近一次成功时间（UTC）。
-- `restart_required`：最近一次成功应用时检测到的重启专属段；编辑掉这些差异后清空。
-- `error`：最近一次失败原因；下一次成功后清空。
+- `applied_sections` / `applied_plugins`：最近一次成功应用时通过热加载生效的段与插件
+  （`logging`、仅密钥轮换的 `egress`、仅 `jobs[]` 变化的 `scheduler`、可重载插件）。
+- `restart_required` / `restart_required_plugins`：最近一次成功应用时检测到的重启
+  专属段/插件；编辑掉这些差异后清空，逐插件诊断同样不含密钥值。
+- `error`：最近一次失败原因（含校验/应用/回滚错误，已脱敏）；下一次成功后清空。
 
 读取错误（文件被删除、权限不足）同样只写 `error`，不会让节点退出就绪。
 
-## 6. 通过 admin API 写入配置（#452）
+## 6. 通过 admin API 管理配置（#452/#555）
 
-除直接编辑文件外，owner 可调用 `PUT /api/v1/config` 提交完整 YAML 配置：服务端用与
-`--check`/监听器相同的 schema、插件 manifest 与插件 ConfigSchema 校验，然后原子
-持久化（临时文件 + fsync + rename，上一份配置保存到 `<config>.bak`），成功时通过同一
-热加载路径应用 `logging.*` 并返回 `applied_sections` / `restart_required`；校验、应用
-失败或取消都会回滚并保留旧配置。写入、手动 `POST /api/v1/config/reload` 与轮询监听
-串行化，幂等/审计/脱敏细节见 [v2 写 API 与 RBAC](WRITE_API.md)。
+除直接编辑文件外，owner 可使用完整配置管理端点：
+
+- `GET /api/v1/config`：返回脱敏配置快照、SHA-256 revision/ETag、secret-ref 元数据
+  （path/provider/name/version/resolved，不含密钥值）与最近重载状态。
+- `POST /api/v1/config/validate`：按与写入/`--check` 相同的 schema、插件 manifest 与
+  `ConfigSchema` 校验候选 YAML，并返回脱敏 diff、`changed_sections`、
+  `applied_sections`、`restart_required` 与 per-plugin 字段；不写盘、不触达运行期。
+- `PUT /api/v1/config`：原子持久化（临时文件 + fsync + rename，上一份保存到
+  `<config>.bak`）并走同一热加载事务；支持 `If-Match` 乐观并发 revision 与
+  `Idempotency-Key`；校验、应用失败或取消都会回滚并保留旧配置。
+- `POST /api/v1/config/rollback`：校验 `<config>.bak` 后原子恢复，回滚前的待恢复配置
+  保存在 `<config>.bad` 供人工恢复/审计，成功后 `.bak` 与恢复目标一致，重复回滚幂等
+  且不会换回坏配置；支持 `If-Match` 与幂等/审计。
+
+写入、回滚、手动 `POST /api/v1/config/reload` 与轮询监听共用同一串行锁；并发写/回滚
+按锁顺序执行，携带过期 `If-Match` 的请求返回 `409 revision_conflict`。响应、审计、
+`/api/v1/logs` 与日志均不含密钥值。端点字段、状态码与备份策略详见
+[v2 写 API 与 RBAC](WRITE_API.md)。
 
 ## 7. 运维建议
 
@@ -168,8 +214,10 @@ v2 仍将插件配置声明为重启专属；运行期单独重载请使用 `/pl
 - 修改配置前先 `--check`；监听器使用相同校验，但 `--check` 能给出更早的反馈。
 - 调整账号/HA/插件配置后仍需滚动重启；`restart_required` 可用于确认差异清单。
 - 失败重试：修好文件后保存即会重新解析，无需重启或手工清理状态。
-- 通过 `PUT /api/v1/config` 写入时建议带 `Idempotency-Key`；响应、审计与日志不包含
-  密钥原文，`<config>.bak` 含旧配置，请按敏感文件保护。
+- 通过 `PUT /api/v1/config` 写入时建议带 `Idempotency-Key`（并发/多客户端再加
+  `If-Match: <revision>`）；响应、审计与日志不包含密钥原文，`<config>.bak` 与回滚生成
+  的 `<config>.bad` 含旧配置，请按敏感文件保护。远程回滚优先用
+  `POST /api/v1/config/rollback`，并确认 `/healthz` 的 `restart_required`。
 
 ## 8. 故障排查
 
