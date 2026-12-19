@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -586,6 +587,57 @@ func (h *Host) registrationGroup(name string) string {
 	return fmt.Sprintf("host-%d/%s", h.hostID, name)
 }
 
+// schedulerPrefix 返回插件在 Host 调度器中的任务命名空间前缀（#546）。
+//
+// 插件通过 Context.Scheduler 注册任务时使用 "<plugin>/..." 命名约定；
+// 正常 teardown、失败 Setup 回滚、超时迟到清理与 reload 回滚共用该前缀，
+// 避免误删同一调度器上其它插件命名空间的任务。
+func (h *Host) schedulerPrefix(name string) string {
+	return name + "/"
+}
+
+// removeSchedulerJobs 清理插件命名空间内的全部调度任务。
+func (h *Host) removeSchedulerJobs(name string) {
+	if h == nil || h.cfg.Scheduler == nil || name == "" {
+		return
+	}
+	h.cfg.Scheduler.RemoveByPrefix(h.schedulerPrefix(name))
+}
+
+// snapshotSchedulerJobs 记录一次 Setup/Reload 尝试开始前插件命名空间内已存在
+// 的活动任务；失败/超时回滚只删除本次尝试新增的任务，保留旧实例仍在工作的
+// 定时任务（#546）。
+func (h *Host) snapshotSchedulerJobs(name string) map[string]struct{} {
+	if h == nil || h.cfg.Scheduler == nil || name == "" {
+		return nil
+	}
+	prefix := h.schedulerPrefix(name)
+	keep := make(map[string]struct{})
+	for _, jobName := range h.cfg.Scheduler.Jobs() {
+		if strings.HasPrefix(jobName, prefix) {
+			keep[jobName] = struct{}{}
+		}
+	}
+	return keep
+}
+
+// removeNewSchedulerJobs 删除插件命名空间中不在 keep 快照内的任务。
+func (h *Host) removeNewSchedulerJobs(name string, keep map[string]struct{}) {
+	if h == nil || h.cfg.Scheduler == nil || name == "" {
+		return
+	}
+	prefix := h.schedulerPrefix(name)
+	for _, jobName := range h.cfg.Scheduler.Jobs() {
+		if !strings.HasPrefix(jobName, prefix) {
+			continue
+		}
+		if _, ok := keep[jobName]; ok {
+			continue
+		}
+		h.cfg.Scheduler.Remove(jobName)
+	}
+}
+
 // scopedEngine 返回绑定到指定插件当前注册代次的 Engine 视图。
 func (h *Host) scopedEngine(name string) *engine.Engine {
 	if h == nil || h.cfg.Engine == nil {
@@ -611,18 +663,23 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	regEngine := h.beginRegistrationEngine(name)
 	session := h.newExtensionSession(name, false)
 	pctx := h.contextForEngine(ctx, name, regEngine, session)
+	// #546：失败/超时的 Setup 必须回滚本次尝试注册的调度任务；保存尝试开始前
+	// 的活动任务快照，只删除本次新增项，避免误删同前缀的其它存活任务。
+	baseJobs := h.snapshotSchedulerJobs(name)
 	if h.cfg.SetupTimeout <= 0 {
 		inst, err := d.Setup(pctx)
 		if err != nil {
 			session.close(false)
 			h.invalidateSetup(name)
 			h.closeBusEpoch(name, busEpoch)
+			h.removeNewSchedulerJobs(name, baseJobs)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		if err := h.commitExtensionSession(name, session); err != nil {
 			session.close(false)
 			h.invalidateSetup(name)
 			h.closeBusEpoch(name, busEpoch)
+			h.removeNewSchedulerJobs(name, baseJobs)
 			closeInstance(inst)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
@@ -646,22 +703,26 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 			session.close(false)
 			h.invalidateSetup(name)
 			h.closeBusEpoch(name, busEpoch)
+			h.removeNewSchedulerJobs(name, baseJobs)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, r.err)
 		}
 		if err := h.commitExtensionSession(name, session); err != nil {
 			session.close(false)
 			h.invalidateSetup(name)
 			h.closeBusEpoch(name, busEpoch)
+			h.removeNewSchedulerJobs(name, baseJobs)
 			closeInstance(r.inst)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		return r.inst, nil
 	case <-timeoutCtx.Done():
-		// #281/#358/#426：关闭本次注册代次、清理已注册 matcher/扩展，并封闭
-		// 本代 Bus 订阅；仍在运行的 Setup goroutine 之后的迟到注册都会被拒绝。
+		// #281/#358/#426/#546：关闭本次注册代次、清理已注册 matcher/扩展与
+		// 调度任务，并封闭本代 Bus 订阅；仍在运行的 Setup goroutine 的迟到
+		// 调度注册会在其退出后清理，且在清理完成前阻止重试。
 		session.close(false)
 		h.invalidateSetup(name)
 		h.closeBusEpoch(name, busEpoch)
+		h.removeNewSchedulerJobs(name, baseJobs)
 		h.fenceLateSetup(name)
 		go func() {
 			r := <-ch
@@ -670,6 +731,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 					_ = closer.Close()
 				}
 			}
+			h.removeNewSchedulerJobs(name, baseJobs)
 			h.clearLateSetup(name)
 		}()
 		return nil, fmt.Errorf("plugin: setup %q: %w", name, timeoutCtx.Err())
@@ -920,10 +982,12 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 	if h.cfg.SetupTimeout <= 0 {
 		if err := d.Activate(pctx); err != nil {
 			session.close(false)
+			h.removeSchedulerJobs(name)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
 		}
 		if err := h.commitExtensionSession(name, session); err != nil {
 			session.close(false)
+			h.removeSchedulerJobs(name)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
 		}
 		return nil
@@ -937,23 +1001,27 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 	case err := <-ch:
 		if err != nil {
 			session.close(false)
+			h.removeSchedulerJobs(name)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
 		}
 		if err := h.commitExtensionSession(name, session); err != nil {
 			session.close(false)
+			h.removeSchedulerJobs(name)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
 		}
 		return nil
 	case <-timeoutCtx.Done():
-		// 超时 Activate 的 goroutine 仍可能注册 matcher/订阅/扩展：关闭本次
-		// 会话与注册代次，并 fence 迟到副作用，直到 goroutine 真正退出。
+		// 超时 Activate 的 goroutine 仍可能注册 matcher/订阅/扩展/调度任务：
+		// 关闭本次会话与注册代次，并 fence 迟到副作用，直到 goroutine 真正退出。
 		session.close(false)
+		h.removeSchedulerJobs(name)
 		h.fenceLateSetup(name)
 		go func() {
 			if err := <-ch; err != nil {
 				h.cfg.Logger.Warn("plugin: late activate finished after timeout",
 					"plugin", name, "error", err)
 			}
+			h.removeSchedulerJobs(name)
 			h.clearLateSetup(name)
 		}()
 		return fmt.Errorf("plugin: activate %q: %w", name, timeoutCtx.Err())
@@ -1066,9 +1134,7 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 		// #358：Stop/Activate 失败回滚也必须清理引擎注册组、调度任务与总线订阅，
 		// 否则重新启动会叠加旧 handler / 定时任务或继续收到事件。
 		h.invalidateSetup(name)
-		if h.cfg.Scheduler != nil {
-			h.cfg.Scheduler.RemoveByPrefix(name + "/")
-		}
+		h.removeSchedulerJobs(name)
 		h.closePluginBus(name)
 	}
 	if len(errs) > 0 {
@@ -1772,7 +1838,10 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	// 失败则回滚到上一代次并拒绝本次钩子 goroutine 的迟到注册。
 	regEngine := h.beginRegistrationEngine(name)
 	session := h.newExtensionSession(name, true)
-	next, err := h.callReload(ctx, name, d, prev, regEngine, session)
+	// #546：原地重载失败/超时只回滚本次钩子新增的调度任务，保留旧实例仍
+	// 活跃的定时任务；旧任务在失败回滚时不能被一并删除。
+	baseJobs := h.snapshotSchedulerJobs(name)
+	next, err := h.callReload(ctx, name, d, prev, regEngine, session, baseJobs)
 	if err != nil {
 		restoreConfig()
 		// #358：失败钩子注册的 matcher/订阅属于本次新代次，必须回滚/封闭；
@@ -1782,6 +1851,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
 		h.closeBusEpoch(name, busEpoch)
+		h.removeNewSchedulerJobs(name, baseJobs)
 		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，尽力回收。
 		if next != nil && !sameInstance(prev, next) {
 			closeInstance(next)
@@ -1800,6 +1870,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
 		h.closeBusEpoch(name, busEpoch)
+		h.removeNewSchedulerJobs(name, baseJobs)
 		if next != nil && !sameInstance(prev, next) {
 			closeInstance(next)
 		}
@@ -1821,7 +1892,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 }
 
 // callReload 在 SetupTimeout 约束下调用 Reload 钩子。
-func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine, session *extensionSession) (any, error) {
+func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine, session *extensionSession, baseJobs map[string]struct{}) (any, error) {
 	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
 		next, err := d.Reload(prev, pctx)
@@ -1849,10 +1920,12 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 		}
 		return r.inst, r.err
 	case <-timeoutCtx.Done():
-		// #358/#426：超时 Reload 的 goroutine 仍可能注册 matcher/订阅/扩展；
-		// 立即关闭本次扩展会话并把迟到运行中标记，注册代次由
-		// RollbackRegistrationGroup 失效，迟到副作用会在真正退出后清理。
+		// #358/#426/#546：超时 Reload 的 goroutine 仍可能注册 matcher/订阅/
+		// 扩展/调度任务；立即关闭本次扩展会话、回滚新增调度任务并把迟到
+		// 运行中标记，注册代次由 RollbackRegistrationGroup 失效，迟到副作用
+		// 会在真正退出后清理。
 		session.close(false)
+		h.removeNewSchedulerJobs(name, baseJobs)
 		h.fenceLateSetup(name)
 		go func() {
 			r := <-ch
@@ -1861,6 +1934,7 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 					_ = closer.Close()
 				}
 			}
+			h.removeNewSchedulerJobs(name, baseJobs)
 			h.clearLateSetup(name)
 		}()
 		return nil, timeoutCtx.Err()
@@ -1923,7 +1997,7 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 	return nil
 }
 
-// cleanupFailedPrepare 清理一次失败 Setup/Activate 留下的实例与 matcher。
+// cleanupFailedPrepare 清理一次失败 Setup/Activate 留下的实例、matcher 与调度任务。
 func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 	h.mu.Lock()
 	_, hasDesc := h.descs[name]
@@ -1934,6 +2008,9 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 			h.cfg.Logger.Warn("plugin: cleanup failed prepare", "plugin", name, "error", err)
 		}
 	}
+	// #546：Setup 在保存 descriptor/instance 之前失败时不会进入 teardownOne，
+	// 仍必须移除本次失败尝试注册的调度任务，避免 reload 回滚/Enable 重试前泄漏。
+	h.removeSchedulerJobs(name)
 	if h.cfg.Engine != nil {
 		h.cfg.Engine.RemoveGroup(h.registrationGroup(name))
 	}
@@ -2086,9 +2163,7 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 	inst := h.instances[name]
 	active := slices.Contains(h.active, name)
 	h.mu.Unlock()
-	if h.cfg.Scheduler != nil {
-		h.cfg.Scheduler.RemoveByPrefix(name + "/")
-	}
+	h.removeSchedulerJobs(name)
 	var errs []error
 	if d != nil && active && d.Deactivate != nil {
 		if err := d.Deactivate(h.contextFor(ctx, name)); err != nil {
