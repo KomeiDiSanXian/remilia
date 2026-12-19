@@ -117,11 +117,9 @@ func (c *pluginMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 	if len(families) == 0 {
 		return
 	}
-	secrets := append([]string(nil), c.secrets...)
-	secrets = append(secrets, c.registry.Secrets()...)
-	secrets = uniqueSecrets(secrets)
 
 	for _, family := range families {
+		secrets := uniqueSecrets(append(append([]string(nil), c.secrets...), family.Secrets...))
 		labelNames := pluginMetricLabelNames(family.Labels)
 		help := redactPluginText(family.Help, secrets)
 		desc := prometheus.NewDesc(family.Name, help, labelNames, nil)
@@ -272,8 +270,9 @@ func (s *Server) handlePluginHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	entries := []plugin.PluginHealth{}
 	if s.cfg.Extensions != nil {
-		secrets := s.pluginSecrets()
-		for _, entry := range s.cfg.Extensions.Health() {
+		raw, extSecrets := s.cfg.Extensions.HealthWithSecrets()
+		secrets := s.pluginSecrets(extSecrets...)
+		for _, entry := range raw {
 			entry.Reason = truncatePluginText(redactPluginText(entry.Reason, secrets), plugin.MaxPluginHealthReasonBytes)
 			entry.Secrets = nil
 			entries = append(entries, entry)
@@ -292,11 +291,11 @@ func (s *Server) pluginHealthReadyError() error {
 	if s.cfg.Extensions == nil {
 		return nil
 	}
-	entries := s.cfg.Extensions.Health()
+	entries, extSecrets := s.cfg.Extensions.HealthWithSecrets()
 	if len(entries) == 0 {
 		return nil
 	}
-	secrets := s.pluginSecrets()
+	secrets := s.pluginSecrets(extSecrets...)
 	var unhealthy []string
 	for _, entry := range entries {
 		if entry.State != plugin.HealthUnhealthy {

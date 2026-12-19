@@ -283,8 +283,9 @@ func (s *Server) handlePluginList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.cfg.Extensions != nil {
-		secrets := s.pluginSecrets()
-		for _, item := range s.cfg.Extensions.Health() {
+		raw, extSecrets := s.cfg.Extensions.HealthWithSecrets()
+		secrets := s.pluginSecrets(extSecrets...)
+		for _, item := range raw {
 			key := pluginEntryKey(item.Plugin, string(item.Scope), item.Account)
 			s.setStateForPluginEntry(entries, key, item.Plugin, string(item.Scope), item.Account,
 				string(item.State), truncatePluginText(redactPluginText(item.Reason, secrets), 512), item.UpdatedAt, uint64(item.Generation))
