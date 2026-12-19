@@ -61,8 +61,8 @@ func startDoctorExtensionHost(t *testing.T, name string, config map[string]any, 
 // 固定检查之后，名称/顺序稳定，未注册插件时不改变既有 10 项报告（#426）。
 func TestPluginDoctorChecksAppendStableEntries(t *testing.T) {
 	in := baseInput(t)
-	if report := Run(context.Background(), in); len(report.Checks) != 11 {
-		t.Fatalf("without extensions checks = %d, want 11", len(report.Checks))
+	if report := Run(context.Background(), in); len(report.Checks) != 12 {
+		t.Fatalf("without extensions checks = %d, want 12", len(report.Checks))
 	}
 
 	_, ext := startDoctorExtensionHost(t, "ops", nil, func(pctx *plugin.Context) error {
@@ -96,10 +96,10 @@ func TestPluginDoctorChecksAppendStableEntries(t *testing.T) {
 	})
 	in.Extensions = ext
 	report := Run(context.Background(), in)
-	if len(report.Checks) != 14 {
-		t.Fatalf("checks = %d, want 14", len(report.Checks))
+	if len(report.Checks) != 15 {
+		t.Fatalf("checks = %d, want 15", len(report.Checks))
 	}
-	tail := report.Checks[11:]
+	tail := report.Checks[12:]
 	wantNames := []string{"plugin.ops.alpha", "plugin.ops.beta", "plugin.ops.zeta"}
 	wantStatuses := []Status{StatusSkip, StatusFail, StatusPass}
 	for i := range wantNames {
@@ -180,8 +180,8 @@ func TestPluginDoctorCheckPanicTimeoutAndSecretRedaction(t *testing.T) {
 	if !panicSawSecret.Load() {
 		t.Fatal("test fixture did not exercise secret")
 	}
-	if len(report.Checks) != 14 {
-		t.Fatalf("checks = %d, want 14", len(report.Checks))
+	if len(report.Checks) != 15 {
+		t.Fatalf("checks = %d, want 15", len(report.Checks))
 	}
 	blocked := findCheck(t, report, "plugin.ops.blocked")
 	if blocked.Status != StatusFail || !strings.Contains(blocked.Message, "timed out") {
@@ -276,8 +276,8 @@ func TestPluginDoctorChecksFollowLifecycle(t *testing.T) {
 	in := baseInput(t)
 	in.Extensions = ext
 	report := Run(context.Background(), in)
-	if len(report.Checks) != 12 {
-		t.Fatalf("checks = %d, want 12", len(report.Checks))
+	if len(report.Checks) != 13 {
+		t.Fatalf("checks = %d, want 13", len(report.Checks))
 	}
 	raw, _ := jsonx.Marshal(report)
 	if strings.Contains(string(raw), secret) {
@@ -289,8 +289,8 @@ func TestPluginDoctorChecksFollowLifecycle(t *testing.T) {
 		t.Fatalf("DisablePlugin: %v", err)
 	}
 	report = Run(context.Background(), in)
-	if len(report.Checks) != 11 {
-		t.Fatalf("checks after disable = %d, want 11", len(report.Checks))
+	if len(report.Checks) != 12 {
+		t.Fatalf("checks after disable = %d, want 12", len(report.Checks))
 	}
 	// Enable 重新注册；重复启停不产生重复项。
 	if err := host.EnablePlugin(context.Background(), "lifecycle"); err != nil {
@@ -303,14 +303,14 @@ func TestPluginDoctorChecksFollowLifecycle(t *testing.T) {
 		t.Fatalf("EnablePlugin 2: %v", err)
 	}
 	report = Run(context.Background(), in)
-	if len(report.Checks) != 12 {
-		t.Fatalf("checks after re-enable = %d, want 12", len(report.Checks))
+	if len(report.Checks) != 13 {
+		t.Fatalf("checks after re-enable = %d, want 13", len(report.Checks))
 	}
 	if err := host.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	report = Run(context.Background(), in)
-	if len(report.Checks) != 11 {
-		t.Fatalf("checks after stop = %d, want 11", len(report.Checks))
+	if len(report.Checks) != 12 {
+		t.Fatalf("checks after stop = %d, want 12", len(report.Checks))
 	}
 }

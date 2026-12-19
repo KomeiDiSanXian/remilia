@@ -102,8 +102,8 @@ func TestRunOfflineNoFailures(t *testing.T) {
 	if report.Summary.Fail != 0 || report.Summary.Unknown != 0 {
 		t.Fatalf("unexpected summary: %+v", report.Summary)
 	}
-	if len(report.Checks) != 11 {
-		t.Fatalf("checks = %d, want 11", len(report.Checks))
+	if len(report.Checks) != 12 {
+		t.Fatalf("checks = %d, want 12", len(report.Checks))
 	}
 	for _, dir := range []string{in.Config.Accounts[0].SpoolDir, in.Config.Accounts[0].OutboxDir} {
 		entries, err := os.ReadDir(dir)
@@ -624,7 +624,7 @@ func TestPerCheckTimeoutDoesNotAbortOthers(t *testing.T) {
 	in.Config.State = StateBackend{Backend: "redis", Addr: "127.0.0.1:6379"}
 	in.Probe = blockingProbe{}
 	report := Run(context.Background(), in)
-	if len(report.Checks) != 11 {
+	if len(report.Checks) != 12 {
 		t.Fatalf("checks = %d", len(report.Checks))
 	}
 	if check := findCheck(t, report, "state-backend"); check.Status != StatusFail {

@@ -535,7 +535,6 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			}
 		}
 		admin, err = control.New(control.Config{
-
 			Node:                     cfg.Node.ID,
 			Version:                  resolvedDistributionVersion(),
 			DistributionVersion:      resolvedDistributionVersion(),
