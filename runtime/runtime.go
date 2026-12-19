@@ -287,6 +287,10 @@ type Runtime struct {
 	stopped  bool
 	prepared bool
 	active   bool
+	// stopDone/stopErr 是一次 Stop 清理的完成信号与共享结果（#571），由 mu 保护；
+	// 并发 Stop 等待 stopDone 关闭后读取同一结果，不会提前返回 nil。
+	stopDone chan struct{}
+	stopErr  error
 	// stopping 表示 Start 失败清理或 Stop 已开始，source 退出不算故障（#267）。
 	stopping bool
 	health   healthState
@@ -304,10 +308,12 @@ type Runtime struct {
 	drainMu sync.Mutex
 	// drainStageHook 是测试观察 Drain 到达阶段边界的钩子；生产为 nil。
 	drainStageHook func(stage string)
-	phase          DrainPhase
-	drainStarted   time.Time
-	drainFinished  time.Time
-	drainErr       string
+	// stopStageHook 是测试观察 Stop 到达阶段边界的钩子；生产为 nil（#571）。
+	stopStageHook func(stage string)
+	phase         DrainPhase
+	drainStarted  time.Time
+	drainFinished time.Time
+	drainErr      string
 	// dispatchClosed 记录 dispatch 是否已经关闭，Stop/Drain 重复关闭会 panic。
 	dispatchClosed bool
 }
@@ -1068,38 +1074,44 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 //
 // #262：效果通道必须保持可用直到 chat 队列真正排空，否则 shutdown 期间
 // 已排队事件产生的回复会被 ErrNotActive 丢弃，却仍然提交 spool。
+//
+// #571：Stop 是一次共享清理（singleflight）。首个调用者启动清理并等待完成；
+// 并发调用者不会在 stopped=true 后提前返回 nil，而是等待同一完成信号并观察
+// 相同结果。每个调用者的 ctx 只限制其等待时间：ctx 取消/超时返回对应错误，
+// 但不会中止正在进行的共享清理；清理完成后重复 Stop 返回该次清理的最终结果。
 func (r *Runtime) Stop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.mu.Lock()
 	if r.stopped {
+		done := r.stopDone
+		if done == nil {
+			r.mu.Unlock()
+			return nil
+		}
 		r.mu.Unlock()
-		return nil
+		return r.waitStop(ctx, done)
 	}
 	if !r.started {
 		if !r.prepared {
 			r.mu.Unlock()
 			return nil
 		}
+		done := make(chan struct{})
+		r.stopDone = done
 		r.stopped = true
 		r.prepared = false
 		r.phase = DrainPhaseStopped
 		r.mu.Unlock()
-		r.effectsReady.Store(false)
-		var err error
-		if r.cfg.Lifecycle != nil {
-			err = r.cfg.Lifecycle.Stop(ctx)
-		}
-		if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
-			if closeErr := r.cfg.Outbox.Close(ctx); closeErr != nil && err == nil {
-				err = closeErr
-			}
-		}
-		if r.cfg.OnStop != nil {
-			if stopErr := r.cfg.OnStop(ctx); stopErr != nil && err == nil {
-				err = stopErr
-			}
-		}
-		return err
+		go func() {
+			err := r.stopPrepared(context.WithoutCancel(ctx))
+			r.finishStop(done, err)
+		}()
+		return r.waitStop(ctx, done)
 	}
+	done := make(chan struct{})
+	r.stopDone = done
 	r.stopped = true
 	sourceCancel := r.sourceCancel
 	lifetimeCancel := r.lifetimeCancel
@@ -1109,6 +1121,80 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	dispatch := r.closeDispatchLocked()
 	r.mu.Unlock()
 
+	// 清理使用去取消上下文：单个调用者超时/取消只影响其自己的等待结果，
+	// 不会把半关闭状态留给其他调用者；关闭顺序与既有 #262/#534 契约一致。
+	go func() {
+		err := r.stopStarted(context.WithoutCancel(ctx), sourceCancel, lifetimeCancel, stopCancel, chatCancel, chats, dispatch)
+		r.finishStop(done, err)
+	}()
+	return r.waitStop(ctx, done)
+}
+
+// waitStop 等待共享 Stop 完成；调用者 ctx 超时/取消只结束本次等待并返回 ctx 错误，
+// 不中止共享清理，也不返回虚假的 nil 成功（#571）。
+func (r *Runtime) waitStop(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return r.stopResult()
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return r.stopResult()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) stopResult() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopErr
+}
+
+func (r *Runtime) finishStop(done chan struct{}, err error) {
+	r.mu.Lock()
+	r.stopErr = err
+	close(done)
+	r.mu.Unlock()
+}
+
+func (r *Runtime) notifyStopStage(stage string) {
+	if r.stopStageHook != nil {
+		r.stopStageHook(stage)
+	}
+}
+
+func (r *Runtime) stopPrepared(ctx context.Context) error {
+	r.effectsReady.Store(false)
+	r.notifyStopStage("prepared")
+	var err error
+	if r.cfg.Lifecycle != nil {
+		r.notifyStopStage("lifecycle")
+		err = r.cfg.Lifecycle.Stop(ctx)
+	}
+	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
+		r.notifyStopStage("outbox")
+		if closeErr := r.cfg.Outbox.Close(ctx); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
+	if r.cfg.OnStop != nil {
+		r.notifyStopStage("onstop")
+		if stopErr := r.cfg.OnStop(ctx); stopErr != nil && err == nil {
+			err = stopErr
+		}
+	}
+	return err
+}
+
+func (r *Runtime) stopStarted(ctx context.Context, sourceCancel, lifetimeCancel, stopCancel, chatCancel context.CancelFunc, chats *ChatRunnerSet, dispatch chan dispatchItem) error {
 	if stopCancel != nil {
 		// 立即中止阻塞中的 claim 重试，避免 Stop 永远等待 dispatchWG；条目留在
 		// spool pending 供下次启动重放（#534）。
@@ -1117,13 +1203,16 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if sourceCancel != nil {
 		sourceCancel()
 	}
+	r.notifyStopStage("sources")
 	r.wg.Wait()
 	if dispatch != nil {
 		close(dispatch)
 	}
+	r.notifyStopStage("dispatch")
 	r.dispatchWG.Wait()
 	var closeErr error
 	if chats != nil {
+		r.notifyStopStage("chats")
 		closeErr = chats.Close(ctx)
 	}
 	// 队列排空后再禁用效果，随后取消 runtime lifetime 并关闭 outbox（#262、#534）。
@@ -1132,16 +1221,19 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		lifetimeCancel()
 	}
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
+		r.notifyStopStage("outbox")
 		if err := r.cfg.Outbox.Close(ctx); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}
 	if r.cfg.Lifecycle != nil {
+		r.notifyStopStage("lifecycle")
 		if err := r.cfg.Lifecycle.Stop(ctx); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}
 	if r.cfg.OnStop != nil {
+		r.notifyStopStage("onstop")
 		if err := r.cfg.OnStop(ctx); err != nil && closeErr == nil {
 			closeErr = err
 		}
@@ -1149,6 +1241,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if chatCancel != nil {
 		chatCancel()
 	}
+	r.notifyStopStage("sources-close")
 	for _, src := range r.cfg.Sources {
 		if err := src.Close(ctx); err != nil && closeErr == nil {
 			closeErr = err

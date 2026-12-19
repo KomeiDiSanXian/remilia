@@ -31,6 +31,12 @@ type PProfServer struct {
 	mu   sync.Mutex
 	http *http.Server
 	ln   net.Listener
+
+	// stopStarted/stopDone/stopErr 由 mu 保护；并发 Stop 等待同一关闭流程并
+	// 观察一致结果（#565/#571）。
+	stopStarted bool
+	stopDone    chan struct{}
+	stopErr     error
 }
 
 // NewPProf 创建 pprof server，但不监听端口。
@@ -81,15 +87,67 @@ func (s *PProfServer) Addr() string {
 }
 
 // Stop 优雅关闭。
+//
+// #565：与 admin Server 一致，宽限 ctx 到期/取消时强制 Close 活动连接，
+// 使 profile/trace 等长请求不会阻塞后续 shutdown 阶段。
 func (s *PProfServer) Stop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
-	ln := s.ln
-	s.ln = nil
-	s.mu.Unlock()
-	if ln == nil {
+	if s.stopStarted {
+		done := s.stopDone
+		s.mu.Unlock()
+		return s.waitStop(ctx, done)
+	}
+	if s.ln == nil {
+		s.mu.Unlock()
 		return nil
 	}
-	return s.http.Shutdown(ctx)
+	s.stopStarted = true
+	done := make(chan struct{})
+	s.stopDone = done
+	s.ln = nil
+	srv := s.http
+	s.mu.Unlock()
+
+	err := srv.Shutdown(ctx)
+	if err != nil {
+		if closeErr := srv.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	s.mu.Lock()
+	s.stopErr = err
+	close(done)
+	s.mu.Unlock()
+	return err
+}
+
+func (s *PProfServer) waitStop(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return s.stopResult()
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return s.stopResult()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *PProfServer) stopResult() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopErr
 }
 
 // registerPProf 把标准库 pprof handler 挂到 mux；/debug/pprof/ 覆盖命名 profile。
