@@ -1392,7 +1392,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Account:         h.cfg.Account,
 		Scope:           h.cfg.Scope,
 		Emitter:         h.cfg.Emitter,
-		State:           h.cfg.State,
+		State:           h.pluginStateStore(name),
 		Engine:          regEngine,
 		Services:        services,
 		FSM:             h.cfg.FSM,

@@ -44,13 +44,14 @@ type dayRecord struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "stats",
-			Version:     "2.0.0",
-			Description: "消息统计（按日持久化 + /stats）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "stats",
+			Version:         "2.0.0",
+			Description:     "消息统计（按日持久化 + /stats）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"stats"},
 		},
 		Setup: setup,
 	}

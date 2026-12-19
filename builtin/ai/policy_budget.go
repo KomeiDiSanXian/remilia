@@ -200,7 +200,10 @@ func (s *PolicyStore) decode(chatID string, raw []byte) (ChatPolicy, error) {
 	if err := jsonx.Unmarshal(raw, &policy); err != nil {
 		return ChatPolicy{}, fmt.Errorf("%w: invalid json", ErrPolicyCorrupt)
 	}
-	if policy.SchemaVersion != PolicySchemaVersion {
+	switch {
+	case policy.SchemaVersion == 0:
+		policy.SchemaVersion = PolicySchemaVersion
+	case policy.SchemaVersion != PolicySchemaVersion:
 		return ChatPolicy{}, fmt.Errorf("%w: schema version %d", ErrPolicyIncompatible, policy.SchemaVersion)
 	}
 	if policy.ChatID != chatID {
@@ -277,12 +280,11 @@ func (s *PolicyStore) Update(ctx context.Context, chatID string, mutate func(*Ch
 		if found {
 			decoded, derr := s.decode(normalized, raw)
 			if derr != nil {
-				if !errors.Is(derr, ErrPolicyCorrupt) && !errors.Is(derr, ErrPolicyIncompatible) {
-					return ChatPolicy{}, derr
-				}
-			} else {
-				policy = decoded
+				// 不兼容/损坏策略记录 fail closed 并保留原始字节；不得静默
+				// 回退默认值后 CAS 覆盖。
+				return ChatPolicy{}, derr
 			}
+			policy = decoded
 		}
 		policy.ChatID = normalized
 		if err := mutate(&policy); err != nil {
@@ -532,7 +534,10 @@ func (s *BudgetStore) decode(chatID string, raw []byte) (BudgetRecord, error) {
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
 		return BudgetRecord{}, fmt.Errorf("%w: invalid json", ErrBudgetCorrupt)
 	}
-	if rec.SchemaVersion != BudgetSchemaVersion {
+	switch {
+	case rec.SchemaVersion == 0:
+		rec.SchemaVersion = BudgetSchemaVersion
+	case rec.SchemaVersion != BudgetSchemaVersion:
 		return BudgetRecord{}, fmt.Errorf("%w: schema version %d", ErrBudgetIncompatible, rec.SchemaVersion)
 	}
 	if rec.ChatID != chatID {

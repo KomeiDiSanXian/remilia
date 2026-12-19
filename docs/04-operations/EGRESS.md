@@ -42,6 +42,14 @@ egress:
   workers: 1                  # 每个订阅的并发投递 worker 数（1 保持顺序）
   drop_policy: drop_oldest    # drop_oldest | drop_newest
   dlq_dir: data/v2/egress/dlq # JSONL 死信目录
+  # 有界保留/轮转（#648；默认 256MiB / 100000 条 / 720h / 3 个归档）
+  # dlq_retention:
+  #   max_bytes: 268435456
+  #   max_records: 100000
+  #   max_age: 720h
+  #   archive_dir: ""        # 非空时裁剪记录归档，按 max_archives 保留最新
+  #   max_archives: 3
+  # dlq_max_list_records: 10000
   subscriptions:
     - name: audit             # 唯一；[A-Za-z0-9][A-Za-z0-9._-]{0,63}
       url: "https://audit.example.com/remilia/events"
@@ -69,6 +77,8 @@ egress:
 | `workers` | `1` | 单订阅并发投递数；>1 时同一订阅内不保证顺序。 |
 | `drop_policy` | `drop_oldest` | 队列满时丢最旧（保留新事件）或丢最新。 |
 | `dlq_dir` | `data/egress/dlq` | 死信目录；启用时必填（默认值由配置解析填充）。 |
+| `dlq_retention.*` | 有界默认（256 MiB / 100000 条 / 720h / 3 归档） | 见 §5.1；显式 `disabled: true` 才关闭全部限制；负数/0s 关闭对应维度（无界需显式配置）。 |
+| `dlq_max_list_records` | `10000` | 运维列表默认上限；超出返回 typed limit 错误，避免大文件无界内存。 |
 | `name` | — | 订阅名，唯一，进入 metrics label 与 DLQ 文件名。 |
 | `url` | — | 只允许 `https`；`http` 仅允许 `localhost`/回环 IP。URL 不得内嵌 `user:pass@`。默认客户端不会跟随跨源、降级或会改写签名 POST 的重定向，详见第 5 节。 |
 | `secret` | — | HMAC 密钥，必填；只用于签名，不写日志/metrics。 |
@@ -290,6 +300,26 @@ remilia-dlq -egress-dir data/v2/egress/dlq -egress-subscription audit -egress-re
 
 运行中的进程不会热加载 requeue 文件；如果不想重启，可先把节点从负载摘除，执行
 requeue 后再恢复。
+
+### 5.1 有界保留、轮转与清理（#648）
+
+- 每个订阅 `audit.jsonl` 的写入在进程内锁保护下按 `dlq_retention` 执行裁剪：`max_bytes`（单条记录本身超限时返回 typed `ErrRecordTooLarge` 且不改写旧文件）、`max_records`、`max_age`（按记录 `time` 字段，假时钟/测试可注入）；默认有界，只有显式 `disabled: true` 或对应维度负值才关闭。被裁剪的完整记录追加到 `archive_dir`（如配置），归档数按 `max_archives` 保留最新，旧归档删除。
+- 轮转使用同目录临时文件 + fsync + rename 原子替换；读取/列表/requeue 期间轮转不会丢帧或破坏记录；末尾残缺（torn tail）在下次写入/裁剪时修复并保留此前有效帧；写/fsync/归档失败会返回错误且不改写活跃文件。
+- 运维 CLI（兼容既有 `--list`/`--requeue`）：
+
+```bash
+# 查看 subscription 文件统计（records/malformed/torn_tail/bytes/oldest/newest）
+remilia-dlq -egress-dir data/v2/egress/dlq -egress-subscription audit -egress-stats
+
+# 有界列出（默认/显式上限，超过返回 typed limit 错误，避免整文件读入内存）
+remilia-dlq -egress-dir data/v2/egress/dlq -egress-subscription audit -egress-list -egress-limit 100
+
+# 手工裁剪（可覆盖保留策略；输出 before/after 统计；与运行中写入互斥）
+remilia-dlq -egress-dir data/v2/egress/dlq -egress-subscription audit \
+  -egress-prune -egress-max-bytes 104857600 -egress-max-records 50000 -egress-max-age 168h
+```
+
+- **logrotate / 磁盘建议**：优先依赖内置保留/归档，将 `dlq_dir` 放在有容量告警的独立数据卷；若使用外部 logrotate 清理历史文件，停写或使用 `copytruncate` 且仅针对已过期轮转文件，**不要直接删除/截断运行中的 `<subscription>.jsonl`**（会破坏 offset/撕裂尾与 requeue 去重假设）。监控 `remilia_v2_egress_dlq_total`、文件大小与 `remilia-dlq -egress-stats`；磁盘写满/只读时 `Append` 返回错误并计入失败，不静默丢弃。Redis Streams 后端不使用 JSONL 保留配置（由 Stream `MAXLEN`/消费组管理）。
 
 ## 6. 背压与容量规划
 

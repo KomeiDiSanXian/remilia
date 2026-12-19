@@ -1,0 +1,9 @@
+{
+  "chat_id": "g1",
+  "generation": 1,
+  "machine": "form",
+  "schema_version": 99,
+  "scope": "user",
+  "state": "start",
+  "user_id": "u1"
+}

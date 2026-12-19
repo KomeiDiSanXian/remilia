@@ -235,7 +235,7 @@ func configString(cfg map[string]any, key, def string) string {
 
 ## 5. 状态、效果与调度
 
-- **状态**：`pctx.State` 是账号隔离的 `state.Store`，接口为 `Get/Put/CAS/Delete/List`（`namespace,key`）。大状态用 sqlite/Redis 后端；不要自己开文件。
+- **状态**：`pctx.State` 是账号隔离的 `state.Store`，接口为 `Get/Put/CAS/Delete/List`（`namespace,key`）。大状态用 sqlite/Redis 后端；不要自己开文件。插件只能访问自己声明/默认映射的 namespace；核心或其它插件 namespace 会被拒绝并写审计（#650）。需要版本化状态时在 `Manifest.StateSchemaVersion` 声明目标版本（`>0`）、写入带整数 `schema_version` 的 JSON 记录，并在 `Descriptor.MigrateState` 提供旧版本迁移钩子；未来版本/损坏记录返回 typed error 并保留原字节，不静默重置（#649）。完整规则见 [插件 API](plugin-api.md) 与 [兼容性矩阵](compatibility.md)。
 - **效果**：handler 内用 `engine.Context.Reply/Emit/EmitTo`；异步/定时任务用 `pctx.Emitter.Emit(ctx, effect.Effect{...})`。
 - **定时任务**：`pctx.Scheduler.Every(name, interval, fn)` / `After`；在 `Activate` 后才会启动。`fn` 里用 `pctx.Emitter`。
 - **FSM**：`pctx.FSM` 是账号级多步会话；用法见 `fsm/` 源码、`builtin/` 示例与 [v2 Cookbook](../07-cookbook/COOKBOOK.md) 的 FSM 配方。
@@ -332,6 +332,8 @@ def := command.Definition{
 ## 相关
 
 - [v2 插件 API 参考](plugin-api.md)
+- [v2 兼容性矩阵](compatibility.md)（旧状态迁移、APIVersion 校验、降级/回滚）
+- [v2 架构约束](architecture.md)（依赖方向、禁止导入与可执行 archlint）
 - [v2 命令系统](command-system.md)
 - [v2 内置插件](builtin-plugins.md)
 - [v1 插件历史索引](../06-plugins/README.md)

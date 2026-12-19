@@ -19,6 +19,23 @@
   崩溃写入中）会被忽略并产生 warning，之前的有效记录全部保留。空文件/缺失文件按空处理
   （显式 `--file` 缺失时 list 仍会报错）。
 
+### 1.1 保留、轮转与清理（#648）
+
+- `handler.jsonl` 写入遵守 `dlq.retention`：`max_bytes` / `max_records` / `max_age` / `archive_dir` / `max_archives`，默认有界（256 MiB / 100000 条 / 720h / 3 个归档）；显式 `disabled: true` 才关闭全部限制。同目录临时文件 + fsync + rename 原子轮转；并发追加/读取/裁剪安全，写/fsync 失败返回错误并保留旧文件，单条记录超限返回 typed `ErrRecordTooLarge`。
+- 运维命令（与 `list` 共用文件锁/流式扫描）：
+
+```bash
+# 统计每个账号 handler.jsonl（records/malformed/torn_tail/bytes/oldest/newest）
+remilia dlq handlers stats --config config.v2.yaml --json
+remilia dlq handlers stats --file data/default/onebot/10001/dlq/handler.jsonl
+
+# 手工裁剪（按记录时间/大小/条数；输出 before/after；重复执行幂等）
+remilia dlq handlers prune --config config.v2.yaml --max-records 50000 --max-age 168h
+remilia dlq handlers prune --file data/.../handler.jsonl --max-bytes 104857600
+```
+
+- 磁盘/监控建议：`dlq.dir` 放在独立数据卷并监控文件大小、`remilia dlq handlers stats` 与 stderr 写入错误；不要手工截断运行中的文件。若使用外部 logrotate，仅轮转已停机/过期归档或使用 `copytruncate`，避免与运行中 fsync 追加并发；优先使用内置保留/归档。
+
 ## 2. 查询：`remilia dlq handlers list`
 
 ```bash

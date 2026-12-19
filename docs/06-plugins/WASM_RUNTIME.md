@@ -202,7 +202,13 @@ host_state|host_config|host_scheduler|host_audit|host_http|host_media|host_i18n
 
 - 访问的是注入的账号 `state.Store`，宿主再叠加 `wasm/<accountKey>/<plugin>/` 前缀
   （node/cluster 无账号时为 `wasm/<plugin>/`），guest 的 `namespace` 在其下隔离；
-  因此 guest 不能访问其他账号或其他插件/宿主 namespace。
+  因此 guest 不能访问其他账号或其他插件/宿主 namespace。该前缀与 #650 的 native/builtin
+  namespace 拥有权规则一致：native/builtin 未声明 namespace 时默认映射到
+  `plugin/<plugin>/<namespace>`，显式声明后只能访问自身声明；任何越界访问返回
+  `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied` 审计。
+- 插件若声明非零 `state_schema_version`（#649），状态记录必须为带整数 `schema_version`
+  的 JSON 对象；旧记录经 `Descriptor.MigrateState` 迁移，未来版本/损坏记录返回 typed error
+  且保留原始字节，不会静默重置。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
 - 每次调用使用当前 `handle` 的调用 context（受 `CallTimeout` 与父 context 取消约束）；
   取消/超时返回 `canceled`/`timeout` 并让整次调用返回 `ErrCallTimeout`。
 - 存储错误返回 `state_error`（不崩溃宿主，不影响后续调用）；CAS 语义沿用 v2 state

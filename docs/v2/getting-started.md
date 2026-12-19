@@ -5,6 +5,8 @@
 v2 是配置驱动的多账号运行时。标准使用不需要写 Go 代码：准备 YAML、启动 `remilia`、把平台连接指过来即可。
 
 > v1 的 `BotBuilder`/`core/context` 写法已经归档，见 [v1 快速开始](../01-getting-started/GETTING_STARTED.md)。
+>
+> 跨版本兼容、旧记录迁移与弃用时间线见 [v2 兼容性矩阵](compatibility.md)；`plugins.lang`/`admin.token` 仍兼容但会输出一次弃用告警（最早 `remilia v2.9.0` 移除），新配置请使用 `plugins.i18n` 与 `admin.tokens`。
 
 ## 1. 前置条件
 

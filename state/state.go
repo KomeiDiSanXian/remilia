@@ -11,10 +11,6 @@ import (
 var (
 	// ErrNotFound 表示 key 不存在。
 	ErrNotFound = errors.New("state: not found")
-	// ErrCASMismatch 是旧版内存后端在 CAS 期望值不匹配时返回的错误。
-	//
-	// Deprecated: CAS 期望值不匹配现在统一返回 (false, nil)，仅为兼容旧调用方保留。
-	ErrCASMismatch = errors.New("state: cas mismatch")
 	// ErrEmptyNamespace 表示 namespace 为空；所有后端统一拒绝。
 	ErrEmptyNamespace = errors.New("state: empty namespace")
 	// ErrEmptyKey 表示 key 为空；所有后端统一拒绝（List 的 prefix 可以为空）。

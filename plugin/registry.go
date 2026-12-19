@@ -19,6 +19,10 @@ type Registry struct {
 	schemas    map[string][]ConfigField
 	validators map[string]func(map[string]any) error
 	reloadable map[string]bool
+	// migrations 保存 #649 注册的插件状态迁移钩子。
+	migrations map[string]StateMigrateFunc
+	// stateOwners 记录已注册插件声明的 state namespace 归属（#650）。
+	stateOwners map[string]string
 	// trust 为 nil 时不启用供应链校验（builtin/native 注册不受影响）。
 	trust *trust.Policy
 }
@@ -26,12 +30,14 @@ type Registry struct {
 // NewRegistry 创建空注册表。
 func NewRegistry() *Registry {
 	return &Registry{
-		factories:  make(map[string]Factory),
-		manifests:  make(map[string]Manifest),
-		deps:       make(map[string]manifestDeps),
-		schemas:    make(map[string][]ConfigField),
-		validators: make(map[string]func(map[string]any) error),
-		reloadable: make(map[string]bool),
+		factories:   make(map[string]Factory),
+		manifests:   make(map[string]Manifest),
+		deps:        make(map[string]manifestDeps),
+		schemas:     make(map[string][]ConfigField),
+		validators:  make(map[string]func(map[string]any) error),
+		reloadable:  make(map[string]bool),
+		migrations:  make(map[string]StateMigrateFunc),
+		stateOwners: make(map[string]string),
 	}
 }
 
@@ -112,10 +118,30 @@ func (r *Registry) Register(f Factory) error {
 	if err := validateConfigSchema(d.ConfigSchema); err != nil {
 		return err
 	}
+	if d.MigrateState != nil && d.Manifest.StateSchemaVersion <= 0 {
+		return fmt.Errorf("plugin %s: migrate_state hook requires manifest state_schema_version > 0", d.Manifest.Name)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.factories[d.Manifest.Name]; exists {
 		return fmt.Errorf("plugin: duplicate %q", d.Manifest.Name)
+	}
+	declared := declaredStateNamespaces(d.Manifest)
+	namespaces := make([]string, 0, len(declared))
+	for namespace := range declared {
+		namespaces = append(namespaces, namespace)
+	}
+	sort.Strings(namespaces)
+	for _, namespace := range namespaces {
+		if owner, exists := r.stateOwners[namespace]; exists && owner != d.Manifest.Name {
+			return fmt.Errorf("plugin %s: state namespace %q is already owned by plugin %q", d.Manifest.Name, namespace, owner)
+		}
+	}
+	if r.stateOwners == nil {
+		r.stateOwners = make(map[string]string)
+	}
+	for _, namespace := range namespaces {
+		r.stateOwners[namespace] = d.Manifest.Name
 	}
 	r.factories[d.Manifest.Name] = f
 	r.manifests[d.Manifest.Name] = d.Manifest
@@ -123,6 +149,7 @@ func (r *Registry) Register(f Factory) error {
 	r.schemas[d.Manifest.Name] = append([]ConfigField(nil), d.ConfigSchema...)
 	r.validators[d.Manifest.Name] = d.ValidateConfig
 	r.reloadable[d.Manifest.Name] = d.Reload != nil
+	r.migrations[d.Manifest.Name] = d.MigrateState
 	return nil
 }
 

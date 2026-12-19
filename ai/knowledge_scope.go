@@ -30,8 +30,9 @@ var (
 	// ErrInvalidScope 表示文档/调用方 scope 非法（未知可见性、public 携带
 	// ACL、空/控制字符/超长/过多条目或畸形 JSON）。
 	ErrInvalidScope = errors.New("ai: invalid knowledgebase scope")
-	// ErrDocumentSchemaIncompatible 表示持久化文档记录版本高于当前实现。
-	ErrDocumentSchemaIncompatible = errors.New("ai: knowledgebase document schema is incompatible")
+	// ErrDocumentSchemaIncompatible 是 #556 公开哨兵，与 #649 的
+	// ErrDocumentIncompatible 指向同一错误值（errors.Is 两者均成立）。
+	ErrDocumentSchemaIncompatible = ErrDocumentIncompatible
 )
 
 // ScopeVisibility 是文档默认可见性。

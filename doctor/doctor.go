@@ -190,6 +190,8 @@ type Config struct {
 	// QoSQuotaMemory 表示启用了入口配额但 state.backend=memory：配额状态为
 	// 进程内易失，drain/resume/重启会重置（#630，doctor 明确告警）。
 	QoSQuotaMemory bool
+	// Warnings 是配置加载阶段记录的弃用/兼容告警（不含配置值）（#653）。
+	Warnings []string
 }
 
 // PluginPackage 是外部插件安装健康条目（#427）。

@@ -109,10 +109,12 @@ func TestAISessionCorruptPolicyBudgetRecordsIsolatedAndRecovered(t *testing.T) {
 	p.provider = rec
 
 	// 注入损坏与会话版本不兼容记录。
-	if err := store.Put(ctx, SessionNamespace, "chat:corrupt-chat", []byte("{broken-json")); err != nil {
+	corruptRaw := []byte("{broken-json")
+	incompatRaw := []byte(`{"schema_version":99,"chat_id":"incompat-chat"}`)
+	if err := store.Put(ctx, SessionNamespace, "chat:corrupt-chat", corruptRaw); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Put(ctx, SessionNamespace, "chat:incompat-chat", []byte(`{"schema_version":99,"chat_id":"incompat-chat"}`)); err != nil {
+	if err := store.Put(ctx, SessionNamespace, "chat:incompat-chat", incompatRaw); err != nil {
 		t.Fatal(err)
 	}
 	em.reset()
@@ -120,14 +122,23 @@ func TestAISessionCorruptPolicyBudgetRecordsIsolatedAndRecovered(t *testing.T) {
 	if !strings.Contains(em.text(), "echo: hello") {
 		t.Fatalf("chat with corrupt session reply = %q", em.text())
 	}
-	record, err := p.Sessions().Load(ctx, "corrupt-chat")
-	if err != nil || len(record.Entries) != 2 || record.SchemaVersion != SessionSchemaVersion {
-		t.Fatalf("corrupt record not reset on write: (%+v, %v)", record, err)
+	// 损坏记录必须保留原始字节并被 typed error 拒绝，不能重置/覆盖（#649）。
+	if _, err := p.Sessions().Load(ctx, "corrupt-chat"); !errors.Is(err, ErrSessionCorrupt) {
+		t.Fatalf("corrupt session Load err = %v, want ErrSessionCorrupt", err)
+	}
+	if raw, err := store.Get(ctx, SessionNamespace, "chat:corrupt-chat"); err != nil || string(raw) != string(corruptRaw) {
+		t.Fatalf("corrupt session overwritten = (%q, %v), want preserved", raw, err)
 	}
 	em.reset()
 	processEvent(t, eng, em, aiEvent("incompat-chat", "incompat-chat", "u", "/ai hello"))
 	if !strings.Contains(em.text(), "echo: hello") {
 		t.Fatalf("chat with incompatible session reply = %q", em.text())
+	}
+	if _, err := p.Sessions().Load(ctx, "incompat-chat"); !errors.Is(err, ErrSessionIncompatible) {
+		t.Fatalf("incompatible session Load err = %v, want ErrSessionIncompatible", err)
+	}
+	if raw, err := store.Get(ctx, SessionNamespace, "chat:incompat-chat"); err != nil || string(raw) != string(incompatRaw) {
+		t.Fatalf("incompatible session overwritten = (%q, %v), want preserved", raw, err)
 	}
 	stats := p.PluginStats()
 	if stats.Metrics["session_corrupt_records"] < 1 {

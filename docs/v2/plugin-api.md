@@ -18,10 +18,18 @@ type Manifest struct {
     Deps         []string // 必选依赖，支持 "name@>=1.2.0"
     OptionalDeps []string // 可选依赖，缺失/禁用不阻塞
     Capabilities []Capability // 显式能力授予（state/config/scheduler/audit/http/media/i18n），默认空
+    // StateNamespaces / RebuildableStateNamespaces：插件拥有的状态 namespace（#650）；
+    // 未声明时默认映射到 plugin/<name>/<namespace>。
+    StateNamespaces            []string
+    RebuildableStateNamespaces []string
+    // StateSchemaVersion：0 = 未版本化遗留；>0 = 版本化运行时状态 JSON 记录（#649）。
+    StateSchemaVersion int
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。`APIVersion` 必须严格等于 `plugin.APIVersion`（`"v2"`），builtin/native/WASM/pkgmgr/harness 一致执行（#652），拒绝空/`v1`/未来版本/大小写与空白变体；完整矩阵见 [v2 兼容性矩阵](compatibility.md)。
+
+状态 namespace 声明校验规则：名称匹配 `^[a-z][a-z0-9._-]{0,63}$`，不得使用核心保留 namespace（`fsm`/`fsm-end`/`scheduler`/`state`/`cache`/`rebuildable`/`plugin`/`wasm`/`connector`/`identity` 及其前缀），同一 Manifest/注册表不得重复或跨插件冲突；内置插件保留既有 namespace（如 `permission`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）。
 
 依赖校验与 doctor/`Host.Prepare` 一致（#610）：`Deps` 必选依赖缺失、同 scope 禁用、scope 方向非法、版本约束不满足或必选依赖成环导致启动失败；`OptionalDeps` 缺失或被禁用允许启动，但存在且同 scope 时版本约束/scope 仍被校验。`remilia doctor --online` 先解析外部密钥引用再探测平台/对象存储，解析失败时不发送探测请求（#550）。
 
@@ -70,6 +78,7 @@ type Descriptor struct {
     Manifest     Manifest
     ConfigSchema   []ConfigField
     ValidateConfig func(map[string]any) error // 可选：schema 校验后的无 IO 语义校验（#440）
+    MigrateState   StateMigrateFunc           // 可选：旧 schema 状态记录迁移钩子（#649）
     Setup          func(*Context) (any, error)
     Activate       func(*Context) error
     Deactivate     func(*Context) error
@@ -79,6 +88,8 @@ type Descriptor struct {
 
 type Factory func() *Descriptor
 ```
+
+`MigrateState`（#649）在 `Manifest.StateSchemaVersion > 0` 时启用：`Context.State.Get/List` 遇到旧版本记录会调用 `func(ctx context.Context, req plugin.StateMigration) ([]byte, error)`，其中 `req` 含逻辑 `Namespace`/`Key`、`FromVersion`、`ToVersion` 与 `Raw` 副本。钩子必须返回带 `schema_version == ToVersion` 的 JSON 对象；Host 校验结果后以 CAS 写回并重试并发竞争。钩子返回错误、结果非法、未来版本、无钩子或 JSON 损坏时分别返回 `plugin.ErrStateSchemaIncompatible`/`plugin.ErrStateSchemaCorrupt`，并保留原始字节。`Registry.Register` 拒绝 `MigrateState != nil` 但 `StateSchemaVersion <= 0` 的组合；`Put`/`CAS` 写入记录必须带当前 `schema_version`。
 
 - `Setup` 返回插件实例（`any`），可被其他插件通过依赖解析使用。
 - `Bus` 订阅按订阅顺序同步投递；退订函数幂等且并发安全，退订/`closeOwner` 返回后即使
@@ -198,7 +209,7 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `Account` | `*identity.AccountRef` |
 | `Scope` | `plugin.Scope` |
 | `Emitter` | `effect.Emitter` |
-| `State` | `state.Store`（账号隔离） |
+| `State` | `state.Store`（账号隔离 + 插件 namespace 拥有权视图）。native/builtin 未声明 namespace 时默认映射 `plugin/<name>/<namespace>`；声明后仅可访问自身声明；核心/其他插件 namespace 拒绝并返回 `plugin.ErrStateNamespaceForbidden`、写 `plugin.state.denied` 审计（#650）。WASM 保持 `wasm/<account>/<name>` 前缀。`StateSchemaVersion > 0` 时按 §plugin.Descriptor 执行 schema 校验/迁移（#649） |
 | `Engine` | `*engine.Engine` |
 | `Services` | `map[string]any`；账号 Host 注入 `platform` |
 | `FSM` | `*fsm.Manager` |
@@ -285,6 +296,27 @@ type Store interface {
 ```
 
 后端：`state.NewMemory()`、`state/filestore`、`state/sqlitestore`、`state/redisstore`；`state.Scoped` 做账号隔离。值是 `[]byte`，JSON 用 `internal/jsonx`。
+
+插件状态 schema（#649）：
+
+```go
+const (
+    SessionSchemaVersion  = 1 // ai.session
+    PolicySchemaVersion   = 1 // ai.policy
+    BudgetSchemaVersion   = 1 // ai.budget
+    DocumentSchemaVersion = 1 // ai.kb
+)
+type StateMigration struct {
+    Namespace, Key     string
+    FromVersion, ToVersion int
+    Raw                []byte
+}
+type StateMigrateFunc func(context.Context, StateMigration) ([]byte, error)
+```
+
+- `Manifest.StateSchemaVersion == 0`：沿用未版本化原始记录（旧插件/legacy builtin 兼容）。
+- `> 0`：该插件 namespace 中记录必须为 JSON 对象并带整数 `"schema_version"`。`0`/缺失字段按 legacy 读取；当前版本直接返回；旧版本调用 `Descriptor.MigrateState`；高于当前版本/无钩子/迁移失败/JSON 损坏返回 typed error 并保留原字节。
+- 核心记录（FSM 会话、scheduler job/claim、jobs、AI 会话/策略/预算/知识库）由 `state/schema` 统一检查；未来版本/损坏记录在迁移、备份、恢复、读取时 fail closed，不静默重置。详见 [v2 兼容性矩阵](compatibility.md)。
 
 ## effect
 
@@ -626,6 +658,8 @@ def := command.Definition{
 
 ## 相关
 
+- [v2 兼容性矩阵](compatibility.md)
+- [v2 架构约束](architecture.md)
 - [v2 插件开发指南](plugin-development.md)
 - [v2 命令系统](command-system.md)
 - [v2 平台能力](../02-user-guides/PLATFORM_CAPABILITIES.md)

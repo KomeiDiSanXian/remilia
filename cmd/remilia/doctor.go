@@ -213,6 +213,7 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		Secrets:          cfg.SecretValues(),
 		SecretConfigured: cfg.CheckSecretsConfigured() == nil,
 		QoSQuotaMemory:   cfg.State.Backend == "memory" && cfg.QoS.FairEnabled() && cfg.QoS.Settings().QuotaEnabled(),
+		Warnings:         cfg.DeprecationWarningLines(),
 	}
 	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
 	out.Media = mediaCfg

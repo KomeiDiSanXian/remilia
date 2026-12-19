@@ -106,8 +106,8 @@ import (
 )
 
 const (
-	// APIVersion 是 WASM 插件必须声明的 Manifest.APIVersion。
-	APIVersion = "v2"
+	// APIVersion 声明 WASM 插件必须声明的插件 API 版本（与 plugin.APIVersion 一致）。
+	APIVersion = plugin.APIVersion
 	// SchemaVersion 是请求/响应 JSON 的 schema 版本。
 	SchemaVersion uint32 = 1
 	// HostModuleName 是宿主函数所在的导入模块名。

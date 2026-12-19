@@ -68,6 +68,101 @@ type Config struct {
 	// Secrets 是密钥 provider/引用解析与可选信封加密配置（#429）；默认零值不改变行为。
 	Secrets    secret.Config `yaml:"secrets"`
 	secretMeta *secretMeta   `yaml:"-"`
+	// deprecations 记录本次加载命中的兼容别名/旧字段，供 --check/doctor/启动日志
+	// 各输出一次告警；不参与 YAML/JSON 序列化与配置比较。
+	deprecations []ConfigDeprecation `yaml:"-"`
+}
+
+// ConfigDeprecation 描述一个已弃用但仍被接受的配置键及其移除窗口。
+//
+// 只包含路径与说明，不包含配置值；打印到任何输出前仍需经过秘密脱敏。
+type ConfigDeprecation struct {
+	Code    string `json:"code"`
+	Path    string `json:"path"`
+	Message string `json:"message"`
+	Removal string `json:"removal"`
+}
+
+const (
+	// DeprecatedPluginsLangRemoval 是 plugins.lang 别名的最早移除版本。
+	DeprecatedPluginsLangRemoval = "remilia v2.9.0"
+	// DeprecatedAdminTokenRemoval 是 admin.token 单 token 字段的最早移除版本。
+	DeprecatedAdminTokenRemoval = "remilia v2.9.0"
+)
+
+// detectDeprecationWarnings 在归一化别名之前记录本次配置命中的旧键。
+func (c *Config) detectDeprecationWarnings() {
+	if c == nil {
+		return
+	}
+	if _, ok := c.Plugins["lang"]; ok {
+		c.recordDeprecation(ConfigDeprecation{
+			Code:    "plugins.lang",
+			Path:    "plugins.lang",
+			Message: "plugins.lang is a legacy alias for plugins.i18n; rename it to plugins.i18n",
+			Removal: DeprecatedPluginsLangRemoval,
+		})
+	}
+	if strings.TrimSpace(c.Admin.Token) != "" {
+		c.recordDeprecation(ConfigDeprecation{
+			Code:    "admin.token",
+			Path:    "admin.token",
+			Message: "admin.token is a legacy single-token field (owner rule name \"admin\"); migrate to admin.tokens with explicit name and role",
+			Removal: DeprecatedAdminTokenRemoval,
+		})
+	}
+}
+
+func (c *Config) recordDeprecation(warning ConfigDeprecation) {
+	if c == nil || warning.Code == "" {
+		return
+	}
+	for _, existing := range c.deprecations {
+		if existing.Code == warning.Code {
+			return
+		}
+	}
+	c.deprecations = append(c.deprecations, warning)
+}
+
+// DeprecationWarnings 返回本次配置命中的弃用告警副本（按检测顺序）。
+func (c *Config) DeprecationWarnings() []ConfigDeprecation {
+	if c == nil || len(c.deprecations) == 0 {
+		return nil
+	}
+	return append([]ConfigDeprecation(nil), c.deprecations...)
+}
+
+// DeprecationWarningLines 把弃用告警格式化为稳定、可读的单行文本。
+func (c *Config) DeprecationWarningLines() []string {
+	warnings := c.DeprecationWarnings()
+	out := make([]string, 0, len(warnings))
+	for _, warning := range warnings {
+		out = append(out, fmt.Sprintf("config: deprecated %s: %s (removal planned: %s)", warning.Path, warning.Message, warning.Removal))
+	}
+	return out
+}
+
+// LogDeprecationWarnings 每条弃用告警输出一次 warning 日志；logger 为 nil 时用默认日志器。
+func (c *Config) LogDeprecationWarnings(logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	for _, line := range c.DeprecationWarningLines() {
+		logger.Warn(line)
+	}
+}
+
+// WriteDeprecationWarnings 把每条弃用告警作为一行 `[warn] ...` 写入 w。
+func WriteDeprecationWarnings(w io.Writer, cfg *Config) int {
+	if w == nil || cfg == nil {
+		return 0
+	}
+	lines := cfg.DeprecationWarningLines()
+	for _, line := range lines {
+		fmt.Fprintf(w, "[warn] %s\n", line)
+	}
+	return len(lines)
 }
 
 // ExternalPluginConfig 是一个外部 WASM 插件的配置项。
@@ -89,6 +184,8 @@ type ExternalPluginConfig struct {
 	Events []string `yaml:"events"`
 	// Capabilities 是显式能力授予列表；默认不授予任何能力。
 	Capabilities []string `yaml:"capabilities"`
+	// StateSchemaVersion 是插件持久化状态的 schema 版本（#649，可选）。
+	StateSchemaVersion int `yaml:"state_schema_version,omitempty"`
 	// ConfigSchema 声明 plugins.<name> 的配置字段校验规则（可选）。
 	ConfigSchema []plugin.ConfigField `yaml:"config_schema"`
 	// Limits 是沙箱资源限制覆盖（可选，零值使用默认值）。
@@ -189,6 +286,80 @@ type CoreDumpConfig struct {
 type DLQConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Dir     string `yaml:"dir"` // 每个账号一个 handler.jsonl
+	// Retention 是 handler.jsonl 的有界保留/轮转策略；零值使用默认值。
+	Retention RetentionConfig `yaml:"retention"`
+}
+
+// RetentionConfig 是 JSONL DLQ 的有界保留/轮转配置（egress 与 handler DLQ 共用）。
+//
+// 零值字段使用有界默认值（256 MiB / 100000 条 / 720h / 3 个归档）；
+// disabled: true 显式关闭全部限制，或对单个维度设置负数/0s 关闭该维度。
+// archive_dir 非空时把被裁剪的完整记录写入归档并按 max_archives 只保留最新归档。
+type RetentionConfig struct {
+	Disabled    bool   `yaml:"disabled"`
+	MaxBytes    int64  `yaml:"max_bytes"`
+	MaxRecords  int    `yaml:"max_records"`
+	MaxAge      string `yaml:"max_age"`
+	ArchiveDir  string `yaml:"archive_dir"`
+	MaxArchives int    `yaml:"max_archives"`
+}
+
+func (r *RetentionConfig) applyDefaults() {
+	if r == nil || r.Disabled {
+		return
+	}
+	def := egress.DefaultRetentionPolicy()
+	if r.MaxBytes == 0 {
+		r.MaxBytes = def.MaxBytes
+	}
+	if r.MaxRecords == 0 {
+		r.MaxRecords = def.MaxRecords
+	}
+	if r.MaxAge == "" {
+		r.MaxAge = "720h"
+	}
+	if r.MaxArchives == 0 {
+		r.MaxArchives = def.MaxArchives
+	}
+}
+
+// Policy 把配置转换为 egress.RetentionPolicy（同时校验 max_age 语法）。
+func (r RetentionConfig) Policy() (egress.RetentionPolicy, error) {
+	if r.Disabled {
+		return egress.RetentionPolicy{Disabled: true}, nil
+	}
+	def := egress.DefaultRetentionPolicy()
+	p := egress.RetentionPolicy{
+		MaxBytes:    r.MaxBytes,
+		MaxRecords:  r.MaxRecords,
+		ArchiveDir:  strings.TrimSpace(r.ArchiveDir),
+		MaxArchives: r.MaxArchives,
+	}
+	if p.MaxBytes == 0 {
+		p.MaxBytes = def.MaxBytes
+	}
+	if p.MaxRecords == 0 {
+		p.MaxRecords = def.MaxRecords
+	}
+	if p.MaxArchives <= 0 {
+		p.MaxArchives = def.MaxArchives
+	}
+	rawAge := strings.TrimSpace(r.MaxAge)
+	if rawAge == "" {
+		p.MaxAge = def.MaxAge
+	} else {
+		d, err := time.ParseDuration(rawAge)
+		if err != nil {
+			return egress.RetentionPolicy{}, fmt.Errorf("invalid max_age %q: %w", rawAge, err)
+		}
+		if d <= 0 {
+			// 负值/0s 关闭按时间保留维度；Policy 中负值表示无限制。
+			p.MaxAge = -1
+		} else {
+			p.MaxAge = d
+		}
+	}
+	return p, nil
 }
 
 // I18NConfig 是 locale bundle 配置。
@@ -517,8 +688,12 @@ type EgressConfig struct {
 	// DropPolicy 是队列满时的丢弃策略：drop_oldest（默认）| drop_newest。
 	DropPolicy string `yaml:"drop_policy"`
 	// DLQDir 是死信目录；空值默认 data/egress/dlq。
-	DLQDir        string                     `yaml:"dlq_dir"`
-	Subscriptions []EgressSubscriptionConfig `yaml:"subscriptions"`
+	DLQDir string `yaml:"dlq_dir"`
+	// DLQRetention 是 egress JSONL 死信的保留/轮转配置。
+	DLQRetention RetentionConfig `yaml:"dlq_retention"`
+	// DLQMaxListRecords 限制列表读取的最大记录数；0 使用默认 10000。
+	DLQMaxListRecords int                        `yaml:"dlq_max_list_records"`
+	Subscriptions     []EgressSubscriptionConfig `yaml:"subscriptions"`
 }
 
 // EgressSubscriptionConfig 是一个 webhook 订阅。
@@ -557,12 +732,18 @@ type EgressFiltersConfig struct {
 
 // EgressSettings 把配置转换为 egress.Config；时长字段非法时返回错误。
 func (c *Config) EgressSettings() (egress.Config, error) {
+	retention, err := c.Egress.DLQRetention.Policy()
+	if err != nil {
+		return egress.Config{}, fmt.Errorf("config: egress.dlq_retention: %w", err)
+	}
 	out := egress.Config{
-		Enabled:    c.Egress.Enabled,
-		QueueSize:  c.Egress.QueueSize,
-		Workers:    c.Egress.Workers,
-		DropPolicy: egress.DropPolicy(c.Egress.DropPolicy),
-		DLQDir:     c.Egress.DLQDir,
+		Enabled:           c.Egress.Enabled,
+		QueueSize:         c.Egress.QueueSize,
+		Workers:           c.Egress.Workers,
+		DropPolicy:        egress.DropPolicy(c.Egress.DropPolicy),
+		DLQDir:            c.Egress.DLQDir,
+		DLQRetention:      retention,
+		DLQMaxListRecords: c.Egress.DLQMaxListRecords,
 	}
 	out.Subscriptions = make([]egress.Subscription, 0, len(c.Egress.Subscriptions))
 	for i, sub := range c.Egress.Subscriptions {
@@ -1277,6 +1458,7 @@ func (c *Config) applyDefaults() {
 	if c.I18N.Fallback == "" {
 		c.I18N.Fallback = "zh-CN"
 	}
+	c.DLQ.Retention.applyDefaults()
 	if c.Egress.Enabled || len(c.Egress.Subscriptions) > 0 {
 		if c.Egress.QueueSize == 0 {
 			c.Egress.QueueSize = egress.DefaultQueueSize
@@ -1289,6 +1471,10 @@ func (c *Config) applyDefaults() {
 		}
 		if c.Egress.DLQDir == "" {
 			c.Egress.DLQDir = filepath.Join("data", "egress", "dlq")
+		}
+		c.Egress.DLQRetention.applyDefaults()
+		if c.Egress.DLQMaxListRecords <= 0 {
+			c.Egress.DLQMaxListRecords = 10000
 		}
 		for i := range c.Egress.Subscriptions {
 			sub := &c.Egress.Subscriptions[i]
@@ -1824,6 +2010,13 @@ func (c *Config) validate() error {
 	}
 	if err := c.validateEgress(); err != nil {
 		return err
+	}
+	if _, err := c.DLQ.Retention.Policy(); err != nil {
+		return fmt.Errorf("config: dlq.retention: %w", err)
+	}
+	if c.DLQ.Retention.Disabled && c.DLQ.Enabled {
+		// 显式关闭保留限制是允许的，但记录到文档；不在校验阶段静默改动值。
+		_ = c.DLQ.Retention.Disabled
 	}
 	if err := c.validateReplay(); err != nil {
 		return err

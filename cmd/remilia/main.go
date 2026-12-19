@@ -245,6 +245,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if _, err := cfg.MediaObjectStoreSettings(); err != nil {
 			return err
 		}
+		app.WriteDeprecationWarnings(stderr, cfg)
 		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d logging=%s/%s reload=%t)",
 			*configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)
 		return nil
@@ -262,6 +263,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	// 让未显式注入 Logger 的插件回退到同一份可热加载配置。
 	slog.SetDefault(logger)
 	log.SetOutput(logMgr.Writer())
+	cfg.LogDeprecationWarnings(logger)
 
 	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
 		log.Printf("[warn] ha.mode=node with outbox backend file: effects may be lost on crash takeover; use outbox backend redis")

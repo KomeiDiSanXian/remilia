@@ -47,6 +47,8 @@ type RecordData struct {
 	Constraint     string   `json:"constraint,omitempty"`
 	InstalledAt    string   `json:"installed_at,omitempty"`
 	UpdatedAt      string   `json:"updated_at,omitempty"`
+	// StateSchemaVersion 记录安装 manifest 声明的运行时状态 schema 版本（#649）。
+	StateSchemaVersion int `json:"state_schema_version,omitempty"`
 }
 
 // Record 是一个插件的当前元数据与有界回滚历史。
@@ -71,6 +73,8 @@ type Snapshot struct {
 	ArtifactPresent bool            `json:"artifact_present,omitempty"`
 	ManifestBackup  string          `json:"manifest_backup,omitempty"`
 	ManifestPresent bool            `json:"manifest_present,omitempty"`
+	// StateSchemaVersion 是操作前活动记录的运行时状态 schema 版本（#649）。
+	StateSchemaVersion int `json:"state_schema_version,omitempty"`
 }
 
 // statePath 返回状态文件路径。
@@ -131,7 +135,12 @@ func ParseState(data []byte) (*State, error) {
 		return nil, fmt.Errorf("decode state: %v", err)
 	}
 	if state.Schema != StateSchema {
-		return nil, fmt.Errorf("unsupported state schema %d (want %d)", state.Schema, StateSchema)
+		if state.Schema == 0 {
+			// legacy 包管理器状态缺少 schema 字段：读取兼容，写回时升级为 1。
+			state.Schema = StateSchema
+		} else {
+			return nil, fmt.Errorf("%w: unsupported state schema %d (want %d)", ErrInvalidConfig, state.Schema, StateSchema)
+		}
 	}
 	seen := make(map[string]struct{}, len(state.Plugins))
 	for i := range state.Plugins {
@@ -152,6 +161,9 @@ func ParseState(data []byte) (*State, error) {
 			}
 		}
 		for j, snap := range rec.History {
+			if snap.StateSchemaVersion < 0 {
+				return nil, fmt.Errorf("plugin %q history[%d]: state_schema_version must be >= 0", rec.Name, j)
+			}
 			if snap.Previous != nil {
 				if err := snap.Previous.validate(); err != nil {
 					return nil, fmt.Errorf("plugin %q history[%d]: %w", rec.Name, j, err)
@@ -182,6 +194,9 @@ func (d *RecordData) validate() error {
 	}
 	if err := validateHash(d.ArtifactSHA256, "artifact_sha256"); err != nil {
 		return err
+	}
+	if d.StateSchemaVersion < 0 {
+		return errors.New("state_schema_version must be >= 0")
 	}
 	return nil
 }

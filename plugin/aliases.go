@@ -20,6 +20,9 @@ type (
 )
 
 const (
+	// APIVersion 是当前 v2 插件 API 版本（#652，与 core.APIVersion 一致）。
+	APIVersion = core.APIVersion
+
 	ScopeAccount = core.ScopeAccount
 	ScopeNode    = core.ScopeNode
 	ScopeCluster = core.ScopeCluster

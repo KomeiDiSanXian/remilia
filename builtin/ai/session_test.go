@@ -71,7 +71,7 @@ func TestSessionRecordCodecSchemaBoundsAndCorruptionIsolation(t *testing.T) {
 		t.Fatalf("trimmed entries = %+v", rec.Entries)
 	}
 
-	// 损坏/不兼容记录安全报错且不影响其他 chat；Append 原子重置损坏记录。
+	// 损坏/不兼容记录安全报错且不影响其他 chat；写入 fail closed 并保留原始字节（#649）。
 	if err := store.Put(ctx, SessionNamespace, "chat:bad-json", []byte("{not-json")); err != nil {
 		t.Fatalf("Put corrupt: %v", err)
 	}
@@ -87,16 +87,26 @@ func TestSessionRecordCodecSchemaBoundsAndCorruptionIsolation(t *testing.T) {
 	if _, err := sessions.Load(ctx, "chat-1"); err != nil {
 		t.Fatalf("unrelated chat affected by corrupt record: %v", err)
 	}
-	resetRec, added, err := sessions.Append(ctx, "bad-json", SessionEntry{ID: "fresh", Role: roleUser, Content: "recovered"})
-	if err != nil || !added || len(resetRec.Entries) != 1 || resetRec.SchemaVersion != SessionSchemaVersion {
-		t.Fatalf("Append over corrupt = (%+v, %v, %v)", resetRec, added, err)
+	corruptBefore, _ := store.Get(ctx, SessionNamespace, "chat:bad-json")
+	versionBefore, _ := store.Get(ctx, SessionNamespace, "chat:bad-version")
+	if _, added, err := sessions.Append(ctx, "bad-json", SessionEntry{ID: "fresh", Role: roleUser, Content: "recovered"}); !errors.Is(err, ErrSessionCorrupt) || added {
+		t.Fatalf("Append over corrupt = (added=%v, err=%v), want ErrSessionCorrupt", added, err)
+	}
+	if _, added, err := sessions.Append(ctx, "bad-version", SessionEntry{ID: "fresh", Role: roleUser, Content: "recovered"}); !errors.Is(err, ErrSessionIncompatible) || added {
+		t.Fatalf("Append over incompatible = (added=%v, err=%v), want ErrSessionIncompatible", added, err)
+	}
+	if raw, _ := store.Get(ctx, SessionNamespace, "chat:bad-json"); string(raw) != string(corruptBefore) {
+		t.Fatalf("corrupt record overwritten: %q, want %q", raw, corruptBefore)
+	}
+	if raw, _ := store.Get(ctx, SessionNamespace, "chat:bad-version"); string(raw) != string(versionBefore) {
+		t.Fatalf("incompatible record overwritten: %q, want %q", raw, versionBefore)
 	}
 	stats, err := sessions.Stats(ctx)
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
-	if stats.Chats != 2 || stats.Corrupt != 1 {
-		t.Fatalf("Stats = %+v, want 2 chats 1 corrupt (bad-version)", stats)
+	if stats.Chats != 1 || stats.Corrupt != 2 {
+		t.Fatalf("Stats = %+v, want 1 chat 2 corrupt", stats)
 	}
 }
 
@@ -516,7 +526,7 @@ func TestPolicyStoreValidationPersistenceAndCorruption(t *testing.T) {
 			}
 		})
 	}
-	// 损坏策略记录报 ErrPolicyCorrupt，不破坏其他 chat。
+	// 损坏策略记录报 ErrPolicyCorrupt，不破坏其他 chat；Update fail closed 保留原字节（#649）。
 	if err := store.Put(ctx, PolicyNamespace, "chat:bad", []byte("{bad")); err != nil {
 		t.Fatal(err)
 	}
@@ -526,10 +536,11 @@ func TestPolicyStoreValidationPersistenceAndCorruption(t *testing.T) {
 	if _, found, err := policies.Get(ctx, "g"); err != nil || !found {
 		t.Fatalf("other chat policy affected: found=%v err=%v", found, err)
 	}
-	// 更新损坏记录会原子覆盖恢复。
-	fixed, err := policies.Update(ctx, "bad", func(p *ChatPolicy) error { p.Enabled = true; return nil })
-	if err != nil || !fixed.Enabled {
-		t.Fatalf("Update over corrupt = (%+v, %v)", fixed, err)
+	if _, err := policies.Update(ctx, "bad", func(p *ChatPolicy) error { p.Enabled = true; return nil }); !errors.Is(err, ErrPolicyCorrupt) {
+		t.Fatalf("Update over corrupt err = %v, want ErrPolicyCorrupt", err)
+	}
+	if raw, err := store.Get(ctx, PolicyNamespace, "chat:bad"); err != nil || string(raw) != "{bad" {
+		t.Fatalf("corrupt policy overwritten = (%q, %v), want preserved", raw, err)
 	}
 	if _, err := policies.Reset(ctx, "g"); err != nil {
 		t.Fatalf("Reset: %v", err)

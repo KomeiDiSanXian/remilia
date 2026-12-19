@@ -600,7 +600,7 @@ Spool / Outbox
 ChatRunner
     |
     v
-AccountRuntime
+Runtime / AccountManager
     |
     v
 Drain / Takeover

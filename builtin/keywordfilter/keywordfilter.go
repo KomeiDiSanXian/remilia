@@ -39,13 +39,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "keywordfilter",
-			Version:     "2.0.0",
-			Description: "关键词过滤（撤回/提示 + /filter 管理 + 持久化）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "keywordfilter",
+			Version:         "2.0.0",
+			Description:     "关键词过滤（撤回/提示 + /filter 管理 + 持久化）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"keywordfilter"},
 		},
 		Setup: setup,
 	}

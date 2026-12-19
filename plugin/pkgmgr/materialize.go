@@ -48,10 +48,11 @@ func (m *Manager) materialize(ctx context.Context, stageDir string, cand *candid
 	}
 	// 确认运行期 external_plugins 重建的 manifest 与签名版本一致。
 	runtimeManifest := RuntimeManifest(ExternalPlugin{
-		Name:         cand.pkgName,
-		Version:      entry.Version,
-		Scope:        string(manifest.Scope),
-		Capabilities: capabilityNames(manifest.Capabilities),
+		Name:               cand.pkgName,
+		Version:            entry.Version,
+		Scope:              string(manifest.Scope),
+		Capabilities:       capabilityNames(manifest.Capabilities),
+		StateSchemaVersion: manifest.StateSchemaVersion,
 	})
 	runtimeHash, err := trust.HashManifest(runtimeManifest)
 	if err != nil {
@@ -187,8 +188,8 @@ func parseRegistryManifest(data []byte, pkgName, expectedVersion string) (manife
 		return manifest, fmt.Errorf("%w: plugin %q manifest invalid: %v", ErrIntegrity, pkgName, err)
 	}
 	switch {
-	case manifest.APIVersion != "v2":
-		return manifest, fmt.Errorf("%w: plugin %q manifest api_version %q, want v2", ErrIntegrity, pkgName, manifest.APIVersion)
+	case manifest.APIVersion != core.APIVersion:
+		return manifest, fmt.Errorf("%w: plugin %q manifest api_version %q, want %s", ErrIntegrity, pkgName, manifest.APIVersion, core.APIVersion)
 	case manifest.Source != core.SourceWASM:
 		return manifest, fmt.Errorf("%w: plugin %q manifest source %q, want wasm", ErrIntegrity, pkgName, manifest.Source)
 	case manifest.Isolation != core.IsolationSandbox:

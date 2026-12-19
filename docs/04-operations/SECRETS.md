@@ -159,7 +159,7 @@ egress:
 |---|---|---|
 | 账号状态 | `state.backend` file/sqlite/redis/memory + `encrypt_state` | `app.BuildState`/`OpenStateStore`/`WrapStateEncryption` 在 `secrets.encryption.enabled` 时包装 `state/encrypted.Store`，保留 `Store`/`TTLCAS`/`CondDelete` 语义并按账号 key 绑定 scope；备份/恢复/迁移与 `remilia-replay -state-dir` 复用同一包装，插件/回放只看到明文，keyring 不可用明确失败；`remilia state reencrypt` 离线轮换 namespace/审计/备份 |
 | admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等，active 行字节不变）；`MigrateFileAuditLogWithOptions` 支持 dry-run 统计，`VerifyMigratedFileAuditLog` 用 active-only keyring 验证。加密行按 JSON 顶层结构（`remilia_encrypted` 整数 schema + `sealed`）识别，不因明文字段含同名子串误判；明文审计文件中的伪加密/损坏行按损坏行跳过并记录日志，加密审计模式下 authentic 密文包装的解密/密钥错误保持类型化错误（#564） |
-| 备份记录 | `encrypt_backups` | `app.CreateStateBackup(ctx,cfg,account,namespaces)` / `RestoreStateBackup`、`secret/backup.Encode/Decode`；记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取；`secret/backup.MigrateFile` 与 `backup.ReencryptFile` 流式/原子重加密到 active key 并做 active-only 验证 |
+| 备份记录 | `encrypt_backups` | 生产备份/恢复统一走 `backup` 包的 `.rbk` 归档（`backup.EncodeStateRecords`/`backup.ReencryptFile`），按 `backup:<account>` scope 记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取。`secret/backup` 旧 JSONL 记录格式仅保留给 `cmd/remilia/state_reencrypt.go --backup` 的旧备份重加密/迁移路径（无生产备份创建入口）；已移除 dead `app.CreateStateBackup/RestoreStateBackup` 与 `secret/backup.Snapshot/Restore`（#653） |
 | 插件状态 | 继承 `pctx.State`（账号状态已包装） | 插件无需改动；UUID/状态读写语义保持不变 |
 | 媒体缓存 | `media.encryption` / `media.encrypt_key`（#583） | 独立 keyring 与 `RMEDIAC1`/`RMEDIAC2` 格式：local/object 对象按头部 key id 解密，`remilia media rekey` 迁移旧 key/明文对象；doctor/metrics 报告 `old_key_objects`，详见 [MEDIA_CACHE.md](MEDIA_CACHE.md) 第 7 节 |
 
@@ -248,9 +248,11 @@ remilia doctor --config config.v2.yaml --offline
 
 ## 6. 兼容性与限制
 
-- **Public API**：仅新增 `secret`、`secret/envelope`、`secret/backup`、`state/encrypted` 与
+- **Public API**：仅新增 `secret`、`secret/envelope`、`secret/backup`（旧格式迁移/重加密，保留给 state reencrypt）、`state/encrypted` 与
   `internal/app` 的 `ParseOptions`/`ParseConfigWithOptions`/`LoadConfigForDoctor` 等；既有
-  `ParseConfig`/`LoadConfig` 签名与行为保持兼容。
+  `ParseConfig`/`LoadConfig` 签名与行为保持兼容。`plugins.lang`/`admin.token` 兼容别名会
+  在 `--check`/doctor/启动/热加载告警一次，最早 `remilia v2.9.0` 移除（见
+  [v2 兼容性矩阵](../v2/compatibility.md)）。
 - **Config Schema**：新增顶层 `secrets`（仅增不改）、`plugins.updater.api_token`；现有明文/
   `${ENV}` 配置继续有效。字符串值若以 `secret:` 开头会被视为引用（语法保留）。
 - **Event/Effect Wire**：不变；密钥值不会写入事件/effect 字段或 egress envelope。

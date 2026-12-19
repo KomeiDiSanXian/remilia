@@ -88,6 +88,14 @@ func (s *session) checkConfig(context.Context) Check {
 		details["qos_quota_persistence"] = "process-local (state.backend=memory): resets on drain/resume/restart; use file/sqlite/redis for persistent quotas"
 		check.Hint = "set state.backend=file/sqlite/redis to persist QoS daily_used/token bucket across drain/resume/restart/failover"
 	}
+	if len(s.cfg.Warnings) > 0 {
+		if len(s.cfg.Warnings) == 1 {
+			check.Message += "; deprecation warning: " + s.cfg.Warnings[0]
+		} else {
+			check.Message += fmt.Sprintf("; %d deprecation warnings: %s", len(s.cfg.Warnings), strings.Join(s.cfg.Warnings, " | "))
+		}
+		details["deprecation_warnings"] = append([]string(nil), s.cfg.Warnings...)
+	}
 	check.Details = details
 	return check
 }

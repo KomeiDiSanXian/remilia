@@ -21,7 +21,7 @@
 |---|---|---|---|---|
 | 单元测试（Unit Test） | 验证单个函数、组件、状态转换和边界条件 | Matcher 匹配结果、Event 路由、State CAS、Command 参数解析、AI Provider 请求序列化 | 每次 PR | 基础门禁 |
 | 组件契约测试（Component Contract Test） | 验证模块遵守公开接口与架构约定 | State 后端语义一致、Transport 消息转换一致、Plugin Factory 生命周期、Outbox 持久化与重试语义 | 相关模块 PR 必须通过 | 基础门禁 |
-| 集成测试（Integration Test） | 验证多个组件组合后的行为 | Transport→Spool→Dedup→ChatRunner、Plugin→Engine→Effect、AccountRuntime→Lease→State、AI→Context→Provider→Tool | 相关模块 PR 必须通过 | 基础门禁 |
+| 集成测试（Integration Test） | 验证多个组件组合后的行为 | Transport→Spool→Dedup→ChatRunner、Plugin→Engine→Effect、Runtime/AccountManager→Lease→State、AI→Context→Provider→Tool | 相关模块 PR 必须通过 | 基础门禁 |
 | 系统与故障测试（System and Fault Test） | 验证真实运行环境中的可靠性 | 进程突然退出、Redis 断开、网络分区、Lease 过期、插件热重载失败、多实例竞争 | 风险驱动；夜间/Release 专项 | 风险驱动门禁 |
 | 性能与长期稳定性测试（Performance and Long-Term Stability Test） | 验证负载和持续运行下的约束 | 并发吞吐、延迟分布、内存增长、Goroutine 泄漏、队列积压与恢复 | 夜间/Release 专项 | 专项门禁 |
 

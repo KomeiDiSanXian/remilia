@@ -54,16 +54,26 @@ const (
 	ScopeChat Scope = "chat"
 )
 
+// SessionSchemaVersion 是 fsm 会话 JSON 记录当前 schema 版本。
+const SessionSchemaVersion = 1
+
+// ErrSessionIncompatible 表示会话记录 schema 版本高于当前二进制支持。
+var ErrSessionIncompatible = errors.New("fsm: session schema incompatible")
+
+// ErrSessionCorrupt 表示会话记录 JSON 损坏。
+var ErrSessionCorrupt = errors.New("fsm: session record corrupt")
+
 // Session 是一次多步会话。
 type Session struct {
-	Machine   string         `json:"machine"`
-	Scope     Scope          `json:"scope"`
-	ChatID    string         `json:"chat_id"`
-	UserID    string         `json:"user_id"`
-	State     string         `json:"state"`
-	Data      map[string]any `json:"data,omitempty"`
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	SchemaVersion int            `json:"schema_version,omitempty"`
+	Machine       string         `json:"machine"`
+	Scope         Scope          `json:"scope"`
+	ChatID        string         `json:"chat_id"`
+	UserID        string         `json:"user_id"`
+	State         string         `json:"state"`
+	Data          map[string]any `json:"data,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
 	// Generation 是会话实例的代数：Begin 时单调递增，End/Save 用它做 CAS，
 	// 过期句柄不能结束或覆盖更新代数的会话（修复 #279）。
 	Generation uint64 `json:"generation,omitempty"`
@@ -345,14 +355,15 @@ func (m *Manager) Begin(ctx context.Context, c *engine.Context, machine string) 
 	}
 	now := m.now()
 	s := &Session{
-		Machine:   def.Name,
-		Scope:     def.Scope,
-		ChatID:    c.Event().Chat.ID,
-		UserID:    c.Event().Sender.ID,
-		State:     def.Initial,
-		Data:      make(map[string]any),
-		CreatedAt: now,
-		UpdatedAt: now,
+		SchemaVersion: SessionSchemaVersion,
+		Machine:       def.Name,
+		Scope:         def.Scope,
+		ChatID:        c.Event().Chat.ID,
+		UserID:        c.Event().Sender.ID,
+		State:         def.Initial,
+		Data:          make(map[string]any),
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	if err := m.begin(ctx, s, def.TTL); err != nil {
 		return nil, err
@@ -383,6 +394,7 @@ func (m *Manager) begin(ctx context.Context, s *Session, ttl time.Duration) erro
 		if gen == math.MaxUint64 {
 			return fmt.Errorf("fsm: session %s generation exhausted", k)
 		}
+		s.SchemaVersion = SessionSchemaVersion
 		s.Generation = gen + 1
 		raw, err := jsonx.Marshal(s)
 		if err != nil {
@@ -535,8 +547,8 @@ func (m *Manager) Reload(ctx context.Context, s *Session) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	var latest Session
-	if err := jsonx.Unmarshal(raw, &latest); err != nil {
+	latest, err := decodeSessionRecord(raw)
+	if err != nil {
 		return nil, fmt.Errorf("fsm: decode session: %w", err)
 	}
 	if latest.Machine != def.Name {
@@ -594,6 +606,7 @@ func (m *Manager) Save(ctx context.Context, s *Session) error {
 	if !ok {
 		return fmt.Errorf("fsm: unknown machine %q", s.Machine)
 	}
+	s.SchemaVersion = SessionSchemaVersion
 	s.UpdatedAt = m.now()
 	return m.save(ctx, s, def.TTL)
 }
@@ -647,8 +660,8 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if err != nil {
 		return nil, err
 	}
-	var s Session
-	if err := jsonx.Unmarshal(raw, &s); err != nil {
+	s, err := decodeSessionRecord(raw)
+	if err != nil {
 		return nil, fmt.Errorf("fsm: decode session: %w", err)
 	}
 	if s.Machine != def.Name {
@@ -684,6 +697,7 @@ func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error
 	if s == nil || s.ended {
 		return nil
 	}
+	s.SchemaVersion = SessionSchemaVersion
 	k := key(s)
 	rawNew, err := jsonx.Marshal(s)
 	if err != nil {
@@ -751,12 +765,35 @@ func (m *Manager) storedSession(ctx context.Context, k string) ([]byte, uint64, 
 		return nil, 0, err
 	}
 	var meta struct {
-		Generation uint64 `json:"generation"`
+		Generation    uint64 `json:"generation"`
+		SchemaVersion int    `json:"schema_version,omitempty"`
 	}
 	if err := jsonx.Unmarshal(raw, &meta); err != nil {
-		return nil, 0, fmt.Errorf("fsm: decode stored session: %w", err)
+		return nil, 0, fmt.Errorf("%w: decode stored session: %v", ErrSessionCorrupt, err)
+	}
+	switch {
+	case meta.SchemaVersion > SessionSchemaVersion:
+		return nil, 0, fmt.Errorf("%w: schema_version %d (want <= %d)", ErrSessionIncompatible, meta.SchemaVersion, SessionSchemaVersion)
+	case meta.SchemaVersion < 0:
+		return nil, 0, fmt.Errorf("%w: negative schema_version", ErrSessionCorrupt)
 	}
 	return raw, meta.Generation, nil
+}
+
+func decodeSessionRecord(raw []byte) (Session, error) {
+	var s Session
+	if err := jsonx.Unmarshal(raw, &s); err != nil {
+		return Session{}, fmt.Errorf("%w: %v", ErrSessionCorrupt, err)
+	}
+	switch {
+	case s.SchemaVersion > SessionSchemaVersion:
+		return Session{}, fmt.Errorf("%w: schema_version %d (want <= %d)", ErrSessionIncompatible, s.SchemaVersion, SessionSchemaVersion)
+	case s.SchemaVersion < 0:
+		return Session{}, fmt.Errorf("%w: negative schema_version", ErrSessionCorrupt)
+	case s.SchemaVersion == 0:
+		s.SchemaVersion = SessionSchemaVersion
+	}
+	return s, nil
 }
 
 // tombstoneGen 返回 End 墓碑记录的会话代数；不存在时返回 0。
@@ -896,17 +933,15 @@ func (m *Manager) AllSessions(ctx context.Context) ([]Session, error) {
 			return nil, err
 		}
 		for _, item := range items {
-			var session Session
-			if err := jsonx.Unmarshal(item.Value, &session); err != nil {
+			s, decErr := decodeSessionRecord(item.Value)
+			if decErr != nil || s.Machine != def.Name {
+				// 损坏或未来版本记录保留原字节，不在此处删除或覆盖。
 				continue
 			}
-			if session.Machine != def.Name {
+			if m.sessionExpired(def, &s, now) {
 				continue
 			}
-			if m.sessionExpired(def, &session, now) {
-				continue
-			}
-			out = append(out, session)
+			out = append(out, s)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -951,8 +986,8 @@ func (m *Manager) Cancel(ctx context.Context, machine, chatID, userID string) (b
 		}
 		return false, err
 	}
-	var session Session
-	if err := jsonx.Unmarshal(raw, &session); err != nil {
+	session, err := decodeSessionRecord(raw)
+	if err != nil {
 		return false, fmt.Errorf("fsm: decode session: %w", err)
 	}
 	if session.Machine != def.Name {
