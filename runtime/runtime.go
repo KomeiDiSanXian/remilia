@@ -277,8 +277,8 @@ type Runtime struct {
 	// lifetimeCtx 是运行期生命周期上下文：从 Start 调用方 ctx 派生但不继承
 	// 其取消/超时（#267、#534），只有显式 Stop/Drain 完成才取消。Starter
 	// outbox 与 Lifecycle.Activate 必须绑定它，而不是启动调用方 ctx。
-	lifetimeCtx    context.Context
-	lifetimeCancel context.CancelFunc
+	lifetimeCtx      context.Context
+	lifetimeCancel   context.CancelFunc
 	sourceHostCtx    context.Context
 	sourceHostCancel context.CancelFunc
 	// stopCtx 只用于中止可重试的阻塞操作（如 dedup claim 重试），在 Stop 开始

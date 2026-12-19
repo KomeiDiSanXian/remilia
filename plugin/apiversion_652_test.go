@@ -5,6 +5,7 @@ import (
 	"testing"
 )
 
+// 回归 #652：所有来源插件必须精确 api_version == "v2"，旧/当前/未来版本矩阵显式拒绝。
 func TestManifestAPIVersionMatrixAllSources652(t *testing.T) {
 	for _, source := range []SourceKind{SourceBuiltin, SourceNative, SourceWASM} {
 		isolation := IsolationInProc

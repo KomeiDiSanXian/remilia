@@ -13,6 +13,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
+// 回归 #648：DLQ JSONL 有界保留（max_bytes/max_records/max_age/archive）与原子轮转。
+
 type testLine struct {
 	Time string `json:"time"`
 	Seq  int    `json:"seq"`

@@ -205,7 +205,8 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 		t.Fatalf("future AI session bytes changed: %q", raw)
 	}
 
-	// AI 知识库：legacy 0 读取升级；future 99 typed 拒绝且保留字节。
+	// AI 知识库：legacy 0 可读（保留 legacy schema=0，#556），写入/MigrateScopes
+	// 升级为当前版本；future 99 typed 拒绝且保留字节（#649/#652）。
 	kbStore := state.NewMemory()
 	legacyKB := goldenBytes(t, "ai_knowledge_legacy_v0.json")
 	if err := kbStore.Put(ctx, coreai.DefaultKnowledgeNamespace, "doc:legacy", legacyKB); err != nil {
@@ -213,8 +214,15 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 	}
 	kb := coreai.NewKnowledgeBase(kbStore, "")
 	doc, err := kb.Get(ctx, "legacy")
-	if err != nil || doc.SchemaVersion != coreai.DocumentSchemaVersion || doc.Text != "legacy body" {
+	if err != nil || doc.SchemaVersion != 0 || doc.Text != "legacy body" {
 		t.Fatalf("legacy KB document = (%+v, %v)", doc, err)
+	}
+	if _, err := kb.MigrateScopes(ctx, coreai.ScopeMigrationOptions{}); err != nil {
+		t.Fatalf("migrate legacy KB document: %v", err)
+	}
+	migratedKB, err := kb.Get(ctx, "legacy")
+	if err != nil || migratedKB.SchemaVersion != coreai.DocumentSchemaVersion {
+		t.Fatalf("migrated KB document = (%+v, %v)", migratedKB, err)
 	}
 	futureKB := goldenBytes(t, "ai_knowledge_future_v99.json")
 	if err := kbStore.Put(ctx, coreai.DefaultKnowledgeNamespace, "doc:future", futureKB); err != nil {

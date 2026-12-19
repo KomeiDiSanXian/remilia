@@ -8,6 +8,7 @@ import (
 	"testing"
 )
 
+// 回归 #651：可执行架构/分层检查（禁止导入、组级循环 allowlist 命中与过期报错）。
 func TestCheckRejectsForbiddenImportsAndTestEncodingJSON(t *testing.T) {
 	const module = "example.com/m"
 	pkgs := []Package{

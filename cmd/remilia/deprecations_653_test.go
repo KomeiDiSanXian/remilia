@@ -12,6 +12,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 )
 
+// 回归 #653：弃用配置告警与兼容别名（plugins.lang/admin.token）在 --check/doctor/启动/热加载输出且脱敏。
 const legacyConfig653 = `version: 1
 node: {id: deprecation-test}
 admin:
