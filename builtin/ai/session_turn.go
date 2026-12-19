@@ -9,6 +9,7 @@ import (
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 )
 
 type chatTurnOptions struct {
@@ -44,7 +45,7 @@ func (p *Plugin) handleChatRequest(c *engine.Context, prompt string, parts []cor
 	return err
 }
 
-func (p *Plugin) buildRequestWithHistory(model, prompt string, parts []coreai.ContentPart, history []coreai.Message) coreai.Request {
+func (p *Plugin) buildRequestWithHistory(model, prompt string, parts []coreai.ContentPart, history []coreai.Message, kind event.Kind) coreai.Request {
 	messages := make([]coreai.Message, 0, len(history)+2)
 	if system := strings.TrimSpace(p.systemPrompt); system != "" {
 		messages = append(messages, coreai.Message{Role: coreai.RoleSystem, Content: system})
@@ -54,7 +55,7 @@ func (p *Plugin) buildRequestWithHistory(model, prompt string, parts []coreai.Co
 	req := coreai.Request{
 		Model:     model,
 		Messages:  messages,
-		Tools:     p.registry.List(),
+		Tools:     p.listTools(kind),
 		MaxTokens: p.maxTokens,
 	}
 	if p.reasoningEffort != "" {
@@ -106,7 +107,7 @@ func (p *Plugin) runChatTurn(c *engine.Context, chatID string, policy ChatPolicy
 	}
 	history := p.buildHistoryMessages(runCtx, c, chatID, policy, stored, opts.skipLastUser, retryEntries, retryPrepared)
 	model := p.resolveModel(policy)
-	req := p.buildRequestWithHistory(model, opts.prompt, opts.parts, history)
+	req := p.buildRequestWithHistory(model, opts.prompt, opts.parts, history, c.Event().Kind)
 	if p.reasoningEffort != "" {
 		req.Reasoning = &coreai.ReasoningConfig{Effort: p.reasoningEffort}
 	}
@@ -396,21 +397,9 @@ func (p *Plugin) runProviderLoop(ctx context.Context, c *engine.Context, req cor
 				})
 				continue
 			}
-			result, execErr := p.registry.ExecuteResult(ctx, call.Name, call.Arguments, authorizer)
-			status := "ok"
-			content := p.redact(result.Content)
-			var parts []coreai.ContentPart
-			switch {
-			case execErr == nil:
-				parts = p.redactParts(result.Parts)
-			case errors.Is(execErr, coreai.ErrToolDenied):
-				status = "denied"
-				content = "工具调用被拒绝：当前用户没有所需权限，工具未执行。"
-			default:
-				status = "error"
-				content = p.redact("工具执行失败：" + execErr.Error())
-			}
-			p.auditTool(c, call, status, execErr)
+			toolOutcome := p.runToolCall(ctx, c, call, authorizer)
+			content := p.redact(toolOutcome.Content)
+			parts := p.redactParts(toolOutcome.Parts)
 			req.Messages = append(req.Messages, coreai.Message{
 				Role:       coreai.RoleTool,
 				Name:       call.Name,

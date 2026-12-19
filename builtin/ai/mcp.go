@@ -362,6 +362,7 @@ func (p *Plugin) Close() error {
 	}
 	p.mcpCloseOnce.Do(func() {
 		p.stopCleanupLoop()
+		p.cancelAllApprovals()
 		p.cancelAllActiveRuns()
 		p.mcpMu.Lock()
 		servers := append([]*mcpRuntime(nil), p.mcpServers...)

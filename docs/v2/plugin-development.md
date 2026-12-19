@@ -134,6 +134,7 @@ if err := reg.Register(hello.New); err != nil {
 | `Clock` / `Random` / `IDGenerator` | 可注入的时间/随机/ID 原语（#441）；默认真实实现，测试/确定性回放可注入固定种子或虚拟时钟 |
 | `Now()` / `NewID(prefix)` / `RandIntN(n)` / `RandFloat64()` | 原语便捷方法 |
 | `HTTPClient(service)` | 获取边界注入的外部 HTTP 客户端（cassette record/replay，#441）；未配置返回 nil，插件应回退到默认客户端 |
+| `AITools` | `*plugin.AIToolRegistrar`（nil-safe）；向 `builtin/ai` 注册/注销工具（名称、描述、JSON Schema、权限、handler、可选审批/超时）；随 Setup/Activate/Reload 原子提交，失败回滚，Disable/Teardown 移除并取消在途调用（#435） |
 
 插件应优先使用 `pctx.Now()`/`c.Now()`、`pctx.NewID`/`c.NewID`、`pctx.RandIntN`/`c.RandIntN`、`pctx.Random`/`c.Random` 以及 `pctx.HTTPClient("openai"|"mcp:<name>"|"subscription"|"http")`，不要直接调用 `time.Now`、`math/rand` 或自建 `http.Client`；这样单元测试和 `remilia-replay -deterministic`/cassette 才能覆盖插件行为。`pctx.HTTPClient` 读取 `Services[plugin.ServiceHTTPClient]`；生产未配置时返回 nil，既有插件继续使用默认客户端。
 
@@ -262,6 +263,52 @@ remilia plugin test --dir <plugin-dir>
 - `pctx.AdminRoutes.Add(plugin.AdminRoute{...})`：在 `/api/v1/plugins/<plugin>/<path>`（account scope 带 `/accounts/<tenant>/<platform>/<account>`）注册显式 `RequiredRole`（`viewer`/`operator`/`owner`）路由；拒绝空路径、通配符、穿越、保留前缀与 nil handler，派发带角色复核、请求/响应体上限、超时、panic 恢复和脱敏。
 
 注册只在生命周期成功提交后原子生效：失败的 Setup/Activate/Reload 不留下孤儿注册，失败的 `Reload` 保留旧注册，Disable/Teardown 移除全部注册并使旧实例的 `Health` 句柄失效。示例见 [`examples/plugins/opsstatus`](https://github.com/KomeiDiSanXian/remilia/tree/master/examples/plugins/opsstatus) 与对应测试；完整 API 与限制见 [v2 插件 API 参考](plugin-api.md)。
+
+## 8.1 插件 AI 工具与显式命令工具（#435）
+
+内置/原生插件可通过 `plugin.Context.AITools` 向 `builtin/ai` 提供工具，或在 `command.Definition`
+上显式 opt-in 把类型化命令暴露为 AI 工具。默认不注册任何插件工具，也绝不自动暴露所有命令。
+
+```go
+// Setup 中：注册插件工具（逻辑名 lookup -> 暴露名 plugin_<plugin>_lookup）
+pctx.AITools.Register(ai.Tool{
+    Name:        "lookup",
+    Description: "示例工具",
+    Schema:      jsonx.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
+    Permission:  "ai.tool.demo.lookup",
+}, ai.ToolExecutorFunc(func(ctx context.Context, args jsonx.RawMessage) (string, error) {
+    return "ok", nil
+}))
+// 需要用户确认的敏感工具设置 RequiresApproval: true（使用 interaction token 单次审批）
+
+// 命令显式 opt-in（Definition.Tool 为 nil 时永不出现在 /ai tools）
+def := command.Definition{
+    Name:        "weather",
+    Permissions: []string{"command:weather"},
+    Arguments:   []command.Argument{{Name: "city", Type: command.ArgText, Required: true}},
+    Flags:       []command.Argument{{Name: "verbose", Type: command.ArgBool, Default: "false"}},
+    Tool:        &command.ToolSpec{Name: "cmd_weather", Permission: "ai.tool.cmd.weather"},
+}
+```
+
+- 插件工具暴露名为 `plugin_<sanitized-plugin>_<sanitized-name>`，同生命周期重复/跨插件同名冲突
+  确定拒绝（`ai.ErrToolConflict`）；单插件上限 `ai.MaxToolsPerOwner`（128）。
+- 工具注册属于生命周期会话：Setup/Activate/Reload 成功后才原子发布；失败/超时无孤儿工具，
+  失败 Reload 保留旧工具；Disable/Teardown 移除并取消进行中调用，旧调用结果被拒绝。
+- `builtin/ai` 对每次工具调用检查工具权限（命令工具还检查命令自身权限）、工具超时
+  （`tools.timeout`/`ai.Tool.Timeout`）、并发槽位（`tools.max_concurrency`）、每轮/最大轮数、
+  panic 恢复，并写 `ai.tool` 审计（仅工具名/状态/脱敏错误，不含参数）；`tools.allowed` 与
+  `tools.permissions` 对插件/命令工具同样生效，`kb_search`/MCP 默认权限保持兼容。
+- 命令工具 schema 由 `Arguments`/`Flags` 的类型、必填、默认值、Choices、Pattern、Min/Max
+  确定性生成；`Definition.BuildToolInvocation` 严格解码并拒绝未知/错误类型参数；
+  `Definition.BindFlags` 校验 flags；`engine.CommandTools/InvokeCommandTool` 提供发现与权限化执行。
+- 敏感工具设置 `RequiresApproval`/`RequireApproval`: 发送带“批准/拒绝”按钮的 interaction
+  token（单次、绑定用户/会话、TTL 默认 5m），点击批准后重新检查权限再执行并回复结果；拒绝/
+  过期/错用户/错会话/重放/取消均不执行 handler 且审计；无交互服务时固定拒绝
+  （`tools.approval.fallback: deny` 是唯一支持值）。参数不落 state/审计。
+- 完整契约、审计状态、非交互 fallback、WASM 限制（等待 #424 ABI）与示例见
+  [v2 插件 API 参考](plugin-api.md) 和
+  [`examples/plugins/aitools`](https://github.com/KomeiDiSanXian/remilia/tree/master/examples/plugins/aitools)。
 
 ## 9. 常见错误
 

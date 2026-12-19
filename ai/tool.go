@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -22,7 +23,12 @@ var (
 	ErrInvalidTool = errors.New("ai: invalid tool")
 	// ErrInvalidArguments 表示工具参数不是合法的 JSON 对象。
 	ErrInvalidArguments = errors.New("ai: invalid tool arguments")
+	// ErrToolConflict 表示工具名冲突（同一提供方重复或跨提供方重名，#435）。
+	ErrToolConflict = errors.New("ai: tool name conflict")
 )
+
+// MaxToolsPerOwner 是单个提供方最多可同时暴露的插件 AI 工具数量（#435）。
+const MaxToolsPerOwner = 128
 
 // Tool 是暴露给模型并受权限约束的工具定义。
 type Tool struct {
@@ -33,6 +39,10 @@ type Tool struct {
 	// Permission 是执行前必须通过的权限串；空表示不额外检查。
 	// MCP 工具固定为 ai.tool.<server>.<name>。
 	Permission string `json:"permission,omitempty"`
+	// RequiresApproval 表示调用前需要当前用户通过交互 token 明确批准（#435）。
+	RequiresApproval bool `json:"requires_approval,omitempty"`
+	// Timeout 是单次执行超时；0 使用插件配置的默认工具超时（#435）。
+	Timeout time.Duration `json:"timeout,omitempty"`
 }
 
 // ToolResult 是一次工具执行结果：Content 是文本正文，Parts 可携带多模态
@@ -98,25 +108,40 @@ func NewRegistry() *Registry {
 	return &Registry{entries: make(map[string]toolEntry)}
 }
 
+// ValidateTool 校验并规范化工具定义与执行器（#435）。
+//
+// 返回的 Tool 复制了 Schema 并去除权限串两端空白；Executor 为空或工具名/
+// Schema 非法返回包装 [ErrInvalidTool] 的错误。插件工具注册与 Hub 使用同一规则。
+func ValidateTool(tool Tool, exec ToolExecutor) (Tool, error) {
+	tool.Name = strings.TrimSpace(tool.Name)
+	if !validToolName(tool.Name) {
+		return Tool{}, fmt.Errorf("%w: invalid name %q", ErrInvalidTool, tool.Name)
+	}
+	if exec == nil {
+		return Tool{}, fmt.Errorf("%w: %s has no executor", ErrInvalidTool, tool.Name)
+	}
+	if tool.Timeout < 0 {
+		return Tool{}, fmt.Errorf("%w: %s timeout is negative", ErrInvalidTool, tool.Name)
+	}
+	if len(tool.Schema) > 0 {
+		if !tool.Schema.IsValid() {
+			return Tool{}, fmt.Errorf("%w: %s schema is not valid JSON", ErrInvalidTool, tool.Name)
+		}
+		tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+	}
+	tool.Permission = strings.TrimSpace(tool.Permission)
+	return tool, nil
+}
+
 // Register 注册一个工具；同名工具重复注册返回错误。
 func (r *Registry) Register(tool Tool, exec ToolExecutor) error {
 	if r == nil {
 		return errors.New("ai: registry is nil")
 	}
-	tool.Name = strings.TrimSpace(tool.Name)
-	if !validToolName(tool.Name) {
-		return fmt.Errorf("%w: invalid name %q", ErrInvalidTool, tool.Name)
+	tool, err := ValidateTool(tool, exec)
+	if err != nil {
+		return err
 	}
-	if exec == nil {
-		return fmt.Errorf("%w: %s has no executor", ErrInvalidTool, tool.Name)
-	}
-	if len(tool.Schema) > 0 {
-		if !tool.Schema.IsValid() {
-			return fmt.Errorf("%w: %s schema is not valid JSON", ErrInvalidTool, tool.Name)
-		}
-		tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
-	}
-	tool.Permission = strings.TrimSpace(tool.Permission)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.entries == nil {
@@ -153,25 +178,14 @@ func (r *Registry) Replace(remove []string, add []ToolRegistration) error {
 	validated := make([]toolEntry, 0, len(add))
 	addedNames := make(map[string]bool, len(add))
 	for _, reg := range add {
-		tool := reg.Tool
-		tool.Name = strings.TrimSpace(tool.Name)
-		if !validToolName(tool.Name) {
-			return fmt.Errorf("%w: invalid name %q", ErrInvalidTool, tool.Name)
-		}
-		if reg.Executor == nil {
-			return fmt.Errorf("%w: %s has no executor", ErrInvalidTool, tool.Name)
+		tool, err := ValidateTool(reg.Tool, reg.Executor)
+		if err != nil {
+			return err
 		}
 		if addedNames[tool.Name] {
 			return fmt.Errorf("%w: duplicate replacement tool %s", ErrInvalidTool, tool.Name)
 		}
 		addedNames[tool.Name] = true
-		if len(tool.Schema) > 0 {
-			if !tool.Schema.IsValid() {
-				return fmt.Errorf("%w: %s schema is not valid JSON", ErrInvalidTool, tool.Name)
-			}
-			tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
-		}
-		tool.Permission = strings.TrimSpace(tool.Permission)
 		validated = append(validated, toolEntry{tool: tool, exec: reg.Executor})
 	}
 	r.mu.Lock()
@@ -221,6 +235,24 @@ func (r *Registry) Has(name string) bool {
 	defer r.mu.RUnlock()
 	_, ok := r.entries[name]
 	return ok
+}
+
+// Get 返回工具定义的只读快照副本（Schema 独立复制，#435）。
+func (r *Registry) Get(name string) (Tool, bool) {
+	if r == nil {
+		return Tool{}, false
+	}
+	r.mu.RLock()
+	entry, ok := r.entries[name]
+	r.mu.RUnlock()
+	if !ok {
+		return Tool{}, false
+	}
+	tool := entry.tool
+	if len(tool.Schema) > 0 {
+		tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+	}
+	return tool, true
 }
 
 // Execute 在权限检查通过后执行工具。

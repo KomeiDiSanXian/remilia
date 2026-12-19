@@ -34,6 +34,11 @@ type Definition struct {
 	Subcommands []Subcommand `json:"subcommands,omitempty"`
 	// Arguments 是位置参数定义，供 Bind 做类型转换与校验，也用于帮助展示。
 	Arguments []Argument `json:"arguments,omitempty"`
+	// Flags 是命名 flag（--name）的类型/校验元数据（#435）；可选，仅用于校验与
+	// 命令作为 AI 工具时的 JSON Schema 映射，不影响既有命令解析。
+	Flags []Argument `json:"flags,omitempty"`
+	// Tool 非 nil 时显式选择将该命令暴露为 AI 工具（#435）；默认 nil 不暴露。
+	Tool *ToolSpec `json:"tool,omitempty"`
 	// Examples 是使用示例，仅用于帮助展示。
 	Examples []string `json:"examples,omitempty"`
 }
@@ -64,6 +69,17 @@ func (d Definition) Validate() error {
 	}
 	if err := d.validateArguments(); err != nil {
 		return err
+	}
+	if err := d.validateFlags(); err != nil {
+		return err
+	}
+	if err := d.validateToolSpec(); err != nil {
+		return err
+	}
+	if d.Tool != nil {
+		if _, err := d.ToolSchema(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

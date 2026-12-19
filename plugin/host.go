@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -81,6 +82,10 @@ type Context struct {
 	DoctorChecks *DoctorRegistrar
 	// AdminRoutes 注册受 RBAC 保护的插件 admin 路由（可选、nil-safe；#426）。
 	AdminRoutes *AdminRouteRegistrar
+	// AITools 注册/注销当前插件暴露给 builtin/ai 的工具（可选、nil-safe；#435）。
+	// 注册随当前生命周期会话暂存并原子提交/回滚；Disable/Teardown 自动移除并
+	// 取消进行中的工具调用。
+	AITools *AIToolRegistrar
 
 	// Generation 是当前 Host incarnation；0 表示未知。
 	Generation Generation
@@ -136,6 +141,9 @@ type HostConfig struct {
 	// Extensions 是共享的插件扩展注册表（#426）；nil 时 Host 自建独立注册表，
 	// 可通过 Host.Extensions() 接入 control/doctor。
 	Extensions *ExtensionRegistry
+	// AITools 是可选的共享插件 AI 工具目录（#435）；nil 时 Host 自建，
+	// 也可通过 Services[ServiceAITools] 注入同一实例。
+	AITools *coreai.ToolHub
 }
 
 // hostRegistrationSeq 为每个 Host 生成进程内唯一的注册分组命名空间。
@@ -196,6 +204,8 @@ type Host struct {
 	// 会话按 opMu 串行发布/关闭，健康上报按会话锁 + 注册表锁更新。
 	extensions  *ExtensionRegistry
 	extSessions map[string]*extensionSession
+	// aiTools 是 Host 作用域的插件 AI 工具目录（#435）。
+	aiTools *coreai.ToolHub
 }
 
 type depRecord struct {
@@ -248,6 +258,15 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 	if extensions == nil {
 		extensions = NewExtensionRegistry()
 	}
+	aiTools := cfg.AITools
+	if aiTools == nil {
+		if hub, ok := cfg.Services[ServiceAITools].(*coreai.ToolHub); ok && hub != nil {
+			aiTools = hub
+		}
+	}
+	if aiTools == nil {
+		aiTools = coreai.NewToolHub()
+	}
 	h := &Host{
 		cfg:         cfg,
 		timeoutCtx:  timeoutCtx,
@@ -263,6 +282,7 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 		busEpochs:   make(map[string][]uint64),
 		extensions:  extensions,
 		extSessions: make(map[string]*extensionSession),
+		aiTools:     aiTools,
 	}
 	if cfg.Bus != nil {
 		// 每个 Host 用独立 owner 前缀派生总线视图：多个 Host 共享同一总线时，
@@ -290,6 +310,17 @@ func (h *Host) Extensions() *ExtensionRegistry {
 		return nil
 	}
 	return h.extensions
+}
+
+// AITools 返回本 Host 的插件 AI 工具目录（#435）。
+//
+// HostConfig.AITools 或 Services[ServiceAITools] 未配置时返回 Host 自建实例，
+// 生命周期（Setup/Reload/Disable/Teardown）提交与清理由 Host 管理。
+func (h *Host) AITools() *coreai.ToolHub {
+	if h == nil {
+		return nil
+	}
+	return h.aiTools
 }
 
 // busFor 返回某个插件的总线视图（订阅时自动按插件名归属）。
@@ -1177,6 +1208,9 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 
 	services := make(map[string]any)
 	maps.Copy(services, h.cfg.Services)
+	if h.aiTools != nil {
+		services[ServiceAITools] = h.aiTools
+	}
 	generations := make(map[string]Generation)
 	scopes := make(map[string]Scope)
 	depRevisions := make(map[string]uint64)
@@ -1214,11 +1248,13 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 	var healthReg *HealthRegistrar
 	var doctorReg *DoctorRegistrar
 	var routesReg *AdminRouteRegistrar
+	var aiToolsReg *AIToolRegistrar
 	if session != nil {
 		metricsReg = &MetricsRegistrar{session: session}
 		healthReg = &HealthRegistrar{session: session}
 		doctorReg = &DoctorRegistrar{session: session}
 		routesReg = &AdminRouteRegistrar{session: session}
+		aiToolsReg = &AIToolRegistrar{session: session}
 	}
 	return &Context{
 		Ctx:             ctx,
@@ -1257,6 +1293,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Health:       healthReg,
 		DoctorChecks: doctorReg,
 		AdminRoutes:  routesReg,
+		AITools:      aiToolsReg,
 		depScopes:    scopes,
 		depRevisions: depRevisions,
 		host:         h,

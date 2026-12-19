@@ -1,6 +1,6 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#434、#438、#436、#437）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#434、#438、#436、#437、#435）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
 > MCP 客户端 + state 知识库（#438 增加确定性分块、嵌入提供方、in-state 向量索引与
@@ -86,9 +86,14 @@ plugins:
       api_version: ""
       model: ""
     tools:
-      allowed: []                    # 暴露名白名单；空=全部
-      permissions:                   # 覆盖默认权限串（按暴露名）
+      allowed: []                    # 暴露名白名单；空=全部（同样过滤插件工具与 opt-in 命令工具）
+      permissions:                   # 覆盖默认权限串（按暴露名，插件/命令工具同样生效）
         kb_search: "ai.tool.kb.search"
+      timeout: 30s                   # 单次工具执行超时，(0, 5m]；单工具 ai.Tool.Timeout 可覆盖并钳制到 5m
+      max_concurrency: 4             # 工具 handler 并发上限，1..64（跨会话共享，等待可被 ctx 取消）
+      approval:                      # 敏感工具审批（#435）
+        ttl: 5m                      # interaction token 有效期，(0, 1h]；单次使用并绑定用户/会话
+        fallback: deny               # 非交互/无 emitter/令牌失败时的策略；仅允许 deny（fail closed）
     mcp:
       reconnect:                        # 瞬态 MCP 失败的有界重连/退避（默认启用）
         enabled: true
@@ -353,7 +358,76 @@ tool 消息，然后继续回答。`max_tool_rounds` 限制工具轮数，`maxTo
 - 内置知识库检索：`ai.tool.kb.search`；
 - MCP：`ai.tool.<server>.<tool>`（服务器名来自 `mcp.servers[].name`，工具名来自
   MCP `tools/list`）；
-- 可用 `plugins.ai.tools.permissions.<暴露名>` 覆盖。
+- 插件工具：注册时声明的权限串（暴露名 `plugin_<sanitized-plugin>_<sanitized-name>`）；
+- 显式 opt-in 命令工具：`ToolSpec.Permission`，空值默认 `ai.tool.command.<command>`；
+- 可用 `plugins.ai.tools.permissions.<暴露名>` 覆盖以上所有来源。
+
+### 3.1 插件工具、命令工具、限制与审批（#435）
+
+**插件工具提供者**：内置/原生插件通过 `plugin.Context.AITools`（`*plugin.AIToolRegistrar`）
+注册/注销 AI 工具（名称、描述、JSON Schema、权限串、handler、可选 `RequiresApproval` 与
+`Timeout`）；账号 Host 自建 `*ai.ToolHub` 并注入 `Context.Services[plugin.ServiceAITools]`，
+`builtin/ai` 在每次请求/执行时动态合并，因此其它插件无需依赖 `ai` 或等待启动顺序。暴露名
+确定性命名空间化为 `plugin_<sanitized-plugin>_<sanitized-name>`；同生命周期重复注册返回
+`ErrExtensionDuplicate`/`ai.ErrToolConflict`，跨插件清洗后暴露名冲突返回
+`ErrExtensionConflict`/`ai.ErrToolConflict` 并保留旧工具；单插件上限
+`ai.MaxToolsPerOwner`（128）。工具注册随生命周期会话原子提交：Setup/Activate/Reload 成功
+才出现在 `/ai tools`、模型工具列表与工具循环；失败/超时无孤儿工具，失败 Reload 保留旧工具，
+Disable/Teardown/Stop 移除工具并取消进行中调用（旧调用忽略取消返回成功也会被拒绝为
+`ErrToolNotFound`）。提交后仍可 `Register`/`Unregister` 原子更新，`Unregister` 幂等；调用已
+移除工具返回模型安全消息“工具不存在或已移除”。
+
+**显式 opt-in 命令工具**：`command.Definition.Tool`（`*command.ToolSpec`）为 nil 时绝不暴露
+（不会自动发现所有命令/管理命令/破坏性命令）；显式设置后可映射为 AI 工具：
+
+- `Definition.ToolName()` 空值默认 `cmd_<sanitized-command-name>`；`ToolPermission()` 空值
+  默认 `ai.tool.command.<command>`；描述依次回退 `Tool.Description`/`Description`/`Summary`/
+  `Usage`；`ToolSpec.Timeout` 范围 `[0, 5m]`。
+- `Definition.Arguments` 与新增 `Definition.Flags`（名字 flag 即 `--name`，与参数同名/重复/
+  非法类型在 `Definition.Validate()` 拒绝）映射为确定性 JSON Schema：`text/user→string`、
+  `int→integer`、`float→number`、`bool→boolean`、`duration→string(format=duration)`；
+  `Choices→enum`、`Default→default`、`Min/Max→minimum/maximum`（duration 为
+  `x-min-seconds/x-max-seconds`，文本为用户 rune 长度 `minLength/maxLength`）、
+  `Pattern→pattern`、`additionalProperties:false`，required 保持声明顺序。
+- `Definition.BuildToolInvocation(raw)` 严格解码 JSON 对象：拒绝未知字段、null/错误 JSON 类型、
+  缺失必填参数/flag、超出 Choices/Pattern/Min/Max 以及 `Bind`/`BindFlags` 失败；缺省可选参数
+  使用默认值/类型零值补齐，flags 默认值写入 Invocation.Flags；错误不回显原始参数值。
+  `Definition.BindFlags(inv)` 独立校验 flags 并拒绝未声明 flag。
+- 执行时（`engine.Engine.InvokeCommandTool`）在 handler 前同时要求**工具权限**与**命令自身
+  Permissions**（任一命令权限满足即可；Authorizer 缺失 fail closed），并再次执行
+  `Bind`/`BindFlags`；handler 在独立 `engine.Context` 中看到本次结构化 `Invocation`
+  （`c.Invocation()`/`c.Definition()`/`c.Args()`/`c.Flag()`），效果写入捕获 emitter 作为工具
+  结果返回。只持有工具权限的非管理员无法提权执行管理员命令，只持有命令权限也无法绕过工具
+  权限；运行期撤销任一权限后下一次调用/审批点击立即拒绝。不同命令定义声明相同暴露名时
+  `Engine.Validate()` 报冲突，选择顺序确定（精确 kind > 定义名 > matcher ID > 注册顺序），
+  停用分组/过期 matcher 自动从 `CommandTools` 消失。`tools.allowed`/`tools.permissions`
+  同样作用于命令工具。
+
+**执行限制、panic 与审计**：每次工具调用（内置、MCP、插件、命令）按
+`tools.timeout`/`Tool.Timeout` 创建有界 context（可被 `/ai stop` 或插件卸载取消），等待
+`tools.max_concurrency` 槽位（排队可取消），在独立 goroutine 中恢复 panic 并转为错误；既有
+`max_tool_rounds` 与单轮 8 次上限继续生效。`ai.tool` 审计仅含脱敏/截断的工具名、状态与可选
+错误文本，**绝不记录工具参数**；状态包括既有 `ok`/`denied`/`error` 与审批状态
+`approval_pending`/`approval_denied`/`approval_expired`/`approval_cancelled`/
+`approval_unavailable`/`approval_replayed`/`approval_wrong_user`/`approval_wrong_chat`。
+拒绝/超时/取消/已移除/参数无效返回清晰模型安全消息，不崩溃引擎或泄露内部错误。忽略 ctx 永久
+阻塞的第三方 handler 无法强杀：引擎会及时返回超时/取消并释放槽位，goroutine 仍由第三方
+handler 占用（文档化限制）。
+
+**敏感工具审批**：`ai.Tool.RequiresApproval` 或命令 `ToolSpec.RequireApproval` 为 true 时，
+权限检查通过后不执行 handler，而是通过 `engine.Context.OnInteractionChoice` 注册“批准/拒绝”
+两个 interaction token（单次使用、绑定当前用户与会话、TTL 为 `tools.approval.ttl` 默认 5m），
+并发送带按钮的审批提示（不包含参数）。初始模型调用返回待审批消息并审计 `approval_pending`；
+点击批准时 interaction Router 校验 TTL/绑定/单次消费，AI 插件重新解析工具、重新检查工具与
+命令权限，再经同一超时/并发/panic/审计管道执行，结果单独回复会话并审计 `ok`/`denied`/`error`。
+点击拒绝、过期、错用户、错会话、重放、`/ai stop` 或插件 Disable/Close 取消均不执行 handler，
+写入对应 `approval_*` 审计并返回安全提示；审批参数只保存在进程内待审批请求（终态清空），
+不写 state/审计/日志，交互状态仅使用既有 `interaction` namespace（payload 为
+`approve`/`deny`），不新增账号数据格式。重启/重载后旧 token 记录仍存在但进程内 handler 已
+丢失，点击或过期都安全拒绝且不执行旧 handler。无 `interactions` 服务、无 emitter、令牌持久化
+或提示发送失败时固定 fail closed 拒绝并审计 `approval_unavailable`；
+`tools.approval.fallback` 只接受 `deny`。审批为带外确认，不阻塞事件处理，也不自动续跑原
+对话轮次。若 handler 是外部插件工具且其所属插件在调用/审批期间被卸载，旧代次结果被拒绝。
 
 ## 4. 消息历史（按会话 opt-in， #386）
 
@@ -842,8 +916,11 @@ result, err := kb.Import(ctx, data)
 - 知识库文档与历史消息受 `plugins.messagelog.retention_days`、state 后端保留策略
   影响；删除账号数据时同时清理 state 目录与 `kb.dir`（文档、分块索引 `idx:*` 均在
   同一 store/namespace 内）。
-- 工具调用审计：`Action=ai.tool`，包含工具名、允许/拒绝/错误状态与错误文本；
-  不记录完整工具参数（避免把用户数据写进审计）。知识库管理审计：`Action=ai.kb`，
+- 工具调用审计：`Action=ai.tool`，只包含工具名、状态（`ok`/`denied`/`error` 及审批状态）
+  与可选脱敏错误文本；不记录工具参数/提示词/密钥（避免把用户数据写进审计）。工具参数仅在
+  单次调用/待审批请求内存中使用，不持久化；敏感工具审批只把单次 token 记录写入既有
+  `interaction` 状态命名空间（payload 仅 `approve`/`deny`），重启后旧 handler 丢失并安全拒绝。
+  知识库管理审计：`Action=ai.kb`，
   包含 `subcommand`/`status`（`ok|error|denied`）与文档 ID/计数等元数据，错误文本
   脱敏，不记录完整文档正文或查询明文。
 
@@ -877,8 +954,8 @@ result, err := kb.Import(ctx, data)
 |---|---|
 | OpenAI / Anthropic provider | 均支持兼容端点；能力矩阵、流式工具/推理增量、结构化/推理控制、模型列表与内嵌嵌入按 §2.1 提供；旧 Provider 适配器按兼容契约降级 |
 | 会话历史/长期记忆/摘要 | 按账号+会话本地持久化（默认 opt-in；用户/助手/工具轮、过期/上限清理、`/ai summary` 本地确定性摘要）；不自动导入 v1 长期记忆，保留 messagelog 只读历史兼容 |
-| 自定义技能（`/ai skill`）、待办、计划、审批 | 未移植 |
-| 自动发现已注册命令为工具 | 未移植；只有 MCP 工具 + `kb_search` |
+| 自定义技能（`/ai skill`）、待办、计划、通用自主 agent 审批流 | 未移植；#435 提供敏感工具审批门（interaction token 单次批准/拒绝）与带外结果回复 |
+| 自动发现已注册命令为工具 | 未移植，且**默认不暴露任何命令**；新增显式 opt-in `command.Definition.Tool` 命令工具与插件工具提供者（`plugin.Context.AITools`，#435），同时校验命令与工具权限，`tools.allowed`/`tools.permissions` 兼容 |
 | 图片/多模态附件 | 支持事件图片/音频/文件引用与工具多模态结果（仅引用/hash，大小/类型限制，Provider 按能力编码或返回可操作 unsupported；不提供上传 UI/任意媒体转码） |
 | `/ai reset|undo|retry|stop|summary|stats|memory` | `reset/undo/retry/stop/summary` 已支持（权限/审计/原子语义见 §4.2）；`/ai memory` 全局记忆与 `/ai stats` 未移植（`/ai status`/`/ai policy usage`/指标提供统计）；记忆是会话级，非跨会话个人记忆图 |
 | RBAC/审批（v1 工具策略） | 改为权限串 `ai.use` / `ai.tool.<server>.<tool>` + 每轮检查 |
@@ -912,9 +989,11 @@ result, err := kb.Import(ctx, data)
 | 多模态请求报 unsupported/too large | 确认 Provider 能力矩阵支持该分片类型与 tool result 非文本；检查 `multimodal` 大小/数量限制、MIME 允许列表与 `media_hash`/URL 是否可编码；不支持的 audio/structured 等会在请求前失败 |
 | 429/5xx 后是否重试 | 仅瞬态错误按 `retry` 有界重试并尊重 `Retry-After`；非瞬态不重试，`fallback` 仅在 primary 瞬态耗尽后使用；流式已输出部分内容不重试 |
 | 流式工具调用/推理 | OpenAI 需 `stream_tool_calls: true` 才发出工具参数增量（最终 `ToolCalls` 始终完整）；推理增量不展示到平台；Anthropic 截断流返回协议错误不会执行工具 |
-| `/ai tools` 为空 | `mcp.servers` 是否配置；初始化/列表失败日志（已脱敏）；`allow_tools`/`deny_tools`/`tools.allowed` 是否过滤掉；stdio 检查 `command`/`cwd`/`env_allowlist` 与子进程 stderr |
+| `/ai tools` 为空或工具缺失 | 配置 `mcp.servers`、启用 `kb_search`、通过 `plugin.Context.AITools` 注册插件工具，或给命令设置 `Definition.Tool`（显式 opt-in；默认不暴露任何命令）；检查 `tools.allowed` 白名单与 `allow_tools`/`deny_tools` 是否过滤；MCP 初始化/列表失败日志（已脱敏）；stdio 检查 `command`/`cwd`/`env_allowlist` 与子进程 stderr；插件工具随其插件 Setup/Reload 失败或停用自动移除 |
 | MCP 工具未随服务器更新 | 服务器是否发送 `notifications/tools/list_changed`；Streamable HTTP 是否支持 `GET` SSE（返回 405 视为不支持，需重载或靠重连/下次刷新）；刷新失败日志会保留旧工具定义 |
-| 工具总是被拒绝 | `/ai tools` 查看权限串，确认用户/角色拥有该串；`tools.permissions` 覆盖是否生效 |
+| 工具总是被拒绝 | `/ai tools` 查看权限串，确认用户/角色拥有该串；`tools.permissions` 覆盖是否生效；命令工具需同时具备 `Definition.Permissions`（如 `command:weather` 或 `admin`）与工具权限；审批期间撤销权限/命令停用后点击批准也会被拒绝 |
+| 工具审批无响应/总是被拒绝 | 启用 `builtin/interactions`（否则敏感工具按 fail closed 审计 `approval_unavailable`）；确认点击者与发起用户、会话一致且未超过 `tools.approval.ttl`；每个 token 仅可消费一次；`/ai stop`、插件停用或重启会取消/丢失进程内审批 handler；`tools.approval.fallback` 仅支持 `deny` |
+| 工具超时/并发等待/崩溃 | 检查 `tools.timeout`（默认 30s，最大 5m）、单工具 `Timeout`、`tools.max_concurrency`（默认 4）；handler panic 会被隔离为工具错误并审计；忽略 ctx 永久阻塞的第三方 handler 会返回超时但无法强杀其 goroutine |
 | 知识库查不到 | 文档是否写入（`/ai status` 的 `kb_documents`）；`kb.backend=file` 时目录权限 |
 | `/ai kb stats` 显示 `index_state=missing/degraded/incompatible/corrupt` | 执行 `/ai kb reindex` 从文档重建；若为 `incompatible` 检查是否修改了嵌入模型/维度或分块版本；损坏记录不会阻断关键词查询 |
 | 混合查询结果总是关键词（`Fallback=true`） | 查看 `last_fallback_reason`：`embedding_disabled`（provider=none 或离线禁用）、`embedding_unavailable`（端点/超时/密钥）、`embedding_dimension/model`（索引与当前提供方不一致，需 reindex 或恢复配置）、`index_no_vectors`（此前 fallback 摄入，重新摄入或 reindex） |
@@ -938,14 +1017,21 @@ result, err := kb.Import(ctx, data)
 - 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`、
   `builtin/ai/session.go`、`builtin/ai/policy_budget.go`、`builtin/ai/session_runtime.go`、
   `builtin/ai/session_turn.go`、`builtin/ai/session_commands.go`、`builtin/ai/mcp.go`、
-  `builtin/ai/kb.go`、`builtin/ai/redact.go`；插件语义校验钩子
+  `builtin/ai/kb.go`、`builtin/ai/redact.go`、`builtin/ai/tool_exec.go`、
+  `builtin/ai/approval.go`（#435 工具提供者/命令工具/超时并发/审批与审计）；
+  插件工具契约 `ai/plugin_tools.go`、生命周期接线 `plugin/ai_tools.go`、
+  命令工具元数据 `command/tool.go`、引擎执行桥 `engine/command_tool.go`；示例
+  `examples/plugins/aitools`；插件语义校验钩子
   `plugin.Descriptor.ValidateConfig`；框架插件遥测接口 `plugin/stats.go`
 - 历史服务：`builtin/messagelog/history.go`
-- 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog ./plugin ./cmd/remilia ./internal/app`
+- 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog ./plugin ./command ./engine ./builtin/interactions ./examples/plugins/aitools ./cmd/remilia ./internal/app`
   与 `go test -count=1 -race ./cmd/remilia -run 'TestCheckValidatesAIConfig'`
   （会话测试覆盖 schema/保留/损坏隔离/预算限速并发原子性/命令原子/停止取消/
   state 后端 memory/file/sqlite/Redis(env-gated)/encrypted/重启与 reload 回滚/
-  存储故障降级/擦除清理/fuzz/无 goroutine 泄漏；嵌入/OpenAI/Anthropic/重试/SSE/
+  存储故障降级/擦除清理/fuzz/无 goroutine 泄漏；#435 覆盖插件工具 Hub/命名冲突/生命周期
+  回滚与卸载取消、命令 opt-in/schema/严格参数映射/双层权限矩阵/提权拒绝、超时/并发槽位/
+  panic/移除安全错误、审批 token 单次/绑定/TTL/过期/重放/并发/取消/重启/存储故障/审计形状
+  与显式 `REDIS_URL` 跳过；嵌入/OpenAI/Anthropic/重试/SSE/
   MCP 测试只使用 fake、`httptest` 与测试二进制 stdio 子进程，不访问外网；MCP
   契约覆盖 Streamable HTTP/旧版 SSE/stdio、协议版本、分页/游标限制、通知刷新、
   重连、超时/畸形分片与进程清理；Provider 契约矩阵覆盖 Echo/OpenAI/Anthropic 的

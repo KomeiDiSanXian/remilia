@@ -61,6 +61,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		Tenant:   tenant,
 		Platform: platform,
 		Account:  account,
+		Now:      pctx.Now,
 	})
 	pctx.Engine.SetInteractionService(router)
 	// 非 Block：即使本插件不处理（未知 token / 重复投递），其它 matcher 仍可

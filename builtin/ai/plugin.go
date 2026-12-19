@@ -110,6 +110,17 @@ type Plugin struct {
 	mcpWG         sync.WaitGroup
 	mcpRegistryMu sync.Mutex
 	mcpCloseOnce  sync.Once
+
+	// 插件 AI 工具目录、执行限制与审批（#435）。
+	toolHub           *coreai.ToolHub
+	toolTimeout       time.Duration
+	approvalTTL       time.Duration
+	toolSem           chan struct{}
+	toolTimeoutCtx    func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	onToolSlotBlocked func()
+	approvalMu        sync.Mutex
+	approvalTokens    map[string]*approvalToken
+	approvalSeq       uint64
 }
 
 func validateConfigHook(raw map[string]any) error {
@@ -153,7 +164,7 @@ func New() *plugin.Descriptor {
 			{Key: "retry", Type: plugin.ConfigTypeAny, Description: "瞬态错误重试策略 max_attempts/base_delay/max_delay/max_retry_after"},
 			{Key: "multimodal", Type: plugin.ConfigTypeAny, Description: "多模态内容限制 max_parts_per_message/max_text_runes/max_image_bytes/max_audio_bytes/max_file_bytes"},
 			{Key: "fallback", Type: plugin.ConfigTypeAny, Description: "可选 fallback provider（provider/base_url/api_key/api_version/model）"},
-			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单与 permissions 覆盖"},
+			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单、permissions 覆盖、timeout、max_concurrency 与 approval.ttl/fallback（#435）"},
 			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers（streamable_http|sse|stdio、stdio command/args/env/env_allowlist/cwd、headers、reconnect、allow/deny_tools）外部工具服务器"},
 			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
 			{Key: "session", Type: plugin.ConfigTypeAny, Description: "会话记忆/policy：enabled/history_mode/history_limit/max_messages/retention_days/cleanup_interval/max_chats/allowed_models/cost_per_1k_tokens/default_budget_tokens/default_budget_cost/default_rate_limit/rate_window"},
@@ -188,6 +199,10 @@ func setup(pctx *plugin.Context) (any, error) {
 		reasoningEffort: cfg.reasoningEffort,
 		contentLimits:   cfg.contentLimits,
 		tools:           cfg.tools,
+		toolTimeout:     cfg.tools.timeout,
+		approvalTTL:     cfg.tools.approvalTTL,
+		toolSem:         make(chan struct{}, max(1, cfg.tools.maxConcurrency)),
+		approvalTokens:  make(map[string]*approvalToken),
 		timeout:         cfg.timeout,
 		engine:          pctx.Engine,
 		audit:           pctx.Audit,
@@ -205,6 +220,9 @@ func setup(pctx *plugin.Context) (any, error) {
 		p.media = cache.Store
 	} else if store, ok := pctx.Services[plugin.ServiceMedia].(media.Store); ok {
 		p.media = store
+	}
+	if hub, ok := pctx.Services[plugin.ServiceAITools].(*coreai.ToolHub); ok {
+		p.toolHub = hub
 	}
 	if !cfg.enabled {
 		return p, nil
@@ -559,6 +577,12 @@ func (p *Plugin) registerCommands(eng *engine.Engine) {
 			Block().
 			Handle(p.handleCommand)
 	}
+	// 审批 token 的拒绝（过期/错用户/错会话/重放）由交互路由静默处理；
+	// 本观察者在交互路由（-900）之后对属于 AI 工具的 token 做安全审计。
+	eng.On(event.KindInteraction).
+		ID("ai/approval-observe").
+		Priority(-800).
+		Handle(p.observeApprovalInteraction)
 }
 
 func (p *Plugin) handleCommand(c *engine.Context) error {
@@ -626,7 +650,7 @@ func (p *Plugin) handleAdmin(c *engine.Context, args []string) error {
 }
 
 func (p *Plugin) handleStatus(c *engine.Context) error {
-	tools := p.registry.List()
+	tools := p.listTools(c.Event().Kind)
 	var b strings.Builder
 	fmt.Fprintf(&b, "AI 状态\nprovider=%s\nmodel=%s\nstream=%t（平台支持=%t）\n",
 		p.providerName, p.currentModel(), p.stream, p.streamSupported)
@@ -657,16 +681,19 @@ func (p *Plugin) handleStatus(c *engine.Context) error {
 }
 
 func (p *Plugin) handleTools(c *engine.Context) error {
-	tools := p.registry.List()
+	tools := p.listTools(c.Event().Kind)
 	if len(tools) == 0 {
-		return p.replyText(c, "未发现任何工具。配置 mcp.servers 或启用 kb_search。")
+		return p.replyText(c, "未发现任何工具。配置 mcp.servers、启用 kb_search 或由插件/命令显式暴露工具。")
 	}
 	var b strings.Builder
 	b.WriteString("可用工具：")
 	for _, tool := range tools {
 		fmt.Fprintf(&b, "\n%s  permission=%s", tool.Name, tool.Permission)
+		if tool.RequiresApproval {
+			b.WriteString(" approval=required")
+		}
 		if tool.Description != "" {
-			fmt.Fprintf(&b, "\n  %s", tool.Description)
+			fmt.Fprintf(&b, "\n  %s", p.redact(tool.Description))
 		}
 	}
 	return p.replyText(c, b.String())

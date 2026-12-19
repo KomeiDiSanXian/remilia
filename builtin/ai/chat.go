@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
@@ -244,24 +243,29 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 }
 
 func (p *Plugin) auditTool(c *engine.Context, call coreai.ToolCall, status string, execErr error) {
-	if p.audit == nil {
+	if p == nil || p.audit == nil || c == nil {
 		return
 	}
-	ev := c.Event()
-	meta := map[string]any{"tool": p.redact(call.Name), "status": status}
-	if execErr != nil {
-		meta["error"] = p.redactError(execErr)
+	p.auditToolForEvent(c.Event(), call.Name, status, execErr)
+}
+
+// auditToolForEvent 写入 ai.tool 审计记录（#435）：只包含工具名、状态与可选的
+// 脱敏错误文本，绝不记录参数/提示词/密钥；名称与错误均截断并脱敏。
+func (p *Plugin) auditToolForEvent(ev event.Event, name, status string, execErr error) {
+	if p == nil || p.audit == nil {
+		return
 	}
-	now := time.Now()
-	if p.now != nil {
-		now = p.now()
+	safeName := truncateRunes(p.redact(name), 128)
+	meta := map[string]any{"tool": safeName, "status": status}
+	if execErr != nil {
+		meta["error"] = truncateRunes(p.redactError(execErr), 512)
 	}
 	p.audit(plugin.AuditRecord{
-		Time:    now.UTC(),
+		Time:    p.nowTime().UTC(),
 		UserID:  ev.Sender.ID,
 		ChatID:  ev.Chat.ID,
 		Action:  "ai.tool",
-		Content: call.Name,
+		Content: safeName,
 		Account: ev.AccountRef().Key(),
 		Meta:    meta,
 	})

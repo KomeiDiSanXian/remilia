@@ -32,6 +32,15 @@ const (
 	defaultSystemPromptMax  = 4000
 	maxMCPArgs              = 128
 
+	// 工具执行限制与审批默认值/边界（#435）。
+	defaultToolTimeout        = 30 * time.Second
+	maxToolTimeout            = 5 * time.Minute
+	defaultToolMaxConcurrency = 4
+	maxToolMaxConcurrency     = 64
+	defaultToolApprovalTTL    = 5 * time.Minute
+	maxToolApprovalTTL        = time.Hour
+	approvalFallbackDeny      = "deny"
+
 	// MCP 重连默认值与边界（#437）。
 	defaultMCPReconnectAttempts = 3
 	defaultMCPReconnectBase     = 100 * time.Millisecond
@@ -179,8 +188,21 @@ func defaultRetryConfig() retryConfig {
 }
 
 type toolsConfig struct {
-	allowed     []string
-	permissions map[string]string
+	allowed          []string
+	permissions      map[string]string
+	timeout          time.Duration
+	maxConcurrency   int
+	approvalTTL      time.Duration
+	approvalFallback string
+}
+
+func defaultToolsConfig() toolsConfig {
+	return toolsConfig{
+		timeout:          defaultToolTimeout,
+		maxConcurrency:   defaultToolMaxConcurrency,
+		approvalTTL:      defaultToolApprovalTTL,
+		approvalFallback: approvalFallbackDeny,
+	}
 }
 
 type mcpConfig struct {
@@ -323,6 +345,7 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		stream:        true,
 		contentLimits: coreai.DefaultContentLimits(),
 		retry:         defaultRetryConfig(),
+		tools:         defaultToolsConfig(),
 		kb:            defaultKBConfig(),
 		session:       defaultSessionConfig(),
 	}
@@ -770,7 +793,7 @@ func (c pluginConfig) toolPermission(name, fallback string) string {
 }
 
 func parseTools(raw any) (toolsConfig, error) {
-	var out toolsConfig
+	out := defaultToolsConfig()
 	if raw == nil {
 		return out, nil
 	}
@@ -780,9 +803,9 @@ func parseTools(raw any) (toolsConfig, error) {
 	}
 	for key := range values {
 		switch key {
-		case "allowed", "permissions":
+		case "allowed", "permissions", "timeout", "max_concurrency", "approval":
 		default:
-			return out, fmt.Errorf("ai: tools has unknown key %q (want allowed|permissions)", key)
+			return out, fmt.Errorf("ai: tools has unknown key %q (want allowed|permissions|timeout|max_concurrency|approval)", key)
 		}
 	}
 	var err error
@@ -791,6 +814,56 @@ func parseTools(raw any) (toolsConfig, error) {
 	}
 	if out.permissions, err = stringMap(values["permissions"]); err != nil {
 		return out, fmt.Errorf("ai: tools.permissions: %w", err)
+	}
+	if rawTimeout, ok := values["timeout"]; ok && rawTimeout != nil {
+		out.timeout, err = durationValue(rawTimeout)
+		if err != nil {
+			return out, fmt.Errorf("ai: tools.timeout: %w", err)
+		}
+	}
+	if out.timeout <= 0 || out.timeout > maxToolTimeout {
+		return out, fmt.Errorf("ai: tools.timeout must be in (0, %s], got %s", maxToolTimeout, out.timeout)
+	}
+	if out.maxConcurrency, err = optionalIntValue(values["max_concurrency"], "max_concurrency", out.maxConcurrency); err != nil {
+		return out, fmt.Errorf("ai: tools.max_concurrency: %w", err)
+	}
+	if out.maxConcurrency < 1 || out.maxConcurrency > maxToolMaxConcurrency {
+		return out, fmt.Errorf("ai: tools.max_concurrency must be in [1, %d], got %d", maxToolMaxConcurrency, out.maxConcurrency)
+	}
+	if rawApproval, ok := values["approval"]; ok && rawApproval != nil {
+		approval, ok := rawApproval.(map[string]any)
+		if !ok {
+			return out, fmt.Errorf("ai: tools.approval must be a map, got %T", rawApproval)
+		}
+		for key := range approval {
+			switch key {
+			case "ttl", "fallback":
+			default:
+				return out, fmt.Errorf("ai: tools.approval has unknown key %q (want ttl|fallback)", key)
+			}
+		}
+		if rawTTL, ok := approval["ttl"]; ok && rawTTL != nil {
+			out.approvalTTL, err = durationValue(rawTTL)
+			if err != nil {
+				return out, fmt.Errorf("ai: tools.approval.ttl: %w", err)
+			}
+		}
+		if rawFallback, ok := approval["fallback"]; ok && rawFallback != nil {
+			fallback, err := stringValue(rawFallback)
+			if err != nil {
+				return out, fmt.Errorf("ai: tools.approval.fallback: %w", err)
+			}
+			out.approvalFallback = strings.ToLower(fallback)
+		}
+	}
+	if out.approvalTTL <= 0 || out.approvalTTL > maxToolApprovalTTL {
+		return out, fmt.Errorf("ai: tools.approval.ttl must be in (0, %s], got %s", maxToolApprovalTTL, out.approvalTTL)
+	}
+	if out.approvalFallback == "" {
+		out.approvalFallback = approvalFallbackDeny
+	}
+	if out.approvalFallback != approvalFallbackDeny {
+		return out, fmt.Errorf("ai: tools.approval.fallback must be %q (sensitive tools fail closed without interaction tokens), got %q", approvalFallbackDeny, out.approvalFallback)
 	}
 	return out, nil
 }

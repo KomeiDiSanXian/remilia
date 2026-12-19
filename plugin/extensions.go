@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
 
@@ -789,6 +790,9 @@ type extensionSession struct {
 	addedChecks  map[string]bool
 	routes       map[string]adminRouteRegistration
 	addedRoutes  map[string]bool
+	// aiTools/aiAddedTools 暂存当前生命周期会话的 AI 工具（#435）。
+	aiTools      map[string]coreai.ToolRegistration
+	aiAddedTools map[string]bool
 }
 
 func extensionOwnerKey(hostID uint64, name string) string {
@@ -838,6 +842,8 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 		addedChecks:  make(map[string]bool),
 		routes:       make(map[string]adminRouteRegistration),
 		addedRoutes:  make(map[string]bool),
+		aiTools:      make(map[string]coreai.ToolRegistration),
+		aiAddedTools: make(map[string]bool),
 	}
 	if inherit {
 		if prev := h.extensions.ownerSnapshot(key); prev != nil {
@@ -852,6 +858,11 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 			if prev.health != nil {
 				copyHealth := *prev.health
 				s.health = &copyHealth
+			}
+		}
+		if h.aiTools != nil {
+			for _, reg := range h.aiTools.OwnerTools(key) {
+				s.aiTools[reg.Tool.Name] = reg
 			}
 		}
 	}
@@ -1032,7 +1043,23 @@ func (s *extensionSession) commit() error {
 		health := *s.health
 		owner.health = &health
 	}
+	var prevTools []coreai.ToolRegistration
+	hasHub := s.host != nil && s.host.aiTools != nil
+	if hasHub {
+		prevTools = s.host.aiTools.OwnerTools(s.ownerKey)
+		if err := s.publishAIToolsLocked(); err != nil {
+			return err
+		}
+	}
 	if err := s.registry.publish(owner); err != nil {
+		if hasHub {
+			// 扩展发布失败回滚刚发布的插件工具，保留旧会话工具集合。
+			if len(prevTools) == 0 {
+				s.host.aiTools.RemoveOwner(s.ownerKey)
+			} else {
+				_ = s.host.aiTools.ReplaceOwner(s.ownerKey, prevTools)
+			}
+		}
 		return err
 	}
 	s.committed = true
@@ -1052,6 +1079,9 @@ func (s *extensionSession) close(remove bool) {
 	s.mu.Unlock()
 	if remove && wasCommitted {
 		s.registry.removeOwner(key, id)
+		if s.host != nil && s.host.aiTools != nil {
+			s.host.aiTools.RemoveOwner(key)
+		}
 	}
 }
 

@@ -25,6 +25,11 @@ const (
 	ServiceInteractions = "interactions"
 	// ServiceScheduler 是调度器默认配置与声明式作业定义（scheduler.ServiceConfig，#431）。
 	ServiceScheduler = "scheduler"
+	// ServiceAITools 是当前 Host 的插件 AI 工具目录（*ai.ToolHub，#435）。
+	//
+	// Host 自动注入并共享给同 Host 的插件；插件通过 Context.AITools 注册/
+	// 注销工具，builtin/ai 通过 Context.Services[ServiceAITools] 读取并使用。
+	ServiceAITools = "ai.tools"
 )
 
 // VersionInfo 是运行期版本信息，由分发版入口注入到
