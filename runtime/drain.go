@@ -231,7 +231,13 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 		r.drainFinished = r.cfg.Primitives.Now()
 	}
 	phase := r.phase
+	lifetimeCancel := r.lifetimeCancel
 	r.mu.Unlock()
+	if phase == DrainPhaseDrained && lifetimeCancel != nil {
+		// Drain 成功完成才取消运行期 lifetime；未完成/可重试的 drain 仍保留
+		// outbox/lifecycle 以便继续排空或恢复（#534）。
+		lifetimeCancel()
+	}
 	res.Phase = phase
 	res.SpoolPending, res.OutboxPending = r.drainProgress()
 	return r.finishDrainResult(res, started), nil

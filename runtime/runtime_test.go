@@ -609,17 +609,19 @@ func TestRuntimeStopIdempotent(t *testing.T) {
 }
 
 type starterOutbox struct {
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	epoch   uint64
+	mu       sync.Mutex
+	started  bool
+	closed   bool
+	epoch    uint64
+	startCtx context.Context
 }
 
 func (s *starterOutbox) Enqueue(context.Context, effect.Effect) error { return nil }
-func (s *starterOutbox) Start(context.Context) error {
+func (s *starterOutbox) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.started = true
+	s.startCtx = ctx
 	return nil
 }
 func (s *starterOutbox) SetEpoch(epoch uint64) {
@@ -1188,19 +1190,45 @@ func TestRuntimeSourceRecvErrorMarksNotReady(t *testing.T) {
 	}
 }
 
-// TestRuntimeStartContextCancelDoesNotStopIngestion 覆盖 #267：Start 调用方 ctx
-// 只在启动阶段生效；运行开始后取消调用方 ctx 不能停止 source/dispatch/chat，
-// 事件仍必须被接收并处理，只有显式 Stop 才让 Ready() 变为 false。
-// 旧实现把 sourceCtx/chatCtx 直接派生自调用方 ctx，取消后入口静默停止。
+type activateCtxLifecycle struct {
+	fakeLifecycle
+	mu          sync.Mutex
+	activateCtx context.Context
+}
+
+func (l *activateCtxLifecycle) Activate(ctx context.Context) error {
+	l.mu.Lock()
+	l.activateCtx = ctx
+	l.mu.Unlock()
+	return l.fakeLifecycle.Activate(ctx)
+}
+
+func (l *activateCtxLifecycle) context() context.Context {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.activateCtx
+}
+
+// TestRuntimeStartContextCancelDoesNotStopIngestion 覆盖 #267/#534：Start 调用方
+// ctx 只在启动阶段生效；运行开始后取消调用方 ctx 不能停止 source/dispatch/chat、
+// Starter outbox 或 lifecycle，事件仍必须被接收并处理，只有显式 Stop/Drain 才
+// 取消运行期 lifetime 并让 Ready() 变为 false。
+// 旧实现把 sourceCtx/chatCtx 直接派生自调用方 ctx，且把原始 ctx 传给 outbox
+// Starter 与 Lifecycle.Activate，取消后入口/outbox worker 静默停止而 Ready 仍为 true。
 func TestRuntimeStartContextCancelDoesNotStopIngestion(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	src := mock.NewSource(account)
+	outbox := &starterOutbox{}
+	lifecycle := &activateCtxLifecycle{}
 	handled := make(chan event.Event, 1)
 	rt, err := New(Config{
-		Account: account,
-		Sources: []transport.Source{src},
-		Codec:   testCodec{},
-		Spool:   spool.NewMemory(),
+		Account:     account,
+		Sources:     []transport.Source{src},
+		Codec:       testCodec{},
+		Spool:       spool.NewMemory(),
+		Outbox:      outbox,
+		Lifecycle:   lifecycle,
+		CloseOutbox: true,
 		Handler: HandlerFunc(func(_ context.Context, e event.Event) error {
 			handled <- e
 			return nil
@@ -1218,10 +1246,23 @@ func TestRuntimeStartContextCancelDoesNotStopIngestion(t *testing.T) {
 		defer stopCancel()
 		_ = rt.Stop(stopCtx)
 	})
+	outbox.mu.Lock()
+	outboxStartCtx := outbox.startCtx
+	outbox.mu.Unlock()
+	lifecycleCtx := lifecycle.context()
+	if outboxStartCtx == nil || lifecycleCtx == nil {
+		t.Fatalf("start contexts not captured: outbox=%v lifecycle=%v", outboxStartCtx, lifecycleCtx)
+	}
 	if !rt.Ready() {
 		t.Fatal("runtime should be ready after Start")
 	}
 	cancel()
+	if err := outboxStartCtx.Err(); err != nil {
+		t.Fatalf("outbox Start ctx canceled by caller startup ctx: %v", err)
+	}
+	if err := lifecycleCtx.Err(); err != nil {
+		t.Fatalf("Lifecycle.Activate ctx canceled by caller startup ctx: %v", err)
+	}
 	if !src.Push(transport.Delivery{
 		Receipt: "r-after-start-cancel",
 		Raw:     transport.RawEvent{Payload: []byte("chat-after-cancel")},
@@ -1248,6 +1289,18 @@ func TestRuntimeStartContextCancelDoesNotStopIngestion(t *testing.T) {
 	}
 	if err := rt.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+	if err := outboxStartCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("outbox Start ctx error after Stop = %v, want context.Canceled", err)
+	}
+	if err := lifecycleCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Lifecycle.Activate ctx error after Stop = %v, want context.Canceled", err)
+	}
+	outbox.mu.Lock()
+	closed := outbox.closed
+	outbox.mu.Unlock()
+	if !closed {
+		t.Fatal("outbox was not closed by Stop")
 	}
 	if rt.Ready() {
 		t.Fatal("runtime still reports ready after explicit Stop")

@@ -38,6 +38,9 @@ const (
 	// spoolQuotaBackoffMin/Max 是 spool 配额背压的重试退避区间（#351）。
 	spoolQuotaBackoffMin = 10 * time.Millisecond
 	spoolQuotaBackoffMax = 500 * time.Millisecond
+	// dedupClaimBackoffMin/Max 是 Dedup.Claim 后端失败时的重试退避区间（#534）。
+	dedupClaimBackoffMin = 10 * time.Millisecond
+	dedupClaimBackoffMax = 500 * time.Millisecond
 )
 
 // Lifecycle 是插件宿主的生命周期（*plugin.Host 实现）。
@@ -244,7 +247,16 @@ func (h *queueWaitHistogram) snapshot() (uint64, float64, []uint64) {
 type Runtime struct {
 	cfg Config
 
-	mu           sync.Mutex
+	mu sync.Mutex
+	// lifetimeCtx 是运行期生命周期上下文：从 Start 调用方 ctx 派生但不继承
+	// 其取消/超时（#267、#534），只有显式 Stop/Drain 完成才取消。Starter
+	// outbox 与 Lifecycle.Activate 必须绑定它，而不是启动调用方 ctx。
+	lifetimeCtx    context.Context
+	lifetimeCancel context.CancelFunc
+	// stopCtx 只用于中止可重试的阻塞操作（如 dedup claim 重试），在 Stop 开始
+	// 时立即取消；Drain 不取消它，以便后端恢复后继续处理或重试（#534）。
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
 	sourceCtx    context.Context
 	sourceCancel context.CancelFunc
 	chatCtx      context.Context
@@ -284,6 +296,9 @@ type Runtime struct {
 	acker transport.InteractionAcker
 	// ackTimeoutCtx 构造单次 ACK 超时 context；测试可注入可控实现。
 	ackTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	// dedupRetryWait 等待 claim 重试退避；返回错误表示运行期生命周期结束（#534）。
+	// 测试可注入可控屏障/虚拟时钟，生产默认使用 timer。
+	dedupRetryWait func(context.Context, time.Duration) error
 
 	// drainMu 串行化 Drain 调用，允许 ctx 超时后重试同一次 drain（#236）。
 	drainMu sync.Mutex
@@ -299,7 +314,8 @@ type Runtime struct {
 
 // New 校验配置并创建 Runtime。
 type runtimeHooks struct {
-	ackTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	ackTimeoutCtx  func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	dedupRetryWait func(context.Context, time.Duration) error
 }
 
 func New(cfg Config) (*Runtime, error) {
@@ -360,12 +376,22 @@ func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 	if ackTimeoutCtx == nil {
 		ackTimeoutCtx = context.WithTimeout
 	}
+	dedupRetryWait := hooks.dedupRetryWait
+	if dedupRetryWait == nil {
+		dedupRetryWait = waitDedupClaimRetry
+	}
 	fence := cfg.Fence
 	if fence == nil {
 		fence = NewLeaseFence()
 		fence.SetLease("local", cfg.Epoch)
 	}
-	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg), ackTimeoutCtx: ackTimeoutCtx, fence: fence}
+	r := &Runtime{
+		cfg:            cfg,
+		acker:          resolveInteractionAcker(cfg),
+		ackTimeoutCtx:  ackTimeoutCtx,
+		dedupRetryWait: dedupRetryWait,
+		fence:          fence,
+	}
 	r.epoch.Store(cfg.Epoch)
 	return r, nil
 }
@@ -828,11 +854,15 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.drainFinished = time.Time{}
 	r.drainErr = ""
 	r.dispatchClosed = false
-	// #267：运行期 source/dispatch/chat 使用独立于 Start 调用方 ctx 的生命周期，
-	// 调用方取消 ctx 不会停止入口或排空队列；只有显式 Stop/Drain 才取消它们。
+	// #267/#534：运行期 source/dispatch/chat、outbox Starter 与 lifecycle Active
+	// 使用独立于 Start 调用方 ctx 的生命周期：调用方取消启动 ctx 不会停止入口、
+	// 队列或 outbox worker；只有显式 Stop（或 Drain 完成）才取消 runtime lifetime。
 	lifetime := context.WithoutCancel(ctx)
-	r.sourceCtx, r.sourceCancel = context.WithCancel(lifetime)
-	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(lifetime, r))
+	r.lifetimeCtx, r.lifetimeCancel = context.WithCancel(lifetime)
+	r.stopCtx, r.stopCancel = context.WithCancel(r.lifetimeCtx)
+	r.sourceCtx, r.sourceCancel = context.WithCancel(r.lifetimeCtx)
+	r.chatCtx, r.chatCancel = context.WithCancel(engine.WithEmitter(r.lifetimeCtx, r))
+	lifetimeCtx := r.lifetimeCtx
 	r.dispatch = make(chan dispatchItem, r.cfg.DispatchQueueSize)
 	r.chats = NewChatRunnerSetWithOptions(r.chatCtx, r.wrapHandler(), ChatRunnerOptions{
 		Workers:           r.cfg.ChatWorkers,
@@ -865,14 +895,14 @@ func (r *Runtime) Start(ctx context.Context) error {
 		if setter, ok := r.cfg.Outbox.(effect.EpochSetter); ok {
 			setter.SetEpoch(r.Epoch())
 		}
-		if err := starter.Start(ctx); err != nil {
+		if err := starter.Start(lifetimeCtx); err != nil {
 			r.cleanupStart()
 			return fmt.Errorf("runtime: start outbox: %w", err)
 		}
 	}
 	r.effectsReady.Store(true)
 	if r.cfg.Lifecycle != nil {
-		if err := r.cfg.Lifecycle.Activate(ctx); err != nil {
+		if err := r.cfg.Lifecycle.Activate(lifetimeCtx); err != nil {
 			r.cleanupStart()
 			return fmt.Errorf("runtime: activate lifecycle: %w", err)
 		}
@@ -898,7 +928,12 @@ func (r *Runtime) Start(ctx context.Context) error {
 func (r *Runtime) cleanupStart() {
 	r.mu.Lock()
 	r.stopping = true
+	lifetimeCancel := r.lifetimeCancel
+	stopCancel := r.stopCancel
 	r.mu.Unlock()
+	if stopCancel != nil {
+		stopCancel()
+	}
 	sourcesDone := r.stopSources()
 	r.mu.Lock()
 	var dispatch chan dispatchItem
@@ -917,6 +952,9 @@ func (r *Runtime) cleanupStart() {
 	}
 	// chat 队列排空后才禁用效果，保证残余 handler 的 Emit 不会静默失败（#262）。
 	r.effectsReady.Store(false)
+	if lifetimeCancel != nil {
+		lifetimeCancel()
+	}
 	if r.chatCancel != nil {
 		r.chatCancel()
 	}
@@ -1064,11 +1102,18 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	}
 	r.stopped = true
 	sourceCancel := r.sourceCancel
+	lifetimeCancel := r.lifetimeCancel
+	stopCancel := r.stopCancel
 	chatCancel := r.chatCancel
 	chats := r.chats
 	dispatch := r.closeDispatchLocked()
 	r.mu.Unlock()
 
+	if stopCancel != nil {
+		// 立即中止阻塞中的 claim 重试，避免 Stop 永远等待 dispatchWG；条目留在
+		// spool pending 供下次启动重放（#534）。
+		stopCancel()
+	}
 	if sourceCancel != nil {
 		sourceCancel()
 	}
@@ -1081,8 +1126,11 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if chats != nil {
 		closeErr = chats.Close(ctx)
 	}
-	// 队列排空后再禁用效果，随后才关闭 outbox（#262）。
+	// 队列排空后再禁用效果，随后取消 runtime lifetime 并关闭 outbox（#262、#534）。
 	r.effectsReady.Store(false)
+	if lifetimeCancel != nil {
+		lifetimeCancel()
+	}
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
 		if err := r.cfg.Outbox.Close(ctx); err != nil && closeErr == nil {
 			closeErr = err
@@ -1247,11 +1295,17 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 		}
 	}
 	if r.cfg.Dedup != nil {
-		ok, err := r.cfg.Dedup.Claim(ctx, state.ClaimKey(string(item.stored.Receipt), r.epoch.Load()), r.cfg.ClaimTTL)
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "dedup claim")
-			r.report(fmt.Errorf("runtime: dedup claim: %w", err))
+		claimCtx, cancelClaim := context.WithCancel(ctx)
+		stopLink := func() bool { return false }
+		if r.stopCtx != nil {
+			stopLink = context.AfterFunc(r.stopCtx, cancelClaim)
+		}
+		ok, stopped := r.claimDedup(claimCtx, state.ClaimKey(string(item.stored.Receipt), r.epoch.Load()))
+		stopLink()
+		cancelClaim()
+		if stopped {
+			// 运行期停止导致 claim 重试中止：不调用 handler、不 commit spool，
+			// 记录保持 pending，下一次启动重放时继续处理（#534）。
 			return
 		}
 		if !ok {
@@ -1287,6 +1341,54 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			r.interactive.Add(1)
 		} else {
 			r.bulk.Add(1)
+		}
+	}
+}
+
+// waitDedupClaimRetry 是默认的 dedup claim 重试退避等待（#534）。
+func waitDedupClaimRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// claimDedup 在 Dedup.Claim 后端失败时按退避重试，避免 delivery 被静默消费。
+//
+// 返回 stopped=true 表示运行期生命周期结束、重试被取消；此时既不调用
+// handler 也不提交 spool，delivery 保持可重放。claim 成功（首次或去重）时
+// stopped=false 且 ok 为 Claim 的结果。
+func (r *Runtime) claimDedup(ctx context.Context, key string) (ok, stopped bool) {
+	wait := r.dedupRetryWait
+	if wait == nil {
+		wait = waitDedupClaimRetry
+	}
+	delay := dedupClaimBackoffMin
+	reported := false
+	for {
+		claimed, err := r.cfg.Dedup.Claim(ctx, key, r.cfg.ClaimTTL)
+		if err == nil {
+			return claimed, false
+		}
+		if ctx.Err() != nil {
+			return false, true
+		}
+		if !reported {
+			reported = true
+			r.report(fmt.Errorf("runtime: dedup claim: %w", err))
+		}
+		if waitErr := wait(ctx, delay); waitErr != nil {
+			return false, true
+		}
+		if delay < dedupClaimBackoffMax {
+			delay *= 2
+			if delay > dedupClaimBackoffMax {
+				delay = dedupClaimBackoffMax
+			}
 		}
 	}
 }
