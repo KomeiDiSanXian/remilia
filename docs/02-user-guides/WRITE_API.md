@@ -73,6 +73,9 @@ admin:
 | POST | `/api/v1/plugins/{name}/disable?account=t/p/a` | operator | 停用并移除 matcher |
 | POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消多步会话 |
 | POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
+| GET | `/api/v1/jobs/{tenant}/{platform}/{account}/list` | viewer | 列出账号 scheduler/job 任务状态（含持久化记录，#431） |
+| GET | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}/status` | viewer | 查看任务状态（`next`/`missed_policy` 等，#431） |
+| GET | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}/history?limit=N` | viewer | 查询持久化历史，默认 20、上限 500，受 retention 约束（#431） |
 | POST | `/api/v1/config/reload` | owner | 重新读取并应用配置文件（行为不变） |
 | PUT | `/api/v1/config` | owner | 校验并原子持久化完整配置，应用热加载子集并报告 `restart_required`（#452） |
 
@@ -90,6 +93,7 @@ admin:
   `.../jobs/default/onebot/10001/reminder/tick/run` 表示任务 `reminder/tick`。
 - `cancel` 只移除调度并标记 `removed/canceled`，不会中断正在执行的那一次任务
   （与 `scheduler.Remove` 的语义一致）。
+- 读接口路径尾部为 `list`/`status`/`history` 动作；`history` 的 `limit` 超过 500 会被钳制并在响应 `retention.max_returned` 说明。任务 run/cancel 优先作用于 `jobs` 插件管理的后台作业，其次 scheduler 任务。持久化 schema、missed policy、cluster-singleton epoch fencing 与指标见 [持久化调度器与作业](../04-operations/SCHEDULER.md)。
 
 ### 状态码
 

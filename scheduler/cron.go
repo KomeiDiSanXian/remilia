@@ -2,9 +2,11 @@ package scheduler
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 // cronHorizonYears 是 Next 搜索下一次触发时间的上限。
@@ -13,22 +15,49 @@ import (
 // AddCron 会返回错误而不是静默注册一个永不执行的任务。
 const cronHorizonYears = 5
 
-// Cron 是解析后的 5 段 cron 表达式（分 时 日 月 周）。
+// MaxCronJitter 是允许配置的最大 jitter 偏移（24 小时）。
+const MaxCronJitter = 24 * time.Hour
+
+// CronOptions 是扩展 cron 解析选项（#431）。
+type CronOptions struct {
+	// Timezone 是 IANA 时区名（如 Asia/Shanghai、America/New_York）；空值沿用
+	// 表达式所在时间的时区（向后兼容 5 段 cron）。
+	Timezone string
+	// Jitter 是触发时间偏移上限；0 表示不抖动。偏移是 [0, Jitter] 内由表达式、
+	// 触发时间与 JitterSeed 决定的确定性值，便于测试与回放。
+	Jitter time.Duration
+	// JitterSeed 是 jitter 哈希种子；相同表达式/触发时间/种子得到相同偏移。
+	JitterSeed uint64
+}
+
+// Cron 是解析后的 cron 表达式。
 //
-// 支持 *、n、a-b、*/n、a-b/n、逗号列表以及 a/n（等价于 a-最大值/n）。
-// 周日既可写 0 也可写 7。日（day-of-month）与周（day-of-week）同时受限时
-// 采用 Vixie cron 的“或”语义：两者任一匹配即触发。
+// 支持：
+//   - 标准 5 段（分 时 日 月 周）；
+//   - 可选 6 段（秒 分 时 日 月 周）；
+//   - 命名描述符 @yearly/@annually/@monthly/@weekly/@daily/@midnight/@hourly；
+//   - 前缀 CRON_TZ=<IANA> 或 TZ=<IANA>，或通过 CronOptions.Timezone 指定；
+//   - *、n、a-b、*/n、a-b/n、逗号列表以及 a/n；周日可写 0 或 7。
+//
+// 日（day-of-month）与周（day-of-week）同时受限时采用 Vixie cron 的“或”语义。
+// DST 语义（#431）：
+//   - 春季跳变造成的不存在本地时间（gap）会被跳过，不会在跳变后补跑；
+//   - 秋季回拨造成的重复本地时间（fold）会在两个绝对时刻各触发一次。
+//     这是按绝对时间线枚举的确定性结果，跨平台由内嵌 IANA 时区库保证一致。
 type Cron struct {
-	expr string
-
-	minute uint64
-	hour   uint64
-	dom    uint64
-	month  uint64
-	dow    uint64
-
-	domStar bool
-	dowStar bool
+	expr       string
+	hasSeconds bool
+	second     uint64
+	minute     uint64
+	hour       uint64
+	dom        uint64
+	month      uint64
+	dow        uint64
+	domStar    bool
+	dowStar    bool
+	loc        *time.Location
+	jitter     time.Duration
+	jitterSeed uint64
 }
 
 type cronField struct {
@@ -36,7 +65,8 @@ type cronField struct {
 	star bool
 }
 
-var cronFieldNames = [...]string{
+var cronSecondFieldNames = [...]string{
+	"second",
 	"minute",
 	"hour",
 	"day of month",
@@ -44,29 +74,146 @@ var cronFieldNames = [...]string{
 	"day of week",
 }
 
-// ParseCron 解析标准 5 段 cron 表达式。
+var cronDescriptors = map[string]string{
+	"@yearly":   "0 0 0 1 1 *",
+	"@annually": "0 0 0 1 1 *",
+	"@monthly":  "0 0 0 1 * *",
+	"@weekly":   "0 0 0 * * 0",
+	"@daily":    "0 0 0 * * *",
+	"@midnight": "0 0 0 * * *",
+	"@hourly":   "0 0 * * * *",
+}
+
+// ParseCron 解析 5 段/6 段 cron 表达式或命名描述符。
 func ParseCron(expr string) (*Cron, error) {
+	return ParseCronWithOptions(expr, CronOptions{})
+}
+
+// ParseCronWithOptions 解析 cron 表达式并应用时区/jitter 选项。
+func ParseCronWithOptions(expr string, opts CronOptions) (*Cron, error) {
+	if opts.Jitter < 0 {
+		return nil, fmt.Errorf("scheduler: cron %q: jitter %s must not be negative", expr, opts.Jitter)
+	}
+	if opts.Jitter > MaxCronJitter {
+		return nil, fmt.Errorf("scheduler: cron %q: jitter %s exceeds maximum %s", expr, opts.Jitter, MaxCronJitter)
+	}
+	var loc *time.Location
+	if strings.TrimSpace(opts.Timezone) != "" {
+		var err error
+		loc, err = LoadCronLocation(strings.TrimSpace(opts.Timezone))
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: cron %q: %w", expr, err)
+		}
+	}
+
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, fmt.Errorf("scheduler: cron %q: expected 5 fields (minute hour day-of-month month day-of-week), got 0", expr)
+	}
+	if strings.HasPrefix(trimmed, "@") {
+		token, rest, _ := strings.Cut(trimmed, " ")
+		canonical, ok := cronDescriptors[strings.ToLower(token)]
+		if !ok {
+			return nil, fmt.Errorf("scheduler: cron %q: unknown descriptor %q", expr, token)
+		}
+		if strings.TrimSpace(rest) != "" {
+			return nil, fmt.Errorf("scheduler: cron %q: unexpected fields after descriptor %q", expr, token)
+		}
+		c, err := parseCronFields(canonical, strings.ToLower(token), loc, opts)
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
+
+	fields := strings.Fields(trimmed)
+	normalized := strings.Join(fields, " ")
+	if len(fields) > 0 {
+		if tz, ok := cronTimezonePrefix(fields[0]); ok {
+			if tz == "" {
+				return nil, fmt.Errorf("scheduler: cron %q: timezone prefix requires an IANA timezone name", expr)
+			}
+			parsed, err := LoadCronLocation(tz)
+			if err != nil {
+				return nil, fmt.Errorf("scheduler: cron %q: %w", expr, err)
+			}
+			loc = parsed
+			fields = fields[1:]
+			normalized = strings.Join(fields, " ")
+		}
+	}
+	if len(fields) != 5 && len(fields) != 6 {
+		return nil, fmt.Errorf("scheduler: cron %q: expected 5 fields (minute hour day-of-month month day-of-week) or 6 fields with seconds, got %d", expr, len(fields))
+	}
+	return parseCronFields(strings.Join(fields, " "), normalized, loc, opts)
+}
+
+func cronTimezonePrefix(token string) (string, bool) {
+	for _, prefix := range []string{"CRON_TZ=", "TZ="} {
+		if after, ok := strings.CutPrefix(token, prefix); ok {
+			return strings.TrimSpace(after), true
+		}
+	}
+	return "", false
+}
+
+// LoadCronLocation 校验并加载 IANA 时区名。
+func LoadCronLocation(name string) (*time.Location, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("timezone is empty")
+	}
+	if strings.EqualFold(name, "Local") {
+		return nil, fmt.Errorf("timezone %q is not an IANA timezone", name)
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("invalid IANA timezone %q: %w", name, err)
+	}
+	return loc, nil
+}
+
+func parseCronFields(expr, normalized string, loc *time.Location, opts CronOptions) (*Cron, error) {
 	fields := strings.Fields(expr)
-	if len(fields) != 5 {
-		return nil, fmt.Errorf("scheduler: cron %q: expected 5 fields (minute hour day-of-month month day-of-week), got %d", expr, len(fields))
+	c := &Cron{
+		expr:       normalized,
+		loc:        loc,
+		jitter:     opts.Jitter,
+		jitterSeed: opts.JitterSeed,
 	}
-	minute, err := parseCronField(fields[0], cronFieldNames[0], 0, 59, nil)
+	if len(fields) == 6 {
+		c.hasSeconds = true
+		second, err := parseCronField(fields[0], cronSecondFieldNames[0], 0, 59, nil)
+		if err != nil {
+			return nil, cronFieldError(normalized, 1, cronSecondFieldNames[0], err)
+		}
+		c.second = second.bits
+		fields = fields[1:]
+	} else {
+		c.second = 1
+	}
+	names := cronSecondFieldNames
+	base := 0
+	if c.hasSeconds {
+		base = 1
+	}
+	minute, err := parseCronField(fields[0], names[1], 0, 59, nil)
 	if err != nil {
-		return nil, cronFieldError(expr, 1, cronFieldNames[0], err)
+		return nil, cronFieldError(normalized, base+1, names[1], err)
 	}
-	hour, err := parseCronField(fields[1], cronFieldNames[1], 0, 23, nil)
+	hour, err := parseCronField(fields[1], names[2], 0, 23, nil)
 	if err != nil {
-		return nil, cronFieldError(expr, 2, cronFieldNames[1], err)
+		return nil, cronFieldError(normalized, base+2, names[2], err)
 	}
-	dom, err := parseCronField(fields[2], cronFieldNames[2], 1, 31, nil)
+	dom, err := parseCronField(fields[2], names[3], 1, 31, nil)
 	if err != nil {
-		return nil, cronFieldError(expr, 3, cronFieldNames[2], err)
+		return nil, cronFieldError(normalized, base+3, names[3], err)
 	}
-	month, err := parseCronField(fields[3], cronFieldNames[3], 1, 12, nil)
+	month, err := parseCronField(fields[3], names[4], 1, 12, nil)
 	if err != nil {
-		return nil, cronFieldError(expr, 4, cronFieldNames[3], err)
+		return nil, cronFieldError(normalized, base+4, names[4], err)
 	}
-	dow, err := parseCronField(fields[4], cronFieldNames[4], 0, 7, func(v int) int {
+	dow, err := parseCronField(fields[4], names[5], 0, 7, func(v int) int {
 		// 标准 cron 允许 0 和 7 都表示周日。
 		if v == 7 {
 			return 0
@@ -74,18 +221,16 @@ func ParseCron(expr string) (*Cron, error) {
 		return v
 	})
 	if err != nil {
-		return nil, cronFieldError(expr, 5, cronFieldNames[4], err)
+		return nil, cronFieldError(normalized, base+5, names[5], err)
 	}
-	return &Cron{
-		expr:    strings.Join(fields, " "),
-		minute:  minute.bits,
-		hour:    hour.bits,
-		dom:     dom.bits,
-		month:   month.bits,
-		dow:     dow.bits,
-		domStar: dom.star,
-		dowStar: dow.star,
-	}, nil
+	c.minute = minute.bits
+	c.hour = hour.bits
+	c.dom = dom.bits
+	c.month = month.bits
+	c.dow = dow.bits
+	c.domStar = dom.star
+	c.dowStar = dow.star
+	return c, nil
 }
 
 func cronFieldError(expr string, index int, name string, err error) error {
@@ -189,7 +334,7 @@ func parseCronValue(raw string, min, max int) (int, error) {
 	return value, nil
 }
 
-// Expression 返回原始表达式。
+// Expression 返回规范化后的原始表达式。
 func (c *Cron) Expression() string {
 	if c == nil {
 		return ""
@@ -202,38 +347,234 @@ func (c *Cron) String() string {
 	return c.Expression()
 }
 
-// Next 返回严格晚于 after 的下一次触发时间。
+// HasSeconds 报告表达式是否包含秒字段（6 段或描述符）。
+func (c *Cron) HasSeconds() bool {
+	return c != nil && c.hasSeconds
+}
+
+// Timezone 返回显式指定的时区名；未指定时返回空串。
+func (c *Cron) Timezone() string {
+	if c == nil || c.loc == nil {
+		return ""
+	}
+	return c.loc.String()
+}
+
+// Location 返回显式时区；未指定时为 nil（Next 使用 after 的时区）。
+func (c *Cron) Location() *time.Location {
+	if c == nil {
+		return nil
+	}
+	return c.loc
+}
+
+// Jitter 返回触发偏移上限。
+func (c *Cron) Jitter() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.jitter
+}
+
+// Options 返回解析时使用的时区与 jitter 选项。
+func (c *Cron) Options() CronOptions {
+	if c == nil {
+		return CronOptions{}
+	}
+	return CronOptions{
+		Timezone:   c.Timezone(),
+		Jitter:     c.jitter,
+		JitterSeed: c.jitterSeed,
+	}
+}
+
+// Next 返回严格晚于 after 的下一次触发时间（已应用 jitter）。
 //
-// 计算使用 after 所在的时区；找不到候选时返回零值。结果精确到分钟。
+// 未显式设置时区时沿用 after 所在时区；结果精确到秒（秒级表达式）或分钟。
 func (c *Cron) Next(after time.Time) time.Time {
 	if c == nil {
 		return time.Time{}
 	}
-	loc := after.Location()
-	// 从下一分钟开始找，保证严格晚于 after（同一分钟不重复触发）。
-	t := after.Truncate(time.Minute).Add(time.Minute)
-	limit := t.AddDate(cronHorizonYears, 0, 0)
-	for !t.After(limit) {
-		if c.month&(uint64(1)<<uint(t.Month())) == 0 {
-			t = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc).AddDate(0, 1, 0)
-			continue
+	loc := c.loc
+	if loc == nil {
+		loc = after.Location()
+		if loc == nil {
+			loc = time.UTC
 		}
-		if !c.matchesDay(t) {
-			t = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1)
-			continue
-		}
-		if c.hour&(uint64(1)<<uint(t.Hour())) == 0 {
-			// 当前小时不匹配，跳到下一小时整点。
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, loc)
-			continue
-		}
-		if c.minute&(uint64(1)<<uint(t.Minute())) == 0 {
-			t = t.Add(time.Minute)
-			continue
-		}
-		return t
 	}
-	return time.Time{}
+	base := c.nextBase(after, loc)
+	if base.IsZero() {
+		return time.Time{}
+	}
+	if c.jitter > 0 {
+		base = base.Add(c.jitterOffset(base))
+	}
+	return base
+}
+
+// NextBase 返回未应用 jitter 的下一次基础触发时间。
+func (c *Cron) NextBase(after time.Time) time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	loc := c.loc
+	if loc == nil {
+		loc = after.Location()
+		if loc == nil {
+			loc = time.UTC
+		}
+	}
+	return c.nextBase(after, loc)
+}
+
+func (c *Cron) jitterOffset(base time.Time) time.Duration {
+	// FNV-1a 64 of expr + base unix nanos + seed; deterministic and stateless.
+	var h uint64 = 14695981039346656037
+	mix := func(v uint64) {
+		for range 8 {
+			h ^= v & 0xff
+			h *= 1099511628211
+			v >>= 8
+		}
+	}
+	for i := range len(c.expr) {
+		h ^= uint64(c.expr[i])
+		h *= 1099511628211
+	}
+	mix(uint64(base.UnixNano()))
+	mix(c.jitterSeed)
+	span := uint64(c.jitter) + 1
+	return time.Duration(h % span)
+}
+
+func (c *Cron) nextBase(after time.Time, loc *time.Location) time.Time {
+	resolution := time.Minute
+	if c.hasSeconds {
+		resolution = time.Second
+	}
+	start := after.Truncate(resolution).Add(resolution)
+	if !start.After(after) {
+		start = start.Add(resolution)
+	}
+	startLocal := start.In(loc)
+	y, mo, d := startLocal.Date()
+	limit := startLocal.AddDate(cronHorizonYears, 0, 0)
+	ly, lmo, ld := limit.Date()
+	limitDate := time.Date(ly, lmo, ld, 0, 0, 0, 0, time.UTC)
+
+	hours := matchingValues(c.hour, 24, 0)
+	minutes := matchingValues(c.minute, 60, 0)
+	seconds := []int{0}
+	if c.hasSeconds {
+		seconds = matchingValues(c.second, 60, 0)
+	}
+	if len(hours) == 0 || len(minutes) == 0 || len(seconds) == 0 {
+		return time.Time{}
+	}
+	firstDate := true
+	for {
+		dateUTC := time.Date(y, mo, d, 0, 0, 0, 0, time.UTC)
+		if dateUTC.After(limitDate) {
+			return time.Time{}
+		}
+		if c.month&(uint64(1)<<uint(mo)) == 0 {
+			next := time.Date(y, mo+1, 1, 0, 0, 0, 0, time.UTC)
+			y, mo, d = next.Date()
+			firstDate = false
+			continue
+		}
+		if !c.matchesDay(dateUTC) {
+			next := dateUTC.AddDate(0, 0, 1)
+			y, mo, d = next.Date()
+			firstDate = false
+			continue
+		}
+		if cand, ok := c.candidateOnDate(y, mo, d, loc, start, firstDate, startLocal, hours, minutes, seconds); ok {
+			return cand
+		}
+		next := dateUTC.AddDate(0, 0, 1)
+		y, mo, d = next.Date()
+		firstDate = false
+	}
+}
+
+func matchingValues(bits uint64, count, offset int) []int {
+	out := make([]int, 0, count)
+	for v := range count {
+		if bits&(uint64(1)<<uint(v+offset)) != 0 {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// candidateOnDate 在指定本地日期枚举所有存在的本地墙钟触发点。
+//
+// 通过当天实际生效的时区偏移集合验证墙钟时间：gap 小时没有匹配偏移，
+// fold 小时会有两个偏移，分别对应两个绝对时刻。
+func (c *Cron) candidateOnDate(y int, mo time.Month, d int, loc *time.Location, start time.Time, firstDate bool, startLocal time.Time, hours, minutes, seconds []int) (time.Time, bool) {
+	dayStart := time.Date(y, mo, d, 0, 0, 0, 0, loc)
+	dayEnd := time.Date(y, mo, d+1, 0, 0, 0, 0, loc)
+	if !dayEnd.After(dayStart) {
+		dayEnd = dayStart.Add(24 * time.Hour)
+	}
+	offsets := activeOffsets(dayStart, dayEnd, loc)
+	// 偏移从大到小：回拨 fold 时较大偏移对应较早的绝对时刻。
+	slices.SortFunc(offsets, func(a, b int) int { return b - a })
+
+	startHour := 0
+	if firstDate {
+		startHour = startLocal.Hour()
+	}
+	for _, h := range hours {
+		if firstDate && h < startHour {
+			continue
+		}
+		for _, off := range offsets {
+			for _, m := range minutes {
+				for _, sec := range seconds {
+					wallUTC := time.Date(y, mo, d, h, m, sec, 0, time.UTC)
+					abs := wallUTC.Add(-time.Duration(off) * time.Second)
+					if abs.Before(start) {
+						continue
+					}
+					local := abs.In(loc)
+					if local.Year() != y || local.Month() != mo || local.Day() != d ||
+						local.Hour() != h || local.Minute() != m || local.Second() != sec {
+						continue
+					}
+					_, actualOff := local.Zone()
+					if actualOff != off {
+						continue
+					}
+					return local, true
+				}
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+func activeOffsets(start, end time.Time, loc *time.Location) []int {
+	seen := make(map[int]struct{}, 2)
+	cur := start
+	for cur.Before(end) {
+		_, off := cur.Zone()
+		seen[off] = struct{}{}
+		_, zoneEnd := cur.ZoneBounds()
+		if zoneEnd.IsZero() || !zoneEnd.After(cur) {
+			break
+		}
+		if zoneEnd.After(end) {
+			break
+		}
+		cur = zoneEnd.In(loc)
+	}
+	out := make([]int, 0, len(seen))
+	for off := range seen {
+		out = append(out, off)
+	}
+	return out
 }
 
 func (c *Cron) matchesDay(t time.Time) bool {

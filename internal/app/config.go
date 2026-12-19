@@ -28,6 +28,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/secret"
 )
 
@@ -51,6 +52,7 @@ type Config struct {
 	Egress        EgressConfig              `yaml:"egress"`
 	QoS           QoSConfig                 `yaml:"qos"`
 	Replay        ReplayConfig              `yaml:"replay"`
+	Scheduler     SchedulerConfig           `yaml:"scheduler"`
 	Plugins       map[string]map[string]any `yaml:"plugins"`
 	// ExternalPlugins 声明通过 plugin/wasm 加载的外部 WASM 插件（#186）。
 	// 这里只描述定位信息；Manifest 的 source/isolation 由加载器固定为
@@ -578,6 +580,176 @@ type CassetteConfig struct {
 	RedactQuery   []string `yaml:"redact_query"`
 	// RedactValues 是额外需要从磁带中抹除的显式秘密值。
 	RedactValues []string `yaml:"redact_values"`
+}
+
+// SchedulerConfig 是持久化调度器与作业管理器配置（#431）。
+//
+// 所有字段可选，默认保持旧行为（UTC/本地时区、无 jitter、missed policy=skip、
+// 每作业历史 20 条、最多 256 条持久记录）。配置声明的 jobs 是命名心跳调度定义，
+// 在 --check 与启动阶段校验 schedule/timezone/jitter/missed_policy 并在 path
+// 中指出错误字段。
+type SchedulerConfig struct {
+	Timezone         string               `yaml:"timezone"`
+	Jitter           string               `yaml:"jitter"`
+	MissedPolicy     string               `yaml:"missed_policy"`
+	MaxBackfill      int                  `yaml:"max_backfill"`
+	HistoryLimit     int                  `yaml:"history_limit"`
+	HistoryRetention string               `yaml:"history_retention"`
+	MaxJobs          int                  `yaml:"max_jobs"`
+	ClaimRetention   string               `yaml:"claim_retention"`
+	Jobs             []SchedulerJobConfig `yaml:"jobs"`
+}
+
+// SchedulerJobConfig 是配置声明的命名调度定义。
+type SchedulerJobConfig struct {
+	Name         string `yaml:"name"`
+	Schedule     string `yaml:"schedule"`
+	Timezone     string `yaml:"timezone"`
+	Jitter       string `yaml:"jitter"`
+	Singleton    bool   `yaml:"singleton"`
+	MissedPolicy string `yaml:"missed_policy"`
+	MaxBackfill  int    `yaml:"max_backfill"`
+}
+
+// Settings 解析并校验 scheduler 配置，返回运行期/插件共享的强类型配置。
+func (c SchedulerConfig) Settings() (scheduler.ServiceConfig, error) {
+	var out scheduler.ServiceConfig
+	timezone := strings.TrimSpace(c.Timezone)
+	if timezone != "" {
+		if _, err := scheduler.LoadCronLocation(timezone); err != nil {
+			return out, fmt.Errorf("config: scheduler.timezone: %w", err)
+		}
+	}
+	jitter, err := parseConfigDuration("scheduler.jitter", c.Jitter)
+	if err != nil {
+		return out, err
+	}
+	// 复用解析器校验 jitter 范围/timezone 组合。
+	if _, err := scheduler.ParseCronWithOptions("* * * * *", scheduler.CronOptions{Timezone: timezone, Jitter: jitter}); err != nil {
+		return out, fmt.Errorf("config: scheduler.jitter: %w", err)
+	}
+	policyRaw := strings.TrimSpace(c.MissedPolicy)
+	if policyRaw == "" {
+		policyRaw = string(scheduler.MissedSkip)
+	}
+	policy, err := scheduler.ParseMissedPolicy(policyRaw)
+	if err != nil {
+		return out, fmt.Errorf("config: scheduler.missed_policy: %w", err)
+	}
+	maxBackfill := c.MaxBackfill
+	if maxBackfill < 0 {
+		return out, errors.New("config: scheduler.max_backfill must be >= 0")
+	}
+	if maxBackfill == 0 {
+		maxBackfill = 1
+	}
+	historyLimit := c.HistoryLimit
+	if historyLimit < 0 {
+		return out, errors.New("config: scheduler.history_limit must be >= 0")
+	}
+	if historyLimit == 0 {
+		historyLimit = 20
+	}
+	retention, err := parseConfigDuration("scheduler.history_retention", c.HistoryRetention)
+	if err != nil {
+		return out, err
+	}
+	if retention < 0 {
+		return out, errors.New("config: scheduler.history_retention must not be negative")
+	}
+	maxJobs := c.MaxJobs
+	if maxJobs < 0 {
+		return out, errors.New("config: scheduler.max_jobs must be >= 0")
+	}
+	if maxJobs == 0 {
+		maxJobs = 256
+	}
+	claimRetention, err := parseConfigDuration("scheduler.claim_retention", c.ClaimRetention)
+	if err != nil {
+		return out, err
+	}
+	if claimRetention < 0 {
+		return out, errors.New("config: scheduler.claim_retention must not be negative")
+	}
+	if claimRetention == 0 {
+		claimRetention = 24 * time.Hour
+	}
+	out.CronDefaults = scheduler.CronOptions{Timezone: timezone, Jitter: jitter}
+	out.MissedPolicy = policy
+	out.MaxBackfill = maxBackfill
+	out.HistoryLimit = historyLimit
+	out.HistoryRetention = retention
+	out.MaxJobs = maxJobs
+	out.ClaimRetention = claimRetention
+	names := make(map[string]struct{}, len(c.Jobs))
+	out.Jobs = make([]scheduler.DeclarativeJob, 0, len(c.Jobs))
+	for i, jc := range c.Jobs {
+		path := fmt.Sprintf("scheduler.jobs[%d]", i)
+		name := strings.TrimSpace(jc.Name)
+		if name == "" {
+			return out, fmt.Errorf("config: %s.name: name is required", path)
+		}
+		if strings.IndexFunc(name, func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' || r == '\r' }) >= 0 {
+			return out, fmt.Errorf("config: %s.name: name must not contain whitespace", path)
+		}
+		if _, dup := names[name]; dup {
+			return out, fmt.Errorf("config: %s.name: duplicate job name %q", path, name)
+		}
+		names[name] = struct{}{}
+		schedule := strings.TrimSpace(jc.Schedule)
+		if schedule == "" {
+			return out, fmt.Errorf("config: %s.schedule: schedule is required", path)
+		}
+		tz := strings.TrimSpace(jc.Timezone)
+		if tz != "" {
+			if _, err := scheduler.LoadCronLocation(tz); err != nil {
+				return out, fmt.Errorf("config: %s.timezone: %w", path, err)
+			}
+		} else {
+			tz = timezone
+		}
+		jobJitter, err := parseConfigDuration(path+".jitter", jc.Jitter)
+		if err != nil {
+			return out, err
+		}
+		if jobJitter == 0 {
+			jobJitter = jitter
+		}
+		if _, err := scheduler.ParseCronWithOptions("* * * * *", scheduler.CronOptions{Jitter: jobJitter}); err != nil {
+			return out, fmt.Errorf("config: %s.jitter: %w", path, err)
+		}
+		parsed, err := scheduler.ParseCronWithOptions(schedule, scheduler.CronOptions{Timezone: tz, Jitter: jobJitter})
+		if err != nil {
+			return out, fmt.Errorf("config: %s.schedule: %w", path, err)
+		}
+		if parsed.Next(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
+			return out, fmt.Errorf("config: %s.schedule: cron %q never fires within %d years", path, schedule, 5)
+		}
+		jobPolicy := policy
+		if strings.TrimSpace(jc.MissedPolicy) != "" {
+			jobPolicy, err = scheduler.ParseMissedPolicy(jc.MissedPolicy)
+			if err != nil {
+				return out, fmt.Errorf("config: %s.missed_policy: %w", path, err)
+			}
+		}
+		jobBackfill := jc.MaxBackfill
+		if jobBackfill < 0 {
+			return out, fmt.Errorf("config: %s.max_backfill must be >= 0", path)
+		}
+		if jobBackfill == 0 {
+			jobBackfill = maxBackfill
+		}
+		out.Jobs = append(out.Jobs, scheduler.DeclarativeJob{
+			Name:         name,
+			Schedule:     schedule,
+			Timezone:     tz,
+			Jitter:       jobJitter,
+			Singleton:    jc.Singleton,
+			MissedPolicy: jobPolicy,
+			MaxBackfill:  jobBackfill,
+		})
+	}
+	return out, nil
 }
 
 // QoSConfig 是公平调度、优先级与入口配额配置（#241）。
@@ -1273,6 +1445,9 @@ func (c *Config) ValidatePluginNames(known []string) error {
 func (c *Config) validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("config: unsupported version %d", c.Version)
+	}
+	if _, err := c.Scheduler.Settings(); err != nil {
+		return err
 	}
 	if err := c.validateExternalPlugins(); err != nil {
 		return err

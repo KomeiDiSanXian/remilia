@@ -31,6 +31,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427） |
 | `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`（#186） |
 | `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
+| `scheduler` | 持久化调度器/作业（#431）：`timezone`、`jitter`、`missed_policy`、`max_backfill`、`history_limit`、`history_retention`、`max_jobs`、`claim_retention`、`jobs[]`（[调度器](../04-operations/SCHEDULER.md)） |
 | `replay` | 仅 `remilia-replay` 读取的可选默认配置：`deterministic`、`seed`、`virtual_start`、`virtual_end`、`cassette`（`dir`、`mode`、`miss_policy`、大小上限/脱敏列表，#441） |
 | `ha` | `mode`、`profile`、`cluster_leader`、`lease`、`spool`、`outbox` |
 
@@ -133,6 +134,28 @@ state:
 - `file`：原子快照，大 namespace 有写放大；小状态可用，可用 `max_entries` 快速失败。
 - `sqlite`：单行更新，推荐的单机持久化后端。
 - `redis`：HA/多节点共享；node 模式强制 Redis。
+
+## 持久化调度与作业（#431）
+
+```yaml
+scheduler:
+  # timezone: Asia/Shanghai  # 默认 IANA 时区；空值沿用旧行为
+  jitter: 0s                 # 默认 cron 确定性抖动（0..24h）
+  missed_policy: skip        # skip | run-once | backfill
+  max_backfill: 1            # backfill 单次恢复上限
+  history_limit: 20          # 每作业历史条数上限
+  history_retention: 0s      # 历史时间保留窗口，0 仅按条数
+  max_jobs: 256              # 持久化作业记录上限
+  claim_retention: 24h       # 幂等 claim 记录保留窗口
+  jobs:                      # 可选声明式命名心跳调度，--check 校验字段路径
+    - name: heartbeat
+      schedule: "CRON_TZ=Asia/Shanghai 0 9 * * *"
+      singleton: true
+      missed_policy: run-once
+```
+
+- cron 支持 5 段、6 段（含秒）、`@daily` 等命名描述符、IANA 时区（`CRON_TZ=`/`TZ=` 或 `timezone`）与确定性 jitter；DST gap 跳过、fold 触发两次。
+- 状态写入账号作用域 state 的 `scheduler`/`jobs` namespace；损坏记录隔离并上报；历史/claim/作业数量有界；详见 [持久化调度器与作业](../04-operations/SCHEDULER.md)。
 
 ## 放置、媒体、身份与 QoS
 

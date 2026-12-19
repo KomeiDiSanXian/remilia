@@ -135,13 +135,14 @@ func withAfterTick(fn func()) Option {
 
 // RunRecord 是一次任务执行记录。
 type RunRecord struct {
-	Name     string        `json:"name"`
-	Start    time.Time     `json:"start"`
-	End      time.Time     `json:"end"`
-	Duration time.Duration `json:"duration"`
-	Success  bool          `json:"success"`
-	Skipped  bool          `json:"skipped,omitempty"`
-	Error    string        `json:"error,omitempty"`
+	Name      string        `json:"name"`
+	Start     time.Time     `json:"start"`
+	End       time.Time     `json:"end"`
+	Scheduled time.Time     `json:"scheduled_at,omitzero"`
+	Duration  time.Duration `json:"duration"`
+	Success   bool          `json:"success"`
+	Skipped   bool          `json:"skipped,omitempty"`
+	Error     string        `json:"error,omitempty"`
 }
 
 // JobStatus 是任务状态快照。
@@ -149,6 +150,10 @@ type JobStatus struct {
 	Name         string        `json:"name"`
 	Kind         string        `json:"kind"` // every / after / cron
 	Schedule     string        `json:"schedule,omitempty"`
+	Timezone     string        `json:"timezone,omitempty"`
+	Jitter       time.Duration `json:"jitter,omitempty"`
+	Singleton    bool          `json:"singleton,omitempty"`
+	MissedPolicy MissedPolicy  `json:"missed_policy,omitempty"`
 	Interval     time.Duration `json:"interval,omitempty"`
 	Next         time.Time     `json:"next"`
 	Running      bool          `json:"running"`
@@ -179,6 +184,13 @@ type job struct {
 	skipMarked   bool
 	removedSeq   uint64
 
+	orphan       bool
+	persistedRaw []byte
+	singleton    bool
+	missedPolicy MissedPolicy
+	maxBackfill  int
+	recoveredDue bool
+
 	runs         int64
 	failures     int64
 	skips        int64
@@ -208,6 +220,9 @@ type Scheduler struct {
 
 	historyLimit int
 	removeSeq    uint64
+
+	dur     *durableState
+	metrics schedulerMetrics
 }
 
 func defaultTickerSource(d time.Duration) (<-chan time.Time, func()) {
@@ -225,6 +240,7 @@ func New(opts ...Option) *Scheduler {
 		newTicker:    defaultTickerSource,
 		primitives:   primitives,
 		historyLimit: defaultHistoryLimit,
+		dur:          newDurableState(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -244,18 +260,32 @@ func (s *Scheduler) After(name string, delay time.Duration, fn func(context.Cont
 	return s.add(name, delay, true, fn)
 }
 
-// AddCron 注册 5 段 cron 任务（分 时 日 月 周）。
+// AddCron 注册 5 段/6 段 cron 或命名描述符任务。
 //
-// 表达式非法或永远不会触发时返回错误。cron 触发点不会补跑：如果任务正在
-// 执行或本节点不满足 ShouldRun，该次触发会被跳过。
+// 表达式非法或永远不会触发时返回错误。默认按全局 missed policy 处理错过触发点；
+// 向后兼容的纯内存默认行为仍不补跑：任务正在执行或 ShouldRun 关闭时跳过。
 func (s *Scheduler) AddCron(name, expr string, fn func(context.Context) error) error {
+	return s.AddCronWithOptions(name, expr, CronJobOptions{}, fn)
+}
+
+// CronJobOptions 是单个 cron 任务的扩展配置（#431）。
+type CronJobOptions struct {
+	CronOptions
+	Singleton    bool
+	MissedPolicy MissedPolicy
+	MaxBackfill  int
+}
+
+// AddCronWithOptions 注册带时区/jitter/singleton/错过策略的 cron 任务。
+func (s *Scheduler) AddCronWithOptions(name, expr string, opts CronJobOptions, fn func(context.Context) error) error {
 	if name == "" {
 		return errors.New("scheduler: job name is required")
 	}
 	if fn == nil {
 		return fmt.Errorf("scheduler: job %s: fn is required", name)
 	}
-	schedule, err := ParseCron(expr)
+	merged := s.mergeCronOptions(opts.CronOptions)
+	schedule, err := ParseCronWithOptions(expr, merged)
 	if err != nil {
 		return fmt.Errorf("scheduler: job %s: %w", name, err)
 	}
@@ -263,19 +293,84 @@ func (s *Scheduler) AddCron(name, expr string, fn func(context.Context) error) e
 	if next.IsZero() {
 		return fmt.Errorf("scheduler: job %s: cron %q never fires within %d years", name, expr, cronHorizonYears)
 	}
+	persisted, raw, loadErr := s.loadPersistedJob(name)
+	if loadErr != nil {
+		// 损坏记录已报告并计数；隔离后按新定义继续，随后覆盖修复。
+		persisted, raw = nil, nil
+	}
+	missedPolicy, err := ParseMissedPolicy(string(opts.MissedPolicy))
+	if err != nil {
+		return fmt.Errorf("scheduler: job %s: %w", name, err)
+	}
+	if opts.MissedPolicy == "" {
+		missedPolicy = s.dur.missedPolicy
+	}
+	maxBackfill := opts.MaxBackfill
+	if maxBackfill <= 0 {
+		maxBackfill = s.dur.maxBackfill
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hasJobLocked(name) {
 		return fmt.Errorf("scheduler: job %s already registered", name)
 	}
-	s.jobs = append(s.jobs, &job{
+	s.removeOrphanLocked(name)
+	j := &job{
 		name:         name,
 		schedule:     schedule,
 		scheduleExpr: schedule.Expression(),
 		next:         next,
 		fn:           fn,
-	})
+		singleton:    opts.Singleton,
+		missedPolicy: missedPolicy,
+		maxBackfill:  maxBackfill,
+	}
+	if persisted != nil {
+		s.applyPersistedLocked(j, *persisted, raw)
+		if j.canceled {
+			j.removed = true
+		}
+	}
+	s.jobs = append(s.jobs, j)
+	s.metrics.scheduled.Add(1)
+	if s.durableEnabled() {
+		if err := s.persistRegistrationLocked(j, persisted != nil); err != nil {
+			s.jobs = s.jobs[:len(s.jobs)-1]
+			s.reportPersistError(err)
+			return err
+		}
+		if s.dur.loaded && persisted == nil {
+			s.cleanupRetentionLocked()
+		}
+	}
 	return nil
+}
+
+func (s *Scheduler) mergeCronOptions(opts CronOptions) CronOptions {
+	if s.dur == nil {
+		return opts
+	}
+	if opts.Timezone == "" {
+		opts.Timezone = s.dur.cronDefaults.Timezone
+	}
+	if opts.Jitter == 0 {
+		opts.Jitter = s.dur.cronDefaults.Jitter
+	}
+	if opts.JitterSeed == 0 {
+		opts.JitterSeed = s.dur.cronDefaults.JitterSeed
+	}
+	return opts
+}
+
+func (s *Scheduler) removeOrphanLocked(name string) {
+	kept := s.jobs[:0]
+	for _, existing := range s.jobs {
+		if existing.name == name && existing.orphan && existing.fn == nil {
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	s.jobs = kept
 }
 
 func (s *Scheduler) add(name string, interval time.Duration, once bool, fn func(context.Context) error) error {
@@ -288,19 +383,42 @@ func (s *Scheduler) add(name string, interval time.Duration, once bool, fn func(
 	if fn == nil {
 		return fmt.Errorf("scheduler: job %s: fn is required", name)
 	}
+	persisted, raw, loadErr := s.loadPersistedJob(name)
+	if loadErr != nil {
+		persisted, raw = nil, nil
+	}
 	next := s.now().Add(interval)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hasJobLocked(name) {
 		return fmt.Errorf("scheduler: job %s already registered", name)
 	}
-	s.jobs = append(s.jobs, &job{name: name, interval: interval, next: next, fn: fn, once: once})
+	s.removeOrphanLocked(name)
+	j := &job{name: name, interval: interval, next: next, fn: fn, once: once}
+	if persisted != nil {
+		s.applyPersistedLocked(j, *persisted, raw)
+		if j.canceled {
+			j.removed = true
+		}
+	}
+	s.jobs = append(s.jobs, j)
+	s.metrics.scheduled.Add(1)
+	if s.durableEnabled() {
+		if err := s.persistRegistrationLocked(j, persisted != nil); err != nil {
+			s.jobs = s.jobs[:len(s.jobs)-1]
+			s.reportPersistError(err)
+			return err
+		}
+		if s.dur.loaded && persisted == nil {
+			s.cleanupRetentionLocked()
+		}
+	}
 	return nil
 }
 
 func (s *Scheduler) hasJobLocked(name string) bool {
 	for _, existing := range s.jobs {
-		if existing.name == name && !existing.removed {
+		if existing.name == name && !existing.removed && !existing.orphan {
 			return true
 		}
 	}
@@ -336,11 +454,19 @@ func (s *Scheduler) findAnyLocked(name string) *job {
 func (s *Scheduler) Remove(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	for _, j := range s.jobs {
 		if j.name == name {
 			if !j.removed {
 				j.canceled = true
 				s.markRemovedLocked(j)
+			}
+			if s.durableEnabled() && j.fn != nil {
+				if owned, _, _ := s.ownedNow(); owned {
+					if err := s.persistJobLocked(j, "", 0); err != nil {
+						s.reportPersistError(err)
+					}
+				}
 			}
 		}
 	}
@@ -354,11 +480,19 @@ func (s *Scheduler) RemoveByPrefix(prefix string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	for _, j := range s.jobs {
 		if strings.HasPrefix(j.name, prefix) {
 			if !j.removed {
 				j.canceled = true
 				s.markRemovedLocked(j)
+			}
+			if s.durableEnabled() && j.fn != nil {
+				if owned, _, _ := s.ownedNow(); owned {
+					if err := s.persistJobLocked(j, "", 0); err != nil {
+						s.reportPersistError(err)
+					}
+				}
 			}
 		}
 	}
@@ -414,8 +548,17 @@ func (s *Scheduler) RunNow(ctx context.Context, name string) error {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
+	s.loadDurableLocked()
 	target := s.findLocked(name)
 	if target == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrJobNotFound, name)
+	}
+	if owned, _, _ := s.ownedNow(); !owned {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrNotOwner, name)
+	}
+	if target.fn == nil {
 		s.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrJobNotFound, name)
 	}
@@ -429,26 +572,37 @@ func (s *Scheduler) RunNow(ctx context.Context, name string) error {
 			Skipped: true,
 			Error:   ErrJobRunning.Error(),
 		})
+		if s.durableEnabled() {
+			if err := s.persistJobLocked(target, "", 0); err != nil {
+				s.reportPersistError(err)
+			}
+		}
 		s.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrJobRunning, name)
 	}
 	target.running = true
 	target.skipMarked = false
 	start := s.now()
+	runOwner, runEpoch := "", uint64(0)
+	if s.dur.ownership != nil {
+		runOwner = s.dur.ownership.Owner()
+		runEpoch = s.dur.ownership.Epoch()
+	}
 	s.mu.Unlock()
 
 	err := runFunc(ctx, target.fn)
-	s.finish(target, start, err, false)
-	return err
+	commitErr := s.finish(target, start, time.Time{}, err, false, runOwner, runEpoch)
+	return errors.Join(err, commitErr)
 }
 
 // Jobs 返回已注册任务名（按注册顺序）。
 func (s *Scheduler) Jobs() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	out := make([]string, 0, len(s.jobs))
 	for _, j := range s.jobs {
-		if !j.removed {
+		if !j.removed && !j.orphan {
 			out = append(out, j.name)
 		}
 	}
@@ -459,6 +613,7 @@ func (s *Scheduler) Jobs() []string {
 func (s *Scheduler) Next(name string) (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	j := s.findLocked(name)
 	if j == nil {
 		return time.Time{}, false
@@ -470,6 +625,7 @@ func (s *Scheduler) Next(name string) (time.Time, bool) {
 func (s *Scheduler) Status(name string) (JobStatus, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	j := s.findAnyLocked(name)
 	if j == nil {
 		return JobStatus{}, false
@@ -480,9 +636,10 @@ func (s *Scheduler) Status(name string) (JobStatus, bool) {
 // Statuses 返回所有任务的状态快照（按名称排序）。
 func (s *Scheduler) Statuses() []JobStatus {
 	s.mu.Lock()
+	s.loadDurableLocked()
 	out := make([]JobStatus, 0, len(s.jobs))
 	for _, j := range s.jobs {
-		if !j.removed {
+		if !j.removed && !j.orphan {
 			out = append(out, statusOf(j))
 		}
 	}
@@ -503,10 +660,12 @@ func statusOf(j *job) JobStatus {
 	if j.removed {
 		next = time.Time{}
 	}
-	return JobStatus{
+	st := JobStatus{
 		Name:         j.name,
 		Kind:         kind,
 		Schedule:     j.scheduleExpr,
+		Singleton:    j.singleton,
+		MissedPolicy: j.missedPolicy,
 		Interval:     j.interval,
 		Next:         next,
 		Running:      j.running,
@@ -522,12 +681,18 @@ func statusOf(j *job) JobStatus {
 		Failures:     j.failures,
 		Skips:        j.skips,
 	}
+	if j.schedule != nil {
+		st.Timezone = j.schedule.Timezone()
+		st.Jitter = j.schedule.Jitter()
+	}
+	return st
 }
 
 // History 返回任务最近的执行记录（按时间正序，最多 limit 条；limit <= 0 返回全部）。
 func (s *Scheduler) History(name string, limit int) ([]RunRecord, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	j := s.findAnyLocked(name)
 	if j == nil {
 		return nil, false
@@ -546,8 +711,9 @@ func (s *Scheduler) History(name string, limit int) ([]RunRecord, bool) {
 
 // Start 启动调度循环；重复调用返回错误。
 //
-// cron 任务在启动时会把已经过期的下一次触发点推进到当前时间之后，
-// 避免停摆/租约切换后补跑历史触发点。
+// 纯内存模式保持既有语义：cron 任务在启动时把过期触发点推进到当前时间之后，
+// 避免停摆后补跑历史触发点。启用持久化（WithState）后保留持久化的 Next，
+// 由 missed policy 在到期处理时确定性决定跳过/补跑/有限 backfill。
 func (s *Scheduler) Start() error {
 	now := s.now()
 	s.mu.Lock()
@@ -555,9 +721,19 @@ func (s *Scheduler) Start() error {
 		s.mu.Unlock()
 		return errors.New("scheduler: already started")
 	}
+	s.loadDurableLocked()
+	s.cleanupRetentionLocked()
 	s.started = true
 	for _, j := range s.jobs {
-		if j.removed || j.schedule == nil {
+		if j.removed || j.orphan || j.schedule == nil {
+			continue
+		}
+		if s.durableEnabled() {
+			// 持久模式保留过期 Next 交给 missed policy；恢复时即使只错过
+			// 一个触发点，skip 策略也要跳过而不是当作正常延迟触发。
+			if j.next.Before(now) {
+				j.recoveredDue = true
+			}
 			continue
 		}
 		if !j.next.After(now) {
@@ -568,6 +744,8 @@ func (s *Scheduler) Start() error {
 		}
 	}
 	s.compactLocked()
+	owned, _, _ := s.ownedNow()
+	s.dur.lastOwned = owned
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.mu.Unlock()
@@ -597,7 +775,7 @@ func (s *Scheduler) tick() time.Duration {
 	defer s.mu.Unlock()
 	tick := time.Second
 	for _, j := range s.jobs {
-		if j.removed {
+		if j.removed || j.orphan {
 			continue
 		}
 		if j.schedule != nil {
@@ -617,24 +795,92 @@ func (s *Scheduler) tick() time.Duration {
 	return tick
 }
 
-func (s *Scheduler) runDue(ctx context.Context) {
-	if ctx.Err() != nil {
+func (s *Scheduler) syncOwnershipLocked() {
+	s.loadDurableLocked()
+	if !s.durableEnabled() {
 		return
 	}
-	now := s.now()
-	allowed := s.shouldRun()
-	s.mu.Lock()
-	var due []*job
+	owned, _, _ := s.ownedNow()
+	if owned && !s.dur.lastOwned {
+		s.resyncPersistedLocked()
+	}
+	s.dur.lastOwned = owned
+}
+
+func (s *Scheduler) collectOccurrences(schedule *Cron, from, now time.Time, limit int) ([]time.Time, bool, time.Time) {
+	if schedule == nil || from.IsZero() || from.After(now) {
+		return nil, false, schedule.Next(now)
+	}
+	if limit <= 0 {
+		limit = missedScanLimit
+	}
+	occ := make([]time.Time, 0, min(limit, 8))
+	cur := from
+	truncated := false
+	for !cur.After(now) {
+		if len(occ) >= limit {
+			truncated = true
+			break
+		}
+		occ = append(occ, cur)
+		next := schedule.Next(cur)
+		if next.IsZero() || !next.After(cur) {
+			cur = time.Time{}
+			break
+		}
+		cur = next
+	}
+	nextAfter := schedule.Next(now)
+	if nextAfter.IsZero() && !cur.IsZero() && cur.After(now) {
+		nextAfter = cur
+	}
+	return occ, truncated, nextAfter
+}
+
+func (s *Scheduler) maxBackfillForJob(j *job) int {
+	if j != nil && j.maxBackfill > 0 {
+		return j.maxBackfill
+	}
+	if s.dur != nil && s.dur.maxBackfill > 0 {
+		return s.dur.maxBackfill
+	}
+	return defaultMaxBackfill
+}
+
+func (s *Scheduler) planDueLocked(now time.Time) []*dueTask {
+	s.syncOwnershipLocked()
+	gateOpen := s.shouldRun()
+	owned, _, _ := s.ownedNow()
+	allowed := gateOpen && owned
+	policy, policyConfigured := s.effectiveMissedPolicy()
+	var due []*dueTask
+
+	persistSkip := func(j *job) {
+		if s.durableEnabled() && owned {
+			if err := s.persistJobLocked(j, "", 0); err != nil {
+				s.reportPersistError(err)
+			}
+		}
+	}
+
 	for _, j := range s.jobs {
-		if j.removed || j.next.After(now) {
+		if j.removed || j.orphan || j.fn == nil {
+			continue
+		}
+		if j.next.After(now) {
 			continue
 		}
 		if j.schedule != nil && !allowed {
-			// 租约不在本节点：推进 cron 的下次触发点但不执行，也不补跑。
+			// 非 owner 只记录 leader skip 指标并推进本地 Next；绝不写共享状态，
+			// 接管时通过 resyncPersistedLocked 重新读取持久 Next 计算 missed。
 			missed := j.next
 			j.next = j.schedule.Next(now)
 			if j.next.IsZero() {
 				s.markRemovedLocked(j)
+			}
+			if !owned {
+				s.metrics.leaderSkips.Add(1)
+				continue
 			}
 			j.skips++
 			s.appendHistoryLocked(j, RunRecord{
@@ -644,6 +890,7 @@ func (s *Scheduler) runDue(ctx context.Context) {
 				Skipped: true,
 				Error:   "lease gate closed; missed cron tick dropped",
 			})
+			persistSkip(j)
 			continue
 		}
 		if !allowed {
@@ -661,70 +908,271 @@ func (s *Scheduler) runDue(ctx context.Context) {
 					Skipped: true,
 					Error:   "previous run still active; tick skipped",
 				})
+				persistSkip(j)
 			}
 			continue
+		}
+
+		var occurrences []time.Time
+		if j.schedule == nil {
+			occurrences = []time.Time{j.next}
+		} else if !policyConfigured {
+			// 纯内存兼容路径：到期只执行一次。
+			occurrences = []time.Time{j.next}
+		} else {
+			limit := missedScanLimit
+			if policy == MissedBackfill {
+				limit = max(max(s.maxBackfillForJob(j)+1, 2),
+					// 需要检测是否还有更多 missed 以计数/判断截断。
+					missedScanLimit)
+			}
+			occ, truncated, nextAfter := s.collectOccurrences(j.schedule, j.next, now, limit)
+			if len(occ) == 0 {
+				j.next = nextAfter
+				if j.next.IsZero() {
+					s.markRemovedLocked(j)
+				}
+				continue
+			}
+			policyForJob := policy
+			if j.missedPolicy != "" {
+				policyForJob = j.missedPolicy
+			}
+			wasRecovered := j.recoveredDue
+			j.recoveredDue = false
+			if len(occ) == 1 && (!wasRecovered || policyForJob != MissedSkip) {
+				occurrences = occ
+			} else {
+				switch policyForJob {
+				case MissedSkip:
+					missed := len(occ)
+					_ = truncated
+					j.skips += int64(missed)
+					s.metrics.missed.Add(uint64(missed))
+					j.next = nextAfter
+					if j.next.IsZero() {
+						s.markRemovedLocked(j)
+					}
+					s.appendHistoryLocked(j, RunRecord{
+						Name:      j.name,
+						Start:     occ[0],
+						End:       now,
+						Scheduled: occ[0],
+						Skipped:   true,
+						Error:     fmt.Sprintf("missed %d cron ticks skipped (policy=skip)", missed),
+					})
+					persistSkip(j)
+					continue
+				case MissedRunOnce:
+					missed := len(occ) - 1
+					j.skips += int64(missed)
+					s.metrics.missed.Add(uint64(missed))
+					occurrences = []time.Time{occ[len(occ)-1]}
+				case MissedBackfill:
+					maxBackfill := min(s.maxBackfillForJob(j), len(occ))
+					missed := len(occ) - maxBackfill
+					j.skips += int64(missed)
+					s.metrics.missed.Add(uint64(missed))
+					occurrences = append([]time.Time(nil), occ[:maxBackfill]...)
+				default:
+					occurrences = []time.Time{occ[len(occ)-1]}
+				}
+			}
+		}
+		if len(occurrences) == 0 {
+			occurrences = []time.Time{now}
 		}
 		j.running = true
 		j.skipMarked = false
 		j.lastStart = now
-		due = append(due, j)
+		due = append(due, &dueTask{j: j, occurrences: occurrences})
 	}
 	s.compactLocked()
+	return due
+}
+
+func (s *Scheduler) runDue(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	due := s.planDueLocked(now)
 	s.mu.Unlock()
 
-	for _, j := range due {
+	for _, task := range due {
 		s.jobsWG.Add(1)
-		go func(j *job) {
+		go func(task *dueTask) {
 			defer s.jobsWG.Done()
-			err := runFunc(ctx, j.fn)
-			if err != nil {
-				s.onError(j.name, err)
-			}
-			s.finish(j, now, err, true)
-		}(j)
+			s.runDueTask(ctx, task, now)
+		}(task)
 	}
 }
 
-func (s *Scheduler) finish(j *job, start time.Time, err error, scheduled bool) {
+func (s *Scheduler) runDueTask(ctx context.Context, task *dueTask, now time.Time) {
+	j := task.j
+	occurrences := task.occurrences
+	if len(occurrences) == 0 {
+		occurrences = []time.Time{now}
+	}
+	var lastOwner string
+	var lastEpoch uint64
+	didRun := false
+	stale := false
+	for _, occurrence := range occurrences {
+		if err := ctx.Err(); err != nil {
+			if commitErr := s.recordOccurrence(j, now, occurrence, err, lastOwner, lastEpoch); commitErr != nil {
+				stale = stale || errors.Is(commitErr, ErrStaleOwner)
+			}
+			didRun = true
+			break
+		}
+		runOwner, runEpoch := "", uint64(0)
+		if s.dur.ownership != nil {
+			runOwner = s.dur.ownership.Owner()
+			runEpoch = s.dur.ownership.Epoch()
+		}
+		lastOwner, lastEpoch = runOwner, runEpoch
+		if s.durableEnabled() {
+			owned, owner, epoch := s.ownedNow()
+			if !owned {
+				s.metrics.leaderSkips.Add(1)
+				break
+			}
+			runOwner, runEpoch = owner, epoch
+			lastOwner, lastEpoch = owner, epoch
+			claimed, err := s.claimOccurrenceFor(ctx, j.name, occurrence, owner, epoch)
+			if err != nil {
+				s.reportPersistError(err)
+				break
+			}
+			if !claimed {
+				continue
+			}
+		}
+		didRun = true
+		start := s.now()
+		err := runFunc(ctx, j.fn)
+		if err != nil {
+			s.onError(j.name, err)
+		}
+		if commitErr := s.recordOccurrence(j, start, occurrence, err, runOwner, runEpoch); commitErr != nil {
+			if errors.Is(commitErr, ErrStaleOwner) {
+				stale = true
+				break
+			}
+		}
+	}
+	s.finalizeScheduledTask(j, lastOwner, lastEpoch, didRun && !stale)
+}
+
+func (s *Scheduler) recordOccurrence(j *job, start, occurrence time.Time, runErr error, runOwner string, runEpoch uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	end := s.now()
+	j.lastStart = start
+	j.lastEnd = end
+	j.lastDuration = max(end.Sub(start), 0)
+	j.hasRun = true
+	j.runs++
+	s.metrics.runs.Add(1)
+	j.lastSuccess = runErr == nil
+	if runErr != nil {
+		j.failures++
+		s.metrics.failures.Add(1)
+		j.lastError = runErr.Error()
+	} else {
+		j.lastError = ""
+	}
+	errText := ""
+	if runErr != nil {
+		errText = runErr.Error()
+	}
+	s.appendHistoryLocked(j, RunRecord{
+		Name:      j.name,
+		Start:     start,
+		End:       end,
+		Scheduled: occurrence,
+		Duration:  j.lastDuration,
+		Success:   runErr == nil,
+		Error:     errText,
+	})
+	if s.durableEnabled() {
+		if err := s.persistJobLocked(j, runOwner, runEpoch); err != nil {
+			s.reportPersistError(err)
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) finalizeScheduledTask(j *job, runOwner string, runEpoch uint64, persist bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j.running = false
 	j.skipMarked = false
-	j.lastStart = start
-	j.lastEnd = s.now()
-	j.lastDuration = max(j.lastEnd.Sub(start), 0)
-	j.hasRun = true
-	j.runs++
-	j.lastSuccess = err == nil
-	if err != nil {
-		j.failures++
-		j.lastError = err.Error()
-	} else {
-		j.lastError = ""
+	base := s.now()
+	if j.lastEnd.After(base) {
+		base = j.lastEnd
 	}
-	s.appendHistoryLocked(j, RunRecord{
-		Name:     j.name,
-		Start:    j.lastStart,
-		End:      j.lastEnd,
-		Duration: j.lastDuration,
-		Success:  err == nil,
-		Error:    j.lastError,
-	})
+	switch {
+	case j.once:
+		s.markRemovedLocked(j)
+	case j.schedule != nil:
+		j.next = j.schedule.Next(base)
+		if j.next.IsZero() {
+			s.markRemovedLocked(j)
+		}
+	default:
+		j.next = base.Add(j.interval)
+	}
+	if persist && s.durableEnabled() {
+		if err := s.persistJobLocked(j, runOwner, runEpoch); err != nil {
+			s.reportPersistError(err)
+		}
+	}
+	s.compactLocked()
+}
+
+func (s *Scheduler) finish(j *job, start, scheduledAt time.Time, err error, scheduled bool, runOwner string, runEpoch uint64) error {
+	if commitErr := s.recordOccurrence(j, start, scheduledAt, err, runOwner, runEpoch); commitErr != nil {
+		s.finalizeScheduledTask(j, runOwner, runEpoch, false)
+		return commitErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j.running = false
+	j.skipMarked = false
 	switch {
 	case !scheduled:
 		// 手动触发只记录状态/历史，不改变周期或一次性任务的计划。
 	case j.once:
 		s.markRemovedLocked(j)
 	case j.schedule != nil:
-		// 从完成时间重新计算，执行期间错过的分钟不会补跑。
-		j.next = j.schedule.Next(j.lastEnd)
+		base := s.now()
+		if j.lastEnd.After(base) {
+			base = j.lastEnd
+		}
+		j.next = j.schedule.Next(base)
 		if j.next.IsZero() {
 			s.markRemovedLocked(j)
 		}
 	default:
-		j.next = j.lastEnd.Add(j.interval)
+		base := s.now()
+		if j.lastEnd.After(base) {
+			base = j.lastEnd
+		}
+		j.next = base.Add(j.interval)
+	}
+	var commitErr error
+	if s.durableEnabled() {
+		if err := s.persistJobLocked(j, runOwner, runEpoch); err != nil {
+			s.reportPersistError(err)
+			commitErr = err
+		}
 	}
 	s.compactLocked()
+	return commitErr
 }
 
 func runFunc(ctx context.Context, fn func(context.Context) error) (err error) {
@@ -737,15 +1185,8 @@ func runFunc(ctx context.Context, fn func(context.Context) error) (err error) {
 }
 
 func (s *Scheduler) appendHistoryLocked(j *job, rec RunRecord) {
-	limit := s.historyLimit
-	if limit <= 0 {
-		limit = defaultHistoryLimit
-	}
-	if len(j.history) >= limit {
-		copy(j.history, j.history[len(j.history)-limit+1:])
-		j.history = j.history[:limit-1]
-	}
 	j.history = append(j.history, rec)
+	j.history = s.trimHistoryLocked(j.history)
 }
 
 // Stop 停止调度并等待在途任务结束（受 ctx 限制）。
@@ -798,11 +1239,15 @@ func (s *Scheduler) NextDue() (time.Time, bool) {
 	if s == nil || !s.shouldRun() {
 		return time.Time{}, false
 	}
+	if owned, _, _ := s.ownedNow(); !owned {
+		return time.Time{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadDurableLocked()
 	var earliest time.Time
 	for _, j := range s.jobs {
-		if j.removed || j.running || j.next.IsZero() {
+		if j.removed || j.orphan || j.running || j.next.IsZero() {
 			continue
 		}
 		if earliest.IsZero() || j.next.Before(earliest) {
@@ -816,7 +1261,7 @@ func (s *Scheduler) NextDue() (time.Time, bool) {
 //
 // 生产调度循环使用异步 goroutine（runDue）；本方法供确定性回放/测试按虚拟
 // 时间手动推进使用：调用方先把注入时钟推进到 now，再调用 RunDue。它与生产
-// 语义一致：不重叠、cron 门关闭时丢弃错过触发点、Once 完成后移除。返回所有
+// 语义一致：不重叠、missed policy 确定性处理、Once 完成后移除。返回所有
 // 任务错误的 join（同时仍触发 OnError）。
 func (s *Scheduler) RunDue(ctx context.Context) error {
 	if ctx == nil {
@@ -826,69 +1271,76 @@ func (s *Scheduler) RunDue(ctx context.Context) error {
 		return err
 	}
 	now := s.now()
-	allowed := s.shouldRun()
 	s.mu.Lock()
-	var due []*job
-	for _, j := range s.jobs {
-		if j.removed || j.next.After(now) {
-			continue
-		}
-		if j.schedule != nil && !allowed {
-			missed := j.next
-			j.next = j.schedule.Next(now)
-			if j.next.IsZero() {
-				s.markRemovedLocked(j)
-			}
-			j.skips++
-			s.appendHistoryLocked(j, RunRecord{
-				Name:    j.name,
-				Start:   missed,
-				End:     missed,
-				Skipped: true,
-				Error:   "lease gate closed; missed cron tick dropped",
-			})
-			continue
-		}
-		if !allowed {
-			continue
-		}
-		if j.running {
-			if !j.skipMarked {
-				j.skipMarked = true
-				j.skips++
-				s.appendHistoryLocked(j, RunRecord{
-					Name:    j.name,
-					Start:   now,
-					End:     now,
-					Skipped: true,
-					Error:   "previous run still active; tick skipped",
-				})
-			}
-			continue
-		}
-		j.running = true
-		j.skipMarked = false
-		j.lastStart = now
-		due = append(due, j)
-	}
-	s.compactLocked()
+	due := s.planDueLocked(now)
 	s.mu.Unlock()
 
 	var errs []error
-	for _, j := range due {
+	for _, task := range due {
+		errs = append(errs, s.runDueTaskSync(ctx, task, now)...)
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Scheduler) runDueTaskSync(ctx context.Context, task *dueTask, now time.Time) []error {
+	j := task.j
+	occurrences := task.occurrences
+	if len(occurrences) == 0 {
+		occurrences = []time.Time{now}
+	}
+	var lastOwner string
+	var lastEpoch uint64
+	var errs []error
+	didRun := false
+	stale := false
+	for _, occurrence := range occurrences {
 		if err := ctx.Err(); err != nil {
-			s.finish(j, now, err, true)
+			didRun = true
+			_ = s.recordOccurrence(j, now, occurrence, err, lastOwner, lastEpoch)
 			errs = append(errs, err)
-			continue
+			break
 		}
+		runOwner, runEpoch := "", uint64(0)
+		if s.dur.ownership != nil {
+			runOwner = s.dur.ownership.Owner()
+			runEpoch = s.dur.ownership.Epoch()
+		}
+		lastOwner, lastEpoch = runOwner, runEpoch
+		if s.durableEnabled() {
+			owned, owner, epoch := s.ownedNow()
+			if !owned {
+				s.metrics.leaderSkips.Add(1)
+				break
+			}
+			runOwner, runEpoch = owner, epoch
+			lastOwner, lastEpoch = owner, epoch
+			claimed, err := s.claimOccurrenceFor(ctx, j.name, occurrence, owner, epoch)
+			if err != nil {
+				s.reportPersistError(err)
+				errs = append(errs, err)
+				break
+			}
+			if !claimed {
+				continue
+			}
+		}
+		didRun = true
+		start := s.now()
 		err := runFunc(ctx, j.fn)
 		if err != nil {
 			s.onError(j.name, err)
 			errs = append(errs, fmt.Errorf("scheduler: job %s: %w", j.name, err))
 		}
-		s.finish(j, now, err, true)
+		if commitErr := s.recordOccurrence(j, start, occurrence, err, runOwner, runEpoch); commitErr != nil {
+			if errors.Is(commitErr, ErrStaleOwner) {
+				stale = true
+				errs = append(errs, commitErr)
+				break
+			}
+		}
 	}
-	return errors.Join(errs...)
+	s.finalizeScheduledTask(j, lastOwner, lastEpoch, didRun && !stale)
+	return errs
 }
 
 // Names 便于测试/诊断：返回未删除任务名（稳定排序）。

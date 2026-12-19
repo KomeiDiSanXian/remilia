@@ -75,6 +75,12 @@ type Config struct {
 	FSMCancel func(context.Context, FSMRef) error
 	// JobAction 可选；非 nil 时提供任务 run/cancel 端点。
 	JobAction func(context.Context, JobRef, JobAction) (JobState, error)
+	// JobList/JobStatus/JobHistory 可选；非 nil 时提供只读任务/历史查询端点（#431）。
+	JobList    func(context.Context, identity.AccountRef) ([]JobState, error)
+	JobStatus  func(context.Context, JobRef) (JobState, error)
+	JobHistory func(context.Context, JobRef, int) ([]JobRecord, error)
+	// JobMetrics 可选；返回 scheduler/job 累计指标快照（#431）。
+	JobMetrics func() []JobMetric
 	// ConfigReload 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/reload。
 	ConfigReload func(context.Context) (ConfigReloadResult, error)
 	// ConfigWrite 可选；非 nil 时提供 owner-only 的 PUT /api/v1/config。
@@ -258,6 +264,16 @@ func New(cfg Config) (*Server, error) {
 		// 任务名可能包含 '/'（插件常用 "<plugin>/<job>" 前缀）；用尾部通配捕获后
 		// 在 handler 内解析 canonical / v1 兼容两种账号形态。
 		mux.HandleFunc("POST /api/v1/jobs/{rest...}", s.jobHandler)
+	}
+	if cfg.JobList != nil || cfg.JobStatus != nil || cfg.JobHistory != nil {
+		mux.HandleFunc("GET /api/v1/jobs/{rest...}", s.jobReadHandler)
+	}
+	if cfg.JobMetrics != nil {
+		if err := registry.Register(newJobMetricsCollector(cfg.Node, cfg.JobMetrics)); err != nil {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
+				return nil, fmt.Errorf("control: register job metrics: %w", err)
+			}
+		}
 	}
 	if cfg.ConfigReload != nil {
 		mux.HandleFunc("POST /api/v1/config/reload", s.configReloadHandler)
