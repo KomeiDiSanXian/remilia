@@ -22,6 +22,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
+	"github.com/KomeiDiSanXian/remilia/v2/state/schema"
 )
 
 const (
@@ -119,15 +120,17 @@ type ExcludedComponent struct {
 
 // Manifest 是归档的版本化元数据。
 type Manifest struct {
-	Format        string              `json:"format"`
-	SchemaVersion int                 `json:"schema_version"`
-	CreatedAt     time.Time           `json:"created_at"`
-	Tool          ToolInfo            `json:"tool"`
-	Source        SourceInfo          `json:"source"`
-	Accounts      []string            `json:"accounts,omitempty"`
-	Components    []Component         `json:"components"`
-	Excluded      []ExcludedComponent `json:"excluded,omitempty"`
-	Encryption    EncryptionSummary   `json:"encryption"`
+	Format            string              `json:"format"`
+	SchemaVersion     int                 `json:"schema_version"`
+	CreatedAt         time.Time           `json:"created_at"`
+	Tool              ToolInfo            `json:"tool"`
+	Source            SourceInfo          `json:"source"`
+	Accounts          []string            `json:"accounts,omitempty"`
+	Components        []Component         `json:"components"`
+	Excluded          []ExcludedComponent `json:"excluded,omitempty"`
+	UnknownNamespaces []string            `json:"unknown_namespaces,omitempty"`
+	StateSchemaIssues []schema.Issue      `json:"state_schema_issues,omitempty"`
+	Encryption        EncryptionSummary   `json:"encryption"`
 }
 
 // AccountScope 返回账号备份的加密作用域。

@@ -713,6 +713,11 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 			return ChangeResult{}, fmt.Errorf("%w: plugin %q installed=%s target=%s (use --allow-downgrade or plugins.registry.allow_downgrade=true)",
 				ErrDowngrade, name, prevData.Version, mat.manifest.Version)
 		}
+		if prevData.StateSchemaVersion > mat.manifest.StateSchemaVersion {
+			// 旧二进制可能无法读取新格式运行时状态：显式拒绝降级写入/覆盖。
+			return ChangeResult{}, fmt.Errorf("%w: plugin %q runtime state schema installed=%d target=%d",
+				ErrRuntimeStateIncompatible, name, prevData.StateSchemaVersion, mat.manifest.StateSchemaVersion)
+		}
 	}
 
 	managedArtifactOS := ManagedArtifactPath(m.cfg.InstallDir, name)
@@ -730,6 +735,7 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 	if prevActive != nil {
 		dataCopy := cloneRecordData(prevData)
 		snap.Previous = dataCopy
+		snap.StateSchemaVersion = prevData.StateSchemaVersion
 		ce := cfgEntry
 		ce.Events = append([]string(nil), cfgEntry.Events...)
 		ce.Capabilities = append([]string(nil), cfgEntry.Capabilities...)
@@ -775,30 +781,32 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 	}
 	constraint := strings.TrimSpace(opts.Constraint)
 	newData := &RecordData{
-		Version:        mat.manifest.Version,
-		Source:         trust.SourceWASM,
-		Registry:       cand.source.Name,
-		ArtifactPath:   managedArtifactDisplay,
-		ManifestPath:   managedManifestDisplay,
-		ManifestSHA256: mat.entry.ManifestSHA256,
-		ArtifactSHA256: mat.entry.ArtifactSHA256,
-		KeyID:          mat.entry.KeyID,
-		Signature:      mat.entry.Signature,
-		Scope:          string(mat.manifest.Scope),
-		Events:         append([]string(nil), events...),
-		Constraint:     constraint,
-		InstalledAt:    installedAt,
-		UpdatedAt:      now,
+		Version:            mat.manifest.Version,
+		Source:             trust.SourceWASM,
+		Registry:           cand.source.Name,
+		ArtifactPath:       managedArtifactDisplay,
+		ManifestPath:       managedManifestDisplay,
+		ManifestSHA256:     mat.entry.ManifestSHA256,
+		ArtifactSHA256:     mat.entry.ArtifactSHA256,
+		KeyID:              mat.entry.KeyID,
+		Signature:          mat.entry.Signature,
+		Scope:              string(mat.manifest.Scope),
+		Events:             append([]string(nil), events...),
+		Constraint:         constraint,
+		InstalledAt:        installedAt,
+		UpdatedAt:          now,
+		StateSchemaVersion: mat.manifest.StateSchemaVersion,
 	}
 	newRecord := Record{Name: name, Data: newData, History: cappedHistory}
 
 	newCfgEntry := ExternalPlugin{
-		Name:         name,
-		Path:         managedArtifactDisplay,
-		Version:      mat.manifest.Version,
-		Scope:        string(mat.manifest.Scope),
-		Events:       append([]string(nil), events...),
-		Capabilities: capabilityNames(mat.manifest.Capabilities),
+		Name:               name,
+		Path:               managedArtifactDisplay,
+		Version:            mat.manifest.Version,
+		Scope:              string(mat.manifest.Scope),
+		Events:             append([]string(nil), events...),
+		Capabilities:       capabilityNames(mat.manifest.Capabilities),
+		StateSchemaVersion: mat.manifest.StateSchemaVersion,
 	}
 	if cfgPresent {
 		newCfgEntry.Extra = cfgEntry.Extra

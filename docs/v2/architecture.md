@@ -132,11 +132,28 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 - **就绪**：`/readyz` 检查本节点持有账号的 source/适配器健康（Recv/Connect 错误、永久鉴权/轮询错误、WS gateway 故障等）与跨 scope stale 依赖；drain 期间账号不 ready，恢复后自动回到 200。
 - **exactly-once**：当前不是端到端保证；文档和验收都按 at-least-once 描述。
 
-## 10. 设计文档
+## 10. 可执行架构约束（#651）
+
+规则由 `tools/archlint` 静态检查（`go list` 纯文本模板，不依赖 `encoding/json`），记录在 `make arch`、`make all` 与 CI（`.github/workflows/ci.yml` 的 vet/Test job）：
+
+- **JSON 边界**：除 `internal/jsonx` 外禁止直接导入 `encoding/json`（`encoding-json-ban`）；项目统一使用 Go 1.27 `encoding/json/v2` 封装。
+- **入口隔离**：非 `cmd/` 包不得导入 `cmd/` 包（`cmd-not-imported`），库代码不得依赖可执行入口。
+- **核心抽象不依赖具体实现**：`clock/identity/event/effect/state/spool/lease/transport/plugin/trust` 根包不得导入 `builtin/cmd/runtime/engine/...`、具体 store/lease/outbox/wasm/pkgmgr 实现（`core-no-concrete-backends`）。
+- **manifest-core 隔离**：`plugin/trust`、`plugin/scaffold`、`plugin/wasm/sdk` 不得依赖 `engine/fsm/scheduler/job/ai/state/lease/runtime/...`（`manifest-core-isolation`）。
+- **依赖方向**：低层抽象根包（`clock/identity/event/effect/state/spool/lease/transport`）不得依赖应用编排层组（`runtime/engine/command/fsm/scheduler/job/middleware/workflow/ai/builtin/cmd/control/doctor/observability/interaction/connector/qos`）（`core-layer-direction`）。具体后端子包可依赖上层策略，但根包保持抽象边界。
+- **顶层包组循环**：检测模块内顶层 group 之间的相互依赖循环（`internal/<subpkg>` 各自成组）。新增循环必须修复；历史循环只能通过 `DefaultAllowedCycles` 显式 allowlist，并必须写明 owner、跟踪 Issue 与移除计划。当前 allowlist 及 owner 如下，修复后必须删除条目，否则 `stale-cycle-allowlist` 使检查失败：
+  - `media <-> transport`：owner `plugin & transport maintainers`，跟踪 `#651`；计划：把共享媒体地址/下载类型移动到 transport 之下或反转适配器 media 导入，移除条目。
+  - `spool <-> transport`：owner `plugin & transport maintainers`，跟踪 `#651`；计划：把 Delivery/Cursor 契约移到更低层共享包（或只依赖接口），移除条目。
+- **状态 namespace 拥有权**：核心保留 namespace 与插件声明由运行时（`plugin.ErrStateNamespaceForbidden`，`tools/pluginlint` 校验 manifest 声明）强制执行；archlint 静态关注包依赖，不替代 plugin/namespace 规则。
+
+工具自身有 fixtures 与单元测试（`go test ./tools/archlint/...`），覆盖禁止导入、新循环、allowlist 命中/过期、`internal` 子包分组、`go list` 输出容错与稳定性。新增顶层包或调整导入关系后运行 `go run ./tools/archlint -root .`。
+
+## 11. 设计文档
 
 - [34 — v1 基线缺陷审计](../notes/34-v2-defect-audit.md)（历史基线）
 - [35 — v2 接口决策（ADR）](../notes/35-v2-interface-decisions.md)
 - [40 — v1/v2 功能对齐审计](../notes/40-v1-v2-parity-audit.md)
 - [41 — v2 版本模型](../notes/41-v2-versioning.md)
 - [42 — 历史回放](../notes/42-v2-replay.md)、[43 — 出站流式](../notes/43-outbound-streaming.md)、[44 — 能力矩阵](../notes/44-capability-matrix.md)、[45 — drain/placement](../notes/45-v2-drain-placement.md)
+- [v2 兼容性矩阵](compatibility.md)
 - [v2 插件开发指南](plugin-development.md)、[WASM 运行时](../06-plugins/WASM_RUNTIME.md)、[插件供应链](../06-plugins/SUPPLY_CHAIN.md)、[插件包管理器](../06-plugins/PACKAGE_MANAGER.md)

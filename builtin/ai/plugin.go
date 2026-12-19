@@ -138,14 +138,15 @@ type historyProvider interface {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:   "v2",
-			Name:         "ai",
-			Version:      "2.0.0",
-			Description:  "AI 对话、工具权限、MCP 客户端与知识库（/ai）",
-			Scope:        plugin.ScopeAccount,
-			Source:       plugin.SourceBuiltin,
-			Isolation:    plugin.IsolationInProc,
-			OptionalDeps: []string{"messagelog"},
+			APIVersion:      "v2",
+			Name:            "ai",
+			Version:         "2.0.0",
+			Description:     "AI 对话、工具权限、MCP 客户端与知识库（/ai）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"ai.session", "ai.policy", "ai.budget", "ai.kb"},
+			OptionalDeps:    []string{"messagelog"},
 		},
 		ConfigSchema: []plugin.ConfigField{
 			{Key: "provider", Type: plugin.ConfigTypeString, Description: "echo|openai|anthropic；留空=禁用"},

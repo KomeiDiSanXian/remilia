@@ -78,14 +78,15 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:   "v2",
-			Name:         pluginName,
-			Version:      "2.10.0",
-			Description:  "声明式工作流规则引擎（trigger/condition/action + 审计/指标/dry-run/热重载）",
-			Scope:        plugin.ScopeAccount,
-			Source:       plugin.SourceBuiltin,
-			Isolation:    plugin.IsolationInProc,
-			OptionalDeps: []string{"ai"},
+			APIVersion:      "v2",
+			Name:            pluginName,
+			Version:         "2.10.0",
+			Description:     "声明式工作流规则引擎（trigger/condition/action + 审计/指标/dry-run/热重载）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"workflow", "workflow-dedup"},
+			OptionalDeps:    []string{"ai"},
 		},
 		ConfigSchema: []plugin.ConfigField{
 			{Key: "version", Type: plugin.ConfigTypeInt, Description: "规则文档版本（当前为 1）"},

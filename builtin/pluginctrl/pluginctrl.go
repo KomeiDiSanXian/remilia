@@ -48,13 +48,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "pluginctrl",
-			Version:     "2.1.0",
-			Description: "插件查看与启停（/plugin list|info|off|on|reload|unload）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "pluginctrl",
+			Version:         "2.1.0",
+			Description:     "插件查看与启停（/plugin list|info|off|on|reload|unload）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"pluginctrl"},
 		},
 		Setup: setup,
 	}

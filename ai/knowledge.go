@@ -61,14 +61,25 @@ var (
 	ErrInvalidRetrievalConfig = errors.New("ai: invalid knowledgebase retrieval config")
 	// ErrQueryTooLarge 表示查询文本超过最大长度。
 	ErrQueryTooLarge = errors.New("ai: knowledgebase query is too large")
+	// ErrDocumentIncompatible 表示知识库文档记录 schema 版本不兼容（未来版本）。
+	ErrDocumentIncompatible = errors.New("ai: knowledgebase document schema is incompatible")
+	// ErrDocumentCorrupt 表示知识库文档记录 JSON 损坏。
+	ErrDocumentCorrupt = errors.New("ai: knowledgebase document is corrupt")
 )
 
+// DocumentSchemaVersion 是知识库文档持久化记录当前的 schema 版本。
+const DocumentSchemaVersion = 1
+
 // Document 是知识库中的一篇文档。
+//
+// 历史文档缺少 schema_version（视为版本 0）；读取兼容，下一次写入升级为 1。
+// 高于当前版本的记录返回 ErrDocumentIncompatible 并保留原始字节。
 type Document struct {
-	ID       string            `json:"id"`
-	Title    string            `json:"title,omitempty"`
-	Text     string            `json:"text"`
-	Metadata map[string]string `json:"metadata,omitempty"`
+	SchemaVersion int               `json:"schema_version,omitempty"`
+	ID            string            `json:"id"`
+	Title         string            `json:"title,omitempty"`
+	Text          string            `json:"text"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
 	// UpdatedAt 是 UTC 时间；零值在 Upsert 时填充为当前时间。
 	UpdatedAt time.Time `json:"updated_at"`
 	// Format 是摄入格式（text/markdown/json）；空值兼容旧文档，视为 text。
@@ -77,6 +88,23 @@ type Document struct {
 	ContentHash string `json:"content_hash,omitempty"`
 	// ChunkRefs 是确定性分块引用（偏移指向 Text）；旧文档可为空，由 reindex 补齐。
 	ChunkRefs []ChunkRef `json:"chunk_refs,omitempty"`
+}
+
+func decodeKnowledgeDocument(raw []byte) (Document, error) {
+	var doc Document
+	if err := jsonx.Unmarshal(raw, &doc); err != nil {
+		return Document{}, fmt.Errorf("%w: decode error: %v", ErrDocumentCorrupt, err)
+	}
+	switch doc.SchemaVersion {
+	case 0:
+		// 历史文档兼容读取，下次写入升级为当前版本。
+		doc.SchemaVersion = DocumentSchemaVersion
+	case DocumentSchemaVersion:
+	default:
+		return Document{}, fmt.Errorf("%w: schema_version %d (want <= %d)",
+			ErrDocumentIncompatible, doc.SchemaVersion, DocumentSchemaVersion)
+	}
+	return doc, nil
 }
 
 // HitChunk 是混合检索命中的块摘要。
@@ -452,6 +480,7 @@ func (kb *KnowledgeBase) Upsert(ctx context.Context, doc Document) (Document, er
 	if err := ctx.Err(); err != nil {
 		return Document{}, err
 	}
+	doc.SchemaVersion = DocumentSchemaVersion
 	doc.Title = strings.TrimSpace(strings.ToValidUTF8(doc.Title, "\uFFFD"))
 	doc.Text = strings.TrimSpace(strings.ToValidUTF8(doc.Text, "\uFFFD"))
 	if doc.Title == "" && doc.Text == "" {
@@ -495,6 +524,14 @@ func (kb *KnowledgeBase) Upsert(ctx context.Context, doc Document) (Document, er
 	defer kb.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return Document{}, err
+	}
+	if oldRaw, getErr := kb.store.Get(ctx, kb.namespace, "doc:"+doc.ID); getErr == nil {
+		if _, decErr := decodeKnowledgeDocument(oldRaw); decErr != nil {
+			// 未来版本/损坏记录不得被 Upsert 静默覆盖。
+			return Document{}, fmt.Errorf("ai: existing knowledgebase document %q: %w", doc.ID, decErr)
+		}
+	} else if !errors.Is(getErr, state.ErrNotFound) {
+		return Document{}, fmt.Errorf("ai: read existing knowledgebase document %q: %w", doc.ID, getErr)
 	}
 	if err := kb.store.Put(ctx, kb.namespace, "doc:"+doc.ID, raw); err != nil {
 		return Document{}, fmt.Errorf("ai: persist knowledgebase document %q: %w", doc.ID, err)
@@ -689,6 +726,7 @@ func (kb *KnowledgeBase) Ingest(ctx context.Context, req IngestRequest) (IngestR
 
 // encodeKnowledgeDocument 校验基础文档与含分块引用的存储记录大小上限。
 func encodeKnowledgeDocument(doc Document) ([]byte, error) {
+	doc.SchemaVersion = DocumentSchemaVersion
 	base := doc
 	base.ChunkRefs = nil
 	baseRaw, err := jsonx.Marshal(base)
@@ -709,7 +747,7 @@ func encodeKnowledgeDocument(doc Document) ([]byte, error) {
 }
 
 func (kb *KnowledgeBase) prepareIngestDocument(req IngestRequest, format IngestFormat, metadata map[string]string) (Document, []Chunk, error) {
-	doc := Document{Format: string(format)}
+	doc := Document{SchemaVersion: DocumentSchemaVersion, Format: string(format)}
 	title := strings.TrimSpace(req.Title)
 	id := strings.TrimSpace(req.ID)
 	updatedAt := req.UpdatedAt
@@ -798,9 +836,11 @@ func (kb *KnowledgeBase) findUnchangedDocument(ctx context.Context, doc Document
 		}
 		return Document{}, false, fmt.Errorf("ai: read knowledgebase document %q: %w", doc.ID, err)
 	}
-	var existing Document
-	if err := jsonx.Unmarshal(raw, &existing); err != nil {
-		return Document{}, false, nil
+	existing, decErr := decodeKnowledgeDocument(raw)
+	if decErr != nil {
+		// 未来版本/损坏文档必须显式失败并保留原始字节，不能视为“无变化”
+		// 后继续覆盖。
+		return Document{}, false, fmt.Errorf("ai: existing knowledgebase document %q: %w", doc.ID, decErr)
 	}
 	if existing.ID == "" {
 		existing.ID = doc.ID
@@ -888,8 +928,8 @@ func (kb *KnowledgeBase) getUnlocked(ctx context.Context, id string) (Document, 
 		}
 		return Document{}, fmt.Errorf("ai: read knowledgebase document %q: %w", id, err)
 	}
-	var doc Document
-	if err := jsonx.Unmarshal(raw, &doc); err != nil {
+	doc, err := decodeKnowledgeDocument(raw)
+	if err != nil {
 		return Document{}, fmt.Errorf("ai: decode knowledgebase document %q: %w", id, err)
 	}
 	return doc, nil

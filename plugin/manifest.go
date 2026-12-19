@@ -4,7 +4,12 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
+
+// APIVersion 是当前 v2 插件 API 版本；所有来源（builtin/native/WASM/pkgmgr）
+// 的 Manifest 必须精确声明该版本（#652）。
+const APIVersion = "v2"
 
 // Scope 是插件实例的作用域。
 type Scope string
@@ -64,6 +69,20 @@ type Manifest struct {
 	// 默认空列表表示不授予任何能力；未知/重复能力名会让 Manifest.Validate
 	// 失败。仅 WASM 沙箱运行时强制校验，builtin/native 插件保持既有行为。
 	Capabilities []Capability `json:"capabilities,omitempty"`
+	// StateNamespaces 显式声明该插件拥有的 state namespace（#650）。
+	//
+	// 用于保留既有 builtin 数据布局（如 permission/acl/ai.session），并让
+	// Host 的 Context.State 只允许访问已声明 namespace。未声明的 native/builtin
+	// 插件自动落在隔离的 plugin/<name>/ 前缀下。核心保留 namespace、其它插件
+	// 已声明 namespace 或冲突声明会在 Manifest/Register/pluginlint 阶段拒绝。
+	StateNamespaces []string `json:"state_namespaces,omitempty"`
+	// RebuildableStateNamespaces 声明可重建缓存 namespace（#650）；备份默认排除，
+	// 可通过 --include-cache 显式包含。
+	RebuildableStateNamespaces []string `json:"rebuildable_state_namespaces,omitempty"`
+	// StateSchemaVersion 是该插件持久化运行时状态的 schema 版本（#649）。
+	// 0 表示旧插件/未声明；升级时新版本可写入更高版本，包管理器在状态版本下降
+	// （更新降级或回滚到旧二进制）时显式拒绝，避免旧二进制读取/覆盖新格式。
+	StateSchemaVersion int `json:"state_schema_version,omitempty"`
 }
 
 // Validate 校验 Manifest 的合法组合。
@@ -73,6 +92,12 @@ func (m Manifest) Validate() error {
 	}
 	if err := ValidatePluginName(m.Name); err != nil {
 		return fmt.Errorf("plugin: manifest name %q: %w", m.Name, err)
+	}
+	if strings.TrimSpace(m.APIVersion) == "" {
+		return fmt.Errorf("plugin %s: api_version is required (want %q)", m.Name, APIVersion)
+	}
+	if m.APIVersion != APIVersion {
+		return fmt.Errorf("plugin %s: unsupported api_version %q (want %q)", m.Name, m.APIVersion, APIVersion)
 	}
 	switch m.Scope {
 	case ScopeAccount, ScopeNode, ScopeCluster:
@@ -101,6 +126,12 @@ func (m Manifest) Validate() error {
 	if err := validateCapabilities(m.Capabilities); err != nil {
 		return fmt.Errorf("plugin %s: %w", m.Name, err)
 	}
+	if err := ValidateStateNamespaceDeclarations(m); err != nil {
+		return fmt.Errorf("plugin %s: %w", m.Name, err)
+	}
+	if m.StateSchemaVersion < 0 {
+		return fmt.Errorf("plugin %s: state_schema_version must be >= 0", m.Name)
+	}
 	return nil
 }
 
@@ -128,10 +159,15 @@ type Descriptor struct {
 	// 通用校验通过后执行，输入是填充缺省值后的配置副本。钩子必须无 IO/无副作用，
 	// 供 --check 与 Host Setup 使用；返回带配置路径的错误。
 	ValidateConfig func(map[string]any) error
-	Setup          func(*Context) (any, error)
-	Activate       func(*Context) error
-	Deactivate     func(*Context) error
-	Teardown       func(*Context) error
+	// MigrateState 可选钩子（#649）：当 Manifest.StateSchemaVersion > 0 且持久化
+	// 记录 schema_version 低于目标版本时，在 Context.State 读取前执行迁移。
+	// 必须返回带目标 schema_version 的 JSON 对象；失败时 Host 保留原记录并返回
+	// ErrStateSchemaIncompatible。未提供钩子时旧版本记录会被显式拒绝。
+	MigrateState StateMigrateFunc
+	Setup        func(*Context) (any, error)
+	Activate     func(*Context) error
+	Deactivate   func(*Context) error
+	Teardown     func(*Context) error
 	// Reload 是可选的原地重载钩子。非 nil 时 ReloadPlugin 调用它而不是
 	// Teardown + Setup：
 	//   - prev 是当前实例（Setup 或上一次 Reload 的返回值）；

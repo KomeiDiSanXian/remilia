@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -19,13 +20,15 @@ const DefaultExternalPluginVersion = "0.0.0"
 
 // ExternalPlugin 是 external_plugins 配置项与包管理器共享的视图。
 type ExternalPlugin struct {
-	Name         string         `yaml:"name"`
-	Path         string         `yaml:"path"`
-	Version      string         `yaml:"version"`
-	Scope        string         `yaml:"scope"`
-	Events       []string       `yaml:"events"`
-	Capabilities []string       `yaml:"capabilities,omitempty"`
-	Extra        map[string]any `yaml:",inline" json:"extra,omitempty"`
+	Name         string   `yaml:"name"`
+	Path         string   `yaml:"path"`
+	Version      string   `yaml:"version"`
+	Scope        string   `yaml:"scope"`
+	Events       []string `yaml:"events"`
+	Capabilities []string `yaml:"capabilities,omitempty"`
+	// StateSchemaVersion 是签名 manifest 声明的持久化状态 schema 版本（#649）。
+	StateSchemaVersion int            `yaml:"state_schema_version,omitempty"`
+	Extra              map[string]any `yaml:",inline" json:"extra,omitempty"`
 }
 
 // Normalize 返回补齐默认值的配置项副本。
@@ -70,6 +73,7 @@ func RuntimeManifest(e ExternalPlugin) plugin.Manifest {
 	m.Scope = plugin.Scope(n.Scope)
 	m.Source = plugin.SourceWASM
 	m.Isolation = plugin.IsolationSandbox
+	m.StateSchemaVersion = n.StateSchemaVersion
 	if len(n.Capabilities) > 0 {
 		m.Capabilities = make([]plugin.Capability, len(n.Capabilities))
 		for i, capability := range n.Capabilities {
@@ -263,6 +267,12 @@ func externalPluginNode(entry ExternalPlugin) (*yaml.Node, error) {
 	}
 	addList("events", n.Events)
 	addList("capabilities", n.Capabilities)
+	if n.StateSchemaVersion != 0 {
+		node.Content = append(node.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "state_schema_version"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(n.StateSchemaVersion)},
+		)
+	}
 	if len(n.Extra) > 0 {
 		keys := make([]string, 0, len(n.Extra))
 		for key := range n.Extra {

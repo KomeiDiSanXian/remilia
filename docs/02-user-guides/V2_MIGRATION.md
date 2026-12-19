@@ -2,7 +2,7 @@
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
-> 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。
+> 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。跨版本兼容矩阵、旧记录迁移/未来版本拒绝与回滚规则见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 v2 已成为仓库根模块（`github.com/KomeiDiSanXian/remilia/v2`），v1 冻结在
 `v1-archived` 分支。迁移按「单账号灰度 → 观察 → 扩量 → 回滚」推进，任何一步都不要求停机迁移数据。
@@ -66,6 +66,8 @@ ha:
   spool:
     backend: wal
 ```
+
+- 兼容别名 `plugins.lang`/`admin.token` 会输出一次弃用告警（`--check`/doctor/启动/热加载），仍可工作；最早 `remilia v2.9.0` 移除，迁移方式见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 启动（当前从源码；v2.0.0 发布后使用 `./remilia`）：
 

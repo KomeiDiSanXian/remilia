@@ -16,6 +16,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/schema"
 )
 
 // DefaultMaxLineBytes 限制单行（manifest/header/payload 记录）大小，避免损坏输入耗尽内存。
@@ -343,6 +344,9 @@ func decodePayload(br *bufio.Reader, comp Component, opts VerifyOptions, sink pa
 			}
 			seen[ns+"\x00"+key] = struct{}{}
 			rec := StateRecord{Namespace: ns, Key: key, Value: state.CloneValue(value)}
+			if err := schema.Check(ns, key, rec.Value); err != nil {
+				return count, fmt.Errorf("backup: component %s line %d: %s/%s: %w", comp.ID, lineNo, ns, key, err)
+			}
 			if expires != nil {
 				t := expires.UTC()
 				rec.ExpiresAt = &t

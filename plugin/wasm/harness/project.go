@@ -193,8 +193,8 @@ func LoadManifestFile(path string) (manifest plugin.Manifest, err error) {
 	if err := manifest.Validate(); err != nil {
 		return manifest, fmt.Errorf("harness: manifest %s: %w", path, err)
 	}
-	if manifest.APIVersion != "v2" {
-		return manifest, fmt.Errorf("harness: manifest %s: api_version %q, want v2", path, manifest.APIVersion)
+	if manifest.APIVersion != plugin.APIVersion {
+		return manifest, fmt.Errorf("harness: manifest %s: api_version %q, want %s", path, manifest.APIVersion, plugin.APIVersion)
 	}
 	if manifest.Source != plugin.SourceWASM || manifest.Isolation != plugin.IsolationSandbox {
 		return manifest, fmt.Errorf("harness: manifest %s: source/isolation must be wasm/sandbox", path)

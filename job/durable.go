@@ -129,16 +129,30 @@ type persistedJob struct {
 
 func jobStateKey(id string) string { return "job/" + id }
 
+// ErrRecordIncompatible 表示 job 持久化记录 schema 版本高于当前支持版本。
+var ErrRecordIncompatible = errors.New("job: persisted job schema incompatible")
+
+// ErrRecordCorrupt 表示 job 持久化记录 JSON 损坏。
+var ErrRecordCorrupt = errors.New("job: corrupt job record")
+
 func (m *Manager) decodeJobRecord(raw []byte) (persistedJob, error) {
 	var rec persistedJob
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
-		return persistedJob{}, fmt.Errorf("job: corrupt job record: %w", err)
+		return persistedJob{}, fmt.Errorf("%w: corrupt job record: %v", ErrRecordCorrupt, err)
 	}
 	if rec.SchemaVersion != jobSchemaVersion {
-		return persistedJob{}, fmt.Errorf("job: unsupported job schema version %d", rec.SchemaVersion)
+		if rec.SchemaVersion == 0 {
+			rec.SchemaVersion = jobSchemaVersion
+		} else if rec.SchemaVersion > jobSchemaVersion {
+			return persistedJob{}, fmt.Errorf("%w: unsupported job schema version %d (want <= %d)",
+				ErrRecordIncompatible, rec.SchemaVersion, jobSchemaVersion)
+		} else {
+			return persistedJob{}, fmt.Errorf("%w: corrupt job record: unsupported job schema version %d",
+				ErrRecordCorrupt, rec.SchemaVersion)
+		}
 	}
 	if rec.Spec.ID == "" {
-		return persistedJob{}, errors.New("job: corrupt job record: missing id")
+		return persistedJob{}, fmt.Errorf("%w: missing id", ErrRecordCorrupt)
 	}
 	return rec, nil
 }
@@ -234,14 +248,13 @@ func (m *Manager) persistJobLocked(e *entry, runOwner string, runEpoch uint64) e
 	}
 	expected := e.persistedRaw
 	if len(expected) == 0 {
-		// 若存在损坏记录，先条件删除后重建。
 		if m.durableEnabled() {
 			if curRaw, err := m.dur.store.Get(context.Background(), m.dur.namespace, jobStateKey(e.spec.ID)); err == nil {
 				if _, decErr := m.decodeJobRecord(curRaw); decErr != nil {
-					_, _ = state.DeleteIf(context.Background(), m.dur.store, m.dur.namespace, jobStateKey(e.spec.ID), curRaw)
-				} else {
-					expected = curRaw
+					// 损坏/未来版本记录必须保留原字节并返回 typed error。
+					return fmt.Errorf("job: persist %s: %w", e.spec.ID, decErr)
 				}
+				expected = curRaw
 			}
 		}
 	}
@@ -320,7 +333,7 @@ func (m *Manager) persistRegistrationLocked(e *entry, existed bool) error {
 	}
 	cur, decErr := m.decodeJobRecord(curRaw)
 	if decErr != nil {
-		return nil
+		return decErr
 	}
 	m.applyPersistedLocked(e, cur, curRaw)
 	return nil

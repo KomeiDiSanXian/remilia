@@ -205,6 +205,7 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		PluginPackages:   inspectPluginPackages(cfg, path),
 		Secrets:          cfg.SecretValues(),
 		SecretConfigured: cfg.CheckSecretsConfigured() == nil,
+		Warnings:         cfg.DeprecationWarningLines(),
 	}
 	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
 	out.Media = mediaCfg

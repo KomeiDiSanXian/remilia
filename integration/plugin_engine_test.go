@@ -306,8 +306,12 @@ func TestPluginHostEngineEffectLifecycleAndReload(t *testing.T) {
 	if got := commandPayload(t, recvWithin(t, f.sink.sent, "bus effect")).Text; got != "bus:one" {
 		t.Fatalf("bus effect = %q, want bus:one", got)
 	}
-	if raw, err := st.Get(ctx, "p1", "state"); err != nil || string(raw) != "ready" {
+	// 未声明 StateNamespaces 的 native/builtin 插件状态自动隔离在 plugin/<name>/ 前缀下（#650）。
+	if raw, err := st.Get(ctx, "plugin/p1/p1", "state"); err != nil || string(raw) != "ready" {
 		t.Fatalf("p1 state = %q, %v", raw, err)
+	}
+	if raw, err := st.Get(ctx, "p1", "state"); !errors.Is(err, state.ErrNotFound) || len(raw) != 0 {
+		t.Fatalf("unscoped p1 state = %q, %v; want ErrNotFound", raw, err)
 	}
 
 	// Disable removes matchers and bus subscriptions; flush with /marker.

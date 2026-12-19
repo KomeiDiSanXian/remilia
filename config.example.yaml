@@ -49,7 +49,10 @@ secrets:
 
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
-  token: ""                  # 非空时要求 Authorization: Bearer <token>；等价于 owner 规则
+  # 已弃用：admin.token（单 token，等价 owner 规则）；请迁移到 admin.tokens 的显式
+  # {name, role} 规则。仍兼容并在 --check/doctor/启动/热加载各告警一次；
+  # 最早移除窗口 remilia v2.9.0（见 docs/v2/compatibility.md）。
+  token: ""
   # 命名 token + RBAC（#187）。token 与 tokens 至少配置一个时，所有非健康检查端点
   # 都要求 Bearer；单 token 配置保持向后兼容（owner）。
   # tokens:
@@ -130,6 +133,15 @@ egress:
   workers: 1                 # 每个订阅的并发投递数；1 保持顺序
   drop_policy: drop_oldest   # drop_oldest | drop_newest
   dlq_dir: data/v2/egress/dlq
+  # #648 JSONL DLQ 有界保留/轮转（默认 256MiB / 100000 条 / 720h / 3 个归档）：
+  # dlq_retention:
+  #   max_bytes: 268435456     # 负数/0 关闭该维度；显式 disabled: true 关闭全部限制
+  #   max_records: 100000
+  #   max_age: 720h
+  #   archive_dir: ""          # 非空时裁剪记录写入归档并按 max_archives 保留最新
+  #   max_archives: 3
+  # dlq_max_list_records: 10000 # admin/CLI 列表默认读取上限；超出返回 typed limit 错误
+  # 轮转/清理/归档约束与 remilia-dlq CLI 见 docs/04-operations/EGRESS.md、DLQ.md。
   subscriptions: []
   # subscriptions:
   #   - name: audit
@@ -398,8 +410,14 @@ identity:
   # max_entries: 1000       # 仅 file：单租户 identity namespace 条目上限
 
 dlq:
-  enabled: false            # handler 失败写入 data/v2/.../dlq/handler.jsonl（检查/重投见 docs/04-operations/DLQ.md）
+  enabled: false            # handler 失败写入 data/v2/.../dlq/handler.jsonl（检查/重投见 docs/04-operations/DLQ.md；保留/轮转见 #648）
   # dir: data/v2/dlq       # 自定义根目录：<dir>/<tenant>/<platform>/<account>/handler.jsonl
+  # retention:             # 默认有界（256MiB / 100000 条 / 720h / 3 个归档）；关闭需显式 disabled: true
+  #   max_bytes: 268435456
+  #   max_records: 100000
+  #   max_age: 720h
+  #   archive_dir: ""
+  #   max_archives: 3
 
 i18n:
   fallback: zh-CN
@@ -693,7 +711,8 @@ plugins:
   #       interval: 5m
   #       initial: false
   # jobs: {}                  # /job list | /job status|run|cancel|history <id>（持久化状态见 docs/04-operations/SCHEDULER.md）
-  # i18n: {}                  # manifest 名为 i18n；旧 plugins.lang 会别名到此处（#285）；命令 /lang list | /lang set <locale>
+  # i18n: {}                  # manifest 名为 i18n；已弃用别名 plugins.lang 仍兼容（告警一次，
+  #                            # 最早 remilia v2.9.0 移除，见 docs/v2/compatibility.md）；命令 /lang list | /lang set <locale>
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
   # dice: {}                  # /r 2d6+3
@@ -755,6 +774,8 @@ plugins:
 #   Host.DispatchEvent 由账号 runtime 显式路由（事件效果仍走账号 outbox 路径）。
 # events 默认 [group_message, private_message, guild_message, interaction]。
 # 启用 plugins.trust 时，lockfile 必须同时固定 manifest（含 capabilities）与 .wasm 哈希。
+# manifest 的 api_version 必须严格为 v2；state_schema_version 声明该插件运行时状态
+# 记录（JSON 对象，含整数 schema_version）的目标版本（#649/#652，详见 docs/v2/compatibility.md）。
 # 详见 docs/06-plugins/WASM_RUNTIME.md。
 # external_plugins:
 #   - name: echo
@@ -763,6 +784,7 @@ plugins:
 #     scope: account         # account | node | cluster；默认 account
 #     events: [group_message, private_message]
 #     capabilities: [state, config, scheduler, audit, media, i18n]
+#     # state_schema_version: 1  # 可选；>0 时状态记录必须带 schema_version，旧记录需迁移钩子
 #     # 可选：声明 plugins.echo 的校验规则，guest 通过 host_config 读取校验后的配置
 #     config_schema:
 #       - {key: greeting, type: string, required: true, pattern: '^[A-Za-z0-9 _-]+$'}

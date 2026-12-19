@@ -473,6 +473,7 @@ func (r *configReloader) accept(raw []byte, next *Config, restart, diagnostics [
 	r.mu.Unlock()
 
 	r.logger.Info("config: reloaded", "path", r.path)
+	next.LogDeprecationWarnings(r.logger)
 	if len(restart) > 0 {
 		r.logger.Warn("config: restart required for changed fields; hot-reloadable fields were applied",
 			"fields", restart, "diagnostics", diagnostics)

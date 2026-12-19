@@ -100,13 +100,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "permission",
-			Version:     "2.2.0",
-			Description: "账号级权限、角色、角色邀请码与 /perm 管理命令",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "permission",
+			Version:         "2.2.0",
+			Description:     "账号级权限、角色、角色邀请码与 /perm 管理命令",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"permission"},
 		},
 		Setup: setup,
 	}

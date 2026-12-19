@@ -18,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/secret"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -401,6 +402,9 @@ func buildRestorePlan(archive *backup.Archive, cfg *app.Config, selectedKeys []s
 				return nil, nil, false, fmt.Errorf("%w: record namespace %q is outside component account scope %q",
 					backup.ErrScopeViolation, ns, accountKey)
 			}
+			if err := validateRestoredStateNamespace(accountKey, ns); err != nil {
+				return nil, nil, false, err
+			}
 			plan.Entries = append(plan.Entries, stateEntryFromBackup(rec))
 		}
 	}
@@ -419,6 +423,36 @@ func buildRestorePlan(archive *backup.Archive, cfg *app.Config, selectedKeys []s
 		plans = append(plans, *plan)
 	}
 	return plans, mediaFiles, haveMedia, nil
+}
+
+func validateRestoredStateNamespace(accountKey, ns string) error {
+	logical := strings.TrimPrefix(ns, accountKey+"/")
+	switch {
+	case strings.HasPrefix(logical, "wasm/"):
+		rest := strings.TrimPrefix(logical, "wasm/")
+		accountPrefix := accountKey + "/"
+		if !strings.HasPrefix(rest, accountPrefix) {
+			return fmt.Errorf("%w: wasm namespace %q is not scoped to account %q", backup.ErrScopeViolation, ns, accountKey)
+		}
+		rest = strings.TrimPrefix(rest, accountPrefix)
+		pluginName, _, ok := strings.Cut(rest, "/")
+		if !ok || pluginName == "" {
+			return fmt.Errorf("%w: wasm namespace %q is missing plugin/guest scope", backup.ErrScopeViolation, ns)
+		}
+		if err := plugin.ValidatePluginName(pluginName); err != nil {
+			return fmt.Errorf("%w: wasm namespace %q: %v", backup.ErrScopeViolation, ns, err)
+		}
+	case strings.HasPrefix(logical, "plugin/"):
+		rest := strings.TrimPrefix(logical, "plugin/")
+		pluginName, _, ok := strings.Cut(rest, "/")
+		if !ok || pluginName == "" {
+			return fmt.Errorf("%w: plugin namespace %q is missing plugin scope", backup.ErrScopeViolation, ns)
+		}
+		if err := plugin.ValidatePluginName(pluginName); err != nil {
+			return fmt.Errorf("%w: plugin namespace %q: %v", backup.ErrScopeViolation, ns, err)
+		}
+	}
+	return nil
 }
 
 func stateTargetPath(cfg *app.Config, ac app.AccountConfig, backend string) (string, error) {

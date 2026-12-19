@@ -6,7 +6,7 @@
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
 可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错），
 再用 `remilia doctor --config=config.v2.yaml` 检查目录、后端、凭据与插件依赖
-（见 [启动前自检（doctor）](DOCTOR.md)）。
+（见 [启动前自检（doctor）](DOCTOR.md)）。旧配置键 `plugins.lang`/`admin.token` 仍兼容并会在 `--check`/doctor/启动/热加载输出一次弃用告警，最早 `remilia v2.9.0` 移除，详见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 ## 1. 快速检查
 
@@ -77,6 +77,10 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    每行一条 JSON，含事件与错误）。用 `remilia dlq handlers list --config config.v2.yaml`
    脱敏查看，确认修复后以 `remilia dlq handlers redrive --config config.v2.yaml --id <id> --offline`
    安全重投；详见 [Handler 死信检查与重投](../04-operations/DLQ.md)。
+   文件默认按 `dlq.retention`（256 MiB / 100000 条 / 720h）有界轮转；用
+   `remilia dlq handlers stats|prune` 查看/清理，egress DLQ 用 `remilia-dlq -egress-stats|-egress-prune`
+   及 `-egress-limit`（见 [EGRESS.md](../04-operations/EGRESS.md)）。磁盘告警/写失败会返回错误，
+   不要直接截断运行中的 JSONL；logrotate 使用 `copytruncate` 或仅处理过期归档。
 6. **存储健康/损坏尾**：用 `remilia storage inspect --config config.v2.yaml --json` 只读查看
    WAL/outbox/filestore/sqlite 健康，`--repair` 仅允许在停机/持租约时执行安全恢复；见
    [统一存储检查与修复](../04-operations/STORAGE.md)。

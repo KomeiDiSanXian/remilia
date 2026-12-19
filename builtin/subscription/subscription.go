@@ -51,13 +51,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "subscription",
-			Version:     "2.0.0",
-			Description: "HTTP 订阅源轮询（scheduler + Emitter）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "subscription",
+			Version:         "2.0.0",
+			Description:     "HTTP 订阅源轮询（scheduler + Emitter）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"subscription"},
 		},
 		Setup: setup,
 	}

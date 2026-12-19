@@ -10,7 +10,6 @@ package backup
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -19,7 +18,6 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
-	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 // Schema 版本：1 = 信封加密行，0 = 历史明文行。
@@ -222,44 +220,6 @@ func decodeLine(line []byte, scope string, keyring *envelope.Keyring, allowLegac
 	default:
 		return Record{}, envelope.ErrCorrupt
 	}
-}
-
-// Snapshot 从 state.Store 读取给定 namespaces 的全部记录（明文值）。
-func Snapshot(ctx context.Context, store state.Store, namespaces []string) ([]Record, error) {
-	if store == nil {
-		return nil, errors.New("secret/backup: store is required")
-	}
-	var out []Record
-	for _, ns := range namespaces {
-		if err := state.ValidateNamespace(ns); err != nil {
-			return nil, err
-		}
-		items, err := store.List(ctx, ns, "", 0)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			out = append(out, Record{
-				Namespace: ns,
-				Key:       item.Key,
-				Value:     state.CloneValue(item.Value),
-			})
-		}
-	}
-	return out, nil
-}
-
-// Restore 把解密后的记录写回 state.Store（Put 覆盖同 key）。
-func Restore(ctx context.Context, store state.Store, records []Record) error {
-	if store == nil {
-		return errors.New("secret/backup: store is required")
-	}
-	for _, rec := range records {
-		if err := store.Put(ctx, rec.Namespace, rec.Key, rec.Value); err != nil {
-			return fmt.Errorf("secret/backup: restore %s/%s: %w", rec.Namespace, rec.Key, err)
-		}
-	}
-	return nil
 }
 
 // CreatedAt 仅是占位时间辅助，便于调用方在 manifest 中使用确定性时间源。

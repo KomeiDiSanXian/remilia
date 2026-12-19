@@ -315,16 +315,31 @@ func schedulerClaimKey(name string, occurrence time.Time) string {
 	return "claim/" + name + "/" + strconv.FormatInt(occurrence.UTC().UnixNano(), 10)
 }
 
+// ErrRecordIncompatible 表示 scheduler 持久化记录 schema 版本高于当前支持版本。
+var ErrRecordIncompatible = errors.New("scheduler: persisted job schema incompatible")
+
+// ErrRecordCorrupt 表示 scheduler 持久化记录 JSON 损坏。
+var ErrRecordCorrupt = errors.New("scheduler: corrupt persisted job record")
+
 func (s *Scheduler) decodeJobRecord(raw []byte) (persistedSchedulerJob, error) {
 	var rec persistedSchedulerJob
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
-		return persistedSchedulerJob{}, fmt.Errorf("scheduler: corrupt job record: %w", err)
+		return persistedSchedulerJob{}, fmt.Errorf("%w: corrupt job record: %v", ErrRecordCorrupt, err)
 	}
 	if rec.SchemaVersion != schedulerSchemaVersion {
-		return persistedSchedulerJob{}, fmt.Errorf("scheduler: unsupported job schema version %d", rec.SchemaVersion)
+		if rec.SchemaVersion == 0 {
+			// legacy 记录缺少 schema_version：读取时升级，后续写回当前版本。
+			rec.SchemaVersion = schedulerSchemaVersion
+		} else if rec.SchemaVersion > schedulerSchemaVersion {
+			return persistedSchedulerJob{}, fmt.Errorf("%w: unsupported job schema version %d (want <= %d)",
+				ErrRecordIncompatible, rec.SchemaVersion, schedulerSchemaVersion)
+		} else {
+			return persistedSchedulerJob{}, fmt.Errorf("%w: corrupt job record: unsupported job schema version %d",
+				ErrRecordCorrupt, rec.SchemaVersion)
+		}
 	}
 	if rec.Name == "" {
-		return persistedSchedulerJob{}, errors.New("scheduler: corrupt job record: missing name")
+		return persistedSchedulerJob{}, fmt.Errorf("%w: missing name", ErrRecordCorrupt)
 	}
 	return rec, nil
 }
@@ -344,7 +359,6 @@ func (s *Scheduler) loadPersistedJob(name string) (*persistedSchedulerJob, []byt
 	if err != nil {
 		s.metrics.corrupt.Add(1)
 		s.reportPersistError(err)
-		// 损坏记录隔离：调用方按无持久记录处理并允许覆盖修复，绝不 panic。
 		return nil, nil, err
 	}
 	return &rec, raw, nil
@@ -451,31 +465,16 @@ func (s *Scheduler) persistJobLocked(j *job, runOwner string, runEpoch uint64) e
 		}
 		if getErr == nil {
 			cur, decErr := s.decodeJobRecord(curRaw)
-			if decErr == nil {
-				if s.isStaleAgainst(cur, runOwner, runEpoch) {
-					s.metrics.staleCommits.Add(1)
-					return fmt.Errorf("%w: job %s epoch=%d current=%d", ErrStaleOwner, j.name, runEpoch, cur.Epoch)
-				}
-				// 同 owner 并发更新：保留当前状态再重试一次。
-				expected = curRaw
-			} else {
-				// 损坏记录允许被新状态覆盖修复。
-				if okDele, delErr := state.DeleteIf(context.Background(), s.dur.store, s.dur.namespace, schedulerJobKey(j.name), curRaw); delErr != nil {
-					return delErr
-				} else if okDele {
-					ok, err = s.dur.store.CAS(context.Background(), s.dur.namespace, schedulerJobKey(j.name), nil, raw)
-					if err != nil {
-						return err
-					}
-					if ok {
-						j.persistedRaw = raw
-						j.reactivated = false
-						s.afterPersistLocked()
-						return nil
-					}
-				}
-				expected = nil
+			if decErr != nil {
+				// 损坏/未来版本记录必须保留字节并返回 typed error，禁止删除后覆盖。
+				return fmt.Errorf("scheduler: job %s: %w", j.name, decErr)
 			}
+			if s.isStaleAgainst(cur, runOwner, runEpoch) {
+				s.metrics.staleCommits.Add(1)
+				return fmt.Errorf("%w: job %s epoch=%d current=%d", ErrStaleOwner, j.name, runEpoch, cur.Epoch)
+			}
+			// 同 owner 并发更新：保留当前状态再重试一次。
+			expected = curRaw
 		}
 	}
 	if expected == nil {
@@ -824,7 +823,7 @@ func (s *Scheduler) persistRegistrationLocked(j *job, existed bool) error {
 	}
 	cur, decErr := s.decodeJobRecord(curRaw)
 	if decErr != nil {
-		return nil
+		return decErr
 	}
 	if cur.Canceled || cur.Removed {
 		// 并发创建/取消竞争下仍按重新注册意图激活本地任务，待取得所有权后补写。

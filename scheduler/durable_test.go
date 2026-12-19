@@ -15,7 +15,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/KomeiDiSanXian/remilia/v2/clock"
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/leaktest"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/testutil"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -700,17 +699,27 @@ func TestSchedulerDurableCorruptStateIsolatedParity(t *testing.T) {
 			t.Fatalf("%s good runs after re-register = %d, want 2", env.name, st.Runs)
 		}
 
-		// 损坏记录被新注册覆盖修复，不再重复报告或 panic。
-		if err := s.Every("broken", time.Hour, func(context.Context) error { return nil }); err != nil {
-			t.Fatalf("%s overwrite corrupt record: %v", env.name, err)
-		}
-		raw, err := env.reopen().Get(context.Background(), "scheduler", "job/broken")
+		// 损坏/未来版本记录不能被新注册覆盖，必须返回 typed error 且保留原字节（#649）。
+		corruptRaw, err := env.reopen().Get(context.Background(), "scheduler", "job/broken")
 		if err != nil {
-			t.Fatalf("%s read repaired record: %v", env.name, err)
+			t.Fatalf("%s read corrupt record: %v", env.name, err)
 		}
-		var rec persistedSchedulerJob
-		if err := jsonx.Unmarshal(raw, &rec); err != nil || rec.Name != "broken" || rec.SchemaVersion != schedulerSchemaVersion {
-			t.Fatalf("%s repaired record = %+v err=%v", env.name, rec, err)
+		if err := s.Every("broken", time.Hour, func(context.Context) error { return nil }); !errors.Is(err, ErrRecordCorrupt) {
+			t.Fatalf("%s overwrite corrupt err = %v, want ErrRecordCorrupt", env.name, err)
+		}
+		afterRaw, err := env.reopen().Get(context.Background(), "scheduler", "job/broken")
+		if err != nil || string(afterRaw) != string(corruptRaw) {
+			t.Fatalf("%s corrupt record changed = (%q, %v), want preserved %q", env.name, afterRaw, err, corruptRaw)
+		}
+		futureRaw := []byte(`{"schema_version":99,"name":"future"}`)
+		if err := s.dur.store.Put(context.Background(), "scheduler", "job/future", futureRaw); err != nil {
+			t.Fatalf("%s Put future: %v", env.name, err)
+		}
+		if err := s.Every("future", time.Hour, func(context.Context) error { return nil }); !errors.Is(err, ErrRecordIncompatible) {
+			t.Fatalf("%s future record err = %v, want ErrRecordIncompatible", env.name, err)
+		}
+		if raw, err := s.dur.store.Get(context.Background(), "scheduler", "job/future"); err != nil || string(raw) != string(futureRaw) {
+			t.Fatalf("%s future record changed = (%q, %v), want preserved", env.name, raw, err)
 		}
 
 		// 损坏 claim 记录必须隔离并阻止重复执行（fail-closed），不 panic。

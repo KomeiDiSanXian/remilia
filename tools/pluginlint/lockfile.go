@@ -282,6 +282,28 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (plugin.Manif
 			if err != nil {
 				return m, err
 			}
+		case "StateNamespaces":
+			value, err := evalStringSlice(key.Name, kv.Value, consts)
+			m.StateNamespaces = value
+			if err != nil {
+				return m, err
+			}
+		case "RebuildableStateNamespaces":
+			value, err := evalStringSlice(key.Name, kv.Value, consts)
+			m.RebuildableStateNamespaces = value
+			if err != nil {
+				return m, err
+			}
+		case "StateSchemaVersion":
+			if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.INT {
+				value, err := strconv.Atoi(lit.Value)
+				if err != nil {
+					return m, fmt.Errorf("field %s must be an integer literal", key.Name)
+				}
+				m.StateSchemaVersion = value
+				continue
+			}
+			return m, fmt.Errorf("field %s must be an integer literal", key.Name)
 		default:
 			return m, fmt.Errorf("unknown field %q (update tools/pluginlint when the manifest schema changes)", key.Name)
 		}

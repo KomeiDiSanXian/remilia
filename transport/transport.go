@@ -1,6 +1,6 @@
 // Package transport 定义 v2 的入站连接、编解码与出站发送接口。
 //
-// Source/Codec/Sink 是 AccountRuntime 内部件；插件与 worker 只能看到 effect.Emitter。
+// Source/Codec/Sink 是 runtime.Runtime 内部件；插件与 worker 只能看到 effect.Emitter。
 package transport
 
 import (
@@ -107,7 +107,7 @@ type CursorCommitter interface {
 	CommitCursor(ctx context.Context, cursor Cursor) error
 }
 
-// Sink 是账号级发送器；只由 gateway/AccountRuntime 持有。
+// Sink 是账号级发送器；只由 gateway/runtime.Runtime 持有。
 type Sink interface {
 	Send(ctx context.Context, cmd RawCommand) (Receipt, error)
 	Limits() RateLimits

@@ -80,6 +80,14 @@ func (s *session) checkConfig(context.Context) Check {
 	if len(refs) > 0 {
 		check.Message = fmt.Sprintf("config parsed with strict fields (%d accounts; %d env vars expanded)", len(s.cfg.Accounts), len(refs))
 	}
+	if len(s.cfg.Warnings) > 0 {
+		if len(s.cfg.Warnings) == 1 {
+			check.Message += "; deprecation warning: " + s.cfg.Warnings[0]
+		} else {
+			check.Message += fmt.Sprintf("; %d deprecation warnings: %s", len(s.cfg.Warnings), strings.Join(s.cfg.Warnings, " | "))
+		}
+		details["deprecation_warnings"] = append([]string(nil), s.cfg.Warnings...)
+	}
 	check.Details = details
 	return check
 }

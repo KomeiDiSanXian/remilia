@@ -175,13 +175,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "autoresponder",
-			Version:     "2.1.0",
-			Description: "关键词自动回复（exact/prefix/regex/contains + 冷却 + 持久化）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "autoresponder",
+			Version:         "2.1.0",
+			Description:     "关键词自动回复（exact/prefix/regex/contains + 冷却 + 持久化）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"autoresponder"},
 		},
 		Setup: setup,
 	}

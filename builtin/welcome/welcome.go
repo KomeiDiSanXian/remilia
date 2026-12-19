@@ -191,13 +191,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "welcome",
-			Version:     "2.0.0",
-			Description: "成员加入欢迎/离开告别（全局默认 + 按会话覆盖，{user}/{group} 占位符）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "welcome",
+			Version:         "2.0.0",
+			Description:     "成员加入欢迎/离开告别（全局默认 + 按会话覆盖，{user}/{group} 占位符）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"welcome"},
 		},
 		Setup: setup,
 	}

@@ -1,0 +1,13 @@
+{
+  "chat_id": "legacy",
+  "created_at": "2026-12-19T09:00:00Z",
+  "entries": [
+    {
+      "content": "old",
+      "id": "u1",
+      "role": "user"
+    }
+  ],
+  "revision": 1,
+  "updated_at": "2026-12-19T09:00:00Z"
+}

@@ -34,7 +34,8 @@ type configSectionSpec struct {
 // TestConfigSectionSpecsCoverAllTopLevelConfigFields 会校验每个字段要么被
 // configSectionSpecs 覆盖，要么在此登记原因，避免新增配置段漏报。
 var ignoredConfigFields = map[string]string{
-	"secretMeta": "内部密钥解析元数据，由 secrets 段与解析选项派生，不是独立配置段",
+	"secretMeta":   "内部密钥解析元数据，由 secrets 段与解析选项派生，不是独立配置段",
+	"deprecations": "配置加载阶段的弃用告警元数据，不参与配置差异比较与热加载",
 }
 
 // configSectionSpecs 是顶层配置段的固定顺序；新增配置段时必须同步加入，

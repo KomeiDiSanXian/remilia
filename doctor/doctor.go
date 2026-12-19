@@ -187,6 +187,8 @@ type Config struct {
 	Accounts         []Account
 	// Media 是媒体缓存后端快照（#432）。
 	Media MediaConfig
+	// Warnings 是配置加载阶段记录的弃用/兼容告警（不含配置值）。
+	Warnings []string
 }
 
 // PluginPackage 是外部插件安装健康条目（#427）。

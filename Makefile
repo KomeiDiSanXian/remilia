@@ -1,4 +1,4 @@
-.PHONY: all build build-dlq build-import build-replay test test-short coverage fuzz-seed fuzz-nightly fuzz-smoke conformance matrix lint clean tidy fmt vet docker-build docker-binary run check release-check print-version help
+.PHONY: all build build-dlq build-import build-replay test test-short coverage fuzz-seed fuzz-nightly fuzz-smoke conformance matrix lint arch clean tidy fmt vet docker-build docker-binary run check release-check print-version help
 
 APP_NAME              ?= remilia
 
@@ -47,6 +47,7 @@ help:
 	@echo "  make conformance  - Run the transport adapter conformance suite"
 	@echo "  make matrix       - Regenerate docs/notes/44-capability-matrix.md"
 	@echo "  make lint         - Run golangci-lint"
+	@echo "  make arch         - Run architecture/layering checks (tools/archlint)"
 	@echo "  make fmt          - go fmt + go fix"
 	@echo "  make vet          - go vet"
 	@echo "  make check        - validate config.v2.yaml (if present)"
@@ -55,7 +56,7 @@ help:
 	@echo "  make release-check TAG=<tag> - Validate a framework/distribution tag locally"
 	@echo "  make clean        - Remove build artifacts"
 
-all: tidy fmt vet test build
+all: tidy fmt vet arch test build
 
 # print-version 不依赖其它目标，供测试和发布前检查确认两条版本线的显式回落值。
 print-version:
@@ -106,6 +107,9 @@ matrix:
 
 lint:
 	golangci-lint run ./...
+
+arch:
+	$(GO) run ./tools/archlint -root .
 
 fmt:
 	$(GO) fmt ./...

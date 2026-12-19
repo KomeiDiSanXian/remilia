@@ -32,6 +32,8 @@ func stateProbeRegistry(t *testing.T, probe *offlineStateProbe) *plugin.Registry
 				Scope:      plugin.ScopeAccount,
 				Source:     plugin.SourceBuiltin,
 				Isolation:  plugin.IsolationInProc,
+				// 测试探针显式声明访问旧式 "secret" namespace，验证加密包装后的明文。
+				StateNamespaces: []string{"secret"},
 			},
 			Setup: func(pctx *plugin.Context) (any, error) {
 				if pctx.State == nil {

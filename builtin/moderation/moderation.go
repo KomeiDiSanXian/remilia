@@ -137,13 +137,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "moderation",
-			Version:     "2.2.0",
-			Description: "禁言/踢人/警告/清屏（/mute、/kick、/warn、/warnings、/clean）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "moderation",
+			Version:         "2.2.0",
+			Description:     "禁言/踢人/警告/清屏（/mute、/kick、/warn、/warnings、/clean）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"moderation"},
 		},
 		Setup: setup,
 	}

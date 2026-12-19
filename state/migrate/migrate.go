@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/schema"
 )
 
 // PolicyFail 是唯一支持的冲突策略：检测到冲突即失败并报告。
@@ -150,6 +151,9 @@ func Run(ctx context.Context, src, dst state.Store, opts Options) (Result, error
 	if err != nil {
 		return Result{}, fmt.Errorf("state/migrate: validate destination: %w", err)
 	}
+	if issues := inspectSchemaEntries(srcEntries, dstEntries); len(issues) > 0 {
+		return Result{}, &schema.Error{Issues: issues}
+	}
 	result := Result{
 		SourceRecords:            len(srcEntries),
 		DestinationRecordsBefore: len(dstEntries),
@@ -234,6 +238,20 @@ func Run(ctx context.Context, src, dst state.Store, opts Options) (Result, error
 	result.Verified = true
 	result.Checksum = state.ChecksumEntries(state.LiveEntries(srcEntries, now()))
 	return result, nil
+}
+
+// inspectSchemaEntries 检查源/目标状态中已知版本化记录的 schema 版本；
+// 未来版本或损坏记录 fail closed，迁移不会写入任何目标记录。
+func inspectSchemaEntries(groups ...[]state.Entry) []schema.Issue {
+	var out []schema.Issue
+	for _, entries := range groups {
+		items := make([]schema.Entry, 0, len(entries))
+		for _, entry := range entries {
+			items = append(items, schema.Entry{Namespace: entry.Namespace, Key: entry.Key, Value: entry.Value})
+		}
+		out = append(out, schema.InspectEntries(items)...)
+	}
+	return out
 }
 
 func verifyDestination(ctx context.Context, dst state.Store, prefix string, srcEntries []state.Entry, now func() time.Time) error {

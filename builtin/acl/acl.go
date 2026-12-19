@@ -114,13 +114,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "acl",
-			Version:     "2.1.0",
-			Description: "账号级黑白名单（用户模式/会话）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "acl",
+			Version:         "2.1.0",
+			Description:     "账号级黑白名单（用户模式/会话）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"acl"},
 		},
 		Setup: setup,
 	}

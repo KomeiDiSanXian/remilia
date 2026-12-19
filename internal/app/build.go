@@ -906,7 +906,11 @@ func BuildDLQ(cfg *Config, ac AccountConfig) (func(context.Context, event.Event,
 	if dir == "" {
 		return nil, func() error { return nil }, nil
 	}
-	f, err := dlq.Open(filepath.Join(dir, "handler.jsonl"))
+	policy, err := cfg.DLQ.Retention.Policy()
+	if err != nil {
+		return nil, func() error { return nil }, fmt.Errorf("dlq.retention: %w", err)
+	}
+	f, err := dlq.OpenWithOptions(filepath.Join(dir, "handler.jsonl"), dlq.Options{Retention: policy})
 	if err != nil {
 		// #208：失败时也要返回可调用的 closer。buildRuntime 的错误清理路径会直接
 		// 调用 closeDLQ()；返回 nil 会让 nil 函数调用 panic，掩盖真正的配置错误。

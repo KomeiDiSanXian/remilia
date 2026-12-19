@@ -73,6 +73,8 @@ var (
 	ErrEmptyReceipt = errors.New("wal: empty receipt")
 	// ErrCorrupt 表示记录损坏。
 	ErrCorrupt = errors.New("wal: corrupt record")
+	// ErrUnsupportedVersion 表示记录头版本高于当前二进制支持的 WAL 版本（#652）。
+	ErrUnsupportedVersion = errors.New("wal: unsupported version")
 	// ErrRecordTooLarge 表示单条记录超过上限。
 	ErrRecordTooLarge = errors.New("wal: record too large")
 	// ErrNotFound 表示 receipt 不存在。
@@ -359,7 +361,7 @@ func (w *WAL) load() error {
 			return fmt.Errorf("%w: bad magic 0x%x at offset %d", ErrCorrupt, got, offset)
 		}
 		if got := binary.BigEndian.Uint16(header[4:6]); got != version {
-			return fmt.Errorf("%w: unsupported version %d", ErrCorrupt, got)
+			return fmt.Errorf("%w: %w %d", ErrCorrupt, ErrUnsupportedVersion, got)
 		}
 		length := binary.BigEndian.Uint32(header[8:12])
 		if length == 0 || length > maxRecord {
