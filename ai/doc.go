@@ -10,8 +10,9 @@
 //   - [ModelLister]/[TextEmbedder]：可选模型列表与 Provider 内嵌嵌入能力；
 //   - [Tool] / [Registry]：工具发现、权限检查与执行；执行前必须通过
 //     [Authorizer]，拒绝的工具不会运行；
-//   - [MCPClient]：JSON-RPC 2.0 over HTTP 的 MCP 客户端，负责
-//     initialize / tools/list / tools/call，并把远程工具暴露为带
+//   - [MCPClient]：JSON-RPC 2.0 over Streamable HTTP、旧版 HTTP+SSE 与 stdio
+//     的 MCP 客户端，负责 initialize / 分页 tools/list / tools/call、通知
+//     （tools/list_changed）、有界重连与清理，并把远程工具暴露为带
 //     ai.tool.<server>.<name> 权限的 [Tool]；
 //   - [KnowledgeBase]：基于 state.Store 的文档存储、确定性分块、
 //     关键词/混合检索（BM25 近似 + 可选嵌入向量）；默认无嵌入保持兼容，

@@ -151,10 +151,10 @@ plugins:
 5. **HA**：需要跨机接管时，再切到 `lease: etcd|k8s` + `spool: redis` +
    Redis `DedupStore`；见第 5 节。
 6. **AI 账号**：使用 v1 AI/MCP/知识库的账号需先阅读
-   [AI 迁移闸门](../04-operations/AI.md)：v2 已实现新的最小路径（OpenAI 兼容/echo
-   provider、MCP Streamable HTTP 工具、state/filestore 关键词知识库、按会话 opt-in 的
-   messagelog 历史注入、流式回复与工具权限）；Anthropic provider、MCP stdio、技能、
-   待办/计划/审批、多模态附件及部分 `/ai` 子命令尚未移植。
+   [AI 迁移闸门](../04-operations/AI.md)：v2 已实现 OpenAI/Anthropic/echo provider、
+   MCP Streamable HTTP/旧版 SSE/stdio（分页、通知刷新、重连与子进程清理）、
+   state/filestore 关键词/混合知识库、按会话 opt-in 的 messagelog 历史注入、
+   多模态引用消息、流式回复与工具权限；技能、待办/计划/审批及部分 `/ai` 子命令尚未移植。
 
 演练脚本、真实账号检查清单与回滚记录模板见
 [`V2_CUTOVER_DRILL.md`](V2_CUTOVER_DRILL.md)。本地进程级演练已于 2026-12-12 PASS，

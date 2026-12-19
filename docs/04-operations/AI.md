@@ -1,19 +1,20 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#438、#436）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#438、#436、#437）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
 > MCP 客户端 + state 知识库（#438 增加确定性分块、嵌入提供方、in-state 向量索引与
 > BM25+向量混合检索，默认仍保持关键词 BM25；#436 增加 Provider 能力契约、
 > Anthropic Messages 兼容 Provider、多模态引用消息、流式工具/推理增量与重试/回退
-> 策略）。使用 AI 能力的账号必须走本文末尾的迁移闸门，在闸门通过前继续留在 v1。
+> 策略；#437 补齐 MCP 的 Streamable HTTP/旧版 SSE/stdio 传输、分页、通知刷新、
+> 有界重连与生命周期清理）。使用 AI 能力的账号必须走本文末尾的迁移闸门，在闸门通过前继续留在 v1。
 
 ## 1. 包边界
 
 | 位置 | 职责 | 是否依赖账号/插件状态 |
 |---|---|---|
-| `ai/`（framework） | `Provider` 能力契约、`EchoProvider`/`OpenAIProvider`/`AnthropicProvider`、多模态 `ContentPart`、SSE 解析、重试/fallback 包装器、`Tool`/`Registry`、`MCPClient`、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
-| `builtin/ai`（distribution） | `plugins.ai` 配置（含 `--check` 语义校验钩子）、`/ai` 命令、消息历史、事件附件引用、工具循环、重试/fallback 组装、审计、MCP 发现 | 是；账号级插件 |
+| `ai/`（framework） | `Provider` 能力契约、`EchoProvider`/`OpenAIProvider`/`AnthropicProvider`、多模态 `ContentPart`、SSE 解析、重试/fallback 包装器、`Tool`/`Registry`（原子 `Replace`）、`MCPClient`（Streamable HTTP/旧版 SSE/stdio、分页、通知、重连与清理）、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
+| `builtin/ai`（distribution） | `plugins.ai` 配置（含 `--check` 语义校验钩子）、`/ai` 命令、消息历史、事件附件引用、工具循环、重试/fallback 组装、审计、MCP 生命周期与原子工具刷新 | 是；账号级插件 |
 | `builtin/messagelog` | 历史归档；为 AI 提供只读查询 `RecentHistory` | 是；账号级插件，AI 通过可选依赖注入 |
 
 约束：
@@ -74,15 +75,34 @@ plugins:
       permissions:                   # 覆盖默认权限串（按暴露名）
         kb_search: "ai.tool.kb.search"
     mcp:
+      reconnect:                        # 瞬态 MCP 失败的有界重连/退避（默认启用）
+        enabled: true
+        max_attempts: 3                 # 1..5（含首次尝试）
+        base_delay: 100ms               # 0..10s，指数退避起点
+        max_delay: 2s                   # base_delay..60s
       servers:
         - name: docs
+          transport: streamable_http    # 默认 streamable_http | sse（旧版 HTTP+SSE）| stdio
           url: "https://mcp.example.com/mcp"
+          protocol_version: "2025-06-18" # 可选；默认 2025-06-18
           headers:
             Authorization: "Bearer ${MCP_TOKEN}"
-          timeout: 10s
-          allow_tools: []
-          deny_tools: []
-          allow_insecure_http: false
+          timeout: 10s                  # (0, 5m]，单次请求超时
+          allow_tools: []               # 远程工具名白名单；空=全部
+          deny_tools: []                # 远程工具名黑名单
+          allow_insecure_http: false    # 仅非回环 http 需要显式开启
+          # reconnect: {enabled: false, max_attempts: 2} # 可选：按服务器覆盖
+        # - name: local
+        #   transport: stdio
+        #   command: "/usr/local/bin/mcp-helper" # 可执行文件；不经过 shell，无插值
+        #   args: ["--stdio"]
+        #   env:                           # 显式附加变量（支持 ${ENV}，日志/错误/审计脱敏）
+        #     API_TOKEN: "${MCP_LOCAL_TOKEN}"
+        #   env_allowlist: ["PATH", "HOME", "TMPDIR"] # 从父进程继承的白名单；省略用默认安全白名单，[] 不继承
+        #   cwd: "/srv/mcp"
+        #   timeout: 10s
+        #   allow_tools: []
+        #   deny_tools: []
     kb:                              # 知识库与混合检索（#438）；默认保持关键词 BM25
       backend: state                 # state（默认，注入的 state.Store）| file
       dir: ""                        # backend=file 时的目录；空则 data/<tenant>/<platform>/<account>/ai/kb
@@ -257,7 +277,9 @@ plugins:
   `base_url` 必须 http(s)、非回环必须 https、不得包含用户信息；`openai`/`anthropic`
   必填 `model`/`api_key`，`fallback` 同样校验；`timeout`、`max_tokens`、`retry`、
   `multimodal` 边界、`reasoning_effort` 取值与 Provider 能力组合均静态校验，错误
-  不包含 API key。`--check` 只做静态校验，不执行 Setup、不发起网络请求。
+  不包含 API key。`mcp.servers` 的传输类型、URL HTTPS/回环规则、stdio
+  command/args/env/env_allowlist/cwd 与 `mcp.reconnect` 边界同样在静态校验阶段检查。
+  `--check` 只做静态校验，不执行 Setup、不发起网络请求、不启动 stdio 子进程。
 
 ## 3. 命令与权限
 
@@ -360,30 +382,65 @@ plugins:
 - 瞬态错误重试/fallback 只发生在尚未输出任何增量前（见 §2.5），已输出部分内容的
   流失败不会重复发送正文。
 
-## 6. MCP
+## 6. MCP（#188 / #437）
 
-`builtin/ai` 在 Setup 时对每个 `mcp.servers` 条目做**尽力而为**的发现：
+`builtin/ai` 在 Setup 时对每个 `mcp.servers` 条目做**尽力而为**的并发发现：
+单个服务器配置在静态校验阶段拒绝；运行期初始化/列表失败只记录脱敏 WARN，
+不影响其他服务器或插件启动（健康服务器仍注册工具，内置 `kb_search` 仍可用）。
 
-1. `initialize`（协议版本默认 `2025-06-18`，上报 `clientInfo`）；
-2. `notifications/initialized`；
-3. `tools/list`；
-4. 注册为 `Tool`，权限 `ai.tool.<server>.<tool>`，暴露名为
-   `<server>_<tool>`（非字母数字字符替换为 `_`）。
+发现/调用协议（三种传输共用）：
 
-传输与错误处理：
+1. `initialize`（默认协议版本 `2025-06-18`，上报 `clientInfo`）并校验响应
+   `protocolVersion`；随后发送 `notifications/initialized`；HTTP/SSE 后续请求
+   携带 `Mcp-Session-Id` 与协商后的 `MCP-Protocol-Version`；
+2. `tools/list` 沿 `nextCursor` 分页直到空游标；最多 64 页/2048 个工具，
+   畸形/循环游标返回 `ErrMCPProtocol`（限制错误同时 `errors.Is(err, ai.ErrMCPLimit)`）；
+   非法非对象 `inputSchema` 归一化为 `{"type":"object"}`，按名称去重并稳定排序；
+3. 按 `allow_tools`/`deny_tools` 过滤，再按 `tools.allowed`/`tools.permissions`
+   映射；暴露名为 `<server>_<tool>`（非 `[A-Za-z0-9_-]` 字符替换为 `_`，同名冲突
+   确定性追加 `_2`/`_3`…），权限默认 `ai.tool.<server>.<tool>`；
+4. `tools/call` 返回文本/非文本内容（单工具输出上限 16 KiB，按 UTF-8 截断），
+   `isError=true` 映射为 `ai.ErrMCPToolError` 并脱敏；每个工具经统一
+   `Registry` 授权/审计，未授权不会触达服务器。
 
-- 只实现 **Streamable HTTP**（`POST`，`Accept: application/json, text/event-stream`）；
-  stdio 传输尚未移植；
-- 服务器返回的 `Mcp-Session-Id` 会在后续请求自动携带；404 时清空会话并让本次
-  发现失败（下次 Setup/reload 重新握手）；
-- 支持普通 JSON 与 SSE 响应；单次请求默认 10s 超时，响应上限 4 MB；
-- JSON-RPC error 映射为 `*ai.MCPError`（`Code`），HTTP 错误带 `Status`，超时可用
-  `errors.Is(err, ai.ErrMCPTimeout)` 判断；
-- 单个服务器初始化/列表失败只记录 WARN，不影响插件启动或其他服务器；没有配置
-  服务器时没有任何 MCP 工具；
-- 明文 `http` 默认只允许回环地址；局域网自建服务器需显式
-  `allow_insecure_http: true`；
-- 不做后台自动重连/工具列表订阅；服务器变更后 `/plugin reload ai`。
+传输：
+
+- `streamable_http`（默认）：`POST` 单端点，`Accept: application/json,
+  text/event-stream`，支持 JSON 与 SSE 响应（含交错服务端通知）；初始化成功且
+  注册通知处理时打开 `GET` SSE 监听流；服务器返回 404 时清空会话并重新握手；
+- `sse`（旧版 HTTP+SSE）：`GET` 事件流等待 `event: endpoint`，校验 endpoint
+  必须同源且满足相同 HTTP/HTTPS 规则；请求 POST 到 endpoint，响应经 SSE 流按
+  JSON-RPC id 分发；支持服务端通知与断流检测；
+- `stdio`：以 `command` + 字面量 `args` 直接启动子进程（**不经过 shell**，不做
+  通配/变量/命令替换）；`env` 为显式附加变量，`env_allowlist` 限定从父进程继承
+  的变量（省略时使用安全默认白名单：`PATH`/`HOME`/`TMPDIR`/`TEMP`/`TMP`/
+  `LANG`/`LC_ALL`/`TZ`/`SYSTEMROOT` 等，显式 `[]` 表示不继承），`cwd` 为工作
+  目录；按行 JSON-RPC 通信，stderr 有界采集并脱敏；协议错误/退出会终止并回收
+  子进程，`Close`/插件 disable/reload/Stop 等待子进程与读/写 goroutine 退出。
+
+通知与生命周期：
+
+- `notifications/tools/list_changed`（HTTP GET SSE、POST SSE、旧版 SSE、stdio
+  均可）触发异步刷新 `tools/list`，在注册表锁内用 `ai.Registry.Replace`
+  **原子替换**该服务器的工具集合（新增/删除/权限覆盖一并生效，重复通知幂等）；
+  刷新失败保留旧工具定义；
+- 启用重连时（默认 `max_attempts: 3`、`base_delay: 100ms`、`max_delay: 2s`，
+  指数退避受 `max_delay` 限制），瞬态连接/5xx/408/425/429/404 会话失效会重新
+  握手、重建 stdio 子进程/SSE 流并触发工具刷新；401/403/400/协议/超时/上下文
+  取消不重试；重连成功回调仅投递刷新任务，取消/关闭后立即停止重试；
+- 单次请求默认 10s 超时（最大 5m），取消/超时映射为
+  `errors.Is(err, ai.ErrMCPTimeout)`；HTTP 非 2xx/JSON-RPC error 映射为
+  `*ai.MCPError`（`Code`/`Message`/`Data`/`Status`，消息与 Data 已脱敏）；
+  普通 JSON 响应上限 4 MB，SSE 单行/单消息受同一上限约束；
+- 明文 `http` 仅允许回环地址或显式 `allow_insecure_http: true`；默认 HTTP
+  客户端限制同主机/不降级重定向；错误、日志与审计统一脱敏 MCP headers
+  （含 Bearer/Basic/Token 凭据）、显式 env、敏感 args 与 URL 敏感查询参数。
+
+生命周期与清理：`builtin/ai` 设置 `Close()`（插件实例实现 `io.Closer`），Host
+在 Disable/Reload/Stop 时调用；关闭会取消刷新 worker、重连退避、HTTP 监听流、
+旧版 SSE 流与 stdio 子进程并等待 goroutine 退出，随后移除该服务器注册的工具。
+服务器工具/会话变化无需手动 `/plugin reload ai`；修改 `mcp.servers` 配置本身仍
+需 reload 或重启。
 
 ## 7. 知识库（#188 / #438）
 
@@ -589,7 +646,10 @@ result, err := kb.Import(ctx, data)
 - 多模态消息只保存 URL/media_hash 引用与元数据，不把原始媒体字节写入
   state/session/spool；事件中的媒体由内容寻址缓存按 hash 解析为瞬时请求字节。
 - MCP 服务器是外部信任边界：只配置可信端点，设置 `allow_tools`/`deny_tools`，并用
-  `tools.permissions` 收窄工具权限；MCP 工具返回错误时只把错误文本交给模型。
+  `tools.permissions` 收窄工具权限；MCP 工具返回错误时只把（脱敏后的）错误文本交给模型。
+  stdio 命令/参数按字面量执行、不经过 shell；`env_allowlist` 默认最小化继承父进程
+  环境，显式 `env` 与敏感 args/headers 在错误、日志、回复与审计中替换为 `[REDACTED]`。
+  响应/分页/工具输出与重连次数均有界；`tools/list_changed` 刷新与失败保留旧定义见 §6。
 - 知识库文档与历史消息受 `plugins.messagelog.retention_days`、state 后端保留策略
   影响；删除账号数据时同时清理 state 目录与 `kb.dir`（文档、分块索引 `idx:*` 均在
   同一 store/namespace 内）。
@@ -633,8 +693,8 @@ result, err := kb.Import(ctx, data)
 | 图片/多模态附件 | 支持事件图片/音频/文件引用与工具多模态结果（仅引用/hash，大小/类型限制，Provider 按能力编码或返回可操作 unsupported；不提供上传 UI/任意媒体转码） |
 | `/ai reset|undo|retry|stop|summary|stats|memory` | 未移植 |
 | RBAC/审批（v1 工具策略） | 改为权限串 `ai.use` / `ai.tool.<server>.<tool>` + 每轮检查 |
-| MCP stdio 传输 | 未移植；仅 Streamable HTTP |
-| MCP 工具列表订阅/自动重连 | 未实现；需 reload |
+| MCP stdio 传输 | 支持（`transport: stdio`，command/args 无 shell、env allowlist/cwd、子进程随插件 teardown/reload/disable 清理） |
+| MCP 工具列表订阅/自动重连 | 支持（Streamable HTTP GET SSE/旧版 SSE/stdio 通知；`tools/list_changed` 原子刷新；有界重连重新握手并刷新工具；仍支持 `/plugin reload ai` 处理配置变更） |
 | knowledgebase SQLite + 向量 | 改为 state/filestore + 确定性分块/关键词 BM25/可选嵌入与 in-state 混合检索（默认关键词保持兼容；v1 JSON Import 幂等，需混合检索时 reindex 重新嵌入）；托管向量数据库/Web 爬取/文件上传 UI/多模态嵌入不在本范围 |
 | 聊天内关闭 AI/会话策略 | 未移植；用账号级开关与权限控制 |
 
@@ -663,7 +723,8 @@ result, err := kb.Import(ctx, data)
 | 多模态请求报 unsupported/too large | 确认 Provider 能力矩阵支持该分片类型与 tool result 非文本；检查 `multimodal` 大小/数量限制、MIME 允许列表与 `media_hash`/URL 是否可编码；不支持的 audio/structured 等会在请求前失败 |
 | 429/5xx 后是否重试 | 仅瞬态错误按 `retry` 有界重试并尊重 `Retry-After`；非瞬态不重试，`fallback` 仅在 primary 瞬态耗尽后使用；流式已输出部分内容不重试 |
 | 流式工具调用/推理 | OpenAI 需 `stream_tool_calls: true` 才发出工具参数增量（最终 `ToolCalls` 始终完整）；推理增量不展示到平台；Anthropic 截断流返回协议错误不会执行工具 |
-| `/ai tools` 为空 | `mcp.servers` 是否配置；初始化日志；`allow_tools`/`tools.allowed` 是否过滤掉 |
+| `/ai tools` 为空 | `mcp.servers` 是否配置；初始化/列表失败日志（已脱敏）；`allow_tools`/`deny_tools`/`tools.allowed` 是否过滤掉；stdio 检查 `command`/`cwd`/`env_allowlist` 与子进程 stderr |
+| MCP 工具未随服务器更新 | 服务器是否发送 `notifications/tools/list_changed`；Streamable HTTP 是否支持 `GET` SSE（返回 405 视为不支持，需重载或靠重连/下次刷新）；刷新失败日志会保留旧工具定义 |
 | 工具总是被拒绝 | `/ai tools` 查看权限串，确认用户/角色拥有该串；`tools.permissions` 覆盖是否生效 |
 | 知识库查不到 | 文档是否写入（`/ai status` 的 `kb_documents`）；`kb.backend=file` 时目录权限 |
 | `/ai kb stats` 显示 `index_state=missing/degraded/incompatible/corrupt` | 执行 `/ai kb reindex` 从文档重建；若为 `incompatible` 检查是否修改了嵌入模型/维度或分块版本；损坏记录不会阻断关键词查询 |
@@ -677,17 +738,22 @@ result, err := kb.Import(ctx, data)
 
 - framework：`ai/provider.go`、`ai/capability.go`、`ai/content.go`、`ai/sse.go`、
   `ai/openai.go`、`ai/openai_extras.go`、`ai/anthropic.go`、`ai/retry.go`、
-  `ai/models.go`、`ai/tool.go`、`ai/mcp.go`、`ai/knowledge.go`、
+  `ai/models.go`、`ai/tool.go`（含原子 `Replace`）、`ai/mcp.go`、
+  `ai/mcp_http.go`（Streamable HTTP/旧版 SSE/通知监听）、`ai/mcp_stdio.go`
+  （stdio 传输/环境白名单/进程清理）、`ai/knowledge.go`、
   `ai/knowledge_chunk.go`、`ai/knowledge_index.go`、`ai/embedding.go`、
   `ai/embedding_openai.go`、`ai/tokenize.go`
 - 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`、
-  `builtin/ai/kb.go`、`builtin/ai/redact.go`；插件语义校验钩子
+  `builtin/ai/mcp.go`（MCP 生命周期/原子工具刷新）、`builtin/ai/kb.go`、
+  `builtin/ai/redact.go`；插件语义校验钩子
   `plugin.Descriptor.ValidateConfig`；框架插件遥测接口 `plugin/stats.go`
 - 历史服务：`builtin/messagelog/history.go`
 - 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog ./plugin`
   与 `go test -count=1 -race ./cmd/remilia -run 'TestCheckValidatesAIConfig'`
-  （嵌入/OpenAI/Anthropic/重试/SSE/MCP 测试只使用 fake 或 `httptest`，不访问外网；
-  Provider 契约矩阵覆盖 Echo/OpenAI/Anthropic 的 chat/stream/tool deltas/多模态/
-  取消/错误/headers；KB 后端覆盖 Memory/File/SQLite 与重启持久化；基准
+  （嵌入/OpenAI/Anthropic/重试/SSE/MCP 测试只使用 fake、`httptest` 与测试二进制
+  stdio 子进程，不访问外网；MCP 契约覆盖 Streamable HTTP/旧版 SSE/stdio、协议
+  版本、分页/游标限制、通知刷新、重连、超时/畸形分片与进程清理；Provider 契约
+  矩阵覆盖 Echo/OpenAI/Anthropic 的 chat/stream/tool deltas/多模态/取消/错误/
+  headers；KB 后端覆盖 Memory/File/SQLite 与重启持久化；基准
   `go test -run '^$' -bench 'BenchmarkKnowledge|BenchmarkOpenAIStreamingLargeResponse'
   -benchmem ./ai`；高风险不变量红/绿证据见 `docs/v2/mutation-validation.md`）
