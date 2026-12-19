@@ -280,12 +280,13 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check release and quality scripts
         run: |
-          for file in scripts/*.mjs; do node --check "$file"; done
+          for file in scripts/*.mjs scripts/perf/*.mjs; do node --check "$file"; done
       - name: Test release and quality scripts
         run: >-
           node --test scripts/release-lib.test.mjs scripts/check-release-tags.test.mjs
           scripts/release-evidence.test.mjs scripts/test-quality.test.mjs
-          scripts/nightly.test.mjs scripts/workflow-gates.test.mjs
+          scripts/benchmark-compare.test.mjs scripts/nightly.test.mjs
+          scripts/workflow-gates.test.mjs scripts/perf/parity.test.mjs
       - name: Validate version.json
         run: |
           node -e "const v=require('./version.json'); if (!/^2\\.\\d+\\.\\d+$/.test(v.framework)) throw new Error('version.json framework must be 2.x.y'); if (!/^2\\.\\d+\\.\\d+$/.test(v.distribution)) throw new Error('version.json distribution must be 2.x.y')"

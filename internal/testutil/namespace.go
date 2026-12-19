@@ -16,7 +16,7 @@ var namespaceSeq atomic.Uint64
 //
 // 组成包含测试名清理结果、进程号、进程内原子序号与随机后缀；
 // 不使用墙钟时间，避免粗粒度时钟或并发测试产生碰撞。
-func UniqueName(t *testing.T, prefix string) string {
+func UniqueName(t testing.TB, prefix string) string {
 	t.Helper()
 	var b strings.Builder
 	for _, r := range t.Name() {
