@@ -402,6 +402,9 @@ func intArg(name string, args []any, idx int) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("%s argument %d is not a number", name, idx+1)
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
+		return 0, fmt.Errorf("%s argument %d is out of integer range", name, idx+1)
+	}
 	return int(f), nil
 }
 
