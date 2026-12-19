@@ -7,6 +7,11 @@
 // 出站：长连接用回调帧的 req_id 回复，支持 512KB 分片素材上传换 media_id；
 // URL 回调用 response_url 被动回复（一次一小时内有效）。窗口过期返回
 // effect.ErrReplyWindowExpired，交给 outbox 的 reply_policy 处理。
+//
+// #542：平台每条被动回复凭据只接受一条普通消息，因此一次被动 Send 至多
+// 发送一帧 aibot_respond_msg；媒体与文本/按钮无法在单条消息内同时表达时，
+// Encode/Send 在发送前返回包装 transport.ErrNotSupported 的错误，而不是先
+// 发媒体再发文本造成部分投递和重试重复。流式回复仍按既有协议更新同一气泡。
 package wechat
 
 import (
@@ -369,7 +374,9 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  maxTextBytes,
 		Buttons:       true,
 		MediaDownload: true,
-		Passive:       transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
+		// #542：一次被动 Send 至多发送一帧 aibot_respond_msg（组合媒体+文本/
+		// 按钮在发送前返回 typed ErrNotSupported），与 MaxReplies=1 保持一致。
+		Passive: transport.PassiveLimits{MaxAge: passiveTTL, MaxReplies: 1},
 		// #235：企业微信回调要求 5 秒内响应；webhook 入站已返回 200，
 		// 这里声明截止时间供 runtime/运维诊断。
 		AckDeadline: 5 * time.Second,
@@ -723,14 +730,19 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 }
 
 // encodeMessage 编码普通（非流式）发送。
+//
+// #542：单条成功编码最多对应一帧被动回复；媒体与文本/按钮无法在同一帧
+// 内表达，必须在编码阶段拒绝（typed ErrNotSupported），避免先发一帧再发
+// 第二帧导致平台丢弃、部分投递和重试重复。
 func (a *Adapter) encodeMessage(e effect.Effect, url, reqID string, active bool) (transport.RawCommand, error) {
 	text := textOf(e.Message.Segments)
 	media, hasMedia := mediaOf(e.Message.Segments)
-	if text == "" && !hasMedia && len(e.Message.Buttons) == 0 {
+	hasButtons := len(e.Message.Buttons) > 0
+	if text == "" && !hasMedia && !hasButtons {
 		return transport.RawCommand{}, errors.New("wechat: empty content")
 	}
 	if a.mode != ModeWS && hasMedia {
-		return transport.RawCommand{}, errors.New("wechat: media requires ws mode")
+		return transport.RawCommand{}, fmt.Errorf("%w: wechat: media requires ws mode", transport.ErrNotSupported)
 	}
 	headers := map[string]string{}
 	if url != "" {
@@ -741,7 +753,7 @@ func (a *Adapter) encodeMessage(e effect.Effect, url, reqID string, active bool)
 	}
 	if active {
 		if hasMedia {
-			return transport.RawCommand{}, errors.New("wechat: active push does not support media")
+			return transport.RawCommand{}, fmt.Errorf("%w: wechat: active push does not support media", transport.ErrNotSupported)
 		}
 		headers["active"] = "1"
 		if e.Chat.IsGroup {
@@ -749,6 +761,9 @@ func (a *Adapter) encodeMessage(e effect.Effect, url, reqID string, active bool)
 		} else {
 			headers["chat_type"] = "user"
 		}
+	}
+	if hasMedia && (text != "" || hasButtons) {
+		return transport.RawCommand{}, fmt.Errorf("%w: wechat: passive reply cannot combine media with text or buttons in one message", transport.ErrNotSupported)
 	}
 	if hasMedia {
 		headers["media_type"] = media.kind
@@ -921,15 +936,22 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	if cmd.Headers["active"] == "1" {
 		return a.sendActive(ctx, cmd)
 	}
+	// 只有被动回复 tickets 会产生 aibot_respond_msg；组合媒体+文本/按钮若
+	// 绕过 Encode 直接送入 Send，也必须在上传/发送前拒绝，保证单 ticket 单帧
+	// 且失败重试不产生部分投递（#542）。
 	reqID := cmd.Headers["reply_req_id"]
 	if reqID == "" {
 		return "", errors.New("wechat: missing reply ticket")
+	}
+	mediaType := cmd.Headers["media_type"]
+	if mediaType != "" && len(cmd.Payload) > 0 {
+		return "", fmt.Errorf("%w: wechat: passive reply cannot combine media with text or buttons in one message", transport.ErrNotSupported)
 	}
 	client := a.currentWS()
 	if client == nil {
 		return "", errors.New("wechat: long connection is not ready")
 	}
-	if mediaType := cmd.Headers["media_type"]; mediaType != "" {
+	if mediaType != "" {
 		data, err := a.loadMedia(ctx, cmd.Headers)
 		if err != nil {
 			return "", err
@@ -942,6 +964,7 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 		if err := a.replyWS(ctx, client, reqID, mediaMessage(mediaType, mediaID)); err != nil {
 			return "", err
 		}
+		return transport.Receipt("wechat:ok"), nil
 	}
 	if len(cmd.Payload) > 0 {
 		var body any

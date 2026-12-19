@@ -670,7 +670,7 @@ func wechatWSAdapter() Adapter {
 	return Adapter{
 		Name: "wechat",
 		Mode: "ws",
-		Note: "只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）。",
+		Note: "只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。",
 		New: func(env Env) (Handle, error) {
 			endpoint := env.URL
 			if endpoint == "" {
@@ -693,7 +693,7 @@ func wechatWSAdapter() Adapter {
 		Decode:        []Fixture{wechatGroupFixture},
 		MediaFixtures: []MediaFixture{wechatMediaFixture()},
 		Unverified: []Unverified{
-			{"passive_window", "被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期"},
+			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期"},
 			{"ack_deadline", "企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
 	}
@@ -703,7 +703,7 @@ func wechatWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "wechat",
 		Mode: "webhook",
-		Note: "webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密。",
+		Note: "webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。",
 		New: func(Env) (Handle, error) {
 			a, err := wechat.New(wechat.Config{
 				Account:        account("wechat"),
@@ -721,7 +721,7 @@ func wechatWebhookAdapter() Adapter {
 		Decode:        []Fixture{wechatGroupFixture},
 		MediaFixtures: []MediaFixture{wechatMediaFixture()},
 		Unverified: []Unverified{
-			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期"},
+			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期"},
 			{"ack_deadline", "企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
 	}

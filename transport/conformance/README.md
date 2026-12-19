@@ -46,6 +46,7 @@ make matrix                                          # 重新生成矩阵
 | `TestTypedUnsupportedManagement` | 平台明确不支持的管理调用必须能用 `errors.Is(err, transport.ErrNotSupported)` 识别 |
 | `TestMediaDownloadConformance` | 声明 `MediaDownload` 的适配器必须实现 `transport.MediaDownloader` 并通过本地 mock `MediaFixtures` 的字节/hash/MIME/filename/size 校验；未声明能力的适配器调用必须返回 typed `ErrNotSupported`，不能静默回退 |
 | `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证；webhook `UploadMedia` 返回 typed `ErrNotSupported`；两种模式 MediaDownload 均可用 |
+| `TestWeChatCombinedMediaTextRejectedSingleReply` | WeChat 两种模式的 `Passive.MaxReplies=1` 与单帧语义：媒体+文本/按钮组合在编码阶段返回 typed `ErrNotSupported` 且无命令；纯文本/文本+按钮/纯媒体仍编码为单帧 |
 | `TestDiscordInteractionRoundTrip` | interactions 模式解码交互后能编码 followup，且 `Ephemeral` 进入载荷 |
 | `TestMatrixRows` | 矩阵覆盖 8 个平台、全部模式（含 onebot/forward、onebot/http_post、telegram/webhook）、两次生成结果一致 |
 
@@ -140,7 +141,7 @@ func myPlatformAdapter() Adapter {
 | 平台 | 模式 | 差异 |
 |---|---|---|
 | Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致 |
-| WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体上传不支持且 `UploadMedia` 返回 typed `ErrNotSupported`；两种模式都声明 `MediaDownload`（入站 URL + aeskey 解密） |
+| WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体上传不支持且 `UploadMedia` 返回 typed `ErrNotSupported`；两种模式都声明 `MediaDownload`（入站 URL + aeskey 解密）；被动回复每 ticket 至多一帧，媒体与文本/按钮组合在发送前返回 typed `ErrNotSupported`（#542） |
 | QQ | webhook / ws | 能力声明相同，差别只在入站传输；`CapReact` 仅频道消息有效（`ChannelReactions`） |
 | Satori | ws / webhook | 能力声明相同；ws 靠 `CommitCursor` 提交 SN；两种模式都通过 proxy 路由实现 `MediaDownload` |
 | OneBot | reverse / forward / http_post | 三种模式各占一行；能力声明相同，`QuoteEnrich` 跟随 `enrich_quote` 配置；不支持统一入站媒体下载 |

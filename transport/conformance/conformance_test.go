@@ -1530,6 +1530,97 @@ func TestWeChatModeDependence(t *testing.T) {
 	}
 }
 
+// TestWeChatCombinedMediaTextRejectedSingleReply 回归 #542：企业微信每条被动
+// 回复 ticket 只允许一帧普通 aibot_respond_msg，组合媒体+文本/按钮无法编码
+// 为单条消息，必须在编码阶段返回 typed ErrNotSupported 且不产生命令；单独
+// 媒体或文本+按钮仍编码为单帧载荷。Passive.MaxReplies 与实际 Send 语义一致。
+func TestWeChatCombinedMediaTextRejectedSingleReply(t *testing.T) {
+	for _, row := range []Adapter{wechatWSAdapter(), wechatWebhookAdapter()} {
+		t.Run(row.Mode, func(t *testing.T) {
+			h, ticket := prepare(t, row)
+			caps := h.Capabilities()
+			if caps.Passive.MaxReplies != 1 {
+				t.Fatalf("wechat/%s Passive.MaxReplies = %d，want 1（单 ticket 单被动回复帧）",
+					row.Mode, caps.Passive.MaxReplies)
+			}
+			if ticket == "" {
+				t.Fatal("wechat 被动回复 ticket 为空")
+			}
+			combined := []struct {
+				name    string
+				text    string
+				buttons []effect.Button
+			}{
+				{"media-text", "conformance-caption", nil},
+				{"media-buttons", "", []effect.Button{{ID: "conformance-button", Label: "ConformanceButton"}}},
+				{"media-text-buttons", "标题\n正文", []effect.Button{{ID: "conformance-button", Label: "ConformanceButton"}}},
+			}
+			for _, tc := range combined {
+				t.Run(tc.name, func(t *testing.T) {
+					e := probeEffect()
+					e.ReplyTo = ticket
+					e.Message.Segments = []event.Segment{
+						{Type: event.SegmentImage, URL: "https://conformance.example/combined.png"},
+					}
+					if tc.text != "" {
+						e.Message.Segments = append(e.Message.Segments, event.Segment{
+							Type: event.SegmentText, Text: tc.text,
+						})
+					}
+					e.Message.Buttons = tc.buttons
+					cmd, err := h.Encode(e)
+					if err == nil {
+						t.Fatalf("组合媒体+文本/按钮被成功编码（会产生两帧同一 ticket 回复）: headers=%v payload=%s",
+							cmd.Headers, cmd.Payload)
+					}
+					if !errors.Is(err, transport.ErrNotSupported) {
+						t.Fatalf("组合媒体+文本/按钮 err = %v，want errors.Is(err, transport.ErrNotSupported)", err)
+					}
+					if len(cmd.Headers) != 0 || len(cmd.Payload) != 0 {
+						t.Fatalf("被拒绝的组合编码返回了非空命令: headers=%v payload=%s", cmd.Headers, cmd.Payload)
+					}
+				})
+			}
+
+			textOnly := probeEffect()
+			textOnly.ReplyTo = ticket
+			cmd, err := h.Encode(textOnly)
+			if err != nil {
+				t.Fatalf("纯文本被动回复编码失败: %v", err)
+			}
+			if len(cmd.Payload) == 0 || cmd.Headers["media_type"] != "" {
+				t.Fatalf("纯文本被动回复应只有单帧载荷: headers=%v payload=%s", cmd.Headers, cmd.Payload)
+			}
+
+			textButtons := probeEffect()
+			textButtons.ReplyTo = ticket
+			textButtons.Message.Buttons = []effect.Button{{ID: "conformance-button", Label: "ConformanceButton"}}
+			cmd, err = h.Encode(textButtons)
+			if err != nil {
+				t.Fatalf("文本+按钮被动回复编码失败: %v", err)
+			}
+			if len(cmd.Payload) == 0 || cmd.Headers["media_type"] != "" {
+				t.Fatalf("文本+按钮应编码为模板卡片单帧: headers=%v payload=%s", cmd.Headers, cmd.Payload)
+			}
+
+			if row.Mode == "ws" {
+				mediaOnly := probeEffect()
+				mediaOnly.ReplyTo = ticket
+				mediaOnly.Message.Segments = []event.Segment{
+					{Type: event.SegmentImage, URL: "https://conformance.example/single.png"},
+				}
+				cmd, err := h.Encode(mediaOnly)
+				if err != nil {
+					t.Fatalf("纯媒体被动回复编码失败: %v", err)
+				}
+				if cmd.Headers["media_type"] != "image" || len(cmd.Payload) != 0 {
+					t.Fatalf("纯媒体被动回复应只有单帧媒体头: headers=%v payload=%s", cmd.Headers, cmd.Payload)
+				}
+			}
+		})
+	}
+}
+
 // TestDiscordInteractionRoundTrip 验证 interactions 模式解码交互后能编码 followup。
 func TestDiscordInteractionRoundTrip(t *testing.T) {
 	a := discordInteractionsAdapter()
