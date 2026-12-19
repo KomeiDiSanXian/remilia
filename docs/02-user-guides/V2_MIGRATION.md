@@ -283,8 +283,9 @@ messagelog SQLite 历史导入 v2 JSONL/SQLite 后端（#453）。大账号请�
 内置 v1 角色会展开为 v2 可识别的权限（如 `superadmin`→`*`、
 `moderator`→chat-admin 与 v1 默认权限）。
 
-`-db` 以只读/immutable 方式打开；路径不存在、空文件或所选 `-types` 没有任何对应 v1 表时
-直接失败且不会创建新数据库或 `-wal`/`-shm` 文件。仅迁移 KV 类型时不会打开 `-db`。
+`-db` 会连同 `-wal`/`-shm`/`-journal` 只读复制到私有临时快照后读取（未 checkpoint 的 WAL
+提交可见，源文件不修改且不在源目录创建旁路文件，临时快照自动清理）；路径不存在、空文件或
+所选 `-types` 没有任何对应 v1 表时直接失败且不会创建新数据库。仅迁移 KV 类型时不会打开 `-db`。
 
 permission/role/ACL 重跑采用合并且非破坏性语义（#269）：只补充 v2 中缺失的 v1 条目，
 保留 v2 新增授权/条目以及调整过的角色定义和 `acl/mode`，已导入后在 v2 撤销/删除的条目不会
@@ -337,7 +338,8 @@ v1 的 messagelog 默认位于 `<v1 data>/db/messagelog.db`（若 v1 配置了 `
 
 - `--msglog-db` 省略时默认取 `--db` 同目录的 `messagelog.db`（或 `--v1-kv-root/db/messagelog.db`；
   若默认路径不存在且 `--db` 本身含 `message_records` 表则回退到 `--db`）；
-  源库以只读/immutable 打开，不写入 v1，也不会创建 `-wal`/`-shm`。v1 与 v2 不要同时运行同一账号。
+  源库同样复制到私有临时快照后读取，不写入 v1、不在源目录创建 `-wal`/`-shm` 且结束/失败时
+  清理临时目录。v1 与 v2 不要同时运行同一账号。
 - `--msglog-dir` 默认 `data/<tenant>/<platform>/<account>/messages`，语义与
   `plugins.messagelog.dir` 相同；`--msglog-backend`（`jsonl` 默认 / `sqlite`）必须与 v2 插件配置一致。
 - 读取 v1 的 `message_records`、`message_attachments`（旧库兼容 `attachment_records`）与

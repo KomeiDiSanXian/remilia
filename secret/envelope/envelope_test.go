@@ -170,3 +170,105 @@ func TestDecodeKeyAndKeyringValidation(t *testing.T) {
 		t.Fatalf("short key error = %v", err)
 	}
 }
+
+// TestDecodeKeyUnambiguousEncodingsAndBackwardCompatibility604 覆盖 #604：
+// 32 位 hex 不再被误读为 24 字节 base64；raw: 前缀可无歧义表示字面原文；
+// 既有前缀/64 位 hex/24 字节 base64 与 32 字节原文格式保持可用，错误不含密钥。
+func TestDecodeKeyUnambiguousEncodingsAndBackwardCompatibility604(t *testing.T) {
+	hex16 := strings.Repeat("7a", 16) // 32 chars: 16-byte hex vs 24-byte base64
+	hex24 := strings.Repeat("7b", 24) // 48 chars
+	hex32 := strings.Repeat("7c", 32) // 64 chars
+	wantHex16 := bytes.Repeat([]byte{0x7a}, 16)
+	wantHex24 := bytes.Repeat([]byte{0x7b}, 24)
+	wantHex32 := bytes.Repeat([]byte{0x7c}, 32)
+	b64Raw24 := bytes.Repeat([]byte{0x11}, 24)
+	b64Raw16 := bytes.Repeat([]byte{0x12}, 16)
+	b64URL32 := bytes.Repeat([]byte{0xfb}, 32)
+	rawAlphabet32 := strings.Repeat("G", 32)
+
+	cases := []struct {
+		name    string
+		encoded string
+		want    []byte
+	}{
+		{name: "32-char hex decodes as 16-byte hex", encoded: hex16, want: wantHex16},
+		{name: "32-char uppercase hex decodes as 16-byte hex", encoded: strings.ToUpper(hex16), want: wantHex16},
+		{name: "base64 prefix keeps 24-byte interpretation of 32-char hex text", encoded: "base64:" + hex16, want: mustDecodeBase64(t, hex16)},
+		{name: "48-char unprefixed hex decodes as 24 bytes", encoded: hex24, want: wantHex24},
+		{name: "64-char unprefixed hex decodes as 32 bytes", encoded: hex32, want: wantHex32},
+		{name: "uppercase hex prefix with whitespace", encoded: "  HEX:" + strings.ToUpper(hex32) + "\n", want: wantHex32},
+		{name: "unprefixed 24-byte standard base64 (32 chars)", encoded: base64.StdEncoding.EncodeToString(b64Raw24), want: b64Raw24},
+		{name: "prefixed 24-byte base64 (32 chars)", encoded: "base64:" + base64.StdEncoding.EncodeToString(b64Raw24), want: b64Raw24},
+		{name: "unprefixed 16-byte base64 (24 chars with padding)", encoded: base64.StdEncoding.EncodeToString(b64Raw16), want: b64Raw16},
+		{name: "unprefixed URL raw base64 32 bytes", encoded: base64.RawURLEncoding.EncodeToString(b64URL32), want: b64URL32},
+		{name: "unprefixed 32 base64-alphabet chars follow documented base64 precedence", encoded: rawAlphabet32, want: mustDecodeBase64(t, rawAlphabet32)},
+		{name: "raw prefix yields literal 32 base64-alphabet bytes", encoded: "raw:" + rawAlphabet32, want: []byte(rawAlphabet32)},
+		{name: "raw prefix yields literal 24 bytes", encoded: "raw:" + strings.Repeat("G", 24), want: []byte(strings.Repeat("G", 24))},
+		{name: "unprefixed 24 base64-alphabet chars fall back to raw", encoded: strings.Repeat("G", 24), want: []byte(strings.Repeat("G", 24))},
+		{name: "unprefixed 32 raw non-base64 bytes", encoded: strings.Repeat("!", 32), want: []byte(strings.Repeat("!", 32))},
+		{name: "unprefixed 24 raw non-base64 bytes", encoded: strings.Repeat("!", 24), want: []byte(strings.Repeat("!", 24))},
+		{name: "unprefixed 16 raw non-base64 bytes", encoded: strings.Repeat("!", 16), want: []byte(strings.Repeat("!", 16))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			first, err := envelope.DecodeKey(tc.encoded)
+			if err != nil {
+				t.Fatalf("DecodeKey error = %v", err)
+			}
+			second, err := envelope.DecodeKey(tc.encoded)
+			if err != nil {
+				t.Fatalf("DecodeKey repeated error = %v", err)
+			}
+			if !bytes.Equal(first, tc.want) || !bytes.Equal(second, tc.want) {
+				t.Fatalf("DecodeKey = %x / %x (len %d/%d), want %x (len %d)",
+					first, second, len(first), len(second), tc.want, len(tc.want))
+			}
+			ring, err := envelope.NewKeyring("k1", envelope.Key{ID: "k1", Material: first})
+			if err != nil {
+				t.Fatalf("NewKeyring: %v", err)
+			}
+			blob, err := ring.Seal("acct/604", []byte("migration-key-check"))
+			if err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			got, err := ring.Open("acct/604", blob)
+			if err != nil || string(got) != "migration-key-check" {
+				t.Fatalf("Open = (%q, %v), want roundtrip", got, err)
+			}
+		})
+	}
+
+	bad := []string{
+		"",
+		"   ",
+		"short",
+		"hex:zz",
+		"hex:" + strings.Repeat("aa", 15),
+		"base64:!!!",
+		"base64:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x01}, 15)),
+		"raw:",
+		"raw:" + strings.Repeat("x", 15),
+		"raw:" + strings.Repeat("x", 33),
+		"not-a-key-SENTINEL",
+		strings.Repeat("!", 17),
+		strings.Repeat("z", 15),
+	}
+	for _, input := range bad {
+		got, err := envelope.DecodeKey(input)
+		if got != nil || !errors.Is(err, envelope.ErrInvalidKey) {
+			t.Fatalf("DecodeKey(%d chars) = (%x, %v), want (nil, ErrInvalidKey)", len(input), got, err)
+		}
+		if len(strings.TrimSpace(input)) >= 8 && strings.Contains(err.Error(), strings.TrimSpace(input)) {
+			t.Fatalf("DecodeKey error leaked key material: %v", err)
+		}
+	}
+}
+
+func mustDecodeBase64(t *testing.T, s string) []byte {
+	t.Helper()
+	got, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatalf("base64 decode fixture: %v", err)
+	}
+	return got
+}

@@ -50,9 +50,11 @@ go run ./cmd/remilia-import \
 | `-dry-run` | `false` | 只读打开现有 v2 state，逐项打印 `add`/`remove`/`skip`/`overwrite` 决策与汇总计数；选择 messagelog 时只读 v1 源并打印映射计划/字段报告，不打开/创建目标目录、`messages.db` 或 state 文件/目录 |
 | `-force` | `false` | v2 已有不同值时以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder；dry-run 同样显示 `overwrite` 决策，permission/acl 与 messagelog 不受影响） |
 
-`-db` 指定的 v1 SQLite 必须以只读/immutable 方式存在且非空：路径不存在、0 字节文件、
-或所选 `-types` 没有任何对应 v1 表时直接失败并给出可操作错误，导入器不会通过
-`sql.Open` 创建新的空数据库，也不会创建 `-wal`/`-shm` 等新文件。仅迁移 KV 数据
+`-db` 指定的 v1 SQLite 必须存在、非空且是数据库文件：导入器把主库与
+`-wal`/`-shm`/`-journal` 旁路文件只读复制到唯一私有临时目录，再以读写模式打开副本，
+使未 checkpoint 的 WAL 提交/热 journal 可被正确读取，同时绝不修改 v1 源文件或在源目录
+创建旁路文件；临时快照在结束或失败时清理。路径不存在、0 字节文件、或所选 `-types`
+没有任何对应 v1 表时直接失败并给出可操作错误，不会创建新的空数据库。仅迁移 KV 数据
 （如 `-types welcome`）时不会打开或检查 `-db`。
 
 `-v1-kv-root` 本身不存在或不是目录会直接报错；根目录存在、某个插件子目录缺失按“该插件从未
@@ -103,8 +105,9 @@ message:delete,message:pin,user:mute,user:kick,command:use`。
 
 v1 messagelog 默认在 `<v1 data>/db/messagelog.db`，包含 `message_records`、
 `message_attachments`（旧库/测试夹具兼容 `attachment_records`）与 `message_mentions` 表。
-导入器以只读/immutable 方式打开 v1 数据库（不写入 v1，也不创建 `-wal`/`-shm`），流式分批
-写入 v2 的 JSONL 日文件或 SQLite `messages.db`。
+导入器把 v1 数据库连同 `-wal`/`-shm`/`-journal` 只读复制到私有临时快照并在副本上
+以读写模式读取（可见未 checkpoint 的 WAL 提交，不写入 v1，也不在源目录创建
+`-wal`/`-shm`，结束/失败时清理临时目录），流式分批写入 v2 的 JSONL 日文件或 SQLite `messages.db`。
 
 | v1 字段/表 | v2 messagelog | 说明 |
 | --- | --- | --- |
@@ -268,7 +271,9 @@ remilia-import: v1 数据中有 3 条无法映射（customcommands=1 autorespond
   角色定义/分配与 ACL 条目；v2 已有数据（包括 v2 新增的授权/角色/ACL 条目和调整过的角色定义、
   `acl/mode`）全部保留；v2 中撤销的 v1 授权或删除的 v1 条目不会在重跑时复活。导入器在
   `permission-import` namespace 记录历史导入清单（不参与插件加载），用来区分“首次缺失”与
-  “曾在 v2 撤销/删除”。各状态条目互不删除，`remove=0`。
+  “曾在 v2 撤销/删除”。各状态条目互不删除，`remove=0`。写入阶段失败或被 SIGINT/取消中断时，
+  回滚使用脱离取消信号的有界上下文恢复已写 key；若回滚仍失败，错误会明确列出未完成的
+  `rollback <namespace>/<key>` 与部分导入状态并以非零退出码结束，修复原因后可幂等重跑。
 - **ACL 模式一致性（#347）**：现有 v2 `acl/mode` 与 v1 模式不同时导入直接失败（`acl mode mismatch`），
   不合并任何条目；汇总与 `-dry-run` 中的 `acl_mode=` 始终显示实际生效的 v2 模式。
 - **messagelog 按 `event_id` 幂等（#453）**：重复导入不会新增重复记录/附件；JSONL 按 UTC 日文件、
@@ -291,8 +296,9 @@ remilia-import: v1 数据中有 3 条无法映射（customcommands=1 autorespond
 
 - `welcome`/`customcommands`/`autoresponder` 都用 `leveldb.OpenFile(path, &opt.Options{ReadOnly: true})`
   打开，读取键 `state` 后立即关闭；只读打开不会写入、压缩或修改 v1 数据文件。
-- `-msglog-db` 以 `mode=ro&immutable=1` 打开 v1 messagelog SQLite，只读且不创建
-  `-wal`/`-shm` 等旁路文件；仍请先停止 v1 bot，且不要让 v1 与 v2 同时运行同一账号。
+- `-msglog-db` 同样复制主库与 `-wal`/`-shm`/`-journal` 到私有临时快照后读取，源文件
+  只读且不创建 `-wal`/`-shm` 等旁路文件，临时目录结束后清理；仍请先停止 v1 bot，
+  且不要让 v1 与 v2 同时运行同一账号。
 - goleveldb 仍会短暂持有目录锁，因此迁移期间必须先停止 v1 bot。
 - `-v1-kv-root` 应指向 v1 的 `data/` 根目录（其下就是各插件的 LevelDB 目录）；不要把
   `-state-dir`/`-msglog-dir` 指到 v1 的 `data/` 下，二者必须分离。

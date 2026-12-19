@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +21,6 @@ const (
 	msglogImportBatchSize   = 200
 	msglogDayFormat         = "2006-01-02"
 	msglogSampleRowIDLimit  = 5
-	msglogReadOnlyDSNQuery  = "?mode=ro&immutable=1"
 	msglogNoSourceNoteLabel = "note: 未找到 v1 messagelog 数据库"
 )
 
@@ -141,9 +139,10 @@ type v1AttachmentRow struct {
 	MediaID   string
 }
 
-// v1MsglogSource 是只读打开的 v1 messagelog SQLite 源。
+// v1MsglogSource 是只读打开的 v1 messagelog SQLite 源（底层为私有临时快照）。
 type v1MsglogSource struct {
 	db               *sql.DB
+	snapshot         *sqliteSnapshot
 	messageQuery     string
 	attachmentTable  string
 	attachmentSelect string
@@ -154,13 +153,19 @@ type v1MsglogSource struct {
 }
 
 func (s *v1MsglogSource) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	if s.snapshot != nil {
+		return s.snapshot.Close()
+	}
+	if s.db == nil {
 		return nil
 	}
 	return s.db.Close()
 }
 
-// importV1Messagelog 读取 v1 messagelog SQLite（只读/immutable）并流式写入
+// importV1Messagelog 读取 v1 messagelog SQLite（私有快照，不修改源文件）并流式写入
 // v2 JSONL/SQLite 后端；返回导入报告与实际新写入记录数。
 func importV1Messagelog(ctx context.Context, opts msglogImportOptions) (report *legacyReport, imported int, retErr error) {
 	if ctx == nil {
@@ -472,8 +477,9 @@ func deriveV1EventID(row v1MessageRow, ts time.Time) string {
 	return "v1-msg-" + hex.EncodeToString(sum[:12])
 }
 
-// sqliteFileHasTable 只读/immutable 探测 SQLite 文件是否包含指定表，用于
-// -types messagelog 未显式指定 -msglog-db 时兼容单库夹具（表在 -db 中）。
+// sqliteFileHasTable 通过私有快照探测 SQLite 文件是否包含指定表（覆盖 WAL-only
+// 表，源文件不修改），用于 -types messagelog 未显式指定 -msglog-db 时兼容单库
+// 夹具（表在 -db 中）。
 func sqliteFileHasTable(path, table string) bool {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -483,13 +489,12 @@ func sqliteFileHasTable(path, table string) bool {
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return false
 	}
-	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23", " ", "%20").Replace(filepath.ToSlash(path))
-	db, err := sql.Open("sqlite", "file:"+escaped+msglogReadOnlyDSNQuery)
+	snap, err := openSQLiteSnapshot(path)
 	if err != nil {
 		return false
 	}
-	defer func() { _ = db.Close() }()
-	ok, err := tableExists(db, table)
+	defer func() { _ = snap.Close() }()
+	ok, err := tableExists(snap.DB(), table)
 	return err == nil && ok
 }
 
@@ -502,7 +507,7 @@ func openV1MessagelogSource(path string, missingOK bool) (*v1MsglogSource, error
 		if missingOK {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("open v1 messagelog db %s: file does not exist; check -msglog-db (importer opens v1 data read-only and never creates a new database)", path)
+		return nil, fmt.Errorf("open v1 messagelog db %s: file does not exist; check -msglog-db (importer reads v1 data through a private snapshot and never creates a new database)", path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open v1 messagelog db %s: %w", path, err)
@@ -513,19 +518,19 @@ func openV1MessagelogSource(path string, missingOK bool) (*v1MsglogSource, error
 	if info.Size() == 0 {
 		return nil, fmt.Errorf("open v1 messagelog db %s: file is empty (0 bytes); check -msglog-db or copy the complete v1 messagelog.db", path)
 	}
-	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23", " ", "%20").Replace(filepath.ToSlash(path))
-	db, err := sql.Open("sqlite", "file:"+escaped+msglogReadOnlyDSNQuery)
+	snap, err := openSQLiteSnapshot(path)
 	if err != nil {
-		return nil, fmt.Errorf("open v1 messagelog db %s read-only: %w", path, err)
+		return nil, fmt.Errorf("open v1 messagelog db %s via private snapshot: %w", path, err)
 	}
 	ok := false
 	defer func() {
 		if !ok {
-			_ = db.Close()
+			_ = snap.Close()
 		}
 	}()
+	db := snap.DB()
 	if err := db.Ping(); err != nil {
-		return nil, fmt.Errorf("open v1 messagelog db %s read-only: %w", path, err)
+		return nil, fmt.Errorf("open v1 messagelog db %s via private snapshot: %w", path, err)
 	}
 	var masterCount int
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&masterCount); err != nil {
@@ -557,7 +562,7 @@ func openV1MessagelogSource(path string, missingOK bool) (*v1MsglogSource, error
 		return nil, fmt.Errorf("inspect v1 messagelog db %s: %w", path, err)
 	}
 
-	source := &v1MsglogSource{db: db}
+	source := &v1MsglogSource{db: db, snapshot: snap}
 	source.messageQuery = buildV1MessageQuery(recordCols)
 
 	attTable, err := firstExistingTable(db, "message_attachments", "attachment_records")
