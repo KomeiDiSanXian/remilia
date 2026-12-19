@@ -113,7 +113,11 @@ func newKickTestAdapter(t *testing.T, endpoint string) *Adapter {
 // 让 runtime 将 source 标为不健康并反映到 Ready()/Health()，且 Connect 可无需重启重连。
 func TestWeChatKickedMarksSourceUnhealthyAndAllowsReconnect(t *testing.T) {
 	t.Run("adapter recv and reconnect", func(t *testing.T) {
-		endpoint, kicked := startKickWSServer(t, nil)
+		allowKick := make(chan struct{})
+		var kickOnce sync.Once
+		releaseKick := func() { kickOnce.Do(func() { close(allowKick) }) }
+		t.Cleanup(releaseKick)
+		endpoint, kicked := startKickWSServer(t, allowKick)
 		a := newKickTestAdapter(t, endpoint)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -121,6 +125,9 @@ func TestWeChatKickedMarksSourceUnhealthyAndAllowsReconnect(t *testing.T) {
 			t.Fatalf("initial Connect: %v", err)
 		}
 		t.Cleanup(func() { _ = a.Close(context.Background()) })
+		// 先确认初始连接成功建立，再放行服务端踢下线事件，避免 kick 在 Connect
+		// 返回 ready 前到达导致 context canceled 偶发失败（#522）。
+		releaseKick()
 		<-kicked
 
 		recvCtx, recvCancel := context.WithTimeout(t.Context(), 5*time.Second)
