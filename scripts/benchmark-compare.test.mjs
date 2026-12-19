@@ -78,15 +78,23 @@ test('summary keeps duplicate benchmark names distinct by package and includes m
 })
 
 test('summary reports missing metadata instead of silently omitting it', () => {
-  const summary = buildBenchmarkSummary('BenchmarkX-1 10 20 ns/op\n', {
-    source: 'inline',
-    generatedAt: '2026-12-19T00:00:00.000Z',
-  })
-  assert.equal(summary.schemaVersion, 2)
-  assert.equal(summary.metadata.commit, null)
-  assert.equal(summary.metadata.benchtime, null)
-  assert.ok(summary.warnings.some((warning) => warning.includes('missing benchmark metadata: commit')))
-  assert.ok(summary.warnings.some((warning) => warning.includes('missing benchmark metadata: benchtime')))
+  const previousSha = process.env.GITHUB_SHA
+  process.env.GITHUB_SHA = 'ci-env-sha'
+  try {
+    const summary = buildBenchmarkSummary('BenchmarkX-1 10 20 ns/op\n', {
+      source: 'inline',
+      commit: null,
+      generatedAt: '2026-12-19T00:00:00.000Z',
+    })
+    assert.equal(summary.schemaVersion, 2)
+    assert.equal(summary.metadata.commit, null)
+    assert.equal(summary.metadata.benchtime, null)
+    assert.ok(summary.warnings.some((warning) => warning.includes('missing benchmark metadata: commit')))
+    assert.ok(summary.warnings.some((warning) => warning.includes('missing benchmark metadata: benchtime')))
+  } finally {
+    if (previousSha === undefined) delete process.env.GITHUB_SHA
+    else process.env.GITHUB_SHA = previousSha
+  }
 })
 
 test('comparison classifies regression, improvement, noise, new and removed by package key', () => {

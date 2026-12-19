@@ -62,7 +62,7 @@ export function buildBenchmarkSummary(text, options = {}) {
   const warnings = [...parsed.warnings]
   const env = typeof process !== 'undefined' ? process.env : {}
   const metadata = {
-    commit: options.commit || env.GITHUB_SHA || null,
+    commit: options.commit !== undefined ? options.commit || null : env.GITHUB_SHA || null,
     goVersion: options.goVersion || env.GO_VERSION || null,
     goos: parsed.metadata.goos || options.goos || null,
     goarch: parsed.metadata.goarch || options.goarch || null,
