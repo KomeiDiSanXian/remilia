@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
@@ -354,6 +356,7 @@ func assertStructuredMedia(t *testing.T, platform, chatName string, cmd transpor
 				Message []struct {
 					Type string `json:"type"`
 					Data struct {
+						URI        string `json:"uri"`
 						ResourceID string `json:"resource_id"`
 					} `json:"data"`
 				} `json:"message"`
@@ -361,7 +364,8 @@ func assertStructuredMedia(t *testing.T, platform, chatName string, cmd transpor
 		}
 		decodeCommandPayload(t, cmd, &call)
 		if call.Method != "send_group_message" || len(call.Params.Message) != 1 ||
-			call.Params.Message[0].Type != "image" || call.Params.Message[0].Data.ResourceID != mediaURL {
+			call.Params.Message[0].Type != "image" || call.Params.Message[0].Data.URI != mediaURL ||
+			call.Params.Message[0].Data.ResourceID != "" {
 			t.Fatalf("%s 媒体编码结构不对: %s", chatName, cmd.Payload)
 		}
 	case "satori":
@@ -1531,6 +1535,71 @@ func newSatori404Handle(t *testing.T) Handle {
 		t.Fatalf("satori.New: %v", err)
 	}
 	return a
+}
+
+// TestMilkyLocalImageEncoding593 回归 #593：conformance 覆盖 Milky 本地图片
+// file_path 编码为官方 uri base64:// 数据（不再输出空 resource_id），缺失/
+// 畸形路径在 Encode 阶段返回错误且不产生 payload。
+func TestMilkyLocalImageEncoding593(t *testing.T) {
+	h := mustNew(t, milkyAdapter())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "local image.png")
+	payload := []byte("\x89PNG\r\n\x1a\nconformance-local-image-593")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatalf("write local image: %v", err)
+	}
+	rawPath, err := jsonx.Marshal(path)
+	if err != nil {
+		t.Fatalf("marshal path: %v", err)
+	}
+	wantURI := "base64://" + base64.StdEncoding.EncodeToString(payload)
+	for _, chat := range []event.Chat{
+		{ID: "conformance-chat", IsGroup: true},
+		{ID: "conformance-chat", IsGroup: true, ParentID: "conformance-guild"},
+	} {
+		e := probeEffect()
+		e.Chat = chat
+		e.Message.Segments = []event.Segment{{
+			Type:  event.SegmentImage,
+			Name:  "local image.png",
+			Extra: map[string]jsonx.RawMessage{"file_path": rawPath},
+		}}
+		cmd, err := h.Encode(e)
+		if err != nil {
+			t.Fatalf("Milky 本地图片 Encode 失败: %v", err)
+		}
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				Message []struct {
+					Type string `json:"type"`
+					Data struct {
+						URI        string `json:"uri"`
+						ResourceID string `json:"resource_id"`
+					} `json:"data"`
+				} `json:"message"`
+			} `json:"params"`
+		}
+		decodeCommandPayload(t, cmd, &call)
+		if call.Method != "send_group_message" || len(call.Params.Message) != 1 ||
+			call.Params.Message[0].Type != "image" || call.Params.Message[0].Data.URI != wantURI ||
+			call.Params.Message[0].Data.ResourceID != "" {
+			t.Fatalf("Milky 本地图片编码结构不对: %s", cmd.Payload)
+		}
+	}
+
+	missing := probeEffect()
+	missing.Message.Segments = []event.Segment{{
+		Type: event.SegmentImage,
+		Extra: map[string]jsonx.RawMessage{
+			"file_path": jsonx.RawMessage(strconv.Quote(filepath.Join(dir, "missing.png"))),
+		},
+	}}
+	if cmd, err := h.Encode(missing); err == nil {
+		t.Fatalf("Milky 缺失本地图片被静默编码: %s", cmd.Payload)
+	} else if len(cmd.Payload) != 0 {
+		t.Fatalf("Milky 缺失本地图片失败仍产生 payload: %s", cmd.Payload)
+	}
 }
 
 // TestWeChatModeDependence 逐模式验证 WeChat 的能力差异。

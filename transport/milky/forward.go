@@ -104,7 +104,10 @@ func encodeForwardSegment(nodes []effect.ForwardNode) (map[string]any, error) {
 		if len(segs) == 0 {
 			segs = []event.Segment{{Type: event.SegmentText, Text: node.Name}}
 		}
-		encoded := encodeSegments(segs)
+		encoded, err := encodeSegments(segs)
+		if err != nil {
+			return nil, err
+		}
 		if len(encoded) == 0 {
 			return nil, errors.New("milky: forward node has no sendable segments")
 		}

@@ -28,6 +28,11 @@ type UploadEntry struct {
 	MediaID string `json:"media_id,omitempty"`
 	// URL 是可发送/可下载的平台 URL；与 MediaID 至少有一个非空。
 	URL string `json:"url,omitempty"`
+	// Kind / Name 是适配器可选的上传维度元数据（例如企业微信 media_id
+	// 绑定上传类型 image/voice/video/file 与文件名）。旧缓存条目缺失元数据时
+	// 调用方必须视为未命中并重新上传（#594）。
+	Kind string `json:"kind,omitempty"`
+	Name string `json:"name,omitempty"`
 	// Created/Expires 控制缓存保留时间。
 	Created time.Time `json:"created,omitzero"`
 	Expires time.Time `json:"expires,omitzero"`
@@ -147,13 +152,35 @@ func (c *UploadCache) Key(platform, account, hash string) string {
 	return url.PathEscape(platform) + "/" + url.PathEscape(account) + "/" + normalized
 }
 
+// KeyScoped 返回带适配器作用域的缓存键（#594）。
+//
+// scope 为空时与 Key 完全一致，保持其他平台旧缓存兼容；非空时把 scope
+// 摘要追加到内容键后，使类型/文件名等平台绑定维度互不覆盖。
+func (c *UploadCache) KeyScoped(platform, account, hash, scope string) string {
+	base := c.Key(platform, account, hash)
+	if scope == "" {
+		return base
+	}
+	return base + "/scope-" + HashBytes([]byte(scope))
+}
+
 // Lookup 查询未过期的上传结果；过期条目会被惰性删除。
 func (c *UploadCache) Lookup(platform, account, hash string) (UploadEntry, bool) {
 	return c.LookupContext(context.Background(), platform, account, hash)
 }
 
+// LookupScoped 查询带适配器作用域的上传结果（#594）。
+func (c *UploadCache) LookupScoped(platform, account, hash, scope string) (UploadEntry, bool) {
+	return c.LookupScopedContext(context.Background(), platform, account, hash, scope)
+}
+
 // LookupContext 查询未过期的上传结果；对象后端模式使用调用方 context。
 func (c *UploadCache) LookupContext(ctx context.Context, platform, account, hash string) (UploadEntry, bool) {
+	return c.LookupScopedContext(ctx, platform, account, hash, "")
+}
+
+// LookupScopedContext 查询未过期且属于指定作用域的缓存条目。
+func (c *UploadCache) LookupScopedContext(ctx context.Context, platform, account, hash, scope string) (UploadEntry, bool) {
 	if _, err := NormalizeHash(hash); err != nil {
 		return UploadEntry{}, false
 	}
@@ -163,7 +190,10 @@ func (c *UploadCache) LookupContext(ctx context.Context, platform, account, hash
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := c.Key(platform, account, hash)
+	return c.lookupKeyContext(ctx, c.KeyScoped(platform, account, hash, scope))
+}
+
+func (c *UploadCache) lookupKeyContext(ctx context.Context, key string) (UploadEntry, bool) {
 	if c.object != nil {
 		c.mu.Lock()
 		closed := c.closed
@@ -260,6 +290,11 @@ func (c *UploadCache) RememberEntry(platform, account, hash string, entry Upload
 
 // RememberEntryContext 写入显式 media_id/URL；对象后端模式使用调用方 context。
 func (c *UploadCache) RememberEntryContext(ctx context.Context, platform, account, hash string, entry UploadEntry) error {
+	return c.RememberEntryScopedContext(ctx, platform, account, hash, "", entry)
+}
+
+// RememberEntryScopedContext 写入带适配器作用域与元数据的显式条目（#594）。
+func (c *UploadCache) RememberEntryScopedContext(ctx context.Context, platform, account, hash, scope string, entry UploadEntry) error {
 	normalized, err := NormalizeHash(hash)
 	if err != nil {
 		return err
@@ -270,7 +305,7 @@ func (c *UploadCache) RememberEntryContext(ctx context.Context, platform, accoun
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := c.Key(platform, account, normalized)
+	key := c.KeyScoped(platform, account, normalized, scope)
 	now := c.now()
 	if entry.Created.IsZero() {
 		entry.Created = now

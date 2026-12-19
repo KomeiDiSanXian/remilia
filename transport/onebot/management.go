@@ -341,6 +341,7 @@ func (a *Adapter) historyEvent(m historyMessage) event.Event {
 	if chatID == "0" && m.Sender.UserID != 0 {
 		chatID = strconv.FormatInt(m.Sender.UserID, 10)
 	}
+	a.rememberChatScope(chatID, group)
 	segments, mentions, directed := parseSegments(m.Message, m.RawMessage, 0)
 	kind := event.KindPrivateMessage
 	if group {
@@ -374,17 +375,24 @@ func (a *Adapter) GetMessage(ctx context.Context, _, messageID string) (event.Ev
 }
 
 // GetHistory 实现 transport.MessageHistoryProvider。
+//
+// chatID 支持 Decode 得到的 event.Chat.ID（私聊裸用户 ID 会按学到的会话
+// 类型路由），并兼容显式 private:<id> / group:<id> 前缀（#545）。
 func (a *Adapter) GetHistory(ctx context.Context, chatID, before string, limit int) ([]event.Event, error) {
+	group, id, err := a.resolveHistoryChat(chatID)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 20
 	}
 	params := map[string]any{"count": limit}
 	action := "get_group_msg_history"
-	if strings.HasPrefix(chatID, "private:") {
-		action = "get_friend_msg_history"
-		params["user_id"] = strings.TrimPrefix(chatID, "private:")
+	if group {
+		params["group_id"] = id
 	} else {
-		params["group_id"] = chatID
+		action = "get_friend_msg_history"
+		params["user_id"] = id
 	}
 	if before != "" {
 		params["message_seq"] = before
@@ -400,4 +408,53 @@ func (a *Adapter) GetHistory(ctx context.Context, chatID, before string, limit i
 		list = append(list, a.historyEvent(m))
 	}
 	return list, nil
+}
+
+// rememberChatScope 记录从事件/历史响应学到的会话类型（#545）。
+func (a *Adapter) rememberChatScope(chatID string, group bool) {
+	if chatID == "" {
+		return
+	}
+	scope := "private"
+	if group {
+		scope = "group"
+	}
+	a.mu.Lock()
+	if a.chatScopes == nil {
+		a.chatScopes = make(map[string]string)
+	}
+	a.chatScopes[chatID] = scope
+	a.mu.Unlock()
+}
+
+func (a *Adapter) knownChatScope(chatID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.chatScopes == nil {
+		return ""
+	}
+	return a.chatScopes[chatID]
+}
+
+func (a *Adapter) resolveHistoryChat(chatID string) (group bool, id string, err error) {
+	raw := strings.TrimSpace(chatID)
+	switch {
+	case strings.HasPrefix(raw, "private:"):
+		group = false
+		raw = strings.TrimPrefix(raw, "private:")
+	case strings.HasPrefix(raw, "group:"):
+		group = true
+		raw = strings.TrimPrefix(raw, "group:")
+	default:
+		raw = strings.TrimSpace(raw)
+		group = a.knownChatScope(raw) != "private"
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false, "", errors.New("onebot: invalid chat id")
+	}
+	if _, parseErr := strconv.ParseInt(raw, 10, 64); parseErr != nil {
+		return false, "", errors.New("onebot: invalid chat id")
+	}
+	return group, raw, nil
 }

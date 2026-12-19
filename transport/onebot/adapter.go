@@ -71,6 +71,10 @@ type Adapter struct {
 	events   chan transport.Delivery
 	pending  map[string]chan apiResponse
 	echo     atomic.Uint64
+	// chatScopes 记录从 Decode/历史响应学到的 chatID -> "group"/"private"（#545）。
+	// 裸 chatID 无法区分群号/QQ 号，历史查询优先使用学到的会话类型，未知时
+	// 默认 group 保持旧行为；显式 private:/group: 前缀始终优先。
+	chatScopes map[string]string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -222,10 +226,11 @@ func New(cfg Config) (*Adapter, error) {
 		cfg.APITimeout = 10 * time.Second
 	}
 	return &Adapter{
-		cfg:     cfg,
-		conns:   make(map[*wsConn]struct{}),
-		events:  make(chan transport.Delivery, cfg.EventBufferSize),
-		pending: make(map[string]chan apiResponse),
+		cfg:        cfg,
+		conns:      make(map[*wsConn]struct{}),
+		events:     make(chan transport.Delivery, cfg.EventBufferSize),
+		pending:    make(map[string]chan apiResponse),
+		chatScopes: make(map[string]string),
 	}, nil
 }
 
@@ -714,6 +719,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if err != nil {
 		return event.Event{}, err
 	}
+	a.rememberChatScope(info.chatID, info.group)
 	dedup := string(d.Receipt)
 	if dedup == "" {
 		dedup = event.MakeDedupKey(a.cfg.Account.Tenant, "onebot", a.cfg.Account.Account, info.chatID, info.nativeID)
