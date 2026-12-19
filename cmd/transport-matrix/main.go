@@ -75,7 +75,7 @@ func render(rows []conformance.Row) []byte {
 	var b bytes.Buffer
 	b.WriteString("<!-- 代码生成文件，请勿手工编辑。重新生成：go run ./cmd/transport-matrix -->\n")
 	b.WriteString("# 适配器能力矩阵（生成，v2）\n\n")
-	b.WriteString("> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）\n")
+	b.WriteString("> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）\n")
 	b.WriteString(">\n")
 	b.WriteString("> **本文件由 `cmd/transport-matrix` 从 `transport/conformance` 的适配器声明生成，不要手工编辑。**\n")
 	b.WriteString("> 手工对照表见 [39-v1-platform-parity.md](39-v1-platform-parity.md)；本表只描述当前 v2 代码里\n")
@@ -140,7 +140,8 @@ func render(rows []conformance.Row) []byte {
 	b.WriteString("   `transport.ErrNotSupported`；缺少 message_id/target/group/emoji 或空正文必须失败；\n")
 	b.WriteString("   不支持动作与未知动作必须返回 typed `transport.ErrNotSupported`；未声明却可编码的动作与快照一致。\n")
 	b.WriteString("2. **能力位 ↔ 路径**：`MediaUpload` 必须按平台把媒体 URL 编码到正确 JSON 字段/headers（群聊与频道\n")
-	b.WriteString("   都验证，`MediaUploader` 是可选预上传接口）；`MultiMedia` 必须保留全部媒体；\n")
+	b.WriteString("   都验证，`MediaUploader` 是可选预上传接口）；`MultiMedia` 必须保留全部媒体（URL、本地文件与\n")
+	b.WriteString("   文本/URL/本地混合场景），且能力位声明必须与本地多附件编码能力一致；\n")
 	b.WriteString("   `Buttons`/`Embeds`/`Ephemeral`/`Markdown`/`ARK`/`Forward`/`Stream` 必须按平台解码出的结构化字段\n")
 	b.WriteString("   校验（回调 ID、embed 字段、forward 节点、stream seq/final）；`GroupFiles`/`GroupFolders`/\n")
 	b.WriteString("   `GuildRoles`/`ProxyFetch`/`MetaAPI`/`InternalAPI`/`OCR`/`Materials` 必须实现对应接口；\n")

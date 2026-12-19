@@ -1,7 +1,7 @@
 <!-- 代码生成文件，请勿手工编辑。重新生成：go run ./cmd/transport-matrix -->
 # 适配器能力矩阵（生成，v2）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 >
 > **本文件由 `cmd/transport-matrix` 从 `transport/conformance` 的适配器声明生成，不要手工编辑。**
 > 手工对照表见 [39-v1-platform-parity.md](39-v1-platform-parity.md)；本表只描述当前 v2 代码里
@@ -67,8 +67,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 
 | 适配器 | 模式 | 未声明但可编码 | 未验证 | 备注 |
 |---|---|---|---|---|
-| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
-| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
 | milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
 | onebot | forward | — | — | 正向 WS 模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
 | onebot | http_post | — | — | HTTP POST 事件模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
@@ -91,7 +91,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
    `transport.ErrNotSupported`；缺少 message_id/target/group/emoji 或空正文必须失败；
    不支持动作与未知动作必须返回 typed `transport.ErrNotSupported`；未声明却可编码的动作与快照一致。
 2. **能力位 ↔ 路径**：`MediaUpload` 必须按平台把媒体 URL 编码到正确 JSON 字段/headers（群聊与频道
-   都验证，`MediaUploader` 是可选预上传接口）；`MultiMedia` 必须保留全部媒体；
+   都验证，`MediaUploader` 是可选预上传接口）；`MultiMedia` 必须保留全部媒体（URL、本地文件与
+   文本/URL/本地混合场景），且能力位声明必须与本地多附件编码能力一致；
    `Buttons`/`Embeds`/`Ephemeral`/`Markdown`/`ARK`/`Forward`/`Stream` 必须按平台解码出的结构化字段
    校验（回调 ID、embed 字段、forward 节点、stream seq/final）；`GroupFiles`/`GroupFolders`/
    `GuildRoles`/`ProxyFetch`/`MetaAPI`/`InternalAPI`/`OCR`/`Materials` 必须实现对应接口；
