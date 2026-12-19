@@ -110,7 +110,7 @@ func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, e
 ```
 
 - 类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeSecret`、`ConfigTypeFilePath`、`ConfigTypeAny`（空串等价 `any`）。
-- #425 扩展字段：`Enum []string`、`Pattern`/`Regex`、`Min`/`Max *float64`（数值/字符串 rune 长度/列表长度，闭区间）、`Secret bool`、`MustExist bool`（file_path）、`RequiredIf *ConfigCondition`、`When *ConfigCondition`；`ConfigCondition{Key, Op, Value, Values}` 支持 `equals`/`not_equals`/`in`/`not_in`/`non_empty`/`empty`。`ConfigField.IsSecret()` 判定脱敏字段；错误/日志不回显 secret 值。详见 [v2 插件开发指南](plugin-development.md) 与 [WASM 插件开发指南](../06-plugins/wasm-plugin-development.md)。
+- #425 扩展字段：`Enum []string`、`Pattern`/`Regex`、`Min`/`Max *float64`（数值/字符串 rune 长度/列表长度，闭区间）、`Secret bool`、`MustExist bool`（file_path）、`RequiredIf *ConfigCondition`、`When *ConfigCondition`；`ConfigCondition{Key, Op, Value, Values}` 支持 `equals`/`not_equals`/`in`/`not_in`/`non_empty`/`empty`。`ConfigField.IsSecret()` 判定脱敏字段；错误/日志不回显 secret 值。`plugin.ConfigSecretsWithSchema`/`ConfigSchemaSecrets`/`ConfigSecrets` 供控制面与扩展会话收集声明/启发式凭据值（#606）。详见 [v2 插件开发指南](plugin-development.md) 与 [WASM 插件开发指南](../06-plugins/wasm-plugin-development.md)。
 - 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）；`ConfigTypeInt` 仅在平台 `int` 精确范围内接受整数值 float（含 `MinInt`，`>= 2^(bits-1)` 等越界值拒绝而不回绕）。
 - `ValidateConfig` 不修改 `raw`，返回独立 map；schema 定义非法（重复键、未知类型、`Required`+`Default`、默认值类型不符）会在 `Registry.Register` 阶段被拒绝。
 - Host 校验（`validatePluginConfig`）、`--check` 与原地 Reload 前的配置快照复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema，`Registry.ValidatePluginConfigs` 同时执行已注册的 `ValidateConfig` 钩子。
@@ -391,13 +391,13 @@ pctx.Metrics.Add(plugin.MetricFamily{
 ```
 
 - 全名自动加前缀 `remilia_v2_plugin_` 并附加 `node`/`plugin`/`scope`/`account` 隐式标签；跨实例同名指标要求 help/type/标签一致，否则发布冲突被拒绝。
-- 保护上限：每实例 64 个指标族、每族每次抓取最多 256 个样本（按标签确定性排序后截断并去重）、标签值截断 256 字节；标签/help/原因中的 admin token 与插件配置密钥被替换为 `<redacted>`。
+- 保护上限：每实例 64 个指标族、每族每次抓取最多 256 个样本（按标签确定性排序后截断并去重）、标签值截断 256 字节；标签/help/原因中的 admin token 与插件配置密钥（含 `ConfigSchema` 中 `ConfigTypeSecret`/`Secret:true` 任意键名的声明值，#606）被替换为 `<redacted>`。
 - 采集回调在独立超时（`control.Config.PluginMetricTimeout`，默认 2s）和 panic 恢复下运行；单个采集器 panic/超时只跳过该族，不使 `/metrics` 失败。
 - Setup/Activate/Reload 会话暂存后原子发布；失败、超时、Disable、Teardown 移除，无重复采集。
 
 ### 健康
 
-`pctx.Health.Set(state, reason)` 注册/更新当前实例健康：`healthy` 可空原因，`degraded`/`unhealthy` 必须带非空原因，原因截断至 512 字节。`GET /api/v1/plugins/health` 返回按插件/scope/账号稳定排序的条目（仅包含显式上报过的插件），原因经过 token/配置密钥脱敏。健康默认**不影响** `/readyz`；只有显式设置 `admin.plugin_health_affects_ready: true`（`control.Config.PluginHealthAffectsReady`）时，存在 `unhealthy` 插件才让 `/readyz` 返回 503（`degraded` 不阻塞）。`/healthz` 始终不受影响。
+`pctx.Health.Set(state, reason)` 注册/更新当前实例健康：`healthy` 可空原因，`degraded`/`unhealthy` 必须带非空原因，原因截断至 512 字节。`GET /api/v1/plugins/health` 返回按插件/scope/账号稳定排序的条目（仅包含显式上报过的插件），原因经过 token/配置密钥（含 schema 声明的任意键名 secret，#606）脱敏；`pctx.Logger` 输出同样过滤声明 secret。健康默认**不影响** `/readyz`；只有显式设置 `admin.plugin_health_affects_ready: true`（`control.Config.PluginHealthAffectsReady`）时，存在 `unhealthy` 插件才让 `/readyz` 返回 503（`degraded` 不阻塞）。`/healthz` 始终不受影响。
 
 ### Doctor 检查
 
@@ -427,7 +427,7 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
 
 - 挂载路径：`/api/v1/plugins/<plugin>/<path>`；account scope 为 `/api/v1/plugins/<plugin>/accounts/<tenant>/<platform>/<account>/<path>`，天然按插件/账号命名空间隔离，冲突在发布时以 `ErrExtensionConflict` 拒绝。
 - 派发沿用 admin auth 中间件，并再次校验 `RequiredRole`（viewer < operator < owner）；非 GET 方法仍受全局 operator 下限保护。未授权/缺 token 请求返回 401/403 并写审计，不进入 handler。
-- 安全边界：请求体最多 1 MiB（超限 413）；响应在独立超时内缓冲，最多 256 KiB（超限 502）；handler panic 恢复为 500 `plugin_panic`；错误、响应头与响应体（含常见 Bearer/userinfo/query 凭据形态与 token/配置密钥）统一脱敏为 `<redacted>`；危险/非法响应头被丢弃。
+- 安全边界：请求体最多 1 MiB（超限 413）；响应在独立超时内缓冲，最多 256 KiB（超限 502）；handler panic 恢复为 500 `plugin_panic`；错误、响应头与响应体（含常见 Bearer/userinfo/query 凭据形态与 token/配置密钥，包括 `ConfigTypeSecret`/`Secret:true` 任意键名值，#606）统一脱敏为 `<redacted>`；危险/非法响应头被丢弃。
 
 ### 生命周期
 
@@ -535,10 +535,11 @@ def := command.Definition{
 ### 敏感工具审批（interaction tokens）
 
 - `ai.Tool.RequiresApproval` 或命令 `ToolSpec.RequireApproval` 为 true 时，权限检查通过后不执行
-  handler，而是通过 `engine.Context.OnInteractionChoice` 在既有 `interaction` 状态命名空间
-  注册两个单次 token（“批准”/“拒绝”），绑定当前用户与会话、TTL 由
-  `plugins.ai.tools.approval.ttl` 配置（默认 5m，`(0,1h]`），并发送带按钮的审批消息（标题
-  与描述脱敏，不包含工具参数）。初始工具调用返回模型安全的待审批结果并审计
+  handler，而是通过 `engine.Context.OnInteractionChoiceResumable` 在既有 `interaction` 状态
+  命名空间注册两个单次 token（“批准”/“拒绝”，描述符 kind=`ai.approval`，只保存
+  `request_key`/`decision`）以及带 TTL 的待审批请求 `approval:<request_key>`，绑定当前用户与
+  会话、TTL 由 `plugins.ai.tools.approval.ttl` 配置（默认 5m，`(0,1h]`），并发送带按钮的审批
+  消息（标题与描述脱敏，不包含工具参数）。初始工具调用返回模型安全的待审批结果并审计
   `approval_pending`。
 - 点击批准时 interaction Router 校验 TTL/用户/会话/单次消费；AI 插件重新解析工具、重新检查
   工具与命令权限，再经同一超时/并发/panic/审计管道执行，结果单独回复到会话并写入审计
@@ -546,15 +547,34 @@ def := command.Definition{
   `approval_expired`、错用户 `approval_wrong_user`、错会话 `approval_wrong_chat`、重放
   `approval_replayed`、取消 `approval_cancelled` 均不执行 handler 且写入 `ai.tool` 审计，
   无权限/已移除返回模型安全消息。
-- 参数只保存在进程内待审批请求中（不写 state/spool/审计/日志，终态/取消即清空）；仅交互 token
-  记录持久化在 `interaction` namespace（payload 为 `approve`/`deny`，不含参数），**不新增账号
-  数据格式**。进程重启/插件 reload 后旧 token 记录仍在但进程内 handler 已丢失：点击安全拒绝
-  且不执行旧 handler，过期后仍拒绝。`/ai stop` 取消当前 chat 待审批并审计；`Disable`/`Close`
-  取消全部待审批并审计；待审批 token 数与墓碑数均有上限。
-- **非交互回退策略**：无 `interactions` 服务/无 emitter/令牌创建或提示发送失败时固定 fail
-  closed 拒绝执行并审计 `approval_unavailable`；配置 `tools.approval.fallback` 仅接受
+- 待审批参数/基础事件持久化在 `interaction` namespace 的 `approval:` key（启用 state 加密时
+  随账号状态加密），终态/取消/过期立即清空参数并随 TTL 清理；token 记录不含参数。**Host 优雅
+  Stop、滚动升级、重启、interactions/AI 插件 reload 后**，新实例按描述符加载请求、重新检查
+  权限并执行一次；重放/过期/错用户/错会话仍拒绝并审计。`/ai stop` 取消当前 chat 待审批并
+  审计；`Disable`/非优雅 `Close` 取消全部待审批、持久化 canceled 并审计；无描述符旧 token
+  或禁用插件点击返回 `ErrNoHandler` 不执行；待审批 token 数与墓碑数均有上限。
+- **非交互回退策略**：无 `interactions` 服务/无 emitter/令牌或审批状态创建/提示发送失败时固定
+  fail closed 拒绝执行并审计 `approval_unavailable`；配置 `tools.approval.fallback` 仅接受
   `deny`（其他值配置校验失败），不提供静默放行。审批是同步工具循环的带外确认，不阻塞事件
   处理，也不持久化自动续跑原对话轮次。
+
+### 可恢复交互 handler 描述符（#559）
+
+- `interaction.Record` 新增可选 `handler_descriptor`（`version:1` + 稳定 `kind` + 有界
+  字符串 `params`）；`engine.InteractionHandlerDescriptor.Validate()` 校验 schema 版本/长度/
+  字符，错误为 `ErrInteractionDescriptorInvalid` / `ErrInteractionDescriptorUnsupported`。
+- 注册 token：`Context.OnInteractionResumable` / `OnInteractionChoiceResumable` 或
+  `InteractionSpec.HandlerDescriptor`；普通 `OnInteraction`/`OnInteractionChoice` 闭包保持
+  进程内语义（重启后 `ErrNoHandler`）。
+- 重建 handler：插件在 Setup 中用 `Context.Engine.RegisterResumableInteractionHandler(kind,
+  factory)` 注册解析工厂（Engine 共享，Router 重载不丢失；同 kind 覆盖）；`interaction.NewRouter`
+  新增 `Options.Engine`/`Options.FSM`，`Router.SetFSM`/`Router.RegisterResumableHandler` 为
+  可选本地钩子。`builtin/interactions` 自动接线 `choice`（AwaitChoice）kind，`builtin/ai` 注册
+  `ai.approval` kind。
+- 点击时无进程内闭包但存在描述符：校验/解析成功则重建 handler 并照常 CAS 消费；缺失/未知/
+  损坏描述符返回 `OutcomeNoHandler` + `ErrNoHandler`（可 `errors.Is` 识别 typed 描述符错误）
+  且不消费记录；工厂存储错误返回非 nil error 并释放交互 ID claim 以重试。详见
+  [交互回调与按钮路由](../04-operations/INTERACTIONS.md)。
 
 ### 范围限制
 

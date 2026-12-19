@@ -72,6 +72,7 @@ type Plugin struct {
 	media    media.Store
 
 	engine     *engine.Engine
+	store      state.Store
 	audit      func(plugin.AuditRecord)
 	logger     *slog.Logger
 	now        func() time.Time
@@ -140,7 +141,7 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:   "v2",
 			Name:         "ai",
-			Version:      "2.0.0",
+			Version:      "2.1.0",
 			Description:  "AI 对话、工具权限、MCP 客户端与知识库（/ai）",
 			Scope:        plugin.ScopeAccount,
 			Source:       plugin.SourceBuiltin,
@@ -187,6 +188,10 @@ func setup(pctx *plugin.Context) (any, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	stateStore := pctx.State
+	if stateStore == nil {
+		stateStore = state.NewMemory()
+	}
 	p := &Plugin{
 		enabled:         cfg.enabled,
 		providerName:    cfg.provider,
@@ -207,6 +212,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		timeout:         cfg.timeout,
 		retry:           cfg.retry,
 		engine:          pctx.Engine,
+		store:           stateStore,
 		audit:           pctx.Audit,
 		logger:          logger,
 		now:             pctx.Now,
@@ -285,6 +291,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	_, _ = p.CleanupExpired(context.Background())
 	p.startCleanupLoop()
+	p.registerApprovalHandler()
 	return p, nil
 }
 

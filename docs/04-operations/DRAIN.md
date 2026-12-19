@@ -107,6 +107,13 @@ if errors.As(err, &incomplete) {
 | `redisoutbox` | `DedupTTL`（默认 24h） | 共享 Redis 去重 |
 | spool dedup | 后端决定 | Redis Streams / WAL replay |
 
+交互按钮在跨重启/重载后的恢复（`AwaitChoice` 与 AI 审批等，#559）依赖共享 state
+后端中的 schema 版本化 handler 描述符；drain 期间已持久化的待处理按钮可在新 owner
+点击时恢复执行一次，但普通 `OnInteraction` 进程内闭包、无描述符旧 token、未加载
+插件/工具与未注册 kind 仍返回 `no_handler` 安全拒绝（详见
+[交互回调与按钮路由](./INTERACTIONS.md)）。drain/lease 仍保证同一事件只有一个活跃
+owner；跨节点执行要求共享 state 后端，不提供任意闭包序列化。
+
 因此“重复窗口”定义为：**发送成功与 commit 标记 durable 之间的崩溃窗口**，
 重复消息最多出现一次（每条 `DedupKey`），并在上述保留期内可被下游去重。
 drain 不改变这个窗口；它只是把窗口尽量缩小到“outbox 已 idle”。

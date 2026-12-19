@@ -91,8 +91,8 @@ plugins:
         kb_search: "ai.tool.kb.search"
       timeout: 30s                   # 单次工具执行超时，(0, 5m]；单工具 ai.Tool.Timeout 可覆盖并钳制到 5m
       max_concurrency: 4             # 工具 handler 并发上限，1..64（跨会话共享，等待可被 ctx 取消）
-      approval:                      # 敏感工具审批（#435）
-        ttl: 5m                      # interaction token 有效期，(0, 1h]；单次使用并绑定用户/会话
+      approval:                      # 敏感工具审批（#435/#559）
+        ttl: 5m                      # interaction token 与待审批状态有效期，(0, 1h]；单次使用并绑定用户/会话
         fallback: deny               # 非交互/无 emitter/令牌失败时的策略；仅允许 deny（fail closed）
     mcp:
       reconnect:                        # 瞬态 MCP 失败的有界重连/退避（默认启用）
@@ -423,22 +423,36 @@ Disable/Teardown/Stop 移除工具并取消进行中调用（旧调用忽略取�
 阻塞的第三方 handler 无法强杀：引擎会及时返回超时/取消并释放槽位，goroutine 仍由第三方
 handler 占用（文档化限制）。
 
-**敏感工具审批**：`ai.Tool.RequiresApproval` 或命令 `ToolSpec.RequireApproval` 为 true 时，
-权限检查通过后不执行 handler，而是通过 `engine.Context.OnInteractionChoice` 注册“批准/拒绝”
-两个 interaction token（单次使用、绑定当前用户与会话、TTL 为 `tools.approval.ttl` 默认 5m），
-并发送带按钮的审批提示（不包含参数）。初始模型调用返回待审批消息并审计 `approval_pending`；
-点击批准时 interaction Router 校验 TTL/绑定/单次消费，AI 插件重新解析工具、重新检查工具与
-命令权限，再经同一超时/并发/panic/审计管道执行，结果单独回复会话并审计 `ok`/`denied`/`error`。
-点击拒绝、过期、错用户、错会话、重放、`/ai stop` 或插件 Disable/Close 取消均不执行 handler，
-写入对应 `approval_*` 审计并返回安全提示。创建新审批前会自动把超过 `approval.ttl` 的
-待审批记录转为 `expired`，清空参数与基础事件并释放 64 个待审批容量（过期点击仍只审计
-`approval_expired`，不执行）；活跃待审批不受影响。审批参数只保存在进程内待审批请求（终态清空），
-不写 state/审计/日志，交互状态仅使用既有 `interaction` namespace（payload 为
-`approve`/`deny`），不新增账号数据格式。重启/重载后旧 token 记录仍存在但进程内 handler 已
-丢失，点击或过期都安全拒绝且不执行旧 handler。无 `interactions` 服务、无 emitter、令牌持久化
-或提示发送失败时固定 fail closed 拒绝并审计 `approval_unavailable`；
-`tools.approval.fallback` 只接受 `deny`。审批为带外确认，不阻塞事件处理，也不自动续跑原
-对话轮次。若 handler 是外部插件工具且其所属插件在调用/审批期间被卸载，旧代次结果被拒绝。
+**敏感工具审批（可恢复，#435/#559）**：`ai.Tool.RequiresApproval` 或命令
+`ToolSpec.RequireApproval` 为 true 时，权限检查通过后不执行 handler，而是通过
+`engine.Context.OnInteractionChoiceResumable` 注册“批准/拒绝”两个 interaction token
+（单次使用、绑定当前用户与会话、TTL 为 `tools.approval.ttl` 默认 5m），并发送带按钮的
+审批提示（不包含参数）。初始模型调用返回待审批消息并审计 `approval_pending`；点击批准时
+interaction Router 校验 TTL/绑定/单次消费并解析持久化描述符（kind `ai.approval`），AI
+插件重新解析工具、重新检查工具与命令权限，再经同一超时/并发/panic/审计管道执行，结果
+单独回复会话并审计 `ok`/`denied`/`error`。点击拒绝、过期、错用户、错会话、重放、
+`/ai stop` 或插件 Disable/Close 取消均不执行 handler，写入对应 `approval_*` 审计并返回
+安全提示。创建新审批前会自动把超过 `approval.ttl` 的待审批记录转为 `expired`，清空参数
+与基础事件并释放 64 个待审批容量（过期点击仍只审计 `approval_expired`，不执行）；活跃
+待审批不受影响。
+
+每次审批生成随机 `request_key`；两个 token 记录只保存最小描述符（`request_key` 与
+`decision=approve|deny`，不含工具参数），待审批请求（工具名、参数、基础事件、状态、
+绝对过期时间）写入既有 `interaction` namespace 的 `approval:<request_key>` key，TTL 与
+`tools.approval.ttl` 一致（启用 `secrets.encryption` 时随账号 state 一起加密落盘）。
+到达终态（批准/拒绝/过期/取消）时其中参数与基础事件立即清空，只保留状态/审计所需的
+最小元数据，随后由 state TTL 清理；同一进程内仍保留待审批映射用于快速路径与 `/ai stop`
+取消。**Host 优雅 Stop、滚动升级、进程崩溃重启、interactions Router 重载或 AI 插件
+reload 后**，新实例在点击旧 token 时按描述符加载持久化请求（缺失/损坏按 typed
+`no_handler` 安全拒绝且不消费 token），重新执行 TTL/绑定/单次消费、工具解析与工具/命令
+权限检查后执行一次并回复；重放/过期/错用户/错会话仍按原语义拒绝并审计。`Disable`/
+非优雅 `Close` 仍会取消全部待审批、持久化 canceled 状态并审计（禁用后点击返回“审批已
+取消”），重新 Enable 不会复活旧待审批。历史无描述符 token 或禁用/未加载插件时点击
+返回 `ErrNoHandler` 且不执行旧 handler。无 `interactions` 服务、无 emitter、令牌/审批
+状态持久化或提示发送失败时固定 fail closed 拒绝并审计 `approval_unavailable`；
+`tools.approval.fallback` 只接受 `deny`。审批为带外确认，不阻塞事件处理，也不自动续跑
+原对话轮次。若 handler 是外部插件工具且其所属插件在调用/审批期间被卸载，旧代次结果被
+拒绝；恢复后同样重新解析当前工具集合。
 
 ## 4. 消息历史（按会话 opt-in， #386）
 
@@ -937,10 +951,13 @@ result, err := kb.Import(ctx, data)
   影响；删除账号数据时同时清理 state 目录与 `kb.dir`（文档、分块索引 `idx:*` 均在
   同一 store/namespace 内）。
 - 工具调用审计：`Action=ai.tool`，只包含工具名、状态（`ok`/`denied`/`error` 及审批状态）
-  与可选脱敏错误文本；不记录工具参数/提示词/密钥（避免把用户数据写进审计）。工具参数仅在
-  单次调用/待审批请求内存中使用，不持久化；敏感工具审批只把单次 token 记录写入既有
-  `interaction` 状态命名空间（payload 仅 `approve`/`deny`），重启后旧 handler 丢失并安全拒绝。
-  知识库管理审计：`Action=ai.kb`，
+  与可选脱敏错误文本；不记录工具参数/提示词/密钥（避免把用户数据写进审计）。工具参数在
+  单次调用中仅存在于内存；敏感工具审批为支持重启/滚动升级恢复（#559），会把待审批请求
+  参数与基础事件持久化到既有 `interaction` 状态命名空间（`approval:<request_key>`，带
+  `tools.approval.ttl` TTL），token 记录本身只保存 `ai.approval` 描述符（`request_key`
+  与 `approve`/`deny`）。审批到达终态/取消/过期时立即清空持久化参数与基础事件；启用
+  `secrets.encryption` 时该状态随账号 state 加密落盘，不再视为仅内存数据；没有描述符的
+  旧 token 在重启后仍安全拒绝。知识库管理审计：`Action=ai.kb`，
   包含 `subcommand`/`status`（`ok|error|denied`）与文档 ID/计数等元数据，错误文本
   脱敏，不记录完整文档正文或查询明文。
 
@@ -974,7 +991,7 @@ result, err := kb.Import(ctx, data)
 |---|---|
 | OpenAI / Anthropic provider | 均支持兼容端点；能力矩阵、流式工具/推理增量、结构化/推理控制、模型列表与内嵌嵌入按 §2.1 提供；旧 Provider 适配器按兼容契约降级 |
 | 会话历史/长期记忆/摘要 | 按账号+会话本地持久化（默认 opt-in；用户/助手/工具轮、过期/上限清理、`/ai summary` 本地确定性摘要）；不自动导入 v1 长期记忆，保留 messagelog 只读历史兼容 |
-| 自定义技能（`/ai skill`）、待办、计划、通用自主 agent 审批流 | 未移植；#435 提供敏感工具审批门（interaction token 单次批准/拒绝）与带外结果回复 |
+| 自定义技能（`/ai skill`）、待办、计划、通用自主 agent 审批流 | 未移植；#435/#559 提供敏感工具审批门（interaction token 单次批准/拒绝，持久化描述符支持重启/滚动升级续接）与带外结果回复 |
 | 自动发现已注册命令为工具 | 未移植，且**默认不暴露任何命令**；新增显式 opt-in `command.Definition.Tool` 命令工具与插件工具提供者（`plugin.Context.AITools`，#435），同时校验命令与工具权限，`tools.allowed`/`tools.permissions` 兼容 |
 | 图片/多模态附件 | 支持事件图片/音频/文件引用与工具多模态结果（仅引用/hash，大小/类型限制，Provider 按能力编码或返回可操作 unsupported；不提供上传 UI/任意媒体转码） |
 | `/ai reset|undo|retry|stop|summary|stats|memory` | `reset/undo/retry/stop/summary` 已支持（权限/审计/原子语义见 §4.2）；`/ai memory` 全局记忆与 `/ai stats` 未移植（`/ai status`/`/ai policy usage`/指标提供统计）；记忆是会话级，非跨会话个人记忆图 |

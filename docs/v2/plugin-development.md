@@ -184,9 +184,15 @@ ConfigSchema: []plugin.ConfigField{
 ```
 
 - `enum` 支持 string/secret/file_path/int/float/bool；`pattern`/`regex` 二选一（string、secret、
-  file_path 及 string_list 元素）；`min`/`max` 为闭区间，作用于数值、字符串 rune 长度或列表长度；
-- `type: secret` / `secret: true` 字段在 `--check`、Host 启动与 harness 校验错误、日志、审计中
-  脱敏为 `"[REDACTED]"`（`app.CollectConfigSecrets` 也会收集 schema secret 值）；
+  file_path 及 string_list 元素）；`min`/`max` 为闭区间，作用于数值、字符串 rune 长度或列表长度；- `type: secret` / `secret: true` 字段在 `--check`、Host 启动与 harness 校验错误、日志、审计中
+  脱敏为 `"[REDACTED]"`（`app.CollectConfigSecrets`、`plugin.ConfigSchemaSecrets` 与
+  `plugin.ConfigSecretsWithSchema` 收集 schema secret 值；扩展会话据此生成
+  `Extensions.Secrets()` 供插件日志/健康/指标/admin 路由/控制面统一脱敏；#606）。Host 在创建
+  插件扩展生命周期会话时同时按 `ConfigSchema` 声明（`ConfigTypeSecret`/`Secret:true`，任意
+  键名）与键名启发式收集 `plugin.ConfigSchemaSecrets`/`plugin.ConfigSecretsWithSchema`
+  （#606），因此 `Host.Extensions().Secrets()`、插件日志 `pctx.Logger`、控制面插件健康/指标
+  labels 与 help/admin 路由响应/头、SSE/plugins 列表/审计脱敏都会覆盖声明 secret；普通非
+  secret 配置保持可见，无 schema 插件保持旧启发式，重载/停用后集合随之更新且无界不会增长；
 - `type: file_path` 校验非空/控制字符/路径形式，可选 `must_exist: true` 要求存在且是普通文件；
 - `required_if` 支持 `equals`/`not_equals`/`in`/`not_in`/`non_empty`/`empty` 条件必填；
   `when` 为条件校验（条件不满足时跳过 enum/pattern/min/max，类型转换仍执行）；条件引用必须

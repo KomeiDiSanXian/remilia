@@ -356,13 +356,27 @@ func uniqueMCPToolName(base string, used map[string]bool) string {
 
 // Close 关闭所有 MCP 客户端、停止会话保留清理循环与进行中请求，并等待刷新
 // worker 退出；作为 io.Closer 由插件 Host 在 Teardown/Disable/Reload/Stop 时调用。
+// 非优雅关闭（Disable/失败清理）会取消全部待审批并持久化 canceled 状态。
 func (p *Plugin) Close() error {
+	return p.close(false)
+}
+
+// CloseGraceful 在宿主优雅 Stop/Reload 时替代 Close：保留已持久化的待审批请求，
+// 使 rolling upgrade/重启后仍可由新实例恢复点击处理（#559）；其它资源照常关闭。
+func (p *Plugin) CloseGraceful() error {
+	return p.close(true)
+}
+
+func (p *Plugin) close(graceful bool) error {
 	if p == nil {
 		return nil
 	}
 	p.mcpCloseOnce.Do(func() {
 		p.stopCleanupLoop()
-		p.cancelAllApprovals()
+		if !graceful {
+			p.cancelAllApprovals()
+		}
+		p.unregisterApprovalTokenHandlers()
 		p.cancelAllActiveRuns()
 		p.mcpMu.Lock()
 		servers := append([]*mcpRuntime(nil), p.mcpServers...)

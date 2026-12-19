@@ -620,8 +620,8 @@ plugins:
   #       kb_search: "ai.tool.kb.search"
   #     timeout: 30s          # 单次工具执行超时，(0, 5m]；Tool.Timeout 可覆盖（上限 5m）
   #     max_concurrency: 4    # 工具执行并发上限，1..64
-  #     approval:             # 敏感工具审批（#435，interaction token 单次绑定用户/会话）
-  #       ttl: 5m             # (0, 1h]
+  #     approval:             # 敏感工具审批（#435/#559，interaction token 单次绑定用户/会话；待审批状态带 TTL 持久化以支持重启/滚动升级恢复）
+  #       ttl: 5m             # (0, 1h]；token 与 approval:<request_key> 状态有效期
   #       fallback: deny      # 非交互/无 emitter/发送失败时仅允许 fail closed：deny
   #   mcp:                    # MCP 客户端（#437）：Streamable HTTP / 旧版 SSE / stdio
   #     reconnect:            # 瞬态失败有界重连；默认启用
@@ -723,7 +723,7 @@ plugins:
 #   enum: [fast, safe]                       # 允许值（string/int/float/bool）
 #   pattern: '^[a-z][a-z0-9_-]*$'            # 正则（regex 为别名；string/secret/file_path 及 string_list 每个元素）
 #   min: 1 / max: 10                         # 闭区间：数值边界 / 字符串 rune 长度 / 列表元素个数
-#   secret: true                             # 标记任意字段为敏感值（错误/日志/审计脱敏）
+#   secret: true                             # 标记任意字段为敏感值（错误/插件日志/扩展健康/指标/admin 路由与控制面脱敏，#606）
 #   must_exist: true                         # 仅 file_path：校验路径存在且为普通文件
 #   required_if: {key: mode, op: equals, value: webhook} # 条件必填；op=equals|not_equals|in|not_in|non_empty|empty
 #   when: {key: mode, op: not_equals, value: local}      # 条件校验；条件不满足时跳过 enum/pattern/min/max

@@ -123,7 +123,7 @@ admin:
 | 502 | 插件 admin 路由响应超过 256KiB（`plugin_response_too_large`） |
 | 504 | 插件 admin 路由超过声明的超时（默认 10s，最大 30s；客户端取消映射 408） |
 
-插件 admin 路由（#426）在 `/api/v1/plugins/<plugin>/` 命名空间下注册，注册时拒绝空路径、通配符、路径穿越、保留前缀与 nil handler；派发前再次校验路由声明的 `RequiredRole`（viewer `<` operator `<` owner），非 GET 方法仍受全局 operator 下限约束。响应在独立超时内缓冲并统一脱敏（admin token、插件配置密钥与 Bearer/userinfo/query 凭据形态替换为 `<redacted>`），非法/危险响应头被丢弃。插件健康默认不影响 `/readyz`；显式配置 `admin.plugin_health_affects_ready: true` 后，`unhealthy` 插件会让 `/readyz` 返回 503（`degraded` 不阻塞，`/healthz` 不受影响）。
+插件 admin 路由（#426）在 `/api/v1/plugins/<plugin>/` 命名空间下注册，注册时拒绝空路径、通配符、路径穿越、保留前缀与 nil handler；派发前再次校验路由声明的 `RequiredRole`（viewer `<` operator `<` owner），非 GET 方法仍受全局 operator 下限约束。响应在独立超时内缓冲并统一脱敏（admin token、插件配置密钥（含 ConfigSchema 任意键名声明的 `ConfigTypeSecret`/`Secret:true` 值，#606）与 Bearer/userinfo/query 凭据形态替换为 `<redacted>`），非法/危险响应头被丢弃。插件健康默认不影响 `/readyz`；显式配置 `admin.plugin_health_affects_ready: true` 后，`unhealthy` 插件会让 `/readyz` 返回 503（`degraded` 不阻塞，`/healthz` 不受影响）。
 
 错误响应统一为：
 
