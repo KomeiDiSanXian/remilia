@@ -454,6 +454,9 @@ func (t *transport) downloadHTTPS(ctx context.Context, source SourceConfig, rawU
 		if err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if n > max {
 			return fmt.Errorf("%w: artifact exceeds %d bytes", ErrLimitExceeded, max)
 		}
@@ -469,6 +472,7 @@ func (t *transport) downloadHTTPS(ctx context.Context, source SourceConfig, rawU
 		return nil
 	})
 	if err != nil {
+		_ = os.Remove(dest)
 		return "", 0, err
 	}
 	return sum, size, nil
@@ -509,11 +513,18 @@ func (t *transport) doWithRetry(ctx context.Context, source SourceConfig, rawURL
 			}
 			return lastErr
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = resp.Body.Close()
+			return ctxErr
+		}
 		status := resp.StatusCode
 		if status >= 200 && status < 300 {
 			handleErr := handle(resp)
 			_ = resp.Body.Close()
 			if handleErr == nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 				return nil
 			}
 			if errors.Is(handleErr, ErrLimitExceeded) || ctx.Err() != nil {
