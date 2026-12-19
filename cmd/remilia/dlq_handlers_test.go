@@ -1,5 +1,7 @@
 package main
 
+// 回归 #553：对应修复/增强的确定性回归测试。
+
 import (
 	"bytes"
 	"context"

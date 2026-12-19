@@ -1,5 +1,7 @@
 package plugin
 
+// 回归 #609：对应修复/增强的确定性回归测试。
+
 import (
 	"context"
 	"slices"
