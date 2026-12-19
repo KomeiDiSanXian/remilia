@@ -33,7 +33,8 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
   `go test ./engine -run TestName -v`. Keep the full `-race` suite on PR; do not
   downgrade it to save time.
 - Redis/etcd integration tests are skipped unless `REDIS_URL` / `ETCD_ENDPOINTS` are set.
-- Verify: `go vet ./...`, `golangci-lint run ./...`, and `go run ./tools/pluginlint ./builtin/... ./plugin`.
+- Verify: `go vet ./...`, `golangci-lint run ./...`, `go run ./tools/archlint -root .`
+  (also `make arch`), and `go run ./tools/pluginlint ./builtin/... ./plugin`.
 - CI fmt job runs `go fmt ./...` + `go fix ./...` and auto-opens an `auto/fmt-fix` PR.
 - Test categories, determinism, isolation, coverage metrics, fuzz and quality gates are normative in
   `docs/v2/testing.md`; summaries below are binding for agents.
@@ -76,7 +77,8 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
   test. Benchmarks must state load, concurrency and measurement target.
 - Never weaken assertions, widen timeouts or skip tests to mask a real issue. If an issue cannot
   be reproduced in the current environment, record the reason, risk and follow-up work.
-- PR gate summary: `go fmt`/`go fix`, `go vet`, `golangci-lint`, unit tests, full `go test -race`,
+- PR gate summary: `go fmt`/`go fix`, `go vet`, `golangci-lint`, architecture checks
+  (`make arch` / `tools/archlint`), unit tests, full `go test -race`,
   relevant component contract and integration tests, build/cross-build, pluginlint where
   applicable.
   Nightly should cover larger stress, chaos, Redis/etcd faults, multi-node races, soak, goroutine

@@ -2,8 +2,25 @@ package redisoutbox
 
 import "github.com/redis/go-redis/v9"
 
+// Lua 脚本的 epoch 水位键（KEYS 中最后一个）是账号级单调不回退的 fencing 标记：
+//   - 任何 enqueue/claim 观察到更高 epoch 时都只增不减地写入水位；
+//   - 水位没有 TTL，TURN key 释放或过期后仍拒绝旧 epoch；
+//   - 仅在账号停用并整体删除该账号 outbox 前缀（含水位键）时才清理。
+//
+// 旧 keyspace 没有水位键时保持兼容：claim 会从现存 TURN 的更高 epoch 初始化水位。
 var (
 	enqueueScript = redis.NewScript(`
+local rawWater = redis.call('GET', KEYS[6])
+local water = -1
+if rawWater then water = tonumber(rawWater) or -1 end
+local epoch = tonumber(ARGV[6]) or 0
+if epoch < water then
+  return {-2, water}
+end
+if epoch > water then
+  redis.call('SET', KEYS[6], epoch)
+end
+
 local existing = redis.call('GET', KEYS[1])
 if existing then return {1, 0} end
 
@@ -64,6 +81,17 @@ return 1
 local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[1])
 if #entries == 0 then return 0 end
 
+local rawWater = redis.call('GET', KEYS[7])
+local water = -1
+if rawWater then water = tonumber(rawWater) or -1 end
+local epoch = tonumber(ARGV[7]) or 0
+if epoch < water then
+  return -2
+end
+if epoch > water then
+  redis.call('SET', KEYS[7], epoch)
+end
+
 local seq = redis.call('INCR', KEYS[3])
 local entry = seq .. '|' .. ARGV[2]
 local len = redis.call('LLEN', KEYS[5])
@@ -81,13 +109,23 @@ return 1
 `)
 
 	claimTurnScript = redis.NewScript(`
+local rawWater = redis.call('GET', KEYS[2])
+local water = -1
+if rawWater then water = tonumber(rawWater) or -1 end
+local epoch = tonumber(ARGV[2]) or 0
+if epoch < water then
+  return -1
+end
+
 local cur = redis.call('GET', KEYS[1])
 if not cur then
   redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+  if epoch > water then redis.call('SET', KEYS[2], epoch) end
   return 1
 end
 if cur == ARGV[1] then
   redis.call('PEXPIRE', KEYS[1], ARGV[3])
+  if epoch > water then redis.call('SET', KEYS[2], epoch) end
   return 1
 end
 
@@ -99,20 +137,35 @@ if p1 and p2 then
   curInstance = string.sub(cur, 1, p1 - 1)
   curEpoch = tonumber(string.sub(cur, p1 + 1, p2 - 1)) or 0
 end
+-- 旧 keyspace 没有水位键时，从现存 TURN 的 epoch 初始化水位（只增不减）。
+if curEpoch > water then
+  water = curEpoch
+  redis.call('SET', KEYS[2], water)
+end
+if epoch < water then
+  return -1
+end
 -- Same process retrying the same account epoch may reclaim a turn whose
 -- release failed during a Redis outage.
-if curInstance == ARGV[4] and curEpoch == tonumber(ARGV[2]) then
+if curInstance == ARGV[4] and curEpoch == epoch then
   redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
   return 1
 end
-if tonumber(ARGV[2]) > curEpoch then
+if epoch > curEpoch then
   redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+  if epoch > water then redis.call('SET', KEYS[2], epoch) end
   return 2
 end
 return 0
 `)
 
 	renewTurnScript = redis.NewScript(`
+local rawWater = redis.call('GET', KEYS[2])
+if rawWater then
+  local water = tonumber(rawWater) or -1
+  local epoch = tonumber(ARGV[3]) or 0
+  if epoch < water then return 0 end
+end
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
@@ -129,6 +182,14 @@ return 0
 	finishHeadScript = redis.NewScript(`
 if redis.call('GET', KEYS[4]) ~= ARGV[3] then
   return -1
+end
+local rawWater = redis.call('GET', KEYS[5])
+if rawWater then
+  local water = tonumber(rawWater) or -1
+  local epoch = tonumber(ARGV[4]) or 0
+  if epoch < water then
+    return -1
+  end
 end
 local head = redis.call('LINDEX', KEYS[1], 0)
 if not head then return 0 end
@@ -156,6 +217,14 @@ return 1
 if redis.call('GET', KEYS[2]) ~= ARGV[4] then
   return -1
 end
+local rawWater = redis.call('GET', KEYS[3])
+if rawWater then
+  local water = tonumber(rawWater) or -1
+  local epoch = tonumber(ARGV[5]) or 0
+  if epoch < water then
+    return -1
+  end
+end
 if redis.call('EXISTS', KEYS[1]) == 1 then
   redis.call('HSET', KEYS[1], 'attempts', ARGV[1], 'err', ARGV[2], 'notbefore', ARGV[3])
   return 1
@@ -166,6 +235,14 @@ return 0
 	deadLetterScript = redis.NewScript(`
 if redis.call('GET', KEYS[5]) ~= ARGV[9] then
   return -1
+end
+local rawWater = redis.call('GET', KEYS[6])
+if rawWater then
+  local water = tonumber(rawWater) or -1
+  local epoch = tonumber(ARGV[6]) or 0
+  if epoch < water then
+    return -1
+  end
 end
 local head = redis.call('LINDEX', KEYS[1], 0)
 if not head then return 0 end

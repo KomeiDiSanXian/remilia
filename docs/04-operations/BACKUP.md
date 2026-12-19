@@ -48,6 +48,8 @@ manifest 主要字段：
 | `accounts` | 排序后的账号 key 列表（`tenant/platform/account`） |
 | `components[]` | 组件 id、name、kind（`state`/`media`/`rebuildable`）、account、payload 格式（`state-jsonl/v1` 或 `media-jsonl/v1`）、记录数、字节数、sha256、默认排除/显式包含标记、组件级加密元数据 |
 | `excluded[]` | 因默认策略未包含的组件及原因/显式开启 flag |
+| `unknown_namespaces[]` | #650：不在已知 namespace 声明表中的记录（格式 `<account>/<logical-namespace>`），仍按通用 `state` 组件包含并输出 warning；不静默丢弃 |
+| `state_schema_issues[]` | #649：create 扫描到的未来版本/损坏状态记录（namespace/key/schema_version/supported/reason）；原始记录保留，verify/decode/restore 会 fail closed 拒绝 |
 | `encryption` | 顶层加密摘要：`enabled`、算法、作用域列表与 key id 列表（只含 key id，不含密钥值） |
 
 状态组件 payload 为逐行 JSON：未加密时 `schema:0` 行含 `namespace/key/value(base64)/expires_at`；
@@ -56,6 +58,8 @@ key id、nonce、scope 与指纹，scope 为 `backup:<account>`；媒体为 `bac
 namespace/key 排序；空值保持非 nil 空切片语义；TTL 以 `expires_at` 绝对时间保存，恢复/迁移时
 丢弃已过期记录并保留未来过期时间。媒体组件逐行保存安全相对路径（拒绝 `..`、绝对路径、盘符/
 ADS、反斜杠、NUL 与空段）、mode 与 base64 数据。
+
+状态记录在恢复/校验时还会按 `state/schema` 检查版本（#649）：已知 namespace（`fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）缺少 `schema_version` 的 legacy 记录按 0 接受；未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。升级二进制或修复记录后重新创建归档即可。
 
 ## 3. 组件分类与默认排除
 
@@ -74,9 +78,11 @@ memory/file/sqlite/Redis 目标与归档解码阶段一律返回 `backup: accoun
 | `permission` | `permission`、`permission-import`、`permission/*` |
 | `acl` | `acl`、`acl/*` |
 | `rebuildable` | `cache`、`cache/*`、`rebuildable`、`rebuildable/*`（**默认排除**） |
-| `plugin-state` | `wasm/*` 与已知内置插件 namespace（welcome、customcommands、ratelimit、connector 等） |
-| `state` | 其余通用账号状态 |
+| `plugin-state` | `wasm/<account>/<plugin>/*`、`plugin/<plugin>/*`（#650 默认 scoped）与已知内置插件 namespace（如 `ai.session`/`ai.policy`/`ai.budget`/`ai.kb`、welcome、customcommands、ratelimit、connector 等）；未知 namespace 报告到 `unknown_namespaces` 但归入通用 `state` 包含 |
+| `state` | 其余通用账号状态（含未知 namespace；不静默丢弃） |
 | `media` | 节点级本地媒体缓存目录 `media.dir`（**默认排除**，独立 kind/media 条目） |
+
+状态记录同时按 `state/schema` 检查 schema 版本（#649）：已知 namespace（`fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）缺少 `schema_version` 的 legacy 记录按 0 接受；未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/升级后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 默认归档包含所有 `state` 组件；`rebuildable` 与本地媒体缓存**默认不包含**，manifest 的
 `excluded[]` 会记录原因与开启 flag。只有分别显式传入 `--include-cache` / `--include-media` 时，
@@ -292,3 +298,4 @@ remilia state migrate --config config.v2.yaml \
 - 变异红/绿证据见 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md) 的 #428 / #535 行。
 - 相关运维命令：密钥轮换迁移见 [`remilia state reencrypt`](./SECRETS.md#43-密钥轮换流程remilia-state-reencrypt)；
   本地存储健康检查与离线安全修复见 [`remilia storage inspect|repair`](./STORAGE.md)。
+- 兼容性契约与 fixtures 见 [v2 兼容性矩阵](../v2/compatibility.md)；#650 namespace 分类/恢复拥有权测试与 #649 schema 报告/拒绝测试分别在 `cmd/remilia/backup_650_test.go`、`cmd/remilia/backup_649_test.go`、`compat/compat_test.go`。

@@ -14,7 +14,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
@@ -31,8 +30,8 @@ func testStatus(pending uint64) []runtime.AccountStatus {
 		Events:         runtime.Stats{Ingested: 10, Dispatched: 9, Handled: 8, HandlerErrors: 1, Effects: 7},
 		ExpiredReplies: 2,
 		Shard:          runtime.ShardStatus{ID: 1, Total: 2, Supported: true},
-		Dependencies: []plugin.DependencyStatus{{
-			Plugin: "feature", Name: "base", Scope: plugin.ScopeNode, Stale: true,
+		Dependencies: []runtime.DependencyStatus{{
+			Plugin: "feature", Name: "base", Scope: "node", Stale: true,
 		}},
 	}}
 }

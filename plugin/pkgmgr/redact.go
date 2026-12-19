@@ -36,6 +36,9 @@ var (
 	ErrManualPlugin = errors.New("plugin pkgmgr: plugin is configured manually")
 	// ErrNoRollback 表示没有可恢复的历史快照。
 	ErrNoRollback = errors.New("plugin pkgmgr: no rollback snapshot available")
+	// ErrRuntimeStateIncompatible 表示目标版本声明的运行时状态 schema 低于
+	// 当前/已持久化状态版本，继续更新/回滚会破坏数据（#649）。
+	ErrRuntimeStateIncompatible = errors.New("plugin pkgmgr: runtime state schema incompatible")
 	// ErrTransactionPending 表示存在未完成的持久化事务，需要恢复。
 	ErrTransactionPending = errors.New("plugin pkgmgr: pending plugin transaction")
 	// ErrUnsupportedArtifact 表示制品格式/归档内容不受支持。

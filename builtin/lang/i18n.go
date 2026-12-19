@@ -29,13 +29,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "i18n",
-			Version:     "2.1.0",
-			Description: "用户语言偏好与 locale 热重载（/lang）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "i18n",
+			Version:         "2.1.0",
+			Description:     "用户语言偏好与 locale 热重载（/lang）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"i18n"},
 		},
 		Setup: setup,
 	}

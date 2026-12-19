@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -63,10 +63,11 @@ func (m *Manager) Remove(ctx context.Context, name string) (ChangeResult, error)
 
 		snapID := state.nextSnapshot()
 		snap := Snapshot{
-			ID:        snapID,
-			Operation: "remove",
-			At:        formatTime(m.now()),
-			Previous:  cloneRecordData(rec.Data),
+			ID:                 snapID,
+			Operation:          "remove",
+			At:                 formatTime(m.now()),
+			Previous:           cloneRecordData(rec.Data),
+			StateSchemaVersion: rec.Data.StateSchemaVersion,
 		}
 		if cfgPresent {
 			ce := cfgEntry
@@ -257,7 +258,7 @@ func (m *Manager) validateRollbackSnapshot(name string, snap *Snapshot, artifact
 	}
 	scope := prev.Scope
 	if scope == "" {
-		scope = string(plugin.ScopeAccount)
+		scope = string(core.ScopeAccount)
 	}
 	if cfgEntry.Scope != scope {
 		return fmt.Errorf("%w: snapshot config scope %s differs from metadata scope %s for %q", ErrNoRollback, cfgEntry.Scope, scope, name)
@@ -346,6 +347,24 @@ func (m *Manager) Rollback(ctx context.Context, name string) (ChangeResult, erro
 		snap := rec.History[0]
 		remaining := append([]Snapshot(nil), rec.History[1:]...)
 		currentActive := !rec.Removed && rec.Data != nil
+		currentSchema := 0
+		if currentActive {
+			currentSchema = rec.Data.StateSchemaVersion
+		} else {
+			currentSchema = snap.StateSchemaVersion
+		}
+		targetSchema := 0
+		if snap.Previous != nil {
+			targetSchema = snap.Previous.StateSchemaVersion
+		} else {
+			targetSchema = snap.StateSchemaVersion
+		}
+		if currentSchema > targetSchema {
+			// 新版本可能已经写入/迁移了更高 schema 的运行时状态；回滚到旧
+			// 二进制/旧格式前显式拒绝，避免旧版本误读/覆盖新状态。
+			return fmt.Errorf("%w: plugin %q runtime state schema current=%d rollback_target=%d",
+				ErrRuntimeStateIncompatible, name, currentSchema, targetSchema)
+		}
 
 		rawConfig, err := m.readConfigRaw()
 		if err != nil {

@@ -233,8 +233,11 @@ func TestPlacementRebalanceRespectsCapacityAndNeverMovesDrainingOrUnready(t *tes
 	}, managerHooks{}, nil)
 	// b 处于 draining（内部状态注入，模拟真实 drain 窗口）。
 	f.mgr.mu.Lock()
-	f.mgr.entries["t/p/b"].phase = DrainPhaseDraining
+	entryB := f.mgr.entries["t/p/b"]
 	f.mgr.mu.Unlock()
+	entryB.rt.mu.Lock()
+	entryB.rt.drain.phase = DrainPhaseDraining
+	entryB.rt.mu.Unlock()
 	// c 的 source 上报健康故障，Ready=false。
 	f.source("t/p/c").unhealthy.Store(true)
 	if err := f.mgr.UpdatePlacementPolicy(PlacementPolicy{Capacity: 1}); err != nil {
@@ -258,10 +261,13 @@ func TestPlacementRebalanceRespectsCapacityAndNeverMovesDrainingOrUnready(t *tes
 	}
 	// b 仍保留在 entries（draining 计数未变），c 因 unready 未被移动/未 drain 成功。
 	f.mgr.mu.Lock()
-	_, bStillOwned := f.mgr.entries["t/p/b"]
+	bEntry, bStillOwned := f.mgr.entries["t/p/b"]
 	_, cStillOwned := f.mgr.entries["t/p/c"]
-	bPhase := f.mgr.entries["t/p/b"].phase
 	f.mgr.mu.Unlock()
+	bPhase := DrainPhase("")
+	if bEntry != nil && bEntry.rt != nil {
+		bPhase = bEntry.rt.DrainPhase()
+	}
 	if !bStillOwned || bPhase != DrainPhaseDraining || !cStillOwned {
 		t.Fatalf("draining/unready account affected: bOwned=%t bPhase=%s cOwned=%t", bStillOwned, bPhase, cStillOwned)
 	}

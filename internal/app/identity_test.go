@@ -68,6 +68,8 @@ ha:
   spool:
     backend: redis
     addr: "10.0.0.5:6379"
+  outbox:
+    backend: redis
 state:
   backend: redis
   addr: "10.0.0.5:6379"
@@ -90,6 +92,8 @@ ha:
   spool:
     backend: redis
     addr: "10.0.0.5:6379"
+  outbox:
+    backend: redis
 state:
   backend: redis
   addr: "10.0.0.5:6379"

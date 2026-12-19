@@ -5,181 +5,181 @@
       "name": "about",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "75708d82640f1ffbcef6b0d38bfa26ac0936393e90c65ff1f1d02433146dc42e"
+      "manifest_sha256": "0b4499088a35776adf72cb275087ed3ea603ac159de33ed6ffbfe34aee3df6d7"
     },
     {
       "name": "acl",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "9a433afd4c4fc535d08192c48d00db4a2e04c525d9f5428e045552b3d1497d38"
+      "manifest_sha256": "dae2ec4f45b84c39e48ebeacf1166cc5381e2b762720802f8fbd57c98540b48b"
     },
     {
       "name": "admin",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "b95845a2ddf339420b4b9ffa1e3a19bc50a0234bec99f515f3e5936f618a99e8"
+      "manifest_sha256": "1f65b5386b39425fe383f813db21a5c7554fa289f74986f77a75c52406fd3278"
     },
     {
       "name": "ai",
       "version": "2.2.0",
       "source": "builtin",
-      "manifest_sha256": "f6378ef53f1c3263c575d07c79537254baf4708dfd0fdafa5e53cfe2795fdc39"
+      "manifest_sha256": "717b6984d314520363db6e28ca64aebb36bdb2bf27baf70951b26315133dab7c"
     },
     {
       "name": "antispam",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "174dd9ae9166a46f5c08bb2d58f48da466dccb0c800489f13dc711071c0191a0"
+      "manifest_sha256": "af65b7aff1e96e06fc955bb3aab8447ac5452238ed7fa5892810ba4321c542a8"
     },
     {
       "name": "auditlog",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "7dca4c4d96ebafbcc212786e721df1f1ff9a1edbc20bcc4be971582549186995"
+      "manifest_sha256": "e9fea75f6218c84e6e0680ab1ff3603307936a34dd2589ef1dcbde5148e57300"
     },
     {
       "name": "autoresponder",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "5b99129e7170a9112d41cf6f19bd6cc73321f57feaafe47d3d17b6b9f45d418d"
+      "manifest_sha256": "8363eb35fe2ecee59477717b612774efb7220c18b629e2ab64008e82731b0744"
     },
     {
       "name": "broadcast",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "130367d3c9ab28773d76f1b115ac74f72517b5f87679032edfe2c173214982e0"
+      "manifest_sha256": "0657867433a54c918d099ef5d99abf49e2d651e56d6d97820d348c98d30ac91b"
     },
     {
       "name": "customcommands",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "9676e97dba62a59b7575bfa780fe76d5f4d46a205a73a0bf41b0768aeaadd2bd"
+      "manifest_sha256": "641a04a7658148f1c1903a714df3362a62138185c43eef964a3a73d054dacce0"
     },
     {
       "name": "dice",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "91f5accb2499b1d2db2a62a8ef897372ff04b8c0bddf46cb4421418d0135f75e"
+      "manifest_sha256": "28930f1a5f72f7a77c0ab040237fa29d34f81c55b00c5bc3999a09551baed9ce"
     },
     {
       "name": "help",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "09d747476bbc58469872d450663cc6de2d3ec43d6532e9153cdfa55ca7400b5d"
+      "manifest_sha256": "52e94ec2732388e810fc2ef99228c57944ef36529e16fab6d39efb1fec094652"
     },
     {
       "name": "i18n",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "d9d42979a195daa899d2420ae816ecd99e080725df4832077d4d238cc281f071"
+      "manifest_sha256": "add0d35f49b7ef9b20fe2f60eee78391fd83adbee8fd17ba093695095d81d95c"
     },
     {
       "name": "identity",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "a61ba1fd537f806575711a8b11cb9a9c03de5fa58a905874bbf956b6bfe66caf"
+      "manifest_sha256": "39aead8f4ef623675c86d973c2e37359b5dadbb6021f9ec716e585e9c2778957"
     },
     {
       "name": "interactions",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "54f1880571a89fd3ea2ee6ed665aca7cd83f9b27f04b1d50d2d51e4def281930"
+      "manifest_sha256": "ea6b30de806988d41654fff87d73b2aef4ff75a8fff6499c8a399411f95b6cb6"
     },
     {
       "name": "jobs",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "d789540acd00c8bd1c2237bdf3a8ff8f25b123f6c37efe59d877178ddc2665ed"
+      "manifest_sha256": "209c98758373c44a86b4f5620971c7c6035149216d49b1a3fbc3a441bd548d81"
     },
     {
       "name": "keywordfilter",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "0d2228465670b28b604c22a4537fae84f46506eef8627128e1579c9ce4c25d38"
+      "manifest_sha256": "7f2187bd6d5b931e4ee26d7a2f74350c501af342cab0e0b38b8fafc41f53625f"
     },
     {
       "name": "logviewer",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "32c1ba096a64e84707f59b220b688091a343f44b91c9f634a6c0d0e9560b1ef3"
+      "manifest_sha256": "4efffea47f96c59ea9b257225dc56ff2cef6ac6d9cac0c20a21ee6646ab59216"
     },
     {
       "name": "messagelog",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "49e850634bce5db92c3b43d9fbacb519d745a6344e4bab2176d8bad7b8771142"
+      "manifest_sha256": "65d3393e881301967f131c83314c76bce7c16f0d570b0bd8295d8c27feccac33"
     },
     {
       "name": "moderation",
       "version": "2.2.0",
       "source": "builtin",
-      "manifest_sha256": "fd7e369550201ab92dd0ed82bf8c339ec211fe4c1af786f8093cf2a8a0eddbcb"
+      "manifest_sha256": "a620c6379c3cd1dc380f0926bb20ec4a07b6b6f89622a95deb3855aa21fe2aa7"
     },
     {
       "name": "permission",
       "version": "2.2.0",
       "source": "builtin",
-      "manifest_sha256": "2630cd8d70890e4112a79cc60cf23bf11dec6103a96b64e10f05f132c7ee1b77"
+      "manifest_sha256": "25a1cfa4ab7b8bbda1178438a91ee49fc6ed38a4fa7972cf7f4e9474b919a5fd"
     },
     {
       "name": "ping",
       "version": "1.0.0",
       "source": "builtin",
-      "manifest_sha256": "db257c8160df6446a196cae0bb8ff79e38e502d91a228f3a6f69d255c73e2ed7"
+      "manifest_sha256": "2b06b0ff9fa72a054b474ff62248611e46772bbd1f65e39026f9916364344b95"
     },
     {
       "name": "pluginctrl",
       "version": "2.1.0",
       "source": "builtin",
-      "manifest_sha256": "4dbb8c6079148d796df3fac217826db56858a08aade46fa861dfd29f4daad841"
+      "manifest_sha256": "9f90922face4acb3659c4c08310c80a8230b6f4ace4f817890841447d9c58707"
     },
     {
       "name": "ratelimit",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "bc128519b02276de6467e524e8b95d76ae2348c714658814e1f2045569dec914"
+      "manifest_sha256": "01225c36e7b6f881c19d011e1e9a621803ce61dce6bf02c4ff5644c15ab77cb7"
     },
     {
       "name": "remind",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "8ab9166cbbd649ff45220d44ccf8823ba69635698564dcbd910579552bbc23b3"
+      "manifest_sha256": "5a5b530417a7ffc3c5132a60f50d55c8187f3280e5bff1f917e3bbf9fa5af9c6"
     },
     {
       "name": "stats",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "f8937bac3a62bc7755c01f9201f7e62e6786a848bfa76026eb3209dc52f7cdd1"
+      "manifest_sha256": "2c42d5f35f0a87a7d16e0c9d584698df686bc9a08a72e67b62e996e3f35fc348"
     },
     {
       "name": "subscription",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "1eb0698a3ff32536277b98b27ce45cd38136f431920939bec2ef7d1d869f3a06"
+      "manifest_sha256": "00ece7418b555d62a72e5e4efb5c6f19e22e6a0773494d13f1932aef9d184fd2"
     },
     {
       "name": "updater",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "9f3e4461b095e8ca9eb41413c2eeebde742d3d2f9adf09c5487bfae4568ddc5a"
+      "manifest_sha256": "8f1721f78f59d6ed53b350ef9c58e5a5a9c51cefe0f83315cce4fc8f4f9ccb38"
     },
     {
       "name": "verifycode",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "ed5a9c5f32bb90d7e50168d8da9127994176bd5baba5d5fde7772e2e1c893f24"
+      "manifest_sha256": "815ac684661515e646a4800e09eb75a08c7f5484608eef2b5854d05e1e1e47fe"
     },
     {
       "name": "welcome",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "6bbc70206781b9d32b9bef4e3e644c279fcfc631cf9eebe8f5f8909ec8dff278"
+      "manifest_sha256": "656ffb905b379972fc7a22be09660cfec87281048d5625cfe48489b22fe640d6"
     },
     {
       "name": "workflow",
       "version": "2.10.0",
       "source": "builtin",
-      "manifest_sha256": "2d680a8eba9bf10bc256c2622ff81001ac54f19ba7786313260583e7869e2105"
+      "manifest_sha256": "0ce613a417b80303424dad01b5c1ec8cc9e454fcd53c24e2403b8654a7986666"
     }
   ]
 }

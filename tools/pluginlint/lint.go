@@ -77,6 +77,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)
 		os.Exit(2)
 	}
+	namespaceIssues := CheckStateNamespaces(manifests)
+	for _, issue := range namespaceIssues {
+		fmt.Fprintf(os.Stderr, "%s\n", issue)
+	}
+	if len(namespaceIssues) > 0 {
+		failed = true
+	}
 	if *lockfilePath != "" {
 		if *writeLock {
 			if err := WriteLockfile(*lockfilePath, manifests); err != nil {

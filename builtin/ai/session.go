@@ -25,7 +25,7 @@ const (
 //
 // 所有状态都写入注入的 state.Store（app 已按账号 state.Scoped）；不同账号、
 // 不同 chat 的 key 互相隔离。记录内带 schema_version，读取时校验版本与 chat_id，
-// 不兼容/损坏记录按文档策略忽略或重置，不影响其他 chat。
+// 不兼容/损坏记录 fail closed（返回 typed error 并保留原始字节），不影响其他 chat（#649）。
 const (
 	SessionNamespace = "ai.session"
 	PolicyNamespace  = "ai.policy"
@@ -228,7 +228,10 @@ func (s *SessionStore) decode(chatID string, raw []byte) (SessionRecord, error) 
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
 		return SessionRecord{}, fmt.Errorf("%w: invalid json", ErrSessionCorrupt)
 	}
-	if rec.SchemaVersion != SessionSchemaVersion {
+	switch {
+	case rec.SchemaVersion == 0: // 历史记录缺省版本，读取时升级到当前版本
+		rec.SchemaVersion = SessionSchemaVersion
+	case rec.SchemaVersion != SessionSchemaVersion:
 		return SessionRecord{}, fmt.Errorf("%w: schema version %d", ErrSessionIncompatible, rec.SchemaVersion)
 	}
 	if rec.ChatID != chatID {
@@ -265,25 +268,20 @@ func (s *SessionStore) update(ctx context.Context, chatID string, mutate func(*S
 			SchemaVersion: SessionSchemaVersion,
 			ChatID:        normalized,
 		}
-		corrupt := false
 		if found {
 			decoded, derr := s.decode(normalized, raw)
 			if derr != nil {
-				if !isSessionRecordError(derr) {
-					return SessionRecord{}, derr
-				}
-				// 损坏/不兼容记录按空会话继续；CAS 以原始字节为 old 原子覆盖，
-				// 保证不会误覆盖并发写入的新记录。
-				corrupt = true
-			} else {
-				rec = decoded
+				// schema 不兼容/损坏记录 fail closed：返回 typed error 并保留原始字节，
+				// 不得像旧实现一样按空会话重置并 CAS 覆盖。
+				return SessionRecord{}, derr
 			}
+			rec = decoded
 		}
 		changed, merr := mutate(&rec)
 		if merr != nil {
 			return SessionRecord{}, merr
 		}
-		if !changed && !corrupt {
+		if !changed {
 			return rec, nil
 		}
 		if s.maxMessages > 0 && len(rec.Entries) > s.maxMessages {
@@ -344,7 +342,7 @@ func (s *SessionStore) Load(ctx context.Context, chatID string) (SessionRecord, 
 }
 
 // Append 原子追加条目并返回更新后的记录；按 ID 幂等去重，按 max_messages 裁剪
-// 最旧条目。损坏记录会在同一次 CAS 中重置为空会话后写入。
+// 最旧条目。损坏/不兼容记录 fail closed 返回 typed error，不用空会话覆盖原字节（#649）。
 func (s *SessionStore) Append(ctx context.Context, chatID string, entries ...SessionEntry) (SessionRecord, bool, error) {
 	if s == nil {
 		return SessionRecord{}, false, errors.New("ai: session store is nil")
@@ -456,7 +454,7 @@ func lastUserEntryIndex(entries []SessionEntry) int {
 }
 
 // History 返回最近 limit 条会话条目（时间升序的存储顺序）；limit<=0 返回空。
-// 损坏记录返回错误由调用方降级为无历史并重置/忽略，不影响其他 chat。
+// 损坏/不兼容记录返回 typed error，由调用方降级为无历史且保留原字节，不影响其他 chat（#649）。
 func (s *SessionStore) History(ctx context.Context, chatID string, limit int) ([]SessionEntry, error) {
 	if s == nil || limit <= 0 {
 		return nil, nil

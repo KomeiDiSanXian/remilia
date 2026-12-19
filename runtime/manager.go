@@ -14,7 +14,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
@@ -91,12 +90,6 @@ type accountEntry struct {
 	cancel  context.CancelFunc
 	// renewDone 在续租协程退出后关闭，Drain 释放租约前必须等待它（#635）。
 	renewDone chan struct{}
-
-	// drain 状态由 m.mu 保护（#236）。
-	phase         DrainPhase
-	drainStarted  time.Time
-	drainFinished time.Time
-	drainErr      string
 }
 
 // startAttempt 跟踪正在 Acquire/Prepare/Start 的账号（#637），使 Drain/Stop
@@ -508,7 +501,6 @@ func (m *AccountManager) startOne(ctx context.Context, account identity.AccountR
 		rt:        rt,
 		cancel:    cancel,
 		renewDone: make(chan struct{}),
-		phase:     DrainPhaseRunning,
 	}
 	m.entries[key] = entry
 	m.renewWG.Add(1)
@@ -840,29 +832,29 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		m.recordDrain(res, "not_owned")
 		return res, fmt.Errorf("%w: %s", ErrNotOwned, key)
 	}
-	entry.phase = DrainPhaseDraining
-	if entry.drainStarted.IsZero() {
-		entry.drainStarted = started
-	}
-	entry.drainErr = ""
 	rt := entry.rt
+	useRuntimeDrain := rt
 	l := entry.lease
 	// 先标记 drained，避免 drain 期间 Reconcile 重新抢同一账号。
 	m.drained[key] = true
 	m.mu.Unlock()
 
 	res, drainErr := rt.Drain(ctx)
+	snap := useRuntimeDrain.DrainSnapshot()
 	res.Account = account
 	res.Reason = lease.ReasonDrained
 	res.Epoch = l.Epoch
 	res.NextEpoch = l.Epoch + 1
+	res.Phase = snap.Phase
+	res.StartedAt = snap.StartedAt
+	res.FinishedAt = snap.FinishedAt
+	res.DurationSeconds = snap.DurationSeconds
+	res.SpoolPending = snap.SpoolPending
+	res.OutboxPending = snap.OutboxPending
+	res.Error = snap.Error
 	if drainErr != nil {
 		res.Error = drainErr.Error()
 		m.mu.Lock()
-		if m.entries[key] == entry {
-			entry.phase = DrainPhaseDraining
-			entry.drainErr = drainErr.Error()
-		}
 		m.drainResults[key] = res
 		m.mu.Unlock()
 		result := "incomplete"
@@ -879,8 +871,6 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 	if m.entries[key] == entry {
 		delete(m.entries, key)
 	}
-	entry.phase = DrainPhaseDrained
-	entry.drainFinished = m.now()
 	cancel := entry.cancel
 	renewDone := entry.renewDone
 	m.mu.Unlock()
@@ -894,8 +884,6 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 			res.Error = ctx.Err().Error()
 			m.mu.Lock()
 			m.entries[key] = entry
-			entry.phase = DrainPhaseDraining
-			entry.drainErr = res.Error
 			m.drainResults[key] = res
 			m.mu.Unlock()
 			m.recordDrain(res, "incomplete")
@@ -922,13 +910,31 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		res.Error = releaseErr.Error()
 	}
 
-	rt.RevokeOwnership()
-	stopErr := rt.Stop(releaseCtx)
+	useRuntimeDrain.RevokeOwnership()
+	stopErr := useRuntimeDrain.Stop(releaseCtx)
+	snap = useRuntimeDrain.DrainSnapshot()
+	phase := snap.Phase
+	if phase != DrainPhaseStopped && phase != DrainPhaseDrained {
+		phase = DrainPhaseStopped
+	}
+	finished := snap.FinishedAt
+	if finished.IsZero() {
+		finished = m.now().UTC()
+	}
+	duration := snap.DurationSeconds
+	if duration <= 0 && finished.After(started) {
+		duration = finished.Sub(started).Seconds()
+	}
 	m.mu.Lock()
-	entry.phase = DrainPhaseStopped
-	res.Phase = DrainPhaseStopped
-	res.FinishedAt = m.now().UTC()
-	res.DurationSeconds = time.Since(started).Seconds()
+	res.Phase = phase
+	res.StartedAt = snap.StartedAt
+	if res.StartedAt.IsZero() {
+		res.StartedAt = started.UTC()
+	}
+	res.FinishedAt = finished
+	res.DurationSeconds = duration
+	res.SpoolPending = snap.SpoolPending
+	res.OutboxPending = snap.OutboxPending
 	m.drainResults[key] = res
 	m.mu.Unlock()
 
@@ -981,9 +987,15 @@ func (m *AccountManager) DrainAll(ctx context.Context) ([]DrainResult, error) {
 // Draining 报告是否有账号正在 drain；供插件服务 draining 与运维检查使用。
 func (m *AccountManager) Draining() bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	runtimes := make([]*Runtime, 0, len(m.entries))
 	for _, entry := range m.entries {
-		if entry.phase == DrainPhaseDraining {
+		if entry.rt != nil {
+			runtimes = append(runtimes, entry.rt)
+		}
+	}
+	m.mu.Unlock()
+	for _, rt := range runtimes {
+		if rt.DrainPhase() == DrainPhaseDraining {
 			return true
 		}
 	}
@@ -1052,11 +1064,12 @@ func (m *AccountManager) ResumeAccount(ctx context.Context, account identity.Acc
 		return ResumeResult{Account: account}, fmt.Errorf("%w: %s", ErrUnknownAccount, key)
 	}
 	if entry := m.entries[key]; entry != nil {
-		phase := entry.phase
-		if phase == "" {
-			phase = DrainPhaseRunning
-		}
+		rt := entry.rt
 		m.mu.Unlock()
+		phase := DrainPhaseRunning
+		if rt != nil {
+			phase = rt.DrainPhase()
+		}
 		return ResumeResult{Account: account, Phase: phase}, fmt.Errorf("%w: account %s is %s (not drained)", ErrInvalidTransition, key, phase)
 	}
 	if !m.drained[key] {
@@ -1091,13 +1104,11 @@ func (m *AccountManager) ResumeAccount(ctx context.Context, account identity.Acc
 	res := ResumeResult{Account: account, Allowed: true, Resumed: true, Phase: DrainPhaseRunning}
 	m.mu.Lock()
 	if entry := m.entries[key]; entry != nil {
-		phase := entry.phase
-		if phase == "" {
-			phase = DrainPhaseRunning
-		}
 		res.Owned = true
-		res.Phase = phase
 		res.Epoch = entry.lease.Epoch
+		if entry.rt != nil {
+			res.Phase = entry.rt.DrainPhase()
+		}
 	}
 	m.mu.Unlock()
 	return res, nil
@@ -1239,20 +1250,20 @@ func (m *AccountManager) runtimesSnapshot() []*Runtime {
 
 // AccountStatus 是 admin/metrics 可见的账号状态。
 type AccountStatus struct {
-	Account        identity.AccountRef       `json:"account"`
-	Owned          bool                      `json:"owned"`
-	Owner          string                    `json:"owner"`
-	Epoch          uint64                    `json:"epoch"`
-	LeaseExpires   time.Time                 `json:"lease_expires"`
-	Ready          bool                      `json:"ready"`
-	Prepared       bool                      `json:"prepared"`
-	Spool          spool.Stats               `json:"spool"`
-	Events         Stats                     `json:"events"`
-	ExpiredReplies uint64                    `json:"expired_replies"`
-	Shard          ShardStatus               `json:"shard"`
-	Dependencies   []plugin.DependencyStatus `json:"dependencies,omitempty"`
-	Stale          bool                      `json:"stale"`
-	ReplyPolicy    effect.ReplyPolicy        `json:"reply_policy"`
+	Account        identity.AccountRef `json:"account"`
+	Owned          bool                `json:"owned"`
+	Owner          string              `json:"owner"`
+	Epoch          uint64              `json:"epoch"`
+	LeaseExpires   time.Time           `json:"lease_expires"`
+	Ready          bool                `json:"ready"`
+	Prepared       bool                `json:"prepared"`
+	Spool          spool.Stats         `json:"spool"`
+	Events         Stats               `json:"events"`
+	ExpiredReplies uint64              `json:"expired_replies"`
+	Shard          ShardStatus         `json:"shard"`
+	Dependencies   []DependencyStatus  `json:"dependencies,omitempty"`
+	Stale          bool                `json:"stale"`
+	ReplyPolicy    effect.ReplyPolicy  `json:"reply_policy"`
 	// Health 是 source/启动上下文健康快照（#267）。
 	Health Health `json:"health"`
 	// Drain 是 handover 状态快照（#236）。
@@ -1274,23 +1285,12 @@ func (m *AccountManager) Status() []AccountStatus {
 		desired = append(desired, account)
 	}
 	type ownedSnapshot struct {
-		lease         lease.Lease
-		rt            *Runtime
-		phase         DrainPhase
-		drainStarted  time.Time
-		drainFinished time.Time
-		drainErr      string
+		lease lease.Lease
+		rt    *Runtime
 	}
 	owned := make(map[string]ownedSnapshot, len(m.entries))
 	for key, e := range m.entries {
-		owned[key] = ownedSnapshot{
-			lease:         e.lease,
-			rt:            e.rt,
-			phase:         e.phase,
-			drainStarted:  e.drainStarted,
-			drainFinished: e.drainFinished,
-			drainErr:      e.drainErr,
-		}
+		owned[key] = ownedSnapshot{lease: e.lease, rt: e.rt}
 	}
 	prepared := make(map[string]*Runtime, len(m.prepared))
 	maps.Copy(prepared, m.prepared)
@@ -1329,27 +1329,21 @@ func (m *AccountManager) Status() []AccountStatus {
 				st.QoS = e.rt.QoSStatus()
 				st.Connectors = e.rt.ConnectorStatuses()
 			}
-			phase := e.phase
-			if phase == "" {
-				phase = DrainPhaseRunning
-			}
-			reason := ""
-			if phase != DrainPhaseRunning {
-				reason = lease.ReasonDrained
+			snap := DrainSnapshot{Phase: DrainPhaseRunning}
+			if e.rt != nil {
+				snap = e.rt.DrainSnapshot()
 			}
 			st.Drain = DrainStatus{
-				Phase:         phase,
-				Reason:        reason,
-				StartedAt:     e.drainStarted.UTC(),
-				FinishedAt:    e.drainFinished.UTC(),
-				Epoch:         e.lease.Epoch,
-				NextEpoch:     e.lease.Epoch + 1,
-				SpoolPending:  st.Spool.Pending,
-				OutboxPending: 0,
-				Error:         e.drainErr,
-			}
-			if e.rt != nil {
-				st.Drain.OutboxPending = e.rt.OutboxPending()
+				Phase:           snap.Phase,
+				Reason:          snap.Reason,
+				StartedAt:       snap.StartedAt,
+				FinishedAt:      snap.FinishedAt,
+				DurationSeconds: snap.DurationSeconds,
+				Epoch:           e.lease.Epoch,
+				NextEpoch:       e.lease.Epoch + 1,
+				SpoolPending:    snap.SpoolPending,
+				OutboxPending:   snap.OutboxPending,
+				Error:           snap.Error,
 			}
 		} else if rt := prepared[key]; rt != nil {
 			st.Prepared = true
@@ -1359,7 +1353,7 @@ func (m *AccountManager) Status() []AccountStatus {
 			st.QoS = rt.QoSStatus()
 			st.Connectors = rt.ConnectorStatuses()
 		}
-		if res, ok := results[key]; ok {
+		if res, ok := results[key]; ok && !st.Owned {
 			st.Drain = DrainStatus{
 				Phase:           res.Phase,
 				Reason:          res.Reason,
@@ -1372,7 +1366,7 @@ func (m *AccountManager) Status() []AccountStatus {
 				OutboxPending:   res.OutboxPending,
 				Error:           res.Error,
 			}
-			if !st.Owned && st.Drain.Phase == "" {
+			if st.Drain.Phase == "" {
 				st.Drain.Phase = DrainPhaseStopped
 			}
 		}

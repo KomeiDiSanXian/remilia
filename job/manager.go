@@ -115,7 +115,7 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 	}
 	persisted, raw, loadErr := m.loadPersistedJob(spec.ID)
 	if loadErr != nil {
-		persisted, raw = nil, nil
+		return fmt.Errorf("job %s: %w", spec.ID, loadErr)
 	}
 
 	m.mu.Lock()

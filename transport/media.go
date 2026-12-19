@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"time"
 )
 
@@ -115,4 +116,41 @@ func (r MediaDownloadResult) Reader(ctx context.Context) (io.ReadCloser, error) 
 //     认证头或媒体内容。
 type MediaDownloader interface {
 	DownloadInboundMedia(ctx context.Context, req MediaDownloadRequest) (MediaDownloadResult, error)
+}
+
+// MediaUploadCache 是适配器可注入的上传缓存端口（#627）。
+//
+// transport 适配器只依赖该接口，不再直接导入 concrete media 包（解除
+// media <-> transport 组级循环）；*media.Cache 通过实现 UploadCached
+// 满足该接口，既有调用方仍可直接传入。
+type MediaUploadCache interface {
+	// UploadCached 先查 (platform, account, hash, scope/kind/name) 上传缓存，
+	// 未命中时经 upload 执行真实上传并记录结果。
+	UploadCached(ctx context.Context, platform, account string, m Media, scope, kind, name string, upload MediaUploader) (string, error)
+}
+
+// MediaUploadCacheAvailable 判断可选上传缓存接口是否非 nil（同时识别 typed nil
+// 指针，保持 *media.Cache 时代 nil 指针等价于未配置的兼容语义）。
+func MediaUploadCacheAvailable(cache MediaUploadCache) bool {
+	if cache == nil {
+		return false
+	}
+	v := reflect.ValueOf(cache)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return !v.IsNil()
+	default:
+		return true
+	}
+}
+
+// MediaUploaderFunc 把函数适配为 MediaUploader。
+type MediaUploaderFunc func(ctx context.Context, m Media) (string, error)
+
+// UploadMedia 实现 MediaUploader。
+func (f MediaUploaderFunc) UploadMedia(ctx context.Context, m Media) (string, error) {
+	if f == nil {
+		return "", errors.New("transport: media uploader func is nil")
+	}
+	return f(ctx, m)
 }

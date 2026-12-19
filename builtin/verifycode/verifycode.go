@@ -58,13 +58,14 @@ type challenge struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "verifycode",
-			Version:     "2.0.0",
-			Description: "入群验证码（超限禁言/踢出）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "verifycode",
+			Version:         "2.0.0",
+			Description:     "入群验证码（超限禁言/踢出）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"verifycode"},
 		},
 		Setup: setup,
 	}

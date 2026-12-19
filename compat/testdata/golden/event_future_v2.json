@@ -1,0 +1,40 @@
+{
+  "schema": 2,
+  "id": "evt-1",
+  "dedup_key": "dedup-1",
+  "native_id": "native-1",
+  "tenant": "default",
+  "platform": "onebot",
+  "account": "10001",
+  "kind": "group_message",
+  "occurred_at": "2026-12-19T10:00:00Z",
+  "received_at": "2026-12-19T10:00:00Z",
+  "seq": 7,
+  "chat": {
+    "id": "g1",
+    "is_group": true,
+    "is_dm": false
+  },
+  "sender": {
+    "id": "u1",
+    "display_name": "Alice",
+    "is_bot": false,
+    "is_self": false
+  },
+  "segments": [
+    {
+      "type": "text",
+      "text": "hello",
+      "size": 0
+    }
+  ],
+  "caps": {
+    "mention_aware": false,
+    "edited": false,
+    "directed_at_bot": false,
+    "can_edit": false,
+    "can_delete": false,
+    "can_react": false
+  },
+  "reaction_remove": false
+}

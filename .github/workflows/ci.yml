@@ -80,6 +80,8 @@ jobs:
           check-latest: true
       - name: go vet
         run: go vet ./...
+      - name: Architecture/layering checks
+        run: go run ./tools/archlint -root .
 
   lint:
     name: golangci-lint
@@ -157,6 +159,10 @@ jobs:
         run: go test ./cmd/remilia -run 'TestMakefileVersionDoesNotUseV1Tags|TestBuildVersionNeverReportsV1' -v
       - name: Plugin lint
         run: go run ./tools/pluginlint -lockfile plugin.lock ./builtin/... ./plugin
+      - name: Architecture/layering checks
+        run: go run ./tools/archlint -root .
+      - name: Compatibility golden fixtures (#649/#652/#653)
+        run: go test -count=1 -race -shuffle=on -timeout 120s ./compat/...
       - name: Download dependencies
         run: go mod download
       - name: Run tests with race and coverage
@@ -245,6 +251,8 @@ jobs:
           exit $code
       - name: Plugin lint
         run: go run ./tools/pluginlint -lockfile plugin.lock ./builtin/... ./plugin
+      - name: Architecture/layering checks
+        run: go run ./tools/archlint -root .
       - name: Adapter conformance suite
         run: go test -count=1 -race -shuffle=on -timeout 120s ./transport/conformance/...
       - name: Repeat runtime trace determinism (#333)

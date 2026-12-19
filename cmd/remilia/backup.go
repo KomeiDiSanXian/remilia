@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/backup"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -56,6 +57,7 @@ func classifyStateNamespace(ns string) (string, string) {
 	case ns == "scheduler" || strings.HasPrefix(ns, "scheduler/") ||
 		ns == "job" || strings.HasPrefix(ns, "job/") ||
 		ns == "jobs" || strings.HasPrefix(ns, "jobs/"):
+		// jobs 由 builtin/jobs 声明；保留 scheduler 组件名兼容既有归档。
 		return "scheduler", backup.KindState
 	case ns == "permission" || ns == "permission-import" || strings.HasPrefix(ns, "permission/"):
 		return "permission", backup.KindState
@@ -64,26 +66,40 @@ func classifyStateNamespace(ns string) (string, string) {
 	case ns == "cache" || strings.HasPrefix(ns, "cache/") ||
 		ns == "rebuildable" || strings.HasPrefix(ns, "rebuildable/"):
 		return "rebuildable", backup.KindRebuildable
-	case strings.HasPrefix(ns, "wasm/") || knownPluginStateNamespace(ns):
+	case strings.HasPrefix(ns, "wasm/") || strings.HasPrefix(ns, "plugin/"):
 		return "plugin-state", backup.KindState
 	default:
+		if decl, ok := plugin.BuiltinStateNamespaceInfo(ns); ok {
+			if decl.Rebuildable {
+				return "rebuildable", backup.KindRebuildable
+			}
+			return "plugin-state", backup.KindState
+		}
 		return "state", backup.KindState
 	}
 }
 
-func knownPluginStateNamespace(ns string) bool {
-	base := ns
-	if i := strings.IndexAny(base, "/:"); i >= 0 {
-		base = base[:i]
-	}
-	switch base {
-	case "welcome", "customcommands", "autoresponder", "keywordfilter", "broadcast",
-		"antispam", "ratelimit", "remind", "stats", "subscription", "verifycode",
-		"moderation", "updater", "pluginctrl", "interactions", "i18n", "identity",
-		"connector", "ai", "ai.kb", "permission", "acl", "fsm", "scheduler":
+// stateNamespaceKnown 报告 namespace 是否由核心/内置插件显式声明。
+// 未知 namespace 仍按默认 state 组件归档（不静默丢失），但会在 create 输出中告警。
+func stateNamespaceKnown(ns string) bool {
+	switch {
+	case ns == "fsm" || ns == "fsm-end" || strings.HasPrefix(ns, "fsm/"):
+		return true
+	case ns == "scheduler" || strings.HasPrefix(ns, "scheduler/") ||
+		ns == "job" || strings.HasPrefix(ns, "job/") ||
+		ns == "jobs" || strings.HasPrefix(ns, "jobs/"):
+		return true
+	case ns == "permission" || ns == "permission-import" || strings.HasPrefix(ns, "permission/"),
+		ns == "acl" || strings.HasPrefix(ns, "acl/"),
+		ns == "cache" || strings.HasPrefix(ns, "cache/"),
+		ns == "rebuildable" || strings.HasPrefix(ns, "rebuildable/"),
+		strings.HasPrefix(ns, "wasm/"),
+		strings.HasPrefix(ns, "plugin/"),
+		strings.HasPrefix(ns, "connector:"):
 		return true
 	default:
-		return false
+		_, ok := plugin.BuiltinStateNamespaceInfo(ns)
+		return ok
 	}
 }
 

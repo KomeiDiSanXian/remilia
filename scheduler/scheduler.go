@@ -306,8 +306,8 @@ func (s *Scheduler) AddCronWithOptions(name, expr string, opts CronJobOptions, f
 	}
 	persisted, raw, loadErr := s.loadPersistedJob(name)
 	if loadErr != nil {
-		// 损坏记录已报告并计数；隔离后按新定义继续，随后覆盖修复。
-		persisted, raw = nil, nil
+		// 损坏/未来版本记录 fail closed：拒绝覆盖并保留原始字节。
+		return fmt.Errorf("scheduler: job %s: %w", name, loadErr)
 	}
 	missedPolicy, err := ParseMissedPolicy(string(opts.MissedPolicy))
 	if err != nil {
@@ -394,7 +394,7 @@ func (s *Scheduler) add(name string, interval time.Duration, once bool, fn func(
 	}
 	persisted, raw, loadErr := s.loadPersistedJob(name)
 	if loadErr != nil {
-		persisted, raw = nil, nil
+		return fmt.Errorf("scheduler: job %s: %w", name, loadErr)
 	}
 	next := s.now().Add(interval)
 	s.mu.Lock()

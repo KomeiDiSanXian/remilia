@@ -44,13 +44,14 @@ type reminder struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "remind",
-			Version:     "2.0.0",
-			Description: "持久化提醒（/remind 10m 内容）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "remind",
+			Version:         "2.0.0",
+			Description:     "持久化提醒（/remind 10m 内容）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"remind"},
 		},
 		Setup: setup,
 	}

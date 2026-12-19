@@ -20,18 +20,18 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `reload` | 配置轮询：`enabled`、`interval`（最小 1s） |
 | `tui` | `remilia top` 终端默认配置：`interval`、`width`（#430） |
 | `secrets` | 密钥 provider 引用与可选信封加密：`timeout`、`providers`、`encryption`（[密钥引用与信封加密](../04-operations/SECRETS.md)，#429） |
-| `admin` | 管理面：`listen`、`token`、`tokens`、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)） |
+| `admin` | 管理面：`listen`、`token`（已弃用，最早 v2.9.0 移除，改用 `tokens`）、`tokens`、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)） |
 | `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`、`affinity`、`anti_affinity`（#236） |
 | `observability` | `tracing`、`pprof`、`coredump`（[可观测性](OBSERVABILITY.md)） |
-| `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`subscriptions[]`（#237） |
+| `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`dlq_retention`（#648 有界保留/轮转）、`dlq_max_list_records`、`subscriptions[]`（#237） |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef`，可选 `connectors[]` 配置账号级入站连接器（#439） |
 | `state` | `backend: memory\|file\|sqlite\|redis`，可选 `dir`/`addr`/`max_entries` |
 | `media` | 媒体缓存：`backend: local|object`、`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encrypt_key`，以及 `object_store`（S3-compatible endpoint/bucket/region/凭据/重试，#238/#432） |
 | `identity` | 跨平台身份图：`enabled`、`backend`、`dir`、`addr`、`max_entries`（#234） |
-| `dlq` | handler 死信日志：`enabled`、`dir` |
+| `dlq` | handler 死信日志：`enabled`、`dir`、`retention`（#648；默认有界 256MiB/100000 条/720h/3 归档） |
 | `i18n` | locale bundle：`dir`、`fallback` |
-| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427） |
-| `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`（#186） |
+| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427）；`plugins.lang` 为已弃用别名（最早 v2.9.0 移除，见 [兼容性矩阵](../v2/compatibility.md)） |
+| `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`/`capabilities`/`state_schema_version`（#186/#649） |
 | `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
 | `scheduler` | 持久化调度器/作业（#431）：`timezone`、`jitter`、`missed_policy`、`max_backfill`、`history_limit`、`history_retention`、`max_jobs`、`claim_retention`、`jobs[]`（[调度器](../04-operations/SCHEDULER.md)） |
 | `replay` | 仅 `remilia-replay` 读取的可选默认配置：`deterministic`、`seed`、`virtual_start`、`virtual_end`、`cassette`（`dir`、`mode`、`miss_policy`、大小上限/脱敏列表，#441） |
@@ -248,6 +248,8 @@ egress:
   workers: 1
   drop_policy: drop_oldest   # drop_oldest | drop_newest
   dlq_dir: data/v2/egress/dlq
+  # dlq_retention: {max_bytes: 268435456, max_records: 100000, max_age: 720h, archive_dir: "", max_archives: 3}
+  # dlq_max_list_records: 10000
   subscriptions: []          # 每项含 name/url/secret/secret_previous/timeout/retry/filters
 ```
 

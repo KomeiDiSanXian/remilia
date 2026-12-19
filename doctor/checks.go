@@ -62,6 +62,10 @@ func (s *session) checkConfig(context.Context) Check {
 			"outbox": s.cfg.Outbox.Backend,
 			"media":  mediaBackendLabel(s.cfg.Media.Backend),
 		},
+		// #629：node/cluster 插件状态使用保留前缀，不在账号备份范围内；需要
+		// 持久化后端（file/sqlite/redis）并由运维单独备份共享状态后端。
+		"plugin_state_scope":   "node=/@node/<node-id> cluster=/@cluster (outside account backups)",
+		"plugin_state_backend": s.cfg.State.Backend,
 	}
 	refs, missing, err := scanEnvRefs(s.configPath())
 	if err != nil {
@@ -76,9 +80,41 @@ func (s *session) checkConfig(context.Context) Check {
 		check.Details = details
 		return check
 	}
+	problems, collisions, optIns := s.topologyFindings()
+	if len(collisions) > 0 {
+		details["topology_collisions"] = collisions
+	}
+	if len(optIns) > 0 {
+		details["unsafe_opt_ins"] = optIns
+	}
+	if len(problems) > 0 {
+		message := problems[0]
+		if len(problems) > 1 {
+			message = fmt.Sprintf("%s (and %d more topology issue(s); see details)", message, len(problems)-1)
+		}
+		check := failCheck("%s", message)
+		check.Hint = "use distinct listener host:port values and distinct/non-nested per-account spool_dir/outbox_dir/state_dir; ha.mode node also requires ha.outbox.backend redis unless the explicit unsafe opt-ins are documented and accepted"
+		check.Details = details
+		return check
+	}
 	check := passCheck("config parsed with strict fields (%d accounts)", len(s.cfg.Accounts))
 	if len(refs) > 0 {
 		check.Message = fmt.Sprintf("config parsed with strict fields (%d accounts; %d env vars expanded)", len(s.cfg.Accounts), len(refs))
+	}
+	if s.cfg.QoSQuotaMemory {
+		details["qos_quota_persistence"] = "process-local (state.backend=memory): resets on drain/resume/restart; use file/sqlite/redis for persistent quotas"
+		check.Hint = "set state.backend=file/sqlite/redis to persist QoS daily_used/token bucket across drain/resume/restart/failover"
+	}
+	if len(s.cfg.Warnings) > 0 {
+		if len(s.cfg.Warnings) == 1 {
+			check.Message += "; deprecation warning: " + s.cfg.Warnings[0]
+		} else {
+			check.Message += fmt.Sprintf("; %d deprecation warnings: %s", len(s.cfg.Warnings), strings.Join(s.cfg.Warnings, " | "))
+		}
+		details["deprecation_warnings"] = append([]string(nil), s.cfg.Warnings...)
+	}
+	if len(optIns) > 0 {
+		check.Message += fmt.Sprintf("; unsafe opt-in enabled: %s", strings.Join(optIns, ", "))
 	}
 	check.Details = details
 	return check
@@ -205,8 +241,23 @@ func (s *session) checkDataDir(context.Context) Check {
 	if skip != nil {
 		return *skip
 	}
+	dirProblems, dirCollisions, _ := s.accountDirCollisionFindings()
+	if len(dirProblems) > 0 {
+		check := failCheck("%s", dirProblems[0])
+		if len(dirProblems) > 1 {
+			check.Message = fmt.Sprintf("%s (and %d more directory collision(s); see details)", dirProblems[0], len(dirProblems)-1)
+		}
+		check.Hint = "use distinct/non-nested per-account spool_dir/outbox_dir/state_dir, or explicitly accept corruption risk with ha.allow_unsafe_shared_dirs: true"
+		check.Details = map[string]any{"collisions": dirCollisions}
+		return check
+	}
 	targets := s.dataDirs(accounts)
 	if len(targets) == 0 {
+		if len(dirCollisions) > 0 {
+			check := passCheck("no local data directories are probed; %d overlapping account director%s allowed by ha.allow_unsafe_shared_dirs", len(dirCollisions), pluralY(len(dirCollisions)))
+			check.Details = map[string]any{"collisions": dirCollisions}
+			return check
+		}
 		return skipCheck("no local data directories are used by the configured backends")
 	}
 	entries := make([]any, 0, len(targets))
@@ -230,6 +281,9 @@ func (s *session) checkDataDir(context.Context) Check {
 		entries = append(entries, entry)
 	}
 	details := map[string]any{"directories": entries, "not_initialized": missing}
+	if len(dirCollisions) > 0 {
+		details["collisions"] = dirCollisions
+	}
 	switch {
 	case failed > 0:
 		check := failCheck("%d of %d data directories are not writable", failed, len(targets))
@@ -246,9 +300,19 @@ func (s *session) checkDataDir(context.Context) Check {
 		if missing > 0 {
 			check.Message += fmt.Sprintf(" (%d not initialized)", missing)
 		}
+		if len(dirCollisions) > 0 {
+			check.Message += fmt.Sprintf("; %d overlapping directory collision(s) allowed by ha.allow_unsafe_shared_dirs", len(dirCollisions))
+		}
 		check.Details = details
 		return check
 	}
+}
+
+func pluralY(n int) string {
+	if n == 1 {
+		return "y"
+	}
+	return "ies"
 }
 
 // missingDirPath 报告 path 是否只是尚未创建（父路径中没有被文件/权限阻塞）。

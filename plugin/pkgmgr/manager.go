@@ -15,7 +15,7 @@ import (
 	"github.com/gofrs/flock"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -241,9 +241,9 @@ func (m *Manager) Recover(ctx context.Context) (RecoveryResult, error) {
 }
 
 // EffectiveResolveOptions 归一化请求的通道/约束并解析源列表。
-func (m *Manager) effectiveResolve(name string, opts ResolveOptions) (ResolveOptions, plugin.Dependency, []SourceConfig, error) {
+func (m *Manager) effectiveResolve(name string, opts ResolveOptions) (ResolveOptions, core.Dependency, []SourceConfig, error) {
 	if err := validatePluginName(strings.TrimSpace(name)); err != nil {
-		return opts, plugin.Dependency{}, nil, fmt.Errorf("%w: plugin name: %v", ErrInvalidConfig, err)
+		return opts, core.Dependency{}, nil, fmt.Errorf("%w: plugin name: %v", ErrInvalidConfig, err)
 	}
 	opts.Constraint = strings.TrimSpace(opts.Constraint)
 	channel := strings.ToLower(strings.TrimSpace(opts.Channel))
@@ -251,25 +251,25 @@ func (m *Manager) effectiveResolve(name string, opts ResolveOptions) (ResolveOpt
 		channel = m.cfg.Channel
 	}
 	if !ValidChannel(channel) {
-		return opts, plugin.Dependency{}, nil, fmt.Errorf("%w: channel must be stable|rc|beta, got %q", ErrInvalidConfig, opts.Channel)
+		return opts, core.Dependency{}, nil, fmt.Errorf("%w: channel must be stable|rc|beta, got %q", ErrInvalidConfig, opts.Channel)
 	}
 	opts.Channel = channel
 	dep, err := parseConstraint(strings.TrimSpace(name), opts.Constraint)
 	if err != nil {
-		return opts, plugin.Dependency{}, nil, err
+		return opts, core.Dependency{}, nil, err
 	}
 	var sources []SourceConfig
 	if src := strings.TrimSpace(opts.Source); src != "" {
 		source, ok := m.cfg.SourceByName(src)
 		if !ok {
-			return opts, plugin.Dependency{}, nil, fmt.Errorf("%w: unknown registry source %q", ErrInvalidConfig, src)
+			return opts, core.Dependency{}, nil, fmt.Errorf("%w: unknown registry source %q", ErrInvalidConfig, src)
 		}
 		sources = []SourceConfig{source}
 	} else {
 		sources = append([]SourceConfig(nil), m.cfg.Sources...)
 	}
 	if len(sources) == 0 {
-		return opts, plugin.Dependency{}, nil, ErrNoSources
+		return opts, core.Dependency{}, nil, ErrNoSources
 	}
 	return opts, dep, sources, nil
 }
@@ -591,7 +591,7 @@ func (m *Manager) checkManagedState(name string, rec *Record, cfgEntry ExternalP
 	if err != nil {
 		return fmt.Errorf("plugin pkgmgr: plugin %q installed manifest %s is unreadable (drift): %w", name, data.ManifestPath, err)
 	}
-	var manifest plugin.Manifest
+	var manifest core.Manifest
 	if err := jsonx.Unmarshal(manifestData, &manifest); err != nil {
 		return fmt.Errorf("plugin pkgmgr: plugin %q installed manifest %s is invalid (drift): %w", name, data.ManifestPath, err)
 	}
@@ -683,7 +683,7 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 		if err := m.checkManagedState(name, prevActive, cfgEntry, cfgPresent, lock); err != nil {
 			return ChangeResult{}, err
 		}
-		prevVer, parseErr := plugin.ParseVersion(prevData.Version)
+		prevVer, parseErr := core.ParseVersion(prevData.Version)
 		if parseErr != nil {
 			return ChangeResult{}, fmt.Errorf("%w: installed plugin %q version %q is not semver: %v", ErrInvalidConfig, name, prevData.Version, parseErr)
 		}
@@ -713,6 +713,11 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 			return ChangeResult{}, fmt.Errorf("%w: plugin %q installed=%s target=%s (use --allow-downgrade or plugins.registry.allow_downgrade=true)",
 				ErrDowngrade, name, prevData.Version, mat.manifest.Version)
 		}
+		if prevData.StateSchemaVersion > mat.manifest.StateSchemaVersion {
+			// 旧二进制可能无法读取新格式运行时状态：显式拒绝降级写入/覆盖。
+			return ChangeResult{}, fmt.Errorf("%w: plugin %q runtime state schema installed=%d target=%d",
+				ErrRuntimeStateIncompatible, name, prevData.StateSchemaVersion, mat.manifest.StateSchemaVersion)
+		}
 	}
 
 	managedArtifactOS := ManagedArtifactPath(m.cfg.InstallDir, name)
@@ -730,6 +735,7 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 	if prevActive != nil {
 		dataCopy := cloneRecordData(prevData)
 		snap.Previous = dataCopy
+		snap.StateSchemaVersion = prevData.StateSchemaVersion
 		ce := cfgEntry
 		ce.Events = append([]string(nil), cfgEntry.Events...)
 		ce.Capabilities = append([]string(nil), cfgEntry.Capabilities...)
@@ -775,30 +781,32 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 	}
 	constraint := strings.TrimSpace(opts.Constraint)
 	newData := &RecordData{
-		Version:        mat.manifest.Version,
-		Source:         trust.SourceWASM,
-		Registry:       cand.source.Name,
-		ArtifactPath:   managedArtifactDisplay,
-		ManifestPath:   managedManifestDisplay,
-		ManifestSHA256: mat.entry.ManifestSHA256,
-		ArtifactSHA256: mat.entry.ArtifactSHA256,
-		KeyID:          mat.entry.KeyID,
-		Signature:      mat.entry.Signature,
-		Scope:          string(mat.manifest.Scope),
-		Events:         append([]string(nil), events...),
-		Constraint:     constraint,
-		InstalledAt:    installedAt,
-		UpdatedAt:      now,
+		Version:            mat.manifest.Version,
+		Source:             trust.SourceWASM,
+		Registry:           cand.source.Name,
+		ArtifactPath:       managedArtifactDisplay,
+		ManifestPath:       managedManifestDisplay,
+		ManifestSHA256:     mat.entry.ManifestSHA256,
+		ArtifactSHA256:     mat.entry.ArtifactSHA256,
+		KeyID:              mat.entry.KeyID,
+		Signature:          mat.entry.Signature,
+		Scope:              string(mat.manifest.Scope),
+		Events:             append([]string(nil), events...),
+		Constraint:         constraint,
+		InstalledAt:        installedAt,
+		UpdatedAt:          now,
+		StateSchemaVersion: mat.manifest.StateSchemaVersion,
 	}
 	newRecord := Record{Name: name, Data: newData, History: cappedHistory}
 
 	newCfgEntry := ExternalPlugin{
-		Name:         name,
-		Path:         managedArtifactDisplay,
-		Version:      mat.manifest.Version,
-		Scope:        string(mat.manifest.Scope),
-		Events:       append([]string(nil), events...),
-		Capabilities: capabilityNames(mat.manifest.Capabilities),
+		Name:               name,
+		Path:               managedArtifactDisplay,
+		Version:            mat.manifest.Version,
+		Scope:              string(mat.manifest.Scope),
+		Events:             append([]string(nil), events...),
+		Capabilities:       capabilityNames(mat.manifest.Capabilities),
+		StateSchemaVersion: mat.manifest.StateSchemaVersion,
 	}
 	if cfgPresent {
 		newCfgEntry.Extra = cfgEntry.Extra

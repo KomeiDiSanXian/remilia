@@ -71,11 +71,20 @@ func runWithDeps(args []string, stdout, stderr io.Writer, deps dlqDeps) error {
 		from     = fs.String("from", "", "list after this stream ID")
 		limit    = fs.Int64("limit", 50, "max entries")
 		requeue  = fs.String("requeue", "", "requeue this stream ID")
-		// egress DLQ（#237）：设置 --egress-dir 后进入文件模式，忽略 Redis 参数。
-		egressDir          = fs.String("egress-dir", "", "egress DLQ directory (enables egress mode)")
-		egressSubscription = fs.String("egress-subscription", "", "egress subscription name")
-		egressList         = fs.Bool("egress-list", false, "list egress dead letters")
-		egressRequeue      = fs.String("egress-requeue", "", "requeue this egress delivery id")
+		// egress DLQ（#237/#648）：设置 --egress-dir 后进入文件模式，忽略 Redis 参数。
+		egressDir              = fs.String("egress-dir", "", "egress DLQ directory (enables egress mode)")
+		egressSubscription     = fs.String("egress-subscription", "", "egress subscription name")
+		egressList             = fs.Bool("egress-list", false, "list egress dead letters")
+		egressRequeue          = fs.String("egress-requeue", "", "requeue this egress delivery id")
+		egressPrune            = fs.Bool("egress-prune", false, "atomically prune/rotate egress DLQ by retention limits")
+		egressStats            = fs.Bool("egress-stats", false, "print streaming egress DLQ stats")
+		egressLimit            = fs.Int("egress-limit", 0, "max records for --egress-list (0 = default 10000)")
+		egressMaxBytes         = fs.Int64("egress-max-bytes", 0, "retention max bytes for --egress-prune (0 = default 256MiB; negative disables)")
+		egressMaxRecords       = fs.Int("egress-max-records", 0, "retention max records for --egress-prune (0 = default 100000; negative disables)")
+		egressMaxAge           = fs.String("egress-max-age", "", "retention max age for --egress-prune (default 720h; <=0 disables)")
+		egressArchiveDir       = fs.String("egress-archive-dir", "", "optional archive dir for pruned egress records")
+		egressMaxArchives      = fs.Int("egress-max-archives", 0, "max retained egress archive files (0 = default 3)")
+		egressRetentionDisable = fs.Bool("egress-retention-disabled", false, "disable all retention limits for --egress-prune")
 	)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -84,7 +93,21 @@ func runWithDeps(args []string, stdout, stderr io.Writer, deps dlqDeps) error {
 		return &flagParseError{err: err}
 	}
 	if *egressDir != "" {
-		return runEgressDLQTo(stdout, *egressDir, *egressSubscription, *egressList, *egressRequeue)
+		return runEgressDLQOptionsTo(stdout, egressOptions{
+			Dir:          *egressDir,
+			Subscription: *egressSubscription,
+			List:         *egressList,
+			Requeue:      *egressRequeue,
+			Prune:        *egressPrune,
+			Stats:        *egressStats,
+			Limit:        *egressLimit,
+			MaxBytes:     *egressMaxBytes,
+			MaxRecords:   *egressMaxRecords,
+			MaxAge:       *egressMaxAge,
+			ArchiveDir:   *egressArchiveDir,
+			MaxArchives:  *egressMaxArchives,
+			Disabled:     *egressRetentionDisable,
+		})
 	}
 	if *account == "" {
 		return errors.New("--account is required")
@@ -170,31 +193,111 @@ func openRedisAdmin(ctx context.Context, ref identity.AccountRef, redisURL, addr
 	return &redisAdmin{box: box, client: client}, nil
 }
 
+// egressOptions 是 egress 文件模式参数。
+type egressOptions struct {
+	Dir          string
+	Subscription string
+	List         bool
+	Requeue      string
+	Prune        bool
+	Stats        bool
+	Limit        int
+	MaxBytes     int64
+	MaxRecords   int
+	MaxAge       string
+	ArchiveDir   string
+	MaxArchives  int
+	Disabled     bool
+}
+
+func (o egressOptions) action() string {
+	switch {
+	case o.Prune:
+		return "prune"
+	case o.Stats:
+		return "stats"
+	case o.Requeue != "":
+		return "requeue"
+	case o.List:
+		return "list"
+	default:
+		return ""
+	}
+}
+
+func (o egressOptions) retentionPolicy() (egress.RetentionPolicy, error) {
+	policy := egress.DefaultRetentionPolicy()
+	if o.Disabled {
+		return egress.RetentionPolicy{Disabled: true}, nil
+	}
+	if o.MaxBytes != 0 {
+		policy.MaxBytes = o.MaxBytes
+	}
+	if o.MaxRecords != 0 {
+		policy.MaxRecords = o.MaxRecords
+	}
+	if strings.TrimSpace(o.MaxAge) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(o.MaxAge))
+		if err != nil {
+			return egress.RetentionPolicy{}, fmt.Errorf("invalid --egress-max-age %q: %w", o.MaxAge, err)
+		}
+		if d <= 0 {
+			d = -1
+		}
+		policy.MaxAge = d
+	}
+	if strings.TrimSpace(o.ArchiveDir) != "" {
+		policy.ArchiveDir = strings.TrimSpace(o.ArchiveDir)
+	}
+	if o.MaxArchives != 0 {
+		policy.MaxArchives = o.MaxArchives
+	}
+	return policy, nil
+}
+
+type egressPruneReport struct {
+	Subscription string                 `json:"subscription"`
+	Before       egress.DLQStats        `json:"before"`
+	After        egress.DLQStats        `json:"after"`
+	Policy       egress.RetentionPolicy `json:"policy"`
+}
+
 // runEgressDLQ 处理文件型 egress 死信（#237），保留旧签名供既有调用/测试使用。
 func runEgressDLQ(dir, subscription string, list bool, requeue string) error {
 	return runEgressDLQTo(os.Stdout, dir, subscription, list, requeue)
 }
 
-// runEgressDLQTo 处理文件型 egress 死信并把结果写入显式输出。
-//
-// requeue 只把记录移入 <subscription>.requeue.jsonl 并打印信封；运行中的
-// 进程不会热加载，重新入队发生在下一次 dispatcher 启动时（见 EGRESS.md）。
+// runEgressDLQTo 处理文件型 egress 死信并把结果写入显式输出（保留旧签名）。
 func runEgressDLQTo(w io.Writer, dir, subscription string, list bool, requeue string) error {
-	if subscription == "" {
+	return runEgressDLQOptionsTo(w, egressOptions{Dir: dir, Subscription: subscription, List: list, Requeue: requeue})
+}
+
+// runEgressDLQOptionsTo 处理文件型 egress 死信列表/重投/裁剪/统计。
+func runEgressDLQOptionsTo(w io.Writer, opts egressOptions) error {
+	if opts.Subscription == "" {
 		return errors.New("--egress-subscription is required with --egress-dir")
 	}
-	if !list && requeue == "" {
+	action := opts.action()
+	if action == "" {
 		return errors.New("either --egress-list or --egress-requeue is required with --egress-dir")
 	}
-	store, err := egress.OpenDLQ(dir)
+	storeOpts := egress.DLQOptions{}
+	if opts.Limit != 0 {
+		if opts.Limit < 0 {
+			return errors.New("--egress-limit must be >= 0")
+		}
+		storeOpts.MaxListRecords = opts.Limit
+	}
+	store, err := egress.OpenDLQWithOptions(opts.Dir, storeOpts)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if requeue != "" {
-		env, err := store.Requeue(ctx, subscription, requeue)
+	switch action {
+	case "requeue":
+		env, err := store.Requeue(ctx, opts.Subscription, opts.Requeue)
 		if err != nil {
 			return err
 		}
@@ -202,19 +305,51 @@ func runEgressDLQTo(w io.Writer, dir, subscription string, list bool, requeue st
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "requeued %s: %s\n", requeue, raw)
+		fmt.Fprintf(w, "requeued %s: %s\n", opts.Requeue, raw)
+		return nil
+	case "stats":
+		stats, err := store.Stats(opts.Subscription)
+		if err != nil {
+			return err
+		}
+		raw, err := jsonx.Marshal(stats)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(w, string(raw))
+		return nil
+	case "prune":
+		policy, err := opts.retentionPolicy()
+		if err != nil {
+			return err
+		}
+		before, err := store.Stats(opts.Subscription)
+		if err != nil {
+			return err
+		}
+		after, err := store.Prune(ctx, opts.Subscription, policy)
+		if err != nil {
+			return err
+		}
+		report := egressPruneReport{Subscription: opts.Subscription, Before: before, After: after, Policy: policy}
+		raw, err := jsonx.Marshal(report)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(w, string(raw))
+		return nil
+	default:
+		records, err := store.ListLimit(ctx, opts.Subscription, opts.Limit)
+		if err != nil {
+			return err
+		}
+		raw, err := jsonx.Marshal(records)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(w, string(raw))
 		return nil
 	}
-	records, err := store.List(ctx, subscription)
-	if err != nil {
-		return err
-	}
-	raw, err := jsonx.Marshal(records)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintln(w, string(raw))
-	return nil
 }
 
 func parseAccount(raw string) (identity.AccountRef, error) {

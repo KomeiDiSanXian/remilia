@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -116,7 +117,47 @@ func (c *Cache) DownloadInbound(ctx context.Context, downloader transport.MediaD
 	if c == nil || c.Store == nil {
 		return Ref{}, errors.New("media: cache has no store")
 	}
-	return DownloadInbound(ctx, c.Store, downloader, req)
+	if downloader == nil {
+		return Ref{}, errors.New("media: inbound downloader requires a transport.MediaDownloader")
+	}
+	// #628：Cache 为同一 downloader 实例保留一个 InboundDownloader，使跨调用
+	// 的同源并发下载可以共享 in-flight 去重；不再每次调用创建一次性包装器。
+	c.inboundMu.Lock()
+	if c.inbound == nil || !sameMediaDownloader(c.inboundDownloader, downloader) {
+		wrapper, err := NewInboundDownloader(c.Store, downloader)
+		if err != nil {
+			c.inboundMu.Unlock()
+			return Ref{}, err
+		}
+		c.inboundDownloader = downloader
+		c.inbound = wrapper
+	}
+	wrapper := c.inbound
+	c.inboundMu.Unlock()
+	return wrapper.Download(ctx, req)
+}
+
+// sameMediaDownloader 判断两个 downloader 是否指向同一实现实例。
+// 不可比较的动态类型仅在指针/函数等可用 Pointer 判等时比较，其他情况
+// 保守返回 false（按调用创建新包装器）避免 panic。
+func sameMediaDownloader(a, b transport.MediaDownloader) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	switch va.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
+		return va.Pointer() == vb.Pointer()
+	default:
+		return false
+	}
 }
 
 // Download 下载/解密入站媒体并写入内容寻址缓存，返回稳定 Ref。

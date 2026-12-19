@@ -538,9 +538,11 @@ func (r *ExtensionRegistry) PluginMetrics() []PluginMetricFamily {
 }
 
 // Health 返回当前所有显式上报过健康的插件条目（稳定排序）。
-func (r *ExtensionRegistry) Health() []PluginHealth {
+// HealthWithSecrets 在同一把锁下快照当前健康状态与全部扩展密钥，避免并发重载时
+// 健康原因使用旧配置密钥而脱敏集合已切换到新配置导致泄漏。
+func (r *ExtensionRegistry) HealthWithSecrets() ([]PluginHealth, []string) {
 	if r == nil {
-		return nil
+		return nil, nil
 	}
 	r.mu.RLock()
 	type entry struct {
@@ -548,7 +550,13 @@ func (r *ExtensionRegistry) Health() []PluginHealth {
 		value PluginHealth
 	}
 	var entries []entry
+	secretSet := make(map[string]struct{})
 	for key, owner := range r.owners {
+		for _, secret := range owner.secrets {
+			if secret != "" {
+				secretSet[secret] = struct{}{}
+			}
+		}
 		if owner.health == nil {
 			continue
 		}
@@ -581,7 +589,17 @@ func (r *ExtensionRegistry) Health() []PluginHealth {
 	for i, e := range entries {
 		out[i] = e.value
 	}
-	return out
+	secrets := make([]string, 0, len(secretSet))
+	for secret := range secretSet {
+		secrets = append(secrets, secret)
+	}
+	sort.Strings(secrets)
+	return out, secrets
+}
+
+func (r *ExtensionRegistry) Health() []PluginHealth {
+	entries, _ := r.HealthWithSecrets()
+	return entries
 }
 
 // DoctorChecks 返回当前生效的全部插件 doctor 检查（按稳定检查名排序）。

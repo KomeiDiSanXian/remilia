@@ -1,0 +1,84 @@
+# v2 跨版本兼容性矩阵
+
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20；跟踪 #649/#652/#653）
+
+本文把 v2 的跨版本兼容承诺落为**可执行矩阵**：每种持久化/线协议格式的读取、写入、升级、降级/回滚与弃用规则，以及对应的 golden fixtures 和测试。实现必须与 [v2 架构约束](architecture.md) 一起阅读；测试规范见 [testing.md](testing.md) 与 [acceptance.md](acceptance.md)。
+
+通用原则：
+
+- **只增不改**：已发布的 wire/持久化字段语义不变；新字段必须可选或带默认值，旧读取方忽略未知可选字段。
+- **旧记录可读并惰性迁移**：缺少 `schema_version` 的历史记录按 legacy `0` 读取，由拥有者在下次写入时升级到当前版本；需要迁移钩子的记录由拥有者显式迁移。
+- **未来版本 fail closed**：当前二进制不认识的更高版本必须返回 typed error，**保留原始字节**，不得覆盖、删除或静默重置；备份/恢复/迁移同样拒绝并保持目标不变。
+- **不做隐式降级**：向下写旧格式、跳过迁移校验或忽略版本号都不被支持；需要回滚时由包管理器/备份工具显式拒绝不兼容目标。
+- **弃用先告警、后移除**：配置别名至少保留一个 minor 并带移除窗口告警（见 §4）。
+
+## 1. 格式矩阵
+
+| 格式 | 当前版本 | 读取/兼容规则 | 未来版本/损坏行为 | 写入与降级/回滚 | 测试与 fixtures |
+|---|---|---|---|---|---|
+| 事件 wire（`event.Event`） | `event.SchemaVersion = 1` | schema `1` 解码并校验最小字段；缺少 schema 报 `event.ErrMissingSchema` | `>1` 返回 `event.ErrUnsupportedSchema`；不做猜测 | 写入固定 `1`（`Marshal` 将 0 填当前版本）；旧二进制拒绝新版本，无降级写入 | `compat/testdata/golden/event_v1.json`、`event_future_v2.json`；`compat` golden 测试、event 单测 |
+| 出站信封（`egress.Envelope`） | `egress.SchemaVersion = 1` | schema `1` 校验类型/payload/必填字段；`EnvelopeForEvent/Effect` 始终写 `1` | 缺失或 `>1` 返回 `egress.ErrUnsupportedSchema` | 只写当前 schema；降级场景由旧二进制显式拒绝 | `egress_envelope_v1.json`、`egress_envelope_future_v2.json`；`compat` golden 测试、egress 单测 |
+| spool WAL（`spool/wal` 帧） | 帧头 `version = 1` | 帧 `magic/version/length/crc32c/payload` 校验通过后重放；已提交水位由 `commit.json` 持久化 | 未来 version 返回 `wal.ErrUnsupportedVersion`（并包裹 `wal.ErrCorrupt`）；损坏/撕裂尾按既有恢复语义处理且不改写有效帧 | 只追加 version 1 帧；旧二进制打开新版本失败并保留文件字节 | `wal_record_v1.bin`、`wal_record_future_v2.bin`；`compat` golden 测试、`spool/wal` 契约/故障测试 |
+| 备份归档（`.rbk` manifest） | `backup.SchemaVersion = 1` | 读取校验 magic/帧结构/sha256/组件清单/manifest schema `1`；状态 payload 逐条经 `state/schema` 校验 | 未来 manifest schema 返回 `backup.ErrUnsupportedVersion`；组件中未来/损坏状态记录返回 typed schema 错误；verify/decode/restore 失败且目标不被覆盖 | 只写 manifest schema `1`；`backup create` 遇到不兼容状态记录仍保留原字节并在 manifest `state_schema_issues[]` 与输出中报告，供修复/升级后重建 | `backup_v1.rbk`、`backup_future_v2.rbk`；`compat` golden 测试、`backup` 归档测试、`cmd/remilia/backup_649_test.go` |
+| 账号状态记录（`state/schema` 已知 namespace） | 当前 `1`；legacy `0`（缺 `schema_version`） | 已知 namespace：`fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`。legacy `0` 读取并在写入时升级 `1`；当前 `1` 直接使用 | `>1` 返回 `schema.ErrFutureVersion`（`*schema.Error`）；JSON 损坏/非整数版本返回 `schema.ErrCorrupt`；核心解码器返回各自 typed `Err*Incompatible`/`Err*Corrupt` 且保留原字节 | 新写入写当前版本；`state/migrate` 在写入目标前检查源/目标，遇到未来/损坏记录拒绝且不写目标；`backup create` 报告 `state_schema_issues` | `ai_session_legacy_v0.json`、`ai_session_future_v99.json`、`ai_knowledge_legacy_v0.json`、`ai_knowledge_future_v99.json`、`fsm_session_legacy_v0.json`、`fsm_session_future_v99.json`；`compat` golden 测试、各组件 `*_649_test.go`、`state/migrate/schema_649_test.go` |
+| 插件运行时状态（`Manifest.StateSchemaVersion` / `external_plugins[].state_schema_version`） | `0` = 未版本化遗留；`N>0` = 版本化 JSON 记录 | `0` 保持旧原始 `Get/Put` 语义；`N>0` 时记录必须是 JSON 对象并带整数 `schema_version`，`0` 视为 legacy，`N` 当前版本；旧于 `N` 时调用 `Descriptor.MigrateState` 钩子并 CAS 写回 | 未来版本/无迁移钩子/迁移失败/损坏 JSON 返回 `plugin.ErrStateSchemaIncompatible` 或 `plugin.ErrStateSchemaCorrupt` 并保留原字节；写入低于/高于当前版本或缺失 `schema_version` 被拒绝 | 只写 `schema_version == Manifest.StateSchemaVersion`；pkgmgr 在目标 manifest schema 低于当前安装记录时拒绝 update/rollback（`ErrRuntimeStateIncompatible`），同 schema 升级/回滚正常 | `plugin/state_schema_649_test.go`、`plugin/pkgmgr/schema_649_test.go`、`plugin/namespace_650_test.go`；`plugin.lock` 与 `StateSchemaVersion` 参与签名 manifest 哈希 |
+| 插件包管理器状态（`plugin/pkgmgr` state） | `StateSchema = 1` | legacy `schema: 0` 读取并在写回时升级 `1`；记录含 `state_schema_version`（安装/快照） | `schema > 1` 返回 `pkgmgr.ErrInvalidConfig`；损坏/缺字段拒绝 | 只写 schema 1；更新/回滚快照保留 `StateSchemaVersion`，不兼容目标被拒绝 | `pkgmgr_state_legacy_v0.json`、`pkgmgr_state_v1.json`、`pkgmgr_state_future_v99.json`；`compat` golden 测试、pkgmgr 测试 |
+| 插件 API 版本（`plugin.APIVersion`） | `"v2"` | builtin/native/WASM/pkgmgr/harness 所有来源要求 `api_version` 精确等于 `"v2"`（不允许空、`"v1"`、`"v3"`、大小写/空白/版本号变体） | 非法版本在 Manifest 校验/注册/加载/索引解析/脚手架校验阶段返回明确错误（`api_version is required` / `unsupported api_version` / `want v2`）；v1 插件 API 不在 v2 支持范围 | v2 插件不受影响；不支持降级到 v1 API 或同进程协商旧版本 | `plugin/apiversion_652_test.go`、`plugin/wasm/apiversion_652_test.go`、`plugin/wasm/harness/apiversion_652_test.go`、`plugin/pkgmgr/apiversion_652_test.go`、`compat` 矩阵 |
+| 配置 schema | YAML 字段只增不改 | 未知字段在解析时拒绝（`KnownFields(true)`）；新字段可选或应用默认值 | 非法/未知字段使 `--check`/启动/热加载失败并保留旧配置；不会静默忽略拼写错误 | 兼容别名按 §4 告警后归一化；需要回滚时使用旧二进制前先确认已用新字段/新备份兼容规则 | `internal/app/config_test.go`、`internal/app/deprecations_653_test.go`、`cmd/remilia/deprecations_653_test.go` |
+| Redis keys / outbox / dedup 载荷 | 沿用既有 state namespace/键格式与 `egress.Envelope` schema | 状态记录经 `state/schema`；egress 信封经 `egress.SchemaVersion` | 同对应格式；Redis 集成测试在 `REDIS_URL` 未设置时显式 skip | 不新增不兼容键编码；`state/migrate` 对 `connector:<name>` 等既有迁移语义保留 | `state/redisstore`、`egress/redis`、`compat` 与各组件测试；Redis/etcd 由 CI service 执行 |
+| `effect.Effect` / `transport.Delivery` | N/A — 无独立 `schema_version` 字段 | 由包装格式版本控制（`transport.Delivery` 在 WAL 帧 `version=1` 内；`Effect` 在 egress `Envelope schema=1` 内） | 由外层 frame/Envelope 版本拒绝 | 不单独版本化 | 由 WAL/egress golden 测试覆盖 |
+
+### 1.1 Golden fixtures 契约测试
+
+`compat/testdata/golden/` 提交了上一版本/遗留格式的固定样例；`compat/compat_test.go` 在 CI 中执行：
+
+- 正常：旧版本 payload 加载/迁移成功，原始 fixtures 字节未被读取测试修改。
+- 错误：未来版本/损坏记录返回 typed error，原字节/目标数据保持不变。
+- 降级/回滚：WAL/backup/event/egress/state 的未来版本被旧读取方拒绝；pkgmgr 回滚到较低 `state_schema_version` 被拒绝。
+
+CI 的 `Test` job 显式运行 `go test -count=1 -race -shuffle=on ./compat`，并随全量 `./...` 覆盖其他格式测试。新增持久化格式或提升版本时必须同时更新矩阵、fixtures 与该包测试。
+
+## 2. 升级与降级/回滚策略
+
+- **滚动升级**：先升级节点二进制；旧节点读取旧/当前记录正常，新节点读取 legacy 记录并按需迁移；超出当前版本的记录不会被新节点猜测，也不会被旧节点覆盖。
+- **状态迁移**：`remilia state migrate` 在写入目标前检查源/目标 schema；遇到未来/损坏记录返回 `*schema.Error`，源/目标均不被修改。迁移本身按原始字节复制，读取方负责惰性升级。
+- **备份/恢复**：`remilia backup create` 不丢弃不兼容记录，而是在 manifest `state_schema_issues[]` 和 stderr 警告中报告；`verify`/`decode`/`restore` 对任何未来/损坏状态记录 fail closed，且 restore 不写目标。恢复前请升级二进制或修复/移出问题记录。
+- **插件更新/回滚**：`plugin update` 拒绝目标 manifest 声明更低 `state_schema_version` 的降级；`plugin rollback` 在主动记录的当前 runtime state schema 高于目标快照时返回 `ErrRuntimeStateIncompatible`，不修改活动版本/配置/lockfile。同 schema 的升级/回滚不受影响。
+- **插件回滚后恢复**：目标快照保存 `state_schema_version`、artifact、manifest、配置和 lockfile；若插件已按新 schema 写过磁盘状态，旧版本二进制不得直接读取，必须恢复兼容状态或使用显式迁移。
+
+## 3. 插件/resource 兼容契约
+
+- `Manifest.APIVersion` 与 `plugin.APIVersion`（`"v2"`）必须严格相等；`Manifest.Validate` 与 `Registry.Register` 对所有 source 一致执行，WASM loader、pkgmgr 索引 manifest 与 harness 加载器复用同一常量/校验。
+- `Manifest.StateSchemaVersion` 是插件运行时状态的目标版本：`0` 表示未版本化遗留插件（保持旧 `Context.State` 行为）；`>0` 时插件记录采用 JSON 对象 + 整数 `schema_version`，并通过 `Descriptor.MigrateState` 迁移旧记录。pkgmgr 将 `state_schema_version` 写入签名 manifest、`external_plugins` 与包状态记录，保证签名哈希与运行期重建一致。
+- 状态 namespace 拥有权（#650）：内置/核心 namespace 保留，插件必须声明拥有的 namespace；native/builtin/WASM 的 `Context.State` 都经拥有权视图访问，跨插件/核心访问返回 `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied` 审计；备份恢复校验 `wasm/<account>/<plugin>` 与 `plugin/<plugin>` 作用域。
+
+## 4. 弃用策略与保留兼容清单（#653）
+
+### 4.1 弃用配置告警与移除窗口
+
+| 旧键/别名 | 新键 | 当前行为 | 告警位置 | 最早移除版本 |
+|---|---|---|---|---|
+| `plugins.lang` | `plugins.i18n` | 仍归一化到 `i18n`（显式 `i18n` 字段优先） | `--check`、`doctor`（config 检查摘要与 `deprecation_warnings` 详情）、启动日志、热加载 accept 日志；每条配置各告警一次，不打印配置值 | `remilia v2.9.0`（`app.DeprecatedPluginsLangRemoval`） |
+| `admin.token`（单 token） | `admin.tokens` 命名规则（`owner` 等） | 仍等价于名字为 `admin` 的 owner 规则 | 同上；`admin.tokens` 不告警 | `remilia v2.9.0`（`app.DeprecatedAdminTokenRemoval`） |
+
+告警常量与生成逻辑在 `internal/app/config.go`（`Config.DeprecationWarnings`/`DeprecationWarningLines`/`WriteDeprecationWarnings`/`LogDeprecationWarnings`）；`configdiff` 忽略内部 `deprecations` 字段，避免把告警状态误判为配置变化。测试：`internal/app/deprecations_653_test.go`、`cmd/remilia/deprecations_653_test.go`。
+
+### 4.2 仍保留的兼容路径（带 owner/移除条件）
+
+| 兼容路径 | 保留原因 | Owner | 移除条件 |
+|---|---|---|---|
+| `secret/backup` 包 | 生产 `cmd/remilia/state_reencrypt.go` 的旧备份重加密路径仍使用；生产新建/校验/恢复统一走 `backup` 包（`.rbk`） | distribution / security | 旧 `secret/backup` 文件格式确认无人使用，且 `state reencrypt` 迁移路径移除时；需保留 `backup.ReencryptFile` 覆盖 |
+| `SourceProcess` 拒绝 + `IsolationProcess` 常量 | `plugin.lock`/信任校验与旧 manifest 解析兼容；v2 运行时明确拒绝 (`process runtime not implemented (use wasm)`) | plugin / trust | v2 不再接受旧 manifest/锁文件前保持；由 `plugin/manifest_test.go` 覆盖 |
+| `cmd/remilia-import` v1 数据导入 | v1→v2 一次性迁移工具 | distribution / migration | v1 迁移窗口结束后另行公告移除 |
+| 旧 dedup key golden 与 `AllowLegacyPlaintext` 读取策略 | 历史数据/明文状态读取兼容；新写入始终使用当前格式/加密 | state / security | 历史 dedup 数据过保留期且所有账号完成密文重加密后；由现有状态测试覆盖 |
+| `plugin.APIVersion` 仅 `"v2"` | v2 明确不支持 v1 插件 API；拒绝而非协商 | plugin | 未来 v3 API 通过新 major 发布时 |
+
+已删除：无生产调用者的 `internal/app/secrets_backup.go`（`CreateStateBackup`/`RestoreStateBackup`）、`secret/backup.Snapshot/Restore` 以及未使用的 `state.ErrCASMismatch`；由此消除 `secret <-> state` 环。备份当前格式与恢复说明见 [BACKUP.md](../04-operations/BACKUP.md) 与 [SECRETS.md](../04-operations/SECRETS.md)。
+
+## 5. 相关文档
+
+- [v2 架构约束](architecture.md)
+- [v2 插件开发指南](plugin-development.md)、[v2 插件 API](plugin-api.md)
+- [v2 迁移手册](../02-user-guides/V2_MIGRATION.md)、[快速开始](getting-started.md)
+- [WASM 运行时](../06-plugins/WASM_RUNTIME.md)、[插件包管理器](../06-plugins/PACKAGE_MANAGER.md)
+- [故障排查](../02-user-guides/V2_TROUBLESHOOTING.md)

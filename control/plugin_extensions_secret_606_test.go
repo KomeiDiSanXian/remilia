@@ -1,5 +1,7 @@
 package control
 
+// 回归 #671：并发配置重载期间控制面插件健康/就绪/列表/指标必须使用一致密钥快照脱敏。
+
 // 回归 #606：ConfigSchema 声明的非 Marker 键 secret 必须进入 Extensions.Secrets，
 // 并从插件健康、Prometheus 指标 labels/help、admin 路由响应/头、/readyz 等控制面
 // 输出中脱敏；普通非 secret 配置保持可见。

@@ -2,7 +2,6 @@ package secret_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/secret"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/contract"
 )
@@ -172,7 +172,9 @@ func TestProviderContractSuite(t *testing.T) {
 				if item.expires != nil {
 					resp["expires_at"] = item.expires.UTC().Format(time.RFC3339)
 				}
-				_ = json.NewEncoder(w).Encode(resp)
+				if raw, err := jsonx.Marshal(resp); err == nil {
+					_, _ = w.Write(append(raw, '\n'))
+				}
 			}))
 			t.Cleanup(srv.Close)
 			provider, err := secret.NewVaultProvider(secret.VaultConfig{

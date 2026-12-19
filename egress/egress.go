@@ -35,6 +35,9 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
+// ErrUnsupportedSchema 表示 Envelope 的 schema 版本缺失或高于当前支持版本（#652）。
+var ErrUnsupportedSchema = errors.New("egress: unsupported schema")
+
 // SchemaVersion 是 Envelope 的 wire schema 版本；只增不改。
 const SchemaVersion uint32 = 1
 
@@ -97,7 +100,7 @@ func (e Envelope) AccountRef() identity.AccountRef {
 // Validate 校验信封的最小必要字段与 schema 版本。
 func (e Envelope) Validate() error {
 	if e.Schema == 0 || e.Schema > SchemaVersion {
-		return fmt.Errorf("egress: unsupported schema %d (current %d)", e.Schema, SchemaVersion)
+		return fmt.Errorf("%w %d (current %d)", ErrUnsupportedSchema, e.Schema, SchemaVersion)
 	}
 	for name, value := range map[string]string{
 		"id":       e.ID,
@@ -384,12 +387,16 @@ type Subscription struct {
 
 // Config 是出口配置。
 type Config struct {
-	Enabled       bool
-	QueueSize     int
-	Workers       int
-	DropPolicy    DropPolicy
-	DLQDir        string
-	Subscriptions []Subscription
+	Enabled    bool
+	QueueSize  int
+	Workers    int
+	DropPolicy DropPolicy
+	DLQDir     string
+	// DLQRetention 是 egress JSONL 死信的保留/轮转策略；零值使用有界默认值。
+	DLQRetention RetentionPolicy
+	// DLQMaxListRecords 限制 API/CLI 列表的最大记录数；<=0 使用默认 10000。
+	DLQMaxListRecords int
+	Subscriptions     []Subscription
 }
 
 // normalize 填充默认值；不修改调用方的切片。
@@ -631,7 +638,10 @@ func New(cfg Config, opts ...Option) (*Dispatcher, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	dlq, err := OpenDLQ(cfg.DLQDir)
+	dlq, err := OpenDLQWithOptions(cfg.DLQDir, DLQOptions{
+		Retention:      cfg.DLQRetention,
+		MaxListRecords: cfg.DLQMaxListRecords,
+	})
 	if err != nil {
 		return nil, err
 	}

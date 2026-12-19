@@ -34,6 +34,28 @@ const (
 	maxMediaErrorBodyBytes      = 4 << 10
 )
 
+// MediaHTTPStatusError 是带状态码的 HTTP 媒体下载状态错误。
+//
+// Unwrap 按 4xx 客户端错误 -> ErrMediaInvalid、其余 -> ErrMediaDownload
+// 分类，调用方可以同时通过 errors.As 读取 StatusCode 并保持 typed 判断。
+type MediaHTTPStatusError struct {
+	StatusCode int
+	ClientErr  bool
+}
+
+// Error 实现 error。
+func (e *MediaHTTPStatusError) Error() string {
+	return fmt.Sprintf("http status %d", e.StatusCode)
+}
+
+// Unwrap 返回对应的 typed 媒体错误。
+func (e *MediaHTTPStatusError) Unwrap() error {
+	if e.ClientErr {
+		return ErrMediaInvalid
+	}
+	return ErrMediaDownload
+}
+
 // HTTPMediaDownloadOptions 是适配器调用共享 HTTP 下载器的参数。
 //
 // Client 允许适配器注入自身 TLS/代理/超时策略；Headers 是适配器要求的附加
@@ -126,11 +148,9 @@ func HTTPMediaDownload(ctx context.Context, opts HTTPMediaDownloadOptions) (HTTP
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxMediaErrorBodyBytes))
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
-			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
-			return HTTPMediaPayload{}, fmt.Errorf("%w: http status %d", ErrMediaInvalid, resp.StatusCode)
-		}
-		return HTTPMediaPayload{}, fmt.Errorf("%w: http status %d", ErrMediaDownload, resp.StatusCode)
+		clientErr := resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests
+		return HTTPMediaPayload{}, &MediaHTTPStatusError{StatusCode: resp.StatusCode, ClientErr: clientErr}
 	}
 	if resp.ContentLength > limit {
 		return HTTPMediaPayload{}, fmt.Errorf("%w", ErrMediaTooLarge)

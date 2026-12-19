@@ -41,7 +41,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -93,7 +92,7 @@ type Config struct {
 	PingInterval time.Duration
 	// MediaCache 可选（#238）；非 nil 时 UploadMedia 与发送路径按
 	// (platform, account, sha256) 复用素材上传结果，相同图片只上传一次。
-	MediaCache *mediacache.Cache
+	MediaCache transport.MediaUploadCache
 	// Spool 是入站持久化队列；webhook 模式非 nil 时必须在回 200 前 Append（#349）。
 	Spool spool.Spool
 }

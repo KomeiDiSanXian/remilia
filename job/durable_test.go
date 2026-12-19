@@ -261,16 +261,26 @@ func TestJobDurableCorruptStateIsolatedParity(t *testing.T) {
 				t.Fatalf("%s Run placeholder err = %v, want ErrNotFound", env.name, err)
 			}
 		}
-		if err := m.Register(Spec{ID: "broken"}, func(context.Context) error { return nil }); err != nil {
-			t.Fatalf("%s overwrite corrupt: %v", env.name, err)
-		}
-		raw, err := env.reopen().Get(context.Background(), "jobs", "job/broken")
+		corruptRaw, err := env.reopen().Get(context.Background(), "jobs", "job/broken")
 		if err != nil {
-			t.Fatalf("%s read repaired: %v", env.name, err)
+			t.Fatalf("%s read corrupt: %v", env.name, err)
 		}
-		var rec persistedJob
-		if err := jsonx.Unmarshal(raw, &rec); err != nil || rec.Spec.ID != "broken" || rec.SchemaVersion != jobSchemaVersion {
-			t.Fatalf("%s repaired record = %+v err=%v", env.name, rec, err)
+		if err := m.Register(Spec{ID: "broken"}, func(context.Context) error { return nil }); !errors.Is(err, ErrRecordCorrupt) {
+			t.Fatalf("%s overwrite corrupt err = %v, want ErrRecordCorrupt", env.name, err)
+		}
+		if raw, err := env.reopen().Get(context.Background(), "jobs", "job/broken"); err != nil || string(raw) != string(corruptRaw) {
+			t.Fatalf("%s corrupt record changed = (%q, %v), want preserved", env.name, raw, err)
+		}
+		futureID := "future"
+		futureRaw := []byte(`{"schema_version":99,"spec":{"id":"future"}}`)
+		if err := m.dur.store.Put(context.Background(), "jobs", "job/"+futureID, futureRaw); err != nil {
+			t.Fatalf("%s Put future: %v", env.name, err)
+		}
+		if err := m.Register(Spec{ID: futureID}, func(context.Context) error { return nil }); !errors.Is(err, ErrRecordIncompatible) {
+			t.Fatalf("%s future record err = %v, want ErrRecordIncompatible", env.name, err)
+		}
+		if raw, err := m.dur.store.Get(context.Background(), "jobs", "job/"+futureID); err != nil || string(raw) != string(futureRaw) {
+			t.Fatalf("%s future record changed = (%q, %v), want preserved", env.name, raw, err)
 		}
 		if err := m.Register(Spec{ID: "good"}, func(context.Context) error { return nil }); err != nil {
 			t.Fatalf("%s re-register good: %v", env.name, err)

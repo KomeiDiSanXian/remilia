@@ -55,12 +55,13 @@ func (c *Config) RegisterExternalPlugins(registry *plugin.Registry, logger *slog
 			return fmt.Errorf("config: external_plugins[%d] (%s): %w", i, name, capErr)
 		}
 		manifest := pkgmgr.RuntimeManifest(pkgmgr.ExternalPlugin{
-			Name:         name,
-			Path:         path,
-			Version:      ep.Version,
-			Scope:        ep.Scope,
-			Events:       ep.Events,
-			Capabilities: ep.Capabilities,
+			Name:               name,
+			Path:               path,
+			Version:            ep.Version,
+			Scope:              ep.Scope,
+			Events:             ep.Events,
+			Capabilities:       ep.Capabilities,
+			StateSchemaVersion: ep.StateSchemaVersion,
 		})
 		manifest.Capabilities = caps
 		kinds, err := wasm.ParseEventKinds(ep.Events)
@@ -176,6 +177,9 @@ func (c *Config) validateExternalPlugins() error {
 		}
 		if _, dup := seen[name]; dup {
 			return fmt.Errorf("config: external_plugins[%d]: duplicate plugin name %q", i, name)
+		}
+		if ep.StateSchemaVersion < 0 {
+			return fmt.Errorf("config: external_plugins[%d] (%s): state_schema_version must be >= 0", i, name)
 		}
 		seen[name] = struct{}{}
 		switch scope := plugin.Scope(strings.TrimSpace(ep.Scope)); scope {

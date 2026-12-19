@@ -2,14 +2,12 @@ package backup_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/secret/backup"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
-	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 func makeRing(t *testing.T, active string, keys map[string]byte) *envelope.Keyring {
@@ -102,30 +100,5 @@ func TestBackupLegacyPlaintextAndKeyRotation(t *testing.T) {
 	}
 	if got, err := backup.Decode(bytes.NewReader(oldBuf.Bytes()), "backup:t/p/a", ring, false); err != nil || len(got) != 1 {
 		t.Fatalf("old-key decode under rotation = (%+v, %v)", got, err)
-	}
-}
-
-func TestBackupSnapshotRestoreWithStateStore(t *testing.T) {
-	ctx := context.Background()
-	src := state.NewMemory()
-	if err := src.Put(ctx, "ns", "k1", []byte("value-1")); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-	if err := src.Put(ctx, "ns", "k2", []byte("value-2")); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-	records, err := backup.Snapshot(ctx, src, []string{"ns"})
-	if err != nil || len(records) != 2 {
-		t.Fatalf("Snapshot = (%d, %v)", len(records), err)
-	}
-	dst := state.NewMemory()
-	if err := backup.Restore(ctx, dst, records); err != nil {
-		t.Fatalf("Restore: %v", err)
-	}
-	for key, want := range map[string]string{"k1": "value-1", "k2": "value-2"} {
-		got, err := dst.Get(ctx, "ns", key)
-		if err != nil || string(got) != want {
-			t.Fatalf("restored Get(%s) = (%q, %v)", key, got, err)
-		}
 	}
 }

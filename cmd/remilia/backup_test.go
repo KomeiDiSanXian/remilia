@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/backup"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/lease/filelease"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
@@ -90,7 +90,7 @@ func TestRemiliaBackupCreateVerifyRestoreComponentsRoundTrip(t *testing.T) {
 	code, out, errOut = execBackupCLI(t, ctx, "backup", "verify", "--archive", archive, "--config", srcCfgPath, "--json")
 	assertCode(t, code, 0, out, errOut)
 	var report backup.VerifyReport
-	if err := json.Unmarshal([]byte(out), &report); err != nil {
+	if err := jsonx.Unmarshal([]byte(out), &report); err != nil {
 		t.Fatalf("decode verify JSON: %v\n%s", err, out)
 	}
 	if report.Manifest.SchemaVersion != backup.SchemaVersion || len(report.Components) != len(manifest.Components) {
@@ -530,7 +530,7 @@ func TestRemiliaBackupRestoreDryRunNonEmptyOverwriteAuditAndDoctor(t *testing.T)
 	if len(lines) == 0 {
 		t.Fatal("audit file empty")
 	}
-	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &auditEvent); err != nil {
+	if err := jsonx.Unmarshal([]byte(lines[len(lines)-1]), &auditEvent); err != nil {
 		t.Fatalf("decode audit event: %v\n%s", err, lines[len(lines)-1])
 	}
 	if auditEvent.Action != "backup.restore.overwrite" || auditEvent.Result != control.AuditResultSuccess || auditEvent.Account.Key() != acct {
@@ -739,7 +739,7 @@ func TestRemiliaBackupCancellationCorruptRestoreAndInterruptedJournalRecovery(t 
 		"old":        oldDir,
 		"had_target": true,
 	}
-	journalRaw, _ := json.Marshal(journal)
+	journalRaw, _ := jsonx.Marshal(journal)
 	if err := os.WriteFile(filepath.Join(crashRoot, ".account-0-state.remilia-replace.json"), journalRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}

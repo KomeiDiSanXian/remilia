@@ -2,7 +2,8 @@ package milky
 
 // media.go 实现 Milky 入站媒体下载（#433、#557）。
 //
-// 事件段通常携带 temp_url（临时资源链接）或 resource_id：
+// 共享 HTTP 策略由 transport.HTTPMediaDownload 统一提供（#628 与 media.Fetcher
+// 共用同一加固策略）；事件段通常携带 temp_url（临时资源链接）或 resource_id：
 //   - temp_url 为 http(s) 时直接按共享 HTTP 策略下载，不向第三方 CDN 发送
 //     access token；
 //   - resource_id（或请求 MediaID）通过 get_resource_temp_url API 换取临时 URL

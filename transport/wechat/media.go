@@ -21,7 +21,6 @@ import (
 	"strings"
 	"time"
 
-	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -98,27 +97,16 @@ func (a *Adapter) uploadMediaCached(ctx context.Context, kind, filename string, 
 	if filename == "" {
 		filename = "file"
 	}
-	if a.cfg.MediaCache == nil {
+	if !transport.MediaUploadCacheAvailable(a.cfg.MediaCache) {
 		return a.uploadMediaRaw(ctx, kind, filename, data)
 	}
 	scope := kind + "\x00" + filename
-	wrapper, err := mediacache.NewUploader(mediacache.UploaderConfig{
-		Store: a.cfg.MediaCache.Store,
-		Cache: a.cfg.MediaCache.Uploads,
-		Uploader: mediacache.UploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
-			return a.uploadMediaRaw(ctx, kind, filename, m.Data)
-		}),
-		CacheMeta: func(string, transport.Media) mediacache.UploadCacheMeta {
-			return mediacache.UploadCacheMeta{Scope: scope, Kind: kind, Name: filename}
-		},
-	})
-	if err != nil {
-		return "", err
-	}
-	return wrapper.Upload(ctx, a.cfg.Account.Platform, a.cfg.Account.Account, transport.Media{
+	return a.cfg.MediaCache.UploadCached(ctx, a.cfg.Account.Platform, a.cfg.Account.Account, transport.Media{
 		Data: data,
 		Name: filename,
-	})
+	}, scope, kind, filename, transport.MediaUploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
+		return a.uploadMediaRaw(ctx, kind, filename, m.Data)
+	}))
 }
 
 func normalizeUploadKind(kind string) string {

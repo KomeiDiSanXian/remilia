@@ -14,7 +14,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 var (
@@ -281,6 +284,12 @@ func keyLengthOK(n int) (int, bool) {
 type Cache struct {
 	Store   Store
 	Uploads *UploadCache
+
+	// #628：同一个 Cache 复用一个 InboundDownloader，保证跨调用并发去重，
+	// 不再每次 DownloadInbound 创建一次性包装器。
+	inboundMu         sync.Mutex
+	inboundDownloader transport.MediaDownloader
+	inbound           *InboundDownloader
 }
 
 // NewCache 在同一个目录打开内容缓存与上传缓存。

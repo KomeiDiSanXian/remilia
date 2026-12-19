@@ -266,14 +266,14 @@ func TestReloadWithoutHookPreservesStateStore(t *testing.T) {
 	if setups.Load() != 2 {
 		t.Fatalf("setups = %d, want 2", setups.Load())
 	}
-	if raw, err := store.Get(ctx, "stateful", "count"); err != nil || string(raw) != "2" {
+	if raw, err := store.Get(ctx, "plugin/stateful/stateful", "count"); err != nil || string(raw) != "2" {
 		t.Fatalf("state after reload = %q/%v, want 2", raw, err)
 	}
 	// Disable + Enable 同样保留 state.Store：Setup 读到 2 并写回 3，而不是从 0 重来。
 	if err := h.DisablePlugin(ctx, "stateful"); err != nil {
 		t.Fatalf("DisablePlugin: %v", err)
 	}
-	if raw, err := store.Get(ctx, "stateful", "count"); err != nil || string(raw) != "2" {
+	if raw, err := store.Get(ctx, "plugin/stateful/stateful", "count"); err != nil || string(raw) != "2" {
 		t.Fatalf("state after disable = %q/%v, want 2", raw, err)
 	}
 	if err := h.EnablePlugin(ctx, "stateful"); err != nil {
@@ -282,7 +282,7 @@ func TestReloadWithoutHookPreservesStateStore(t *testing.T) {
 	if got := setups.Load(); got != 3 {
 		t.Fatalf("setups after enable = %d, want 3", got)
 	}
-	if raw, err := store.Get(ctx, "stateful", "count"); err != nil || string(raw) != "3" {
+	if raw, err := store.Get(ctx, "plugin/stateful/stateful", "count"); err != nil || string(raw) != "3" {
 		t.Fatalf("state after enable = %q/%v, want 3", raw, err)
 	}
 }

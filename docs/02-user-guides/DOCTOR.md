@@ -44,8 +44,8 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 
 | 名称 | 默认执行 | `--online` | 说明 |
 |---|---|---|---|
-| `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail |
-| `data-dir` | 是 | 是 | 只探测已存在的 state/spool/outbox/dlq/lease 目录：在其中创建并删除 `.doctor-*` 探针文件验证可写；缺失目录不创建，按未初始化/不可用报告 |
+| `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail；同时复核规范化监听地址冲突（账号/admin/独立 pprof/启用 connector）、per-account spool/outbox/state 目录重叠与 `ha.mode: node` + file outbox，并记录显式 unsafe opt-in（`ha.allow_unsafe_shared_dirs`/`ha.outbox.allow_unsafe_file`）豁免详情 |
+| `data-dir` | 是 | 是 | 只探测已存在的 state/spool/outbox/dlq/lease 目录：在其中创建并删除 `.doctor-*` 探针文件验证可写；缺失目录不创建，按未初始化/不可用报告；账号目录重叠/嵌套不再静默去重，而是失败并列出双方账号/字段/路径（显式 unsafe opt-in 时记录豁免） |
 | `state-backend` | 是 | 是 | memory 直接通过；file/sqlite 只 `Open` + `List` 诊断 namespace；缺失的 state 路径报告为未初始化（skip）；redis 只 `PING`/`INFO` |
 | `lease-backend` | 是 | 是 | file 目录可写且支持独占锁；redis `PING`；etcd 只读 `Get`；k8s 只检测 in-cluster 标记 |
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |

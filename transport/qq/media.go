@@ -2,11 +2,12 @@ package qq
 
 // media.go 实现 QQ 官方入站附件下载（#433、#557）。
 //
-// QQ 群/单聊/频道消息附件携带平台 URL（multimedia CDN），下载时需要应用
-// access token（Authorization: QQBot <token>）。本方法先获取/复用 access token，
-// 再用共享 HTTPMediaDownload 按适配器 HTTP 客户端与重定向/TLS/大小/总超时策略
-// 下载；token/app secret 与 URL 不出现在错误文本中。QQ 没有按媒体 ID 解析附件
-// 的公开 API，因此仅提供 MediaID 时返回 typed ErrNotSupported。
+// 共享 HTTP 策略由 transport.HTTPMediaDownload 统一提供（#628 与 media.Fetcher
+// 共用同一加固策略）。QQ 群/单聊/频道消息附件携带平台 URL（multimedia CDN），
+// 下载时需要应用 access token（Authorization: QQBot <token>）。本方法先获取/
+// 复用 access token，再用共享 HTTPMediaDownload 按适配器 HTTP 客户端与重定向/
+// TLS/大小/总超时策略下载；token/app secret 与 URL 不出现在错误文本中。QQ 没有
+// 按媒体 ID 解析附件的公开 API，因此仅提供 MediaID 时返回 typed ErrNotSupported。
 
 import (
 	"context"

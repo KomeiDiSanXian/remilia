@@ -32,6 +32,8 @@ func writeImportV2Config(t *testing.T, body string) string {
 }
 
 func importerConfigForAccount(stateBlock, stateDir string) string {
+	spoolDir := stateDir + "-spool"
+	outboxDir := stateDir + "-outbox"
 	return fmt.Sprintf(`version: 1
 node:
   id: import-guard-test
@@ -48,7 +50,7 @@ accounts:
     spool_dir: %s
     outbox_dir: %s
     state_dir: %s
-`, stateBlock, filepath.ToSlash(filepath.Join(stateDir, "spool")), filepath.ToSlash(filepath.Join(stateDir, "outbox")), filepath.ToSlash(stateDir))
+`, stateBlock, filepath.ToSlash(spoolDir), filepath.ToSlash(outboxDir), filepath.ToSlash(stateDir))
 }
 
 // TestImporterRejectsStateDirBackendConflicts647 回归 #647：目录中已有

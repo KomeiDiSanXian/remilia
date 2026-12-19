@@ -13,8 +13,10 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/backup"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"github.com/KomeiDiSanXian/remilia/v2/state/schema"
 )
 
 type backupCreateOptions struct {
@@ -143,6 +145,22 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 	}
 	groups := make(map[string]*groupedRecords)
 	var excluded []backup.ExcludedComponent
+	unknownSeen := make(map[string]struct{})
+	var unknownNamespaces []string
+	var schemaIssues []schema.Issue
+	addSchemaIssue := func(err error) {
+		if schemaErr, ok := errors.AsType[*schema.Error](err); ok {
+			schemaIssues = append(schemaIssues, schemaErr.Issues...)
+		}
+	}
+	addUnknown := func(account, logical string) {
+		item := account + "/" + logical
+		if _, ok := unknownSeen[item]; ok {
+			return
+		}
+		unknownSeen[item] = struct{}{}
+		unknownNamespaces = append(unknownNamespaces, item)
+	}
 	excludedSeen := make(map[string]struct{})
 	addExcluded := func(item backup.ExcludedComponent) {
 		key := item.Account + "\x00" + item.Name + "\x00" + item.Flag
@@ -184,6 +202,13 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 				logical = after
 			}
 			compName, kind := classifyStateNamespace(logical)
+			if !stateNamespaceKnown(logical) {
+				addUnknown(accountKey, logical)
+			}
+			if schemaErr := schema.Check(ns, entry.Key, entry.Value); schemaErr != nil {
+				// 备份保留原始记录并在 manifest/输出报告版本不兼容；不静默丢弃。
+				addSchemaIssue(schemaErr)
+			}
 			if kind == backup.KindRebuildable && !opts.IncludeCache {
 				addExcluded(backup.ExcludedComponent{
 					Name:    compName,
@@ -210,6 +235,19 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 			Flag:   "--include-media",
 		})
 	}
+	// #629：node/cluster 插件状态位于账号作用域之外的保留前缀，不进入账号
+	// 备份组件；明确报告未包含并提示单独备份共享状态后端。
+	nodePrefix, _ := app.PluginStateScopePrefix(plugin.ScopeNode, cfg.Node.ID)
+	addExcluded(backup.ExcludedComponent{
+		Name:    "node-plugin-state",
+		Account: nodePrefix,
+		Reason:  "node/cluster plugin state is stored outside account backup scope; back up or migrate the configured state backend separately",
+	})
+	addExcluded(backup.ExcludedComponent{
+		Name:    "cluster-plugin-state",
+		Account: app.ClusterScopePrefix,
+		Reason:  "node/cluster plugin state is stored outside account backup scope; back up or migrate the configured state backend separately",
+	})
 	sort.Slice(excluded, func(i, j int) bool {
 		if excluded[i].Account != excluded[j].Account {
 			return excluded[i].Account < excluded[j].Account
@@ -268,10 +306,13 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 			},
 		})
 	}
+	sort.Strings(unknownNamespaces)
 	manifest := backup.Manifest{
-		Format:        backup.Format,
-		SchemaVersion: backup.SchemaVersion,
-		CreatedAt:     now,
+		Format:            backup.Format,
+		SchemaVersion:     backup.SchemaVersion,
+		CreatedAt:         now,
+		UnknownNamespaces: unknownNamespaces,
+		StateSchemaIssues: schemaIssues,
 		Tool: backup.ToolInfo{
 			DistributionVersion: resolvedDistributionVersion(),
 			FrameworkVersion:    resolvedFrameworkVersion(),
@@ -310,6 +351,13 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 			scope = "node"
 		}
 		fmt.Fprintf(stdout, "excluded component=%s account=%s reason=%s%s\n", item.Name, scope, item.Reason, flagText)
+	}
+	for _, unknown := range unknownNamespaces {
+		fmt.Fprintf(stdout, "warning: unknown namespace=%s included in default state component\n", unknown)
+	}
+	for _, issue := range schemaIssues {
+		fmt.Fprintf(stdout, "warning: state schema mismatch namespace=%s key=%s schema_version=%d supported=%d reason=%s (%v)\n",
+			issue.Namespace, issue.Key, issue.SchemaVersion, issue.Supported, issue.Reason, issue.Err)
 	}
 	return nil
 }

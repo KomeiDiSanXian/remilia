@@ -117,13 +117,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "updater",
-			Version:     "2.0.0",
-			Description: "自更新：Release 检查、校验、分阶段替换、重启与回滚（/update）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "updater",
+			Version:         "2.0.0",
+			Description:     "自更新：Release 检查、校验、分阶段替换、重启与回滚（/update）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"updater"},
 		},
 		ConfigSchema: []plugin.ConfigField{
 			{Key: "repo", Type: plugin.ConfigTypeString, Default: defaultRepo,

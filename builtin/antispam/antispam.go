@@ -42,13 +42,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "antispam",
-			Version:     "2.0.0",
-			Description: "高频发言检测（撤回 + 提示 + /antispam 开关）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "antispam",
+			Version:         "2.0.0",
+			Description:     "高频发言检测（撤回 + 提示 + /antispam 开关）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"antispam"},
 		},
 		Setup: setup,
 	}

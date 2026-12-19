@@ -146,6 +146,10 @@ type HostConfig struct {
 	// AITools 是可选的共享插件 AI 工具目录（#435）；nil 时 Host 自建，
 	// 也可通过 Services[ServiceAITools] 注入同一实例。
 	AITools *coreai.ToolHub
+	// AIToolCatalogs 是父级 AI 工具目录（例如 node/cluster 共享目录，#631）。
+	// 仅当 AITools/Services 未注入时生效：Host 自建本地目录并只读聚合这些
+	// 父目录，账号本地工具因此保持隔离，同时 node/cluster 工具对账号 AI 可见。
+	AIToolCatalogs []*coreai.ToolHub
 }
 
 // hostRegistrationSeq 为每个 Host 生成进程内唯一的注册分组命名空间。
@@ -267,7 +271,7 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 		}
 	}
 	if aiTools == nil {
-		aiTools = coreai.NewToolHub()
+		aiTools = coreai.NewToolHubWithParents(cfg.AIToolCatalogs...)
 	}
 	h := &Host{
 		cfg:         cfg,
@@ -1388,7 +1392,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Account:         h.cfg.Account,
 		Scope:           h.cfg.Scope,
 		Emitter:         h.cfg.Emitter,
-		State:           h.cfg.State,
+		State:           h.pluginStateStore(name),
 		Engine:          regEngine,
 		Services:        services,
 		FSM:             h.cfg.FSM,

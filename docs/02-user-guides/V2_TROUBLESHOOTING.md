@@ -6,7 +6,7 @@
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
 可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错），
 再用 `remilia doctor --config=config.v2.yaml` 检查目录、后端、凭据与插件依赖
-（见 [启动前自检（doctor）](DOCTOR.md)）。
+（见 [启动前自检（doctor）](DOCTOR.md)）。旧配置键 `plugins.lang`/`admin.token` 仍兼容并会在 `--check`/doctor/启动/热加载输出一次弃用告警，最早 `remilia v2.9.0` 移除，详见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 ## 1. 快速检查
 
@@ -77,6 +77,10 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    每行一条 JSON，含事件与错误）。用 `remilia dlq handlers list --config config.v2.yaml`
    脱敏查看，确认修复后以 `remilia dlq handlers redrive --config config.v2.yaml --id <id> --offline`
    安全重投；详见 [Handler 死信检查与重投](../04-operations/DLQ.md)。
+   文件默认按 `dlq.retention`（256 MiB / 100000 条 / 720h）有界轮转；用
+   `remilia dlq handlers stats|prune` 查看/清理，egress DLQ 用 `remilia-dlq -egress-stats|-egress-prune`
+   及 `-egress-limit`（见 [EGRESS.md](../04-operations/EGRESS.md)）。磁盘告警/写失败会返回错误，
+   不要直接截断运行中的 JSONL；logrotate 使用 `copytruncate` 或仅处理过期归档。
 6. **存储健康/损坏尾**：用 `remilia storage inspect --config config.v2.yaml --json` 只读查看
    WAL/outbox/filestore/sqlite 健康，`--repair` 仅允许在停机/持租约时执行安全恢复；见
    [统一存储检查与修复](../04-operations/STORAGE.md)。
@@ -98,8 +102,22 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
   drain 用 `remilia drain` 或 `POST /api/v1/accounts/{tenant}/{platform}/{account}/drain`，
   步骤见 [账号 drain 与滚动升级](../04-operations/DRAIN.md)。
 - `epoch` 每次接管递增；旧 owner 的下一次 `Renew`/`renewTurn` 失败后停止发送。
+- Redis outbox 为每个账号维护持久 epoch 水位 key `{a:<tenant>/<platform>/<account>}:ob:epoch`
+  （无 TTL，只增不减）：`enqueue`/`requeue`/`claim turn`/`renewTurn`/`finish`/重试状态/
+  dead-letter 都会拒绝低于水位的旧 epoch。即使 TURN key 已释放或 TTL 过期，旧 epoch
+  也不能再 claim 发送；升级旧 keyspace 时首次 claim/enqueue 会从现存 TURN/调用方
+  epoch 初始化水位。只有账号停用并停止所有实例后、整体删除该账号 outbox 前缀时才
+  清理水位 key；不要单独删除 `...:ob:epoch`（否则旧实例可能重新获得发送权）。
 - **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
   的 owner 标识会混淆排障。
+- **监听/目录拓扑校验（#646）**：会实际绑定监听的账号 reverse/webhook、启用的
+  webhook connector、`admin.listen` 与独立的 `observability.pprof.listen` 在规范化后
+  （通配地址/`localhost`/回环别名/端口数值）不得同端口冲突；`pprof.listen` 等于
+  `admin.listen` 时复用 admin mux 允许。不同账号/字段的 `spool_dir`/`outbox_dir`/
+  `state_dir` 不得相同或嵌套（尾斜杠/点段/Windows 大小写按平台规范化）；冲突会在
+  `--check`/启动/`doctor` 失败并点名双方账号、字段与路径。仅在明确接受并发数据
+  损坏风险时可显式设置 `ha.allow_unsafe_shared_dirs: true`（启动与 doctor 会告警/
+  记录豁免）。
 - `mode: node` 使用 Redis lease 必须显式：
   ```yaml
   ha:
@@ -124,10 +142,12 @@ v2 是 **at-least-once**：
 
 1. 确认 gateway/OneBot 侧是否按 `Effect.DedupKey` 去重；没有的话只能接受
    `Send→Mark` 窗口内的重复。
-2. `mode: node` 必须用 `ha.outbox.backend: redis`；`file` 后端在跨机接管时
-   会丢失未发送效果，且 `sent:` 只能用本进程内存。
-3. 不要手工删除 Redis 的 `...:ob:q:*` / `...:ob:e:*`，除非确认对应账号已停；
-   否则可能造成效果丢失或重复。
+2. `mode: node` 默认必须用 `ha.outbox.backend: redis`；`file` 后端在跨机接管时
+   会丢失未发送效果，且 `sent:` 只能用本进程内存，`--check`/启动/doctor 默认拒绝
+   （显式 `ha.outbox.allow_unsafe_file: true` 才放行，启动与 doctor 会告警数据丢失风险）。
+3. 不要手工删除 Redis 的 `...:ob:q:*` / `...:ob:e:*` / `...:ob:turn:*` /
+   `...:ob:epoch`，除非确认对应账号已停；否则可能造成效果丢失、重复或旧 epoch
+   重新取得发送权。账号停用并删除整个 outbox 前缀时水位 key 一并清理即可。
 
 ## 5. Lease / 存储故障
 

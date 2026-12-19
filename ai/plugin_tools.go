@@ -24,6 +24,9 @@ type ToolHub struct {
 	mu     sync.RWMutex
 	owners map[string]*toolHubOwner
 	seq    uint64
+	// parents 是只读的共享目录（例如 node/cluster 工具目录）。子目录（账号
+	// Host）自动聚合并只读访问父目录，同时保持账号本地工具隔离。#631
+	parents []*ToolHub
 }
 
 type toolHubOwner struct {
@@ -37,6 +40,25 @@ type toolHubOwner struct {
 // NewToolHub 创建空的插件工具目录。
 func NewToolHub() *ToolHub {
 	return &ToolHub{owners: make(map[string]*toolHubOwner)}
+}
+
+// NewToolHubWithParents 创建聚合目录：本地注册的工具优先，同时只读聚合
+// parents 中可见的工具（用于账号 Host 发现 node/cluster 插件工具，#631）。
+//
+// parents 在构造时固定去重并忽略 nil；不同账号使用各自的本地目录但可共享
+// 同一个父目录，因此账号本地工具不会跨账号泄漏，node/cluster 工具可被
+// 所有账号的 builtin/ai 发现和执行。
+func NewToolHubWithParents(parents ...*ToolHub) *ToolHub {
+	h := NewToolHub()
+	seen := make(map[*ToolHub]bool, len(parents))
+	for _, parent := range parents {
+		if parent == nil || parent == h || seen[parent] {
+			continue
+		}
+		seen[parent] = true
+		h.parents = append(h.parents, parent)
+	}
+	return h
 }
 
 // PluginToolName 返回插件工具在模型/工具目录中的确定性暴露名：
@@ -100,6 +122,14 @@ func (h *ToolHub) ReplaceOwner(owner string, tools []ToolRegistration) error {
 				h.mu.Unlock()
 				return fmt.Errorf("%w: tool %q already registered by %q", ErrToolConflict, name, key)
 			}
+		}
+	}
+	// 与父目录（node/cluster 共享目录）同名冲突必须确定性拒绝，避免本地与
+	// 跨 scope 工具在不同解析路径下产生不同赢家。
+	for _, name := range names {
+		if h.hasParentToolLocked(name) {
+			h.mu.Unlock()
+			return fmt.Errorf("%w: tool %q already registered in parent catalog", ErrToolConflict, name)
 		}
 	}
 	h.seq++
@@ -170,13 +200,12 @@ func (h *ToolHub) OwnerTools(owner string) []ToolRegistration {
 	return out
 }
 
-// Get 返回工具定义快照。
+// Get 返回工具定义快照（本地优先，然后按父目录顺序聚合）。
 func (h *ToolHub) Get(name string) (Tool, bool) {
 	if h == nil {
 		return Tool{}, false
 	}
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	for _, owner := range h.owners {
 		if owner == nil {
 			continue
@@ -189,7 +218,15 @@ func (h *ToolHub) Get(name string) (Tool, bool) {
 		if len(tool.Schema) > 0 {
 			tool.Schema = append([]byte(nil), tool.Schema...)
 		}
+		h.mu.RUnlock()
 		return tool, true
+	}
+	parents := append([]*ToolHub(nil), h.parents...)
+	h.mu.RUnlock()
+	for _, parent := range parents {
+		if tool, ok := parent.Get(name); ok {
+			return tool, true
+		}
 	}
 	return Tool{}, false
 }
@@ -205,8 +242,9 @@ func (h *ToolHub) List() []Tool {
 	if h == nil {
 		return nil
 	}
+	byName := make(map[string]Tool)
 	h.mu.RLock()
-	out := make([]Tool, 0)
+	parents := append([]*ToolHub(nil), h.parents...)
 	for _, owner := range h.owners {
 		if owner == nil {
 			continue
@@ -216,10 +254,22 @@ func (h *ToolHub) List() []Tool {
 			if len(tool.Schema) > 0 {
 				tool.Schema = append([]byte(nil), tool.Schema...)
 			}
-			out = append(out, tool)
+			byName[tool.Name] = tool
 		}
 	}
 	h.mu.RUnlock()
+	for _, parent := range parents {
+		for _, tool := range parent.List() {
+			if _, exists := byName[tool.Name]; exists {
+				continue
+			}
+			byName[tool.Name] = tool
+		}
+	}
+	out := make([]Tool, 0, len(byName))
+	for _, tool := range byName {
+		out = append(out, tool)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -258,8 +308,15 @@ func (h *ToolHub) ExecuteResult(ctx context.Context, name string, args jsonx.Raw
 			break
 		}
 	}
+	parents := append([]*ToolHub(nil), h.parents...)
 	h.mu.RUnlock()
 	if !found {
+		for _, parent := range parents {
+			result, err := parent.ExecuteResult(ctx, name, args, authorizer)
+			if err == nil || !errors.Is(err, ErrToolNotFound) {
+				return result, err
+			}
+		}
 		return ToolResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, name)
 	}
 	if entry.tool.Permission != "" {
@@ -284,6 +341,36 @@ func (h *ToolHub) ExecuteResult(ctx context.Context, name string, args jsonx.Raw
 		return ToolResult{}, fmt.Errorf("%w: %s removed", ErrToolNotFound, name)
 	}
 	return result, nil
+}
+
+// hasParentToolLocked 检查父目录链中是否已存在同名工具；调用方持有 h.mu。
+// 父目录按构造顺序形成无环 DAG，因此锁顺序固定为子 -> 父。
+func (h *ToolHub) hasParentToolLocked(name string) bool {
+	for _, parent := range h.parents {
+		if parent != nil && parent.visibleTool(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *ToolHub) visibleTool(name string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, owner := range h.owners {
+		if owner == nil {
+			continue
+		}
+		if _, ok := owner.tools[name]; ok {
+			return true
+		}
+	}
+	for _, parent := range h.parents {
+		if parent != nil && parent.visibleTool(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *ToolHub) toolCurrent(ownerKey string, gen uint64, name string) bool {

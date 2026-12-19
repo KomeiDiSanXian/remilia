@@ -1,6 +1,6 @@
 // Package transport 定义 v2 的入站连接、编解码与出站发送接口。
 //
-// Source/Codec/Sink 是 AccountRuntime 内部件；插件与 worker 只能看到 effect.Emitter。
+// Source/Codec/Sink 是 runtime.Runtime 内部件；插件与 worker 只能看到 effect.Emitter。
 package transport
 
 import (
@@ -8,42 +8,29 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 )
 
 // Receipt 是一次入口投递的幂等键。
-type Receipt string
+type Receipt = delivery.Receipt
 
 // Cursor 是有序流（polling/WS）的平台游标；webhook 可以为空。
-type Cursor string
+type Cursor = delivery.Cursor
 
 // Pos 是 spool 内部位置，不透明，只由 Spool 实现解释。
 //
 // 它和 Cursor 是两回事：Cursor 属于平台（Telegram offset 等），Pos 属于 spool
 // （WAL seq、Redis Stream ID 等）。
-type Pos string
+type Pos = delivery.Pos
 
 // RawEvent 是平台原始事件与传输头。
-type RawEvent struct {
-	Payload []byte            `json:"payload"`
-	Headers map[string]string `json:"headers,omitempty"`
-}
+type RawEvent = delivery.RawEvent
 
 // Delivery 是 spool 持久化的入口记录。
-type Delivery struct {
-	Receipt Receipt  `json:"receipt"`
-	Seq     uint64   `json:"seq"`
-	Pos     Pos      `json:"pos,omitempty"`
-	Raw     RawEvent `json:"raw"`
-	Cursor  *Cursor  `json:"cursor,omitempty"`
-	// ReceivedAt 是 spool 首次持久化这条记录的墙钟时间（UTC）。
-	//
-	// 它只用于历史回放/审计的时间窗口（#231），不参与去重或排序语义；
-	// 旧版本写入的记录可能为零值。由 Append 在为零时填充。
-	ReceivedAt time.Time `json:"received_at,omitzero"`
-}
+type Delivery = delivery.Delivery
 
 // RawCommand 是平台相关的出站命令。
 type RawCommand struct {
@@ -107,7 +94,7 @@ type CursorCommitter interface {
 	CommitCursor(ctx context.Context, cursor Cursor) error
 }
 
-// Sink 是账号级发送器；只由 gateway/AccountRuntime 持有。
+// Sink 是账号级发送器；只由 gateway/runtime.Runtime 持有。
 type Sink interface {
 	Send(ctx context.Context, cmd RawCommand) (Receipt, error)
 	Limits() RateLimits

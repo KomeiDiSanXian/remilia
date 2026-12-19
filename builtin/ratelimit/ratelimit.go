@@ -137,13 +137,14 @@ func New() *plugin.Descriptor {
 	var instance *Plugin
 	d := &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "ratelimit",
-			Version:     "2.0.0",
-			Description: "按用户/命令限速、自动封禁与 /rl 管理（持久化封禁）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "ratelimit",
+			Version:         "2.0.0",
+			Description:     "按用户/命令限速、自动封禁与 /rl 管理（持久化封禁）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"ratelimit"},
 		},
 		ConfigSchema: []plugin.ConfigField{
 			{Key: "per_minute", Type: plugin.ConfigTypeInt, Default: defaultPerMinute,

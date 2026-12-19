@@ -202,6 +202,12 @@ func TestTokenAndKeyHelpers(t *testing.T) {
 	if got := o.turnKey("chat/1"); got != "{a:t:p:a}:ob:turn:chat/1" {
 		t.Fatalf("turnKey = %q", got)
 	}
+	if got := o.epochKey(); got != "{a:t:p:a}:ob:epoch" {
+		t.Fatalf("epochKey = %q, want persistent account watermark key", got)
+	}
+	if got := (&Outbox{prefix: "{a:t:p:a}:ob:"}).Stats(); got.StaleEpoch != 0 {
+		t.Fatalf("zero Stats = %+v", got)
+	}
 	id1 := defaultInstanceID()
 	id2 := defaultInstanceID()
 	if id1 == "" || id1 == id2 || strings.Contains(id1, "|") {

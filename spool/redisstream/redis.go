@@ -15,10 +15,10 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	deliverywire "github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 var (
@@ -27,8 +27,14 @@ var (
 	// ErrEmptyReceipt 表示 delivery 没有幂等键。
 	ErrEmptyReceipt = errors.New("redisstream: empty receipt")
 	// ErrQuotaExceeded 表示 Stream 已达到配置的最大长度，追加被背压拒绝（#272）。
-	ErrQuotaExceeded = errors.New("redisstream: quota exceeded")
+	ErrQuotaExceeded = redisQuotaError{}
 )
+
+type redisQuotaError struct{}
+
+func (redisQuotaError) Error() string        { return "redisstream: quota exceeded" }
+func (redisQuotaError) QuotaExceeded() bool  { return true }
+func (redisQuotaError) Is(target error) bool { return target == spool.ErrQuotaExceeded }
 
 // appendScript 原子完成 receipt 去重、Seq 分配、XADD 与持久 receipt 索引写入。
 //
@@ -281,7 +287,7 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 func (s *Spool) Account() identity.AccountRef { return s.account }
 
 // Append 原子去重并写入 Stream。
-func (s *Spool) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
+func (s *Spool) Append(ctx context.Context, d deliverywire.Delivery) (spool.Stored, error) {
 	if d.Receipt == "" {
 		return spool.Stored{}, ErrEmptyReceipt
 	}
@@ -312,7 +318,7 @@ func (s *Spool) Append(ctx context.Context, d transport.Delivery) (spool.Stored,
 	} else {
 		s.appended.Add(1)
 	}
-	return spool.Stored{Receipt: d.Receipt, Seq: seq, Pos: transport.Pos(pos)}, nil
+	return spool.Stored{Receipt: d.Receipt, Seq: seq, Pos: deliverywire.Pos(pos)}, nil
 }
 
 func parseAppendResult(res []any) (bool, uint64, string, error) {
@@ -326,7 +332,7 @@ func parseAppendResult(res []any) (bool, uint64, string, error) {
 }
 
 // Read 返回 Pos 之后的记录。
-func (s *Spool) Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error) {
+func (s *Spool) Read(ctx context.Context, from deliverywire.Pos) ([]deliverywire.Delivery, error) {
 	start := "-"
 	if from != "" {
 		start = "(" + string(from)
@@ -335,7 +341,7 @@ func (s *Spool) Read(ctx context.Context, from transport.Pos) ([]transport.Deliv
 	if err != nil {
 		return nil, fmt.Errorf("redisstream: read: %w", err)
 	}
-	out := make([]transport.Delivery, 0, len(msgs))
+	out := make([]deliverywire.Delivery, 0, len(msgs))
 	for _, msg := range msgs {
 		d, err := decodeMessage(msg)
 		if err != nil {
@@ -351,7 +357,7 @@ func (s *Spool) Read(ctx context.Context, from transport.Pos) ([]transport.Deliv
 // #272：Commit 不依赖带 TTL 的 dedup key。dedup 过期后依次回退到持久 receipt
 // 索引和 Stream 内查找；已提交/已裁剪/不存在的 receipt 视为幂等 no-op，
 // 避免 poison 记录在每次重启时无限重放。
-func (s *Spool) Commit(ctx context.Context, receipt transport.Receipt) error {
+func (s *Spool) Commit(ctx context.Context, receipt deliverywire.Receipt) error {
 	if receipt == "" {
 		return ErrEmptyReceipt
 	}
@@ -376,7 +382,7 @@ func (s *Spool) Commit(ctx context.Context, receipt transport.Receipt) error {
 }
 
 // lookupReceiptLocked 返回 receipt 对应的 Stream ID：dedup → 持久索引 → Stream 扫描。
-func (s *Spool) lookupReceiptLocked(ctx context.Context, receipt transport.Receipt) (string, error) {
+func (s *Spool) lookupReceiptLocked(ctx context.Context, receipt deliverywire.Receipt) (string, error) {
 	raw, err := s.client.Get(ctx, s.dedupKey+string(receipt)).Result()
 	if err == nil {
 		return parseDedupID(raw)
@@ -405,7 +411,7 @@ func parseDedupID(raw string) (string, error) {
 }
 
 // scanReceipt 在 commit 水位之后查找 receipt；只用于 dedup/ridx 都缺失的兼容路径。
-func (s *Spool) scanReceipt(ctx context.Context, receipt transport.Receipt) (string, error) {
+func (s *Spool) scanReceipt(ctx context.Context, receipt deliverywire.Receipt) (string, error) {
 	current, err := s.client.Get(ctx, s.commitKey).Result()
 	if errors.Is(err, redis.Nil) {
 		current = "0-0"
@@ -468,12 +474,12 @@ func historyEnd(to time.Time) string {
 // 而不是直接依赖 Stream ID 的毫秒边界：XRANGE 先用 from-1ms / to+1ms 的
 // 宽松边界扫描，再在解码后精确过滤。这样既不会漏掉边界记录，也不会把
 // 服务器/应用时钟差 1ms 的记录错误排除。
-func (s *Spool) History(ctx context.Context, from, to time.Time) ([]transport.Delivery, error) {
+func (s *Spool) History(ctx context.Context, from, to time.Time) ([]deliverywire.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	start, end := historyStart(from), historyEnd(to)
-	var out []transport.Delivery
+	var out []deliverywire.Delivery
 	cursor := start
 	for {
 		msgs, err := s.client.XRangeN(ctx, s.streamKey, cursor, end, s.replayBatch).Result()
@@ -506,14 +512,14 @@ func (s *Spool) History(ctx context.Context, from, to time.Time) ([]transport.De
 }
 
 // Replay 返回 commit 之后、且不在 done 中的记录。
-func (s *Spool) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
+func (s *Spool) Replay(ctx context.Context) (<-chan deliverywire.Delivery, error) {
 	current, err := s.client.Get(ctx, s.commitKey).Result()
 	if errors.Is(err, redis.Nil) {
 		current = "0-0"
 	} else if err != nil {
 		return nil, fmt.Errorf("redisstream: read commit: %w", err)
 	}
-	var pending []transport.Delivery
+	var pending []deliverywire.Delivery
 	start := "(" + current
 	for {
 		msgs, err := s.client.XRangeN(ctx, s.streamKey, start, "+", s.replayBatch).Result()
@@ -542,7 +548,7 @@ func (s *Spool) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
 			break
 		}
 	}
-	ch := make(chan transport.Delivery, len(pending))
+	ch := make(chan deliverywire.Delivery, len(pending))
 	go func() {
 		defer close(ch)
 		for _, d := range pending {
@@ -605,26 +611,26 @@ func (s *Spool) Close() error {
 	return nil
 }
 
-func decodeMessage(msg redis.XMessage) (transport.Delivery, error) {
+func decodeMessage(msg redis.XMessage) (deliverywire.Delivery, error) {
 	raw, ok := msg.Values["payload"]
 	if !ok {
-		return transport.Delivery{}, fmt.Errorf("redisstream: message %s missing payload", msg.ID)
+		return deliverywire.Delivery{}, fmt.Errorf("redisstream: message %s missing payload", msg.ID)
 	}
 	payload, ok := raw.(string)
 	if !ok {
-		return transport.Delivery{}, fmt.Errorf("redisstream: message %s payload is %T", msg.ID, raw)
+		return deliverywire.Delivery{}, fmt.Errorf("redisstream: message %s payload is %T", msg.ID, raw)
 	}
-	var d transport.Delivery
+	var d deliverywire.Delivery
 	if err := jsonx.Unmarshal([]byte(payload), &d); err != nil {
-		return transport.Delivery{}, fmt.Errorf("redisstream: decode message %s: %w", msg.ID, err)
+		return deliverywire.Delivery{}, fmt.Errorf("redisstream: decode message %s: %w", msg.ID, err)
 	}
 	if receipt, ok := msg.Values["receipt"].(string); ok && receipt != "" {
-		d.Receipt = transport.Receipt(receipt)
+		d.Receipt = deliverywire.Receipt(receipt)
 	}
 	if seq, ok := msg.Values["seq"]; ok {
 		d.Seq, _ = strconv.ParseUint(fmt.Sprint(seq), 10, 64)
 	}
-	d.Pos = transport.Pos(msg.ID)
+	d.Pos = deliverywire.Pos(msg.ID)
 	if d.ReceivedAt.IsZero() {
 		// #231：Stream ID 的毫秒部分就是记录进入 spool 的墙钟时间；旧消息
 		// 没写 received_at 时用它近似，保证历史窗口可用。

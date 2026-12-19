@@ -25,13 +25,14 @@ import (
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "interactions",
-			Version:     "2.1.0",
-			Description: "按钮回调 token 路由（#235）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "interactions",
+			Version:         "2.1.0",
+			Description:     "按钮回调 token 路由（#235）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"interaction"},
 		},
 		Setup:    setup,
 		Teardown: teardown,

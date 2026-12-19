@@ -54,6 +54,10 @@ func runDLQCommandContext(ctx context.Context, args []string, stdout, stderr io.
 			return runHandlerDLQList(ctx, args[2:], stdout, stderr)
 		case "redrive":
 			return runHandlerDLQRedrive(ctx, args[2:], stdout, stderr)
+		case "stats":
+			return runHandlerDLQStats(ctx, args[2:], stdout, stderr)
+		case "prune":
+			return runHandlerDLQPrune(ctx, args[2:], stdout, stderr)
 		case "-h", "--help", "help":
 			printHandlerDLQUsage(stdout)
 			return dlqExitOK
@@ -79,6 +83,10 @@ func printDLQUsage(w io.Writer) {
 	fmt.Fprintln(w, "  remilia dlq handlers redrive --config path [--account tenant/platform/account] [--file handler.jsonl]")
 	fmt.Fprintln(w, "                                 (--id record-id ... | --since time | --until time) [--kind kind] [--error text]")
 	fmt.Fprintln(w, "                                 [--dry-run] [--json] [--offline | --lease-protected] [--audit-path path]")
+	fmt.Fprintln(w, "  remilia dlq handlers stats --config path [--account tenant/platform/account] [--file handler.jsonl] [--json]")
+	fmt.Fprintln(w, "  remilia dlq handlers prune --config path [--account tenant/platform/account] [--file handler.jsonl]")
+	fmt.Fprintln(w, "                                 [--max-bytes n] [--max-records n] [--max-age duration] [--archive-dir dir]")
+	fmt.Fprintln(w, "                                 [--max-archives n] [--disabled] [--json]")
 }
 
 func printHandlerDLQUsage(w io.Writer) {

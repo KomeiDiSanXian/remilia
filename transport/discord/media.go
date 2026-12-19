@@ -2,10 +2,11 @@ package discord
 
 // media.go 实现 Discord 入站媒体下载（#433、#557）。
 //
-// Discord 事件附件携带签名 CDN URL（url/proxy_url），平台不需要额外鉴权头即可
-// 下载；本方法复用适配器的 HTTP 客户端与共享 HTTPMediaDownload 策略（http/https、
-// 重定向降级/跨主机剥离敏感头、TLS>=1.2、有界读取与总超时），错误文本脱敏 bot
-// token，不把 token 发送给附件地址。
+// 共享 HTTP 策略由 transport.HTTPMediaDownload 统一提供（#628 与 media.Fetcher
+// 共用同一加固策略）。Discord 事件附件携带签名 CDN URL（url/proxy_url），平台
+// 不需要额外鉴权头即可下载；本方法复用适配器的 HTTP 客户端与共享
+// HTTPMediaDownload 策略（http/https、重定向降级/跨主机剥离敏感头、TLS>=1.2、
+// 有界读取与总超时），错误文本脱敏 bot token，不把 token 发送给附件地址。
 
 import (
 	"context"

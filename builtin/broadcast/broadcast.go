@@ -41,13 +41,14 @@ type chatRecord struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        "broadcast",
-			Version:     "2.0.0",
-			Description: "记录活跃会话并支持 /broadcast 群发",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            "broadcast",
+			Version:         "2.0.0",
+			Description:     "记录活跃会话并支持 /broadcast 群发",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"broadcast"},
 		},
 		Setup: setup,
 	}

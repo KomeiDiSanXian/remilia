@@ -157,13 +157,14 @@ type Plugin struct {
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
 		Manifest: plugin.Manifest{
-			APIVersion:  "v2",
-			Name:        pluginName,
-			Version:     "2.1.0",
-			Description: "自定义命令（变量/别名/冷却 + /cmd 管理 + 持久化）",
-			Scope:       plugin.ScopeAccount,
-			Source:      plugin.SourceBuiltin,
-			Isolation:   plugin.IsolationInProc,
+			APIVersion:      "v2",
+			Name:            pluginName,
+			Version:         "2.1.0",
+			Description:     "自定义命令（变量/别名/冷却 + /cmd 管理 + 持久化）",
+			Scope:           plugin.ScopeAccount,
+			Source:          plugin.SourceBuiltin,
+			Isolation:       plugin.IsolationInProc,
+			StateNamespaces: []string{"customcommands"},
 		},
 		Setup: setup,
 	}

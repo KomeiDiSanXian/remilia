@@ -18,18 +18,18 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // ManifestInfo 是从源码中静态提取的插件 manifest。
 //
-// pluginlint 不链接内置插件，只解析 plugin.Manifest 字面量；Name/Version
+// pluginlint 不链接内置插件，只解析 core.Manifest 字面量；Name/Version
 // 等字段允许引用同包字符串常量。无法静态求值的表达式会报错，避免漂移检查
 // 静默跳过某个插件。
 type ManifestInfo struct {
 	Pos      token.Position
-	Manifest plugin.Manifest
+	Manifest core.Manifest
 }
 
 // LockIssue 是一条供应链检查结果。
@@ -55,7 +55,7 @@ type parsedGoFile struct {
 	file *ast.File
 }
 
-// ScanManifests 递归提取目录下的 plugin.Manifest 字面量。
+// ScanManifests 递归提取目录下的 core.Manifest 字面量。
 func ScanManifests(dir string) ([]ManifestInfo, error) {
 	groups := make(map[string][]parsedGoFile)
 	var jsonManifests []ManifestInfo
@@ -71,7 +71,7 @@ func ScanManifests(dir string) ([]ManifestInfo, error) {
 			return nil
 		}
 		if entry.Name() == "manifest.json" {
-			// #425：外部 WASM 插件项目用 manifest.json 声明 plugin.Manifest，
+			// #425：外部 WASM 插件项目用 manifest.json 声明 core.Manifest，
 			// pluginlint 同样将其纳入静态校验、lockfile 漂移与签名检查。
 			data, readErr := os.ReadFile(path)
 			if readErr != nil {
@@ -84,7 +84,7 @@ func ScanManifests(dir string) ([]ManifestInfo, error) {
 			if _, ok := probe["api_version"]; !ok {
 				return nil
 			}
-			var manifest plugin.Manifest
+			var manifest core.Manifest
 			if unmarshalErr := jsonx.Unmarshal(data, &manifest); unmarshalErr != nil {
 				return fmt.Errorf("%s: parse plugin manifest.json: %w", path, unmarshalErr)
 			}
@@ -173,7 +173,7 @@ func scanFileManifests(file parsedGoFile, consts map[string]string) ([]ManifestI
 		m, err := evalManifest(lit, consts)
 		pos := file.fset.Position(lit.Pos())
 		if err != nil {
-			scanErr = fmt.Errorf("%s: pluginlint: cannot evaluate plugin.Manifest literal: %w", pos, err)
+			scanErr = fmt.Errorf("%s: pluginlint: cannot evaluate core.Manifest literal: %w", pos, err)
 			return false
 		}
 		out = append(out, ManifestInfo{Pos: pos, Manifest: m})
@@ -197,8 +197,8 @@ func isManifestType(expr ast.Expr) bool {
 	}
 }
 
-func evalManifest(lit *ast.CompositeLit, consts map[string]string) (plugin.Manifest, error) {
-	var m plugin.Manifest
+func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifest, error) {
+	var m core.Manifest
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
@@ -235,32 +235,32 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (plugin.Manif
 			}
 		case "Scope":
 			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
-				"ScopeAccount": string(plugin.ScopeAccount),
-				"ScopeNode":    string(plugin.ScopeNode),
-				"ScopeCluster": string(plugin.ScopeCluster),
+				"ScopeAccount": string(core.ScopeAccount),
+				"ScopeNode":    string(core.ScopeNode),
+				"ScopeCluster": string(core.ScopeCluster),
 			})
-			m.Scope = plugin.Scope(value)
+			m.Scope = core.Scope(value)
 			if err != nil {
 				return m, err
 			}
 		case "Source":
 			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
-				"SourceBuiltin": string(plugin.SourceBuiltin),
-				"SourceNative":  string(plugin.SourceNative),
-				"SourceWASM":    string(plugin.SourceWASM),
-				"SourceProcess": string(plugin.SourceProcess),
+				"SourceBuiltin": string(core.SourceBuiltin),
+				"SourceNative":  string(core.SourceNative),
+				"SourceWASM":    string(core.SourceWASM),
+				"SourceProcess": string(core.SourceProcess),
 			})
-			m.Source = plugin.SourceKind(value)
+			m.Source = core.SourceKind(value)
 			if err != nil {
 				return m, err
 			}
 		case "Isolation":
 			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
-				"IsolationInProc":  string(plugin.IsolationInProc),
-				"IsolationSandbox": string(plugin.IsolationSandbox),
-				"IsolationProcess": string(plugin.IsolationProcess),
+				"IsolationInProc":  string(core.IsolationInProc),
+				"IsolationSandbox": string(core.IsolationSandbox),
+				"IsolationProcess": string(core.IsolationProcess),
 			})
-			m.Isolation = plugin.Isolation(value)
+			m.Isolation = core.Isolation(value)
 			if err != nil {
 				return m, err
 			}
@@ -282,6 +282,28 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (plugin.Manif
 			if err != nil {
 				return m, err
 			}
+		case "StateNamespaces":
+			value, err := evalStringSlice(key.Name, kv.Value, consts)
+			m.StateNamespaces = value
+			if err != nil {
+				return m, err
+			}
+		case "RebuildableStateNamespaces":
+			value, err := evalStringSlice(key.Name, kv.Value, consts)
+			m.RebuildableStateNamespaces = value
+			if err != nil {
+				return m, err
+			}
+		case "StateSchemaVersion":
+			if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.INT {
+				value, err := strconv.Atoi(lit.Value)
+				if err != nil {
+					return m, fmt.Errorf("field %s must be an integer literal", key.Name)
+				}
+				m.StateSchemaVersion = value
+				continue
+			}
+			return m, fmt.Errorf("field %s must be an integer literal", key.Name)
 		default:
 			return m, fmt.Errorf("unknown field %q (update tools/pluginlint when the manifest schema changes)", key.Name)
 		}
@@ -320,46 +342,46 @@ func evalEnum(field string, expr ast.Expr, consts map[string]string, values map[
 	return "", fmt.Errorf("field %s must be a plugin.%s constant or a string literal", field, field)
 }
 
-// evalCapabilitySlice 解析 []plugin.Capability 字面量（#424）。
+// evalCapabilitySlice 解析 []core.Capability 字面量（#424）。
 //
-// 元素只能是 plugin.Capability* 常量或字符串字面量；未知能力名由
+// 元素只能是 core.Capability* 常量或字符串字面量；未知能力名由
 // Manifest.Validate 继续拒绝。
-func evalCapabilitySlice(field string, expr ast.Expr, consts map[string]string) ([]plugin.Capability, error) {
+func evalCapabilitySlice(field string, expr ast.Expr, consts map[string]string) ([]core.Capability, error) {
 	if ident, ok := expr.(*ast.Ident); ok && ident.Name == "nil" {
 		return nil, nil
 	}
 	lit, ok := expr.(*ast.CompositeLit)
 	if !ok {
-		return nil, fmt.Errorf("field %s must be a []plugin.Capability literal", field)
+		return nil, fmt.Errorf("field %s must be a []core.Capability literal", field)
 	}
 	known := map[string]string{
-		"CapabilityState":     string(plugin.CapabilityState),
-		"CapabilityConfig":    string(plugin.CapabilityConfig),
-		"CapabilityScheduler": string(plugin.CapabilityScheduler),
-		"CapabilityAudit":     string(plugin.CapabilityAudit),
-		"CapabilityHTTP":      string(plugin.CapabilityHTTP),
-		"CapabilityMedia":     string(plugin.CapabilityMedia),
-		"CapabilityI18N":      string(plugin.CapabilityI18N),
+		"CapabilityState":     string(core.CapabilityState),
+		"CapabilityConfig":    string(core.CapabilityConfig),
+		"CapabilityScheduler": string(core.CapabilityScheduler),
+		"CapabilityAudit":     string(core.CapabilityAudit),
+		"CapabilityHTTP":      string(core.CapabilityHTTP),
+		"CapabilityMedia":     string(core.CapabilityMedia),
+		"CapabilityI18N":      string(core.CapabilityI18N),
 	}
-	out := make([]plugin.Capability, 0, len(lit.Elts))
+	out := make([]core.Capability, 0, len(lit.Elts))
 	for _, elt := range lit.Elts {
 		if sel, ok := elt.(*ast.SelectorExpr); ok {
 			pkg, _ := sel.X.(*ast.Ident)
 			if pkg == nil || pkg.Name != "plugin" {
-				return nil, fmt.Errorf("field %s element must be plugin.Capability* or a string literal", field)
+				return nil, fmt.Errorf("field %s element must be core.Capability* or a string literal", field)
 			}
 			value, ok := known[sel.Sel.Name]
 			if !ok {
 				return nil, fmt.Errorf("field %s uses unknown plugin.%s", field, sel.Sel.Name)
 			}
-			out = append(out, plugin.Capability(value))
+			out = append(out, core.Capability(value))
 			continue
 		}
 		if value, ok := evalString(elt, consts); ok {
-			out = append(out, plugin.Capability(value))
+			out = append(out, core.Capability(value))
 			continue
 		}
-		return nil, fmt.Errorf("field %s element must be plugin.Capability* or a string literal", field)
+		return nil, fmt.Errorf("field %s element must be core.Capability* or a string literal", field)
 	}
 	return out, nil
 }
