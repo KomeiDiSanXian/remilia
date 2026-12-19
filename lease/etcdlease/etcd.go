@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
@@ -33,6 +34,12 @@ type Assigner struct {
 	owns   bool
 	owner  string
 	prefix string
+
+	// 可注入的底层操作钩子（生产默认直连 client）；用于确定性故障注入测试，
+	// 区分 KeepAlive/Revoke 的所有权丢失与瞬态传输错误（#635）。
+	lookup        func(ctx context.Context, fullKey string) (owner string, id clientv3.LeaseID, createRev uint64, found bool, err error)
+	keepAliveOnce func(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseKeepAliveResponse, error)
+	revokeLease   func(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error)
 }
 
 // Open 连接 etcd。
@@ -67,7 +74,76 @@ func Open(ctx context.Context, cfg Config) (*Assigner, error) {
 		}
 		return nil, fmt.Errorf("etcdlease: ping: %w", err)
 	}
-	return &Assigner{client: client, owns: owns, owner: cfg.Owner, prefix: cfg.Prefix}, nil
+	return &Assigner{
+		client: client,
+		owns:   owns,
+		owner:  cfg.Owner,
+		prefix: cfg.Prefix,
+		lookup: func(ctx context.Context, fullKey string) (string, clientv3.LeaseID, uint64, bool, error) {
+			resp, err := client.Get(ctx, fullKey)
+			if err != nil {
+				return "", 0, 0, false, err
+			}
+			if len(resp.Kvs) != 1 {
+				return "", 0, 0, false, nil
+			}
+			owner, id, err := parseValue(string(resp.Kvs[0].Value))
+			if err != nil {
+				return "", 0, 0, false, nil
+			}
+			return owner, id, uint64(resp.Kvs[0].CreateRevision), true, nil
+		},
+		keepAliveOnce: client.KeepAliveOnce,
+		revokeLease:   client.Revoke,
+	}, nil
+}
+
+func (a *Assigner) lookupLocked(ctx context.Context, key string) (string, clientv3.LeaseID, uint64, bool, error) {
+	if a.lookup != nil {
+		return a.lookup(ctx, a.key(key))
+	}
+	resp, err := a.client.Get(ctx, a.key(key))
+	if err != nil {
+		return "", 0, 0, false, err
+	}
+	if len(resp.Kvs) != 1 {
+		return "", 0, 0, false, nil
+	}
+	owner, id, err := parseValue(string(resp.Kvs[0].Value))
+	if err != nil {
+		return "", 0, 0, false, nil
+	}
+	return owner, id, uint64(resp.Kvs[0].CreateRevision), true, nil
+}
+
+func (a *Assigner) keepAlive(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseKeepAliveResponse, error) {
+	if a.keepAliveOnce != nil {
+		return a.keepAliveOnce(ctx, id)
+	}
+	return a.client.KeepAliveOnce(ctx, id)
+}
+
+func (a *Assigner) revoke(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
+	if a.revokeLease != nil {
+		return a.revokeLease(ctx, id)
+	}
+	return a.client.Revoke(ctx, id)
+}
+
+// classifyKeepAliveError 只把确定的 lease 丢失映射为 ErrStale；网络、leader、
+// context 取消等瞬态错误保持可重试的存储错误（#635）。
+func classifyKeepAliveError(err error) error {
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		return lease.ErrStale
+	}
+	return fmt.Errorf("etcdlease: renew keepalive: %w", err)
+}
+
+func classifyRevokeError(err error) error {
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		return lease.ErrStale
+	}
+	return fmt.Errorf("etcdlease: release revoke: %w", err)
 }
 
 func normalizeConfig(cfg Config) Config {
@@ -122,46 +198,40 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	}, nil
 }
 
-// Renew 续期；owner/epoch 不匹配返回 lease.ErrStale。
+// Renew 续期；仅 owner/epoch 不匹配或 lease 明确不存在返回 lease.ErrStale。
+// 瞬态 KeepAlive 传输/leader/context 错误作为可重试存储错误返回（#635）。
 func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	resp, err := a.client.Get(ctx, a.key(l.Key))
+	owner, id, rev, found, err := a.lookupLocked(ctx, l.Key)
 	if err != nil {
 		return fmt.Errorf("etcdlease: renew get: %w", err)
 	}
-	if len(resp.Kvs) != 1 {
+	if !found || owner != l.Owner || rev != l.Epoch {
 		return lease.ErrStale
 	}
-	owner, id, err := parseValue(string(resp.Kvs[0].Value))
-	if err != nil || owner != l.Owner || uint64(resp.Kvs[0].CreateRevision) != l.Epoch {
-		return lease.ErrStale
-	}
-	if _, err := a.client.KeepAliveOnce(ctx, id); err != nil {
-		return lease.ErrStale
+	if _, err := a.keepAlive(ctx, id); err != nil {
+		return classifyKeepAliveError(err)
 	}
 	return nil
 }
 
-// Release 释放租约；owner/epoch 不匹配返回 lease.ErrStale。
+// Release 释放租约；仅 owner/epoch 不匹配或 lease 明确不存在返回 ErrStale。
+// 瞬态 Revoke 错误作为可重试存储错误返回，避免 Drain 误判 handover 成功（#635）。
 func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	resp, err := a.client.Get(ctx, a.key(l.Key))
+	owner, id, rev, found, err := a.lookupLocked(ctx, l.Key)
 	if err != nil {
 		return fmt.Errorf("etcdlease: release get: %w", err)
 	}
-	if len(resp.Kvs) != 1 {
+	if !found || owner != l.Owner || rev != l.Epoch {
 		return lease.ErrStale
 	}
-	owner, id, err := parseValue(string(resp.Kvs[0].Value))
-	if err != nil || owner != l.Owner || uint64(resp.Kvs[0].CreateRevision) != l.Epoch {
-		return lease.ErrStale
-	}
-	if _, err := a.client.Revoke(ctx, id); err != nil {
-		return lease.ErrStale
+	if _, err := a.revoke(ctx, id); err != nil {
+		return classifyRevokeError(err)
 	}
 	return nil
 }

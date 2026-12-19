@@ -35,6 +35,13 @@ type Spool interface {
 	Stats() Stats
 }
 
+// PendingCounter 是可选能力：跨实例/重启后从共享存储返回权威的未提交条目数（#636）。
+// 认可该接口的 Spool 必须让 PendingCount 反映全部实例的未提交 backlog，而不是
+// 仅本实例的内存计数器；Runtime Drain/Status 会优先使用它。
+type PendingCounter interface {
+	PendingCount(ctx context.Context) (uint64, error)
+}
+
 // Historian 是可选的历史读取接口（#231）。
 //
 // 它供离线回放/迁移校验读取“已记录过”的入口事件；与 Replay 不同，

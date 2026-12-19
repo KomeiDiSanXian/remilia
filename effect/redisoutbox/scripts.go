@@ -127,6 +127,9 @@ return 0
 `)
 
 	finishHeadScript = redis.NewScript(`
+if redis.call('GET', KEYS[4]) ~= ARGV[3] then
+  return -1
+end
 local head = redis.call('LINDEX', KEYS[1], 0)
 if not head then return 0 end
 local sep = string.find(head, '|', 1, true)
@@ -150,6 +153,9 @@ return 1
 `)
 
 	recordFailureScript = redis.NewScript(`
+if redis.call('GET', KEYS[2]) ~= ARGV[4] then
+  return -1
+end
 if redis.call('EXISTS', KEYS[1]) == 1 then
   redis.call('HSET', KEYS[1], 'attempts', ARGV[1], 'err', ARGV[2], 'notbefore', ARGV[3])
   return 1
@@ -158,6 +164,9 @@ return 0
 `)
 
 	deadLetterScript = redis.NewScript(`
+if redis.call('GET', KEYS[5]) ~= ARGV[9] then
+  return -1
+end
 local head = redis.call('LINDEX', KEYS[1], 0)
 if not head then return 0 end
 local sep = string.find(head, '|', 1, true)
