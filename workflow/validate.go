@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +57,7 @@ type compiledDocument struct {
 	rules       []*compiledRule // sorted by priority asc, id asc
 	byID        map[string]*compiledRule
 	exposedDefs map[string]ExposedCommand
+	machines    map[string]Machine
 	redactor    *Redactor
 }
 
@@ -129,14 +131,16 @@ type compiledAction struct {
 }
 
 type parseState struct {
-	prefix       string
-	errs         ValidationErrors
-	limits       Limits
-	secrets      map[string]string
-	exposed      map[string]struct{}
-	exposedDefs  map[string]ExposedCommand
-	machines     []Machine
-	machineNames map[string]struct{}
+	prefix         string
+	errs           ValidationErrors
+	limits         Limits
+	secrets        map[string]string
+	exposed        map[string]struct{}
+	exposedDefs    map[string]ExposedCommand
+	machines       []Machine
+	machineNames   map[string]struct{}
+	machinesByName map[string]Machine
+	machineValid   map[string]bool
 }
 
 func (p *parseState) path(parts ...string) string {
@@ -178,12 +182,14 @@ func (p *parseState) addErr(path string, err error) {
 // 非法模板都会按字段路径报告。
 func ParseConfig(raw map[string]any, prefix string) (*Document, error) {
 	p := &parseState{
-		prefix:       prefix,
-		limits:       DefaultLimits(),
-		secrets:      make(map[string]string),
-		exposed:      make(map[string]struct{}),
-		exposedDefs:  make(map[string]ExposedCommand),
-		machineNames: make(map[string]struct{}),
+		prefix:         prefix,
+		limits:         DefaultLimits(),
+		secrets:        make(map[string]string),
+		exposed:        make(map[string]struct{}),
+		exposedDefs:    make(map[string]ExposedCommand),
+		machineNames:   make(map[string]struct{}),
+		machinesByName: make(map[string]Machine),
+		machineValid:   make(map[string]bool),
 	}
 	doc := p.parseDocument(raw)
 	if len(p.errs) > 0 {
@@ -195,12 +201,14 @@ func ParseConfig(raw map[string]any, prefix string) (*Document, error) {
 // ValidateConfig 返回全部校验错误（不构建可执行文档）。
 func ValidateConfig(raw map[string]any, prefix string) []ValidationError {
 	p := &parseState{
-		prefix:       prefix,
-		limits:       DefaultLimits(),
-		secrets:      make(map[string]string),
-		exposed:      make(map[string]struct{}),
-		exposedDefs:  make(map[string]ExposedCommand),
-		machineNames: make(map[string]struct{}),
+		prefix:         prefix,
+		limits:         DefaultLimits(),
+		secrets:        make(map[string]string),
+		exposed:        make(map[string]struct{}),
+		exposedDefs:    make(map[string]ExposedCommand),
+		machineNames:   make(map[string]struct{}),
+		machinesByName: make(map[string]Machine),
+		machineValid:   make(map[string]bool),
 	}
 	_ = p.parseDocument(raw)
 	return p.errs
@@ -465,7 +473,7 @@ func (p *parseState) parseMachines(raw any) {
 			p.add(base, "machine must be a mapping")
 			continue
 		}
-		checkFields(p, base, obj, "name", "initial", "states")
+		checkFields(p, base, obj, "name", "initial", "states", "transitions")
 		name, ok := stringValue(obj["name"])
 		if !ok || !validIdentifier(name) {
 			p.add(base+".name", "valid machine name is required")
@@ -475,47 +483,128 @@ func (p *parseState) parseMachines(raw any) {
 			p.add(base+".name", "duplicate machine name %q", name)
 			continue
 		}
-		initial := "start"
-		if rawInitial, exists := obj["initial"]; exists && rawInitial != nil {
-			value, ok := stringValue(rawInitial)
-			if !ok || !validStateName(value) {
-				p.add(base+".initial", "initial must be a valid state name")
-				continue
-			}
+		p.machineNames[name] = struct{}{}
+		complete := true
+
+		initial := ""
+		if rawInitial, exists := obj["initial"]; !exists || rawInitial == nil {
+			p.add(base+".initial", "initial state is required")
+			complete = false
+		} else if value, ok := rawInitial.(string); !ok {
+			p.add(base+".initial", "initial must be a string")
+			complete = false
+		} else if value = strings.TrimSpace(value); !validStateName(value) {
+			p.add(base+".initial", "initial must be a valid state name")
+			complete = false
+		} else {
 			initial = value
 		}
+
 		var states []string
-		if rawStates, exists := obj["states"]; exists && rawStates != nil {
+		statesSet := make(map[string]struct{})
+		if rawStates, exists := obj["states"]; !exists || rawStates == nil {
+			p.add(base+".states", "states are required")
+			complete = false
+		} else {
 			values, err := stringList(rawStates)
 			if err != nil {
 				p.addErr(base+".states", err)
-				continue
-			}
-			if len(values) > 64 {
+				complete = false
+			} else if len(values) == 0 {
+				p.add(base+".states", "states must contain at least one state")
+				complete = false
+			} else if len(values) > 64 {
 				p.add(base+".states", "too many states (%d, max 64)", len(values))
-				continue
-			}
-			seen := make(map[string]struct{}, len(values))
-			for j, state := range values {
-				if !validStateName(state) {
-					p.add(base+fmt.Sprintf(".states[%d]", j), "invalid state name %q", state)
-					continue
-				}
-				if _, dup := seen[state]; dup {
-					p.add(base+fmt.Sprintf(".states[%d]", j), "duplicate state %q", state)
-					continue
-				}
-				seen[state] = struct{}{}
-				states = append(states, state)
-			}
-			if len(states) > 0 {
-				if _, hasInitial := seen[initial]; !hasInitial {
-					p.add(base+".initial", "initial state %q is not declared in states", initial)
+				complete = false
+			} else {
+				for j, state := range values {
+					if !validStateName(state) {
+						p.add(base+fmt.Sprintf(".states[%d]", j), "invalid state name %q", state)
+						complete = false
+						continue
+					}
+					if _, dup := statesSet[state]; dup {
+						p.add(base+fmt.Sprintf(".states[%d]", j), "duplicate state %q", state)
+						complete = false
+						continue
+					}
+					statesSet[state] = struct{}{}
+					states = append(states, state)
 				}
 			}
 		}
-		p.machineNames[name] = struct{}{}
-		p.machines = append(p.machines, Machine{Name: name, Initial: initial, States: states})
+		if initial != "" && len(statesSet) > 0 {
+			if _, hasInitial := statesSet[initial]; !hasInitial {
+				p.add(base+".initial", "initial state %q is not declared in states", initial)
+				complete = false
+			}
+		}
+
+		var transitions []MachineTransition
+		if rawTransitions, exists := obj["transitions"]; exists && rawTransitions != nil {
+			list, ok := rawTransitions.([]any)
+			if !ok {
+				p.add(base+".transitions", "transitions must be a list, got %T", rawTransitions)
+				complete = false
+			} else if len(list) > HardMaxMachineTransitions {
+				p.add(base+".transitions", "too many transitions (%d, max %d)", len(list), HardMaxMachineTransitions)
+				complete = false
+			} else {
+				for j, item := range list {
+					tbase := base + fmt.Sprintf(".transitions[%d]", j)
+					tobj, ok := item.(map[string]any)
+					if !ok {
+						p.add(tbase, "transition must be a mapping")
+						complete = false
+						continue
+					}
+					checkFields(p, tbase, tobj, "from", "to", "event")
+					from, fromOK := stringValue(tobj["from"])
+					if !fromOK || (from != "*" && !validStateName(from)) {
+						p.add(tbase+".from", "from must be a valid state name or *")
+						complete = false
+						from = ""
+					} else if from != "*" && len(statesSet) > 0 {
+						if _, ok := statesSet[from]; !ok {
+							p.add(tbase+".from", "state %q is not declared in states", from)
+							complete = false
+							from = ""
+						}
+					}
+					to, toOK := stringValue(tobj["to"])
+					if !toOK || !validStateName(to) {
+						p.add(tbase+".to", "to must be a valid state name")
+						complete = false
+						to = ""
+					} else if len(statesSet) > 0 {
+						if _, ok := statesSet[to]; !ok {
+							p.add(tbase+".to", "state %q is not declared in states", to)
+							complete = false
+							to = ""
+						}
+					}
+					event := ""
+					if rawEvent, exists := tobj["event"]; exists && rawEvent != nil {
+						value, ok := rawEvent.(string)
+						trimmed := strings.TrimSpace(value)
+						if !ok || trimmed == "" || len(value) > 128 || strings.ContainsAny(value, "\r\n\x00") {
+							p.add(tbase+".event", "event must be a non-empty safe string (max 128 bytes)")
+							complete = false
+						} else {
+							event = trimmed
+						}
+					}
+					if from != "" && to != "" {
+						transitions = append(transitions, MachineTransition{From: from, To: to, Event: event})
+					}
+				}
+			}
+		}
+
+		machine := Machine{Name: name, Initial: initial, States: states, Transitions: transitions}
+		p.machines = append(p.machines, machine)
+		p.machinesByName[name] = machine
+		p.machineValid[name] = complete
 	}
 }
 
@@ -1109,7 +1198,9 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 			action.Command = name
 		}
 		if rawArgs, exists := obj["args"]; exists && rawArgs != nil {
-			args, err := stringList(rawArgs)
+			// #611：command 参数保留原始字符串（含空串/前后空白），不做 TrimSpace，
+			// 由执行器在合成命令文本时逐个转义并作为精确的位置参数传递。
+			args, err := commandArgList(rawArgs)
 			if err != nil {
 				p.addErr(path+".args", err)
 			} else if len(args) > HardMaxArgs {
@@ -1157,6 +1248,9 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 					}
 				}
 			}
+		}
+		if action.Machine != "" {
+			p.validateFSMAction(path, action.Machine, action.State)
 		}
 	case ActionAI:
 		checkFields(p, path, obj, "type", "on_error", "prompt", "system", "model", "max_tokens", "permission", "reply")
@@ -1400,15 +1494,86 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 	return action, true
 }
 
+// validateFSMAction 校验 workflow fsm 动作引用的 machine/state 声明（#586）。
+//
+// 策略：
+//   - machine 必须在该文档 machines 段声明（同名其它插件已注册时仍需声明元数据，
+//     builtin/workflow 会复用已有 FSM Definition）；
+//   - 静态 state（不含模板动作）必须属于 machine.states；若声明了 transitions，
+//     还必须从 initial 可达；
+//   - 模板化 state 允许用于已声明 machine（声明 states 即允许值集合），由运行期
+//     在写入会话前再次校验渲染结果属于 states 且满足 transitions（dry-run 只校验
+//     声明集合，不读写 FSM 会话）。
+func (p *parseState) validateFSMAction(path, machineName, stateTemplate string) {
+	machine, ok := p.machinesByName[machineName]
+	if !ok {
+		p.add(path+".machine", "machine %q is not declared in machines", machineName)
+		return
+	}
+	if stateTemplate == "" || !p.machineValid[machineName] {
+		return
+	}
+	// 模板驱动 state 无法静态求值；保留到执行期按声明状态/迁移表校验。
+	if strings.Contains(stateTemplate, "{{") {
+		return
+	}
+	target := strings.TrimSpace(stateTemplate)
+	if !validStateName(target) {
+		p.add(path+".state", "state %q is not a valid state name", target)
+		return
+	}
+	if !machineHasState(machine, target) {
+		p.add(path+".state", "state %q is not declared in machine %q", target, machineName)
+		return
+	}
+	if len(machine.Transitions) > 0 && !machineReachable(machine, target) {
+		p.add(path+".state", "state %q is not reachable from initial %q in machine %q transitions",
+			target, machine.Initial, machineName)
+	}
+}
+
+func machineHasState(machine Machine, state string) bool {
+	return slices.Contains(machine.States, state)
+}
+
+func machineReachable(machine Machine, target string) bool {
+	if target == machine.Initial {
+		return true
+	}
+	seen := map[string]struct{}{machine.Initial: {}}
+	queue := []string{machine.Initial}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, tr := range machine.Transitions {
+			if tr.From != current && tr.From != "*" {
+				continue
+			}
+			if tr.To == target {
+				return true
+			}
+			if _, ok := seen[tr.To]; !ok {
+				seen[tr.To] = struct{}{}
+				queue = append(queue, tr.To)
+			}
+		}
+	}
+	return false
+}
+
 func (p *parseState) compileDocument(doc *Document) *compiledDocument {
 	compiled := &compiledDocument{
 		doc:         doc,
 		byID:        make(map[string]*compiledRule, len(doc.Rules)),
 		exposedDefs: make(map[string]ExposedCommand, len(doc.ExposedCommands)),
+		machines:    make(map[string]Machine, len(doc.Machines)),
 		redactor:    NewRedactor(SecretsFromDocument(doc.Secrets)...),
 	}
 	for _, exposed := range doc.ExposedCommands {
 		compiled.exposedDefs[exposed.Name] = exposed
+	}
+	for _, machine := range doc.Machines {
+		compiled.machines[machine.Name] = machine
 	}
 	for i := range doc.Rules {
 		rule := &doc.Rules[i]
@@ -1521,7 +1686,10 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 			ca.userID = compileMaybe(action.UserID)
 		case ActionCommand:
 			for _, arg := range action.Args {
-				ca.args = append(ca.args, compileMaybe(arg))
+				// #611：空字符串参数也必须编译为空模板（render 得到 ""），不能被
+				// compileMaybe 的 raw=="" 快速路径变成 nil 模板。
+				tmpl, _ := compileTemplate(arg, p.limits.MaxTemplateBytes)
+				ca.args = append(ca.args, tmpl)
 			}
 		case ActionFSM:
 			ca.state = compileMaybe(action.State)
@@ -1681,6 +1849,31 @@ func durationValue(raw any) (time.Duration, error) {
 		return parsed, nil
 	default:
 		return 0, fmt.Errorf("expected duration string, got %T", raw)
+	}
+}
+
+// commandArgList 解析 command 动作的原始参数模板列表（#611）。
+// 与通用 stringList 不同，这里保留空字符串与前后空白，确保渲染后的参数
+// 与配置值一致；非字符串元素仍按路径报错。
+func commandArgList(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch list := raw.(type) {
+	case []string:
+		return append([]string(nil), list...), nil
+	case []any:
+		out := make([]string, 0, len(list))
+		for i, item := range list {
+			value, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("element %d: expected string, got %T", i, item)
+			}
+			out = append(out, value)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected string list, got %T", raw)
 	}
 }
 

@@ -69,6 +69,7 @@ type AccountManager struct {
 	// placement watch/rebalance 状态（#430），均由 m.mu 保护。
 	placementWatchRunning  bool
 	placementTrackers      map[string]placementTracker
+	placementPreview       map[string]placementTracker
 	placementLastMove      map[string]time.Time
 	placementMoving        map[string]bool
 	placementLastEval      time.Time
@@ -77,6 +78,8 @@ type AccountManager struct {
 
 	// afterRenewFailure 仅测试使用：一次续租失败完成 grace 判定后通知（未触发自围栏时）。
 	afterRenewFailure func()
+	// afterPlacementEval 仅测试使用：RunPlacementWatch 每次评估结束后通知。
+	afterPlacementEval func()
 }
 
 type accountEntry struct {
@@ -93,9 +96,10 @@ type accountEntry struct {
 }
 
 type managerHooks struct {
-	now               func() time.Time
-	newTicker         func(time.Duration) (<-chan time.Time, func())
-	afterRenewFailure func()
+	now                func() time.Time
+	newTicker          func(time.Duration) (<-chan time.Time, func())
+	afterRenewFailure  func()
+	afterPlacementEval func()
 }
 
 func defaultManagerTicker(d time.Duration) (<-chan time.Time, func()) {
@@ -153,20 +157,22 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 		newTicker = defaultManagerTicker
 	}
 	return &AccountManager{
-		cfg:               cfg,
-		now:               now,
-		newTicker:         newTicker,
-		entries:           make(map[string]*accountEntry),
-		desired:           make(map[string]identity.AccountRef),
-		prepared:          make(map[string]*Runtime),
-		drained:           make(map[string]bool),
-		placement:         make(map[string]PlacementStatus),
-		drainResults:      make(map[string]DrainResult),
-		drainStats:        make(map[string]DrainAccountStats),
-		placementTrackers: make(map[string]placementTracker),
-		placementLastMove: make(map[string]time.Time),
-		placementMoving:   make(map[string]bool),
-		afterRenewFailure: hooks.afterRenewFailure,
+		cfg:                cfg,
+		now:                now,
+		newTicker:          newTicker,
+		entries:            make(map[string]*accountEntry),
+		desired:            make(map[string]identity.AccountRef),
+		prepared:           make(map[string]*Runtime),
+		drained:            make(map[string]bool),
+		placement:          make(map[string]PlacementStatus),
+		drainResults:       make(map[string]DrainResult),
+		drainStats:         make(map[string]DrainAccountStats),
+		placementTrackers:  make(map[string]placementTracker),
+		placementPreview:   make(map[string]placementTracker),
+		placementLastMove:  make(map[string]time.Time),
+		placementMoving:    make(map[string]bool),
+		afterRenewFailure:  hooks.afterRenewFailure,
+		afterPlacementEval: hooks.afterPlacementEval,
 	}, nil
 }
 

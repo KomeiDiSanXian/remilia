@@ -83,26 +83,27 @@ const (
 
 // 硬上限：配置可调低，但不能超过这些边界。
 const (
-	HardMaxDocumentBytes     = 1 << 20
-	HardMaxRuleBytes         = 256 << 10
-	HardMaxActionBytes       = 64 << 10
-	HardMaxRules             = 1000
-	HardMaxConditionsPerRule = 64
-	HardMaxActionsPerRule    = 128
-	HardMaxActionsPerEvent   = 256
-	HardMaxConcurrency       = 64
-	HardMaxRuleTimeout       = 30 * time.Second
-	HardMaxTemplateBytes     = 64 << 10
-	HardMaxOutputBytes       = 1 << 20
-	HardMaxExpressionSteps   = 100000
-	HardMaxHTTPBodyBytes     = 4 << 20
-	HardMaxArgs              = 32
-	HardMaxHeaders           = 32
-	HardMaxSecrets           = 64
-	HardMaxExposedCommands   = 128
-	HardMaxMachines          = 32
-	HardMaxTimerInterval     = 30 * 24 * time.Hour
-	HardMaxStateKeyBytes     = 256
+	HardMaxDocumentBytes      = 1 << 20
+	HardMaxRuleBytes          = 256 << 10
+	HardMaxActionBytes        = 64 << 10
+	HardMaxRules              = 1000
+	HardMaxConditionsPerRule  = 64
+	HardMaxActionsPerRule     = 128
+	HardMaxActionsPerEvent    = 256
+	HardMaxConcurrency        = 64
+	HardMaxRuleTimeout        = 30 * time.Second
+	HardMaxTemplateBytes      = 64 << 10
+	HardMaxOutputBytes        = 1 << 20
+	HardMaxExpressionSteps    = 100000
+	HardMaxHTTPBodyBytes      = 4 << 20
+	HardMaxArgs               = 32
+	HardMaxHeaders            = 32
+	HardMaxSecrets            = 64
+	HardMaxExposedCommands    = 128
+	HardMaxMachines           = 32
+	HardMaxMachineTransitions = 256
+	HardMaxTimerInterval      = 30 * 24 * time.Hour
+	HardMaxStateKeyBytes      = 256
 )
 
 // DefaultLimits 返回默认执行上限。调用方获得副本后可调整，但必须通过
@@ -183,10 +184,36 @@ func (d *Document) RuleCount() int {
 }
 
 // Machine 声明工作流可用的 FSM 会话机。
+//
+// Name/Initial/States 为必填声明（States 至少一个状态）；Transitions 为可选
+// 声明式迁移表（from -> to，可带 event 标签）。工作流 fsm 动作必须引用已声明
+// machine，静态 state 必须属于 States 且在有迁移表时从 Initial 可达；模板化
+// state 在运行期按声明状态/迁移表再次校验（#586）。
 type Machine struct {
-	Name    string   `json:"name"`
-	Initial string   `json:"initial"`
-	States  []string `json:"states,omitempty"`
+	Name        string              `json:"name"`
+	Initial     string              `json:"initial"`
+	States      []string            `json:"states"`
+	Transitions []MachineTransition `json:"transitions,omitempty"`
+}
+
+// MachineTransition 是声明式 FSM 迁移边；From 为 "*" 表示任意当前状态。
+type MachineTransition struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Event string `json:"event,omitempty"`
+}
+
+// Machine 按名称返回文档中声明的 FSM 会话机。
+func (d *Document) Machine(name string) (Machine, bool) {
+	if d == nil {
+		return Machine{}, false
+	}
+	for i := range d.Machines {
+		if d.Machines[i].Name == name {
+			return d.Machines[i], true
+		}
+	}
+	return Machine{}, false
 }
 
 // ExposedCommand 是显式暴露给工作流 command 动作的命令元数据。

@@ -61,6 +61,9 @@ plugins:
       - name: onboarding
         initial: start
         states: [start, asked, done]
+        transitions:
+          - {from: start, to: asked, event: begin}
+          - {from: asked, to: done}
     rules:
       - id: greet
         description: "群消息问候"
@@ -81,6 +84,18 @@ plugins:
 - `remilia --check --config config.v2.yaml` 与插件启动共用 `ConfigSchema` +
   `plugin.Descriptor.ValidateConfig`：前者调用 `workflow.ValidateConfig` / `ParseConfig`，
   只做纯校验，不执行 Setup、不触碰 IO。
+- `machines` 声明与 `fsm` 动作引用也在校验阶段检查（#586）：machine 必须有 `name`、
+  `initial`、非空 `states`（合法且不重复的 state 名，≤64 个）；可选 `transitions` 列表
+  （`from`/`to` 必须是已声明状态或 `from: "*"`，可选 `event` 非空安全字符串，≤256 条）。
+  每个 `fsm` 动作的 `machine` 必须已在文档 `machines` 中声明（同名已由其它插件注册时仍
+  声明元数据即可，Host 复用已有 Definition 不重复注册），静态 `state` 必须属于
+  `machine.states`；声明了 `transitions` 时静态目标还必须从 `initial` 可达。错误带精确
+  `rules[i].actions[j].machine|state` 路径并出现在 `--check`、插件 `ValidateConfig`、
+  reload/写 API 校验与 dry-run `validation_errors` 中；错误文本按已有策略脱敏 secrets。
+- 模板驱动 `state`（如 `{{ .content }}`）允许用于已声明 machine；声明 `states` 即允许值
+  集合，执行期在写 FSM 会话前校验渲染结果属于 `states`，并在声明 `transitions` 时校验
+  当前状态到目标的迁移（同状态视为无操作允许，`from: "*"` 通配），非法时不创建/不修改
+  会话。dry-run 只校验声明状态集合，不读写 FSM 会话。
 - 配置层未知顶层键由 `ConfigSchema` 拒绝；规则文档内未知字段/类型由 `ValidateConfig`
   按 `plugins.workflow...` 路径报告（一次报告多条错误）。
 - 硬上限不可通过配置突破：文档 ≤1 MiB、规则 ≤1000、单规则条件 ≤64、动作 ≤128、
@@ -136,8 +151,8 @@ plugins:
 |---|---|---|
 | `reply` | `text` 模板、`markdown` | 通过当前 `engine.Context.Emit` 向事件会话发送标准 `send` 效果，沿用事件/handler/ordinal 去重键 |
 | `send` | `text` 模板、可选 `chat_id` 模板、`markdown` | 向事件会话或指定会话发送标准效果 |
-| `command` | `command`（必须在 `exposed_commands` 显式暴露）、`args[]` 模板 | 先检查暴露条目的附加权限（Authorizer，fail closed），再构造合成消息事件交给 `engine.Process`；目标命令的 matcher 权限仍由 Engine/Authorizer 正常检查，无法绕过；重复进入工作流由调用旁路与深度/循环护栏阻止 |
-| `fsm` | `machine`、`state` 模板、可选 `data` 模板 map | 通过 `fsm.Manager` 获取/创建（`Begin`，需在 `machines` 声明或已由其它插件注册）并保存会话状态；`dry_run` 不触碰 FSM |
+| `command` | `command`（必须在 `exposed_commands` 显式暴露）、`args[]` 模板（保留原始字符串，含空串/前后空白） | 先检查暴露条目的附加权限（Authorizer，fail closed），再构造合成消息事件交给 `engine.Process`；目标命令的 matcher 权限仍由 Engine/Authorizer 正常检查，无法绕过；重复进入工作流由调用旁路与深度/循环护栏阻止。合成命令文本在全部位置参数前插入显式 `--` 并逐个双引号转义（仅转义 `\` 与 `"`，换行/制表/CR 原样保留在引号内），因此任意渲染参数（包括前导 `-`/`--`、字面 `--`、引号/反斜杠、空串与 Unicode）都作为精确的单个位置参数传递，绝不合成 flag；直接用户命令的 `command.Parse` flag 语义不变 |
+| `fsm` | `machine`（必须在 `machines` 声明）、`state` 模板（静态值须为声明状态且按 transitions 可达；模板值执行期校验声明集合与迁移）、可选 `data` 模板 map | 通过 `fsm.Manager` 获取/创建（`Begin`）并保存会话状态；渲染状态非法或迁移不允许时在创建/修改会话前返回动作错误；`dry_run` 不触碰 FSM；声明的同名 machine 已由其它插件注册时复用已有 Definition |
 | `ai` | `prompt` 模板、可选 `system` 模板、`model`、`max_tokens`、`permission`（默认 `ai.use`）、`reply`（默认 true） | 先按事件发送者执行 `engine.Authorizer`；通过 `Services["ai"]`/可选依赖 `ai` 调用 `workflow.AIService`（`builtin/ai` 实现 `Complete`，复用 Provider 与秘密脱敏）；请求携带账号/会话/规则作用域；离线模式不调用 |
 | `http` | `url` 模板、`method`（默认 GET）、`headers`（值可为模板或 `secret://name` 引用）、`body` 模板、`timeout`、可选 `permission` | 只允许 `https` 或回环 `http`，拒绝 URL 内嵌凭据；响应体与请求体受 `max_http_body_bytes` 限制；优先使用注入的 `plugin.ServiceHTTPClient`（离线 cassette/拒绝守卫兼容，保留调用方重定向策略），未注入时默认客户端对每一跳重定向重新执行 `parseHTTPURL` 端点准入并只允许同源（scheme/host/有效端口一致，拒绝 HTTPS→HTTP 降级与跨源，最多 10 跳），拒绝前清除自定义/秘密头且不把目标 URL 写入错误；请求 context 带账号/会话作用域；错误不包含秘密或响应正文 |
 | `state` | `op`（`set/delete/increment`）、`scope`（`chat` 默认/`account`）、`key` 模板、`set` 的 `value` 模板、`increment` 的 `delta`（默认 1）、可选 `ttl` | 使用版本化键与账号作用域 `state.Store`；键渲染后限制为 `[A-Za-z0-9_.:-]{1,256}`；`increment` 通过有界 CAS 重试循环原子读取并写回，带 `ttl` 时使用原子 `CASWithTTL` 刷新过期时间，冲突耗尽返回明确错误，目标值非整数时返回错误且不修改原值 |

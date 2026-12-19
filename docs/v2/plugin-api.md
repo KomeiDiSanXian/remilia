@@ -21,7 +21,9 @@ type Manifest struct {
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+
+依赖校验与 doctor/`Host.Prepare` 一致（#610）：`Deps` 必选依赖缺失、同 scope 禁用、scope 方向非法、版本约束不满足或必选依赖成环导致启动失败；`OptionalDeps` 缺失或被禁用允许启动，但存在且同 scope 时版本约束/scope 仍被校验。`remilia doctor --online` 先解析外部密钥引用再探测平台/对象存储，解析失败时不发送探测请求（#550）。
 
 能力类型与解析：
 
@@ -79,6 +81,10 @@ type Factory func() *Descriptor
 ```
 
 - `Setup` 返回插件实例（`any`），可被其他插件通过依赖解析使用。
+- `Bus` 订阅按订阅顺序同步投递；退订函数幂等且并发安全，退订/`closeOwner` 返回后即使
+  `Publish` 已捕获快照也不会再调用该订阅的 handler（#608）。Host 在 `Disable`/`Reload`/
+  `Stop` 的 `Teardown`/`Deactivate` 前关闭并等待在途 Bus handler 退出，避免旧实例销毁后
+  继续收到事件；handler 内同步退订自身或触发 Host 停用不会自锁。
 - `Setup` 在 standby 也会执行；`Activate` 只在拿到租约后执行。
 - `Factory` 每次返回新 Descriptor；不得捕获共享可变状态。
 - `ConfigSchema` 非空时，Host 在 `Setup` 前用 `plugin.ValidateConfig` 校验 `plugins.<name>`（未知键/类型/必填），并把填好默认值的新 map 放入 `Context.Config`；`plugins.<name>.enabled` 是保留键。
@@ -111,7 +117,7 @@ func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, e
 
 - 类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeSecret`、`ConfigTypeFilePath`、`ConfigTypeAny`（空串等价 `any`）。
 - #425 扩展字段：`Enum []string`、`Pattern`/`Regex`、`Min`/`Max *float64`（数值/字符串 rune 长度/列表长度，闭区间）、`Secret bool`、`MustExist bool`（file_path）、`RequiredIf *ConfigCondition`、`When *ConfigCondition`；`ConfigCondition{Key, Op, Value, Values}` 支持 `equals`/`not_equals`/`in`/`not_in`/`non_empty`/`empty`。`ConfigField.IsSecret()` 判定脱敏字段；错误/日志不回显 secret 值。详见 [v2 插件开发指南](plugin-development.md) 与 [WASM 插件开发指南](../06-plugins/wasm-plugin-development.md)。
-- 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）；`ConfigTypeInt` 仅在平台 `int` 精确范围内接受整数值 float（含 `MinInt`，`>= 2^(bits-1)` 等越界值拒绝而不回绕）。
+- 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）；`ConfigTypeInt` 仅在平台 `int` 精确范围内接受整数值 float（含 `MinInt`，`>= 2^(bits-1)` 等越界值拒绝而不回绕）；`ConfigTypeFloat` 拒绝 `NaN`/`±Inf`（无论是否声明 `Min`/`Max`），只接受有限浮点与整数归一化结果。
 - `ValidateConfig` 不修改 `raw`，返回独立 map；schema 定义非法（重复键、未知类型、`Required`+`Default`、默认值类型不符）会在 `Registry.Register` 阶段被拒绝。
 - Host 校验（`validatePluginConfig`）、`--check` 与原地 Reload 前的配置快照复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema，`Registry.ValidatePluginConfigs` 同时执行已注册的 `ValidateConfig` 钩子。
 - 插件配置中的字符串字段支持密钥引用 `secret:<provider>/<name>[@<version>]`：Host 收到的

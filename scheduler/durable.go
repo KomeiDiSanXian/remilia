@@ -886,6 +886,7 @@ func (s *Scheduler) resyncPersistedLocked() {
 		}
 	}
 	s.compactLocked()
+	s.updateTickerLocked()
 }
 
 // claimOccurrenceFor 使用 state CAS 原子抢占某个调度触发点（#431）。

@@ -41,11 +41,14 @@ type Config struct {
 type Receiver struct {
 	cfg Config
 
-	mu       sync.Mutex
-	server   *http.Server
-	listener net.Listener
-	addr     string
-	closed   bool
+	mu         sync.Mutex
+	server     *http.Server
+	listener   net.Listener
+	addr       string
+	closed     bool
+	stopCh     chan struct{}
+	waiterDone chan struct{}
+	serveDone  chan struct{}
 }
 
 // New 校验配置并创建 Receiver。
@@ -104,18 +107,30 @@ func (r *Receiver) Start(ctx context.Context) error {
 		Handler:           r.Handler(),
 		ReadHeaderTimeout: r.cfg.ReadHeaderTimeout,
 	}
+	stopCh := make(chan struct{})
+	waiterDone := make(chan struct{})
+	serveDone := make(chan struct{})
 	r.server = srv
 	r.listener = ln
 	r.addr = ln.Addr().String()
+	r.stopCh = stopCh
+	r.waiterDone = waiterDone
+	r.serveDone = serveDone
 	r.mu.Unlock()
 
+	// 等待 ctx 取消或 Close 内部停止信号；Close 先调用时也不能继续阻塞泄漏（#582）。
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), r.cfg.ShutdownTimeout)
-		defer cancel()
-		_ = r.Close(shutdownCtx)
+		defer close(waiterDone)
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), r.cfg.ShutdownTimeout)
+			defer cancel()
+			_ = r.close(shutdownCtx)
+		case <-stopCh:
+		}
 	}()
 	go func() {
+		defer close(serveDone)
 		_ = srv.Serve(ln)
 	}()
 	return nil
@@ -128,27 +143,71 @@ func (r *Receiver) Addr() string {
 	return r.addr
 }
 
-// Close 优雅关闭；重复调用安全。
-func (r *Receiver) Close(ctx context.Context) error {
+// close 是幂等的内部关闭实现：仅在首次调用执行 listener/Shutdown，
+// 并通知 Start 中的等待 goroutine 退出。
+func (r *Receiver) close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
+	stop := r.stopCh
+	r.stopCh = nil
 	srv := r.server
 	ln := r.listener
 	r.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
 	if ln != nil {
 		_ = ln.Close()
 	}
-	if srv == nil {
-		return nil
+	var err error
+	if srv != nil {
+		if shutdownErr := srv.Shutdown(ctx); shutdownErr != nil && !errors.Is(shutdownErr, net.ErrClosed) {
+			err = shutdownErr
+		}
 	}
-	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
+	r.mu.Lock()
+	r.server = nil
+	r.listener = nil
+	r.mu.Unlock()
+	return err
+}
+
+// Close 优雅关闭；重复/并发调用安全，并使后台等待 goroutine 在返回前退出。
+func (r *Receiver) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return nil
+	err := r.close(ctx)
+	r.mu.Lock()
+	waiter := r.waiterDone
+	serve := r.serveDone
+	r.mu.Unlock()
+	for _, done := range []chan struct{}{waiter, serve} {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+			continue
+		default:
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			if err == nil {
+				err = ctx.Err()
+			}
+			return err
+		}
+	}
+	return err
 }
 
 func (r *Receiver) handle(w http.ResponseWriter, req *http.Request) {

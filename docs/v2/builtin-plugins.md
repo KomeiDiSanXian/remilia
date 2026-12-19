@@ -47,8 +47,8 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 | `subscription` | `/sub list\|check [name]`；`feeds[]`（`name`/`url`/`chat_id`/`group`/`interval`/`initial`） | 定时拉取 HTTP 源，内容变化时推送到会话 | [`builtin/subscription`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/subscription) |
 | `remind` | `/remind <duration> <text>`、`/remind list`、`/remind del <id>` | 持久化一次性提醒（scheduler + Emitter） | [`builtin/remind`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/remind) |
 | `jobs` | `/job list\|status <id>\|run <id>\|cancel <id>\|history <id>`；`jobs: {}` | 账号级 scheduler 与 `job.Manager` 检查/运维（cron、重试、链式、持久化状态/历史、错过策略、cluster-singleton fencing；#431） | [`builtin/jobs`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/jobs) |
-| `stats` | `/stats`；`stats: {}` | 消息量日计数统计（每 30s 持久化）；load 读取错误或损坏的当日记录使 Setup 失败并保留原始数据，不以零计数覆盖 | [`builtin/stats`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/stats) |
-| `workflow` | `/workflow status\|report`；`version`/`dry_run`/`priority`/`dead_letter`/`limits`/`secrets`/`machines`/`exposed_commands`/`rules` | 声明式工作流规则引擎（#440）：event/command/timer/connector 触发器 + platform/chat/user/role/permission/state/time/rate/text/expression 条件 + reply/send/command/fsm/ai/http/state/egress 动作；白名单确定性模板/表达式、路径化严格校验、逐规则超时/动作预算/并发/递归护栏、审计与 Prometheus 指标、有界死信诊断、原子热重载与停用清理；`dry_run`/离线回放无副作用输出计划与状态差异；详见 [WORKFLOW.md](../04-operations/WORKFLOW.md) | [`builtin/workflow`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/workflow) |
+
+
 
 ## 记录与运维
 

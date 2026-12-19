@@ -1,5 +1,7 @@
 package main
 
+// 回归 #550：对应修复/增强的确定性回归测试。
+
 import (
 	"context"
 	"fmt"
@@ -258,5 +260,253 @@ func TestDoctorSecretsEncryptionReadinessAndMissingKeyConfigFailure(t *testing.T
 	}
 	if !strings.Contains(stdout.String(), doctor.Redacted) && !strings.Contains(stdout.String(), "<redacted>") && !strings.Contains(stdout.String(), "invalid key") && !strings.Contains(stdout.String(), "16, 24 or 32") {
 		t.Fatalf("unexpected bad encryption output: %s", stdout.String())
+	}
+}
+
+func doctor550SecretsConfig(root, vaultURL, telegramBase, mediaEndpoint, timeout string) string {
+	return fmt.Sprintf(`version: 1
+node: {id: doctor-550}
+admin: {listen: "127.0.0.1:18090"}
+state: {backend: memory}
+ha:
+  mode: process
+  profile: standard
+  lease: {backend: memory}
+  spool: {backend: wal}
+  outbox: {backend: file}
+media:
+  backend: object
+  max_bytes: 1048576
+  max_entries: 100
+  ttl: 1h
+  upload_ttl: 1h
+  gc_interval: 1h
+  object_store:
+    endpoint: %q
+    bucket: media-bucket
+    region: us-east-1
+    access_key: secret:vault/media/access
+    secret_key: secret:vault/media/secret
+    timeout: 2s
+    max_retries: 0
+accounts:
+  - tenant: t
+    platform: telegram
+    account: "1"
+    telegram:
+      token: secret:vault/app/telegram-token
+      base_url: %q
+      mode: polling
+    spool_dir: %q
+    outbox_dir: %q
+    state_dir: %q
+secrets:
+  timeout: %s
+  providers:
+    vault:
+      url: %q
+      health_path: /health
+`, mediaEndpoint, telegramBase,
+		filepath.Join(root, "spool"), filepath.Join(root, "outbox"), filepath.Join(root, "state"),
+		timeout, vaultURL)
+}
+
+func TestDoctorOnlineResolvesExternalSecretsBeforePlatformAndMediaProbes550(t *testing.T) {
+	const (
+		resolvedToken  = "123456:DOCTOR550_RESOLVED_TOKEN"
+		resolvedAccess = "DOCTOR550_ACCESS_KEY"
+		resolvedSecret = "DOCTOR550_SECRET_KEY"
+	)
+	var vaultHits, platformReqs, mediaReqs atomic.Int32
+	var badPlatform, badMedia atomic.Bool
+	vault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vaultHits.Add(1)
+		switch r.URL.Path {
+		case "/vault/health":
+			w.WriteHeader(http.StatusOK)
+		case "/vault/app/telegram-token":
+			_, _ = w.Write([]byte(`{"value":"` + resolvedToken + `"}`))
+		case "/vault/media/access":
+			_, _ = w.Write([]byte(`{"value":"` + resolvedAccess + `"}`))
+		case "/vault/media/secret":
+			_, _ = w.Write([]byte(`{"value":"` + resolvedSecret + `"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(vault.Close)
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		platformReqs.Add(1)
+		if strings.Contains(r.URL.Path, "secret:") || strings.Contains(r.URL.Path, "vault") {
+			badPlatform.Store(true)
+		}
+		if r.URL.Path != "/bot"+resolvedToken+"/getMe" {
+			badPlatform.Store(true)
+			http.Error(w, `{"ok":false,"error_code":401,"description":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"is_bot":true,"username":"doctor550"}}`))
+	}))
+	t.Cleanup(platform.Close)
+	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mediaReqs.Add(1)
+		if r.Method != http.MethodHead || r.URL.Path != "/media-bucket" {
+			badMedia.Store(true)
+		}
+		auth := r.Header.Get("Authorization")
+		if !strings.Contains(auth, resolvedAccess) || strings.Contains(auth, "secret:") || strings.Contains(auth, "vault") {
+			badMedia.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(media.Close)
+
+	root := t.TempDir()
+	path := writeConfig(t, doctor550SecretsConfig(root, vault.URL+"/vault", platform.URL, media.URL, "2s"))
+
+	input := doctorInputFromFlags(doctorOptions{ConfigPath: path, Online: true, Timeout: doctor.DefaultTimeout})
+	if input.ConfigErr != nil || input.SecretResolveErr != nil {
+		t.Fatalf("doctorInputFromFlags online = ConfigErr %v, SecretResolveErr %v", input.ConfigErr, input.SecretResolveErr)
+	}
+	if input.Config == nil || len(input.Config.Accounts) != 1 {
+		t.Fatalf("projected config missing account: %+v", input.Config)
+	}
+	if got := input.Config.Accounts[0].Telegram.Token; got != resolvedToken {
+		t.Fatalf("projected telegram token = %q, want resolved token", got)
+	}
+	if got := input.Config.Media.ObjectStore.AccessKey; got != resolvedAccess {
+		t.Fatalf("projected media access_key = %q, want resolved access key", got)
+	}
+	if got := input.Config.Media.ObjectStore.SecretKey; got != resolvedSecret {
+		t.Fatalf("projected media secret_key = %q, want resolved secret key", got)
+	}
+	if platformReqs.Load() != 0 || mediaReqs.Load() != 0 {
+		t.Fatalf("projection performed probes: platform=%d media=%d", platformReqs.Load(), mediaReqs.Load())
+	}
+
+	var stdout, stderr strings.Builder
+	code := runDoctorCommand([]string{"--config", path, "--json", "--online"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("online doctor exit = %d, stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if platformReqs.Load() != 1 || mediaReqs.Load() != 1 {
+		t.Fatalf("online probe counts platform=%d media=%d, want 1/1", platformReqs.Load(), mediaReqs.Load())
+	}
+	if badPlatform.Load() || badMedia.Load() {
+		t.Fatalf("online probes observed unresolved reference or wrong endpoint (platform=%v media=%v)", badPlatform.Load(), badMedia.Load())
+	}
+	report := decodeDoctorReport(t, stdout.String())
+	for name, want := range map[string]doctor.Status{
+		"secrets":              doctor.StatusPass,
+		"platform-credentials": doctor.StatusPass,
+		"media-backend":        doctor.StatusPass,
+	} {
+		check, ok := findDoctorCheck(report, name)
+		if !ok || check.Status != want {
+			t.Fatalf("%s check = %+v (found=%v), want %s", name, check, ok, want)
+		}
+	}
+	for _, leaked := range []string{resolvedToken, resolvedAccess, resolvedSecret, "secret:vault/"} {
+		if strings.Contains(stdout.String(), leaked) {
+			t.Fatalf("online doctor output leaked %q: %s", leaked, stdout.String())
+		}
+	}
+
+	// 离线模式必须保持零外部 provider/平台/对象存储请求，且不泄漏解析值。
+	beforeVault, beforePlatform, beforeMedia := vaultHits.Load(), platformReqs.Load(), mediaReqs.Load()
+	stdout.Reset()
+	stderr.Reset()
+	code = runDoctorCommand([]string{"--config", path, "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("offline doctor exit = %d, stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if vaultHits.Load() != beforeVault || platformReqs.Load() != beforePlatform || mediaReqs.Load() != beforeMedia {
+		t.Fatalf("offline doctor performed external calls: vault=%d->%d platform=%d->%d media=%d->%d",
+			beforeVault, vaultHits.Load(), beforePlatform, platformReqs.Load(), beforeMedia, mediaReqs.Load())
+	}
+	for _, leaked := range []string{resolvedToken, resolvedAccess, resolvedSecret} {
+		if strings.Contains(stdout.String(), leaked) {
+			t.Fatalf("offline doctor output leaked %q: %s", leaked, stdout.String())
+		}
+	}
+}
+
+func TestDoctorOnlineProviderFailureRedactsAndSkipsProbes550(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout string
+		handler http.HandlerFunc
+	}{
+		{
+			name:    "denied",
+			timeout: "2s",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+			},
+		},
+		{
+			name:    "timeout",
+			timeout: "50ms",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done()
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				resolvedToken  = "DOCTOR550_MUST_NOT_APPEAR_TOKEN"
+				resolvedAccess = "DOCTOR550_MUST_NOT_APPEAR_ACCESS"
+				resolvedSecret = "DOCTOR550_MUST_NOT_APPEAR_SECRET"
+			)
+			var platformReqs, mediaReqs atomic.Int32
+			vault := httptest.NewServer(tc.handler)
+			t.Cleanup(vault.Close)
+			platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				platformReqs.Add(1)
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"username":"should-not-be-called"}}`))
+			}))
+			t.Cleanup(platform.Close)
+			media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mediaReqs.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(media.Close)
+
+			root := t.TempDir()
+			path := writeConfig(t, doctor550SecretsConfig(root, vault.URL+"/vault", platform.URL, media.URL, tc.timeout))
+			var stdout, stderr strings.Builder
+			code := runDoctorCommand([]string{"--config", path, "--json", "--online"}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("online provider failure exit = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			if platformReqs.Load() != 0 || mediaReqs.Load() != 0 {
+				t.Fatalf("provider failure sent probe requests: platform=%d media=%d", platformReqs.Load(), mediaReqs.Load())
+			}
+			report := decodeDoctorReport(t, stdout.String())
+			secretsCheck, ok := findDoctorCheck(report, "secrets")
+			if !ok || secretsCheck.Status != doctor.StatusFail {
+				t.Fatalf("secrets check = %+v (found=%v), want fail", secretsCheck, ok)
+			}
+			credCheck, ok := findDoctorCheck(report, "platform-credentials")
+			if !ok || credCheck.Status != doctor.StatusFail ||
+				!strings.Contains(credCheck.Message, "secret resolution failed") ||
+				strings.Contains(credCheck.Message, "getMe") {
+				t.Fatalf("platform-credentials check = %+v (found=%v), want secret resolution failure not platform probe", credCheck, ok)
+			}
+			mediaCheck, ok := findDoctorCheck(report, "media-backend")
+			if !ok || mediaCheck.Status != doctor.StatusFail || !strings.Contains(mediaCheck.Message, "secret resolution failed") {
+				t.Fatalf("media-backend check = %+v (found=%v), want secret resolution failure", mediaCheck, ok)
+			}
+			output := stdout.String()
+			for _, leaked := range []string{resolvedToken, resolvedAccess, resolvedSecret} {
+				if strings.Contains(output, leaked) {
+					t.Fatalf("provider failure report leaked %q: %s", leaked, output)
+				}
+			}
+			if strings.Contains(output, "secret:vault/") {
+				t.Fatalf("provider failure report leaked unresolved reference text: %s", output)
+			}
+		})
 	}
 }

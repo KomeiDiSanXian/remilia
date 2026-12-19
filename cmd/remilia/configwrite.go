@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
@@ -56,13 +57,15 @@ func (r *configReloader) WriteConfig(ctx context.Context, raw []byte) (control.C
 		applied := r.lastApplied
 		r.mu.Unlock()
 		if applied == nil || !bytes.Equal(raw, applied) {
-			if r.apply != nil {
-				if applyErr := r.apply(next); applyErr != nil {
-					return applyErr
-				}
+			rollback, applyErr := r.applyRuntime(previous, next)
+			if applyErr != nil {
+				return applyErr
 			}
 			if r.applyConfig != nil {
 				if applyErr := r.applyConfig(previous, next); applyErr != nil {
+					if rbErr := runRollback(rollback); rbErr != nil {
+						return fmt.Errorf("apply secrets: %w (rollback failed: %v)", applyErr, rbErr)
+					}
 					return applyErr
 				}
 			}

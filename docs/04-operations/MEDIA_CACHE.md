@@ -231,6 +231,12 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
 - **缓存命中**：先按调用方已知的 `Hash` 查 `Store.Stat`，再按来源键查 `Store.LookupKey`。
   来源键是 `(platform, account, mediaID 或 URL, AESKey 指纹)` 的 sha256 摘要，索引中不保存
   明文媒体 ID、URL 或密钥；相同来源在进程重启后仍可命中，避免重复下载。
+- **预期 Hash 校验**：来源键命中但返回 ref 的 `Hash` 与调用方提供的 `InboundRequest.Hash`
+  （归一化后）不一致时，不能作为缓存命中返回，也不计入 `inbound_cache_hits_total`；该请求按
+  未命中重新下载并由适配器/内容校验确认预期 Hash（仍不匹配则返回 typed `media.ErrHashMismatch`
+  且不写入错误内容）。同一来源的并发请求共享一次下载：leader 的错误会传播给 follower；若
+  leader 成功但结果不满足 follower 的预期 Hash，follower 返回 `media.ErrHashMismatch` 而不会
+  拿到不匹配的 ref。无预期 Hash 或 Hash 匹配的缓存命中行为保持不变。
 - **跨平台复用**：内容寻址缓存按 sha256 全局去重。跨平台/跨账号转发时优先传递内容引用
   （`event.Segment.MediaHash` / `effect.Message.MediaHash` / `transport.Media.Hash`），
   `InboundRequest.Hash` 命中缓存或 `media.Uploader` 会直接从 `Store` 取字节，不再触发下载；
@@ -265,6 +271,14 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
 
 - 元数据（MIME/Name/Created/Accessed/Expires/SourceURL/SourceKey）与内容字节在同一个
   S3 PUT 中原子提交；只有完整对象可见，**partial upload 不会成为可见条目**。
+- 查找索引每个 key 保存一个 hash 指针，新的 `Put` 会覆盖为较新的 hash。共享 URL/来源键的
+  旧元数据清理与 `Delete` 只做条件更新：仅当索引仍指向被删除/改写的 hash 时才处理；
+  若仍有其他存活且匹配该 URL/来源键的对象，则按（`Created` 最新、其次 `Accessed` 最新、
+  hash 字典序最小）确定性改指向替代项，否则使用 ETag `If-Match` 条件删除（412 重试）。
+  因此删除或改写一个 hash 不会误删仍指向其他存活 hash 的共享索引；GC 清理孤儿索引时
+  同样校验目标存活/匹配并重指向，仅在不存在匹配存活对象时删除；瞬时后端错误不当作孤儿。
+  同一 hash 与并发 Put/Delete 交错后若目标重新存活，条件删除后会复核并恢复索引，避免
+  留下悬空指针或误删存活索引（#572）。
 - 读取时重新计算 sha256：缺失返回 typed `media.ErrNotFound`（miss），内容不匹配返回
   typed `media.ErrCorrupt` 并隔离删除该记录，之后访问按 miss 处理；损坏/截断 header
   同样归类为 `ErrCorrupt`。加密对象解密认证失败（密文损坏或节点 `encrypt_key`

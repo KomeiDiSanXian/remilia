@@ -261,6 +261,133 @@ func TestValidateConfigIntFloatBoundaryNoOverflow539(t *testing.T) {
 	}
 }
 
+func TestValidateConfigFloatRejectsNonFinite574(t *testing.T) {
+	nonFinite := []struct {
+		name string
+		in   any
+	}{
+		{name: "nan", in: math.NaN()},
+		{name: "pos inf", in: math.Inf(1)},
+		{name: "neg inf", in: math.Inf(-1)},
+		{name: "float32 nan", in: float32(math.NaN())},
+		{name: "float32 pos inf", in: float32(math.Inf(1))},
+		{name: "float32 neg inf", in: float32(math.Inf(-1))},
+	}
+	schemas := []struct {
+		name   string
+		schema []ConfigField
+	}{
+		{name: "no bounds", schema: []ConfigField{{Key: "f", Type: ConfigTypeFloat}}},
+		{name: "both bounds", schema: []ConfigField{{Key: "f", Type: ConfigTypeFloat, Min: new(float64(0)), Max: new(float64(10))}}},
+		{name: "min only", schema: []ConfigField{{Key: "f", Type: ConfigTypeFloat, Min: new(float64(0))}}},
+		{name: "max only", schema: []ConfigField{{Key: "f", Type: ConfigTypeFloat, Max: new(float64(10))}}},
+	}
+	for _, sc := range schemas {
+		t.Run(sc.name, func(t *testing.T) {
+			for _, tc := range nonFinite {
+				got, err := ValidateConfig(sc.schema, map[string]any{"f": tc.in})
+				if err == nil {
+					t.Fatalf("ValidateConfig(%s) accepted non-finite value: %#v", tc.name, got)
+				}
+				if got != nil {
+					t.Fatalf("failed ValidateConfig returned output: %#v", got)
+				}
+				if !strings.Contains(err.Error(), "expected float") {
+					t.Fatalf("%s error = %v, want expected float", tc.name, err)
+				}
+			}
+		})
+	}
+
+	bounded := []ConfigField{{Key: "f", Type: ConfigTypeFloat, Min: new(float64(0)), Max: new(float64(10))}}
+	valid := []struct {
+		name string
+		in   any
+		want float64
+	}{
+		{name: "zero", in: float64(0), want: 0},
+		{name: "negative zero", in: math.Copysign(0, -1), want: 0},
+		{name: "min boundary", in: float64(0), want: 0},
+		{name: "max boundary", in: float64(10), want: 10},
+		{name: "int coerced", in: 3, want: 3},
+		{name: "float32", in: float32(2.5), want: 2.5},
+		{name: "fraction", in: 5.5, want: 5.5},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			got, err := ValidateConfig(bounded, map[string]any{"f": tc.in})
+			if err != nil {
+				t.Fatalf("ValidateConfig(%v): %v", tc.in, err)
+			}
+			f, ok := got["f"].(float64)
+			if !ok || f != tc.want {
+				t.Fatalf("f = %#v (%T), want float64 %v", got["f"], got["f"], tc.want)
+			}
+		})
+	}
+	unbounded := []ConfigField{{Key: "f", Type: ConfigTypeFloat}}
+	for _, tc := range []struct {
+		name string
+		in   float64
+	}{
+		{name: "max float64", in: math.MaxFloat64},
+		{name: "min float64", in: -math.MaxFloat64},
+		{name: "smallest nonzero", in: math.SmallestNonzeroFloat64},
+	} {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			got, err := ValidateConfig(unbounded, map[string]any{"f": tc.in})
+			if err != nil {
+				t.Fatalf("ValidateConfig(%v): %v", tc.in, err)
+			}
+			if f, ok := got["f"].(float64); !ok || f != tc.in {
+				t.Fatalf("f = %#v, want %v", got["f"], tc.in)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		in      float64
+		wantErr string
+	}{
+		{name: "below min", in: -0.1, wantErr: "less than minimum"},
+		{name: "above max", in: 10.1, wantErr: "greater than maximum"},
+	} {
+		t.Run("out_of_range_"+tc.name, func(t *testing.T) {
+			got, err := ValidateConfig(bounded, map[string]any{"f": tc.in})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || got != nil {
+				t.Fatalf("ValidateConfig(%v) = %#v, %v; want %q", tc.in, got, err, tc.wantErr)
+			}
+		})
+	}
+
+	for _, def := range []any{math.NaN(), math.Inf(1), math.Inf(-1), float32(math.NaN())} {
+		err := ValidateConfigSchema([]ConfigField{{Key: "f", Type: ConfigTypeFloat, Default: def}})
+		if err == nil || !strings.Contains(err.Error(), "invalid default") {
+			t.Fatalf("default %v err = %v, want invalid default", def, err)
+		}
+	}
+
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest:     testManifest("float-574", ScopeAccount),
+			ConfigSchema: bounded,
+			Setup:        func(*Context) (any, error) { return "ok", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := reg.ValidatePluginConfigs(map[string]map[string]any{"float-574": {"f": bad}}); err == nil ||
+			!strings.Contains(err.Error(), `plugin: config "float-574"`) || !strings.Contains(err.Error(), "expected float") {
+			t.Fatalf("ValidatePluginConfigs(%v) err = %v, want expected float", bad, err)
+		}
+	}
+	if err := reg.ValidatePluginConfigs(map[string]map[string]any{"float-574": {"f": 5.5}}); err != nil {
+		t.Fatalf("ValidatePluginConfigs valid boundary rejected: %v", err)
+	}
+}
+
 func TestValidateConfigSchemaDefinition(t *testing.T) {
 	tests := []struct {
 		name    string

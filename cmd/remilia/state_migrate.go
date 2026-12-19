@@ -52,6 +52,8 @@ func runStateCommandContext(ctx context.Context, args []string, stdout, stderr i
 	switch args[0] {
 	case "migrate":
 		return runStateMigrate(ctx, args[1:], stdout, stderr)
+	case "reencrypt":
+		return runStateReencrypt(ctx, args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printStateUsage(stdout)
 		return 0
@@ -68,6 +70,8 @@ func printStateUsage(w io.Writer) {
 	fmt.Fprintln(w, "                         [--from-dir root] [--to-dir root] [--from-addr addr] [--to-addr addr]")
 	fmt.Fprintln(w, "                         [--from-username u] [--from-password p] [--to-username u] [--to-password p]")
 	fmt.Fprintln(w, "                         [--from-prefix state:] [--to-prefix state:] [--dry-run] [--offline | --lease-protected]")
+	fmt.Fprintln(w, "  remilia state reencrypt --config path [--account tenant/platform/account] [--dry-run] [--json]")
+	fmt.Fprintln(w, "                          [--offline | --lease-protected] [--backup file ...] [--backup-scope scope] [--audit-path path]")
 }
 
 func parseStateMigrateArgs(args []string, stderr io.Writer) (stateMigrateOptions, error) {

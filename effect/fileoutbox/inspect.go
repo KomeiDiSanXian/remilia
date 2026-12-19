@@ -1,6 +1,7 @@
 package fileoutbox
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -8,6 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
 )
 
 // Info 是文件 outbox 日志的只读快照。
@@ -24,6 +28,8 @@ type Info struct {
 	Corrupted bool `json:"corrupted"`
 	// Truncated 表示尾部有未写完的帧（运行期正常现象）。
 	Truncated bool `json:"truncated"`
+	// OrphanTemps 是压缩中断遗留的 outbox.log.compact-* 文件数。
+	OrphanTemps int `json:"orphan_temps"`
 }
 
 // Inspect 只读扫描 dir 下的 outbox.log。
@@ -46,9 +52,21 @@ func Inspect(dir string) (Info, error) {
 		return Info{}, fmt.Errorf("fileoutbox: inspect stat: %w", err)
 	}
 
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Info{}, fmt.Errorf("fileoutbox: inspect dir: %w", err)
+	}
+	info := Info{Bytes: st.Size()}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(entry.Name(), "outbox.log.compact-") {
+			info.OrphanTemps++
+		}
+	}
 	effects := make(map[uint64]struct{})
 	commits := make(map[uint64]struct{})
-	info := Info{Bytes: st.Size()}
 	var offset int64
 	for offset < st.Size() {
 		var header [headerSize]byte
@@ -107,6 +125,28 @@ func Inspect(dir string) (Info, error) {
 		}
 	}
 	return info, nil
+}
+
+// Repair 通过正常 Open 恢复流程重放/重写损坏或撕裂尾部日志，保留可恢复效果，
+// 清理 outbox.log.compact-* 临时文件并关闭句柄。调用方必须先确认没有活跃 owner。
+func Repair(ctx context.Context, dir string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("fileoutbox: empty dir")
+	}
+	o, err := Open(ctx, Config{
+		Dir:  dir,
+		Send: func(context.Context, effect.Effect) error { return nil },
+	})
+	if err != nil {
+		return err
+	}
+	return o.Close(ctx)
 }
 
 // validPartialHeader 校验撕裂帧的前缀是否与 outbox 魔数/版本一致。

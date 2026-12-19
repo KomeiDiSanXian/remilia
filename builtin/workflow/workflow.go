@@ -94,13 +94,13 @@ func New() *plugin.Descriptor {
 			{Key: "dead_letter", Type: plugin.ConfigTypeBool, Description: "动作失败写入有界死信诊断"},
 			{Key: "limits", Type: plugin.ConfigTypeAny, Description: "文档/规则/动作/模板/超时/并发上限"},
 			{Key: "secrets", Type: plugin.ConfigTypeAny, Description: "命名秘密值（仅 secret:// 引用解析）"},
-			{Key: "machines", Type: plugin.ConfigTypeAny, Description: "工作流可用的 FSM 会话机声明"},
+			{Key: "machines", Type: plugin.ConfigTypeAny, Description: "工作流可用的 FSM 会话机声明（name/initial/states 必填，可选 transitions）"},
 			{Key: "exposed_commands", Type: plugin.ConfigTypeAny, Description: "显式暴露给 command 动作的命令及附加权限"},
 			{Key: "rules", Type: plugin.ConfigTypeAny, Description: "版本化规则列表"},
 		},
 		ValidateConfig: func(cfg map[string]any) error {
 			_, err := coreworkflow.ParseConfig(cfg, configPrefix)
-			return err
+			return coreworkflow.RedactConfigError(cfg, err)
 		},
 		Setup:  setup,
 		Reload: reload,
@@ -291,8 +291,9 @@ func (p *Plugin) applyConfig(raw map[string]any, regCtx *plugin.Context) error {
 	}
 	doc, err := coreworkflow.ParseConfig(raw, configPrefix)
 	if err != nil {
-		p.recordValidationErrors(err)
-		return err
+		redacted := coreworkflow.RedactConfigError(raw, err)
+		p.recordValidationErrors(redacted)
+		return redacted
 	}
 	p.lifeMu.Lock()
 	defer p.lifeMu.Unlock()

@@ -65,12 +65,19 @@ plugins:
 
 配置校验规则：
 
-- `sources[].name` 必填且唯一，只允许字母/数字/`_`/`.`/`-`；
+- `sources[].name` 必填且唯一，使用共享插件标识符规则（1..100 字节，首字符为 ASCII
+  字母/数字，其余只允许字母/数字/`_`/`.`/`-`，禁止 `..`）；
 - `type: directory` 必须提供 `path`，拒绝 `url`、`scheme://` 路径以及 `token_env`/`ca_file`；
 - `type: https` 必须提供 `url`，只允许 `https`、必须有 host、禁止内嵌 `user:pass@` 凭据；
 - `token_env` 必须是环境变量名；`ca_file` 必须是可读 PEM（在构造 Manager 时加载）；
 - `channel` 只能是 `stable|rc|beta`；`retries` 0..5；`timeout` >0 且 <=5m；各大小上限非负并有上界（`max_extract_files` <=10000）；
-- 保留名 `trust`/`registry` 不能作为插件包名或 `external_plugins[].name`。
+- 保留名 `trust`/`registry` 不能作为插件包名或 `external_plugins[].name`；
+- 插件标识符（`Manifest.Name`、`external_plugins[].name`、索引包名、包管理器状态、
+  脚手架生成与 `pluginlint` 静态校验）统一使用 `plugin.ValidatePluginName`：1..100
+  字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、
+  控制字符、路径穿越 `..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`（#609）。
+  因此接受的名称不会产生调度器 `name/` 前缀碰撞、状态命名空间冒号歧义或 admin 路由
+  路径冲突。
 
 ## 3. CLI
 
@@ -210,7 +217,7 @@ remilia plugin recover --json
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `schema` | 是 | 固定为 `1`；其它值立即拒绝 |
-| `packages[].name` | 是 | 插件名；整体唯一；只允许字母/数字/`_`/`.`/`-`；保留名 `trust`/`registry` 拒绝 |
+| `packages[].name` | 是 | 插件名；整体唯一；共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余字母/数字/`_`/`.`/`-`，禁止 `..`）；保留名 `trust`/`registry` 拒绝（#609） |
 | `versions[].version` | 是 | semver 文本；同一包内按规范化语义版本去重（如 `1.0.0` 与 `v1.0.0` 冲突）；版本必须与签名 manifest 的 `version` 完全一致 |
 | `source` | 否 | 省略即 `wasm`；仅支持 `wasm`，`process` 等拒绝 |
 | `channel` | 否 | `stable`/`rc`/`beta`；省略时按版本预发布推导（无预发布=stable，`rc.*`=rc，其它预发布=beta）；显式值必须与推导一致 |

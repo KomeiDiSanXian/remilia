@@ -388,12 +388,190 @@ func (s *ObjectStore) writeAccess(ctx context.Context, hash string, accessed tim
 	}
 }
 
-func (s *ObjectStore) writeLookupIndex(ctx context.Context, kind, value, hash string) {
+func (s *ObjectStore) putLookupIndex(ctx context.Context, indexKey, hash string) error {
 	raw, err := jsonx.Marshal(lookupRef{Hash: hash})
 	if err != nil {
-		return
+		return err
 	}
-	_ = s.backend.putKey(ctx, lookupIndexKey(kind, value), raw, nil)
+	return s.backend.putKey(ctx, indexKey, raw, nil)
+}
+
+func (s *ObjectStore) writeLookupIndex(ctx context.Context, kind, value, hash string) {
+	_ = s.putLookupIndex(ctx, lookupIndexKey(kind, value), hash)
+}
+
+// readLookupIndexHash 读取 lookup 索引当前指向的 hash 与 ETag。
+// 索引缺失、损坏或 hash 非法时 found 为 false（损坏条目交由 GC 清理）。
+func (s *ObjectStore) readLookupIndexHash(ctx context.Context, indexKey string) (hash, etag string, found bool, err error) {
+	obj, err := s.backend.getKey(ctx, indexKey, 64<<10)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	var ref lookupRef
+	if err := jsonx.Unmarshal(obj.Data, &ref); err != nil {
+		return "", obj.Info.ETag, false, nil
+	}
+	normalized, normalizeErr := NormalizeHash(ref.Hash)
+	if normalizeErr != nil {
+		return "", obj.Info.ETag, false, nil
+	}
+	return normalized, obj.Info.ETag, true, nil
+}
+
+// lookupTargetLive 判断 hash 对应记录存在、未过期且满足 match。
+func (s *ObjectStore) lookupTargetLive(ctx context.Context, hash string, match func(Entry) bool) (bool, error) {
+	head, err := s.backend.headKey(ctx, recordKeyForHash(hash))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	entry, _, err := s.readRecordHeader(ctx, hash, &head)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrCorrupt) {
+			return false, nil
+		}
+		return false, err
+	}
+	if entryExpired(entry, s.now()) || !match(entry) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// newerLookupCandidate 定义共享查找键的确定性替代顺序：
+// Created 较新优先，其次 Accessed 较新，最后 hash 字典序较小优先（#572）。
+func newerLookupCandidate(bestHash string, best Entry, hash string, entry Entry) bool {
+	if bestHash == "" {
+		return true
+	}
+	if !entry.Created.Equal(best.Created) {
+		return entry.Created.After(best.Created)
+	}
+	if !entry.Accessed.Equal(best.Accessed) {
+		return entry.Accessed.After(best.Accessed)
+	}
+	return hash < bestHash
+}
+
+// findLookupReplacement 查找除 excludeHash 外仍存活且满足 match 的确定性替代项。
+func (s *ObjectStore) findLookupReplacement(ctx context.Context, excludeHash string, match func(Entry) bool) (string, error) {
+	records, err := s.backend.listKeys(ctx, "records/")
+	if err != nil {
+		return "", err
+	}
+	now := s.now()
+	bestHash := ""
+	var best Entry
+	for _, item := range records {
+		if err := ctx.Err(); err != nil {
+			return "", objectContextError(err)
+		}
+		hash := hashFromRecordKey(item.Key)
+		if hash == "" || hash == excludeHash {
+			continue
+		}
+		head, headErr := s.backend.headKey(ctx, recordKeyForHash(hash))
+		if headErr != nil {
+			if errors.Is(headErr, ErrNotFound) {
+				continue
+			}
+			return "", headErr
+		}
+		entry, _, headerErr := s.readRecordHeader(ctx, hash, &head)
+		if headerErr != nil {
+			if errors.Is(headerErr, ErrNotFound) || errors.Is(headerErr, ErrCorrupt) {
+				continue
+			}
+			return "", headerErr
+		}
+		if entryExpired(entry, now) || !match(entry) {
+			continue
+		}
+		if newerLookupCandidate(bestHash, best, hash, entry) {
+			bestHash, best = hash, entry
+		}
+	}
+	return bestHash, nil
+}
+
+// removeLookupIndexKeyIfOwner 仅在索引仍指向 hash 时用 ETag 条件删除；412 重试。
+func (s *ObjectStore) removeLookupIndexKeyIfOwner(ctx context.Context, indexKey, hash string) error {
+	for range 5 {
+		current, etag, found, err := s.readLookupIndexHash(ctx, indexKey)
+		if err != nil {
+			return err
+		}
+		if !found || current != hash {
+			return nil
+		}
+		err = s.backend.deleteKey(ctx, indexKey, etag)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if errors.Is(err, ErrPreconditionFailed) {
+			continue
+		}
+		return err
+	}
+	return ErrPreconditionFailed
+}
+
+// removeLookupIndexIfOwner 在索引仍指向 hash 时条件移除：
+// 存在其他存活匹配对象则确定性改指向替代项，否则 ETag 条件删除，避免误删共享键索引（#572）。
+func (s *ObjectStore) removeLookupIndexIfOwner(ctx context.Context, kind, value, hash string, match func(Entry) bool) error {
+	if kind == "" || value == "" || hash == "" {
+		return nil
+	}
+	indexKey := lookupIndexKey(kind, value)
+	for range 5 {
+		current, etag, found, err := s.readLookupIndexHash(ctx, indexKey)
+		if err != nil {
+			return err
+		}
+		if !found || current != hash {
+			return nil
+		}
+		live, liveErr := s.lookupTargetLive(ctx, hash, match)
+		if liveErr != nil {
+			return liveErr
+		}
+		if live {
+			return nil
+		}
+		replacement, findErr := s.findLookupReplacement(ctx, hash, match)
+		if findErr != nil {
+			return findErr
+		}
+		if replacement != "" {
+			if err := s.putLookupIndex(ctx, indexKey, replacement); err != nil {
+				return err
+			}
+			replacementLive, verifyErr := s.lookupTargetLive(ctx, replacement, match)
+			if verifyErr == nil && !replacementLive {
+				_ = s.removeLookupIndexIfOwner(ctx, kind, value, replacement, match)
+			}
+			return nil
+		}
+		err = s.backend.deleteKey(ctx, indexKey, etag)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			// 同一 hash 被并发 Put 重建时索引内容/ETag 可能相同；删除后确认目标仍存活则恢复索引（#572）。
+			live, liveErr := s.lookupTargetLive(ctx, hash, match)
+			if liveErr == nil && live {
+				_ = s.putLookupIndex(ctx, indexKey, hash)
+			}
+			return nil
+		}
+		if errors.Is(err, ErrPreconditionFailed) {
+			continue
+		}
+		return err
+	}
+	return ErrPreconditionFailed
 }
 
 // readRecordHeader 通过 HEAD + 单次 Range GET 读取记录 header（不下载内容字节）。
@@ -578,16 +756,29 @@ func (s *ObjectStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, err
 	}
 	s.writeAccess(ctx, hash, now, hits)
 	if oldEntry.SourceURL != "" && oldEntry.SourceURL != entry.SourceURL {
-		_ = s.backend.deleteKey(ctx, lookupIndexKey("url", oldEntry.SourceURL), "")
+		oldURL := oldEntry.SourceURL
+		_ = s.removeLookupIndexIfOwner(ctx, "url", oldURL, hash, func(e Entry) bool { return e.SourceURL == oldURL })
 	}
 	if oldEntry.SourceKey != "" && oldEntry.SourceKey != entry.SourceKey {
-		_ = s.backend.deleteKey(ctx, lookupIndexKey("source", oldEntry.SourceKey), "")
+		oldKey := oldEntry.SourceKey
+		_ = s.removeLookupIndexIfOwner(ctx, "source", oldKey, hash, func(e Entry) bool { return e.SourceKey == oldKey })
 	}
 	if entry.SourceURL != "" {
 		s.writeLookupIndex(ctx, "url", entry.SourceURL, hash)
 	}
 	if entry.SourceKey != "" {
 		s.writeLookupIndex(ctx, "source", entry.SourceKey, hash)
+	}
+	// 与并发 Delete/GC 竞争时记录可能已被删除：条件清理刚写入的悬空索引指针（#572）。
+	if _, headErr := s.backend.headKey(ctx, recordKeyForHash(hash)); errors.Is(headErr, ErrNotFound) {
+		if entry.SourceURL != "" {
+			urlValue := entry.SourceURL
+			_ = s.removeLookupIndexIfOwner(ctx, "url", urlValue, hash, func(e Entry) bool { return e.SourceURL == urlValue })
+		}
+		if entry.SourceKey != "" {
+			keyValue := entry.SourceKey
+			_ = s.removeLookupIndexIfOwner(ctx, "source", keyValue, hash, func(e Entry) bool { return e.SourceKey == keyValue })
+		}
 	}
 	s.touchLocal(entry)
 	s.enforcePutLimits(ctx, hash)
@@ -922,10 +1113,12 @@ func (s *ObjectStore) Delete(ctx context.Context, ref Ref) error {
 		s.mu.Unlock()
 		_ = s.backend.deleteKey(ctx, accessKeyForHash(hash), "")
 		if entry.SourceURL != "" {
-			_ = s.backend.deleteKey(ctx, lookupIndexKey("url", entry.SourceURL), "")
+			urlValue := entry.SourceURL
+			_ = s.removeLookupIndexIfOwner(ctx, "url", urlValue, hash, func(e Entry) bool { return e.SourceURL == urlValue })
 		}
 		if entry.SourceKey != "" {
-			_ = s.backend.deleteKey(ctx, lookupIndexKey("source", entry.SourceKey), "")
+			keyValue := entry.SourceKey
+			_ = s.removeLookupIndexIfOwner(ctx, "source", keyValue, hash, func(e Entry) bool { return e.SourceKey == keyValue })
 		}
 		return nil
 	}
@@ -1151,8 +1344,20 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time) (GCResult, error) {
 			result.Orphans++
 		}
 	}
-	for _, prefix := range []string{"lookup/url/", "lookup/source/"} {
-		lookups, listErr := s.backend.listKeys(ctx, prefix)
+	type gcLookupItem struct {
+		kind string
+		key  string
+		obj  keyObject
+	}
+	var lookupItems []gcLookupItem
+	for _, spec := range []struct {
+		kind   string
+		prefix string
+	}{
+		{kind: "url", prefix: "lookup/url/"},
+		{kind: "source", prefix: "lookup/source/"},
+	} {
+		lookups, listErr := s.backend.listKeys(ctx, spec.prefix)
 		if listErr != nil {
 			continue
 		}
@@ -1164,23 +1369,144 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time) (GCResult, error) {
 			if getErr != nil {
 				continue
 			}
-			var ref lookupRef
-			if jsonx.Unmarshal(obj.Data, &ref) != nil {
+			lookupItems = append(lookupItems, gcLookupItem{kind: spec.kind, key: item.Key, obj: obj})
+		}
+	}
+	if len(lookupItems) > 0 {
+		const (
+			lookupMetaMissing = iota
+			lookupMetaLive
+			lookupMetaUnavailable
+		)
+		type gcLookupMeta struct {
+			entry  Entry
+			status int
+		}
+		metaCache := make(map[string]gcLookupMeta, len(remaining))
+		loadMeta := func(hash string) gcLookupMeta {
+			if cached, ok := metaCache[hash]; ok {
+				return cached
+			}
+			var out gcLookupMeta
+			head, headErr := s.backend.headKey(ctx, recordKeyForHash(hash))
+			switch {
+			case errors.Is(headErr, ErrNotFound):
+				out.status = lookupMetaMissing
+			case headErr != nil:
+				out.status = lookupMetaUnavailable
+			default:
+				entry, _, headerErr := s.readRecordHeader(ctx, hash, &head)
+				switch {
+				case errors.Is(headerErr, ErrNotFound), errors.Is(headerErr, ErrCorrupt):
+					out.status = lookupMetaMissing
+				case headerErr != nil:
+					out.status = lookupMetaUnavailable
+				default:
+					out.entry = entry
+					out.status = lookupMetaLive
+				}
+			}
+			metaCache[hash] = out
+			return out
+		}
+		type gcLookupCandidate struct {
+			hash  string
+			entry Entry
+		}
+		candidates := map[string][]gcLookupCandidate{}
+		for hash := range remaining {
+			meta := loadMeta(hash)
+			if meta.status != lookupMetaLive || entryExpired(meta.entry, now) {
 				continue
 			}
-			hash, normErr := NormalizeHash(ref.Hash)
-			if normErr == nil {
-				if _, ok := remaining[hash]; ok {
-					continue
-				}
-				if _, headErr := s.backend.headKey(ctx, recordKeyForHash(hash)); headErr == nil {
-					continue
-				} else if !errors.Is(headErr, ErrNotFound) {
-					continue
+			if meta.entry.SourceURL != "" {
+				k := lookupIndexKey("url", meta.entry.SourceURL)
+				candidates[k] = append(candidates[k], gcLookupCandidate{hash: hash, entry: meta.entry})
+			}
+			if meta.entry.SourceKey != "" {
+				k := lookupIndexKey("source", meta.entry.SourceKey)
+				candidates[k] = append(candidates[k], gcLookupCandidate{hash: hash, entry: meta.entry})
+			}
+		}
+		lookupEntryMatches := func(kind, indexKey string, entry Entry) bool {
+			switch kind {
+			case "url":
+				return entry.SourceURL != "" && lookupIndexKey("url", entry.SourceURL) == indexKey
+			case "source":
+				return entry.SourceKey != "" && lookupIndexKey("source", entry.SourceKey) == indexKey
+			default:
+				return false
+			}
+		}
+		for _, item := range lookupItems {
+			if err := ctx.Err(); err != nil {
+				return result, objectContextError(err)
+			}
+			var ref lookupRef
+			currentHash := ""
+			indexValid := jsonx.Unmarshal(item.obj.Data, &ref) == nil
+			if indexValid {
+				normalized, normErr := NormalizeHash(ref.Hash)
+				if normErr == nil {
+					currentHash = normalized
+				} else {
+					indexValid = false
 				}
 			}
-			if err := s.backend.deleteKey(ctx, item.Key, obj.Info.ETag); err == nil {
+			currentValid := false
+			if indexValid {
+				meta := loadMeta(currentHash)
+				switch meta.status {
+				case lookupMetaUnavailable:
+					// 后端瞬时错误不当作孤儿删除，保留给下次 GC。
+					continue
+				case lookupMetaLive:
+					if !entryExpired(meta.entry, now) && lookupEntryMatches(item.kind, item.key, meta.entry) {
+						currentValid = true
+					}
+				}
+			}
+			if currentValid {
+				continue
+			}
+			bestHash := ""
+			var bestEntry Entry
+			for _, cand := range candidates[item.key] {
+				if cand.hash == currentHash {
+					continue
+				}
+				if newerLookupCandidate(bestHash, bestEntry, cand.hash, cand.entry) {
+					bestHash, bestEntry = cand.hash, cand.entry
+				}
+			}
+			if bestHash != "" {
+				if err := s.putLookupIndex(ctx, item.key, bestHash); err != nil {
+					if ctx.Err() != nil {
+						return result, objectContextError(ctx.Err())
+					}
+					continue
+				}
+				live, liveErr := s.lookupTargetLive(ctx, bestHash, func(e Entry) bool {
+					return lookupEntryMatches(item.kind, item.key, e)
+				})
+				if liveErr == nil && !live {
+					_ = s.removeLookupIndexKeyIfOwner(ctx, item.key, bestHash)
+				}
 				result.Orphans++
+				continue
+			}
+			if err := s.backend.deleteKey(ctx, item.key, item.obj.Info.ETag); err == nil {
+				result.Orphans++
+				if indexValid {
+					live, liveErr := s.lookupTargetLive(ctx, currentHash, func(e Entry) bool {
+						return lookupEntryMatches(item.kind, item.key, e)
+					})
+					if liveErr == nil && live {
+						_ = s.putLookupIndex(ctx, item.key, currentHash)
+					}
+				}
+			} else if ctx.Err() != nil {
+				return result, objectContextError(ctx.Err())
 			}
 		}
 	}

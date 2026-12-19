@@ -2393,6 +2393,16 @@ func (c *Config) AccountDLQDir(ac AccountConfig) string {
 	if !c.DLQ.Enabled {
 		return ""
 	}
+	return c.AccountDLQDirPath(ac)
+}
+
+// AccountDLQFilePath 返回账号 handler JSONL 文件的确定路径（即使 dlq.enabled=false
+// 也可用于运维只读检查/清理历史记录；BuildDLQ 仍以 AccountDLQDir 判断是否启用）。
+func (c *Config) AccountDLQFilePath(ac AccountConfig) string {
+	return filepath.Join(c.AccountDLQDirPath(ac), "handler.jsonl")
+}
+
+func (c *Config) AccountDLQDirPath(ac AccountConfig) string {
 	if c.DLQ.Dir != "" {
 		return filepath.Join(c.DLQ.Dir, ac.Tenant, ac.Platform, ac.Account)
 	}

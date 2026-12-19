@@ -375,6 +375,6 @@ Stream 字段：`schema`、`id`、`type`、`tenant`、`platform`、`account`、`
 - **spool**：入口的 durable 队列；egress 不替代 spool，也不改变提交语义。
 - **outbox**：效果发送的 durable 队列；egress 只在发送成功后发布，不参与重试。
 - **handler DLQ**（`dlq.dir`）：handler 失败的死信；与 egress DLQ 是两套文件，
-  目录不要混用。
+  目录不要混用。检查与重投见 [Handler 死信检查与重投](./DLQ.md)。
 - **media**（#238）：egress 只携带 `media_hash`/`url`，不传输字节；需要字节时由接收方
   通过自己的媒体通道获取。

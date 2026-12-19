@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 )
 
 // Definition 是一个命令的静态定义。
@@ -165,10 +164,8 @@ func Parse(content, prefix string) (Invocation, bool) {
 	if content == "" {
 		return Invocation{}, false
 	}
-	// 无空白的命令（绝大多数 /ping 类命令）不需要切词，直接零分配返回。
-	if strings.IndexFunc(content, unicode.IsSpace) < 0 {
-		return Invocation{Content: content, Name: content}, true
-	}
+	// 统一走 split：无空白场景也必须遵守引号/转义与空 token 规则（#574）。
+	// split 内部对不含引号/反斜杠的输入使用 strings.Fields 快路径。
 	tokens, err := split(content)
 	if err != nil || len(tokens) == 0 || tokens[0] == "" {
 		return Invocation{}, false

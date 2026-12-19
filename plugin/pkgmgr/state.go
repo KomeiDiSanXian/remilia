@@ -136,7 +136,7 @@ func ParseState(data []byte) (*State, error) {
 	seen := make(map[string]struct{}, len(state.Plugins))
 	for i := range state.Plugins {
 		rec := &state.Plugins[i]
-		if err := validateIdentifier(rec.Name); err != nil {
+		if err := validatePluginName(rec.Name); err != nil {
 			return nil, fmt.Errorf("plugins[%d]: %v", i, err)
 		}
 		if _, dup := seen[rec.Name]; dup {

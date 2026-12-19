@@ -550,16 +550,35 @@ func (m *Manager) Reload(ctx context.Context, s *Session) (*Session, error) {
 		m.cacheDelete(k)
 		return nil, state.ErrNotFound
 	}
-	remaining := def.TTL
+	// 修复 #573：Reload 同样按 UpdatedAt+TTL 判定过期，不返回 store 中残留的过期记录。
+	now := m.now()
+	remaining := sessionTTL(def)
 	if !latest.UpdatedAt.IsZero() {
-		remaining = latest.UpdatedAt.Add(def.TTL).Sub(m.now())
+		remaining = latest.UpdatedAt.Add(remaining).Sub(now)
 	}
-	if remaining > 0 {
-		m.cachePut(k, &latest, remaining)
-	} else {
+	if remaining <= 0 {
 		m.cacheDelete(k)
+		return nil, state.ErrNotFound
 	}
+	m.cachePut(k, &latest, remaining)
 	return cloneSession(&latest), nil
+}
+
+// sessionTTL 返回会话机有效 TTL；未注册/零值定义与 AllSessions 一致回退默认 TTL。
+func sessionTTL(def Definition) time.Duration {
+	if def.TTL > 0 {
+		return def.TTL
+	}
+	return defaultSessionTTL
+}
+
+// sessionExpired 按 Manager 时钟判断会话是否到达或超过 UpdatedAt+TTL。
+// UpdatedAt 为零的旧记录保持兼容，按未过期处理。
+func (m *Manager) sessionExpired(def Definition, s *Session, now time.Time) bool {
+	if s == nil || s.UpdatedAt.IsZero() {
+		return false
+	}
+	return !now.Before(s.UpdatedAt.Add(sessionTTL(def)))
 }
 
 // Save 持久化会话（End 后调用无效）。
@@ -607,12 +626,20 @@ func (m *Manager) definition(name string) (Definition, bool) {
 	return def, ok
 }
 
+// load 从缓存或 store 加载会话；超过 UpdatedAt+TTL（按 Manager 时钟判定）的记录
+// 视为不存在，即使 store 因时钟差异、保留策略或后端延迟尚未驱逐该 key。
 func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Session, error) {
 	key, err := sessionKey(def, ev)
 	if err != nil {
 		return nil, err
 	}
+	// 修复 #573：缓存命中前同样按当前定义 TTL 校验，避免 reload/时钟变化后缓存
+	// 把已过期会话继续返回给活跃路由。
 	if cached, ok := m.cacheGet(key); ok {
+		if m.sessionExpired(def, cached, m.now()) {
+			m.cacheDelete(key)
+			return nil, state.ErrNotFound
+		}
 		return cached, nil
 	}
 	// 缓存未命中：读 store，再用墓碑代数判断会话是否已被 End（修复 #203/#279）。
@@ -635,15 +662,20 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if tomb > 0 && tomb >= s.Generation {
 		return nil, state.ErrNotFound
 	}
+	now := m.now()
+	// 修复 #573：Manager 时钟与 backend TTL 时钟可能不同，load/Get/AllSessions 必须
+	// 统一按 UpdatedAt+def.TTL 判定过期；过期记录不得返回也不得写入缓存。
+	if m.sessionExpired(def, &s, now) {
+		m.cacheDelete(key)
+		return nil, state.ErrNotFound
+	}
 	// 修复 #199：store 的 TTL 从最后一次 Save 的 UpdatedAt 起算，缓存只能用剩余 TTL，
 	// 否则重新加载会把会话寿命再延长一个完整 TTL，超过 store 的实际过期时间。
-	remaining := def.TTL
+	remaining := sessionTTL(def)
 	if !s.UpdatedAt.IsZero() {
-		remaining = s.UpdatedAt.Add(def.TTL).Sub(m.now())
+		remaining = s.UpdatedAt.Add(remaining).Sub(now)
 	}
-	if remaining > 0 {
-		m.cachePut(key, &s, remaining)
-	}
+	m.cachePut(key, &s, remaining)
 	return cloneSession(&s), nil
 }
 
@@ -871,11 +903,7 @@ func (m *Manager) AllSessions(ctx context.Context) ([]Session, error) {
 			if session.Machine != def.Name {
 				continue
 			}
-			ttl := def.TTL
-			if ttl <= 0 {
-				ttl = defaultSessionTTL
-			}
-			if !session.UpdatedAt.IsZero() && now.After(session.UpdatedAt.Add(ttl)) {
+			if m.sessionExpired(def, &session, now) {
 				continue
 			}
 			out = append(out, session)
@@ -929,6 +957,10 @@ func (m *Manager) Cancel(ctx context.Context, machine, chatID, userID string) (b
 	}
 	if session.Machine != def.Name {
 		return false, errors.New("fsm: session machine mismatch")
+	}
+	if m.sessionExpired(def, &session, m.now()) {
+		m.cacheDelete(k)
+		return false, nil
 	}
 	tomb, err := m.tombstoneGen(ctx, k)
 	if err != nil {

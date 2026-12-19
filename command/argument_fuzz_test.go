@@ -3,6 +3,7 @@ package command
 import (
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -27,6 +28,12 @@ func FuzzCommandTextParse(f *testing.F) {
 		"/cmd --ban=false --ban",
 		"/cmd --ban -- --ban=false",
 		"/cmd --ban=",
+		`""`,
+		`"ping"`,
+		`"oops`,
+		`/"` + `"`,
+		`p\i\n\g`,
+		`\"ping\"`,
 	} {
 		f.Add(seed)
 	}
@@ -51,6 +58,20 @@ func FuzzCommandTextParse(f *testing.F) {
 			}
 			if len(inv.Args) > 0 && inv.Sub != inv.Args[0] {
 				t.Fatalf("Sub = %q, want first arg %q", inv.Sub, inv.Args[0])
+			}
+			// #574：带引号/转义的输入（无论有无空白）都必须与 split 词法一致。
+			trimmed := strings.TrimSpace(content)
+			if prefix != "" && strings.HasPrefix(trimmed, prefix) {
+				trimmed = trimmed[len(prefix):]
+			}
+			if strings.ContainsAny(trimmed, "\"'\\") {
+				tokens, splitErr := split(trimmed)
+				if splitErr != nil || len(tokens) == 0 || tokens[0] == "" {
+					t.Fatalf("Parse(%q, %q) accepted invalid quoted/escaped content: %+v (split=%v, %v)", content, prefix, inv, tokens, splitErr)
+				}
+				if inv.Name != tokens[0] {
+					t.Fatalf("Parse(%q, %q) Name = %q, split token = %q", content, prefix, inv.Name, tokens[0])
+				}
 			}
 			for name, bare := range inv.BoolFlags {
 				if !bare {

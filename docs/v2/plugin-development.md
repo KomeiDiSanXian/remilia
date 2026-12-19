@@ -70,7 +70,7 @@ if err := reg.Register(hello.New); err != nil {
 | 字段 | 说明 |
 |---|---|
 | `APIVersion` | 固定 `v2` |
-| `Name` | 唯一插件名；配置键 `plugins.<name>` 用的就是它 |
+| `Name` | 唯一插件名；共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余字母/数字/`_`/`.`/`-`，禁止 `..`，保留 `trust`/`registry`）；配置键 `plugins.<name>` 用的就是它（#609） |
 | `Version` | 插件 semver，独立于 framework/distribution |
 | `Description` | 帮助/展示 |
 | `Scope` | `account` / `node` / `cluster` |
@@ -185,6 +185,8 @@ ConfigSchema: []plugin.ConfigField{
 
 - `enum` 支持 string/secret/file_path/int/float/bool；`pattern`/`regex` 二选一（string、secret、
   file_path 及 string_list 元素）；`min`/`max` 为闭区间，作用于数值、字符串 rune 长度或列表长度；
+  `ConfigTypeFloat` 只接受有限浮点值（拒绝 `NaN`/`±Inf`，即使未声明 `min`/`max`），默认值同样
+  按此校验；
 - `type: secret` / `secret: true` 字段在 `--check`、Host 启动与 harness 校验错误、日志、审计中
   脱敏为 `"[REDACTED]"`（`app.CollectConfigSecrets` 也会收集 schema secret 值）；
 - `type: file_path` 校验非空/控制字符/路径形式，可选 `must_exist: true` 要求存在且是普通文件；

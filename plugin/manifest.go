@@ -71,6 +71,9 @@ func (m Manifest) Validate() error {
 	if m.Name == "" {
 		return errors.New("plugin: manifest name is required")
 	}
+	if err := ValidatePluginName(m.Name); err != nil {
+		return fmt.Errorf("plugin: manifest name %q: %w", m.Name, err)
+	}
 	switch m.Scope {
 	case ScopeAccount, ScopeNode, ScopeCluster:
 	default:

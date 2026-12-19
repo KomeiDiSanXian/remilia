@@ -235,7 +235,13 @@ placement:
 - 仅评估本节点 `owned && ready && 非 draining` 账号；**永不移动 draining/unready 账号**。
   违规来源为 affinity/anti-affinity 或容量超额（容量按 key 降序选择超额账号），需连续达到
   `hysteresis`、最小违规持续时间与 `cooldown` 才会计划 `drain`；每轮动作受
-  `max_moves_per_cycle` 限制，避免抖动/雷群。dry-run 完全无副作用。
+  `max_moves_per_cycle` 限制，避免抖动/雷群。
+- `watch.dry_run: true` 使用**独立的预览追踪器**累计连续 dry-run 评估样本（首次可基于同名
+  真实追踪器副本模拟），因此从空状态也能达到 `hysteresis` / `min_violation_duration` 并
+  返回带准确 `samples`/`since` 的 `planned` 动作，但**绝不执行 drain**，也不修改真实追踪器、
+  `last_move` 冷却、指标/所有权/租约。预览遵循已有真实冷却；真实评估会清空预览追踪器，
+  预览观测不会提前触发真实动作；`GET /api/v1/placement` 在 `watch.dry_run: true` 时显示
+  预览追踪器的 `pending_samples` 进度。
 - placement 策略重载流程：编辑配置 / `PUT /api/v1/config`（owner）→
   `POST /api/v1/config/reload` 接受配置（`restart_required` 包含 `placement`）→
   `POST /api/v1/placement/reload`（owner）原子应用最新策略 → `GET /api/v1/placement`

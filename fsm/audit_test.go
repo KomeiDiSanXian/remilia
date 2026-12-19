@@ -117,7 +117,7 @@ func TestLoadCachesRemainingStoreTTL(t *testing.T) {
 	}
 }
 
-// 修复 #199：剩余 TTL 已耗尽时不得写入缓存（即使 store 因时钟差异仍返回记录）。
+// 修复 #199/#573：剩余 TTL 已耗尽时不得写入缓存，也不得返回 store 中残留的过期记录。
 func TestLoadDoesNotCacheExpiredSession(t *testing.T) {
 	clock := newFakeClock(time.Unix(1700000000, 0))
 	st := newFakeStore(clock)
@@ -142,8 +142,11 @@ func TestLoadDoesNotCacheExpiredSession(t *testing.T) {
 	b.now = clock.Now
 	b.revalidate = 0
 	registerAuditDef(t, b, "stale", 10*time.Minute)
-	if _, err := b.Get(ctx, c, "stale"); err != nil {
-		t.Fatalf("Get: %v", err)
+	if _, err := b.Get(ctx, c, "stale"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expired Get error = %v, want ErrNotFound", err)
+	}
+	if raw, err := st.Get(ctx, namespace, key(s)); err != nil || len(raw) == 0 {
+		t.Fatalf("test precondition: store should retain expired record, got len=%d err=%v", len(raw), err)
 	}
 	b.cacheMu.Lock()
 	cached := len(b.cache)

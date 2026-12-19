@@ -102,6 +102,7 @@
 ## 7. 关闭与资源回收
 
 - `Scheduler.Stop` 取消并等待调度循环与在途任务 goroutine，释放 ticker；虚拟时钟测试断言 `Pending()==0`。
+- 调度轮询 ticker 按当前活动任务动态计算周期（默认 1s、cron 250ms、`Every/After` 取 `interval/4` 且不低于 10ms）；`Start` 后迟到注册的短周期任务/秒级 cron 会触发 ticker 重建并在新 channel 上继续轮询，移除最快任务后周期拉长且旧 ticker 立即停止，不遗留 ticker/goroutine（#613）。
 - `job.Manager.Stop` / 插件 Teardown 取消在途作业（含重试退避/链式），等待 `WaitGroup`，不遗留 goroutine；持久化 running 记录在下次启动被协调为 failed 并追加 `interrupted` 历史。`Stop` 返回后未取消的 cron 作业可在再次 `Start`（或新 Manager/scheduler 重启）时重新注册并清除 scheduler 的 removed/canceled 终态；已显式 `Cancel` 的作业保持 canceled 不再挂调度。
 - 持久化不额外启动后台清理 goroutine；清理在注册/启动/持久化批次边界同步执行，便于测试确定性。
 
