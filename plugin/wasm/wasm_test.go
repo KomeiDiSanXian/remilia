@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +44,42 @@ func testEvent() event.Event {
 		Chat:       event.Chat{ID: "20002", IsGroup: true},
 		Sender:     event.User{ID: "30003", DisplayName: "alice"},
 		Segments:   []event.Segment{{Type: event.SegmentText, Text: "ping"}},
+	}
+}
+
+// TestConcurrentRuntimeCreationIsRaceFree 验证多个插件实例并发创建时不会触发
+// wazero v1.12 全局 version 懒初始化的数据竞争（并行 fixture/dev harness 暴露，见 #425）。
+// 单独运行该测试即可在未串行化创建时触发 -race。
+func TestConcurrentRuntimeCreationIsRaceFree(t *testing.T) {
+	path := writeFixture(t, fixtureOptions{})
+	const count = 8
+	start := make(chan struct{})
+	errs := make(chan error, count)
+	var wg sync.WaitGroup
+	for i := range count {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			p, err := New(context.Background(), path, testManifest("concurrent-"+string(rune('a'+index))), Options{})
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, err = p.Handle(context.Background(), testEvent())
+			if closeErr := p.Close(); err == nil {
+				err = closeErr
+			}
+			errs <- err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent New/Handle: %v", err)
+		}
 	}
 }
 

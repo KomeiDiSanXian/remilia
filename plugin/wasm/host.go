@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -97,6 +98,50 @@ type hostResponse struct {
 	OK     bool       `json:"ok"`
 	Result any        `json:"result,omitempty"`
 	Error  *HostError `json:"error,omitempty"`
+}
+
+// HostCall 描述一次 guest 调用 remilia_host 函数的观察记录（#425）。
+//
+// 能力函数记录 Request/Response 原始 JSON、状态码与结构化错误；host_log 记录
+// Level 与脱敏后的日志文本（Request）；host_now 记录 Unix 毫秒（Response）。
+type HostCall struct {
+	Function   string            `json:"function"`
+	Capability plugin.Capability `json:"capability,omitempty"`
+	Request    string            `json:"request,omitempty"`
+	Response   string            `json:"response,omitempty"`
+	Status     uint32            `json:"status,omitempty"`
+	OK         bool              `json:"ok,omitempty"`
+	ErrorCode  HostErrorCode     `json:"error_code,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	Level      int32             `json:"level,omitempty"`
+}
+
+func hostFunctionForCapability(capability plugin.Capability) string {
+	switch capability {
+	case plugin.CapabilityState:
+		return HostState
+	case plugin.CapabilityConfig:
+		return HostConfig
+	case plugin.CapabilityScheduler:
+		return HostScheduler
+	case plugin.CapabilityAudit:
+		return HostAudit
+	case plugin.CapabilityHTTP:
+		return HostHTTP
+	case plugin.CapabilityMedia:
+		return HostMedia
+	case plugin.CapabilityI18N:
+		return HostI18N
+	default:
+		return ""
+	}
+}
+
+func (p *Plugin) notifyHostCall(call HostCall) {
+	if p == nil || p.hostCallObserver == nil {
+		return
+	}
+	p.hostCallObserver(call)
 }
 
 func hostStatusForError(code HostErrorCode) uint32 {
@@ -239,47 +284,72 @@ func (p *Plugin) hostCall(
 	capability plugin.Capability,
 	reqPtr, reqLen, outPtr, outCap uint32,
 	handler func(context.Context, []byte) (any, *HostError),
-) uint64 {
+) (packed uint64) {
 	p.stats.hostCalls.Add(1)
+	record := (*HostCall)(nil)
+	if p.hostCallObserver != nil {
+		record = &HostCall{Function: hostFunctionForCapability(capability), Capability: capability}
+		defer func() {
+			if record != nil {
+				record.Status = uint32(packed >> 32)
+				p.notifyHostCall(*record)
+			}
+		}()
+	}
 	if m == nil || m.Memory() == nil {
+		if record != nil {
+			record.ErrorCode = HostErrInternal
+			record.Error = "guest memory is unavailable"
+		}
 		return packHostResult(HostStatusInternal, 0)
 	}
 	mem := m.Memory()
 	if outCap == 0 || uint64(outPtr)+uint64(outCap) > uint64(mem.Size()) {
+		if record != nil {
+			record.ErrorCode = HostErrInvalidArgument
+			record.Error = "guest output buffer is out of bounds"
+		}
 		return packHostResult(HostStatusInvalid, 0)
 	}
 	if uint64(reqPtr)+uint64(reqLen) > uint64(mem.Size()) {
 		return p.writeHostResponse(m, outPtr, outCap, hostResponse{
 			OK:    false,
 			Error: p.hostError(HostErrInvalidArgument, "", "request memory range is out of bounds"),
-		}, HostStatusInvalid)
+		}, HostStatusInvalid, record)
 	}
 	if reqLen > p.maxHostRequestBytes() {
 		herr := p.hostError(HostErrLimitExceeded, capability, fmt.Sprintf("host request %d bytes exceeds limit %d", reqLen, p.maxHostRequestBytes()))
 		p.observeHostError(capability, herr)
-		return p.writeHostResponse(m, outPtr, outCap, hostResponse{Error: herr}, hostStatusForError(herr.Code))
+		return p.writeHostResponse(m, outPtr, outCap, hostResponse{Error: herr}, hostStatusForError(herr.Code), record)
 	}
 	// deny-by-default：未授予能力时不解析 guest 请求内容，直接拒绝并审计。
 	if !p.hasCapability(capability) {
 		herr := p.capabilityDeniedError(capability)
 		p.recordCapabilityDenied(capability)
-		return p.writeHostResponse(m, outPtr, outCap, hostResponse{Error: herr}, HostStatusDenied)
+		return p.writeHostResponse(m, outPtr, outCap, hostResponse{Error: herr}, HostStatusDenied, record)
 	}
 	data, ok := mem.Read(reqPtr, reqLen)
 	if !ok {
+		if record != nil {
+			record.ErrorCode = HostErrInvalidArgument
+			record.Error = "request memory range is unreadable"
+		}
 		return packHostResult(HostStatusInvalid, 0)
 	}
 	raw := bytes.Clone(data)
+	if record != nil {
+		record.Request = string(raw)
+	}
 	result, herr := handler(ctx, raw)
 	if herr == nil {
-		return p.writeHostResponse(m, outPtr, outCap, hostResponse{OK: true, Result: result}, HostStatusOK)
+		return p.writeHostResponse(m, outPtr, outCap, hostResponse{OK: true, Result: result}, HostStatusOK, record)
 	}
 	if herr.Capability == "" {
 		herr.Capability = capability
 	}
 	herr.Message = p.safeMessage(herr.Message)
 	p.observeHostError(capability, herr)
-	return p.writeHostResponse(m, outPtr, outCap, hostResponse{Error: herr}, hostStatusForError(herr.Code))
+	return p.writeHostResponse(m, outPtr, outCap, hostResponse{Error: herr}, hostStatusForError(herr.Code), record)
 }
 
 func (p *Plugin) maxHostRequestBytes() uint32 {
@@ -302,18 +372,25 @@ func (p *Plugin) capabilityDeniedError(capability plugin.Capability) *HostError 
 	return p.hostError(HostErrCapabilityDenied, capability, "capability "+string(capability)+" is not granted")
 }
 
-func (p *Plugin) writeHostResponse(m api.Module, outPtr, outCap uint32, payload hostResponse, status uint32) uint64 {
+func (p *Plugin) writeHostResponse(m api.Module, outPtr, outCap uint32, payload hostResponse, status uint32, record *HostCall) uint64 {
 	data, err := jsonx.Marshal(payload)
 	if err != nil {
 		status = HostStatusInternal
+		payload = hostResponse{Error: p.hostError(HostErrInternal, "", "encode host response")}
 		data = []byte(`{"ok":false,"error":{"code":"internal","message":"encode host response"}}`)
 	}
 	limit := p.opts.ResponseSizeMax
 	if limit > 0 && uint32(len(data)) > limit {
 		status = HostStatusLimit
 		herr := p.hostError(HostErrLimitExceeded, "", fmt.Sprintf("host response %d bytes exceeds limit %d", len(data), limit))
-		limited, err := jsonx.Marshal(hostResponse{Error: herr})
+		payload = hostResponse{Error: herr}
+		limited, err := jsonx.Marshal(payload)
 		if err != nil {
+			if record != nil {
+				record.Status = HostStatusLimit
+				record.ErrorCode = herr.Code
+				record.Error = herr.Message
+			}
 			return packHostResult(HostStatusLimit, 0)
 		}
 		data = limited
@@ -322,17 +399,44 @@ func (p *Plugin) writeHostResponse(m api.Module, outPtr, outCap uint32, payload 
 		// 响应超过 guest 缓冲区：返回 typed limit 状态，尽量写入精简错误。
 		status = HostStatusLimit
 		herr := p.hostError(HostErrLimitExceeded, "", fmt.Sprintf("host response %d bytes exceeds guest buffer %d", len(data), outCap))
-		limited, err := jsonx.Marshal(hostResponse{Error: herr})
+		payload = hostResponse{Error: herr}
+		limited, err := jsonx.Marshal(payload)
 		if err != nil || uint32(len(limited)) > outCap {
+			if record != nil {
+				record.Status = HostStatusLimit
+				record.ErrorCode = herr.Code
+				record.Error = herr.Message
+			}
 			return packHostResult(HostStatusLimit, 0)
 		}
 		data = limited
 	}
+	if record != nil {
+		record.OK = status == HostStatusOK && payload.OK
+		record.Response = string(data)
+		if payload.Error != nil {
+			record.ErrorCode = payload.Error.Code
+			record.Error = payload.Error.Message
+		} else {
+			record.ErrorCode = ""
+			record.Error = ""
+		}
+	}
 	mem := m.Memory()
 	if mem == nil || uint64(outPtr)+uint64(outCap) > uint64(mem.Size()) {
+		if record != nil {
+			record.OK = false
+			record.ErrorCode = HostErrInvalidArgument
+			record.Error = "guest output buffer is out of bounds"
+		}
 		return packHostResult(HostStatusInvalid, 0)
 	}
 	if !mem.Write(outPtr, data) {
+		if record != nil {
+			record.OK = false
+			record.ErrorCode = HostErrInvalidArgument
+			record.Error = "guest output buffer is not writable"
+		}
 		return packHostResult(HostStatusInvalid, 0)
 	}
 	return packHostResult(status, uint32(len(data)))
@@ -542,10 +646,13 @@ func (p *Plugin) hostLog(_ context.Context, m api.Module, level, ptr, length uin
 	default:
 		p.logger.Info(msg, attrs...)
 	}
+	p.notifyHostCall(HostCall{Function: HostLog, Request: msg, OK: true, Level: int32(level)})
 }
 
 func (p *Plugin) hostNow(context.Context) uint64 {
-	return uint64(p.now().UnixMilli())
+	ms := p.now().UnixMilli()
+	p.notifyHostCall(HostCall{Function: HostNow, Response: strconv.FormatInt(ms, 10), OK: true})
+	return uint64(ms)
 }
 
 func (p *Plugin) registerMetrics(metrics *plugin.MetricsRegistrar) {

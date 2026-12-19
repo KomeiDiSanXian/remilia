@@ -1,0 +1,12 @@
+{
+  "api_version": "v2",
+  "name": "echo",
+  "version": "1.0.0",
+  "scope": "account",
+  "source": "wasm",
+  "isolation": "sandbox",
+  "capabilities": [
+    "config",
+    "state"
+  ]
+}

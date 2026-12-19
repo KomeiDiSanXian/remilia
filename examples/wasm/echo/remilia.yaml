@@ -1,0 +1,87 @@
+version: 1
+node:
+  id: dev
+logging:
+  level: info
+  format: text
+accounts:
+  - tenant: default
+    platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "127.0.0.1:18080"
+    spool_dir: data/dev/spool
+    outbox_dir: data/dev/outbox
+    state_dir: data/dev/state
+plugins:
+  greeting: hello
+  max_reply_chars: 64
+  mode: echo
+  state_namespace: echo
+  tags:
+      - demo
+  # ==== 签名后启用的信任策略（#239/#425）====
+  # 生成密钥后把 public_key 替换为 keygen 输出的 public_key 并取消注释：
+  # trust:
+  #   keys:
+  #     - id: dev
+  #       public_key: "REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY"
+  #   revoked: []
+  #   lockfile: plugin.lock
+  #   require_signature: true
+external_plugins:
+  - name: echo
+    path: ./plugin.wasm
+    version: 1.0.0
+    scope: account
+    events: [group_message, private_message]
+    capabilities: [config, state]
+    config_schema:
+      - key: greeting
+        type: string
+        default: hello
+        description: 回复前缀（1..64 字符）
+        min: 1
+        max: 64
+      - key: mode
+        type: string
+        default: echo
+        description: 运行模式
+        enum:
+          - echo
+          - quiet
+          - fallback
+      - key: max_reply_chars
+        type: int
+        default: 64
+        description: 单条回复最大字符数
+        min: 1
+        max: 1000
+      - key: state_namespace
+        type: string
+        default: echo
+        description: 本地状态 namespace
+        pattern: ^[a-z][a-z0-9_-]{0,63}$
+      - key: tags
+        type: string_list
+        default:
+          - demo
+        description: 示例字符串列表（0..8 项）
+        min: 0
+        max: 8
+      - key: fallback_chat
+        type: string
+        description: mode=fallback 时必填的备用会话 ID
+        pattern: ^[A-Za-z0-9_.:-]+$
+        required_if:
+          key: mode
+          op: equals
+          value: fallback
+      - key: api_token
+        type: secret
+        description: 可选敏感 token（错误/日志中脱敏）
+        secret: true
+      - key: data_file
+        type: file_path
+        description: 可选数据文件路径

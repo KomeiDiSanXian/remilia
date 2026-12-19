@@ -644,6 +644,21 @@ plugins:
 #   media:     媒体引用校验/元数据查询（不暴露字节）
 #   i18n:      读取账号级 locale bundle（T/TData）
 #
+# 本地开发工具（#425，详见 docs/06-plugins/wasm-plugin-development.md）：
+#   remilia plugin new <name> [--sdk path]   # 生成可离线构建的 Go SDK 插件骨架（manifest/config schema/source/fixtures/README）
+#   remilia plugin test [--dir .] [--json]   # 在真实 wasm 沙箱执行 fixture，断言 effects/host calls/capability_denials/state；失败非零退出并输出路径化 diff
+#   remilia plugin dev [--dir .]             # 重建 + 热重载、mock 平台、scoped state/config、确定性时钟、无真实网络
+#   remilia plugin inspect [--dir .]         # 查看 manifest/schema/fixtures 摘要
+# ConfigSchema 扩展元数据（#425，全部可选、向后兼容；代码见 plugin/config_schema.go）：
+#   type 新增 secret（敏感字符串，错误/日志脱敏）与 file_path（校验非空/控制字符；可加 must_exist: true）
+#   enum: [fast, safe]                       # 允许值（string/int/float/bool）
+#   pattern: '^[a-z][a-z0-9_-]*$'            # 正则（regex 为别名；string/secret/file_path 及 string_list 每个元素）
+#   min: 1 / max: 10                         # 闭区间：数值边界 / 字符串 rune 长度 / 列表元素个数
+#   secret: true                             # 标记任意字段为敏感值（错误/日志/审计脱敏）
+#   must_exist: true                         # 仅 file_path：校验路径存在且为普通文件
+#   required_if: {key: mode, op: equals, value: webhook} # 条件必填；op=equals|not_equals|in|not_in|non_empty|empty
+#   when: {key: mode, op: not_equals, value: local}      # 条件校验；条件不满足时跳过 enum/pattern/min/max
+#
 # 沙箱限制 limits（零值使用默认）：
 #   memory_limit_pages 默认 256（16 MiB）；call_timeout 默认 5s；
 #   response_size_max 默认 1 MiB；max_module_bytes 默认 50 MiB；
@@ -668,8 +683,12 @@ plugins:
 #     capabilities: [state, config, scheduler, audit, media, i18n]
 #     # 可选：声明 plugins.echo 的校验规则，guest 通过 host_config 读取校验后的配置
 #     config_schema:
-#       - {key: greeting, type: string, required: true}
-#       - {key: limit, type: int, default: 3}
+#       - {key: greeting, type: string, required: true, pattern: '^[A-Za-z0-9 _-]+$'}
+#       - {key: limit, type: int, default: 3, min: 1, max: 100}
+#       - {key: mode, type: string, enum: [fast, safe], default: fast}
+#       - {key: api_token, type: secret, required: false}   # 校验错误/日志不显示原值
+#       - {key: data_file, type: file_path, required: false}
+#       - {key: webhook_url, type: string, required_if: {key: mode, op: equals, value: safe}, pattern: '^https://'}
 #     limits:
 #       memory_limit_pages: 256
 #       call_timeout: 5s

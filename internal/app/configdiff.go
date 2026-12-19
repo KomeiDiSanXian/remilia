@@ -366,9 +366,27 @@ func CollectConfigSecrets(cfg *Config) []string {
 			}
 		}
 	}
+	// #425：插件 ConfigSchema 中声明为 secret / type=secret 的配置值也纳入脱敏集合。
+	for _, ep := range cfg.ExternalPlugins {
+		name := strings.TrimSpace(ep.Name)
+		if name == "" {
+			continue
+		}
+		values := cfg.Plugins[name]
+		if len(values) == 0 {
+			continue
+		}
+		for _, field := range ep.ConfigSchema {
+			if !field.IsSecret() {
+				continue
+			}
+			if value, ok := values[field.Key].(string); ok && value != "" {
+				seen[value] = struct{}{}
+			}
+		}
+	}
 	return sortedSecretValues(seen)
 }
-
 func collectSensitiveLeafValues(raw []byte, seen map[string]struct{}) {
 	leaves := flattenConfigYAML(raw)
 	for _, leaf := range leaves {

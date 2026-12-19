@@ -1,0 +1,10 @@
+schema: 1
+name: echo
+manifest: manifest.json
+config_schema: config.schema.json
+config: config.yaml
+fixtures: fixtures
+build:
+  command: go
+  args: ["run", ".", "-out"]
+  output: plugin.wasm

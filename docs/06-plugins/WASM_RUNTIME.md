@@ -618,6 +618,11 @@ void host_log(int32_t level, int32_t ptr, int32_t len);
 
 ## 7. 测试与最小模块
 
+外部插件作者可使用 `remilia plugin new/dev/test/inspect`、`plugin/wasm/sdk`（纯 Go guest SDK 模块
+构建器）与 `plugin/wasm/harness`（确定性本地 harness/fixture 测试）；`wasm.Options.HostCallObserver`
+提供每次 guest→宿主函数调用的观察记录（函数、能力、请求/响应 JSON、状态码/错误），供 harness 与
+测试断言使用。详见 [WASM 插件开发指南](wasm-plugin-development.md) 的 #425 章节。
+
 `plugin/wasm` 测试在 `fixture_test.go` 中手工拼装最小 WASM 模块（LEB128 +
 section + 能力宿主调用/请求日志模式），不依赖 TinyGo/wat2wasm/网络：
 
