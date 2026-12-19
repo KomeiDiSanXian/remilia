@@ -112,6 +112,7 @@ eng.OnCommand(event.KindGroupMessage, "ping").
 - `--` 之后的 token 全部作为位置参数，不再解析为 flag。
 - 同名 flag 重复出现时最后一次生效：`Flags`/`BoolFlags`/`BoolFlag()` 始终反映最终结果；例如 `/cmd --ban --ban=false` 的 `Flag("ban")` 为 `"false"` 且 `BoolFlag("ban")` 为 `false`，`/cmd --ban=false --ban` 则为 `"true"`/`true`。
 - 负数（`-1`）不当作 flag。
+- workflow `command` 动作在合成命令文本时会在参数前加入显式 `--`，并把每个渲染后的参数用双引号包住（仅反斜杠/双引号转义，换行/制表/CR 原样保留），因此前导 `-`/`--`、空串、引号与多行内容都作为精确的位置参数到达目标命令，不会合成 flag；直接用户输入的解析规则（上面各条）保持不变。
 
 handler 内：
 

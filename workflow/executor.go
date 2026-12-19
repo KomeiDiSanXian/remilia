@@ -380,14 +380,16 @@ func ValidateReport(raw map[string]any, prefix string) Report {
 		Stats:  emptyStats(),
 	}
 	if len(errs) > 0 {
+		redactor := NewRedactor(secretsFromRawConfig(raw)...)
 		for _, item := range errs {
-			report.ValidationErrors = append(report.ValidationErrors, item.Error())
+			report.ValidationErrors = append(report.ValidationErrors, redactor.Redact(item.Error()))
 		}
 		return report
 	}
 	doc, err := ParseConfig(raw, prefix)
 	if err != nil {
-		report.ValidationErrors = append(report.ValidationErrors, err.Error())
+		redactor := NewRedactor(secretsFromRawConfig(raw)...)
+		report.ValidationErrors = append(report.ValidationErrors, redactor.Redact(err.Error()))
 		return report
 	}
 	report.Rules = len(doc.Rules)

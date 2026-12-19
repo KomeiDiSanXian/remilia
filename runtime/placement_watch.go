@@ -188,8 +188,14 @@ func (m *AccountManager) PlacementReport() PlacementReport {
 	lastActions := append([]PlacementAction(nil), m.placementLastActions...)
 	counters := m.placementWatchCounters
 	policy := m.cfg.Placement
-	trackers := make(map[string]placementTracker, len(m.placementTrackers))
-	maps.Copy(trackers, m.placementTrackers)
+	trackerSource := m.placementTrackers
+	if cfg.DryRun {
+		// watch.dry_run 时报告独立的预览追踪器，使运维能看到连续 dry-run 观测进度；
+		// 真实追踪器/指标不受影响。
+		trackerSource = m.placementPreview
+	}
+	trackers := make(map[string]placementTracker, len(trackerSource))
+	maps.Copy(trackers, trackerSource)
 	lastMoves := make(map[string]time.Time, len(m.placementLastMove))
 	maps.Copy(lastMoves, m.placementLastMove)
 	m.mu.Unlock()
@@ -270,8 +276,11 @@ type placementEvaluation struct {
 // RebalancePlacement 评估当前本节点持有的账号是否违反放置策略并可选执行 drain。
 //
 // 仅当账号处于本节点持有、ready、非 draining，并且连续违反策略达到 hysteresis、
-// 最小持续时间与冷却要求时才会生成动作。dryRun=true 时不修改任何运行时状态、
-// 追踪器或指标。默认策略零值不会产生任何动作。
+// 最小持续时间与冷却要求时才会生成动作。dryRun=true 时使用独立预览追踪器
+// 累计连续观察样本（首次可基于真实追踪器副本模拟），因此从空状态重复 dry-run
+// 同样能达到阈值并返回计划；但绝不修改真实追踪器、指标、所有权、冷却 last_move
+// 或执行 drain。真实评估会清空预览追踪器，预览结果不会提前触发真实动作。
+// 默认策略零值不会产生任何动作。
 func (m *AccountManager) RebalancePlacement(ctx context.Context, dryRun bool) (PlacementRebalanceResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -357,29 +366,36 @@ func (m *AccountManager) RebalancePlacement(ctx context.Context, dryRun bool) (P
 
 	m.mu.Lock()
 	if dryRun {
-		// dry-run 完全无副作用：只读取现有追踪器计算“假如本次观察被记录”的结果。
+		// dry-run 使用独立预览追踪器累计观测：回写 placementPreview（不影响真实
+		// placementTrackers/计数器/冷却），支持从空状态达到 hysteresis 与
+		// min_violation_duration；首次预览可在相同 reason 下以真实追踪器为基准模拟。
+		current := make(map[string]bool, len(evals))
 		for _, ev := range evals {
 			key := ev.snapshot.account.Key()
+			current[key] = true
 			switch {
-			case ev.skip == "draining":
-				skippedDraining++
-				continue
-			case ev.skip == "unready":
-				skippedUnready++
+			case ev.skip == "draining", ev.skip == "unready":
+				delete(m.placementPreview, key)
 				continue
 			case !ev.violation:
+				delete(m.placementPreview, key)
 				continue
 			}
-			samples := 1
-			since := now
-			if tracker, ok := m.placementTrackers[key]; ok && tracker.Reason == ev.reason {
-				samples = tracker.Samples + 1
-				since = tracker.Since
+			tracker, ok := m.placementPreview[key]
+			if !ok {
+				if real, rok := m.placementTrackers[key]; rok && real.Reason == ev.reason {
+					tracker, ok = real, true
+				}
 			}
-			if samples < cfg.Hysteresis {
+			if !ok || tracker.Reason != ev.reason {
+				tracker = placementTracker{Reason: ev.reason, Since: now}
+			}
+			tracker.Samples++
+			m.placementPreview[key] = tracker
+			if tracker.Samples < cfg.Hysteresis {
 				continue
 			}
-			if cfg.MinViolationDuration > 0 && now.Sub(since) < cfg.MinViolationDuration {
+			if cfg.MinViolationDuration > 0 && now.Sub(tracker.Since) < cfg.MinViolationDuration {
 				continue
 			}
 			if at, ok := m.placementLastMove[key]; ok && cfg.Cooldown > 0 && now.Sub(at) < cfg.Cooldown {
@@ -390,10 +406,17 @@ func (m *AccountManager) RebalancePlacement(ctx context.Context, dryRun bool) (P
 			}
 			pending = append(pending, pendingAction{action: PlacementAction{
 				Account: ev.snapshot.account, Action: "drain", Reason: ev.reason,
-				Samples: samples, Executed: false, Result: "planned",
+				Samples: tracker.Samples, Executed: false, Result: "planned",
 			}})
 		}
+		for key := range m.placementPreview {
+			if !current[key] {
+				delete(m.placementPreview, key)
+			}
+		}
 	} else {
+		// 真实评估清空隔离的 dry-run 预览，避免预览观测跨模式污染后续模拟。
+		clear(m.placementPreview)
 		current := make(map[string]bool, len(evals))
 		for _, ev := range evals {
 			key := ev.snapshot.account.Key()
@@ -558,6 +581,9 @@ func (m *AccountManager) RunPlacementWatch(ctx context.Context) error {
 		}
 		if _, err := m.RebalancePlacement(ctx, cfg.DryRun); err != nil && ctx.Err() == nil && m.cfg.OnError != nil {
 			m.cfg.OnError(fmt.Errorf("runtime: placement rebalance: %w", err))
+		}
+		if m.afterPlacementEval != nil {
+			m.afterPlacementEval()
 		}
 	}
 

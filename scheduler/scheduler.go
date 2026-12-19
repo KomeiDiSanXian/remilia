@@ -224,6 +224,13 @@ type Scheduler struct {
 	historyLimit int
 	removeSeq    uint64
 
+	// ticker 由调度循环按当前活动任务计算出的周期维护（#613）：Start 同步创建，
+	// 注册/移除/完成任务导致周期变化时在 s.mu 下重建并通知循环切换 channel。
+	tickerCh      <-chan time.Time
+	tickerStop    func()
+	tickerPeriod  time.Duration
+	tickerChanged chan struct{}
+
 	dur     *durableState
 	metrics schedulerMetrics
 }
@@ -237,13 +244,14 @@ func defaultTickerSource(d time.Duration) (<-chan time.Time, func()) {
 func New(opts ...Option) *Scheduler {
 	primitives := clock.Normalize(clock.Source{})
 	s := &Scheduler{
-		shouldRun:    func() bool { return true },
-		onError:      func(string, error) {},
-		now:          primitives.Clock.Now,
-		newTicker:    defaultTickerSource,
-		primitives:   primitives,
-		historyLimit: defaultHistoryLimit,
-		dur:          newDurableState(),
+		shouldRun:     func() bool { return true },
+		onError:       func(string, error) {},
+		now:           primitives.Clock.Now,
+		newTicker:     defaultTickerSource,
+		primitives:    primitives,
+		historyLimit:  defaultHistoryLimit,
+		tickerChanged: make(chan struct{}, 1),
+		dur:           newDurableState(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -343,6 +351,7 @@ func (s *Scheduler) AddCronWithOptions(name, expr string, opts CronJobOptions, f
 			s.cleanupRetentionLocked()
 		}
 	}
+	s.updateTickerLocked()
 	return nil
 }
 
@@ -410,6 +419,7 @@ func (s *Scheduler) add(name string, interval time.Duration, once bool, fn func(
 			s.cleanupRetentionLocked()
 		}
 	}
+	s.updateTickerLocked()
 	return nil
 }
 
@@ -455,10 +465,12 @@ func (s *Scheduler) Remove(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadDurableLocked()
+	changed := false
 	for _, j := range s.jobs {
 		if j.name != name || j.removed {
 			continue
 		}
+		changed = true
 		j.canceled = true
 		s.markRemovedLocked(j)
 		if s.durableEnabled() {
@@ -470,6 +482,9 @@ func (s *Scheduler) Remove(name string) {
 		}
 	}
 	s.compactLocked()
+	if changed {
+		s.updateTickerLocked()
+	}
 }
 
 // RemoveByPrefix 删除名称以 prefix 开头的任务（插件 reload/disable 使用）。
@@ -483,10 +498,12 @@ func (s *Scheduler) RemoveByPrefix(prefix string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadDurableLocked()
+	changed := false
 	for _, j := range s.jobs {
 		if !strings.HasPrefix(j.name, prefix) || j.removed {
 			continue
 		}
+		changed = true
 		j.canceled = true
 		s.markRemovedLocked(j)
 		if s.durableEnabled() {
@@ -498,6 +515,9 @@ func (s *Scheduler) RemoveByPrefix(prefix string) {
 		}
 	}
 	s.compactLocked()
+	if changed {
+		s.updateTickerLocked()
+	}
 }
 
 // markRemovedLocked 把任务标记为已移除并记录移除顺序（#365）；调用方持锁。
@@ -762,17 +782,38 @@ func (s *Scheduler) Start() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
-	s.mu.Unlock()
-
 	// 在启动循环 goroutine 之前同步创建 ticker：虚拟时钟下测试/回放调用
 	// Start 后立刻 Advance 时，ticker 必须已经登记（#441）。
-	ticks, stop := s.newTicker(s.tick())
+	period := s.tickLocked()
+	ticks, stop := s.newTicker(period)
+	s.tickerCh = ticks
+	s.tickerStop = stop
+	s.tickerPeriod = period
+	select {
+	case <-s.tickerChanged:
+	default:
+	}
+	s.mu.Unlock()
+
 	s.loopWG.Go(func() {
-		defer stop()
 		for {
+			s.mu.Lock()
+			ticks := s.tickerCh
+			s.mu.Unlock()
+			if ticks == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.tickerChanged:
+					continue
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-s.tickerChanged:
+				// 任务集合变化导致轮询周期变化；下一轮读取最新 ticker channel。
+				continue
 			case <-ticks:
 				s.runDue(ctx)
 				if s.afterTick != nil {
@@ -784,16 +825,14 @@ func (s *Scheduler) Start() error {
 	return nil
 }
 
-func (s *Scheduler) tick() time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Scheduler) tickLocked() time.Duration {
 	tick := time.Second
 	for _, j := range s.jobs {
 		if j.removed || j.orphan {
 			continue
 		}
 		if j.schedule != nil {
-			// cron 是分钟级调度，250ms 轮询足以保持准点且开销很小。
+			// cron 是分钟级/秒级调度，250ms 轮询足以保持准点且开销很小。
 			if tick > 250*time.Millisecond {
 				tick = 250 * time.Millisecond
 			}
@@ -807,6 +846,30 @@ func (s *Scheduler) tick() time.Duration {
 		tick = 10 * time.Millisecond
 	}
 	return tick
+}
+
+// updateTickerLocked 在调度已启动且所需轮询周期变化时重建 ticker 并唤醒循环
+// 切换 channel（#613）。调用方必须持有 s.mu。
+func (s *Scheduler) updateTickerLocked() {
+	if !s.started {
+		return
+	}
+	period := s.tickLocked()
+	if s.tickerStop != nil && s.tickerPeriod == period {
+		return
+	}
+	newTicks, newStop := s.newTicker(period)
+	oldStop := s.tickerStop
+	s.tickerCh = newTicks
+	s.tickerStop = newStop
+	s.tickerPeriod = period
+	if oldStop != nil {
+		oldStop()
+	}
+	select {
+	case s.tickerChanged <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Scheduler) syncOwnershipLocked() {
@@ -1125,6 +1188,7 @@ func (s *Scheduler) recordOccurrence(j *job, start, occurrence time.Time, runErr
 	return nil
 }
 
+// finalizeScheduledTask 在任务完成后更新下一次计划/移除状态并持久化。
 func (s *Scheduler) finalizeScheduledTask(j *job, runOwner string, runEpoch uint64, persist bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1151,6 +1215,7 @@ func (s *Scheduler) finalizeScheduledTask(j *job, runOwner string, runEpoch uint
 		}
 	}
 	s.compactLocked()
+	s.updateTickerLocked()
 }
 
 func (s *Scheduler) finish(j *job, start, scheduledAt time.Time, err error, scheduled bool, runOwner string, runEpoch uint64) error {
@@ -1221,9 +1286,16 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	s.started = false
 	cancel := s.cancel
 	s.cancel = nil
+	stopTicker := s.tickerStop
+	s.tickerStop = nil
+	s.tickerCh = nil
+	s.tickerPeriod = 0
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if stopTicker != nil {
+		stopTicker()
 	}
 	// 先等调度循环退出（runDue 只会由该循环调用），再等待任务 goroutine，
 	// 避免 WaitGroup.Add 与 Wait 并发。

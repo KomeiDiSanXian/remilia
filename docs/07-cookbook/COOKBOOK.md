@@ -109,6 +109,13 @@ eng.OnCommand(event.KindGroupMessage, "signup").Handle(func(c *engine.Context) e
 
 Host 负责 FSM 与 Engine 的 `Attach`；插件只注册 `Definition`。`Save` 会刷新 TTL。
 
+会话过期统一按 Manager 时钟（`Manager.SetClock` 可注入虚拟时钟）判定：当
+`UpdatedAt + Definition.TTL <= now` 时，`Get`/`Load`/`Reload`/`activeSession` 返回
+`state.ErrNotFound`，`AllSessions` 不列出，`Cancel` 返回 false；即使底层 store 因时钟差异、
+TTL 延迟驱逐或后端保留策略仍保留原始记录，也不会返回或缓存过期会话。`UpdatedAt` 为零的
+兼容旧记录按未过期处理；`Begin` 可在过期残留记录上创建新代数会话，`End` 墓碑与代数 fencing
+语义保持不变。
+
 ## 6. 读取插件配置（ConfigSchema）
 
 在 `Descriptor.ConfigSchema` 声明字段后，Host 在 `Setup` 之前校验未知键/类型/必填并填入默认值（`plugin.ValidateConfig`，`--check` 复用）：

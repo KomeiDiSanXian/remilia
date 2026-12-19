@@ -350,6 +350,9 @@ func FuzzParseConfigBytes(f *testing.F) {
 	f.Add([]byte("version: 1\nrules: []\n"))
 	f.Add([]byte("version: 1\nrules:\n  - id: r1\n    trigger: {type: event, kinds: [group_message]}\n    actions: [{type: reply, text: '{{ .content }}'}]\n"))
 	f.Add([]byte("version: 1\nrules:\n  - id: r1\n    trigger: {type: timer, every: 1m}\n    actions: [{type: state, op: set, key: k, value: v}]\n"))
+	f.Add([]byte("version: 1\nmachines:\n  - {name: onboard, initial: start, states: [start, done], transitions: [{from: start, to: done, event: finish}]}\nrules:\n  - id: r1\n    trigger: {type: event, kinds: [group_message]}\n    actions: [{type: fsm, machine: onboard, state: done}]\n"))
+	f.Add([]byte("version: 1\nmachines:\n  - {name: onboard, states: []}\nrules:\n  - id: r1\n    trigger: {type: event, kinds: [group_message]}\n    actions: [{type: fsm, machine: ghost, state: missing}]\n"))
+	f.Add([]byte("version: 1\nmachines:\n  - {name: onboard, initial: ghost, states: [start], transitions: [{from: start, to: ghost}]}\n"))
 	f.Add([]byte("version: [broken"))
 	f.Add([]byte("not-a-map"))
 	f.Fuzz(func(t *testing.T, data []byte) {

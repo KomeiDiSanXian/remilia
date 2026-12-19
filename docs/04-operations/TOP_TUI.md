@@ -298,8 +298,11 @@ watch/rebalance 语义：
 - 违反 affinity/anti-affinity 或容量超额（按 key 降序选择超额账号）才形成违规；
 - 必须连续达到 `hysteresis` 样本、满足 `min_violation_duration` 且通过 `cooldown` 才计划
   执行 `drain`；每轮最多 `max_moves_per_cycle` 个；策略/观察稳定后不会反复迁移；
-- `dry_run`（配置或 `POST /api/v1/placement/rebalance?dry_run=true`）完全无副作用：
-  不 drain、不修改追踪器/指标/所有权/lease；
+- `dry_run`（配置或 `POST /api/v1/placement/rebalance?dry_run=true`）绝不执行 drain、
+  不修改真实追踪器/冷却 last_move/指标/所有权/lease；连续 dry-run 评估（含 watch
+  `dry_run: true` 循环）使用隔离预览追踪器累计样本，达到 `hysteresis` 与
+  `min_violation_duration` 后返回 `planned` 动作并遵循已有真实冷却；真实评估清空预览
+  追踪器，预览不会推进真实追踪器或提前触发真实动作；
 - watch 订阅 lease 归属变化并在后端错误/通道关闭时继续周期性评估与重订阅，不阻塞
   Reconcile/核心运行时；默认关闭时 `Reconcile` 行为不变；
 - 单轮评估与 dry-run 计划是确定性的（固定账号排序、固定原因优先级）。

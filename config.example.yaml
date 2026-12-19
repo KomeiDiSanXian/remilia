@@ -94,7 +94,8 @@ tui:
 #   # #430 可选 placement watch/rebalance；默认 enabled:false 保持 Reconcile 行为。
 #   watch:
 #     enabled: false
-#     dry_run: false           # true 时只记录/返回计划，不执行 drain
+#     dry_run: false           # true 时使用隔离预览追踪器累计观测并返回 planned 计划，
+#                              # 不执行 drain、不改真实追踪器/冷却/指标/所有权；真实评估清空预览
 #     interval: 5s
 #     hysteresis: 3            # 连续违反策略样本数阈值
 #     min_violation_duration: 0s
@@ -485,10 +486,13 @@ plugins:
   #   exposed_commands:        # command 动作只能调用显式暴露的命令
   #     - name: help
   #       permissions: ["admin"]
-  #   machines:                # fsm 动作可用的会话机声明
-  #     - name: onboarding
+  #   machines:                # fsm 动作可用的会话机声明（#586）
+  #     - name: onboarding     # name/initial/states 必填；states 为允许状态集合
   #       initial: start
   #       states: [start, asked, done]
+  #       transitions:         # 可选声明式迁移表；from 支持 "*" 通配
+  #         - {from: start, to: asked, event: begin}
+  #         - {from: asked, to: done}
   #   rules:
   #     - id: greet
   #       trigger: {type: event, kinds: [group_message]}
@@ -519,7 +523,7 @@ plugins:
   #         - {type: state, op: increment, scope: chat, key: stamp_count, delta: 1}
   #         - {type: fsm, machine: onboarding, state: asked}
   #         - {type: egress, kind: notice, text: "stamped {{ .user.id }}"}
-  #         - {type: command, command: help, args: ["ping"]}
+  #         - {type: command, command: help, args: ["ping"]}  # 参数经 -- 与 quoting 原样传递，不注入 flag
   # welcome:
   #   message: "欢迎 {user} 加入 {chat}！"
   #   enabled: true
