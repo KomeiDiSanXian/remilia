@@ -51,7 +51,8 @@ type MediaDownloadRequest struct {
 	// MaxBytes 是解密后内容允许的最大字节数；<=0 使用适配器默认上限。
 	// 调用方只能收紧上限，不能绕过适配器的硬上限。
 	MaxBytes int64
-	// Timeout 是下载与解密的总时间上限；<=0 使用适配器默认超时。
+	// Timeout 是平台解析、下载与解密的总时间上限，各阶段共享同一预算，
+	// 不得按阶段重置；<=0 使用适配器默认超时。
 	Timeout time.Duration
 	// Headers 是可选的附加请求头；适配器负责认证头与跨域重定向时的剥离。
 	Headers map[string]string

@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/internal/httpguard"
 )
 
 const (
@@ -71,6 +73,8 @@ func newTransport(cfg Config, opts transportOptions) (*transport, error) {
 		t.now = time.Now
 	}
 	if t.injected != nil {
+		// 注入的测试客户端同样强制注册表重定向策略，避免绕过同源/HTTPS 守卫。
+		t.injected = withRegistryRedirectGuard(t.injected)
 		return t, nil
 	}
 	baseTr := newHTTPTransport()
@@ -112,12 +116,95 @@ func newHTTPTransport() *http.Transport {
 	}
 }
 
+// errUnsafeRegistryRedirect 标记注册表默认客户端的重定向策略拒绝；对调用方
+// 只暴露固定分类与原因，不保留目标 URL/Location 中的查询串或凭据。
+var errUnsafeRegistryRedirect = errors.New("plugin pkgmgr: registry redirect rejected")
+
+// httpsOnlyRedirect 校验注册表的每一跳重定向：只允许 HTTPS，且必须停留在
+// 初始/上一跳的同源地址（scheme/host/有效端口一致），拒绝跨主机、跨端口与
+// HTTPS→HTTP 降级，并限制跳数。任何拒绝都会先清空请求头，确保 registry
+// bearer token 不会跨源或明文转发；错误文本不包含目标 URL 或 Location。
 func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
-	if req == nil || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
-		return errors.New("refuse redirect to non-HTTPS URL")
+	reject := func(reason string) error {
+		httpguard.ClearRequestHeaders(req)
+		return fmt.Errorf("%w: %s", errUnsafeRegistryRedirect, reason)
+	}
+	if req == nil || req.URL == nil {
+		return reject("invalid target")
 	}
 	if len(via) >= maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		return reject("too many redirects")
+	}
+	u := req.URL
+	if u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return reject("invalid target")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return reject("non-HTTPS target")
+	}
+	checkFrom := func(from *url.URL) error {
+		if from == nil {
+			return nil
+		}
+		if httpguard.IsHTTPSDowngrade(from, u) {
+			return reject("HTTPS downgrade refused")
+		}
+		if !httpguard.SameOrigin(from, u) {
+			return reject("cross-origin redirect refused")
+		}
+		return nil
+	}
+	if len(via) > 0 {
+		if first := via[0]; first != nil {
+			if err := checkFrom(first.URL); err != nil {
+				return err
+			}
+		}
+		if last := via[len(via)-1]; last != nil {
+			if err := checkFrom(last.URL); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// withRegistryRedirectGuard 返回客户端浅拷贝，在保留调用方 Transport/Timeout/Jar
+// 与既有 CheckRedirect 的同时叠加注册表重定向策略；返回错误时清空请求头。
+func withRegistryRedirectGuard(hc *http.Client) *http.Client {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	clone := *hc
+	prev := hc.CheckRedirect
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := httpsOnlyRedirect(req, via); err != nil {
+			return err
+		}
+		if prev != nil {
+			if err := prev(req, via); err != nil {
+				httpguard.ClearRequestHeaders(req)
+				return err
+			}
+		}
+		return nil
+	}
+	return &clone
+}
+
+// validateRegistryRequestURL 在发出请求/附加 token 之前确认目标为绝对 HTTPS
+// 且与配置的源 URL 同源；错误不包含原始 URL 或凭据。
+func validateRegistryRequestURL(source SourceConfig, rawURL string) error {
+	sourceURL, err := url.Parse(strings.TrimSpace(source.URL))
+	if err != nil || !strings.EqualFold(sourceURL.Scheme, "https") || sourceURL.Hostname() == "" || sourceURL.User != nil || sourceURL.Opaque != "" {
+		return fmt.Errorf("%w: source %q has an invalid HTTPS URL", ErrInvalidIndex, source.Name)
+	}
+	target, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(target.Scheme, "https") || target.Hostname() == "" || target.User != nil || target.Opaque != "" {
+		return fmt.Errorf("%w: registry request URL must be absolute HTTPS", ErrInvalidIndex)
+	}
+	if !httpguard.SameOrigin(sourceURL, target) {
+		return fmt.Errorf("%w: cross-origin registry request refused for source %q", ErrInvalidIndex, source.Name)
 	}
 	return nil
 }
@@ -203,14 +290,38 @@ func (t *transport) fetchIndex(ctx context.Context, source SourceConfig) (*parse
 		if err != nil {
 			return nil, "", err
 		}
+		if strings.TrimSpace(finalURL) == "" {
+			finalURL = source.URL
+		}
 		_, view, err := parseIndex(data)
 		if err != nil {
 			return nil, "", fmt.Errorf("plugin pkgmgr: source %q index %s: %w", source.Name, RedactedURL(source.URL), err)
+		}
+		if err := t.validateIndexRefsForSource(source, finalURL, view); err != nil {
+			return nil, "", err
 		}
 		return view, finalURL, nil
 	default:
 		return nil, "", fmt.Errorf("plugin pkgmgr: source %q: unsupported source type %q", source.Name, source.Type)
 	}
+}
+
+// validateIndexRefsForSource 在解析索引后立即确认所有 manifest/artifact 引用
+// 都解析到源 URL 同源；跨源绝对引用在发出任何文件请求前按 invalid index 拒绝。
+func (t *transport) validateIndexRefsForSource(source SourceConfig, base string, view *parsedIndex) error {
+	if view == nil {
+		return nil
+	}
+	for _, pkg := range view.packages {
+		for _, pv := range pkg.versions {
+			for _, ref := range []string{pv.entry.Manifest, pv.entry.Artifact} {
+				if _, _, err := t.resolveRef(source, base, ref); err != nil {
+					return t.redactSourceError(fmt.Errorf("plugin pkgmgr: source %q package %q version %q index reference: %w", source.Name, pkg.name, pv.entry.Version, err), source)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func localIndexLocation(raw string) (indexPath, root string, err error) {
@@ -258,12 +369,12 @@ func readLocalFileLimited(path string, max int64) ([]byte, error) {
 func (t *transport) readRef(ctx context.Context, source SourceConfig, base, ref string, max int64) ([]byte, error) {
 	resolved, kind, err := t.resolveRef(source, base, ref)
 	if err != nil {
-		return nil, err
+		return nil, t.redactSourceError(err, source)
 	}
 	if kind == "local" {
 		data, err := readLocalFileLimited(resolved, max)
 		if err != nil {
-			return nil, redactError(fmt.Errorf("plugin pkgmgr: source %q read %s: %w", source.Name, ref, err), t.secrets)
+			return nil, t.redactSourceError(fmt.Errorf("plugin pkgmgr: source %q read %s: %w", source.Name, ref, err), source)
 		}
 		return data, nil
 	}
@@ -278,12 +389,12 @@ func (t *transport) readRef(ctx context.Context, source SourceConfig, base, ref 
 func (t *transport) downloadRef(ctx context.Context, source SourceConfig, base, ref, dest string, max int64) (string, int64, error) {
 	resolved, kind, err := t.resolveRef(source, base, ref)
 	if err != nil {
-		return "", 0, err
+		return "", 0, t.redactSourceError(err, source)
 	}
 	if kind == "local" {
 		sum, n, err := copyLocalFileLimited(resolved, dest, max)
 		if err != nil {
-			return "", 0, redactError(fmt.Errorf("plugin pkgmgr: source %q read artifact %s: %w", source.Name, ref, err), t.secrets)
+			return "", 0, t.redactSourceError(fmt.Errorf("plugin pkgmgr: source %q read artifact %s: %w", source.Name, ref, err), source)
 		}
 		return sum, n, nil
 	}
@@ -312,35 +423,39 @@ func (t *transport) resolveRef(source SourceConfig, base, ref string) (resolved,
 		}
 		rel, err := filepath.Rel(rootAbs, targetAbs)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return "", "", fmt.Errorf("%w: reference %q escapes local registry root", ErrInvalidIndex, ref)
+			return "", "", fmt.Errorf("%w: reference escapes local registry root", ErrInvalidIndex)
 		}
 		return target, "local", nil
 	case "https":
+		if err := validateRef(ref); err != nil {
+			return "", "", fmt.Errorf("%w: %v", ErrInvalidIndex, err)
+		}
+		sourceURL, err := url.Parse(strings.TrimSpace(source.URL))
+		if err != nil || !strings.EqualFold(sourceURL.Scheme, "https") || sourceURL.Hostname() == "" || sourceURL.User != nil || sourceURL.Opaque != "" {
+			return "", "", fmt.Errorf("%w: source %q has an invalid HTTPS URL", ErrInvalidIndex, source.Name)
+		}
 		baseURL, err := url.Parse(base)
+		if err != nil || baseURL.Scheme == "" || baseURL.Hostname() == "" || baseURL.User != nil || baseURL.Opaque != "" {
+			return "", "", fmt.Errorf("plugin pkgmgr: source %q has an invalid index URL", source.Name)
+		}
+		if !strings.EqualFold(baseURL.Scheme, "https") || !httpguard.SameOrigin(sourceURL, baseURL) {
+			return "", "", fmt.Errorf("%w: registry base URL is outside source %q origin", ErrInvalidIndex, source.Name)
+		}
+		refURL, err := url.Parse(ref)
 		if err != nil {
-			return "", "", fmt.Errorf("plugin pkgmgr: source %q invalid index URL: %w", source.Name, err)
+			return "", "", fmt.Errorf("%w: reference is not a valid path or URL", ErrInvalidIndex)
 		}
 		var target *url.URL
-		if hasScheme {
-			if !strings.EqualFold(refURL.Scheme, "https") {
-				return "", "", fmt.Errorf("%w: unsupported URL scheme %q", ErrInvalidIndex, refURL.Scheme)
-			}
+		if refURL.Scheme != "" {
 			target = refURL
 		} else {
-			if err := validateRef(ref); err != nil {
-				return "", "", fmt.Errorf("%w: %v", ErrInvalidIndex, err)
-			}
-			relURL, err := url.Parse(ref)
-			if err != nil {
-				return "", "", fmt.Errorf("%w: invalid reference %q: %v", ErrInvalidIndex, ref, err)
-			}
-			target = baseURL.ResolveReference(relURL)
+			target = baseURL.ResolveReference(refURL)
 		}
-		if !strings.EqualFold(target.Scheme, "https") || target.Host == "" {
-			return "", "", fmt.Errorf("%w: reference %q must resolve to an https URL", ErrInvalidIndex, ref)
+		if !strings.EqualFold(target.Scheme, "https") || target.Hostname() == "" || target.User != nil || target.Opaque != "" {
+			return "", "", fmt.Errorf("%w: reference must resolve to an HTTPS URL without credentials", ErrInvalidIndex)
 		}
-		if target.User != nil {
-			return "", "", fmt.Errorf("%w: reference %q must not embed credentials", ErrInvalidIndex, ref)
+		if !httpguard.SameOrigin(sourceURL, target) || !httpguard.SameOrigin(baseURL, target) {
+			return "", "", fmt.Errorf("%w: cross-origin reference refused (must match registry source origin)", ErrInvalidIndex)
 		}
 		return target.String(), "https", nil
 	default:
@@ -479,6 +594,10 @@ func (t *transport) downloadHTTPS(ctx context.Context, source SourceConfig, rawU
 }
 
 func (t *transport) doWithRetry(ctx context.Context, source SourceConfig, rawURL string, handle func(*http.Response) error) error {
+	// 在任何请求与 token 读取/附加之前校验同源 HTTPS；跨源引用不会被发送。
+	if err := validateRegistryRequestURL(source, rawURL); err != nil {
+		return t.redactSourceError(err, source)
+	}
 	token, err := t.tokenFor(source)
 	if err != nil {
 		return err
@@ -497,6 +616,7 @@ func (t *transport) doWithRetry(ctx context.Context, source SourceConfig, rawURL
 		}
 		req.Header.Set("User-Agent", userAgentString)
 		if token != "" {
+			// rawURL 已确认与 source.URL 同源；重定向守卫拒绝跨源/降级，token 仅到源站。
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		resp, reqErr := client.Do(req)
@@ -504,7 +624,12 @@ func (t *transport) doWithRetry(ctx context.Context, source SourceConfig, rawURL
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			lastErr = redactTransportError(fmt.Errorf("plugin pkgmgr: source %q request %s: %w", source.Name, RedactedURL(rawURL), unwrapURLError(reqErr)), rawURL, redactSecrets)
+			requestErr := redactTransportError(fmt.Errorf("plugin pkgmgr: source %q request %s: %w", source.Name, RedactedURL(rawURL), unwrapURLError(reqErr)), rawURL, redactSecrets)
+			// 重定向策略拒绝是确定性安全错误，不重试也不泄露目标 Location。
+			if errors.Is(reqErr, errUnsafeRegistryRedirect) {
+				return requestErr
+			}
+			lastErr = requestErr
 			if attempt+1 < attempts {
 				if err := t.sleep(ctx, retryDelay(attempt, "")); err != nil {
 					return err
@@ -556,6 +681,21 @@ func (t *transport) doWithRetry(ctx context.Context, source SourceConfig, rawURL
 		return statusErr
 	}
 	return lastErr
+}
+
+// redactSourceError 在已知 secret 之外同时脱敏当前源的 token_env 值，
+// 避免配置后变化的 token 出现在错误文本中。
+func (t *transport) redactSourceError(err error, source SourceConfig) error {
+	if err == nil {
+		return nil
+	}
+	secrets := append([]string(nil), t.secrets...)
+	if envName := strings.TrimSpace(source.TokenEnv); envName != "" && t.env != nil {
+		if value, ok := t.env(envName); ok && strings.TrimSpace(value) != "" {
+			secrets = append(secrets, strings.TrimSpace(value))
+		}
+	}
+	return redactError(err, secrets)
 }
 
 func httpStatusError(sourceName, rawURL string, status int) error {

@@ -1,6 +1,6 @@
 # 出站事件订阅（egress，#237）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 v2 的 ingress（webhook / WS）把平台事件规范化后进入 spool 与 handler；egress 是它的
 另一半：把**已解码、已派发的事件**和**已成功发送的效果**以版本化 JSON 信封推送给外部
@@ -70,7 +70,7 @@ egress:
 | `drop_policy` | `drop_oldest` | 队列满时丢最旧（保留新事件）或丢最新。 |
 | `dlq_dir` | `data/egress/dlq` | 死信目录；启用时必填（默认值由配置解析填充）。 |
 | `name` | — | 订阅名，唯一，进入 metrics label 与 DLQ 文件名。 |
-| `url` | — | 只允许 `https`；`http` 仅允许 `localhost`/回环 IP。URL 不得内嵌 `user:pass@`。 |
+| `url` | — | 只允许 `https`；`http` 仅允许 `localhost`/回环 IP。URL 不得内嵌 `user:pass@`。默认客户端不会跟随跨源、降级或会改写签名 POST 的重定向，详见第 5 节。 |
 | `secret` | — | HMAC 密钥，必填；只用于签名，不写日志/metrics。 |
 | `secret_previous` | 空 | 轮换期间的旧密钥；发送端仍用 `secret` 签名。 |
 | `timeout` | `10s` | 单次 HTTP 请求超时（`context.WithTimeout`）。 |
@@ -182,6 +182,24 @@ if err != nil { http.Error(w, "bad signature", http.StatusUnauthorized); return 
 - 窗口外的时间戳必须拒绝（重放攻击）；建议接收方同时按 `X-Remilia-Delivery` 做幂等。
 - 2xx 视为成功；否则按第 5 节分类。
 
+### 重定向策略
+
+默认 HTTP webhook Sink（`HTTPConfig.Client == nil`）不会跟随任意重定向（#562）：
+
+- 只允许停留在与初始请求及每个已访问跳同源的地址（scheme、host、有效端口一致；
+  省略端口按 scheme 默认端口归一化），目标必须是 `https` 或回环 `http`；拒绝跨主机/
+  跨端口、HTTPS→HTTP 降级、非 `http(s)` scheme、userinfo 与超过 10 跳的循环。
+- `301`/`302`/`303` 会把签名 POST 改写为无 body 的 GET，无法保持签名语义，因此即使
+  同源也拒绝；只有同源 `307`/`308` 会被跟随，并保留 POST 方法、原始请求体与
+  `X-Remilia-*` 签名头（HMAC 仍对应原 timestamp/body）。
+- 未被跟随或策略拒绝的 3xx、缺少 `Location` 的 3xx、畸形 `Location` 都视为失败：
+  不会向重定向目标发送请求、签名头或请求体；作为不可重试失败计入
+  `failed_total` 并写入 DLQ。DLQ `status` 为原 3xx（畸形 `Location` 无可用状态码时为
+  0），`reason` 只包含固定的 `redirect rejected` 分类原因，不包含 secret、URL/Location
+  或响应正文。
+- 通过 `WithHTTPClient` 或 `HTTPConfig.Client` 注入的自定义 `HTTPDoer` 保留调用方自己的
+  重定向策略与错误处理，不受默认策略覆盖。
+
 ### secret 轮换
 
 发送端始终用 `secret` 签名。轮换步骤：
@@ -204,6 +222,8 @@ if err != nil { http.Error(w, "bad signature", http.StatusUnauthorized); return 
 | 结果 | 行为 |
 | --- | --- |
 | 2xx | 成功，`delivered_total++` |
+| 同源 307/308 | 按重定向策略跟随（最多 10 跳，保留 POST/body/签名头）；按最终响应分类 |
+| 3xx 未跟随/策略拒绝/无或畸形 `Location` | 不可重试，直接 DLQ（`status` 为原 3xx；畸形 `Location` 为 0），不向目标转发请求/签名头/body |
 | 429 / 5xx | 可重试；按指数退避 + ±20% 抖动重试，尊重 `Retry-After`（上限 `max_backoff`） |
 | 408/425/其他 4xx | 不可重试，直接 DLQ |
 | 网络错误、超时、连接重置 | 可重试 |
@@ -322,7 +342,8 @@ err = d.Close(ctx)
 
 默认 HTTP webhook Sink 也支持 `egress.WithHTTPClient(client)` 注入自定义 `HTTPDoer`（例如
 `cassette.Manager.Client("egress")`）；用于测试或 #441 外部调用录制/回放时不会改变生产默认
-的真实 `http.Client` 行为。
+的真实 `http.Client` 行为。默认客户端仅在未注入时创建并强制第 5 节的重定向策略；
+注入的客户端保留调用方自身的重定向策略。
 
 默认后端是 HTTP webhook。需要 Redis Streams 时使用 `egress/redis` 适配器（纯编程接口，
 YAML 不提供 backend 开关，避免一个订阅同时出现 `url`/`stream`）：

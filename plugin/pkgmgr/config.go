@@ -79,8 +79,8 @@ type Config struct {
 // SourceConfig 是一个注册表源。
 //
 // type=directory 使用 path（目录或 index.json 文件），type=https 使用 url。
-// token_env 指定持有 Bearer token 的环境变量名，token 值不会写入日志/错误；
-// ca_file 用于私有 CA/自签证书（PEM）。
+// token_env 指定持有 Bearer token 的环境变量名，token 仅发送到源 URL 同源
+// HTTPS 地址且不会写入日志/错误；ca_file 用于私有 CA/自签证书（PEM）。
 type SourceConfig struct {
 	Name     string `yaml:"name"`
 	Type     string `yaml:"type"`
