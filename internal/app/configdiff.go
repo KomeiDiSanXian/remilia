@@ -246,7 +246,7 @@ func flattenConfigYAML(raw []byte) map[string]yamlConfigLeaf {
 		case yaml.ScalarNode:
 			pathString := joinConfigPath(path)
 			leafSensitive := sensitive || sensitiveConfigPath(pathString)
-			if !(len(path) > 0 && isConfigSchemaFieldName(path[:len(path)-1], path[len(path)-1])) && IsSensitiveConfigKey(pathString) {
+			if (len(path) == 0 || !isConfigSchemaFieldName(path[:len(path)-1], path[len(path)-1])) && IsSensitiveConfigKey(pathString) {
 				leafSensitive = true
 			}
 			out[pathString] = yamlConfigLeaf{
