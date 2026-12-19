@@ -791,25 +791,21 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		resolvedDistributionVersion(), resolvedFrameworkVersion(), commit, date, cfg.Node.ID, len(mgr.Accounts()), cfg.HA.Lease.Backend, cfg.HA.Spool.Backend)
 
 	<-ctx.Done()
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer stopCancel()
+	shutdownOpts := shutdownOptions{
+		placementWatchDone: placementWatchDone,
+		manager:            mgr,
+		adminTimeout:       adminShutdownTimeout,
+		pprofTimeout:       pprofShutdownTimeout,
+		managerTimeout:     managerShutdownTimeout,
+		logf:               log.Printf,
+	}
 	if admin != nil {
-		if err := admin.Stop(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("[remilia] admin stop: %v", err)
-		}
+		shutdownOpts.admin = admin
 	}
 	if pprofSrv != nil {
-		if err := pprofSrv.Stop(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("[remilia] pprof stop: %v", err)
-		}
+		shutdownOpts.pprof = pprofSrv
 	}
-	if placementWatchDone != nil {
-		<-placementWatchDone
-	}
-	if err := mgr.Stop(stopCtx); err != nil {
-		return fmt.Errorf("stop: %w", err)
-	}
-	return nil
+	return shutdownNode(shutdownOpts)
 }
 
 // builtinRegistry 注册 distribution 附带的内置插件；run 与 doctor 共用同一份清单。

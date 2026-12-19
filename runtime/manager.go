@@ -51,6 +51,9 @@ type AccountManager struct {
 	desired  map[string]identity.AccountRef
 	prepared map[string]*Runtime
 	closed   bool
+	// stopDone/stopErr 是一次 Stop 清理的完成信号与共享结果（#571），由 mu 保护。
+	stopDone chan struct{}
+	stopErr  error
 	renewWG  sync.WaitGroup
 
 	// drained 记录本节点主动 handover 过的账号：Reconcile 不再重新竞争，
@@ -227,6 +230,8 @@ func (m *AccountManager) Prepare(ctx context.Context, accounts []identity.Accoun
 func (m *AccountManager) Start(ctx context.Context, accounts []identity.AccountRef) error {
 	m.mu.Lock()
 	m.closed = false
+	m.stopDone = nil
+	m.stopErr = nil
 	for _, account := range accounts {
 		m.desired[account.Key()] = account
 	}
@@ -447,18 +452,82 @@ func (m *AccountManager) failAccount(key string, entry *accountEntry, cause erro
 	_ = m.cfg.Leases.Release(ctx, entry.lease)
 }
 
+// managerLeaseReleaseTimeout 是 Stop 释放单个租约时的独立有界预算（#565）。
+// 即使 runtime 停止已耗尽其调用者上下文，租约释放仍获得非过期预算，
+// 避免租约拖到 TTL 后才被其他节点接管。
+const managerLeaseReleaseTimeout = 5 * time.Second
+
 // Stop 停止所有运行时并释放租约。
+//
+// #571：Stop 是一次共享清理（singleflight）。并发调用者在首个 Stop 完成前
+// 等待同一完成信号并共享结果/错误；每个调用者的 ctx 只限制其等待时间，
+// 取消/超时返回 ctx 错误但不会中止正在进行的共享清理。
+// #565：每个账号的 runtime 停止失败不会阻止其余账号停止与租约释放；
+// 租约释放使用独立非过期有界上下文并汇总全部错误。
 func (m *AccountManager) Stop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if m.closed {
+		done := m.stopDone
+		if done == nil {
+			m.mu.Unlock()
+			return nil
+		}
 		m.mu.Unlock()
-		return nil
+		return m.waitStop(ctx, done)
 	}
 	m.closed = true
+	done := make(chan struct{})
+	m.stopDone = done
 	entries := make(map[string]*accountEntry, len(m.entries))
 	maps.Copy(entries, m.entries)
 	m.mu.Unlock()
 
+	// 清理使用去取消上下文运行：单个调用者超时/取消只影响其等待结果，
+	// 共享清理继续完成，所有等待者观察同一最终结果。
+	go func() {
+		err := m.stopAll(context.WithoutCancel(ctx), entries)
+		m.finishStop(done, err)
+	}()
+	return m.waitStop(ctx, done)
+}
+
+func (m *AccountManager) waitStop(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return m.stopResult()
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return m.stopResult()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *AccountManager) stopResult() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopErr
+}
+
+func (m *AccountManager) finishStop(done chan struct{}, err error) {
+	m.mu.Lock()
+	m.stopErr = err
+	close(done)
+	m.mu.Unlock()
+}
+
+func (m *AccountManager) stopAll(ctx context.Context, entries map[string]*accountEntry) error {
 	var errs []error
 	// 先停 intake/drain，期间继续续租；最后才释放租约。
 	for _, e := range entries {
@@ -478,7 +547,12 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	m.mu.Unlock()
 	m.renewWG.Wait()
 	for _, e := range entries {
-		if err := m.cfg.Leases.Release(ctx, e.lease); err != nil && !errors.Is(err, lease.ErrStale) {
+		// 每个租约独立非过期有界上下文：前面的停止/释放失败或超时不会阻止
+		// 其余账号的租约释放（#565）。
+		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), managerLeaseReleaseTimeout)
+		err := m.cfg.Leases.Release(releaseCtx, e.lease)
+		releaseCancel()
+		if err != nil && !errors.Is(err, lease.ErrStale) && !errors.Is(err, lease.ErrNotFound) {
 			errs = append(errs, fmt.Errorf("runtime: release %s: %w", e.account.Key(), err))
 		}
 	}

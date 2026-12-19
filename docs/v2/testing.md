@@ -99,7 +99,7 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 ### 4.3 确定性测试基础设施与真实时间边界（#402）
 
 - **唯一命名空间**：`internal/testutil.UniqueName(t, prefix)` 组合清洗后的测试名、进程 PID、进程内原子序号与 `crypto/rand.Text()`，不依赖 `time.Now().UnixNano()`；Redis/etcd/文件集成测试使用它并通过 `t.Cleanup` 删除自己的前缀。
-- **可控时钟与 Hook**：`scheduler`（tick/after 注入）、`plugin`（host/leader 超时上下文与时钟/ticker）、`builtin/auditlog`/`messagelog`/`ratelimit`（retention/purge ticker 与触发信号）、`cmd/remilia`（reloader ticker/debounce）、`effect`/`effect/fileoutbox`（outbox 关闭/空闲/落盘 Hook）、`egress`（队列关闭信号、`HTTPConfig.Now`）、`qos`（`WithClock`/等待器注入）、`lease/redislease`（可选 `Config.WatchInterval` 与确定性过期）、`runtime`（ack 超时上下文、manager 时钟/ticker、drain 阶段信号）、`spool/wal`（测试用容量限制 setter）、`transport/telegram`（until_date 编码时钟）均通过默认生产语义不变的注入点验证时序；租约过期接管测试通过撤销 key/lease 而不是等待 TTL。
+- **可控时钟与 Hook**：`scheduler`（tick/after 注入）、`plugin`（host/leader 超时上下文与时钟/ticker）、`builtin/auditlog`/`messagelog`/`ratelimit`（retention/purge ticker 与触发信号）、`cmd/remilia`（reloader ticker/debounce、shutdown 上下文工厂）、`effect`/`effect/fileoutbox`（outbox 关闭/空闲/落盘 Hook）、`egress`（队列关闭信号、`HTTPConfig.Now`）、`qos`（`WithClock`/等待器注入）、`lease/redislease`（可选 `Config.WatchInterval` 与确定性过期）、`runtime`（ack 超时上下文、manager 时钟/ticker、drain/stop 阶段信号）、`spool/wal`（测试用容量限制 setter）、`transport/telegram`（until_date 编码时钟）均通过默认生产语义不变的注入点验证时序；租约过期接管测试通过撤销 key/lease 而不是等待 TTL。
 - **负向并发断言**：`builtin/permission` 的 Grant/Revoke 持久化竞态测试通过包内 `persistGate` 信号量与 `testing/synctest` 的 `synctest.Wait()` 证明 Revoke 在 Grant 持久化期间阻塞，不使用负向 `time.Sleep`。
 - **全局状态恢复**：OTel provider 与 propagator、标准库 `log` 输出/flags、环境变量、`cmd/remilia` 版本变量等都在 `t.Cleanup` 中恢复，测试不依赖进程全局可变状态。
 - **明确保留的真实时间边界**（静态 grep 审计时逐项归类，禁止把短睡眠重新当作正确性判据）：

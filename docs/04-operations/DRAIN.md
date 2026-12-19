@@ -59,6 +59,21 @@ if errors.As(err, &incomplete) {
 
 `drain_duration_seconds` 按每次尝试记录；`handover_total{result="incomplete"}` 也会计数。
 
+### 进程关闭预算与并发 Stop（#565、#571）
+
+`cmd/remilia` 收到退出信号后按阶段使用彼此独立的 context 预算，长度固定且不与前一阶段共享：
+
+| 阶段 | 预算 | 到期行为 |
+| --- | --- | --- |
+| admin HTTP（含 SSE/pprof） | 5s | `Shutdown` 先优雅等待；到期或取消时强制 `Close` 活动连接并取消 handler 请求上下文 |
+| 独立 pprof server | 5s | 同上，30s profile/trace 等长请求不会阻塞后续阶段 |
+| `AccountManager.Stop` | 20s | 获得完整独立预算；超时/错误不会让租约释放收到已过期 context |
+
+- `Runtime.Stop` 与 `AccountManager.Stop` 是一次共享清理（singleflight）：一旦 Stop 开始，所有并发调用者等待同一完成信号并观察相同结果/错误，不会在资源或租约仍活动时提前返回 `nil`；清理完成后重复调用返回同一结果且不重复执行关闭钩子。
+- 每个调用者的 `ctx` 只限制其**等待时间**：调用者超时/取消会返回对应 `context` 错误，但不会中止正在进行的共享清理；其他调用者仍等待并观察清理最终结果。
+- `AccountManager.Stop` 会尝试停止所有账号 runtime；即使某个账号停止失败或某个租约释放报错，也会继续逐一释放其余租约，每个租约使用独立的 5s 非过期有界 context，最后用 `errors.Join` 合并上报全部错误。租约释放发生在 Stop 报告成功之前。
+- admin/pprof 阶段错误记录日志后继续后续阶段；manager 的停止/租约释放错误通过 `runWith` 返回，进程以非零退出码反映未释放资源。
+
 ## 3. 接管延迟与 fencing epoch
 
 正常 drain 的接管时间由“排空耗时 + Release”决定，实测为亚秒级（测试断言 < 2s），
