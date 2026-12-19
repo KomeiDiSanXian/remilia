@@ -218,14 +218,7 @@ func (x *Executor) doCommandAction(ctx context.Context, c *engine.Context, comp 
 		}
 		args = append(args, rendered)
 	}
-	var b strings.Builder
-	b.WriteString(info.Prefix)
-	b.WriteString(action.Command)
-	for _, arg := range args {
-		b.WriteByte(' ')
-		b.WriteString(quoteCommandArg(arg))
-	}
-	content := strings.TrimSpace(b.String())
+	content := strings.TrimSpace(buildCommandActionContent(info.Prefix, action.Command, args))
 	now := x.now().UTC()
 	synthetic := ev
 	synthetic.ID = "wf-cmd:" + trimHash(deterministicDigest(ev.DedupKey, ev.ID, cr.rule.ID, strconv.Itoa(index)), 24)
@@ -280,36 +273,39 @@ func findCommandInfo(commands []engine.CommandInfo, name string) (engine.Command
 	return engine.CommandInfo{}, false
 }
 
-func quoteCommandArg(arg string) string {
-	if arg == "" {
-		return `""`
-	}
-	needs := false
-	for _, r := range arg {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == '"' || r == '\'' || r == '\\' {
-			needs = true
-			break
-		}
-	}
-	if !needs {
-		return arg
-	}
+// buildCommandActionContent 构造 workflow command 动作合成的命令文本（#611）。
+//
+// 所有渲染后的参数都放在显式 `--` 结束 flag 解析之后，并逐个用双引号包住；
+// 这样即使参数以 `-`/`--` 开头、为空、包含空白/换行/引号/反斜杠，经
+// command.Parse 后仍精确还原为单个位置参数，不会合成 flag 或改写转义字符。
+func buildCommandActionContent(prefix, command string, args []string) string {
 	var b strings.Builder
+	b.WriteString(prefix)
+	b.WriteString(command)
+	if len(args) == 0 {
+		return b.String()
+	}
+	b.WriteString(" --")
+	for _, arg := range args {
+		b.WriteByte(' ')
+		b.WriteString(quoteCommandArg(arg))
+	}
+	return b.String()
+}
+
+// quoteCommandArg 按 command.split 的引号/反斜杠语义编码单个参数（#611）。
+// 双引号内仅反斜杠与双引号需要转义；换行/制表/回车等保持原字符，不再编码为
+// `\n`/`\t`/`\r`（旧实现会被 split 还原成字母 n/t/r）。
+func quoteCommandArg(arg string) string {
+	var b strings.Builder
+	b.Grow(len(arg) + 2)
 	b.WriteByte('"')
-	for _, r := range arg {
-		switch r {
-		case '\\', '"':
+	for i := 0; i < len(arg); i++ {
+		c := arg[i]
+		if c == '\\' || c == '"' {
 			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			b.WriteRune(r)
 		}
+		b.WriteByte(c)
 	}
 	b.WriteByte('"')
 	return b.String()
@@ -327,6 +323,11 @@ func (x *Executor) doFSMAction(ctx context.Context, c *engine.Context, comp *com
 	if !validStateName(stateName) {
 		return "error", errors.New("workflow: rendered fsm state is invalid")
 	}
+	machine := ca.action.Machine
+	machineDecl, declared := comp.machines[machine]
+	if declared && !machineHasState(machineDecl, stateName) {
+		return "error", fmt.Errorf("workflow: fsm state %q is not declared in machine %q", stateName, machine)
+	}
 	dataValues := make(map[string]any, len(ca.data))
 	keys := make([]string, 0, len(ca.data))
 	for key := range ca.data {
@@ -340,16 +341,26 @@ func (x *Executor) doFSMAction(ctx context.Context, c *engine.Context, comp *com
 		}
 		dataValues[key] = rendered
 	}
-	machine := ca.action.Machine
 	session, err := x.cfg.FSM.Get(ctx, c, machine)
-	if err != nil {
-		if !errors.Is(err, state.ErrNotFound) {
-			return "error", err
+	switch {
+	case err == nil:
+		from := session.State
+		if from == "" && declared {
+			from = machineDecl.Initial
+		}
+		if declared && !machineTransitionAllowed(machineDecl, from, stateName) {
+			return "error", fmt.Errorf("workflow: fsm machine %q transition %q -> %q is not allowed", machine, from, stateName)
+		}
+	case errors.Is(err, state.ErrNotFound):
+		if declared && !machineTransitionAllowed(machineDecl, machineDecl.Initial, stateName) {
+			return "error", fmt.Errorf("workflow: fsm machine %q transition %q -> %q is not allowed", machine, machineDecl.Initial, stateName)
 		}
 		session, err = x.cfg.FSM.Begin(ctx, c, machine)
 		if err != nil {
 			return "error", err
 		}
+	default:
+		return "error", err
 	}
 	session.State = stateName
 	for key, value := range dataValues {
@@ -359,6 +370,26 @@ func (x *Executor) doFSMAction(ctx context.Context, c *engine.Context, comp *com
 		return "error", err
 	}
 	return "ok", nil
+}
+
+// machineTransitionAllowed 校验声明式迁移表（若配置）：相同状态视为无操作，
+// 否则要求存在 from -> to（from 支持 "*" 通配）的声明边。
+func machineTransitionAllowed(machine Machine, from, to string) bool {
+	if len(machine.Transitions) == 0 {
+		return true
+	}
+	if from == to {
+		return true
+	}
+	for _, tr := range machine.Transitions {
+		if tr.To != to {
+			continue
+		}
+		if tr.From == "*" || tr.From == from {
+			return true
+		}
+	}
+	return false
 }
 
 func (x *Executor) doAIAction(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, ev event.Event, data map[string]any) (string, error) {
@@ -711,11 +742,15 @@ func (x *Executor) planAction(ctx context.Context, c *engine.Context, comp *comp
 		if err != nil {
 			return fail("invalid", err)
 		}
-		if !validStateName(strings.TrimSpace(stateName)) {
+		stateName = strings.TrimSpace(stateName)
+		if !validStateName(stateName) {
 			return fail("invalid", errors.New("workflow: rendered fsm state is invalid"))
 		}
-		planned.Summary = action.Machine + " -> " + strings.TrimSpace(stateName)
-		planned.Detail = map[string]any{"machine": action.Machine, "state": strings.TrimSpace(stateName), "data_keys": len(ca.data)}
+		if machineDecl, ok := comp.machines[action.Machine]; ok && !machineHasState(machineDecl, stateName) {
+			return fail("invalid", fmt.Errorf("workflow: fsm state %q is not declared in machine %q", stateName, action.Machine))
+		}
+		planned.Summary = action.Machine + " -> " + stateName
+		planned.Detail = map[string]any{"machine": action.Machine, "state": stateName, "data_keys": len(ca.data)}
 	case ActionAI:
 		if !x.authorize(ctx, ev, action.Permission) {
 			planned.Permission = action.Permission

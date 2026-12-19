@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"regexp"
 	"sort"
 	"strings"
@@ -55,6 +56,47 @@ func NewRedactor(values ...string) *Redactor {
 			regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])(password|passwd|pwd|secret|token|api[_-]?key|authorization)(["']?\s*[:=]\s*)(["']?)([^"',\s;，；&?#}\]]+)`),
 		},
 	}
+}
+
+// secretsFromRawConfig 从原始配置 map 提取 secrets 段中的显式字符串值，供校验
+// 失败时对错误文本脱敏（ParseConfig 失败时尚未构建 compiled document）。
+func secretsFromRawConfig(raw map[string]any) []string {
+	if raw == nil {
+		return nil
+	}
+	secretsMap, ok := raw["secrets"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(secretsMap))
+	for _, value := range secretsMap {
+		if str, ok := value.(string); ok && strings.TrimSpace(str) != "" {
+			out = append(out, str)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RedactConfigError 使用原始配置 secrets 段中的值对校验错误脱敏；保留
+// ValidationErrors 类型与路径，仅替换消息/文本中的秘密值（#586）。
+func RedactConfigError(raw map[string]any, err error) error {
+	if err == nil {
+		return nil
+	}
+	secrets := secretsFromRawConfig(raw)
+	if len(secrets) == 0 {
+		return err
+	}
+	redactor := NewRedactor(secrets...)
+	if validations, ok := errors.AsType[ValidationErrors](err); ok {
+		out := make(ValidationErrors, len(validations))
+		for i, item := range validations {
+			out[i] = ValidationError{Path: item.Path, Message: redactor.Redact(item.Message)}
+		}
+		return out
+	}
+	return errors.New(redactor.Redact(err.Error()))
 }
 
 // SecretsFromDocument 从文档 secrets 映射提取秘密值（排序稳定）。
