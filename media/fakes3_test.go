@@ -45,6 +45,7 @@ type fakeS3 struct {
 	expectedAccessKey string
 	intercept         func(method, key string, r *http.Request) (status int, handled bool)
 	beforeStorePut    func(key string) int
+	afterStorePut     func(key string)
 	beforeDelete      func(key string)
 	corrupt           map[string][]byte
 }
@@ -253,7 +254,11 @@ func (f *fakeS3) handleObject(w http.ResponseWriter, r *http.Request, key string
 			etag:     etag,
 			modified: f.now().UTC(),
 		}
+		afterStore := f.afterStorePut
 		f.mu.Unlock()
+		if afterStore != nil {
+			afterStore(key)
+		}
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusOK)
 

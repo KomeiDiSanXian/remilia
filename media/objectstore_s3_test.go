@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -521,35 +522,51 @@ func TestS3BackendTimeoutAndCancellation(t *testing.T) {
 		f := newFakeS3(t, "media-bucket")
 		started := make(chan struct{})
 		release := make(chan struct{})
+		stored := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseNow()
 		f.beforeStorePut = func(string) int {
 			close(started)
 			<-release
 			return 0
 		}
-		b := newTestS3Backend(t, f, func(c *ObjectStoreConfig) { c.MaxRetries = 0 })
+		f.afterStorePut = func(string) { close(stored) }
+		// 即使配置了重试，取消后的请求也不得再次发起；已到达服务端的 PUT 可能完成，
+		// 但返回给调用方必须是 context.Canceled，且完成对象内容保持完整。
+		b := newTestS3Backend(t, f, func(c *ObjectStoreConfig) { c.MaxRetries = 2 })
+		payload := []byte("cancel me")
+		ref := Ref{Hash: HashBytes(payload)}
 		reqCtx, cancel := context.WithCancel(ctx)
 		result := make(chan error, 1)
 		go func() {
-			result <- b.Put(reqCtx, Ref{Hash: HashBytes([]byte("cancel me"))}, []byte("cancel me"))
+			result <- b.Put(reqCtx, ref, payload)
 		}()
 		<-started
 		cancel()
 		select {
 		case err := <-result:
-			close(release)
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancelled Put = %v, want context.Canceled", err)
 			}
 		case <-time.After(5 * time.Second):
-			close(release)
 			t.Fatal("Put did not stop promptly after context cancel")
 		}
-		// 取消后对象不可见。
-		if _, ok := f.rawObject("tenant-a/objects/" + HashBytes([]byte("cancel me"))[:2] + "/" + HashBytes([]byte("cancel me"))[2:4] + "/" + HashBytes([]byte("cancel me"))); ok {
-			t.Fatal("cancelled upload became visible")
+		if got := f.requestCount(); got != 1 {
+			t.Fatalf("cancelled Put issued %d requests, want 1 (no retry)", got)
+		}
+		releaseNow()
+		select {
+		case <-stored:
+		case <-time.After(5 * time.Second):
+			t.Fatal("fake S3 did not finish accepted upload")
+		}
+		hash := ref.Hash
+		obj, ok := f.rawObject("tenant-a/objects/" + hash[:2] + "/" + hash[2:4] + "/" + hash)
+		if !ok || !bytes.Equal(obj.data, payload) {
+			t.Fatalf("completed upload = %v data=%q, want intact payload", ok, obj.data)
 		}
 	})
-
 	t.Run("already cancelled context", func(t *testing.T) {
 		f := newFakeS3(t, "media-bucket")
 		b := newTestS3Backend(t, f, nil)
