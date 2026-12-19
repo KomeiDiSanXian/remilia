@@ -29,6 +29,8 @@ func TestQoSMetrics(t *testing.T) {
 			InteractiveDispatched: 6,
 			BulkDispatched:        10,
 			QueueWaitBuckets:      make([]uint64, len(runtime.QueueWaitBuckets)),
+			AdmissionPending:      2,
+			AdmissionWaitingChats: 1,
 		},
 	}
 	_, base := startServer(t, Config{
@@ -49,6 +51,8 @@ func TestQoSMetrics(t *testing.T) {
 		`remilia_v2_events_by_class_total{account="a",class="interactive",node="node-a",platform="p",tenant="t"} 6`,
 		`remilia_v2_events_by_class_total{account="a",class="bulk",node="node-a",platform="p",tenant="t"} 10`,
 		`remilia_v2_event_queue_wait_seconds_count{account="a",node="node-a",platform="p",tenant="t"} 4`,
+		`remilia_v2_account_admission_pending{account="a",node="node-a",platform="p",tenant="t"} 2`,
+		`remilia_v2_account_admission_waiting_chats{account="a",node="node-a",platform="p",tenant="t"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q\n%s", want, body)

@@ -39,6 +39,7 @@ if (has('help') || has('h')) {
       '  --coverage-summary <json>    Downloaded coverage summary JSON',
       '  --fuzz-summary <json>        Downloaded fuzz smoke JSON',
       '  --benchmark-summary <json>   Downloaded benchmark summary JSON',
+      '  --benchmark-comparison <json> Downloaded benchmark comparison JSON',
       '  --repository --run-id --run-url --commit --ref --event --date',
       '  --help',
     ].join('\n'),
@@ -98,6 +99,7 @@ const summary = buildNightlySummary({
   suiteResultsText: readTextOptional(arg('suite-results')),
   fuzzSummary: readJsonOptional(arg('fuzz-summary'), 'fuzz summary'),
   benchmarkSummary: readJsonOptional(arg('benchmark-summary'), 'benchmark summary'),
+  benchmarkComparison: readJsonOptional(arg('benchmark-comparison'), 'benchmark comparison'),
 })
 
 const target = resolve(process.cwd(), out)

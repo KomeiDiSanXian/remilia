@@ -208,6 +208,8 @@ type QoSStatus struct {
 	QueueWaitBuckets      []uint64 `json:"queue_wait_buckets,omitempty"`
 	InteractiveDispatched uint64   `json:"interactive_dispatched"`
 	BulkDispatched        uint64   `json:"bulk_dispatched"`
+	AdmissionPending      int      `json:"admission_pending"`
+	AdmissionWaitingChats int      `json:"admission_waiting_chats"`
 }
 
 // queueWaitHistogram 是固定桶的事件排队直方图；写入只在 dispatch 循环，
@@ -264,15 +266,24 @@ type Runtime struct {
 	chats        *ChatRunnerSet
 	dispatch     chan dispatchItem
 	dispatchWG   sync.WaitGroup
-	wg           sync.WaitGroup
-	epoch        atomic.Uint64
-	fence        *LeaseFence
-	ingested     atomic.Uint64
-	dispatched   atomic.Uint64
-	handled      atomic.Uint64
-	handlerFails atomic.Uint64
-	effects      atomic.Uint64
-	effectsReady atomic.Bool
+	// #638：per-chat admission 把满队列等待移出共享 dispatchLoop。
+	admissionCtx     context.Context
+	admissionCancel  context.CancelFunc
+	admissionMu      sync.Mutex
+	admissions       map[string]*chatAdmission
+	admissionPending int
+	admissionWaiting int
+	admissionSpace   chan struct{}
+	admissionWG      sync.WaitGroup
+	wg               sync.WaitGroup
+	epoch            atomic.Uint64
+	fence            *LeaseFence
+	ingested         atomic.Uint64
+	dispatched       atomic.Uint64
+	handled          atomic.Uint64
+	handlerFails     atomic.Uint64
+	effects          atomic.Uint64
+	effectsReady     atomic.Bool
 	// QoS 指标（#241/#533）：这里的计数器只累计 spool 后端配额背压（#351）；
 	// 入口配额（Limiter）的拒绝/等待统一从 Limiter.Stats 合并到 QoSStatus，
 	// 覆盖 runtime 拉取与 webhook 直接 append 两条入口且避免重复计数。
@@ -531,6 +542,8 @@ func (r *Runtime) QoSStatus() QoSStatus {
 		}
 	}
 	st.QueueWaitCount, st.QueueWaitSumSeconds, st.QueueWaitBuckets = r.queueWait.snapshot()
+	st.AdmissionPending = r.AdmissionPending()
+	st.AdmissionWaitingChats = r.AdmissionWaitingChats()
 	return st
 }
 
@@ -860,6 +873,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 		InteractiveWeight: r.cfg.InteractiveWeight,
 		BulkWeight:        r.cfg.BulkWeight,
 	}, r.cfg.OnError)
+	r.initAdmissionLocked()
 	sourceCtx := r.sourceCtx
 	r.dispatchWG.Add(1)
 	go r.dispatchLoop(sourceCtx)
@@ -919,7 +933,11 @@ func (r *Runtime) cleanupStart() {
 	r.stopping = true
 	lifetimeCancel := r.lifetimeCancel
 	stopCancel := r.stopCancel
+	admissionCancel := r.admissionCancel
 	r.mu.Unlock()
+	if admissionCancel != nil {
+		admissionCancel()
+	}
 	if stopCancel != nil {
 		stopCancel()
 	}
@@ -936,6 +954,7 @@ func (r *Runtime) cleanupStart() {
 		// 此时保留协程等待下一次 Stop/进程退出。
 		r.dispatchWG.Wait()
 	}
+	r.admissionWG.Wait()
 	if r.chats != nil {
 		_ = r.chats.Close(context.Background())
 	}
@@ -1100,9 +1119,15 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	lifetimeCancel := r.lifetimeCancel
 	stopCancel := r.stopCancel
 	chatCancel := r.chatCancel
+	admissionCancel := r.admissionCancel
 	chats := r.chats
 	dispatch := r.closeDispatchLocked()
 	r.mu.Unlock()
+	if admissionCancel != nil {
+		// #638：中止仍在等待满队列空位的 admission waiter；这些事件保持 spool
+		// 未提交并可重启重放，Stop 不会在共享 dispatch loop 上死锁。
+		admissionCancel()
+	}
 
 	// 清理使用去取消上下文：单个调用者超时/取消只影响其自己的等待结果，
 	// 不会把半关闭状态留给其他调用者；关闭顺序与既有 #262/#534 契约一致。
@@ -1193,6 +1218,7 @@ func (r *Runtime) stopStarted(ctx context.Context, sourceCancel, lifetimeCancel,
 	}
 	r.notifyStopStage("dispatch")
 	r.dispatchWG.Wait()
+	r.admissionWG.Wait()
 	var closeErr error
 	if chats != nil {
 		r.notifyStopStage("chats")
@@ -1350,7 +1376,12 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	}
 	// event.ingest 覆盖 decode 后的 claim/排队；spool.append 是它的父 span。
 	ctx, span := observability.StartEventSpan(ctx, e)
-	defer span.End()
+	spanOwned := false
+	defer func() {
+		if !spanOwned {
+			span.End()
+		}
+	}()
 	if e.TraceID == "" {
 		// 事件 wire 里的 trace_id 让跨进程/重放日志仍能按同一 trace 关联。
 		e.TraceID = observability.TraceID(ctx)
@@ -1358,13 +1389,15 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			span.SetAttributes(attribute.String("event.trace_id", e.TraceID))
 		}
 	}
+	claimKey := ""
 	if r.cfg.Dedup != nil {
 		claimCtx, cancelClaim := context.WithCancel(ctx)
 		stopLink := func() bool { return false }
 		if r.stopCtx != nil {
 			stopLink = context.AfterFunc(r.stopCtx, cancelClaim)
 		}
-		ok, stopped := r.claimDedup(claimCtx, state.ClaimKey(string(item.stored.Receipt), r.epoch.Load()))
+		claimKey = state.ClaimKey(string(item.stored.Receipt), r.epoch.Load())
+		ok, stopped := r.claimDedup(claimCtx, claimKey)
 		stopLink()
 		cancelClaim()
 		if stopped {
@@ -1390,21 +1423,25 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	handlerCtx := context.WithoutCancel(ctx)
 	handlerCtx = engine.WithEmitter(handlerCtx, r)
 	class := qos.ClassOf(e)
-	if err := r.chats.SubmitWaitClass(handlerCtx, class, e); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "submit")
-		r.report(fmt.Errorf("runtime: submit: %w", err))
-	} else {
-		r.dispatched.Add(1)
-		// #237：事件已成功派发后发布到 egress；回调契约是非阻塞的，
-		// 出口故障只影响订阅者自己的队列/指标，不回压 ingress。
-		if r.cfg.PublishEvent != nil {
-			r.cfg.PublishEvent(handlerCtx, e)
+	async, submitErr := r.admitEvent(admissionEntry{
+		ctx:      handlerCtx,
+		class:    class,
+		ev:       e,
+		dedupKey: claimKey,
+		span:     span,
+	})
+	if async {
+		spanOwned = true
+		return
+	}
+	if submitErr != nil {
+		if claimKey != "" {
+			r.releaseDedupClaim(handlerCtx, claimKey)
 		}
-		if class == qos.ClassInteractive {
-			r.interactive.Add(1)
-		} else {
-			r.bulk.Add(1)
+		span.RecordError(submitErr)
+		span.SetStatus(codes.Error, "submit")
+		if !errors.Is(submitErr, ErrClosed) && !errors.Is(submitErr, context.Canceled) {
+			r.report(fmt.Errorf("runtime: submit: %w", submitErr))
 		}
 	}
 }

@@ -10,6 +10,7 @@ FSM/state 专项复测见 [FSM_STATE_2026-12](FSM_STATE_2026-12.md)；其余下�
 
 | 文档 | 状态 | 日期 / commit / 范围 |
 |---|---|---|
+| [V2_LOAD_PERSISTENCE_2026-12](V2_LOAD_PERSISTENCE_2026-12.md) | **当前（#638/#639/#640/#642）** | 2026-12-19；`bbf7f352`；ChatRunner 固定 worker 矩阵、端到端负载 smoke、WAL/filestore/sqlite/fileoutbox/Redis 基准、parity harness 用法 |
 | [POST_244_ENGINE_2026-12](POST_244_ENGINE_2026-12.md) | **当前（post-#244）** | 2026-12-18；`2b28aaed`（HEAD `b12a83a6`）；#164/#190/#192 修复与引擎/模块复测、pprof 与本轮验证证据 |
 | [FSM_STATE_2026-12](FSM_STATE_2026-12.md) | **当前（post-#244 专项）** | 2026-12-13；`5855fdd9`；FSM 缓存与 state 后端复测（#181 收尾） |
 | [V1_V2_PARITY_2026-12](V1_V2_PARITY_2026-12.md) | 历史快照（pre-#244） | 2026-12-12；v1 `430789eb` / v2 `5d9b3dce`；热路径、持久化、平台解码对照 |
@@ -59,8 +60,38 @@ FSM/state 专项复测见 [FSM_STATE_2026-12](FSM_STATE_2026-12.md)；其余下�
 ### 运行命令
 
 ```bash
-# 全部基准（与 nightly benchmark job 一致；记录延迟、分配和负载）
-go test -run '^$' -bench . -benchmem -count=1 -timeout 600s ./...
+# 规范化全部基准（与 nightly/release 一致：隔离包、固定 CPU/时长/重复采样）
+go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./...
+
+# 生成 schema 2 摘要（package/commit/Go/OS/arch/CPU/benchtime/count + 每 series 中位数）
+node scripts/benchmark-summary.mjs --input benchmarks.txt --out benchmark-summary.json \
+  --require-nonempty --commit "$(git rev-parse HEAD)" --go-version "$(go env GOVERSION)" \
+  --benchtime 300ms --count 3 --label local
+
+# 与基线做噪声感知比较（默认 advisory；--fail-on-regression 可升级为失败门禁）
+node scripts/benchmark-compare.mjs --baseline baseline-summary.json \
+  --current benchmark-summary.json --out comparison.json --markdown comparison.md \
+  --tolerance-percent 10
+
+# 有界端到端负载 smoke（单/多账号、高 chat 数、backlog/recovery、WAL/fileoutbox；Redis 需配置）
+go run ./cmd/remilia-bench --suite smoke --out perf-out/load-smoke.json
+
+# ChatRunner 固定 worker 矩阵与 O(1) Pending
+go test ./runtime -run '^$' -bench 'BenchmarkChatRunner$|BenchmarkChatRunnerLatency$|BenchmarkChatRunnerPending$' \
+  -benchmem -benchtime=100ms
+
+# 持久化基准（WAL/filestore/sqlite/fileoutbox/FSM）
+go test ./spool/wal ./state/filestore ./state/sqlitestore ./effect/fileoutbox ./fsm \
+  -run '^$' -bench 'BenchmarkWAL|BenchmarkFilestore|BenchmarkSQLite|BenchmarkFileOutbox|BenchmarkFSMSQLite' \
+  -benchmem -benchtime=300ms -count=3
+# Redis 后端基准（需 Redis service；未设置 REDIS_URL 时显式 skip）
+REDIS_URL=redis://127.0.0.1:6379/0 go test ./spool/redisstream ./effect/redisoutbox \
+  ./state/redisstore ./state/redisdedup ./state/redissent -run '^$' -bench 'BenchmarkRedis' \
+  -benchmem -benchtime=300ms -count=3
+
+# v1/v2 parity harness（创建并清理临时 detached worktree，不修改主仓库）
+node scripts/perf/run-parity.mjs --v1-ref v1-archived --out-dir perf-out
+node scripts/perf/run-parity.mjs --subset command,permission --benchtime 1x --count 1 --out-dir perf-out
 
 # 本地趋势对比：同机、关闭 -race、重复采样后比较中位数/最小值
 go test -run '^$' -bench 'BenchmarkParity|BenchmarkMemoryOutbox|BenchmarkHost|BenchmarkWASM|BenchmarkKnowledge|BenchmarkLegacyPlan|BenchmarkDoctor|BenchmarkAdmin' -benchmem -count=5 -benchtime=500ms ./...
@@ -81,16 +112,35 @@ REDIS_URL=redis://127.0.0.1:6379/0 go test -count=1 -race -run '^TestRedisStream
   性能结论按同机、同 Go 版本、同构建参数、同负载的多次运行分布（中位数/
   最小值/分配次数）与历史趋势比较。分配数（`-benchmem` 的 B/op、allocs/op）
   通常比单次 ns/op 稳定，是回归评审的重要参考。
-- **基线记录**：Release 前在 Release commit 上执行全量基准，并与上一
-  Release 或最近稳定 nightly 基线对比；结论写入 Release 验证证据（日期、
+- **基线记录**：Release 前在 Release commit 上执行规范化基准
+  （`-count=3 -benchtime=300ms -cpu=1 -p 1`），生成 schema 2
+  `benchmark-summary.json`（含 package、完整 benchmark 名、commit、Go/OS/arch/
+  CPU、benchtime/count、每 series count/min/median/max），并与最近成功
+  nightly 的 `nightly-benchmark-baseline` artifact（保留 90 天）通过
+  `scripts/benchmark-compare.mjs` 对比；结论写入 Release 验证证据（日期、
   commit、硬件、Go 版本、命令与原始结果）。`docs/05-performance` 报告作为
   人工分析归档，历史快照需明确标注 pre/post 版本，不得冒充当前 HEAD 结果。
+- **基准回归比较策略**：比较按 `package + fullName` 区分跨包重名 benchmark；
+  支持旧 schema 1 摘要按唯一 benchmark 名回退匹配并给出 warning；
+  tolerance 默认 10%，当 baseline/current 有多样本且 delta 落在 max(tolerance,
+  baseline/current min-max 相对中位数散布) 内时归类为 `noise`；输出
+  `regression`/`improvement`/`noise`/`unchanged`/`new`/`removed`，并检查
+  GOOS/GOARCH/CPU 环境不一致 warning。默认 advisory 不因共享 runner 单次噪声
+  硬失败，可用 `--fail-on-regression` 显式启用；首次无基线用
+  `--allow-missing-baseline` 发布基线；缺失（非首次）/损坏基线明确报错。
 - **Nightly 趋势与失败频率**：#405 的 nightly tests workflow（独立于快照
-  构建）执行全量 race/shuffle 套件、故障/确定性重复测试、fuzz smoke 与
-  全量 benchmark，并上传保留 90 天的测试结果/覆盖率/benchmark 摘要及
-  `nightly-summary.json`。评审时同时观察性能趋势、失败频率与失败场景；
-  nightly 失败不能以“单次波动”忽略，需定位是回归、环境问题还是测试不稳定，
-  并按测试规范记录/修复。
+  构建）执行全量 race/shuffle 套件、故障/确定性重复测试、fuzz smoke、
+  规范化 benchmark、回归比较与有界端到端负载 smoke，并上传保留 90 天的
+  测试结果/覆盖率/benchmark 摘要（`benchmark-summary.json`、
+  `benchmark-comparison.json/.md`、`load-smoke.json`、原始
+  `benchmarks.txt`）及 `nightly-summary.json`。评审时同时观察性能趋势、
+  失败频率与失败场景；nightly 失败不能以“单次波动”忽略，需定位是回归、
+  环境问题还是测试不稳定，并按测试规范记录/修复。
+- **复现与更新基线**：在目标 commit 上运行规范化命令并生成
+  `benchmark-summary.json`（见上方命令）；在 Actions 中重跑 nightly benchmark
+  job 会下载同分支上一成功基线、生成 comparison 并自动上传新基线 artifact；
+  本地可用 `node scripts/benchmark-compare.mjs --baseline <old.json> --current
+  <new.json> --out comparison.json --markdown comparison.md` 复现同样分类。
 - **回归处理**：可疑基准回归先用 `-count=5`/`-benchtime=500ms` 在同机复测
   排除噪声；确认回归后关联性能 Issue 或修复 PR，并在修复后记录前后数据。
   性能/稳定性测试本身不得依赖墙钟 sleep、紧时间阈值或机器速度；只允许

@@ -82,6 +82,10 @@ func (o ChatRunnerOptions) normalize() ChatRunnerOptions {
 // 它使用固定 worker 池 + 两档就绪 FIFO：空闲 chat 不占 goroutine，活跃 chat
 // 数受 workers 限制。interactive/bulk 按权重轮转（默认 4:1），单个 chat 每轮
 // 最多处理 MaxBatch 条，随后重新排队，避免一个 bulk chat 耗尽 worker。
+//
+// #639：queued/active 计数在锁内以 O(1) 维护，Pending/WaitIdle/完成通知不再
+// 扫描 queues map；#638：SubmitWait 使用广播式 space 信号，多个 chat 的等待者
+// 不会互相吞掉唤醒。
 type ChatRunnerSet struct {
 	ctx       context.Context
 	handler   Handler
@@ -95,6 +99,7 @@ type ChatRunnerSet struct {
 	ready    [2][]*chatQueue
 	pick     *qos.PickTable
 	active   int
+	queued   int
 	closed   bool
 	space    chan struct{}
 	closedCh chan struct{}
@@ -148,7 +153,7 @@ func NewChatRunnerSetWithOptions(ctx context.Context, handler Handler, opts Chat
 		onError:   onError,
 		queues:    make(map[string]*chatQueue),
 		pick:      qos.NewPickTable(opts.InteractiveWeight, opts.BulkWeight),
-		space:     make(chan struct{}, 1),
+		space:     make(chan struct{}),
 		closedCh:  make(chan struct{}),
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -168,6 +173,9 @@ func (s *ChatRunnerSet) Submit(ctx context.Context, e event.Event) error {
 
 // SubmitClass 尝试按优先级入队一条事件；队列满时返回 ErrQueueFull。
 func (s *ChatRunnerSet) SubmitClass(ctx context.Context, class qos.Class, e event.Event) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -182,6 +190,11 @@ func (s *ChatRunnerSet) SubmitClass(ctx context.Context, class qos.Class, e even
 	if s.closed {
 		return ErrClosed
 	}
+	return s.submitLocked(class, ctx, e)
+}
+
+// submitLocked 在锁内完成队列准入与 O(1) 计数；调用方必须持锁。
+func (s *ChatRunnerSet) submitLocked(class qos.Class, eventCtx context.Context, e event.Event) error {
 	q := s.queues[e.Chat.ID]
 	if q == nil {
 		q = &chatQueue{chatID: e.Chat.ID}
@@ -190,7 +203,8 @@ func (s *ChatRunnerSet) SubmitClass(ctx context.Context, class qos.Class, e even
 	if len(q.pending) >= s.queueSize {
 		return ErrQueueFull
 	}
-	q.pending = append(q.pending, pendingEvent{ctx: ctx, ev: e, class: class})
+	q.pending = append(q.pending, pendingEvent{ctx: eventCtx, ev: e, class: class})
+	s.queued++
 	if !q.running {
 		q.running = true
 		s.enqueueReadyLocked(q, class)
@@ -206,20 +220,56 @@ func (s *ChatRunnerSet) SubmitWait(ctx context.Context, e event.Event) error {
 
 // SubmitWaitClass 是 SubmitWait 的优先级版本。
 func (s *ChatRunnerSet) SubmitWaitClass(ctx context.Context, class qos.Class, e event.Event) error {
+	return s.submitWaitClass(ctx, ctx, class, e)
+}
+
+// submitWaitClass 分离等待取消上下文与入队后保留的事件上下文：
+// waitCtx 用于等待空位/取消，eventCtx 存入 pendingEvent 供 handler 读取 trace 等值。
+// runtime 的 per-chat admission 用它把等待从 dispatchLoop 移出，同时保留原始
+// handler context 的值与生命周期语义（#638）。
+func (s *ChatRunnerSet) submitWaitClass(waitCtx, eventCtx context.Context, class qos.Class, e event.Event) error {
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	if eventCtx == nil {
+		eventCtx = waitCtx
+	}
+	if e.Chat.ID == "" {
+		return ErrEmptyChat
+	}
+	if !class.Valid() {
+		class = qos.ClassBulk
+	}
 	for {
-		err := s.SubmitClass(ctx, class, e)
-		if err != ErrQueueFull {
+		if err := waitCtx.Err(); err != nil {
 			return err
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		if err := waitCtx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		err := s.submitLocked(class, eventCtx, e)
+		if err != ErrQueueFull {
+			s.mu.Unlock()
+			return err
+		}
+		// 在持锁状态下捕获广播通道，避免释放锁与 capture 之间丢失唤醒。
+		space := s.space
+		s.mu.Unlock()
 		if s.onSubmitWait != nil {
 			s.onSubmitWait()
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-waitCtx.Done():
+			return waitCtx.Err()
 		case <-s.closedCh:
 			return ErrClosed
-		case <-s.space:
+		case <-space:
 		}
 	}
 }
@@ -271,15 +321,30 @@ func (s *ChatRunnerSet) worker() {
 	}
 }
 
+// notifySpaceLocked 广播空位释放；调用方持锁。
+//
+// 使用 close+replace 的广播通道，多个 chat 的 SubmitWait 等待者会同时被唤醒，
+// 不会因为单个消费者取走 token 而丢失其他 chat 的唤醒（#638）。
+func (s *ChatRunnerSet) notifySpaceLocked() {
+	close(s.space)
+	s.space = make(chan struct{})
+}
+
+// maybeIdleBroadcastLocked 在 active+queued 归零时唤醒 WaitIdle；调用方持锁。
+func (s *ChatRunnerSet) maybeIdleBroadcastLocked() {
+	if s.active+s.queued == 0 {
+		s.cond.Broadcast()
+	}
+}
+
 func (s *ChatRunnerSet) drain(q *chatQueue) {
 	handled := 0
 	for handled < s.maxBatch {
 		s.mu.Lock()
 		if len(q.pending) == 0 {
 			s.finishLocked(q)
+			s.maybeIdleBroadcastLocked()
 			s.mu.Unlock()
-			s.notifySpace()
-			s.notifyIdle()
 			return
 		}
 		e := q.pending[0]
@@ -287,12 +352,13 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 		q.pending = q.pending[1:]
 		// 修复 #389：在同一临界区预占 active，覆盖 pop→invoke 窗口，
 		// 使 Pending/WaitIdle 不会在 handler 即将执行时短暂读到 0。
+		s.queued--
 		s.active++
+		s.notifySpaceLocked()
 		s.mu.Unlock()
 		if s.afterPop != nil {
 			s.afterPop()
 		}
-		s.notifySpace()
 		s.invoke(e.ctx, e.ev)
 		handled++
 	}
@@ -301,9 +367,8 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 	s.mu.Lock()
 	if len(q.pending) == 0 {
 		s.finishLocked(q)
+		s.maybeIdleBroadcastLocked()
 		s.mu.Unlock()
-		s.notifySpace()
-		s.notifyIdle()
 		return
 	}
 	class := q.pending[0].class
@@ -311,7 +376,6 @@ func (s *ChatRunnerSet) drain(q *chatQueue) {
 	s.enqueueReadyLocked(q, class)
 	s.cond.Signal()
 	s.mu.Unlock()
-	s.notifyIdle()
 }
 
 // finishLocked 结束一个 chat 的当前运行状态；调用方持锁。
@@ -329,8 +393,8 @@ func (s *ChatRunnerSet) invoke(ctx context.Context, e event.Event) {
 	defer func() {
 		s.mu.Lock()
 		s.active--
+		s.maybeIdleBroadcastLocked()
 		s.mu.Unlock()
-		s.notifyIdle()
 		if r := recover(); r != nil {
 			if s.onError != nil {
 				s.onError(&PanicError{Value: r, Stack: debug.Stack()})
@@ -346,6 +410,8 @@ func (s *ChatRunnerSet) invoke(ctx context.Context, e event.Event) {
 }
 
 // Pending 返回排队中与正在执行的事件总数（#236）。
+//
+// #639：读取 O(1) 计数器，不扫描 active chat map。
 func (s *ChatRunnerSet) Pending() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -353,11 +419,7 @@ func (s *ChatRunnerSet) Pending() int {
 }
 
 func (s *ChatRunnerSet) pendingLocked() int {
-	n := s.active
-	for _, q := range s.queues {
-		n += len(q.pending)
-	}
-	return n
+	return s.active + s.queued
 }
 
 // WaitIdle 等待所有 chat 队列排空且没有 handler 在途（#236）。
@@ -389,21 +451,6 @@ func (s *ChatRunnerSet) WaitIdle(ctx context.Context) error {
 	}
 }
 
-func (s *ChatRunnerSet) notifyIdle() {
-	s.mu.Lock()
-	if s.pendingLocked() == 0 {
-		s.cond.Broadcast()
-	}
-	s.mu.Unlock()
-}
-
-func (s *ChatRunnerSet) notifySpace() {
-	select {
-	case s.space <- struct{}{}:
-	default:
-	}
-}
-
 // Close 拒绝新事件并等待 ready 队列排空。
 //
 // #262：即使 ctx 超时也必须等 worker 真正退出后再返回——调用方在 Close 返回后
@@ -413,6 +460,7 @@ func (s *ChatRunnerSet) Close(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		close(s.closedCh)
+		s.notifySpaceLocked()
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()

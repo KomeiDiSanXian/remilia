@@ -185,9 +185,55 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go test -run '^$' -bench . -benchmem -count=1 -timeout 600s ./... | tee release-artifacts/benchmarks.txt
+          go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./... | tee release-artifacts/benchmarks.txt
+          go run ./cmd/remilia-bench --suite smoke --out release-artifacts/load-smoke.json
           node scripts/benchmark-summary.mjs --input release-artifacts/benchmarks.txt \
-            --out release-artifacts/benchmark-summary.json --require-nonempty
+            --out release-artifacts/benchmark-summary.json --require-nonempty \
+            --commit "$(git rev-parse HEAD)" --go-version "$(go env GOVERSION)" \
+            --benchtime 300ms --count 3 --label release
+
+      - name: Release checklist - benchmark regression comparison
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          mkdir -p benchmark-baseline
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly-tests.yml --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name nightly-benchmark-baseline --dir benchmark-baseline || echo "::warning::nightly benchmark baseline unavailable"
+          else
+            echo "no successful nightly benchmark baseline; release comparison runs in first-baseline mode"
+          fi
+          node scripts/benchmark-compare.mjs \
+            --baseline benchmark-baseline/benchmark-summary.json \
+            --current release-artifacts/benchmark-summary.json \
+            --out release-artifacts/benchmark-comparison.json \
+            --markdown release-artifacts/benchmark-comparison.md \
+            --tolerance-percent 10 --allow-missing-baseline
+
+      - name: Release checklist - v1/v2 parity smoke
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p release-artifacts
+          git fetch --depth=1 origin v1-archived:refs/remotes/origin/v1-archived || echo "::warning::v1-archived ref unavailable"
+          if git rev-parse --verify origin/v1-archived^{commit} >/dev/null 2>&1; then
+            node scripts/perf/run-parity.mjs --v1-ref origin/v1-archived \
+              --out-dir release-artifacts/parity --benchtime 100ms --count 1 \
+              --subset command,permission
+          else
+            echo "v1-archived ref unavailable; parity run skipped explicitly" | tee release-artifacts/parity-status.txt
+          fi
+
+      - name: Upload release benchmark baseline
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-benchmark-baseline-${{ inputs.tag }}
+          path: release-artifacts/benchmark-summary.json
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Release checklist - rollback verification
         run: |

@@ -92,10 +92,18 @@ export const RELEASE_CHECKLIST = [
   {
     id: 'perf-regression',
     title: 'Performance benchmark baseline capture and trend comparison',
-    artifacts: ['benchmarks.txt', 'benchmark-summary.json'],
+    artifacts: [
+      'benchmarks.txt',
+      'benchmark-summary.json',
+      'benchmark-comparison.json',
+      'benchmark-comparison.md',
+      'load-smoke.json',
+    ],
     commands: [
-      "go test -run '^$' -bench . -benchmem -count=1 -timeout 600s ./... | tee release-artifacts/benchmarks.txt",
-      'node scripts/benchmark-summary.mjs --input release-artifacts/benchmarks.txt --out release-artifacts/benchmark-summary.json --require-nonempty',
+      "go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./... | tee release-artifacts/benchmarks.txt",
+      'go run ./cmd/remilia-bench --suite smoke --out release-artifacts/load-smoke.json',
+      'node scripts/benchmark-summary.mjs --input release-artifacts/benchmarks.txt --out release-artifacts/benchmark-summary.json --require-nonempty --commit "$(git rev-parse HEAD)" --go-version "$(go env GOVERSION)" --benchtime 300ms --count 3 --label release',
+      'node scripts/benchmark-compare.mjs --baseline benchmark-baseline/benchmark-summary.json --current release-artifacts/benchmark-summary.json --out release-artifacts/benchmark-comparison.json --markdown release-artifacts/benchmark-comparison.md --tolerance-percent 10 --allow-missing-baseline',
     ],
   },
   {

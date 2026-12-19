@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// 把 `go test -bench` 文本输出汇总成机器可读 JSON（#405/#404 趋势基础）。
+// 把 `go test -bench` 的输出汇总成机器可读 JSON（#405/#643）。
 //
 // 用法：
 //   node scripts/benchmark-summary.mjs --input benchmarks.txt --out benchmark-summary.json
+//        [--commit <sha>] [--go-version <ver>] [--benchtime 300ms] [--count 3]
+//        [--label nightly] [--require-nonempty]
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
-import { parseBenchmarkOutput } from './test-quality-lib.mjs'
+import { buildBenchmarkSummary } from './benchmark-lib.mjs'
 
 const argv = process.argv.slice(2)
 
@@ -27,8 +29,9 @@ function has(name) {
 if (has('help') || has('h')) {
   console.log(
     [
-      'Usage: node scripts/benchmark-summary.mjs --input <benchmarks.txt> --out <summary.json> [--require-nonempty]',
-      'Parses Go benchmark lines into a machine-readable summary with workload metadata.',
+      'Usage: node scripts/benchmark-summary.mjs --input <benchmarks.txt> --out <summary.json> [options]',
+      'Parses Go benchmark output into a schema-2 machine-readable summary with package attribution, metadata, per-row samples and per-series medians.',
+      'Options: --commit --go-version --benchtime --count --label --require-nonempty.',
       '--require-nonempty exits 1 when no benchmark lines are found (use in nightly/release gates).',
     ].join('\n'),
   )
@@ -53,22 +56,30 @@ try {
   fail(`cannot read benchmark output ${input}: ${error.message}`, 2)
 }
 
-const parsed = parseBenchmarkOutput(text)
-const summary = {
-  schemaVersion: 1,
-  generatedAt: new Date().toISOString(),
+const summary = buildBenchmarkSummary(text, {
   source: input.replaceAll('\\', '/'),
-  count: parsed.count,
-  benchmarks: parsed.benchmarks,
-  note:
-    'Raw Go benchmark output is retained alongside this summary for trend comparison; ' +
-    'single-run absolute values are not a correctness gate.',
-}
+  commit: arg('commit'),
+  goVersion: arg('go-version'),
+  goos: arg('goos'),
+  goarch: arg('goarch'),
+  cpu: arg('cpu-model'),
+  benchtime: arg('benchtime'),
+  count: arg('count'),
+  label: arg('label'),
+})
+summary.note =
+  'Raw Go benchmark output is recorded per row; series carry per-package medians/min/max for noise-aware trend comparison. ' +
+  'Single-run absolute values are advisory, not a correctness gate.'
 
 const target = resolve(process.cwd(), out)
 mkdirSync(dirname(target), { recursive: true })
 writeFileSync(target, `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
-console.log(`benchmark summary: ${summary.count} benchmark(s) written to ${target}`)
+console.log(
+  `benchmark summary: ${summary.count} benchmark(s), ${summary.seriesCount} series written to ${target}`,
+)
+if (summary.warnings.length > 0) {
+  for (const warning of summary.warnings) console.log(`warning: ${warning}`)
+}
 if (summary.count === 0) {
   if (requireNonempty) {
     fail('no benchmark lines were found in input (--require-nonempty)')

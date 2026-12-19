@@ -1,6 +1,6 @@
 # QoS、配额与公平调度（#241）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文说明 v2 节点上多账号共享 Redis spool/outbox 时的公平调度、事件优先级与
 入口配额。目标是让一个 noisy account 或 noisy shard 不能无限推迟其他账号/
@@ -164,6 +164,36 @@ qos:
 此时应先看 `remilia_v2_outbox_*`/`remilia_v2_spool_pending`，再考虑调小
 `dispatch_batch`/`max_batch` 或增加 worker。
 
+### 4.4 满队列隔离与准入积压（#638）
+
+`dispatchLoop` 是账号内共享的单循环，不能因为某一个 chat 的待处理队列已满而
+阻塞在 `SubmitWaitClass` 上：
+
+- 无积压时 `dispatchOne` 走非阻塞 `SubmitClass` 快速路径；
+- 目标 chat 队列已满（`ErrQueueFull`）时，事件进入该 chat 专属的 FIFO
+  admission 队列，由该 chat 自己的 waiter 在后台调用
+  `SubmitWaitClass` 等待空位；共享 `dispatchLoop` 继续处理其他 chat 的事件，
+  其他 chat / interactive 事件不会被队头阻塞；
+- 每个 chat 同时最多一个 waiter，后续同一 chat 的事件追加到该 chat 的
+  FIFO 尾部，因此 **同一 chat 的事件顺序不变**（仍严格串行、FIFO）；
+- pending admission 总量由 `max(1024, dispatch_queue_size × 4)` 约束；达到上限时
+  `dispatchLoop` 暂时停止消费后续事件形成有界背压。已经 append 到 spool 的
+  事件保持未提交，进程重启/回放可重新处理（at-least-once，不静默丢事件）；
+- 事件只有在真正交给 chat 队列后才计入 `dispatched`、`interactive/bulk`
+  并触发 `PublishEvent`；`QoSStatus` 暴露 `admission_pending` 与
+  `admission_waiting_chats`（`GET /api/v1/accounts` 的 `qos` 字段）用于观察
+  积压。通道 age/队列等待直方图仍按 spool 入队时间统计；
+- `Drain` 在 dispatch 阶段同时等待 dispatch 队列与 admission 队列清空（受
+  ctx 限制，可重试）；`Stop` 取消 admission waiter，把尚未交给 chat 的事件
+  留在 spool pending 并释放其 worker-side dedup claim，保证重启后可重放；
+- 单个 chat 满队列期间只占用自己的队列容量与一个 admission waiter goroutine，
+  不占用其他 chat 的队列或 worker 名额；当慢 handler 结束、队列出现空位时，
+  `ChatRunnerSet` 用广播式空位信号唤醒对应 waiter，积压按原 FIFO 顺序排空。
+
+`ChatRunnerSet.Pending()`/`WaitIdle` 使用锁内 O(1) 的 `active + queued` 计数器，
+不再随 active chat 数扫描 `queues` map（#639）；单账号高 chat 并发下的分派与
+等待成本不随 chat 数线性增长。
+
 ## 5. 入口配额
 
 ### 5.1 语义
@@ -224,12 +254,17 @@ Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
 | `remilia_v2_account_throttled_total{reason}` | counter | 入口配额拒绝/等待次数；`reason=rate\|daily_quota`（含 webhook 直接 append 被拒绝；每次等待序列只计一次） |
 | `remilia_v2_account_queue_age_seconds` | gauge | 最近一条已调度事件在 spool 中的等待时长 |
 | `remilia_v2_event_queue_wait_seconds` | histogram | spool→handler 等待时间分布（桶 10ms–60s） |
+| `remilia_v2_account_admission_pending` | gauge | 已解码但等待 chat 队列空位的事件数（#638，受 `max(1024, dispatch_queue_size×4)` 约束） |
+| `remilia_v2_account_admission_waiting_chats` | gauge | 当前存在 per-chat admission waiter 的 chat 数（#638） |
 | `remilia_v2_account_quota_tokens` | gauge | 当前令牌桶余量（仅启用配额时暴露） |
 | `remilia_v2_account_quota_used_today` | gauge | 当前 UTC 日已放行入口条数 |
 | `remilia_v2_events_by_class_total{class}` | counter | 按 interactive/bulk 分派的累计事件数 |
 
 `GET /api/v1/accounts` 的每个账号包含 `qos` 字段：配额配置、令牌余量、当日
-用量、throttled 明细、队列年龄与直方图、两档分派计数。入口限流明细以
+用量、throttled 明细、队列年龄与直方图、两档分派计数、以及 #638 的
+`admission_pending`（已解码但等待 chat 队列空位的事件数）、
+`admission_waiting_chats`（当前存在 admission waiter 的 chat 数）；
+`dispatchLoop` 在某个 chat 满队列时不再全局阻塞。入口限流明细以
 `Limiter.Stats` 为单一来源，与 `remilia_v2_account_throttled_total` 一致。
 
 ## 7. 运维调优

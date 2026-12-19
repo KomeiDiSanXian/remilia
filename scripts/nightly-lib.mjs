@@ -44,6 +44,7 @@ export function buildNightlySummary({
   suiteResultsText = null,
   fuzzSummary = null,
   benchmarkSummary = null,
+  benchmarkComparison = null,
   generatedAt = new Date().toISOString(),
 } = {}) {
   const jobSummary = normalizeJobStatuses(statuses)
@@ -80,7 +81,17 @@ export function buildNightlySummary({
   const benchmarks = benchmarkSummary
     ? {
         count: benchmarkSummary.count ?? 0,
+        seriesCount: benchmarkSummary.seriesCount ?? null,
+        metadata: benchmarkSummary.metadata ?? null,
         names: (benchmarkSummary.benchmarks ?? []).map((entry) => entry.name),
+        comparison: benchmarkComparison
+          ? {
+              policy: benchmarkComparison.policy ?? null,
+              counts: benchmarkComparison.counts ?? null,
+              noBaseline: Boolean(benchmarkComparison.noBaseline),
+              warnings: benchmarkComparison.warnings ?? [],
+            }
+          : null,
       }
     : null
 
@@ -150,6 +161,12 @@ export function renderNightlySummary(summary) {
   }
   if (summary.benchmarks) {
     lines.push(`- Benchmarks: ${summary.benchmarks.count} recorded.`)
+    if (summary.benchmarks.comparison?.counts) {
+      const counts = summary.benchmarks.comparison.counts
+      lines.push(
+        `- Benchmark comparison: regressions=${counts.regressions ?? 0}, improvements=${counts.improvements ?? 0}, noise=${counts.noise ?? 0}, new=${counts.new ?? 0}, removed=${counts.removed ?? 0}.`,
+      )
+    }
   }
   lines.push('')
   lines.push(

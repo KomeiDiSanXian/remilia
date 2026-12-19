@@ -54,7 +54,8 @@ dispatchLoop ──▶ dispatchOne
   │ Codec.Decode → event.Event（补 Seq/DedupKey/TraceID）
   │ Dedup.Claim（receipt + epoch，fencing）
   │ 若 KindInteraction 且适配器实现 InteractionAcker：先执行平台 ACK（默认 2s 超时）
-  │ qos.ClassOf（interactive/bulk）→ ChatRunnerSet.SubmitWaitClass
+  │ qos.ClassOf（interactive/bulk）
+  │ 非阻塞 SubmitClass 快速路径；满队列时进入 per-chat admission FIFO（#638）
   │ 事件成功交给 chat actor 后：egress PublishEvent（非阻塞）
   ▼
 ChatRunnerSet（同 chat 严格串行；不同 chat 并行；interactive/bulk 加权队列与批量上限）
@@ -77,7 +78,7 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 ```
 
 - `Spool.Commit` 表示事件已处理、效果已进入 outbox（或已发送），不是“平台已收到”。
-- 同 chat 串行由 `ChatRunnerSet` 保证；不同 chat 可并行。interactive/bulk 调度与 `dispatch_batch`/`max_batch` 限制避免慢消费者/大积压饿死其他 chat/shard。
+- 同 chat 串行由 `ChatRunnerSet` 保证；不同 chat 可并行。interactive/bulk 调度与 `dispatch_batch`/`max_batch` 限制避免慢消费者/大积压饿死其他 chat/shard。某个 chat 队列满时由 Runtime 的 per-chat admission waiter 等待空位，共享 dispatchLoop 与其他 chat 继续前进（#638，见 [QOS §4.4](../04-operations/QOS.md)）；`ChatRunnerSet.Pending`/`WaitIdle` 使用 O(1) 计数器而非扫描 active chat（#639）。
 - 事件是 at-least-once：崩溃窗口可能重放；`DedupKey` 是最终去重依据。`Effect.DedupKey = Event.DedupKey + handlerID + ordinal`。
 - 交互按钮：`interaction.Router` 按 token 校验会话/用户/TTL、CAS 单次消费并调用 handler；`builtin/interactions` 提供账号级 `KindInteraction` matcher；`OnInteraction`/`OnInteractionChoice` 注册回调，`AwaitChoice`/`ApplyTextChoice` 与 FSM 协作；平台 ACK 在 engine 之前执行。
 

@@ -215,16 +215,72 @@ jobs:
           check-latest: true
       - name: Download dependencies
         run: go mod download
-      - name: Run benchmarks
+      - name: Run normalized benchmark workload
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p nightly-artifacts
-          go test -run '^$' -bench . -benchmem -count=1 -timeout 600s ./... | tee nightly-artifacts/benchmarks.txt
+          go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./... | tee nightly-artifacts/benchmarks.txt
+      - name: Run bounded runtime load smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./cmd/remilia-bench --suite smoke --out nightly-artifacts/load-smoke.json
+      - name: Fetch v1-archived ref for parity
+        shell: bash
+        run: |
+          set -uo pipefail
+          git fetch --depth=1 origin v1-archived:refs/remotes/origin/v1-archived || echo "::warning::v1-archived ref unavailable; parity run will be skipped explicitly"
+      - name: Run bounded v1/v2 parity smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/v1-archived^{commit} >/dev/null 2>&1; then
+            node scripts/perf/run-parity.mjs --v1-ref origin/v1-archived \
+              --out-dir nightly-artifacts/parity --benchtime 100ms --count 1 \
+              --subset command,permission
+          else
+            echo "v1-archived ref unavailable; parity run skipped explicitly" | tee nightly-artifacts/parity-status.txt
+          fi
       - name: Summarize benchmarks
-        run: >-
-          node scripts/benchmark-summary.mjs --input nightly-artifacts/benchmarks.txt
-          --out nightly-artifacts/benchmark-summary.json --require-nonempty
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/benchmark-summary.mjs --input nightly-artifacts/benchmarks.txt \
+            --out nightly-artifacts/benchmark-summary.json --require-nonempty \
+            --commit "$GITHUB_SHA" --go-version "$(go env GOVERSION)" \
+            --benchtime 300ms --count 3 --label nightly
+      - name: Download previous benchmark baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          mkdir -p benchmark-baseline
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly-tests.yml --branch "$GITHUB_REF_NAME" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+          if [ -n "$run_id" ] && [ "$run_id" != "$GITHUB_RUN_ID" ]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name nightly-benchmark-baseline --dir benchmark-baseline || echo "::warning::previous nightly benchmark baseline unavailable"
+          else
+            echo "no previous successful nightly benchmark run; publishing first baseline"
+          fi
+      - name: Compare benchmarks against baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/benchmark-compare.mjs \
+            --baseline benchmark-baseline/benchmark-summary.json \
+            --current nightly-artifacts/benchmark-summary.json \
+            --out nightly-artifacts/benchmark-comparison.json \
+            --markdown nightly-artifacts/benchmark-comparison.md \
+            --tolerance-percent 10 --allow-missing-baseline
+      - name: Upload nightly benchmark baseline
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-benchmark-baseline
+          path: nightly-artifacts/benchmark-summary.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Upload nightly benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v7
@@ -272,6 +328,7 @@ jobs:
             --coverage-summary nightly-artifacts/coverage-summary.json \
             --fuzz-summary nightly-artifacts/fuzz-smoke.json \
             --benchmark-summary nightly-artifacts/benchmark-summary.json \
+            --benchmark-comparison nightly-artifacts/benchmark-comparison.json \
             --repository "${{ github.repository }}" \
             --run-id "${{ github.run_id }}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \

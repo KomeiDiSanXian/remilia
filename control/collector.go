@@ -41,6 +41,9 @@ type accountCollector struct {
 	quotaUsed  *prometheus.Desc
 	classTotal *prometheus.Desc
 	queueWait  *prometheus.Desc
+	// #638 admission backpressure gauges.
+	admissionPending *prometheus.Desc
+	admissionWaiting *prometheus.Desc
 }
 
 func newAccountCollector(node, version, distributionVersion, frameworkVersion, commit string, accounts func() []runtime.AccountStatus, drains func() runtime.DrainMetrics) *accountCollector {
@@ -185,6 +188,18 @@ func newAccountCollector(node, version, distributionVersion, frameworkVersion, c
 			labels,
 			nil,
 		),
+		admissionPending: prometheus.NewDesc(
+			"remilia_v2_account_admission_pending",
+			"Events decoded and waiting for a chat queue slot (#638)",
+			labels,
+			nil,
+		),
+		admissionWaiting: prometheus.NewDesc(
+			"remilia_v2_account_admission_waiting_chats",
+			"Chats with an active per-chat admission waiter (#638)",
+			labels,
+			nil,
+		),
 	}
 }
 
@@ -212,6 +227,8 @@ func (c *accountCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.quotaUsed
 	ch <- c.classTotal
 	ch <- c.queueWait
+	ch <- c.admissionPending
+	ch <- c.admissionWaiting
 }
 
 // Collect 实现 prometheus.Collector。
@@ -263,6 +280,8 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.placeable, prometheus.GaugeValue, placeable, labels...)
 		// QoS（#241）：配额、限流与优先级可观测性。
 		ch <- prometheus.MustNewConstMetric(c.queueAge, prometheus.GaugeValue, st.QoS.QueueAgeSeconds, labels...)
+		ch <- prometheus.MustNewConstMetric(c.admissionPending, prometheus.GaugeValue, float64(st.QoS.AdmissionPending), labels...)
+		ch <- prometheus.MustNewConstMetric(c.admissionWaiting, prometheus.GaugeValue, float64(st.QoS.AdmissionWaitingChats), labels...)
 		for _, class := range []string{"interactive", "bulk"} {
 			count := st.QoS.BulkDispatched
 			if class == "interactive" {
