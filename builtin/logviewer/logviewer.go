@@ -1,4 +1,7 @@
-// Package logviewer 提供 /logs 查看进程内最近日志。
+// Package logviewer 提供 /logs 查看当前账号作用域内的最近日志。
+//
+// 账号级 Host 注入的是按账号隔离的日志视图（#563），裸 /logs [n] 只返回归属
+// 当前账号的条目；结构化审计查询由 auditlog 插件接管。
 package logviewer
 
 import (
@@ -19,7 +22,7 @@ func New() *plugin.Descriptor {
 			APIVersion:  "v2",
 			Name:        "logviewer",
 			Version:     "2.0.0",
-			Description: "查看进程最近日志（/logs）",
+			Description: "查看当前账号最近日志（/logs [n]）",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
@@ -30,10 +33,12 @@ func New() *plugin.Descriptor {
 			}
 			logs := pctx.Logs
 			def := command.Definition{
-				Name:        "logs",
-				Usage:       "/logs [n]",
-				Summary:     "查看最近日志",
-				Category:    "管理",
+				Name:     "logs",
+				Usage:    "/logs [n]",
+				Summary:  "查看当前账号最近日志",
+				Category: "管理",
+				// 与文档保持一致：裸 /logs [n] 需要账号级 admin；会话级 chat-admin
+				// 无权读取账号日志，更不能读取跨账号或进程级日志（#563）。
 				Permissions: []string{"admin"},
 			}
 			handler := func(c *engine.Context) error {
@@ -70,7 +75,7 @@ func New() *plugin.Descriptor {
 				pctx.Engine.OnDefinition(kind, def, onlyBareOrNumber).
 					ID("logviewer/" + string(kind)).
 					OnDenied(func(c *engine.Context) error {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+						return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要账号级 admin 权限查看本账号日志（会话级 chat-admin 无权读取日志）。"})
 					}).
 					Handle(handler)
 			}

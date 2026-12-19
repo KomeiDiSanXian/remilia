@@ -122,7 +122,7 @@ if err := reg.Register(hello.New); err != nil {
 | `FSM` | 账号级 `*fsm.Manager` |
 | `Scheduler` | 账号级 `*scheduler.Scheduler`（Activate 后启动） |
 | `I18n` | 账号级 `*i18n.Bundle` |
-| `Logs` | 进程内日志环形缓冲 |
+| `Logs` | 进程内日志环形缓冲；账号 Host 拿到仅含本账号条目的隔离视图（#563） |
 | `Config` | `plugins.<name>` 经 `ConfigSchema` 校验、填充缺省值后的 `map[string]any`；未声明 schema 时原始透传 |
 | `Logger` | `*slog.Logger` |
 | `Bus` | Host 级事件总线（`HostConfig.Bus` 未配置时为 nil） |

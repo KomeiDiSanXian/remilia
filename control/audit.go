@@ -225,7 +225,10 @@ func (l *FileAuditLog) Query(filter AuditFilter) ([]AuditEvent, error) {
 		}
 		var event AuditEvent
 		if err := decodeAuditLine(line, l.keyring, l.scope, &event); err != nil {
-			if isEncryptedAuditError(err) {
+			// 加密审计文件保留 authentic encrypted wrapper 的类型化解密错误
+			// （#429/#564 显式策略）；明文文件中的伪加密/损坏行按普通坏行跳过，
+			// 单行坏数据不能让 GET /api/v1/logs 永久失败。
+			if l.keyring != nil && isEncryptedAuditError(err) {
 				return nil, fmt.Errorf("control: decrypt audit record: %w", err)
 			}
 			// 单行损坏不应让整个查询失败；损坏行也绝不会被当作有效记录返回。
@@ -399,12 +402,43 @@ type logsResponse struct {
 	Events      []AuditEvent `json:"events"`
 }
 
+// errMalformedAuditWrapper 表示行看起来像加密包装，但顶层结构不合法。
+//
+// 它不属于 isEncryptedAuditError 的类型化解密错误，因此 Query 按普通损坏行
+// 跳过并记录日志，避免攻击者写入伪加密行永久破坏 GET /api/v1/logs（#564）。
+var errMalformedAuditWrapper = errors.New("control: malformed encrypted audit wrapper")
+
+// parseEncryptedAuditWrapper 按 JSON 顶层结构识别加密行，不做子串匹配。
+//
+// 只有顶层对象恰好包含 remilia_encrypted 与 sealed 两个字段且 schema 匹配时
+// 才认定为加密包装；字段值中的同名文本（例如 target="/remilia_encrypted"）
+// 属于普通明文审计记录。看起来像包装但结构/类型不合法的行返回 encrypted=true
+// 与 errMalformedAuditWrapper，由调用方跳过。
+func parseEncryptedAuditWrapper(line []byte) (wrapper encryptedAuditLine, encrypted bool, err error) {
+	var fields map[string]jsonx.RawMessage
+	if unmarshalErr := jsonx.Unmarshal(line, &fields); unmarshalErr != nil {
+		return encryptedAuditLine{}, false, nil
+	}
+	_, hasSchema := fields["remilia_encrypted"]
+	_, hasSealed := fields["sealed"]
+	if !hasSchema && !hasSealed {
+		return encryptedAuditLine{}, false, nil
+	}
+	if len(fields) != 2 || !hasSchema || !hasSealed {
+		return encryptedAuditLine{}, true, errMalformedAuditWrapper
+	}
+	if err := jsonx.Unmarshal(line, &wrapper); err != nil ||
+		wrapper.Schema != encryptedAuditSchema || strings.TrimSpace(wrapper.Sealed) == "" {
+		return encryptedAuditLine{}, true, errMalformedAuditWrapper
+	}
+	return wrapper, true, nil
+}
+
 func decodeAuditLine(line []byte, keyring *envelope.Keyring, scope string, out *AuditEvent) error {
-	var wrapper encryptedAuditLine
-	looksEncrypted := bytes.Contains(line, []byte("remilia_encrypted")) || bytes.Contains(line, []byte(`"sealed"`))
-	if looksEncrypted {
-		if err := jsonx.Unmarshal(line, &wrapper); err != nil || wrapper.Schema != encryptedAuditSchema || wrapper.Sealed == "" {
-			return envelope.ErrCorrupt
+	wrapper, encrypted, wrapperErr := parseEncryptedAuditWrapper(line)
+	if encrypted {
+		if wrapperErr != nil {
+			return wrapperErr
 		}
 		blob, err := base64.StdEncoding.DecodeString(wrapper.Sealed)
 		if err != nil {
@@ -485,9 +519,11 @@ func MigrateFileAuditLog(path string, keyring *envelope.Keyring, scope string) (
 		if len(trimmed) == 0 {
 			continue
 		}
-		var wrapper encryptedAuditLine
-		encrypted := jsonx.Unmarshal(trimmed, &wrapper) == nil && wrapper.Schema == encryptedAuditSchema && wrapper.Sealed != ""
+		wrapper, encrypted, wrapperErr := parseEncryptedAuditWrapper(trimmed)
 		if encrypted {
+			if wrapperErr != nil {
+				return 0, fmt.Errorf("control: migrate audit record: %w", envelope.ErrCorrupt)
+			}
 			blob, decodeErr := base64.StdEncoding.DecodeString(wrapper.Sealed)
 			if decodeErr != nil {
 				return 0, fmt.Errorf("control: migrate audit record: %w", envelope.ErrCorrupt)
