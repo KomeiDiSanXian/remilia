@@ -95,6 +95,7 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `Start(ctx)` | `Prepare` + `Activate` |
 | `Stop(ctx)` | `Deactivate` + `Teardown` |
 | `Get(name)` | 获取插件实例 |
+| `PluginStats()` | 汇总实现 `StatsProvider` 的已加载插件只读健康/指标快照（按插件名排序，填充插件名与账号；#438） |
 | `Generation()` | 当前 Host incarnation |
 | `ResolveGeneration(scope, name)` | 解析依赖的 generation |
 | `DependencyStatus()` | 依赖状态（stale/present） |
@@ -102,6 +103,29 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `DisablePlugin(ctx, name)` / `EnablePlugin(ctx, name)` | 运行期启停 |
 
 `HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`、`Primitives`（`clock.Source`，#441；缺省为真实实现）。
+
+## plugin.Stats / StatsProvider
+
+```go
+type Stats struct {
+    Plugin  string
+    Account identity.AccountRef
+    Healthy bool
+    State   string
+    Metrics map[string]float64
+}
+
+type StatsProvider interface {
+    PluginStats() Stats
+}
+```
+
+插件实例可选实现 `StatsProvider`，由 `Host.PluginStats()` 汇总（未实现的插件不出现；
+已停用/加载失败的不在实例集合中）。实现必须轻量、只读、并发安全且不发起阻塞网络请求，
+通常读取进程内计数器或缓存快照；`State` 为有限枚举（如 `ready`/`degraded`/`missing`），
+`Metrics` 为稳定数值指标名（如 `kb_documents`/`kb_chunks`），不得包含密钥或高基数标签。
+Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` 时保留）。当前
+`builtin/ai` 通过该接口暴露知识库文档/块计数、索引状态与查询/回退/延迟指标（#438）。
 
 ## plugin.Context
 

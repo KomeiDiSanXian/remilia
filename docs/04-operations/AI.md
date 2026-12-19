@@ -1,16 +1,17 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #188）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#438）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
-> MCP 客户端 + state 知识库。使用 AI 能力的账号必须走本文末尾的迁移闸门，
-> 在闸门通过前继续留在 v1。
+> MCP 客户端 + state 知识库（#438 增加确定性分块、嵌入提供方、in-state 向量索引与
+> BM25+向量混合检索，默认仍保持关键词 BM25）。使用 AI 能力的账号必须走本文末尾的
+> 迁移闸门，在闸门通过前继续留在 v1。
 
 ## 1. 包边界
 
 | 位置 | 职责 | 是否依赖账号/插件状态 |
 |---|---|---|
-| `ai/`（framework） | `Provider`、`EchoProvider`/`OpenAIProvider`、`Tool`/`Registry`、`MCPClient`、`KnowledgeBase` | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
+| `ai/`（framework） | `Provider`、`EchoProvider`/`OpenAIProvider`、`Tool`/`Registry`、`MCPClient`、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
 | `builtin/ai`（distribution） | `plugins.ai` 配置、`/ai` 命令、消息历史、工具循环、审计、MCP 发现 | 是；账号级插件 |
 | `builtin/messagelog` | 历史归档；为 AI 提供只读查询 `RecentHistory` | 是；账号级插件，AI 通过可选依赖注入 |
 
@@ -18,6 +19,9 @@
 
 - **没有隐式网络请求**。只有显式配置 `plugins.ai.provider` 才启用插件；`provider: echo`
   完全离线。`provider` 留空时插件不注册命令、不构造 Provider、不连接 MCP。
+  知识库嵌入默认 `kb.embedding.provider: none`（不访问网络）；只有显式配置
+  `fake`/`openai` 才构造对应嵌入提供方。离线回放且未注入外部 HTTP 客户端时
+  强制禁用 OpenAI 嵌入（`fake` 仍可用，纯本地确定性）。
 - 离线回放（`remilia-replay`，`plugin.ServiceOffline=true`）默认强制使用 `EchoProvider`，
   并跳过 MCP 发现，保证回放可重复且无外部副作用。当 `remilia-replay` 配置/传入
   `-cassette-mode record|replay`（或确定性 reject guard）时，`builtin/ai` 通过
@@ -58,9 +62,29 @@ plugins:
           allow_tools: []
           deny_tools: []
           allow_insecure_http: false
-    kb:
+    kb:                              # 知识库与混合检索（#438）；默认保持关键词 BM25
       backend: state                 # state（默认，注入的 state.Store）| file
       dir: ""                        # backend=file 时的目录；空则 data/<tenant>/<platform>/<account>/ai/kb
+      chunk:
+        max_runes: 512               # 单块最大 rune 数，16..8192
+        overlap_runes: 64            # 相邻块重叠 rune 数，0..max_runes-1
+        max_chunks: 4096             # 单文档最大块数，1..4096；超限拒绝摄入
+      retrieval:
+        mode: auto                   # auto（有嵌入时 hybrid，否则 keyword）| keyword | hybrid
+        lexical_weight: 0.5          # BM25 权重 >= 0；与 vector_weight 不能同时为 0
+        vector_weight: 0.5           # 向量相似度权重 >= 0
+        max_query_runes: 1024        # 查询最大 rune 数，16..8192
+      embedding:
+        provider: none               # none（默认，不嵌入）| fake（确定性本地）| openai（/embeddings）
+        model: ""                    # openai 必填；fake 默认 fake-hash-v1
+        base_url: "https://api.openai.com/v1" # 非回环地址必须 https
+        api_key: "${OPENAI_EMBEDDING_API_KEY}" # 支持 ${ENV}；日志/错误/审计脱敏
+        dimension: 0                 # 0=由首次响应推断；fake 默认 64；上限 8192
+        timeout: 10s                 # 单批嵌入调用超时（<= 5m）
+        batch_size: 32               # 1..128
+        on_error: fallback           # fallback（写文档但不写向量，索引降级）| fail（失败并保持旧文档/索引）
+      index:
+        backend: state               # 仅 in-state 向量索引（state.Store 内版本化存储）
 ```
 
 说明：
@@ -71,8 +95,17 @@ plugins:
   `https`，避免 API key 明文过网。
 - `provider: echo` 用于离线演练与单元测试：普通请求返回 `echo: <正文>`；提示词里的
   `[[tool:<name> {json}]]` 会触发工具调用（每轮最多 4 个）。
+- `kb.embedding.provider: fake` 使用确定性的特征哈希嵌入（相同文本跨进程/平台得到
+  相同向量），适合离线演练、测试和无外部服务的混合检索；`openai` 只在调用时访问
+  配置的兼容 `/embeddings` 端点，`base_url` 为 `http` 时只允许回环地址，且默认
+  HTTP 客户端禁止跨主机/降级重定向；`api_key` 不出现在错误、日志、回复或审计中。
+  外部调用边界 service 名为 `embedding`（cassette 文件 `embedding.json`）。
+- `kb.embedding.on_error` 默认 `fallback`：嵌入不可用时仍写入文档/分块并跳过向量，
+  索引标记 `degraded`，检索自动回退关键词 BM25；`fail` 则本次摄入失败并保持旧文档
+  与旧索引不变。两种模式都不阻断关键词查询。
 - 修改配置后重启或 `/plugin reload ai` 生效。`/ai model <name>` 是运行期覆盖，
-  重启后恢复配置值。
+  重启后恢复配置值。修改分块配置或嵌入提供方/模型/维度后需执行 `/ai kb reindex`
+  重建索引（旧索引不会被静默混用）。
 
 ## 3. 命令与权限
 
@@ -82,8 +115,18 @@ plugins:
 | `/ai status` | `admin` | provider/模型/流式/工具/知识库文档数 |
 | `/ai model <name>` | `admin` | 运行期切换模型（不持久化） |
 | `/ai tools` | `admin` | 列出已发现工具及其权限串 |
-| `/ai kb add <title> <text>` | `admin` | 写入知识库 |
-| `/ai kb query <text>` | `admin` | 关键词检索知识库 |
+| `/ai kb add <title> <text>` | `admin` | 摄入纯文本文档（确定性分块、可选嵌入/索引） |
+| `/ai kb query <text>` | `admin` | 按配置模式检索知识库（auto/keyword/hybrid，自动回退） |
+| `/ai kb list [limit] [offset]` | `admin` | 有界列出文档摘要（limit 默认 20、最大 100，按 ID 排序） |
+| `/ai kb delete <id>` | `admin` | 删除文档与对应索引记录 |
+| `/ai kb reindex` | `admin` | 从全部文档原子重建向量索引（迁移/修复/切换嵌入模型后执行） |
+| `/ai kb import <json>` | `admin` | 导入 v1 JSON 形状（幂等）或显式 `format` 的单文档 JSON |
+| `/ai kb stats` | `admin` | 查看文档/块计数、索引状态、嵌入元数据、查询/回退/延迟统计 |
+
+所有 `/ai kb ...` 子命令都要求 `admin` 权限，并写入 `Action=ai.kb` 审计记录
+（`Meta.subcommand`/`status` 为 `ok|error|denied`，失败含脱敏错误文本；不记录完整
+文档正文或查询明文）。输出与输入均有上限：单文档 512 KiB、`max_chunks` 默认 4096、
+`list` 最多 100 项、`/ai kb import` 载荷不超过 512 KiB。
 
 授予示例：
 
@@ -186,35 +229,146 @@ plugins:
   `allow_insecure_http: true`；
 - 不做后台自动重连/工具列表订阅；服务器变更后 `/plugin reload ai`。
 
-## 7. 知识库
+## 7. 知识库（#188 / #438）
 
 `KnowledgeBase` 存储在注入的 `state.Store` 中（账号级 `state.Scoped` 由 app 完成），
 `kb.backend: file` 时使用独立的 `state/filestore` 目录，并在插件内再按
-`tenant/platform/account` scope。
+`tenant/platform/account` scope。文档与向量索引使用同一个 namespace（默认
+`ai.kb`），因此天然继承 store scope/文件目录隔离；不同 namespace 或不同
+`state.Scoped` 的租户/channel 互相不可见，文档 Metadata 谓词（如 `channel`）可
+进一步过滤。
 
-文档模型：
+文档模型（旧字段保持兼容，新增字段在旧文档缺失时按需派生）：
 
 ```json
 {
   "id": "7f3c...",
   "title": "部署",
   "text": "运行 remilia --check 校验配置",
-  "metadata": {"source": "docs/deploy.md"},
-  "updated_at": "2026-12-13T00:00:00Z"
+  "metadata": {"source": "docs/deploy.md", "channel": "ops"},
+  "updated_at": "2026-12-13T00:00:00Z",
+  "format": "text",
+  "content_hash": "…",
+  "chunk_refs": [
+    {"id": "chunk-…", "index": 0, "start": 0, "end": 42, "hash": "…", "heading": ""}
+  ]
 }
 ```
 
-- `Upsert`：ID 为空时由标题+正文 sha256 派生（幂等）；单条上限 512 KB；
-- `Get`/`Delete`/`Count`/`Query`；
-- 检索是**确定性关键词 BM25 近似**：ASCII/Unicode 单词 + 中文二字组，标题加权，
-  不做嵌入/向量检索；同分按文档 ID 升序，重复查询结果稳定；
-- 账号隔离由注入 store 的 scope 保证；跨账号不可见；
-- `/ai kb add`、`/ai kb query` 是管理命令；AI 还可通过 `kb_search` 工具检索。
+保留的兼容方法：`Upsert`（ID 为空时由标题+正文 sha256 派生，单条 512 KiB 上限，
+仍只写文档+分块引用）、`Get`、`Delete`（同时删除索引记录，幂等）、`Count`、
+`Query`（默认关键词 BM25 近似结果与旧版一致）、`Import`（v1 JSON 形状兼容）。
+AI 的 `kb_search` 工具继续通过 `Query` 按当前配置检索。
+
+### 7.1 文档摄入、格式与确定性分块
+
+`KnowledgeBase.Ingest(ctx, IngestRequest)` 与 `/ai kb add`、`/ai kb import` 使用统一
+摄入管线：
+
+- **支持格式**：`text`、`markdown`、`json`（`FormatAuto` 按 `metadata.filename/source/
+  file/path` 的扩展名 `.txt/.text/.md/.markdown/.mdown/.mkd/.json` 或正文内容自动识别；
+  带 `.pdf` 等未知扩展名返回 `ErrUnsupportedDocumentType`，不会静默当纯文本接收）。
+  JSON 输入是单文档对象，支持 `id/title/heading/source/content/text/metadata/updated_at`
+  （`updated_at` 兼容 unix 秒/毫秒与 RFC3339）。
+- **大小/类型/数量上限**：输入内容不超过 `MaxIngestBytes`（512 KiB）；规范化后基础文档
+  JSON（不含分块引用）不超过 512 KiB，含 `chunk_refs` 的存储记录上限 2 MiB（为旧
+  `Upsert` 兼容预留引用开销）；单块 `max_runes` 16..8192、`overlap_runes` 0..max_runes-1、
+  单文档 `max_chunks` 1..4096（默认 4096）；超出返回 `ErrDocumentTooLarge` 等 typed error。
+  空/非法文档返回 `ErrInvalidDocument`。
+- **规范化**：CRLF/CR 统一为 LF、去首尾空白、非法 UTF-8 确定性替换为 `U+FFFD`，
+  保证分块字节偏移始终指向有效文本。
+- **分块**：按 rune 窗口切分，优先在段落（双换行）、换行、空白处切分，否则硬切；
+  Markdown 按 ATX 标题分节（围栏代码块内 `#` 不当作标题）并在块元数据记录
+  `heading`；相邻块带 `overlap_runes` 重叠。相同文档/配置得到完全一致的块。
+- **稳定 ID/元数据**：块 ID 为 `chunk-<sha256(document_id,index,chunk_text) 前 16 位>`；
+  块元数据包含 `document_id`、`chunk_index`、`chunk_count`、`format`、`content_hash`、
+  `chunk_hash`、`heading`（如有）以及文档 Metadata 的副本。
+- **幂等与原子更新**：`content_hash` 覆盖标题/格式/正文/元数据；重复相同摄入返回
+  `Unchanged=true` 且不重写。若既有文档的索引缺失、过期或块无向量（此前 fallback），
+  相同内容的下一次摄入会刷新该文档索引并在提供方恢复后自愈。更新先写文档再增量写
+  该文档索引；索引写失败或 context 在两次写入间取消时回滚文档，旧文档与旧索引保持
+  完整；嵌入阶段取消/失败发生在写入前，同样保留旧状态。
+- **嵌入失败契约**：`on_error=fallback` 写入文档/分块但不写向量，索引状态降级，
+  查询回退关键词；`on_error=fail` 返回 typed 错误且不修改文档/索引。
+
+### 7.2 检索模式、混合打分与回退
+
+`QueryWithOptions` 支持 `Mode`（`auto`/`keyword`/`hybrid`）、权重覆盖、`Metadata`
+精确过滤与 `Limit`（默认 5，最大 50）；查询最大 rune 数默认 1024（可配置
+16..8192），超限返回 `ErrQueryTooLarge`。
+
+- **keyword**（默认，无嵌入提供方时 `auto` 也解析为 keyword）：与旧版完全相同的
+  确定性 BM25 近似（ASCII/Unicode 单词 + 中文二字组、标题加权）；不调用嵌入提供方。
+  分数降序，同分按文档 ID 升序；旧版兼容行为/排序不变。
+- **hybrid**：对文档做 BM25，对查询文本生成向量并在当前索引 generation 中做余弦
+  相似度检索；按文档取最佳块向量（块按分数/索引/ID 确定性排序并附带最多 3 个命中块
+  `Hit.Chunks`）。归一化后合并：
+  `lex_norm = lexical / max_lexical`、`vec_norm = (cosine + 1) / 2`、
+  `score = (lexical_weight*lex_norm + vector_weight*vec_norm) / (lexical_weight + vector_weight)`。
+  权重均 >= 0 且不能同时为 0；`vector_weight=0` 时等价关键词且不调用嵌入；`lexical_weight=0`
+  时仅按向量召回（仍包含无词面命中的文档）。最终按 `score` 降序、文档 ID 升序排序，
+  同查询/语料/配置在重启前后结果稳定。
+- **过滤与隔离**：`Filters` 对文档 Metadata 精确匹配；混合检索只会聚合过滤后文档的
+  索引命中，不会把其它文档带出。租户/账号隔离由 `state.Scoped`/namespace/文件目录
+  保证；`Items`/`Chunks`/`Stats` 同样只在当前 namespace。
+- **自动回退**：向量不可用或索引不可读时自动返回关键词结果（`Hit.Fallback=true`、
+  `RetrievalMode="keyword"`），不阻断查询；`Stats` 记录 `fallbacks`、
+  `last_fallback_reason` 与 `last_retrieval_mode`。回退原因包括
+  `embedding_disabled`、`embedding_unavailable`、`embedding_dimension`、
+  `embedding_model`、`embedding_invalid`、`embedding_too_large`、`embedding_error`、
+  `index_missing`、`index_unavailable`、`index_incompatible`、`index_corrupt`、
+  `index_no_vectors`、`index_empty`、`index_stale`。查询 context 取消时直接返回取消
+  错误，不伪装成回退结果。
+
+### 7.3 嵌入提供方
+
+`EmbeddingProvider` 接口为 `ModelInfo() EmbeddingModelInfo` + `Embed(ctx, texts)
+([]EmbeddingVector, error)`。内置实现：
+
+- `DisabledEmbeddingProvider`（默认 `provider: none`）：调用返回 `ErrEmbeddingDisabled`，
+  知识库保持关键词模式；
+- `FakeEmbeddingProvider`（`provider: fake`）：对分词结果做 SHA-256 特征哈希到配置
+  维度、符号累加并 L2 归一化；默认模型 `fake-hash-v1`、维度 64，跨运行完全确定，
+  适合离线/测试；
+- `OpenAIEmbeddingProvider`（`provider: openai`）：OpenAI 兼容 `/embeddings` 客户端。
+  `model` 必填；`base_url` 默认 `https://api.openai.com/v1`（非回环地址必须 https），
+  默认客户端限制重定向到同主机且不降级为明文；`dimension=0` 由首次成功响应推断并校验
+  后续维度/模型/数量/有限值；单批上限 128、超时默认 10s（最大 5m）。错误包含
+  provider/状态/消息但不含 `api_key`，并对回显凭据脱敏。
+
+调用方批处理分块（`batch_size`）并校验返回向量数量、模型元数据、维度、NaN/Inf 与
+空向量，不匹配返回 `ErrEmbeddingDimension`/`ErrEmbeddingModel`/`ErrEmbeddingInvalid`
+等 typed error；`ErrEmbeddingUnavailable` 包装 HTTP/网络/超时错误。
+
+### 7.4 向量索引、持久化、迁移与回退
+
+`VectorIndex` 接口（`Meta/PutDocument/GetDocument/DeleteDocument/Query/ListDocuments/
+Rebuild/Stats`）的内置实现是 `StateVectorIndex`，与文档同处注入的 `state.Store`：
+
+- 键布局：`idx:meta`（`IndexMeta`：`schema_version=1`、generation、嵌入 provider/model/
+  dimension、chunker_version、updated_at）与 `idx:g:<generation>:doc:<docID>`（单文档
+  块引用+元数据+向量）。文档正文不重复存储，命中时按文档偏移还原块文本。
+- **增量**：`PutDocument`/`DeleteDocument` 只重写单篇文档的 key，generation 不变，
+  不扫描其他文档；`Rebuild` 在 staging generation 写入全部文档后原子切换 `idx:meta`，
+  失败/取消清理 staging 并保留旧 generation；重建期间查询仍可读旧快照。
+- **校验与降级**：读取时校验 schema 版本、generation、维度、块 ID 唯一性、向量有限值；
+  损坏记录标记 `corrupt` 并在混合查询回退关键词，不兼容版本标记 `incompatible`；
+  `Stats` 用 `empty/keyword_only/ready/missing/degraded/incompatible/corrupt` 暴露索引
+  状态，配额/过期文档计数；损坏或不兼容索引可通过 `/ai kb reindex` 从文档无损重建。
+- **持久化**：Memory/File/SQLite 后端重启后按索引元数据与记录恢复查询；同一账号
+  `state.Scoped` 隔离；`Reindex` 幂等（重复重建结果与全量构建一致），并发写入冲突
+  重试，仍冲突返回 `ErrIndexConflict`。
+- **迁移**：旧 v2 文档（无 `chunk_refs`/`content_hash`）保持可读，`Chunks`/`List`/
+  `Stats` 按需计算分块；`/ai kb reindex` 从现有全部文档重建索引且不修改/丢失原文档。
+  分块配置或嵌入 provider/model/dimension 变化后必须执行 reindex（旧索引不会被静默
+  混用）；`IndexMeta` 版本不兼容时查询自动回退并报告 `incompatible`。
 
 ### v1 知识库导入
 
 framework 提供 `ai.KnowledgeBase.Import`，接受 v1 `knowledgebase` 的 JSON 形状：
-chunk 数组、`{"documents":[...]}`、`{"chunks":[...]}` 或单文档对象。映射：
+chunk 数组、`{"documents":[...]}`、`{"chunks":[...]}` 或单文档对象；`/ai kb import`
+使用原始消息正文保留 JSON 引号/空白，且对显式 `{"format":"markdown|json|text",
+"content":...}` 单文档走 `Ingest`（支持 Markdown/JSON 摄入）。映射：
 
 | v1 `Chunk` | v2 `Document` |
 |---|---|
@@ -224,14 +378,44 @@ chunk 数组、`{"documents":[...]}`、`{"chunks":[...]}` 或单文档对象。�
 | `hash` | `Metadata.v1_hash` |
 | `updated_at`（unix 秒/毫秒或 RFC3339） | `UpdatedAt` |
 | `id`（数字） | `ID`（字符串） |
-| `vector`/`dim`/`model` | 忽略（v2 不做向量检索） |
+| `vector`/`dim`/`model` | 忽略（不信任 v1 向量；需要混合检索时由 reindex 重新嵌入） |
 
-导入示例（在受控脚本/测试中调用，不暴露为聊天命令）：
+`Import` 逐条幂等写入文档与分块引用；重复导入相同 payload 不增加文档数。导入后如
+启用嵌入，执行 `/ai kb reindex` 构建向量索引（`/ai kb import` 也会提示）。
 
 ```go
 kb := ai.NewKnowledgeBase(state.Scoped(store, accountKey), ai.DefaultKnowledgeNamespace)
 result, err := kb.Import(ctx, data)
 ```
+
+### 7.5 指标、健康与性能边界
+
+`KnowledgeBase.Stats(ctx)` 返回文档/块计数、索引状态/版本/generation/字节/损坏/过期
+文档数、嵌入 provider/model/维度、检索模式、查询/混合/回退/摄入/删除/重建计数、
+最近/平均查询延迟与最近回退原因；`/ai kb stats` 与 `/ai status` 展示该快照。
+`builtin/ai` 实现 `plugin.StatsProvider`（`PluginStats()`），由
+`plugin.Host.PluginStats()` 汇总时填充插件名与账号，指标名包括 `kb_documents`、
+`kb_chunks`、`kb_index_bytes`、`kb_index_corrupt`、`kb_stale_documents`、
+`kb_queries`、`kb_hybrid_queries`、`kb_fallbacks`、`kb_ingestions`、`kb_deletes`、
+`kb_reindexes`、`kb_last_query_latency_ms`、`kb_avg_query_latency_ms`（不含密钥/高基数
+标签；索引损坏或不兼容时 `Healthy=false`）。
+
+文档化边界（测试覆盖）：
+
+- 单文档输入 <= 512 KiB、默认分块 <= 4096 块；列表默认 20/最大 100；查询默认 5/最大 50；
+  混合命中块摘要最多 3 个。
+- 基准语料（60 篇短文档、fake 64 维嵌入）状态总大小（key+value）上限 4 MiB；
+  `TestKnowledgeStateSizeBoundsForBenchmarkCorpus` 验证；索引查询在 in-state 后端
+  线性扫描当前 generation 的块向量（60 篇语料、50 篇查询基准见
+  `BenchmarkKnowledgeHybridQuery`/`BenchmarkKnowledgeReindex`，本地 `go test -run
+  '^$' -bench BenchmarkKnowledge -benchmem ./ai`）。
+- 不在本 issue 范围：托管向量数据库后端（仅保留 `VectorIndex` 接口）、Web 爬取服务、
+  文件上传 UI、多模态嵌入（仅文本 KB）、自动后台同步调度器；in-state 索引为单进程
+  state 语义，多实例共享需使用共享 `state.Store` 与外部串行化写入。
+- **回滚**：将 `kb.embedding.provider` 设为 `none`（或 `retrieval.mode: keyword`）
+  并 reload/重启即可立即回到关键词 BM25；无需删除文档或索引，旧文档仍可读，后续
+  可重新启用嵌入并 `/ai kb reindex`。`kb.embedding.on_error: fallback` 也保证运行时
+  嵌入故障不会阻断查询。
 
 ## 8. 隐私与安全
 
@@ -239,13 +423,19 @@ result, err := kb.Import(ctx, data)
   opt-in 时）过滤后的历史记录发送给配置的 provider。历史默认关闭；开启后已排除
   命令消息、已知秘密关键词与一次性关联码/邀请码，但请不要把密钥、身份证号等
   敏感内容发到不信任的模型端点。详见 §4。
-- API key 通过 `${ENV}` 注入，不要提交到仓库或写进聊天；`/ai status` 不显示 key。
+- API key（含 `kb.embedding.api_key`）通过 `${ENV}` 注入，不要提交到仓库或写进聊天；
+  `/ai status`、`/ai kb stats` 不显示 key；回复、日志、错误与审计统一脱敏。
+- 嵌入提供方与 OpenAI provider 一样是外部信任边界：`base_url` 非回环地址必须
+  `https`，默认客户端拒绝跨主机/降级重定向；密钥只发送到配置的兼容端点。
 - MCP 服务器是外部信任边界：只配置可信端点，设置 `allow_tools`/`deny_tools`，并用
   `tools.permissions` 收窄工具权限；MCP 工具返回错误时只把错误文本交给模型。
 - 知识库文档与历史消息受 `plugins.messagelog.retention_days`、state 后端保留策略
-  影响；删除账号数据时同时清理 state 目录与 `kb.dir`。
+  影响；删除账号数据时同时清理 state 目录与 `kb.dir`（文档、分块索引 `idx:*` 均在
+  同一 store/namespace 内）。
 - 工具调用审计：`Action=ai.tool`，包含工具名、允许/拒绝/错误状态与错误文本；
-  不记录完整工具参数（避免把用户数据写进审计）。
+  不记录完整工具参数（避免把用户数据写进审计）。知识库管理审计：`Action=ai.kb`，
+  包含 `subcommand`/`status`（`ok|error|denied`）与文档 ID/计数等元数据，错误文本
+  脱敏，不记录完整文档正文或查询明文。
 
 ## 9. 迁移闸门（AI 账号）
 
@@ -263,7 +453,9 @@ result, err := kb.Import(ctx, data)
 - [ ] `plugins.messagelog` 已启用并写入目标会话（`/msglog tail` 能看到消息）。
 - [ ] provider 端点/模型在测试环境验证（`timeout`、`max_tokens` 合理）。
 - [ ] MCP 服务器 URL 可达；`/ai tools` 能看到预期工具；每个工具权限按最小化配置。
-- [ ] 知识库按 §7 导出/导入，`/ai kb query` 命中预期文档。
+- [ ] 知识库按 §7 导出/导入，`/ai kb query` 命中预期文档；若启用混合检索，
+      `/ai kb stats` 显示 `index_state=ready`，`/ai kb reindex` 可重建且无数据丢失；
+      验证禁用嵌入（`provider: none`）时仍可回退关键词查询。
 - [ ] 确认平台 `Capabilities().Stream` 与 `stream` 配置符合预期（不支持时回退最终消息）。
 - [ ] 有回滚方案：保留 v1 二进制/配置/数据副本；v2 出问题时可切回 v1（同一账号
       同一时间只能有一个运行）。
@@ -281,17 +473,23 @@ result, err := kb.Import(ctx, data)
 | RBAC/审批（v1 工具策略） | 改为权限串 `ai.use` / `ai.tool.<server>.<tool>` + 每轮检查 |
 | MCP stdio 传输 | 未移植；仅 Streamable HTTP |
 | MCP 工具列表订阅/自动重连 | 未实现；需 reload |
-| knowledgebase SQLite + 向量 | 改为 state/filestore + 关键词 BM25；提供 JSON Import |
+| knowledgebase SQLite + 向量 | 改为 state/filestore + 确定性分块/关键词 BM25/可选嵌入与 in-state 混合检索（默认关键词保持兼容；v1 JSON Import 幂等，需混合检索时 reindex 重新嵌入）；托管向量数据库/Web 爬取/文件上传 UI/多模态嵌入不在本范围 |
 | 聊天内关闭 AI/会话策略 | 未移植；用账号级开关与权限控制 |
 
 ### 9.3 切换步骤
 
 1. 导出 v1 知识库为 JSON（按 §7 形状），保存 v1 AI 配置到变更单。
-2. 在 v2 配置 `provider: echo` + `kb.backend`，启动并完成 §9.1 的离线检查。
-3. 导入知识库；用管理员执行 `/ai kb query`、`/ai tools` 核对。
+2. 在 v2 配置 `provider: echo` + `kb.backend`（先保持 `kb.embedding.provider: none`
+   验证关键词路径），启动并完成 §9.1 的离线检查。
+3. 用管理员 `/ai kb import <json>` 或 `kb.Import` 导入知识库；执行 `/ai kb stats`、
+   `/ai kb list`、`/ai kb query`、`/ai tools` 核对；如启用嵌入，执行 `/ai kb reindex`
+   并按 §7 验证混合结果与回退。
 4. 授予用户 `ai.use` 和工具权限；用测试账号跑一轮普通对话与一次工具调用。
-5. 切换 `provider: openai`，重启/reload；观察错误日志与 `ai.tool` 审计。
-6. 观察期结束后再清理 v1 数据；观察期内 v1 只保留为回滚副本，不启动。
+5. 切换 `provider: openai`（以及需要的 `kb.embedding`），重启/reload；观察错误日志、
+   `ai.tool` 与 `ai.kb` 审计。
+6. 观察期结束后再清理 v1 数据；观察期内 v1 只保留为回滚副本，不启动。回滚时把
+   `kb.embedding.provider` 设回 `none`/`retrieval.mode: keyword` 并在需要时恢复旧配置
+   副本 / 重新导入。
 
 ## 10. 故障排查
 
@@ -303,14 +501,22 @@ result, err := kb.Import(ctx, data)
 | `/ai tools` 为空 | `mcp.servers` 是否配置；初始化日志；`allow_tools`/`tools.allowed` 是否过滤掉 |
 | 工具总是被拒绝 | `/ai tools` 查看权限串，确认用户/角色拥有该串；`tools.permissions` 覆盖是否生效 |
 | 知识库查不到 | 文档是否写入（`/ai status` 的 `kb_documents`）；`kb.backend=file` 时目录权限 |
+| `/ai kb stats` 显示 `index_state=missing/degraded/incompatible/corrupt` | 执行 `/ai kb reindex` 从文档重建；若为 `incompatible` 检查是否修改了嵌入模型/维度或分块版本；损坏记录不会阻断关键词查询 |
+| 混合查询结果总是关键词（`Fallback=true`） | 查看 `last_fallback_reason`：`embedding_disabled`（provider=none 或离线禁用）、`embedding_unavailable`（端点/超时/密钥）、`embedding_dimension/model`（索引与当前提供方不一致，需 reindex 或恢复配置）、`index_no_vectors`（此前 fallback 摄入，重新摄入或 reindex） |
+| `/ai kb import` 报 unsupported/too large | 检查文件扩展名/显式 `format`（仅 text/markdown/json）与输入是否超过 512 KiB；JSON 必须是单文档对象或 v1 chunk 数组/包装对象 |
+| 嵌入 API key 出现在日志/错误 | 确认使用最新版本（错误/审计/回复脱敏），并通过 `${ENV}` 注入；不要把 key 写进配置示例或群聊 |
 | 没有流式 | 平台 `Capabilities().Stream` 未声明；`stream` 配置；最终消息仍应完整 |
 | 历史缺失 | 当前会话未加入 `plugins.ai.history_chats`（默认不注入）；messagelog 未启用/保留窗口过期/读取错误；AI 侧已降级为无历史 |
 
 ## 11. 相关文件与测试
 
 - framework：`ai/provider.go`、`ai/openai.go`、`ai/tool.go`、`ai/mcp.go`、
-  `ai/knowledge.go`、`ai/tokenize.go`
-- 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`
+  `ai/knowledge.go`、`ai/knowledge_chunk.go`、`ai/knowledge_index.go`、
+  `ai/embedding.go`、`ai/embedding_openai.go`、`ai/tokenize.go`
+- 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`、
+  `builtin/ai/kb.go`、`builtin/ai/redact.go`；框架插件遥测接口 `plugin/stats.go`
 - 历史服务：`builtin/messagelog/history.go`
-- 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog`
-  （`ai` 的 MCP/OpenAI 测试只使用 `httptest`，不访问外网）
+- 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog ./plugin`
+  （嵌入/OpenAI/MCP 测试只使用 fake 或 `httptest`，不访问外网；KB 后端覆盖 Memory/
+  File/SQLite 与重启持久化；基准 `go test -run '^$' -bench BenchmarkKnowledge
+  -benchmem ./ai`）

@@ -2,9 +2,12 @@ package ai
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
+
+	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 )
 
 const (
@@ -24,6 +27,29 @@ const (
 	maxProviderTimeout     = 5 * time.Minute
 	maxMCPServers          = 32
 	defaultSystemPromptMax = 4000
+
+	// 知识库增量配置默认值与边界（#438）。
+	defaultKBChunkMaxRunes      = 512
+	defaultKBChunkOverlapRunes  = 64
+	defaultKBChunkMaxChunks     = 4096
+	minKBChunkMaxRunes          = 16
+	maxKBChunkMaxRunes          = 8192
+	maxKBChunkMaxChunks         = 4096
+	defaultKBEmbeddingProvider  = "none"
+	defaultKBEmbeddingFakeModel = "fake-hash-v1"
+	defaultKBEmbeddingFakeDim   = 64
+	defaultKBEmbeddingTimeout   = 10 * time.Second
+	defaultKBEmbeddingBatchSize = 32
+	defaultKBEmbeddingOnError   = "fallback"
+	maxKBEmbeddingDimension     = 8192
+	maxKBEmbeddingBatchSize     = 128
+	defaultKBRetrievalMode      = "auto"
+	defaultKBRetrievalLexical   = 0.5
+	defaultKBRetrievalVector    = 0.5
+	defaultKBRetrievalMaxQuery  = 1024
+	minKBRetrievalMaxQuery      = 16
+	maxKBRetrievalMaxQuery      = 8192
+	defaultKBIndexBackend       = "state"
 )
 
 // pluginConfig 是 plugins.ai 的解析结果。
@@ -73,8 +99,76 @@ func (c mcpServerConfig) toolAllowed(name string) bool {
 }
 
 type kbConfig struct {
+	backend   string
+	dir       string
+	chunk     kbChunkConfig
+	embedding kbEmbeddingConfig
+	retrieval kbRetrievalConfig
+	index     kbIndexConfig
+}
+
+type kbChunkConfig struct {
+	maxRunes     int
+	overlapRunes int
+	maxChunks    int
+}
+
+type kbEmbeddingConfig struct {
+	provider  string
+	model     string
+	baseURL   string
+	apiKey    string
+	dimension int
+	timeout   time.Duration
+	batchSize int
+	onError   string
+}
+
+type kbRetrievalConfig struct {
+	mode          string
+	lexicalWeight float64
+	vectorWeight  float64
+	maxQueryRunes int
+}
+
+type kbIndexConfig struct {
 	backend string
-	dir     string
+}
+
+func defaultKBChunkConfig() kbChunkConfig {
+	return kbChunkConfig{
+		maxRunes:     defaultKBChunkMaxRunes,
+		overlapRunes: defaultKBChunkOverlapRunes,
+		maxChunks:    defaultKBChunkMaxChunks,
+	}
+}
+
+func defaultKBEmbeddingConfig() kbEmbeddingConfig {
+	return kbEmbeddingConfig{
+		provider:  defaultKBEmbeddingProvider,
+		timeout:   defaultKBEmbeddingTimeout,
+		batchSize: defaultKBEmbeddingBatchSize,
+		onError:   defaultKBEmbeddingOnError,
+	}
+}
+
+func defaultKBRetrievalConfig() kbRetrievalConfig {
+	return kbRetrievalConfig{
+		mode:          defaultKBRetrievalMode,
+		lexicalWeight: defaultKBRetrievalLexical,
+		vectorWeight:  defaultKBRetrievalVector,
+		maxQueryRunes: defaultKBRetrievalMaxQuery,
+	}
+}
+
+func defaultKBConfig() kbConfig {
+	return kbConfig{
+		backend:   defaultKBBackend,
+		chunk:     defaultKBChunkConfig(),
+		embedding: defaultKBEmbeddingConfig(),
+		retrieval: defaultKBRetrievalConfig(),
+		index:     kbIndexConfig{backend: defaultKBIndexBackend},
+	}
 }
 
 // loadConfig 解析 plugins.ai。
@@ -88,7 +182,7 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		historyLimit:  defaultHistoryLimit,
 		maxToolRounds: defaultMaxToolRounds,
 		stream:        true,
-		kb:            kbConfig{backend: defaultKBBackend},
+		kb:            defaultKBConfig(),
 	}
 	provider, ok := values["provider"].(string)
 	if !ok || strings.TrimSpace(provider) == "" {
@@ -347,7 +441,7 @@ func parseMCP(raw any) (mcpConfig, error) {
 }
 
 func parseKB(raw any) (kbConfig, error) {
-	out := kbConfig{backend: defaultKBBackend}
+	out := defaultKBConfig()
 	if raw == nil {
 		return out, nil
 	}
@@ -362,8 +456,16 @@ func parseKB(raw any) (kbConfig, error) {
 			out.backend, err = stringValue(value)
 		case "dir":
 			out.dir, err = stringValue(value)
+		case "chunk":
+			out.chunk, err = parseKBChunk(value)
+		case "embedding":
+			out.embedding, err = parseKBEmbedding(value)
+		case "retrieval":
+			out.retrieval, err = parseKBRetrieval(value)
+		case "index":
+			out.index, err = parseKBIndex(value)
 		default:
-			return out, fmt.Errorf("ai: kb has unknown key %q (want backend|dir)", key)
+			return out, fmt.Errorf("ai: kb has unknown key %q (want backend|dir|chunk|embedding|retrieval|index)", key)
 		}
 		if err != nil {
 			return out, fmt.Errorf("ai: kb.%s: %w", key, err)
@@ -380,6 +482,257 @@ func parseKB(raw any) (kbConfig, error) {
 	}
 	out.dir = strings.TrimSpace(out.dir)
 	return out, nil
+}
+
+func parseKBChunk(raw any) (kbChunkConfig, error) {
+	out := defaultKBChunkConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("chunk must be a map, got %T", raw)
+	}
+	overlapSet := false
+	for key, value := range values {
+		var err error
+		switch key {
+		case "max_runes":
+			out.maxRunes, err = optionalIntValue(value, "max_runes", out.maxRunes)
+		case "overlap_runes":
+			overlapSet = true
+			out.overlapRunes, err = optionalIntValue(value, "overlap_runes", out.overlapRunes)
+		case "max_chunks":
+			out.maxChunks, err = optionalIntValue(value, "max_chunks", out.maxChunks)
+		default:
+			return out, fmt.Errorf("chunk has unknown key %q (want max_runes|overlap_runes|max_chunks)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	if out.maxRunes < minKBChunkMaxRunes || out.maxRunes > maxKBChunkMaxRunes {
+		return out, fmt.Errorf("chunk.max_runes must be in [%d, %d], got %d", minKBChunkMaxRunes, maxKBChunkMaxRunes, out.maxRunes)
+	}
+	if !overlapSet && out.maxRunes <= out.overlapRunes {
+		out.overlapRunes = out.maxRunes / 2
+	}
+	if out.overlapRunes < 0 || out.overlapRunes >= out.maxRunes {
+		return out, fmt.Errorf("chunk.overlap_runes must be in [0, max_runes), got %d (max_runes=%d)", out.overlapRunes, out.maxRunes)
+	}
+	if out.maxChunks < 1 || out.maxChunks > maxKBChunkMaxChunks {
+		return out, fmt.Errorf("chunk.max_chunks must be in [1, %d], got %d", maxKBChunkMaxChunks, out.maxChunks)
+	}
+	return out, nil
+}
+
+func parseKBEmbedding(raw any) (kbEmbeddingConfig, error) {
+	out := defaultKBEmbeddingConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("embedding must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "provider":
+			out.provider, err = stringValue(value)
+		case "model":
+			out.model, err = stringValue(value)
+		case "base_url":
+			out.baseURL, err = stringValue(value)
+		case "api_key":
+			out.apiKey, err = stringValue(value)
+		case "dimension":
+			out.dimension, err = optionalIntValue(value, "dimension", out.dimension)
+		case "timeout":
+			out.timeout, err = durationValue(value)
+		case "batch_size":
+			out.batchSize, err = optionalIntValue(value, "batch_size", out.batchSize)
+		case "on_error":
+			out.onError, err = stringValue(value)
+		default:
+			return out, fmt.Errorf("embedding has unknown key %q (want provider|model|base_url|api_key|dimension|timeout|batch_size|on_error)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	out.provider = strings.ToLower(strings.TrimSpace(out.provider))
+	if out.provider == "" || out.provider == "disabled" || out.provider == "off" {
+		out.provider = defaultKBEmbeddingProvider
+	}
+	out.onError = strings.ToLower(strings.TrimSpace(out.onError))
+	if out.onError == "" {
+		out.onError = defaultKBEmbeddingOnError
+	}
+	switch out.onError {
+	case "fail", "fallback":
+	default:
+		return out, fmt.Errorf("embedding.on_error must be fail|fallback, got %q", out.onError)
+	}
+	if out.batchSize < 1 || out.batchSize > maxKBEmbeddingBatchSize {
+		return out, fmt.Errorf("embedding.batch_size must be in [1, %d], got %d", maxKBEmbeddingBatchSize, out.batchSize)
+	}
+	if out.timeout <= 0 || out.timeout > maxProviderTimeout {
+		return out, fmt.Errorf("embedding.timeout must be in (0, %s], got %s", maxProviderTimeout, out.timeout)
+	}
+	if out.dimension < 0 || out.dimension > maxKBEmbeddingDimension {
+		return out, fmt.Errorf("embedding.dimension must be in [0, %d], got %d", maxKBEmbeddingDimension, out.dimension)
+	}
+	switch out.provider {
+	case "none":
+		out.model = ""
+		out.baseURL = ""
+		out.apiKey = ""
+		out.dimension = 0
+	case "fake":
+		if out.model == "" {
+			out.model = defaultKBEmbeddingFakeModel
+		}
+		if out.dimension == 0 {
+			out.dimension = defaultKBEmbeddingFakeDim
+		}
+	case "openai":
+		if out.baseURL == "" {
+			out.baseURL = defaultBaseURL
+		}
+		if out.model == "" {
+			return out, fmt.Errorf("embedding.model is required for provider openai")
+		}
+		if out.apiKey == "" {
+			return out, fmt.Errorf("embedding.api_key is required for provider openai")
+		}
+		if _, err := coreai.NewOpenAIEmbeddingProvider(coreai.OpenAIEmbeddingConfig{
+			BaseURL:   out.baseURL,
+			APIKey:    out.apiKey,
+			Model:     out.model,
+			Dimension: out.dimension,
+			Timeout:   out.timeout,
+		}); err != nil {
+			return out, err
+		}
+	default:
+		return out, fmt.Errorf("embedding.provider must be none|fake|openai, got %q", out.provider)
+	}
+	return out, nil
+}
+
+func parseKBRetrieval(raw any) (kbRetrievalConfig, error) {
+	out := defaultKBRetrievalConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("retrieval must be a map, got %T", raw)
+	}
+	lexicalSet, vectorSet := false, false
+	for key, value := range values {
+		var err error
+		switch key {
+		case "mode":
+			out.mode, err = stringValue(value)
+		case "lexical_weight":
+			lexicalSet = true
+			out.lexicalWeight, err = optionalFloatValue(value, "lexical_weight", out.lexicalWeight)
+		case "vector_weight":
+			vectorSet = true
+			out.vectorWeight, err = optionalFloatValue(value, "vector_weight", out.vectorWeight)
+		case "max_query_runes":
+			out.maxQueryRunes, err = optionalIntValue(value, "max_query_runes", out.maxQueryRunes)
+		default:
+			return out, fmt.Errorf("retrieval has unknown key %q (want mode|lexical_weight|vector_weight|max_query_runes)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	out.mode = strings.ToLower(strings.TrimSpace(out.mode))
+	if out.mode == "" {
+		out.mode = defaultKBRetrievalMode
+	}
+	switch out.mode {
+	case "auto", "keyword", "hybrid":
+	default:
+		return out, fmt.Errorf("retrieval.mode must be auto|keyword|hybrid, got %q", out.mode)
+	}
+	if lexicalSet && vectorSet && out.lexicalWeight == 0 && out.vectorWeight == 0 {
+		return out, fmt.Errorf("retrieval.lexical_weight and vector_weight cannot both be zero")
+	}
+	if math.IsNaN(out.lexicalWeight) || math.IsInf(out.lexicalWeight, 0) || out.lexicalWeight < 0 || out.lexicalWeight > 1e6 {
+		return out, fmt.Errorf("retrieval.lexical_weight must be finite and >= 0")
+	}
+	if math.IsNaN(out.vectorWeight) || math.IsInf(out.vectorWeight, 0) || out.vectorWeight < 0 || out.vectorWeight > 1e6 {
+		return out, fmt.Errorf("retrieval.vector_weight must be finite and >= 0")
+	}
+	if out.lexicalWeight+out.vectorWeight <= 0 {
+		return out, fmt.Errorf("retrieval.lexical_weight and vector_weight cannot both be zero")
+	}
+	if out.maxQueryRunes < minKBRetrievalMaxQuery || out.maxQueryRunes > maxKBRetrievalMaxQuery {
+		return out, fmt.Errorf("retrieval.max_query_runes must be in [%d, %d], got %d", minKBRetrievalMaxQuery, maxKBRetrievalMaxQuery, out.maxQueryRunes)
+	}
+	return out, nil
+}
+
+func parseKBIndex(raw any) (kbIndexConfig, error) {
+	out := kbIndexConfig{backend: defaultKBIndexBackend}
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("index must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		if key != "backend" {
+			return out, fmt.Errorf("index has unknown key %q (want backend)", key)
+		}
+		backend, err := stringValue(value)
+		if err != nil {
+			return out, fmt.Errorf("backend: %w", err)
+		}
+		out.backend = strings.ToLower(strings.TrimSpace(backend))
+	}
+	if out.backend == "" {
+		out.backend = defaultKBIndexBackend
+	}
+	if out.backend != "state" {
+		return out, fmt.Errorf("index.backend must be state (in-state implementation), got %q", out.backend)
+	}
+	return out, nil
+}
+
+func optionalIntValue(raw any, name string, fallback int) (int, error) {
+	if raw == nil {
+		return fallback, nil
+	}
+	value, err := optionalInt(map[string]any{name: raw}, name, fallback)
+	if err != nil {
+		return 0, err
+	}
+	return value, nil
+}
+
+func optionalFloatValue(raw any, name string, fallback float64) (float64, error) {
+	if raw == nil {
+		return fallback, nil
+	}
+	switch value := raw.(type) {
+	case float64:
+		return value, nil
+	case float32:
+		return float64(value), nil
+	case int:
+		return float64(value), nil
+	case int64:
+		return float64(value), nil
+	default:
+		return 0, fmt.Errorf("%s must be a number, got %T", name, raw)
+	}
 }
 
 func optionalString(values map[string]any, key string) (string, error) {

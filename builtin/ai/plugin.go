@@ -106,7 +106,7 @@ func New() *plugin.Descriptor {
 			{Key: "stream", Type: plugin.ConfigTypeBool, Description: "平台支持时使用流式回复"},
 			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单与 permissions 覆盖"},
 			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers 外部工具服务器"},
-			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir 知识库存储"},
+			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
 		},
 		Setup: setup,
 	}
@@ -208,7 +208,65 @@ func openKnowledgeBase(pctx *plugin.Context, cfg kbConfig, offline bool) (*corea
 	if store == nil {
 		store = state.NewMemory()
 	}
-	return coreai.NewKnowledgeBase(store, coreai.DefaultKnowledgeNamespace), nil
+	kbCfg, err := buildKnowledgeConfig(pctx, cfg, offline)
+	if err != nil {
+		return nil, err
+	}
+	return coreai.NewKnowledgeBaseWithConfig(store, coreai.DefaultKnowledgeNamespace, kbCfg)
+}
+
+// buildKnowledgeConfig 把插件配置映射为框架 KnowledgeConfig，并按配置构造
+// 嵌入提供方。离线回放且未注入外部 HTTP 客户端时强制禁用 OpenAI 嵌入，
+// 避免 Prepare 阶段触碰网络；fake/none 为纯本地模式可继续使用。
+func buildKnowledgeConfig(pctx *plugin.Context, cfg kbConfig, offline bool) (coreai.KnowledgeConfig, error) {
+	kbCfg := coreai.DefaultKnowledgeConfig()
+	kbCfg.Chunk = coreai.ChunkConfig{
+		MaxRunes:     cfg.chunk.maxRunes,
+		OverlapRunes: cfg.chunk.overlapRunes,
+		MaxChunks:    cfg.chunk.maxChunks,
+	}
+	kbCfg.Retrieval = coreai.RetrievalConfig{
+		Mode: coreai.RetrievalMode(cfg.retrieval.mode),
+		Weights: coreai.RetrievalWeights{
+			Lexical: cfg.retrieval.lexicalWeight,
+			Vector:  cfg.retrieval.vectorWeight,
+		},
+		MaxQueryRunes: cfg.retrieval.maxQueryRunes,
+	}
+	kbCfg.Embedding.BatchSize = cfg.embedding.batchSize
+	kbCfg.Embedding.Timeout = cfg.embedding.timeout
+	kbCfg.Embedding.OnError = coreai.EmbeddingOnError(cfg.embedding.onError)
+
+	switch cfg.embedding.provider {
+	case "", "none":
+		kbCfg.Embedding.Provider = coreai.NewDisabledEmbeddingProvider()
+	case "fake":
+		kbCfg.Embedding.Provider = coreai.NewFakeEmbeddingProvider(cfg.embedding.model, cfg.embedding.dimension)
+	case "openai":
+		client := pctx.HTTPClient("embedding")
+		if offline && client == nil {
+			if pctx.Logger != nil {
+				pctx.Logger.Warn("ai: offline replay disables openai embedding provider")
+			}
+			kbCfg.Embedding.Provider = coreai.NewDisabledEmbeddingProvider()
+			break
+		}
+		provider, err := coreai.NewOpenAIEmbeddingProvider(coreai.OpenAIEmbeddingConfig{
+			BaseURL:    cfg.embedding.baseURL,
+			APIKey:     cfg.embedding.apiKey,
+			Model:      cfg.embedding.model,
+			Dimension:  cfg.embedding.dimension,
+			Timeout:    cfg.embedding.timeout,
+			HTTPClient: client,
+		})
+		if err != nil {
+			return coreai.KnowledgeConfig{}, fmt.Errorf("ai: kb.embedding: %w", err)
+		}
+		kbCfg.Embedding.Provider = provider
+	default:
+		return coreai.KnowledgeConfig{}, fmt.Errorf("ai: unsupported embedding provider %q", cfg.embedding.provider)
+	}
+	return kbCfg, nil
 }
 
 func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
@@ -320,7 +378,7 @@ func (p *Plugin) bindHistory(pctx *plugin.Context) {
 func (p *Plugin) registerCommands(eng *engine.Engine) {
 	def := command.Definition{
 		Name:        "ai",
-		Usage:       "/ai <提示词> | /ai status|model <name>|tools|kb <add|query> ...",
+		Usage:       "/ai <提示词> | /ai status|model <name>|tools|kb <add|query|list|delete|reindex|import|stats> ...",
 		Summary:     "AI 对话（ai.use）；管理命令需要 admin",
 		Category:    "AI",
 		Description: "对话历史按会话 opt-in 来自 messagelog；工具调用逐次检查 ai.tool.<server>.<name> 权限。",
@@ -328,12 +386,14 @@ func (p *Plugin) registerCommands(eng *engine.Engine) {
 			{Name: "status", Usage: "/ai status", Summary: "查看 provider/模型/工具/知识库状态（admin）"},
 			{Name: "model", Usage: "/ai model <name>", Summary: "切换当前模型（admin，重启后恢复配置）"},
 			{Name: "tools", Usage: "/ai tools", Summary: "列出已发现工具及权限（admin）"},
-			{Name: "kb", Usage: "/ai kb add <title> <text> | /ai kb query <text>", Summary: "知识库写入/检索（admin）"},
+			{Name: "kb", Usage: "/ai kb add|query|list|delete|reindex|import|stats ...", Summary: "知识库管理与混合检索（admin）"},
 		},
 		Examples: []string{
 			"/ai 总结一下今天的讨论",
 			"/ai model gpt-4.1-mini",
 			"/ai kb add 部署 运行 remilia --check 校验配置",
+			"/ai kb list 20 0",
+			"/ai kb import <v1 或 v2 JSON>",
 		},
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
@@ -364,6 +424,13 @@ func (p *Plugin) handleCommand(c *engine.Context) error {
 
 func (p *Plugin) handleAdmin(c *engine.Context, args []string) error {
 	if !p.allowed(c, permissionAdmin) {
+		if strings.EqualFold(args[0], "kb") {
+			sub := "unknown"
+			if len(args) > 1 {
+				sub = strings.ToLower(strings.TrimSpace(args[1]))
+			}
+			p.auditKB(c, sub, "denied", nil)
+		}
 		return p.replyText(c, "权限不足：需要 admin 权限。")
 	}
 	switch strings.ToLower(args[0]) {
@@ -398,7 +465,14 @@ func (p *Plugin) handleStatus(c *engine.Context) error {
 	fmt.Fprintf(&b, "history=messagelog limit=%d chats=%d (opt-in)\nmax_tool_rounds=%d\n",
 		p.historyLimit, len(p.historyChats), p.maxToolRounds)
 	fmt.Fprintf(&b, "tools=%d\n", len(tools))
-	if count, err := p.kb.Count(c.Context()); err == nil {
+	if stats, err := p.kb.Stats(c.Context()); err == nil {
+		fmt.Fprintf(&b, "kb_documents=%d kb_chunks=%d kb_index_state=%s\n",
+			stats.Documents, stats.Chunks, stats.IndexState)
+		fmt.Fprintf(&b, "kb_embedding=%s/%s dim=%d kb_retrieval_mode=%s\n",
+			stats.EmbeddingProvider, stats.EmbeddingModel, stats.EmbeddingDimension, stats.RetrievalMode)
+		fmt.Fprintf(&b, "kb_queries=%d kb_hybrid_queries=%d kb_fallbacks=%d kb_last_query_ms=%.3f\n",
+			stats.Queries, stats.HybridQueries, stats.Fallbacks, stats.LastQueryLatencyMS)
+	} else if count, err := p.kb.Count(c.Context()); err == nil {
 		fmt.Fprintf(&b, "kb_documents=%d\n", count)
 	} else {
 		b.WriteString("kb_documents=?\n")
@@ -425,46 +499,12 @@ func (p *Plugin) handleTools(c *engine.Context) error {
 	return p.replyText(c, b.String())
 }
 
-func (p *Plugin) handleKB(c *engine.Context, args []string) error {
-	if len(args) == 0 {
-		return p.replyText(c, "用法：/ai kb add <title> <text> | /ai kb query <text>")
+// KnowledgeBase 返回插件持有的只读知识库服务实例，供其他同进程组件查询统计。
+func (p *Plugin) KnowledgeBase() *coreai.KnowledgeBase {
+	if p == nil {
+		return nil
 	}
-	switch strings.ToLower(args[0]) {
-	case "add":
-		if len(args) < 3 {
-			return p.replyText(c, "用法：/ai kb add <title> <text>")
-		}
-		title := strings.TrimSpace(args[1])
-		text := strings.TrimSpace(strings.Join(args[2:], " "))
-		if text == "" {
-			return p.replyText(c, "正文不能为空。")
-		}
-		doc, err := p.kb.Upsert(c.Context(), coreai.Document{Title: title, Text: text})
-		if err != nil {
-			return p.replyText(c, "写入知识库失败："+err.Error())
-		}
-		return p.replyText(c, "已写入知识库："+doc.ID)
-	case "query":
-		if len(args) < 2 {
-			return p.replyText(c, "用法：/ai kb query <text>")
-		}
-		query := strings.TrimSpace(strings.Join(args[1:], " "))
-		hits, err := p.kb.Query(c.Context(), query, 5)
-		if err != nil {
-			return p.replyText(c, "检索知识库失败："+err.Error())
-		}
-		if len(hits) == 0 {
-			return p.replyText(c, "知识库没有匹配结果。")
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "知识库结果（%d）：", len(hits))
-		for i, hit := range hits {
-			fmt.Fprintf(&b, "\n[%d] %s（score=%.3f）\n%s", i+1, hit.Document.Title, hit.Score, truncateRunes(hit.Document.Text, 200))
-		}
-		return p.replyText(c, b.String())
-	default:
-		return p.replyText(c, "未知 kb 子命令："+args[0])
-	}
+	return p.kb
 }
 
 func (p *Plugin) allowed(c *engine.Context, permission string) bool {

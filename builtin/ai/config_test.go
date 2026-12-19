@@ -149,6 +149,163 @@ func TestLoadConfigToolsAndMCP(t *testing.T) {
 	}
 }
 
+func TestLoadConfigKBDefaultsAndFullMapping(t *testing.T) {
+	cfg, err := loadConfig(map[string]any{"provider": "echo"})
+	if err != nil {
+		t.Fatalf("loadConfig defaults: %v", err)
+	}
+	if cfg.kb.chunk != (kbChunkConfig{maxRunes: 512, overlapRunes: 64, maxChunks: 4096}) {
+		t.Fatalf("default kb chunk = %+v", cfg.kb.chunk)
+	}
+	if cfg.kb.embedding.provider != "none" || cfg.kb.embedding.onError != "fallback" ||
+		cfg.kb.embedding.batchSize != 32 || cfg.kb.embedding.timeout != 10*time.Second {
+		t.Fatalf("default kb embedding = %+v", cfg.kb.embedding)
+	}
+	if cfg.kb.retrieval.mode != "auto" || cfg.kb.retrieval.lexicalWeight != 0.5 ||
+		cfg.kb.retrieval.vectorWeight != 0.5 || cfg.kb.retrieval.maxQueryRunes != 1024 {
+		t.Fatalf("default kb retrieval = %+v", cfg.kb.retrieval)
+	}
+	if cfg.kb.index.backend != "state" {
+		t.Fatalf("default kb index = %+v", cfg.kb.index)
+	}
+
+	full, err := loadConfig(map[string]any{
+		"provider": "echo",
+		"kb": map[string]any{
+			"backend": "file",
+			"dir":     "data/kb",
+			"chunk": map[string]any{
+				"max_runes":     128,
+				"overlap_runes": 16,
+				"max_chunks":    20,
+			},
+			"embedding": map[string]any{
+				"provider":   "fake",
+				"model":      "custom-fake",
+				"dimension":  32,
+				"timeout":    "5s",
+				"batch_size": 16,
+				"on_error":   "fail",
+			},
+			"retrieval": map[string]any{
+				"mode":            "hybrid",
+				"lexical_weight":  0.7,
+				"vector_weight":   0.3,
+				"max_query_runes": 2048,
+			},
+			"index": map[string]any{"backend": "state"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("loadConfig full kb: %v", err)
+	}
+	if full.kb.backend != "file" || full.kb.dir != "data/kb" {
+		t.Fatalf("kb backend = %+v", full.kb)
+	}
+	if full.kb.chunk != (kbChunkConfig{maxRunes: 128, overlapRunes: 16, maxChunks: 20}) {
+		t.Fatalf("kb chunk = %+v", full.kb.chunk)
+	}
+	if full.kb.embedding.provider != "fake" || full.kb.embedding.model != "custom-fake" ||
+		full.kb.embedding.dimension != 32 || full.kb.embedding.batchSize != 16 ||
+		full.kb.embedding.timeout != 5*time.Second || full.kb.embedding.onError != "fail" {
+		t.Fatalf("kb embedding = %+v", full.kb.embedding)
+	}
+	if full.kb.retrieval.mode != "hybrid" || full.kb.retrieval.lexicalWeight != 0.7 ||
+		full.kb.retrieval.vectorWeight != 0.3 || full.kb.retrieval.maxQueryRunes != 2048 {
+		t.Fatalf("kb retrieval = %+v", full.kb.retrieval)
+	}
+	// fake 提供方默认模型/维度；none 会清空可能携带的凭据。
+	fakeDefaults, err := loadConfig(map[string]any{
+		"provider": "echo",
+		"kb":       map[string]any{"embedding": map[string]any{"provider": "fake"}},
+	})
+	if err != nil || fakeDefaults.kb.embedding.model != defaultKBEmbeddingFakeModel ||
+		fakeDefaults.kb.embedding.dimension != defaultKBEmbeddingFakeDim {
+		t.Fatalf("fake embedding defaults = %+v, %v", fakeDefaults.kb.embedding, err)
+	}
+	none, err := loadConfig(map[string]any{
+		"provider": "echo",
+		"kb":       map[string]any{"embedding": map[string]any{"provider": "none", "api_key": "should-clear", "model": "m", "dimension": 8}},
+	})
+	if err != nil || none.kb.embedding.apiKey != "" || none.kb.embedding.model != "" || none.kb.embedding.dimension != 0 {
+		t.Fatalf("none embedding = %+v, %v", none.kb.embedding, err)
+	}
+}
+
+func TestLoadConfigKBValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		kb   any
+		want string
+	}{
+		{"kb type", "nope", "kb must be a map"},
+		{"kb unknown", map[string]any{"nope": true}, "kb has unknown key"},
+		{"chunk type", map[string]any{"chunk": "nope"}, "chunk must be a map"},
+		{"chunk unknown", map[string]any{"chunk": map[string]any{"nope": 1}}, "chunk has unknown key"},
+		{"chunk max low", map[string]any{"chunk": map[string]any{"max_runes": 1}}, "chunk.max_runes"},
+		{"chunk max high", map[string]any{"chunk": map[string]any{"max_runes": 9000}}, "chunk.max_runes"},
+		{"chunk overlap", map[string]any{"chunk": map[string]any{"max_runes": 64, "overlap_runes": 64}}, "chunk.overlap_runes"},
+		{"chunk overlap negative", map[string]any{"chunk": map[string]any{"overlap_runes": -1}}, "chunk.overlap_runes"},
+		{"chunk max chunks", map[string]any{"chunk": map[string]any{"max_chunks": 5000}}, "chunk.max_chunks"},
+		{"chunk max chunks zero", map[string]any{"chunk": map[string]any{"max_chunks": 0}}, "chunk.max_chunks"},
+		{"chunk type wrong", map[string]any{"chunk": map[string]any{"max_runes": "64"}}, "max_runes"},
+		{"embedding type", map[string]any{"embedding": "nope"}, "embedding must be a map"},
+		{"embedding unknown", map[string]any{"embedding": map[string]any{"nope": 1}}, "embedding has unknown key"},
+		{"embedding provider", map[string]any{"embedding": map[string]any{"provider": "bogus"}}, "embedding.provider"},
+		{"embedding openai no model", map[string]any{"embedding": map[string]any{"provider": "openai", "api_key": "k"}}, "embedding.model"},
+		{"embedding openai no key", map[string]any{"embedding": map[string]any{"provider": "openai", "model": "m"}}, "embedding.api_key"},
+		{"embedding openai insecure url", map[string]any{"embedding": map[string]any{"provider": "openai", "model": "m", "api_key": "k", "base_url": "http://example.com/v1"}}, "base_url"},
+		{"embedding dimension low", map[string]any{"embedding": map[string]any{"dimension": -1}}, "embedding.dimension"},
+		{"embedding dimension high", map[string]any{"embedding": map[string]any{"dimension": 9000}}, "embedding.dimension"},
+		{"embedding batch low", map[string]any{"embedding": map[string]any{"batch_size": 0}}, "embedding.batch_size"},
+		{"embedding batch high", map[string]any{"embedding": map[string]any{"batch_size": 129}}, "embedding.batch_size"},
+		{"embedding timeout zero", map[string]any{"embedding": map[string]any{"timeout": "0s"}}, "embedding.timeout"},
+		{"embedding timeout high", map[string]any{"embedding": map[string]any{"timeout": "10m"}}, "embedding.timeout"},
+		{"embedding on error", map[string]any{"embedding": map[string]any{"on_error": "drop"}}, "embedding.on_error"},
+		{"retrieval type", map[string]any{"retrieval": "nope"}, "retrieval must be a map"},
+		{"retrieval unknown", map[string]any{"retrieval": map[string]any{"nope": 1}}, "retrieval has unknown key"},
+		{"retrieval mode", map[string]any{"retrieval": map[string]any{"mode": "bm25"}}, "retrieval.mode"},
+		{"retrieval negative weight", map[string]any{"retrieval": map[string]any{"lexical_weight": -0.1}}, "lexical_weight"},
+		{"retrieval both zero", map[string]any{"retrieval": map[string]any{"lexical_weight": 0, "vector_weight": 0}}, "cannot both be zero"},
+		{"retrieval max query low", map[string]any{"retrieval": map[string]any{"max_query_runes": 8}}, "retrieval.max_query_runes"},
+		{"retrieval max query high", map[string]any{"retrieval": map[string]any{"max_query_runes": 9000}}, "retrieval.max_query_runes"},
+		{"index type", map[string]any{"index": "nope"}, "index must be a map"},
+		{"index unknown", map[string]any{"index": map[string]any{"nope": 1}}, "index has unknown key"},
+		{"index backend", map[string]any{"index": map[string]any{"backend": "redis"}}, "index.backend"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadConfig(map[string]any{"provider": "echo", "kb": tc.kb})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestKBEmbeddingConfigSecretRedaction(t *testing.T) {
+	const secret = "sk-KB-EMBED-SECRET-987"
+	cfg, err := loadConfig(map[string]any{
+		"provider": "echo",
+		"kb": map[string]any{
+			"embedding": map[string]any{
+				"provider": "openai",
+				"model":    "embed-test",
+				"api_key":  secret,
+				"base_url": "https://embed.example.com/v1",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	redactor := newSecretRedactor(cfg)
+	redacted := redactor.redact("failed with key " + secret)
+	if strings.Contains(redacted, secret) || !strings.Contains(redacted, "[REDACTED]") {
+		t.Fatalf("redacted = %q", redacted)
+	}
+}
+
 func TestConfigSchemaValidatesTopLevel(t *testing.T) {
 	schema := New().ConfigSchema
 	cfg, err := plugin.ValidateConfig(schema, map[string]any{
