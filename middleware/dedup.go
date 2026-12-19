@@ -11,7 +11,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
-const dedupClaimValue = "1"
+// middlewareClaimValue 是 Dedup/Cooldown 原子占用键的固定值。
+const middlewareClaimValue = "1"
 
 // DedupOption 配置 Dedup。
 type DedupOption func(*dedupConfig)
@@ -77,10 +78,10 @@ func Dedup(store state.Store, ttl time.Duration, opts ...DedupOption) engine.Mid
 				return fmt.Errorf("middleware: dedup: %w", err)
 			}
 
-			claimed, err := claimDedup(ctx, store, cfg.namespace, key, ttl)
+			claimed, err := claimOnce(ctx, store, cfg.namespace, key, ttl)
 			if err != nil {
 				if claimed {
-					releaseDedupClaim(ctx, store, cfg.namespace, key)
+					releaseClaim(ctx, store, cfg.namespace, key)
 				}
 				return fmt.Errorf("middleware: dedup: %w", err)
 			}
@@ -88,7 +89,7 @@ func Dedup(store state.Store, ttl time.Duration, opts ...DedupOption) engine.Mid
 				return skipDuplicate(c, cfg.reply)
 			}
 			if err := ctx.Err(); err != nil {
-				releaseDedupClaim(ctx, store, cfg.namespace, key)
+				releaseClaim(ctx, store, cfg.namespace, key)
 				return fmt.Errorf("middleware: dedup: %w", err)
 			}
 			return next(c)
@@ -103,14 +104,14 @@ func skipDuplicate(c *engine.Context, reply string) error {
 	return c.Reply(event.Segment{Type: event.SegmentText, Text: reply})
 }
 
-// claimDedup 原子占用 handler+事件键。
+// claimOnce 原子占用 middleware 幂等/冷却键（Dedup/Cooldown 共用）。
 //
 // 实现 state.TTLCAS 的后端走原子 CAS+TTL；未实现的自定义 Store 退化为
 // CAS(old=nil) put-if-absent 加补 TTL：占用本身仍是跨实例原子的，且不会
 // 像 Get+Put 那样出现两个赢家。claim 键在占用期间不会再被其他调用方改写，
 // 因此成功后直接 Put 刷新 TTL，无需再做一次校验 Get。
-func claimDedup(ctx context.Context, store state.Store, namespace, key string, ttl time.Duration) (bool, error) {
-	value := []byte(dedupClaimValue)
+func claimOnce(ctx context.Context, store state.Store, namespace, key string, ttl time.Duration) (bool, error) {
+	value := []byte(middlewareClaimValue)
 	if ext, ok := store.(state.TTLCAS); ok {
 		return ext.CASWithTTL(ctx, namespace, key, nil, value, ttl)
 	}
@@ -127,10 +128,10 @@ func claimDedup(ctx context.Context, store state.Store, namespace, key string, t
 	return true, nil
 }
 
-// releaseDedupClaim 在 claim 成功但后续 TTL/取消失败时尽力回收本次占用，
+// releaseClaim 在 claim 成功但后续 TTL/取消失败时尽力回收本次占用，
 // 避免留下不带 TTL 的陈旧键永久阻断重试。使用 WithoutCancel 保证取消路径
 // 也能完成清理；清理失败只保留原始错误并等待 TTL 自然过期。
-func releaseDedupClaim(ctx context.Context, store state.Store, namespace, key string) {
+func releaseClaim(ctx context.Context, store state.Store, namespace, key string) {
 	cleanupCtx := context.WithoutCancel(ctx)
-	_, _ = state.DeleteIf(cleanupCtx, store, namespace, key, []byte(dedupClaimValue))
+	_, _ = state.DeleteIf(cleanupCtx, store, namespace, key, []byte(middlewareClaimValue))
 }

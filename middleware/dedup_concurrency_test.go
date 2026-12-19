@@ -119,7 +119,7 @@ func newMiddlewareRedisStore(t *testing.T) state.Store {
 	t.Helper()
 	raw := os.Getenv("REDIS_URL")
 	if raw == "" {
-		t.Skip("REDIS_URL not set; skipping Redis middleware dedup integration test")
+		t.Skip("REDIS_URL not set; skipping Redis middleware integration test")
 	}
 	opt, err := redis.ParseURL(raw)
 	if err != nil {
