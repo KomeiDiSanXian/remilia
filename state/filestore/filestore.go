@@ -60,6 +60,9 @@ type Store struct {
 	now func() time.Time
 	// hook 是测试故障/崩溃注入点；生产为 nil。
 	hook func(op string) error
+	// replaceHook/replaceRename 是 ReplaceScope 的测试故障注入点；生产为 nil。
+	replaceHook   func(op string) error
+	replaceRename func(oldPath, newPath string) error
 }
 
 type namespace struct {
@@ -86,6 +89,11 @@ func Open(cfg Config) (*Store, error) {
 	}
 	if cfg.MaxEntries < 0 {
 		return nil, errors.New("filestore: MaxEntries must be >= 0")
+	}
+	// 崩溃可能发生在 ReplaceScope 的激活/清理窗口；必须在创建目标目录前
+	// 按 journal 恢复到一致状态，避免空目录掩盖“旧目标应恢复”的状态。
+	if err := recoverReplaceJournal(cfg.Dir); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("filestore: mkdir: %w", err)

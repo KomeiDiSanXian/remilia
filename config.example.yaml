@@ -314,6 +314,20 @@ state:
   # dir: data/v2/state         # file 后端默认按账号 state_dir
   # addr: 127.0.0.1:6379    # redis 后端；process 模式空值回退 spool/lease，node 模式复用 spool.addr 且必须是共享地址
 
+# 备份、恢复与跨后端状态迁移（#428，详见 docs/04-operations/BACKUP.md；不需要新增配置键）：
+#   remilia backup create --config config.v2.yaml --out backup.rbk --offline [--lease-protected]
+#   remilia backup verify --config config.v2.yaml --archive backup.rbk [--json]
+#   remilia backup restore --config config.v2.yaml --archive backup.rbk --dry-run --offline
+#   remilia backup restore --config config.v2.yaml --archive backup.rbk --overwrite --offline
+#   remilia state migrate --config config.v2.yaml --to-backend sqlite --to-dir data/v2/state-next --offline
+# 备份默认只包含账号状态（state/FSM/scheduler/permission/ACL/plugin state），cache/rebuildable
+# 与本地媒体缓存默认排除，显式 --include-cache / --include-media 才以独立 manifest 条目包含。
+# 加密复用 secrets.encryption（encrypt_backups 默认 true，key 只保留在配置/provider，不写入归档/日志）。
+# 一致性保护使用 ha.lease：活跃租约默认拒绝；--offline 显式离线、--lease-protected 持有租约；
+# 恢复/迁移写入走原子目标（file staging+journal+rename、SQLite 事务、Redis MULTI/EXEC）并核对数量/
+# 校验和/TTL，restore 与 migrate 完成后运行 remilia doctor；restore --overwrite 写入 admin.audit_path
+# 审计（默认 data/admin-audit.jsonl）；对象存储媒体（media.backend: object）不纳入归档。
+
 # 内容寻址媒体缓存（#238 / 对象存储 #432）。
 # backend=local（默认）需要 dir；backend=object 使用共享 S3 兼容对象存储（S3-compatible HTTP API），
 # 本地 dir 可留空且不会自动迁移旧文件。未启用时媒体路径与 v2 既有行为一致。

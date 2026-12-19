@@ -51,6 +51,10 @@ func main() {
 			os.Exit(runDrainCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "plugin":
 			os.Exit(runPluginCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "backup":
+			os.Exit(runBackupCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "state":
+			os.Exit(runStateCommand(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	if err := run(); err != nil {
