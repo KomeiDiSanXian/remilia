@@ -132,7 +132,7 @@ plugins:
 | `command` | `command`（必须在 `exposed_commands` 显式暴露）、`args[]` 模板 | 先检查暴露条目的附加权限（Authorizer，fail closed），再构造合成消息事件交给 `engine.Process`；目标命令的 matcher 权限仍由 Engine/Authorizer 正常检查，无法绕过；重复进入工作流由调用旁路与深度/循环护栏阻止 |
 | `fsm` | `machine`、`state` 模板、可选 `data` 模板 map | 通过 `fsm.Manager` 获取/创建（`Begin`，需在 `machines` 声明或已由其它插件注册）并保存会话状态；`dry_run` 不触碰 FSM |
 | `ai` | `prompt` 模板、可选 `system` 模板、`model`、`max_tokens`、`permission`（默认 `ai.use`）、`reply`（默认 true） | 先按事件发送者执行 `engine.Authorizer`；通过 `Services["ai"]`/可选依赖 `ai` 调用 `workflow.AIService`（`builtin/ai` 实现 `Complete`，复用 Provider 与秘密脱敏）；请求携带账号/会话/规则作用域；离线模式不调用 |
-| `http` | `url` 模板、`method`（默认 GET）、`headers`（值可为模板或 `secret://name` 引用）、`body` 模板、`timeout`、可选 `permission` | 只允许 `https` 或回环 `http`，拒绝 URL 内嵌凭据；响应体与请求体受 `max_http_body_bytes` 限制；使用注入的 `plugin.ServiceHTTPClient`（离线 cassette/拒绝守卫兼容）；请求 context 带账号/会话作用域；错误不包含秘密或响应正文 |
+| `http` | `url` 模板、`method`（默认 GET）、`headers`（值可为模板或 `secret://name` 引用）、`body` 模板、`timeout`、可选 `permission` | 只允许 `https` 或回环 `http`，拒绝 URL 内嵌凭据；响应体与请求体受 `max_http_body_bytes` 限制；优先使用注入的 `plugin.ServiceHTTPClient`（离线 cassette/拒绝守卫兼容，保留调用方重定向策略），未注入时默认客户端对每一跳重定向重新执行 `parseHTTPURL` 端点准入并只允许同源（scheme/host/有效端口一致，拒绝 HTTPS→HTTP 降级与跨源，最多 10 跳），拒绝前清除自定义/秘密头且不把目标 URL 写入错误；请求 context 带账号/会话作用域；错误不包含秘密或响应正文 |
 | `state` | `op`（`set/delete/increment`）、`scope`（`chat` 默认/`account`）、`key` 模板、`set` 的 `value` 模板、`increment` 的 `delta`（默认 1）、可选 `ttl` | 使用版本化键与账号作用域 `state.Store`；键渲染后限制为 `[A-Za-z0-9_.:-]{1,256}` |
 | `egress` | `text` 模板、可选 `kind`（默认 `notice`）、`chat_id`/`user_id` 模板、可选 `permission` | 通过注入的 `Services["egress"]` 发布合成标准 `event.Event`（账号/平台/会话/发送者作用域）；未注入即为动作失败，不静默回退为消息发送 |
 

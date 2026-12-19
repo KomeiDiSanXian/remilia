@@ -58,7 +58,7 @@ secret:<provider>/<name>[@<version>]
 |---|---|---|
 | `env` | 读取同名环境变量 | `NAME@v2` 读取 `NAME_V2`（版本转大写，非字母数字转 `_`）；可选 `NAME_EXPIRES_AT`（RFC3339） |
 | `file` | 读取 `<dir>/<name>` | `name@v2` 读取 `<dir>/name@v2`；末尾 CR/LF 去除；可选同名 `.expires`（RFC3339） |
-| `vault` | `GET <url>/<name>[?version=<version>]`，请求头 `X-Vault-Token` | 响应支持 `{"value":"..."}` 或 Vault KV v2 `data.data.value` / `data.metadata.version` / `expiration_time` |
+| `vault` | `GET <url>/<name>[?version=<version>]`，请求头 `X-Vault-Token` | 响应支持 `{"value":"..."}` 或 Vault KV v2 `data.data.value` / `data.metadata.version` / `expiration_time`；默认客户端拒绝跨源（scheme/host/有效端口变化）与 HTTPS→HTTP 降级重定向，仅允许同源 HTTPS 或回环 HTTP；拒绝前清除请求头，错误只返回固定 `redirect rejected` 分类且不含 token 或 Location；注入的 `HTTPClient` 保留调用方自身重定向策略 |
 
 ### 外部 Provider 契约
 
