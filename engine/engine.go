@@ -393,6 +393,7 @@ func (e *Engine) bindRegistration(m *Matcher) *Matcher {
 	if m.groupKey == "" {
 		m.groupKey = e.group
 	}
+	m.groupBound = m.groupKey != ""
 	m.groupEpoch = e.groupEpoch
 	e.write.Unlock()
 	return m
@@ -807,7 +808,7 @@ func (e *Engine) register(m *Matcher) {
 		e.state.Store(next)
 		return
 	}
-	if m.group == "" {
+	if !m.groupBound && m.groupKey == "" {
 		m.group = e.group
 		m.groupKey = e.groupKey
 		if m.groupKey == "" {
@@ -826,13 +827,11 @@ func (e *Engine) register(m *Matcher) {
 		if st.closed {
 			return
 		}
-		// 显式 .Group() 的生命周期由插件自己负责（如 customcommands 运行期
-		// 命令，见 #280），只受关闭状态约束；Setup 期间绑定的分组还必须
-		// 属于当前生命周期仍有效的代次。
-		if !m.groupExplicit {
-			if _, ok := st.validEpochs[m.groupEpoch]; !ok {
-				return
-			}
+		// #281/#531：所有 matcher（含显式 .Group() 公开标签）都必须属于当前
+		// 生命周期仍有效的注册代次；失败/超时/回滚/关闭后迟到或旧代次的
+		// 注册一律拒绝，不能借助显式分组绕过隔离。
+		if _, ok := st.validEpochs[m.groupEpoch]; !ok {
+			return
 		}
 	}
 	// 注册阶段保持追加写：排序与索引在首次路由时由 ensureIndex 一次性完成。

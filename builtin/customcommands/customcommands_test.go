@@ -526,6 +526,208 @@ func TestReloadCustomCommandsDoesNotDuplicate(t *testing.T) {
 	}
 }
 
+func eventForAccount(account, text string) event.Event {
+	ev := eventFor(text, event.GroupRoleMember)
+	ev.Account = account
+	return ev
+}
+
+func newSharedCustomCommandsHost(t *testing.T, eng *engine.Engine, account, reply string) *plugin.Host {
+	t.Helper()
+	reg := plugin.NewRegistry()
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register customcommands: %v", err)
+	}
+	acc := identity.AccountRef{Tenant: "t", Platform: "p", Account: account}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &acc, Registry: reg, Engine: eng,
+		State:  state.NewMemory(),
+		Config: map[string]map[string]any{"customcommands": {"commands": map[string]any{"greet": reply}}},
+	})
+	if err != nil {
+		t.Fatalf("NewHost %s: %v", account, err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	return h
+}
+
+// TestSharedEngineCustomCommandsHostIsolation531 覆盖 #531：两个账号 Host
+// 共享一个 Engine 并加载同名 customcommands 时，显式分组不能逃逸 Host
+// 命名空间；事件只由所属账号规则回复，Disable/Reload/Stop 互不影响。
+func TestSharedEngineCustomCommandsHostIsolation531(t *testing.T) {
+	eng := engine.New()
+	hA := newSharedCustomCommandsHost(t, eng, "a", "hi A")
+	hB := newSharedCustomCommandsHost(t, eng, "b", "hi B")
+	if err := hA.Start(context.Background()); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := hB.Start(context.Background()); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	em := &emitter{}
+	reply := func(account string) string {
+		return strings.Join(run(t, eng, em, eventForAccount(account, "/greet")), "|")
+	}
+
+	// 公开 MatcherGroup 标签仍为插件名（可观测性/向后兼容）。
+	var groups []string
+	ctx := engine.WithMatchObserver(engine.WithEmitter(context.Background(), em), func(info engine.MatchInfo) {
+		groups = append(groups, info.Group)
+	})
+	em.reset()
+	if err := eng.Process(ctx, eventForAccount("b", "/greet")); err != nil {
+		t.Fatalf("Process B with observer: %v", err)
+	}
+	if len(groups) == 0 {
+		t.Fatal("no matcher matched /greet")
+	}
+	for _, group := range groups {
+		if group != pluginName {
+			t.Fatalf("MatcherGroup = %q, want %q", group, pluginName)
+		}
+	}
+	if got := strings.Join(em.texts, "|"); got != "hi B" {
+		t.Fatalf("account B reply = %q, want hi B", got)
+	}
+	if got := reply("a"); got != "hi A" {
+		t.Fatalf("account A reply = %q, want hi A", got)
+	}
+
+	// 边界：只修改账号 B 的规则，不应影响 A。
+	if err := pluginOf(t, hB).Set(context.Background(), "greet", "hi B2"); err != nil {
+		t.Fatalf("update B greet: %v", err)
+	}
+	if got := reply("b"); got != "hi B2" {
+		t.Fatalf("account B updated reply = %q, want hi B2", got)
+	}
+	if got := reply("a"); got != "hi A" {
+		t.Fatalf("account A reply after B update = %q, want hi A", got)
+	}
+
+	// 停用 A：只移除 A 的 matcher；重复停用幂等，B 不受影响。
+	if err := hA.DisablePlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("DisablePlugin A: %v", err)
+	}
+	if err := hA.DisablePlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("DisablePlugin A second: %v", err)
+	}
+	if got := reply("a"); got != "" {
+		t.Fatalf("disabled A replied: %q", got)
+	}
+	if got := reply("b"); got != "hi B2" {
+		t.Fatalf("disable A affected B: reply = %q, want hi B2", got)
+	}
+
+	// 恢复 A：A 的规则恢复且不重复回复，B 保持不变。
+	if err := hA.EnablePlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("EnablePlugin A: %v", err)
+	}
+	if got := reply("a"); got != "hi A" {
+		t.Fatalf("re-enabled A reply = %q, want hi A", got)
+	}
+	if got := reply("b"); got != "hi B2" {
+		t.Fatalf("enable A affected B: reply = %q, want hi B2", got)
+	}
+
+	// 重载 A：只重建 A 的 matcher，不重复、不影响 B。
+	if err := hA.ReloadPlugin(context.Background(), "customcommands"); err != nil {
+		t.Fatalf("ReloadPlugin A: %v", err)
+	}
+	if got := reply("a"); got != "hi A" {
+		t.Fatalf("reloaded A reply = %q, want hi A", got)
+	}
+	if got := reply("b"); got != "hi B2" {
+		t.Fatalf("reload A affected B: reply = %q, want hi B2", got)
+	}
+
+	// 停止 A（teardown）：只清 A；B 继续工作。
+	if err := hA.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop A: %v", err)
+	}
+	if got := reply("a"); got != "" {
+		t.Fatalf("stopped A replied: %q", got)
+	}
+	if got := reply("b"); got != "hi B2" {
+		t.Fatalf("stop A affected B: reply = %q, want hi B2", got)
+	}
+	if err := hB.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop B: %v", err)
+	}
+	if got := reply("b"); got != "" {
+		t.Fatalf("stopped B replied: %q", got)
+	}
+}
+
+// TestSharedEngineCustomCommandsConcurrentReloadAndDisableIsolation531 覆盖
+// #531 并发矩阵：共享 Engine 上两个账号 Host 并发 Setup、Reload、Disable/
+// Enable，不得串组、误删或产生重复回复（配合 -race 运行）。
+func TestSharedEngineCustomCommandsConcurrentReloadAndDisableIsolation531(t *testing.T) {
+	ctx := context.Background()
+	eng := engine.New()
+	hA := newSharedCustomCommandsHost(t, eng, "a", "hi A")
+	hB := newSharedCustomCommandsHost(t, eng, "b", "hi B")
+
+	startBarrier := make(chan struct{})
+	startErrs := make(chan error, 2)
+	var startWG sync.WaitGroup
+	for _, host := range []*plugin.Host{hA, hB} {
+		startWG.Go(func() {
+			<-startBarrier
+			startErrs <- host.Start(ctx)
+		})
+	}
+	close(startBarrier)
+	startWG.Wait()
+	close(startErrs)
+	for err := range startErrs {
+		if err != nil {
+			t.Fatalf("concurrent Start: %v", err)
+		}
+	}
+
+	barrier := make(chan struct{})
+	const rounds = 20
+	errs := make(chan error, rounds*3)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-barrier
+		for range rounds {
+			if err := hA.ReloadPlugin(ctx, "customcommands"); err != nil {
+				errs <- err
+			}
+		}
+	})
+	wg.Go(func() {
+		<-barrier
+		for range rounds {
+			if err := hB.DisablePlugin(ctx, "customcommands"); err != nil {
+				errs <- err
+			}
+			if err := hB.EnablePlugin(ctx, "customcommands"); err != nil {
+				errs <- err
+			}
+		}
+	})
+	close(barrier)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent lifecycle: %v", err)
+	}
+	if hB.Disabled("customcommands") {
+		if err := hB.EnablePlugin(ctx, "customcommands"); err != nil {
+			t.Fatalf("final EnablePlugin B: %v", err)
+		}
+	}
+	em := &emitter{}
+	if got := strings.Join(run(t, eng, em, eventForAccount("a", "/greet")), "|"); got != "hi A" {
+		t.Fatalf("account A after concurrent lifecycle = %q, want hi A", got)
+	}
+	if got := strings.Join(run(t, eng, em, eventForAccount("b", "/greet")), "|"); got != "hi B" {
+		t.Fatalf("account B after concurrent lifecycle = %q, want hi B", got)
+	}
+}
+
 // TestConcurrentCustomCommandSetIsRaceFree 覆盖 #280：并发 /cmd add 不能
 // 读写 registered 竞态，也不能丢命令（配合 -race 运行）。
 func TestConcurrentCustomCommandSetIsRaceFree(t *testing.T) {

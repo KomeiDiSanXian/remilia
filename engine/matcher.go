@@ -51,9 +51,12 @@ type Matcher struct {
 	group    string
 	// groupKey 是注册状态隔离键；Host 可见分组标签仍是 group。
 	groupKey string
+	// groupBound 表示创建 matcher 时已由 Engine/Host 绑定注册分组键与代次。
+	// 绑定后显式 Group() 只能修改公开标签，不能改写隔离键（#531）。
+	groupBound bool
 	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
 	groupEpoch uint64
-	// groupExplicit 表示调用方通过 Group() 显式指定生命周期分组（#280）。
+	// groupExplicit 表示调用方通过 Group() 显式指定公开分组标签（#280/#531）。
 	groupExplicit bool
 	err           error
 	// once/ttl 在 Handle 之前配置，注册后只读；运行时状态用原子字段。
@@ -129,14 +132,18 @@ func (m *Matcher) Priority(p int) *Matcher {
 	return m
 }
 
-// Group 显式设置分组。
+// Group 显式设置公开分组标签（Context.MatcherGroup() 可见）。
 //
 // 显式分组用于运行期动态注册的 matcher（如 customcommands 的 /cmd add，见
-// #280）：它们不属于某次 Setup 的注册代次，但仍需要在插件停用/重载时随
-// RemoveGroup 一起移除。
+// #280）：它们随插件停用/重载一起清理。注册分组键在 matcher 创建时已由
+// Engine/Host 绑定（#531），这里只能修改公开标签，不能覆盖 groupKey，
+// 否则会逃逸到插件名公共分组并导致共享 Engine 的跨账号劫持/误删。
 func (m *Matcher) Group(group string) *Matcher {
 	m.group = group
-	m.groupKey = group
+	if !m.groupBound {
+		// 独立 Engine（未绑定注册分组）保持原有语义：分组键跟随公开标签。
+		m.groupKey = group
+	}
 	m.groupExplicit = true
 	return m
 }
