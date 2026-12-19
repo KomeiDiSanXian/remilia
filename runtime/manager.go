@@ -31,6 +31,9 @@ type ManagerConfig struct {
 	StandbyPrepare bool
 	// Placement 过滤本节点参与租约竞争的账号（#236）；零值允许所有账号。
 	Placement PlacementPolicy
+	// PlacementWatch 是可选的放置观察/再平衡配置（#430）；默认关闭，
+	// 保持 Reconcile 的既有行为。
+	PlacementWatch PlacementWatchConfig
 	// OnPlacementSkip 在账号被放置策略跳过时调用；Reconcile 每轮都可能重复触发。
 	OnPlacementSkip func(identity.AccountRef, string)
 	// Primitives 是可注入的时间/随机/ID 原语（#441）；零值使用真实实现。
@@ -59,6 +62,15 @@ type AccountManager struct {
 	drainResults map[string]DrainResult
 	// drainStats 是进程生命周期内的 drain/handover 累计指标。
 	drainStats map[string]DrainAccountStats
+
+	// placement watch/rebalance 状态（#430），均由 m.mu 保护。
+	placementWatchRunning  bool
+	placementTrackers      map[string]placementTracker
+	placementLastMove      map[string]time.Time
+	placementMoving        map[string]bool
+	placementLastEval      time.Time
+	placementLastActions   []PlacementAction
+	placementWatchCounters placementWatchCounters
 
 	// afterRenewFailure 仅测试使用：一次续租失败完成 grace 判定后通知（未触发自围栏时）。
 	afterRenewFailure func()
@@ -118,6 +130,11 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 	if cfg.Placement.Capacity < 0 {
 		return nil, errors.New("runtime: placement capacity must be >= 0")
 	}
+	if cfg.PlacementWatch.Enabled {
+		if err := cfg.PlacementWatch.Normalize().Validate(); err != nil {
+			return nil, err
+		}
+	}
 	now := hooks.now
 	if now == nil {
 		if cfg.Primitives.Clock != nil {
@@ -141,6 +158,9 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 		placement:         make(map[string]PlacementStatus),
 		drainResults:      make(map[string]DrainResult),
 		drainStats:        make(map[string]DrainAccountStats),
+		placementTrackers: make(map[string]placementTracker),
+		placementLastMove: make(map[string]time.Time),
+		placementMoving:   make(map[string]bool),
 		afterRenewFailure: hooks.afterRenewFailure,
 	}, nil
 }
@@ -273,22 +293,23 @@ func (m *AccountManager) Placement(accounts []identity.AccountRef) ([]identity.A
 	for key := range m.entries {
 		owned[key] = true
 	}
+	policy := m.cfg.Placement
 	m.mu.Unlock()
 
-	selected, skipped := m.cfg.Placement.Select(accounts, owned)
+	selected, skipped := policy.Select(accounts, owned)
 
 	m.mu.Lock()
 	for _, account := range selected {
 		m.placement[account.Key()] = PlacementStatus{
 			Allowed: true,
-			Labels:  m.cfg.Placement.Labels(account),
+			Labels:  policy.Labels(account),
 		}
 	}
 	for _, skip := range skipped {
 		m.placement[skip.Account.Key()] = PlacementStatus{
 			Allowed: false,
 			Reason:  skip.Reason,
-			Labels:  m.cfg.Placement.Labels(skip.Account),
+			Labels:  policy.Labels(skip.Account),
 		}
 	}
 	m.mu.Unlock()
@@ -641,9 +662,113 @@ func (m *AccountManager) Draining() bool {
 // 已经停止的运行时不会复用；下一次 Reconcile 会重新创建。
 func (m *AccountManager) Resume(account identity.AccountRef) {
 	m.mu.Lock()
-	delete(m.drained, account.Key())
-	delete(m.drainResults, account.Key())
+	key := account.Key()
+	delete(m.drained, key)
+	delete(m.drainResults, key)
+	delete(m.placementTrackers, key)
+	delete(m.placementLastMove, key)
 	m.mu.Unlock()
+}
+
+// Resume 相关哨兵错误（#430）。
+var (
+	// ErrUnknownAccount 表示账号不属于本节点期望配置/状态。
+	ErrUnknownAccount = errors.New("runtime: unknown account")
+	// ErrInvalidTransition 表示当前状态不允许该状态转换（例如对未 drain 的账号 resume）。
+	ErrInvalidTransition = errors.New("runtime: invalid state transition")
+	// ErrPlacementDenied 表示放置策略拒绝账号在本节点恢复。
+	ErrPlacementDenied = errors.New("runtime: placement denied")
+)
+
+// ResumeResult 是一次账号 resume 的结果（#430）。
+type ResumeResult struct {
+	Account identity.AccountRef `json:"account"`
+	Phase   DrainPhase          `json:"phase"`
+	Owned   bool                `json:"owned"`
+	Epoch   uint64              `json:"epoch,omitempty"`
+	Allowed bool                `json:"allowed"`
+	Reason  string              `json:"reason,omitempty"`
+	Resumed bool                `json:"resumed"`
+}
+
+// ResumeAccount 执行受校验的 per-account resume 状态转换（#430）。
+//
+// 仅允许对“本节点期望配置中、当前处于 drained 状态（无活动租约/运行时）”的账号
+// 恢复：校验放置策略与容量后清除 drained 标记并立即尝试重新获取租约；执行
+// 过程中其他账号不受影响。错误分类：
+//   - ErrInvalidAccountRef：账号 key 非法；
+//   - ErrUnknownAccount：账号不在本节点期望列表中；
+//   - ErrInvalidTransition：账号未被 drain（仍在运行/正在 draining）；
+//   - ErrPlacementDenied：放置策略或容量拒绝；
+//   - ErrClosed：管理器已关闭。
+func (m *AccountManager) ResumeAccount(ctx context.Context, account identity.AccountRef) (ResumeResult, error) {
+	if err := account.Validate(); err != nil {
+		return ResumeResult{Account: account}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := account.Key()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ResumeResult{Account: account}, ErrClosed
+	}
+	if _, desired := m.desired[key]; !desired {
+		m.mu.Unlock()
+		return ResumeResult{Account: account}, fmt.Errorf("%w: %s", ErrUnknownAccount, key)
+	}
+	if entry := m.entries[key]; entry != nil {
+		phase := entry.phase
+		if phase == "" {
+			phase = DrainPhaseRunning
+		}
+		m.mu.Unlock()
+		return ResumeResult{Account: account, Phase: phase}, fmt.Errorf("%w: account %s is %s (not drained)", ErrInvalidTransition, key, phase)
+	}
+	if !m.drained[key] {
+		m.mu.Unlock()
+		return ResumeResult{Account: account}, fmt.Errorf("%w: account %s is not drained", ErrInvalidTransition, key)
+	}
+	decision := m.cfg.Placement.Decide(account)
+	if !decision.Allowed {
+		m.mu.Unlock()
+		return ResumeResult{Account: account, Allowed: false, Reason: decision.Reason},
+			fmt.Errorf("%w: %s: %s", ErrPlacementDenied, key, decision.Reason)
+	}
+	if m.cfg.Placement.Capacity > 0 && len(m.entries) >= m.cfg.Placement.Capacity {
+		m.mu.Unlock()
+		return ResumeResult{Account: account, Allowed: false, Reason: PlacementReasonCapacity},
+			fmt.Errorf("%w: %s: %s", ErrPlacementDenied, key, PlacementReasonCapacity)
+	}
+	delete(m.drained, key)
+	delete(m.drainResults, key)
+	delete(m.placementTrackers, key)
+	delete(m.placementLastMove, key)
+	m.mu.Unlock()
+
+	if err := m.startOne(ctx, account); err != nil {
+		// 重新占位 drained，允许调用方修复后重试，避免静默重新参与竞争。
+		m.mu.Lock()
+		m.drained[key] = true
+		m.mu.Unlock()
+		return ResumeResult{Account: account, Allowed: true}, err
+	}
+
+	res := ResumeResult{Account: account, Allowed: true, Resumed: true, Phase: DrainPhaseRunning}
+	m.mu.Lock()
+	if entry := m.entries[key]; entry != nil {
+		phase := entry.phase
+		if phase == "" {
+			phase = DrainPhaseRunning
+		}
+		res.Owned = true
+		res.Phase = phase
+		res.Epoch = entry.lease.Epoch
+	}
+	m.mu.Unlock()
+	return res, nil
 }
 
 // DrainAccountStats 是单个账号的 drain/handover 累计指标（#236）。
@@ -816,6 +941,7 @@ func (m *AccountManager) Status() []AccountStatus {
 	maps.Copy(placement, m.placement)
 	results := make(map[string]DrainResult, len(m.drainResults))
 	maps.Copy(results, m.drainResults)
+	policy := m.cfg.Placement
 	m.mu.Unlock()
 
 	out := make([]AccountStatus, 0, len(desired))
@@ -825,7 +951,7 @@ func (m *AccountManager) Status() []AccountStatus {
 		if status, ok := placement[key]; ok {
 			st.Placement = status
 		} else {
-			st.Placement = m.cfg.Placement.Status(account)
+			st.Placement = policy.Status(account)
 		}
 		if e, ok := owned[key]; ok {
 			st.Owned = true

@@ -66,6 +66,7 @@ nav:
       - 启动前自检（doctor）: 02-user-guides/DOCTOR.md
       - 管理 API: 02-user-guides/API_SERVER.md
       - 写 API 与 RBAC: 02-user-guides/WRITE_API.md
+      - 只读控制面、SSE 与 remilia top: 04-operations/TOP_TUI.md
       - 配置热加载与日志: 02-user-guides/CONFIG_RELOAD.md
       - 可观测性（tracing/pprof/coredump）: 02-user-guides/OBSERVABILITY.md
       - 配置参考: 02-user-guides/CONFIGURATION_QUICKREF.md

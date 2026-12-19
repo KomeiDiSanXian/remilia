@@ -281,7 +281,7 @@ func (s *Server) handlePluginHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, pluginHealthResponse{
 		Node:        s.cfg.Node,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 		Plugins:     entries,
 	})
 }

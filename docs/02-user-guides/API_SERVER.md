@@ -5,8 +5,11 @@
 v2 的 admin 提供只读视图：查看账号/租约/分片、健康与 Prometheus 指标。
 自 #187 起，同一 listener 还提供受 RBAC 保护的运维写端点（插件 reload/enable/disable、
 FSM 取消、任务 run/cancel、账号 drain、owner-only 配置热重载）；#452 新增 owner-only
-的持久化配置写入 `PUT /api/v1/config` 以及审计查询。
-端点细节、幂等与审计语义见 [v2 写 API 与 RBAC](WRITE_API.md)。
+的持久化配置写入 `PUT /api/v1/config` 以及审计查询；#430 新增统一分页只读端点、
+受鉴权 SSE 事件/日志流、per-account resume、节点级 drain-all、placement
+watch/rebalance/reload，以及 `remilia top` 只读终端与 `--json` 快照。
+端点细节、幂等与审计语义见 [v2 写 API 与 RBAC](WRITE_API.md)；
+只读 API 契约、TUI 与 SSE 见 [只读控制面、SSE 与 remilia top](../04-operations/TOP_TUI.md)。
 
 ## 启用
 
@@ -41,7 +44,13 @@ admin:
 | GET | `/api/v1/media` | viewer | 媒体缓存容量/命中/错误/GC/上传/入站统计与后端健康（#432）；后端降级仍返回 200 且 `health: "error"` |
 | GET | `/api/v1/doctor` | operator | 启动前自检报告（离线安全子集）；含目录探针与本地 state 打开，存在 `fail` 时返回 503 |
 | GET | `/api/v1/logs` | viewer | 审计查询（`actor`/`action`/`result`/`since`/`until`/`limit`） |
+| GET | `/api/v1/plugins`、`/api/v1/jobs`、`/api/v1/fsm`、`/api/v1/spool`、`/api/v1/dlq`、`/api/v1/egress`、`/api/v1/media/entries`、`/api/v1/identity`、`/api/v1/placement` | viewer | #430 统一分页只读端点：`schema_version: 1`、`limit` 1–200（默认 50）、不透明 `cursor`、稳定排序/脱敏；详见 [TOP_TUI.md](../04-operations/TOP_TUI.md) |
+| GET | `/api/v1/events` | viewer | #430 SSE 控制事件/日志流（`types=control,log`、`tail=0..100`）；有界订阅/背压/取消清理/脱敏 |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 触发账号 drain（#236）；200/409/408/500 |
+| POST | `/api/v1/accounts/{tenant}/{platform}/{account}/resume` | operator | #430 恢复本节点已 drain 账号；404 未知账号/409 非法转换或放置拒绝/400 参数非法 |
+| POST | `/api/v1/accounts/drain-all` | operator | #430 节点级 drain 本节点持有账号；结果逐账号返回 |
+| POST | `/api/v1/placement/rebalance` | operator | #430 评估/执行 placement 再平衡；默认 `dry_run=true` |
+| POST | `/api/v1/placement/reload` | owner | #430 从最新已接受配置重载 placement 策略 |
 | POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
 | POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消 FSM 会话 |
 | POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
@@ -98,6 +107,22 @@ curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
   http://127.0.0.1:8090/api/v1/config
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
   "http://127.0.0.1:8090/api/v1/logs?action=plugin.disable&limit=20"
+# #430 只读分页 / SSE / TUI
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
+  "http://127.0.0.1:8090/api/v1/spool?limit=50"
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
+  "http://127.0.0.1:8090/api/v1/placement?owned=true"
+curl -N -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
+  "http://127.0.0.1:8090/api/v1/events?types=control,log&tail=20"
+remilia top --json --config config.v2.yaml > top.json
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  http://127.0.0.1:8090/api/v1/accounts/default/onebot/10001/resume
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  http://127.0.0.1:8090/api/v1/accounts/drain-all
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  http://127.0.0.1:8090/api/v1/placement/reload
 ```
 
 Windows PowerShell：
@@ -140,15 +165,27 @@ Invoke-RestMethod -Method Post -Headers @{
 - `remilia_v2_accounts_draining` / `remilia_v2_drain_duration_seconds`
 - `remilia_v2_handover_total{result}`
 - `remilia_v2_build_info{node,version,distribution_version,framework_version,commit}`
+- #430 追加（低基数，label 仅 `node` 或 `node`+固定枚举）：
+  `remilia_v2_admin_sse_subscribers`、`remilia_v2_admin_sse_events_published_total`、
+  `remilia_v2_admin_sse_events_dropped_total`、
+  `remilia_v2_placement_watch_enabled`、`remilia_v2_placement_watch_running`、
+  `remilia_v2_placement_watch_evaluations_total`、
+  `remilia_v2_placement_watch_moves_total{result}`、
+  `remilia_v2_placement_watch_move_errors_total`、
+  `remilia_v2_placement_watch_backend_errors_total`、
+  `remilia_v2_placement_watch_skipped_total{reason}`
 
 label 为 `node/tenant/platform/account`（按指标而定）。`version` 与 `distribution_version`
-保持一致，保留旧 label 以免破坏已有面板。
+保持一致，保留旧 label 以免破坏已有面板。指标名/label/语义为稳定契约：只增不改；
+#430 新 JSON 端点使用 `schema_version: 1`，字段只增不删不改类型。字段与指标稳定性
+完整说明见 [只读控制面、SSE 与 remilia top](../04-operations/TOP_TUI.md)。
 
 ## 相关
 
 - [v2 快速开始](../v2/getting-started.md)
 - [v2 运维与故障排查](V2_TROUBLESHOOTING.md)
 - [v2 写 API 与 RBAC](WRITE_API.md)（含 headless-first GUI 决策）
+- [只读控制面、SSE 与 remilia top](../04-operations/TOP_TUI.md)
 - [v2 配置热加载与日志配置](CONFIG_RELOAD.md)
 - [账号 drain 与滚动升级](../04-operations/DRAIN.md)
 - [v2 启动前自检（doctor）](DOCTOR.md)

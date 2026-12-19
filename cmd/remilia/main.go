@@ -38,6 +38,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/secret"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
+	"sort"
 )
 
 func main() {
@@ -49,6 +50,12 @@ func main() {
 			os.Exit(runDoctorCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "drain":
 			os.Exit(runDrainCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "drain-all":
+			os.Exit(runDrainAllCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "resume":
+			os.Exit(runResumeCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "top":
+			os.Exit(runTopCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "plugin":
 			os.Exit(runPluginCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "backup":
@@ -604,6 +611,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		NewRuntime:     factory,
 		OnError:        func(err error) { log.Printf("[manager] %v", err) },
 		Placement:      cfg.PlacementPolicy(),
+		PlacementWatch: cfg.PlacementWatch(),
 		OnPlacementSkip: func(account identity.AccountRef, reason string) {
 			// Reconcile 每 2s 运行一次；只在原因变化时打日志，避免刷屏。
 			placementMu.Lock()
@@ -678,6 +686,8 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			Accounts:                 mgr.Status,
 			Drains:                   mgr.DrainMetrics,
 			Drain:                    mgr.Drain,
+			DrainAll:                 mgr.DrainAll,
+			Resume:                   mgr.ResumeAccount,
 			DrainTimeout:             30 * time.Second,
 			AuditStore:               auditStore,
 			Idempotency:              idempotency,
@@ -688,6 +698,20 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			JobStatus:                nodeAdmin.JobStatus,
 			JobHistory:               nodeAdmin.JobHistory,
 			JobMetrics:               nodeAdmin.JobMetrics,
+			JobListAll:               nodeAdmin.JobsAll,
+			FSMList:                  nodeAdmin.FSMList,
+			PluginInventory:          pluginInventoryFunc(nodeHost, nodeAdmin),
+			DLQList:                  dlqListFunc(egressDispatcher),
+			MediaEntries:             mediaEntriesFunc(mediaCache),
+			IdentityEnabled:          identityEnabledFunc(identityManager),
+			IdentityList:             identityListFunc(identityManager),
+			PlacementReport:          placementReportFunc(mgr),
+			PlacementRebalance:       placementRebalanceFunc(mgr),
+			PlacementReload:          placementReloadFunc(reloader, mgr),
+			LogSource:                logs,
+			SSEMaxSubscribers:        cfg.Admin.SSEMaxSubscribers,
+			SSESubscriberBuffer:      cfg.Admin.SSESubscriberBuffer,
+			SSEHeartbeat:             duration(cfg.Admin.SSEHeartbeat),
 			ConfigReload:             reloader.ReloadNow,
 			ConfigWrite:              reloader.WriteConfig,
 			Ready:                    readyFunc(mgr),
@@ -712,6 +736,16 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			return err
 		}
 		log.Printf("[remilia] admin listening on %s", admin.Addr())
+	}
+	var placementWatchDone chan struct{}
+	if cfg.Placement.Watch.Enabled {
+		placementWatchDone = make(chan struct{})
+		go func() {
+			defer close(placementWatchDone)
+			if err := mgr.RunPlacementWatch(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, runtime.ErrClosed) {
+				log.Printf("[placement] watch: %v", err)
+			}
+		}()
 	}
 	var pprofSrv *control.PProfServer
 	if cfg.Observability.PProf.Enabled && !pprofOnAdmin {
@@ -768,6 +802,9 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if err := pprofSrv.Stop(stopCtx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("[remilia] pprof stop: %v", err)
 		}
+	}
+	if placementWatchDone != nil {
+		<-placementWatchDone
 	}
 	if err := mgr.Stop(stopCtx); err != nil {
 		return fmt.Errorf("stop: %w", err)
@@ -912,6 +949,138 @@ func connectorStatsFunc(mgr *runtime.AccountManager) func() []connector.Stats {
 			out = append(out, st.Connectors...)
 		}
 		return out
+	}
+}
+
+// pluginInventoryFunc 汇总节点级与账号级 Host 的插件清单（#430）。
+func pluginInventoryFunc(nodeHost *plugin.Host, nodeAdmin *app.Admin) func() []control.PluginInventoryEntry {
+	return func() []control.PluginInventoryEntry {
+		out := make([]control.PluginInventoryEntry, 0)
+		if nodeHost != nil {
+			for _, item := range nodeHost.Inventory() {
+				out = append(out, control.PluginInventoryEntry{
+					Plugin: item.Name, Scope: string(item.Scope), Account: item.Account,
+					Version: item.Version, Enabled: item.Enabled, Loaded: item.Loaded,
+					Generation: uint64(item.Generation),
+				})
+			}
+		}
+		if nodeAdmin != nil {
+			out = append(out, nodeAdmin.PluginInventory()...)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Scope != out[j].Scope {
+				return out[i].Scope < out[j].Scope
+			}
+			if out[i].Plugin != out[j].Plugin {
+				return out[i].Plugin < out[j].Plugin
+			}
+			return out[i].Account < out[j].Account
+		})
+		return out
+	}
+}
+
+// dlqListFunc 把 egress DLQ 读取适配为只读控制面回调（不返回原始 body）。
+func dlqListFunc(dispatcher *egress.Dispatcher) func(context.Context, string) ([]egress.DLQRecord, error) {
+	if dispatcher == nil {
+		return nil
+	}
+	return func(ctx context.Context, subscription string) ([]egress.DLQRecord, error) {
+		dlq := dispatcher.DLQ()
+		if dlq == nil {
+			return nil, nil
+		}
+		names := make([]string, 0)
+		if subscription != "" {
+			names = append(names, subscription)
+		} else {
+			set := make(map[string]struct{})
+			for _, stat := range dispatcher.Stats() {
+				if stat.Name == "" {
+					continue
+				}
+				if _, ok := set[stat.Name]; ok {
+					continue
+				}
+				set[stat.Name] = struct{}{}
+				names = append(names, stat.Name)
+			}
+			sort.Strings(names)
+		}
+		out := make([]egress.DLQRecord, 0)
+		for _, name := range names {
+			records, err := dlq.List(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, records...)
+		}
+		return out, nil
+	}
+}
+
+func mediaEntriesFunc(cache *media.Cache) func() []media.Entry {
+	if cache == nil {
+		return nil
+	}
+	return cache.EntrySnapshot
+}
+
+func identityEnabledFunc(manager identity.Manager) func() bool {
+	if manager == nil {
+		return nil
+	}
+	return manager.Enabled
+}
+
+func identityListFunc(manager identity.Manager) func(context.Context, string) ([]identity.User, error) {
+	if manager == nil {
+		return nil
+	}
+	return func(ctx context.Context, tenant string) ([]identity.User, error) {
+		return manager.Graph(tenant).List(ctx, tenant, 0)
+	}
+}
+
+func placementReportFunc(mgr *runtime.AccountManager) func() runtime.PlacementReport {
+	if mgr == nil {
+		return nil
+	}
+	return mgr.PlacementReport
+}
+
+func placementRebalanceFunc(mgr *runtime.AccountManager) func(context.Context, bool) (runtime.PlacementRebalanceResult, error) {
+	if mgr == nil {
+		return nil
+	}
+	return mgr.RebalancePlacement
+}
+
+// placementReloadFunc 从配置监听器当前已接受的配置重新加载 placement 策略（#430）。
+func placementReloadFunc(reloader *configReloader, mgr *runtime.AccountManager) func(context.Context) (runtime.PlacementPolicy, error) {
+	if mgr == nil {
+		return nil
+	}
+	return func(ctx context.Context) (runtime.PlacementPolicy, error) {
+		if err := ctx.Err(); err != nil {
+			return runtime.PlacementPolicy{}, err
+		}
+		var policy runtime.PlacementPolicy
+		if reloader != nil {
+			cfg := reloader.CurrentConfig()
+			if cfg != nil {
+				policy = cfg.PlacementPolicy()
+			} else {
+				return runtime.PlacementPolicy{}, control.Internalf("configuration snapshot is unavailable")
+			}
+		} else {
+			return runtime.PlacementPolicy{}, control.Internalf("configuration reloader is unavailable")
+		}
+		if err := mgr.UpdatePlacementPolicy(policy); err != nil {
+			return runtime.PlacementPolicy{}, control.Conflictf("placement policy rejected: %v", err)
+		}
+		return policy, nil
 	}
 }
 

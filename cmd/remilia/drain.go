@@ -19,11 +19,12 @@ import (
 
 // drainOptions 是 remilia drain 的命令行参数。
 type drainOptions struct {
-	ConfigPath string
-	Account    string
-	Admin      string
-	Token      string
-	Timeout    time.Duration
+	ConfigPath     string
+	Account        string
+	Admin          string
+	Token          string
+	IdempotencyKey string
+	Timeout        time.Duration
 }
 
 // parseDrainArgs 解析 remilia drain 的参数；helper 单独抽出便于测试。
@@ -35,9 +36,10 @@ func parseDrainArgs(args []string, stderr io.Writer) (drainOptions, error) {
 	fs.StringVar(&opts.Account, "account", "", "account to drain: tenant/platform/account")
 	fs.StringVar(&opts.Admin, "admin", "", "override admin listen address (host:port)")
 	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: admin.token or first operator/owner token)")
+	fs.StringVar(&opts.IdempotencyKey, "idempotency-key", "", "optional Idempotency-Key header for safe retries")
 	fs.DurationVar(&opts.Timeout, "timeout", 30*time.Second, "drain timeout")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: remilia drain --account tenant/platform/account [--config path] [--admin host:port] [--token token] [--timeout 30s]")
+		fmt.Fprintln(stderr, "usage: remilia drain --account tenant/platform/account [--config path] [--admin host:port] [--token token] [--idempotency-key key] [--timeout 30s]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -106,6 +108,9 @@ func runDrainCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if opts.IdempotencyKey != "" {
+		req.Header.Set(control.HeaderIdempotencyKey, opts.IdempotencyKey)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

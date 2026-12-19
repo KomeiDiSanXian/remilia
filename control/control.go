@@ -59,6 +59,10 @@ type Config struct {
 	Drains func() runtime.DrainMetrics
 	// Drain 可选；非 nil 时提供 POST /api/v1/accounts/{tenant}/{platform}/{account}/drain。
 	Drain func(context.Context, identity.AccountRef) (runtime.DrainResult, error)
+	// DrainAll 可选；非 nil 时提供 POST /api/v1/accounts/drain-all（#430）。
+	DrainAll func(context.Context) ([]runtime.DrainResult, error)
+	// Resume 可选；非 nil 时提供 POST /api/v1/accounts/{tenant}/{platform}/{account}/resume（#430）。
+	Resume func(context.Context, identity.AccountRef) (runtime.ResumeResult, error)
 	// DrainTimeout 是单个 drain 请求的上限，默认 30s。
 	DrainTimeout time.Duration
 	// Audit 可选；写操作审计回调，用于把记录转发到外部 sink。
@@ -81,6 +85,33 @@ type Config struct {
 	JobHistory func(context.Context, JobRef, int) ([]JobRecord, error)
 	// JobMetrics 可选；返回 scheduler/job 累计指标快照（#431）。
 	JobMetrics func() []JobMetric
+	// JobListAll 可选；返回跨账号作业列表（GET /api/v1/jobs，#430）。
+	JobListAll func(context.Context) ([]JobListEntry, error)
+	// FSMList 可选；返回跨账号活动 FSM 会话（GET /api/v1/fsm，#430）。
+	FSMList func(context.Context) ([]FSMSessionEntry, error)
+	// PluginInventory 可选；返回插件清单，用于 GET /api/v1/plugins 与健康合并（#430）。
+	PluginInventory func() []PluginInventoryEntry
+	// DLQList 可选；返回 egress 死信摘要记录（不暴露原始 body，#430）。
+	DLQList func(context.Context, string) ([]egress.DLQRecord, error)
+	// MediaEntries 可选；返回媒体缓存条目元数据快照（#430）。
+	MediaEntries func() []media.Entry
+	// IdentityEnabled/IdentityList 可选；暴露跨平台身份图只读视图（#430）。
+	IdentityEnabled func() bool
+	IdentityList    func(context.Context, string) ([]identity.User, error)
+	// PlacementReport 可选；返回 placement 策略/watch 状态（#430）。
+	PlacementReport func() runtime.PlacementReport
+	// PlacementRebalance 可选；执行或 dry-run 一次 placement 再平衡（#430）。
+	PlacementRebalance func(context.Context, bool) (runtime.PlacementRebalanceResult, error)
+	// PlacementReload 可选；从最新已接受配置重新加载 placement 策略（owner，#430）。
+	PlacementReload func(context.Context) (runtime.PlacementPolicy, error)
+	// LogSource 可选；为 SSE 日志流提供日志尾读与订阅（#430）。
+	LogSource LogSource
+	// SSEMaxSubscribers/SSESubscriberBuffer/SSEHeartbeat 控制 SSE 有界订阅（#430）。
+	SSEMaxSubscribers   int
+	SSESubscriberBuffer int
+	SSEHeartbeat        time.Duration
+	// Now 可选时钟注入（测试确定性用）；默认 time.Now。
+	Now func() time.Time
 	// ConfigReload 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/reload。
 	ConfigReload func(context.Context) (ConfigReloadResult, error)
 	// ConfigWrite 可选；非 nil 时提供 owner-only 的 PUT /api/v1/config。
@@ -129,6 +160,11 @@ type Server struct {
 	registry *prometheus.Registry
 	started  time.Time
 	tokens   []TokenRule
+	now      func() time.Time
+
+	events   *sseBroker
+	stopCh   chan struct{}
+	stopOnce sync.Once
 
 	keyMu    sync.Mutex
 	keyLocks map[string]*keyLock
@@ -164,6 +200,24 @@ func New(cfg Config) (*Server, error) {
 	if cfg.PluginMetricTimeout > 30*time.Second {
 		cfg.PluginMetricTimeout = 30 * time.Second
 	}
+	if cfg.SSEMaxSubscribers <= 0 {
+		cfg.SSEMaxSubscribers = defaultSSEMaxSubscribers
+	}
+	if cfg.SSEMaxSubscribers > maxSSEMaxSubscribers {
+		cfg.SSEMaxSubscribers = maxSSEMaxSubscribers
+	}
+	if cfg.SSESubscriberBuffer <= 0 {
+		cfg.SSESubscriberBuffer = defaultSSESubscriberBuf
+	}
+	if cfg.SSESubscriberBuffer > maxSSESubscriberBuf {
+		cfg.SSESubscriberBuffer = maxSSESubscriberBuf
+	}
+	if cfg.SSEHeartbeat <= 0 {
+		cfg.SSEHeartbeat = defaultSSEHeartbeat
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	tokens, err := normalizeTokenRules(cfg.Token, cfg.Tokens)
 	if err != nil {
 		return nil, err
@@ -197,7 +251,11 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 	}
-	s := &Server{cfg: cfg, registry: registry, started: time.Now(), tokens: tokens, keyLocks: make(map[string]*keyLock)}
+	s := &Server{
+		cfg: cfg, registry: registry, started: cfg.Now().UTC(), tokens: tokens, now: cfg.Now,
+		events: newSSEBroker(cfg.SSEMaxSubscribers, cfg.SSESubscriberBuffer),
+		stopCh: make(chan struct{}), keyLocks: make(map[string]*keyLock),
+	}
 	collector := newAccountCollector(cfg.Node, cfg.Version, cfg.DistributionVersion, cfg.FrameworkVersion, cfg.Commit, cfg.Accounts, cfg.Drains)
 	if err := registry.Register(collector); err != nil {
 		if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
@@ -233,6 +291,9 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 	}
+	if err := registerOpsMetrics(registry, newOpsMetricsCollector(cfg.Node, s.events, cfg.PlacementReport)); err != nil {
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -241,6 +302,19 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
 	mux.HandleFunc("GET /api/v1/shards", s.handleShards)
 	mux.HandleFunc("GET /api/v1/media", s.handleMedia)
+	// #430：统一分页只读端点；现有端点保持不变。
+	mux.HandleFunc("GET /api/v1/plugins", s.handlePluginList)
+	mux.HandleFunc("GET /api/v1/jobs", s.handleJobList)
+	mux.HandleFunc("GET /api/v1/fsm", s.handleFSMList)
+	mux.HandleFunc("GET /api/v1/spool", s.handleSpoolList)
+	mux.HandleFunc("GET /api/v1/dlq", s.handleDLQList)
+	mux.HandleFunc("GET /api/v1/egress", s.handleEgressList)
+	mux.HandleFunc("GET /api/v1/media/entries", s.handleMediaEntries)
+	mux.HandleFunc("GET /api/v1/identity", s.handleIdentityList)
+	mux.HandleFunc("GET /api/v1/placement", s.handlePlacementList)
+	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+	mux.HandleFunc("POST /api/v1/placement/rebalance", s.handlePlacementRebalance)
+	mux.HandleFunc("POST /api/v1/placement/reload", s.handlePlacementReload)
 	if cfg.ConnectorStats != nil {
 		mux.HandleFunc("GET /api/v1/connectors", s.handleConnectors)
 	}
@@ -248,6 +322,12 @@ func New(cfg Config) (*Server, error) {
 	// 转义 '/' 在某些代理上被重新解码的问题（#236）。
 	if cfg.Drain != nil {
 		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/drain", s.handleDrain)
+	}
+	if cfg.DrainAll != nil {
+		mux.HandleFunc("POST /api/v1/accounts/drain-all", s.handleDrainAll)
+	}
+	if cfg.Resume != nil {
+		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/resume", s.handleResume)
 	}
 	if cfg.Plugins != nil {
 		mux.HandleFunc("POST /api/v1/plugins/{name}/reload", s.pluginHandler(PluginReload))
@@ -374,6 +454,22 @@ func (w *redactResponseWriter) Write(p []byte) (int, error) {
 
 func (w *redactResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// Flush 透传 http.Flusher，使 SSE 流式响应可在脱敏包装下正常刷新（#430）。
+func (w *redactResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// FlushError 让 http.NewResponseController 在底层不支持 Flush 时返回 ErrNotSupported。
+func (w *redactResponseWriter) FlushError() error {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+		return nil
+	}
+	return http.ErrNotSupported
+}
+
 // Start 监听端口并在后台服务。
 func (s *Server) Start() error {
 	s.mu.Lock()
@@ -404,6 +500,12 @@ func (s *Server) Addr() string {
 
 // Stop 优雅关闭。
 func (s *Server) Stop(ctx context.Context) error {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		if s.events != nil {
+			s.events.close()
+		}
+	})
 	s.mu.Lock()
 	ln := s.ln
 	s.ln = nil
@@ -539,7 +641,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		Node:        s.cfg.Node,
 		Enabled:     s.cfg.MediaStats != nil || s.cfg.MediaHealth != nil,
 		Health:      "disabled",
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 	}
 	if s.cfg.MediaStats != nil {
 		resp.Stats = s.cfg.MediaStats()
@@ -595,7 +697,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, accountsResponse{
 		Node:        s.cfg.Node,
 		Version:     s.cfg.Version,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 		Accounts:    accounts,
 	})
 }
@@ -622,7 +724,7 @@ func (s *Server) handleLeases(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, leasesResponse{
 		Node:        s.cfg.Node,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 		Leases:      leases,
 	})
 }
@@ -643,7 +745,7 @@ func (s *Server) handleShards(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, shardsResponse{
 		Node:        s.cfg.Node,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 		Shards:      shards,
 	})
 }
@@ -661,7 +763,7 @@ func (s *Server) handleConnectors(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, connectorsResponse{
 		Node:        s.cfg.Node,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 		Connectors:  stats,
 	})
 }
@@ -743,7 +845,7 @@ func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 // 响应，但会记录一条错误日志。
 func (s *Server) audit(event AuditEvent) {
 	if event.At.IsZero() {
-		event.At = time.Now().UTC()
+		event.At = s.now().UTC()
 	}
 	s.redactEvent(&event)
 	storeFailed := false
@@ -753,6 +855,7 @@ func (s *Server) audit(event AuditEvent) {
 			log.Printf("[audit] append %s result=%s: %v", event.Action, event.Result, err)
 		}
 	}
+	s.publishControlEvent(event)
 	if s.cfg.Audit != nil {
 		s.cfg.Audit(event)
 		return

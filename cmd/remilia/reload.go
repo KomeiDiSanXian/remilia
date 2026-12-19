@@ -164,6 +164,16 @@ func (r *configReloader) Start(ctx context.Context) {
 	go r.loop(ctx, done)
 }
 
+// CurrentConfig 返回最近一次被接受（含 restart_required 变更）的配置快照。
+func (r *configReloader) CurrentConfig() *Config {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.current
+}
+
 // Close 停止轮询协程并等待退出；重复调用安全。
 func (r *configReloader) Close() {
 	if r == nil {

@@ -43,6 +43,7 @@ var configSectionSpecs = []configSectionSpec{
 	{"admin", func(old, next *Config) bool { return !reflect.DeepEqual(old.Admin, next.Admin) }},
 	{"observability", func(old, next *Config) bool { return !reflect.DeepEqual(old.Observability, next.Observability) }},
 	{"placement", func(old, next *Config) bool { return !reflect.DeepEqual(old.Placement, next.Placement) }},
+	{"tui", func(old, next *Config) bool { return !reflect.DeepEqual(old.TUI, next.TUI) }},
 	{"egress", func(old, next *Config) bool { return !reflect.DeepEqual(old.Egress, next.Egress) }},
 	{"qos", func(old, next *Config) bool { return !reflect.DeepEqual(old.QoS, next.QoS) }},
 	{"plugins", func(old, next *Config) bool {

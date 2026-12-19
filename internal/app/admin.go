@@ -366,6 +366,106 @@ func (h *AccountAdmin) JobHistory(_ context.Context, ref control.JobRef, limit i
 	return nil, control.NotFoundf("unknown job %q", ref.Job)
 }
 
+// JobsAll 返回本节点所有账号的作业列表（GET /api/v1/jobs，#430）。
+func (a *Admin) JobsAll(ctx context.Context) ([]control.JobListEntry, error) {
+	if a == nil {
+		return nil, nil
+	}
+	a.mu.RLock()
+	handles := make([]*AccountAdmin, 0, len(a.accounts))
+	for _, h := range a.accounts {
+		handles = append(handles, h)
+	}
+	a.mu.RUnlock()
+	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
+	out := make([]control.JobListEntry, 0)
+	var errs []error
+	for _, h := range handles {
+		jobs, err := h.Jobs(ctx, h.Account)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, job := range jobs {
+			out = append(out, control.JobListEntry{Account: h.Account, Job: job})
+		}
+	}
+	if len(errs) > 0 {
+		return out, errors.Join(errs...)
+	}
+	return out, nil
+}
+
+// FSMList 返回本节点所有账号的活动 FSM 会话（GET /api/v1/fsm，#430）。
+func (a *Admin) FSMList(ctx context.Context) ([]control.FSMSessionEntry, error) {
+	if a == nil {
+		return nil, nil
+	}
+	a.mu.RLock()
+	handles := make([]*AccountAdmin, 0, len(a.accounts))
+	for _, h := range a.accounts {
+		handles = append(handles, h)
+	}
+	a.mu.RUnlock()
+	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
+	out := make([]control.FSMSessionEntry, 0)
+	for _, h := range handles {
+		if h.FSM == nil {
+			continue
+		}
+		sessions, err := h.FSM.AllSessions(ctx)
+		if err != nil {
+			return out, err
+		}
+		for _, session := range sessions {
+			out = append(out, control.FSMSessionEntry{
+				Account:    h.Account,
+				Machine:    session.Machine,
+				Scope:      string(session.Scope),
+				Chat:       session.ChatID,
+				User:       session.UserID,
+				State:      session.State,
+				Generation: session.Generation,
+				CreatedAt:  session.CreatedAt,
+				UpdatedAt:  session.UpdatedAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+// PluginInventory 返回本节点账号级 Host 的插件清单（#430）。
+func (a *Admin) PluginInventory() []control.PluginInventoryEntry {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	handles := make([]*AccountAdmin, 0, len(a.accounts))
+	for _, h := range a.accounts {
+		handles = append(handles, h)
+	}
+	a.mu.RUnlock()
+	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
+	out := make([]control.PluginInventoryEntry, 0)
+	for _, h := range handles {
+		if h.Host == nil {
+			continue
+		}
+		for _, item := range h.Host.Inventory() {
+			out = append(out, control.PluginInventoryEntry{
+				Plugin:     item.Name,
+				Scope:      string(item.Scope),
+				Account:    item.Account,
+				Version:    item.Version,
+				Enabled:    item.Enabled,
+				Loaded:     item.Loaded,
+				Generation: uint64(item.Generation),
+			})
+		}
+	}
+	return out
+}
+
 // JobMetrics 汇总本节点账号的 scheduler/job 指标（#431）。
 func (a *Admin) JobMetrics() []control.JobMetric {
 	if a == nil {

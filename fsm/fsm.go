@@ -740,6 +740,62 @@ func (m *Manager) Sessions(ctx context.Context, machine string) ([]string, error
 	return out, nil
 }
 
+// AllSessions 返回所有已注册会话机的活动会话快照（按 machine/chat/user 排序，#430）。
+//
+// 过期但尚未被清理的会话不会返回；调用方获得的是副本，修改不会影响 store。
+func (m *Manager) AllSessions(ctx context.Context) ([]Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defs := make([]Definition, 0, len(m.order))
+	for _, name := range m.order {
+		if def, ok := m.defs[name]; ok {
+			defs = append(defs, def)
+		}
+	}
+	m.mu.RUnlock()
+	now := m.now()
+	out := make([]Session, 0)
+	for _, def := range defs {
+		items, err := m.store.List(ctx, namespace, machinePrefix(def.Name), 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			var session Session
+			if err := jsonx.Unmarshal(item.Value, &session); err != nil {
+				continue
+			}
+			if session.Machine != def.Name {
+				continue
+			}
+			ttl := def.TTL
+			if ttl <= 0 {
+				ttl = defaultSessionTTL
+			}
+			if !session.UpdatedAt.IsZero() && now.After(session.UpdatedAt.Add(ttl)) {
+				continue
+			}
+			out = append(out, session)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Machine != out[j].Machine {
+			return out[i].Machine < out[j].Machine
+		}
+		if out[i].ChatID != out[j].ChatID {
+			return out[i].ChatID < out[j].ChatID
+		}
+		return out[i].UserID < out[j].UserID
+	})
+	return out, nil
+}
+
+func machinePrefix(machine string) string {
+	return machine + "/"
+}
+
 // Cancel 结束指定 machine/chat/user 的活动会话（#187）。
 //
 // 它不走事件路径，而是直接读取 store 中的当前会话并按 Generation 做 CAS，
