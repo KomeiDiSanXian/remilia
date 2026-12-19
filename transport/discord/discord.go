@@ -46,6 +46,10 @@ type Config struct {
 	HTTPClient *http.Client
 	// Spool 是入站持久化队列；interactions 模式非 nil 时必须在回 type=5 前 Append（#349）。
 	Spool spool.Spool
+	// BotUserID 是可选已知机器人用户 ID（#596），用于 @ 提及 IsSelf/DirectedAtBot
+	// 判定。gateway 模式会从 READY/会话状态学习并刷新；interactions 模式可在
+	// 未连接 gateway 时通过该字段提供，缺失时保持 mention-aware 但不标 IsSelf。
+	BotUserID string
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -60,6 +64,9 @@ type Adapter struct {
 	events  chan transport.Delivery
 	closed  bool
 	appID   string
+	// selfID 是机器人用户 ID（#596），用于把 Mentions 中指向机器人的项标记
+	// IsSelf 并设置 DirectedAtBot；来自配置、gateway READY/State 或 /users/@me。
+	selfID string
 	// tickets 保存 interaction token，带 TTL 与容量上限（#275）。
 	tickets *ttlmap.Cache
 }
@@ -93,6 +100,7 @@ func New(cfg Config) (*Adapter, error) {
 		cfg:     cfg,
 		events:  make(chan transport.Delivery, cfg.EventBufferSize),
 		tickets: ttlmap.New(callbackTicketTTL, maxCallbackTickets, nil),
+		selfID:  strings.TrimSpace(cfg.BotUserID),
 	}
 	if cfg.Mode == "interactions" {
 		if cfg.ListenAddr == "" {
@@ -153,6 +161,9 @@ func (a *Adapter) Connect(ctx context.Context) error {
 			a.mu.Unlock()
 			return fmt.Errorf("discord: open: %w", err)
 		}
+		// Open 返回前已处理 READY/RESUMED；同步一次会话状态中的机器人 ID，
+		// 避免依赖事件 handler 与 Decode 的纯调度顺序（#596）。
+		a.setSelfID(sessionSelfID(s))
 		return nil
 	case <-ctx.Done():
 		// 取消时立即解除 a.session，避免 Open 仍在后台时后续 Connect 永远报 already connected；
@@ -160,6 +171,9 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		a.mu.Lock()
 		if a.session == s {
 			a.session = nil
+		}
+		if a.cfg.BotUserID == "" {
+			a.selfID = ""
 		}
 		a.mu.Unlock()
 		go func() {
@@ -171,6 +185,41 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	}
 }
 
+func sessionSelfID(s *discordgo.Session) string {
+	if s == nil || s.State == nil {
+		return ""
+	}
+	s.State.RLock()
+	defer s.State.RUnlock()
+	if s.State.User == nil {
+		return ""
+	}
+	return s.State.User.ID
+}
+
+func (a *Adapter) setSelfID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	a.mu.Lock()
+	a.selfID = id
+	a.mu.Unlock()
+}
+
+func (a *Adapter) currentSelfID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.selfID
+}
+
+// onReady 在 gateway READY 事件到达/重连后刷新机器人用户 ID（#596）。
+func (a *Adapter) onReady(_ *discordgo.Session, r *discordgo.Ready) {
+	if r != nil && r.User != nil {
+		a.setSelfID(r.User.ID)
+	}
+}
+
 // registerHandlers 注册 gateway 入站处理器（#277）。
 //
 // gateway 模式必须注册 InteractionCreate，否则默认模式下按钮/Modal/斜杠命令
@@ -178,6 +227,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 // 取消回应（MessageReactionRemove）在两种模式下都要交付，reaction-role 类插件
 // 依赖它撤销角色。
 func (a *Adapter) registerHandlers(s *discordgo.Session) {
+	s.AddHandler(a.onReady)
 	s.AddHandler(a.onMessageCreate)
 	s.AddHandler(a.onMessageUpdate)
 	s.AddHandler(a.onMessageDelete)
@@ -583,8 +633,21 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		if m.ReferencedMessage != nil {
 			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentReply, ReplyToID: m.ReferencedMessage.ID})
 		}
+		// #596：Discord 提供 Mentions 列表；MentionAware 必须置位，并按机器人
+		// 用户 ID 标记 IsSelf/DirectedAtBot，moderation 才能跳过 bot mention
+		// 选中真正被处罚的目标。self ID 未知时仍保留 Mentions 顺序与内容。
+		ev.Caps.MentionAware = true
+		selfID := a.currentSelfID()
 		for _, u := range m.Mentions {
-			ev.Caps.Mentions = append(ev.Caps.Mentions, event.User{ID: u.ID, DisplayName: u.Username, IsBot: u.Bot})
+			if u == nil {
+				continue
+			}
+			mention := event.User{ID: u.ID, DisplayName: u.Username, IsBot: u.Bot}
+			if selfID != "" && u.ID == selfID {
+				mention.IsSelf = true
+				ev.Caps.DirectedAtBot = true
+			}
+			ev.Caps.Mentions = append(ev.Caps.Mentions, mention)
 		}
 	case "message_delete":
 		ev.Kind = event.KindMessageDelete
@@ -679,6 +742,10 @@ func (a *Adapter) applicationID(s *discordgo.Session) (string, error) {
 	}
 	a.mu.Lock()
 	a.appID = u.ID
+	// Discord 机器人应用 ID 与机器人用户 ID 相同；顺带学习 self ID（#596）。
+	if u.ID != "" {
+		a.selfID = u.ID
+	}
 	a.mu.Unlock()
 	return u.ID, nil
 }

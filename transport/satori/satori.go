@@ -480,6 +480,39 @@ type satoriMessage struct {
 	Guild   *satoriGuild   `json:"guild"`
 	Member  *satoriMember  `json:"member"`
 	User    *satoriUser    `json:"user"`
+	// CreatedAt / UpdatedAt 是平台消息时间（#545）。Satori 文档为数字时间戳，
+	// 不同实现可能使用秒或毫秒；解析时按量级归一化，缺失/非正时回退。
+	CreatedAt int64 `json:"created_at,omitempty"`
+	UpdatedAt int64 `json:"updated_at,omitempty"`
+}
+
+// satoriUnixTime 把 Satori 时间戳归一化为 time.Time；兼容秒/毫秒/微秒。
+func satoriUnixTime(v int64) (time.Time, bool) {
+	if v <= 0 {
+		return time.Time{}, false
+	}
+	switch {
+	case v >= 1_000_000_000_000_000:
+		return time.UnixMicro(v), true
+	case v >= 1_000_000_000_000:
+		return time.UnixMilli(v), true
+	default:
+		return time.Unix(v, 0), true
+	}
+}
+
+// satoriMessageTime 优先取 created_at，其次 updated_at；都没有时返回 false。
+func satoriMessageTime(msg *satoriMessage) (time.Time, bool) {
+	if msg == nil {
+		return time.Time{}, false
+	}
+	if t, ok := satoriUnixTime(msg.CreatedAt); ok {
+		return t, true
+	}
+	if t, ok := satoriUnixTime(msg.UpdatedAt); ok {
+		return t, true
+	}
+	return time.Time{}, false
 }
 
 type satoriEmoji struct {
@@ -505,7 +538,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		Seq:        d.Seq,
 	}
 	if raw.Timestamp > 0 {
-		ev.OccurredAt = time.Unix(raw.Timestamp, 0)
+		if ts, ok := satoriUnixTime(raw.Timestamp); ok {
+			ev.OccurredAt = ts
+		} else {
+			ev.OccurredAt = now
+		}
 	} else {
 		ev.OccurredAt = now
 	}
@@ -550,6 +587,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if msg != nil {
 		ev.NativeID = msg.ID
 		ev.Segments = parseContent(msg.Content)
+		if raw.Timestamp <= 0 {
+			if ts, ok := satoriMessageTime(msg); ok {
+				ev.OccurredAt = ts
+			}
+		}
 		if msg.Guild != nil {
 			ev.Chat.ParentID = msg.Guild.ID
 			if ev.Chat.Name == "" {

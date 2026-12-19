@@ -113,10 +113,17 @@ metrics 或 doctor 报告。
 
 ## 4. 上传缓存与跨平台转发
 
-上传缓存键为 `(platform, account, sha256)`，值为平台 `media_id` 或 URL。
+上传缓存默认键为 `(platform, account, sha256)`，值为平台 `media_id` 或 URL。
 local 后端持久化在 `<media.dir>/uploads.json`；object 后端为共享对象
 `<prefix>uploads/xx/<sha256(key)>.json`，多节点共享同一映射（last-write-wins，
 TTL 到期由 GC/惰性读取清理，条件删除避免删除并发刷新）。
+
+平台 `media_id` 还绑定内容之外的维度时（例如企业微信的上传类型
+`image`/`voice`/`video`/`file` 与文件名），通过 `media.UploaderConfig.CacheMeta`
+返回 `UploadCacheMeta{Scope, Kind, Name}`：缓存键追加 scope 摘要，条目保存
+`kind`/`name` 元数据并在命中时校验；缺少元数据的旧缓存条目按未命中重新上传
+（#594）。未设置 `CacheMeta` 的平台继续使用 `(platform, account, sha256)` 旧键，
+行为与旧版兼容。
 
 ```go
 uploader := cache.Uploader(adapter) // adapter 实现 transport.MediaUploader
@@ -143,8 +150,10 @@ id, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{
   用 `Store` 保存/读取字节，用 `Uploads` 或 `Cache.Uploader` 复用平台上传结果。
 - `satori.Config.MediaCache` 与 `wechat.Config.MediaCache` 由
   `internal/app.BuildTransportWithMedia` 自动注入：Satori 的 `UploadMedia`、企业微信的
-  `UploadMedia` 与长连接发送路径都会按 `(platform, account, sha256)` 命中上传缓存，
-  相同图片不会重复请求 `upload.create` / `aibot_upload_media_init`。缓存为 nil 时
+  `UploadMedia` 与长连接发送路径都会使用上传缓存；Satori 按
+  `(platform, account, sha256)` 命中，企业微信额外按 `(kind, filename)` 隔离并校验
+  元数据，相同图片 + 相同类型/文件名不会重复请求 `aibot_upload_media_init`，但相同
+  字节以不同类型或文件名发送会重新上传并得到对应的 `media_id`。缓存为 nil 时
   行为与旧版完全一致。
 - 其余直接编码媒体 URL/本地路径的适配器（OneBot、Telegram、Discord、QQ 官方）
   不经过 `transport.MediaUploader`，因此没有内建上传去重；这些路径在需要解析媒体时
