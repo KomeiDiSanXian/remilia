@@ -35,9 +35,21 @@ type Tool struct {
 	Permission string `json:"permission,omitempty"`
 }
 
+// ToolResult 是一次工具执行结果：Content 是文本正文，Parts 可携带多模态
+// 内容引用（仅引用/摘要，不包含持久化的原始媒体字节）。
+type ToolResult struct {
+	Content string        `json:"content,omitempty"`
+	Parts   []ContentPart `json:"parts,omitempty"`
+}
+
 // ToolExecutor 执行一次工具调用。
 type ToolExecutor interface {
 	Execute(ctx context.Context, args jsonx.RawMessage) (string, error)
+}
+
+// ToolResultExecutor 是可选接口：支持返回文本+多模态内容片段的工具执行器。
+type ToolResultExecutor interface {
+	ExecuteResult(ctx context.Context, args jsonx.RawMessage) (ToolResult, error)
 }
 
 // ToolExecutorFunc 让普通函数实现 ToolExecutor。
@@ -152,40 +164,64 @@ func (r *Registry) Has(name string) bool {
 // 权限检查发生在执行器之前：未通过时返回包装了 [ErrToolDenied] 的错误，
 // 执行器绝不会被调用。授权器为 nil 且工具声明了权限时一律拒绝。
 func (r *Registry) Execute(ctx context.Context, name string, args jsonx.RawMessage, authorizer Authorizer) (string, error) {
-	if err := ctx.Err(); err != nil {
+	result, err := r.ExecuteResult(ctx, name, args, authorizer)
+	if err != nil {
 		return "", err
 	}
+	return result.Content, nil
+}
+
+// ExecuteResult 在权限检查通过后执行工具并返回完整结果（含可选多模态 Parts）。
+//
+// 权限检查、参数规范化与 panic 恢复语义与 Execute 一致；普通 ToolExecutor
+// 返回的文本被包装为 ToolResult{Content: text}。
+func (r *Registry) ExecuteResult(ctx context.Context, name string, args jsonx.RawMessage, authorizer Authorizer) (ToolResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ToolResult{}, err
+	}
 	if r == nil {
-		return "", fmt.Errorf("%w: %s", ErrToolNotFound, name)
+		return ToolResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, name)
 	}
 	r.mu.RLock()
 	entry, ok := r.entries[name]
 	r.mu.RUnlock()
 	if !ok {
-		return "", fmt.Errorf("%w: %s", ErrToolNotFound, name)
+		return ToolResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, name)
 	}
 	if entry.tool.Permission != "" {
 		if authorizer == nil || !authorizer.Authorize(ctx, entry.tool.Permission) {
-			return "", fmt.Errorf("%w: tool %s requires %s", ErrToolDenied, name, entry.tool.Permission)
+			return ToolResult{}, fmt.Errorf("%w: tool %s requires %s", ErrToolDenied, name, entry.tool.Permission)
 		}
 	}
 	normalized, err := normalizeToolArguments(args)
 	if err != nil {
-		return "", err
+		return ToolResult{}, err
 	}
-	return executeTool(ctx, entry.exec, normalized)
+	return executeToolResult(ctx, entry.exec, normalized)
 }
 
-// executeTool 把 executor 的 panic 转成普通错误，避免单个工具故障逃逸到引擎
-// 事件循环并中断整轮 AI 对话/审计。
-func executeTool(ctx context.Context, exec ToolExecutor, args jsonx.RawMessage) (out string, err error) {
+// executeToolResult 把 executor 的 panic 转成普通错误，避免单个工具故障逃逸到
+// 引擎事件循环并中断整轮 AI 对话/审计；实现 ToolResultExecutor 的工具保留多模态
+// 结果分片，普通文本工具包装为 ToolResult{Content: text}。
+func executeToolResult(ctx context.Context, exec ToolExecutor, args jsonx.RawMessage) (out ToolResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			out = ""
+			out = ToolResult{}
 			err = fmt.Errorf("ai: tool executor panic: %v", recovered)
 		}
 	}()
-	return exec.Execute(ctx, args)
+	if rich, ok := exec.(ToolResultExecutor); ok {
+		result, execErr := rich.ExecuteResult(ctx, args)
+		if execErr != nil {
+			return ToolResult{}, execErr
+		}
+		return ToolResult{Content: result.Content, Parts: append([]ContentPart(nil), result.Parts...)}, nil
+	}
+	text, execErr := exec.Execute(ctx, args)
+	if execErr != nil {
+		return ToolResult{}, execErr
+	}
+	return ToolResult{Content: text}, nil
 }
 
 func normalizeToolArguments(raw jsonx.RawMessage) (jsonx.RawMessage, error) {

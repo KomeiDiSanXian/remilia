@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -30,14 +31,38 @@ type ToolCall struct {
 }
 
 // Message 是一条对话消息。
+//
+// Content 是纯文本快捷字段；Parts 是附加的多模态内容分片（text/image/audio/
+// file）。RoleTool 消息的 Parts 可携带文本之外的媒体引用；Data 永不持久化。
 type Message struct {
 	Role    Role   `json:"role"`
 	Content string `json:"content,omitempty"`
-	Name    string `json:"name,omitempty"`
+	// Parts 是附加内容分片；文本分片与 Content 一起构成消息正文。
+	Parts []ContentPart `json:"parts,omitempty"`
+	Name  string        `json:"name,omitempty"`
 	// ToolCallID 对应 RoleTool 消息回填的工具调用 ID。
 	ToolCallID string `json:"tool_call_id,omitempty"`
 	// ToolCalls 仅用于 RoleAssistant 消息。
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// Reasoning 是 Provider 返回的推理/思考文本（不发送到平台）。
+	Reasoning string `json:"reasoning,omitempty"`
+}
+
+// ResponseFormat 是结构化输出请求配置。
+type ResponseFormat struct {
+	// Type 为 text、json_object 或 json_schema。
+	Type   string           `json:"type"`
+	Name   string           `json:"name,omitempty"`
+	Schema jsonx.RawMessage `json:"schema,omitempty"`
+	Strict bool             `json:"strict,omitempty"`
+}
+
+// ReasoningConfig 是推理控制配置。
+type ReasoningConfig struct {
+	// Effort 为 low、medium 或 high（OpenAI 语义）；空表示 Provider 默认。
+	Effort string `json:"effort,omitempty"`
+	// BudgetTokens 是推理 token 预算（Anthropic thinking 语义）；0 表示默认。
+	BudgetTokens int `json:"budget_tokens,omitempty"`
 }
 
 // Request 是一次模型请求。
@@ -49,6 +74,10 @@ type Request struct {
 	Tools []Tool `json:"tools,omitempty"`
 	// MaxTokens 是回复 token 上限；0 表示使用 Provider 默认值。
 	MaxTokens int `json:"max_tokens,omitzero"`
+	// ResponseFormat 要求结构化输出；不支持的 Provider 返回 typed error。
+	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
+	// Reasoning 控制推理强度/预算；不支持的 Provider 返回 typed error。
+	Reasoning *ReasoningConfig `json:"reasoning,omitempty"`
 }
 
 // Usage 是 token 用量。
@@ -66,15 +95,30 @@ type Response struct {
 	FinishReason string  `json:"finish_reason,omitempty"`
 }
 
+// ToolCallDelta 是流式工具调用的增量片段。
+//
+// Index 标识同一工具调用；ID/Name 通常只在首个片段出现，Arguments 是 JSON
+// 参数字符串的任意分片（可能为空）。消费者应拼接到完成后的完整 ToolCall，
+// 不要在未完成时执行工具。
+type ToolCallDelta struct {
+	Index     int    `json:"index"`
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
 // Delta 是流式回复的一段增量。
 //
-// Content 是增量正文；Done 为 true 表示流结束。允许在最后一个 Delta 中
-// 同时携带 ToolCalls（部分模型只在流结束时给出工具调用）。
+// Content 是增量正文；Reasoning 是推理/思考增量；Done 为 true 表示流结束。
+// 允许在最后一个 Delta 中同时携带完整 ToolCalls（部分模型只在流结束时给出
+// 工具调用）；ToolCallDeltas 仅在 Provider 支持并启用流式工具调用时发送。
 type Delta struct {
-	Content   string     `json:"content,omitempty"`
-	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
-	Usage     *Usage     `json:"usage,omitempty"`
-	Done      bool       `json:"done,omitzero"`
+	Content        string          `json:"content,omitempty"`
+	Reasoning      string          `json:"reasoning,omitempty"`
+	ToolCalls      []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallDeltas []ToolCallDelta `json:"tool_call_deltas,omitempty"`
+	Usage          *Usage          `json:"usage,omitempty"`
+	Done           bool            `json:"done,omitzero"`
 }
 
 // Provider 是模型提供方抽象。
@@ -86,10 +130,18 @@ type Provider interface {
 }
 
 // ProviderError 是提供方返回的可读错误。
+//
+// Message 已经过 Provider 级脱敏（API key 与长提示词不会原样出现）；
+// RetryAfter 来自 429/503 的 Retry-After 响应头；Type/Code 用于分类。
 type ProviderError struct {
-	Provider string
-	Status   int
-	Message  string
+	Provider   string
+	Status     int
+	Message    string
+	Type       string        `json:"type,omitempty"`
+	Code       string        `json:"code,omitempty"`
+	RetryAfter time.Duration `json:"-"`
+	// Transient 表示上游错误体明确声明为可重试（例如流内 overloaded_error）。
+	Transient bool `json:"-"`
 }
 
 func (e *ProviderError) Error() string {
@@ -125,9 +177,32 @@ func NewEchoProvider() *EchoProvider {
 	return &EchoProvider{Prefix: "echo: ", ChunkRunes: 4}
 }
 
+// ProviderName 实现 NamedProvider。
+func (p *EchoProvider) ProviderName() string { return "echo" }
+
+// Capabilities 实现 CapabilityProvider：Echo 支持离线对话/流式/模型列表，
+// 不支持多模态、工具结果媒体、嵌入、结构化输出、推理与工具调用增量流式。
+func (p *EchoProvider) Capabilities() ProviderCapabilities {
+	return ProviderCapabilities{
+		Chat:         true,
+		Stream:       true,
+		ModelListing: true,
+	}
+}
+
+func (p *EchoProvider) validate(req Request, streaming bool) error {
+	if err := ValidateRequestContent(req, DefaultContentLimits()); err != nil {
+		return err
+	}
+	return validateRequestCapabilities(p.ProviderName(), p.Capabilities(), req, streaming)
+}
+
 // Chat 实现 Provider。
 func (p *EchoProvider) Chat(ctx context.Context, req Request) (Response, error) {
-	if err := ctx.Err(); err != nil {
+	if err := checkContext(ctx); err != nil {
+		return Response{}, err
+	}
+	if err := p.validate(req, false); err != nil {
 		return Response{}, err
 	}
 	resp := Response{Model: requestModel(req.Model, "echo")}
@@ -151,6 +226,12 @@ func (p *EchoProvider) Chat(ctx context.Context, req Request) (Response, error) 
 func (p *EchoProvider) Stream(ctx context.Context, req Request, fn func(Delta) error) error {
 	if fn == nil {
 		return fmt.Errorf("ai: echo stream callback is nil")
+	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := p.validate(req, true); err != nil {
+		return err
 	}
 	resp, err := p.Chat(ctx, req)
 	if err != nil {

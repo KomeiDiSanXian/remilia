@@ -1,15 +1,14 @@
 package ai
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -32,43 +31,61 @@ type OpenAIConfig struct {
 	APIKey string
 	// Model 是默认模型；Request.Model 可以覆盖。
 	Model string
+	// EmbeddingModel 是 EmbedTexts 的默认嵌入模型；可被请求覆盖。
+	EmbeddingModel string
 	// Timeout 是单次请求超时，默认 30s。
 	Timeout time.Duration
 	// MaxTokens 是默认回复上限；0 表示不发送该字段。
 	MaxTokens int
+	// StreamToolCalls 为 true 时流式响应额外发出 ToolCallDeltas 增量片段；
+	// 默认 false 保持旧行为（只在最终 Delta 发出完整 ToolCalls）。
+	StreamToolCalls bool
+	// ReasoningEffort 是默认推理强度（low|medium|high）；空表示不发送。
+	ReasoningEffort string
+	// ContentLimits 覆盖默认多模态大小/数量限制。
+	ContentLimits *ContentLimits
+	// Now 覆盖时钟（仅用于 Retry-After HTTP-date 解析测试）；nil 使用 time.Now。
+	Now func() time.Time
 	// HTTPClient 可用于测试注入；为空时按 Timeout 构造。
 	HTTPClient *http.Client
 }
 
 // OpenAIProvider 是 OpenAI Chat Completions 兼容客户端。
 //
-// 只有调用 Chat/Stream 时才会访问网络；构造函数不做任何连接。
+// 只有调用 Chat/Stream/ListModels/EmbedTexts 时才会访问网络；构造函数不做任何连接。
 type OpenAIProvider struct {
-	baseURL   string
-	apiKey    string
-	model     string
-	maxTokens int
-	client    *http.Client
+	baseURL         string
+	apiKey          string
+	model           string
+	embeddingModel  string
+	maxTokens       int
+	streamToolCalls bool
+	reasoningEffort string
+	limits          ContentLimits
+	now             func() time.Time
+	client          *http.Client
 }
 
 // NewOpenAIProvider 校验配置并创建提供方。
 func NewOpenAIProvider(cfg OpenAIConfig) (*OpenAIProvider, error) {
-	base := strings.TrimSpace(cfg.BaseURL)
-	if base == "" {
-		base = defaultOpenAIBaseURL
-	}
-	u, err := url.Parse(base)
+	base, err := normalizeEndpointBaseURL("openai", cfg.BaseURL, defaultOpenAIBaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("ai: openai base_url: %w", err)
+		return nil, err
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("ai: openai base_url must be http(s), got %q", u.Scheme)
+	limits := DefaultContentLimits()
+	if cfg.ContentLimits != nil {
+		normalized, limitErr := NormalizeContentLimits(*cfg.ContentLimits)
+		if limitErr != nil {
+			return nil, limitErr
+		}
+		limits = normalized
 	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-		return nil, fmt.Errorf("ai: openai base_url must use https unless it is loopback: %s", base)
-	}
-	if u.Host == "" {
-		return nil, errors.New("ai: openai base_url has no host")
+	if effort := strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort)); effort != "" {
+		switch effort {
+		case "low", "medium", "high":
+		default:
+			return nil, fmt.Errorf("ai: openai reasoning_effort must be low|medium|high, got %q", cfg.ReasoningEffort)
+		}
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -78,13 +95,48 @@ func NewOpenAIProvider(cfg OpenAIConfig) (*OpenAIProvider, error) {
 	if client == nil {
 		client = newEndpointHTTPClient(timeout, false)
 	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &OpenAIProvider{
-		baseURL:   strings.TrimRight(base, "/"),
-		apiKey:    strings.TrimSpace(cfg.APIKey),
-		model:     strings.TrimSpace(cfg.Model),
-		maxTokens: cfg.MaxTokens,
-		client:    client,
+		baseURL:         base,
+		apiKey:          strings.TrimSpace(cfg.APIKey),
+		model:           strings.TrimSpace(cfg.Model),
+		embeddingModel:  strings.TrimSpace(cfg.EmbeddingModel),
+		maxTokens:       cfg.MaxTokens,
+		streamToolCalls: cfg.StreamToolCalls,
+		reasoningEffort: strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort)),
+		limits:          limits,
+		now:             now,
+		client:          client,
 	}, nil
+}
+
+// ProviderName 实现 NamedProvider。
+func (p *OpenAIProvider) ProviderName() string { return "openai" }
+
+// Capabilities 实现 CapabilityProvider。
+//
+// OpenAI 兼容 Chat Completions：支持文本/流式/多模态输入/嵌入/模型列表/
+// 结构化输出/推理；Chat Completions 工具消息不支持非文本内容
+// （MultimodalToolResults=false）；工具调用增量由 StreamToolCalls 配置决定。
+func (p *OpenAIProvider) Capabilities() ProviderCapabilities {
+	streamToolCalls := false
+	if p != nil {
+		streamToolCalls = p.streamToolCalls
+	}
+	return ProviderCapabilities{
+		Chat:                  true,
+		Stream:                true,
+		ToolCallStreaming:     streamToolCalls,
+		MultimodalInput:       true,
+		MultimodalToolResults: false,
+		Embeddings:            true,
+		ModelListing:          true,
+		StructuredOutput:      true,
+		Reasoning:             true,
+	}
 }
 
 // Model 返回默认模型。
@@ -100,24 +152,36 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req Request) (Response, error
 	if p == nil || p.client == nil {
 		return Response{}, errors.New("ai: openai provider is not initialized")
 	}
+	if err := checkContext(ctx); err != nil {
+		return Response{}, err
+	}
+	if err := ValidateRequestContent(req, p.limits); err != nil {
+		return Response{}, err
+	}
+	if err := validateRequestCapabilities(p.ProviderName(), p.Capabilities(), req, false); err != nil {
+		return Response{}, err
+	}
 	httpReq, err := p.newRequest(ctx, req, false)
 	if err != nil {
 		return Response{}, err
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
+		if ctxErr := checkContext(ctx); ctxErr != nil {
+			return Response{}, ctxErr
+		}
 		return Response{}, wrapRequestError("openai", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Response{}, providerHTTPError("openai", resp)
+		return Response{}, p.httpError(resp, req)
 	}
 	var decoded openAIResponse
 	if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
 		return Response{}, fmt.Errorf("ai: openai decode response: %w", err)
 	}
 	if decoded.Error != nil {
-		return Response{}, &ProviderError{Provider: "openai", Message: decoded.Error.Message}
+		return Response{}, &ProviderError{Provider: "openai", Type: decoded.Error.Type, Message: p.redactMessage(decoded.Error.Message, req)}
 	}
 	if len(decoded.Choices) == 0 {
 		return Response{}, &ProviderError{Provider: "openai", Message: "response has no choices"}
@@ -132,6 +196,10 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req Request) (Response, error
 }
 
 // Stream 实现 Provider。仅支持 text/event-stream 与普通 JSON 回复。
+//
+// 流式响应由确定性 SSE 解码器逐帧解析；支持任意分片、CRLF、多行 data、
+// 注释/事件字段、文本/推理/工具调用增量交错与终止错误帧。流式响应体始终
+// 被关闭，取消或失败时不会遗留 goroutine。
 func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta) error) error {
 	if p == nil || p.client == nil {
 		return errors.New("ai: openai provider is not initialized")
@@ -139,17 +207,29 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 	if fn == nil {
 		return errors.New("ai: openai stream callback is nil")
 	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := ValidateRequestContent(req, p.limits); err != nil {
+		return err
+	}
+	if err := validateRequestCapabilities(p.ProviderName(), p.Capabilities(), req, true); err != nil {
+		return err
+	}
 	httpReq, err := p.newRequest(ctx, req, true)
 	if err != nil {
 		return err
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
+		if ctxErr := checkContext(ctx); ctxErr != nil {
+			return ctxErr
+		}
 		return wrapRequestError("openai", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return providerHTTPError("openai", resp)
+		return p.httpError(resp, req)
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
 		var decoded openAIResponse
@@ -157,12 +237,17 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 			return fmt.Errorf("ai: openai decode response: %w", err)
 		}
 		if decoded.Error != nil {
-			return &ProviderError{Provider: "openai", Message: decoded.Error.Message}
+			return &ProviderError{Provider: "openai", Type: decoded.Error.Type, Message: p.redactMessage(decoded.Error.Message, req)}
 		}
 		if len(decoded.Choices) == 0 {
 			return &ProviderError{Provider: "openai", Message: "response has no choices"}
 		}
 		msg := toMessage(decoded.Choices[0].Message)
+		if msg.Reasoning != "" {
+			if err := fn(Delta{Reasoning: msg.Reasoning}); err != nil {
+				return err
+			}
+		}
 		if msg.Content != "" {
 			if err := fn(Delta{Content: msg.Content}); err != nil {
 				return err
@@ -172,24 +257,29 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 		return fn(Delta{ToolCalls: msg.ToolCalls, Usage: &usage, Done: true})
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), maxResponseBytes)
+	decoder := newSSEDecoder(resp.Body)
 	var (
-		content   strings.Builder
-		calls     = make(map[int]ToolCall)
-		usage     Usage
-		finish    string
-		sawStream bool
+		calls      = make(map[int]ToolCall)
+		usage      Usage
+		finish     string
+		sawStream  bool
+		hasContent bool
 	)
-	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
-			return err
+	for {
+		frame, decodeErr := decoder.Next(ctx)
+		if errors.Is(decodeErr, io.EOF) {
+			break
 		}
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
+		if decodeErr != nil {
+			if ctxErr := checkContext(ctx); ctxErr != nil {
+				return ctxErr
+			}
+			if errors.Is(decodeErr, errSSELineTooLong) {
+				return fmt.Errorf("ai: openai stream: %w", decodeErr)
+			}
+			return wrapRequestError("openai", decodeErr)
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data := strings.TrimSpace(frame.Data)
 		if data == "" {
 			continue
 		}
@@ -202,7 +292,11 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 			return fmt.Errorf("ai: openai decode stream chunk: %w", err)
 		}
 		if chunk.Error != nil {
-			return &ProviderError{Provider: "openai", Message: chunk.Error.Message}
+			return &ProviderError{
+				Provider: "openai",
+				Type:     chunk.Error.Type,
+				Message:  p.redactMessage(chunk.Error.Message, req),
+			}
 		}
 		if chunk.Usage != nil {
 			usage = Usage(*chunk.Usage)
@@ -214,12 +308,15 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 		if choice.FinishReason != "" {
 			finish = choice.FinishReason
 		}
-		if choice.Delta.Content != "" {
-			content.WriteString(choice.Delta.Content)
-			if err := fn(Delta{Content: choice.Delta.Content}); err != nil {
-				return err
-			}
+		reasoning := choice.Delta.ReasoningContent
+		if reasoning == "" {
+			reasoning = choice.Delta.Reasoning
 		}
+		content := choice.Delta.Content
+		if content != "" {
+			hasContent = true
+		}
+		var toolDeltas []ToolCallDelta
 		for _, delta := range choice.Delta.ToolCalls {
 			index := delta.Index
 			if index < 0 || index > 64 {
@@ -234,17 +331,30 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 			}
 			call.Arguments = append(call.Arguments, []byte(delta.Function.Arguments)...)
 			calls[index] = call
+			if p.streamToolCalls {
+				toolDeltas = append(toolDeltas, ToolCallDelta{
+					Index:     index,
+					ID:        delta.ID,
+					Name:      delta.Function.Name,
+					Arguments: delta.Function.Arguments,
+				})
+			}
+		}
+		if reasoning != "" || content != "" || len(toolDeltas) > 0 {
+			if err := fn(Delta{Reasoning: reasoning, Content: content, ToolCallDeltas: toolDeltas}); err != nil {
+				return err
+			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return wrapRequestError("openai", err)
+	if err := checkContext(ctx); err != nil {
+		return err
 	}
 	if !sawStream {
 		return &ProviderError{Provider: "openai", Message: "stream ended without data"}
 	}
 	finalCalls := sortedToolCalls(calls)
 	final := Delta{ToolCalls: finalCalls, Usage: &usage, Done: true}
-	if finish != "" || content.Len() > 0 || len(finalCalls) > 0 || usage != (Usage{}) {
+	if finish != "" || hasContent || len(finalCalls) > 0 || usage != (Usage{}) {
 		return fn(final)
 	}
 	return fn(Delta{Done: true})
@@ -262,13 +372,23 @@ func (p *OpenAIProvider) newRequest(ctx context.Context, req Request, stream boo
 	if maxTokens <= 0 {
 		maxTokens = p.maxTokens
 	}
-	body := openAIRequest{
-		Model:     model,
-		Messages:  toOpenAIMessages(req.Messages),
-		Tools:     toOpenAITools(req.Tools),
-		MaxTokens: maxTokens,
-		Stream:    stream,
+	messages, err := toOpenAIRequestMessages(req.Messages)
+	if err != nil {
+		return nil, err
 	}
+	body := openAIRequest{
+		Model:          model,
+		Messages:       messages,
+		Tools:          toOpenAITools(req.Tools),
+		MaxTokens:      maxTokens,
+		Stream:         stream,
+		ResponseFormat: toOpenAIResponseFormat(req.ResponseFormat),
+	}
+	effort := p.reasoningEffort
+	if req.Reasoning != nil && strings.TrimSpace(req.Reasoning.Effort) != "" {
+		effort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
+	}
+	body.ReasoningEffort = effort
 	raw, err := jsonx.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("ai: openai encode request: %w", err)
@@ -286,19 +406,87 @@ func (p *OpenAIProvider) newRequest(ctx context.Context, req Request, stream boo
 }
 
 type openAIRequest struct {
-	Model     string          `json:"model"`
-	Messages  []openAIMessage `json:"messages"`
-	Tools     []openAITool    `json:"tools,omitempty"`
-	MaxTokens int             `json:"max_tokens,omitzero"`
-	Stream    bool            `json:"stream,omitzero"`
+	Model           string                 `json:"model"`
+	Messages        []openAIRequestMessage `json:"messages"`
+	Tools           []openAITool           `json:"tools,omitempty"`
+	MaxTokens       int                    `json:"max_tokens,omitzero"`
+	Stream          bool                   `json:"stream,omitzero"`
+	ResponseFormat  *openAIResponseFormat  `json:"response_format,omitempty"`
+	ReasoningEffort string                 `json:"reasoning_effort,omitempty"`
 }
 
-type openAIMessage struct {
+type openAIResponseFormat struct {
+	Type       string            `json:"type"`
+	JSONSchema *openAIJSONSchema `json:"json_schema,omitempty"`
+}
+
+type openAIJSONSchema struct {
+	Name   string           `json:"name"`
+	Schema jsonx.RawMessage `json:"schema"`
+	Strict bool             `json:"strict,omitempty"`
+}
+
+func toOpenAIResponseFormat(format *ResponseFormat) *openAIResponseFormat {
+	if format == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(format.Type)) {
+	case "text":
+		return &openAIResponseFormat{Type: "text"}
+	case "json_object":
+		return &openAIResponseFormat{Type: "json_object"}
+	case "json_schema":
+		return &openAIResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &openAIJSONSchema{
+				Name:   strings.TrimSpace(format.Name),
+				Schema: format.Schema,
+				Strict: format.Strict,
+			},
+		}
+	default:
+		return &openAIResponseFormat{Type: strings.ToLower(strings.TrimSpace(format.Type))}
+	}
+}
+
+type openAIRequestMessage struct {
 	Role       string           `json:"role"`
-	Content    string           `json:"content,omitempty"`
+	Content    any              `json:"content,omitempty"`
 	Name       string           `json:"name,omitempty"`
 	ToolCallID string           `json:"tool_call_id,omitempty"`
 	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+}
+
+type openAIContentPart struct {
+	Type       string            `json:"type"`
+	Text       string            `json:"text,omitempty"`
+	ImageURL   *openAIImageURL   `json:"image_url,omitempty"`
+	InputAudio *openAIInputAudio `json:"input_audio,omitempty"`
+	File       *openAIFile       `json:"file,omitempty"`
+}
+
+type openAIImageURL struct {
+	URL string `json:"url"`
+}
+
+type openAIInputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
+
+type openAIFile struct {
+	FileName string `json:"filename,omitempty"`
+	FileData string `json:"file_data"`
+}
+
+type openAIMessage struct {
+	Role             string           `json:"role"`
+	Content          string           `json:"content,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Reasoning        string           `json:"reasoning,omitempty"`
+	Name             string           `json:"name,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 }
 
 type openAITool struct {
@@ -338,13 +526,16 @@ type openAIUsage struct {
 type openAIError struct {
 	Message string `json:"message"`
 	Type    string `json:"type,omitempty"`
+	Code    any    `json:"code,omitempty"`
 }
 
 type openAIStreamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content,omitempty"`
-			ToolCalls []struct {
+			Content          string `json:"content,omitempty"`
+			ReasoningContent string `json:"reasoning_content,omitempty"`
+			Reasoning        string `json:"reasoning,omitempty"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id,omitempty"`
 				Type     string `json:"type,omitempty"`
@@ -360,12 +551,11 @@ type openAIStreamChunk struct {
 	Error *openAIError `json:"error,omitempty"`
 }
 
-func toOpenAIMessages(messages []Message) []openAIMessage {
-	out := make([]openAIMessage, 0, len(messages))
+func toOpenAIRequestMessages(messages []Message) ([]openAIRequestMessage, error) {
+	out := make([]openAIRequestMessage, 0, len(messages))
 	for _, msg := range messages {
-		item := openAIMessage{
+		item := openAIRequestMessage{
 			Role:       string(msg.Role),
-			Content:    msg.Content,
 			Name:       msg.Name,
 			ToolCallID: msg.ToolCallID,
 		}
@@ -380,9 +570,101 @@ func toOpenAIMessages(messages []Message) []openAIMessage {
 				},
 			})
 		}
+		hasMedia := false
+		for _, part := range msg.Parts {
+			if part.Type != PartText {
+				hasMedia = true
+				break
+			}
+		}
+		if !hasMedia {
+			text := MessageText(msg)
+			if text != "" {
+				item.Content = text
+			}
+			out = append(out, item)
+			continue
+		}
+		if msg.Role == RoleTool {
+			return nil, &CapabilityError{
+				Provider:   "openai",
+				Capability: CapabilityMultimodalToolResults,
+				Feature:    "multimodal_tool_results",
+				Detail:     "OpenAI Chat Completions tool messages only support text content",
+			}
+		}
+		parts, err := encodeOpenAIContentParts(MessageParts(msg))
+		if err != nil {
+			return nil, err
+		}
+		item.Content = parts
 		out = append(out, item)
 	}
-	return out
+	return out, nil
+}
+
+func encodeOpenAIContentParts(parts []ContentPart) ([]openAIContentPart, error) {
+	out := make([]openAIContentPart, 0, len(parts))
+	for _, part := range parts {
+		switch part.Type {
+		case PartText:
+			if part.Text != "" {
+				out = append(out, openAIContentPart{Type: "text", Text: part.Text})
+			}
+		case PartImage:
+			u := strings.TrimSpace(part.URL)
+			if len(part.Data) > 0 {
+				u = "data:" + NormalizeMIME(part.MIME) + ";base64," + base64.StdEncoding.EncodeToString(part.Data)
+			}
+			if u == "" {
+				return nil, fmt.Errorf("%w: openai image part requires inline media bytes or url (media_hash=%s)", ErrMediaReferenceMissing, part.MediaHash)
+			}
+			out = append(out, openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: u}})
+		case PartAudio:
+			var format string
+			switch NormalizeMIME(part.MIME) {
+			case "audio/mpeg", "audio/mp3":
+				format = "mp3"
+			case "audio/wav", "audio/x-wav":
+				format = "wav"
+			default:
+				return nil, &CapabilityError{
+					Provider:   "openai",
+					Capability: CapabilityMultimodalInput,
+					Feature:    "audio_input",
+					Detail:     fmt.Sprintf("OpenAI input_audio does not support mime %q", part.MIME),
+				}
+			}
+			if len(part.Data) == 0 {
+				return nil, fmt.Errorf("%w: openai audio input requires inline media bytes (media_hash=%s); url-only audio is not supported", ErrMediaReferenceMissing, part.MediaHash)
+			}
+			out = append(out, openAIContentPart{
+				Type:       "input_audio",
+				InputAudio: &openAIInputAudio{Data: base64.StdEncoding.EncodeToString(part.Data), Format: format},
+			})
+		case PartFile:
+			if len(part.Data) == 0 {
+				return nil, fmt.Errorf("%w: openai file input requires inline media bytes (media_hash=%s); url-only files are not supported", ErrMediaReferenceMissing, part.MediaHash)
+			}
+			name := strings.TrimSpace(part.Name)
+			if name == "" {
+				name = "file"
+			}
+			out = append(out, openAIContentPart{
+				Type: "file",
+				File: &openAIFile{
+					FileName: name,
+					FileData: "data:" + NormalizeMIME(part.MIME) + ";base64," + base64.StdEncoding.EncodeToString(part.Data),
+				},
+			})
+		default:
+			return nil, fmt.Errorf("%w: unsupported openai content part type %q", ErrInvalidContent, part.Type)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: openai content parts are empty", ErrInvalidContent)
+	}
+	return out, nil
 }
 
 func toOpenAITools(tools []Tool) []openAITool {
@@ -408,8 +690,12 @@ func toMessage(msg openAIMessage) Message {
 	out := Message{
 		Role:       Role(msg.Role),
 		Content:    msg.Content,
+		Reasoning:  msg.ReasoningContent,
 		Name:       msg.Name,
 		ToolCallID: msg.ToolCallID,
+	}
+	if out.Reasoning == "" {
+		out.Reasoning = msg.Reasoning
 	}
 	if out.Role == "" {
 		out.Role = RoleAssistant
@@ -457,17 +743,44 @@ func normalizeArguments(raw jsonx.RawMessage) jsonx.RawMessage {
 	return jsonx.RawMessage(append([]byte(nil), trimmed...))
 }
 
-func providerHTTPError(provider string, resp *http.Response) error {
+func providerHTTPErrorWithNow(provider string, resp *http.Response, req Request, apiKey string, now func() time.Time) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	message := strings.TrimSpace(string(body))
-	var decoded openAIError
-	if jsonx.Unmarshal(body, &decoded) == nil && decoded.Message != "" {
-		message = decoded.Message
+	var decoded struct {
+		Message string `json:"message,omitempty"`
+		Type    string `json:"type,omitempty"`
+		Code    any    `json:"code,omitempty"`
+		Error   *struct {
+			Message string `json:"message"`
+			Type    string `json:"type,omitempty"`
+			Code    any    `json:"code,omitempty"`
+		} `json:"error,omitempty"`
+	}
+	if jsonx.Unmarshal(body, &decoded) == nil {
+		switch {
+		case decoded.Error != nil && strings.TrimSpace(decoded.Error.Message) != "":
+			message = decoded.Error.Message
+			if decoded.Error.Type != "" {
+				decoded.Type = decoded.Error.Type
+			}
+		case strings.TrimSpace(decoded.Message) != "":
+			message = decoded.Message
+		}
 	}
 	if message == "" {
 		message = http.StatusText(resp.StatusCode)
 	}
-	return &ProviderError{Provider: provider, Status: resp.StatusCode, Message: message}
+	message = redactPromptText(redactSecrets(message, apiKey), req)
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), now)
+	return &ProviderError{Provider: provider, Status: resp.StatusCode, Message: message, Type: decoded.Type, RetryAfter: retryAfter}
+}
+
+func (p *OpenAIProvider) httpError(resp *http.Response, req Request) error {
+	return providerHTTPErrorWithNow("openai", resp, req, p.apiKey, p.now)
+}
+
+func (p *OpenAIProvider) redactMessage(message string, req Request) string {
+	return redactPromptText(redactSecrets(message, p.apiKey), req)
 }
 
 func decodeLimitedJSON(r io.Reader, out any) error {

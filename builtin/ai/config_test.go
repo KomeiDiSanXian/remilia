@@ -67,7 +67,7 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		values map[string]any
 		want   string
 	}{
-		{"provider", map[string]any{"provider": "anthropic"}, "unknown provider"},
+		{"provider", map[string]any{"provider": "bogus"}, "unknown provider"},
 		{"timeout", map[string]any{"provider": "echo", "timeout": "0s"}, "timeout"},
 		{"max_tokens", map[string]any{"provider": "echo", "max_tokens": 99999}, "max_tokens"},
 		{"history", map[string]any{"provider": "echo", "history_limit": 101}, "history_limit"},

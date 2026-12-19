@@ -1,18 +1,19 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#438）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#438、#436）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
 > MCP 客户端 + state 知识库（#438 增加确定性分块、嵌入提供方、in-state 向量索引与
-> BM25+向量混合检索，默认仍保持关键词 BM25）。使用 AI 能力的账号必须走本文末尾的
-> 迁移闸门，在闸门通过前继续留在 v1。
+> BM25+向量混合检索，默认仍保持关键词 BM25；#436 增加 Provider 能力契约、
+> Anthropic Messages 兼容 Provider、多模态引用消息、流式工具/推理增量与重试/回退
+> 策略）。使用 AI 能力的账号必须走本文末尾的迁移闸门，在闸门通过前继续留在 v1。
 
 ## 1. 包边界
 
 | 位置 | 职责 | 是否依赖账号/插件状态 |
 |---|---|---|
-| `ai/`（framework） | `Provider`、`EchoProvider`/`OpenAIProvider`、`Tool`/`Registry`、`MCPClient`、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
-| `builtin/ai`（distribution） | `plugins.ai` 配置、`/ai` 命令、消息历史、工具循环、审计、MCP 发现 | 是；账号级插件 |
+| `ai/`（framework） | `Provider` 能力契约、`EchoProvider`/`OpenAIProvider`/`AnthropicProvider`、多模态 `ContentPart`、SSE 解析、重试/fallback 包装器、`Tool`/`Registry`、`MCPClient`、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
+| `builtin/ai`（distribution） | `plugins.ai` 配置（含 `--check` 语义校验钩子）、`/ai` 命令、消息历史、事件附件引用、工具循环、重试/fallback 组装、审计、MCP 发现 | 是；账号级插件 |
 | `builtin/messagelog` | 历史归档；为 AI 提供只读查询 `RecentHistory` | 是；账号级插件，AI 通过可选依赖注入 |
 
 约束：
@@ -25,9 +26,9 @@
 - 离线回放（`remilia-replay`，`plugin.ServiceOffline=true`）默认强制使用 `EchoProvider`，
   并跳过 MCP 发现，保证回放可重复且无外部副作用。当 `remilia-replay` 配置/传入
   `-cassette-mode record|replay`（或确定性 reject guard）时，`builtin/ai` 通过
-  `pctx.HTTPClient("openai")`/`pctx.HTTPClient("mcp:<server>")` 使用注入的外部调用
-  客户端：replay 只读脱敏 cassette、不访问网络，record 录制真实响应；确定性模式下
-  没有 cassette 的调用被 reject guard 阻断并列入报告 `nondeterminism`（#441，详见
+  `pctx.HTTPClient("openai")`/`pctx.HTTPClient("anthropic")`/`pctx.HTTPClient("mcp:<server>")`
+  使用注入的外部调用客户端：replay 只读脱敏 cassette、不访问网络，record 录制真实响应；
+  确定性模式下没有 cassette 的调用被 reject guard 阻断并列入报告 `nondeterminism`（#441，详见
   [REPLAY.md](./REPLAY.md)）。
 - framework 包不 import `builtin/`；`builtin/ai` 可以 import `builtin/messagelog` 的
   查询接口，反向依赖不存在。
@@ -37,17 +38,37 @@
 ```yaml
 plugins:
   ai:
-    provider: openai                 # 必填；echo（离线）| openai；留空=禁用
-    base_url: "https://api.openai.com/v1"
+    provider: openai                 # 必填；echo（离线）| openai | anthropic；留空=禁用
+    base_url: "https://api.openai.com/v1" # 非回环必须 https；anthropic 默认 https://api.anthropic.com/v1
     api_key: "${OPENAI_API_KEY}"     # 配置层会展开 ${ENV}
+    api_version: "2023-06-01"        # 仅 anthropic：anthropic-version 头（默认 2023-06-01）
     model: "gpt-4.1-mini"
     timeout: 30s                     # 单次模型请求，默认 30s，最大 5m
-    max_tokens: 1024                 # 0 = 不发送该字段
+    max_tokens: 1024                 # 0 = 不发送该字段；anthropic reasoning_effort 需 > 1024
     history_limit: 10                # opt-in 会话注入最近 N 条消息，0=不注入，最大 100
     history_chats: []                # 按会话 opt-in 的历史白名单（默认空=不注入）
     system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
     max_tool_rounds: 3               # 工具循环上限，0=不执行工具，最大 10
     stream: true                     # 平台支持原生流式时使用流式回复
+    stream_tool_calls: false         # openai 流式工具调用参数增量（默认 false 保持旧行为）
+    reasoning_effort: ""             # low|medium|high；provider 须支持 reasoning
+    retry:                           # 仅瞬态错误重试；默认 3 次/200ms/5s/30s
+      max_attempts: 3                # 1..5（含首次）
+      base_delay: 200ms              # 0..10s，指数退避起点
+      max_delay: 5s                  # base_delay..60s
+      max_retry_after: 30s           # (0, 5m]；Retry-After 超上限则不重试
+    multimodal:                      # 多模态大小/部分数量限制
+      max_parts_per_message: 16      # 1..64
+      max_text_runes: 64000          # 1..1000000
+      max_image_bytes: 5242880       # (0, 20MiB]
+      max_audio_bytes: 10485760      # (0, 25MiB]
+      max_file_bytes: 10485760       # (0, 25MiB]
+    fallback:                        # 可选：primary 瞬态错误耗尽后使用
+      provider: echo                 # echo | openai | anthropic
+      base_url: ""
+      api_key: ""
+      api_version: ""
+      model: ""
     tools:
       allowed: []                    # 暴露名白名单；空=全部
       permissions:                   # 覆盖默认权限串（按暴露名）
@@ -89,10 +110,11 @@ plugins:
 
 说明：
 
-- 目前只实现 **OpenAI Chat Completions 兼容**端点（OpenAI 官方、DeepSeek、vLLM、
-  Ollama/LM Studio 的兼容网关等）。`anthropic` 尚未移植，属于已知缺口。
-- `base_url` 使用 `http` 时只允许回环地址（`127.0.0.1`/`localhost`）；其他地址必须
-  `https`，避免 API key 明文过网。
+- 已实现 **OpenAI Chat Completions 兼容**端点（OpenAI 官方、DeepSeek、vLLM、
+  Ollama/LM Studio 的兼容网关等）与 **Anthropic Messages 兼容**端点
+  （`provider: anthropic`，`POST <base_url>/messages`）。
+- `base_url` 使用 `http` 时只允许回环地址（`127.0.0.1`/`localhost`/`[::1]`）；
+  其他地址必须 `https`，且 URL 不得携带用户信息，避免 API key 明文过网。
 - `provider: echo` 用于离线演练与单元测试：普通请求返回 `echo: <正文>`；提示词里的
   `[[tool:<name> {json}]]` 会触发工具调用（每轮最多 4 个）。
 - `kb.embedding.provider: fake` 使用确定性的特征哈希嵌入（相同文本跨进程/平台得到
@@ -106,6 +128,136 @@ plugins:
 - 修改配置后重启或 `/plugin reload ai` 生效。`/ai model <name>` 是运行期覆盖，
   重启后恢复配置值。修改分块配置或嵌入提供方/模型/维度后需执行 `/ai kb reindex`
   重建索引（旧索引不会被静默混用）。
+
+### 2.1 Provider 能力契约与矩阵（#436）
+
+框架 `ai` 暴露 `ProviderCapabilities`、`Capability` 常量与查询函数：
+`CapabilitiesOf(provider)`、`RequireCapability(provider, capability)`、
+`ListModels`、`EmbedTexts`；旧 `Provider` 适配器未实现 `CapabilityProvider` 时按
+兼容契约默认仅 `Chat`/`Stream`/最终工具调用可用，多模态/嵌入/模型列表/结构化/
+推理返回 typed `*ai.CapabilityError`（`errors.Is(err, ai.ErrUnsupportedCapability)`）。
+
+| 能力（Capability） | Echo | OpenAI 兼容 | Anthropic 兼容 | 说明 |
+|---|---|---|---|---|
+| `chat` | 是 | 是 | 是 | 非流式对话 |
+| `stream` | 是 | 是 | 是 | 流式对话 |
+| `tool_call_streaming` | 否 | 由 `stream_tool_calls` 决定 | 是 | 流式 `Delta.ToolCallDeltas` 参数片段 |
+| `multimodal_input` | 否 | 是（image/audio/file；audio 格式受 OpenAI 限制） | 是（image/document；audio 返回 typed unsupported） | 用户消息多媒体输入 |
+| `multimodal_tool_results` | 否 | 否（Chat Completions tool 仅文本） | 是（tool_result 可含 image/document） | RoleTool 非文本内容 |
+| `embeddings` | 否 | 是（内嵌 `/embeddings`，`EmbeddingModel`/请求 model） | 否（返回 typed unsupported） | 与 #438 独立 `EmbeddingProvider` 兼容并存 |
+| `model_listing` | 是（确定性 `echo`） | 是（GET `/models`） | 是（GET `/models`） | 结果按 ID 稳定排序 |
+| `structured_output` | 否 | 是（`response_format` text/json_object/json_schema） | 否（返回 typed unsupported） | 请求校验在发送前失败 |
+| `reasoning` | 否 | 是（`reasoning_effort` 与推理增量） | 是（extended thinking/thinking 增量） | Anthropic 预算必须小于 `max_tokens` 且有上限（`max_tokens > 1024`） |
+
+请求特性（多模态分片、`ResponseFormat`、`Reasoning`）在不支持的 Provider 上会在
+发送任何 HTTP 请求前返回 typed error；非法 `ResponseFormat`/推理配置返回
+`ai.ErrInvalidRequest`。`--check`/启动时配置校验会拒绝明显不支持的配置组合
+（例如 `provider: echo` 配置 `stream_tool_calls: true` 或 `reasoning_effort`）。
+
+### 2.2 Anthropic 兼容 Provider
+
+- 端点 `POST <base_url>/messages`，默认 `https://api.anthropic.com/v1`；请求头
+  `x-api-key`、`anthropic-version`（`api_version`，默认 `2023-06-01`）、
+  `Content-Type: application/json`，流式时 `Accept: text/event-stream`；不发送
+  `Authorization`。
+- 请求编码：多条 `system` 消息合并为顶层 `system`；`user` 内容为 text/image/document
+  块（image/document 优先用瞬时字节编码 base64，只有 URL 时使用 URL source）；
+  `assistant` 文本与 `tool_use`（`input` 为规范化 JSON 对象）；`tool` 消息转为
+  `user` 的 `tool_result` 块，支持 text 与 image/document 内容，连续同角色消息合并。
+- 流式事件解析：`message_start`、`content_block_start/delta/stop`、
+  `message_delta`、`message_stop`、`ping` 与 `error`；文本/thinking/tool_use
+  `input_json_delta` 可交错到达并确定性组装，缺失 `message_stop` 或畸形 JSON 返回
+  `ai.ErrStreamProtocol`；流内 `error` 事件映射为 `*ai.ProviderError`
+  （`overloaded_error`/`rate_limit_error`/`api_error` 标记瞬态）。
+- 错误体 `{"type":"error","error":{"type","message"}}` 映射为 `*ai.ProviderError`
+  （含 HTTP status、type），错误消息中的 API key 与长提示词会被脱敏。
+- 不支持的请求特性：`ResponseFormat`（structured output）、内嵌 embeddings 与
+  audio 内容分片在发送请求前返回 typed unsupported；`reasoning` 通过
+  `thinking: {type:"enabled", budget_tokens}` 编码（effort 映射 low/medium/high →
+  1024/4096/8192，且预算必须小于 `max_tokens`，`max_tokens` 需 > 1024）。
+
+### 2.3 多模态消息、内容分片与媒体引用
+
+消息模型在原有 `Message.Content` 之外增加 `Message.Parts []ContentPart` 与
+`Message.Reasoning`；`RoleTool` 消息可通过 `Parts` 携带非文本工具结果。
+`ContentPart` 支持 `text`、`image`、`audio`、`file`：
+
+- 文本分片只用 `Text`；媒体分片使用 `URL` 与/或 `MediaHash`（sha256 十六进制摘要，
+  可带 `sha256:` 前缀）、`MIME`、`Name`、`Size` 引用。瞬时字节 `Data` 仅保存在内存
+  用于向 Provider 编码，JSON 持久化带 `json:"-"` 永不写入；反序列化持久化消息时
+  若发现 `data`/`base64`/`bytes` 字段或 `data:` URL 返回
+  `ai.ErrRawMediaNotAllowed`。旧文本 session 保持可读。
+- 大小/类型限制（默认值与上限见配置示例）：图片 MIME 允许 png/jpeg/gif/webp，
+  音频允许 mpeg/mp3/wav/x-wav/ogg/mp4/webm/flac，文件允许 pdf/txt/md/json/csv；
+  默认单图 5 MiB、音频/文件各 10 MiB、单消息 16 个分片、文本 64000 rune；
+  超限返回 `ai.ErrContentTooLarge`/`ErrUnsupportedMediaType`/`ErrInvalidContent`，
+  在发送 Provider 请求前失败。
+- `/ai` 会把当前事件中的图片/音频/文件段转换为引用分片（不把平台原始字节写入
+  state/session/spool）；若配置了媒体缓存（`plugin.ServiceMedia`，见
+  [MEDIA_CACHE.md](./MEDIA_CACHE.md)），按 `MediaHash` 从内容寻址缓存解析字节到
+  瞬时 `Data`（并校验摘要/大小）。仅 hash 无字节且无 URL、Provider 无法编码时
+  返回可操作的 `ai.ErrMediaReferenceMissing`。
+- Provider 编码按能力执行：OpenAI 对图片编码 `image_url`（data URL 或 URL），
+  audio 编码 `input_audio`（仅 mp3/wav 且需内联字节），file 编码 `file` data URI
+  （需内联字节）；OpenAI tool result 非文本返回 typed unsupported。Anthropic 对
+  image/document 编码 base64/url source，tool_result 支持内嵌 image/document，
+  audio 返回 typed unsupported。Echo 不支持多模态（typed unsupported）。
+- 工具执行器可选实现 `ai.ToolResultExecutor` 返回 `ToolResult{Content, Parts}`；
+  `Registry.ExecuteResult` 保持与 `Execute` 相同的权限检查/panic 恢复语义，文本
+  工具向后兼容。
+
+### 2.4 流式解析、工具调用增量与推理
+
+- OpenAI/Anthropic 共用确定性、单 goroutine 的 SSE 解码器：支持任意网络分片、
+  CRLF/LF、多行 `data`、注释/`event`/`id`/`retry`/未知字段，单行/单事件受
+  `maxResponseBytes` 限制；底层使用流式回调，不累计完整正文。响应体在成功、失败、
+  回调错误或取消时始终关闭，不遗留后台 goroutine。
+- OpenAI 默认保持旧行为：仅在最终 `Delta` 给出完整 `ToolCalls`。配置
+  `stream_tool_calls: true` 后额外发出 `Delta.ToolCallDeltas`（Index/ID/Name/
+  参数片段）；`reasoning_content`/`reasoning` 增量进入 `Delta.Reasoning`，非流式
+  响应进入 `Message.Reasoning`。`Delta.Usage` 仍支持 usage-only 最终 chunk。
+- Anthropic 流式总是发出工具调用增量（start 的 ID/Name 与 `input_json_delta`
+  参数片段），`thinking_delta` 进入 `Delta.Reasoning`，`message_stop` 发送最终
+  完整 `ToolCalls`；中途截断/畸形 JSON 返回 `ai.ErrStreamProtocol`，不会把未完成
+  的工具调用交给执行器。
+- `builtin/ai` 的流式回复仍只向平台发送累计正文快照与最终 Final；推理增量不展示到
+  平台（避免泄露内部思考），工具调用回合不发送正文分片，下一轮使用新流 ID。
+  未声明 `Stream` 能力的平台自动退化为一次非流式 `Chat` 最终消息。
+
+### 2.5 重试、fallback 与取消
+
+- 重试策略只作用于明确分类为瞬态的错误：HTTP 408/425/429/500/502/503/504/529、
+  `ProviderError.Transient`、网络超时/临时错误、连接重置/意外 EOF 等；
+  401/403/404/400/422 等非瞬态错误、`context.Canceled`/`DeadlineExceeded`、
+  能力/内容校验错误、协议错误与普通错误不重试。
+- 尝试次数（`max_attempts` 含首次，1..5）、指数退避（`base_delay`/`max_delay`）与
+  `max_retry_after` 均有界；429/503 的 `Retry-After`（秒或 HTTP-date）优先于退避，
+  超过 `max_retry_after` 时不重试并返回原错误（尊重上游冷却窗口）。等待期间响应
+  `ctx.Done()`，取消立即返回且不再发起尝试。
+- 流式请求只在尚未回调任何增量时重试/fallback；已经输出部分内容后失败直接返回
+  错误，避免重复正文。
+- 配置 `fallback` 时，仅 primary 瞬态错误耗尽尝试后调用 fallback；fallback 调用前
+  重新做能力/内容校验，不支持时返回 typed error 且不触达 fallback；非瞬态错误不会
+  触发 fallback。
+- 重试/fallback 是 Provider 调用层的包装（`ai.NewRetryProvider`/
+  `NewResilientProvider`），不会重放已执行的工具：`/ai` 工具循环在模型调用成功后
+  每轮只执行一次工具并只写一条审计；测试用工具调用计数器与 429/503 证明无重复执行。
+- 瞬态错误返回的 `ProviderError` 保留 `Status`/`Type`/`RetryAfter`；测试可注入
+  `RetryPolicy.Sleep` 与 `Now`（`OpenAIConfig.Now`/`AnthropicConfig.Now`）确定性地
+  验证退避/取消/Retry-After，不依赖真实睡眠。
+
+### 2.6 脱敏、隐私与配置校验
+
+- API key（primary/fallback/kb embedding）、MCP 请求头（含 `Bearer`/`Basic`/`Token`
+  凭据部分）在回复、错误、状态/工具列表、日志与审计中统一替换为 `[REDACTED]`；
+  Provider 层自身也会在错误消息中脱敏 API key，并替换请求消息中长度 >= 8 rune 的
+  提示词正文为 `[REDACTED_PROMPT]`；错误、日志与审计不记录提示词、工具参数或原始
+  媒体字节。
+- 配置层 `--check`/启动共用 `plugin.Descriptor.ValidateConfig` 语义钩子：
+  `base_url` 必须 http(s)、非回环必须 https、不得包含用户信息；`openai`/`anthropic`
+  必填 `model`/`api_key`，`fallback` 同样校验；`timeout`、`max_tokens`、`retry`、
+  `multimodal` 边界、`reasoning_effort` 取值与 Provider 能力组合均静态校验，错误
+  不包含 API key。`--check` 只做静态校验，不执行 Setup、不发起网络请求。
 
 ## 3. 命令与权限
 
@@ -200,9 +352,13 @@ plugins:
 - 每个增量通过 `engine.Context.Stream` 发送累计快照（`Seq` 递增，最终分片
   `Final=true`）；
 - 工具调用回合不发送正文分片；拿到最终回答后使用新的流 ID（`ai-<round>`）开流；
-- 平台不支持流式时自动退化为一次普通消息，正文仍完整；
+- 推理/思考增量（`Delta.Reasoning`）不展示到平台；流式工具调用增量/最终工具调用
+  按 §2.4 的 Provider 能力组装，只有完整成功且未截断的响应才进入工具循环；
+- 平台不支持流式时自动退化为一次非流式 `Chat` 普通消息，正文仍完整；
 - 即使适配器声明支持，`transport.StreamFallback` 也只会把 Final 分片发给不支持的
-  平台，不会丢内容。
+  平台，不会丢内容；
+- 瞬态错误重试/fallback 只发生在尚未输出任何增量前（见 §2.5），已输出部分内容的
+  流失败不会重复发送正文。
 
 ## 6. MCP
 
@@ -423,10 +579,15 @@ result, err := kb.Import(ctx, data)
   opt-in 时）过滤后的历史记录发送给配置的 provider。历史默认关闭；开启后已排除
   命令消息、已知秘密关键词与一次性关联码/邀请码，但请不要把密钥、身份证号等
   敏感内容发到不信任的模型端点。详见 §4。
-- API key（含 `kb.embedding.api_key`）通过 `${ENV}` 注入，不要提交到仓库或写进聊天；
-  `/ai status`、`/ai kb stats` 不显示 key；回复、日志、错误与审计统一脱敏。
-- 嵌入提供方与 OpenAI provider 一样是外部信任边界：`base_url` 非回环地址必须
-  `https`，默认客户端拒绝跨主机/降级重定向；密钥只发送到配置的兼容端点。
+- API key（含 `kb.embedding.api_key`、`fallback.api_key`）通过 `${ENV}` 注入，不要提交
+  到仓库或写进聊天；`/ai status`、`/ai kb stats` 不显示 key；回复、日志、错误与审计
+  统一脱敏。Provider 错误消息还会替换请求中长度 >= 8 rune 的提示词正文为
+  `[REDACTED_PROMPT]`；错误、日志与审计默认不记录提示词、工具参数或原始媒体字节。
+- 嵌入提供方、OpenAI/Anthropic provider 与 fallback provider 都是外部信任边界：
+  `base_url` 非回环地址必须 `https`、不得携带用户信息，默认客户端拒绝跨主机/降级
+  重定向；密钥只发送到配置的兼容端点（Anthropic 使用 `x-api-key`）。
+- 多模态消息只保存 URL/media_hash 引用与元数据，不把原始媒体字节写入
+  state/session/spool；事件中的媒体由内容寻址缓存按 hash 解析为瞬时请求字节。
 - MCP 服务器是外部信任边界：只配置可信端点，设置 `allow_tools`/`deny_tools`，并用
   `tools.permissions` 收窄工具权限；MCP 工具返回错误时只把错误文本交给模型。
 - 知识库文档与历史消息受 `plugins.messagelog.retention_days`、state 后端保留策略
@@ -451,7 +612,8 @@ result, err := kb.Import(ctx, data)
 - [ ] 先用 `provider: echo` 启动，发送 `/ai 测试` 收到离线回复。
 - [ ] `ai.use` 与所需工具权限已通过配置角色或 `/perm grant` 授予；`admin` 仅给运维。
 - [ ] `plugins.messagelog` 已启用并写入目标会话（`/msglog tail` 能看到消息）。
-- [ ] provider 端点/模型在测试环境验证（`timeout`、`max_tokens` 合理）。
+- [ ] provider 端点/模型在测试环境验证（`timeout`、`max_tokens`、`retry`/`fallback`
+      合理）；`/ai status` 与错误日志不出现 API key 或提示词明文。
 - [ ] MCP 服务器 URL 可达；`/ai tools` 能看到预期工具；每个工具权限按最小化配置。
 - [ ] 知识库按 §7 导出/导入，`/ai kb query` 命中预期文档；若启用混合检索，
       `/ai kb stats` 显示 `index_state=ready`，`/ai kb reindex` 可重建且无数据丢失；
@@ -464,11 +626,11 @@ result, err := kb.Import(ctx, data)
 
 | v1 AI 能力 | v2 状态 |
 |---|---|
-| OpenAI / Anthropic provider | 仅 OpenAI 兼容；Anthropic 未移植 |
+| OpenAI / Anthropic provider | 均支持兼容端点；能力矩阵、流式工具/推理增量、结构化/推理控制、模型列表与内嵌嵌入按 §2.1 提供；旧 Provider 适配器按兼容契约降级 |
 | 会话历史/长期记忆/摘要 | 不自动导入；只读 messagelog 保留窗口内的入站消息 |
 | 自定义技能（`/ai skill`）、待办、计划、审批 | 未移植 |
 | 自动发现已注册命令为工具 | 未移植；只有 MCP 工具 + `kb_search` |
-| 图片/多模态附件 | 未移植 |
+| 图片/多模态附件 | 支持事件图片/音频/文件引用与工具多模态结果（仅引用/hash，大小/类型限制，Provider 按能力编码或返回可操作 unsupported；不提供上传 UI/任意媒体转码） |
 | `/ai reset|undo|retry|stop|summary|stats|memory` | 未移植 |
 | RBAC/审批（v1 工具策略） | 改为权限串 `ai.use` / `ai.tool.<server>.<tool>` + 每轮检查 |
 | MCP stdio 传输 | 未移植；仅 Streamable HTTP |
@@ -485,8 +647,8 @@ result, err := kb.Import(ctx, data)
    `/ai kb list`、`/ai kb query`、`/ai tools` 核对；如启用嵌入，执行 `/ai kb reindex`
    并按 §7 验证混合结果与回退。
 4. 授予用户 `ai.use` 和工具权限；用测试账号跑一轮普通对话与一次工具调用。
-5. 切换 `provider: openai`（以及需要的 `kb.embedding`），重启/reload；观察错误日志、
-   `ai.tool` 与 `ai.kb` 审计。
+5. 切换 `provider: openai` 或 `provider: anthropic`（以及需要的 `kb.embedding`、
+   `fallback`/`retry`），重启/reload；观察错误日志、`ai.tool` 与 `ai.kb` 审计。
 6. 观察期结束后再清理 v1 数据；观察期内 v1 只保留为回滚副本，不启动。回滚时把
    `kb.embedding.provider` 设回 `none`/`retrieval.mode: keyword` 并在需要时恢复旧配置
    副本 / 重新导入。
@@ -497,7 +659,10 @@ result, err := kb.Import(ctx, data)
 |---|---|
 | `/ai` 无响应 | `provider` 是否为空（插件未启用）；`/ai status` 是否能看到状态 |
 | “权限不足：需要 ai.use” | `/perm whoami`；管理员执行 `/perm grant <user> ai.use` |
-| “AI 调用失败” | 检查 `base_url`/`api_key`/`model`、超时、provider 日志；先用 echo 验证 |
+| “AI 调用失败” | 检查 `base_url`/`api_key`/`api_version`/`model`、超时、provider 日志；错误中的 key/长提示词已脱敏；先用 echo 验证 |
+| 多模态请求报 unsupported/too large | 确认 Provider 能力矩阵支持该分片类型与 tool result 非文本；检查 `multimodal` 大小/数量限制、MIME 允许列表与 `media_hash`/URL 是否可编码；不支持的 audio/structured 等会在请求前失败 |
+| 429/5xx 后是否重试 | 仅瞬态错误按 `retry` 有界重试并尊重 `Retry-After`；非瞬态不重试，`fallback` 仅在 primary 瞬态耗尽后使用；流式已输出部分内容不重试 |
+| 流式工具调用/推理 | OpenAI 需 `stream_tool_calls: true` 才发出工具参数增量（最终 `ToolCalls` 始终完整）；推理增量不展示到平台；Anthropic 截断流返回协议错误不会执行工具 |
 | `/ai tools` 为空 | `mcp.servers` 是否配置；初始化日志；`allow_tools`/`tools.allowed` 是否过滤掉 |
 | 工具总是被拒绝 | `/ai tools` 查看权限串，确认用户/角色拥有该串；`tools.permissions` 覆盖是否生效 |
 | 知识库查不到 | 文档是否写入（`/ai status` 的 `kb_documents`）；`kb.backend=file` 时目录权限 |
@@ -510,13 +675,19 @@ result, err := kb.Import(ctx, data)
 
 ## 11. 相关文件与测试
 
-- framework：`ai/provider.go`、`ai/openai.go`、`ai/tool.go`、`ai/mcp.go`、
-  `ai/knowledge.go`、`ai/knowledge_chunk.go`、`ai/knowledge_index.go`、
-  `ai/embedding.go`、`ai/embedding_openai.go`、`ai/tokenize.go`
+- framework：`ai/provider.go`、`ai/capability.go`、`ai/content.go`、`ai/sse.go`、
+  `ai/openai.go`、`ai/openai_extras.go`、`ai/anthropic.go`、`ai/retry.go`、
+  `ai/models.go`、`ai/tool.go`、`ai/mcp.go`、`ai/knowledge.go`、
+  `ai/knowledge_chunk.go`、`ai/knowledge_index.go`、`ai/embedding.go`、
+  `ai/embedding_openai.go`、`ai/tokenize.go`
 - 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`、
-  `builtin/ai/kb.go`、`builtin/ai/redact.go`；框架插件遥测接口 `plugin/stats.go`
+  `builtin/ai/kb.go`、`builtin/ai/redact.go`；插件语义校验钩子
+  `plugin.Descriptor.ValidateConfig`；框架插件遥测接口 `plugin/stats.go`
 - 历史服务：`builtin/messagelog/history.go`
 - 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog ./plugin`
-  （嵌入/OpenAI/MCP 测试只使用 fake 或 `httptest`，不访问外网；KB 后端覆盖 Memory/
-  File/SQLite 与重启持久化；基准 `go test -run '^$' -bench BenchmarkKnowledge
-  -benchmem ./ai`）
+  与 `go test -count=1 -race ./cmd/remilia -run 'TestCheckValidatesAIConfig'`
+  （嵌入/OpenAI/Anthropic/重试/SSE/MCP 测试只使用 fake 或 `httptest`，不访问外网；
+  Provider 契约矩阵覆盖 Echo/OpenAI/Anthropic 的 chat/stream/tool deltas/多模态/
+  取消/错误/headers；KB 后端覆盖 Memory/File/SQLite 与重启持久化；基准
+  `go test -run '^$' -bench 'BenchmarkKnowledge|BenchmarkOpenAIStreamingLargeResponse'
+  -benchmem ./ai`；高风险不变量红/绿证据见 `docs/v2/mutation-validation.md`）

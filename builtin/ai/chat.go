@@ -12,7 +12,9 @@ import (
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
@@ -34,22 +36,92 @@ func (p *Plugin) handleChat(c *engine.Context, prompt string) error {
 	if utf8.RuneCountInString(prompt) > maxPromptRunes {
 		return p.replyText(c, fmt.Sprintf("提示词过长（上限 %d 字符）。", maxPromptRunes))
 	}
-	return p.run(c, p.buildRequest(c, prompt))
+	parts, err := p.eventContentParts(c.Context(), c)
+	if err != nil {
+		redactedErr := p.redactError(err)
+		if p.logger != nil {
+			p.logger.Warn("ai: media reference failed", "provider", p.providerName, "error", redactedErr)
+		}
+		return p.replyText(c, "AI 调用失败："+redactedErr)
+	}
+	return p.run(c, p.buildRequest(c, prompt, parts))
 }
 
-func (p *Plugin) buildRequest(c *engine.Context, prompt string) coreai.Request {
+// eventContentParts 把当前事件中的图片/音频/文件段转换为只含引用/摘要的
+// 多模态分片；配置了媒体缓存时按 media_hash 解析字节到瞬时 Data（永不序列化）。
+func (p *Plugin) eventContentParts(ctx context.Context, c *engine.Context) ([]coreai.ContentPart, error) {
+	ev := c.Event()
+	var parts []coreai.ContentPart
+	for _, seg := range ev.Segments {
+		var kind coreai.ContentPartType
+		switch seg.Type {
+		case event.SegmentImage:
+			kind = coreai.PartImage
+		case event.SegmentAudio:
+			kind = coreai.PartAudio
+		case event.SegmentFile:
+			kind = coreai.PartFile
+		default:
+			continue
+		}
+		part := coreai.ContentPart{
+			Type:      kind,
+			URL:       strings.TrimSpace(seg.URL),
+			MediaHash: strings.TrimSpace(seg.MediaHash),
+			MIME:      strings.TrimSpace(seg.MIME),
+			Name:      strings.TrimSpace(seg.Name),
+			Size:      seg.Size,
+		}
+		if p.media != nil && part.MediaHash != "" {
+			hash, err := media.NormalizeHash(part.MediaHash)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", coreai.ErrInvalidContent, err)
+			}
+			ref := media.Ref{Hash: hash}
+			entry, statErr := p.media.Stat(ctx, ref)
+			data, getErr := p.media.Get(ctx, ref)
+			switch {
+			case getErr == nil:
+				part.MediaHash = hash
+				part.Data = data
+				part.Size = int64(len(data))
+				if part.MIME == "" && statErr == nil {
+					part.MIME = entry.MIME
+				}
+				if part.Name == "" && statErr == nil {
+					part.Name = entry.Name
+				}
+			case part.URL == "":
+				return nil, fmt.Errorf("ai: load media reference: %w", getErr)
+			default:
+				// 缓存缺失时保留 URL 引用，由 Provider 决定是否可编码。
+			}
+		}
+		if part.URL == "" && part.MediaHash == "" && len(part.Data) == 0 {
+			continue
+		}
+		parts = append(parts, part)
+	}
+	return parts, nil
+}
+
+func (p *Plugin) buildRequest(c *engine.Context, prompt string, parts []coreai.ContentPart) coreai.Request {
 	messages := make([]coreai.Message, 0, p.historyLimit+2)
 	if system := strings.TrimSpace(p.systemPrompt); system != "" {
 		messages = append(messages, coreai.Message{Role: coreai.RoleSystem, Content: system})
 	}
 	messages = append(messages, p.historyMessages(c)...)
-	messages = append(messages, coreai.Message{Role: coreai.RoleUser, Content: prompt})
-	return coreai.Request{
+	messages = append(messages, coreai.Message{Role: coreai.RoleUser, Content: prompt, Parts: parts})
+	req := coreai.Request{
 		Model:     p.currentModel(),
 		Messages:  messages,
 		Tools:     p.registry.List(),
 		MaxTokens: p.maxTokens,
 	}
+	if p.reasoningEffort != "" {
+		req.Reasoning = &coreai.ReasoningConfig{Effort: p.reasoningEffort}
+	}
+	return req
 }
 
 // historyPromptEntry 是历史记录的结构化提示词载体。
@@ -183,7 +255,7 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 	for round := 0; ; round++ {
 		resp, err := p.complete(c.Context(), c, req, fmt.Sprintf("ai-%d", round))
 		if err != nil {
-			redactedErr := p.redactError(err)
+			redactedErr := p.redactErrorForRequest(err, req)
 			if p.logger != nil {
 				p.logger.Warn("ai: provider call failed", "provider", p.providerName, "error", redactedErr)
 			}
@@ -210,11 +282,13 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 				})
 				continue
 			}
-			output, execErr := p.registry.Execute(c.Context(), call.Name, call.Arguments, authorizer)
+			result, execErr := p.registry.ExecuteResult(c.Context(), call.Name, call.Arguments, authorizer)
 			status := "ok"
-			content := p.redact(output)
+			content := p.redact(result.Content)
+			var parts []coreai.ContentPart
 			switch {
 			case execErr == nil:
+				parts = p.redactParts(result.Parts)
 			case errors.Is(execErr, coreai.ErrToolDenied):
 				status = "denied"
 				content = "工具调用被拒绝：当前用户没有所需权限，工具未执行。"
@@ -228,6 +302,7 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 				Name:       call.Name,
 				ToolCallID: call.ID,
 				Content:    content,
+				Parts:      parts,
 			})
 		}
 	}
@@ -239,7 +314,20 @@ func (p *Plugin) run(c *engine.Context, req coreai.Request) error {
 // 工具调用回合不发送正文分片，等下一轮拿到最终回答后再开流。平台未声明
 // Stream 能力时直接走 Chat，把整条回复作为普通消息发送。
 func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Request, id string) (coreai.Response, error) {
-	if !p.stream || !p.streamSupported {
+	if err := coreai.ValidateRequestContent(req, p.contentLimits); err != nil {
+		return coreai.Response{}, err
+	}
+	caps := coreai.CapabilitiesOf(p.provider)
+	providerName := coreai.ProviderNameOf(p.provider)
+	streaming := p.stream && p.streamSupported
+	if streaming {
+		if err := coreai.ValidateCapabilities(providerName, caps, req, true); err != nil {
+			return coreai.Response{}, err
+		}
+	} else if err := coreai.ValidateCapabilities(providerName, caps, req, false); err != nil {
+		return coreai.Response{}, err
+	}
+	if !streaming {
 		resp, err := p.provider.Chat(ctx, req)
 		if err != nil {
 			return coreai.Response{}, err
@@ -251,6 +339,7 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 	seq := 0
 	var resp coreai.Response
 	err := p.provider.Stream(ctx, req, func(delta coreai.Delta) error {
+		// 推理增量不展示到平台，避免泄露内部思考内容。
 		if delta.Content != "" {
 			text.WriteString(delta.Content)
 			if err := c.Stream(id, seq, false, p.redact(text.String())); err != nil {
@@ -310,6 +399,55 @@ func (p *Plugin) auditTool(c *engine.Context, call coreai.ToolCall, status strin
 		Account: ev.AccountRef().Key(),
 		Meta:    meta,
 	})
+}
+
+func (p *Plugin) redactParts(parts []coreai.ContentPart) []coreai.ContentPart {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := make([]coreai.ContentPart, len(parts))
+	for i, part := range parts {
+		part.Text = p.redact(part.Text)
+		part.URL = p.redact(part.URL)
+		part.Name = p.redact(part.Name)
+		out[i] = part
+	}
+	return out
+}
+
+// redactErrorForRequest 按策略脱敏 Provider 错误：配置秘密/请求头 + 长度
+// >= 8 rune 的消息正文（包括当前提示词、系统提示词与历史）都替换为占位符。
+func (p *Plugin) redactErrorForRequest(err error, req coreai.Request) string {
+	if err == nil {
+		return ""
+	}
+	text := p.redactError(err)
+	var prompts []string
+	for _, msg := range req.Messages {
+		for _, part := range coreai.MessageParts(msg) {
+			if part.Type != coreai.PartText {
+				continue
+			}
+			trimmed := strings.TrimSpace(part.Text)
+			if utf8.RuneCountInString(trimmed) >= 8 {
+				prompts = append(prompts, trimmed)
+			}
+		}
+	}
+	slices.SortFunc(prompts, func(a, b string) int {
+		switch {
+		case len(a) > len(b):
+			return -1
+		case len(a) < len(b):
+			return 1
+		default:
+			return strings.Compare(a, b)
+		}
+	})
+	for _, prompt := range prompts {
+		text = strings.ReplaceAll(text, prompt, "[REDACTED_PROMPT]")
+	}
+	return text
 }
 
 func truncateRunes(s string, max int) string {

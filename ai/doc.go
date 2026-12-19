@@ -3,8 +3,11 @@
 // 该包只放框架级、与账号/插件无关的能力，不读取配置、不注册命令、不持有
 // 账号状态，也不发起任何隐式网络请求：
 //
-//   - [Provider]：Chat/Stream 抽象；[EchoProvider] 完全离线，
-//     [OpenAIProvider] 只在被显式调用时访问配置的兼容端点；
+//   - [Provider]：Chat/Stream 抽象与 [ProviderCapabilities] 能力矩阵；
+//     [EchoProvider] 完全离线，[OpenAIProvider] 与 [AnthropicProvider] 只在被显式
+//     调用时访问配置的兼容端点；多模态 [ContentPart]、SSE 解码、[RetryPolicy]/
+//     [ResilientProvider] 重试/fallback 与 typed unsupported 错误；
+//   - [ModelLister]/[TextEmbedder]：可选模型列表与 Provider 内嵌嵌入能力；
 //   - [Tool] / [Registry]：工具发现、权限检查与执行；执行前必须通过
 //     [Authorizer]，拒绝的工具不会运行；
 //   - [MCPClient]：JSON-RPC 2.0 over HTTP 的 MCP 客户端，负责
