@@ -107,16 +107,20 @@ func (p *OpenAIProvider) EmbedTexts(ctx context.Context, req EmbedTextsRequest) 
 	if p.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
+	redactionReq := embeddingRedactionRequest(req.Inputs)
+	redactErr := func(text string) string {
+		return redactPromptText(redactSecrets(text, p.apiKey), redactionReq)
+	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return EmbedTextsResponse{}, ctxErr
 		}
-		return EmbedTextsResponse{}, wrapRequestError("openai", err)
+		return EmbedTextsResponse{}, redactErrorText(wrapRequestError("openai", err), redactErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		err := p.httpError(resp, Request{})
+		err := p.httpError(resp, redactionReq)
 		return EmbedTextsResponse{}, err
 	}
 	var decoded struct {
@@ -129,10 +133,10 @@ func (p *OpenAIProvider) EmbedTexts(ctx context.Context, req EmbedTextsRequest) 
 		Error *openAIError `json:"error,omitempty"`
 	}
 	if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-		return EmbedTextsResponse{}, fmt.Errorf("ai: openai decode embedding response: %w", err)
+		return EmbedTextsResponse{}, fmt.Errorf("ai: openai decode embedding response: %w", redactErrorText(err, redactErr))
 	}
 	if decoded.Error != nil {
-		return EmbedTextsResponse{}, &ProviderError{Provider: "openai", Type: decoded.Error.Type, Message: p.redactMessage(decoded.Error.Message, Request{})}
+		return EmbedTextsResponse{}, &ProviderError{Provider: "openai", Type: decoded.Error.Type, Message: p.redactMessage(decoded.Error.Message, redactionReq)}
 	}
 	if len(decoded.Data) != len(req.Inputs) {
 		return EmbedTextsResponse{}, fmt.Errorf("%w: response returned %d embeddings for %d inputs", ErrEmbeddingInvalid, len(decoded.Data), len(req.Inputs))

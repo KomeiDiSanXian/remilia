@@ -66,6 +66,7 @@ type Plugin struct {
 
 	// timeout 用于预算预留过期时间（崩溃/挂起预留自动释放）。
 	timeout  time.Duration
+	retry    retryConfig
 	registry *coreai.Registry
 	kb       *coreai.KnowledgeBase
 	media    media.Store
@@ -204,6 +205,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		toolSem:         make(chan struct{}, max(1, cfg.tools.maxConcurrency)),
 		approvalTokens:  make(map[string]*approvalToken),
 		timeout:         cfg.timeout,
+		retry:           cfg.retry,
 		engine:          pctx.Engine,
 		audit:           pctx.Audit,
 		logger:          logger,

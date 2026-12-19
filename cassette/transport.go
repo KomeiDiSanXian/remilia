@@ -54,7 +54,7 @@ func (t *transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		m.recordCall("unrecorded", t.service, method, redactedURL)
 		return nil, &UnrecordedError{Service: t.service, Method: method, URL: redactedURL}
 	}
-	fp := requestFingerprint(req, body)
+	fp := m.requestFingerprint(req, body)
 	if _, loadErr := m.ensureLoaded(t.service); loadErr != nil {
 		return nil, loadErr
 	}
@@ -104,6 +104,17 @@ func (t *transport) replay(req *http.Request, body []byte, fp, method, redactedU
 	entry, found, similar, err := m.lookupEntry(t.service, fp, method, redactedURL)
 	if err != nil {
 		return nil, err
+	}
+	if !found {
+		if legacy := legacyRequestFingerprint(req, body); legacy != fp {
+			legacyEntry, legacyFound, legacySimilar, legacyErr := m.lookupEntry(t.service, legacy, method, redactedURL)
+			if legacyErr != nil {
+				return nil, legacyErr
+			}
+			if legacyFound {
+				entry, found, similar = legacyEntry, true, legacySimilar
+			}
+		}
 	}
 	if found {
 		resp, err := m.responseFromEntry(req, t.service, entry)

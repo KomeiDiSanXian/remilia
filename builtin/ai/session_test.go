@@ -689,7 +689,7 @@ func TestBudgetRateLimitWindowCostAndExpiredReservationRecovery(t *testing.T) {
 		t.Fatalf("cost used = %v, want ~0.02 within budget", settled2.Snapshot.CostUsed)
 	}
 
-	// 过期未结算预留自动释放，旧预留结算不得重复退款。
+	// 过期未结算预留自动释放；旧预留的迟到结算仍按实际用量补记，不重复退款。
 	now = now.Add(time.Hour)
 	budgetPolicy := ChatPolicy{SchemaVersion: 1, HistoryMode: HistoryModeSession, BudgetTokens: 100, RateWindow: "1m"}
 	stale, err := budgets.Reserve(ctx, "expire-chat", "stale", budgetPolicy, 10, 30, 0, now, time.Minute)
@@ -705,19 +705,30 @@ func TestBudgetRateLimitWindowCostAndExpiredReservationRecovery(t *testing.T) {
 	if snap.PendingCount != 1 || snap.TokensUsed != fresh.TokensReserved || snap.TokensUsed > budgetPolicy.BudgetTokens {
 		t.Fatalf("after stale expiry snapshot = %+v (fresh=%d)", snap, fresh.TokensReserved)
 	}
-	if _, err := stale.Settle(ctx, 5, 0); err != nil {
+	staleSettled, err := stale.Settle(ctx, 5, 0)
+	if err != nil {
 		t.Fatalf("stale settle after expiry: %v", err)
 	}
+	if !staleSettled.Recovered || staleSettled.ChargedTokens != 5 {
+		t.Fatalf("stale settlement = %+v, want recovered charged 5", staleSettled)
+	}
 	snap2, _ := budgets.Snapshot(ctx, "expire-chat")
-	if snap2.TokensUsed != snap.TokensUsed {
-		t.Fatalf("stale settle double-refunded: used %d -> %d", snap.TokensUsed, snap2.TokensUsed)
+	if snap2.TokensUsed != snap.TokensUsed+5 || snap2.PendingCount != 1 {
+		t.Fatalf("stale settle usage = %+v, want used %d pending 1", snap2, snap.TokensUsed+5)
+	}
+	if again, err := stale.Settle(ctx, 10, 0); err != nil || again.ChargedTokens != 5 {
+		t.Fatalf("idempotent stale settle = (%+v, %v)", again, err)
+	}
+	snap2b, _ := budgets.Snapshot(ctx, "expire-chat")
+	if snap2b.TokensUsed != snap2.TokensUsed {
+		t.Fatalf("stale settle repeated changed usage: %d -> %d", snap2.TokensUsed, snap2b.TokensUsed)
 	}
 	if _, err := fresh.Release(ctx); err != nil {
 		t.Fatalf("fresh release: %v", err)
 	}
 	snap3, _ := budgets.Snapshot(ctx, "expire-chat")
-	if snap3.TokensUsed != 0 || snap3.PendingCount != 0 {
-		t.Fatalf("after release = %+v, want zero used", snap3)
+	if snap3.TokensUsed != 5 || snap3.PendingCount != 0 {
+		t.Fatalf("after release = %+v, want used 5 pending 0", snap3)
 	}
 
 	// 损坏预算记录返回 typed error，不阻断其他 chat；Reset 恢复。

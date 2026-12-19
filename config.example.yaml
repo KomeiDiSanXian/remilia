@@ -575,7 +575,7 @@ plugins:
   #   api_version: "2023-06-01" # 仅 anthropic：anthropic-version 头（默认 2023-06-01）
   #   model: "gpt-4.1-mini"
   #   timeout: 30s            # (0, 5m]
-  #   max_tokens: 1024        # [0, 32768]；anthropic reasoning_effort 需 > 1024
+  #   max_tokens: 1024        # [0, 32768]；anthropic reasoning_effort 需严格大于 1024/4096/8192 预算
   #   history_limit: 10       # opt-in 会话注入 messagelog 最近 N 条消息；0=不注入
   #   history_chats: []       # 允许注入历史的会话 ID 白名单（默认空=不注入）
   #   session:                # 会话记忆/每会话策略/预算（#434）；默认关闭保持 opt-in
