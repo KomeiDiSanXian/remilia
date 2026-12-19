@@ -79,7 +79,9 @@ func (s *spoolRedisServer) handle(conn net.Conn) {
 			}
 			_, _ = io.WriteString(conn, "-WRONGPASS invalid username-password pair or user is disabled.\r\n")
 		case "PING":
-			if !authed {
+			// 配置为空凭据时模拟无 requirepass 的 Redis，允许未认证 PING；
+			// 否则与真实 requirepass/ACL 部署一致返回 NOAUTH。
+			if !authed && (s.user != "" || s.password != "") {
 				_, _ = io.WriteString(conn, "-NOAUTH Authentication required.\r\n")
 				continue
 			}
@@ -228,7 +230,7 @@ func TestOpenHistorianPropagatesRedisCredentials(t *testing.T) {
 }
 
 // TestParseConfigSpoolRedisCredentials 确认新字段能通过严格 YAML 解码，
-// 且 --check 与启动读取的是同一份配置（#305）。
+// 且 --check 与启动读取的是同一份配置（#305/#536）。
 func TestParseConfigSpoolRedisCredentials(t *testing.T) {
 	body := `
 version: 1
@@ -261,12 +263,63 @@ accounts:
 		t.Fatalf("SpoolRedisCredentials = %q/%q, want spool-user/spool-pass", user, password)
 	}
 
-	fallback := strings.Replace(body, "    username: spool-user\n    password: spool-pass\n", "", 1)
-	cfg, err = ParseConfig([]byte(fallback))
+	// #536：node 模式 etcd/k8s 租约凭据只用于租约服务，绝不能作为共享
+	// Redis 的 fallback 凭据发送给 spool/state/outbox/dedup/sent/identity。
+	noSpoolCreds := strings.Replace(body, "    username: spool-user\n    password: spool-pass\n", "", 1)
+	cfg, err = ParseConfig([]byte(noSpoolCreds))
 	if err != nil {
-		t.Fatalf("ParseConfig fallback: %v", err)
+		t.Fatalf("ParseConfig etcd without spool creds: %v", err)
 	}
-	if user, password := cfg.SpoolRedisCredentials(); user != "lease-user" || password != "lease-pass" {
-		t.Fatalf("fallback credentials = %q/%q, want lease-user/lease-pass", user, password)
+	if user, password := cfg.RedisCredentials(); user != "" || password != "" {
+		t.Fatalf("etcd lease credentials leaked to shared Redis: %q/%q, want empty", user, password)
+	}
+
+	k8sBody := strings.Replace(body, `backend: etcd
+    endpoints: ["127.0.0.1:2379"]`, `backend: k8s`, 1)
+	cfg, err = ParseConfig([]byte(k8sBody))
+	if err != nil {
+		t.Fatalf("ParseConfig k8s: %v", err)
+	}
+	if user, password := cfg.RedisCredentials(); user != "spool-user" || password != "spool-pass" {
+		t.Fatalf("k8s explicit spool credentials = %q/%q, want spool-user/spool-pass", user, password)
+	}
+	cfg, err = ParseConfig([]byte(strings.Replace(k8sBody, "    username: spool-user\n    password: spool-pass\n", "", 1)))
+	if err != nil {
+		t.Fatalf("ParseConfig k8s without spool creds: %v", err)
+	}
+	if user, password := cfg.RedisCredentials(); user != "" || password != "" {
+		t.Fatalf("k8s lease credentials leaked to shared Redis: %q/%q, want empty", user, password)
+	}
+
+	// 仅当 lease 后端本身是 redis 时才沿用 ha.lease 凭据（同一 Redis 服务）。
+	redisLease := `
+version: 1
+ha:
+  mode: node
+  profile: standard
+  lease:
+    backend: redis
+    addr: redis.internal:6379
+    username: lease-user
+    password: lease-pass
+    allow_unsafe_redis: true
+  spool:
+    backend: redis
+    addr: redis.internal:6379
+state:
+  backend: redis
+  addr: redis.internal:6379
+accounts:
+  - tenant: t
+    platform: onebot
+    account: "1"
+    onebot: {mode: reverse, listen: "127.0.0.1:18080"}
+`
+	cfg, err = ParseConfig([]byte(redisLease))
+	if err != nil {
+		t.Fatalf("ParseConfig redis lease: %v", err)
+	}
+	if user, password := cfg.RedisCredentials(); user != "lease-user" || password != "lease-pass" {
+		t.Fatalf("redis lease fallback credentials = %q/%q, want lease-user/lease-pass", user, password)
 	}
 }

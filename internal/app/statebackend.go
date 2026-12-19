@@ -87,8 +87,9 @@ func OpenStateStore(ctx context.Context, cfg *Config, ac AccountConfig, spec Sta
 		if addr == "" {
 			addr = cfg.HA.Outbox.Addr
 		}
-		username := cfg.HA.Lease.Username
-		password := cfg.HA.Lease.Password
+		// #536：默认与 spool/outbox/dedup/sent/identity 共用同一份 Redis 凭据；
+		// spec 显式凭据（备份/迁移 CLI）仍优先。
+		username, password := cfg.RedisCredentials()
 		if spec.Username != "" || spec.Password != "" {
 			username, password = spec.Username, spec.Password
 		}

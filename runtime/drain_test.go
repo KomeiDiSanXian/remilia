@@ -771,10 +771,11 @@ func TestManagerPlacementFiltersStart(t *testing.T) {
 	}
 	policy := PlacementPolicy{AntiAffinity: []PlacementSelector{{Tenants: []string{"t"}}}}
 	mgr, err := NewAccountManager(ManagerConfig{
-		Leases:     leases,
-		LeaseTTL:   time.Minute,
-		NewRuntime: factory,
-		Placement:  policy,
+		Leases:        leases,
+		LeaseTTL:      time.Minute,
+		RenewInterval: 30 * time.Second,
+		NewRuntime:    factory,
+		Placement:     policy,
 		OnPlacementSkip: func(account identity.AccountRef, reason string) {
 			mu.Lock()
 			skipped = append(skipped, PlacementSkip{Account: account, Reason: reason})
@@ -802,7 +803,7 @@ func TestManagerPlacementFiltersStart(t *testing.T) {
 	}
 
 	// 另一个没有 anti-affinity 的节点可以拿到租约。
-	mgr2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	mgr2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory})
 	if err != nil {
 		t.Fatalf("NewAccountManager 2: %v", err)
 	}

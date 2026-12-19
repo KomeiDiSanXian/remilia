@@ -191,6 +191,7 @@ func TestManagerStandbyPrepareReusesRuntime(t *testing.T) {
 	m, err := NewAccountManager(ManagerConfig{
 		Leases:         leases,
 		LeaseTTL:       time.Minute,
+		RenewInterval:  30 * time.Second,
 		StandbyPrepare: true,
 		NewRuntime:     factory,
 	})

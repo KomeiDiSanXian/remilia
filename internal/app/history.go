@@ -24,9 +24,9 @@ func OpenHistorian(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Hi
 		}
 		return reader, noop, nil
 	case "redis":
-		// #305：回放同样读取 spool，必须复用运行期的凭据解析，否则
-		// requirepass/ACL 部署下 remilia-replay 会以 NOAUTH 失败。
-		username, password := cfg.SpoolRedisCredentials()
+		// #305/#536：回放同样读取 spool，必须复用运行期的共享 Redis 凭据解析，
+		// 否则 requirepass/ACL 部署下 remilia-replay 会以 NOAUTH 失败。
+		username, password := cfg.RedisCredentials()
 		s, err := redisstream.Open(ctx, redisstream.Config{
 			Account:  ac.AccountRef(),
 			Addr:     cfg.HA.Spool.Addr,

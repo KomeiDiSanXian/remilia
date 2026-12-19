@@ -83,9 +83,10 @@ func TestRuntimeReadyzReflectsSourceHealthAndRecovery(t *testing.T) {
 		})
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
-		Leases:     leases,
-		LeaseTTL:   time.Minute,
-		NewRuntime: factory,
+		Leases:        leases,
+		LeaseTTL:      time.Minute,
+		RenewInterval: 30 * time.Second,
+		NewRuntime:    factory,
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)

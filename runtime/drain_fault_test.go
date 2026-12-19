@@ -720,9 +720,10 @@ func TestManagerDrainReleaseFailureReportedAndResourcesStopped(t *testing.T) {
 	}
 	// 释放失败的租约仍在底层持有：其他节点不能立即接管。
 	other, err := NewAccountManager(ManagerConfig{
-		Leases:     base,
-		LeaseTTL:   time.Minute,
-		NewRuntime: factory,
+		Leases:        base,
+		LeaseTTL:      time.Minute,
+		RenewInterval: 30 * time.Second,
+		NewRuntime:    factory,
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager other: %v", err)

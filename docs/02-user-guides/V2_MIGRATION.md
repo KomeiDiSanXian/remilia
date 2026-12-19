@@ -184,16 +184,31 @@ ha:
   lease:
     backend: etcd               # 或 k8s；严格 fencing
     endpoints: ["10.0.0.10:2379"]
-    ttl: 10s
+    username: "${ETCD_USERNAME}" # 只用于 etcd/k8s 租约，绝不会发送给 Redis
+    password: "${ETCD_PASSWORD}"
+    ttl: 10s                    # ttl > 0，renew > 0 且 renew < ttl，grace >= 0 且 grace < ttl
     renew: 3s
     grace: 0s
   spool:
     backend: redis
     addr: "10.0.0.20:6379"
+    username: "${REDIS_USERNAME}" # 所有共享 Redis 消费方统一使用这份凭据
+    password: "${REDIS_PASSWORD}"
   outbox:
     backend: redis
     addr: "10.0.0.20:6379"
+state:
+  backend: redis
+  addr: "10.0.0.20:6379"        # node 模式必须与 ha.spool.addr 一致
 ```
+
+- node 模式下 `state.addr`、`ha.outbox.addr`、`identity.addr`（启用 redis 时）必须与
+  `ha.spool.addr` 一致；显式 `ha.spool.username/password` 统一用于
+  spool/state/outbox/dedup/sent/identity。etcd/k8s 租约凭据只用于租约服务，
+  不会发送给 Redis；仅当 `lease.backend: redis` 且地址相同时才回退复用租约凭据。
+- `ha.lease.ttl/renew/grace` 非法值（`ttl <= 0`、`renew <= 0`、`grace < 0`、
+  `renew >= ttl`、`grace >= ttl` 或非法 duration）会被 `remilia --check`/启动拒绝；
+  默认值为 `10s/3s/0s`。
 
 - 账号 lease key 为 `account/{tenant}/{platform}/{account}`；`epoch` 随接管
   单调递增，并注入 `DedupStore.Claim` 与 `Effect`。

@@ -330,7 +330,7 @@ func TestAccountManagerLifecycle(t *testing.T) {
 		})
 		return rt, err
 	}
-	m, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	m, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)
 	}
@@ -354,7 +354,7 @@ func TestAccountManagerLifecycle(t *testing.T) {
 		t.Fatalf("account should be ready: %+v", statuses[0])
 	}
 
-	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory})
 	if err != nil {
 		t.Fatalf("NewAccountManager 2: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestAccountManagerReconcileTakesHeldAccount(t *testing.T) {
 		})
 	}
 	m, err := NewAccountManager(ManagerConfig{
-		Leases: &heldOnceLease{}, LeaseTTL: time.Minute, NewRuntime: factory,
+		Leases: &heldOnceLease{}, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory,
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)
@@ -550,7 +550,7 @@ func TestManagerRestartAfterStartFailure(t *testing.T) {
 			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
 		})
 	}
-	m, err := NewAccountManager(ManagerConfig{Leases: lease.NewMemory(), LeaseTTL: time.Minute, NewRuntime: factory})
+	m, err := NewAccountManager(ManagerConfig{Leases: lease.NewMemory(), LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)
 	}
@@ -777,7 +777,7 @@ func TestPlannedHandoverCompletes(t *testing.T) {
 			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
 		})
 	}
-	m1, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	m1, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory})
 	if err != nil {
 		t.Fatalf("m1: %v", err)
 	}
@@ -787,7 +787,7 @@ func TestPlannedHandoverCompletes(t *testing.T) {
 	if err := m1.Stop(ctx); err != nil {
 		t.Fatalf("Stop m1: %v", err)
 	}
-	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, NewRuntime: factory})
+	m2, err := NewAccountManager(ManagerConfig{Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: factory})
 	if err != nil {
 		t.Fatalf("m2: %v", err)
 	}

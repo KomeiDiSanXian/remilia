@@ -348,6 +348,95 @@ func TestProjectDoctorConfigSpoolCredentials(t *testing.T) {
 	}
 }
 
+// TestProjectDoctorConfigNodeModeSharedRedisCredentials 回归 #536：node 模式
+// 显式 ha.spool 凭据必须投影到 state/spool/outbox，etcd/k8s 租约凭据只保留
+// 在 lease 后端，绝不发送给 Redis 探测。
+func TestProjectDoctorConfigNodeModeSharedRedisCredentials(t *testing.T) {
+	cases := []struct {
+		name       string
+		leaseYAML  string
+		spoolCreds string
+		wantUser   string
+		wantPass   string
+		leaseUser  string
+		leasePass  string
+	}{
+		{
+			name:       "etcd lease with explicit shared credentials",
+			leaseYAML:  `{backend: etcd, endpoints: ["etcd.internal:2379"], username: etcd-user, password: etcd-pass}`,
+			spoolCreds: "    username: shared-user\n    password: shared-pass\n",
+			wantUser:   "shared-user",
+			wantPass:   "shared-pass",
+			leaseUser:  "etcd-user",
+			leasePass:  "etcd-pass",
+		},
+		{
+			name:      "etcd lease credentials not projected to redis",
+			leaseYAML: `{backend: etcd, endpoints: ["etcd.internal:2379"], username: etcd-user, password: etcd-pass}`,
+			leaseUser: "etcd-user",
+			leasePass: "etcd-pass",
+		},
+		{
+			name:      "k8s lease credentials not projected to redis",
+			leaseYAML: `{backend: k8s, username: k8s-user, password: k8s-pass}`,
+			leaseUser: "k8s-user",
+			leasePass: "k8s-pass",
+		},
+		{
+			name:      "redis lease falls back to lease credentials",
+			leaseYAML: `{backend: redis, addr: "redis.internal:6379", allow_unsafe_redis: true, username: lease-user, password: lease-pass}`,
+			wantUser:  "lease-user",
+			wantPass:  "lease-pass",
+			leaseUser: "lease-user",
+			leasePass: "lease-pass",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`
+version: 1
+state: {backend: redis}
+ha:
+  mode: node
+  profile: standard
+  lease: %s
+  spool:
+    backend: redis
+    addr: "redis.internal:6379"
+%s  outbox: {backend: redis}
+accounts:
+  - tenant: t
+    platform: onebot
+    account: "1"
+    onebot: {mode: reverse, listen: "127.0.0.1:18080"}
+`, tc.leaseYAML, tc.spoolCreds)
+			path := writeConfig(t, body)
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			projected := projectDoctorConfig(cfg, path)
+			for _, got := range []struct {
+				name string
+				user string
+				pass string
+			}{
+				{"state", projected.State.Username, projected.State.Password},
+				{"spool", projected.Spool.Username, projected.Spool.Password},
+				{"outbox", projected.Outbox.Username, projected.Outbox.Password},
+			} {
+				if got.user != tc.wantUser || got.pass != tc.wantPass {
+					t.Fatalf("%s credentials = %q/%q, want %q/%q", got.name, got.user, got.pass, tc.wantUser, tc.wantPass)
+				}
+			}
+			if projected.Lease.Username != tc.leaseUser || projected.Lease.Password != tc.leasePass {
+				t.Fatalf("lease credentials = %q/%q, want %q/%q",
+					projected.Lease.Username, projected.Lease.Password, tc.leaseUser, tc.leasePass)
+			}
+		})
+	}
+}
+
 func TestProjectDoctorConfigSQLitePath(t *testing.T) {
 	root := t.TempDir()
 	path := writeConfig(t, fmt.Sprintf(`

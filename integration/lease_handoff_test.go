@@ -152,7 +152,7 @@ func TestAccountManagerFileLeaseHandoffRealStateOutbox(t *testing.T) {
 	mgrA, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:        leaseA,
 		LeaseTTL:      time.Minute,
-		RenewInterval: time.Hour,
+		RenewInterval: 30 * time.Second,
 		NewRuntime:    factory("node-a"),
 	})
 	if err != nil {
@@ -161,7 +161,7 @@ func TestAccountManagerFileLeaseHandoffRealStateOutbox(t *testing.T) {
 	mgrB, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:        leaseB,
 		LeaseTTL:      time.Minute,
-		RenewInterval: time.Hour,
+		RenewInterval: 30 * time.Second,
 		NewRuntime:    factory("node-b"),
 	})
 	if err != nil {
@@ -332,7 +332,7 @@ func TestAccountManagerDrainIncompleteRetainsLease(t *testing.T) {
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
 		Leases:        leaseA,
 		LeaseTTL:      time.Minute,
-		RenewInterval: time.Hour,
+		RenewInterval: 30 * time.Second,
 		NewRuntime:    func(identity.AccountRef) (*runtime.Runtime, error) { return rt, nil },
 	})
 	if err != nil {
@@ -477,7 +477,7 @@ func TestAccountManagerMemoryLeaseHandoff(t *testing.T) {
 		}
 	}
 	mgrA, err := runtime.NewAccountManager(runtime.ManagerConfig{
-		Leases: leases, LeaseTTL: time.Minute, RenewInterval: time.Hour, NewRuntime: makeFactory(),
+		Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: makeFactory(),
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager A: %v", err)
@@ -498,7 +498,7 @@ func TestAccountManagerMemoryLeaseHandoff(t *testing.T) {
 	}
 
 	mgrB, err := runtime.NewAccountManager(runtime.ManagerConfig{
-		Leases: leases, LeaseTTL: time.Minute, RenewInterval: time.Hour, NewRuntime: makeFactory(),
+		Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second, NewRuntime: makeFactory(),
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager B: %v", err)

@@ -271,13 +271,16 @@ ha:
     backend: memory          # memory | file | redis | etcd | k8s
     # addr / username / password / endpoints / namespace / prefix / dir
     # allow_unsafe_redis: false
+    # #536：ttl > 0、renew > 0 且 renew < ttl、grace >= 0 且 grace < ttl；默认 10s/3s/0s
     ttl: 10s
     renew: 3s
     grace: 0s
   spool:
     backend: wal             # wal | redis
     # addr: redis.internal:6379
-    # username: redis-user   # #305：显式凭据；留空时复用 ha.lease
+    # #305/#536：显式凭据统一用于 spool/state/outbox/dedup/sent/identity；
+    # 留空时仅 lease.backend=redis 且地址一致才复用 ha.lease；etcd/k8s 凭据绝不发给 Redis
+    # username: redis-user
     # password: "${REDIS_PASSWORD}"
     # history_retention: 336h # WAL 已提交记录归档保留窗口（默认 14 天，#231）
   outbox:
@@ -287,7 +290,9 @@ ha:
 
 - 单进程：`lease: memory` + `spool: wal` + `outbox: file`。
 - 单机多进程：`lease: file`；数据目录必须按进程/账号隔离。
-- 跨机 HA：`lease: etcd|k8s` + `spool: redis` + `outbox: redis`。
+- 跨机 HA：`lease: etcd|k8s` + `spool: redis` + `outbox: redis`；node 模式下
+  `spool/state/outbox/identity` 的共享 Redis 地址必须一致，共享凭据通过
+  `ha.spool.username/password` 配置（etcd/k8s 租约凭据不发送给 Redis）。
 - `file` outbox 在 kill -9 下仍有跨机丢失/重复窗口；exactly-once 不是端到端保证。
 
 ## 日志与热加载

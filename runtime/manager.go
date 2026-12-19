@@ -112,20 +112,22 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 	if cfg.NewRuntime == nil {
 		return nil, errors.New("runtime: runtime factory is required")
 	}
+	// #536：租约时序必须显式合法，不能静默替换 TTL/grace 或接受
+	// renew >= ttl（否则租约可能在两次续约之间过期，产生 split-brain 窗口）。
 	if cfg.LeaseTTL <= 0 {
-		cfg.LeaseTTL = 30 * time.Second
+		return nil, fmt.Errorf("runtime: lease ttl must be > 0, got %s", cfg.LeaseTTL)
 	}
 	if cfg.RenewInterval <= 0 {
-		cfg.RenewInterval = cfg.LeaseTTL / 3
+		return nil, fmt.Errorf("runtime: lease renew interval must be > 0, got %s", cfg.RenewInterval)
 	}
-	if cfg.RenewInterval <= 0 {
-		cfg.RenewInterval = time.Second
+	if cfg.RenewInterval >= cfg.LeaseTTL {
+		return nil, fmt.Errorf("runtime: lease renew interval %s must be less than lease ttl %s", cfg.RenewInterval, cfg.LeaseTTL)
 	}
 	if cfg.SelfFenceGrace < 0 {
-		cfg.SelfFenceGrace = 0
+		return nil, fmt.Errorf("runtime: self-fence grace must be >= 0, got %s", cfg.SelfFenceGrace)
 	}
 	if cfg.SelfFenceGrace >= cfg.LeaseTTL {
-		cfg.SelfFenceGrace = cfg.LeaseTTL / 2
+		return nil, fmt.Errorf("runtime: self-fence grace %s must be less than lease ttl %s", cfg.SelfFenceGrace, cfg.LeaseTTL)
 	}
 	if cfg.Placement.Capacity < 0 {
 		return nil, errors.New("runtime: placement capacity must be >= 0")

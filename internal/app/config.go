@@ -261,7 +261,7 @@ type IdentityConfig struct {
 	// Dir 是 file 后端的目录；默认 data/identity。不同租户按 namespace 隔离。
 	Dir string `yaml:"dir"`
 	// Addr 是 redis 后端的地址；空值依次回退 state.addr、ha.spool.addr、
-	// ha.lease.addr。凭据沿用 ha.lease.username/password。
+	// ha.lease.addr。凭据使用共享 Redis 凭据（RedisCredentials，#536）。
 	Addr string `yaml:"addr"`
 	// MaxEntries 仅对 file 后端生效：单个租户 identity namespace 的条目上限。
 	MaxEntries int `yaml:"max_entries"`
@@ -1052,9 +1052,11 @@ type LeaseConfig struct {
 	Namespace string   `yaml:"namespace"`
 	Prefix    string   `yaml:"prefix"`
 	Dir       string   `yaml:"dir"`
-	TTL       string   `yaml:"ttl"`
-	Renew     string   `yaml:"renew"`
-	Grace     string   `yaml:"grace"`
+	// TTL/Renew/Grace 是租约时序配置（#536）：ttl>0、renew>0 且 renew<ttl、
+	// grace>=0 且 grace<ttl；空值使用默认 10s/3s/0s。
+	TTL   string `yaml:"ttl"`
+	Renew string `yaml:"renew"`
+	Grace string `yaml:"grace"`
 	// AllowUnsafeRedis 允许 node 模式使用非 strict 的 Redis lease。
 	AllowUnsafeRedis bool `yaml:"allow_unsafe_redis"`
 }
@@ -1063,11 +1065,12 @@ type LeaseConfig struct {
 type SpoolConfig struct {
 	Backend string `yaml:"backend"` // wal | redis
 	Addr    string `yaml:"addr"`
-	// Username/Password 是 Redis Streams spool 的显式凭据（#305）。
+	// Username/Password 是共享 Redis 后端的显式凭据（#305/#536）。
 	//
-	// 未配置（两者都为空）时回退到 ha.lease.username/password，与
-	// state/outbox/dedup/sent 使用同一份 Redis 凭据；只要配置了其中
-	// 任意一项，就按显式凭据整体生效，避免拼出不同用户的凭据组合。
+	// node 模式下显式配置后统一用于 spool/state/outbox/dedup/sent/identity；
+	// 只要配置了其中任意一项就按显式凭据整体生效，避免拼出不同用户的凭据
+	// 组合。两者都为空且 ha.lease.backend 为 redis 时沿用 ha.lease 凭据；
+	// etcd/k8s 租约的凭据只用于租约服务，绝不发送给 Redis。
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
 	// HistoryRetention 是 WAL 已提交记录归档的保留窗口（#231）。
@@ -1077,16 +1080,43 @@ type SpoolConfig struct {
 	HistoryRetention string `yaml:"history_retention"`
 }
 
-// SpoolRedisCredentials 返回 Redis spool 使用的用户名和密码（#305）。
+// RedisCredentials 返回共享 Redis 后端（spool/state/outbox/dedup/sent/identity）
+// 使用的用户名和密码（#305/#536）。
 //
-// 显式配置 ha.spool.username/password 时优先；否则继承 ha.lease，
-// 与 state/outbox/dedup/sent 保持一致。任一显式字段非空即视为显式
-// 凭据，避免把不同 Redis 用户的用户名和密码拼在一起。
-func (c *Config) SpoolRedisCredentials() (username, password string) {
+// 显式配置 ha.spool.username/password 时优先，任一字段非空即按显式凭据
+// 整体生效，避免把不同 Redis 用户的用户名和密码拼在一起；两者都为空且
+// ha.lease.backend 为 redis 时沿用 ha.lease 凭据（同一套 Redis 凭据）。
+// etcd/k8s（以及 memory/file）租约凭据只用于租约后端，绝不发送给 Redis。
+func (c *Config) RedisCredentials() (username, password string) {
 	if c.HA.Spool.Username != "" || c.HA.Spool.Password != "" {
 		return c.HA.Spool.Username, c.HA.Spool.Password
 	}
-	return c.HA.Lease.Username, c.HA.Lease.Password
+	if c.HA.Lease.Backend == "redis" {
+		// 仅当租约 Redis 与共享数据 Redis 是同一地址时才复用租约凭据，
+		// 避免把租约 Redis 凭据发送到另一台 Redis（#536）。
+		leaseAddr := strings.TrimSpace(c.HA.Lease.Addr)
+		sharedAddr := strings.TrimSpace(c.HA.Spool.Addr)
+		if sharedAddr == "" {
+			for _, addr := range []string{c.State.Addr, c.HA.Outbox.Addr, c.Identity.Addr} {
+				if addr = strings.TrimSpace(addr); addr != "" {
+					sharedAddr = addr
+					break
+				}
+			}
+		}
+		if leaseAddr == "" || sharedAddr == "" || leaseAddr == sharedAddr {
+			return c.HA.Lease.Username, c.HA.Lease.Password
+		}
+	}
+	return "", ""
+}
+
+// SpoolRedisCredentials 是 RedisCredentials 的兼容别名（#305）。
+//
+// 全部 Redis 消费方都必须通过 RedisCredentials 解析同一份共享凭据，
+// 不能直接读取 ha.lease.username/password（#536）。
+func (c *Config) SpoolRedisCredentials() (username, password string) {
+	return c.RedisCredentials()
 }
 
 // AccountRef 返回账号标识。
@@ -1770,10 +1800,8 @@ func (c *Config) validate() error {
 	if err := c.validateObservability(); err != nil {
 		return err
 	}
-	for _, s := range []string{c.HA.Lease.TTL, c.HA.Lease.Renew, c.HA.Lease.Grace} {
-		if _, err := time.ParseDuration(s); err != nil {
-			return fmt.Errorf("config: invalid duration %q: %w", s, err)
-		}
+	if err := c.validateLeaseTimings(); err != nil {
+		return err
 	}
 	if err := c.validateEgress(); err != nil {
 		return err
@@ -1894,8 +1922,55 @@ func (c *Config) validateAdmin() error {
 	return nil
 }
 
-// validateNodeSharedRedis 确保 node 模式的共享 Redis 后端使用显式、非回环地址。
-// etcd/k8s 租约没有 lease.addr 可继承，空地址或 localhost 会让每个节点写自己的 Redis（#270）。
+// validateLeaseTimings 校验 ha.lease.ttl/renew/grace（#536）。
+//
+// 拒绝零/负值、renew>=ttl、grace>=ttl 与非法 duration；配置默认值
+// （10s/3s/0s）仍由 applyDefaults 在解析后补齐。
+func (c *Config) validateLeaseTimings() error {
+	parse := func(path, raw string) (time.Duration, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return 0, fmt.Errorf("config: %s: duration is empty", path)
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, fmt.Errorf("config: %s: invalid duration %q: %w", path, raw, err)
+		}
+		return d, nil
+	}
+	ttl, err := parse("ha.lease.ttl", c.HA.Lease.TTL)
+	if err != nil {
+		return err
+	}
+	renew, err := parse("ha.lease.renew", c.HA.Lease.Renew)
+	if err != nil {
+		return err
+	}
+	grace, err := parse("ha.lease.grace", c.HA.Lease.Grace)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		return fmt.Errorf("config: ha.lease.ttl must be > 0, got %q", strings.TrimSpace(c.HA.Lease.TTL))
+	}
+	if renew <= 0 {
+		return fmt.Errorf("config: ha.lease.renew must be > 0, got %q", strings.TrimSpace(c.HA.Lease.Renew))
+	}
+	if grace < 0 {
+		return fmt.Errorf("config: ha.lease.grace must be >= 0, got %q", strings.TrimSpace(c.HA.Lease.Grace))
+	}
+	if renew >= ttl {
+		return fmt.Errorf("config: ha.lease.renew (%s) must be less than ha.lease.ttl (%s) so leases renew before expiry", renew, ttl)
+	}
+	if grace >= ttl {
+		return fmt.Errorf("config: ha.lease.grace (%s) must be less than ha.lease.ttl (%s)", grace, ttl)
+	}
+	return nil
+}
+
+// validateNodeSharedRedis 确保 node 模式的共享 Redis 后端使用显式、非回环且一致的地址。
+// etcd/k8s 租约没有 lease.addr 可继承，空地址或 localhost 会让每个节点写自己的 Redis（#270）；
+// node 模式下 spool/state/outbox/identity 共享同一 Redis 与同一份凭据（#536）。
 func (c *Config) validateNodeSharedRedis() error {
 	checks := []struct {
 		key     string
@@ -1905,6 +1980,7 @@ func (c *Config) validateNodeSharedRedis() error {
 		{"ha.spool.addr", c.HA.Spool.Addr, c.HA.Spool.Backend == "redis"},
 		{"state.addr", c.State.Addr, c.State.Backend == "redis"},
 		{"ha.outbox.addr", c.HA.Outbox.Addr, c.HA.Outbox.Backend == "redis"},
+		{"identity.addr", c.Identity.Addr, c.Identity.Enabled && c.Identity.Backend == "redis"},
 		{"ha.lease.addr", c.HA.Lease.Addr, c.HA.Lease.Backend == "redis"},
 	}
 	for _, check := range checks {
@@ -1916,6 +1992,31 @@ func (c *Config) validateNodeSharedRedis() error {
 		}
 		if err := validateSharedRedisAddr(check.key, check.addr); err != nil {
 			return err
+		}
+	}
+	shared := strings.TrimSpace(c.HA.Spool.Addr)
+	sharedChecks := []struct {
+		key     string
+		addr    string
+		enabled bool
+	}{
+		{"state.addr", c.State.Addr, c.State.Backend == "redis"},
+		{"ha.outbox.addr", c.HA.Outbox.Addr, c.HA.Outbox.Backend == "redis"},
+		{"identity.addr", c.Identity.Addr, c.Identity.Enabled && c.Identity.Backend == "redis"},
+	}
+	for _, check := range sharedChecks {
+		if !check.enabled {
+			continue
+		}
+		if addr := strings.TrimSpace(check.addr); addr != shared {
+			return fmt.Errorf("config: %s (%q) must match ha.spool.addr (%q) in ha.mode node; all shared Redis consumers must use one Redis", check.key, addr, shared)
+		}
+	}
+	if c.HA.Lease.Backend == "redis" {
+		leaseAddr := strings.TrimSpace(c.HA.Lease.Addr)
+		explicitCreds := c.HA.Spool.Username != "" || c.HA.Spool.Password != ""
+		if leaseAddr != shared && !explicitCreds {
+			return fmt.Errorf("config: ha.lease.addr (%q) differs from ha.spool.addr (%q) in ha.mode node; set explicit ha.spool.username/password so lease credentials are not sent to the shared Redis", leaseAddr, shared)
 		}
 	}
 	return nil
