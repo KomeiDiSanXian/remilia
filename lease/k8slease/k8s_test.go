@@ -453,6 +453,10 @@ func TestConcurrentAcquireSingleWinnerConflictPath(t *testing.T) {
 			if gets.Add(1) <= 2 {
 				firstGETs.Done()
 				firstGETs.Wait()
+				// 两个首个 GET 必须都返回 404 后再竞争 POST（#519）；若放行后由服务端重查，
+				// 先完成 POST 的一方会让另一方 GET 看到已有 lease，从而不触发 409。
+				http.NotFound(w, r)
+				return true
 			}
 		}
 		return false
