@@ -18,6 +18,7 @@ type Registry struct {
 	deps       map[string]manifestDeps
 	schemas    map[string][]ConfigField
 	validators map[string]func(map[string]any) error
+	reloadable map[string]bool
 	// trust 为 nil 时不启用供应链校验（builtin/native 注册不受影响）。
 	trust *trust.Policy
 }
@@ -30,6 +31,7 @@ func NewRegistry() *Registry {
 		deps:       make(map[string]manifestDeps),
 		schemas:    make(map[string][]ConfigField),
 		validators: make(map[string]func(map[string]any) error),
+		reloadable: make(map[string]bool),
 	}
 }
 
@@ -120,6 +122,7 @@ func (r *Registry) Register(f Factory) error {
 	r.deps[d.Manifest.Name] = manifestDeps{required: required, optional: optional}
 	r.schemas[d.Manifest.Name] = append([]ConfigField(nil), d.ConfigSchema...)
 	r.validators[d.Manifest.Name] = d.ValidateConfig
+	r.reloadable[d.Manifest.Name] = d.Reload != nil
 	return nil
 }
 
@@ -151,6 +154,18 @@ func (r *Registry) ConfigSchema(name string) ([]ConfigField, bool) {
 		return nil, false
 	}
 	return append([]ConfigField(nil), schema...), true
+}
+
+// SupportsInPlaceReload 报告已注册插件描述符是否声明了 Reload 钩子（#554）。
+//
+// 该能力在 Register 时从工厂返回的描述符记录；未注册插件返回 false。
+func (r *Registry) SupportsInPlaceReload(name string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.reloadable[name]
 }
 
 // ValidatePluginConfigs 只按已注册插件的 ConfigSchema 校验 plugins.* 配置。

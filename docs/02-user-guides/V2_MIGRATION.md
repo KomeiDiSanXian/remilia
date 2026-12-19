@@ -248,15 +248,20 @@ ha:
   #167 范围内。
 - 运维写 API：admin 提供只读视图与受 RBAC（viewer/operator/owner）保护的运维写端点
   （插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain、owner-only
-  `POST /api/v1/config/reload` 与 `PUT /api/v1/config`），支持 `Idempotency-Key`、JSONL
-  审计与 `/api/v1/logs`（#187/#452；见 [写 API](WRITE_API.md)）。`PUT /api/v1/config` 以
-  owner-only 校验 schema/插件后原子持久化完整配置（临时文件+fsync+rename、保留
-  `<config>.bak`，校验/应用失败或取消回滚），返回已热加载段与 `restart_required`，响应、
-  审计与日志均不暴露密钥；幂等记录支持跨重启重放/冲突。不交付 Dashboard/Desktop/Android
-  GUI（headless-first 决策；GUI/脚本迁移按写 API 文档）。
-- 配置热加载（#179）已实现：`logging.*` 可热加载，其余配置段需要重启（`PUT /api/v1/config`
-  会在 `restart_required` 中报告），`/healthz` 暴露 `config_reload` 状态，见
-  [配置热加载](CONFIG_RELOAD.md)。
+  `POST /api/v1/config/reload`、`GET /api/v1/config`、`POST /api/v1/config/validate`、
+  `PUT /api/v1/config` 与 `POST /api/v1/config/rollback`），支持 `If-Match` 乐观并发、
+  `Idempotency-Key`、JSONL 审计与 `/api/v1/logs`（#187/#452/#555；见
+  [写 API](WRITE_API.md)）。`PUT /api/v1/config` 以 owner-only 校验 schema/插件后原子
+  持久化完整配置（临时文件+fsync+rename、保留 `<config>.bak`，校验/应用失败或取消
+  回滚），返回 `applied_*`/`restart_*`（含 per-plugin），响应、审计与日志均不暴露
+  密钥；幂等记录支持跨重启重放/冲突。回滚端点校验 `.bak`、保留 `.bad` 并支持重复
+  幂等回滚。不交付 Dashboard/Desktop/Android GUI（headless-first 决策；GUI/脚本迁移
+  按写 API 文档）。
+- 配置热加载（#179/#554/#555）已实现：`logging.*`、仅密钥轮换 `egress`、仅
+  `scheduler.jobs[]` 变化与声明 `Descriptor.Reload` 的账号级插件（如 `workflow`）
+  热应用，失败按逆序回滚；其余配置段/插件在 `restart_required` /
+  `restart_required_plugins` 中报告，`/healthz` 暴露 `config_reload` 状态，见
+  [配置热加载](CONFIG_RELOAD.md) 与 [配置读取/校验/回滚 API](WRITE_API.md)。
 - 可观测性（#233）已实现：OpenTelemetry OTLP/HTTP tracing、受保护的 pprof 与可选
   coredump hook，见 [可观测性](OBSERVABILITY.md)；`observability.*` 修改需重启生效。
 - 当前没有 v2 正式 tag；发布流水线与 runbook 已就绪（#245），现阶段从源码运行，

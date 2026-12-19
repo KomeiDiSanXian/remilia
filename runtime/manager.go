@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
 
@@ -933,7 +934,39 @@ func (m *AccountManager) ReloadPluginConfig(ctx context.Context, name string, ra
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runtimes := m.runtimesSnapshot()
+	var errs []error
+	for _, rt := range runtimes {
+		if err := rt.ReloadPluginConfig(ctx, name, raw); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ReloadSchedulerJobs 将新的 declarative scheduler.jobs 应用到所有账号运行时（#554）。
+//
+// 各账号的 jobs 插件独立原子替换作业集合；任一账号失败时返回聚合错误。
+func (m *AccountManager) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runtimes := m.runtimesSnapshot()
+	var errs []error
+	for _, rt := range runtimes {
+		if err := rt.ReloadSchedulerJobs(ctx, cfg); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *AccountManager) runtimesSnapshot() []*Runtime {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	seen := make(map[*Runtime]struct{})
 	runtimes := make([]*Runtime, 0, len(m.entries)+len(m.prepared))
 	for _, entry := range m.entries {
@@ -952,14 +985,7 @@ func (m *AccountManager) ReloadPluginConfig(ctx context.Context, name string, ra
 			}
 		}
 	}
-	m.mu.Unlock()
-	var errs []error
-	for _, rt := range runtimes {
-		if err := rt.ReloadPluginConfig(ctx, name, raw); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return runtimes
 }
 
 // AccountStatus 是 admin/metrics 可见的账号状态。
