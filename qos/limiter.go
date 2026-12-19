@@ -133,11 +133,8 @@ func (l *Limiter) Acquire(ctx context.Context, ref identity.AccountRef) (WaitInf
 		if !errors.As(err, &quota) {
 			return info, err
 		}
-		if first {
-			// 只把一次等待的首个拒绝计入 throttled，避免轮询放大计数；
-			// runtime 的 metrics 按 delivery 计数。
-			l.countThrottle(ref, quota.Reason)
-		}
+		// allowQuiet 只在 first=true 时记录本次等待的首个拒绝（#533）；
+		// 后续轮询重试传 record=false，不放大 throttled/byReason 计数。
 		first = false
 		info.Wait = true
 		info.Reason = quota.Reason
@@ -157,8 +154,8 @@ func (l *Limiter) Acquire(ctx context.Context, ref identity.AccountRef) (WaitInf
 
 // allowQuiet 是 Allow/Acquire 的共享实现。
 //
-// record=false 时只做判定，不累计 throttled；Acquire 的轮询重试使用它，
-// 由首个拒绝单独计数。
+// record=false 时只做判定，不累计 throttled；Acquire 以 record=first 调用，
+// 首个拒绝记录一次，轮询重试不重复计数。
 func (l *Limiter) allowQuiet(ref identity.AccountRef, now time.Time, record bool) (time.Duration, error) {
 	if !l.cfg.QuotaEnabled() {
 		return 0, nil
@@ -219,18 +216,6 @@ func (l *Limiter) allowQuiet(ref identity.AccountRef, now time.Time, record bool
 	b.dailyUsed++
 	b.allowed++
 	return 0, nil
-}
-
-// countThrottle 记录一次被拒绝的入口；调用方不得持有 l.mu。
-func (l *Limiter) countThrottle(ref identity.AccountRef, reason Reason) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	b := l.accounts[ref.Key()]
-	if b == nil {
-		return
-	}
-	b.throttled++
-	b.byReason[reason]++
 }
 
 // durationForToken 返回补足 deficit 个令牌需要的时间。

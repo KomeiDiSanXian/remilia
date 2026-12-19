@@ -3,6 +3,7 @@ package qos
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -138,6 +139,144 @@ func TestLimiterAcquireWaitsAndCancels(t *testing.T) {
 	if err != nil || info.Wait {
 		t.Fatalf("Acquire after refill = %+v, %v", info, err)
 	}
+}
+
+// TestLimiterAcquireCountsFirstRejectionOnce533 回归 #533：一次 Acquire 等待
+// 序列的首个拒绝只记录一次 throttled/byReason；后续轮询重试不重复计数。
+func TestLimiterAcquireCountsFirstRejectionOnce533(t *testing.T) {
+	t.Run("rate_retry_succeeds_without_extra_count", func(t *testing.T) {
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		waitCalls := 0
+		l, err := NewLimiter(Config{PerSecond: 1000, Burst: 1},
+			WithClock(func() time.Time { return now }),
+			withWait(func(context.Context, time.Duration) error {
+				waitCalls++
+				if waitCalls == 3 {
+					now = now.Add(2 * time.Millisecond)
+				}
+				return nil
+			}))
+		if err != nil {
+			t.Fatalf("NewLimiter: %v", err)
+		}
+		ref := testRef("a")
+		if err := l.Allow(ref); err != nil {
+			t.Fatalf("Allow: %v", err)
+		}
+		info, err := l.Acquire(context.Background(), ref)
+		if err != nil {
+			t.Fatalf("Acquire after retries: %v", err)
+		}
+		if !info.Wait || info.Reason != ReasonRate || waitCalls != 3 {
+			t.Fatalf("Acquire info = %+v, wait calls = %d", info, waitCalls)
+		}
+		stats := l.Stats(ref)
+		if stats.Throttled != 1 || stats.ByReason[ReasonRate] != 1 {
+			t.Fatalf("stats = %+v, want throttled=1 rate=1", stats)
+		}
+		if stats.Allowed != 2 {
+			t.Fatalf("allowed = %d, want 2", stats.Allowed)
+		}
+	})
+
+	t.Run("rate_cancel_counts_once", func(t *testing.T) {
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		l, err := NewLimiter(Config{PerSecond: 1, Burst: 1},
+			WithClock(func() time.Time { return now }),
+			withWait(func(context.Context, time.Duration) error { return context.Canceled }))
+		if err != nil {
+			t.Fatalf("NewLimiter: %v", err)
+		}
+		ref := testRef("a")
+		if err := l.Allow(ref); err != nil {
+			t.Fatalf("Allow: %v", err)
+		}
+		info, err := l.Acquire(context.Background(), ref)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire = %v, want context.Canceled", err)
+		}
+		if !info.Wait || info.Reason != ReasonRate {
+			t.Fatalf("Acquire info = %+v", info)
+		}
+		stats := l.Stats(ref)
+		if stats.Throttled != 1 || stats.ByReason[ReasonRate] != 1 || stats.Allowed != 1 {
+			t.Fatalf("stats = %+v, want throttled=1 rate=1 allowed=1", stats)
+		}
+	})
+
+	t.Run("daily_quota_cancel_counts_once", func(t *testing.T) {
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		l, err := NewLimiter(Config{DailyQuota: 1},
+			WithClock(func() time.Time { return now }),
+			withWait(func(context.Context, time.Duration) error { return context.Canceled }))
+		if err != nil {
+			t.Fatalf("NewLimiter: %v", err)
+		}
+		ref := testRef("a")
+		if err := l.Allow(ref); err != nil {
+			t.Fatalf("Allow: %v", err)
+		}
+		_, err = l.Acquire(context.Background(), ref)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire = %v, want context.Canceled", err)
+		}
+		stats := l.Stats(ref)
+		if stats.Throttled != 1 || stats.ByReason[ReasonDailyQuota] != 1 {
+			t.Fatalf("stats = %+v, want throttled=1 daily_quota=1", stats)
+		}
+	})
+
+	t.Run("concurrent_first_rejections_each_count_once", func(t *testing.T) {
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		entered := make(chan struct{}, 8)
+		release := make(chan struct{})
+		l, err := NewLimiter(Config{PerSecond: 1, Burst: 1},
+			WithClock(func() time.Time { return now }),
+			withWait(func(ctx context.Context, _ time.Duration) error {
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return context.Canceled
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}))
+		if err != nil {
+			t.Fatalf("NewLimiter: %v", err)
+		}
+		ref := testRef("a")
+		if err := l.Allow(ref); err != nil {
+			t.Fatalf("Allow: %v", err)
+		}
+		const workers = 8
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for range workers {
+			wg.Go(func() {
+				_, err := l.Acquire(context.Background(), ref)
+				errs <- err
+			})
+		}
+		for range workers {
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("concurrent Acquire did not enter wait (deadlock guard)")
+			}
+		}
+		close(release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Acquire err = %v, want context.Canceled", err)
+			}
+		}
+		stats := l.Stats(ref)
+		if stats.Throttled != workers || stats.ByReason[ReasonRate] != workers {
+			t.Fatalf("stats = %+v, want throttled=%d rate=%d", stats, workers, workers)
+		}
+	})
 }
 
 func TestLimiterDisabledIsNoop(t *testing.T) {

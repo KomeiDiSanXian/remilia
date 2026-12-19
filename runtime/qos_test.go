@@ -251,6 +251,107 @@ func TestRuntimeQuotaWaitDoesNotDrop(t *testing.T) {
 	}
 }
 
+// TestRuntimeQuotaSharedGuardedSpoolDirectAppend533 回归 #533：app 层先包装
+// guard 并同时交给直接 append 适配器与 runtime 时，同一 receipt 不重复扣配额，
+// 已接受事件会正常 dispatch/commit；webhook 直接 append 被 reject 时 limiter
+// Stats 与 runtime QoSStatus/QoS 指标一致。
+func TestRuntimeQuotaSharedGuardedSpoolDirectAppend533(t *testing.T) {
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	for _, tc := range []struct {
+		name      string
+		mode      qos.OverQuota
+		fixed     bool
+		perSecond float64
+	}{
+		{name: "reject", mode: qos.OverQuotaReject, fixed: true, perSecond: 1},
+		{name: "wait", mode: qos.OverQuotaWait, perSecond: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			var opts []qos.Option
+			if tc.fixed {
+				opts = append(opts, qos.WithClock(func() time.Time { return now }))
+			}
+			limiter, err := qos.NewLimiter(qos.Config{PerSecond: tc.perSecond, Burst: 1}, opts...)
+			if err != nil {
+				t.Fatalf("NewLimiter: %v", err)
+			}
+			inner := spool.NewMemory()
+			guard := qos.GuardWithMode(inner, limiter, account, tc.mode)
+			src := mock.NewSource(account)
+			handled := make(chan struct{}, 1)
+			rt, err := New(Config{
+				Account:   account,
+				Sources:   []transport.Source{src},
+				Codec:     testCodec{},
+				Spool:     guard,
+				Handler:   HandlerFunc(func(context.Context, event.Event) error { handled <- struct{}{}; return nil }),
+				Quota:     limiter,
+				QuotaMode: tc.mode,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			ctx := context.Background()
+			if err := rt.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = rt.Stop(stopCtx)
+			})
+			// 模拟 webhook 适配器：先用共享 guard 直接持久化并扣一次配额。
+			delivery := transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("chat")}}
+			if _, err := guard.Append(ctx, delivery); err != nil {
+				t.Fatalf("adapter Append: %v", err)
+			}
+			if !src.Push(delivery) {
+				t.Fatal("Push failed")
+			}
+			select {
+			case <-handled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for handler (deadlock guard)")
+			}
+			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			res, err := rt.Drain(drainCtx)
+			cancel()
+			if err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+			if res.SpoolPending != 0 {
+				t.Fatalf("drain result = %+v, want spool pending 0", res)
+			}
+			stats := limiter.Stats(account)
+			if stats.Allowed != 1 || stats.Throttled != 0 {
+				t.Fatalf("limiter stats = %+v, want allowed=1 throttled=0", stats)
+			}
+			if got := inner.Stats(); got.Appended != 1 || got.Deduped != 1 || got.Committed != 1 || got.Pending != 0 {
+				t.Fatalf("inner spool stats = %+v, want appended=1 deduped=1 committed=1 pending=0", got)
+			}
+			if got := rt.QoSStatus(); got.Throttled != 0 {
+				t.Fatalf("QoS status after accepted event = %+v, want no throttle", got)
+			}
+			if tc.mode == qos.OverQuotaReject {
+				// 新 receipt 直接 append 被拒：Stats 与 runtime 指标同步为 1。
+				_, err := guard.Append(ctx, transport.Delivery{Receipt: "r2", Raw: transport.RawEvent{Payload: []byte("chat")}})
+				if !errors.Is(err, qos.ErrQuotaExceeded) {
+					t.Fatalf("over-quota direct append = %v, want ErrQuotaExceeded", err)
+				}
+				stats = limiter.Stats(account)
+				if stats.Throttled != 1 || stats.ByReason[qos.ReasonRate] != 1 {
+					t.Fatalf("limiter stats after reject = %+v, want throttled=1 rate=1", stats)
+				}
+				status := rt.QoSStatus()
+				if status.Throttled != 1 || status.ThrottledByReason["rate"] != 1 {
+					t.Fatalf("QoS status after reject = %+v, want throttled=1 rate=1", status)
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeQoSDisabledByDefault(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	rt, err := New(Config{
