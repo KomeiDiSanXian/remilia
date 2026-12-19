@@ -372,6 +372,19 @@ func Stats(t *testing.T, newSpool func(*testing.T) spool.Spool) {
 	if got := s.Stats(); got.Appended != 2 || got.Deduped != 1 || got.Committed != 1 || got.Pending != 1 {
 		t.Fatalf("Stats after commit = %+v, want appended=2 deduped=1 committed=1 pending=1", got)
 	}
+	if pc, ok := s.(spool.PendingCounter); ok {
+		n, err := pc.PendingCount(ctx)
+		if err != nil || n != 1 {
+			t.Fatalf("PendingCount after commit = %d/%v, want 1/nil (#636)", n, err)
+		}
+		if err := s.Commit(ctx, "b"); err != nil {
+			t.Fatalf("Commit b: %v", err)
+		}
+		n, err = pc.PendingCount(ctx)
+		if err != nil || n != 0 {
+			t.Fatalf("PendingCount after all committed = %d/%v, want 0/nil (#636)", n, err)
+		}
+	}
 }
 
 func collect(t *testing.T, ctx context.Context, s spool.Spool) []transport.Delivery {

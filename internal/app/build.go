@@ -204,7 +204,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	// 包装 Codec 使运行期无需平台原始 payload 也能解码重投事件。
 	codec = transport.WithRedrive(codec)
 
-	dedup, closeDedup, err := BuildDedup(ctx, cfg)
+	dedup, closeDedup, err := BuildDedup(ctx, cfg, account)
 	if err != nil {
 		_ = closeSpool()
 		return nil, err
@@ -257,6 +257,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		return nil, err
 	}
 	fence := runtime.NewLeaseFence()
+	// 独立构建（未经过 AccountManager）的 runtime 由本地实例持有所属权；
+	// AccountManager 在 Start 前会以真实 lease owner/epoch 覆盖。
+	fence.SetLease("local", 0)
 	primitives := clock.Normalize(deps.Primitives)
 	eng := engine.New()
 	eng.SetPrimitives(primitives)
@@ -333,7 +336,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	closeSent := func() error { return nil }
 	if outbox == nil {
 		var err error
-		sentStore, closeSentFn, err := BuildSentStore(ctx, cfg)
+		sentStore, closeSentFn, err := BuildSentStore(ctx, cfg, account)
 		if err != nil {
 			_ = closeState()
 			_ = closeDLQ()
@@ -656,10 +659,36 @@ func BuildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store
 	return OpenStateStore(ctx, cfg, ac, StateBackendSpec{})
 }
 
+// dedupPrefix 返回按账号隔离的 Redis dedup 前缀（#632）。
+//
+// 旧版本使用全局 "dedup:" 前缀，多账号共享同一 Redis 时相同 receipt
+// （如 Telegram update_id / Satori SN）会互相抑制；升级后旧键不会被复用，
+// 可在维护窗口删除旧的全局 dedup:* 键或等待 Claim TTL 自然过期。
+func dedupPrefix(account identity.AccountRef) string {
+	return "dedup:" + account.Key() + ":"
+}
+
+// sentPrefix 返回按账号隔离的 Redis sent 前缀（#632）。
+//
+// 旧版本使用全局 "sent:" 前缀；升级后可删除旧的 sent:* 键或等待 TTL。
+func sentPrefix(account identity.AccountRef) string {
+	return "sent:" + account.Key() + ":"
+}
+
 // BuildDedup 按配置构建 worker-side claim 存储。
-func BuildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() error, error) {
+//
+// account 用于隔离共享 Redis 的 dedup keyspace（#632）；若省略则保持
+// 兼容调用方的全局前缀，生产路径（BuildRuntimeWithOptions）始终传入账号。
+func BuildDedup(ctx context.Context, cfg *Config, account ...identity.AccountRef) (state.DedupStore, func() error, error) {
 	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" {
 		return state.NewMemoryDedup(), func() error { return nil }, nil
+	}
+	prefix := "dedup:"
+	if len(account) > 0 {
+		if err := account[0].Validate(); err != nil {
+			return nil, nil, fmt.Errorf("dedup scope: %w", err)
+		}
+		prefix = dedupPrefix(account[0])
 	}
 	addr := cfg.HA.Spool.Addr
 	if addr == "" {
@@ -670,7 +699,7 @@ func BuildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() erro
 		Addr:     addr,
 		Username: redisUser,
 		Password: redisPass,
-		Prefix:   "dedup:",
+		Prefix:   prefix,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -679,9 +708,19 @@ func BuildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() erro
 }
 
 // BuildSentStore 按配置构建出站去重存储。
-func BuildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() error, error) {
+//
+// account 用于隔离共享 Redis 的 sent keyspace（#632）；若省略则保持
+// 兼容调用方的全局前缀，生产路径始终传入账号。
+func BuildSentStore(ctx context.Context, cfg *Config, account ...identity.AccountRef) (effect.SentStore, func() error, error) {
 	if cfg.HA.Lease.Backend != "redis" && cfg.HA.Spool.Backend != "redis" && cfg.HA.Outbox.Backend != "redis" {
 		return state.NewMemorySent(), func() error { return nil }, nil
+	}
+	prefix := "sent:"
+	if len(account) > 0 {
+		if err := account[0].Validate(); err != nil {
+			return nil, nil, fmt.Errorf("sent scope: %w", err)
+		}
+		prefix = sentPrefix(account[0])
 	}
 	// #270：file outbox 的 addr 不参与后端选择，不能让残留的 localhost 地址
 	// 在 node 模式里把 sent 去重状态带到本地 Redis。
@@ -700,7 +739,7 @@ func BuildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() 
 		Addr:     addr,
 		Username: redisUser,
 		Password: redisPass,
-		Prefix:   "sent:",
+		Prefix:   prefix,
 	})
 	if err != nil {
 		return nil, nil, err

@@ -378,6 +378,135 @@ func TestTakeoverStealsTurnImmediately(t *testing.T) {
 	}
 }
 
+// TestRedisOutboxStaleFinishAndDeadLetterFenced634 回归 #634：旧 epoch 在
+// Send 期间被更高 epoch 抢占 turn 后，其成功 finish 与 fatal dead-letter 必须
+// 被 Lua token 校验原子拒绝，不得变更 LIST/HASH/active/DLQ；当前 owner 正常提交。
+func TestRedisOutboxStaleFinishAndDeadLetterFenced634(t *testing.T) {
+	t.Run("stale-success-finish", func(t *testing.T) {
+		account := uniqueTestAccount()
+		release1 := make(chan struct{})
+		release2 := make(chan struct{})
+		entered1 := make(chan struct{})
+		entered2 := make(chan struct{})
+		var once1, once2 sync.Once
+		o1, client := testOutboxWithAccount(t, account, Config{
+			Workers: 1, PollInterval: time.Hour, SendTimeout: 30 * time.Second, TurnTTL: 30 * time.Second,
+			Send: func(context.Context, effect.Effect) error {
+				once1.Do(func() { close(entered1) })
+				<-release1
+				return nil
+			},
+		})
+		o1.SetEpoch(1)
+		if err := o1.Start(context.Background()); err != nil {
+			t.Fatalf("Start o1: %v", err)
+		}
+		e := eff(account, "c1", "fence-success")
+		if err := o1.Enqueue(context.Background(), e); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		select {
+		case <-entered1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("o1 send did not start")
+		}
+		o2, _ := testOutboxWithAccount(t, account, Config{
+			Workers: 1, PollInterval: 10 * time.Millisecond, SendTimeout: 30 * time.Second, TurnTTL: 30 * time.Second,
+			Send: func(context.Context, effect.Effect) error {
+				once2.Do(func() { close(entered2) })
+				<-release2
+				return nil
+			},
+		})
+		o2.SetEpoch(2)
+		if err := o2.Start(context.Background()); err != nil {
+			t.Fatalf("Start o2: %v", err)
+		}
+		select {
+		case <-entered2:
+		case <-time.After(5 * time.Second):
+			t.Fatal("o2 send did not start")
+		}
+		close(release1)
+		waitFor(t, "stale finish rejected", func() bool { return o1.Stats().TurnRejected >= 1 })
+		if o1.Stats().Committed != 0 {
+			t.Fatalf("stale owner committed: %+v", o1.Stats())
+		}
+		if n, err := client.LLen(context.Background(), o1.listKey(e.ShardKey)).Result(); err != nil || n != 1 {
+			t.Fatalf("list length after stale finish = %d/%v, want 1", n, err)
+		}
+		if exists, err := client.Exists(context.Background(), o1.prefix+"e:"+e.DedupKey).Result(); err != nil || exists != 1 {
+			t.Fatalf("effect hash after stale finish exists=%d err=%v, want 1", exists, err)
+		}
+		close(release2)
+		waitFor(t, "current owner commits", func() bool { return o2.Stats().Committed == 1 })
+		if n, err := client.LLen(context.Background(), o2.listKey(e.ShardKey)).Result(); err != nil || n != 0 {
+			t.Fatalf("list length after current commit = %d/%v, want 0", n, err)
+		}
+	})
+	t.Run("stale-fatal-deadletter", func(t *testing.T) {
+		account := uniqueTestAccount()
+		release1 := make(chan struct{})
+		release2 := make(chan struct{})
+		entered1 := make(chan struct{})
+		entered2 := make(chan struct{})
+		var once1, once2 sync.Once
+		var deadCalls atomic.Int32
+		o1, client := testOutboxWithAccount(t, account, Config{
+			Workers: 1, PollInterval: time.Hour, MaxAttempts: 1, SendTimeout: 30 * time.Second, TurnTTL: 30 * time.Second,
+			Send: func(context.Context, effect.Effect) error {
+				once1.Do(func() { close(entered1) })
+				<-release1
+				return errors.New("fatal platform error")
+			},
+			OnDeadLetter: func(effect.Effect, error) { deadCalls.Add(1) },
+		})
+		o1.SetEpoch(1)
+		if err := o1.Start(context.Background()); err != nil {
+			t.Fatalf("Start o1: %v", err)
+		}
+		e := eff(account, "c1", "fence-dlq")
+		if err := o1.Enqueue(context.Background(), e); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		select {
+		case <-entered1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("o1 fatal send did not start")
+		}
+		o2, _ := testOutboxWithAccount(t, account, Config{
+			Workers: 1, PollInterval: 10 * time.Millisecond, MaxAttempts: 1, SendTimeout: 30 * time.Second, TurnTTL: 30 * time.Second,
+			Send: func(context.Context, effect.Effect) error {
+				once2.Do(func() { close(entered2) })
+				<-release2
+				return nil
+			},
+		})
+		o2.SetEpoch(2)
+		if err := o2.Start(context.Background()); err != nil {
+			t.Fatalf("Start o2: %v", err)
+		}
+		select {
+		case <-entered2:
+		case <-time.After(5 * time.Second):
+			t.Fatal("o2 send did not start")
+		}
+		close(release1)
+		waitFor(t, "stale dead-letter rejected", func() bool { return o1.Stats().TurnRejected >= 1 })
+		if o1.Stats().DeadLettered != 0 || deadCalls.Load() != 0 {
+			t.Fatalf("stale owner dead-lettered: stats=%+v calls=%d", o1.Stats(), deadCalls.Load())
+		}
+		if n, err := client.XLen(context.Background(), o1.prefix+"dlq").Result(); err != nil || n != 0 {
+			t.Fatalf("DLQ length after stale dead-letter = %d/%v, want 0", n, err)
+		}
+		if n, err := client.LLen(context.Background(), o1.listKey(e.ShardKey)).Result(); err != nil || n != 1 {
+			t.Fatalf("list length after stale dead-letter = %d/%v, want 1", n, err)
+		}
+		close(release2)
+		waitFor(t, "current owner commits after stale fatal", func() bool { return o2.Stats().Committed == 1 })
+	})
+}
+
 // TestStaleEpochCannotClaimTurnOrRenewWhileNewOwnerActive 覆盖 #397：
 // 新 owner（更高 epoch）持有 turn 时，旧 epoch 不能 claim turn、不能续约旧 token，
 // 也不能发送队列中的效果。
