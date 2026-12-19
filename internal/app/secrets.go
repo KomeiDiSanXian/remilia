@@ -138,7 +138,7 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 		secrets = append(secrets, cfg.Secrets.Providers.Vault.Token)
 	}
 	secrets = uniqueNonEmpty(secrets)
-	variants := make([]string, 0, len(secrets)*2)
+	variants := make([]string, 0, len(secrets))
 	for _, value := range secrets {
 		variants = append(variants, value)
 		if lower := strings.ToLower(value); lower != value {

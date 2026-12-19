@@ -72,7 +72,7 @@ func validateConfig(schema []ConfigField, raw map[string]any, reserved map[strin
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]any, len(raw)+len(fields))
+	out := make(map[string]any, len(raw))
 	maps.Copy(out, raw)
 	if len(fields) > 0 {
 		var unknown []string

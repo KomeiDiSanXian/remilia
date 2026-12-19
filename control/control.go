@@ -342,6 +342,13 @@ func (w *redactResponseWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	// 默认以纯文本 + nosniff 输出，防止未显式设置 Content-Type 的响应被浏览器嗅探为 HTML。
+	if w.Header().Get("X-Content-Type-Options") == "" {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+	}
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	out := []byte(w.s.scrubTokens(string(p)))
 	if _, err := w.ResponseWriter.Write(out); err != nil {
 		return 0, err
