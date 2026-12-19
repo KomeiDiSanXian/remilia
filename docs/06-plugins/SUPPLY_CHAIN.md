@@ -82,6 +82,9 @@ go run ./cmd/plugin-sign keygen -out keys/deploy-2026.json -id deploy-2026
 - 私钥只放在发布机/CI secret 中，**不要提交**。
 - 公钥可以提交到部署配置；`plugin-sign verify` 也接受裸 base64 公钥文件。
 - 未指定 `-id` 时，key id 由公钥 SHA-256 前 8 字节派生（`ed25519-<hex>`）。
+- **默认拒绝覆盖已存在的文件**：`keygen -out <existing>` 会失败并提示使用 `-force`，原文件字节/权限保持不变；确需轮换同一路径时显式传入 `-force`（`-force` 失败时原密钥仍可用）。
+- 密钥文件通过同目录临时文件（`0600`）+ `fsync` 后原子发布；无 `-force` 时以排他发布保证并发调用至多一个成功，`-force` 原子替换后新文件权限仍为 `0600`（Unix；Windows 无 POSIX 权限位）。符号链接路径默认被拒绝；`-force` 替换链接本身而不会写入链接目标。
+- `-force` 会生成全新密钥并覆盖原路径，签名/信任配置需同步更新公钥；已发布密钥不要在没有备份的情况下覆盖。
 
 ### 3.2 为外部插件签名
 

@@ -147,6 +147,188 @@ func TestAboutCommandsGroupPrivateAndAlias(t *testing.T) {
 	}
 }
 
+func startAboutHost(t *testing.T, services map[string]any) (*plugin.Host, *engine.Engine) {
+	t.Helper()
+	reg := plugin.NewRegistry()
+	if err := reg.Register(New); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	eng := engine.New()
+	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+	h, err := plugin.NewHost(plugin.HostConfig{
+		Scope: plugin.ScopeAccount, Account: &account, Registry: reg, Engine: eng, Services: services,
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	return h, eng
+}
+
+func runAbout(t *testing.T, eng *engine.Engine, kind event.Kind, text string) string {
+	t.Helper()
+	em := &captureEmitter{}
+	ev := event.Event{
+		ID: "e", DedupKey: "d", Kind: kind, Seq: 1,
+		Tenant: "t", Platform: "p", Account: "a",
+		Chat:     event.Chat{ID: "chat", IsGroup: kind == event.KindGroupMessage},
+		Sender:   event.User{ID: "u"},
+		Segments: []event.Segment{{Type: event.SegmentText, Text: text}},
+	}
+	if err := eng.Process(engine.WithEmitter(context.Background(), em), ev); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	effects := em.snapshot()
+	if len(effects) != 1 || len(effects[0].Message.Segments) != 1 {
+		t.Fatalf("effects = %+v", effects)
+	}
+	return effects[0].Message.Segments[0].Text
+}
+
+// TestAboutUsesInjectedVersionInfo578 覆盖 #578：/about 必须读取 Host 注入的
+// plugin.VersionInfo，覆盖群聊/私聊与指针形式，并与 --version 同源。
+func TestAboutUsesInjectedVersionInfo578(t *testing.T) {
+	injected := plugin.VersionInfo{
+		Distribution: "2.9.0", Framework: "v2.9.0",
+		Commit: "abc1234", Built: "2026-12-19T00:00:00Z",
+	}
+	for _, tc := range []struct {
+		name     string
+		services map[string]any
+	}{
+		{"value", map[string]any{plugin.ServiceVersion: injected}},
+		{"pointer", map[string]any{plugin.ServiceVersion: &injected}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, eng := startAboutHost(t, tc.services)
+			for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
+				reply := runAbout(t, eng, kind, "/about")
+				for _, want := range []string{
+					"Remilia v2\n", "发行版本：2.9.0\n", "框架版本：v2.9.0\n",
+					"提交：abc1234\n", "构建时间：2026-12-19T00:00:00Z\n",
+					"\nGo：" + runtime.Version(), "\n平台：" + runtime.GOOS + "/" + runtime.GOARCH,
+				} {
+					if !strings.Contains(reply, want) {
+						t.Fatalf("%s reply missing %q:\n%s", kind, want, reply)
+					}
+				}
+				if strings.Contains(reply, "\n版本：") {
+					t.Fatalf("injected service unexpectedly used build-info fallback:\n%s", reply)
+				}
+			}
+			if alias := runAbout(t, eng, event.KindGroupMessage, "/version"); !strings.Contains(alias, "发行版本：2.9.0") {
+				t.Fatalf("/version alias = %s", alias)
+			}
+		})
+	}
+}
+
+// TestAboutVersionResolutionMatrix578 覆盖注入/部分字段/未知类型/缺失服务的确定性回退。
+func TestAboutVersionResolutionMatrix578(t *testing.T) {
+	platformTail := "Go：" + runtime.Version() + "\n平台：" + runtime.GOOS + "/" + runtime.GOARCH
+	cases := []struct {
+		name     string
+		services map[string]any
+		want     []string
+		absent   []string
+	}{
+		{
+			name:     "nil services falls back to build version",
+			services: nil,
+			want:     []string{"Remilia v2\n版本：v2.1.0\n" + platformTail},
+		},
+		{
+			name:     "missing service key falls back to build version",
+			services: map[string]any{"other": "value"},
+			want:     []string{"Remilia v2\n版本：v2.1.0\n" + platformTail},
+		},
+		{
+			name:     "wrong service type falls back safely",
+			services: map[string]any{plugin.ServiceVersion: "not-version-info"},
+			want:     []string{"Remilia v2\n版本：v2.1.0\n" + platformTail},
+		},
+		{
+			name:     "nil pointer service falls back safely",
+			services: map[string]any{plugin.ServiceVersion: (*plugin.VersionInfo)(nil)},
+			want:     []string{"Remilia v2\n版本：v2.1.0\n" + platformTail},
+		},
+		{
+			name:     "zero VersionInfo falls back safely",
+			services: map[string]any{plugin.ServiceVersion: plugin.VersionInfo{}},
+			want:     []string{"Remilia v2\n版本：v2.1.0\n" + platformTail},
+		},
+		{
+			name: "distribution only",
+			services: map[string]any{plugin.ServiceVersion: plugin.VersionInfo{
+				Distribution: "2.9.0", Commit: "c0ffee",
+			}},
+			want:   []string{"Remilia v2\n发行版本：2.9.0\n提交：c0ffee\n" + platformTail},
+			absent: []string{"框架版本：", "构建时间：", "\n版本："},
+		},
+		{
+			name: "framework only",
+			services: map[string]any{plugin.ServiceVersion: plugin.VersionInfo{
+				Framework: "v2.9.0",
+			}},
+			want:   []string{"Remilia v2\n框架版本：v2.9.0\n" + platformTail},
+			absent: []string{"发行版本：", "提交：", "构建时间：", "\n版本："},
+		},
+		{
+			name: "commit and build time only fall back version with metadata",
+			services: map[string]any{plugin.ServiceVersion: plugin.VersionInfo{
+				Commit: "c0ffee", Built: "2026-12-19T00:00:00Z",
+			}},
+			want: []string{
+				"Remilia v2\n版本：v2.1.0\n提交：c0ffee\n构建时间：2026-12-19T00:00:00Z\n" + platformTail,
+			},
+			absent: []string{"发行版本：", "框架版本："},
+		},
+		{
+			name: "blank fields are treated as unavailable",
+			services: map[string]any{plugin.ServiceVersion: plugin.VersionInfo{
+				Distribution: "  ", Framework: "\t", Commit: " ", Built: "",
+			}},
+			want: []string{"Remilia v2\n版本：v2.1.0\n" + platformTail},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatAbout(tc.services, "v2.1.0")
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatAbout missing %q:\n%s", want, got)
+				}
+			}
+			for _, absent := range tc.absent {
+				if strings.Contains(got, absent) {
+					t.Fatalf("formatAbout unexpectedly contains %q:\n%s", absent, got)
+				}
+			}
+			if again := formatAbout(tc.services, "v2.1.0"); again != got {
+				t.Fatalf("formatAbout not deterministic:\n%s\n---\n%s", got, again)
+			}
+		})
+	}
+}
+
+// TestAboutWithoutServiceFallsBackToBuildInfo578 验证真实 Host 无 VersionInfo 服务时
+// 回退到构建信息且不 panic，保留旧输出格式。
+func TestAboutWithoutServiceFallsBackToBuildInfo578(t *testing.T) {
+	_, eng := startAboutHost(t, nil)
+	reply := runAbout(t, eng, event.KindGroupMessage, "/about")
+	if !strings.HasPrefix(reply, "Remilia v2\n版本：") || !strings.Contains(reply, "\nGo："+runtime.Version()) {
+		t.Fatalf("fallback reply = %q", reply)
+	}
+	info, ok := debug.ReadBuildInfo()
+	want := formatText(resolveVersion(info, ok))
+	if reply != want {
+		t.Fatalf("reply = %q, want %q", reply, want)
+	}
+}
+
 // TestUnknownCommandDoesNotTriggerAbout 验证未注册命令不会误触发 /about 回复。
 func TestUnknownCommandDoesNotTriggerAbout(t *testing.T) {
 	reg := plugin.NewRegistry()

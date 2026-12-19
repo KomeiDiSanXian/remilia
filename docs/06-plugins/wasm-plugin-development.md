@@ -191,7 +191,8 @@ remilia --config <host-config> --check
 `pluginlint` 现在会把项目根/子目录中的 `manifest.json`（含 `api_version` 字段）作为
 `plugin.Manifest` 解析，校验 Manifest 合法性、lockfile 版本/来源/manifest 哈希漂移与签名；
 不带 `api_version` 的普通 `manifest.json` 会被忽略。重复 `plugin-sign sign` 只更新同名 lockfile
-条目，不会追加重复项。
+条目，不会追加重复项。`plugin-sign keygen` 默认拒绝覆盖已存在密钥文件，原子写入且权限为
+`0600`；仅在明确轮换时使用 `-force`，语义见 [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md#31-生成密钥)。
 
 ## 1. 最小 ABI 与 operation
 
