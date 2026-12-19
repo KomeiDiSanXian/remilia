@@ -86,6 +86,7 @@ const (
 	minKBRetrievalMaxQuery      = 16
 	maxKBRetrievalMaxQuery      = 8192
 	defaultKBIndexBackend       = "state"
+	defaultKBScopeVisibility    = "public"
 
 	// 会话记忆、保留与每会话策略默认值与边界（#434）。
 	defaultSessionHistoryMode     = HistoryModeSession
@@ -266,6 +267,11 @@ type kbConfig struct {
 	embedding kbEmbeddingConfig
 	retrieval kbRetrievalConfig
 	index     kbIndexConfig
+	scope     kbScopeConfig
+}
+
+type kbScopeConfig struct {
+	defaultVisibility string
 }
 
 type kbChunkConfig struct {
@@ -322,6 +328,10 @@ func defaultKBRetrievalConfig() kbRetrievalConfig {
 	}
 }
 
+func defaultKBScopeConfig() kbScopeConfig {
+	return kbScopeConfig{defaultVisibility: defaultKBScopeVisibility}
+}
+
 func defaultKBConfig() kbConfig {
 	return kbConfig{
 		backend:   defaultKBBackend,
@@ -329,6 +339,7 @@ func defaultKBConfig() kbConfig {
 		embedding: defaultKBEmbeddingConfig(),
 		retrieval: defaultKBRetrievalConfig(),
 		index:     kbIndexConfig{backend: defaultKBIndexBackend},
+		scope:     defaultKBScopeConfig(),
 	}
 }
 
@@ -1114,8 +1125,10 @@ func parseKB(raw any) (kbConfig, error) {
 			out.retrieval, err = parseKBRetrieval(value)
 		case "index":
 			out.index, err = parseKBIndex(value)
+		case "scope":
+			out.scope, err = parseKBScope(value)
 		default:
-			return out, fmt.Errorf("ai: kb has unknown key %q (want backend|dir|chunk|embedding|retrieval|index)", key)
+			return out, fmt.Errorf("ai: kb has unknown key %q (want backend|dir|chunk|embedding|retrieval|index|scope)", key)
 		}
 		if err != nil {
 			return out, fmt.Errorf("ai: kb.%s: %w", key, err)
@@ -1324,6 +1337,36 @@ func parseKBRetrieval(raw any) (kbRetrievalConfig, error) {
 	}
 	if out.maxQueryRunes < minKBRetrievalMaxQuery || out.maxQueryRunes > maxKBRetrievalMaxQuery {
 		return out, fmt.Errorf("retrieval.max_query_runes must be in [%d, %d], got %d", minKBRetrievalMaxQuery, maxKBRetrievalMaxQuery, out.maxQueryRunes)
+	}
+	return out, nil
+}
+
+func parseKBScope(raw any) (kbScopeConfig, error) {
+	out := defaultKBScopeConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("scope must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		if key != "default_visibility" {
+			return out, fmt.Errorf("scope has unknown key %q (want default_visibility)", key)
+		}
+		visibility, err := stringValue(value)
+		if err != nil {
+			return out, fmt.Errorf("default_visibility: %w", err)
+		}
+		out.defaultVisibility = strings.ToLower(strings.TrimSpace(visibility))
+	}
+	if out.defaultVisibility == "" {
+		out.defaultVisibility = defaultKBScopeVisibility
+	}
+	switch out.defaultVisibility {
+	case "public", "restricted":
+	default:
+		return out, fmt.Errorf("scope.default_visibility must be public|restricted, got %q", out.defaultVisibility)
 	}
 	return out, nil
 }

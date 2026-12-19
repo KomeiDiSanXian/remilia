@@ -167,7 +167,7 @@ func New() *plugin.Descriptor {
 			{Key: "fallback", Type: plugin.ConfigTypeAny, Description: "可选 fallback provider（provider/base_url/api_key/api_version/model）"},
 			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单、permissions 覆盖、timeout、max_concurrency 与 approval.ttl/fallback（#435）"},
 			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers（streamable_http|sse|stdio、stdio command/args/env/env_allowlist/cwd、headers、reconnect、allow/deny_tools）外部工具服务器"},
-			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
+			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index/scope 知识库、混合检索与 scope 策略配置"},
 			{Key: "session", Type: plugin.ConfigTypeAny, Description: "会话记忆/policy：enabled/history_mode/history_limit/max_messages/retention_days/cleanup_interval/max_chats/allowed_models/cost_per_1k_tokens/default_budget_tokens/default_budget_cost/default_rate_limit/rate_window"},
 		},
 		ValidateConfig: validateConfigHook,
@@ -449,6 +449,11 @@ func buildKnowledgeConfig(pctx *plugin.Context, cfg kbConfig, offline bool) (cor
 	kbCfg.Embedding.BatchSize = cfg.embedding.batchSize
 	kbCfg.Embedding.Timeout = cfg.embedding.timeout
 	kbCfg.Embedding.OnError = coreai.EmbeddingOnError(cfg.embedding.onError)
+	visibility := coreai.ScopeVisibility(cfg.scope.defaultVisibility)
+	if visibility == "" {
+		visibility = coreai.ScopeVisibilityPublic
+	}
+	kbCfg.Scope = coreai.ScopePolicy{DefaultVisibility: visibility}
 
 	switch cfg.embedding.provider {
 	case "", "none":
@@ -507,16 +512,31 @@ func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
 		if err := jsonx.Unmarshal(raw, &args); err != nil {
 			return "", fmt.Errorf("ai: kb_search arguments: %w", err)
 		}
-		hits, err := p.kb.Query(ctx, args.Query, args.Limit)
+		if p.kb == nil {
+			return "", coreai.ErrKnowledgeBaseUnavailable
+		}
+		callerScope := coreai.ScopeContext{}
+		if call := kbCallStateFromContext(ctx); call != nil {
+			callerScope = call.scope
+		}
+		hits, err := p.kb.QueryWithOptions(ctx, coreai.QueryOptions{
+			Text:  args.Query,
+			Limit: args.Limit,
+			Scope: &callerScope,
+		})
 		if err != nil {
 			return "", err
+		}
+		if call := kbCallStateFromContext(ctx); call != nil && call.capture != nil {
+			call.capture.recordQuery(args.Query, hits)
 		}
 		if len(hits) == 0 {
 			return "知识库没有匹配结果。", nil
 		}
 		var b strings.Builder
 		for i, hit := range hits {
-			fmt.Fprintf(&b, "[%d] %s（score=%.3f）\n%s\n", i+1, hit.Document.Title, hit.Score, truncateRunes(hit.Document.Text, 300))
+			fmt.Fprintf(&b, "[%d] %s（score=%.3f）\n%s\n%s\n",
+				i+1, hit.Document.Title, hit.Score, hit.Citation.Trace(), truncateRunes(hit.Document.Text, 300))
 		}
 		return strings.TrimSpace(b.String()), nil
 	})
@@ -671,6 +691,8 @@ func (p *Plugin) handleStatus(c *engine.Context) error {
 			stats.EmbeddingProvider, stats.EmbeddingModel, stats.EmbeddingDimension, stats.RetrievalMode)
 		fmt.Fprintf(&b, "kb_queries=%d kb_hybrid_queries=%d kb_fallbacks=%d kb_last_query_ms=%.3f\n",
 			stats.Queries, stats.HybridQueries, stats.Fallbacks, stats.LastQueryLatencyMS)
+		fmt.Fprintf(&b, "kb_scoped_queries=%d kb_scope_denied_documents=%d kb_scope_default_visibility=%s\n",
+			stats.ScopedQueries, stats.ScopeDenied, p.kbPolicyVisibility())
 	} else if count, err := p.kb.Count(c.Context()); err == nil {
 		fmt.Fprintf(&b, "kb_documents=%d\n", count)
 	} else {

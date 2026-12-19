@@ -1,10 +1,12 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#434、#438、#436、#437、#435）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20；实现 #188、#434、#438、#436、#437、#435、#556）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
 > MCP 客户端 + state 知识库（#438 增加确定性分块、嵌入提供方、in-state 向量索引与
-> BM25+向量混合检索，默认仍保持关键词 BM25；#436 增加 Provider 能力契约、
+> BM25+向量混合检索，默认仍保持关键词 BM25；#556 增加文档 scope/ACL、检索过滤、
+> citation 溯源、管理员 scope 命令/增量迁移与有界指标，默认 public 保持兼容；
+> #436 增加 Provider 能力契约、
 > Anthropic Messages 兼容 Provider、多模态引用消息、流式工具/推理增量与重试/回退
 > 策略；#437 补齐 MCP 的 Streamable HTTP/旧版 SSE/stdio 传输、分页、通知刷新、
 > 有界重连与生命周期清理；#434 增加按账号+会话持久化的会话记忆、会话控制命令、
@@ -146,6 +148,8 @@ plugins:
         on_error: fallback           # fallback（写文档但不写向量，索引降级）| fail（失败并保持旧文档/索引）
       index:
         backend: state               # 仅 in-state 向量索引（state.Store 内版本化存储）
+      scope:                         # 文档可见性/ACL 默认策略（#556）
+        default_visibility: public   # public（默认，兼容旧/无 scope 文档）| restricted（旧/未显式 scope 默认拒绝，fail closed）
 ```
 
 说明：
@@ -329,12 +333,20 @@ plugins:
 | `/ai kb list [limit] [offset]` | `admin` | 有界列出文档摘要（limit 默认 20、最大 100，按 ID 排序） |
 | `/ai kb delete <id>` | `admin` | 删除文档与对应索引记录 |
 | `/ai kb reindex` | `admin` | 从全部文档原子重建向量索引（迁移/修复/切换嵌入模型后执行） |
-| `/ai kb import <json>` | `admin` | 导入 v1 JSON 形状（幂等）或显式 `format` 的单文档 JSON |
-| `/ai kb stats` | `admin` | 查看文档/块计数、索引状态、嵌入元数据、查询/回退/延迟统计 |
+| `/ai kb import <json>` | `admin` | 导入 v1 JSON 形状（幂等）或显式 `format` 的单文档 JSON（可带 `scope`） |
+| `/ai kb stats` | `admin` | 查看文档/块计数、索引状态、嵌入元数据、查询/回退/scope 过滤指标 |
+| `/ai kb scope list [limit] [offset]` | `admin` | 列出文档原始/有效 scope 与 schema 版本 |
+| `/ai kb scope set <id> <json>` | `admin` | 校验并更新文档 scope；仅重写文档记录，不删除既有嵌入 |
+| `/ai kb scope delete <id>` | `admin` | 删除显式 scope（恢复默认策略，幂等），不触碰索引 |
+| `/ai kb scope migrate [limit] [dry-run]` | `admin` | 增量迁移 legacy 文档到当前 schema/显式默认 scope（幂等、可分批） |
 
-所有 `/ai kb ...` 子命令都要求 `admin` 权限，并写入 `Action=ai.kb` 审计记录
-（`Meta.subcommand`/`status` 为 `ok|error|denied`，失败含脱敏错误文本；不记录完整
-文档正文或查询明文）。输出与输入均有上限：单文档 512 KiB、`max_chunks` 默认 4096、
+所有 `/ai kb ...` 子命令（含 `scope list/set/delete/migrate`）都要求 `admin` 权限，
+并写入 `Action=ai.kb` 审计记录（`Meta.subcommand`/`status` 为 `ok|error|denied`，失败含
+脱敏错误文本；不记录完整文档正文或查询明文）。`/ai kb query` 与 `kb_search` 审计包含
+调用方 `caller`（chat/user/roles/namespaces）、生效 `scope` 策略、查询摘要
+`query_sha256`/`query_runes`、返回 `results` 文档 ID 与 `citations`（文档 ID/source/
+namespace/scope/visibility/score/retrieval_mode/fallback），嵌套字符串同样脱敏；隐藏文档
+不会进入结果或审计。输出与输入均有上限：单文档 512 KiB、`max_chunks` 默认 4096、
 `list` 最多 100 项、`/ai kb import` 载荷不超过 512 KiB。
 
 授予示例：
@@ -742,14 +754,25 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
   "content_hash": "…",
   "chunk_refs": [
     {"id": "chunk-…", "index": 0, "start": 0, "end": 42, "hash": "…", "heading": ""}
-  ]
+  ],
+  "schema_version": 2,
+  "scope": {
+    "visibility": "restricted",
+    "chats": ["chat-a"],
+    "users": ["vip"],
+    "roles": ["admin"],
+    "namespaces": ["ops"]
+  }
 }
 ```
 
 保留的兼容方法：`Upsert`（ID 为空时由标题+正文 sha256 派生，单条 512 KiB 上限，
 仍只写文档+分块引用）、`Get`、`Delete`（同时删除索引记录，幂等）、`Count`、
 `Query`（默认关键词 BM25 近似结果与旧版一致）、`Import`（v1 JSON 形状兼容）。
-AI 的 `kb_search` 工具继续通过 `Query` 按当前配置检索。
+`Query`/`QueryWithOptions`（显式 `Scope *ScopeContext`）与 `kb_search` 均在排序前
+执行 scope 过滤并返回 `Hit.Citation`；无 scope 上下文的调用仅可见 public/默认
+public 文档，显式 restricted 文档 fail closed。`schema_version` 缺失的旧记录保持
+可读并按 `kb.scope.default_visibility` 解析有效可见性（默认 `public`）。
 
 ### 7.1 文档摄入、格式与确定性分块
 
@@ -799,9 +822,13 @@ AI 的 `kb_search` 工具继续通过 `Query` 按当前配置检索。
   权重均 >= 0 且不能同时为 0；`vector_weight=0` 时等价关键词且不调用嵌入；`lexical_weight=0`
   时仅按向量召回（仍包含无词面命中的文档）。最终按 `score` 降序、文档 ID 升序排序，
   同查询/语料/配置在重启前后结果稳定。
-- **过滤与隔离**：`Filters` 对文档 Metadata 精确匹配；混合检索只会聚合过滤后文档的
-  索引命中，不会把其它文档带出。租户/账号隔离由 `state.Scoped`/namespace/文件目录
-  保证；`Items`/`Chunks`/`Stats` 同样只在当前 namespace。
+- **过滤与隔离**：`Filters` 对文档 Metadata 精确匹配；`Scope`（或 `Query` 的
+  默认空上下文）按文档可见性/ACL 在 BM25 打分与向量聚合之前过滤候选；混合检索
+  只会聚合过滤后文档的索引命中，不会把其它文档带出。租户/账号隔离由
+  `state.Scoped`/namespace/文件目录保证；`Items`/`Chunks`/`Stats` 同样只在当前
+  namespace。每条 `Hit` 带可追溯 `Citation`（文档 ID/source/namespace/scope/
+  score/mode/fallback）；拒绝文档只计入无标签指标 `scoped_queries`/`scope_denied_documents`，
+  隐藏文档与不存在查询返回相同空结果，不泄漏存在性。
 - **自动回退**：向量不可用或索引不可读时自动返回关键词结果（`Hit.Fallback=true`、
   `RetrievalMode="keyword"`），不阻断查询；`Stats` 记录 `fallbacks`、
   `last_fallback_reason` 与 `last_retrieval_mode`。回退原因包括
@@ -879,7 +906,54 @@ kb := ai.NewKnowledgeBase(state.Scoped(store, accountKey), ai.DefaultKnowledgeNa
 result, err := kb.Import(ctx, data)
 ```
 
-### 7.5 指标、健康与性能边界
+### 7.5 文档 scope、检索 ACL 与 citation 溯源（#556）
+
+- **文档模型与 schema**：`Document.Scope`（`*DocumentScope`）与
+  `Document.SchemaVersion` 持久化在 `doc:<id>` 记录中（当前
+  `DocumentSchemaVersion = 2`；旧记录缺失字段视为 legacy）。`DocumentScope` 字段为
+  `visibility`（`public`|`restricted`）、`namespaces`/`chats`/`users`/`roles` 列表；
+  `Upsert`/`Ingest`（含 JSON 输入 `scope`）与 `/ai kb import` 显式格式文档可在摄入
+  时附带 scope，未显式指定时使用 `kb.scope.default_visibility`（默认 `public`）。
+  内容不变但 scope 变化时只重写文档记录并保留既有 ContentHash/分块/索引/嵌入。
+- **校验与规范化**：`NormalizeDocumentScope`/`ParseDocumentScopeJSON` 拒绝未知
+  visibility、未知 JSON 字段、public 携带 ACL、空/控制字符/非法 UTF-8/超长（>128
+  rune）/过多（每维 >64）条目；列表去空白、去重并排序，roles 规范化为小写，
+  保证相同 scope 幂等与序列化确定。存储中损坏/不兼容 scope 记录在查询/列表/迁移中
+  隔离跳过（`Get` 返回 typed `ErrInvalidScope`/`ErrDocumentSchemaIncompatible`），
+  不影响其他文档。
+- **可见性语义**：`public` 对所有持有检索权限的调用方可见（`public` 与 ACL 组合被
+  拒绝）。`restricted` 对每个非空 ACL 维度做 AND（维度内任一值命中即可）：
+  `chats` 匹配调用方 `ChatID`、`users` 匹配 `UserID`、`roles` 匹配事件
+  `Sender.GroupRole`（大小写不敏感，或直接 API `ScopeContext.Roles`）、
+  `namespaces` 与调用方命名空间集合求交集（插件内调用方命名空间为知识库 namespace
+  与 `tenant/platform/account` key）。所有 ACL 维度均为空时对任何调用方都不可见
+  （fail closed）；无调用方上下文（`Scope == nil` 或空上下文）只可见 public/默认
+  public 文档。旧记录无 scope 时按 `kb.scope.default_visibility` 动态解析。
+- **检索与 citation**：`QueryWithOptions`/`List` 接受显式 `Scope *ScopeContext`
+  并在排序前过滤；`kb_search` 从事件 chat/sender/群角色/账号命名空间派生调用方
+  上下文（模型参数不可覆盖），隐藏与不存在查询均返回“知识库没有匹配结果。”。
+  `Hit.Citation`/工具输出/`/ai kb query` 输出包含 `document_id`、`source`、
+  `namespace`、`scope`、`score`、`retrieval_mode`/`fallback` 追踪信息。嵌入失败
+  回退关键词时仍执行同一 scope/ACL 过滤。
+- **管理员 API/命令**：framework 提供 `SetDocumentScope(ctx, id, scope)`、
+  `DeleteDocumentScope(ctx, id)`（删除显式 scope 恢复默认策略，幂等）与
+  `MigrateScopes(ctx, ScopeMigrationOptions{DefaultVisibility,Limit,DryRun})`；
+  `/ai kb scope list|set <id> <json>|delete <id>|migrate [limit] [dry-run]` 全部要求
+  `admin` 权限并写入 `Action=ai.kb` 审计（`scope-list`/`scope-set`/`scope-delete`/
+  `scope-migrate`，记录文档 ID、规范化 scope、schema 版本与迁移计数；失败/拒绝脱敏）。
+  `set`/`delete` 只重写文档记录，不删除或重建嵌入索引。
+- **增量迁移与兼容**：`MigrateScopes` 按文档 ID 排序处理 `schema_version < 2` 的
+  legacy 记录，补写当前 schema 与显式默认 scope（可传入覆盖可见性），支持
+  `limit` 分批、`dry_run` 预览、取消与失败后幂等重跑；损坏/不兼容记录计入
+  `skipped` 并保持原样。当前 schema 下 `scope` 为 nil 的记录继续动态跟随
+  `kb.scope.default_visibility`，不会被迁移覆盖。迁移不修改正文/分块，也不删除
+  任何旧嵌入；默认 `public` 策略下既有文档/查询行为保持兼容。
+- **指标**：`KnowledgeStats`/`/ai kb stats`/`PluginStats` 暴露有界无标签计数
+  `scoped_queries`（携带显式调用方上下文的查询数）与 `scope_denied_documents`
+  （因 scope 被过滤的候选文档累计数，含隐藏文档但不含 ID/标签）；`/ai status` 同时
+  显示默认 scope 策略。
+
+### 7.6 指标、健康与性能边界
 
 `KnowledgeBase.Stats(ctx)` 返回文档/块计数、索引状态/版本/generation/字节/损坏/过期
 文档数、嵌入 provider/model/维度、检索模式、查询/混合/回退/摄入/删除/重建计数、
@@ -941,8 +1015,11 @@ result, err := kb.Import(ctx, data)
   单次调用/待审批请求内存中使用，不持久化；敏感工具审批只把单次 token 记录写入既有
   `interaction` 状态命名空间（payload 仅 `approve`/`deny`），重启后旧 handler 丢失并安全拒绝。
   知识库管理审计：`Action=ai.kb`，
-  包含 `subcommand`/`status`（`ok|error|denied`）与文档 ID/计数等元数据，错误文本
-  脱敏，不记录完整文档正文或查询明文。
+  包含 `subcommand`/`status`（`ok|error|denied`）与文档 ID/计数/scope 等元数据，错误
+  文本脱敏，不记录完整文档正文或查询明文；查询审计仅含 `query_sha256`/`query_runes`、
+  调用方上下文、生效 scope 与返回结果的 `results`/`citations`，隐藏文档不进入审计。
+  工具调用审计对其余工具仍仅记录名称/状态/脱敏错误；`kb_search` 额外记录同样脱敏的
+  `caller`/`scope`/查询摘要/result IDs/citation 元数据（嵌套字符串同样脱敏）。
 
 ## 9. 迁移闸门（AI 账号）
 
@@ -963,7 +1040,9 @@ result, err := kb.Import(ctx, data)
 - [ ] MCP 服务器 URL 可达；`/ai tools` 能看到预期工具；每个工具权限按最小化配置。
 - [ ] 知识库按 §7 导出/导入，`/ai kb query` 命中预期文档；若启用混合检索，
       `/ai kb stats` 显示 `index_state=ready`，`/ai kb reindex` 可重建且无数据丢失；
-      验证禁用嵌入（`provider: none`）时仍可回退关键词查询。
+      验证禁用嵌入（`provider: none`）时仍可回退关键词查询；如启用 scope/ACL，先执行
+      `/ai kb scope migrate`（或先 `dry-run` 检查）并用不同 chat/user/role 验证隔离、
+      citation 与审计脱敏。
 - [ ] 确认平台 `Capabilities().Stream` 与 `stream` 配置符合预期（不支持时回退最终消息）。
 - [ ] 有回滚方案：保留 v1 二进制/配置/数据副本；v2 出问题时可切回 v1（同一账号
       同一时间只能有一个运行）。
@@ -1032,12 +1111,12 @@ result, err := kb.Import(ctx, data)
   `ai/models.go`、`ai/tool.go`（含原子 `Replace`）、`ai/mcp.go`、
   `ai/mcp_http.go`（Streamable HTTP/旧版 SSE/通知监听）、`ai/mcp_stdio.go`
   （stdio 传输/环境白名单/进程清理）、`ai/knowledge.go`、
-  `ai/knowledge_chunk.go`、`ai/knowledge_index.go`、`ai/embedding.go`、
+  `ai/knowledge_chunk.go`、`ai/knowledge_index.go`、`ai/knowledge_scope.go`、`ai/embedding.go`、
   `ai/embedding_openai.go`、`ai/tokenize.go`
 - 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`、
   `builtin/ai/session.go`、`builtin/ai/policy_budget.go`、`builtin/ai/session_runtime.go`、
   `builtin/ai/session_turn.go`、`builtin/ai/session_commands.go`、`builtin/ai/mcp.go`、
-  `builtin/ai/kb.go`、`builtin/ai/redact.go`、`builtin/ai/tool_exec.go`、
+  `builtin/ai/kb.go`、`builtin/ai/kb_scope.go`、`builtin/ai/redact.go`、`builtin/ai/tool_exec.go`、
   `builtin/ai/approval.go`（#435 工具提供者/命令工具/超时并发/审批与审计）；
   插件工具契约 `ai/plugin_tools.go`、生命周期接线 `plugin/ai_tools.go`、
   命令工具元数据 `command/tool.go`、引擎执行桥 `engine/command_tool.go`；示例
@@ -1056,5 +1135,8 @@ result, err := kb.Import(ctx, data)
   契约覆盖 Streamable HTTP/旧版 SSE/stdio、协议版本、分页/游标限制、通知刷新、
   重连、超时/畸形分片与进程清理；Provider 契约矩阵覆盖 Echo/OpenAI/Anthropic 的
   chat/stream/tool deltas/多模态/取消/错误/headers；KB 后端覆盖 Memory/File/SQLite
-  与重启持久化；基准 `go test -run '^$' -bench 'BenchmarkSession|BenchmarkBudget|BenchmarkKnowledge|BenchmarkOpenAIStreamingLargeResponse'
+  与重启持久化；#556 scope/KB ACL 覆盖 `ai/knowledge_scope_test.go`、
+  `ai/knowledge_scope_fuzz_test.go`、`builtin/ai/kb_scope_test.go`、
+  `cmd/remilia/ai_kb_scope_check_test.go`（作用域隔离/legacy/损坏隔离/并发/取消/
+  存储故障/迁移幂等/多后端契约/Redis env-gated skip/`--check`）；基准 `go test -run '^$' -bench 'BenchmarkSession|BenchmarkBudget|BenchmarkKnowledge|BenchmarkOpenAIStreamingLargeResponse'
   -benchmem ./builtin/ai ./ai`；高风险不变量红/绿证据见 `docs/v2/mutation-validation.md`）

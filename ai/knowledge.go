@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,6 +78,11 @@ type Document struct {
 	ContentHash string `json:"content_hash,omitempty"`
 	// ChunkRefs 是确定性分块引用（偏移指向 Text）；旧文档可为空，由 reindex 补齐。
 	ChunkRefs []ChunkRef `json:"chunk_refs,omitempty"`
+	// SchemaVersion 是文档记录 schema 版本；旧记录缺失/0 视为 legacy。
+	SchemaVersion int `json:"schema_version,omitempty"`
+	// Scope 是持久化的可见性/ACL 元数据；nil 表示旧记录或已删除显式 scope，
+	// 按知识库 ScopePolicy 默认可见性处理。
+	Scope *DocumentScope `json:"scope,omitempty"`
 }
 
 // HitChunk 是混合检索命中的块摘要。
@@ -98,6 +104,8 @@ type Hit struct {
 	RetrievalMode string     `json:"retrieval_mode,omitempty"`
 	Fallback      bool       `json:"fallback,omitempty"`
 	Chunks        []HitChunk `json:"chunks,omitempty"`
+	// Citation 是可追溯的引用元数据（文档/来源/命名空间/scope/分数）。
+	Citation Citation `json:"citation,omitzero"`
 }
 
 // RetrievalMode 是知识库检索模式。
@@ -155,6 +163,15 @@ type KnowledgeConfig struct {
 	Embedding EmbeddingConfig
 	// Index 是可选向量索引后端；nil 时使用基于 state.Store 的 StateVectorIndex。
 	Index VectorIndex
+	// Scope 是文档可见性默认策略（默认 public 保持旧文档/未显式 scope 兼容）。
+	Scope ScopePolicy
+}
+
+// ScopePolicy 是知识库 scope 默认策略配置。
+type ScopePolicy struct {
+	// DefaultVisibility 是旧文档（无 scope）与摄入未显式指定 visibility 时
+	// 使用的可见性：public（默认）| restricted。
+	DefaultVisibility ScopeVisibility `json:"default_visibility,omitempty"`
 }
 
 // DefaultKnowledgeConfig 返回默认配置：确定性分块、keyword/auto 检索、
@@ -172,6 +189,7 @@ func DefaultKnowledgeConfig() KnowledgeConfig {
 			Timeout:   defaultEmbeddingTimeout,
 			OnError:   EmbeddingOnErrorFallback,
 		},
+		Scope: ScopePolicy{DefaultVisibility: ScopeVisibilityPublic},
 	}
 }
 
@@ -249,6 +267,11 @@ func normalizeKnowledgeConfig(cfg KnowledgeConfig) (KnowledgeConfig, error) {
 		return KnowledgeConfig{}, fmt.Errorf("%w: embedding on_error must be fail|fallback, got %q",
 			ErrInvalidRetrievalConfig, cfg.Embedding.OnError)
 	}
+	scopeVisibility, err := normalizeVisibility(cfg.Scope.DefaultVisibility)
+	if err != nil {
+		return KnowledgeConfig{}, err
+	}
+	cfg.Scope.DefaultVisibility = scopeVisibility
 	return cfg, nil
 }
 
@@ -260,6 +283,9 @@ type QueryOptions struct {
 	Weights *RetrievalWeights
 	// Filters 按文档 Metadata 精确匹配（例如 channel/source）。
 	Filters map[string]string
+	// Scope 是显式调用方身份上下文；nil 等价于空上下文（仅 public/默认
+	// public 文档可见，显式 restricted 文档 fail closed）。
+	Scope *ScopeContext
 }
 
 // ListOptions 是文档列表选项。
@@ -267,16 +293,22 @@ type ListOptions struct {
 	Limit   int
 	Offset  int
 	Filters map[string]string
+	// Scope 非 nil 时只列出该调用方可见的文档；nil 保持管理/兼容语义，
+	// 返回全部文档摘要（含 scope 元数据，不含正文）。
+	Scope *ScopeContext
 }
 
 // DocumentSummary 是列表中的有界文档摘要。
 type DocumentSummary struct {
-	ID        string            `json:"id"`
-	Title     string            `json:"title,omitempty"`
-	Format    string            `json:"format,omitempty"`
-	Chunks    int               `json:"chunks"`
-	UpdatedAt time.Time         `json:"updated_at"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	ID             string            `json:"id"`
+	Title          string            `json:"title,omitempty"`
+	Format         string            `json:"format,omitempty"`
+	Chunks         int               `json:"chunks"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	SchemaVersion  int               `json:"schema_version,omitempty"`
+	Scope          *DocumentScope    `json:"scope,omitempty"`
+	EffectiveScope DocumentScope     `json:"effective_scope"`
 }
 
 // ListResult 是有界列表结果。
@@ -294,6 +326,8 @@ type IngestRequest struct {
 	Format   IngestFormat
 	Content  []byte
 	Metadata map[string]string
+	// Scope 是可选可见性/ACL；nil 时使用知识库默认可见性。
+	Scope *DocumentScope
 	// UpdatedAt 零值使用当前时间。
 	UpdatedAt time.Time
 }
@@ -335,6 +369,10 @@ type KnowledgeStats struct {
 	LastFallbackReason string    `json:"last_fallback_reason,omitempty"`
 	LastQueryLatencyMS float64   `json:"last_query_latency_ms"`
 	AvgQueryLatencyMS  float64   `json:"avg_query_latency_ms"`
+	// ScopedQueries 是携带显式调用方 scope 的查询次数（有界计数，无标签）。
+	ScopedQueries uint64 `json:"scoped_queries"`
+	// ScopeDenied 是因 scope ACL 过滤而被拒绝的候选文档累计数（不暴露文档 ID）。
+	ScopeDenied uint64 `json:"scope_denied_documents"`
 }
 
 // knowledgeMetrics 保存进程内查询/摄入计数；只用于观测，不参与检索语义。
@@ -349,6 +387,8 @@ type knowledgeMetrics struct {
 	totalQueryNanos   atomic.Int64
 	lastFallback      atomic.Value
 	lastRetrievalMode atomic.Value
+	scopedQueries     atomic.Uint64
+	scopeDenied       atomic.Uint64
 }
 
 func loadAtomicString(value *atomic.Value) string {
@@ -476,6 +516,16 @@ func (kb *KnowledgeBase) Upsert(ctx context.Context, doc Document) (Document, er
 	}
 	doc.Metadata = cloneStringMap(doc.Metadata)
 	doc.Format = string(format)
+	scope := DocumentScope{Visibility: kb.scopeDefaultVisibility()}
+	if doc.Scope != nil {
+		normalizedScope, err := NormalizeDocumentScope(*doc.Scope, kb.scopeDefaultVisibility())
+		if err != nil {
+			return Document{}, err
+		}
+		scope = normalizedScope
+	}
+	doc.Scope = &scope
+	doc.SchemaVersion = DocumentSchemaVersion
 	doc.ContentHash = deriveDocumentContentHash(doc.Title, format, doc.Text, doc.Metadata)
 	refs, err := chunkDocument(doc.ID, format, doc.Text, kb.cfg.Chunk)
 	if err != nil {
@@ -539,6 +589,16 @@ func (kb *KnowledgeBase) Ingest(ctx context.Context, req IngestRequest) (IngestR
 	existingDoc, unchanged, err := kb.findUnchangedDocument(ctx, doc)
 	if err != nil {
 		return IngestResult{}, err
+	}
+	if unchanged {
+		existingScope, scopeErr := kb.effectiveDocumentScope(existingDoc)
+		if scopeErr != nil {
+			unchanged = false
+		} else if !sameDocumentScope(existingScope, *doc.Scope) || existingDoc.SchemaVersion < DocumentSchemaVersion {
+			// 内容未变化但 scope/schema 变化：只更新文档记录，保留现有
+			// 分块与向量索引（不重新嵌入，也不删除旧索引条目）。
+			return kb.updateDocumentScopeOnly(ctx, existingDoc, doc)
+		}
 	}
 	if unchanged {
 		fresh, err := kb.indexFreshForDocument(ctx, existingDoc)
@@ -740,6 +800,15 @@ func (kb *KnowledgeBase) prepareIngestDocument(req IngestRequest, format IngestF
 		if updatedAt.IsZero() {
 			updatedAt = importTime(input.UpdatedAt)
 		}
+		if req.Scope == nil {
+			if rawScope := bytes.TrimSpace(input.Scope); len(rawScope) > 0 && string(rawScope) != "null" {
+				parsedScope, parseErr := ParseDocumentScopeJSON(rawScope)
+				if parseErr != nil {
+					return Document{}, nil, parseErr
+				}
+				req.Scope = &parsedScope
+			}
+		}
 		merged := cloneStringMap(input.Metadata)
 		if merged == nil {
 			merged = make(map[string]string)
@@ -774,6 +843,16 @@ func (kb *KnowledgeBase) prepareIngestDocument(req IngestRequest, format IngestF
 	doc.Text = text
 	doc.Metadata = cloneStringMap(metadata)
 	doc.Format = string(format)
+	scope := DocumentScope{Visibility: kb.scopeDefaultVisibility()}
+	if req.Scope != nil {
+		normalizedScope, scopeErr := NormalizeDocumentScope(*req.Scope, kb.scopeDefaultVisibility())
+		if scopeErr != nil {
+			return Document{}, nil, scopeErr
+		}
+		scope = normalizedScope
+	}
+	doc.Scope = &scope
+	doc.SchemaVersion = DocumentSchemaVersion
 	doc.ContentHash = deriveDocumentContentHash(doc.Title, format, doc.Text, doc.Metadata)
 	if updatedAt.IsZero() {
 		doc.UpdatedAt = kb.clock().UTC()
@@ -805,6 +884,9 @@ func (kb *KnowledgeBase) findUnchangedDocument(ctx context.Context, doc Document
 	if existing.ID == "" {
 		existing.ID = doc.ID
 	}
+	if validateStoredDocument(existing) != nil {
+		return Document{}, false, nil
+	}
 	if existing.ContentHash == "" {
 		return Document{}, false, nil
 	}
@@ -812,6 +894,43 @@ func (kb *KnowledgeBase) findUnchangedDocument(ctx context.Context, doc Document
 		return Document{}, false, nil
 	}
 	return existing, true, nil
+}
+
+func sameDocumentScope(a, b DocumentScope) bool {
+	return a.Visibility == b.Visibility &&
+		slices.Equal(a.Namespaces, b.Namespaces) &&
+		slices.Equal(a.Chats, b.Chats) &&
+		slices.Equal(a.Users, b.Users) &&
+		slices.Equal(a.Roles, b.Roles)
+}
+
+// updateDocumentScopeOnly 在内容不变时只持久化新 scope/schema 版本，保留既有
+// 分块与向量索引（不重新嵌入、不隐式删除旧索引条目）。
+func (kb *KnowledgeBase) updateDocumentScopeOnly(ctx context.Context, existing, desired Document) (IngestResult, error) {
+	updated := existing
+	updated.Scope = cloneDocumentScope(desired.Scope)
+	updated.SchemaVersion = DocumentSchemaVersion
+	raw, err := encodeKnowledgeDocument(updated)
+	if err != nil {
+		return IngestResult{}, err
+	}
+	kb.mu.Lock()
+	defer kb.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return IngestResult{}, err
+	}
+	if err := kb.store.Put(ctx, kb.namespace, "doc:"+updated.ID, raw); err != nil {
+		return IngestResult{}, fmt.Errorf("ai: persist knowledgebase document %q: %w", updated.ID, err)
+	}
+	kb.revision++
+	kb.metrics.ingestions.Add(1)
+	return IngestResult{
+		Document:   updated,
+		Chunks:     chunksFromRefs(updated),
+		Created:    false,
+		Updated:    true,
+		ChunkCount: len(updated.ChunkRefs),
+	}, nil
 }
 
 // indexFreshForDocument 报告既有文档的索引记录是否与内容一致且包含向量。
@@ -891,6 +1010,9 @@ func (kb *KnowledgeBase) getUnlocked(ctx context.Context, id string) (Document, 
 	var doc Document
 	if err := jsonx.Unmarshal(raw, &doc); err != nil {
 		return Document{}, fmt.Errorf("ai: decode knowledgebase document %q: %w", id, err)
+	}
+	if err := validateStoredDocument(doc); err != nil {
+		return Document{}, fmt.Errorf("ai: validate knowledgebase document %q: %w", id, err)
 	}
 	return doc, nil
 }
@@ -1003,6 +1125,12 @@ func (kb *KnowledgeBase) List(ctx context.Context, opts ListOptions) (ListResult
 	}
 	filtered := make([]Document, 0, len(docs))
 	for _, doc := range docs {
+		if opts.Scope != nil {
+			visible, err := kb.documentVisible(doc, opts.Scope)
+			if err != nil || !visible {
+				continue
+			}
+		}
 		if matchesFilters(doc, filters) {
 			filtered = append(filtered, doc)
 		}
@@ -1020,13 +1148,17 @@ func (kb *KnowledgeBase) List(ctx context.Context, opts ListOptions) (ListResult
 				chunkCount = len(refs)
 			}
 		}
+		effectiveScope := kb.EffectiveScope(doc)
 		result.Documents = append(result.Documents, DocumentSummary{
-			ID:        doc.ID,
-			Title:     doc.Title,
-			Format:    string(documentFormat(doc)),
-			Chunks:    chunkCount,
-			UpdatedAt: doc.UpdatedAt,
-			Metadata:  cloneStringMap(doc.Metadata),
+			ID:             doc.ID,
+			Title:          doc.Title,
+			Format:         string(documentFormat(doc)),
+			Chunks:         chunkCount,
+			UpdatedAt:      doc.UpdatedAt,
+			Metadata:       cloneStringMap(doc.Metadata),
+			SchemaVersion:  doc.SchemaVersion,
+			Scope:          cloneDocumentScope(doc.Scope),
+			EffectiveScope: effectiveScope,
 		})
 	}
 	return result, nil
@@ -1088,9 +1220,15 @@ func (kb *KnowledgeBase) QueryWithOptions(ctx context.Context, opts QueryOptions
 		}
 	}
 	filters := normalizeFilters(opts.Filters)
-	docs, err := kb.snapshotDocs(ctx, filters)
+	if opts.Scope != nil {
+		kb.metrics.scopedQueries.Add(1)
+	}
+	docs, denied, err := kb.snapshotDocs(ctx, filters, opts.Scope)
 	if err != nil {
 		return nil, err
+	}
+	if denied > 0 {
+		kb.metrics.scopeDenied.Add(uint64(denied))
 	}
 	if len(docs) == 0 {
 		kb.recordQuery(false, "", start)
@@ -1104,7 +1242,7 @@ func (kb *KnowledgeBase) QueryWithOptions(ctx context.Context, opts QueryOptions
 		hits := keywordHits(docs, text, limit, false)
 		kb.metrics.lastRetrievalMode.Store("keyword")
 		kb.recordQuery(false, "", start)
-		return hits, nil
+		return kb.decorateHits(hits), nil
 	}
 	hits, fallbackReason, err := kb.hybridHits(ctx, docs, text, limit, weights)
 	if err != nil {
@@ -1114,11 +1252,11 @@ func (kb *KnowledgeBase) QueryWithOptions(ctx context.Context, opts QueryOptions
 		fallbackHits := keywordHits(docs, text, limit, true)
 		kb.metrics.lastRetrievalMode.Store("keyword-fallback")
 		kb.recordQuery(true, fallbackReason, start)
-		return fallbackHits, nil
+		return kb.decorateHits(fallbackHits), nil
 	}
 	kb.metrics.lastRetrievalMode.Store("hybrid")
 	kb.recordQuery(true, "", start)
-	return hits, nil
+	return kb.decorateHits(hits), nil
 }
 
 func (kb *KnowledgeBase) recordQuery(hybrid bool, fallbackReason string, start time.Time) {
@@ -1136,23 +1274,52 @@ func (kb *KnowledgeBase) recordQuery(hybrid bool, fallbackReason string, start t
 	kb.metrics.totalQueryNanos.Add(nanos)
 }
 
-func (kb *KnowledgeBase) snapshotDocs(ctx context.Context, filters map[string]string) ([]Document, error) {
+func (kb *KnowledgeBase) snapshotDocs(ctx context.Context, filters map[string]string, scope *ScopeContext) ([]Document, int, error) {
 	kb.mu.RLock()
 	docs, err := kb.listUnlocked(ctx)
 	kb.mu.RUnlock()
 	if err != nil {
-		return nil, err
-	}
-	if len(filters) == 0 {
-		return docs, nil
+		return nil, 0, err
 	}
 	filtered := make([]Document, 0, len(docs))
+	denied := 0
 	for _, doc := range docs {
+		visible, scopeErr := kb.documentVisible(doc, scope)
+		if scopeErr != nil {
+			// 损坏/不兼容的 scope 元数据隔离为不可见，不阻断其他文档查询。
+			denied++
+			continue
+		}
+		if !visible {
+			denied++
+			continue
+		}
 		if matchesFilters(doc, filters) {
 			filtered = append(filtered, doc)
 		}
 	}
-	return filtered, nil
+	return filtered, denied, nil
+}
+
+// decorateHits 为命中结果附加可追溯 citation（命名空间/来源/有效 scope/分数）。
+func (kb *KnowledgeBase) decorateHits(hits []Hit) []Hit {
+	for i := range hits {
+		scope := kb.EffectiveScope(hits[i].Document)
+		source := ""
+		if hits[i].Document.Metadata != nil {
+			source = hits[i].Document.Metadata["source"]
+		}
+		hits[i].Citation = Citation{
+			DocumentID:    hits[i].Document.ID,
+			Source:        source,
+			Namespace:     kb.namespace,
+			Scope:         scope,
+			Score:         hits[i].Score,
+			RetrievalMode: hits[i].RetrievalMode,
+			Fallback:      hits[i].Fallback,
+		}
+	}
+	return hits
 }
 
 func normalizeFilters(filters map[string]string) map[string]string {
@@ -1799,6 +1966,8 @@ func (kb *KnowledgeBase) Stats(ctx context.Context) (KnowledgeStats, error) {
 	if queries := stats.Queries; queries > 0 {
 		stats.AvgQueryLatencyMS = float64(kb.metrics.totalQueryNanos.Load()) / float64(time.Millisecond) / float64(queries)
 	}
+	stats.ScopedQueries = kb.metrics.scopedQueries.Load()
+	stats.ScopeDenied = kb.metrics.scopeDenied.Load()
 	return stats, nil
 }
 
@@ -1823,6 +1992,7 @@ type ImportDocument struct {
 	Text      string            `json:"text,omitempty"`
 	Hash      string            `json:"hash,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+	Scope     *DocumentScope    `json:"scope,omitempty"`
 	UpdatedAt any               `json:"updated_at,omitempty"`
 }
 
@@ -1875,6 +2045,7 @@ func (kb *KnowledgeBase) Import(ctx context.Context, data []byte) (ImportResult,
 			Title:     title,
 			Text:      text,
 			Metadata:  metadata,
+			Scope:     src.Scope,
 			UpdatedAt: importTime(src.UpdatedAt),
 		})
 		if err != nil {
@@ -1902,6 +2073,9 @@ func (kb *KnowledgeBase) listUnlocked(ctx context.Context) ([]Document, error) {
 		}
 		if doc.ID == "" {
 			doc.ID = strings.TrimPrefix(item.Key, "doc:")
+		}
+		if err := validateStoredDocument(doc); err != nil {
+			continue
 		}
 		docs = append(docs, doc)
 	}

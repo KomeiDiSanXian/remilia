@@ -258,16 +258,17 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 	return resp, nil
 }
 
-func (p *Plugin) auditTool(c *engine.Context, call coreai.ToolCall, status string, execErr error) {
+func (p *Plugin) auditTool(c *engine.Context, call coreai.ToolCall, outcome toolCallOutcome) {
 	if p == nil || p.audit == nil || c == nil {
 		return
 	}
-	p.auditToolForEvent(c.Event(), call.Name, status, execErr)
+	p.auditToolForEvent(c.Event(), call.Name, outcome.Status, outcome.AuditErr, outcome.AuditMeta)
 }
 
 // auditToolForEvent 写入 ai.tool 审计记录（#435）：只包含工具名、状态与可选的
-// 脱敏错误文本，绝不记录参数/提示词/密钥；名称与错误均截断并脱敏。
-func (p *Plugin) auditToolForEvent(ev event.Event, name, status string, execErr error) {
+// 脱敏错误文本；#556 为 kb_search 增加脱敏的 caller/scope/查询摘要/result IDs/
+// citation 元数据（不含正文/查询明文/密钥）；名称与错误均截断并脱敏。
+func (p *Plugin) auditToolForEvent(ev event.Event, name, status string, execErr error, extra ...map[string]any) {
 	if p == nil || p.audit == nil {
 		return
 	}
@@ -275,6 +276,14 @@ func (p *Plugin) auditToolForEvent(ev event.Event, name, status string, execErr 
 	meta := map[string]any{"tool": safeName, "status": status}
 	if execErr != nil {
 		meta["error"] = truncateRunes(p.redactError(execErr), 512)
+	}
+	for _, values := range extra {
+		for key, value := range values {
+			if key == "tool" || key == "status" || key == "error" {
+				continue
+			}
+			meta[key] = p.redactAuditValue(value)
+		}
 	}
 	p.audit(plugin.AuditRecord{
 		Time:    p.nowTime().UTC(),

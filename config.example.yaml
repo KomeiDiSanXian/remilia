@@ -684,6 +684,8 @@ plugins:
   #       on_error: fallback  # fallback（保存文档/块但不写向量，索引降级）| fail（保持旧文档/索引）
   #     index:
   #       backend: state      # 仅 in-state 向量索引（随 state.Store 持久化与账号隔离）
+  #     scope:                # 文档可见性/ACL 默认策略（#556）
+  #       default_visibility: public # public（默认，兼容旧/无 scope 文档）| restricted（旧/未显式 scope 默认拒绝，fail closed）
   # subscription:
   #   feeds:
   #     - name: news

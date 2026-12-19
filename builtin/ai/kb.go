@@ -1,8 +1,10 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
-const kbUsage = "/ai kb add <title> <text> | query <text> | list [limit] [offset] | delete <id> | reindex | import <json> | stats"
+const kbUsage = "/ai kb add <title> <text> | query <text> | list [limit] [offset] | delete <id> | reindex | import <json> | stats | scope list|set <id> <json>|delete <id>|migrate [limit] [dry-run]"
 
 func (p *Plugin) handleKB(c *engine.Context, args []string) error {
 	if p.kb == nil {
@@ -41,6 +43,8 @@ func (p *Plugin) handleKB(c *engine.Context, args []string) error {
 		return p.handleKBImport(c, args[1:])
 	case "stats":
 		return p.handleKBStats(c, args[1:])
+	case "scope":
+		return p.handleKBScope(c, args[1:])
 	default:
 		p.auditKB(c, sub, "error", map[string]any{"error": "unknown subcommand"})
 		return p.replyText(c, "未知 kb 子命令："+args[0])
@@ -73,6 +77,7 @@ func (p *Plugin) handleKBAdd(c *engine.Context, args []string) error {
 		"created":     result.Created,
 		"updated":     result.Updated,
 		"unchanged":   result.Unchanged,
+		"scope":       formatDocumentScope(result.Document.Scope, p.kbPolicyVisibility()),
 	}
 	status := "ok"
 	if result.EmbeddingFallback {
@@ -92,7 +97,12 @@ func (p *Plugin) handleKBQuery(c *engine.Context, args []string) error {
 		return p.replyText(c, "用法：/ai kb query <text>")
 	}
 	query := strings.TrimSpace(strings.Join(args, " "))
-	hits, err := p.kb.Query(c.Context(), query, 5)
+	callerScope := p.kbScopeContext(c.Event())
+	hits, err := p.kb.QueryWithOptions(c.Context(), coreai.QueryOptions{
+		Text:  query,
+		Limit: 5,
+		Scope: &callerScope,
+	})
 	if err != nil {
 		p.auditKB(c, "query", "error", map[string]any{"error": p.redactError(err)})
 		return p.replyText(c, "检索知识库失败："+p.redactError(err))
@@ -102,6 +112,7 @@ func (p *Plugin) handleKBQuery(c *engine.Context, args []string) error {
 		meta["mode"] = hits[0].RetrievalMode
 		meta["fallback"] = hits[0].Fallback
 	}
+	maps.Copy(meta, p.kbAuditMeta(callerScope, query, hits))
 	p.auditKB(c, "query", "ok", meta)
 	if len(hits) == 0 {
 		return p.replyText(c, "知识库没有匹配结果。")
@@ -109,7 +120,8 @@ func (p *Plugin) handleKBQuery(c *engine.Context, args []string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "知识库结果（%d）：", len(hits))
 	for i, hit := range hits {
-		fmt.Fprintf(&b, "\n[%d] %s（score=%.3f）\n%s", i+1, hit.Document.Title, hit.Score, truncateRunes(hit.Document.Text, 200))
+		fmt.Fprintf(&b, "\n[%d] %s（score=%.3f）\n%s\n%s",
+			i+1, hit.Document.Title, hit.Score, hit.Citation.Trace(), truncateRunes(hit.Document.Text, 200))
 	}
 	return p.replyText(c, b.String())
 }
@@ -157,8 +169,8 @@ func (p *Plugin) handleKBList(c *engine.Context, args []string) error {
 		if title != "" {
 			title = " " + truncateRunes(title, 60)
 		}
-		fmt.Fprintf(&b, "\n- %s%s（chunks=%d format=%s updated=%s）",
-			doc.ID, title, doc.Chunks, doc.Format, doc.UpdatedAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(&b, "\n- %s%s（chunks=%d format=%s scope=%s updated=%s）",
+			doc.ID, title, doc.Chunks, doc.Format, doc.EffectiveScope.Format(), doc.UpdatedAt.UTC().Format(time.RFC3339))
 	}
 	return p.replyText(c, b.String())
 }
@@ -225,6 +237,7 @@ type kbImportRequest struct {
 	Content  string            `json:"content,omitempty"`
 	Text     string            `json:"text,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
+	Scope    jsonx.RawMessage  `json:"scope,omitempty"`
 }
 
 func (p *Plugin) handleKBImport(c *engine.Context, args []string) error {
@@ -242,12 +255,22 @@ func (p *Plugin) handleKBImport(c *engine.Context, args []string) error {
 		if strings.TrimSpace(content) == "" {
 			content = req.Text
 		}
+		var docScope *coreai.DocumentScope
+		if rawScope := bytes.TrimSpace(req.Scope); len(rawScope) > 0 && string(rawScope) != "null" {
+			parsedScope, scopeErr := coreai.ParseDocumentScopeJSON(rawScope)
+			if scopeErr != nil {
+				p.auditKB(c, "import", "error", map[string]any{"error": p.redactError(scopeErr)})
+				return p.replyText(c, "导入知识库失败："+p.redactError(scopeErr))
+			}
+			docScope = &parsedScope
+		}
 		result, err := p.kb.Ingest(c.Context(), coreai.IngestRequest{
 			ID:       strings.TrimSpace(req.ID),
 			Title:    strings.TrimSpace(req.Title),
 			Format:   coreai.IngestFormat(req.Format),
 			Content:  []byte(content),
 			Metadata: req.Metadata,
+			Scope:    docScope,
 		})
 		if err != nil {
 			p.auditKB(c, "import", "error", map[string]any{"error": p.redactError(err)})
@@ -259,6 +282,7 @@ func (p *Plugin) handleKBImport(c *engine.Context, args []string) error {
 			"chunks":      result.ChunkCount,
 			"imported":    1,
 			"skipped":     0,
+			"scope":       formatDocumentScope(result.Document.Scope, p.kbPolicyVisibility()),
 		})
 		reply := fmt.Sprintf("已导入 1 篇文档：%s（chunks=%d）", result.Document.ID, result.ChunkCount)
 		if result.EmbeddingFallback {
@@ -352,6 +376,229 @@ func rawCommandRemainder(content string, skip int) (string, bool) {
 	return content[pos:], true
 }
 
+func (p *Plugin) handleKBScope(c *engine.Context, args []string) error {
+	if len(args) == 0 {
+		p.auditKB(c, "scope", "error", map[string]any{"error": "usage"})
+		return p.replyText(c, "用法：/ai kb scope list|set <id> <json>|delete <id>|migrate [limit] [dry-run]")
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "list", "show":
+		return p.handleKBScopeList(c, args[1:])
+	case "set", "update":
+		return p.handleKBScopeSet(c, args[1:])
+	case "delete", "remove", "clear":
+		return p.handleKBScopeDelete(c, args[1:])
+	case "migrate":
+		return p.handleKBScopeMigrate(c, args[1:])
+	default:
+		p.auditKB(c, "scope", "error", map[string]any{"error": "unknown scope action"})
+		return p.replyText(c, "未知 kb scope 子命令："+args[0])
+	}
+}
+
+func (p *Plugin) handleKBScopeList(c *engine.Context, args []string) error {
+	if len(args) > 2 {
+		p.auditKB(c, "scope-list", "error", map[string]any{"error": "usage"})
+		return p.replyText(c, "用法：/ai kb scope list [limit] [offset]")
+	}
+	opts := coreai.ListOptions{}
+	if len(args) >= 1 {
+		limit, err := strconv.Atoi(strings.TrimSpace(args[0]))
+		if err != nil || limit < 0 {
+			p.auditKB(c, "scope-list", "error", map[string]any{"error": "invalid limit"})
+			return p.replyText(c, "limit 必须是非负整数。")
+		}
+		opts.Limit = limit
+	}
+	if len(args) >= 2 {
+		offset, err := strconv.Atoi(strings.TrimSpace(args[1]))
+		if err != nil || offset < 0 {
+			p.auditKB(c, "scope-list", "error", map[string]any{"error": "invalid offset"})
+			return p.replyText(c, "offset 必须是非负整数。")
+		}
+		opts.Offset = offset
+	}
+	result, err := p.kb.List(c.Context(), opts)
+	if err != nil {
+		p.auditKB(c, "scope-list", "error", map[string]any{"error": p.redactError(err)})
+		return p.replyText(c, "列出知识库 scope 失败："+p.redactError(err))
+	}
+	legacy := 0
+	for _, doc := range result.Documents {
+		if doc.Scope == nil {
+			legacy++
+		}
+	}
+	p.auditKB(c, "scope-list", "ok", map[string]any{
+		"total":              result.Total,
+		"offset":             result.Offset,
+		"limit":              result.Limit,
+		"shown":              len(result.Documents),
+		"legacy":             legacy,
+		"default_visibility": string(p.kbPolicyVisibility()),
+	})
+	if len(result.Documents) == 0 {
+		return p.replyText(c, fmt.Sprintf("知识库 scope：共 %d 篇（offset=%d，默认可见性=%s）。", result.Total, result.Offset, p.kbPolicyVisibility()))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "知识库 scope：共 %d 篇（offset=%d limit=%d，默认可见性=%s）",
+		result.Total, result.Offset, result.Limit, p.kbPolicyVisibility())
+	for _, doc := range result.Documents {
+		title := strings.TrimSpace(doc.Title)
+		if title != "" {
+			title = " " + truncateRunes(title, 60)
+		}
+		rawScope := "legacy"
+		if doc.Scope != nil {
+			rawScope = doc.Scope.Format()
+		}
+		fmt.Fprintf(&b, "\n- %s%s（schema=%d scope=%s effective=%s）",
+			doc.ID, title, doc.SchemaVersion, rawScope, doc.EffectiveScope.Format())
+	}
+	return p.replyText(c, b.String())
+}
+
+func (p *Plugin) handleKBScopeSet(c *engine.Context, args []string) error {
+	if len(args) < 2 {
+		p.auditKB(c, "scope-set", "error", map[string]any{"error": "usage"})
+		return p.replyText(c, "用法：/ai kb scope set <id> <json>")
+	}
+	id := strings.TrimSpace(args[0])
+	if id == "" {
+		p.auditKB(c, "scope-set", "error", map[string]any{"error": "empty id"})
+		return p.replyText(c, "文档 ID 不能为空。")
+	}
+	payload := rawKBScopePayload(c, args[1:])
+	if strings.TrimSpace(payload) == "" {
+		p.auditKB(c, "scope-set", "error", map[string]any{"document_id": id, "error": "usage"})
+		return p.replyText(c, "用法：/ai kb scope set <id> <json>")
+	}
+	scope, err := coreai.ParseDocumentScopeJSON([]byte(payload))
+	if err != nil {
+		p.auditKB(c, "scope-set", "error", map[string]any{"document_id": id, "error": p.redactError(err)})
+		return p.replyText(c, "无效的 scope："+p.redactError(err))
+	}
+	doc, err := p.kb.SetDocumentScope(c.Context(), id, scope)
+	if err != nil {
+		p.auditKB(c, "scope-set", "error", map[string]any{"document_id": id, "error": p.redactError(err)})
+		return p.replyText(c, "更新知识库文档 scope 失败："+p.redactError(err))
+	}
+	normalized := formatDocumentScope(doc.Scope, p.kbPolicyVisibility())
+	p.auditKB(c, "scope-set", "ok", map[string]any{
+		"document_id":    doc.ID,
+		"scope":          normalized,
+		"schema_version": doc.SchemaVersion,
+	})
+	return p.replyText(c, fmt.Sprintf("已更新文档 scope：%s（%s）", doc.ID, normalized))
+}
+
+func (p *Plugin) handleKBScopeDelete(c *engine.Context, args []string) error {
+	if len(args) != 1 {
+		p.auditKB(c, "scope-delete", "error", map[string]any{"error": "usage"})
+		return p.replyText(c, "用法：/ai kb scope delete <id>")
+	}
+	id := strings.TrimSpace(args[0])
+	if id == "" {
+		p.auditKB(c, "scope-delete", "error", map[string]any{"error": "empty id"})
+		return p.replyText(c, "文档 ID 不能为空。")
+	}
+	doc, err := p.kb.DeleteDocumentScope(c.Context(), id)
+	if err != nil {
+		p.auditKB(c, "scope-delete", "error", map[string]any{"document_id": id, "error": p.redactError(err)})
+		return p.replyText(c, "删除知识库文档 scope 失败："+p.redactError(err))
+	}
+	effective := formatDocumentScope(nil, p.kbPolicyVisibility())
+	p.auditKB(c, "scope-delete", "ok", map[string]any{
+		"document_id":     doc.ID,
+		"scope":           "default",
+		"effective_scope": effective,
+		"schema_version":  doc.SchemaVersion,
+	})
+	return p.replyText(c, fmt.Sprintf("已删除文档 scope：%s（恢复默认可见性：%s）", doc.ID, effective))
+}
+
+func (p *Plugin) handleKBScopeMigrate(c *engine.Context, args []string) error {
+	opts := coreai.ScopeMigrationOptions{}
+	for _, raw := range args {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		if value == "" {
+			continue
+		}
+		if value == "dry-run" || value == "--dry-run" || value == "dryrun" {
+			opts.DryRun = true
+			continue
+		}
+		limit, err := strconv.Atoi(value)
+		if err != nil || limit < 0 {
+			p.auditKB(c, "scope-migrate", "error", map[string]any{"error": "invalid limit"})
+			return p.replyText(c, "用法：/ai kb scope migrate [limit] [dry-run]")
+		}
+		opts.Limit = limit
+	}
+	result, err := p.kb.MigrateScopes(c.Context(), opts)
+	meta := map[string]any{
+		"scanned":   result.Scanned,
+		"migrated":  result.Migrated,
+		"unchanged": result.Unchanged,
+		"skipped":   result.Skipped,
+		"remaining": result.Remaining,
+		"dry_run":   result.DryRun,
+	}
+	if err != nil {
+		meta["error"] = p.redactError(err)
+		p.auditKB(c, "scope-migrate", "error", meta)
+		return p.replyText(c, "迁移知识库 scope 失败："+p.redactError(err))
+	}
+	if len(result.IDs) > 0 {
+		ids := result.IDs
+		truncated := false
+		const auditIDLimit = 20
+		if len(ids) > auditIDLimit {
+			ids = ids[:auditIDLimit]
+			truncated = true
+		}
+		meta["ids"] = append([]string(nil), ids...)
+		meta["ids_truncated"] = truncated
+	}
+	p.auditKB(c, "scope-migrate", "ok", meta)
+	reply := fmt.Sprintf("知识库 scope 迁移：扫描=%d 迁移=%d 未变=%d 跳过=%d 剩余=%d",
+		result.Scanned, result.Migrated, result.Unchanged, result.Skipped, result.Remaining)
+	if result.DryRun {
+		reply += "（dry-run，未写入）"
+	}
+	return p.replyText(c, reply)
+}
+
+// rawKBScopePayload 从原始消息正文中截取 `/ai kb scope set <id> <json>` 的
+// JSON 载荷，避免命令分词器剥离引号或压缩空白；无法截取时回退到 args 拼接。
+func rawKBScopePayload(c *engine.Context, args []string) string {
+	if c != nil {
+		content := strings.TrimSpace(event.Content(c.Event()))
+		if payload, ok := rawCommandRemainder(content, 5); ok {
+			trimmed := strings.TrimSpace(payload)
+			if strings.HasPrefix(trimmed, "{") {
+				return trimmed
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(args, " "))
+}
+
+func formatDocumentScope(scope *coreai.DocumentScope, fallback coreai.ScopeVisibility) string {
+	if scope == nil {
+		if fallback == "" {
+			fallback = coreai.ScopeVisibilityPublic
+		}
+		return coreai.DocumentScope{Visibility: fallback}.Format()
+	}
+	if strings.TrimSpace(string(scope.Visibility)) == "" {
+		effective := *scope
+		effective.Visibility = fallback
+		return effective.Format()
+	}
+	return scope.Format()
+}
+
 func formatKBStats(stats coreai.KnowledgeStats) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "documents=%d chunks=%d\n", stats.Documents, stats.Chunks)
@@ -363,6 +610,7 @@ func formatKBStats(stats coreai.KnowledgeStats) string {
 	fmt.Fprintf(&b, "queries=%d hybrid_queries=%d fallbacks=%d last_fallback_reason=%s\n",
 		stats.Queries, stats.HybridQueries, stats.Fallbacks, stats.LastFallbackReason)
 	fmt.Fprintf(&b, "ingestions=%d deletes=%d reindexes=%d\n", stats.Ingestions, stats.Deletes, stats.Reindexes)
+	fmt.Fprintf(&b, "scoped_queries=%d scope_denied_documents=%d\n", stats.ScopedQueries, stats.ScopeDenied)
 	fmt.Fprintf(&b, "last_query_latency_ms=%.3f avg_query_latency_ms=%.3f\n",
 		stats.LastQueryLatencyMS, stats.AvgQueryLatencyMS)
 	return strings.TrimSpace(b.String())
@@ -377,11 +625,7 @@ func (p *Plugin) auditKB(c *engine.Context, subcommand, status string, meta map[
 	recordMeta["subcommand"] = subcommand
 	recordMeta["status"] = status
 	for key, value := range meta {
-		if text, ok := value.(string); ok {
-			recordMeta[key] = p.redact(text)
-			continue
-		}
-		recordMeta[key] = value
+		recordMeta[key] = p.redactAuditValue(value)
 	}
 	now := time.Now()
 	if p.now != nil {
@@ -424,21 +668,23 @@ func (p *Plugin) PluginStats() plugin.Stats {
 		fallbackFlag = 1
 	}
 	metrics := map[string]float64{
-		"kb_documents":             float64(kbStats.Documents),
-		"kb_chunks":                float64(kbStats.Chunks),
-		"kb_index_bytes":           float64(kbStats.IndexBytes),
-		"kb_index_corrupt":         float64(kbStats.IndexCorrupt),
-		"kb_stale_documents":       float64(kbStats.StaleDocuments),
-		"kb_embedding_dimension":   float64(kbStats.EmbeddingDimension),
-		"kb_queries":               float64(kbStats.Queries),
-		"kb_hybrid_queries":        float64(kbStats.HybridQueries),
-		"kb_fallbacks":             float64(kbStats.Fallbacks),
-		"kb_has_fallback":          fallbackFlag,
-		"kb_ingestions":            float64(kbStats.Ingestions),
-		"kb_deletes":               float64(kbStats.Deletes),
-		"kb_reindexes":             float64(kbStats.Reindexes),
-		"kb_last_query_latency_ms": kbStats.LastQueryLatencyMS,
-		"kb_avg_query_latency_ms":  kbStats.AvgQueryLatencyMS,
+		"kb_documents":              float64(kbStats.Documents),
+		"kb_chunks":                 float64(kbStats.Chunks),
+		"kb_index_bytes":            float64(kbStats.IndexBytes),
+		"kb_index_corrupt":          float64(kbStats.IndexCorrupt),
+		"kb_stale_documents":        float64(kbStats.StaleDocuments),
+		"kb_embedding_dimension":    float64(kbStats.EmbeddingDimension),
+		"kb_queries":                float64(kbStats.Queries),
+		"kb_hybrid_queries":         float64(kbStats.HybridQueries),
+		"kb_fallbacks":              float64(kbStats.Fallbacks),
+		"kb_has_fallback":           fallbackFlag,
+		"kb_ingestions":             float64(kbStats.Ingestions),
+		"kb_deletes":                float64(kbStats.Deletes),
+		"kb_reindexes":              float64(kbStats.Reindexes),
+		"kb_scoped_queries":         float64(kbStats.ScopedQueries),
+		"kb_scope_denied_documents": float64(kbStats.ScopeDenied),
+		"kb_last_query_latency_ms":  kbStats.LastQueryLatencyMS,
+		"kb_avg_query_latency_ms":   kbStats.AvgQueryLatencyMS,
 	}
 	p.addSessionMetrics(metrics)
 	stats.Metrics = metrics
