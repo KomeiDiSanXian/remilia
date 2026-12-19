@@ -2,12 +2,14 @@ package app
 
 import (
 	"bytes"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/pkgmgr"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -27,10 +29,67 @@ func diffTestBaseConfig() *Config {
 		Admin:           AdminConfig{Listen: "127.0.0.1:8090"},
 		Observability:   ObservabilityConfig{},
 		Placement:       PlacementConfig{},
+		TUI:             TUIConfig{Interval: "2s", Width: 100},
 		Egress:          EgressConfig{},
 		QoS:             QoSConfig{},
+		Replay:          ReplayConfig{Seed: 1},
+		Scheduler:       SchedulerConfig{Timezone: "UTC", MaxJobs: 10},
 		Plugins:         map[string]map[string]any{"ping": {"enabled": true}},
 		ExternalPlugins: nil,
+	}
+}
+
+// TestConfigSectionSpecsCoverAllTopLevelConfigFields 防止新增 Config 顶层字段
+// 或遗漏既有字段（scheduler/replay/version 等）而导致 changed_sections/
+// restart_required 静默漏报；错误实现：删除任意字段的 spec 分类或新增字段不更新
+// configSectionSpecs 时测试失败。
+func TestConfigSectionSpecsCoverAllTopLevelConfigFields(t *testing.T) {
+	typ := reflect.TypeFor[Config]()
+	covered := make(map[string]string, typ.NumField())
+	sectionNames := make(map[string]struct{}, len(configSectionSpecs))
+	for _, spec := range configSectionSpecs {
+		if spec.name == "" || len(spec.fields) == 0 || spec.changed == nil {
+			t.Fatalf("invalid config section spec: name=%q fields=%v changed=%v", spec.name, spec.fields, spec.changed != nil)
+		}
+		if _, dup := sectionNames[spec.name]; dup {
+			t.Fatalf("duplicate config section spec %q", spec.name)
+		}
+		sectionNames[spec.name] = struct{}{}
+		for _, fieldName := range spec.fields {
+			field, ok := typ.FieldByName(fieldName)
+			if !ok {
+				t.Fatalf("config section %q covers unknown Config field %q", spec.name, fieldName)
+			}
+			if prev, dup := covered[fieldName]; dup {
+				t.Fatalf("Config field %q covered by both %q and %q", fieldName, prev, spec.name)
+			}
+			covered[fieldName] = spec.name
+			yamlKey, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+			if yamlKey != "" && yamlKey != "-" && yamlKey != spec.name {
+				t.Fatalf("Config field %s yaml key %q mapped to section %q", fieldName, yamlKey, spec.name)
+			}
+		}
+	}
+	for field := range typ.Fields() {
+		if reason, ignored := ignoredConfigFields[field.Name]; ignored {
+			if strings.TrimSpace(reason) == "" {
+				t.Errorf("Config field %s listed in ignoredConfigFields without reason", field.Name)
+			}
+			if section, ok := covered[field.Name]; ok {
+				t.Errorf("Config field %s is both ignored and covered by section %q", field.Name, section)
+			}
+			continue
+		}
+		if section, ok := covered[field.Name]; !ok {
+			t.Errorf("Config field %s lacks configSectionSpec classification", field.Name)
+		} else if section == "" {
+			t.Errorf("Config field %s has empty section classification", field.Name)
+		}
+	}
+	for fieldName := range ignoredConfigFields {
+		if _, ok := typ.FieldByName(fieldName); !ok {
+			t.Errorf("ignoredConfigFields references unknown Config field %q", fieldName)
+		}
 	}
 }
 
@@ -64,6 +123,7 @@ func TestConfigChangeSectionsAndRestartRequired(t *testing.T) {
 		mutate func(*Config)
 		want   string
 	}{
+		{"version", func(c *Config) { c.Version = 2 }, "version"},
 		{"node", func(c *Config) { c.Node.ID = "node-b" }, "node"},
 		{"reload", func(c *Config) { c.Reload.Interval = "5s" }, "reload"},
 		{"accounts", func(c *Config) { c.Accounts[0].Account = "10002" }, "accounts"},
@@ -76,13 +136,23 @@ func TestConfigChangeSectionsAndRestartRequired(t *testing.T) {
 		{"admin", func(c *Config) { c.Admin.Listen = "127.0.0.1:8091" }, "admin"},
 		{"observability", func(c *Config) { c.Observability.Tracing.Enabled = true }, "observability"},
 		{"placement", func(c *Config) { c.Placement.Capacity = 2 }, "placement"},
+		{"tui", func(c *Config) { c.TUI.Width = 140 }, "tui"},
 		{"egress", func(c *Config) { c.Egress.Enabled = true }, "egress"},
 		{"qos", func(c *Config) { c.QoS.PerSecond = 5 }, "qos"},
+		{"replay", func(c *Config) { c.Replay.Seed = 42 }, "replay"},
+		{"scheduler", func(c *Config) {
+			c.Scheduler.Timezone = "Asia/Shanghai"
+			c.Scheduler.MaxJobs = 10
+		}, "scheduler"},
 		{"plugins", func(c *Config) { c.Plugins = map[string]map[string]any{"ping": {"enabled": false}} }, "plugins"},
 		{"plugin trust", func(c *Config) { c.PluginTrust = trust.Config{Lockfile: "plugin.lock"} }, "plugins"},
+		{"plugin registry", func(c *Config) {
+			c.PluginRegistry = pkgmgr.Config{InstallDir: "data/other-plugins"}
+		}, "plugins"},
 		{"external plugins", func(c *Config) {
 			c.ExternalPlugins = []ExternalPluginConfig{{Name: "echo", Path: "echo.wasm"}}
 		}, "external_plugins"},
+		{"secrets", func(c *Config) { c.Secrets.Timeout = "10s" }, "secrets"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,6 +177,155 @@ func TestConfigChangeSectionsAndRestartRequired(t *testing.T) {
 			}
 		})
 	}
+
+	// 重启专属段在诊断中包含段名与 restart required；不泄漏任何值。
+	for _, section := range []string{"scheduler", "replay", "version"} {
+		next := *base
+		switch section {
+		case "scheduler":
+			next.Scheduler.Timezone = "Asia/Shanghai"
+			next.Scheduler.MaxJobs = 10
+		case "replay":
+			next.Replay.Deterministic = true
+		case "version":
+			next.Version = 2
+		}
+		diags := RestartRequiredDiagnostics(base, &next)
+		if len(diags) != 1 || !strings.Contains(diags[0], section+":") ||
+			!strings.Contains(diags[0], "restart required") {
+			t.Fatalf("%s diagnostics = %v", section, diags)
+		}
+	}
+}
+
+func TestConfigDiffEgressSecretOnlyHotApplyClassification(t *testing.T) {
+	base := diffTestBaseConfig()
+	base.Egress = EgressConfig{
+		Enabled: true,
+		DLQDir:  "data/dlq",
+		Subscriptions: []EgressSubscriptionConfig{{
+			Name: "audit", URL: "https://hooks.example.com/a",
+			Secret: "secret-v1", SecretPrevious: "legacy-v0",
+			Timeout: "10s",
+		}},
+	}
+
+	secretOnly := *base
+	secretOnly.Egress.Subscriptions = append([]EgressSubscriptionConfig(nil), base.Egress.Subscriptions...)
+	secretOnly.Egress.Subscriptions[0].Secret = "secret-v2"
+	secretOnly.Egress.Subscriptions[0].SecretPrevious = "secret-v1"
+	if got := ChangedConfigSections(base, &secretOnly); !slices.Equal(got, []string{"egress"}) {
+		t.Fatalf("secret-only changed = %v, want [egress]", got)
+	}
+	if got := RestartRequiredConfigSections(base, &secretOnly); len(got) != 0 {
+		t.Fatalf("secret-only restart required = %v, want empty", got)
+	}
+	if got := HotAppliedConfigSections(base, &secretOnly); !slices.Equal(got, []string{"egress"}) {
+		t.Fatalf("secret-only hot applied = %v, want [egress]", got)
+	}
+
+	withLogging := secretOnly
+	withLogging.Logging = LoggingConfig{Level: "debug", Format: "json"}
+	if got := ChangedConfigSections(base, &withLogging); !slices.Equal(got, []string{"logging", "egress"}) {
+		t.Fatalf("logging+secret changed = %v, want [logging egress]", got)
+	}
+	if got := RestartRequiredConfigSections(base, &withLogging); len(got) != 0 {
+		t.Fatalf("logging+secret restart required = %v, want empty", got)
+	}
+	if got := HotAppliedConfigSections(base, &withLogging); !slices.Equal(got, []string{"logging", "egress"}) {
+		t.Fatalf("logging+secret hot applied = %v, want [logging egress]", got)
+	}
+
+	nonSecret := *base
+	nonSecret.Egress.Subscriptions = append([]EgressSubscriptionConfig(nil), base.Egress.Subscriptions...)
+	nonSecret.Egress.Subscriptions[0].URL = "https://hooks.example.com/b"
+	if got := ChangedConfigSections(base, &nonSecret); !slices.Equal(got, []string{"egress"}) {
+		t.Fatalf("non-secret egress changed = %v, want [egress]", got)
+	}
+	if got := RestartRequiredConfigSections(base, &nonSecret); !slices.Equal(got, []string{"egress"}) {
+		t.Fatalf("non-secret egress restart required = %v, want [egress]", got)
+	}
+	if got := HotAppliedConfigSections(base, &nonSecret); len(got) != 0 {
+		t.Fatalf("non-secret egress hot applied = %v, want empty", got)
+	}
+
+	mixed := nonSecret
+	mixed.Egress.Subscriptions = append([]EgressSubscriptionConfig(nil), nonSecret.Egress.Subscriptions...)
+	mixed.Egress.Subscriptions[0].Secret = "secret-v2"
+	if got := RestartRequiredConfigSections(base, &mixed); !slices.Equal(got, []string{"egress"}) {
+		t.Fatalf("mixed egress restart required = %v, want [egress]", got)
+	}
+	if got := HotAppliedConfigSections(base, &mixed); len(got) != 0 {
+		t.Fatalf("mixed egress hot applied = %v, want empty", got)
+	}
+}
+
+// TestConfigDiffReportsParsedRestartOnlySections 用真实 ParseConfig 覆盖
+// YAML 段新增/删除、零值默认等价、replay 虚拟时间与 plugins.registry 提取。
+func TestConfigDiffReportsParsedRestartOnlySections(t *testing.T) {
+	const baseYAML = `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`
+	parse := func(extra string) *Config {
+		t.Helper()
+		cfg, err := ParseConfig([]byte(baseYAML + extra))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		return cfg
+	}
+	assertSections := func(name string, base, next *Config, wantChanged, wantRestart []string) {
+		t.Helper()
+		if got := ChangedConfigSections(base, next); !slices.Equal(got, wantChanged) {
+			t.Fatalf("%s changed = %v, want %v", name, got, wantChanged)
+		}
+		if got := RestartRequiredConfigSections(base, next); !slices.Equal(got, wantRestart) {
+			t.Fatalf("%s restart = %v, want %v", name, got, wantRestart)
+		}
+		if got := HotAppliedConfigSections(base, next); len(got) != 0 {
+			t.Fatalf("%s hot applied = %v, want empty", name, got)
+		}
+	}
+
+	base := parse("")
+	defaulted := parse("scheduler: {}\nreplay: {}\n")
+	assertSections("zero/default", base, defaulted, nil, nil)
+
+	scheduled := parse(`
+scheduler:
+  timezone: Asia/Shanghai
+  max_jobs: 10
+  jobs:
+    - name: heartbeat
+      schedule: "@daily"
+      missed_policy: run-once
+`)
+	assertSections("scheduler add", base, scheduled, []string{"scheduler"}, []string{"scheduler"})
+	assertSections("scheduler remove", scheduled, base, []string{"scheduler"}, []string{"scheduler"})
+
+	replayed := parse(`
+replay:
+  deterministic: true
+  seed: 7
+  virtual_start: "2026-01-01"
+  virtual_end: "2026-01-02"
+  cassette:
+    dir: ./cassettes
+    mode: replay
+    miss_policy: fail
+`)
+	assertSections("replay", base, replayed, []string{"replay"}, []string{"replay"})
+
+	registry := parse(`
+plugins:
+  registry:
+    sources:
+      - {name: local, type: directory, path: ./plugin-registry}
+    install_dir: ./installed-plugins
+`)
+	assertSections("plugin registry", base, registry, []string{"plugins"}, []string{"plugins"})
 }
 
 func contains(values []string, want string) bool {

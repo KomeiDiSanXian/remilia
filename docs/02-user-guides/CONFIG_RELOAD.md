@@ -72,6 +72,7 @@ JSON 形状示例：
 
 | 配置段 | 是否热加载 | 说明 |
 | --- | --- | --- |
+| `version` | ⚠️ 重启 | 配置 schema 版本（当前固定为 1）；变更需重启 |
 | `logging.level` | ✅ | 立即替换 handler 级别 |
 | `logging.format` | ✅ | text ↔ json 立即切换 |
 | `logging.file` | ✅ | 打开新文件成功后替换；失败则整份配置被拒绝 |
@@ -81,17 +82,27 @@ JSON 形状示例：
 | `accounts[]`（平台、凭据、监听地址、目录、reply_policy） | ⚠️ 重启 | runtime/transport 在启动时构造，运行中重建会打断事件流 |
 | `ha.*`（含 lease/spool/outbox、cluster_leader） | ⚠️ 重启 | 租约与 spool 后端绑定进程生命周期 |
 | `state.*` | ⚠️ 重启 | 状态后端在 runtime 构造时打开 |
+| `media.*` | ⚠️ 重启 | 媒体缓存/对象存储后端在启动时构造 |
+| `identity.*` | ⚠️ 重启 | 身份图开关与后端在启动时加载 |
 | `dlq.*` / `i18n.*` | ⚠️ 重启 | 文件句柄/locale bundle 在启动时加载 |
 | `admin.*` | ⚠️ 重启 | admin listener 与 token 在启动时绑定 |
 | `observability.*`（tracing/pprof/coredump） | ⚠️ 重启 | tracing provider 必须在 runtime 启动前安装 |
+| `placement.*`（含 `watch`） | ⚠️ 重启 | 放置策略在启动时构造；运行期变更需重启（显式策略重载见 `POST /api/v1/placement/reload`） |
+| `tui.*` | ⚠️ 重启 | `remilia top` 默认参数在启动/CLI 读取 |
+| `qos.*` | ⚠️ 重启 | 公平调度与配额在运行时构造时生效 |
+| `replay.*` | ⚠️ 重启 | 仅 `remilia-replay` 启动时读取的确定性/虚拟时间/cassette 默认值 |
+| `scheduler.*`（时区/jitter/missed policy/jobs/limits） | ⚠️ 重启 | 持久化调度器与作业管理在启动时加载，运行期不热改 |
 | `plugins.workflow` | ✅（规则） | 经 `Host.ReloadPluginConfig` 原子校验/替换规则与定时器；失败保留旧规则（#440，见下节） |
-| `plugins.*`（其他插件配置） | ⚠️ 重启 | 见下节；运行期单插件重载用 `/plugin reload <name>` |
+| `plugins.*`（其他插件配置，含 `plugins.trust` / `plugins.registry`） | ⚠️ 重启 | 见下节；运行期单插件重载用 `/plugin reload <name>` |
+| `external_plugins[]` | ⚠️ 重启 | WASM 外部插件在启动时装配并校验签名/能力 |
 | `egress.subscriptions[].secret` / `secret_previous` | ✅ | 密钥引用重新解析后原子替换 HTTP sink 签名密钥，不丢队列 |
 | `egress` 其他字段 | ⚠️ 重启 | 队列/workers/URL/过滤等结构变更 |
 | `secrets.*`（provider/加密配置） | ⚠️ 重启 | provider 配置、信封加密 keys/active_key_id/加密范围变更 |
 
 密钥引用语法、provider、轮换与信封加密见 [密钥引用与信封加密](../04-operations/SECRETS.md)。
 需要重启的变更在 `/healthz` 的 `config_reload.restart_diagnostics` 中给出可读原因。
+`version`/`replay`/`scheduler` 等所有未列在可热加载子集中的顶层段都会进入
+`changed_sections`（写 API）与 `restart_required`，不会静默当作已应用。
 
 ### 为什么 `plugins.*` 不能热加载
 

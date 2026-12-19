@@ -522,7 +522,8 @@ func (r *configReloader) ReloadNow(ctx context.Context) (control.ConfigReloadRes
 // restartOnlyChanges 返回发生变化且需要重启才能生效的顶层配置段。
 //
 // 这里只比较“段”而非逐字段：错误信息只需要告诉运维改了什么大类，
-// 同时避免把敏感值写进日志。logging.* 是唯一的可热加载子集。
+// 同时避免把敏感值写进日志。可热加载子集是 logging.* 与仅涉及订阅密钥轮换的
+// egress.*，由 app.RestartRequiredConfigSections 统一分类。
 func restartOnlyChanges(old, next *Config) []string {
 	return app.RestartRequiredConfigSections(old, next)
 }
