@@ -798,6 +798,8 @@ func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, 
 			Platform:   ac.Satori.Platform,
 			UserID:     ac.Satori.UserID,
 			MediaCache: mediaCache,
+			// #537：webhook 返回 2xx 前先 durable append。
+			Spool: sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err

@@ -32,6 +32,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -61,6 +62,10 @@ type Config struct {
 	// MediaCache 可选（#238）；非 nil 时 UploadMedia 按
 	// (platform, account, sha256) 复用上传结果，重复图片不再请求 upload.create。
 	MediaCache *mediacache.Cache
+	// Spool 是入站持久化队列；非 nil 时 webhook 模式必须在返回 2xx 前完成
+	// Append（#537）。为 nil 时保持旧行为（仅入内存队列），供不接 spool 的
+	// 测试/独立适配器参考路径使用。
+	Spool spool.Spool
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。

@@ -250,8 +250,24 @@ func TestQQWSHeartbeatCarriesLastSeq(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = a.Close(context.Background()) })
 	items, err := a.Recv(ctx)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("Recv = %d %v", len(items), err)
+	if err != nil || len(items) != 1 || items[0].Cursor == nil {
+		t.Fatalf("Recv = %+v %v, want cursor delivery", items, err)
+	}
+	// #537：spool durable append 完成前，心跳不能携带未提交的 seq=5。
+	select {
+	case frame := <-heartbeats:
+		var seq int64
+		if len(frame.D) > 0 {
+			_ = jsonx.Unmarshal(frame.D, &seq)
+		}
+		if seq == 5 {
+			t.Fatal("heartbeat carried uncommitted seq 5 before durable ack")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat never carried last received seq 5")
+	}
+	if err := a.CommitCursor(ctx, *items[0].Cursor); err != nil {
+		t.Fatalf("CommitCursor: %v", err)
 	}
 	deadline := time.After(5 * time.Second)
 	for {
@@ -265,7 +281,7 @@ func TestQQWSHeartbeatCarriesLastSeq(t *testing.T) {
 				return
 			}
 		case <-deadline:
-			t.Fatal("heartbeat never carried last received seq 5")
+			t.Fatal("heartbeat never carried committed seq 5")
 		}
 	}
 }

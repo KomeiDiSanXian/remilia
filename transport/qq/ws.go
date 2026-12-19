@@ -14,8 +14,8 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -75,12 +75,25 @@ type wsAuthData struct {
 	Seq        int64             `json:"seq,omitempty"`
 }
 
-// wsSession 保存 gateway 会话的 session_id 与最新序号，跨重连保留以便
-// 用 op6 Resume 补发断线期间的事件（#219）。
+// maxWSPendingSeqs 限制当前会话已收到但尚未 durable 提交的序号数，避免持续
+// append 失败时 pending 无界增长；达到上限后断开连接触发 Resume 重放（#537）。
+const maxWSPendingSeqs = 4096
+
+// wsSession 保存 gateway 会话的 session_id 与已 durable 提交的最新序号，跨
+// 重连保留以便用 op6 Resume 补发断线期间的事件（#219）。
+//
+// #537：序号只在 runtime 完成 spool durable append 并调用 Ack/CommitCursor
+// 后推进；收到但尚未提交的 dispatch 序号保存在 pending 中，失败/关闭时不
+// 推进 Resume 序号，让 op6 从最后 durable 位置重放。
 type wsSession struct {
 	mu        sync.Mutex
 	sessionID string
-	seq       atomic.Int64
+	seq       int64
+	pending   []int64
+	// pendingSet/acked 与 pending 同步维护：acked 允许乱序提交但只按连续
+	// pending 队列推进 seq，避免后续成功事件的 Ack 跳过前面失败的事件。
+	pendingSet map[int64]bool
+	acked      map[int64]bool
 }
 
 func (s *wsSession) id() string {
@@ -89,30 +102,185 @@ func (s *wsSession) id() string {
 	return s.sessionID
 }
 
-func (s *wsSession) lastSeq() int64 { return s.seq.Load() }
-
-func (s *wsSession) setSeq(seq int64) {
-	if seq > 0 {
-		s.seq.Store(seq)
-	}
+func (s *wsSession) lastSeq() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
 }
 
 // begin 在 READY 时清空旧会话并采用服务端新下发的 session_id/序号。
 func (s *wsSession) begin(sessionID string, seq int64) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.sessionID = sessionID
-	s.mu.Unlock()
-	s.seq.Store(0)
-	s.setSeq(seq)
+	s.seq = 0
+	s.pending = nil
+	s.pendingSet = nil
+	s.acked = nil
+	if seq > 0 {
+		s.seq = seq
+	}
 }
 
 // reset 清空会话状态；下次重连将回退到 Identify（op9 无效会话、
 // Resume 未被确认或 READY 重建会话时使用）。
 func (s *wsSession) reset() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.sessionID = ""
-	s.mu.Unlock()
-	s.seq.Store(0)
+	s.seq = 0
+	s.pending = nil
+	s.pendingSet = nil
+	s.acked = nil
+}
+
+// register 登记已收到、待 durable 提交的 dispatch 序号。
+//
+// 返回 false 表示 pending 已达上限，调用方应断开连接并让 Resume 重放。
+func (s *wsSession) register(seq int64) bool {
+	if seq <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq <= s.seq {
+		return true
+	}
+	if s.pendingSet == nil {
+		s.pendingSet = make(map[int64]bool)
+		s.acked = make(map[int64]bool)
+	}
+	if s.pendingSet[seq] {
+		return true
+	}
+	if len(s.pending) >= maxWSPendingSeqs {
+		return false
+	}
+	i := len(s.pending)
+	for i > 0 && s.pending[i-1] > seq {
+		i--
+	}
+	s.pending = append(s.pending, 0)
+	copy(s.pending[i+1:], s.pending[i:])
+	s.pending[i] = seq
+	s.pendingSet[seq] = true
+	return true
+}
+
+// commit 在 durable append 后提交指定序号（#537）。
+//
+// 只推进当前 session 的序号；旧 session 的迟到 Ack/CommitCursor 不会污染
+// 新会话。若前面仍有未提交的 dispatch 序号，则只记录本次已提交，不跳过
+// 更早的未提交序号；全部连续提交后再推进到最高已提交序号。
+func (s *wsSession) commit(sessionID string, seq int64) bool {
+	if seq <= 0 || sessionID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessionID == "" || s.sessionID != sessionID {
+		return false
+	}
+	if seq <= s.seq {
+		return true
+	}
+	if len(s.pending) == 0 {
+		s.seq = seq
+		return true
+	}
+	if seq < s.pending[0] {
+		// 尚未触及最早未提交事件，推进基线不会跳过它。
+		s.seq = seq
+		return true
+	}
+	if !s.pendingSet[seq] {
+		return false
+	}
+	s.acked[seq] = true
+	for len(s.pending) > 0 && s.acked[s.pending[0]] {
+		next := s.pending[0]
+		delete(s.acked, next)
+		delete(s.pendingSet, next)
+		s.pending = s.pending[1:]
+		s.seq = next
+	}
+	if len(s.pending) == 0 {
+		s.pending = nil
+		s.pendingSet = nil
+		s.acked = nil
+	}
+	return true
+}
+
+// observeControl 在 READY/RESUMED 等控制帧上推进基线序号。
+//
+// 不跳过任何尚未 durable 提交的 dispatch 序号；存在更早 pending 时保留
+// 原基线，等待 Resume 重放后再由 Ack/CommitCursor 推进（#537）。
+func (s *wsSession) observeControl(seq int64) {
+	if seq <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq <= s.seq {
+		return
+	}
+	if len(s.pending) > 0 && s.pending[0] <= seq {
+		return
+	}
+	s.seq = seq
+}
+
+// wsCursor 构造携带 session 与序号的 QQ WS 游标（#537）。
+func wsCursor(sessionID string, seq int64) transport.Cursor {
+	return transport.Cursor("qq:ws:" + sessionID + ":" + strconv.FormatInt(seq, 10))
+}
+
+// parseWSReceipt 解析 QQ WS receipt：qq:ws:<session>:<seq>:<type>。
+func parseWSReceipt(receipt transport.Receipt) (string, int64, bool) {
+	s, ok := strings.CutPrefix(string(receipt), "qq:ws:")
+	if !ok {
+		return "", 0, false
+	}
+	i := strings.LastIndexByte(s, ':')
+	if i < 0 {
+		return "", 0, false
+	}
+	s = s[:i]
+	i = strings.LastIndexByte(s, ':')
+	if i < 0 {
+		return "", 0, false
+	}
+	seq, err := strconv.ParseInt(s[i+1:], 10, 64)
+	if err != nil || seq <= 0 {
+		return "", 0, false
+	}
+	sessionID := s[:i]
+	if sessionID == "" {
+		sessionID = "no-session"
+	}
+	return sessionID, seq, true
+}
+
+// parseWSCursor 解析 QQ WS 游标：qq:ws:<session>:<seq>。
+func parseWSCursor(cursor transport.Cursor) (string, int64, bool) {
+	s, ok := strings.CutPrefix(string(cursor), "qq:ws:")
+	if !ok {
+		return "", 0, false
+	}
+	i := strings.LastIndexByte(s, ':')
+	if i < 0 {
+		return "", 0, false
+	}
+	seq, err := strconv.ParseInt(s[i+1:], 10, 64)
+	if err != nil || seq <= 0 {
+		return "", 0, false
+	}
+	sessionID := s[:i]
+	if sessionID == "" {
+		sessionID = "no-session"
+	}
+	return sessionID, seq, true
 }
 
 // effectiveIntents 返回 Identify 使用的 intent 掩码（#219）：显式配置优先，
@@ -174,6 +342,8 @@ func (a *Adapter) runWS(ctx context.Context, done chan struct{}, ready chan<- er
 		a.wsMu.Unlock()
 	}()
 	session := &wsSession{}
+	a.setWSSession(session)
+	defer a.clearWSSession(session)
 	delay := qqReconnectMin
 	reported := false
 	report := func(err error) {
@@ -223,6 +393,9 @@ func (a *Adapter) runWS(ctx context.Context, done chan struct{}, ready chan<- er
 // onReady 在收到 READY/RESUMED（鉴权确认）后调用一次；非 nil 时由
 // runWS 用于结束 Connect 的等待（#267）。
 func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady func()) (retErr error) {
+	// 直接调用 connectWS 的测试/单连接路径也把会话挂到适配器上，使
+	// Ack/CommitCursor/Nack 能定位当前会话（#537）。
+	a.setWSSession(session)
 	token, err := a.accessToken(ctx)
 	if err != nil {
 		return err
@@ -236,6 +409,8 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	if err != nil {
 		return fmt.Errorf("qq: ws dial: %w", err)
 	}
+	a.setWSConn(conn)
+	defer a.clearWSConn(conn)
 	defer func() { _ = conn.Close() }()
 	conn.SetReadLimit(8 << 20)
 	stopClose := make(chan struct{})
@@ -324,7 +499,9 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 		if err := jsonx.Unmarshal(raw, &frame); err != nil {
 			continue
 		}
-		session.setSeq(frame.S)
+		// #537：禁止在读取到帧时提前推进序号；dispatch 序号先登记为待提交，
+		// 只有 runtime 完成 spool durable append 并调用 Ack/CommitCursor 后
+		// 才推进 Resume 序号。
 		switch frame.Op {
 		case 0:
 			switch frame.T {
@@ -343,6 +520,9 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 				}
 				continue
 			case "RESUMED":
+				// RESUMED 是恢复确认，基线序号可推进但不跳过未 durable 的
+				// pending dispatch（#537）。
+				session.observeControl(frame.S)
 				acked = true
 				_ = conn.SetReadDeadline(time.Time{})
 				a.clearGatewayError()
@@ -364,9 +544,19 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 			if sessionID == "" {
 				sessionID = "no-session"
 			}
+			// #537：先登记未提交序号，避免 runtime 并发 Ack 时看不到该事件，
+			// 也避免后续事件的 Ack 跨过失败事件。
+			if !session.register(frame.S) {
+				return fmt.Errorf("qq: ws too many uncommitted events (seq %d)", frame.S)
+			}
 			receipt := transport.Receipt("qq:ws:" + sessionID + ":" + strconv.FormatInt(frame.S, 10) + ":" + frame.T)
+			d := transport.Delivery{Receipt: receipt, Raw: transport.RawEvent{Payload: payload}}
+			if frame.S > 0 {
+				cursor := wsCursor(sessionID, frame.S)
+				d.Cursor = &cursor
+			}
 			select {
-			case a.events <- transport.Delivery{Receipt: receipt, Raw: transport.RawEvent{Payload: payload}}:
+			case a.events <- d:
 			case <-ctx.Done():
 				return ctx.Err()
 			}

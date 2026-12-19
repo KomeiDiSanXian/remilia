@@ -646,7 +646,7 @@ func qqWSAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "ws",
-		Note: "不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "不支持统一入站媒体下载（返回 ErrNotSupported）；网关事件序号只在 spool durable append 后通过 Ack/CommitCursor 推进，Nack/失败触发重连并由 op6 Resume 从最后已提交序号重放（#537）。",
 		New: func(Env) (Handle, error) {
 			a, err := qq.New(qq.Config{
 				Account:   account("qq"),
