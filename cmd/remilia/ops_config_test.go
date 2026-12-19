@@ -50,9 +50,6 @@ func opsTestKeyMaterial(fill byte) string {
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
-//go:fix inline
-func boolPtr(v bool) *bool { return new(v) }
-
 func opsString(value string) string { return yamlString(value) }
 
 func writeOpsConfig(t *testing.T, opts opsTestConfigOptions) string {
@@ -101,9 +98,10 @@ func writeOpsConfig(t *testing.T, opts opsTestConfigOptions) string {
 		b.WriteString("  - tenant: " + opsString(tenant) + "\n")
 		b.WriteString("    platform: " + opsString(platform) + "\n")
 		b.WriteString("    account: " + opsString(account) + "\n")
-		if platform == "onebot" {
+		switch platform {
+		case "onebot":
 			b.WriteString("    onebot: {mode: reverse, listen: \"127.0.0.1:0\", path: \"/\"}\n")
-		} else if platform == "terminal" {
+		case "terminal":
 			b.WriteString("    terminal: {chat_id: terminal, prompt: \"> \"}\n")
 		}
 		b.WriteString("    spool_dir: " + opsString(filepath.Join(root, "account-spool", tenant, platform, account)) + "\n")

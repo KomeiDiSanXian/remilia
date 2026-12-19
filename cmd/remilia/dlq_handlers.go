@@ -314,9 +314,8 @@ func runHandlerDLQList(ctx context.Context, args []string, stdout, stderr io.Wri
 				if !filter.Matches(rec) {
 					return nil
 				}
-				if opts.Account == "" && opts.File != "" && file.AccountKey != "" {
-					// 显式 --file 且配置匹配时无需额外过滤。
-				}
+				// 显式 --file 且配置匹配时无需额外过滤。
+				return printRecord(rec, file.AccountKey)
 				return printRecord(rec, file.AccountKey)
 			},
 		})

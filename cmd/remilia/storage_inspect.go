@@ -486,17 +486,18 @@ func inspectStorageAccount(ctx context.Context, cfg *app.Config, ac app.AccountC
 		Spool:   inspectWALBucket(cfg, ac, ctx),
 		Outbox:  inspectOutboxBucket(cfg, ac),
 	}
-	if stateBackend == "file" {
+	switch stateBackend {
+	case "file":
 		report.Filestore = inspectFilestoreBucket(cfg, ac)
 		report.SQLite = skippedSQLite("not_applicable")
-	} else if stateBackend == "sqlite" {
+	case "sqlite":
 		report.Filestore = skippedFilestore("not_applicable")
 		report.SQLite = inspectSQLiteBucket(ctx, cfg, ac)
-	} else if stateBackend == "redis" {
+	case "redis":
 		report.Filestore = skippedFilestore("not_applicable")
 		report.SQLite = skippedSQLite("not_applicable")
 		report.Redis = inspectRedisBucket(ctx, cfg, accountKey)
-	} else {
+	default:
 		report.Filestore = skippedFilestore("not_applicable")
 		report.SQLite = skippedSQLite("not_applicable")
 	}
