@@ -1,6 +1,6 @@
 # v2 插件 API 参考
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文只列插件作者最常用的 v2 符号；以 `plugin/` 源码为准。
 
