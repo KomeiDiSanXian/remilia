@@ -10,8 +10,11 @@
 //   - [MCPClient]：JSON-RPC 2.0 over HTTP 的 MCP 客户端，负责
 //     initialize / tools/list / tools/call，并把远程工具暴露为带
 //     ai.tool.<server>.<name> 权限的 [Tool]；
-//   - [KnowledgeBase]：基于 state.Store 的文档存储与确定性关键词检索
-//     （BM25 近似，无外部嵌入服务）。
+//   - [KnowledgeBase]：基于 state.Store 的文档存储、确定性分块、
+//     关键词/混合检索（BM25 近似 + 可选嵌入向量）；默认无嵌入保持兼容，
+//     向量不可用时自动回退关键词；
+//   - [EmbeddingProvider] 与 [VectorIndex]：嵌入提供方（禁用/确定性 fake/
+//     OpenAI 兼容）与 in-state 版本化向量索引后端接口（#438）。
 //
 // 账号级配置、命令、消息历史上下文和审计由分发版插件 builtin/ai 组装。
 // 该分层保证框架 API 可独立测试，且永远只依赖注入的 state.Store/HTTP 客户端。

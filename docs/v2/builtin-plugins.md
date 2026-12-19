@@ -63,7 +63,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 
 | 插件（manifest 名） | 命令 / 配置 | 说明 | 源码 |
 |---|---|---|---|
-| `ai` | `/ai <提示词>`、`/ai status\|model <name>\|tools\|kb add\|kb query`；`provider`（`echo`\|`openai`，留空禁用）、`base_url`、`api_key`、`model`、`timeout`、`max_tokens`、`history_limit`、`history_chats`、`system_prompt`、`max_tool_rounds`、`stream`、`tools.allowed`、`tools.permissions`、`mcp.servers`、`kb.backend`、`kb.dir` | OpenAI 兼容/echo provider、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、MCP Streamable HTTP、state/filestore 关键词知识库、按会话 opt-in 历史；运维与迁移闸门见 [AI 运维](../04-operations/AI.md) | [`builtin/ai`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/ai) |
+| `ai` | `/ai <提示词>`、`/ai status\|model <name>\|tools\|kb add\|kb query\|kb list\|kb delete\|kb reindex\|kb import\|kb stats`；`provider`（`echo`\|`openai`，留空禁用）、`base_url`、`api_key`、`model`、`timeout`、`max_tokens`、`history_limit`、`history_chats`、`system_prompt`、`max_tool_rounds`、`stream`、`tools.allowed`、`tools.permissions`、`mcp.servers`、`kb.backend`、`kb.dir`、`kb.chunk.*`、`kb.retrieval.*`、`kb.embedding.*`（`none`\|`fake`\|`openai`）、`kb.index.backend` | OpenAI 兼容/echo provider、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、MCP Streamable HTTP、state/filestore 关键词/混合知识库（确定性分块、嵌入提供方与 in-state 向量索引，向量不可用自动回退 BM25）、按会话 opt-in 历史；实现 `plugin.StatsProvider` 暴露知识库指标；运维、配置、迁移与回滚见 [AI 运维](../04-operations/AI.md) | [`builtin/ai`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/ai) |
 
 ## 其他
 
@@ -83,7 +83,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 - `welcome`：已支持欢迎/告别、global 默认与会话级覆盖、`{user}`/`{group}`/`{chat}` 模板。
 - `customcommands` / `autoresponder`：已支持变量、匹配模式、冷却、稳定 ID 与持久化；v1 规则可由各包的 `MapLegacy` 映射。
 - `pluginstore`、`vevent`、`sendqueue`、`dev/debug`：未移植，分别由 v2 的插件 Host/Registry、state/outbox、pluginlint/doctor 等机制替代。
-- `knowledgebase`：v2 替代是 `ai` 插件的 `kb`（state/filestore + 关键词 BM25 近似检索），见 [AI 运维](../04-operations/AI.md)。
+- `knowledgebase`：v2 替代是 `ai` 插件的 `kb`（state/filestore + 确定性分块/嵌入/混合检索，默认或嵌入不可用时回退关键词 BM25；v1 JSON 导入兼容），见 [AI 运维](../04-operations/AI.md)。
 
 ## 相关文档
 

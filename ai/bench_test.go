@@ -65,3 +65,87 @@ func BenchmarkKnowledgeQuery(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkKnowledgeIngest 测量单文档摄入（校验、分块、fake 嵌入、文档+索引
+// 原子写入）：单个 goroutine，内存 state.Store，fake 64 维嵌入，覆盖单块文档。
+func BenchmarkKnowledgeIngest(b *testing.B) {
+	ctx := context.Background()
+	cfg := DefaultKnowledgeConfig()
+	cfg.Embedding.Provider = NewFakeEmbeddingProvider("bench-fake", 64)
+	kb, err := NewKnowledgeBaseWithConfig(state.NewMemory(), "ai.kb.bench", cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	content := []byte("This document covers deployment with operational details, rollout checks and troubleshooting steps for component 0.")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		id := fmt.Sprintf("doc-%d", i)
+		if _, err := kb.Ingest(ctx, IngestRequest{ID: id, Title: "deployment guide", Format: FormatText, Content: content}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkKnowledgeHybridQuery 测量混合检索查询：单个 goroutine，50 篇
+// 预置文档（fake 64 维嵌入，约 1-2 块/文档），3 词查询 top-5，测量文档快照、
+// 查询嵌入、向量索引扫描与 BM25+余弦合并成本。
+func BenchmarkKnowledgeHybridQuery(b *testing.B) {
+	ctx := context.Background()
+	cfg := DefaultKnowledgeConfig()
+	cfg.Embedding.Provider = NewFakeEmbeddingProvider("bench-fake", 64)
+	kb, err := NewKnowledgeBaseWithConfig(state.NewMemory(), "ai.kb.bench", cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	topics := []string{"deployment", "permissions", "rate limits", "message history", "media cache", "plugins"}
+	for i := range 50 {
+		text := fmt.Sprintf("This document covers %s with operational details, rollout checks and troubleshooting steps for component %d.", topics[i%len(topics)], i)
+		if _, err := kb.Ingest(ctx, IngestRequest{
+			ID:      fmt.Sprintf("doc-%03d", i),
+			Title:   fmt.Sprintf("%s guide %d", topics[i%len(topics)], i),
+			Format:  FormatText,
+			Content: []byte(text),
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	query := strings.Join([]string{"deployment", "rollout", "troubleshooting"}, " ")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := kb.QueryWithOptions(ctx, QueryOptions{Text: query, Mode: RetrievalHybrid, Limit: 5}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkKnowledgeReindex 测量全量索引重建：单个 goroutine，50 篇文档
+// （fake 64 维嵌入），测量分块、批量嵌入、staging 写入与 meta 原子切换成本。
+func BenchmarkKnowledgeReindex(b *testing.B) {
+	ctx := context.Background()
+	cfg := DefaultKnowledgeConfig()
+	cfg.Embedding.Provider = NewFakeEmbeddingProvider("bench-fake", 64)
+	kb, err := NewKnowledgeBaseWithConfig(state.NewMemory(), "ai.kb.bench", cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range 50 {
+		text := fmt.Sprintf("This document covers deployment with operational details, rollout checks and troubleshooting steps for component %d.", i)
+		if _, err := kb.Ingest(ctx, IngestRequest{
+			ID:      fmt.Sprintf("doc-%03d", i),
+			Title:   fmt.Sprintf("deployment guide %d", i),
+			Format:  FormatText,
+			Content: []byte(text),
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := kb.Reindex(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

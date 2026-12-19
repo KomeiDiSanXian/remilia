@@ -24,7 +24,7 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 | `connector` | 非平台入站连接器 SDK：`Source` 契约/错误分类/状态、`Codec` 包装、模板映射、`conformance` 一致性套件；`connector/webhook`（HMAC+timestamp 签名 webhook）与 `connector/poll`（RSS/Atom 条件轮询，ETag/Last-Modified、退避与持久游标） |
 | `observability` | OpenTelemetry OTLP/HTTP tracing、span/属性辅助、受保护 pprof 与 coredump dump hook（Prometheus 仍由 `control` 暴露） |
 | `doctor` | 启动前只读自检（11 项检查：config/data-dir/state/lease/spool/outbox/admin/platform-credentials/plugins/plugin-installations/clock-skew）与 JSON 报告 |
-| `ai` | 框架级 AI 原语：`Provider`（echo/OpenAI 兼容）、`Tool`/`Registry`（权限检查）、`MCPClient`（Streamable HTTP）、`KnowledgeBase`（state 关键词 BM25 近似） |
+| `ai` | 框架级 AI 原语：`Provider`（echo/OpenAI 兼容）、`Tool`/`Registry`（权限检查）、`MCPClient`（Streamable HTTP）、`EmbeddingProvider`（none/fake/OpenAI 兼容）与 `VectorIndex`（in-state 版本化索引）、`KnowledgeBase`（state 确定性分块/嵌入/BM25+向量混合检索，默认无嵌入回退关键词） |
 | `plugin` | `Manifest`/`Descriptor`/`Registry`/`Scope`/`Host`/`Context`、`ConfigSchema`/`ValidateConfig`、`Deps`/`OptionalDeps`、`Bus`、`Reload`、Leader、依赖 generation/revision |
 | `plugin/wasm` | wazero 沙箱运行时：JSON ABI（`alloc`/`handle`）、`remilia_host.host_log|host_now`、内存/超时/响应/模块大小限制、事件桥接、`external_plugins` |
 | `plugin/trust` | 插件供应链：`plugin.lock`、manifest/artifact sha256、ed25519 签名、密钥撤销、`require_signature`、CI `pluginlint` 漂移校验 |
@@ -121,8 +121,8 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 
 ## 8. AI 与知识库
 
-- `ai` 框架包只提供与账号/插件无关的原语：`Provider`（`EchoProvider` 离线、`OpenAIProvider` OpenAI Chat Completions 兼容）、`Tool`/`Registry`（执行前经 `Authorizer` 权限检查）、`MCPClient`（JSON-RPC over HTTP Streamable HTTP：initialize/tools/list/tools/call）、`KnowledgeBase`（state/filestore 文档存储 + 确定性关键词 BM25 近似检索）。
-- `builtin/ai` 组装账号级配置、`/ai` 命令、按会话 opt-in 的 messagelog 历史（过滤命令/敏感信息）、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、流式回复（`Capabilities.Stream` 或回退）、审计（`ai.tool`）与离线回放强制 echo；详见 [AI 运维](../04-operations/AI.md)。
+- `ai` 框架包只提供与账号/插件无关的原语：`Provider`（`EchoProvider` 离线、`OpenAIProvider` OpenAI Chat Completions 兼容）、`Tool`/`Registry`（执行前经 `Authorizer` 权限检查）、`MCPClient`（JSON-RPC over HTTP Streamable HTTP：initialize/tools/list/tools/call）、`EmbeddingProvider`（none/fake/OpenAI 兼容嵌入）与 `VectorIndex`（in-state 版本化向量索引）、`KnowledgeBase`（state/filestore 文档存储 + 确定性分块/嵌入/BM25+向量混合检索，默认无嵌入回退关键词）。
+- `builtin/ai` 组装账号级配置、`/ai` 命令、按会话 opt-in 的 messagelog 历史（过滤命令/敏感信息）、工具权限（`ai.use`/`ai.tool.<server>.<tool>`）、流式回复（`Capabilities.Stream` 或回退）、审计（`ai.tool`/`ai.kb`）、知识库指标（`plugin.StatsProvider`）与离线回放强制 echo；详见 [AI 运维](../04-operations/AI.md)。
 
 ## 9. 失败语义与就绪
 

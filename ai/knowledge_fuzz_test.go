@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,4 +88,62 @@ func TestKnowledgeImportHonorsCanceledContext(t *testing.T) {
 	if _, err := kb.Import(ctx, []byte(`[{"id":"c1","content":"hello"}]`)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Import canceled error = %v, want context.Canceled", err)
 	}
+}
+
+func FuzzKnowledgeIngestJSON(f *testing.F) {
+	for _, seed := range [][]byte{
+		[]byte(`{"id":"doc-1","title":"Deploy","content":"alpha beta gamma","metadata":{"channel":"ops"},"updated_at":1700000000}`),
+		[]byte(`{"title":"空","text":"","metadata":{}}`),
+		[]byte(`{"id":"bad id","text":"space in id"}`),
+		[]byte(`{"text":"中文与 emoji 🚀 混排\r\n第二行"}`),
+		[]byte(`{"documents":[{"content":"not a single document"}]}`),
+		[]byte(`[]`),
+		[]byte(`null`),
+		[]byte(`{"title":"t","content":"` + strings.Repeat("x", 64<<10) + `"}`),
+		[]byte(`{"title":"\u0000\u202e","content":"\u0000"}`),
+		[]byte(``),
+		[]byte(`{`),
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 128<<10 {
+			return
+		}
+		fixed := time.Date(2026, 12, 19, 3, 4, 5, 0, time.UTC)
+		store := state.NewMemory()
+		kb, err := NewKnowledgeBaseWithConfig(store, "kb", KnowledgeConfig{
+			Chunk: ChunkConfig{MaxRunes: 64, OverlapRunes: 8, MaxChunks: 64},
+		})
+		if err != nil {
+			t.Fatalf("NewKnowledgeBaseWithConfig: %v", err)
+		}
+		kb.now = func() time.Time { return fixed }
+		ctx := context.Background()
+		first, err := kb.Ingest(ctx, IngestRequest{Format: FormatJSON, Content: data})
+		if err != nil {
+			return
+		}
+		if first.ChunkCount < 0 || first.ChunkCount > 64 || len(first.Chunks) != first.ChunkCount {
+			t.Fatalf("invalid chunk result: %+v", first)
+		}
+		doc, err := kb.Get(ctx, first.Document.ID)
+		if err != nil {
+			t.Fatalf("Get ingested doc: %v", err)
+		}
+		if doc.ContentHash == "" || len(doc.ChunkRefs) != first.ChunkCount {
+			t.Fatalf("stored doc incomplete: %+v", doc)
+		}
+		second, err := kb.Ingest(ctx, IngestRequest{Format: FormatJSON, Content: data})
+		if err != nil {
+			t.Fatalf("second ingest failed: %v", err)
+		}
+		if !second.Unchanged || second.Document.ID != first.Document.ID || second.ChunkCount != first.ChunkCount {
+			t.Fatalf("ingest not idempotent: first=%+v second=%+v", first, second)
+		}
+		chunks, err := kb.Chunks(ctx, first.Document.ID)
+		if err != nil || len(chunks) != first.ChunkCount {
+			t.Fatalf("Chunks = %d, %v; want %d", len(chunks), err, first.ChunkCount)
+		}
+	})
 }
