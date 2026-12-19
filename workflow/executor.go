@@ -238,6 +238,7 @@ func (x *Executor) Install(doc *Document) error {
 	x.deadMu.Unlock()
 	x.preview.Reset()
 	x.dryRate.reset()
+	x.resetClaims()
 	x.plansMu.Lock()
 	x.plans = nil
 	x.plansMu.Unlock()
@@ -326,7 +327,10 @@ func (x *Executor) SetLastValidationErrors(errs []string) {
 	x.plansMu.Unlock()
 }
 
-// ResetReport 清空 dry-run 计划、预览状态、限流与拒绝错误。
+// ResetReport 清空 dry-run 计划、预览状态、限流、拒绝错误与事件规则去重 claim。
+//
+// 预览层（包含 middleware.Dedup 的 dry-run claim）与执行器内存 claim 必须同时
+// 清空，否则同一事件在 ResetReport 后仍会被当成重复事件跳过（#612）。
 func (x *Executor) ResetReport() {
 	x.plansMu.Lock()
 	x.plans = nil
@@ -334,6 +338,13 @@ func (x *Executor) ResetReport() {
 	x.plansMu.Unlock()
 	x.preview.Reset()
 	x.dryRate.reset()
+	x.resetClaims()
+}
+
+func (x *Executor) resetClaims() {
+	x.claimsMu.Lock()
+	clear(x.claims)
+	x.claimsMu.Unlock()
 }
 
 // Report 返回 dry-run/离线回放的确定性汇总报告。

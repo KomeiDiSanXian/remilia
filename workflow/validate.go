@@ -889,9 +889,16 @@ func (p *parseState) parseCondition(path string, raw any) (Condition, bool) {
 		}
 		cond.Scope = scope
 		readBoolPtr(p, path+".exists", obj["exists"], &cond.Exists)
-		hasValue := false
+		hasEquals := false
+		hasNotEquals := false
 		for _, field := range []string{"equals", "not_equals"} {
 			if rawValue, exists := obj[field]; exists && rawValue != nil {
+				// 显式出现即视为存在，即使值为空字符串（#567）。
+				if field == "equals" {
+					hasEquals = true
+				} else {
+					hasNotEquals = true
+				}
 				value, ok := rawValue.(string)
 				if !ok {
 					p.add(path+"."+field, "%s must be a template string", field)
@@ -901,18 +908,19 @@ func (p *parseState) parseCondition(path string, raw any) (Condition, bool) {
 					p.addErr(path+"."+field, err)
 					continue
 				}
-				hasValue = true
 				if field == "equals" {
 					cond.Equals = value
+					cond.equalsSet = true
 				} else {
 					cond.NotEquals = value
+					cond.notEqualsSet = true
 				}
 			}
 		}
-		if cond.Equals != "" && cond.NotEquals != "" {
+		if hasEquals && hasNotEquals {
 			p.add(path, "equals and not_equals are mutually exclusive")
 		}
-		if cond.Exists == nil && !hasValue {
+		if cond.Exists == nil && !hasEquals && !hasNotEquals {
 			p.add(path, "state condition requires exists, equals, or not_equals")
 		}
 	case ConditionTime:
@@ -1461,10 +1469,11 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 		switch cond.Type {
 		case ConditionState:
 			cc.key, _ = compileTemplate(cond.Key, p.limits.MaxTemplateBytes)
-			if cond.Equals != "" {
+			// 显式空字符串同样必须编译为模板指针，避免被当成未配置而跳过比较（#567）。
+			if cond.equalsSet || cond.Equals != "" {
 				cc.equals, _ = compileTemplate(cond.Equals, p.limits.MaxTemplateBytes)
 			}
-			if cond.NotEquals != "" {
+			if cond.notEqualsSet || cond.NotEquals != "" {
 				cc.notEquals, _ = compileTemplate(cond.NotEquals, p.limits.MaxTemplateBytes)
 			}
 		case ConditionText:

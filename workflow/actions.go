@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -524,7 +525,29 @@ func (x *Executor) doStateAction(ctx context.Context, comp *compiledDocument, ca
 		}
 		return nil
 	case "increment":
+		return incrementStateValue(ctx, store, fullKey, action.Delta, ca.ttl)
+	default:
+		return fmt.Errorf("workflow: unsupported state op %q", action.Op)
+	}
+}
+
+// stateIncrementMaxCASAttempts 限制 increment 的 CAS 重试次数，避免持续竞争下无限重试。
+const stateIncrementMaxCASAttempts = 256
+
+var errStateIncrementConflict = errors.New("workflow: state increment CAS conflict")
+
+// incrementStateValue 使用 CAS 重试循环原子递增状态值（#567）。
+//
+// 读改写不使用 Get+Put：每次 Get 得到当前原始字节 old（缺失时为 nil），计算新值后
+// 通过 CAS（带 TTL 时使用原子 CASWithTTL）提交；冲突时重新读取并重试，直到成功、
+// 上下文取消或达到重试上限。TTL 语义与 set 一致：正值在 CAS 成功时刷新过期时间。
+func incrementStateValue(ctx context.Context, store state.Store, fullKey string, delta int, ttl time.Duration) error {
+	for range stateIncrementMaxCASAttempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		current := 0
+		var old []byte
 		raw, err := store.Get(ctx, DefaultNamespace, fullKey)
 		if err == nil {
 			parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
@@ -532,14 +555,28 @@ func (x *Executor) doStateAction(ctx context.Context, comp *compiledDocument, ca
 				return errors.New("workflow: state increment target is not an integer")
 			}
 			current = parsed
+			// old 必须是存储中的原始字节，保留空白等格式以便 CAS 精确比较。
+			old = raw
 		} else if !errors.Is(err, state.ErrNotFound) {
 			return err
 		}
-		next := current + action.Delta
-		return store.Put(ctx, DefaultNamespace, fullKey, []byte(strconv.Itoa(next)), opts...)
-	default:
-		return fmt.Errorf("workflow: unsupported state op %q", action.Op)
+		candidate := []byte(strconv.Itoa(current + delta))
+		var ok bool
+		if ttl > 0 {
+			ok, err = state.CASWithTTL(ctx, store, DefaultNamespace, fullKey, old, candidate, ttl)
+		} else {
+			ok, err = store.CAS(ctx, DefaultNamespace, fullKey, old, candidate)
+		}
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		// 冲突后让出调度机会，下一次循环重新读取最新值。
+		runtime.Gosched()
 	}
+	return fmt.Errorf("%w after %d attempts", errStateIncrementConflict, stateIncrementMaxCASAttempts)
 }
 
 func (x *Executor) doEgressAction(ctx context.Context, comp *compiledDocument, cr *compiledRule, ca *compiledAction, ev event.Event, data map[string]any) (string, error) {

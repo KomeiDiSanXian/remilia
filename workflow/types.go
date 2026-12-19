@@ -247,6 +247,11 @@ type Condition struct {
 	Pattern       string   `json:"pattern,omitempty"`
 	CaseSensitive *bool    `json:"case_sensitive,omitempty"`
 	Expr          string   `json:"expr,omitempty"`
+
+	// equalsSet/notEqualsSet 记录 equals/not_equals 字段是否在配置中显式出现；
+	// Go 零值无法区分“省略”与“显式空字符串”，编译与互斥校验必须依赖显式存在性。
+	equalsSet    bool
+	notEqualsSet bool
 }
 
 // Action 描述一个动作。
