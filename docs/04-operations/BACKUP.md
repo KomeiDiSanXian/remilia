@@ -1,0 +1,277 @@
+# 备份、恢复与跨后端状态迁移（`remilia backup` / `remilia state migrate`）
+
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+
+本文说明 `remilia backup create|verify|restore` 与 `remilia state migrate` 的归档格式、
+一致性保护、加密、原子性、冲突策略与运维步骤（#428）。这些命令只操作 v2 `state.Store`
+中的账号状态与本地媒体缓存；平台凭据、配置文件与对象存储媒体不在归档范围内。
+
+## 1. 前提与安全边界
+
+- 同一账号同一时间只应由一个节点持有租约。备份/恢复/迁移在读写前会通过租约后端保护：
+  - `--lease-protected`：抢占并续约账号租约 `account/<tenant>/<platform>/<account>`，结束后释放；
+    若租约已被其它节点持有则失败。
+  - `--offline`：显式离线模式（操作者确认节点已停止）；不会长期持有租约，但仍会探测并拒绝
+    被其它节点持有的账号租约。`ha.lease.backend: memory` 是进程本地租约，离线模式没有跨进程
+    所有权可探测，操作者必须确保节点已停止。
+  - 未显式指定模式（auto）：对可外部协调的租约后端按 `--lease-protected` 处理；memory 租约
+    只在当前进程内获取/释放，不能发现其它进程，生产停机操作仍建议显式 `--offline`。
+  - `--offline` 与 `--lease-protected` 互斥（用法错误退出码 2）。任何模式遇到活跃租约都会
+    干净失败，不修改源/目标。
+- 默认只读/只写指定目标，不启动 runtime、不消费 spool、不发送平台消息。
+- 所有命令错误输出使用配置 `SecretValues()` 脱敏；归档 manifest、日志与错误不包含密钥材料或
+  状态明文（启用备份加密时）。
+- 退出码统一：`0` 成功，`1` 运行/校验/doctor 失败，`2` 用法/参数错误。
+
+## 2. 归档格式与 Manifest（schema 1）
+
+`remilia backup create` 产出单文件流式归档，magic 为 `REMILIA-BACKUP-V1\n`，随后是帧：
+
+1. `manifest` 帧（JSON header 行 + manifest JSON）；
+2. 按 component ID 排序的 `component` 帧（JSON header 行 + payload 原始字节）；
+3. `end` 帧（JSON，含组件数与 `manifest + 全部 payload` 的滚动 sha256）。
+
+每帧 header 记录类型、长度与 sha256；`end` 帧后不允许尾部数据。截断/尾部多余字节/帧校验和
+不匹配/组件缺失或多余/记录数不符/不支持的 manifest 版本都会返回非零退出码与可操作错误。
+
+manifest 主要字段：
+
+| 字段 | 说明 |
+|---|---|
+| `format` / `schema_version` | `remilia.backup` / 当前 `1`；不兼容版本返回 `unsupported manifest version` |
+| `created_at` | UTC 创建时间 |
+| `tool` | distribution/framework/commit 版本信息 |
+| `source.backend` / `source.state_format` | 来源状态后端（`memory/file/sqlite/redis`）与状态格式（`state/v1`） |
+| `accounts` | 排序后的账号 key 列表（`tenant/platform/account`） |
+| `components[]` | 组件 id、name、kind（`state`/`media`/`rebuildable`）、account、payload 格式（`state-jsonl/v1` 或 `media-jsonl/v1`）、记录数、字节数、sha256、默认排除/显式包含标记、组件级加密元数据 |
+| `excluded[]` | 因默认策略未包含的组件及原因/显式开启 flag |
+| `encryption` | 顶层加密摘要：`enabled`、算法、作用域列表与 key id 列表（只含 key id，不含密钥值） |
+
+状态组件 payload 为逐行 JSON：未加密时 `schema:0` 行含 `namespace/key/value(base64)/expires_at`；
+启用备份加密时每行是 `schema:1` 的独立信封密文（复用 #429 `secret/envelope`：AES-256-GCM、
+key id、nonce、scope 与指纹，scope 为 `backup:<account>`；媒体为 `backup:media`）。记录按
+namespace/key 排序；空值保持非 nil 空切片语义；TTL 以 `expires_at` 绝对时间保存，恢复/迁移时
+丢弃已过期记录并保留未来过期时间。媒体组件逐行保存安全相对路径（拒绝 `..`、绝对路径、盘符/
+ADS、反斜杠、NUL 与空段）、mode 与 base64 数据。
+
+## 3. 组件分类与默认排除
+
+状态 namespace 属于账号作用域（runtime 通过 `state.Scoped` 加上 `<account>/` 前缀）；归档保留
+原始 namespace 以保持租户/账号隔离，并校验记录不能属于 manifest/配置中的其它账号。组件分类：
+
+| 组件 | 来源 namespace（去掉账号前缀后） |
+|---|---|
+| `fsm` | `fsm`、`fsm-end` |
+| `scheduler` | `scheduler*`、`job*`、`jobs*` |
+| `permission` | `permission`、`permission-import`、`permission/*` |
+| `acl` | `acl`、`acl/*` |
+| `rebuildable` | `cache`、`cache/*`、`rebuildable`、`rebuildable/*`（**默认排除**） |
+| `plugin-state` | `wasm/*` 与已知内置插件 namespace（welcome、customcommands、ratelimit、connector 等） |
+| `state` | 其余通用账号状态 |
+| `media` | 节点级本地媒体缓存目录 `media.dir`（**默认排除**，独立 kind/media 条目） |
+
+默认归档包含所有 `state` 组件；`rebuildable` 与本地媒体缓存**默认不包含**，manifest 的
+`excluded[]` 会记录原因与开启 flag。只有分别显式传入 `--include-cache` / `--include-media` 时，
+才会生成单独的 `rebuildable` / `media` manifest 条目与 payload。`--include-media` 当前只支持
+`media.backend: local`；`media.backend: object` 会明确报错（对象存储快照不在 #428 范围内）。
+
+## 4. CLI 用法
+
+### 4.1 创建归档：`remilia backup create`
+
+```bash
+remilia backup create \
+  --config config.v2.yaml \
+  --out backup.rbk \
+  --offline
+# 仅备份一个账号；显式包含可重建缓存与本地媒体：
+remilia backup create --config config.v2.yaml --out backup.rbk \
+  --account default/onebot/10001 --offline --include-cache --include-media
+```
+
+| flag | 默认 | 说明 |
+|---|---|---|
+| `--config` | `config.v2.yaml` | v2 配置路径（决定账号、状态后端、租约、加密与媒体目录） |
+| `--out` | 必填（或单个位置参数） | 归档输出路径；同目录临时文件 + fsync + rename 原子写出；已存在则拒绝覆盖 |
+| `--account` | 全部账号 | 仅备份 `tenant/platform/account` |
+| `--offline` / `--lease-protected` | auto | 一致性保护模式（见第 1 节），互斥 |
+| `--include-media` | false | 显式包含本地媒体缓存，生成独立 media 组件 |
+| `--include-cache` | false | 显式包含 `rebuildable` 缓存状态组件 |
+
+失败/取消不会留下半截归档或临时文件；源状态只读。加密由配置决定：当
+`secrets.encryption.enabled: true` 且 `encrypt_backups`（默认 true）启用时，使用
+`secrets.encryption` 的 keyring/active key 加密每个记录，并把算法/scope/key id 写入 manifest；
+密钥值不会写入归档、日志、stdout/stderr 或错误。未启用加密时写出兼容的 `schema:0` 明文归档。
+
+### 4.2 校验归档：`remilia backup verify`
+
+```bash
+remilia backup verify --archive backup.rbk --config config.v2.yaml
+remilia backup verify --archive backup.rbk --config config.v2.yaml --json
+```
+
+| flag | 默认 | 说明 |
+|---|---|---|
+| `--archive` | 必填（或单个位置参数） | 归档路径 |
+| `--config` | `config.v2.yaml` | 加密归档/严格明文策略所需；纯明文归档且未显式传 `--config` 时可在无配置文件下校验 |
+| `--json` | false | 输出机器可读校验报告（manifest、组件记录数/加密状态） |
+
+校验覆盖：magic/帧结构、manifest 格式与版本、manifest 帧校验和、每个组件帧的长度与
+sha256/记录数、滚动校验和、尾部多余数据；加密组件要求匹配 keyring 并逐行解密校验（错误 key
+返回 typed `wrong key`、未知 key id 返回 unknown key、密文损坏返回 corrupt、缺少 keyring 返回
+no key）。`components` 缺失/多余、截断、篡改、记录数不符、不兼容 manifest 版本均非零退出并给出
+可操作错误。严格策略（启用加密、备份加密开启且 `allow_legacy_plaintext: false`）下，明文归档
+被拒绝（`plaintext not allowed`）。
+
+### 4.3 恢复：`remilia backup restore`
+
+```bash
+# 预演：校验归档并检查目标可为空，不写任何状态/目录/审计文件
+remilia backup restore --config config.v2.yaml --archive backup.rbk --dry-run --offline
+
+# 恢复到空目标（默认拒绝静默覆盖），完成后执行校验与 doctor 检查
+remilia backup restore --config config.v2.yaml --archive backup.rbk --offline
+
+# 显式覆盖非空目标（审计事件写入 audit 日志）
+remilia backup restore --config config.v2.yaml --archive backup.rbk \
+  --overwrite --offline --audit-path data/admin-audit.jsonl
+```
+
+| flag | 默认 | 说明 |
+|---|---|---|
+| `--archive` | 必填（或单个位置参数） | 归档路径 |
+| `--config` | `config.v2.yaml` | 目标配置；归档账号必须存在且账号 key 匹配，否则拒绝 |
+| `--account` | 归档全部账号 | 仅恢复指定账号（`tenant/platform/account`）；节点级 media 在此模式下不恢复 |
+| `--dry-run` | false | 校验归档、执行租约保护、目标非空检查并输出恢复计划；不写目标/目录/审计文件 |
+| `--overwrite` | false | 显式替换非空目标（状态/媒体）；写入审计事件；默认目标非空直接拒绝，不静默覆盖 |
+| `--offline` / `--lease-protected` | auto | 一致性保护模式，互斥 |
+| `--audit-path` | `admin.audit_path`（空则 `data/admin-audit.jsonl`） | 覆盖操作的审计 JSONL 路径；若启用 `encrypt_audit` 则逐行信封加密 |
+
+恢复流程：
+
+1. 读取并校验 manifest/版本；按配置构造 keyring，检查加密/明文策略；确认归档账号与目标配置
+   匹配；在写任何目标前执行租约保护。
+2. 完整解码校验归档（错误 key/损坏/截断/缺失组件/作用域违规都在写目标前失败）。
+3. 目标非空检查（每个账号 store 的存活记录；媒体目录文件数；共享 Redis 仅检查该账号前缀）；
+   非空且无 `--overwrite` 返回 `backup: target is not empty`。`--dry-run` 到此输出计划并退出。
+4. 按账号恢复：通过 `state.Replacer` 原子替换目标作用域（文件后端 staging+journal+rename、
+   SQLite 单事务、Redis `MULTI/EXEC`、内存锁内替换），并重新打开目标核对记录数、确定性校验和与
+   TTL 语义（永久 vs 过期）。媒体组件用 staging+journal 原子替换目标目录；媒体非空默认拒绝，
+   `--overwrite` 审计后替换。归档只写目标账号作用域，共享 Redis 拒绝非账号前缀 namespace。
+5. 若指定 `--overwrite`，向审计日志追加 `backup.restore.overwrite` 事件（动作、归档路径、账号、
+   result、错误摘要；失败时尽量记录 failure；不写密钥值），随后运行 `remilia doctor` 离线检查；
+   doctor 存在 fail 项时命令非零退出。doctor 仅读取恢复后的配置/状态。
+
+恢复写入目标状态存储时仍遵循 `secrets.encryption`（`state/encrypted`）：目标启用状态加密时
+明文记录会重新按目标账号 scope 与 active key 封装；归档加密与状态加密相互独立，均由配置 keyring
+保护。
+
+## 5. 跨后端状态迁移：`remilia state migrate`
+
+```bash
+# 预演：检查源/目标冲突并输出计划，不创建缺失目标
+remilia state migrate --config config.v2.yaml \
+  --to-backend sqlite --to-dir data/v2/state-next --offline --dry-run
+
+# 把当前配置的 file 后端账号状态迁移到新的 SQLite 根目录
+remilia state migrate --config config.v2.yaml \
+  --to-backend sqlite --to-dir data/v2/state-next --offline
+
+# 指定来源后端与 Redis 前缀/地址
+remilia state migrate --config config.v2.yaml \
+  --from-backend redis --from-addr redis.internal:6379 --from-prefix state: \
+  --to-backend file --to-dir data/v2/state-next --offline
+```
+
+| flag | 默认 | 说明 |
+|---|---|---|
+| `--config` | `config.v2.yaml` | 提供账号、默认路径、凭据与加密配置的 v2 配置 |
+| `--from-backend` | 配置 `state.backend` | `memory` \| `file` \| `sqlite` \| `redis` |
+| `--to-backend` | 必填 | `memory` \| `file` \| `sqlite` \| `redis` |
+| `--from-dir` / `--to-dir` | 空（使用配置路径） | file/sqlite 根目录覆盖：file 为 `<root>/<tenant>/<platform>/<account>/state`，sqlite 为 `<root>/<tenant>/<platform>/<account>/state.db` |
+| `--from-addr` / `--to-addr` | 空（回退配置 state/spool/lease/outbox 地址） | Redis 地址覆盖 |
+| `--from-username` / `--from-password` / `--to-username` / `--to-password` | 空（回退 `ha.lease` 凭据） | Redis 凭据覆盖；任一显式给出即整体生效 |
+| `--from-prefix` / `--to-prefix` | `state:` | Redis 键前缀 |
+| `--account` | 全部账号 | 仅迁移指定账号 |
+| `--dry-run` | false | 只做快照、冲突检测与计划统计，不写目标、不做提交后校验/doctor |
+| `--offline` / `--lease-protected` | auto | 一致性保护模式，互斥 |
+
+迁移语义：
+
+- 通过 `state.Exporter` 枚举源 store 所有存活 namespace 与记录（含绝对过期时间），保留原始
+  namespace/key/value 序列化、空值、Unicode 与 TTL；共享 Redis 按账号前缀隔离源/目标范围，
+  支持 `memory/file/sqlite/redis` 全部后端对。
+- **冲突策略（fail-closed）**：目标存在源中不存在的键、同键不同值、同键 TTL 语义不一致
+  （永久 vs 过期）时返回 `state/migrate: destination conflict` 并列出 namespace/key 与原因，
+  不覆盖、不静默丢弃，源/目标保持不变。错误不包含值内容。冲突策略当前仅支持 `fail`。
+- **幂等与恢复**：目标与源完全一致（已迁移/重复执行）时不写入，返回已迁移与 verified；
+  目标包含源的部分子集且值/TTL 语义一致（中断后的部分迁移）可安全重跑并原子替换补齐。提交前
+  失败、取消或存储错误不会留下半成品新数据（文件 staging+journal 崩溃由下次 Open/ReplaceDir
+  恢复；SQLite 事务回滚；Redis 事务不执行）；提交后重新枚举目标核对记录数与确定性校验和及
+  TTL 语义。
+- 不支持/畸形键布局（例如 Redis 前缀下无 `:` 分隔的原始键）会返回 `state: unsupported key
+  layout` 并列出键，不静默跳过。
+- 迁移完成（非 dry-run）后也会运行 `remilia doctor` 离线检查（当前配置投影），失败非零退出。
+- 加密配置：`secrets.encryption` 与 `encrypt_state` 同样作用于源/目标 store；加密源在导出时
+  解密、目标启用加密时按目标 active key 重新封装，历史明文按 `allow_legacy_plaintext` 策略
+  读取，严格模式遇到历史明文返回 typed `plaintext not allowed`。
+
+## 6. 原子性、Journal 与中断恢复
+
+| 对象 | 机制 | 中断/失败行为 |
+|---|---|---|
+| 备份归档文件 | 同目录临时文件 + fsync + rename；spool 组件临时目录 `remilia-backup-spool-*` | 取消/编码失败清理临时文件与 spool；不生成目标归档；不覆盖已有归档 |
+| 文件状态目标（restore/migrate） | staging 目录写入校验后，`<parent>/.<base>.remilia-replace.json` journal 记录 `prepared → old_moved → activated`，原子 rename 切换；旧目标临时改名 `.old-*` | 激活前失败回滚旧目标并清理 stage/journal；崩溃后下一次 `Open`/`RecoverDir`/restore 先按 journal 回滚或完成清理；目标非空检查在恢复之后执行，避免静默覆盖旧目标 |
+| SQLite 目标 | 单事务删除/插入 scope 内行，提交前核对行数 | 任何错误/取消/关闭 store 回滚，旧数据不变 |
+| Redis 目标 | `MULTI/EXEC` 事务删除 scope 旧键并设置新键（含 PX TTL） | 事务未执行或整体执行；不留下部分目标；集群跨槽事务会失败且不改数据（当前键布局未使用 hash tag） |
+| 内存目标 | 锁内构造新 map 后整体替换 | 进程内检查/commit 前失败无副作用 |
+| 媒体目录 | 同目录 staging 写入 + `<parent>/.<base>.remilia-media-restore.json` journal 原子换目录 | 失败回滚旧目录并清理；崩溃遗留由下一次 `RestoreMediaDir` 恢复 |
+
+- 文件目标处于 `old_moved` 崩溃窗口时旧目录可能暂时不在配置路径；CLI 在非空检查前调用
+  `filestore.RecoverDir` 先回滚/提交 journal，避免把“暂时为空”误判为安全目标。
+- 恢复/迁移的原子性作用域是**单个账号目标 store（及节点媒体目录）**；多账号 CLI 逐个账号提交，
+  中途中断后已提交账号为完整新数据、未提交账号保持旧数据，可使用 `--overwrite` 安全重跑。
+
+## 7. 后端特性与已知限制
+
+- **Redis namespace 枚举**：键布局固定为 `<prefix><namespace>:<key>`，`state.Exporter` 在枚举
+  namespace 时按第一个 `:` 拆分。key 自身可以包含 `:`；但 namespace 本身包含 `:`（例如
+  `connector:<name>`）在跨后端备份/迁移时无法从键名唯一反解，会按第一个 `:` 拆分——这类
+  namespace 请使用 file/sqlite 后端或避免跨 Redis 后端迁移。畸形键（无分隔符或空
+  namespace/key）会显式返回 `state: unsupported key layout`。
+- **Redis 事务**：`ReplaceScope` 使用 `MULTI/EXEC`，要求所有键位于同一 Redis 实例/槽位；当前
+  键布局未加 hash tag，Redis Cluster 跨槽事务会返回错误且不产生部分写入。
+- **memory 后端**：进程内状态无跨进程持久化；备份/迁移到 memory 只在当前命令生命周期内验
+  证路径，恢复命令写入后即随进程结束；跨进程持久化请用 file/sqlite/redis。memory 租约无法
+  探测其它进程所有权。
+- **对象存储媒体**：`media.backend: object` 不进入归档（`--include-media` 明确报错）；对象存储
+  备份目标不在 #428 范围。
+- **多账号恢复**：非全局跨账号事务（见第 6 节）。
+
+## 8. 兼容性与测试证据
+
+- 公共 API：`state.Store` 契约不变；新增可选 `state.Exporter` / `state.Replacer`、`state.Entry`、
+  `state.SnapshotAll` / `SnapshotFiltered` / `ChecksumEntries`，`backup` 包与
+  `state/migrate` 包，`internal/app.OpenStateStore` 后端覆盖入口与 `state/filestore.RecoverDir`。
+  CLI 新增 `remilia backup ...` 与 `remilia state migrate`，不改动 `remilia-import` /
+  `remilia-replay` 行为与参数。
+- 配置 schema：不新增必填/可选配置键；复用 `state.*`、`ha.lease.*`、`media.*`、
+  `secrets.encryption.*`、`admin.audit_path`。`config.example.yaml` 增加命令示例注释。
+- 测试覆盖（详见测试名称）：
+  - 单元测试：`backup` 的 manifest/帧校验和/截断/缺失组件/版本/加密错误/路径穿越/记录数/
+    大小上限/取消清理/fuzz 种子（`FuzzInspectArchive`、`FuzzDecodeArchive`）；`state` 的
+    Exporter/Replacer/TTL/CAS/空值/Unicode 与校验和。
+  - 组件契约测试：`state/migrate` 全后端对（memory/file/sqlite/Redis，Redis 未设置
+    `REDIS_URL` 时显式跳过）、TTL/空值/Unicode/CAS/DeleteIf、加密与历史明文状态、
+    `state/encrypted` 导出/原子替换；`cmd/remilia` 的 file/sqlite/Redis（env-gated）备份
+    恢复后端对与组件 round trip。
+  - 集成测试：CLI create→verify→restore→doctor（state/fsm/scheduler/permission/ACL/plugin
+    state 组件、multi-account scoping、dry-run、overwrite 审计、媒体/cache 默认排除与显式
+    包含、加密/错误 key/严格明文策略、state migrate file↔sqlite 与 Redis env-gated）。
+  - 系统与故障测试：活跃 file lease 拒绝、offline/lease-protected、损坏/截断归档、错误
+    加密 key、非空目标拒绝、目标存储错误、取消清理、文件/媒体 journal 中断恢复、冲突检测、
+    幂等重跑、加密/迁移故障注入。
+  - 性能与长期稳定性：`BenchmarkBackupArchiveStreaming`（5000 条记录单并发流式写+校验）、
+    大规模重复原子写临时文件清理测试；Redis/etcd 服务测试在本地未配置环境时显式跳过，由
+    CI services 执行。
+- 变异红/绿证据见 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md) 的 #428 行。

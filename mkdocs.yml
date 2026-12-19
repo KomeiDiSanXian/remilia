@@ -77,6 +77,7 @@ nav:
       - 跨平台身份（#234）: 04-operations/IDENTITY.md
       - 出站事件订阅（egress）: 04-operations/EGRESS.md
       - 密钥引用与信封加密（#429）: 04-operations/SECRETS.md
+      - 备份、恢复与跨后端状态迁移（#428）: 04-operations/BACKUP.md
       - 通用入站连接器（connectors）: 04-operations/CONNECTORS.md
       - 声明式工作流规则（workflow）: 04-operations/WORKFLOW.md
       - QoS、配额与公平调度: 04-operations/QOS.md

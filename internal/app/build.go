@@ -37,12 +37,10 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
-	"github.com/KomeiDiSanXian/remilia/v2/state/encrypted"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisdedup"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redissent"
 	"github.com/KomeiDiSanXian/remilia/v2/state/redisstore"
-	"github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
@@ -638,73 +636,7 @@ func BuildIdentity(ctx context.Context, cfg *Config) (identity.Manager, func() e
 // 启用 secrets.encryption（且 encrypt_state 未关闭）时用账号作用域信封加密包装
 // 返回的存储；历史未加密记录按 allow_legacy_plaintext 策略兼容读取。
 func BuildState(ctx context.Context, cfg *Config, ac AccountConfig) (state.Store, func() error, error) {
-	var (
-		store  state.Store
-		closer = func() error { return nil }
-	)
-	switch cfg.State.Backend {
-	case "file":
-		s, err := filestore.Open(filestore.Config{Dir: ac.StateDir, MaxEntries: cfg.State.MaxEntries})
-		if err != nil {
-			return nil, nil, err
-		}
-		store = s
-	case "sqlite":
-		path := cfg.State.Dir
-		if path != "" {
-			path = filepath.Join(path, ac.Tenant, ac.Platform, ac.Account, "state.db")
-		} else {
-			path = filepath.Join(ac.StateDir, "state.db")
-		}
-		s, err := sqlitestore.Open(sqlitestore.Config{Path: path})
-		if err != nil {
-			return nil, nil, err
-		}
-		store = s
-		closer = s.Close
-	case "redis":
-		addr := cfg.State.Addr
-		if addr == "" {
-			addr = cfg.HA.Spool.Addr
-		}
-		if addr == "" {
-			addr = cfg.HA.Lease.Addr
-		}
-		if addr == "" {
-			addr = cfg.HA.Outbox.Addr
-		}
-		s, err := redisstore.Open(ctx, redisstore.Config{
-			Addr:     addr,
-			Username: cfg.HA.Lease.Username,
-			Password: cfg.HA.Lease.Password,
-			Prefix:   "state:",
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		store = s
-		closer = s.Close
-	default:
-		store = state.NewMemory()
-	}
-	if cfg.EncryptsState() {
-		ring, err := cfg.EncryptionKeyring()
-		if err != nil {
-			_ = closer()
-			return nil, nil, err
-		}
-		wrapped, err := encrypted.New(store, encrypted.Config{
-			Scope:                ac.AccountRef().Key(),
-			Keyring:              ring,
-			AllowLegacyPlaintext: cfg.Secrets.Encryption.AllowsLegacyPlaintext(),
-		})
-		if err != nil {
-			_ = closer()
-			return nil, nil, err
-		}
-		return wrapped, closer, nil
-	}
-	return store, closer, nil
+	return OpenStateStore(ctx, cfg, ac, StateBackendSpec{})
 }
 
 // BuildDedup 按配置构建 worker-side claim 存储。
