@@ -18,6 +18,8 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `node` | 节点标识：`id` |
 | `logging` | 日志：`level`、`format`、`file`、`add_source`（支持热加载） |
 | `reload` | 配置轮询：`enabled`、`interval`（最小 1s） |
+| `tui` | `remilia top` 终端默认配置：`interval`、`width`（#430） |
+| `secrets` | 密钥 provider 引用与可选信封加密：`timeout`、`providers`、`encryption`（[密钥引用与信封加密](../04-operations/SECRETS.md)，#429） |
 | `admin` | 管理面：`listen`、`token`、`tokens`、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)） |
 | `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`、`affinity`、`anti_affinity`（#236） |
 | `observability` | `tracing`、`pprof`、`coredump`（[可观测性](OBSERVABILITY.md)） |
@@ -309,7 +311,7 @@ reload:
   interval: 2s               # 最小 1s
 ```
 
-只有 `logging.*` 与 egress 订阅密钥（`secret`/`secret_previous`）可以热加载；账号、HA、state、spool、transport、admin、插件配置、observability、placement、egress 非密钥字段、media、identity、qos、connectors 以及密钥 provider/加密配置都需要重启（`config_reload` 会给出 `restart_required` 与 `restart_diagnostics`）。密钥引用/加密配置见 [密钥引用与信封加密](../04-operations/SECRETS.md)，完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
+只有 `logging.*` 与 egress 订阅密钥（`secret`/`secret_previous`）可以热加载；账号、HA、state、spool、transport、admin、插件配置、external_plugins、observability、placement、tui、egress 非密钥字段、media、identity、qos、version、replay、scheduler、connectors 以及密钥 provider/加密配置都需要重启（`config_reload` 会给出 `restart_required` 与 `restart_diagnostics`）。密钥引用/加密配置见 [密钥引用与信封加密](../04-operations/SECRETS.md)，完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
 
 ## 插件与外部插件
 

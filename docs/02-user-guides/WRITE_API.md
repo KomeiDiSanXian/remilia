@@ -247,7 +247,7 @@ curl -s -H "Authorization: Bearer $VIEWER_TOKEN" \
 `POST /api/v1/config/reload` 是 owner-only 手动触发，即使 `reload.enabled=false` 也可用：
 
 - 重新读取 `--config` 指向的文件并执行与轮询监听完全相同的校验/应用流程；
-- 当前只有 `logging.*` 可热加载；其它段变化会在 `restart_required` 中列出，需要重启；
+- 只有 `logging.*` 与仅涉及 egress 订阅密钥（`secret`/`secret_previous`）轮换可热加载；其它段（含 `scheduler.*`、`replay.*`、`version`）变化会在 `restart_required` 中列出，需要重启；
 - 解析/校验失败返回 409（`config_rejected`），旧配置保持不变；
 - `admin.*` 的任何变更（包括 token 轮换）都需要重启，不能通过该端点生效。
 
@@ -332,11 +332,15 @@ curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
 ```
 
 - `changed_sections` 是所有发生有效变化的顶层配置段；`applied_sections` 是已通过
-  热加载路径应用的段（当前仅 `logging`）；`restart_required` 是变化但需要重启的段
-  （`node`、`reload`、`accounts`、`ha`、`state`、`media`、`identity`、`dlq`、`i18n`、
-  `admin`、`observability`、`placement`、`egress`、`qos`、`plugins`（含
-  `plugins.trust`）、`external_plugins`）。`logging` 变化立即生效，不会出现在
-  `restart_required`；`admin.*`（含 token 轮换）仍需重启。
+  热加载路径应用的段（当前仅 `logging` 与仅涉及订阅密钥轮换的 `egress`）；
+  `restart_required` 是变化但需要重启的段（`version`、`node`、`reload`、`accounts`、
+  `ha`、`state`、`media`、`identity`、`dlq`、`i18n`、`admin`、`observability`、
+  `placement`、`tui`、`egress` 非密钥字段、`qos`、`replay`、`scheduler`、`plugins`
+  （含 `plugins.trust`、`plugins.registry`）、`external_plugins`、`secrets`）。
+  `logging` 变化立即生效，不会出现在 `restart_required`；`egress` 仅密钥轮换也不
+  出现在 `restart_required`；`admin.*`（含 token 轮换）仍需重启。`restart_required`
+  非空时响应中的 `applied` 仅表示写入/提交被接受，不代表这些段已热加载，运维必须
+  按提示重启。
 - `changes` 是原始旧文件与新请求体的叶子差异（按路径排序，非敏感值截断到 256 字符）；
   敏感字段（`token`/`secret`/`password`/`*key`/`headers`/`authorization` 等，含未知
   插件配置中的敏感键）的旧值/新值统一显示 `[redacted]` 并带 `redacted: true`。

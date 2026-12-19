@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,33 @@ plugins:
   ai:
     api_key: %q
 `, level, token, secret, header, apiKey))
+}
+
+func configWriteSchedulerReplayBody(level, timezone string, maxJobs int, replaySeed uint64) []byte {
+	replay := ""
+	if replaySeed > 0 {
+		replay = fmt.Sprintf(`replay:
+  deterministic: true
+  seed: %d
+  virtual_start: "2026-01-01"
+  virtual_end: "2026-01-02"
+`, replaySeed)
+	}
+	return []byte(fmt.Sprintf(`logging:
+  level: %s
+  format: text
+reload:
+  enabled: false
+  interval: 2s
+accounts:
+  - account: "10001"
+    onebot:
+      listen: "127.0.0.1:8080"
+      token: "scheduler-write-token"
+scheduler:
+  timezone: %q
+  max_jobs: %d
+%s`, level, timezone, maxJobs, replay))
 }
 
 type configWriteFixture struct {
@@ -1253,4 +1281,237 @@ func TestConfigWriteConcurrentWritesAndReloadsSerialize(t *testing.T) {
 			t.Fatalf("backup config is invalid: %v", err)
 		}
 	})
+}
+
+// TestConfigWriteSchedulerAndReplayRestartRequiredAndHealth 覆盖 PUT /api/v1/config
+// 对 scheduler/replay 变更的响应、审计摘要与 /healthz 的 config_reload 快照：
+// changed_sections/applied_sections/restart_required 必须准确，scheduler/replay
+// 不得被报告为已热应用且必须带重启提示；重启后新基线清空 restart_required，
+// 写入相同配置报告无变化。错误实现：漏掉 scheduler/replay spec 时字段断言失败。
+func TestConfigWriteSchedulerAndReplayRestartRequiredAndHealth(t *testing.T) {
+	initialRaw := configWriteSchedulerReplayBody("info", "UTC", 10, 0)
+	fx := newConfigWriteFixture(t, initialRaw)
+	rec := &loggingRecorder{}
+	reloader := newConfigWriteReloader(t, fx.path, fx.initialCfg, func(opts *reloadOptions) {
+		opts.Apply = rec.apply
+	})
+	var (
+		auditMu sync.Mutex
+		audits  []control.AuditEvent
+	)
+	_, base := startConfigWriteControlServer(t, control.Config{
+		Node:        "node-config-restart",
+		Addr:        "127.0.0.1:0",
+		Token:       "owner-token",
+		Audit:       func(event control.AuditEvent) { auditMu.Lock(); audits = append(audits, event); auditMu.Unlock() },
+		Idempotency: control.NewMemoryIdempotencyStore(time.Hour),
+		ConfigWrite: reloader.WriteConfig,
+		Reload:      reloader.Health,
+	})
+
+	nextRaw := configWriteSchedulerReplayBody("debug", "Asia/Shanghai", 20, 0)
+	status, raw, _ := configWriteRequest(t, http.MethodPut, base+"/api/v1/config", "owner-token", "", nextRaw)
+	if status != http.StatusOK {
+		t.Fatalf("scheduler write = %d %s", status, raw)
+	}
+	var response control.MutationResponse
+	if err := jsonx.Unmarshal(raw, &response); err != nil {
+		t.Fatalf("decode scheduler response: %v (%s)", err, raw)
+	}
+	cw := response.ConfigWrite
+	// applied 表示写入/提交被接受，不代表所有段已热加载；restart_required 必须同时给出重启提示。
+	if cw == nil || !cw.Persisted || !cw.Applied {
+		t.Fatalf("scheduler config_write = %+v", cw)
+	}
+	if !slices.Equal(cw.ChangedSections, []string{"logging", "scheduler"}) {
+		t.Fatalf("scheduler changed_sections = %v, want [logging scheduler]", cw.ChangedSections)
+	}
+	if !slices.Equal(cw.AppliedSections, []string{"logging"}) {
+		t.Fatalf("scheduler applied_sections = %v, want [logging]", cw.AppliedSections)
+	}
+	if !slices.Equal(cw.RestartRequired, []string{"scheduler"}) {
+		t.Fatalf("scheduler restart_required = %v, want [scheduler]", cw.RestartRequired)
+	}
+	if len(cw.RestartDiagnostics) != 1 || !strings.Contains(cw.RestartDiagnostics[0], "scheduler:") ||
+		!strings.Contains(cw.RestartDiagnostics[0], "restart required") {
+		t.Fatalf("scheduler restart_diagnostics = %v", cw.RestartDiagnostics)
+	}
+	if !slices.Equal(cw.Status.RestartRequired, []string{"scheduler"}) || len(cw.Status.RestartDiagnostics) != 1 ||
+		!strings.Contains(cw.Status.RestartDiagnostics[0], "scheduler:") || cw.Status.Error != "" {
+		t.Fatalf("scheduler status = %+v", cw.Status)
+	}
+	byPath := make(map[string]control.ConfigChange, len(cw.Changes))
+	for _, change := range cw.Changes {
+		byPath[change.Path] = change
+	}
+	if got := byPath["logging.level"]; got.Previous != "info" || got.Current != "debug" {
+		t.Fatalf("logging.level change = %+v", got)
+	}
+	if got := byPath["scheduler.timezone"]; got.Previous != "UTC" || got.Current != "Asia/Shanghai" {
+		t.Fatalf("scheduler.timezone change = %+v", got)
+	}
+	if got := byPath["scheduler.max_jobs"]; got.Previous != "10" || got.Current != "20" {
+		t.Fatalf("scheduler.max_jobs change = %+v", got)
+	}
+	if got := rec.count(); got != 1 || rec.last().Level != "debug" {
+		t.Fatalf("logging apply count=%d last=%+v", got, rec.last())
+	}
+	assertConfigWriteFile(t, fx.path, nextRaw)
+	assertConfigWriteFile(t, fx.path+".bak", initialRaw)
+	assertNoConfigWriteTempFiles(t, fx.dir)
+
+	health := decodeConfigReloadHealth(t, base)
+	if !slices.Equal(health.RestartRequired, []string{"scheduler"}) || len(health.RestartDiagnostics) != 1 ||
+		!strings.Contains(health.RestartDiagnostics[0], "scheduler:") || health.Error != "" ||
+		health.LastSuccess.IsZero() {
+		t.Fatalf("healthz scheduler status = %+v", health)
+	}
+	healthAgain := decodeConfigReloadHealth(t, base)
+	if !slices.Equal(healthAgain.RestartRequired, health.RestartRequired) ||
+		!slices.Equal(healthAgain.RestartDiagnostics, health.RestartDiagnostics) || healthAgain.Error != health.Error {
+		t.Fatalf("repeated healthz changed: %+v -> %+v", health, healthAgain)
+	}
+
+	// 审计摘要同样记录 changed/restart 段，不把 scheduler 当作 applied。
+	auditMu.Lock()
+	auditSnapshot := append([]control.AuditEvent(nil), audits...)
+	auditMu.Unlock()
+	foundAudit := false
+	for _, event := range auditSnapshot {
+		if event.Action != "config.write" || event.Result != control.AuditResultSuccess || event.Config == nil {
+			continue
+		}
+		foundAudit = true
+		if !slices.Equal(event.Config.ChangedSections, []string{"logging", "scheduler"}) ||
+			!slices.Equal(event.Config.AppliedSections, []string{"logging"}) ||
+			!slices.Equal(event.Config.RestartRequired, []string{"scheduler"}) {
+			t.Fatalf("config.write audit summary = %+v", event.Config)
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("missing successful config.write audit: %+v", auditSnapshot)
+	}
+
+	// replay 变化：无热加载段，必须报告 restart_required replay。
+	replayRaw := configWriteSchedulerReplayBody("debug", "Asia/Shanghai", 20, 2)
+	status, raw, _ = configWriteRequest(t, http.MethodPut, base+"/api/v1/config", "owner-token", "", replayRaw)
+	if status != http.StatusOK {
+		t.Fatalf("replay write = %d %s", status, raw)
+	}
+	var replayResp control.MutationResponse
+	if err := jsonx.Unmarshal(raw, &replayResp); err != nil {
+		t.Fatalf("decode replay response: %v (%s)", err, raw)
+	}
+	cw = replayResp.ConfigWrite
+	if cw == nil || !cw.Persisted || !cw.Applied {
+		t.Fatalf("replay config_write = %+v", cw)
+	}
+	if !slices.Equal(cw.ChangedSections, []string{"replay"}) {
+		t.Fatalf("replay changed_sections = %v, want [replay]", cw.ChangedSections)
+	}
+	if len(cw.AppliedSections) != 0 {
+		t.Fatalf("replay applied_sections = %v, want none", cw.AppliedSections)
+	}
+	if !slices.Equal(cw.RestartRequired, []string{"replay"}) ||
+		!slices.Equal(cw.Status.RestartRequired, []string{"replay"}) {
+		t.Fatalf("replay restart_required = %v / status %v, want [replay]", cw.RestartRequired, cw.Status.RestartRequired)
+	}
+	if len(cw.RestartDiagnostics) != 1 || !strings.Contains(cw.RestartDiagnostics[0], "replay:") ||
+		!strings.Contains(cw.RestartDiagnostics[0], "restart required") {
+		t.Fatalf("replay restart_diagnostics = %v", cw.RestartDiagnostics)
+	}
+	byPath = make(map[string]control.ConfigChange, len(cw.Changes))
+	for _, change := range cw.Changes {
+		byPath[change.Path] = change
+	}
+	if got := byPath["replay.seed"]; got.Current != "2" {
+		t.Fatalf("replay.seed change = %+v, want current 2", got)
+	}
+	health = decodeConfigReloadHealth(t, base)
+	if !slices.Equal(health.RestartRequired, []string{"replay"}) || len(health.RestartDiagnostics) != 1 ||
+		!strings.Contains(health.RestartDiagnostics[0], "replay:") || health.Error != "" {
+		t.Fatalf("healthz replay status = %+v", health)
+	}
+	assertConfigWriteFile(t, fx.path, replayRaw)
+	assertConfigWriteFile(t, fx.path+".bak", nextRaw)
+	assertNoConfigWriteTempFiles(t, fx.dir)
+
+	// 重启后以持久化配置为新基线：restart_required 清空，写相同配置报告无变化。
+	restartedCfg, err := ParseConfig(replayRaw)
+	if err != nil {
+		t.Fatalf("ParseConfig persisted: %v", err)
+	}
+	restarted := newConfigWriteReloader(t, fx.path, restartedCfg, nil)
+	if got := restarted.Health().RestartRequired; len(got) != 0 {
+		t.Fatalf("restarted health restart_required = %v, want empty", got)
+	}
+	reloadedResult, err := restarted.ReloadNow(context.Background())
+	if err != nil || !reloadedResult.Applied || len(reloadedResult.RestartRequired) != 0 ||
+		len(reloadedResult.Status.RestartRequired) != 0 {
+		t.Fatalf("restarted ReloadNow result = %+v err=%v", reloadedResult, err)
+	}
+	sameMeta, err := restarted.WriteConfig(context.Background(), replayRaw)
+	if err != nil {
+		t.Fatalf("identical WriteConfig: %v", err)
+	}
+	if len(sameMeta.ChangedSections) != 0 || len(sameMeta.AppliedSections) != 0 ||
+		len(sameMeta.RestartRequired) != 0 || len(sameMeta.Changes) != 0 {
+		t.Fatalf("identical write meta = %+v, want no changes", sameMeta)
+	}
+	if got := restarted.Health().RestartRequired; len(got) != 0 {
+		t.Fatalf("health after identical write = %v, want empty", got)
+	}
+	assertConfigWriteFile(t, fx.path, replayRaw)
+}
+
+// TestConfigWriteInvalidSchedulerRejectedBeforeApply 验证非法 scheduler 配置在
+// diff/持久化/应用前被拒绝：返回 409 config_rejected、文件/备份/健康/运行期不变。
+func TestConfigWriteInvalidSchedulerRejectedBeforeApply(t *testing.T) {
+	initialRaw := configWriteSchedulerReplayBody("info", "UTC", 10, 0)
+	fx := newConfigWriteFixture(t, initialRaw)
+	rec := &loggingRecorder{}
+	reloader := newConfigWriteReloader(t, fx.path, fx.initialCfg, func(opts *reloadOptions) {
+		opts.Apply = rec.apply
+	})
+	beforeHealth := reloader.Health()
+	_, base := startConfigWriteControlServer(t, control.Config{
+		Node:        "node-config-invalid-scheduler",
+		Addr:        "127.0.0.1:0",
+		Token:       "owner-token",
+		Audit:       func(control.AuditEvent) {},
+		ConfigWrite: reloader.WriteConfig,
+		Reload:      reloader.Health,
+	})
+	invalidRaw := configWriteSchedulerReplayBody("info", "Mars/Olympus", 10, 0)
+	status, raw, _ := configWriteRequest(t, http.MethodPut, base+"/api/v1/config", "owner-token", "", invalidRaw)
+	if status != http.StatusConflict {
+		t.Fatalf("invalid scheduler write = %d %s, want 409", status, raw)
+	}
+	var errorResp struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := jsonx.Unmarshal(raw, &errorResp); err != nil {
+		t.Fatalf("decode error: %v (%s)", err, raw)
+	}
+	if errorResp.Code != "config_rejected" || !strings.Contains(errorResp.Error, "scheduler.timezone") {
+		t.Fatalf("invalid scheduler error = %+v", errorResp)
+	}
+	if rec.count() != 0 {
+		t.Fatalf("invalid scheduler invoked apply %d times", rec.count())
+	}
+	assertConfigWriteFile(t, fx.path, initialRaw)
+	if _, statErr := os.Stat(fx.path + ".bak"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("invalid scheduler write created backup: %v", statErr)
+	}
+	assertNoConfigWriteTempFiles(t, fx.dir)
+	if after := reloader.Health(); !configWriteHealthEqual(beforeHealth, after) {
+		t.Fatalf("invalid scheduler changed health: before=%+v after=%+v", beforeHealth, after)
+	}
+	reloader.mu.Lock()
+	current := reloader.current
+	reloader.mu.Unlock()
+	if current == nil || current.Scheduler.Timezone != "UTC" || current.Scheduler.MaxJobs != 10 {
+		t.Fatalf("invalid scheduler changed runtime config: %+v", current)
+	}
 }

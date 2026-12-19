@@ -23,36 +23,51 @@ const (
 )
 
 type configSectionSpec struct {
-	name    string
+	name string
+	// fields 是该顶层段覆盖的 Config 字段名；新增 Config 字段时必须同步加入
+	// 对应段（或在 ignoredConfigFields 中显式说明忽略原因）。
+	fields  []string
 	changed func(old, next *Config) bool
+}
+
+// ignoredConfigFields 显式列出不属于独立 YAML 顶层配置段的 Config 内部字段。
+// TestConfigSectionSpecsCoverAllTopLevelConfigFields 会校验每个字段要么被
+// configSectionSpecs 覆盖，要么在此登记原因，避免新增配置段漏报。
+var ignoredConfigFields = map[string]string{
+	"secretMeta": "内部密钥解析元数据，由 secrets 段与解析选项派生，不是独立配置段",
 }
 
 // configSectionSpecs 是顶层配置段的固定顺序；新增配置段时必须同步加入，
 // 避免 restart_required/审计差异漏报。
 var configSectionSpecs = []configSectionSpec{
-	{"node", func(old, next *Config) bool { return !reflect.DeepEqual(old.Node, next.Node) }},
-	{"logging", func(old, next *Config) bool { return !reflect.DeepEqual(old.Logging, next.Logging) }},
-	{"reload", func(old, next *Config) bool { return old.Reload != next.Reload }},
-	{"accounts", func(old, next *Config) bool { return !reflect.DeepEqual(old.Accounts, next.Accounts) }},
-	{"ha", func(old, next *Config) bool { return !reflect.DeepEqual(old.HA, next.HA) }},
-	{"state", func(old, next *Config) bool { return !reflect.DeepEqual(old.State, next.State) }},
-	{"media", func(old, next *Config) bool { return !reflect.DeepEqual(old.Media, next.Media) }},
-	{"identity", func(old, next *Config) bool { return !reflect.DeepEqual(old.Identity, next.Identity) }},
-	{"dlq", func(old, next *Config) bool { return !reflect.DeepEqual(old.DLQ, next.DLQ) }},
-	{"i18n", func(old, next *Config) bool { return !reflect.DeepEqual(old.I18N, next.I18N) }},
-	{"admin", func(old, next *Config) bool { return !reflect.DeepEqual(old.Admin, next.Admin) }},
-	{"observability", func(old, next *Config) bool { return !reflect.DeepEqual(old.Observability, next.Observability) }},
-	{"placement", func(old, next *Config) bool { return !reflect.DeepEqual(old.Placement, next.Placement) }},
-	{"tui", func(old, next *Config) bool { return !reflect.DeepEqual(old.TUI, next.TUI) }},
-	{"egress", func(old, next *Config) bool { return !reflect.DeepEqual(old.Egress, next.Egress) }},
-	{"qos", func(old, next *Config) bool { return !reflect.DeepEqual(old.QoS, next.QoS) }},
-	{"plugins", func(old, next *Config) bool {
-		// plugins.trust 在 ParseConfig 中被提取到 PluginTrust 并保留键删除；
-		// 只比较 Plugins 会漏报 trust/lockfile 变更。
-		return !reflect.DeepEqual(old.Plugins, next.Plugins) || !reflect.DeepEqual(old.PluginTrust, next.PluginTrust)
+	{"version", []string{"Version"}, func(old, next *Config) bool { return old.Version != next.Version }},
+	{"node", []string{"Node"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Node, next.Node) }},
+	{"logging", []string{"Logging"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Logging, next.Logging) }},
+	{"reload", []string{"Reload"}, func(old, next *Config) bool { return old.Reload != next.Reload }},
+	{"accounts", []string{"Accounts"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Accounts, next.Accounts) }},
+	{"ha", []string{"HA"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.HA, next.HA) }},
+	{"state", []string{"State"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.State, next.State) }},
+	{"media", []string{"Media"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Media, next.Media) }},
+	{"identity", []string{"Identity"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Identity, next.Identity) }},
+	{"dlq", []string{"DLQ"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.DLQ, next.DLQ) }},
+	{"i18n", []string{"I18N"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.I18N, next.I18N) }},
+	{"admin", []string{"Admin"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Admin, next.Admin) }},
+	{"observability", []string{"Observability"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Observability, next.Observability) }},
+	{"placement", []string{"Placement"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Placement, next.Placement) }},
+	{"tui", []string{"TUI"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.TUI, next.TUI) }},
+	{"egress", []string{"Egress"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Egress, next.Egress) }},
+	{"qos", []string{"QoS"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.QoS, next.QoS) }},
+	{"replay", []string{"Replay"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Replay, next.Replay) }},
+	{"scheduler", []string{"Scheduler"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Scheduler, next.Scheduler) }},
+	{"plugins", []string{"Plugins", "PluginTrust", "PluginRegistry"}, func(old, next *Config) bool {
+		// plugins.trust/plugins.registry 在 ParseConfig 中被提取到 PluginTrust/
+		// PluginRegistry 并保留键删除；只比较 Plugins 会漏报这些变更。
+		return !reflect.DeepEqual(old.Plugins, next.Plugins) ||
+			!reflect.DeepEqual(old.PluginTrust, next.PluginTrust) ||
+			!reflect.DeepEqual(old.PluginRegistry, next.PluginRegistry)
 	}},
-	{"external_plugins", func(old, next *Config) bool { return !reflect.DeepEqual(old.ExternalPlugins, next.ExternalPlugins) }},
-	{"secrets", func(old, next *Config) bool { return !reflect.DeepEqual(old.Secrets, next.Secrets) }},
+	{"external_plugins", []string{"ExternalPlugins"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.ExternalPlugins, next.ExternalPlugins) }},
+	{"secrets", []string{"Secrets"}, func(old, next *Config) bool { return !reflect.DeepEqual(old.Secrets, next.Secrets) }},
 }
 
 // ChangedConfigSections 返回 old 与 next 之间发生变化的所有顶层配置段（固定顺序）。
@@ -70,7 +85,8 @@ func ChangedConfigSections(old, next *Config) []string {
 }
 
 // RestartRequiredConfigSections 返回 old 与 next 之间发生变化且需要重启才能生效的
-// 顶层配置段；可热加载子集是 logging.* 与仅涉及订阅密钥轮换的 egress.*。
+// 顶层配置段；可热加载子集只有 logging.* 与仅涉及订阅密钥轮换的 egress.*。
+// 其余顶层段（包括 version/replay/scheduler）变化都按重启专属段报告。
 func RestartRequiredConfigSections(old, next *Config) []string {
 	if old == nil || next == nil {
 		return nil
@@ -141,13 +157,19 @@ func RestartRequiredDiagnostics(old, next *Config) []string {
 		case "accounts":
 			out = append(out, "accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)")
 		case "plugins":
-			out = append(out, "plugins: plugin/trust/updater configuration or keys changed; restart required")
+			out = append(out, "plugins: plugin/trust/registry/updater configuration or keys changed; restart required")
 		case "secrets":
 			out = append(out, "secrets: provider or encryption configuration changed; restart required")
 		case "admin":
 			out = append(out, "admin: admin tokens/listeners/audit paths changed; restart required")
 		case "egress":
 			out = append(out, "egress: non-secret egress settings changed; restart required (only subscription secrets hot-reload)")
+		case "scheduler":
+			out = append(out, "scheduler: scheduler configuration changed; restart required (scheduler jobs/timezone/limits are loaded at startup)")
+		case "replay":
+			out = append(out, "replay: replay configuration changed; restart required (remilia-replay reads replay defaults at startup)")
+		case "version":
+			out = append(out, "version: configuration schema version changed; restart required")
 		case "state", "media":
 			out = append(out, section+": encryption/backend configuration changed; restart required")
 		default:

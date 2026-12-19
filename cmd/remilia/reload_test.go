@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -32,6 +33,11 @@ accounts:
   - account: "10001"
     onebot: {listen: "127.0.0.1:8080"}
 `, level, format))
+}
+
+// reloadConfigBodyWithSections 在最小可校验配置后附加额外顶层配置段。
+func reloadConfigBodyWithSections(level, format, extra string) []byte {
+	return append(reloadConfigBody(level, format), []byte(extra)...)
 }
 
 // reloadConfigBodyWithFile 返回带 logging.file 的配置。
@@ -714,5 +720,212 @@ func TestReloadNowWhenPollingDisabled(t *testing.T) {
 	}
 	if result.Applied || rec.count() != 1 || result.Status.Error == "" {
 		t.Fatalf("rejected result = %+v applied=%d last=%+v", result, rec.count(), rec.last())
+	}
+}
+
+// decodeConfigReloadHealth 读取 /healthz 的 config_reload 快照并校验可解析。
+func decodeConfigReloadHealth(t *testing.T, base string) control.ReloadStatus {
+	t.Helper()
+	status, body := getJSON(t, base+"/healthz")
+	if status != http.StatusOK {
+		t.Fatalf("GET /healthz = %d %s", status, body)
+	}
+	var payload struct {
+		ConfigReload *control.ReloadStatus `json:"config_reload"`
+	}
+	if err := jsonx.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatalf("decode /healthz: %v (%s)", err, body)
+	}
+	if payload.ConfigReload == nil {
+		t.Fatalf("/healthz missing config_reload: %s", body)
+	}
+	return *payload.ConfigReload
+}
+
+// TestConfigReloaderWatcherReportsSchedulerRestartRequired 覆盖轮询监听路径：
+// 修改 scheduler.* 后配置被接受必然导致 restart_required 报告 scheduler，
+// 不得静默当作已应用；可抓住 configSectionSpecs 漏掉 scheduler 的错误实现。
+func TestConfigReloaderWatcherReportsSchedulerRestartRequired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	initialRaw := reloadConfigBody("info", "text")
+	if err := os.WriteFile(path, initialRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile initial: %v", err)
+	}
+	nextRaw := reloadConfigBodyWithSections("info", "text", `scheduler:
+  timezone: Asia/Shanghai
+  max_jobs: 10
+`)
+	rec := &loggingRecorder{}
+	ticks := make(chan time.Time)
+	r, err := newConfigReloader(reloadOptions{
+		Enabled:   true,
+		Path:      path,
+		Interval:  time.Hour,
+		Debounce:  0,
+		Logger:    discardLogger(),
+		Initial:   parseBody(t, initialRaw),
+		Apply:     rec.apply,
+		NewTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
+	})
+	if err != nil {
+		t.Fatalf("newConfigReloader: %v", err)
+	}
+	r.Start(t.Context())
+	t.Cleanup(r.Close)
+
+	if err := os.WriteFile(path, nextRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile next: %v", err)
+	}
+	select {
+	case ticks <- time.Time{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not receive tick (deadlock guard)")
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		status := r.Health()
+		return status.Error == "" && slices.Contains(status.RestartRequired, "scheduler")
+	})
+	status := r.Health()
+	if !slices.Equal(status.RestartRequired, []string{"scheduler"}) {
+		t.Fatalf("watcher restart_required = %v, want [scheduler]", status.RestartRequired)
+	}
+	if len(status.RestartDiagnostics) != 1 || !strings.Contains(status.RestartDiagnostics[0], "scheduler:") ||
+		!strings.Contains(status.RestartDiagnostics[0], "restart required") {
+		t.Fatalf("watcher restart diagnostics = %v", status.RestartDiagnostics)
+	}
+	current := r.CurrentConfig()
+	if current == nil || current.Scheduler.Timezone != "Asia/Shanghai" || current.Scheduler.MaxJobs != 10 {
+		t.Fatalf("watcher current scheduler = %+v", current)
+	}
+	if got := rec.count(); got != 1 {
+		t.Fatalf("watcher apply calls = %d, want 1", got)
+	}
+}
+
+// TestConfigReloaderReloadNowReportsSchedulerAndReplayRestartRequired 覆盖手动/
+// 轮询共用 ReloadNow 路径与 /healthz 快照：scheduler 与 replay 变化都必须进入
+// restart_required，并在重启后的新基线中清空。错误实现：漏掉 scheduler/replay
+// spec 时 result/health 的 restart_required 为空、断言失败。
+func TestConfigReloaderReloadNowReportsSchedulerAndReplayRestartRequired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	initialRaw := reloadConfigBody("info", "text")
+	if err := os.WriteFile(path, initialRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile initial: %v", err)
+	}
+	rec := &loggingRecorder{}
+	r, err := newConfigReloader(reloadOptions{
+		Enabled:  false,
+		Path:     path,
+		Interval: time.Second,
+		Logger:   discardLogger(),
+		Initial:  parseBody(t, initialRaw),
+		Apply:    rec.apply,
+	})
+	if err != nil {
+		t.Fatalf("newConfigReloader: %v", err)
+	}
+	t.Cleanup(r.Close)
+
+	admin, err := control.New(control.Config{
+		Node:     "node-a",
+		Addr:     "127.0.0.1:0",
+		Accounts: func() []runtime.AccountStatus { return nil },
+		Ready:    func(context.Context) error { return nil },
+		Reload:   r.Health,
+	})
+	if err != nil {
+		t.Fatalf("control.New: %v", err)
+	}
+	if err := admin.Start(); err != nil {
+		t.Fatalf("admin.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = admin.Stop(ctx)
+	})
+	base := "http://" + admin.Addr()
+
+	schedulerRaw := reloadConfigBodyWithSections("info", "text", `scheduler:
+  timezone: Asia/Shanghai
+  max_jobs: 10
+`)
+	if err := os.WriteFile(path, schedulerRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile scheduler: %v", err)
+	}
+	result, err := r.ReloadNow(context.Background())
+	if err != nil {
+		t.Fatalf("ReloadNow scheduler: %v", err)
+	}
+	if !result.Applied || !slices.Equal(result.RestartRequired, []string{"scheduler"}) ||
+		!slices.Equal(result.Status.RestartRequired, []string{"scheduler"}) || result.Status.Error != "" ||
+		result.Status.LastSuccess.IsZero() {
+		t.Fatalf("ReloadNow scheduler result = %+v", result)
+	}
+	if len(result.RestartDiagnostics) != 1 || !strings.Contains(result.RestartDiagnostics[0], "scheduler:") ||
+		!strings.Contains(result.RestartDiagnostics[0], "restart required") {
+		t.Fatalf("ReloadNow scheduler diagnostics = %v", result.RestartDiagnostics)
+	}
+	health := decodeConfigReloadHealth(t, base)
+	if !slices.Equal(health.RestartRequired, []string{"scheduler"}) || len(health.RestartDiagnostics) != 1 ||
+		!strings.Contains(health.RestartDiagnostics[0], "scheduler:") || health.Error != "" {
+		t.Fatalf("healthz scheduler status = %+v", health)
+	}
+	healthAgain := decodeConfigReloadHealth(t, base)
+	if !slices.Equal(healthAgain.RestartRequired, health.RestartRequired) ||
+		!slices.Equal(healthAgain.RestartDiagnostics, health.RestartDiagnostics) || healthAgain.Error != health.Error {
+		t.Fatalf("repeated healthz changed: %+v -> %+v", health, healthAgain)
+	}
+
+	replayRaw := reloadConfigBodyWithSections("info", "text", `scheduler:
+  timezone: Asia/Shanghai
+  max_jobs: 10
+replay:
+  deterministic: true
+  seed: 7
+  virtual_start: "2026-01-01"
+  virtual_end: "2026-01-02"
+`)
+	if err := os.WriteFile(path, replayRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile replay: %v", err)
+	}
+	result, err = r.ReloadNow(context.Background())
+	if err != nil {
+		t.Fatalf("ReloadNow replay: %v", err)
+	}
+	if !result.Applied || !slices.Equal(result.RestartRequired, []string{"replay"}) ||
+		!slices.Equal(result.Status.RestartRequired, []string{"replay"}) || result.Status.Error != "" {
+		t.Fatalf("ReloadNow replay result = %+v", result)
+	}
+	if len(result.RestartDiagnostics) != 1 || !strings.Contains(result.RestartDiagnostics[0], "replay:") ||
+		!strings.Contains(result.RestartDiagnostics[0], "restart required") {
+		t.Fatalf("ReloadNow replay diagnostics = %v", result.RestartDiagnostics)
+	}
+	health = decodeConfigReloadHealth(t, base)
+	if !slices.Equal(health.RestartRequired, []string{"replay"}) || len(health.RestartDiagnostics) != 1 ||
+		!strings.Contains(health.RestartDiagnostics[0], "replay:") || health.Error != "" {
+		t.Fatalf("healthz replay status = %+v", health)
+	}
+
+	// 重启后以持久化配置为新基线，restart_required 快照清空。
+	restarted, err := newConfigReloader(reloadOptions{
+		Enabled:  false,
+		Path:     path,
+		Interval: time.Second,
+		Logger:   discardLogger(),
+		Initial:  parseBody(t, replayRaw),
+	})
+	if err != nil {
+		t.Fatalf("newConfigReloader restarted: %v", err)
+	}
+	if got := restarted.Health().RestartRequired; len(got) != 0 {
+		t.Fatalf("restarted health restart_required = %v, want empty", got)
+	}
+	restartedResult, err := restarted.ReloadNow(context.Background())
+	if err != nil {
+		t.Fatalf("restarted ReloadNow: %v", err)
+	}
+	if len(restartedResult.RestartRequired) != 0 || len(restartedResult.Status.RestartRequired) != 0 {
+		t.Fatalf("restarted ReloadNow result = %+v, want no restart required", restartedResult)
 	}
 }
