@@ -589,4 +589,9 @@ func TestJobDurableMissedCronRecoveryWithScheduler(t *testing.T) {
 	if next, ok := sched2.Next("jobs/cron"); !ok || !next.Equal(time.Date(2026, 1, 1, 0, 6, 0, 0, time.UTC)) {
 		t.Fatalf("next = %s ok=%v", next, ok)
 	}
+	readOnly := NewManager(WithClock(clk.Now), WithState(st))
+	persisted, ok := readOnly.Status("cron")
+	if !ok || !persisted.Next.Equal(time.Date(2026, 1, 1, 0, 6, 0, 0, time.UTC)) {
+		t.Fatalf("persisted next = %s ok=%v, want 00:06", persisted.Next, ok)
+	}
 }

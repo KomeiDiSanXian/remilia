@@ -570,6 +570,16 @@ func (m *Manager) statusLocked(e *entry) Status {
 			}
 		}
 	}
+	if !next.Equal(e.next) {
+		e.next = next
+		if m.durableEnabled() {
+			if owned, _, _ := m.ownedNow(); owned {
+				if err := m.persistJobLocked(e, "", 0); err != nil {
+					m.reportPersistError(err)
+				}
+			}
+		}
+	}
 	return Status{
 		ID:           e.spec.ID,
 		Schedule:     e.spec.Schedule,
@@ -650,6 +660,18 @@ func (m *Manager) addCronLocked(e *entry) error {
 		return err
 	}
 	e.cronAdded = true
+	if provider, ok := m.scheduler.(interface {
+		Next(string) (time.Time, bool)
+	}); ok {
+		if next, ok := provider.Next(schedulerName(id)); ok {
+			e.next = next
+			if m.durableEnabled() {
+				if err := m.persistJobLocked(e, "", 0); err != nil {
+					m.reportPersistError(err)
+				}
+			}
+		}
+	}
 	return nil
 }
 

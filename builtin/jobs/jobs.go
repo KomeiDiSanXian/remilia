@@ -26,7 +26,7 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "jobs",
-			Version:     "2.2.0",
+			Version:     "2.1.0",
 			Description: "查看/手动触发/取消账号级定时任务与后台作业",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,

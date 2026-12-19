@@ -42,6 +42,7 @@
 - 持久化作业数受 `max_jobs` 限制（优先回收 canceled/removed 最旧记录）；内存中已移除任务仍受原 `maxRetainedRemovedJobs=32` 上界约束。
 - claim 记录超过 `claim_retention` 或超过 512 条时回收；清理发生在启动与每 64 次持久化后，计入 `retention_cleanup_total`。
 - 重启后即使插件尚未重新注册回调，`Status`/`History`/admin 读接口仍可读取持久化的作业定义、状态与历史；回调注册后继续执行并保留历史。
+- 已取消状态是持久的：重启后插件重新注册同名作业时仍保持 `canceled`，不会恢复调度（需显式清理持久状态或换用新 ID）；纯内存模式保持 #176 的取消后可重注册行为。
 
 ## 3. 错过触发点策略与重启恢复
 
