@@ -308,8 +308,8 @@ func examplePluginNames(t *testing.T) []string {
 			break
 		}
 		if match := re.FindStringSubmatch(line); match != nil {
-			// #239：plugins.trust 是供应链保留键，不是插件名。
-			if match[1] == "trust" {
+			// #239/#427：trust 与 registry 是保留键，不是插件名。
+			if match[1] == "trust" || match[1] == "registry" {
 				continue
 			}
 			names = append(names, match[1])

@@ -922,6 +922,63 @@ func (s *session) checkPlugins(context.Context) Check {
 	return check
 }
 
+// checkPluginInstallations 报告外部插件安装健康（只读，不执行 guest 代码）。
+func (s *session) checkPluginInstallations(context.Context) Check {
+	if s.cfg == nil {
+		return unknownCheck("config is unavailable; cannot inspect plugin installations")
+	}
+	entries := s.cfg.PluginPackages
+	if len(entries) == 0 {
+		return skipCheck("no external plugin installations are configured")
+	}
+	rows := make([]any, 0, len(entries))
+	var failed []string
+	healthy, manual := 0, 0
+	for _, entry := range entries {
+		row := map[string]any{
+			"name":    entry.Name,
+			"status":  entry.Status,
+			"managed": entry.Managed,
+		}
+		if entry.Version != "" {
+			row["version"] = entry.Version
+		}
+		if entry.Source != "" {
+			row["source"] = entry.Source
+		}
+		if entry.Path != "" {
+			row["path"] = entry.Path
+		}
+		if entry.Message != "" {
+			row["message"] = entry.Message
+		}
+		rows = append(rows, row)
+		switch entry.Status {
+		case "fail":
+			failed = append(failed, fmt.Sprintf("%s: %s", entry.Name, entry.Message))
+		case "manual":
+			manual++
+		default:
+			healthy++
+		}
+	}
+	details := map[string]any{
+		"installations": rows,
+		"healthy":       healthy,
+		"manual":        manual,
+		"failed":        len(failed),
+	}
+	if len(failed) > 0 {
+		check := failCheck("%d plugin installation problem(s): %s", len(failed), strings.Join(failed, "; "))
+		check.Hint = "run remilia plugin verify for details, then remilia plugin rollback or reinstall the plugin"
+		check.Details = details
+		return check
+	}
+	check := passCheck("%d external plugin installations are healthy (%d managed, %d manual)", len(entries), healthy, manual)
+	check.Details = details
+	return check
+}
+
 // scopeAllows 与 plugin.Registry.validateDeps 的 scope 规则保持一致。
 func scopeAllows(dependent, dependency plugin.Scope) bool {
 	switch dependent {

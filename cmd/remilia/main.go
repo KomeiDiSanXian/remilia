@@ -45,6 +45,8 @@ func main() {
 			os.Exit(runDoctorCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "drain":
 			os.Exit(runDrainCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "plugin":
+			os.Exit(runPluginCommand(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	if err := run(); err != nil {
@@ -167,6 +169,21 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	registry, err := builtinRegistry()
 	if err != nil {
 		return err
+	}
+	// #427：启动/--check 在加载外部插件前恢复未完成事务并检查安装健康；若恢复
+	// 回滚了配置文件则重新加载，避免使用已回退的内存配置继续激活。
+	_, reloadNeeded, err := checkPluginPackagesBeforeLoad(parent, cfg, *configPath)
+	if err != nil {
+		return err
+	}
+	if reloadNeeded {
+		cfg, err = LoadConfig(*configPath)
+		if err != nil {
+			return err
+		}
+		if _, _, err := checkPluginPackagesBeforeLoad(parent, cfg, *configPath); err != nil {
+			return err
+		}
 	}
 	// #239：启动（含 --check）即加载 plugins.trust 与 lockfile；lockfile
 	// 缺失或签名配置非法时快速失败，而不是等到第一次加载外部插件。

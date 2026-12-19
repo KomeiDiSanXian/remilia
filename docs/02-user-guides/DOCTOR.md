@@ -1,6 +1,6 @@
 # v2 启动前自检（`remilia doctor`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 `remilia --check` 只校验配置文件本身。`remilia doctor` 在启动或切换账号前，额外验证数据目录、
 state/lease/spool/outbox 后端、admin 监听规则、平台凭据、插件清单与时钟偏差，并把结果输出为
@@ -51,6 +51,7 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 | `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` |
 | `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info` |
 | `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用 |
+| `plugin-installations` | 是 | 是 | 只读报告 `external_plugins`/包管理器安装健康：配置/lockfile/制品哈希/manifest 副本/签名漂移与挂起事务（`fail`），手工条目无信任策略时标 `manual`；不执行 guest 代码、不恢复事务 |
 | `clock-skew` | 是 | 是 | 配置了 Redis 时比较 Redis `TIME` 与本机时钟，超过 ±5s 判 fail；未配置 Redis 时 skip |
 
 每个检查独立执行并单独计时；一项失败不会阻止其余检查。状态含义：
@@ -100,7 +101,7 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 按实时账号划分：
 
 - **运行中可安全执行**：`config`、`data-dir`、`state-backend`、`lease-backend`、`spool`、`outbox`、
-  `admin`、`plugins`、`clock-skew`，以及 Telegram/Discord/Satori/Milky 的 `--online` 探测。
+  `admin`、`plugins`、`plugin-installations`、`clock-skew`，以及 Telegram/Discord/Satori/Milky 的 `--online` 探测。
 - **建议先摘流/维护窗口**：QQ 的 `--online` 探测（会签发一次 app access token）。
 - **必须先摘流**：无。所有检查都不消费事件、不获取生产 lease；个别后端（sqlite 第二连接）由驱动
   自行加锁，可能短暂等待 busy_timeout，但不会改变业务状态。

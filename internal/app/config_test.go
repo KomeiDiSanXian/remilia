@@ -138,6 +138,113 @@ accounts:
 	}
 }
 
+func TestParseConfigPluginRegistry(t *testing.T) {
+	base := `
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+plugins:
+  registry:
+    sources:
+      - name: local
+        type: directory
+        path: ./plugin-registry
+      - name: team
+        type: https
+        url: https://plugins.example.com/index.json
+        token_env: PLUGIN_REGISTRY_TOKEN
+        ca_file: ./ca.pem
+    install_dir: ./installed-plugins
+    state_dir: ./data/plugin-state
+    channel: rc
+    allow_prerelease: false
+    allow_downgrade: true
+    retries: 2
+    timeout: 3s
+    max_index_bytes: 4096
+    max_artifact_bytes: 8192
+    max_extract_bytes: 16384
+    max_extract_files: 8
+  ping:
+    enabled: true
+`
+	cfg, err := ParseConfig([]byte(base))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if _, ok := cfg.Plugins["registry"]; ok {
+		t.Fatal("plugins.registry must be extracted, not treated as plugin config")
+	}
+	if _, ok := cfg.Plugins["ping"]; !ok {
+		t.Fatal("plugins.ping should remain")
+	}
+	rc := cfg.PluginRegistry
+	if len(rc.Sources) != 2 || rc.Sources[0].Name != "local" || rc.Sources[1].TokenEnv != "PLUGIN_REGISTRY_TOKEN" ||
+		rc.InstallDir != "./installed-plugins" || rc.StateDir != "./data/plugin-state" ||
+		rc.Channel != "rc" || !rc.AllowDowngrade || rc.Retries != 2 || rc.Timeout != "3s" ||
+		rc.MaxIndexBytes != 4096 || rc.MaxArtifactBytes != 8192 || rc.MaxExtractFiles != 8 {
+		t.Fatalf("PluginRegistry = %+v", rc)
+	}
+	// 未配置的配置保持零值，手工 external_plugins 工作流不变。
+	plain, err := ParseConfig([]byte(`
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`))
+	if err != nil {
+		t.Fatalf("plain ParseConfig: %v", err)
+	}
+	if len(plain.PluginRegistry.Sources) != 0 || plain.PluginRegistry.InstallDir != "" {
+		t.Fatalf("plain PluginRegistry = %+v", plain.PluginRegistry)
+	}
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"unknown field", `
+plugins:
+  registry:
+    channel: stable
+    unknown_field: true
+`},
+		{"duplicate source", `
+plugins:
+  registry:
+    sources:
+      - {name: dup, type: directory, path: ./a}
+      - {name: dup, type: directory, path: ./b}
+`},
+		{"unsupported scheme", `
+plugins:
+  registry:
+    sources:
+      - {name: bad, type: https, url: "http://example.com/index.json"}
+`},
+		{"directory path scheme", `
+plugins:
+  registry:
+    sources:
+      - {name: bad, type: directory, path: "file:///tmp/registry"}
+`},
+		{"invalid channel", `
+plugins:
+  registry:
+    channel: nightly
+`},
+		{"reserved external name", `
+external_plugins:
+  - {name: registry, path: ./a.wasm}
+`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseConfig([]byte(tc.body)); err == nil {
+				t.Fatal("ParseConfig accepted invalid plugins.registry config")
+			}
+		})
+	}
+}
+
 func TestParseConfigPluginTrust(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

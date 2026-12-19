@@ -90,6 +90,7 @@ nav:
       - WASM 运行时: 06-plugins/WASM_RUNTIME.md
       - WASM 插件开发: 06-plugins/wasm-plugin-development.md
       - 插件供应链: 06-plugins/SUPPLY_CHAIN.md
+      - 插件包管理器（#427）: 06-plugins/PACKAGE_MANAGER.md
       - 命令系统: v2/command-system.md
       - Cookbook: 07-cookbook/COOKBOOK.md
   - v2 内置插件: v2/builtin-plugins.md

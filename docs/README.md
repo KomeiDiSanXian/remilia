@@ -56,6 +56,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [WASM 运行时](./06-plugins/WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`（#186）
 - [WASM 插件开发](./06-plugins/wasm-plugin-development.md) — Rust/C 最小示例与本地验证
 - [插件供应链：lockfile、签名与信任策略](./06-plugins/SUPPLY_CHAIN.md) — builtin 豁免、外部插件签名、密钥轮换与 CI 校验（#239）
+- [插件包管理器与注册表 CLI](./06-plugins/PACKAGE_MANAGER.md) — `remilia plugin` 安装/更新/回滚/验证、本地与 HTTPS 注册表、事务恢复与审计（#427）
 - [v2 Cookbook](./07-cookbook/COOKBOOK.md) — 命令/定时/状态/去重/FSM/交互配方（示意代码）
 
 ### 版本与发布

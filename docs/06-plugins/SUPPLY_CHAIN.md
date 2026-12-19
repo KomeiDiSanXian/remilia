@@ -1,6 +1,6 @@
 # 插件供应链：lockfile、签名与信任策略
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #239）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #239）
 >
 > 适用对象：分发构建者、插件作者、部署运维。`builtin/native` 插件由构建过程信任；
 > 本文的验签流程针对 `wasm` 外部插件（运行时见 [WASM_RUNTIME.md](WASM_RUNTIME.md)）。
@@ -252,3 +252,12 @@ go run ./tools/pluginlint -lockfile plugin.lock -write-lock ./builtin/... ./plug
 - 未知 manifest 字段当前由 `internal/jsonx` 忽略（与 v2 的 schema 只增不改一致）；
   manifest schema 扩展时 `pluginlint` 会因 “unknown field” 明确报错，提醒更新工具。
 - lockfile 路径按进程工作目录解析；部署时请从仓库根目录或显式绝对路径启动。
+
+## 10. 相关：包管理器与注册表 CLI
+
+#427 在此 lockfile/签名/信任模型之上提供 `remilia plugin install|update|rollback|remove|list|outdated|verify|recover`：
+从本地目录或 HTTPS 注册表索引解析版本、校验签名与校验和、原子暂存/激活、保留最近 3 个回滚快照、
+写入 `state_dir/audit.jsonl`，并在 `--check`/`doctor` 中报告安装漂移。
+索引格式（schema 1）、配置 `plugins.registry`、频道/约束/降级策略、事务恢复与安全边界见
+[插件包管理器与注册表 CLI](PACKAGE_MANAGER.md)。手工 `external_plugins` + `plugin-sign` + `pluginlint`
+工作流保持可用；包管理器写出的 lockfile 条目就是本文定义的签名条目。

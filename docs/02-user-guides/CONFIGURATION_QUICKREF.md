@@ -1,6 +1,6 @@
 # v2 配置快速参考
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 完整示例见仓库根目录 [`config.example.yaml`](https://github.com/KomeiDiSanXian/remilia/blob/master/config.example.yaml)。修改后用 `--check` 做严格校验；未知字段会直接报错，`--check` 也会按插件的 `ConfigSchema` 校验 `plugins.<name>`。
 
@@ -28,11 +28,20 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `identity` | 跨平台身份图：`enabled`、`backend`、`dir`、`addr`、`max_entries`（#234） |
 | `dlq` | handler 死信日志：`enabled`、`dir` |
 | `i18n` | locale bundle：`dir`、`fallback` |
-| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239） |
+| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427） |
 | `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`（#186） |
 | `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
 | `replay` | 仅 `remilia-replay` 读取的可选默认配置：`deterministic`、`seed`、`virtual_start`、`virtual_end`、`cassette`（`dir`、`mode`、`miss_policy`、大小上限/脱敏列表，#441） |
 | `ha` | `mode`、`profile`、`cluster_leader`、`lease`、`spool`、`outbox` |
+
+### 插件包管理器（#427）
+
+`plugins.registry` 是可选保留键，用于 `remilia plugin` CLI 的注册表源与管理目录：
+`sources[]`（`name`/`type: directory|https`/`path`/`url`/`token_env`/`ca_file`）、`install_dir`、
+`state_dir`、`channel`（`stable|rc|beta`）、`allow_prerelease`、`allow_downgrade`、`retries`（0..5）、
+`timeout`、`max_index_bytes`、`max_artifact_bytes`、`max_extract_bytes`、`max_extract_files`。
+未配置时手工 `external_plugins` + `plugin.lock` 工作流不变；格式、命令与安全语义见
+[插件包管理器与注册表 CLI](../06-plugins/PACKAGE_MANAGER.md)。
 
 ## 账号
 

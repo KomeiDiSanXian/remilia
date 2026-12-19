@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/pkgmgr"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
@@ -56,6 +57,9 @@ type Config struct {
 	// PluginTrust 对应 plugins.trust（#239）。该键是保留名，不是插件配置，
 	// 在 ParseConfig 中从 Plugins 提取后单独校验。
 	PluginTrust trust.Config `yaml:"-"`
+	// PluginRegistry 对应 plugins.registry（#427）。同为保留键，配置插件包
+	// 管理器源/目录/通道；未配置时保持手工 external_plugins 工作流不变。
+	PluginRegistry pkgmgr.Config `yaml:"-"`
 }
 
 // ExternalPluginConfig 是一个外部 WASM 插件的配置项。
@@ -828,6 +832,9 @@ func ParseConfig(data []byte) (*Config, error) {
 	if err := extractPluginTrust(&cfg); err != nil {
 		return nil, err
 	}
+	if err := extractPluginRegistry(&cfg); err != nil {
+		return nil, err
+	}
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -862,6 +869,36 @@ func extractPluginTrust(cfg *Config) error {
 		return fmt.Errorf("config: %w", err)
 	}
 	cfg.PluginTrust = tc
+	return nil
+}
+
+// extractPluginRegistry 从 plugins 映射中取出保留键 registry（#427）。
+//
+// 与 plugins.trust 相同：严格解码（未知字段拒绝），不把 registry 当普通
+// 插件配置传入 Host；未配置时表示不启用包管理器源。
+func extractPluginRegistry(cfg *Config) error {
+	raw, ok := cfg.Plugins["registry"]
+	if !ok {
+		return nil
+	}
+	delete(cfg.Plugins, "registry")
+	if len(raw) == 0 {
+		return nil
+	}
+	data, err := yaml.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("config: plugins.registry: %w", err)
+	}
+	var rc pkgmgr.Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&rc); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("config: plugins.registry: %w", err)
+	}
+	if err := rc.Validate(); err != nil {
+		return fmt.Errorf("config: plugins.registry: %w", err)
+	}
+	cfg.PluginRegistry = rc
 	return nil
 }
 
@@ -1443,6 +1480,9 @@ func (c *Config) validate() error {
 		}
 	}
 	if err := c.PluginTrust.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := c.PluginRegistry.Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	if err := c.validateAdmin(); err != nil {

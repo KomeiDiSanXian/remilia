@@ -313,6 +313,32 @@ i18n:
   # dir: ./locales         # <locale>.yaml
 
 plugins:
+  # #427 插件包管理器与注册表源（可选；未配置时手工 external_plugins 流程不变）。
+  # CLI 见 docs/06-plugins/PACKAGE_MANAGER.md：
+  #   remilia plugin install|update|rollback|remove|list|outdated|verify|recover
+  # 源支持本地目录（离线/内网镜像）与 HTTPS 索引（私有源用 token_env + ca_file）。
+  # 凭据只从环境变量读取，不会出现在日志、错误、审计或状态文件中。
+  # registry:
+  #   sources:
+  #     - name: local
+  #       type: directory            # directory | https
+  #       path: ./plugin-registry    # 目录（含 index.json）或显式 .json 文件
+  #     - name: team
+  #       type: https
+  #       url: https://plugins.example.com/registry/index.json
+  #       token_env: PLUGIN_REGISTRY_TOKEN
+  #       # ca_file: ./deploy/plugin-registry-ca.pem
+  #   install_dir: data/v2/plugins   # 活动 .wasm 与 manifest 副本（默认 data/v2/plugins）
+  #   state_dir: data/v2/plugins/.state  # 元数据/回滚备份/事务日志/audit.jsonl
+  #   channel: stable                # stable | rc | beta
+  #   allow_prerelease: false        # true 时覆盖 channel 的预发布限制
+  #   allow_downgrade: false         # true 时允许降级（也可用 --allow-downgrade）
+  #   retries: 2                     # 可重试网络/5xx/429 的额外重试次数（0..5）
+  #   timeout: 15s                   # 单次 HTTPS 请求超时
+  #   max_index_bytes: 2097152       # 索引大小上限
+  #   max_artifact_bytes: 52428800   # 下载制品/归档大小上限（50MiB）
+  #   max_extract_bytes: 104857600   # 归档解压内容累计上限（100MiB）
+  #   max_extract_files: 64          # 归档条目数上限（<=10000）（<=10000）
   # #239 插件供应链信任策略。trust 是保留键，不是插件名。
   # 启用后 wasm 外部插件必须在 lockfile 中有匹配条目；builtin/native
   # 由构建过程信任（仍用 pluginlint 检查版本/manifest 漂移）。

@@ -1,8 +1,8 @@
 # WASM 插件运行时（`plugin/wasm`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18；实现 #186）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #186）
 > **适用版本**：ABI v1（请求/响应 `schema: 1`）
-> **最后更新**：2026-12-18
+> **最后更新**：2026-12-19
 
 v2 通过 `plugin/wasm` 在 [wazero](https://wazero.io/) 纯 Go 沙箱中运行 WebAssembly
 插件。wazero 不需要 cgo，也不依赖宿主操作系统的 WASM 运行时；插件与宿主共享
@@ -263,7 +263,8 @@ Descriptor.Teardown / Plugin.Close（幂等）
 3. 未传 `Options.Registry` 表示调用方自行负责验证；生产 wiring 不要这样做。
 
 配置了 `plugins.trust` 就没有"仅警告"模式：未签名/哈希不符的 WASM 插件会让
-启动失败。签名流程见 [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md)。
+启动失败。签名流程见 [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md)；从注册表安装/更新/回滚与离线校验见
+[PACKAGE_MANAGER.md](PACKAGE_MANAGER.md)。
 
 分发版配置示例：
 
