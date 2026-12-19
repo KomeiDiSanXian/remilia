@@ -1,5 +1,7 @@
 package cassette
 
+// 回归 #605：对应修复的确定性回归测试。
+
 import (
 	"bytes"
 	"errors"

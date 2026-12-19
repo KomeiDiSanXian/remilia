@@ -1,5 +1,7 @@
 package ai
 
+// 回归 #575：对应修复的确定性回归测试。
+
 import (
 	"context"
 	"errors"

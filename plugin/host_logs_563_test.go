@@ -1,5 +1,7 @@
 package plugin
 
+// 回归 #563：对应修复的确定性回归测试。
+
 import (
 	"bytes"
 	"context"
