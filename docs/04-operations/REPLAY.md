@@ -207,10 +207,10 @@ remilia-replay -config config.v2.yaml -account default/onebot/10001 \
 ```
 
 - 存储格式：每个服务一个 `<dir>/<service>.json`（schema `remilia.cassette/v1`，文件权限 `0600`，目录 `0700`）；写盘采用同目录临时文件 + fsync + 原子 rename，失败/中断清理临时文件，重复 replay 不修改或追加磁带，重复 record 覆盖生成确定性文件（不包含墙钟时间戳）。
-- 请求匹配：方法 + 规范化 URL（scheme/host/path/排序 query）+ 非敏感请求头 + 请求体 SHA-256 指纹；请求正文不写入磁带。相同指纹按录制顺序逐次消费，额外调用按 miss 策略处理；请求体/URL/方法变化会返回包含服务、脱敏 URL、相似条目数与磁带路径的 `MissError`（`errors.Is(err, cassette.ErrCacheMiss)`）。
+- 请求匹配：方法 + 规范化 URL（scheme/host/path/排序 query）+ 排除敏感请求头/按脱敏配置规范化后的其余请求头（`redact_values` 同步作用）+ 请求体 SHA-256 指纹；请求正文不写入磁带。`redact_headers`/`redact_query` 及内置敏感头/查询名的值被轮换时仍命中同一录制交互，非敏感头/查询差异仍返回 miss；旧版指纹磁带在无差异请求上保持只读兼容。相同指纹按录制顺序逐次消费，额外调用按 miss 策略处理；请求体/URL/方法变化会返回包含服务、脱敏 URL、相似条目数与磁带路径的 `MissError`（`errors.Is(err, cassette.ErrCacheMiss)`）。
 - 响应回放：保存状态码、响应头与正文（utf8 或 base64）；响应/请求大小由 `max_response_bytes`/`max_request_bytes` 限制，超限返回 `ErrResponseTooLarge`/`ErrRequestTooLarge`，条目数超限返回 `ErrTooManyEntries`。损坏/截断/版本不符/哈希不符/非法编码返回 `ErrCorrupt` 并指出路径与原因。
 - miss 策略：`fail`（默认，不访问网络）、`record`（显式真实调用并写入磁带）、`passthrough`（真实调用不录制，报告标记）、`fallback`（使用 Fallback/Base 传输层，报告标记）；任何真实调用发生前失败路径都会脱敏请求 URL，避免 `url.Error`/日志/报告带出查询 token。
-- 脱敏：默认对 `Authorization`、`Cookie`/`Set-Cookie`、`X-Api-Key`/`*token*`/`*secret*`/`*session-id*` 等敏感请求/响应头、URL userinfo 与敏感 query 参数（`token`/`secret`/`password`/`api_key`/`key`/`auth`/`signature`/`code` 等）、JSON 响应中的敏感字段（`token`/`secret`/`password`/`api_key` 等；保留 `total_tokens` 等非秘密用量字段）替换为 `REDACTED`，并对 `redact_values` 中的显式秘密值做全局替换。调用方在 record 模式仍拿到原始实时响应；磁带与回放响应使用脱敏副本。
+- 脱敏：默认对 `Authorization`、`Cookie`/`Set-Cookie`、`X-Api-Key`/`*token*`/`*secret*`/`*session-id*` 等敏感请求/响应头、URL userinfo 与敏感 query 参数（`token`/`secret`/`password`/`api_key`/`key`/`auth`/`signature`/`code` 等）、JSON 响应中的敏感字段（`token`/`secret`/`password`/`api_key` 等；保留 `total_tokens` 等非秘密用量字段）替换为 `REDACTED`；`redact_values` 中的显式秘密值同时替换原始字节与 JSON 转义形态（含引号/反斜杠/换行/控制字符），JSON 正文按嵌套字符串字段逐个脱敏并保持合法 JSON，畸形 JSON 与非 JSON 正文回退为转义安全替换。调用方在 record 模式仍拿到原始实时响应；磁带与回放响应使用脱敏副本。
 - 已知边界：cassette 只覆盖经过配置边界/注入 HTTP 客户端的调用；直接自建 `http.Client`、平台适配器网络流、WASM 外部插件网络仍不受控，确定性报告会以 `plugin_direct_syscall`/`platform_service` 等条目提示。回放响应必须满足 JSON/SSE 客户端解析（脱敏只替换敏感值，不改变协议结构）。
 
 ## 8. 切换前证据（#171）

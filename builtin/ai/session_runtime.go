@@ -28,21 +28,24 @@ type logWindowState struct {
 }
 
 type aiMetrics struct {
-	storageErrors   atomic.Uint64
-	corruptRecords  atomic.Uint64
-	corruptPolicies atomic.Uint64
-	corruptBudgets  atomic.Uint64
-	resets          atomic.Uint64
-	undos           atomic.Uint64
-	retries         atomic.Uint64
-	stops           atomic.Uint64
-	summaries       atomic.Uint64
-	budgetDenied    atomic.Uint64
-	rateLimited     atomic.Uint64
-	modelRejected   atomic.Uint64
-	cleanupDeleted  atomic.Uint64
-	cleanupRuns     atomic.Uint64
-	policyUpdates   atomic.Uint64
+	storageErrors        atomic.Uint64
+	corruptRecords       atomic.Uint64
+	corruptPolicies      atomic.Uint64
+	corruptBudgets       atomic.Uint64
+	resets               atomic.Uint64
+	undos                atomic.Uint64
+	retries              atomic.Uint64
+	stops                atomic.Uint64
+	summaries            atomic.Uint64
+	budgetDenied         atomic.Uint64
+	rateLimited          atomic.Uint64
+	modelRejected        atomic.Uint64
+	cleanupDeleted       atomic.Uint64
+	cleanupRuns          atomic.Uint64
+	policyUpdates        atomic.Uint64
+	approvalsExpired     atomic.Uint64
+	cleanupReleased      atomic.Uint64
+	budgetSettledExpired atomic.Uint64
 }
 
 func (m *aiMetrics) sessionCommands() uint64 {
@@ -382,6 +385,9 @@ func (p *Plugin) cleanupRun(ctx context.Context) {
 		p.logBounded("cleanup", "ai: session retention cleanup incomplete; will retry", "operation", "cleanup")
 	}
 	p.metrics.cleanupRuns.Add(1)
+	if out.Budget.ReleasedPending > 0 {
+		p.metrics.cleanupReleased.Add(uint64(out.Budget.ReleasedPending))
+	}
 	if out.Sessions.SessionsDeleted+out.Sessions.CorruptDeleted+out.Budget.Deleted+out.Budget.CorruptDeleted > 0 {
 		p.metrics.cleanupDeleted.Add(uint64(out.Sessions.SessionsDeleted + out.Sessions.CorruptDeleted + out.Budget.Deleted + out.Budget.CorruptDeleted))
 	}

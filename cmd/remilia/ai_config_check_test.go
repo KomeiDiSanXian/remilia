@@ -67,7 +67,7 @@ func TestCheckValidatesAIConfigAndHasNoNetworkSideEffects(t *testing.T) {
     api_key: "check-ant-key-sentinel"
     api_version: "2024-01-01"
     model: "claude-test"
-    max_tokens: 2048
+    max_tokens: 16384
     reasoning_effort: high
 `, server.URL+"/v1"),
 		},
@@ -179,6 +179,17 @@ func TestCheckValidatesAIConfigAndHasNoNetworkSideEffects(t *testing.T) {
 			want: "max_image_bytes",
 		},
 		{
+			name: "anthropic reasoning budget exceeds max tokens",
+			block: fmt.Sprintf(`    provider: anthropic
+    base_url: %q
+    api_key: "check-ant-budget-sentinel"
+    model: "claude-test"
+    max_tokens: 2048
+    reasoning_effort: high
+`, server.URL+"/v1"),
+			want: "max_tokens",
+		},
+		{
 			name: "fallback required fields",
 			block: `    provider: echo
     fallback:
@@ -199,7 +210,7 @@ func TestCheckValidatesAIConfigAndHasNoNetworkSideEffects(t *testing.T) {
 			if stdout.Len() != 0 {
 				t.Fatalf("--check invalid config wrote stdout=%q", stdout.String())
 			}
-			if strings.Contains(err.Error(), "secret-anthropic-key") || strings.Contains(err.Error(), "check-api-key-sentinel") || strings.Contains(err.Error(), "check-ant-key-sentinel") {
+			if strings.Contains(err.Error(), "secret-anthropic-key") || strings.Contains(err.Error(), "check-api-key-sentinel") || strings.Contains(err.Error(), "check-ant-key-sentinel") || strings.Contains(err.Error(), "check-ant-budget-sentinel") {
 				t.Fatalf("--check error leaked API key: %v", err)
 			}
 		})

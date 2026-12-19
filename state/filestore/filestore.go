@@ -183,20 +183,26 @@ func (s *Store) Put(ctx context.Context, ns, key string, value []byte, opts ...s
 	if err != nil {
 		return err
 	}
-	if err := s.checkCapacity(n, ns, key); err != nil {
-		return err
-	}
 	old, existed := n.entries[key]
 	oldDirty := n.dirty
+	now := s.now()
+	swept, err := s.checkCapacity(n, ns, key, now)
+	if err != nil {
+		return err
+	}
+	if len(swept) > 0 {
+		n.dirty = true
+	}
 	e := entry{Value: state.CloneValue(value)}
 	if ttl := state.TTL(opts...); ttl > 0 {
-		exp := s.now().Add(ttl).UTC()
+		exp := now.Add(ttl).UTC()
 		e.ExpiresAt = &exp
 	}
 	n.entries[key] = e
 	n.dirty = true
 	if err := s.save(n); err != nil {
 		rollbackEntry(n, key, old, existed, oldDirty)
+		maps.Copy(n.entries, swept)
 		return err
 	}
 	return nil
@@ -227,7 +233,8 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 		return false, err
 	}
 	cur, ok := n.entries[key]
-	if expired(cur, s.now()) {
+	now := s.now()
+	if expired(cur, now) {
 		delete(n.entries, key)
 		ok = false
 	}
@@ -238,23 +245,28 @@ func (s *Store) cas(ctx context.Context, ns, key string, old, new []byte, ttl ti
 	} else if !ok || !bytes.Equal(cur.Value, old) {
 		return false, nil
 	}
-	if err := s.checkCapacity(n, ns, key); err != nil {
+	oldDirty := n.dirty
+	swept, err := s.checkCapacity(n, ns, key, now)
+	if err != nil {
 		return false, err
 	}
+	if len(swept) > 0 {
+		n.dirty = true
+	}
 	oldEntry, existed := n.entries[key]
-	oldDirty := n.dirty
 	e := entry{Value: state.CloneValue(new)}
 	if ok {
 		e.ExpiresAt = cur.ExpiresAt
 	}
 	if ttl > 0 {
-		exp := s.now().Add(ttl).UTC()
+		exp := now.Add(ttl).UTC()
 		e.ExpiresAt = &exp
 	}
 	n.entries[key] = e
 	n.dirty = true
 	if err := s.save(n); err != nil {
 		rollbackEntry(n, key, oldEntry, existed, oldDirty)
+		maps.Copy(n.entries, swept)
 		return false, err
 	}
 	return true, nil
@@ -372,19 +384,39 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 }
 
 // checkCapacity 阻止 namespace 条目数超过 Config.MaxEntries（修复 #181）。
-// 已存在的 key 仍允许更新，避免容量限制阻断正常的覆盖写。
-func (s *Store) checkCapacity(n *namespace, ns, key string) error {
+// 已存在的 key 仍允许更新，避免容量限制阻断正常的覆盖写；达到上限时先清理
+// 过期条目再判断容量（#603），避免过期项占用配额误报 ErrNamespaceFull。
+// 返回被清理的过期条目，调用方写入失败时需恢复它们以保持内存与磁盘一致。
+func (s *Store) checkCapacity(n *namespace, ns, key string, now time.Time) (map[string]entry, error) {
 	if s.maxEntries <= 0 {
-		return nil
+		return nil, nil
 	}
 	if _, exists := n.entries[key]; exists {
-		return nil
+		return nil, nil
 	}
-	if len(n.entries) >= s.maxEntries {
-		return fmt.Errorf("%w: namespace %q has %d entries (filestore Config.MaxEntries=%d); use sqlitestore or redisstore for large state",
-			ErrNamespaceFull, ns, len(n.entries), s.maxEntries)
+	if len(n.entries) < s.maxEntries {
+		return nil, nil
 	}
-	return nil
+	var swept map[string]entry
+	live := 0
+	for k, e := range n.entries {
+		if expired(e, now) {
+			if swept == nil {
+				swept = make(map[string]entry)
+			}
+			swept[k] = e
+			delete(n.entries, k)
+			continue
+		}
+		live++
+	}
+	if live >= s.maxEntries {
+		// 拒绝写入时不改变内存/磁盘状态。
+		maps.Copy(n.entries, swept)
+		return nil, fmt.Errorf("%w: namespace %q has %d entries (filestore Config.MaxEntries=%d); use sqlitestore or redisstore for large state",
+			ErrNamespaceFull, ns, live, s.maxEntries)
+	}
+	return swept, nil
 }
 
 // Namespaces 返回已经加载的 namespace 名称，用于诊断。

@@ -186,6 +186,137 @@ func TestMaxEntriesBlocksLargeNamespace(t *testing.T) {
 	}
 }
 
+// TestFilestoreMaxEntriesIgnoresExpiredEntries603 覆盖 #603：过期条目不得占用
+// MaxEntries 配额；Put/CAS 在仅有过期项或混合过期/存活项时成功，存活项仍精确限额。
+func TestFilestoreMaxEntriesIgnoresExpiredEntries603(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1_700_000_000, 0).UTC()
+	now := base
+	dir := t.TempDir()
+	s, err := Open(Config{Dir: dir, MaxEntries: 1})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	s.now = func() time.Time { return now }
+
+	if err := s.Put(ctx, "ns", "a", []byte("expired-a"), state.WithTTL(time.Minute)); err != nil {
+		t.Fatalf("Put a: %v", err)
+	}
+	now = base.Add(2 * time.Minute)
+	if err := s.Put(ctx, "ns", "b", []byte("live-b"), state.WithTTL(time.Minute)); err != nil {
+		t.Fatalf("Put b after a expired = %v, want success", err)
+	}
+	if _, err := s.Get(ctx, "ns", "a"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("Get expired a = %v, want ErrNotFound", err)
+	}
+	if got, err := s.Get(ctx, "ns", "b"); err != nil || string(got) != "live-b" {
+		t.Fatalf("Get b = (%q, %v), want live-b", got, err)
+	}
+	if err := s.Put(ctx, "ns", "c", []byte("over")); !errors.Is(err, ErrNamespaceFull) {
+		t.Fatalf("Put c with live b = %v, want ErrNamespaceFull", err)
+	}
+	if ok, err := s.CAS(ctx, "ns", "d", nil, []byte("over")); ok || !errors.Is(err, ErrNamespaceFull) {
+		t.Fatalf("CAS create d with live b = (%v, %v), want false, ErrNamespaceFull", ok, err)
+	}
+	if err := s.Put(ctx, "ns", "b", []byte("updated-b")); err != nil {
+		t.Fatalf("update live b at capacity: %v", err)
+	}
+	if ok, err := s.CAS(ctx, "ns", "b", []byte("updated-b"), []byte("cas-b")); !ok || err != nil {
+		t.Fatalf("CAS update b at capacity = (%v, %v), want true, nil", ok, err)
+	}
+	// 用 CASWithTTL 为 b 设置 TTL，再推进时钟后验证 CAS 创建新 key 成功。
+	if ok, err := s.CASWithTTL(ctx, "ns", "b", []byte("cas-b"), []byte("ttl-b"), time.Minute); !ok || err != nil {
+		t.Fatalf("CASWithTTL b = (%v, %v)", ok, err)
+	}
+	now = base.Add(4 * time.Minute)
+	if ok, err := s.CAS(ctx, "ns", "c", nil, []byte("cas-c")); !ok || err != nil {
+		t.Fatalf("CAS create c after b expired = (%v, %v), want true, nil", ok, err)
+	}
+	if _, err := s.Get(ctx, "ns", "b"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("Get expired b = %v, want ErrNotFound", err)
+	}
+	if got, err := s.Get(ctx, "ns", "c"); err != nil || string(got) != "cas-c" {
+		t.Fatalf("Get c = (%q, %v), want cas-c", got, err)
+	}
+
+	// 持久化后重开仍只保留存活条目。
+	reopened, err := Open(Config{Dir: dir, MaxEntries: 1})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	reopened.now = func() time.Time { return now }
+	if _, err := reopened.Get(ctx, "ns", "b"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("reopened Get b = %v, want ErrNotFound", err)
+	}
+	if got, err := reopened.Get(ctx, "ns", "c"); err != nil || string(got) != "cas-c" {
+		t.Fatalf("reopened Get c = (%q, %v), want cas-c", got, err)
+	}
+
+	t.Run("mixed-expired-and-live-at-boundary", func(t *testing.T) {
+		now = base
+		mixed, err := Open(Config{Dir: t.TempDir(), MaxEntries: 2})
+		if err != nil {
+			t.Fatalf("Open mixed: %v", err)
+		}
+		mixed.now = func() time.Time { return now }
+		if err := mixed.Put(ctx, "ns", "live", []byte("live")); err != nil {
+			t.Fatalf("Put live: %v", err)
+		}
+		if err := mixed.Put(ctx, "ns", "dead", []byte("dead"), state.WithTTL(time.Minute)); err != nil {
+			t.Fatalf("Put dead: %v", err)
+		}
+		now = base.Add(2 * time.Minute)
+		if err := mixed.Put(ctx, "ns", "new", []byte("new")); err != nil {
+			t.Fatalf("Put new with one live and one expired = %v, want success", err)
+		}
+		if err := mixed.Put(ctx, "ns", "overflow", []byte("x")); !errors.Is(err, ErrNamespaceFull) {
+			t.Fatalf("Put overflow with two live = %v, want ErrNamespaceFull", err)
+		}
+		list, err := mixed.List(ctx, "ns", "", 0)
+		if err != nil {
+			t.Fatalf("List mixed: %v", err)
+		}
+		if len(list) != 2 || list[0].Key != "live" || list[1].Key != "new" {
+			t.Fatalf("mixed live entries = %+v, want live,new", list)
+		}
+	})
+
+	t.Run("save-failure-after-expired-sweep-restores-cache", func(t *testing.T) {
+		now = base
+		s, err := Open(Config{Dir: t.TempDir(), MaxEntries: 1})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		s.now = func() time.Time { return now }
+		if err := s.Put(ctx, "ns", "a", []byte("expired-a"), state.WithTTL(time.Minute)); err != nil {
+			t.Fatalf("Put a: %v", err)
+		}
+		now = base.Add(2 * time.Minute)
+		setStoreHook(s, func(op string) error {
+			if op == "save.write" {
+				return storeENOSPC
+			}
+			return nil
+		})
+		if err := s.Put(ctx, "ns", "b", []byte("failed-b")); !errors.Is(err, storeENOSPC) {
+			t.Fatalf("Put b with save fault = %v, want ENOSPC", err)
+		}
+		setStoreHook(s, nil)
+		if got, err := s.Get(ctx, "ns", "b"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("Get failed b = (%q, %v), want ErrNotFound", got, err)
+		}
+		if err := s.Put(ctx, "ns", "c", []byte("recovered-c")); err != nil {
+			t.Fatalf("Put c after clearing fault = %v", err)
+		}
+		if got, err := s.Get(ctx, "ns", "a"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("Get expired a = (%q, %v), want ErrNotFound", got, err)
+		}
+		if got, err := s.Get(ctx, "ns", "c"); err != nil || string(got) != "recovered-c" {
+			t.Fatalf("Get c = (%q, %v), want recovered-c", got, err)
+		}
+	})
+}
+
 func filePathFor(dir, ns string) string {
 	sum := sha256.Sum256([]byte(ns))
 	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")

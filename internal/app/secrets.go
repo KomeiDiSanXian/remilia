@@ -375,7 +375,7 @@ func (c *Config) validateSecrets(offline bool) error {
 			return fmt.Errorf("config: %s: secret reference was not resolved", path)
 		}
 		if _, err := envelope.DecodeKey(material); err != nil {
-			return fmt.Errorf("config: %s: %v", path, err)
+			return fmt.Errorf("config: %s: %w", path, err)
 		}
 	}
 	if enc.Enabled {

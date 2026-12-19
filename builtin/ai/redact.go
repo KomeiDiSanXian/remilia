@@ -99,11 +99,121 @@ func (r *secretRedactor) redact(text string) string {
 	return text
 }
 
+func isCodeWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isPotentialLinkCodeByte(b byte) bool {
+	return (b >= 'A' && b <= 'H') || (b >= 'J' && b <= 'N') || (b >= 'P' && b <= 'Z') ||
+		(b >= '2' && b <= '9')
+}
+
+func allPotentialLinkCode(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isPotentialLinkCodeByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// redactStream 返回可安全发送的累计前缀：不包含完整秘密/关联码，也不在
+// 末尾留下可能继续补全成秘密或关联码的部分前缀；可能补全的尾部会被保留
+// 到下一增量或最终快照（最终快照使用 redact 全量替换）。
+func (r *secretRedactor) redactStream(raw string) string {
+	if raw == "" || r == nil {
+		return raw
+	}
+	cut := len(raw)
+	for {
+		before := cut
+		for _, secret := range r.secrets {
+			if secret == "" {
+				continue
+			}
+			for i := range secret {
+				if i <= 0 {
+					continue
+				}
+				// i 是合法 rune 边界，secret[:i] 是严格前缀。
+				if i <= cut && strings.HasSuffix(raw[:cut], secret[:i]) {
+					cut -= i
+					break
+				}
+			}
+			if cut != before {
+				break
+			}
+			lo := max(0, cut-len(secret)+1)
+			if lo < cut {
+				if pos := strings.Index(raw[lo:], secret); pos >= 0 {
+					if start := lo + pos; start < cut {
+						cut = start
+						break
+					}
+				}
+			}
+		}
+		if cut != before {
+			continue
+		}
+		// 关联码尾部：位于词边界且长度 1..10 的候选字符段可能继续补全为
+		// 完整 10 位关联码，先保留。
+		wordStart := cut
+		for wordStart > 0 && isCodeWordByte(raw[wordStart-1]) {
+			wordStart--
+		}
+		if wordStart < cut && cut-wordStart <= 10 && allPotentialLinkCode(raw[wordStart:cut]) {
+			cut = wordStart
+			continue
+		}
+		// 若 cut 落在已完整出现的关联码中间，回退到该匹配起点，避免泄露前缀。
+		if r.linkCode != nil {
+			moved := false
+			for start := max(0, cut-9); start < cut; start++ {
+				if start > 0 && isCodeWordByte(raw[start-1]) {
+					continue
+				}
+				end := start + 10
+				if end > len(raw) {
+					continue
+				}
+				if end < len(raw) && isCodeWordByte(raw[end]) {
+					continue
+				}
+				if allPotentialLinkCode(raw[start:end]) {
+					cut = start
+					moved = true
+					break
+				}
+			}
+			if moved {
+				continue
+			}
+		}
+		break
+	}
+	if cut < 0 {
+		cut = 0
+	}
+	return r.redact(raw[:cut])
+}
+
 func (p *Plugin) redact(text string) string {
 	if p == nil || p.redactor == nil {
 		return text
 	}
 	return p.redactor.redact(text)
+}
+
+func (p *Plugin) redactStream(text string) string {
+	if p == nil || p.redactor == nil {
+		return text
+	}
+	return p.redactor.redactStream(text)
 }
 
 func (p *Plugin) redactError(err error) string {

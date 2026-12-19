@@ -37,7 +37,7 @@ func TestLoadConfigAnthropicAndProviderFeatures(t *testing.T) {
 		"api_key":           secret,
 		"api_version":       "2024-01-01",
 		"model":             "claude-test",
-		"max_tokens":        2048,
+		"max_tokens":        16384,
 		"reasoning_effort":  "high",
 		"stream_tool_calls": true,
 		"timeout":           "45s",
@@ -49,7 +49,7 @@ func TestLoadConfigAnthropicAndProviderFeatures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig full anthropic: %v", err)
 	}
-	if full.apiVersion != "2024-01-01" || full.reasoningEffort != "high" || !full.streamToolCalls || full.maxTokens != 2048 || full.timeout != 45*time.Second {
+	if full.apiVersion != "2024-01-01" || full.reasoningEffort != "high" || !full.streamToolCalls || full.maxTokens != 16384 || full.timeout != 45*time.Second {
 		t.Fatalf("full anthropic = %+v", full)
 	}
 	if full.retry != (retryConfig{maxAttempts: 4, baseDelay: 50 * time.Millisecond, maxDelay: 2 * time.Second, maxRetryAfter: 20 * time.Second}) {
@@ -95,6 +95,11 @@ func TestLoadConfigAnthropicAndProviderFeatures(t *testing.T) {
 		{"echo reasoning", map[string]any{"provider": "echo", "reasoning_effort": "high"}, "reasoning_effort", coreai.ErrUnsupportedCapability},
 		{"bad reasoning effort", map[string]any{"provider": "echo", "reasoning_effort": "extreme"}, "reasoning_effort", nil},
 		{"anthropic reasoning budget", map[string]any{"provider": "anthropic", "model": "m", "api_key": secret, "reasoning_effort": "high", "max_tokens": 512}, "max_tokens", nil},
+		{"anthropic high effort 2048", map[string]any{"provider": "anthropic", "model": "m", "api_key": secret, "reasoning_effort": "high", "max_tokens": 2048}, "max_tokens", nil},
+		{"anthropic medium effort 4096", map[string]any{"provider": "anthropic", "model": "m", "api_key": secret, "reasoning_effort": "medium", "max_tokens": 4096}, "max_tokens", nil},
+		{"anthropic high effort 8192", map[string]any{"provider": "anthropic", "model": "m", "api_key": secret, "reasoning_effort": "high", "max_tokens": 8192}, "max_tokens", nil},
+		{"anthropic low effort default max", map[string]any{"provider": "anthropic", "model": "m", "api_key": secret, "reasoning_effort": "low"}, "max_tokens", nil},
+		{"anthropic high effort zero max", map[string]any{"provider": "anthropic", "model": "m", "api_key": secret, "reasoning_effort": "high", "max_tokens": 0}, "max_tokens", nil},
 		{"retry type", map[string]any{"provider": "echo", "retry": "nope"}, "retry must be a map", nil},
 		{"retry unknown", map[string]any{"provider": "echo", "retry": map[string]any{"nope": 1}}, "unknown key", nil},
 		{"retry attempts low", map[string]any{"provider": "echo", "retry": map[string]any{"max_attempts": 0}}, "max_attempts", nil},
@@ -149,7 +154,7 @@ func TestLoadConfigAnthropicAndProviderFeatures(t *testing.T) {
 		"api_key":           secret,
 		"api_version":       "2023-06-01",
 		"model":             "m",
-		"max_tokens":        2048,
+		"max_tokens":        16384,
 		"stream_tool_calls": true,
 		"reasoning_effort":  "high",
 		"retry":             map[string]any{"max_attempts": 2},

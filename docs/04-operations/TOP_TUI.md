@@ -98,6 +98,12 @@ placement、egress、DLQ 与插件健康端点，展示：
 - QoS 限流计数、egress 队列/DLQ 与死信摘要、插件 healthy/degraded/unhealthy/unknown；
 - placement watch 是否启用/dry-run/评估/移动/错误计数。
 
+分页聚合：`/api/v1/spool`、`/api/v1/placement`、`/api/v1/egress`、`/api/v1/dlq` 与
+`/api/v1/plugins` 按 `next_cursor` 自动翻页（每页 `limit=200`），按稳定 key 去重后聚合全部
+条目再计算 totals/映射；`/api/v1/accounts` 等非分页端点保持不变。安全上限为每资源最多
+`100` 页或 `20,000` 条；全部请求共享当前快照的 `--timeout`/context 取消边界，取消/超时立即
+停止翻页并关闭响应体，下一次快照重新尝试。
+
 ### 2.1 用法
 
 ```bash
@@ -123,7 +129,7 @@ remilia top --interval 5s --width 140
 | `--once` | false | 渲染一次纯文本并退出（无 ANSI 控制码） |
 | `--interval` | `tui.interval` / `2s` | 实时刷新周期（>= 100ms） |
 | `--width` | `tui.width` / `100` | 渲染宽度（40..240） |
-| `--timeout` | `10s` | 单次快照 HTTP 超时 |
+| `--timeout` | `10s` | 单次快照 HTTP 超时（覆盖该快照的全部分页请求） |
 
 配置示例（可选，均有保守默认）：
 
@@ -140,6 +146,11 @@ tui:
 - 旧版服务缺失可选端点（如 `/api/v1/spool`、`/api/v1/egress` 返回 `404`）：仍以
   `/api/v1/accounts` 为基础渲染，缺失资源列在快照 `unavailable` 中（按名排序）；
   终端文本显示 `UNAVAILABLE ...`；
+- 分页中途失败（`500`/超时/取消/畸形游标/游标循环/达到安全上限）：保留已取得的部分条目并
+  将资源同时列入 `truncated` 与 `unavailable`，在 `errors` 中记录
+  `{resource, status: "truncated", reason}`（资源首屏失败只记录 `unavailable`）；终端文本显示
+  `TRUNCATED ...`、`UNAVAILABLE ...` 与 `COLLECTION_ERROR ...`，其它资源继续展示，不静默报告
+  部分总计；下一次快照/刷新会重新拉取以恢复完整数据；
 - 实时模式下单次刷新失败只打印 `top: refresh: ...` 并继续下一周期；首次失败退出 `1`；
 - 客户端断开/上下文取消（Ctrl-C/信号）后循环立即退出，不遗留订阅或 goroutine。
 
@@ -183,9 +194,13 @@ tui:
 }
 ```
 
-确定性保证：账号/egress/DLQ 按稳定键排序，`unavailable` 排序，无 map 随机顺序，
-快照不包含查询本机时刻或 ANSI 控制码；相同服务端状态输出字节一致（`generated_at` 来自
+确定性保证：账号/egress/DLQ 按稳定键排序，`unavailable`/`truncated`/`errors` 排序，无 map 随机
+顺序，快照不包含查询本机时刻或 ANSI 控制码；相同服务端状态输出字节一致（`generated_at` 来自
 服务端响应，可用测试注入时钟冻结）。字段契约与分页端点一样只增不改。
+
+`truncated`（`[]string`，按名排序）与 `errors`（`[{"resource","status","reason"}]`，按
+resource/status/reason 排序）是 schema_version 1 追加的可选字段，仅在不完整/不可用时出现；
+正常完整快照输出与旧版保持字节兼容。
 
 ## 3. SSE 日志/控制事件流（`GET /api/v1/events`）
 

@@ -30,6 +30,18 @@ type ToolCall struct {
 	Arguments jsonx.RawMessage `json:"arguments,omitempty"`
 }
 
+// ThinkingBlock 是 Anthropic extended thinking 返回的思考/脱敏思考块。
+//
+// Type 为 "thinking"（带 Thinking 与 Signature）或 "redacted_thinking"
+// （带 Data）。它只用于同一轮工具循环内按上游要求原样回放，不进入用户可见
+// 回复、日志、审计或持久化会话历史。
+type ThinkingBlock struct {
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
+}
+
 // Message 是一条对话消息。
 //
 // Content 是纯文本快捷字段；Parts 是附加的多模态内容分片（text/image/audio/
@@ -46,6 +58,9 @@ type Message struct {
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	// Reasoning 是 Provider 返回的推理/思考文本（不发送到平台）。
 	Reasoning string `json:"reasoning,omitempty"`
+	// ThinkingBlocks 保存带签名的 Provider 思考块（如 Anthropic extended
+	// thinking），供同一助手轮的工具多轮回放；不向用户展示。
+	ThinkingBlocks []ThinkingBlock `json:"thinking_blocks,omitempty"`
 }
 
 // ResponseFormat 是结构化输出请求配置。
@@ -117,6 +132,9 @@ type Delta struct {
 	Reasoning      string          `json:"reasoning,omitempty"`
 	ToolCalls      []ToolCall      `json:"tool_calls,omitempty"`
 	ToolCallDeltas []ToolCallDelta `json:"tool_call_deltas,omitempty"`
+	// ThinkingBlocks 在最终 Delta 携带本次响应的带签名思考块（若 Provider
+	// 支持 extended thinking）；调用方可在工具循环中回放，不展示给用户。
+	ThinkingBlocks []ThinkingBlock `json:"thinking_blocks,omitempty"`
 	Usage          *Usage          `json:"usage,omitempty"`
 	Done           bool            `json:"done,omitzero"`
 }

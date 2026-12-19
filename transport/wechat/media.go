@@ -68,8 +68,9 @@ type uploadFinishResponse struct {
 // UploadMedia 实现 transport.MediaUploader：上传一份素材并返回 media_id。
 // 只在长连接模式可用。
 //
-// 配置 MediaCache 时，相同 (platform, account, sha256) 会命中上传缓存，
-// 不重复执行分片上传；缓存为 nil 时行为与旧版一致。
+// 配置 MediaCache 时，相同 (platform, account, kind, filename, sha256)
+// 会命中上传缓存；企业微信 media_id 绑定上传类型与文件名，因此不同
+// kind/filename 不复用同一缓存条目（#594）。缓存为 nil 时行为与旧版一致。
 func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (string, error) {
 	if a.ResolveMode() != ModeWS {
 		return "", fmt.Errorf("%w: wechat media upload requires ws mode", transport.ErrNotSupported)
@@ -86,20 +87,30 @@ func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (strin
 	return a.uploadMediaCached(ctx, mediaKindFromMIME(media.MIME, media.Name), media.Name, data)
 }
 
-// uploadMediaCached 在启用 MediaCache 时按内容哈希复用上传结果；否则直接上传。
+// uploadMediaCached 在启用 MediaCache 时按内容哈希与上传维度复用上传结果；
+// 否则直接上传。scope/metadata 包含 kind 与 filename，且命中时校验元数据，
+// 旧的无元数据缓存条目会按未命中重新上传。
 func (a *Adapter) uploadMediaCached(ctx context.Context, kind, filename string, data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", errors.New("wechat: empty media")
 	}
+	kind = normalizeUploadKind(kind)
+	if filename == "" {
+		filename = "file"
+	}
 	if a.cfg.MediaCache == nil {
 		return a.uploadMediaRaw(ctx, kind, filename, data)
 	}
+	scope := kind + "\x00" + filename
 	wrapper, err := mediacache.NewUploader(mediacache.UploaderConfig{
 		Store: a.cfg.MediaCache.Store,
 		Cache: a.cfg.MediaCache.Uploads,
 		Uploader: mediacache.UploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
 			return a.uploadMediaRaw(ctx, kind, filename, m.Data)
 		}),
+		CacheMeta: func(string, transport.Media) mediacache.UploadCacheMeta {
+			return mediacache.UploadCacheMeta{Scope: scope, Kind: kind, Name: filename}
+		},
 	})
 	if err != nil {
 		return "", err
@@ -108,6 +119,15 @@ func (a *Adapter) uploadMediaCached(ctx context.Context, kind, filename string, 
 		Data: data,
 		Name: filename,
 	})
+}
+
+func normalizeUploadKind(kind string) string {
+	switch kind {
+	case "image", "voice", "video", "file":
+		return kind
+	default:
+		return "file"
+	}
 }
 
 // uploadMediaRaw 执行实际的分片上传；不查询缓存，供包装器回调。
@@ -119,11 +139,8 @@ func (a *Adapter) uploadMediaRaw(ctx context.Context, kind, filename string, dat
 	if len(data) == 0 {
 		return "", errors.New("wechat: empty media")
 	}
+	kind = normalizeUploadKind(kind)
 	limit := mediaLimits[kind]
-	if limit == 0 {
-		kind = "file"
-		limit = mediaLimits[kind]
-	}
 	if int64(len(data)) > limit {
 		return "", fmt.Errorf("wechat: %s media %d bytes exceeds %d limit", kind, len(data), limit)
 	}

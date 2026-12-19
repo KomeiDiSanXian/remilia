@@ -58,6 +58,10 @@ type Adapter struct {
 	// selfID 是 get_login_info 返回的登录账号（#268），作为事件信封 self_id
 	// 缺失时的兜底；两者都未知时无法判定 @ 机器人。
 	selfID int64
+	// chatScenes 记录从入站事件/历史响应学到的 chatID -> message_scene（#545）。
+	// 裸 chatID 无法从数字本身区分群/好友，因此 GetMessage/GetHistory 对
+	// 已知会话复用学到的 scene；未知会话默认 group 保持兼容。
+	chatScenes map[string]string
 }
 
 // New 校验配置并创建适配器。
@@ -79,7 +83,12 @@ func New(cfg Config) (*Adapter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128)}, nil
+	return &Adapter{
+		cfg:        cfg,
+		client:     client,
+		events:     make(chan transport.Delivery, 128),
+		chatScenes: make(map[string]string),
+	}, nil
 }
 
 // Identity 实现 transport.Source。
@@ -426,6 +435,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Chat.ID = strconv.FormatInt(msg.PeerID, 10)
 		ev.Chat.IsGroup = msg.MessageScene == "group"
 		ev.Chat.IsDM = msg.MessageScene == "friend" || msg.MessageScene == "temp"
+		a.rememberChatScene(ev.Chat.ID, ev.Chat.IsGroup, msg.MessageScene)
 		if ev.Chat.IsGroup {
 			ev.Kind = event.KindGroupMessage
 		} else {
@@ -554,7 +564,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			}
 			msg = []map[string]any{forward}
 		} else {
-			msg = encodeSegments(withEmbeds(e.Message))
+			var err error
+			msg, err = encodeSegments(withEmbeds(e.Message))
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
 		}
 		if len(msg) == 0 && len(files) == 0 {
 			return transport.RawCommand{}, errors.New("milky: empty message")
@@ -686,7 +700,7 @@ func isDigits(s string) bool {
 	return true
 }
 
-func encodeSegments(segs []event.Segment) []map[string]any {
+func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(segs))
 	for _, s := range segs {
 		switch s.Type {
@@ -698,21 +712,106 @@ func encodeSegments(segs []event.Segment) []map[string]any {
 			out = append(out, map[string]any{"type": "mention_all", "data": map[string]any{}})
 		case event.SegmentFace:
 			out = append(out, map[string]any{"type": "face", "data": map[string]any{"face_id": s.FaceID}})
-		case event.SegmentImage:
-			out = append(out, map[string]any{"type": "image", "data": map[string]any{"resource_id": s.URL}})
-		case event.SegmentAudio:
-			out = append(out, map[string]any{"type": "record", "data": map[string]any{"resource_id": firstNonEmpty(s.URL, event.SegmentFilePath(s))}})
-		case event.SegmentVideo:
-			out = append(out, map[string]any{"type": "video", "data": map[string]any{"resource_id": firstNonEmpty(s.URL, event.SegmentFilePath(s))}})
+		case event.SegmentImage, event.SegmentAudio, event.SegmentVideo:
+			// #593：Milky 发送消息段的图片/语音/视频使用 uri（支持 http(s)://、
+			// file://、base64://），没有 resource_id 字段。本地 file_path 必须
+			// 在编码阶段读取并转成 base64://；缺失/不可读/超限直接报错，不能
+			// 静默生成空字段。
+			uri, err := mediaSegmentURI(s)
+			if err != nil {
+				return nil, err
+			}
+			segType := "image"
+			switch s.Type {
+			case event.SegmentAudio:
+				segType = "record"
+			case event.SegmentVideo:
+				segType = "video"
+			}
+			out = append(out, map[string]any{"type": segType, "data": map[string]any{"uri": uri}})
 		case event.SegmentReply:
 			out = append(out, map[string]any{"type": "reply", "data": map[string]any{"message_seq": s.ReplyToID}})
 		case event.SegmentFile:
 			// 文件必须走 upload_*_file，不能放进消息段。
 		default:
-			return nil
+			return nil, nil
 		}
 	}
-	return out
+	return out, nil
+}
+
+const milkyMaxMediaBytes int64 = 100 << 20
+
+// mediaSegmentURI 把图片/语音/视频段解析为 Milky uri。
+//
+// 本地 file_path 优先于 URL（与共享媒体约定一致），读取时按 MaxMediaBytes
+// 有界读取并拒绝目录/空文件/畸形路径；错误必须在 Encode 阶段暴露，避免空 uri
+// 被写入 outbox 后反复重试失败。
+func mediaSegmentURI(s event.Segment) (string, error) {
+	path, hasPath, err := segmentLocalFilePath(s)
+	if err != nil {
+		return "", err
+	}
+	if hasPath {
+		raw, err := readLocalMedia(path, s.Type, milkyMaxMediaBytes)
+		if err != nil {
+			return "", err
+		}
+		return milkyBase64Prefix + base64.StdEncoding.EncodeToString(raw), nil
+	}
+	if strings.TrimSpace(s.URL) != "" {
+		return s.URL, nil
+	}
+	return "", fmt.Errorf("milky: %s segment requires url or file_path", s.Type)
+}
+
+// segmentLocalFilePath 严格解析 Segment.Extra["file_path"]：区分未声明与
+// 声明了但为空/非法，后者必须返回错误而不是当作无本地文件（#593）。
+func segmentLocalFilePath(s event.Segment) (string, bool, error) {
+	raw, ok := s.Extra["file_path"]
+	if !ok {
+		return "", false, nil
+	}
+	var path string
+	if err := jsonx.Unmarshal(raw, &path); err != nil {
+		return "", true, fmt.Errorf("milky: invalid file_path in %s segment: %w", s.Type, err)
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", true, fmt.Errorf("milky: %s segment has empty file_path", s.Type)
+	}
+	if event.SegmentFilePath(s) == "" {
+		return "", true, fmt.Errorf("milky: invalid file_path in %s segment", s.Type)
+	}
+	return path, true, nil
+}
+
+func readLocalMedia(path string, kind event.SegmentType, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("milky: open local %s file %q: %w", kind, path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("milky: stat local %s file %q: %w", kind, path, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("milky: local %s path %q is a directory", kind, path)
+	}
+	if info.Mode().IsRegular() && info.Size() > maxBytes {
+		return nil, fmt.Errorf("milky: local %s file %q exceeds %d bytes", kind, path, maxBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("milky: read local %s file %q: %w", kind, path, err)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("milky: local %s file %q is empty", kind, path)
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("milky: local %s file %q exceeds %d bytes", kind, path, maxBytes)
+	}
+	return raw, nil
 }
 
 // Send 实现 transport.Sink。
@@ -944,7 +1043,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
 		Actions:       transport.CapSend | transport.CapDelete | transport.CapReact,
 		MaxTextBytes:  4500,
-		MaxMediaBytes: 100 << 20,
+		MaxMediaBytes: milkyMaxMediaBytes,
 		MediaUpload:   true,
 		// Milky 用 forward 消息段发送合并转发，没有独立 action。
 		Forward: true,

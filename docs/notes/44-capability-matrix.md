@@ -67,9 +67,9 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 
 | 适配器 | 模式 | 未声明但可编码 | 未验证 | 备注 |
 |---|---|---|---|---|
-| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
-| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
-| milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| discord | gateway | — | ack_deadline: Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；消息 Decode 设置 MentionAware 并按机器人用户 ID 标记 mention 的 IsSelf/DirectedAtBot（gateway 从 READY 学习，interactions 可用 BotUserID 配置提供）；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| discord | interactions | — | ack_deadline: Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；消息 Decode 设置 MentionAware 并按 BotUserID 标记 mention IsSelf/DirectedAtBot；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| milky | ws | — | — | Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；ActionSend 的 image/record/video 段使用官方 uri 字段（http(s):// 直接透传，本地 file_path 在 Encode 阶段读取并编码为 base64://，缺失/不可读/空/超限路径在发送前返回错误），SegmentFile 仍走 upload_*_file；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
 | onebot | forward | — | — | 正向 WS 模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
 | onebot | http_post | — | — | HTTP POST 事件模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
 | onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
@@ -81,7 +81,7 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | telegram | webhook | mute, kick | — | webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明；MediaDownload 与 polling 相同。 |
 | terminal | stdin | — | — | 本地调试终端：只有文本发送，没有平台管理接口；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
 | wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。 |
-| wechat | ws | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。 |
+| wechat | ws | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）；媒体上传缓存按 (platform, account, kind, filename, sha256) 隔离并校验 kind/name 元数据，旧的无元数据条目按未命中重新上传（#594）。 |
 
 ## 一致性断言
 

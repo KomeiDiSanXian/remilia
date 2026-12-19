@@ -176,33 +176,38 @@ v2 的 at-least-once 语义意味着崩溃窗口内可能重复回复；OneBot �
 
 ## 5. HA 模式
 
-两台及以上节点：
+两台及以上节点（完整可解析示例见 `config.example.yaml` 末尾的 node 模式块；`state` 是顶层字段，完整配置还需要上面的 `accounts[]`）：
 
 ```yaml
+state:
+  backend: redis              # node 模式必须 redis；不能留在 memory/file
+  addr: "10.0.0.20:6379"      # 必须显式且与 ha.spool.addr 一致
+
 ha:
   mode: node
   profile: strict
-  cluster_leader: true          # 需要 Cluster 插件时
+  cluster_leader: true        # 需要 Cluster 插件时
   lease:
-    backend: etcd               # 或 k8s；严格 fencing
+    backend: etcd             # 或 k8s；严格 fencing
     endpoints: ["10.0.0.10:2379"]
     username: "${ETCD_USERNAME}" # 只用于 etcd/k8s 租约，绝不会发送给 Redis
     password: "${ETCD_PASSWORD}"
-    ttl: 10s                    # ttl > 0，renew > 0 且 renew < ttl，grace >= 0 且 grace < ttl
+    ttl: 10s                  # ttl > 0，renew > 0 且 renew < ttl，grace >= 0 且 grace < ttl
     renew: 3s
     grace: 0s
   spool:
     backend: redis
-    addr: "10.0.0.20:6379"
+    addr: "10.0.0.20:6379"    # 必须显式、非回环；所有共享 Redis 地址必须与它一致
     username: "${REDIS_USERNAME}" # 所有共享 Redis 消费方统一使用这份凭据
     password: "${REDIS_PASSWORD}"
   outbox:
     backend: redis
-    addr: "10.0.0.20:6379"
-state:
-  backend: redis
-  addr: "10.0.0.20:6379"        # node 模式必须与 ha.spool.addr 一致
+    addr: "10.0.0.20:6379"    # 显式写出以匹配 ha.spool.addr / state.addr
 ```
+
+使用前把 `10.0.0.10/10.0.0.20` 与凭据换成实际值（凭据可保持 `${ENV}` 并用环境变量/`secret:` 注入），
+再执行 `remilia --config=config.v2.yaml --check`；`state.backend` 不是 `redis`、任一共享地址缺失/回环
+或不一致都会被 `--check`/启动拒绝。
 
 - node 模式下 `state.addr`、`ha.outbox.addr`、`identity.addr`（启用 redis 时）必须与
   `ha.spool.addr` 一致；显式 `ha.spool.username/password` 统一用于
@@ -264,8 +269,11 @@ state:
 ### 6.1 v1 数据导入
 
 `remilia-import` 可把 v1 permission/ACL 的 SQLite 数据导入 v2 state，也可把 v1
-messagelog SQLite 历史导入 v2 JSONL/SQLite 后端（#453）。大账号请使用 `--state-backend sqlite`
-（file 后端会随 key 数量放大写入）：
+messagelog SQLite 历史导入 v2 JSONL/SQLite 后端（#453）。大账号/推荐的 v2 运行时请使用
+`--state-backend sqlite`（file 后端会随 key 数量放大写入）；`--state-backend` 必须与
+`config.v2.yaml` 的 `state.backend` 一致，`--state-dir` 必须与该账号运行时目录一致
+（`accounts[].state_dir`，或配置了 `state.dir` 时的
+`<state.dir>/<tenant>/<platform>/<account>`）。导入到错误后端会让 v2 读不到权限/ACL：
 
 ```bash
 ./remilia-import \
@@ -280,13 +288,23 @@ messagelog SQLite 历史导入 v2 JSONL/SQLite 后端（#453）。大账号请�
 # 确认后去掉 --dry-run
 ```
 
+- `--dry-run` 与正式输出都打印目标 `state_backend`/`state_dir`；写入前会拒绝明显冲突的
+  目录（file 后端遇到已有 `state.db`，或 sqlite 后端遇到已有 file-state JSON 快照），
+  以非零退出且不产生任何 state 写入。
+- 也可以加 `--config config.v2.yaml`：importer 会按配置校验/推断 `state.backend` 与
+  `accounts[].state_dir`；显式传入不匹配的 `--state-backend`/`--state-dir` 会直接失败。
+- 若账号实际使用 `state.backend: file`，则显式传 `--state-backend file` 并指向同一
+  `state_dir`；不要混用两种后端目录。切换前后按
+  [`V2_CUTOVER_DRILL.md`](V2_CUTOVER_DRILL.md) 记录 dry-run/正式导入与 #171 证据。
+
 导入范围：`user_roles`、`user_permissions`（精确保留 `resource:action`，`{*,*}` 映射为
 `*`，不再合成 `resource:*`）、`acl_config_models` 模式与 `acl_entry_models` 名单/备注。
 内置 v1 角色会展开为 v2 可识别的权限（如 `superadmin`→`*`、
 `moderator`→chat-admin 与 v1 默认权限）。
 
-`-db` 以只读/immutable 方式打开；路径不存在、空文件或所选 `-types` 没有任何对应 v1 表时
-直接失败且不会创建新数据库或 `-wal`/`-shm` 文件。仅迁移 KV 类型时不会打开 `-db`。
+`-db` 会连同 `-wal`/`-shm`/`-journal` 只读复制到私有临时快照后读取（未 checkpoint 的 WAL
+提交可见，源文件不修改且不在源目录创建旁路文件，临时快照自动清理）；路径不存在、空文件或
+所选 `-types` 没有任何对应 v1 表时直接失败且不会创建新数据库。仅迁移 KV 类型时不会打开 `-db`。
 
 permission/role/ACL 重跑采用合并且非破坏性语义（#269）：只补充 v2 中缺失的 v1 条目，
 保留 v2 新增授权/条目以及调整过的角色定义和 `acl/mode`，已导入后在 v2 撤销/删除的条目不会
@@ -339,7 +357,8 @@ v1 的 messagelog 默认位于 `<v1 data>/db/messagelog.db`（若 v1 配置了 `
 
 - `--msglog-db` 省略时默认取 `--db` 同目录的 `messagelog.db`（或 `--v1-kv-root/db/messagelog.db`；
   若默认路径不存在且 `--db` 本身含 `message_records` 表则回退到 `--db`）；
-  源库以只读/immutable 打开，不写入 v1，也不会创建 `-wal`/`-shm`。v1 与 v2 不要同时运行同一账号。
+  源库同样复制到私有临时快照后读取，不写入 v1、不在源目录创建 `-wal`/`-shm` 且结束/失败时
+  清理临时目录。v1 与 v2 不要同时运行同一账号。
 - `--msglog-dir` 默认 `data/<tenant>/<platform>/<account>/messages`，语义与
   `plugins.messagelog.dir` 相同；`--msglog-backend`（`jsonl` 默认 / `sqlite`）必须与 v2 插件配置一致。
 - 读取 v1 的 `message_records`、`message_attachments`（旧库兼容 `attachment_records`）与

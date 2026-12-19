@@ -150,6 +150,11 @@ func runtimeServices(cancel context.CancelFunc, draining func() bool, mediaCache
 // errFlagUsage 标记命令行参数解析失败，供 main 保持与标准 flag 一致的退出码。
 var errFlagUsage = errors.New("flag usage error")
 
+// shutdownTimeout 是进程优雅停机的总预算（admin/pprof 停止、runtime drain、
+// outbox 排空与 lease 释放）。部署模板的 stop_grace_period / TimeoutStopSec
+// 必须大于该预算并留出余量，避免编排器提前 SIGKILL（#645）。
+const shutdownTimeout = 20 * time.Second
+
 func run() error {
 	return runWith(context.Background(), os.Args[1:], os.Stdout, os.Stderr)
 }

@@ -26,6 +26,7 @@ type Plugin struct {
 	store      state.Store
 	engine     *engine.Engine
 	chats      map[string]event.Chat
+	pending    map[string]chan struct{}
 	groupsOnly bool
 	maxChats   int
 }
@@ -60,7 +61,11 @@ func setup(pctx *plugin.Context) (any, error) {
 	if st == nil {
 		st = state.NewMemory()
 	}
-	p := &Plugin{store: st, engine: pctx.Engine, chats: make(map[string]event.Chat), maxChats: 200}
+	p := &Plugin{
+		store: st, engine: pctx.Engine,
+		chats: make(map[string]event.Chat), pending: make(map[string]chan struct{}),
+		maxChats: 200,
+	}
 	if raw, ok := pctx.Config["groups_only"].(bool); ok {
 		p.groupsOnly = raw
 	}
@@ -85,22 +90,47 @@ func (p *Plugin) track(c *engine.Context) error {
 	if chat.ID == "" {
 		return nil
 	}
-	p.mu.Lock()
-	if _, exists := p.chats[chat.ID]; exists {
-		p.mu.Unlock()
-		return nil
-	}
-	if len(p.chats) >= p.maxChats {
-		p.mu.Unlock()
-		return nil
-	}
-	p.chats[chat.ID] = chat
-	p.mu.Unlock()
 	raw, err := jsonx.Marshal(chatRecord{ID: chat.ID, Name: chat.Name, IsGroup: chat.IsGroup})
 	if err != nil {
 		return nil
 	}
-	return p.store.Put(c.Context(), namespace, "chat:"+chat.ID, raw)
+	ctx := c.Context()
+	for {
+		// 只在持久化成功后把会话发布到内存映射，Put 失败不占用 maxChats 名额，
+		// 下一个事件会重新尝试持久化（#579）。
+		p.mu.Lock()
+		if _, exists := p.chats[chat.ID]; exists {
+			p.mu.Unlock()
+			return nil
+		}
+		if len(p.chats)+len(p.pending) >= p.maxChats {
+			p.mu.Unlock()
+			return nil
+		}
+		if wait, inFlight := p.pending[chat.ID]; inFlight {
+			p.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		p.pending[chat.ID] = done
+		p.mu.Unlock()
+
+		putErr := p.store.Put(ctx, namespace, "chat:"+chat.ID, raw)
+
+		p.mu.Lock()
+		if putErr == nil {
+			p.chats[chat.ID] = chat
+		}
+		delete(p.pending, chat.ID)
+		close(done)
+		p.mu.Unlock()
+		return putErr
+	}
 }
 
 func (p *Plugin) registerCommand() {

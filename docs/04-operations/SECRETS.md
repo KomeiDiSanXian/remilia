@@ -27,7 +27,7 @@ secrets:
     active_key_id: "2026-12"     # 新写入使用的 key id；只有一把 key 时可省略
     keys:
       - id: "2026-12"
-        key: "base64-or-hex-32-bytes"  # 支持 16/24/32 字节原文、base64/hex 或 secret 引用
+        key: "base64-or-hex-key"   # 16/24/32 字节；支持 hex:/base64:/raw: 前缀与 secret 引用
     encrypt_state: true          # 默认 true
     encrypt_audit: true          # 默认 true
     encrypt_backups: true        # 默认 true
@@ -143,8 +143,12 @@ egress:
   整个前缀作为 AAD 认证。密钥指纹用于区分同 id 错误密钥（`ErrWrongKey`）与密文损坏
   （`ErrCorrupt`）；未知 key id 返回 `ErrUnknownKey`；scope 不匹配返回 `ErrScopeMismatch`。
 - `secret/envelope.Keyring` 持有 active key 与轮换期间保留的旧 key：新写入使用 active key，
-  旧密文用保留的旧 key 解密。`DecodeKey` 支持 base64（标准/Raw/URL）、hex（可加 `hex:`/`base64:`
-  前缀）与 16/24/32 字节原文；错误不含密钥文本。
+  旧密文用保留的旧 key 解密。`DecodeKey` 支持 16/24/32 字节密钥与大小写不敏感的显式前缀
+  `hex:`、`base64:`、`raw:`；无前缀时按确定性顺序解析：合法 hex → 合法 base64（标准/Raw/URL）
+  → 长度 16/24/32 的原文。因此 32 位 hex 按 16 字节 hex 解析，32 位 base64 字母表文本按
+  24 字节 base64 解析（字面 32 字节原文需写 `raw:`；纯 hex 文本按 base64 解析需写 `base64:`）。
+  非法格式/长度返回带 `ErrInvalidKey` 的错误且不含密钥文本；配置校验、`--check`、启动与
+  doctor 会提前拒绝非法密钥。
 - **兼容策略**：`allow_legacy_plaintext` 默认 `true`，未加密历史记录按原明文读取；新写入始终
   加密。设为 `false` 后读取历史明文返回类型化 `envelope.ErrPlaintext`。关闭 `encryption.enabled`
   时完全不包装、不改变旧行为。
@@ -179,7 +183,8 @@ egress:
 
 ## 5. `remilia doctor` 行为
 
-配置了密钥引用、provider 或加密时追加 `secrets` 检查（未配置时保持原有检查数量与输出）：
+配置了密钥引用、provider（`providers.file.dir`、`providers.vault.url/token`）或加密时追加
+`secrets` 检查；仅设置 `secrets.timeout` 不会追加，未配置时保持原有检查数量与输出：
 
 - **离线（默认）**：不发起任何外部网络请求；校验 provider 静态配置、本地 env/file 引用
   缺失/过期、加密 key id/密钥解码与 active key 就绪；外部 provider 连通性标记为 skipped 并

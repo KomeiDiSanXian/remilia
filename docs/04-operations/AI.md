@@ -46,7 +46,7 @@ plugins:
     api_version: "2023-06-01"        # 仅 anthropic：anthropic-version 头（默认 2023-06-01）
     model: "gpt-4.1-mini"
     timeout: 30s                     # 单次模型请求，默认 30s，最大 5m
-    max_tokens: 1024                 # 0 = 不发送该字段；anthropic reasoning_effort 需 > 1024
+    max_tokens: 1024                 # 0 = 不发送该字段；anthropic reasoning_effort 需严格大于 low/medium/high=1024/4096/8192 预算
     history_limit: 10                # opt-in 会话注入最近 N 条消息，0=不注入，最大 100
     history_chats: []                # 按会话 opt-in 的历史白名单（默认空=不注入）
     session:                         # 会话记忆/每会话策略/预算（#434）；默认关闭保持 opt-in
@@ -187,7 +187,7 @@ plugins:
 | `embeddings` | 否 | 是（内嵌 `/embeddings`，`EmbeddingModel`/请求 model） | 否（返回 typed unsupported） | 与 #438 独立 `EmbeddingProvider` 兼容并存 |
 | `model_listing` | 是（确定性 `echo`） | 是（GET `/models`） | 是（GET `/models`） | 结果按 ID 稳定排序 |
 | `structured_output` | 否 | 是（`response_format` text/json_object/json_schema） | 否（返回 typed unsupported） | 请求校验在发送前失败 |
-| `reasoning` | 否 | 是（`reasoning_effort` 与推理增量） | 是（extended thinking/thinking 增量） | Anthropic 预算必须小于 `max_tokens` 且有上限（`max_tokens > 1024`） |
+| `reasoning` | 否 | 是（`reasoning_effort` 与推理增量） | 是（extended thinking/thinking 增量） | Anthropic 预算（low/medium/high=1024/4096/8192）必须严格小于 `max_tokens`（配置/预算裁剪均校验） |
 
 请求特性（多模态分片、`ResponseFormat`、`Reasoning`）在不支持的 Provider 上会在
 发送任何 HTTP 请求前返回 typed error；非法 `ResponseFormat`/推理配置返回
@@ -202,11 +202,14 @@ plugins:
   `Authorization`。
 - 请求编码：多条 `system` 消息合并为顶层 `system`；`user` 内容为 text/image/document
   块（image/document 优先用瞬时字节编码 base64，只有 URL 时使用 URL source）；
-  `assistant` 文本与 `tool_use`（`input` 为规范化 JSON 对象）；`tool` 消息转为
-  `user` 的 `tool_result` 块，支持 text 与 image/document 内容，连续同角色消息合并。
+  `assistant` 内容按顺序编码带签名的 `thinking`/`redacted_thinking` 块、文本与
+  `tool_use`（`input` 为规范化 JSON 对象）；`tool` 消息转为 `user` 的 `tool_result`
+  块，支持 text 与 image/document 内容，连续同角色消息合并。
 - 流式事件解析：`message_start`、`content_block_start/delta/stop`、
   `message_delta`、`message_stop`、`ping` 与 `error`；文本/thinking/tool_use
-  `input_json_delta` 可交错到达并确定性组装，缺失 `message_stop` 或畸形 JSON 返回
+  `input_json_delta` 可交错到达并确定性组装，`thinking_delta` 聚合推理文本，
+  `signature_delta` 聚合签名并保留 `redacted_thinking` 数据块（在最终 `Delta.ThinkingBlocks`
+  返回，供工具轮原样回放），缺失 `message_stop` 或畸形 JSON 返回
   `ai.ErrStreamProtocol`；流内 `error` 事件映射为 `*ai.ProviderError`
   （`overloaded_error`/`rate_limit_error`/`api_error` 标记瞬态）。
 - 错误体 `{"type":"error","error":{"type","message"}}` 映射为 `*ai.ProviderError`
@@ -214,7 +217,8 @@ plugins:
 - 不支持的请求特性：`ResponseFormat`（structured output）、内嵌 embeddings 与
   audio 内容分片在发送请求前返回 typed unsupported；`reasoning` 通过
   `thinking: {type:"enabled", budget_tokens}` 编码（effort 映射 low/medium/high →
-  1024/4096/8192，且预算必须小于 `max_tokens`，`max_tokens` 需 > 1024）。
+  1024/4096/8192，预算必须严格小于 `max_tokens`；配置校验、`--check` 与每会话预算
+  裁剪后上限均在发送前校验，非法组合给出明确错误）。
 
 ### 2.3 多模态消息、内容分片与媒体引用
 
@@ -257,11 +261,13 @@ plugins:
   参数片段）；`reasoning_content`/`reasoning` 增量进入 `Delta.Reasoning`，非流式
   响应进入 `Message.Reasoning`。`Delta.Usage` 仍支持 usage-only 最终 chunk。
 - Anthropic 流式总是发出工具调用增量（start 的 ID/Name 与 `input_json_delta`
-  参数片段），`thinking_delta` 进入 `Delta.Reasoning`，`message_stop` 发送最终
+  参数片段），`thinking_delta` 进入 `Delta.Reasoning`，`signature_delta` 与
+  `redacted_thinking` 保留在消息模型（`Message.ThinkingBlocks` / 最终
+  `Delta.ThinkingBlocks`）供工具多轮原样回放；`message_stop` 发送最终
   完整 `ToolCalls`；中途截断/畸形 JSON 返回 `ai.ErrStreamProtocol`，不会把未完成
   的工具调用交给执行器。
-- `builtin/ai` 的流式回复仍只向平台发送累计正文快照与最终 Final；推理增量不展示到
-  平台（避免泄露内部思考），工具调用回合不发送正文分片，下一轮使用新流 ID。
+- `builtin/ai` 的流式回复仍只向平台发送累计正文快照与最终 Final；推理/签名/思考块
+  不展示到平台（避免泄露内部思考），工具调用回合不发送正文分片，下一轮使用新流 ID。
   未声明 `Stream` 能力的平台自动退化为一次非流式 `Chat` 最终消息。
 
 ### 2.5 重试、fallback 与取消
@@ -291,8 +297,11 @@ plugins:
 - API key（primary/fallback/kb embedding）、MCP 请求头（含 `Bearer`/`Basic`/`Token`
   凭据部分）在回复、错误、状态/工具列表、日志与审计中统一替换为 `[REDACTED]`；
   Provider 层自身也会在错误消息中脱敏 API key，并替换请求消息中长度 >= 8 rune 的
-  提示词正文为 `[REDACTED_PROMPT]`；错误、日志与审计不记录提示词、工具参数或原始
-  媒体字节。
+  提示词正文为 `[REDACTED_PROMPT]`；嵌入 HTTP/传输/解码错误同样脱敏 API key 与
+  输入文档/查询正文；错误、日志与审计不记录提示词、工具参数或原始媒体字节。
+- 流式正文脱敏会保留可能继续补全成配置秘密或 10 位关联码的尾部前缀（有界 holdback），
+  待安全后再发送累计快照；任何中间或最终快照都不会泄露被分片拆开的秘密/关联码前缀，
+  最终快照全量脱敏。
 - 配置层 `--check`/启动共用 `plugin.Descriptor.ValidateConfig` 语义钩子：
   `base_url` 必须 http(s)、非回环必须 https、不得包含用户信息；`openai`/`anthropic`
   必填 `model`/`api_key`，`fallback` 同样校验；`timeout`、`max_tokens`、`retry`、
@@ -421,7 +430,9 @@ handler 占用（文档化限制）。
 点击批准时 interaction Router 校验 TTL/绑定/单次消费，AI 插件重新解析工具、重新检查工具与
 命令权限，再经同一超时/并发/panic/审计管道执行，结果单独回复会话并审计 `ok`/`denied`/`error`。
 点击拒绝、过期、错用户、错会话、重放、`/ai stop` 或插件 Disable/Close 取消均不执行 handler，
-写入对应 `approval_*` 审计并返回安全提示；审批参数只保存在进程内待审批请求（终态清空），
+写入对应 `approval_*` 审计并返回安全提示。创建新审批前会自动把超过 `approval.ttl` 的
+待审批记录转为 `expired`，清空参数与基础事件并释放 64 个待审批容量（过期点击仍只审计
+`approval_expired`，不执行）；活跃待审批不受影响。审批参数只保存在进程内待审批请求（终态清空），
 不写 state/审计/日志，交互状态仅使用既有 `interaction` namespace（payload 为
 `approve`/`deny`），不新增账号数据格式。重启/重载后旧 token 记录仍存在但进程内 handler 已
 丢失，点击或过期都安全拒绝且不执行旧 handler。无 `interactions` 服务、无 emitter、令牌持久化
@@ -590,8 +601,11 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
   费用预算不足错误；费用预算与 token 预算同时生效取更严格者。
 - **结算/退还**：预留带唯一 ID 写入 `pending` 表；成功后用 provider 报告的
   `Usage`（缺失时确定性估算）原子替换预留，多退少补；失败/取消全额退还；同一
-  预留重复结算幂等。待结算预留超过 `timeout+1m`（进程崩溃/挂起）在后续预留或
-  清理时自动释放。若 provider 实际用量超过预留（异常/不遵守 MaxTokens），按预留
+  预留重复结算幂等。预留 TTL 按 provider 超时/重试/退避与工具超时上界计算（最低
+  5m），并在每个 provider/工具轮次前 `Renew` 续期；进程崩溃/挂起遗留的过期待结算
+  预留在后续预留或清理时自动释放。若预留已过期/被清理而结算迟到，`Settle` 仍按
+  实际用量封顶补记 `TokensUsed`/`CostUsed`（`Recovered=true`），不会静默丢失用量；
+  若 provider 实际用量超过预留（异常/不遵守 MaxTokens），按预留
   封顶计费并拒绝本次结果（不写入助手轮、不再超预算）且 `budget_denied` 增加。
 - 未配置任何预算/限速时完全跳过预算状态读写（echo/离线回放默认零额外写入）；
   离线回放强制 echo 仍可使用会话记忆与 `/ai stop`。并发测试证明预算/限速不会
@@ -614,8 +628,9 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
   `session_enabled`、`session_chats`、`session_messages`、`session_policies`、
   `session_budgets`、`session_corrupt_records`、`session_corrupt_policies`、
   `session_corrupt_budgets`、`session_storage_errors`、`session_resets/undos/retries/stops/summaries/commands`、
-  `budget_denied`、`rate_limited`、`model_override_rejected`、`session_cleanup_runs/deleted`、
-  `policy_updates` 等；同时通过 `plugin.MetricsRegistrar` 注册
+  `budget_denied`、`rate_limited`、`model_override_rejected`、`session_cleanup_runs`/`session_cleanup_deleted`/
+  `session_cleanup_released_pending`、`approvals_expired`、`budget_settled_after_expiry`、`policy_updates` 等；同时通过
+  `plugin.MetricsRegistrar` 注册
   `session_storage_errors`/`session_corrupt_records`/`budget_denied`/`rate_limited`/`session_commands`
   指标族。均不含密钥、提示词内容或 chat 高基数标签。
 
@@ -634,9 +649,10 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
 `stream: true` 且当前平台适配器声明 `transport.Capabilities.Stream` 时：
 
 - 每个增量通过 `engine.Context.Stream` 发送累计快照（`Seq` 递增，最终分片
-  `Final=true`）；
+  `Final=true`）；发送前先做流式安全脱敏，可能补全成配置秘密或关联码的尾部前缀
+  暂不下发，避免在分片边界泄露部分前缀；
 - 工具调用回合不发送正文分片；拿到最终回答后使用新的流 ID（`ai-<round>`）开流；
-- 推理/思考增量（`Delta.Reasoning`）不展示到平台；流式工具调用增量/最终工具调用
+- 推理/思考增量（`Delta.Reasoning`）及思考块签名不展示到平台；流式工具调用增量/最终工具调用
   按 §2.4 的 Provider 能力组装，只有完整成功且未截断的响应才进入工具循环；
 - 平台不支持流式时自动退化为一次非流式 `Chat` 普通消息，正文仍完整；
 - 即使适配器声明支持，`transport.StreamFallback` 也只会把 Final 分片发给不支持的
@@ -901,7 +917,8 @@ result, err := kb.Import(ctx, data)
 - API key（含 `kb.embedding.api_key`、`fallback.api_key`）通过 `${ENV}` 注入，不要提交
   到仓库或写进聊天；`/ai status`、`/ai kb stats` 不显示 key；回复、日志、错误与审计
   统一脱敏。Provider 错误消息还会替换请求中长度 >= 8 rune 的提示词正文为
-  `[REDACTED_PROMPT]`；错误、日志与审计默认不记录提示词、工具参数或原始媒体字节。
+  `[REDACTED_PROMPT]`；嵌入提供方的 HTTP/传输/解码错误同样脱敏 API key 与输入文档/
+  查询正文；错误、日志与审计默认不记录提示词、工具参数或原始媒体字节。
 - 嵌入提供方、OpenAI/Anthropic provider 与 fallback provider 都是外部信任边界：
   `base_url` 非回环地址必须 `https`、不得携带用户信息，默认客户端拒绝跨主机/降级
   重定向；密钥只发送到配置的兼容端点（Anthropic 使用 `x-api-key`）。

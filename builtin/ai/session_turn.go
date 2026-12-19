@@ -28,6 +28,7 @@ type turnOutcome struct {
 	stopped      bool
 	maxRounds    bool
 	providerErr  error
+	budgetErr    error
 }
 
 func (p *Plugin) handleChatRequest(c *engine.Context, prompt string, parts []coreai.ContentPart) error {
@@ -115,12 +116,8 @@ func (p *Plugin) runChatTurn(c *engine.Context, chatID string, policy ChatPolicy
 	var reservation *BudgetReservation
 	if p.budgets != nil {
 		promptTokens := estimateRequestTokens(req)
-		ttl := p.timeout + time.Minute
-		if p.timeout <= 0 {
-			ttl = defaultReservationTTL
-		}
 		var rerr error
-		reservation, rerr = p.budgets.Reserve(runCtx, chatID, runID, policy, promptTokens, req.MaxTokens, p.sessionCfg.costPer1KTokens, p.nowTime(), ttl)
+		reservation, rerr = p.budgets.Reserve(runCtx, chatID, runID, policy, promptTokens, req.MaxTokens, p.sessionCfg.costPer1KTokens, p.nowTime(), p.reservationProviderTTL())
 		if rerr != nil {
 			if errors.Is(rerr, context.Canceled) && runCtx.Err() != nil {
 				return "stopped", p.replyText(c, "已停止当前回复。")
@@ -132,6 +129,16 @@ func (p *Plugin) runChatTurn(c *engine.Context, chatID string, policy ChatPolicy
 		}
 	}
 	settleCtx := context.WithoutCancel(runCtx)
+	if reservation != nil && req.Reasoning != nil && p.providerName == providerAnthropic {
+		budget := coreai.AnthropicReasoningBudget(req.Reasoning.Effort, req.Reasoning.BudgetTokens)
+		if req.MaxTokens <= budget {
+			if _, rerr := reservation.Release(settleCtx); rerr != nil {
+				p.handleBudgetSettleError(rerr)
+			}
+			p.metrics.budgetDenied.Add(1)
+			return "budget_denied", p.replyText(c, fmt.Sprintf("预算不足：当前可用 token 上限 %d 无法满足推理预算 %d（需要 max_tokens > %d）。", req.MaxTokens, budget, budget))
+		}
+	}
 	settleFailed := func() {
 		if reservation != nil {
 			if _, err := reservation.Release(settleCtx); err != nil {
@@ -167,7 +174,11 @@ func (p *Plugin) runChatTurn(c *engine.Context, chatID string, policy ChatPolicy
 		})
 	}
 
-	outcome := p.runProviderLoop(runCtx, c, req, chatID, policy, runID)
+	outcome := p.runProviderLoop(runCtx, c, req, chatID, policy, runID, reservation)
+	if outcome.budgetErr != nil {
+		settleFailed()
+		return p.replyReservationError(c, outcome.budgetErr)
+	}
 	if outcome.stopped || runCtx.Err() != nil {
 		settleFailed()
 		p.metrics.stops.Add(1)
@@ -190,6 +201,9 @@ func (p *Plugin) runChatTurn(c *engine.Context, chatID string, policy ChatPolicy
 		if serr != nil {
 			p.handleBudgetSettleError(serr)
 		}
+	}
+	if settlement.Recovered {
+		p.metrics.budgetSettledExpired.Add(1)
 	}
 	if settlement.Overrun {
 		p.metrics.budgetDenied.Add(1)
@@ -219,6 +233,53 @@ func (p *Plugin) handleBudgetSettleError(err error) {
 	}
 	p.metrics.storageErrors.Add(1)
 	p.logBounded("budget_storage", "ai: budget settlement failed; will expire", "operation", "budget_settle")
+}
+
+func (p *Plugin) replyReservationError(c *engine.Context, err error) (string, error) {
+	if errors.Is(err, ErrBudgetReservationExpired) {
+		p.metrics.budgetDenied.Add(1)
+		return "budget_denied", p.replyText(c, "会话预算预留已过期，本次请求已取消，请重试。")
+	}
+	p.handleBudgetSettleError(err)
+	return "budget_storage", p.replyText(c, "会话预算存储暂时不可用，请稍后重试。")
+}
+
+// reservationProviderTTL 覆盖单次 provider 调用的超时+重试退避上界；多轮/工具
+// 循环会在每轮操作前 Renew 延长，崩溃进程的遗留预留仍有界过期。
+func (p *Plugin) reservationProviderTTL() time.Duration {
+	timeout := p.timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	attempts := p.retry.maxAttempts
+	if attempts <= 0 {
+		attempts = defaultRetryMaxAttempts
+	}
+	if attempts > maxRetryAttempts {
+		attempts = maxRetryAttempts
+	}
+	maxDelay := p.retry.maxDelay
+	if maxDelay <= 0 {
+		maxDelay = defaultRetryMaxDelay
+	}
+	maxRetryAfter := p.retry.maxRetryAfter
+	if maxRetryAfter <= 0 {
+		maxRetryAfter = defaultRetryMaxRetryAfter
+	}
+	wait := max(maxDelay, maxRetryAfter)
+	ttl := time.Duration(attempts)*timeout + time.Duration(attempts)*wait + time.Minute
+	return max(ttl, defaultReservationTTL)
+}
+
+func (p *Plugin) reservationToolTTL() time.Duration {
+	timeout := p.toolTimeout
+	if timeout <= 0 {
+		timeout = defaultToolTimeout
+	}
+	if timeout > maxToolTimeout {
+		timeout = maxToolTimeout
+	}
+	return max(timeout+time.Minute, defaultReservationTTL)
 }
 
 func (p *Plugin) replyReserveError(c *engine.Context, err error) (string, error) {
@@ -316,7 +377,7 @@ func toolResultSessionText(content string, parts []coreai.ContentPart) string {
 	return strings.Join(texts, "\n")
 }
 
-func (p *Plugin) runProviderLoop(ctx context.Context, c *engine.Context, req coreai.Request, chatID string, policy ChatPolicy, runID string) turnOutcome {
+func (p *Plugin) runProviderLoop(ctx context.Context, c *engine.Context, req coreai.Request, chatID string, policy ChatPolicy, runID string, reservation *BudgetReservation) turnOutcome {
 	authorizer := coreai.AuthorizerFunc(func(authCtx context.Context, permission string) bool {
 		if p.engine == nil {
 			return false
@@ -336,6 +397,20 @@ func (p *Plugin) runProviderLoop(ctx context.Context, c *engine.Context, req cor
 			}
 			outcome.providerErr = err
 			return outcome
+		}
+		if reservation != nil {
+			if err := reservation.Renew(ctx, p.reservationProviderTTL()); err != nil {
+				if ctx.Err() != nil {
+					if errors.Is(ctx.Err(), context.Canceled) {
+						outcome.stopped = true
+						return outcome
+					}
+					outcome.providerErr = ctx.Err()
+					return outcome
+				}
+				outcome.budgetErr = err
+				return outcome
+			}
 		}
 		resp, err := p.complete(ctx, c, req, fmt.Sprintf("ai-%d", round))
 		if err != nil {
@@ -363,11 +438,14 @@ func (p *Plugin) runProviderLoop(ctx context.Context, c *engine.Context, req cor
 			outcome.maxRounds = true
 			return outcome
 		}
-		req.Messages = append(req.Messages, coreai.Message{
-			Role:      coreai.RoleAssistant,
-			Content:   resp.Message.Content,
-			ToolCalls: append([]coreai.ToolCall(nil), resp.Message.ToolCalls...),
-		})
+		assistantMessage := coreai.Message{
+			Role:           coreai.RoleAssistant,
+			Content:        resp.Message.Content,
+			Reasoning:      resp.Message.Reasoning,
+			ToolCalls:      append([]coreai.ToolCall(nil), resp.Message.ToolCalls...),
+			ThinkingBlocks: append([]coreai.ThinkingBlock(nil), resp.Message.ThinkingBlocks...),
+		}
+		req.Messages = append(req.Messages, assistantMessage)
 		if content := strings.TrimSpace(p.redact(resp.Message.Content)); content != "" {
 			appendEntry(SessionEntry{
 				ID:      fmt.Sprintf("%s:round:%d:assistant", runID, round),
@@ -396,6 +474,21 @@ func (p *Plugin) runProviderLoop(ctx context.Context, c *engine.Context, req cor
 					Content:    "超过单轮工具调用上限，未执行。",
 				})
 				continue
+			}
+			if reservation != nil {
+				if err := reservation.Renew(ctx, p.reservationToolTTL()); err != nil {
+					outcome.entries = nil
+					if ctx.Err() != nil {
+						if errors.Is(ctx.Err(), context.Canceled) {
+							outcome.stopped = true
+							return outcome
+						}
+						outcome.providerErr = ctx.Err()
+						return outcome
+					}
+					outcome.budgetErr = err
+					return outcome
+				}
 			}
 			toolOutcome := p.runToolCall(ctx, c, call, authorizer)
 			content := p.redact(toolOutcome.Content)

@@ -10,10 +10,13 @@ go run ./cmd/remilia-import \
   -db=/srv/v1/data/db/bot.db \
   -v1-kv-root=/srv/v1/data \
   -state-dir=/srv/v2/data/t/p/a/state \
+  -state-backend=sqlite \
   -dry-run
 ```
 
-去掉 `-dry-run` 才会真正写入。迁移前请先停止 v1 bot，并备份 v1 `data/` 与 v2 state / messages 目录。
+`-state-backend` 必须与 v2 配置的 `state.backend` 一致（推荐持久化用 `sqlite`；若
+运行时是 `file` 则显式传 `-state-backend=file`）。去掉 `-dry-run` 才会真正写入。
+迁移前请先停止 v1 bot，并备份 v1 `data/` 与 v2 state / messages 目录。
 v1 的 SQLite 默认位于 `<v1 data>/db/bot.db`，messagelog 位于 `<v1 data>/db/messagelog.db`
 （各插件的 LevelDB 位于 `<v1 data>/welcome` 等目录）。
 
@@ -35,8 +38,9 @@ go run ./cmd/remilia-import \
 | --- | --- | --- |
 | `-account` | 必填 | 账号 `tenant/platform/account`；决定 v2 state 的作用域 |
 | `-db` | `data/bot.db` | v1 permission/ACL 的 SQLite 数据库（v1 默认在 `<v1 data>/db/bot.db`） |
-| `-state-dir` | `data/<tenant>/<platform>/<account>/state` | v2 state 目录 |
-| `-state-backend` | `file` | `file` 或 `sqlite` |
+| `-state-dir` | `data/<tenant>/<platform>/<account>/state` | v2 state 目录；必须与运行时账号 `state_dir`（或配置 `state.dir` 时的 `<state.dir>/<tenant>/<platform>/<account>`）一致 |
+| `-state-backend` | `file` | `file` 或 `sqlite`；必须与运行时 `state.backend` 一致（推荐 sqlite；显式传入或配合 `-config`） |
+| `-config` | 空 | 可选 v2 配置文件路径；按 `state.backend` 与账号 `state_dir` 推断/校验 `-state-backend`、`-state-dir`，不匹配时非零退出 |
 | `-roles` | 空 | v2 自定义角色定义文件（JSON/YAML），用于接管 v1 自定义角色 |
 | `-role-level` | 空 | 可重复的 `name=level`，覆盖/补充 `-roles` |
 | `-v1-kv-root` | 空 | v1 插件数据根目录，工具会读取 `<root>/welcome`、`<root>/customcommands`、`<root>/autoresponder` |
@@ -50,9 +54,11 @@ go run ./cmd/remilia-import \
 | `-dry-run` | `false` | 只读打开现有 v2 state，逐项打印 `add`/`remove`/`skip`/`overwrite` 决策与汇总计数；选择 messagelog 时只读 v1 源并打印映射计划/字段报告，不打开/创建目标目录、`messages.db` 或 state 文件/目录 |
 | `-force` | `false` | v2 已有不同值时以 v1 为准覆盖（仅影响 welcome/customcommands/autoresponder；dry-run 同样显示 `overwrite` 决策，permission/acl 与 messagelog 不受影响） |
 
-`-db` 指定的 v1 SQLite 必须以只读/immutable 方式存在且非空：路径不存在、0 字节文件、
-或所选 `-types` 没有任何对应 v1 表时直接失败并给出可操作错误，导入器不会通过
-`sql.Open` 创建新的空数据库，也不会创建 `-wal`/`-shm` 等新文件。仅迁移 KV 数据
+`-db` 指定的 v1 SQLite 必须存在、非空且是数据库文件：导入器把主库与
+`-wal`/`-shm`/`-journal` 旁路文件只读复制到唯一私有临时目录，再以读写模式打开副本，
+使未 checkpoint 的 WAL 提交/热 journal 可被正确读取，同时绝不修改 v1 源文件或在源目录
+创建旁路文件；临时快照在结束或失败时清理。路径不存在、0 字节文件、或所选 `-types`
+没有任何对应 v1 表时直接失败并给出可操作错误，不会创建新的空数据库。仅迁移 KV 数据
 （如 `-types welcome`）时不会打开或检查 `-db`。
 
 `-v1-kv-root` 本身不存在或不是目录会直接报错；根目录存在、某个插件子目录缺失按“该插件从未
@@ -63,6 +69,21 @@ go run ./cmd/remilia-import \
 `-types messagelog` 只读取 `-msglog-db` 指定的 v1 messagelog SQLite，不打开 v1 permission
 `-db` 也不读取 LevelDB/state；`-msglog-db` 显式指定但文件不存在、为空或不是 SQLite 直接报错，
 `-types=all` 且未显式指定时缺失默认路径按“该插件从未使用”报告空数据。
+
+## state 后端与目标目录匹配（#647）
+
+v2 持久化推荐 `state.backend: sqlite`，此时运行时读取 `<state_dir>/state.db`；写入 file
+后端的 JSON 快照不会被 sqlite 运行时读取。因此导入时：
+
+- 显式传 `--state-backend sqlite`（或运行时确实为 file 时显式传 `--state-backend file`），
+  并让 `--state-dir` 对应配置里的账号 `state_dir`（或 `<state.dir>/<tenant>/<platform>/<account>`）。
+- 可追加 `--config config.v2.yaml`：未显式指定 flags 时按配置推断后端与目录；显式值不一致、
+  `state.backend` 为 memory/redis 或账号未配置时会直接失败。
+- 写入前只读检查目录：`file` 目标目录已有 `state.db`（或 `-wal`/`-shm`），或 `sqlite`
+  目标目录已有 file-state JSON 快照时，以非零退出拒绝导入，不创建/修改任何 state 文件；
+  `--dry-run` 同样执行这些检查并打印 `state_backend=<...> state_dir=<...>` / `dry-run: state backend=... dir=...`。
+- `-dry-run` 与实际导入摘要都包含 `state_backend` 字段；默认值 `file` 仅为向后兼容保留，
+  推荐配置（sqlite）请始终显式选择 sqlite 或用 `-config`。
 
 ## 导入范围
 
@@ -103,8 +124,9 @@ message:delete,message:pin,user:mute,user:kick,command:use`。
 
 v1 messagelog 默认在 `<v1 data>/db/messagelog.db`，包含 `message_records`、
 `message_attachments`（旧库/测试夹具兼容 `attachment_records`）与 `message_mentions` 表。
-导入器以只读/immutable 方式打开 v1 数据库（不写入 v1，也不创建 `-wal`/`-shm`），流式分批
-写入 v2 的 JSONL 日文件或 SQLite `messages.db`。
+导入器把 v1 数据库连同 `-wal`/`-shm`/`-journal` 只读复制到私有临时快照并在副本上
+以读写模式读取（可见未 checkpoint 的 WAL 提交，不写入 v1，也不在源目录创建
+`-wal`/`-shm`，结束/失败时清理临时目录），流式分批写入 v2 的 JSONL 日文件或 SQLite `messages.db`。
 
 | v1 字段/表 | v2 messagelog | 说明 |
 | --- | --- | --- |
@@ -206,7 +228,7 @@ v1 在 `<v1 data>/autoresponder` 的 LevelDB 键 `state` 中保存
 每个类型输出一行汇总，并逐条列出 `unmapped`/`skipped`/`conflict` 原因：
 
 ```text
-account=t/p/a types=permission,acl,welcome,customcommands,autoresponder users=1 acl_mode=blacklist acl_users=1 acl_unmapped=0
+account=t/p/a types=permission,acl,welcome,customcommands,autoresponder state_backend=sqlite state_dir=/srv/v2/data/t/p/a/state users=1 acl_mode=blacklist acl_users=1 acl_unmapped=0
 role report: custom=0 mapped=0 unmapped=0
 type=welcome total=2 mapped=2 unmapped=0 skipped=0
   source: /srv/v1/data/welcome
@@ -214,11 +236,12 @@ type=customcommands total=1 mapped=1 unmapped=0 skipped=0
 type=autoresponder total=1 mapped=1 unmapped=0 skipped=0
 type=job total=1 mapped=0 unmapped=1 skipped=0
   unmapped: v1 的定时任务/后台作业在配置与插件代码中注册……
-imported permissions=1 role_users=0 acl_users=1 acl_mode=blacklist welcome=2 customcommands=1 autoresponder=1 messagelog=0 msglog_backend=jsonl msglog_dir=data/t/p/a/messages state=/srv/v2/data/t/p/a/state
+imported permissions=1 role_users=0 acl_users=1 acl_mode=blacklist welcome=2 customcommands=1 autoresponder=1 messagelog=0 msglog_backend=jsonl msglog_dir=data/t/p/a/messages state_backend=sqlite state=/srv/v2/data/t/p/a/state
 ```
 
 `-dry-run` 除了打印 legacy 计划写入的 `namespace/key/value`（`plan:` 行），还会只读读取
-现有 v2 state 并逐项打印差异决策，最后打印 `dry-run: no state written`：
+现有 v2 state 并逐项打印差异决策，最后打印 `dry-run: state backend=<...> dir=<...>` 与
+`dry-run: no state written`：
 
 ```text
 type=welcome total=2 mapped=2 unmapped=0 skipped=0
@@ -233,6 +256,7 @@ decision: add namespace=acl key=user:u2 item=u2 reason=missing-in-v2
 decision: skip namespace=acl key=mode item=blacklist reason=existing-v2-mode-preserved
 decision: skip namespace=welcome key=global:welcome item=__global__ reason=conflict-keep-v2
 decisions: add=2 remove=0 skip=4 overwrite=0 preserved=1
+dry-run: state backend=file dir=data/t/p/a/state
 dry-run: no state written
 ```
 
@@ -240,9 +264,9 @@ dry-run: no state written
 相同、v2 已有、曾导入后在 v2 撤销/删除（不复活）、保留 v2-only 数据或冲突保留 v2；`overwrite`
 仅在 `-dry-run -force` 遇到 legacy 冲突时表示将以 v1 覆盖 v2；permission/role/ACL 合并从不删除
 v2 数据，所以汇总里的 `remove=` 恒为 0。`preserved=` 统计因保留 v2-only 数据而跳过的条目
-（同时计入 `skip`）。`-dry-run` 对 `file` 和 `sqlite` 后端都只读加载现有 state：不会创建
-`-state-dir`、目录、锁文件、`state.db`/`-wal`/`-shm` 或修改任何现有文件；已有 state 损坏或不可读
-时直接报错且不写入。
+（同时计入 `skip`）。对于已有 v2 state 目录，`-dry-run` 对 `file` 和 `sqlite` 后端都只读加载现有 state：不会创建
+`-state-dir`、目录、锁文件、`state.db`/`-wal`/`-shm` 或修改任何现有文件；已有 state 损坏或不可读、
+或目标目录检测到另一后端的文件（`state.db` 与 file-state JSON 冲突）时直接报错且不写入。
 
 `mapped` 是成功映射的记录数；`welcome`/`customcommands`/`autoresponder` 的最终计数是实际写入的
 记录数（同一条 welcome 记录可能对应多个 state key）。`messagelog` 报告的 `mapped` 是本次实际新写入
@@ -268,7 +292,9 @@ remilia-import: v1 数据中有 3 条无法映射（customcommands=1 autorespond
   角色定义/分配与 ACL 条目；v2 已有数据（包括 v2 新增的授权/角色/ACL 条目和调整过的角色定义、
   `acl/mode`）全部保留；v2 中撤销的 v1 授权或删除的 v1 条目不会在重跑时复活。导入器在
   `permission-import` namespace 记录历史导入清单（不参与插件加载），用来区分“首次缺失”与
-  “曾在 v2 撤销/删除”。各状态条目互不删除，`remove=0`。
+  “曾在 v2 撤销/删除”。各状态条目互不删除，`remove=0`。写入阶段失败或被 SIGINT/取消中断时，
+  回滚使用脱离取消信号的有界上下文恢复已写 key；若回滚仍失败，错误会明确列出未完成的
+  `rollback <namespace>/<key>` 与部分导入状态并以非零退出码结束，修复原因后可幂等重跑。
 - **ACL 模式一致性（#347）**：现有 v2 `acl/mode` 与 v1 模式不同时导入直接失败（`acl mode mismatch`），
   不合并任何条目；汇总与 `-dry-run` 中的 `acl_mode=` 始终显示实际生效的 v2 模式。
 - **messagelog 按 `event_id` 幂等（#453）**：重复导入不会新增重复记录/附件；JSONL 按 UTC 日文件、
@@ -291,8 +317,9 @@ remilia-import: v1 数据中有 3 条无法映射（customcommands=1 autorespond
 
 - `welcome`/`customcommands`/`autoresponder` 都用 `leveldb.OpenFile(path, &opt.Options{ReadOnly: true})`
   打开，读取键 `state` 后立即关闭；只读打开不会写入、压缩或修改 v1 数据文件。
-- `-msglog-db` 以 `mode=ro&immutable=1` 打开 v1 messagelog SQLite，只读且不创建
-  `-wal`/`-shm` 等旁路文件；仍请先停止 v1 bot，且不要让 v1 与 v2 同时运行同一账号。
+- `-msglog-db` 同样复制主库与 `-wal`/`-shm`/`-journal` 到私有临时快照后读取，源文件
+  只读且不创建 `-wal`/`-shm` 等旁路文件，临时目录结束后清理；仍请先停止 v1 bot，
+  且不要让 v1 与 v2 同时运行同一账号。
 - goleveldb 仍会短暂持有目录锁，因此迁移期间必须先停止 v1 bot。
 - `-v1-kv-root` 应指向 v1 的 `data/` 根目录（其下就是各插件的 LevelDB 目录）；不要把
   `-state-dir`/`-msglog-dir` 指到 v1 的 `data/` 下，二者必须分离。

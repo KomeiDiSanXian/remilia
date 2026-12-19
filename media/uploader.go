@@ -8,6 +8,16 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
+// UploadCacheMeta 是适配器自定义的上传缓存维度与条目元数据（#594）。
+//
+// Scope 区分同一内容在不同平台类型/文件名下的缓存后缀；Kind/Name 写入
+// UploadEntry 元数据，命中时逐项校验，旧条目缺失元数据视为未命中。
+type UploadCacheMeta struct {
+	Scope string
+	Kind  string
+	Name  string
+}
+
 // Uploader 在 transport.MediaUploader 之上增加内容寻址缓存与上传结果缓存。
 //
 // 平台适配器仍然实现自己的 UploadMedia；调用方只需把适配器包一层：
@@ -15,13 +25,14 @@ import (
 //	up := media.NewUploader(media.UploaderConfig{Store: store, Cache: cache, Uploader: adapter})
 //	id, err := up.Upload(ctx, platform, account, transport.Media{Hash: hash})
 //
-// 相同 (platform, account, sha256) 只会调用一次适配器；跨平台转发时可以用
-// Hash 从 Store 取回字节，不再依赖可能已经过期的平台 URL。
+// 默认按 (platform, account, sha256) 复用上传结果；平台 media_id 还绑定其他
+// 维度时通过 UploaderConfig.CacheMeta 声明作用域，不同维度互不复用。
 type Uploader struct {
-	Store    Store
-	Cache    *UploadCache
-	Uploader transport.MediaUploader
-	Fetcher  *Fetcher
+	Store     Store
+	Cache     *UploadCache
+	Uploader  transport.MediaUploader
+	Fetcher   *Fetcher
+	CacheMeta func(hash string, m transport.Media) UploadCacheMeta
 }
 
 // UploaderFunc 让函数满足 transport.MediaUploader。
@@ -48,6 +59,9 @@ type UploaderConfig struct {
 	Uploader transport.MediaUploader
 	// Fetcher 覆盖 URL 下载器；nil 时按 Store 创建。
 	Fetcher *Fetcher
+	// CacheMeta 返回平台自定义的缓存作用域/元数据（#594）；nil 时沿用
+	// (platform, account, sha256) 键，兼容其他平台旧缓存。
+	CacheMeta func(hash string, m transport.Media) UploadCacheMeta
 }
 
 // NewUploader 创建上传包装器。
@@ -59,10 +73,11 @@ func NewUploader(cfg UploaderConfig) (*Uploader, error) {
 		return nil, errors.New("media: uploader requires a store or upload cache")
 	}
 	return &Uploader{
-		Store:    cfg.Store,
-		Cache:    cfg.Cache,
-		Uploader: cfg.Uploader,
-		Fetcher:  cfg.Fetcher,
+		Store:     cfg.Store,
+		Cache:     cfg.Cache,
+		Uploader:  cfg.Uploader,
+		Fetcher:   cfg.Fetcher,
+		CacheMeta: cfg.CacheMeta,
 	}, nil
 }
 
@@ -106,7 +121,7 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 		if err != nil {
 			return "", err
 		}
-		if value, ok := u.cachedValue(ctx, platform, account, normalized); ok {
+		if value, ok := u.cachedValue(ctx, platform, account, normalized, u.cacheMeta(normalized, m)); ok {
 			return value, nil
 		}
 	}
@@ -114,7 +129,16 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 	if err != nil {
 		return "", err
 	}
-	if value, ok := u.cachedValue(ctx, platform, account, hash); ok {
+	uploadMedia := transport.Media{
+		Data: data,
+		URL:  m.URL,
+		MIME: m.MIME,
+		Name: m.Name,
+		Size: int64(len(data)),
+		Hash: hash,
+	}
+	meta := u.cacheMeta(hash, uploadMedia)
+	if value, ok := u.cachedValue(ctx, platform, account, hash, meta); ok {
 		return value, nil
 	}
 	if data == nil && u.Store != nil {
@@ -126,14 +150,9 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 	if data == nil {
 		return "", fmt.Errorf("media: no bytes for %s", hash)
 	}
-	out, err := u.Uploader.UploadMedia(ctx, transport.Media{
-		Data: data,
-		URL:  m.URL,
-		MIME: m.MIME,
-		Name: m.Name,
-		Size: int64(len(data)),
-		Hash: hash,
-	})
+	uploadMedia.Data = data
+	uploadMedia.Size = int64(len(data))
+	out, err := u.Uploader.UploadMedia(ctx, uploadMedia)
 	if err != nil {
 		return "", err
 	}
@@ -142,18 +161,35 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 	}
 	if u.Cache != nil {
 		// 缓存写失败只影响下次是否重复上传，不影响本次发送。
-		_ = u.Cache.RememberContext(ctx, platform, account, hash, out)
+		entry := UploadEntry{Kind: meta.Kind, Name: meta.Name}
+		if isHTTPURL(out) {
+			entry.URL = out
+		} else {
+			entry.MediaID = out
+		}
+		_ = u.Cache.RememberEntryScopedContext(ctx, platform, account, hash, meta.Scope, entry)
 	}
 	return out, nil
 }
 
-// cachedValue 查询上传缓存中可直接发送的 media_id/URL；哈希非法或未命中返回 false。
-func (u *Uploader) cachedValue(ctx context.Context, platform, account, hash string) (string, bool) {
+func (u *Uploader) cacheMeta(hash string, m transport.Media) UploadCacheMeta {
+	if u == nil || u.CacheMeta == nil {
+		return UploadCacheMeta{}
+	}
+	return u.CacheMeta(hash, m)
+}
+
+// cachedValue 查询上传缓存中可直接发送的 media_id/URL；哈希非法、未命中或
+// 适配器元数据不匹配返回 false（旧条目无元数据时必须重新上传，#594）。
+func (u *Uploader) cachedValue(ctx context.Context, platform, account, hash string, meta UploadCacheMeta) (string, bool) {
 	if u == nil || u.Cache == nil || hash == "" {
 		return "", false
 	}
-	entry, ok := u.Cache.LookupContext(ctx, platform, account, hash)
+	entry, ok := u.Cache.LookupScopedContext(ctx, platform, account, hash, meta.Scope)
 	if !ok {
+		return "", false
+	}
+	if (meta.Kind != "" || meta.Name != "") && (entry.Kind != meta.Kind || entry.Name != meta.Name) {
 		return "", false
 	}
 	value := entry.Value()

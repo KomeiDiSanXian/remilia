@@ -51,6 +51,8 @@ var (
 	ErrRateLimited = errors.New("ai: conversation rate limit exceeded")
 	// ErrBudgetBusy 表示该会话并发预留过多（有界保护）。
 	ErrBudgetBusy = errors.New("ai: too many concurrent reservations for chat")
+	// ErrBudgetReservationExpired 表示预留已过期/被清理，无法继续续期。
+	ErrBudgetReservationExpired = errors.New("ai: budget reservation expired")
 )
 
 // ChatPolicy 是每个 chat 的持久化会话策略（#434）。
@@ -462,7 +464,9 @@ type BudgetSettlement struct {
 	ChargedTokens int64
 	ChargedCost   float64
 	Overrun       bool
-	Snapshot      BudgetSnapshot
+	// Recovered 表示预留已过期/被清理，Settle 仍按实际用量补记到账本。
+	Recovered bool
+	Snapshot  BudgetSnapshot
 }
 
 // BudgetStoreConfig 配置 BudgetStore。
@@ -858,8 +862,38 @@ func (r *BudgetReservation) Settle(ctx context.Context, actualTokens int64, actu
 		}
 		pending, exists := rec.Pending[r.ID]
 		if !exists {
+			// 预留可能已被过期清理/后续预留释放；仍按实际用量补记，不能丢失已发生的
+			// 用量（Settle/Release 幂等由 r.settled 保障）。
+			rec.TokensUsed += chargedTokens
+			rec.CostUsed += chargedCost
+			if rec.TokensUsed < 0 {
+				rec.TokensUsed = 0
+			}
+			if rec.CostUsed < 0 {
+				rec.CostUsed = 0
+			}
+			rec.Revision++
+			rec.UpdatedAt = store.nowTime()
+			encoded, merr := jsonx.Marshal(rec)
+			if merr != nil {
+				return BudgetSettlement{}, fmt.Errorf("%w: encode failed", ErrBudgetStorage)
+			}
+			ok, cerr := store.store.CAS(ctx, store.namespace, key, state.CloneValue(raw), encoded)
+			if cerr != nil {
+				return BudgetSettlement{}, storageError(ErrBudgetStorage, cerr)
+			}
+			if !ok {
+				runtime.Gosched()
+				continue
+			}
 			r.settled = true
-			r.result = BudgetSettlement{ChargedTokens: chargedTokens, ChargedCost: chargedCost, Overrun: overrun, Snapshot: rec.snapshot(normalized)}
+			r.result = BudgetSettlement{
+				ChargedTokens: chargedTokens,
+				ChargedCost:   chargedCost,
+				Overrun:       overrun,
+				Recovered:     true,
+				Snapshot:      rec.snapshot(normalized),
+			}
 			return r.result, nil
 		}
 		delete(rec.Pending, r.ID)
@@ -900,6 +934,69 @@ func (r *BudgetReservation) Settle(ctx context.Context, actualTokens int64, actu
 // Release 全额退还预留（失败/取消路径）。
 func (r *BudgetReservation) Release(ctx context.Context) (BudgetSettlement, error) {
 	return r.Settle(ctx, 0, 0)
+}
+
+// Renew 在活跃多轮/重试请求继续执行前延长预留过期时间，避免保留清理把仍在
+// 使用的预留当作崩溃残留释放；预留已被释放/清理时返回 ErrBudgetReservationExpired。
+func (r *BudgetReservation) Renew(ctx context.Context, ttl time.Duration) error {
+	if r == nil || r.store == nil || r.noop || !r.tracked {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = defaultReservationTTL
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.settled {
+		return ErrBudgetReservationExpired
+	}
+	store := r.store
+	key, normalized, err := store.key(r.ChatID)
+	if err != nil {
+		return err
+	}
+	for range maxBudgetCASAttempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		raw, found, rerr := store.rawGet(ctx, key)
+		if rerr != nil {
+			return rerr
+		}
+		if !found {
+			return ErrBudgetReservationExpired
+		}
+		rec, derr := store.decode(normalized, raw)
+		if derr != nil {
+			return derr
+		}
+		pending, exists := rec.Pending[r.ID]
+		if !exists {
+			return ErrBudgetReservationExpired
+		}
+		now := store.nowTime()
+		pending.ExpiresAt = now.Add(ttl)
+		rec.Pending[r.ID] = pending
+		rec.Revision++
+		rec.UpdatedAt = now
+		encoded, merr := jsonx.Marshal(rec)
+		if merr != nil {
+			return fmt.Errorf("%w: encode failed", ErrBudgetStorage)
+		}
+		if len(encoded) > budgetRecordMaxBytes {
+			return fmt.Errorf("%w: record too large", ErrBudgetStorage)
+		}
+		ok, cerr := store.store.CAS(ctx, store.namespace, key, state.CloneValue(raw), encoded)
+		if cerr != nil {
+			return storageError(ErrBudgetStorage, cerr)
+		}
+		if !ok {
+			runtime.Gosched()
+			continue
+		}
+		return nil
+	}
+	return ErrBudgetConflict
 }
 
 // Snapshot 读取某会话的预算/限速状态；无记录返回零值快照。
@@ -999,13 +1096,14 @@ func (s *BudgetStore) Cleanup(ctx context.Context, now time.Time, retention time
 			continue
 		}
 		changed := false
+		released := 0
 		for pendingID, pending := range rec.Pending {
 			if !pending.ExpiresAt.IsZero() && !now.Before(pending.ExpiresAt) {
 				rec.TokensUsed -= pending.Tokens
 				rec.CostUsed -= pending.Cost
 				delete(rec.Pending, pendingID)
 				changed = true
-				out.ReleasedPending++
+				released++
 			}
 		}
 		if rec.TokensUsed < 0 {
@@ -1028,6 +1126,7 @@ func (s *BudgetStore) Cleanup(ctx context.Context, now time.Time, retention time
 			if !ok {
 				continue
 			}
+			out.ReleasedPending += released
 			item.Value = encoded
 		}
 		if retention > 0 && len(rec.Pending) == 0 && !rec.UpdatedAt.IsZero() && rec.UpdatedAt.Before(cutoff) {

@@ -1,8 +1,9 @@
-# v2 单账号最小部署示例（#258）。
+# v2 单账号最小部署示例（#258/#551/#644/#645）。
 #
 # 用法：
-#   cp config.example.yaml config.v2.yaml
-#   # 按 README 将容器内监听地址改为 0.0.0.0 并配置 admin.token
+#   mkdir -p deploy/v2/config
+#   cp config.example.yaml deploy/v2/config/config.v2.yaml
+#   # 按 README 将容器内监听地址改为 0.0.0.0 并配置 admin.token/admin.tokens
 #   cp .env.example .env    # 可选：填写 TELEGRAM_BOT_TOKEN / ONEBOT_SECRET 等
 #   docker compose -f deploy/v2/docker-compose.yaml up -d
 #
@@ -10,25 +11,31 @@
 # - v2 是根模块；v1 冻结在 v1-archived 分支，不要在同一账号上同时运行 v1/v2。
 # - config.v2.yaml 中 spool_dir/outbox_dir/state_dir 使用绝对路径 /app/data/...；
 #   lease 目录字段是 ha.lease.dir（不是 lease.dir）。
-# - 仓库根目录的 config.v2.yaml 通过相对 deploy/v2/ 的 ../../config.v2.yaml 挂载。
+# - config.v2.yaml 放在宿主机 deploy/v2/config/ 目录并整目录挂载到 /app/config：
+#   PUT /api/v1/config（#452）需要在同目录创建临时文件、<config>.bak 并 rename；
+#   单文件只读 bind mount 会只读/EBUSY 失败。宿主机目录必须对容器内 remilia 用户
+#   可写（权限与初始化命令见 README），.bak/临时文件按敏感配置保护。
+# - stop_grace_period=45s 大于 cmd/remilia 20s 优雅停机预算（shutdownTimeout）；
+#   低于预算会在 drain/outbox 排空与 lease 释放前被 SIGKILL（#645）。
 services:
   remilia:
     image: ghcr.io/komeidisanxian/remilia:latest
     container_name: remilia
     restart: unless-stopped
-    command: ["--config=/app/config.v2.yaml"]
+    command: ["--config=/app/config/config.v2.yaml"]
     env_file:
       - path: ../../.env
         required: false
+    stop_grace_period: 45s
     volumes:
-      - ../../config.v2.yaml:/app/config.v2.yaml:ro
+      - ./config:/app/config
       - remilia-data:/app/data
     ports:
       # OneBot 反向 WS：把它填到 NapCat/Lagrange 的 ws_reverse_url；
       # 容器内 onebot.listen 必须是 0.0.0.0:8080，宿主机才能访问。
       - "8080:8080"
       # admin API/metrics：默认只发布到宿主回环；容器内 admin.listen 需为
-      # 0.0.0.0:8090 并配置非空 admin.token，健康检查与远程访问才可达。
+      # 0.0.0.0:8090 并配置非空 admin.token/admin.tokens，健康检查与远程访问才可达。
       - "127.0.0.1:8090:8090"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
