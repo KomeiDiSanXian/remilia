@@ -349,7 +349,7 @@ func TestRedisOutboxSameEpochOwnerConflicts(t *testing.T) {
 	key := o.turnKey("shard-1")
 	claim := func(token string, epoch int64, instance string) int64 {
 		t.Helper()
-		res, err := claimTurnScript.Run(ctx, client, []string{key},
+		res, err := claimTurnScript.Run(ctx, client, []string{key, o.epochKey()},
 			token, epoch, int64(time.Minute/time.Millisecond), instance).Int64()
 		if err != nil {
 			t.Fatalf("claimTurn(%s): %v", token, err)
@@ -373,6 +373,16 @@ func TestRedisOutboxSameEpochOwnerConflicts(t *testing.T) {
 	}
 	if got := client.Get(ctx, key).Val(); got != "inst-a|2|four" {
 		t.Fatalf("turn key after steal = %q", got)
+	}
+	if got := client.Get(ctx, o.epochKey()).Val(); got != "2" {
+		t.Fatalf("epoch watermark after steal = %q, want 2", got)
+	}
+	// #568：释放/删除 TURN 后水位仍然 fencing 旧 epoch。
+	if err := client.Del(ctx, key).Err(); err != nil {
+		t.Fatalf("Del turn: %v", err)
+	}
+	if got := claim("inst-a|1|stale", 1, "inst-a"); got != -1 {
+		t.Fatalf("stale claim after TURN removal = %d, want -1", got)
 	}
 }
 

@@ -205,6 +205,17 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		PluginPackages:   inspectPluginPackages(cfg, path),
 		Secrets:          cfg.SecretValues(),
 		SecretConfigured: cfg.CheckSecretsConfigured() == nil,
+		HAMode:           cfg.HA.Mode,
+		// #646：目录/监听冲突与 node+file outbox 的 unsafe 显式 opt-in 需投影给
+		// doctor，使告警/失败判定与 --check/启动一致。
+		AllowUnsafeSharedDirs: cfg.HA.AllowUnsafeSharedDirs,
+		AllowUnsafeFileOutbox: cfg.HA.Outbox.AllowUnsafeFile,
+	}
+	for _, listener := range cfg.ListenerEndpoints() {
+		out.Listeners = append(out.Listeners, doctor.Listener{
+			Owner:   listener.Owner,
+			Address: listener.Address,
+		})
 	}
 	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
 	out.Media = mediaCfg

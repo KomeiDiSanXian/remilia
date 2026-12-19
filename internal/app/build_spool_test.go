@@ -246,6 +246,8 @@ ha:
     addr: redis.internal:6379
     username: spool-user
     password: spool-pass
+  outbox:
+    backend: redis
 state:
   backend: redis
   addr: redis.internal:6379
@@ -306,6 +308,8 @@ ha:
   spool:
     backend: redis
     addr: redis.internal:6379
+  outbox:
+    backend: redis
 state:
   backend: redis
   addr: redis.internal:6379

@@ -90,10 +90,10 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 ## 4. HA、租约与 drain/placement
 
 - 每个账号一把 lease；key 形如 `account/{tenant}/{platform}/{account}`。
-- `epoch` 随接管单调递增，注入 `Effect` 与 dedup claim；旧 owner 的续租失败后 self-fence，停止发送。
+- `epoch` 随接管单调递增，注入 `Effect` 与 dedup claim；旧 owner 的续租失败后 self-fence，停止发送。Redis outbox 额外维护账号级持久 epoch 水位 key `{a:...}:ob:epoch`（无 TTL，只增不减），enqueue/requeue/claim/renew/finish/重试/dead-letter 均拒绝低于水位的旧 epoch，TURN 释放或 TTL 过期不会解除 fencing；旧 keyspace 首次 claim/enqueue 自动初始化水位。
 - `AccountManager` 负责续租、reconcile、接管、placement 过滤与 drain；`Runtime` 只在持有 lease 时 Activate。
 - 计划内 handover 先 drain：停 intake → 排空 dispatch/chat → 等待 spool pending 归零 → 等待 outbox idle → 带 `lease.Reason="drained"` 立即 Release（不 wait TTL）→ 停止资源；接任者下一次 Acquire 递增 epoch。crash takeover 仍是 `lease.ttl + reconcile`。放置策略 `placement.*`（node_labels/capacity/accounts/affinity/anti_affinity）在启动/接管前过滤账号。
-- 多节点必须使用严格 lease（etcd/k8s）+ Redis spool/outbox；`mode: node` 使用 Redis lease 需显式 `allow_unsafe_redis` 并接受 failover 窗口风险。
+- 多节点必须使用严格 lease（etcd/k8s）+ Redis spool/outbox；`mode: node` 使用 Redis lease 需显式 `allow_unsafe_redis` 并接受 failover 窗口风险。`--check`/启动/doctor 默认拒绝 `mode: node` + file outbox（`ha.outbox.allow_unsafe_file` 显式 unsafe opt-in 才放行并告警），并拒绝规范化后的重复监听地址以及重叠/嵌套的 per-account `spool_dir`/`outbox_dir`/`state_dir`（`ha.allow_unsafe_shared_dirs` 显式 unsafe opt-in 才放行并告警）；正常不同地址/目录与 `pprof.listen == admin.listen` 复用不受影响。
 
 ## 5. 状态与身份
 

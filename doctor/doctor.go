@@ -187,6 +187,22 @@ type Config struct {
 	Accounts         []Account
 	// Media 是媒体缓存后端快照（#432）。
 	Media MediaConfig
+	// HAMode 是 ha.mode（standalone/process/node）；用于 node+file outbox 检查（#646）。
+	HAMode string
+	// AllowUnsafeSharedDirs 对应 ha.allow_unsafe_shared_dirs：允许目录重叠时
+	// doctor 记录告警但不再失败（#646）。
+	AllowUnsafeSharedDirs bool
+	// AllowUnsafeFileOutbox 对应 ha.outbox.allow_unsafe_file：允许 node+file
+	// outbox 时 doctor 记录告警但不再失败（#646）。
+	AllowUnsafeFileOutbox bool
+	// Listeners 是配置中会实际绑定监听的地址投影（#646）。
+	Listeners []Listener
+}
+
+// Listener 是一个监听地址及其配置来源路径（#646）。
+type Listener struct {
+	Owner   string
+	Address string
 }
 
 // PluginPackage 是外部插件安装健康条目（#427）。

@@ -256,8 +256,11 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	slog.SetDefault(logger)
 	log.SetOutput(logMgr.Writer())
 
-	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" {
-		log.Printf("[warn] ha.mode=node with outbox backend file: effects may be lost on crash takeover; use outbox backend redis")
+	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" && cfg.HA.Outbox.AllowUnsafeFile {
+		log.Printf("[warn] ha.mode=node with outbox backend file (ha.outbox.allow_unsafe_file: true): effects may be lost on crash takeover; use outbox backend redis")
+	}
+	if cfg.HA.AllowUnsafeSharedDirs {
+		log.Printf("[warn] ha.allow_unsafe_shared_dirs: true: overlapping per-account spool/outbox/state directories are allowed; concurrent runtimes can corrupt data")
 	}
 	if cfg.HA.Lease.Backend == "redis" {
 		log.Printf("[warn] redis lease cannot guarantee fencing across failover; only use with ha.profile=standard + allow_unsafe_redis")

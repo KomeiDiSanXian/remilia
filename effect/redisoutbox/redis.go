@@ -7,6 +7,9 @@
 // 设计要点：
 //   - 每个 shard 一个 LIST，队首是唯一可发送项；commit/dead-letter 只弹出队首。
 //   - 每个 shard 一个 TURN key（instance|epoch|nonce）；epoch 更大的 owner 立即抢占。
+//   - 每个账号一个持久 epoch 水位 key（<prefix>epoch，无 TTL，只增不减）；
+//     enqueue/claim/finish/renew/dead-letter 都拒绝低于水位的旧 epoch，TURN 释放
+//     或 TTL 过期不会让旧 epoch 重新获得发送权（#568）。
 //   - 发送前 renew TURN，失租后旧 owner 在下一次发送前停止。
 //   - effect JSON 存在独立 HASH，commit 时随 LIST 项原子删除，结构自带 GC。
 package redisoutbox
@@ -37,6 +40,9 @@ var (
 	ErrNotStarted = errors.New("redisoutbox: not started")
 	// ErrAlreadyStarted 表示 Start 被调用两次。
 	ErrAlreadyStarted = errors.New("redisoutbox: already started")
+	// ErrStaleEpoch 表示调用方 epoch 低于已观察到的 epoch 水位（#568）：
+	// 旧 owner 不得再 enqueue/requeue/提交。
+	ErrStaleEpoch = errors.New("redisoutbox: stale epoch")
 )
 
 // Config 是 Redis outbox 配置。
@@ -95,6 +101,8 @@ type Stats struct {
 	ExpiredReplies uint64
 	TurnStolen     uint64
 	TurnLost       uint64
+	// StaleEpoch 是旧 epoch 被持久水位拒绝的 enqueue/claim/commit 次数（#568）。
+	StaleEpoch uint64
 }
 
 type counters struct {
@@ -108,6 +116,7 @@ type counters struct {
 	expiredReplies atomic.Uint64
 	turnStolen     atomic.Uint64
 	turnLost       atomic.Uint64
+	staleEpoch     atomic.Uint64
 }
 
 // Backlog 是账号级积压视图。
@@ -364,6 +373,7 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 		o.prefix + "e:" + dedup,
 		o.listKey(e.ShardKey),
 		o.prefix + "active",
+		o.epochKey(),
 	}
 	res, err := enqueueScript.Run(ctx, o.client, keys,
 		dedup,
@@ -391,6 +401,13 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 		return nil
 	case -1:
 		return effect.ErrBackpressure
+	case -2:
+		o.counters.staleEpoch.Add(1)
+		watermark := int64(-1)
+		if len(res) > 1 {
+			watermark = toInt(res[1])
+		}
+		return fmt.Errorf("%w: enqueue epoch %d is below watermark %d", ErrStaleEpoch, o.epoch.Load(), watermark)
 	default:
 		return fmt.Errorf("redisoutbox: unexpected enqueue result %v", res)
 	}
@@ -457,6 +474,7 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 		o.prefix + "e:" + dl.DedupKey,
 		o.listKey(dl.ShardKey),
 		o.prefix + "active",
+		o.epochKey(),
 	}
 	res, err := requeueScript.Run(ctx, o.client, keys,
 		streamID,
@@ -470,6 +488,10 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 	).Int64()
 	if err != nil {
 		return effect.Effect{}, fmt.Errorf("redisoutbox: requeue: %w", err)
+	}
+	if res == -2 {
+		o.counters.staleEpoch.Add(1)
+		return effect.Effect{}, fmt.Errorf("%w: requeue epoch %d rejected by higher observed epoch", ErrStaleEpoch, o.epoch.Load())
 	}
 	if res != 1 {
 		return effect.Effect{}, ErrDLQNotFound
@@ -601,6 +623,7 @@ func (o *Outbox) Stats() Stats {
 		ExpiredReplies: o.counters.expiredReplies.Load(),
 		TurnStolen:     o.counters.turnStolen.Load(),
 		TurnLost:       o.counters.turnLost.Load(),
+		StaleEpoch:     o.counters.staleEpoch.Load(),
 	}
 }
 
@@ -911,10 +934,14 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		batch = 1 << 30
 	}
 	token := o.token()
-	res, err := claimTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard)},
+	res, err := claimTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard), o.epochKey()},
 		token, o.epoch.Load(), o.cfg.TurnTTL.Milliseconds(), o.cfg.InstanceID).Int()
 	if err != nil {
 		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: claim turn: %w", err))
+		return false, false
+	}
+	if res == -1 {
+		o.counters.staleEpoch.Add(1)
 		return false, false
 	}
 	if res == 0 {
@@ -959,7 +986,14 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		if raw == "" {
 			// PendingTTL 过期或已被 commit；弹出孤儿 list 项。
 			o.counters.expired.Add(1)
-			if res, err := o.finish(shard, dedup); err != nil || res == 0 {
+			res, err := o.finish(shard, dedup)
+			if err != nil {
+				if !errors.Is(err, ErrStaleEpoch) {
+					o.report(effect.Effect{}, fmt.Errorf("redisoutbox: commit: %w", err))
+				}
+				return false, false
+			}
+			if res == 0 {
 				return false, false
 			}
 			continue
@@ -972,7 +1006,9 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		}
 		var e effect.Effect
 		if err := jsonx.Unmarshal([]byte(raw), &e); err != nil {
-			o.deadLetter(shard, dedup, attempts, fmt.Errorf("redisoutbox: decode effect: %w", err), nil)
+			if !o.deadLetter(shard, dedup, attempts, fmt.Errorf("redisoutbox: decode effect: %w", err), nil) {
+				return false, false
+			}
 			continue
 		}
 		if hook := o.beforeRenew; hook != nil {
@@ -994,13 +1030,19 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 				o.cfg.OnError(e, err)
 			}
 			if attempts >= int64(o.cfg.MaxAttempts) || !effect.Retryable(err) || (o.cfg.Retryable != nil && !o.cfg.Retryable(err)) {
-				o.deadLetter(shard, dedup, attempts, err, &e)
+				if !o.deadLetter(shard, dedup, attempts, err, &e) {
+					return false, false
+				}
 				continue
 			}
 			backoff := o.backoff(attempts)
-			if _, err := recordFailureScript.Run(o.ctx, o.client, []string{effectKey},
-				attempts, err.Error(), time.Now().Add(backoff).UnixMilli()).Result(); err != nil {
-				o.report(e, fmt.Errorf("redisoutbox: record failure: %w", err))
+			res, recErr := recordFailureScript.Run(o.ctx, o.client, []string{effectKey, o.epochKey()},
+				attempts, err.Error(), time.Now().Add(backoff).UnixMilli(), o.epoch.Load()).Int64()
+			if recErr != nil {
+				o.report(e, fmt.Errorf("redisoutbox: record failure: %w", recErr))
+			} else if res == -1 {
+				o.counters.staleEpoch.Add(1)
+				return false, false
 			}
 			o.counters.retries.Add(1)
 			o.delay(shard, time.Now().Add(backoff))
@@ -1009,7 +1051,9 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		o.counters.sent.Add(1)
 		res, err := o.finish(shard, dedup)
 		if err != nil {
-			o.report(e, fmt.Errorf("redisoutbox: commit: %w", err))
+			if !errors.Is(err, ErrStaleEpoch) {
+				o.report(e, fmt.Errorf("redisoutbox: commit: %w", err))
+			}
 			return false, false
 		}
 		if res == 0 {
@@ -1021,17 +1065,26 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 }
 
 func (o *Outbox) finish(shard, dedup string) (int64, error) {
-	return finishHeadScript.Run(o.ctx, o.client, []string{
-		o.listKey(shard), o.prefix + "e:" + dedup, o.prefix + "active",
-	}, dedup, shard).Int64()
+	res, err := finishHeadScript.Run(o.ctx, o.client, []string{
+		o.listKey(shard), o.prefix + "e:" + dedup, o.prefix + "active", o.epochKey(),
+	}, dedup, shard, o.epoch.Load()).Int64()
+	if err != nil {
+		return 0, err
+	}
+	if res == -1 {
+		o.counters.staleEpoch.Add(1)
+		return 0, ErrStaleEpoch
+	}
+	return res, nil
 }
 
-func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e *effect.Effect) {
+func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e *effect.Effect) bool {
 	keys := []string{
 		o.listKey(shard),
 		o.prefix + "e:" + dedup,
 		o.prefix + "active",
 		o.prefix + "dlq",
+		o.epochKey(),
 	}
 	res, err := deadLetterScript.Run(o.ctx, o.client, keys,
 		dedup,
@@ -1045,26 +1098,32 @@ func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e 
 	).Int64()
 	if err != nil {
 		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: dead-letter: %w", err))
-		return
+		return false
 	}
-	if res == 1 {
-		o.counters.deadLettered.Add(1)
-		if errors.Is(cause, effect.ErrReplyWindowExpired) {
-			o.counters.expiredReplies.Add(1)
-		}
-		if o.cfg.OnDeadLetter != nil {
-			dlqEffect := effect.Effect{ShardKey: shard, DedupKey: dedup}
-			if e != nil {
-				dlqEffect = *e
-			}
-			o.cfg.OnDeadLetter(dlqEffect, cause)
-		}
+	if res == -1 {
+		o.counters.staleEpoch.Add(1)
+		return false
 	}
+	if res != 1 {
+		return false
+	}
+	o.counters.deadLettered.Add(1)
+	if errors.Is(cause, effect.ErrReplyWindowExpired) {
+		o.counters.expiredReplies.Add(1)
+	}
+	if o.cfg.OnDeadLetter != nil {
+		dlqEffect := effect.Effect{ShardKey: shard, DedupKey: dedup}
+		if e != nil {
+			dlqEffect = *e
+		}
+		o.cfg.OnDeadLetter(dlqEffect, cause)
+	}
+	return true
 }
 
 func (o *Outbox) renewTurn(shard, token string) bool {
-	res, err := renewTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard)},
-		token, o.cfg.TurnTTL.Milliseconds()).Int()
+	res, err := renewTurnScript.Run(o.ctx, o.client, []string{o.turnKey(shard), o.epochKey()},
+		token, o.cfg.TurnTTL.Milliseconds(), o.epoch.Load()).Int()
 	if err != nil {
 		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: renew turn: %w", err))
 		return false
@@ -1126,6 +1185,7 @@ func (o *Outbox) token() string {
 
 func (o *Outbox) listKey(shard string) string { return o.prefix + "q:" + shard }
 func (o *Outbox) turnKey(shard string) string { return o.prefix + "turn:" + shard }
+func (o *Outbox) epochKey() string            { return o.prefix + "epoch" }
 
 func parseEntry(raw string) (uint64, string, bool) {
 	idx := strings.IndexByte(raw, '|')
