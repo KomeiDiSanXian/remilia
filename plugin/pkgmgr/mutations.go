@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -257,7 +257,7 @@ func (m *Manager) validateRollbackSnapshot(name string, snap *Snapshot, artifact
 	}
 	scope := prev.Scope
 	if scope == "" {
-		scope = string(plugin.ScopeAccount)
+		scope = string(core.ScopeAccount)
 	}
 	if cfgEntry.Scope != scope {
 		return fmt.Errorf("%w: snapshot config scope %s differs from metadata scope %s for %q", ErrNoRollback, cfgEntry.Scope, scope, name)

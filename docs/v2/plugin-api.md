@@ -449,6 +449,20 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
 模型工具列表与工具循环。`Host.AITools()` 返回该目录用于诊断/嵌入测试；`HostConfig.AITools`
 或预先放入 `Services[plugin.ServiceAITools]` 的 `*ai.ToolHub` 可共享同一目录，否则 Host 自建。
 
+- **跨 scope 目录聚合（#631）**：分发版为 node/cluster Host 注入同一个共享 `ToolHub`；
+  每个账号 Host 通过 `HostConfig.AIToolCatalogs` 创建本地目录并只读聚合该父目录，因此
+  node/cluster 插件工具可被账号 `builtin/ai` 发现/执行（仍遵循 `ai.tool.*` 权限与
+  `ai.tool` 审计），账号本地工具保持隔离、不跨账号泄漏。与父目录同名冲突在发布时确定性地
+  返回 `ai.ErrToolConflict`；Disable/Reload/Teardown/Leader 失租移除对应 owner 的工具。
+- **node/cluster state 与 scheduler（#629）**：状态使用保留 namespace 前缀
+  `@node/<node-id>` 与 `@cluster`（`state.backend=file|sqlite|redis`，持久化存储；
+  `memory` 或缺少 `state.dir` 的配置在存在 node/cluster 插件时被 `--check`/启动/doctor 拒绝）。
+  cluster Host 的 scheduler 使用同一共享 state + `plugin.LeaderFence`（leader lease epoch
+  fencing）；Leader 失租时立即撤销所有权并取消 term 上下文，旧 leader 的迟到提交被
+  `scheduler.ErrStaleOwner` 拒绝，新 leader 从共享状态恢复插件状态与 durable 作业。
+  node/cluster 状态位于账号备份范围之外，`remilia backup create` 会在 manifest 的 excluded
+  中明确列出；需要单独备份/迁移配置的共享 state 后端。
+
 ```go
 pctx.AITools.Register(ai.Tool{
     Name:        "lookup",                 // 逻辑名；暴露名见下

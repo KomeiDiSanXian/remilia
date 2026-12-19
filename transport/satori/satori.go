@@ -31,7 +31,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	mediacache "github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -61,7 +60,7 @@ type Config struct {
 	ReconnectMax time.Duration
 	// MediaCache 可选（#238）；非 nil 时 UploadMedia 按
 	// (platform, account, sha256) 复用上传结果，重复图片不再请求 upload.create。
-	MediaCache *mediacache.Cache
+	MediaCache transport.MediaUploadCache
 	// Spool 是入站持久化队列；非 nil 时 webhook 模式必须在返回 2xx 前完成
 	// Append（#537）。为 nil 时保持旧行为（仅入内存队列），供不接 spool 的
 	// 测试/独立适配器参考路径使用。
@@ -1048,20 +1047,12 @@ func (a *Adapter) UploadMedia(ctx context.Context, media transport.Media) (strin
 	if len(media.Data) == 0 {
 		return "", errors.New("satori: upload requires data or url")
 	}
-	if a.cfg.MediaCache == nil {
+	if !transport.MediaUploadCacheAvailable(a.cfg.MediaCache) {
 		return a.uploadMedia(ctx, media)
 	}
-	wrapper, err := mediacache.NewUploader(mediacache.UploaderConfig{
-		Store: a.cfg.MediaCache.Store,
-		Cache: a.cfg.MediaCache.Uploads,
-		Uploader: mediacache.UploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
-			return a.uploadMedia(ctx, m)
-		}),
-	})
-	if err != nil {
-		return "", err
-	}
-	return wrapper.Upload(ctx, a.cfg.Account.Platform, a.cfg.Account.Account, media)
+	return a.cfg.MediaCache.UploadCached(ctx, a.cfg.Account.Platform, a.cfg.Account.Account, media, "", "", "", transport.MediaUploaderFunc(func(ctx context.Context, m transport.Media) (string, error) {
+		return a.uploadMedia(ctx, m)
+	}))
 }
 
 // uploadMedia 执行实际的 upload.create 请求；不查询缓存，供包装器回调。

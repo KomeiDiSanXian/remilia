@@ -137,6 +137,9 @@ func doctorInputFromFlags(opts doctorOptions) doctor.Input {
 		}
 	}
 	input.Registry = registry
+	if scopeErr := app.ValidatePluginScopeState(cfg, registry, cfg.DisabledPlugins()); scopeErr != nil {
+		input.ConfigErr = scopeErr
+	}
 	return input
 }
 
@@ -156,6 +159,9 @@ func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry,
 	if cfg != nil {
 		input.SecretCheck = func(ctx context.Context, _ bool) doctor.SecretCheckResult {
 			return projectDoctorSecrets(cfg.SecretStatus(ctx, false))
+		}
+		if scopeErr := app.ValidatePluginScopeState(cfg, registry, cfg.DisabledPlugins()); scopeErr != nil {
+			input.ConfigErr = scopeErr
 		}
 	}
 	return func(ctx context.Context) doctor.Report {
@@ -205,6 +211,7 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		PluginPackages:   inspectPluginPackages(cfg, path),
 		Secrets:          cfg.SecretValues(),
 		SecretConfigured: cfg.CheckSecretsConfigured() == nil,
+		QoSQuotaMemory:   cfg.State.Backend == "memory" && cfg.QoS.FairEnabled() && cfg.QoS.Settings().QuotaEnabled(),
 	}
 	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
 	out.Media = mediaCfg

@@ -18,11 +18,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
-	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -112,7 +109,12 @@ type Config struct {
 	CloseOutbox   bool
 	OnStop        func(context.Context) error
 	// Dependencies 返回插件跨 scope 依赖的 generation 快照（可选）。
-	Dependencies func() []plugin.DependencyStatus
+	Dependencies func() []DependencyStatus
+	// QuotaClassifier 是后端中立的 spool 配额错误分类器（#626）；nil 使用
+	// DefaultSpoolQuotaClassifier（spool.IsQuotaExceeded）。
+	QuotaClassifier func(error) bool
+	// MediaPreparer 是 Emit 媒体预处理端口（#626）；nil 时回退到 Media。
+	MediaPreparer MediaPreparer
 	// DeadLetter 持久化 handler 错误（可选）；返回错误只上报，不阻断。
 	DeadLetter func(context.Context, event.Event, error) error
 	// InteractionAcker 覆盖交互事件的平台 ACK（#235）。
@@ -312,10 +314,9 @@ type Runtime struct {
 	drainStageHook func(stage string)
 	// stopStageHook 是测试观察 Stop 到达阶段边界的钩子；生产为 nil（#571）。
 	stopStageHook func(stage string)
-	phase         DrainPhase
-	drainStarted  time.Time
-	drainFinished time.Time
-	drainErr      string
+	// drain 是 Runtime 独占的 drain 执行状态（单一 owner，#626）；AccountManager
+	// 只通过不可变 DrainSnapshot 观察，不再复制/维护第二份 phase/时间/错误。
+	drain drainState
 	// dispatchClosed 记录 dispatch 是否已经关闭，Stop/Drain 重复关闭会 panic。
 	dispatchClosed bool
 }
@@ -368,6 +369,9 @@ func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 		cfg.BulkWeight = qos.DefaultBulkWeight
 	}
 	cfg.Primitives = clock.Normalize(cfg.Primitives)
+	if cfg.QuotaClassifier == nil {
+		cfg.QuotaClassifier = DefaultSpoolQuotaClassifier
+	}
 	if cfg.QuotaMode == "" {
 		cfg.QuotaMode = qos.OverQuotaWait
 	}
@@ -570,7 +574,7 @@ func (r *Runtime) Shard() ShardStatus {
 }
 
 // Dependencies 返回插件跨 scope 依赖的 generation 快照。
-func (r *Runtime) Dependencies() []plugin.DependencyStatus {
+func (r *Runtime) Dependencies() []DependencyStatus {
 	if r.cfg.Dependencies == nil {
 		return nil
 	}
@@ -683,8 +687,11 @@ func (r *Runtime) Health() Health {
 }
 
 // isSpoolQuotaError 报告 spool 后端配额耗尽错误（#351）。
-func isSpoolQuotaError(err error) bool {
-	return errors.Is(err, wal.ErrQuotaExceeded) || errors.Is(err, redisstream.ErrQuotaExceeded)
+func (r *Runtime) isSpoolQuotaError(err error) bool {
+	if r != nil && r.cfg.QuotaClassifier != nil {
+		return r.cfg.QuotaClassifier(err)
+	}
+	return DefaultSpoolQuotaClassifier(err)
 }
 
 // markSpoolQuotaBlocked 标记 spool 配额背压并使 Ready() 变为 false（#351）。
@@ -731,7 +738,7 @@ func (r *Runtime) clearSpoolQuotaBlocked() {
 // 不把推送型入口（Nack 为 no-op）的事件静默丢弃；等待期间 Ready() 为 false（#351）。
 func (r *Runtime) appendWithSpoolQuotaBackpressure(ctx, spanCtx context.Context, d transport.Delivery) (spool.Stored, error) {
 	stored, err := r.cfg.Spool.Append(spanCtx, d)
-	if err == nil || !isSpoolQuotaError(err) {
+	if err == nil || !r.isSpoolQuotaError(err) {
 		return stored, err
 	}
 	// 按 delivery 计数一次配额背压，并让 readiness 反映当前不可接收入口的状态。
@@ -749,7 +756,7 @@ func (r *Runtime) appendWithSpoolQuotaBackpressure(ctx, spanCtx context.Context,
 		case <-timer.C:
 		}
 		stored, err = r.cfg.Spool.Append(spanCtx, d)
-		if err == nil || !isSpoolQuotaError(err) {
+		if err == nil || !r.isSpoolQuotaError(err) {
 			return stored, err
 		}
 		if delay < spoolQuotaBackoffMax {
@@ -782,7 +789,7 @@ func (r *Runtime) markUnhealthy(reason string, err error) {
 func (r *Runtime) isStopping() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.stopped || r.stopping || !r.started || r.phase == DrainPhaseDraining || r.phase == DrainPhaseDrained
+	return r.stopped || r.stopping || !r.started || r.drain.phase == DrainPhaseDraining || r.drain.phase == DrainPhaseDrained
 }
 
 // Prepare 只构造插件/校验资源，不连接 source、不启动 outbox worker、不发消息。
@@ -838,10 +845,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.started = true
 	r.health = healthState{}
 	r.stopping = false
-	r.phase = DrainPhaseRunning
-	r.drainStarted = time.Time{}
-	r.drainFinished = time.Time{}
-	r.drainErr = ""
+	r.drain.resetForStart()
 	r.dispatchClosed = false
 	// #267/#534：运行期 source/dispatch/chat、outbox Starter 与 lifecycle Active
 	// 使用独立于 Start 调用方 ctx 的生命周期：调用方取消启动 ctx 不会停止入口、
@@ -964,7 +968,7 @@ func (r *Runtime) cleanupStart() {
 	r.prepared = false
 	r.active = false
 	r.stopping = false
-	r.phase = ""
+	r.drain.phase = ""
 	r.mu.Unlock()
 	r.RevokeOwnership()
 }
@@ -1009,7 +1013,13 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 	if e.Action == effect.ActionSend {
 		// #238：先把本地媒体写入内容寻址缓存并补 MediaHash；缓存失败只上报，
 		// 不阻断发送。effect/outbox 仍然只有 hash/URL/路径，不含媒体字节。
-		if r.cfg.Media != nil {
+		if r.cfg.MediaPreparer != nil {
+			prepared, prepErr := r.cfg.MediaPreparer.PrepareEffect(ctx, e)
+			if prepErr != nil {
+				r.report(fmt.Errorf("runtime: media prepare: %w", prepErr))
+			}
+			e = prepared
+		} else if r.cfg.Media != nil {
 			prepared, prepErr := media.PrepareEffect(ctx, r.cfg.Media, e)
 			if prepErr != nil {
 				r.report(fmt.Errorf("runtime: media prepare: %w", prepErr))
@@ -1085,7 +1095,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		r.stopDone = done
 		r.stopped = true
 		r.prepared = false
-		r.phase = DrainPhaseStopped
+		r.drain.phase = DrainPhaseStopped
 		r.mu.Unlock()
 		go func() {
 			err := r.stopPrepared(context.WithoutCancel(ctx))
@@ -1233,7 +1243,7 @@ func (r *Runtime) stopStarted(ctx context.Context, sourceCancel, lifetimeCancel,
 	r.mu.Lock()
 	r.prepared = false
 	r.active = false
-	r.phase = DrainPhaseStopped
+	r.drain.phase = DrainPhaseStopped
 	r.mu.Unlock()
 	r.RevokeOwnership()
 	return closeErr

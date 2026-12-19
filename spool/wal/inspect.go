@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	deliverywire "github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 // Info 是 WAL 的只读快照。
@@ -120,7 +120,7 @@ func Inspect(dir string) (Info, error) {
 		if got, want := crc32.Checksum(payload, castagnoli), binary.BigEndian.Uint32(header[12:16]); got != want {
 			return Info{}, fmt.Errorf("%w: crc mismatch at offset %d", ErrCorrupt, offset)
 		}
-		var d transport.Delivery
+		var d deliverywire.Delivery
 		if err := jsonx.Unmarshal(payload, &d); err != nil {
 			return Info{}, fmt.Errorf("%w: decode payload at offset %d: %v", ErrCorrupt, offset, err)
 		}

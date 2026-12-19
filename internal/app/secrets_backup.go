@@ -5,7 +5,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/KomeiDiSanXian/remilia/v2/secret/backup"
+	"github.com/KomeiDiSanXian/remilia/v2/backup"
+	secretbackup "github.com/KomeiDiSanXian/remilia/v2/secret/backup"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 )
 
@@ -38,12 +39,16 @@ func CreateStateBackup(ctx context.Context, cfg *Config, ac AccountConfig, names
 		return nil, err
 	}
 	defer func() { _ = closeStore() }()
-	records, err := backup.Snapshot(ctx, store, namespaces)
+	stateRecords, err := backup.SnapshotState(ctx, store, namespaces)
 	if err != nil {
 		return nil, err
 	}
+	records := make([]secretbackup.Record, 0, len(stateRecords))
+	for _, rec := range stateRecords {
+		records = append(records, secretbackup.Record{Namespace: rec.Namespace, Key: rec.Key, Value: rec.Value})
+	}
 	var out bytes.Buffer
-	if err := backup.Encode(&out, BackupScope(ac), ring, records); err != nil {
+	if err := secretbackup.Encode(&out, BackupScope(ac), ring, records); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil
@@ -68,7 +73,7 @@ func RestoreStateBackup(ctx context.Context, cfg *Config, ac AccountConfig, data
 		}
 		allowLegacy = cfg.Secrets.Encryption.AllowsLegacyPlaintext() || !cfg.EncryptsBackups()
 	}
-	records, err := backup.Decode(bytes.NewReader(data), BackupScope(ac), ring, allowLegacy)
+	records, err := secretbackup.Decode(bytes.NewReader(data), BackupScope(ac), ring, allowLegacy)
 	if err != nil {
 		return 0, err
 	}
@@ -77,7 +82,11 @@ func RestoreStateBackup(ctx context.Context, cfg *Config, ac AccountConfig, data
 		return 0, err
 	}
 	defer func() { _ = closeStore() }()
-	if err := backup.Restore(ctx, store, records); err != nil {
+	stateRecords := make([]backup.StateRecord, 0, len(records))
+	for _, rec := range records {
+		stateRecords = append(stateRecords, backup.StateRecord{Namespace: rec.Namespace, Key: rec.Key, Value: rec.Value})
+	}
+	if err := backup.RestoreState(ctx, store, stateRecords); err != nil {
 		return 0, err
 	}
 	return len(records), nil

@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
+	deliverywire "github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 const (
@@ -199,12 +199,12 @@ func pruneHistoryDir(dir string, retention time.Duration, now time.Time) error {
 // 它合并内存中尚未回收的记录与按天归档，按 ReceivedAt（为零的记录排最后）
 // 再按 Seq 排序，并按 receipt 去重。History 是只读操作：不推进 commit 水位、
 // 不 trim、不删除归档。没有启用归档时，只能看到仍在 wal.log 中的记录。
-func (w *WAL) History(ctx context.Context, from, to time.Time) ([]transport.Delivery, error) {
+func (w *WAL) History(ctx context.Context, from, to time.Time) ([]deliverywire.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	w.mu.Lock()
-	live := make([]transport.Delivery, 0, len(w.entries))
+	live := make([]deliverywire.Delivery, 0, len(w.entries))
 	for _, e := range w.entries {
 		live = append(live, cloneDelivery(e.delivery))
 	}
@@ -261,7 +261,7 @@ func OpenHistory(cfg HistoryConfig) (*HistoryReader, error) {
 }
 
 // History 实现 spool.Historian。
-func (r *HistoryReader) History(ctx context.Context, from, to time.Time) ([]transport.Delivery, error) {
+func (r *HistoryReader) History(ctx context.Context, from, to time.Time) ([]deliverywire.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -277,7 +277,7 @@ func (r *HistoryReader) History(ctx context.Context, from, to time.Time) ([]tran
 }
 
 // readLogSnapshot 只读扫描 wal.log；遇到未写完/截断的尾部时正常结束。
-func readLogSnapshot(path string) ([]transport.Delivery, error) {
+func readLogSnapshot(path string) ([]deliverywire.Delivery, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -286,7 +286,7 @@ func readLogSnapshot(path string) ([]transport.Delivery, error) {
 		return nil, fmt.Errorf("wal: open log: %w", err)
 	}
 	defer f.Close()
-	var out []transport.Delivery
+	var out []deliverywire.Delivery
 	var offset int64
 	for {
 		var header [headerSize]byte
@@ -316,12 +316,12 @@ func readLogSnapshot(path string) ([]transport.Delivery, error) {
 		if got, want := crc32.Checksum(payload, castagnoli), binary.BigEndian.Uint32(header[12:16]); got != want {
 			return nil, fmt.Errorf("%w: crc mismatch at offset %d", ErrCorrupt, offset)
 		}
-		var d transport.Delivery
+		var d deliverywire.Delivery
 		if err := jsonx.Unmarshal(payload, &d); err != nil {
 			return nil, fmt.Errorf("wal: decode history at offset %d: %w", offset, err)
 		}
 		if d.Pos == "" {
-			d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
+			d.Pos = deliverywire.Pos(strconv.FormatUint(d.Seq, 10))
 		}
 		out = append(out, d)
 		offset += int64(headerSize) + int64(length)
@@ -330,7 +330,7 @@ func readLogSnapshot(path string) ([]transport.Delivery, error) {
 }
 
 // readArchive 读取与时间窗口相交的按天归档文件。
-func readArchive(dir string, from, to time.Time) ([]transport.Delivery, error) {
+func readArchive(dir string, from, to time.Time) ([]deliverywire.Delivery, error) {
 	if dir == "" {
 		return nil, nil
 	}
@@ -341,7 +341,7 @@ func readArchive(dir string, from, to time.Time) ([]transport.Delivery, error) {
 	if err != nil {
 		return nil, fmt.Errorf("wal: read history dir: %w", err)
 	}
-	var out []transport.Delivery
+	var out []deliverywire.Delivery
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".jsonl") {
 			continue
@@ -366,7 +366,7 @@ func readArchive(dir string, from, to time.Time) ([]transport.Delivery, error) {
 	return out, nil
 }
 
-func readArchiveFile(path string) ([]transport.Delivery, error) {
+func readArchiveFile(path string) ([]deliverywire.Delivery, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open archive: %w", err)
@@ -374,7 +374,7 @@ func readArchiveFile(path string) ([]transport.Delivery, error) {
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64<<10), historyMaxLine)
-	var out []transport.Delivery
+	var out []deliverywire.Delivery
 	var pendingErr error
 	line := 0
 	for scanner.Scan() {
@@ -383,7 +383,7 @@ func readArchiveFile(path string) ([]transport.Delivery, error) {
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		var d transport.Delivery
+		var d deliverywire.Delivery
 		if err := jsonx.Unmarshal([]byte(raw), &d); err != nil {
 			// 只容忍“最后一行”未写完（崩溃/并发追加）；如果后面还有
 			// 合法行，说明中间存在真实损坏，必须报错而不是静默跳过。
@@ -405,8 +405,8 @@ func readArchiveFile(path string) ([]transport.Delivery, error) {
 }
 
 // normalizeHistory 过滤时间窗口、按 receipt 去重并稳定排序。
-func normalizeHistory(in []transport.Delivery, from, to time.Time) []transport.Delivery {
-	byReceipt := make(map[transport.Receipt]transport.Delivery, len(in))
+func normalizeHistory(in []deliverywire.Delivery, from, to time.Time) []deliverywire.Delivery {
+	byReceipt := make(map[deliverywire.Receipt]deliverywire.Delivery, len(in))
 	for _, d := range in {
 		if d.Receipt == "" || !withinWindow(d, from, to) {
 			continue
@@ -417,7 +417,7 @@ func normalizeHistory(in []transport.Delivery, from, to time.Time) []transport.D
 			byReceipt[d.Receipt] = d
 		}
 	}
-	out := make([]transport.Delivery, 0, len(byReceipt))
+	out := make([]deliverywire.Delivery, 0, len(byReceipt))
 	for _, d := range byReceipt {
 		out = append(out, d)
 	}
@@ -434,7 +434,7 @@ func normalizeHistory(in []transport.Delivery, from, to time.Time) []transport.D
 	return out
 }
 
-func withinWindow(d transport.Delivery, from, to time.Time) bool {
+func withinWindow(d deliverywire.Delivery, from, to time.Time) bool {
 	if d.ReceivedAt.IsZero() {
 		// 旧记录没有入口时间，无法放进任何具体窗口；读取全部时才返回。
 		return from.IsZero() && to.IsZero()

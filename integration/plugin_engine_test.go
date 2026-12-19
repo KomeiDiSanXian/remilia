@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
@@ -128,7 +129,7 @@ func startHostRuntime(t *testing.T, account identity.AccountRef, reg *plugin.Reg
 		Outbox:       box,
 		CloseOutbox:  true,
 		Handler:      eng,
-		Dependencies: h.DependencyStatus,
+		Dependencies: app.RuntimeDependencyStatuses(h.DependencyStatus),
 	})
 	if err != nil {
 		_ = box.Close(ctx)

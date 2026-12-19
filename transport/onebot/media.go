@@ -3,7 +3,8 @@ package onebot
 // media.go 显式声明 OneBot 不支持统一入站媒体下载接口（#433）。
 //
 // OneBot 事件段只携带平台 URL/文件名，没有适配器级下载/解密路径；调用方
-// 如需缓存可由已有 media.Fetcher 自行下载 URL，但本适配器不能静默返回成功。
+// 如需缓存可由已有 media.Fetcher 自行下载 URL（与 transport.HTTPMediaDownload
+// 共享同一加固策略，#628），但本适配器不能静默返回成功。
 
 import (
 	"context"

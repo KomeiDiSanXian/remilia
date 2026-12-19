@@ -13,6 +13,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/backup"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
@@ -210,6 +211,19 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 			Flag:   "--include-media",
 		})
 	}
+	// #629：node/cluster 插件状态位于账号作用域之外的保留前缀，不进入账号
+	// 备份组件；明确报告未包含并提示单独备份共享状态后端。
+	nodePrefix, _ := app.PluginStateScopePrefix(plugin.ScopeNode, cfg.Node.ID)
+	addExcluded(backup.ExcludedComponent{
+		Name:    "node-plugin-state",
+		Account: nodePrefix,
+		Reason:  "node/cluster plugin state is stored outside account backup scope; back up or migrate the configured state backend separately",
+	})
+	addExcluded(backup.ExcludedComponent{
+		Name:    "cluster-plugin-state",
+		Account: app.ClusterScopePrefix,
+		Reason:  "node/cluster plugin state is stored outside account backup scope; back up or migrate the configured state backend separately",
+	})
 	sort.Slice(excluded, func(i, j int) bool {
 		if excluded[i].Account != excluded[j].Account {
 			return excluded[i].Account < excluded[j].Account

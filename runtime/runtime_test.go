@@ -1463,8 +1463,8 @@ func TestRuntimeDependencyStaleness(t *testing.T) {
 		Codec:   testCodec{},
 		Spool:   spool.NewMemory(),
 		Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
-		Dependencies: func() []plugin.DependencyStatus {
-			return []plugin.DependencyStatus{{Plugin: "feature", Name: "base", Scope: plugin.ScopeNode, Stale: true}}
+		Dependencies: func() []DependencyStatus {
+			return []DependencyStatus{{Plugin: "feature", Name: "base", Scope: "node", Stale: true}}
 		},
 	})
 	if err != nil {

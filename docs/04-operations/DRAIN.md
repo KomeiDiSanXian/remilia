@@ -59,6 +59,11 @@ if errors.As(err, &incomplete) {
 
 `drain_duration_seconds` 按每次尝试记录；`handover_total{result="incomplete"}` 也会计数。
 
+> #626 起 drain 执行状态（phase/started/finished/error/pending）由 `Runtime` 独占并通过
+> 不可变 `Runtime.DrainSnapshot()` 暴露；`AccountManager.Status()` / `Draining()` /
+> `Drain()` 只查询该快照，不再保存第二份 phase/时间/错误。直接调用 `Runtime.Drain`
+> 与通过 manager 观察在并发、abort、resume、重试的每个观察点保持一致。
+
 ### 进程关闭预算与并发 Stop（#565、#571）
 
 `cmd/remilia` 收到退出信号后按阶段使用彼此独立的 context 预算，长度固定且不与前一阶段共享：

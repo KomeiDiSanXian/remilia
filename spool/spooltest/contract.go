@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
+	deliverywire "github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 // Options 描述一个 Spool 后端的契约差异。
@@ -22,10 +22,10 @@ type Options struct {
 }
 
 // Delivery 构造用于契约测试的最小 delivery。
-func Delivery(receipt string) transport.Delivery {
-	return transport.Delivery{
-		Receipt: transport.Receipt(receipt),
-		Raw:     transport.RawEvent{Payload: []byte(receipt)},
+func Delivery(receipt string) deliverywire.Delivery {
+	return deliverywire.Delivery{
+		Receipt: deliverywire.Receipt(receipt),
+		Raw:     deliverywire.RawEvent{Payload: []byte(receipt)},
 	}
 }
 
@@ -56,7 +56,7 @@ func AppendDedupAndRead(t *testing.T, newSpool func(*testing.T) spool.Spool) {
 		if err != nil {
 			t.Fatalf("Append(%s): %v", r, err)
 		}
-		if st.Seq == 0 || st.Pos == "" || st.Receipt != transport.Receipt(r) {
+		if st.Seq == 0 || st.Pos == "" || st.Receipt != deliverywire.Receipt(r) {
 			t.Fatalf("Append(%s) = %+v, want receipt/seq/pos", r, st)
 		}
 		if len(stored) > 0 && st.Seq <= stored[len(stored)-1].Seq {
@@ -251,7 +251,7 @@ func ConcurrentUniqueReceipts(t *testing.T, newSpool func(*testing.T) spool.Spoo
 	if len(items) != n {
 		t.Fatalf("Read = %d items, want %d", len(items), n)
 	}
-	seenReceipts := make(map[transport.Receipt]bool, n)
+	seenReceipts := make(map[deliverywire.Receipt]bool, n)
 	seenSeq := make(map[uint64]bool, n)
 	for i, d := range items {
 		if d.Seq == 0 || d.Pos == "" {
@@ -275,10 +275,10 @@ func ValueIsolation(t *testing.T, newSpool func(*testing.T) spool.Spool) {
 	t.Helper()
 	ctx := context.Background()
 	s := newSpool(t)
-	cursor := transport.Cursor("cur-1")
-	d := transport.Delivery{
+	cursor := deliverywire.Cursor("cur-1")
+	d := deliverywire.Delivery{
 		Receipt: "iso",
-		Raw: transport.RawEvent{
+		Raw: deliverywire.RawEvent{
 			Payload: []byte("original"),
 			Headers: map[string]string{"k": "v"},
 		},
@@ -330,7 +330,7 @@ func EmptyReceiptAndInvalidPos(t *testing.T, newSpool func(*testing.T) spool.Spo
 	t.Helper()
 	ctx := context.Background()
 	s := newSpool(t)
-	if _, err := s.Append(ctx, transport.Delivery{}); err == nil {
+	if _, err := s.Append(ctx, deliverywire.Delivery{}); err == nil {
 		t.Fatal("Append(empty receipt) should fail")
 	}
 	if items, err := s.Read(ctx, ""); err != nil || len(items) != 0 {
@@ -339,7 +339,7 @@ func EmptyReceiptAndInvalidPos(t *testing.T, newSpool func(*testing.T) spool.Spo
 	if _, err := s.Append(ctx, Delivery("ok")); err != nil {
 		t.Fatalf("Append ok: %v", err)
 	}
-	if _, err := s.Read(ctx, transport.Pos("not-a-valid-position")); err == nil {
+	if _, err := s.Read(ctx, deliverywire.Pos("not-a-valid-position")); err == nil {
 		t.Fatal("Read invalid pos should fail")
 	}
 }
@@ -374,28 +374,28 @@ func Stats(t *testing.T, newSpool func(*testing.T) spool.Spool) {
 	}
 }
 
-func collect(t *testing.T, ctx context.Context, s spool.Spool) []transport.Delivery {
+func collect(t *testing.T, ctx context.Context, s spool.Spool) []deliverywire.Delivery {
 	t.Helper()
 	ch, err := s.Replay(ctx)
 	if err != nil {
 		t.Fatalf("Replay: %v", err)
 	}
-	var out []transport.Delivery
+	var out []deliverywire.Delivery
 	for d := range ch {
 		out = append(out, d)
 	}
 	return out
 }
 
-func receipts(items []transport.Delivery) []transport.Receipt {
-	out := make([]transport.Receipt, len(items))
+func receipts(items []deliverywire.Delivery) []deliverywire.Receipt {
+	out := make([]deliverywire.Receipt, len(items))
 	for i, d := range items {
 		out[i] = d.Receipt
 	}
 	return out
 }
 
-func equalReceipts(items []transport.Delivery, want ...transport.Receipt) bool {
+func equalReceipts(items []deliverywire.Delivery, want ...deliverywire.Receipt) bool {
 	if len(items) != len(want) {
 		return false
 	}

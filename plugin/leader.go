@@ -26,6 +26,9 @@ type LeaderConfig struct {
 	RetryInterval time.Duration
 	// NewHost 每次成为 leader 时创建全新的 Cluster Host。
 	NewHost func() (*Host, error)
+	// NewHostWithFence 与 NewHost 相同，但把当前 leader term 的 lease
+	// epoch fencing 视图注入 Host/scheduler（#629）。设置后优先使用。
+	NewHostWithFence func(*LeaderFence) (*Host, error)
 	// OnActive 在 Cluster Host 启动后调用。
 	OnActive func(*Host)
 	// OnInactive 在 Cluster Host 停止前调用。
@@ -44,6 +47,72 @@ type Leader struct {
 
 	mu     sync.Mutex
 	active bool
+	fence  *LeaderFence
+}
+
+// LeaderFence 是当前 cluster leader term 的 lease 所有权与 epoch 视图（#629）。
+//
+// 它实现 scheduler.Ownership（Owner/Epoch/Owned）；lease 续约失败或 term
+// 结束时 Owned 立刻变为 false，旧 leader 的 scheduler 持久化提交被 fencing
+// 拒绝，新 leader 以更高 epoch 接管。
+type LeaderFence struct {
+	mu    sync.RWMutex
+	owner string
+	epoch uint64
+	owned bool
+}
+
+func newLeaderFence(owner string, epoch uint64, owned bool) *LeaderFence {
+	return &LeaderFence{owner: owner, epoch: epoch, owned: owned}
+}
+
+// Owner 返回 leader 节点标识。
+func (f *LeaderFence) Owner() string {
+	if f == nil {
+		return ""
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.owner
+}
+
+// Epoch 返回当前 leader lease epoch。
+func (f *LeaderFence) Epoch() uint64 {
+	if f == nil {
+		return 0
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.epoch
+}
+
+// Owned 返回当前 term 是否仍持有 leader lease。
+func (f *LeaderFence) Owned() bool {
+	if f == nil {
+		return false
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.owned
+}
+
+func (f *LeaderFence) update(epoch uint64, owned bool) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.epoch = epoch
+	f.owned = owned
+	f.mu.Unlock()
+}
+
+func (f *LeaderFence) setOwned(owned bool) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.owned = owned
+	f.mu.Unlock()
 }
 
 type leaderHooks struct {
@@ -64,7 +133,7 @@ func newLeaderWithHooks(cfg LeaderConfig, hooks leaderHooks) (*Leader, error) {
 	if cfg.Owner == "" {
 		return nil, errors.New("plugin: leader owner is required")
 	}
-	if cfg.NewHost == nil {
+	if cfg.NewHost == nil && cfg.NewHostWithFence == nil {
 		return nil, errors.New("plugin: leader host factory is required")
 	}
 	if cfg.Key == "" {
@@ -104,6 +173,13 @@ func (l *Leader) Active() bool {
 	return l.active
 }
 
+// Fence 返回当前 leader term 的 fencing 视图；未持有 leader lease 时为 nil。
+func (l *Leader) Fence() *LeaderFence {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fence
+}
+
 // Run 阻塞运行 leader 循环，直到 ctx 取消。
 func (l *Leader) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
@@ -121,11 +197,26 @@ func (l *Leader) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		host, err := l.cfg.NewHost()
+		termFence := newLeaderFence(l.cfg.Owner, held.Epoch, true)
+		l.mu.Lock()
+		l.fence = termFence
+		l.mu.Unlock()
+		termCtx, termCancel := context.WithCancel(ctx)
+		var host *Host
+		if l.cfg.NewHostWithFence != nil {
+			host, err = l.cfg.NewHostWithFence(termFence)
+		} else {
+			host, err = l.cfg.NewHost()
+		}
 		if err == nil {
-			err = host.Start(ctx)
+			err = host.Start(termCtx)
 		}
 		if err != nil {
+			termFence.setOwned(false)
+			termCancel()
+			l.mu.Lock()
+			l.fence = nil
+			l.mu.Unlock()
 			l.report(fmt.Errorf("plugin: leader host: %w", err))
 			_ = l.cfg.Leases.Release(ctx, held)
 			if !l.sleepFn(ctx, l.cfg.RetryInterval) {
@@ -138,13 +229,22 @@ func (l *Leader) Run(ctx context.Context) error {
 			l.cfg.OnActive(host)
 		}
 
-		lost := l.renewLoop(ctx, &held)
+		lost := l.renewLoop(termCtx, &held, termFence)
+		// 立即撤销所有权并取消 term 上下文，确保迟到/in-flight 集群任务被
+		// fencing 拒绝且收到取消信号，再进入 OnInactive/Stop。
+		termFence.setOwned(false)
+		termCancel()
 		l.setActive(false)
 		if l.cfg.OnInactive != nil {
 			l.cfg.OnInactive(host)
 		}
 		l.stopHost(host)
 		_ = l.cfg.Leases.Release(context.Background(), held)
+		l.mu.Lock()
+		if l.fence == termFence {
+			l.fence = nil
+		}
+		l.mu.Unlock()
 		if !lost {
 			return nil
 		}
@@ -152,7 +252,7 @@ func (l *Leader) Run(ctx context.Context) error {
 	return nil
 }
 
-func (l *Leader) renewLoop(ctx context.Context, held *lease.Lease) bool {
+func (l *Leader) renewLoop(ctx context.Context, held *lease.Lease, fence *LeaderFence) bool {
 	ticks, stop := l.newTicker(l.cfg.RenewInterval)
 	defer stop()
 	for {
@@ -163,10 +263,12 @@ func (l *Leader) renewLoop(ctx context.Context, held *lease.Lease) bool {
 			next := *held
 			next.Expires = l.now().Add(l.cfg.TTL)
 			if err := l.cfg.Leases.Renew(ctx, next); err != nil {
+				fence.setOwned(false)
 				l.report(fmt.Errorf("plugin: leader lease lost: %w", err))
 				return true
 			}
 			*held = next
+			fence.update(next.Epoch, true)
 		}
 	}
 }

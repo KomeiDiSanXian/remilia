@@ -54,6 +54,10 @@ type Limiter struct {
 
 	mu       sync.Mutex
 	accounts map[string]*bucket
+
+	// #630：可选持久化配额状态与本地串行化锁。
+	persist   *persistState
+	persistMu sync.Mutex
 }
 
 type bucket struct {
@@ -99,8 +103,15 @@ func (l *Limiter) Enabled() bool { return l.cfg.QuotaEnabled() }
 //
 // 无配额配置时总是返回 nil，不分配任何状态，调用方可以无条件调用。
 func (l *Limiter) Allow(ref identity.AccountRef) error {
-	_, err := l.allowQuiet(ref, l.now(), true)
+	_, err := l.allowAt(context.Background(), ref, l.now(), true)
 	return err
+}
+
+func (l *Limiter) allowAt(ctx context.Context, ref identity.AccountRef, now time.Time, record bool) (time.Duration, error) {
+	if l.persist != nil && l.persist.store != nil {
+		return l.allowPersistent(ctx, ref, now, record)
+	}
+	return l.allowQuiet(ref, now, record)
 }
 
 // WaitInfo 描述一次 Acquire 的等待情况。
@@ -123,9 +134,12 @@ func (l *Limiter) Acquire(ctx context.Context, ref identity.AccountRef) (WaitInf
 	if !l.cfg.QuotaEnabled() {
 		return info, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	first := true
 	for {
-		retry, err := l.allowQuiet(ref, l.now(), first)
+		retry, err := l.allowAt(ctx, ref, l.now(), first)
 		if err == nil {
 			return info, nil
 		}
@@ -173,11 +187,19 @@ func (l *Limiter) allowQuiet(ref identity.AccountRef, now time.Time, record bool
 		}
 		l.accounts[key] = b
 	}
+	return evaluateBucket(b, l.cfg, ref, now, record)
+}
+
+// evaluateBucket 在可锁定或 CAS 读到的 bucket 上执行一次配额判定与更新。
+func evaluateBucket(b *bucket, cfg Config, ref identity.AccountRef, now time.Time, record bool) (time.Duration, error) {
+	if b.byReason == nil {
+		b.byReason = make(map[Reason]uint64)
+	}
 	if !b.day.Equal(utcDay(now)) {
 		b.day = utcDay(now)
 		b.dailyUsed = 0
 	}
-	if l.cfg.DailyQuota > 0 && b.dailyUsed >= l.cfg.DailyQuota {
+	if cfg.DailyQuota > 0 && b.dailyUsed >= cfg.DailyQuota {
 		if record {
 			b.throttled++
 			b.byReason[ReasonDailyQuota]++
@@ -185,21 +207,21 @@ func (l *Limiter) allowQuiet(ref identity.AccountRef, now time.Time, record bool
 		return untilNextUTCDay(now), &QuotaError{
 			Account:    ref,
 			Reason:     ReasonDailyQuota,
-			Limit:      float64(l.cfg.DailyQuota),
+			Limit:      float64(cfg.DailyQuota),
 			RetryAfter: untilNextUTCDay(now),
 		}
 	}
-	if l.cfg.PerSecond > 0 {
+	if cfg.PerSecond > 0 {
 		elapsed := now.Sub(b.last)
 		if elapsed > 0 {
-			b.tokens += elapsed.Seconds() * l.cfg.PerSecond
-			if b.tokens > float64(l.cfg.Burst) {
-				b.tokens = float64(l.cfg.Burst)
+			b.tokens += elapsed.Seconds() * cfg.PerSecond
+			if b.tokens > float64(cfg.Burst) {
+				b.tokens = float64(cfg.Burst)
 			}
 			b.last = now
 		}
 		if b.tokens < 1 {
-			retry := durationForToken(1-b.tokens, l.cfg.PerSecond)
+			retry := durationForToken(1-b.tokens, cfg.PerSecond)
 			if record {
 				b.throttled++
 				b.byReason[ReasonRate]++
@@ -207,7 +229,7 @@ func (l *Limiter) allowQuiet(ref identity.AccountRef, now time.Time, record bool
 			return retry, &QuotaError{
 				Account:    ref,
 				Reason:     ReasonRate,
-				Limit:      l.cfg.PerSecond,
+				Limit:      cfg.PerSecond,
 				RetryAfter: retry,
 			}
 		}
@@ -274,6 +296,9 @@ func (l *Limiter) Stats(ref identity.AccountRef) AccountStats {
 	}
 	if !l.cfg.QuotaEnabled() {
 		return out
+	}
+	if persisted, ok := l.persistentStats(ref); ok {
+		return persisted
 	}
 	now := l.now()
 	l.mu.Lock()

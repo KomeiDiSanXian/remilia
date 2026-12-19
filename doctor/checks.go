@@ -62,6 +62,10 @@ func (s *session) checkConfig(context.Context) Check {
 			"outbox": s.cfg.Outbox.Backend,
 			"media":  mediaBackendLabel(s.cfg.Media.Backend),
 		},
+		// #629：node/cluster 插件状态使用保留前缀，不在账号备份范围内；需要
+		// 持久化后端（file/sqlite/redis）并由运维单独备份共享状态后端。
+		"plugin_state_scope":   "node=/@node/<node-id> cluster=/@cluster (outside account backups)",
+		"plugin_state_backend": s.cfg.State.Backend,
 	}
 	refs, missing, err := scanEnvRefs(s.configPath())
 	if err != nil {
@@ -79,6 +83,10 @@ func (s *session) checkConfig(context.Context) Check {
 	check := passCheck("config parsed with strict fields (%d accounts)", len(s.cfg.Accounts))
 	if len(refs) > 0 {
 		check.Message = fmt.Sprintf("config parsed with strict fields (%d accounts; %d env vars expanded)", len(s.cfg.Accounts), len(refs))
+	}
+	if s.cfg.QoSQuotaMemory {
+		details["qos_quota_persistence"] = "process-local (state.backend=memory): resets on drain/resume/restart; use file/sqlite/redis for persistent quotas"
+		check.Hint = "set state.backend=file/sqlite/redis to persist QoS daily_used/token bucket across drain/resume/restart/failover"
 	}
 	check.Details = details
 	return check

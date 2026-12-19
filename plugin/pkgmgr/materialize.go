@@ -9,14 +9,14 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
 // materialized 是已下载、解包并通过 manifest/制品/签名校验的候选版本。
 type materialized struct {
 	candidate     *candidate
-	manifest      plugin.Manifest
+	manifest      core.Manifest
 	manifestBytes []byte
 	entry         trust.Entry
 	wasmBytes     []byte
@@ -179,7 +179,7 @@ func (m *Manager) materialize(ctx context.Context, stageDir string, cand *candid
 	}, nil
 }
 
-func parseRegistryManifest(data []byte, pkgName, expectedVersion string) (manifest plugin.Manifest, err error) {
+func parseRegistryManifest(data []byte, pkgName, expectedVersion string) (manifest core.Manifest, err error) {
 	if err := jsonx.Unmarshal(data, &manifest); err != nil {
 		return manifest, fmt.Errorf("%w: plugin %q manifest decode: %v", ErrIntegrity, pkgName, err)
 	}
@@ -189,9 +189,9 @@ func parseRegistryManifest(data []byte, pkgName, expectedVersion string) (manife
 	switch {
 	case manifest.APIVersion != "v2":
 		return manifest, fmt.Errorf("%w: plugin %q manifest api_version %q, want v2", ErrIntegrity, pkgName, manifest.APIVersion)
-	case manifest.Source != plugin.SourceWASM:
+	case manifest.Source != core.SourceWASM:
 		return manifest, fmt.Errorf("%w: plugin %q manifest source %q, want wasm", ErrIntegrity, pkgName, manifest.Source)
-	case manifest.Isolation != plugin.IsolationSandbox:
+	case manifest.Isolation != core.IsolationSandbox:
 		return manifest, fmt.Errorf("%w: plugin %q manifest isolation %q, want sandbox", ErrIntegrity, pkgName, manifest.Isolation)
 	case manifest.Name != pkgName:
 		return manifest, fmt.Errorf("%w: plugin %q manifest name %q mismatch", ErrIntegrity, pkgName, manifest.Name)
@@ -205,7 +205,7 @@ func parseRegistryManifest(data []byte, pkgName, expectedVersion string) (manife
 	return manifest, nil
 }
 
-func canonicalManifestBytes(manifest plugin.Manifest) ([]byte, error) {
+func canonicalManifestBytes(manifest core.Manifest) ([]byte, error) {
 	data, err := jsonx.MarshalIndent(manifest)
 	if err != nil {
 		return nil, fmt.Errorf("plugin pkgmgr: encode manifest: %w", err)

@@ -215,6 +215,23 @@ qos:
 - 若配额本身被 bulk 打满，interactive 的入口也会被限流（这是账号级硬上限）；
   需要区分时应给交互命令单独账号/机器人，或提高配额并依赖调度优先级。
 
+### 5.4 持久化与 HA / fencing（#630）
+
+- `BuildRuntimeWithOptions` 把账号 scoped `state.Store` 注入 `qos.NewLimiter(..., qos.WithState(st, fence))`；
+  `daily_used`、令牌桶余量/上次填充时间、allowed/throttled/byReason 统计以
+  `qos/bucket/<tenant>/<platform>/<account>` 记录在 `qos` namespace（`state.Scoped` 账号前缀内），
+  每次入口判定使用 state CAS 原子更新。drain/resume/stop-start 或 lead 迁移后新 Runtime
+  重建 Limiter 会读取同一记录，不再获得满额 burst/清零日配额。
+- 记录携带 lease epoch：旧 owner 在租约丢失（`Owned=false`）时返回 `qos.ErrNotOwner`，
+  epoch 低于记录值时返回 `qos.ErrStaleOwner`；旧/新 owner 并发写入由 CAS 串行化，
+  不会超发配额。UTC 日切换确定性清零 `daily_used`，令牌桶按经过时间补充到 burst。
+- `state.backend=memory` 时配额状态仅在进程内有效，drain/resume/重启都会重置，启动日志与
+  doctor 会明确告警；需要跨重启/HA failover 连续配额时应配置 `state.backend=file|sqlite|redis`
+  （node 模式要求 Redis）。
+- 持久化记录损坏或状态后端读写失败时 fail closed（返回 `qos.ErrQuotaStateUnavailable`），
+  不会静默放行或把配额重置为 0；重复读取统计（`Stats`）不修改记录。Redis 集成测试在
+  未设置 `REDIS_URL` 时显式 skipped，由 CI service 执行。
+
 ## 6. 指标与状态
 
 Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
@@ -261,8 +278,9 @@ Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
 
 ## 8. 已知边界
 
-- 调度状态是进程内的：重启/接管后从当前 spool/outbox 队列重建，不做跨节点
-  配额共享；至少一次语义不受影响。
+- 入口配额状态按配置的 state 后端持久化（#630）：file/sqlite/Redis 支持跨进程重启与
+  failover 连续；`state.backend=memory` 为进程内易失（启动日志告警）。spool/outbox 调度
+  队列仍从当前持久队列重建，不影响至少一次语义。
 - `qos.weights` 是 outbox shard 权重，不是账号权重；账号间公平依赖配额。
 - active shard 的发现是增量的；极大的 active 集合会增加新 shard 的发现延迟，
   但不会让已发现 shard 超过第 3.2 节的上界。

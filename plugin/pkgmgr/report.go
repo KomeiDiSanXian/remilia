@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -394,7 +394,7 @@ func (m *Manager) Outdated(ctx context.Context, req OutdatedRequest) (OutdatedRe
 			}
 			entry.LatestVersion = cand.pv.entry.Version
 			entry.LatestSource = cand.source.Name
-			installed, parseErr := plugin.ParseVersion(data.Version)
+			installed, parseErr := core.ParseVersion(data.Version)
 			if parseErr != nil {
 				msg := fmt.Sprintf("installed version %q is not semver: %v", data.Version, parseErr)
 				entry.Status = "error"
@@ -517,7 +517,7 @@ func (m *Manager) verifyOne(name string, rec *Record, cfg *configEntries, cfgPre
 			entry.Error = m.redact(verifyErr.Error())
 			return entry, verifyErr
 		}
-		var stored plugin.Manifest
+		var stored core.Manifest
 		if err := jsonx.Unmarshal(manifestData, &stored); err != nil {
 			verifyErr := fmt.Errorf("plugin %q: decode installed manifest %s: %v", name, data.ManifestPath, err)
 			entry.Status = "fail"

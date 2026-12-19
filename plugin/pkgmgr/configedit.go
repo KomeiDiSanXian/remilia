@@ -11,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 )
 
 // DefaultExternalPluginVersion 是未配置 version 时的 manifest 版本。
@@ -39,7 +39,7 @@ func (e ExternalPlugin) Normalize() ExternalPlugin {
 	}
 	out.Scope = strings.ToLower(strings.TrimSpace(out.Scope))
 	if out.Scope == "" {
-		out.Scope = string(plugin.ScopeAccount)
+		out.Scope = string(core.ScopeAccount)
 	}
 	if len(out.Events) > 0 {
 		out.Events = append([]string(nil), out.Events...)
@@ -59,27 +59,27 @@ func (e ExternalPlugin) Normalize() ExternalPlugin {
 // 分发版加载器不读取安装目录中的 manifest 副本，而是从 external_plugins
 // name/path/version/scope 重建 Manifest；包管理器必须用同一函数计算签名
 // 覆盖的 manifest 哈希，确保安装后仍能通过 Registry.Verify。
-func RuntimeManifest(e ExternalPlugin) plugin.Manifest {
+func RuntimeManifest(e ExternalPlugin) core.Manifest {
 	n := e.Normalize()
-	// 逐字段赋值而非复合字面量：pluginlint 静态扫描 plugin.Manifest 字面量，
+	// 逐字段赋值而非复合字面量：pluginlint 静态扫描 core.Manifest 字面量，
 	// 这里属于运行时构造，不应被当成构建期内置 manifest 校验。
-	var m plugin.Manifest
+	var m core.Manifest
 	m.APIVersion = "v2"
 	m.Name = n.Name
 	m.Version = n.Version
-	m.Scope = plugin.Scope(n.Scope)
-	m.Source = plugin.SourceWASM
-	m.Isolation = plugin.IsolationSandbox
+	m.Scope = core.Scope(n.Scope)
+	m.Source = core.SourceWASM
+	m.Isolation = core.IsolationSandbox
 	if len(n.Capabilities) > 0 {
-		m.Capabilities = make([]plugin.Capability, len(n.Capabilities))
+		m.Capabilities = make([]core.Capability, len(n.Capabilities))
 		for i, capability := range n.Capabilities {
-			m.Capabilities[i] = plugin.Capability(strings.TrimSpace(capability))
+			m.Capabilities[i] = core.Capability(strings.TrimSpace(capability))
 		}
 	}
 	return m
 }
 
-func capabilityNames(capabilities []plugin.Capability) []string {
+func capabilityNames(capabilities []core.Capability) []string {
 	if len(capabilities) == 0 {
 		return nil
 	}

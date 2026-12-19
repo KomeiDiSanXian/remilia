@@ -4,7 +4,7 @@
 //
 //	magic(4) version(2) flags(2) length(4) crc32c(4) payload(length)
 //
-// payload 是 transport.Delivery 的 JSON。Append 在返回前完成 fsync；
+// payload 是 deliverywire.Delivery 的 JSON。Append 在返回前完成 fsync；
 // Commit 通过一个小型 commit.json + rename 持久化已处理水位。
 //
 // #213：已提交记录（Seq 不大于 commit.json 水位）不再永久保留。达到回收阈值后，
@@ -17,7 +17,7 @@
 // 持久化的累计计数，压缩和重开都不会回退。
 //
 // #231：压缩前会把即将回收的已提交记录追加到 history/<YYYY-MM-DD>.jsonl
-// （UTC 日期，transport.Delivery 每行一条）。History 只读合并归档与内存记录，
+// （UTC 日期，deliverywire.Delivery 每行一条）。History 只读合并归档与内存记录，
 // 不推进 commit 水位、不 trim；HistoryRetention 控制归档保留窗口。归档写入失败
 // 会中止压缩，宁可暂缓回收也不丢历史。没有启用归档时，历史只覆盖仍在
 // wal.log 中的记录。
@@ -40,9 +40,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	deliverywire "github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 const (
@@ -78,13 +78,19 @@ var (
 	// ErrNotFound 表示 receipt 不存在。
 	ErrNotFound = errors.New("wal: receipt not found")
 	// ErrQuotaExceeded 表示未提交记录已占满配额，无法继续追加（#213）。
-	ErrQuotaExceeded = errors.New("wal: quota exceeded")
+	ErrQuotaExceeded = walQuotaError{}
 )
+
+type walQuotaError struct{}
+
+func (walQuotaError) Error() string        { return "wal: quota exceeded" }
+func (walQuotaError) QuotaExceeded() bool  { return true }
+func (walQuotaError) Is(target error) bool { return target == spool.ErrQuotaExceeded }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 type entry struct {
-	delivery  transport.Delivery
+	delivery  deliverywire.Delivery
 	committed bool
 	// size 是该记录在 wal.log 中的帧字节数（headerSize + payload），
 	// 用于估算可回收空间（#213）。
@@ -97,7 +103,7 @@ type appendResult struct {
 }
 
 type appendRequest struct {
-	delivery    transport.Delivery
+	delivery    deliverywire.Delivery
 	sync        bool
 	result      chan appendResult
 	reservation *appendReservation
@@ -132,8 +138,8 @@ type WAL struct {
 	compactBytes int64
 
 	entries      []*entry
-	byReceipt    map[transport.Receipt]*entry
-	pending      map[transport.Receipt]*appendReservation
+	byReceipt    map[deliverywire.Receipt]*entry
+	pending      map[deliverywire.Receipt]*appendReservation
 	nextSeq      uint64
 	committedSeq uint64
 	done         map[uint64]bool
@@ -144,7 +150,7 @@ type WAL struct {
 	// afterReceiveHook/reserveHook 是测试钩子：分别用于在 flushLoop 收集批次前
 	// 以及 receipt 预占/等待时提供确定性同步屏障。
 	afterReceiveHook atomic.Pointer[func()]
-	reserveHook      atomic.Pointer[func(transport.Receipt, bool)]
+	reserveHook      atomic.Pointer[func(deliverywire.Receipt, bool)]
 	// hook 是测试故障/崩溃注入点；生产为 nil。
 	hook func(op string, off int64) error
 
@@ -295,8 +301,8 @@ func OpenConfig(cfg Config) (*WAL, error) {
 		now:              now,
 		maxBytes:         maxLogBytes,
 		compactBytes:     compactMinBytes,
-		byReceipt:        make(map[transport.Receipt]*entry),
-		pending:          make(map[transport.Receipt]*appendReservation),
+		byReceipt:        make(map[deliverywire.Receipt]*entry),
+		pending:          make(map[deliverywire.Receipt]*appendReservation),
 		done:             make(map[uint64]bool),
 		stats:            spool.Stats{},
 		appendCh:         make(chan *appendRequest, appendQueueCap),
@@ -378,7 +384,7 @@ func (w *WAL) load() error {
 		if got, want := crc32.Checksum(payload, castagnoli), binary.BigEndian.Uint32(header[12:16]); got != want {
 			return fmt.Errorf("%w: crc mismatch at offset %d", ErrCorrupt, offset)
 		}
-		var d transport.Delivery
+		var d deliverywire.Delivery
 		if err := jsonx.Unmarshal(payload, &d); err != nil {
 			return fmt.Errorf("wal: decode delivery at offset %d: %w", offset, err)
 		}
@@ -390,7 +396,7 @@ func (w *WAL) load() error {
 			w.nextSeq = d.Seq
 		}
 		if d.Pos == "" {
-			d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
+			d.Pos = deliverywire.Pos(strconv.FormatUint(d.Seq, 10))
 		}
 		if _, exists := w.byReceipt[d.Receipt]; exists {
 			// 崩溃重试可能留下重复记录；按 receipt 取第一条。
@@ -476,7 +482,7 @@ func (w *WAL) loadCommit() error {
 // #213：去重索引只保留未提交记录和尚未回收的已提交记录；更早的 receipt
 // 在压缩后不再命中入口去重，跨 epoch 的重复投递由 DedupStore 负责
 // （见 docs/notes/35-v2-interface-decisions.md 的两层去重设计）。
-func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
+func (w *WAL) Append(ctx context.Context, d deliverywire.Delivery) (spool.Stored, error) {
 	if err := ctx.Err(); err != nil {
 		return spool.Stored{}, err
 	}
@@ -528,7 +534,7 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, e
 	}
 	if w.pending == nil {
 		// 兼容测试中直接构造的最小 WAL 字面量。
-		w.pending = make(map[transport.Receipt]*appendReservation)
+		w.pending = make(map[deliverywire.Receipt]*appendReservation)
 	}
 	res := &appendReservation{done: make(chan struct{})}
 	w.pending[d.Receipt] = res
@@ -558,7 +564,7 @@ func (w *WAL) Append(ctx context.Context, d transport.Delivery) (spool.Stored, e
 }
 
 // abortReservation 在请求尚未进入队列时回滚预占，并唤醒可能已等待的调用方。
-func (w *WAL) abortReservation(receipt transport.Receipt, res *appendReservation, err error) {
+func (w *WAL) abortReservation(receipt deliverywire.Receipt, res *appendReservation, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if cur, ok := w.pending[receipt]; ok && cur == res {
@@ -698,7 +704,7 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 	}
 	var buf bytes.Buffer
 	out := make([]*pendingFrame, 0, len(reqs))
-	byReceipt := make(map[transport.Receipt]*pendingFrame, len(reqs))
+	byReceipt := make(map[deliverywire.Receipt]*pendingFrame, len(reqs))
 	var duplicates []duplicateFrame
 	// #213：先在局部变量上分配 Seq，只有落盘成功后才提交 nextSeq；
 	// 配额拒绝等可恢复错误不能留下 Seq 空洞，否则连续 commit 水位会永远卡住。
@@ -728,7 +734,7 @@ func (w *WAL) flushChunk(reqs []*appendRequest) {
 		}
 		seq := next + 1
 		d.Seq = seq
-		d.Pos = transport.Pos(strconv.FormatUint(d.Seq, 10))
+		d.Pos = deliverywire.Pos(strconv.FormatUint(d.Seq, 10))
 		payload, err := jsonx.Marshal(d)
 		if err != nil {
 			w.completeRequestLocked(req, spool.Stored{}, fmt.Errorf("wal: encode delivery: %w", err))
@@ -963,7 +969,7 @@ func (w *WAL) compactLocked() error {
 	w.file = f
 	w.logBytes = int64(buf.Len())
 	w.entries = tail
-	w.byReceipt = make(map[transport.Receipt]*entry, len(tail))
+	w.byReceipt = make(map[deliverywire.Receipt]*entry, len(tail))
 	for _, e := range tail {
 		w.byReceipt[e.delivery.Receipt] = e
 	}
@@ -1000,7 +1006,7 @@ func (w *WAL) recoverAfterCompact(cause error) error {
 // Read 返回 Pos 大于 from 的记录。
 //
 // #213：已提交且被压缩回收的记录不再返回；未提交记录及其顺序保持不变。
-func (w *WAL) Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error) {
+func (w *WAL) Read(ctx context.Context, from deliverywire.Pos) ([]deliverywire.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1010,7 +1016,7 @@ func (w *WAL) Read(ctx context.Context, from transport.Pos) ([]transport.Deliver
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	out := make([]transport.Delivery, 0, len(w.entries))
+	out := make([]deliverywire.Delivery, 0, len(w.entries))
 	for _, e := range w.entries {
 		if e.delivery.Seq > after {
 			out = append(out, cloneDelivery(e.delivery))
@@ -1023,7 +1029,7 @@ func (w *WAL) Read(ctx context.Context, from transport.Pos) ([]transport.Deliver
 //
 // #261：乱序提交立即写入 commit.json 的 done 列表，而不是只留在内存里；
 // 这样重启后既不会重放已提交记录，也可以安全回收它们。
-func (w *WAL) Commit(ctx context.Context, receipt transport.Receipt) error {
+func (w *WAL) Commit(ctx context.Context, receipt deliverywire.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1079,19 +1085,19 @@ func (w *WAL) Commit(ctx context.Context, receipt transport.Receipt) error {
 //
 // #213：已提交记录可能已被压缩回收，因此内存中保留的只有未提交记录和
 // 乱序提交但尚未越过连续水位的记录；返回值与回收前一致。
-func (w *WAL) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
+func (w *WAL) Replay(ctx context.Context) (<-chan deliverywire.Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	w.mu.Lock()
-	pending := make([]transport.Delivery, 0, len(w.entries))
+	pending := make([]deliverywire.Delivery, 0, len(w.entries))
 	for _, e := range w.entries {
 		if !e.committed && !w.done[e.delivery.Seq] {
 			pending = append(pending, cloneDelivery(e.delivery))
 		}
 	}
 	w.mu.Unlock()
-	ch := make(chan transport.Delivery, len(pending))
+	ch := make(chan deliverywire.Delivery, len(pending))
 	go func() {
 		defer close(ch)
 		for _, d := range pending {
@@ -1231,7 +1237,7 @@ func (w *WAL) writeCommit(seq uint64, committed uint64, extra uint64) error {
 	return nil
 }
 
-func parsePos(p transport.Pos) (uint64, error) {
+func parsePos(p deliverywire.Pos) (uint64, error) {
 	if p == "" {
 		return 0, nil
 	}
@@ -1282,7 +1288,7 @@ func syncDir(dir string) {
 	_ = d.Close()
 }
 
-func cloneDelivery(d transport.Delivery) transport.Delivery {
+func cloneDelivery(d deliverywire.Delivery) deliverywire.Delivery {
 	c := d
 	c.Raw.Payload = append([]byte(nil), d.Raw.Payload...)
 	if d.Raw.Headers != nil {
