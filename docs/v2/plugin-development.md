@@ -164,8 +164,55 @@ Descriptor{
 ```
 
 可用类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、
-`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeAny`（空串等价 `any`）。
+`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeSecret`、`ConfigTypeFilePath`、
+`ConfigTypeAny`（空串等价 `any`）。
 未声明 `ConfigSchema` 的插件保持原始透传，读取时仍需类型断言与默认值回退。
+
+`#425` 扩展了可选校验元数据（YAML/JSON/Go 字段同名，旧的 schema 保持可用）：
+
+```go
+ConfigSchema: []plugin.ConfigField{
+    {Key: "mode", Type: plugin.ConfigTypeString, Default: "fast", Enum: []string{"fast", "safe"}},
+    {Key: "timeout", Type: plugin.ConfigTypeDuration, Default: "10s"},
+    {Key: "retries", Type: plugin.ConfigTypeInt, Default: 3, Min: plugin.Number(1), Max: plugin.Number(5)},
+    {Key: "tags", Type: plugin.ConfigTypeStringList, Min: plugin.Number(0), Max: plugin.Number(8), Pattern: `^[a-z]+$`},
+    {Key: "api_token", Type: plugin.ConfigTypeSecret, Secret: true, Pattern: `^tok-[0-9]+$`},
+    {Key: "cert_file", Type: plugin.ConfigTypeFilePath, RequiredIf: &plugin.ConfigCondition{Key: "mode", Value: "safe"}},
+    {Key: "webhook", Type: plugin.ConfigTypeString, Pattern: `^https://`, When: &plugin.ConfigCondition{Key: "mode", Op: "not_equals", Value: "fast"}},
+}
+```
+
+- `enum` 支持 string/secret/file_path/int/float/bool；`pattern`/`regex` 二选一（string、secret、
+  file_path 及 string_list 元素）；`min`/`max` 为闭区间，作用于数值、字符串 rune 长度或列表长度；
+- `type: secret` / `secret: true` 字段在 `--check`、Host 启动与 harness 校验错误、日志、审计中
+  脱敏为 `"[REDACTED]"`（`app.CollectConfigSecrets` 也会收集 schema secret 值）；
+- `type: file_path` 校验非空/控制字符/路径形式，可选 `must_exist: true` 要求存在且是普通文件；
+- `required_if` 支持 `equals`/`not_equals`/`in`/`not_in`/`non_empty`/`empty` 条件必填；
+  `when` 为条件校验（条件不满足时跳过 enum/pattern/min/max，类型转换仍执行）；条件引用必须
+  是同一 schema 中声明的其他字段且不能自引用；
+- 默认值同样必须满足约束；非法 schema 在 `Registry.Register`/`ValidateConfigSchema`/`--check`
+  阶段直接失败；校验错误包含 `plugin: config "<name>": config key "<key>"` 路径与原因。
+
+## 6.5 WASM 插件脚手架与本地测试（#425）
+
+外部 WASM 插件作者可使用分发版 CLI 与公开 testkit：
+
+```bash
+remilia plugin new echo --sdk /path/to/remilia   # 生成可离线构建的项目骨架
+remilia plugin test --dir echo                   # 真实 wasm 沙箱执行 fixtures（失败非零退出 + diff）
+remilia plugin dev  --dir echo                   # 重建/热重载 + mock 平台 + 确定性时钟/状态
+remilia plugin inspect --dir echo
+```
+
+生成项目包含 `manifest.json`、`config.schema.json`、`plugin.go`（`plugin/wasm/sdk` 声明）、
+`fixtures/*.json`、`remilia.yaml` 与锁定 lockfile/sign/verify/pluginlint/--check 流程的 README。
+`plugin/wasm/sdk` 是纯 Go guest SDK（确定性构建符合 v2 ABI 的 `.wasm`，无需 TinyGo/Rust/wat2wasm）；
+`plugin/wasm/harness` 提供确定性虚拟时钟（默认 `2026-01-01T00:00:00Z`）、种子化 ID、账号/插件
+隔离状态、mock 平台、效果/宿主调用/能力拒绝捕获与默认拒绝网络的 HTTP 客户端。fixture 断言
+`effects`/`host_calls`（子集匹配）、`capability_denials`（子集匹配）与 `state`（严格匹配），
+失败输出路径化 diff。完整 fixture 格式、热重载/失败回滚/清理语义与签名工作流见
+[WASM 插件开发指南](../06-plugins/wasm-plugin-development.md)；`pluginlint` 同时扫描外部项目的
+`manifest.json` 并校验 lockfile/签名漂移。
 
 ```go
 func configString(cfg map[string]any, key, def string) string {
@@ -197,6 +244,8 @@ func configString(cfg map[string]any, key, def string) string {
 ```bash
 go test ./builtin/hello -run TestHello -v
 go run ./tools/pluginlint ./builtin/hello
+# 外部 WASM 插件（#425）
+remilia plugin test --dir <plugin-dir>
 ```
 
 - 用 `state.NewMemory()`、`engine.New()` 做单元测试；参考 `builtin/ping/ping_test.go`。

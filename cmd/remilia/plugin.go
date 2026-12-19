@@ -191,6 +191,14 @@ func runPluginCommand(args []string, stdout, stderr io.Writer) int {
 		return runPluginVerify(args[1:], stdout, stderr)
 	case "recover":
 		return runPluginRecover(args[1:], stdout, stderr)
+	case "new":
+		return runPluginNew(args[1:], stdout, stderr)
+	case "dev":
+		return runPluginDev(args[1:], stdout, stderr)
+	case "test":
+		return runPluginTest(args[1:], stdout, stderr)
+	case "inspect":
+		return runPluginInspect(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		pluginUsage(stdout)
 		return 0
@@ -213,8 +221,16 @@ Usage:
   remilia plugin outdated [--config path] [--channel ...] [--source name] [--allow-prerelease] [--json]
   remilia plugin verify  [--config path] [<name>] [--json] [--sbom]
   remilia plugin recover [--config path] [--json]
+  remilia plugin new     <name> [--dir path] [--version 1.0.0] [--scope account|node|cluster] [--capability list] [--sdk path] [--force]
+  remilia plugin dev     [--dir path] [--config path] [--event json] [--no-watch] [--json]
+  remilia plugin test    [--dir path] [--fixtures path] [--artifact path] [--no-build] [--run name] [--concurrency n] [--json]
+  remilia plugin inspect [--dir path] [--json]
 
 Notes:
+  - new/dev/test/inspect are the local WASM guest SDK & harness tooling (#425): new scaffolds a
+    buildable Go SDK project with manifest/config schema/fixtures/README; dev rebuilds and hot-reloads
+    guest/config with a deterministic mock platform; test runs fixture assertions (effects, host calls,
+    capability denials, state) through the real wazero sandbox and exits non-zero with path diffs.
   - install/update fetch signed manifest + artifact from plugins.registry.sources (local directory or HTTPS index),
     verify checksum/manifest/lockfile signature/trust policy, then stage and commit atomically.
   - Failures leave existing artifacts, external_plugins config and plugin lockfile unchanged.

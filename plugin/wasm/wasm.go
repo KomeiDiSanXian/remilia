@@ -274,6 +274,12 @@ type Options struct {
 	// HTTPClient 覆盖受控 HTTP 的客户端（测试/回放注入）；nil 使用禁止代理与
 	// 重定向的默认客户端。
 	HTTPClient HTTPDoer
+	// HostCallObserver 在每次 guest 调用宿主函数后收到一份观察记录（#425）。
+	//
+	// 记录包含函数名、能力、请求/响应 JSON（能力函数）、状态码与结构化错误；
+	// host_log/host_now 也会被记录。观察者在 guest 调用期间同步执行（持有实例
+	// 调用锁），必须快速返回且不得回调 Plugin 方法。nil 表示不观察。
+	HostCallObserver func(HostCall)
 }
 
 func (o Options) normalized() Options {
@@ -356,10 +362,11 @@ type Plugin struct {
 	media      media.Store
 	now        func() time.Time
 
-	httpPolicy   HTTPPolicy
-	httpClient   HTTPDoer
-	ownHTTP      *http.Client
-	secretValues []string
+	httpPolicy       HTTPPolicy
+	httpClient       HTTPDoer
+	ownHTTP          *http.Client
+	secretValues     []string
+	hostCallObserver func(HostCall)
 
 	timersMu sync.Mutex
 	timers   map[string]hostTimerState
@@ -472,11 +479,25 @@ func dedupeEventKinds(in []event.Kind) []event.Kind {
 //
 // start 段会在实例化时执行；加载/注册阶段（包括 --check）不应运行 guest
 // 代码，因此这里刻意不做 InstantiateModule。
+// wazeroRuntimeMu 串行化 wazero runtime 创建。wazero v1.12 的
+// version.GetWazeroVersion 懒初始化全局缓存不是并发安全的，多实例并发加载会
+// 触发 -race 竞态（#425 并行 dev/test harness 暴露）；这里只保护创建窗口，
+// 不串行化 guest 调用/执行。
+//
+//pluginlint:allow: serializes wazero v1.12 lazy global version cache initialization across concurrent runtimes.
+var wazeroRuntimeMu sync.Mutex
+
+func newWazeroRuntime(ctx context.Context, cfg wazero.RuntimeConfig) wazero.Runtime {
+	wazeroRuntimeMu.Lock()
+	defer wazeroRuntimeMu.Unlock()
+	return wazero.NewRuntimeWithConfig(ctx, cfg)
+}
+
 func probeArtifact(ctx context.Context, artifact []byte, manifest plugin.Manifest, opts Options) error {
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(opts.MemoryLimitPages).
 		WithDebugInfoEnabled(false)
-	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
+	rt := newWazeroRuntime(ctx, cfg)
 	defer func() { _ = rt.Close(context.Background()) }()
 	compiled, err := rt.CompileModule(ctx, artifact)
 	if err != nil {
@@ -595,15 +616,16 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 		ctx = pctx.Ctx
 	}
 	p := &Plugin{
-		manifest:        b.manifest,
-		opts:            b.opts,
-		name:            b.manifest.Name,
-		logger:          logger,
-		loggerHasPlugin: loggerHasPlugin,
-		scope:           b.manifest.Scope,
-		now:             b.opts.Now,
-		timers:          make(map[string]hostTimerState),
-		httpPolicy:      b.opts.HTTPPolicy,
+		manifest:         b.manifest,
+		opts:             b.opts,
+		name:             b.manifest.Name,
+		logger:           logger,
+		loggerHasPlugin:  loggerHasPlugin,
+		scope:            b.manifest.Scope,
+		now:              b.opts.Now,
+		timers:           make(map[string]hostTimerState),
+		httpPolicy:       b.opts.HTTPPolicy,
+		hostCallObserver: b.opts.HostCallObserver,
 	}
 	p.slots = make(chan struct{}, b.opts.MaxConcurrency)
 	if pctx != nil {
@@ -655,14 +677,14 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 		p.ownHTTP = newSafeHTTPClient()
 		p.httpClient = p.ownHTTP
 	}
-	p.secretValues = sortedSecretValues(b.opts.HTTPPolicy.Secrets)
+	p.secretValues = collectSecretValues(b.opts.HTTPPolicy.Secrets, b.opts.ConfigSchema, configForSecrets(pctx, b.opts.Config))
 
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(b.opts.MemoryLimitPages).
 		// 超时/取消必须能终止 guest 执行（含死循环）。
 		WithCloseOnContextDone(true).
 		WithDebugInfoEnabled(false)
-	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
+	rt := newWazeroRuntime(ctx, cfg)
 	p.runtime = rt
 	if err := p.instantiate(ctx, b.artifact); err != nil {
 		_ = rt.Close(context.Background())
@@ -729,13 +751,40 @@ func extractMediaStore(raw any) media.Store {
 	}
 }
 
-func sortedSecretValues(secrets map[string]string) []string {
-	if len(secrets) == 0 {
-		return nil
+func configForSecrets(pctx *plugin.Context, fallback map[string]any) map[string]any {
+	if pctx != nil && pctx.Config != nil {
+		return pctx.Config
 	}
-	seen := make(map[string]struct{}, len(secrets))
-	out := make([]string, 0, len(secrets))
-	for _, value := range secrets {
+	return fallback
+}
+
+// collectSecretValues 合并 HTTP secret 与 ConfigSchema 中声明为 secret 的
+// 配置值（#425），确保它们不会出现在宿主错误、日志、审计或 guest 可见结果中。
+func collectSecretValues(httpSecrets map[string]string, schema []plugin.ConfigField, cfg map[string]any) []string {
+	values := make([]string, 0, len(httpSecrets))
+	for _, value := range httpSecrets {
+		values = append(values, value)
+	}
+	if len(schema) > 0 && len(cfg) > 0 {
+		for _, field := range schema {
+			if !field.IsSecret() {
+				continue
+			}
+			switch value := cfg[field.Key].(type) {
+			case string:
+				values = append(values, value)
+			case time.Duration:
+				values = append(values, value.String())
+			}
+		}
+	}
+	return normalizeSecretValues(values)
+}
+
+func normalizeSecretValues(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
 		if value == "" {
 			continue
 		}

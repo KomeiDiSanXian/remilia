@@ -4,9 +4,15 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 配置字段的期望类型。ConfigField.Type 取这些值之一（空串等价于 "any"）。
@@ -23,31 +29,88 @@ const (
 	ConfigTypeDuration = "duration"
 	// ConfigTypeStringList 表示字符串列表；[]any 中元素必须都是字符串（归一化为 []string）。
 	ConfigTypeStringList = "string_list"
+	// ConfigTypeSecret 表示敏感字符串（#425）；值按 string 处理，校验错误与日志中永不回显原值。
+	ConfigTypeSecret = "secret"
+	// ConfigTypeFilePath 表示文件路径字符串（#425）；校验非空、无控制字符，可选 must_exist。
+	ConfigTypeFilePath = "file_path"
 	// ConfigTypeAny 表示不做类型检查。
 	ConfigTypeAny = "any"
 )
+
+// ConfigCondition 是字段条件校验（#425）：当另一个配置键满足条件时生效。
+//
+// Op 取值：equals（默认）、not_equals、in、not_in、non_empty、empty。
+// 条件比较使用配置值的规范化字符串形式；nil/缺失在 non_empty 下为 false、empty 下为 true。
+type ConfigCondition struct {
+	// Key 是被比较的另一个 schema 字段键名。
+	Key string `yaml:"key" json:"key"`
+	// Op 是条件运算符；空串等价于 equals。
+	Op string `yaml:"op,omitempty" json:"op,omitempty"`
+	// Value 是 equals/not_equals 的比较值。
+	Value any `yaml:"value,omitempty" json:"value,omitempty"`
+	// Values 是 in/not_in 的候选值集合。
+	Values []any `yaml:"values,omitempty" json:"values,omitempty"`
+}
 
 // ConfigField 声明 plugins.<name> 的一个配置字段。
 //
 // 示例：
 //
 //	ConfigSchema: []plugin.ConfigField{
-//	    {Key: "mode", Type: plugin.ConfigTypeString, Required: true, Description: "运行模式"},
+//	    {Key: "mode", Type: plugin.ConfigTypeString, Required: true, Enum: []string{"fast", "safe"}, Description: "运行模式"},
 //	    {Key: "timeout", Type: plugin.ConfigTypeDuration, Default: "10s"},
-//	    {Key: "limit", Type: plugin.ConfigTypeInt, Default: 100},
+//	    {Key: "limit", Type: plugin.ConfigTypeInt, Default: 100, Min: plugin.Number(1), Max: plugin.Number(1000)},
+//	    {Key: "token", Type: plugin.ConfigTypeSecret, Required: true},
+//	    {Key: "cert", Type: plugin.ConfigTypeFilePath, RequiredIf: &plugin.ConfigCondition{Key: "mode", Value: "safe"}},
 //	}
 type ConfigField struct {
 	// Key 是配置键名（必填）。
-	Key string
+	Key string `yaml:"key" json:"key"`
 	// Type 是期望类型，取值见 ConfigType* 常量；空串等价于 ConfigTypeAny。
 	// 为便于从 v1 迁移，也接受 "[]string"、"float64"、"map" 写法。
-	Type string
+	Type string `yaml:"type,omitempty" json:"type,omitempty"`
 	// Required 表示该键必须由用户显式配置。
-	Required bool
+	Required bool `yaml:"required,omitempty" json:"required,omitempty"`
 	// Default 是缺省值；仅在 Key 缺失（或为 null）时填入。Required 与 Default 互斥。
-	Default any
+	Default any `yaml:"default,omitempty" json:"default,omitempty"`
 	// Description 是面向用户的说明（不参与校验）。
-	Description string
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	// Enum 限制允许取值（#425）；适用于 string/secret/file_path/int/float/bool。
+	Enum []string `yaml:"enum,omitempty" json:"enum,omitempty"`
+	// Pattern 是 string/secret/file_path（以及 string_list 每个元素）必须匹配的 Go RE2 正则（#425）。
+	Pattern string `yaml:"pattern,omitempty" json:"pattern,omitempty"`
+	// Regex 是 Pattern 的别名（YAML/JSON 兼容字段）；两者不能同时设置。
+	Regex string `yaml:"regex,omitempty" json:"regex,omitempty"`
+	// Min 是闭区间下界（#425）：数值型为数值下界；字符串为 rune 长度；string_list 为元素个数。
+	Min *float64 `yaml:"min,omitempty" json:"min,omitempty"`
+	// Max 是闭区间上界（#425）；语义同 Min。
+	Max *float64 `yaml:"max,omitempty" json:"max,omitempty"`
+	// Secret 标记该字段值为敏感值（#425）：校验错误、诊断日志与审计不会回显原值。
+	Secret bool `yaml:"secret,omitempty" json:"secret,omitempty"`
+	// MustExist 仅用于 file_path：为 true 时校验路径存在且是普通文件（#425）。
+	MustExist bool `yaml:"must_exist,omitempty" json:"must_exist,omitempty"`
+	// RequiredIf 表示条件必填（#425）：条件满足时该键必须显式配置（或由 Default 提供）。
+	RequiredIf *ConfigCondition `yaml:"required_if,omitempty" json:"required_if,omitempty"`
+	// When 表示条件校验（#425）：条件不满足时跳过 enum/pattern/min/max 校验（类型与转换仍执行）。
+	When *ConfigCondition `yaml:"when,omitempty" json:"when,omitempty"`
+
+	secret bool // 归一化后是否按 secret 处理（Type=secret 或 Secret=true）
+	typ    string
+	re     *regexp.Regexp
+}
+
+// Number 返回 float64 指针，便于在 ConfigField 中书写 Min/Max 边界。
+//
+//go:fix inline
+func Number(v float64) *float64 { return new(v) }
+
+// IsSecret 报告字段是否应按敏感值脱敏（Type=secret 或 Secret=true）。
+func (f ConfigField) IsSecret() bool {
+	if f.Secret {
+		return true
+	}
+	typ, err := normalizeConfigType(f.Type)
+	return err == nil && typ == ConfigTypeSecret
 }
 
 // ValidateConfig 按 schema 校验一份插件配置，返回填充默认值后的新 map。
@@ -57,10 +120,12 @@ type ConfigField struct {
 //   - schema 中未声明的键视为错误（未知键），便于在启动前发现拼写错误；
 //   - 值为 null 等价于缺失：有 Default 填默认值，Required 则报错；
 //   - 已知键按声明类型校验，并在必要时归一化（如 float64(3) -> int(3)、[]any -> []string）；
+//   - enum/pattern/min/max/secret/file_path 与 required_if/when 条件校验见 ConfigField；
 //   - 不会修改 raw；返回值是独立 map，可安全交给插件使用。
 //
-// schema 定义本身非法（重复键、未知类型、Required+Default、默认值类型不符）时也会
-// 返回错误；这类错误通常在 Registry.Register 阶段就会被拒绝。
+// schema 定义本身非法（重复键、未知类型、Required+Default、默认值类型不符、
+// 非法正则/边界、条件引用未知键等）时也会返回错误；这类错误通常在 Registry.Register
+// 阶段就会被拒绝。
 func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, error) {
 	return validateConfig(schema, raw, nil)
 }
@@ -90,22 +155,44 @@ func validateConfig(schema []ConfigField, raw map[string]any, reserved map[strin
 			return nil, fmt.Errorf("unknown config key(s) %s (allowed: %s)", quoteConfigKeys(unknown), strings.Join(keys, ", "))
 		}
 	}
+	// effective 保存用于条件判断的值：显式值优先，否则使用默认值。
+	effective := make(map[string]any, len(keys))
+	for _, key := range keys {
+		field := fields[key]
+		if value, ok := raw[key]; ok && value != nil {
+			effective[key] = value
+			continue
+		}
+		if field.Default != nil {
+			effective[key] = field.Default
+		}
+	}
 	for _, key := range keys {
 		field := fields[key]
 		value, ok := raw[key]
 		if !ok || value == nil {
-			switch {
-			case field.Required:
-				return nil, fmt.Errorf("required config key %q is missing", key)
-			case field.Default != nil:
+			if field.Default != nil {
+				if err := validateFieldConstraints(key, field, field.Default, effective); err != nil {
+					return nil, err
+				}
 				out[key] = cloneConfigValue(field.Default)
-			default:
-				delete(out, key)
+				continue
 			}
+			required, why := fieldRequiredFor(field, effective)
+			if required {
+				if why != "" {
+					return nil, fmt.Errorf("required config key %q is missing (%s)", key, why)
+				}
+				return nil, fmt.Errorf("required config key %q is missing", key)
+			}
+			delete(out, key)
 			continue
 		}
-		coerced, err := coerceConfigValue(key, field.Type, value)
+		coerced, err := coerceConfigValueTyped(key, field, value)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateFieldConstraints(key, field, coerced, effective); err != nil {
 			return nil, err
 		}
 		out[key] = coerced
@@ -129,28 +216,409 @@ func compileConfigSchema(schema []ConfigField) (map[string]ConfigField, []string
 		if err != nil {
 			return nil, nil, fmt.Errorf("plugin: config schema %q: %w", key, err)
 		}
+		field.Key = key
+		field.Type = typ
+		field.secret = field.Secret || typ == ConfigTypeSecret
+		field.typ = typ
+		if err := compileFieldConstraints(&field); err != nil {
+			return nil, nil, fmt.Errorf("plugin: config schema %q: %w", key, err)
+		}
 		if field.Required && field.Default != nil {
 			return nil, nil, fmt.Errorf("plugin: config schema %q: required field must not declare a default", key)
 		}
 		if field.Default != nil {
-			defaultValue, err := coerceConfigValue(key, typ, field.Default)
+			defaultValue, err := coerceConfigValueTyped(key, field, field.Default)
 			if err != nil {
 				return nil, nil, fmt.Errorf("plugin: config schema %q: invalid default: %w", key, err)
 			}
 			// 默认值也按声明类型归一化，避免 Config 中出现 float64(3) 这类跨类型值。
 			field.Default = defaultValue
 		}
-		field.Key = key
-		field.Type = typ
 		fields[key] = field
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	// 条件引用必须在同一 schema 中声明，且不能自引用；同时校验默认值自身满足约束。
+	defaults := make(map[string]any, len(keys))
+	for _, key := range keys {
+		if fields[key].Default != nil {
+			defaults[key] = fields[key].Default
+		}
+	}
+	for _, key := range keys {
+		field := fields[key]
+		for name, cond := range map[string]*ConfigCondition{"required_if": field.RequiredIf, "when": field.When} {
+			if cond == nil {
+				continue
+			}
+			if _, ok := fields[cond.Key]; !ok {
+				return nil, nil, fmt.Errorf("plugin: config schema %q: %s references unknown key %q", key, name, cond.Key)
+			}
+			if cond.Key == key {
+				return nil, nil, fmt.Errorf("plugin: config schema %q: %s must not reference the field itself", key, name)
+			}
+		}
+		if field.Default != nil {
+			if err := validateFieldConstraints(key, field, field.Default, defaults); err != nil {
+				return nil, nil, fmt.Errorf("plugin: config schema %q: invalid default: %w", key, err)
+			}
+		}
+	}
 	return fields, keys, nil
 }
 
+func compileFieldConstraints(field *ConfigField) error {
+	// Pattern / Regex 别名。
+	if strings.TrimSpace(field.Pattern) != "" && strings.TrimSpace(field.Regex) != "" {
+		return fmt.Errorf("pattern and regex are aliases; set only one")
+	}
+	pattern := strings.TrimSpace(field.Pattern)
+	if pattern == "" {
+		pattern = strings.TrimSpace(field.Regex)
+	}
+	if pattern != "" {
+		switch field.typ {
+		case ConfigTypeString, ConfigTypeSecret, ConfigTypeFilePath, ConfigTypeStringList:
+		default:
+			return fmt.Errorf("pattern/regex is not supported for type %s", field.typ)
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return fmt.Errorf("invalid pattern %q: %w", pattern, err)
+		}
+		field.re = re
+	}
+	// Enum 支持标量类型；校验每个枚举项可解析。
+	if len(field.Enum) > 0 {
+		switch field.typ {
+		case ConfigTypeString, ConfigTypeSecret, ConfigTypeFilePath:
+		case ConfigTypeInt:
+			for _, item := range field.Enum {
+				if _, err := strconv.Atoi(strings.TrimSpace(item)); err != nil {
+					return fmt.Errorf("enum value %q is not a valid int", item)
+				}
+			}
+		case ConfigTypeFloat:
+			for _, item := range field.Enum {
+				if _, err := strconv.ParseFloat(strings.TrimSpace(item), 64); err != nil {
+					return fmt.Errorf("enum value %q is not a valid float", item)
+				}
+			}
+		case ConfigTypeBool:
+			for _, item := range field.Enum {
+				if _, err := strconv.ParseBool(strings.TrimSpace(item)); err != nil {
+					return fmt.Errorf("enum value %q is not a valid bool", item)
+				}
+			}
+		default:
+			return fmt.Errorf("enum is not supported for type %s", field.typ)
+		}
+		seen := make(map[string]struct{}, len(field.Enum))
+		for _, item := range field.Enum {
+			if _, dup := seen[item]; dup {
+				return fmt.Errorf("enum contains duplicate value %q", item)
+			}
+			seen[item] = struct{}{}
+		}
+	}
+	// Min / Max 边界。
+	if field.Min != nil || field.Max != nil {
+		switch field.typ {
+		case ConfigTypeInt, ConfigTypeFloat, ConfigTypeString, ConfigTypeSecret, ConfigTypeFilePath, ConfigTypeStringList:
+		default:
+			return fmt.Errorf("min/max is not supported for type %s", field.typ)
+		}
+		if (field.Min != nil && (math.IsNaN(*field.Min) || math.IsInf(*field.Min, 0))) ||
+			(field.Max != nil && (math.IsNaN(*field.Max) || math.IsInf(*field.Max, 0))) {
+			return fmt.Errorf("min/max must be finite numbers")
+		}
+		if field.Min != nil && field.Max != nil && *field.Min > *field.Max {
+			return fmt.Errorf("min %v is greater than max %v", *field.Min, *field.Max)
+		}
+	}
+	if field.MustExist && field.typ != ConfigTypeFilePath {
+		return fmt.Errorf("must_exist is only supported for file_path")
+	}
+	// 条件结构。
+	for name, cond := range map[string]*ConfigCondition{"required_if": field.RequiredIf, "when": field.When} {
+		if cond == nil {
+			continue
+		}
+		if _, err := normalizeConfigCondition(*cond); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+type compiledCondition struct {
+	key    string
+	op     string
+	value  string
+	values []string
+}
+
+func normalizeConfigCondition(cond ConfigCondition) (compiledCondition, error) {
+	key := strings.TrimSpace(cond.Key)
+	if key == "" {
+		return compiledCondition{}, fmt.Errorf("condition key is required")
+	}
+	op := strings.ToLower(strings.TrimSpace(cond.Op))
+	if op == "" {
+		op = "equals"
+	}
+	switch op {
+	case "equals", "not_equals":
+		return compiledCondition{key: key, op: op, value: scalarString(cond.Value)}, nil
+	case "in", "not_in":
+		if len(cond.Values) == 0 {
+			return compiledCondition{}, fmt.Errorf("condition op %q requires values", op)
+		}
+		values := make([]string, len(cond.Values))
+		for i, v := range cond.Values {
+			values[i] = scalarString(v)
+		}
+		return compiledCondition{key: key, op: op, values: values}, nil
+	case "non_empty", "empty":
+		return compiledCondition{key: key, op: op}, nil
+	default:
+		return compiledCondition{}, fmt.Errorf("unknown condition op %q (want equals|not_equals|in|not_in|non_empty|empty)", cond.Op)
+	}
+}
+
+func conditionMatches(cond *ConfigCondition, effective map[string]any) bool {
+	if cond == nil {
+		return true
+	}
+	compiled, err := normalizeConfigCondition(*cond)
+	if err != nil {
+		return false
+	}
+	value, ok := effective[compiled.key]
+	if !ok || value == nil {
+		value = nil
+	}
+	switch compiled.op {
+	case "equals":
+		return scalarString(value) == compiled.value
+	case "not_equals":
+		return scalarString(value) != compiled.value
+	case "in":
+		actual := scalarString(value)
+		return slices.Contains(compiled.values, actual)
+	case "not_in":
+		actual := scalarString(value)
+		return !slices.Contains(compiled.values, actual)
+	case "non_empty":
+		return !isEmptyConfigValue(value)
+	case "empty":
+		return isEmptyConfigValue(value)
+	default:
+		return false
+	}
+}
+
+func isEmptyConfigValue(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return v == ""
+	case []string:
+		return len(v) == 0
+	case []any:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+func scalarString(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case bool:
+		return strconv.FormatBool(v)
+	case time.Duration:
+		return v.String()
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'g', -1, 32)
+	case int:
+		return strconv.Itoa(v)
+	case int8:
+		return strconv.FormatInt(int64(v), 10)
+	case int16:
+		return strconv.FormatInt(int64(v), 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case uint:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func fieldRequiredFor(field ConfigField, effective map[string]any) (bool, string) {
+	if field.Required {
+		return true, ""
+	}
+	if field.RequiredIf == nil {
+		return false, ""
+	}
+	if !conditionMatches(field.RequiredIf, effective) {
+		return false, ""
+	}
+	compiled, _ := normalizeConfigCondition(*field.RequiredIf)
+	return true, fmt.Sprintf("required when %q %s %s", compiled.key, compiled.op, describeCondition(compiled))
+}
+
+func describeCondition(compiled compiledCondition) string {
+	switch compiled.op {
+	case "in", "not_in":
+		return "[" + strings.Join(compiled.values, ", ") + "]"
+	case "non_empty", "empty":
+		return ""
+	default:
+		return fmt.Sprintf("%q", compiled.value)
+	}
+}
+
+func validateFieldConstraints(key string, field ConfigField, value any, effective map[string]any) error {
+	if !conditionMatches(field.When, effective) {
+		return nil
+	}
+	secret := field.secret
+	displayValue := func(s string) string {
+		if secret {
+			return `"[REDACTED]"`
+		}
+		return fmt.Sprintf("%q", s)
+	}
+	// Enum。
+	if len(field.Enum) > 0 {
+		actual := scalarString(value)
+		allowed := false
+		for _, item := range field.Enum {
+			if actual == item || (field.typ != ConfigTypeString && field.typ != ConfigTypeSecret && field.typ != ConfigTypeFilePath && scalarString(parseEnumScalar(field.typ, item)) == actual) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("config key %q: value %s is not one of [%s]", key, displayValue(actual), strings.Join(field.Enum, ", "))
+		}
+	}
+	// Pattern / Regex。
+	if field.re != nil {
+		if field.typ == ConfigTypeStringList {
+			items, _ := value.([]string)
+			for i, item := range items {
+				if !field.re.MatchString(item) {
+					return fmt.Errorf("config key %q: element %d: value %s does not match pattern %q", key, i, displayValue(item), field.re.String())
+				}
+			}
+		} else if s, ok := value.(string); ok && !field.re.MatchString(s) {
+			return fmt.Errorf("config key %q: value %s does not match pattern %q", key, displayValue(s), field.re.String())
+		}
+	}
+	// Min / Max。
+	if field.Min != nil || field.Max != nil {
+		switch field.typ {
+		case ConfigTypeInt:
+			n := float64(value.(int))
+			if field.Min != nil && n < *field.Min {
+				return fmt.Errorf("config key %q: value %s is less than minimum %s", key, displayValue(scalarString(value)), formatBound(*field.Min))
+			}
+			if field.Max != nil && n > *field.Max {
+				return fmt.Errorf("config key %q: value %s is greater than maximum %s", key, displayValue(scalarString(value)), formatBound(*field.Max))
+			}
+		case ConfigTypeFloat:
+			n := value.(float64)
+			if field.Min != nil && n < *field.Min {
+				return fmt.Errorf("config key %q: value %s is less than minimum %s", key, displayValue(scalarString(value)), formatBound(*field.Min))
+			}
+			if field.Max != nil && n > *field.Max {
+				return fmt.Errorf("config key %q: value %s is greater than maximum %s", key, displayValue(scalarString(value)), formatBound(*field.Max))
+			}
+		case ConfigTypeString, ConfigTypeSecret, ConfigTypeFilePath:
+			s := value.(string)
+			length := float64(utf8.RuneCountInString(s))
+			if field.Min != nil && length < *field.Min {
+				return fmt.Errorf("config key %q: length %d is less than minimum %s", key, int(length), formatBound(*field.Min))
+			}
+			if field.Max != nil && length > *field.Max {
+				return fmt.Errorf("config key %q: length %d is greater than maximum %s", key, int(length), formatBound(*field.Max))
+			}
+		case ConfigTypeStringList:
+			items := value.([]string)
+			length := float64(len(items))
+			if field.Min != nil && length < *field.Min {
+				return fmt.Errorf("config key %q: list length %d is less than minimum %s", key, len(items), formatBound(*field.Min))
+			}
+			if field.Max != nil && length > *field.Max {
+				return fmt.Errorf("config key %q: list length %d is greater than maximum %s", key, len(items), formatBound(*field.Max))
+			}
+		}
+	}
+	// file_path 的 must_exist 校验。
+	if field.typ == ConfigTypeFilePath && field.MustExist {
+		path := value.(string)
+		info, err := os.Stat(path)
+		displayPath := path
+		if secret {
+			displayPath = "[REDACTED]"
+		}
+		if err != nil {
+			if secret {
+				return fmt.Errorf("config key %q: file path %q does not exist or is not readable", key, displayPath)
+			}
+			return fmt.Errorf("config key %q: file path %q does not exist or is not readable: %v", key, displayPath, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("config key %q: file path %q is a directory, want a file", key, displayPath)
+		}
+	}
+	return nil
+}
+
+func parseEnumScalar(typ, item string) any {
+	switch typ {
+	case ConfigTypeInt:
+		if n, err := strconv.Atoi(strings.TrimSpace(item)); err == nil {
+			return n
+		}
+	case ConfigTypeFloat:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(item), 64); err == nil {
+			return f
+		}
+	case ConfigTypeBool:
+		if b, err := strconv.ParseBool(strings.TrimSpace(item)); err == nil {
+			return b
+		}
+	}
+	return item
+}
+
+func formatBound(v float64) string {
+	return strconv.FormatFloat(v, 'g', -1, 64)
+}
+
 // ValidateConfigSchema 只校验 ConfigField 列表定义本身是否合法（键非空/不重复、
-// 类型受支持、Required 与 Default 不冲突、默认值类型正确）。
+// 类型受支持、Required 与 Default 不冲突、默认值类型与约束正确、条件引用有效）。
 func ValidateConfigSchema(schema []ConfigField) error {
 	return validateConfigSchema(schema)
 }
@@ -177,6 +645,13 @@ func normalizeConfigType(typ string) (string, error) {
 		return ConfigTypeDuration, nil
 	case ConfigTypeStringList:
 		return ConfigTypeStringList, nil
+	case ConfigTypeSecret:
+		return ConfigTypeSecret, nil
+	case ConfigTypeFilePath:
+		return ConfigTypeFilePath, nil
+	case "filepath", "path":
+		// 兼容简写。
+		return ConfigTypeFilePath, nil
 	case "[]string":
 		// 兼容 v1 写法。
 		return ConfigTypeStringList, nil
@@ -188,11 +663,20 @@ func normalizeConfigType(typ string) (string, error) {
 		return ConfigTypeAny, nil
 	default:
 		return "", fmt.Errorf("unknown config type %q (want %s)", typ,
-			strings.Join([]string{ConfigTypeString, ConfigTypeInt, ConfigTypeFloat, ConfigTypeBool, ConfigTypeDuration, ConfigTypeStringList, ConfigTypeAny}, "|"))
+			strings.Join([]string{ConfigTypeString, ConfigTypeInt, ConfigTypeFloat, ConfigTypeBool, ConfigTypeDuration, ConfigTypeStringList, ConfigTypeSecret, ConfigTypeFilePath, ConfigTypeAny}, "|"))
 	}
 }
 
-func coerceConfigValue(key, typ string, value any) (any, error) {
+func coerceConfigValueTyped(key string, field ConfigField, value any) (any, error) {
+	typ := field.typ
+	if typ == "" {
+		var err error
+		typ, err = normalizeConfigType(field.Type)
+		if err != nil {
+			return nil, err
+		}
+	}
+	secret := field.secret || field.Secret || typ == ConfigTypeSecret
 	switch typ {
 	case ConfigTypeAny:
 		return value, nil
@@ -200,6 +684,27 @@ func coerceConfigValue(key, typ string, value any) (any, error) {
 		s, ok := value.(string)
 		if !ok {
 			return nil, configTypeError(key, typ, value)
+		}
+		return s, nil
+	case ConfigTypeSecret:
+		s, ok := value.(string)
+		if !ok {
+			return nil, configTypeError(key, typ, value)
+		}
+		return s, nil
+	case ConfigTypeFilePath:
+		s, ok := value.(string)
+		if !ok {
+			return nil, configTypeError(key, typ, value)
+		}
+		if strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("config key %q: expected non-empty file path", key)
+		}
+		if !utf8.ValidString(s) || strings.ContainsRune(s, 0) || containsConfigControl(s) {
+			return nil, fmt.Errorf("config key %q: file path contains invalid control characters", key)
+		}
+		if filepath.Clean(s) == "." {
+			return nil, fmt.Errorf("config key %q: file path must name a file", key)
 		}
 		return s, nil
 	case ConfigTypeInt:
@@ -227,6 +732,9 @@ func coerceConfigValue(key, typ string, value any) (any, error) {
 		case string:
 			trimmed := strings.TrimSpace(v)
 			if _, err := time.ParseDuration(trimmed); err != nil {
+				if secret {
+					return nil, fmt.Errorf("config key %q: invalid duration [REDACTED]", key)
+				}
 				return nil, fmt.Errorf("config key %q: invalid duration %q: %w", key, v, err)
 			}
 			return trimmed, nil
@@ -253,6 +761,15 @@ func coerceConfigValue(key, typ string, value any) (any, error) {
 	default:
 		return nil, fmt.Errorf("config key %q: unsupported type %q", key, typ)
 	}
+}
+
+func containsConfigControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func configTypeError(key, typ string, value any) error {

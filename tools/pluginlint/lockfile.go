@@ -17,6 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
@@ -57,6 +58,7 @@ type parsedGoFile struct {
 // ScanManifests 递归提取目录下的 plugin.Manifest 字面量。
 func ScanManifests(dir string) ([]ManifestInfo, error) {
 	groups := make(map[string][]parsedGoFile)
+	var jsonManifests []ManifestInfo
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -66,6 +68,33 @@ func ScanManifests(dir string) ([]ManifestInfo, error) {
 			if path != dir && (name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".")) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if entry.Name() == "manifest.json" {
+			// #425：外部 WASM 插件项目用 manifest.json 声明 plugin.Manifest，
+			// pluginlint 同样将其纳入静态校验、lockfile 漂移与签名检查。
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return fmt.Errorf("%s: %w", path, readErr)
+			}
+			var probe map[string]any
+			if unmarshalErr := jsonx.Unmarshal(data, &probe); unmarshalErr != nil {
+				return fmt.Errorf("%s: parse manifest.json: %w", path, unmarshalErr)
+			}
+			if _, ok := probe["api_version"]; !ok {
+				return nil
+			}
+			var manifest plugin.Manifest
+			if unmarshalErr := jsonx.Unmarshal(data, &manifest); unmarshalErr != nil {
+				return fmt.Errorf("%s: parse plugin manifest.json: %w", path, unmarshalErr)
+			}
+			if validateErr := manifest.Validate(); validateErr != nil {
+				return fmt.Errorf("%s: plugin manifest.json: %w", path, validateErr)
+			}
+			jsonManifests = append(jsonManifests, ManifestInfo{
+				Pos:      token.Position{Filename: path, Line: 1, Column: 1},
+				Manifest: manifest,
+			})
 			return nil
 		}
 		if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
@@ -83,7 +112,7 @@ func ScanManifests(dir string) ([]ManifestInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []ManifestInfo
+	out := append([]ManifestInfo(nil), jsonManifests...)
 	for _, files := range groups {
 		consts := collectStringConsts(files)
 		for _, file := range files {

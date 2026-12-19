@@ -1,0 +1,91 @@
+[
+  {
+    "key": "greeting",
+    "type": "string",
+    "required": false,
+    "default": "hello",
+    "description": "回复前缀（1..64 字符）",
+    "min": 1,
+    "max": 64,
+    "secret": false,
+    "must_exist": false
+  },
+  {
+    "key": "mode",
+    "type": "string",
+    "required": false,
+    "default": "echo",
+    "description": "运行模式",
+    "enum": [
+      "echo",
+      "quiet",
+      "fallback"
+    ],
+    "secret": false,
+    "must_exist": false
+  },
+  {
+    "key": "max_reply_chars",
+    "type": "int",
+    "required": false,
+    "default": 64,
+    "description": "单条回复最大字符数",
+    "min": 1,
+    "max": 1000,
+    "secret": false,
+    "must_exist": false
+  },
+  {
+    "key": "state_namespace",
+    "type": "string",
+    "required": false,
+    "default": "echo",
+    "description": "本地状态 namespace",
+    "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+    "secret": false,
+    "must_exist": false
+  },
+  {
+    "key": "tags",
+    "type": "string_list",
+    "required": false,
+    "default": [
+      "demo"
+    ],
+    "description": "示例字符串列表（0..8 项）",
+    "min": 0,
+    "max": 8,
+    "secret": false,
+    "must_exist": false
+  },
+  {
+    "key": "fallback_chat",
+    "type": "string",
+    "required": false,
+    "description": "mode=fallback 时必填的备用会话 ID",
+    "pattern": "^[A-Za-z0-9_.:-]+$",
+    "secret": false,
+    "must_exist": false,
+    "required_if": {
+      "key": "mode",
+      "op": "equals",
+      "value": "fallback"
+    }
+  },
+  {
+    "key": "api_token",
+    "type": "secret",
+    "required": false,
+    "description": "可选敏感 token（错误/日志中脱敏）",
+    "secret": true,
+    "must_exist": false
+  },
+  {
+    "key": "data_file",
+    "type": "file_path",
+    "required": false,
+    "description": "可选数据文件路径",
+    "secret": false,
+    "must_exist": false
+  }
+]

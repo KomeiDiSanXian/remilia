@@ -1,0 +1,55 @@
+{
+  "capabilities": [
+    "config"
+  ],
+  "event": {
+    "chat_id": "20003",
+    "kind": "private_message",
+    "sender_id": "30004",
+    "text": "ping"
+  },
+  "expect": {
+    "capability_denials": [
+      {
+        "capability": "state",
+        "function": "host_state"
+      }
+    ],
+    "effects": [
+      {
+        "action": "send",
+        "message": {
+          "segments": [
+            {
+              "text": "pong",
+              "type": "text"
+            }
+          ]
+        }
+      }
+    ],
+    "host_calls": [
+      {
+        "function": "host_config",
+        "ok": true,
+        "response": {
+          "ok": true,
+          "result": {
+            "greeting": "hello",
+            "mode": "echo"
+          }
+        }
+      },
+      {
+        "capability": "state",
+        "error_code": "capability_denied",
+        "function": "host_state",
+        "ok": false,
+        "status": 2
+      }
+    ],
+    "state": []
+  },
+  "name": "state capability denial is surfaced",
+  "schema": 1
+}

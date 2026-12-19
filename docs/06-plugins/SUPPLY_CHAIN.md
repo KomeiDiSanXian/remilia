@@ -221,6 +221,8 @@ go run ./tools/pluginlint -lockfile plugin.lock ./builtin/... ./plugin
 `pluginlint` 会：
 
 - 静态提取 `plugin.Manifest` 字面量（支持同包字符串常量）；
+- #425 起同时扫描项目目录中的 `manifest.json`（仅当包含 `api_version` 字段时视为插件 Manifest，
+  普通 `manifest.json` 被忽略），对外部 WASM 项目执行相同 Manifest 校验、lockfile 漂移与签名校验；
 - 每个 builtin/native manifest 必须有 lockfile 条目，且 `version/source/
   manifest_sha256` 一致；
 - lockfile 中已删除插件的 builtin/native 条目视为 stale；

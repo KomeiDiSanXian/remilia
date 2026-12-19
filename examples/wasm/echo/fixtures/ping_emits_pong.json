@@ -1,0 +1,66 @@
+{
+  "config": {
+    "greeting": "hello",
+    "mode": "echo"
+  },
+  "event": {
+    "chat_id": "20002",
+    "kind": "group_message",
+    "sender_id": "30003",
+    "text": "ping"
+  },
+  "expect": {
+    "capability_denials": [],
+    "effects": [
+      {
+        "action": "send",
+        "message": {
+          "segments": [
+            {
+              "text": "pong",
+              "type": "text"
+            }
+          ]
+        }
+      }
+    ],
+    "host_calls": [
+      {
+        "function": "host_config",
+        "ok": true,
+        "response": {
+          "ok": true,
+          "result": {
+            "greeting": "hello",
+            "mode": "echo"
+          }
+        }
+      },
+      {
+        "function": "host_state",
+        "ok": true,
+        "request": {
+          "key": "last_event",
+          "namespace": "echo",
+          "op": "put",
+          "value": "ping"
+        },
+        "response": {
+          "ok": true,
+          "result": {
+            "stored": true
+          }
+        }
+      }
+    ],
+    "state": [
+      {
+        "key": "last_event",
+        "namespace": "echo",
+        "value": "ping"
+      }
+    ]
+  },
+  "name": "ping emits pong and mutates scoped state",
+  "schema": 1
+}

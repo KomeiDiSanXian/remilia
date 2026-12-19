@@ -6,7 +6,7 @@
 
 - [v2 插件开发指南](../v2/plugin-development.md) — Manifest/Descriptor/Host/Context/生命周期、ConfigSchema、Reload
 - [WASM 运行时](WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`
-- [WASM 插件开发](wasm-plugin-development.md) — Rust/C 最小示例与本地验证
+- [WASM 插件开发](wasm-plugin-development.md) — Go guest SDK、`remilia plugin new/dev/test/inspect` 脚手架与本地测试 harness、fixture 契约、ConfigSchema 扩展、Rust/C 最小示例与签名/校验工作流（#424/#425）
 - [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口（含 ConfigSchema、依赖生命周期、命令参数绑定）
 - [v2 命令系统](../v2/command-system.md) — Definition/Argument/Bind/Validated/Parse/OnDefinition/权限/帮助
 - [v2 内置插件](../v2/builtin-plugins.md) — 当前 29 个 builtin 插件（命令/配置/源码链接）
