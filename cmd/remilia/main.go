@@ -598,7 +598,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, eventRouter)
+		return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, eventRouter)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -891,7 +891,12 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
+// buildRuntime 保留既有测试/调用签名，不注入密钥脱敏注册表。
 func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+	return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, nil, mediaCache, version, identityManager, shutdown, egress, admin, extensions, eventDispatchers...)
+}
+
+func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
 	var eventDispatcher plugin.EventDispatcher
 	if len(eventDispatchers) > 0 {
 		eventDispatcher = eventDispatchers[0]
@@ -902,6 +907,7 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 		Logger:          logger,
 		I18n:            bundle,
 		Logs:            logs,
+		Redactor:        redactor,
 		Version:         version,
 		Shutdown:        shutdown,
 		Media:           mediaCache,

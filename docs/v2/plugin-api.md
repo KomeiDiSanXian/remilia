@@ -159,7 +159,7 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `ReloadPluginConfig(ctx, name, raw)` | 校验新 `plugins.<name>` 配置后原子重载（#440；失败保留旧配置与实例；`AccountManager.ReloadPluginConfig` 广播到各账号） |
 | `DisablePlugin(ctx, name)` / `EnablePlugin(ctx, name)` | 运行期启停 |
 
-`HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`、`Primitives`（`clock.Source`，#441；缺省为真实实现）。
+`HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`、`Primitives`（`clock.Source`，#441；缺省为真实实现）。`HostConfig.Logs` 与 `Context.Logs` 在账号 scope 下是仅含本账号条目的有界视图，node/cluster scope 下为进程级缓冲（#563）。
 
 ## plugin.Stats / StatsProvider
 
@@ -198,7 +198,7 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `FSM` | `*fsm.Manager` |
 | `Scheduler` | `*scheduler.Scheduler` |
 | `I18n` | `*i18n.Bundle` |
-| `Logs` | `*logbuf.Buffer` |
+| `Logs` | `*logbuf.Buffer`；账号 Host 为按账号隔离的有界只读视图（不返回其他账号/未归属全局日志，写入前脱敏；#563） |
 | `Audit` | `func(AuditRecord)` 结构化审计写入（未启用 auditlog 时为空操作） |
 | `Config` | `map[string]any`（`plugins.<name>`，经 ConfigSchema 校验/填默认值） |
 | `Logger` | `*slog.Logger` |

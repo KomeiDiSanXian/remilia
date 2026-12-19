@@ -202,7 +202,7 @@ curl -N -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
   `: connected` 注释并 flush；心跳为 `: ping`。
   - `event: control`：脱敏后的 `AuditEvent` JSON（所有写操作审计，含 denied/unauthorized/
     replayed/幂等冲突）；
-  - `event: log`：`{"line":"..."}`，来自进程日志环形缓冲；行与事件在发送前统一脱敏。
+  - `event: log`：`{"line":"..."}`，来自进程级日志环形缓冲（节点运维视图，包含全部账号的已脱敏日志行）；行与事件在发送前统一脱敏。账号级聊天命令 `/logs [n]` 只返回当前账号隔离视图，不能读取此进程级日志流（#563）。
 - **有界订阅与背压**：默认最多 `16` 个并发订阅，每订阅缓冲 `32` 条事件；可通过
   `admin.sse_max_subscribers`（<=256）、`admin.sse_subscriber_buffer`（<=256）和
   `admin.sse_heartbeat`（>=10ms）调整。达到订阅上限返回 `503`（`code:
@@ -211,7 +211,8 @@ curl -N -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
 - **清理**：请求 context 取消、客户端断开、客户端写失败或 admin server `Stop` 时立即
   退订并释放日志订阅；所有等待都在请求 goroutine + 固定心跳 ticker 内完成。
 - **兼容性**：`/api/v1/events` 是新增端点，不影响 `/api/v1/logs` 查询语义；SSE 只发送
-  控制面事件与日志，不承载任意配置写入或状态变更。
+  控制面事件与日志，不承载任意配置写入或状态变更。`/api/v1/logs` 审计查询遇到单行
+  畸形/伪加密记录时跳过该行并继续返回其他有效记录，不会因一行坏数据使查询永久失败。
 - 响应 writer 不支持 `http.Flusher` 时在建立流之前返回 `500`（`code:
   "sse_unsupported"`），不会遗留订阅。
 

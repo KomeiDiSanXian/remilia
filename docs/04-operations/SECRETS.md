@@ -108,7 +108,8 @@ egress:
 - 解析后的值记录在配置级 `SecretValues()` 中，并同时记录小写变体用于脱敏验证错误里被
   归一化的值；`secret.Registry` 不支持包级全局状态，每个节点/配置独立持有。
 - 日志：`remilia` 的 slog handler 与标准库 log writer 在格式化前/写出前按 Registry 脱敏；
-  控制台、日志文件与 `logbuf` 环形缓冲（`/logs`）均覆盖。
+  控制台、日志文件与 `logbuf` 环形缓冲均覆盖。账号级 `/logs` 使用按账号隔离的有界视图，
+  写入账号视图前再次脱敏；未归属该账号的进程全局日志不会出现在账号视图（#563）。
 - admin API：`control.Config.Secrets`/`SecretValues` 参与响应中间件、审计脱敏、
   config.write 差异与插件扩展输出；`/api/v1/logs` 查询结果同样二次脱敏。
 - doctor：投影的配置密钥值、插件配置凭据、连接器凭据与 `SecretValues()` 进入报告 redactor；
@@ -153,7 +154,7 @@ egress:
 | 数据面 | 配置 | 行为/API |
 |---|---|---|
 | 账号状态 | `state.backend` file/sqlite/redis/memory + `encrypt_state` | `app.BuildState` 在 `secrets.encryption.enabled` 时包装 `state/encrypted.Store`，保留 `Store`/`TTLCAS`/`CondDelete` 语义并按账号 key 绑定 scope |
-| admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等） |
+| admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等）。加密行按 JSON 顶层结构（`remilia_encrypted` 整数 schema + `sealed`）识别，不因明文字段含同名子串误判；明文审计文件中的伪加密/损坏行按损坏行跳过并记录日志，加密审计模式下 authentic 密文包装的解密/密钥错误保持类型化错误（#564） |
 | 备份记录 | `encrypt_backups` | `app.CreateStateBackup(ctx,cfg,account,namespaces)` / `RestoreStateBackup`、`secret/backup.Encode/Decode`；记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取 |
 | 插件状态 | 继承 `pctx.State`（账号状态已包装） | 插件无需改动；UUID/状态读写语义保持不变 |
 

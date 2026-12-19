@@ -44,7 +44,8 @@ type Context struct {
 	Scheduler *scheduler.Scheduler
 	// I18n 是账号级 locale bundle（只读）。
 	I18n *i18n.Bundle
-	// Logs 是进程内日志环形缓冲（只读）。
+	// Logs 是进程内日志环形缓冲（只读）。账号 Host 拿到的是仅包含本账号条目的
+	// 有界视图，node/cluster Host 看到进程级缓冲（#563）。
 	Logs *logbuf.Buffer
 	// Audit 写入结构化审计记录；未启用 auditlog 时是安全的空操作。
 	Audit func(AuditRecord)
@@ -117,7 +118,7 @@ type HostConfig struct {
 	Scheduler *scheduler.Scheduler
 	// I18n 是账号级 locale bundle（只读）。
 	I18n *i18n.Bundle
-	// Logs 是进程内日志环形缓冲（只读）。
+	// Logs 是进程内日志环形缓冲（只读）；账号 Host 注入按账号隔离的视图（#563）。
 	Logs *logbuf.Buffer
 	// Config 是 per-plugin 配置（plugins.<name>）。
 	//
@@ -1254,6 +1255,18 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		routesReg = &AdminRouteRegistrar{session: session}
 		aiToolsReg = &AIToolRegistrar{session: session}
 	}
+	logs := h.cfg.Logs
+	if logs != nil && h.cfg.Scope == ScopeAccount {
+		accountKey := ""
+		if h.cfg.Account != nil {
+			accountKey = h.cfg.Account.Key()
+		}
+		logs = logs.AccountView(accountKey)
+	}
+	logger := h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope))
+	if h.cfg.Account != nil {
+		logger = logger.With("account", h.cfg.Account.Key())
+	}
 	return &Context{
 		Ctx:             ctx,
 		Account:         h.cfg.Account,
@@ -1265,7 +1278,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		FSM:             h.cfg.FSM,
 		Scheduler:       h.cfg.Scheduler,
 		I18n:            h.cfg.I18n,
-		Logs:            h.cfg.Logs,
+		Logs:            logs,
 		Audit:           h.Audit,
 		PluginNames:     h.pluginNames,
 		PluginManifests: h.pluginManifests,
@@ -1280,7 +1293,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		},
 		Config:       config,
 		Bus:          h.busForEpoch(name, busEpoch),
-		Logger:       h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope)),
+		Logger:       logger,
 		Generation:   generation,
 		Generations:  generations,
 		Resolver:     h.cfg.Resolver,

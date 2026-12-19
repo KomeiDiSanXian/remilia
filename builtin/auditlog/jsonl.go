@@ -23,8 +23,37 @@ import (
 type jsonlStore struct {
 	path string
 
-	mu   sync.Mutex
-	file *os.File
+	mu     sync.Mutex
+	file   *os.File
+	closed bool
+
+	// 测试钩子：nil 时使用真实文件系统操作（生产语义不变）。
+	openFile func(name string, flag int, perm os.FileMode) (*os.File, error)
+	rename   func(oldPath, newPath string) error
+	remove   func(name string) error
+}
+
+var errJSONLStoreClosed = errors.New("auditlog: jsonl store is closed")
+
+func (s *jsonlStore) openFileDo(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if s.openFile != nil {
+		return s.openFile(name, flag, perm)
+	}
+	return os.OpenFile(name, flag, perm)
+}
+
+func (s *jsonlStore) renameDo(oldPath, newPath string) error {
+	if s.rename != nil {
+		return s.rename(oldPath, newPath)
+	}
+	return os.Rename(oldPath, newPath)
+}
+
+func (s *jsonlStore) removeDo(name string) error {
+	if s.remove != nil {
+		return s.remove(name)
+	}
+	return os.Remove(name)
 }
 
 // newJSONLStore 打开/创建 JSONL 审计文件。
@@ -57,11 +86,34 @@ func (s *jsonlStore) Append(ctx context.Context, rec Record) error {
 	raw = append(raw, '\n')
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file == nil {
-		return nil
+	if s.closed {
+		return errJSONLStoreClosed
 	}
-	_, err = s.file.Write(raw)
-	return err
+	if s.file == nil {
+		// Cleanup 在关闭旧句柄后若重新打开失败会留下 nil；Append 不能静默成功，
+		// 先尝试恢复句柄，仍失败则返回明确错误供调用方告警。
+		if err := s.reopenLocked(); err != nil {
+			return err
+		}
+	}
+	if err := writeFull(s.file, raw); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeFull(w io.Writer, raw []byte) error {
+	for len(raw) > 0 {
+		n, err := w.Write(raw)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		raw = raw[n:]
+	}
+	return nil
 }
 
 // Search 实现 auditStore：从头扫描，保留最后 f.Limit 条匹配（时间升序）。
@@ -151,28 +203,43 @@ func (s *jsonlStore) Stats(ctx context.Context, since time.Time) (Stats, error) 
 //
 // JSONL 是单文件，无法按键删除；重写期间持锁，避免与管理操作并发写丢记录。
 // 无法解析的行原样保留，清理不能以“看不懂”为由删除数据。
+//
+// 替换前旧追加句柄保持打开：tmp 创建/写入/关闭等任何失败都不会让存储失去可写
+// 句柄。Windows 不允许替换仍被打开的文件，因此仅在 rename 前短暂关闭旧句柄，
+// 并在 rename 失败或替换后重新打开；任何遗留 nil 句柄都会由 Append 明确报错或
+// 重试打开，绝不再静默丢弃审计记录（#601）。
 func (s *jsonlStore) Cleanup(ctx context.Context, cutoff time.Time) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return 0, errJSONLStoreClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if s.file != nil {
 		if err := s.file.Sync(); err != nil {
 			return 0, err
 		}
-		if err := s.file.Close(); err != nil {
-			return 0, err
-		}
-		s.file = nil
 	}
-	in, err := os.Open(s.path)
+	in, err := s.openFileDo(s.path, os.O_RDONLY, 0)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, s.reopenLocked()
+		if errors.Is(err, os.ErrNotExist) {
+			// 文件被外部删除：关闭旧句柄并重新创建，保持可写且路径可见。
+			if s.file != nil {
+				_ = s.file.Close()
+				s.file = nil
+			}
+			if reopenErr := s.reopenLocked(); reopenErr != nil {
+				return 0, reopenErr
+			}
+			return 0, nil
 		}
 		return 0, err
 	}
 
 	tmp := s.path + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	out, err := s.openFileDo(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		_ = in.Close()
 		return 0, fmt.Errorf("auditlog: cleanup: %w", err)
@@ -186,11 +253,11 @@ func (s *jsonlStore) Cleanup(ctx context.Context, cutoff time.Time) (int, error)
 			if len(trimmed) > 0 {
 				rec, decErr := decodeRecord(trimmed)
 				if decErr != nil || !rec.Time.Before(cutoff) {
-					if _, err := out.Write(line); err != nil {
+					if err := writeFull(out, line); err != nil {
 						return err
 					}
 					if len(line) == 0 || line[len(line)-1] != '\n' {
-						if _, err := out.Write([]byte{'\n'}); err != nil {
+						if err := writeFull(out, []byte{'\n'}); err != nil {
 							return err
 						}
 					}
@@ -206,12 +273,12 @@ func (s *jsonlStore) Cleanup(ctx context.Context, cutoff time.Time) (int, error)
 			}
 		}
 	}()
-	// Windows 不允许替换仍被打开的文件：先关闭输入/输出再 rename。
+	// Windows 不允许替换仍被打开的文件：先关闭输入/输出；旧追加句柄此时仍保持
+	// 打开，只有 rename 前才关闭，避免前置失败丢失可写句柄。
 	inErr := in.Close()
 	closeErr := out.Close()
 	if writeErr != nil || inErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
-		_ = s.reopenLocked()
+		_ = s.removeDo(tmp)
 		if writeErr != nil {
 			return 0, writeErr
 		}
@@ -220,9 +287,25 @@ func (s *jsonlStore) Cleanup(ctx context.Context, cutoff time.Time) (int, error)
 		}
 		return 0, closeErr
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
-		_ = s.reopenLocked()
+	if s.file != nil {
+		if err := s.file.Close(); err != nil {
+			_ = s.removeDo(tmp)
+			s.file = nil
+			// Close 失败后句柄状态不确定；尽力恢复，调用方会收到错误。
+			reopenErr := s.reopenLocked()
+			if reopenErr != nil {
+				return 0, errors.Join(err, reopenErr)
+			}
+			return 0, err
+		}
+		s.file = nil
+	}
+	if err := s.renameDo(tmp, s.path); err != nil {
+		_ = s.removeDo(tmp)
+		reopenErr := s.reopenLocked()
+		if reopenErr != nil {
+			return 0, errors.Join(fmt.Errorf("auditlog: cleanup rename: %w", err), reopenErr)
+		}
 		return 0, fmt.Errorf("auditlog: cleanup rename: %w", err)
 	}
 	if err := s.reopenLocked(); err != nil {
@@ -235,6 +318,7 @@ func (s *jsonlStore) Cleanup(ctx context.Context, cutoff time.Time) (int, error)
 func (s *jsonlStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	if s.file == nil {
 		return nil
 	}
@@ -251,7 +335,10 @@ func (s *jsonlStore) syncLocked() {
 }
 
 func (s *jsonlStore) reopenLocked() error {
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if s.closed {
+		return errJSONLStoreClosed
+	}
+	f, err := s.openFileDo(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("auditlog: reopen: %w", err)
 	}
