@@ -7,8 +7,12 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/wechat"
 )
 
@@ -187,6 +192,123 @@ func TestInboundMediaDownloadCacheOutboundReferenceFlow(t *testing.T) {
 	}
 	if stats := reopened.Stats(); stats.InboundCacheHits != 1 || stats.InboundAttempts != 1 {
 		t.Fatalf("reopened stats = %+v", stats)
+	}
+}
+
+// TestInboundMediaTelegramGetFileTimeoutBoundsPipelineAndRetry 对应 #544：
+// 媒体入站管线通过 Telegram 适配器下载时，短 Timeout 必须约束阻塞的 getFile
+// 阶段并返回脱敏 typed deadline 错误，不写入部分缓存；服务恢复后重试成功。
+func TestInboundMediaTelegramGetFileTimeoutBoundsPipelineAndRetry(t *testing.T) {
+	const token = "SECRET-TOKEN-544-PIPE"
+	plain := []byte("\x89PNG\r\n\x1a\ntelegram-pipeline-media")
+	var getFileCalls atomic.Int32
+	var fileHits atomic.Int32
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce, canceledOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			if getFileCalls.Add(1) == 1 {
+				startedOnce.Do(func() { close(started) })
+				select {
+				case <-r.Context().Done():
+					canceledOnce.Do(func() { close(canceled) })
+				case <-release:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"file_path":"photos/a.jpg"}}`))
+		case strings.HasSuffix(r.URL.Path, "/file/bot"+token+"/photos/a.jpg"):
+			fileHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(plain)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+	})
+
+	adapter, err := telegram.New(telegram.Config{
+		Account:    identity.AccountRef{Tenant: "t", Platform: "telegram", Account: "1"},
+		Token:      token,
+		BaseURL:    server.URL,
+		HTTPClient: &http.Client{Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("telegram.New: %v", err)
+	}
+	cache, err := media.NewCache(media.Config{Dir: t.TempDir(), MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("media.NewCache: %v", err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	inbound, err := media.NewInboundDownloader(cache.Store, adapter)
+	if err != nil {
+		t.Fatalf("NewInboundDownloader: %v", err)
+	}
+	req := media.InboundRequest{
+		Platform: "telegram",
+		Account:  "1",
+		MediaID:  "file-544",
+		Timeout:  100 * time.Millisecond,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := inbound.Download(context.Background(), req)
+		errCh <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("getFile request did not reach fake Telegram server")
+	}
+	var timeoutErr error
+	select {
+	case timeoutErr = <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("media pipeline ignored req.Timeout while getFile was blocked")
+	}
+	if !errors.Is(timeoutErr, transport.ErrMediaDownload) || !errors.Is(timeoutErr, context.DeadlineExceeded) {
+		t.Fatalf("pipeline timeout err = %v, want ErrMediaDownload wrapping context.DeadlineExceeded", timeoutErr)
+	}
+	for _, secret := range []string{token, "bot" + token, server.URL, "/bot"} {
+		if strings.Contains(timeoutErr.Error(), secret) {
+			t.Fatalf("pipeline timeout error leaked %q: %v", secret, timeoutErr)
+		}
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("getFile request was not canceled at req.Timeout")
+	}
+	if stats := cache.Store.Stats(); stats.Entries != 0 || stats.InboundFailures != 1 || stats.InboundSuccess != 0 {
+		t.Fatalf("stats after timeout = %+v, want no cached entry and one failure", stats)
+	}
+	if fileHits.Load() != 0 {
+		t.Fatalf("file download hits after getFile timeout = %d, want 0", fileHits.Load())
+	}
+
+	retryReq := req
+	retryReq.Timeout = 5 * time.Second
+	ref, err := inbound.Download(context.Background(), retryReq)
+	if err != nil {
+		t.Fatalf("retry Download: %v", err)
+	}
+	if ref.Hash != media.HashBytes(plain) || ref.Size != int64(len(plain)) || ref.MIME != "image/png" || ref.Name != "a.jpg" {
+		t.Fatalf("retry ref = %+v", ref)
+	}
+	if getFileCalls.Load() != 2 || fileHits.Load() != 1 {
+		t.Fatalf("retry calls getFile=%d file=%d, want 2/1", getFileCalls.Load(), fileHits.Load())
+	}
+	if stats := cache.Store.Stats(); stats.Entries != 1 || stats.InboundSuccess != 1 {
+		t.Fatalf("stats after retry = %+v, want one cached entry", stats)
 	}
 }
 
