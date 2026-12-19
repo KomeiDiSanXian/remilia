@@ -47,7 +47,7 @@ const (
 	listPageSize              = 1000
 	// maxEncryptMirrorOverhead 是加密镜像对象（magic + GCM nonce/tag）相对明文
 	// 大小上限的额外空间；S3Backend 作为 media.Backend 镜像时需兼容密文字节。
-	maxEncryptMirrorOverhead = 64
+	maxEncryptMirrorOverhead = 256
 )
 
 // ObjectStoreConfig 是 S3 兼容对象存储配置（#432）。
@@ -97,6 +97,8 @@ type keyObject struct {
 // key 是相对配置 prefix 的 key（例如 records/ab/cd/<hash>）。
 type keyClient interface {
 	putKey(ctx context.Context, key string, data []byte, meta map[string]string) error
+	// putKeyIfMatch 在 ifMatch 非空时携带 If-Match 条件写入（rekey 并发保护， #583）。
+	putKeyIfMatch(ctx context.Context, key string, data []byte, meta map[string]string, ifMatch string) error
 	getKey(ctx context.Context, key string, limit int64) (keyObject, error)
 	getKeyRange(ctx context.Context, key string, start, end int64) (keyObject, error)
 	headKey(ctx context.Context, key string) (ObjectInfo, error)
@@ -394,7 +396,7 @@ func contentObjectKey(hash string) string {
 // 明文 hash 比对，因此 S3Backend 对密文只校验大小、不校验 sha256，由解密层
 // (GCM 认证) 校验完整性；明文对象仍严格校验内容哈希。
 func rawEncryptedObject(data []byte) bool {
-	return bytes.HasPrefix(data, encryptMagic)
+	return bytes.HasPrefix(data, encryptMagic) || bytes.HasPrefix(data, encryptMagicV2)
 }
 
 func (b *S3Backend) allowsRawObjectSize(data []byte) bool {
@@ -618,6 +620,10 @@ func (b *S3Backend) fullKey(key string) string {
 }
 
 func (b *S3Backend) putKey(ctx context.Context, key string, data []byte, meta map[string]string) error {
+	return b.putKeyIfMatch(ctx, key, data, meta, "")
+}
+
+func (b *S3Backend) putKeyIfMatch(ctx context.Context, key string, data []byte, meta map[string]string, ifMatch string) error {
 	if err := b.checkReady(ctx); err != nil {
 		return err
 	}
@@ -627,10 +633,13 @@ func (b *S3Backend) putKey(ctx context.Context, key string, data []byte, meta ma
 	if !b.allowsRawObjectSize(data) {
 		return b.fail(ErrTooLarge)
 	}
-	headers := make(map[string]string, len(meta))
+	headers := make(map[string]string, len(meta)+1)
 	for k, v := range meta {
 		name := "x-amz-meta-" + strings.ToLower(strings.TrimSpace(k))
 		headers[name] = v
+	}
+	if ifMatch != "" {
+		headers["If-Match"] = ifMatch
 	}
 	_, err := b.do(ctx, http.MethodPut, b.fullKey(key), nil, headers, data, 0, false)
 	return err

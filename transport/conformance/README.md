@@ -46,7 +46,7 @@ make matrix                                          # 重新生成矩阵
 | `TestQQPassiveReplyEncodeIsIdempotent592` | QQ 被动回复同一 Effect 重复编码复用 `msg_seq` 与完整 payload，不同 Effect 递增序号（#592） |
 | `TestQQGroupMemberPaginationCursorAndBounds595` | QQ 群成员分页特殊字符游标转义原样往返，非相邻游标循环在有界请求内返回 typed error（#595） |
 | `TestTypedUnsupportedManagement` | 平台明确不支持的管理调用必须能用 `errors.Is(err, transport.ErrNotSupported)` 识别 |
-| `TestMediaDownloadConformance` | 声明 `MediaDownload` 的适配器必须实现 `transport.MediaDownloader` 并通过本地 mock `MediaFixtures` 的字节/hash/MIME/filename/size 校验；未声明能力的适配器调用必须返回 typed `ErrNotSupported`，不能静默回退 |
+| `TestMediaDownloadConformance` | 声明 `MediaDownload` 的适配器必须实现 `transport.MediaDownloader` 并通过本地 mock `MediaFixtures` 的字节/hash/MIME/filename/size 校验；成功与失败样本（超限、超时、取消、鉴权拒绝、解密失败）分别断言 typed error 与错误脱敏；未声明能力的适配器调用必须返回 typed `ErrNotSupported`，不能静默回退 |
 | `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证；webhook `UploadMedia` 返回 typed `ErrNotSupported`；两种模式 MediaDownload 均可用 |
 | `TestWeChatCombinedMediaTextRejectedSingleReply` | WeChat 两种模式的 `Passive.MaxReplies=1` 与单帧语义：媒体+文本/按钮组合在编码阶段返回 typed `ErrNotSupported` 且无命令；纯文本/文本+按钮/纯媒体仍编码为单帧 |
 | `TestDiscordInteractionRoundTrip` | interactions 模式解码交互后能编码 followup，且 `Ephemeral` 进入载荷 |
@@ -63,7 +63,7 @@ Telegram、WeChat、Terminal 没有登记管理接口的 typed-unsupported：它
 | 能力位 | 套件如何验证 |
 |---|---|
 | `MediaUpload` | `Encode` 发送图片段后按平台解码结构化字段/headers：onebot message[].data.file、telegram params.photo、discord params.content、milky data.resource_id、satori `<img>` 内容、qq media_url/image、wechat media_url 头；群聊与频道两种会话都要通过 |
-| `MediaDownload` | 实现 `transport.MediaDownloader`，并在描述符 `MediaFixtures` 中登记本地 mock 下载/解密样本（当前：wechat ws/webhook 的 URL+aeskey 解密、telegram polling/webhook 的 getFile 下载、satori ws/webhook 的 proxy 下载）；未声明能力的适配器调用必须返回 typed `ErrNotSupported` |
+| `MediaDownload` | 实现 `transport.MediaDownloader`，并在描述符 `MediaFixtures` 中登记本地 mock 成功样本与失败样本：wechat ws/webhook（URL+aeskey 解密/坏密钥 `ErrMediaDecrypt`）、telegram polling/webhook（getFile 下载）、satori ws/webhook（proxy 下载）、discord gateway/interactions（附件 URL）、onebot reverse/forward/http_post（事件 URL 与 http_post get_file 解析）、milky ws（temp_url 与 resource_id `get_resource_temp_url`）、qq webhook/ws（附件 URL + token 鉴权）；成功校验 hash/MIME/filename/size，失败校验 typed error 与敏感文本不出现在错误中；未声明能力的适配器调用必须返回 typed `ErrNotSupported` |
 | `MultiMedia` | 一次编码两个媒体 URL，以及文本+URL+两个本地 `file_path` 混合场景：URL 必须全部进入 content，本地 `file_path` 必须全部保留在 `file_paths`；`TestMultiMediaCapabilityMatchesLocalFileEncoding543` 还校验能力位与本地多附件编码能力一致（声明为 false 但能保留全部本地文件同样失败） |
 | `Buttons` / `Embeds` / `Ephemeral` | 按平台结构化校验：Discord message.buttons/embeds/ephemeral 与 followup 方法、Telegram inline_keyboard 的 callback_data/text、QQ keyboard button 的 id/render_data/action.data、Satori `<button id=...>` 标记、WeChat template_card.button_list 的 key/text |
 | `Markdown` / `ARK` | QQ 解码校验 msg_type=2 与 markdown.content、msg_type=3 与 ark.template_id/kv |
@@ -142,11 +142,12 @@ func myPlatformAdapter() Adapter {
 
 | 平台 | 模式 | 差异 |
 |---|---|---|
-| Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致；`ActionSend` 支持文本+URL+多个本地附件混合，本地文件作为同一条 multipart 消息的附件按顺序全部发送（单条最多 10 个，超限返回 typed `ErrNotSupported`，缺失/空路径在发请求前失败） |
+| Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致；`ActionSend` 支持文本+URL+多个本地附件混合，本地文件作为同一条 multipart 消息的附件按顺序全部发送（单条最多 10 个，超限返回 typed `ErrNotSupported`，缺失/空路径在发请求前失败）；两种模式都支持 `MediaDownload`（附件 URL 直接下载，不向第三方发送 bot token） |
 | WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体上传不支持且 `UploadMedia` 返回 typed `ErrNotSupported`；两种模式都声明 `MediaDownload`（入站 URL + aeskey 解密）；被动回复每 ticket 至多一帧，媒体与文本/按钮组合在发送前返回 typed `ErrNotSupported`（#542） |
-| QQ | webhook / ws | 能力声明相同，差别只在入站传输；`CapReact` 仅频道消息有效（`ChannelReactions`） |
+| QQ | webhook / ws | 能力声明相同，差别只在入站传输；`CapReact` 仅频道消息有效（`ChannelReactions`）；两种模式都支持 `MediaDownload`（附件 URL + `QQBot` access token 鉴权，错误脱敏 token/app secret）；仅给 `MediaID` 无 URL 时返回 typed `ErrNotSupported` |
 | Satori | ws / webhook | 能力声明相同；ws 靠 `CommitCursor` 提交 SN；两种模式都通过 proxy 路由实现 `MediaDownload` |
-| OneBot | reverse / forward / http_post | 三种模式各占一行；能力声明相同，`QuoteEnrich` 跟随 `enrich_quote` 配置；不支持统一入站媒体下载 |
+| OneBot | reverse / forward / http_post | 三种模式各占一行；能力声明相同，`QuoteEnrich` 跟随 `enrich_quote` 配置；三种模式都支持 `MediaDownload`（事件 URL 直接下载；无 URL 时经 `get_file` / 按类型 `get_image`/`get_record` 解析，支持 base64；无活动连接时返回 typed `ErrNotSupported`） |
+| Milky | ws | 固定 WS 事件 + HTTP API；支持 `MediaDownload`（temp_url 直接下载；resource_id 经 `get_resource_temp_url` 解析，错误脱敏 token） |
 | Telegram | polling / webhook | 两种模式各占一行；能力声明相同，`Mute`/`Kick` 仍为保守未声明；两种模式都支持 getFile 下载（`MediaDownload`） |
 
 ## 已知保守声明

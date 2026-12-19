@@ -1,21 +1,75 @@
 package discord
 
-// media.go 显式声明 Discord 不支持统一入站媒体下载接口（#433）。
+// media.go 实现 Discord 入站媒体下载（#433、#557）。
 //
-// Discord 事件附件携带 CDN URL，适配器当前没有统一下载/解密路径；调用方
-// 需要缓存时可显式使用 media.Fetcher，但本接口不能静默返回成功。
+// Discord 事件附件携带签名 CDN URL（url/proxy_url），平台不需要额外鉴权头即可
+// 下载；本方法复用适配器的 HTTP 客户端与共享 HTTPMediaDownload 策略（http/https、
+// 重定向降级/跨主机剥离敏感头、TLS>=1.2、有界读取与总超时），错误文本脱敏 bot
+// token，不把 token 发送给附件地址。
 
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
+const (
+	discordMediaDownloadLimit   int64 = 8 << 20
+	discordMediaDownloadTimeout       = 30 * time.Second
+)
+
 var _ transport.MediaDownloader = (*Adapter)(nil)
 
-// DownloadInboundMedia 实现 transport.MediaDownloader：始终返回 typed
-// ErrNotSupported。
-func (a *Adapter) DownloadInboundMedia(context.Context, transport.MediaDownloadRequest) (transport.MediaDownloadResult, error) {
-	return transport.MediaDownloadResult{}, fmt.Errorf("%w: discord inbound media download is not supported", transport.ErrNotSupported)
+// DownloadInboundMedia 实现 transport.MediaDownloader。
+func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaDownloadRequest) (transport.MediaDownloadResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := strings.TrimSpace(req.URL)
+	if target == "" {
+		if strings.TrimSpace(req.MediaID) != "" {
+			return transport.MediaDownloadResult{}, fmt.Errorf("%w: discord attachment media id has no resolvable download url; provide the attachment url", transport.ErrNotSupported)
+		}
+		return transport.MediaDownloadResult{}, fmt.Errorf("%w: discord attachment url is required", transport.ErrMediaInvalid)
+	}
+	limit := discordMediaDownloadLimit
+	if req.MaxBytes > 0 && req.MaxBytes < limit {
+		limit = req.MaxBytes
+	}
+	timeout := discordMediaDownloadTimeout
+	if req.Timeout > 0 && req.Timeout < timeout {
+		timeout = req.Timeout
+	}
+	headers := make(map[string]string, len(req.Headers))
+	for name, value := range req.Headers {
+		if strings.EqualFold(name, "Authorization") ||
+			strings.EqualFold(name, "Proxy-Authorization") ||
+			strings.EqualFold(name, "Cookie") {
+			continue
+		}
+		headers[name] = value
+	}
+	payload, err := transport.HTTPMediaDownload(ctx, transport.HTTPMediaDownloadOptions{
+		Client:   a.cfg.HTTPClient,
+		URL:      target,
+		MaxBytes: limit,
+		Timeout:  timeout,
+		Headers:  headers,
+		Redact:   []string{a.cfg.Token},
+	})
+	if err != nil {
+		return transport.MediaDownloadResult{}, fmt.Errorf("discord: inbound media download: %w", err)
+	}
+	mimeType := req.MIME
+	if mimeType == "" {
+		mimeType = payload.MIME
+	}
+	filename := req.Filename
+	if filename == "" {
+		filename = payload.Filename
+	}
+	return transport.NewMediaDownloadResult(payload.Data, mimeType, filename), nil
 }

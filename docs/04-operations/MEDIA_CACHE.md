@@ -42,7 +42,12 @@ media:
   ttl: 168h                     # 对象保留时间；0 使用默认 7 天
   upload_ttl: 24h               # 上传结果缓存 TTL；0 使用默认 24h
   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
-  encrypt_key: ""               # 可选：base64/hex，解码后 16/24/32 字节
+  encrypt_key: ""               # 可选：历史单密钥 AES-GCM（RMEDIAC1 格式）
+  # encryption:                 # 可选：多 key 轮换（#583；新写入使用 active_key_id 的 RMEDIAC2）
+  #   active_key_id: "2026-12"
+  #   keys:
+  #     - {id: "2026-11", key: "${MEDIA_ENCRYPT_OLD_KEY}"}
+  #     - {id: "2026-12", key: "${MEDIA_ENCRYPT_NEW_KEY}"}
   # backend: object 时的共享对象存储（#432）：
   object_store:
     endpoint: "https://s3.example.com" # 必须 https；仅回环或 allow_insecure_http 允许 http
@@ -69,7 +74,8 @@ media:
 | `ttl` | 168h | 从写入时间起算的保留时间 |
 | `upload_ttl` | 24h | 平台上传结果（media_id/URL）缓存时间 |
 | `gc_interval` | 1h | `cmd/remilia` 后台 GC ticker 周期 |
-| `encrypt_key` | 空 | AES-GCM 密钥；为空时明文保存 |
+| `encrypt_key` | 空 | 历史单密钥 AES-GCM（base64/hex，解码后 16/24/32 字节）；保持 `RMEDIAC1` 兼容读写，映射为 key id `legacy` |
+| `encryption.active_key_id` / `keys` | 空 | 多 key 轮换（#583）：每把 key 有唯一 `id` 与密钥材料（支持密钥引用）；新写入使用 active key 的 `RMEDIAC2` 头，旧 key 保留读取历史对象；与 `encrypt_key` 同时配置时 `encrypt_key` 继续解密历史 `RMEDIAC1` 对象 |
 | `object_store.endpoint` | 必需 | S3-compatible HTTP API 端点；默认强制 HTTPS，仅回环或显式 `allow_insecure_http` 允许 HTTP |
 | `object_store.bucket` / `region` / `prefix` | 必需 / `us-east-1` / `remilia-media/` | bucket、SigV4 region 与 key 前缀 |
 | `object_store.access_key` / `secret_key` | 必需 | 支持 `${ENV}` 展开；或 `*_file` 引用本地文件（与直接值互斥）；`session_token` 可选 |
@@ -81,7 +87,11 @@ media:
 
 `encrypt_key` 建议使用环境变量展开，例如 `encrypt_key: "${MEDIA_ENCRYPT_KEY}"`；
 密钥不会写入日志、metrics 或缓存索引。开启加密后仍可读取历史明文对象；没有
-密钥时读取加密对象会返回错误，而不是输出密文。
+密钥时读取加密对象返回 `ErrNoKey`，旧 key 已从 keyring 移除时读取旧对象返回
+typed `ErrUnknownKey`（包含 key id 与执行 `remilia media rekey` 的提示），同 id
+错误密钥或密文损坏返回 `ErrWrongKey`。`media.encryption.keys[].key` 支持与
+`secrets` 相同的 `secret:` 引用及 `${ENV}` 展开，配置校验/`--check`/doctor 错误
+均不包含密钥材料。
 
 `--check` 只做静态字段与凭据文件校验，不访问 endpoint；`media.object_store` 的未知键
 会像其他配置段一样被严格 YAML 拒绝。对象存储凭据/endpoint 不会进入日志、错误文本、
@@ -196,10 +206,10 @@ type MediaDownloader interface {
 | 企业微信 | ws / webhook | 是 | 入站 URL + `aeskey` AES-256-CBC 解密；空密钥按明文处理；硬上限 20 MiB、默认超时 120s；无效/过期 URL 返回 `ErrMediaInvalid`，坏密钥/坏密文返回 `ErrMediaDecrypt` |
 | Telegram | polling / webhook | 是 | `MediaID`（`file_id`）先通过 `getFile` 解析文件 URL 再下载；硬上限 50 MiB、默认超时 60s；无 `MediaID` 时才使用请求 `URL`；bot token 在错误文本中脱敏，无效 `file_id` 返回 `ErrMediaInvalid` |
 | Satori | ws / webhook | 是 | 通过 `GET /{version}/proxy/{url}` 代理路由下载（目标可来自请求 `URL`/`MediaID`）；Bearer token 由适配器配置决定，调用方不能覆盖 `Authorization`/`Cookie`；硬上限 30 MiB、默认超时 30s；错误脱敏 token |
-| OneBot | reverse / forward / http_post | 否 | 返回 typed `ErrNotSupported`；事件段里的 URL 需调用方显式用 `media.Fetcher` 下载 |
-| Milky | ws | 否 | 返回 typed `ErrNotSupported` |
-| Discord | gateway / interactions | 否 | 返回 typed `ErrNotSupported`；附件 CDN URL 需调用方显式下载 |
-| QQ 官方 | webhook / ws | 否 | 返回 typed `ErrNotSupported` |
+| OneBot | reverse / forward / http_post | 是 | 事件 URL 直接按共享 HTTP 策略下载；仅有 `file`/`file_id` 时通过 API 解析（优先 `get_file`，按 MIME/文件名回退 `get_image`/`get_record`；支持 `base64` 返回，不读取服务端本地路径）；硬上限 50 MiB、默认超时 30s；API 鉴权/拒绝返回 `ErrMediaInvalid`、无活动连接返回 `ErrNotSupported`；access token 与响应正文不进入错误 |
+| Milky | ws | 是 | `temp_url` 直接下载（不向 CDN 发送 access token）；`resource_id`/`MediaID` 经 `get_resource_temp_url` API 解析后再下载；硬上限 100 MiB、默认超时 60s；API 401/403 返回 `ErrMediaInvalid`，不支持 action 返回 `ErrNotSupported`；access token 与响应 message 不进入错误 |
+| Discord | gateway / interactions | 是 | 使用事件附件/签名 CDN URL 直接下载（不向附件地址发送 bot token；忽略调用方 `Authorization`/`Cookie`）；硬上限 8 MiB、默认超时 30s；仅有媒体 ID 无 URL 返回 `ErrNotSupported`；错误脱敏 bot token/URL |
+| QQ 官方 | webhook / ws | 是 | 附件 URL 下载携带 `Authorization: QQBot <access token>`（先取/复用 access token）；硬上限 100 MiB、默认超时 60s；token 或附件 401/403 返回 `ErrMediaInvalid`；仅有媒体 ID 无 URL 返回 `ErrNotSupported`；错误脱敏 token/AppSecret/URL |
 | Terminal | stdin | 否 | 返回 typed `ErrNotSupported` |
 
 共享 HTTP 下载策略（`transport.HTTPMediaDownload`）由适配器注入自身 `HTTPClient`/TLS 信任配置：
@@ -281,13 +291,15 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   留下悬空指针或误删存活索引（#572）。
 - 读取时重新计算 sha256：缺失返回 typed `media.ErrNotFound`（miss），内容不匹配返回
   typed `media.ErrCorrupt` 并隔离删除该记录，之后访问按 miss 处理；损坏/截断 header
-  同样归类为 `ErrCorrupt`。加密对象解密认证失败（密文损坏或节点 `encrypt_key`
-  不一致）同样返回 typed `ErrCorrupt`，但不会自动隔离删除共享对象，避免错误密钥
-  误删仍有效的数据；需先核对各节点密钥与对象存储完整性。
+  同样归类为 `ErrCorrupt`。加密对象解密认证失败（密文损坏或 keyring 中同 id 密钥
+  材料不一致）返回 `ErrCorrupt`（同时可识别 `ErrWrongKey`），但不会自动隔离删除
+  共享对象，避免错误密钥误删仍有效的数据；密文头 key id 不在 keyring 时返回 typed
+  `ErrUnknownKey`（含 key id 与保留旧 key / rekey 提示），同样不删除对象。
 - 对象体积受 `max_bytes`（明文）限制；超限返回 `ErrTooLarge`。写入/读取/List 使用
   有界缓冲与单次响应上限，避免无界内存。
-- 对象后端同样支持可选 `encrypt_key` AES-GCM；密文字节随记录对象存储，无密钥读取
-  返回 `ErrNoKey`。日志/错误/metrics 不包含媒体字节。
+- 对象后端同样支持可选 `encrypt_key`（RMEDIAC1）与 `encryption` keyring（RMEDIAC2）；
+  密文字节随记录对象存储，无密钥读取返回 `ErrNoKey`，移除旧 key 后返回
+  `ErrUnknownKey`。日志/错误/metrics 不包含媒体字节或密钥材料。
 
 ### 6.2 多节点、GC 与迁移语义
 
@@ -327,13 +339,72 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
 
 - 清理对象存储前缀前先停节点或确认没有其它节点引用同一前缀；不要手工编辑记录。
 - 多节点部署使用共享 bucket + 唯一 `prefix`（例如环境/集群名），并保证所有节点
-  `encrypt_key` 一致（否则跨节点读取加密对象会返回 `ErrNoKey`）；凭据建议使用环境变量或
-  只读 secret 文件挂载，轮换时滚动更新。
+  `encrypt_key`/`media.encryption` keyring 一致（否则跨节点读取加密对象会返回
+  `ErrNoKey`/`ErrUnknownKey`/`ErrWrongKey`）；凭据与密钥建议使用环境变量或只读 secret
+  文件挂载，轮换按第 7.2 节先保留旧 key 再执行 `remilia media rekey`。
 - 对象存储不可用时缓存读写退化为错误/未命中，平台发送/入站下载仍按原有回退路径执行
   （缓存是辅助能力）；`/healthz` 中 `media.healthy=false` 与 `/api/v1/media` 的
   `health=error` 仅表示缓存降级，不影响 `/readyz`。
 
-## 7. 指标
+## 7. 静态加密格式、密钥轮换与 rekey（#583）
+
+### 7.1 加密格式与读取顺序
+
+- **明文对象**：不以 `RMEDIAC1`/`RMEDIAC2` 开头的对象按明文读取（兼容开启加密前的历史缓存）。
+- **历史 `RMEDIAC1`**：`encrypt_key` 单密钥写入的 `magic("RMEDIAC1")|nonce|ciphertext`（AES-GCM），
+  继续可读；`encrypt_key` 映射为 key id `legacy`。配置 keyring 时可用 `encrypt_key` 保留旧
+  legacy 密钥，或提供 id 为 `legacy` 的 keyring key 解密历史对象。
+- **`RMEDIAC2`**：`magic("RMEDIAC2")|uint16 keyIDLen|keyID|nonce|ciphertext`，头部作为 AAD；
+  新写入使用 `media.encryption.active_key_id` 对应密钥，读取按头部 key id 从 keyring 选择密钥。
+- **错误语义**：完全没有可用密钥配置时读取加密对象返回 `ErrNoKey`；key id 已从 keyring 移除
+  返回 `ErrUnknownKey`（错误文本包含 key id、不含密钥材料，并提示保留旧 key 或运行 rekey）；
+  同 key id 错误材料/密文损坏返回 `ErrWrongKey`（对象后端同时归类为 `ErrCorrupt` 且不隔离
+  删除共享对象）；配置校验/`--check` 拒绝缺失/重复/非法 key id 与非法密钥长度。
+
+### 7.2 配置与轮换步骤（运行手册）
+
+1. 在 `media.encryption.keys` 同时保留旧 key `k1` 与新 key `k2`，设置 `active_key_id: k2`；
+   若历史对象由 `media.encrypt_key` 写入，轮换期间保留 `media.encrypt_key`（或迁移完成前保留
+   对应 legacy 密钥）。重启进程后旧对象仍可读、新写入自动使用 `k2`（配置变更需重启）。
+2. 先 dry-run 查看计数（不写入任何对象）：
+   ```bash
+   remilia media rekey --config config.v2.yaml --dry-run --json --offline
+   ```
+3. 执行迁移（建议停写或使用 `--lease-protected`/`--account`；对象存储多节点需确保各节点已
+   更新到含 `k1`+`k2` 的配置）：
+   ```bash
+   remilia media rekey --config config.v2.yaml --offline
+   ```
+   - local 后端：逐个对象读取并校验明文 hash → 以 active key 重新加密 → 临时文件 + fsync +
+     rename 原子替换；索引、TTL、MIME/Name/Source 元数据与 `uploads.json` 保持不变。
+   - object 后端：逐个记录读取 → 解密并校验 hash → 保留原记录 header/元数据/TTL 重新编码 →
+     带 `If-Match` 条件 PUT（并发更新时重试，不覆盖新写入）；上传映射与 access/lookup 索引不变。
+   - `DryRun` 报告 `migrated` 为“将迁移”数量；错误/取消后停止并保留已迁移对象，重跑只会处理
+     剩余旧 key/明文对象（幂等）。旧 key 缺失或密钥错误时 typed error 返回且不改写对象。
+   - 报告字段：`backend`、`active_key_id`、`scanned`、`migrated`、`already_active`、
+     `legacy_migrated`、`plaintext_migrated`、`old_key_objects`、`failed`；所有错误输出经配置
+     秘密脱敏，不含密钥材料。
+4. 确认 dry-run/doctor 报告 `old_key_objects=0` 后，从 `media.encryption.keys` 移除旧 key（以及
+   已不再需要的 `encrypt_key`）并重启；仅保留 active key 时旧 key 对象会返回 `ErrUnknownKey`。
+5. 回滚/中断：迁移在单对象级别原子提交，失败或取消不会产生截断/半写对象；未迁移对象仍可用
+   保留的旧 key 读取。对象存储多节点部署应在所有节点更新后执行 rekey，并验证
+   `remilia doctor --online` 的 `old_key_objects=0`。
+
+`media.encrypt_key` 保持兼容：仅配置它时继续写 `RMEDIAC1`；配置 `media.encryption` 后新写入
+使用 `RMEDIAC2`。覆盖 `--backend local|object` 可显式选择后端（需对应配置可用）；`--account`
+用于 `--lease-protected` 模式选择持有租约的账号；内容缓存是节点级共享存储，账号仅用于租约保护。
+
+### 7.3 doctor 与 metrics 可见性
+
+- `remilia doctor`（以及 admin doctor）在配置了媒体加密时扫描 key 分布：local 离线扫描，
+  object 后端离线标记 pending、`--online` 扫描；`media-backend` 检查 details 提供
+  `active_key_id`/`key_ids`/`key_scanned`/`plaintext_objects`/`legacy_format_objects`/
+  `old_key_objects`/`unknown_key_objects`。存在旧 key/未知 key 对象时检查失败并提示运行
+  `remilia media rekey`；报告不包含密钥材料。
+- `/metrics` 新增 `remilia_v2_media_old_key_objects`（gauge）：当前媒体缓存中非 active key
+  加密对象数量（含历史 `RMEDIAC1`）；仅在配置媒体加密时上报。
+
+## 8. 指标
 
 admin `/metrics` 暴露（仅在启用媒体缓存时；所有指标 label 只有 `node`，避免按媒体 ID/URL
 产生高基数）：
@@ -360,6 +431,7 @@ admin `/metrics` 暴露（仅在启用媒体缓存时；所有指标 label 只�
 | `remilia_v2_media_inbound_download_failures_total` | counter | 入站下载/解密失败次数 |
 | `remilia_v2_media_inbound_cache_hits_total` | counter | 未触发适配器下载的缓存命中次数 |
 | `remilia_v2_media_inbound_download_bytes_total` | counter | 实际从适配器下载成功的字节数（缓存命中不计） |
+| `remilia_v2_media_old_key_objects` | gauge | 非 active key 加密的媒体对象数（含历史 `RMEDIAC1`；仅配置媒体加密时暴露） |
 
 admin 还提供：
 
@@ -368,12 +440,13 @@ admin 还提供：
 - `/healthz` 的 `media` 字段：启用媒体缓存时包含 `enabled`、`backend`、`healthy` 与脱敏
   `error`；对象后端健康探测有 2s 上限，失败不影响 `/healthz` 200（缓存辅助能力）。
 
-## 8. 隐私与运维建议
+## 9. 隐私与运维建议
 
 - 缓存内容是原始媒体字节，可能包含用户图片/语音/文件。`media.dir` 应按敏感数据
-  目录管理：限制权限、纳入磁盘配额与备份策略，必要时启用 `encrypt_key`；对象存储
-  bucket/prefix 同样应启用访问控制、服务端加密与生命周期策略，凭据只赋予所需
-  Get/Put/Delete/List/HeadBucket 权限。
+  目录管理：限制权限、纳入磁盘配额与备份策略，必要时启用 `encrypt_key` 或
+  `media.encryption` keyring；轮换使用 `remilia media rekey` 并用 doctor/metrics 确认
+  `old_key_objects=0` 后再移除旧 key；对象存储 bucket/prefix 同样应启用访问控制、
+  服务端加密与生命周期策略，凭据只赋予所需 Get/Put/Delete/List/HeadBucket 权限。
 - 入站下载的 `AESKey`、平台 token、认证头不会写入缓存索引、日志或错误文本；来源键只保存
   摘要。错误与 metrics 不包含媒体 ID、URL、文件名或内容，排查时请结合调用方上下文。
 - 对象存储 endpoint/凭据/签名不会写入日志、错误文本、metrics、doctor 报告或 `/api/v1/media`；

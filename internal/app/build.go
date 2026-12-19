@@ -560,6 +560,10 @@ func BuildMedia(cfg *Config) (*media.Cache, error) {
 	if err != nil {
 		return nil, err
 	}
+	ring, err := cfg.MediaKeyring()
+	if err != nil {
+		return nil, err
+	}
 	switch cfg.Media.BackendKind() {
 	case "object":
 		settings, err := cfg.MediaObjectStoreSettings()
@@ -574,6 +578,7 @@ func BuildMedia(cfg *Config) (*media.Cache, error) {
 			TTL:               Duration(cfg.Media.TTL),
 			UploadTTL:         Duration(cfg.Media.UploadTTL),
 			EncryptKey:        key,
+			Keyring:           ring,
 			ObjectStoreConfig: &settings,
 		})
 	case "", "local":
@@ -584,6 +589,7 @@ func BuildMedia(cfg *Config) (*media.Cache, error) {
 			TTL:        Duration(cfg.Media.TTL),
 			UploadTTL:  Duration(cfg.Media.UploadTTL),
 			EncryptKey: key,
+			Keyring:    ring,
 		})
 	default:
 		return nil, fmt.Errorf("unsupported media backend %q", cfg.Media.Backend)

@@ -1,6 +1,9 @@
 package control
 
 import (
+	"context"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -335,14 +338,16 @@ func (c *accountCollector) Collect(ch chan<- prometheus.Metric) {
 
 // mediaCollector 在 scrape 时读取媒体缓存统计（#238）。
 type mediaCollector struct {
-	node  string
-	stats func() media.Stats
+	node      string
+	stats     func() media.Stats
+	keyStatus func(context.Context) (media.KeyReport, error)
 
 	bytes     *prometheus.Desc
 	entries   *prometheus.Desc
 	hits      *prometheus.Desc
 	misses    *prometheus.Desc
 	evictions *prometheus.Desc
+	oldKeys   *prometheus.Desc
 	// 入站媒体下载/解密（#433），label 只有 node（有界）。
 	inboundAttempts  *prometheus.Desc
 	inboundSuccess   *prometheus.Desc
@@ -362,11 +367,16 @@ type mediaCollector struct {
 	uploadErrors  *prometheus.Desc
 }
 
-func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
+func newMediaCollector(node string, stats func() media.Stats, keyStatus ...func(context.Context) (media.KeyReport, error)) *mediaCollector {
 	labels := []string{"node"}
+	var keyFn func(context.Context) (media.KeyReport, error)
+	if len(keyStatus) > 0 {
+		keyFn = keyStatus[0]
+	}
 	return &mediaCollector{
-		node:  node,
-		stats: stats,
+		node:      node,
+		stats:     stats,
+		keyStatus: keyFn,
 		bytes: prometheus.NewDesc(
 			"remilia_v2_media_cache_bytes",
 			"Bytes currently referenced by the content-addressed media cache",
@@ -390,6 +400,11 @@ func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
 		evictions: prometheus.NewDesc(
 			"remilia_v2_media_cache_evictions_total",
 			"Media cache entries removed by LRU eviction",
+			labels, nil,
+		),
+		oldKeys: prometheus.NewDesc(
+			"remilia_v2_media_old_key_objects",
+			"Media cache objects encrypted with a non-active key (including legacy RMEDIAC1)",
 			labels, nil,
 		),
 		inboundAttempts: prometheus.NewDesc(
@@ -477,6 +492,7 @@ func (c *mediaCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.hits
 	ch <- c.misses
 	ch <- c.evictions
+	ch <- c.oldKeys
 	ch <- c.inboundAttempts
 	ch <- c.inboundSuccess
 	ch <- c.inboundFailures
@@ -502,6 +518,14 @@ func (c *mediaCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.hits, prometheus.CounterValue, float64(stats.Hits), c.node)
 	ch <- prometheus.MustNewConstMetric(c.misses, prometheus.CounterValue, float64(stats.Misses), c.node)
 	ch <- prometheus.MustNewConstMetric(c.evictions, prometheus.CounterValue, float64(stats.Evictions), c.node)
+	if c.keyStatus != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		report, err := c.keyStatus(ctx)
+		cancel()
+		if err == nil {
+			ch <- prometheus.MustNewConstMetric(c.oldKeys, prometheus.GaugeValue, float64(report.OldKeyObjects), c.node)
+		}
+	}
 	ch <- prometheus.MustNewConstMetric(c.inboundAttempts, prometheus.CounterValue, float64(stats.InboundAttempts), c.node)
 	ch <- prometheus.MustNewConstMetric(c.inboundSuccess, prometheus.CounterValue, float64(stats.InboundSuccess), c.node)
 	ch <- prometheus.MustNewConstMetric(c.inboundFailures, prometheus.CounterValue, float64(stats.InboundFailures), c.node)

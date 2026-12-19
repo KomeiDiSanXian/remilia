@@ -180,7 +180,12 @@ media:
   ttl: 168h
   upload_ttl: 24h
   gc_interval: 1h
-  encrypt_key: ""            # 可选 AES-GCM 密钥
+  encrypt_key: ""            # 可选：历史单密钥 AES-GCM（RMEDIAC1）
+  # encryption:              # 可选：多 key 媒体加密轮换（#583；新写入为 RMEDIAC2）
+  #   active_key_id: "2026-12"
+  #   keys:
+  #     - {id: "2026-11", key: "${MEDIA_ENCRYPT_OLD_KEY}"}
+  #     - {id: "2026-12", key: "${MEDIA_ENCRYPT_NEW_KEY}"}
   # object_store:            # 仅 backend: object
   #   endpoint: "https://s3.example.com" # 必须 https（回环/显式 allow_insecure_http 例外）
   #   bucket: "remilia-media"

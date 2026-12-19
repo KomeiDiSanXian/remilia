@@ -42,9 +42,12 @@ type Config struct {
 	// UploadTTL 是 (platform, account, hash) -> media_id/URL 上传缓存的保留时间；
 	// <=0 时使用默认 24h。仅在 NewCache 中生效。
 	UploadTTL time.Duration
-	// EncryptKey 是可选的 AES-GCM 密钥，长度必须是 16/24/32 字节。
-	// 该密钥不会写入日志。
+	// EncryptKey 是可选的历史单密钥 AES-GCM 密钥，长度必须是 16/24/32 字节。
+	// 仅配置该字段时保持 RMEDIAC1 兼容写入；该密钥不会写入日志。
 	EncryptKey []byte
+	// Keyring 是多 key 加密配置（#583）；非 nil 时新写入使用 active key 的
+	// RMEDIAC2 格式，旧 RMEDIAC1/旧 key 对象按头部 key id 解密。
+	Keyring *Keyring
 	// ObjectStore 是可选的镜像后端；本地文件仍然是权威缓存。
 	ObjectStore Backend
 	// Backend 选择缓存后端：local（默认）或 object（#432）。
@@ -58,6 +61,7 @@ type Config struct {
 // FileStore 是本地文件系统实现的内容寻址缓存。
 type FileStore struct {
 	cfg       Config
+	crypto    objectCrypto
 	indexPath string
 	now       func() time.Time
 
@@ -83,6 +87,9 @@ type FileStore struct {
 	gcExpired atomic.Uint64
 	gcEvicted atomic.Uint64
 	gcOrphans atomic.Uint64
+
+	// afterRekeyObject 仅测试使用：每个对象迁移完成（已解锁）后调用，用于确定性取消/重跑测试。
+	afterRekeyObject func()
 }
 
 type indexFile struct {
@@ -107,10 +114,9 @@ func Open(cfg Config) (*FileStore, error) {
 	if cfg.TTL < 0 {
 		return nil, errors.New("media: ttl must be >= 0")
 	}
-	if len(cfg.EncryptKey) != 0 {
-		if _, ok := keyLengthOK(len(cfg.EncryptKey)); !ok {
-			return nil, fmt.Errorf("media: encrypt key must be 16, 24 or 32 bytes, got %d", len(cfg.EncryptKey))
-		}
+	crypto, err := newObjectCrypto(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(cfg.Dir, dirPerm); err != nil {
 		return nil, fmt.Errorf("media: create cache dir: %w", err)
@@ -121,6 +127,7 @@ func Open(cfg Config) (*FileStore, error) {
 	}
 	s := &FileStore{
 		cfg:       cfg,
+		crypto:    crypto,
 		indexPath: filepath.Join(cfg.Dir, indexFileName),
 		now:       now,
 		entries:   make(map[string]Entry),
@@ -210,13 +217,9 @@ func (s *FileStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, error
 		return Ref{}, err
 	}
 
-	raw := data
-	if len(s.cfg.EncryptKey) != 0 {
-		var err error
-		raw, err = encryptData(s.cfg.EncryptKey, data)
-		if err != nil {
-			return Ref{}, err
-		}
+	raw, err := s.crypto.encrypt(data)
+	if err != nil {
+		return Ref{}, err
 	}
 	if err := s.writeRawLocked(hash, raw); err != nil {
 		return Ref{}, err
@@ -278,12 +281,12 @@ func (s *FileStore) Open(ctx context.Context, ref Ref) (io.ReadCloser, error) {
 		s.misses.Add(1)
 		return nil, ErrNotFound
 	}
-	if len(s.cfg.EncryptKey) == 0 {
+	if !s.crypto.enabled() {
 		f, openErr := os.Open(s.objectPath(normalized.Hash))
 		if openErr == nil {
 			head := make([]byte, len(encryptMagic))
 			n, _ := io.ReadFull(f, head)
-			if n == len(encryptMagic) && bytes.Equal(head, encryptMagic) {
+			if n == len(encryptMagic) && (bytes.Equal(head, encryptMagic) || bytes.Equal(head, encryptMagicV2)) {
 				_ = f.Close()
 				return nil, ErrNoKey
 			}
@@ -534,7 +537,7 @@ func (s *FileStore) readLocked(ctx context.Context, ref Ref) ([]byte, Entry, err
 			return nil, Entry{}, ErrNotFound
 		}
 	}
-	data, err := decryptData(s.cfg.EncryptKey, raw)
+	data, err := s.crypto.decrypt(raw)
 	if err != nil {
 		return nil, Entry{}, err
 	}
@@ -826,7 +829,7 @@ func (s *FileStore) rebuildIndex() error {
 			Accessed: created,
 			Expires:  expiryFor(created, s.cfg.TTL),
 		}
-		if len(s.cfg.EncryptKey) == 0 {
+		if !s.crypto.enabled() {
 			entry.MIME, entry.Name = sniffFile(p)
 		}
 		entries[d.Name()] = entry
@@ -999,12 +1002,12 @@ func decryptData(key, raw []byte) ([]byte, error) {
 	}
 	rest := raw[len(encryptMagic):]
 	if len(rest) < gcm.NonceSize() {
-		return nil, errors.New("media: encrypted object is truncated")
+		return nil, fmt.Errorf("%w: media: encrypted object is truncated", ErrCorrupt)
 	}
 	nonce := rest[:gcm.NonceSize()]
 	plain, err := gcm.Open(nil, nonce, rest[gcm.NonceSize():], nil)
 	if err != nil {
-		return nil, fmt.Errorf("media: decrypt object: %w", err)
+		return nil, fmt.Errorf("%w: media: decrypt object: %w", ErrWrongKey, err)
 	}
 	return plain, nil
 }

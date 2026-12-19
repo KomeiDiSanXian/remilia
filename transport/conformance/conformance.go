@@ -381,7 +381,7 @@ func oneBotAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
 		Mode: "reverse",
-		Note: "forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；MediaDownload 支持事件 URL 直接下载与 get_file/get_image/get_record API 解析（50MiB 上限，错误脱敏 access token）。",
 		New: func(Env) (Handle, error) {
 			a, err := onebot.New(onebot.Config{
 				Account:    account("onebot"),
@@ -392,7 +392,8 @@ func oneBotAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{oneBotGroupFixture},
+		Decode:        []Fixture{oneBotGroupFixture},
+		MediaFixtures: onebotMediaFixtures(false),
 	}
 }
 
@@ -400,7 +401,7 @@ func oneBotForwardAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
 		Mode: "forward",
-		Note: "正向 WS 模式，能力声明与 reverse 相同；不支持统一入站媒体下载。",
+		Note: "正向 WS 模式，能力声明与 reverse 相同；MediaDownload 支持事件 URL 直接下载与 API 解析。",
 		New: func(env Env) (Handle, error) {
 			endpoint := env.URL
 			if endpoint == "" {
@@ -416,7 +417,8 @@ func oneBotForwardAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{oneBotGroupFixture},
+		Decode:        []Fixture{oneBotGroupFixture},
+		MediaFixtures: onebotMediaFixtures(false),
 	}
 }
 
@@ -424,7 +426,7 @@ func oneBotHTTPPostAdapter() Adapter {
 	return Adapter{
 		Name: "onebot",
 		Mode: "http_post",
-		Note: "HTTP POST 事件模式，能力声明与 reverse 相同；不支持统一入站媒体下载。",
+		Note: "HTTP POST 事件模式，能力声明与 reverse 相同；MediaDownload 支持事件 URL 直接下载与 get_file API 解析。",
 		New: func(env Env) (Handle, error) {
 			apiURL := env.URL
 			if apiURL == "" {
@@ -441,7 +443,8 @@ func oneBotHTTPPostAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{oneBotGroupFixture},
+		Decode:        []Fixture{oneBotGroupFixture},
+		MediaFixtures: onebotMediaFixtures(true),
 	}
 }
 
@@ -501,7 +504,7 @@ func discordGatewayAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "gateway",
-		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；消息 Decode 设置 MentionAware 并按机器人用户 ID 标记 mention 的 IsSelf/DirectedAtBot（gateway 从 READY 学习，interactions 可用 BotUserID 配置提供）；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；消息 Decode 设置 MentionAware 并按机器人用户 ID 标记 mention 的 IsSelf/DirectedAtBot（gateway 从 READY 学习，interactions 可用 BotUserID 配置提供）；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；MediaDownload 使用附件 CDN URL（不向第三方发送 bot token，30s/8MiB 上限，错误脱敏 token）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account:   account("discord"),
@@ -514,7 +517,8 @@ func discordGatewayAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{discordGroupFixture, discordMentionFixture},
+		Decode:        []Fixture{discordGroupFixture, discordMentionFixture},
+		MediaFixtures: discordMediaFixtures(),
 		Unverified: []Unverified{
 			{"ack_deadline", "Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
@@ -525,7 +529,7 @@ func discordInteractionsAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "interactions",
-		Note: "ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；消息 Decode 设置 MentionAware 并按 BotUserID 标记 mention IsSelf/DirectedAtBot；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；消息 Decode 设置 MentionAware 并按 BotUserID 标记 mention IsSelf/DirectedAtBot；MediaDownload 与 gateway 一致（附件 CDN URL，错误脱敏 token）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account:    account("discord"),
@@ -541,7 +545,8 @@ func discordInteractionsAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{discordInteractionFixture, discordMentionFixture},
+		Decode:        []Fixture{discordInteractionFixture, discordMentionFixture},
+		MediaFixtures: discordMediaFixtures(),
 		Unverified: []Unverified{
 			{"ack_deadline", "Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
@@ -552,18 +557,24 @@ func milkyAdapter() Adapter {
 	return Adapter{
 		Name: "milky",
 		Mode: "ws",
-		Note: "Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；ActionSend 的 image/record/video 段使用官方 uri 字段（http(s):// 直接透传，本地 file_path 在 Encode 阶段读取并编码为 base64://，缺失/不可读/空/超限路径在发送前返回错误），SegmentFile 仍走 upload_*_file；不支持统一入站媒体下载（返回 ErrNotSupported）。",
-		New: func(Env) (Handle, error) {
+		Note: "Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；ActionSend 的 image/record/video 段使用官方 uri 字段（http(s):// 直接透传，本地 file_path 在 Encode 阶段读取并编码为 base64://，缺失/不可读/空/超限路径在发送前返回错误），SegmentFile 仍走 upload_*_file；MediaDownload 支持 temp_url 直接下载与 resource_id 经 get_resource_temp_url API 解析（100MiB/60s 上限，错误脱敏 access token）。",
+		New: func(env Env) (Handle, error) {
+			baseURL := env.URL
+			if baseURL == "" {
+				baseURL = "http://127.0.0.1:1"
+			}
 			a, err := milky.New(milky.Config{
-				Account: account("milky"),
-				BaseURL: "http://127.0.0.1:1",
+				Account:     account("milky"),
+				BaseURL:     baseURL,
+				AccessToken: conformanceMilkyToken,
 			})
 			if err != nil {
 				return nil, err
 			}
 			return a, nil
 		},
-		Decode: []Fixture{milkyGroupFixture},
+		Decode:        []Fixture{milkyGroupFixture},
+		MediaFixtures: milkyMediaFixtures(),
 	}
 }
 
@@ -623,13 +634,19 @@ func qqWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "webhook",
-		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
-		New: func(Env) (Handle, error) {
+		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；MediaDownload 通过附件 URL + QQBot access token 下载（100MiB/60s 上限，错误脱敏 token/app secret）。",
+		New: func(env Env) (Handle, error) {
+			baseURL := env.URL
+			if baseURL == "" {
+				baseURL = "http://127.0.0.1:1"
+			}
 			a, err := qq.New(qq.Config{
 				Account:    account("qq"),
 				AppID:      "conformance-app",
 				AppSecret:  "conformance-secret",
 				Mode:       "webhook",
+				BaseURL:    baseURL,
+				TokenURL:   baseURL + "/token",
 				ListenAddr: "127.0.0.1:0",
 			})
 			if err != nil {
@@ -637,7 +654,8 @@ func qqWebhookAdapter() Adapter {
 			}
 			return a, nil
 		},
-		Decode: []Fixture{qqGroupFixture},
+		Decode:        []Fixture{qqGroupFixture},
+		MediaFixtures: qqMediaFixtures(),
 		Unverified: []Unverified{
 			{"passive_window", "QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在"},
 		},
@@ -648,20 +666,27 @@ func qqWSAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "ws",
-		Note: "不支持统一入站媒体下载（返回 ErrNotSupported）；网关事件序号只在 spool durable append 后通过 Ack/CommitCursor 推进，Nack/失败触发重连并由 op6 Resume 从最后已提交序号重放（#537）。",
-		New: func(Env) (Handle, error) {
+		Note: "MediaDownload 与 webhook 相同（附件 URL + QQBot access token 下载，错误脱敏）；网关事件序号只在 spool durable append 后通过 Ack/CommitCursor 推进，Nack/失败触发重连并向平台发 op6 Resume 从最后已提交序号重放（#537）。",
+		New: func(env Env) (Handle, error) {
+			baseURL := env.URL
+			if baseURL == "" {
+				baseURL = "http://127.0.0.1:1"
+			}
 			a, err := qq.New(qq.Config{
 				Account:   account("qq"),
 				AppID:     "conformance-app",
 				AppSecret: "conformance-secret",
 				Mode:      "ws",
+				BaseURL:   baseURL,
+				TokenURL:  baseURL + "/token",
 			})
 			if err != nil {
 				return nil, err
 			}
 			return a, nil
 		},
-		Decode: []Fixture{qqGroupFixture},
+		Decode:        []Fixture{qqGroupFixture},
+		MediaFixtures: qqMediaFixtures(),
 		Unverified: []Unverified{
 			{"passive_window", "QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在"},
 		},
@@ -693,7 +718,7 @@ func wechatWSAdapter() Adapter {
 			return a, nil
 		},
 		Decode:        []Fixture{wechatGroupFixture},
-		MediaFixtures: []MediaFixture{wechatMediaFixture()},
+		MediaFixtures: append([]MediaFixture{wechatMediaFixture()}, wechatMediaDecryptFailureFixture()),
 		Unverified: []Unverified{
 			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期"},
 			{"ack_deadline", "企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
@@ -721,7 +746,7 @@ func wechatWebhookAdapter() Adapter {
 			return a, nil
 		},
 		Decode:        []Fixture{wechatGroupFixture},
-		MediaFixtures: []MediaFixture{wechatMediaFixture()},
+		MediaFixtures: append([]MediaFixture{wechatMediaFixture()}, wechatMediaDecryptFailureFixture()),
 		Unverified: []Unverified{
 			{"passive_window", "被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期"},
 			{"ack_deadline", "企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},

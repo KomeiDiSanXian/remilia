@@ -169,6 +169,70 @@ func TestDoctorMediaBackendOfflineAndOnline(t *testing.T) {
 	})
 }
 
+func TestDoctorMediaOldKeyCheckOfflinePendingAndFailure583(t *testing.T) {
+	baseConfig := func(check func(context.Context, bool) MediaKeyStatus) MediaConfig {
+		return MediaConfig{Enabled: true, Backend: "local", KeyCheck: check}
+	}
+	t.Run("old-key-objects fail with redacted details", func(t *testing.T) {
+		in := baseInput(t)
+		in.Config.Media = baseConfig(func(context.Context, bool) MediaKeyStatus {
+			return MediaKeyStatus{
+				Checked: true, ActiveKeyID: "k2", KeyIDs: []string{"k1", "k2"},
+				Scanned: 3, LegacyFormat: 1, OldKeyObjects: 2, UnknownKeyObjects: 1,
+			}
+		})
+		in.Config.Secrets = []string{"SUPER-SECRET-MEDIA-KEY-583"}
+		check := findCheck(t, Run(context.Background(), in), "media-backend")
+		if check.Status != StatusFail || !strings.Contains(check.Message, "2 old-key") || !strings.Contains(check.Message, "1 unknown-key") {
+			t.Fatalf("media-backend = %+v", check)
+		}
+		if check.Details["old_key_objects"] != 2 || check.Details["unknown_key_objects"] != 1 || check.Details["active_key_id"] != "k2" {
+			t.Fatalf("details = %+v", check.Details)
+		}
+		raw, _ := jsonx.Marshal(check)
+		if strings.Contains(string(raw), "SUPER-SECRET-MEDIA-KEY-583") {
+			t.Fatalf("report leaked secret: %s", raw)
+		}
+	})
+	t.Run("zero old keys pass", func(t *testing.T) {
+		in := baseInput(t)
+		in.Config.Media = baseConfig(func(context.Context, bool) MediaKeyStatus {
+			return MediaKeyStatus{Checked: true, ActiveKeyID: "k2", KeyIDs: []string{"k2"}, Scanned: 2}
+		})
+		check := findCheck(t, Run(context.Background(), in), "media-backend")
+		if check.Status != StatusPass || check.Details["old_key_objects"] != 0 || check.Details["key_scanned"] != 2 {
+			t.Fatalf("media-backend = %+v", check)
+		}
+	})
+	t.Run("object backend offline pending does not touch network", func(t *testing.T) {
+		var called bool
+		in := baseInput(t)
+		mc := objectStoreMediaConfig("https://s3.example.com")
+		mc.KeyCheck = func(_ context.Context, online bool) MediaKeyStatus {
+			called = true
+			if online {
+				t.Error("offline doctor passed online=true")
+			}
+			return MediaKeyStatus{Pending: true, ActiveKeyID: "k2"}
+		}
+		in.Config.Media = mc
+		check := findCheck(t, Run(context.Background(), in), "media-backend")
+		if !called || check.Status != StatusPass || check.Details["key_scan"] == nil {
+			t.Fatalf("media-backend = %+v", check)
+		}
+	})
+	t.Run("key scan error fails redacted", func(t *testing.T) {
+		in := baseInput(t)
+		in.Config.Media = baseConfig(func(context.Context, bool) MediaKeyStatus {
+			return MediaKeyStatus{Error: "scan failed"}
+		})
+		check := findCheck(t, Run(context.Background(), in), "media-backend")
+		if check.Status != StatusFail || !strings.Contains(check.Message, "key scan failed") {
+			t.Fatalf("media-backend = %+v", check)
+		}
+	})
+}
+
 func TestDoctorMediaSecretsCollected(t *testing.T) {
 	cfg := &Config{Media: objectStoreMediaConfig("https://s3.example.com")}
 	secrets := collectSecrets(cfg)
