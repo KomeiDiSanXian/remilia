@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -317,6 +318,9 @@ func TestRemiliaBackupVerifyCorruptionTruncationAndEncryptionPolicy(t *testing.T
 	}
 	if bytes.Contains(rawArchive, []byte(sentinel)) {
 		t.Fatal("encrypted archive contains plaintext state sentinel")
+	}
+	if bytes.Contains(rawArchive, []byte(base64.StdEncoding.EncodeToString([]byte(sentinel)))) {
+		t.Fatal("encrypted archive contains base64-encoded plaintext state sentinel")
 	}
 	rawKeyBytes, _ := hex.DecodeString(strings.Repeat("11", 32))
 	if bytes.Contains(rawArchive, rawKeyBytes) || bytes.Contains(rawArchive, []byte(key1)) || strings.Contains(out, key1) || strings.Contains(errOut, key1) {

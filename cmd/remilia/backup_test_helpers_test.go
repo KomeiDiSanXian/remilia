@@ -37,7 +37,6 @@ type cliTestConfigOptions struct {
 	EncryptionKeyID   string
 	EncryptionKey     string
 	EncryptStateOff   bool
-	EncryptBackups    bool
 	EncryptBackupsOff bool
 	EncryptAuditOff   bool
 	AllowLegacy       *bool

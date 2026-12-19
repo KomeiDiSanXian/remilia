@@ -355,6 +355,9 @@ func TestBackupEncryptedArchiveWrongKeyCorruptAndNoPlaintext(t *testing.T) {
 	if bytes.Contains(raw, []byte(sentinel)) {
 		t.Fatal("encrypted archive contains plaintext sentinel")
 	}
+	if bytes.Contains(raw, []byte(base64.StdEncoding.EncodeToString([]byte(sentinel)))) {
+		t.Fatal("encrypted archive contains base64-encoded plaintext sentinel")
+	}
 	if bytes.Contains(raw, bytes.Repeat([]byte{0x22}, 16)) || strings.Contains(string(raw), "TOP-SECRET") {
 		t.Fatal("encrypted archive leaked key/value material")
 	}
