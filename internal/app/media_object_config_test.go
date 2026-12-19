@@ -353,7 +353,7 @@ accounts:
 		{"bad retries", objectMediaYAML("https://s3.example.com", "", "    max_retries: 11\n"), "max_retries"},
 		{"unknown option", objectMediaYAML("https://s3.example.com", "", "    endpoint_url: https://other\n"), "endpoint_url"},
 		{"bad prefix", objectMediaYAML("https://s3.example.com", "", "    prefix: ../escape\n"), "prefix"},
-		{"session mutual", objectMediaYAML("https://s3.example.com", "", "    session_token: a\n    session_token_file: /tmp/t\n"), "mutually exclusive"},
+		{"session mutual", objectMediaYAML("https://s3.example.com", "", "    session_token: SESSION_TOKEN_VALUE\n    session_token_file: /tmp/t\n"), "mutually exclusive"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -361,7 +361,7 @@ accounts:
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("ParseConfig = %v, want %q", err, tc.want)
 			}
-			for _, secret := range []string{"ACCESS_VALUE", "SECRET_VALUE", "https://s3.example.com", "http://s3.example.com", "user:pass"} {
+			for _, secret := range []string{"ACCESS_VALUE", "SECRET_VALUE", "SESSION_TOKEN_VALUE", "https://s3.example.com", "http://s3.example.com", "user:pass"} {
 				if strings.Contains(err.Error(), secret) {
 					t.Fatalf("validation error leaked %q: %v", secret, err)
 				}

@@ -177,10 +177,10 @@ type Config struct {
 	// PluginPackages 是包管理器/外部插件安装健康投影（#427）。
 	PluginPackages []PluginPackage
 	// Secrets 是调用方投影的额外敏感值（如连接器 secret/凭据头值），报告输出前统一脱敏。
-	Secrets  []string
+	Secrets []string
 	// SecretConfigured 报告配置是否存在密钥引用/provider/加密设置（#429）。
 	SecretConfigured bool
-	Accounts []Account
+	Accounts         []Account
 	// Media 是媒体缓存后端快照（#432）。
 	Media MediaConfig
 }
