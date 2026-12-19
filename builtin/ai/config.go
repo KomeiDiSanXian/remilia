@@ -11,22 +11,40 @@ import (
 )
 
 const (
-	providerEcho   = "echo"
-	providerOpenAI = "openai"
+	providerEcho      = "echo"
+	providerOpenAI    = "openai"
+	providerAnthropic = "anthropic"
 
-	defaultBaseURL         = "https://api.openai.com/v1"
-	defaultTimeout         = 30 * time.Second
-	defaultMaxTokens       = 1024
-	defaultHistoryLimit    = 10
-	defaultMaxToolRounds   = 3
-	defaultMCPTimeout      = 10 * time.Second
-	defaultKBBackend       = "state"
-	maxHistoryLimit        = 100
-	maxToolRoundsLimit     = 10
-	maxRequestTokens       = 32768
-	maxProviderTimeout     = 5 * time.Minute
-	maxMCPServers          = 32
-	defaultSystemPromptMax = 4000
+	defaultBaseURL          = "https://api.openai.com/v1"
+	defaultAnthropicBaseURL = "https://api.anthropic.com/v1"
+	defaultAnthropicVersion = "2023-06-01"
+	defaultTimeout          = 30 * time.Second
+	defaultMaxTokens        = 1024
+	defaultHistoryLimit     = 10
+	defaultMaxToolRounds    = 3
+	defaultMCPTimeout       = 10 * time.Second
+	defaultKBBackend        = "state"
+	maxHistoryLimit         = 100
+	maxToolRoundsLimit      = 10
+	maxRequestTokens        = 32768
+	maxProviderTimeout      = 5 * time.Minute
+	maxMCPServers           = 32
+	defaultSystemPromptMax  = 4000
+
+	// 重试与多模态配置默认值与边界（#436）。
+	defaultRetryMaxAttempts   = 3
+	defaultRetryBaseDelay     = 200 * time.Millisecond
+	defaultRetryMaxDelay      = 5 * time.Second
+	defaultRetryMaxRetryAfter = 30 * time.Second
+	maxRetryAttempts          = 5
+	maxRetryBaseDelay         = 10 * time.Second
+	maxRetryMaxDelay          = 60 * time.Second
+	maxRetryAfterLimit        = 5 * time.Minute
+	maxMultimodalParts        = 64
+	maxMultimodalTextRunes    = 1_000_000
+	maxMultimodalImageBytes   = 20 << 20
+	maxMultimodalAudioBytes   = 25 << 20
+	maxMultimodalFileBytes    = 25 << 20
 
 	// 知识库增量配置默认值与边界（#438）。
 	defaultKBChunkMaxRunes      = 512
@@ -54,21 +72,51 @@ const (
 
 // pluginConfig 是 plugins.ai 的解析结果。
 type pluginConfig struct {
-	enabled       bool
-	provider      string
-	baseURL       string
-	apiKey        string
-	model         string
-	timeout       time.Duration
-	maxTokens     int
-	historyLimit  int
-	historyChats  []string
-	systemPrompt  string
-	maxToolRounds int
-	stream        bool
-	tools         toolsConfig
-	mcp           mcpConfig
-	kb            kbConfig
+	enabled         bool
+	provider        string
+	baseURL         string
+	apiKey          string
+	apiVersion      string
+	model           string
+	timeout         time.Duration
+	maxTokens       int
+	historyLimit    int
+	historyChats    []string
+	systemPrompt    string
+	maxToolRounds   int
+	stream          bool
+	streamToolCalls bool
+	reasoningEffort string
+	contentLimits   coreai.ContentLimits
+	retry           retryConfig
+	fallback        *fallbackConfig
+	tools           toolsConfig
+	mcp             mcpConfig
+	kb              kbConfig
+}
+
+type retryConfig struct {
+	maxAttempts   int
+	baseDelay     time.Duration
+	maxDelay      time.Duration
+	maxRetryAfter time.Duration
+}
+
+type fallbackConfig struct {
+	provider   string
+	baseURL    string
+	apiKey     string
+	apiVersion string
+	model      string
+}
+
+func defaultRetryConfig() retryConfig {
+	return retryConfig{
+		maxAttempts:   defaultRetryMaxAttempts,
+		baseDelay:     defaultRetryBaseDelay,
+		maxDelay:      defaultRetryMaxDelay,
+		maxRetryAfter: defaultRetryMaxRetryAfter,
+	}
 }
 
 type toolsConfig struct {
@@ -182,6 +230,8 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		historyLimit:  defaultHistoryLimit,
 		maxToolRounds: defaultMaxToolRounds,
 		stream:        true,
+		contentLimits: coreai.DefaultContentLimits(),
+		retry:         defaultRetryConfig(),
 		kb:            defaultKBConfig(),
 	}
 	provider, ok := values["provider"].(string)
@@ -196,6 +246,9 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		return cfg, err
 	}
 	if cfg.apiKey, err = optionalString(values, "api_key"); err != nil {
+		return cfg, err
+	}
+	if cfg.apiVersion, err = optionalString(values, "api_version"); err != nil {
 		return cfg, err
 	}
 	if cfg.model, err = optionalString(values, "model"); err != nil {
@@ -238,11 +291,38 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		}
 		cfg.stream = stream
 	}
+	if cfg.streamToolCalls, err = optionalBool(values, "stream_tool_calls", false); err != nil {
+		return cfg, err
+	}
+	if cfg.reasoningEffort, err = optionalString(values, "reasoning_effort"); err != nil {
+		return cfg, err
+	}
+	cfg.reasoningEffort = strings.ToLower(strings.TrimSpace(cfg.reasoningEffort))
+	switch cfg.reasoningEffort {
+	case "", "low", "medium", "high":
+	default:
+		return cfg, fmt.Errorf("ai: reasoning_effort must be low|medium|high, got %q", cfg.reasoningEffort)
+	}
+	if cfg.contentLimits, err = parseMultimodal(values["multimodal"]); err != nil {
+		return cfg, err
+	}
+	if cfg.retry, err = parseRetry(values["retry"]); err != nil {
+		return cfg, err
+	}
+	if cfg.fallback, err = parseFallback(values["fallback"]); err != nil {
+		return cfg, err
+	}
 	if len([]rune(cfg.systemPrompt)) > defaultSystemPromptMax {
 		return cfg, fmt.Errorf("ai: system_prompt exceeds %d characters", defaultSystemPromptMax)
 	}
 	switch cfg.provider {
 	case providerEcho:
+		if cfg.streamToolCalls {
+			return cfg, fmt.Errorf("ai: stream_tool_calls unsupported for provider echo: %w", coreai.ErrUnsupportedCapability)
+		}
+		if cfg.reasoningEffort != "" {
+			return cfg, fmt.Errorf("ai: reasoning_effort unsupported for provider echo: %w", coreai.ErrUnsupportedCapability)
+		}
 		if cfg.model == "" {
 			cfg.model = "echo"
 		}
@@ -256,8 +336,52 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		if strings.TrimSpace(cfg.apiKey) == "" {
 			return cfg, fmt.Errorf("ai: api_key is required for provider openai")
 		}
+		if _, err := coreai.NewOpenAIProvider(coreai.OpenAIConfig{
+			BaseURL:         cfg.baseURL,
+			APIKey:          cfg.apiKey,
+			Model:           cfg.model,
+			Timeout:         cfg.timeout,
+			MaxTokens:       cfg.maxTokens,
+			StreamToolCalls: cfg.streamToolCalls,
+			ReasoningEffort: cfg.reasoningEffort,
+			ContentLimits:   &cfg.contentLimits,
+		}); err != nil {
+			return cfg, err
+		}
+	case providerAnthropic:
+		if cfg.baseURL == "" {
+			cfg.baseURL = defaultAnthropicBaseURL
+		}
+		if cfg.apiVersion == "" {
+			cfg.apiVersion = defaultAnthropicVersion
+		}
+		if strings.TrimSpace(cfg.model) == "" {
+			return cfg, fmt.Errorf("ai: model is required for provider anthropic")
+		}
+		if strings.TrimSpace(cfg.apiKey) == "" {
+			return cfg, fmt.Errorf("ai: api_key is required for provider anthropic")
+		}
+		if cfg.reasoningEffort != "" && cfg.maxTokens <= 1024 {
+			return cfg, fmt.Errorf("ai: reasoning_effort requires max_tokens > 1024 for provider anthropic")
+		}
+		if _, err := coreai.NewAnthropicProvider(coreai.AnthropicConfig{
+			BaseURL:       cfg.baseURL,
+			APIKey:        cfg.apiKey,
+			APIVersion:    cfg.apiVersion,
+			Model:         cfg.model,
+			Timeout:       cfg.timeout,
+			MaxTokens:     cfg.maxTokens,
+			ContentLimits: &cfg.contentLimits,
+		}); err != nil {
+			return cfg, err
+		}
 	default:
-		return cfg, fmt.Errorf("ai: unknown provider %q (want echo|openai)", cfg.provider)
+		return cfg, fmt.Errorf("ai: unknown provider %q (want echo|openai|anthropic)", cfg.provider)
+	}
+	if cfg.fallback != nil {
+		if err := validateFallbackConfig(*cfg.fallback, cfg); err != nil {
+			return cfg, err
+		}
 	}
 	if cfg.tools, err = parseTools(values["tools"]); err != nil {
 		return cfg, err
@@ -269,6 +393,226 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+func optionalBool(values map[string]any, key string, fallback bool) (bool, error) {
+	raw, ok := values[key]
+	if !ok || raw == nil {
+		return fallback, nil
+	}
+	value, ok := raw.(bool)
+	if !ok {
+		return false, fmt.Errorf("ai: %s must be a bool, got %T", key, raw)
+	}
+	return value, nil
+}
+
+func parseRetry(raw any) (retryConfig, error) {
+	out := defaultRetryConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("ai: retry must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "max_attempts":
+			out.maxAttempts, err = optionalIntValue(value, "max_attempts", out.maxAttempts)
+		case "base_delay":
+			out.baseDelay, err = durationValue(value)
+		case "max_delay":
+			out.maxDelay, err = durationValue(value)
+		case "max_retry_after":
+			out.maxRetryAfter, err = durationValue(value)
+		default:
+			return out, fmt.Errorf("ai: retry has unknown key %q (want max_attempts|base_delay|max_delay|max_retry_after)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("ai: retry.%s: %w", key, err)
+		}
+	}
+	if out.maxAttempts < 1 || out.maxAttempts > maxRetryAttempts {
+		return out, fmt.Errorf("ai: retry.max_attempts must be in [1, %d], got %d", maxRetryAttempts, out.maxAttempts)
+	}
+	if out.baseDelay < 0 || out.baseDelay > maxRetryBaseDelay {
+		return out, fmt.Errorf("ai: retry.base_delay must be in [0, %s], got %s", maxRetryBaseDelay, out.baseDelay)
+	}
+	if out.maxDelay < out.baseDelay || out.maxDelay > maxRetryMaxDelay {
+		return out, fmt.Errorf("ai: retry.max_delay must be in [base_delay, %s], got %s", maxRetryMaxDelay, out.maxDelay)
+	}
+	if out.maxRetryAfter <= 0 || out.maxRetryAfter > maxRetryAfterLimit {
+		return out, fmt.Errorf("ai: retry.max_retry_after must be in (0, %s], got %s", maxRetryAfterLimit, out.maxRetryAfter)
+	}
+	return out, nil
+}
+
+func parseMultimodal(raw any) (coreai.ContentLimits, error) {
+	out := coreai.DefaultContentLimits()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "max_parts_per_message":
+			out.MaxPartsPerMessage, err = optionalIntValue(value, "max_parts_per_message", out.MaxPartsPerMessage)
+		case "max_text_runes":
+			out.MaxTextRunes, err = optionalIntValue(value, "max_text_runes", out.MaxTextRunes)
+		case "max_image_bytes":
+			out.MaxImageBytes, err = int64Value(value, "max_image_bytes", out.MaxImageBytes)
+		case "max_audio_bytes":
+			out.MaxAudioBytes, err = int64Value(value, "max_audio_bytes", out.MaxAudioBytes)
+		case "max_file_bytes":
+			out.MaxFileBytes, err = int64Value(value, "max_file_bytes", out.MaxFileBytes)
+		default:
+			return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal has unknown key %q (want max_parts_per_message|max_text_runes|max_image_bytes|max_audio_bytes|max_file_bytes)", key)
+		}
+		if err != nil {
+			return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal.%s: %w", key, err)
+		}
+	}
+	switch {
+	case out.MaxPartsPerMessage < 1 || out.MaxPartsPerMessage > maxMultimodalParts:
+		return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal.max_parts_per_message must be in [1, %d], got %d", maxMultimodalParts, out.MaxPartsPerMessage)
+	case out.MaxTextRunes < 1 || out.MaxTextRunes > maxMultimodalTextRunes:
+		return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal.max_text_runes must be in [1, %d], got %d", maxMultimodalTextRunes, out.MaxTextRunes)
+	case out.MaxImageBytes <= 0 || out.MaxImageBytes > maxMultimodalImageBytes:
+		return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal.max_image_bytes must be in (0, %d], got %d", maxMultimodalImageBytes, out.MaxImageBytes)
+	case out.MaxAudioBytes <= 0 || out.MaxAudioBytes > maxMultimodalAudioBytes:
+		return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal.max_audio_bytes must be in (0, %d], got %d", maxMultimodalAudioBytes, out.MaxAudioBytes)
+	case out.MaxFileBytes <= 0 || out.MaxFileBytes > maxMultimodalFileBytes:
+		return coreai.ContentLimits{}, fmt.Errorf("ai: multimodal.max_file_bytes must be in (0, %d], got %d", maxMultimodalFileBytes, out.MaxFileBytes)
+	}
+	if _, err := coreai.NormalizeContentLimits(out); err != nil {
+		return coreai.ContentLimits{}, err
+	}
+	return out, nil
+}
+
+func int64Value(raw any, name string, fallback int64) (int64, error) {
+	if raw == nil {
+		return fallback, nil
+	}
+	switch value := raw.(type) {
+	case int:
+		return int64(value), nil
+	case int64:
+		return value, nil
+	case float64:
+		if value != float64(int64(value)) {
+			return 0, fmt.Errorf("%s must be an integer", name)
+		}
+		return int64(value), nil
+	default:
+		return 0, fmt.Errorf("%s must be an integer, got %T", name, raw)
+	}
+}
+
+func parseFallback(raw any) (*fallbackConfig, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("ai: fallback must be a map, got %T", raw)
+	}
+	out := &fallbackConfig{}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "provider":
+			out.provider, err = stringValue(value)
+		case "base_url":
+			out.baseURL, err = stringValue(value)
+		case "api_key":
+			out.apiKey, err = stringValue(value)
+		case "api_version":
+			out.apiVersion, err = stringValue(value)
+		case "model":
+			out.model, err = stringValue(value)
+		default:
+			return nil, fmt.Errorf("ai: fallback has unknown key %q (want provider|base_url|api_key|api_version|model)", key)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ai: fallback.%s: %w", key, err)
+		}
+	}
+	out.provider = strings.ToLower(strings.TrimSpace(out.provider))
+	if out.provider == "" {
+		return nil, fmt.Errorf("ai: fallback.provider is required")
+	}
+	switch out.provider {
+	case providerEcho:
+		if out.model == "" {
+			out.model = "echo"
+		}
+	case providerOpenAI, providerAnthropic:
+	default:
+		return nil, fmt.Errorf("ai: fallback.provider must be echo|openai|anthropic, got %q", out.provider)
+	}
+	return out, nil
+}
+
+func validateFallbackConfig(fallback fallbackConfig, cfg pluginConfig) error {
+	switch fallback.provider {
+	case providerEcho:
+		return nil
+	case providerOpenAI:
+		base := fallback.baseURL
+		if base == "" {
+			base = defaultBaseURL
+		}
+		if strings.TrimSpace(fallback.model) == "" {
+			return fmt.Errorf("ai: fallback.model is required for provider openai")
+		}
+		if strings.TrimSpace(fallback.apiKey) == "" {
+			return fmt.Errorf("ai: fallback.api_key is required for provider openai")
+		}
+		if _, err := coreai.NewOpenAIProvider(coreai.OpenAIConfig{
+			BaseURL:       base,
+			APIKey:        fallback.apiKey,
+			Model:         fallback.model,
+			Timeout:       cfg.timeout,
+			MaxTokens:     cfg.maxTokens,
+			ContentLimits: &cfg.contentLimits,
+		}); err != nil {
+			return fmt.Errorf("ai: fallback: %w", err)
+		}
+	case providerAnthropic:
+		base := fallback.baseURL
+		if base == "" {
+			base = defaultAnthropicBaseURL
+		}
+		if strings.TrimSpace(fallback.model) == "" {
+			return fmt.Errorf("ai: fallback.model is required for provider anthropic")
+		}
+		if strings.TrimSpace(fallback.apiKey) == "" {
+			return fmt.Errorf("ai: fallback.api_key is required for provider anthropic")
+		}
+		version := fallback.apiVersion
+		if version == "" {
+			version = defaultAnthropicVersion
+		}
+		if _, err := coreai.NewAnthropicProvider(coreai.AnthropicConfig{
+			BaseURL:       base,
+			APIKey:        fallback.apiKey,
+			APIVersion:    version,
+			Model:         fallback.model,
+			Timeout:       cfg.timeout,
+			MaxTokens:     cfg.maxTokens,
+			ContentLimits: &cfg.contentLimits,
+		}); err != nil {
+			return fmt.Errorf("ai: fallback: %w", err)
+		}
+	}
+	return nil
 }
 
 // parseHistoryChats 解析按会话 opt-in 的历史白名单（#386）。

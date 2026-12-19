@@ -28,6 +28,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
@@ -49,29 +50,39 @@ type Plugin struct {
 	model        string
 	modelMu      sync.RWMutex
 
-	maxTokens     int
-	historyLimit  int
-	historyChats  []string
-	systemPrompt  string
-	maxToolRounds int
-	stream        bool
+	maxTokens       int
+	historyLimit    int
+	historyChats    []string
+	systemPrompt    string
+	maxToolRounds   int
+	stream          bool
+	reasoningEffort string
+	contentLimits   coreai.ContentLimits
 	// streamSupported 表示当前账号平台声明了原生流式能力；否则只发送最终
 	// 快照（transport.StreamFallback 也会丢弃非 Final 分片）。
 	streamSupported bool
 
 	registry *coreai.Registry
 	kb       *coreai.KnowledgeBase
+	media    media.Store
 
 	engine     *engine.Engine
 	audit      func(plugin.AuditRecord)
 	logger     *slog.Logger
 	now        func() time.Time
 	httpClient func(string) *http.Client
+	// retryWait 可在测试中注入确定性等待，替换生产计时器退避。
+	retryWait func(ctx context.Context, d time.Duration) error
 
 	redactor *secretRedactor
 
 	history        historyProvider
 	resolveHistory func() historyProvider
+}
+
+func validateConfigHook(raw map[string]any) error {
+	_, err := loadConfig(raw)
+	return err
 }
 
 // historyProvider 是 builtin/messagelog 提供的只读历史查询。
@@ -93,22 +104,29 @@ func New() *plugin.Descriptor {
 			OptionalDeps: []string{"messagelog"},
 		},
 		ConfigSchema: []plugin.ConfigField{
-			{Key: "provider", Type: plugin.ConfigTypeString, Description: "echo|openai；留空=禁用"},
-			{Key: "base_url", Type: plugin.ConfigTypeString, Description: "OpenAI 兼容端点"},
+			{Key: "provider", Type: plugin.ConfigTypeString, Description: "echo|openai|anthropic；留空=禁用"},
+			{Key: "base_url", Type: plugin.ConfigTypeString, Description: "兼容端点（非回环地址必须 https）"},
 			{Key: "api_key", Type: plugin.ConfigTypeString, Description: "API key（支持 ${ENV}）"},
+			{Key: "api_version", Type: plugin.ConfigTypeString, Description: "Anthropic 兼容 API 版本（默认 2023-06-01）"},
 			{Key: "model", Type: plugin.ConfigTypeString, Description: "模型名"},
-			{Key: "timeout", Type: plugin.ConfigTypeDuration, Description: "单次模型请求超时"},
-			{Key: "max_tokens", Type: plugin.ConfigTypeInt, Description: "回复 token 上限"},
+			{Key: "timeout", Type: plugin.ConfigTypeDuration, Description: "单次模型请求超时（(0, 5m]）"},
+			{Key: "max_tokens", Type: plugin.ConfigTypeInt, Description: "回复 token 上限（[0, 32768]）"},
 			{Key: "history_limit", Type: plugin.ConfigTypeInt, Description: "历史消息条数，0=不注入"},
 			{Key: "history_chats", Type: plugin.ConfigTypeStringList, Description: "允许注入历史的会话 ID 列表（按会话 opt-in；默认空=不注入）"},
 			{Key: "system_prompt", Type: plugin.ConfigTypeString, Description: "系统提示词"},
 			{Key: "max_tool_rounds", Type: plugin.ConfigTypeInt, Description: "工具调用最大轮数"},
 			{Key: "stream", Type: plugin.ConfigTypeBool, Description: "平台支持时使用流式回复"},
+			{Key: "stream_tool_calls", Type: plugin.ConfigTypeBool, Description: "OpenAI 流式响应发出工具调用参数增量（默认 false）"},
+			{Key: "reasoning_effort", Type: plugin.ConfigTypeString, Description: "推理强度 low|medium|high（provider 须支持 reasoning）"},
+			{Key: "retry", Type: plugin.ConfigTypeAny, Description: "瞬态错误重试策略 max_attempts/base_delay/max_delay/max_retry_after"},
+			{Key: "multimodal", Type: plugin.ConfigTypeAny, Description: "多模态内容限制 max_parts_per_message/max_text_runes/max_image_bytes/max_audio_bytes/max_file_bytes"},
+			{Key: "fallback", Type: plugin.ConfigTypeAny, Description: "可选 fallback provider（provider/base_url/api_key/api_version/model）"},
 			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单与 permissions 覆盖"},
 			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers 外部工具服务器"},
 			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
 		},
-		Setup: setup,
+		ValidateConfig: validateConfigHook,
+		Setup:          setup,
 	}
 }
 
@@ -125,21 +143,28 @@ func setup(pctx *plugin.Context) (any, error) {
 		logger = slog.Default()
 	}
 	p := &Plugin{
-		enabled:       cfg.enabled,
-		providerName:  cfg.provider,
-		model:         cfg.model,
-		maxTokens:     cfg.maxTokens,
-		historyLimit:  cfg.historyLimit,
-		historyChats:  cfg.historyChats,
-		systemPrompt:  cfg.systemPrompt,
-		maxToolRounds: cfg.maxToolRounds,
-		stream:        cfg.stream,
-		engine:        pctx.Engine,
-		audit:         pctx.Audit,
-		logger:        logger,
-		now:           pctx.Now,
-		httpClient:    pctx.HTTPClient,
-		redactor:      newSecretRedactor(cfg),
+		enabled:         cfg.enabled,
+		providerName:    cfg.provider,
+		model:           cfg.model,
+		maxTokens:       cfg.maxTokens,
+		historyLimit:    cfg.historyLimit,
+		historyChats:    cfg.historyChats,
+		systemPrompt:    cfg.systemPrompt,
+		maxToolRounds:   cfg.maxToolRounds,
+		stream:          cfg.stream,
+		reasoningEffort: cfg.reasoningEffort,
+		contentLimits:   cfg.contentLimits,
+		engine:          pctx.Engine,
+		audit:           pctx.Audit,
+		logger:          logger,
+		now:             pctx.Now,
+		httpClient:      pctx.HTTPClient,
+		redactor:        newSecretRedactor(cfg),
+	}
+	if cache, ok := pctx.Services[plugin.ServiceMedia].(*media.Cache); ok && cache != nil && cache.Store != nil {
+		p.media = cache.Store
+	} else if store, ok := pctx.Services[plugin.ServiceMedia].(media.Store); ok {
+		p.media = store
 	}
 	if !cfg.enabled {
 		return p, nil
@@ -147,31 +172,39 @@ func setup(pctx *plugin.Context) (any, error) {
 	offline := offlineFromServices(pctx.Services)
 	_, injectedHTTP := pctx.Services[plugin.ServiceHTTPClient]
 	p.streamSupported = platformSupportsStream(pctx.Services["platform"])
-	switch cfg.provider {
-	case providerEcho:
-		p.provider = coreai.NewEchoProvider()
-	case providerOpenAI:
-		provider, err := coreai.NewOpenAIProvider(coreai.OpenAIConfig{
-			BaseURL:    cfg.baseURL,
-			APIKey:     cfg.apiKey,
-			Model:      cfg.model,
-			Timeout:    cfg.timeout,
-			MaxTokens:  cfg.maxTokens,
-			HTTPClient: pctx.HTTPClient("openai"),
-		})
-		if err != nil {
-			return nil, err
-		}
-		p.provider = provider
-	default:
-		return nil, fmt.Errorf("ai: unsupported provider %q", cfg.provider)
+	provider, err := buildProvider(cfg, pctx)
+	if err != nil {
+		return nil, err
+	}
+	p.provider = provider
+	fallback, err := buildFallbackProvider(cfg, pctx)
+	if err != nil {
+		return nil, err
 	}
 	if offline && !injectedHTTP {
 		// 离线回放且未注入外部调用边界（cassette/guard）时禁止访问模型/MCP；
 		// echo 保证回放可重复且无网络副作用。
 		p.provider = coreai.NewEchoProvider()
+		fallback = nil
 		logger.Warn("ai: offline replay forces echo provider", "configured", cfg.provider)
 	}
+	policy := coreai.RetryPolicy{
+		MaxAttempts:   cfg.retry.maxAttempts,
+		BaseDelay:     cfg.retry.baseDelay,
+		MaxDelay:      cfg.retry.maxDelay,
+		MaxRetryAfter: cfg.retry.maxRetryAfter,
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			if p.retryWait != nil {
+				return p.retryWait(ctx, d)
+			}
+			return coreai.WaitRetry(ctx, d)
+		},
+	}
+	resilient, err := coreai.NewResilientProvider(p.provider, fallback, policy)
+	if err != nil {
+		return nil, fmt.Errorf("ai: retry policy: %w", err)
+	}
+	p.provider = resilient
 	if p.kb, err = openKnowledgeBase(pctx, cfg.kb, offline); err != nil {
 		return nil, err
 	}
@@ -183,6 +216,84 @@ func setup(pctx *plugin.Context) (any, error) {
 	p.bindHistory(pctx)
 	p.registerCommands(pctx.Engine)
 	return p, nil
+}
+
+func buildProvider(cfg pluginConfig, pctx *plugin.Context) (coreai.Provider, error) {
+	switch cfg.provider {
+	case providerEcho:
+		return coreai.NewEchoProvider(), nil
+	case providerOpenAI:
+		return coreai.NewOpenAIProvider(coreai.OpenAIConfig{
+			BaseURL:         cfg.baseURL,
+			APIKey:          cfg.apiKey,
+			Model:           cfg.model,
+			Timeout:         cfg.timeout,
+			MaxTokens:       cfg.maxTokens,
+			StreamToolCalls: cfg.streamToolCalls,
+			ReasoningEffort: cfg.reasoningEffort,
+			ContentLimits:   &cfg.contentLimits,
+			HTTPClient:      pctx.HTTPClient("openai"),
+		})
+	case providerAnthropic:
+		return coreai.NewAnthropicProvider(coreai.AnthropicConfig{
+			BaseURL:       cfg.baseURL,
+			APIKey:        cfg.apiKey,
+			APIVersion:    cfg.apiVersion,
+			Model:         cfg.model,
+			Timeout:       cfg.timeout,
+			MaxTokens:     cfg.maxTokens,
+			ContentLimits: &cfg.contentLimits,
+			HTTPClient:    pctx.HTTPClient("anthropic"),
+		})
+	default:
+		return nil, fmt.Errorf("ai: unsupported provider %q", cfg.provider)
+	}
+}
+
+func buildFallbackProvider(cfg pluginConfig, pctx *plugin.Context) (coreai.Provider, error) {
+	if cfg.fallback == nil {
+		return nil, nil
+	}
+	fallback := *cfg.fallback
+	switch fallback.provider {
+	case providerEcho:
+		return coreai.NewEchoProvider(), nil
+	case providerOpenAI:
+		base := fallback.baseURL
+		if base == "" {
+			base = defaultBaseURL
+		}
+		return coreai.NewOpenAIProvider(coreai.OpenAIConfig{
+			BaseURL:       base,
+			APIKey:        fallback.apiKey,
+			Model:         fallback.model,
+			Timeout:       cfg.timeout,
+			MaxTokens:     cfg.maxTokens,
+			ContentLimits: &cfg.contentLimits,
+			HTTPClient:    pctx.HTTPClient("openai"),
+		})
+	case providerAnthropic:
+		base := fallback.baseURL
+		if base == "" {
+			base = defaultAnthropicBaseURL
+		}
+		version := fallback.apiVersion
+		if version == "" {
+			version = defaultAnthropicVersion
+		}
+		return coreai.NewAnthropicProvider(coreai.AnthropicConfig{
+			BaseURL:       base,
+			APIKey:        fallback.apiKey,
+			APIVersion:    version,
+			Model:         fallback.model,
+			Timeout:       cfg.timeout,
+			MaxTokens:     cfg.maxTokens,
+			ContentLimits: &cfg.contentLimits,
+			HTTPClient:    pctx.HTTPClient("anthropic"),
+		})
+	default:
+		return nil, fmt.Errorf("ai: unsupported fallback provider %q", fallback.provider)
+	}
 }
 
 func openKnowledgeBase(pctx *plugin.Context, cfg kbConfig, offline bool) (*coreai.KnowledgeBase, error) {

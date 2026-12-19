@@ -27,6 +27,9 @@ func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 		seen[value] = struct{}{}
 	}
 	add(cfg.apiKey)
+	if cfg.fallback != nil {
+		add(cfg.fallback.apiKey)
+	}
 	add(cfg.kb.embedding.apiKey)
 	for _, server := range cfg.mcp.servers {
 		for _, value := range server.headers {
