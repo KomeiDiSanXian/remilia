@@ -87,6 +87,9 @@ type Plugin struct {
 	grants   map[string]map[string]bool
 	// roles 是自定义角色定义；内置 owner/admin/trusted 不在此表。
 	roles map[string]Role
+	// sharedRoles 记录当前定义来自/由租户共享存储管理的自定义角色名（#598）。
+	// 共享定义被降级/删除时据此移除本账号缓存，同时不误删仅配置/本地定义的角色。
+	sharedRoles map[string]bool
 	// userRoles 是 user -> 角色名集合，持久化到 roles:<user>。
 	userRoles map[string]map[string]bool
 	// audit 写入结构化审计记录；未启用 auditlog 时为 nil（空操作）。
@@ -342,7 +345,11 @@ func (p *Plugin) handleCode(c *engine.Context, args []string) error {
 		if len(args) < 2 {
 			return reply("用法：/perm code redeem <code>")
 		}
-		role, err := p.redeemCode(c.Context(), actor, args[1])
+		// #598：兑换目标是跨平台主体（identity 启用时），角色分配写入共享
+		// subjectStore，所有关联账号都能看到；actor 仍按原始 UID/主体最高等级
+		// 判定兑换资格，避免关联后配置管理员失效。
+		target := p.targetSubject(c, c.Event().Sender.ID)
+		role, err := p.redeemCodeFor(c.Context(), actor, target, args[1])
 		if err != nil {
 			if errors.Is(err, errCodeDenied) {
 				return reply(errCodeDenied.Error())
@@ -355,7 +362,7 @@ func (p *Plugin) handleCode(c *engine.Context, args []string) error {
 		p.auditChange(c, "permission.code.redeem", map[string]any{
 			"code_prefix": codePrefix(normalizeCode(args[1])),
 			"role":        role.Name,
-			"target":      actor,
+			"target":      target,
 		})
 		return reply("已兑换角色 " + role.Name + "。")
 	default:
@@ -575,10 +582,12 @@ func (p *Plugin) rankLockedIDs(ids []string) int {
 	return rank
 }
 
-// syncSubject 从租户共享存储刷新主体的授权与角色分配（#234）。
+// syncSubject 从租户共享存储刷新主体的授权与角色分配（#234、#598）。
 //
 // 同一租户的多个账号实例各有内存缓存；共享存储是主体数据的权威副本。
 // 授权变更（Grant/Revoke）与同步共用 persistMu，避免旧快照覆盖新写入。
+// 共享存储读失败时 fail closed：清掉本账号共享缓存，避免继续授予可能已撤销
+// 的权限；角色定义本身在 refreshRolesForIDs/loadSharedRole 中按需刷新。
 func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 	if p.subjectStore == nil || !identity.IsUserID(subject) {
 		return
@@ -597,7 +606,14 @@ func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 				}
 			}
 			p.mu.Lock()
+			if p.grants == nil {
+				p.grants = make(map[string]map[string]bool)
+			}
 			p.grants[subject] = set
+			p.mu.Unlock()
+		} else {
+			p.mu.Lock()
+			delete(p.grants, subject)
 			p.mu.Unlock()
 		}
 	case errors.Is(err, state.ErrNotFound):
@@ -605,10 +621,15 @@ func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 		delete(p.grants, subject)
 		p.mu.Unlock()
 	default:
-		return
+		// 共享存储错误 fail closed，不保留旧授权缓存。
+		p.mu.Lock()
+		delete(p.grants, subject)
+		p.mu.Unlock()
 	}
 
-	if raw, err := p.subjectStore.Get(ctx, namespace, rolesKeyPrefix+subject); err == nil {
+	raw, err = p.subjectStore.Get(ctx, namespace, rolesKeyPrefix+subject)
+	switch {
+	case err == nil:
 		var names []string
 		if jsonx.Unmarshal(raw, &names) == nil {
 			set := make(map[string]bool, len(names))
@@ -618,52 +639,141 @@ func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 				}
 			}
 			p.mu.Lock()
+			if p.userRoles == nil {
+				p.userRoles = make(map[string]map[string]bool)
+			}
 			if len(set) == 0 {
 				delete(p.userRoles, subject)
 			} else {
 				p.userRoles[subject] = set
 			}
 			p.mu.Unlock()
+		} else {
+			p.mu.Lock()
+			delete(p.userRoles, subject)
+			p.mu.Unlock()
 		}
-	} else if errors.Is(err, state.ErrNotFound) {
+	case errors.Is(err, state.ErrNotFound):
+		p.mu.Lock()
+		delete(p.userRoles, subject)
+		p.mu.Unlock()
+	default:
+		// 共享存储错误 fail closed，不保留旧的角色分配缓存。
 		p.mu.Lock()
 		delete(p.userRoles, subject)
 		p.mu.Unlock()
 	}
+}
 
-	// 角色定义也从共享存储按需补齐，避免另一账号新定义的角色不可见。
+// refreshRolesForIDs 从租户共享存储刷新这些用户/主体当前已分配角色的定义（#598）。
+//
+// 每次授权都读取已分配自定义角色的租户定义（“always reading tenant definition”
+// 方案）：角色定义数量有界，换取关联账号间降级/删除立即生效、不会因旧缓存继续
+// 授予已撤销权限。仅对 sharedRoles 管理或共享存在的新定义覆盖本地缓存；共享
+// 缺失时保留纯配置/本地定义。
+func (p *Plugin) refreshRolesForIDs(ctx context.Context, ids []string) {
+	if p.subjectStore == nil {
+		return
+	}
+	defer p.lockPersist()()
+	names := make(map[string]bool)
 	p.mu.RLock()
-	names := make([]string, 0, len(p.userRoles[subject]))
-	for name := range p.userRoles[subject] {
-		names = append(names, name)
+	for _, id := range ids {
+		for name := range p.userRoles[id] {
+			if name != "" && !isBuiltinRole(name) {
+				names[name] = true
+			}
+		}
 	}
 	p.mu.RUnlock()
-	for _, name := range names {
-		p.mu.RLock()
-		_, exists := p.roles[name]
-		p.mu.RUnlock()
-		if exists {
-			continue
+	for name := range names {
+		p.loadSharedRole(ctx, name)
+	}
+}
+
+// refreshRole 刷新单个角色定义（共享存储启用时）；供非热路径角色查询/管理使用。
+func (p *Plugin) refreshRole(ctx context.Context, name string) {
+	if p.subjectStore == nil || name == "" || isBuiltinRole(name) {
+		return
+	}
+	defer p.lockPersist()()
+	p.loadSharedRole(ctx, name)
+}
+
+// refreshAllKnownRoles 刷新当前已知自定义角色的共享定义（ListRoles 使用）。
+func (p *Plugin) refreshAllKnownRoles(ctx context.Context) {
+	if p.subjectStore == nil {
+		return
+	}
+	defer p.lockPersist()()
+	names := make(map[string]bool)
+	p.mu.RLock()
+	for name := range p.roles {
+		if !isBuiltinRole(name) {
+			names[name] = true
 		}
-		raw, err := p.subjectStore.Get(ctx, namespace, roleKeyPrefix+name)
-		if err != nil {
-			continue
+	}
+	for name := range p.sharedRoles {
+		if !isBuiltinRole(name) {
+			names[name] = true
 		}
+	}
+	p.mu.RUnlock()
+	for name := range names {
+		p.loadSharedRole(ctx, name)
+	}
+}
+
+// loadSharedRole 读取并应用共享角色定义；调用方必须持有 persistMu。
+//
+// 共享记录存在且有效时覆盖本账号缓存并标记 sharedRoles；被删除时移除共享
+// 管理缓存；记录损坏或存储失败时对共享管理缓存 fail closed。仅配置/本地定义
+// 的角色不受共享缺失影响。
+func (p *Plugin) loadSharedRole(ctx context.Context, name string) {
+	if p.subjectStore == nil || name == "" || isBuiltinRole(name) {
+		return
+	}
+	raw, err := p.subjectStore.Get(ctx, namespace, roleKeyPrefix+name)
+	switch {
+	case err == nil:
 		var role Role
 		if jsonx.Unmarshal(raw, &role) != nil {
-			continue
+			p.invalidateSharedRole(name, true)
+			return
 		}
 		role.Name = name
 		role = normalizeRole(role)
 		if validateRole(role) != nil {
-			continue
+			p.invalidateSharedRole(name, true)
+			return
 		}
 		p.mu.Lock()
-		if _, exists := p.roles[name]; !exists {
-			p.roles[name] = role
+		if p.roles == nil {
+			p.roles = make(map[string]Role)
 		}
+		if p.sharedRoles == nil {
+			p.sharedRoles = make(map[string]bool)
+		}
+		p.roles[name] = role
+		p.sharedRoles[name] = true
 		p.mu.Unlock()
+	case errors.Is(err, state.ErrNotFound):
+		p.invalidateSharedRole(name, false)
+	default:
+		// 共享存储错误：不继续使用可能已被降级/删除的共享定义缓存。
+		p.invalidateSharedRole(name, false)
 	}
+}
+
+// invalidateSharedRole 移除共享定义缓存；force=true 用于损坏共享记录 fail closed。
+func (p *Plugin) invalidateSharedRole(name string, force bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !force && !p.sharedRoles[name] {
+		return
+	}
+	delete(p.roles, name)
+	delete(p.sharedRoles, name)
 }
 
 // allowsLocked 判断直接授权或角色权限是否覆盖 required；调用方持有 p.mu。
@@ -719,6 +829,7 @@ func (p *Plugin) Authorize(ctx context.Context, ev event.Event, permissions ...s
 	subject := p.subject(ctx, ev.AccountRef(), user)
 	p.syncSubject(ctx, subject)
 	ids := p.visibleIDs(user, subject)
+	p.refreshRolesForIDs(ctx, ids)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
@@ -805,6 +916,7 @@ func (p *Plugin) effectiveCtx(ctx context.Context, ev event.Event) []string {
 	subject := p.subject(ctx, ev.AccountRef(), user)
 	p.syncSubject(ctx, subject)
 	ids := p.visibleIDs(user, subject)
+	p.refreshRolesForIDs(ctx, ids)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	set := make(map[string]bool)
@@ -1110,9 +1222,6 @@ func (p *Plugin) loadShared(ctx context.Context) error {
 		if name == "" {
 			continue
 		}
-		if _, exists := p.roles[name]; exists {
-			continue
-		}
 		var role Role
 		if jsonx.Unmarshal(item.Value, &role) != nil {
 			continue
@@ -1122,7 +1231,19 @@ func (p *Plugin) loadShared(ctx context.Context) error {
 		if validateRole(role) != nil {
 			continue
 		}
+		if p.sharedRoles == nil {
+			p.sharedRoles = make(map[string]bool)
+		}
+		if _, exists := p.roles[name]; exists {
+			// 本地/配置角色已存在时仍标记共享管理，确保共享删除可传播。
+			p.sharedRoles[name] = true
+			continue
+		}
+		if p.roles == nil {
+			p.roles = make(map[string]Role)
+		}
 		p.roles[name] = role
+		p.sharedRoles[name] = true
 	}
 	assignmentItems, err := p.subjectStore.List(ctx, namespace, rolesKeyPrefix, 0)
 	if err != nil {

@@ -199,13 +199,19 @@ func (p *Plugin) checkRedeemRole(actor string, role Role) error {
 	return nil
 }
 
-// redeemCode 校验并消耗邀请码，把角色分配给兑换者。
+// redeemCode 校验并消耗邀请码，把角色分配给 user。
 //
-// 兑换与角色分配在同一把写锁内完成：既防止并发双花，也保证角色在校验后
-// 不会被并发删除（角色删除同样需要 writeMu）。普通角色沿用邀请码的委派
-// 语义（兑换者无需达到分配者等级）；owner 级/全局通配角色只有 owner 可兑换，
-// 避免 admin 或普通成员借邀请码提权（#372）。
+// 兼容既有包内调用：角色资格检查与角色分配都针对同一 user。
 func (p *Plugin) redeemCode(ctx context.Context, user, raw string) (Role, error) {
+	return p.redeemCodeFor(ctx, user, user, raw)
+}
+
+// redeemCodeFor 校验并消耗邀请码，把角色分配给 target。
+//
+// actor 用于兑换资格判定（owner 级/全局通配角色只有 owner 可兑换，#372）；
+// target 是实际获得角色的跨平台主体/原始 UID（#598：identity 启用时由
+// handleCode 解析为 usr_ 主体，从而写入租户共享存储并对所有关联账号生效）。
+func (p *Plugin) redeemCodeFor(ctx context.Context, actor, target, raw string) (Role, error) {
 	code := normalizeCode(raw)
 	if !validCodeFormat(code) {
 		return Role{}, errCodeInvalid
@@ -229,10 +235,10 @@ func (p *Plugin) redeemCode(ctx context.Context, user, raw string) (Role, error)
 		// 角色已被删除：邀请码失效，不泄露具体原因。
 		return Role{}, errCodeInvalid
 	}
-	if err := p.checkRedeemRole(user, role); err != nil {
+	if err := p.checkRedeemRole(actor, role); err != nil {
 		return Role{}, err
 	}
-	record.UsedBy = user
+	record.UsedBy = target
 	record.UsedAt = now
 	rawRecord, err := jsonx.Marshal(record)
 	if err != nil {
@@ -240,7 +246,7 @@ func (p *Plugin) redeemCode(ctx context.Context, user, raw string) (Role, error)
 	}
 	// #357：先分配角色再标记邀请码已使用。角色持久化失败时邀请码保持未使用，
 	// 后端恢复后可重试兑换，不会出现“码被烧掉但角色未授予”。
-	if err := p.assignRole(ctx, user, record.Role); err != nil {
+	if err := p.assignRole(ctx, target, record.Role); err != nil {
 		return Role{}, err
 	}
 	ttl := time.Until(record.ExpiresAt)

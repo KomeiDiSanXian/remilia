@@ -400,8 +400,9 @@ func (p *Plugin) enforce(c *engine.Context) error {
 		return nil
 	}
 	content := event.Content(ev)
-	// /rl 命令始终放行，避免封禁把管理员锁在门外；其命令定义仍是 admin-only。
-	if isManagementCommand(content) {
+	// /rl 管理命令仅对已授权 admin 放行，避免管理员被自动封禁锁死；非管理员
+	// 以 /rl 开头的消息仍作为普通聊天流量计数/拦截/封禁（#599）。
+	if p.canBypassEnforcement(c, content) {
 		return nil
 	}
 	cmd := commandName(content)
@@ -425,15 +426,19 @@ func (p *Plugin) check(chatID, userID, cmd string) decision {
 	now := p.nowValue()
 	chatKey := chatID + "\x00" + userID
 	var (
-		d        decision
-		staleBan *banRecord
-		saveBan  *banRecord
+		d       decision
+		saveBan *banRecord
 	)
+	// #547：所有封禁内存变更与持久化操作都在 p.mu 内按同一顺序完成，避免
+	// 自动封禁 Put 与 /rl unban Delete 交叉执行导致内存与持久化状态相反。
 	p.mu.Lock()
 	if rec, ok := p.bans[userID]; ok {
 		if rec.expired(now) {
 			delete(p.bans, userID)
-			staleBan = copyBan(rec)
+			// 过期封禁在本次消息上惰性清除，本消息按正常流程计数。
+			// #368：仅在持久化值仍等于旧记录时才删除，避免清理旧封禁时误删
+			// 同一判定或并发判定刚写入的新封禁记录。
+			p.deleteBanStateIfUnchangedLocked(context.Background(), userID, rec)
 		} else {
 			p.stats.blocked++
 			d = decision{blocked: true, banned: true, ban: copyBan(rec)}
@@ -441,12 +446,6 @@ func (p *Plugin) check(chatID, userID, cmd string) decision {
 			p.mu.Unlock()
 			return d
 		}
-	}
-	if staleBan != nil {
-		// 过期封禁在本次消息上惰性清除，本消息按正常流程计数。
-		// #368：仅在持久化值仍等于旧记录时才删除，避免清理旧封禁时误删
-		// 同一判定或并发判定刚写入的新封禁记录。
-		defer p.deleteBanStateIfUnchanged(context.Background(), userID, *staleBan)
 	}
 	p.windows[chatKey] = appendWindow(p.windows[chatKey], now, p.cfg.perMinute)
 	over := len(p.windows[chatKey]) > p.cfg.perMinute
@@ -489,10 +488,11 @@ func (p *Plugin) check(chatID, userID, cmd string) decision {
 	} else {
 		d = decision{blocked: true, warn: p.shouldWarnLocked("limit:"+chatKey, now)}
 	}
-	p.mu.Unlock()
-
 	if saveBan != nil {
-		p.saveBanState(userID, *saveBan)
+		p.saveBanStateLocked(userID, *saveBan)
+	}
+	p.mu.Unlock()
+	if saveBan != nil {
 		p.auditBan(chatID, userID, *saveBan)
 	}
 	return d
@@ -574,6 +574,8 @@ func commandName(content string) string {
 	return normalizeCommand(inv.Name)
 }
 
+// isManagementCommand 判断正文是否为 /rl 或 /ratelimit 形状；是否真正享有
+// 管理豁免还必须通过 canBypassEnforcement 的 admin 授权校验（#599）。
 func isManagementCommand(content string) bool {
 	switch commandName(content) {
 	case "rl", "ratelimit":
@@ -581,6 +583,17 @@ func isManagementCommand(content string) bool {
 	default:
 		return false
 	}
+}
+
+// canBypassEnforcement 仅对已授权 admin 的 /rl 管理命令返回 true。
+//
+// 权限解析器缺失或判权失败时 fail closed：消息仍按普通流量执行限速/封禁，
+// 避免任何人借 /rl 前缀绕过限制（#599）。
+func (p *Plugin) canBypassEnforcement(c *engine.Context, content string) bool {
+	if !isManagementCommand(content) {
+		return false
+	}
+	return p.engine != nil && p.engine.Authorize(c.Context(), c.Event(), "admin")
 }
 
 func copyBan(rec banRecord) *banRecord {
@@ -603,7 +616,8 @@ func (b banRecord) describe(now time.Time) string {
 	return "至 " + until.Format(time.RFC3339)
 }
 
-func (p *Plugin) saveBanState(userID string, rec banRecord) {
+// saveBanStateLocked 持久化封禁记录；调用方必须持有 p.mu（#547）。
+func (p *Plugin) saveBanStateLocked(userID string, rec banRecord) {
 	raw, err := jsonx.Marshal(rec)
 	if err != nil {
 		p.logger.Warn("ratelimit: marshal ban failed", "user", userID, "error", err)
@@ -614,9 +628,10 @@ func (p *Plugin) saveBanState(userID string, rec banRecord) {
 	}
 }
 
-// deleteBanStateIfUnchanged 仅当存储中仍是 old 对应的旧封禁时才删除。
-// 条件删除保证过期清理不会覆盖或删除并发写入的新封禁（#368）。
-func (p *Plugin) deleteBanStateIfUnchanged(ctx context.Context, userID string, old banRecord) {
+// deleteBanStateIfUnchangedLocked 仅当存储中仍是 old 对应的旧封禁时才删除。
+// 条件删除保证过期清理不会覆盖或删除并发写入的新封禁（#368）；调用方必须
+// 持有 p.mu，使封禁清理与自动封禁/解封的持久化顺序一致（#547）。
+func (p *Plugin) deleteBanStateIfUnchangedLocked(ctx context.Context, userID string, old banRecord) {
 	if userID == "" {
 		return
 	}
@@ -668,11 +683,11 @@ func (p *Plugin) purgeExpired(ctx context.Context) int {
 			expired = append(expired, expiredBan{user: user, rec: *copyBan(rec)})
 		}
 	}
+	for _, item := range expired {
+		p.deleteBanStateIfUnchangedLocked(ctx, item.user, item.rec)
+	}
 	p.pruneWindowsLocked(now)
 	p.mu.Unlock()
-	for _, item := range expired {
-		p.deleteBanStateIfUnchanged(ctx, item.user, item.rec)
-	}
 	return len(expired)
 }
 

@@ -230,13 +230,16 @@ func (p *Plugin) unbanCommand(c *engine.Context, rawUser string) error {
 	if user == "" {
 		return p.usageError(c, "用户 ID 不能为空")
 	}
+	// #547：先持久化删除成功，再更新内存封禁表；Delete 失败时内存与持久化
+	// 记录都保持封禁状态。整个过程持有 p.mu，与自动封禁/过期清理的写入顺序一致。
 	p.mu.Lock()
 	_, existed := p.bans[user]
-	delete(p.bans, user)
-	p.mu.Unlock()
 	if err := p.store.Delete(c.Context(), namespace, "ban:"+user); err != nil {
+		p.mu.Unlock()
 		return replyText(c, "解除封禁失败："+err.Error())
 	}
+	delete(p.bans, user)
+	p.mu.Unlock()
 	if !existed {
 		return replyText(c, "用户 "+user+" 当前未被封禁。")
 	}
