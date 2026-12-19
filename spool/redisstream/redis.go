@@ -50,6 +50,22 @@ local maxlen = tonumber(ARGV[4]) or 0
 if maxlen > 0 and redis.call('XLEN', KEYS[3]) >= maxlen then
   return {2, 0, ''}
 end
+if redis.call('EXISTS', KEYS[5]) == 0 then
+  -- 兼容旧版本/外部预置的 Stream：从共享状态推导权威 pending（#636）。
+  local cur = redis.call('GET', KEYS[6]) or '0-0'
+  local count = 0
+  local start = '(' .. cur
+  while true do
+    local entries = redis.call('XRANGE', KEYS[3], start, '+', 'COUNT', 500)
+    if #entries == 0 then break end
+    for _, entry in ipairs(entries) do
+      if not redis.call('ZSCORE', KEYS[7], entry[1]) then count = count + 1 end
+      start = '(' .. entry[1]
+    end
+    if #entries < 500 then break end
+  end
+  redis.call('SET', KEYS[5], count)
+end
 local seq = redis.call('INCR', KEYS[2])
 local ok, id = pcall(redis.call, 'XADD', KEYS[3], '*', 'receipt', ARGV[3], 'seq', seq, 'payload', ARGV[2])
 if not ok then
@@ -69,6 +85,7 @@ if not hidok then
   redis.call('DECR', KEYS[2])
   return redis.error_reply('receipt index set failed')
 end
+redis.call('INCR', KEYS[5])
 return {0, seq, id}
 `
 
@@ -98,6 +115,10 @@ if redis.call('ZSCORE', KEYS[2], id) then
   redis.call('HDEL', KEYS[4], ARGV[2])
   return 0
 end
+local pending = redis.call('GET', KEYS[5])
+if pending and tonumber(pending) > 0 then
+  redis.call('DECR', KEYS[5])
+end
 redis.call('ZADD', KEYS[2], 0, id)
 while true do
   local next = redis.call('XRANGE', KEYS[3], '(' .. current, '+', 'COUNT', 1)
@@ -124,6 +145,27 @@ else
 end
 redis.call('XTRIM', KEYS[3], 'MINID', minid)
 return 1
+`
+
+// pendingCountScript 返回权威 pending（#636）：优先读取由 append/commit 脚本
+// 原子维护的共享计数；缺失时从 commit 水位与 done 集合推导并回填。
+const pendingCountScript = `
+local cur = redis.call('GET', KEYS[1])
+if cur then return tonumber(cur) end
+local commit = redis.call('GET', KEYS[2]) or '0-0'
+local count = 0
+local start = '(' .. commit
+while true do
+  local entries = redis.call('XRANGE', KEYS[3], start, '+', 'COUNT', 500)
+  if #entries == 0 then break end
+  for _, entry in ipairs(entries) do
+    if not redis.call('ZSCORE', KEYS[4], entry[1]) then count = count + 1 end
+    start = '(' .. entry[1]
+  end
+  if #entries < 500 then break end
+end
+redis.call('SET', KEYS[1], count)
+return count
 `
 
 // Config 是 Redis Streams spool 的配置。
@@ -155,12 +197,13 @@ type Spool struct {
 	owns    bool
 	prefix  string
 
-	dedupKey  string
-	seqKey    string
-	streamKey string
-	commitKey string
-	doneKey   string
-	ridxKey   string
+	dedupKey   string
+	seqKey     string
+	streamKey  string
+	commitKey  string
+	doneKey    string
+	ridxKey    string
+	pendingKey string
 
 	dedupTTL    time.Duration
 	replayBatch int64
@@ -226,6 +269,7 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 		commitKey:   prefix + "commit",
 		doneKey:     prefix + "done",
 		ridxKey:     prefix + "ridx",
+		pendingKey:  prefix + "pending",
 		dedupTTL:    cfg.DedupTTL,
 		replayBatch: cfg.ReplayBatch,
 		auditWindow: cfg.AuditWindow,
@@ -250,7 +294,7 @@ func (s *Spool) Append(ctx context.Context, d transport.Delivery) (spool.Stored,
 	if err != nil {
 		return spool.Stored{}, fmt.Errorf("redisstream: encode delivery: %w", err)
 	}
-	keys := []string{s.dedupKey + string(d.Receipt), s.seqKey, s.streamKey, s.ridxKey}
+	keys := []string{s.dedupKey + string(d.Receipt), s.seqKey, s.streamKey, s.ridxKey, s.pendingKey, s.commitKey, s.doneKey}
 	res, err := redis.NewScript(appendScript).Run(ctx, s.client, keys,
 		s.dedupTTL.Milliseconds(), string(payload), string(d.Receipt), s.maxLen).Slice()
 	if err != nil {
@@ -319,7 +363,7 @@ func (s *Spool) Commit(ctx context.Context, receipt transport.Receipt) error {
 		// 已提交并裁剪（或从未存在）：重复 Commit 是 no-op（#272）。
 		return nil
 	}
-	keys := []string{s.commitKey, s.doneKey, s.streamKey, s.ridxKey}
+	keys := []string{s.commitKey, s.doneKey, s.streamKey, s.ridxKey, s.pendingKey}
 	changed, err := redis.NewScript(commitScript).Run(ctx, s.client, keys,
 		id, string(receipt), s.auditWindow.Milliseconds()).Int()
 	if err != nil {
@@ -512,13 +556,38 @@ func (s *Spool) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
 	return ch, nil
 }
 
-// Stats 返回本地计数；Pending 是近似值。
+// PendingCount 返回跨实例/重启一致的权威未提交条目数（#636）。
+func (s *Spool) PendingCount(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := redis.NewScript(pendingCountScript).Run(ctx, s.client,
+		[]string{s.pendingKey, s.commitKey, s.streamKey, s.doneKey}).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("redisstream: pending count: %w", err)
+	}
+	if n < 0 {
+		n = 0
+	}
+	return uint64(n), nil
+}
+
+// Stats 返回计数快照；Pending 优先取共享权威值，Redis 不可用时回退到本实例
+// 计数器（Drain 使用 PendingCount 并在错误时保持 incomplete，不会误释放租约）。
 func (s *Spool) Stats() spool.Stats {
 	appended := s.appended.Load()
 	committed := s.committed.Load()
 	pending := uint64(0)
 	if appended > committed {
 		pending = appended - committed
+	}
+	if s.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		n, err := s.PendingCount(ctx)
+		cancel()
+		if err == nil {
+			pending = n
+		}
 	}
 	return spool.Stats{
 		Appended:  appended,

@@ -551,15 +551,26 @@ func TestRenewErrorPaths(t *testing.T) {
 	})
 	t.Run("put-conflict", func(t *testing.T) {
 		a, fake, l := setup(t)
+		var puts atomic.Int32
 		fake.setHook(func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
 			if r.Method == http.MethodPut {
+				puts.Add(1)
 				http.Error(w, "conflict", http.StatusConflict)
 				return true
 			}
 			return false
 		})
-		if err := a.Renew(ctx, l); !errors.Is(err, lease.ErrStale) {
-			t.Fatalf("Renew conflict = %v, want ErrStale", err)
+		err := a.Renew(ctx, l)
+		if err == nil || errors.Is(err, lease.ErrStale) {
+			t.Fatalf("Renew persistent conflict = %v, want retryable conflict error", err)
+		}
+		if got := puts.Load(); got != maxLeaseUpdateAttempts {
+			t.Fatalf("Renew PUT attempts = %d, want %d", got, maxLeaseUpdateAttempts)
+		}
+		// 清除冲突后可恢复续约。
+		fake.setHook(nil)
+		if err := a.Renew(ctx, l); err != nil {
+			t.Fatalf("Renew after conflict cleared: %v", err)
 		}
 	})
 	t.Run("non-200-get", func(t *testing.T) {
@@ -650,8 +661,9 @@ func TestReleaseErrorPaths(t *testing.T) {
 			}
 			return false
 		})
-		if err := a.Release(ctx, l); !errors.Is(err, lease.ErrStale) {
-			t.Fatalf("Release conflict = %v, want ErrStale", err)
+		err := a.Release(ctx, l)
+		if err == nil || errors.Is(err, lease.ErrStale) {
+			t.Fatalf("Release conflict = %v, want retryable conflict error (not ErrStale)", err)
 		}
 		obj, _ := fake.object("account/release")
 		if obj.Spec.HolderIdentity != "me" {

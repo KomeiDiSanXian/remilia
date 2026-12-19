@@ -255,71 +255,94 @@ func (a *Assigner) Acquire(ctx context.Context, key string, ttl time.Duration) (
 	return lease.Lease{}, lease.ErrHeld
 }
 
-// Renew 续期；owner/epoch 不匹配或已过期返回 lease.ErrStale。
+const maxLeaseUpdateAttempts = 5
+
+// Renew 续期；仅 owner/epoch 不匹配、对象不存在或已过期返回 lease.ErrStale。
+// PUT 409（并发 Renew 或无关字段更新导致 resourceVersion 变化）会重新 GET
+// 校验仍由当前 owner/epoch 持有后重试，避免把冲突误判为所有权丢失（#635）。
 func (a *Assigner) Renew(ctx context.Context, l lease.Lease) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	obj, code, err := a.get(ctx, l.Key)
-	if err != nil {
-		return err
+	var lastConflict bool
+	for range maxLeaseUpdateAttempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		obj, code, err := a.get(ctx, l.Key)
+		if err != nil {
+			return err
+		}
+		if code == http.StatusNotFound {
+			return lease.ErrStale
+		}
+		if code != http.StatusOK {
+			return fmt.Errorf("k8slease: renew get status %d", code)
+		}
+		if obj.Spec.HolderIdentity != l.Owner || uint64(obj.Spec.LeaseTransitions) != l.Epoch || expired(obj, time.Now().UTC()) {
+			return lease.ErrStale
+		}
+		now := time.Now().UTC()
+		obj.Spec.RenewTime = now.Format(time.RFC3339)
+		body, _ := jsonx.Marshal(obj)
+		code, err = a.do(ctx, http.MethodPut, a.itemURL(l.Key), body, nil)
+		if err != nil {
+			return err
+		}
+		if code == http.StatusConflict {
+			lastConflict = true
+			continue
+		}
+		if code != http.StatusOK {
+			return fmt.Errorf("k8slease: renew status %d", code)
+		}
+		return nil
 	}
-	if code == http.StatusNotFound {
-		return lease.ErrStale
+	if lastConflict {
+		return fmt.Errorf("k8slease: renew conflict after %d attempts", maxLeaseUpdateAttempts)
 	}
-	if code != http.StatusOK {
-		return fmt.Errorf("k8slease: renew get status %d", code)
-	}
-	if obj.Spec.HolderIdentity != l.Owner || uint64(obj.Spec.LeaseTransitions) != l.Epoch || expired(obj, time.Now().UTC()) {
-		return lease.ErrStale
-	}
-	now := time.Now().UTC()
-	obj.Spec.RenewTime = now.Format(time.RFC3339)
-	body, _ := jsonx.Marshal(obj)
-	code, err = a.do(ctx, http.MethodPut, a.itemURL(l.Key), body, nil)
-	if err != nil {
-		return err
-	}
-	if code == http.StatusConflict {
-		return lease.ErrStale
-	}
-	if code != http.StatusOK {
-		return fmt.Errorf("k8slease: renew status %d", code)
-	}
-	return nil
+	return lease.ErrStale
 }
 
-// Release 释放租约；owner/epoch 不匹配或已过期返回 lease.ErrStale。
+// Release 释放租约；仅 owner/epoch 不匹配、对象不存在或已过期返回 ErrStale。
+// 409 冲突会重新 GET：若仍归当前 owner/epoch 则重试；若所有权已变化返回 ErrStale；
+// 持续冲突返回可重试错误，确保 Drain 不把未确认的释放报告为成功（#635）。
 func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	obj, code, err := a.get(ctx, l.Key)
-	if err != nil {
-		return err
+	for range maxLeaseUpdateAttempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		obj, code, err := a.get(ctx, l.Key)
+		if err != nil {
+			return err
+		}
+		if code == http.StatusNotFound {
+			return lease.ErrStale
+		}
+		if code != http.StatusOK {
+			return fmt.Errorf("k8slease: release get status %d", code)
+		}
+		if obj.Spec.HolderIdentity != l.Owner || uint64(obj.Spec.LeaseTransitions) != l.Epoch || expired(obj, time.Now().UTC()) {
+			return lease.ErrStale
+		}
+		obj.Spec.HolderIdentity = ""
+		body, _ := jsonx.Marshal(obj)
+		code, err = a.do(ctx, http.MethodPut, a.itemURL(l.Key), body, nil)
+		if err != nil {
+			return err
+		}
+		if code == http.StatusConflict {
+			continue
+		}
+		if code != http.StatusOK {
+			return fmt.Errorf("k8slease: release status %d", code)
+		}
+		return nil
 	}
-	if code == http.StatusNotFound {
-		return lease.ErrStale
-	}
-	if code != http.StatusOK {
-		return fmt.Errorf("k8slease: release get status %d", code)
-	}
-	if obj.Spec.HolderIdentity != l.Owner || uint64(obj.Spec.LeaseTransitions) != l.Epoch || expired(obj, time.Now().UTC()) {
-		return lease.ErrStale
-	}
-	obj.Spec.HolderIdentity = ""
-	body, _ := jsonx.Marshal(obj)
-	code, err = a.do(ctx, http.MethodPut, a.itemURL(l.Key), body, nil)
-	if err != nil {
-		return err
-	}
-	if code == http.StatusConflict {
-		return lease.ErrStale
-	}
-	if code != http.StatusOK {
-		return fmt.Errorf("k8slease: release status %d", code)
-	}
-	return nil
+	return fmt.Errorf("k8slease: release conflict after %d attempts", maxLeaseUpdateAttempts)
 }
 
 // Watch 暂不支持，返回一个随 ctx 关闭的空 channel。

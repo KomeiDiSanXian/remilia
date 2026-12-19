@@ -30,12 +30,14 @@ running ──Drain──▶ draining ──排空成功──▶ drained ──
    继续进入 chat 队列，不因 source ctx 取消而丢弃。
 3. **排空 chat**：等待所有 per-chat 队列和 in-flight handler 完成（`ChatRunnerSet.WaitIdle`）。
    期间 `Emit` 仍然可用，回复不会因为 drain 被拒绝。
-4. **排空 spool**：等待 `spool.Stats().Pending` 归零；handler 成功提交后才算处理完。
+4. **排空 spool**：等待 spool 权威 pending 归零；`Redis Stream` 通过共享 `PendingCount` 反映重启/接管前未提交条目，查询错误不会当作 0。handler 成功提交后才算处理完（#636）。
 5. **排空 outbox**：等待 outbox 实现的可选 `effect.IdleWaiter`。
    - `MemoryOutbox`/`fileoutbox`：等待本进程待发送/重试项清空。
    - `redisoutbox`：等待本实例无在途 shard 且账号 active 集合为空；剩余共享积压由接任者继续。
-6. **释放租约**：`Release` 携带 `lease.Reason = "drained"`，不等待 TTL。
+6. **释放租约**：先停止并等待续租协程退出，再调用 `Release`（携带 `lease.Reason = "drained"`），不等待 TTL（#635）。
+   etcd/K8s 的瞬态 KeepAlive/Revoke/PUT 错误保持可重试错误而不是 `ErrStale`；K8s Release 409 会重新 GET 校验同 owner/epoch 后重试，未确认的释放返回错误且不计 handover 成功。
    接任者下一次 `Acquire` 递增 fencing epoch；drain 结果记录释放前的 epoch 和预期 next epoch。
+   并发 `startOne`/Reconcile 竞态由 drain 意图与 Start 后复查围栏（#637）：Drain 取消并等待启动清理后返回 stopped，不会误报 `ErrNotOwned` 或留下 active 账号。
 7. **关闭资源**：`Runtime.Stop` 关闭 source/outbox/lifecycle。drain 期间续租保持有效，
    所以“排空 → Release”之间不会出现两个 owner。
 
