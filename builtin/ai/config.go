@@ -132,6 +132,7 @@ type pluginConfig struct {
 	mcp             mcpConfig
 	kb              kbConfig
 	session         sessionConfig
+	quota           accountQuotaConfig
 }
 
 // sessionConfig 是 plugins.ai.session 的解析结果（#434）。
@@ -242,6 +243,37 @@ type mcpServerConfig struct {
 	cwd               string
 	protocolVersion   string
 	reconnect         *mcpReconnectConfig
+	resources         mcpResourcesConfig
+	prompts           mcpPromptsConfig
+}
+
+// mcpResourceExposeConfig 配置将允许的资源只读暴露为 AI 工具（#585）。
+type mcpResourceExposeConfig struct {
+	Alias       string
+	URI         string
+	Name        string
+	Description string
+}
+
+// mcpResourcesConfig 是 MCP resources 暴露与安全限制（#585）。
+type mcpResourcesConfig struct {
+	AllowedSchemes  []string
+	Allow           []string
+	Deny            []string
+	AllowTemplates  []string
+	DenyTemplates   []string
+	MaxContentBytes int64
+	MaxLines        int
+	Expose          []mcpResourceExposeConfig
+}
+
+// mcpPromptsConfig 是 MCP prompts 允许列表与内容限制（#585）。
+type mcpPromptsConfig struct {
+	Allow           []string
+	Deny            []string
+	MaxContentBytes int64
+	MaxLines        int
+	MaxArguments    int
 }
 
 func (c mcpServerConfig) effectiveReconnect(global mcpReconnectConfig) mcpReconnectConfig {
@@ -348,6 +380,7 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		tools:         defaultToolsConfig(),
 		kb:            defaultKBConfig(),
 		session:       defaultSessionConfig(),
+		quota:         defaultAccountQuotaConfig(),
 	}
 	provider, ok := values["provider"].(string)
 	if !ok || strings.TrimSpace(provider) == "" {
@@ -515,6 +548,9 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		return cfg, err
 	}
 	if cfg.session, err = parseSession(values["session"]); err != nil {
+		return cfg, err
+	}
+	if cfg.quota, err = parseQuota(values["quota"], cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
@@ -913,12 +949,17 @@ func parseMCP(raw any) (mcpConfig, error) {
 		if !ok {
 			return out, fmt.Errorf("ai: mcp.servers[%d] must be a map, got %T", i, item)
 		}
-		server := mcpServerConfig{timeout: defaultMCPTimeout}
+		server := mcpServerConfig{
+			timeout:   defaultMCPTimeout,
+			resources: defaultMCPResourcesConfig(),
+			prompts:   defaultMCPPromptsConfig(),
+		}
 		allowlistSet := false
 		for key, value := range values {
 			switch key {
 			case "name", "transport", "url", "headers", "timeout", "allow_tools", "deny_tools",
-				"allow_insecure_http", "command", "args", "env", "env_allowlist", "cwd", "protocol_version", "reconnect":
+				"allow_insecure_http", "command", "args", "env", "env_allowlist", "cwd", "protocol_version", "reconnect",
+				"resources", "prompts":
 			default:
 				return out, fmt.Errorf("ai: mcp.servers[%d] has unknown key %q", i, key)
 			}
@@ -926,6 +967,10 @@ func parseMCP(raw any) (mcpConfig, error) {
 			switch key {
 			case "name":
 				server.name, err = stringValue(value)
+			case "resources":
+				server.resources, err = parseMCPResources(value)
+			case "prompts":
+				server.prompts, err = parseMCPPrompts(value)
 			case "transport":
 				server.transport, err = stringValue(value)
 			case "url":
@@ -994,6 +1039,9 @@ func parseMCP(raw any) (mcpConfig, error) {
 		if !allowlistSet {
 			server.envAllowlist = nil
 		}
+		if err := validateMCPResourcesForServer(server.name, &server.resources); err != nil {
+			return out, fmt.Errorf("ai: mcp.servers[%d]: %w", i, err)
+		}
 		if err := validateBuiltinMCPServer(server, out.reconnect); err != nil {
 			return out, fmt.Errorf("ai: mcp.servers[%d]: %w", i, err)
 		}
@@ -1024,8 +1072,207 @@ func validateBuiltinMCPServer(server mcpServerConfig, globalReconnect mcpReconne
 			BaseDelay:   reconnect.baseDelay,
 			MaxDelay:    reconnect.maxDelay,
 		},
+		MaxResourceBytes: server.resources.MaxContentBytes,
+		MaxResourceLines: server.resources.MaxLines,
+		MaxPromptBytes:   server.prompts.MaxContentBytes,
+		MaxPromptLines:   server.prompts.MaxLines,
 	}
 	return coreai.ValidateMCPConfig(cfg)
+}
+
+func parseMCPResources(raw any) (mcpResourcesConfig, error) {
+	out := defaultMCPResourcesConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("resources must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "allowed_schemes":
+			var schemes []string
+			schemes, err = stringListExact(value)
+			if err == nil {
+				if len(schemes) == 0 {
+					err = fmt.Errorf("must list at least one scheme")
+				} else if len(schemes) > 16 {
+					err = fmt.Errorf("exceeds 16 schemes")
+				} else {
+					seen := make(map[string]bool, len(schemes))
+					normalized := make([]string, 0, len(schemes))
+					for i, rawScheme := range schemes {
+						scheme, serr := normalizeMCPScheme(rawScheme)
+						if serr != nil {
+							err = fmt.Errorf("element %d: %v", i, serr)
+							break
+						}
+						if seen[scheme] {
+							continue
+						}
+						seen[scheme] = true
+						normalized = append(normalized, scheme)
+					}
+					if err == nil {
+						out.AllowedSchemes = normalized
+					}
+				}
+			}
+		case "allow":
+			var list []string
+			list, err = stringListExact(value)
+			if err == nil {
+				out.Allow, err = normalizeMCPPatternList(list, maxMCPResourcePatternLen, maxMCPResourcePatterns, "allow")
+			}
+		case "deny":
+			var list []string
+			list, err = stringListExact(value)
+			if err == nil {
+				out.Deny, err = normalizeMCPPatternList(list, maxMCPResourcePatternLen, maxMCPResourcePatterns, "deny")
+			}
+		case "allow_templates":
+			var list []string
+			list, err = stringListExact(value)
+			if err == nil {
+				out.AllowTemplates, err = normalizeMCPPatternList(list, maxMCPResourcePatternLen, maxMCPResourcePatterns, "allow_templates")
+			}
+		case "deny_templates":
+			var list []string
+			list, err = stringListExact(value)
+			if err == nil {
+				out.DenyTemplates, err = normalizeMCPPatternList(list, maxMCPResourcePatternLen, maxMCPResourcePatterns, "deny_templates")
+			}
+		case "max_content_bytes":
+			out.MaxContentBytes, err = int64ValueStrict(value, "max_content_bytes")
+		case "max_lines":
+			out.MaxLines, err = optionalIntValue(value, "max_lines", out.MaxLines)
+		case "expose":
+			out.Expose, err = parseMCPResourceExpose(value)
+		default:
+			return out, fmt.Errorf("resources has unknown key %q (want allowed_schemes|allow|deny|allow_templates|deny_templates|max_content_bytes|max_lines|expose)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	if out.MaxContentBytes <= 0 || out.MaxContentBytes > maxMCPContentBytesLimit {
+		return out, fmt.Errorf("max_content_bytes must be in (0, %d], got %d", int64(maxMCPContentBytesLimit), out.MaxContentBytes)
+	}
+	if out.MaxLines < 1 || out.MaxLines > maxMCPContentLinesLimit {
+		return out, fmt.Errorf("max_lines must be in [1, %d], got %d", maxMCPContentLinesLimit, out.MaxLines)
+	}
+	return out, nil
+}
+
+func parseMCPResourceExpose(raw any) ([]mcpResourceExposeConfig, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("expose must be a list, got %T", raw)
+	}
+	if len(items) > maxMCPResourceExpose {
+		return nil, fmt.Errorf("expose exceeds %d entries", maxMCPResourceExpose)
+	}
+	out := make([]mcpResourceExposeConfig, 0, len(items))
+	for i, item := range items {
+		values, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("expose[%d] must be a map, got %T", i, item)
+		}
+		var entry mcpResourceExposeConfig
+		for key, value := range values {
+			var err error
+			switch key {
+			case "alias":
+				entry.Alias, err = stringValue(value)
+			case "uri":
+				entry.URI, err = stringValue(value)
+			case "name":
+				entry.Name, err = stringValue(value)
+			case "description":
+				entry.Description, err = stringValue(value)
+			default:
+				return nil, fmt.Errorf("expose[%d] has unknown key %q (want alias|uri|name|description)", i, key)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("expose[%d].%s: %w", i, key, err)
+			}
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+func validateMCPResourcesForServer(serverName string, resources *mcpResourcesConfig) error {
+	if resources == nil {
+		return nil
+	}
+	seenNames := make(map[string]bool, len(resources.Expose))
+	for i := range resources.Expose {
+		entry := &resources.Expose[i]
+		if err := validateMCPResourceExposeEntry(serverName, *resources, entry); err != nil {
+			return fmt.Errorf("resources.expose[%d]: %w", i, err)
+		}
+		toolName := resourceExposeToolName(serverName, *entry)
+		if seenNames[toolName] {
+			return fmt.Errorf("resources.expose[%d]: duplicate exposed tool name %q", i, toolName)
+		}
+		seenNames[toolName] = true
+	}
+	return nil
+}
+
+func parseMCPPrompts(raw any) (mcpPromptsConfig, error) {
+	out := defaultMCPPromptsConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("prompts must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "allow":
+			var list []string
+			list, err = stringListExact(value)
+			if err == nil {
+				out.Allow, err = normalizeMCPPatternList(list, maxMCPPromptPatternLen, maxMCPPromptPatterns, "allow")
+			}
+		case "deny":
+			var list []string
+			list, err = stringListExact(value)
+			if err == nil {
+				out.Deny, err = normalizeMCPPatternList(list, maxMCPPromptPatternLen, maxMCPPromptPatterns, "deny")
+			}
+		case "max_content_bytes":
+			out.MaxContentBytes, err = int64ValueStrict(value, "max_content_bytes")
+		case "max_lines":
+			out.MaxLines, err = optionalIntValue(value, "max_lines", out.MaxLines)
+		case "max_arguments":
+			out.MaxArguments, err = optionalIntValue(value, "max_arguments", out.MaxArguments)
+		default:
+			return out, fmt.Errorf("prompts has unknown key %q (want allow|deny|max_content_bytes|max_lines|max_arguments)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	if out.MaxContentBytes <= 0 || out.MaxContentBytes > maxMCPContentBytesLimit {
+		return out, fmt.Errorf("max_content_bytes must be in (0, %d], got %d", int64(maxMCPContentBytesLimit), out.MaxContentBytes)
+	}
+	if out.MaxLines < 1 || out.MaxLines > maxMCPContentLinesLimit {
+		return out, fmt.Errorf("max_lines must be in [1, %d], got %d", maxMCPContentLinesLimit, out.MaxLines)
+	}
+	if out.MaxArguments < 1 || out.MaxArguments > maxMCPPromptArgumentsLimit {
+		return out, fmt.Errorf("max_arguments must be in [1, %d], got %d", maxMCPPromptArgumentsLimit, out.MaxArguments)
+	}
+	return out, nil
 }
 
 func parseMCPReconnect(raw any, base mcpReconnectConfig) (mcpReconnectConfig, error) {

@@ -54,8 +54,11 @@ admin:
 | POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
 | POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消 FSM 会话 |
 | POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
-| POST | `/api/v1/config/reload` | owner | 重新读取配置；仅应用可热加载子集（行为不变） |
-| PUT | `/api/v1/config` | owner | 校验并原子持久化完整 YAML 配置（保留 `<config>.bak`，失败回滚），应用热加载子集并报告 `restart_required`（#452） |
+| POST | `/api/v1/config/reload` | owner | 重新读取配置并热加载可热应用子集（logging/egress 密钥/scheduler.jobs/可重载插件，#554） |
+| GET | `/api/v1/config` | owner | 脱敏配置快照、revision/ETag、secret-ref 元数据与最近重载状态（#555） |
+| POST | `/api/v1/config/validate` | owner | 校验候选 YAML 并返回脱敏 diff/重启分类，不持久化、不触达运行期（#555） |
+| PUT | `/api/v1/config` | owner | 校验并原子持久化完整 YAML 配置（保留 `<config>.bak`，失败回滚），支持 `If-Match`，应用热加载并报告 `applied_*`/`restart_*`（#452/#554/#555） |
+| POST | `/api/v1/config/rollback` | owner | 校验并原子恢复 `<config>.bak`（保留当前配置到 `.bad`），支持 `If-Match`/幂等/审计（#555） |
 | GET | `/metrics` | viewer | Prometheus 文本 |
 
 `/api/v1/doctor` 在未配置 `Doctor` 处理器时不存在（404）。报告结构、检查项与脱敏规则见
@@ -64,7 +67,8 @@ admin:
 `Idempotency-Key`、审计与脱敏规则见[写 API 与 RBAC](WRITE_API.md)。
 
 `/healthz` 在启用配置监听的进程里还会返回 `config_reload`（`enabled`、
-`last_attempt`、`last_success`、`restart_required`、`restart_diagnostics`、`error`）。它只用于观测：失败的
+`last_attempt`、`last_success`、`applied_sections`、`applied_plugins`、
+`restart_required`、`restart_required_plugins`、`restart_diagnostics`、`error`）。它只用于观测：失败的
 热加载不会改变 `/readyz`。字段与语义见[配置热加载与日志配置](CONFIG_RELOAD.md)。启用
 `secrets.encryption`（`encrypt_audit`）时 admin 审计文件逐行信封加密；响应/审计/doctor
 对解析后的密钥值统一脱敏，见[密钥引用与信封加密](../04-operations/SECRETS.md)。
@@ -78,9 +82,12 @@ READY/RESUMED 后 runtime 自动恢复就绪，`/readyz` 回到 200；`/healthz`
 
 不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
 v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。配置管理提供 owner-only
-`PUT /api/v1/config`（#452：校验 schema/插件后原子持久化并保留备份，应用 `logging.*`
-热加载子集并报告 `restart_required`，失败/取消回滚，带幂等与脱敏审计）与既有
-`POST /api/v1/config/reload`（[配置热加载](CONFIG_RELOAD.md)）。Dashboard/Desktop/Android
+`GET /api/v1/config`（脱敏快照/revision/secret-ref 元数据与状态）、
+`POST /api/v1/config/validate`（只校验/diff）、`PUT /api/v1/config`（#452：校验 schema/
+插件后原子持久化并保留备份，支持 `If-Match`，应用热加载子集并报告
+`applied_*`/`restart_*`，失败/取消回滚，带幂等与脱敏审计）、
+`POST /api/v1/config/rollback`（恢复 `.bak` 并保留 `.bad`）与既有
+`POST /api/v1/config/reload`（#555/#554，[配置热加载](CONFIG_RELOAD.md)）。Dashboard/Desktop/Android
 GUI 不交付，采用 [写 API](WRITE_API.md) 记录的 headless-first 决策（原始需求追踪见 #187）。
 
 ## 示例
@@ -100,11 +107,21 @@ curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
   "http://127.0.0.1:8090/api/v1/plugins/antispam/disable?account=default/onebot/10001"
 curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
   http://127.0.0.1:8090/api/v1/config/reload
+curl -s -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  http://127.0.0.1:8090/api/v1/config
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  -H "Content-Type: application/yaml" --data-binary @candidate.yaml \
+  http://127.0.0.1:8090/api/v1/config/validate
 curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
   -H "Content-Type: application/yaml" \
   -H "Idempotency-Key: $(uuidgen)" \
+  -H "If-Match: \"$CURRENT_REVISION\"" \
   --data-binary @config.v2.yaml \
   http://127.0.0.1:8090/api/v1/config
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  -H "If-Match: \"$CURRENT_REVISION\"" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  http://127.0.0.1:8090/api/v1/config/rollback
 curl -s -H "Authorization: Bearer $REMILIA_ADMIN_VIEWER" \
   "http://127.0.0.1:8090/api/v1/logs?action=plugin.disable&limit=20"
 # #430 只读分页 / SSE / TUI

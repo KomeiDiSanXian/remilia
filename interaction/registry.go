@@ -207,6 +207,9 @@ func (r *Registry) Tokens(ctx context.Context, limit int) ([]Record, error) {
 		if rec.Token == "" {
 			rec.Token = item.Key[len("token:"):]
 		}
+		if rec.Expired(r.now()) {
+			continue
+		}
 		out = append(out, rec)
 	}
 	return out, nil

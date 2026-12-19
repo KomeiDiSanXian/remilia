@@ -1069,6 +1069,14 @@ func (l *accountLifecycle) ReloadPluginConfig(ctx context.Context, name string, 
 	return l.host.ReloadPluginConfig(ctx, name, raw)
 }
 
+// ReloadSchedulerJobs 把新的 scheduler.jobs 配置交给 Host 的 jobs 插件热替换（#554）。
+func (l *accountLifecycle) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if l == nil || l.host == nil {
+		return nil
+	}
+	return l.host.ReloadSchedulerJobs(ctx, cfg)
+}
+
 // lazyEmitter 允许插件在 Runtime 创建前拿到 Emitter，Runtime 就绪后再绑定。
 type lazyEmitter struct {
 	mu     sync.RWMutex

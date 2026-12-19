@@ -11,7 +11,9 @@ logging:
   file: ""                  # 非空时追加写入该文件（0600，目录自动创建）；stderr 输出保留
   add_source: false         # true 时附加 source=<file:line>
 
-# 配置热加载：轮询配置文件，只应用 logging.*；其余字段需重启。
+# 配置热加载（#179/#554）：轮询配置文件；logging.*、仅密钥轮换的 egress、仅 jobs[]
+# 变化的 scheduler.jobs 与声明 Descriptor.Reload 的账号级插件热应用，其余字段需重启。
+# 可热加载清单、失败回滚与 /healthz config_reload 字段见 docs/02-user-guides/CONFIG_RELOAD.md。
 reload:
   enabled: false            # 默认关闭；生产环境建议开启
   interval: 2s              # 轮询间隔，最小 1s
@@ -56,8 +58,10 @@ admin:
   #   - {name: viewer,   token: "viewer-token",   role: viewer}    # GET only
   #   - {name: operator, token: "operator-token", role: operator}  # 插件/FSM/任务/drain
   #   - {name: owner,    token: "owner-token",    role: owner}     # 含 config reload/config write
-  # 配置持久化写入（PUT /api/v1/config，owner-only，见 #452）会原子替换 --config 指向的
-  # 文件并保留 <config>.bak 备份；校验/应用失败或取消会回滚，响应/审计/日志不包含密钥。
+  # 配置管理（owner-only）：PUT /api/v1/config（#452）原子替换 --config 指向文件并保留
+  # <config>.bak，支持 If-Match revision/幂等/失败回滚；GET /api/v1/config、POST
+  # /api/v1/config/validate 与 POST /api/v1/config/rollback（#555）提供脱敏快照/diff/
+  # 校验/回滚（回滚前当前配置保留到 <config>.bad）；响应/审计/日志不包含密钥。
   # 写操作审计与幂等记录；省略时落在 data/ 下，24h 后过期。
   # audit_path: "data/admin-audit.jsonl"
   # idempotency_path: "data/admin-idempotency.json"
@@ -465,8 +469,10 @@ plugins:
   #   rules:
   #     ping: "pong"
   # #440 声明式工作流规则引擎。默认留空不注册 matcher/命令/定时器；
-  # 完整字段、安全边界、热重载、dry-run 与回放报告见
-  # docs/04-operations/WORKFLOW.md。
+  # 完整字段、安全边界、热重载（Descriptor.Reload 原地事务，跨账号失败回滚）、
+  # dry-run 与回放报告见 docs/04-operations/WORKFLOW.md。
+  # 通用插件配置热加载（#554）：声明 Descriptor.Reload 的账号级插件支持文件 reload 与
+  # PUT /api/v1/config 原位重载；无 Reload 钩子的插件在 restart_required_plugins 报告。
   # workflow:
   #   version: 1               # 规则文档版本（当前仅 1）
   #   dry_run: false           # true 时只规划计划/差异，不发消息/HTTP/egress/写状态
@@ -605,6 +611,13 @@ plugins:
   #     default_budget_cost: 0   # 全局默认每会话费用预算；0=不限（需 cost_per_1k_tokens>0）
   #     default_rate_limit: 0    # 全局默认每会话窗口请求数；0=不限
   #     rate_window: 1m       # 默认限速窗口；(0, 24h]
+  #   quota:                  # 账号级 AI 用量配额（#584）；默认关闭，关闭时不写状态、不改变行为
+  #     enabled: false        # true 时跨所有 chat 原子执行账号 token/费用/请求/工具调用配额
+  #     window: day           # hour | day | month（UTC 日历窗口）或固定时长（如 1h/24h，上限 366d）
+  #     max_tokens: 0         # 每窗口账号 token 上限（0=不限）
+  #     max_cost: 0           # 每窗口账号费用上限；0=不限；>0 需 session.cost_per_1k_tokens > 0
+  #     max_requests: 0       # 每窗口账号 AI 请求数上限（0=不限）
+  #     max_tool_calls: 0     # 每窗口账号工具调用数上限（0=不限）
   #   system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
   #   max_tool_rounds: 3      # 工具调用最大轮数；0=不执行工具
   #   stream: true            # 平台支持时使用原生流式回复
@@ -633,8 +646,8 @@ plugins:
   #       kb_search: "ai.tool.kb.search"
   #     timeout: 30s          # 单次工具执行超时，(0, 5m]；Tool.Timeout 可覆盖（上限 5m）
   #     max_concurrency: 4    # 工具执行并发上限，1..64
-  #     approval:             # 敏感工具审批（#435，interaction token 单次绑定用户/会话）
-  #       ttl: 5m             # (0, 1h]
+  #     approval:             # 敏感工具审批（#435/#559，interaction token 单次绑定用户/会话；待审批状态带 TTL 持久化以支持重启/滚动升级恢复）
+  #       ttl: 5m             # (0, 1h]；token 与 approval:<request_key> 状态有效期
   #       fallback: deny      # 非交互/无 emitter/发送失败时仅允许 fail closed：deny
   #   mcp:                    # MCP 客户端（#437）：Streamable HTTP / 旧版 SSE / stdio
   #     reconnect:            # 瞬态失败有界重连；默认启用
@@ -651,6 +664,24 @@ plugins:
   #         allow_tools: []   # 远程工具名白名单；空=全部
   #         deny_tools: []    # 远程工具名黑名单
   #         allow_insecure_http: false # 非回环明文 http 需显式开启
+  #         resources:        # MCP resources 客户端与只读工具暴露（#585）；默认不暴露
+  #           allowed_schemes: ["https"] # 允许的资源 URI scheme（默认 https；禁止 data/javascript/vbscript）
+  #           allow: []       # 允许读取/暴露的 URI glob 白名单（* 匹配任意字符、? 匹配单字符）；空=禁止资源
+  #           deny: []        # URI 拒绝列表（优先于 allow）
+  #           allow_templates: [] # 允许缓存的 resources/templates 模板 glob 白名单；空=不缓存模板
+  #           deny_templates: []  # 模板拒绝列表（优先于 allow_templates）
+  #           max_content_bytes: 65536 # resources/read 内容上限 (0, 1048576]
+  #           max_lines: 2000 # resources/read 文本行数上限 [1, 10000]
+  #           expose: []      # opt-in 暴露为只读 AI 工具（权限默认 ai.tool.mcp.<server>.resource.<alias>）
+  #             # - alias: guide        # 工具名 mcp.<server>.resource.<alias>；可用 tools.permissions 覆盖权限
+  #             #   name: guide         # 或 uri: "docs://docs/guide"（二选一；name 取 resources/list 中的资源）
+  #             #   description: "读取运维手册"
+  #         prompts:          # MCP prompts 客户端与 /ai mcp prompt 命令（#585）；默认不启用
+  #           allow: []       # 允许的 prompt 名 glob 白名单；空=全部禁止
+  #           deny: []        # prompt 拒绝列表（优先于 allow）
+  #           max_content_bytes: 65536 # prompts/get 内容上限 (0, 1048576]
+  #           max_lines: 2000 # prompts/get 文本行数上限 [1, 10000]
+  #           max_arguments: 32 # /ai mcp prompt 参数个数上限 [1, 64]
   #       # - name: local
   #       #   transport: stdio
   #       #   command: "/usr/local/bin/mcp-helper" # 直接执行，不经过 shell
@@ -736,7 +767,7 @@ plugins:
 #   enum: [fast, safe]                       # 允许值（string/int/float/bool）
 #   pattern: '^[a-z][a-z0-9_-]*$'            # 正则（regex 为别名；string/secret/file_path 及 string_list 每个元素）
 #   min: 1 / max: 10                         # 闭区间：数值边界 / 字符串 rune 长度 / 列表元素个数
-#   secret: true                             # 标记任意字段为敏感值（错误/日志/审计脱敏）
+#   secret: true                             # 标记任意字段为敏感值（错误/插件日志/扩展健康/指标/admin 路由与控制面脱敏，#606）
 #   must_exist: true                         # 仅 file_path：校验路径存在且为普通文件
 #   required_if: {key: mode, op: equals, value: webhook} # 条件必填；op=equals|not_equals|in|not_in|non_empty|empty
 #   when: {key: mode, op: not_equals, value: local}      # 条件校验；条件不满足时跳过 enum/pattern/min/max
@@ -810,6 +841,8 @@ qos:
 # 持久化调度器与后台作业（#431；全部字段可选，默认保持旧行为）。
 # 状态写入账号作用域 state.Store 的 scheduler/jobs namespace；详见
 # docs/04-operations/SCHEDULER.md。
+# 热重载（#554）：仅 jobs[] 变化时可原子热替换声明式作业（失败回滚旧作业）；
+# timezone/jitter/missed_policy/限额等其他 scheduler 字段变化需要重启。
 scheduler:
   # timezone: Asia/Shanghai  # 默认 IANA 时区；空值沿用旧行为（任务/时钟所在时区）
   jitter: 0s                 # 默认 cron 确定性抖动上限（0..24h）；建议小于调度周期

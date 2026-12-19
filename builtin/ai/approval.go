@@ -30,6 +30,7 @@ const (
 
 type approvalRequest struct {
 	id                   uint64
+	requestKey           string
 	tool                 string
 	chat                 string
 	user                 string
@@ -71,14 +72,23 @@ func (p *Plugin) requestToolApproval(ctx context.Context, c *engine.Context, res
 		ttl = defaultToolApprovalTTL
 	}
 	expires := p.nowTime().Add(ttl)
+	requestKey, err := newApprovalRequestKey()
+	if err != nil {
+		return toolCallOutcome{
+			Content:  "该工具需要用户确认，但当前无法创建审批令牌，已拒绝执行。",
+			Status:   "approval_unavailable",
+			AuditErr: errors.New("approval token unavailable"),
+		}
+	}
 	request := &approvalRequest{
-		tool:      resolved.Tool.Name,
-		chat:      c.Event().Chat.ID,
-		user:      c.Event().Sender.ID,
-		expires:   expires,
-		status:    approvalStatusInitializing,
-		args:      append([]byte(nil), args...),
-		baseEvent: approvalBaseEvent(c.Event()),
+		requestKey: requestKey,
+		tool:       resolved.Tool.Name,
+		chat:       c.Event().Chat.ID,
+		user:       c.Event().Sender.ID,
+		expires:    expires,
+		status:     approvalStatusInitializing,
+		args:       append([]byte(nil), args...),
+		baseEvent:  approvalBaseEvent(c.Event()),
 	}
 
 	p.approvalMu.Lock()
@@ -98,7 +108,7 @@ func (p *Plugin) requestToolApproval(ctx context.Context, c *engine.Context, res
 	}
 	p.approvalMu.Unlock()
 
-	approveToken, err := c.OnInteractionChoice("approve", func(ic *engine.Context, _ string) error {
+	approveToken, err := c.OnInteractionChoiceResumable("approve", approvalDescriptor(requestKey, true), func(ic *engine.Context, _ string) error {
 		p.handleApprovalDecision(ic, request, true)
 		return nil
 	}, ttl)
@@ -110,7 +120,7 @@ func (p *Plugin) requestToolApproval(ctx context.Context, c *engine.Context, res
 			AuditErr: errors.New("approval token unavailable"),
 		}
 	}
-	denyToken, err := c.OnInteractionChoice("deny", func(ic *engine.Context, _ string) error {
+	denyToken, err := c.OnInteractionChoiceResumable("deny", approvalDescriptor(requestKey, false), func(ic *engine.Context, _ string) error {
 		p.handleApprovalDecision(ic, request, false)
 		return nil
 	}, ttl)
@@ -127,6 +137,7 @@ func (p *Plugin) requestToolApproval(ctx context.Context, c *engine.Context, res
 			request: request,
 			seq:     p.approvalSeq,
 		}
+		_ = p.persistApproval(context.WithoutCancel(ctx), request)
 		p.approvalMu.Unlock()
 		return toolCallOutcome{
 			Content:  "该工具需要用户确认，但当前无法创建审批令牌，已拒绝执行。",
@@ -149,6 +160,16 @@ func (p *Plugin) requestToolApproval(ctx context.Context, c *engine.Context, res
 		p.cancelApprovalRequest(request)
 		return toolCallOutcome{Content: "工具调用已取消，审批请求未发送。", Status: "approval_cancelled", AuditErr: errors.New("tool approval canceled")}
 	}
+	// 持久化待审批请求；失败时 fail closed、清理刚注册的 token 记录并返回 unavailable。
+	if err := p.persistApproval(ctx, request); err != nil {
+		p.cancelApprovalRequest(request)
+		p.deleteApprovalTokenRecords(context.WithoutCancel(ctx), approveToken, denyToken)
+		return toolCallOutcome{
+			Content:  "该工具需要用户确认，但当前无法保存审批状态，已拒绝执行。",
+			Status:   "approval_unavailable",
+			AuditErr: errors.New("approval state unavailable"),
+		}
+	}
 
 	prompt := fmt.Sprintf("工具调用需要确认：%s\n请点击下方按钮批准或拒绝（%s 内有效，仅限当前用户在当前会话操作）。",
 		p.redact(resolved.Tool.Name), formatHumanDuration(ttl))
@@ -160,6 +181,7 @@ func (p *Plugin) requestToolApproval(ctx context.Context, c *engine.Context, res
 		},
 	}); err != nil {
 		p.cancelApprovalRequest(request)
+		p.deleteApprovalTokenRecords(context.WithoutCancel(ctx), approveToken, denyToken)
 		return toolCallOutcome{
 			Content:  "该工具需要用户确认，但审批请求发送失败，已拒绝执行。",
 			Status:   "approval_unavailable",
@@ -205,11 +227,13 @@ func (p *Plugin) pruneApprovalsLocked(now time.Time) {
 				req.args = nil
 				req.baseEvent = event.Event{}
 				p.metrics.approvalsExpired.Add(1)
+				_ = p.persistApproval(context.Background(), req)
 			}
 			continue
 		}
 		if !req.expires.IsZero() && now.After(req.expires.Add(approvalTombstoneRetention)) {
 			delete(p.approvalTokens, token)
+			p.deleteApprovalRecordLocked(req)
 		}
 	}
 	if len(p.approvalTokens) <= maxApprovalTrackerTokens {
@@ -243,6 +267,7 @@ func (p *Plugin) cancelApprovalRequest(request *approvalRequest) {
 		request.status = approvalStatusCancelled
 		request.args = nil
 		request.baseEvent = event.Event{}
+		_ = p.persistApproval(context.Background(), request)
 		status = approvalStatusCancelled
 	}
 	p.approvalMu.Unlock()
@@ -273,6 +298,7 @@ func (p *Plugin) cancelAllApprovals() {
 		out = append(out, cancelled{tool: req.tool, event: req.baseEvent})
 		req.args = nil
 		req.baseEvent = event.Event{}
+		_ = p.persistApproval(context.Background(), req)
 	}
 	p.approvalTokens = make(map[string]*approvalToken)
 	p.approvalMu.Unlock()
@@ -309,6 +335,7 @@ func (p *Plugin) cancelApprovalsForChat(chatID string) int {
 		out = append(out, cancelled{tool: req.tool, event: req.baseEvent})
 		req.args = nil
 		req.baseEvent = event.Event{}
+		_ = p.persistApproval(context.Background(), req)
 	}
 	p.approvalMu.Unlock()
 	for _, item := range out {
@@ -332,6 +359,7 @@ func (p *Plugin) handleApprovalDecision(ic *engine.Context, request *approvalReq
 	if request.status != approvalStatusPending {
 		prev := request.status
 		request.handledInteractionID = iid
+		_ = p.persistApproval(context.Background(), request)
 		p.approvalMu.Unlock()
 		switch prev {
 		case approvalStatusApproved, approvalStatusDenied:
@@ -353,7 +381,11 @@ func (p *Plugin) handleApprovalDecision(ic *engine.Context, request *approvalReq
 		request.args = nil
 		request.baseEvent = event.Event{}
 		p.metrics.approvalsExpired.Add(1)
+		persistErr := p.persistApproval(ic.Context(), request)
 		p.approvalMu.Unlock()
+		if persistErr != nil && p.logger != nil {
+			p.logger.Warn("ai: persist approval state failed")
+		}
 		p.auditToolForEvent(baseEvent, toolName, "approval_expired", nil)
 		_ = ic.Reply(event.Segment{Type: event.SegmentText, Text: "审批已过期，工具未执行。"})
 		return
@@ -380,7 +412,16 @@ func (p *Plugin) handleApprovalDecision(ic *engine.Context, request *approvalReq
 	baseEvent := request.baseEvent
 	request.args = nil
 	request.baseEvent = event.Event{}
+	persistErr := p.persistApproval(ic.Context(), request)
 	p.approvalMu.Unlock()
+	if persistErr != nil {
+		if p.logger != nil {
+			p.logger.Warn("ai: persist approval decision failed")
+		}
+		p.auditToolForEvent(baseEvent, toolName, "error", errors.New("approval state unavailable"))
+		_ = ic.Reply(event.Segment{Type: event.SegmentText, Text: "审批状态保存失败，工具未执行。"})
+		return
+	}
 
 	if !approve {
 		p.auditToolForEvent(baseEvent, toolName, "approval_denied", nil)
@@ -457,7 +498,7 @@ func (p *Plugin) observeApprovalInteraction(c *engine.Context) error {
 	entry, ok := p.approvalTokens[token]
 	if !ok || entry == nil || entry.request == nil {
 		p.approvalMu.Unlock()
-		return nil
+		return p.observePersistedApprovalInteraction(c, ev, token, iid, now)
 	}
 	req := entry.request
 	if req.handledInteractionID == iid || entry.handledInteractionID == iid {
@@ -477,6 +518,7 @@ func (p *Plugin) observeApprovalInteraction(c *engine.Context) error {
 			req.args = nil
 			req.baseEvent = event.Event{}
 			p.metrics.approvalsExpired.Add(1)
+			_ = p.persistApproval(context.Background(), req)
 		case ev.Sender.ID != req.user:
 			statusToAudit = "approval_wrong_user"
 			auditEvent = ev

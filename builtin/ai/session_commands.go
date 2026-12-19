@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
@@ -102,7 +103,8 @@ func (p *Plugin) handleSessionRetry(c *engine.Context, chatID string) error {
 		p.auditSession(c, "retry", "error", map[string]any{"error": "stopped"})
 	case "provider_error":
 		p.auditSession(c, "retry", "error", map[string]any{"error": "provider_error"})
-	case "budget_denied", "rate_limited", "budget_storage", "budget_corrupt", "budget_busy":
+	case "budget_denied", "rate_limited", "budget_storage", "budget_corrupt", "budget_busy",
+		"quota_denied", "quota_storage", "quota_corrupt", "quota_busy":
 		p.auditSession(c, "retry", "error", map[string]any{"error": status})
 	case "unavailable":
 		p.auditSession(c, "retry", "error", map[string]any{"error": "unavailable"})
@@ -271,6 +273,61 @@ func (p *Plugin) auditPolicy(c *engine.Context, sub, status string, meta map[str
 		Account: ev.AccountRef().Key(),
 		Meta:    recordMeta,
 	})
+}
+
+func (p *Plugin) auditQuota(c *engine.Context, sub, status string, meta map[string]any) {
+	if p == nil || p.audit == nil || c == nil {
+		return
+	}
+	p.auditQuotaEvent(c.Event(), sub, status, meta)
+}
+
+func (p *Plugin) auditQuotaEvent(ev event.Event, sub, status string, meta map[string]any) {
+	if p == nil || p.audit == nil {
+		return
+	}
+	recordMeta := p.redactedMeta(meta)
+	recordMeta["subcommand"] = sub
+	recordMeta["status"] = status
+	p.audit(plugin.AuditRecord{
+		Time:    p.nowTime(),
+		UserID:  ev.Sender.ID,
+		ChatID:  ev.Chat.ID,
+		Action:  "ai.quota",
+		Content: sub,
+		Account: ev.AccountRef().Key(),
+		Meta:    recordMeta,
+	})
+}
+
+func (p *Plugin) handleToolQuotaReserveError(ev event.Event, toolName string, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	meta := map[string]any{"operation": "tool_reserve", "tool": strings.TrimSpace(toolName)}
+	if quotaErr, ok := errors.AsType[*AccountQuotaExceededError](err); ok {
+		p.metrics.quotaDenied.Add(1)
+		meta["resource"] = quotaErr.Resource
+		meta["limit"] = quotaErr.Limit
+		meta["used"] = quotaErr.Used
+		meta["requested"] = quotaErr.Requested
+		p.auditQuotaEvent(ev, "tool", "denied", meta)
+		return
+	}
+	switch {
+	case errors.Is(err, ErrAccountQuotaCorrupt), errors.Is(err, ErrAccountQuotaIncompatible):
+		p.metrics.quotaCorrupt.Add(1)
+		p.logBounded("quota_corrupt", "ai: account quota record corrupt or incompatible", "operation", "quota_tool_reserve")
+		meta["error"] = "corrupt_or_incompatible"
+	case errors.Is(err, ErrAccountQuotaBusy):
+		meta["error"] = "busy"
+		p.logBounded("quota_busy", "ai: too many concurrent account quota reservations", "operation", "quota_tool_reserve")
+	default:
+		p.metrics.quotaStorageErrors.Add(1)
+		p.logBounded("quota_storage", "ai: account quota storage unavailable; tool rejected", "operation", "quota_tool_reserve")
+		meta["error"] = "storage_unavailable"
+	}
+	p.auditQuotaEvent(ev, "tool", "error", meta)
 }
 
 func (p *Plugin) redactedMeta(meta map[string]any) map[string]any {
@@ -759,4 +816,374 @@ func parseRateWindowArg(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("%w: rate_window must be in (0, %s]", ErrInvalidPolicy, maxSessionRateWindow)
 	}
 	return d, nil
+}
+
+const quotaUsageText = "/ai quota [show|usage|enable|disable|limits <tokens> <cost> <requests> <tool_calls> [window]|tokens <n>|cost <x>|requests <n>|tools <n>|window <w>|reset|reset-limits|reset-usage|cleanup|erase]"
+
+func quotaSnapshotMeta(policy AccountQuotaPolicy) map[string]any {
+	return map[string]any{
+		"enabled":        policy.Enabled,
+		"window":         policy.Window,
+		"max_tokens":     policy.MaxTokens,
+		"max_cost":       policy.MaxCost,
+		"max_requests":   policy.MaxRequests,
+		"max_tool_calls": policy.MaxToolCalls,
+	}
+}
+
+func quotaUsageMeta(status AccountQuotaStatus) map[string]any {
+	meta := quotaSnapshotMeta(status.Policy)
+	meta["policy_source"] = status.PolicySource
+	meta["tokens_used"] = status.Usage.TokensUsed
+	meta["cost_used"] = status.Usage.CostUsed
+	meta["requests_used"] = status.Usage.RequestsUsed
+	meta["tool_calls_used"] = status.Usage.ToolCallsUsed
+	meta["pending"] = status.Usage.PendingCount
+	return meta
+}
+
+func quotaErrorCode(err error) string {
+	switch {
+	case errors.Is(err, ErrInvalidAccountQuota):
+		return "invalid_quota"
+	case errors.Is(err, ErrAccountQuotaCorrupt):
+		return "corrupt"
+	case errors.Is(err, ErrAccountQuotaIncompatible):
+		return "incompatible"
+	case errors.Is(err, ErrAccountQuotaStorage):
+		return "storage_unavailable"
+	case errors.Is(err, ErrAccountQuotaConflict):
+		return "conflict"
+	case errors.Is(err, ErrAccountQuotaExceeded):
+		return "exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "error"
+	}
+}
+
+func quotaCommandErrorReply(p *Plugin, err error) string {
+	switch {
+	case errors.Is(err, ErrInvalidAccountQuota):
+		return "账号配额配置无效：" + p.redactError(err)
+	case errors.Is(err, ErrAccountQuotaCorrupt), errors.Is(err, ErrAccountQuotaIncompatible):
+		return "账号配额状态损坏或不兼容，请执行 /ai quota reset 或 /ai quota reset-usage 后重试。"
+	case errors.Is(err, ErrAccountQuotaStorage), errors.Is(err, ErrAccountQuotaConflict):
+		return "账号配额存储暂时不可用，请稍后重试。"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "账号配额操作已取消。"
+	default:
+		return "账号配额操作失败，请稍后重试。"
+	}
+}
+
+func (p *Plugin) quotaUsageError(c *engine.Context, sub, code string) error {
+	p.auditQuota(c, sub, "error", map[string]any{"error": code})
+	return p.replyText(c, "用法："+quotaUsageText)
+}
+
+func (p *Plugin) handleQuota(c *engine.Context, args []string) error {
+	sub := "show"
+	var rest []string
+	if len(args) > 0 {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+	if p.quotas == nil {
+		p.auditQuota(c, sub, "error", map[string]any{"error": "unavailable"})
+		return p.replyText(c, "账号配额存储不可用。")
+	}
+	ctx := c.Context()
+	switch sub {
+	case "", "show", "status", "usage":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		status, err := p.quotas.Snapshot(ctx)
+		if err != nil {
+			if errors.Is(err, ErrAccountQuotaCorrupt) || errors.Is(err, ErrAccountQuotaIncompatible) {
+				p.metrics.quotaCorrupt.Add(1)
+				p.logBounded("quota_corrupt", "ai: account quota record corrupt or incompatible", "operation", "quota_show")
+			} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				p.metrics.quotaStorageErrors.Add(1)
+				p.logBounded("quota_storage", "ai: account quota storage unavailable", "operation", "quota_show")
+			}
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			if errors.Is(err, ErrAccountQuotaCorrupt) || errors.Is(err, ErrAccountQuotaIncompatible) {
+				return p.replyText(c, "账号配额状态损坏或不兼容，请执行 /ai quota reset 或 /ai quota reset-usage 后重试。")
+			}
+			return p.replyText(c, quotaCommandErrorReply(p, err))
+		}
+		p.auditQuota(c, sub, "ok", quotaUsageMeta(status))
+		windowStart := "-"
+		if !status.Usage.WindowStart.IsZero() {
+			windowStart = status.Usage.WindowStart.UTC().Format(time.RFC3339)
+		}
+		return p.replyText(c, fmt.Sprintf("账号配额（来源=%s enabled=%t window=%s）\n限制：tokens=%d cost=%.4f requests=%d tool_calls=%d\n用量：tokens=%d cost=%.4f requests=%d tool_calls=%d window_start=%s pending=%d",
+			status.PolicySource, status.Policy.Enabled, status.Policy.Window,
+			status.Policy.MaxTokens, status.Policy.MaxCost, status.Policy.MaxRequests, status.Policy.MaxToolCalls,
+			status.Usage.TokensUsed, status.Usage.CostUsed, status.Usage.RequestsUsed, status.Usage.ToolCallsUsed,
+			windowStart, status.Usage.PendingCount))
+	case "enable", "disable":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		enabled := sub == "enable"
+		return p.updateQuotaPolicy(c, sub, nil, func(policy *AccountQuotaPolicy) error {
+			policy.Enabled = enabled
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			if enabled {
+				return "账号配额已启用：window=" + policy.Window
+			}
+			return "账号配额已停用（不再检查或写入账号配额用量）。"
+		})
+	case "limits":
+		if len(rest) < 4 || len(rest) > 5 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		tokens, err := parseBudgetTokens(rest[0])
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid tokens", "token 限额必须是非负整数（0=不限）。")
+		}
+		cost, err := parseBudgetCost(rest[1])
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid cost", "费用限额必须是非负有限数值（0=不限）。")
+		}
+		if cost > 0 && p.sessionCfg.costPer1KTokens <= 0 {
+			return p.quotaInputError(c, sub, "cost_requires_pricing", "未配置 session.cost_per_1k_tokens，无法启用账号费用配额。")
+		}
+		requests, err := parseQuotaCounter(rest[2], maxAccountQuotaRequests)
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid requests", fmt.Sprintf("请求限额必须是非负整数（0=不限，最大 %d）。", maxAccountQuotaRequests))
+		}
+		toolCalls, err := parseQuotaCounter(rest[3], maxAccountQuotaToolCalls)
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid tools", fmt.Sprintf("工具调用限额必须是非负整数（0=不限，最大 %d）。", maxAccountQuotaToolCalls))
+		}
+		window := ""
+		if len(rest) == 5 {
+			window, err = parseQuotaWindowArg(rest[4])
+			if err != nil {
+				return p.quotaInputError(c, sub, "invalid window", "窗口必须是 hour|day|month 或 (0, 366d] 的时长。")
+			}
+		}
+		return p.updateQuotaPolicy(c, sub, map[string]any{"limits": true}, func(policy *AccountQuotaPolicy) error {
+			policy.MaxTokens = tokens
+			policy.MaxCost = cost
+			policy.MaxRequests = requests
+			policy.MaxToolCalls = toolCalls
+			if window != "" {
+				policy.Window = window
+			}
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			return fmt.Sprintf("账号配额限制已更新：tokens=%d cost=%.4f requests=%d tool_calls=%d window=%s enabled=%t",
+				policy.MaxTokens, policy.MaxCost, policy.MaxRequests, policy.MaxToolCalls, policy.Window, policy.Enabled)
+		})
+	case "tokens":
+		if len(rest) != 1 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		tokens, err := parseBudgetTokens(rest[0])
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid tokens", "token 限额必须是非负整数（0=不限）。")
+		}
+		return p.updateQuotaPolicy(c, sub, nil, func(policy *AccountQuotaPolicy) error {
+			policy.MaxTokens = tokens
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			return fmt.Sprintf("账号 token 配额已更新：%d", policy.MaxTokens)
+		})
+	case "cost":
+		if len(rest) != 1 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		cost, err := parseBudgetCost(rest[0])
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid cost", "费用限额必须是非负有限数值（0=不限）。")
+		}
+		if cost > 0 && p.sessionCfg.costPer1KTokens <= 0 {
+			return p.quotaInputError(c, sub, "cost_requires_pricing", "未配置 session.cost_per_1k_tokens，无法启用账号费用配额。")
+		}
+		return p.updateQuotaPolicy(c, sub, nil, func(policy *AccountQuotaPolicy) error {
+			policy.MaxCost = cost
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			return fmt.Sprintf("账号费用配额已更新：%.4f", policy.MaxCost)
+		})
+	case "requests":
+		if len(rest) != 1 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		requests, err := parseQuotaCounter(rest[0], maxAccountQuotaRequests)
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid requests", fmt.Sprintf("请求限额必须是非负整数（0=不限，最大 %d）。", maxAccountQuotaRequests))
+		}
+		return p.updateQuotaPolicy(c, sub, nil, func(policy *AccountQuotaPolicy) error {
+			policy.MaxRequests = requests
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			return fmt.Sprintf("账号请求配额已更新：%d", policy.MaxRequests)
+		})
+	case "tools", "tool-calls":
+		if len(rest) != 1 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		toolCalls, err := parseQuotaCounter(rest[0], maxAccountQuotaToolCalls)
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid tools", fmt.Sprintf("工具调用限额必须是非负整数（0=不限，最大 %d）。", maxAccountQuotaToolCalls))
+		}
+		return p.updateQuotaPolicy(c, sub, nil, func(policy *AccountQuotaPolicy) error {
+			policy.MaxToolCalls = toolCalls
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			return fmt.Sprintf("账号工具调用配额已更新：%d", policy.MaxToolCalls)
+		})
+	case "window":
+		if len(rest) != 1 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		window, err := parseQuotaWindowArg(rest[0])
+		if err != nil {
+			return p.quotaInputError(c, sub, "invalid window", "窗口必须是 hour|day|month 或 (0, 366d] 的时长。")
+		}
+		return p.updateQuotaPolicy(c, sub, nil, func(policy *AccountQuotaPolicy) error {
+			policy.Window = window
+			return nil
+		}, func(policy AccountQuotaPolicy) string {
+			return "账号配额窗口已更新：" + policy.Window
+		})
+	case "reset", "defaults":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		if _, err := p.quotas.ResetPolicy(ctx); err != nil {
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			return p.replyText(c, quotaCommandErrorReply(p, err))
+		}
+		if _, err := p.quotas.ResetUsage(ctx); err != nil {
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			return p.replyText(c, quotaCommandErrorReply(p, err))
+		}
+		p.metrics.quotaUpdates.Add(1)
+		p.auditQuota(c, sub, "ok", map[string]any{"reset": true})
+		return p.replyText(c, "账号配额覆盖与用量已重置（恢复配置默认）。")
+	case "reset-limits":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		if _, err := p.quotas.ResetPolicy(ctx); err != nil {
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			return p.replyText(c, quotaCommandErrorReply(p, err))
+		}
+		p.metrics.quotaUpdates.Add(1)
+		p.auditQuota(c, sub, "ok", map[string]any{"reset_limits": true})
+		return p.replyText(c, "账号配额限制覆盖已清除（恢复配置默认限制）。")
+	case "reset-usage", "clear-usage":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		changed, err := p.quotas.ResetUsage(ctx)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				p.metrics.quotaStorageErrors.Add(1)
+				p.logBounded("quota_storage", "ai: account quota storage unavailable", "operation", "quota_reset_usage")
+			}
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			return p.replyText(c, quotaCommandErrorReply(p, err))
+		}
+		p.auditQuota(c, sub, "ok", map[string]any{"reset_usage": true, "changed": changed})
+		return p.replyText(c, "账号配额用量已重置。")
+	case "cleanup":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		outcome, err := p.CleanupExpired(ctx)
+		if err != nil {
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			return p.replyText(c, "账号配额清理未完成（存储暂时不可用），可稍后重试。")
+		}
+		p.metrics.quotaCleanupReleased.Add(uint64(outcome.Quota.ReleasedPending))
+		p.auditQuota(c, sub, "ok", map[string]any{
+			"released_pending": outcome.Quota.ReleasedPending,
+			"deleted":          outcome.Quota.Deleted,
+			"corrupt_deleted":  outcome.Quota.CorruptDeleted,
+		})
+		return p.replyText(c, fmt.Sprintf("账号配额清理完成：released=%d deleted=%d corrupt=%d",
+			outcome.Quota.ReleasedPending, outcome.Quota.Deleted, outcome.Quota.CorruptDeleted))
+	case "erase":
+		if len(rest) > 0 {
+			return p.quotaUsageError(c, sub, "usage")
+		}
+		n, err := p.quotas.Erase(ctx)
+		if err != nil {
+			p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+			return p.replyText(c, quotaCommandErrorReply(p, err))
+		}
+		p.auditQuota(c, sub, "ok", map[string]any{"erased": n})
+		return p.replyText(c, fmt.Sprintf("账号配额记录已擦除（%d 条）。", n))
+	default:
+		return p.quotaUsageError(c, sub, "unknown_subcommand")
+	}
+}
+
+func (p *Plugin) quotaInputError(c *engine.Context, sub, code, reply string) error {
+	p.auditQuota(c, sub, "error", map[string]any{"error": code})
+	return p.replyText(c, reply)
+}
+
+func (p *Plugin) updateQuotaPolicy(c *engine.Context, sub string, meta map[string]any, mutate func(*AccountQuotaPolicy) error, reply func(AccountQuotaPolicy) string) error {
+	if p.quotas == nil {
+		p.auditQuota(c, sub, "error", map[string]any{"error": "unavailable"})
+		return p.replyText(c, "账号配额存储不可用。")
+	}
+	ev := c.Event()
+	updated, err := p.quotas.UpdatePolicy(c.Context(), func(policy *AccountQuotaPolicy) error {
+		if err := mutate(policy); err != nil {
+			return err
+		}
+		policy.UpdatedBy = ev.Sender.ID
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, ErrInvalidAccountQuota) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			p.metrics.quotaStorageErrors.Add(1)
+			p.logBounded("quota_storage", "ai: account quota storage unavailable", "operation", "quota_update")
+		}
+		p.auditQuota(c, sub, "error", map[string]any{"error": quotaErrorCode(err)})
+		return p.replyText(c, quotaCommandErrorReply(p, err))
+	}
+	p.metrics.quotaUpdates.Add(1)
+	auditMeta := quotaSnapshotMeta(updated)
+	maps.Copy(auditMeta, meta)
+	p.auditQuota(c, sub, "ok", auditMeta)
+	return p.replyText(c, reply(updated))
+}
+
+func parseQuotaCounter(raw string, maxValue int64) (int64, error) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if value == "unlimited" || value == "none" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 || n > maxValue {
+		return 0, fmt.Errorf("%w: counter must be in [0, %d]", ErrInvalidAccountQuota, maxValue)
+	}
+	return n, nil
+}
+
+func parseQuotaWindowArg(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", fmt.Errorf("%w: empty quota window", ErrInvalidAccountQuota)
+	}
+	window, err := normalizeAccountQuotaWindow(value)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidAccountQuota, err)
+	}
+	return window, nil
 }

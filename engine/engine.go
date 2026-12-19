@@ -339,6 +339,9 @@ type engineCore struct {
 	nextOrder   int
 	// nextAutoID 是自动 matcher ID 的单调计数器，RemoveGroup 后也不回退（修复 #282）。
 	nextAutoID uint64
+	// resumable 是 Engine 共享的可恢复交互 handler kind 解析工厂（#559）。
+	resumableMu sync.RWMutex
+	resumable   map[string]ResumableInteractionHandlerFactory
 }
 
 // New 创建引擎。

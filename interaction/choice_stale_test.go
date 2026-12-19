@@ -22,7 +22,6 @@ func newChoiceEnv(t *testing.T, store state.Store) (*Router, *fsm.Manager) {
 	if store == nil {
 		store = state.NewMemory()
 	}
-	r := NewRouter(Options{Store: store, Tenant: "t", Platform: "test", Account: "a"})
 	mgr := fsm.New(store)
 	for _, name := range []string{"confirm", "other"} {
 		if err := mgr.Register(fsm.Definition{
@@ -32,6 +31,7 @@ func newChoiceEnv(t *testing.T, store state.Store) (*Router, *fsm.Manager) {
 			t.Fatalf("Register %s: %v", name, err)
 		}
 	}
+	r := NewRouter(Options{Store: store, FSM: mgr, Tenant: "t", Platform: "test", Account: "a"})
 	return r, mgr
 }
 
@@ -526,14 +526,14 @@ func TestAwaitChoiceRestartPersistenceOnlyMatchingTokens538(t *testing.T) {
 	if err != nil || res.Handled || res.Outcome != OutcomeUnknown {
 		t.Fatalf("old revoked token after restart = %+v, %v; want unknown", res, err)
 	}
-	// 重启后 handler 闭包未恢复：记录有效但按 no_handler 拒绝，不消费且不改状态。
-	res, err = routeChoiceClick(t, r2, em2, second[0], "c1", "u1", "restart-no-handler")
-	if err != nil || res.Handled || res.Outcome != OutcomeNoHandler {
-		t.Fatalf("persisted token without handler = %+v, %v; want no_handler", res, err)
+	// #559：重启后持久化描述符重建 choice handler，有效 token 应用状态推进一次。
+	res, err = routeChoiceClick(t, r2, em2, second[0], "c1", "u1", "restart-resume")
+	if err != nil || !res.Handled || res.Value != "a" {
+		t.Fatalf("persisted resumable token after restart = %+v, %v; want handled a", res, err)
 	}
 	reloaded, err = mgr2.Get(ctx, c2, "confirm")
-	if err != nil || reloaded.State != "idle" || !equalStrings(choiceValuesMust(t, reloaded), []string{"a", "b"}) {
-		t.Fatalf("session mutated by no_handler click: %+v, %v", reloaded, err)
+	if err != nil || reloaded.State != "a" || len(reloaded.Data) != 0 {
+		t.Fatalf("session after resumed click = %+v, %v; want state a without pending", reloaded, err)
 	}
 	third, err := r2.AwaitChoice(c2, mgr2, "confirm", AwaitChoiceOptions{
 		Options: []Choice{{Value: "c", Label: "C"}, {Value: "d", Label: "D"}},
@@ -544,8 +544,8 @@ func TestAwaitChoiceRestartPersistenceOnlyMatchingTokens538(t *testing.T) {
 		t.Fatalf("third AwaitChoice after restart: %v", err)
 	}
 	res, err = routeChoiceClick(t, r2, em2, second[1], "c1", "u1", "restart-old-second")
-	if err != nil || res.Handled || res.Outcome != OutcomeUnknown {
-		t.Fatalf("old prompt token after new prompt = %+v, %v; want unknown", res, err)
+	if err != nil || res.Handled || res.Outcome != OutcomeStale {
+		t.Fatalf("old prompt token after new prompt = %+v, %v; want stale", res, err)
 	}
 	res, err = routeChoiceClick(t, r2, em2, third[0], "c1", "u1", "restart-new")
 	if err != nil || !res.Handled || res.Value != "c" {

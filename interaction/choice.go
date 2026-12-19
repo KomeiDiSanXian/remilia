@@ -177,10 +177,15 @@ func (r *Router) AwaitChoice(c *engine.Context, mgr *fsm.Manager, machine string
 				Payload:   opt.Value,
 				TTL:       ttl,
 				SingleUse: true,
+				HandlerDescriptor: &engine.InteractionHandlerDescriptor{
+					Version: engine.InteractionHandlerDescriptorVersion,
+					Kind:    HandlerKindChoice,
+					Params:  map[string]string{"machine": machine},
+				},
 			}
 			_, err = r.registerInteraction(ctx, ev, spec, func(ic *engine.Context, chosen string) error {
-				return r.applyChoice(ic, mgr, machine, binding, chosen)
-			}, token, generation, i)
+				return applyChoice(ic, mgr, machine, binding, chosen)
+			}, token, generation, label, i)
 			if err != nil {
 				cleanupErr := r.rollbackTokens(ctx, currentTokens)
 				return errors.Join(err, cleanupErr)
@@ -343,7 +348,8 @@ func ApplyTextChoice(ctx context.Context, mgr *fsm.Manager, sess *fsm.Session, t
 
 // applyChoice 是 AwaitChoice 按钮 token 的回调：只有当前会话待选提示的
 // generation、token 与选项都匹配时才推进状态；否则返回 ErrChoiceStale。
-func (r *Router) applyChoice(ic *engine.Context, mgr *fsm.Manager, machine string, binding choiceBinding, chosen string) error {
+// 它不依赖 Router 实例，因此重启后可由持久化描述符重建调用（#559）。
+func applyChoice(ic *engine.Context, mgr *fsm.Manager, machine string, binding choiceBinding, chosen string) error {
 	if ic == nil || mgr == nil {
 		return ErrChoiceStale
 	}
