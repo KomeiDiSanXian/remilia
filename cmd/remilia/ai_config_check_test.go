@@ -208,3 +208,134 @@ func TestCheckValidatesAIConfigAndHasNoNetworkSideEffects(t *testing.T) {
 		t.Fatalf("--check validation performed %d network requests", requests.Load())
 	}
 }
+
+// TestCheckValidatesMCPConfigStaticallyAndNoChildOrNetwork 覆盖 #437：
+// --check 静态校验 MCP 传输/URL/stdio 字段/重连边界，不联网、不启动子进程。
+func TestCheckValidatesMCPConfigStaticallyAndNoChildOrNetwork(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	valid := []struct {
+		name  string
+		block string
+	}{
+		{
+			name: "streamable http and sse loopback",
+			block: fmt.Sprintf(`    provider: echo
+    mcp:
+      reconnect:
+        enabled: true
+        max_attempts: 2
+        base_delay: 10ms
+        max_delay: 20ms
+      servers:
+        - name: docs
+          transport: streamable_http
+          url: %q
+          timeout: 2s
+          allow_tools: [echo]
+          deny_tools: [danger]
+        - name: legacy
+          transport: sse
+          url: %q
+          timeout: 2s
+`, server.URL+"/mcp", server.URL+"/sse"),
+		},
+		{
+			name: "stdio config without spawning",
+			block: `    provider: echo
+    mcp:
+      servers:
+        - name: local
+          transport: stdio
+          command: "nonexistent-mcp-helper-437"
+          args: ["--flag", "value with space"]
+          env: {API_TOKEN: "secret-env-value"}
+          env_allowlist: ["PATH"]
+          cwd: "."
+          timeout: 2s
+`,
+		},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, cmdAIConfigYAML(tc.block))
+			var stdout, stderr bytes.Buffer
+			if err := runWith(t.Context(), []string{"--check", "--config", path}, &stdout, &stderr); err != nil {
+				t.Fatalf("--check valid MCP config: %v (stderr=%s)", err, stderr.String())
+			}
+			if requests.Load() != 0 {
+				t.Fatalf("--check performed %d network requests", requests.Load())
+			}
+		})
+	}
+
+	invalid := []struct {
+		name  string
+		block string
+		want  string
+	}{
+		{
+			name: "stdio missing command",
+			block: `    provider: echo
+    mcp:
+      servers:
+        - name: local
+          transport: stdio
+`,
+			want: "command is required",
+		},
+		{
+			name: "stdio url conflict",
+			block: fmt.Sprintf(`    provider: echo
+    mcp:
+      servers:
+        - name: local
+          transport: stdio
+          command: "helper"
+          url: %q
+`, server.URL),
+			want: "http fields",
+		},
+		{
+			name: "non-loopback http rejected",
+			block: `    provider: echo
+    mcp:
+      servers:
+        - name: remote
+          url: "http://example.com/mcp"
+`,
+			want: "loopback",
+		},
+		{
+			name: "reconnect bounds",
+			block: `    provider: echo
+    mcp:
+      reconnect:
+        base_delay: 2s
+        max_delay: 1s
+`,
+			want: "max_delay",
+		},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, cmdAIConfigYAML(tc.block))
+			var stdout, stderr bytes.Buffer
+			err := runWith(t.Context(), []string{"--check", "--config", path}, &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("--check error = %v, want substring %q", err, tc.want)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("--check invalid config wrote stdout=%q", stdout.String())
+			}
+		})
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("--check MCP validation performed %d requests", requests.Load())
+	}
+}

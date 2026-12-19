@@ -43,6 +43,16 @@ func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 				}
 			}
 		}
+		for _, value := range server.env {
+			add(value)
+		}
+		for i, arg := range server.args {
+			if key, val, ok := strings.Cut(arg, "="); ok && mcpSensitiveArgName(key) {
+				add(val)
+			} else if mcpSensitiveArgName(arg) && i+1 < len(server.args) {
+				add(server.args[i+1])
+			}
+		}
 	}
 	secrets := make([]string, 0, len(seen))
 	for value := range seen {
@@ -59,6 +69,19 @@ func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 		secrets:  secrets,
 		linkCode: regexp.MustCompile(`\b[A-HJ-NP-Z2-9]{10}\b`),
 	}
+}
+
+func mcpSensitiveArgName(name string) bool {
+	name = strings.ToLower(strings.TrimLeft(strings.TrimSpace(name), "-"))
+	if name == "" {
+		return false
+	}
+	for _, marker := range []string{"token", "secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential"} {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *secretRedactor) redact(text string) string {

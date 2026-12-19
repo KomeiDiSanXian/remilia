@@ -30,6 +30,15 @@ const (
 	maxProviderTimeout      = 5 * time.Minute
 	maxMCPServers           = 32
 	defaultSystemPromptMax  = 4000
+	maxMCPArgs              = 128
+
+	// MCP 重连默认值与边界（#437）。
+	defaultMCPReconnectAttempts = 3
+	defaultMCPReconnectBase     = 100 * time.Millisecond
+	defaultMCPReconnectMax      = 2 * time.Second
+	maxMCPReconnectAttempts     = 5
+	maxMCPReconnectBase         = 10 * time.Second
+	maxMCPReconnectMax          = 60 * time.Second
 
 	// 重试与多模态配置默认值与边界（#436）。
 	defaultRetryMaxAttempts   = 3
@@ -125,17 +134,49 @@ type toolsConfig struct {
 }
 
 type mcpConfig struct {
-	servers []mcpServerConfig
+	servers   []mcpServerConfig
+	reconnect mcpReconnectConfig
+}
+
+type mcpReconnectConfig struct {
+	enabled     bool
+	maxAttempts int
+	baseDelay   time.Duration
+	maxDelay    time.Duration
+}
+
+func defaultMCPReconnectConfig() mcpReconnectConfig {
+	return mcpReconnectConfig{
+		enabled:     true,
+		maxAttempts: defaultMCPReconnectAttempts,
+		baseDelay:   defaultMCPReconnectBase,
+		maxDelay:    defaultMCPReconnectMax,
+	}
 }
 
 type mcpServerConfig struct {
 	name              string
+	transport         string
 	url               string
 	headers           map[string]string
 	timeout           time.Duration
 	allowTools        []string
 	denyTools         []string
 	allowInsecureHTTP bool
+	command           string
+	args              []string
+	env               map[string]string
+	envAllowlist      []string
+	cwd               string
+	protocolVersion   string
+	reconnect         *mcpReconnectConfig
+}
+
+func (c mcpServerConfig) effectiveReconnect(global mcpReconnectConfig) mcpReconnectConfig {
+	if c.reconnect != nil {
+		return *c.reconnect
+	}
+	return global
 }
 
 // toolAllowed 报告暴露名是否在白名单内；空白名单表示全部允许。
@@ -701,7 +742,7 @@ func parseTools(raw any) (toolsConfig, error) {
 }
 
 func parseMCP(raw any) (mcpConfig, error) {
-	var out mcpConfig
+	out := mcpConfig{reconnect: defaultMCPReconnectConfig()}
 	if raw == nil {
 		return out, nil
 	}
@@ -710,9 +751,16 @@ func parseMCP(raw any) (mcpConfig, error) {
 		return out, fmt.Errorf("ai: mcp must be a map, got %T", raw)
 	}
 	for key := range values {
-		if key != "servers" {
-			return out, fmt.Errorf("ai: mcp has unknown key %q (want servers)", key)
+		if key != "servers" && key != "reconnect" {
+			return out, fmt.Errorf("ai: mcp has unknown key %q (want servers|reconnect)", key)
 		}
+	}
+	if rawReconnect, ok := values["reconnect"]; ok && rawReconnect != nil {
+		reconnect, err := parseMCPReconnect(rawReconnect, defaultMCPReconnectConfig())
+		if err != nil {
+			return out, fmt.Errorf("ai: mcp.reconnect: %w", err)
+		}
+		out.reconnect = reconnect
 	}
 	serversRaw, ok := values["servers"]
 	if !ok || serversRaw == nil {
@@ -732,9 +780,11 @@ func parseMCP(raw any) (mcpConfig, error) {
 			return out, fmt.Errorf("ai: mcp.servers[%d] must be a map, got %T", i, item)
 		}
 		server := mcpServerConfig{timeout: defaultMCPTimeout}
+		allowlistSet := false
 		for key, value := range values {
 			switch key {
-			case "name", "url", "headers", "timeout", "allow_tools", "deny_tools", "allow_insecure_http":
+			case "name", "transport", "url", "headers", "timeout", "allow_tools", "deny_tools",
+				"allow_insecure_http", "command", "args", "env", "env_allowlist", "cwd", "protocol_version", "reconnect":
 			default:
 				return out, fmt.Errorf("ai: mcp.servers[%d] has unknown key %q", i, key)
 			}
@@ -742,6 +792,8 @@ func parseMCP(raw any) (mcpConfig, error) {
 			switch key {
 			case "name":
 				server.name, err = stringValue(value)
+			case "transport":
+				server.transport, err = stringValue(value)
 			case "url":
 				server.url, err = stringValue(value)
 			case "timeout":
@@ -759,6 +811,34 @@ func parseMCP(raw any) (mcpConfig, error) {
 				server.allowInsecureHTTP = flag
 			case "headers":
 				server.headers, err = stringMap(value)
+			case "command":
+				server.command, err = stringValue(value)
+			case "cwd":
+				server.cwd, err = stringValue(value)
+			case "protocol_version":
+				server.protocolVersion, err = stringValue(value)
+			case "args":
+				server.args, err = stringListExact(value)
+				if err == nil && len(server.args) > maxMCPArgs {
+					err = fmt.Errorf("exceeds %d args", maxMCPArgs)
+				}
+			case "env":
+				server.env, err = stringMap(value)
+			case "env_allowlist":
+				allowlistSet = true
+				server.envAllowlist, err = stringList(value)
+				if err == nil && server.envAllowlist == nil {
+					server.envAllowlist = []string{}
+				}
+			case "reconnect":
+				if value == nil {
+					continue
+				}
+				var merged mcpReconnectConfig
+				merged, err = parseMCPReconnect(value, out.reconnect)
+				if err == nil {
+					server.reconnect = &merged
+				}
 			}
 			if err != nil {
 				return out, fmt.Errorf("ai: mcp.servers[%d].%s: %w", i, key, err)
@@ -766,11 +846,10 @@ func parseMCP(raw any) (mcpConfig, error) {
 		}
 		server.name = strings.TrimSpace(server.name)
 		server.url = strings.TrimSpace(server.url)
+		server.command = strings.TrimSpace(server.command)
+		server.cwd = strings.TrimSpace(server.cwd)
 		if server.name == "" {
 			return out, fmt.Errorf("ai: mcp.servers[%d].name is required", i)
-		}
-		if server.url == "" {
-			return out, fmt.Errorf("ai: mcp server %s: url is required", server.name)
 		}
 		if seen[server.name] {
 			return out, fmt.Errorf("ai: duplicate mcp server name %q", server.name)
@@ -778,10 +857,103 @@ func parseMCP(raw any) (mcpConfig, error) {
 		if server.timeout <= 0 || server.timeout > maxProviderTimeout {
 			return out, fmt.Errorf("ai: mcp server %s: timeout must be in (0, %s]", server.name, maxProviderTimeout)
 		}
+		if !allowlistSet {
+			server.envAllowlist = nil
+		}
+		if err := validateBuiltinMCPServer(server, out.reconnect); err != nil {
+			return out, fmt.Errorf("ai: mcp.servers[%d]: %w", i, err)
+		}
 		seen[server.name] = true
 		out.servers = append(out.servers, server)
 	}
 	return out, nil
+}
+
+func validateBuiltinMCPServer(server mcpServerConfig, globalReconnect mcpReconnectConfig) error {
+	reconnect := server.effectiveReconnect(globalReconnect)
+	cfg := coreai.MCPConfig{
+		Name:              server.name,
+		Transport:         server.transport,
+		URL:               server.url,
+		Headers:           server.headers,
+		Timeout:           server.timeout,
+		AllowInsecureHTTP: server.allowInsecureHTTP,
+		Command:           server.command,
+		Args:              server.args,
+		Env:               server.env,
+		EnvAllowlist:      server.envAllowlist,
+		Cwd:               server.cwd,
+		ProtocolVersion:   server.protocolVersion,
+		Reconnect: coreai.MCPReconnectConfig{
+			Enabled:     reconnect.enabled,
+			MaxAttempts: reconnect.maxAttempts,
+			BaseDelay:   reconnect.baseDelay,
+			MaxDelay:    reconnect.maxDelay,
+		},
+	}
+	return coreai.ValidateMCPConfig(cfg)
+}
+
+func parseMCPReconnect(raw any, base mcpReconnectConfig) (mcpReconnectConfig, error) {
+	out := base
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "enabled":
+			flag, ok := value.(bool)
+			if !ok {
+				return out, fmt.Errorf("enabled must be a bool, got %T", value)
+			}
+			out.enabled = flag
+		case "max_attempts":
+			out.maxAttempts, err = optionalIntValue(value, "max_attempts", out.maxAttempts)
+		case "base_delay":
+			out.baseDelay, err = durationValue(value)
+		case "max_delay":
+			out.maxDelay, err = durationValue(value)
+		default:
+			return out, fmt.Errorf("unknown key %q (want enabled|max_attempts|base_delay|max_delay)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	if out.maxAttempts < 1 || out.maxAttempts > maxMCPReconnectAttempts {
+		return out, fmt.Errorf("max_attempts must be in [1, %d], got %d", maxMCPReconnectAttempts, out.maxAttempts)
+	}
+	if out.baseDelay < 0 || out.baseDelay > maxMCPReconnectBase {
+		return out, fmt.Errorf("base_delay must be in [0, %s], got %s", maxMCPReconnectBase, out.baseDelay)
+	}
+	if out.maxDelay < out.baseDelay || out.maxDelay > maxMCPReconnectMax {
+		return out, fmt.Errorf("max_delay must be in [base_delay, %s], got %s", maxMCPReconnectMax, out.maxDelay)
+	}
+	return out, nil
+}
+
+func stringListExact(raw any) ([]string, error) {
+	if raw == nil {
+		return []string{}, nil
+	}
+	switch values := raw.(type) {
+	case []string:
+		return append([]string{}, values...), nil
+	case []any:
+		out := make([]string, 0, len(values))
+		for i, item := range values {
+			value, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("element %d: expected string, got %T", i, item)
+			}
+			out = append(out, value)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected string list, got %T", raw)
+	}
 }
 
 func parseKB(raw any) (kbConfig, error) {

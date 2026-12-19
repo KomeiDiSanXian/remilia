@@ -603,15 +603,31 @@ plugins:
   #     allowed: []           # 暴露名白名单；空=全部
   #     permissions:          # 覆盖工具权限串（按暴露名）
   #       kb_search: "ai.tool.kb.search"
-  #   mcp:
+  #   mcp:                    # MCP 客户端（#437）：Streamable HTTP / 旧版 SSE / stdio
+  #     reconnect:            # 瞬态失败有界重连；默认启用
+  #       enabled: true
+  #       max_attempts: 3     # 1..5（含首次尝试）
+  #       base_delay: 100ms   # 0..10s；指数退避起点
+  #       max_delay: 2s       # base_delay..60s
   #     servers:
   #       - name: docs
+  #         transport: streamable_http # 默认 streamable_http | sse | stdio
   #         url: "https://mcp.example.com/mcp"
-  #         headers: {Authorization: "Bearer ${MCP_TOKEN}"}
-  #         timeout: 10s
-  #         allow_tools: []
-  #         deny_tools: []
-  #         allow_insecure_http: false
+  #         headers: {Authorization: "Bearer ${MCP_TOKEN}"} # headers/env 值脱敏
+  #         timeout: 10s      # (0, 5m]
+  #         allow_tools: []   # 远程工具名白名单；空=全部
+  #         deny_tools: []    # 远程工具名黑名单
+  #         allow_insecure_http: false # 非回环明文 http 需显式开启
+  #       # - name: local
+  #       #   transport: stdio
+  #       #   command: "/usr/local/bin/mcp-helper" # 直接执行，不经过 shell
+  #       #   args: ["--stdio"]
+  #       #   env: {API_TOKEN: "${MCP_LOCAL_TOKEN}"} # 显式附加环境变量
+  #       #   env_allowlist: ["PATH", "HOME", "TMPDIR"] # 继承父进程白名单；省略用默认安全列表，[] 不继承
+  #       #   cwd: "/srv/mcp"
+  #       #   timeout: 10s
+  #       #   allow_tools: []
+  #       #   deny_tools: []
   #   kb:                     # 知识库与混合检索（#438）；默认配置保持关键词 BM25
   #     backend: state        # state（默认）| file
   #     dir: ""               # backend=file 时的目录

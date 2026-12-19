@@ -58,6 +58,7 @@ type Plugin struct {
 	stream          bool
 	reasoningEffort string
 	contentLimits   coreai.ContentLimits
+	tools           toolsConfig
 	// streamSupported 表示当前账号平台声明了原生流式能力；否则只发送最终
 	// 快照（transport.StreamFallback 也会丢弃非 Final 分片）。
 	streamSupported bool
@@ -73,11 +74,22 @@ type Plugin struct {
 	httpClient func(string) *http.Client
 	// retryWait 可在测试中注入确定性等待，替换生产计时器退避。
 	retryWait func(ctx context.Context, d time.Duration) error
+	// mcpRetryWait 可在测试中注入 MCP 重连等待；在 Setup 期间通过闭包捕获，
+	// 运行期重连读取当前值。
+	mcpRetryWait func(ctx context.Context, d time.Duration) error
 
 	redactor *secretRedactor
 
 	history        historyProvider
 	resolveHistory func() historyProvider
+
+	mcpMu         sync.Mutex
+	mcpCtx        context.Context
+	mcpCancel     context.CancelFunc
+	mcpServers    []*mcpRuntime
+	mcpWG         sync.WaitGroup
+	mcpRegistryMu sync.Mutex
+	mcpCloseOnce  sync.Once
 }
 
 func validateConfigHook(raw map[string]any) error {
@@ -122,7 +134,7 @@ func New() *plugin.Descriptor {
 			{Key: "multimodal", Type: plugin.ConfigTypeAny, Description: "多模态内容限制 max_parts_per_message/max_text_runes/max_image_bytes/max_audio_bytes/max_file_bytes"},
 			{Key: "fallback", Type: plugin.ConfigTypeAny, Description: "可选 fallback provider（provider/base_url/api_key/api_version/model）"},
 			{Key: "tools", Type: plugin.ConfigTypeAny, Description: "allowed 白名单与 permissions 覆盖"},
-			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers 外部工具服务器"},
+			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers（streamable_http|sse|stdio、stdio command/args/env/env_allowlist/cwd、headers、reconnect、allow/deny_tools）外部工具服务器"},
 			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
 		},
 		ValidateConfig: validateConfigHook,
@@ -154,6 +166,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		stream:          cfg.stream,
 		reasoningEffort: cfg.reasoningEffort,
 		contentLimits:   cfg.contentLimits,
+		tools:           cfg.tools,
 		engine:          pctx.Engine,
 		audit:           pctx.Audit,
 		logger:          logger,
@@ -211,7 +224,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	p.registry = coreai.NewRegistry()
 	p.registerKnowledgeTool(cfg)
 	if !offline || injectedHTTP {
-		p.discoverMCP(pctx.Ctx, cfg)
+		p.setupMCP(pctx.Ctx, cfg)
 	}
 	p.bindHistory(pctx)
 	p.registerCommands(pctx.Engine)
@@ -420,54 +433,6 @@ func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
 	})
 	if err := p.registry.Register(spec, exec); err != nil {
 		p.logger.Warn("ai: register kb tool failed", "error", p.redactError(err))
-	}
-}
-
-func (p *Plugin) discoverMCP(ctx context.Context, cfg pluginConfig) {
-	for _, server := range cfg.mcp.servers {
-		var httpClient *http.Client
-		if p.httpClient != nil {
-			httpClient = p.httpClient("mcp:" + server.name)
-		}
-		client, err := coreai.NewMCPClient(coreai.MCPConfig{
-			Name:              server.name,
-			URL:               server.url,
-			Headers:           server.headers,
-			Timeout:           server.timeout,
-			AllowInsecureHTTP: server.allowInsecureHTTP,
-			ClientVersion:     "v2",
-			HTTPClient:        httpClient,
-		})
-		if err != nil {
-			p.logger.Warn("ai: mcp server config rejected", "server", server.name, "error", p.redactError(err))
-			continue
-		}
-		if _, err := client.Initialize(ctx); err != nil {
-			p.logger.Warn("ai: mcp initialize failed", "server", server.name, "error", p.redactError(err))
-			continue
-		}
-		tools, err := client.Tools(ctx)
-		if err != nil {
-			p.logger.Warn("ai: mcp tools/list failed", "server", server.name, "error", p.redactError(err))
-			continue
-		}
-		registered := 0
-		for _, tool := range tools {
-			if !server.toolAllowed(tool.Name) {
-				continue
-			}
-			spec := tool.AsTool(server.name)
-			if !cfg.toolAllowed(spec.Name) {
-				continue
-			}
-			spec.Permission = cfg.toolPermission(spec.Name, spec.Permission)
-			if err := p.registry.Register(spec, client.ToolExecutor(tool.Name)); err != nil {
-				p.logger.Warn("ai: mcp tool registration failed", "server", server.name, "tool", tool.Name, "error", p.redactError(err))
-				continue
-			}
-			registered++
-		}
-		p.logger.Info("ai: mcp server discovered", "server", server.name, "tools", registered)
 	}
 }
 

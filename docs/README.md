@@ -32,7 +32,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v2 平台能力](./02-user-guides/PLATFORM_CAPABILITIES.md) — `transport.Capabilities`、可选管理接口与生成矩阵
 - [账号 drain 与滚动升级](./04-operations/DRAIN.md) — 计划内 handover、placement 与滚动升级（#236）
 - [交互回调与按钮路由](./04-operations/INTERACTIONS.md) — 按钮 token 生命周期、平台 ACK 与 FSM 选择（#235）
-- [AI、MCP 与知识库运维](./04-operations/AI.md) — Provider、工具权限、MCP、知识库与迁移闸门（#188）
+- [AI、MCP 与知识库运维](./04-operations/AI.md) — Provider、工具权限、MCP（Streamable HTTP/旧版 SSE/stdio、通知与重连）、知识库与迁移闸门（#188/#436/#437/#438）
 - [媒体缓存](./04-operations/MEDIA_CACHE.md) — 内容寻址缓存、上传缓存与 `PrepareEffect`（#238）
 - [备份、恢复与跨后端状态迁移（#428）](./04-operations/BACKUP.md) — `remilia backup create|verify|restore`、`remilia state migrate`、版本化 manifest、校验/加密、租约保护、原子目标与冲突策略
 - [跨平台身份图](./04-operations/IDENTITY.md) — opt-in 身份图、`/link` 关联码与共享权限/警告（#234）

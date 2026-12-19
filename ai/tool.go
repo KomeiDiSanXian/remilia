@@ -129,6 +129,70 @@ func (r *Registry) Register(tool Tool, exec ToolExecutor) error {
 	return nil
 }
 
+// ToolRegistration 是一次原子工具替换中的新增项。
+type ToolRegistration struct {
+	Tool     Tool
+	Executor ToolExecutor
+}
+
+// Replace 原子替换一组工具：先整体校验 remove/add（名称、schema、执行器、
+// 与保留工具的冲突），全部通过后在同一临界区删除旧条目并写入新条目；任何
+// 校验失败都不会改变现有注册表。
+func (r *Registry) Replace(remove []string, add []ToolRegistration) error {
+	if r == nil {
+		return errors.New("ai: registry is nil")
+	}
+	removeSet := make(map[string]bool, len(remove))
+	for _, name := range remove {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		removeSet[name] = true
+	}
+	validated := make([]toolEntry, 0, len(add))
+	addedNames := make(map[string]bool, len(add))
+	for _, reg := range add {
+		tool := reg.Tool
+		tool.Name = strings.TrimSpace(tool.Name)
+		if !validToolName(tool.Name) {
+			return fmt.Errorf("%w: invalid name %q", ErrInvalidTool, tool.Name)
+		}
+		if reg.Executor == nil {
+			return fmt.Errorf("%w: %s has no executor", ErrInvalidTool, tool.Name)
+		}
+		if addedNames[tool.Name] {
+			return fmt.Errorf("%w: duplicate replacement tool %s", ErrInvalidTool, tool.Name)
+		}
+		addedNames[tool.Name] = true
+		if len(tool.Schema) > 0 {
+			if !tool.Schema.IsValid() {
+				return fmt.Errorf("%w: %s schema is not valid JSON", ErrInvalidTool, tool.Name)
+			}
+			tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+		}
+		tool.Permission = strings.TrimSpace(tool.Permission)
+		validated = append(validated, toolEntry{tool: tool, exec: reg.Executor})
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.entries == nil {
+		r.entries = make(map[string]toolEntry)
+	}
+	for name := range addedNames {
+		if _, exists := r.entries[name]; exists && !removeSet[name] {
+			return fmt.Errorf("%w: %s already registered", ErrInvalidTool, name)
+		}
+	}
+	for name := range removeSet {
+		delete(r.entries, name)
+	}
+	for _, entry := range validated {
+		r.entries[entry.tool.Name] = entry
+	}
+	return nil
+}
+
 // List 返回按名称排序的工具定义快照。
 func (r *Registry) List() []Tool {
 	if r == nil {
