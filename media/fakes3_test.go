@@ -231,6 +231,15 @@ func (f *fakeS3) handleObject(w http.ResponseWriter, r *http.Request, key string
 	case http.MethodPut:
 		f.mu.Lock()
 		beforeStore := f.beforeStorePut
+		ifMatch := r.Header.Get("If-Match")
+		if ifMatch != "" {
+			existing, ok := f.objects[key]
+			if !ok || existing.etag != ifMatch {
+				f.mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
 		f.mu.Unlock()
 		if beforeStore != nil {
 			if status := beforeStore(key); status != 0 {

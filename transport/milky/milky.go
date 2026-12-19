@@ -1045,6 +1045,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MaxTextBytes:  4500,
 		MaxMediaBytes: milkyMaxMediaBytes,
 		MediaUpload:   true,
+		MediaDownload: true,
 		// Milky 用 forward 消息段发送合并转发，没有独立 action。
 		Forward: true,
 		// 群文件/文件夹/移动重命名见 files.go。

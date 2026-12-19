@@ -35,7 +35,7 @@ func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]
 		if a.cfg.AccessToken != "" {
 			req.Header.Set("Authorization", "Bearer "+a.cfg.AccessToken)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := a.httpClient().Do(req)
 		if err != nil {
 			return err
 		}

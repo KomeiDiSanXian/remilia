@@ -61,6 +61,7 @@ type lookupRef struct {
 // 提交，跨节点共享同一 bucket/prefix。
 type ObjectStore struct {
 	cfg     Config
+	crypto  objectCrypto
 	backend keyClient
 	now     func() time.Time
 
@@ -87,6 +88,9 @@ type ObjectStore struct {
 	inboundFailures  atomic.Uint64
 	inboundCacheHits atomic.Uint64
 	inboundBytes     atomic.Int64
+
+	// afterRekeyObject 仅测试使用：每个对象 key 扫描/迁移处理完成后调用，用于确定性取消测试。
+	afterRekeyObject func()
 }
 
 var _ Store = (*ObjectStore)(nil)
@@ -104,11 +108,6 @@ func OpenObjectStore(cfg Config) (*ObjectStore, error) {
 	}
 	if cfg.TTL < 0 {
 		return nil, fmt.Errorf("%w: ttl must be >= 0", ErrInvalidConfig)
-	}
-	if len(cfg.EncryptKey) != 0 {
-		if _, ok := keyLengthOK(len(cfg.EncryptKey)); !ok {
-			return nil, fmt.Errorf("%w: encrypt key must be 16, 24 or 32 bytes, got %d", ErrInvalidConfig, len(cfg.EncryptKey))
-		}
 	}
 	if cfg.MaxBytes == 0 {
 		cfg.MaxBytes = defaultObjectMaxBytes
@@ -129,6 +128,13 @@ func newObjectStore(cfg Config, backend keyClient) (*ObjectStore, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("%w: object backend is required", ErrInvalidConfig)
 	}
+	crypto, err := newObjectCrypto(cfg)
+	if err != nil {
+		if errors.Is(err, ErrInvalidConfig) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -136,8 +142,10 @@ func newObjectStore(cfg Config, backend keyClient) (*ObjectStore, error) {
 	if cfg.MaxBytes == 0 {
 		cfg.MaxBytes = defaultObjectMaxBytes
 	}
+	_ = err
 	return &ObjectStore{
 		cfg:     cfg,
+		crypto:  crypto,
 		backend: backend,
 		now:     now,
 		entries: make(map[string]Entry),
@@ -562,12 +570,9 @@ func (s *ObjectStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, err
 		entry.Accessed = now
 		hits = entry.Hits
 	}
-	raw := data
-	if len(s.cfg.EncryptKey) != 0 {
-		raw, err = encryptData(s.cfg.EncryptKey, data)
-		if err != nil {
-			return Ref{}, s.fail(err)
-		}
+	raw, err := s.crypto.encrypt(data)
+	if err != nil {
+		return Ref{}, s.fail(err)
 	}
 	body, metadata, err := encodeObjectRecord(entry, raw)
 	if err != nil {
@@ -711,12 +716,12 @@ func (s *ObjectStore) fetchAndVerify(ctx context.Context, hash string, entry Ent
 	if recEntry.Hash != hash {
 		return nil, info, fmt.Errorf("%w: record hash mismatch", ErrCorrupt)
 	}
-	plain, err := decryptData(s.cfg.EncryptKey, raw)
+	plain, err := s.crypto.decrypt(raw)
 	if err != nil {
-		if errors.Is(err, ErrNoKey) {
+		if errors.Is(err, ErrNoKey) || errors.Is(err, ErrUnknownKey) {
 			return nil, info, err
 		}
-		return nil, info, fmt.Errorf("%w: %w", ErrCorrupt, errObjectDecrypt)
+		return nil, info, fmt.Errorf("%w: %w: %w", ErrCorrupt, errObjectDecrypt, err)
 	}
 	if HashBytes(plain) != hash {
 		return nil, info, fmt.Errorf("%w: content hash mismatch", ErrCorrupt)

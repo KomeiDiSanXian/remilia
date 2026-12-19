@@ -228,12 +228,31 @@ type MediaConfig struct {
 	// UploadTTL 是 (platform, account, hash) -> media_id/URL 的缓存保留时间；
 	// 0 使用默认 24h。
 	UploadTTL string `yaml:"upload_ttl"`
-	// EncryptKey 是可选 AES-GCM 密钥（base64/hex/16-32 字节原文）。
+	// EncryptKey 是可选 AES-GCM 密钥（base64/hex/16-32 字节原文），保持
+	// RMEDIAC1 兼容读写；密钥不会写入日志。
 	EncryptKey string `yaml:"encrypt_key"`
+	// Encryption 是多 key 轮换配置（#583）：新写入使用 active_key_id，保留的
+	// 旧 key 用于读取历史对象；与 encrypt_key 同时配置时 encrypt_key 仍作为
+	// 历史 RMEDIAC1 兼容密钥使用。
+	Encryption MediaEncryptionConfig `yaml:"encryption"`
 	// GCInterval 是后台 GC 周期；0 使用默认 1h。
 	GCInterval string `yaml:"gc_interval"`
 	// ObjectStore 是 backend=object 时的共享对象存储配置。
 	ObjectStore MediaObjectStoreConfig `yaml:"object_store"`
+}
+
+// MediaEncryptionConfig 是媒体缓存多 key 静态加密配置（#583）。
+type MediaEncryptionConfig struct {
+	// ActiveKeyID 是新写入使用的 key id；只配置一把 key 时可省略。
+	ActiveKeyID string `yaml:"active_key_id"`
+	// Keys 是候选密钥；轮换期间保留旧 key 以解密历史对象。
+	Keys []MediaEncryptionKeyConfig `yaml:"keys"`
+}
+
+// MediaEncryptionKeyConfig 是一把带 key id 的媒体加密密钥。
+type MediaEncryptionKeyConfig struct {
+	ID  string `yaml:"id"`
+	Key string `yaml:"key"`
 }
 
 // Enabled 报告媒体缓存是否配置。
@@ -2335,6 +2354,100 @@ func (c *Config) MediaKey() ([]byte, error) {
 	return key, nil
 }
 
+func (c *Config) mediaEncryptionConfigured() bool {
+	return c != nil && (strings.TrimSpace(c.Media.Encryption.ActiveKeyID) != "" || len(c.Media.Encryption.Keys) > 0)
+}
+
+// MediaEncryptionConfigured 报告是否配置了媒体 at-rest 加密（含历史 encrypt_key）。
+func (c *Config) MediaEncryptionConfigured() bool {
+	return c != nil && (strings.TrimSpace(c.Media.EncryptKey) != "" || c.mediaEncryptionConfigured())
+}
+
+func (c *Config) mediaActiveKeyID() string {
+	if c == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(c.Media.Encryption.ActiveKeyID); id != "" {
+		return id
+	}
+	if len(c.Media.Encryption.Keys) == 1 {
+		return strings.TrimSpace(c.Media.Encryption.Keys[0].ID)
+	}
+	return ""
+}
+
+// MediaKeyring 根据 media.encryption 构造媒体加密 keyring；未配置返回 (nil, nil)。
+func (c *Config) MediaKeyring() (*media.Keyring, error) {
+	if c == nil || len(c.Media.Encryption.Keys) == 0 {
+		return nil, nil
+	}
+	keys := make([]media.EncryptionKey, 0, len(c.Media.Encryption.Keys))
+	for i, key := range c.Media.Encryption.Keys {
+		material := strings.TrimSpace(key.Key)
+		if secret.IsRefCandidate(material) {
+			return nil, fmt.Errorf("config: media.encryption.keys[%d].key: unresolved secret reference", i)
+		}
+		decoded, err := media.DecodeKey(material)
+		if err != nil {
+			return nil, fmt.Errorf("config: media.encryption.keys[%d]: %w", i, err)
+		}
+		keys = append(keys, media.EncryptionKey{ID: strings.TrimSpace(key.ID), Material: decoded})
+	}
+	ring, err := media.NewKeyring(c.mediaActiveKeyID(), keys...)
+	if err != nil {
+		return nil, fmt.Errorf("config: media.encryption: %w", err)
+	}
+	return ring, nil
+}
+
+func (c *Config) mediaEncryptionConfigError() error {
+	if c == nil || !c.mediaEncryptionConfigured() {
+		return nil
+	}
+	legacyKeySet := c.Media.EncryptKey != ""
+	if len(c.Media.Encryption.Keys) == 0 {
+		return errors.New("config: media.encryption.active_key_id requires at least one key in media.encryption.keys")
+	}
+	seen := make(map[string]struct{}, len(c.Media.Encryption.Keys))
+	for i, key := range c.Media.Encryption.Keys {
+		id := strings.TrimSpace(key.ID)
+		if err := media.ValidateKeyID(id); err != nil {
+			return fmt.Errorf("config: media.encryption.keys[%d]: %w", i, err)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("config: media.encryption.keys[%d]: duplicate key id %q", i, id)
+		}
+		if legacyKeySet && id == media.LegacyKeyID {
+			return fmt.Errorf("config: media.encryption.keys[%d]: duplicate key id %q (already mapped from media.encrypt_key)", i, id)
+		}
+		seen[id] = struct{}{}
+		path := fmt.Sprintf("media.encryption.keys[%d].key", i)
+		material := strings.TrimSpace(key.Key)
+		if material == "" {
+			return fmt.Errorf("config: %s: key is required", path)
+		}
+		if secret.IsRefCandidate(material) {
+			if c.pendingSecretPath(path) {
+				if _, err := secret.ParseRef(material); err == nil {
+					continue
+				}
+			}
+			return fmt.Errorf("config: %s: secret reference was not resolved", path)
+		}
+		if _, err := media.DecodeKey(material); err != nil {
+			return fmt.Errorf("config: %s: %w", path, err)
+		}
+	}
+	active := c.mediaActiveKeyID()
+	if active == "" {
+		return errors.New("config: media.encryption.active_key_id is required when multiple keys are configured")
+	}
+	if _, ok := seen[active]; !ok {
+		return fmt.Errorf("config: media.encryption.active_key_id %q is not present in media.encryption.keys", active)
+	}
+	return nil
+}
+
 // validateMedia 校验媒体缓存配置。
 func (c *Config) validateMedia() error {
 	if c.Media.MaxBytes < 0 {
@@ -2353,7 +2466,7 @@ func (c *Config) validateMedia() error {
 		return errors.New("config: media.object_store requires media.backend: object")
 	}
 	if !c.Media.Enabled() {
-		if c.Media.EncryptKey != "" || c.Media.TTL != "" || c.Media.UploadTTL != "" || c.Media.GCInterval != "" ||
+		if c.Media.EncryptKey != "" || c.mediaEncryptionConfigured() || c.Media.TTL != "" || c.Media.UploadTTL != "" || c.Media.GCInterval != "" ||
 			c.Media.MaxBytes != 0 || c.Media.MaxEntries != 0 {
 			return errors.New("config: media.dir is required when other media.* fields are set")
 		}
@@ -2385,7 +2498,28 @@ func (c *Config) validateMedia() error {
 			return err
 		}
 	}
+	if err := c.mediaEncryptionConfigError(); err != nil {
+		return err
+	}
+	if !c.mediaEncryptionPending() {
+		if _, err := c.MediaKeyring(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (c *Config) mediaEncryptionPending() bool {
+	if c == nil {
+		return false
+	}
+	for i, key := range c.Media.Encryption.Keys {
+		material := strings.TrimSpace(key.Key)
+		if secret.IsRefCandidate(material) && c.pendingSecretPath(fmt.Sprintf("media.encryption.keys[%d].key", i)) {
+			return true
+		}
+	}
+	return false
 }
 
 // AccountDLQDir 返回账号的 handler 死信目录；未启用时为空。

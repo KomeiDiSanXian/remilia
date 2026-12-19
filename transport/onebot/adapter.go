@@ -48,9 +48,12 @@ type Config struct {
 	// AccessToken 可选；非零时校验 query 或 Authorization。
 	AccessToken     string
 	EventBufferSize int
-	APITimeout      time.Duration
-	ReconnectMin    time.Duration
-	ReconnectMax    time.Duration
+	// APITimeout 是 WS API 调用超时；HTTP POST 模式使用 HTTPClient 默认超时。
+	APITimeout time.Duration
+	// HTTPClient 可选；用于 HTTP POST API 与入站媒体下载（nil 使用默认客户端）。
+	HTTPClient   *http.Client
+	ReconnectMin time.Duration
+	ReconnectMax time.Duration
 	// EnrichQuote 为 true 时，Decode 通过 get_msg 回查被引用消息，把其中的
 	// 消息段写入 reply 段的 Extra["quoted"]（另附 quoted_sender/quoted_time）。
 	// 默认关闭：每条引用消息会多一次平台 API 调用。
@@ -61,7 +64,8 @@ type Config struct {
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
 type Adapter struct {
-	cfg Config
+	cfg    Config
+	client *http.Client
 
 	mu       sync.Mutex
 	server   *http.Server
@@ -225,13 +229,25 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.APITimeout <= 0 {
 		cfg.APITimeout = 10 * time.Second
 	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
 	return &Adapter{
 		cfg:        cfg,
+		client:     client,
 		conns:      make(map[*wsConn]struct{}),
 		events:     make(chan transport.Delivery, cfg.EventBufferSize),
 		pending:    make(map[string]chan apiResponse),
 		chatScopes: make(map[string]string),
 	}, nil
+}
+
+func (a *Adapter) httpClient() *http.Client {
+	if a == nil || a.client == nil {
+		return http.DefaultClient
+	}
+	return a.client
 }
 
 // Identity 实现 transport.Source。
@@ -1265,9 +1281,10 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		MediaUpload:  true,
 		// #182：Encode 支持合并转发（*_forward_msg），ResolveForward 用
 		// get_forward_msg 展开；群文件与 OCR 由可选接口实现。
-		Forward:     true,
-		QuoteEnrich: a.cfg.EnrichQuote,
-		GroupFiles:  true,
-		OCR:         true,
+		Forward:       true,
+		QuoteEnrich:   a.cfg.EnrichQuote,
+		GroupFiles:    true,
+		OCR:           true,
+		MediaDownload: true,
 	}
 }

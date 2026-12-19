@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 )
 
 // doctorOptions 是 remilia doctor 的命令行参数。
@@ -254,6 +255,31 @@ func projectDoctorMedia(cfg *Config) (doctor.MediaConfig, []string) {
 	out := doctor.MediaConfig{
 		Enabled: cfg.Media.Enabled(),
 		Backend: cfg.Media.BackendKind(),
+	}
+	if out.Enabled && cfg.MediaEncryptionConfigured() {
+		out.KeyCheck = func(ctx context.Context, online bool) doctor.MediaKeyStatus {
+			active, ids, _ := cfg.MediaKeySummary()
+			status := doctor.MediaKeyStatus{ActiveKeyID: active, KeyIDs: ids}
+			report, err := cfg.MediaKeyReport(ctx, online)
+			if errors.Is(err, app.ErrMediaKeyScanPending) {
+				status.Pending = true
+				return status
+			}
+			if err != nil {
+				status.Error = secret.Redact(err.Error(), cfg.SecretValues()...)
+				return status
+			}
+			status.Checked = true
+			status.ActiveKeyID = report.ActiveKeyID
+			status.KeyIDs = append([]string(nil), report.KeyIDs...)
+			status.Scanned = report.Scanned
+			status.Plaintext = report.Plaintext
+			status.LegacyFormat = report.LegacyFormat
+			status.OldKeyObjects = report.OldKeyObjects
+			status.UnknownKeyObjects = report.UnknownKeyObjects
+			status.Errors = report.Errors
+			return status
+		}
 	}
 	secrets := nonEmptySecrets(
 		cfg.Media.ObjectStore.Endpoint,

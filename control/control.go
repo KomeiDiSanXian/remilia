@@ -131,6 +131,8 @@ type Config struct {
 	MediaStats func() media.Stats
 	// MediaHealth 可选；非 nil 时 /healthz 与 /api/v1/media 暴露媒体后端健康状态（#432）。
 	MediaHealth func(context.Context) error
+	// MediaKeyStatus 可选；非 nil 时暴露媒体 at-rest 旧 key 对象数量指标（#583）。
+	MediaKeyStatus func(context.Context) (media.KeyReport, error)
 	// EgressStats 可选；非 nil 时暴露出口订阅投递/失败/丢弃/队列/DLQ 指标（#237）。
 	EgressStats func() []egress.SubscriptionStats
 	// ConnectorStats 可选；非 nil 时暴露账号连接器状态指标与 GET /api/v1/connectors（#439）。
@@ -269,7 +271,7 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	if cfg.MediaStats != nil {
-		if err := registry.Register(newMediaCollector(cfg.Node, cfg.MediaStats)); err != nil {
+		if err := registry.Register(newMediaCollector(cfg.Node, cfg.MediaStats, cfg.MediaKeyStatus)); err != nil {
 			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
 				return nil, fmt.Errorf("control: register media metrics: %w", err)
 			}

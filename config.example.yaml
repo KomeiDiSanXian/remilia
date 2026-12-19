@@ -361,7 +361,12 @@ state:
 #   upload_ttl: 24h               # (platform,account,hash)->media_id/URL 上传缓存 TTL
 #                                 # 内容对象被淘汰后，upload_ttl 内仍可直接复用上传结果
 #   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
-#   encrypt_key: ""               # 可选 AES-GCM 密钥（base64/hex，解码后 16/24/32 字节）
+#   encrypt_key: ""               # 可选历史 AES-GCM 密钥（base64/hex，解码后 16/24/32 字节；RMEDIAC1 兼容）
+#   # 可选多 key 轮换（#583）：新写入使用 active_key_id 的 RMEDIAC2 头，旧 key 解密历史对象；
+#   # `remilia media rekey` 离线/有界迁移对象，doctor/metrics 报告剩余旧 key 对象数。
+#   encryption:
+#     active_key_id: ""           # 只配置一把 key 时可省略
+#     keys: []                    # [{id: "2026-11", key: "${MEDIA_ENCRYPT_OLD_KEY}"}, {id: "2026-12", key: "${MEDIA_ENCRYPT_NEW_KEY}"}]
 #   # 仅 backend=object 时生效：
 #   object_store:
 #     endpoint: "https://s3.example.com"   # 必须 https；仅回环或 allow_insecure_http 允许 http
