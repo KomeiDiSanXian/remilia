@@ -689,8 +689,8 @@ func (p *Plugin) legacyHistoryLines(ctx context.Context, c *engine.Context, chat
 		if entry.EventID == ev.ID {
 			continue
 		}
-		text := strings.TrimSpace(entry.Text)
-		if filter.unsafe(text) {
+		text := strings.TrimSpace(p.redact(entry.Text))
+		if text == "" || filter.unsafe(text) {
 			continue
 		}
 		text = truncateRunes(text, historyEntryMaxRunes)
