@@ -388,19 +388,21 @@ func TestQQTicketAndSeqExpiryWithClock(t *testing.T) {
 	if err != nil || ev.Kind != event.KindGroupMessage {
 		t.Fatalf("Decode = %+v %v", ev, err)
 	}
-	encode := func() (transport.RawCommand, error) {
+	encode := func(id string) (transport.RawCommand, error) {
 		return a.Encode(effect.Effect{
-			Action:  effect.ActionSend,
-			ReplyTo: "r1",
-			Chat:    event.Chat{ID: "g1", IsGroup: true},
-			Message: effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "pong"}}},
+			ID:       "eff-" + id,
+			DedupKey: "effect:" + id,
+			Action:   effect.ActionSend,
+			ReplyTo:  "r1",
+			Chat:     event.Chat{ID: "g1", IsGroup: true},
+			Message:  effect.Message{Segments: []event.Segment{{Type: event.SegmentText, Text: "pong"}}},
 		})
 	}
-	first, err := encode()
+	first, err := encode("first")
 	if err != nil {
 		t.Fatalf("Encode first: %v", err)
 	}
-	second, err := encode()
+	second, err := encode("second")
 	if err != nil {
 		t.Fatalf("Encode second: %v", err)
 	}
@@ -416,7 +418,7 @@ func TestQQTicketAndSeqExpiryWithClock(t *testing.T) {
 		t.Fatalf("second seq = %+v err=%v", callSecond, err)
 	}
 	now = now.Add(passiveTTL + time.Second)
-	if _, err := encode(); !errors.Is(err, effect.ErrReplyWindowExpired) {
+	if _, err := encode("first"); !errors.Is(err, effect.ErrReplyWindowExpired) {
 		t.Fatalf("expired ticket err = %v, want ErrReplyWindowExpired", err)
 	}
 	if got := a.SeqCacheSize(); got != 0 {

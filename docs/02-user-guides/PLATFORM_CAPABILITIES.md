@@ -46,7 +46,7 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | Milky | WS + HTTP | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件目录；撤回/回应；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager/GroupFolderManager/GroupFileMover |
 | Satori | ws / webhook | 文本/图片/音频/视频/文件/@/@全体/引用/按钮；编辑/撤回/回应；角色/proxy/meta/internal；入站媒体经 proxy 下载（30 MiB 上限，Bearer 鉴权） | 群管理、群信息、用户资料、历史、主动推送、RoleManager、ProxyFetcher、MediaDownloader、MetaProvider、InternalCaller、CursorCommitter |
 | Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体/多本地附件（单条最多 10 个，文本+URL+文件可混合）；编辑/撤回/回应；Buttons/Embeds/Ephemeral；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
-| QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、MaterialManager；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
+| QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库；被动回复重试复用同一 `msg_seq`（#592）；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、MaterialManager；群成员分页对游标转义并限制页数/成员数、检测循环（#595）；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
 | 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复；两种模式都支持入站媒体下载 + `aeskey` 解密（20 MiB 上限）；一个被动 ticket 至多一帧，媒体与文本/按钮组合在发送前返回 typed `ErrNotSupported`（#542） | 主动推送、SessionNotifier、MediaDownloader；无群成员管理 |
 | Terminal | stdin | 文本；不支持入站媒体下载 | 无 |
 
