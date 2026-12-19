@@ -232,7 +232,11 @@ func flattenConfigYAML(raw []byte) map[string]yamlConfigLeaf {
 				keyNode, valueNode := node.Content[i], node.Content[i+1]
 				key := keyNode.Value
 				childPath := append(append([]string(nil), path...), key)
-				walk(valueNode, childPath, sensitive || IsSensitiveConfigKey(key))
+				childSensitive := sensitive
+				if !isConfigSchemaFieldName(path, key) && IsSensitiveConfigKey(key) {
+					childSensitive = true
+				}
+				walk(valueNode, childPath, childSensitive)
 			}
 		case yaml.SequenceNode:
 			for i, child := range node.Content {
@@ -241,15 +245,33 @@ func flattenConfigYAML(raw []byte) map[string]yamlConfigLeaf {
 			}
 		case yaml.ScalarNode:
 			pathString := joinConfigPath(path)
+			leafSensitive := sensitive || sensitiveConfigPath(pathString)
+			if !(len(path) > 0 && isConfigSchemaFieldName(path[:len(path)-1], path[len(path)-1])) && IsSensitiveConfigKey(pathString) {
+				leafSensitive = true
+			}
 			out[pathString] = yamlConfigLeaf{
 				value:     node.Value,
-				sensitive: sensitive || IsSensitiveConfigKey(pathString) || sensitiveConfigPath(pathString),
+				sensitive: leafSensitive,
 				isString:  node.Tag == "!!str",
 			}
 		}
 	}
 	walk(&root, nil, false)
 	return out
+}
+
+// isConfigSchemaFieldName 判断路径是否位于 external_plugins[].config_schema 定义中且
+// 当前键是字段名元数据（key / required_if.key / when.key）；这些值是配置键名而非秘密值。
+func isConfigSchemaFieldName(path []string, key string) bool {
+	if key != "key" {
+		return false
+	}
+	for i := 0; i+1 < len(path); i++ {
+		if path[i] == "config_schema" && strings.HasPrefix(path[i+1], "[") {
+			return true
+		}
+	}
+	return false
 }
 
 // sensitiveConfigPath 标记路径本身属于敏感值（如对象存储 endpoint 按秘密端点

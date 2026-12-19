@@ -48,7 +48,7 @@ func testEvent() event.Event {
 }
 
 // TestConcurrentRuntimeCreationIsRaceFree 验证多个插件实例并发创建时不会触发
-// wazero v1.12 全局 version 懒初始化的数据竞争（并行 fixture/dev harness 暴露，见 #425）。
+// wazero v1.12 全局 version 懒初始化的数据竞争（并行 fixture/dev harness 暴露，见 #425/#516）。
 // 单独运行该测试即可在未串行化创建时触发 -race。
 func TestConcurrentRuntimeCreationIsRaceFree(t *testing.T) {
 	path := writeFixture(t, fixtureOptions{})
