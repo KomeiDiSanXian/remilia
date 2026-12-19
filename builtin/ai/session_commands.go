@@ -114,10 +114,17 @@ func (p *Plugin) handleSessionRetry(c *engine.Context, chatID string) error {
 
 func (p *Plugin) handleSessionStop(c *engine.Context, chatID string) error {
 	stopped := p.stopActiveRuns(chatID)
+	cancelledApprovals := p.cancelApprovalsForChat(chatID)
 	p.metrics.stops.Add(1)
-	p.auditSession(c, "stop", "ok", map[string]any{"stopped": stopped})
-	if stopped == 0 {
+	p.auditSession(c, "stop", "ok", map[string]any{"stopped": stopped, "cancelled_approvals": cancelledApprovals})
+	if stopped == 0 && cancelledApprovals == 0 {
 		return p.replyText(c, "当前会话没有进行中的请求。")
+	}
+	if cancelledApprovals > 0 && stopped == 0 {
+		return p.replyText(c, fmt.Sprintf("已取消 %d 个待审批的工具调用。", cancelledApprovals))
+	}
+	if cancelledApprovals > 0 {
+		return p.replyText(c, fmt.Sprintf("已停止 %d 个进行中的请求，并取消 %d 个待审批的工具调用。", stopped, cancelledApprovals))
 	}
 	return p.replyText(c, fmt.Sprintf("已停止 %d 个进行中的请求。", stopped))
 }

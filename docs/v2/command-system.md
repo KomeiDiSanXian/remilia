@@ -24,7 +24,17 @@ type Definition struct {
     Hidden      bool
     Subcommands []Subcommand
     Arguments   []Argument
+    Flags       []Argument      // 命名 flag 元数据（#435，可选）
+    Tool        *ToolSpec       // 显式 opt-in AI 工具声明（#435，nil=不暴露）
     Examples    []string
+}
+
+type ToolSpec struct {
+    Name            string        // 暴露工具名；空=cmd_<sanitized-name>
+    Description     string        // 覆盖描述；空回退 Description/Summary/Usage
+    Permission      string        // 工具权限串；空=ai.tool.command.<name>
+    RequireApproval bool          // 需要交互 token 审批
+    Timeout         time.Duration // 单次执行超时，[0, 5m]；0=使用 ai 插件默认
 }
 
 type Subcommand struct {
@@ -211,6 +221,61 @@ mode, _ := bound.String("mode")
 v1 数据到 v2 规则的映射由各包的 `MapLegacy` 提供；无法映射的字段/规则（非法名称、空回复、
 未知模式、非法正则）会返回带原因的错误，供导入器跳过。
 
+## 命令作为 AI 工具（显式 opt-in，#435）
+
+默认**不暴露任何命令**为 AI 工具：只有 `Definition.Tool != nil` 的命令会出现在
+`Engine.CommandTools(kind)` 与 `builtin/ai` 的 `/ai tools`/模型工具列表中；管理命令、破坏性
+命令与普通命令在未声明 `Tool` 时全部保持不可见。
+
+```go
+minDays, maxDays := float64(1), float64(7)
+def := command.Definition{
+    Name:        "weather",
+    Usage:       "/weather <city> [days] [--verbose]",
+    Permissions: []string{"command:weather"},
+    Arguments: []command.Argument{
+        {Name: "city", Type: command.ArgText, Required: true, Usage: "城市"},
+        {Name: "days", Type: command.ArgInt, Default: "3", Min: &minDays, Max: &maxDays},
+        {Name: "unit", Type: command.ArgText, Default: "c", Choices: []string{"c", "f"}},
+    },
+    Flags: []command.Argument{
+        {Name: "verbose", Type: command.ArgBool, Default: "false", Usage: "详细输出"},
+    },
+    Tool: &command.ToolSpec{
+        Name:        "cmd_weather",
+        Description: "查询天气",
+        Permission:  "ai.tool.cmd.weather",
+    },
+}
+```
+
+- `Definition.ToolName()`：显式 `ToolSpec.Name` 或默认 `cmd_<sanitized-name>`；显式名称需满足
+  工具名规则（`[A-Za-z0-9_.:-]`，<=128）；`ToolPermission()` 默认 `ai.tool.command.<name>`；
+  `ToolRequiresApproval()`/`ToolTimeout()` 暴露审批与超时声明；`Definition.Validate()` 校验
+  `ToolSpec`、`Flags` 及 opt-in 命令 schema 可生成（非 opt-in 命令不生成/不校验工具 schema）。
+- `Flags` 与 `Arguments` 使用同一 `Argument` 类型与校验规则（类型、必填、默认值、Choices、
+  Pattern、Min/Max）；flag 名不能与位置参数或其他 flag 重复，对应命令行 `--<name>`。
+- `Definition.ToolSchema()` 生成确定性 JSON Schema（`additionalProperties:false`，required
+  保持声明顺序）：`text/user→string`、`int→integer`、`float→number`、`bool→boolean`、
+  `duration→string(format=duration)`；`Choices→enum`（按类型转换）、`Default→default`、
+  `Pattern→pattern`、数值 `Min/Max→minimum/maximum`、duration `Min/Max→x-min-seconds/
+  x-max-seconds`、text/user `Min/Max→minLength/maxLength`（rune 数）；flag 描述标注 `--name`。
+- `Definition.BuildToolInvocation(raw)` 解码工具 JSON 对象：拒绝非对象、未知字段、null/错误
+  类型、缺失必填参数/flag、超出 Choices/Pattern/Min/Max 以及 `Bind`/`BindFlags` 校验失败；
+  缺失可选位置参数按 `Default`（无默认值按类型零值）补齐以保持后续位置，flags 默认值写入
+  `Invocation.Flags`；布尔 flag 为 true 时同时写入 `BoolFlags`。类型错误不回显原始参数值。
+- `Definition.BindFlags(inv)` 校验已声明 flags 并拒绝 `Invocation.Flags` 中未声明的 flag（普通
+  命令不调用它时保持旧解析行为）。
+- `Engine.CommandTools(kind)`/`CommandTool(kind,name)` 返回 `CommandToolInfo{Name,Tool,
+  Definition,Permissions,MatcherID,Kind}`；停用分组与过期 matcher 不出现；同一暴露名跨定义
+  冲突由 `Engine.Validate()` 报错，选择顺序固定为精确 kind > 定义名 > matcher ID > 注册顺序。
+- `Engine.InvokeCommandTool(ctx, kind, ev, name, inv, emitter)` 在 handler 前重新检查命令
+  `Permissions`（满足任一；无 Authorizer 时 fail closed）并执行 `Bind`/`BindFlags`，在独立
+  `Context` 上提供本次结构化 `Invocation`（`c.Definition()`/`c.Invocation()`/`c.Args()`/
+  `c.Flag()`），效果写入传入 emitter；panic 转为不含堆栈的错误。`builtin/ai` 在调用前还会
+  检查工具权限，因此命令权限与工具权限必须同时满足；参数未知/提权尝试、运行期撤销权限都会
+  在执行 handler 前拒绝并写入 `ai.tool` 审计（不记录参数值）。
+
 ## 从 v1 迁移
 
 | v1 | v2 |
@@ -221,6 +286,7 @@ v1 数据到 v2 规则的映射由各包的 `MapLegacy` 提供；无法映射的
 | `OnCommandDef` | `Engine.OnDefinition(kind, def)` |
 | `/cc`、`/ar` | `/cmd`、`/auto`（保留为命令别名） |
 | typed args/defaults/validators | 已实现：`Definition.Arguments` + `Definition.Bind` + `Bound.Validated`（#177） |
+| 自动发现命令为工具 | 未移植；新增显式 opt-in `Definition.Tool` 命令工具（默认不暴露任何命令，#435） |
 
 ## 相关
 

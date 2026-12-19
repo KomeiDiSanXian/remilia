@@ -213,6 +213,7 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `Clock` / `Random` / `IDGenerator` | 可注入的 `clock.Clock` / `clock.Random` / `clock.IDGenerator`；默认真实实现（#441） |
 | `Now()` / `NewID(prefix)` / `RandIntN(n)` / `RandFloat64()` | 使用注入原语的便捷方法 |
 | `HTTPClient(service)` | 读取 `Context.Services[ServiceHTTPClient]` 注入的外部 HTTP 客户端（`HTTPClientProvider` / `func(string) *http.Client` / `*http.Client`），未配置返回 nil；用于 cassette 录制/回放边界（#441） |
+| `AITools` | `*plugin.AIToolRegistrar`（nil-safe）；`Register`/`Unregister`/`List` 向 `builtin/ai` 提供插件 AI 工具，随生命周期原子提交/回滚与清理（#435）；详见“插件 AI 工具提供者与命令工具” |
 
 ## 依赖生命周期
 
@@ -433,6 +434,133 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
 所有扩展注册属于当前 Setup/Activate/Reload 生命周期会话：`Setup`/`Activate`/`Reload` 成功后才原子替换当前生效集合；失败或超时丢弃暂存并关闭会话（迟到注册返回 `ErrExtensionClosed`），不留下指标/健康/检查/路由。Disable/Teardown 立即撤销全部注册；旧实例保存的 `Health` 句柄随后失效（返回 `ErrExtensionClosed`）。同实例 `Setup→Activate` 与幂等 `Reload` 保留健康句柄，替换实例的 `Reload` 轮换健康代次。
 
 完整可运行示例与测试见 `examples/plugins/opsstatus`（[源码](https://github.com/KomeiDiSanXian/remilia/tree/master/examples/plugins/opsstatus)，含指标、健康状态、doctor 检查、viewer/operator admin 路由及 httptest 验收）。
+
+## 插件 AI 工具提供者与命令工具（#435）
+
+内置/原生插件可在 `Setup`/`Activate`/`Reload` 中通过 `plugin.Context.AITools`
+（`*plugin.AIToolRegistrar`，nil-safe）注册/注销 AI 工具；`builtin/ai` 从同一账号 Host
+的 `Context.Services[plugin.ServiceAITools]`（`*ai.ToolHub`）读取并合并进 `/ai tools`、
+模型工具列表与工具循环。`Host.AITools()` 返回该目录用于诊断/嵌入测试；`HostConfig.AITools`
+或预先放入 `Services[plugin.ServiceAITools]` 的 `*ai.ToolHub` 可共享同一目录，否则 Host 自建。
+
+```go
+pctx.AITools.Register(ai.Tool{
+    Name:        "lookup",                 // 逻辑名；暴露名见下
+    Description: "查询本地能力",
+    Schema:      jsonx.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}`),
+    Permission:  "ai.tool.demo.lookup",    // 可为空（不额外检查）；仍受 tools.permissions 覆盖
+    RequiresApproval: false,               // true 时需交互审批
+    Timeout:          15 * time.Second,    // 0 使用 plugins.ai.tools.timeout（默认 30s，上限 5m）
+}, ai.ToolExecutorFunc(func(ctx context.Context, args jsonx.RawMessage) (string, error) {
+    return "结果", nil
+}))
+_ = pctx.AITools.Unregister("lookup")      // 幂等；不存在返回 nil
+```
+
+### 命名、冲突与生命周期
+
+- 暴露名确定性命名空间化为 `plugin_<sanitized-plugin>_<sanitized-name>`（非 `[A-Za-z0-9_-]`
+  字符替换为 `_`；长度仍需 `<=128`）；不同插件的同名逻辑工具不冲突。同一生命周期重复注册
+  同一逻辑名返回 `plugin.ErrExtensionDuplicate`（同时满足 `errors.Is(err, ai.ErrToolConflict)`）；
+  清洗后暴露名跨插件碰撞返回 `plugin.ErrExtensionConflict`/`ai.ErrToolConflict` 并保持旧工具。
+- 单插件最多同时暴露 `ai.MaxToolsPerOwner`（128）个工具；非法名称/schema/负超时/nil executor
+  在注册时拒绝（`ai.ErrInvalidTool`）。`ValidateTool` 与 `ai.Registry` 共用同一校验规则。
+- 注册先进入当前生命周期扩展会话；`Setup`/`Activate`/`Reload`（含原地 `Reload`）成功提交后
+  才原子发布到 Host 工具目录。失败/超时/取消关闭会话不留下孤儿工具；失败的 `Reload` 保留旧
+  工具集合，`Disable`/`Teardown`/`Stop` 立即移除工具并取消该插件进行中的工具调用（旧调用
+  即使忽略取消返回成功也返回 `ai.ErrToolNotFound`）。提交后仍可调用 `Register`/`Unregister`
+  原子更新当前插件集合；失败时回滚。工具定义返回快照副本，调用方修改 schema 不影响目录。
+- 删除后的工具调用、调用期间被移除/替换的旧代次结果都映射为模型安全的“工具不存在或已移除”
+  消息，不泄漏内部错误；插件卸载在途调用随 owner context 取消。
+
+### 工具执行边界（`builtin/ai`）
+
+- 合并优先级确定：内置/MCP/直接注册目录 > 插件工具目录 > 显式 opt-in 命令工具；同名冲突按该
+  顺序稳定解析。`plugins.ai.tools.allowed` 对插件工具与命令工具同样生效（空白名单=全部），
+  `plugins.ai.tools.permissions.<暴露名>` 覆盖权限串并同样在预检查/执行前校验；内置
+  `kb_search`（`ai.tool.kb.search`）与 MCP（`ai.tool.<server>.<tool>`）默认权限保持兼容。
+- 每次调用前检查工具权限（命令工具还先检查命令自身 `Permissions`），然后按
+  `tools.timeout`/`Tool.Timeout`（`(0,5m]`，默认 30s）创建有界 context，获取
+  `tools.max_concurrency`（默认 4，1..64）并发槽位，在独立 goroutine 中恢复 panic，并统一
+  写入 `Action=ai.tool` 审计（`Content`/`Meta.tool` 为脱敏截断工具名，`Meta.status` 与可选
+  `Meta.error` 为脱敏截断错误；**永不记录参数/提示词/密钥**）。失败返回模型安全消息（超时、
+  取消、拒绝、参数无效、已移除等），不崩溃引擎/对话循环；既有 `max_tool_rounds` 与单轮
+  8 次调用上限继续生效。handler 必须尊重 ctx；忽略 ctx 永久阻塞的第三方 handler 无法强杀，
+  会尽快返回超时/取消并保持调用 goroutine 有界（文档化限制）。
+
+### 显式 opt-in 的命令工具
+
+`command.Definition.Tool`（`*command.ToolSpec`）非 nil 时才暴露为 AI 工具；默认 nil，**绝不**
+自动暴露所有命令、管理命令或破坏性命令。`Definition.Flags []command.Argument` 可声明命名
+flag（与位置参数同名/重复/非法类型会被 `Definition.Validate()` 拒绝）。
+
+```go
+def := command.Definition{
+    Name:        "weather",
+    Permissions: []string{"command:weather"},
+    Arguments: []command.Argument{
+        {Name: "city", Type: command.ArgText, Required: true},
+        {Name: "days", Type: command.ArgInt, Default: "3", Min: ptr(1.0), Max: ptr(7.0)},
+        {Name: "unit", Type: command.ArgText, Default: "c", Choices: []string{"c", "f"}},
+    },
+    Flags: []command.Argument{{Name: "verbose", Type: command.ArgBool, Default: "false"}},
+    Tool: &command.ToolSpec{
+        Name:            "cmd_weather",       // 空=cmd_<sanitized-name>
+        Permission:      "ai.tool.cmd.weather", // 空=ai.tool.command.<name>
+        RequireApproval: false,
+    },
+}
+```
+
+- `Definition.ToolName()`/`ToolPermission()`/`ToolDescription()`/`ToolRequiresApproval()`/
+  `ToolTimeout()` 提供元数据；`ToolSchema()` 把位置参数/flag 映射为确定性 JSON Schema
+  （`text/user→string`、`int→integer`、`float→number`、`bool→boolean`、`duration→string
+  format=duration`；`Choices→enum`、`Default→default`、`Min/Max→minimum/maximum` 或
+  duration 的 `x-min-seconds/x-max-seconds`、文本长度 `minLength/maxLength`、
+  `Pattern→pattern`、`additionalProperties:false`；flag description 标注 `--name`）。
+- `Definition.BuildToolInvocation(raw)` 严格按 schema 解码 JSON 参数（拒绝未知字段、错误类型、
+  null、缺失必填参数/flag、Choices/Pattern/Min/Max 与 `Bind`/`BindFlags` 失败；缺省值与
+  类型零值补齐；错误不回显原始参数值供审计）；`Definition.BindFlags(inv)` 独立校验已声明
+  flags 并拒绝未声明 flag。
+- `engine.Engine.CommandTools(kind)`/`CommandTool(kind,name)` 返回显式 opt-in 命令元数据与
+  `Permissions`；停用分组/过期 matcher 不出现，不同命令定义声明相同暴露名由 `Engine.Validate()`
+  报冲突且选择顺序确定（优先精确 kind、定义名、matcher ID、注册顺序）。
+- `Engine.InvokeCommandTool(ctx, kind, ev, name, inv, emitter)` 在 handler 前再次校验命令权限
+  （满足任一 `Permissions`；无 Authorizer 时 fail closed）与 `Bind`/`BindFlags`，用独立
+  `engine.Context` 提供本次结构化 `Invocation`，效果写入传入 emitter（不触达平台），panic
+  转为不含堆栈的错误。`builtin/ai` 在执行前同时校验工具权限与命令权限，因此仅持有工具权限
+  无法提权执行管理员命令，仅持有命令权限也无法绕过工具权限；撤销任一权限后下一次调用/审批
+  点击立即拒绝。
+
+### 敏感工具审批（interaction tokens）
+
+- `ai.Tool.RequiresApproval` 或命令 `ToolSpec.RequireApproval` 为 true 时，权限检查通过后不执行
+  handler，而是通过 `engine.Context.OnInteractionChoice` 在既有 `interaction` 状态命名空间
+  注册两个单次 token（“批准”/“拒绝”），绑定当前用户与会话、TTL 由
+  `plugins.ai.tools.approval.ttl` 配置（默认 5m，`(0,1h]`），并发送带按钮的审批消息（标题
+  与描述脱敏，不包含工具参数）。初始工具调用返回模型安全的待审批结果并审计
+  `approval_pending`。
+- 点击批准时 interaction Router 校验 TTL/用户/会话/单次消费；AI 插件重新解析工具、重新检查
+  工具与命令权限，再经同一超时/并发/panic/审计管道执行，结果单独回复到会话并写入审计
+  `ok`/`denied`/`error`。点击拒绝不执行 handler 并审计 `approval_denied`；过期
+  `approval_expired`、错用户 `approval_wrong_user`、错会话 `approval_wrong_chat`、重放
+  `approval_replayed`、取消 `approval_cancelled` 均不执行 handler 且写入 `ai.tool` 审计，
+  无权限/已移除返回模型安全消息。
+- 参数只保存在进程内待审批请求中（不写 state/spool/审计/日志，终态/取消即清空）；仅交互 token
+  记录持久化在 `interaction` namespace（payload 为 `approve`/`deny`，不含参数），**不新增账号
+  数据格式**。进程重启/插件 reload 后旧 token 记录仍在但进程内 handler 已丢失：点击安全拒绝
+  且不执行旧 handler，过期后仍拒绝。`/ai stop` 取消当前 chat 待审批并审计；`Disable`/`Close`
+  取消全部待审批并审计；待审批 token 数与墓碑数均有上限。
+- **非交互回退策略**：无 `interactions` 服务/无 emitter/令牌创建或提示发送失败时固定 fail
+  closed 拒绝执行并审计 `approval_unavailable`；配置 `tools.approval.fallback` 仅接受
+  `deny`（其他值配置校验失败），不提供静默放行。审批是同步工具循环的带外确认，不阻塞事件
+  处理，也不持久化自动续跑原对话轮次。
+
+### 范围限制
+
+外部 WASM 插件工具注册尚未支持：需要 `#424` 能力宿主 ABI 扩展，当前不改变 WASM ABI；WASM
+插件仍不能调用 `Context.AITools`。完整示例与测试见 `examples/plugins/aitools`（插件工具
+`plugin_aitools_lookup` 与显式 opt-in 命令工具 `cmd_example`）。
 
 ## 相关
 

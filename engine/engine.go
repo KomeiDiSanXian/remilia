@@ -536,10 +536,14 @@ func sameAuthorizer(a, b Authorizer) bool {
 	return va.Interface() == vb.Interface()
 }
 
-// Validate 返回注册阶段记录的定义错误。
+// Validate 返回注册阶段记录的定义错误与命令工具暴露名冲突（#435）。
 func (e *Engine) Validate() error {
 	cur := e.state.Load().(*engineState)
-	return errors.Join(cur.errs...)
+	errs := append([]error(nil), cur.errs...)
+	if err := e.validateCommandToolConflicts(cur); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // SetRegistrationGroup 设置后续 matcher 的默认分组（由插件 Host 在 Setup 期间调用）。
