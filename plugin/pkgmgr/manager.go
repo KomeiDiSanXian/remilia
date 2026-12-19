@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -734,9 +735,7 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 		ce.Capabilities = append([]string(nil), cfgEntry.Capabilities...)
 		if len(cfgEntry.Extra) > 0 {
 			ce.Extra = make(map[string]any, len(cfgEntry.Extra))
-			for k, v := range cfgEntry.Extra {
-				ce.Extra[k] = v
-			}
+			maps.Copy(ce.Extra, cfgEntry.Extra)
 		}
 		snap.ConfigEntry = &ce
 		snap.ConfigPresent = true

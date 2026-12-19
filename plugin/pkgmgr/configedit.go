@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -48,9 +49,7 @@ func (e ExternalPlugin) Normalize() ExternalPlugin {
 	}
 	if len(out.Extra) > 0 {
 		out.Extra = make(map[string]any, len(out.Extra))
-		for k, v := range e.Extra {
-			out.Extra[k] = v
-		}
+		maps.Copy(out.Extra, e.Extra)
 	}
 	return out
 }
