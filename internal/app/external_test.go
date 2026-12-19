@@ -258,6 +258,32 @@ external_plugins:
 	}
 }
 
+func TestExternalPluginsConfigRejectsInvalidNames609(t *testing.T) {
+	invalid := []string{"../evil", "foo/bar", `foo\bar`, "foo:bar", ".hidden", "-bad", "_bad", "foo..bar", "trust", "registry"}
+	for _, name := range invalid {
+		t.Run(name, func(t *testing.T) {
+			body := externalConfigBase + `
+external_plugins:
+  - name: "` + strings.ReplaceAll(name, `\`, `\\`) + `"
+    path: ./a.wasm
+`
+			if _, err := ParseConfig([]byte(body)); err == nil {
+				t.Fatalf("ParseConfig accepted external plugin name %q", name)
+			}
+		})
+	}
+	for _, name := range []string{"echo", "echo-demo", "echo.demo", "echo_demo2", "A1"} {
+		body := externalConfigBase + `
+external_plugins:
+  - name: ` + name + `
+    path: ./a.wasm
+`
+		if _, err := ParseConfig([]byte(body)); err != nil {
+			t.Fatalf("ParseConfig rejected valid external plugin name %q: %v", name, err)
+		}
+	}
+}
+
 func TestExternalScopeDefaultsToAccount(t *testing.T) {
 	if got := externalScope(""); got != plugin.ScopeAccount {
 		t.Fatalf("externalScope(\"\") = %q, want account", got)

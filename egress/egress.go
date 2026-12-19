@@ -772,16 +772,41 @@ func (d *Dispatcher) UpdateSecrets(cfg Config) error {
 		return errors.New("egress: unsupported secret hot reload: non-secret egress configuration changed")
 	}
 	updaters := make([]interface{ UpdateSecret(string) error }, len(next.Subscriptions))
+	previousSecrets := make([]string, len(next.Subscriptions))
 	for i, sub := range next.Subscriptions {
+		if strings.TrimSpace(sub.Secret) == "" {
+			return fmt.Errorf("egress: subscription %q: secret is required", sub.Name)
+		}
 		updater, ok := d.subs[i].sink.(interface{ UpdateSecret(string) error })
 		if !ok {
 			return fmt.Errorf("egress: subscription %q sink does not support secret hot reload", sub.Name)
 		}
 		updaters[i] = updater
+		if i < len(d.cfg.Subscriptions) {
+			previousSecrets[i] = d.cfg.Subscriptions[i].Secret
+		}
 	}
 	for i, sub := range next.Subscriptions {
 		if err := updaters[i].UpdateSecret(sub.Secret); err != nil {
+			// 已更新的 sink 必须恢复旧密钥，避免被拒绝的配置留下部分轮换（#607）。
+			var rollbackErrs []error
+			for j := i; j >= 0; j-- {
+				if previousSecrets[j] == "" {
+					continue
+				}
+				if rbErr := updaters[j].UpdateSecret(previousSecrets[j]); rbErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback subscription %q: %w", next.Subscriptions[j].Name, rbErr))
+				}
+			}
+			if len(rollbackErrs) > 0 {
+				return errors.Join(fmt.Errorf("egress: subscription %q: %w", sub.Name, err), errors.Join(rollbackErrs...))
+			}
 			return fmt.Errorf("egress: subscription %q: %w", sub.Name, err)
+		}
+	}
+	for i, sub := range next.Subscriptions {
+		if i < len(d.cfg.Subscriptions) {
+			d.cfg.Subscriptions[i].Secret = sub.Secret
 		}
 	}
 	return nil

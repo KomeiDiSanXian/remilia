@@ -31,6 +31,16 @@ func (s *session) checkCredentials(ctx context.Context) Check {
 	if len(accounts) == 0 {
 		return skipCheck("no accounts configured")
 	}
+	if s.in.SecretResolveErr != nil {
+		check := failCheck("platform credentials were not probed: external secret resolution failed: %v", s.in.SecretResolveErr)
+		check.Hint = "fix the secret provider/reference reported by the secrets check; no platform request was sent"
+		check.Details = map[string]any{
+			"mode":              "online",
+			"resolution_failed": true,
+			"error":             s.in.SecretResolveErr.Error(),
+		}
+		return check
+	}
 
 	entries := make([]any, 0, len(accounts))
 	var passed, failed, skipped int

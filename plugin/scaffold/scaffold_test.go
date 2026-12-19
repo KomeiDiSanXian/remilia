@@ -166,6 +166,15 @@ func TestGenerateValidatesOptionsAndExistingDirectory(t *testing.T) {
 	}{
 		{name: "empty name", opts: scaffold.Options{}, want: "name is required"},
 		{name: "bad name", opts: scaffold.Options{Name: "Bad Name"}, want: "invalid plugin name"},
+		{name: "traversal", opts: scaffold.Options{Name: "../evil"}, want: "invalid plugin name"},
+		{name: "slash", opts: scaffold.Options{Name: "foo/bar"}, want: "invalid plugin name"},
+		{name: "backslash", opts: scaffold.Options{Name: `foo\bar`}, want: "invalid plugin name"},
+		{name: "colon", opts: scaffold.Options{Name: "foo:bar"}, want: "invalid plugin name"},
+		{name: "dotdot", opts: scaffold.Options{Name: "foo..bar"}, want: "invalid plugin name"},
+		{name: "leading dot", opts: scaffold.Options{Name: ".hidden"}, want: "invalid plugin name"},
+		{name: "leading dash", opts: scaffold.Options{Name: "-bad"}, want: "invalid plugin name"},
+		{name: "leading underscore", opts: scaffold.Options{Name: "_bad"}, want: "invalid plugin name"},
+		{name: "too long", opts: scaffold.Options{Name: strings.Repeat("a", plugin.MaxPluginNameLength+1)}, want: "invalid plugin name"},
 		{name: "reserved", opts: scaffold.Options{Name: "trust"}, want: "reserved"},
 		{name: "bad version", opts: scaffold.Options{Name: "echo", Version: "v1.0.0"}, want: "invalid version"},
 		{name: "bad scope", opts: scaffold.Options{Name: "echo", Scope: "global"}, want: "invalid scope"},
@@ -187,6 +196,9 @@ func TestGenerateValidatesOptionsAndExistingDirectory(t *testing.T) {
 	}
 	if _, err := scaffold.Generate(dir, scaffold.Options{Name: "echo", Force: true}); err != nil {
 		t.Fatalf("Generate force: %v", err)
+	}
+	if opts, err := scaffold.NormalizeOptions(scaffold.Options{Name: "echo-demo.v2_1"}); err != nil || opts.Name != "echo-demo.v2_1" {
+		t.Fatalf("NormalizeOptions valid shared identifier = (%+v, %v)", opts, err)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "user.txt")); err != nil || string(data) != "keep" {
 		t.Fatalf("force overwrote unrelated user file: %q, %v", data, err)

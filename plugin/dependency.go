@@ -197,8 +197,6 @@ func (c Constraint) match(v Version) bool {
 
 const (
 	depVersionSeps = "@"
-	// dependencyNameChars 允许的插件名字符（与 builtin 命名习惯一致）。
-	dependencyNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
 )
 
 // Dependency 是插件依赖声明：插件名 + 可选版本约束。
@@ -257,10 +255,8 @@ func ParseDependency(spec string) (Dependency, error) {
 }
 
 func validateDependencyName(name string) error {
-	for _, r := range name {
-		if !strings.ContainsRune(dependencyNameChars, r) {
-			return fmt.Errorf("plugin: dependency name %q contains invalid character %q", name, r)
-		}
+	if err := ValidatePluginName(name); err != nil {
+		return fmt.Errorf("plugin: dependency name %q: %w", name, err)
 	}
 	return nil
 }

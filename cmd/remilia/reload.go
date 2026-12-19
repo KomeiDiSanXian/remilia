@@ -34,8 +34,11 @@ type reloadOptions struct {
 	Initial *Config
 	// Apply 应用可热加载子集（当前只有 logging.*）。失败时整份配置被拒绝。
 	Apply func(*Config) error
+	// ApplyWithRollback 可选：与 Apply 二选一，设置时优先。返回的 rollback
+	// 用于后续 ApplyConfig 失败时恢复 Apply 已产生的运行时副作用（#607）。
+	ApplyWithRollback func(previous, next *Config) (rollback func() error, err error)
 	// ApplyConfig 可选；在所有热加载子集应用后执行额外的密钥/egress 轮换应用
-	//（#429）。失败时整份配置被拒绝（已替换的内存配置保持 previous）。
+	//（#429）。失败时整份配置被拒绝（运行期状态回滚到 previous）。
 	ApplyConfig func(previous, next *Config) error
 	// Validate 是启动路径附加的校验（例如 plugins.* 必须匹配已注册 manifest）。
 	// 为空时只使用 ParseConfig 的 schema 校验。
@@ -63,20 +66,21 @@ type reloadOptions struct {
 //   - 应用阶段只改 logging.*，不重启 runtime、不丢弃事件；
 //   - 重启专属字段变化时接受配置但记录 restart_required，由 /healthz 暴露。
 type configReloader struct {
-	enabled       bool
-	path          string
-	interval      time.Duration
-	debounce      time.Duration
-	parse         func([]byte) (*Config, error)
-	apply         func(*Config) error
-	applyConfig   func(previous, next *Config) error
-	validate      func(*Config) error
-	writeValidate func(*Config) error
-	writeOps      *app.ConfigWriteOps
-	readFile      func(string) ([]byte, error)
-	newTicker     func(time.Duration) (<-chan time.Time, func())
-	waitDebounce  func(ctx context.Context, d time.Duration) bool
-	logger        *slog.Logger
+	enabled           bool
+	path              string
+	interval          time.Duration
+	debounce          time.Duration
+	parse             func([]byte) (*Config, error)
+	apply             func(*Config) error
+	applyWithRollback func(previous, next *Config) (func() error, error)
+	applyConfig       func(previous, next *Config) error
+	validate          func(*Config) error
+	writeValidate     func(*Config) error
+	writeOps          *app.ConfigWriteOps
+	readFile          func(string) ([]byte, error)
+	newTicker         func(time.Duration) (<-chan time.Time, func())
+	waitDebounce      func(ctx context.Context, d time.Duration) bool
+	logger            *slog.Logger
 
 	// applyMu 串行化 Reload，保证解析/应用/记录是一个整体。
 	applyMu sync.Mutex
@@ -124,21 +128,22 @@ func newConfigReloader(opts reloadOptions) (*configReloader, error) {
 		}
 	}
 	r := &configReloader{
-		enabled:       opts.Enabled,
-		path:          opts.Path,
-		interval:      opts.Interval,
-		debounce:      opts.Debounce,
-		parse:         opts.Parse,
-		apply:         opts.Apply,
-		applyConfig:   opts.ApplyConfig,
-		validate:      opts.Validate,
-		writeValidate: opts.WriteValidate,
-		writeOps:      opts.WriteOps,
-		readFile:      opts.ReadFile,
-		newTicker:     newTicker,
-		waitDebounce:  opts.WaitDebounce,
-		logger:        opts.Logger,
-		current:       opts.Initial,
+		enabled:           opts.Enabled,
+		path:              opts.Path,
+		interval:          opts.Interval,
+		debounce:          opts.Debounce,
+		parse:             opts.Parse,
+		apply:             opts.Apply,
+		applyWithRollback: opts.ApplyWithRollback,
+		applyConfig:       opts.ApplyConfig,
+		validate:          opts.Validate,
+		writeValidate:     opts.WriteValidate,
+		writeOps:          opts.WriteOps,
+		readFile:          opts.ReadFile,
+		newTicker:         newTicker,
+		waitDebounce:      opts.WaitDebounce,
+		logger:            opts.Logger,
+		current:           opts.Initial,
 	}
 	if r.enabled {
 		r.seed()
@@ -362,22 +367,65 @@ func (r *configReloader) reloadLocked(raw []byte) error {
 			return err
 		}
 	}
-	if err := r.apply(next); err != nil {
+	rollback, err := r.applyRuntime(previous, next)
+	if err != nil {
 		err = r.redactErr(err, previous, next)
 		err = fmt.Errorf("config: apply: %w", err)
 		r.reject(raw, err)
 		return err
 	}
 	if r.applyConfig != nil {
-		if err := r.applyConfig(previous, next); err != nil {
+		if applyErr := r.applyConfig(previous, next); applyErr != nil {
+			err := fmt.Errorf("config: apply secrets: %w", applyErr)
+			if rbErr := runRollback(rollback); rbErr != nil {
+				err = fmt.Errorf("config: apply secrets: %w (rollback failed: %v)", applyErr, rbErr)
+			}
 			err = r.redactErr(err, previous, next)
-			err = fmt.Errorf("config: apply secrets: %w", err)
 			r.reject(raw, err)
 			return err
 		}
 	}
 	r.accept(raw, next, restartOnlyChanges(previous, next), app.RestartRequiredDiagnostics(previous, next))
 	return nil
+}
+
+// applyRuntime 执行 Apply 阶段并返回幂等回滚函数；ApplyWithRollback 优先于
+// 旧 Apply 选项（#607）。
+func (r *configReloader) applyRuntime(previous, next *Config) (func() error, error) {
+	if r.applyWithRollback != nil {
+		rollback, err := r.applyWithRollback(previous, next)
+		if err != nil {
+			return nil, err
+		}
+		if rollback == nil {
+			return func() error { return nil }, nil
+		}
+		return rollback, nil
+	}
+	if r.apply != nil {
+		if err := r.apply(next); err != nil {
+			return nil, err
+		}
+		// 兼容旧 Apply 回调：ApplyConfig 失败时重新应用 previous 配置以恢复
+		// 可逆的运行时状态（#607）；新代码应使用 ApplyWithRollback 精确回滚。
+		if previous == nil {
+			return func() error { return nil }, nil
+		}
+		return func() error {
+			if err := r.apply(previous); err != nil {
+				return fmt.Errorf("restore previous config: %w", err)
+			}
+			return nil
+		}, nil
+	}
+	return func() error { return nil }, nil
+}
+
+func runRollback(rollback func() error) error {
+	if rollback == nil {
+		return nil
+	}
+	return rollback()
 }
 
 func (r *configReloader) redactErr(err error, configs ...*Config) error {

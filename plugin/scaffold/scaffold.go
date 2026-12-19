@@ -52,31 +52,17 @@ type Result struct {
 	Files []string
 }
 
-func validPluginName(name string) bool {
-	if len(name) == 0 || len(name) > 63 || name[0] < 'a' || name[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(name); i++ {
-		c := name[i]
-		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
 // NormalizeOptions 校验并归一化生成选项。
 func NormalizeOptions(opts Options) (Options, error) {
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {
 		return Options{}, errors.New("scaffold: plugin name is required")
 	}
-	if !validPluginName(name) {
-		return Options{}, fmt.Errorf("scaffold: invalid plugin name %q (want lowercase [a-z][a-z0-9_-]*, max 63 chars)", opts.Name)
-	}
-	if name == "trust" || name == "registry" {
-		return Options{}, fmt.Errorf("scaffold: plugin name %q is reserved", name)
+	if err := plugin.ValidatePluginName(name); err != nil {
+		if strings.Contains(err.Error(), "reserved") {
+			return Options{}, fmt.Errorf("scaffold: plugin name %q is reserved: %w", name, err)
+		}
+		return Options{}, fmt.Errorf("scaffold: invalid plugin name %q (want 1-%d chars: letter/digit first, then letters/digits/_/./-, no \"..\"): %w", opts.Name, plugin.MaxPluginNameLength, err)
 	}
 	version := strings.TrimSpace(opts.Version)
 	if version == "" {

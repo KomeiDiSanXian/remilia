@@ -42,6 +42,9 @@ func (c *Config) RegisterExternalPlugins(registry *plugin.Registry, logger *slog
 		if name == "" || path == "" {
 			return fmt.Errorf("config: external_plugins[%d] requires name and path", i)
 		}
+		if err := plugin.ValidatePluginName(name); err != nil {
+			return fmt.Errorf("config: external_plugins[%d]: invalid plugin name %q: %w", i, name, err)
+		}
 		if _, err := os.Stat(path); err != nil {
 			return fmt.Errorf("config: external plugin %q: wasm module %s is not readable: %w (build the module or fix external_plugins[].path)", name, path, err)
 		}
@@ -168,8 +171,8 @@ func (c *Config) validateExternalPlugins() error {
 		if strings.TrimSpace(ep.Path) == "" {
 			return fmt.Errorf("config: external_plugins[%d] (%s): path is required", i, name)
 		}
-		if name == "trust" || name == "registry" {
-			return fmt.Errorf("config: external_plugins[%d]: %q is reserved for plugins.%s", i, name, name)
+		if err := plugin.ValidatePluginName(name); err != nil {
+			return fmt.Errorf("config: external_plugins[%d]: invalid plugin name %q: %w", i, name, err)
 		}
 		if _, dup := seen[name]; dup {
 			return fmt.Errorf("config: external_plugins[%d]: duplicate plugin name %q", i, name)
