@@ -80,8 +80,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | telegram | polling | mute, kick | — | webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick；MediaDownload 通过 getFile 解析 file_id 后下载（50MiB 上限，错误脱敏 bot token）。 |
 | telegram | webhook | mute, kick | — | webhook 模式的能力声明与 polling 相同，差别只在入站传输；Mute/Kick 仍为保守未声明；MediaDownload 与 polling 相同。 |
 | terminal | stdin | — | — | 本地调试终端：只有文本发送，没有平台管理接口；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
-| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 response_url ticket，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密。 |
-| wechat | ws | — | passive_window: 被动回复窗口（1 小时）是平台文档定义，mock 只能验证 ticket 存在，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）。 |
+| wechat | webhook | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；webhook 入站立即返回 HTTP 200，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | webhook 模式只有被动回复：必须带入站回调的 response_url 才能发送，且不声明 MediaUpload/Stream；MediaDownload 仍支持入站 URL + aeskey 解密；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。 |
+| wechat | ws | — | passive_window: 被动回复窗口（1 小时/1 条）是平台文档定义，mock 只能验证 ticket 存在与组合编码拒绝，无法验证平台侧过期<br>ack_deadline: 企业微信要求 5 秒内响应；长连接入站已回帧，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等 | 只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。 |
 
 ## 一致性断言
 

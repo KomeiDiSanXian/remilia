@@ -47,10 +47,10 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | Satori | ws / webhook | 文本/图片/音频/视频/文件/@/@全体/引用/按钮；编辑/撤回/回应；角色/proxy/meta/internal；入站媒体经 proxy 下载（30 MiB 上限，Bearer 鉴权） | 群管理、群信息、用户资料、历史、主动推送、RoleManager、ProxyFetcher、MediaDownloader、MetaProvider、InternalCaller、CursorCommitter |
 | Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体；编辑/撤回/回应；Buttons/Embeds/Ephemeral；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
 | QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、MaterialManager；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
-| 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复；两种模式都支持入站媒体下载 + `aeskey` 解密（20 MiB 上限） | 主动推送、SessionNotifier、MediaDownloader；无群成员管理 |
+| 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复；两种模式都支持入站媒体下载 + `aeskey` 解密（20 MiB 上限）；一个被动 ticket 至多一帧，媒体与文本/按钮组合在发送前返回 typed `ErrNotSupported`（#542） | 主动推送、SessionNotifier、MediaDownloader；无群成员管理 |
 | Terminal | stdin | 文本；不支持入站媒体下载 | 无 |
 
-> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传/Stream（但支持入站媒体下载/解密）；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。入站媒体下载/解密的缓存集成、安全策略与限制见 [媒体缓存](../04-operations/MEDIA_CACHE.md)。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
+> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传/Stream（但支持入站媒体下载/解密）；企业微信一个被动回复 ticket 最多发送一帧，媒体与文本/按钮组合无法合入单条消息时在发送前返回 typed `ErrNotSupported`（#542），不会先发媒体再发第二帧；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。入站媒体下载/解密的缓存集成、安全策略与限制见 [媒体缓存](../04-operations/MEDIA_CACHE.md)。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
 
 ## 能力探测与一致性
 
