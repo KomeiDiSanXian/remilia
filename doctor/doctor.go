@@ -131,6 +131,8 @@ type Config struct {
 	// Secrets 是调用方投影的额外敏感值（如连接器 secret/凭据头值），报告输出前统一脱敏。
 	Secrets  []string
 	Accounts []Account
+	// Media 是媒体缓存后端快照（#432）。
+	Media MediaConfig
 }
 
 // PluginPackage 是外部插件安装健康条目（#427）。
@@ -363,6 +365,7 @@ func (s *session) checks() []checkSpec {
 		{"lease-backend", s.checkLease},
 		{"spool", s.checkSpool},
 		{"outbox", s.checkOutbox},
+		{"media-backend", s.checkMediaBackend},
 		{"admin", s.checkAdmin},
 		{"platform-credentials", s.checkCredentials},
 		{"plugins", s.checkPlugins},
@@ -486,9 +489,18 @@ func collectSecrets(cfg *Config) []string {
 		cfg.Admin.Token,
 	}
 	secrets = append(secrets, cfg.Secrets...)
+
 	for _, pluginCfg := range cfg.Plugins {
 		secrets = append(secrets, plugin.ConfigSecrets(pluginCfg)...)
 	}
+
+	secrets = append(secrets,
+		cfg.Media.ObjectStore.AccessKey,
+		cfg.Media.ObjectStore.SecretKey,
+		cfg.Media.ObjectStore.SessionToken,
+		cfg.Media.ObjectStore.Endpoint,
+	)
+
 	for _, a := range cfg.Accounts {
 		secrets = append(secrets,
 			a.Telegram.Token,
@@ -523,7 +535,7 @@ var (
 	reURLUserInfo = regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`)
 	reTelegramBot = regexp.MustCompile(`bot[0-9]+:[A-Za-z0-9_-]{10,}`)
 	// reSecretLine 匹配配置中的敏感键，用于配置解析失败时的兜底脱敏。
-	reSecretLine = regexp.MustCompile(`(?i)^\s*-?\s*[a-z0-9_]*(token|secret|password|passwd|aes_key|private_key)\s*:\s*(.+)$`)
+	reSecretLine = regexp.MustCompile(`(?i)^\s*-?\s*[a-z0-9_]*(token|secret|password|passwd|aes_key|private_key|access_key|api_key|credential)\s*:\s*(.+)$`)
 )
 
 // scanSecretValues 从原始配置文件中提取敏感键的值（含环境变量展开后的值）。

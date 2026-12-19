@@ -106,7 +106,7 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 		if err != nil {
 			return "", err
 		}
-		if value, ok := u.cachedValue(platform, account, normalized); ok {
+		if value, ok := u.cachedValue(ctx, platform, account, normalized); ok {
 			return value, nil
 		}
 	}
@@ -114,7 +114,7 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 	if err != nil {
 		return "", err
 	}
-	if value, ok := u.cachedValue(platform, account, hash); ok {
+	if value, ok := u.cachedValue(ctx, platform, account, hash); ok {
 		return value, nil
 	}
 	if data == nil && u.Store != nil {
@@ -142,17 +142,17 @@ func (u *Uploader) Upload(ctx context.Context, platform, account string, m trans
 	}
 	if u.Cache != nil {
 		// 缓存写失败只影响下次是否重复上传，不影响本次发送。
-		_ = u.Cache.Remember(platform, account, hash, out)
+		_ = u.Cache.RememberContext(ctx, platform, account, hash, out)
 	}
 	return out, nil
 }
 
 // cachedValue 查询上传缓存中可直接发送的 media_id/URL；哈希非法或未命中返回 false。
-func (u *Uploader) cachedValue(platform, account, hash string) (string, bool) {
+func (u *Uploader) cachedValue(ctx context.Context, platform, account, hash string) (string, bool) {
 	if u == nil || u.Cache == nil || hash == "" {
 		return "", false
 	}
-	entry, ok := u.Cache.Lookup(platform, account, hash)
+	entry, ok := u.Cache.LookupContext(ctx, platform, account, hash)
 	if !ok {
 		return "", false
 	}

@@ -283,10 +283,13 @@ state:
   # dir: data/v2/state         # file 后端默认按账号 state_dir
   # addr: 127.0.0.1:6379    # redis 后端；process 模式空值回退 spool/lease，node 模式复用 spool.addr 且必须是共享地址
 
-# 内容寻址媒体缓存（#238）；dir 为空时关闭，媒体路径与 v2 既有行为一致。
-# 布局、淘汰规则与隐私说明见 docs/04-operations/MEDIA_CACHE.md。
+# 内容寻址媒体缓存（#238 / 对象存储 #432）。
+# backend=local（默认）需要 dir；backend=object 使用共享 S3 兼容对象存储（S3-compatible HTTP API），
+# 本地 dir 可留空且不会自动迁移旧文件。未启用时媒体路径与 v2 既有行为一致。
+# 布局、淘汰/GC 规则、多节点与安全说明见 docs/04-operations/MEDIA_CACHE.md。
 # media:
-#   dir: data/v2/media            # 对象位于 <dir>/ab/cd/<sha256>，索引为 <dir>/index.json
+#   backend: local                # local（默认）| object
+#   dir: data/v2/media            # local：对象在 <dir>/ab/cd/<sha256>，索引 <dir>/index.json
 #   max_bytes: 268435456          # 总字节上限，0 使用默认 256MiB；超限按 LRU 淘汰
 #   max_entries: 10000            # 条目上限，0 使用默认 10000；超限按 LRU 淘汰
 #   ttl: 168h                     # 对象保留时间，0 使用默认 7 天；GC 会删除过期项
@@ -294,6 +297,21 @@ state:
 #                                 # 内容对象被淘汰后，upload_ttl 内仍可直接复用上传结果
 #   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
 #   encrypt_key: ""               # 可选 AES-GCM 密钥（base64/hex，解码后 16/24/32 字节）
+#   # 仅 backend=object 时生效：
+#   object_store:
+#     endpoint: "https://s3.example.com"   # 必须 https；仅回环或 allow_insecure_http 允许 http
+#     bucket: "remilia-media"
+#     region: "us-east-1"
+#     prefix: "remilia-media"              # bucket 内 key 前缀；默认 remilia-media/
+#     access_key: "${MEDIA_S3_ACCESS_KEY}" # 支持 ${ENV} 展开；或 access_key_file（互斥）
+#     secret_key: "${MEDIA_S3_SECRET_KEY}" # 支持 ${ENV} 展开；或 secret_key_file（互斥）
+#     # session_token: "${MEDIA_S3_SESSION_TOKEN}" # 可选；或 session_token_file
+#     virtual_host: false                  # 默认 path-style；true 使用 bucket.host 虚拟主机
+#     allow_insecure_http: false           # 显式允许非回环 http（默认拒绝；回环 http 允许）
+#     timeout: 30s                         # 单次请求超时
+#     max_retries: 3                       # 5xx/429/网络错误重试次数（0 表示不重试）
+#     retry_backoff: 200ms                 # 指数退避初始值
+#     max_backoff: 5s                      # 退避上限
 
 # 跨平台身份图（#234，opt-in）。默认关闭：/link 不注册，权限/警告继续按
 # 账号 + 平台 UID 存储。启用后同一租户下所有账号共享身份图，/link 关联码

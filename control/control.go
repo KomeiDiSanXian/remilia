@@ -92,6 +92,8 @@ type Config struct {
 	Reload func() ReloadStatus
 	// MediaStats 可选；非 nil 时暴露 media cache 容量/命中指标（#238）。
 	MediaStats func() media.Stats
+	// MediaHealth 可选；非 nil 时 /healthz 与 /api/v1/media 暴露媒体后端健康状态（#432）。
+	MediaHealth func(context.Context) error
 	// EgressStats 可选；非 nil 时暴露出口订阅投递/失败/丢弃/队列/DLQ 指标（#237）。
 	EgressStats func() []egress.SubscriptionStats
 	// ConnectorStats 可选；非 nil 时暴露账号连接器状态指标与 GET /api/v1/connectors（#439）。
@@ -228,6 +230,7 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/v1/leases", s.handleLeases)
 	mux.HandleFunc("GET /api/v1/shards", s.handleShards)
+	mux.HandleFunc("GET /api/v1/media", s.handleMedia)
 	if cfg.ConnectorStats != nil {
 		mux.HandleFunc("GET /api/v1/connectors", s.handleConnectors)
 	}
@@ -406,7 +409,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	resp := healthResponse{
 		Status:              "ok",
 		Node:                s.cfg.Node,
@@ -419,6 +422,57 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if s.cfg.Reload != nil {
 		status := s.cfg.Reload()
 		resp.ConfigReload = &status
+	}
+	if s.cfg.MediaStats != nil || s.cfg.MediaHealth != nil {
+		mediaState := &mediaHealthStatus{Enabled: true, Healthy: true}
+		if s.cfg.MediaStats != nil {
+			stats := s.cfg.MediaStats()
+			mediaState.Backend = stats.Backend
+			if mediaState.Backend == "" {
+				mediaState.Backend = "local"
+			}
+		}
+		if s.cfg.MediaHealth != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			err := s.cfg.MediaHealth(ctx)
+			cancel()
+			if err != nil {
+				mediaState.Healthy = false
+				mediaState.Error = err.Error()
+			}
+		}
+		resp.Media = mediaState
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleMedia 返回媒体缓存容量/命中/错误/GC 统计与后端健康状态（#432）。
+// 媒体缓存是辅助能力：后端不可用时仍返回 200，由 health=error 表达降级。
+func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
+	resp := mediaResponse{
+		Node:        s.cfg.Node,
+		Enabled:     s.cfg.MediaStats != nil || s.cfg.MediaHealth != nil,
+		Health:      "disabled",
+		GeneratedAt: time.Now().UTC(),
+	}
+	if s.cfg.MediaStats != nil {
+		resp.Stats = s.cfg.MediaStats()
+		resp.Backend = resp.Stats.Backend
+		if resp.Backend == "" {
+			resp.Backend = "local"
+		}
+		resp.Health = "ok"
+	}
+	if s.cfg.MediaHealth != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		err := s.cfg.MediaHealth(ctx)
+		cancel()
+		if err != nil {
+			resp.Health = "error"
+			resp.Error = err.Error()
+		} else if resp.Health == "disabled" {
+			resp.Health = "ok"
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -642,14 +696,34 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 }
 
 type healthResponse struct {
-	Status              string        `json:"status"`
-	Node                string        `json:"node"`
-	Version             string        `json:"version,omitempty"`
-	DistributionVersion string        `json:"distribution_version,omitempty"`
-	FrameworkVersion    string        `json:"framework_version,omitempty"`
-	Commit              string        `json:"commit,omitempty"`
-	UptimeSeconds       float64       `json:"uptime_seconds"`
-	ConfigReload        *ReloadStatus `json:"config_reload,omitempty"`
+	Status              string             `json:"status"`
+	Node                string             `json:"node"`
+	Version             string             `json:"version,omitempty"`
+	DistributionVersion string             `json:"distribution_version,omitempty"`
+	FrameworkVersion    string             `json:"framework_version,omitempty"`
+	Commit              string             `json:"commit,omitempty"`
+	UptimeSeconds       float64            `json:"uptime_seconds"`
+	ConfigReload        *ReloadStatus      `json:"config_reload,omitempty"`
+	Media               *mediaHealthStatus `json:"media,omitempty"`
+}
+
+// mediaHealthStatus 是 /healthz 中的媒体后端健康摘要（#432）。
+type mediaHealthStatus struct {
+	Enabled bool   `json:"enabled"`
+	Backend string `json:"backend,omitempty"`
+	Healthy bool   `json:"healthy"`
+	Error   string `json:"error,omitempty"`
+}
+
+// mediaResponse 是 GET /api/v1/media 的统计响应（#432）。
+type mediaResponse struct {
+	Node        string      `json:"node"`
+	Enabled     bool        `json:"enabled"`
+	Backend     string      `json:"backend,omitempty"`
+	Health      string      `json:"health"`
+	Error       string      `json:"error,omitempty"`
+	Stats       media.Stats `json:"stats"`
+	GeneratedAt time.Time   `json:"generated_at"`
 }
 
 // ReloadStatus 是配置热加载的最近状态，写入 /healthz 的 config_reload 字段。

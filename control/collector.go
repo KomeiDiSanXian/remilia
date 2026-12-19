@@ -330,6 +330,17 @@ type mediaCollector struct {
 	inboundFailures  *prometheus.Desc
 	inboundCacheHits *prometheus.Desc
 	inboundBytes     *prometheus.Desc
+	// 对象存储后端/GC/上传缓存统计（#432）。
+	backendErrors *prometheus.Desc
+	gcRuns        *prometheus.Desc
+	gcRemoved     *prometheus.Desc
+	gcBytes       *prometheus.Desc
+	gcExpired     *prometheus.Desc
+	gcEvicted     *prometheus.Desc
+	gcOrphans     *prometheus.Desc
+	uploadHits    *prometheus.Desc
+	uploadMisses  *prometheus.Desc
+	uploadErrors  *prometheus.Desc
 }
 
 func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
@@ -387,6 +398,56 @@ func newMediaCollector(node string, stats func() media.Stats) *mediaCollector {
 			"Bytes downloaded by inbound media calls",
 			labels, nil,
 		),
+		backendErrors: prometheus.NewDesc(
+			"remilia_v2_media_backend_errors_total",
+			"Media backend operation errors",
+			labels, nil,
+		),
+		gcRuns: prometheus.NewDesc(
+			"remilia_v2_media_gc_runs_total",
+			"Media garbage collection runs",
+			labels, nil,
+		),
+		gcRemoved: prometheus.NewDesc(
+			"remilia_v2_media_gc_removed_total",
+			"Media objects removed by garbage collection",
+			labels, nil,
+		),
+		gcBytes: prometheus.NewDesc(
+			"remilia_v2_media_gc_bytes_total",
+			"Bytes reclaimed by media garbage collection",
+			labels, nil,
+		),
+		gcExpired: prometheus.NewDesc(
+			"remilia_v2_media_gc_expired_total",
+			"Media objects removed because their TTL expired",
+			labels, nil,
+		),
+		gcEvicted: prometheus.NewDesc(
+			"remilia_v2_media_gc_evicted_total",
+			"Media objects evicted by LRU capacity limits during GC",
+			labels, nil,
+		),
+		gcOrphans: prometheus.NewDesc(
+			"remilia_v2_media_gc_orphans_total",
+			"Orphan media metadata/index entries removed by GC",
+			labels, nil,
+		),
+		uploadHits: prometheus.NewDesc(
+			"remilia_v2_media_upload_hits_total",
+			"Upload cache hits",
+			labels, nil,
+		),
+		uploadMisses: prometheus.NewDesc(
+			"remilia_v2_media_upload_misses_total",
+			"Upload cache misses",
+			labels, nil,
+		),
+		uploadErrors: prometheus.NewDesc(
+			"remilia_v2_media_upload_errors_total",
+			"Upload cache operation errors",
+			labels, nil,
+		),
 	}
 }
 
@@ -402,6 +463,16 @@ func (c *mediaCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.inboundFailures
 	ch <- c.inboundCacheHits
 	ch <- c.inboundBytes
+	ch <- c.backendErrors
+	ch <- c.gcRuns
+	ch <- c.gcRemoved
+	ch <- c.gcBytes
+	ch <- c.gcExpired
+	ch <- c.gcEvicted
+	ch <- c.gcOrphans
+	ch <- c.uploadHits
+	ch <- c.uploadMisses
+	ch <- c.uploadErrors
 }
 
 // Collect 实现 prometheus.Collector。
@@ -417,4 +488,14 @@ func (c *mediaCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.inboundFailures, prometheus.CounterValue, float64(stats.InboundFailures), c.node)
 	ch <- prometheus.MustNewConstMetric(c.inboundCacheHits, prometheus.CounterValue, float64(stats.InboundCacheHits), c.node)
 	ch <- prometheus.MustNewConstMetric(c.inboundBytes, prometheus.CounterValue, float64(stats.InboundBytes), c.node)
+	ch <- prometheus.MustNewConstMetric(c.backendErrors, prometheus.CounterValue, float64(stats.BackendErrors), c.node)
+	ch <- prometheus.MustNewConstMetric(c.gcRuns, prometheus.CounterValue, float64(stats.GCRuns), c.node)
+	ch <- prometheus.MustNewConstMetric(c.gcRemoved, prometheus.CounterValue, float64(stats.GCRemoved), c.node)
+	ch <- prometheus.MustNewConstMetric(c.gcBytes, prometheus.CounterValue, float64(stats.GCBytes), c.node)
+	ch <- prometheus.MustNewConstMetric(c.gcExpired, prometheus.CounterValue, float64(stats.GCExpired), c.node)
+	ch <- prometheus.MustNewConstMetric(c.gcEvicted, prometheus.CounterValue, float64(stats.GCEvicted), c.node)
+	ch <- prometheus.MustNewConstMetric(c.gcOrphans, prometheus.CounterValue, float64(stats.GCOrphans), c.node)
+	ch <- prometheus.MustNewConstMetric(c.uploadHits, prometheus.CounterValue, float64(stats.UploadHits), c.node)
+	ch <- prometheus.MustNewConstMetric(c.uploadMisses, prometheus.CounterValue, float64(stats.UploadMisses), c.node)
+	ch <- prometheus.MustNewConstMetric(c.uploadErrors, prometheus.CounterValue, float64(stats.UploadErrors), c.node)
 }

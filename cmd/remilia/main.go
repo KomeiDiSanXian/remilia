@@ -211,6 +211,10 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if err := registry.ValidatePluginConfigs(cfg.Plugins); err != nil {
 			return err
 		}
+		// #432：对象存储凭据文件引用在 --check 中静态解析（只读本地文件，不访问网络）。
+		if _, err := cfg.MediaObjectStoreSettings(); err != nil {
+			return err
+		}
 		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d logging=%s/%s reload=%t)",
 			*configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)
 		return nil
@@ -247,8 +251,15 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	if mediaCache != nil {
-		log.Printf("[remilia] media cache enabled: dir=%s max_bytes=%d max_entries=%d ttl=%s upload_ttl=%s gc_interval=%s",
-			cfg.Media.Dir, cfg.Media.MaxBytes, cfg.Media.MaxEntries, cfg.Media.TTL, cfg.Media.UploadTTL, cfg.Media.GCInterval)
+		if cfg.Media.BackendKind() == "object" {
+			// 不记录 endpoint/凭据；只记录非敏感拓扑与容量参数。
+			log.Printf("[remilia] media cache enabled: backend=object bucket=%s region=%s prefix=%s max_bytes=%d max_entries=%d ttl=%s upload_ttl=%s gc_interval=%s",
+				cfg.Media.ObjectStore.Bucket, cfg.Media.ObjectStore.Region, cfg.Media.ObjectStore.Prefix,
+				cfg.Media.MaxBytes, cfg.Media.MaxEntries, cfg.Media.TTL, cfg.Media.UploadTTL, cfg.Media.GCInterval)
+		} else {
+			log.Printf("[remilia] media cache enabled: backend=local dir=%s max_bytes=%d max_entries=%d ttl=%s upload_ttl=%s gc_interval=%s",
+				cfg.Media.Dir, cfg.Media.MaxBytes, cfg.Media.MaxEntries, cfg.Media.TTL, cfg.Media.UploadTTL, cfg.Media.GCInterval)
+		}
 		defer func() { _ = mediaCache.Close() }()
 		go runMediaGC(ctx, mediaCache, duration(cfg.Media.GCInterval))
 	}
@@ -547,6 +558,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			Doctor:                   doctorAdminCheck(cfg, *configPath, registry, extensions),
 			Reload:                   reloader.Health,
 			MediaStats:               mediaStatsFunc(mediaCache),
+			MediaHealth:              mediaHealthFunc(mediaCache),
 			EgressStats:              egressStatsFunc(egressDispatcher),
 			ConnectorStats:           connectorStatsFunc(mgr),
 			Extensions:               extensions,
@@ -726,6 +738,14 @@ func mediaStatsFunc(cache *media.Cache) func() media.Stats {
 		return nil
 	}
 	return cache.Stats
+}
+
+// mediaHealthFunc 把媒体缓存健康检查适配成 control.Config 的回调（#432）。
+func mediaHealthFunc(cache *media.Cache) func(context.Context) error {
+	if cache == nil {
+		return nil
+	}
+	return cache.Health
 }
 
 // egressStatsFunc 把出口订阅统计适配成 control.Config 的回调；未启用时返回 nil。

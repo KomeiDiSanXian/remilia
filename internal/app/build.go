@@ -492,7 +492,8 @@ func publishEffectAfterSend(pub EgressPublisher, account identity.AccountRef, ne
 	}
 }
 
-// BuildMedia 按配置构建节点级媒体缓存（#238）；未配置 media.dir 时返回 nil。
+// BuildMedia 按配置构建节点级媒体缓存（#238）；未配置媒体缓存时返回 nil。
+// backend=object 时构造共享 S3 兼容对象存储内容/上传缓存（#432）。
 func BuildMedia(cfg *Config) (*media.Cache, error) {
 	if cfg == nil || !cfg.Media.Enabled() {
 		return nil, nil
@@ -501,14 +502,34 @@ func BuildMedia(cfg *Config) (*media.Cache, error) {
 	if err != nil {
 		return nil, err
 	}
-	return media.NewCache(media.Config{
-		Dir:        cfg.Media.Dir,
-		MaxBytes:   cfg.Media.MaxBytes,
-		MaxEntries: cfg.Media.MaxEntries,
-		TTL:        Duration(cfg.Media.TTL),
-		UploadTTL:  Duration(cfg.Media.UploadTTL),
-		EncryptKey: key,
-	})
+	switch cfg.Media.BackendKind() {
+	case "object":
+		settings, err := cfg.MediaObjectStoreSettings()
+		if err != nil {
+			return nil, err
+		}
+		return media.NewCache(media.Config{
+			Backend:           "object",
+			Dir:               cfg.Media.Dir,
+			MaxBytes:          cfg.Media.MaxBytes,
+			MaxEntries:        cfg.Media.MaxEntries,
+			TTL:               Duration(cfg.Media.TTL),
+			UploadTTL:         Duration(cfg.Media.UploadTTL),
+			EncryptKey:        key,
+			ObjectStoreConfig: &settings,
+		})
+	case "", "local":
+		return media.NewCache(media.Config{
+			Dir:        cfg.Media.Dir,
+			MaxBytes:   cfg.Media.MaxBytes,
+			MaxEntries: cfg.Media.MaxEntries,
+			TTL:        Duration(cfg.Media.TTL),
+			UploadTTL:  Duration(cfg.Media.UploadTTL),
+			EncryptKey: key,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported media backend %q", cfg.Media.Backend)
+	}
 }
 
 func mediaStore(cache *media.Cache) media.Store {

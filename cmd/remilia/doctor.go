@@ -175,6 +175,9 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		Plugins:        cfg.Plugins,
 		PluginPackages: inspectPluginPackages(cfg, path),
 	}
+	mediaCfg, mediaSecrets := projectDoctorMedia(cfg)
+	out.Media = mediaCfg
+	out.Secrets = append(out.Secrets, mediaSecrets...)
 	for _, account := range cfg.Accounts {
 		out.Accounts = append(out.Accounts, projectDoctorAccount(cfg, account))
 		out.Secrets = append(out.Secrets, connectorSecrets(account)...)
@@ -197,6 +200,48 @@ func pluginRegistrySecrets(cfg *Config) []string {
 		}
 		if value, ok := os.LookupEnv(env); ok && strings.TrimSpace(value) != "" {
 			out = append(out, strings.TrimSpace(value))
+		}
+	}
+	return out
+}
+
+// projectDoctorMedia 把媒体后端配置投影到 doctor，并收集需要脱敏的凭据/
+// endpoint（不把 endpoint 或凭据写入报告）。
+func projectDoctorMedia(cfg *Config) (doctor.MediaConfig, []string) {
+	out := doctor.MediaConfig{
+		Enabled: cfg.Media.Enabled(),
+		Backend: cfg.Media.BackendKind(),
+	}
+	secrets := nonEmptySecrets(
+		cfg.Media.ObjectStore.Endpoint,
+		cfg.Media.ObjectStore.AccessKey,
+		cfg.Media.ObjectStore.SecretKey,
+		cfg.Media.ObjectStore.SessionToken,
+	)
+	if out.Backend != "object" {
+		return out, secrets
+	}
+	settings, err := cfg.MediaObjectStoreSettings()
+	if err != nil {
+		// 即使凭据文件缺失也保留原始 endpoint/凭据用于脱敏。
+		out.ConfigErr = err.Error()
+		return out, secrets
+	}
+	out.ObjectStore = settings
+	secrets = append(secrets, nonEmptySecrets(
+		settings.Endpoint,
+		settings.AccessKey,
+		settings.SecretKey,
+		settings.SessionToken,
+	)...)
+	return out, secrets
+}
+
+func nonEmptySecrets(values ...string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != "" {
+			out = append(out, value)
 		}
 	}
 	return out

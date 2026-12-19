@@ -23,6 +23,7 @@ type (
 	I18NConfig             = app.I18NConfig
 	StateConfig            = app.StateConfig
 	MediaConfig            = app.MediaConfig
+	MediaObjectStoreConfig = app.MediaObjectStoreConfig
 	AdminConfig            = app.AdminConfig
 	AdminTokenConfig       = app.AdminTokenConfig
 	NodeConfig             = app.NodeConfig

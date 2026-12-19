@@ -28,6 +28,20 @@ var (
 	ErrNoKey = errors.New("media: cache is encrypted but no encrypt_key is configured")
 	// ErrClosed 表示缓存已经关闭。
 	ErrClosed = errors.New("media: store closed")
+	// ErrCorrupt 表示对象存储中的字节与内容寻址 hash 不一致（或记录损坏）。
+	ErrCorrupt = errors.New("media: object content is corrupt")
+	// ErrBackendUnavailable 表示对象存储暂时不可用（网络错误、5xx 重试耗尽等）。
+	ErrBackendUnavailable = errors.New("media: object store unavailable")
+	// ErrBackendAuth 表示对象存储拒绝了配置的凭据（HTTP 401/403）。
+	ErrBackendAuth = errors.New("media: object store authentication failed")
+	// ErrBackendTimeout 表示对象存储请求超时或调用方 deadline 到期。
+	ErrBackendTimeout = errors.New("media: object store request timed out")
+	// ErrBackendProtocol 表示对象存储返回了无法解析或不符合协议的响应。
+	ErrBackendProtocol = errors.New("media: object store protocol error")
+	// ErrPreconditionFailed 表示条件删除/写入因对象 ETag 已变化而被拒绝。
+	ErrPreconditionFailed = errors.New("media: object store precondition failed")
+	// ErrInvalidConfig 表示媒体后端配置无效。
+	ErrInvalidConfig = errors.New("media: invalid config")
 )
 
 const (
@@ -85,6 +99,19 @@ type Stats struct {
 	Evictions  uint64 `json:"evictions"`
 	Expired    uint64 `json:"expired"`
 
+	// 后端与 GC/上传缓存统计（#432）；用于 metrics 与 admin 统计。
+	Backend       string `json:"backend,omitempty"`
+	BackendErrors uint64 `json:"backend_errors,omitempty"`
+	GCRuns        uint64 `json:"gc_runs,omitempty"`
+	GCRemoved     uint64 `json:"gc_removed,omitempty"`
+	GCBytes       int64  `json:"gc_bytes,omitempty"`
+	GCExpired     uint64 `json:"gc_expired,omitempty"`
+	GCEvicted     uint64 `json:"gc_evicted,omitempty"`
+	GCOrphans     uint64 `json:"gc_orphans,omitempty"`
+	UploadHits    uint64 `json:"upload_hits,omitempty"`
+	UploadMisses  uint64 `json:"upload_misses,omitempty"`
+	UploadErrors  uint64 `json:"upload_errors,omitempty"`
+
 	// 入站下载/解密统计（#433）；由 media.InboundDownloader 在 FileStore 上累加。
 	InboundAttempts  uint64 `json:"inbound_attempts,omitempty"`
 	InboundSuccess   uint64 `json:"inbound_success,omitempty"`
@@ -95,12 +122,13 @@ type Stats struct {
 
 // GCResult 是一次垃圾回收的结果。
 type GCResult struct {
-	// Removed 是删除的对象总数（过期 + 超限 + 孤儿）。
-	Removed int   `json:"removed"`
-	Bytes   int64 `json:"bytes"`
-	Expired int   `json:"expired"`
-	Evicted int   `json:"evicted"`
-	Orphans int   `json:"orphans"`
+	// Removed 是删除的对象总数（过期 + 超限 + 孤儿 + 过期上传映射）。
+	Removed       int   `json:"removed"`
+	Bytes         int64 `json:"bytes"`
+	Expired       int   `json:"expired"`
+	Evicted       int   `json:"evicted"`
+	Orphans       int   `json:"orphans"`
+	UploadRemoved int   `json:"upload_removed,omitempty"`
 }
 
 // Backend 是可选的对象存储后端（例如 S3/OSS 适配器）。
@@ -111,6 +139,28 @@ type Backend interface {
 	Put(ctx context.Context, ref Ref, data []byte) error
 	Get(ctx context.Context, ref Ref) ([]byte, error)
 	Delete(ctx context.Context, ref Ref) error
+}
+
+// ObjectInfo 是一个对象存储条目的元数据（#432）。
+type ObjectInfo struct {
+	Ref          Ref               `json:"ref"`
+	Key          string            `json:"key,omitempty"`
+	Size         int64             `json:"size"`
+	LastModified time.Time         `json:"last_modified,omitzero"`
+	ETag         string            `json:"etag,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+}
+
+// ObjectBackend 是带 list/stat/health 的对象存储扩展接口（#432）。
+//
+// List 按内容 hash 前缀列出内容寻址对象；prefix 为空表示全部。
+// Delete 对不存在的对象保持幂等（返回 nil）；Get/Stat 对缺失对象返回 ErrNotFound。
+type ObjectBackend interface {
+	Backend
+	Stat(ctx context.Context, ref Ref) (ObjectInfo, error)
+	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
+	Health(ctx context.Context) error
+	Close() error
 }
 
 // Store 是内容寻址媒体缓存接口。
@@ -236,8 +286,23 @@ type Cache struct {
 // NewCache 在同一个目录打开内容缓存与上传缓存。
 //
 // 这是适配器/插件最常用的构造入口；只需要内容缓存时也可以分别调用 Open
-// 与 OpenUploadCache。
+// 与 OpenUploadCache。Backend="object" 时使用 S3 兼容共享对象存储（#432）。
 func NewCache(cfg Config) (*Cache, error) {
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "" && cfg.ObjectStoreConfig != nil {
+		backend = "object"
+	}
+	switch backend {
+	case "", "local":
+		return openLocalCache(cfg)
+	case "object":
+		return openObjectCache(cfg)
+	default:
+		return nil, fmt.Errorf("%w: unsupported media backend %q", ErrInvalidConfig, cfg.Backend)
+	}
+}
+
+func openLocalCache(cfg Config) (*Cache, error) {
 	store, err := Open(cfg)
 	if err != nil {
 		return nil, err
@@ -254,12 +319,39 @@ func NewCache(cfg Config) (*Cache, error) {
 	return &Cache{Store: store, Uploads: uploads}, nil
 }
 
-// Stats 返回底层存储统计。
+// Stats 返回底层存储统计，并合并上传缓存与 GC 计数。
 func (c *Cache) Stats() Stats {
 	if c == nil || c.Store == nil {
 		return Stats{}
 	}
-	return c.Store.Stats()
+	stats := c.Store.Stats()
+	if stats.Backend == "" {
+		if kind, ok := c.Store.(interface{ BackendKind() string }); ok {
+			stats.Backend = kind.BackendKind()
+		}
+	}
+	if c.Uploads != nil {
+		upload := c.Uploads.Stats()
+		stats.UploadHits = upload.UploadHits
+		stats.UploadMisses = upload.UploadMisses
+		stats.UploadErrors = upload.UploadErrors
+	}
+	return stats
+}
+
+// Health 检查媒体后端是否可用（#432）。本地存储只检查未关闭；对象后端执行
+// 只读连通性探测；错误已脱敏，不会包含凭据或 endpoint。
+func (c *Cache) Health(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if c.Store == nil {
+		return nil
+	}
+	if h, ok := c.Store.(interface{ Health(context.Context) error }); ok {
+		return h.Health(ctx)
+	}
+	return nil
 }
 
 // GC 清理底层存储与上传缓存。
@@ -267,13 +359,20 @@ func (c *Cache) GC(ctx context.Context, now time.Time) (GCResult, error) {
 	if c == nil {
 		return GCResult{}, nil
 	}
+	var uploadRemoved int
+	var uploadErr error
 	if c.Uploads != nil {
-		c.Uploads.GC(now)
+		uploadRemoved, uploadErr = c.Uploads.GCContext(ctx, now)
 	}
 	if c.Store == nil {
-		return GCResult{}, nil
+		return GCResult{UploadRemoved: uploadRemoved}, uploadErr
 	}
-	return c.Store.GC(ctx, now)
+	result, storeErr := c.Store.GC(ctx, now)
+	result.UploadRemoved = uploadRemoved
+	if result.UploadRemoved > 0 {
+		result.Removed += result.UploadRemoved
+	}
+	return result, errors.Join(uploadErr, storeErr)
 }
 
 // Close 刷新索引并关闭上传缓存；底层文件存储没有常驻句柄。
