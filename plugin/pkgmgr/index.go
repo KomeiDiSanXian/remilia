@@ -282,6 +282,7 @@ func validateHash(value, field string) error {
 }
 
 // validateRef 校验索引内 manifest/artifact 引用：只允许相对路径或绝对 HTTPS URL。
+// 绝对 URL 的同源约束依赖源配置，在 resolveRef/fetchIndex 解析阶段强制校验。
 func validateRef(ref string) error {
 	raw := strings.TrimSpace(ref)
 	if raw == "" {
@@ -292,7 +293,7 @@ func validateRef(ref string) error {
 	}
 	for _, r := range raw {
 		if r < 0x20 || r == 0x7f || r == '\\' {
-			return fmt.Errorf("reference %q contains invalid character", raw)
+			return errors.New("reference contains invalid character")
 		}
 	}
 	loc, err := url.Parse(raw)
@@ -310,18 +311,18 @@ func validateRef(ref string) error {
 		return validateHTTPSURL(raw)
 	}
 	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
-		return fmt.Errorf("reference %q must be relative or an https URL", raw)
+		return errors.New("reference must be relative or an https URL")
 	}
 	if strings.ContainsAny(raw, "?#") {
-		return fmt.Errorf("relative reference %q must not contain query or fragment", raw)
+		return errors.New("relative reference must not contain query or fragment")
 	}
 	for seg := range strings.SplitSeq(raw, "/") {
 		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("reference %q contains invalid path segment %q", raw, seg)
+			return errors.New("reference contains invalid path segment")
 		}
 	}
 	if path.Clean(raw) != raw {
-		return fmt.Errorf("reference %q is not a clean path", raw)
+		return errors.New("reference is not a clean path")
 	}
 	return nil
 }
