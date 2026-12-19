@@ -74,11 +74,18 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 5. **scheduler/插件 handler 失败**：`dlq.enabled: true` 时，事件级 handler
    错误写入 `handler.jsonl`（默认 `data/<tenant>/<platform>/<account>/dlq/handler.jsonl`，
    `dlq.dir` 非空时为 `<dlq.dir>/<tenant>/<platform>/<account>/handler.jsonl`；
-   每行一条 JSON，含事件与错误）。
-6. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
+   每行一条 JSON，含事件与错误）。用 `remilia dlq handlers list --config config.v2.yaml`
+   脱敏查看，确认修复后以 `remilia dlq handlers redrive --config config.v2.yaml --id <id> --offline`
+   安全重投；详见 [Handler 死信检查与重投](../04-operations/DLQ.md)。
+6. **存储健康/损坏尾**：用 `remilia storage inspect --config config.v2.yaml --json` 只读查看
+   WAL/outbox/filestore/sqlite 健康，`--repair` 仅允许在停机/持租约时执行安全恢复；见
+   [统一存储检查与修复](../04-operations/STORAGE.md)。
+7. **密钥轮换残留旧密文**：按 [SECRETS.md](../04-operations/SECRETS.md) 的
+   `remilia state reencrypt --dry-run` → 迁移 → `doctor` 流程处理。
+8. **被动回复过期**：`Sink` 返回 `effect.ErrReplyWindowExpired` 时默认直接进
    DLQ（策略 `fail`），不会改为主动消息。
 
-7. **其他平台**：
+9. **其他平台**：
    - Telegram：`telegram.token` 是否正确、Bot 是否被踢出群；long polling 不需要公网。
    - Milky：`milky.base_url` 可访问、`access_token` 一致；事件走 WS，发送走 HTTP。
    - Satori：`satori.server_url`/`token`/`version` 与 SDK 一致；WS 断线会按 SN 续传。

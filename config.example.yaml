@@ -347,6 +347,14 @@ state:
 # 恢复/迁移写入走原子目标（file staging+journal+rename、SQLite 事务、Redis MULTI/EXEC）并核对数量/
 # 校验和/TTL，restore 与 migrate 完成后运行 remilia doctor；restore --overwrite 写入 admin.audit_path
 # 审计（默认 data/admin-audit.jsonl）；对象存储媒体（media.backend: object）不纳入归档。
+#
+# 运维安全命令（#552/#553/#558，复用现有配置键，无 schema 变更）：
+#   remilia state reencrypt --config config.v2.yaml --dry-run --json --offline
+#   remilia state reencrypt --config config.v2.yaml --offline [--backup backup.rbk] [--audit-path data/admin-audit.jsonl]
+#   remilia dlq handlers list --config config.v2.yaml [--account tenant/platform/account] [--json]
+#   remilia dlq handlers redrive --config config.v2.yaml --id <record-id> [--dry-run] [--offline | --lease-protected]
+#   remilia storage inspect --config config.v2.yaml [--account tenant/platform/account] [--json]
+#   remilia storage inspect --config config.v2.yaml --repair --offline [--audit-path data/admin-audit.jsonl]
 
 # 内容寻址媒体缓存（#238 / 对象存储 #432）。
 # backend=local（默认）需要 dir；backend=object 使用共享 S3 兼容对象存储（S3-compatible HTTP API），
@@ -389,7 +397,8 @@ identity:
   # max_entries: 1000       # 仅 file：单租户 identity namespace 条目上限
 
 dlq:
-  enabled: false            # handler 失败写入 data/v2/.../dlq/handler.jsonl
+  enabled: false            # handler 失败写入 data/v2/.../dlq/handler.jsonl（检查/重投见 docs/04-operations/DLQ.md）
+  # dir: data/v2/dlq       # 自定义根目录：<dir>/<tenant>/<platform>/<account>/handler.jsonl
 
 i18n:
   fallback: zh-CN

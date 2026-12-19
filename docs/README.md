@@ -35,6 +35,9 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [AI、MCP 与知识库运维](./04-operations/AI.md) — Provider、工具权限、MCP（Streamable HTTP/旧版 SSE/stdio、通知与重连）、知识库与迁移闸门（#188/#436/#437/#438）
 - [媒体缓存](./04-operations/MEDIA_CACHE.md) — 内容寻址缓存、上传缓存与 `PrepareEffect`（#238）
 - [备份、恢复与跨后端状态迁移（#428）](./04-operations/BACKUP.md) — `remilia backup create|verify|restore`、`remilia state migrate`、版本化 manifest、校验/加密、租约保护、原子目标与冲突策略
+- [密钥轮换离线迁移（#552）](./04-operations/SECRETS.md#43-密钥轮换流程remilia-state-reencrypt) — `remilia state reencrypt` 迁移 state/审计/备份记录到 active key、dry-run、active-only 验证与租约保护
+- [Handler 死信检查与重投（#553）](./04-operations/DLQ.md) — `remilia dlq handlers list|redrive`、流式读取/撕裂尾、脱敏、确定性 fresh receipt、原 pending supersede、审计与租约
+- [统一存储检查与修复（#558）](./04-operations/STORAGE.md) — `remilia storage inspect|repair`、WAL/outbox/filestore/sqlite/Redis state 健康统计、只读保证、离线安全恢复与退出码
 - [跨平台身份图](./04-operations/IDENTITY.md) — opt-in 身份图、`/link` 关联码与共享权限/警告（#234）
 - [出站事件订阅（egress）](./04-operations/EGRESS.md) — 版本化信封、HMAC 签名、过滤、重试与 DLQ（#237）
 - [通用入站连接器（connectors）](./04-operations/CONNECTORS.md) — Source 契约、一致性套件、签名 webhook、RSS/Atom 轮询与状态（#439）

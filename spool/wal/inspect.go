@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -27,6 +29,13 @@ type Info struct {
 	NextSeq uint64 `json:"next_seq"`
 	// Truncated 表示尾部有未写完的记录（运行期正常现象）。
 	Truncated bool `json:"truncated"`
+	// OrphanTempFiles / OrphanBackupFiles 表示压缩中断遗留的 wal.log.tmp / wal.log.bak。
+	OrphanTempFiles   int `json:"orphan_temp_files"`
+	OrphanBackupFiles int `json:"orphan_backup_files"`
+	// HistoryFiles/Bytes/TornTail 描述 <dir>/history 归档文件（只读检查尾部）。
+	HistoryFiles    int   `json:"history_files"`
+	HistoryBytes    int64 `json:"history_bytes"`
+	HistoryTornTail bool  `json:"history_torn_tail"`
 }
 
 // Inspect 只读扫描 dir 下的 wal.log 与 commit.json。
@@ -62,6 +71,19 @@ func Inspect(dir string) (Info, error) {
 	}
 
 	info := Info{Bytes: st.Size()}
+	if _, statErr := os.Stat(path + ".tmp"); statErr == nil {
+		info.OrphanTempFiles = 1
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Info{}, fmt.Errorf("wal: inspect temp: %w", statErr)
+	}
+	if _, statErr := os.Stat(path + ".bak"); statErr == nil {
+		info.OrphanBackupFiles = 1
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Info{}, fmt.Errorf("wal: inspect backup: %w", statErr)
+	}
+	if err := inspectHistory(dir, &info); err != nil {
+		return Info{}, err
+	}
 	var offset int64
 	for offset < st.Size() {
 		var header [headerSize]byte
@@ -116,6 +138,145 @@ func Inspect(dir string) (Info, error) {
 	}
 	info.Pending = info.Records - info.Committed
 	return info, nil
+}
+
+func inspectHistory(dir string, info *Info) error {
+	historyDir := filepath.Join(dir, "history")
+	entries, err := os.ReadDir(historyDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("wal: inspect history: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		path := filepath.Join(historyDir, entry.Name())
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return fmt.Errorf("wal: inspect history %s: %w", entry.Name(), openErr)
+		}
+		st, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: inspect history %s: %w", entry.Name(), statErr)
+		}
+		info.HistoryFiles++
+		info.HistoryBytes += st.Size()
+		if st.Size() > 0 {
+			var last [1]byte
+			if _, readErr := f.ReadAt(last[:], st.Size()-1); readErr != nil && !errors.Is(readErr, io.EOF) {
+				_ = f.Close()
+				return fmt.Errorf("wal: inspect history %s tail: %w", entry.Name(), readErr)
+			} else if last[0] != '\n' {
+				info.HistoryTornTail = true
+			}
+		}
+		_ = f.Close()
+	}
+	return nil
+}
+
+// Repair 执行文档化的安全恢复：恢复压缩中断的 .tmp/.bak、截断尾部撕裂记录并
+// 重新打开验证；中间帧损坏会返回 ErrCorrupt 且不改写日志。调用方必须先通过
+// 账号租约/离线保护确认没有活跃 owner。
+func Repair(ctx context.Context, cfg Config) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cfg.Dir == "" {
+		return errors.New("wal: empty dir")
+	}
+	w, err := OpenConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return repairHistoryTails(cfg.Dir)
+}
+
+func repairHistoryTails(dir string) error {
+	historyDir := filepath.Join(dir, "history")
+	entries, err := os.ReadDir(historyDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("wal: repair history: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		path := filepath.Join(historyDir, entry.Name())
+		f, openErr := os.OpenFile(path, os.O_RDWR, 0o600)
+		if openErr != nil {
+			return fmt.Errorf("wal: repair history %s: %w", entry.Name(), openErr)
+		}
+		st, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: repair history %s: %w", entry.Name(), statErr)
+		}
+		size := st.Size()
+		if size == 0 {
+			_ = f.Close()
+			continue
+		}
+		var last [1]byte
+		if _, readErr := f.ReadAt(last[:], size-1); readErr != nil && !errors.Is(readErr, io.EOF) {
+			_ = f.Close()
+			return fmt.Errorf("wal: repair history %s tail: %w", entry.Name(), readErr)
+		}
+		if last[0] == '\n' {
+			_ = f.Close()
+			continue
+		}
+		// 只截断无换行结尾的撕裂尾行，之前的完整历史记录保持不变。
+		cut, cutErr := lastNewlineOffset(f, size)
+		if cutErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: repair history %s tail: %w", entry.Name(), cutErr)
+		}
+		if err := f.Truncate(cut); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: repair history %s truncate: %w", entry.Name(), err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: repair history %s sync: %w", entry.Name(), err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("wal: repair history %s close: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+// lastNewlineOffset 返回文件最后一个 '\n' 之后的位置（无完整行时返回 0）。
+func lastNewlineOffset(f *os.File, size int64) (int64, error) {
+	const chunk = 32 << 10
+	buf := make([]byte, chunk)
+	end := size
+	for end > 0 {
+		start := max(end-int64(chunk), 0)
+		n := int(end - start)
+		if _, err := f.ReadAt(buf[:n], start); err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		if idx := strings.LastIndexByte(string(buf[:n]), '\n'); idx >= 0 {
+			return start + int64(idx) + 1, nil
+		}
+		end = start
+	}
+	return 0, nil
 }
 
 // validatePartialHeader 校验撕裂帧的前缀是否仍与 WAL 魔数/版本一致。

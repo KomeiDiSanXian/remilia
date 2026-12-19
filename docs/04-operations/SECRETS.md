@@ -157,9 +157,9 @@ egress:
 
 | 数据面 | 配置 | 行为/API |
 |---|---|---|
-| 账号状态 | `state.backend` file/sqlite/redis/memory + `encrypt_state` | `app.BuildState`/`OpenStateStore`/`WrapStateEncryption` 在 `secrets.encryption.enabled` 时包装 `state/encrypted.Store`，保留 `Store`/`TTLCAS`/`CondDelete` 语义并按账号 key 绑定 scope；备份/恢复/迁移与 `remilia-replay -state-dir` 复用同一包装，插件/回放只看到明文，keyring 不可用明确失败 |
-| admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等）。加密行按 JSON 顶层结构（`remilia_encrypted` 整数 schema + `sealed`）识别，不因明文字段含同名子串误判；明文审计文件中的伪加密/损坏行按损坏行跳过并记录日志，加密审计模式下 authentic 密文包装的解密/密钥错误保持类型化错误（#564） |
-| 备份记录 | `encrypt_backups` | `app.CreateStateBackup(ctx,cfg,account,namespaces)` / `RestoreStateBackup`、`secret/backup.Encode/Decode`；记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取 |
+| 账号状态 | `state.backend` file/sqlite/redis/memory + `encrypt_state` | `app.BuildState`/`OpenStateStore`/`WrapStateEncryption` 在 `secrets.encryption.enabled` 时包装 `state/encrypted.Store`，保留 `Store`/`TTLCAS`/`CondDelete` 语义并按账号 key 绑定 scope；备份/恢复/迁移与 `remilia-replay -state-dir` 复用同一包装，插件/回放只看到明文，keyring 不可用明确失败；`remilia state reencrypt` 离线轮换 namespace/审计/备份 |
+| admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等，active 行字节不变）；`MigrateFileAuditLogWithOptions` 支持 dry-run 统计，`VerifyMigratedFileAuditLog` 用 active-only keyring 验证。加密行按 JSON 顶层结构（`remilia_encrypted` 整数 schema + `sealed`）识别，不因明文字段含同名子串误判；明文审计文件中的伪加密/损坏行按损坏行跳过并记录日志，加密审计模式下 authentic 密文包装的解密/密钥错误保持类型化错误（#564） |
+| 备份记录 | `encrypt_backups` | `app.CreateStateBackup(ctx,cfg,account,namespaces)` / `RestoreStateBackup`、`secret/backup.Encode/Decode`；记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取；`secret/backup.MigrateFile` 与 `backup.ReencryptFile` 流式/原子重加密到 active key 并做 active-only 验证 |
 | 插件状态 | 继承 `pctx.State`（账号状态已包装） | 插件无需改动；UUID/状态读写语义保持不变 |
 
 `state/encrypted` 语义：
@@ -172,14 +172,60 @@ egress:
 - 类型化错误：`envelope.ErrUnknownKey`、`ErrWrongKey`、`ErrCorrupt`、`ErrScopeMismatch`、
   `ErrPlaintext`、`ErrNoKey`、`ErrInvalidKey`；`envelope.IsSealed`/`HeaderKeyID` 可检查密文头。
 
-### 4.3 密钥轮换流程
+### 4.3 密钥轮换流程（`remilia state reencrypt`）
 
-1. 配置 `keys` 同时包含旧 key `k1` 与新 key `k2`，设置 `active_key_id: k2`；
-2. 重启（加密配置变更需重启）后旧数据仍用 `k1` 解密、新写入使用 `k2`；
-3. 状态：按 namespace 调用 `(*encrypted.Store).MigrateNamespace`（需从 `BuildState` 取得
-   包装实例）；审计：`control.MigrateFileAuditLog(path, ring, "audit")`；备份：新旧备份
-   在含 `k1`+`k2` 的 keyring 下均可恢复，新备份自动使用 `k2`；
-4. 确认迁移完成后从 `keys` 移除 `k1`，再次重启；未迁移的旧密文将返回 `ErrUnknownKey`。
+离线轮换 CLI 已内置（#552），无需再编写 Go wrapper：
+
+```bash
+# 1) 配置 keys 同时包含旧 key k1 与新 key k2，active_key_id: k2（加密配置变更需重启）
+# 2) 预演：只读取/统计，不写 state/audit/backup；可先检查将迁移的数量
+remilia state reencrypt --config config.v2.yaml --dry-run --json --offline
+
+# 3) 在停机的维护窗口实际迁移（可选同时重加密备份记录文件与 .rbk 归档）
+remilia state reencrypt --config config.v2.yaml --offline \
+  --backup data/backup/state-records.jsonl \
+  --backup data/backup/remilia-backup.rbk \
+  --audit-path data/admin-audit.jsonl
+
+# 4) 再次运行确认幂等（migrated=0，already_active 覆盖全部记录）
+remilia state reencrypt --config config.v2.yaml --offline --json
+
+# 5) 从 keys 移除 k1，仅保留 k2 并重启；可用 doctor/正常读取验证
+remilia doctor --config config.v2.yaml --offline
+```
+
+| flag | 默认 | 说明 |
+|---|---|---|
+| `--config` | `config.v2.yaml` | v2 配置；使用现有 `secrets.encryption.keys` / `active_key_id` / `encrypt_*` 策略 |
+| `--account` | 全部账号 | 仅迁移指定 `tenant/platform/account` |
+| `--dry-run` | false | 扫描并输出将迁移数量；不写 state/审计/备份，不创建缺失目录，不追加审计事件 |
+| `--json` | false | 输出稳定 JSON 报告（每账号/namespace 的 `scanned`/`migrated`/`already_active`/`legacy_plaintext`/`would_migrate`/`failed`/`verified` 以及 audit/backup 统计） |
+| `--offline` / `--lease-protected` | auto | 一致性保护模式（见 BACKUP.md 第 1 节）：`--lease-protected` 持有并续约账号租约，活跃 owner 持有时拒绝；`--offline` 为操作者确认停机并探测活跃租约（`memory` 租约无法跨进程探测）；两者互斥 |
+| `--backup <path>` | 空（可重复） | 额外重加密备份文件：自动识别 `secret/backup` JSONL 记录文件与 `remilia.backup` `.rbk` 归档 |
+| `--backup-scope` | 自动推断 | 无密文头可推断作用域的历史明文 `secret/backup` 记录所用 fallback scope（通常从记录 namespace 或加密行头部推断） |
+| `--audit-path` | `admin.audit_path` 或 `data/admin-audit.jsonl` | 迁移后的审计写入路径；启用 `encrypt_audit` 时逐行信封加密 |
+
+执行语义：
+
+- **状态**：通过 `app.BuildState` 正常打开账号加密包装（`*encrypted.Store`），经 `state.Exporter`
+  枚举全部 namespace，对旧 key 密文与历史明文执行 `MigrateNamespace`（原地 CAS 重加密，
+  保留 namespace/key/TTL/比较语义）；已使用 active key 的记录跳过且字节不变。每条 namespace
+  迁移后重新枚举并验证：所有存活记录均为 active key 密文且可解密、无历史明文/旧 key 残留。
+- **审计日志**：`control.MigrateFileAuditLog` 流式重写历史明文行与旧 key 行，写临时文件并在
+  原子替换前使用 **active-key-only keyring** 回读验证；已 active 行保持字节不变；文件不存在
+  视为零条。
+- **备份**：`secret/backup` JSONL 与 `.rbk` 归档按记录/组件重加密到 active key，验证通过
+  active-key-only keyring 回读后再原子替换；已完全由 active key 加密的输入不重写（字节不变）。
+- **错误与部分失败**：损坏密文、错误密钥材料、未知 key id 分别返回类型化 envelope 错误
+  （`ErrCorrupt`/`ErrWrongKey`/`ErrUnknownKey` 等），命令非零退出；单条失败不会覆盖损坏记录，
+  已迁移记录保持完整，可从失败点重跑恢复。错误/JSON 输出经过配置 `SecretValues()` 脱敏，
+  **绝不打印密钥材料或状态/备份明文**。
+- **审计与幂等**：非 dry-run 发生实际迁移或失败时向审计日志追加 `state.reencrypt` /
+  `audit.reencrypt` / `backup.reencrypt` 事件（失败时 `result=failure`）；重跑无变化时不再改写
+  数据文件也不追加新事件。
+- **退出码**：`0` 成功且验证通过；`1` 运行/校验/租约/doctor 失败；`2` 用法错误。
+- 租约丢失/续约失败会取消操作上下文并返回 typed `lease.ErrLeaseLost`；加密配置变更仍需重启
+  进程生效，本命令不提供在线自动轮换 daemon 或 KMS 集成。
 
 ## 5. `remilia doctor` 行为
 
@@ -214,7 +260,8 @@ egress:
   - 发送端只使用当前 `secret` 签名；`secret_previous` 用于接收方双密钥校验/重叠窗口
     （egress 发送端与 connector webhook 接收端分别沿用既有流程）。
   - 仅 `logging.*` 与 egress 订阅密钥支持热加载；其余密钥/加密路径变更需要重启并显式报告。
-  - 加密配置变更与 key 轮换需要重启进程后生效；`MigrateNamespace` 需调用方按实际 namespace
-    列表执行。
+  - 加密配置变更与 key 轮换需要重启进程后生效；离线迁移使用 `remilia state reencrypt`
+    （或库 API `(*encrypted.Store).MigrateNamespace` / `control.MigrateFileAuditLog` /
+    `secret/backup.MigrateFile` / `backup.ReencryptFile`）。
   - 本版本不内置 Vault/KMS 集群部署；外部 provider 通过 `secret.Provider` 或 Vault HTTP
     兼容接口接入。
