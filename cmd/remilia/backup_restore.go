@@ -33,6 +33,8 @@ type backupRestoreOptions struct {
 	Offline        bool
 	LeaseProtected bool
 	AuditPath      string
+	// guardHooks 仅用于包内确定性测试注入租约/时钟；CLI 解析不设置。
+	guardHooks ownershipGuardHooks
 }
 
 func parseBackupRestoreArgs(args []string, stderr io.Writer) (backupRestoreOptions, error) {
@@ -136,11 +138,17 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 		return fmt.Errorf("%w: archive is not encrypted; enable backup encryption or allow legacy plaintext in config", envelope.ErrPlaintext)
 	}
 	if len(selectedRefs) > 0 {
-		guard, err := acquireOwnershipGuard(ctx, cfg, selectedRefs, opts.Offline, opts.LeaseProtected)
+		guard, err := acquireOwnershipGuardWith(ctx, cfg, selectedRefs, opts.Offline, opts.LeaseProtected, opts.guardHooks)
 		if err != nil {
 			return err
 		}
-		defer guard.Close()
+		ctx = guard.Context()
+		defer func() {
+			retErr = errors.Join(retErr, guard.Close())
+		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	archive, err := backup.DecodeFile(opts.Archive, backup.VerifyOptions{
 		Keyring:         ring,
@@ -156,6 +164,9 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 	}
 	// 目标非空检查（默认禁止静默覆盖）。
 	for i := range plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		plan := &plans[i]
 		existing, err := snapshotAccountTarget(ctx, cfg, plan.Account, backend)
 		if err != nil {
@@ -238,17 +249,26 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 		}()
 	}
 	for _, plan := range plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := restoreAccountState(ctx, cfg, plan, backend); err != nil {
 			return err
 		}
 	}
 	if haveMedia {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := backup.RestoreMediaDir(cfg.Media.Dir, mediaFiles, opts.Overwrite); err != nil {
 			return err
 		}
 		if err := verifyRestoredMedia(cfg.Media.Dir, mediaFiles); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if auditLog != nil {
 		now := time.Now().UTC()
@@ -282,6 +302,9 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 		Timeout:    doctor.DefaultTimeout,
 	})
 	report := doctor.Run(ctx, doctorInput)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fmt.Fprintf(stdout, "post-restore doctor: pass=%d fail=%d skip=%d unknown=%d\n",
 		report.Summary.Pass, report.Summary.Fail, report.Summary.Skip, report.Summary.Unknown)
 	if report.Failed() {
@@ -352,10 +375,6 @@ func buildRestorePlan(archive *backup.Archive, cfg *app.Config, selectedKeys []s
 			plan.Account = ac
 		}
 	}
-	cfgAccountKeys := make([]string, 0, len(cfg.Accounts))
-	for _, ac := range cfg.Accounts {
-		cfgAccountKeys = append(cfgAccountKeys, ac.AccountRef().Key())
-	}
 	var mediaFiles []backup.MediaFile
 	haveMedia := false
 	for _, dc := range archive.Components {
@@ -379,16 +398,8 @@ func buildRestorePlan(archive *backup.Archive, cfg *app.Config, selectedKeys []s
 			ns := rec.Namespace
 			accountKey := comp.Account
 			if !strings.HasPrefix(ns, accountKey+"/") {
-				if backend == "redis" {
-					return nil, nil, false, fmt.Errorf("%w: record namespace %q is not scoped to account %s; shared redis target requires account-scoped namespaces",
-						backup.ErrScopeViolation, ns, accountKey)
-				}
-				for _, other := range cfgAccountKeys {
-					if other != accountKey && strings.HasPrefix(ns, other+"/") {
-						return nil, nil, false, fmt.Errorf("%w: record namespace %q belongs to account %s, not %s",
-							backup.ErrScopeViolation, ns, other, accountKey)
-					}
-				}
+				return nil, nil, false, fmt.Errorf("%w: record namespace %q is outside component account scope %q",
+					backup.ErrScopeViolation, ns, accountKey)
 			}
 			plan.Entries = append(plan.Entries, stateEntryFromBackup(rec))
 		}

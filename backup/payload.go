@@ -235,7 +235,7 @@ type payloadSink struct {
 	onMedia func(Component, MediaFile) error
 }
 
-func decodePayload(br *bufio.Reader, comp Component, opts VerifyOptions, sink payloadSink, manifestAccounts map[string]struct{}) (int, error) {
+func decodePayload(br *bufio.Reader, comp Component, opts VerifyOptions, sink payloadSink) (int, error) {
 	maxLine := opts.MaxLineBytes
 	if maxLine <= 0 {
 		maxLine = DefaultMaxLineBytes
@@ -332,12 +332,11 @@ func decodePayload(br *bufio.Reader, comp Component, opts VerifyOptions, sink pa
 			if err := state.ValidateKey(ns, key); err != nil {
 				return count, fmt.Errorf("%w: component %s line %d: %v", ErrCorrupt, comp.ID, lineNo, err)
 			}
+			// 所有状态记录必须位于组件账号作用域内（账号前缀 + "/"）；
+			// 未列在 manifest.Accounts 中的任意第三方 namespace 也必须拒绝（#535）。
 			if !strings.HasPrefix(ns, comp.Account+"/") {
-				for acct := range manifestAccounts {
-					if acct != comp.Account && strings.HasPrefix(ns, acct+"/") {
-						return count, fmt.Errorf("%w: component %s line %d: record namespace %q belongs to another account %q", ErrScopeViolation, comp.ID, lineNo, ns, acct)
-					}
-				}
+				return count, fmt.Errorf("%w: component %s line %d: record namespace %q is outside component account scope %q",
+					ErrScopeViolation, comp.ID, lineNo, ns, comp.Account)
 			}
 			if _, dup := seen[ns+"\x00"+key]; dup {
 				return count, fmt.Errorf("%w: component %s line %d: duplicate record %s/%s", ErrCorrupt, comp.ID, lineNo, ns, key)

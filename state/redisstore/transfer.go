@@ -14,8 +14,9 @@ import (
 
 // Namespaces 实现 state.Exporter。
 //
-// Redis 键布局为 <prefix><namespace>:<key>；枚举时按第一个冒号拆分。
-// 不含冒号或空 namespace/key 的键会返回 state.ErrUnsupportedKey，绝不静默忽略。
+// Redis 键布局为 <prefix><encoded-namespace>:<key>；namespace 中的 '%' 与 ':'
+// 分别编码为 %25/%3A，因此可以无损还原 connector:<name> 等 namespace（#535）。
+// 空 namespace/key、无分隔符或非法转义的键返回 state.ErrUnsupportedKey，绝不静默忽略。
 func (s *Store) ListNamespaces(ctx context.Context) ([]string, error) {
 	keys, err := s.scanKeys(ctx, escapeGlob(s.prefix)+"*")
 	if err != nil {
@@ -45,7 +46,7 @@ func (s *Store) ExportNamespace(ctx context.Context, namespace string) ([]state.
 	if err := state.ValidateNamespace(namespace); err != nil {
 		return nil, ErrInvalidNamespace(namespace)
 	}
-	base := s.prefix + namespace + ":"
+	base := s.prefix + encodeNamespace(namespace) + ":"
 	keys, err := s.scanKeys(ctx, escapeGlob(base)+"*")
 	if err != nil {
 		return nil, err
@@ -124,7 +125,7 @@ func (s *Store) ReplaceScope(ctx context.Context, prefix string, entries []state
 	if err != nil {
 		return err
 	}
-	pattern := escapeGlob(s.prefix+prefix) + "*"
+	pattern := escapeGlob(s.prefix+encodeNamespace(prefix)) + "*"
 	oldKeys, err := s.scanKeys(ctx, pattern)
 	if err != nil {
 		return err
@@ -210,7 +211,11 @@ func (s *Store) parseKey(full string) (namespace, key string, err error) {
 	if idx <= 0 || idx >= len(rest)-1 {
 		return "", "", &state.UnsupportedKeyError{Key: full}
 	}
-	return rest[:idx], rest[idx+1:], nil
+	ns, ok := decodeNamespace(rest[:idx])
+	if !ok || ns == "" {
+		return "", "", &state.UnsupportedKeyError{Key: full}
+	}
+	return ns, rest[idx+1:], nil
 }
 
 // ErrInvalidNamespace 包装 namespace 校验错误并保持与其它后端一致的错误类型。

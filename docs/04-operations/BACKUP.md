@@ -18,6 +18,9 @@
     只在当前进程内获取/释放，不能发现其它进程，生产停机操作仍建议显式 `--offline`。
   - `--offline` 与 `--lease-protected` 互斥（用法错误退出码 2）。任何模式遇到活跃租约都会
     干净失败，不修改源/目标。
+  - 操作期间续约失败或租约被其它节点抢占时，命令立即取消操作上下文、停止读写并返回
+    typed `lease: ownership lost`（`lease.ErrLeaseLost`）；续约、释放与关闭租约后端的
+    错误都会反映到最终结果，不会被静默忽略。租约丢失后的重试必须重新获取租约。
 - 默认只读/只写指定目标，不启动 runtime、不消费 spool、不发送平台消息。
 - 所有命令错误输出使用配置 `SecretValues()` 脱敏；归档 manifest、日志与错误不包含密钥材料或
   状态明文（启用备份加密时）。
@@ -57,7 +60,12 @@ ADS、反斜杠、NUL 与空段）、mode 与 base64 数据。
 ## 3. 组件分类与默认排除
 
 状态 namespace 属于账号作用域（runtime 通过 `state.Scoped` 加上 `<account>/` 前缀）；归档保留
-原始 namespace 以保持租户/账号隔离，并校验记录不能属于 manifest/配置中的其它账号。组件分类：
+原始 namespace 以保持租户/账号隔离。每个状态组件的全部记录都必须位于该组件账号作用域的
+`<account>/` 前缀内：其它账号、manifest 未列出的第三方 namespace、裸 namespace 或仅共享前缀
+的兄弟账号（如 `default/onebot/100012/...`）在 `backup verify`、`backup restore` 的
+memory/file/sqlite/Redis 目标与归档解码阶段一律返回 `backup: account scope violation`
+（`backup.ErrScopeViolation`），不会写入目标；`backup create` 也拒绝未按当前账号前缀
+作用域化的记录。组件分类：
 
 | 组件 | 来源 namespace（去掉账号前缀后） |
 |---|---|
@@ -151,7 +159,8 @@ remilia backup restore --config config.v2.yaml --archive backup.rbk \
 
 1. 读取并校验 manifest/版本；按配置构造 keyring，检查加密/明文策略；确认归档账号与目标配置
    匹配；在写任何目标前执行租约保护。
-2. 完整解码校验归档（错误 key/损坏/截断/缺失组件/作用域违规都在写目标前失败）。
+2. 完整解码校验归档（错误 key/损坏/截断/缺失组件/作用域违规——包括 manifest 未列出的
+   第三方 namespace——都在写目标前失败，对所有目标后端一致生效）。
 3. 目标非空检查（每个账号 store 的存活记录；媒体目录文件数；共享 Redis 仅检查该账号前缀）；
    非空且无 `--overwrite` 返回 `backup: target is not empty`。`--dry-run` 到此输出计划并退出。
 4. 按账号恢复：通过 `state.Replacer` 原子替换目标作用域（文件后端 staging+journal+rename、
@@ -208,9 +217,11 @@ remilia state migrate --config config.v2.yaml \
   目标包含源的部分子集且值/TTL 语义一致（中断后的部分迁移）可安全重跑并原子替换补齐。提交前
   失败、取消或存储错误不会留下半成品新数据（文件 staging+journal 崩溃由下次 Open/ReplaceDir
   恢复；SQLite 事务回滚；Redis 事务不执行）；提交后重新枚举目标核对记录数与确定性校验和及
-  TTL 语义。
-- 不支持/畸形键布局（例如 Redis 前缀下无 `:` 分隔的原始键）会返回 `state: unsupported key
-  layout` 并列出键，不静默跳过。
+  TTL 语义，任何记录丢失、值变化或 TTL 语义不一致都会返回 `state/migrate: verification failed`
+  并非零退出，绝不输出 `verified=true`。
+- 不支持/畸形键布局（例如 Redis 前缀下无 `:` 分隔、空 namespace/key 或非法 `%` 转义）会返回
+  `state: unsupported key layout` 并列出键，不静默跳过或猜测。Redis 键布局与 namespace 编码
+  见第 7 节：`connector:<name>` 等含冒号 namespace 可跨后端无损往返。
 - 迁移完成（非 dry-run）后也会运行 `remilia doctor` 离线检查（当前配置投影），失败非零退出。
 - 加密配置：`secrets.encryption` 与 `encrypt_state` 同样作用于源/目标 store；加密源在导出时
   解密、目标启用加密时按目标 active key 重新封装，历史明文按 `allow_legacy_plaintext` 策略
@@ -234,11 +245,15 @@ remilia state migrate --config config.v2.yaml \
 
 ## 7. 后端特性与已知限制
 
-- **Redis namespace 枚举**：键布局固定为 `<prefix><namespace>:<key>`，`state.Exporter` 在枚举
-  namespace 时按第一个 `:` 拆分。key 自身可以包含 `:`；但 namespace 本身包含 `:`（例如
-  `connector:<name>`）在跨后端备份/迁移时无法从键名唯一反解，会按第一个 `:` 拆分——这类
-  namespace 请使用 file/sqlite 后端或避免跨 Redis 后端迁移。畸形键（无分隔符或空
-  namespace/key）会显式返回 `state: unsupported key layout`。
+- **Redis 键布局与 namespace 编码**：键布局为 `<prefix><encoded-namespace>:<key>`。为保证
+  含冒号 namespace 可无损反解，namespace 中的 `%` 编码为 `%25`、`:` 编码为 `%3A`；不含
+  `%`/`:` 的普通 namespace（如 `fsm`、`acl` 以及账号前缀内的常规路径）保持原布局不变，
+  key 原样保留且可以包含 `:`。因此运行时使用的 `connector:<name>`（以及嵌套含冒号
+  namespace）在 Redis↔file/sqlite/Redis 备份与迁移中保持原始 namespace/key，可按原
+  namespace 读取。非法 `%` 转义、空 namespace/key 或无分隔符的键显式返回
+  `state: unsupported key layout`，不静默猜测。旧版本把含冒号 namespace 直接以未编码形式
+  写入 Redis 的键无法与 key 内含冒号唯一区分；升级后请在维护窗口删除/重写这些旧键
+  （例如删除旧 `connector:<name>` 状态让节点重建游标），不要把旧编码猜测当作迁移结果。
 - **Redis 事务**：`ReplaceScope` 使用 `MULTI/EXEC`，要求所有键位于同一 Redis 实例/槽位；当前
   键布局未加 hash tag，Redis Cluster 跨槽事务会返回错误且不产生部分写入。
 - **memory 后端**：进程内状态无跨进程持久化；备份/迁移到 memory 只在当前命令生命周期内验
@@ -274,4 +289,4 @@ remilia state migrate --config config.v2.yaml \
   - 性能与长期稳定性：`BenchmarkBackupArchiveStreaming`（5000 条记录单并发流式写+校验）、
     大规模重复原子写临时文件清理测试；Redis/etcd 服务测试在本地未配置环境时显式跳过，由
     CI services 执行。
-- 变异红/绿证据见 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md) 的 #428 行。
+- 变异红/绿证据见 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md) 的 #428 / #535 行。

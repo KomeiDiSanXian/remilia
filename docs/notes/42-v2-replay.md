@@ -118,7 +118,10 @@ Redis 的历史长度最终受 Stream 自身保留策略（`XTRIM`/`MAXLEN`，�
 
 `remilia-replay` 默认使用**进程内 memory state**，避免回放写生产状态。需要
 接近生产语义时，显式传 `-state-dir` 指向生产状态目录的**副本**（file store）。
-Redis state 不在回放路径中自动打开。离线 Host 注入 `offline=true`（#345）：
+Redis state 不在回放路径中自动打开。`-state-dir` 通过 `app.OpenStateStore` 打开，
+因此会按配置套用与生产 `BuildState` 相同的账号作用域信封加密包装（`secrets.encryption`
++ `encrypt_state`）：加密状态在插件 `Get/List` 前解密，密钥缺失/错误明确失败
+（#535）。离线 Host 注入 `offline=true`（#345）：
 `messagelog`/`auditlog` 使用空存储并跳过保留清理，AI 文件知识库改用内存存储，
 插件数据目录不会被创建、修改或删除。
 

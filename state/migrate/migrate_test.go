@@ -507,10 +507,148 @@ func TestMigrateRedisUnsupportedKeyReportsAndPreservesDestination(t *testing.T) 
 	}
 }
 
+// TestMigrateConnectorNamespacePreservedAcrossBackends 是 #535 回归：connector:<name>
+// 含冒号 namespace 与含冒号 key 在所有后端对（含 Redis，需 REDIS_URL）之间迁移后
+// 仍可按原始 namespace/key 读取，校验和一致且重跑幂等。
+func TestMigrateConnectorNamespacePreservedAcrossBackends(t *testing.T) {
+	factories := backendFactories(t)
+	for _, srcF := range factories {
+		for _, dstF := range factories {
+			t.Run(srcF.name+"-to-"+dstF.name, func(t *testing.T) {
+				ctx := context.Background()
+				src := srcF.new(t)
+				dst := dstF.new(t)
+				const (
+					connectorNS = "default/onebot/10001/connector:feed"
+					nestedNS    = "default/onebot/10001/connector:feed:state"
+					plainNS     = "default/onebot/10001/fsm"
+				)
+				for ns, key := range map[string]string{
+					connectorNS: "cursor",
+					nestedNS:    "k:1",
+					plainNS:     "user:1",
+				} {
+					if err := src.Put(ctx, ns, key, []byte("value:"+ns+":"+key)); err != nil {
+						t.Fatalf("seed Put %s/%s: %v", ns, key, err)
+					}
+				}
+				wantEntries, err := state.SnapshotAll(ctx, src)
+				if err != nil {
+					t.Fatalf("snapshot source: %v", err)
+				}
+				wantChecksum := state.ChecksumEntries(wantEntries)
+				result, err := Run(ctx, src, dst, Options{})
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if !result.Verified || result.SourceRecords != 3 || result.Checksum != wantChecksum {
+					t.Fatalf("result = %+v, want verified 3 checksum %s", result, wantChecksum)
+				}
+				for ns, key := range map[string]string{
+					connectorNS: "cursor",
+					nestedNS:    "k:1",
+					plainNS:     "user:1",
+				} {
+					got, err := dst.Get(ctx, ns, key)
+					if err != nil || string(got) != "value:"+ns+":"+key {
+						t.Fatalf("destination Get(%q,%q) = (%q, %v)", ns, key, got, err)
+					}
+				}
+				destEntries, err := state.SnapshotAll(ctx, dst)
+				if err != nil {
+					t.Fatalf("destination SnapshotAll: %v", err)
+				}
+				foundConnector := false
+				for _, entry := range destEntries {
+					if entry.Namespace == connectorNS {
+						foundConnector = true
+					}
+					if entry.Namespace == "default/onebot/10001/connector" {
+						t.Fatalf("connector namespace was split/mangled in destination: %+v", destEntries)
+					}
+				}
+				if !foundConnector {
+					t.Fatalf("destination entries = %+v, missing namespace %q", destEntries, connectorNS)
+				}
+				again, err := Run(ctx, src, dst, Options{})
+				if err != nil || !again.AlreadyMigrated || !again.Verified || again.RecordsSkipped != 3 {
+					t.Fatalf("idempotent rerun = (%+v, %v)", again, err)
+				}
+			})
+		}
+	}
+}
+
+// TestMigrateVerificationFailsOnDestinationMismatch 证明提交后校验在目标丢记录、
+// 改值或改变 TTL 语义时返回 ErrVerification，绝不报告 verified=true（#535）。
+func TestMigrateVerificationFailsOnDestinationMismatch(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		now       func() time.Time
+		seedTTL   bool
+		transform func([]state.Entry) []state.Entry
+	}{
+		{
+			name: "dropped_record",
+			transform: func(in []state.Entry) []state.Entry {
+				return in[:len(in)-1]
+			},
+		},
+		{
+			name: "changed_value",
+			transform: func(in []state.Entry) []state.Entry {
+				out := make([]state.Entry, len(in))
+				for i, e := range in {
+					out[i] = e.Clone()
+				}
+				out[0].Value = []byte("corrupted-after-write")
+				return out
+			},
+		},
+		{
+			name:    "ttl_class_changed",
+			seedTTL: true,
+			transform: func(in []state.Entry) []state.Entry {
+				out := make([]state.Entry, len(in))
+				for i, e := range in {
+					out[i] = e.Clone()
+					out[i].ExpiresAt = nil
+				}
+				return out
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := state.NewMemory()
+			var opts []state.Opt
+			if tc.seedTTL {
+				opts = append(opts, state.WithTTL(time.Hour))
+			}
+			if err := src.Put(ctx, "default/onebot/10001/connector:feed", "cursor", []byte("v1"), opts...); err != nil {
+				t.Fatalf("seed Put 1: %v", err)
+			}
+			if err := src.Put(ctx, "default/onebot/10001/fsm", "k", []byte("v2")); err != nil {
+				t.Fatalf("seed Put 2: %v", err)
+			}
+			dst := &faultStore{base: state.NewMemory(), mutateReplace: tc.transform}
+			result, err := Run(ctx, src, dst, Options{})
+			if !errors.Is(err, ErrVerification) {
+				t.Fatalf("Run result=%+v error=%v, want ErrVerification", result, err)
+			}
+			if result.Verified {
+				t.Fatalf("mismatched migration reported Verified=true: %+v", result)
+			}
+		})
+	}
+}
+
 type faultStore struct {
 	base           state.Store
 	failNamespaces error
 	failReplace    error
+	mutateReplace  func([]state.Entry) []state.Entry
 }
 
 func (f *faultStore) Get(ctx context.Context, ns, key string) ([]byte, error) {
@@ -540,6 +678,9 @@ func (f *faultStore) ExportNamespace(ctx context.Context, ns string) ([]state.En
 func (f *faultStore) ReplaceScope(ctx context.Context, prefix string, entries []state.Entry) error {
 	if f.failReplace != nil {
 		return f.failReplace
+	}
+	if f.mutateReplace != nil {
+		entries = f.mutateReplace(entries)
 	}
 	return f.base.(state.Replacer).ReplaceScope(ctx, prefix, entries)
 }

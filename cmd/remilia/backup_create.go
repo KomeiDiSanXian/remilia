@@ -25,6 +25,8 @@ type backupCreateOptions struct {
 	LeaseProtected bool
 	IncludeMedia   bool
 	IncludeCache   bool
+	// guardHooks 仅用于包内确定性测试注入租约/时钟；CLI 解析不设置。
+	guardHooks ownershipGuardHooks
 }
 
 func parseBackupCreateArgs(args []string, stderr io.Writer) (backupCreateOptions, error) {
@@ -85,7 +87,7 @@ func runBackupCreate(ctx context.Context, args []string, stdout, stderr io.Write
 	return 0
 }
 
-func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreateOptions, stdout io.Writer) error {
+func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreateOptions, stdout io.Writer) (retErr error) {
 	accounts, err := selectConfigAccounts(cfg, opts.Account)
 	if err != nil {
 		return err
@@ -114,11 +116,17 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 		}
 	}
 	refs := accountRefs(accounts)
-	guard, err := acquireOwnershipGuard(ctx, cfg, refs, opts.Offline, opts.LeaseProtected)
+	guard, err := acquireOwnershipGuardWith(ctx, cfg, refs, opts.Offline, opts.LeaseProtected, opts.guardHooks)
 	if err != nil {
 		return err
 	}
-	defer guard.Close()
+	ctx = guard.Context()
+	defer func() {
+		retErr = errors.Join(retErr, guard.Close())
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	now := time.Now().UTC()
 	accountKeys := make([]string, 0, len(accounts))
@@ -126,10 +134,6 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 		accountKeys = append(accountKeys, ac.AccountRef().Key())
 	}
 	sort.Strings(accountKeys)
-	otherAccountKeys := make([]string, 0, len(cfg.Accounts))
-	for _, ac := range cfg.Accounts {
-		otherAccountKeys = append(otherAccountKeys, ac.AccountRef().Key())
-	}
 
 	type groupedRecords struct {
 		account string
@@ -152,6 +156,9 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 	sharedRedis := backend == "redis"
 	totalRecords := 0
 	for _, ac := range accounts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ref := ac.AccountRef()
 		accountKey := ref.Key()
 		store, closeStore, err := app.OpenStateStore(ctx, cfg, ac, app.StateBackendSpec{})
@@ -168,14 +175,9 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 				return err
 			}
 			ns := entry.Namespace
-			if sharedRedis && !strings.HasPrefix(ns, accountKey+"/") {
-				continue
-			}
-			for _, other := range otherAccountKeys {
-				if other != accountKey && strings.HasPrefix(ns, other+"/") {
-					return fmt.Errorf("%w: namespace %q belongs to account %s but was found in store for %s",
-						backup.ErrScopeViolation, ns, other, accountKey)
-				}
+			if !strings.HasPrefix(ns, accountKey+"/") {
+				return fmt.Errorf("%w: namespace %q is outside account scope %q",
+					backup.ErrScopeViolation, ns, accountKey)
 			}
 			logical := ns
 			if after, ok := strings.CutPrefix(ns, accountKey+"/"); ok {
@@ -289,6 +291,9 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 			Algorithm: backup.EncryptionAlgorithm,
 			KeyIDs:    []string{ring.ActiveKeyID()},
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := backup.WriteFileAtomic(opts.Out, manifest, archiveEntries); err != nil {
 		return err

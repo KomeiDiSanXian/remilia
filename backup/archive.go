@@ -449,10 +449,6 @@ func walkArchive(r io.Reader, opts VerifyOptions, sink archiveSink) (VerifyRepor
 	for _, comp := range man.Components {
 		remainingIDs[comp.ID] = struct{}{}
 	}
-	manifestAccounts := make(map[string]struct{}, len(man.Accounts))
-	for _, acct := range man.Accounts {
-		manifestAccounts[acct] = struct{}{}
-	}
 	for _, comp := range man.Components {
 		header, err := readHeader(br)
 		if err != nil {
@@ -513,7 +509,7 @@ func walkArchive(r io.Reader, opts VerifyOptions, sink archiveSink) (VerifyRepor
 				return nil
 			},
 		}
-		count, err := decodePayload(payloadBR, comp, opts, wrappedSink, manifestAccounts)
+		count, err := decodePayload(payloadBR, comp, opts, wrappedSink)
 		if err != nil {
 			return VerifyReport{}, err
 		}

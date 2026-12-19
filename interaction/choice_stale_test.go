@@ -837,8 +837,9 @@ func TestAwaitChoiceConcurrentClicksAndPromptChangesOnlyOneTransition538(t *test
 		if clicked.res.Handled && clicked.res.Value != "old-a" {
 			t.Fatalf("handled click value = %q, want old-a", clicked.res.Value)
 		}
-		if !clicked.res.Handled && clicked.res.Outcome != OutcomeStale && clicked.res.Outcome != OutcomeUnknown {
-			t.Fatalf("rejected click outcome = %+v, want stale or unknown", clicked.res)
+		// 并发替换期间旧 handler 可能已撤销而记录尚未删除，此时 Route 安全返回 no_handler（无状态变更，#622）。
+		if !clicked.res.Handled && clicked.res.Outcome != OutcomeStale && clicked.res.Outcome != OutcomeUnknown && clicked.res.Outcome != OutcomeNoHandler {
+			t.Fatalf("rejected click outcome = %+v, want stale, unknown or no_handler", clicked.res)
 		}
 		wantState := "idle"
 		if clicked.res.Handled {

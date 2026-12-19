@@ -23,7 +23,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/replay"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
-	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 )
 
 const (
@@ -235,18 +234,23 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	deps := app.Deps{Registry: registry, Logger: logger, I18n: bundle, Logs: logs, Version: currentVersionInfo()}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var st state.Store
 	if opts.stateDir != "" {
-		store, err := filestore.Open(filestore.Config{Dir: opts.stateDir})
+		// 与生产 BuildState 相同：按配置启用账号作用域信封加密，避免把密文
+		// 直接交给插件 Get/List；keyring 不可用时明确失败（#535）。
+		store, closeStore, err := app.OpenStateStore(ctx, cfg, ac, app.StateBackendSpec{
+			Backend: "file",
+			Dir:     opts.stateDir,
+		})
 		if err != nil {
 			fmt.Fprintln(stderr, "remilia-replay: state:", err)
 			return exitError
 		}
 		st = store
+		defer func() { _ = closeStore() }()
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	report, err := replay.Run(ctx, replay.Options{
 		Config:              cfg,
 		Account:             ac,
