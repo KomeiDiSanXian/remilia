@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,6 +31,7 @@ func TestRemiliaStateMigrateCLIFileToSQLiteDryRunIdempotentAndConflicts(t *testi
 		{Namespace: "jobs", Key: "job:1", Value: []byte(`{"state":"pending"}`)},
 		{Namespace: "acl", Key: "user:2", Value: []byte(`{"deny":true}`)},
 		{Namespace: "welcome", Key: "global:message", Value: []byte("欢迎")},
+		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"etag":"v1"}`)},
 	})
 	sourceEntries := snapshotCLIAccountRaw(t, srcCfgPath, acct)
 	sourceChecksum := state.ChecksumEntries(sourceEntries)
@@ -41,7 +43,7 @@ func TestRemiliaStateMigrateCLIFileToSQLiteDryRunIdempotentAndConflicts(t *testi
 		"--to-backend", "sqlite", "--to-dir", dstRoot, "--offline", "--dry-run")
 	assertCode(t, code, 0, out, errOut)
 	assertContainsFold(t, out, "dry-run")
-	assertContainsFold(t, out, "would_write=6")
+	assertContainsFold(t, out, "would_write=7")
 	assertFileAbsent(t, dstDBPath)
 
 	// 实际迁移：数量/校验和验证 + post-migrate doctor。
@@ -88,6 +90,10 @@ func TestRemiliaStateMigrateCLIFileToSQLiteDryRunIdempotentAndConflicts(t *testi
 	}
 	if !expiringSeen {
 		t.Fatal("migrated TTL key not found")
+	}
+	// connector:<name> 含冒号 namespace 必须可按原 namespace/key 读取（#535）。
+	if got, err := dst.Get(ctx, acct+"/connector:feed", "cursor"); err != nil || string(got) != `{"etag":"v1"}` {
+		t.Fatalf("migrated connector state = (%q, %v), want original namespace", got, err)
 	}
 
 	// 幂等重跑：already-migrated，不修改目标。
@@ -183,6 +189,8 @@ func TestRemiliaStateMigrateCLIRedisRoundTripEnvGated(t *testing.T) {
 		{Namespace: "fsm", Key: "k-键", Value: []byte("v"), TTL: time.Hour},
 		{Namespace: "misc", Key: "empty", Value: nil},
 		{Namespace: "permission", Key: "user:1", Value: []byte("owner")},
+		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"seen":["a"],"etag":"t1"}`)},
+		{Namespace: "connector:feed:state", Key: "health:last", Value: []byte("up")},
 	})
 	sourceEntries := snapshotCLIAccountRaw(t, srcCfgPath, acct)
 	sourceChecksum := state.ChecksumEntries(sourceEntries)
@@ -264,9 +272,165 @@ func TestRemiliaStateMigrateCLIRedisRoundTripEnvGated(t *testing.T) {
 	if state.ChecksumEntries(fileEntries) != sourceChecksum {
 		t.Fatalf("file reverse migration checksum = %s, want %s", state.ChecksumEntries(fileEntries), sourceChecksum)
 	}
+	for _, check := range []struct {
+		namespace, key, want string
+	}{
+		{"connector:feed", "cursor", `{"seen":["a"],"etag":"t1"}`},
+		{"connector:feed:state", "health:last", "up"},
+	} {
+		got, err := fileStore.Get(ctx, acct+"/"+check.namespace, check.key)
+		if err != nil || string(got) != check.want {
+			t.Fatalf("redis->file connector state %s/%s = (%q, %v), want %q", check.namespace, check.key, got, err, check.want)
+		}
+	}
+	// Redis -> sqlite：Redis namespace 编码必须在另一后端还原为原始含冒号 namespace。
+	sqliteRoot := filepath.Join(root, "redis-to-sqlite")
+	argsToSQLite := []string{"state", "migrate", "--config", srcCfgPath,
+		"--from-backend", "redis", "--from-addr", info.Addr, "--from-prefix", prefix}
+	if info.Username != "" {
+		argsToSQLite = append(argsToSQLite, "--from-username", info.Username)
+	}
+	if info.Password != "" {
+		argsToSQLite = append(argsToSQLite, "--from-password", info.Password)
+	}
+	argsToSQLite = append(argsToSQLite,
+		"--to-backend", "sqlite", "--to-dir", sqliteRoot, "--offline")
+	code, out, errOut = execStateCLI(t, ctx, argsToSQLite...)
+	assertCode(t, code, 0, out, errOut)
+	assertContainsFold(t, out, "verified=true")
+	sqlitePath := filepath.Join(sqliteRoot, "default", "onebot", "10001", "state.db")
+	sqliteStore, closeSQLite, err := app.OpenStateStore(ctx, loadCLITestConfig(t, srcCfgPath),
+		cliAccountByKey(t, loadCLITestConfig(t, srcCfgPath), acct),
+		app.StateBackendSpec{Backend: "sqlite", Dir: sqlitePath})
+	if err != nil {
+		t.Fatalf("open sqlite dest: %v", err)
+	}
+	sqliteEntries, sqliteSnapErr := state.SnapshotAll(ctx, sqliteStore)
+	sqliteCloseErr := closeSQLite()
+	if sqliteSnapErr != nil || sqliteCloseErr != nil {
+		t.Fatalf("snapshot sqlite dest: snap=%v close=%v", sqliteSnapErr, sqliteCloseErr)
+	}
+	if state.ChecksumEntries(sqliteEntries) != sourceChecksum {
+		t.Fatalf("sqlite reverse migration checksum = %s, want %s", state.ChecksumEntries(sqliteEntries), sourceChecksum)
+	}
+	// Redis -> Redis（不同前缀）：编码键复制后仍需还原原始 namespace/key。
+	copyPrefix := prefix + "copy:"
+	argsRedisToRedis := []string{"state", "migrate", "--config", srcCfgPath,
+		"--from-backend", "redis", "--from-addr", info.Addr, "--from-prefix", prefix,
+		"--to-backend", "redis", "--to-addr", info.Addr, "--to-prefix", copyPrefix}
+	if info.Username != "" {
+		argsRedisToRedis = append(argsRedisToRedis, "--from-username", info.Username, "--to-username", info.Username)
+	}
+	if info.Password != "" {
+		argsRedisToRedis = append(argsRedisToRedis, "--from-password", info.Password, "--to-password", info.Password)
+	}
+	argsRedisToRedis = append(argsRedisToRedis, "--offline")
+	code, out, errOut = execStateCLI(t, ctx, argsRedisToRedis...)
+	assertCode(t, code, 0, out, errOut)
+	assertContainsFold(t, out, "verified=true")
+	copyStore, err := redisstore.Open(ctx, redisstore.Config{Client: client, Prefix: copyPrefix})
+	if err != nil {
+		t.Fatalf("open redis copy dest: %v", err)
+	}
+	copyEntries, err := state.SnapshotAll(ctx, copyStore)
+	if err != nil {
+		t.Fatalf("snapshot redis copy dest: %v", err)
+	}
+	if state.ChecksumEntries(copyEntries) != sourceChecksum {
+		t.Fatalf("redis->redis migration checksum = %s, want %s", state.ChecksumEntries(copyEntries), sourceChecksum)
+	}
+	got, err := copyStore.Get(ctx, acct+"/connector:feed", "cursor")
+	if err != nil || string(got) != `{"seen":["a"],"etag":"t1"}` {
+		t.Fatalf("redis->redis connector state = (%q, %v)", got, err)
+	}
 	// 源数据未被改变。
 	if after := snapshotCLIAccountRaw(t, srcCfgPath, acct); state.ChecksumEntries(after) != sourceChecksum {
 		t.Fatal("source changed by redis round trip")
+	}
+}
+
+// TestConnectorNamespaceMigratesRedisToFile 是 #535 的具体回归：需要 REDIS_URL，
+// 未配置时显式跳过。Redis 中账号作用域的 connector:<name> namespace 迁移到 file
+// 后必须仍可按原 namespace/key 读取且校验通过。
+func TestConnectorNamespaceMigratesRedisToFile(t *testing.T) {
+	info := cliRedisFromEnv(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	acct := "default/onebot/10001"
+	cfgPath := writeCLIBackupConfig(t, filepath.Join(root, "cfg"), cliTestConfigOptions{
+		Accounts:     []cliTestAccount{{Tenant: "default", Platform: "onebot", Account: "10001"}},
+		StateBackend: "file",
+	})
+	opt, err := redis.ParseURL(info.Raw)
+	if err != nil {
+		t.Fatalf("ParseURL: %v", err)
+	}
+	client := redis.NewClient(opt)
+	t.Cleanup(func() { _ = client.Close() })
+	prefix := "connector-migrate-" + testutil.UniqueName(t, "") + ":"
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		iter := client.Scan(cleanupCtx, 0, escapeRedisGlob(prefix)+"*", 128).Iterator()
+		var keys []string
+		for key := range iter.Vals(cleanupCtx) {
+			keys = append(keys, key)
+		}
+		if len(keys) > 0 {
+			_ = client.Del(cleanupCtx, keys...).Err()
+		}
+	})
+	srcStore, err := redisstore.Open(ctx, redisstore.Config{Client: client, Prefix: prefix})
+	if err != nil {
+		t.Fatalf("open redis source: %v", err)
+	}
+	connectorNS := acct + "/connector:feed"
+	if err := srcStore.Put(ctx, connectorNS, "cursor", []byte(`{"etag":"v1"}`), state.WithTTL(time.Hour)); err != nil {
+		t.Fatalf("Put connector cursor: %v", err)
+	}
+	if err := srcStore.Put(ctx, connectorNS, "health:last", []byte("ok")); err != nil {
+		t.Fatalf("Put connector health: %v", err)
+	}
+	srcEntries, err := state.SnapshotAll(ctx, srcStore)
+	if err != nil {
+		t.Fatalf("snapshot redis source: %v", err)
+	}
+	srcChecksum := state.ChecksumEntries(srcEntries)
+
+	dstRoot := filepath.Join(root, "redis-to-file")
+	args := []string{"state", "migrate", "--config", cfgPath,
+		"--from-backend", "redis", "--from-addr", info.Addr, "--from-prefix", prefix}
+	if info.Username != "" {
+		args = append(args, "--from-username", info.Username)
+	}
+	if info.Password != "" {
+		args = append(args, "--from-password", info.Password)
+	}
+	args = append(args, "--to-backend", "file", "--to-dir", dstRoot, "--offline")
+	code, out, errOut := execStateCLI(t, ctx, args...)
+	assertCode(t, code, 0, out, errOut)
+	assertContainsFold(t, out, "verified=true")
+
+	cfg := loadCLITestConfig(t, cfgPath)
+	dstStore, closeDst, err := app.OpenStateStore(ctx, cfg, cliAccountByKey(t, cfg, acct),
+		app.StateBackendSpec{Backend: "file", Dir: filepath.Join(dstRoot, "default", "onebot", "10001", "state")})
+	if err != nil {
+		t.Fatalf("open migrated file store: %v", err)
+	}
+	dstEntries, snapErr := state.SnapshotAll(ctx, dstStore)
+	closeErr := closeDst()
+	if snapErr != nil || closeErr != nil {
+		t.Fatalf("snapshot migrated file: snap=%v close=%v", snapErr, closeErr)
+	}
+	if state.ChecksumEntries(dstEntries) != srcChecksum {
+		t.Fatalf("file migration checksum = %s, want %s", state.ChecksumEntries(dstEntries), srcChecksum)
+	}
+	got, err := dstStore.Get(ctx, connectorNS, "cursor")
+	if err != nil || string(got) != `{"etag":"v1"}` {
+		t.Fatalf("migrated connector cursor = (%q, %v), want original value at connector:feed", got, err)
+	}
+	if _, err := dstStore.Get(ctx, acct+"/connector", "feed:cursor"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("mangled legacy namespace unexpectedly readable: %v", err)
 	}
 }
 

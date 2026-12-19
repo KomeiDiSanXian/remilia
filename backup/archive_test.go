@@ -513,6 +513,76 @@ func TestBackupManifestValidationScopeAndMediaPathSafety(t *testing.T) {
 	}
 }
 
+// TestBackupVerifyRejectsUnlistedForeignNamespace 是 #535 回归：归档组件中的
+// 任意状态记录必须位于组件账号作用域 <account>/ 内；不仅 manifest 中列出的其它
+// 账号，未列出的第三方 namespace 与同前缀兄弟账号（default/onebot/100012/...）
+// 也必须返回 ErrScopeViolation（Verify/Decode 均拒绝，明文与加密记录一致）。
+func TestBackupVerifyRejectsUnlistedForeignNamespace(t *testing.T) {
+	ctx := context.Background()
+	payload := func(t *testing.T, ns, account string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := EncodeStateRecords(ctx, &buf, AccountScope(account), nil, []StateRecord{
+			{Namespace: ns, Key: "k", Value: []byte("v")},
+		}); err != nil {
+			t.Fatalf("EncodeStateRecords: %v", err)
+		}
+		return buf.Bytes()
+	}
+	cases := []struct {
+		name     string
+		ns       string
+		accounts []string
+	}{
+		{name: "unlisted_foreign_account", ns: "other/platform/other/fsm", accounts: []string{testAccount}},
+		{name: "listed_foreign_account", ns: "other/platform/999/fsm", accounts: []string{testAccount, "other/platform/999"}},
+		{name: "sibling_prefix_account", ns: testAccount + "2/fsm", accounts: []string{testAccount}},
+		{name: "bare_namespace", ns: "fsm", accounts: []string{testAccount}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := payload(t, tc.ns, testAccount)
+			comp := validComponent(testAccount+"/fsm", "fsm", KindState, testAccount, StatePayloadFormat, 1, data)
+			man := testManifest(tc.accounts, comp)
+			var buf bytes.Buffer
+			if err := WriteArchive(&buf, man, []ArchiveEntry{{Component: comp, Data: data}}); err != nil {
+				t.Fatalf("WriteArchive: %v", err)
+			}
+			if _, err := VerifyReader(bytes.NewReader(buf.Bytes()), VerifyOptions{}); !errors.Is(err, ErrScopeViolation) {
+				t.Fatalf("VerifyReader error = %v, want ErrScopeViolation", err)
+			}
+			if _, err := DecodeReader(bytes.NewReader(buf.Bytes()), VerifyOptions{}); !errors.Is(err, ErrScopeViolation) {
+				t.Fatalf("DecodeReader error = %v, want ErrScopeViolation", err)
+			}
+		})
+	}
+
+	t.Run("encrypted_unlisted_foreign_namespace", func(t *testing.T) {
+		ring := testKeyring(t, 0x2a)
+		scope := AccountScope(testAccount)
+		var data bytes.Buffer
+		if err := EncodeStateRecords(ctx, &data, scope, ring, []StateRecord{
+			{Namespace: "other/platform/other/fsm", Key: "k", Value: []byte("v")},
+		}); err != nil {
+			t.Fatalf("EncodeStateRecords encrypted: %v", err)
+		}
+		comp := validComponent(testAccount+"/fsm", "fsm", KindState, testAccount, StatePayloadFormat, 1, data.Bytes())
+		comp.Encryption = EncryptionMetadata(scope, ring)
+		man := testManifest([]string{testAccount}, comp)
+		man.Encryption = EncryptionSummary{Enabled: true, Algorithm: EncryptionAlgorithm, KeyIDs: []string{ring.ActiveKeyID()}}
+		var buf bytes.Buffer
+		if err := WriteArchive(&buf, man, []ArchiveEntry{{Component: comp, Data: data.Bytes()}}); err != nil {
+			t.Fatalf("WriteArchive encrypted: %v", err)
+		}
+		if _, err := VerifyReader(bytes.NewReader(buf.Bytes()), VerifyOptions{Keyring: ring}); !errors.Is(err, ErrScopeViolation) {
+			t.Fatalf("VerifyReader encrypted error = %v, want ErrScopeViolation", err)
+		}
+		if _, err := DecodeReader(bytes.NewReader(buf.Bytes()), VerifyOptions{Keyring: ring}); !errors.Is(err, ErrScopeViolation) {
+			t.Fatalf("DecodeReader encrypted error = %v, want ErrScopeViolation", err)
+		}
+	})
+}
+
 func TestBackupPayloadErrorsLimitsAndContextCancellation(t *testing.T) {
 	ctx := context.Background()
 	canceled, cancel := context.WithCancel(ctx)

@@ -26,6 +26,34 @@ type StateBackendSpec struct {
 	Prefix   string
 }
 
+// WrapStateEncryption 按配置与账号作用域为任意 state.Store 套上信封加密包装。
+//
+// 生产运行时、备份/迁移和离线回放（#535）共用同一包装逻辑：启用
+// secrets.encryption 且 encrypt_state 生效时返回 *encrypted.Store；已经包装过的
+// store 原样返回，避免重复加密导致插件读到密文或二次封装。keyring 不可用时返回
+// 明确错误，绝不降级为明文读取。
+func WrapStateEncryption(cfg *Config, ac AccountConfig, store state.Store) (state.Store, error) {
+	if cfg == nil || !cfg.EncryptsState() {
+		return store, nil
+	}
+	if _, ok := store.(*encrypted.Store); ok {
+		return store, nil
+	}
+	ring, err := cfg.EncryptionKeyring()
+	if err != nil {
+		return nil, err
+	}
+	wrapped, err := encrypted.New(store, encrypted.Config{
+		Scope:                ac.AccountRef().Key(),
+		Keyring:              ring,
+		AllowLegacyPlaintext: cfg.Secrets.Encryption.AllowsLegacyPlaintext(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return wrapped, nil
+}
+
 // OpenStateStore 按 spec 打开账号状态存储，并应用与 BuildState 相同的信封加密包装。
 func OpenStateStore(ctx context.Context, cfg *Config, ac AccountConfig, spec StateBackendSpec) (state.Store, func() error, error) {
 	if cfg == nil {
@@ -111,22 +139,10 @@ func OpenStateStore(ctx context.Context, cfg *Config, ac AccountConfig, spec Sta
 	default:
 		return nil, nil, fmt.Errorf("unsupported state backend %q", backend)
 	}
-	if cfg.EncryptsState() {
-		ring, err := cfg.EncryptionKeyring()
-		if err != nil {
-			_ = closer()
-			return nil, nil, err
-		}
-		wrapped, err := encrypted.New(store, encrypted.Config{
-			Scope:                ac.AccountRef().Key(),
-			Keyring:              ring,
-			AllowLegacyPlaintext: cfg.Secrets.Encryption.AllowsLegacyPlaintext(),
-		})
-		if err != nil {
-			_ = closer()
-			return nil, nil, err
-		}
-		return wrapped, closer, nil
+	wrapped, err := WrapStateEncryption(cfg, ac, store)
+	if err != nil {
+		_ = closer()
+		return nil, nil, err
 	}
-	return store, closer, nil
+	return wrapped, closer, nil
 }

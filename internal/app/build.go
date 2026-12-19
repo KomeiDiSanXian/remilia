@@ -936,6 +936,13 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 	if st == nil {
 		st = state.NewMemory()
 	}
+	// 与生产 BuildState 保持一致：启用状态加密时，即使调用方传入裸 store
+	// 也在这里套上账号作用域信封包装，保证插件 Get/List 永远看到明文（#535）。
+	var err error
+	st, err = WrapStateEncryption(cfg, ac, st)
+	if err != nil {
+		return nil, fmt.Errorf("state encryption: %w", err)
+	}
 	st = state.Scoped(st, account.Key())
 	codec := opts.Codec
 	if codec == nil {

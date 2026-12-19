@@ -14,6 +14,9 @@ var (
 	ErrStale = errors.New("lease: stale owner or epoch")
 	// ErrNotFound 表示 key 没有有效租约。
 	ErrNotFound = errors.New("lease: not found")
+	// ErrLeaseLost 表示操作期间租约续约失败或已被其他节点抢占（#535）。
+	// 续约失败、租约被接管或续约返回存储错误时，持有方必须立即取消操作。
+	ErrLeaseLost = errors.New("lease: ownership lost")
 )
 
 // ReasonDrained 是计划内 handover 的释放原因（#236）。

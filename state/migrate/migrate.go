@@ -255,7 +255,10 @@ func verifyDestination(ctx context.Context, dst state.Store, prefix string, srcE
 		expectedMap[recordID(entry)] = entry
 	}
 	for _, entry := range actual {
-		want := expectedMap[recordID(entry)]
+		want, ok := expectedMap[recordID(entry)]
+		if !ok {
+			return fmt.Errorf("%w: unexpected destination record %s/%s after copy", ErrVerification, entry.Namespace, entry.Key)
+		}
 		if hasExpiry(want) != hasExpiry(entry) {
 			return fmt.Errorf("%w: TTL semantics mismatch for %s/%s after copy", ErrVerification, entry.Namespace, entry.Key)
 		}

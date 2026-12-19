@@ -35,6 +35,8 @@ type stateMigrateOptions struct {
 	DryRun         bool
 	Offline        bool
 	LeaseProtected bool
+	// guardHooks 仅用于包内确定性测试注入租约/时钟；CLI 解析不设置。
+	guardHooks ownershipGuardHooks
 }
 
 // runStateCommand 执行 `remilia state <migrate>`；返回进程退出码。
@@ -153,7 +155,7 @@ func runStateMigrate(ctx context.Context, args []string, stdout, stderr io.Write
 	return 0
 }
 
-func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrateOptions, stdout io.Writer) error {
+func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrateOptions, stdout io.Writer) (retErr error) {
 	accounts, err := selectConfigAccounts(cfg, opts.Account)
 	if err != nil {
 		return err
@@ -163,14 +165,19 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 		fromBackend = normalizeStateBackend(cfg.State.Backend)
 	}
 	toBackend := normalizeStateBackend(opts.ToBackend)
-	guard, err := acquireOwnershipGuard(ctx, cfg, accountRefs(accounts), opts.Offline, opts.LeaseProtected)
+	guard, err := acquireOwnershipGuardWith(ctx, cfg, accountRefs(accounts), opts.Offline, opts.LeaseProtected, opts.guardHooks)
 	if err != nil {
 		return err
 	}
-	defer guard.Close()
+	ctx = guard.Context()
+	defer func() {
+		retErr = errors.Join(retErr, guard.Close())
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	totalSource := 0
 	totalWritten := 0
-	allVerified := true
 	for _, ac := range accounts {
 		ref := ac.AccountRef()
 		accountKey := ref.Key()
@@ -250,8 +257,11 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 		}
 		totalSource += result.SourceRecords
 		totalWritten += result.RecordsWritten
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !result.Verified && !opts.DryRun {
-			allVerified = false
+			return fmt.Errorf("migrate account %s: %w: destination verification did not pass", accountKey, migrate.ErrVerification)
 		}
 		if opts.DryRun {
 			fmt.Fprintf(stdout, "dry-run: account=%s source_records=%d dest_records_before=%d would_write=%d skipped=%d already_migrated=%t checksum=%s\n",
@@ -277,13 +287,16 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 		Timeout:    doctor.DefaultTimeout,
 	})
 	report := doctor.Run(ctx, doctorInput)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fmt.Fprintf(stdout, "post-migrate doctor: pass=%d fail=%d skip=%d unknown=%d\n",
 		report.Summary.Pass, report.Summary.Fail, report.Summary.Skip, report.Summary.Unknown)
 	if report.Failed() {
 		return fmt.Errorf("post-migrate doctor check failed: %d check(s) failed", report.Summary.Fail)
 	}
-	fmt.Fprintf(stdout, "state migrate complete from=%s to=%s accounts=%d source_records=%d written=%d verified=%t\n",
-		fromBackend, toBackend, len(accounts), totalSource, totalWritten, allVerified)
+	fmt.Fprintf(stdout, "state migrate complete from=%s to=%s accounts=%d source_records=%d written=%d verified=true\n",
+		fromBackend, toBackend, len(accounts), totalSource, totalWritten)
 	return nil
 }
 

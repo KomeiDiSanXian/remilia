@@ -26,6 +26,13 @@
 - 离线回放默认使用**内存 state**，不会读写生产状态。需要更接近生产语义时，
   先复制状态目录，再显式传 `-state-dir`（file store）。插件数据目录
   （如 `plugins.messagelog.dir`、`plugins.auditlog.dir`）在回放中始终只读/不写入。
+- `-state-dir` 按当前 `-config` 使用与生产相同的账号作用域状态包装：当
+  `secrets.encryption.enabled: true` 且 `encrypt_state` 生效时，回放会自动用配置中的
+  keyring 解密并重新按账号 scope 打开加密状态，插件 `Get/List` 只看到明文，效果与生产
+  等价；`allow_legacy_plaintext` 策略同样生效。若加密已启用但密钥缺失、未解析、key id
+  未知或密钥不匹配，回放会在插件读取状态时以明确错误失败退出（如 `wrong key` /
+  `unresolved secret reference`），不会把 `REMILIA-SEAL-V1...` 密文交给插件后静默
+  输出“生产等价”报告。`encrypt_state` 关闭时按配置保持未加密读取。
 
 构建：
 
@@ -64,7 +71,7 @@ remilia-replay \
 | `-out` | `-` | 报告输出路径 |
 | `-baseline` | 空 | 基线报告路径，`-` 表示 stdin；设置后输出 diff |
 | `-fail-on-diff` | `false` | diff 非空时退出 3 |
-| `-state-dir` | 空 | 使用该目录的 file store（应指向生产状态的副本） |
+| `-state-dir` | 空 | 使用该目录的 file store（应指向生产状态的副本）；按配置套用与生产相同的账号作用域信封加密包装，密钥不可用/不匹配时明确失败 |
 | `-version` | `false` | 打印 `distribution_version`/`framework_version` 等构建信息后退出（无需 `-account`/`-config`） |
 | `-deterministic` | `false` | 启用确定性模式（也可由配置 `replay.deterministic: true` 开启，#441） |
 | `-seed` | `0` | 确定性模式的随机/ID 种子；相同 seed 跨运行可复现 |
@@ -241,6 +248,7 @@ outbox 观测和真实平台回归；它用于发现 handler/effect 的语义漂
 | 旧事件出现在任何窗口之外 | 旧记录 `received_at` 为零，只能在 `-from/-to` 都为空时读取 |
 | `account ... not found` | `-account` 与配置 `tenant/platform/account` 不一致 |
 | 报告里 handler 很少/没有 | 插件未启用、state 为空、平台 service 缺失或事件 kind 不匹配；`external_plugins` 加载/信任失败会直接报错退出而非静默缺失；用 `-state-dir` 副本重试 |
+| `-state-dir` 回放报 `state/encrypted` / `wrong key` / `unresolved secret reference` / `plaintext not allowed` | 配置启用了 `secrets.encryption`（或 `encrypt_state`）但状态副本由不同 key/scope 加密、密钥缺失或历史明文被严格策略拒绝；使用与生产一致的 keyring/策略，或在副本与配置匹配后重试；回放不会把密文交给插件 |
 | 两次回放效果不同 | 未启用 `-deterministic` 时插件内部可能使用墙钟/随机数，或状态在两次运行间发生变化（见设计说明第 5 节）；启用确定性模式后检查报告 `nondeterminism` 中列出的未虚拟化边界 |
 | `cassette: miss in service ...` | 回放遇到未录制/已变化请求；按错误中的服务/脱敏 URL/磁带路径核对，确认请求未变后重新用 `-cassette-mode record` 录制，或显式选择 `-cassette-miss passthrough|fallback` 并在报告确认标记 |
 | `cassette: corrupt cassette ...` | 磁带 JSON 损坏、schema 版本不符或正文哈希不符；删除并重新录制该服务磁带，检查是否被外部修改/截断 |

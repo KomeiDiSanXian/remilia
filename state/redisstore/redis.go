@@ -1,6 +1,8 @@
 // Package redisstore 是共享（HA）场景的 state.Store 实现。
 //
-// 键布局：<prefix><namespace>:<key>。值按原始字节保存，TTL 使用 Redis PX。
+// 键布局：<prefix><encoded-namespace>:<key>。namespace 中的 '%' 与 ':' 编码为
+// %25/%3A（普通 namespace 保持原样），因此 connector:<name> 等含冒号 namespace
+// 可跨后端导出/迁移无损往返（#535）。值按原始字节保存，TTL 使用 Redis PX。
 // CAS 通过 Lua 保证原子性，并在更新时保留原 TTL。
 package redisstore
 
@@ -181,7 +183,7 @@ func (s *Store) List(ctx context.Context, ns, prefix string, limit int) ([]state
 		return nil, fmt.Errorf("redisstore: namespace is required: %w", err)
 	}
 	pattern := escapeGlob(s.k(ns, prefix)) + "*"
-	base := s.prefix + ns + ":"
+	base := s.prefix + encodeNamespace(ns) + ":"
 	var keys []string
 	var cursor uint64
 	for {
@@ -239,7 +241,59 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) k(ns, key string) string {
-	return s.prefix + ns + ":" + key
+	return s.prefix + encodeNamespace(ns) + ":" + key
+}
+
+// encodeNamespace 对 namespace 中的 '%' 与 ':' 做百分号转义，使键布局
+// <prefix><encoded-namespace>:<key> 可以无损还原包含冒号的 namespace（例如
+// connector:<name>）；不含 '%' 与 ':' 的普通 namespace 保持原布局不变。
+// key 本身不编码，允许包含任意字符（包括 ':'）（#535）。
+func encodeNamespace(ns string) string {
+	if !strings.ContainsAny(ns, "%:") {
+		return ns
+	}
+	var b strings.Builder
+	b.Grow(len(ns) + 4)
+	for i := 0; i < len(ns); i++ {
+		switch ns[i] {
+		case '%':
+			b.WriteString("%25")
+		case ':':
+			b.WriteString("%3A")
+		default:
+			b.WriteByte(ns[i])
+		}
+	}
+	return b.String()
+}
+
+// decodeNamespace 还原 encodeNamespace 的结果；非法转义返回 false，由调用方
+// 映射为 state.ErrUnsupportedKey，绝不静默猜测 namespace。
+func decodeNamespace(seg string) (string, bool) {
+	if !strings.Contains(seg, "%") {
+		return seg, true
+	}
+	var b strings.Builder
+	b.Grow(len(seg))
+	for i := 0; i < len(seg); i++ {
+		if seg[i] != '%' {
+			b.WriteByte(seg[i])
+			continue
+		}
+		if i+2 >= len(seg) {
+			return "", false
+		}
+		switch seg[i+1 : i+3] {
+		case "25":
+			b.WriteByte('%')
+		case "3A":
+			b.WriteByte(':')
+		default:
+			return "", false
+		}
+		i += 2
+	}
+	return b.String(), true
 }
 
 // escapeGlob 转义 Redis glob 元字符，使前缀匹配与非 Redis 后端的字节前缀一致。

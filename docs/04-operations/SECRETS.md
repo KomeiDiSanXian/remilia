@@ -152,7 +152,7 @@ egress:
 
 | 数据面 | 配置 | 行为/API |
 |---|---|---|
-| 账号状态 | `state.backend` file/sqlite/redis/memory + `encrypt_state` | `app.BuildState` 在 `secrets.encryption.enabled` 时包装 `state/encrypted.Store`，保留 `Store`/`TTLCAS`/`CondDelete` 语义并按账号 key 绑定 scope |
+| 账号状态 | `state.backend` file/sqlite/redis/memory + `encrypt_state` | `app.BuildState`/`OpenStateStore`/`WrapStateEncryption` 在 `secrets.encryption.enabled` 时包装 `state/encrypted.Store`，保留 `Store`/`TTLCAS`/`CondDelete` 语义并按账号 key 绑定 scope；备份/恢复/迁移与 `remilia-replay -state-dir` 复用同一包装，插件/回放只看到明文，keyring 不可用明确失败 |
 | admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等） |
 | 备份记录 | `encrypt_backups` | `app.CreateStateBackup(ctx,cfg,account,namespaces)` / `RestoreStateBackup`、`secret/backup.Encode/Decode`；记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取 |
 | 插件状态 | 继承 `pctx.State`（账号状态已包装） | 插件无需改动；UUID/状态读写语义保持不变 |
