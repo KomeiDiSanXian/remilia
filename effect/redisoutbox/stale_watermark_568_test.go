@@ -156,8 +156,8 @@ func TestStaleEpochCannotClaimAfterHigherEpochRelease(t *testing.T) {
 		return nil
 	})
 	empty, yielded = next.drainShard(dispatchJob{shard: pending.ShardKey, batch: 10})
-	if empty || yielded {
-		t.Fatalf("current drainShard = empty:%v yielded:%v, want false/false", empty, yielded)
+	if !empty || yielded {
+		t.Fatalf("current drainShard = empty:%v yielded:%v, want true/false", empty, yielded)
 	}
 	if got := next.Stats(); got.Sent != 1 || got.Committed != 1 {
 		t.Fatalf("current epoch stats = %+v, want sent/committed 1", got)
@@ -215,8 +215,8 @@ func TestStaleEpochCannotClaimAfterTurnExpiry(t *testing.T) {
 		return nil
 	})
 	empty, yielded = current.drainShard(dispatchJob{shard: pending.ShardKey, batch: 10})
-	if empty || yielded {
-		t.Fatalf("current drainShard = empty:%v yielded:%v", empty, yielded)
+	if !empty || yielded {
+		t.Fatalf("current drainShard = empty:%v yielded:%v, want true/false", empty, yielded)
 	}
 	if delivered.Load() != 1 || current.Stats().Committed != 1 {
 		t.Fatalf("current delivered=%d stats=%+v, want one commit", delivered.Load(), current.Stats())
