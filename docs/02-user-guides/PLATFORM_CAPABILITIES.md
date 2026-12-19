@@ -1,6 +1,6 @@
 # v2 平台能力
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 >
 > 最终以 `transport.Capabilities()`、适配器实现与生成的 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md) 为准；
 > 一致性套件位于 `transport/conformance`，漂移校验命令为 `go run ./cmd/transport-matrix -check`。
@@ -26,7 +26,7 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | `Actions` | 位图：`CapSend`、`CapEdit`、`CapDelete`、`CapReact`、`CapTyping`、`CapMute`、`CapKick` |
 | `MaxTextBytes` | 单条文本上限，0 表示未知 |
 | `MaxMediaBytes` | 单个媒体上限 |
-| `MediaUpload` / `MultiMedia` | 是否支持上传媒体 / 一条消息多个附件 |
+| `MediaUpload` / `MultiMedia` | 是否支持上传媒体 / 一条消息多个附件（Discord `ActionSend` 单条最多 10 个本地附件，超限返回 typed `ErrNotSupported`；URL 与本地文件可混合） |
 | `MediaDownload` | 是否实现 `transport.MediaDownloader`（入站媒体下载/解密）；未声明的适配器调用 `DownloadInboundMedia` 返回 typed `transport.ErrNotSupported` |
 | `Buttons` / `Embeds` / `Ephemeral` | 按钮 / 富文本卡片 / 仅调用者可见 |
 | `Markdown` / `ARK` / `Materials` / `ChannelReactions` | QQ 官方 Markdown、ARK、素材库、频道表情回应 |
@@ -45,12 +45,12 @@ if err := p.KickMember(ctx, chatID, userID); errors.Is(err, transport.ErrNotSupp
 | Telegram | polling / webhook | 文本/图片/音频/视频/文件/引用/按钮；编辑/撤回/回应；入站媒体下载（`getFile` -> HTTP，50 MiB 上限，token 脱敏） | 用户资料、输入中、MediaResolver、MediaDownloader、CursorCommitter |
 | Milky | WS + HTTP | 文本/图片/音频/视频/文件/@/@全体/引用/合并转发/群文件目录；撤回/回应；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、历史、主动推送、ForwardResolver、GroupFileManager/GroupFolderManager/GroupFileMover |
 | Satori | ws / webhook | 文本/图片/音频/视频/文件/@/@全体/引用/按钮；编辑/撤回/回应；角色/proxy/meta/internal；入站媒体经 proxy 下载（30 MiB 上限，Bearer 鉴权） | 群管理、群信息、用户资料、历史、主动推送、RoleManager、ProxyFetcher、MediaDownloader、MetaProvider、InternalCaller、CursorCommitter |
-| Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体；编辑/撤回/回应；Buttons/Embeds/Ephemeral；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
+| Discord | gateway / interactions | 文本/图片/音频/视频/文件/引用/@全体/多本地附件（单条最多 10 个，文本+URL+文件可混合）；编辑/撤回/回应；Buttons/Embeds/Ephemeral；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、AutoModerator、群信息、用户资料、历史、主动推送、输入中 |
 | QQ 官方 | webhook / ws | 文本/Markdown/ARK/图片/文件/引用；撤回/频道表情回应；按钮；媒体分片（≤100MB）与素材库；不支持统一入站媒体下载（`ErrNotSupported`） | 群管理、群信息、用户资料、MaterialManager；频道本地图片/文件返回 `ErrNotSupported`（仅图片 URL 可用） |
 | 企业微信 | ws / webhook | 文本/图片/语音/视频/文件/引用/模板卡片按钮；ws 支持媒体上传与流式，webhook 仅被动回复；两种模式都支持入站媒体下载 + `aeskey` 解密（20 MiB 上限）；一个被动 ticket 至多一帧，媒体与文本/按钮组合在发送前返回 typed `ErrNotSupported`（#542） | 主动推送、SessionNotifier、MediaDownloader；无群成员管理 |
 | Terminal | stdin | 文本；不支持入站媒体下载 | 无 |
 
-> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。企业微信 URL 回调模式不支持媒体上传/Stream（但支持入站媒体下载/解密）；企业微信一个被动回复 ticket 最多发送一帧，媒体与文本/按钮组合无法合入单条消息时在发送前返回 typed `ErrNotSupported`（#542），不会先发媒体再发第二帧；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。入站媒体下载/解密的缓存集成、安全策略与限制见 [媒体缓存](../04-operations/MEDIA_CACHE.md)。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
+> 说明：按钮/Embeds 在不支持的平台会降级为文本；`Ephemeral` 只在 Discord interaction followup 等路径生效。Discord `ActionSend` 的文本/提及合并为 `content`，媒体 URL 按片段顺序以换行追加到 `content`，本地 `file_path` 媒体作为同一条 multipart 消息的全部附件按顺序发送；同一片段同时提供 `file_path` 与 URL 时本地文件优先；超过 10 个本地附件、空/非法 `file_path` 或任一文件打不开都在发出请求前失败（超限为 typed `ErrNotSupported`），不会静默丢弃第二个附件。企业微信 URL 回调模式不支持媒体上传/Stream（但支持入站媒体下载/解密）；企业微信一个被动回复 ticket 最多发送一帧，媒体与文本/按钮组合无法合入单条消息时在发送前返回 typed `ErrNotSupported`（#542），不会先发媒体再发第二帧；QQ 频道仅支持图片 URL，频道本地图片/文件返回 `ErrNotSupported`。入站媒体下载/解密的缓存集成、安全策略与限制见 [媒体缓存](../04-operations/MEDIA_CACHE.md)。逐模式能力位、声明缺口与未验证项见 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md)（由 `cmd/transport-matrix` 从 `transport/conformance` 生成，CI 校验）。
 
 ## 能力探测与一致性
 

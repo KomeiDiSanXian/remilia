@@ -501,7 +501,7 @@ func discordGatewayAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "gateway",
-		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account: account("discord"),
@@ -524,7 +524,7 @@ func discordInteractionsAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "interactions",
-		Note: "不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account:    account("discord"),

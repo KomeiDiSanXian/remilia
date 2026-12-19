@@ -223,7 +223,7 @@ state:
 
 ## 6. 已知差异与限制
 
-- 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；Telegram 支持图片/音频/视频/文件；QQ 官方支持 `/files` 直传（≤5MB）与 `upload_prepare` 分片上传（≤100MB），以 `msg_type=7` 富媒体消息发送；Milky 文件走 `upload_*_file`；企业微信长连接支持 512KB 分片上传换 `media_id`（图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式不支持媒体上传。
+- 媒体上传：OneBot/Telegram/Discord 支持 `file_path` 本地文件；Telegram 支持图片/音频/视频/文件；Discord 单条消息可混合文本、URL 媒体与多个本地附件（单条最多 10 个本地文件，超限返回 typed `ErrNotSupported`，缺失/空路径在发请求前失败）；QQ 官方支持 `/files` 直传（≤5MB）与 `upload_prepare` 分片上传（≤100MB），以 `msg_type=7` 富媒体消息发送；Milky 文件走 `upload_*_file`；企业微信长连接支持 512KB 分片上传换 `media_id`（图片 10MB / 语音 2MB / 视频 10MB / 文件 20MB），webhook 模式不支持媒体上传。
 - 平台：OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal 均已适配；QQ 支持 webhook 与 WebSocket gateway，WeChat 支持长连接与 webhook，Telegram/Satori 支持 polling/WS 与 webhook，Discord 支持 gateway 与 interactions。
 - 插件：启动时可通过 `plugins.<name>.enabled: false` 禁用；运行期支持 `/admin reload|disable|enable` 与 `/plugin off|on`（按会话）。
 - 权限：已接入命令分发鉴权，支持 owner/admin/trusted、自定义角色/等级、群角色、

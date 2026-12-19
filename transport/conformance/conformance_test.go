@@ -450,6 +450,24 @@ var capabilityChecks = []capCheck{
 		declared: func(c transport.Capabilities) bool { return c.MultiMedia },
 		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
 			const first, second = "https://conformance.example/a.png", "https://conformance.example/b.png"
+			type mediaCall struct {
+				Method string `json:"method"`
+				Params struct {
+					Content   string   `json:"content"`
+					FilePath  string   `json:"file_path"`
+					FilePaths []string `json:"file_paths"`
+				} `json:"params"`
+			}
+			decode := func(cmd transport.RawCommand) mediaCall {
+				t.Helper()
+				if a.Name != "discord" {
+					t.Fatalf("未覆盖的平台多媒结构化断言: %s", a.Name)
+				}
+				var call mediaCall
+				decodeCommandPayload(t, cmd, &call)
+				return call
+			}
+
 			e := probeEffect()
 			e.ReplyTo = ticket
 			e.Message.Segments = []event.Segment{
@@ -458,24 +476,45 @@ var capabilityChecks = []capCheck{
 			}
 			cmd, err := h.Encode(e)
 			if err != nil {
-				t.Fatalf("多媒编码失败: %v", err)
+				t.Fatalf("多媒 URL 编码失败: %v", err)
 			}
-			var call struct {
-				Method string `json:"method"`
-				Params struct {
-					Content string `json:"content"`
-				} `json:"params"`
-			}
-			if a.Name != "discord" {
-				t.Fatalf("未覆盖的平台多媒结构化断言: %s", a.Name)
-			}
-			decodeCommandPayload(t, cmd, &call)
+			call := decode(cmd)
 			if call.Method != "send" && call.Method != "followup" {
-				t.Fatalf("多媒方法 = %q", call.Method)
+				t.Fatalf("多媒 URL 方法 = %q，want send/followup", call.Method)
 			}
 			lines := strings.Split(strings.TrimSpace(call.Params.Content), "\n")
 			if len(lines) != 2 || lines[0] != first || lines[1] != second {
 				t.Fatalf("多媒编码结果 = %q，want 两行 URL", call.Params.Content)
+			}
+
+			// #543：本地多附件必须全部保留；与文本/URL 混合时 URL 进入 content，
+			// 本地 file_path 按顺序进入 file_paths，不能在第一个文件后静默截断。
+			const localA, localB = "/tmp/conformance-a.png", "/tmp/conformance-b.bin"
+			e = probeEffect()
+			e.ReplyTo = ticket
+			e.Message.Segments = []event.Segment{
+				{Type: event.SegmentText, Text: "caption"},
+				{Type: event.SegmentImage, URL: first},
+				{Type: event.SegmentImage, Name: "a.png", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(localA))}},
+				{Type: event.SegmentFile, URL: second},
+				{Type: event.SegmentFile, Name: "b.bin", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(localB))}},
+			}
+			cmd, err = h.Encode(e)
+			if err != nil {
+				t.Fatalf("多媒本地附件编码失败: %v", err)
+			}
+			call = decode(cmd)
+			if call.Method != "send_file" && call.Method != "followup" {
+				t.Fatalf("多媒本地附件方法 = %q，want send_file/followup", call.Method)
+			}
+			wantContent := "caption\n" + first + "\n" + second
+			if call.Params.Content != wantContent {
+				t.Fatalf("多媒混合 content = %q，want %q", call.Params.Content, wantContent)
+			}
+			wantPaths := []string{localA, localB}
+			if !reflect.DeepEqual(call.Params.FilePaths, wantPaths) || call.Params.FilePath != localA {
+				t.Fatalf("多媒本地附件 = file_paths:%#v file_path:%q，want %#v / %q",
+					call.Params.FilePaths, call.Params.FilePath, wantPaths, localA)
 			}
 		},
 	},
@@ -986,6 +1025,51 @@ func TestCapabilityPaths(t *testing.T) {
 				t.Run(check.name, func(t *testing.T) {
 					check.check(t, a, h, ticket)
 				})
+			}
+		})
+	}
+}
+
+// TestMultiMediaCapabilityMatchesLocalFileEncoding543 验证 MultiMedia 能力位
+// 与本地多附件编码能力一致：声称为 true 不得丢第二个文件；能保留全部本地文件
+// 却声明 false 同样视为能力声明不实（#543）。
+func TestMultiMediaCapabilityMatchesLocalFileEncoding543(t *testing.T) {
+	for _, a := range Adapters() {
+		t.Run(a.Name+"/"+a.Mode, func(t *testing.T) {
+			if a.Name != "discord" {
+				return
+			}
+			h, ticket := prepare(t, a)
+			const localA, localB = "/tmp/conformance-a.png", "/tmp/conformance-b.bin"
+			e := probeEffect()
+			e.ReplyTo = ticket
+			e.Message.Segments = []event.Segment{
+				{Type: event.SegmentImage, Name: "a.png", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(localA))}},
+				{Type: event.SegmentFile, Name: "b.bin", Extra: map[string]jsonx.RawMessage{"file_path": jsonx.RawMessage(strconv.Quote(localB))}},
+			}
+			cmd, encErr := h.Encode(e)
+			caps := h.Capabilities()
+			if encErr != nil {
+				if caps.MultiMedia {
+					t.Fatalf("声明 MultiMedia 但本地多附件编码失败: %v", encErr)
+				}
+				return
+			}
+			var call struct {
+				Method string `json:"method"`
+				Params struct {
+					FilePath  string   `json:"file_path"`
+					FilePaths []string `json:"file_paths"`
+				} `json:"params"`
+			}
+			decodeCommandPayload(t, cmd, &call)
+			supports := reflect.DeepEqual(call.Params.FilePaths, []string{localA, localB}) &&
+				call.Params.FilePath == localA
+			if !supports {
+				t.Fatalf("本地多附件被静默丢弃: %s", cmd.Payload)
+			}
+			if !caps.MultiMedia {
+				t.Fatalf("Encode 保留全部本地附件但 Capabilities().MultiMedia = false（能力声明不实）")
 			}
 		})
 	}

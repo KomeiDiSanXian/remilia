@@ -696,26 +696,20 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	switch e.Action {
 	case effect.ActionSend:
 		method = "send"
-		content := textOf(e.Message.Segments)
-		params["content"] = content
-		hasMedia := false
-		if path := mediaPath(e.Message.Segments); path != "" {
-			method = "send_file"
-			params["file_path"] = path
-			hasMedia = true
-		} else {
-			for _, s := range e.Message.Segments {
-				switch s.Type {
-				case event.SegmentFile, event.SegmentImage, event.SegmentAudio, event.SegmentVideo:
-					if s.URL != "" {
-						content = strings.TrimSpace(content + "\n" + s.URL)
-						hasMedia = true
-					}
-				}
-			}
-			params["content"] = content
+		parts, err := buildSendParts(e.Message)
+		if err != nil {
+			return transport.RawCommand{}, err
 		}
-		if !hasMedia && strings.TrimSpace(content) == "" && len(e.Message.Embeds) == 0 && len(e.Message.Buttons) == 0 {
+		content := parts.content
+		params["content"] = content
+		if len(parts.files) > 0 {
+			method = "send_file"
+			// #543：file_path 保留为首个路径兼容旧命令；file_paths 是完整附件列表，
+			// Encode/Send 都必须发送全部本地文件，不能静默丢弃第二个及之后的附件。
+			params["file_path"] = parts.files[0]
+			params["file_paths"] = parts.files
+		}
+		if !parts.hasMedia && strings.TrimSpace(content) == "" && len(e.Message.Embeds) == 0 && len(e.Message.Buttons) == 0 {
 			return transport.RawCommand{}, errors.New("discord: empty message")
 		}
 	case effect.ActionEdit:
@@ -782,18 +776,140 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: e.Chat.ID, Payload: payload}, nil
 }
 
-func mediaPath(segs []event.Segment) string {
-	for _, s := range segs {
+// maxLocalFilesPerMessage 是 Discord 单条消息允许的本地附件上限。
+// 超过上限必须在 Encode/Send 发出请求前返回 typed ErrNotSupported（#543）。
+const maxLocalFilesPerMessage = 10
+
+type sendParts struct {
+	content  string
+	files    []string
+	hasMedia bool
+}
+
+// buildSendParts 统一 ActionSend 的文本、URL 媒体与本地文件编码语义（#543）：
+//   - 文本/提及片段合并为 content；URL 媒体段按顺序追加为换行分隔的 URL；
+//   - file_path 媒体段进入附件列表，按片段顺序全部上传；
+//   - 同一媒体段同时有 file_path 与 URL 时以本地文件为准，避免重复发送；
+//   - 空/畸形 file_path 或既无 URL 又无 file_path 的媒体段直接报错，不能静默丢弃。
+func buildSendParts(msg effect.Message) (sendParts, error) {
+	parts := sendParts{content: textOf(msg.Segments)}
+	var urls []string
+	for _, s := range msg.Segments {
 		switch s.Type {
 		case event.SegmentImage, event.SegmentAudio, event.SegmentVideo, event.SegmentFile:
 		default:
 			continue
 		}
-		if path := event.SegmentFilePath(s); path != "" {
-			return path
+		path, hasPath, err := segmentLocalFilePath(s)
+		if err != nil {
+			return sendParts{}, err
+		}
+		if hasPath {
+			parts.files = append(parts.files, path)
+			parts.hasMedia = true
+			continue
+		}
+		if s.URL != "" {
+			urls = append(urls, s.URL)
+			parts.hasMedia = true
+			continue
+		}
+		return sendParts{}, fmt.Errorf("discord: %s segment requires url or file_path", s.Type)
+	}
+	if len(urls) > 0 {
+		if parts.content == "" {
+			parts.content = strings.Join(urls, "\n")
+		} else {
+			parts.content += "\n" + strings.Join(urls, "\n")
 		}
 	}
-	return ""
+	if len(parts.files) > maxLocalFilesPerMessage {
+		return sendParts{}, fmt.Errorf("%w: discord: message supports at most %d local files, got %d",
+			transport.ErrNotSupported, maxLocalFilesPerMessage, len(parts.files))
+	}
+	return parts, nil
+}
+
+// segmentLocalFilePath 区分“没有 file_path 扩展”与“声明了但为空/非法”，
+// 后者必须报错而不是当作无媒体处理（#543）。
+func segmentLocalFilePath(s event.Segment) (string, bool, error) {
+	raw, ok := s.Extra["file_path"]
+	if !ok {
+		return "", false, nil
+	}
+	var path string
+	if err := jsonx.Unmarshal(raw, &path); err != nil {
+		return "", true, fmt.Errorf("discord: invalid file_path in %s segment: %w", s.Type, err)
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", true, fmt.Errorf("discord: %s segment has empty file_path", s.Type)
+	}
+	return path, true, nil
+}
+
+// commandFilePaths 从 RawCommand.params 提取本次发送的全部本地附件路径。
+// 优先使用 #543 的 file_paths 完整列表，兼容旧命令里的单 file_path。
+func commandFilePaths(params map[string]any) ([]string, error) {
+	var paths []string
+	if raw, ok := params["file_paths"]; ok && raw != nil {
+		switch list := raw.(type) {
+		case []any:
+			for i, item := range list {
+				path, ok := item.(string)
+				if !ok {
+					return nil, fmt.Errorf("discord: file_paths[%d] is not a string", i)
+				}
+				if strings.TrimSpace(path) == "" {
+					return nil, fmt.Errorf("discord: file_paths[%d] is empty", i)
+				}
+				paths = append(paths, path)
+			}
+		case []string:
+			for i, path := range list {
+				if strings.TrimSpace(path) == "" {
+					return nil, fmt.Errorf("discord: file_paths[%d] is empty", i)
+				}
+				paths = append(paths, path)
+			}
+		default:
+			return nil, errors.New("discord: file_paths must be a string array")
+		}
+	}
+	if len(paths) == 0 {
+		if path, _ := params["file_path"].(string); strings.TrimSpace(path) != "" {
+			paths = []string{path}
+		}
+	}
+	if len(paths) > maxLocalFilesPerMessage {
+		return nil, fmt.Errorf("%w: discord: message supports at most %d local files, got %d",
+			transport.ErrNotSupported, maxLocalFilesPerMessage, len(paths))
+	}
+	return paths, nil
+}
+
+// openLocalFiles 在发起网络请求前一次性打开全部附件；任一文件打不开就关闭已打开
+// 的句柄并返回错误，保证不会部分上传或声称成功（#543）。
+func openLocalFiles(paths []string) ([]*discordgo.File, func(), error) {
+	if len(paths) == 0 {
+		return nil, func() {}, nil
+	}
+	files := make([]*discordgo.File, 0, len(paths))
+	opened := make([]*os.File, 0, len(paths))
+	closeAll := func() {
+		for _, f := range opened {
+			_ = f.Close()
+		}
+	}
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("discord: open local file %q: %w", path, err)
+		}
+		opened = append(opened, f)
+		files = append(files, &discordgo.File{Name: filepath.Base(path), Reader: f})
+	}
+	return files, closeAll, nil
 }
 
 func textOf(segs []event.Segment) string {
@@ -832,6 +948,15 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	case "followup":
 		token, _ := call.Params["token"].(string)
 		content, _ := call.Params["content"].(string)
+		paths, err := commandFilePaths(call.Params)
+		if err != nil {
+			return "", err
+		}
+		files, closeFiles, err := openLocalFiles(paths)
+		if err != nil {
+			return "", err
+		}
+		defer closeFiles()
 		appID, err := a.applicationID(s)
 		if err != nil {
 			return "", err
@@ -840,19 +965,12 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 			Content:    content,
 			Embeds:     discordEmbeds(call.Message.Embeds),
 			Components: discordComponents(call.Message.Buttons),
+			Files:      files,
 		}
 		if call.Message.Ephemeral {
 			data.Flags = discordgo.MessageFlagsEphemeral
 		}
-		if path, _ := call.Params["file_path"].(string); path != "" {
-			f, err := os.Open(path)
-			if err != nil {
-				return "", err
-			}
-			defer func() { _ = f.Close() }()
-			data.Files = []*discordgo.File{{Name: filepath.Base(path), Reader: f}}
-		}
-		msg, err := s.WebhookExecute(appID, token, true, data)
+		msg, err := s.WebhookExecute(appID, token, true, data, discordgo.WithContext(ctx))
 		if err != nil {
 			return "", err
 		}
@@ -866,28 +984,31 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 			Content:    content,
 			Embeds:     discordEmbeds(call.Message.Embeds),
 			Components: discordComponents(call.Message.Buttons),
-		})
+		}, discordgo.WithContext(ctx))
 		if err != nil {
 			return "", err
 		}
 		return transport.Receipt(msg.ID), nil
 	case "send_file":
 		content, _ := call.Params["content"].(string)
-		path, _ := call.Params["file_path"].(string)
-		f, err := os.Open(path)
+		paths, err := commandFilePaths(call.Params)
 		if err != nil {
 			return "", err
 		}
-		defer func() { _ = f.Close() }()
+		if len(paths) == 0 {
+			return "", errors.New("discord: send_file requires at least one local file path")
+		}
+		files, closeFiles, err := openLocalFiles(paths)
+		if err != nil {
+			return "", err
+		}
+		defer closeFiles()
 		msg, err := s.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
 			Content:    content,
 			Embeds:     discordEmbeds(call.Message.Embeds),
 			Components: discordComponents(call.Message.Buttons),
-			Files: []*discordgo.File{{
-				Name:   filepath.Base(path),
-				Reader: f,
-			}},
-		})
+			Files:      files,
+		}, discordgo.WithContext(ctx))
 		if err != nil {
 			return "", err
 		}

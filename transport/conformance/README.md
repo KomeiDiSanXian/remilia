@@ -62,7 +62,7 @@ Telegram、WeChat、Terminal 没有登记管理接口的 typed-unsupported：它
 |---|---|
 | `MediaUpload` | `Encode` 发送图片段后按平台解码结构化字段/headers：onebot message[].data.file、telegram params.photo、discord params.content、milky data.resource_id、satori `<img>` 内容、qq media_url/image、wechat media_url 头；群聊与频道两种会话都要通过 |
 | `MediaDownload` | 实现 `transport.MediaDownloader`，并在描述符 `MediaFixtures` 中登记本地 mock 下载/解密样本（当前：wechat ws/webhook 的 URL+aeskey 解密、telegram polling/webhook 的 getFile 下载、satori ws/webhook 的 proxy 下载）；未声明能力的适配器调用必须返回 typed `ErrNotSupported` |
-| `MultiMedia` | 一次编码两个媒体 URL，解码后两行/两个字段必须与输入一致 |
+| `MultiMedia` | 一次编码两个媒体 URL，以及文本+URL+两个本地 `file_path` 混合场景：URL 必须全部进入 content，本地 `file_path` 必须全部保留在 `file_paths`；`TestMultiMediaCapabilityMatchesLocalFileEncoding543` 还校验能力位与本地多附件编码能力一致（声明为 false 但能保留全部本地文件同样失败） |
 | `Buttons` / `Embeds` / `Ephemeral` | 按平台结构化校验：Discord message.buttons/embeds/ephemeral 与 followup 方法、Telegram inline_keyboard 的 callback_data/text、QQ keyboard button 的 id/render_data/action.data、Satori `<button id=...>` 标记、WeChat template_card.button_list 的 key/text |
 | `Markdown` / `ARK` | QQ 解码校验 msg_type=2 与 markdown.content、msg_type=3 与 ark.template_id/kv |
 | `Materials` | 实现 `transport.MaterialManager` |
@@ -140,7 +140,7 @@ func myPlatformAdapter() Adapter {
 
 | 平台 | 模式 | 差异 |
 |---|---|---|
-| Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致 |
+| Discord | gateway / interactions | 只有 gateway 声明 `Shardable`；两种模式都能收交互事件，`Buttons`/`Ephemeral` 一致；`ActionSend` 支持文本+URL+多个本地附件混合，本地文件作为同一条 multipart 消息的附件按顺序全部发送（单条最多 10 个，超限返回 typed `ErrNotSupported`，缺失/空路径在发请求前失败） |
 | WeChat | ws / webhook | 只有 ws 声明 `MediaUpload`/`Stream`；webhook 必须带入站回调的 `response_url` 才能发送，媒体上传不支持且 `UploadMedia` 返回 typed `ErrNotSupported`；两种模式都声明 `MediaDownload`（入站 URL + aeskey 解密）；被动回复每 ticket 至多一帧，媒体与文本/按钮组合在发送前返回 typed `ErrNotSupported`（#542） |
 | QQ | webhook / ws | 能力声明相同，差别只在入站传输；`CapReact` 仅频道消息有效（`ChannelReactions`） |
 | Satori | ws / webhook | 能力声明相同；ws 靠 `CommitCursor` 提交 SN；两种模式都通过 proxy 路由实现 `MediaDownload` |
