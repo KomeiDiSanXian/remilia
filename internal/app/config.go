@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/pkgmgr"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
@@ -67,7 +68,10 @@ type Config struct {
 // 必须提供 name 与 path；version 默认 0.0.0（配置了 plugins.trust 时必须与
 // 签名用的 manifest 版本一致），scope 默认 account（事件桥接需要 Host 提供
 // engine），events 默认 group_message/private_message/guild_message/interaction。
-// 沙箱资源限制使用 plugin/wasm 的默认值，需要覆盖时通过编程方式传入 wasm.Options。
+//
+// capabilities 显式授予 WASM 能力（state/config/scheduler/audit/http/media/i18n），
+// 默认空表示不授予任何能力（#424）。limits 暴露沙箱资源限制，http 配置受控
+// HTTP 的 allowlist/大小/超时/secret 引用；零值使用 plugin/wasm 安全默认值。
 type ExternalPluginConfig struct {
 	Name    string `yaml:"name"`
 	Path    string `yaml:"path"`
@@ -76,6 +80,40 @@ type ExternalPluginConfig struct {
 	// Events 是投递给 guest 的事件类型；空表示默认的
 	// group_message/private_message/guild_message/interaction。
 	Events []string `yaml:"events"`
+	// Capabilities 是显式能力授予列表；默认不授予任何能力。
+	Capabilities []string `yaml:"capabilities"`
+	// ConfigSchema 声明 plugins.<name> 的配置字段校验规则（可选）。
+	ConfigSchema []plugin.ConfigField `yaml:"config_schema"`
+	// Limits 是沙箱资源限制覆盖（可选，零值使用默认值）。
+	Limits ExternalPluginLimitsConfig `yaml:"limits"`
+	// HTTP 是 http 能力的策略（仅在 capabilities 包含 http 时生效）。
+	HTTP ExternalPluginHTTPConfig `yaml:"http"`
+}
+
+// ExternalPluginLimitsConfig 是外部 WASM 插件的 YAML 沙箱限制（#424）。
+type ExternalPluginLimitsConfig struct {
+	// MemoryLimitPages 是线性内存页上限（64 KiB/页）；0 使用默认 256。
+	MemoryLimitPages uint32 `yaml:"memory_limit_pages"`
+	// CallTimeout 是单次调用超时（如 5s）；空使用默认 5s。
+	CallTimeout string `yaml:"call_timeout"`
+	// ResponseSizeMax 是单次 handle 响应字节上限；0 使用默认 1 MiB。
+	ResponseSizeMax uint32 `yaml:"response_size_max"`
+	// MaxModuleBytes 是 .wasm 文件字节上限；0 使用默认 50 MiB。
+	MaxModuleBytes int64 `yaml:"max_module_bytes"`
+	// MaxConcurrency 是同一实例允许的最大并发调用数；0 使用默认 8。
+	MaxConcurrency int `yaml:"max_concurrency"`
+}
+
+// ExternalPluginHTTPConfig 是外部 WASM 插件受控 HTTP 的策略（#424）。
+type ExternalPluginHTTPConfig struct {
+	AllowedHosts     []string          `yaml:"allowed_hosts"`
+	AllowedSchemes   []string          `yaml:"allowed_schemes"`
+	AllowedMethods   []string          `yaml:"allowed_methods"`
+	AllowedHeaders   []string          `yaml:"allowed_headers"`
+	MaxRequestBytes  int64             `yaml:"max_request_bytes"`
+	MaxResponseBytes int64             `yaml:"max_response_bytes"`
+	Timeout          string            `yaml:"timeout"`
+	Secrets          map[string]string `yaml:"secrets"`
 }
 
 // LoggingConfig 是进程日志配置。

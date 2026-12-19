@@ -1,6 +1,6 @@
 # v2 插件 API 参考
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文只列插件作者最常用的 v2 符号；以 `plugin/` 源码为准。
 
@@ -17,10 +17,49 @@ type Manifest struct {
     Isolation    Isolation
     Deps         []string // 必选依赖，支持 "name@>=1.2.0"
     OptionalDeps []string // 可选依赖，缺失/禁用不阻塞
+    Capabilities []Capability // 显式能力授予（state/config/scheduler/audit/http/media/i18n），默认空
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合与依赖语法。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。
+
+能力类型与解析：
+
+```go
+type Capability string
+const (
+    CapabilityState     Capability = "state"
+    CapabilityConfig    Capability = "config"
+    CapabilityScheduler Capability = "scheduler"
+    CapabilityAudit     Capability = "audit"
+    CapabilityHTTP      Capability = "http"
+    CapabilityMedia     Capability = "media"
+    CapabilityI18N      Capability = "i18n"
+)
+func ParseCapability(raw string) (Capability, error)
+func ParseCapabilities(values []string) ([]Capability, error)
+func (m Manifest) HasCapability(c Capability) bool
+func (m Manifest) CapabilitySet() map[Capability]bool
+```
+
+能力默认全部拒绝，仅对 WASM 沙箱运行时强制生效；builtin/native 插件不受影响。`external_plugins[].capabilities` 会写入 `Manifest.Capabilities` 并参与 `plugins.trust` 的 manifest 哈希/签名。
+
+## 事件路由扩展（#424）
+
+```go
+// 可选由插件实例实现：node/cluster Host 显式分发事件到外部插件。
+type EventReceiver interface {
+    HandlePluginEvent(ctx context.Context, ev event.Event, emitter effect.Emitter) error
+}
+type EventDispatcher interface {
+    DispatchEvent(ctx context.Context, ev event.Event, emitter effect.Emitter) error
+}
+func (h *Host) DispatchEvent(ctx context.Context, ev event.Event, emitter effect.Emitter) error
+```
+
+- account scope 的 WASM 插件仍通过 engine matcher 接收事件（#186 兼容）；node/cluster scope 由 `Host.DispatchEvent` 显式分发，未实现 `EventReceiver` 的普通 Go 插件被跳过。
+- `HostConfig.EventDispatcher` 不存在于插件层；分发入口由分发版在账号 runtime 的 `EventDispatch` 钩子中接到 node/cluster Host。`Host.DispatchEvent` 与 `runtime.Config.EventDispatch` 均可单独测试/嵌入。
+- 分发按插件名排序，单实例错误聚合返回且不阻止其他实例；Disable/Reload/Stop 后实例不在表中，不再收到事件。
 
 ## plugin.Descriptor / Factory
 

@@ -59,6 +59,11 @@ type Manifest struct {
 	// 可选依赖缺失或被禁用时不会阻塞 Setup，也不会注入 Context.Services；
 	// 存在时与必选依赖一样先于本插件启动并被注入。
 	OptionalDeps []string `json:"optional_deps,omitempty"`
+	// Capabilities 是宿主显式授予该插件的能力集合（#424）。
+	//
+	// 默认空列表表示不授予任何能力；未知/重复能力名会让 Manifest.Validate
+	// 失败。仅 WASM 沙箱运行时强制校验，builtin/native 插件保持既有行为。
+	Capabilities []Capability `json:"capabilities,omitempty"`
 }
 
 // Validate 校验 Manifest 的合法组合。
@@ -88,6 +93,9 @@ func (m Manifest) Validate() error {
 		return fmt.Errorf("plugin %s: invalid source %q", m.Name, m.Source)
 	}
 	if _, _, err := parseDependencyList(m.Deps, m.OptionalDeps); err != nil {
+		return fmt.Errorf("plugin %s: %w", m.Name, err)
+	}
+	if err := validateCapabilities(m.Capabilities); err != nil {
 		return fmt.Errorf("plugin %s: %w", m.Name, err)
 	}
 	return nil

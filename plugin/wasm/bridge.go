@@ -96,24 +96,26 @@ func (p *Plugin) attachEngine(eng *engine.Engine) {
 
 // dispatch 是引擎 handler：调用 guest 并把效果转交引擎的 emit 路径。
 //
-// 效果只能发到触发事件的会话（guest 无法用 effect.Chat 覆盖），但 Target /
-// Action / Message（含 Markdown/Buttons/Embeds/Forward/Stream/Duration 等）
-// 原样保留。效果 ID/DedupKey/ShardKey/ReplyTo 由引擎重新生成，guest 提供的
-// 这些字段被忽略。
+// event/command 操作下 chat 默认固定为触发事件的会话（#186 兼容，guest 填写
+// 的 chat 被忽略）；effect.proactive=true 时允许显式跨会话目标。Target/Action/
+// Message（含 Markdown/Buttons/Embeds/Forward/Stream/Duration 等）原样保留；
+// 效果 ID/DedupKey/ShardKey/ReplyTo/Ordinal 由宿主补齐并校验，最终由引擎按
+// handler 身份生成可提交效果，进入正常 runtime/outbox 路径。
 func (p *Plugin) dispatch(c *engine.Context) error {
 	if c == nil {
 		return fmt.Errorf("plugin %s: nil engine context", p.manifest.Name)
 	}
-	effects, err := p.Handle(c.Context(), c.Event())
+	req, norm := p.eventRequest(c.Event())
+	effects, err := p.invoke(c.Context(), req, norm)
 	if err != nil {
 		// guest 的 error 字段/协议错误作为 handler error 返回，由引擎包装成
 		// HandlerError 并进入运行时的 DLQ；不 panic，也不影响后续事件。
 		return err
 	}
-	return p.emitEffects(c, effects)
+	return p.emitEngineEffects(c, effects)
 }
 
-func (p *Plugin) emitEffects(c *engine.Context, effects []effect.Effect) error {
+func (p *Plugin) emitEngineEffects(c *engine.Context, effects []effect.Effect) error {
 	if len(effects) == 0 {
 		return nil
 	}
@@ -121,9 +123,9 @@ func (p *Plugin) emitEffects(c *engine.Context, effects []effect.Effect) error {
 	for i, eff := range effects {
 		var err error
 		if eff.Target != "" {
-			err = c.EmitToTarget(c.Event().Chat, eff.Target, eff.Action, eff.Message)
+			err = c.EmitToTarget(eff.Chat, eff.Target, eff.Action, eff.Message)
 		} else {
-			err = c.Emit(eff.Action, eff.Message)
+			err = c.EmitTo(eff.Chat, eff.Action, eff.Message)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("wasm plugin %s: effect[%d]: %w", p.manifest.Name, i, err))

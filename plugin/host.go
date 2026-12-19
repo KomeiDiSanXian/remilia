@@ -1268,6 +1268,8 @@ func (h *Host) pluginManifests() []Manifest {
 			continue
 		}
 		m.Deps = append([]string(nil), m.Deps...)
+		m.OptionalDeps = append([]string(nil), m.OptionalDeps...)
+		m.Capabilities = append([]Capability(nil), m.Capabilities...)
 		out = append(out, m)
 	}
 	return out

@@ -1,4 +1,4 @@
-// Package wasm 提供 v2 的 WASM 插件运行时（#186）。
+// Package wasm 提供 v2 的 WASM 插件运行时（#186 / #424）。
 //
 // 运行时基于纯 Go 的 wazero，不需要 cgo；插件在独立的内存沙箱中执行，只能
 // 调用宿主显式注册的 remilia_host 函数。Manifest 必须同时满足：
@@ -6,6 +6,13 @@
 //   - APIVersion == "v2"
 //   - Source == plugin.SourceWASM
 //   - Isolation == plugin.IsolationSandbox
+//
+// # Capabilities（#424）
+//
+// 宿主能力默认全部拒绝。Manifest.Capabilities 显式声明 state/config/scheduler/
+// audit/http/media/i18n 后，对应宿主函数才可调用；未授予能力时调用会返回结构化
+// typed error、写入 wasm.capability.denied 审计记录并累计指标/日志。旧的无能力
+// 声明 WASM 产物仍可加载并继续使用 host_log/host_now 与基础事件效果。
 //
 // # ABI
 //
@@ -20,12 +27,21 @@
 // 响应。请求/响应都是版本化 JSON：
 //
 //	{"schema":1,"op":"event","event":{...}}
+//	{"schema":1,"op":"command","event":{...},"command":{...}}
+//	{"schema":1,"op":"timer","event":{...},"timer":{...}}
 //	{"schema":1,"effects":[...],"error":""}
 //
 // guest 可以导入 remilia_host 模块：
 //
 //	host_log(level i32, ptr i32, len i32)  level: 0=debug 1=info 2=warn 3=error
 //	host_now() -> i64                      Unix 毫秒
+//	host_state(reqPtr, reqLen, outPtr, outCap) -> i64
+//	host_config(...) / host_scheduler(...) / host_audit(...)
+//	host_http(...) / host_media(...) / host_i18n(...)
+//
+// 能力函数的返回值为 (status<<32)|written，响应为 {"ok":true,"result":...} 或
+// {"ok":false,"error":{"code":...,"message":...}}。所有能力都受 CallTimeout
+// 与 ResponseSizeMax 限制。
 //
 // WASI 与其他导入默认全部拒绝；需要文件/网络能力的插件必须通过宿主函数
 // 显式提供，而不是直接导入 wasi_snapshot_preview1。
@@ -34,16 +50,17 @@
 //
 // Descriptor 在 plugin.Host 中 Setup 时，如果 Context.Engine 非空，会按
 // Options.Events（默认 group_message/private_message/guild_message/interaction）
-// 注册 engine matcher。命中后调用 Handle，并把效果提交到
-// engine.Context.Emit/EmitToTarget：Action/Target/Message 保留，chat 固定为
-// 触发事件的会话。matcher 不 Block，其他插件仍会收到同一事件。guest 的
-// error 字段作为 handler error 返回（进入 DLQ），不会影响后续事件。
+// 注册 engine matcher。命中后调用 guest，并把效果提交到 engine.Context 的
+// EmitTo/EmitToTarget（Action/Target/Message 保留；event/command 操作默认 chat
+// 固定为触发事件会话，effect.proactive=true 时允许显式跨会话）。node/cluster
+// 作用域通过 plugin.Host.DispatchEvent 显式分发（#424）。
 //
 // # 沙箱限制
 //
 // 默认 256 页内存（16 MiB）、单次调用 5s 超时、单次响应 1 MiB、模块文件
-// 50 MiB。超时后 wazero 会关闭该实例（WithCloseOnContextDone），再次调用
-// 会返回 ErrClosed，需要 Host 重载插件。
+// 50 MiB、并发 8。超时后 wazero 会关闭该实例（WithCloseOnContextDone），再次
+// 调用会返回 ErrClosed，需要 Host 重载插件；其他插件实例不受影响。并发超限、
+// 响应超限与 HTTP 策略拒绝只拒绝本次调用，不关闭实例。
 //
 // # 信任
 //
@@ -55,9 +72,9 @@
 // # 生命周期
 //
 // Factory 返回的 plugin.Factory 每次调用都产生新的 Descriptor；Setup 创建
-// 独立 wazero.Runtime 并实例化模块，Teardown 关闭实例（Host 也会对实现了
-// io.Closer 的实例再次 Close，*Plugin 的 Close 是幂等的）。Reload 走
-// Teardown + Setup，因此会得到全新的线性内存与运行时。
+// 独立 wazero.Runtime 并实例化模块，Teardown 关闭实例并停止该实例注册的
+// 定时器（Host 也会对实现了 io.Closer 的实例再次 Close，*Plugin 的 Close 是
+// 幂等的）。Reload 走 Teardown + Setup，因此会得到全新的线性内存与运行时。
 package wasm
 
 import (
@@ -66,18 +83,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 
+	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/i18n"
+	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 const (
@@ -85,8 +110,6 @@ const (
 	APIVersion = "v2"
 	// SchemaVersion 是请求/响应 JSON 的 schema 版本。
 	SchemaVersion uint32 = 1
-	// OpEvent 是当前唯一支持的操作。
-	OpEvent = "event"
 	// HostModuleName 是宿主函数所在的导入模块名。
 	HostModuleName = "remilia_host"
 
@@ -101,6 +124,20 @@ const (
 	HostLog = "host_log"
 	// HostNow 是返回 Unix 毫秒的宿主函数。
 	HostNow = "host_now"
+	// HostState 是作用域状态宿主函数（需要 state 能力）。
+	HostState = "host_state"
+	// HostConfig 是只读配置宿主函数（需要 config 能力）。
+	HostConfig = "host_config"
+	// HostScheduler 是定时器宿主函数（需要 scheduler 能力）。
+	HostScheduler = "host_scheduler"
+	// HostAudit 是审计写入宿主函数（需要 audit 能力）。
+	HostAudit = "host_audit"
+	// HostHTTP 是受控 HTTP 宿主函数（需要 http 能力）。
+	HostHTTP = "host_http"
+	// HostMedia 是媒体引用宿主函数（需要 media 能力）。
+	HostMedia = "host_media"
+	// HostI18N 是 i18n 文本宿主函数（需要 i18n 能力）。
+	HostI18N = "host_i18n"
 
 	// DefaultMemoryLimitPages 是默认内存上限（256 页 = 16 MiB）。
 	DefaultMemoryLimitPages uint32 = 256
@@ -110,6 +147,10 @@ const (
 	DefaultResponseSizeMax uint32 = 1 << 20
 	// DefaultMaxModuleBytes 是 .wasm 文件的默认上限（50 MiB）。
 	DefaultMaxModuleBytes int64 = 50 << 20
+	// DefaultMaxConcurrency 是同一插件实例允许的最大并发调用数（其余立即拒绝）。
+	DefaultMaxConcurrency = 8
+	// MaxConcurrencyLimit 是 MaxConcurrency 允许配置的上限。
+	MaxConcurrencyLimit = 1024
 	// maxMemoryPages 是 wazero 允许的最大内存页数（4 GiB）。
 	maxMemoryPages uint32 = 65536
 )
@@ -152,9 +193,37 @@ var (
 	ErrGuest = errors.New("wasm: guest returned error")
 	// ErrClosed 表示插件实例已关闭（Teardown 或超时后）。
 	ErrClosed = errors.New("wasm: plugin is closed")
+	// ErrCapabilityDenied 表示宿主函数对应的能力未被授予（#424）。
+	ErrCapabilityDenied = errors.New("wasm: capability denied")
+	// ErrLimitExceeded 是沙箱/宿主资源限制错误的公共基类（#424）。
+	ErrLimitExceeded = errors.New("wasm: limit exceeded")
+	// ErrConcurrencyLimit 表示同一实例并发调用超过 MaxConcurrency（#424）。
+	ErrConcurrencyLimit = errors.New("wasm: concurrency limit exceeded")
+	// ErrHostCall 表示宿主函数调用返回内部错误。
+	ErrHostCall = errors.New("wasm: host call failed")
+	// ErrHostRequest 表示宿主函数请求参数非法/畸形。
+	ErrHostRequest = errors.New("wasm: invalid host request")
+	// ErrHostDenied 表示宿主策略拒绝（例如 HTTP allowlist/secret 引用）。
+	ErrHostDenied = errors.New("wasm: host request denied")
+	// ErrHostTimeout 表示宿主函数内部操作超时（例如受控 HTTP）。
+	ErrHostTimeout = errors.New("wasm: host operation timed out")
+	// ErrUnavailable 表示能力可用但宿主侧依赖未配置（scheduler/i18n/media 等）。
+	ErrUnavailable = errors.New("wasm: capability backend unavailable")
+	// ErrConflict 表示定时器/状态等宿主资源冲突。
+	ErrConflict = errors.New("wasm: conflict")
+	// ErrNotFound 表示宿主资源不存在。
+	ErrNotFound = errors.New("wasm: not found")
 )
 
-// Options 是沙箱资源限制与宿主函数配置；零值表示使用默认值。
+// ValidateOptions 校验一份 wasm.Options（含默认值归一化后的范围与 HTTP 策略）。
+//
+// 供配置层在 --check/解析阶段不触碰文件系统时预检沙箱限制与 HTTP allowlist。
+func ValidateOptions(opts Options) error {
+	opts = opts.normalized()
+	return opts.validate()
+}
+
+// Options 是沙箱资源限制与宿主能力配置；零值表示使用安全默认值。
 type Options struct {
 	// MemoryLimitPages 是线性内存上限（64 KiB/页），默认 256。
 	MemoryLimitPages uint32
@@ -164,6 +233,9 @@ type Options struct {
 	ResponseSizeMax uint32
 	// MaxModuleBytes 是 .wasm 文件字节上限，默认 50 MiB。
 	MaxModuleBytes int64
+	// MaxConcurrency 是同一实例同时接受的最大调用数，默认 8。
+	// 超限调用立即返回 typed ErrConcurrencyLimit，不关闭实例。
+	MaxConcurrency int
 	// Logger 接收 guest 通过 host_log 输出的日志；默认 slog.Default()。
 	// Host Setup 时优先使用 plugin.Context.Logger。
 	Logger *slog.Logger
@@ -174,7 +246,34 @@ type Options struct {
 	// 仅在 plugin.Context.Engine 非空时生效。
 	Events []event.Kind
 	// Now 覆盖 host_now 的时间源，便于确定性测试；nil 表示 time.Now。
+	// Host Setup 时会优先使用 plugin.Context.Clock。
 	Now func() time.Time
+	// Config 是直接使用 New 时的只读插件配置；经 Host 加载时使用
+	// Host 已按 ConfigSchema 校验的 Context.Config。
+	Config map[string]any
+	// ConfigSchema 声明 plugins.<name> 的配置校验规则；Factory 返回的
+	// Descriptor 会携带它，由 Host/Registry 在 Setup 前完成校验与默认值填充。
+	ConfigSchema []plugin.ConfigField
+	// State 是直接使用 New 时的状态存储；经 Host 加载时使用 Context.State。
+	// 实际访问总是再叠加账号 + 插件名前缀实现命名空间隔离。
+	State state.Store
+	// Scheduler 是直接使用 New 时的定时器后端；经 Host 加载时使用 Context.Scheduler。
+	Scheduler *scheduler.Scheduler
+	// Emitter 是直接使用 New 时定时器/主动效果的出口；经 Host 加载时使用 Context.Emitter。
+	Emitter effect.Emitter
+	// I18n 是直接使用 New 时的 locale bundle；经 Host 加载时使用 Context.I18n。
+	I18n *i18n.Bundle
+	// Media 是直接使用 New 时的媒体缓存；经 Host 加载时读取 Context.Services[ServiceMedia]。
+	Media media.Store
+	// Audit 是直接使用 New 时的审计回调；经 Host 加载时使用 Context.Audit。
+	Audit func(plugin.AuditRecord)
+	// Account 是直接使用 New 时的账号标识；经 Host 加载时使用 Context.Account。
+	Account *identity.AccountRef
+	// HTTPPolicy 是 http 能力的 allowlist/大小/超时/secret 策略（#424）。
+	HTTPPolicy HTTPPolicy
+	// HTTPClient 覆盖受控 HTTP 的客户端（测试/回放注入）；nil 使用禁止代理与
+	// 重定向的默认客户端。
+	HTTPClient HTTPDoer
 }
 
 func (o Options) normalized() Options {
@@ -190,6 +289,9 @@ func (o Options) normalized() Options {
 	if o.MaxModuleBytes <= 0 {
 		o.MaxModuleBytes = DefaultMaxModuleBytes
 	}
+	if o.MaxConcurrency <= 0 {
+		o.MaxConcurrency = DefaultMaxConcurrency
+	}
 	if len(o.Events) == 0 {
 		o.Events = DefaultEventKinds()
 	} else {
@@ -198,6 +300,8 @@ func (o Options) normalized() Options {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
+	o.ConfigSchema = append([]plugin.ConfigField(nil), o.ConfigSchema...)
+	o.HTTPPolicy = normalizedHTTPPolicy(o.HTTPPolicy)
 	return o
 }
 
@@ -205,29 +309,62 @@ func (o Options) validate() error {
 	if o.MemoryLimitPages > maxMemoryPages {
 		return fmt.Errorf("%w: memory_limit_pages %d exceeds %d", ErrInvalidOptions, o.MemoryLimitPages, maxMemoryPages)
 	}
+	if o.MaxConcurrency > MaxConcurrencyLimit {
+		return fmt.Errorf("%w: max_concurrency %d exceeds %d", ErrInvalidOptions, o.MaxConcurrency, MaxConcurrencyLimit)
+	}
 	for _, kind := range o.Events {
 		if !isSupportedEventKind(kind) {
 			return fmt.Errorf("%w: %q", ErrInvalidEventKind, kind)
 		}
+	}
+	if err := validateHTTPPolicy(o.HTTPPolicy); err != nil {
+		return err
 	}
 	return nil
 }
 
 // Plugin 是一个已实例化的 WASM 插件。
 //
-// Plugin 不是并发安全的：Handle 内部串行化所有 guest 调用。Teardown 之后
-// 的调用返回 ErrClosed。
+// guest 调用在内部串行化；并发超过 MaxConcurrency 的调用立即返回
+// ErrConcurrencyLimit。Teardown/Close 之后的调用返回 ErrClosed。
 type Plugin struct {
-	manifest plugin.Manifest
-	opts     Options
+	manifest        plugin.Manifest
+	opts            Options
+	name            string
+	logger          *slog.Logger
+	loggerHasPlugin bool
 
 	runtime wazero.Runtime
 	module  api.Module
 	alloc   api.Function
 	handle  api.Function
 
-	mu     sync.Mutex
-	closed bool
+	mu            sync.Mutex // 串行化 guest 调用并保护 closed/runtime 关闭
+	closed        bool
+	runtimeClosed bool
+	slots         chan struct{}
+
+	scope      plugin.Scope
+	account    *identity.AccountRef
+	stateStore state.Store
+	configJSON []byte
+	configErr  error
+	scheduler  *scheduler.Scheduler
+	emitter    effect.Emitter
+	audit      func(plugin.AuditRecord)
+	i18n       *i18n.Bundle
+	media      media.Store
+	now        func() time.Time
+
+	httpPolicy   HTTPPolicy
+	httpClient   HTTPDoer
+	ownHTTP      *http.Client
+	secretValues []string
+
+	timersMu sync.Mutex
+	timers   map[string]hostTimerState
+
+	stats pluginStats
 }
 
 // Factory 读取并校验 path，返回可注册到 plugin.Registry 的工厂。
@@ -283,7 +420,7 @@ func New(ctx context.Context, path string, manifest plugin.Manifest, opts Option
 		return nil, err
 	}
 	b := &builder{manifest: manifest, artifact: artifact, opts: opts}
-	return b.newPlugin(ctx, opts.Logger)
+	return b.newPlugin(ctx, nil)
 }
 
 func prepare(path string, manifest plugin.Manifest, opts Options) ([]byte, error) {
@@ -363,16 +500,21 @@ func readArtifact(path string, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("wasm: module path %s is a directory", path)
 	}
 	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("%w: plugin module %s is %d bytes, limit %d", ErrModuleTooLarge, path, info.Size(), maxBytes)
+		return nil, limitError(ErrModuleTooLarge, "plugin module %s is %d bytes, limit %d", path, info.Size(), maxBytes)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("wasm: read module %s: %w", path, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: plugin module %s is %d bytes, limit %d", ErrModuleTooLarge, path, len(data), maxBytes)
+		return nil, limitError(ErrModuleTooLarge, "plugin module %s is %d bytes, limit %d", path, len(data), maxBytes)
 	}
 	return data, nil
+}
+
+func limitError(sentinel error, format string, args ...any) error {
+	inner := fmt.Errorf("%w: "+format, append([]any{sentinel}, args...)...)
+	return fmt.Errorf("%w: %w", ErrLimitExceeded, inner)
 }
 
 // verify 在编译/实例化之前执行 #239 的信任门禁。
@@ -402,21 +544,17 @@ func (b *builder) factory() *plugin.Descriptor {
 		mu   sync.Mutex
 		inst *Plugin
 	)
-	d := &plugin.Descriptor{Manifest: b.manifest}
+	d := &plugin.Descriptor{
+		Manifest:     b.manifest,
+		ConfigSchema: append([]plugin.ConfigField(nil), b.opts.ConfigSchema...),
+	}
 	d.Setup = func(pctx *plugin.Context) (any, error) {
-		logger := b.opts.Logger
-		ctx := context.Background()
-		if pctx != nil {
-			if pctx.Logger != nil {
-				logger = pctx.Logger
-			}
-			if pctx.Ctx != nil {
-				ctx = pctx.Ctx
-			}
-		}
-		p, err := b.newPlugin(ctx, logger)
+		p, err := b.newPlugin(context.Background(), pctx)
 		if err != nil {
 			return nil, err
+		}
+		if pctx != nil && pctx.Metrics != nil {
+			p.registerMetrics(pctx.Metrics)
 		}
 		// Host 已在 Setup 外层设置注册分组；在组内注册 matcher，Reload/Disable
 		// 时由 Host 的 RemoveGroup 一并清理。
@@ -441,59 +579,187 @@ func (b *builder) factory() *plugin.Descriptor {
 	return d
 }
 
-func (b *builder) newPlugin(ctx context.Context, logger *slog.Logger) (*Plugin, error) {
+func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plugin, error) {
+	ctx := baseCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	logger := b.opts.Logger
+	loggerHasPlugin := false
+	if pctx != nil && pctx.Logger != nil {
+		logger = pctx.Logger
+		// Host 注入的 Context.Logger 已带 plugin/scope 属性，避免 JSON 日志出现重复键。
+		loggerHasPlugin = true
+	}
+	if pctx != nil && pctx.Ctx != nil {
+		ctx = pctx.Ctx
+	}
+	p := &Plugin{
+		manifest:        b.manifest,
+		opts:            b.opts,
+		name:            b.manifest.Name,
+		logger:          logger,
+		loggerHasPlugin: loggerHasPlugin,
+		scope:           b.manifest.Scope,
+		now:             b.opts.Now,
+		timers:          make(map[string]hostTimerState),
+		httpPolicy:      b.opts.HTTPPolicy,
+	}
+	p.slots = make(chan struct{}, b.opts.MaxConcurrency)
+	if pctx != nil {
+		p.scope = pctx.Scope
+		p.account = cloneAccountRef(pctx.Account)
+		p.scheduler = pctx.Scheduler
+		p.emitter = pctx.Emitter
+		p.audit = pctx.Audit
+		p.i18n = pctx.I18n
+		p.now = firstNow(b.opts.Now, pctx.Clock)
+		p.configJSON, p.configErr = marshalConfig(pctx.Config)
+		p.stateStore = scopedState(pctx.State, p.account, b.manifest.Name)
+		if pctx.Services != nil {
+			if raw, ok := pctx.Services[plugin.ServiceMedia]; ok {
+				p.media = extractMediaStore(raw)
+			}
+		}
+	}
+	if p.account == nil {
+		p.account = cloneAccountRef(b.opts.Account)
+	}
+	if p.scheduler == nil {
+		p.scheduler = b.opts.Scheduler
+	}
+	if p.emitter == nil {
+		p.emitter = b.opts.Emitter
+	}
+	if p.audit == nil {
+		p.audit = b.opts.Audit
+	}
+	if p.i18n == nil {
+		p.i18n = b.opts.I18n
+	}
+	if p.media == nil {
+		p.media = b.opts.Media
+	}
+	if p.stateStore == nil {
+		p.stateStore = scopedState(b.opts.State, p.account, b.manifest.Name)
+	}
+	if p.configJSON == nil && p.configErr == nil && len(b.opts.Config) > 0 {
+		p.configJSON, p.configErr = marshalConfig(b.opts.Config)
+	}
+	if p.now == nil {
+		p.now = time.Now
+	}
+	if b.opts.HTTPClient != nil {
+		p.httpClient = b.opts.HTTPClient
+	} else {
+		p.ownHTTP = newSafeHTTPClient()
+		p.httpClient = p.ownHTTP
+	}
+	p.secretValues = sortedSecretValues(b.opts.HTTPPolicy.Secrets)
+
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(b.opts.MemoryLimitPages).
 		// 超时/取消必须能终止 guest 执行（含死循环）。
 		WithCloseOnContextDone(true).
 		WithDebugInfoEnabled(false)
 	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
-	p := &Plugin{manifest: b.manifest, opts: b.opts, runtime: rt}
-	if err := p.instantiate(ctx, b.artifact, logger); err != nil {
+	p.runtime = rt
+	if err := p.instantiate(ctx, b.artifact); err != nil {
 		_ = rt.Close(context.Background())
+		if p.ownHTTP != nil {
+			p.ownHTTP.CloseIdleConnections()
+		}
+		p.stopTimers()
 		return nil, err
 	}
 	return p, nil
 }
 
-func (p *Plugin) instantiate(ctx context.Context, artifact []byte, logger *slog.Logger) error {
+func cloneAccountRef(in *identity.AccountRef) *identity.AccountRef {
+	if in == nil {
+		return nil
+	}
+	copied := *in
+	return &copied
+}
+
+func firstNow(explicit func() time.Time, clockSource interface{ Now() time.Time }) func() time.Time {
+	if explicit != nil {
+		return explicit
+	}
+	if clockSource != nil {
+		return clockSource.Now
+	}
+	return nil
+}
+
+func marshalConfig(cfg map[string]any) ([]byte, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	data, err := jsonx.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func scopedState(base state.Store, account *identity.AccountRef, pluginName string) state.Store {
+	if base == nil {
+		return nil
+	}
+	prefix := "wasm/" + pluginName
+	if account != nil {
+		prefix = "wasm/" + account.Key() + "/" + pluginName
+	}
+	return state.Scoped(base, prefix)
+}
+
+func extractMediaStore(raw any) media.Store {
+	switch value := raw.(type) {
+	case *media.Cache:
+		if value == nil {
+			return nil
+		}
+		return value.Store
+	case media.Store:
+		return value
+	default:
+		return nil
+	}
+}
+
+func sortedSecretValues(secrets map[string]string) []string {
+	if len(secrets) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(secrets))
+	out := make([]string, 0, len(secrets))
+	for _, value := range secrets {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if len(a) > len(b) {
+			return -1
+		}
+		if len(a) < len(b) {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	return out
+}
+
+func (p *Plugin) instantiate(ctx context.Context, artifact []byte) error {
 	name := p.manifest.Name
-	if logger == nil {
-		logger = p.opts.Logger
-	}
-	now := p.opts.Now
-	if now == nil {
-		now = time.Now
-	}
-	hostLog := func(_ context.Context, m api.Module, level, ptr, length uint32) {
-		if m == nil || m.Memory() == nil {
-			return
-		}
-		data, ok := m.Memory().Read(ptr, length)
-		if !ok {
-			logger.Warn("wasm host_log: invalid memory range", "plugin", name, "ptr", ptr, "len", length)
-			return
-		}
-		msg := string(data)
-		switch level {
-		case 0:
-			logger.Debug(msg, "plugin", name)
-		case 2:
-			logger.Warn(msg, "plugin", name)
-		case 3:
-			logger.Error(msg, "plugin", name)
-		default:
-			logger.Info(msg, "plugin", name)
-		}
-	}
-	hostNow := func(context.Context) uint64 {
-		return uint64(now().UnixMilli())
-	}
-	// 宿主模块先实例化；guest 只能导入这里导出的函数。
-	if _, err := p.runtime.NewHostModuleBuilder(HostModuleName).
-		NewFunctionBuilder().WithFunc(hostLog).Export(HostLog).
-		NewFunctionBuilder().WithFunc(hostNow).Export(HostNow).
-		Instantiate(ctx); err != nil {
+	if err := p.registerHostModule(ctx); err != nil {
 		return fmt.Errorf("%w: plugin %s: register host module: %v", ErrInstantiate, name, err)
 	}
 	compiled, err := p.runtime.CompileModule(ctx, artifact)
@@ -537,6 +803,10 @@ func checkImports(compiled wazero.CompiledModule) error {
 		case HostNow:
 			if !hasSignature(fn, nil, []api.ValueType{api.ValueTypeI64}) {
 				return fmt.Errorf("import %s.%s must be ()->(i64)", module, name)
+			}
+		case HostState, HostConfig, HostScheduler, HostAudit, HostHTTP, HostMedia, HostI18N:
+			if !hasSignature(fn, []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}) {
+				return fmt.Errorf("import %s.%s must be (i32,i32,i32,i32)->(i64)", module, name)
 			}
 		default:
 			return fmt.Errorf("function %s.%s is not provided", module, name)
@@ -593,11 +863,97 @@ func hasSignature(fn api.FunctionDefinition, params, results []api.ValueType) bo
 // 调用在 CallTimeout 内完成；超时、trap、越界指针与协议错误都会带插件名
 // 返回。超时后实例被 wazero 关闭，后续调用返回 ErrClosed。
 func (p *Plugin) Handle(ctx context.Context, ev event.Event) ([]effect.Effect, error) {
-	name := p.manifest.Name
 	if ev.Schema == 0 {
 		ev.Schema = event.SchemaVersion
 	}
-	req, err := jsonx.Marshal(request{Schema: SchemaVersion, Op: OpEvent, Event: ev})
+	req := request{Schema: SchemaVersion, Op: OpEvent, Event: ev}
+	return p.invoke(ctx, req, normalizeOptions{name: p.manifest.Name, base: ev, op: OpEvent})
+}
+
+// HandleProactive 以 proactive 操作调用 guest，用于宿主侧主动/跨会话效果生成。
+//
+// guest 返回的每个效果必须显式提供 chat.id；返回的效果已补齐并校验
+// ID/DedupKey/ShardKey/Ordinal，可直接交给 Emitter（不会自动提交）。
+func (p *Plugin) HandleProactive(ctx context.Context, ev event.Event) ([]effect.Effect, error) {
+	if ev.Schema == 0 {
+		ev.Schema = event.SchemaVersion
+	}
+	req := request{Schema: SchemaVersion, Op: OpProactive, Event: ev}
+	return p.invoke(ctx, req, normalizeOptions{name: p.manifest.Name, base: ev, op: OpProactive})
+}
+
+// HandlePluginEvent 实现 plugin.EventReceiver，供 node/cluster Host 显式分发事件。
+func (p *Plugin) HandlePluginEvent(ctx context.Context, ev event.Event, emitter effect.Emitter) error {
+	if emitter == nil {
+		return fmt.Errorf("wasm plugin %s: nil event emitter", p.manifest.Name)
+	}
+	if !slices.Contains(p.opts.Events, ev.Kind) {
+		return nil
+	}
+	req, norm := p.eventRequest(ev)
+	effects, err := p.invoke(ctx, req, norm)
+	if err != nil {
+		return err
+	}
+	return p.emitEffects(ctx, emitter, effects)
+}
+
+func (p *Plugin) eventRequest(ev event.Event) (request, normalizeOptions) {
+	if ev.Schema == 0 {
+		ev.Schema = event.SchemaVersion
+	}
+	req := request{Schema: SchemaVersion, Op: OpEvent, Event: ev}
+	op := OpEvent
+	if content := event.Content(ev); strings.HasPrefix(strings.TrimSpace(content), "/") {
+		if inv, ok := command.Parse(content, "/"); ok && inv.Name != "" {
+			op = OpCommand
+			req.Op = OpCommand
+			req.Command = &CommandRequest{
+				Name:      inv.Name,
+				Args:      append([]string(nil), inv.Args...),
+				Flags:     inv.Flags,
+				BoolFlags: inv.BoolFlags,
+				Prefix:    "/",
+			}
+		}
+	}
+	return req, normalizeOptions{name: p.manifest.Name, base: ev, op: op}
+}
+
+func (p *Plugin) emitEffects(ctx context.Context, emitter effect.Emitter, effects []effect.Effect) error {
+	if len(effects) == 0 {
+		return nil
+	}
+	if emitter == nil {
+		return fmt.Errorf("wasm plugin %s: emitter is not configured", p.manifest.Name)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var errs []error
+	for i, eff := range effects {
+		if err := emitter.Emit(ctx, eff); err != nil {
+			errs = append(errs, fmt.Errorf("wasm plugin %s: effect[%d]: %w", p.manifest.Name, i, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (p *Plugin) invoke(ctx context.Context, req request, norm normalizeOptions) ([]effect.Effect, error) {
+	name := p.name
+	p.stats.calls.Add(1)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !p.acquireSlot() {
+		detail := fmt.Sprintf("concurrency limit %d reached", p.opts.MaxConcurrency)
+		p.logCallFailure("limit", detail)
+		return nil, fmt.Errorf("%w: %w: plugin %s: %s", ErrLimitExceeded, ErrConcurrencyLimit, name, detail)
+	}
+	defer p.releaseSlot()
+
+	req.Schema = SchemaVersion
+	payload, err := jsonx.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: plugin %s: encode request: %v", ErrProtocol, name, err)
 	}
@@ -611,7 +967,7 @@ func (p *Plugin) Handle(ctx context.Context, ev event.Event) ([]effect.Effect, e
 	callCtx, cancel := context.WithTimeout(ctx, p.opts.CallTimeout)
 	defer cancel()
 
-	results, err := p.alloc.Call(callCtx, uint64(len(req)))
+	results, err := p.alloc.Call(callCtx, uint64(len(payload)))
 	if err != nil {
 		return nil, p.callError(callCtx, "alloc", err)
 	}
@@ -623,16 +979,21 @@ func (p *Plugin) Handle(ctx context.Context, ev event.Event) ([]effect.Effect, e
 	if mem == nil {
 		return nil, fmt.Errorf("%w: plugin %s: memory unavailable", ErrClosed, name)
 	}
-	if uint64(ptr)+uint64(len(req)) > uint64(mem.Size()) {
-		return nil, fmt.Errorf("%w: plugin %s: alloc(%d)=%d outside %d-byte memory", ErrMemoryAccess, name, len(req), ptr, mem.Size())
+	if uint64(ptr)+uint64(len(payload)) > uint64(mem.Size()) {
+		return nil, fmt.Errorf("%w: plugin %s: alloc(%d)=%d outside %d-byte memory", ErrMemoryAccess, name, len(payload), ptr, mem.Size())
 	}
-	if !mem.Write(ptr, req) {
+	if !mem.Write(ptr, payload) {
 		return nil, fmt.Errorf("%w: plugin %s: write request at %d", ErrMemoryAccess, name, ptr)
 	}
 
-	results, err = p.handle.Call(callCtx, uint64(ptr), uint64(len(req)))
+	results, err = p.handle.Call(callCtx, uint64(ptr), uint64(len(payload)))
 	if err != nil {
 		return nil, p.callError(callCtx, "handle", err)
+	}
+	if callCtx.Err() != nil {
+		// guest 可能吞掉宿主函数返回的取消/超时结果并继续返回成功响应；宿主必须
+		// 以调用上下文状态为准，避免取消后仍提交效果。
+		return nil, p.callError(callCtx, "handle", callCtx.Err())
 	}
 	if len(results) != 1 {
 		return nil, fmt.Errorf("%w: plugin %s: handle returned %d values", ErrProtocol, name, len(results))
@@ -644,7 +1005,9 @@ func (p *Plugin) Handle(ctx context.Context, ev event.Event) ([]effect.Effect, e
 		return nil, nil
 	}
 	if outLen > p.opts.ResponseSizeMax {
-		return nil, fmt.Errorf("%w: plugin %s: %d bytes, limit %d", ErrResponseTooLarge, name, outLen, p.opts.ResponseSizeMax)
+		detail := fmt.Sprintf("response %d bytes exceeds limit %d", outLen, p.opts.ResponseSizeMax)
+		p.logCallFailure("limit", detail)
+		return nil, limitError(ErrResponseTooLarge, "plugin %s: %s", name, detail)
 	}
 	if uint64(outPtr)+uint64(outLen) > uint64(mem.Size()) {
 		return nil, fmt.Errorf("%w: plugin %s: response [%d,%d) outside %d-byte memory", ErrMemoryAccess, name, outPtr, uint64(outPtr)+uint64(outLen), mem.Size())
@@ -657,33 +1020,82 @@ func (p *Plugin) Handle(ctx context.Context, ev event.Event) ([]effect.Effect, e
 	buf := bytes.Clone(data)
 	var resp response
 	if err := jsonx.Unmarshal(buf, &resp); err != nil {
+		p.logCallFailure("malformed", "decode response: "+err.Error())
 		return nil, fmt.Errorf("%w: plugin %s: decode response: %v", ErrProtocol, name, err)
 	}
 	if resp.Schema != SchemaVersion {
 		return nil, fmt.Errorf("%w: plugin %s: response schema %d, want %d", ErrProtocol, name, resp.Schema, SchemaVersion)
 	}
 	if resp.Error != "" {
-		return nil, fmt.Errorf("%w: plugin %s: %s", ErrGuest, name, resp.Error)
+		guestErr := fmt.Errorf("%w: plugin %s: %s", ErrGuest, name, p.redactString(resp.Error))
+		if resp.ErrorCode != "" {
+			if sentinel := hostErrorSentinel(HostErrorCode(resp.ErrorCode)); sentinel != nil {
+				return nil, fmt.Errorf("%w: %w", sentinel, guestErr)
+			}
+		}
+		return nil, guestErr
 	}
-	return normalizeEffects(name, ev, resp.Effects)
+	var flags responseFlags
+	_ = jsonx.Unmarshal(buf, &flags)
+	proactive := make([]bool, len(resp.Effects))
+	for i := range proactive {
+		if i < len(flags.Effects) {
+			proactive[i] = flags.Effects[i].Proactive
+		}
+	}
+	norm.proactive = proactive
+	return normalizeEffectsWithOptions(norm, resp.Effects)
+}
+
+func hostErrorSentinel(code HostErrorCode) error {
+	herr := &HostError{Code: code}
+	return herr.Unwrap()
+}
+
+func (p *Plugin) acquireSlot() bool {
+	if p == nil || p.slots == nil {
+		return true
+	}
+	select {
+	case p.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Plugin) releaseSlot() {
+	if p == nil || p.slots == nil {
+		return
+	}
+	select {
+	case <-p.slots:
+	default:
+	}
 }
 
 func (p *Plugin) callError(ctx context.Context, op string, err error) error {
 	name := p.manifest.Name
+	detail := p.redactString(err.Error())
 	if ctx.Err() != nil {
+		// 超时/取消后实例必须不可复用：停止定时器并立即关闭 wazero runtime，
+		// 避免依赖 WithCloseOnContextDone 的异步关闭窗口。
+		p.stopTimers()
+		p.closed = true
+		_ = p.closeRuntimeLocked()
+		p.logCallFailure("timeout", op+": "+ctx.Err().Error())
 		return fmt.Errorf("%w: plugin %s: %s: %v", ErrCallTimeout, name, op, ctx.Err())
 	}
-	return fmt.Errorf("%w: plugin %s: %s: %v", ErrCallFailed, name, op, err)
+	p.logCallFailure("trap", op+": "+detail)
+	return fmt.Errorf("%w: plugin %s: %s: %s", ErrCallFailed, name, op, detail)
 }
 
-// Close 关闭实例与 wazero 运行时；可重复调用。
-func (p *Plugin) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
+// closeRuntimeLocked 幂等关闭 wazero runtime；调用方必须持有 p.mu。
+func (p *Plugin) closeRuntimeLocked() error {
+	if p.runtimeClosed {
 		return nil
 	}
-	p.closed = true
+	p.runtimeClosed = true
 	if p.runtime == nil {
 		return nil
 	}
@@ -695,9 +1107,29 @@ func (p *Plugin) Close() error {
 	return nil
 }
 
+// Close 关闭实例与 wazero 运行时，并停止该实例注册的定时器；可重复调用。
+func (p *Plugin) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopTimers()
+	if p.ownHTTP != nil {
+		p.ownHTTP.CloseIdleConnections()
+	}
+	alreadyClosed := p.closed
+	p.closed = true
+	if alreadyClosed && p.runtimeClosed {
+		return nil
+	}
+	return p.closeRuntimeLocked()
+}
+
 // Manifest 返回插件的 Manifest 副本。
 func (p *Plugin) Manifest() plugin.Manifest {
-	return p.manifest
+	m := p.manifest
+	m.Deps = append([]string(nil), m.Deps...)
+	m.OptionalDeps = append([]string(nil), m.OptionalDeps...)
+	m.Capabilities = append([]plugin.Capability(nil), m.Capabilities...)
+	return m
 }
 
 // MemorySize 返回 guest 线性内存当前大小（字节）；已关闭时返回 0。
@@ -709,3 +1141,6 @@ func (p *Plugin) MemorySize() uint32 {
 	}
 	return p.module.Memory().Size()
 }
+
+var _ plugin.EventReceiver = (*Plugin)(nil)
+var _ interface{ Close() error } = (*Plugin)(nil)

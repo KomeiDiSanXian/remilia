@@ -35,6 +35,166 @@ external_plugins:
 			ok: true,
 		},
 		{
+			name: "valid capabilities limits and http policy",
+			body: externalConfigBase + `
+external_plugins:
+  - name: weather
+    path: ./plugins/weather.wasm
+    version: 1.2.3
+    scope: node
+    events: [group_message, notice]
+    capabilities: [state, config, scheduler, audit, http, media, i18n]
+    limits:
+      memory_limit_pages: 128
+      call_timeout: 2s
+      response_size_max: 65536
+      max_module_bytes: 1048576
+      max_concurrency: 4
+    http:
+      allowed_hosts: [api.example.com, "127.0.0.1:8080"]
+      allowed_schemes: [https, http]
+      allowed_methods: [GET, POST]
+      allowed_headers: [Accept, Content-Type]
+      max_request_bytes: 1024
+      max_response_bytes: 4096
+      timeout: 3s
+      secrets:
+        api_key: "secret-value"
+`,
+			ok: true,
+		},
+		{
+			name: "unknown capability",
+			body: externalConfigBase + `
+external_plugins:
+  - {name: echo, path: ./a.wasm, capabilities: [network]}
+`,
+		},
+		{
+			name: "duplicate capability",
+			body: externalConfigBase + `
+external_plugins:
+  - {name: echo, path: ./a.wasm, capabilities: [state, state]}
+`,
+		},
+		{
+			name: "invalid call timeout",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    limits: {call_timeout: never}
+`,
+		},
+		{
+			name: "non positive call timeout",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    limits: {call_timeout: 0s}
+`,
+		},
+		{
+			name: "negative module limit",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    limits: {max_module_bytes: -1}
+`,
+		},
+		{
+			name: "too many memory pages",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    limits: {memory_limit_pages: 999999}
+`,
+		},
+		{
+			name: "too many concurrent calls",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    limits: {max_concurrency: 100000}
+`,
+		},
+		{
+			name: "invalid http scheme",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    capabilities: [http]
+    http: {allowed_hosts: [api.example.com], allowed_schemes: [ftp]}
+`,
+		},
+		{
+			name: "invalid http header",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    capabilities: [http]
+    http: {allowed_hosts: [api.example.com], allowed_headers: ["Bad Header"]}
+`,
+		},
+		{
+			name: "forbidden http header",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    capabilities: [http]
+    http: {allowed_hosts: [api.example.com], allowed_headers: [Host]}
+`,
+		},
+		{
+			name: "invalid http timeout",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    capabilities: [http]
+    http: {allowed_hosts: [api.example.com], timeout: -1s}
+`,
+		},
+		{
+			name: "invalid http secret",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    capabilities: [http]
+    http:
+      allowed_hosts: [api.example.com]
+      secrets:
+        api_key: "line1\nline2"
+`,
+		},
+		{
+			name: "unknown nested limit field",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    limits: {bogus: 1}
+`,
+		},
+		{
+			name: "invalid config schema type",
+			body: externalConfigBase + `
+external_plugins:
+  - name: echo
+    path: ./a.wasm
+    config_schema:
+      - {key: mode, type: bogus}
+`,
+		},
+		{
 			name: "missing-path",
 			body: externalConfigBase + `
 external_plugins:

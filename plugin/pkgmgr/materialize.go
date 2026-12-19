@@ -48,9 +48,10 @@ func (m *Manager) materialize(ctx context.Context, stageDir string, cand *candid
 	}
 	// 确认运行期 external_plugins 重建的 manifest 与签名版本一致。
 	runtimeManifest := RuntimeManifest(ExternalPlugin{
-		Name:    cand.pkgName,
-		Version: entry.Version,
-		Scope:   string(manifest.Scope),
+		Name:         cand.pkgName,
+		Version:      entry.Version,
+		Scope:        string(manifest.Scope),
+		Capabilities: capabilityNames(manifest.Capabilities),
 	})
 	runtimeHash, err := trust.HashManifest(runtimeManifest)
 	if err != nil {

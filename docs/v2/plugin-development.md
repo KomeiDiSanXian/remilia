@@ -1,6 +1,6 @@
 # v2 插件开发指南
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 v2 插件是**函数式 Descriptor**：一个 `plugin.Factory` 返回全新的 `*plugin.Descriptor`，由 `plugin.Registry` 注册、`plugin.Host` 按 scope 管理生命周期。没有 v1 的 `SetupContext`、`ctx.Service[T]`、`EventBus`、`Privileged`。
 
@@ -78,6 +78,7 @@ if err := reg.Register(hello.New); err != nil {
 | `Isolation` | `inproc` / `sandbox` / `process`；builtin/native 必须 `inproc`，wasm 必须 `sandbox` |
 | `Deps` | 必选依赖（支持 `name@constraint` 版本约束），缺失/禁用/版本不满足时拒绝启动 |
 | `OptionalDeps` | 可选依赖；存在时先于本插件启动并注入，缺失/禁用不阻塞 |
+| `Capabilities` | 显式能力授予（`state`/`config`/`scheduler`/`audit`/`http`/`media`/`i18n`）；默认空表示不授予任何能力，仅 WASM 强制生效 |
 
 依赖方向只能向更宽 scope：Account → Node/Cluster，Node → Cluster，Cluster 只能依赖 Cluster。
 
@@ -88,7 +89,8 @@ if err := reg.Register(hello.New); err != nil {
 必选依赖方加载时，reload/disable 会被显式拒绝。详见 [v2 插件 API 参考](plugin-api.md#依赖生命周期)。
 
 > WASM 插件由 `plugin/wasm` 在 wazero 沙箱中加载，使用独立的 JSON ABI 与
-> `external_plugins` 配置；见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md)。
+> `external_plugins` 配置；宿主能力默认全部拒绝，需在 Manifest/`external_plugins`
+> 显式声明 `Capabilities`。见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md)。
 > `SourceProcess` 未实现，Manifest 校验会明确拒绝。
 
 ## 3. 生命周期

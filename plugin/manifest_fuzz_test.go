@@ -11,7 +11,9 @@ import (
 func FuzzManifestJSONValidation(f *testing.F) {
 	for _, seed := range [][]byte{
 		[]byte(`{"api_version":"v2","name":"ping","version":"1.2.3","description":"ping plugin","scope":"account","source":"builtin","isolation":"inproc"}`),
-		[]byte(`{"api_version":"v2","name":"weather","version":"0.1.0","scope":"node","source":"wasm","isolation":"sandbox","deps":["permission@>=2.1.0"],"optional_deps":["i18n"]}`),
+		[]byte(`{"api_version":"v2","name":"weather","version":"0.1.0","scope":"node","source":"wasm","isolation":"sandbox","deps":["permission@>=2.1.0"],"optional_deps":["i18n"],"capabilities":["state","http"]}`),
+		[]byte(`{"api_version":"v2","name":"bad-cap","version":"0.1.0","scope":"account","source":"wasm","isolation":"sandbox","capabilities":["state","network"]}`),
+		[]byte(`{"api_version":"v2","name":"dup-cap","version":"0.1.0","scope":"account","source":"wasm","isolation":"sandbox","capabilities":["state","state"]}`),
 		[]byte(`{"api_version":"v2","name":"native","version":"1.0.0","scope":"cluster","source":"native","isolation":"inproc"}`),
 		[]byte(`{"api_version":"v2","name":"proc","version":"1.0.0","scope":"account","source":"process","isolation":"process"}`),
 		[]byte(`{"api_version":"v2","name":"bad-source","version":"1.0.0","scope":"account","source":"wasm","isolation":"inproc"}`),

@@ -108,6 +108,10 @@ type Config struct {
 	// 实现必须非阻塞：egress 的慢订阅者不能拖慢 dispatch/ingress。
 	// 回调发生在事件已经 spool append + 派发之后；handler 失败不会撤销回调。
 	PublishEvent func(context.Context, event.Event)
+	// EventDispatch 在账号引擎处理事件后显式分发到 node/cluster 级插件（#424）。
+	// 效果通过传入的 emitter 走账号正常 outbox/runtime 路径；返回错误按
+	// handler 错误上报。nil 表示不启用。
+	EventDispatch func(ctx context.Context, ev event.Event, emitter effect.Emitter) error
 	// Primitives 是可注入的时间/随机/ID 原语（#441）；零值使用真实实现。
 	Primitives clock.Source
 
@@ -1263,6 +1267,11 @@ func (r *Runtime) wrapHandler() Handler {
 		ctx = engine.WithEmitter(ctx, tracker)
 		if err := r.cfg.Handler.Process(ctx, e); err != nil {
 			return r.failHandler(ctx, e, err)
+		}
+		if r.cfg.EventDispatch != nil {
+			if err := r.cfg.EventDispatch(ctx, e, tracker); err != nil {
+				return r.failHandler(ctx, e, err)
+			}
 		}
 		if err := tracker.firstError(); err != nil {
 			// handler 返回成功但效果入队失败：按 handler 失败处理，交给重放/DLQ（#262）。

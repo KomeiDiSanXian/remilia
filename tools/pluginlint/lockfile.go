@@ -247,6 +247,12 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (plugin.Manif
 			if err != nil {
 				return m, err
 			}
+		case "Capabilities":
+			value, err := evalCapabilitySlice(key.Name, kv.Value, consts)
+			m.Capabilities = value
+			if err != nil {
+				return m, err
+			}
 		default:
 			return m, fmt.Errorf("unknown field %q (update tools/pluginlint when the manifest schema changes)", key.Name)
 		}
@@ -283,6 +289,50 @@ func evalEnum(field string, expr ast.Expr, consts map[string]string, values map[
 		}
 	}
 	return "", fmt.Errorf("field %s must be a plugin.%s constant or a string literal", field, field)
+}
+
+// evalCapabilitySlice 解析 []plugin.Capability 字面量（#424）。
+//
+// 元素只能是 plugin.Capability* 常量或字符串字面量；未知能力名由
+// Manifest.Validate 继续拒绝。
+func evalCapabilitySlice(field string, expr ast.Expr, consts map[string]string) ([]plugin.Capability, error) {
+	if ident, ok := expr.(*ast.Ident); ok && ident.Name == "nil" {
+		return nil, nil
+	}
+	lit, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return nil, fmt.Errorf("field %s must be a []plugin.Capability literal", field)
+	}
+	known := map[string]string{
+		"CapabilityState":     string(plugin.CapabilityState),
+		"CapabilityConfig":    string(plugin.CapabilityConfig),
+		"CapabilityScheduler": string(plugin.CapabilityScheduler),
+		"CapabilityAudit":     string(plugin.CapabilityAudit),
+		"CapabilityHTTP":      string(plugin.CapabilityHTTP),
+		"CapabilityMedia":     string(plugin.CapabilityMedia),
+		"CapabilityI18N":      string(plugin.CapabilityI18N),
+	}
+	out := make([]plugin.Capability, 0, len(lit.Elts))
+	for _, elt := range lit.Elts {
+		if sel, ok := elt.(*ast.SelectorExpr); ok {
+			pkg, _ := sel.X.(*ast.Ident)
+			if pkg == nil || pkg.Name != "plugin" {
+				return nil, fmt.Errorf("field %s element must be plugin.Capability* or a string literal", field)
+			}
+			value, ok := known[sel.Sel.Name]
+			if !ok {
+				return nil, fmt.Errorf("field %s uses unknown plugin.%s", field, sel.Sel.Name)
+			}
+			out = append(out, plugin.Capability(value))
+			continue
+		}
+		if value, ok := evalString(elt, consts); ok {
+			out = append(out, plugin.Capability(value))
+			continue
+		}
+		return nil, fmt.Errorf("field %s element must be plugin.Capability* or a string literal", field)
+	}
+	return out, nil
 }
 
 func evalStringSlice(field string, expr ast.Expr, consts map[string]string) ([]string, error) {
