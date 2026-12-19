@@ -308,6 +308,10 @@ type EgressPublisher interface {
 }
 
 // StateDiff 是 dry-run 状态预览中的一次未提交变更。
+//
+// PreviewStore 的变更日志按每次成功写入记录一条（重复写同值也会记录
+// Before == After）；DiffsFrom(mark) 返回逐次写入快照，Diffs() 返回按 key
+// 聚合、保留首次 Before 与最终 After/Op 的视图。
 type StateDiff struct {
 	Namespace string `json:"namespace"`
 	Key       string `json:"key"`

@@ -239,6 +239,12 @@ plugins:
     Engine.Process；`fsm` 不读写会话；`egress` 不发布；
   - `state` 写入进入隔离 `PreviewStore`（读取回落到基础 store，写入只写 overlay 并记录差异），
     结束后不提交到真实 state；
+    - 预览层维护追加式变更日志：每次成功写入（含重复写入相同值，记录 `Before == After`）追加一条
+      `StateDiff`，删除当前不存在的键不记录；`Mark()`/`DiffsFrom(mark)` 是稳定游标，后续规则或
+      写入不会改写更早计划。
+    - 每个 `PlanRecord.state_diffs` 按该规则动作顺序包含其全部变更事件；`PreviewStore.Diffs()`
+      仍返回按 key 首次变更顺序的聚合视图（首次 `Before` 与最终 `After`/`Op`），`Reset`/重载会
+      清空 overlay、变更日志与聚合差异；报告输出仍应用秘密脱敏与长度截断；
   - `rate` 使用隔离限流状态；秘密不解析到请求、报告只包含头名与布尔标记。
 - 报告 schema `remilia.workflow.report/v1` 包含规则数、逐事件/规则 `PlanRecord`
   （匹配规则、条件结果、计划动作状态/摘要、状态差异 `state_diffs`、脱敏错误），
