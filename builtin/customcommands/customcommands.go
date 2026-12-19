@@ -85,9 +85,10 @@ import (
 
 const (
 	namespace = "customcommands"
-	// pluginName 同时用作 manifest 名与 matcher 生命周期分组（#280）。
-	// 运行期 /cmd add 注册的 matcher 必须挂在同一分组下，/plugin off 与
-	// reload 才能通过 Engine.RemoveGroup 移除它们。
+	// pluginName 同时用作 manifest 名与 matcher 公开分组标签（#280）。
+	// #531：显式 Group 只影响 Context.MatcherGroup() 可见标签；运行期
+	// matcher 的实际注册键仍由所属 Host 的隔离命名空间决定，停用/重载时
+	// 由 Host 仅清理自己的注册组。
 	pluginName = "customcommands"
 
 	defaultUserName = "用户"
@@ -143,6 +144,10 @@ type Plugin struct {
 	registered map[string]struct{} // 已注册 matcher 的命令名/别名
 	seq        uint64
 	now        func() time.Time
+	// accountKey 是插件所属账号（tenant/platform/account）；多个 Host 共享
+	// 同一 Engine 时用于拒绝跨账号事件（#531）。为空表示未绑定账号（兼容
+	// 直接 Setup 的旧用法）。
+	accountKey string
 
 	cdMu     sync.Mutex
 	cooldown map[string]time.Time // (chat,user,rule) -> 到期时间
@@ -176,6 +181,10 @@ func setup(pctx *plugin.Context) (any, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	accountKey := ""
+	if pctx.Account != nil {
+		accountKey = pctx.Account.Key()
+	}
 	p := &Plugin{
 		store:      st,
 		engine:     pctx.Engine,
@@ -185,6 +194,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		registered: make(map[string]struct{}),
 		cooldown:   make(map[string]time.Time),
 		now:        time.Now,
+		accountKey: accountKey,
 	}
 	p.applyConfig(pctx.Config["commands"])
 	if err := p.load(pctx.Ctx); err != nil {
@@ -249,7 +259,8 @@ func (p *Plugin) registerTriggers() {
 // 注销（引擎只支持按分组移除），触发时按当前索引查找，找不到即静默。
 //
 // #280：registered 与规则表共用 p.mu，避免并发 /cmd add 竞态；matcher 显式
-// 挂到插件分组，停用/重载时随 RemoveGroup 移除。
+// 挂到插件公开分组标签，实际注册键保持 Host 隔离（#531），停用/重载时由
+// Host 仅清理自己的注册组。
 func (p *Plugin) registerNames(names ...string) {
 	var todo []string
 	p.mu.Lock()
@@ -281,7 +292,16 @@ func (p *Plugin) registerNames(names ...string) {
 
 // trigger 渲染并发送规则回复。同名/同别名可能有多个 matcher 共存（历史遗留），
 // 通过事件级标记保证同一规则在一条事件里最多回复一次。
+// ownsEvent 报告事件是否属于本插件绑定账号；未绑定账号时保持旧行为。
+func (p *Plugin) ownsEvent(ev event.Event) bool {
+	return p.accountKey == "" || ev.AccountRef().Key() == p.accountKey
+}
+
 func (p *Plugin) trigger(c *engine.Context, name string) error {
+	// #531：共享 Engine 上其他账号的事件不能触发本账号规则。
+	if !p.ownsEvent(c.Event()) {
+		return nil
+	}
 	p.mu.RLock()
 	id, ok := p.byName[name]
 	var rule Rule
@@ -360,6 +380,9 @@ func (p *Plugin) registerManage() {
 		p.engine.OnDefinition(kind, def).
 			ID("customcommands/manage/" + string(kind)).
 			OnDenied(func(c *engine.Context) error {
+				if !p.ownsEvent(c.Event()) {
+					return nil
+				}
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
@@ -367,6 +390,10 @@ func (p *Plugin) registerManage() {
 }
 
 func (p *Plugin) handleManage(c *engine.Context, usage string) error {
+	// #531：共享 Engine 上其他账号的事件不能执行本账号管理命令。
+	if !p.ownsEvent(c.Event()) {
+		return nil
+	}
 	args := c.Args()
 	if len(args) == 0 {
 		return replyText(c, "用法："+usage)

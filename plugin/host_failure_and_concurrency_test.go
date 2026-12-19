@@ -1160,6 +1160,128 @@ func TestTwoHostsSharingEngineIsolateGroupsAndLifecycle(t *testing.T) {
 	}
 }
 
+// TestTwoHostsExplicitGroupCleanupIsolation531 覆盖 #531：共享 Engine 上两个
+// Host 注册同名插件并显式 .Group(公共标签) 时，公开标签不能成为注册键；
+// Disable/Reload/Stop 只能清理自己的命名空间，不能影响另一个 Host。
+func TestTwoHostsExplicitGroupCleanupIsolation531(t *testing.T) {
+	ctx := context.Background()
+	eng := engine.New()
+	var hitsA, hitsB atomic.Int32
+	register := func(reg *Registry) {
+		t.Helper()
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("explicit", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					account := pctx.Account.Account
+					id := "explicit/hit-" + account
+					pctx.Engine.OnCommand(event.KindGroupMessage, "hit").
+						ID(id).
+						Group("explicit").
+						Handle(func(c *engine.Context) error {
+							if c.MatcherGroup() != "explicit" {
+								t.Errorf("MatcherGroup = %q, want explicit", c.MatcherGroup())
+							}
+							if account == "a" {
+								hitsA.Add(1)
+							} else {
+								hitsB.Add(1)
+							}
+							return nil
+						})
+					return "explicit-" + account, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register explicit: %v", err)
+		}
+	}
+	regA := NewRegistry()
+	regB := NewRegistry()
+	register(regA)
+	register(regB)
+	accA := identityForTest()
+	accA.Account = "a"
+	accB := identityForTest()
+	accB.Account = "b"
+	hA, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &accA, Registry: regA, Engine: eng})
+	if err != nil {
+		t.Fatalf("NewHost A: %v", err)
+	}
+	hB, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &accB, Registry: regB, Engine: eng})
+	if err != nil {
+		t.Fatalf("NewHost B: %v", err)
+	}
+	if err := hA.Start(ctx); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := hB.Start(ctx); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = hA.Stop(context.Background())
+		_ = hB.Stop(context.Background())
+	})
+
+	process := func() {
+		t.Helper()
+		if err := eng.Process(ctx, lifecycleEvent("/hit")); err != nil {
+			t.Fatalf("process /hit: %v", err)
+		}
+	}
+	process()
+	if hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("initial hits = %d/%d, want 1/1", hitsA.Load(), hitsB.Load())
+	}
+	// 公开标签不是注册键：按公开组名清理不得影响任一 Host 的 matcher。
+	if removed := eng.RemoveGroup("explicit"); removed != 0 {
+		t.Fatalf("RemoveGroup(public label) = %d, want 0", removed)
+	}
+	process()
+	if hitsA.Load() != 2 || hitsB.Load() != 2 {
+		t.Fatalf("hits after public cleanup = %d/%d, want 2/2", hitsA.Load(), hitsB.Load())
+	}
+	if err := hA.DisablePlugin(ctx, "explicit"); err != nil {
+		t.Fatalf("DisablePlugin A: %v", err)
+	}
+	// 重复停用必须幂等，且不得触碰 B。
+	if err := hA.DisablePlugin(ctx, "explicit"); err != nil {
+		t.Fatalf("DisablePlugin A second: %v", err)
+	}
+	process()
+	if hitsA.Load() != 2 || hitsB.Load() != 3 {
+		t.Fatalf("after disable A = %d/%d, want 2/3", hitsA.Load(), hitsB.Load())
+	}
+	if err := hA.EnablePlugin(ctx, "explicit"); err != nil {
+		t.Fatalf("EnablePlugin A: %v", err)
+	}
+	process()
+	if hitsA.Load() != 3 || hitsB.Load() != 4 {
+		t.Fatalf("after enable A = %d/%d, want 3/4", hitsA.Load(), hitsB.Load())
+	}
+	if err := hA.ReloadPlugin(ctx, "explicit"); err != nil {
+		t.Fatalf("ReloadPlugin A: %v", err)
+	}
+	process()
+	if hitsA.Load() != 4 || hitsB.Load() != 5 {
+		t.Fatalf("after reload A = %d/%d, want 4/5", hitsA.Load(), hitsB.Load())
+	}
+	if err := hA.Stop(ctx); err != nil {
+		t.Fatalf("Stop A: %v", err)
+	}
+	process()
+	if hitsA.Load() != 4 || hitsB.Load() != 6 {
+		t.Fatalf("after stop A = %d/%d, want 4/6", hitsA.Load(), hitsB.Load())
+	}
+	if err := hB.Stop(ctx); err != nil {
+		t.Fatalf("Stop B: %v", err)
+	}
+	process()
+	if hitsA.Load() != 4 || hitsB.Load() != 6 {
+		t.Fatalf("after stop B = %d/%d, want 4/6", hitsA.Load(), hitsB.Load())
+	}
+}
+
 func TestSharedEngineTimeoutFenceDoesNotBlockOtherHost(t *testing.T) {
 	ctx := context.Background()
 	eng := engine.New()

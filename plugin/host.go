@@ -721,6 +721,10 @@ func (h *Host) removeExtensionSession(name string) {
 }
 
 // invalidateSetup 让一次失败/超时 Setup 的注册全部失效（#281）。
+//
+// #531：插件显式 .Group(<name>) 只设置公开标签，所有 matcher 的注册键都
+// 属于本 Host 的 registrationGroup 命名空间；这里只能关闭/移除本 Host 的
+// 键，不能按公开插件名清理，否则会误删共享 Engine 上其它 Host 的 matcher。
 func (h *Host) invalidateSetup(name string) {
 	if h.cfg.Engine == nil {
 		return
@@ -728,12 +732,6 @@ func (h *Host) invalidateSetup(name string) {
 	group := h.registrationGroup(name)
 	h.cfg.Engine.CloseRegistrationGroup(group)
 	h.cfg.Engine.RemoveGroup(group)
-	// 插件显式 .Group(<plugin name>) 注册的 matcher（如 customcommands 运行期
-	// 命令）使用公开标签作为分组键，也必须随 Disable/Reload/Stop 一并清理。
-	if name != "" && name != group {
-		h.cfg.Engine.CloseRegistrationGroup(name)
-		h.cfg.Engine.RemoveGroup(name)
-	}
 }
 
 func (h *Host) fenceLateSetup(name string) {
