@@ -914,6 +914,12 @@ func (s *session) checkPlugins(context.Context) Check {
 		}
 	}
 
+	// #361/#551：与 --check/启动一致，按插件声明的 ConfigSchema 校验配置；
+	// 未声明 schema 的插件原样透传，不执行插件 Setup/IO。
+	if err := s.in.Registry.ValidatePluginConfigs(s.cfg.Plugins); err != nil {
+		problems = append(problems, err.Error())
+	}
+
 	details := map[string]any{
 		"known":      known,
 		"configured": configured,

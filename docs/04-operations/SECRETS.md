@@ -179,7 +179,8 @@ egress:
 
 ## 5. `remilia doctor` 行为
 
-配置了密钥引用、provider 或加密时追加 `secrets` 检查（未配置时保持原有检查数量与输出）：
+配置了密钥引用、provider（`providers.file.dir`、`providers.vault.url/token`）或加密时追加
+`secrets` 检查；仅设置 `secrets.timeout` 不会追加，未配置时保持原有检查数量与输出：
 
 - **离线（默认）**：不发起任何外部网络请求；校验 provider 静态配置、本地 env/file 引用
   缺失/过期、加密 key id/密钥解码与 active key 就绪；外部 provider 连通性标记为 skipped 并

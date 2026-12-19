@@ -98,11 +98,11 @@ finally {
 }
 
 Write-Step 'dry-run v1 permission/ACL import'
-& $importer --db $dbCopy --account $Account --state-dir $stateDir --dry-run
+& $importer --db $dbCopy --account $Account --state-dir $stateDir --state-backend file --dry-run
 if ($LASTEXITCODE -ne 0) { throw 'importer dry-run failed' }
 
 Write-Step 'import v1 permission/ACL into v2 file state'
-& $importer --db $dbCopy --account $Account --state-dir $stateDir
+& $importer --db $dbCopy --account $Account --state-dir $stateDir --state-backend file
 if ($LASTEXITCODE -ne 0) { throw 'importer failed' }
 Assert-True ((Get-ChildItem -LiteralPath $stateDir -Filter '*.json' -File | Measure-Object).Count -gt 0) 'v2 state was written'
 
