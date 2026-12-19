@@ -63,6 +63,11 @@ func TestRemiliaBackupCreateRestoreAcrossBackends(t *testing.T) {
 					t.Cleanup(dstCleanup)
 				}
 				dstCfgPath := writeCLIBackupConfig(t, filepath.Join(subRoot, "dst"), dstOpts)
+				if srcBackend == "redis" && dstBackend == "redis" {
+					// 源与目标共用同一 Redis 实例及默认 state: 前缀时，先清空该账号源键，
+					// 模拟恢复到独立空目标（否则目标已有源数据会按语义拒绝非空恢复）。
+					clearRedisTestAccountKeys(t, dstOpts)
+				}
 				code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfgPath, "--archive", archive, "--offline")
 				assertCode(t, code, 0, out, errOut)
 				assertContainsFold(t, out, "doctor=pass")
@@ -96,6 +101,32 @@ func TestRemiliaBackupCreateRestoreAcrossBackends(t *testing.T) {
 	}
 }
 
+func clearRedisTestAccountKeys(t *testing.T, opts cliTestConfigOptions) {
+	t.Helper()
+	info := cliRedisFromEnv(t)
+	opt, err := redis.ParseURL(info.Raw)
+	if err != nil {
+		t.Fatalf("ParseURL: %v", err)
+	}
+	client := redis.NewClient(opt)
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pattern := "state:*" + opts.Accounts[0].Tenant + "*"
+	iter := client.Scan(ctx, 0, pattern, 128).Iterator()
+	var keys []string
+	for iter.Next(ctx) {
+		keys = append(keys, iter.Val())
+	}
+	if err := iter.Err(); err != nil {
+		t.Fatalf("scan Redis test keys: %v", err)
+	}
+	if len(keys) > 0 {
+		if err := client.Del(ctx, keys...).Err(); err != nil {
+			t.Fatalf("clear Redis test keys: %v", err)
+		}
+	}
+}
 func TestRemiliaBackupRestoreIntoMemoryBackendTransient(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
