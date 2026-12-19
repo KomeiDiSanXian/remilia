@@ -35,6 +35,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -211,7 +212,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		// #361：--check 复用插件的 ConfigSchema 校验（与启动时 validatePluginConfig
 		// 相同的默认值/类型/未知键策略），只做 schema 校验，不执行 Setup 或 IO。
 		if err := registry.ValidatePluginConfigs(cfg.Plugins); err != nil {
-			return err
+			return errors.New(secret.Redact(err.Error(), cfg.SecretValues()...))
 		}
 		// #432：对象存储凭据文件引用在 --check 中静态解析（只读本地文件，不访问网络）。
 		if _, err := cfg.MediaObjectStoreSettings(); err != nil {
@@ -221,9 +222,11 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			*configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)
 		return nil
 	}
+	// #429：密钥脱敏注册表在日志/热加载/管理面/审计间共享；只保存解析值，不落盘。
+	secretRegistry := secret.NewRegistry(cfg.SecretValues()...)
 	// 日志器要在其余组件之前建立：启动告警、tracing 初始化等都要走同一 sink。
 	logs := logbuf.New(1000)
-	logMgr, err := newLogManager(cfg.Logging, stderr, logs)
+	logMgr, err := newLogManagerWithRedactor(cfg.Logging, stderr, logs, secretRegistry)
 	if err != nil {
 		return err
 	}
@@ -315,6 +318,20 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 				return nil
 			}
 			return logMgr.Apply(next.Logging)
+		},
+		ApplyConfig: func(previous, next *Config) error {
+			// 安全地累积脱敏值：轮换窗口内旧值与新值都不应出现在日志中。
+			secretRegistry.Add(next.SecretValues()...)
+			if egressDispatcher != nil && app.SecretOnlyEgressChange(previous, next) {
+				settings, err := next.EgressSettings()
+				if err != nil {
+					return err
+				}
+				if err := egressDispatcher.UpdateSecrets(settings); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	})
 	if err != nil {
@@ -560,14 +577,28 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		}
 		var auditStore control.AuditStore
 		if cfg.Admin.AuditPath != "" {
-			auditLog, err := control.OpenFileAuditLog(cfg.Admin.AuditPath)
+			var auditLog *control.FileAuditLog
+			if cfg.EncryptsAudit() {
+				ring, keyErr := cfg.EncryptionKeyring()
+				if keyErr != nil {
+					log.Printf("[warn] admin audit disabled: %v", keyErr)
+				} else {
+					auditLog, err = control.OpenEncryptedFileAuditLog(cfg.Admin.AuditPath, ring, "audit")
+				}
+			} else {
+				auditLog, err = control.OpenFileAuditLog(cfg.Admin.AuditPath)
+			}
 			if err != nil {
 				// 审计不可写不应让节点无法启动；此时退回标准日志，并在启动日志里告警。
 				log.Printf("[warn] admin audit disabled: %v", err)
-			} else {
+			} else if auditLog != nil {
 				auditStore = auditLog
 				defer func() { _ = auditLog.Close() }()
-				log.Printf("[remilia] admin audit log: %s", cfg.Admin.AuditPath)
+				if cfg.EncryptsAudit() {
+					log.Printf("[remilia] admin audit log: %s (envelope encrypted)", cfg.Admin.AuditPath)
+				} else {
+					log.Printf("[remilia] admin audit log: %s", cfg.Admin.AuditPath)
+				}
 			}
 		}
 		var idempotency control.IdempotencyStore = control.NewMemoryIdempotencyStore(duration(cfg.Admin.IdempotencyTTL))
@@ -609,6 +640,8 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			ConnectorStats:           connectorStatsFunc(mgr),
 			Extensions:               extensions,
 			PluginHealthAffectsReady: cfg.Admin.PluginHealthAffectsReady,
+			Secrets:                  cfg.SecretValues(),
+			SecretValues:             secretRegistry.Values,
 		})
 		if err != nil {
 			_ = mgr.Stop(context.Background())

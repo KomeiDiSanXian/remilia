@@ -69,13 +69,19 @@ type githubClient struct {
 	repo         string
 	hc           *http.Client
 	requireHTTPS bool
+	apiToken     string
 }
 
 func newGitHubClient(apiBase, repo string, requireHTTPS bool) *githubClient {
+	return newGitHubClientWithToken(apiBase, repo, requireHTTPS, "")
+}
+
+func newGitHubClientWithToken(apiBase, repo string, requireHTTPS bool, token string) *githubClient {
 	return &githubClient{
 		apiBase:      strings.TrimRight(apiBase, "/"),
 		repo:         repo,
 		requireHTTPS: requireHTTPS,
+		apiToken:     strings.TrimSpace(token),
 		hc: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
@@ -118,6 +124,9 @@ func (c *githubClient) fetchJSON(ctx context.Context, endpoint string, out any) 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "remilia-updater")
+	if c.apiToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiToken)
+	}
 	client := c.hc
 	if c.requireHTTPS {
 		client = httpsRedirectClient(c.hc)
@@ -142,7 +151,11 @@ func (c *githubClient) fetchJSON(ctx context.Context, endpoint string, out any) 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("GitHub API 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		message := strings.TrimSpace(string(body))
+		if c.apiToken != "" {
+			message = strings.ReplaceAll(message, c.apiToken, "<redacted>")
+		}
+		return fmt.Errorf("GitHub API 返回 %d: %s", resp.StatusCode, message)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIBody))
 	if err != nil {

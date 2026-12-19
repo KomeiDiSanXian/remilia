@@ -16,6 +16,37 @@ reload:
   enabled: false            # 默认关闭；生产环境建议开启
   interval: 2s              # 轮询间隔，最小 1s
 
+# 密钥引用与可选静态数据信封加密（#429）。默认全部关闭，行为与旧配置一致。
+# 引用语法：secret:<provider>/<name>[@<version>]。
+#   - 字符串字段可直接写引用，解析发生在 ${ENV} 展开之后；
+#   - env provider：secret:env/NAME（版本化 NAME@v2 读取 NAME_V2）；
+#   - file provider：secret:file/<相对路径>（版本化读取 <name>@<version> 文件；
+#     <name>@<version>.expires 可选，内容为 RFC3339 过期时间）；
+#   - vault provider：兼容 Vault KV v2 / JSON {"value":"..."} 的外部 HTTP provider；
+#   - 解析失败/非法引用仅报告配置路径，不输出密钥值；
+#   - egress 订阅 secret/secret_previous 变更可热加载，其余密钥路径需重启。
+secrets:
+  timeout: 5s                # 单次 provider 解析/健康检查上限（默认 5s，最大 30s）
+  providers:
+    file:
+      dir: ""                # file provider 根目录；使用 secret:file/... 前必须配置
+      # max_bytes: 1048576   # 单个密钥文件上限（默认 1MiB，最大 16MiB）
+    vault:
+      url: ""                # 如 https://vault.example.com/v1/secret/data；禁止内嵌凭据
+      token: ""              # X-Vault-Token；可用 ${VAULT_TOKEN} 或 secret 引用；不写入日志/错误/审计
+      # health_path: /v1/sys/health?standbyok=true
+  encryption:
+    enabled: false           # 可选信封加密（AES-256-GCM + key id）；默认关闭
+    active_key_id: ""        # 新写入使用的 key id；只配置一把 key 时可省略
+    keys: []
+    # keys:
+    #   - id: "2026-12"      # 轮换期间保留旧 key 读取历史密文
+    #     key: "${REMILIA_ENCRYPTION_KEY}" # base64/hex 32 字节（或其他 16/24/32 字节）；支持 secret 引用
+    # encrypt_state: true   # 默认 true：账号状态记录加密（按账号作用域绑定）
+    # encrypt_audit: true   # 默认 true：admin 审计记录逐行信封加密
+    # encrypt_backups: true # 默认 true：状态备份记录加密
+    # allow_legacy_plaintext: true # 默认 true：可读历史明文；新写入始终加密
+
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
   token: ""                  # 非空时要求 Authorization: Bearer <token>；等价于 owner 规则
@@ -83,8 +114,8 @@ egress:
   # subscriptions:
   #   - name: audit
   #     url: "https://audit.example.com/remilia/events"  # 只允许 https；http 仅回环
-  #     secret: "${EGRESS_AUDIT_SECRET}"
-  #     secret_previous: ""    # 轮换期间填写旧密钥，配合接收方双密钥校验
+  #     secret: "${EGRESS_AUDIT_SECRET}"     # 也可用 secret:env/... 或 secret:file/...@v2
+  #     secret_previous: "${EGRESS_AUDIT_SECRET_OLD}" # 轮换重叠；订阅密钥变更可热加载
   #     timeout: 10s
   #     retry: {max: 5, backoff: 500ms, max_backoff: 30s}
   #     filters:
@@ -503,6 +534,7 @@ plugins:
   #   repo: "KomeiDiSanXian/remilia"
   #   channel: stable         # stable | rc | beta
   #   api_base: "https://api.github.com"
+  #   api_token: ""           # 可选 GitHub API Bearer token（支持 secret 引用；不写日志/审计）
   #   allow_prerelease: false
   #   allow_downgrade: false
   #   checksum: true          # 必须通过 checksums.txt 的 sha256

@@ -36,7 +36,9 @@ remilia doctor --config=config.v2.yaml --online --account=default/telegram/12345
 | `2` | 参数错误（例如 `--timeout 0s`、未知参数） |
 
 `--json` 模式下 stdout 只有一行 JSON；错误只写 stderr。报告中的任何 token、密码、AppSecret、
-Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
+Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥值、插件/连接器配置凭据都会被
+替换为 `<redacted>`。密钥引用/provider/加密配置与 doctor `secrets` 检查细节见
+[密钥引用与信封加密](../04-operations/SECRETS.md)。
 
 ## 检查项
 
@@ -50,6 +52,7 @@ Authorization 头与 URL 内嵌凭据都会被替换为 `<redacted>`。
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
 | `media-backend` | 是 | 是 | 媒体缓存关闭时 skip；local 通过；object 离线只校验配置（不联网），`--online` 执行只读 `HEAD bucket` 连通性/凭据探测；不输出 endpoint/凭据 |
 | `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` |
+| `secrets` | 仅配置了密钥引用/provider/加密时 | 是 | 校验 provider 静态配置、本地 env/file 引用缺失/过期、provider 连通性（`--online` 才联网）与信封加密密钥（key id/解码/active）就绪；离线模式跳过外部 provider 网络检查并提示 `--online`；报告不包含任何密钥值 |
 | `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info` |
 | `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖存在/scope/未被禁用 |
 | `plugin-installations` | 是 | 是 | 只读报告 `external_plugins`/包管理器安装健康：配置/lockfile/制品哈希/manifest 副本/签名漂移与挂起事务（`fail`），手工条目无信任策略时标 `manual`；不执行 guest 代码、不恢复事务 |

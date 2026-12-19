@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 )
 
 // WriteConfig 实现 control.Config.ConfigWrite（#452）：校验、原子持久化配置
@@ -49,7 +51,7 @@ func (r *configReloader) WriteConfig(ctx context.Context, raw []byte) (control.C
 		}
 	}
 
-	meta, err := store.Write(ctx, raw, current, func(_ *Config, next *Config, meta app.ConfigWriteMeta) error {
+	meta, err := store.Write(ctx, raw, current, func(previous, next *Config, meta app.ConfigWriteMeta) error {
 		r.mu.Lock()
 		applied := r.lastApplied
 		r.mu.Unlock()
@@ -59,21 +61,38 @@ func (r *configReloader) WriteConfig(ctx context.Context, raw []byte) (control.C
 					return applyErr
 				}
 			}
+			if r.applyConfig != nil {
+				if applyErr := r.applyConfig(previous, next); applyErr != nil {
+					return applyErr
+				}
+			}
 		}
 		r.mu.Lock()
 		r.lastAttempt = time.Now().UTC()
 		r.readError = ""
 		r.mu.Unlock()
-		r.accept(raw, next, append([]string(nil), meta.RestartRequired...))
+		r.accept(raw, next, append([]string(nil), meta.RestartRequired...), append([]string(nil), meta.RestartDiagnostics...))
 		return nil
 	})
+	if err != nil {
+		// ConfigFileStore 已按新旧配置敏感值脱敏；这里再用解析后的密钥值兜底。
+		text := err.Error()
+		var values []string
+		if current != nil {
+			values = append(values, current.SecretValues()...)
+		}
+		if redacted := secret.Redact(text, values...); redacted != text {
+			err = errors.New(redacted)
+		}
+	}
 
 	result := control.ConfigWriteResult{
-		ChangedSections: append([]string(nil), meta.ChangedSections...),
-		AppliedSections: append([]string(nil), meta.HotAppliedSections...),
-		RestartRequired: append([]string(nil), meta.RestartRequired...),
-		Changes:         append([]control.ConfigChange(nil), meta.Changes...),
-		Status:          r.Health(),
+		ChangedSections:    append([]string(nil), meta.ChangedSections...),
+		AppliedSections:    append([]string(nil), meta.HotAppliedSections...),
+		RestartRequired:    append([]string(nil), meta.RestartRequired...),
+		RestartDiagnostics: append([]string(nil), meta.RestartDiagnostics...),
+		Changes:            append([]control.ConfigChange(nil), meta.Changes...),
+		Status:             r.Health(),
 	}
 	if err != nil {
 		return result, err

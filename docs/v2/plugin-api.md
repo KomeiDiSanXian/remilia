@@ -101,6 +101,10 @@ func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, e
 - 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）。
 - `ValidateConfig` 不修改 `raw`，返回独立 map；schema 定义非法（重复键、未知类型、`Required`+`Default`、默认值类型不符）会在 `Registry.Register` 阶段被拒绝。
 - Host 校验（`validatePluginConfig`）与 `remilia --check` 复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema。
+- 插件配置中的字符串字段支持密钥引用 `secret:<provider>/<name>[@<version>]`：Host 收到的
+  `Context.Config` 已是解析后的值；解析值、插件敏感配置键值与注册表 token 会从日志、
+  admin API、doctor 与审计中脱敏，插件不应自行打印或持久化凭据。详见
+  [密钥引用与信封加密](../04-operations/SECRETS.md)。
 
 ## plugin.Registry
 

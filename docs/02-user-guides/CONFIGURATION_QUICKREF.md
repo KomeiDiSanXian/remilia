@@ -218,7 +218,21 @@ egress:
   workers: 1
   drop_policy: drop_oldest   # drop_oldest | drop_newest
   dlq_dir: data/v2/egress/dlq
-  subscriptions: []          # 每项含 name/url/secret/timeout/retry/filters
+  subscriptions: []          # 每项含 name/url/secret/secret_previous/timeout/retry/filters
+```
+
+`secrets`（provider 引用与可选信封加密）见 [密钥引用与信封加密](../04-operations/SECRETS.md)：
+
+```yaml
+secrets:
+  timeout: 5s
+  providers:
+    file: {dir: data/secrets}
+    vault: {url: "https://vault.example.com/v1/secret/data", token: "${VAULT_TOKEN}"}
+  encryption:
+    enabled: false             # 可选 AES-256-GCM 信封加密；默认关闭
+    active_key_id: ""
+    keys: []
 ```
 
 `observability.*` 修改需要重启；只有 `logging.*` 支持热加载。egress 默认关闭，订阅校验、签名与 DLQ 见 [出站事件订阅](../04-operations/EGRESS.md)。
@@ -267,7 +281,7 @@ reload:
   interval: 2s               # 最小 1s
 ```
 
-只有 `logging.*` 可以热加载；账号、HA、state、spool、transport、admin、插件配置、observability、placement、egress、media、identity、qos、connectors 都需要重启。完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
+只有 `logging.*` 与 egress 订阅密钥（`secret`/`secret_previous`）可以热加载；账号、HA、state、spool、transport、admin、插件配置、observability、placement、egress 非密钥字段、media、identity、qos、connectors 以及密钥 provider/加密配置都需要重启（`config_reload` 会给出 `restart_required` 与 `restart_diagnostics`）。密钥引用/加密配置见 [密钥引用与信封加密](../04-operations/SECRETS.md)，完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
 
 ## 插件与外部插件
 

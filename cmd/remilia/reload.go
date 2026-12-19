@@ -13,6 +13,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
+	"github.com/KomeiDiSanXian/remilia/v2/secret"
 )
 
 // defaultReloadDebounce 是检测到文件变化后等待文件写入稳定的时长。
@@ -33,6 +34,9 @@ type reloadOptions struct {
 	Initial *Config
 	// Apply 应用可热加载子集（当前只有 logging.*）。失败时整份配置被拒绝。
 	Apply func(*Config) error
+	// ApplyConfig 可选；在所有热加载子集应用后执行额外的密钥/egress 轮换应用
+	//（#429）。失败时整份配置被拒绝（已替换的内存配置保持 previous）。
+	ApplyConfig func(previous, next *Config) error
 	// Validate 是启动路径附加的校验（例如 plugins.* 必须匹配已注册 manifest）。
 	// 为空时只使用 ParseConfig 的 schema 校验。
 	Validate func(*Config) error
@@ -65,6 +69,7 @@ type configReloader struct {
 	debounce      time.Duration
 	parse         func([]byte) (*Config, error)
 	apply         func(*Config) error
+	applyConfig   func(previous, next *Config) error
 	validate      func(*Config) error
 	writeValidate func(*Config) error
 	writeOps      *app.ConfigWriteOps
@@ -85,6 +90,7 @@ type configReloader struct {
 	lastError    string
 	readError    string
 	restart      []string
+	restartDiag  []string
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -124,6 +130,7 @@ func newConfigReloader(opts reloadOptions) (*configReloader, error) {
 		debounce:      opts.Debounce,
 		parse:         opts.Parse,
 		apply:         opts.Apply,
+		applyConfig:   opts.ApplyConfig,
 		validate:      opts.Validate,
 		writeValidate: opts.WriteValidate,
 		writeOps:      opts.WriteOps,
@@ -340,17 +347,48 @@ func (r *configReloader) reloadLocked(raw []byte) error {
 	}
 	if r.validate != nil {
 		if err := r.validate(next); err != nil {
+			err = r.redactErr(err, next)
 			r.reject(raw, err)
 			return err
 		}
 	}
 	if err := r.apply(next); err != nil {
+		err = r.redactErr(err, previous, next)
 		err = fmt.Errorf("config: apply: %w", err)
 		r.reject(raw, err)
 		return err
 	}
-	r.accept(raw, next, restartOnlyChanges(previous, next))
+	if r.applyConfig != nil {
+		if err := r.applyConfig(previous, next); err != nil {
+			err = r.redactErr(err, previous, next)
+			err = fmt.Errorf("config: apply secrets: %w", err)
+			r.reject(raw, err)
+			return err
+		}
+	}
+	r.accept(raw, next, restartOnlyChanges(previous, next), app.RestartRequiredDiagnostics(previous, next))
 	return nil
+}
+
+func (r *configReloader) redactErr(err error, configs ...*Config) error {
+	if err == nil {
+		return nil
+	}
+	var values []string
+	for _, cfg := range configs {
+		if cfg != nil {
+			values = append(values, cfg.SecretValues()...)
+		}
+	}
+	if len(values) == 0 {
+		return err
+	}
+	text := err.Error()
+	redacted := secret.Redact(text, values...)
+	if redacted == text {
+		return err
+	}
+	return errors.New(redacted)
 }
 
 // reject 记录失败并保留旧配置。
@@ -365,20 +403,21 @@ func (r *configReloader) reject(raw []byte, err error) {
 }
 
 // accept 记录成功；重启专属字段变化只告警，由运维择机重启。
-func (r *configReloader) accept(raw []byte, next *Config, restart []string) {
+func (r *configReloader) accept(raw []byte, next *Config, restart, diagnostics []string) {
 	r.mu.Lock()
 	r.lastApplied = append([]byte(nil), raw...)
 	r.lastRejected = nil
 	r.current = next
 	r.lastError = ""
 	r.restart = restart
+	r.restartDiag = diagnostics
 	r.lastSuccess = time.Now().UTC()
 	r.mu.Unlock()
 
 	r.logger.Info("config: reloaded", "path", r.path)
 	if len(restart) > 0 {
 		r.logger.Warn("config: restart required for changed fields; hot-reloadable fields were applied",
-			"fields", restart)
+			"fields", restart, "diagnostics", diagnostics)
 	}
 }
 
@@ -414,11 +453,12 @@ func (r *configReloader) Health() control.ReloadStatus {
 		errText = r.readError
 	}
 	return control.ReloadStatus{
-		Enabled:         r.enabled,
-		LastAttempt:     r.lastAttempt,
-		LastSuccess:     r.lastSuccess,
-		RestartRequired: append([]string(nil), r.restart...),
-		Error:           errText,
+		Enabled:            r.enabled,
+		LastAttempt:        r.lastAttempt,
+		LastSuccess:        r.lastSuccess,
+		RestartRequired:    append([]string(nil), r.restart...),
+		RestartDiagnostics: append([]string(nil), r.restartDiag...),
+		Error:              errText,
 	}
 }
 
@@ -458,9 +498,10 @@ func (r *configReloader) ReloadNow(ctx context.Context) (control.ConfigReloadRes
 	reloadErr := r.reloadLocked(latest)
 	status := r.Health()
 	result := control.ConfigReloadResult{
-		Applied:         reloadErr == nil,
-		RestartRequired: append([]string(nil), status.RestartRequired...),
-		Status:          status,
+		Applied:            reloadErr == nil,
+		RestartRequired:    append([]string(nil), status.RestartRequired...),
+		RestartDiagnostics: append([]string(nil), status.RestartDiagnostics...),
+		Status:             status,
 	}
 	if reloadErr != nil {
 		return result, reloadErr

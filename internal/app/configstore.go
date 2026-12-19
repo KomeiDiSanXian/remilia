@@ -77,6 +77,7 @@ type ConfigWriteMeta struct {
 	ChangedSections    []string
 	HotAppliedSections []string
 	RestartRequired    []string
+	RestartDiagnostics []string
 	Changes            []control.ConfigChange
 }
 
@@ -160,6 +161,7 @@ func (s *ConfigFileStore) Write(
 		ChangedSections:    ChangedConfigSections(previous, next),
 		HotAppliedSections: HotAppliedConfigSections(previous, next),
 		RestartRequired:    RestartRequiredConfigSections(previous, next),
+		RestartDiagnostics: RestartRequiredDiagnostics(previous, next),
 		Changes:            ConfigYAMLDiff(original, raw),
 	}
 	meta.Changes = sanitizeConfigChanges(meta.Changes, secrets)

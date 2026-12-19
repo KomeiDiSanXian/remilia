@@ -42,21 +42,14 @@ func tokenSecretValues(tokens []TokenRule) []string {
 // pluginSecrets 汇总当前 admin token 与插件配置中的敏感值，用于插件输出脱敏。
 func (s *Server) pluginSecrets(extra ...string) []string {
 	set := make(map[string]struct{})
-	for _, rule := range s.tokens {
-		if rule.Token != "" {
-			set[rule.Token] = struct{}{}
+	for _, secret := range s.redactionSecrets() {
+		if secret != "" {
+			set[secret] = struct{}{}
 		}
 	}
 	for _, secret := range extra {
 		if secret != "" {
 			set[secret] = struct{}{}
-		}
-	}
-	if s.cfg.Extensions != nil {
-		for _, secret := range s.cfg.Extensions.Secrets() {
-			if secret != "" {
-				set[secret] = struct{}{}
-			}
 		}
 	}
 	out := make([]string, 0, len(set))

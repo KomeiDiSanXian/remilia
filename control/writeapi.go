@@ -181,9 +181,10 @@ type JobState struct {
 
 // ConfigReloadResult 是手动配置重载的结果。
 type ConfigReloadResult struct {
-	Applied         bool         `json:"applied"`
-	RestartRequired []string     `json:"restart_required,omitempty"`
-	Status          ReloadStatus `json:"status"`
+	Applied            bool         `json:"applied"`
+	RestartRequired    []string     `json:"restart_required,omitempty"`
+	RestartDiagnostics []string     `json:"restart_diagnostics,omitempty"`
+	Status             ReloadStatus `json:"status"`
 }
 
 // MutationResponse 是所有写端点的统一响应信封。
@@ -694,8 +695,11 @@ func (s *Server) logsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	events, err := s.cfg.AuditStore.Query(filter)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: err.Error(), Code: "internal"})
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: s.scrubTokens(err.Error()), Code: "internal"})
 		return
+	}
+	for i := range events {
+		s.redactEvent(&events[i])
 	}
 	writeJSON(w, http.StatusOK, logsResponse{
 		Node:        s.cfg.Node,

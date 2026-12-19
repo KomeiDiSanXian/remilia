@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -571,6 +572,8 @@ type Dispatcher struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	closed atomic.Bool
+	// updateMu 串行化密钥热重载（#429）。
+	updateMu sync.Mutex
 }
 
 type subscriber struct {
@@ -743,6 +746,61 @@ func (d *Dispatcher) publish(env Envelope) {
 				"subscription", s.cfg.Name, "delivery", env.ID)
 		}
 	}
+}
+
+// UpdateSecrets 原子应用仅涉及订阅 secret/secret_previous 的配置变更（#429）。
+//
+// 非密钥字段（enabled/queue/workers/subscription URL/filters/retry 等）变化返回错误，
+// 由调用方报告 restart_required；成功时既有队列与 worker 继续运行，不丢事件。
+func (d *Dispatcher) UpdateSecrets(cfg Config) error {
+	if d == nil {
+		return errors.New("egress: dispatcher is not enabled")
+	}
+	next := cfg.normalize()
+	if err := next.validate(); err != nil {
+		return err
+	}
+	if !next.Enabled {
+		return errors.New("egress: unsupported secret hot reload: egress must remain enabled")
+	}
+	d.updateMu.Lock()
+	defer d.updateMu.Unlock()
+	if d.closed.Load() {
+		return errors.New("egress: dispatcher is closed")
+	}
+	if len(next.Subscriptions) != len(d.subs) || !sameEgressStructure(d.cfg, next) {
+		return errors.New("egress: unsupported secret hot reload: non-secret egress configuration changed")
+	}
+	updaters := make([]interface{ UpdateSecret(string) error }, len(next.Subscriptions))
+	for i, sub := range next.Subscriptions {
+		updater, ok := d.subs[i].sink.(interface{ UpdateSecret(string) error })
+		if !ok {
+			return fmt.Errorf("egress: subscription %q sink does not support secret hot reload", sub.Name)
+		}
+		updaters[i] = updater
+	}
+	for i, sub := range next.Subscriptions {
+		if err := updaters[i].UpdateSecret(sub.Secret); err != nil {
+			return fmt.Errorf("egress: subscription %q: %w", sub.Name, err)
+		}
+	}
+	return nil
+}
+
+func sameEgressStructure(a, b Config) bool {
+	if a.Enabled != b.Enabled || a.QueueSize != b.QueueSize || a.Workers != b.Workers ||
+		a.DropPolicy != b.DropPolicy || a.DLQDir != b.DLQDir || len(a.Subscriptions) != len(b.Subscriptions) {
+		return false
+	}
+	for i := range a.Subscriptions {
+		sa, sb := a.Subscriptions[i], b.Subscriptions[i]
+		sa.Secret, sa.SecretPrevious = "", ""
+		sb.Secret, sb.SecretPrevious = "", ""
+		if !reflect.DeepEqual(sa, sb) {
+			return false
+		}
+	}
+	return true
 }
 
 // Stats 返回各订阅的计数快照；未启用时返回 nil。
