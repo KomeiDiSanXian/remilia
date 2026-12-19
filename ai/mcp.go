@@ -29,6 +29,23 @@ const (
 	maxMCPToolPages = 64
 	maxMCPTools     = 2048
 
+	// 资源/提示词分页与内容边界（#585）：超出返回 ErrMCPProtocol/ErrMCPLimit。
+	maxMCPResourcePages          = 64
+	maxMCPResources              = 2048
+	maxMCPResourceTemplates      = 2048
+	maxMCPPromptPages            = 64
+	maxMCPPrompts                = 1024
+	defaultMCPResourceMaxBytes   = 64 << 10
+	defaultMCPPromptMaxBytes     = 64 << 10
+	defaultMCPContentMaxLines    = 2000
+	maxMCPContentBytesLimit      = 1 << 20
+	maxMCPContentLinesLimit      = 10000
+	maxMCPResourceURILength      = 2048
+	maxMCPPromptNameLength       = 128
+	maxMCPPromptArguments        = 32
+	maxMCPPromptArgumentValueLen = 4096
+	maxMCPPromptMessages         = 64
+
 	defaultMCPReconnectAttempts = 3
 	defaultMCPReconnectBase     = 100 * time.Millisecond
 	defaultMCPReconnectMax      = 2 * time.Second
@@ -124,6 +141,12 @@ type MCPConfig struct {
 	Reconnect MCPReconnectConfig
 	// HTTPClient 可用于测试注入；为空时按 Timeout 与重定向策略构造。
 	HTTPClient *http.Client
+
+	// 资源/提示词输出边界（#585）；零值使用生产默认值。
+	MaxResourceBytes int64
+	MaxResourceLines int
+	MaxPromptBytes   int64
+	MaxPromptLines   int
 }
 
 // ValidateMCPConfig 校验 MCP 配置（不访问网络、不启动子进程）。
@@ -300,6 +323,30 @@ func normalizeMCPConfig(cfg MCPConfig) (MCPConfig, error) {
 		return out, fmt.Errorf("ai: mcp server %s: reconnect.max_delay must be in [base_delay, %s]", name, maxMCPReconnectMax)
 	}
 	out.Reconnect = reconnect
+	switch {
+	case out.MaxResourceBytes == 0:
+		out.MaxResourceBytes = defaultMCPResourceMaxBytes
+	case out.MaxResourceBytes < 0 || out.MaxResourceBytes > maxMCPContentBytesLimit:
+		return out, fmt.Errorf("ai: mcp server %s: max resource bytes must be in (0, %d]", name, int64(maxMCPContentBytesLimit))
+	}
+	switch {
+	case out.MaxResourceLines == 0:
+		out.MaxResourceLines = defaultMCPContentMaxLines
+	case out.MaxResourceLines < 0 || out.MaxResourceLines > maxMCPContentLinesLimit:
+		return out, fmt.Errorf("ai: mcp server %s: max resource lines must be in (0, %d]", name, maxMCPContentLinesLimit)
+	}
+	switch {
+	case out.MaxPromptBytes == 0:
+		out.MaxPromptBytes = defaultMCPPromptMaxBytes
+	case out.MaxPromptBytes < 0 || out.MaxPromptBytes > maxMCPContentBytesLimit:
+		return out, fmt.Errorf("ai: mcp server %s: max prompt bytes must be in (0, %d]", name, int64(maxMCPContentBytesLimit))
+	}
+	switch {
+	case out.MaxPromptLines == 0:
+		out.MaxPromptLines = defaultMCPContentMaxLines
+	case out.MaxPromptLines < 0 || out.MaxPromptLines > maxMCPContentLinesLimit:
+		return out, fmt.Errorf("ai: mcp server %s: max prompt lines must be in (0, %d]", name, maxMCPContentLinesLimit)
+	}
 	return out, nil
 }
 
@@ -418,10 +465,12 @@ type MCPClient struct {
 	bgClosing bool
 	bgWG      sync.WaitGroup
 
-	notifMu      sync.RWMutex
-	notification MCPNotificationHandler
-	toolsChanged func()
-	reconnect    func()
+	notifMu          sync.RWMutex
+	notification     MCPNotificationHandler
+	toolsChanged     func()
+	resourcesChanged func()
+	promptsChanged   func()
+	reconnect        func()
 }
 
 type mcpLimits struct {
@@ -429,6 +478,13 @@ type mcpLimits struct {
 	maxToolOutput    int
 	maxToolPages     int
 	maxTools         int
+	maxResourceBytes int64
+	maxResourceLines int
+	maxPromptBytes   int64
+	maxPromptLines   int
+	maxResources     int
+	maxPromptPages   int
+	maxPrompts       int
 }
 
 func defaultMCPLimits() mcpLimits {
@@ -437,6 +493,13 @@ func defaultMCPLimits() mcpLimits {
 		maxToolOutput:    maxMCPToolOutputBytes,
 		maxToolPages:     maxMCPToolPages,
 		maxTools:         maxMCPTools,
+		maxResourceBytes: defaultMCPResourceMaxBytes,
+		maxResourceLines: defaultMCPContentMaxLines,
+		maxPromptBytes:   defaultMCPPromptMaxBytes,
+		maxPromptLines:   defaultMCPContentMaxLines,
+		maxResources:     maxMCPResources,
+		maxPromptPages:   maxMCPPromptPages,
+		maxPrompts:       maxMCPPrompts,
 	}
 }
 
@@ -450,12 +513,25 @@ func NewMCPClient(cfg MCPConfig) (*MCPClient, error) {
 	if httpClient == nil {
 		httpClient = newMCPHTTPClient(normalized.AllowInsecureHTTP)
 	}
+	limits := defaultMCPLimits()
+	if normalized.MaxResourceBytes > 0 {
+		limits.maxResourceBytes = normalized.MaxResourceBytes
+	}
+	if normalized.MaxResourceLines > 0 {
+		limits.maxResourceLines = normalized.MaxResourceLines
+	}
+	if normalized.MaxPromptBytes > 0 {
+		limits.maxPromptBytes = normalized.MaxPromptBytes
+	}
+	if normalized.MaxPromptLines > 0 {
+		limits.maxPromptLines = normalized.MaxPromptLines
+	}
 	return &MCPClient{
 		name:           normalized.Name,
 		cfg:            normalized,
 		client:         httpClient,
 		redactor:       newMCPRedactor(normalized),
-		resourceLimits: defaultMCPLimits(),
+		resourceLimits: limits,
 	}, nil
 }
 
@@ -568,10 +644,36 @@ func (c *MCPClient) SetReconnectHandler(handler func()) {
 	c.notifMu.Unlock()
 }
 
+// SetResourcesChangedHandler 设置 `notifications/resources/list_changed` 通知回调。
+func (c *MCPClient) SetResourcesChangedHandler(handler func()) {
+	if c == nil {
+		return
+	}
+	c.notifMu.Lock()
+	c.resourcesChanged = handler
+	c.notifMu.Unlock()
+	if c.cfg.Transport == MCPTransportStreamableHTTP {
+		c.syncWatch()
+	}
+}
+
+// SetPromptsChangedHandler 设置 `notifications/prompts/list_changed` 通知回调。
+func (c *MCPClient) SetPromptsChangedHandler(handler func()) {
+	if c == nil {
+		return
+	}
+	c.notifMu.Lock()
+	c.promptsChanged = handler
+	c.notifMu.Unlock()
+	if c.cfg.Transport == MCPTransportStreamableHTTP {
+		c.syncWatch()
+	}
+}
+
 func (c *MCPClient) hasNotificationHandler() bool {
 	c.notifMu.RLock()
 	defer c.notifMu.RUnlock()
-	return c.notification != nil || c.toolsChanged != nil
+	return c.notification != nil || c.toolsChanged != nil || c.resourcesChanged != nil || c.promptsChanged != nil
 }
 
 func (c *MCPClient) dispatchNotification(method string, params jsonx.RawMessage) {
@@ -581,12 +683,20 @@ func (c *MCPClient) dispatchNotification(method string, params jsonx.RawMessage)
 	c.notifMu.RLock()
 	handler := c.notification
 	toolsChanged := c.toolsChanged
+	resourcesChanged := c.resourcesChanged
+	promptsChanged := c.promptsChanged
 	c.notifMu.RUnlock()
 	if handler != nil {
 		safeNotifyCall(func() { handler(method, params) })
 	}
 	if toolsChanged != nil && method == "notifications/tools/list_changed" {
 		safeNotifyCall(toolsChanged)
+	}
+	if resourcesChanged != nil && method == "notifications/resources/list_changed" {
+		safeNotifyCall(resourcesChanged)
+	}
+	if promptsChanged != nil && method == "notifications/prompts/list_changed" {
+		safeNotifyCall(promptsChanged)
 	}
 }
 

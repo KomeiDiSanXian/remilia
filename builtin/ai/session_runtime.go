@@ -46,6 +46,13 @@ type aiMetrics struct {
 	approvalsExpired     atomic.Uint64
 	cleanupReleased      atomic.Uint64
 	budgetSettledExpired atomic.Uint64
+	quotaDenied          atomic.Uint64
+	quotaOverrun         atomic.Uint64
+	quotaStorageErrors   atomic.Uint64
+	quotaCorrupt         atomic.Uint64
+	quotaSettledExpired  atomic.Uint64
+	quotaCleanupReleased atomic.Uint64
+	quotaUpdates         atomic.Uint64
 }
 
 func (m *aiMetrics) sessionCommands() uint64 {
@@ -388,15 +395,19 @@ func (p *Plugin) cleanupRun(ctx context.Context) {
 	if out.Budget.ReleasedPending > 0 {
 		p.metrics.cleanupReleased.Add(uint64(out.Budget.ReleasedPending))
 	}
-	if out.Sessions.SessionsDeleted+out.Sessions.CorruptDeleted+out.Budget.Deleted+out.Budget.CorruptDeleted > 0 {
-		p.metrics.cleanupDeleted.Add(uint64(out.Sessions.SessionsDeleted + out.Sessions.CorruptDeleted + out.Budget.Deleted + out.Budget.CorruptDeleted))
+	if out.Sessions.SessionsDeleted+out.Sessions.CorruptDeleted+out.Budget.Deleted+out.Budget.CorruptDeleted+out.Quota.Deleted+out.Quota.CorruptDeleted > 0 {
+		p.metrics.cleanupDeleted.Add(uint64(out.Sessions.SessionsDeleted + out.Sessions.CorruptDeleted + out.Budget.Deleted + out.Budget.CorruptDeleted + out.Quota.Deleted + out.Quota.CorruptDeleted))
+	}
+	if out.Quota.ReleasedPending > 0 {
+		p.metrics.quotaCleanupReleased.Add(uint64(out.Quota.ReleasedPending))
 	}
 }
 
-// CleanupOutcome 汇总会话与预算保留清理结果。
+// CleanupOutcome 汇总会话、预算与账号配额保留清理结果。
 type CleanupOutcome struct {
 	Sessions SessionCleanupStats
 	Budget   BudgetCleanupStats
+	Quota    AccountQuotaCleanupStats
 }
 
 // SessionCleanupStats 是会话保留清理结果对外别名。
@@ -433,6 +444,13 @@ func (p *Plugin) CleanupExpired(ctx context.Context) (CleanupOutcome, error) {
 			errs = append(errs, err)
 		}
 	}
+	if p.quotas != nil {
+		stats, err := p.quotas.Cleanup(ctx, now, retention, cleanupDeleteBatch)
+		out.Quota = stats
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return out, errors.Join(errs...)
 }
 
@@ -441,6 +459,7 @@ type EraseOutcome struct {
 	Sessions int
 	Policies int
 	Budgets  int
+	Quota    int
 }
 
 // EraseChatData 删除指定 chat 的会话、策略与预算/限速记录（幂等）。
@@ -505,6 +524,13 @@ func (p *Plugin) EraseAccountData(ctx context.Context) (EraseOutcome, error) {
 			errs = append(errs, err)
 		}
 	}
+	if p.quotas != nil {
+		n, err := p.quotas.Erase(ctx)
+		out.Quota = n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return out, errors.Join(errs...)
 }
 
@@ -538,6 +564,22 @@ func (p *Plugin) Usage(ctx context.Context, chatID string) (BudgetSnapshot, erro
 		return BudgetSnapshot{}, nil
 	}
 	return p.budgets.Snapshot(ctx, chatID)
+}
+
+// AccountQuotas 返回插件持有的账号配额存储（只读/诊断与组件契约测试）。
+func (p *Plugin) AccountQuotas() *AccountQuotaStore {
+	if p == nil {
+		return nil
+	}
+	return p.quotas
+}
+
+// AccountQuota 返回当前账号配额策略、来源与用量快照。
+func (p *Plugin) AccountQuota(ctx context.Context) (AccountQuotaStatus, error) {
+	if p == nil || p.quotas == nil {
+		return AccountQuotaStatus{Policy: p.quotaCfg.policy(), PolicySource: "config"}, nil
+	}
+	return p.quotas.Snapshot(ctx)
 }
 
 // filterSessionEntry 应用与历史注入一致的脱敏与 secret/command/PII 过滤；
@@ -900,6 +942,30 @@ func (p *Plugin) registerMetrics(reg *plugin.MetricsRegistrar) error {
 			Name: "session_commands", Help: "会话控制命令执行次数", Type: plugin.MetricCounter,
 			Collect: func(context.Context) ([]plugin.MetricSample, error) {
 				return []plugin.MetricSample{{Value: float64(p.metrics.sessionCommands())}}, nil
+			},
+		},
+		{
+			Name: "account_quota_denied", Help: "因账号级 AI 配额不足被拒绝的请求/工具调用次数", Type: plugin.MetricCounter,
+			Collect: func(context.Context) ([]plugin.MetricSample, error) {
+				return []plugin.MetricSample{{Value: float64(p.metrics.quotaDenied.Load())}}, nil
+			},
+		},
+		{
+			Name: "account_quota_overrun", Help: "结算时超过账号配额预留而拒绝结果的次数", Type: plugin.MetricCounter,
+			Collect: func(context.Context) ([]plugin.MetricSample, error) {
+				return []plugin.MetricSample{{Value: float64(p.metrics.quotaOverrun.Load())}}, nil
+			},
+		},
+		{
+			Name: "account_quota_storage_errors", Help: "账号配额存储降级/失败次数", Type: plugin.MetricCounter,
+			Collect: func(context.Context) ([]plugin.MetricSample, error) {
+				return []plugin.MetricSample{{Value: float64(p.metrics.quotaStorageErrors.Load())}}, nil
+			},
+		},
+		{
+			Name: "account_quota_corrupt_records", Help: "账号配额损坏/不兼容记录次数", Type: plugin.MetricCounter,
+			Collect: func(context.Context) ([]plugin.MetricSample, error) {
+				return []plugin.MetricSample{{Value: float64(p.metrics.quotaCorrupt.Load())}}, nil
 			},
 		},
 	}

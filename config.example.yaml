@@ -611,6 +611,13 @@ plugins:
   #     default_budget_cost: 0   # 全局默认每会话费用预算；0=不限（需 cost_per_1k_tokens>0）
   #     default_rate_limit: 0    # 全局默认每会话窗口请求数；0=不限
   #     rate_window: 1m       # 默认限速窗口；(0, 24h]
+  #   quota:                  # 账号级 AI 用量配额（#584）；默认关闭，关闭时不写状态、不改变行为
+  #     enabled: false        # true 时跨所有 chat 原子执行账号 token/费用/请求/工具调用配额
+  #     window: day           # hour | day | month（UTC 日历窗口）或固定时长（如 1h/24h，上限 366d）
+  #     max_tokens: 0         # 每窗口账号 token 上限（0=不限）
+  #     max_cost: 0           # 每窗口账号费用上限；0=不限；>0 需 session.cost_per_1k_tokens > 0
+  #     max_requests: 0       # 每窗口账号 AI 请求数上限（0=不限）
+  #     max_tool_calls: 0     # 每窗口账号工具调用数上限（0=不限）
   #   system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
   #   max_tool_rounds: 3      # 工具调用最大轮数；0=不执行工具
   #   stream: true            # 平台支持时使用原生流式回复
@@ -657,6 +664,24 @@ plugins:
   #         allow_tools: []   # 远程工具名白名单；空=全部
   #         deny_tools: []    # 远程工具名黑名单
   #         allow_insecure_http: false # 非回环明文 http 需显式开启
+  #         resources:        # MCP resources 客户端与只读工具暴露（#585）；默认不暴露
+  #           allowed_schemes: ["https"] # 允许的资源 URI scheme（默认 https；禁止 data/javascript/vbscript）
+  #           allow: []       # 允许读取/暴露的 URI glob 白名单（* 匹配任意字符、? 匹配单字符）；空=禁止资源
+  #           deny: []        # URI 拒绝列表（优先于 allow）
+  #           allow_templates: [] # 允许缓存的 resources/templates 模板 glob 白名单；空=不缓存模板
+  #           deny_templates: []  # 模板拒绝列表（优先于 allow_templates）
+  #           max_content_bytes: 65536 # resources/read 内容上限 (0, 1048576]
+  #           max_lines: 2000 # resources/read 文本行数上限 [1, 10000]
+  #           expose: []      # opt-in 暴露为只读 AI 工具（权限默认 ai.tool.mcp.<server>.resource.<alias>）
+  #             # - alias: guide        # 工具名 mcp.<server>.resource.<alias>；可用 tools.permissions 覆盖权限
+  #             #   name: guide         # 或 uri: "docs://docs/guide"（二选一；name 取 resources/list 中的资源）
+  #             #   description: "读取运维手册"
+  #         prompts:          # MCP prompts 客户端与 /ai mcp prompt 命令（#585）；默认不启用
+  #           allow: []       # 允许的 prompt 名 glob 白名单；空=全部禁止
+  #           deny: []        # prompt 拒绝列表（优先于 allow）
+  #           max_content_bytes: 65536 # prompts/get 内容上限 (0, 1048576]
+  #           max_lines: 2000 # prompts/get 文本行数上限 [1, 10000]
+  #           max_arguments: 32 # /ai mcp prompt 参数个数上限 [1, 64]
   #       # - name: local
   #       #   transport: stdio
   #       #   command: "/usr/local/bin/mcp-helper" # 直接执行，不经过 shell

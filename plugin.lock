@@ -21,9 +21,9 @@
     },
     {
       "name": "ai",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "source": "builtin",
-      "manifest_sha256": "9358af7710c077a45666e54eb41aa69c9361e134c21cf7ed66435982f6fcb68c"
+      "manifest_sha256": "f6378ef53f1c3263c575d07c79537254baf4708dfd0fdafa5e53cfe2795fdc39"
     },
     {
       "name": "antispam",
