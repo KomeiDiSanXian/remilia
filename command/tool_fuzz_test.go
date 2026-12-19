@@ -11,6 +11,10 @@ func FuzzCommandToolInvocation(f *testing.F) {
 	for _, seed := range []string{
 		`{"city":"Paris"}`,
 		`{"city":"Paris","days":5,"verbose":true,"note":"ok"}`,
+		`{"city":"Paris","delay":"NaN"}`,
+		`{"city":"Paris","delay":"Inf"}`,
+		`{"city":"Paris","delay":"1e30"}`,
+		`{"city":"Paris","ratio":1e400}`,
 		`{"city":123,"days":"x"}`,
 		`{"city":"Paris","bogus":1}`,
 		`[]`,
