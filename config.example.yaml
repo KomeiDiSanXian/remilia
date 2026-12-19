@@ -26,7 +26,7 @@ reload:
 #   - 解析失败/非法引用仅报告配置路径，不输出密钥值；
 #   - egress 订阅 secret/secret_previous 变更可热加载，其余密钥路径需重启。
 secrets:
-  timeout: 5s                # 单次 provider 解析/健康检查上限（默认 5s，最大 30s）
+  timeout: 5s                # 单次 provider 解析/健康检查上限（默认 5s，最大 30s）；仅设置 timeout 不会启用密钥检查/加密
   providers:
     file:
       dir: ""                # file provider 根目录；使用 secret:file/... 前必须配置
@@ -853,10 +853,46 @@ ha:
     backend: file         # file | redis（HA 推荐 redis）
     # addr: 复用 spool.addr；node 模式同样要求共享地址
     # addr: redis.internal:6379
-  # node 模式示例：etcd/k8s 租约没有地址可继承，spool.addr 必须显式且共享；
-  # state/dedup/outbox/identity 复用同一个地址与 ha.spool 凭据（#270/#536）。
-  # mode: node
-  # lease: {backend: etcd, endpoints: ["etcd.internal:2379"], username: "${ETCD_USERNAME}", password: "${ETCD_PASSWORD}"}
-  # spool: {backend: redis, addr: "redis.internal:6379", username: "${REDIS_USERNAME}", password: "${REDIS_PASSWORD}"}
-  # outbox: {backend: redis}
-  # state: {backend: redis}
+
+# 跨机 HA（ha.mode: node）完整最小示例（#551）。保留上面 ha.mode: process 时本文件
+# 可直接通过 --check 启动；使用 node 模式时用下面整段替换 config.v2.yaml 的
+# accounts/state/ha 段，并按实际环境替换 etcd/Redis 地址与凭据。
+# 要点：state 是顶层字段（不在 ha 下）；state.backend 必须为 redis；spool/state/
+# outbox 的共享 Redis 地址必须显式、非回环且完全一致；ha.spool.username/password
+# 统一用于所有共享 Redis 消费方（也可用 ${ENV}/secret 引用注入）。etcd/k8s 租约
+# 凭据只发给租约服务，不会发送给 Redis。
+# --- node 模式示例开始（#551）---
+# version: 1
+# node:
+#   id: node-a
+# accounts:
+#   - tenant: default
+#     platform: onebot
+#     account: "10001"
+#     onebot:
+#       mode: reverse
+#       listen: "0.0.0.0:8080"
+#       path: "/"
+#     spool_dir: /var/lib/remilia/data/default/onebot/10001/spool
+#     outbox_dir: /var/lib/remilia/data/default/onebot/10001/outbox
+#     state_dir: /var/lib/remilia/data/default/onebot/10001/state
+# state:
+#   backend: redis
+#   addr: "redis.internal:6379"
+# ha:
+#   mode: node
+#   profile: strict
+#   lease:
+#     backend: etcd
+#     endpoints: ["etcd.internal:2379"]
+#     username: "${ETCD_USERNAME}"
+#     password: "${ETCD_PASSWORD}"
+#   spool:
+#     backend: redis
+#     addr: "redis.internal:6379"
+#     username: "${REDIS_USERNAME}"
+#     password: "${REDIS_PASSWORD}"
+#   outbox:
+#     backend: redis
+#     addr: "redis.internal:6379"
+# --- node 模式示例结束（#551）---

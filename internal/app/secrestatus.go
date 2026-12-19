@@ -218,13 +218,16 @@ func itoa(n int) string {
 var ErrSecretsNotConfigured = errors.New("config: secrets are not configured")
 
 // CheckSecretsConfigured 报告配置中是否存在密钥引用、provider 或加密设置。
+//
+// secrets.timeout 只是调优参数：只设置 timeout 不应让 doctor 追加 secrets 检查，
+// 否则默认配置示例也会出现空的 secrets 行，违背 SECRETS.md 的说明。
 func (c *Config) CheckSecretsConfigured() error {
 	if c == nil {
 		return ErrSecretsNotConfigured
 	}
 	if len(c.SecretRefs()) > 0 || c.Secrets.Encryption.Enabled ||
 		c.Secrets.Providers.File.Dir != "" || c.Secrets.Providers.Vault.URL != "" ||
-		c.Secrets.Providers.Vault.Token != "" || c.Secrets.Timeout != "" {
+		c.Secrets.Providers.Vault.Token != "" {
 		return nil
 	}
 	return ErrSecretsNotConfigured

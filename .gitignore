@@ -60,3 +60,6 @@ logs/
 /bin/
 /build/
 /perf-out/
+
+# Compose 运行期配置目录（含 config.v2.yaml 与 .bak，勿提交）
+/deploy/v2/config/

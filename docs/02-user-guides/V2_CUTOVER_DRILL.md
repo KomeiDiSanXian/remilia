@@ -1,6 +1,6 @@
 # v1 → v2 切换 / 回滚演练（MIG-10）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 > 本地进程级演练 2026-12-12 PASS；真实平台账号/HA 演练尚未记录（#171）。
 
 本文是 `V2_MIGRATION.md` 第 3、4 节的执行版，分为两部分：
@@ -25,7 +25,9 @@ pwsh -File scripts/cutover-drill.ps1 `
 
 1. 复制 v1 SQLite 数据库到临时目录，记录 SHA256。
 2. 构建 `remilia` 与 `remilia-import`。
-3. `remilia-import --dry-run`，再导入 permission/ACL 到临时 v2 file state。
+3. 显式用 `remilia-import --state-backend file --dry-run`，再导入 permission/ACL 到临时 v2
+   file state；脚本生成的 v2 配置也是 `state.backend: file`，两者匹配（本地演练不依赖默认值）。
+   真实账号推荐 `state.backend: sqlite`，见第 2 节必须显式传 `--state-backend sqlite`。
 4. 生成 Terminal 账号的 v2 配置（spool/wal、outbox/file、state/file、lease/memory）。
 5. 启动 v2，输入 `/ping`，必须收到 `pong`。
 6. 直接杀掉进程模拟异常退出，重启后再次 `/ping`，必须仍收到 `pong`。
@@ -52,6 +54,9 @@ imported permissions=1 acl_users=1
 DRILL PASS: default/terminal/local
 ```
 
+> 2026-12-12 记录为当时输出；当前 importer 首行/汇总会额外显示 `state_backend=file state_dir=...`，
+> dry-run 末尾额外打印 `dry-run: state backend=file dir=...`（见 `cmd/remilia-import/README.md`）。
+
 该演练覆盖：配置校验、v1 数据导入、v2 启动、命令分发、出站、崩溃重启、v1 数据只读隔离。
 不覆盖：平台连接、平台侧重投、真实用户消息、HA 接管。这些必须用真实账号执行第 2 节。
 
@@ -66,18 +71,28 @@ DRILL PASS: default/terminal/local
 - [ ] 运行 `remilia doctor --config=<v2 配置> --json`（切换前再跑一次 `--online`），
       确认没有 `fail`；报告留作 #171 证据（见 [doctor](DOCTOR.md)）。
 - [ ] v2 的 `spool_dir` / `outbox_dir` / `state_dir` 与 v1 `data/` 不重叠。
+- [ ] 确认 importer 目标后端与 v2 配置一致：推荐 `state.backend: sqlite` 时使用
+      `--state-backend sqlite`；`--state-dir` 对应运行时 `accounts[].state_dir`（或配置了
+      `state.dir` 时的 `<state.dir>/<tenant>/<platform>/<account>`）。
 - [ ] 记录平台侧连接地址（OneBot reverse WS / Telegram token / 等）。
 - [ ] 确认回滚命令：停止 v2 → 平台连接指回 v1 → 启动 v1。
 
 ### 2.2 切换（目标 < 10 分钟）
 
 1. 停止 v1 的单账号入口（停止账号或断开平台连接），确认没有在途消息。
-2. 运行 importer（先 dry-run，再正式）：
+2. 运行 importer（先 dry-run，再正式；SQLite 是推荐运行时后端，必须显式匹配）：
 
    ```bash
-   ./remilia-import --db data/bot.db --account <ref> --state-dir <v2-state> --dry-run
-   ./remilia-import --db data/bot.db --account <ref> --state-dir <v2-state>
+   ./remilia-import --db data/bot.db --account <ref> --state-dir <v2-state> --state-backend sqlite --dry-run
+   ./remilia-import --db data/bot.db --account <ref> --state-dir <v2-state> --state-backend sqlite
    ```
+
+   - dry-run/正式输出都会显示 `state_backend=sqlite` 与目标 `state_dir`；确认两者与
+     `config.v2.yaml` 的 `state.backend`/账号 `state_dir` 一致后再正式写入。
+   - 也可追加 `--config config.v2.yaml`：importer 按配置校验/推断后端与目录；不匹配或
+     目录中已存在另一后端文件（`state.db` 与 file-state JSON）时会以非零退出并拒绝写入。
+   - 如果该账号确实配置为 `state.backend: file`，显式改为 `--state-backend file` 并保持
+     `--state-dir` 一致；不要省略该参数依赖默认 `file`。
 
 3. 启动 v2，确认日志出现 `v2 running`，admin API `/healthz`、`/readyz` 正常。
 4. 平台侧建立连接，发送 `/ping`，确认 `pong`。

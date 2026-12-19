@@ -13,24 +13,34 @@ ExecStartPre=/usr/local/bin/remilia --config=/etc/remilia/config.v2.yaml --check
 ExecStart=/usr/local/bin/remilia --config=/etc/remilia/config.v2.yaml
 Restart=on-failure
 RestartSec=5s
+# 优雅停机总预算为 20s（cmd/remilia shutdownTimeout：admin/pprof stop、drain、
+# outbox 排空与 lease 释放）；这里给 45s（20s + 余量），避免提前 SIGKILL。
+TimeoutStopSec=45s
 # 可选环境变量文件（${ENV} 展开在 --check/启动时由进程读取）；
 # 不存在时 systemd 不报错。
 EnvironmentFile=-/etc/remilia/remilia.env
-# 注意：二进制只处理 SIGINT/SIGTERM，不支持 SIGHUP 热加载；
-# 没有 ExecReload，变更配置后使用 systemctl restart remilia。
+# 注意：二进制只处理 SIGINT/SIGTERM，不支持 SIGHUP 热加载；没有 ExecReload。
+# 变更配置后使用 systemctl restart remilia，或通过 owner-only 的
+# PUT /api/v1/config 原子写入（需要配置目录对 remilia 可写，见下方 ReadWritePaths）。
 # 至少保留 shim 日志/退出信息，结构化日志由 journald 收集。
 StandardOutput=journal
 StandardError=journal
 # 数据目录与配置目录分离；v2 数据不得指向 v1 的 data/ 目录。
 StateDirectory=remilia
+StateDirectoryMode=0750
 ConfigurationDirectory=remilia
+ConfigurationDirectoryMode=0750
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/remilia
+# 数据目录与配置目录可写：PUT /api/v1/config（#452）需要在配置目录创建临时文件、
+# <config>.bak 并 rename 原子替换；配置目录需对 remilia 可写（README 给出安装权限）。
+# 若不需要 API 写配置，可把 /etc/remilia 从 ReadWritePaths 移除，改为手工编辑 +
+# systemctl restart。
+ReadWritePaths=/var/lib/remilia /etc/remilia
 # 单账号监听端口（按实际配置调整）；admin 默认只绑定回环。
-# 如果 admin.listen 绑定非回环地址，必须同时配置 admin.token。
+# 如果 admin.listen 绑定非回环地址，必须同时配置 admin.token 或 admin.tokens。
 AmbientCapabilities=
 # 允许绑定 <1024 端口时再加：
 # AmbientCapabilities=CAP_NET_BIND_SERVICE

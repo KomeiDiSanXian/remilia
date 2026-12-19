@@ -10,10 +10,13 @@ go run ./cmd/remilia-import \
   -db=/srv/v1/data/db/bot.db \
   -v1-kv-root=/srv/v1/data \
   -state-dir=/srv/v2/data/t/p/a/state \
+  -state-backend=sqlite \
   -dry-run
 ```
 
-去掉 `-dry-run` 才会真正写入。迁移前请先停止 v1 bot，并备份 v1 `data/` 与 v2 state / messages 目录。
+`-state-backend` 必须与 v2 配置的 `state.backend` 一致（推荐持久化用 `sqlite`；若
+运行时是 `file` 则显式传 `-state-backend=file`）。去掉 `-dry-run` 才会真正写入。
+迁移前请先停止 v1 bot，并备份 v1 `data/` 与 v2 state / messages 目录。
 v1 的 SQLite 默认位于 `<v1 data>/db/bot.db`，messagelog 位于 `<v1 data>/db/messagelog.db`
 （各插件的 LevelDB 位于 `<v1 data>/welcome` 等目录）。
 
@@ -35,8 +38,9 @@ go run ./cmd/remilia-import \
 | --- | --- | --- |
 | `-account` | 必填 | 账号 `tenant/platform/account`；决定 v2 state 的作用域 |
 | `-db` | `data/bot.db` | v1 permission/ACL 的 SQLite 数据库（v1 默认在 `<v1 data>/db/bot.db`） |
-| `-state-dir` | `data/<tenant>/<platform>/<account>/state` | v2 state 目录 |
-| `-state-backend` | `file` | `file` 或 `sqlite` |
+| `-state-dir` | `data/<tenant>/<platform>/<account>/state` | v2 state 目录；必须与运行时账号 `state_dir`（或配置 `state.dir` 时的 `<state.dir>/<tenant>/<platform>/<account>`）一致 |
+| `-state-backend` | `file` | `file` 或 `sqlite`；必须与运行时 `state.backend` 一致（推荐 sqlite；显式传入或配合 `-config`） |
+| `-config` | 空 | 可选 v2 配置文件路径；按 `state.backend` 与账号 `state_dir` 推断/校验 `-state-backend`、`-state-dir`，不匹配时非零退出 |
 | `-roles` | 空 | v2 自定义角色定义文件（JSON/YAML），用于接管 v1 自定义角色 |
 | `-role-level` | 空 | 可重复的 `name=level`，覆盖/补充 `-roles` |
 | `-v1-kv-root` | 空 | v1 插件数据根目录，工具会读取 `<root>/welcome`、`<root>/customcommands`、`<root>/autoresponder` |
@@ -65,6 +69,21 @@ go run ./cmd/remilia-import \
 `-types messagelog` 只读取 `-msglog-db` 指定的 v1 messagelog SQLite，不打开 v1 permission
 `-db` 也不读取 LevelDB/state；`-msglog-db` 显式指定但文件不存在、为空或不是 SQLite 直接报错，
 `-types=all` 且未显式指定时缺失默认路径按“该插件从未使用”报告空数据。
+
+## state 后端与目标目录匹配（#647）
+
+v2 持久化推荐 `state.backend: sqlite`，此时运行时读取 `<state_dir>/state.db`；写入 file
+后端的 JSON 快照不会被 sqlite 运行时读取。因此导入时：
+
+- 显式传 `--state-backend sqlite`（或运行时确实为 file 时显式传 `--state-backend file`），
+  并让 `--state-dir` 对应配置里的账号 `state_dir`（或 `<state.dir>/<tenant>/<platform>/<account>`）。
+- 可追加 `--config config.v2.yaml`：未显式指定 flags 时按配置推断后端与目录；显式值不一致、
+  `state.backend` 为 memory/redis 或账号未配置时会直接失败。
+- 写入前只读检查目录：`file` 目标目录已有 `state.db`（或 `-wal`/`-shm`），或 `sqlite`
+  目标目录已有 file-state JSON 快照时，以非零退出拒绝导入，不创建/修改任何 state 文件；
+  `--dry-run` 同样执行这些检查并打印 `state_backend=<...> state_dir=<...>` / `dry-run: state backend=... dir=...`。
+- `-dry-run` 与实际导入摘要都包含 `state_backend` 字段；默认值 `file` 仅为向后兼容保留，
+  推荐配置（sqlite）请始终显式选择 sqlite 或用 `-config`。
 
 ## 导入范围
 
@@ -209,7 +228,7 @@ v1 在 `<v1 data>/autoresponder` 的 LevelDB 键 `state` 中保存
 每个类型输出一行汇总，并逐条列出 `unmapped`/`skipped`/`conflict` 原因：
 
 ```text
-account=t/p/a types=permission,acl,welcome,customcommands,autoresponder users=1 acl_mode=blacklist acl_users=1 acl_unmapped=0
+account=t/p/a types=permission,acl,welcome,customcommands,autoresponder state_backend=sqlite state_dir=/srv/v2/data/t/p/a/state users=1 acl_mode=blacklist acl_users=1 acl_unmapped=0
 role report: custom=0 mapped=0 unmapped=0
 type=welcome total=2 mapped=2 unmapped=0 skipped=0
   source: /srv/v1/data/welcome
@@ -217,11 +236,12 @@ type=customcommands total=1 mapped=1 unmapped=0 skipped=0
 type=autoresponder total=1 mapped=1 unmapped=0 skipped=0
 type=job total=1 mapped=0 unmapped=1 skipped=0
   unmapped: v1 的定时任务/后台作业在配置与插件代码中注册……
-imported permissions=1 role_users=0 acl_users=1 acl_mode=blacklist welcome=2 customcommands=1 autoresponder=1 messagelog=0 msglog_backend=jsonl msglog_dir=data/t/p/a/messages state=/srv/v2/data/t/p/a/state
+imported permissions=1 role_users=0 acl_users=1 acl_mode=blacklist welcome=2 customcommands=1 autoresponder=1 messagelog=0 msglog_backend=jsonl msglog_dir=data/t/p/a/messages state_backend=sqlite state=/srv/v2/data/t/p/a/state
 ```
 
 `-dry-run` 除了打印 legacy 计划写入的 `namespace/key/value`（`plan:` 行），还会只读读取
-现有 v2 state 并逐项打印差异决策，最后打印 `dry-run: no state written`：
+现有 v2 state 并逐项打印差异决策，最后打印 `dry-run: state backend=<...> dir=<...>` 与
+`dry-run: no state written`：
 
 ```text
 type=welcome total=2 mapped=2 unmapped=0 skipped=0
@@ -236,6 +256,7 @@ decision: add namespace=acl key=user:u2 item=u2 reason=missing-in-v2
 decision: skip namespace=acl key=mode item=blacklist reason=existing-v2-mode-preserved
 decision: skip namespace=welcome key=global:welcome item=__global__ reason=conflict-keep-v2
 decisions: add=2 remove=0 skip=4 overwrite=0 preserved=1
+dry-run: state backend=file dir=data/t/p/a/state
 dry-run: no state written
 ```
 
@@ -243,9 +264,9 @@ dry-run: no state written
 相同、v2 已有、曾导入后在 v2 撤销/删除（不复活）、保留 v2-only 数据或冲突保留 v2；`overwrite`
 仅在 `-dry-run -force` 遇到 legacy 冲突时表示将以 v1 覆盖 v2；permission/role/ACL 合并从不删除
 v2 数据，所以汇总里的 `remove=` 恒为 0。`preserved=` 统计因保留 v2-only 数据而跳过的条目
-（同时计入 `skip`）。`-dry-run` 对 `file` 和 `sqlite` 后端都只读加载现有 state：不会创建
-`-state-dir`、目录、锁文件、`state.db`/`-wal`/`-shm` 或修改任何现有文件；已有 state 损坏或不可读
-时直接报错且不写入。
+（同时计入 `skip`）。对于已有 v2 state 目录，`-dry-run` 对 `file` 和 `sqlite` 后端都只读加载现有 state：不会创建
+`-state-dir`、目录、锁文件、`state.db`/`-wal`/`-shm` 或修改任何现有文件；已有 state 损坏或不可读、
+或目标目录检测到另一后端的文件（`state.db` 与 file-state JSON 冲突）时直接报错且不写入。
 
 `mapped` 是成功映射的记录数；`welcome`/`customcommands`/`autoresponder` 的最终计数是实际写入的
 记录数（同一条 welcome 记录可能对应多个 state key）。`messagelog` 报告的 `mapped` 是本次实际新写入
