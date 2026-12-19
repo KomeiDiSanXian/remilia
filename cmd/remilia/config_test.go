@@ -226,6 +226,21 @@ accounts:
 		}
 	})
 
+	t.Run("out of range int float", func(t *testing.T) {
+		err := check(t, `plugins:
+  ratelimit:
+    per_minute: 9.223372036854775808e18
+`+base)
+		if err == nil {
+			t.Fatal("--check should reject out-of-range float64 int config")
+		}
+		for _, want := range []string{`plugin: config "ratelimit"`, "expected int"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %v, want it to contain %q", err, want)
+			}
+		}
+	})
+
 	t.Run("valid config and schema-less passthrough", func(t *testing.T) {
 		err := check(t, `plugins:
   updater:

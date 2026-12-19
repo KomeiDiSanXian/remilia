@@ -1,7 +1,9 @@
 package command
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -332,6 +334,11 @@ func (a Argument) validate(command string, index int, seen map[string]struct{}) 
 	if (a.Min != nil || a.Max != nil) && typ == ArgBool {
 		return fmt.Errorf("command %q: argument %q: bool argument must not declare min/max", command, name)
 	}
+	// 非有限边界会让所有数值比较恒为 false，必须拒绝（#539）。
+	if (a.Min != nil && (math.IsNaN(*a.Min) || math.IsInf(*a.Min, 0))) ||
+		(a.Max != nil && (math.IsNaN(*a.Max) || math.IsInf(*a.Max, 0))) {
+		return fmt.Errorf("command %q: argument %q: min/max must be finite", command, name)
+	}
 	if a.Min != nil && a.Max != nil && *a.Min > *a.Max {
 		return fmt.Errorf("command %q: argument %q: min %s is greater than max %s",
 			command, name, formatLimit(*a.Min), formatLimit(*a.Max))
@@ -364,6 +371,10 @@ func coerceValue(typ ArgType, raw string) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("需要数字，实际为 %q", raw)
 		}
+		// NaN/Inf 与 Min/Max 比较恒为 false，会绕过边界校验（#539）。
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("需要有限数字（不能为 NaN 或 Inf），实际为 %q", raw)
+		}
 		return v, nil
 	case ArgBool:
 		v, ok := parseBoolValue(raw)
@@ -372,9 +383,9 @@ func coerceValue(typ ArgType, raw string) (any, error) {
 		}
 		return v, nil
 	case ArgDuration:
-		v, ok := parseDurationValue(raw)
-		if !ok {
-			return nil, fmt.Errorf("需要时长（如 5m、10s），实际为 %q", raw)
+		v, err := parseDurationValue(raw)
+		if err != nil {
+			return nil, fmt.Errorf("需要时长（如 5m、10s），实际为 %q：%w", raw, err)
 		}
 		return v, nil
 	default:
@@ -393,15 +404,28 @@ func parseBoolValue(raw string) (bool, bool) {
 	}
 }
 
-func parseDurationValue(raw string) (time.Duration, bool) {
+func parseDurationValue(raw string) (time.Duration, error) {
 	if d, err := time.ParseDuration(raw); err == nil {
-		return d, true
+		return d, nil
 	}
 	// 纯数字按秒解释，与常见管理命令一致。
-	if f, err := strconv.ParseFloat(raw, 64); err == nil {
-		return time.Duration(f * float64(time.Second)), true
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, errors.New("时长超出可表示范围")
+		}
+		return 0, errors.New("格式无效")
 	}
-	return 0, false
+	// NaN/Inf 以及乘法溢出转 time.Duration 会得到饱和/回绕的错误值（#539）。
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, errors.New("时长必须是有限数值")
+	}
+	ns := f * float64(time.Second)
+	// float64(MaxInt64) 会舍入为 2^63，因此上界必须按 [MinInt64, 2^63) 半开判断。
+	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns < float64(math.MinInt64) || ns >= -float64(math.MinInt64) {
+		return 0, errors.New("时长超出可表示范围")
+	}
+	return time.Duration(ns), nil
 }
 
 func zeroValue(typ ArgType) any {
@@ -420,7 +444,8 @@ func zeroValue(typ ArgType) any {
 }
 
 func formatLimit(v float64) string {
-	if v == float64(int64(v)) {
+	// 仅在 int64 可精确表示范围内转换，避免极大/极小有限边界溢出。
+	if v >= float64(math.MinInt64) && v < -float64(math.MinInt64) && v == math.Trunc(v) {
 		return strconv.FormatInt(int64(v), 10)
 	}
 	return strconv.FormatFloat(v, 'f', -1, 64)

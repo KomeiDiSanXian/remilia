@@ -133,8 +133,10 @@ type Invocation struct {
 	// Args 是去除 flags 后的位置参数。
 	Args []string `json:"args,omitempty"`
 	// Flags 是 --key=value / --key 解析结果；--key 的值为 "true"。
+	// 同名 flag 重复出现时最后一个生效。
 	Flags map[string]string `json:"flags,omitempty"`
-	// BoolFlags 记录没有显式取值的 flag。
+	// BoolFlags 记录最终一次出现为不带显式取值的 flag（如 --silent）；
+	// 后续 --flag=false 等显式取值会清除该标记，重复出现时以最后一次为准。
 	BoolFlags map[string]bool `json:"bool_flags,omitempty"`
 	// Sub 是首个位置参数（用于子命令分发）。
 	Sub string `json:"sub,omitempty"`
@@ -146,7 +148,7 @@ func (i Invocation) Flag(name string) (string, bool) {
 	return v, ok
 }
 
-// BoolFlag 返回 flag 是否出现且没有显式取值。
+// BoolFlag 返回 flag 最终是否以无显式取值的形式出现；后续显式覆盖为 false。
 func (i Invocation) BoolFlag(name string) bool {
 	return i.BoolFlags[name]
 }
@@ -195,13 +197,16 @@ func Parse(content, prefix string) (Invocation, bool) {
 			inv.Flags = make(map[string]string, 2)
 		}
 		inv.Flags[name] = value
-		if !hasValue {
-			inv.Flags[name] = "true"
-			if inv.BoolFlags == nil {
-				inv.BoolFlags = make(map[string]bool, 2)
-			}
-			inv.BoolFlags[name] = true
+		if hasValue {
+			// 显式取值覆盖先前的裸 flag，必须同步清除旧 BoolFlags 标记（#539）。
+			delete(inv.BoolFlags, name)
+			continue
 		}
+		inv.Flags[name] = "true"
+		if inv.BoolFlags == nil {
+			inv.BoolFlags = make(map[string]bool, 2)
+		}
+		inv.BoolFlags[name] = true
 	}
 	if len(inv.Args) > 0 {
 		inv.Sub = inv.Args[0]

@@ -434,33 +434,14 @@ func (d Definition) BuildToolInvocation(raw jsonx.RawMessage) (Invocation, error
 			if err != nil {
 				return Invocation{}, fmt.Errorf("command tool %s: %w", d.Name, err)
 			}
-			if inv.Flags == nil {
-				inv.Flags = make(map[string]string, len(d.Flags))
-			}
-			inv.Flags[flag.Name] = rawText
-			if flag.effectiveType() == ArgBool && rawText == "true" {
-				if inv.BoolFlags == nil {
-					inv.BoolFlags = make(map[string]bool)
-				}
-				inv.BoolFlags[flag.Name] = true
-			}
+			setToolFlag(&inv, flag, rawText)
 			continue
 		}
 		if flag.Required {
 			return Invocation{}, fmt.Errorf("command tool %s: missing required flag %q", d.Name, flag.Name)
 		}
 		if flag.Default != "" {
-			rawText := strings.TrimSpace(flag.Default)
-			if inv.Flags == nil {
-				inv.Flags = make(map[string]string, len(d.Flags))
-			}
-			inv.Flags[flag.Name] = rawText
-			if flag.effectiveType() == ArgBool && rawText == "true" {
-				if inv.BoolFlags == nil {
-					inv.BoolFlags = make(map[string]bool)
-				}
-				inv.BoolFlags[flag.Name] = true
-			}
+			setToolFlag(&inv, flag, strings.TrimSpace(flag.Default))
 		}
 	}
 	if _, err := d.Bind(inv); err != nil {
@@ -470,6 +451,23 @@ func (d Definition) BuildToolInvocation(raw jsonx.RawMessage) (Invocation, error
 		return Invocation{}, fmt.Errorf("command tool %s: %w", d.Name, err)
 	}
 	return inv, nil
+}
+
+// setToolFlag 写入结构化工具参数对应的 flag；显式 false 或非布尔值必须
+// 清除可能残留的 BoolFlags 标记，保持与文本解析一致的最终语义（#539）。
+func setToolFlag(inv *Invocation, flag Argument, rawText string) {
+	if inv.Flags == nil {
+		inv.Flags = make(map[string]string)
+	}
+	inv.Flags[flag.Name] = rawText
+	if flag.effectiveType() == ArgBool && rawText == "true" {
+		if inv.BoolFlags == nil {
+			inv.BoolFlags = make(map[string]bool)
+		}
+		inv.BoolFlags[flag.Name] = true
+		return
+	}
+	delete(inv.BoolFlags, flag.Name)
 }
 
 func decodeToolArgument(arg Argument, raw jsonx.RawMessage) (string, error) {

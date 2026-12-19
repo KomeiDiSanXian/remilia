@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -33,6 +34,10 @@ func FuzzPluginConfigSchemaValidation(f *testing.F) {
 		[]byte(`{"mode":"fast"}`),
 		[]byte(`{"mode":"fast","count":3.5}`),
 		[]byte(`{"mode":"fast","count":9.9e18,"ratio":"bad","enabled":false,"timeout":"1h","tags":["a",1]}`),
+		[]byte(`{"mode":"fast","count":9223372036854775808}`),
+		[]byte(`{"mode":"fast","count":-9223372036854775808}`),
+		[]byte(`{"mode":"fast","count":9223372036854774784}`),
+		[]byte(`{"mode":"fast","count":-9223372036854775808,"timeout":"0s"}`),
 		[]byte(`{"mode":"fast","timeout":123,"extra":null}`),
 		[]byte(`{"mode":"fast","unknown":true}`),
 		[]byte(`{"count":1}`),
@@ -45,6 +50,8 @@ func FuzzPluginConfigSchemaValidation(f *testing.F) {
 		[]byte(`[{"Key":"x","Type":"unknown"}]`),
 		[]byte(`[{"Key":"x","Type":"string","Required":true,"Default":"v"}]`),
 		[]byte(`[{"Key":"x","Type":"int","Default":"bad"}]`),
+		[]byte(`[{"Key":"x","Type":"int","Default":9223372036854775808}]`),
+		[]byte(`[{"Key":"x","Type":"int","Default":-9223372036854775808}]`),
 		[]byte(`[{"Key":"d","Type":"duration","Default":"10s"}]`),
 		[]byte(`[{"Key":"l","Type":"string_list","Default":["a",1]}]`),
 		[]byte(`{`),
@@ -120,6 +127,19 @@ func FuzzPluginConfigSchemaValidation(f *testing.F) {
 				t.Fatalf("failed ValidateConfig returned non-nil output: %+v / %+v", out1, out2)
 			}
 			return
+		}
+		if countValue, ok := raw["count"].(float64); ok {
+			minInt := float64(math.MinInt)
+			if math.IsNaN(countValue) || math.IsInf(countValue, 0) || countValue != math.Trunc(countValue) {
+				t.Fatalf("ValidateConfig accepted non-integral count %v", countValue)
+			}
+			if countValue < minInt || countValue >= -minInt {
+				t.Fatalf("ValidateConfig accepted out-of-range int float64 %v", countValue)
+			}
+			gotCount, ok := out1["count"].(int)
+			if !ok || float64(gotCount) != countValue {
+				t.Fatalf("count = %#v (%T), want exact int %v", out1["count"], out1["count"], countValue)
+			}
 		}
 		allowed := make(map[string]bool, len(fuzzConfigSchema))
 		for _, field := range fuzzConfigSchema {

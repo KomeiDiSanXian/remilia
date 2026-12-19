@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"maps"
+	"math"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -154,6 +155,109 @@ func TestValidateConfigEmptySchemaPassesThrough(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, raw) {
 		t.Fatalf("config = %#v, want %#v", got, raw)
+	}
+}
+
+// #539：ConfigTypeInt 的 float64 转换必须按 [MinInt, -MinInt) 半开范围校验，
+// 在 int 边界拒绝溢出输入且接受合法边界值，避免 int(f) 回绕。
+func TestValidateConfigIntFloatBoundaryNoOverflow539(t *testing.T) {
+	schema := []ConfigField{{Key: "n", Type: ConfigTypeInt}}
+	minInt := float64(math.MinInt)
+	upperExclusive := -minInt
+	maxValidFloat := math.Trunc(math.Nextafter(upperExclusive, 0))
+
+	valid := []struct {
+		name string
+		in   any
+		want int
+	}{
+		{name: "int min boundary", in: minInt, want: math.MinInt},
+		{name: "largest valid float", in: maxValidFloat, want: int(maxValidFloat)},
+		{name: "zero", in: float64(0), want: 0},
+		{name: "negative zero", in: math.Copysign(0, -1), want: 0},
+		{name: "positive float", in: float64(42), want: 42},
+		{name: "int max", in: math.MaxInt, want: math.MaxInt},
+		{name: "int min", in: math.MinInt, want: math.MinInt},
+		{name: "int64 min", in: int64(math.MinInt), want: math.MinInt},
+		{name: "uint max int", in: uint(math.MaxInt), want: math.MaxInt},
+		{name: "uint64 max int", in: uint64(math.MaxInt), want: math.MaxInt},
+		{name: "float32 integral", in: float32(3), want: 3},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			got, err := ValidateConfig(schema, map[string]any{"n": tc.in})
+			if err != nil {
+				t.Fatalf("ValidateConfig(%v) = %v", tc.in, err)
+			}
+			n, ok := got["n"].(int)
+			if !ok || n != tc.want {
+				t.Fatalf("n = %#v (%T), want int %d", got["n"], got["n"], tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		in   any
+	}{
+		{name: "2^63 boundary", in: upperExclusive},
+		{name: "above exclusive upper", in: math.Nextafter(upperExclusive, math.Inf(1))},
+		{name: "twice upper", in: upperExclusive * 2},
+		{name: "below min by one ulp", in: math.Nextafter(minInt, math.Inf(-1))},
+		{name: "twice min", in: minInt * 2},
+		{name: "max float64", in: math.MaxFloat64},
+		{name: "min float64", in: -math.MaxFloat64},
+		{name: "nan", in: math.NaN()},
+		{name: "pos inf", in: math.Inf(1)},
+		{name: "neg inf", in: math.Inf(-1)},
+		{name: "fraction", in: 1.5},
+		{name: "negative fraction", in: -0.5},
+		{name: "float32 upper boundary", in: float32(upperExclusive)},
+		{name: "uint64 too large", in: uint64(math.MaxInt) + 1},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			got, err := ValidateConfig(schema, map[string]any{"n": tc.in})
+			if err == nil {
+				t.Fatalf("ValidateConfig(%v) accepted out-of-range value: %#v", tc.in, got)
+			}
+			if got != nil {
+				t.Fatalf("failed ValidateConfig returned output: %#v", got)
+			}
+			if !strings.Contains(err.Error(), "expected int") {
+				t.Fatalf("error = %v, want expected int type error", err)
+			}
+		})
+	}
+
+	// 默认值也走同一转换路径，越界默认值必须在 schema 编译阶段失败而不是回绕。
+	for _, def := range []any{upperExclusive, math.NaN(), math.Inf(1), 1.5} {
+		err := ValidateConfigSchema([]ConfigField{{Key: "n", Type: ConfigTypeInt, Default: def}})
+		if err == nil || !strings.Contains(err.Error(), "invalid default") {
+			t.Fatalf("default %v err = %v, want invalid default", def, err)
+		}
+	}
+
+	// Registry/Host/--check 共享的 ValidatePluginConfigs 路径必须一致拒绝。
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest:     testManifest("int-conf", ScopeAccount),
+			ConfigSchema: schema,
+			Setup:        func(*Context) (any, error) { return "ok", nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := reg.ValidatePluginConfigs(map[string]map[string]any{
+		"int-conf": {"n": upperExclusive},
+	}); err == nil || !strings.Contains(err.Error(), `plugin: config "int-conf"`) || !strings.Contains(err.Error(), "expected int") {
+		t.Fatalf("ValidatePluginConfigs overflow err = %v", err)
+	}
+	if err := reg.ValidatePluginConfigs(map[string]map[string]any{
+		"int-conf": {"n": minInt},
+	}); err != nil {
+		t.Fatalf("ValidatePluginConfigs min boundary rejected: %v", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +229,135 @@ func TestBindRejectsInvalidDefinition(t *testing.T) {
 	def := Definition{Name: "bad", Arguments: []Argument{{Name: "x", Type: "date"}}}
 	if _, err := def.Bind(Invocation{Name: "bad"}); err == nil {
 		t.Fatal("Bind should reject invalid definition")
+	}
+}
+
+func TestArgFloatRejectsNonFiniteAndEnforcesBounds539(t *testing.T) {
+	def := Definition{
+		Name: "metric",
+		Arguments: []Argument{{
+			Name: "ratio", Type: ArgFloat, Required: true,
+			Min: new(float64(0)), Max: new(float64(100)),
+		}},
+	}
+	for _, raw := range []string{"NaN", "+NaN", "-NaN", "Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity"} {
+		t.Run("invalid_"+raw, func(t *testing.T) {
+			bound, err := def.Bind(Invocation{Name: "metric", Args: []string{raw}})
+			if err == nil {
+				t.Fatalf("Bind(%q) succeeded with value %#v, want non-finite rejection", raw, bound)
+			}
+			if bound.Validated() {
+				t.Fatal("failed Bind must not validate")
+			}
+			if !strings.Contains(err.Error(), "数字") {
+				t.Fatalf("Bind(%q) error = %v, want numeric validation error", raw, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, raw string
+		want      float64
+		wantErr   string
+	}{
+		{name: "min boundary", raw: "0", want: 0},
+		{name: "negative zero", raw: "-0", want: 0},
+		{name: "max boundary", raw: "100", want: 100},
+		{name: "exponent", raw: "1e2", want: 100},
+		{name: "below min", raw: "-0.01", wantErr: "不能小于"},
+		{name: "above max", raw: "100.01", wantErr: "不能大于"},
+		{name: "syntax", raw: "abc", wantErr: "需要数字"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, err := def.Bind(Invocation{Name: "metric", Args: []string{tc.raw}})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Bind(%q) err = %v, want %q", tc.raw, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Bind(%q): %v", tc.raw, err)
+			}
+			got, ok := bound.Float("ratio")
+			if !ok || got != tc.want {
+				t.Fatalf("ratio = %v %v, want %v", got, ok, tc.want)
+			}
+		})
+	}
+	// 定义中的 NaN/Inf 边界会让比较恒为 false，必须在 Validate 阶段拒绝。
+	for _, arg := range []Argument{
+		{Name: "x", Type: ArgFloat, Min: new(math.NaN())},
+		{Name: "x", Type: ArgFloat, Max: new(math.Inf(1))},
+		{Name: "x", Type: ArgDuration, Min: new(math.Inf(-1))},
+	} {
+		err := (Definition{Name: "bad", Arguments: []Argument{arg}}).Validate()
+		if err == nil || !strings.Contains(err.Error(), "min/max must be finite") {
+			t.Fatalf("Validate accepted non-finite bounds %+v: err=%v", arg, err)
+		}
+	}
+	for _, arg := range []Argument{
+		{Name: "x", Type: ArgFloat, Default: "NaN"},
+		{Name: "x", Type: ArgFloat, Default: "Inf"},
+		{Name: "x", Type: ArgDuration, Default: "Inf"},
+	} {
+		err := (Definition{Name: "bad", Arguments: []Argument{arg}}).Validate()
+		if err == nil || !strings.Contains(err.Error(), "invalid default") {
+			t.Fatalf("Validate accepted non-finite default %+v: err=%v", arg, err)
+		}
+	}
+}
+
+func TestArgDurationRejectsNonFiniteAndOverflow539(t *testing.T) {
+	def := Definition{
+		Name:      "wait",
+		Arguments: []Argument{{Name: "delay", Type: ArgDuration, Required: true}},
+	}
+	for _, raw := range []string{
+		"NaN", "+NaN", "-NaN", "Inf", "+Inf", "-Inf", "Infinity",
+		"1e30", "-1e30", "1e400", "9223372037", "9223372036854775808",
+		"2562047h47m16.854775808s", "-2562047h47m16.854775809s",
+	} {
+		t.Run("invalid_"+raw, func(t *testing.T) {
+			bound, err := def.Bind(Invocation{Name: "wait", Args: []string{raw}})
+			if err == nil {
+				t.Fatalf("Bind(%q) succeeded with value %#v, want duration rejection", raw, bound)
+			}
+			if bound.Validated() {
+				t.Fatal("failed Bind must not validate")
+			}
+			if !strings.Contains(err.Error(), "时长") {
+				t.Fatalf("Bind(%q) error = %v, want duration validation error", raw, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{raw: "5m", want: 5 * time.Minute},
+		{raw: "1.5", want: 1500 * time.Millisecond},
+		{raw: "-2", want: -2 * time.Second},
+		{raw: "0", want: 0},
+		{raw: "9223372036", want: 9223372036 * time.Second},
+		{raw: "2562047h47m16.854775807s", want: time.Duration(math.MaxInt64)},
+		{raw: "-2562047h47m16.854775808s", want: time.Duration(math.MinInt64)},
+	} {
+		t.Run("valid_"+tc.raw, func(t *testing.T) {
+			bound, err := def.Bind(Invocation{Name: "wait", Args: []string{tc.raw}})
+			if err != nil {
+				t.Fatalf("Bind(%q): %v", tc.raw, err)
+			}
+			got, ok := bound.Duration("delay")
+			if !ok || got != tc.want {
+				t.Fatalf("delay = %v %v, want %v", got, ok, tc.want)
+			}
+		})
+	}
+	err := (Definition{Name: "bad", Arguments: []Argument{{
+		Name: "delay", Type: ArgDuration, Default: "Inf",
+	}}}).Validate()
+	if err == nil || !strings.Contains(err.Error(), "invalid default") {
+		t.Fatalf("Validate default Inf err = %v, want invalid default", err)
 	}
 }
 

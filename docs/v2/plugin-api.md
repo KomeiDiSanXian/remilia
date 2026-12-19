@@ -111,7 +111,7 @@ func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, e
 
 - 类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeSecret`、`ConfigTypeFilePath`、`ConfigTypeAny`（空串等价 `any`）。
 - #425 扩展字段：`Enum []string`、`Pattern`/`Regex`、`Min`/`Max *float64`（数值/字符串 rune 长度/列表长度，闭区间）、`Secret bool`、`MustExist bool`（file_path）、`RequiredIf *ConfigCondition`、`When *ConfigCondition`；`ConfigCondition{Key, Op, Value, Values}` 支持 `equals`/`not_equals`/`in`/`not_in`/`non_empty`/`empty`。`ConfigField.IsSecret()` 判定脱敏字段；错误/日志不回显 secret 值。详见 [v2 插件开发指南](plugin-development.md) 与 [WASM 插件开发指南](../06-plugins/wasm-plugin-development.md)。
-- 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）。
+- 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）；`ConfigTypeInt` 仅在平台 `int` 精确范围内接受整数值 float（含 `MinInt`，`>= 2^(bits-1)` 等越界值拒绝而不回绕）。
 - `ValidateConfig` 不修改 `raw`，返回独立 map；schema 定义非法（重复键、未知类型、`Required`+`Default`、默认值类型不符）会在 `Registry.Register` 阶段被拒绝。
 - Host 校验（`validatePluginConfig`）、`--check` 与原地 Reload 前的配置快照复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema，`Registry.ValidatePluginConfigs` 同时执行已注册的 `ValidateConfig` 钩子。
 - 插件配置中的字符串字段支持密钥引用 `secret:<provider>/<name>[@<version>]`：Host 收到的

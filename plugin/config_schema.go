@@ -815,7 +815,10 @@ func floatToInt(f float64) (int, bool) {
 	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
 		return 0, false
 	}
-	if f < math.MinInt || f > math.MaxInt {
+	// float64(math.MaxInt) 会舍入为 2^(bits-1)，因此上界必须按
+	// [MinInt, -MinInt) 半开判断，避免 int(f) 溢出回绕（#539）。
+	minInt := float64(math.MinInt)
+	if f < minInt || f >= -minInt {
 		return 0, false
 	}
 	return int(f), true

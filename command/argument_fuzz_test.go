@@ -1,6 +1,7 @@
 package command
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -22,6 +23,10 @@ func FuzzCommandTextParse(f *testing.F) {
 		"\"\" 0",
 		"\xff\xfe",
 		"\x00",
+		"/cmd --ban --ban=false",
+		"/cmd --ban=false --ban",
+		"/cmd --ban -- --ban=false",
+		"/cmd --ban=",
 	} {
 		f.Add(seed)
 	}
@@ -47,12 +52,19 @@ func FuzzCommandTextParse(f *testing.F) {
 			if len(inv.Args) > 0 && inv.Sub != inv.Args[0] {
 				t.Fatalf("Sub = %q, want first arg %q", inv.Sub, inv.Args[0])
 			}
-			for name := range inv.BoolFlags {
-				if !inv.BoolFlags[name] {
+			for name, bare := range inv.BoolFlags {
+				if !bare {
 					t.Fatalf("BoolFlags[%q] = false", name)
 				}
-				if _, present := inv.Flags[name]; !present {
+				v, present := inv.Flags[name]
+				if !present {
 					t.Fatalf("BoolFlags[%q] has no Flags entry", name)
+				}
+				if v != "true" {
+					t.Fatalf("BoolFlags[%q] stale: Flags[%q] = %q, want true", name, name, v)
+				}
+				if !inv.BoolFlag(name) {
+					t.Fatalf("BoolFlag(%q) = false while BoolFlags[%q] = true", name, name)
 				}
 			}
 		}
@@ -86,6 +98,11 @@ func FuzzCommandDefinitionBind(f *testing.F) {
 		[]byte(`{"definition":{"name":"extra","arguments":[{"name":"a"}]},"invocation":{"name":"extra","args":["1","2"]}}`),
 		[]byte(`{"definition":{"name":" "},"invocation":{"name":" ","args":["x"]}}`),
 		[]byte(`{"definition":{"name":"dur","arguments":[{"name":"d","type":"duration","required":true}]},"invocation":{"name":"dur","args":["NaN"]}}`),
+		[]byte(`{"definition":{"name":"dur","arguments":[{"name":"d","type":"duration","required":true}]},"invocation":{"name":"dur","args":["Inf"]}}`),
+		[]byte(`{"definition":{"name":"dur","arguments":[{"name":"d","type":"duration","required":true}]},"invocation":{"name":"dur","args":["1e30"]}}`),
+		[]byte(`{"definition":{"name":"flt","arguments":[{"name":"f","type":"float","required":true,"min":0,"max":1}]},"invocation":{"name":"flt","args":["NaN"]}}`),
+		[]byte(`{"definition":{"name":"flt","arguments":[{"name":"f","type":"float","required":true,"min":0,"max":1}]},"invocation":{"name":"flt","args":["Inf"]}}`),
+		[]byte(`{"definition":{"name":"flt","arguments":[{"name":"f","type":"float","required":true,"min":0,"max":1}]},"invocation":{"name":"flt","args":["0.5"]}}`),
 		[]byte(`{`),
 		[]byte(`null`),
 	} {
@@ -139,6 +156,21 @@ func FuzzCommandDefinitionBind(f *testing.F) {
 			}
 			if v.Name != wire.Definition.Arguments[i].Name {
 				t.Fatalf("positional[%d].Name = %q, want %q", i, v.Name, wire.Definition.Arguments[i].Name)
+			}
+			arg := wire.Definition.Arguments[i]
+			if arg.effectiveType() == ArgFloat {
+				f, ok := v.Value.(float64)
+				if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+					t.Fatalf("float argument %q accepted non-finite value: %#v", arg.Name, v.Value)
+				}
+			}
+			if num, ok := arg.numericValue(v.Value); ok {
+				if arg.Min != nil && num < *arg.Min {
+					t.Fatalf("argument %q value %v below accepted min %v", arg.Name, num, *arg.Min)
+				}
+				if arg.Max != nil && num > *arg.Max {
+					t.Fatalf("argument %q value %v above accepted max %v", arg.Name, num, *arg.Max)
+				}
 			}
 		}
 	})

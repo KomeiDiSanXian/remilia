@@ -244,6 +244,50 @@ func TestHandlerErrorStillAggregated(t *testing.T) {
 	}
 }
 
+// #539：handler 看到的 Context.BoolFlag/Flag 必须与重复 flag 的最终出现一致。
+func TestContextBoolFlagReflectsFinalFlagOccurrence539(t *testing.T) {
+	e := New()
+	type seen struct {
+		flag  string
+		bare  bool
+		value string
+		ok    bool
+	}
+	var got []seen
+	e.OnDefinition(event.KindGroupMessage, command.Definition{Name: "mod"}).
+		ID("mod/flags").
+		Handle(func(c *Context) error {
+			value, ok := c.Flag("ban")
+			got = append(got, seen{flag: "ban", bare: c.BoolFlag("ban"), value: value, ok: ok})
+			return nil
+		})
+	inputs := []string{
+		"/mod --ban --ban=false",
+		"/mod --ban",
+		"/mod --ban=false --ban",
+		"/mod --ban --ban=true",
+	}
+	for _, input := range inputs {
+		if err := e.Process(context.Background(), testEvent(event.KindGroupMessage, input)); err != nil {
+			t.Fatalf("Process(%q): %v", input, err)
+		}
+	}
+	want := []seen{
+		{flag: "ban", bare: false, value: "false", ok: true},
+		{flag: "ban", bare: true, value: "true", ok: true},
+		{flag: "ban", bare: true, value: "true", ok: true},
+		{flag: "ban", bare: false, value: "true", ok: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("handler calls = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("call %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
 func TestTextPrefixAndRegexMatchers(t *testing.T) {
 	e := New()
 	var hits []string

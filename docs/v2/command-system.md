@@ -1,6 +1,6 @@
 # v2 命令系统
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 v2 命令由两层组成：
 
@@ -104,12 +104,13 @@ eng.OnCommand(event.KindGroupMessage, "ping").
 | `Content` | 去掉前缀后的原文 |
 | `Name` | 首个 token |
 | `Args` | 去掉 flags 后的位置参数 |
-| `Flags` | `--key=value`；`--key` 的值为 `"true"` |
-| `BoolFlags` | 无值 flag |
+| `Flags` | `--key=value`；`--key` 的值为 `"true"`；同名 flag 以最后一次出现为准 |
+| `BoolFlags` | 最终一次出现为无值 flag（如 `--dry-run`）的标记；后续显式取值（如 `--dry-run=false`）会清除旧标记 |
 | `Sub` | 首个位置参数（子命令） |
 
 - 支持单/双引号与反斜杠转义。
-- `--` 之后的 token 不再解析为 flag。
+- `--` 之后的 token 全部作为位置参数，不再解析为 flag。
+- 同名 flag 重复出现时最后一次生效：`Flags`/`BoolFlags`/`BoolFlag()` 始终反映最终结果；例如 `/cmd --ban --ban=false` 的 `Flag("ban")` 为 `"false"` 且 `BoolFlag("ban")` 为 `false`，`/cmd --ban=false --ban` 则为 `"true"`/`true`。
 - 负数（`-1`）不当作 flag。
 
 handler 内：
@@ -151,6 +152,7 @@ mode, _ := bound.String("mode")
 ```
 
 - 参数类型：`text`（默认）、`int`（int64）、`float`（float64）、`bool`（true/false、yes/no、on/off、1/0）、`duration`（`time.ParseDuration`，纯数字按秒）、`user`（@ 或用户 ID 文本）。
+- `float` 拒绝 `NaN`/`±Inf`；`duration` 拒绝非有限或超出 `time.Duration` 范围的数值，避免边界校验被绕过或溢出回绕；`Min`/`Max` 必须是有限数值。
 - 约束：`Required` 与 `Default` 互斥；`Choices` 与 `Pattern` 互斥；`Min`/`Max` 约束数值范围（`int`/`float`/`duration` 秒）或文本字符数（`text`/`user`），`bool` 不允许范围。
 - 必填参数必须排在可选参数之前（`Definition.Validate` 拒绝歧义定义）；`Bind` 拒绝未声明的多余位置参数；缺失的可选参数使用 `Default`，否则取类型零值。
 - `Bound` 提供 `Validated()`、`Definition()`、`Len()`、`Positional()`、`At(i)`、`Lookup(name)`、`String/Int/Float/Bool/Duration(name)`。

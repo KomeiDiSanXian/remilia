@@ -308,6 +308,110 @@ func TestCommandToolInvocationTypedMappingAndDefaults(t *testing.T) {
 	}
 }
 
+func TestCommandToolBindingRejectsNonFiniteAndOverflow539(t *testing.T) {
+	def := Definition{
+		Name: "metric",
+		Arguments: []Argument{
+			{Name: "ratio", Type: ArgFloat, Required: true, Min: new(float64(0)), Max: new(float64(1))},
+			{Name: "delay", Type: ArgDuration, Required: true},
+		},
+		Flags: []Argument{
+			{Name: "threshold", Type: ArgFloat, Min: new(float64(0)), Max: new(float64(1))},
+			{Name: "window", Type: ArgDuration},
+		},
+		Tool: &ToolSpec{Name: "cmd_metric"},
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	valid, err := def.BuildToolInvocation(jsonx.RawMessage(`{"ratio":0.5,"delay":"5s","threshold":0.25,"window":"2s"}`))
+	if err != nil {
+		t.Fatalf("BuildToolInvocation valid: %v", err)
+	}
+	if _, err := def.Bind(valid); err != nil {
+		t.Fatalf("Bind valid tool invocation: %v", err)
+	}
+	flags, err := def.BindFlags(valid)
+	if err != nil {
+		t.Fatalf("BindFlags valid tool invocation: %v", err)
+	}
+	if v, ok := flags["threshold"]; !ok || v.Value != 0.25 {
+		t.Fatalf("threshold = %+v %v", v, ok)
+	}
+	if v, ok := flags["window"]; !ok || v.Value != 2*time.Second {
+		t.Fatalf("window = %+v %v", v, ok)
+	}
+
+	// 文本位置参数与工具位置参数（JSON duration 字符串）都必须拒绝非有限/溢出。
+	for _, raw := range []string{"NaN", "Inf", "-Inf", "1e30"} {
+		t.Run("positional_duration_"+raw, func(t *testing.T) {
+			quoted := `"` + raw + `"`
+			_, err := def.BuildToolInvocation(jsonx.RawMessage(`{"ratio":0.5,"delay":` + quoted + `}`))
+			if err == nil || !strings.Contains(err.Error(), "时长") {
+				t.Fatalf("tool duration %q err = %v, want duration rejection", raw, err)
+			}
+			if _, err := def.Bind(Invocation{Name: "metric", Args: []string{"0.5", raw}}); err == nil || !strings.Contains(err.Error(), "时长") {
+				t.Fatalf("text duration %q err = %v, want duration rejection", raw, err)
+			}
+		})
+		t.Run("flag_duration_"+raw, func(t *testing.T) {
+			_, err := def.BuildToolInvocation(jsonx.RawMessage(`{"ratio":0.5,"delay":"1s","window":"` + raw + `"}`))
+			if err == nil || !strings.Contains(err.Error(), "flag --window") || !strings.Contains(err.Error(), "时长") {
+				t.Fatalf("tool flag duration %q err = %v, want flag duration rejection", raw, err)
+			}
+			_, err = def.BindFlags(Invocation{Name: "metric", Flags: map[string]string{"window": raw}})
+			if err == nil || !strings.Contains(err.Error(), "时长") {
+				t.Fatalf("BindFlags duration %q err = %v, want duration rejection", raw, err)
+			}
+		})
+	}
+
+	// 工具 flag 绑定路径对 NaN/Inf float64 与文本路径一致拒绝，不能绕过 Min/Max。
+	for _, raw := range []string{"NaN", "Inf", "-Inf"} {
+		t.Run("flag_float_"+raw, func(t *testing.T) {
+			_, err := def.BindFlags(Invocation{Name: "metric", Flags: map[string]string{"threshold": raw}})
+			if err == nil || !strings.Contains(err.Error(), "数字") {
+				t.Fatalf("BindFlags threshold %q err = %v, want finite number rejection", raw, err)
+			}
+			_, err = def.Bind(Invocation{Name: "metric", Args: []string{raw, "1s"}})
+			if err == nil || !strings.Contains(err.Error(), "数字") {
+				t.Fatalf("Bind ratio %q err = %v, want finite number rejection", raw, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		raw  jsonx.RawMessage
+		want string
+	}{
+		{name: "float json NaN", raw: jsonx.RawMessage(`{"ratio":NaN,"delay":"1s"}`), want: ""},
+		{name: "float json Infinity", raw: jsonx.RawMessage(`{"ratio":Infinity,"delay":"1s"}`), want: ""},
+		{name: "float json overflow", raw: jsonx.RawMessage(`{"ratio":1e400,"delay":"1s"}`), want: ""},
+		{name: "flag float out of max", raw: jsonx.RawMessage(`{"ratio":0.5,"delay":"1s","threshold":1.5}`), want: "不能大于"},
+		{name: "positional float out of max", raw: jsonx.RawMessage(`{"ratio":2,"delay":"1s"}`), want: "不能大于"},
+		{name: "flag float min/max boundaries", raw: jsonx.RawMessage(`{"ratio":0,"delay":"0s","threshold":1,"window":"2562047h47m16.854775807s"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := def.BuildToolInvocation(tc.raw)
+			if tc.want == "" {
+				if tc.name == "flag float min/max boundaries" {
+					if err != nil {
+						t.Fatalf("valid boundary tool invocation rejected: %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("BuildToolInvocation accepted non-finite/overflow JSON: %s", tc.raw)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("BuildToolInvocation error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestCommandToolInvocationStrictValidationAndModelSafeErrors(t *testing.T) {
 	def := weatherToolDefinition()
 	const secretArg = "SECRET-ARG-SENTINEL-435"
