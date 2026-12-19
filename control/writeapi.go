@@ -165,18 +165,45 @@ type JobRef struct {
 	Job     string              `json:"job"`
 }
 
-// JobState 是任务写操作后的状态快照。
+// JobState 是任务状态快照（读/写端点共用；#431 追加持久化/调度字段）。
 type JobState struct {
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind,omitempty"`
-	Schedule  string    `json:"schedule,omitempty"`
-	Next      time.Time `json:"next,omitzero"`
-	Running   bool      `json:"running"`
-	Removed   bool      `json:"removed"`
-	Canceled  bool      `json:"canceled"`
-	Runs      int64     `json:"runs"`
-	Failures  int64     `json:"failures"`
-	LastError string    `json:"last_error,omitempty"`
+	Name         string        `json:"name"`
+	Kind         string        `json:"kind,omitempty"`
+	Schedule     string        `json:"schedule,omitempty"`
+	Timezone     string        `json:"timezone,omitempty"`
+	Jitter       time.Duration `json:"jitter,omitempty"`
+	Singleton    bool          `json:"singleton,omitempty"`
+	MissedPolicy string        `json:"missed_policy,omitempty"`
+	MaxBackfill  int           `json:"max_backfill,omitempty"`
+	State        string        `json:"state,omitempty"`
+	Next         time.Time     `json:"next,omitzero"`
+	Running      bool          `json:"running"`
+	Removed      bool          `json:"removed"`
+	Canceled     bool          `json:"canceled"`
+	Attempts     int           `json:"attempts,omitempty"`
+	Runs         int64         `json:"runs"`
+	Failures     int64         `json:"failures"`
+	Skips        int64         `json:"skips,omitempty"`
+	HasRun       bool          `json:"has_run,omitempty"`
+	LastSuccess  bool          `json:"last_success,omitempty"`
+	LastStart    time.Time     `json:"last_start,omitzero"`
+	LastEnd      time.Time     `json:"last_end,omitzero"`
+	LastDuration time.Duration `json:"last_duration,omitempty"`
+	LastError    string        `json:"last_error,omitempty"`
+}
+
+// JobRecord 是统一的执行历史记录（scheduler/job 两种来源字段归一化）。
+type JobRecord struct {
+	Run         int64         `json:"run,omitempty"`
+	Start       time.Time     `json:"start"`
+	End         time.Time     `json:"end"`
+	ScheduledAt time.Time     `json:"scheduled_at,omitzero"`
+	Duration    time.Duration `json:"duration,omitempty"`
+	Attempts    int           `json:"attempts,omitempty"`
+	Success     bool          `json:"success"`
+	Skipped     bool          `json:"skipped,omitempty"`
+	Interrupted bool          `json:"interrupted,omitempty"`
+	Error       string        `json:"error,omitempty"`
 }
 
 // ConfigReloadResult 是手动配置重载的结果。

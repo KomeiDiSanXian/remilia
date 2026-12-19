@@ -1,0 +1,115 @@
+# 持久化调度器与后台作业（#431）
+
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+
+`v2/scheduler` 与 `v2/job` 在保留既有 `Every`/`After`/5 段 cron/重试/链式/重叠语义（#176）的基础上，增加账号级持久化状态、错过触发点策略、cluster-singleton 租约 fencing、扩展 cron 语法、有界历史/保留清理与可观测指标。配置字段全部可选，默认值与旧行为兼容。
+
+## 1. 配置（`scheduler`）
+
+顶层可选 `scheduler` 配置（见 [`config.example.yaml`](https://github.com/KomeiDiSanXian/remilia/blob/master/config.example.yaml)）：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `timezone` | 空（旧行为） | 默认 IANA 时区（如 `Asia/Shanghai`）；空值保持 `Next(after)` 使用 `after` 所在时区 |
+| `jitter` | `0s` | 默认 cron 抖动上限，范围 `0..24h`；0 表示不抖动 |
+| `missed_policy` | `skip` | `skip` / `run-once` / `backfill`（兼容 `run_once`、`bounded-backfill`） |
+| `max_backfill` | `1` | `backfill` 单次恢复最多补跑次数；≥0，0 归一化为 1 |
+| `history_limit` | `20` | 每个作业/任务持久化执行历史上限 |
+| `history_retention` | `0s` | 历史按时间淘汰窗口；0 表示只按条数有界 |
+| `max_jobs` | `256` | 持久化作业记录上限；超出时优先回收已取消/最旧记录 |
+| `claim_retention` | `24h` | 幂等 claim 记录最短保留时间；另硬上限 512 条 |
+| `jobs[]` | 空 | 声明式命名调度定义（心跳/可观测作业，无副作用），支持 `name`/`schedule`/`timezone`/`jitter`/`singleton`/`missed_policy`/`max_backfill` |
+
+`--check`（`ParseConfig`）会校验 `timezone`、`jitter`、`missed_policy`、`max_backfill`、各 job 的 `schedule`（无效表达式、永不触发、无效时区、越界 jitter、重复 name）并在错误中给出精确路径，例如 `config: scheduler.jobs[0].schedule: scheduler: cron "* * *": ...`。声明式作业由 builtin `jobs` 插件注册到 `job.Manager`（使用调度器默认值与持久化状态），可在 `/job status <name>` 与 admin API 看到。
+
+插件仍通过 `pctx.Scheduler` / `(*jobs.Plugin).Manager()` 注册带回调的任务；恢复时插件重新注册定义即可合并持久化状态（回调本身不持久化）。
+
+## 2. 持久化 schema 与保留
+
+状态写入账号作用域 `state.Store`（`state.Scoped` 已按 `tenant/platform/account` 隔离），仅使用 additive 的 JSON 版本化记录，经 `internal/jsonx` 编解码：
+
+- `scheduler` namespace：
+  - `job/<name>`：`persistedSchedulerJob`（`schema_version: 1`）——kind/schedule/timezone/jitter/interval、`next`、removed/canceled、last run/耗时/错误、runs/failures/skips、有界 `history`、owner/epoch、updated_at。
+  - `claim/<name>/<occurrenceUnixNano>`：`claimRecord`——owner/epoch/attempts/claimed_at；用于原子抢占触发点。
+- `jobs` namespace（`job.Manager`）：
+  - `job/<id>`：`persistedJob`（`schema_version: 1`）——`Spec` 定义/注册元数据、state/running/attempts、runs/failures/skips、last run/error、`next`、有界 `history`（含 `scheduled_at`/`interrupted`）、canceled、owner/epoch、updated_at。
+
+版本不匹配或 JSON 损坏的记录会被**隔离并报告**（`Stats().Corrupt` + `OnPersistError` / `OnError` 日志 + 指标），不会 panic，也不阻断其它记录；损坏的作业记录可在重新注册时被条件删除并覆盖修复。损坏的 claim 记录按 fail-closed 处理（视为已抢占，避免重复执行）。
+
+保留边界：
+
+- 每个作业历史受 `history_limit` 条数限制，并可按 `history_retention` 淘汰过期记录。
+- 持久化作业数受 `max_jobs` 限制（优先回收 canceled/removed 最旧记录）；内存中已移除任务仍受原 `maxRetainedRemovedJobs=32` 上界约束。
+- claim 记录超过 `claim_retention` 或超过 512 条时回收；清理发生在启动与每 64 次持久化后，计入 `retention_cleanup_total`。
+- 重启后即使插件尚未重新注册回调，`Status`/`History`/admin 读接口仍可读取持久化的作业定义、状态与历史；回调注册后继续执行并保留历史。
+- 已取消状态是持久的：重启后插件重新注册同名作业时仍保持 `canceled`，不会恢复调度（需显式清理持久状态或换用新 ID）；纯内存模式保持 #176 的取消后可重注册行为。
+
+## 3. 错过触发点策略与重启恢复
+
+持久化模式启动时**保留**过期的 `next`，交由 missed policy 在到期处理时确定性决定；纯内存模式保持旧行为（`Start` 丢弃过期 cron 触发点、门关闭时丢弃）。
+
+- `skip`：跳过所有错过触发点（包括重启/接管时只错过 1 个的情况），把 `next` 推进到 `now` 之后，记一次 skip 历史与 `missed` 指标。
+- `run-once`：只执行最近一个触发点一次，其余计为 missed；不会逐条重放旧计划。
+- `backfill`：按时间顺序执行最早的最多 `max_backfill` 个触发点，其余跳过并把 `next` 推进到 `now` 之后。扫描上限 4096，永不无界重放。
+- 正常准点 tick（未发生恢复、仅一次到期）仍执行一次；所有策略均受 fake clock/控制时钟确定性测试覆盖。
+
+### 重复执行窗口（at-least-once）
+
+触发点执行前通过 `state.CAS` 原子创建 `claim/<name>/<occurrence>`，因此并发 scheduler 实例对同一触发点只有一个赢家。若旧 epoch 在执行前/中崩溃，新 epoch 首次接管可回收该 claim 一次（`attempts` 最多 2）：**每个触发点在跨重启/接管场景下最多执行 2 次**。崩溃发生在副作用之后、提交状态之前时，重试可能重复副作用，因此作业应保持幂等；提交状态本身通过 epoch CAS 拒绝旧 owner 覆盖。
+
+## 4. Cluster-singleton、租约与 epoch fencing
+
+`scheduler.WithOwnership` / `job.WithOwnership` 接收 `Ownership{Owner(), Epoch(), Owned()}`；生产路径由 `runtime.LeaseFence` 实现并由 `AccountManager` 在获取租约后 `Runtime.SetLease(owner, epoch)`、失去租约/self-fence/drain 后 `RevokeOwnership()`。
+
+- 非 owner：scheduler 到期 cron 只记录 `leader_skips_total` 并推进本地 `next`，**不写共享状态、不调用 fn、不产生效果**；`RunNow` 返回 `scheduler.ErrNotOwner`。`job.Spec.Singleton=true` 的手动 `Run` 同样返回 `job.ErrNotOwner`。
+- 所有权从非 owner 切回 owner 时重新同步持久化记录，避免本地推进掩盖接管期间错过的触发点。
+- owner 运行期间的每次提交都携带捕获的 owner/epoch；若已撤销所有权/epoch 改变，或 CAS 时共享记录已被更高 epoch 覆盖，提交被拒绝（`ErrStaleOwner`，计入 `stale_commit_rejections_total`），不覆盖新 owner 的状态/历史。
+- 多实例 failover 场景（账号 lease 过期/分区、新节点 epoch+1 接管、旧 owner 迟到结果被拒绝）由 `runtime` 测试 `TestSchedulerAccountFailoverFencesStaleOwner` 覆盖；调度器/作业管理器后端契约测试同时覆盖 stale commit 与 CAS claim。
+- 旧 owner 在未感知失租、且尚无新 owner 覆盖记录的窗口内仍可能提交（直到 lease 过期/新 owner 接管或本地 self-fence）；需要更强保证时缩短 lease TTL/合理配置 `ha.lease.grace`。
+
+## 5. Cron 扩展语义
+
+`ParseCron` / `ParseCronWithOptions` 支持：
+
+- 5 段：`分 时 日 月 周`（旧行为不变，日/周同时受限采用 Vixie “或”语义）。
+- 6 段（可选秒字段）：`秒 分 时 日 月 周`。
+- 命名描述符：`@yearly`/`@annually`、`@monthly`、`@weekly`、`@daily`/`@midnight`、`@hourly`。
+- IANA 时区：表达式前缀 `CRON_TZ=<IANA>` 或 `TZ=<IANA>`（显式前缀优先），或 `CronOptions.Timezone` / `Spec.Timezone` / `scheduler.timezone`。非法或 `Local` 时区被拒绝；内嵌 IANA tzdata 保证跨平台一致。
+- Jitter：`CronOptions.Jitter` / `Spec.Jitter` / `scheduler.jitter`，默认 0，必须 `>=0` 且 `<=24h`。偏移由 `hash(expr, baseTime, JitterSeed)` 确定性映射到 `[0, jitter]`，无状态、可复现；`NextBase` 可查看未抖动基础时间。
+- DST 语义（按绝对时间线枚举 + 当时生效时区偏移验证，确定性且跨平台一致）：
+  - **gap（春季跳变不存在本地时间）**：跳过，不补跑，也不顺延到跳变后；下一次为下一个合法墙钟匹配。
+  - **fold（秋季回拨重复本地时间）**：两个绝对时刻各触发一次（同一本地墙钟出现两次）。
+  - 测试：`TestCronDSTGapAndFoldDeterministic`、`TestCronTimezoneIANA`、`TestCronSecondsFieldAndDescriptors`、`TestCronJitterDeterministicBounded`。
+
+## 6. 运行/管理接口与指标
+
+- `/job list|status|run|cancel|history` 保持兼容，并显示新增的时区/jitter/singleton/missed policy 字段与持久化历史。
+- Admin 读接口（viewer 可访问；兼容 canonical 三段账号与 v1 单段账号）：
+  - `GET /api/v1/jobs/{tenant}/{platform}/{account}/list`
+  - `GET /api/v1/jobs/{tenant}/{platform}/{account}/{job...}/status`
+  - `GET /api/v1/jobs/{tenant}/{platform}/{account}/{job...}/history?limit=N`（默认 20，最大 500，响应含 `retention.max_returned`；实际存储仍受 `history_limit`/`history_retention` 约束）。
+  - 写接口 `POST /api/v1/jobs/.../{run|cancel}` 保持不变，并会优先操作 `jobs` 插件管理的任务（其次 scheduler 任务）。
+- Prometheus 指标（`/metrics`，标签 `node,tenant,platform,account,source`，`source` 为 `scheduler` 或 `job`）：
+  - `remilia_v2_scheduler_jobs_scheduled_total`：注册/调度任务数
+  - `remilia_v2_scheduler_jobs_runs_total` / `..._failures_total`
+  - `remilia_v2_scheduler_jobs_retries_total`：job.Manager 重试次数
+  - `remilia_v2_scheduler_jobs_missed_total`：被 skip/run-once/backfill 跳过的错过触发点数
+  - `remilia_v2_scheduler_jobs_leader_skips_total`：非 owner/leader 跳过的到期触发数
+  - `remilia_v2_scheduler_jobs_retention_cleanup_total`：历史/作业/claim 清理条数
+  - `remilia_v2_scheduler_jobs_corrupt_records_total`：隔离的损坏持久记录数
+  - `remilia_v2_scheduler_jobs_stale_commit_rejections_total`：被 epoch fencing 拒绝的陈旧提交数
+
+## 7. 关闭与资源回收
+
+- `Scheduler.Stop` 取消并等待调度循环与在途任务 goroutine，释放 ticker；虚拟时钟测试断言 `Pending()==0`。
+- `job.Manager.Stop` / 插件 Teardown 取消在途作业（含重试退避/链式），等待 `WaitGroup`，不遗留 goroutine；持久化 running 记录在下次启动被协调为 failed 并追加 `interrupted` 历史。
+- 持久化不额外启动后台清理 goroutine；清理在注册/启动/持久化批次边界同步执行，便于测试确定性。
+
+## 8. 后端语义与限制
+
+- `memory`：测试/单机非持久；重启丢失。
+- `file`：单进程、单 writer；同目录不支持并发 Store 实例（由账号 lease 保证单 owner）；namespace 文件重写有写放大。
+- `sqlite`：单机持久，推荐；单 Store 写串行，busy timeout 5s。
+- `redis`：HA/多节点共享；CAS/claim 通过 Lua 原子执行。Redis 集成测试需设置 `REDIS_URL`（本地未设置时按约定显式 skip，CI service 执行）。
+- 事务边界：状态只保证单 key 线性一致/CAS；跨 key（作业记录 + claim）通过幂等与 CAS 语义实现，不承诺 exactly-once。
+- 公开 API/配置/状态均为 additive；未启用 `scheduler` 配置/持久化时保持旧内存行为。旧的 memory-only 状态无需迁移。

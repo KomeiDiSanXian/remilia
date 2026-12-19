@@ -590,7 +590,7 @@ plugins:
   #       group: true
   #       interval: 5m
   #       initial: false
-  # jobs: {}                  # /job list | /job run <name>
+  # jobs: {}                  # /job list | /job status|run|cancel|history <id>（持久化状态见 docs/04-operations/SCHEDULER.md）
   # i18n: {}                  # manifest 名为 i18n；旧 plugins.lang 会别名到此处（#285）；命令 /lang list | /lang set <locale>
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
@@ -685,6 +685,29 @@ qos:
   burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))
   daily_quota: 0            # 每账号每天（UTC）入口条数上限；0 表示不限
   over_quota: wait          # wait（阻塞等待、不丢事件）| reject（返回 ErrQuotaExceeded/503）
+
+# 持久化调度器与后台作业（#431；全部字段可选，默认保持旧行为）。
+# 状态写入账号作用域 state.Store 的 scheduler/jobs namespace；详见
+# docs/04-operations/SCHEDULER.md。
+scheduler:
+  # timezone: Asia/Shanghai  # 默认 IANA 时区；空值沿用旧行为（任务/时钟所在时区）
+  jitter: 0s                 # 默认 cron 确定性抖动上限（0..24h）；建议小于调度周期
+  missed_policy: skip        # skip | run-once | backfill（过期/恢复触发点处理）
+  max_backfill: 1            # backfill 单次恢复最多补跑的触发点数（有界）
+  history_limit: 20          # 每个作业保留的执行历史条数（有界）
+  history_retention: 0s      # 历史按时间淘汰窗口；0 表示只按 history_limit 有界
+  max_jobs: 256              # 持久化作业定义/记录上限，超出按已取消/最旧回收
+  claim_retention: 24h       # 幂等 claim 记录保留窗口；每个触发点最多重试 2 次
+  # 可选声明式命名调度定义（心跳/可观测作业，无副作用）；--check 会按字段路径
+  # 校验 schedule/timezone/jitter/missed_policy，非法配置直接拒绝启动。
+  # jobs:
+  #   - name: heartbeat
+  #     schedule: "CRON_TZ=Asia/Shanghai 0 9 * * *"  # 5 段/6 段/描述符 @daily
+  #     timezone: Asia/Shanghai
+  #     jitter: 5s
+  #     singleton: true        # 仅 lease owner/leader 执行，epoch fencing
+  #     missed_policy: run-once
+  #     max_backfill: 2
 
 ha:
   mode: process             # standalone | process | node

@@ -37,11 +37,51 @@ func New() *plugin.Descriptor {
 				return nil, fmt.Errorf("jobs: engine is required")
 			}
 			sched := pctx.Scheduler
-			opts := make([]job.Option, 0, 1)
+			serviceCfg, _ := pctx.Services[plugin.ServiceScheduler].(scheduler.ServiceConfig)
+			opts := make([]job.Option, 0, 12)
 			if sched != nil {
 				opts = append(opts, job.WithScheduler(sched))
 			}
+			if pctx.State != nil {
+				opts = append(opts, job.WithState(pctx.State))
+			}
+			if serviceCfg.MissedPolicy != "" {
+				opts = append(opts, job.WithMissedPolicy(serviceCfg.MissedPolicy))
+			}
+			if serviceCfg.MaxBackfill > 0 {
+				opts = append(opts, job.WithMaxBackfill(serviceCfg.MaxBackfill))
+			}
+			if serviceCfg.HistoryLimit > 0 {
+				opts = append(opts, job.WithHistoryLimit(serviceCfg.HistoryLimit))
+			}
+			if serviceCfg.HistoryRetention > 0 {
+				opts = append(opts, job.WithHistoryRetention(serviceCfg.HistoryRetention))
+			}
+			if serviceCfg.MaxJobs > 0 {
+				opts = append(opts, job.WithMaxRetainedJobs(serviceCfg.MaxJobs))
+			}
+			opts = append(opts, job.WithCronDefaults(serviceCfg.CronDefaults))
+			if pctx.Logger != nil {
+				logger := pctx.Logger
+				opts = append(opts, job.WithOnPersistError(func(err error) {
+					logger.Warn("jobs: persist", "error", err)
+				}))
+			}
 			manager = job.NewManager(opts...)
+			for _, def := range serviceCfg.Jobs {
+				spec := job.Spec{
+					ID:           def.Name,
+					Schedule:     def.Schedule,
+					Timezone:     def.Timezone,
+					Jitter:       def.Jitter,
+					Singleton:    def.Singleton,
+					MissedPolicy: def.MissedPolicy,
+					MaxBackfill:  def.MaxBackfill,
+				}
+				if err := manager.Register(spec, func(context.Context) error { return nil }); err != nil {
+					return nil, fmt.Errorf("jobs: scheduler job %s: %w", def.Name, err)
+				}
+			}
 			p := &Plugin{manager: manager}
 			def := command.Definition{
 				Name:        "job",

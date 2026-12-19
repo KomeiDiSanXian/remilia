@@ -46,7 +46,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 | `broadcast` | `/broadcast <text>`；`groups_only`/`max_chats` | 向记录的活跃会话批量发送 | [`builtin/broadcast`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/broadcast) |
 | `subscription` | `/sub list\|check [name]`；`feeds[]`（`name`/`url`/`chat_id`/`group`/`interval`/`initial`） | 定时拉取 HTTP 源，内容变化时推送到会话 | [`builtin/subscription`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/subscription) |
 | `remind` | `/remind <duration> <text>`、`/remind list`、`/remind del <id>` | 持久化一次性提醒（scheduler + Emitter） | [`builtin/remind`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/remind) |
-| `jobs` | `/job list\|status <id>\|run <id>\|cancel <id>\|history <id>`；`jobs: {}` | 账号级 scheduler 与 `job.Manager` 检查/运维（cron、重试、链式、状态与历史） | [`builtin/jobs`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/jobs) |
+| `jobs` | `/job list\|status <id>\|run <id>\|cancel <id>\|history <id>`；`jobs: {}` | 账号级 scheduler 与 `job.Manager` 检查/运维（cron、重试、链式、持久化状态/历史、错过策略、cluster-singleton fencing；#431） | [`builtin/jobs`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/jobs) |
 | `stats` | `/stats`；`stats: {}` | 消息量日计数统计（每 30s 持久化） | [`builtin/stats`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/stats) |
 | `workflow` | `/workflow status\|report`；`version`/`dry_run`/`priority`/`dead_letter`/`limits`/`secrets`/`machines`/`exposed_commands`/`rules` | 声明式工作流规则引擎（#440）：event/command/timer/connector 触发器 + platform/chat/user/role/permission/state/time/rate/text/expression 条件 + reply/send/command/fsm/ai/http/state/egress 动作；白名单确定性模板/表达式、路径化严格校验、逐规则超时/动作预算/并发/递归护栏、审计与 Prometheus 指标、有界死信诊断、原子热重载与停用清理；`dry_run`/离线回放无副作用输出计划与状态差异；详见 [WORKFLOW.md](../04-operations/WORKFLOW.md) | [`builtin/workflow`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/workflow) |
 
@@ -75,7 +75,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 
 ## 与 v1 内置插件的对应关系
 
-- `scheduler` / `job`：v2 有 `scheduler` 包（Every/After/Cron）与 `job.Manager`（超时、重试、退避、链式、状态/历史），由 `jobs` 插件暴露管理命令。
+- `scheduler` / `job`：v2 有 `scheduler` 包（Every/After/Cron，支持 IANA 时区、可选秒、描述符、jitter、missed policy、持久化与 lease epoch fencing）与 `job.Manager`（超时、重试、退避、链式、有界持久历史/状态），由 `jobs` 插件暴露管理命令；配置与运维见 [持久化调度器与作业](../04-operations/SCHEDULER.md)。
 - `cooldown`：由 `middleware.Cooldown` 提供库能力，没有独立插件；`customcommands`/`autoresponder` 也有按规则冷却。
 - `ratelimit`：已实现（`/rl`）；`logviewer` 的检索能力由 `auditlog` 的 `/logs recent|search|user|action|stats|export` 提供，`/logs [n]` 仍查看进程日志。
 - `messagelog`：已支持 JSONL/SQLite、查询、统计、附件元数据与保留；v1 messagelog 历史可通过 `remilia-import -types messagelog` 导入（#453）；在线出站记录仍不在范围内（v1 导入的历史出站记录保留 `direction=out`）。

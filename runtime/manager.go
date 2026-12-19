@@ -329,13 +329,17 @@ func (m *AccountManager) startOne(ctx context.Context, account identity.AccountR
 			_ = m.cfg.Leases.Release(ctx, l)
 			return fmt.Errorf("runtime: create %s: %w", account.Key(), err)
 		}
+		// 新建 runtime 在 Prepare（插件 Setup 注册调度/作业）前就设置租约，
+		// 使注册与后续执行共享同一 owner/epoch fencing 视图（#431）。
+		rt.SetLease(l.Owner, l.Epoch)
 		if err := rt.Prepare(ctx); err != nil {
 			_ = rt.Stop(context.Background())
 			_ = m.cfg.Leases.Release(ctx, l)
 			return fmt.Errorf("runtime: prepare %s: %w", account.Key(), err)
 		}
+	} else {
+		rt.SetLease(l.Owner, l.Epoch)
 	}
-	rt.SetEpoch(l.Epoch)
 	if err := rt.Start(ctx); err != nil {
 		_ = rt.Stop(context.Background())
 		_ = m.cfg.Leases.Release(ctx, l)
@@ -413,6 +417,7 @@ func (m *AccountManager) failAccount(key string, entry *accountEntry, cause erro
 	if m.cfg.OnError != nil {
 		m.cfg.OnError(fmt.Errorf("runtime: lease lost for %s: %w", key, cause))
 	}
+	entry.rt.RevokeOwnership()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = entry.rt.Stop(ctx)
@@ -573,6 +578,7 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		res.Error = releaseErr.Error()
 	}
 
+	rt.RevokeOwnership()
 	stopErr := rt.Stop(releaseCtx)
 	m.mu.Lock()
 	entry.phase = DrainPhaseStopped

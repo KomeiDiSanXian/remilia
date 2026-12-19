@@ -98,7 +98,7 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 ## 5. 状态与身份
 
 - `state.Store`：`Get/Put/CAS/Delete/List`，按 `namespace/key` 隔离，支持 TTL/CAS；`state.Scoped` 做账号/租户 namespace 隔离。
-- 单机推荐 `sqlite`；小状态可用 `file`（写放大，`state.max_entries` 限制单 namespace）；HA 用 `redis`（node 模式强制 Redis）。FSM 会话、scheduler/job、permission/ACL、interaction token、插件状态、AI 知识库、auditlog/messagelog 元数据都走 state 或专用持久化。
+- 单机推荐 `sqlite`；小状态可用 `file`（写放大，`state.max_entries` 限制单 namespace）；HA 用 `redis`（node 模式强制 Redis）。FSM 会话、scheduler/job（`scheduler`/`jobs` namespace，版本化 JSON 记录、CAS claim 与 epoch fencing，历史/claim/作业数量有界，#431）、permission/ACL、interaction token、插件状态、AI 知识库、auditlog/messagelog 元数据都走 state 或专用持久化。
 - `identity`：默认按账号 + 平台 UID 识别。启用 `identity.enabled` 后使用租户级 `Graph`（`User` + `Link`，CAS 写、唯一反向索引）；`/link` 关联码仅在私聊签发/兑换、单次使用、带 TTL，`bind` 是唯一显式合并入口，`erase` 撤销未使用关联码；permission/moderation 通过租户共享存储按主体 ID 共享角色/警告，unlink 不删除平台本地状态；`ResolveUser` 供上层按主体解析。
 
 ## 6. 插件宿主、WASM 与供应链

@@ -23,6 +23,8 @@ const (
 	// 后从 Context.Services[ServiceInteractions] 取得。未启用该插件时引擎的
 	// OnInteraction 返回 engine.ErrInteractionServiceMissing。
 	ServiceInteractions = "interactions"
+	// ServiceScheduler 是调度器默认配置与声明式作业定义（scheduler.ServiceConfig，#431）。
+	ServiceScheduler = "scheduler"
 )
 
 // VersionInfo 是运行期版本信息，由分发版入口注入到

@@ -236,6 +236,15 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		return nil, err
 	}
 
+	schedSettings, err := cfg.Scheduler.Settings()
+	if err != nil {
+		_ = closeState()
+		_ = closeDLQ()
+		_ = closeDedup()
+		_ = closeSpool()
+		return nil, err
+	}
+	fence := runtime.NewLeaseFence()
 	primitives := clock.Normalize(deps.Primitives)
 	eng := engine.New()
 	eng.SetPrimitives(primitives)
@@ -243,6 +252,19 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	fsmMgr.SetClock(primitives.Now)
 	sched := scheduler.New(
 		scheduler.WithPrimitives(primitives),
+		scheduler.WithState(st),
+		scheduler.WithNamespace("scheduler"),
+		scheduler.WithOwnership(fence),
+		scheduler.WithMissedPolicy(schedSettings.MissedPolicy),
+		scheduler.WithMaxBackfill(schedSettings.MaxBackfill),
+		scheduler.WithHistoryLimit(schedSettings.HistoryLimit),
+		scheduler.WithHistoryRetention(schedSettings.HistoryRetention),
+		scheduler.WithMaxRetainedJobs(schedSettings.MaxJobs),
+		scheduler.WithClaimRetention(schedSettings.ClaimRetention),
+		scheduler.WithCronDefaults(schedSettings.CronDefaults),
+		scheduler.WithPersistError(func(err error) {
+			log.Printf("[scheduler %s] persist: %v", account.Key(), err)
+		}),
 		scheduler.WithOnError(func(name string, err error) {
 			log.Printf("[scheduler %s] %s: %v", account.Key(), name, err)
 		}),
@@ -253,6 +275,8 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		lazy = &lazyEmitter{}
 		emitter = lazy
 	}
+	services := accountServices(source, deps)
+	services[plugin.ServiceScheduler] = schedSettings
 	host, err := newPluginHost(plugin.HostConfig{
 		Scope:      plugin.ScopeAccount,
 		Account:    &account,
@@ -266,7 +290,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		I18n:       deps.I18n,
 		Logs:       deps.Logs,
 		Config:     cfg.Plugins,
-		Services:   accountServices(source, deps),
+		Services:   services,
 		Disabled:   cfg.DisabledPlugins(),
 		Logger:     deps.Logger,
 		Primitives: primitives,
@@ -423,6 +447,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		},
 		Primitives:    primitives,
 		EventDispatch: eventDispatchFunc(deps.EventDispatcher),
+		Fence:         fence,
 		OnError:       func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
@@ -990,7 +1015,11 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 	eng.SetPrimitives(primitives)
 	fsmMgr := fsm.New(st)
 	fsmMgr.SetClock(primitives.Now)
-	sched := scheduler.New(scheduler.WithPrimitives(primitives))
+	schedOpts := []scheduler.Option{scheduler.WithPrimitives(primitives)}
+	if schedSettings, err := cfg.Scheduler.Settings(); err == nil {
+		schedOpts = append(schedOpts, scheduler.WithCronDefaults(schedSettings.CronDefaults))
+	}
+	sched := scheduler.New(schedOpts...)
 	host, err := newPluginHost(plugin.HostConfig{
 		Scope:      plugin.ScopeAccount,
 		Account:    &account,

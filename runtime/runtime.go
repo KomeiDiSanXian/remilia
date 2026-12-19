@@ -133,6 +133,9 @@ type Config struct {
 	EventDispatch func(ctx context.Context, ev event.Event, emitter effect.Emitter) error
 	// Primitives 是可注入的时间/随机/ID 原语（#441）；零值使用真实实现。
 	Primitives clock.Source
+	// Fence 是可选的 lease fencing 视图（#431）；与 scheduler.WithOwnership
+	// 共享同一实例，Runtime 在拿到/失去租约时更新它。
+	Fence *LeaseFence
 
 	OnError func(error)
 }
@@ -251,6 +254,7 @@ type Runtime struct {
 	dispatchWG   sync.WaitGroup
 	wg           sync.WaitGroup
 	epoch        atomic.Uint64
+	fence        *LeaseFence
 	ingested     atomic.Uint64
 	dispatched   atomic.Uint64
 	handled      atomic.Uint64
@@ -356,9 +360,31 @@ func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 	if ackTimeoutCtx == nil {
 		ackTimeoutCtx = context.WithTimeout
 	}
-	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg), ackTimeoutCtx: ackTimeoutCtx}
+	fence := cfg.Fence
+	if fence == nil {
+		fence = NewLeaseFence()
+		fence.SetLease("local", cfg.Epoch)
+	}
+	r := &Runtime{cfg: cfg, acker: resolveInteractionAcker(cfg), ackTimeoutCtx: ackTimeoutCtx, fence: fence}
 	r.epoch.Store(cfg.Epoch)
 	return r, nil
+}
+
+// Fence 返回本运行时的 lease fencing 视图。
+func (r *Runtime) Fence() *LeaseFence {
+	if r == nil {
+		return nil
+	}
+	return r.fence
+}
+
+// RevokeOwnership 在 lease 丢失/self-fence/drain 后立即撤销所有权视图，
+// 使调度器/作业管理器的迟到提交被 epoch fencing 拒绝（#431）。
+func (r *Runtime) RevokeOwnership() {
+	if r == nil || r.fence == nil {
+		return
+	}
+	r.fence.SetOwned(false)
 }
 
 // resolveInteractionAcker 返回交互平台 ACK 的实现。
@@ -386,8 +412,19 @@ func (r *Runtime) Account() identity.AccountRef { return r.cfg.Account }
 // SetEpoch 在 Start 之前设置当前 lease fencing epoch。
 func (r *Runtime) SetEpoch(epoch uint64) {
 	r.epoch.Store(epoch)
+	if r.fence != nil {
+		r.fence.SetEpoch(epoch)
+	}
 	if s, ok := r.cfg.Outbox.(effect.EpochSetter); ok {
 		s.SetEpoch(epoch)
+	}
+}
+
+// SetLease 在获取/接管账号租约后设置 owner/epoch 并把所有权标记为有效。
+func (r *Runtime) SetLease(owner string, epoch uint64) {
+	r.SetEpoch(epoch)
+	if r.fence != nil {
+		r.fence.SetLease(owner, epoch)
 	}
 }
 
@@ -902,6 +939,7 @@ func (r *Runtime) cleanupStart() {
 	r.stopping = false
 	r.phase = ""
 	r.mu.Unlock()
+	r.RevokeOwnership()
 }
 
 func (r *Runtime) replayEnabled() bool {
@@ -1073,6 +1111,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.active = false
 	r.phase = DrainPhaseStopped
 	r.mu.Unlock()
+	r.RevokeOwnership()
 	return closeErr
 }
 

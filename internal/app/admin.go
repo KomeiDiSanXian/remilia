@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/job"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 )
@@ -110,6 +112,33 @@ func (a *Admin) JobAction(ctx context.Context, ref control.JobRef, action contro
 	return handle.JobAction(ctx, ref.Job, action)
 }
 
+// Jobs 实现 control.Config.JobList。
+func (a *Admin) Jobs(ctx context.Context, account identity.AccountRef) ([]control.JobState, error) {
+	handle, ok := a.Handle(account)
+	if !ok {
+		return nil, control.NotFoundf("account %s is not running on this node", account.Key())
+	}
+	return handle.Jobs(ctx, account)
+}
+
+// JobStatus 实现 control.Config.JobStatus。
+func (a *Admin) JobStatus(ctx context.Context, ref control.JobRef) (control.JobState, error) {
+	handle, ok := a.Handle(ref.Account)
+	if !ok {
+		return control.JobState{}, control.NotFoundf("account %s is not running on this node", ref.Account.Key())
+	}
+	return handle.JobStatus(ctx, ref)
+}
+
+// JobHistory 实现 control.Config.JobHistory。
+func (a *Admin) JobHistory(ctx context.Context, ref control.JobRef, limit int) ([]control.JobRecord, error) {
+	handle, ok := a.Handle(ref.Account)
+	if !ok {
+		return nil, control.NotFoundf("account %s is not running on this node", ref.Account.Key())
+	}
+	return handle.JobHistory(ctx, ref, limit)
+}
+
 // PluginAction 执行插件 reload/enable/disable 并返回操作后的状态。
 func (h *AccountAdmin) PluginAction(ctx context.Context, action control.PluginAction, name string) (control.PluginState, error) {
 	if h == nil || h.Host == nil {
@@ -169,9 +198,58 @@ func (h *AccountAdmin) CancelFSM(ctx context.Context, ref control.FSMRef) error 
 	return nil
 }
 
-// JobAction 手动运行或取消一个账号级任务。
+// jobManager 返回账号 jobs 插件暴露的后台作业管理器（未加载时为 nil）。
+func (h *AccountAdmin) jobManager() *job.Manager {
+	if h == nil || h.Host == nil {
+		return nil
+	}
+	inst, ok := h.Host.Get("jobs")
+	if !ok {
+		return nil
+	}
+	provider, ok := inst.(interface{ Manager() *job.Manager })
+	if !ok {
+		return nil
+	}
+	return provider.Manager()
+}
+
+// JobAction 手动运行或取消一个账号级任务（先查找 job.Manager，再查找 scheduler）。
 func (h *AccountAdmin) JobAction(ctx context.Context, name string, action control.JobAction) (control.JobState, error) {
-	if h == nil || h.Scheduler == nil {
+	if h == nil {
+		return control.JobState{}, control.Internalf("account admin is not available")
+	}
+	if mgr := h.jobManager(); mgr != nil {
+		if _, ok := mgr.Status(name); ok {
+			switch action {
+			case control.JobRun:
+				if err := mgr.Run(ctx, name); err != nil {
+					switch {
+					case errors.Is(err, job.ErrOverlap):
+						return control.JobState{}, control.Conflictf("job %q is already running", name)
+					case errors.Is(err, job.ErrNotFound):
+						return control.JobState{}, control.NotFoundf("unknown job %q", name)
+					case errors.Is(err, job.ErrCanceled):
+						return control.JobState{}, control.Conflictf("job %q is canceled", name)
+					case errors.Is(err, job.ErrNotOwner), errors.Is(err, job.ErrStaleOwner):
+						return control.JobState{}, control.Conflictf("run job %q: %v", name, err)
+					default:
+						return control.JobState{}, control.Internalf("run job %q: %v", name, err)
+					}
+				}
+			case control.JobCancel:
+				mgr.Cancel(name)
+			default:
+				return control.JobState{}, control.Invalidf("unsupported job action %q", action)
+			}
+			st, ok := mgr.Status(name)
+			if !ok {
+				return control.JobState{}, control.NotFoundf("unknown job %q", name)
+			}
+			return managerJobState(st), nil
+		}
+	}
+	if h.Scheduler == nil {
 		return control.JobState{}, control.Internalf("scheduler is not available")
 	}
 	if _, ok := h.Scheduler.Status(name); !ok {
@@ -185,6 +263,8 @@ func (h *AccountAdmin) JobAction(ctx context.Context, name string, action contro
 				return control.JobState{}, control.Conflictf("job %q is already running", name)
 			case errors.Is(err, scheduler.ErrJobNotFound):
 				return control.JobState{}, control.NotFoundf("unknown scheduler job %q", name)
+			case errors.Is(err, scheduler.ErrNotOwner), errors.Is(err, scheduler.ErrStaleOwner):
+				return control.JobState{}, control.Conflictf("run job %q: %v", name, err)
 			default:
 				return control.JobState{}, control.Internalf("run job %q: %v", name, err)
 			}
@@ -199,6 +279,133 @@ func (h *AccountAdmin) JobAction(ctx context.Context, name string, action contro
 		return control.JobState{}, control.NotFoundf("unknown scheduler job %q", name)
 	}
 	return jobState(status), nil
+}
+
+// Jobs 返回账号 scheduler 与 job.Manager 的任务状态（含持久化记录，按名称排序）。
+func (h *AccountAdmin) Jobs(_ context.Context, _ identity.AccountRef) ([]control.JobState, error) {
+	if h == nil {
+		return nil, control.Internalf("account admin is not available")
+	}
+	seen := make(map[string]bool)
+	out := make([]control.JobState, 0)
+	if mgr := h.jobManager(); mgr != nil {
+		for _, st := range mgr.List() {
+			seen[st.ID] = true
+			out = append(out, managerJobState(st))
+		}
+	}
+	if h.Scheduler != nil {
+		for _, st := range h.Scheduler.Statuses() {
+			if seen[st.Name] {
+				continue
+			}
+			seen[st.Name] = true
+			out = append(out, jobState(st))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// JobStatus 返回单个任务状态（优先 job.Manager）。
+func (h *AccountAdmin) JobStatus(_ context.Context, ref control.JobRef) (control.JobState, error) {
+	if h == nil {
+		return control.JobState{}, control.Internalf("account admin is not available")
+	}
+	if mgr := h.jobManager(); mgr != nil {
+		if st, ok := mgr.Status(ref.Job); ok {
+			return managerJobState(st), nil
+		}
+	}
+	if h.Scheduler != nil {
+		if st, ok := h.Scheduler.Status(ref.Job); ok {
+			return jobState(st), nil
+		}
+	}
+	return control.JobState{}, control.NotFoundf("unknown job %q", ref.Job)
+}
+
+// JobHistory 返回任务历史的最近 limit 条（受存储 retention 上界约束）。
+func (h *AccountAdmin) JobHistory(_ context.Context, ref control.JobRef, limit int) ([]control.JobRecord, error) {
+	if limit <= 0 {
+		limit = control.DefaultJobHistoryLimit
+	}
+	if limit > control.MaxJobHistoryLimit {
+		limit = control.MaxJobHistoryLimit
+	}
+	if h == nil {
+		return nil, control.Internalf("account admin is not available")
+	}
+	if mgr := h.jobManager(); mgr != nil {
+		if _, ok := mgr.Status(ref.Job); ok {
+			records, _ := mgr.History(ref.Job, limit)
+			out := make([]control.JobRecord, 0, len(records))
+			for _, r := range records {
+				out = append(out, control.JobRecord{
+					Run: r.Run, Start: r.Start, End: r.End, ScheduledAt: r.ScheduledAt,
+					Duration: r.Duration, Attempts: r.Attempts, Success: r.Success,
+					Skipped: r.Skipped, Interrupted: r.Interrupted, Error: r.Error,
+				})
+			}
+			return out, nil
+		}
+	}
+	if h.Scheduler != nil {
+		if _, ok := h.Scheduler.Status(ref.Job); ok {
+			records, _ := h.Scheduler.History(ref.Job, limit)
+			out := make([]control.JobRecord, 0, len(records))
+			for _, r := range records {
+				out = append(out, control.JobRecord{
+					Start: r.Start, End: r.End, ScheduledAt: r.Scheduled,
+					Duration: r.Duration, Success: r.Success, Skipped: r.Skipped, Error: r.Error,
+				})
+			}
+			return out, nil
+		}
+	}
+	return nil, control.NotFoundf("unknown job %q", ref.Job)
+}
+
+// JobMetrics 汇总本节点账号的 scheduler/job 指标（#431）。
+func (a *Admin) JobMetrics() []control.JobMetric {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	handles := make([]*AccountAdmin, 0, len(a.accounts))
+	for _, h := range a.accounts {
+		handles = append(handles, h)
+	}
+	a.mu.RUnlock()
+	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
+	out := make([]control.JobMetric, 0, len(handles)*2)
+	for _, h := range handles {
+		if h.Scheduler != nil {
+			s := h.Scheduler.Stats()
+			out = append(out, control.JobMetric{
+				Account: h.Account,
+				Source:  "scheduler",
+				Stats: control.JobMetricStats{
+					Scheduled: s.Scheduled, Runs: s.Runs, Failures: s.Failures, Retries: s.Retries,
+					Missed: s.Missed, LeaderSkips: s.LeaderSkips, RetentionCleanup: s.RetentionCleanup,
+					Corrupt: s.Corrupt, StaleCommits: s.StaleCommits,
+				},
+			})
+		}
+		if mgr := h.jobManager(); mgr != nil {
+			s := mgr.Stats()
+			out = append(out, control.JobMetric{
+				Account: h.Account,
+				Source:  "job",
+				Stats: control.JobMetricStats{
+					Scheduled: s.Scheduled, Runs: s.Runs, Failures: s.Failures, Retries: s.Retries,
+					Missed: s.Missed, LeaderSkips: s.LeaderSkips, RetentionCleanup: s.RetentionCleanup,
+					Corrupt: s.Corrupt, StaleCommits: s.StaleCommits,
+				},
+			})
+		}
+	}
+	return out
 }
 
 func (h *AccountAdmin) manifest(name string) (plugin.Manifest, bool) {
@@ -221,15 +428,52 @@ func pluginError(name string, action control.PluginAction, err error) error {
 
 func jobState(status scheduler.JobStatus) control.JobState {
 	return control.JobState{
-		Name:      status.Name,
-		Kind:      status.Kind,
-		Schedule:  status.Schedule,
-		Next:      status.Next,
-		Running:   status.Running,
-		Removed:   status.Removed,
-		Canceled:  status.Canceled,
-		Runs:      status.Runs,
-		Failures:  status.Failures,
-		LastError: status.LastError,
+		Name:         status.Name,
+		Kind:         status.Kind,
+		Schedule:     status.Schedule,
+		Timezone:     status.Timezone,
+		Jitter:       status.Jitter,
+		Singleton:    status.Singleton,
+		MissedPolicy: string(status.MissedPolicy),
+		Next:         status.Next,
+		Running:      status.Running,
+		Removed:      status.Removed,
+		Canceled:     status.Canceled,
+		Runs:         status.Runs,
+		Failures:     status.Failures,
+		Skips:        status.Skips,
+		HasRun:       status.HasRun,
+		LastSuccess:  status.LastSuccess,
+		LastStart:    status.LastStart,
+		LastEnd:      status.LastEnd,
+		LastDuration: status.LastDuration,
+		LastError:    status.LastError,
+	}
+}
+
+func managerJobState(st job.Status) control.JobState {
+	return control.JobState{
+		Name:         st.ID,
+		Kind:         "job",
+		Schedule:     st.Schedule,
+		Timezone:     st.Timezone,
+		Jitter:       st.Jitter,
+		Singleton:    st.Singleton,
+		MissedPolicy: string(st.MissedPolicy),
+		MaxBackfill:  st.MaxBackfill,
+		State:        string(st.State),
+		Next:         st.Next,
+		Running:      st.Running,
+		Canceled:     st.State == job.StateCanceled,
+		Attempts:     st.Attempts,
+		Runs:         st.Runs,
+		Failures:     st.Failures,
+		Skips:        st.Skips,
+		HasRun:       st.HasRun,
+		LastSuccess:  st.LastSuccess,
+		LastStart:    st.LastStart,
+		LastEnd:      st.LastEnd,
+		LastDuration: st.LastDuration,
+		LastError:    st.LastError,
 	}
 }

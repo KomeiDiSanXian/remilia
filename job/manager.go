@@ -23,6 +23,10 @@ type entry struct {
 	running  bool
 	attempts int
 	seq      int64
+	next     time.Time
+
+	orphan       bool
+	persistedRaw []byte
 
 	runs         int64
 	failures     int64
@@ -58,6 +62,9 @@ type Manager struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	wg         sync.WaitGroup
+
+	dur     *jobDurableState
+	metrics jobMetrics
 }
 
 // NewManager 创建 Manager。
@@ -67,6 +74,7 @@ func NewManager(opts ...Option) *Manager {
 		historyLimit: defaultHistoryLimit,
 		now:          time.Now,
 		sleep:        sleepContext,
+		dur:          newJobDurableState(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -90,14 +98,24 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 	}
 	spec.Chain = append([]string(nil), spec.Chain...)
 
+	cronOpts := m.effectiveCronOptions(spec)
 	if spec.Schedule != "" {
-		parsed, err := scheduler.ParseCron(spec.Schedule)
+		parsed, err := scheduler.ParseCronWithOptions(spec.Schedule, cronOpts)
 		if err != nil {
 			return fmt.Errorf("job %s: %w", spec.ID, err)
 		}
 		if parsed.Next(m.now()).IsZero() {
 			return fmt.Errorf("job %s: cron %q never fires", spec.ID, spec.Schedule)
 		}
+	} else if cronOpts.Timezone != "" || cronOpts.Jitter > 0 {
+		// 即使没有 schedule，也校验显式时区/jitter 配置，避免启动后静默忽略。
+		if _, err := scheduler.ParseCronWithOptions("* * * * *", cronOpts); err != nil {
+			return fmt.Errorf("job %s: %w", spec.ID, err)
+		}
+	}
+	persisted, raw, loadErr := m.loadPersistedJob(spec.ID)
+	if loadErr != nil {
+		persisted, raw = nil, nil
 	}
 
 	m.mu.Lock()
@@ -106,6 +124,11 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 		return ErrStopped
 	}
 	previous, exists := m.entries[spec.ID]
+	if exists && previous.orphan && previous.fn == nil {
+		// 持久化占位记录（无回调）允许被插件重新注册的回调替换。
+		exists = false
+		previous = nil
+	}
 	if exists && previous.state != StateCanceled {
 		return fmt.Errorf("%w: %s", ErrAlreadyRegistered, spec.ID)
 	}
@@ -115,11 +138,29 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 		return fmt.Errorf("%w: %s: canceled run still active", ErrOverlap, spec.ID)
 	}
 	e := &entry{spec: spec, fn: fn, state: StatePending}
+	if persisted != nil {
+		m.applyPersistedLocked(e, *persisted, raw)
+		e.spec = clampSpec(spec)
+		_ = m.reconcileLoadedLocked(e, *persisted, raw)
+	}
 	m.entries[spec.ID] = e
 	if !exists {
 		m.order = append(m.order, spec.ID)
 	}
-	if m.started && spec.Schedule != "" {
+	if m.durableEnabled() {
+		if err := m.persistRegistrationLocked(e, persisted != nil); err != nil {
+			if previous != nil {
+				m.entries[spec.ID] = previous
+			} else {
+				delete(m.entries, spec.ID)
+				m.order = removeString(m.order, spec.ID)
+			}
+			m.reportPersistError(err)
+			return err
+		}
+	}
+	m.metrics.scheduled.Add(1)
+	if m.started && spec.Schedule != "" && e.state != StateCanceled {
 		if err := m.addCronLocked(e); err != nil {
 			if previous != nil {
 				m.entries[spec.ID] = previous
@@ -130,7 +171,29 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 			return err
 		}
 	}
+	if m.durableEnabled() && persisted == nil {
+		m.cleanupRetentionLocked()
+	}
 	return nil
+}
+
+func clampSpec(spec Spec) Spec {
+	out := spec
+	out.Chain = append([]string(nil), spec.Chain...)
+	return out
+}
+
+func (m *Manager) effectiveCronOptions(spec Spec) scheduler.CronOptions {
+	opts := scheduler.CronOptions{Timezone: spec.Timezone, Jitter: spec.Jitter}
+	if m.dur != nil {
+		if opts.Timezone == "" {
+			opts.Timezone = m.dur.cronDefaults.Timezone
+		}
+		if opts.Jitter == 0 {
+			opts.Jitter = m.dur.cronDefaults.Jitter
+		}
+	}
+	return opts
 }
 
 // Start 启动 Manager：把已注册的 cron 作业挂到 scheduler。
@@ -145,10 +208,11 @@ func (m *Manager) Start() error {
 	if m.started {
 		return errors.New("job: manager already started")
 	}
+	m.loadAllPersistedLocked()
 	var scheduled []*entry
 	for _, id := range m.order {
 		e := m.entries[id]
-		if e == nil || e.state == StateCanceled || e.spec.Schedule == "" {
+		if e == nil || e.orphan || e.fn == nil || e.state == StateCanceled || e.spec.Schedule == "" {
 			continue
 		}
 		scheduled = append(scheduled, e)
@@ -246,8 +310,13 @@ func (m *Manager) runPath(ctx context.Context, id string, path map[string]bool) 
 	}
 
 	m.mu.Lock()
+	m.loadAllPersistedLocked()
 	e := m.entries[id]
 	if e == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	if e.orphan || e.fn == nil {
 		m.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
@@ -259,6 +328,13 @@ func (m *Manager) runPath(ctx context.Context, id string, path map[string]bool) 
 		m.mu.Unlock()
 		return ErrStopped
 	}
+	if e.spec.Singleton {
+		if owned, _, _ := m.ownedNow(); !owned {
+			m.metrics.leaderSkips.Add(1)
+			m.mu.Unlock()
+			return fmt.Errorf("%w: %s", ErrNotOwner, id)
+		}
+	}
 	if e.running {
 		now := m.now()
 		e.skips++
@@ -269,14 +345,25 @@ func (m *Manager) runPath(ctx context.Context, id string, path map[string]bool) 
 			Skipped: true,
 			Error:   ErrOverlap.Error(),
 		})
+		if m.durableEnabled() {
+			if err := m.persistJobLocked(e, "", 0); err != nil {
+				m.reportPersistError(err)
+			}
+		}
 		m.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrOverlap, id)
 	}
 
+	previousState := e.state
 	e.running = true
 	e.state = StateRunning
 	e.seq++
 	seq := e.seq
+	runOwner, runEpoch := "", uint64(0)
+	if m.dur != nil && m.dur.ownership != nil {
+		runOwner = m.dur.ownership.Owner()
+		runEpoch = m.dur.ownership.Epoch()
+	}
 	parent := m.baseCtx
 	if parent == nil {
 		parent = context.Background()
@@ -285,6 +372,18 @@ func (m *Manager) runPath(ctx context.Context, id string, path map[string]bool) 
 	stopCaller := context.AfterFunc(ctx, cancel)
 	e.cancel = cancel
 	e.lastStart = m.now()
+	if m.durableEnabled() {
+		if err := m.persistJobLocked(e, runOwner, runEpoch); err != nil {
+			stopCaller()
+			cancel()
+			e.running = false
+			e.state = previousState
+			e.cancel = nil
+			m.reportPersistError(err)
+			m.mu.Unlock()
+			return err
+		}
+	}
 	m.wg.Add(1)
 	m.mu.Unlock()
 
@@ -307,8 +406,8 @@ func (m *Manager) runPath(ctx context.Context, id string, path map[string]bool) 
 			}
 		}
 	}
-	m.finishRun(e, seq, lastErr, attempts)
-	return lastErr
+	commitErr := m.finishRun(e, seq, lastErr, attempts, runOwner, runEpoch)
+	return errors.Join(lastErr, commitErr)
 }
 
 func (m *Manager) executeAttempts(ctx context.Context, e *entry) (error, int) {
@@ -334,6 +433,7 @@ func (m *Manager) executeAttempts(ctx context.Context, e *entry) (error, int) {
 		if attempt == maxAttempts {
 			break
 		}
+		m.metrics.retries.Add(1)
 		delay := retryDelay(e.spec.Retry, attempt)
 		if delay <= 0 {
 			continue
@@ -345,7 +445,7 @@ func (m *Manager) executeAttempts(ctx context.Context, e *entry) (error, int) {
 	return lastErr, attempts
 }
 
-func (m *Manager) finishRun(e *entry, seq int64, runErr error, attempts int) {
+func (m *Manager) finishRun(e *entry, seq int64, runErr error, attempts int, runOwner string, runEpoch uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e.running = false
@@ -355,9 +455,11 @@ func (m *Manager) finishRun(e *entry, seq int64, runErr error, attempts int) {
 	e.lastDuration = max(e.lastEnd.Sub(e.lastStart), 0)
 	e.hasRun = true
 	e.runs++
+	m.metrics.runs.Add(1)
 	e.lastSuccess = runErr == nil
 	if runErr != nil {
 		e.failures++
+		m.metrics.failures.Add(1)
 		e.lastError = runErr.Error()
 	} else {
 		e.lastError = ""
@@ -383,6 +485,13 @@ func (m *Manager) finishRun(e *entry, seq int64, runErr error, attempts int) {
 		Success:  runErr == nil,
 		Error:    errText,
 	})
+	if m.durableEnabled() {
+		if err := m.persistJobLocked(e, runOwner, runEpoch); err != nil {
+			m.reportPersistError(err)
+			return err
+		}
+	}
+	return nil
 }
 
 // Cancel 取消作业：停止在途执行、移除 cron 注册，并拒绝后续 Run。
@@ -390,6 +499,7 @@ func (m *Manager) finishRun(e *entry, seq int64, runErr error, attempts int) {
 // 返回 true 表示本次调用改变了作业状态；不存在或已取消返回 false。
 func (m *Manager) Cancel(id string) bool {
 	m.mu.Lock()
+	m.loadAllPersistedLocked()
 	e := m.entries[id]
 	if e == nil || e.state == StateCanceled {
 		m.mu.Unlock()
@@ -400,6 +510,11 @@ func (m *Manager) Cancel(id string) bool {
 	if e.cronAdded && m.scheduler != nil {
 		m.scheduler.Remove(schedulerName(id))
 		e.cronAdded = false
+	}
+	if m.durableEnabled() {
+		if err := m.persistJobLocked(e, "", 0); err != nil {
+			m.reportPersistError(err)
+		}
 	}
 	m.mu.Unlock()
 	if cancel != nil {
@@ -412,6 +527,7 @@ func (m *Manager) Cancel(id string) bool {
 func (m *Manager) Status(id string) (Status, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.loadAllPersistedLocked()
 	e := m.entries[id]
 	if e == nil {
 		return Status{}, false
@@ -422,6 +538,7 @@ func (m *Manager) Status(id string) (Status, bool) {
 // List 返回所有作业状态快照（按注册顺序）。
 func (m *Manager) List() []Status {
 	m.mu.Lock()
+	m.loadAllPersistedLocked()
 	out := make([]Status, 0, len(m.order))
 	for _, id := range m.order {
 		e := m.entries[id]
@@ -435,9 +552,42 @@ func (m *Manager) List() []Status {
 }
 
 func (m *Manager) statusLocked(e *entry) Status {
-	st := Status{
+	missedPolicy := e.spec.MissedPolicy
+	if missedPolicy == "" && m.dur != nil {
+		missedPolicy = m.dur.missedPolicy
+	}
+	maxBackfill := e.spec.MaxBackfill
+	if maxBackfill <= 0 && m.dur != nil {
+		maxBackfill = m.dur.maxBackfill
+	}
+	next := e.next
+	if e.spec.Schedule != "" && e.fn != nil {
+		if provider, ok := m.scheduler.(interface {
+			Next(string) (time.Time, bool)
+		}); ok {
+			if n, ok := provider.Next(schedulerName(e.spec.ID)); ok {
+				next = n
+			}
+		}
+	}
+	if !next.Equal(e.next) {
+		e.next = next
+		if m.durableEnabled() {
+			if owned, _, _ := m.ownedNow(); owned {
+				if err := m.persistJobLocked(e, "", 0); err != nil {
+					m.reportPersistError(err)
+				}
+			}
+		}
+	}
+	return Status{
 		ID:           e.spec.ID,
 		Schedule:     e.spec.Schedule,
+		Timezone:     e.spec.Timezone,
+		Jitter:       e.spec.Jitter,
+		Singleton:    e.spec.Singleton,
+		MissedPolicy: missedPolicy,
+		MaxBackfill:  maxBackfill,
 		Chain:        append([]string(nil), e.spec.Chain...),
 		State:        e.state,
 		Running:      e.running,
@@ -451,21 +601,15 @@ func (m *Manager) statusLocked(e *entry) Status {
 		LastEnd:      e.lastEnd,
 		LastDuration: e.lastDuration,
 		LastError:    e.lastError,
+		Next:         next,
 	}
-	if e.spec.Schedule != "" {
-		if provider, ok := m.scheduler.(interface {
-			Next(string) (time.Time, bool)
-		}); ok {
-			st.Next, _ = provider.Next(schedulerName(e.spec.ID))
-		}
-	}
-	return st
 }
 
 // History 返回作业最近的执行记录（按时间正序，最多 limit 条；limit <= 0 返回全部）。
 func (m *Manager) History(id string, limit int) ([]Record, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.loadAllPersistedLocked()
 	e := m.entries[id]
 	if e == nil {
 		return nil, false
@@ -487,30 +631,53 @@ func (m *Manager) addCronLocked(e *entry) error {
 		return errors.New("job: scheduler is required for jobs with a cron schedule")
 	}
 	id := e.spec.ID
-	err := m.scheduler.AddCron(schedulerName(id), e.spec.Schedule, func(ctx context.Context) error {
+	fn := func(ctx context.Context) error {
 		err := m.runPath(ctx, id, nil)
-		if errors.Is(err, ErrOverlap) || errors.Is(err, ErrCanceled) || errors.Is(err, ErrStopped) {
+		if errors.Is(err, ErrOverlap) || errors.Is(err, ErrCanceled) || errors.Is(err, ErrStopped) || errors.Is(err, ErrNotOwner) {
 			return nil
 		}
 		return err
-	})
+	}
+	cronOpts := scheduler.CronJobOptions{
+		CronOptions: m.effectiveCronOptions(e.spec),
+		Singleton:   e.spec.Singleton,
+		MaxBackfill: e.spec.MaxBackfill,
+	}
+	if e.spec.MissedPolicy != "" {
+		cronOpts.MissedPolicy = e.spec.MissedPolicy
+	} else if m.dur != nil {
+		cronOpts.MissedPolicy = m.dur.missedPolicy
+	}
+	var err error
+	if extended, ok := m.scheduler.(interface {
+		AddCronWithOptions(name, expr string, opts scheduler.CronJobOptions, fn func(context.Context) error) error
+	}); ok {
+		err = extended.AddCronWithOptions(schedulerName(id), e.spec.Schedule, cronOpts, fn)
+	} else {
+		err = m.scheduler.AddCron(schedulerName(id), e.spec.Schedule, fn)
+	}
 	if err != nil {
 		return err
 	}
 	e.cronAdded = true
+	if provider, ok := m.scheduler.(interface {
+		Next(string) (time.Time, bool)
+	}); ok {
+		if next, ok := provider.Next(schedulerName(id)); ok {
+			e.next = next
+			if m.durableEnabled() {
+				if err := m.persistJobLocked(e, "", 0); err != nil {
+					m.reportPersistError(err)
+				}
+			}
+		}
+	}
 	return nil
 }
 
 func (m *Manager) appendHistoryLocked(e *entry, rec Record) {
-	limit := m.historyLimit
-	if limit <= 0 {
-		limit = defaultHistoryLimit
-	}
-	if len(e.history) >= limit {
-		copy(e.history, e.history[len(e.history)-limit+1:])
-		e.history = e.history[:limit-1]
-	}
 	e.history = append(e.history, rec)
+	e.history = m.trimHistoryLocked(e.history)
 }
 
 func schedulerName(id string) string { return "jobs/" + id }

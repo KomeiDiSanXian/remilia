@@ -154,7 +154,7 @@ func TestParseCronRejectsInvalidExpressions(t *testing.T) {
 	}{
 		{"", "expected 5 fields"},
 		{"* * * *", "expected 5 fields"},
-		{"* * * * * *", "expected 5 fields"},
+		{"* * * * * * *", "expected 5 fields"},
 		{"60 * * * *", "minute"},
 		{"* 24 * * *", "hour"},
 		{"* * 0 * *", "day of month"},

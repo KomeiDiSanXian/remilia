@@ -18,6 +18,21 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+// MissedPolicy 是错过 cron 触发点的策略（#431），与 scheduler 包共用类型。
+type MissedPolicy = scheduler.MissedPolicy
+
+const (
+	// MissedSkip 跳过错过触发点。
+	MissedSkip = scheduler.MissedSkip
+	// MissedRunOnce 最多补跑一次。
+	MissedRunOnce = scheduler.MissedRunOnce
+	// MissedBackfill 有限 backfill。
+	MissedBackfill = scheduler.MissedBackfill
 )
 
 // 常见错误。
@@ -34,6 +49,10 @@ var (
 	ErrStopped = errors.New("job: manager stopped")
 	// ErrChainCycle 表示链式作业形成环。
 	ErrChainCycle = errors.New("job: chain cycle")
+	// ErrNotOwner 表示非 lease owner 不得运行 cluster-singleton 作业。
+	ErrNotOwner = scheduler.ErrNotOwner
+	// ErrStaleOwner 表示作业提交时 epoch/所有权已失效而被拒绝。
+	ErrStaleOwner = scheduler.ErrStaleOwner
 )
 
 // Func 是作业执行函数；应响应 ctx 取消与超时。
@@ -53,8 +72,20 @@ type Retry struct {
 type Spec struct {
 	// ID 是作业唯一标识（不能包含空白字符）。
 	ID string `json:"id"`
-	// Schedule 是可选 5 段 cron 表达式；为空表示只支持手动 Run。
+	// Schedule 是可选 cron 表达式（5 段/6 段/命名描述符，可带 CRON_TZ= 前缀）；
+	// 为空表示只支持手动 Run。
 	Schedule string `json:"schedule,omitempty"`
+	// Timezone 是可选 IANA 时区名；覆盖默认时区并与表达式前缀协同。
+	Timezone string `json:"timezone,omitempty"`
+	// Jitter 是 cron 触发确定性抖动上限；0 使用管理器默认值或不抖动。
+	Jitter time.Duration `json:"jitter,omitempty"`
+	// Singleton 为 true 时作业是 cluster-singleton：只有 lease owner/leader 能
+	// 触发/提交，非 owner 不执行、不发效果（#431）。
+	Singleton bool `json:"singleton,omitempty"`
+	// MissedPolicy 覆盖 manager 默认错过策略（skip|run-once|backfill）。
+	MissedPolicy MissedPolicy `json:"missed_policy,omitempty"`
+	// MaxBackfill 覆盖 backfill 单次恢复上限；<=0 使用管理器默认值。
+	MaxBackfill int `json:"max_backfill,omitempty"`
 	// Timeout 是单次尝试的超时时间；<= 0 表示不限制。超时依赖 fn 响应 ctx。
 	Timeout time.Duration `json:"timeout,omitempty"`
 	// Retry 是重试与退避策略。
@@ -84,21 +115,28 @@ func (s State) String() string { return string(s) }
 
 // Record 是一次执行记录。
 type Record struct {
-	ID       string        `json:"id"`
-	Run      int64         `json:"run,omitempty"`
-	Start    time.Time     `json:"start"`
-	End      time.Time     `json:"end"`
-	Duration time.Duration `json:"duration"`
-	Attempts int           `json:"attempts,omitempty"`
-	Success  bool          `json:"success"`
-	Skipped  bool          `json:"skipped,omitempty"`
-	Error    string        `json:"error,omitempty"`
+	ID          string        `json:"id"`
+	Run         int64         `json:"run,omitempty"`
+	Start       time.Time     `json:"start"`
+	End         time.Time     `json:"end"`
+	ScheduledAt time.Time     `json:"scheduled_at,omitzero"`
+	Duration    time.Duration `json:"duration"`
+	Attempts    int           `json:"attempts,omitempty"`
+	Success     bool          `json:"success"`
+	Skipped     bool          `json:"skipped,omitempty"`
+	Interrupted bool          `json:"interrupted,omitempty"`
+	Error       string        `json:"error,omitempty"`
 }
 
 // Status 是作业状态快照。
 type Status struct {
 	ID           string        `json:"id"`
 	Schedule     string        `json:"schedule,omitempty"`
+	Timezone     string        `json:"timezone,omitempty"`
+	Jitter       time.Duration `json:"jitter,omitempty"`
+	Singleton    bool          `json:"singleton,omitempty"`
+	MissedPolicy MissedPolicy  `json:"missed_policy,omitempty"`
+	MaxBackfill  int           `json:"max_backfill,omitempty"`
 	Chain        []string      `json:"chain,omitempty"`
 	State        State         `json:"state"`
 	Running      bool          `json:"running"`
@@ -162,6 +200,84 @@ func WithSleeper(fn func(context.Context, time.Duration) error) Option {
 	}
 }
 
+// WithState 启用 job.Manager 持久化（account-scoped state.Store，namespace 默认
+// "jobs"）；作业定义/状态/有界历史/取消状态跨重启保留（#431）。
+func WithState(store state.Store) Option {
+	return func(m *Manager) {
+		if store != nil {
+			m.dur.store = store
+		}
+	}
+}
+
+// WithNamespace 设置持久化 namespace；默认 "jobs"。
+func WithNamespace(namespace string) Option {
+	return func(m *Manager) {
+		if namespace != "" {
+			m.dur.namespace = namespace
+		}
+	}
+}
+
+// WithOwnership 注入 lease 所有权/epoch fencing 视图。
+func WithOwnership(o scheduler.Ownership) Option {
+	return func(m *Manager) {
+		if o != nil {
+			m.dur.ownership = o
+		}
+	}
+}
+
+// WithMissedPolicy 设置 manager 默认 missed policy。
+func WithMissedPolicy(p MissedPolicy) Option {
+	return func(m *Manager) {
+		if parsed, err := scheduler.ParseMissedPolicy(string(p)); err == nil && p != "" {
+			m.dur.missedPolicy = parsed
+		}
+	}
+}
+
+// WithMaxBackfill 设置默认 backfill 上限。
+func WithMaxBackfill(n int) Option {
+	return func(m *Manager) {
+		if n > 0 {
+			m.dur.maxBackfill = n
+		}
+	}
+}
+
+// WithCronDefaults 设置未在 Spec 指定的默认时区/jitter。
+func WithCronDefaults(opts scheduler.CronOptions) Option {
+	return func(m *Manager) {
+		m.dur.cronDefaults = opts
+	}
+}
+
+// WithHistoryRetention 设置历史记录时间保留窗口；<=0 只按 HistoryLimit 条数有界。
+func WithHistoryRetention(d time.Duration) Option {
+	return func(m *Manager) {
+		if d >= 0 {
+			m.dur.historyRetention = d
+		}
+	}
+}
+
+// WithMaxRetainedJobs 设置持久化作业记录上限；<=0 默认 256。
+func WithMaxRetainedJobs(n int) Option {
+	return func(m *Manager) {
+		if n > 0 {
+			m.dur.maxJobs = n
+		}
+	}
+}
+
+// WithOnPersistError 设置持久化/损坏状态/陈旧提交错误回调。
+func WithOnPersistError(fn func(error)) Option {
+	return func(m *Manager) {
+		m.dur.onError = fn
+	}
+}
+
 func validateSpec(spec Spec) error {
 	if strings.TrimSpace(spec.ID) == "" {
 		return errors.New("job: spec id is required")
@@ -180,6 +296,17 @@ func validateSpec(spec Spec) error {
 	}
 	if spec.Retry.MaxBackoff < 0 {
 		return fmt.Errorf("job %s: retry max backoff must not be negative", spec.ID)
+	}
+	if spec.Jitter < 0 {
+		return fmt.Errorf("job %s: jitter must not be negative", spec.ID)
+	}
+	if spec.MaxBackfill < 0 {
+		return fmt.Errorf("job %s: max_backfill must not be negative", spec.ID)
+	}
+	if spec.MissedPolicy != "" {
+		if _, err := scheduler.ParseMissedPolicy(string(spec.MissedPolicy)); err != nil {
+			return fmt.Errorf("job %s: %w", spec.ID, err)
+		}
 	}
 	if slices.Contains(spec.Chain, spec.ID) {
 		return fmt.Errorf("job %s: chain must not reference itself", spec.ID)
