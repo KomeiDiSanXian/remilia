@@ -354,13 +354,15 @@ func uniqueMCPToolName(base string, used map[string]bool) string {
 	return base
 }
 
-// Close 关闭所有 MCP 客户端并等待刷新 worker 退出；作为 io.Closer 由插件 Host
-// 在 Teardown/Disable/Reload/Stop 时调用，确保 stdio 子进程与重试停止。
+// Close 关闭所有 MCP 客户端、停止会话保留清理循环与进行中请求，并等待刷新
+// worker 退出；作为 io.Closer 由插件 Host 在 Teardown/Disable/Reload/Stop 时调用。
 func (p *Plugin) Close() error {
 	if p == nil {
 		return nil
 	}
 	p.mcpCloseOnce.Do(func() {
+		p.stopCleanupLoop()
+		p.cancelAllActiveRuns()
 		p.mcpMu.Lock()
 		servers := append([]*mcpRuntime(nil), p.mcpServers...)
 		p.mcpServers = nil

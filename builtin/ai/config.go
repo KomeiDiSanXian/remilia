@@ -77,6 +77,26 @@ const (
 	minKBRetrievalMaxQuery      = 16
 	maxKBRetrievalMaxQuery      = 8192
 	defaultKBIndexBackend       = "state"
+
+	// 会话记忆、保留与每会话策略默认值与边界（#434）。
+	defaultSessionHistoryMode     = HistoryModeSession
+	defaultSessionHistoryLimit    = 20
+	defaultSessionMaxMessages     = 50
+	maxSessionMaxMessages         = 500
+	defaultSessionRetentionDays   = 30
+	maxSessionRetentionDays       = 3650
+	defaultSessionCleanupInterval = time.Hour
+	maxSessionCleanupInterval     = 24 * time.Hour
+	defaultSessionMaxChats        = 200
+	maxSessionMaxChats            = 10000
+	maxSessionAllowedModels       = 64
+	maxSessionModelNameRunes      = 128
+	defaultSessionRateWindow      = time.Minute
+	maxSessionRateWindow          = 24 * time.Hour
+	maxSessionRateLimit           = 1_000_000
+	maxSessionBudgetTokens        = 1_000_000_000_000
+	maxSessionCostPer1KTokens     = 1_000_000
+	maxSessionBudgetCost          = 1_000_000_000
 )
 
 // pluginConfig 是 plugins.ai 的解析结果。
@@ -102,6 +122,36 @@ type pluginConfig struct {
 	tools           toolsConfig
 	mcp             mcpConfig
 	kb              kbConfig
+	session         sessionConfig
+}
+
+// sessionConfig 是 plugins.ai.session 的解析结果（#434）。
+type sessionConfig struct {
+	enabled            bool
+	historyMode        string
+	historyLimit       int
+	maxMessages        int
+	retentionDays      int
+	cleanupInterval    time.Duration
+	maxChats           int
+	allowedModels      []string
+	costPer1KTokens    float64
+	defaultBudgetToken int64
+	defaultBudgetCost  float64
+	defaultRateLimit   int
+	rateWindow         time.Duration
+}
+
+func defaultSessionConfig() sessionConfig {
+	return sessionConfig{
+		historyMode:     defaultSessionHistoryMode,
+		historyLimit:    defaultSessionHistoryLimit,
+		maxMessages:     defaultSessionMaxMessages,
+		retentionDays:   defaultSessionRetentionDays,
+		cleanupInterval: defaultSessionCleanupInterval,
+		maxChats:        defaultSessionMaxChats,
+		rateWindow:      defaultSessionRateWindow,
+	}
 }
 
 type retryConfig struct {
@@ -274,6 +324,7 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		contentLimits: coreai.DefaultContentLimits(),
 		retry:         defaultRetryConfig(),
 		kb:            defaultKBConfig(),
+		session:       defaultSessionConfig(),
 	}
 	provider, ok := values["provider"].(string)
 	if !ok || strings.TrimSpace(provider) == "" {
@@ -431,6 +482,9 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		return cfg, err
 	}
 	if cfg.kb, err = parseKB(values["kb"]); err != nil {
+		return cfg, err
+	}
+	if cfg.session, err = parseSession(values["session"]); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
@@ -1358,4 +1412,198 @@ func stringMap(raw any) (map[string]string, error) {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// parseSession 解析会话记忆、保留、预算/限速默认与模型白名单（#434）。
+func parseSession(raw any) (sessionConfig, error) {
+	out := defaultSessionConfig()
+	if raw == nil {
+		return out, nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("ai: session must be a map, got %T", raw)
+	}
+	for key, value := range values {
+		var err error
+		switch key {
+		case "enabled":
+			out.enabled, err = boolValue(value, "enabled")
+		case "history_mode":
+			var mode string
+			mode, err = stringValue(value)
+			if err == nil {
+				out.historyMode, err = normalizeHistoryMode(mode)
+			}
+		case "history_limit":
+			out.historyLimit, err = optionalIntValue(value, "history_limit", out.historyLimit)
+		case "max_messages":
+			out.maxMessages, err = optionalIntValue(value, "max_messages", out.maxMessages)
+		case "retention_days":
+			out.retentionDays, err = optionalIntValue(value, "retention_days", out.retentionDays)
+		case "cleanup_interval":
+			out.cleanupInterval, err = durationValue(value)
+		case "max_chats":
+			out.maxChats, err = optionalIntValue(value, "max_chats", out.maxChats)
+		case "allowed_models":
+			out.allowedModels, err = parseSessionModels(value)
+		case "cost_per_1k_tokens":
+			out.costPer1KTokens, err = floatValue(value, "cost_per_1k_tokens")
+		case "default_budget_tokens":
+			out.defaultBudgetToken, err = int64ValueStrict(value, "default_budget_tokens")
+		case "default_budget_cost":
+			out.defaultBudgetCost, err = floatValue(value, "default_budget_cost")
+		case "default_rate_limit":
+			out.defaultRateLimit, err = optionalIntValue(value, "default_rate_limit", out.defaultRateLimit)
+		case "rate_window":
+			out.rateWindow, err = durationValue(value)
+		default:
+			return out, fmt.Errorf("ai: session has unknown key %q (want enabled|history_mode|history_limit|max_messages|retention_days|cleanup_interval|max_chats|allowed_models|cost_per_1k_tokens|default_budget_tokens|default_budget_cost|default_rate_limit|rate_window)", key)
+		}
+		if err != nil {
+			return out, fmt.Errorf("ai: session.%s: %w", key, err)
+		}
+	}
+	out.historyMode = strings.ToLower(strings.TrimSpace(out.historyMode))
+	if out.historyMode == "" {
+		out.historyMode = defaultSessionHistoryMode
+	}
+	if out.historyMode != HistoryModeSession && out.historyMode != HistoryModeMessagelog &&
+		out.historyMode != HistoryModeHybrid && out.historyMode != HistoryModeOff {
+		return out, fmt.Errorf("ai: session.history_mode must be session|messagelog|hybrid|off, got %q", out.historyMode)
+	}
+	if out.historyLimit < 0 || out.historyLimit > maxHistoryLimit {
+		return out, fmt.Errorf("ai: session.history_limit must be in [0, %d]", maxHistoryLimit)
+	}
+	if out.maxMessages < 1 || out.maxMessages > maxSessionMaxMessages {
+		return out, fmt.Errorf("ai: session.max_messages must be in [1, %d]", maxSessionMaxMessages)
+	}
+	if out.retentionDays < 0 || out.retentionDays > maxSessionRetentionDays {
+		return out, fmt.Errorf("ai: session.retention_days must be in [0, %d]", maxSessionRetentionDays)
+	}
+	if out.cleanupInterval < 0 || out.cleanupInterval > maxSessionCleanupInterval {
+		return out, fmt.Errorf("ai: session.cleanup_interval must be in [0, %s]", maxSessionCleanupInterval)
+	}
+	if out.maxChats < 1 || out.maxChats > maxSessionMaxChats {
+		return out, fmt.Errorf("ai: session.max_chats must be in [1, %d]", maxSessionMaxChats)
+	}
+	if math.IsNaN(out.costPer1KTokens) || math.IsInf(out.costPer1KTokens, 0) ||
+		out.costPer1KTokens < 0 || out.costPer1KTokens > maxSessionCostPer1KTokens {
+		return out, fmt.Errorf("ai: session.cost_per_1k_tokens must be finite and in [0, %v]", maxSessionCostPer1KTokens)
+	}
+	if out.defaultBudgetToken < 0 || out.defaultBudgetToken > maxSessionBudgetTokens {
+		return out, fmt.Errorf("ai: session.default_budget_tokens must be in [0, %d]", int64(maxSessionBudgetTokens))
+	}
+	if math.IsNaN(out.defaultBudgetCost) || math.IsInf(out.defaultBudgetCost, 0) ||
+		out.defaultBudgetCost < 0 || out.defaultBudgetCost > maxSessionBudgetCost {
+		return out, fmt.Errorf("ai: session.default_budget_cost must be finite and in [0, %v]", maxSessionBudgetCost)
+	}
+	if out.defaultBudgetCost > 0 && out.costPer1KTokens <= 0 {
+		return out, fmt.Errorf("ai: session.default_budget_cost requires session.cost_per_1k_tokens > 0")
+	}
+	if out.defaultRateLimit < 0 || out.defaultRateLimit > maxSessionRateLimit {
+		return out, fmt.Errorf("ai: session.default_rate_limit must be in [0, %d]", maxSessionRateLimit)
+	}
+	if out.rateWindow <= 0 || out.rateWindow > maxSessionRateWindow {
+		return out, fmt.Errorf("ai: session.rate_window must be in (0, %s]", maxSessionRateWindow)
+	}
+	return out, nil
+}
+
+// normalizeHistoryMode 归一化历史模式并拒绝未知值。
+func normalizeHistoryMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "", HistoryModeSession:
+		return HistoryModeSession, nil
+	case HistoryModeMessagelog, "message_log", "msglog":
+		return HistoryModeMessagelog, nil
+	case HistoryModeHybrid, "both":
+		return HistoryModeHybrid, nil
+	case HistoryModeOff, "none", "disabled":
+		return HistoryModeOff, nil
+	default:
+		return "", fmt.Errorf("history_mode must be session|messagelog|hybrid|off, got %q", raw)
+	}
+}
+
+func parseSessionModels(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var values []string
+	switch list := raw.(type) {
+	case []string:
+		values = list
+	case []any:
+		values = make([]string, 0, len(list))
+		for i, item := range list {
+			value, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("allowed_models[%d]: expected string, got %T", i, item)
+			}
+			values = append(values, value)
+		}
+	default:
+		return nil, fmt.Errorf("allowed_models must be a string list, got %T", raw)
+	}
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for i, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil, fmt.Errorf("allowed_models[%d]: model name is empty", i)
+		}
+		if len([]rune(value)) > maxSessionModelNameRunes {
+			return nil, fmt.Errorf("allowed_models[%d]: model name exceeds %d characters", i, maxSessionModelNameRunes)
+		}
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	if len(out) > maxSessionAllowedModels {
+		return nil, fmt.Errorf("allowed_models exceeds %d entries", maxSessionAllowedModels)
+	}
+	return out, nil
+}
+
+func boolValue(raw any, name string) (bool, error) {
+	value, ok := raw.(bool)
+	if !ok {
+		return false, fmt.Errorf("%s must be a bool, got %T", name, raw)
+	}
+	return value, nil
+}
+
+func floatValue(raw any, name string) (float64, error) {
+	switch value := raw.(type) {
+	case float64:
+		return value, nil
+	case float32:
+		return float64(value), nil
+	case int:
+		return float64(value), nil
+	case int64:
+		return float64(value), nil
+	default:
+		return 0, fmt.Errorf("%s must be a number, got %T", name, raw)
+	}
+}
+
+func int64ValueStrict(raw any, name string) (int64, error) {
+	switch value := raw.(type) {
+	case int:
+		return int64(value), nil
+	case int64:
+		return value, nil
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) || value != math.Trunc(value) {
+			return 0, fmt.Errorf("%s must be an integer", name)
+		}
+		return int64(value), nil
+	default:
+		return 0, fmt.Errorf("%s must be an integer, got %T", name, raw)
+	}
 }

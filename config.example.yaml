@@ -577,6 +577,20 @@ plugins:
   #   max_tokens: 1024        # [0, 32768]；anthropic reasoning_effort 需 > 1024
   #   history_limit: 10       # opt-in 会话注入 messagelog 最近 N 条消息；0=不注入
   #   history_chats: []       # 允许注入历史的会话 ID 白名单（默认空=不注入）
+  #   session:                # 会话记忆/每会话策略/预算（#434）；默认关闭保持 opt-in
+  #     enabled: false        # 全局会话记录/注入默认开关；false 时仅通过 /ai policy enable 按会话显式启用
+  #     history_mode: session # session（含用户/助手/工具轮）| messagelog（旧只读入站）| hybrid | off
+  #     history_limit: 20     # 默认历史注入条数；0=不注入；最大 100
+  #     max_messages: 50      # 每会话最多保留条数（含用户/助手/工具轮）；1..500
+  #     retention_days: 30    # 会话/预算保留天数（0=不按时间过期）；最大 3650
+  #     cleanup_interval: 1h  # 后台保留清理周期；0=禁用后台定时清理（仍可 /ai policy cleanup）
+  #     max_chats: 200        # 每账号最多保留会话数；超出清理最旧会话；1..10000
+  #     allowed_models: []    # /ai policy model 模型覆盖白名单（默认空=禁止每会话覆盖）
+  #     cost_per_1k_tokens: 0 # token→费用换算（每 1K token 费用单位）；启用费用预算需 >0
+  #     default_budget_tokens: 0 # 全局默认每会话 token 预算；0=不限
+  #     default_budget_cost: 0   # 全局默认每会话费用预算；0=不限（需 cost_per_1k_tokens>0）
+  #     default_rate_limit: 0    # 全局默认每会话窗口请求数；0=不限
+  #     rate_window: 1m       # 默认限速窗口；(0, 24h]
   #   system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
   #   max_tool_rounds: 3      # 工具调用最大轮数；0=不执行工具
   #   stream: true            # 平台支持时使用原生流式回复
