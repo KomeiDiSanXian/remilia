@@ -141,7 +141,7 @@ Redis state 不在回放路径中自动打开。`-state-dir` 通过 `app.OpenSta
 - **虚拟时间与调度**：确定性模式使用 `clock.Virtual`（UTC，单调前进），在事件时间与 `virtual_end` 边界同步推进 `Scheduler.NextDue`/`RunDue`；`Every`/`After`/cron 任务以及 `remind`/`subscription` 等 Setup 注册任务按虚拟时间确定性执行，效果进入报告的 `scheduled_effects`。`After`/`Timer` 支持取消与 `Stop`，ticker 在一次推进内合并错过的 tick，避免长跨度或慢消费者导致忙循环；虚拟时钟自身不起 goroutine。
 - **规范化报告**：`generated_at` 取虚拟终点，`duration_ms`/`latency_ms` 为 0，事件时间统一 UTC，`determinism` 记录 seed/虚拟窗口；同一历史夹具、seed、窗口和时区变化下报告字节一致。`scheduled_effects` 中每个定时任务效果带序号/虚拟时间/效果摘要。
 - **显式非确定性边界**：报告的 `nondeterminism` 列出平台 service、插件直接调用 `time.Now`/`math/rand`/`net/http`、未配置 cassette 时的外部 HTTP guard、cassette miss/passthrough/fallback、定时任务错误和无事件上下文的孤儿效果，不静默忽略差异。
-- **外部调用 cassette**：`cassette` 包按服务（`openai`、`mcp:<server>`、`subscription` 等）录制/回放 HTTP 请求，使用版本化 `remilia.cassette/v1` 文件、请求指纹匹配、请求/响应大小限制、`fail|record|passthrough|fallback` miss 策略、敏感头/查询/JSON 字段与显式秘密脱敏；replay 默认不访问网络，录制写盘原子替换并在中断时清理临时文件。确定性模式未配置 cassette 时安装 reject guard，阻断外部调用并在报告中记录 `unrecorded_external_call`。
+- **外部调用 cassette**：`cassette` 包按服务（`openai`、`mcp:<server>`、`subscription` 等）录制/回放 HTTP 请求，使用版本化 `remilia.cassette/v1` 文件、按同一脱敏规则规范化的请求指纹匹配（`redact_headers`/`redact_query` 及敏感头/查询值轮换仍命中）、请求/响应大小限制、`fail|record|passthrough|fallback` miss 策略、敏感头/查询/JSON 字段与显式秘密（含 JSON 转义形态）脱敏；replay 默认不访问网络，录制写盘原子替换并在中断时清理临时文件。确定性模式未配置 cassette 时安装 reject guard，阻断外部调用并在报告中记录 `unrecorded_external_call`。
 - **兼容性**：不传 `-deterministic` 且配置未开启时沿用旧路径与报告字段（不输出确定性附加字段）；旧 baseline/diff 与退出码 0/1/2/3 保持兼容。
 
 仍可能出现差异（确定性报告中会显式列出对应边界）：
@@ -248,7 +248,7 @@ shadow 对比结果。
   `wal.log`，关闭进程后未归档记录仍可读，但被截断/手工删除后不可恢复。
 - WAL 压缩换入的极短窗口内，`wal.log` 可能暂时不可见，或只读快照读到未写完
   的尾部；该次回放可能漏掉最新记录，重试即可。
-- 没有内置的“报告加密/脱敏”后处理；需要时在管道层处理。cassette 仅对进入磁带存储的请求头/查询/JSON 字段与显式 `redact_values` 脱敏，响应正文仍可能包含业务敏感内容，磁带目录应按内部敏感数据管理（`0600`/`0700`）。
+- 没有内置的“报告加密/脱敏”后处理；需要时在管道层处理。cassette 仅对进入磁带存储的请求头/查询/JSON 字符串字段与显式 `redact_values`（原始字节及 JSON 转义形态）脱敏，JSON 输出保持合法结构；响应正文仍可能包含业务敏感内容，磁带目录应按内部敏感数据管理（`0600`/`0700`）。
 - 默认离线回放不重放 scheduler/后台任务；确定性模式会按虚拟时间推进 `Scheduler` 任务，但媒体上传/平台查询/未注入客户端的外部调用仍不可验证，并在 `nondeterminism` 中提示。
 - cassette 只覆盖通过 `plugin.ServiceHTTPClient`/`cassette.Manager.Client`/`egress.WithHTTPClient` 注入的 HTTP 边界；平台 WebSocket/媒体流与直接自建 HTTP 客户端不在录制范围。
 - Redis Streams 不提供跨 key 的一致性快照；shadow 读取期间的新事件可能

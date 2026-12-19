@@ -501,19 +501,20 @@ func discordGatewayAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "gateway",
-		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "gateway 支持分片（Shardable）：未连接时 Shard() 返回 0/1/false，连上后才有真实 shard；interactions 模式没有 shard。两种模式都有交互入站，Buttons/Ephemeral 一致；消息 Decode 设置 MentionAware 并按机器人用户 ID 标记 mention 的 IsSelf/DirectedAtBot（gateway 从 READY 学习，interactions 可用 BotUserID 配置提供）；ActionSend 将文本与 URL 媒体按行合并进 content，本地 file_path 媒体作为同一条消息的 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误；同一段同时提供 file_path 与 URL 时本地文件优先）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
-				Account: account("discord"),
-				Token:   "conformance-token",
-				Mode:    "gateway",
+				Account:   account("discord"),
+				Token:     "conformance-token",
+				Mode:      "gateway",
+				BotUserID: "bot",
 			})
 			if err != nil {
 				return nil, err
 			}
 			return a, nil
 		},
-		Decode: []Fixture{discordGroupFixture},
+		Decode: []Fixture{discordGroupFixture, discordMentionFixture},
 		Unverified: []Unverified{
 			{"ack_deadline", "Discord 要求 3 秒内 ACK；gateway 入站调用 InteractionRespond 完成 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
@@ -524,7 +525,7 @@ func discordInteractionsAdapter() Adapter {
 	return Adapter{
 		Name: "discord",
 		Mode: "interactions",
-		Note: "ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "ActionSend/followup 与 gateway 一致：文本与 URL 进入 content，本地 file_path 作为 multipart 附件按顺序全部发送（单条最多 10 个，超限/空路径/缺文件返回错误）；消息 Decode 设置 MentionAware 并按 BotUserID 标记 mention IsSelf/DirectedAtBot；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := discord.New(discord.Config{
 				Account:    account("discord"),
@@ -533,13 +534,14 @@ func discordInteractionsAdapter() Adapter {
 				ListenAddr: "127.0.0.1:0",
 				// 32 字节全零 Ed25519 公钥；只用于构造，不校验任何请求。
 				PublicKey: strings.Repeat("0", 64),
+				BotUserID: "bot",
 			})
 			if err != nil {
 				return nil, err
 			}
 			return a, nil
 		},
-		Decode: []Fixture{discordInteractionFixture},
+		Decode: []Fixture{discordInteractionFixture, discordMentionFixture},
 		Unverified: []Unverified{
 			{"ack_deadline", "Discord 要求 3 秒内 ACK；webhook 入站直接写 type=5 deferred 响应，mock 无法验证平台侧计时，只能验证 AckInteraction 幂等"},
 		},
@@ -550,7 +552,7 @@ func milkyAdapter() Adapter {
 	return Adapter{
 		Name: "milky",
 		Mode: "ws",
-		Note: "Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；不支持统一入站媒体下载（返回 ErrNotSupported）。",
+		Note: "Milky 固定使用 WS 事件 + HTTP API，没有第二种接入模式；ActionSend 的 image/record/video 段使用官方 uri 字段（http(s):// 直接透传，本地 file_path 在 Encode 阶段读取并编码为 base64://，缺失/不可读/空/超限路径在发送前返回错误），SegmentFile 仍走 upload_*_file；不支持统一入站媒体下载（返回 ErrNotSupported）。",
 		New: func(Env) (Handle, error) {
 			a, err := milky.New(milky.Config{
 				Account: account("milky"),
@@ -670,7 +672,7 @@ func wechatWSAdapter() Adapter {
 	return Adapter{
 		Name: "wechat",
 		Mode: "ws",
-		Note: "只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）。",
+		Note: "只有长连接模式声明 MediaUpload/Stream；两者都要求入站回调的 req_id 作为回复授权；MediaDownload 两种模式都支持（入站 URL + aeskey 解密）；每 ticket 被动回复至多一帧，媒体与文本/按钮组合在发送前返回 typed ErrNotSupported（#542）；媒体上传缓存按 (platform, account, kind, filename, sha256) 隔离并校验 kind/name 元数据，旧的无元数据条目按未命中重新上传（#594）。",
 		New: func(env Env) (Handle, error) {
 			endpoint := env.URL
 			if endpoint == "" {
@@ -830,8 +832,38 @@ var (
 		FirstSegment: event.SegmentText,
 		OccurredAt:   fixtureTime1700000000,
 		NativeID:     "m1",
+		MentionAware: true,
 		Segments: []SegmentExpect{
 			{Type: event.SegmentText, Text: "hello"},
+		},
+	}
+
+	discordMentionFixture = Fixture{
+		Name: "guild-message-mentions",
+		Payload: `{"type":"message_create","channel_id":"c1","guild_id":"g1",` +
+			`"occurred_at":"2023-11-14T22:13:20Z",` +
+			`"message":{"id":"m2","channel_id":"c1","guild_id":"g1",` +
+			`"content":"<@bot> /mute <@u2>",` +
+			`"author":{"id":"u1","username":"alice"},` +
+			`"mentions":[{"id":"bot","username":"Remilia","bot":true},{"id":"u2","username":"alice"}]}}`,
+		Kind:          event.KindGroupMessage,
+		ChatID:        "c1",
+		ChatIsGroup:   true,
+		ParentID:      "g1",
+		SenderID:      "u1",
+		SenderName:    "alice",
+		SegmentCount:  1,
+		FirstSegment:  event.SegmentText,
+		OccurredAt:    fixtureTime1700000000,
+		NativeID:      "m2",
+		MentionAware:  true,
+		DirectedAtBot: true,
+		Mentions: []event.User{
+			{ID: "bot", DisplayName: "Remilia", IsBot: true, IsSelf: true},
+			{ID: "u2", DisplayName: "alice"},
+		},
+		Segments: []SegmentExpect{
+			{Type: event.SegmentText, Text: "<@bot> /mute <@u2>"},
 		},
 	}
 

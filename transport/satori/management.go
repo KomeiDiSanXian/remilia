@@ -4,6 +4,9 @@ package satori
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -136,16 +139,44 @@ func (a *Adapter) historyEvent(msg *satoriMessage) (event.Event, error) {
 	if msg == nil {
 		return event.Event{}, transport.ErrNotSupported
 	}
+	// #545：历史事件必须使用平台消息时间与消息 ID 派生的稳定唯一 ID；
+	// 不能伪造 SN=0 / time.Now，否则所有历史消息都变成 satori:0 且时间相近。
+	msgTime, hasTime := satoriMessageTime(msg)
+	var eventTime int64
+	if hasTime {
+		eventTime = msgTime.Unix()
+	}
 	raw, err := jsonx.Marshal(satoriEvent{
 		SN:        0,
 		Type:      "message-created",
-		Timestamp: time.Now().Unix(),
+		Timestamp: eventTime,
 		Message:   msg,
 	})
 	if err != nil {
 		return event.Event{}, err
 	}
-	return a.Decode(transport.Delivery{Receipt: transport.Receipt("satori:history:" + msg.ID), Raw: transport.RawEvent{Payload: raw}})
+	suffix := strings.TrimSpace(msg.ID)
+	if suffix == "" {
+		msgRaw, marshalErr := jsonx.Marshal(msg)
+		if marshalErr != nil {
+			return event.Event{}, marshalErr
+		}
+		sum := sha256.Sum256(msgRaw)
+		suffix = "fallback:" + hex.EncodeToString(sum[:])
+	}
+	receipt := "satori:history:" + suffix
+	ev, err := a.Decode(transport.Delivery{
+		Receipt: transport.Receipt(receipt),
+		Raw:     transport.RawEvent{Payload: raw},
+	})
+	if err != nil {
+		return event.Event{}, err
+	}
+	ev.ID = receipt
+	if hasTime {
+		ev.OccurredAt = msgTime
+	}
+	return ev, nil
 }
 
 // GetMessage 实现 transport.MessageHistoryProvider。

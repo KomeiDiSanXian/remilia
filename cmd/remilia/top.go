@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"sort"
@@ -22,13 +23,19 @@ import (
 )
 
 const (
-	topSchemaVersion   = 1
-	topDefaultInterval = 2 * time.Second
-	topDefaultWidth    = 100
-	topMinWidth        = 40
-	topMaxWidth        = 240
-	topRequestLimit    = control.MaxPageLimit
+	topSchemaVersion        = 1
+	topDefaultInterval      = 2 * time.Second
+	topDefaultWidth         = 100
+	topMinWidth             = 40
+	topMaxWidth             = 240
+	topRequestLimit         = control.MaxPageLimit
+	topMaxPaginationPages   = 100
+	topMaxCollectionItems   = 20000
+	topMaxCollectionReason  = 200
+	topPaginationCapMessage = "pagination safety cap reached"
 )
+
+var errTopPaginationCap = errors.New(topPaginationCapMessage)
 
 type topOptions struct {
 	ConfigPath string
@@ -52,7 +59,7 @@ func parseTopArgs(args []string, stderr io.Writer) (topOptions, error) {
 	fs.BoolVar(&opts.Once, "once", false, "render one frame and exit")
 	fs.DurationVar(&opts.Interval, "interval", 0, "refresh interval for live mode (default: tui.interval or 2s)")
 	fs.IntVar(&opts.Width, "width", 0, "render width in columns (default: tui.width or 100)")
-	fs.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "per-snapshot HTTP timeout")
+	fs.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "per-snapshot HTTP timeout (all pages)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: remilia top [--config path] [--admin host:port] [--token token] [--json | --once] [--interval 2s] [--width 100]")
 		fs.PrintDefaults()
@@ -146,6 +153,13 @@ type topPlugins struct {
 	Unknown   int `json:"unknown"`
 }
 
+// topCollectionError 描述分页采集不完整/不可用的资源与原因（#580）。
+type topCollectionError struct {
+	Resource string `json:"resource"`
+	Status   string `json:"status"`
+	Reason   string `json:"reason"`
+}
+
 // topSnapshot 是 remilia top --json 的稳定响应（schema_version=1）。
 type topSnapshot struct {
 	SchemaVersion int                        `json:"schema_version"`
@@ -158,6 +172,8 @@ type topSnapshot struct {
 	DLQ           topDLQ                     `json:"dlq"`
 	Plugins       topPlugins                 `json:"plugins"`
 	Unavailable   []string                   `json:"unavailable,omitempty"`
+	Truncated     []string                   `json:"truncated,omitempty"`
+	Errors        []topCollectionError       `json:"errors,omitempty"`
 }
 
 type topAccountsEnvelope struct {
@@ -180,6 +196,109 @@ func topGetJSON(ctx context.Context, client *http.Client, url, token string, out
 	return status, nil
 }
 
+// topPaginatedPath 返回资源对应的只读分页端点路径。
+func topPaginatedPath(resource string) string {
+	switch resource {
+	case "spool":
+		return "/api/v1/spool"
+	case "placement":
+		return "/api/v1/placement"
+	case "egress":
+		return "/api/v1/egress"
+	case "dlq":
+		return "/api/v1/dlq"
+	case "plugins":
+		return "/api/v1/plugins"
+	default:
+		return "/api/v1/" + resource
+	}
+}
+
+func topPageURL(baseURL, resource, cursor string) string {
+	u := baseURL + topPaginatedPath(resource) + fmt.Sprintf("?limit=%d", topRequestLimit)
+	if cursor != "" {
+		u += "&cursor=" + url.QueryEscape(cursor)
+	}
+	return u
+}
+
+// collectTopPages 沿 next_cursor 拉取分页集合，按稳定 key 对跨页重复条目去重，
+// 并检测游标循环与页数/条目安全上限。首页失败时返回 first=nil；后续页失败/超限
+// 时返回已采集的 first 与部分条目以及错误，由调用方标记 truncated/unavailable（#580）。
+func collectTopPages[T any, Item any](
+	ctx context.Context,
+	client *http.Client,
+	baseURL, token, resource string,
+	newPage func() *T,
+	meta func(*T) control.PageMeta,
+	items func(*T) []Item,
+	itemKey func(Item) string,
+) (*T, []Item, error) {
+	var first *T
+	collected := make([]Item, 0)
+	seenItems := make(map[string]struct{})
+	seenCursors := map[string]bool{"": true}
+	cursor := ""
+	for pageNo := 1; ; pageNo++ {
+		if err := ctx.Err(); err != nil {
+			return first, collected, fmt.Errorf("%s: %w", resource, err)
+		}
+		page := newPage()
+		if _, err := topGetJSON(ctx, client, topPageURL(baseURL, resource, cursor), token, page); err != nil {
+			return first, collected, fmt.Errorf("%s: %w", resource, err)
+		}
+		if first == nil {
+			first = page
+		}
+		for _, item := range items(page) {
+			key := itemKey(item)
+			if key != "" {
+				if _, dup := seenItems[key]; dup {
+					continue
+				}
+				if len(collected) >= topMaxCollectionItems {
+					return first, collected, fmt.Errorf("%w for %s: item limit %d exceeded", errTopPaginationCap, resource, topMaxCollectionItems)
+				}
+				seenItems[key] = struct{}{}
+			} else if len(collected) >= topMaxCollectionItems {
+				return first, collected, fmt.Errorf("%w for %s: item limit %d exceeded", errTopPaginationCap, resource, topMaxCollectionItems)
+			}
+			collected = append(collected, item)
+		}
+		next := meta(page).NextCursor
+		if next == "" {
+			return first, collected, nil
+		}
+		if seenCursors[next] {
+			return first, collected, fmt.Errorf("%s: cursor loop detected", resource)
+		}
+		if pageNo >= topMaxPaginationPages || len(collected) >= topMaxCollectionItems {
+			return first, collected, fmt.Errorf("%w for %s after %d page(s)/%d item(s)", errTopPaginationCap, resource, pageNo, len(collected))
+		}
+		seenCursors[next] = true
+		cursor = next
+	}
+}
+
+func topSpoolItemKey(item control.SpoolItem) string { return item.Account.Key() }
+
+func topPlacementItemKey(item runtime.PlacementAccountView) string { return item.Account.Key() }
+
+func topEgressItemKey(item egress.SubscriptionStats) string { return item.Name }
+
+func topDLQItemKey(item control.DLQItem) string {
+	return item.Subscription + "\x00" + item.DeliveryID + "\x00" + item.Type + "\x00" + item.Time.UTC().Format(time.RFC3339Nano)
+}
+
+func topPluginItemKey(item control.PluginListEntry) string {
+	return item.Plugin + "\x00" + item.Scope + "\x00" + item.Account
+}
+
+func sanitizeTopReason(reason string) string {
+	reason = strings.Join(strings.Fields(reason), " ")
+	return truncateTopText(reason, topMaxCollectionReason)
+}
+
 func fetchTopSnapshot(ctx context.Context, client *http.Client, baseURL, token string) (topSnapshot, error) {
 	snapshot := topSnapshot{
 		SchemaVersion: topSchemaVersion,
@@ -198,39 +317,103 @@ func fetchTopSnapshot(ctx context.Context, client *http.Client, baseURL, token s
 	snapshot.GeneratedAt = accountsEnv.GeneratedAt
 
 	unavailable := make(map[string]bool)
-	limitQuery := fmt.Sprintf("?limit=%d", topRequestLimit)
-	var spoolResp control.SpoolResponse
-	spoolOK := false
-	if _, err := topGetJSON(ctx, client, baseURL+"/api/v1/spool"+limitQuery, token, &spoolResp); err != nil {
-		unavailable["spool"] = true
-	} else {
-		spoolOK = true
+	truncated := make(map[string]bool)
+	var collectionErrors []topCollectionError
+	markProblem := func(resource, status string, err error) {
+		unavailable[resource] = true
+		if status == "truncated" {
+			truncated[resource] = true
+		}
+		collectionErrors = append(collectionErrors, topCollectionError{
+			Resource: resource, Status: status, Reason: sanitizeTopReason(err.Error()),
+		})
 	}
-	var placementResp control.PlacementResponse
-	placementOK := false
-	if _, err := topGetJSON(ctx, client, baseURL+"/api/v1/placement"+limitQuery, token, &placementResp); err != nil {
-		unavailable["placement"] = true
-	} else {
-		placementOK = true
+
+	spoolFirst, spoolItems, spoolErr := collectTopPages[control.SpoolResponse, control.SpoolItem](
+		ctx, client, baseURL, token, "spool",
+		func() *control.SpoolResponse { return &control.SpoolResponse{} },
+		func(p *control.SpoolResponse) control.PageMeta { return p.PageMeta },
+		func(p *control.SpoolResponse) []control.SpoolItem { return p.Accounts },
+		topSpoolItemKey,
+	)
+	if spoolErr != nil {
+		if spoolFirst == nil {
+			markProblem("spool", "unavailable", spoolErr)
+		} else {
+			markProblem("spool", "truncated", spoolErr)
+		}
 	}
-	var egressResp control.EgressResponse
-	if _, err := topGetJSON(ctx, client, baseURL+"/api/v1/egress"+limitQuery, token, &egressResp); err != nil {
-		unavailable["egress"] = true
-	} else {
-		snapshot.Egress = append(snapshot.Egress, egressResp.Subscriptions...)
+	spoolOK := spoolFirst != nil
+
+	placementFirst, placementItems, placementErr := collectTopPages[control.PlacementResponse, runtime.PlacementAccountView](
+		ctx, client, baseURL, token, "placement",
+		func() *control.PlacementResponse { return &control.PlacementResponse{} },
+		func(p *control.PlacementResponse) control.PageMeta { return p.PageMeta },
+		func(p *control.PlacementResponse) []runtime.PlacementAccountView { return p.Accounts },
+		topPlacementItemKey,
+	)
+	if placementErr != nil {
+		if placementFirst == nil {
+			markProblem("placement", "unavailable", placementErr)
+		} else {
+			markProblem("placement", "truncated", placementErr)
+		}
 	}
-	var dlqResp control.DLQResponse
-	if _, err := topGetJSON(ctx, client, baseURL+"/api/v1/dlq"+limitQuery, token, &dlqResp); err != nil {
-		unavailable["dlq"] = true
-	} else {
-		snapshot.DLQ.Enabled = dlqResp.Enabled
-		snapshot.DLQ.Records = append(snapshot.DLQ.Records, dlqResp.Records...)
+	placementOK := placementFirst != nil
+
+	egressFirst, egressItems, egressErr := collectTopPages[control.EgressResponse, egress.SubscriptionStats](
+		ctx, client, baseURL, token, "egress",
+		func() *control.EgressResponse { return &control.EgressResponse{} },
+		func(p *control.EgressResponse) control.PageMeta { return p.PageMeta },
+		func(p *control.EgressResponse) []egress.SubscriptionStats { return p.Subscriptions },
+		topEgressItemKey,
+	)
+	if egressErr != nil {
+		if egressFirst == nil {
+			markProblem("egress", "unavailable", egressErr)
+		} else {
+			markProblem("egress", "truncated", egressErr)
+		}
 	}
-	var pluginResp control.PluginsResponse
-	if _, err := topGetJSON(ctx, client, baseURL+"/api/v1/plugins"+limitQuery, token, &pluginResp); err != nil {
-		unavailable["plugins"] = true
-	} else {
-		for _, entry := range pluginResp.Plugins {
+	if egressFirst != nil {
+		snapshot.Egress = append(snapshot.Egress, egressItems...)
+	}
+
+	dlqFirst, dlqItems, dlqErr := collectTopPages[control.DLQResponse, control.DLQItem](
+		ctx, client, baseURL, token, "dlq",
+		func() *control.DLQResponse { return &control.DLQResponse{} },
+		func(p *control.DLQResponse) control.PageMeta { return p.PageMeta },
+		func(p *control.DLQResponse) []control.DLQItem { return p.Records },
+		topDLQItemKey,
+	)
+	if dlqErr != nil {
+		if dlqFirst == nil {
+			markProblem("dlq", "unavailable", dlqErr)
+		} else {
+			markProblem("dlq", "truncated", dlqErr)
+		}
+	}
+	if dlqFirst != nil {
+		snapshot.DLQ.Enabled = dlqFirst.Enabled
+		snapshot.DLQ.Records = append(snapshot.DLQ.Records, dlqItems...)
+	}
+
+	pluginFirst, pluginItems, pluginErr := collectTopPages[control.PluginsResponse, control.PluginListEntry](
+		ctx, client, baseURL, token, "plugins",
+		func() *control.PluginsResponse { return &control.PluginsResponse{} },
+		func(p *control.PluginsResponse) control.PageMeta { return p.PageMeta },
+		func(p *control.PluginsResponse) []control.PluginListEntry { return p.Plugins },
+		topPluginItemKey,
+	)
+	if pluginErr != nil {
+		if pluginFirst == nil {
+			markProblem("plugins", "unavailable", pluginErr)
+		} else {
+			markProblem("plugins", "truncated", pluginErr)
+		}
+	}
+	if pluginFirst != nil {
+		for _, entry := range pluginItems {
 			snapshot.Plugins.Total++
 			switch entry.State {
 			case "healthy":
@@ -246,30 +429,30 @@ func fetchTopSnapshot(ctx context.Context, client *http.Client, baseURL, token s
 	}
 	if placementOK {
 		snapshot.Placement = topPlacement{
-			Enabled:                     placementResp.Watch.Enabled,
-			DryRun:                      placementResp.Watch.DryRun,
-			Running:                     placementResp.Watch.Running,
-			IntervalSeconds:             placementResp.Watch.IntervalSeconds,
-			Hysteresis:                  placementResp.Watch.Hysteresis,
-			MinViolationDurationSeconds: placementResp.Watch.MinViolationDurationSeconds,
-			CooldownSeconds:             placementResp.Watch.CooldownSeconds,
-			MaxMovesPerCycle:            placementResp.Watch.MaxMovesPerCycle,
-			Evaluations:                 placementResp.Watch.Evaluations,
-			Moves:                       placementResp.Watch.Moves,
-			MoveErrors:                  placementResp.Watch.MoveErrors,
-			WatchBackendErrors:          placementResp.Watch.WatchBackendErrors,
+			Enabled:                     placementFirst.Watch.Enabled,
+			DryRun:                      placementFirst.Watch.DryRun,
+			Running:                     placementFirst.Watch.Running,
+			IntervalSeconds:             placementFirst.Watch.IntervalSeconds,
+			Hysteresis:                  placementFirst.Watch.Hysteresis,
+			MinViolationDurationSeconds: placementFirst.Watch.MinViolationDurationSeconds,
+			CooldownSeconds:             placementFirst.Watch.CooldownSeconds,
+			MaxMovesPerCycle:            placementFirst.Watch.MaxMovesPerCycle,
+			Evaluations:                 placementFirst.Watch.Evaluations,
+			Moves:                       placementFirst.Watch.Moves,
+			MoveErrors:                  placementFirst.Watch.MoveErrors,
+			WatchBackendErrors:          placementFirst.Watch.WatchBackendErrors,
 		}
 	}
 
-	spoolByKey := make(map[string]control.SpoolItem, len(spoolResp.Accounts))
+	spoolByKey := make(map[string]control.SpoolItem, len(spoolItems))
 	if spoolOK {
-		for _, item := range spoolResp.Accounts {
+		for _, item := range spoolItems {
 			spoolByKey[item.Account.Key()] = item
 		}
 	}
-	placementByKey := make(map[string]runtime.PlacementAccountView, len(placementResp.Accounts))
+	placementByKey := make(map[string]runtime.PlacementAccountView, len(placementItems))
 	if placementOK {
-		for _, item := range placementResp.Accounts {
+		for _, item := range placementItems {
 			placementByKey[item.Account.Key()] = item
 		}
 	}
@@ -342,6 +525,20 @@ func fetchTopSnapshot(ctx context.Context, client *http.Client, baseURL, token s
 		snapshot.Unavailable = append(snapshot.Unavailable, name)
 	}
 	sort.Strings(snapshot.Unavailable)
+	for name := range truncated {
+		snapshot.Truncated = append(snapshot.Truncated, name)
+	}
+	sort.Strings(snapshot.Truncated)
+	sort.Slice(collectionErrors, func(i, j int) bool {
+		if collectionErrors[i].Resource != collectionErrors[j].Resource {
+			return collectionErrors[i].Resource < collectionErrors[j].Resource
+		}
+		if collectionErrors[i].Status != collectionErrors[j].Status {
+			return collectionErrors[i].Status < collectionErrors[j].Status
+		}
+		return collectionErrors[i].Reason < collectionErrors[j].Reason
+	})
+	snapshot.Errors = collectionErrors
 
 	snapshot.Totals = topTotals{
 		Accounts:   len(snapshot.Accounts),
@@ -438,8 +635,15 @@ func renderTopSnapshot(snapshot topSnapshot, width int) string {
 			rec.Subscription, rec.DeliveryID, rec.Attempts, truncateTopText(rec.Reason, 80))
 		shown++
 	}
+	if len(snapshot.Truncated) > 0 {
+		fmt.Fprintf(&out, "TRUNCATED %s\n", strings.Join(snapshot.Truncated, ","))
+	}
 	if len(snapshot.Unavailable) > 0 {
 		fmt.Fprintf(&out, "UNAVAILABLE %s\n", strings.Join(snapshot.Unavailable, ","))
+	}
+	for _, problem := range snapshot.Errors {
+		fmt.Fprintf(&out, "COLLECTION_ERROR %s %s: %s\n",
+			problem.Resource, problem.Status, sanitizeTopReason(problem.Reason))
 	}
 	return out.String()
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -208,7 +209,16 @@ func (a *Adapter) NotifyGroup(ctx context.Context, groupID string, msg effect.Me
 
 func (a *Adapter) historyEvent(msg incomingMessage) event.Event {
 	chatID := strconv.FormatInt(msg.PeerID, 10)
-	group := msg.MessageScene == "group"
+	scene := msg.MessageScene
+	if scene == "" {
+		if msg.Group != nil {
+			scene = "group"
+		} else {
+			scene = "friend"
+		}
+	}
+	group := scene == "group"
+	a.rememberChatScene(chatID, group, scene)
 	ev := event.Event{
 		Schema:     event.SchemaVersion,
 		ID:         "milky:history:" + strconv.FormatInt(msg.MessageSeq, 10),
@@ -252,7 +262,10 @@ func (a *Adapter) historyEvent(msg incomingMessage) event.Event {
 
 // GetMessage 实现 transport.MessageHistoryProvider。
 func (a *Adapter) GetMessage(ctx context.Context, chatID, messageID string) (event.Event, error) {
-	scene, peerID := milkyScene(chatID)
+	scene, peerID, err := a.resolveMilkyScene(chatID)
+	if err != nil {
+		return event.Event{}, err
+	}
 	seq, err := strconv.ParseInt(messageID, 10, 64)
 	if err != nil {
 		return event.Event{}, errors.New("milky: invalid message id")
@@ -266,7 +279,10 @@ func (a *Adapter) GetMessage(ctx context.Context, chatID, messageID string) (eve
 
 // GetHistory 实现 transport.MessageHistoryProvider。
 func (a *Adapter) GetHistory(ctx context.Context, chatID, before string, limit int) ([]event.Event, error) {
-	scene, peerID := milkyScene(chatID)
+	scene, peerID, err := a.resolveMilkyScene(chatID)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 20
 	}
@@ -287,15 +303,66 @@ func (a *Adapter) GetHistory(ctx context.Context, chatID, before string, limit i
 	return list, nil
 }
 
-func milkyScene(chatID string) (string, int64) {
-	scene := "group"
-	raw := chatID
-	if len(raw) > 8 && raw[:8] == "private:" {
-		scene = "friend"
-		raw = raw[8:]
+// rememberChatScene 记录会话场景（#545）：解密事件得到的裸 peer_id 在后续
+// GetMessage/GetHistory 中继续保持私聊/群聊路由，而不是默认撞到 group。
+func (a *Adapter) rememberChatScene(chatID string, group bool, rawScene string) {
+	if chatID == "" {
+		return
 	}
-	id, _ := strconv.ParseInt(raw, 10, 64)
-	return scene, id
+	scene := rawScene
+	switch scene {
+	case "group", "friend", "temp":
+	default:
+		if group {
+			scene = "group"
+		} else {
+			scene = "friend"
+		}
+	}
+	a.mu.Lock()
+	if a.chatScenes == nil {
+		a.chatScenes = make(map[string]string)
+	}
+	a.chatScenes[chatID] = scene
+	a.mu.Unlock()
+}
+
+func (a *Adapter) knownChatScene(chatID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.chatScenes == nil {
+		return ""
+	}
+	return a.chatScenes[chatID]
+}
+
+// resolveMilkyScene 解析历史查询的会话：显式 private:/group: 前缀优先；
+// 裸 ID 使用 Decode/历史响应学到的场景，未知时默认 group 保持兼容。
+func (a *Adapter) resolveMilkyScene(chatID string) (string, int64, error) {
+	raw := strings.TrimSpace(chatID)
+	scene := ""
+	switch {
+	case strings.HasPrefix(raw, "private:"):
+		scene = "friend"
+		raw = strings.TrimPrefix(raw, "private:")
+	case strings.HasPrefix(raw, "group:"):
+		scene = "group"
+		raw = strings.TrimPrefix(raw, "group:")
+	default:
+		scene = a.knownChatScene(raw)
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", 0, errors.New("milky: invalid chat id")
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return "", 0, errors.New("milky: invalid chat id")
+	}
+	if scene == "" {
+		scene = "group"
+	}
+	return scene, id, nil
 }
 
 var (

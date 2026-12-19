@@ -54,8 +54,8 @@
 // 保留；v1 的 request/reply 链、撤回/编辑墓碑、出站发送状态、消息提及
 // （mentions）等无法映射的字段在报告中显式列出（note: unmappable v1 fields），
 // 不会中止有效记录。导入按 event_id 幂等、-dry-run 不打开/创建目标存储、按批
-// 原子提交，中断后重跑不会产生重复记录或半批数据。v1 数据库以只读/immutable
-// 打开，绝不写入 v1 数据；v1 与 v2 不要同时运行同一账号。
+// 原子提交，中断后重跑不会产生重复记录或半批数据。v1 数据库（含 -wal/-shm/-journal）
+// 只读复制到私有临时快照后读取，源文件不修改；v1 与 v2 不要同时运行同一账号。
 //
 // 默认 -types=all；可用 -types 只导入部分类型。写入是幂等的：重复执行相同
 // 数据得到相同值。v2 已有不同值时默认保留 v2 并在报告中逐条提示，只有
@@ -80,6 +80,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	_ "github.com/glebarez/go-sqlite"
 
@@ -261,11 +262,12 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	acl := aclSnapshot{Entries: make(map[string]string)}
 	var db *sql.DB
 	if types.has(typePermission) || types.has(typeACL) {
-		db, err = openV1Database(*dbPath, types)
+		snap, err := openV1Database(*dbPath, types)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = db.Close() }()
+		defer func() { _ = snap.Close() }()
+		db = snap.DB()
 	}
 	if types.has(typePermission) {
 		plan, err = loadImport(db)
@@ -848,8 +850,15 @@ func appendManifestSetOp(ops *[]writeOp, ctx context.Context, scoped state.Store
 	return nil
 }
 
+const importRollbackTimeout = 10 * time.Second
+
 // applyOps 顺序写入并记录旧值；任一写入失败时回滚已写入的 key。
+// 回滚使用脱离调用方取消信号的独立有界上下文，避免 SIGINT/超时后
+// 回滚写入同样以 context canceled 失败而留下部分导入状态（#566）。
 func applyOps(ctx context.Context, scoped state.Store, ops []writeOp) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	type applied struct {
 		op      writeOp
 		old     []byte
@@ -857,21 +866,23 @@ func applyOps(ctx context.Context, scoped state.Store, ops []writeOp) error {
 	}
 	done := make([]applied, 0, len(ops))
 	rollback := func(cause error) error {
-		var errs []error
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importRollbackTimeout)
+		defer cancel()
+		var rollbackErrs []error
 		for _, item := range slices.Backward(done) {
 
 			var err error
 			if item.existed {
-				err = scoped.Put(ctx, item.op.namespace, item.op.key, item.old)
+				err = scoped.Put(rollbackCtx, item.op.namespace, item.op.key, item.old)
 			} else {
-				err = scoped.Delete(ctx, item.op.namespace, item.op.key)
+				err = scoped.Delete(rollbackCtx, item.op.namespace, item.op.key)
 			}
 			if err != nil {
-				errs = append(errs, err)
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback %s/%s: %w", item.op.namespace, item.op.key, err))
 			}
 		}
-		if len(errs) > 0 {
-			return errors.Join(append([]error{cause}, errs...)...)
+		if len(rollbackErrs) > 0 {
+			return errors.Join(append([]error{cause, errors.New("rollback incomplete; partial import state may remain")}, rollbackErrs...)...)
 		}
 		return cause
 	}
@@ -1234,18 +1245,18 @@ func aclModeMismatchError(effective, v1Mode string) error {
 		effective, v1Mode)
 }
 
-// openV1Database 以只读/immutable 方式打开 v1 SQLite 数据库（#348）。
+// openV1Database 在私有临时快照上打开 v1 SQLite 数据库（#348/#566）。
 //
-// 路径不存在、为空文件或不是文件时直接返回可操作错误，绝不通过 sql.Open
-// 创建新的空数据库；同时要求所选 -types 至少有对应的 v1 表，避免把库路径
-// 打错或类型选错当成“成功导入 0 条”。
-func openV1Database(path string, types importTypes) (*sql.DB, error) {
+// 源库与 -wal/-shm/-journal 旁路文件只读复制后，以读写模式打开副本，保证
+// 未 checkpoint 的 WAL 提交可见且绝不写入 v1 源文件。路径不存在、为空文件、
+// 不是文件或所选 -types 没有任何对应 v1 表时返回可操作错误并清理快照。
+func openV1Database(path string, types importTypes) (*sqliteSnapshot, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("v1 db path is empty (set -db)")
 	}
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("open v1 db %s: file does not exist; check -db (importer opens v1 data read-only and never creates a new database)", path)
+		return nil, fmt.Errorf("open v1 db %s: file does not exist; check -db (importer reads v1 data through a private read-only snapshot and never creates a new database)", path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open v1 db %s: %w", path, err)
@@ -1256,23 +1267,17 @@ func openV1Database(path string, types importTypes) (*sql.DB, error) {
 	if info.Size() == 0 {
 		return nil, fmt.Errorf("open v1 db %s: file is empty (0 bytes); check -db or copy the complete v1 bot.db", path)
 	}
-	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23", " ", "%20").Replace(filepath.ToSlash(path))
-	dsn := "file:" + escaped + "?mode=ro&immutable=1"
-	db, err := sql.Open("sqlite", dsn)
+	snap, err := openSQLiteSnapshot(path)
 	if err != nil {
-		return nil, fmt.Errorf("open v1 db %s read-only: %w", path, err)
-	}
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("open v1 db %s read-only: %w", path, err)
+		return nil, fmt.Errorf("open v1 db %s via private snapshot: %w", path, err)
 	}
 	requested := requestedV1Tables(types)
 	if len(requested) > 0 {
 		found := make([]string, 0, len(requested))
 		for _, table := range requested {
-			ok, err := tableExists(db, table)
+			ok, err := tableExists(snap.DB(), table)
 			if err != nil {
-				_ = db.Close()
+				_ = snap.Close()
 				return nil, fmt.Errorf("inspect v1 db %s: %w", path, err)
 			}
 			if ok {
@@ -1280,12 +1285,12 @@ func openV1Database(path string, types importTypes) (*sql.DB, error) {
 			}
 		}
 		if len(found) == 0 {
-			_ = db.Close()
+			_ = snap.Close()
 			return nil, fmt.Errorf("v1 db %s contains none of the requested tables for -types %s (want one of: %s); check -db path and -types",
 				path, strings.Join(types.names(), ","), strings.Join(requested, ", "))
 		}
 	}
-	return db, nil
+	return snap, nil
 }
 
 func requestedV1Tables(types importTypes) []string {

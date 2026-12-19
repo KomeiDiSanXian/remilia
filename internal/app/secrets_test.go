@@ -388,6 +388,62 @@ func TestParseConfigEncryptionValidationAndReadiness(t *testing.T) {
 	}
 }
 
+// TestEncryptionKeyConfigUsesUnambiguousDecode604 覆盖 #604 的配置/Keyring 集成：
+// 32 位 hex 配置按 16 字节密钥生效，raw: 可固定字面原文，畸形配置早期失败且不回显密钥。
+func TestEncryptionKeyConfigUsesUnambiguousDecode604(t *testing.T) {
+	hexKey := strings.Repeat("7a", 16)
+	rawKey := "raw:" + strings.Repeat("G", 32)
+	body := secretBaseConfig(fmt.Sprintf(`
+secrets:
+  encryption:
+    enabled: true
+    active_key_id: k1
+    keys:
+      - id: k1
+        key: %q
+      - id: k2
+        key: %q
+`, hexKey, rawKey))
+	cfg, err := ParseConfig([]byte(body))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	ring, err := cfg.EncryptionKeyring()
+	if err != nil {
+		t.Fatalf("EncryptionKeyring: %v", err)
+	}
+	blob, err := ring.Seal("acct/604", []byte("config-key-roundtrip"))
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	expected, err := envelope.NewKeyring("k1",
+		envelope.Key{ID: "k1", Material: bytes.Repeat([]byte{0x7a}, 16)},
+		envelope.Key{ID: "k2", Material: []byte(strings.Repeat("G", 32))},
+	)
+	if err != nil {
+		t.Fatalf("expected keyring: %v", err)
+	}
+	got, err := expected.Open("acct/604", blob)
+	if err != nil || string(got) != "config-key-roundtrip" {
+		t.Fatalf("expected key did not open config ciphertext: (%q, %v)", got, err)
+	}
+
+	badBody := secretBaseConfig(`
+secrets:
+  encryption:
+    enabled: true
+    active_key_id: k1
+    keys:
+      - id: k1
+        key: "raw:CONFIG-SECRET-LEAK-604"
+`)
+	if _, err := ParseConfig([]byte(badBody)); err == nil || !strings.Contains(err.Error(), "16, 24 or 32") {
+		t.Fatalf("ParseConfig malformed key error = %v, want key length validation error", err)
+	} else if strings.Contains(err.Error(), "CONFIG-SECRET-LEAK-604") {
+		t.Fatalf("ParseConfig error leaked key material: %v", err)
+	}
+}
+
 func TestParseConfigEncryptionKeyFromExternalProviderOfflinePending(t *testing.T) {
 	key := strings.Repeat("33", 32)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

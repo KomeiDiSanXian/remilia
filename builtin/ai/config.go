@@ -476,8 +476,15 @@ func loadConfig(values map[string]any) (pluginConfig, error) {
 		if strings.TrimSpace(cfg.apiKey) == "" {
 			return cfg, fmt.Errorf("ai: api_key is required for provider anthropic")
 		}
-		if cfg.reasoningEffort != "" && cfg.maxTokens <= 1024 {
-			return cfg, fmt.Errorf("ai: reasoning_effort requires max_tokens > 1024 for provider anthropic")
+		if cfg.reasoningEffort != "" {
+			budget := coreai.AnthropicReasoningBudget(cfg.reasoningEffort, 0)
+			effectiveMax := cfg.maxTokens
+			if effectiveMax <= 0 {
+				effectiveMax = defaultMaxTokens
+			}
+			if budget >= effectiveMax {
+				return cfg, fmt.Errorf("ai: reasoning_effort %q requires max_tokens > %d (thinking budget %d) for provider anthropic", cfg.reasoningEffort, budget, budget)
+			}
 		}
 		if _, err := coreai.NewAnthropicProvider(coreai.AnthropicConfig{
 			BaseURL:       cfg.baseURL,

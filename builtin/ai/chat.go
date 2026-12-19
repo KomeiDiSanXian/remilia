@@ -198,19 +198,33 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 		return resp, nil
 	}
 	var text strings.Builder
+	var reasoning strings.Builder
 	seq := 0
+	hasContent := false
+	lastEmitted := ""
 	var resp coreai.Response
 	err := p.provider.Stream(ctx, req, func(delta coreai.Delta) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 推理增量不展示到平台，避免泄露内部思考内容。
+		// 推理增量不展示到平台，避免泄露内部思考内容；仅保留供工具轮回放。
+		if delta.Reasoning != "" {
+			reasoning.WriteString(delta.Reasoning)
+		}
+		if len(delta.ThinkingBlocks) > 0 {
+			resp.Message.ThinkingBlocks = append(resp.Message.ThinkingBlocks, delta.ThinkingBlocks...)
+		}
 		if delta.Content != "" {
 			text.WriteString(delta.Content)
-			if err := c.Stream(id, seq, false, p.redact(text.String())); err != nil {
-				return err
+			hasContent = true
+			safe := p.redactStream(text.String())
+			if safe != lastEmitted {
+				if err := c.Stream(id, seq, false, safe); err != nil {
+					return err
+				}
+				seq++
+				lastEmitted = safe
 			}
-			seq++
 		}
 		if len(delta.ToolCalls) > 0 {
 			resp.Message.ToolCalls = append([]coreai.ToolCall(nil), delta.ToolCalls...)
@@ -224,18 +238,20 @@ func (p *Plugin) complete(ctx context.Context, c *engine.Context, req coreai.Req
 		return coreai.Response{}, err
 	}
 	resp.Message.Role = coreai.RoleAssistant
+	resp.Message.Reasoning = reasoning.String()
 	resp.Message.Content = p.redact(text.String())
 	resp.Model = req.Model
 	if len(resp.Message.ToolCalls) == 0 {
-		if seq == 0 {
-			text.WriteString("（模型没有返回内容）")
+		finalText := resp.Message.Content
+		if !hasContent {
+			finalText = p.redact("（模型没有返回内容）")
 		}
-		if err := c.Stream(id, seq, true, p.redact(text.String())); err != nil {
+		if err := c.Stream(id, seq, true, finalText); err != nil {
 			return coreai.Response{}, err
 		}
-	} else if seq > 0 {
+	} else if hasContent || seq > 0 {
 		// 模型同时给了正文与工具调用：先结束本条流，下一轮使用新的流 ID。
-		if err := c.Stream(id, seq, true, p.redact(text.String())); err != nil {
+		if err := c.Stream(id, seq, true, resp.Message.Content); err != nil {
 			return coreai.Response{}, err
 		}
 	}

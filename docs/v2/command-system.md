@@ -178,6 +178,8 @@ mode, _ := bound.String("mode")
 - engine 用注入的 `Authorizer` 统一判定 `Definition.Permissions` / `Matcher.Permissions`。
 - 群主/群管理员只获得会话级 `chat-admin`；账号级命令需要 owner/admin 配置或 `/perm grant`。
 - `builtin/help` 读取 `Engine.Commands()` 的 `Definition` 元数据；`Category`/`Summary`/`Usage`/`Subcommands`/`Arguments`/`Examples`/`Hidden` 会直接影响 `/help` 展示。
+- `builtin/help` 按 `Prefix+Name` 合并同一命令在群聊/私聊等不同消息类型下的重复注册，每个命令只展示一次并合并别名/权限/示例等元数据（仅所有重复定义都隐藏时才隐藏）；`Engine.Commands()` 本身仍逐个 matcher 返回，其他消费者按需自行去重。
+- `builtin/about` 优先使用 `Context.Services[plugin.ServiceVersion]`（`plugin.VersionInfo` 值或指针）展示发行版本/框架版本/提交/构建时间；服务缺失、类型不匹配或版本字段为空时回退到 `debug.ReadBuildInfo()`/`dev`，输出格式稳定。
 - 命令名/别名不能含空白；非法正则/定义由 `Engine.Validate()` 返回。
 
 ## 内置规则命令：自定义命令与自动回复

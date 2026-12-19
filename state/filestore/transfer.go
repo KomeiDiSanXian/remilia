@@ -223,6 +223,9 @@ func (s *Store) ReplaceScope(ctx context.Context, prefix string, entries []state
 		}
 		return abort(fmt.Errorf("filestore: activate staging: %w", err))
 	}
+	// 目标目录已被替换；立即清空内存 namespace 缓存，后续 journal/清理步骤
+	// 失败时 Get/List/Put 也必须读取并写入新激活的快照，不能回写旧缓存（#603）。
+	s.namespaces = make(map[string]*namespace)
 	js.Phase = replacePhaseActivated
 	if err := writeReplaceJournal(journalPath, js); err != nil {
 		// 新目标已经激活且完整；保留 journal 让下次恢复清理旧目录并提交。
@@ -242,7 +245,6 @@ func (s *Store) ReplaceScope(ctx context.Context, prefix string, entries []state
 		return fmt.Errorf("filestore: remove journal: %w", err)
 	}
 	syncDir(parent)
-	s.namespaces = make(map[string]*namespace)
 	if err := s.replaceFault("replace.committed"); err != nil {
 		return fmt.Errorf("filestore: replace committed: %w", err)
 	}

@@ -2,7 +2,7 @@
 //
 // 用法：
 //
-//	go run ./cmd/plugin-sign keygen -out key.json [-id deploy-2026]
+//	go run ./cmd/plugin-sign keygen -out key.json [-id deploy-2026] [-force]
 //	go run ./cmd/plugin-sign sign -key key.json -manifest manifest.json \
 //	    -artifact plugin.wasm -lockfile plugin.lock
 //	go run ./cmd/plugin-sign verify -lockfile plugin.lock -key key.pub \
@@ -91,12 +91,13 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, `plugin-sign - plugin supply chain signing tool
 
 Usage:
-  plugin-sign keygen -out key.json [-id <key-id>]
+  plugin-sign keygen -out key.json [-id <key-id>] [-force]
   plugin-sign sign -key key.json -manifest manifest.json -artifact <path> -lockfile plugin.lock
   plugin-sign verify -lockfile plugin.lock -key <key.json|key.pub> -artifact <path> [-manifest manifest.json] [-name <plugin>] [-revoked id1,id2]
 
 Notes:
-  - keygen writes both the private and public key (JSON, 0600).
+  - keygen writes both the private and public key atomically (JSON, 0600) and
+    refuses to overwrite an existing file unless -force is explicitly passed.
   - sign canonicalizes the manifest through plugin.Manifest; formatting changes do not invalidate signatures.
   - wasm entries always require an artifact; builtin/native entries may omit it.
   - verify accepts a keygen JSON file or a raw base64 ed25519 public key.`)
@@ -111,6 +112,7 @@ func runKeygenIO(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	out := fs.String("out", "", "output key file (JSON)")
 	id := fs.String("id", "", "key id (default: derived from the public key)")
+	force := fs.Bool("force", false, "overwrite an existing key file (default: refuse)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -137,10 +139,12 @@ func runKeygenIO(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("keygen: encode key: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(*out, data, 0o600); err != nil {
+	if err := writeKeyFileAtomic(*out, data, *force); err != nil {
 		return fmt.Errorf("keygen: write %s: %w", *out, err)
 	}
-	fmt.Fprintf(stdout, "wrote %s (key_id=%s)\n", *out, keyID)
+	if _, err := fmt.Fprintf(stdout, "wrote %s (key_id=%s)\n", *out, keyID); err != nil {
+		return fmt.Errorf("keygen: report output: %w", err)
+	}
 	return nil
 }
 

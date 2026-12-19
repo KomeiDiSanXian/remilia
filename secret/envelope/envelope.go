@@ -123,7 +123,16 @@ func (k *Keyring) HasKey(id string) bool {
 	return ok
 }
 
-// DecodeKey 解析 base64/hex 编码的 16/24/32 字节密钥；错误不包含密钥文本。
+// DecodeKey 解析密钥配置为 16/24/32 字节密钥材料（#604）；错误不包含密钥文本。
+//
+// 支持显式前缀 hex:、base64:、raw:（大小写不敏感）。无前缀时按确定性顺序解析：
+//  1. 合法 hex 且解码后为 16/24/32 字节；
+//  2. 合法 base64（标准/Raw/URL）且解码后为 16/24/32 字节；
+//  3. 恰好 16/24/32 字节的字面原文（仅在不是合法 hex/base64 密钥时）。
+//
+// 因此 32 位十六进制字符串按 16 字节 hex 解析；32 位 base64 字母表字符串按
+// 24 字节 base64 解析，若需表示字面原文（含 32 字节纯字母数字密钥）必须加
+// raw: 前缀，若需把纯 hex 文本按 base64 解析必须加 base64: 前缀。
 func DecodeKey(encoded string) ([]byte, error) {
 	s := strings.TrimSpace(encoded)
 	if s == "" {
@@ -131,7 +140,7 @@ func DecodeKey(encoded string) ([]byte, error) {
 	}
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "hex:") {
-		key, err := hex.DecodeString(s[len("hex:"):])
+		key, err := hex.DecodeString(strings.TrimSpace(s[len("hex:"):]))
 		if err != nil {
 			return nil, fmt.Errorf("%w: key is not valid hex", ErrInvalidKey)
 		}
@@ -140,6 +149,14 @@ func DecodeKey(encoded string) ([]byte, error) {
 	if strings.HasPrefix(lower, "base64:") {
 		return decodeBase64Key(s[len("base64:"):])
 	}
+	if strings.HasPrefix(lower, "raw:") {
+		return validateKeyMaterial([]byte(s[len("raw:"):]))
+	}
+	if key, err := hex.DecodeString(s); err == nil {
+		if _, ok := keySizes[len(key)]; ok {
+			return key, nil
+		}
+	}
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 		if key, err := enc.DecodeString(s); err == nil {
 			if _, ok := keySizes[len(key)]; ok {
@@ -147,15 +164,10 @@ func DecodeKey(encoded string) ([]byte, error) {
 			}
 		}
 	}
-	if key, err := hex.DecodeString(s); err == nil {
-		if _, ok := keySizes[len(key)]; ok {
-			return key, nil
-		}
-	}
 	if _, ok := keySizes[len(s)]; ok {
 		return []byte(s), nil
 	}
-	return nil, fmt.Errorf("%w: key must be base64/hex with 16, 24 or 32 decoded bytes", ErrInvalidKey)
+	return nil, fmt.Errorf("%w: key must be hex/base64/raw with 16, 24 or 32 bytes (use hex:/base64:/raw: prefix when ambiguous)", ErrInvalidKey)
 }
 
 func decodeBase64Key(s string) ([]byte, error) {

@@ -646,7 +646,7 @@ func renderReadme(opts Options) string {
 		"{{BT}}{{BT}}{{BT}}bash\n" +
 		"# 仅 lint（不需要签名）\n" +
 		"go run ./tools/pluginlint <项目目录>\n\n" +
-		"# 1. 生成开发签名密钥（私钥不要提交；keys/ 已在 .gitignore 中）\n" +
+		"# 1. 生成开发签名密钥（私钥不要提交；keys/ 已在 .gitignore 中；已存在时默认拒绝覆盖，轮换需显式加 -force）\n" +
 		"go run ./cmd/plugin-sign keygen -out keys/dev.json -id dev\n\n" +
 		"# 2. 把 keys/dev.json 的 public_key 填入 remilia.yaml 的 plugins.trust.keys，\n" +
 		"#    取消 plugins.trust 注释，并按需修改 lockfile 路径\n\n" +

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,18 +25,23 @@ import (
 
 // milkyCalls 记录假 Milky 服务端收到的 action 请求体。
 type milkyCalls struct {
+	mu     sync.Mutex
 	bodies map[string][][]byte
 	order  []string
 }
 
 func (c *milkyCalls) record(action string, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
+	c.mu.Lock()
 	c.order = append(c.order, action)
 	c.bodies[action] = append(c.bodies[action], raw)
+	c.mu.Unlock()
 }
 
 func (c *milkyCalls) last(t *testing.T, action string) []byte {
 	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	rows := c.bodies[action]
 	if len(rows) == 0 {
 		t.Fatalf("no request for %s (order %+v)", action, c.order)
@@ -43,7 +49,11 @@ func (c *milkyCalls) last(t *testing.T, action string) []byte {
 	return rows[len(rows)-1]
 }
 
-func (c *milkyCalls) count(action string) int { return len(c.bodies[action]) }
+func (c *milkyCalls) count(action string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.bodies[action])
+}
 
 // newMilkyFixture 起一个按 action 返回固定 JSON 的假 Milky 服务端；
 // responses 里没有的 action 返回 HTTP 404，用于验证 ErrNotSupported。
