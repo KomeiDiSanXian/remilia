@@ -60,8 +60,8 @@ func New() *plugin.Descriptor {
 type Plugin struct{}
 
 func render(eng *engine.Engine, args []string) string {
-	infos := eng.Commands()
-	filtered := infos[:0]
+	infos := dedupeCommands(eng.Commands())
+	filtered := make([]engine.CommandInfo, 0, len(infos))
 	for _, info := range infos {
 		if info.Hidden {
 			continue
@@ -75,6 +75,151 @@ func render(eng *engine.Engine, args []string) string {
 		return "未找到命令：" + args[0]
 	}
 	return list(filtered)
+}
+
+// dedupeCommands 按 prefix+name 合并同一命令在不同消息类型下的重复注册，
+// 保留首次出现顺序并按 category/name/prefix 排序，保证 /help 输出稳定（#578）。
+func dedupeCommands(infos []engine.CommandInfo) []engine.CommandInfo {
+	out := make([]engine.CommandInfo, 0, len(infos))
+	index := make(map[string]int, len(infos))
+	for _, info := range infos {
+		key := info.Prefix + "\x00" + info.Name
+		if i, ok := index[key]; ok {
+			out[i] = mergeCommandInfo(out[i], info)
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, cloneCommandInfo(info))
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Category != out[j].Category {
+			return out[i].Category < out[j].Category
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Prefix < out[j].Prefix
+	})
+	return out
+}
+
+func cloneCommandInfo(in engine.CommandInfo) engine.CommandInfo {
+	out := in
+	out.Aliases = append([]string(nil), in.Aliases...)
+	out.Permissions = append([]string(nil), in.Permissions...)
+	out.Subcommands = append([]command.Subcommand(nil), in.Subcommands...)
+	for i := range out.Subcommands {
+		out.Subcommands[i].Permissions = append([]string(nil), in.Subcommands[i].Permissions...)
+	}
+	out.Arguments = cloneCommandArguments(in.Arguments)
+	out.Examples = append([]string(nil), in.Examples...)
+	return out
+}
+
+func cloneCommandArguments(in []command.Argument) []command.Argument {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]command.Argument, len(in))
+	copy(out, in)
+	for i := range out {
+		out[i].Choices = append([]string(nil), in[i].Choices...)
+		if in[i].Min != nil {
+			v := *in[i].Min
+			out[i].Min = &v
+		}
+		if in[i].Max != nil {
+			v := *in[i].Max
+			out[i].Max = &v
+		}
+	}
+	return out
+}
+
+// mergeCommandInfo 合并重复注册的命令元数据：空字段由后续定义补齐，
+// 别名/权限/示例/子命令/参数按稳定顺序去重并集；仅当所有定义都隐藏时保持隐藏。
+func mergeCommandInfo(base, next engine.CommandInfo) engine.CommandInfo {
+	if base.Usage == "" {
+		base.Usage = next.Usage
+	}
+	if base.Summary == "" {
+		base.Summary = next.Summary
+	}
+	if base.Description == "" {
+		base.Description = next.Description
+	}
+	if base.Category == "" {
+		base.Category = next.Category
+	}
+	base.Aliases = unionStrings(base.Aliases, next.Aliases)
+	base.Permissions = unionStrings(base.Permissions, next.Permissions)
+	base.Examples = unionStrings(base.Examples, next.Examples)
+	base.Hidden = base.Hidden && next.Hidden
+	base.Subcommands = mergeSubcommands(base.Subcommands, next.Subcommands)
+	base.Arguments = mergeArguments(base.Arguments, next.Arguments)
+	return base
+}
+
+func unionStrings(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func mergeSubcommands(base, extra []command.Subcommand) []command.Subcommand {
+	if len(extra) == 0 {
+		return base
+	}
+	index := make(map[string]int, len(base))
+	for i, sub := range base {
+		index[sub.Name] = i
+	}
+	for _, sub := range extra {
+		if i, ok := index[sub.Name]; ok {
+			if base[i].Usage == "" {
+				base[i].Usage = sub.Usage
+			}
+			if base[i].Summary == "" {
+				base[i].Summary = sub.Summary
+			}
+			base[i].Permissions = unionStrings(base[i].Permissions, sub.Permissions)
+			continue
+		}
+		index[sub.Name] = len(base)
+		sub.Permissions = append([]string(nil), sub.Permissions...)
+		base = append(base, sub)
+	}
+	return base
+}
+
+func mergeArguments(base, extra []command.Argument) []command.Argument {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base))
+	for _, arg := range base {
+		seen[arg.Name] = struct{}{}
+	}
+	for _, arg := range extra {
+		if _, ok := seen[arg.Name]; ok {
+			continue
+		}
+		seen[arg.Name] = struct{}{}
+		base = append(base, arg)
+	}
+	return base
 }
 
 func find(infos []engine.CommandInfo, name string) (engine.CommandInfo, bool) {
