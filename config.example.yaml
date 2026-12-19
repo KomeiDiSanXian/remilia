@@ -132,7 +132,8 @@ egress:
   subscriptions: []
   # subscriptions:
   #   - name: audit
-  #     url: "https://audit.example.com/remilia/events"  # 只允许 https；http 仅回环
+  #     url: "https://audit.example.com/remilia/events"  # 只允许 https；http 仅回环；默认仅跟随同源 307/308
+  #                                                      # （拒绝跨源/降级/301/302/303/循环，3xx 失败进 DLQ）
   #     secret: "${EGRESS_AUDIT_SECRET}"     # 也可用 secret:env/... 或 secret:file/...@v2
   #     secret_previous: "${EGRESS_AUDIT_SECRET_OLD}" # 轮换重叠；订阅密钥变更可热加载
   #     timeout: 10s
