@@ -62,6 +62,10 @@ func main() {
 			os.Exit(runBackupCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "state":
 			os.Exit(runStateCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "dlq":
+			os.Exit(runDLQCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "storage":
+			os.Exit(runStorageCommand(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	if err := run(); err != nil {

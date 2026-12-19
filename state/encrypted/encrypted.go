@@ -261,34 +261,68 @@ func (s *Store) matches(old []byte, found bool, current []byte) (bool, error) {
 	return bytes.Equal(plain, old), nil
 }
 
+// ErrIncompleteMigration 表示 namespace 验证时仍存在未迁移到 active key 的记录。
+var ErrIncompleteMigration = errors.New("state/encrypted: incomplete migration")
+
+// MigrateOptions 控制迁移行为。
+type MigrateOptions struct {
+	// DryRun 为 true 时只扫描并验证可读性/统计待迁移数量，不写入任何记录。
+	DryRun bool
+}
+
 // MigrateNamespace 将 namespace 内所有记录（历史明文或旧 key 密文）重加密为
 // active key 下的密文；已使用 active key 的记录保持不变，重复执行幂等。
 //
 // 并发修改通过 CAS 检测：若某条记录在迁移期间被并发更新，则重新读取并在
 // 有限次数内重试；仍冲突则返回错误，不覆盖新值。
 func (s *Store) MigrateNamespace(ctx context.Context, namespace string) (Migrated, error) {
+	return s.MigrateNamespaceWithOptions(ctx, namespace, MigrateOptions{})
+}
+
+// MigrateNamespaceWithOptions 是 MigrateNamespace 的可统计/预演版本。
+//
+// 记录级迁移使用 CAS 原地重加密，保留 key/namespace/TTL 与其它记录；
+// 单条损坏/错误密钥返回类型化 envelope 错误且不覆盖该记录，已迁移的记录
+// 保持完整，可从失败点继续重跑（恢复幂等）。
+func (s *Store) MigrateNamespaceWithOptions(ctx context.Context, namespace string, opts MigrateOptions) (Migrated, error) {
 	if s == nil || s.inner == nil {
 		return Migrated{}, errors.New("state/encrypted: store is nil")
 	}
 	if err := state.ValidateNamespace(namespace); err != nil {
 		return Migrated{}, err
 	}
-	items, err := s.inner.List(ctx, namespace, "", 0)
+	keys, err := s.namespaceKeys(ctx, namespace)
 	if err != nil {
 		return Migrated{}, err
 	}
 	var result Migrated
-	for _, item := range items {
+	for _, key := range keys {
 		result.Scanned++
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		changed, err := s.migrateKey(ctx, namespace, item.Key)
+		outcome, err := s.migrateKey(ctx, namespace, key, opts.DryRun)
 		if err != nil {
-			return result, fmt.Errorf("state/encrypted: migrate %s/%s: %w", namespace, item.Key, err)
+			return result, fmt.Errorf("state/encrypted: migrate %s/%s: %w", namespace, key, err)
 		}
-		if changed {
-			result.Migrated++
+		switch outcome {
+		case migrationAlreadyActive:
+			result.AlreadyActive++
+		case migrationLegacy:
+			result.LegacyPlaintext++
+			if opts.DryRun {
+				result.WouldMigrate++
+			} else {
+				result.Migrated++
+			}
+		case migrationOldKey:
+			if opts.DryRun {
+				result.WouldMigrate++
+			} else {
+				result.Migrated++
+			}
+		case migrationVanished:
+			result.Scanned--
 		}
 	}
 	return result, nil
@@ -296,62 +330,156 @@ func (s *Store) MigrateNamespace(ctx context.Context, namespace string) (Migrate
 
 // Migrated 是迁移统计。
 type Migrated struct {
-	Scanned  int
-	Migrated int
+	Scanned         int `json:"scanned"`
+	Migrated        int `json:"migrated"`
+	AlreadyActive   int `json:"already_active"`
+	LegacyPlaintext int `json:"legacy_plaintext"`
+	WouldMigrate    int `json:"would_migrate,omitempty"`
 }
 
-func (s *Store) migrateKey(ctx context.Context, namespace, key string) (bool, error) {
+type migrationOutcome int
+
+const (
+	migrationAlreadyActive migrationOutcome = iota
+	migrationLegacy
+	migrationOldKey
+	migrationVanished
+)
+
+// namespaceKeys 只读枚举 namespace 内的存活 key。
+//
+// 优先使用 state.Exporter（filestore/sqlite 的 ExportNamespace 不会顺带清理过期
+// 记录），从而保证 dry-run 与 inspect 路径不修改底层文件；不支持 Exporter 的
+// 自定义 store 回退到 List。
+func (s *Store) namespaceKeys(ctx context.Context, namespace string) ([]string, error) {
+	if exp, ok := s.inner.(state.Exporter); ok {
+		entries, err := exp.ExportNamespace(ctx, namespace)
+		if err != nil {
+			return nil, err
+		}
+		keys := make([]string, 0, len(entries))
+		for _, item := range entries {
+			keys = append(keys, item.Key)
+		}
+		return keys, nil
+	}
+	items, err := s.inner.List(ctx, namespace, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		keys = append(keys, item.Key)
+	}
+	return keys, nil
+}
+
+func (s *Store) migrateKey(ctx context.Context, namespace, key string, dryRun bool) (migrationOutcome, error) {
 	const maxAttempts = 4
 	for range maxAttempts {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return migrationAlreadyActive, err
 		}
 		raw, err := s.inner.Get(ctx, namespace, key)
 		if err != nil {
 			if errors.Is(err, state.ErrNotFound) {
-				return false, nil
+				return migrationVanished, nil
 			}
-			return false, err
+			return migrationAlreadyActive, err
 		}
 		if envelope.IsSealed(raw) {
-			if id, err := envelope.HeaderKeyID(raw); err == nil && id == s.keyring.ActiveKeyID() {
+			id, idErr := envelope.HeaderKeyID(raw)
+			if idErr == nil && id == s.keyring.ActiveKeyID() {
 				if _, err := s.keyring.Open(s.scope, raw); err == nil {
-					return false, nil
+					return migrationAlreadyActive, nil
 				}
 			}
 			// 旧 key 密文或损坏密文：先用当前 keyring 解密；损坏返回类型化错误。
 			plain, err := s.keyring.Open(s.scope, raw)
 			if err != nil {
-				return false, fmt.Errorf("open existing ciphertext: %w", err)
+				return migrationOldKey, fmt.Errorf("open existing ciphertext: %w", err)
+			}
+			if dryRun {
+				return migrationOldKey, nil
 			}
 			sealed, err := s.seal(plain)
 			if err != nil {
-				return false, err
+				return migrationOldKey, err
 			}
 			ok, err := s.inner.CAS(ctx, namespace, key, raw, sealed)
 			if err != nil {
-				return false, err
+				return migrationOldKey, err
 			}
 			if ok {
-				return true, nil
+				return migrationOldKey, nil
 			}
 			continue
 		}
 		// 历史明文：迁移路径允许读取以便加密。
+		if dryRun {
+			return migrationLegacy, nil
+		}
 		plain := state.CloneValue(raw)
 		sealed, err := s.seal(plain)
 		if err != nil {
-			return false, err
+			return migrationLegacy, err
 		}
 		ok, err := s.inner.CAS(ctx, namespace, key, raw, sealed)
 		if err != nil {
-			return false, err
+			return migrationLegacy, err
 		}
 		if ok {
-			return true, nil
+			return migrationLegacy, nil
 		}
 	}
-	return false, errors.New("concurrent modification exceeded retry budget")
+	return migrationOldKey, errors.New("concurrent modification exceeded retry budget")
+}
+
+// VerifyNamespace 重新枚举并解密 namespace，确认所有存活记录都已使用 active
+// key 加密且可解密，且不存在历史明文或旧 key 残留；返回验证的存活记录数。
+func (s *Store) VerifyNamespace(ctx context.Context, namespace string) (int, error) {
+	if s == nil || s.inner == nil {
+		return 0, errors.New("state/encrypted: store is nil")
+	}
+	if err := state.ValidateNamespace(namespace); err != nil {
+		return 0, err
+	}
+	exp, ok := s.inner.(state.Exporter)
+	if !ok {
+		return 0, fmt.Errorf("%w: %T does not implement state.Exporter", state.ErrUnsupportedOperation, s.inner)
+	}
+	rawEntries, err := exp.ExportNamespace(ctx, namespace)
+	if err != nil {
+		return 0, err
+	}
+	active := s.keyring.ActiveKeyID()
+	for _, item := range rawEntries {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if !envelope.IsSealed(item.Value) {
+			return 0, fmt.Errorf("%w: %w: %s/%s is still plaintext", ErrIncompleteMigration, envelope.ErrPlaintext, namespace, item.Key)
+		}
+		id, err := envelope.HeaderKeyID(item.Value)
+		if err != nil {
+			return 0, fmt.Errorf("state/encrypted: verify %s/%s: %w", namespace, item.Key, err)
+		}
+		if id != active {
+			return 0, fmt.Errorf("%w: %s/%s is still encrypted with key %q (active %q)", ErrIncompleteMigration, namespace, item.Key, id, active)
+		}
+		if _, err := s.keyring.Open(s.scope, item.Value); err != nil {
+			return 0, fmt.Errorf("state/encrypted: verify %s/%s: %w", namespace, item.Key, err)
+		}
+	}
+	// 再通过加密包装导出，确认读取路径（公开 API）同样可用。
+	exported, err := s.ExportNamespace(ctx, namespace)
+	if err != nil {
+		return 0, err
+	}
+	if len(exported) != len(rawEntries) {
+		return 0, fmt.Errorf("%w: export count=%d raw count=%d", ErrIncompleteMigration, len(exported), len(rawEntries))
+	}
+	return len(rawEntries), nil
 }
 
 // 编译期接口断言。

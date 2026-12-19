@@ -15,7 +15,11 @@ import (
 )
 
 // Record 是一条死信记录。
+//
+// ID 是可选的新增字段（旧文件无此字段时由读取器按内容确定性推导），
+// 其它字段保持与历史 handler.jsonl 完全兼容。
 type Record struct {
+	ID      string      `json:"id,omitempty"`
 	Time    time.Time   `json:"time"`
 	Event   event.Event `json:"event"`
 	Error   string      `json:"error"`
@@ -53,6 +57,7 @@ func (f *File) Append(ctx context.Context, ev event.Event, cause error) error {
 		return nil
 	}
 	rec := Record{Time: time.Now().UTC(), Event: ev, Error: cause.Error()}
+	rec.ID = DeriveRecordID(rec)
 	raw, err := jsonx.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("dlq: encode: %w", err)

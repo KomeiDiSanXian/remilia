@@ -290,3 +290,5 @@ remilia state migrate --config config.v2.yaml \
     大规模重复原子写临时文件清理测试；Redis/etcd 服务测试在本地未配置环境时显式跳过，由
     CI services 执行。
 - 变异红/绿证据见 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md) 的 #428 / #535 行。
+- 相关运维命令：密钥轮换迁移见 [`remilia state reencrypt`](./SECRETS.md#43-密钥轮换流程remilia-state-reencrypt)；
+  本地存储健康检查与离线安全修复见 [`remilia storage inspect|repair`](./STORAGE.md)。

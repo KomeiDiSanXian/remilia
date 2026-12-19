@@ -289,6 +289,35 @@ func HeaderKeyID(blob []byte) (string, error) {
 	return hdr.KeyID, nil
 }
 
+// HeaderScope 返回密文头部绑定的作用域；非信封数据返回 ErrCorrupt。
+func HeaderScope(blob []byte) (string, error) {
+	hdr, _, _, err := parseBlob(blob)
+	if err != nil {
+		return "", err
+	}
+	return hdr.Scope, nil
+}
+
+// ActiveOnly 返回仅保留 active key 的新 Keyring。
+//
+// 用于轮换后的严格验证：只有使用 active key 写入的密文可以解密，
+// 旧 key 密文会返回 ErrUnknownKey，从而确认数据面已完成迁移。
+func (k *Keyring) ActiveOnly() *Keyring {
+	if k == nil {
+		return nil
+	}
+	material, ok := k.keys[k.active]
+	if !ok {
+		return nil
+	}
+	return &Keyring{
+		active: k.active,
+		keys: map[string][]byte{
+			k.active: append([]byte(nil), material...),
+		},
+	}
+}
+
 func parseBlob(blob []byte) (header, []byte, []byte, error) {
 	var hdr header
 	if !bytes.HasPrefix(blob, magic) {

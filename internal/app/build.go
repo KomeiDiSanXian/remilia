@@ -200,6 +200,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		_ = closeSpool()
 		return nil, err
 	}
+	// #553：handler DLQ redrive 使用带 canonical event payload 的 spool delivery；
+	// 包装 Codec 使运行期无需平台原始 payload 也能解码重投事件。
+	codec = transport.WithRedrive(codec)
 
 	dedup, closeDedup, err := BuildDedup(ctx, cfg)
 	if err != nil {
@@ -966,6 +969,7 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 			return nil, err
 		}
 	}
+	codec = transport.WithRedrive(codec)
 	primitives := opts.Primitives
 	if opts.Clock != nil {
 		primitives.Clock = clock.Func(opts.Clock)

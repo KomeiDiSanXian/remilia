@@ -1,10 +1,12 @@
 package control
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -480,110 +482,303 @@ func encodeEncryptedAuditLine(keyring *envelope.Keyring, scope string, plain []b
 	})
 }
 
+// AuditMigrationOptions 控制审计日志迁移行为。
+type AuditMigrationOptions struct {
+	// DryRun 为 true 时只扫描/验证并统计，不创建临时文件也不替换原文件。
+	DryRun bool
+}
+
+// AuditMigrationReport 是审计日志迁移/预演统计。
+type AuditMigrationReport struct {
+	Scanned         int `json:"scanned"`
+	Migrated        int `json:"migrated"`
+	AlreadyActive   int `json:"already_active"`
+	LegacyPlaintext int `json:"legacy_plaintext"`
+	WouldMigrate    int `json:"would_migrate,omitempty"`
+	Verified        int `json:"verified"`
+}
+
+// ErrAuditMigrationIncomplete 表示审计日志中仍存在明文或旧 key 记录。
+var ErrAuditMigrationIncomplete = errors.New("control: audit migration incomplete")
+
+const maxAuditLineBytes = 32 << 20
+
 // MigrateFileAuditLog 把审计日志中的历史明文行与旧 key 密文行迁移到 active key
 // 加密格式；已使用 active key 的行保持字节不变，可重复执行（幂等）。
 // 迁移写入同目录临时文件并原子替换；失败不破坏原文件。
 func MigrateFileAuditLog(path string, keyring *envelope.Keyring, scope string) (int, error) {
+	report, err := MigrateFileAuditLogWithOptions(path, keyring, scope, AuditMigrationOptions{})
+	return report.Migrated, err
+}
+
+// MigrateFileAuditLogWithOptions 是 MigrateFileAuditLog 的预演/统计版本。
+//
+// 非 DryRun 时先写同目录临时文件，用 active-key-only keyring 完整回读验证
+// （无明文、无旧 key、逐行可解密）后再原子替换目标；DryRun 不写入任何字节。
+func MigrateFileAuditLogWithOptions(path string, keyring *envelope.Keyring, scope string, opts AuditMigrationOptions) (AuditMigrationReport, error) {
 	if strings.TrimSpace(path) == "" {
-		return 0, errors.New("control: audit path is required")
+		return AuditMigrationReport{}, errors.New("control: audit path is required")
 	}
 	if keyring == nil {
-		return 0, fmt.Errorf("control: migrate audit log requires keyring: %w", envelope.ErrNoKey)
+		return AuditMigrationReport{}, fmt.Errorf("control: migrate audit log requires keyring: %w", envelope.ErrNoKey)
 	}
 	if strings.TrimSpace(scope) == "" {
-		return 0, fmt.Errorf("control: migrate audit log requires scope: %w", envelope.ErrScopeMismatch)
+		return AuditMigrationReport{}, fmt.Errorf("control: migrate audit log requires scope: %w", envelope.ErrScopeMismatch)
 	}
-	raw, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return AuditMigrationReport{}, nil
 		}
-		return 0, fmt.Errorf("control: read audit log: %w", err)
+		return AuditMigrationReport{}, fmt.Errorf("control: read audit log: %w", err)
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".audit-migrate-*")
-	if err != nil {
-		return 0, fmt.Errorf("control: create audit migration temp: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
+	defer func() { _ = file.Close() }()
+
+	var (
+		tmp     *os.File
+		tmpName string
+		closed  bool
+	)
+	cleanup := func() {
+		if tmp != nil && !closed {
 			_ = tmp.Close()
+		}
+		if tmpName != "" {
 			_ = os.Remove(tmpName)
 		}
-	}()
-	migrated := 0
-	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
+	}
+	if !opts.DryRun {
+		tmp, err = os.CreateTemp(filepath.Dir(path), ".audit-migrate-*")
+		if err != nil {
+			return AuditMigrationReport{}, fmt.Errorf("control: create audit migration temp: %w", err)
+		}
+		tmpName = tmp.Name()
+		defer cleanup()
+	}
+	var report AuditMigrationReport
+	reader := bufio.NewReaderSize(file, 64<<10)
+	lineNo := 0
+	for {
+		line, atEOF, readErr := readAuditBoundedLine(reader, maxAuditLineBytes)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && len(line) == 0 {
+				break
+			}
+			return report, fmt.Errorf("control: read audit log line %d: %w", lineNo+1, readErr)
+		}
+		if len(line) == 0 && atEOF {
+			break
+		}
+		lineNo++
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
+			if atEOF {
+				break
+			}
 			continue
 		}
+		report.Scanned++
+		var output []byte
 		wrapper, encrypted, wrapperErr := parseEncryptedAuditWrapper(trimmed)
 		if encrypted {
 			if wrapperErr != nil {
-				return 0, fmt.Errorf("control: migrate audit record: %w", envelope.ErrCorrupt)
+				return report, fmt.Errorf("control: migrate audit record line %d: %w", lineNo, envelope.ErrCorrupt)
 			}
 			blob, decodeErr := base64.StdEncoding.DecodeString(wrapper.Sealed)
 			if decodeErr != nil {
-				return 0, fmt.Errorf("control: migrate audit record: %w", envelope.ErrCorrupt)
+				return report, fmt.Errorf("control: migrate audit record line %d: %w", lineNo, envelope.ErrCorrupt)
 			}
 			id, idErr := envelope.HeaderKeyID(blob)
 			plain, openErr := keyring.Open(scope, blob)
 			if openErr != nil {
-				return 0, fmt.Errorf("control: migrate audit record: %w", openErr)
+				return report, fmt.Errorf("control: migrate audit record line %d: %w", lineNo, openErr)
 			}
-			if idErr == nil && id == keyring.ActiveKeyID() && jsonx.Unmarshal(plain, &AuditEvent{}) == nil {
-				if _, writeErr := tmp.Write(append(append([]byte(nil), trimmed...), '\n')); writeErr != nil {
-					return 0, fmt.Errorf("control: write migrated audit record: %w", writeErr)
+			if idErr == nil && id == keyring.ActiveKeyID() {
+				if jsonx.Unmarshal(plain, &AuditEvent{}) != nil {
+					return report, fmt.Errorf("control: migrate audit record line %d: %w", lineNo, envelope.ErrCorrupt)
 				}
-				continue
+				report.AlreadyActive++
+				output = trimmed
+			} else {
+				normalized, marshalErr := normalizeAuditEventJSON(plain)
+				if marshalErr != nil {
+					return report, fmt.Errorf("control: migrate audit record line %d: %w", lineNo, marshalErr)
+				}
+				report.WouldMigrate++
+				if opts.DryRun {
+					if atEOF {
+						break
+					}
+					continue
+				}
+				encoded, encErr := encodeEncryptedAuditLine(keyring, scope, normalized)
+				if encErr != nil {
+					return report, fmt.Errorf("control: re-encrypt audit record line %d: %w", lineNo, encErr)
+				}
+				output = encoded
+				report.Migrated++
 			}
-			normalized, marshalErr := normalizeAuditEventJSON(plain)
-			if marshalErr != nil {
-				return 0, marshalErr
+		} else {
+			var event AuditEvent
+			if unmarshalErr := jsonx.Unmarshal(trimmed, &event); unmarshalErr != nil {
+				return report, fmt.Errorf("control: migrate audit record line %d: malformed legacy record: %w", lineNo, envelope.ErrCorrupt)
 			}
-			encoded, encErr := encodeEncryptedAuditLine(keyring, scope, normalized)
-			if encErr != nil {
-				return 0, fmt.Errorf("control: re-encrypt audit record: %w", encErr)
+			report.LegacyPlaintext++
+			report.WouldMigrate++
+			if !opts.DryRun {
+				normalized, marshalErr := jsonx.Marshal(event)
+				if marshalErr != nil {
+					return report, fmt.Errorf("control: encode audit record line %d: %w", lineNo, marshalErr)
+				}
+				encoded, encErr := encodeEncryptedAuditLine(keyring, scope, normalized)
+				if encErr != nil {
+					return report, fmt.Errorf("control: encrypt legacy audit record line %d: %w", lineNo, encErr)
+				}
+				output = encoded
+				report.Migrated++
 			}
-			if _, writeErr := tmp.Write(append(encoded, '\n')); writeErr != nil {
-				return 0, fmt.Errorf("control: write migrated audit record: %w", writeErr)
+		}
+		if !opts.DryRun {
+			output = append(append([]byte(nil), output...), '\n')
+			if _, writeErr := tmp.Write(output); writeErr != nil {
+				return report, fmt.Errorf("control: write migrated audit record line %d: %w", lineNo, writeErr)
 			}
-			migrated++
-			continue
 		}
-		var event AuditEvent
-		if unmarshalErr := jsonx.Unmarshal(trimmed, &event); unmarshalErr != nil {
-			return 0, fmt.Errorf("control: migrate audit record: malformed legacy record: %w", envelope.ErrCorrupt)
+		if atEOF {
+			break
 		}
-		normalized, marshalErr := jsonx.Marshal(event)
-		if marshalErr != nil {
-			return 0, fmt.Errorf("control: encode audit record: %w", marshalErr)
+	}
+	if err := file.Close(); err != nil {
+		return report, fmt.Errorf("control: close audit log: %w", err)
+	}
+	if opts.DryRun {
+		return report, nil
+	}
+	if report.Migrated == 0 {
+		cleanup()
+		tmp, tmpName = nil, ""
+		verified, err := verifyAuditLogFile(path, keyring.ActiveOnly(), scope)
+		if err != nil {
+			return report, err
 		}
-		encoded, encErr := encodeEncryptedAuditLine(keyring, scope, normalized)
-		if encErr != nil {
-			return 0, fmt.Errorf("control: encrypt legacy audit record: %w", encErr)
-		}
-		if _, writeErr := tmp.Write(append(encoded, '\n')); writeErr != nil {
-			return 0, fmt.Errorf("control: write migrated audit record: %w", writeErr)
-		}
-		migrated++
+		report.Verified = verified
+		return report, nil
 	}
 	if err := tmp.Sync(); err != nil {
-		return 0, fmt.Errorf("control: sync migrated audit log: %w", err)
+		return report, fmt.Errorf("control: sync migrated audit log: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return 0, fmt.Errorf("control: close migrated audit log: %w", err)
+		closed = true
+		return report, fmt.Errorf("control: close migrated audit log: %w", err)
+	}
+	closed = true
+	verified, err := verifyAuditLogFile(tmpName, keyring.ActiveOnly(), scope)
+	if err != nil {
+		return report, err
 	}
 	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return 0, fmt.Errorf("control: chmod migrated audit log: %w", err)
+		return report, fmt.Errorf("control: chmod migrated audit log: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		return 0, fmt.Errorf("control: replace audit log: %w", err)
+		return report, fmt.Errorf("control: replace audit log: %w", err)
 	}
-	cleanup = false
-	return migrated, nil
+	tmpName = ""
+	report.Verified = verified
+	return report, nil
+}
+
+// VerifyMigratedFileAuditLog 使用 active-key-only keyring 回读审计日志，
+// 确认所有行均为 active key 密文且可解码；返回验证行数。
+func VerifyMigratedFileAuditLog(path string, keyring *envelope.Keyring, scope string) (int, error) {
+	if keyring == nil {
+		return 0, fmt.Errorf("control: verify audit log requires keyring: %w", envelope.ErrNoKey)
+	}
+	return verifyAuditLogFile(path, keyring.ActiveOnly(), scope)
+}
+
+func verifyAuditLogFile(path string, activeRing *envelope.Keyring, scope string) (int, error) {
+	if activeRing == nil {
+		return 0, fmt.Errorf("control: verify audit log requires keyring: %w", envelope.ErrNoKey)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("control: verify audit log: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	reader := bufio.NewReaderSize(file, 64<<10)
+	lineNo := 0
+	verified := 0
+	for {
+		line, atEOF, readErr := readAuditBoundedLine(reader, maxAuditLineBytes)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && len(line) == 0 {
+				break
+			}
+			return verified, fmt.Errorf("control: verify audit log line %d: %w", lineNo+1, readErr)
+		}
+		if len(line) == 0 && atEOF {
+			break
+		}
+		lineNo++
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if atEOF {
+				break
+			}
+			continue
+		}
+		wrapper, encrypted, wrapperErr := parseEncryptedAuditWrapper(trimmed)
+		if !encrypted {
+			return verified, fmt.Errorf("%w: line %d is plaintext", ErrAuditMigrationIncomplete, lineNo)
+		}
+		if wrapperErr != nil {
+			return verified, fmt.Errorf("%w: line %d: %v", envelope.ErrCorrupt, lineNo, wrapperErr)
+		}
+		blob, decodeErr := base64.StdEncoding.DecodeString(wrapper.Sealed)
+		if decodeErr != nil {
+			return verified, fmt.Errorf("%w: line %d", envelope.ErrCorrupt, lineNo)
+		}
+		id, idErr := envelope.HeaderKeyID(blob)
+		if idErr != nil {
+			return verified, fmt.Errorf("control: verify audit log line %d: %w", lineNo, idErr)
+		}
+		if id != activeRing.ActiveKeyID() {
+			return verified, fmt.Errorf("%w: line %d uses key %q (active %q)", ErrAuditMigrationIncomplete, lineNo, id, activeRing.ActiveKeyID())
+		}
+		plain, openErr := activeRing.Open(scope, blob)
+		if openErr != nil {
+			return verified, fmt.Errorf("control: verify audit log line %d: %w", lineNo, openErr)
+		}
+		if jsonx.Unmarshal(plain, &AuditEvent{}) != nil {
+			return verified, fmt.Errorf("%w: line %d", envelope.ErrCorrupt, lineNo)
+		}
+		verified++
+		if atEOF {
+			break
+		}
+	}
+	return verified, nil
+}
+
+func readAuditBoundedLine(br *bufio.Reader, max int) ([]byte, bool, error) {
+	var buf []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		buf = append(buf, chunk...)
+		if max > 0 && len(buf) > max {
+			return nil, false, fmt.Errorf("%w: audit line exceeds %d bytes", envelope.ErrCorrupt, max)
+		}
+		switch {
+		case err == nil:
+			return buf, false, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF):
+			return buf, true, nil
+		default:
+			return nil, false, err
+		}
+	}
 }
 
 func normalizeAuditEventJSON(plain []byte) ([]byte, error) {
