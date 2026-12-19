@@ -101,7 +101,7 @@
       "name": "logviewer",
       "version": "2.0.0",
       "source": "builtin",
-      "manifest_sha256": "36cf5f022bf588915daf642ddbfe1f381b9b3785731062543d390bf844a6dfac"
+      "manifest_sha256": "32c1ba096a64e84707f59b220b688091a343f44b91c9f634a6c0d0e9560b1ef3"
     },
     {
       "name": "messagelog",
