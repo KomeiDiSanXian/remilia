@@ -74,7 +74,7 @@ func newPlacementFixture(t *testing.T, accounts []identity.AccountRef, policy Pl
 		})
 	}
 	mgr, err := newAccountManagerWithHooks(ManagerConfig{
-		Leases: leases, LeaseTTL: time.Hour, RenewInterval: time.Hour,
+		Leases: leases, LeaseTTL: time.Hour, RenewInterval: 30 * time.Minute,
 		NewRuntime: factory, Placement: policy, PlacementWatch: watch,
 	}, hooks)
 	if err != nil {
@@ -469,7 +469,7 @@ func newPlacementFixtureWithLeases(t *testing.T, leases lease.Assigner, accounts
 		})
 	}
 	mgr, err := newAccountManagerWithHooks(ManagerConfig{
-		Leases: leases, LeaseTTL: time.Hour, RenewInterval: time.Hour,
+		Leases: leases, LeaseTTL: time.Hour, RenewInterval: 30 * time.Minute,
 		NewRuntime: factory, Placement: policy, PlacementWatch: watch,
 	}, hooks)
 	if err != nil {

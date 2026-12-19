@@ -50,7 +50,7 @@ func TestControlIntegrationRealAccountManagerDrainResumeDrainAll(t *testing.T) {
 		})
 	}
 	mgr, err := runtime.NewAccountManager(runtime.ManagerConfig{
-		Leases: leases, LeaseTTL: time.Minute, RenewInterval: time.Hour,
+		Leases: leases, LeaseTTL: time.Minute, RenewInterval: 30 * time.Second,
 		NewRuntime: factory,
 	})
 	if err != nil {

@@ -361,12 +361,14 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 
 		switch cfg.HA.Outbox.Backend {
 		case "redis":
+			// #536：Redis outbox 与 spool/state/dedup/sent 共用同一份共享 Redis 凭据。
+			redisUser, redisPass := cfg.RedisCredentials()
 			outbox, err = redisoutbox.Open(ctx, redisoutbox.Config{
 				Account:      account,
 				ReplyPolicy:  replyPolicy,
 				Addr:         cfg.HA.Outbox.Addr,
-				Username:     cfg.HA.Lease.Username,
-				Password:     cfg.HA.Lease.Password,
+				Username:     redisUser,
+				Password:     redisPass,
 				Workers:      settings.Workers,
 				MaxAttempts:  3,
 				RetryDelay:   time.Second,
@@ -614,10 +616,11 @@ func BuildIdentity(ctx context.Context, cfg *Config) (identity.Manager, func() e
 		if addr == "" {
 			addr = cfg.HA.Lease.Addr
 		}
+		redisUser, redisPass := cfg.RedisCredentials()
 		s, err := redisstore.Open(ctx, redisstore.Config{
 			Addr:     addr,
-			Username: cfg.HA.Lease.Username,
-			Password: cfg.HA.Lease.Password,
+			Username: redisUser,
+			Password: redisPass,
 			Prefix:   "identity:",
 		})
 		if err != nil {
@@ -648,10 +651,11 @@ func BuildDedup(ctx context.Context, cfg *Config) (state.DedupStore, func() erro
 	if addr == "" {
 		addr = cfg.HA.Lease.Addr
 	}
+	redisUser, redisPass := cfg.RedisCredentials()
 	s, err := redisdedup.Open(ctx, redisdedup.Config{
 		Addr:     addr,
-		Username: cfg.HA.Lease.Username,
-		Password: cfg.HA.Lease.Password,
+		Username: redisUser,
+		Password: redisPass,
 		Prefix:   "dedup:",
 	})
 	if err != nil {
@@ -677,10 +681,11 @@ func BuildSentStore(ctx context.Context, cfg *Config) (effect.SentStore, func() 
 	if addr == "" {
 		addr = cfg.HA.Lease.Addr
 	}
+	redisUser, redisPass := cfg.RedisCredentials()
 	s, err := redissent.Open(ctx, redissent.Config{
 		Addr:     addr,
-		Username: cfg.HA.Lease.Username,
-		Password: cfg.HA.Lease.Password,
+		Username: redisUser,
+		Password: redisPass,
 		Prefix:   "sent:",
 	})
 	if err != nil {
@@ -705,9 +710,9 @@ func BuildSpool(ctx context.Context, cfg *Config, ac AccountConfig) (spool.Spool
 		}
 		return s, s.Close, nil
 	case "redis":
-		// #305：spool 与 state/outbox 共用 Redis 凭据；显式
-		// ha.spool.username/password 优先，否则继承 ha.lease。
-		username, password := cfg.SpoolRedisCredentials()
+		// #305/#536：spool 与 state/outbox/dedup/sent/identity 共用 Redis 凭据；
+		// 显式 ha.spool.username/password 优先，etcd/k8s 租约凭据绝不发送给 Redis。
+		username, password := cfg.RedisCredentials()
 		s, err := redisstream.Open(ctx, redisstream.Config{
 			Account:  ac.AccountRef(),
 			Addr:     cfg.HA.Spool.Addr,

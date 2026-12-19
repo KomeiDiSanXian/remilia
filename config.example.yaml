@@ -822,6 +822,8 @@ ha:
   cluster_leader: false    # true 时用同一 lease 后端竞选 cluster leader
   lease:
     backend: memory       # memory | file | redis | etcd | k8s
+    # #536：租约时序必须满足 ttl > 0、renew > 0 且 renew < ttl、grace >= 0 且 grace < ttl；
+    # 非法值会让 --check/启动失败。默认值：ttl 10s、renew 3s、grace 0s。
     ttl: 10s
     renew: 3s
     grace: 0s
@@ -831,13 +833,16 @@ ha:
     # addr: redis.internal:6379   # node 模式禁止 localhost
     # backend: etcd
     # endpoints: ["127.0.0.1:2379"]
+    # username / password 只用于对应租约后端（etcd/k8s 凭据绝不会发送给 Redis）
   spool:
     backend: wal          # wal | redis
     # #270：node 模式必须显式配置共享 Redis 地址（不能是 localhost）；
-    # state/dedup/outbox 复用这一个地址，避免每个节点各自写本地 Redis。
+    # state/dedup/outbox/identity 复用这一个地址，地址必须一致，避免每个节点写本地 Redis。
     # addr: redis.internal:6379
-    # #305：Redis spool 默认复用 ha.lease.username/password；显式 spool 凭据优先。
-    # 只配置 username/password 其中一项时不会与 lease 凭据混用。
+    # #305/#536：显式 ha.spool.username/password 是 node 模式所有共享 Redis
+    # 消费方（spool/state/outbox/dedup/sent/identity）的统一凭据；只配置其中
+    # 一项时不会与 lease 凭据混用。未配置时仅在 ha.lease.backend 为 redis 且
+    # 地址一致的情况下沿用 ha.lease 凭据；etcd/k8s 租约凭据绝不发送给 Redis。
     # username: "${REDIS_USERNAME}"
     # password: "${REDIS_PASSWORD}"
     # WAL 已提交记录的 JSONL 归档保留窗口（#231）；空值默认 14 天，负值永久保留。
@@ -848,8 +853,9 @@ ha:
     # addr: 复用 spool.addr；node 模式同样要求共享地址
     # addr: redis.internal:6379
   # node 模式示例：etcd/k8s 租约没有地址可继承，spool.addr 必须显式且共享；
-  # state/dedup/outbox 复用同一个地址（#270）。
+  # state/dedup/outbox/identity 复用同一个地址与 ha.spool 凭据（#270/#536）。
   # mode: node
-  # lease: {backend: etcd, endpoints: ["etcd.internal:2379"]}
-  # spool: {backend: redis, addr: "redis.internal:6379"}
+  # lease: {backend: etcd, endpoints: ["etcd.internal:2379"], username: "${ETCD_USERNAME}", password: "${ETCD_PASSWORD}"}
+  # spool: {backend: redis, addr: "redis.internal:6379", username: "${REDIS_USERNAME}", password: "${REDIS_PASSWORD}"}
   # outbox: {backend: redis}
+  # state: {backend: redis}

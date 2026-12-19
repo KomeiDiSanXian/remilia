@@ -146,9 +146,10 @@ func doctorAdminCheck(cfg *Config, configPath string, registry *plugin.Registry,
 
 // projectDoctorConfig 把 v2 配置投影为 doctor 视图；凭据只用于探测，不进入报告。
 func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
-	// #305：spool 凭据与 BuildSpool/OpenHistorian 共用同一套解析：
-	// 显式 ha.spool 凭据优先，否则继承 ha.lease。
-	spoolUser, spoolPass := cfg.SpoolRedisCredentials()
+	// #305/#536：所有共享 Redis 消费方（spool/state/outbox/dedup/sent/identity）
+	// 与运行期构建器共用同一份凭据解析；显式 ha.spool 凭据优先，etcd/k8s
+	// 租约凭据只投影给 lease 后端，不发送给 Redis。
+	redisUser, redisPass := cfg.RedisCredentials()
 	out := &doctor.Config{
 		Path: path,
 		Node: cfg.Node.ID,
@@ -156,8 +157,8 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 			Backend:  cfg.State.Backend,
 			Dir:      cfg.State.Dir,
 			Addr:     redisAddrOrDefault(cfg.State.Backend, stateRedisAddr(cfg)),
-			Username: cfg.HA.Lease.Username,
-			Password: cfg.HA.Lease.Password,
+			Username: redisUser,
+			Password: redisPass,
 		},
 		Lease: doctor.LeaseBackend{
 			Backend:   cfg.HA.Lease.Backend,
@@ -171,14 +172,14 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		Spool: doctor.SpoolBackend{
 			Backend:  cfg.HA.Spool.Backend,
 			Addr:     redisAddrOrDefault(cfg.HA.Spool.Backend, cfg.HA.Spool.Addr),
-			Username: spoolUser,
-			Password: spoolPass,
+			Username: redisUser,
+			Password: redisPass,
 		},
 		Outbox: doctor.OutboxBackend{
 			Backend:  cfg.HA.Outbox.Backend,
 			Addr:     redisAddrOrDefault(cfg.HA.Outbox.Backend, cfg.HA.Outbox.Addr),
-			Username: cfg.HA.Lease.Username,
-			Password: cfg.HA.Lease.Password,
+			Username: redisUser,
+			Password: redisPass,
 		},
 		Admin:            doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
 		Plugins:          cfg.Plugins,
