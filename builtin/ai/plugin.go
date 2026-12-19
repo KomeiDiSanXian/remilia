@@ -72,6 +72,7 @@ type Plugin struct {
 	media    media.Store
 
 	engine     *engine.Engine
+	store      state.Store
 	audit      func(plugin.AuditRecord)
 	logger     *slog.Logger
 	now        func() time.Time
@@ -92,25 +93,29 @@ type Plugin struct {
 	sessions        *SessionStore
 	policies        *PolicyStore
 	budgets         *BudgetStore
+	quotaCfg        accountQuotaConfig
+	quotas          *AccountQuotaStore
 	cleanupInterval time.Duration
 	cleanupStop     chan struct{}
 	cleanupDone     chan struct{}
 	cleanupStopOnce sync.Once
 	runLocks        *keyedLock
 	runSeq          atomic.Uint64
+	toolQuotaSeq    atomic.Uint64
 	activeMu        sync.Mutex
 	activeRuns      map[string]map[string]context.CancelFunc
 	logMu           sync.Mutex
 	logWindows      map[string]logWindowState
 	metrics         aiMetrics
 
-	mcpMu         sync.Mutex
-	mcpCtx        context.Context
-	mcpCancel     context.CancelFunc
-	mcpServers    []*mcpRuntime
-	mcpWG         sync.WaitGroup
-	mcpRegistryMu sync.Mutex
-	mcpCloseOnce  sync.Once
+	mcpMu          sync.Mutex
+	mcpCtx         context.Context
+	mcpCancel      context.CancelFunc
+	mcpServers     []*mcpRuntime
+	mcpWG          sync.WaitGroup
+	mcpRegistryMu  sync.Mutex
+	mcpCloseOnce   sync.Once
+	mcpRefreshHook func(string, mcpRefreshMask)
 
 	// 插件 AI 工具目录、执行限制与审批（#435）。
 	toolHub           *coreai.ToolHub
@@ -140,8 +145,8 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:   "v2",
 			Name:         "ai",
-			Version:      "2.0.0",
-			Description:  "AI 对话、工具权限、MCP 客户端与知识库（/ai）",
+			Version:      "2.2.0",
+			Description:  "AI 对话、工具权限、账号配额、MCP 客户端（含资源/提示词）、可恢复审批与知识库（/ai）",
 			Scope:        plugin.ScopeAccount,
 			Source:       plugin.SourceBuiltin,
 			Isolation:    plugin.IsolationInProc,
@@ -169,6 +174,7 @@ func New() *plugin.Descriptor {
 			{Key: "mcp", Type: plugin.ConfigTypeAny, Description: "mcp.servers（streamable_http|sse|stdio、stdio command/args/env/env_allowlist/cwd、headers、reconnect、allow/deny_tools）外部工具服务器"},
 			{Key: "kb", Type: plugin.ConfigTypeAny, Description: "kb.backend/dir/chunk/retrieval/embedding/index 知识库与混合检索配置"},
 			{Key: "session", Type: plugin.ConfigTypeAny, Description: "会话记忆/policy：enabled/history_mode/history_limit/max_messages/retention_days/cleanup_interval/max_chats/allowed_models/cost_per_1k_tokens/default_budget_tokens/default_budget_cost/default_rate_limit/rate_window"},
+			{Key: "quota", Type: plugin.ConfigTypeAny, Description: "账号级 AI 用量配额（#584）：enabled/window（hour|day|month|duration）/max_tokens/max_cost/max_requests/max_tool_calls"},
 		},
 		ValidateConfig: validateConfigHook,
 		Setup:          setup,
@@ -186,6 +192,10 @@ func setup(pctx *plugin.Context) (any, error) {
 	logger := pctx.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	stateStore := pctx.State
+	if stateStore == nil {
+		stateStore = state.NewMemory()
 	}
 	p := &Plugin{
 		enabled:         cfg.enabled,
@@ -207,12 +217,14 @@ func setup(pctx *plugin.Context) (any, error) {
 		timeout:         cfg.timeout,
 		retry:           cfg.retry,
 		engine:          pctx.Engine,
+		store:           stateStore,
 		audit:           pctx.Audit,
 		logger:          logger,
 		now:             pctx.Now,
 		httpClient:      pctx.HTTPClient,
 		redactor:        newSecretRedactor(cfg),
 		sessionCfg:      cfg.session,
+		quotaCfg:        cfg.quota,
 		cleanupInterval: cfg.session.cleanupInterval,
 		runLocks:        newKeyedLock(),
 		activeRuns:      make(map[string]map[string]context.CancelFunc),
@@ -285,6 +297,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	_, _ = p.CleanupExpired(context.Background())
 	p.startCleanupLoop()
+	p.registerApprovalHandler()
 	return p, nil
 }
 
@@ -314,9 +327,14 @@ func (p *Plugin) initSessionStores(pctx *plugin.Context) error {
 	if err != nil {
 		return err
 	}
+	quotas, err := NewAccountQuotaStore(store, p.quotaCfg.policy(), AccountQuotaStoreConfig{Now: p.nowTime})
+	if err != nil {
+		return err
+	}
 	p.sessions = sessions
 	p.policies = policies
 	p.budgets = budgets
+	p.quotas = quotas
 	return nil
 }
 
@@ -543,8 +561,8 @@ func (p *Plugin) bindHistory(pctx *plugin.Context) {
 func (p *Plugin) registerCommands(eng *engine.Engine) {
 	def := command.Definition{
 		Name:        "ai",
-		Usage:       "/ai <提示词> | /ai reset|undo|retry|stop|summary|status|model <name>|tools|policy ...|kb ...",
-		Summary:     "AI 对话（ai.use）；会话控制（ai.use）；管理命令/策略需要 admin",
+		Usage:       "/ai <提示词> | /ai reset|undo|retry|stop|summary|status|model <name>|tools|policy ...|quota ...|mcp ...|kb ...",
+		Summary:     "AI 对话（ai.use）；会话控制（ai.use）；管理命令/策略/配额/提示词需要权限",
 		Category:    "AI",
 		Description: "对话历史按会话 opt-in（messagelog 或 session 策略）；工具调用逐次检查 ai.tool.<server>.<name> 权限；/ai stop 取消进行中请求。",
 		Subcommands: []command.Subcommand{
@@ -557,6 +575,8 @@ func (p *Plugin) registerCommands(eng *engine.Engine) {
 			{Name: "model", Usage: "/ai model <name>", Summary: "切换当前模型（admin，重启后恢复配置）"},
 			{Name: "tools", Usage: "/ai tools", Summary: "列出已发现工具及权限（admin）"},
 			{Name: "policy", Usage: "/ai policy ...", Summary: "查看/管理当前会话策略：开关、历史模式/上限、模型白名单、预算/限速（admin）"},
+			{Name: "quota", Usage: "/ai quota ...", Summary: "查看/管理账号级 AI 用量配额：开关、窗口、token/费用/请求/工具调用限额与重置（admin）"},
+			{Name: "mcp", Usage: "/ai mcp prompt <server> <name> [key=value ...] | list [server]", Summary: "MCP 资源/提示词：注入允许的提示词（ai.use）与查看服务器元数据（admin）"},
 			{Name: "kb", Usage: "/ai kb add|query|list|delete|reindex|import|stats ...", Summary: "知识库管理与混合检索（admin）"},
 		},
 		Examples: []string{
@@ -598,8 +618,10 @@ func (p *Plugin) handleCommand(c *engine.Context) error {
 	switch strings.ToLower(args[0]) {
 	case "reset", "undo", "retry", "stop", "summary":
 		return p.handleSessionCommand(c, strings.ToLower(args[0]))
-	case "status", "model", "tools", "kb", "policy":
+	case "status", "model", "tools", "kb", "policy", "quota":
 		return p.handleAdmin(c, args)
+	case "mcp":
+		return p.handleMCP(c, args[1:])
 	case "help":
 		return p.replyText(c, "用法："+defUsage(c))
 	default:
@@ -622,12 +644,20 @@ func (p *Plugin) handleAdmin(c *engine.Context, args []string) error {
 				sub = strings.ToLower(strings.TrimSpace(args[1]))
 			}
 			p.auditPolicy(c, sub, "denied", map[string]any{"reason": "permission"})
+		case "quota":
+			sub := "show"
+			if len(args) > 1 {
+				sub = strings.ToLower(strings.TrimSpace(args[1]))
+			}
+			p.auditQuota(c, sub, "denied", map[string]any{"reason": "permission"})
 		}
 		return p.replyText(c, "权限不足：需要 admin 权限。")
 	}
 	switch strings.ToLower(args[0]) {
 	case "status":
 		return p.handleStatus(c)
+	case "quota":
+		return p.handleQuota(c, args[1:])
 	case "model":
 		if len(args) < 2 {
 			return p.replyText(c, "用法：/ai model <name>")
@@ -663,6 +693,16 @@ func (p *Plugin) handleStatus(c *engine.Context) error {
 		p.sessionCfg.enabled, p.sessionCfg.historyMode, p.sessionCfg.historyLimit, stored)
 	fmt.Fprintf(&b, "chat.policy.enabled=%t chat.history_mode=%s chat.history_limit=%d chat.model=%s\n",
 		policy.Enabled, policy.HistoryMode, policy.HistoryLimit, displayOrDash(policy.Model))
+	if status, err := p.AccountQuota(c.Context()); err == nil {
+		fmt.Fprintf(&b, "account_quota.enabled=%t account_quota.source=%s account_quota.window=%s\n",
+			status.Policy.Enabled, status.PolicySource, status.Policy.Window)
+		fmt.Fprintf(&b, "account_quota.max_tokens=%d account_quota.max_cost=%.4f account_quota.max_requests=%d account_quota.max_tool_calls=%d\n",
+			status.Policy.MaxTokens, status.Policy.MaxCost, status.Policy.MaxRequests, status.Policy.MaxToolCalls)
+		fmt.Fprintf(&b, "account_quota.usage_tokens=%d account_quota.usage_cost=%.4f account_quota.usage_requests=%d account_quota.usage_tool_calls=%d account_quota.pending=%d\n",
+			status.Usage.TokensUsed, status.Usage.CostUsed, status.Usage.RequestsUsed, status.Usage.ToolCallsUsed, status.Usage.PendingCount)
+	} else {
+		b.WriteString("account_quota=unavailable\n")
+	}
 	fmt.Fprintf(&b, "tools=%d\n", len(tools))
 	if stats, err := p.kb.Stats(c.Context()); err == nil {
 		fmt.Fprintf(&b, "kb_documents=%d kb_chunks=%d kb_index_state=%s\n",

@@ -240,6 +240,16 @@ func (p *Plugin) mapToolExecutionResult(result coreai.ToolResult, execErr error,
 		return toolCallOutcome{Content: "工具执行超时，未返回结果。", Status: "error", AuditErr: errors.New("tool execution timeout")}
 	case errors.Is(execErr, context.Canceled), parent != nil && errors.Is(parent.Err(), context.Canceled):
 		return toolCallOutcome{Content: canceledToolReply, Status: "error", AuditErr: errors.New("tool execution canceled")}
+	case errors.Is(execErr, ErrAccountQuotaExceeded):
+		content := "工具调用被拒绝：账号配额不足。"
+		if quotaErr, ok := errors.AsType[*AccountQuotaExceededError](execErr); ok {
+			content = "工具调用被拒绝：" + formatAccountQuotaDeniedMessage(quotaErr)
+		}
+		return toolCallOutcome{Content: content, Status: "quota_denied", AuditErr: errors.New("account quota exceeded")}
+	case errors.Is(execErr, ErrAccountQuotaCorrupt), errors.Is(execErr, ErrAccountQuotaIncompatible):
+		return toolCallOutcome{Content: "工具执行失败：账号配额状态损坏或不兼容，请联系管理员调整 /ai quota。", Status: "error", AuditErr: errors.New("account quota corrupt or incompatible")}
+	case errors.Is(execErr, ErrAccountQuotaStorage), errors.Is(execErr, ErrAccountQuotaBusy), errors.Is(execErr, ErrAccountQuotaConflict):
+		return toolCallOutcome{Content: "工具执行失败：账号配额存储暂时不可用，请稍后重试。", Status: "error", AuditErr: errors.New("account quota storage unavailable")}
 	default:
 		return toolCallOutcome{Content: "工具执行失败：" + p.redact(execErr.Error()), Status: "error", AuditErr: execErr}
 	}
@@ -315,6 +325,25 @@ func (p *Plugin) executeResolvedTool(parent context.Context, ev event.Event, res
 	if err := ctx.Err(); err != nil {
 		return coreai.ToolResult{}, err
 	}
+	var toolQuota *AccountQuotaToolReservation
+	if p.quotas != nil {
+		quotaID := fmt.Sprintf("tool:%s:%d:%s", ev.ID, p.toolQuotaSeq.Add(1), resolved.Tool.Name)
+		quotaReservation, qerr := p.quotas.ReserveTool(ctx, quotaID, p.nowTime(), p.reservationToolTTL())
+		if qerr != nil {
+			p.handleToolQuotaReserveError(ev, resolved.Tool.Name, qerr)
+			return coreai.ToolResult{}, qerr
+		}
+		toolQuota = quotaReservation
+	}
+	usedToolQuota := true
+	if toolQuota != nil {
+		defer func() {
+			settleCtx := context.WithoutCancel(ctx)
+			if err := toolQuota.Settle(settleCtx, usedToolQuota); err != nil {
+				p.handleQuotaSettleError("tool_settle", err)
+			}
+		}()
+	}
 	type execOutcome struct {
 		result coreai.ToolResult
 		err    error
@@ -360,13 +389,21 @@ func (p *Plugin) executeResolvedTool(parent context.Context, ev event.Event, res
 	select {
 	case out := <-ch:
 		if out.err != nil {
+			if errors.Is(out.err, context.Canceled) {
+				usedToolQuota = false
+			}
 			return coreai.ToolResult{}, out.err
 		}
 		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.Canceled) {
+				usedToolQuota = false
+			}
 			return coreai.ToolResult{}, err
 		}
+		usedToolQuota = true
 		return out.result, nil
 	case <-ctx.Done():
+		usedToolQuota = false
 		return coreai.ToolResult{}, ctx.Err()
 	}
 }

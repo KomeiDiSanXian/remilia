@@ -500,4 +500,29 @@ func (p *Plugin) addSessionMetrics(metrics map[string]float64) {
 			metrics["session_stats_error"] = 1
 		}
 	}
+	metrics["account_quota_denied"] = float64(p.metrics.quotaDenied.Load())
+	metrics["account_quota_overrun"] = float64(p.metrics.quotaOverrun.Load())
+	metrics["account_quota_storage_errors"] = float64(p.metrics.quotaStorageErrors.Load())
+	metrics["account_quota_corrupt_records"] = float64(p.metrics.quotaCorrupt.Load())
+	metrics["account_quota_settled_after_expiry"] = float64(p.metrics.quotaSettledExpired.Load())
+	metrics["account_quota_cleanup_released_pending"] = float64(p.metrics.quotaCleanupReleased.Load())
+	metrics["account_quota_updates"] = float64(p.metrics.quotaUpdates.Load())
+	if p.quotaCfg.Enabled {
+		metrics["account_quota_enabled"] = 1
+	}
+	if p.quotas != nil {
+		if status, err := p.quotas.Snapshot(ctx); err == nil {
+			metrics["account_quota_max_tokens"] = float64(status.Policy.MaxTokens)
+			metrics["account_quota_max_cost"] = status.Policy.MaxCost
+			metrics["account_quota_max_requests"] = float64(status.Policy.MaxRequests)
+			metrics["account_quota_max_tool_calls"] = float64(status.Policy.MaxToolCalls)
+			metrics["account_quota_tokens_used"] = float64(status.Usage.TokensUsed)
+			metrics["account_quota_cost_used"] = status.Usage.CostUsed
+			metrics["account_quota_requests_used"] = float64(status.Usage.RequestsUsed)
+			metrics["account_quota_tool_calls_used"] = float64(status.Usage.ToolCallsUsed)
+			metrics["account_quota_pending_reservations"] = float64(status.Usage.PendingCount)
+		} else {
+			metrics["account_quota_stats_error"] = 1
+		}
+	}
 }

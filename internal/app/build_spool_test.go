@@ -25,6 +25,7 @@ type spoolRedisServer struct {
 	authUser string
 	authPass string
 	authSeen bool
+	kv       map[string]string
 }
 
 func newSpoolRedisServer(t *testing.T, user, password string) *spoolRedisServer {
@@ -33,10 +34,20 @@ func newSpoolRedisServer(t *testing.T, user, password string) *spoolRedisServer 
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	s := &spoolRedisServer{ln: ln, user: user, password: password}
+	s := &spoolRedisServer{ln: ln, user: user, password: password, kv: make(map[string]string)}
 	go s.serve()
 	t.Cleanup(func() { _ = ln.Close() })
 	return s
+}
+
+func (s *spoolRedisServer) keys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.kv))
+	for k := range s.kv {
+		out = append(out, k)
+	}
+	return out
 }
 
 func (s *spoolRedisServer) addr() string { return s.ln.Addr().String() }
@@ -86,6 +97,63 @@ func (s *spoolRedisServer) handle(conn net.Conn) {
 				continue
 			}
 			_, _ = io.WriteString(conn, "+PONG\r\n")
+		case "SET":
+			if len(args) < 3 {
+				_, _ = io.WriteString(conn, "-ERR wrong number of arguments for 'set' command\r\n")
+				continue
+			}
+			key, value := args[1], args[2]
+			nx := false
+			for _, opt := range args[3:] {
+				switch strings.ToUpper(opt) {
+				case "NX":
+					nx = true
+				}
+			}
+			s.mu.Lock()
+			_, exists := s.kv[key]
+			if nx && exists {
+				s.mu.Unlock()
+				_, _ = io.WriteString(conn, "$-1\r\n")
+				continue
+			}
+			s.kv[key] = value
+			s.mu.Unlock()
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "GET":
+			key := ""
+			if len(args) > 1 {
+				key = args[1]
+			}
+			s.mu.Lock()
+			value, ok := s.kv[key]
+			s.mu.Unlock()
+			if !ok {
+				_, _ = io.WriteString(conn, "$-1\r\n")
+				continue
+			}
+			_, _ = io.WriteString(conn, fmt.Sprintf("$%d\r\n%s\r\n", len(value), value))
+		case "EXISTS":
+			s.mu.Lock()
+			var count int
+			for _, key := range args[1:] {
+				if _, ok := s.kv[key]; ok {
+					count++
+				}
+			}
+			s.mu.Unlock()
+			_, _ = io.WriteString(conn, fmt.Sprintf(":%d\r\n", count))
+		case "DEL":
+			s.mu.Lock()
+			var count int
+			for _, key := range args[1:] {
+				if _, ok := s.kv[key]; ok {
+					delete(s.kv, key)
+					count++
+				}
+			}
+			s.mu.Unlock()
+			_, _ = io.WriteString(conn, fmt.Sprintf(":%d\r\n", count))
 		default:
 			_, _ = io.WriteString(conn, "+OK\r\n")
 		}

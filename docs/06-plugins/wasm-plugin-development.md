@@ -168,7 +168,9 @@ SDK 不改变线协议/宿主 ABI，raw ABI 仍完全可用。
 - `remilia --check`、Host Setup 与 `harness` 共用同一 `ValidateConfig`；错误包含
   `plugin: config "<name>": config key "<key>": ...` 路径与可操作原因；
 - `ConfigSchema` 中 secret/type=secret 的值会进入 `app.CollectConfigSecrets` 与 wasm 实例的
-  脱敏集合，错误/日志/审计/guest 可见结果不回显真实值。
+  脱敏集合，错误/日志/审计/guest 可见结果不回显真实值；原生/内置插件同样由 Host 扩展会话
+  按 schema 声明收集进 `Extensions.Secrets()`，用于插件日志、健康、指标与 admin 路由/控制面
+  脱敏（#606），`plugin.ConfigSchemaSecrets`/`ConfigSecretsWithSchema` 可供宿主/工具复用。
 
 ### 0.5.5 签名 / lockfile / 校验工作流
 

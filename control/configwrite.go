@@ -31,27 +31,33 @@ type ConfigChange struct {
 
 // ConfigWriteResult 是 PUT /api/v1/config 的响应数据。
 type ConfigWriteResult struct {
-	Persisted          bool           `json:"persisted"`
-	Applied            bool           `json:"applied"`
-	ChangedSections    []string       `json:"changed_sections,omitempty"`
-	AppliedSections    []string       `json:"applied_sections,omitempty"`
-	RestartRequired    []string       `json:"restart_required,omitempty"`
-	RestartDiagnostics []string       `json:"restart_diagnostics,omitempty"`
-	Changes            []ConfigChange `json:"changes,omitempty"`
-	Status             ReloadStatus   `json:"status"`
+	Persisted              bool           `json:"persisted"`
+	Applied                bool           `json:"applied"`
+	Revision               string         `json:"revision,omitempty"`
+	ChangedSections        []string       `json:"changed_sections,omitempty"`
+	AppliedSections        []string       `json:"applied_sections,omitempty"`
+	AppliedPlugins         []string       `json:"applied_plugins,omitempty"`
+	RestartRequired        []string       `json:"restart_required,omitempty"`
+	RestartRequiredPlugins []string       `json:"restart_required_plugins,omitempty"`
+	RestartDiagnostics     []string       `json:"restart_diagnostics,omitempty"`
+	Changes                []ConfigChange `json:"changes,omitempty"`
+	Status                 ReloadStatus   `json:"status"`
 }
 
 // ConfigAudit 是 config.write 写操作审计的结构化摘要。
 //
 // 只保存段名与脱敏后的差异，不保存完整配置内容；敏感字段只保留 [redacted]。
 type ConfigAudit struct {
-	Persisted          bool           `json:"persisted"`
-	Applied            bool           `json:"applied"`
-	ChangedSections    []string       `json:"changed_sections,omitempty"`
-	AppliedSections    []string       `json:"applied_sections,omitempty"`
-	RestartRequired    []string       `json:"restart_required,omitempty"`
-	RestartDiagnostics []string       `json:"restart_diagnostics,omitempty"`
-	Changes            []ConfigChange `json:"changes,omitempty"`
+	Persisted              bool           `json:"persisted"`
+	Applied                bool           `json:"applied"`
+	RolledBack             bool           `json:"rolled_back,omitempty"`
+	ChangedSections        []string       `json:"changed_sections,omitempty"`
+	AppliedSections        []string       `json:"applied_sections,omitempty"`
+	AppliedPlugins         []string       `json:"applied_plugins,omitempty"`
+	RestartRequired        []string       `json:"restart_required,omitempty"`
+	RestartRequiredPlugins []string       `json:"restart_required_plugins,omitempty"`
+	RestartDiagnostics     []string       `json:"restart_diagnostics,omitempty"`
+	Changes                []ConfigChange `json:"changes,omitempty"`
 }
 
 // configWriteHandler 处理 PUT /api/v1/config（owner-only）。
@@ -73,13 +79,15 @@ func (s *Server) configWriteHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			audit := ConfigAudit{
-				Persisted:          captured.Persisted,
-				Applied:            captured.Applied,
-				ChangedSections:    append([]string(nil), captured.ChangedSections...),
-				AppliedSections:    append([]string(nil), captured.AppliedSections...),
-				RestartRequired:    append([]string(nil), captured.RestartRequired...),
-				RestartDiagnostics: append([]string(nil), captured.RestartDiagnostics...),
-				Changes:            append([]ConfigChange(nil), captured.Changes...),
+				Persisted:              captured.Persisted,
+				Applied:                captured.Applied,
+				ChangedSections:        append([]string(nil), captured.ChangedSections...),
+				AppliedSections:        append([]string(nil), captured.AppliedSections...),
+				AppliedPlugins:         append([]string(nil), captured.AppliedPlugins...),
+				RestartRequired:        append([]string(nil), captured.RestartRequired...),
+				RestartRequiredPlugins: append([]string(nil), captured.RestartRequiredPlugins...),
+				RestartDiagnostics:     append([]string(nil), captured.RestartDiagnostics...),
+				Changes:                append([]ConfigChange(nil), captured.Changes...),
 			}
 			event.Config = &audit
 		},
@@ -89,16 +97,34 @@ func (s *Server) configWriteHandler(w http.ResponseWriter, r *http.Request) {
 					Error: "config write canceled: " + err.Error(), Code: "timeout", RequestID: requestID,
 				}, err
 			}
+			ifMatch, err := parseConfigIfMatch(r)
+			if err != nil {
+				return http.StatusBadRequest, errorResponse{
+					Error: err.Error(), Code: "invalid", RequestID: requestID,
+				}, err
+			}
+			if ifMatch != "" && s.cfg.ConfigWriteConditional == nil {
+				err := Invalidf("If-Match is not supported for config writes")
+				return http.StatusBadRequest, errorResponse{Error: err.Error(), Code: "invalid", RequestID: requestID}, err
+			}
 			body, err := readConfigWriteBody(r)
 			if err != nil {
 				status, code := configWriteBodyErrorStatus(err)
 				message := s.scrubTokens(err.Error())
 				return status, errorResponse{Error: message, Code: code, RequestID: requestID}, err
 			}
-			result, err := s.cfg.ConfigWrite(ctx, body)
+			var result ConfigWriteResult
+			if ifMatch != "" {
+				result, err = s.cfg.ConfigWriteConditional(ctx, body, ifMatch)
+			} else {
+				result, err = s.cfg.ConfigWrite(ctx, body)
+			}
 			s.redactConfigWriteResult(&result)
 			captured = result
 			hasResult = true
+			if err == nil && result.Revision != "" {
+				w.Header().Set("ETag", quoteConfigRevision(result.Revision))
+			}
 			if err != nil {
 				status, code := configWriteErrorStatus(err)
 				message := s.scrubTokens(err.Error())
@@ -145,6 +171,9 @@ func configWriteErrorStatus(err error) (int, string) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusRequestTimeout, "timeout"
 	}
+	if IsRevisionConflict(err) {
+		return http.StatusConflict, "revision_conflict"
+	}
 	if op, ok := errors.AsType[*OpError](err); ok {
 		switch op.Kind {
 		case OpInvalid:
@@ -172,7 +201,9 @@ func (s *Server) redactConfigWriteResult(result *ConfigWriteResult) {
 	}
 	result.ChangedSections = s.scrubTokenSlice(result.ChangedSections)
 	result.AppliedSections = s.scrubTokenSlice(result.AppliedSections)
+	result.AppliedPlugins = s.scrubTokenSlice(result.AppliedPlugins)
 	result.RestartRequired = s.scrubTokenSlice(result.RestartRequired)
+	result.RestartRequiredPlugins = s.scrubTokenSlice(result.RestartRequiredPlugins)
 	if len(result.RestartDiagnostics) > 0 {
 		diags := make([]string, len(result.RestartDiagnostics))
 		for i, diag := range result.RestartDiagnostics {

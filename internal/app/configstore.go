@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,17 +69,51 @@ type ConfigFileStore struct {
 	Parse func([]byte) (*Config, error)
 	// Validate 是 Parse 之后的附加校验（如插件 manifest 与 ConfigSchema）。
 	Validate func(*Config) error
+	// Classify 覆盖变更分类（如插件热重载能力、scheduler.jobs 热应用）；
+	// 为空时保持 #440 之前的静态顶层段分类。
+	Classify ConfigClassifier
+	// ExpectedRevision 非空时要求当前配置文件摘要匹配（乐观并发令牌）；
+	// "*" 表示只要目标存在即可匹配任意修订。
+	ExpectedRevision string
 	// Ops 可注入文件操作，仅测试使用。
 	Ops ConfigWriteOps
 }
 
 // ConfigWriteMeta 是一次配置写入的脱敏元数据。
 type ConfigWriteMeta struct {
-	ChangedSections    []string
-	HotAppliedSections []string
-	RestartRequired    []string
-	RestartDiagnostics []string
-	Changes            []control.ConfigChange
+	ChangedSections        []string
+	HotAppliedSections     []string
+	RestartRequired        []string
+	RestartDiagnostics     []string
+	AppliedPlugins         []string
+	RestartRequiredPlugins []string
+	Changes                []control.ConfigChange
+}
+
+// ConfigRollbackMeta 是一次配置回滚的脱敏元数据与修订信息。
+type ConfigRollbackMeta struct {
+	ConfigWriteMeta
+	Revision         string
+	PreviousRevision string
+}
+
+func (s *ConfigFileStore) classifier() ConfigClassifier {
+	if s != nil && s.Classify != nil {
+		return s.Classify
+	}
+	return LegacyConfigChangeClassification
+}
+
+func classifyForMeta(classification ConfigChangeClassification, changes []control.ConfigChange) ConfigWriteMeta {
+	return ConfigWriteMeta{
+		ChangedSections:        append([]string(nil), classification.ChangedSections...),
+		HotAppliedSections:     append([]string(nil), classification.AppliedSections...),
+		RestartRequired:        append([]string(nil), classification.RestartRequired...),
+		RestartDiagnostics:     append([]string(nil), classification.RestartDiagnostics...),
+		AppliedPlugins:         append([]string(nil), classification.AppliedPlugins...),
+		RestartRequiredPlugins: append([]string(nil), classification.RestartRequiredPlugins...),
+		Changes:                changes,
+	}
 }
 
 // Write 校验并原子持久化 raw，然后调用 commit 应用运行期配置。
@@ -157,14 +192,21 @@ func (s *ConfigFileStore) Write(
 	secrets = append(secrets, CollectConfigSecrets(previous)...)
 	secrets = append(secrets, CollectConfigSecrets(next)...)
 
-	meta := ConfigWriteMeta{
-		ChangedSections:    ChangedConfigSections(previous, next),
-		HotAppliedSections: HotAppliedConfigSections(previous, next),
-		RestartRequired:    RestartRequiredConfigSections(previous, next),
-		RestartDiagnostics: RestartRequiredDiagnostics(previous, next),
-		Changes:            ConfigYAMLDiff(original, raw),
+	classification := s.classifier()(previous, next)
+	meta := classifyForMeta(classification, sanitizeConfigChanges(ConfigYAMLDiff(original, raw), secrets))
+	expected := strings.TrimSpace(s.ExpectedRevision)
+	if expected != "" && expected != "*" {
+		if !exists {
+			return meta, control.RevisionConflictf("configuration is missing; expected revision %s", expected)
+		}
+		actual := ConfigRevision(original)
+		if actual != expected {
+			return meta, control.RevisionConflictf("expected revision %s, current %s", expected, actual)
+		}
 	}
-	meta.Changes = sanitizeConfigChanges(meta.Changes, secrets)
+	if expected == "*" && !exists {
+		return meta, control.RevisionConflictf("configuration is missing; wildcard If-Match requires an existing revision")
+	}
 
 	if err := ctx.Err(); err != nil {
 		return meta, fmt.Errorf("config write canceled: %w", err)
@@ -216,6 +258,182 @@ func (s *ConfigFileStore) Write(
 
 func isContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// Rollback 校验并原子恢复 <Path>.bak（#555）。
+//
+// 语义：
+//   - 备份不存在返回 NotFound（404）；读取失败或 I/O 失败返回 Internal；
+//   - 备份先按 Parse + Validate 完整校验，任何失败都不修改磁盘；
+//   - 目标文件与备份不同时，把回滚前（待恢复）的配置原子保存到 <Path>.bad，
+//     供人工恢复/审计；随后原子替换目标文件并执行 commit；
+//   - commit 或提交前取消失败时目标文件回滚到回滚前内容，并删除本次 .bad；
+//   - 成功后保留 .bak（内容与恢复后的目标一致），因此重复回滚幂等且不会交换回
+//     坏配置；返回的新/旧摘要供 API 与审计使用。
+func (s *ConfigFileStore) Rollback(
+	ctx context.Context,
+	current *Config,
+	commit func(previous, next *Config, raw []byte, meta ConfigWriteMeta) error,
+) (ConfigRollbackMeta, error) {
+	if s == nil {
+		return ConfigRollbackMeta{}, control.Internalf("config store is not available")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ConfigRollbackMeta{}, fmt.Errorf("config rollback canceled: %w", err)
+	}
+	path := strings.TrimSpace(s.Path)
+	if path == "" {
+		return ConfigRollbackMeta{}, control.Internalf("config rollback: path is required")
+	}
+	backupPath := strings.TrimSpace(s.BackupPath)
+	if backupPath == "" {
+		backupPath = ConfigBackupPath(path)
+	}
+	if filepath.Clean(backupPath) == filepath.Clean(path) {
+		return ConfigRollbackMeta{}, control.Internalf("config rollback: backup path must differ from config path")
+	}
+
+	parse := s.Parse
+	if parse == nil {
+		parse = ParseConfig
+	}
+	ops := s.Ops.normalized()
+	secrets := append([]string(nil), CollectConfigSecrets(current)...)
+
+	original, exists, mode, err := readConfigOriginal(ops, path)
+	if err != nil {
+		return ConfigRollbackMeta{}, control.Internalf("config rollback: %s",
+			RedactSecrets("read current config: "+err.Error(), secrets))
+	}
+	secrets = append(secrets, CollectConfigSecretsFromYAML(original)...)
+
+	backupRaw, err := ops.ReadFile(backupPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ConfigRollbackMeta{}, control.NotFoundf("config backup not found")
+		}
+		return ConfigRollbackMeta{}, control.Internalf("config rollback: %s",
+			RedactSecrets("read backup: "+err.Error(), secrets))
+	}
+	secrets = append(secrets, CollectConfigSecretsFromYAML(backupRaw)...)
+	if err := ctx.Err(); err != nil {
+		return ConfigRollbackMeta{}, fmt.Errorf("config rollback canceled: %w", err)
+	}
+
+	next, err := parse(backupRaw)
+	if err != nil {
+		return ConfigRollbackMeta{}, control.Conflictf("config backup rejected: %s",
+			RedactSecrets(err.Error(), secrets))
+	}
+	if s.Validate != nil {
+		if err := s.Validate(next); err != nil {
+			secrets = append(secrets, CollectConfigSecrets(next)...)
+			return ConfigRollbackMeta{}, control.Conflictf("config backup rejected: %s",
+				RedactSecrets(err.Error(), secrets))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return ConfigRollbackMeta{}, fmt.Errorf("config rollback canceled: %w", err)
+	}
+
+	previous := current
+	if previous == nil && exists {
+		if parsed, parseErr := parse(original); parseErr == nil {
+			previous = parsed
+		}
+	}
+	if previous == nil {
+		previous = next
+	}
+	secrets = append(secrets, CollectConfigSecrets(previous)...)
+	secrets = append(secrets, CollectConfigSecrets(next)...)
+
+	classification := s.classifier()(previous, next)
+	meta := ConfigRollbackMeta{
+		ConfigWriteMeta: classifyForMeta(classification,
+			sanitizeConfigChanges(ConfigYAMLDiff(original, backupRaw), secrets)),
+		Revision: ConfigRevision(backupRaw),
+	}
+	if exists {
+		meta.PreviousRevision = ConfigRevision(original)
+	}
+	expected := strings.TrimSpace(s.ExpectedRevision)
+	if expected != "" && expected != "*" {
+		if !exists {
+			return meta, control.RevisionConflictf("configuration is missing; expected revision %s", expected)
+		}
+		if meta.PreviousRevision != expected {
+			return meta, control.RevisionConflictf("expected revision %s, current %s", expected, meta.PreviousRevision)
+		}
+	}
+	if expected == "*" && !exists {
+		return meta, control.RevisionConflictf("configuration is missing; wildcard If-Match requires an existing revision")
+	}
+
+	changed := !exists || !bytes.Equal(original, backupRaw)
+	if err := ctx.Err(); err != nil {
+		return meta, fmt.Errorf("config rollback canceled: %w", err)
+	}
+	savedFailed := false
+	if changed && exists {
+		failedPath := ConfigFailedBackupPath(path)
+		if err := writeConfigAtomic(ctx, ops, failedPath, original, 0o600, true); err != nil {
+			if isContextError(err) {
+				return meta, fmt.Errorf("config rollback canceled: %w", err)
+			}
+			return meta, control.Internalf("config rollback: %s",
+				RedactSecrets("save current config for recovery: "+err.Error(), secrets))
+		}
+		savedFailed = true
+	}
+	if err := ctx.Err(); err != nil {
+		if savedFailed {
+			_ = ops.Remove(ConfigFailedBackupPath(path))
+		}
+		return meta, fmt.Errorf("config rollback canceled: %w", err)
+	}
+	if changed {
+		if err := writeConfigAtomic(ctx, ops, path, backupRaw, mode, true); err != nil {
+			if savedFailed {
+				_ = ops.Remove(ConfigFailedBackupPath(path))
+			}
+			if isContextError(err) {
+				return meta, fmt.Errorf("config rollback canceled: %w", err)
+			}
+			return meta, control.Internalf("config rollback: %s",
+				RedactSecrets("restore config: "+err.Error(), secrets))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		if rbErr := rollbackConfigFile(ops, path, original, exists, mode); rbErr != nil {
+			return meta, control.Internalf("config rollback canceled but restore failed: %s",
+				RedactSecrets(rbErr.Error(), secrets))
+		}
+		if savedFailed {
+			_ = ops.Remove(ConfigFailedBackupPath(path))
+		}
+		return meta, fmt.Errorf("config rollback canceled: %w", err)
+	}
+	if commit != nil {
+		if commitErr := commit(previous, next, backupRaw, meta.ConfigWriteMeta); commitErr != nil {
+			if rbErr := rollbackConfigFile(ops, path, original, exists, mode); rbErr != nil {
+				return meta, control.Internalf("config rollback rejected: %s; restore failed: %s",
+					RedactSecrets(commitErr.Error(), secrets), RedactSecrets(rbErr.Error(), secrets))
+			}
+			if savedFailed {
+				_ = ops.Remove(ConfigFailedBackupPath(path))
+			}
+			if isContextError(commitErr) {
+				return meta, fmt.Errorf("config rollback canceled: %w", commitErr)
+			}
+			return meta, control.Conflictf("config rollback rejected: apply: %s",
+				RedactSecrets(commitErr.Error(), secrets))
+		}
+	}
+	return meta, nil
 }
 
 func readConfigOriginal(ops ConfigWriteOps, path string) ([]byte, bool, os.FileMode, error) {

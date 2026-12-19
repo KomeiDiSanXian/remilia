@@ -1,6 +1,6 @@
 # AI、MCP 与知识库运维
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#434、#438、#436、#437、#435）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #188、#434、#438、#436、#437、#435、#584、#585）
 > v1 的 AI/MCP/知识库实现约 3 万行，依赖 permission、storage、message history、
 > tools 与 FSM，**没有逐行移植**。v2 提供的是新的最小路径：Provider + 工具权限 +
 > MCP 客户端 + state 知识库（#438 增加确定性分块、嵌入提供方、in-state 向量索引与
@@ -8,14 +8,16 @@
 > Anthropic Messages 兼容 Provider、多模态引用消息、流式工具/推理增量与重试/回退
 > 策略；#437 补齐 MCP 的 Streamable HTTP/旧版 SSE/stdio 传输、分页、通知刷新、
 > 有界重连与生命周期清理；#434 增加按账号+会话持久化的会话记忆、会话控制命令、
-> 每会话策略/模型白名单/预算/限速与保留清理，默认仍保持 opt-in）。使用 AI 能力的账号必须走本文末尾的迁移闸门，在闸门通过前继续留在 v1。
+> 每会话策略/模型白名单/预算/限速与保留清理，默认仍保持 opt-in；#584 增加跨会话
+> 账号级 AI 用量配额与原子预留/结算/清理；#585 增加 MCP resources/prompts 客户端
+> 原语、只读资源工具 opt-in 暴露与显式提示词命令）。使用 AI 能力的账号必须走本文末尾的迁移闸门，在闸门通过前继续留在 v1。
 
 ## 1. 包边界
 
 | 位置 | 职责 | 是否依赖账号/插件状态 |
 |---|---|---|
-| `ai/`（framework） | `Provider` 能力契约、`EchoProvider`/`OpenAIProvider`/`AnthropicProvider`、多模态 `ContentPart`、SSE 解析、重试/fallback 包装器、`Tool`/`Registry`（原子 `Replace`）、`MCPClient`（Streamable HTTP/旧版 SSE/stdio、分页、通知、重连与清理）、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
-| `builtin/ai`（distribution） | `plugins.ai` 配置（含 `--check` 语义校验钩子）、`/ai` 命令、消息历史、会话持久化与控制命令（#434）、每会话策略/预算/限速、事件附件引用、工具循环、重试/fallback 组装、审计、MCP 生命周期与原子工具刷新 | 是；账号级插件 |
+| `ai/`（framework） | `Provider` 能力契约、`EchoProvider`/`OpenAIProvider`/`AnthropicProvider`、多模态 `ContentPart`、SSE 解析、重试/fallback 包装器、`Tool`/`Registry`（原子 `Replace`）、`MCPClient`（Streamable HTTP/旧版 SSE/stdio、分页、通知、重连、resources/prompts 与清理）、`KnowledgeBase`（分块/嵌入/向量索引/混合检索） | 否；只依赖注入的 `state.Store` 与 HTTP 客户端 |
+| `builtin/ai`（distribution） | `plugins.ai` 配置（含 `--check` 语义校验钩子）、`/ai` 命令、消息历史、会话持久化与控制命令（#434）、每会话策略/预算/限速、账号级用量配额（#584）、事件附件引用、工具循环、重试/fallback 组装、审计、MCP 生命周期/资源与提示词暴露/原子工具刷新（#585） | 是；账号级插件 |
 | `builtin/messagelog` | 历史归档；为 AI 提供只读查询 `RecentHistory` | 是；账号级插件，AI 通过可选依赖注入 |
 
 约束：
@@ -63,6 +65,13 @@ plugins:
       default_budget_cost: 0         # 默认每会话费用预算；0=不限
       default_rate_limit: 0          # 默认每会话窗口请求数；0=不限
       rate_window: 1m                # 默认限速窗口；(0, 24h]
+    quota:                            # 账号级 AI 用量配额（#584）；默认关闭且零状态写入
+      enabled: false                  # true 时跨所有 chat 原子执行账号 token/费用/请求/工具调用配额
+      window: day                     # hour | day | month（UTC 日历窗口）或固定时长（如 1h/24h，上限 366d）
+      max_tokens: 0                   # 每窗口账号 token 上限；0=不限
+      max_cost: 0                     # 每窗口账号费用上限；0=不限；>0 需 session.cost_per_1k_tokens > 0
+      max_requests: 0                 # 每窗口账号请求数上限；0=不限
+      max_tool_calls: 0               # 每窗口账号工具调用数上限；0=不限
     system_prompt: "你是 Remilia 机器人助手，回答简洁准确。"
     max_tool_rounds: 3               # 工具循环上限，0=不执行工具，最大 10
     stream: true                     # 平台支持原生流式时使用流式回复
@@ -91,8 +100,8 @@ plugins:
         kb_search: "ai.tool.kb.search"
       timeout: 30s                   # 单次工具执行超时，(0, 5m]；单工具 ai.Tool.Timeout 可覆盖并钳制到 5m
       max_concurrency: 4             # 工具 handler 并发上限，1..64（跨会话共享，等待可被 ctx 取消）
-      approval:                      # 敏感工具审批（#435）
-        ttl: 5m                      # interaction token 有效期，(0, 1h]；单次使用并绑定用户/会话
+      approval:                      # 敏感工具审批（#435/#559）
+        ttl: 5m                      # interaction token 与待审批状态有效期，(0, 1h]；单次使用并绑定用户/会话
         fallback: deny               # 非交互/无 emitter/令牌失败时的策略；仅允许 deny（fail closed）
     mcp:
       reconnect:                        # 瞬态 MCP 失败的有界重连/退避（默认启用）
@@ -111,6 +120,24 @@ plugins:
           allow_tools: []               # 远程工具名白名单；空=全部
           deny_tools: []                # 远程工具名黑名单
           allow_insecure_http: false    # 仅非回环 http 需要显式开启
+          resources:                    # MCP resources 客户端与只读资源工具暴露（#585）
+            allowed_schemes: [https]    # 允许的 URI scheme；禁止 data/javascript/vbscript
+            allow: []                   # URI glob 白名单（* 匹配任意字符、? 匹配单字符）；空=禁止资源
+            deny: []                    # URI 黑名单（优先于 allow）
+            allow_templates: []         # resources/templates 模板 glob 白名单；空=不缓存模板
+            deny_templates: []          # 模板黑名单（优先于 allow_templates）
+            max_content_bytes: 65536    # resources/read 内容上限 (0, 1048576]
+            max_lines: 2000             # resources/read 行数上限 [1, 10000]
+            expose: []                  # opt-in 只读 AI 工具列表（alias/uri/name/description）
+              # - alias: guide
+              #   uri: "docs://docs/guide" # 或 name: guide（从 resources/list 按名称解析，支持 list_changed 刷新）
+              #   description: "读取运维手册"
+          prompts:                      # MCP prompts 客户端与 /ai mcp prompt（#585）
+            allow: []                   # prompt 名 glob 白名单；空=全部禁止
+            deny: []                    # prompt 名黑名单（优先于 allow）
+            max_content_bytes: 65536    # prompts/get 内容上限 (0, 1048576]
+            max_lines: 2000             # prompts/get 行数上限 [1, 10000]
+            max_arguments: 32           # 参数个数上限 [1, 64]
           # reconnect: {enabled: false, max_attempts: 2} # 可选：按服务器覆盖
         # - name: local
         #   transport: stdio
@@ -324,6 +351,9 @@ plugins:
 | `/ai model <name>` | `admin` | 运行期全局切换模型（不持久化，重启后恢复配置值） |
 | `/ai tools` | `admin` | 列出已发现工具及其权限串 |
 | `/ai policy [show\|enable\|disable\|...]` | `admin` | 查看/修改当前会话策略（持久化、审计，详见 §4.4） |
+| `/ai quota [show\|enable\|disable\|limits ...\|tokens/cost/requests/tools/window ...\|reset\|reset-limits\|reset-usage\|cleanup\|erase]` | `admin` | 查看/管理账号级 AI 用量配额（持久化覆盖、审计、指标，详见 §4.7） |
+| `/ai mcp prompt <server> <name> [key=value ...]` | `ai.use` | 获取 allow 列表内 MCP prompt（参数按定义校验）并注入当前 AI 轮次 |
+| `/ai mcp list [server]` | `admin` | 查看 MCP 服务器经 allow/deny 过滤后的工具/资源/模板/提示词元数据 |
 | `/ai kb add <title> <text>` | `admin` | 摄入纯文本文档（确定性分块、可选嵌入/索引） |
 | `/ai kb query <text>` | `admin` | 按配置模式检索知识库（auto/keyword/hybrid，自动回退） |
 | `/ai kb list [limit] [offset]` | `admin` | 有界列出文档摘要（limit 默认 20、最大 100，按 ID 排序） |
@@ -423,22 +453,36 @@ Disable/Teardown/Stop 移除工具并取消进行中调用（旧调用忽略取�
 阻塞的第三方 handler 无法强杀：引擎会及时返回超时/取消并释放槽位，goroutine 仍由第三方
 handler 占用（文档化限制）。
 
-**敏感工具审批**：`ai.Tool.RequiresApproval` 或命令 `ToolSpec.RequireApproval` 为 true 时，
-权限检查通过后不执行 handler，而是通过 `engine.Context.OnInteractionChoice` 注册“批准/拒绝”
-两个 interaction token（单次使用、绑定当前用户与会话、TTL 为 `tools.approval.ttl` 默认 5m），
-并发送带按钮的审批提示（不包含参数）。初始模型调用返回待审批消息并审计 `approval_pending`；
-点击批准时 interaction Router 校验 TTL/绑定/单次消费，AI 插件重新解析工具、重新检查工具与
-命令权限，再经同一超时/并发/panic/审计管道执行，结果单独回复会话并审计 `ok`/`denied`/`error`。
-点击拒绝、过期、错用户、错会话、重放、`/ai stop` 或插件 Disable/Close 取消均不执行 handler，
-写入对应 `approval_*` 审计并返回安全提示。创建新审批前会自动把超过 `approval.ttl` 的
-待审批记录转为 `expired`，清空参数与基础事件并释放 64 个待审批容量（过期点击仍只审计
-`approval_expired`，不执行）；活跃待审批不受影响。审批参数只保存在进程内待审批请求（终态清空），
-不写 state/审计/日志，交互状态仅使用既有 `interaction` namespace（payload 为
-`approve`/`deny`），不新增账号数据格式。重启/重载后旧 token 记录仍存在但进程内 handler 已
-丢失，点击或过期都安全拒绝且不执行旧 handler。无 `interactions` 服务、无 emitter、令牌持久化
-或提示发送失败时固定 fail closed 拒绝并审计 `approval_unavailable`；
-`tools.approval.fallback` 只接受 `deny`。审批为带外确认，不阻塞事件处理，也不自动续跑原
-对话轮次。若 handler 是外部插件工具且其所属插件在调用/审批期间被卸载，旧代次结果被拒绝。
+**敏感工具审批（可恢复，#435/#559）**：`ai.Tool.RequiresApproval` 或命令
+`ToolSpec.RequireApproval` 为 true 时，权限检查通过后不执行 handler，而是通过
+`engine.Context.OnInteractionChoiceResumable` 注册“批准/拒绝”两个 interaction token
+（单次使用、绑定当前用户与会话、TTL 为 `tools.approval.ttl` 默认 5m），并发送带按钮的
+审批提示（不包含参数）。初始模型调用返回待审批消息并审计 `approval_pending`；点击批准时
+interaction Router 校验 TTL/绑定/单次消费并解析持久化描述符（kind `ai.approval`），AI
+插件重新解析工具、重新检查工具与命令权限，再经同一超时/并发/panic/审计管道执行，结果
+单独回复会话并审计 `ok`/`denied`/`error`。点击拒绝、过期、错用户、错会话、重放、
+`/ai stop` 或插件 Disable/Close 取消均不执行 handler，写入对应 `approval_*` 审计并返回
+安全提示。创建新审批前会自动把超过 `approval.ttl` 的待审批记录转为 `expired`，清空参数
+与基础事件并释放 64 个待审批容量（过期点击仍只审计 `approval_expired`，不执行）；活跃
+待审批不受影响。
+
+每次审批生成随机 `request_key`；两个 token 记录只保存最小描述符（`request_key` 与
+`decision=approve|deny`，不含工具参数），待审批请求（工具名、参数、基础事件、状态、
+绝对过期时间）写入既有 `interaction` namespace 的 `approval:<request_key>` key，TTL 与
+`tools.approval.ttl` 一致（启用 `secrets.encryption` 时随账号 state 一起加密落盘）。
+到达终态（批准/拒绝/过期/取消）时其中参数与基础事件立即清空，只保留状态/审计所需的
+最小元数据，随后由 state TTL 清理；同一进程内仍保留待审批映射用于快速路径与 `/ai stop`
+取消。**Host 优雅 Stop、滚动升级、进程崩溃重启、interactions Router 重载或 AI 插件
+reload 后**，新实例在点击旧 token 时按描述符加载持久化请求（缺失/损坏按 typed
+`no_handler` 安全拒绝且不消费 token），重新执行 TTL/绑定/单次消费、工具解析与工具/命令
+权限检查后执行一次并回复；重放/过期/错用户/错会话仍按原语义拒绝并审计。`Disable`/
+非优雅 `Close` 仍会取消全部待审批、持久化 canceled 状态并审计（禁用后点击返回“审批已
+取消”），重新 Enable 不会复活旧待审批。历史无描述符 token 或禁用/未加载插件时点击
+返回 `ErrNoHandler` 且不执行旧 handler。无 `interactions` 服务、无 emitter、令牌/审批
+状态持久化或提示发送失败时固定 fail closed 拒绝并审计 `approval_unavailable`；
+`tools.approval.fallback` 只接受 `deny`。审批为带外确认，不阻塞事件处理，也不自动续跑
+原对话轮次。若 handler 是外部插件工具且其所属插件在调用/审批期间被卸载，旧代次结果被
+拒绝；恢复后同样重新解析当前工具集合。
 
 ## 4. 消息历史（按会话 opt-in， #386）
 
@@ -493,6 +537,7 @@ plugins:
 | `ai.session` | `chat:<chat_id>` | 会话记录（`schema_version=1`、`chat_id`、`revision`、`created_at`、`updated_at`、`entries[]`） |
 | `ai.policy` | `chat:<chat_id>` | 完整每会话策略快照（`schema_version=1`、enabled/history_mode/history_limit/model/budget_tokens/budget_cost/rate_limit/rate_window/updated_at/updated_by） |
 | `ai.budget` | `chat:<chat_id>:state` | 预算/限速/待结算预留记录（`schema_version=1`、window_start/window_count/tokens_used/cost_used/pending/updated_at） |
+| `ai.quota` | `account:state` / `account:policy` | 账号级单条用量记录（`schema_version=1`、`scope=account`、epoch/window/window_start/tokens_used/cost_used/requests_used/tool_calls_used/pending/revision/updated_at）与可选的账号配额策略覆盖（`schema_version=1`、enabled/window/max_tokens/max_cost/max_requests/max_tool_calls/updated_by/updated_at）；账号隔离由注入的 `state.Scoped` 提供（#584） |
 
 会话条目 `entries[]` 字段：`id`（幂等追加键）、`event_id`、`role`
 （`user`/`assistant`/`tool`）、`content`、`user_id`、`tool_name`、
@@ -616,22 +661,29 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
 - **自动保留清理**：setup 时执行一次、后台按 `cleanup_interval` 周期执行（0 禁用
   后台但可 `/ai policy cleanup` 或调用 `Plugin.CleanupExpired`），单次最多删除 512
   条（`More` 可重跑），清理对象：超过 `retention_days` 的会话、损坏会话、超过
-  `max_chats` 的最旧会话，以及超过保留期/过期待结算的预算记录。策略属于配置，
-  不会被自动清理删除（需 `/ai policy reset`、`/ai policy erase` 或账号擦除）。
-  清理逐 key `DeleteIf`/CAS，ctx 取消/中断后重跑幂等且不影响其他状态命名空间。
+  `max_chats` 的最旧会话，以及超过保留期/过期待结算的预算记录与账号配额过期预留/
+  损坏或窗口已过期记录。策略属于配置，不会被自动清理删除（需 `/ai policy reset`、
+  `/ai policy erase` 或账号擦除）；账号配额策略覆盖保留直到 `/ai quota reset`/
+  `reset-limits`/`erase` 或账号擦除。清理逐 key `DeleteIf`/CAS，ctx 取消/中断后重跑
+  幂等且不影响其他状态命名空间。
 - **账号/会话擦除**：`Plugin.EraseAccountData(ctx)` 删除当前账号作用域内
-  `ai.session`/`ai.policy`/`ai.budget` 全部记录（不删除知识库）；`Plugin.EraseChatData`
-  与 `/ai policy erase` 删除单个 chat；删除账号 state 目录/前缀同样会移除会话
-  数据。文档化的保留/擦除范围不包含 KB（KB 由 `/ai kb delete` 与备份/迁移管理）。
-  擦除幂等，中断后可重跑。
+  `ai.session`/`ai.policy`/`ai.budget`/`ai.quota` 全部记录（不删除知识库）；
+  `Plugin.EraseChatData` 与 `/ai policy erase` 删除单个 chat；删除账号 state 目录/
+  前缀同样会移除会话与配额数据。文档化的保留/擦除范围不包含 KB（KB 由 `/ai kb delete`
+  与备份/迁移管理）。擦除幂等，中断后可重跑。
 - **指标**：`PluginStats()`（`plugin.StatsProvider`）在既有 `kb_*` 外增加
   `session_enabled`、`session_chats`、`session_messages`、`session_policies`、
   `session_budgets`、`session_corrupt_records`、`session_corrupt_policies`、
   `session_corrupt_budgets`、`session_storage_errors`、`session_resets/undos/retries/stops/summaries/commands`、
   `budget_denied`、`rate_limited`、`model_override_rejected`、`session_cleanup_runs`/`session_cleanup_deleted`/
-  `session_cleanup_released_pending`、`approvals_expired`、`budget_settled_after_expiry`、`policy_updates` 等；同时通过
+  `session_cleanup_released_pending`、`approvals_expired`、`budget_settled_after_expiry`、`policy_updates`、
+  `account_quota_denied`、`account_quota_overrun`、`account_quota_storage_errors`、
+  `account_quota_corrupt_records`、`account_quota_settled_after_expiry`、
+  `account_quota_cleanup_released_pending`、`account_quota_updates`、
+  `account_quota_max_*`/`account_quota_*_used`/`account_quota_pending_reservations` 等；同时通过
   `plugin.MetricsRegistrar` 注册
-  `session_storage_errors`/`session_corrupt_records`/`budget_denied`/`rate_limited`/`session_commands`
+  `session_storage_errors`/`session_corrupt_records`/`budget_denied`/`rate_limited`/`session_commands`/
+  `account_quota_denied`/`account_quota_overrun`/`account_quota_storage_errors`/`account_quota_corrupt_records`
   指标族。均不含密钥、提示词内容或 chat 高基数标签。
 
 ### 4.6 重载、重启与回滚语义
@@ -642,7 +694,53 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
   不修改已有策略。策略损坏时可 `/ai policy reset`；预算损坏时可
   `/ai policy reset-usage`。
 - reload 失败（含新配置导致 Setup 失败）时 Host 使用旧配置回滚旧插件实例，
-  会话/策略/预算数据保持不变；回滚后 `/ai`、会话控制与策略命令继续可用。
+  会话/策略/预算/配额状态保持不变；回滚后 `/ai`、会话控制、策略与配额命令继续可用。
+
+### 4.7 账号级 AI 用量配额（#584）
+
+除每会话 `BudgetStore`/`ChatPolicy` 之外，`plugins.ai.quota` 提供跨 chat 的账号级
+配额（由注入的账号作用域 `state.Store` 隔离），默认 `enabled: false`：禁用且无管理员
+覆盖时不写 `ai.quota` 状态、不改变 tool/预算/计费行为。一个账号只有一条 usage 记录
+（`account:state`）与可选策略覆盖（`account:policy`），均带 schema 版本、CAS revision
+与 `scope=account`；记录仅保存计数/窗口/预留 ID，不保存提示词、工具参数或消息正文。
+
+- **窗口**：`hour`/`day`/`month` 按 UTC 日历对齐；或固定时长（如 `1h`/`24h`，上限
+  `366d`）自该窗口首次使用起算。窗口推进时清零用量、释放旧 pending 并递增 `epoch`；
+  旧窗口在途预留结算不会污染新窗口（`WindowReset=true` 且不扣新窗口额度）。
+- **限额**：`max_tokens`/`max_cost`/`max_requests`/`max_tool_calls` 均为 0=不限，
+  其余边界分别 `[0,1e12]`、`[0,1e9]`（有限值）、`[0,1e9]`、`[0,1e9]`；`enabled: true`
+  至少一个限额 > 0；`max_cost > 0` 要求 `session.cost_per_1k_tokens > 0`。
+  所有有效限额共享同一账号总计，跨模型与 provider 汇总（不同 provider/model 的请求
+  都记入同账号配额；当前不提供按 provider/model 拆分限额）。
+- **请求路径**：每次 `/ai`/`/ai retry`/`/ai mcp prompt` 在调用 provider 前先通过
+  每会话预算/限速，再原子预留账号 `tokens+cost+requests`（预留 ID 写入
+  `pending`，完成后 `Settle` 实际 usage，失败/取消 `/ai stop` 全额 `Release` 退还，
+  包括请求计数）；工具调用在真正执行前（权限检查后、审批通过后）单独原子预留
+  `tool_calls`，取消未执行则退还。每次 provider/工具轮前 `Renew` 预留 TTL；
+  崩溃/遗留过期 pending 在后续预留、`/ai quota cleanup` 或保留清理时释放。
+- **失败语义**：配额不足在调用 provider/工具前 fail closed，返回明确“账号配额不足”
+  中文提示并写 `Action=ai.quota` 审计（`status=denied|error`、`resource/limit/used`
+  等安全字段，不含 prompt/参数/密钥）及 `account_quota_denied` 指标；存储失败/损坏
+  同样 fail closed（`account_quota_storage_errors`/`account_quota_corrupt_records`）；
+  结算时实际用量超过预留且存在对应限额时按预留封顶并拒绝结果（`account_quota_overrun`），
+  不写入助手/工具轮。单条记录损坏/不兼容只影响该账号，管理员可 `/ai quota reset`
+  或 `/ai quota reset-usage` 恢复，不波及其他账号状态命名空间。
+- **命令**（全部 `admin`，写入 `Action=ai.quota` 审计，参数校验/越权/存储错误不落地）：
+
+```text
+/ai quota [show|status|usage]
+/ai quota enable | disable
+/ai quota limits <max_tokens> <max_cost> <max_requests> <max_tool_calls> [window]
+/ai quota tokens <n> | cost <x> | requests <n> | tools <n> | window <window>
+/ai quota reset | reset-limits | reset-usage
+/ai quota cleanup | erase
+```
+
+`/ai status` 同时展示生效账号配额（来源 `config|override`、窗口、限额、已用
+tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
+`Plugin.AccountQuotas()` 提供只读快照/存储访问。策略覆盖优先于配置，`reset-limits`
+恢复配置默认，`reset-usage` 推进 `epoch` 使在途旧预留失效，`erase` 删除
+`ai.quota` 全部记录。`--check` 静态校验所有 quota 字段，不读写状态、不访问网络。
 
 ## 5. 流式回复
 
@@ -719,6 +817,56 @@ CAS 原子完成“限速窗口检查 + token/费用预算预留”：
 旧版 SSE 流与 stdio 子进程并等待 goroutine 退出，随后移除该服务器注册的工具。
 服务器工具/会话变化无需手动 `/plugin reload ai`；修改 `mcp.servers` 配置本身仍
 需 reload 或重启。
+
+### 6.1 资源与提示词（#585）
+
+`ai.MCPClient` 在 tools 之外提供 MCP resources/prompts 原语（三种传输共用，配置
+限制在 `MCPConfig.MaxResourceBytes/MaxResourceLines/MaxPromptBytes/MaxPromptLines`）：
+
+- `Resources(ctx)` / `ResourceTemplates(ctx)` / `Prompts(ctx)`：沿 `nextCursor` 分页
+  （最多 64 页；资源/模板最多 2048、提示词最多 1024），检测重复/循环游标与畸形
+  游标，校验 URI/scheme/template/名称/参数唯一性，按 URI/模板/名称去重并确定性排序；
+  元数据经 header/env/args 脱敏器脱敏；
+- `ReadResource(ctx, uri)`：校验绝对 URI（禁止空白/控制字符/伪造 scheme `data`/
+  `javascript`/`vbscript`/userinfo，长度上限 2048）；响应 `contents` 必须非空，
+  文本/二进制（base64 校验）总量受 `max_content_bytes`/`max_lines` 限制，超限/畸形
+  返回 typed `ErrMCPProtocol`/`ErrMCPLimit`，文本与错误脱敏；非文本 blob 仅显示长度/
+  MIME 摘要，不把媒体字节交给模型；
+- `GetPrompt(ctx, name, args)`：参数名/值/数量/控制字符校验，响应消息最多 64 条、
+  role 仅 `user|assistant`，文本/二进制总量受边界限制，畸形/超限返回 typed error；
+  `RenderMCPPromptMessages` 生成带角色标签的渲染文本（非文本内容仅标记 omitted）；
+- `SetResourcesChangedHandler`/`SetPromptsChangedHandler` 监听
+  `notifications/resources/list_changed` 与 `notifications/prompts/list_changed`
+  （Streamable HTTP GET SSE/旧版 SSE/stdio POST 通知共享 `dispatchNotification`），
+  仅设置新回调也会开启 HTTP 通知监听；`SetReconnectHandler` 在重连重新握手后通知
+  上层刷新；`Close` 取消监听/握手并等待 goroutine/子进程退出。
+
+`builtin/ai` 仅在与 `resources`/`prompts` 配置 opt-in 时才在发现/通知/重连时拉取并
+过滤元数据（默认 tools-only 行为、请求序列与工具列表完全不变）：
+
+- **策略**：资源 URI 必须满足 `allowed_schemes`（默认 `https`）、`allow` glob 且不命中
+  `deny`；模板必须满足 `allow_templates` 且不命中 `deny_templates`；提示词名称必须
+  满足 `prompts.allow` 且不命中 `prompts.deny`（allow 为空即全部禁止）。glob `*`
+  匹配任意字符序列（含 `/`），`?` 匹配单个 rune，锚定匹配。`expose` 固定 URI 在
+  `--check` 静态校验阶段拒绝不在 allow 列表/命中 deny 的配置；按 `name` 暴露要求
+  `resources.allow` 非空且运行时资源列表只缓存通过策略的条目。
+- **只读资源工具**：`resources.expose` 每项用 `alias` 或默认派生名暴露为
+  `mcp.<server>.resource.<alias>`（命中 `tools.allowed` 过滤；权限默认
+  `ai.tool.mcp.<server>.resource.<alias>`，可由 `tools.permissions` 覆盖）。执行器
+  仅读取配置的固定 URI 或按 `name` 解析当前缓存中通过策略的 URI，忽略模型参数，
+  不存在“任意 URI”工具入口；输出经统一工具授权/审计（`Action=ai.tool`）、账号工具
+  配额与 16 KiB 截断。`resources/list_changed` 刷新资源/模板缓存并使用
+  `Registry.Replace` 原子替换工具集合（新增/移除/描述变化一并生效），刷新失败保留
+  旧缓存与旧工具定义；reconnect 同样刷新工具/资源/提示词缓存。
+- **提示词命令**：`/ai mcp prompt <server> <name> [key=value ...]` 要求 `ai.use`，
+  在调用服务器前校验服务器/allow 列表、`prompts.max_arguments` 与参数定义（必填/
+  未知/重复/非法名值/长度上限）；`prompts/get` 响应经内容边界与脱敏后通过
+  `runChatTurn` 注入当前会话轮次（共享每会话策略、预算/限速与账号配额）。成功/拒绝/
+  超限均写 `Action=ai.mcp` 审计（仅服务器/名称/参数个数/消息数/状态/错误码，不含
+  参数值/提示词正文/密钥）。`/ai mcp list [server]` 为 admin 诊断命令，展示经过滤
+  且脱敏的元数据。服务器无对应能力或刷新失败只记录脱敏 WARN 并按策略拒绝/保留旧
+  数据，不影响其他服务器、工具或插件；缓存只存在内存且大小有界（不持久化媒体字节）；
+  Disable/Reload/Close 清理客户端、通知监听流与注册的工具。
 
 ## 7. 知识库（#188 / #438）
 
@@ -933,14 +1081,26 @@ result, err := kb.Import(ctx, data)
   stdio 命令/参数按字面量执行、不经过 shell；`env_allowlist` 默认最小化继承父进程
   环境，显式 `env` 与敏感 args/headers 在错误、日志、回复与审计中替换为 `[REDACTED]`。
   响应/分页/工具输出与重连次数均有界；`tools/list_changed` 刷新与失败保留旧定义见 §6。
+- MCP 资源与提示词（#585）是额外不可信外部边界：默认不暴露任何资源工具/提示词；
+  开启时必须配置 `resources.allowed_schemes`/`allow`/`deny`/模板白名单与
+  `prompts.allow`/`deny`，`--check` 静态拒绝越权 expose/危险 scheme/超界限制。
+  资源 URI 禁止空白/控制字符/userinfo 与 `data`/`javascript`/`vbscript`，读取/提示词
+  内容与行数受 `max_content_bytes`/`max_lines` 限制，超限/畸形返回 typed error；
+  资源工具只读固定/策略内 URI（不接受模型传入 URI），输出仅进入统一工具权限/审计
+  与截断链路；prompt 参数按服务器定义校验，正文/参数值不进入日志/审计/回复错误，
+  消息/资源元数据与文本内容应用与 Provider/MCP 相同的秘密脱敏；非文本 blob 不进入
+  模型提示词。账号配额状态只存计数与预留 ID，不保存提示词/参数/消息正文。
 - 知识库文档与历史消息受 `plugins.messagelog.retention_days`、state 后端保留策略
   影响；删除账号数据时同时清理 state 目录与 `kb.dir`（文档、分块索引 `idx:*` 均在
   同一 store/namespace 内）。
 - 工具调用审计：`Action=ai.tool`，只包含工具名、状态（`ok`/`denied`/`error` 及审批状态）
-  与可选脱敏错误文本；不记录工具参数/提示词/密钥（避免把用户数据写进审计）。工具参数仅在
-  单次调用/待审批请求内存中使用，不持久化；敏感工具审批只把单次 token 记录写入既有
-  `interaction` 状态命名空间（payload 仅 `approve`/`deny`），重启后旧 handler 丢失并安全拒绝。
-  知识库管理审计：`Action=ai.kb`，
+  与可选脱敏错误文本；不记录工具参数/提示词/密钥（避免把用户数据写进审计）。工具参数在
+  单次调用中仅存在于内存；敏感工具审批为支持重启/滚动升级恢复（#559），会把待审批请求
+  参数与基础事件持久化到既有 `interaction` 状态命名空间（`approval:<request_key>`，带
+  `tools.approval.ttl` TTL），token 记录本身只保存 `ai.approval` 描述符（`request_key`
+  与 `approve`/`deny`）。审批到达终态/取消/过期时立即清空持久化参数与基础事件；启用
+  `secrets.encryption` 时该状态随账号 state 加密落盘，不再视为仅内存数据；没有描述符的
+  旧 token 在重启后仍安全拒绝。知识库管理审计：`Action=ai.kb`，
   包含 `subcommand`/`status`（`ok|error|denied`）与文档 ID/计数等元数据，错误文本
   脱敏，不记录完整文档正文或查询明文。
 
@@ -974,7 +1134,7 @@ result, err := kb.Import(ctx, data)
 |---|---|
 | OpenAI / Anthropic provider | 均支持兼容端点；能力矩阵、流式工具/推理增量、结构化/推理控制、模型列表与内嵌嵌入按 §2.1 提供；旧 Provider 适配器按兼容契约降级 |
 | 会话历史/长期记忆/摘要 | 按账号+会话本地持久化（默认 opt-in；用户/助手/工具轮、过期/上限清理、`/ai summary` 本地确定性摘要）；不自动导入 v1 长期记忆，保留 messagelog 只读历史兼容 |
-| 自定义技能（`/ai skill`）、待办、计划、通用自主 agent 审批流 | 未移植；#435 提供敏感工具审批门（interaction token 单次批准/拒绝）与带外结果回复 |
+| 自定义技能（`/ai skill`）、待办、计划、通用自主 agent 审批流 | 未移植；#435/#559 提供敏感工具审批门（interaction token 单次批准/拒绝，持久化描述符支持重启/滚动升级续接）与带外结果回复 |
 | 自动发现已注册命令为工具 | 未移植，且**默认不暴露任何命令**；新增显式 opt-in `command.Definition.Tool` 命令工具与插件工具提供者（`plugin.Context.AITools`，#435），同时校验命令与工具权限，`tools.allowed`/`tools.permissions` 兼容 |
 | 图片/多模态附件 | 支持事件图片/音频/文件引用与工具多模态结果（仅引用/hash，大小/类型限制，Provider 按能力编码或返回可操作 unsupported；不提供上传 UI/任意媒体转码） |
 | `/ai reset|undo|retry|stop|summary|stats|memory` | `reset/undo/retry/stop/summary` 已支持（权限/审计/原子语义见 §4.2）；`/ai memory` 全局记忆与 `/ai stats` 未移植（`/ai status`/`/ai policy usage`/指标提供统计）；记忆是会话级，非跨会话个人记忆图 |
@@ -1023,6 +1183,10 @@ result, err := kb.Import(ctx, data)
 | 历史缺失 | 当前会话未加入 `plugins.ai.history_chats`（默认不注入）或 `session.enabled=false` 且无 `/ai policy enable`；messagelog 未启用/保留窗口过期/读取错误；查看 `/ai status` 的 `stored_policy`/`session.enabled` 与 `/ai policy show` |
 | `/ai policy` 被拒绝/模型覆盖无效 | 需要 `admin` 权限；模型覆盖必须位于 `session.allowed_models` 白名单；费用预算需要 `session.cost_per_1k_tokens > 0`；配置变更后需 reload/重启 |
 | 会话预算不足/速率限制 | `/ai policy usage` 查看已用 token/费用与窗口计数；管理员 `/ai policy budget`/`rate` 调整或 `/ai policy reset-usage` 重置；预算预留失败不会超支 |
+| 账号配额不足/拒绝 | `/ai quota show`（或 `/ai status`）查看来源/窗口/限额/已用与 pending；管理员 `/ai quota limits ...` 调整并 `/ai quota enable`，或 `/ai quota reset-usage`/`/ai quota reset-limits`/`/ai quota reset` 重置；确认 `session.cost_per_1k_tokens > 0` 支持费用配额 |
+| 账号配额状态损坏/存储失败 | 请求 fail closed 并返回明确提示；检查 `/ai quota cleanup` 或 `/ai quota reset-usage`/`/ai quota reset`，审计 `Action=ai.quota` 与 `account_quota_*` 指标定位存储后端问题；不波及其他账号作用域 |
+| MCP 资源工具未出现/提示词被拒绝 | 检查 `resources.allow/deny`、`allowed_schemes`、`allowed_templates`、`prompts.allow/deny`、`expose`（固定 URI 需通过 allow）、`tools.allowed`/`tools.permissions` 与 `ai.use`；`/ai mcp list` 查看过滤后的元数据；`/ai quota show` 排查账号工具调用配额 |
+| MCP resources/prompts 刷新失败/内容过大 | 查看脱敏 WARN `mcp resources refresh failed`/`mcp prompts refresh failed`；确认服务器支持对应方法及通知；调整 `max_content_bytes`/`max_lines`/`max_arguments`；失败刷新保留旧缓存/旧定义，必要时 `/plugin reload ai` |
 | 会话记录损坏/不兼容 | 单个 chat 被忽略并在下次写入自动重置（策略回退默认、预算 fail closed）；`/ai reset`、`/ai policy reset`/`reset-usage` 或 `/ai policy cleanup` 可清理，不会影响其他 chat |
 
 ## 11. 相关文件与测试
@@ -1031,12 +1195,16 @@ result, err := kb.Import(ctx, data)
   `ai/openai.go`、`ai/openai_extras.go`、`ai/anthropic.go`、`ai/retry.go`、
   `ai/models.go`、`ai/tool.go`（含原子 `Replace`）、`ai/mcp.go`、
   `ai/mcp_http.go`（Streamable HTTP/旧版 SSE/通知监听）、`ai/mcp_stdio.go`
-  （stdio 传输/环境白名单/进程清理）、`ai/knowledge.go`、
+  （stdio 传输/环境白名单/进程清理）、`ai/mcp_resources.go`（resources/prompts 客户端
+  原语、边界校验/渲染/脱敏，`#585`）、`ai/knowledge.go`、
   `ai/knowledge_chunk.go`、`ai/knowledge_index.go`、`ai/embedding.go`、
   `ai/embedding_openai.go`、`ai/tokenize.go`
 - 插件：`builtin/ai/config.go`、`builtin/ai/plugin.go`、`builtin/ai/chat.go`、
-  `builtin/ai/session.go`、`builtin/ai/policy_budget.go`、`builtin/ai/session_runtime.go`、
+  `builtin/ai/session.go`、`builtin/ai/policy_budget.go`、`builtin/ai/account_quota.go`
+  （账号级配额存储/算法，`#584`）、`builtin/ai/session_runtime.go`、
   `builtin/ai/session_turn.go`、`builtin/ai/session_commands.go`、`builtin/ai/mcp.go`、
+  `builtin/ai/mcp_policy.go`、`builtin/ai/mcp_resources.go`（MCP 资源/提示词策略、
+  只读工具与 prompt 命令，`#585`）、
   `builtin/ai/kb.go`、`builtin/ai/redact.go`、`builtin/ai/tool_exec.go`、
   `builtin/ai/approval.go`（#435 工具提供者/命令工具/超时并发/审批与审计）；
   插件工具契约 `ai/plugin_tools.go`、生命周期接线 `plugin/ai_tools.go`、
@@ -1045,10 +1213,15 @@ result, err := kb.Import(ctx, data)
   `plugin.Descriptor.ValidateConfig`；框架插件遥测接口 `plugin/stats.go`
 - 历史服务：`builtin/messagelog/history.go`
 - 测试：`go test -count=1 -race ./ai ./builtin/ai ./builtin/messagelog ./plugin ./command ./engine ./builtin/interactions ./examples/plugins/aitools ./cmd/remilia ./internal/app`
-  与 `go test -count=1 -race ./cmd/remilia -run 'TestCheckValidatesAIConfig'`
+  与 `go test -count=1 -race ./cmd/remilia -run 'TestCheckValidatesAI'`
   （会话测试覆盖 schema/保留/损坏隔离/预算限速并发原子性/命令原子/停止取消/
   state 后端 memory/file/sqlite/Redis(env-gated)/encrypted/重启与 reload 回滚/
-  存储故障降级/擦除清理/fuzz/无 goroutine 泄漏；#435 覆盖插件工具 Hub/命名冲突/生命周期
+  存储故障降级/擦除清理/fuzz/无 goroutine 泄漏；#584 覆盖 quota 配置校验/并发多
+  chat 原子限额（token/cost/requests/tool_calls）/窗口滚动/取消与失败退款/重试/
+  崩溃 pending 清理/损坏记录隔离与 reset/多后端 parity/命令审计与指标/重启保留；
+  #585 覆盖 resources/prompts 分页/游标循环与页数/数量/大小/行数/畸形/超时/脱敏/
+  list_changed/reconnect/stdio 契约/并发取消/策略过滤/只读资源工具权限与独立审计/
+  prompt 参数校验与注入/失败保留旧缓存/Close 清理；#435 覆盖插件工具 Hub/命名冲突/生命周期
   回滚与卸载取消、命令 opt-in/schema/严格参数映射/双层权限矩阵/提权拒绝、超时/并发槽位/
   panic/移除安全错误、审批 token 单次/绑定/TTL/过期/重放/并发/取消/重启/存储故障/审计形状
   与显式 `REDIS_URL` 跳过；嵌入/OpenAI/Anthropic/重试/SSE/

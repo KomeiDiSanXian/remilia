@@ -759,25 +759,13 @@ func configForSecrets(pctx *plugin.Context, fallback map[string]any) map[string]
 }
 
 // collectSecretValues 合并 HTTP secret 与 ConfigSchema 中声明为 secret 的
-// 配置值（#425），确保它们不会出现在宿主错误、日志、审计或 guest 可见结果中。
+// 配置值（#425/#606），确保它们不会出现在宿主错误、日志、审计或 guest 可见结果中。
 func collectSecretValues(httpSecrets map[string]string, schema []plugin.ConfigField, cfg map[string]any) []string {
 	values := make([]string, 0, len(httpSecrets))
 	for _, value := range httpSecrets {
 		values = append(values, value)
 	}
-	if len(schema) > 0 && len(cfg) > 0 {
-		for _, field := range schema {
-			if !field.IsSecret() {
-				continue
-			}
-			switch value := cfg[field.Key].(type) {
-			case string:
-				values = append(values, value)
-			case time.Duration:
-				values = append(values, value.String())
-			}
-		}
-	}
+	values = append(values, plugin.ConfigSchemaSecrets(cfg, schema)...)
 	return normalizeSecretValues(values)
 }
 

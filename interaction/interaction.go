@@ -19,9 +19,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
@@ -57,6 +59,23 @@ var (
 	// ErrChoiceStale 表示 AwaitChoice 按钮对应的提示代次/选项已失效（文本兜底
 	// 已解决、被新提示替换或待选数据损坏）；点击被安全拒绝且不会修改 FSM 状态。
 	ErrChoiceStale = errors.New("interaction: choice prompt is stale")
+	// ErrInvalidHandlerDescriptor 是持久化 handler 描述符损坏/非法（#559）。
+	ErrInvalidHandlerDescriptor = engine.ErrInteractionDescriptorInvalid
+	// ErrUnsupportedHandlerDescriptor 是描述符 schema 版本不受支持（#559）。
+	ErrUnsupportedHandlerDescriptor = engine.ErrInteractionDescriptorUnsupported
+	// ErrHandlerKindUnregistered 表示描述符 kind 没有注册解析工厂（#559）。
+	ErrHandlerKindUnregistered = engine.ErrInteractionHandlerNotRegistered
+)
+
+// HandlerDescriptor 是随 token 记录持久化的可恢复 handler 描述符（#559）。
+type HandlerDescriptor = engine.InteractionHandlerDescriptor
+
+const (
+	// HandlerDescriptorVersion 是当前受支持的持久化描述符 schema 版本。
+	HandlerDescriptorVersion = engine.InteractionHandlerDescriptorVersion
+	// HandlerKindChoice 是 AwaitChoice/AwaitInteraction 选项 token 使用的内建
+	// 可恢复 handler kind；参数 `machine` 是目标 FSM 机名。
+	HandlerKindChoice = "choice"
 )
 
 // Record 是一个持久化的交互回调 token。
@@ -87,6 +106,52 @@ type Record struct {
 	ChoiceGeneration string `json:"choice_generation,omitempty"`
 	// ChoiceIndex 是选项在当次提示中的下标（从 0 开始，仅选择按钮 token 设置）。
 	ChoiceIndex int `json:"choice_index,omitempty"`
+	// ChoiceLabel 是选项显示文字（仅选择按钮 token 设置，供跨重启回复使用）。
+	ChoiceLabel string `json:"choice_label,omitempty"`
+	// HandlerDescriptor 是 schema 版本化的可恢复 handler 描述符（#559）；nil 表示
+	// 旧的进程内 handler 语义（重启后 ErrNoHandler）。描述符本身不携带 Go 闭包。
+	HandlerDescriptor *HandlerDescriptor `json:"handler_descriptor,omitempty"`
+	// descriptorErr 记录持久化记录中 handler_descriptor 字段 JSON 畸形/类型错误；
+	// 不序列化，由 Router 在点击时作为 typed ErrNoHandler 安全拒绝（#559）。
+	descriptorErr error
+}
+
+// UnmarshalJSON 解码持久化记录：#559 允许描述符字段单独损坏时仍保留记录其余
+// 有效性信息，由 Router 将该畸形描述符按 ErrInvalidHandlerDescriptor 拒绝，而
+// 不是把整个 token 当成未知或执行错误 handler。
+func (r *Record) UnmarshalJSON(data []byte) error {
+	if r == nil {
+		return errors.New("interaction: nil record")
+	}
+	var raw map[string]jsonx.RawMessage
+	if err := jsonx.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	descRaw, hasDesc := raw["handler_descriptor"]
+	if hasDesc {
+		delete(raw, "handler_descriptor")
+	}
+	core, err := jsonx.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type recordAlias Record
+	var decoded recordAlias
+	if err := jsonx.Unmarshal(core, &decoded); err != nil {
+		return err
+	}
+	*r = Record(decoded)
+	r.HandlerDescriptor = nil
+	r.descriptorErr = nil
+	if hasDesc && len(descRaw) > 0 && string(descRaw) != "null" {
+		var desc HandlerDescriptor
+		if err := jsonx.Unmarshal(descRaw, &desc); err != nil {
+			r.descriptorErr = fmt.Errorf("%w: decode handler descriptor: %v", ErrInvalidHandlerDescriptor, err)
+			return nil
+		}
+		r.HandlerDescriptor = &desc
+	}
+	return nil
 }
 
 // Expired 报告记录在 now 时刻是否已过期。

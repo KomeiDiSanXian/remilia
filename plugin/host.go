@@ -496,7 +496,7 @@ func (h *Host) activate(ctx context.Context) error {
 		if d != nil && d.Activate != nil {
 			if err := h.activatePlugin(ctx, name, d); err != nil {
 				h.deactivateActive(ctx)
-				_ = h.teardown(context.Background(), order)
+				_ = h.teardown(context.Background(), order, false)
 				h.reset()
 				return err
 			}
@@ -1035,7 +1035,7 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 }
 
 func (h *Host) rollbackSetup(started []string) {
-	_ = h.teardown(context.Background(), started)
+	_ = h.teardown(context.Background(), started, false)
 	// #281：回滚也要移除已启动插件的 matcher，避免启动失败后残留 handler。
 	if h.cfg.Engine != nil {
 		for _, name := range started {
@@ -1109,7 +1109,7 @@ func (h *Host) Stop(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
 		}
 	}
-	if err := h.teardown(ctx, order); err != nil {
+	if err := h.teardown(ctx, order, true); err != nil {
 		errs = append(errs, err)
 	}
 	h.reset()
@@ -1119,7 +1119,28 @@ func (h *Host) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (h *Host) teardown(ctx context.Context, order []string) error {
+// gracefulCloser 可选由插件实例实现，区分宿主优雅停止/重载（保留已持久化的
+// 可恢复交互等待态）与 Disable/失败清理（取消等待态）。#559
+type gracefulCloser interface {
+	CloseGraceful() error
+}
+
+func closePluginInstance(inst any, graceful bool) error {
+	if inst == nil {
+		return nil
+	}
+	if graceful {
+		if gc, ok := inst.(gracefulCloser); ok {
+			return gc.CloseGraceful()
+		}
+	}
+	if closer, ok := inst.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func (h *Host) teardown(ctx context.Context, order []string, graceful bool) error {
 	var errs []error
 	for _, name := range slices.Backward(order) {
 		// #426：先撤销指标/健康检查/路由，再调用 Teardown，避免拆除期间继续命中。
@@ -1138,10 +1159,8 @@ func (h *Host) teardown(ctx context.Context, order []string) error {
 		h.mu.Lock()
 		inst := h.instances[name]
 		h.mu.Unlock()
-		if closer, ok := inst.(io.Closer); ok {
-			if err := closer.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
-			}
+		if err := closePluginInstance(inst, graceful); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
 		}
 		// #359：若被拆除实例是 engine 当前 Authorizer（如 permission 插件），
 		// 解除其所有权，确保停用后授权判定 fail closed。
@@ -1342,9 +1361,27 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		}
 		logs = logs.AccountView(accountKey)
 	}
+	pluginSchema := []ConfigField(nil)
+	if h.cfg.Registry != nil {
+		pluginSchema, _ = h.cfg.Registry.ConfigSchema(name)
+	}
+	if len(pluginSchema) == 0 {
+		h.mu.Lock()
+		if desc := h.descs[name]; desc != nil {
+			pluginSchema = desc.ConfigSchema
+		}
+		h.mu.Unlock()
+	}
+	pluginSecrets := configSecrets(config, pluginSchema)
+	if session != nil && len(session.secrets) > 0 {
+		pluginSecrets = session.secrets
+	}
 	logger := h.cfg.Logger.With("plugin", name, "scope", string(h.cfg.Scope))
 	if h.cfg.Account != nil {
 		logger = logger.With("account", h.cfg.Account.Key())
+	}
+	if len(pluginSecrets) > 0 {
+		logger = slog.New(newRedactingHandler(logger.Handler(), pluginSecrets))
 	}
 	return &Context{
 		Ctx:             ctx,
@@ -1702,6 +1739,52 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	return h.reloadPluginLocked(ctx, name)
 }
 
+// SchedulerConfigReloader 是插件实例可选实现的声明式调度配置热替换能力（#554）。
+//
+// builtin jobs 插件实现该接口以原子替换 scheduler.jobs；其他插件不需要实现。
+type SchedulerConfigReloader interface {
+	ReloadSchedulerConfig(scheduler.ServiceConfig) error
+}
+
+// ReloadSchedulerJobs 将新的 scheduler.jobs 配置交给内置 jobs 插件热替换（#554）。
+//
+// Host 生命周期变更（reload/disable/stop）与作业替换由 opMu 串行化；jobs 未加载
+// 或被显式停用时为 no-op（不会创建隐藏作业），其他实例不支持时返回明确错误。
+func (h *Host) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if h == nil {
+		return nil
+	}
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	h.mu.Lock()
+	prepared := h.prepared
+	disabled := h.disabled["jobs"]
+	inst := h.instances["jobs"]
+	h.mu.Unlock()
+	if !prepared {
+		return errors.New("plugin: host is not prepared")
+	}
+	if disabled || inst == nil {
+		return nil
+	}
+	reloader, ok := inst.(SchedulerConfigReloader)
+	if !ok {
+		return fmt.Errorf("plugin %q does not support declarative scheduler reload", "jobs")
+	}
+	if err := reloader.ReloadSchedulerConfig(cfg); err != nil {
+		return err
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // ReloadPluginConfig 使用一份新配置重载插件（#440）。
 //
 // 配置先按 ConfigSchema + ValidateConfig 无副作用校验；校验失败或重载失败时
@@ -1816,7 +1899,7 @@ func (h *Host) reloadPluginLockedWithFallback(ctx context.Context, name string, 
 		return h.reloadInPlace(ctx, name, d, prev)
 	}
 
-	if err := h.teardownOne(ctx, name); err != nil {
+	if err := h.teardownOne(ctx, name, true); err != nil {
 		// teardownOne 无论如何都会把实例移出表；这里只记录错误，继续重建，
 		// 否则一次 teardown 失败又会退化成"已卸载且不可重载"（#207）。
 		h.cfg.Logger.Warn("plugin: reload teardown failed", "plugin", name, "error", err)
@@ -2030,7 +2113,7 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 	_, hasInstance := h.instances[name]
 	h.mu.Unlock()
 	if hasDesc || hasInstance {
-		if err := h.teardownOne(ctx, name); err != nil {
+		if err := h.teardownOne(ctx, name, false); err != nil {
 			h.cfg.Logger.Warn("plugin: cleanup failed prepare", "plugin", name, "error", err)
 		}
 	}
@@ -2079,7 +2162,7 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 	// #281：teardownOne 无论成功与否都会把实例移出表。teardown 报错时也
 	// 必须标记停用并移除 matcher，否则插件停在“未加载且未停用”的幽灵态，
 	// EnablePlugin 会误判为“已启用”而直接返回 nil。
-	teardownErr := h.teardownOne(ctx, name)
+	teardownErr := h.teardownOne(ctx, name, false)
 	h.invalidateSetup(name)
 	h.mu.Lock()
 	h.disabled[name] = true
@@ -2181,7 +2264,7 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 	return nil
 }
 
-func (h *Host) teardownOne(ctx context.Context, name string) error {
+func (h *Host) teardownOne(ctx context.Context, name string, graceful bool) error {
 	var errs []error
 	// #426：在 Deactivate/Teardown 之前立即撤销扩展注册，保证拆除后不再命中。
 	h.removeExtensionSession(name)
@@ -2205,10 +2288,8 @@ func (h *Host) teardownOne(ctx context.Context, name string) error {
 			errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
 		}
 	}
-	if closer, ok := inst.(io.Closer); ok {
-		if err := closer.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
-		}
+	if err := closePluginInstance(inst, graceful); err != nil {
+		errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
 	}
 	h.clearPluginAuthorizer(inst)
 	// #358：关闭注册代次并移除 matcher；同时封闭全部历史 Bus 代次。

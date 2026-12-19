@@ -260,9 +260,7 @@ remilia doctor --config config.v2.yaml --offline
 - **限制**：
   - 发送端只使用当前 `secret` 签名；`secret_previous` 用于接收方双密钥校验/重叠窗口
     （egress 发送端与 connector webhook 接收端分别沿用既有流程）。
-  - 仅 `logging.*` 与 egress 订阅密钥支持热加载；其余密钥/加密路径变更需要重启并显式报告。
-  - 加密配置变更与 key 轮换需要重启进程后生效；离线迁移使用 `remilia state reencrypt`
-    （或库 API `(*encrypted.Store).MigrateNamespace` / `control.MigrateFileAuditLog` /
-    `secret/backup.MigrateFile` / `backup.ReencryptFile`）。
+  - 仅 `logging.*` 与 egress 订阅密钥（以及 #554 下声明 `Descriptor.Reload` 的插件配置内密钥字段与仅 `scheduler.jobs[]` 变化）支持热加载；其余密钥/加密路径变更需要重启并显式报告。
+  - 加密配置变更与 key 轮换需要重启进程后生效；离线迁移使用 `remilia state reencrypt`（或库 API `(*encrypted.Store).MigrateNamespace` / `control.MigrateFileAuditLog` / `secret/backup.MigrateFile` / `backup.ReencryptFile`）；`MigrateNamespace` 需调用方按实际 namespace 列表执行。
   - 本版本不内置 Vault/KMS 集群部署；外部 provider 通过 `secret.Provider` 或 Vault HTTP
     兼容接口接入。

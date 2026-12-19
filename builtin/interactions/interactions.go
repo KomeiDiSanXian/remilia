@@ -27,7 +27,7 @@ func New() *plugin.Descriptor {
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "interactions",
-			Version:     "2.0.0",
+			Version:     "2.1.0",
 			Description: "按钮回调 token 路由（#235）",
 			Scope:       plugin.ScopeAccount,
 			Source:      plugin.SourceBuiltin,
@@ -57,6 +57,8 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	router := interaction.NewRouter(interaction.Options{
 		Store:    st,
+		Engine:   pctx.Engine,
+		FSM:      pctx.FSM,
 		Logger:   log,
 		Tenant:   tenant,
 		Platform: platform,
@@ -103,8 +105,13 @@ func dispatch(router *interaction.Router, log *slog.Logger) engine.Handler {
 				"token", res.Token, "outcome", string(res.Outcome))
 			return nil
 		case interaction.OutcomeNoHandler:
-			log.Warn("interactions: token has no handler in this process (restart?)",
-				"token", res.Token, "handler", res.Record.Handler, "outcome", string(res.Outcome))
+			kind := ""
+			if res.Record.HandlerDescriptor != nil {
+				kind = res.Record.HandlerDescriptor.Kind
+			}
+			log.Warn("interactions: token has no handler in this process (missing descriptor or handler?)",
+				"token", res.Token, "handler", res.Record.Handler, "kind", kind,
+				"outcome", string(res.Outcome), "error", res.Err)
 			return nil
 		default:
 			log.Debug("interactions: interaction rejected",

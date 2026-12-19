@@ -141,9 +141,10 @@ type MemoryOutbox struct {
 	waitRetry func(ctx context.Context, stop <-chan struct{}, d time.Duration) bool
 	wg        sync.WaitGroup
 	closedCh  chan struct{}
-	// onWaitIdle/onCloseWait are package-test observation hooks.
+	// onWaitIdle/onCloseWait/onComplete are package-test observation hooks.
 	onWaitIdle  func()
 	onCloseWait func()
+	onComplete  func()
 
 	expired atomic.Uint64
 }
@@ -305,9 +306,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		if err == nil {
 			o.mu.Lock()
-			o.markDoneLocked(key, o.now())
-			delete(o.pending, key)
-			o.cond.Broadcast()
+			o.completePendingLocked(q, key)
 			o.mu.Unlock()
 			continue
 		}
@@ -320,9 +319,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 				o.expired.Add(1)
 			}
 			o.mu.Lock()
-			o.markDoneLocked(key, o.now())
-			delete(o.pending, key)
-			o.cond.Broadcast()
+			o.completePendingLocked(q, key)
 			o.mu.Unlock()
 			if o.cfg.OnDeadLetter != nil {
 				o.cfg.OnDeadLetter(item.effect, err)
@@ -331,9 +328,7 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 		}
 		o.mu.Lock()
 		if item.attempts >= o.cfg.MaxAttempts {
-			o.markDoneLocked(key, o.now())
-			delete(o.pending, key)
-			o.cond.Broadcast()
+			o.completePendingLocked(q, key)
 			o.mu.Unlock()
 			if o.cfg.OnDeadLetter != nil {
 				o.cfg.OnDeadLetter(item.effect, err)
@@ -379,6 +374,20 @@ func waitRetryTimer(ctx context.Context, stop <-chan struct{}, d time.Duration) 
 }
 
 // stopLocked 把 outbox 置为关闭状态并唤醒 worker；调用方必须持有 o.mu（#229）。
+func (o *MemoryOutbox) completePendingLocked(q *outQueue, key string) {
+	o.markDoneLocked(key, o.now())
+	delete(o.pending, key)
+	if len(q.items) == 0 && !q.queued {
+		q.running = false
+		if o.queues[q.shardKey] == q {
+			delete(o.queues, q.shardKey)
+		}
+	}
+	if o.onComplete != nil {
+		o.onComplete()
+	}
+	o.cond.Broadcast()
+}
 func (o *MemoryOutbox) stopLocked(q *outQueue) {
 	if q != nil {
 		q.running = false

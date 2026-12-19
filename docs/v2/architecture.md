@@ -127,9 +127,9 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 
 ## 9. 失败语义与就绪
 
-- **入站**：spool durable append 成功后才 ack 平台；平台侧可能重投，`DedupKey` 去重。配额 reject 返回 `ErrQuotaExceeded`（HTTP 503）；spool 配额背压会阻塞重试并反映到 readiness。
-- **处理**：handler 失败写 handler DLQ（`dlq.enabled`）且不提交 spool，事件可重放；不要静默吞错。Emit 失败即使 handler 返回 nil 也按失败处理（emitTracker）。
-- **出站**：outbox 重试；Redis outbox 用 `sent:` 去重抑制“已发送但 commit 丢失”的重放；`Send→Mark` 之间崩溃仍可能重复。被动回复过期默认进 DLQ（`reply_policy: fail`），`fallback_active` 是显式策略。
+- **入站**：spool durable append 成功后才 ack 平台；平台侧可能重投，`DedupKey` 去重。Redis dedup/sent keyspace 按账号隔离（`dedup:<tenant>/<platform>/<account>:...`、`sent:<tenant>/<platform>/<account>:...`，#632）；升级后旧全局 `dedup:*`/`sent:*` 键不再复用，可删除或等待 TTL。配额 reject 返回 `ErrQuotaExceeded`（HTTP 503）；spool 配额背压会阻塞重试并反映到 readiness。
+- **处理**：handler 失败写 handler DLQ（`dlq.enabled`）且不提交 spool，事件可重放；不要静默吞错。Emit 失败即使 handler 返回 nil 也按失败处理（emitTracker）。lease 丢失自围栏立即撤销所有权、取消 in-flight handler 上下文并 fence Emit/spool commit（#633）。
+- **出站**：outbox 重试；Redis outbox 用 `sent:` 去重抑制“已发送但 commit 丢失”的重放，finish/failure/dead-letter Lua 脚本原子校验当前 turn token（#634）；`Send→Mark` 之间崩溃仍可能重复。被动回复过期默认进 DLQ（`reply_policy: fail`），`fallback_active` 是显式策略。
 - **就绪**：`/readyz` 检查本节点持有账号的 source/适配器健康（Recv/Connect 错误、永久鉴权/轮询错误、WS gateway 故障等）与跨 scope stale 依赖；drain 期间账号不 ready，恢复后自动回到 200。
 - **exactly-once**：当前不是端到端保证；文档和验收都按 at-least-once 描述。
 

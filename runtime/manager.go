@@ -15,6 +15,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
 
@@ -48,6 +49,7 @@ type AccountManager struct {
 
 	mu       sync.Mutex
 	entries  map[string]*accountEntry
+	starting map[string]*startAttempt
 	desired  map[string]identity.AccountRef
 	prepared map[string]*Runtime
 	closed   bool
@@ -87,12 +89,24 @@ type accountEntry struct {
 	lease   lease.Lease
 	rt      *Runtime
 	cancel  context.CancelFunc
+	// renewDone 在续租协程退出后关闭，Drain 释放租约前必须等待它（#635）。
+	renewDone chan struct{}
 
 	// drain 状态由 m.mu 保护（#236）。
 	phase         DrainPhase
 	drainStarted  time.Time
 	drainFinished time.Time
 	drainErr      string
+}
+
+// startAttempt 跟踪正在 Acquire/Prepare/Start 的账号（#637），使 Drain/Stop
+// 能取消启动意图并等待清理完成，而不是把并发启动误报为 ErrNotOwned。
+type startAttempt struct {
+	account  identity.AccountRef
+	cancel   context.CancelFunc
+	done     chan struct{}
+	lease    lease.Lease
+	acquired bool
 }
 
 type managerHooks struct {
@@ -161,6 +175,7 @@ func newAccountManagerWithHooks(cfg ManagerConfig, hooks managerHooks) (*Account
 		now:                now,
 		newTicker:          newTicker,
 		entries:            make(map[string]*accountEntry),
+		starting:           make(map[string]*startAttempt),
 		desired:            make(map[string]identity.AccountRef),
 		prepared:           make(map[string]*Runtime),
 		drained:            make(map[string]bool),
@@ -196,9 +211,10 @@ func (m *AccountManager) Prepare(ctx context.Context, accounts []identity.Accoun
 			continue
 		}
 		_, owned := m.entries[key]
+		_, starting := m.starting[key]
 		_, prepared := m.prepared[key]
 		m.mu.Unlock()
-		if owned || prepared {
+		if owned || starting || prepared {
 			continue
 		}
 		rt, err := m.cfg.NewRuntime(account)
@@ -284,9 +300,10 @@ func (m *AccountManager) Reconcile(ctx context.Context, desired []identity.Accou
 		key := account.Key()
 		m.mu.Lock()
 		_, owned := m.entries[key]
-		skip := m.drained[key]
+		_, starting := m.starting[key]
+		skip := m.drained[key] || m.closed
 		m.mu.Unlock()
-		if owned || skip {
+		if owned || starting || skip {
 			continue
 		}
 		if err := m.startOne(ctx, account); err != nil {
@@ -335,64 +352,171 @@ func (m *AccountManager) Placement(accounts []identity.AccountRef) ([]identity.A
 	return selected, skipped
 }
 
+// startAbortLocked 返回启动是否已被 Drain/Stop 中止；调用方持 m.mu。
+func (m *AccountManager) startAbortLocked(key string) (bool, error) {
+	if m.closed {
+		return true, ErrClosed
+	}
+	if m.drained[key] {
+		return true, nil
+	}
+	return false, nil
+}
+
+// releaseLeaseSafe 使用独立有界上下文释放启动失败的租约，避免启动 ctx 取消泄漏租约。
+func (m *AccountManager) releaseLeaseSafe(l lease.Lease) {
+	ctx, cancel := context.WithTimeout(context.Background(), managerLeaseReleaseTimeout)
+	defer cancel()
+	_ = m.cfg.Leases.Release(ctx, l)
+}
+
 func (m *AccountManager) startOne(ctx context.Context, account identity.AccountRef) error {
 	if err := account.Validate(); err != nil {
 		return err
 	}
+	key := account.Key()
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	attempt := &startAttempt{account: account, cancel: cancelAttempt, done: make(chan struct{})}
+
 	m.mu.Lock()
-	skip := m.drained[account.Key()]
+	if m.closed {
+		m.mu.Unlock()
+		cancelAttempt()
+		return ErrClosed
+	}
+	if m.drained[key] {
+		m.mu.Unlock()
+		cancelAttempt()
+		return nil
+	}
+	if m.starting[key] != nil {
+		m.mu.Unlock()
+		cancelAttempt()
+		return nil
+	}
+	m.starting[key] = attempt
 	m.mu.Unlock()
-	if skip {
-		return nil
+
+	defer func() {
+		cancelAttempt()
+		m.mu.Lock()
+		if m.starting[key] == attempt {
+			delete(m.starting, key)
+		}
+		m.mu.Unlock()
+		close(attempt.done)
+	}()
+
+	abort := func() (bool, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.startAbortLocked(key)
 	}
-	key := "account/" + account.Key()
-	l, err := m.cfg.Leases.Acquire(ctx, key, m.cfg.LeaseTTL)
-	if errors.Is(err, lease.ErrHeld) {
-		return nil
-	}
+
+	leaseKey := "account/" + key
+	l, err := m.cfg.Leases.Acquire(attemptCtx, leaseKey, m.cfg.LeaseTTL)
 	if err != nil {
-		return fmt.Errorf("runtime: acquire %s: %w", key, err)
+		if stopped, abortErr := abort(); stopped {
+			return abortErr
+		}
+		if errors.Is(err, lease.ErrHeld) {
+			return nil
+		}
+		return fmt.Errorf("runtime: acquire %s: %w", leaseKey, err)
 	}
 	m.mu.Lock()
-	rt := m.prepared[account.Key()]
-	delete(m.prepared, account.Key())
+	attempt.lease = l
+	attempt.acquired = true
+	stopped, abortErr := m.startAbortLocked(key)
+	m.mu.Unlock()
+	if stopped {
+		m.releaseLeaseSafe(l)
+		return abortErr
+	}
+	if err := attemptCtx.Err(); err != nil {
+		m.releaseLeaseSafe(l)
+		if stopped, abortErr := abort(); stopped {
+			return abortErr
+		}
+		return err
+	}
+
+	m.mu.Lock()
+	rt := m.prepared[key]
+	delete(m.prepared, key)
 	m.mu.Unlock()
 	if rt == nil {
 		rt, err = m.cfg.NewRuntime(account)
 		if err != nil {
-			_ = m.cfg.Leases.Release(ctx, l)
-			return fmt.Errorf("runtime: create %s: %w", account.Key(), err)
+			m.releaseLeaseSafe(l)
+			if stopped, abortErr := abort(); stopped {
+				return abortErr
+			}
+			return fmt.Errorf("runtime: create %s: %w", key, err)
 		}
 		// 新建 runtime 在 Prepare（插件 Setup 注册调度/作业）前就设置租约，
 		// 使注册与后续执行共享同一 owner/epoch fencing 视图（#431）。
 		rt.SetLease(l.Owner, l.Epoch)
-		if err := rt.Prepare(ctx); err != nil {
+		if err := rt.Prepare(attemptCtx); err != nil {
 			_ = rt.Stop(context.Background())
-			_ = m.cfg.Leases.Release(ctx, l)
-			return fmt.Errorf("runtime: prepare %s: %w", account.Key(), err)
+			m.releaseLeaseSafe(l)
+			if stopped, abortErr := abort(); stopped {
+				return abortErr
+			}
+			return fmt.Errorf("runtime: prepare %s: %w", key, err)
 		}
 	} else {
 		rt.SetLease(l.Owner, l.Epoch)
 	}
-	if err := rt.Start(ctx); err != nil {
+	if err := rt.Start(attemptCtx); err != nil {
 		_ = rt.Stop(context.Background())
-		_ = m.cfg.Leases.Release(ctx, l)
-		return fmt.Errorf("runtime: start %s: %w", account.Key(), err)
+		m.releaseLeaseSafe(l)
+		if stopped, abortErr := abort(); stopped {
+			return abortErr
+		}
+		return fmt.Errorf("runtime: start %s: %w", key, err)
 	}
+
 	renewCtx, cancel := context.WithCancel(context.Background())
 	m.mu.Lock()
-	if m.closed {
+	// #637：Start 完成后必须在同一临界区复查 Drain/Stop 意图，防止启动竞态
+	// 把已请求 drain/已关闭的账号插入 active entries。
+	if stopped, abortErr := m.startAbortLocked(key); stopped {
 		m.mu.Unlock()
 		cancel()
 		_ = rt.Stop(context.Background())
-		_ = m.cfg.Leases.Release(context.Background(), l)
-		return ErrClosed
+		m.releaseLeaseSafe(l)
+		return abortErr
 	}
-	entry := &accountEntry{account: account, lease: l, rt: rt, cancel: cancel, phase: DrainPhaseRunning}
-	m.entries[account.Key()] = entry
+	if err := attemptCtx.Err(); err != nil {
+		m.mu.Unlock()
+		cancel()
+		_ = rt.Stop(context.Background())
+		m.releaseLeaseSafe(l)
+		return err
+	}
+	if m.starting[key] != attempt {
+		m.mu.Unlock()
+		cancel()
+		_ = rt.Stop(context.Background())
+		m.releaseLeaseSafe(l)
+		return nil
+	}
+	entry := &accountEntry{
+		account:   account,
+		lease:     l,
+		rt:        rt,
+		cancel:    cancel,
+		renewDone: make(chan struct{}),
+		phase:     DrainPhaseRunning,
+	}
+	m.entries[key] = entry
 	m.renewWG.Add(1)
 	m.mu.Unlock()
-	go m.renewLoop(renewCtx, entry)
+	go func() {
+		defer close(entry.renewDone)
+		m.renewLoop(renewCtx, entry)
+	}()
 	return nil
 }
 
@@ -415,12 +539,28 @@ func (m *AccountManager) renewLoop(ctx context.Context, entry *accountEntry) {
 		}
 		l := entry.lease
 		m.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return
+		}
 		l.Expires = m.now().Add(m.cfg.LeaseTTL)
 		if err := m.cfg.Leases.Renew(ctx, l); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if failingSince.IsZero() {
 				failingSince = m.now()
 			}
-			if m.now().Sub(failingSince) >= m.cfg.SelfFenceGrace {
+			elapsed := m.now().Sub(failingSince)
+			// #635：只有 Lease 明确报告所有权丢失（ErrStale/ErrNotFound）时
+			// 才按 grace 自围栏；瞬态存储/PUT/KeepAlive 错误在 grace=0 时重试
+			// 到本节点已知租约过期为止，不因一次网络抖动提前 self-fence。
+			if errors.Is(err, lease.ErrStale) || errors.Is(err, lease.ErrNotFound) {
+				if elapsed >= m.cfg.SelfFenceGrace {
+					m.failAccount(key, entry, err)
+					return
+				}
+			} else if !m.now().Before(entry.lease.Expires) || (m.cfg.SelfFenceGrace > 0 && elapsed >= m.cfg.SelfFenceGrace) {
+				// 显式 grace>0 时遵守 grace；grace=0 时等待已知租约过期。
 				m.failAccount(key, entry, err)
 				return
 			}
@@ -489,12 +629,16 @@ func (m *AccountManager) Stop(ctx context.Context) error {
 	m.stopDone = done
 	entries := make(map[string]*accountEntry, len(m.entries))
 	maps.Copy(entries, m.entries)
+	attempts := make([]*startAttempt, 0, len(m.starting))
+	for _, attempt := range m.starting {
+		attempts = append(attempts, attempt)
+	}
 	m.mu.Unlock()
 
 	// 清理使用去取消上下文运行：单个调用者超时/取消只影响其等待结果，
 	// 共享清理继续完成，所有等待者观察同一最终结果。
 	go func() {
-		err := m.stopAll(context.WithoutCancel(ctx), entries)
+		err := m.stopAll(context.WithoutCancel(ctx), entries, attempts)
 		m.finishStop(done, err)
 	}()
 	return m.waitStop(ctx, done)
@@ -533,8 +677,15 @@ func (m *AccountManager) finishStop(done chan struct{}, err error) {
 	m.mu.Unlock()
 }
 
-func (m *AccountManager) stopAll(ctx context.Context, entries map[string]*accountEntry) error {
+func (m *AccountManager) stopAll(ctx context.Context, entries map[string]*accountEntry, attempts []*startAttempt) error {
 	var errs []error
+	// 取消并等待并发 startOne 清理（释放租约、停止尚未注册的 runtime），
+	// 确保 Stop 返回后不会留下后台 active 账号（#637）。
+	for _, attempt := range attempts {
+		if attempt.cancel != nil {
+			attempt.cancel()
+		}
+	}
 	// 先停 intake/drain，期间继续续租；最后才释放租约。
 	for _, e := range entries {
 		if err := e.rt.Stop(ctx); err != nil {
@@ -572,6 +723,13 @@ func (m *AccountManager) stopAll(ctx context.Context, entries map[string]*accoun
 			errs = append(errs, fmt.Errorf("runtime: stop prepared %s: %w", key, err))
 		}
 	}
+	for _, attempt := range attempts {
+		select {
+		case <-attempt.done:
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("runtime: stop starting %s: %w", attempt.account.Key(), ctx.Err()))
+		}
+	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -604,15 +762,81 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 	}
 	entry := m.entries[key]
 	if entry == nil {
+		if attempt := m.starting[key]; attempt != nil {
+			// #637：启动中的账号不能误报 ErrNotOwned。标记 drain 意图并取消
+			// 启动上下文，等待 startOne 完成清理/释放租约后再返回。
+			m.drained[key] = true
+			cancel := attempt.cancel
+			done := attempt.done
+			m.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				res := DrainResult{
+					Account:         account,
+					Phase:           DrainPhaseDraining,
+					Reason:          lease.ReasonDrained,
+					StartedAt:       started.UTC(),
+					FinishedAt:      m.now().UTC(),
+					DurationSeconds: m.now().Sub(started).Seconds(),
+					Error:           ctx.Err().Error(),
+				}
+				m.mu.Lock()
+				m.drainResults[key] = res
+				m.mu.Unlock()
+				m.recordDrain(res, "incomplete")
+				return res, &DrainIncompleteError{
+					Account: account,
+					Stage:   DrainStageStart,
+					Err:     ctx.Err(),
+				}
+			}
+			m.mu.Lock()
+			entry = m.entries[key]
+			attemptLease := attempt.lease
+			acquired := attempt.acquired
+			if entry != nil {
+				m.mu.Unlock()
+				res := DrainResult{
+					Account: account, Phase: DrainPhaseRunning, Reason: lease.ReasonDrained,
+					StartedAt: started.UTC(), FinishedAt: m.now().UTC(),
+					DurationSeconds: m.now().Sub(started).Seconds(),
+					Error:           "account started despite drain intent",
+				}
+				m.recordDrain(res, "error")
+				return res, errors.New("runtime: account started despite drain intent")
+			}
+			m.mu.Unlock()
+			res := DrainResult{
+				Account:         account,
+				Phase:           DrainPhaseStopped,
+				Reason:          lease.ReasonDrained,
+				StartedAt:       started.UTC(),
+				FinishedAt:      m.now().UTC(),
+				DurationSeconds: m.now().Sub(started).Seconds(),
+			}
+			if acquired {
+				res.Epoch = attemptLease.Epoch
+				res.NextEpoch = attemptLease.Epoch + 1
+			}
+			m.mu.Lock()
+			m.drainResults[key] = res
+			m.mu.Unlock()
+			m.recordDrain(res, "success")
+			return res, nil
+		}
 		m.mu.Unlock()
 		res := DrainResult{
-			Account:    account,
-			Phase:      DrainPhaseStopped,
-			Reason:     lease.ReasonDrained,
-			StartedAt:  started.UTC(),
-			FinishedAt: m.now().UTC(),
+			Account:         account,
+			Phase:           DrainPhaseStopped,
+			Reason:          lease.ReasonDrained,
+			StartedAt:       started.UTC(),
+			FinishedAt:      m.now().UTC(),
+			DurationSeconds: m.now().Sub(started).Seconds(),
 		}
-		res.DurationSeconds = time.Since(started).Seconds()
 		m.recordDrain(res, "not_owned")
 		return res, fmt.Errorf("%w: %s", ErrNotOwned, key)
 	}
@@ -649,7 +873,8 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		return res, drainErr
 	}
 
-	// 排空成功：停止续租、移出 active set，并立即释放租约（不等待 TTL）。
+	// 排空成功：先停止续租并等待 renew 协程退出，再释放租约（#635）；
+	// 避免 Release 与在途 Renew 竞争造成错误状态或延长 handover。
 	m.mu.Lock()
 	if m.entries[key] == entry {
 		delete(m.entries, key)
@@ -657,9 +882,25 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 	entry.phase = DrainPhaseDrained
 	entry.drainFinished = m.now()
 	cancel := entry.cancel
+	renewDone := entry.renewDone
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if renewDone != nil {
+		select {
+		case <-renewDone:
+		case <-ctx.Done():
+			res.Error = ctx.Err().Error()
+			m.mu.Lock()
+			m.entries[key] = entry
+			entry.phase = DrainPhaseDraining
+			entry.drainErr = res.Error
+			m.drainResults[key] = res
+			m.mu.Unlock()
+			m.recordDrain(res, "incomplete")
+			return res, fmt.Errorf("runtime: drain wait renew: %w", ctx.Err())
+		}
 	}
 
 	releaseLease := l
@@ -706,9 +947,18 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 // 返回每个账号的结果与合并错误；ctx 到期后停止处理剩余账号。
 func (m *AccountManager) DrainAll(ctx context.Context) ([]DrainResult, error) {
 	m.mu.Lock()
-	accounts := make([]identity.AccountRef, 0, len(m.entries))
-	for _, entry := range m.entries {
-		accounts = append(accounts, entry.account)
+	seen := make(map[string]identity.AccountRef, len(m.entries)+len(m.starting))
+	for key, entry := range m.entries {
+		seen[key] = entry.account
+	}
+	for key, attempt := range m.starting {
+		if _, ok := seen[key]; !ok {
+			seen[key] = attempt.account
+		}
+	}
+	accounts := make([]identity.AccountRef, 0, len(seen))
+	for _, account := range seen {
+		accounts = append(accounts, account)
 	}
 	m.mu.Unlock()
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].Key() < accounts[j].Key() })
@@ -933,7 +1183,39 @@ func (m *AccountManager) ReloadPluginConfig(ctx context.Context, name string, ra
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runtimes := m.runtimesSnapshot()
+	var errs []error
+	for _, rt := range runtimes {
+		if err := rt.ReloadPluginConfig(ctx, name, raw); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ReloadSchedulerJobs 将新的 declarative scheduler.jobs 应用到所有账号运行时（#554）。
+//
+// 各账号的 jobs 插件独立原子替换作业集合；任一账号失败时返回聚合错误。
+func (m *AccountManager) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runtimes := m.runtimesSnapshot()
+	var errs []error
+	for _, rt := range runtimes {
+		if err := rt.ReloadSchedulerJobs(ctx, cfg); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *AccountManager) runtimesSnapshot() []*Runtime {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	seen := make(map[*Runtime]struct{})
 	runtimes := make([]*Runtime, 0, len(m.entries)+len(m.prepared))
 	for _, entry := range m.entries {
@@ -952,14 +1234,7 @@ func (m *AccountManager) ReloadPluginConfig(ctx context.Context, name string, ra
 			}
 		}
 	}
-	m.mu.Unlock()
-	var errs []error
-	for _, rt := range runtimes {
-		if err := rt.ReloadPluginConfig(ctx, name, raw); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return runtimes
 }
 
 // AccountStatus 是 admin/metrics 可见的账号状态。

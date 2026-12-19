@@ -125,9 +125,9 @@ func TestRuntimeDispatchDoesNotHeadOfLineBlockOnFullChatQueue(t *testing.T) {
 	if publishFast.Load() != 1 {
 		t.Fatalf("PublishEvent for fast = %d, want 1", publishFast.Load())
 	}
-	if got := rt.chats.Pending(); got != 2 {
-		t.Fatalf("chat runner Pending while slow blocked = %d, want 2 (active + 1 queued)", got)
-	}
+	waitRuntimeCond(t, "chat runner pending settles to 2 (active + 1 queued)", func() bool {
+		return rt.chats.Pending() == 2
+	})
 	release()
 	gotOrder := make([]string, 0, 3)
 	for range 3 {

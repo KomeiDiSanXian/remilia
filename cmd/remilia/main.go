@@ -321,28 +321,27 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		}()
 	}
 
-	// managerRef 让插件（如 updater）看到 drain 状态，也让配置热加载在运行期
-	// 把 plugins.workflow 规则原子应用到所有账号 Host；manager 在后续构造。
+	// managerRef 让插件（如 updater）看到 drain 状态，也允许配置热加载把
+	// 插件配置/scheduler.jobs 应用到所有账号运行时；manager 在后续构造。
 	var managerRef atomic.Pointer[runtime.AccountManager]
 
-	// 配置监听应用 logging.*（既有热加载子集）与 plugins.workflow 规则的
-	// 原子热替换（#440）；校验/应用失败时旧配置、旧规则与已应用的运行期副作用
-	// 都保持不变（#607）。
-	workflowReload := func(ctx context.Context, raw map[string]any) error {
-		mgr := managerRef.Load()
-		if mgr == nil {
-			return errors.New("config: workflow reload requested before runtime manager started")
-		}
-		return mgr.ReloadPluginConfig(ctx, "workflow", raw)
+	// #554：通用插件配置热加载事务（插件按需 Reload/rollback、scheduler.jobs
+	// 原子替换、logging 热应用）与失败回滚；校验/应用失败时旧配置与旧实例保持不变。
+	applier := &runtimeConfigApplier{
+		registry:       registry,
+		log:            logMgr,
+		secretRegistry: secretRegistry,
+		manager: func() configApplyBackend {
+			mgr := managerRef.Load()
+			if mgr == nil {
+				return nil
+			}
+			return mgr
+		},
 	}
-	applier := newConfigRuntimeApplier(
-		cfg,
-		logMgr,
-		egressDispatcher,
-		secretRegistry,
-		func() bool { return managerRef.Load() != nil },
-		workflowReload,
-	)
+	if egressDispatcher != nil {
+		applier.egress = egressDispatcher
+	}
 	reloader, err := newConfigReloader(reloadOptions{
 		Enabled:  cfg.Reload.Enabled,
 		Path:     *configPath,
@@ -350,6 +349,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		Debounce: defaultReloadDebounce,
 		Logger:   logger,
 		Initial:  cfg,
+		Classify: applier.Classify,
 		Validate: func(next *Config) error {
 			if err := next.ValidatePluginNames(registry.Names()); err != nil {
 				return err
@@ -360,9 +360,12 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		},
 		// API 持久化写入额外复用插件 ConfigSchema 校验（与 --check/启动一致），
 		// 避免把未知键/错误类型写进配置文件；轮询热加载保持既有校验范围。
-		WriteValidate:     func(next *Config) error { return registry.ValidatePluginConfigs(next.Plugins) },
-		ApplyWithRollback: applier.ApplyWithRollback,
-		ApplyConfig:       applier.ApplyConfig,
+		WriteValidate:   func(next *Config) error { return registry.ValidatePluginConfigs(next.Plugins) },
+		ApplyTransition: applier.Apply,
+		RollbackTransition: func(ctx context.Context, previous, next *Config) error {
+			return errors.Join(applier.Rollback(ctx, previous, next), applier.RollbackConfig(previous, next))
+		},
+		ApplyConfig: applier.ApplyConfig,
 	})
 	if err != nil {
 		return err
@@ -679,6 +682,10 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			SSEHeartbeat:             duration(cfg.Admin.SSEHeartbeat),
 			ConfigReload:             reloader.ReloadNow,
 			ConfigWrite:              reloader.WriteConfig,
+			ConfigWriteConditional:   reloader.WriteConfigConditional,
+			ConfigRead:               reloader.ReadConfig,
+			ConfigValidate:           reloader.ValidateConfig,
+			ConfigRollback:           reloader.RollbackConfig,
 			Ready:                    readyFunc(mgr),
 			PProf:                    pprofOnAdmin,
 			Doctor:                   doctorAdminCheck(cfg, *configPath, registry, extensions),

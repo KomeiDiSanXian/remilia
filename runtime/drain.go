@@ -10,6 +10,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
+	"github.com/KomeiDiSanXian/remilia/v2/spool"
 )
 
 var (
@@ -36,6 +37,8 @@ const (
 
 // Drain 的阶段名，写入 DrainIncompleteError.Stage 与审计日志。
 const (
+	// DrainStageStart 是等待并发 startOne 清理/释放租约的阶段（#637）。
+	DrainStageStart    = "start"
 	DrainStageSources  = "sources"
 	DrainStageDispatch = "dispatch"
 	DrainStageChats    = "chats"
@@ -158,7 +161,7 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 			// prepared 或已经完整 drain 过：没有 intake/在途事件需要排空。
 			r.mu.Unlock()
 			res.Phase = r.phase
-			res.SpoolPending, res.OutboxPending = r.drainProgress()
+			res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 			return r.finishDrainResult(res, started), nil
 		case DrainPhaseDraining:
 			// ctx 超时后的重试：intake 已停止，继续等待剩余阶段。
@@ -167,7 +170,7 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 			r.drainFinished = r.cfg.Primitives.Now()
 			r.mu.Unlock()
 			res.Phase = DrainPhaseDrained
-			res.SpoolPending, res.OutboxPending = r.drainProgress()
+			res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 			return r.finishDrainResult(res, started), nil
 		}
 	} else {
@@ -188,7 +191,7 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 		sourceCancel()
 	}
 	if err := r.waitSources(ctx); err != nil {
-		return r.drainIncomplete(res, DrainStageSources, err, started)
+		return r.drainIncomplete(ctx, res, DrainStageSources, err, started)
 	}
 
 	// 2. 关闭 dispatch 并等待已 append 的事件全部转交 chat 队列。
@@ -200,32 +203,32 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	}
 	r.notifyDrainStage(DrainStageDispatch)
 	if err := waitGroup(ctx, &r.dispatchWG); err != nil {
-		return r.drainIncomplete(res, DrainStageDispatch, err, started)
+		return r.drainIncomplete(ctx, res, DrainStageDispatch, err, started)
 	}
 	// #638：dispatch 队列中的事件可能因目标 chat 队列满而进入 admission waiter；
 	// 必须等它们真正交给 chat 队列后才能进入 chats 阶段。
 	if err := waitGroup(ctx, &r.admissionWG); err != nil {
-		return r.drainIncomplete(res, DrainStageDispatch, err, started)
+		return r.drainIncomplete(ctx, res, DrainStageDispatch, err, started)
 	}
 
 	// 3. 等待所有 chat 队列与在途 handler 完成（有界于 ctx）。
 	if chats != nil {
 		r.notifyDrainStage(DrainStageChats)
 		if err := chats.WaitIdle(ctx); err != nil {
-			return r.drainIncomplete(res, DrainStageChats, err, started)
+			return r.drainIncomplete(ctx, res, DrainStageChats, err, started)
 		}
 	}
 
 	// 4. 等待 spool pending 归零（handler 成功提交，或 decode 失败显式 commit）。
 	r.notifyDrainStage(DrainStageSpool)
 	if err := r.waitSpoolEmpty(ctx); err != nil {
-		return r.drainIncomplete(res, DrainStageSpool, err, started)
+		return r.drainIncomplete(ctx, res, DrainStageSpool, err, started)
 	}
 
 	// 5. 等待 outbox 排空；分布式 outbox 只保证本实例在途效果结束。
 	r.notifyDrainStage(DrainStageOutbox)
 	if err := r.waitOutboxIdle(ctx); err != nil {
-		return r.drainIncomplete(res, DrainStageOutbox, err, started)
+		return r.drainIncomplete(ctx, res, DrainStageOutbox, err, started)
 	}
 
 	r.mu.Lock()
@@ -244,7 +247,7 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 		lifetimeCancel()
 	}
 	res.Phase = phase
-	res.SpoolPending, res.OutboxPending = r.drainProgress()
+	res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 	return r.finishDrainResult(res, started), nil
 }
 
@@ -277,23 +280,48 @@ func waitGroup(ctx context.Context, wg *sync.WaitGroup) error {
 }
 
 // waitSpoolEmpty 轮询 spool pending，直到为 0 或 ctx 到期。
+// 实现 spool.PendingCounter 的共享后端（Redis Stream）使用权威 pending（#636）；
+// 查询错误不会当作 0，而是重试到 ctx 到期并返回 incomplete。
 func (r *Runtime) waitSpoolEmpty(ctx context.Context) error {
 	if r.cfg.Spool == nil {
 		return nil
 	}
-	if r.cfg.Spool.Stats().Pending == 0 {
-		return nil
-	}
+	counter, authoritative := r.cfg.Spool.(spool.PendingCounter)
 	ticker := time.NewTicker(spoolDrainInterval)
 	defer ticker.Stop()
+	reported := false
+	var lastErr error
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if r.cfg.Spool.Stats().Pending == 0 {
+		var pending uint64
+		if authoritative {
+			n, err := counter.PendingCount(ctx)
+			if err != nil {
+				lastErr = err
+				if ctx.Err() == nil && !reported {
+					reported = true
+					r.report(fmt.Errorf("runtime: spool pending: %w", err))
+				}
+			} else {
+				lastErr = nil
+				pending = n
+			}
+		} else {
+			pending = r.cfg.Spool.Stats().Pending
+		}
+		if authoritative {
+			if lastErr == nil && pending == 0 {
 				return nil
 			}
+		} else if pending == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("%w (spool pending: %v)", ctx.Err(), lastErr)
+			}
+			return ctx.Err()
+		case <-ticker.C:
 		}
 	}
 }
@@ -311,10 +339,21 @@ func (r *Runtime) waitOutboxIdle(ctx context.Context) error {
 }
 
 // drainProgress 返回 spool/outbox 的待处理计数，供结果与超时诊断使用。
-func (r *Runtime) drainProgress() (uint64, int) {
+func (r *Runtime) drainProgress(ctx context.Context) (uint64, int) {
 	var spoolPending uint64
 	if r.cfg.Spool != nil {
-		spoolPending = r.cfg.Spool.Stats().Pending
+		if counter, ok := r.cfg.Spool.(spool.PendingCounter); ok {
+			queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), spoolPendingQueryTimeout)
+			n, err := counter.PendingCount(queryCtx)
+			cancel()
+			if err == nil {
+				spoolPending = n
+			} else {
+				spoolPending = r.cfg.Spool.Stats().Pending
+			}
+		} else {
+			spoolPending = r.cfg.Spool.Stats().Pending
+		}
 	}
 	var outboxPending int
 	if reporter, ok := r.cfg.Outbox.(effect.PendingReporter); ok {
@@ -324,8 +363,8 @@ func (r *Runtime) drainProgress() (uint64, int) {
 }
 
 // drainIncomplete 构造部分 drain 结果与类型化错误。
-func (r *Runtime) drainIncomplete(res DrainResult, stage string, cause error, started time.Time) (DrainResult, error) {
-	res.SpoolPending, res.OutboxPending = r.drainProgress()
+func (r *Runtime) drainIncomplete(ctx context.Context, res DrainResult, stage string, cause error, started time.Time) (DrainResult, error) {
+	res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 	r.mu.Lock()
 	r.drainErr = cause.Error()
 	res.Phase = r.phase

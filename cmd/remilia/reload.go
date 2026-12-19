@@ -37,6 +37,16 @@ type reloadOptions struct {
 	// ApplyWithRollback 可选：与 Apply 二选一，设置时优先。返回的 rollback
 	// 用于后续 ApplyConfig 失败时恢复 Apply 已产生的运行时副作用（#607）。
 	ApplyWithRollback func(previous, next *Config) (rollback func() error, err error)
+	// ApplyTransition 是 Apply 的上下文/差异增强版本（#554）：previous 是已接受
+	// 配置，next 是候选配置；实现负责插件/scheduler.jobs/logging 的事务应用与
+	// 失败回滚。设置后优先于 Apply。
+	ApplyTransition func(ctx context.Context, previous, next *Config) error
+	// RollbackTransition 在 ApplyTransition 成功但 ApplyConfig 失败时撤销本次
+	// 已应用的热加载变更（例如恢复旧插件配置/logging）。
+	RollbackTransition func(ctx context.Context, previous, next *Config) error
+	// Classify 覆盖变更分类（插件热重载能力、scheduler.jobs 热应用）；为空时使用
+	// #440 之前的静态顶层段分类。
+	Classify app.ConfigClassifier
 	// ApplyConfig 可选；在所有热加载子集应用后执行额外的密钥/egress 轮换应用
 	//（#429）。失败时整份配置被拒绝（运行期状态回滚到 previous）。
 	ApplyConfig func(previous, next *Config) error
@@ -73,7 +83,10 @@ type configReloader struct {
 	parse             func([]byte) (*Config, error)
 	apply             func(*Config) error
 	applyWithRollback func(previous, next *Config) (func() error, error)
+	applyTrans        func(context.Context, *Config, *Config) error
+	rollbackTrans     func(context.Context, *Config, *Config) error
 	applyConfig       func(previous, next *Config) error
+	classify          app.ConfigClassifier
 	validate          func(*Config) error
 	writeValidate     func(*Config) error
 	writeOps          *app.ConfigWriteOps
@@ -95,6 +108,9 @@ type configReloader struct {
 	readError    string
 	restart      []string
 	restartDiag  []string
+	appliedSects []string
+	appliedPlugs []string
+	restartPlugs []string
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -135,7 +151,10 @@ func newConfigReloader(opts reloadOptions) (*configReloader, error) {
 		parse:             opts.Parse,
 		apply:             opts.Apply,
 		applyWithRollback: opts.ApplyWithRollback,
+		applyTrans:        opts.ApplyTransition,
+		rollbackTrans:     opts.RollbackTransition,
 		applyConfig:       opts.ApplyConfig,
+		classify:          opts.Classify,
 		validate:          opts.Validate,
 		writeValidate:     opts.WriteValidate,
 		writeOps:          opts.WriteOps,
@@ -272,7 +291,7 @@ func (r *configReloader) reloadWatched(stable []byte) error {
 	if !bytes.Equal(current, stable) {
 		return nil
 	}
-	return r.reloadLocked(stable)
+	return r.reloadLocked(context.Background(), stable)
 }
 
 // changed 报告内容是否既不是当前配置也不是上一次被拒绝的内容。
@@ -333,11 +352,61 @@ func (r *configReloader) Reload(raw []byte) error {
 	}
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
-	return r.reloadLocked(raw)
+	return r.reloadLocked(context.Background(), raw)
+}
+
+func (r *configReloader) classifyChanges(previous, next *Config) app.ConfigChangeClassification {
+	if r.classify != nil {
+		return r.classify(previous, next)
+	}
+	return app.LegacyConfigChangeClassification(previous, next)
+}
+
+func (r *configReloader) validateForWrite(next *Config) error {
+	if r.validate != nil {
+		if err := r.validate(next); err != nil {
+			return err
+		}
+	}
+	if r.writeValidate != nil {
+		if err := r.writeValidate(next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyChanges 执行热加载变更与附加密钥/egress 变更；ApplyConfig 失败时尝试撤销
+// 已应用的热加载变更，避免新旧配置与运行期状态分裂。
+func (r *configReloader) applyChanges(ctx context.Context, previous, next *Config) error {
+	var err error
+	switch {
+	case r.applyTrans != nil:
+		err = r.applyTrans(ctx, previous, next)
+	case r.apply != nil:
+		err = r.apply(next)
+	}
+	if err != nil {
+		return fmt.Errorf("config: apply: %w", err)
+	}
+	if r.applyConfig != nil {
+		if err := r.applyConfig(previous, next); err != nil {
+			if r.rollbackTrans != nil {
+				if rbErr := r.rollbackTrans(context.Background(), previous, next); rbErr != nil {
+					return fmt.Errorf("config: apply secrets: %w (rollback failed: %v)", err, rbErr)
+				}
+			}
+			return fmt.Errorf("config: apply secrets: %w", err)
+		}
+	}
+	return nil
 }
 
 // reloadLocked 是 Reload 的持锁实现；调用方必须持有 applyMu。
-func (r *configReloader) reloadLocked(raw []byte) error {
+func (r *configReloader) reloadLocked(ctx context.Context, raw []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.mu.Lock()
 	if r.lastApplied != nil && bytes.Equal(raw, r.lastApplied) {
 		r.mu.Unlock()
@@ -354,6 +423,10 @@ func (r *configReloader) reloadLocked(raw []byte) error {
 	r.lastAttempt = time.Now().UTC()
 	previous := r.current
 	r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		r.reject(raw, err)
+		return err
+	}
 
 	next, err := r.parse(raw)
 	if err != nil {
@@ -362,15 +435,15 @@ func (r *configReloader) reloadLocked(raw []byte) error {
 	}
 	if r.validate != nil {
 		if err := r.validate(next); err != nil {
-			err = r.redactErr(err, next)
+			err = r.redactErr(err, previous, next)
 			r.reject(raw, err)
 			return err
 		}
 	}
-	rollback, err := r.applyRuntime(previous, next)
+	rollback, err := r.applyRuntime(ctx, previous, next)
 	if err != nil {
-		err = r.redactErr(err, previous, next)
 		err = fmt.Errorf("config: apply: %w", err)
+		err = r.redactErr(err, previous, next)
 		r.reject(raw, err)
 		return err
 	}
@@ -385,13 +458,17 @@ func (r *configReloader) reloadLocked(raw []byte) error {
 			return err
 		}
 	}
-	r.accept(raw, next, restartOnlyChanges(previous, next), app.RestartRequiredDiagnostics(previous, next))
+	classification := r.classifyChanges(previous, next)
+	r.accept(raw, next, classification)
 	return nil
 }
 
 // applyRuntime 执行 Apply 阶段并返回幂等回滚函数；ApplyWithRollback 优先于
 // 旧 Apply 选项（#607）。
-func (r *configReloader) applyRuntime(previous, next *Config) (func() error, error) {
+func (r *configReloader) applyRuntime(ctx context.Context, previous, next *Config) (func() error, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if r.applyWithRollback != nil {
 		rollback, err := r.applyWithRollback(previous, next)
 		if err != nil {
@@ -401,6 +478,17 @@ func (r *configReloader) applyRuntime(previous, next *Config) (func() error, err
 			return func() error { return nil }, nil
 		}
 		return rollback, nil
+	}
+	if r.applyTrans != nil {
+		if err := r.applyTrans(ctx, previous, next); err != nil {
+			return nil, err
+		}
+		return func() error {
+			if r.rollbackTrans == nil {
+				return nil
+			}
+			return r.rollbackTrans(context.WithoutCancel(ctx), previous, next)
+		}, nil
 	}
 	if r.apply != nil {
 		if err := r.apply(next); err != nil {
@@ -461,21 +549,24 @@ func (r *configReloader) reject(raw []byte, err error) {
 }
 
 // accept 记录成功；重启专属字段变化只告警，由运维择机重启。
-func (r *configReloader) accept(raw []byte, next *Config, restart, diagnostics []string) {
+func (r *configReloader) accept(raw []byte, next *Config, classification app.ConfigChangeClassification) {
 	r.mu.Lock()
 	r.lastApplied = append([]byte(nil), raw...)
 	r.lastRejected = nil
 	r.current = next
 	r.lastError = ""
-	r.restart = restart
-	r.restartDiag = diagnostics
+	r.restart = append([]string(nil), classification.RestartRequired...)
+	r.restartDiag = append([]string(nil), classification.RestartDiagnostics...)
+	r.appliedSects = append([]string(nil), classification.AppliedSections...)
+	r.appliedPlugs = append([]string(nil), classification.AppliedPlugins...)
+	r.restartPlugs = append([]string(nil), classification.RestartRequiredPlugins...)
 	r.lastSuccess = time.Now().UTC()
 	r.mu.Unlock()
 
 	r.logger.Info("config: reloaded", "path", r.path)
-	if len(restart) > 0 {
+	if len(r.restart) > 0 || len(r.restartPlugs) > 0 {
 		r.logger.Warn("config: restart required for changed fields; hot-reloadable fields were applied",
-			"fields", restart, "diagnostics", diagnostics)
+			"fields", r.restart, "plugins", r.restartPlugs, "diagnostics", r.restartDiag)
 	}
 }
 
@@ -511,12 +602,15 @@ func (r *configReloader) Health() control.ReloadStatus {
 		errText = r.readError
 	}
 	return control.ReloadStatus{
-		Enabled:            r.enabled,
-		LastAttempt:        r.lastAttempt,
-		LastSuccess:        r.lastSuccess,
-		RestartRequired:    append([]string(nil), r.restart...),
-		RestartDiagnostics: append([]string(nil), r.restartDiag...),
-		Error:              errText,
+		Enabled:                r.enabled,
+		LastAttempt:            r.lastAttempt,
+		LastSuccess:            r.lastSuccess,
+		AppliedSections:        append([]string(nil), r.appliedSects...),
+		AppliedPlugins:         append([]string(nil), r.appliedPlugs...),
+		RestartRequired:        append([]string(nil), r.restart...),
+		RestartRequiredPlugins: append([]string(nil), r.restartPlugs...),
+		RestartDiagnostics:     append([]string(nil), r.restartDiag...),
+		Error:                  errText,
 	}
 }
 
@@ -553,13 +647,16 @@ func (r *configReloader) ReloadNow(ctx context.Context) (control.ConfigReloadRes
 		return control.ConfigReloadResult{Status: r.Health()}, err
 	}
 	r.clearReadError()
-	reloadErr := r.reloadLocked(latest)
+	reloadErr := r.reloadLocked(ctx, latest)
 	status := r.Health()
 	result := control.ConfigReloadResult{
-		Applied:            reloadErr == nil,
-		RestartRequired:    append([]string(nil), status.RestartRequired...),
-		RestartDiagnostics: append([]string(nil), status.RestartDiagnostics...),
-		Status:             status,
+		Applied:                reloadErr == nil,
+		AppliedSections:        append([]string(nil), status.AppliedSections...),
+		AppliedPlugins:         append([]string(nil), status.AppliedPlugins...),
+		RestartRequired:        append([]string(nil), status.RestartRequired...),
+		RestartRequiredPlugins: append([]string(nil), status.RestartRequiredPlugins...),
+		RestartDiagnostics:     append([]string(nil), status.RestartDiagnostics...),
+		Status:                 status,
 	}
 	if reloadErr != nil {
 		return result, reloadErr

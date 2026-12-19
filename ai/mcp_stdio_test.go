@@ -210,6 +210,53 @@ func TestMCPStdioHelperProcess(t *testing.T) {
 					"error": map[string]any{"code": -32602, "message": "unknown tool " + params.Name},
 				})
 			}
+		case "resources/list":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"resources": []any{
+					map[string]any{"uri": "docs://helper/readme", "name": "readme", "description": "stdio helper resource", "mimeType": "text/plain"},
+				}},
+			})
+		case "resources/templates/list":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"resourceTemplates": []any{
+					map[string]any{"uriTemplate": "docs://helper/{id}", "name": "helper"},
+				}},
+			})
+		case "resources/read":
+			var params struct {
+				URI string `json:"uri"`
+			}
+			_ = jsonx.Unmarshal(req.Params, &params)
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"contents": []any{
+					map[string]any{"uri": params.URI, "mimeType": "text/plain", "text": "stdio-resource:" + params.URI},
+				}},
+			})
+		case "prompts/list":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"prompts": []any{
+					map[string]any{"name": "summarize", "description": "stdio prompt", "arguments": []any{
+						map[string]any{"name": "topic", "required": true},
+					}},
+				}},
+			})
+		case "prompts/get":
+			var params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			}
+			_ = jsonx.Unmarshal(req.Params, &params)
+			topic, _ := params.Arguments["topic"].(string)
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"messages": []any{
+					map[string]any{"role": "user", "content": map[string]any{"type": "text", "text": "prompt:" + topic}},
+				}},
+			})
 		}
 	}
 }

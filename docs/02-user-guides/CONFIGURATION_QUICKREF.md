@@ -316,7 +316,18 @@ reload:
   interval: 2s               # 最小 1s
 ```
 
-只有 `logging.*` 与 egress 订阅密钥（`secret`/`secret_previous`）可以热加载；账号、HA、state、spool、transport、admin、插件配置、external_plugins、observability、placement、tui、egress 非密钥字段、media、identity、qos、version、replay、scheduler、connectors 以及密钥 provider/加密配置都需要重启（`config_reload` 会给出 `restart_required` 与 `restart_diagnostics`）。密钥引用/加密配置见 [密钥引用与信封加密](../04-operations/SECRETS.md)，完整清单与 `/healthz` 的 `config_reload` 字段见 [配置热加载与日志配置](CONFIG_RELOAD.md)。
+热加载子集：`logging.*`、仅 egress 订阅密钥（`secret`/`secret_previous`）轮换、仅
+`scheduler.jobs[]` 变化（#554），以及声明 `Descriptor.Reload` 的账号级插件配置
+（通用插件配置热加载与失败回滚，#554）。未声明 `Reload` 的插件、`plugins.trust`/
+`registry`、其他 `scheduler.*` 字段、账号、HA、state、spool、transport、admin、
+external_plugins、observability、placement、tui、egress 非密钥字段、media、identity、
+qos、version、replay、connectors 以及密钥 provider/加密配置仍需要重启
+（`config_reload` 会给出 `applied_sections`/`applied_plugins` 与
+`restart_required`/`restart_required_plugins`/`restart_diagnostics`，并逐个账号事务
+回滚失败变更）。密钥引用/加密配置见 [密钥引用与信封加密](../04-operations/SECRETS.md)，
+完整清单与 `/healthz` 的 `config_reload` 字段见
+[配置热加载与日志配置](CONFIG_RELOAD.md)，配置读取/校验/回滚 API 见
+[写 API 与 RBAC](WRITE_API.md)。
 
 ## 插件与外部插件
 

@@ -3,8 +3,12 @@ package k8slease
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,9 +87,9 @@ func TestK8sAPIUnavailableErrorsAndRecovery(t *testing.T) {
 	}
 }
 
-// TestK8sRenewConflictMappedToErrStale 覆盖更新冲突（409）映射 ErrStale，
-// 使上层把它当作所有权丧失而不是可重试存储故障。
-func TestK8sRenewConflictMappedToErrStale(t *testing.T) {
+// TestK8sRenewConflictRetriesSameOwner635 覆盖 PUT 409（并发更新/racing renew）
+// 必须重新 GET 校验同一 owner/epoch 后重试成功，而不是误报 ErrStale（#635）。
+func TestK8sRenewConflictRetriesSameOwner635(t *testing.T) {
 	ctx := context.Background()
 	a, fake := testAssigner(t)
 	l, err := a.Acquire(ctx, "account/conflict", time.Minute)
@@ -93,8 +97,8 @@ func TestK8sRenewConflictMappedToErrStale(t *testing.T) {
 		t.Fatalf("Acquire: %v", err)
 	}
 	fake.conflictNextPut.Store(1)
-	if err := a.Renew(ctx, l); !errors.Is(err, lease.ErrStale) {
-		t.Fatalf("Renew conflict = %v, want ErrStale", err)
+	if err := a.Renew(ctx, l); err != nil {
+		t.Fatalf("Renew after transient 409 = %v, want retry success", err)
 	}
 	if err := a.Renew(ctx, l); err != nil {
 		t.Fatalf("Renew after conflict cleared: %v", err)
@@ -102,6 +106,87 @@ func TestK8sRenewConflictMappedToErrStale(t *testing.T) {
 	if err := a.Release(ctx, l); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
+}
+
+// TestK8sReleaseConflictRetriesAndStaleOnOwnershipLoss635 覆盖 Release 409：
+// 同 owner/epoch 的并发更新冲突会重试并真正释放；所有权已被接管时返回 ErrStale。
+func TestK8sReleaseConflictRetriesAndStaleOnOwnershipLoss635(t *testing.T) {
+	ctx := context.Background()
+	t.Run("same-owner-retry-releases", func(t *testing.T) {
+		a, _, fake, srv := serveAssignerPair(t)
+		defer srv.Close()
+		l, err := a.Acquire(ctx, "account/release-retry", time.Minute)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		fake.conflictNextPut.Store(1)
+		if err := a.Release(ctx, l); err != nil {
+			t.Fatalf("Release after transient 409 = %v, want retry success", err)
+		}
+		obj, ok := fake.object("account/release-retry")
+		if !ok || obj.Spec.HolderIdentity != "" {
+			t.Fatalf("object after retried release = %+v ok=%v, want holder empty", obj, ok)
+		}
+	})
+	t.Run("takeover-owner-change-stale", func(t *testing.T) {
+		a, _, fake, srv := serveAssignerPair(t)
+		defer srv.Close()
+		l, err := a.Acquire(ctx, "account/release-takeover", time.Minute)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		var hookOnce bool
+		fake.setHook(func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+			if r.Method == http.MethodPut && !hookOnce {
+				hookOnce = true
+				fake.mu.Lock()
+				obj := fake.objs[leaseName("account/release-takeover")]
+				obj.Spec.HolderIdentity = "other-owner"
+				obj.Spec.LeaseTransitions++
+				fake.nextRV++
+				obj.Metadata.ResourceVersion = "rv-" + strconv.Itoa(fake.nextRV)
+				fake.mu.Unlock()
+				http.Error(w, "conflict", http.StatusConflict)
+				return true
+			}
+			return false
+		})
+		if err := a.Release(ctx, l); !errors.Is(err, lease.ErrStale) {
+			t.Fatalf("Release after ownership loss = %v, want ErrStale", err)
+		}
+		obj, _ := fake.object("account/release-takeover")
+		if obj == nil || obj.Spec.HolderIdentity != "other-owner" {
+			t.Fatalf("release overwrote new owner: %+v", obj)
+		}
+	})
+	t.Run("persistent-conflict-error-not-stale", func(t *testing.T) {
+		a, _, fake, srv := serveAssignerPair(t)
+		defer srv.Close()
+		l, err := a.Acquire(ctx, "account/release-conflict", time.Minute)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		var puts atomic.Int32
+		fake.setHook(func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+			if r.Method == http.MethodPut {
+				puts.Add(1)
+				http.Error(w, "conflict", http.StatusConflict)
+				return true
+			}
+			return false
+		})
+		err = a.Release(ctx, l)
+		if err == nil || errors.Is(err, lease.ErrStale) || !strings.Contains(err.Error(), "conflict") {
+			t.Fatalf("persistent Release conflict = %v, want retryable conflict error (not ErrStale)", err)
+		}
+		if got := puts.Load(); got != maxLeaseUpdateAttempts {
+			t.Fatalf("Release PUT attempts = %d, want bounded %d", got, maxLeaseUpdateAttempts)
+		}
+		obj, _ := fake.object("account/release-conflict")
+		if obj == nil || obj.Spec.HolderIdentity != "owner-a" {
+			t.Fatalf("persistent conflict mutated holder: %+v", obj)
+		}
+	})
 }
 
 // TestK8sStaleOwnerRejectedAfterTakeover 覆盖过期接管后旧 owner 不能续约/释放：

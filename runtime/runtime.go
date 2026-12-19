@@ -20,6 +20,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/qos"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/redisstream"
 	"github.com/KomeiDiSanXian/remilia/v2/spool/wal"
@@ -41,6 +42,8 @@ const (
 	// dedupClaimBackoffMin/Max 是 Dedup.Claim 后端失败时的重试退避区间（#534）。
 	dedupClaimBackoffMin = 10 * time.Millisecond
 	dedupClaimBackoffMax = 500 * time.Millisecond
+	// spoolPendingQueryTimeout 限制 Status/诊断查询共享 spool pending 的等待。
+	spoolPendingQueryTimeout = 2 * time.Second
 )
 
 // Lifecycle 是插件宿主的生命周期（*plugin.Host 实现）。
@@ -67,6 +70,25 @@ func (r *Runtime) ReloadPluginConfig(ctx context.Context, name string, raw map[s
 		return nil
 	}
 	return loader.ReloadPluginConfig(ctx, name, raw)
+}
+
+// SchedulerJobsReloader 是可选 lifecycle 能力：热替换声明式 scheduler.jobs（#554）。
+//
+// 不支持该能力的生命周期（如测试 fake）在 ReloadSchedulerJobs 中保持 no-op。
+type SchedulerJobsReloader interface {
+	ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error
+}
+
+// ReloadSchedulerJobs 把新的 declarative scheduler.jobs 应用到运行中的账号生命周期。
+func (r *Runtime) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
+	if r == nil || r.cfg.Lifecycle == nil {
+		return nil
+	}
+	loader, ok := r.cfg.Lifecycle.(SchedulerJobsReloader)
+	if !ok {
+		return nil
+	}
+	return loader.ReloadSchedulerJobs(ctx, cfg)
 }
 
 // Config 是单账号运行时配置。
@@ -284,6 +306,10 @@ type Runtime struct {
 	handlerFails     atomic.Uint64
 	effects          atomic.Uint64
 	effectsReady     atomic.Bool
+	// ownMu 线性化 Emit/commit 的所有权校验与 RevokeOwnership（#633）。
+	ownMu           sync.RWMutex
+	ownershipCtx    context.Context
+	ownershipCancel context.CancelFunc
 	// QoS 指标（#241/#533）：这里的计数器只累计 spool 后端配额背压（#351）；
 	// 入口配额（Limiter）的拒绝/等待统一从 Limiter.Stats 合并到 QoSStatus，
 	// 覆盖 runtime 拉取与 webhook 直接 append 两条入口且避免重复计数。
@@ -410,6 +436,7 @@ func newRuntimeWithHooks(cfg Config, hooks runtimeHooks) (*Runtime, error) {
 		dedupRetryWait: dedupRetryWait,
 		fence:          fence,
 	}
+	r.ownershipCtx, r.ownershipCancel = context.WithCancel(context.Background())
 	r.epoch.Store(cfg.Epoch)
 	return r, nil
 }
@@ -422,13 +449,57 @@ func (r *Runtime) Fence() *LeaseFence {
 	return r.fence
 }
 
-// RevokeOwnership 在 lease 丢失/self-fence/drain 后立即撤销所有权视图，
-// 使调度器/作业管理器的迟到提交被 epoch fencing 拒绝（#431）。
+// RevokeOwnership 在 lease 丢失/self-fence/drain 后立即撤销所有权视图（#431/#633）。
+//
+// 除翻转 fence 外，同时禁用效果通道、取消在途 handler 上下文，使旧 owner
+// 即使在慢 handler 排空窗口内也不能继续 Emit 或提交 spool。
 func (r *Runtime) RevokeOwnership() {
-	if r == nil || r.fence == nil {
+	if r == nil {
 		return
 	}
-	r.fence.SetOwned(false)
+	// 先取消在途 handler/派发上下文，避免持锁等待阻塞中的 Emit/Sink（#633）。
+	r.ownMu.RLock()
+	cancel := r.ownershipCancel
+	r.ownMu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.ownMu.Lock()
+	if r.fence != nil {
+		r.fence.SetOwned(false)
+	}
+	r.effectsReady.Store(false)
+	r.ownMu.Unlock()
+}
+
+// ownershipHeldLocked 报告当前是否仍持有有效所有权；调用方持 ownMu。
+func (r *Runtime) ownershipHeldLocked() bool {
+	if r.fence == nil {
+		return true
+	}
+	return r.fence.Owned() && r.fence.Epoch() == r.epoch.Load()
+}
+
+// ownershipHeldFor 校验给定 dispatch epoch 仍然有效（#633）。
+func (r *Runtime) ownershipHeldFor(epoch uint64) bool {
+	r.ownMu.RLock()
+	defer r.ownMu.RUnlock()
+	return r.ownershipHeldLocked() && r.epoch.Load() == epoch
+}
+
+// dispatchEpochKey 把派发时的 lease epoch 绑定到 handler/commit 上下文。
+type dispatchEpochKey struct{}
+
+func withDispatchEpoch(ctx context.Context, epoch uint64) context.Context {
+	return context.WithValue(ctx, dispatchEpochKey{}, epoch)
+}
+
+func dispatchEpochFromContext(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	epoch, ok := ctx.Value(dispatchEpochKey{}).(uint64)
+	return epoch, ok
 }
 
 // resolveInteractionAcker 返回交互平台 ACK 的实现。
@@ -455,10 +526,12 @@ func (r *Runtime) Account() identity.AccountRef { return r.cfg.Account }
 
 // SetEpoch 在 Start 之前设置当前 lease fencing epoch。
 func (r *Runtime) SetEpoch(epoch uint64) {
+	r.ownMu.Lock()
 	r.epoch.Store(epoch)
 	if r.fence != nil {
 		r.fence.SetEpoch(epoch)
 	}
+	r.ownMu.Unlock()
 	if s, ok := r.cfg.Outbox.(effect.EpochSetter); ok {
 		s.SetEpoch(epoch)
 	}
@@ -466,21 +539,35 @@ func (r *Runtime) SetEpoch(epoch uint64) {
 
 // SetLease 在获取/接管账号租约后设置 owner/epoch 并把所有权标记为有效。
 func (r *Runtime) SetLease(owner string, epoch uint64) {
-	r.SetEpoch(epoch)
+	r.ownMu.Lock()
+	r.epoch.Store(epoch)
 	if r.fence != nil {
 		r.fence.SetLease(owner, epoch)
+	}
+	r.ownMu.Unlock()
+	if s, ok := r.cfg.Outbox.(effect.EpochSetter); ok {
+		s.SetEpoch(epoch)
 	}
 }
 
 // Epoch 返回当前 fencing epoch。
 func (r *Runtime) Epoch() uint64 { return r.epoch.Load() }
 
-// SpoolStats 返回 spool 计数快照。
+// SpoolStats 返回 spool 计数快照；实现 PendingCounter 的后端使用权威 pending（#636）。
 func (r *Runtime) SpoolStats() spool.Stats {
 	if r.cfg.Spool == nil {
 		return spool.Stats{}
 	}
-	return r.cfg.Spool.Stats()
+	st := r.cfg.Spool.Stats()
+	if counter, ok := r.cfg.Spool.(spool.PendingCounter); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), spoolPendingQueryTimeout)
+		n, err := counter.PendingCount(ctx)
+		cancel()
+		if err == nil {
+			st.Pending = n
+		}
+	}
+	return st
 }
 
 // recordQuotaReason 累计 spool 后端配额背压指标（#351）。
@@ -1037,9 +1124,20 @@ func (r *Runtime) Emit(ctx context.Context, e effect.Effect) error {
 		}
 		e.Message = e.Message.WithTextFallback()
 	}
-	if e.Epoch == 0 {
-		e.Epoch = r.Epoch()
+	r.ownMu.RLock()
+	defer r.ownMu.RUnlock()
+	// #633：所有权撤销后旧 handler 的输出必须立即被 fence，不能等到 Stop 完成。
+	if !r.effectsReady.Load() || !r.ownershipHeldLocked() {
+		return ErrNotActive
 	}
+	currentEpoch := r.epoch.Load()
+	if expected, ok := dispatchEpochFromContext(ctx); ok && expected != currentEpoch {
+		return ErrNotActive
+	}
+	if e.Epoch != 0 && e.Epoch != currentEpoch {
+		return ErrNotActive
+	}
+	e.Epoch = currentEpoch
 	ctx, span := observability.StartEffectOp(ctx, "effect.emit", e,
 		attribute.String("account.key", r.cfg.Account.Key()))
 	defer span.End()
@@ -1362,10 +1460,12 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	ctx = context.WithoutCancel(ctx)
 	// #241：spool -> handler 的排队时长。gauge 取最近一条，直方图保留分布。
 	r.observeQueueAge(item.delivery)
+	dispatchEpoch := r.epoch.Load()
+	ctx = withDispatchEpoch(ctx, dispatchEpoch)
 	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
-		_ = r.cfg.Spool.Commit(ctx, item.stored.Receipt)
+		_ = r.commitSpoolFenced(ctx, item.stored.Receipt, dispatchEpoch)
 		return
 	}
 	if e.Seq == 0 {
@@ -1390,13 +1490,16 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 		}
 	}
 	claimKey := ""
+	if !r.ownershipHeldFor(dispatchEpoch) {
+		return
+	}
 	if r.cfg.Dedup != nil {
 		claimCtx, cancelClaim := context.WithCancel(ctx)
 		stopLink := func() bool { return false }
 		if r.stopCtx != nil {
 			stopLink = context.AfterFunc(r.stopCtx, cancelClaim)
 		}
-		claimKey = state.ClaimKey(string(item.stored.Receipt), r.epoch.Load())
+		claimKey = r.cfg.Account.Key() + "/" + state.ClaimKey(string(item.stored.Receipt), dispatchEpoch)
 		ok, stopped := r.claimDedup(claimCtx, claimKey)
 		stopLink()
 		cancelClaim()
@@ -1406,9 +1509,12 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			return
 		}
 		if !ok {
-			_ = r.cfg.Spool.Commit(ctx, item.stored.Receipt)
+			_ = r.commitSpoolFenced(ctx, item.stored.Receipt, dispatchEpoch)
 			return
 		}
+	}
+	if !r.ownershipHeldFor(dispatchEpoch) {
+		return
 	}
 	// 交互事件先完成平台 ACK，再进入 engine；业务处理在 chat worker 中异步
 	// 执行，慢 handler 不会拖过 Discord/企业微信的截止时间（#235）。
@@ -1422,6 +1528,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	// 值，由 Chats.Close/outbox 的关闭顺序负责收尾。
 	handlerCtx := context.WithoutCancel(ctx)
 	handlerCtx = engine.WithEmitter(handlerCtx, r)
+	handlerCtx = withDispatchEpoch(handlerCtx, dispatchEpoch)
 	class := qos.ClassOf(e)
 	async, submitErr := r.admitEvent(admissionEntry{
 		ctx:      handlerCtx,
@@ -1522,27 +1629,62 @@ func (t *emitTracker) firstError() error {
 	return t.err
 }
 
+// commitSpoolFenced 在所有者/epoch 仍有效时提交 spool（#633）。
+func (r *Runtime) commitSpoolFenced(ctx context.Context, receipt transport.Receipt, epoch uint64) error {
+	if !r.ownershipHeldFor(epoch) {
+		return ErrNotActive
+	}
+	return r.cfg.Spool.Commit(ctx, receipt)
+}
+
 func (r *Runtime) wrapHandler() Handler {
 	return HandlerFunc(func(ctx context.Context, e event.Event) error {
+		epoch := r.epoch.Load()
+		if bound, ok := dispatchEpochFromContext(ctx); ok {
+			epoch = bound
+		}
+		if !r.ownershipHeldFor(epoch) {
+			return ErrNotActive
+		}
+		// #633：把 handler 上下文链接到 ownershipCtx；lease loss 自围栏时立即取消。
+		handlerCtx, cancel := context.WithCancel(ctx)
+		r.ownMu.RLock()
+		ownedCtx := r.ownershipCtx
+		r.ownMu.RUnlock()
+		stopOwnership := func() bool { return false }
+		if ownedCtx != nil {
+			stopOwnership = context.AfterFunc(ownedCtx, cancel)
+		}
+		defer func() {
+			stopOwnership()
+			cancel()
+		}()
+		ctx = handlerCtx
 		tracker := &emitTracker{inner: r}
 		ctx = engine.WithEmitter(ctx, tracker)
 		if err := r.cfg.Handler.Process(ctx, e); err != nil {
-			return r.failHandler(ctx, e, err)
+			return r.failHandlerFenced(ctx, e, err, epoch)
 		}
 		if r.cfg.EventDispatch != nil {
 			if err := r.cfg.EventDispatch(ctx, e, tracker); err != nil {
-				return r.failHandler(ctx, e, err)
+				return r.failHandlerFenced(ctx, e, err, epoch)
 			}
 		}
 		if err := tracker.firstError(); err != nil {
 			// handler 返回成功但效果入队失败：按 handler 失败处理，交给重放/DLQ（#262）。
-			return r.failHandler(ctx, e, fmt.Errorf("runtime: emit: %w", err))
+			return r.failHandlerFenced(ctx, e, fmt.Errorf("runtime: emit: %w", err), epoch)
+		}
+		if !r.ownershipHeldFor(epoch) {
+			return ErrNotActive
 		}
 		r.handled.Add(1)
 		if e.DedupKey == "" {
 			return nil
 		}
-		return r.cfg.Spool.Commit(ctx, transport.Receipt(e.DedupKey))
+		if err := r.commitSpoolFenced(ctx, transport.Receipt(e.DedupKey), epoch); err != nil {
+			return err
+		}
+		return nil
 	})
 }
 
@@ -1555,6 +1697,14 @@ func (r *Runtime) failHandler(ctx context.Context, e event.Event, err error) err
 		}
 	}
 	return err
+}
+
+// failHandlerFenced 在所有权仍有效时记录失败/DLQ；自围栏后的迟到失败不写 DLQ。
+func (r *Runtime) failHandlerFenced(ctx context.Context, e event.Event, err error, epoch uint64) error {
+	if !r.ownershipHeldFor(epoch) {
+		return ErrNotActive
+	}
+	return r.failHandler(ctx, e, err)
 }
 
 func (r *Runtime) report(err error) {

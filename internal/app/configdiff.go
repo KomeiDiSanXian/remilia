@@ -153,30 +153,35 @@ func RestartRequiredDiagnostics(old, next *Config) []string {
 	}
 	out := make([]string, 0, len(sections))
 	for _, section := range sections {
-		switch section {
-		case "accounts":
-			out = append(out, "accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)")
-		case "plugins":
-			out = append(out, "plugins: plugin/trust/registry/updater configuration or keys changed; restart required")
-		case "secrets":
-			out = append(out, "secrets: provider or encryption configuration changed; restart required")
-		case "admin":
-			out = append(out, "admin: admin tokens/listeners/audit paths changed; restart required")
-		case "egress":
-			out = append(out, "egress: non-secret egress settings changed; restart required (only subscription secrets hot-reload)")
-		case "scheduler":
-			out = append(out, "scheduler: scheduler configuration changed; restart required (scheduler jobs/timezone/limits are loaded at startup)")
-		case "replay":
-			out = append(out, "replay: replay configuration changed; restart required (remilia-replay reads replay defaults at startup)")
-		case "version":
-			out = append(out, "version: configuration schema version changed; restart required")
-		case "state", "media":
-			out = append(out, section+": encryption/backend configuration changed; restart required")
-		default:
-			out = append(out, section+": configuration changed; restart required")
-		}
+		out = append(out, restartRequiredDiagnostic(section))
 	}
 	return out
+}
+
+func restartRequiredDiagnostic(section string) string {
+	section = strings.TrimSpace(section)
+	switch section {
+	case "accounts":
+		return "accounts: account/transport credentials or connector secrets changed; restart required (runtime transports are not hot-reloaded)"
+	case "plugins":
+		return "plugins: plugin/trust/registry/updater configuration or keys changed; restart required"
+	case "secrets":
+		return "secrets: provider or encryption configuration changed; restart required"
+	case "admin":
+		return "admin: admin tokens/listeners/audit paths changed; restart required"
+	case "egress":
+		return "egress: non-secret egress settings changed; restart required (only subscription secrets hot-reload)"
+	case "scheduler":
+		return "scheduler: scheduler configuration changed; restart required (scheduler jobs/timezone/limits are loaded at startup)"
+	case "replay":
+		return "replay: replay configuration changed; restart required (remilia-replay reads replay defaults at startup)"
+	case "version":
+		return "version: configuration schema version changed; restart required"
+	case "state", "media":
+		return section + ": encryption/backend configuration changed; restart required"
+	default:
+		return section + ": configuration changed; restart required"
+	}
 }
 
 // IsSensitiveConfigKey 报告配置键名是否属于凭据/密钥类字段。

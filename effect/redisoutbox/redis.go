@@ -95,6 +95,7 @@ type Stats struct {
 	ExpiredReplies uint64
 	TurnStolen     uint64
 	TurnLost       uint64
+	TurnRejected   uint64
 }
 
 type counters struct {
@@ -108,6 +109,7 @@ type counters struct {
 	expiredReplies atomic.Uint64
 	turnStolen     atomic.Uint64
 	turnLost       atomic.Uint64
+	turnRejected   atomic.Uint64
 }
 
 // Backlog 是账号级积压视图。
@@ -601,6 +603,7 @@ func (o *Outbox) Stats() Stats {
 		ExpiredReplies: o.counters.expiredReplies.Load(),
 		TurnStolen:     o.counters.turnStolen.Load(),
 		TurnLost:       o.counters.turnLost.Load(),
+		TurnRejected:   o.counters.turnRejected.Load(),
 	}
 }
 
@@ -959,7 +962,12 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		if raw == "" {
 			// PendingTTL 过期或已被 commit；弹出孤儿 list 项。
 			o.counters.expired.Add(1)
-			if res, err := o.finish(shard, dedup); err != nil || res == 0 {
+			res, err := o.finish(shard, dedup, token)
+			if err != nil || res == 0 {
+				return false, false
+			}
+			if res < 0 {
+				o.noteTurnRejected("finish", effect.Effect{DedupKey: dedup, ShardKey: shard})
 				return false, false
 			}
 			continue
@@ -972,7 +980,14 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 		}
 		var e effect.Effect
 		if err := jsonx.Unmarshal([]byte(raw), &e); err != nil {
-			o.deadLetter(shard, dedup, attempts, fmt.Errorf("redisoutbox: decode effect: %w", err), nil)
+			res, dlErr := o.deadLetter(shard, dedup, attempts, fmt.Errorf("redisoutbox: decode effect: %w", err), nil, token)
+			if dlErr != nil || res == 0 {
+				return false, false
+			}
+			if res < 0 {
+				o.noteTurnRejected("dead-letter", effect.Effect{DedupKey: dedup, ShardKey: shard})
+				return false, false
+			}
 			continue
 		}
 		if hook := o.beforeRenew; hook != nil {
@@ -994,22 +1009,47 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 				o.cfg.OnError(e, err)
 			}
 			if attempts >= int64(o.cfg.MaxAttempts) || !effect.Retryable(err) || (o.cfg.Retryable != nil && !o.cfg.Retryable(err)) {
-				o.deadLetter(shard, dedup, attempts, err, &e)
+				res, dlErr := o.deadLetter(shard, dedup, attempts, err, &e, token)
+				if dlErr != nil {
+					return false, false
+				}
+				if res < 0 {
+					o.noteTurnRejected("dead-letter", e)
+					return false, false
+				}
+				if res == 0 {
+					return false, false
+				}
 				continue
 			}
 			backoff := o.backoff(attempts)
-			if _, err := recordFailureScript.Run(o.ctx, o.client, []string{effectKey},
-				attempts, err.Error(), time.Now().Add(backoff).UnixMilli()).Result(); err != nil {
-				o.report(e, fmt.Errorf("redisoutbox: record failure: %w", err))
+			res, recErr := recordFailureScript.Run(o.ctx, o.client,
+				[]string{effectKey, o.turnKey(shard)},
+				attempts, err.Error(), time.Now().Add(backoff).UnixMilli(), token).Int64()
+			if recErr != nil {
+				o.report(e, fmt.Errorf("redisoutbox: record failure: %w", recErr))
+				return false, false
+			}
+			if res < 0 {
+				o.noteTurnRejected("record-failure", e)
+				return false, false
+			}
+			if res == 0 {
+				return false, false
 			}
 			o.counters.retries.Add(1)
 			o.delay(shard, time.Now().Add(backoff))
 			return false, false
 		}
 		o.counters.sent.Add(1)
-		res, err := o.finish(shard, dedup)
+		res, err := o.finish(shard, dedup, token)
 		if err != nil {
 			o.report(e, fmt.Errorf("redisoutbox: commit: %w", err))
+			return false, false
+		}
+		if res < 0 {
+			// #634：Send 期间 turn 被更高 epoch 抢占；脚本拒绝提交，队列保持不变。
+			o.noteTurnRejected("finish", e)
 			return false, false
 		}
 		if res == 0 {
@@ -1020,18 +1060,24 @@ func (o *Outbox) drainShard(job dispatchJob) (empty, yielded bool) {
 	return false, true
 }
 
-func (o *Outbox) finish(shard, dedup string) (int64, error) {
-	return finishHeadScript.Run(o.ctx, o.client, []string{
-		o.listKey(shard), o.prefix + "e:" + dedup, o.prefix + "active",
-	}, dedup, shard).Int64()
+func (o *Outbox) noteTurnRejected(operation string, e effect.Effect) {
+	o.counters.turnRejected.Add(1)
+	o.report(e, fmt.Errorf("redisoutbox: stale turn rejected %s", operation))
 }
 
-func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e *effect.Effect) {
+func (o *Outbox) finish(shard, dedup, token string) (int64, error) {
+	return finishHeadScript.Run(o.ctx, o.client, []string{
+		o.listKey(shard), o.prefix + "e:" + dedup, o.prefix + "active", o.turnKey(shard),
+	}, dedup, shard, token).Int64()
+}
+
+func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e *effect.Effect, token string) (int64, error) {
 	keys := []string{
 		o.listKey(shard),
 		o.prefix + "e:" + dedup,
 		o.prefix + "active",
 		o.prefix + "dlq",
+		o.turnKey(shard),
 	}
 	res, err := deadLetterScript.Run(o.ctx, o.client, keys,
 		dedup,
@@ -1042,10 +1088,14 @@ func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e 
 		o.epoch.Load(),
 		o.cfg.InstanceID,
 		o.cfg.DLQMaxLen,
+		token,
 	).Int64()
 	if err != nil {
 		o.report(effect.Effect{}, fmt.Errorf("redisoutbox: dead-letter: %w", err))
-		return
+		return 0, err
+	}
+	if res < 0 {
+		return res, nil
 	}
 	if res == 1 {
 		o.counters.deadLettered.Add(1)
@@ -1060,6 +1110,7 @@ func (o *Outbox) deadLetter(shard, dedup string, attempts int64, cause error, e 
 			o.cfg.OnDeadLetter(dlqEffect, cause)
 		}
 	}
+	return res, nil
 }
 
 func (o *Outbox) renewTurn(shard, token string) bool {
