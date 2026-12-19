@@ -222,7 +222,7 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 		groupKeys = append(groupKeys, key)
 	}
 	sort.Strings(groupKeys)
-	archiveEntries := make([]backup.ArchiveEntry, 0, len(groupKeys)+1)
+	archiveEntries := make([]backup.ArchiveEntry, 0, len(groupKeys))
 	for _, key := range groupKeys {
 		group := groups[key]
 		records := group.records
