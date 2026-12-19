@@ -5,7 +5,7 @@
 > **采集元数据**：日期 2026-12-12；v2 采集提交 `fddbecc0`（首次记录基线，pre-promotion 布局）；硬件 Windows 11 / AMD Ryzen 7 5800H（8C/16T）/ 32 GB RAM；Go 1.27；构建参数：关闭 `-race`，`go test -run '^$' -bench . -benchtime=2s ./spool/wal ./engine`（未开启 `-benchmem`）。
 >
 > **范围**：pre-#244 历史快照；PR #244（2026-12-13）修改了 engine/FSM/state/WAL/fileoutbox，本文数字需在 post-#244 复测后再引用；当前 HEAD 证据见 [POST_244_ENGINE_2026-12](POST_244_ENGINE_2026-12.md)、[FSM_STATE_2026-12](FSM_STATE_2026-12.md) 与 [V2_LOAD_PERSISTENCE_2026-12](V2_LOAD_PERSISTENCE_2026-12.md)。
-> 2026-12 独立复测与 v1 对照见 [`V1_V2_PARITY_2026-12.md`](V1_V2_PARITY_2026-12.md)（历史）与 hermetic parity harness [`scripts/perf/README.md`](../../scripts/perf/README.md)。
+> 2026-12 独立复测与 v1 对照见 [`V1_V2_PARITY_2026-12.md`](V1_V2_PARITY_2026-12.md)（历史）与 hermetic parity harness [`scripts/perf/README.md`](https://github.com/KomeiDiSanXian/remilia/blob/master/scripts/perf/README.md)。
 > 数字采集于 pre-promotion 布局；当前模块在仓库根目录，命令可直接在根目录复跑。
 
 本页记录 v2 MVP 的可重复基准与本地结果。数字只用于回归对比，不是容量承诺。

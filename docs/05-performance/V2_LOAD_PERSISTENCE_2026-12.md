@@ -191,7 +191,7 @@ benchtime/count、仓库状态 clean/unchanged、worktree removed）与
 `--subset command --benchtime 1x --count 1` smoke 已执行并确认
 `v1WorktreeRemoved=true`、仓库状态在运行前后不变；完整配对结果可用
 `node scripts/perf/run-parity.mjs --out-dir perf-out` 重新生成。矩阵与用法见
-[`scripts/perf/README.md`](../../scripts/perf/README.md)。
+[`scripts/perf/README.md`](https://github.com/KomeiDiSanXian/remilia/blob/master/scripts/perf/README.md)。
 历史 pre-#244 对照见 [V1_V2_PARITY_2026-12](V1_V2_PARITY_2026-12.md) 与
 [POST_244_ENGINE_2026-12](POST_244_ENGINE_2026-12.md)；不再声称未产出 artifact
 的配对运行。
