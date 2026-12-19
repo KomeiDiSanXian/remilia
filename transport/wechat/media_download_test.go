@@ -118,7 +118,7 @@ func TestDownloadInboundMediaRejectsInvalidAndOversize(t *testing.T) {
 // ErrMediaDecrypt，且错误文本不包含 aeskey 原文。
 func TestDownloadInboundMediaDecryptFailureRedactsKey(t *testing.T) {
 	// 固定确定性密钥/密文：CBC 错误密钥解出的明文有约 1/256 概率碰巧满足填充校验，
-	// 随机生成错误密钥会让该测试偶发假通过（#429 全量测试发现）；固定值保证稳定失败。
+	// 随机生成错误密钥会让该测试偶发假通过（#429/#511 全量测试发现）；固定值保证稳定失败。
 	key := bytes.Repeat([]byte{0x11}, 32)
 	wrongKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 32))
 	cipher := encryptMediaPayload(t, key, []byte("payload"))
