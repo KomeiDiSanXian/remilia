@@ -3,6 +3,7 @@ package stats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"sort"
@@ -142,14 +143,22 @@ func (p *Plugin) Close() error {
 	return p.flushLocked(context.Background())
 }
 
+// load 从 state 载入当日计数。
+//
+// 非 ErrNotFound 的存储错误必须让 Setup 失败，绝不能以全零内存继续运行并在
+// flush/Close 时把持久化的 day:<today> 覆盖为零（#547）。损坏的持久化记录
+// 同样返回错误并保留原始数据，交由运维排查/恢复，而不是静默清零。
 func (p *Plugin) load(ctx context.Context) error {
 	raw, err := p.store.Get(ctx, namespace, "day:"+p.day)
 	if err != nil {
-		return nil
+		if errors.Is(err, state.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("stats: load day %s: %w", p.day, err)
 	}
 	var rec dayRecord
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
-		return nil
+		return fmt.Errorf("stats: decode day %s: %w", p.day, err)
 	}
 	p.total = rec.Total
 	if rec.Chats != nil {

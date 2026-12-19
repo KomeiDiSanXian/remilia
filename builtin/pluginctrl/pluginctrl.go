@@ -14,6 +14,7 @@ package pluginctrl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -32,6 +33,7 @@ const namespace = "pluginctrl"
 // Plugin 保存会话级插件开关。
 type Plugin struct {
 	mu        sync.RWMutex
+	unloadMu  sync.Mutex
 	store     state.Store
 	off       map[string]map[string]bool
 	engine    *engine.Engine
@@ -162,22 +164,7 @@ func (p *Plugin) register() {
 			p.auditChange(c, "plugin.reload", map[string]any{"plugin": name})
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "已重载 " + name + "。"})
 		case "unload":
-			// 账号级停用：teardown 实例并移除 matcher，可用 /admin enable 恢复。
-			if p.disable == nil {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "插件卸载不可用。"})
-			}
-			// #360：必须在停用/拆除之前写入 plugin.unload 审计记录。否则
-			// 卸载 auditlog 自身时 sink 与 capture matcher 会先被移除，卸载
-			// 动作以及后续管理操作都会失去审计痕迹。
-			p.auditChange(c, "plugin.unload", map[string]any{
-				"plugin": name,
-				"chat":   c.Event().Chat.ID,
-				"state":  "unloaded",
-			})
-			if err := p.disable(name); err != nil {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "卸载失败：" + err.Error()})
-			}
-			return c.Reply(event.Segment{Type: event.SegmentText, Text: "已卸载 " + name + "（账号级停用，可用 /admin enable " + name + " 恢复）。"})
+			return p.handleUnload(c, name)
 		default:
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
 		}
@@ -189,6 +176,151 @@ func (p *Plugin) register() {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 			}).
 			Handle(handler)
+	}
+}
+
+// handleUnload 执行账号级卸载并写入与真实结果一致的审计记录（#602）。
+//
+// 审计状态：
+//   - unloaded：确认停用并拆除成功；
+//   - failed：卸载前失败（未加载/依赖阻止/禁用不可用等），插件仍保持原状；
+//   - unloaded_with_errors：Host 已移除并停用插件，但 Deactivate/Teardown/Close
+//     返回错误（部分成功，不能记为完全成功）。
+//
+// 卸载 auditlog 自身时 sink 会随 Teardown 被移除（#360），因此仅在通过预检后
+// 才在拆除前预写成功记录；普通插件在 Host 确认结果后写入，避免失败被记成成功。
+func (p *Plugin) handleUnload(c *engine.Context, name string) error {
+	// 串行化同一账号插件的卸载请求，避免并发/重复卸载产生重复成功审计。
+	p.unloadMu.Lock()
+	defer p.unloadMu.Unlock()
+
+	fail := func(msg string, cause error) error {
+		p.auditUnload(c, name, "failed", cause)
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "卸载失败：" + msg})
+	}
+	if p.disable == nil {
+		cause := errors.New("plugin disable is unavailable")
+		p.auditUnload(c, name, "failed", cause)
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "插件卸载不可用。"})
+	}
+	// 未运行（未知插件、已卸载/停用）不得调用 Host.DisablePlugin 后把 no-op
+	// 当成成功，也不得记为成功审计。
+	if p.names != nil && !p.runningSet()[name] {
+		return fail(fmt.Sprintf("plugin %q is not loaded", name), fmt.Errorf("plugin %q is not loaded", name))
+	}
+	if dependent := p.requiredByRunning(name); dependent != "" {
+		err := fmt.Errorf("plugin %q is required by %q; disable %q first", name, dependent, dependent)
+		return fail(err.Error(), err)
+	}
+
+	if name == "auditlog" {
+		// #360：卸载 auditlog 自身前必须把成功记录交给当前 sink；否则 sink
+		// 拆除后记录无处可写。预检已排除可在拆除前直接失败的主要路径。
+		p.auditUnload(c, name, "unloaded", nil)
+		if err := p.disable(name); err != nil {
+			// Host 语义：Teardown 报错时实例也被移除并标记停用；若仍在运行则
+			// 属于未拆除失败（极少数竞态），补记失败记录但无法撤回预写记录。
+			if p.runningSet()[name] {
+				p.auditUnload(c, name, "failed", err)
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "卸载失败：" + redactUnloadError(err)})
+			}
+			p.auditUnload(c, name, "unloaded_with_errors", err)
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已卸载 %s，但清理过程出错：%s。", name, redactUnloadError(err))})
+		}
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "已卸载 " + name + "（账号级停用，可用 /admin enable " + name + " 恢复）。"})
+	}
+
+	err := p.disable(name)
+	if err == nil {
+		p.auditUnload(c, name, "unloaded", nil)
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "已卸载 " + name + "（账号级停用，可用 /admin enable " + name + " 恢复）。"})
+	}
+	if p.names == nil || p.runningSet()[name] {
+		p.auditUnload(c, name, "failed", err)
+		return c.Reply(event.Segment{Type: event.SegmentText, Text: "卸载失败：" + redactUnloadError(err)})
+	}
+	// 实例已被移除并标记停用，但 teardown 钩子报错：记录部分成功状态。
+	p.auditUnload(c, name, "unloaded_with_errors", err)
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已卸载 %s，但清理过程出错：%s。", name, redactUnloadError(err))})
+}
+
+// requiredByRunning 返回仍运行且必选依赖目标插件的插件名；没有返回空串。
+func (p *Plugin) requiredByRunning(name string) string {
+	if p.manifests == nil {
+		return ""
+	}
+	running := p.runningSet()
+	for _, m := range p.manifests() {
+		if m.Name == name || !running[m.Name] {
+			continue
+		}
+		required, _, err := m.Dependencies()
+		if err != nil {
+			continue
+		}
+		for _, dep := range required {
+			if dep.Name == name {
+				return m.Name
+			}
+		}
+	}
+	return ""
+}
+
+// auditUnload 写入 plugin.unload 记录；state 取 unloaded/failed/unloaded_with_errors。
+func (p *Plugin) auditUnload(c *engine.Context, name, state string, cause error) {
+	meta := map[string]any{
+		"plugin": name,
+		"chat":   c.Event().Chat.ID,
+		"state":  state,
+	}
+	if cause != nil {
+		meta["error"] = redactUnloadError(cause)
+	}
+	p.auditChange(c, "plugin.unload", meta)
+}
+
+// redactUnloadError 清理审计中的错误文本：截断、去除控制字符并脱敏常见凭据形态。
+func redactUnloadError(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := strings.ToValidUTF8(err.Error(), "?")
+	fields := strings.Fields(text)
+	for i := 0; i < len(fields); i++ {
+		lower := strings.ToLower(fields[i])
+		nextIsBearer := lower == "bearer"
+		if key, _, ok := strings.Cut(lower, "="); ok && isSensitiveAuditKey(key) {
+			if idx := strings.Index(fields[i], "="); idx >= 0 {
+				fields[i] = fields[i][:idx+1] + "[redacted]"
+			}
+			continue
+		}
+		if key, _, ok := strings.Cut(lower, ":"); ok && isSensitiveAuditKey(key) {
+			if idx := strings.Index(fields[i], ":"); idx >= 0 {
+				fields[i] = fields[i][:idx+1] + "[redacted]"
+			}
+		}
+		if nextIsBearer && i+1 < len(fields) {
+			fields[i+1] = "[redacted]"
+			i++
+		}
+	}
+	out := strings.Join(fields, " ")
+	runes := []rune(out)
+	if len(runes) > 256 {
+		out = string(runes[:256]) + "..."
+	}
+	return out
+}
+
+func isSensitiveAuditKey(key string) bool {
+	switch strings.TrimSpace(key) {
+	case "token", "access_token", "refresh_token", "secret", "password", "passwd",
+		"api_key", "apikey", "authorization", "auth", "signature", "sig":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -336,8 +468,31 @@ func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]a
 	})
 }
 
+// disabledKey 返回会话级停用键：off:<plugin>:<chatID>。
+//
+// 插件名不包含 ':'（与既有持久化键约定一致）；chatID 可能包含 ':'（例如
+// Satori/Matrix 风格的 !room:server），因此解析时必须按第一个分隔符切分，
+// 不能用 LastIndex（#547）。
+func disabledKey(name, chatID string) string {
+	return "off:" + name + ":" + chatID
+}
+
+// parseDisabledKey 按第一个插件名后的 ':' 切分 off:<plugin>:<chatID>，
+// 保留 chatID 内的冒号并兼容旧的无冒号 key。
+func parseDisabledKey(key string) (name, chatID string, ok bool) {
+	trimmed, ok := strings.CutPrefix(key, "off:")
+	if !ok {
+		return "", "", false
+	}
+	idx := strings.IndexByte(trimmed, ':')
+	if idx <= 0 {
+		return "", "", false
+	}
+	return trimmed[:idx], trimmed[idx+1:], true
+}
+
 func (p *Plugin) set(ctx context.Context, name, chatID string, disabled bool) error {
-	key := "off:" + name + ":" + chatID
+	key := disabledKey(name, chatID)
 	if disabled {
 		if err := p.store.Put(ctx, namespace, key, []byte("1")); err != nil {
 			return err
@@ -369,12 +524,10 @@ func (p *Plugin) load(ctx context.Context) error {
 		return err
 	}
 	for _, item := range items {
-		trimmed := strings.TrimPrefix(item.Key, "off:")
-		idx := strings.LastIndex(trimmed, ":")
-		if idx <= 0 {
+		name, chat, ok := parseDisabledKey(item.Key)
+		if !ok {
 			continue
 		}
-		name, chat := trimmed[:idx], trimmed[idx+1:]
 		if p.off[name] == nil {
 			p.off[name] = make(map[string]bool)
 		}

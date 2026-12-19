@@ -13,10 +13,10 @@
 | `ping` | `/ping` | 连通性检查，回复 `pong` | [`builtin/ping`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/ping) |
 | `help` | `/help [command]` | 按分类列出命令/别名/权限/子命令；同一命令在群聊/私聊重复注册时按 `Prefix+Name` 合并只展示一次（别名/权限等取并集）；`/help <command>` 渲染参数类型、默认值、可选值与示例，回复按 3000 字节分块 | [`builtin/help`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/help) |
 | `about` | `/about` | 版本与运行信息：优先读取 Host 注入的 `plugin.VersionInfo`（发行版本/框架版本/提交/构建时间，与 `--version`/`/healthz`/`/metrics` 同源），缺失时回退 Go 构建信息/dev | [`builtin/about`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/about) |
-| `permission` | `/perm grant\|revoke\|list\|whoami`、`/perm role list\|define\|delete\|assign\|revoke`、`/perm roles`、`/perm code create\|list\|revoke\|redeem` | `plugins.permission`：`owners`/`admins`/`trusted`、自定义 `roles`（list 或 map，含 `name`/`level`/`permissions`）；群主/群管理员只获得会话级 `chat-admin`；角色邀请码与入群验证码（`verifycode`）是两套独立机制 | [`builtin/permission`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/permission) |
+| `permission` | `/perm grant\|revoke\|list\|whoami`、`/perm role list\|define\|delete\|assign\|revoke`、`/perm roles`、`/perm code create\|list\|revoke\|redeem` | `plugins.permission`：`owners`/`admins`/`trusted`、自定义 `roles`（list 或 map，含 `name`/`level`/`permissions`）；群主/群管理员只获得会话级 `chat-admin`；角色邀请码与入群验证码（`verifycode`）是两套独立机制；identity 启用时角色定义降级/删除与角色分配在关联账号间同步生效（删除会清理租户内分配），邀请码兑换写入解析后的主体 | [`builtin/permission`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/permission) |
 | `identity` | `/link`、`/link create\|redeem\|list\|unlink\|erase`、管理员 `/link bind <A> <B>` | opt-in：需 `identity.enabled: true`（节点级 `identity.*` 配置）；`/link` 关联码仅在私聊签发/兑换，默认 10m、单次使用；插件配置 `code_ttl`；详见 [IDENTITY.md](../04-operations/IDENTITY.md) | [`builtin/identity`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/identity) |
 | `admin` | `/admin status\|plugins\|reload\|disable\|enable [plugin]` | 运行期插件管理（需账号级 admin/owner） | [`builtin/admin`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/admin) |
-| `pluginctrl` | `/plugin list\|info\|off\|on\|reload\|unload [name]` | `off/on` 按会话启停，`unload` 账号级停用（等价 `/admin disable`），`reload` 重新 Setup/Activate；`permission`/`admin`/`pluginctrl` 为受保护核心插件，不能被 off/on/unload | [`builtin/pluginctrl`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/pluginctrl) |
+| `pluginctrl` | `/plugin list\|info\|off\|on\|reload\|unload [name]` | `off/on` 按会话启停（含冒号 chat ID 可持久化恢复），`unload` 账号级停用（等价 `/admin disable`），`reload` 重新 Setup/Activate；`permission`/`admin`/`pluginctrl` 为受保护核心插件，不能被 off/on/unload；`unload` 审计 `plugin.unload` 的 `state` 为 `unloaded`（成功）、`failed`（未卸载/失败）或 `unloaded_with_errors`（已停用但 teardown/清理报错），失败不写成功审计 | [`builtin/pluginctrl`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/pluginctrl) |
 
 权限注意：群主/群管理员只获得 **chat-admin**（会话级），可执行 moderation/welcome/filter 等会话命令；
 账号级命令（permission、messagelog、auditlog、ACL、broadcast、jobs、subscription、pluginctl、admin、
@@ -31,10 +31,10 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 |---|---|---|---|
 | `acl` | `/acl deny-user\|allow-user\|remove-user\|deny-chat\|allow-chat\|remove-chat\|clear-allow\|mode\|clear\|stats\|remark\|list [args]`；`deny_users`/`deny_chats`/`allow_chats` | 用户名单支持 `disabled`/`blacklist`/`whitelist` 三种模式；会话黑名单与仅允许会话独立生效；备注、统计、清空与 v1 白名单导入 | [`builtin/acl`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/acl) |
 | `antispam` | `/antispam on\|off\|status`；`limit`/`window`/`reply` | 高频发言检测与提示/拦截 | [`builtin/antispam`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/antispam) |
-| `keywordfilter` | `/filter add\|del\|list\|on\|off [word]`；`words`/`action`（`delete`\|`reply`）/`reply` | 关键词过滤，可撤回或提示 | [`builtin/keywordfilter`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/keywordfilter) |
-| `moderation` | `/mute <user\|@mention> [duration]`、`/kick <user\|@mention> [reason] [--ban]`、`/warn <user\|@mention> [reason]`、`/warnings [user\|@mention]`、`/clean <数量> [用户]`；`default_mute`/`max_mute` | 禁言/踢人/警告/查警告/清屏；警告持久化到 state；`--ban` 追加封禁动作 | [`builtin/moderation`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/moderation) |
+| `keywordfilter` | `/filter add\|del\|list\|on\|off [word]`；`words`/`action`（`delete`\|`reply`）/`reply` | 关键词过滤，可撤回或提示；仅已授权 admin 的 `/filter` 管理命令绕过扫描，非管理员以 `/filter` 开头的消息仍按普通内容扫描过滤 | [`builtin/keywordfilter`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/keywordfilter) |
+| `moderation` | `/mute <user\|@mention> [duration]`、`/kick <user\|@mention> [reason] [--ban]`、`/warn <user\|@mention> [reason]`、`/warnings [user\|@mention]`、`/clean <数量> [用户]`；`default_mute`/`max_mute` | 禁言/踢人/警告/查警告/清屏；警告持久化到 state；`--ban` 追加封禁动作；`/clean` 同时识别 `Caps.Mentions` 与 mention 段，无法解析的 mention 返回明确错误而不是按全体撤回 | [`builtin/moderation`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/moderation) |
 | `verifycode` | `/verify on\|off\|status`；`enabled`/`timeout`/`max_attempts`/`action`（`mute`\|`kick`\|`none`）/`mute_duration` | 入群验证码（只验证“是不是新人本人”，不授予角色；角色邀请码用 `/perm code`） | [`builtin/verifycode`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/verifycode) |
-| `ratelimit` | `/rl status\|bans\|unban\|reset\|limit\|stats`；`per_minute`/`per_command`/`ban_after`/`ban_duration`/`warn`/`purge_interval` | 按用户/会话/命令的 1 分钟滑动窗口限速、自动封禁与持久化；`/rl` 本身始终放行（仍需 admin） | [`builtin/ratelimit`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/ratelimit) |
+| `ratelimit` | `/rl status\|bans\|unban\|reset\|limit\|stats`；`per_minute`/`per_command`/`ban_after`/`ban_duration`/`warn`/`purge_interval` | 按用户/会话/命令的 1 分钟滑动窗口限速、自动封禁与持久化；仅已授权 admin 的 `/rl`/`/ratelimit` 管理命令绕过限速与封禁，非管理员使用该前缀仍计数/拦截/封禁；封禁/解封先持久化再更新内存顺序执行 | [`builtin/ratelimit`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/ratelimit) |
 
 ## 自动化
 
@@ -47,8 +47,8 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 | `subscription` | `/sub list\|check [name]`；`feeds[]`（`name`/`url`/`chat_id`/`group`/`interval`/`initial`） | 定时拉取 HTTP 源，内容变化时推送到会话 | [`builtin/subscription`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/subscription) |
 | `remind` | `/remind <duration> <text>`、`/remind list`、`/remind del <id>` | 持久化一次性提醒（scheduler + Emitter） | [`builtin/remind`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/remind) |
 | `jobs` | `/job list\|status <id>\|run <id>\|cancel <id>\|history <id>`；`jobs: {}` | 账号级 scheduler 与 `job.Manager` 检查/运维（cron、重试、链式、持久化状态/历史、错过策略、cluster-singleton fencing；#431） | [`builtin/jobs`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/jobs) |
-| `stats` | `/stats`；`stats: {}` | 消息量日计数统计（每 30s 持久化） | [`builtin/stats`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/stats) |
-| `workflow` | `/workflow status\|report`；`version`/`dry_run`/`priority`/`dead_letter`/`limits`/`secrets`/`machines`/`exposed_commands`/`rules` | 声明式工作流规则引擎（#440）：event/command/timer/connector 触发器 + platform/chat/user/role/permission/state/time/rate/text/expression 条件 + reply/send/command/fsm/ai/http/state/egress 动作；白名单确定性模板/表达式、路径化严格校验、逐规则超时/动作预算/并发/递归护栏、审计与 Prometheus 指标、有界死信诊断、原子热重载与停用清理；`dry_run`/离线回放无副作用输出计划与状态差异；#586 校验 machine 声明（name/initial/states/可选 transitions）与 fsm 动作 machine/state/transition 引用（模板 state 运行期按声明集合/迁移校验）；#611 command 动作参数经显式 `--` 与双引号转义精确保留为位置参数、不注入 flag；详见 [WORKFLOW.md](../04-operations/WORKFLOW.md) | [`builtin/workflow`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/workflow) |
+
+
 
 ## 记录与运维
 

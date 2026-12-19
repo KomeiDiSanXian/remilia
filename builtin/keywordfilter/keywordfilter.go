@@ -109,11 +109,11 @@ func keywordBlocked(c *engine.Context) bool {
 	return blocked
 }
 
-// isManageCommand 报告事件是否为本插件的 /filter 管理命令。
+// isManageCommand 报告文本是否具有 /filter 管理命令形状。
 //
-// 管理命令必须绕过禁用词匹配，避免禁用词命中命令文本后经 gate matcher
-// 阻断管理操作（例如 /filter del <word> 或 /filter off 自锁）。
-func isManageCommand(ev event.Event, text string) bool {
+// 仅检查命令名；是否由已授权管理员发送由 Plugin.isAuthorizedManageCommand
+// 判定。非管理员的 /filter ... 消息不能绕过禁用词扫描（#548）。
+func isManageCommand(_ event.Event, text string) bool {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "/") {
 		return false
@@ -121,17 +121,28 @@ func isManageCommand(ev event.Event, text string) bool {
 	return strings.EqualFold(event.CommandFromContent(trimmed), "filter")
 }
 
+// isAuthorizedManageCommand 报告发送者是否为有权执行 /filter 的管理员。
+//
+// 只有管理员的管理命令绕过禁用词匹配，避免禁用词命中命令文本后经 gate
+// matcher 阻断管理操作（例如 /filter del <word> 或 /filter off 自锁）。
+// 判权失败或无 Authorizer 时 fail closed，仍按普通消息扫描（#548）。
+func (p *Plugin) isAuthorizedManageCommand(c *engine.Context, text string) bool {
+	if !isManageCommand(c.Event(), text) {
+		return false
+	}
+	return p.engine != nil && p.engine.Authorize(c.Context(), c.Event(), "admin")
+}
+
 func (p *Plugin) filter(c *engine.Context) error {
-	p.mu.RLock()
-	enabled, action, reply := p.enabled, p.action, p.reply
-	hit := ""
 	text := event.Content(c.Event())
 	// 管理命令本身不能被禁用词命中：否则 /filter del <word>、/filter off 等
 	// 会先被 filter matcher 标记 blocked 并在 gate 处阻断，导致无法管理。
-	if isManageCommand(c.Event(), text) {
-		p.mu.RUnlock()
+	if p.isAuthorizedManageCommand(c, text) {
 		return nil
 	}
+	p.mu.RLock()
+	enabled, action, reply := p.enabled, p.action, p.reply
+	hit := ""
 	for word := range p.words {
 		if strings.Contains(text, word) {
 			hit = word
