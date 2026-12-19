@@ -251,7 +251,7 @@ PY
 - **重启/故障切换**：进程重启或 lease failover 后，新 owner 从同一账号作用域 state 加载游标/Seen/错误状态继续轮询；同一 feed 条目不会重复投递（Seen 命中）。若在 `Ack` 后、`CommitCursor` 前崩溃，重启会重拉条目并得到相同 Receipt，由 spool 去重吸收——这是文档化的 at-least-once 重复窗口。
 - **Seen 有界**：`seen` 仅保留最近 `max_seen` 个身份（FIFO 淘汰最旧值），状态增长有界；被淘汰的旧条目若仍出现在 feed 中可能再次生成事件（Receipt 相同，spool 仍会按 Receipt 去重），需要更长去重窗口时调大 `max_seen` / `max_items` 或让 feed 使用稳定 ETag/分页。
 - **失败与退避**：HTTP 非 2xx、超时/网络错误、响应超限、XML 解析失败或状态读写失败都会记录持久 `last_error`/`last_error_at`/`consecutive_failures`/`backoff_until`；`Recv` 按 `backoff_initial * 2^(n-1)`（上限 `backoff_max`）等待重试，429/503 的 `Retry-After` 会延长等待（仍受 `backoff_max` 上限约束）；成功后清零并更新 `last_success`。`context` 取消/连接器关闭会立即中止在途请求或退避等待，不会把正常取消记为上游错误。
-- 响应体总是被关闭；跨主机重定向默认拒绝，URL 不允许内嵌 `user:pass@`，`headers` 不允许自行设置条件头 `If-None-Match`/`If-Modified-Since`。
+- 响应体总是被关闭；默认客户端对每一跳重定向重新执行端点准入（仅 HTTPS 或回环 HTTP），拒绝跨主机/跨端口/切换 scheme（含 HTTPS→HTTP 降级）并最多跟随 10 跳；拒绝前清除请求头，`Authorization`/`secret_header` 与自定义秘密头不会转发到不同源或明文目标；注入的 `HTTPClient` 保留调用方自身策略。URL 不允许内嵌 `user:pass@`，`headers` 不允许自行设置条件头 `If-None-Match`/`If-Modified-Since`。
 
 ## 6. 事件映射模板
 

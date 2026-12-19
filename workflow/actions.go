@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/httpguard"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -35,7 +37,81 @@ func (x *Executor) httpClient() *http.Client {
 			return client
 		}
 	}
-	return http.DefaultClient
+	if x != nil && x.defaultHTTP != nil {
+		return x.defaultHTTP
+	}
+	return newDefaultWorkflowHTTPClient()
+}
+
+// newDefaultWorkflowHTTPClient 构造未注入 plugin.ServiceHTTPClient 时使用的默认
+// 客户端：有界超时，并对每一跳重定向重新执行 parseHTTPURL 端点策略与同源限制。
+// 调用方注入的 HTTPClient 保持原样，其重定向策略由调用方负责。
+func newDefaultWorkflowHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       HardMaxRuleTimeout,
+		CheckRedirect: checkWorkflowRedirect,
+	}
+}
+
+// checkWorkflowRedirect 校验每一跳重定向：必须先通过 parseHTTPURL（仅 HTTPS
+// 或回环 HTTP、禁止 userinfo/非 http(s)），且只允许与初始/上一跳同源
+// （scheme/host/有效端口一致，拒绝 HTTPS→HTTP 降级与跨源跳转）。
+// 任何拒绝都会先清空请求头，确保 secret:// 解析值与自定义头不会跨源或明文转发。
+func checkWorkflowRedirect(req *http.Request, via []*http.Request) error {
+	reject := func(err error) error {
+		httpguard.ClearRequestHeaders(req)
+		return err
+	}
+	if req == nil || req.URL == nil {
+		return reject(fmt.Errorf("%w: invalid redirect", errUnsafeURL))
+	}
+	if len(via) >= httpguard.MaxRedirects {
+		return reject(fmt.Errorf("%w: too many redirects", errUnsafeURL))
+	}
+	if _, err := parseHTTPURL(req.URL.String()); err != nil {
+		return reject(err)
+	}
+	checkOrigin := func(from *url.URL) error {
+		if from == nil {
+			return nil
+		}
+		if httpguard.IsHTTPSDowngrade(from, req.URL) {
+			return fmt.Errorf("%w: https downgrade redirect rejected", errUnsafeURL)
+		}
+		if !httpguard.SameOrigin(from, req.URL) {
+			return fmt.Errorf("%w: cross-origin redirect rejected", errUnsafeURL)
+		}
+		return nil
+	}
+	if len(via) > 0 {
+		if first := via[0]; first != nil {
+			if err := checkOrigin(first.URL); err != nil {
+				return reject(err)
+			}
+		}
+		if last := via[len(via)-1]; last != nil {
+			if err := checkOrigin(last.URL); err != nil {
+				return reject(err)
+			}
+		}
+	}
+	return nil
+}
+
+// sanitizeWorkflowHTTPError 去除默认重定向策略错误外层的 *url.Error URL 包装，
+// 避免重定向 Location 中的查询参数或临时凭据进入审计/日志/错误文本。
+func sanitizeWorkflowHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, errUnsafeURL) {
+		return err
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
+	}
+	return err
 }
 
 // doAction 执行一个真实动作；失败返回状态与错误（调用方负责审计/指标/死信）。
@@ -397,7 +473,7 @@ func (x *Executor) doHTTPAction(ctx context.Context, comp *compiledDocument, cr 
 		if actionCtx.Err() != nil && ctx.Err() == nil {
 			status = "timeout"
 		}
-		return status, err
+		return status, sanitizeWorkflowHTTPError(err)
 	}
 	defer resp.Body.Close()
 	limited := io.LimitReader(resp.Body, int64(comp.doc.Limits.MaxHTTPBodyBytes)+1)

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/internal/httpguard"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
@@ -300,6 +301,69 @@ type VaultProvider struct {
 	client     *http.Client
 }
 
+// errVaultRedirect 标记默认客户端的重定向策略拒绝；对调用方只暴露固定错误文本，
+// 不保留目标 URL 或 Location 中的任何内容，避免凭据/查询参数进入错误链。
+var errVaultRedirect = errors.New("secret: vault redirect rejected")
+
+// newDefaultVaultHTTPClient 构造默认客户端：端点策略为 HTTPS 或显式回环 HTTP，
+// 重定向只允许停留在同源地址（scheme/host/有效端口一致），并限制跳数。
+// 调用方注入的 *http.Client 保持原样，由调用方自行负责其重定向策略。
+func newDefaultVaultHTTPClient() *http.Client {
+	return &http.Client{CheckRedirect: checkVaultRedirect}
+}
+
+func checkVaultRedirect(req *http.Request, via []*http.Request) error {
+	reject := func(reason string) error {
+		httpguard.ClearRequestHeaders(req)
+		return fmt.Errorf("%w: %s", errVaultRedirect, reason)
+	}
+	if req == nil || req.URL == nil {
+		return reject("invalid target")
+	}
+	if len(via) >= httpguard.MaxRedirects {
+		return reject("too many redirects")
+	}
+	// 每一跳都重新执行与 VaultConfig.URL 相同的端点准入（HTTPS 或回环 HTTP）。
+	if err := validateProviderURL(req.URL.String()); err != nil {
+		return reject("unsafe target")
+	}
+	if len(via) > 0 {
+		if first := via[0]; first != nil && first.URL != nil {
+			if httpguard.IsHTTPSDowngrade(first.URL, req.URL) {
+				return reject("https downgrade refused")
+			}
+			if !httpguard.SameOrigin(first.URL, req.URL) {
+				return reject("cross-origin redirect refused")
+			}
+		}
+		if last := via[len(via)-1]; last != nil && last.URL != nil {
+			if httpguard.IsHTTPSDowngrade(last.URL, req.URL) {
+				return reject("https downgrade refused")
+			}
+			if !httpguard.SameOrigin(last.URL, req.URL) {
+				return reject("cross-origin redirect refused")
+			}
+		}
+	}
+	return nil
+}
+
+// withVaultCallTimeout 在调用方未提供 deadline 时施加默认超时；Resolver 注入的
+// 配置超时（含最大 30s）继续生效。取消语义由父 context 传播。
+func withVaultCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, DefaultTimeout)
+}
+
+func vaultRedirectCause(err error) bool {
+	return errors.Is(err, errVaultRedirect)
+}
+
 // NewVaultProvider 构造外部 HTTP provider。
 func NewVaultProvider(cfg VaultConfig, client *http.Client) (*VaultProvider, error) {
 	maxBytes, err := positiveBytesLimit(cfg.MaxBytes)
@@ -317,7 +381,7 @@ func NewVaultProvider(cfg VaultConfig, client *http.Client) (*VaultProvider, err
 		return nil, fmt.Errorf("%w: providers.vault.health_path must start with '/'", ErrInvalidProviderConfig)
 	}
 	if client == nil {
-		client = &http.Client{}
+		client = newDefaultVaultHTTPClient()
 	}
 	return &VaultProvider{
 		baseURL:    base,
@@ -345,6 +409,8 @@ func (p *VaultProvider) Resolve(ctx context.Context, req Request) (Value, error)
 	if err := ctx.Err(); err != nil {
 		return Value{}, classifyCause("vault", req, err)
 	}
+	ctx, cancelCall := withVaultCallTimeout(ctx)
+	defer cancelCall()
 	endpoint := p.baseURL + "/" + req.Name
 	if req.Version != "" {
 		endpoint += "?version=" + url.QueryEscape(req.Version)
@@ -359,6 +425,12 @@ func (p *VaultProvider) Resolve(ctx context.Context, req Request) (Value, error)
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if vaultRedirectCause(err) {
+			return Value{}, providerError("vault", req, ErrUnavailable, "redirect rejected", nil)
+		}
 		return Value{}, classifyCause("vault", req, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -470,6 +542,8 @@ func (p *VaultProvider) Check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return classifyCause("vault", Request{}, err)
 	}
+	ctx, cancelCall := withVaultCallTimeout(ctx)
+	defer cancelCall()
 	endpoint := p.baseURL + p.healthPath
 	if p.healthPath == "" {
 		endpoint = p.baseURL
@@ -483,6 +557,12 @@ func (p *VaultProvider) Check(ctx context.Context) error {
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if vaultRedirectCause(err) {
+			return providerError("vault", Request{}, ErrUnavailable, "redirect rejected", nil)
+		}
 		return classifyCause("vault", Request{}, err)
 	}
 	defer func() { _ = resp.Body.Close() }()

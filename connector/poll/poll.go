@@ -29,6 +29,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/httpguard"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -378,17 +379,57 @@ func newDefaultClient() *http.Client {
 		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("poll: too many redirects")
-			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-				return errors.New("poll: cross-host redirect refused")
-			}
-			return nil
-		},
+		Transport:     transport,
+		CheckRedirect: checkPollRedirect,
 	}
+}
+
+// checkPollRedirect 对每一跳重定向执行端点准入：只允许 http/https，明文 http
+// 仅限回环地址；scheme/host/有效端口任一变化（含 HTTPS→HTTP 降级）均拒绝，
+// 并在拒绝前清空请求头，避免 Authorization/secret_header/自定义秘密头被转发。
+func checkPollRedirect(req *http.Request, via []*http.Request) error {
+	reject := func(message string) error {
+		httpguard.ClearRequestHeaders(req)
+		return errors.New(message)
+	}
+	if req == nil || req.URL == nil {
+		return reject("poll: invalid redirect url")
+	}
+	if len(via) >= httpguard.MaxRedirects {
+		return reject("poll: too many redirects")
+	}
+	u := req.URL
+	if u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return reject("poll: invalid redirect url")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+	default:
+		return reject("poll: unsupported redirect scheme")
+	}
+	if len(via) > 0 {
+		if first := via[0]; first != nil && first.URL != nil {
+			if httpguard.IsHTTPSDowngrade(first.URL, u) {
+				return reject("poll: https downgrade redirect refused")
+			}
+			if !httpguard.SameOrigin(first.URL, u) {
+				return reject("poll: cross-host redirect refused")
+			}
+		}
+		if last := via[len(via)-1]; last != nil && last.URL != nil {
+			if httpguard.IsHTTPSDowngrade(last.URL, u) {
+				return reject("poll: https downgrade redirect refused")
+			}
+			if !httpguard.SameOrigin(last.URL, u) {
+				return reject("poll: cross-host redirect refused")
+			}
+		}
+	}
+	if strings.EqualFold(u.Scheme, "http") && !httpguard.IsLoopbackHost(u.Hostname()) {
+		return reject("poll: non-loopback http redirect refused")
+	}
+	return nil
 }
 
 // Name 实现 connector.Source。

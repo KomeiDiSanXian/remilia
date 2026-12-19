@@ -269,11 +269,12 @@ type testHarness struct {
 }
 
 type harnessOptions struct {
-	config     map[string]any
-	clock      *clock.Virtual
-	offline    bool
-	authorizer *stubAuthorizer
-	start      time.Time
+	config         map[string]any
+	clock          *clock.Virtual
+	offline        bool
+	authorizer     *stubAuthorizer
+	start          time.Time
+	omitHTTPClient bool
 }
 
 func newHarness(t *testing.T, opts harnessOptions) *testHarness {
@@ -358,7 +359,9 @@ func newHarness(t *testing.T, opts harnessOptions) *testHarness {
 	services := map[string]any{
 		coreworkflow.ServiceAIService: ai,
 		coreworkflow.ServiceEgress:    egress,
-		plugin.ServiceHTTPClient:      httpFake,
+	}
+	if !opts.omitHTTPClient {
+		services[plugin.ServiceHTTPClient] = httpFake
 	}
 	if opts.offline {
 		services[plugin.ServiceOffline] = true

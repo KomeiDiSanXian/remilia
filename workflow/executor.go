@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -26,6 +25,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/httpguard"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
@@ -161,6 +161,7 @@ type Executor struct {
 	rate        *rateTracker
 	dryRate     *rateTracker
 	now         func() time.Time
+	defaultHTTP *http.Client
 
 	claimsMu sync.Mutex
 	claims   map[string]time.Time
@@ -212,6 +213,7 @@ func NewExecutor(cfg ExecutorConfig) *Executor {
 		now:         cfg.Clock.Now,
 		claims:      make(map[string]time.Time),
 		deadLimit:   DefaultLimits().DeadLetterLimit,
+		defaultHTTP: newDefaultWorkflowHTTPClient(),
 	}
 	if x.storeSwitch == nil {
 		x.storeSwitch = NewSwitchStore(cfg.Store)
@@ -1564,11 +1566,8 @@ func parseHTTPURL(raw string) (string, error) {
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
-		host := u.Hostname()
-		if !strings.EqualFold(host, "localhost") {
-			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-				return "", fmt.Errorf("%w: http is only allowed for loopback hosts", errUnsafeURL)
-			}
+		if !httpguard.IsLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("%w: http is only allowed for loopback hosts", errUnsafeURL)
 		}
 	default:
 		return "", fmt.Errorf("%w: unsupported url scheme", errUnsafeURL)
