@@ -394,7 +394,10 @@ func (p *Plugin) handleClean(c *engine.Context) error {
 		requested = maxClean
 		capped = true
 	}
-	target := cleanTarget(c, args[1:])
+	target, err := cleanTarget(c, args[1:])
+	if err != nil {
+		return reply(c, err.Error())
+	}
 	tracked := p.recentMessages(c.Event().Chat.ID)
 	if len(tracked) == 0 {
 		return reply(c, "暂无可撤回消息：我只记录最近收到的群消息，无法撤回更早的历史消息。")
@@ -518,21 +521,44 @@ func isModerationCommand(content string) bool {
 }
 
 // cleanTarget 返回 /clean 的可选用户过滤条件。
-func cleanTarget(c *engine.Context, rest []string) string {
-	for _, m := range c.Event().Caps.Mentions {
+//
+// #600：必须与 targetOf 一样使用 mentionCandidates（Caps.Mentions 优先，
+// 缺失时回退到 mention 段），否则仅含 mention 段的事件会丢失目标并退化成
+// “所有用户”，误删其他成员的消息。显式 mention 存在但没有任何可用 ID 时
+// 返回错误而不是静默按全体处理。
+func cleanTarget(c *engine.Context, rest []string) (string, error) {
+	ev := c.Event()
+	mentions := mentionCandidates(ev)
+	for _, m := range mentions {
 		if m.ID == "" || m.IsSelf {
 			continue
 		}
-		return m.ID
+		return m.ID, nil
 	}
-	if len(rest) == 0 {
-		return ""
+	if len(rest) > 0 {
+		target := normalizeTarget(rest[0])
+		if target != "" && !isSelfMention(mentions, target) {
+			return target, nil
+		}
+		return "", errors.New("无法解析目标成员：请使用有效的用户 ID 或 @成员。")
 	}
-	target := normalizeTarget(rest[0])
-	if target == "" || isSelfMention(c.Event().Caps.Mentions, target) {
-		return ""
+	if hasExplicitMention(ev) {
+		return "", errors.New("无法解析目标成员：请使用有效的用户 ID 或 @成员。")
 	}
-	return target
+	return "", nil
+}
+
+// hasExplicitMention 报告事件是否携带了任何 mention（即使缺少可用 ID）。
+func hasExplicitMention(ev event.Event) bool {
+	if len(ev.Caps.Mentions) > 0 {
+		return true
+	}
+	for _, seg := range ev.Segments {
+		if seg.Type == event.SegmentMention {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Plugin) addWarning(ctx context.Context, chatID, user, operator, reason string) (int, error) {

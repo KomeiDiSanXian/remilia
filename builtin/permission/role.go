@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -335,6 +336,7 @@ func uniqueStrings(in []string) []string {
 
 // ListRoles 返回内置角色与自定义角色（按名称排序）。
 func (p *Plugin) ListRoles() []Role {
+	p.refreshAllKnownRoles(context.Background())
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	out := builtinRoleList()
@@ -347,6 +349,7 @@ func (p *Plugin) ListRoles() []Role {
 
 // RoleLevel 返回角色的等级；角色未定义时返回 false。
 func (p *Plugin) RoleLevel(name string) (int, bool) {
+	p.refreshRole(context.Background(), name)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	role, ok := p.roleLocked(name)
@@ -450,7 +453,9 @@ func (p *Plugin) DefineRoleChecked(ctx context.Context, actor string, role Role)
 }
 
 // defineRole 先持久化再发布到内存（#357）：写入失败时内存角色表保持不变。
+// persistMu 串行化共享角色定义的写入与跨账号刷新/删除（#598）。
 func (p *Plugin) defineRole(ctx context.Context, role Role) error {
+	defer p.lockPersist()()
 	if err := p.saveRole(ctx, role); err != nil {
 		return err
 	}
@@ -459,6 +464,12 @@ func (p *Plugin) defineRole(ctx context.Context, role Role) error {
 		p.roles = make(map[string]Role)
 	}
 	p.roles[role.Name] = role
+	if p.subjectStore != nil {
+		if p.sharedRoles == nil {
+			p.sharedRoles = make(map[string]bool)
+		}
+		p.sharedRoles[role.Name] = true
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -472,6 +483,7 @@ func (p *Plugin) DeleteRole(ctx context.Context, name string) error {
 	}
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	p.refreshRole(ctx, name)
 	return p.deleteRole(ctx, name)
 }
 
@@ -482,6 +494,7 @@ func (p *Plugin) DeleteRoleChecked(ctx context.Context, actor, name string) erro
 	}
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	p.refreshRole(ctx, name)
 	role, err := p.checkManagedRole(actor, name)
 	if err != nil {
 		return err
@@ -492,43 +505,152 @@ func (p *Plugin) DeleteRoleChecked(ctx context.Context, actor, name string) erro
 	return p.deleteRole(ctx, name)
 }
 
+// deleteRole 删除共享/本地角色定义，并清理租户内所有持有该角色的分配。
+//
+// #598：不仅清理本账号 p.userRoles 中已知的用户，还扫描租户共享存储的
+// roles:<subject> 分配（包括尚未在本账号缓存的主体），确保关联账号不会继续
+// 持有已删除角色。先删定义（失败时保留原状态/尽量回滚本地副本），随后立即
+// 从内存移除定义并写回受影响用户的分配；任何存储失败都返回错误且不保留旧
+// 角色权限（fail closed）。
 func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 	defer p.lockPersist()()
 	p.mu.Lock()
-	if _, ok := p.roles[name]; !ok {
+	role, ok := p.roles[name]
+	if !ok {
 		p.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrRoleNotFound, name)
 	}
-	delete(p.roles, name)
-	users := make([]string, 0)
+	localHolders := make(map[string][]string)
 	for user, set := range p.userRoles {
-		if !set[name] {
+		if set[name] {
+			localHolders[user] = sortedKeys(set)
+		}
+	}
+	p.mu.Unlock()
+
+	roleRaw, err := jsonx.Marshal(role)
+	if err != nil {
+		return err
+	}
+
+	// 收集租户共享存储中所有持有该角色的主体及分配。
+	sharedHolders := make(map[string][]string)
+	if p.subjectStore != nil {
+		items, err := p.subjectStore.List(ctx, namespace, rolesKeyPrefix, 0)
+		if err != nil {
+			return fmt.Errorf("permission: list shared role assignments: %w", err)
+		}
+		for _, item := range items {
+			user := strings.TrimPrefix(item.Key, rolesKeyPrefix)
+			if user == "" || !identity.IsUserID(user) {
+				continue
+			}
+			var names []string
+			if jsonx.Unmarshal(item.Value, &names) != nil {
+				continue
+			}
+			sharedHolders[user] = names
+		}
+	}
+
+	updates := make(map[string][]string)
+	for user, names := range sharedHolders {
+		if roleNameInList(names, name) {
+			updates[user] = removeRoleFromList(names, name)
+		}
+	}
+	for user, names := range localHolders {
+		if p.subjectStore != nil && identity.IsUserID(user) {
+			// 主体分配持久化在共享存储：若共享列表已包含该角色则已加入
+			// updates；若共享无此角色则仅清理本地内存缓存，不覆盖共享数据。
+			continue
+		}
+		updates[user] = removeRoleFromList(names, name)
+	}
+
+	// 先删本地副本，再删共享权威副本；共享删除失败时尽量回滚本地副本，
+	// 保持角色仍可用且内存一致。
+	if p.store != nil {
+		if err := p.store.Delete(ctx, namespace, roleKeyPrefix+name); err != nil && !errors.Is(err, state.ErrNotFound) {
+			return fmt.Errorf("permission: delete role %q: %w", name, err)
+		}
+	}
+	if p.subjectStore != nil {
+		if err := p.subjectStore.Delete(ctx, namespace, roleKeyPrefix+name); err != nil && !errors.Is(err, state.ErrNotFound) {
+			if p.store != nil {
+				if restoreErr := p.store.Put(ctx, namespace, roleKeyPrefix+name, roleRaw); restoreErr != nil {
+					p.removeRoleFromMemory(name)
+					return errors.Join(
+						fmt.Errorf("permission: delete shared role %q: %w", name, err),
+						fmt.Errorf("permission: restore local role %q: %w", name, restoreErr),
+					)
+				}
+			}
+			return fmt.Errorf("permission: delete shared role %q: %w", name, err)
+		}
+	}
+
+	// 定义已从持久化删除：立即从本账号内存移除，避免任何并发授权继续使用。
+	p.removeRoleFromMemory(name)
+
+	var errs []error
+	for user, names := range updates {
+		if err := p.persistUserRoles(ctx, user, names); err != nil {
+			errs = append(errs, fmt.Errorf("permission: update roles for %q: %w", user, err))
+		}
+	}
+	// 持久化结果无论是否全部成功都先清理内存缓存，保证 fail closed；持久化
+	// 失败会通过返回值显式暴露，重启/重试前也不会继续授予已删除角色。
+	p.mu.Lock()
+	if p.userRoles == nil {
+		p.userRoles = make(map[string]map[string]bool)
+	}
+	for user, names := range updates {
+		if len(names) == 0 {
+			delete(p.userRoles, user)
+			continue
+		}
+		set := make(map[string]bool, len(names))
+		for _, name := range names {
+			if name != "" {
+				set[name] = true
+			}
+		}
+		p.userRoles[user] = set
+	}
+	for user := range localHolders {
+		set := p.userRoles[user]
+		if set == nil {
 			continue
 		}
 		delete(set, name)
 		if len(set) == 0 {
 			delete(p.userRoles, user)
 		}
-		users = append(users, user)
 	}
 	p.mu.Unlock()
+	return errors.Join(errs...)
+}
 
-	if p.store != nil {
-		if err := p.store.Delete(ctx, namespace, roleKeyPrefix+name); err != nil && !errors.Is(err, state.ErrNotFound) {
-			return err
+func (p *Plugin) removeRoleFromMemory(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.roles, name)
+	delete(p.sharedRoles, name)
+}
+
+func roleNameInList(names []string, target string) bool {
+	return slices.Contains(names, target)
+}
+
+func removeRoleFromList(names []string, target string) []string {
+	set := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name != "" && name != target {
+			set[name] = true
 		}
 	}
-	if p.subjectStore != nil {
-		if err := p.subjectStore.Delete(ctx, namespace, roleKeyPrefix+name); err != nil && !errors.Is(err, state.ErrNotFound) {
-			return err
-		}
-	}
-	for _, user := range users {
-		if err := p.saveUserRoles(ctx, user); err != nil {
-			return err
-		}
-	}
-	return nil
+	return sortedKeys(set)
 }
 
 // AssignRole 给用户分配角色并持久化。
@@ -537,6 +659,7 @@ func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 func (p *Plugin) AssignRole(ctx context.Context, userID, roleName string) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	p.refreshRole(ctx, roleName)
 	return p.assignRole(ctx, userID, roleName)
 }
 
@@ -549,6 +672,7 @@ func (p *Plugin) AssignRole(ctx context.Context, userID, roleName string) error 
 func (p *Plugin) AssignRoleChecked(ctx context.Context, actor, target, roleName string) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	p.refreshRole(ctx, roleName)
 	role, err := p.checkAssignableRole(actor, target, roleName)
 	if err != nil {
 		return err
@@ -656,6 +780,7 @@ func (p *Plugin) roleLocked(name string) (Role, bool) {
 }
 
 func (p *Plugin) lookupRole(name string) (Role, bool) {
+	p.refreshRole(context.Background(), name)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.roleLocked(name)
@@ -772,34 +897,42 @@ func (p *Plugin) canManagePermissionLocked(actor, permission string) bool {
 }
 
 func (p *Plugin) saveRole(ctx context.Context, role Role) error {
-	if p.store == nil {
+	if p.store == nil && p.subjectStore == nil {
 		return nil
 	}
 	raw, err := jsonx.Marshal(role)
 	if err != nil {
 		return err
 	}
+	if p.store == nil {
+		return p.subjectStore.Put(ctx, namespace, roleKeyPrefix+role.Name, raw)
+	}
+	old, oldErr := p.store.Get(ctx, namespace, roleKeyPrefix+role.Name)
+	hadOld := oldErr == nil
+	if oldErr != nil && !errors.Is(oldErr, state.ErrNotFound) {
+		return oldErr
+	}
 	// 本地副本保证关闭 identity 后自定义角色仍可加载；共享副本让同租户
-	// 其他账号实例看到同一份定义。
+	// 其他账号实例看到同一份定义（#598）。共享写入失败时回滚本地副本，
+	// 避免定义只在单账号持久化造成跨账号不一致。
 	if err := p.store.Put(ctx, namespace, roleKeyPrefix+role.Name, raw); err != nil {
 		return err
 	}
 	if p.subjectStore != nil {
 		if err := p.subjectStore.Put(ctx, namespace, roleKeyPrefix+role.Name, raw); err != nil {
+			var restoreErr error
+			if hadOld {
+				restoreErr = p.store.Put(ctx, namespace, roleKeyPrefix+role.Name, old)
+			} else {
+				restoreErr = p.store.Delete(ctx, namespace, roleKeyPrefix+role.Name)
+			}
+			if restoreErr != nil {
+				return errors.Join(err, fmt.Errorf("permission: restore local role %q: %w", role.Name, restoreErr))
+			}
 			return err
 		}
 	}
 	return nil
-}
-
-func (p *Plugin) saveUserRoles(ctx context.Context, userID string) error {
-	if p.store == nil {
-		return nil
-	}
-	p.mu.RLock()
-	names := sortedKeys(p.userRoles[userID])
-	p.mu.RUnlock()
-	return p.persistUserRoles(ctx, userID, names)
 }
 
 // persistUserRoles 写入一份已排序的角色名集合；空集合删除持久化键（#357）。
