@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -274,5 +275,108 @@ func TestExecutorTimerEventDeterministicAndScoped(t *testing.T) {
 	}
 	if _, err := exec.NewTimerEvent("missing", at); err == nil {
 		t.Fatal("unknown timer rule accepted")
+	}
+}
+
+// 回归 #541：多条规则在同一次 dry-run 中写入同一个 key 时，每条规则的计划
+// 差异必须精确描述自己这次写入；Delete/Put 循环、重复写同值与后续事件都不得
+// 改写更早的计划快照，最终聚合差异仍按 key 保留。
+func TestExecutorDryRunPerRuleSameKeyDeletePutAndRepeatedDiffs541(t *testing.T) {
+	stateAction := func(op, key, value string) map[string]any {
+		action := map[string]any{"type": "state", "op": op, "scope": "chat", "key": key}
+		if value != "" {
+			action["value"] = value
+		}
+		return action
+	}
+	doc := executorDoc(t, map[string]any{
+		"version": 1,
+		"dry_run": true,
+		"rules": []any{
+			map[string]any{
+				"id": "r1-set", "priority": 1, "trigger": map[string]any{"type": "event", "kinds": []any{"group_message"}},
+				"actions": []any{stateAction("set", "shared", "one")},
+			},
+			map[string]any{
+				"id": "r2-update", "priority": 2, "trigger": map[string]any{"type": "event", "kinds": []any{"group_message"}},
+				"actions": []any{stateAction("set", "shared", "two")},
+			},
+			map[string]any{
+				"id": "r3-delete", "priority": 3, "trigger": map[string]any{"type": "event", "kinds": []any{"group_message"}},
+				"actions": []any{stateAction("delete", "shared", "")},
+			},
+			map[string]any{
+				"id": "r4-recreate", "priority": 4, "trigger": map[string]any{"type": "event", "kinds": []any{"group_message"}},
+				"actions": []any{stateAction("set", "shared", "three")},
+			},
+			map[string]any{
+				"id": "r5-repeat", "priority": 5, "trigger": map[string]any{"type": "event", "kinds": []any{"group_message"}},
+				"actions": []any{stateAction("set", "shared", "three")},
+			},
+		},
+	})
+	emit := &testEmitter{}
+	exec := newCoreExecutor(t, doc, emit)
+	account := identity.AccountRef{Tenant: "default", Platform: "onebot", Account: "10001"}
+	key := StateKey("chat", account, "12345", "shared")
+
+	if err := exec.ExecuteEvent(engine.NewContext(context.Background(), executorEvent(event.KindGroupMessage, "hi", "same-key-1"), emit)); err != nil {
+		t.Fatalf("first ExecuteEvent: %v", err)
+	}
+	report := exec.Report()
+	if len(report.Plans) != 5 {
+		t.Fatalf("plans = %d, want 5: %+v", len(report.Plans), report.Plans)
+	}
+	wantRules := []string{"r1-set", "r2-update", "r3-delete", "r4-recreate", "r5-repeat"}
+	wantDiffs := [][]StateDiff{
+		{{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "", After: "one"}},
+		{{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "one", After: "two"}},
+		{{Namespace: DefaultNamespace, Key: key, Op: "delete", Before: "two", After: ""}},
+		{{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "", After: "three"}},
+		{{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "three", After: "three"}},
+	}
+	for i, ruleID := range wantRules {
+		if report.Plans[i].RuleID != ruleID {
+			t.Fatalf("plan[%d].RuleID = %q, want %q", i, report.Plans[i].RuleID, ruleID)
+		}
+		assertPreviewStateDiffs541(t, "plan "+ruleID, report.Plans[i].Diffs, wantDiffs[i]...)
+	}
+	firstPlanDiffs := append([]StateDiff(nil), report.Plans[0].Diffs...)
+	assertPreviewStateDiffs541(t, "preview aggregate", exec.PreviewStore().Diffs(),
+		StateDiff{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "", After: "three"})
+	assertPreviewStateDiffs541(t, "preview change log", exec.PreviewStore().DiffsFrom(0),
+		wantDiffs[0][0], wantDiffs[1][0], wantDiffs[2][0], wantDiffs[3][0], wantDiffs[4][0])
+	if _, err := exec.cfg.Store.Get(context.Background(), DefaultNamespace, key); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("dry-run mutated base store: %v", err)
+	}
+	if raw, err := exec.PreviewStore().Get(context.Background(), DefaultNamespace, key); err != nil || string(raw) != "three" {
+		t.Fatalf("preview final value = %q, %v", raw, err)
+	}
+
+	// 第二个事件继续写同一 key：旧计划快照不变，新计划仍显示各自增量。
+	if err := exec.ExecuteEvent(engine.NewContext(context.Background(), executorEvent(event.KindGroupMessage, "hi", "same-key-2"), emit)); err != nil {
+		t.Fatalf("second ExecuteEvent: %v", err)
+	}
+	second := exec.Report()
+	if len(second.Plans) != 10 {
+		t.Fatalf("plans after second event = %d, want 10", len(second.Plans))
+	}
+	assertPreviewStateDiffs541(t, "earlier plan snapshot after second event", second.Plans[0].Diffs, firstPlanDiffs...)
+	assertPreviewStateDiffs541(t, "first rule of second event", second.Plans[5].Diffs,
+		StateDiff{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "three", After: "one"})
+	assertPreviewStateDiffs541(t, "second rule of second event", second.Plans[6].Diffs,
+		StateDiff{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "one", After: "two"})
+	assertPreviewStateDiffs541(t, "aggregate after second event", exec.PreviewStore().Diffs(),
+		StateDiff{Namespace: DefaultNamespace, Key: key, Op: "set", Before: "", After: "three"})
+	if got := len(exec.PreviewStore().DiffsFrom(0)); got != 10 {
+		t.Fatalf("change log entries after second event = %d, want 10", got)
+	}
+
+	exec.ResetReport()
+	if got := len(exec.PreviewStore().Diffs()); got != 0 {
+		t.Fatalf("aggregate diffs after ResetReport = %d, want 0", got)
+	}
+	if got := exec.PreviewStore().Mark(); got != 0 {
+		t.Fatalf("mark after ResetReport = %d, want 0", got)
 	}
 }

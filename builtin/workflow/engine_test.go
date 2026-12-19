@@ -486,8 +486,11 @@ func TestWorkflowDryRunPlansWithoutSideEffects(t *testing.T) {
 	if plan.RuleID != "plan" || plan.Status != "planned" || len(plan.Actions) != 8 {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
-	if len(plan.Diffs) != 1 || plan.Diffs[0].After != "3" || !strings.Contains(plan.Diffs[0].Key, "counter") {
-		t.Fatalf("state diffs = %+v, want counter=3", plan.Diffs)
+	if len(plan.Diffs) != 2 ||
+		plan.Diffs[0].Op != "set" || plan.Diffs[0].Before != "" || plan.Diffs[0].After != "1" ||
+		plan.Diffs[1].Op != "set" || plan.Diffs[1].Before != "1" || plan.Diffs[1].After != "3" ||
+		!strings.Contains(plan.Diffs[0].Key, "counter") || plan.Diffs[0].Key != plan.Diffs[1].Key {
+		t.Fatalf("state diffs = %+v, want counter changes 1 then 3", plan.Diffs)
 	}
 	raw, _ := jsonx.Marshal(report)
 	if strings.Contains(string(raw), "dry-run-secret-440") {
