@@ -489,10 +489,32 @@ _ = pctx.AITools.Unregister("lookup")      // 幂等；不存在返回 nil
   `tools.timeout`/`Tool.Timeout`（`(0,5m]`，默认 30s）创建有界 context，获取
   `tools.max_concurrency`（默认 4，1..64）并发槽位，在独立 goroutine 中恢复 panic，并统一
   写入 `Action=ai.tool` 审计（`Content`/`Meta.tool` 为脱敏截断工具名，`Meta.status` 与可选
-  `Meta.error` 为脱敏截断错误；**永不记录参数/提示词/密钥**）。失败返回模型安全消息（超时、
+  `Meta.error` 为脱敏截断错误；**永不记录参数/提示词/密钥**；`kb_search` 追加脱敏的
+  caller/scope/query_sha256/query_runes/result IDs/citation 元数据，不含查询明文与正文）。失败返回模型安全消息（超时、
   取消、拒绝、参数无效、已移除等），不崩溃引擎/对话循环；既有 `max_tool_rounds` 与单轮
   8 次调用上限继续生效。handler 必须尊重 ctx；忽略 ctx 永久阻塞的第三方 handler 无法强杀，
   会尽快返回超时/取消并保持调用 goroutine 有界（文档化限制）。
+
+### 知识库 scope、检索 ACL 与 citation（#556）
+
+- framework `ai` 增量公开 `DocumentScope`（`visibility: public|restricted` +
+  `namespaces`/`chats`/`users`/`roles` ACL）、`ScopeContext`、`ScopePolicy`、`Citation`、
+  `DocumentSchemaVersion=2`、`ErrInvalidScope`/`ErrDocumentSchemaIncompatible`；
+  `Document.Scope`/`SchemaVersion`、`IngestRequest.Scope`、`QueryOptions.Scope`/
+  `ListOptions.Scope`、`Hit.Citation`、`DocumentSummary.Scope`/`EffectiveScope` 均为
+  向后兼容增量字段。`Upsert`/`Ingest`/`Import`/`Query` 旧调用行为不变（默认
+  `public`）；`QueryWithOptions`/`List` 可传显式调用方上下文，`Query` 无上下文时
+  仅可见 public/默认 public 文档，显式 restricted 文档 fail closed。
+- `KnowledgeBase.SetDocumentScope`/`DeleteDocumentScope`/`MigrateScopes` 提供管理员
+  级 scope 更新/删除/增量迁移 API（调用方负责鉴权；`builtin/ai` 的 `/ai kb scope ...`
+  统一要求 `admin` 并写入 `Action=ai.kb` 审计）。迁移按文档 ID 排序、支持
+  `Limit`/`DryRun`/取消与幂等重跑，跳过损坏/不兼容记录且不触碰嵌入索引。
+- `kb_search` 从事件派生调用方 chat/sender/群角色/账号命名空间并传入框架检索；
+  工具输出与 `/ai kb query` 附带 `document_id`/`source`/`namespace`/`scope`/`score`
+  citation 追踪串，`ai.tool` 审计对 `kb_search` 追加脱敏的 caller/scope/查询摘要/
+  result IDs/citation 元数据（不记录查询明文、正文或密钥）；隐藏文档与不存在查询
+  返回一致空结果。配置 `plugins.ai.kb.scope.default_visibility` 默认 `public`，
+  可选 `restricted`，由 `--check` 静态校验。
 
 ### 显式 opt-in 的命令工具
 
