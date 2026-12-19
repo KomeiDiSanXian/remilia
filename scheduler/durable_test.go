@@ -327,21 +327,28 @@ func TestSchedulerAtomicClaimConcurrentInstancesParity(t *testing.T) {
 		clk.Set(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC))
 		startCh := make(chan struct{})
 		var wg sync.WaitGroup
+		errs := make(chan error, 2)
 		for _, s := range []*Scheduler{a, b} {
 			wg.Add(1)
 			go func(s *Scheduler) {
 				defer wg.Done()
 				<-startCh
-				_ = s.RunDue(context.Background())
+				errs <- s.RunDue(context.Background())
 			}(s)
 		}
 		close(startCh)
 		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil && !errors.Is(err, ErrStaleOwner) {
+				t.Fatalf("%s concurrent RunDue error: %v", env.name, err)
+			}
+		}
 		if got := executions.Load(); got != 1 {
 			t.Fatalf("%s concurrent instances executed %d times for one occurrence, want exactly 1", env.name, got)
 		}
-		// 下一次触发由重新读取持久化状态的新实例继续执行。
-		clk.Set(time.Date(2026, 1, 1, 0, 2, 5, 0, time.UTC))
+		// 下一次触发由重新读取持久化状态的新实例继续执行（准点边界）。
+		clk.Set(time.Date(2026, 1, 1, 0, 2, 0, 0, time.UTC))
 		next := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(newTestOwnership("node-a", 1, true)), WithMissedPolicy(MissedSkip))
 		if err := next.AddCron("minute", "* * * * *", fn); err != nil {
 			t.Fatalf("%s AddCron next: %v", env.name, err)
@@ -564,12 +571,19 @@ func TestSchedulerEpochFencingRejectsStaleCommitParity(t *testing.T) {
 		clk.Set(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC))
 		done := make(chan error, 1)
 		go func() { done <- a.RunDue(context.Background()) }()
-		<-started
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatalf("%s A RunDue returned before job start: %v; stats=%+v next=%v", env.name, err, a.Stats(), func() time.Time { n, _ := a.Next("singleton"); return n }())
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s A job did not start (deadlock guard); stats=%+v", env.name, a.Stats())
+		}
 
 		// A 失去租约；B 以更高 epoch 接管并重放/执行。
 		ownA.Set("node-a", 1, false)
 		ownB := newTestOwnership("node-b", 2, true)
-		b := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(ownB), WithMissedPolicy(MissedSkip))
+		// B 接管后重放同一错过触发点（run-once），验证旧 epoch claim 可有限回收。
+		b := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(ownB), WithMissedPolicy(MissedRunOnce))
 		var bRuns atomic.Int32
 		if err := b.AddCronWithOptions("singleton", "* * * * *", CronJobOptions{Singleton: true}, func(context.Context) error {
 			bRuns.Add(1)
@@ -603,7 +617,7 @@ func TestSchedulerEpochFencingRejectsStaleCommitParity(t *testing.T) {
 
 		// 非 owner（owned=false）不得执行效果，手动 RunNow 也被拒绝。
 		ownC := newTestOwnership("node-c", 3, false)
-		c := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(ownC), WithMissedPolicy(MissedSkip))
+		c := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(ownC), WithMissedPolicy(MissedRunOnce))
 		var cRuns atomic.Int32
 		if err := c.AddCron("singleton", "* * * * *", func(context.Context) error {
 			cRuns.Add(1)

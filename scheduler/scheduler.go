@@ -746,6 +746,7 @@ func (s *Scheduler) Start() error {
 	s.compactLocked()
 	owned, _, _ := s.ownedNow()
 	s.dur.lastOwned = owned
+	s.dur.ownershipInit = true
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.mu.Unlock()
@@ -801,6 +802,11 @@ func (s *Scheduler) syncOwnershipLocked() {
 		return
 	}
 	owned, _, _ := s.ownedNow()
+	if !s.dur.ownershipInit {
+		s.dur.ownershipInit = true
+		s.dur.lastOwned = owned
+		return
+	}
 	if owned && !s.dur.lastOwned {
 		s.resyncPersistedLocked()
 	}

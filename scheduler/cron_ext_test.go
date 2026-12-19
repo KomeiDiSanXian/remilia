@@ -148,7 +148,9 @@ func TestCronJitterDeterministicBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = otherSeed.Next(from)
-	// 不同触发点得到不同偏移的确定性序列（不要求必然不同，只验证范围与可重复性）。
+	// 不同触发点的确定性序列既验证范围与可重复性，也必须真的注入偏移
+	// （否则确定性抖动实现被删除时测试仍会通过，形成假信心）。
+	nonzero := 0
 	for i := range 20 {
 		at := from.Add(time.Duration(i) * time.Minute)
 		got := a.Next(at)
@@ -156,9 +158,15 @@ func TestCronJitterDeterministicBounded(t *testing.T) {
 		if got.Before(base) || got.After(base.Add(5*time.Second)) {
 			t.Fatalf("jitter at %s = %s out of [%s,%s]", at, got, base, base.Add(5*time.Second))
 		}
+		if !got.Equal(base) {
+			nonzero++
+		}
 		if !b.Next(at).Equal(got) {
 			t.Fatalf("jitter nondeterministic at %s", at)
 		}
+	}
+	if nonzero == 0 {
+		t.Fatal("jitter produced no non-zero offset over 20 samples")
 	}
 	noJitter, err := ParseCron("* * * * *")
 	if err != nil {

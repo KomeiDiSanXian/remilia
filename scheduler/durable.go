@@ -130,6 +130,7 @@ type durableState struct {
 	onError          func(error)
 	loaded           bool
 	lastOwned        bool
+	ownershipInit    bool
 	ops              int
 }
 
@@ -578,7 +579,9 @@ func (s *Scheduler) loadDurableLocked() {
 			continue
 		}
 		if existing := s.findAnyLocked(rec.Name); existing != nil {
-			s.applyPersistedLocked(existing, rec, item.Value)
+			// 已注册作业在 Add/AddCron 时已合并持久状态；首次加载不得再次
+			// 覆盖在途内存状态或把当前正常到期误判为恢复 missed。所有权切换
+			// 时由 resyncPersistedLocked 显式同步。
 			continue
 		}
 		j := s.jobFromPersistedLocked(rec, item.Value)
