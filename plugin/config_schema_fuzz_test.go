@@ -28,6 +28,45 @@ var fuzzConfigRaw = map[string]any{
 	"extra":   map[string]any{"nested": []any{1, "two", true}},
 }
 
+func FuzzPluginConfigFloatValidation(f *testing.F) {
+	for _, bits := range []uint64{
+		math.Float64bits(math.NaN()),
+		math.Float64bits(math.Inf(1)),
+		math.Float64bits(math.Inf(-1)),
+		math.Float64bits(0),
+		math.Float64bits(10),
+		math.Float64bits(1.5),
+		math.Float64bits(-0.5),
+		math.Float64bits(math.MaxFloat64),
+	} {
+		f.Add(bits)
+	}
+	schema := []ConfigField{{Key: "f", Type: ConfigTypeFloat, Min: new(float64(0)), Max: new(float64(10))}}
+	f.Fuzz(func(t *testing.T, bits uint64) {
+		v := math.Float64frombits(bits)
+		out, err := ValidateConfig(schema, map[string]any{"f": v})
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			if err == nil || out != nil {
+				t.Fatalf("ValidateConfig accepted non-finite %v: %#v", v, out)
+			}
+			return
+		}
+		if v >= 0 && v <= 10 {
+			if err != nil {
+				t.Fatalf("ValidateConfig rejected valid finite %v: %v", v, err)
+			}
+			f, ok := out["f"].(float64)
+			if !ok || f != v {
+				t.Fatalf("f = %#v (%T), want %v", out["f"], out["f"], v)
+			}
+			return
+		}
+		if err == nil || out != nil {
+			t.Fatalf("ValidateConfig accepted out-of-range finite %v: %#v", v, out)
+		}
+	})
+}
+
 func FuzzPluginConfigSchemaValidation(f *testing.F) {
 	for _, seed := range [][]byte{
 		[]byte(`{"mode":"fast","count":4,"ratio":2.5,"enabled":true,"timeout":"5s","tags":["x","y"],"extra":{"k":1}}`),
@@ -39,6 +78,9 @@ func FuzzPluginConfigSchemaValidation(f *testing.F) {
 		[]byte(`{"mode":"fast","count":9223372036854774784}`),
 		[]byte(`{"mode":"fast","count":-9223372036854775808,"timeout":"0s"}`),
 		[]byte(`{"mode":"fast","timeout":123,"extra":null}`),
+		[]byte(`{"mode":"fast","ratio":1e309}`),
+		[]byte(`{"mode":"fast","ratio":-1e309}`),
+		[]byte(`{"mode":"fast","ratio":1.5}`),
 		[]byte(`{"mode":"fast","unknown":true}`),
 		[]byte(`{"count":1}`),
 		[]byte(`{}`),

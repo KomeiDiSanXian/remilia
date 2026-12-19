@@ -29,7 +29,8 @@ import (
 
 var (
 	// ErrHashMismatch 表示适配器声明的 hash 与实际字节不一致，或下载内容
-	// 与调用方已知 Hash 不一致（不会写入缓存）。
+	// 与调用方已知 Hash 不一致（不会写入缓存）；来源缓存命中但 hash 与调用方
+	// 预期不符时也不会作为命中返回，而是按未命中重新下载校验（#569）。
 	ErrHashMismatch = errors.New("media: inbound media hash mismatch")
 	// ErrIncomplete 表示适配器声明的 size 与实际读取字节数不一致（截断响应）。
 	ErrIncomplete = errors.New("media: inbound media is incomplete")
@@ -77,6 +78,9 @@ type InboundDownloader struct {
 
 	mu       sync.Mutex
 	inflight map[string]*inboundFlight
+
+	// flightWaitHook 仅供测试观察 follower 进入等待（nil 时无行为变化）。
+	flightWaitHook func()
 }
 
 type inboundFlight struct {
@@ -165,11 +169,13 @@ func (d *InboundDownloader) Download(ctx context.Context, req InboundRequest) (R
 		if finder, ok := d.Store.(interface {
 			LookupKey(context.Context, string) (Ref, bool)
 		}); ok {
-			if ref, found := finder.LookupKey(ctx, sourceKey); found {
+			if ref, found := finder.LookupKey(ctx, sourceKey); found && (expectedHash == "" || ref.Hash == expectedHash) {
 				d.recordInboundSuccess(0)
 				d.recordInboundCacheHit()
 				return ref, nil
 			}
+			// 来源键命中但 hash 与调用方预期不一致：不能返回不匹配的 ref，
+			// 也不能计为缓存命中；继续走下载/校验路径（#569）。
 		}
 	}
 
@@ -179,10 +185,16 @@ func (d *InboundDownloader) Download(ctx context.Context, req InboundRequest) (R
 	}
 	flight, leader := d.acquireFlight(flightKey)
 	if !leader {
+		if d.flightWaitHook != nil {
+			d.flightWaitHook()
+		}
 		select {
 		case <-flight.done:
 			if flight.err != nil {
 				return fail(flight.err)
+			}
+			if expectedHash != "" && flight.ref.Hash != expectedHash {
+				return fail(fmt.Errorf("%w: expected %s, got %s", ErrHashMismatch, expectedHash, flight.ref.Hash))
 			}
 			d.recordInboundSuccess(0)
 			return flight.ref, nil

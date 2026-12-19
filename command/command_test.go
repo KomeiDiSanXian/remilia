@@ -1,6 +1,9 @@
 package command
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestParseWithPrefix(t *testing.T) {
 	inv, ok := Parse("/ban @alice 10 --reason='spam link' -silent", "/")
@@ -53,6 +56,64 @@ func TestParseQuotesAndNegatives(t *testing.T) {
 func TestParseUnterminatedQuote(t *testing.T) {
 	if _, ok := Parse(`/say "oops`, "/"); ok {
 		t.Fatal("unterminated quote should fail")
+	}
+}
+
+// TestParseSingleTokenQuotesAndEscapesMatchWhitespace574 覆盖 #574：
+// 无空白的单 token 输入也必须走引号/转义词法，而不能被快速路径原样接受。
+func TestParseSingleTokenQuotesAndEscapesMatchWhitespace574(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		prefix   string
+		wantOK   bool
+		wantName string
+		wantArgs []string
+	}{
+		{name: "empty quotes no prefix rejected", input: `""`, prefix: "", wantOK: false},
+		{name: "empty quotes with arg rejected", input: `"" arg`, prefix: "", wantOK: false},
+		{name: "quoted single token name", input: `"ping"`, prefix: "", wantOK: true, wantName: "ping"},
+		{name: "quoted single token with arg", input: `"ping" arg`, prefix: "", wantOK: true, wantName: "ping", wantArgs: []string{"arg"}},
+		{name: "unterminated quote single token rejected", input: `"oops`, prefix: "", wantOK: false},
+		{name: "unterminated quote with arg rejected", input: `"oops arg`, prefix: "", wantOK: false},
+		{name: "empty quoted prefixed command rejected", input: `/"` + `"`, prefix: "/", wantOK: false},
+		{name: "empty quoted prefixed command with arg rejected", input: `/"` + `" arg`, prefix: "/", wantOK: false},
+		{name: "quoted prefixed command", input: `/"ping"`, prefix: "/", wantOK: true, wantName: "ping"},
+		{name: "quoted prefixed command with arg", input: `/"ping" arg`, prefix: "/", wantOK: true, wantName: "ping", wantArgs: []string{"arg"}},
+		{name: "escaped single token name", input: `p\i\n\g`, prefix: "", wantOK: true, wantName: "ping"},
+		{name: "escaped quote is literal", input: `\"ping\"`, prefix: "", wantOK: true, wantName: `"ping"`},
+		{name: "single quotes single token", input: `'ping'`, prefix: "", wantOK: true, wantName: "ping"},
+		{name: "normal bare token unchanged", input: `ping`, prefix: "", wantOK: true, wantName: "ping"},
+		{name: "trailing backslash single token", input: `ping\`, prefix: "", wantOK: true, wantName: `ping\`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv, ok := Parse(tc.input, tc.prefix)
+			if ok != tc.wantOK {
+				t.Fatalf("Parse(%q, %q) ok = %v, want %v (inv=%+v)", tc.input, tc.prefix, ok, tc.wantOK, inv)
+			}
+			if !ok {
+				if !reflect.DeepEqual(inv, Invocation{}) {
+					t.Fatalf("rejected Parse returned non-zero %+v", inv)
+				}
+				return
+			}
+			if inv.Name != tc.wantName {
+				t.Fatalf("Name = %q, want %q", inv.Name, tc.wantName)
+			}
+			if len(inv.Args) != len(tc.wantArgs) {
+				t.Fatalf("Args = %#v, want %#v", inv.Args, tc.wantArgs)
+			}
+			for i, want := range tc.wantArgs {
+				if inv.Args[i] != want {
+					t.Fatalf("Args[%d] = %q, want %q", i, inv.Args[i], want)
+				}
+			}
+			again, okAgain := Parse(tc.input, tc.prefix)
+			if !okAgain || again.Name != inv.Name || len(again.Args) != len(inv.Args) {
+				t.Fatalf("Parse not deterministic for %q: %+v vs %+v", tc.input, inv, again)
+			}
+		})
 	}
 }
 
