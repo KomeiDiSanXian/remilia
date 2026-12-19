@@ -728,23 +728,56 @@ func (h *Host) clearLateSetup(name string) {
 // 原样透传配置层数据。
 func (h *Host) validatePluginConfig(name string, d *Descriptor) error {
 	raw := h.cfg.Config[name]
-	if d == nil || len(d.ConfigSchema) == 0 {
-		h.mu.Lock()
-		h.configs[name] = raw
-		h.mu.Unlock()
-		return nil
-	}
-	// "enabled" 是配置层保留键（用于显式停用插件）；除非 schema 显式声明，
-	// 否则不参与未知键校验，但会原样保留给插件读取。
-	reserved := map[string]bool{"enabled": true}
-	cfg, err := validateConfig(d.ConfigSchema, raw, reserved)
+	cfg, err := pluginConfigFor(name, d, raw)
 	if err != nil {
-		return fmt.Errorf("plugin: config %q: %w", name, err)
+		return err
 	}
 	h.mu.Lock()
 	h.configs[name] = cfg
 	h.mu.Unlock()
 	return nil
+}
+
+// pluginConfigFor 计算插件配置的校验结果；无 schema 且无 ValidateConfig 时保持原始透传。
+func pluginConfigFor(name string, d *Descriptor, raw map[string]any) (map[string]any, error) {
+	hasSchema := d != nil && len(d.ConfigSchema) > 0
+	validator := (func(map[string]any) error)(nil)
+	if d != nil {
+		validator = d.ValidateConfig
+	}
+	if !hasSchema && validator == nil {
+		return raw, nil
+	}
+	var cfg map[string]any
+	if hasSchema {
+		// "enabled" 是配置层保留键（用于显式停用插件）；除非 schema 显式声明，
+		// 否则不参与未知键校验，但会原样保留给插件读取。
+		reserved := map[string]bool{"enabled": true}
+		var err error
+		cfg, err = validateConfig(d.ConfigSchema, raw, reserved)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: config %q: %w", name, err)
+		}
+	} else {
+		cfg = cloneRawConfig(raw)
+	}
+	if validator != nil {
+		if err := validator(cfg); err != nil {
+			return nil, fmt.Errorf("plugin: config %q: %w", name, err)
+		}
+	}
+	return cfg, nil
+}
+
+// snapshotPluginConfig 刷新插件配置快照但不提交；调用方在生命周期操作成功后保留。
+func (h *Host) snapshotPluginConfig(name string, d *Descriptor) (map[string]any, error) {
+	raw := map[string]any(nil)
+	h.mu.Lock()
+	if h.cfg.Config != nil {
+		raw = h.cfg.Config[name]
+	}
+	h.mu.Unlock()
+	return pluginConfigFor(name, d, raw)
 }
 
 // publish 向 Host 总线同步发布事件；未配置总线时是空操作。
@@ -1539,6 +1572,83 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
+	return h.reloadPluginLocked(ctx, name)
+}
+
+// ReloadPluginConfig 使用一份新配置重载插件（#440）。
+//
+// 配置先按 ConfigSchema + ValidateConfig 无副作用校验；校验失败或重载失败时
+// 恢复原配置且旧实例/旧规则继续工作。插件被显式停用时只更新待启用配置，
+// EnablePlugin 会在重新 Setup 时校验并使用新配置。
+func (h *Host) ReloadPluginConfig(ctx context.Context, name string, raw map[string]any) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	if err := validateNamedPluginConfig(h.cfg.Registry, name, raw); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if !h.prepared {
+		h.mu.Unlock()
+		return errors.New("plugin: host is not prepared")
+	}
+	oldConfig := h.cfg.Config
+	nextConfig := make(map[string]map[string]any, len(oldConfig)+1)
+	maps.Copy(nextConfig, oldConfig)
+	if raw == nil {
+		delete(nextConfig, name)
+	} else {
+		nextConfig[name] = raw
+	}
+	h.cfg.Config = nextConfig
+	disabled := h.disabled[name]
+	_, loaded := h.descs[name]
+	h.mu.Unlock()
+	if disabled {
+		return nil
+	}
+	if !loaded {
+		h.mu.Lock()
+		h.cfg.Config = oldConfig
+		h.mu.Unlock()
+		return fmt.Errorf("plugin %q is not loaded", name)
+	}
+	if err := h.reloadPluginLocked(ctx, name); err != nil {
+		h.mu.Lock()
+		h.cfg.Config = oldConfig
+		h.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func validateNamedPluginConfig(registry *Registry, name string, raw map[string]any) error {
+	if registry == nil {
+		return nil
+	}
+	schema, hasSchema := registry.ConfigSchema(name)
+	validator := registry.configValidator(name)
+	if !hasSchema && validator == nil {
+		return nil
+	}
+	var cfg map[string]any
+	if hasSchema {
+		validated, err := validateConfig(schema, raw, map[string]bool{"enabled": true})
+		if err != nil {
+			return fmt.Errorf("plugin: config %q: %w", name, err)
+		}
+		cfg = validated
+	} else {
+		cfg = cloneRawConfig(raw)
+	}
+	if validator != nil {
+		if err := validator(cfg); err != nil {
+			return fmt.Errorf("plugin: config %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (h *Host) reloadPluginLocked(ctx context.Context, name string) error {
 	h.mu.Lock()
 	if !h.prepared {
 		h.mu.Unlock()
@@ -1592,6 +1702,25 @@ func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
 
 // reloadInPlace 走 Descriptor.Reload：不拆除旧实例，失败时保留旧实例。
 func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, prev any) error {
+	// #440：重载前按最新配置重新执行 ConfigSchema + ValidateConfig；失败时旧
+	// 实例与旧配置保持不变。成功后新配置随实例一起生效，供 Reload 钩子读取。
+	nextConfig, err := h.snapshotPluginConfig(name, d)
+	if err != nil {
+		return fmt.Errorf("plugin: reload %q: %w", name, err)
+	}
+	h.mu.Lock()
+	prevConfig, hadConfig := h.configs[name]
+	h.configs[name] = nextConfig
+	h.mu.Unlock()
+	restoreConfig := func() {
+		h.mu.Lock()
+		if hadConfig {
+			h.configs[name] = prevConfig
+		} else {
+			delete(h.configs, name)
+		}
+		h.mu.Unlock()
+	}
 	busEpoch := h.beginBusEpoch(name)
 	// 钩子里新注册的 matcher 归属该插件新代次；成功后旧实例的有效代次仍保留，
 	// 失败则回滚到上一代次并拒绝本次钩子 goroutine 的迟到注册。
@@ -1599,6 +1728,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	session := h.newExtensionSession(name, true)
 	next, err := h.callReload(ctx, name, d, prev, regEngine, session)
 	if err != nil {
+		restoreConfig()
 		// #358：失败钩子注册的 matcher/订阅属于本次新代次，必须回滚/封闭；
 		// 旧实例在上一代次的 matcher 与订阅保持不变。
 		session.close(false)
@@ -1618,6 +1748,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		session.freshHealthToken()
 	}
 	if err := h.commitExtensionSession(name, session); err != nil {
+		restoreConfig()
 		session.close(false)
 		if h.cfg.Engine != nil {
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))

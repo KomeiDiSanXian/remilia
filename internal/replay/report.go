@@ -18,6 +18,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/workflow"
 )
 
 const (
@@ -44,8 +45,11 @@ type Report struct {
 	Nondeterminism []NondeterminismRecord `json:"nondeterminism,omitempty"`
 	// ScheduledEffects 是确定性回放期间由虚拟时间触发的定时任务效果（#441）。
 	ScheduledEffects []ScheduledEffectRecord `json:"scheduled_effects,omitempty"`
-	Summary          Summary                 `json:"summary"`
-	Events           []EventRecord           `json:"events"`
+	// Workflow 是工作流插件在 dry-run/离线模式下的计划报告（#440）；未配置
+	// workflow 规则时省略，保持既有报告字节兼容。
+	Workflow *workflow.Report `json:"workflow,omitempty"`
+	Summary  Summary          `json:"summary"`
+	Events   []EventRecord    `json:"events"`
 }
 
 // Determinism 描述确定性回放模式（#441）。

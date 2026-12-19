@@ -420,6 +420,72 @@ plugins:
   # autoresponder:
   #   rules:
   #     ping: "pong"
+  # #440 声明式工作流规则引擎。默认留空不注册 matcher/命令/定时器；
+  # 完整字段、安全边界、热重载、dry-run 与回放报告见
+  # docs/04-operations/WORKFLOW.md。
+  # workflow:
+  #   version: 1               # 规则文档版本（当前仅 1）
+  #   dry_run: false           # true 时只规划计划/差异，不发消息/HTTP/egress/写状态
+  #   priority: 50             # 事件 matcher 优先级（升序，相对其它插件 matcher）
+  #   dead_letter: true        # 失败动作写入有界内存诊断环（≤ limits.dead_letter_limit）
+  #   limits:                  # 文档/规则/动作/模板/执行上限；0 缺省按默认值
+  #     max_document_bytes: 65536
+  #     max_rule_bytes: 16384
+  #     max_action_bytes: 4096
+  #     max_rules: 64
+  #     max_conditions_per_rule: 16
+  #     max_actions_per_rule: 16
+  #     max_actions_per_event: 32
+  #     max_concurrency: 4
+  #     max_depth: 3
+  #     rule_timeout: 5s
+  #     max_template_bytes: 4096
+  #     max_output_bytes: 8192
+  #     max_expression_steps: 1000
+  #     max_http_body_bytes: 65536
+  #     max_rate_keys: 1024
+  #     dedup_ttl: 24h
+  #     dead_letter_limit: 64
+  #   secrets:                 # 仅通过 secret://name 在 HTTP 头发送边界解析
+  #     webhook_token: "${WORKFLOW_WEBHOOK_TOKEN}"
+  #   exposed_commands:        # command 动作只能调用显式暴露的命令
+  #     - name: help
+  #       permissions: ["admin"]
+  #   machines:                # fsm 动作可用的会话机声明
+  #     - name: onboarding
+  #       initial: start
+  #       states: [start, asked, done]
+  #   rules:
+  #     - id: greet
+  #       trigger: {type: event, kinds: [group_message]}
+  #       conditions:
+  #         - {type: text, op: contains, pattern: hello}
+  #       actions:
+  #         - {type: reply, text: "你好 {{ .user.display_name }}"}
+  #     - id: ask-ai
+  #       priority: 120
+  #       trigger: {type: command, name: ask}
+  #       conditions:
+  #         - {type: permission, any_of: [ai.use]}
+  #       actions:
+  #         - {type: ai, prompt: "{{ .content }}", permission: ai.use}
+  #     - id: timer-tick
+  #       trigger: {type: timer, every: 1h, chat_id: "10001"}
+  #       actions:
+  #         - {type: send, text: "workflow tick"}
+  #     - id: relay-ci
+  #       trigger: {type: connector, name: ci}
+  #       actions:
+  #         - {type: http, method: POST, url: "https://hooks.example.com/relay",
+  #            headers: {Authorization: "Bearer secret://webhook_token"},
+  #            body: "{{ .content }}"}   # Authorization 值含秘密引用时不得再写模板动作
+  #     - id: stamp
+  #       trigger: {type: command, name: stamp}
+  #       actions:
+  #         - {type: state, op: increment, scope: chat, key: stamp_count, delta: 1}
+  #         - {type: fsm, machine: onboarding, state: asked}
+  #         - {type: egress, kind: notice, text: "stamped {{ .user.id }}"}
+  #         - {type: command, command: help, args: ["ping"]}
   # welcome:
   #   message: "欢迎 {user} 加入 {chat}！"
   #   enabled: true

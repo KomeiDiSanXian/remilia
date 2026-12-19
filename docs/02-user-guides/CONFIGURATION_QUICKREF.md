@@ -322,14 +322,14 @@ external_plugins:
 - 插件键是 manifest 名，不是目录名（例如 `builtin/lang` 的 manifest 是 `i18n`）。
 - `plugins.<name>.enabled: false` 可禁用插件。
 - 插件 `ConfigSchema` 声明了配置字段时，Host 在 `Setup` 前校验未知键、类型与必填项并填入默认值；`plugins.<name>.enabled` 是配置层保留键。
-- 当前 29 个内置插件的命令/配置入口见 [v2 内置插件](../v2/builtin-plugins.md)。
+- 当前 30 个内置插件的命令/配置入口见 [v2 内置插件](../v2/builtin-plugins.md)；`plugins.workflow` 的声明式规则、热重载与 dry-run/回放报告见 [声明式工作流](../04-operations/WORKFLOW.md)（#440）。
 - 外部 WASM 插件的 ABI、沙箱限制与信任策略见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md) 与 [插件供应链](../06-plugins/SUPPLY_CHAIN.md)。
 
 ## 环境变量与校验
 
 - 配置支持 `${ENV}` 展开；secrets 建议通过环境变量注入；连接器还支持 `secret_file`（与 `secret` 互斥）。
 - 账号级 `connectors[]` 的合法性与 --check 共用同一严格校验；未知字段、非法模板/URL/头/时长会在启动前失败。详见 [通用入站连接器](../04-operations/CONNECTORS.md)。
-- `--check` 只校验配置（含插件 `ConfigSchema`），不启动平台连接。
+- `--check` 只校验配置（含插件 `ConfigSchema` 与 `ValidateConfig` 深层钩子，例如 `plugins.workflow` 规则/模板/表达式/秘密引用路径错误），不启动平台连接。
 - 非回环 `admin.listen` 必须设置 `admin.token` 或至少一个 `admin.tokens`。
 - `remilia doctor --config=config.v2.yaml` 额外检查目录、后端、凭据、插件与时钟偏差（[doctor](DOCTOR.md)）。
 

@@ -66,12 +66,13 @@ func (h *Host) DispatchEvent(ctx context.Context, ev event.Event, emitter effect
 ```go
 type Descriptor struct {
     Manifest     Manifest
-    ConfigSchema []ConfigField
-    Setup        func(*Context) (any, error)
-    Activate     func(*Context) error
-    Deactivate   func(*Context) error
-    Teardown     func(*Context) error
-    Reload       func(prev any, ctx *Context) (any, error)
+    ConfigSchema   []ConfigField
+    ValidateConfig func(map[string]any) error // 可选：schema 校验后的无 IO 语义校验（#440）
+    Setup          func(*Context) (any, error)
+    Activate       func(*Context) error
+    Deactivate     func(*Context) error
+    Teardown       func(*Context) error
+    Reload         func(prev any, ctx *Context) (any, error)
 }
 
 type Factory func() *Descriptor
@@ -81,7 +82,8 @@ type Factory func() *Descriptor
 - `Setup` 在 standby 也会执行；`Activate` 只在拿到租约后执行。
 - `Factory` 每次返回新 Descriptor；不得捕获共享可变状态。
 - `ConfigSchema` 非空时，Host 在 `Setup` 前用 `plugin.ValidateConfig` 校验 `plugins.<name>`（未知键/类型/必填），并把填好默认值的新 map 放入 `Context.Config`；`plugins.<name>.enabled` 是保留键。
-- `Reload` 可选：原地重载并返回替换实例；返回 error 时保留旧实例，matcher/定时器/Bus 订阅保留。
+- `ValidateConfig` 可选钩子（#440）在 `ConfigSchema` 通用校验通过后执行，输入是填充默认值后的配置副本；必须无 IO、无副作用，返回带配置路径的错误。Host Setup 与 `remilia --check`（`Registry.ValidatePluginConfigs`）共用该钩子，供 `builtin/workflow` 校验嵌套规则文档。
+- `Reload` 可选：原地重载并返回替换实例；返回 error 时保留旧实例，matcher/定时器/Bus 订阅保留。Host 在调用原地 Reload 前会重新执行该插件的最新 `ConfigSchema` + `ValidateConfig`；校验失败直接返回且旧实例/旧配置不变（#440）。
 
 ## plugin.ConfigSchema / ValidateConfig
 
@@ -100,7 +102,7 @@ func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, e
 - 类型常量：`ConfigTypeString`、`ConfigTypeInt`、`ConfigTypeFloat`、`ConfigTypeBool`、`ConfigTypeDuration`、`ConfigTypeStringList`、`ConfigTypeAny`（空串等价 `any`）。
 - 未声明的键报错（未知键）；`null` 等价缺失（`Required` 报错，否则填 `Default`）；已知键按类型归一化（如整数值 float → int、`[]any` → `[]string`）。
 - `ValidateConfig` 不修改 `raw`，返回独立 map；schema 定义非法（重复键、未知类型、`Required`+`Default`、默认值类型不符）会在 `Registry.Register` 阶段被拒绝。
-- Host 校验（`validatePluginConfig`）与 `remilia --check` 复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema。
+- Host 校验（`validatePluginConfig`）、`--check` 与原地 Reload 前的配置快照复用同一规则；`Registry.ConfigSchema(name)` 可查询已注册 schema，`Registry.ValidatePluginConfigs` 同时执行已注册的 `ValidateConfig` 钩子。
 - 插件配置中的字符串字段支持密钥引用 `secret:<provider>/<name>[@<version>]`：Host 收到的
   `Context.Config` 已是解析后的值；解析值、插件敏感配置键值与注册表 token 会从日志、
   admin API、doctor 与审计中脱敏，插件不应自行打印或持久化凭据。详见
@@ -115,7 +117,7 @@ func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, e
 | `Names() []string` | 排序后的插件名 |
 | `Manifest(name) (Manifest, bool)` | 查询已注册 Manifest |
 | `ConfigSchema(name) ([]ConfigField, bool)` | 查询已注册配置 schema |
-| `ValidatePluginConfigs(configs map[string]map[string]any) error` | 按已注册 schema 校验全部 `plugins.*`（`--check` 复用） |
+| `ValidatePluginConfigs(configs map[string]map[string]any) error` | 按已注册 schema 与可选 `ValidateConfig` 钩子校验全部 `plugins.*`（`--check` 复用） |
 
 ## plugin.Host
 
@@ -143,6 +145,7 @@ host, err := plugin.NewHost(plugin.HostConfig{
 | `ResolveGeneration(scope, name)` | 解析依赖的 generation |
 | `DependencyStatus()` | 依赖状态（stale/present） |
 | `ReloadPlugin(ctx, name)` | 同 scope 运行期 reload |
+| `ReloadPluginConfig(ctx, name, raw)` | 校验新 `plugins.<name>` 配置后原子重载（#440；失败保留旧配置与实例；`AccountManager.ReloadPluginConfig` 广播到各账号） |
 | `DisablePlugin(ctx, name)` / `EnablePlugin(ctx, name)` | 运行期启停 |
 
 `HostConfig` 关键字段：`Scope`、`Account`、`Registry`、`Emitter`、`State`、`Engine`、`FSM`、`Scheduler`、`I18n`、`Logs`、`Config`、`Services`、`Disabled`、`Logger`、`Bus`、`Resolver`、`SetupTimeout`、`Primitives`（`clock.Source`，#441；缺省为真实实现）。
