@@ -276,7 +276,7 @@ func evalFunction(name string, args []any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		n, err := strconv.Atoi(strings.TrimSpace(s))
 		if err != nil {
 			return 0, nil
 		}
