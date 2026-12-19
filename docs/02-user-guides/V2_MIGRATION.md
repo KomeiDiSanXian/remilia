@@ -218,6 +218,16 @@ ha:
 - `ha.lease.ttl/renew/grace` 非法值（`ttl <= 0`、`renew <= 0`、`grace < 0`、
   `renew >= ttl`、`grace >= ttl` 或非法 duration）会被 `remilia --check`/启动拒绝；
   默认值为 `10s/3s/0s`。
+- node 模式默认必须 `ha.outbox.backend: redis`（文件 outbox 在崩溃接管时会丢失未发送
+  效果）；仅明确接受数据丢失风险时可显式 `ha.outbox.allow_unsafe_file: true`，启动与
+  doctor 会告警。多账号的 `spool_dir`/`outbox_dir`/`state_dir` 必须互不相同且不嵌套；
+  仅明确接受并发数据损坏风险时可显式 `ha.allow_unsafe_shared_dirs: true`。重复监听
+  地址（账号平台 reverse/webhook、启用的 webhook connector、admin、独立 pprof）
+  一律在 `--check`/启动/doctor 拒绝（`pprof.listen` 复用 `admin.listen` 除外）。
+- Redis outbox 新增账号级持久 epoch 水位 key `{a:<tenant>/<platform>/<account>}:ob:epoch`
+  （无 TTL，只增不减），用于在 TURN 释放/过期后继续 fencing 旧 epoch；旧 keyspace
+  升级时首次 claim/enqueue 自动初始化，无需迁移数据。仅在账号停用且所有实例停止后
+  整体删除该账号 outbox 前缀时一并清理；不要单独删除水位 key。
 
 - 账号 lease key 为 `account/{tenant}/{platform}/{account}`；`epoch` 随接管
   单调递增，并注入 `DedupStore.Claim` 与 `Effect`。

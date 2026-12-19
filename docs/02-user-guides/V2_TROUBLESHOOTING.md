@@ -102,8 +102,22 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
   drain 用 `remilia drain` 或 `POST /api/v1/accounts/{tenant}/{platform}/{account}/drain`，
   步骤见 [账号 drain 与滚动升级](../04-operations/DRAIN.md)。
 - `epoch` 每次接管递增；旧 owner 的下一次 `Renew`/`renewTurn` 失败后停止发送。
+- Redis outbox 为每个账号维护持久 epoch 水位 key `{a:<tenant>/<platform>/<account>}:ob:epoch`
+  （无 TTL，只增不减）：`enqueue`/`requeue`/`claim turn`/`renewTurn`/`finish`/重试状态/
+  dead-letter 都会拒绝低于水位的旧 epoch。即使 TURN key 已释放或 TTL 过期，旧 epoch
+  也不能再 claim 发送；升级旧 keyspace 时首次 claim/enqueue 会从现存 TURN/调用方
+  epoch 初始化水位。只有账号停用并停止所有实例后、整体删除该账号 outbox 前缀时才
+  清理水位 key；不要单独删除 `...:ob:epoch`（否则旧实例可能重新获得发送权）。
 - **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
   的 owner 标识会混淆排障。
+- **监听/目录拓扑校验（#646）**：会实际绑定监听的账号 reverse/webhook、启用的
+  webhook connector、`admin.listen` 与独立的 `observability.pprof.listen` 在规范化后
+  （通配地址/`localhost`/回环别名/端口数值）不得同端口冲突；`pprof.listen` 等于
+  `admin.listen` 时复用 admin mux 允许。不同账号/字段的 `spool_dir`/`outbox_dir`/
+  `state_dir` 不得相同或嵌套（尾斜杠/点段/Windows 大小写按平台规范化）；冲突会在
+  `--check`/启动/`doctor` 失败并点名双方账号、字段与路径。仅在明确接受并发数据
+  损坏风险时可显式设置 `ha.allow_unsafe_shared_dirs: true`（启动与 doctor 会告警/
+  记录豁免）。
 - `mode: node` 使用 Redis lease 必须显式：
   ```yaml
   ha:
@@ -128,10 +142,12 @@ v2 是 **at-least-once**：
 
 1. 确认 gateway/OneBot 侧是否按 `Effect.DedupKey` 去重；没有的话只能接受
    `Send→Mark` 窗口内的重复。
-2. `mode: node` 必须用 `ha.outbox.backend: redis`；`file` 后端在跨机接管时
-   会丢失未发送效果，且 `sent:` 只能用本进程内存。
-3. 不要手工删除 Redis 的 `...:ob:q:*` / `...:ob:e:*`，除非确认对应账号已停；
-   否则可能造成效果丢失或重复。
+2. `mode: node` 默认必须用 `ha.outbox.backend: redis`；`file` 后端在跨机接管时
+   会丢失未发送效果，且 `sent:` 只能用本进程内存，`--check`/启动/doctor 默认拒绝
+   （显式 `ha.outbox.allow_unsafe_file: true` 才放行，启动与 doctor 会告警数据丢失风险）。
+3. 不要手工删除 Redis 的 `...:ob:q:*` / `...:ob:e:*` / `...:ob:turn:*` /
+   `...:ob:epoch`，除非确认对应账号已停；否则可能造成效果丢失、重复或旧 epoch
+   重新取得发送权。账号停用并删除整个 outbox 前缀时水位 key 一并清理即可。
 
 ## 5. Lease / 存储故障
 

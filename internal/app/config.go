@@ -1234,12 +1234,20 @@ type HAConfig struct {
 	// ClusterLeader 为 true 时用同一 lease 后端竞选 cluster leader，
 	// 仅 leader 启动 Cluster 插件。
 	ClusterLeader bool `yaml:"cluster_leader"`
+	// AllowUnsafeSharedDirs 显式允许不同账号/字段共享或嵌套 spool/outbox/state
+	// 目录（#646）。默认 false：重叠目录会被 --check/启动拒绝并给出双方账号与
+	// 路径；为 true 时放行但启动与 doctor 会显式告警，并发运行可能损坏数据。
+	AllowUnsafeSharedDirs bool `yaml:"allow_unsafe_shared_dirs"`
 }
 
 // OutboxConfig 是效果 outbox 配置。
 type OutboxConfig struct {
 	Backend string `yaml:"backend"` // file | redis
 	Addr    string `yaml:"addr"`
+	// AllowUnsafeFile 显式允许 ha.mode: node 使用 file outbox（#646）。
+	// 默认 false：node 模式必须使用 Redis outbox，否则崩溃接管会丢失未发送
+	// 效果；为 true 时放行但启动与 doctor 会显式告警数据丢失风险。
+	AllowUnsafeFile bool `yaml:"allow_unsafe_file"`
 }
 
 // LeaseConfig 是租约配置。
@@ -1795,6 +1803,9 @@ func (c *Config) validate() error {
 		if err := c.validateNodeSharedRedis(); err != nil {
 			return err
 		}
+		if c.HA.Outbox.Backend == "file" && !c.HA.Outbox.AllowUnsafeFile {
+			return errors.New("config: ha.mode node requires ha.outbox.backend: redis; the file outbox loses pending effects on crash takeover (set ha.outbox.backend: redis, or explicitly accept data loss with ha.outbox.allow_unsafe_file: true)")
+		}
 	}
 	if len(c.Accounts) == 0 {
 		return errors.New("config: at least one account is required")
@@ -1915,6 +1926,9 @@ func (c *Config) validate() error {
 		default:
 			return fmt.Errorf("config: account[%d]: unsupported reply_policy %q", i, a.ReplyPolicy)
 		}
+	}
+	if err := c.validateTopology(); err != nil {
+		return err
 	}
 	switch c.HA.Lease.Backend {
 	case "memory", "file", "redis", "etcd", "k8s":
