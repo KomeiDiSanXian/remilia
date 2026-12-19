@@ -275,6 +275,7 @@ type harnessOptions struct {
 	authorizer     *stubAuthorizer
 	start          time.Time
 	omitHTTPClient bool
+	store          state.Store
 }
 
 func newHarness(t *testing.T, opts harnessOptions) *testHarness {
@@ -293,7 +294,10 @@ func newHarness(t *testing.T, opts harnessOptions) *testHarness {
 		IDGenerator: clock.NewSeededIDGenerator(440),
 	}
 	account := identity.AccountRef{Tenant: "default", Platform: "onebot", Account: "10001"}
-	st := state.NewMemory()
+	st := opts.store
+	if st == nil {
+		st = state.NewMemory()
+	}
 	eng := engine.New()
 	eng.SetPrimitives(primitives)
 	fsmMgr := fsm.New(st)

@@ -2,6 +2,8 @@
 package middleware
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -42,14 +44,17 @@ func WithCooldownNamespace(ns string) CooldownOption {
 // 透传给 state.WithTTL 会写出永久存在的 handler:sender 键。这里与 Dedup 对
 // ttl <= 0 的回退 guard 保持一致，将其归一化为有限默认值；调用方/配置解析
 // 应显式处理 <= 0（视为未配置或非法），不要把 0 当作“禁用冷却”传给 Cooldown。
-const defaultCooldownTTL = time.Minute
+const (
+	defaultCooldownTTL     = time.Minute
+	defaultCooldownMessage = "操作太频繁，请稍后再试。"
+)
 
 // Cooldown 按 handler + 发送者做冷却；同一 handler 的同一用户 d 内只执行一次。
 //
 // d <= 0 时不会传给 state.WithTTL(0)（那会产生永久键），而是回退到有限默认值
 // defaultCooldownTTL（1 分钟，与 Dedup 的 ttl <= 0 回退模式一致）。
 func Cooldown(store state.Store, d time.Duration, opts ...CooldownOption) engine.Middleware {
-	cfg := cooldownConfig{namespace: "cooldown", message: "操作太频繁，请稍后再试。"}
+	cfg := cooldownConfig{namespace: "cooldown", message: defaultCooldownMessage}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -64,11 +69,36 @@ func Cooldown(store state.Store, d time.Duration, opts ...CooldownOption) engine
 	}
 	return func(next engine.Handler) engine.Handler {
 		return func(c *engine.Context) error {
+			ctx := c.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("middleware: cooldown: %w", err)
+			}
 			key := c.HandlerID() + ":" + c.Event().Sender.ID
-			if _, err := store.Get(c.Context(), cfg.namespace, key); err == nil {
+
+			// 修复 #588：Get 只作为冷却命中的快路径与错误上抛；真正占用必须
+			// 通过 CAS/条件写原子 claim，否则并发 Get 同时未命中后会分别在
+			// Put 后执行 handler，绕过冷却限制。
+			if _, err := store.Get(ctx, cfg.namespace, key); err == nil {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: cfg.message})
+			} else if !errors.Is(err, state.ErrNotFound) {
+				return fmt.Errorf("middleware: cooldown: %w", err)
+			}
+
+			claimed, err := claimOnce(ctx, store, cfg.namespace, key, d)
+			if err != nil {
+				if claimed {
+					releaseClaim(ctx, store, cfg.namespace, key)
+				}
+				return fmt.Errorf("middleware: cooldown: %w", err)
+			}
+			if !claimed {
 				return c.Reply(event.Segment{Type: event.SegmentText, Text: cfg.message})
 			}
-			if err := store.Put(c.Context(), cfg.namespace, key, []byte("1"), state.WithTTL(d)); err != nil {
+			if err := ctx.Err(); err != nil {
+				releaseClaim(ctx, store, cfg.namespace, key)
 				return fmt.Errorf("middleware: cooldown: %w", err)
 			}
 			return next(c)
