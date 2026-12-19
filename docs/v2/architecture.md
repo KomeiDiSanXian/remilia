@@ -12,31 +12,43 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 | `event` | 不可变 wire 事件、`DedupKey`、`Seq`、Segment/Chat/User、命令文本提取 |
 | `effect` | 效果模型、幂等键、`Emitter`、`Outbox`；`effect/fileoutbox` 与 `effect/redisoutbox`（重试、`sent:` 去重、DLQ） |
 | `transport` | `Source`/`Codec`/`Sink`、`Capabilities`、management 接口、`ErrNotSupported`、`As[T]`；平台适配器 `onebot`/`telegram`/`milky`/`satori`/`discord`/`qq`/`wechat`/`terminal`/`webhook`/`mock`；`transport/conformance` 一致性套件 |
-| `spool` | 入口持久化队列；`spool/wal`（组提交 + 历史归档 `Historian`）、`spool/redisstream`、`memory` |
+| `delivery` | spool 与 transport 共享的中立投递 wire 类型（`Delivery`/`Receipt`/`Pos`/`RawEvent`/`Cursor`）；`transport` 通过类型别名保持公共 API 兼容（#627） |
+| `spool` | 入口持久化队列；`spool/wal`（组提交 + 历史归档 `Historian`）、`spool/redisstream`、`memory`；只依赖 `delivery`，配额错误通过后端中立 `spool.ErrQuotaExceeded`/`QuotaExceeded()` 分类（#626/#627） |
 | `lease` | 账号租约与 fencing epoch；`memory`/`file`/`redis`/`etcd`/`k8s` 后端 |
 | `state` | 通用状态 `Get/Put/CAS/Delete/List`、TTL、`Scoped`；`memory`/`filestore`/`sqlitestore`/`redisstore`、dedup/sent 辅助 |
-| `runtime` | `Runtime`（账号运行时）、`AccountManager`（reconcile/接管/drain/placement）、`ChatRunnerSet`（同 chat 串行 + interactive/bulk 调度）、健康与 drain 状态机 |
+| `runtime` | `Runtime`（账号运行时，按 ingress/dispatch/emit/drain 等职责拆分文件与窄端口：`DependencyStatus`/`MediaPreparer`/`QuotaClassifier`/`Lifecycle`/`PluginConfigReloader`）、`AccountManager`（reconcile/接管/lease/drain 编排/placement）、`ChatRunnerSet`（同 chat 串行 + interactive/bulk 调度）、健康与单一 owner drain 状态快照；不导入 `plugin` 或具体 `spool/wal`/`spool/redisstream`（#626/#627） |
 | `engine` / `command` / `fsm` / `scheduler` / `job` / `middleware` / `i18n` | 同步 COW 匹配/执行引擎、命令定义与 `Argument`/`Bind`/`Validated`、多步会话（缓存/世代 CAS/墓碑）、定时与 cron、后台作业（重试/退避/链式/历史）、中间件（Dedup/Cooldown）、locale 模板与热重载 |
-| `qos` | 每账号入口令牌桶/日配额、Redis outbox shard 的平滑加权轮询（SWRR）、interactive/bulk 分类与权重、`GuardedSpool` |
-| `media` | 内容寻址（sha256）媒体缓存：分片文件、LRU/TTL/上限/GC、AES-GCM 可选加密、上传缓存 `(platform, account, hash)`、`PrepareEffect` 与 `Uploader`/`Fetcher`/`Resolver` |
+| `qos` | 每账号入口令牌桶/日配额、Redis outbox shard 的平滑加权轮询（SWRR）、interactive/bulk 分类与权重、`GuardedSpool`；可选 `WithState` 持久化 daily_used/token bucket/throttle 统计并用 lease epoch fencing（#630） |
+| `media` | 内容寻址（sha256）媒体缓存：分片文件、LRU/TTL/上限/GC、AES-GCM 可选加密、上传缓存 `(platform, account, hash)`、`PrepareEffect` 与 `Uploader`/`Fetcher`/`Resolver`；所有 URL 下载统一委托 `transport.HTTPMediaDownload`（#628），上传缓存通过 `transport.MediaUploadCache` 注入端口解耦适配器 |
 | `interaction` | 按钮回调 token 持久化注册表与 `Router`：绑定 chat/user/TTL、单次消费 CAS、去重、`AwaitChoice`/`ApplyTextChoice` |
 | `egress` | 出站事件/效果订阅：版本化 `Envelope`、过滤、HMAC+timestamp 签名、重试与 JSONL DLQ；`egress/redis` 可选 Redis Stream sink |
 | `connector` | 非平台入站连接器 SDK：`Source` 契约/错误分类/状态、`Codec` 包装、模板映射、`conformance` 一致性套件；`connector/webhook`（HMAC+timestamp 签名 webhook）与 `connector/poll`（RSS/Atom 条件轮询，ETag/Last-Modified、退避与持久游标） |
 | `observability` | OpenTelemetry OTLP/HTTP tracing、span/属性辅助、受保护 pprof 与 coredump dump hook（Prometheus 仍由 `control` 暴露） |
 | `doctor` | 启动前只读自检（11 项检查：config/data-dir/state/lease/spool/outbox/admin/platform-credentials/plugins/plugin-installations/clock-skew）与 JSON 报告 |
 | `ai` | 框架级 AI 原语：`Provider`（echo/OpenAI/Anthropic 兼容）、`Tool`/`Registry`（权限检查与原子 `Replace`）、`MCPClient`（Streamable HTTP/旧版 SSE/stdio、分页、通知与重连）、`EmbeddingProvider`（none/fake/OpenAI 兼容）与 `VectorIndex`（in-state 版本化索引）、`KnowledgeBase`（state 确定性分块/嵌入/BM25+向量混合检索，默认无嵌入回退关键词） |
-| `plugin` | `Manifest`/`Descriptor`/`Registry`/`Scope`/`Host`/`Context`、`ConfigSchema`/`ValidateConfig`、`Deps`/`OptionalDeps`、`Bus`、`Reload`、Leader、依赖 generation/revision |
+| `plugin/core` | 轻量 leaf 核心：`Manifest`/`Scope`/`Capability`/`ConfigSchema`/`ValidateConfig`/`Version`/`Dependency`/标识校验；不依赖 engine/fsm/scheduler/AI/state/lease，供 manifest-only 工具（pkgmgr/scaffold/pluginlint）使用（#627） |
+| `plugin` | `Descriptor`/`Registry`/`Host`/`Context`、`Bus`、`Reload`、Leader/`LeaderFence`、依赖 generation/revision；通过兼容别名继续暴露 `plugin/core` 的公共类型 |
 | `plugin/wasm` | wazero 沙箱运行时：JSON ABI（`alloc`/`handle`）、`remilia_host.host_log|host_now`、内存/超时/响应/模块大小限制、事件桥接、`external_plugins` |
 | `plugin/trust` | 插件供应链：`plugin.lock`、manifest/artifact sha256、ed25519 签名、密钥撤销、`require_signature`、CI `pluginlint` 漂移校验 |
 | `plugin/pkgmgr` | 插件包管理器：本地/HTTPS 注册表 schema 1、semver/通道解析、签名/校验和/归档安全、事务 journal 原子提交/恢复、有界回滚、离线 verify/list/outdated、审计与 SBOM（#427） |
 | `control` | admin HTTP API：只读视图（accounts/leases/shards/connectors/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload/config write）、幂等、审计、pprof（owner） |
 | `dlq` | handler 失败持久化死信日志（JSONL） |
 | `chaos` | drain/接管等故障注入测试辅助 |
-| `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring |
+| `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring；`BuildRuntimeWithOptions` 使用 cleanup stack 保证部分构建失败逆序释放资源（#626）；node/cluster 持久化状态与 scope 前缀（`@node/<id>`、`@cluster`）校验/打开（#629） |
+| `internal/archtest` | 可执行的架构依赖检查：禁止 manifest/tooling 重依赖、runtime 窄导入、核心组级无环（#626/#627） |
 | `internal/jsonx` / `internal/logbuf` / `internal/replay` / `internal/ttlmap` | JSON v2 封装、日志环形缓冲、离线回放报告/diff、TTL map |
 | `cmd/remilia` | 发行版入口：`--check`、`doctor`、`drain`、`plugin`（安装/更新/回滚/移除/列表/过期/离线校验/恢复）、`--version`、服务启动与信号处理 |
 | `cmd/remilia-dlq` / `cmd/remilia-import` / `cmd/remilia-replay` | DLQ 列表/重放、v1 数据导入、离线历史回放与基线 diff |
 | `cmd/plugin-sign` / `cmd/transport-matrix` / `tools/pluginlint` | 插件签名/验签、能力矩阵生成与校验、插件 Manifest/状态/锁文件 lint |
+
+## 1.1 依赖方向与架构约束（#626/#627）
+
+- **leaf 核心**：`delivery`（投递 wire）、`event`、`identity`、`plugin/core`、`plugin/trust` 不依赖上层运行时/插件宿主。`plugin/pkgmgr`、`plugin/scaffold`、`tools/pluginlint` 只依赖 `plugin/core`/`plugin/trust` 等轻量包，不得传递依赖 `engine`/`fsm`/`scheduler`/`ai`/`state`/`lease`。
+- **runtime 窄端口**：`runtime` 不导入 `plugin`（依赖快照为自有 `runtime.DependencyStatus`，由 `internal/app` 投影）或具体 `spool/wal`/`spool/redisstream`（配额分类通过 `Config.QuotaClassifier` 默认 `spool.IsQuotaExceeded`；媒体预处理通过 `Config.MediaPreparer` 注入）。drain 状态唯一所有者是 `Runtime.drainState`，对外只读不可变 `DrainSnapshot`；`AccountManager` 不保存第二份 drain phase/时间/错误。
+- **组级无环**：`media` 只依赖 `transport`，transport 适配器通过 `transport.MediaUploadCache` 注入上传缓存（不再导入 concrete `media`）；`spool` 只依赖 `delivery` 与 `transport` 无关的语义类型（不再导入 `transport`），transport 适配器可依赖 `spool`；`secret/backup` 不再导入 `state`，state 快照/恢复能力迁到 `backup` 包（`SnapshotState`/`RestoreState`）。
+- **自动检查**：`internal/archtest` 在常规 `go test ./...` 中执行 `go list` 依赖检查，任何新增禁止边或核心组级循环都会失败；`make test` / CI 的全量测试自动覆盖。
+- **node/cluster 状态归属**：账号状态前缀为 `<tenant>/<platform>/<account>/`；node 插件状态使用 `@node/<node-id>/`，cluster 插件状态使用 `@cluster/`（共享 state 后端），由 `cmd/remilia` 打开并校验。存在 node/cluster 插件时 `state.backend=memory` 或缺少 `state.dir` 的 file/sqlite 配置被 `--check`/启动/doctor 拒绝；cluster Host 的 durable scheduler 绑定 `plugin.LeaderFence`（leader lease epoch），失租即 fencing。node/cluster 状态不在账号备份范围内，`remilia backup create` 在 manifest excluded 中显式报告。
+- **插件 AI 工具目录**：node/cluster Host 共享一个 `ai.ToolHub`，账号 Host 通过 `HostConfig.AIToolCatalogs` 聚合父目录并保持本地工具隔离；冲突确定性拒绝，生命周期移除仅清理本 owner（#631）。
 
 ## 2. 事件路径
 

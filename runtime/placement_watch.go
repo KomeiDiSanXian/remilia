@@ -299,9 +299,9 @@ func (m *AccountManager) RebalancePlacement(ctx context.Context, dryRun bool) (P
 	policy := m.cfg.Placement
 	owned := make([]placementOwnedSnapshot, 0, len(m.entries))
 	for _, entry := range m.entries {
-		phase := entry.phase
-		if phase == "" {
-			phase = DrainPhaseRunning
+		phase := DrainPhaseRunning
+		if entry.rt != nil {
+			phase = entry.rt.DrainPhase()
 		}
 		owned = append(owned, placementOwnedSnapshot{account: entry.account, phase: phase, rt: entry.rt})
 	}
@@ -494,7 +494,7 @@ func (m *AccountManager) RebalancePlacement(ctx context.Context, dryRun bool) (P
 		key := act.Account.Key()
 		m.mu.Lock()
 		entry, stillOwned := m.entries[key]
-		if !stillOwned || entry == nil || entry.phase == DrainPhaseDraining || m.placementMoving[key] {
+		if !stillOwned || entry == nil || entry.rt == nil || entry.rt.DrainPhase() == DrainPhaseDraining || m.placementMoving[key] {
 			m.mu.Unlock()
 			continue
 		}

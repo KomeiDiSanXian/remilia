@@ -102,18 +102,83 @@ func (e *DrainIncompleteError) Unwrap() error { return e.Err }
 // Is 让 errors.Is(err, ErrDrainIncomplete) 成立。
 func (e *DrainIncompleteError) Is(target error) bool { return target == ErrDrainIncomplete }
 
+// drainState 是 Runtime 独占的 drain 执行状态（#626）。
+//
+// 所有字段只在 Runtime.mu 下读写；AccountManager 不保存副本，只通过
+// Runtime.DrainSnapshot / DrainPhase 观察，从而保证直接 Runtime.Drain 与
+// AccountManager.Status/Draining 在任何观察点一致。
+type drainState struct {
+	phase    DrainPhase
+	started  time.Time
+	finished time.Time
+	err      string
+}
+
+func (s *drainState) resetForStart() {
+	s.phase = DrainPhaseRunning
+	s.started = time.Time{}
+	s.finished = time.Time{}
+	s.err = ""
+}
+
+// DrainSnapshot 是不可变的 drain 状态快照（#626）。
+type DrainSnapshot struct {
+	Phase           DrainPhase `json:"phase"`
+	Reason          string     `json:"reason,omitempty"`
+	StartedAt       time.Time  `json:"started_at,omitzero"`
+	FinishedAt      time.Time  `json:"finished_at,omitzero"`
+	DurationSeconds float64    `json:"duration_seconds"`
+	SpoolPending    uint64     `json:"spool_pending"`
+	OutboxPending   int        `json:"outbox_pending"`
+	Error           string     `json:"error,omitempty"`
+}
+
+// drainPhaseLocked 在持有 r.mu 时根据 stopped/phase 计算对外 phase。
+func (r *Runtime) drainPhaseLocked() DrainPhase {
+	switch {
+	case r.drain.phase == "":
+		return DrainPhaseRunning
+	case r.stopped && r.drain.phase != DrainPhaseDrained:
+		return DrainPhaseStopped
+	default:
+		return r.drain.phase
+	}
+}
+
 // DrainPhase 返回当前 handover 状态。
 func (r *Runtime) DrainPhase() DrainPhase {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	switch {
-	case r.phase == "":
-		return DrainPhaseRunning
-	case r.stopped && r.phase != DrainPhaseDrained:
-		return DrainPhaseStopped
-	default:
-		return r.phase
+	return r.drainPhaseLocked()
+}
+
+// DrainSnapshot 返回 Runtime 当前 drain 状态的不可变快照（#626）。
+func (r *Runtime) DrainSnapshot() DrainSnapshot {
+	if r == nil {
+		return DrainSnapshot{Phase: DrainPhaseRunning}
 	}
+	r.mu.Lock()
+	phase := r.drainPhaseLocked()
+	started := r.drain.started
+	finished := r.drain.finished
+	errText := r.drain.err
+	r.mu.Unlock()
+	snap := DrainSnapshot{
+		Phase:      phase,
+		StartedAt:  started.UTC(),
+		FinishedAt: finished.UTC(),
+		Error:      errText,
+	}
+	if phase != DrainPhaseRunning {
+		snap.Reason = lease.ReasonDrained
+	}
+	if !started.IsZero() && !finished.IsZero() {
+		if d := finished.Sub(started); d > 0 {
+			snap.DurationSeconds = d.Seconds()
+		}
+	}
+	snap.SpoolPending, snap.OutboxPending = r.drainProgress(context.Background())
+	return snap
 }
 
 // OutboxPending 返回本进程 outbox 待处理效果数；未实现 PendingReporter 时为 0。
@@ -156,29 +221,29 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 		return r.finishDrainResult(res, started), nil
 	}
 	if !r.active {
-		switch r.phase {
+		switch r.drain.phase {
 		case DrainPhaseDrained, DrainPhaseStopped:
 			// prepared 或已经完整 drain 过：没有 intake/在途事件需要排空。
 			r.mu.Unlock()
-			res.Phase = r.phase
+			res.Phase = r.drain.phase
 			res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 			return r.finishDrainResult(res, started), nil
 		case DrainPhaseDraining:
 			// ctx 超时后的重试：intake 已停止，继续等待剩余阶段。
 		default:
-			r.phase = DrainPhaseDrained
-			r.drainFinished = r.cfg.Primitives.Now()
+			r.drain.phase = DrainPhaseDrained
+			r.drain.finished = r.cfg.Primitives.Now()
 			r.mu.Unlock()
 			res.Phase = DrainPhaseDrained
 			res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 			return r.finishDrainResult(res, started), nil
 		}
 	} else {
-		r.phase = DrainPhaseDraining
-		if r.drainStarted.IsZero() {
-			r.drainStarted = started
+		r.drain.phase = DrainPhaseDraining
+		if r.drain.started.IsZero() {
+			r.drain.started = started
 		}
-		r.drainErr = ""
+		r.drain.err = ""
 		// Ready 立即变为 false：节点不再接收新流量，但 runtime 仍可处理已排队事件。
 		r.active = false
 	}
@@ -233,12 +298,12 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 
 	r.mu.Lock()
 	if r.stopped {
-		r.phase = DrainPhaseStopped
+		r.drain.phase = DrainPhaseStopped
 	} else {
-		r.phase = DrainPhaseDrained
-		r.drainFinished = r.cfg.Primitives.Now()
+		r.drain.phase = DrainPhaseDrained
+		r.drain.finished = r.cfg.Primitives.Now()
 	}
-	phase := r.phase
+	phase := r.drain.phase
 	lifetimeCancel := r.lifetimeCancel
 	r.mu.Unlock()
 	if phase == DrainPhaseDrained && lifetimeCancel != nil {
@@ -366,8 +431,8 @@ func (r *Runtime) drainProgress(ctx context.Context) (uint64, int) {
 func (r *Runtime) drainIncomplete(ctx context.Context, res DrainResult, stage string, cause error, started time.Time) (DrainResult, error) {
 	res.SpoolPending, res.OutboxPending = r.drainProgress(ctx)
 	r.mu.Lock()
-	r.drainErr = cause.Error()
-	res.Phase = r.phase
+	r.drain.err = cause.Error()
+	res.Phase = r.drainPhaseLocked()
 	r.mu.Unlock()
 	finish := r.finishDrainResult(res, started)
 	return finish, &DrainIncompleteError{

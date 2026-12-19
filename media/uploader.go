@@ -81,6 +81,28 @@ func NewUploader(cfg UploaderConfig) (*Uploader, error) {
 	}, nil
 }
 
+// UploadCached 实现 transport.MediaUploadCache（#627），供适配器注入使用。
+func (c *Cache) UploadCached(ctx context.Context, platform, account string, m transport.Media, scope, kind, name string, upload transport.MediaUploader) (string, error) {
+	if c == nil {
+		return "", errors.New("media: cache is nil")
+	}
+	if upload == nil {
+		return "", errors.New("media: transport.MediaUploader is required")
+	}
+	wrapper, err := NewUploader(UploaderConfig{
+		Store:    c.Store,
+		Cache:    c.Uploads,
+		Uploader: upload,
+		CacheMeta: func(string, transport.Media) UploadCacheMeta {
+			return UploadCacheMeta{Scope: scope, Kind: kind, Name: name}
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return wrapper.Upload(ctx, platform, account, m)
+}
+
 // Uploader 返回绑定到该缓存的上传包装器。
 func (c *Cache) Uploader(up transport.MediaUploader) *Uploader {
 	wrapper, err := NewUploader(UploaderConfig{

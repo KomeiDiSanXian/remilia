@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/builtin/all"
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/control"
@@ -36,7 +37,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/secret"
-	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"sort"
 )
 
@@ -230,6 +230,11 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
 		return err
 	}
+	// #629：node/cluster 插件状态与集群调度必须持久化；memory 或缺少 state.dir
+	// 的 file/sqlite 配置在 --check 与启动时明确拒绝，不静默使用进程内易失状态。
+	if err := app.ValidatePluginScopeState(cfg, registry, cfg.DisabledPlugins()); err != nil {
+		return err
+	}
 	if *check {
 		// #361：--check 复用插件的 ConfigSchema 校验（与启动时 validatePluginConfig
 		// 相同的默认值/类型/未知键策略），只做 schema 校验，不执行 Setup 或 IO。
@@ -268,6 +273,9 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	// 启动时显式警告，并可用 state.max_entries 让误用快速失败。
 	if cfg.State.Backend == "file" {
 		log.Printf("[warn] state.backend=file rewrites the entire namespace file on every write; use state.backend=sqlite or redis for large state (state.max_entries can cap a namespace)")
+	}
+	if cfg.State.Backend == "memory" && cfg.QoS.FairEnabled() && cfg.QoS.Settings().QuotaEnabled() {
+		log.Printf("[warn] state.backend=memory with qos quota: daily_used/token bucket state is process-local and resets on drain/resume/restart; use state.backend=file/sqlite/redis for persistent quotas")
 	}
 	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -446,8 +454,20 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	nodeServices := runtimeServices(cancel, draining, mediaCache, identityManager)
 	extensions := plugin.NewExtensionRegistry()
-	nodeState := state.NewMemory()
-	nodeScheduler := scheduler.New()
+	sharedAITools := coreai.NewToolHub()
+	nodeState, clusterState, closePluginState, err := app.OpenPluginStateStores(ctx, cfg, cfg.Node.ID)
+	if err != nil {
+		return fmt.Errorf("plugin scope state: %w", err)
+	}
+	defer func() {
+		if closeErr := closePluginState(); closeErr != nil {
+			log.Printf("[remilia] plugin scope state close: %v", closeErr)
+		}
+	}()
+	nodeScheduler := scheduler.New(
+		scheduler.WithState(nodeState),
+		scheduler.WithNamespace("scheduler"),
+	)
 	eventRouter := &nodeClusterEventRouter{}
 	nodeHost, err := newPluginHost(plugin.HostConfig{
 		Scope:      plugin.ScopeNode,
@@ -462,6 +482,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		State:      nodeState,
 		Scheduler:  nodeScheduler,
 		Extensions: extensions,
+		AITools:    sharedAITools,
 	})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
@@ -492,8 +513,12 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			Owner:         cfg.Node.ID,
 			TTL:           duration(cfg.HA.Lease.TTL),
 			RenewInterval: duration(cfg.HA.Lease.Renew),
-			NewHost: func() (*plugin.Host, error) {
-				sched := scheduler.New()
+			NewHostWithFence: func(fence *plugin.LeaderFence) (*plugin.Host, error) {
+				sched := scheduler.New(
+					scheduler.WithState(clusterState),
+					scheduler.WithNamespace("scheduler"),
+					scheduler.WithOwnership(fence),
+				)
 				h, err := newPluginHost(plugin.HostConfig{
 					Scope:      plugin.ScopeCluster,
 					Registry:   registry,
@@ -503,9 +528,10 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 					Logger:     logger,
 					I18n:       bundle,
 					Logs:       logs,
-					State:      nodeState,
+					State:      clusterState,
 					Scheduler:  sched,
 					Extensions: extensions,
+					AITools:    sharedAITools,
 				})
 				if err != nil {
 					return nil, err
@@ -566,7 +592,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, eventRouter)
+		return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, sharedAITools, eventRouter)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -862,10 +888,10 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 
 // buildRuntime 保留既有测试/调用签名，不注入密钥脱敏注册表。
 func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
-	return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, nil, mediaCache, version, identityManager, shutdown, egress, admin, extensions, eventDispatchers...)
+	return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, nil, mediaCache, version, identityManager, shutdown, egress, admin, extensions, nil, eventDispatchers...)
 }
 
-func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
 	var eventDispatcher plugin.EventDispatcher
 	if len(eventDispatchers) > 0 {
 		eventDispatcher = eventDispatchers[0]
@@ -885,6 +911,7 @@ func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig
 		Admin:           admin,
 		Extensions:      extensions,
 		EventDispatcher: eventDispatcher,
+		AITools:         sharedAITools,
 	}, app.RuntimeOptions{})
 }
 

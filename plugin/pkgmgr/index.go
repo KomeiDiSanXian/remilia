@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -55,7 +55,7 @@ type Version struct {
 // parsedVersion 缓存解析后的语义化版本与派发通道。
 type parsedVersion struct {
 	entry   Version
-	version plugin.Version
+	version core.Version
 	channel string
 }
 
@@ -153,7 +153,7 @@ func validateVersionEntry(pkgName string, entry *Version) (parsedVersion, error)
 	if rawVersion != entry.Version {
 		return parsedVersion{}, errors.New("version has leading/trailing whitespace")
 	}
-	v, err := plugin.ParseVersion(rawVersion)
+	v, err := core.ParseVersion(rawVersion)
 	if err != nil {
 		return parsedVersion{}, fmt.Errorf("invalid version %q: %w", entry.Version, err)
 	}
@@ -229,7 +229,7 @@ func validateVersionEntry(pkgName string, entry *Version) (parsedVersion, error)
 	return parsedVersion{entry: *entry, version: v, channel: entry.Channel}, nil
 }
 
-func deriveChannel(v plugin.Version) string {
+func deriveChannel(v core.Version) string {
 	if len(v.Pre) == 0 {
 		return "stable"
 	}
@@ -240,7 +240,7 @@ func deriveChannel(v plugin.Version) string {
 }
 
 func validatePluginName(name string) error {
-	return plugin.ValidatePluginName(name)
+	return core.ValidatePluginName(name)
 }
 
 func validateHash(value, field string) error {
@@ -357,7 +357,7 @@ func artifactKind(ref string) (artifactFormat, error) {
 
 // channelAllows 与 builtin/updater 相同：stable 只收正式版；rc 收 rc 预发布；
 // beta 或 allow_prerelease 接受所有预发布。
-func channelAllows(channel string, v plugin.Version, allowPrerelease bool) bool {
+func channelAllows(channel string, v core.Version, allowPrerelease bool) bool {
 	if len(v.Pre) == 0 {
 		return true
 	}
@@ -368,13 +368,13 @@ func channelAllows(channel string, v plugin.Version, allowPrerelease bool) bool 
 }
 
 // parseConstraint 解析仅版本约束文本（复用 plugin 依赖约束语法）。
-func parseConstraint(pluginName, constraint string) (plugin.Dependency, error) {
+func parseConstraint(pluginName, constraint string) (core.Dependency, error) {
 	if strings.TrimSpace(constraint) == "" {
-		return plugin.ParseDependency(pluginName)
+		return core.ParseDependency(pluginName)
 	}
-	dep, err := plugin.ParseDependency(pluginName + "@" + strings.TrimSpace(constraint))
+	dep, err := core.ParseDependency(pluginName + "@" + strings.TrimSpace(constraint))
 	if err != nil {
-		return plugin.Dependency{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		return core.Dependency{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	return dep, nil
 }

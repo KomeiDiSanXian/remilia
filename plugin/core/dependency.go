@@ -1,4 +1,4 @@
-package plugin
+package core
 
 import (
 	"errors"
@@ -389,17 +389,4 @@ func parseDependencies(specs []string) ([]Dependency, error) {
 		out = append(out, dep)
 	}
 	return out, nil
-}
-
-// manifestDeps 是 Manifest 依赖声明解析后的缓存。
-type manifestDeps struct {
-	required []Dependency
-	optional []Dependency
-}
-
-func (d manifestDeps) all() []Dependency {
-	out := make([]Dependency, 0, len(d.required)+len(d.optional))
-	out = append(out, d.required...)
-	out = append(out, d.optional...)
-	return out
 }

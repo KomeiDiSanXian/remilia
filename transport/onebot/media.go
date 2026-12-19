@@ -2,7 +2,8 @@ package onebot
 
 // media.go 实现 OneBot v11 入站媒体下载（#433、#557）。
 //
-// 三种接入模式（reverse / forward / http_post）都支持：
+// 共享 HTTP 策略由 transport.HTTPMediaDownload 统一提供（#628 与 media.Fetcher
+// 共用同一加固策略）。三种接入模式（reverse / forward / http_post）都支持：
 //   - 事件携带的 http(s) 媒体 URL 直接按共享 HTTP 策略下载；
 //   - 仅携带 file/file_id（无 URL）时通过 OneBot API 解析下载地址：
 //     先尝试 get_file，再按请求提示（MIME/文件名）回退 get_image / get_record；

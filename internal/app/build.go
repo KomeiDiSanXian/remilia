@@ -13,6 +13,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/KomeiDiSanXian/remilia/v2/ai"
 	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/dlq"
@@ -88,6 +89,9 @@ type Deps struct {
 	// EventDispatcher 把账号事件分发给 node/cluster 级外部插件（#424）；nil 表示
 	// 不启用节点/集群事件桥接。
 	EventDispatcher plugin.EventDispatcher
+	// AITools 是 node/cluster 共享插件 AI 工具目录（#631）；账号 Host 以它为
+	// 父目录聚合跨 scope 工具，账号本地工具仍隔离在各自 Host 目录中。
+	AITools *ai.ToolHub
 }
 
 // EgressPublisher 是可选的事件出口（#237）。
@@ -176,18 +180,39 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	settings := cfg.QoS.Settings()
 	// #241：配额是 per-account 的，每个 Runtime 持有独立令牌桶；关闭 qos 时
 	// 不创建 Limiter，运行时路径与旧版本一致。
+	cleanups := &cleanupStack{}
+	failBuild := func(cause error) (*runtime.Runtime, error) {
+		return nil, errors.Join(cause, cleanups.Unwind())
+	}
+	st := opts.State
+	if st == nil {
+		var closeState func() error
+		var err error
+		st, closeState, err = BuildState(ctx, cfg, ac)
+		if err != nil {
+			return nil, err
+		}
+		cleanups.Push("state", closeState)
+	}
+	st = state.Scoped(st, account.Key())
+	fence := runtime.NewLeaseFence()
+	// 独立构建（未经过 AccountManager）的 runtime 由本地实例持有所属权；
+	// AccountManager 在 Start 前会以真实 lease owner/epoch 覆盖（#431）。
+	// QoS 持久化（#630）与 scheduler ownership（#431）共享同一 fence。
+	fence.SetLease("local", 0)
 	var quota *qos.Limiter
 	if cfg.QoS.FairEnabled() && settings.QuotaEnabled() {
 		var err error
-		quota, err = qos.NewLimiter(settings)
+		quota, err = qos.NewLimiter(settings, qos.WithState(st, fence), qos.WithStateNamespace("qos"))
 		if err != nil {
-			return nil, fmt.Errorf("qos: %w", err)
+			return failBuild(fmt.Errorf("qos: %w", err))
 		}
 	}
 	sp, closeSpool, err := BuildSpool(ctx, cfg, ac)
 	if err != nil {
-		return nil, err
+		return failBuild(err)
 	}
+	cleanups.Push("spool", closeSpool)
 	// #533：先按配额模式包装 spool，再把同一个 GuardedSpool 交给传输适配器与
 	// runtime。直接 append 的 webhook 适配器因此在返回平台 ACK 前完成配额
 	// 检查（reject 503 / wait 有界阻塞或取消 503），runtime 收到同一 receipt
@@ -197,8 +222,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	}
 	source, codec, sink, err := buildTransportWithMediaAndSpool(ac, deps.Media, sp)
 	if err != nil {
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
 	// #553：handler DLQ redrive 使用带 canonical event payload 的 spool delivery；
 	// 包装 Codec 使运行期无需平台原始 payload 也能解码重投事件。
@@ -206,60 +230,31 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 
 	dedup, closeDedup, err := BuildDedup(ctx, cfg, account)
 	if err != nil {
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
-
-	st := opts.State
-	closeState := func() error { return nil }
-	if st == nil {
-		st, closeState, err = BuildState(ctx, cfg, ac)
-		if err != nil {
-			_ = closeDedup()
-			_ = closeSpool()
-			return nil, err
-		}
-	}
+	cleanups.Push("dedup", closeDedup)
 	// 共享后端（Redis）必须按账号隔离 namespace；文件后端多一层前缀也无害。
-	st = state.Scoped(st, account.Key())
 
 	// #439：账号级非平台入站连接器复用 Runtime 的 source 循环（spool append →
 	// Ack → CommitCursor）与平台 Codec 包装；未配置连接器时保持原有单 Source/Codec。
 	connectorSources, err := buildAccountConnectors(ac, st)
 	if err != nil {
-		_ = closeDedup()
-		_ = closeSpool()
-		_ = closeState()
-		return nil, fmt.Errorf("config: %w", err)
+		return failBuild(fmt.Errorf("config: %w", err))
 	}
-	releaseConnectorsOnError := true
-	defer func() {
-		if releaseConnectorsOnError && len(connectorSources) > 0 {
-			_ = connector.CloseSources(connectorSources)
-		}
-	}()
+	if len(connectorSources) > 0 {
+		cleanups.PushTransient("connectors", func() error { return connector.CloseSources(connectorSources) })
+	}
 
 	deadLetter, closeDLQ, err := BuildDLQ(cfg, ac)
 	if err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
+	cleanups.Push("dlq", closeDLQ)
 
 	schedSettings, err := cfg.Scheduler.Settings()
 	if err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
-	fence := runtime.NewLeaseFence()
-	// 独立构建（未经过 AccountManager）的 runtime 由本地实例持有所属权；
-	// AccountManager 在 Start 前会以真实 lease owner/epoch 覆盖。
-	fence.SetLease("local", 0)
 	primitives := clock.Normalize(deps.Primitives)
 	eng := engine.New()
 	eng.SetPrimitives(primitives)
@@ -293,37 +288,31 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	services := accountServices(source, deps)
 	services[plugin.ServiceScheduler] = schedSettings
 	host, err := newPluginHost(plugin.HostConfig{
-		Scope:      plugin.ScopeAccount,
-		Account:    &account,
-		Registry:   deps.Registry,
-		Resolver:   deps.Resolver,
-		Emitter:    emitter,
-		Engine:     eng,
-		State:      st,
-		FSM:        fsmMgr,
-		Scheduler:  sched,
-		I18n:       deps.I18n,
-		Logs:       accountLogs,
-		Config:     cfg.Plugins,
-		Services:   services,
-		Disabled:   cfg.DisabledPlugins(),
-		Logger:     accountLogger,
-		Primitives: primitives,
-		Extensions: deps.Extensions,
+		Scope:          plugin.ScopeAccount,
+		Account:        &account,
+		Registry:       deps.Registry,
+		Resolver:       deps.Resolver,
+		Emitter:        emitter,
+		Engine:         eng,
+		State:          st,
+		FSM:            fsmMgr,
+		Scheduler:      sched,
+		I18n:           deps.I18n,
+		Logs:           accountLogs,
+		Config:         cfg.Plugins,
+		Services:       services,
+		Disabled:       cfg.DisabledPlugins(),
+		Logger:         accountLogger,
+		Primitives:     primitives,
+		Extensions:     deps.Extensions,
+		AIToolCatalogs: []*ai.ToolHub{deps.AITools},
 	})
 	if err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
+	cleanups.Push("plugin-host", func() error { return host.Stop(context.Background()) })
 	if err := fsmMgr.Attach(eng); err != nil {
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
 
 	replyPolicy := effect.ReplyPolicy(ac.ReplyPolicy)
@@ -333,18 +322,13 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	outbox := opts.Outbox
 	// 覆盖的 outbox 由调用方负责关闭；默认构建的交给 runtime 关闭。
 	closeOutbox := opts.Outbox == nil
-	closeSent := func() error { return nil }
 	if outbox == nil {
 		var err error
 		sentStore, closeSentFn, err := BuildSentStore(ctx, cfg, account)
 		if err != nil {
-			_ = closeState()
-			_ = closeDLQ()
-			_ = closeDedup()
-			_ = closeSpool()
-			return nil, fmt.Errorf("sent store: %w", err)
+			return failBuild(fmt.Errorf("sent store: %w", err))
 		}
-		closeSent = closeSentFn
+		cleanups.Push("sent-store", closeSentFn)
 		send := func(ctx context.Context, e effect.Effect) error {
 			ctx, span := observability.StartEffectSpan(ctx, e,
 				attribute.String("account.key", account.Key()))
@@ -408,13 +392,11 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			})
 		}
 		if err != nil {
-			_ = host.Stop(context.Background())
-			_ = closeSent()
-			_ = closeState()
-			_ = closeDLQ()
-			_ = closeDedup()
-			_ = closeSpool()
-			return nil, err
+			return failBuild(err)
+		}
+		if closeOutbox {
+			created := outbox
+			cleanups.Push("outbox", func() error { return created.Close(context.Background()) })
 		}
 	}
 
@@ -436,8 +418,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		Handler:           eng,
 		Dedup:             dedup,
 		ReplyPolicy:       replyPolicy,
-		Dependencies:      host.DependencyStatus,
+		Dependencies:      RuntimeDependencyStatuses(host.DependencyStatus),
 		Media:             mediaStore(deps.Media),
+		MediaPreparer:     mediaPreparer(deps.Media),
 		PublishEvent:      publishEventFunc(deps.Egress),
 		Lifecycle:         &accountLifecycle{host: host, sched: sched},
 		ChatWorkers:       16,
@@ -455,12 +438,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			if deps.Admin != nil && handle != nil {
 				deps.Admin.Unregister(account, handle)
 			}
-			spoolErr := closeSpool()
-			dedupErr := closeDedup()
-			sentErr := closeSent()
-			stateErr := closeState()
-			dlqErr := closeDLQ()
-			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
+			return cleanups.Transfer()()
 		},
 		Primitives:    primitives,
 		EventDispatch: eventDispatchFunc(deps.EventDispatcher),
@@ -468,28 +446,11 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		OnError:       func(err error) { logf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
-		if closeOutbox && outbox != nil {
-			_ = outbox.Close(context.Background())
-		}
-		_ = host.Stop(context.Background())
-		_ = closeSent()
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
+		return failBuild(err)
 	}
 	if err := rt.Prepare(ctx); err != nil {
-		if closeOutbox && outbox != nil {
-			_ = outbox.Close(context.Background())
-		}
-		_ = host.Stop(context.Background())
-		_ = closeSent()
-		_ = closeState()
-		_ = closeDLQ()
-		_ = closeDedup()
-		_ = closeSpool()
-		return nil, err
+		_ = rt.Stop(context.Background())
+		return failBuild(err)
 	}
 	if deps.Admin != nil {
 		handle = NewAccountAdmin(account, deps.Registry, host, fsmMgr, sched)
@@ -498,8 +459,35 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	if lazy != nil {
 		lazy.Set(rt)
 	}
-	releaseConnectorsOnError = false
 	return rt, nil
+}
+
+// RuntimeDependencyStatuses 把 plugin.DependencyStatus 投影为 runtime 自有
+// 的窄类型，避免 runtime 反向依赖 plugin 包（#626/#627）。
+func RuntimeDependencyStatuses(fn func() []plugin.DependencyStatus) func() []runtime.DependencyStatus {
+	if fn == nil {
+		return nil
+	}
+	return func() []runtime.DependencyStatus {
+		src := fn()
+		if len(src) == 0 {
+			return nil
+		}
+		out := make([]runtime.DependencyStatus, 0, len(src))
+		for _, st := range src {
+			out = append(out, runtime.DependencyStatus{
+				Plugin:   st.Plugin,
+				Name:     st.Name,
+				Scope:    string(st.Scope),
+				Injected: uint64(st.Injected),
+				Current:  uint64(st.Current),
+				Present:  st.Present,
+				Stale:    st.Stale,
+				Known:    st.Known,
+			})
+		}
+		return out
+	}
 }
 
 // BuildEgress 按配置构造节点级出口 dispatcher（#237）；未启用时返回 (nil, nil)。
@@ -604,6 +592,16 @@ func mediaStore(cache *media.Cache) media.Store {
 		return nil
 	}
 	return cache.Store
+}
+
+func mediaPreparer(cache *media.Cache) runtime.MediaPreparer {
+	if cache == nil || cache.Store == nil {
+		return nil
+	}
+	store := cache.Store
+	return runtime.MediaPreparerFunc(func(ctx context.Context, e effect.Effect) (effect.Effect, error) {
+		return media.PrepareEffect(ctx, store, e)
+	})
 }
 
 // BuildIdentity 按配置构建节点级跨平台身份图（#234）。
@@ -1031,23 +1029,24 @@ func BuildOffline(ctx context.Context, cfg *Config, ac AccountConfig, deps Deps,
 	sched := scheduler.New(schedOpts...)
 	accountLogs, accountLogger, _ := accountLogging(deps.Logs, deps.Logger, deps.Redactor, account.Key())
 	host, err := newPluginHost(plugin.HostConfig{
-		Scope:      plugin.ScopeAccount,
-		Account:    &account,
-		Registry:   deps.Registry,
-		Resolver:   deps.Resolver,
-		Emitter:    opts.Emitter,
-		Engine:     eng,
-		State:      st,
-		FSM:        fsmMgr,
-		Scheduler:  sched,
-		I18n:       deps.I18n,
-		Logs:       accountLogs,
-		Config:     cfg.Plugins,
-		Services:   offlineServices(deps),
-		Disabled:   cfg.DisabledPlugins(),
-		Logger:     accountLogger,
-		Primitives: primitives,
-		Extensions: deps.Extensions,
+		Scope:          plugin.ScopeAccount,
+		Account:        &account,
+		Registry:       deps.Registry,
+		Resolver:       deps.Resolver,
+		Emitter:        opts.Emitter,
+		Engine:         eng,
+		State:          st,
+		FSM:            fsmMgr,
+		Scheduler:      sched,
+		I18n:           deps.I18n,
+		Logs:           accountLogs,
+		Config:         cfg.Plugins,
+		Services:       offlineServices(deps),
+		Disabled:       cfg.DisabledPlugins(),
+		Logger:         accountLogger,
+		Primitives:     primitives,
+		Extensions:     deps.Extensions,
+		AIToolCatalogs: []*ai.ToolHub{deps.AITools},
 	})
 	if err != nil {
 		return nil, err

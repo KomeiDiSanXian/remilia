@@ -178,6 +178,12 @@ id, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{
 `media.Resolver`（平台 `MediaResolver` + 下载缓存）。是否对某个适配器启用入站
 缓存由调用方决定，默认入站行为不变。
 
+> #628 起 `media.Fetcher`、`media.Resolver`、`media.Uploader` 的 URL 下载路径与
+> `transport.HTTPMediaDownload` 统一委托同一加固实现（http/https、5 跳重定向上限、
+> 拒绝 HTTPS→HTTP 降级、跨主机剥离敏感头、TLS≥1.2、Content-Length/截断/大小检查、
+> typed error 与 URL/密钥脱敏），不再保留独立默认 HTTP 客户端。`(*media.Cache).DownloadInbound`
+> 为同一 downloader 实例复用持久 `InboundDownloader`，保留跨调用并发去重语义。
+
 ## 5. 入站媒体下载/解密（#433）
 
 `transport/media.go` 定义可选接口：
@@ -258,8 +264,9 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   `Store.Put` 失败都不会留下缓存条目或半成品。`Store.Put` 自身走临时文件 + fsync + rename，
   写失败不会污染索引。
 - **不出现在持久化事件流**：成功结果只向调用方返回 `Ref` 元数据；媒体字节只进入内容缓存，
-  不进入 event/effect/spool/outbox/WAL/state。入站包装器不会把原始 URL 写入索引 `source_url`
-  （通用 `media.Fetcher` 的既有行为保持不变）。
+  不进入 event/effect/spool/outbox/WAL/state。入站包装器不会把原始 URL 写入索引 `source_url`；
+  通用 `media.Fetcher` 仍按既有语义记录 `source_url`，但下载失败/拒绝时的错误文本会对 URL 与
+  查询密钥脱敏（#628）。
 
 ## 6. 对象存储后端（#432）
 

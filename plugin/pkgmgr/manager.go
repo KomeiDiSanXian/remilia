@@ -15,7 +15,7 @@ import (
 	"github.com/gofrs/flock"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/trust"
 )
 
@@ -241,9 +241,9 @@ func (m *Manager) Recover(ctx context.Context) (RecoveryResult, error) {
 }
 
 // EffectiveResolveOptions 归一化请求的通道/约束并解析源列表。
-func (m *Manager) effectiveResolve(name string, opts ResolveOptions) (ResolveOptions, plugin.Dependency, []SourceConfig, error) {
+func (m *Manager) effectiveResolve(name string, opts ResolveOptions) (ResolveOptions, core.Dependency, []SourceConfig, error) {
 	if err := validatePluginName(strings.TrimSpace(name)); err != nil {
-		return opts, plugin.Dependency{}, nil, fmt.Errorf("%w: plugin name: %v", ErrInvalidConfig, err)
+		return opts, core.Dependency{}, nil, fmt.Errorf("%w: plugin name: %v", ErrInvalidConfig, err)
 	}
 	opts.Constraint = strings.TrimSpace(opts.Constraint)
 	channel := strings.ToLower(strings.TrimSpace(opts.Channel))
@@ -251,25 +251,25 @@ func (m *Manager) effectiveResolve(name string, opts ResolveOptions) (ResolveOpt
 		channel = m.cfg.Channel
 	}
 	if !ValidChannel(channel) {
-		return opts, plugin.Dependency{}, nil, fmt.Errorf("%w: channel must be stable|rc|beta, got %q", ErrInvalidConfig, opts.Channel)
+		return opts, core.Dependency{}, nil, fmt.Errorf("%w: channel must be stable|rc|beta, got %q", ErrInvalidConfig, opts.Channel)
 	}
 	opts.Channel = channel
 	dep, err := parseConstraint(strings.TrimSpace(name), opts.Constraint)
 	if err != nil {
-		return opts, plugin.Dependency{}, nil, err
+		return opts, core.Dependency{}, nil, err
 	}
 	var sources []SourceConfig
 	if src := strings.TrimSpace(opts.Source); src != "" {
 		source, ok := m.cfg.SourceByName(src)
 		if !ok {
-			return opts, plugin.Dependency{}, nil, fmt.Errorf("%w: unknown registry source %q", ErrInvalidConfig, src)
+			return opts, core.Dependency{}, nil, fmt.Errorf("%w: unknown registry source %q", ErrInvalidConfig, src)
 		}
 		sources = []SourceConfig{source}
 	} else {
 		sources = append([]SourceConfig(nil), m.cfg.Sources...)
 	}
 	if len(sources) == 0 {
-		return opts, plugin.Dependency{}, nil, ErrNoSources
+		return opts, core.Dependency{}, nil, ErrNoSources
 	}
 	return opts, dep, sources, nil
 }
@@ -591,7 +591,7 @@ func (m *Manager) checkManagedState(name string, rec *Record, cfgEntry ExternalP
 	if err != nil {
 		return fmt.Errorf("plugin pkgmgr: plugin %q installed manifest %s is unreadable (drift): %w", name, data.ManifestPath, err)
 	}
-	var manifest plugin.Manifest
+	var manifest core.Manifest
 	if err := jsonx.Unmarshal(manifestData, &manifest); err != nil {
 		return fmt.Errorf("plugin pkgmgr: plugin %q installed manifest %s is invalid (drift): %w", name, data.ManifestPath, err)
 	}
@@ -683,7 +683,7 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 		if err := m.checkManagedState(name, prevActive, cfgEntry, cfgPresent, lock); err != nil {
 			return ChangeResult{}, err
 		}
-		prevVer, parseErr := plugin.ParseVersion(prevData.Version)
+		prevVer, parseErr := core.ParseVersion(prevData.Version)
 		if parseErr != nil {
 			return ChangeResult{}, fmt.Errorf("%w: installed plugin %q version %q is not semver: %v", ErrInvalidConfig, name, prevData.Version, parseErr)
 		}

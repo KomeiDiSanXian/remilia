@@ -1,4 +1,4 @@
-package plugin
+package core
 
 import (
 	"fmt"
@@ -129,6 +129,12 @@ func (f ConfigField) IsSecret() bool {
 // 阶段就会被拒绝。
 func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, error) {
 	return validateConfig(schema, raw, nil)
+}
+
+// ValidateConfigWithReserved 与 ValidateConfig 相同，并允许调用方声明保留键
+// （例如 Host 的 "enabled"）即使未出现在 schema 中也不报未知键。
+func ValidateConfigWithReserved(schema []ConfigField, raw map[string]any, reserved map[string]bool) (map[string]any, error) {
+	return validateConfig(schema, raw, reserved)
 }
 
 // validateConfig 是 ValidateConfig 的内部实现；reserved 中的键即使未在 schema

@@ -19,7 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
-	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	core "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 	// DefaultVersion 是生成 manifest 的默认版本。
 	DefaultVersion = "1.0.0"
 	// DefaultScope 是生成 manifest 的默认作用域。
-	DefaultScope = string(plugin.ScopeAccount)
+	DefaultScope = string(core.ScopeAccount)
 )
 
 // Options 控制 remilia plugin new 生成内容。
@@ -58,11 +58,11 @@ func NormalizeOptions(opts Options) (Options, error) {
 	if name == "" {
 		return Options{}, errors.New("scaffold: plugin name is required")
 	}
-	if err := plugin.ValidatePluginName(name); err != nil {
+	if err := core.ValidatePluginName(name); err != nil {
 		if strings.Contains(err.Error(), "reserved") {
 			return Options{}, fmt.Errorf("scaffold: plugin name %q is reserved: %w", name, err)
 		}
-		return Options{}, fmt.Errorf("scaffold: invalid plugin name %q (want 1-%d chars: letter/digit first, then letters/digits/_/./-, no \"..\"): %w", opts.Name, plugin.MaxPluginNameLength, err)
+		return Options{}, fmt.Errorf("scaffold: invalid plugin name %q (want 1-%d chars: letter/digit first, then letters/digits/_/./-, no \"..\"): %w", opts.Name, core.MaxPluginNameLength, err)
 	}
 	version := strings.TrimSpace(opts.Version)
 	if version == "" {
@@ -75,16 +75,16 @@ func NormalizeOptions(opts Options) (Options, error) {
 	if scope == "" {
 		scope = DefaultScope
 	}
-	switch plugin.Scope(scope) {
-	case plugin.ScopeAccount, plugin.ScopeNode, plugin.ScopeCluster:
+	switch core.Scope(scope) {
+	case core.ScopeAccount, core.ScopeNode, core.ScopeCluster:
 	default:
 		return Options{}, fmt.Errorf("scaffold: invalid scope %q (account|node|cluster)", opts.Scope)
 	}
 	caps := opts.Capabilities
 	if len(caps) == 0 {
-		caps = []string{string(plugin.CapabilityConfig), string(plugin.CapabilityState)}
+		caps = []string{string(core.CapabilityConfig), string(core.CapabilityState)}
 	}
-	parsed, err := plugin.ParseCapabilities(caps)
+	parsed, err := core.ParseCapabilities(caps)
 	if err != nil {
 		return Options{}, fmt.Errorf("scaffold: %w", err)
 	}
@@ -118,29 +118,29 @@ func NormalizeOptions(opts Options) (Options, error) {
 }
 
 // Manifest 返回生成的插件 Manifest。
-func Manifest(opts Options) plugin.Manifest {
-	caps := make([]plugin.Capability, 0, len(opts.Capabilities))
+func Manifest(opts Options) core.Manifest {
+	caps := make([]core.Capability, 0, len(opts.Capabilities))
 	for _, capability := range opts.Capabilities {
-		caps = append(caps, plugin.Capability(capability))
+		caps = append(caps, core.Capability(capability))
 	}
-	var manifest plugin.Manifest
+	var manifest core.Manifest
 	manifest.APIVersion = "v2"
 	manifest.Name = opts.Name
 	manifest.Version = opts.Version
-	manifest.Scope = plugin.Scope(opts.Scope)
-	manifest.Source = plugin.SourceWASM
-	manifest.Isolation = plugin.IsolationSandbox
+	manifest.Scope = core.Scope(opts.Scope)
+	manifest.Source = core.SourceWASM
+	manifest.Isolation = core.IsolationSandbox
 	manifest.Capabilities = caps
 	return manifest
 }
 
 // SchemaFields 返回示例 ConfigSchema，演示 enum/pattern/min/max/secret/file_path
 // 与 required_if 条件必填（#425）。
-func SchemaFields(name string) []plugin.ConfigField {
-	return []plugin.ConfigField{
+func SchemaFields(name string) []core.ConfigField {
+	return []core.ConfigField{
 		{
 			Key:         "greeting",
-			Type:        plugin.ConfigTypeString,
+			Type:        core.ConfigTypeString,
 			Default:     "hello",
 			Min:         new(float64(1)),
 			Max:         new(float64(64)),
@@ -148,14 +148,14 @@ func SchemaFields(name string) []plugin.ConfigField {
 		},
 		{
 			Key:         "mode",
-			Type:        plugin.ConfigTypeString,
+			Type:        core.ConfigTypeString,
 			Default:     "echo",
 			Enum:        []string{"echo", "quiet", "fallback"},
 			Description: "运行模式",
 		},
 		{
 			Key:         "max_reply_chars",
-			Type:        plugin.ConfigTypeInt,
+			Type:        core.ConfigTypeInt,
 			Default:     64,
 			Min:         new(float64(1)),
 			Max:         new(float64(1000)),
@@ -163,14 +163,14 @@ func SchemaFields(name string) []plugin.ConfigField {
 		},
 		{
 			Key:         "state_namespace",
-			Type:        plugin.ConfigTypeString,
+			Type:        core.ConfigTypeString,
 			Default:     name,
 			Pattern:     `^[a-z][a-z0-9_-]{0,63}$`,
 			Description: "本地状态 namespace",
 		},
 		{
 			Key:         "tags",
-			Type:        plugin.ConfigTypeStringList,
+			Type:        core.ConfigTypeStringList,
 			Default:     []string{"demo"},
 			Min:         new(float64(0)),
 			Max:         new(float64(8)),
@@ -178,20 +178,20 @@ func SchemaFields(name string) []plugin.ConfigField {
 		},
 		{
 			Key:         "fallback_chat",
-			Type:        plugin.ConfigTypeString,
-			RequiredIf:  &plugin.ConfigCondition{Key: "mode", Op: "equals", Value: "fallback"},
+			Type:        core.ConfigTypeString,
+			RequiredIf:  &core.ConfigCondition{Key: "mode", Op: "equals", Value: "fallback"},
 			Pattern:     `^[A-Za-z0-9_.:-]+$`,
 			Description: "mode=fallback 时必填的备用会话 ID",
 		},
 		{
 			Key:         "api_token",
-			Type:        plugin.ConfigTypeSecret,
+			Type:        core.ConfigTypeSecret,
 			Secret:      true,
 			Description: "可选敏感 token（错误/日志中脱敏）",
 		},
 		{
 			Key:         "data_file",
-			Type:        plugin.ConfigTypeFilePath,
+			Type:        core.ConfigTypeFilePath,
 			Description: "可选数据文件路径",
 		},
 	}
@@ -424,7 +424,7 @@ func TestBuildModuleProducesDeterministicWasm(t *testing.T) {
 `
 	return strings.ReplaceAll(template, "{{NAME}}", opts.Name)
 }
-func renderRemiliaConfig(opts Options, schema []plugin.ConfigField, defaults map[string]any) (string, error) {
+func renderRemiliaConfig(opts Options, schema []core.ConfigField, defaults map[string]any) (string, error) {
 	var builder strings.Builder
 	builder.WriteString("version: 1\n")
 	builder.WriteString("node:\n  id: dev\n")
@@ -542,7 +542,7 @@ func renderDeniedFixture(opts Options) (string, error) {
 	fixture := map[string]any{
 		"schema":       1,
 		"name":         "state capability denial is surfaced",
-		"capabilities": []string{string(plugin.CapabilityConfig)},
+		"capabilities": []string{string(core.CapabilityConfig)},
 		"event": map[string]any{
 			"kind":      "private_message",
 			"text":      "ping",

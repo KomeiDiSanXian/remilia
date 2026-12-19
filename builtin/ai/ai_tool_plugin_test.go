@@ -46,6 +46,7 @@ type aiToolHostOptions struct {
 	extras              []plugin.Factory
 	configs             map[string]map[string]any
 	services            map[string]any
+	toolCatalogs        []*coreai.ToolHub
 	store               state.Store
 	now                 func() time.Time
 	withoutInteractions bool
@@ -83,15 +84,16 @@ func startAIToolHost(t *testing.T, aiCfg map[string]any, opts aiToolHostOptions)
 	}
 	maps.Copy(configs, opts.configs)
 	hostCfg := plugin.HostConfig{
-		Scope:    plugin.ScopeAccount,
-		Account:  &account,
-		Registry: reg,
-		Engine:   eng,
-		State:    store,
-		Emitter:  em,
-		Logger:   slog.New(slog.DiscardHandler),
-		Config:   configs,
-		Services: opts.services,
+		Scope:          plugin.ScopeAccount,
+		Account:        &account,
+		Registry:       reg,
+		Engine:         eng,
+		State:          store,
+		Emitter:        em,
+		Logger:         slog.New(slog.DiscardHandler),
+		Config:         configs,
+		Services:       opts.services,
+		AIToolCatalogs: opts.toolCatalogs,
 	}
 	if opts.now != nil {
 		hostCfg.Primitives = clock.Source{Clock: clock.Func(opts.now)}
