@@ -4,8 +4,10 @@
 
 v2 的 admin 控制面在只读视图（账号/租约/分片/指标）之外，提供了一组**受鉴权、
 可幂等、可审计**的运维写端点（#187）：插件 reload/enable/disable、FSM 会话取消、
-定时任务 run/cancel、账号 drain，以及 owner-only 的配置热重载（`POST
-/api/v1/config/reload`）与持久化配置写入（`PUT /api/v1/config`，#452）。
+定时任务 run/cancel、账号 drain、per-account resume 与节点级 drain-all（#430），
+以及 owner-only 的配置热重载（`POST /api/v1/config/reload`）、持久化配置写入
+（`PUT /api/v1/config`，#452）和 placement 策略重载（`POST
+/api/v1/placement/reload`，#430）。
 
 本文同时给出 **headless-first 决策**：本次变更不附带 Dashboard/Desktop/Android
 客户端，GUI 不是 v2 的交付物；写 API 是稳定契约，未来客户端直接基于它实现。
@@ -48,8 +50,13 @@ admin:
 | FSM 会话取消 | ❌ | ✅ | ✅ |
 | 任务 run/cancel | ❌ | ✅ | ✅ |
 | 账号 drain | ❌ | ✅ | ✅ |
+| 账号 resume（#430） | ❌ | ✅ | ✅ |
+| 节点级 drain-all（#430） | ❌ | ✅ | ✅ |
+| placement rebalance（#430） | ❌ | ✅ | ✅ |
+| placement reload（#430） | ❌ | ❌ | ✅ |
 | `POST /api/v1/config/reload` | ❌ | ❌ | ✅ |
 | `PUT /api/v1/config` 持久化配置写入（#452） | ❌ | ❌ | ✅ |
+| #430 新增分页只读端点与 GET SSE（`/api/v1/events`） | ✅ | ✅ | ✅ |
 
 > 除明确的 owner-only 端点外，任何新的非 GET 端点默认要求 operator；未声明角色的
 > 写端点会 fail-closed。
@@ -68,6 +75,10 @@ admin:
 | GET | `/api/v1/plugins/health` | viewer | 插件上报的结构化健康状态（`healthy`/`degraded`/`unhealthy` + 脱敏原因，仅上报过的插件；#426） |
 | * | `/api/v1/plugins/<plugin>/<relative>` | 路由声明 | 插件注册的 RBAC admin 路由；account scope 前缀为 `/accounts/<tenant>/<platform>/<account>`；方法/路径/角色在注册时校验（#426） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 账号 handover（#236） |
+| POST | `/api/v1/accounts/{tenant}/{platform}/{account}/resume` | operator | 恢复本节点已 drain 账号（#430）；未知账号 404、非法转换/放置拒绝 409 |
+| POST | `/api/v1/accounts/drain-all` | operator | 节点级 drain 本节点持有账号（#430），逐账号返回结果 |
+| POST | `/api/v1/placement/rebalance` | operator | placement 评估/再平衡（#430）；默认 `dry_run=true`，`dry_run=false` 才执行 drain |
+| POST | `/api/v1/placement/reload` | owner | 从最新已接受配置原子重载 placement 策略（#430）；不自动驱逐，按 watch/阈值收敛 |
 | POST | `/api/v1/plugins/{name}/reload?account=t/p/a` | operator | 重新 Setup/Activate 账号插件 |
 | POST | `/api/v1/plugins/{name}/enable?account=t/p/a` | operator | 重新启用被停用插件 |
 | POST | `/api/v1/plugins/{name}/disable?account=t/p/a` | operator | 停用并移除 matcher |
@@ -103,9 +114,9 @@ admin:
 | 400 | 路径/查询/幂等键非法 |
 | 401 | 缺少或未知 token |
 | 403 | token 有效但角色不足 |
-| 404 | 账号/插件/FSM 会话/任务/端点不存在，或未配置对应回调 |
-| 408 | 操作超时（写操作默认 30s 上限；drain 使用同一量级的上限） |
-| 409 | 当前状态不允许：插件被依赖、插件已停用、任务正在运行、配置被拒绝、幂等冲突 |
+| 404 | 账号/插件/FSM 会话/任务/端点不存在，或未配置对应回调（#430 未知账号 resume 也返回 404） |
+| 408 | 操作超时（写操作默认 30s 上限；drain/drain-all/resume 使用同一量级的上限） |
+| 409 | 当前状态不允许：插件被依赖、插件已停用、任务正在运行、配置被拒绝、幂等冲突；#430 resume 的非法转换/放置拒绝/closed、placement 策略被拒绝 |
 | 413 | 带 Idempotency-Key 的请求体超过 1MiB，或插件 admin 路由请求体超过 1MiB |
 | 500 | 内部错误（回调 panic/插件路由 panic 也会被捕获为 500，插件路由错误码 `plugin_panic`） |
 | 502 | 插件 admin 路由响应超过 256KiB（`plugin_response_too_large`） |
@@ -197,7 +208,10 @@ curl -s -X POST -H "Authorization: Bearer $OPERATOR_TOKEN" \
 ```
 
 - `result`：`success` / `failure` / `denied` / `unauthorized` / `conflict` / `timeout` /
-  `replayed`；drain 额外保留 `invalid`/`not_owned`/`closed`/`incomplete`/`error`。
+  `replayed`；drain 额外保留 `invalid`/`not_owned`/`closed`/`incomplete`/`error`；
+  #430 `resume` 保留 `invalid`/`unknown_account`/`invalid_transition`/`placement_denied`/
+  `closed`/`timeout`/`error`，`drain_all` 保留 `closed`/`incomplete`/`partial`/`failure`，
+  `placement.rebalance`/`placement.reload` 使用通用结果映射。
 - 写入前会用当前 token 规则表（含已配置的 `admin.token`）对字符串字段做脱敏，
   token 原文不会出现在文件里。审计只记录 token 的 `name`。
 - 审计失败不会改变业务响应，但会写一条 `[audit] append ...` 错误日志，并把该条
@@ -381,6 +395,43 @@ curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
   API 回滚旧备份。`<config>.bak` 可能包含旧密钥，请按敏感文件保护。
 - 配置写入不改变 `POST /api/v1/config/reload` 语义，也不改变只读控制面端点。
 
+## #430 只读 API、SSE 与运维流程
+
+#430 新增的分页只读端点（`/api/v1/plugins`、`/jobs`、`/fsm`、`/spool`、`/dlq`、
+`/egress`、`/media/entries`、`/identity`、`/placement`）对 viewer 开放，统一使用
+`schema_version: 1`、`limit` 1–200（默认 50）、不透明 cursor 与严格 `400`
+错误（非法 cursor/limit/过滤/未知参数）；`GET /api/v1/events` 提供同 RBAC 的 SSE
+控制事件/日志流（有界订阅/背压/取消清理/脱敏）。契约与字段稳定性见
+[只读控制面、SSE 与 remilia top](../04-operations/TOP_TUI.md)。
+
+新写端点的常用流程（均支持 `Idempotency-Key` 与审计）：
+
+```bash
+# 单账号恢复（resume）
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  http://127.0.0.1:8090/api/v1/accounts/default/onebot/10001/resume
+remilia resume --account default/onebot/10001 --config config.v2.yaml
+
+# 节点级 drain-all
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  http://127.0.0.1:8090/api/v1/accounts/drain-all
+remilia drain-all --config config.v2.yaml
+
+# placement 策略重载 + dry-run 评估 + 显式执行
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
+  http://127.0.0.1:8090/api/v1/placement/reload
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  "http://127.0.0.1:8090/api/v1/placement/rebalance?dry_run=true"
+```
+
+`remilia drain`/`resume`/`drain-all` CLI 退出码一致：`0` 成功、`1` 失败/部分失败、
+`2` 用法或配置错误；未传 `--token` 时回退配置中的 `admin.token` 或首条 operator/owner
+命名 token（`remilia top` 回退 viewer 优先）。placement watch 默认关闭；`placement.watch`
+配置、阈值/冷却与恢复流程见 [TOP_TUI.md](../04-operations/TOP_TUI.md) 与
+[DRAIN.md](../04-operations/DRAIN.md)。
+
 ## 安全建议
 
 - 写 API 默认只绑定回环；对外提供服务时使用 HTTPS 反向代理并配置 token。
@@ -399,8 +450,9 @@ curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
    是 per-account、可热重载的，直接复用会让 GUI 变成第二个状态源。
 2. 写 API 已覆盖 GUI 的核心操作（插件管理、FSM 取消、任务、drain、配置写入、审计查询），
    并提供了稳定的 JSON 契约、RBAC、幂等和审计；先固定 API 比先固定 GUI 更可持续。
-3. 维护三套原生 GUI 的成本远高于收益；v2 的运维路径是 CLI（`remilia drain`）、
-   curl/脚本、Prometheus 和审计日志。
+3. 维护三套原生 GUI 的成本远高于收益；v2 的运维路径是 CLI（`remilia drain`、
+   `remilia drain-all`、`remilia resume`、只读 `remilia top` / `--json`）、
+   curl/SSE 脚本、Prometheus 和审计日志。
 
 因此验收项“至少一个 GUI 客户端可用，或记录决策”按**记录决策**满足。未来 Dashboard/
 Desktop/Android 客户端应只依赖本文端点，不读取进程内状态；需要新增能力时先扩展
@@ -417,5 +469,6 @@ API（owner-only 持久化配置写入已通过 #452 提供）。
 
 - [v2 管理 API（只读视图与 RBAC 写端点）](API_SERVER.md)
 - [账号 drain 与滚动升级](../04-operations/DRAIN.md)
+- [只读控制面、SSE 与 remilia top](../04-operations/TOP_TUI.md)
 - [配置热加载与日志配置](CONFIG_RELOAD.md)
 - [v1 → v2 迁移](V2_MIGRATION.md)

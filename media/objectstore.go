@@ -1260,6 +1260,21 @@ func (s *ObjectStore) Stats() Stats {
 	}
 }
 
+// EntrySnapshot 返回当前对象缓存条目副本（按 hash 排序，#430 控制面只读列表）。
+func (s *ObjectStore) EntrySnapshot() []Entry {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	out := make([]Entry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		out = append(out, entry)
+	}
+	s.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Hash < out[j].Hash })
+	return out
+}
+
 // 入站统计钩子（与 FileStore 一致，#433）。
 func (s *ObjectStore) inboundAttempt() { s.inboundAttempts.Add(1) }
 func (s *ObjectStore) inboundFailure() { s.inboundFailures.Add(1) }

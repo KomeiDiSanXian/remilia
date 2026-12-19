@@ -49,6 +49,7 @@ type Config struct {
 	Admin         AdminConfig               `yaml:"admin"`
 	Observability ObservabilityConfig       `yaml:"observability"`
 	Placement     PlacementConfig           `yaml:"placement"`
+	TUI           TUIConfig                 `yaml:"tui"`
 	Egress        EgressConfig              `yaml:"egress"`
 	QoS           QoSConfig                 `yaml:"qos"`
 	Replay        ReplayConfig              `yaml:"replay"`
@@ -284,6 +285,53 @@ type AdminConfig struct {
 	// PluginHealthAffectsReady 为 true 时，插件上报 unhealthy 会让 /readyz 返回
 	// 503（#426）；默认 false，插件健康只用于观测，不静默影响运行时/账号就绪。
 	PluginHealthAffectsReady bool `yaml:"plugin_health_affects_ready"`
+	// SSEMaxSubscribers/SSESubscriberBuffer/SSEHeartbeat 控制 SSE 事件流的有界订阅
+	// （#430）；零值使用 control 的保守默认（16 订阅/32 缓冲/15s 心跳）。
+	SSEMaxSubscribers   int    `yaml:"sse_max_subscribers"`
+	SSESubscriberBuffer int    `yaml:"sse_subscriber_buffer"`
+	SSEHeartbeat        string `yaml:"sse_heartbeat"`
+}
+
+// TUIConfig 是 remilia top 终端的可选默认配置（#430）。
+type TUIConfig struct {
+	// Interval 是实时刷新周期，默认 2s。
+	Interval string `yaml:"interval"`
+	// Width 是渲染宽度（列数），默认 100，范围 40..240。
+	Width int `yaml:"width"`
+}
+
+// PlacementWatchConfig 是可选 placement watch/rebalance 配置（#430）。
+type PlacementWatchConfig struct {
+	Enabled              bool   `yaml:"enabled"`
+	DryRun               bool   `yaml:"dry_run"`
+	Interval             string `yaml:"interval"`
+	Hysteresis           int    `yaml:"hysteresis"`
+	MinViolationDuration string `yaml:"min_violation_duration"`
+	Cooldown             string `yaml:"cooldown"`
+	MaxMovesPerCycle     int    `yaml:"max_moves_per_cycle"`
+}
+
+// PlacementWatch 把配置转换为 runtime placement watch 配置。
+func (c *Config) PlacementWatch() runtime.PlacementWatchConfig {
+	w := c.Placement.Watch
+	watch := runtime.PlacementWatchConfig{
+		Enabled:          w.Enabled,
+		DryRun:           w.DryRun,
+		Hysteresis:       w.Hysteresis,
+		MaxMovesPerCycle: w.MaxMovesPerCycle,
+	}
+	if d, err := time.ParseDuration(strings.TrimSpace(w.Interval)); err == nil {
+		watch.Interval = d
+	}
+	if d, err := time.ParseDuration(strings.TrimSpace(w.MinViolationDuration)); err == nil {
+		watch.MinViolationDuration = d
+	}
+	if strings.TrimSpace(w.Cooldown) == "" {
+		watch.Cooldown = 5 * time.Minute
+	} else if d, err := time.ParseDuration(strings.TrimSpace(w.Cooldown)); err == nil {
+		watch.Cooldown = d
+	}
+	return watch.Normalize()
 }
 
 // AdminTokenConfig 是一条命名 admin token；Role 为空时按 viewer 处理。
@@ -332,6 +380,17 @@ func (c *Config) AdminOperatorToken() string {
 	return c.firstToken(func(role control.Role) bool { return role.Allows(control.RoleOperator) })
 }
 
+// AdminViewerToken 返回本机只读 CLI（如 remilia top）可用的最小权限 token。
+//
+// 优先旧 admin.token；否则取第一条 viewer/operator/owner 规则（按配置顺序，
+// viewer 通常排在最前）。没有合适 token 时返回空，CLI 必须显式传 --token。
+func (c *Config) AdminViewerToken() string {
+	if c.Admin.Token != "" {
+		return c.Admin.Token
+	}
+	return c.firstToken(func(role control.Role) bool { return role.Allows(control.RoleViewer) })
+}
+
 func (c *Config) firstToken(match func(control.Role) bool) string {
 	for _, rule := range c.Admin.Tokens {
 		role, err := control.ParseRole(rule.Role)
@@ -357,6 +416,8 @@ type PlacementConfig struct {
 	// Affinity 必须全部匹配；AntiAffinity 任意一个匹配即拒绝。
 	Affinity     []PlacementSelectorConfig `yaml:"affinity"`
 	AntiAffinity []PlacementSelectorConfig `yaml:"anti_affinity"`
+	// Watch 是可选的放置观察/再平衡（#430）；默认关闭，保持 Reconcile 行为。
+	Watch PlacementWatchConfig `yaml:"watch"`
 }
 
 // PlacementAccountConfig 是单账号的放置标签。
@@ -1395,6 +1456,12 @@ func (c *Config) applyDefaults() {
 			c.Admin.IdempotencyTTL = "24h"
 		}
 	}
+	if strings.TrimSpace(c.TUI.Interval) == "" {
+		c.TUI.Interval = "2s"
+	}
+	if c.TUI.Width == 0 {
+		c.TUI.Width = 100
+	}
 }
 
 // PluginAliases 把历史配置名映射到插件 manifest 名（#285）。
@@ -1809,6 +1876,21 @@ func (c *Config) validateAdmin() error {
 			return errors.New("config: admin.idempotency_ttl must be > 0")
 		}
 	}
+	if c.Admin.SSEMaxSubscribers < 0 || c.Admin.SSEMaxSubscribers > 256 {
+		return errors.New("config: admin.sse_max_subscribers must be between 0 and 256")
+	}
+	if c.Admin.SSESubscriberBuffer < 0 || c.Admin.SSESubscriberBuffer > 256 {
+		return errors.New("config: admin.sse_subscriber_buffer must be between 0 and 256")
+	}
+	if strings.TrimSpace(c.Admin.SSEHeartbeat) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(c.Admin.SSEHeartbeat))
+		if err != nil {
+			return fmt.Errorf("config: admin.sse_heartbeat: %w", err)
+		}
+		if d < 10*time.Millisecond {
+			return errors.New("config: admin.sse_heartbeat must be >= 10ms")
+		}
+	}
 	return nil
 }
 
@@ -1879,6 +1961,62 @@ func (c *Config) validatePlacement() error {
 				}
 			}
 		}
+	}
+	if err := c.validatePlacementWatch(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validatePlacementWatch() error {
+	w := c.Placement.Watch
+	if strings.TrimSpace(w.Interval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(w.Interval))
+		if err != nil {
+			return fmt.Errorf("config: placement.watch.interval: %w", err)
+		}
+		if d <= 0 {
+			return errors.New("config: placement.watch.interval must be > 0")
+		}
+	}
+	if strings.TrimSpace(w.MinViolationDuration) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(w.MinViolationDuration))
+		if err != nil {
+			return fmt.Errorf("config: placement.watch.min_violation_duration: %w", err)
+		}
+		if d < 0 {
+			return errors.New("config: placement.watch.min_violation_duration must be >= 0")
+		}
+	}
+	if strings.TrimSpace(w.Cooldown) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(w.Cooldown))
+		if err != nil {
+			return fmt.Errorf("config: placement.watch.cooldown: %w", err)
+		}
+		if d < 0 {
+			return errors.New("config: placement.watch.cooldown must be >= 0")
+		}
+	}
+	if w.Hysteresis < 0 || w.Hysteresis > 1000 {
+		return errors.New("config: placement.watch.hysteresis must be between 0 and 1000")
+	}
+	if w.MaxMovesPerCycle < 0 || w.MaxMovesPerCycle > 100 {
+		return errors.New("config: placement.watch.max_moves_per_cycle must be between 0 and 100")
+	}
+	if err := c.PlacementWatch().Validate(); err != nil {
+		return fmt.Errorf("config: placement.watch: %w", err)
+	}
+	if strings.TrimSpace(c.TUI.Interval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(c.TUI.Interval))
+		if err != nil {
+			return fmt.Errorf("config: tui.interval: %w", err)
+		}
+		if d < 100*time.Millisecond {
+			return errors.New("config: tui.interval must be >= 100ms")
+		}
+	}
+	if c.TUI.Width < 40 || c.TUI.Width > 240 {
+		return fmt.Errorf("config: tui.width must be between 40 and 240, got %d", c.TUI.Width)
 	}
 	return nil
 }

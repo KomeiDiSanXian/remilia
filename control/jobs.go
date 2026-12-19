@@ -85,7 +85,7 @@ func (s *Server) jobReadHandler(w http.ResponseWriter, r *http.Request) {
 			jobs = []JobState{}
 		}
 		writeJSON(w, http.StatusOK, jobReadResponse{
-			Node: s.cfg.Node, GeneratedAt: time.Now().UTC(), Account: account, Action: "list", Jobs: jobs,
+			Node: s.cfg.Node, GeneratedAt: s.now().UTC(), Account: account, Action: "list", Jobs: jobs,
 		})
 		return
 	}
@@ -112,7 +112,7 @@ func (s *Server) jobReadHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, jobReadResponse{
-			Node: s.cfg.Node, GeneratedAt: time.Now().UTC(), Account: account, Action: "status", Job: &state,
+			Node: s.cfg.Node, GeneratedAt: s.now().UTC(), Account: account, Action: "status", Job: &state,
 		})
 	case "history":
 		if s.cfg.JobHistory == nil {
@@ -130,7 +130,7 @@ func (s *Server) jobReadHandler(w http.ResponseWriter, r *http.Request) {
 			records = []JobRecord{}
 		}
 		writeJSON(w, http.StatusOK, jobReadResponse{
-			Node: s.cfg.Node, GeneratedAt: time.Now().UTC(), Account: account, Action: "history",
+			Node: s.cfg.Node, GeneratedAt: s.now().UTC(), Account: account, Action: "history",
 			History: records, Limit: limit, Retention: &JobRetentionSummary{MaxReturned: MaxJobHistoryLimit},
 		})
 	default:

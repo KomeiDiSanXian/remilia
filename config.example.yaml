@@ -64,10 +64,20 @@ admin:
   # idempotency_ttl: 24h
   # 插件上报 unhealthy 时是否让 /readyz 返回 503（#426）；默认 false，仅观测不影响就绪。
   # plugin_health_affects_ready: false
+  # #430 SSE 事件/日志流（GET /api/v1/events）有界订阅；省略使用保守默认。
+  # sse_max_subscribers: 16
+  # sse_subscriber_buffer: 32
+  # sse_heartbeat: 15s
+
+# remilia top 只读终端视图默认值（#430）；CLI --interval/--width 可覆盖。
+tui:
+  interval: 2s               # 实时刷新周期，>= 100ms
+  width: 100                 # 渲染宽度（40..240）
 
 # 账号放置策略（#236）：本节点参与哪些账号的租约竞争。
 # 被跳过的账号只跳过、不报错；日志、/api/v1/accounts 与 metrics 可见。
-# 语义与滚动升级步骤见 docs/04-operations/DRAIN.md。
+# 语义与滚动升级步骤见 docs/04-operations/DRAIN.md；watch/rebalance 见
+# docs/02-user-guides/API_SERVER.md 与 docs/04-operations/TOP_TUI.md。
 # placement:
 #   node_labels:
 #     zone: edge-a
@@ -81,6 +91,15 @@ admin:
 #         zone: edge-a
 #   anti_affinity:             # 任意一个 selector 匹配就跳过
 #     - tenants: [spam]
+#   # #430 可选 placement watch/rebalance；默认 enabled:false 保持 Reconcile 行为。
+#   watch:
+#     enabled: false
+#     dry_run: false           # true 时只记录/返回计划，不执行 drain
+#     interval: 5s
+#     hysteresis: 3            # 连续违反策略样本数阈值
+#     min_violation_duration: 0s
+#     cooldown: 5m             # 同一账号两次迁移动作的最小间隔
+#     max_moves_per_cycle: 1   # 每轮最多执行的 drain 数
 
 # 可观测性扩展（默认全部关闭；修改后需要重启，不在 logging 热加载子集内）
 observability:

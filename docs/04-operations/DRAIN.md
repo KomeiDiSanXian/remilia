@@ -103,11 +103,15 @@ drain 不改变这个窗口；它只是把窗口尽量缩小到“outbox 已 idl
 ```bash
 remilia drain -account default/onebot/10001 -config config.v2.yaml
 remilia drain -account default/onebot/10001 -admin 127.0.0.1:8090 -token "$TOKEN" -timeout 30s
+remilia drain-all --config config.v2.yaml --timeout 60s
+remilia resume --account default/onebot/10001 --config config.v2.yaml
+# 可选：--idempotency-key 让网络重试复用首次结果（#430）
 ```
 
 CLI 通过 admin API 触发，不直接操作租约，避免绕过程序内“先排空再释放”的顺序。
-退出码：`0` 成功、`1` drain 失败/超时、`2` 用法或配置错误。未传 `-token` 时会回退
-`admin.token` 或首条 operator/owner 命名 token。
+退出码：`0` 成功、`1` drain 失败/超时（drain-all 为部分/全部失败）、`2` 用法或配置错误。
+未传 `-token` 时会回退 `admin.token` 或首条 operator/owner 命名 token。
+`remilia top`（只读）与 `--json` 快照见 [TOP_TUI.md](./TOP_TUI.md)。
 
 ### Admin API
 
@@ -125,6 +129,25 @@ Authorization: Bearer <admin.token>
 - `500`：Release/Stop 等错误。
 - 每次请求（含参数错误、401/403）都会写审计：默认
   `data/admin-audit.jsonl`，未配置 store 时退回 `[audit] {...}` 标准日志。
+
+#430 追加两个受 RBAC/幂等/审计保护的运维端点和文档化流程：
+
+```http
+POST /api/v1/accounts/drain-all                 # operator：节点级 drain 本节点持有账号
+POST /api/v1/accounts/{t}/{p}/{a}/resume        # operator：恢复已 drain 账号
+POST /api/v1/placement/reload                   # owner：重载最新已接受配置的 placement 策略
+POST /api/v1/placement/rebalance?dry_run=false  # operator：显式执行一次再平衡（默认 dry-run=true）
+```
+
+- `drain-all` 按账号 key 升序依次执行既有 `Drain` 状态机，返回 `{results,count,errors?,error?}`；
+  单个失败不阻塞其余账号，成功 `200`、超时 `408`、有失败 `500`、manager closed `409`。
+- `resume` 仅允许恢复本节点期望配置中、当前处于 drained/stopped 的账号；未知账号 `404`、
+  运行中/正在 draining 等非法转换或放置策略/容量拒绝 `409`、非法账号 `400`；失败不会
+  影响其他账号，成功时立即尝试重新获取租约并返回 `result.owned/phase/epoch`。
+- 两者都支持 `Idempotency-Key` 重放/冲突与审计动作 `drain_all`/`resume`；详见
+  [WRITE_API.md](../02-user-guides/WRITE_API.md)。
+- 只读视图 `GET /api/v1/placement`、`GET /api/v1/spool` 与 `remilia top` 可观测 drain/outbox/
+  placement 状态；字段稳定性与完整示例见 [TOP_TUI.md](./TOP_TUI.md)。
 
 ### 插件保护
 
@@ -170,9 +193,43 @@ placement:
 可观测性：
 
 - `GET /api/v1/accounts` 每行包含 `placement.allowed/reason/labels`。
+- `GET /api/v1/placement`（#430，viewer）返回 `policy`、`watch` 与逐账号
+  `allowed/reason/labels/drain_phase/owned/ready/epoch`；支持过滤与 cursor 分页。
 - `remilia_v2_account_placeable{node,tenant,platform,account}` 为 1/0
   （由账号状态推导；跳过的账号为 0）。
 - 日志：`[placement] skip account <key>: affinity|anti_affinity|capacity`。
+
+### 可选 placement watch / rebalance（#430）
+
+默认 `placement.watch.enabled: false`，`Reconcile` 行为与之前完全一致（不驱逐已持有账号）。
+
+```yaml
+placement:
+  watch:
+    enabled: true
+    dry_run: false          # true 时只记录/返回计划，不执行 drain
+    interval: 5s
+    hysteresis: 3           # 连续违反策略样本阈值
+    min_violation_duration: 0s
+    cooldown: 5m            # 同一账号两次迁移动作最小间隔
+    max_moves_per_cycle: 1  # 每轮最多 drain 数
+```
+
+- watch loop 订阅 lease 归属变化并周期性评估；后端错误/通道关闭时记录
+  `watch_backend_errors` 并在后续周期重试，不阻塞 Reconcile 或核心运行时。
+- 仅评估本节点 `owned && ready && 非 draining` 账号；**永不移动 draining/unready 账号**。
+  违规来源为 affinity/anti-affinity 或容量超额（容量按 key 降序选择超额账号），需连续达到
+  `hysteresis`、最小违规持续时间与 `cooldown` 才会计划 `drain`；每轮动作受
+  `max_moves_per_cycle` 限制，避免抖动/雷群。dry-run 完全无副作用。
+- placement 策略重载流程：编辑配置 / `PUT /api/v1/config`（owner）→
+  `POST /api/v1/config/reload` 接受配置（`restart_required` 包含 `placement`）→
+  `POST /api/v1/placement/reload`（owner）原子应用最新策略 → `GET /api/v1/placement`
+  查看判定 → `POST /api/v1/placement/rebalance`（默认 dry-run）对比计划 →
+  `?dry_run=false` 显式执行或启用 watch 自动收敛。策略校验失败不会替换旧策略，也不会
+  自动迁移账号。
+- 指标：`remilia_v2_placement_watch_enabled/running`、`..._evaluations_total`、
+  `..._moves_total{result}`、`..._move_errors_total`、`..._backend_errors_total`、
+  `..._skipped_total{reason}`（label 固定低基数，契约只增不改）。
 
 ## 7. 指标
 
@@ -187,15 +244,21 @@ outbox_pending、error，便于排障。
 
 ## 8. 滚动升级 runbook
 
-1. 确认目标节点 admin 可达，记录 `GET /api/v1/leases` 与 `/metrics` 基线。
-2. 对该节点每个账号执行 `remilia drain -account ...`（或调用 admin API）。
-3. 确认响应 phase=`stopped`、`err` 为空；`remilia_v2_accounts_draining` 回到 0，
+1. 确认目标节点 admin 可达，记录 `GET /api/v1/leases`、`GET /api/v1/accounts`、
+   `remilia top --json`（或 `remilia top`）与 `/metrics` 基线。
+2. 对该节点执行 `remilia drain-all`（或 `POST /api/v1/accounts/drain-all`，带
+   `Idempotency-Key`）；也可对单账号继续使用 `remilia drain -account ...`。
+3. 确认响应逐账号 phase=`stopped`、error 为空；`remilia_v2_accounts_draining` 回到 0，
    `handover_total{result="success"}` 增加。
-4. 观察接任节点 `GET /api/v1/accounts`：`owned=true`、`drain.phase` 不再是 draining，
-   spool pending 回落到 0。
+4. 观察接任节点 `GET /api/v1/accounts`/`GET /api/v1/spool`/`remilia top`：`owned=true`、
+   `drain.phase` 不再是 draining，spool pending/outbox pending 回落到 0。
 5. 升级/重启本节点。重启后 `drained` 标记清空，节点会重新参与配置中的账号竞争；
    如果账号已被其他节点持有，会保持 standby。
-6. 重复下一个节点。全程不需要等待 lease TTL。
+6. 回滚或维护后如需恢复此前主动 drain 的账号，使用
+   `remilia resume --account ...`（或 `POST /api/v1/accounts/{t}/{p}/{a}/resume`，
+   operator + 幂等键）；未知账号/非法转换失败且不影响其他账号。
+7. 重复下一个节点。全程不需要等待 lease TTL。placement 策略变更按上文
+   “placement 策略重载流程”先 dry-run 再执行/启用 watch。
 
 注意：
 

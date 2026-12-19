@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"sort"
 
@@ -72,6 +74,28 @@ type PlacementStatus struct {
 // Empty 报告策略是否允许所有账号。
 func (p PlacementPolicy) Empty() bool {
 	return len(p.Affinity) == 0 && len(p.AntiAffinity) == 0 && p.Capacity <= 0
+}
+
+// Validate 校验运行时 placement 策略（#430 热重载/再平衡使用）。
+func (p PlacementPolicy) Validate() error {
+	if p.Capacity < 0 {
+		return errors.New("runtime: placement capacity must be >= 0")
+	}
+	for _, group := range []struct {
+		name      string
+		selectors []PlacementSelector
+	}{
+		{"affinity", p.Affinity},
+		{"anti_affinity", p.AntiAffinity},
+	} {
+		for i, selector := range group.selectors {
+			if len(selector.Tenants) == 0 && len(selector.Platforms) == 0 && len(selector.Accounts) == 0 &&
+				len(selector.MatchNodeLabels) == 0 && len(selector.MatchAccountLabels) == 0 {
+				return fmt.Errorf("runtime: placement.%s[%d] is empty; an empty selector matches every account", group.name, i)
+			}
+		}
+	}
+	return nil
 }
 
 // Labels 返回账号标签；没有配置时返回 nil。

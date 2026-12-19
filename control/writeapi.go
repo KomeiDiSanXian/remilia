@@ -730,7 +730,7 @@ func (s *Server) logsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, logsResponse{
 		Node:        s.cfg.Node,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: s.now().UTC(),
 		Filter:      filter,
 		Events:      events,
 	})

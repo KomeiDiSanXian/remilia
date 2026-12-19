@@ -483,6 +483,21 @@ func (s *FileStore) Stats() Stats {
 	}
 }
 
+// EntrySnapshot 返回当前缓存条目副本（按 hash 排序，#430 控制面只读列表）。
+func (s *FileStore) EntrySnapshot() []Entry {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	out := make([]Entry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		out = append(out, entry)
+	}
+	s.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Hash < out[j].Hash })
+	return out
+}
+
 // readLocked 读取并解密对象；调用方必须持有 s.mu。
 func (s *FileStore) readLocked(ctx context.Context, ref Ref) ([]byte, Entry, error) {
 	normalized, err := normalizeRef(ref)

@@ -354,6 +354,17 @@ func (c *Cache) Health(ctx context.Context) error {
 	return nil
 }
 
+// EntrySnapshot 返回底层存储的条目元数据快照（不含字节与敏感来源 URL，#430）。
+func (c *Cache) EntrySnapshot() []Entry {
+	if c == nil || c.Store == nil {
+		return nil
+	}
+	if lister, ok := c.Store.(interface{ EntrySnapshot() []Entry }); ok {
+		return lister.EntrySnapshot()
+	}
+	return nil
+}
+
 // GC 清理底层存储与上传缓存。
 func (c *Cache) GC(ctx context.Context, now time.Time) (GCResult, error) {
 	if c == nil {
