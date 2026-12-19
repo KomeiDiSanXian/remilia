@@ -286,6 +286,15 @@ func (m *Manager) validateRollbackSnapshot(name string, snap *Snapshot, artifact
 		return fmt.Errorf("%w: rollback manifest scope %s differs from metadata scope %s for %q",
 			ErrIntegrity, manifest.Scope, scope, name)
 	}
+	if len(cfgEntry.Capabilities) != len(manifest.Capabilities) {
+		return fmt.Errorf("%w: rollback snapshot capabilities do not match manifest for %q", ErrIntegrity, name)
+	}
+	for i, capability := range manifest.Capabilities {
+		if strings.TrimSpace(cfgEntry.Capabilities[i]) != string(capability) {
+			return fmt.Errorf("%w: rollback snapshot capability %q differs from manifest for %q",
+				ErrIntegrity, strings.TrimSpace(cfgEntry.Capabilities[i]), name)
+		}
+	}
 	manifestHash, err := trust.HashManifest(manifest)
 	if err != nil {
 		return fmt.Errorf("%w: rollback manifest backup hash for %q: %v", ErrIntegrity, name, err)

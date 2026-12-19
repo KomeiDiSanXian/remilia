@@ -50,6 +50,9 @@
 - `name/version/source`：与 `plugin.Manifest` 一致；任何一项变化都是漂移。
 - `manifest_sha256`：`plugin.Manifest` 经 `internal/jsonx` 确定性编码后的 SHA-256。
   因此 JSON 的缩进/字段顺序不影响结果，但字段值变化一定会改变哈希。
+- #424 起 `Capabilities` 也是 `plugin.Manifest` 字段：增加/移除能力会改变
+  `manifest_sha256`；外部插件能力变更必须用 `cmd/plugin-sign` 重新签名并更新
+  lockfile。空的 `Capabilities` 通过 `omitempty` 省略，不改变既有 manifest 哈希。
 - `artifact_sha256`：`.wasm`/进程可执行文件的 SHA-256；`builtin/native` 为空。
 - `key_id`/`signature`：外部插件必填；`builtin/native` 留空（不签名）。
 

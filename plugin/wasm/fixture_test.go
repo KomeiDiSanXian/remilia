@@ -35,6 +35,58 @@ type fixtureOptions struct {
 	importWASI bool
 	// noHostImports 生成不导入任何宿主函数的模块。
 	noHostImports bool
+	// hostCalls 按顺序在 handle 内调用能力宿主函数，并把返回值 i64 写到
+	// StatusPtr 供测试读取（#424）。
+	hostCalls []hostCallSpec
+	// logRequest 为 true 时把 handle 收到的请求 JSON 作为日志输出，用于断言
+	// event/command/timer/proactive 请求内容。
+	logRequest bool
+	// hostCallsOnce 为 true 时仅在第一次 handle 调用执行 hostCalls（用内存标志
+	// 记录），用于定时器触发回调不重复注册定时器。
+	hostCallsOnce bool
+}
+
+// hostCallSpec 描述一次宿主能力函数调用。ResponseLimit 为 0 时使用默认 outCap。
+type hostCallSpec struct {
+	Function string
+	Request  string
+	OutCap   uint32
+}
+
+// hostCallLayout 是 fixture 中宿主调用缓冲区/状态地址的确定性布局。
+type hostCallLayout struct {
+	ReqPtr    uint32
+	ReqLen    uint32
+	OutPtr    uint32
+	OutCap    uint32
+	StatusPtr uint32
+}
+
+const hostCallStride uint32 = 8192
+
+func hostCallLayouts(calls []hostCallSpec) []hostCallLayout {
+	out := make([]hostCallLayout, len(calls))
+	for i, call := range calls {
+		base := uint32(8192) + uint32(i)*hostCallStride
+		cap := call.OutCap
+		if cap == 0 {
+			cap = 4096
+		}
+		out[i] = hostCallLayout{
+			ReqPtr:    base,
+			ReqLen:    uint32(len(call.Request)),
+			OutPtr:    base + 2048,
+			OutCap:    cap,
+			StatusPtr: base + 6144,
+		}
+	}
+	return out
+}
+
+func writeHostCallFixture(t testing.TB, opts fixtureOptions, calls ...hostCallSpec) (string, []hostCallLayout) {
+	t.Helper()
+	opts.hostCalls = append([]hostCallSpec(nil), calls...)
+	return writeFixture(t, opts), hostCallLayouts(calls)
 }
 
 func writeFixture(t testing.TB, opts fixtureOptions) string {
@@ -66,25 +118,39 @@ func buildModule(t testing.TB, opts fixtureOptions) []byte {
 	if opts.response == "" {
 		opts.response = `{"schema":1,"effects":[{"action":"send","message":{"segments":[{"type":"text","text":"pong"}]}}]}`
 	}
+	if len(opts.hostCalls) > 0 && opts.pages < 2 {
+		opts.pages = 2
+	}
+	layouts := hostCallLayouts(opts.hostCalls)
 
-	// type section: alloc、handle、host_log、host_now。
+	// type section: alloc、handle、host_log、host_now、能力宿主函数。
 	types := vec(
 		funcType([]byte{vtI32}, []byte{vtI32}),
 		funcType([]byte{vtI32, vtI32}, []byte{vtI64}),
 		funcType([]byte{vtI32, vtI32, vtI32}, nil),
 		funcType(nil, []byte{vtI64}),
+		funcType([]byte{vtI32, vtI32, vtI32, vtI32}, []byte{vtI64}),
 	)
 
 	// import section: remilia_host.host_log / host_now（可选 wasi 导入用于拒绝测试）。
 	var imports [][]byte
+	importIndex := make(map[string]uint32)
+	addImport := func(module, name string, typeIndex uint32) {
+		if _, exists := importIndex[module+"."+name]; exists {
+			return
+		}
+		importIndex[module+"."+name] = uint32(len(imports))
+		imports = append(imports, importFunc(module, name, typeIndex))
+	}
 	if !opts.noHostImports {
-		imports = append(imports,
-			importFunc("remilia_host", HostLog, 2),
-			importFunc("remilia_host", HostNow, 3),
-		)
+		addImport("remilia_host", HostLog, 2)
+		addImport("remilia_host", HostNow, 3)
+	}
+	for _, call := range opts.hostCalls {
+		addImport("remilia_host", call.Function, 4)
 	}
 	if opts.importWASI {
-		imports = append(imports, importFunc("wasi_snapshot_preview1", "fd_write", 2))
+		addImport("wasi_snapshot_preview1", "fd_write", 2)
 	}
 
 	// function section: 已导入函数之后的 type index。
@@ -136,18 +202,67 @@ func buildModule(t testing.TB, opts fixtureOptions) []byte {
 				code = append(code,
 					opCall, 0x01, // host_now
 					opDrop,
-					opI32Const,
 				)
-				code = appendSleb32(code, 3) // error 级别
-				logPtr := opts.logPtr
-				if opts.badLogPtr {
-					logPtr = 65530
+				if opts.logRequest {
+					code = append(code,
+						opI32Const, 0x01, // info
+						opLocalGet, 0x00,
+						opLocalGet, 0x01,
+						opCall, 0x00, // host_log(level, requestPtr, requestLen)
+					)
+				} else {
+					code = append(code,
+						opI32Const,
+					)
+					code = appendSleb32(code, 3) // error 级别
+					logPtr := opts.logPtr
+					if opts.badLogPtr {
+						logPtr = 65530
+					}
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(logPtr))
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(len(opts.logText)))
+					code = append(code, opCall, 0x00) // host_log
 				}
-				code = append(code, opI32Const)
-				code = appendSleb32(code, int32(logPtr))
-				code = append(code, opI32Const)
-				code = appendSleb32(code, int32(len(opts.logText)))
-				code = append(code, opCall, 0x00) // host_log
+			}
+			if len(opts.hostCalls) > 0 {
+				if opts.hostCallsOnce {
+					// if flag == 0 { flag = 1; hostCalls... }
+					code = append(code,
+						opI32Const,
+					)
+					code = appendSleb32(code, int32(hostCallsFlagPtr))
+					code = append(code, opI32Load8U, 0x00, 0x00, opI32Eqz, opIf, 0x40)
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(hostCallsFlagPtr))
+					code = append(code, opI32Const, 0x01, opI32Store8, 0x00, 0x00)
+				}
+				for i, call := range opts.hostCalls {
+					layout := layouts[i]
+					funcIdx, ok := importIndex["remilia_host."+call.Function]
+					if !ok {
+						t.Fatalf("fixture: host call %q was not imported", call.Function)
+					}
+					code = append(code,
+						opI32Const,
+					)
+					code = appendSleb32(code, int32(layout.StatusPtr))
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(layout.ReqPtr))
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(layout.ReqLen))
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(layout.OutPtr))
+					code = append(code, opI32Const)
+					code = appendSleb32(code, int32(layout.OutCap))
+					code = append(code, opCall)
+					code = appendU32(code, funcIdx)
+					code = append(code, opI64Store, 0x03, 0x00)
+				}
+				if opts.hostCallsOnce {
+					code = append(code, opEnd)
+				}
 			}
 			okPacked := uint64(opts.respPtr)<<32 | uint64(len(opts.response))
 			if opts.firstError != "" {
@@ -194,6 +309,11 @@ func buildModule(t testing.TB, opts fixtureOptions) []byte {
 		if opts.firstError != "" {
 			segments = append(segments, dataSegment(errorPtr, []byte(opts.firstError)))
 		}
+		for i, call := range opts.hostCalls {
+			if call.Request != "" {
+				segments = append(segments, dataSegment(layouts[i].ReqPtr, []byte(call.Request)))
+			}
+		}
 		sections = append(sections, section(secData, vec(segments...)))
 	}
 
@@ -225,7 +345,9 @@ const (
 	opLoop        byte = 0x03
 	opBr          byte = 0x0c
 	opEnd         byte = 0x0b
+	opLocalGet    byte = 0x20
 	opI32Load8U   byte = 0x2d
+	opI64Store    byte = 0x37
 	opI32Store8   byte = 0x3a
 	opI32Eqz      byte = 0x45
 	opIf          byte = 0x04
@@ -234,6 +356,8 @@ const (
 	// errorPtr/counterPtr 是 once-error fixture 使用的固定内存位置。
 	errorPtr   uint32 = 5000
 	counterPtr uint32 = 7000
+	// hostCallsFlagPtr 是 hostCallsOnce 使用的标志字节。
+	hostCallsFlagPtr uint32 = 7100
 )
 
 func section(id byte, payload []byte) []byte {

@@ -34,6 +34,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/observability"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
+	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 func main() {
@@ -397,6 +399,9 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	nodeServices := runtimeServices(cancel, draining, mediaCache, identityManager)
 	extensions := plugin.NewExtensionRegistry()
+	nodeState := state.NewMemory()
+	nodeScheduler := scheduler.New()
+	eventRouter := &nodeClusterEventRouter{}
 	nodeHost, err := newPluginHost(plugin.HostConfig{
 		Scope:      plugin.ScopeNode,
 		Registry:   registry,
@@ -407,17 +412,25 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		Logger:     logger,
 		I18n:       bundle,
 		Logs:       logs,
+		State:      nodeState,
+		Scheduler:  nodeScheduler,
 		Extensions: extensions,
 	})
 	if err != nil {
 		return fmt.Errorf("node plugin host: %w", err)
 	}
+	eventRouter.node = nodeHost
 	if err := nodeHost.Start(ctx); err != nil {
 		return fmt.Errorf("node plugin start: %w", err)
+	}
+	if err := nodeScheduler.Start(); err != nil {
+		_ = nodeHost.Stop(context.Background())
+		return fmt.Errorf("node plugin scheduler: %w", err)
 	}
 	defer func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stopCancel()
+		_ = nodeScheduler.Stop(stopCtx)
 		_ = nodeHost.Stop(stopCtx)
 	}()
 
@@ -425,13 +438,16 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		leaderCtx, leaderCancel := context.WithCancel(context.Background())
 		defer leaderCancel()
 		leaderDone := make(chan struct{})
+		var clusterSchedMu sync.Mutex
+		clusterScheds := make(map[*plugin.Host]*scheduler.Scheduler)
 		leader, err := plugin.NewLeader(plugin.LeaderConfig{
 			Leases:        leases,
 			Owner:         cfg.Node.ID,
 			TTL:           duration(cfg.HA.Lease.TTL),
 			RenewInterval: duration(cfg.HA.Lease.Renew),
 			NewHost: func() (*plugin.Host, error) {
-				return newPluginHost(plugin.HostConfig{
+				sched := scheduler.New()
+				h, err := newPluginHost(plugin.HostConfig{
 					Scope:      plugin.ScopeCluster,
 					Registry:   registry,
 					Config:     cfg.Plugins,
@@ -440,12 +456,42 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 					Logger:     logger,
 					I18n:       bundle,
 					Logs:       logs,
+					State:      nodeState,
+					Scheduler:  sched,
 					Extensions: extensions,
 				})
+				if err != nil {
+					return nil, err
+				}
+				clusterSchedMu.Lock()
+				clusterScheds[h] = sched
+				clusterSchedMu.Unlock()
+				return h, nil
 			},
-			OnActive: func(h *plugin.Host) { clusterResolver.Set(h) },
-			OnInactive: func(*plugin.Host) {
+			OnActive: func(h *plugin.Host) {
+				clusterSchedMu.Lock()
+				sched := clusterScheds[h]
+				clusterSchedMu.Unlock()
+				if sched != nil {
+					if err := sched.Start(); err != nil {
+						log.Printf("[leader] scheduler: %v", err)
+					}
+				}
+				eventRouter.cluster.Store(h)
+				clusterResolver.Set(h)
+			},
+			OnInactive: func(h *plugin.Host) {
+				eventRouter.cluster.Store(nil)
 				clusterResolver.Set(nil)
+				clusterSchedMu.Lock()
+				sched := clusterScheds[h]
+				delete(clusterScheds, h)
+				clusterSchedMu.Unlock()
+				if sched != nil {
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = sched.Stop(stopCtx)
+					stopCancel()
+				}
 			},
 			OnError: func(err error) { log.Printf("[leader] %v", err) },
 		})
@@ -473,7 +519,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions)
+		return buildRuntime(ctx, cfg, ac, registry, resolver, logger, bundle, logs, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, eventRouter)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -715,20 +761,25 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 	return plugin.NewHost(cfg)
 }
 
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry) (*runtime.Runtime, error) {
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+	var eventDispatcher plugin.EventDispatcher
+	if len(eventDispatchers) > 0 {
+		eventDispatcher = eventDispatchers[0]
+	}
 	return app.BuildRuntimeWithOptions(ctx, cfg, ac, app.Deps{
-		Registry:   registry,
-		Resolver:   resolver,
-		Logger:     logger,
-		I18n:       bundle,
-		Logs:       logs,
-		Version:    version,
-		Shutdown:   shutdown,
-		Media:      mediaCache,
-		Identity:   identityManager,
-		Egress:     egress,
-		Admin:      admin,
-		Extensions: extensions,
+		Registry:        registry,
+		Resolver:        resolver,
+		Logger:          logger,
+		I18n:            bundle,
+		Logs:            logs,
+		Version:         version,
+		Shutdown:        shutdown,
+		Media:           mediaCache,
+		Identity:        identityManager,
+		Egress:          egress,
+		Admin:           admin,
+		Extensions:      extensions,
+		EventDispatcher: eventDispatcher,
 	}, app.RuntimeOptions{})
 }
 

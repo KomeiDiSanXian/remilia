@@ -82,6 +82,9 @@ type Deps struct {
 	// Extensions 是节点级共享的插件扩展注册表（#426）；nil 时各 Host 使用独立
 	// 注册表，插件扩展仍可工作但不跨 Host/控制面共享。
 	Extensions *plugin.ExtensionRegistry
+	// EventDispatcher 把账号事件分发给 node/cluster 级外部插件（#424）；nil 表示
+	// 不启用节点/集群事件桥接。
+	EventDispatcher plugin.EventDispatcher
 }
 
 // EgressPublisher 是可选的事件出口（#237）。
@@ -413,8 +416,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 			dlqErr := closeDLQ()
 			return errors.Join(spoolErr, dedupErr, sentErr, stateErr, dlqErr)
 		},
-		Primitives: primitives,
-		OnError:    func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
+		Primitives:    primitives,
+		EventDispatch: eventDispatchFunc(deps.EventDispatcher),
+		OnError:       func(err error) { log.Printf("[runtime %s] %v", account.Key(), err) },
 	})
 	if err != nil {
 		if closeOutbox && outbox != nil {
@@ -464,6 +468,16 @@ func BuildEgress(cfg *Config, logger *slog.Logger) (*egress.Dispatcher, error) {
 		return nil, nil
 	}
 	return egress.New(settings, egress.WithLogger(logger))
+}
+
+// eventDispatchFunc 把 Dp. 事件分发器适配成 runtime.Config.EventDispatch。
+func eventDispatchFunc(dispatcher plugin.EventDispatcher) func(context.Context, event.Event, effect.Emitter) error {
+	if dispatcher == nil {
+		return nil
+	}
+	return func(ctx context.Context, ev event.Event, emitter effect.Emitter) error {
+		return dispatcher.DispatchEvent(ctx, ev, emitter)
+	}
 }
 
 // publishEventFunc 把 Deps.Egress 适配成 runtime.Config.PublishEvent。

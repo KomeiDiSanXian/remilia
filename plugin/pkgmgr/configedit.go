@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -17,11 +18,13 @@ const DefaultExternalPluginVersion = "0.0.0"
 
 // ExternalPlugin 是 external_plugins 配置项与包管理器共享的视图。
 type ExternalPlugin struct {
-	Name    string   `yaml:"name"`
-	Path    string   `yaml:"path"`
-	Version string   `yaml:"version"`
-	Scope   string   `yaml:"scope"`
-	Events  []string `yaml:"events"`
+	Name         string         `yaml:"name"`
+	Path         string         `yaml:"path"`
+	Version      string         `yaml:"version"`
+	Scope        string         `yaml:"scope"`
+	Events       []string       `yaml:"events"`
+	Capabilities []string       `yaml:"capabilities,omitempty"`
+	Extra        map[string]any `yaml:",inline" json:"extra,omitempty"`
 }
 
 // Normalize 返回补齐默认值的配置项副本。
@@ -39,6 +42,15 @@ func (e ExternalPlugin) Normalize() ExternalPlugin {
 	}
 	if len(out.Events) > 0 {
 		out.Events = append([]string(nil), out.Events...)
+	}
+	if len(out.Capabilities) > 0 {
+		out.Capabilities = append([]string(nil), out.Capabilities...)
+	}
+	if len(out.Extra) > 0 {
+		out.Extra = make(map[string]any, len(out.Extra))
+		for k, v := range e.Extra {
+			out.Extra[k] = v
+		}
 	}
 	return out
 }
@@ -59,7 +71,24 @@ func RuntimeManifest(e ExternalPlugin) plugin.Manifest {
 	m.Scope = plugin.Scope(n.Scope)
 	m.Source = plugin.SourceWASM
 	m.Isolation = plugin.IsolationSandbox
+	if len(n.Capabilities) > 0 {
+		m.Capabilities = make([]plugin.Capability, len(n.Capabilities))
+		for i, capability := range n.Capabilities {
+			m.Capabilities[i] = plugin.Capability(strings.TrimSpace(capability))
+		}
+	}
 	return m
+}
+
+func capabilityNames(capabilities []plugin.Capability) []string {
+	if len(capabilities) == 0 {
+		return nil
+	}
+	out := make([]string, len(capabilities))
+	for i, capability := range capabilities {
+		out[i] = string(capability)
+	}
+	return out
 }
 
 // ManagedArtifactPath 返回活动 .wasm 路径。
@@ -194,14 +223,22 @@ func editExternalPlugins(raw []byte, name string, entry *ExternalPlugin) ([]byte
 			seq.Content = append(seq.Content[:found], seq.Content[found+1:]...)
 		}
 	case found >= 0:
-		seq.Content[found] = externalPluginNode(*entry)
+		rendered, nodeErr := externalPluginNode(*entry)
+		if nodeErr != nil {
+			return nil, nodeErr
+		}
+		seq.Content[found] = mergeExternalPluginNode(seq.Content[found], rendered)
 	default:
-		seq.Content = append(seq.Content, externalPluginNode(*entry))
+		rendered, nodeErr := externalPluginNode(*entry)
+		if nodeErr != nil {
+			return nil, nodeErr
+		}
+		seq.Content = append(seq.Content, rendered)
 	}
 	return encodeYAML(&doc)
 }
 
-func externalPluginNode(entry ExternalPlugin) *yaml.Node {
+func externalPluginNode(entry ExternalPlugin) (*yaml.Node, error) {
 	n := entry.Normalize()
 	node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	add := func(key, value string) {
@@ -214,15 +251,88 @@ func externalPluginNode(entry ExternalPlugin) *yaml.Node {
 	add("path", n.Path)
 	add("version", n.Version)
 	add("scope", n.Scope)
-	if len(n.Events) > 0 {
-		key := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "events"}
-		events := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		for _, event := range n.Events {
-			events.Content = append(events.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: event})
+	addList := func(key string, values []string) {
+		if len(values) == 0 {
+			return
 		}
-		node.Content = append(node.Content, key, events)
+		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+		seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		for _, value := range values {
+			seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
+		}
+		node.Content = append(node.Content, keyNode, seq)
 	}
-	return node
+	addList("events", n.Events)
+	addList("capabilities", n.Capabilities)
+	if len(n.Extra) > 0 {
+		keys := make([]string, 0, len(n.Extra))
+		for key := range n.Extra {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			valueNode := &yaml.Node{}
+			if err := valueNode.Encode(n.Extra[key]); err != nil {
+				return nil, fmt.Errorf("config external_plugins[%s]: encode %q: %w", n.Name, key, err)
+			}
+			node.Content = append(node.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, valueNode)
+		}
+	}
+	return node, nil
+}
+
+func mergeExternalPluginNode(existing, rendered *yaml.Node) *yaml.Node {
+	if existing == nil || existing.Kind != yaml.MappingNode {
+		return rendered
+	}
+	desired := make(map[string]*yaml.Node, len(rendered.Content)/2)
+	for i := 0; i+1 < len(rendered.Content); i += 2 {
+		desired[rendered.Content[i].Value] = rendered.Content[i+1]
+	}
+	out := &yaml.Node{}
+	*out = *existing
+	out.Content = nil
+	seen := make(map[string]bool, len(desired))
+	for i := 0; i+1 < len(existing.Content); i += 2 {
+		key := existing.Content[i]
+		oldValue := existing.Content[i+1]
+		if key.Kind != yaml.ScalarNode {
+			out.Content = append(out.Content, key, oldValue)
+			continue
+		}
+		name := key.Value
+		value, ok := desired[name]
+		if !ok {
+			if isManagedExternalPluginKey(name) {
+				continue
+			}
+			out.Content = append(out.Content, key, oldValue)
+			continue
+		}
+		value.HeadComment = oldValue.HeadComment
+		value.LineComment = oldValue.LineComment
+		value.FootComment = oldValue.FootComment
+		out.Content = append(out.Content, key, value)
+		seen[name] = true
+	}
+	for i := 0; i+1 < len(rendered.Content); i += 2 {
+		name := rendered.Content[i].Value
+		if seen[name] {
+			continue
+		}
+		out.Content = append(out.Content, rendered.Content[i], rendered.Content[i+1])
+	}
+	return out
+}
+
+func isManagedExternalPluginKey(key string) bool {
+	switch key {
+	case "name", "path", "version", "scope", "events", "capabilities":
+		return true
+	default:
+		return false
+	}
 }
 
 func encodeYAML(doc *yaml.Node) ([]byte, error) {

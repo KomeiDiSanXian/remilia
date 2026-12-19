@@ -729,10 +729,16 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 	if prevActive != nil {
 		dataCopy := cloneRecordData(prevData)
 		snap.Previous = dataCopy
-		snap.ConfigEntry = &ExternalPlugin{
-			Name: cfgEntry.Name, Path: cfgEntry.Path, Version: cfgEntry.Version,
-			Scope: cfgEntry.Scope, Events: append([]string(nil), cfgEntry.Events...),
+		ce := cfgEntry
+		ce.Events = append([]string(nil), cfgEntry.Events...)
+		ce.Capabilities = append([]string(nil), cfgEntry.Capabilities...)
+		if len(cfgEntry.Extra) > 0 {
+			ce.Extra = make(map[string]any, len(cfgEntry.Extra))
+			for k, v := range cfgEntry.Extra {
+				ce.Extra[k] = v
+			}
 		}
+		snap.ConfigEntry = &ce
 		snap.ConfigPresent = true
 		if lockPresent {
 			le := lockEntry
@@ -788,11 +794,15 @@ func (m *Manager) applyCandidateLocked(ctx context.Context, state *State, name s
 	newRecord := Record{Name: name, Data: newData, History: cappedHistory}
 
 	newCfgEntry := ExternalPlugin{
-		Name:    name,
-		Path:    managedArtifactDisplay,
-		Version: mat.manifest.Version,
-		Scope:   string(mat.manifest.Scope),
-		Events:  append([]string(nil), events...),
+		Name:         name,
+		Path:         managedArtifactDisplay,
+		Version:      mat.manifest.Version,
+		Scope:        string(mat.manifest.Scope),
+		Events:       append([]string(nil), events...),
+		Capabilities: capabilityNames(mat.manifest.Capabilities),
+	}
+	if cfgPresent {
+		newCfgEntry.Extra = cfgEntry.Extra
 	}
 	newConfigBytes, err := editExternalPlugins(rawConfig, name, &newCfgEntry)
 	if err != nil {

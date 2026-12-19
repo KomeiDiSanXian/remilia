@@ -114,6 +114,30 @@ func TestScanManifests(t *testing.T) {
 	}
 }
 
+func TestScanManifestsCapabilities(t *testing.T) {
+	src := strings.Replace(wasmFixture, `Isolation:  plugin.IsolationSandbox,`,
+		`Isolation:  plugin.IsolationSandbox,
+			Capabilities: []plugin.Capability{plugin.CapabilityState, "http"},`, 1)
+	dir := writeFixture(t, src)
+	infos, err := ScanManifests(dir)
+	if err != nil {
+		t.Fatalf("ScanManifests: %v", err)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("infos = %v", infos)
+	}
+	m := infos[0].Manifest
+	if len(m.Capabilities) != 2 || m.Capabilities[0] != plugin.CapabilityState || m.Capabilities[1] != plugin.CapabilityHTTP {
+		t.Fatalf("capabilities = %v", m.Capabilities)
+	}
+	bad := strings.Replace(wasmFixture, `Isolation:  plugin.IsolationSandbox,`,
+		`Isolation:  plugin.IsolationSandbox,
+			Capabilities: []plugin.Capability{plugin.Capability("bogus")},`, 1)
+	if _, err := ScanManifests(writeFixture(t, bad)); err == nil {
+		t.Fatal("ScanManifests accepted unknown capability")
+	}
+}
+
 func TestScanManifestsRejectsDynamicExpressions(t *testing.T) {
 	src := strings.Replace(builtinFixture, `const version = "1.2.3"`, `var version = "1.2.3"`, 1)
 	dir := writeFixture(t, src)

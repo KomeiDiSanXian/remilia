@@ -1,23 +1,22 @@
 # WASM 插件运行时（`plugin/wasm`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #186）
-> **适用版本**：ABI v1（请求/响应 `schema: 1`）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #186、#424）
+> **适用版本**：ABI v1（请求/响应 `schema: 1`；#424 增补能力宿主函数与 operation）
 > **最后更新**：2026-12-19
 
 v2 通过 `plugin/wasm` 在 [wazero](https://wazero.io/) 纯 Go 沙箱中运行 WebAssembly
 插件。wazero 不需要 cgo，也不依赖宿主操作系统的 WASM 运行时；插件与宿主共享
 进程，但只能访问自己的线性内存和宿主显式注册的 `remilia_host` 函数。
 
-**运行时选择**：本次只实现 WASM。`plugin.SourceProcess` 会被
+**运行时选择**：只实现 WASM。`plugin.SourceProcess` 会被
 `plugin.Manifest.Validate` 和 `plugin.Registry.Register` 显式拒绝，错误为
-`process runtime not implemented (use wasm)`。进程插件加载器不在 v2 的支持范围内，
-不要依赖 v1 的 pluginstore 行为。
+`process runtime not implemented (use wasm)`。进程插件加载器不在 v2 的支持范围内。
 
 ---
 
-## 1. Manifest 要求
+## 1. Manifest 与能力模型（#424）
 
-WASM 插件的 `plugin.Manifest` 必须同时满足：
+### 1.1 Manifest 要求
 
 | 字段 | 要求 |
 |------|------|
@@ -25,10 +24,41 @@ WASM 插件的 `plugin.Manifest` 必须同时满足：
 | `Source` | `plugin.SourceWASM`（`"wasm"`） |
 | `Isolation` | `plugin.IsolationSandbox`（`"sandbox"`） |
 | `Name` | 非空，且在 Registry 中唯一 |
+| `Capabilities` | `[]plugin.Capability`，**默认空 = 不授予任何能力** |
 
-`SourceNative`/`SourceBuiltin` 仍然走 Go 工厂（`IsolationInProc`）；把 Go 工厂
+`SourceNative`/`SourceBuiltin` 仍走 Go 工厂（`IsolationInProc`）；把 Go 工厂
 声明成 `wasm` 会在加载阶段失败。反之，WASM 文件也不能通过 builtin/native
-注册路径执行。
+注册路径执行。`Capabilities` 只对 WASM 沙箱运行时强制生效，不影响 builtin/native。
+
+### 1.2 能力列表与默认拒绝
+
+| 能力 | 字符串 | 授予后可用的宿主函数 |
+|------|--------|----------------------|
+| 状态 | `state` | `host_state` |
+| 配置 | `config` | `host_config` |
+| 定时器 | `scheduler` | `host_scheduler` |
+| 审计 | `audit` | `host_audit` |
+| 受控 HTTP | `http` | `host_http` |
+| 媒体引用 | `media` | `host_media` |
+| 国际化 | `i18n` | `host_i18n` |
+
+能力名解析使用 `plugin.ParseCapability` / `plugin.ParseCapabilities`；未知或重复
+能力名会让 `Manifest.Validate` / 配置校验失败。`external_plugins[].capabilities`
+会写入加载器构造的 Manifest 并参与 `plugins.trust` 的 manifest 哈希/签名。
+
+**未授予能力的调用**：宿主在读取/解析 guest 请求前直接拒绝，返回结构化错误：
+
+```json
+{"ok":false,"error":{"code":"capability_denied","capability":"state","message":"capability state is not granted"}}
+```
+
+状态码为 `HostStatusDenied (2)`；同时写入审计记录
+`action=wasm.capability.denied`、`meta={"plugin":..., "capability":...}`，并累计
+`wasm_events{category="capability_denied",capability="..."}` 指标与插件日志。
+Go 侧可用 `errors.Is(err, wasm.ErrCapabilityDenied)` 分类。
+
+> 旧的无能力声明 WASM 产物仍可加载，并继续使用 `host_log`/`host_now` 与
+> event/command 基础效果，不会因为新增能力模型而破坏 #186 fixture。
 
 ---
 
@@ -48,39 +78,32 @@ WASM 插件的 `plugin.Manifest` 必须同时满足：
 i64 = (outPtr << 32) | outLen
 ```
 
-即低 32 位是响应起始地址，高 32 位是响应字节数。`outLen == 0` 表示本次调用
+即高 32 位是响应起始地址，低 32 位是响应字节数。`outLen == 0` 表示本次调用
 不产生任何效果。宿主在调用返回后会校验 `outPtr + outLen` 是否落在当前线性内存
 内，越界会返回 `wasm: invalid guest memory access`。
 
-### 2.2 请求
+### 2.2 请求 operation
 
-宿主把下面的 JSON 写入 `alloc` 返回的地址，然后调用 `handle`：
+宿主写入 `alloc` 返回地址的请求为版本化 JSON：
 
 ```json
-{
-  "schema": 1,
-  "op": "event",
-  "event": {
-    "schema": 1,
-    "id": "01J...",
-    "dedup_key": "sha256:...",
-    "tenant": "default",
-    "platform": "onebot",
-    "account": "10001",
-    "kind": "group_message",
-    "occurred_at": "2026-12-13T02:00:00Z",
-    "received_at": "2026-12-13T02:00:00Z",
-    "chat": {"id": "20002", "is_group": true},
-    "sender": {"id": "30003", "display_name": "alice"},
-    "segments": [{"type": "text", "text": "ping"}]
-  }
-}
+{"schema":1,"op":"event","event":{...}}
 ```
 
-`event` 的字段与 `event.Event` 的 wire schema 一致（JSON 使用 `internal/jsonx`；
-未知字段会被忽略，缺失 schema 由宿主补成当前版本）。目前 `op` 只有 `"event"`。
+| `op` | 触发条件 | 附加字段 |
+|------|----------|----------|
+| `event` | 普通事件 | `event` |
+| `command` | 事件正文是 `/` 前缀命令（`command.Parse` 解析成功） | `command: {name,args,flags,bool_flags,prefix}` |
+| `timer` | 定时器（`scheduler` 能力）触发 | `timer: {id,kind,fired_at}`；`event.kind="synthetic"` |
+| `proactive` | 宿主调用 `Plugin.HandleProactive(ctx, ev)` | `event`（基础上下文） |
 
-### 2.3 响应
+`event` 字段与 `event.Event` 的 wire schema 一致（JSON 使用 `internal/jsonx`；
+未知字段被忽略，缺失 `schema` 由宿主补成当前版本）。
+
+`Plugin.Handle(ctx, ev)` 保持 #186 行为（`op=event`）；`HandleProactive` 用于
+主动/跨会话效果；`HandlePluginEvent` 供 node/cluster 显式路由使用。
+
+### 2.3 响应与效果身份
 
 ```json
 {
@@ -91,122 +114,311 @@ i64 = (outPtr << 32) | outLen
       "message": {"segments": [{"type": "text", "text": "pong"}]}
     }
   ],
-  "error": ""
+  "error": "",
+  "error_code": ""
 }
 ```
 
 - `schema` 必须等于 `1`，否则整次调用失败。
-- `error` 非空时宿主返回 `wasm: guest returned error: <error>`，并丢弃
-  `effects`（不会产生部分效果）。
-- `effects` 使用 `effect.Effect` 的 JSON 结构。guest 不必填写宿主内部字段，
-  宿主会按顺序补齐：
+- `error` 非空时宿主返回 `wasm: guest returned error: <text>`（`errors.Is(err, wasm.ErrGuest)`），
+  并丢弃全部 `effects`。可选 `error_code` 为宿主已知类型（如 `capability_denied`）
+  时会同时包装对应 sentinel。
+- `effects` 使用 `effect.Effect` 的 JSON 结构；每个效果可额外带
+  `"proactive": true` 表示显式跨会话/主动目标（见下）。
+- 宿主补齐并校验以下身份字段：
 
-| 字段 | 缺省时的行为 |
-|------|--------------|
-| `chat` | 使用触发事件的 `event.chat` |
-| `reply_to` | 使用事件的 `dedup_key` |
-| `ordinal` | 使用数组下标 |
-| `shard_key` | `effect.MakeShardKey(event.AccountRef(), chat.id)` |
-| `dedup_key` | `effect.MakeDedupKey(event.DedupKey, "wasm:<name>", ordinal)` |
-| `id` | 复用补齐后的 `dedup_key`（ID 仅用于追踪） |
+| 字段 | 规则 |
+|------|------|
+| `chat` | event/command 且非 proactive：强制为触发事件 `event.chat`（忽略 guest 填写，保持 #186 兼容）；timer/proactive operation 或 `proactive:true`：**必须显式提供 `chat.id`** |
+| `ordinal` | 缺省（0）使用数组下标；负数报错；重复 ordinal 报错 |
+| `dedup_key` | 空时生成 `MakeDedupKey(event.dedup_key, "wasm:<plugin>", ordinal)`；guest 填写但与规范值冲突 → 拒绝 |
+| `shard_key` | 空时生成 `MakeShardKey(event.AccountRef(), chat.id)`；冲突 → 拒绝 |
+| `reply_to` | 空时使用触发事件 `dedup_key`（timer 为合成事件 dedup key） |
+| `id` | 空时复用补齐后的 `dedup_key`；重复 id → 拒绝 |
+| `media_hash` | message/segment/forward segment 的 `media_hash` 必须是合法 sha256 引用（允许 `sha256:` 前缀），否则拒绝 |
 
-补齐后仍会执行 `effect.Effect.Validate`；任何一条效果非法都会让整次调用失败。
+补齐后执行 `effect.Effect.Validate`。任何 malformed/冲突效果都会让整次调用返回
+`wasm: protocol error` 且**不返回部分效果**。timer 效果的合成事件在每次触发时
+使用 fired_at 毫秒生成不同 base dedup key，避免周期性定时器被同一幂等键吞掉；
+同一触发时刻的重复提交仍按 `dedup_key` 幂等。
 
 ### 2.4 宿主函数
 
-guest 只能导入模块 `remilia_host`：
+guest 只能导入模块 `remilia_host`；WASI/其他模块一律在加载阶段返回
+`wasm: import denied`。
+
+#### 基础函数（无需能力）
 
 | 导入 | 签名 | 说明 |
 |------|------|------|
-| `host_log` | `(level: i32, ptr: i32, len: i32) -> ()` | 读取 guest 内存并写入插件日志。`0=debug`、`1=info`、`2=warn`、`3=error`，其他值按 info |
-| `host_now` | `() -> (i64)` | 当前 Unix 毫秒；测试可通过 `wasm.Options.Now` 固定 |
+| `host_log` | `(level: i32, ptr: i32, len: i32) -> ()` | 读取 guest 内存并写入插件日志。`0=debug`、`1=info`、`2=warn`、`3=error`，其他值按 info；输出会脱敏已配置的 HTTP secret 并限制长度 |
+| `host_now` | `() -> (i64)` | 当前 Unix 毫秒；`Options.Now` 或 Host 注入 Clock 可固定 |
 
-**WASI 默认拒绝**：`wasi_snapshot_preview1`、`env` 或任何其他模块的导入都会在
-加载阶段返回 `wasm: import denied`。需要文件、网络或随机数的插件必须由宿主
-提供显式函数，不能直接导入 WASI。
+#### 能力函数（需要对应 `Capabilities` 授权）
+
+统一签名：
+
+```
+host_state|host_config|host_scheduler|host_audit|host_http|host_media|host_i18n
+  (reqPtr: i32, reqLen: i32, outPtr: i32, outCap: i32) -> (i64)
+```
+
+返回值 `i64 = (status << 32) | written`：
+
+- `status` 见下表；`written` 是写入 `outPtr` 的 JSON 字节数（≤ `outCap`）。
+- `reqPtr/reqLen` 必须落在当前线性内存内；请求大小上限 64 KiB（若
+  `ResponseSizeMax` 更小则取更小值）。超出返回 `status=3 limit_exceeded`。
+- 宿主先检查能力授予，再解析请求；未授予能力时不会解析/记录 guest 请求内容。
+- `outPtr/outCap` 必须落在内存内且 `outCap > 0`；响应受 `outCap` 与
+  `ResponseSizeMax` 限制，超限返回 `status=3` 与精简 `limit_exceeded` JSON。
+- 响应 JSON 为 `{"ok":true,"result":...}` 或
+  `{"ok":false,"error":{"code":"...","capability":"...","message":"..."}}`。
+
+状态码：`0 ok`、`1 invalid_argument`、`2 denied`（能力或策略拒绝）、
+`3 limit_exceeded`、`4 not_found`、`5 conflict`、`6 canceled`、`7 unavailable`、
+`8 internal`、`9 timeout`。错误码字符串包括 `capability_denied`、`invalid_argument`、
+`limit_exceeded`、`not_found`、`conflict`、`canceled`、`timeout`、`unavailable`、
+`denied`、`state_error`、`internal`。
+
+#### `host_state`（能力 `state`）
+
+请求：
+
+```json
+{"op":"get","namespace":"demo","key":"k"}
+{"op":"put","namespace":"demo","key":"k","value":"v","ttl_ms":60000}
+{"op":"cas","namespace":"demo","key":"k","old":"v1","new":"v2"}
+{"op":"delete","namespace":"demo","key":"k"}
+{"op":"list","namespace":"demo","prefix":"k","limit":100}
+```
+
+| op | result |
+|----|--------|
+| `get` | `{"value":"..."}`；不存在返回 `not_found` |
+| `put` | `{"stored":true}`；`ttl_ms` 可选且必须 ≥0 |
+| `cas` | `{"applied":true|false}`；`old` 缺省/nil 表示 key 不存在；`new` 必填；不匹配返回 `applied:false` 而非错误 |
+| `delete` | `{"deleted":true}`（幂等） |
+| `list` | `{"items":[{"key":"...","value":"..."}]}`；`limit` 默认 100、上限 1000；按 key 字节序 |
+
+- 访问的是注入的账号 `state.Store`，宿主再叠加 `wasm/<accountKey>/<plugin>/` 前缀
+  （node/cluster 无账号时为 `wasm/<plugin>/`），guest 的 `namespace` 在其下隔离；
+  因此 guest 不能访问其他账号或其他插件/宿主 namespace。
+- 每次调用使用当前 `handle` 的调用 context（受 `CallTimeout` 与父 context 取消约束）；
+  取消/超时返回 `canceled`/`timeout` 并让整次调用返回 `ErrCallTimeout`。
+- 存储错误返回 `state_error`（不崩溃宿主，不影响后续调用）；CAS 语义沿用 v2 state
+  后端契约。
+- `namespace` 1..128 字节、`key` 1..512 字节、值上限 1 MiB，禁止控制字符。
+
+#### `host_config`（能力 `config`）
+
+请求 `{}` 或 `{"op":"get"}`；返回经 Host `ConfigSchema`/`plugins.<name>` 校验并
+填充默认值后的配置对象。`wasm.Options.ConfigSchema` 会写入 Descriptor，由
+`Registry.Register`/Host 在 `Setup` 前校验；`external_plugins[].config_schema` 可在
+YAML 声明规则。配置在 Setup 时做 JSON 快照，guest 只能读取不能修改；未配置时返回 `{}`。
+
+#### `host_scheduler`（能力 `scheduler`）
+
+请求：
+
+```json
+{"op":"every","id":"tick","interval_ms":1000}
+{"op":"after","id":"once","delay_ms":500}
+{"op":"cancel","id":"tick"}
+{"op":"list"}
+```
+
+- `id` 仅允许 `[A-Za-z0-9_.-]`，1..64 字节；时长 >0 且上限 30 天；同实例重复 id 返回
+  `conflict`。`list` 返回 `{"timers":[{"id","kind","next","interval_ms"}]}`。
+- 定时器注册到注入的 Host/账号 `scheduler.Scheduler`，job 名为
+  `<plugin>/wasm-timer/<id>`，由 Host 生命周期与插件实例共同管理。
+- 触发时宿主调用 guest `op=timer`（`timer.id/kind/fired_at`），将响应效果通过
+  `Context.Emitter` 提交（正常 outbox 路径）；效果必须显式指定 `chat.id`。
+- 无 scheduler 时返回 `unavailable`；Reload/Disable/Stop/超时/Close 都会停止本实例
+  定时器并清理 job，旧实例不再收到触发。
+
+#### `host_audit`（能力 `audit`）
+
+请求：
+
+```json
+{"action":"plugin.probe","content":"...","user_id":"u1","chat_id":"c1","meta":{"k":"v"}}
+```
+
+写入 `plugin.AuditRecord`（账号由宿主补齐、时间为注入时钟；`action` 必填 ≤128，
+`content` ≤1024，`meta` JSON ≤4096 字节）。写入前对所有字段与 meta 递归脱敏已配置
+的 HTTP secret。无 audit sink（直接使用 `New` 且未设置 `Options.Audit`）返回
+`unavailable`；经 Host 时沿用 `Context.Audit`（未启用 auditlog 插件时为安全空操作）。
+
+#### `host_i18n`（能力 `i18n`）
+
+请求：
+
+```json
+{"op":"t","locale":"en","key":"hello","args":["world"]}
+{"op":"tdata","locale":"en","key":"welcome","data":{"name":"Alice"}}
+```
+
+返回 `{"text":"..."}`；使用注入的 `*i18n.Bundle` 的 `T`/`TData`。未配置 bundle 返回
+`unavailable`；模板错误返回 `invalid_argument`。不暴露 locale 文件系统路径。
+
+#### `host_media`（能力 `media`）
+
+请求：
+
+```json
+{"op":"normalize","hash":"sha256:..."}
+{"op":"stat","hash":"<sha256>"}
+```
+
+- `normalize`/`ref`：校验并归一化 64 位十六进制 sha256 引用，返回 `{"hash":"..."}`。
+- `stat`：只返回媒体缓存元数据 `{hash,size,mime,name,exists}`，**不返回媒体字节**；
+  无缓存或不存在分别返回 `unavailable`/`not_found`。
+- 非法 hash 返回 `invalid_argument`。
+
+#### `host_http`（能力 `http`）
+
+默认禁用；只有 Manifest/配置显式授予 `http` 才可用。策略（`wasm.HTTPPolicy` /
+`external_plugins[].http`）：
+
+| 策略字段 | 默认 | 说明 |
+|----------|------|------|
+| `AllowedHosts` / `allowed_hosts` | 空（拒绝所有） | 精确匹配 host（小写）；带 `:port` 的条目精确匹配 `host:port`，不带的仅匹配 hostname |
+| `AllowedSchemes` / `allowed_schemes` | `["https"]` | 仅支持 `http`/`https`；拒绝 URL userinfo |
+| `AllowedMethods` / `allowed_methods` | `["GET"]` | 请求方法白名单（大写） |
+| `AllowedHeaders` / `allowed_headers` | 空 | 允许 guest 设置的自定义请求头白名单；`Host`/`Content-Length`/`Transfer-Encoding`/`Connection` 等禁止 |
+| `MaxRequestBytes` / `max_request_bytes` | 64 KiB | 请求体上限 |
+| `MaxResponseBytes` / `max_response_bytes` | 256 KiB | 响应体读取上限（超限返回 `limit_exceeded`） |
+| `Timeout` / `timeout` | 5s | 单次请求超时上限；请求 `timeout_ms` 只能缩小不能放大 |
+| `Secrets` / `secrets` | 空 | secret 名 → 真实值；guest 只能引用名称 |
+
+请求：
+
+```json
+{
+  "method":"GET",
+  "url":"https://api.example.com/path",
+  "headers":{"Accept":"application/json"},
+  "body":"",
+  "timeout_ms":2000,
+  "auth":{"secret":"api_key","header":"Authorization","prefix":"Bearer "}
+}
+```
+
+- 请求头 `auth`：宿主从策略 secrets 解析真实值并注入指定 header（默认
+  `Authorization`，默认前缀 `Bearer `）；未知/未配置 secret 名称返回 `denied`。
+- 拒绝策略（host/scheme/method/header/secret）返回 `status=denied`、错误码 `denied`，
+  不发起网络请求，并记录 `wasm.host.denied` 审计、日志与指标。
+- 使用禁止环境代理与重定向跟随的客户端（3xx 原样返回，不跟随），避免重定向/代理
+  绕过 allowlist；测试/回放可通过 `Options.HTTPClient` 注入 `HTTPDoer`。
+- 响应返回 `{status, headers, body}`；非 UTF-8 响应体使用 `body_base64`。响应头
+  value、响应体与错误消息在返回 guest 前替换所有已配置 secret 值为 `[REDACTED]`；
+  `host_log`、错误、审计、日志同样脱敏，真实 secret 不会进入 guest 可见结果或日志。
+- 超时返回 `status=timeout`（`errors.Is(err, wasm.ErrHostTimeout)`），取消返回
+  `canceled`，大小超限返回 `limit_exceeded`；这些策略拒绝/超限只影响本次调用，不关闭实例。
 
 ### 2.5 内存所有权
 
-- 请求写入 `alloc` 返回的区域，guest 可以在 `handle` 期间任意读取。
-- 响应区域由 guest 拥有；宿主在 `handle` 返回后立即复制，再解析 JSON。
+- 请求/能力调用请求写入 guest `alloc` 返回区域；能力响应写入 guest 提供的
+  `outPtr/outCap` 缓冲。
+- 响应区域由 guest 拥有；宿主在 `handle` 返回后立即复制再解析 JSON。
 - `alloc` 可以返回固定地址（测试 fixture 就是这样做的），但必须保证请求不会
   越界；生产实现应维护简单的 bump/free 逻辑，避免覆盖响应或静态数据。
 
----
+### 2.6 事件桥接与 scope 路由（#186 / #424）
 
-### 2.6 事件桥接（engine matcher）
-
-`external_plugins` 配置的插件在 Host `Setup` 时自动注册 engine matcher；
-`events` 为空时默认：
+`external_plugins` 配置的插件在 Host `Setup` 时注册 engine matcher（当
+`plugin.Context.Engine` 非空）；`events` 为空时默认：
 
 ```
 group_message, private_message, guild_message, interaction
 ```
 
-可配置的事件类型为 `event.Kind` 的所有非 `unknown` 值（`notice`、`request`、
-`member_join`、`message_delete`、`reaction`、`synthetic` 等）。拼写错误会让
-配置校验/启动失败（`wasm: invalid event kind`），不会静默注册一个永不命中的
-matcher。每个 kind 注册一个 matcher（ID 为 `wasm:<name>:<kind>`），**不调用
-`Block()`**，因此其他插件仍会收到同一事件。
+可配置的事件类型为 `event.Kind` 的所有非 `unknown` 值。拼写错误会让配置校验/
+启动失败（`wasm: invalid event kind`）。每个 kind 注册一个 matcher（ID 为
+`wasm:<name>:<kind>`），**不调用 `Block()`**，因此其他插件仍会收到同一事件。
 
-桥接只在 `plugin.Context.Engine` 非空时注册；分发版目前只有 account Host 持有
-engine，因此 `external_plugins` 默认 `scope: account`（每个账号一个独立实例）。
-`node`/`cluster` 插件仍会加载，但不会收到引擎事件。
+**scope 路由矩阵**：
+
+| scope | 事件投递路径 | 说明 |
+|-------|--------------|------|
+| `account`（默认） | engine matcher → `Plugin.dispatch` | 每个账号独立实例；保持 #186 行为 |
+| `node` | `Host.DispatchEvent`（`runtime.Config.EventDispatch` 显式路由） | 分发版账号 runtime 将事件交给 node Host；只调用实现 `plugin.EventReceiver` 的已加载实例 |
+| `cluster` | 同上，指向当前 cluster leader Host | Leader 失租/切换后旧 Host 停止，不再收到事件 |
+
+`Host.DispatchEvent` 按插件名排序分发，过滤 `events` 配置；普通 Go 插件被跳过；
+Disable/Reload/Stop 后实例不在实例表中。node/cluster 外部插件通过 `host_*`
+能力仍可使用 node/cluster Host 注入的 state/config/audit/i18n/media/scheduler
+（分发版为 node/cluster Host 接线了内存 state 与独立 scheduler；node/cluster
+Host 未注入 Emitter 时定时器效果提交会报 `emitter is not configured`，需要嵌入方
+显式提供 Emitter；账号 scope 使用 runtime emitter 正常进入 outbox）。
 
 处理流程：
 
-1. engine 命中 matcher 后，用 engine `Context` 的 `context.Context` 调用
-   `Plugin.Handle(ctx, ev)`（仍受 5s `CallTimeout` 约束）。
-2. 按响应顺序把每个效果提交到 engine：
-   - `Action`、`Target`、`Message` 原样保留；
-   - `Message` 中的 `Segments`、`Markdown`、`ARK`、`Forward`、`Stream`、
-     `Buttons`、`Embeds`、`Ephemeral`、`Duration` 等全部保留；
-   - `Target` 非空时使用 `Context.EmitToTarget`，否则 `Context.Emit`；
-   - `effect.ID`、`DedupKey`、`ShardKey`、`ReplyTo`、`Seq` 由 engine 重新生成，
-     guest 提供的这些字段被忽略（避免伪造幂等键/分片键）。
-3. **chat 固定为触发事件的会话**：guest 即使填写 `effect.chat` 也无法向其他
-   会话发送。需要跨会话通知时，应由宿主侧插件/命令完成。
-4. guest 响应中的 `error` 或协议错误作为 handler error 返回，engine 会包装成
-   `HandlerError`，由运行时记录/DLQ；**不会 panic，也不会阻止后续事件**。
-   只有调用超时（实例被关闭）或显式 Close 之后，后续事件才会持续失败。
-5. 单次响应包含多个效果时按顺序全部尝试提交；某个 emitter 失败不会阻止剩余
-   效果，但最终会返回 `errors.Join` 给 engine。
-
-> 注意：WASM 效果的 `Stream` 通过普通 `Emit` 提交，去重键按 ordinal 生成，
-> 与原生 `Context.Stream` 的 `MakeStreamDedupKey` 不同。重复投递同一
-> `(id, seq)` 的流式分片不会被 outbox 按流维度合并，插件应避免重复产出。
+1. engine/分发路径命中后用 context 调用 guest（受 `CallTimeout` 约束）。
+2. 按响应顺序把每个效果提交到引擎/正常 emitter 路径：
+   - `Action`、`Target`、`Message`（Segments/Markdown/ARK/Forward/Stream/Buttons/
+     Embeds/Ephemeral/Duration 等）原样保留；
+   - `Target` 非空使用带目标接口，否则普通发射；
+   - event/command 且未标记 `proactive` 时 `chat` 固定为触发事件会话（#186）；
+   - `effect.proactive=true` 或 timer/proactive operation 时可指定其他会话，宿主
+     生成对应目标 chat 的 `shard_key` 与规范 `dedup_key`；
+   - account engine 路径由引擎按 handler 身份重新生成最终身份，timer/node 分发
+     路径直接使用补齐并校验后的身份，均进入正常 runtime/outbox。
+3. guest `error` 或协议错误作为 handler error 返回，进入运行时错误/DLQ；不 panic、
+   不影响后续事件；握手/调用超时只关闭受影响实例。
+4. 单个响应多个效果按顺序尝试提交；某个 emitter 失败不阻止剩余效果，最终聚合错误。
 
 ---
 
-## 3. 沙箱限制
+## 3. 沙箱限制与 YAML 配置（#424）
 
-| 限制 | 默认值 | 配置方式 | 超限表现 |
-|------|--------|----------|----------|
-| 线性内存 | 256 页（16 MiB） | `wasm.Options.MemoryLimitPages` | 编译/实例化失败，`wasm: compile module` |
-| 单次调用超时 | 5s | `wasm.Options.CallTimeout` | `wasm: call timed out`；实例被关闭 |
-| 响应大小 | 1 MiB | `wasm.Options.ResponseSizeMax` | `wasm: response too large` |
-| `.wasm` 文件大小 | 50 MiB | `wasm.Options.MaxModuleBytes` | `wasm: module file too large` |
-| 导入白名单 | 仅 `remilia_host` | 固定 | `wasm: import denied` |
-| 并发 | 每实例串行 | 固定 | `Handle` 内部加锁 |
+| 限制 | 默认值 | YAML (`external_plugins[].limits`) | `wasm.Options` | 超限表现 |
+|------|--------|-------------------------------------|----------------|----------|
+| 线性内存 | 256 页（16 MiB） | `memory_limit_pages` | `MemoryLimitPages` | 编译/实例化失败（`ErrCompile`） |
+| 单次调用超时 | 5s | `call_timeout` | `CallTimeout` | `ErrCallTimeout`；关闭/回收该实例 |
+| 响应大小 | 1 MiB | `response_size_max` | `ResponseSizeMax` | `ErrResponseTooLarge`+`ErrLimitExceeded`；拒绝本次响应，不关闭实例 |
+| `.wasm` 文件大小 | 50 MiB | `max_module_bytes` | `MaxModuleBytes` | `ErrModuleTooLarge`+`ErrLimitExceeded`；加载失败 |
+| 并发调用 | 8 | `max_concurrency` | `MaxConcurrency` | `ErrConcurrencyLimit`+`ErrLimitExceeded`；立即拒绝多余调用，不关闭实例 |
+| 导入白名单 | 仅 `remilia_host` | 固定 | 固定 | `ErrImportDenied` |
+| 能力 | 全部拒绝 | `capabilities` | Manifest.Capabilities | typed `capability_denied` + 审计/指标 |
 
-内存上限同时限制模块声明的 `min` 和运行期 `memory.grow`。超时依赖 wazero 的
-`WithCloseOnContextDone(true)`：deadline 到达后整个模块被关闭，**该实例不可继续
-使用**，后续 `Handle` 返回 `wasm: plugin is closed`；Host 需要重载插件才能恢复。
-这是刻意的隔离语义：不要假设超时后还能复用同一个线性内存。
+YAML 校验（`ParseConfig`/`--check`/`RegisterExternalPlugins`）会拒绝非法时长、
+负大小、超过 wazero/运行时上限的页数/并发、非法 HTTP 策略等；零值使用安全默认。
+`call_timeout` 超时/父 context 取消后，wazero 实例被关闭并立即回收 runtime、停止
+该实例定时器，后续调用返回 `ErrClosed`，**仅影响该插件实例**，其他插件继续工作；
+Host 重载/下一生命周期会创建全新实例。Host 启动阶段整个 Prepare 失败回滚仍遵循
+Host 既有原子语义。
 
-错误都可以用 `errors.Is` 分类：
+错误都可用 `errors.Is` 分类：
 
 ```go
 switch {
-case errors.Is(err, wasm.ErrCallTimeout):   // 超时
-case errors.Is(err, wasm.ErrCallFailed):    // trap
-case errors.Is(err, wasm.ErrMemoryAccess):  // 指针越界
-case errors.Is(err, wasm.ErrProtocol):      // JSON/schema 错误
-case errors.Is(err, wasm.ErrGuest):         // 响应 error 非空
+case errors.Is(err, wasm.ErrCapabilityDenied): // 能力未授予
+case errors.Is(err, wasm.ErrLimitExceeded):    // 限制超限（含下列具体错误）
+case errors.Is(err, wasm.ErrModuleTooLarge):   // 模块过大
+case errors.Is(err, wasm.ErrResponseTooLarge): // 响应过大
+case errors.Is(err, wasm.ErrConcurrencyLimit): // 并发超限
+case errors.Is(err, wasm.ErrCallTimeout):      // 超时/取消
+case errors.Is(err, wasm.ErrCallFailed):       // trap
+case errors.Is(err, wasm.ErrMemoryAccess):     // 指针越界
+case errors.Is(err, wasm.ErrProtocol):         // JSON/schema/效果冲突
+case errors.Is(err, wasm.ErrGuest):            // 响应 error 非空
+case errors.Is(err, wasm.ErrHostDenied):       // HTTP 策略拒绝
+case errors.Is(err, wasm.ErrHostTimeout):      // HTTP 超时
 }
 ```
 
-所有错误文本都带插件名；编译/实例化/导入错误还带 wazero 的原始原因。
+所有错误文本都带插件名；编译/实例化/导入错误还带 wazero 的原始原因；错误/日志
+会脱敏 secret。
+
+### 可观测性（#424）
+
+- 每个实例提供 `Stats()` 快照：`calls/host_calls/capability_denied/timeouts/traps/
+  limit_breaches/malformed/http_requests/http_denied/timer_fires` 与按能力统计。
+- 经 `plugin.Context.Metrics` 注册 `remilia_v2_plugin_<name>_wasm_events` 计数器
+  （labels `category`,`capability`）；无 Metrics 的嵌入模式仍保留 `Stats()`。
+- 能力拒绝、HTTP 策略拒绝、超时、trap、限制超限均写日志并更新计数；HTTP 拒绝还会
+  写 `wasm.host.denied` 审计；secret 在日志、错误、审计、guest 结果中统一脱敏。
 
 ---
 
@@ -215,38 +427,35 @@ case errors.Is(err, wasm.ErrGuest):         // 响应 error 非空
 ```
 Factory(path, manifest, opts)
   ├─ 读取 .wasm，校验大小
-  ├─ 校验 manifest（v2 + wasm + sandbox）
+  ├─ 校验 manifest（v2 + wasm + sandbox + capabilities）
   ├─ 配置了 plugins.trust 时 Registry.Verify(manifest, artifact)
   └─ CompileModule + ABI 静态检查（不实例化，不执行 start 段）
         ↓
 Descriptor.Setup（每个 Host 实例化一次）
   ├─ 新建 wazero.Runtime（独立内存）
-  ├─ 实例化 remilia_host
+  ├─ 实例化 remilia_host（基础 + 能力宿主函数）
   ├─ 实例化 guest，缓存 alloc/handle
+  ├─ 捕获 Context 中的 account/state/scheduler/audit/i18n/media/emitter/clock/metrics
   └─ Context.Engine 非空时按 events 注册 matcher
         ↓
-engine ➜ Plugin.Handle(ctx, event)  ← 可重复调用，内部串行
+engine / Host.DispatchEvent / timer ➜ Plugin.Handle*  ← 并发受控，内部串行
         ↓
 Descriptor.Teardown / Plugin.Close（幂等）
-  └─ 关闭 wazero.Runtime 与模块
+  └─ 停止定时器、关闭 HTTP 空闲连接、关闭 wazero.Runtime 与模块
 ```
 
-要点：
-
-- **Factory 不执行 guest**：只编译并检查导入/导出，因此 `remilia --check`
-  不会运行插件的 start 段。真正实例化发生在 Host `Setup`。
-- **每次 Setup 都是新运行时**：node、cluster、account Host 各自拥有独立的
-  wazero.Runtime 和线性内存，互不影响。
-- **matcher 生命周期**：matcher 在 Setup 的注册分组内创建；Host 的
-  Reload/Disable/失败回滚会 `RemoveGroup` 一并清理，不会出现旧实例继续收事件。
-- **Reload**：`Descriptor.Reload` 为 nil，Host 走 Teardown + Setup，旧实例
-  关闭后重新编译/实例化；状态不会跨 reload 保留。
-- **Teardown**：Host 调用 `Descriptor.Teardown`，随后发现实例实现了
-  `io.Closer` 会再调用一次 `Close`；`*Plugin.Close` 幂等，重复调用安全。
-
-直接嵌入（不经过 Host）时可以用 `wasm.New(ctx, path, manifest, opts)`，然后
-自行调用 `Handle`；`New` 没有 `plugin.Context`，因此不会注册 engine matcher。
-需要事件桥接时使用 `Factory`/`Load` + `plugin.Host`（`HostConfig.Engine` 非空）。
+- **Factory 不执行 guest**：`remilia --check` 不运行 start 段。
+- **每次 Setup 都是新运行时**：node/cluster/account Host 各自独立内存，互不影响。
+- **matcher 生命周期**：Setup 分组内注册；Host Reload/Disable/失败回滚 `RemoveGroup`
+  清理，不会留下旧实例继续收事件。
+- **Reload**：Descriptor.Reload 为 nil，Host 走 Teardown + Setup；旧实例关闭并
+  停止定时器，状态不会跨 reload 保留（state.Store 数据仍在）。
+- **Teardown/Close**：停止本实例定时器（`RemoveByPrefix(name+"/wasm-timer/")`）、
+  清理 HTTP idle 连接、关闭 runtime；`*Plugin.Close` 幂等；超时关闭路径也会立即
+  停止定时器并释放 runtime。
+- 直接嵌入：`wasm.New(ctx, path, manifest, opts)` 可传入 `Options` 直接提供
+  config/state/scheduler/emitter/i18n/media/audit/account 等依赖；需要 engine
+  matcher 或显式 Host 生命周期时使用 `Factory`/`Load` + `plugin.Host`。
 
 ---
 
@@ -254,29 +463,52 @@ Descriptor.Teardown / Plugin.Close（幂等）
 
 加载器**不绕过** #239 的信任门禁：
 
-1. `Registry.Register` 在校验 Manifest 时，如果配置了信任策略，会按 lockfile
-   固定项检查 name/version/source/manifest 哈希。
+1. `Registry.Register` 校验 Manifest 时，如果配置了信任策略，会按 lockfile
+   固定项检查 name/version/source/manifest 哈希（`Capabilities` 也是 Manifest
+   字段，能力变更会改变 manifest 哈希，必须重新签名）。
 2. `wasm.Factory`/`Load`/`New` 在**编译 guest 之前**，如果
    `Options.Registry` 指向配置了策略的 Registry，会调用
-   `Registry.Verify(&Descriptor{Manifest}, artifact)`，同时校验 `.wasm` 文件的
+   `Registry.Verify(&Descriptor{Manifest}, artifact)`，同时校验 `.wasm` 的
    `artifact_sha256` 与签名。
 3. 未传 `Options.Registry` 表示调用方自行负责验证；生产 wiring 不要这样做。
 
-配置了 `plugins.trust` 就没有"仅警告"模式：未签名/哈希不符的 WASM 插件会让
-启动失败。签名流程见 [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md)；从注册表安装/更新/回滚与离线校验见
+配置了 `plugins.trust` 就没有“仅警告”模式：未签名/哈希不符的 WASM 插件会让启动
+失败。签名流程见 [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md)。
 [PACKAGE_MANAGER.md](PACKAGE_MANAGER.md)。
 
 分发版配置示例：
 
 ```yaml
 external_plugins:
-  - name: echo
-    path: ./plugins/echo.wasm
-    version: 1.0.0     # 必须与签名 manifest 一致
-    scope: account     # account | node | cluster；默认 account
-    events: [group_message, private_message]  # 省略时使用默认四类
+  - name: weather
+    path: ./plugins/weather.wasm
+    version: 1.0.0
+    scope: account
+    events: [group_message, private_message]
+    capabilities: [state, config, scheduler, audit, http, media, i18n]
+    config_schema:
+      - {key: greeting, type: string, required: true}
+      - {key: limit, type: int, default: 3}
+    limits:
+      memory_limit_pages: 256
+      call_timeout: 5s
+      response_size_max: 1048576
+      max_module_bytes: 52428800
+      max_concurrency: 8
+    http:
+      allowed_hosts: [api.example.com]
+      allowed_schemes: [https]
+      allowed_methods: [GET]
+      allowed_headers: [Accept, Content-Type]
+      max_request_bytes: 65536
+      max_response_bytes: 262144
+      timeout: 5s
+      secrets:
+        api_key: "${WEATHER_API_KEY}"
 
 plugins:
+  weather:
+    greeting: "hello"
   trust:
     keys:
       - id: deploy-2026
@@ -285,21 +517,10 @@ plugins:
     require_signature: true
 ```
 
-`external_plugins` 的 `name/version/scope` 会组成加载器使用的 Manifest；
-`source` 固定为 `wasm`、`isolation` 固定为 `sandbox`，配置不能覆盖。scope 默认
-`account`：事件桥接要求 Host 提供 `Engine`，分发版目前只有 account Host 持有
-engine；`node`/`cluster` 插件仍会加载，但不会收到引擎事件。version 默认
-`0.0.0`。加载失败（文件缺失、编译失败、ABI 不符、信任校验失败）会中止启动，
-错误文本包含插件名和路径。`path` 按进程工作目录解析，与 lockfile 一致；
-systemd/Docker 部署请使用绝对路径。
-
-> `external_plugins` 在 Host `Setup` 时按 `events` 注册 engine matcher，事件会
-> 自动调用 `Plugin.Handle` 并提交效果。需要手动调用时也可以从 Host 取出实例：
-> `inst, _ := host.Get("echo"); effects, err := inst.(*wasm.Plugin).Handle(ctx, ev)`。
->
-> `remilia-replay` 会按与生产一致的顺序加载 `plugins.trust` 与
-> `external_plugins`；加载或信任校验失败时直接报错退出，不会静默忽略外部
-> handler 后输出“生产等价”报告（#345）。
+`external_plugins` 的 `name/version/scope/capabilities` 组成加载器 Manifest；
+`source` 固定为 `wasm`、`isolation` 固定为 `sandbox`。version 默认 `0.0.0`，scope
+默认 `account`。加载失败（文件缺失、编译失败、ABI 不符、限制非法、信任校验失败）
+会中止启动并包含插件名/路径。`path` 按进程工作目录解析。
 
 ---
 
@@ -341,9 +562,25 @@ pub extern "C" fn handle(_ptr: u32, _len: u32) -> u64 {
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-注意：`wasm32-unknown-unknown` 不会引入 WASI 导入。`wasm32-wasip1` 产物通常
-导入 `fd_write`/`proc_exit` 等函数，会被本运行时拒绝；如果必须使用 WASI
-工具链，请确认最终模块不导入 `wasi_snapshot_preview1`。
+能力宿主函数声明示例：
+
+```rust
+#[link(wasm_import_module = "remilia_host")]
+extern "C" {
+    fn host_log(level: i32, ptr: u32, len: u32);
+    fn host_now() -> i64;
+    fn host_state(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+    fn host_config(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+    fn host_scheduler(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+    fn host_audit(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+    fn host_http(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+    fn host_media(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+    fn host_i18n(req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> u64;
+}
+```
+
+`wasm32-unknown-unknown` 不会引入 WASI 导入。`wasm32-wasip1` 产物通常导入
+`fd_write`/`proc_exit` 等函数，会被本运行时拒绝；Go/TinyGo WASI 产物同理。
 
 ### 6.2 C
 
@@ -351,12 +588,13 @@ cargo build --release --target wasm32-unknown-unknown
 #include <stdint.h>
 
 __attribute__((export_name("alloc")))
-uint32_t alloc(uint32_t size) { return 2048; }
+uint32_t alloc(uint32_t size) { (void)size; return 2048; }
 
 static const char resp[] = "{\"schema\":1,\"effects\":[]}";
 
 __attribute__((export_name("handle")))
 uint64_t handle(uint32_t ptr, uint32_t len) {
+  (void)ptr; (void)len;
   return ((uint64_t)4096 << 32) | (sizeof(resp) - 1);
 }
 ```
@@ -365,65 +603,58 @@ uint64_t handle(uint32_t ptr, uint32_t len) {
 clang --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--export-memory -o plugin.wasm plugin.c
 ```
 
-### 6.3 TinyGo / Go
-
-`GOOS=wasip1 GOARCH=wasm` 的 Go 程序会调用 `proc_exit` 并导入 WASI，不能直接
-作为 poll 式插件。TinyGo 可以用 `-target=wasip1 -buildmode=c-shared` 生成 reactor
-模块，但仍可能保留 WASI 运行时导入；在本运行时下需要自行去掉这些导入，或者
-等待后续允许显式启用 WASI 的选项。当前推荐 Rust/C 的 `wasm32-unknown-unknown`。
-
-### 6.4 日志
+### 6.3 日志
 
 ```c
 __attribute__((import_module("remilia_host"), import_name("host_log")))
 void host_log(int32_t level, int32_t ptr, int32_t len);
 ```
 
-日志会带 `plugin=<name>` 属性进入插件 logger；`host_log` 读取 guest 内存失败时
-只记录一条宿主警告，不会 trap 插件。
+日志进入插件 logger；`host_log` 读取 guest 内存失败时只记录宿主警告，不 trap。
+经 Host 注入的 logger 已带 plugin/scope 属性，直接 `New` 使用自定义 logger 时宿主
+补 `plugin=<name>`。所有日志输出都会脱敏已配置 secret。
 
 ---
 
 ## 7. 测试与最小模块
 
-`plugin/wasm` 的测试在 `fixture_test.go` 中**手工拼装**最小 WASM 模块
-（type/import/function/memory/export/code/data section + LEB128），不依赖
-TinyGo、wat2wasm 或网络：
+`plugin/wasm` 测试在 `fixture_test.go` 中手工拼装最小 WASM 模块（LEB128 +
+section + 能力宿主调用/请求日志模式），不依赖 TinyGo/wat2wasm/网络：
 
 | 测试 | 覆盖 |
 |------|------|
-| `TestLoadAndHandle` | `New` + `alloc`/`handle` + `host_log` + 效果补齐 |
-| `TestLoadAndInvokeThroughHost` | `Factory` → `Registry` → `Host.Start/Stop` 全链路 |
-| `TestRejectsMalformedManifest` | process/native/错误 isolation/错误 API 版本 |
-| `TestRejectsMissingOrBadExports` | 缺 memory/alloc/handle、签名不符 |
-| `TestRejectsDeniedImport` | `wasi_snapshot_preview1` 被拒绝 |
-| `TestMemoryLimitSurfaced` | 内存页超限 |
-| `TestCallTimeoutAndClosedInstanceState` | 死循环超时 + 超时后实例关闭 |
-| `TestTrapSurfaced` | `unreachable` trap |
-| `TestResponseLimitsAndProtocol` | 响应超限、guest error、schema 错误、指针越界 |
-| `TestRejectsUntrustedPlugin` | 信任策略 missing lockfile entry |
-| `TestFactoryInstancesAreIndependent` | 每次 Setup 独立运行时 |
-| `TestEventBridgeEmitsAndDoesNotBlock` | Host + engine 事件投递、效果提交、不 Block、未配置 kind 不投递 |
-| `TestEventBridgeConfiguredKindsOnly` | `Options.Events` 只注册配置的 kind |
-| `TestEventBridgeMapsEffectFieldsAndForcesChat` | Action/Target/Message 字段保留，chat 强制为事件会话 |
-| `TestEventBridgeGuestErrorDoesNotStopLaterEvents` | guest error 返回 handler error，后续事件正常 |
-| `TestParseEventKinds` | 默认列表、去重、未知 kind 拒绝 |
+| `TestLoadAndHandle` / `TestLoadAndInvokeThroughHost` | 基础 ABI、`host_log`、效果补齐、Host 启停 |
+| `TestRejectsMalformedManifest` / `TestRejectsMissingOrBadExports` / `TestRejectsDeniedImport` | manifest（含 process 拒绝）、导出/导入校验 |
+| `TestMemoryLimitSurfaced` / `TestLimitErrorsAreTypedAndConfigValidated` | 内存页/模块大小/响应/并发限制与 typed 错误 |
+| `TestCallTimeoutAndClosedInstanceState` / `TestTimeoutIsolatesOnlyAffectedInstance` | 超时关闭实例且不影响其他插件 |
+| `TestTrapSurfaced` / `TestResponseLimitsAndProtocol` | trap、响应超限、guest error、schema、越界 |
+| `TestCapabilityDefaultDenyAllWithAuditAndMetrics` / `TestCapabilityGrantOnlyDeclared` | 能力默认全拒绝、按声明授予、审计/指标/日志 |
+| `TestStateHostScopedOperations` / `TestStateHostCrossAccountAndPluginIsolation` | 状态 CRUD/CAS/List、namespace/账号/插件隔离 |
+| `TestStateHostCancellationStopsOperationWithoutCommit` / `TestStateHostStoreErrorIsTypedAndInstanceSurvives` | 取消/超时/无部分提交、后端错误 typed/实例存活 |
+| `TestConfigAuditI18nMediaCapabilitiesThroughHost` / `TestConfigSchemaValidationRunsBeforeWASMInvocation` | 校验配置读取、审计写入、i18n、媒体引用、Schema 校验 |
+| `TestHTTPCapabilityPolicyAllowlistLimitsAndSecretRedaction` / `TestHTTPCapabilityTimeoutIsTyped` | HTTP allowlist/限额/secret 脱敏/不跟随重定向/超时 |
+| `TestProactiveEffectsIdentityAndEnginePath` / `TestHandleProactiveRequiresDestinationChat` / `TestMalformedOrConflictingEffectsRejected` | proactive/跨会话、身份补齐、冲突/畸形拒绝、无部分效果 |
+| `TestCommandOperationRequestMetadata` / `TestSchedulerCapabilityTimersFireAndStopOnReload` | command op 元数据、timer 注册/触发/身份/reload 停止 |
+| `TestConcurrencyLimitRejectsOnlyExcessCallAndKeepsInstance` | 并发上限拒绝、不关闭实例、指标/日志 |
+| `TestNodeAndClusterScopeEventDispatch` / `TestAccountScopeEngineBridgePreservesFixtureBehavior` | node/cluster 显式路由、Disable/Enable/Stop、#186 兼容 |
+| `TestWasmMetricsRegisteredInHostExtensions` | 指标注册与 Collect 样本 |
+| `TestWasmTrustPolicyCheckedBeforeInstantiation` / `TestWasmModuleSizeAndPathLimits` / `FuzzWASMProtocolJSON` / `FuzzParseEventKindsList` | 信任、模块限制、协议/fixture fuzz |
 
-自己写测试时可以复用同样的思路，或把 `.wasm` 放进 `testdata/` 并在测试里
-`os.ReadFile`。不要在 CI 中假设 TinyGo/wat2wasm 已安装。
+变异/故障注入红绿证据记录在 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md)。
 
 ---
 
 ## 8. 与 v1 的差异
 
 | 项目 | v1 | v2 |
-|------|----|----|
+|---|---|---|
 | 序列化 | TLV | JSON（`internal/jsonx`） |
 | 导出名 | `plugin_init`/`plugin_handle`/`malloc` | `alloc`/`handle` |
 | 返回值 | 多值优先，回退 i64 | 固定 i64 打包 |
-| 宿主函数 | `remilia_host.log/storage_*` 等 | `host_log`/`host_now` |
-| 配置 | v1 `Manager/Descriptor` | `plugin.Manifest` + `external_plugins` |
-| 信任 | 无 | lockfile + ed25519（#239） |
+| 宿主函数 | `remilia_host.log/storage_*` 等 | `host_log`/`host_now` + 7 个能力函数 |
+| 能力 | 宿主约定/全局可用 | 默认全拒绝，Manifest/配置显式授予 |
+| 配置 | v1 `Manager/Descriptor` | `plugin.Manifest` + `external_plugins`（含 limits/http/config_schema） |
+| 信任 | 无 | lockfile + ed25519（#239），能力变更需重新签名 |
 
 v2 不提供 v1 WASM ABI 兼容层；v1 插件需要按本文重新编译。
 
@@ -433,18 +664,27 @@ v2 不提供 v1 WASM ABI 兼容层；v1 插件需要按本文重新编译。
 
 | 现象 | 可能原因 | 处理 |
 |------|----------|------|
-| `process runtime not implemented (use wasm)` | manifest 声明了 `source: process` | 改为 `source: wasm` 并实现本文 ABI |
-| `wasm: import denied` | 导入了 WASI/其他模块 | 改用 `wasm32-unknown-unknown` 或移除导入 |
-| `wasm: missing required export` | 未导出 `memory`/`alloc`/`handle` | 检查编译参数与 `#[no_mangle]`/`export_name` |
-| `wasm: export signature mismatch` | `handle` 返回类型不是 i64 | 按 ABI 改为 `(i32,i32)->(i64)` |
-| `wasm: compile module ... over limit` | 模块 min 内存超过 `MemoryLimitPages` | 降低模块内存或提高 Options 上限 |
-| `wasm: call timed out` | `handle` 死循环/阻塞 | 修复插件；重载插件恢复实例 |
-| `wasm: trust verification failed` | 未签名/哈希漂移/缺 lockfile 条目 | 用 `cmd/plugin-sign` 重新签名并更新 `plugin.lock` |
+| `process runtime not implemented (use wasm)` | manifest 声明 `source: process` | 改为 `source: wasm` 并实现本文 ABI |
+| `wasm: capability denied` / `capability_denied` | 调用未授予能力的宿主函数 | 在 Manifest / `external_plugins[].capabilities` 显式授予；检查审计 `wasm.capability.denied` |
+| `wasm: invalid host request` / `invalid_argument` | JSON 参数、namespace/key、URL/header/secret 名称非法 | 按宿主函数请求 schema 修正 |
+| `wasm: host request denied` / `denied` | HTTP host/scheme/method/header/secret 策略拒绝 | 检查 `http.allowed_*` 与 `secrets`；查看 `wasm.host.denied` 审计/日志 |
+| `wasm: limit exceeded` / `limit_exceeded` | 模块/响应/请求/并发/HTTP 大小或定时器上限 | 调整 `limits`/HTTP 策略或减小负载；查看 `wasm_events` 指标 |
+| `wasm: concurrency limit exceeded` | 同实例并发超过 `max_concurrency` | 提高限制或减少并发；超限只拒绝本次调用，实例不关闭 |
+| `wasm: call timed out` | `handle`/host 调用超过 `call_timeout` 或 context 取消 | 修复插件；实例已回收，需重载恢复 |
+| `wasm: guest returned error` | guest 响应 `error` 非空 | 查看错误文本（secret 已脱敏） |
+| `wasm: protocol error` | schema/effect 冲突（dedup/shard/ordinal/id）或非法 media hash | 按 §2.3 修复效果身份或媒体引用 |
+| `wasm: import denied` | 导入 WASI/其他模块或未提供宿主函数 | 使用 `wasm32-unknown-unknown` 并只导入 §2.4 函数 |
+| `wasm: missing required export` / `export signature mismatch` | 导出不全/签名不符 | 检查编译参数与 `alloc`/`handle` 签名 |
+| `wasm: compile module ... over limit` | 模块 min 内存超过 `memory_limit_pages` | 降低模块内存或提高限制 |
+| `wasm: trust verification failed` | 未签名/哈希漂移/缺 lockfile（含能力变更） | 用 `cmd/plugin-sign` 重新签名并更新 `plugin.lock` |
 | `wasm: invalid event kind` | `external_plugins[].events` 拼写错误 | 使用 `event.Kind` 常量名（如 `group_message`） |
 | `external plugin ... is not readable` | `external_plugins[].path` 错误 | 构建模块或修正路径 |
+| node/cluster 插件收不到事件 | 未通过 `Host.DispatchEvent`/`EventDispatch` 接线，或事件 kind 不在 `events` | 检查分发版 runtime 路由与 `events` 配置；account scope 走 engine matcher |
 
 相关文档：
 
 - [插件供应链](SUPPLY_CHAIN.md)
-- [v2 插件开发指南](../v2/plugin-development.md)
 - [WASM 插件开发](wasm-plugin-development.md)
+- [v2 插件开发指南](../v2/plugin-development.md)
+- [v2 插件 API 参考](../v2/plugin-api.md)
+- [v2 变异与故障注入验证规范](../v2/mutation-validation.md)

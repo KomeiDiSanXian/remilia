@@ -149,6 +149,12 @@ func compileConfigSchema(schema []ConfigField) (map[string]ConfigField, []string
 	return fields, keys, nil
 }
 
+// ValidateConfigSchema 只校验 ConfigField 列表定义本身是否合法（键非空/不重复、
+// 类型受支持、Required 与 Default 不冲突、默认值类型正确）。
+func ValidateConfigSchema(schema []ConfigField) error {
+	return validateConfigSchema(schema)
+}
+
 // validateConfigSchema 只校验 schema 定义本身（Registry.Register 用于快速失败）。
 func validateConfigSchema(schema []ConfigField) error {
 	_, _, err := compileConfigSchema(schema)
