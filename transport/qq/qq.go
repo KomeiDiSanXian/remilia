@@ -36,6 +36,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -117,11 +119,14 @@ type Adapter struct {
 	wsDone   chan struct{}
 
 	// wsMu 保护 WS gateway 的健康信号（#267）；与 mu 分开，避免健康查询
-	// 与票据/序号操作互相阻塞。
+	// 与票据/序号操作互相阻塞。当前会话/连接也在此保护下供 Ack/CommitCursor/
+	// Nack 访问（#537）。
 	wsMu      sync.Mutex
 	wsErr     error
 	wsErrAt   time.Time
 	wsHealthy bool
+	wsSession *wsSession
+	wsConn    *websocket.Conn
 
 	tokenMu     sync.Mutex
 	token       string
@@ -347,11 +352,80 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	}
 }
 
-// Ack 是 no-op：webhook 已在入站时完成 spool append 并回复 ACK（#349）。
-func (a *Adapter) Ack(context.Context, transport.Receipt) error { return nil }
+// Ack 在 spool durable append 后提交 WS 序号（#537）；webhook 已在入站时
+// 完成 Append 并回 op=12（#349），其 receipt 不匹配 WS 前缀，保持 no-op。
+func (a *Adapter) Ack(_ context.Context, receipt transport.Receipt) error {
+	if sessionID, seq, ok := parseWSReceipt(receipt); ok {
+		a.commitWSSeq(sessionID, seq)
+	}
+	return nil
+}
 
-// Nack 是 no-op。
-func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
+// Nack 在入站 durable append 失败时断开当前 WS 连接，触发恢复循环用 op6
+// Resume 从最后已提交序号重放失败事件（#537）；不推进任何序号。
+func (a *Adapter) Nack(_ context.Context, receipt transport.Receipt, _ error) error {
+	sessionID, _, ok := parseWSReceipt(receipt)
+	if !ok {
+		return nil
+	}
+	a.wsMu.Lock()
+	session := a.wsSession
+	conn := a.wsConn
+	a.wsMu.Unlock()
+	// 旧 session 的迟到 Nack 不应断开新会话连接。
+	if session != nil && session.id() != sessionID {
+		return nil
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
+	return nil
+}
+
+// CommitCursor 在 spool durable append 后推进 QQ WS 会话序号（#537）。
+func (a *Adapter) CommitCursor(_ context.Context, cursor transport.Cursor) error {
+	if sessionID, seq, ok := parseWSCursor(cursor); ok {
+		a.commitWSSeq(sessionID, seq)
+	}
+	return nil
+}
+
+func (a *Adapter) setWSSession(session *wsSession) {
+	a.wsMu.Lock()
+	a.wsSession = session
+	a.wsMu.Unlock()
+}
+
+func (a *Adapter) clearWSSession(session *wsSession) {
+	a.wsMu.Lock()
+	if a.wsSession == session {
+		a.wsSession = nil
+	}
+	a.wsMu.Unlock()
+}
+
+func (a *Adapter) setWSConn(conn *websocket.Conn) {
+	a.wsMu.Lock()
+	a.wsConn = conn
+	a.wsMu.Unlock()
+}
+
+func (a *Adapter) clearWSConn(conn *websocket.Conn) {
+	a.wsMu.Lock()
+	if a.wsConn == conn {
+		a.wsConn = nil
+	}
+	a.wsMu.Unlock()
+}
+
+func (a *Adapter) commitWSSeq(sessionID string, seq int64) {
+	a.wsMu.Lock()
+	session := a.wsSession
+	a.wsMu.Unlock()
+	if session != nil {
+		session.commit(sessionID, seq)
+	}
+}
 
 // Shard 表示 QQ 官方无分片。
 func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }

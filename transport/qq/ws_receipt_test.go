@@ -17,12 +17,14 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
-// TestQQWSReidentifyDoesNotDedupNewEvents 回归 #370：gateway 重新 Identify 后
-// 序号从 1 重新开始。receipt 必须包含 session_id，否则两个会话里相同序号的
-// 新消息会得到同一个 receipt，被 spool 去重当成重复投递静默吞掉。
+// TestQQWSReidentifyDoesNotDedupNewEvents 回归 #370/#537：gateway 重新
+// Identify 后序号从 1 重新开始。receipt 必须包含 session_id，否则两个会话里
+// 相同序号的新消息会得到同一个 receipt，被 spool 去重当成重复投递静默吞掉；
+// 同时 WS 序号必须等 durable append 后的 Ack/CommitCursor 才推进。
 //
 // 覆盖路径：READY 建立 sess-1 → dispatch s=2(msg-1) → op9 无效会话重置 →
 // 重新 Identify 建立 sess-2 → dispatch s=2(msg-2) → op7 重连保留 sess-2 →
+// 未提交前 Resume 只带 READY 基线 seq=1；durable append/CommitCursor 后
 // 第三次连接发送 op6 Resume(sess-2, seq=2) → op9 失败 Resume 再次重置。
 func TestQQWSReidentifyDoesNotDedupNewEvents(t *testing.T) {
 	var srv *httptest.Server
@@ -119,16 +121,8 @@ func TestQQWSReidentifyDoesNotDedupNewEvents(t *testing.T) {
 	if secondAuth.Op != 2 {
 		t.Fatalf("second auth op = %d, want Identify(2) after op9 reset", secondAuth.Op)
 	}
-	if session.id() != "sess-2" || session.lastSeq() != 2 {
-		t.Fatalf("session after op7 = %q/%d, want sess-2/2", session.id(), session.lastSeq())
-	}
-
-	if err := a.connectWS(ctx, session, nil); err == nil {
-		t.Fatal("third connectWS should end with op9 invalid session")
-	}
-	thirdAuth := <-authCh
-	if thirdAuth.Op != 6 || thirdAuth.D.SessionID != "sess-2" || thirdAuth.D.Seq != 2 {
-		t.Fatalf("third auth = %+v, want Resume sess-2/seq 2", thirdAuth)
+	if session.id() != "sess-2" || session.lastSeq() != 1 {
+		t.Fatalf("session after op7 before durable commit = %q/%d, want sess-2/1", session.id(), session.lastSeq())
 	}
 
 	deliveries := make([]transport.Delivery, 0, 2)
@@ -151,6 +145,9 @@ func TestQQWSReidentifyDoesNotDedupNewEvents(t *testing.T) {
 			t.Fatalf("delivery[%d] receipt = %q, want %q", i, got, want)
 		}
 	}
+	if deliveries[1].Cursor == nil {
+		t.Fatal("sess-2 dispatch delivery missing cursor")
+	}
 
 	sp := spool.NewMemory()
 	for _, d := range deliveries {
@@ -161,6 +158,32 @@ func TestQQWSReidentifyDoesNotDedupNewEvents(t *testing.T) {
 	stats := sp.Stats()
 	if stats.Appended != 2 || stats.Deduped != 0 {
 		t.Fatalf("spool stats = %+v, want appended=2 deduped=0", stats)
+	}
+
+	// 旧 sess-1 的迟到 Ack 不能污染 sess-2 的序号（#537）。
+	if err := a.Ack(ctx, deliveries[0].Receipt); err != nil {
+		t.Fatalf("stale Ack: %v", err)
+	}
+	if session.lastSeq() != 1 {
+		t.Fatalf("stale sess-1 Ack advanced sess-2 seq to %d, want 1", session.lastSeq())
+	}
+	// runtime 在 spool durable append 之后调用 Ack 与 CommitCursor（#537）。
+	if err := a.Ack(ctx, deliveries[1].Receipt); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if err := a.CommitCursor(ctx, *deliveries[1].Cursor); err != nil {
+		t.Fatalf("CommitCursor: %v", err)
+	}
+	if session.lastSeq() != 2 {
+		t.Fatalf("session seq after durable commit = %d, want 2", session.lastSeq())
+	}
+
+	if err := a.connectWS(ctx, session, nil); err == nil {
+		t.Fatal("third connectWS should end with op9 invalid session")
+	}
+	thirdAuth := <-authCh
+	if thirdAuth.Op != 6 || thirdAuth.D.SessionID != "sess-2" || thirdAuth.D.Seq != 2 {
+		t.Fatalf("third auth = %+v, want Resume sess-2/seq 2", thirdAuth)
 	}
 
 	wantIDs := []string{"msg-1", "msg-2"}

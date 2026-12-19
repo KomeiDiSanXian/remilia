@@ -64,8 +64,21 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		sum := sha256.Sum256(body)
 		receipt = "satori:hash:" + hex.EncodeToString(sum[:])
 	}
+	d := transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: body}}
+	if ev.SN > 0 {
+		cursor := transport.Cursor(receipt)
+		d.Cursor = &cursor
+	}
+	// #537：配置了 spool 时必须先完成 durable append 再回 200；append 失败
+	// 返回可重试的 503 且不把未持久化事件放入内存队列。
+	if a.cfg.Spool != nil {
+		if _, err := a.cfg.Spool.Append(r.Context(), d); err != nil {
+			http.Error(w, "spool unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	select {
-	case a.events <- transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: body}}:
+	case a.events <- d:
 		w.WriteHeader(http.StatusOK)
 	default:
 		http.Error(w, "busy", http.StatusServiceUnavailable)

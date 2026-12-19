@@ -50,8 +50,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | onebot | forward | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
 | onebot | http_post | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
 | onebot | reverse | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, ForwardResolver, GroupFileManager, OCRService |
-| qq | webhook | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
-| qq | ws | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager |
+| qq | webhook | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager, CursorCommitter |
+| qq | ws | MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, MaterialManager, CursorCommitter |
 | satori | webhook | MediaUploader, MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
 | satori | ws | MediaUploader, MediaDownloader, GroupManager, AutoModerator, GroupInfoProvider, UserInfoProvider, SessionNotifier, MessageHistoryProvider, RoleManager, ProxyFetcher, MetaProvider, InternalCaller, CursorCommitter |
 | telegram | polling | MediaResolver, MediaDownloader, UserInfoProvider, TypingNotifier, CursorCommitter |
@@ -74,7 +74,7 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | onebot | http_post | — | — | HTTP POST 事件模式，能力声明与 reverse 相同；不支持统一入站媒体下载。 |
 | onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
 | qq | webhook | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；不支持统一入站媒体下载（返回 ErrNotSupported）。 |
-| qq | ws | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | 不支持统一入站媒体下载（返回 ErrNotSupported）。 |
+| qq | ws | — | passive_window: QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在 | 不支持统一入站媒体下载（返回 ErrNotSupported）；网关事件序号只在 spool durable append 后通过 Ack/CommitCursor 推进，Nack/失败触发重连并由 op6 Resume 从最后已提交序号重放（#537）。 |
 | satori | webhook | — | — | MediaDownload 与 ws 相同，通过 Satori proxy 路由下载。 |
 | satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN；MediaDownload 通过 Satori proxy 路由（Bearer 鉴权、30MiB 上限、错误脱敏 token）。 |
 | telegram | polling | mute, kick | — | webhook 模式的能力声明与 polling 相同；Mute/Kick 的 Encode 已实现但未声明 CapMute/CapKick；MediaDownload 通过 getFile 解析 file_id 后下载（50MiB 上限，错误脱敏 bot token）。 |

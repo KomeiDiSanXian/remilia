@@ -382,8 +382,9 @@ func TestWSAuthFrameResume(t *testing.T) {
 	}
 }
 
-// #219：重连必须保留 READY 下发的 session_id 与最后序号，第二次连接发送
-// op6 Resume，而不是重新 Identify；op7 只重连、不清会话。
+// #219/#537：重连必须保留 READY 下发的 session_id 与已 durable 提交的
+// 最后序号，第二次连接发送 op6 Resume，而不是重新 Identify；op7 只重连、
+// 不清会话。未提交 dispatch 不推进 Resume 序号。
 func TestWSReconnectResumesSession(t *testing.T) {
 	var srv *httptest.Server
 	var dials atomic.Int32
@@ -455,8 +456,21 @@ func TestWSReconnectResumesSession(t *testing.T) {
 	if first.Op != 2 || first.D.Token != "QQBot tok" || first.D.Intents != defaultIntents {
 		t.Fatalf("first auth = %+v, want Identify with default intents", first)
 	}
+	// #537：dispatch s=5 尚未经过 spool durable Ack/CommitCursor，不能提前
+	// 推进 Resume 序号。
+	if session.id() != "sess-1" || session.lastSeq() != 1 {
+		t.Fatalf("session before durable commit = %q/%d, want sess-1/1", session.id(), session.lastSeq())
+	}
+	items, err := a.Recv(ctx)
+	if err != nil || len(items) != 1 || items[0].Cursor == nil {
+		t.Fatalf("Recv = %+v %v, want cursor delivery", items, err)
+	}
+	// 模拟 runtime 完成 spool durable append 后提交游标。
+	if err := a.CommitCursor(ctx, *items[0].Cursor); err != nil {
+		t.Fatalf("CommitCursor: %v", err)
+	}
 	if session.id() != "sess-1" || session.lastSeq() != 5 {
-		t.Fatalf("session after first connect = %q/%d, want sess-1/5", session.id(), session.lastSeq())
+		t.Fatalf("session after durable commit = %q/%d, want sess-1/5", session.id(), session.lastSeq())
 	}
 
 	if err := a.connectWS(ctx, session, nil); err == nil {
