@@ -16,7 +16,8 @@
   `external_plugins` 配置条目、`plugin.lock` 与包管理器状态；
 - 任何失败（网络、校验、配置校验、写入/落盘）都从 journal 备份恢复旧文件，既有制品/配置/lockfile 不变；
 - 维护有界回滚历史（最近 3 个快照），`rollback` 可恢复上一次安装/更新/移除前的完整状态并继续通过离线 `verify`；
-- 审计记录写入 `state_dir/audit.jsonl`；注册表凭据只从环境变量读取，且不会出现在日志、错误、审计或状态中。
+- 审计记录写入 `state_dir/audit.jsonl`；注册表凭据只从环境变量读取，且仅发送到配置源同源 HTTPS 地址，
+  不会出现在日志、错误、审计或状态中。
 
 设计边界：
 
@@ -229,8 +230,11 @@ remilia plugin recover --json
 - 签名 manifest 必须能被 `external_plugins` 运行期重建：`api_version: v2`、`source: wasm`、
   `isolation: sandbox`、`name` 与包名一致、`version` 与索引条目完全一致；当前拒绝
   `description`/`deps`/`optional_deps`（运行期配置无法承载这些字段会导致哈希漂移）。
-- 本地源只允许相对引用（清理并校验不逃出注册表根目录）；HTTPS 源允许相对引用或绝对 HTTPS URL，
-  禁止内嵌凭据、查询串与片段；HTTP/`file:`/`data:` 等 scheme 一律拒绝。
+- 本地源只允许相对引用（清理并校验不逃出注册表根目录）；HTTPS 源只允许相对引用或与配置源**同源**
+  （scheme、host、有效端口一致，忽略 host 大小写并按默认端口归一化）的绝对 HTTPS URL：相对引用以
+  最终索引 URL（仅允许同源重定向）为基准解析；跨主机/跨端口/子域的绝对引用在请求前按
+  `invalid registry index` 拒绝，不发送任何请求或凭据。引用禁止内嵌凭据、查询串与片段；
+  HTTP/`file:`/`data:` 等 scheme 一律拒绝。
 - 归档（`.zip`/`.tar.gz`）拒绝绝对路径、`..`、反斜杠、Windows 盘符路径、符号链接/硬链接/设备文件、
   多个 `.wasm`、重复 `manifest.json` 与超限条目；允许一个 `.wasm` 与可选 `manifest.json`
   （其内容必须与 `manifest_sha256` 一致）。归档必须提供 `archive_sha256`，解包后 `.wasm` 必须匹配
@@ -238,9 +242,12 @@ remilia plugin recover --json
 
 ## 5. HTTPS 源行为、重试与凭据脱敏
 
-- 只允许 `https`；每一跳重定向也必须是 `https`（最多 10 跳），禁止重定向到明文 HTTP。
-- `token_env` 非空时每次请求读取环境变量并发送 `Authorization: Bearer <token>`；变量未设置/为空直接报错，
-  不发送匿名请求也不回退。
+- 只允许 `https`；每一跳重定向都必须保持配置源同源（scheme、host、有效端口一致）且为 HTTPS，
+  最多 10 跳；跨主机/跨端口/子域重定向、HTTPS→HTTP 降级、非 HTTPS scheme 与内嵌 userinfo 的
+  重定向在发出目标请求前拒绝，且作为确定性错误不重试。拒绝前清空重定向请求头，registry bearer
+  token 不会跨源或明文转发；错误文本不包含目标 URL/Location 查询串或 token。
+- `token_env` 非空时每次请求读取环境变量，仅对配置源同源 HTTPS URL 附加 `Authorization: Bearer <token>`；
+  跨源引用在解析阶段即被拒绝，不会读取或附带 token；变量未设置/为空直接报错，不发送匿名请求也不回退。
 - `ca_file` 为私有 CA/自签证书提供根证书；未配置时使用系统根证书与 `ProxyFromEnvironment`。
   客户端超时由 `plugins.registry.timeout` 控制。
 - 可重试错误：网络错误、HTTP `429`、`500/502/503/504`；按 `Retry-After`（秒，封顶 30s）或指数退避
