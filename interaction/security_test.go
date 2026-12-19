@@ -19,12 +19,13 @@ import (
 
 type hookStore struct {
 	state.Store
-	mu      sync.Mutex
-	onPut   func(namespace, key string) error
-	onCAS   func(namespace, key string, old, new []byte) error
-	onGet   func(namespace, key string) error
-	putKeys []string
-	casCnt  int
+	mu       sync.Mutex
+	onPut    func(namespace, key string) error
+	onCAS    func(namespace, key string, old, new []byte) error
+	onGet    func(namespace, key string) error
+	onDelete func(namespace, key string) error
+	putKeys  []string
+	casCnt   int
 }
 
 func (s *hookStore) Put(ctx context.Context, namespace, key string, value []byte, opts ...state.Opt) error {
@@ -71,6 +72,14 @@ func (s *hookStore) Get(ctx context.Context, namespace, key string) ([]byte, err
 }
 
 func (s *hookStore) Delete(ctx context.Context, namespace, key string) error {
+	s.mu.Lock()
+	hook := s.onDelete
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(namespace, key); err != nil {
+			return err
+		}
+	}
 	return s.Store.Delete(ctx, namespace, key)
 }
 
@@ -93,6 +102,12 @@ func (s *hookStore) setCAS(fn func(namespace, key string, old, new []byte) error
 func (s *hookStore) setGet(fn func(namespace, key string) error) {
 	s.mu.Lock()
 	s.onGet = fn
+	s.mu.Unlock()
+}
+
+func (s *hookStore) setDelete(fn func(namespace, key string) error) {
+	s.mu.Lock()
+	s.onDelete = fn
 	s.mu.Unlock()
 }
 
@@ -498,6 +513,9 @@ func TestAwaitChoiceMalformedPendingData(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sess.State = "idle"
 			sess.Set(pendingChoiceKey, tc.raw)
+			if err := mgr.Save(ctx, sess); err != nil {
+				t.Fatalf("Save malformed pending: %v", err)
+			}
 			if choices, ok := PendingChoices(sess); ok || len(choices) != 0 {
 				t.Fatalf("PendingChoices = %+v, %v; want invalid", choices, ok)
 			}
@@ -513,6 +531,9 @@ func TestAwaitChoiceMalformedPendingData(t *testing.T) {
 	// 未知扩展字段（向前兼容）不应破坏合法待选数据。
 	sess.State = "idle"
 	sess.Set(pendingChoiceKey, `{"options":[{"value":"a","label":"A"}],"future_field":true}`)
+	if err := mgr.Save(ctx, sess); err != nil {
+		t.Fatalf("Save pending with extra field: %v", err)
+	}
 	choices, ok := PendingChoices(sess)
 	if !ok || len(choices) != 1 || choices[0].Value != "a" {
 		t.Fatalf("PendingChoices with extra field = %+v, %v", choices, ok)

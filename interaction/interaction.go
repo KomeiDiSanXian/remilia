@@ -54,6 +54,9 @@ var (
 	// 这是重启后的正常状态：记录持久化在 state.Store，闭包不能持久化。
 	// Router 不会在缺 handler 时消费记录。
 	ErrNoHandler = errors.New("interaction: no handler registered in this process")
+	// ErrChoiceStale 表示 AwaitChoice 按钮对应的提示代次/选项已失效（文本兜底
+	// 已解决、被新提示替换或待选数据损坏）；点击被安全拒绝且不会修改 FSM 状态。
+	ErrChoiceStale = errors.New("interaction: choice prompt is stale")
 )
 
 // Record 是一个持久化的交互回调 token。
@@ -80,6 +83,10 @@ type Record struct {
 	ConsumedAt time.Time `json:"consumed_at,omitzero"`
 	// InteractionID 是消费该 token 的平台交互 ID（审计/去重诊断）。
 	InteractionID string `json:"interaction_id,omitempty"`
+	// ChoiceGeneration 是 AwaitChoice 提示的唯一代次（仅选择按钮 token 设置）。
+	ChoiceGeneration string `json:"choice_generation,omitempty"`
+	// ChoiceIndex 是选项在当次提示中的下标（从 0 开始，仅选择按钮 token 设置）。
+	ChoiceIndex int `json:"choice_index,omitempty"`
 }
 
 // Expired 报告记录在 now 时刻是否已过期。
@@ -183,6 +190,9 @@ const (
 	OutcomeDuplicate Outcome = "duplicate"
 	// OutcomeNoHandler 表示记录有效但当前进程没有 handler。
 	OutcomeNoHandler Outcome = "no_handler"
+	// OutcomeStale 表示 AwaitChoice 按钮所属提示已被解决/替换或待选数据失效；
+	// 点击被拒绝且不修改 FSM 状态。
+	OutcomeStale Outcome = "stale"
 )
 
 // Result 是 Router.Route 的返回值；拒绝原因在 Outcome/Err 中，不通过 error
