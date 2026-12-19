@@ -5,12 +5,32 @@ package qq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+const (
+	// maxGroupMemberPages 与素材列表分页保持一致（maxMaterialPages），
+	// 防止服务端游标异常时无限翻页（#595）。
+	maxGroupMemberPages = maxMaterialPages
+	// maxGroupMemberListMembers 是单次 GetGroupMemberList 聚合结果的成员
+	// 安全上限，防止单页超大或异常分页导致无界内存增长（#595）。
+	maxGroupMemberListMembers = 10000
+)
+
+var (
+	// ErrGroupMemberListPageLimit 表示群成员分页超过安全页数上限（#595）。
+	ErrGroupMemberListPageLimit = errors.New("qq: group member list page limit exceeded")
+	// ErrGroupMemberListCycle 表示群成员分页游标出现循环（含非相邻循环，#595）。
+	ErrGroupMemberListCycle = errors.New("qq: group member list cursor cycle")
+	// ErrGroupMemberListLimit 表示群成员聚合数量超过安全上限（#595）。
+	ErrGroupMemberListLimit = errors.New("qq: group member list member limit exceeded")
 )
 
 // KickMember 实现 transport.GroupManager。
@@ -129,6 +149,11 @@ func qqRole(raw string) event.GroupRole {
 }
 
 // GetGroupMemberList 实现 transport.GroupInfoProvider（cursor 分页）。
+//
+// 游标作为不透明值经 url.QueryEscape 编码后放入查询串，保留 + / = & 等
+// 字符原值（#595）。分页最多 maxGroupMemberPages 页、聚合最多
+// maxGroupMemberListMembers 名成员；检测所有已访问游标（包括 A→B→A 这类
+// 非相邻循环），超限或循环返回 typed error，避免卡死或无界内存增长。
 func (a *Adapter) GetGroupMemberList(ctx context.Context, groupID string) ([]transport.GroupMemberInfo, error) {
 	token, err := a.accessToken(ctx)
 	if err != nil {
@@ -136,10 +161,17 @@ func (a *Adapter) GetGroupMemberList(ctx context.Context, groupID string) ([]tra
 	}
 	var list []transport.GroupMemberInfo
 	cursor := ""
-	for {
+	seen := make(map[string]struct{})
+	for page := 1; page <= maxGroupMemberPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cursor != "" {
+			seen[cursor] = struct{}{}
+		}
 		path := "/v2/groups/" + groupID + "/members"
 		if cursor != "" {
-			path += "?cursor=" + cursor
+			path += "?cursor=" + url.QueryEscape(cursor)
 		}
 		raw, err := a.doJSON(ctx, token, http.MethodGet, path, map[string]any{})
 		if err != nil {
@@ -152,15 +184,24 @@ func (a *Adapter) GetGroupMemberList(ctx context.Context, groupID string) ([]tra
 		if err := jsonx.Unmarshal(raw, &out); err != nil {
 			return nil, err
 		}
+		if len(list)+len(out.Members) > maxGroupMemberListMembers {
+			return nil, fmt.Errorf("%w: exceeds %d members", ErrGroupMemberListLimit, maxGroupMemberListMembers)
+		}
 		for _, m := range out.Members {
 			list = append(list, m.info())
 		}
-		if out.NextCursor == "" || out.NextCursor == cursor {
-			break
+		if out.NextCursor == "" {
+			return list, nil
+		}
+		if out.NextCursor == cursor {
+			return nil, fmt.Errorf("%w: cursor %q repeats immediately", ErrGroupMemberListCycle, out.NextCursor)
+		}
+		if _, ok := seen[out.NextCursor]; ok {
+			return nil, fmt.Errorf("%w: cursor %q revisited", ErrGroupMemberListCycle, out.NextCursor)
 		}
 		cursor = out.NextCursor
 	}
-	return list, nil
+	return nil, fmt.Errorf("%w: exceeds %d pages", ErrGroupMemberListPageLimit, maxGroupMemberPages)
 }
 
 // GetGroupMember 实现 transport.GroupInfoProvider。

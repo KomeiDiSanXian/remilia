@@ -61,6 +61,10 @@ const (
 	// 需要保留每个 msg_id 的已用序号；超过上限时按过期时间淘汰最早的条目，
 	// 避免长期运行后 map 无界增长。
 	maxSeqEntries = 4096
+	// maxSeqAssignmentsPerMsg 限制单个 msg_id 在被动回复窗口内缓存的效果身份
+	// 到序号映射数量（#592），避免同一消息大量唯一效果使单条目无界增长。
+	// QQ 平台单个 msg_id 最多允许 5 条被动回复，64 留有充足余量。
+	maxSeqAssignmentsPerMsg = 64
 	// maxMarkdownBytes 是 QQ 群/单聊正文的字节上限（官方文本与 Markdown
 	// 消息共用 4000 字节）。超过时降级为纯文本并截断，避免整条消息被拒绝。
 	maxMarkdownBytes = 4000
@@ -141,9 +145,13 @@ type ticket struct {
 
 // seqEntry 是某个 msg_id 已使用的最大 passive 回复序号（#275）。
 // expires 与被动回复窗口对齐，过期后可以回收。
+// effects 记录同一被动窗口内每个效果身份已分配的序号（#592）：
+// outbox/网络重试会重复编码同一个 Effect，必须复用首次分配的 msg_seq，
+// 否则 QQ 平台会把重试当作新的被动回复产生重复消息。
 type seqEntry struct {
 	seq     uint64
 	expires time.Time
+	effects map[string]uint64
 }
 
 // New 校验配置并创建适配器。
@@ -992,24 +1000,29 @@ func (a *Adapter) putTicket(key, msgID, eventID string, ttl time.Duration) {
 	a.tickets[key] = &ticket{msgID: msgID, eventID: eventID, expires: now.Add(ttl)}
 }
 
-func (a *Adapter) getTicket(key string) (*ticket, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+func (a *Adapter) ticketLocked(key string, now time.Time) (*ticket, bool) {
 	t, ok := a.tickets[key]
 	if !ok {
 		return nil, false
 	}
-	if a.timeNow().After(t.expires) {
+	if now.After(t.expires) {
 		delete(a.tickets, key)
 		return nil, false
 	}
 	return t, true
 }
 
+func (a *Adapter) getTicket(key string) (*ticket, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ticketLocked(key, a.timeNow())
+}
+
 // Encode 实现 transport.Codec。
 func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	params := map[string]any{}
 	var method, path string
+	passiveReply := false
 	chatID := e.Chat.ID
 	if chatID == "" {
 		return transport.RawCommand{}, errors.New("qq: chat id is required")
@@ -1034,9 +1047,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		case mediaType != 0 && !guild:
 			// 富媒体消息（msg_type=7）不能同时携带 Markdown/ARK；正文
 			// 降级为纯文本，保证图片和说明文字都不丢。
-			if err := a.applyTicket(params, e.ReplyTo); err != nil {
-				return transport.RawCommand{}, err
-			}
+			passiveReply = true
 			basePath := qqBasePath(chatID, group)
 			method = "send_media"
 			path = basePath + "/messages"
@@ -1086,9 +1097,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 				}
 			}
 		default:
-			if err := a.applyTicket(params, e.ReplyTo); err != nil {
-				return transport.RawCommand{}, err
-			}
+			passiveReply = true
 			basePath := qqBasePath(chatID, group)
 			method = http.MethodPost
 			path = basePath + "/messages"
@@ -1143,20 +1152,23 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	default:
 		return transport.RawCommand{}, fmt.Errorf("%w: qq: unsupported action %s", transport.ErrNotSupported, e.Action)
 	}
-	payload, err := jsonx.Marshal(map[string]any{"method": method, "path": path, "params": params})
+	var payload []byte
+	var err error
+	if passiveReply {
+		payload, err = a.marshalPassiveReply(e, params, method, path)
+	} else {
+		payload, err = jsonx.Marshal(map[string]any{"method": method, "path": path, "params": params})
+	}
 	if err != nil {
 		return transport.RawCommand{}, err
 	}
 	return transport.RawCommand{Account: a.cfg.Account, ChatID: chatID, Payload: payload}, nil
 }
 
-func (a *Adapter) nextSeq(msgID string) uint64 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+func (a *Adapter) seqEntryLocked(msgID string, now time.Time) *seqEntry {
 	if a.seqs == nil {
 		a.seqs = make(map[string]*seqEntry)
 	}
-	now := a.timeNow()
 	a.pruneSeqsLocked(now)
 	entry, ok := a.seqs[msgID]
 	if !ok {
@@ -1166,9 +1178,86 @@ func (a *Adapter) nextSeq(msgID string) uint64 {
 		entry = &seqEntry{}
 		a.seqs[msgID] = entry
 	}
+	return entry
+}
+
+func (a *Adapter) nextSeq(msgID string) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.timeNow()
+	entry := a.seqEntryLocked(msgID, now)
 	entry.seq++
 	entry.expires = now.Add(a.seqTTLOrDefault())
 	return entry.seq
+}
+
+// seqForEffectLocked 返回同一被动窗口内某个效果身份对应的 msg_seq。
+// 已分配过时复用（created=false），否则分配下一个序号（created=true）。
+// 调用方必须持有 a.mu；编码失败时可用 created 回滚本次分配。
+func (a *Adapter) seqForEffectLocked(msgID, effectKey string, now time.Time) (seq uint64, created bool) {
+	entry := a.seqEntryLocked(msgID, now)
+	if entry.effects != nil {
+		if assigned, ok := entry.effects[effectKey]; ok {
+			entry.expires = now.Add(a.seqTTLOrDefault())
+			return assigned, false
+		}
+	}
+	entry.seq++
+	if entry.effects == nil {
+		entry.effects = make(map[string]uint64)
+	}
+	if len(entry.effects) >= maxSeqAssignmentsPerMsg {
+		var oldestKey string
+		var oldestSeq uint64
+		for k, assigned := range entry.effects {
+			if oldestKey == "" || assigned < oldestSeq {
+				oldestKey, oldestSeq = k, assigned
+			}
+		}
+		if oldestKey != "" {
+			delete(entry.effects, oldestKey)
+		}
+	}
+	entry.effects[effectKey] = entry.seq
+	entry.expires = now.Add(a.seqTTLOrDefault())
+	return entry.seq, true
+}
+
+// rollbackSeqAssignmentLocked 回滚刚分配但编码失败的序号，避免无效
+// Encode 消耗序号或留下空缓存条目。调用方必须持有 a.mu，且编码期间
+// 没有其他序号分配（marshalPassiveReply 全程持锁）。
+func (a *Adapter) rollbackSeqAssignmentLocked(msgID, effectKey string, seq uint64) {
+	entry, ok := a.seqs[msgID]
+	if !ok || entry == nil {
+		return
+	}
+	if assigned, ok := entry.effects[effectKey]; !ok || assigned != seq {
+		return
+	}
+	delete(entry.effects, effectKey)
+	if entry.seq == seq {
+		entry.seq--
+	}
+	if entry.seq == 0 && len(entry.effects) == 0 {
+		delete(a.seqs, msgID)
+	}
+}
+
+// passiveSeqIdentity 生成效果在被动回复窗口内的稳定身份键（#592）。
+// 优先使用效果自身的 DedupKey/ID；两者都为空时退化为效果内容的确定性
+// 指纹，保证同一个 Effect 值重复编码仍得到相同 msg_seq。
+func passiveSeqIdentity(e effect.Effect) string {
+	switch {
+	case e.DedupKey != "":
+		return "dedup:" + e.DedupKey
+	case e.ID != "":
+		return "id:" + e.ID
+	}
+	if raw, err := jsonx.Marshal(e); err == nil {
+		sum := sha256.Sum256(raw)
+		return "hash:" + hex.EncodeToString(sum[:])
+	}
+	return "fallback:" + e.ReplyTo + "|" + string(e.Action) + "|" + e.Chat.ID + "|" + strconv.Itoa(e.Ordinal)
 }
 
 // SeqCacheSize 返回 passive 回复序号缓存的当前条目数（#275），
@@ -1210,18 +1299,38 @@ func (a *Adapter) evictOldestSeqLocked() {
 	}
 }
 
-func (a *Adapter) applyTicket(params map[string]any, replyTo string) error {
-	t, ok := a.getTicket(replyTo)
+// marshalPassiveReply 在持有 a.mu 的情况下解析被动回复 ticket、为该效果
+// 分配/复用 msg_seq 并序列化命令（#592）。校验或编码失败时不会留下已消耗
+// 的序号；同一效果重复编码（outbox/网络重试）返回完全一致的 payload。
+func (a *Adapter) marshalPassiveReply(e effect.Effect, params map[string]any, method, path string) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.timeNow()
+	t, ok := a.ticketLocked(e.ReplyTo, now)
 	if !ok {
-		return effect.ErrReplyWindowExpired
+		return nil, effect.ErrReplyWindowExpired
 	}
+	var (
+		identity string
+		seq      uint64
+		created  bool
+	)
 	if t.msgID != "" {
+		identity = passiveSeqIdentity(e)
+		seq, created = a.seqForEffectLocked(t.msgID, identity, now)
 		params["msg_id"] = t.msgID
-		params["msg_seq"] = a.nextSeq(t.msgID)
+		params["msg_seq"] = seq
 	} else if t.eventID != "" {
 		params["event_id"] = t.eventID
 	}
-	return nil
+	payload, err := jsonx.Marshal(map[string]any{"method": method, "path": path, "params": params})
+	if err != nil {
+		if created {
+			a.rollbackSeqAssignmentLocked(t.msgID, identity, seq)
+		}
+		return nil, err
+	}
+	return payload, nil
 }
 
 func intValue(v any) int {

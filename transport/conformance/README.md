@@ -43,6 +43,8 @@ make matrix                                          # 重新生成矩阵
 | `TestPassiveAndAckDeadlineContract` | 声明被动窗口的适配器无 ticket 时必须返回 `ErrReplyWindowExpired`（或明确走主动推送），有 ticket 时可编码；声明 `AckDeadline` 必须实现幂等的 `InteractionAcker` |
 | `TestDecodeFixtures` | 每个模式至少一条真实 wire 样本，字段级校验 Schema/Validate、OccurredAt、NativeID、DedupKey、会话、发送者/角色、Mention 能力与每个段（text/URL/Extra） |
 | `TestDecodeEncodeReplyRoundTrip` | 入站样本解出的 receipt 能作为被动回复凭据编码一次发送 |
+| `TestQQPassiveReplyEncodeIsIdempotent592` | QQ 被动回复同一 Effect 重复编码复用 `msg_seq` 与完整 payload，不同 Effect 递增序号（#592） |
+| `TestQQGroupMemberPaginationCursorAndBounds595` | QQ 群成员分页特殊字符游标转义原样往返，非相邻游标循环在有界请求内返回 typed error（#595） |
 | `TestTypedUnsupportedManagement` | 平台明确不支持的管理调用必须能用 `errors.Is(err, transport.ErrNotSupported)` 识别 |
 | `TestMediaDownloadConformance` | 声明 `MediaDownload` 的适配器必须实现 `transport.MediaDownloader` 并通过本地 mock `MediaFixtures` 的字节/hash/MIME/filename/size 校验；未声明能力的适配器调用必须返回 typed `ErrNotSupported`，不能静默回退 |
 | `TestWeChatModeDependence` | WeChat ws/webhook 的媒体上传、流式、被动回复差异按模式分别验证；webhook `UploadMedia` 返回 typed `ErrNotSupported`；两种模式 MediaDownload 均可用 |
