@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,10 +45,11 @@ type resolvedTool struct {
 }
 
 type toolCallOutcome struct {
-	Content  string
-	Parts    []coreai.ContentPart
-	Status   string
-	AuditErr error
+	Content   string
+	Parts     []coreai.ContentPart
+	Status    string
+	AuditErr  error
+	AuditMeta map[string]any
 }
 
 type toolArgumentsError struct {
@@ -192,7 +194,7 @@ func (p *Plugin) checkToolPermissions(ctx context.Context, ev event.Event, resol
 
 func (p *Plugin) runToolCall(ctx context.Context, c *engine.Context, call coreai.ToolCall, authorizer coreai.Authorizer) toolCallOutcome {
 	outcome := p.dispatchToolCall(ctx, c, call, authorizer)
-	p.auditTool(c, call, outcome.Status, outcome.AuditErr)
+	p.auditTool(c, call, outcome)
 	return outcome
 }
 
@@ -207,18 +209,39 @@ func (p *Plugin) dispatchToolCall(ctx context.Context, c *engine.Context, call c
 		return toolCallOutcome{Content: removedToolReply, Status: "error", AuditErr: fmt.Errorf("%w: %s", coreai.ErrToolNotFound, call.Name)}
 	}
 	ev := c.Event()
+	var capture *kbSearchAudit
+	if call.Name == kbSearchToolName {
+		capture = newKBSearchAudit(p.kbScopeContext(ev))
+		var parsedArgs struct {
+			Query string `json:"query"`
+		}
+		if len(call.Arguments) > 0 && jsonx.Unmarshal(call.Arguments, &parsedArgs) == nil {
+			capture.setQuery(parsedArgs.Query)
+		}
+		ctx = withKBCallState(ctx, &kbCallState{scope: capture.caller, capture: capture})
+	}
+	finish := func(outcome toolCallOutcome) toolCallOutcome {
+		if capture == nil {
+			return outcome
+		}
+		if outcome.AuditMeta == nil {
+			outcome.AuditMeta = make(map[string]any)
+		}
+		maps.Copy(outcome.AuditMeta, capture.auditMeta(p.kbPolicyVisibility()))
+		return outcome
+	}
 	resolved, err := p.resolveTool(ev.Kind, call.Name)
 	if err != nil {
-		return toolCallOutcome{Content: removedToolReply, Status: "error", AuditErr: err}
+		return finish(toolCallOutcome{Content: removedToolReply, Status: "error", AuditErr: err})
 	}
 	if err := p.checkToolPermissions(ctx, ev, resolved, authorizer); err != nil {
-		return toolCallOutcome{Content: deniedToolReply, Status: "denied", AuditErr: err}
+		return finish(toolCallOutcome{Content: deniedToolReply, Status: "denied", AuditErr: err})
 	}
 	if resolved.Tool.RequiresApproval {
-		return p.requestToolApproval(ctx, c, resolved, call.Arguments, authorizer)
+		return finish(p.requestToolApproval(ctx, c, resolved, call.Arguments, authorizer))
 	}
 	result, execErr := p.executeResolvedTool(ctx, ev, resolved, call.Arguments, authorizer)
-	return p.mapToolExecutionResult(result, execErr, ctx)
+	return finish(p.mapToolExecutionResult(result, execErr, ctx))
 }
 
 func (p *Plugin) mapToolExecutionResult(result coreai.ToolResult, execErr error, parent context.Context) toolCallOutcome {
@@ -302,6 +325,9 @@ func (p *Plugin) releaseToolSlot() {
 func (p *Plugin) executeResolvedTool(parent context.Context, ev event.Event, resolved resolvedTool, args jsonx.RawMessage, authorizer coreai.Authorizer) (coreai.ToolResult, error) {
 	if parent == nil {
 		parent = context.Background()
+	}
+	if kbCallStateFromContext(parent) == nil {
+		parent = withKBCallState(parent, &kbCallState{scope: p.kbScopeContext(ev)})
 	}
 	timeout := p.effectiveToolTimeout(resolved.Tool.Timeout)
 	ctx := parent

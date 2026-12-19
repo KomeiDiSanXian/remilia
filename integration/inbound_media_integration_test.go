@@ -23,6 +23,10 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/media"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/milky"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/telegram"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/wechat"
 )
@@ -309,6 +313,203 @@ func TestInboundMediaTelegramGetFileTimeoutBoundsPipelineAndRetry(t *testing.T) 
 	}
 	if stats := cache.Store.Stats(); stats.Entries != 1 || stats.InboundSuccess != 1 {
 		t.Fatalf("stats after retry = %+v, want one cached entry", stats)
+	}
+}
+
+// TestInboundMediaFourPlatformsDownloadCacheAndOutboundReference557 覆盖 #557 新增的
+// Discord / OneBot / Milky / QQ 官方入站事件 -> 适配器下载/解析 -> 内容寻址缓存 ->
+// effect 仅引用 MediaHash 与跨平台上传复用（无需再次下载）。
+func TestInboundMediaFourPlatformsDownloadCacheAndOutboundReference557(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	type platformCase struct {
+		name    string
+		payload []byte
+		build   func(t *testing.T) (transport.MediaDownloader, transport.Codec, string, string)
+		hits    *atomic.Int32
+	}
+	var discordHits, onebotHits, milkyHits, qqHits atomic.Int32
+	const (
+		qqToken       = "qq-integration-token-557"
+		milkyToken    = "milky-integration-token-557"
+		qqSecret      = "qq-integration-secret-557"
+		milkyResource = "res-integration-557"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/discord.png":
+			discordHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\ndiscord-integration-557"))
+		case "/onebot.png":
+			onebotHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nonebot-integration-557"))
+		case "/api/get_resource_temp_url":
+			if r.Header.Get("Authorization") != "Bearer "+milkyToken {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","retcode":0,"data":{"url":"http://` + r.Host + `/milky.png"}}`))
+		case "/milky.png":
+			milkyHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nmilky-integration-557"))
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"` + qqToken + `","expires_in":3600}`))
+		case "/qq.png":
+			if r.Header.Get("Authorization") != "QQBot "+qqToken {
+				http.Error(w, "denied", http.StatusForbidden)
+				return
+			}
+			qqHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nqq-integration-557"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	accountFor := func(platform string) identity.AccountRef {
+		return identity.AccountRef{Tenant: "t", Platform: platform, Account: "1"}
+	}
+	cases := []platformCase{
+		{
+			name: "discord", hits: &discordHits,
+			payload: []byte(`{"type":"message_create","channel_id":"c1","guild_id":"g1","occurred_at":"2026-12-19T00:00:00Z","message":{"id":"m1","channel_id":"c1","guild_id":"g1","content":"","author":{"id":"u1","username":"alice"},"attachments":[{"id":"a1","url":"` + server.URL + `/discord.png","filename":"discord.png","content_type":"image/png","size":31}]}}`),
+			build: func(t *testing.T) (transport.MediaDownloader, transport.Codec, string, string) {
+				a, err := discord.New(discord.Config{Account: accountFor("discord"), Token: "discord-secret-557", Mode: "interactions", ListenAddr: "127.0.0.1:0", PublicKey: strings.Repeat("0", 64)})
+				if err != nil {
+					t.Fatalf("discord.New: %v", err)
+				}
+				return a, a, "discord", "1"
+			},
+		},
+		{
+			name: "onebot", hits: &onebotHits,
+			payload: []byte(`{"post_type":"message","message_type":"group","sub_type":"normal","time":1700000000,"self_id":10001,"message_id":42,"group_id":20002,"user_id":30003,"raw_message":"","message":[{"type":"image","data":{"url":"` + server.URL + `/onebot.png"}}],"sender":{"user_id":30003,"nickname":"alice","role":"member"}}`),
+			build: func(t *testing.T) (transport.MediaDownloader, transport.Codec, string, string) {
+				a, err := onebot.New(onebot.Config{Account: accountFor("onebot"), Mode: "http_post", ListenAddr: "127.0.0.1:0", APIURL: server.URL})
+				if err != nil {
+					t.Fatalf("onebot.New: %v", err)
+				}
+				return a, a, "onebot", "1"
+			},
+		},
+		{
+			name: "milky", hits: &milkyHits,
+			payload: []byte(`{"event_type":"message_receive","time":1700000000,"data":{"message_scene":"group","peer_id":20002,"message_seq":42,"sender_id":30003,"segments":[{"type":"image","data":{"resource_id":"` + milkyResource + `"}}],"group":{"group_name":"g"},"group_member":{"nickname":"alice","role":"member"}}}`),
+			build: func(t *testing.T) (transport.MediaDownloader, transport.Codec, string, string) {
+				a, err := milky.New(milky.Config{Account: accountFor("milky"), BaseURL: server.URL, AccessToken: milkyToken})
+				if err != nil {
+					t.Fatalf("milky.New: %v", err)
+				}
+				return a, a, "milky", "1"
+			},
+		},
+		{
+			name: "qq", hits: &qqHits,
+			payload: []byte(`{"id":"evt-qq","op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"msg-qq","content":"","timestamp":"2026-12-19T00:00:00Z","group_openid":"g1","author":{"member_openid":"u1","member_nickname":"alice"},"msg_elements":[{"msg_idx":"CUR","content":"","attachments":[{"content_type":"image/png","url":"` + server.URL + `/qq.png","filename":"qq.png"}]}],"message_scene":{"ext":["msg_idx=CUR"]}}}`),
+			build: func(t *testing.T) (transport.MediaDownloader, transport.Codec, string, string) {
+				a, err := qq.New(qq.Config{Account: accountFor("qq"), AppID: "app-557", AppSecret: qqSecret, Mode: "ws", BaseURL: server.URL, TokenURL: server.URL + "/token"})
+				if err != nil {
+					t.Fatalf("qq.New: %v", err)
+				}
+				return a, a, "qq", "1"
+			},
+		},
+	}
+
+	cacheDir := t.TempDir()
+	cache, err := media.NewCache(media.Config{Dir: cacheDir, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("media.NewCache: %v", err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	var uploaded string
+	uploader, err := media.NewUploader(media.UploaderConfig{
+		Store: cache.Store,
+		Cache: cache.Uploads,
+		Uploader: inboundUploadFunc(func(_ context.Context, m transport.Media) (string, error) {
+			uploaded = m.Hash + ":" + string(m.Data)
+			return "out-557", nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("media.NewUploader: %v", err)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			downloader, codec, platform, account := tc.build(t)
+			ev, err := codec.Decode(transport.Delivery{Receipt: transport.Receipt("evt-" + tc.name), Raw: transport.RawEvent{Payload: tc.payload}})
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			var seg event.Segment
+			found := false
+			for _, candidate := range ev.Segments {
+				if candidate.URL != "" {
+					seg = candidate
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("decoded event missing media URL: %+v", ev.Segments)
+			}
+			inbound, err := media.NewInboundDownloader(cache.Store, downloader)
+			if err != nil {
+				t.Fatalf("NewInboundDownloader: %v", err)
+			}
+			req := media.InboundRequest{Platform: platform, Account: account, URL: seg.URL, Filename: seg.Name, MIME: seg.MIME}
+			ref, err := inbound.Download(ctx, req)
+			if err != nil {
+				t.Fatalf("inbound Download: %v", err)
+			}
+			wantBytes, err := cache.Store.Get(ctx, ref)
+			if err != nil || len(wantBytes) == 0 {
+				t.Fatalf("cache Get = %q, %v", wantBytes, err)
+			}
+			if ref.Hash != media.HashBytes(wantBytes) || ref.Size != int64(len(wantBytes)) {
+				t.Fatalf("ref = %+v, bytes len %d", ref, len(wantBytes))
+			}
+			if tc.hits.Load() != 1 {
+				t.Fatalf("server hits = %d, want 1", tc.hits.Load())
+			}
+			// 同一来源再次下载命中缓存，不重复访问平台 mock。
+			again, err := inbound.Download(ctx, req)
+			if err != nil || again != ref {
+				t.Fatalf("cache hit = %+v, %v want %+v", again, err, ref)
+			}
+			if tc.hits.Load() != 1 {
+				t.Fatalf("cache hit re-downloaded: hits=%d", tc.hits.Load())
+			}
+			// 出站引用只保存 hash；上传器从缓存取字节并复用缓存结果。
+			eff := effect.Effect{
+				ID: "out-" + tc.name, DedupKey: "out-" + tc.name, ShardKey: "s", Action: effect.ActionSend,
+				Chat: event.Chat{ID: "c1", IsGroup: true},
+				Message: effect.Message{Segments: []event.Segment{{
+					Type: seg.Type, MediaHash: ref.Hash, MIME: ref.MIME, Size: ref.Size,
+				}}},
+			}
+			prepared, err := media.PrepareEffect(ctx, cache.Store, eff)
+			if err != nil {
+				t.Fatalf("PrepareEffect: %v", err)
+			}
+			if raw, err := jsonx.Marshal(prepared); err != nil || bytes.Contains(raw, wantBytes) {
+				t.Fatalf("effect serialization leaked media bytes or failed: %v", err)
+			}
+			uploaded = ""
+			id, err := uploader.Upload(ctx, tc.name+"-out", "account-2", transport.Media{Hash: ref.Hash})
+			if err != nil || id != "out-557" || uploaded == "" || !strings.HasPrefix(uploaded, ref.Hash+":") {
+				t.Fatalf("outbound upload = %q, %q, %v", id, uploaded, err)
+			}
+		})
 	}
 }
 

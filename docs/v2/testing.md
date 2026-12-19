@@ -188,7 +188,7 @@ CI 门禁落地（`.github/workflows/ci.yml`）：
 - **suite**：配置 Redis/etcd services，执行全量 `-race -shuffle=on -p 4` + coverage，并通过 `--require-services` 校验服务测试未跳过。
 - **fault**：重复执行 `./chaos/...`（`-count=5`）、#333 runtime trace 确定性重复（`-count=50`）与 #343 Redis outbox 公平调度重复（`-count=100`），保留测试 JSONL 与摘要。
 - **fuzz**：运行 `go test -run '^Fuzz'` seed corpus，并由 `scripts/fuzz-smoke.mjs` 对发现的 Go 原生 Fuzz 目标执行短时 fuzz；若当前没有 Fuzz 目标则记录 `status=no-targets`，明确表示“尚未配置”而非通过。
-- **benchmark**：执行 `go test -run '^$' -bench . -benchmem -count=1 ./...`，保留原始 `benchmarks.txt` 与机器可读 `benchmark-summary.json`；单次绝对值不作为正确性门禁，历史趋势比较由后续性能 Issue 细化。
+- **benchmark**：执行规范化负载：`go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./...`（隔离包执行、固定 CPU/时长/重复次数），保留原始 `benchmarks.txt`；`scripts/benchmark-summary.mjs` 生成 schema 2 `benchmark-summary.json`（含 package、完整 benchmark 名、commit、Go/OS/arch/CPU、benchtime/count、ns/op/B/op/allocs/op/MB/s 与每个 series 的 count/min/median/max，重名 benchmark 按 package 区分）。同时运行有界端到端负载 smoke（`go run ./cmd/remilia-bench --suite smoke --out nightly-artifacts/load-smoke.json`，覆盖单/多账号、高 chat 数、backlog/recovery、WAL/fileoutbox 持久化，Redis 场景在 `REDIS_URL` 未配置时显式记录 skipped）。job 下载同分支上一次成功 nightly 的 `nightly-benchmark-baseline` artifact，用 `scripts/benchmark-compare.mjs` 做噪声感知比较（默认 10% tolerance + baseline/current 最小-最大散布；标记 regression/improvement/noise/unchanged/new/removed），输出 `benchmark-comparison.json`/`.md` 并上传新 baseline；比较策略为 advisory trend gate（不因共享 runner 单次噪声硬失败，可使用 `--fail-on-regression` 显式启用失败门禁）。`--allow-missing-baseline` 处理首次无基线运行。同一 job 在有 `v1-archived` ref 时运行有界 v1/v2 parity smoke（`scripts/perf/run-parity.mjs --subset command,permission --benchtime 100ms --count 1`，创建并清理临时 detached worktree，输出 `parity-report.json`/`parity-summary.md` 及显式 N/A 项；ref 不可用时写 `parity-status.txt` 而非伪装通过）。
 - **report**：即使部分 job 失败也运行（`if: always()`），聚合各 job 状态、测试/覆盖/fuzz/benchmark 结果与失败频率基础数据，生成 `nightly-summary.json`。
 
 所有 nightly artifact（suite/fault/fuzz/benchmark/summary）保留 90 天，记录历史失败频率、失败场景与性能趋势，并作为 Release 与 Milestone 验收证据的一部分。
@@ -204,7 +204,7 @@ Release 前在 PR 门禁基础上额外执行（由 `release-framework.yml` / `r
 - 持久化恢复测试与数据迁移测试（importer/replay/WAL/chaos）。
 - 关键链路 E2E。
 - 高风险模块专项测试与测试有效性检查（有效性证据由 PR/Issue/Release 记录）。
-- 性能回归检查（捕获 benchmark 基线 artifact 并保留趋势比较记录）。
+- 性能回归检查（规范化 benchmark workload + `benchmark-summary.json` schema 2 元数据 + 下载最近 nightly baseline 的 `benchmark-compare.mjs` 相对中位数/噪声分类报告 `benchmark-comparison.json`/`.md`，并运行 `cmd/remilia-bench --suite smoke` 有界负载烟雾；Release 基线与证据 artifact 保留 90 天，详见 `docs/05-performance/README.md`）；`v1-archived` 可获取时还执行有界 v1/v2 parity smoke 并归档到 `release-artifacts/parity`（不可获取时显式记录跳过）。
 - 发布与回滚验证（updater 与 importer 回滚路径测试）。
 
 发布工作流先由 `scripts/check-release-ci.mjs` 校验被发布 tag 指向的提交存在成功的默认分支 push CI run 且全部必需 job 成功；publish 模式缺少/未完成即阻塞，dry-run 模式（合成 tag/API 不可用等）只告警并记录 `ci_verified=false`，不伪装成已验证。随后 `verify` job 在 Redis/etcd services 下执行上述清单，生成并校验 `release-evidence.json`（tag、commit、CI run URL、verification workflow URL、每个 checklist 项的 commands/artifacts/status），上传 `release-evidence-<tag>` artifact（保留 90 天）；发布步骤把 CI run、verification workflow 与证据 artifact 链接追加到 CHANGELOG 派生的 Release notes。脚本只检查流程/证据字段完整性，不判断测试断言是否正确。
@@ -326,4 +326,8 @@ Milestone 验收必须检查：
 - 本地环境未设置 `REDIS_URL` / `ETCD_ENDPOINTS` 时，Redis/etcd 相关测试会按约定跳过；CI 通过服务容器运行这些集成测试。评估覆盖率时必须区分“测试跳过”和“没有测试”。
 - 2026-12-18 的本地全量测试（不含 Redis/etcd 服务）语句覆盖率约为 71.5%，该数字只作为趋势参考，不是硬性门禁。
 - PR/Windows/覆盖率高风险分区/夜间测试/release verification 门禁已接线（#405）；测试内容本身的剩余缺口（故障/恢复覆盖、计时敏感测试、Fuzz 目标、benchmark/soak、测试有效性验证固化等）仍按 Issue 模板登记并以 [#408](https://github.com/KomeiDiSanXian/remilia/issues/408) 跟踪，以 #243 作为版本验收关联入口。
+- 2026-12-19 的本地负载/持久化/parity 复测结果与运行方式见
+  [`docs/05-performance/V2_LOAD_PERSISTENCE_2026-12.md`](../05-performance/V2_LOAD_PERSISTENCE_2026-12.md)；
+  其中 Redis 后端基准与 `cmd/remilia-bench` Redis 场景在本地未设置 `REDIS_URL`
+  时显式跳过，不计为通过，由 CI services 执行。
 - 新增或修改测试时，以本规范为准；发现失效或遗漏的验收证据时，应重新打开相关 Issue 或建立关联后续 Issue，并补充回归测试和专项证据。

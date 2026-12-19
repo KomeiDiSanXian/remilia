@@ -65,6 +65,8 @@ func main() {
 			os.Exit(runDLQCommand(os.Args[2:], os.Stdout, os.Stderr))
 		case "storage":
 			os.Exit(runStorageCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "media":
+			os.Exit(runMediaCommand(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	if err := run(); err != nil {
@@ -690,6 +692,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			Reload:                   reloader.Health,
 			MediaStats:               mediaStatsFunc(mediaCache),
 			MediaHealth:              mediaHealthFunc(mediaCache),
+			MediaKeyStatus:           mediaKeyStatusFunc(mediaCache, cfg),
 			EgressStats:              egressStatsFunc(egressDispatcher),
 			ConnectorStats:           connectorStatsFunc(mgr),
 			Extensions:               extensions,
@@ -899,6 +902,14 @@ func mediaHealthFunc(cache *media.Cache) func(context.Context) error {
 		return nil
 	}
 	return cache.Health
+}
+
+// mediaKeyStatusFunc 把媒体缓存 key 分布检查适配到 control.Config 的回调（#583）。
+func mediaKeyStatusFunc(cache *media.Cache, cfg *Config) func(context.Context) (media.KeyReport, error) {
+	if cache == nil || cfg == nil || !cfg.MediaEncryptionConfigured() {
+		return nil
+	}
+	return cache.KeyReport
 }
 
 // egressStatsFunc 把出口订阅统计适配成 control.Config 的回调；未启用时返回 nil。

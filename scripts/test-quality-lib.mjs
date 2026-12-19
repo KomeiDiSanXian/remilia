@@ -414,40 +414,94 @@ export function validateQualityEvidence({
 
 export function parseBenchmarkOutput(text) {
   const benchmarks = []
+  const warnings = []
+  let currentPackage = null
+  let currentCPU = null
+  let currentGoos = null
+  let currentGoarch = null
+  const packages = new Set()
+  const cpus = new Set()
   for (const rawLine of String(text ?? '').split(/\r?\n/)) {
     const line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('goos:')) {
+      currentGoos = line.slice('goos:'.length).trim()
+      continue
+    }
+    if (line.startsWith('goarch:')) {
+      currentGoarch = line.slice('goarch:'.length).trim()
+      continue
+    }
+    if (line.startsWith('pkg:')) {
+      currentPackage = line.slice('pkg:'.length).trim()
+      if (currentPackage) packages.add(currentPackage)
+      continue
+    }
+    if (line.startsWith('cpu:')) {
+      const model = line.slice('cpu:'.length).trim()
+      if (model) {
+        currentCPU = model
+        cpus.add(model)
+      }
+      continue
+    }
     if (!line.startsWith('Benchmark')) continue
     const fields = line.split(/\s+/)
     const rawName = fields[0]
     if (!/^Benchmark/.test(rawName)) continue
+    if (fields.length < 3) {
+      warnings.push(`malformed benchmark line: ${line}`)
+      continue
+    }
     const match = /^(Benchmark.*?)-(\d+)$/.exec(rawName)
     const entry = {
       name: match ? match[1] : rawName,
+      fullName: rawName,
       suffix: match ? Number(match[2]) : null,
+      package: currentPackage,
+      cpu: currentCPU,
+      goos: currentGoos,
+      goarch: currentGoarch,
       iterations: null,
       nsPerOp: null,
       bytesPerOp: null,
       allocsPerOp: null,
       mbPerSec: null,
+      extras: {},
     }
-    for (let index = 1; index < fields.length - 1; index++) {
+    let index = 1
+    if (/^\d+$/.test(fields[index] ?? '')) {
+      entry.iterations = Number(fields[index])
+      index += 1
+    }
+    const startIndex = index
+    for (let index = startIndex; index < fields.length - 1; index++) {
       const value = Number(fields[index])
-      if (!Number.isFinite(value)) continue
       const unit = fields[index + 1]
+      if (!Number.isFinite(value)) continue
+      if (!/^[A-Za-z][A-Za-z0-9/_-]*$/.test(unit)) continue
       if (unit === 'ns/op') entry.nsPerOp = value
       else if (unit === 'B/op') entry.bytesPerOp = value
       else if (unit === 'allocs/op') entry.allocsPerOp = value
       else if (unit === 'MB/s') entry.mbPerSec = value
+      else entry.extras[unit] = value
     }
-    if (entry.nsPerOp === null && entry.mbPerSec === null) continue
-    // 迭代次数是基准输出的第一个纯数字字段；若存在耗时/吞吐，则它一定在之前。
-    const iterationIndex = fields.findIndex((field, index) => index > 0 && /^\d+$/.test(field))
-    if (iterationIndex > 0) entry.iterations = Number(fields[iterationIndex])
+    if (entry.iterations === null || (entry.nsPerOp === null && entry.mbPerSec === null)) {
+      warnings.push(`benchmark line missing required metrics: ${line}`)
+      continue
+    }
     benchmarks.push(entry)
   }
   return {
     count: benchmarks.length,
     benchmarks,
+    metadata: {
+      goos: currentGoos,
+      goarch: currentGoarch,
+      cpus: [...cpus].sort(),
+      packages: [...packages].sort(),
+    },
+    warnings,
   }
 }
 

@@ -151,7 +151,7 @@ func TestSchedulerAccountFailoverFencesStaleOwner(t *testing.T) {
 	// A 分区并越过租约；manager 自围栏后 B 以 epoch=2 接管。
 	base.setPartitioned("A", true)
 	base.advance(2 * time.Minute)
-	waitRuntimeCond(t, "A self-fenced", func() bool { return len(mgrA.Accounts()) == 0 })
+	waitRuntimeCond(t, "A self-fenced", func() bool { return len(mgrA.Accounts()) == 0 && !nrA.fence.Owned() })
 	if nrA.fence.Owned() {
 		t.Fatal("A fence still owned after lease loss")
 	}

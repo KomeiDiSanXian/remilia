@@ -34,6 +34,9 @@ func TestMediaMetrics(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("metrics = %d %s", status, body)
 	}
+	if strings.Contains(body, "remilia_v2_media_old_key_objects") {
+		t.Fatalf("media old-key metric emitted without MediaKeyStatus callback:\n%s", body)
+	}
 	for _, want := range []string{
 		`remilia_v2_media_cache_bytes{node="node-a"} 4096`,
 		`remilia_v2_media_cache_entries{node="node-a"} 3`,
@@ -54,6 +57,32 @@ func TestMediaMetrics(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)
 		}
+	}
+}
+
+// TestMediaOldKeyObjectsMetric583 验证媒体 at-rest 旧 key 对象数量指标（#583）。
+func TestMediaOldKeyObjectsMetric583(t *testing.T) {
+	cfg := Config{
+		Node: "node-a",
+		Addr: "127.0.0.1:0",
+		Accounts: func() []runtime.AccountStatus {
+			return nil
+		},
+		MediaStats: func() media.Stats { return media.Stats{Entries: 3, Backend: "local"} },
+		MediaKeyStatus: func(context.Context) (media.KeyReport, error) {
+			return media.KeyReport{Backend: "local", ActiveKeyID: "k2", OldKeyObjects: 2, LegacyFormat: 1}, nil
+		},
+	}
+	_, base := startServer(t, cfg)
+	status, body := get(t, base+"/metrics", "")
+	if status != 200 {
+		t.Fatalf("metrics = %d %s", status, body)
+	}
+	if !strings.Contains(body, `remilia_v2_media_old_key_objects{node="node-a"} 2`) {
+		t.Fatalf("metrics missing old-key gauge:\n%s", body)
+	}
+	if strings.Contains(body, "k2") {
+		t.Fatalf("metrics leaked key id/secret text:\n%s", body)
 	}
 }
 

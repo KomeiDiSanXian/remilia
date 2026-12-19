@@ -261,22 +261,54 @@ test('check-test-quality CLI writes summary and fails on skipped service tests',
   assert.equal(summary.coverage.percent, 46.67)
 })
 
-test('parseBenchmarkOutput extracts workload metrics', () => {
+test('parseBenchmarkOutput extracts workload metrics, package and extras', () => {
   const parsed = parseBenchmarkOutput(
     [
       'goos: linux',
+      'goarch: amd64',
+      'pkg: github.com/KomeiDiSanXian/remilia/v2/state/filestore',
+      'cpu: Test CPU Model',
       'BenchmarkParityRegister-8         1000000              1234 ns/op             512 B/op         7 allocs/op',
       'BenchmarkThroughput-4           1       1000     1000.00 MB/s',
+      'BenchmarkWALCommitDrain/backlog=100-8    20    4528842 ns/op    14865200 p99-ns    81.00 pending',
+      'pkg: github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore',
+      'cpu: Test CPU Model',
+      'BenchmarkParityStore/Put/10-8    1000    65000 ns/op',
     ].join('\n'),
   )
-  assert.equal(parsed.count, 2)
+  assert.equal(parsed.count, 4)
   assert.equal(parsed.benchmarks[0].name, 'BenchmarkParityRegister')
+  assert.equal(parsed.benchmarks[0].fullName, 'BenchmarkParityRegister-8')
+  assert.equal(parsed.benchmarks[0].package, 'github.com/KomeiDiSanXian/remilia/v2/state/filestore')
+  assert.equal(parsed.benchmarks[0].cpu, 'Test CPU Model')
   assert.equal(parsed.benchmarks[0].suffix, 8)
   assert.equal(parsed.benchmarks[0].iterations, 1000000)
   assert.equal(parsed.benchmarks[0].nsPerOp, 1234)
   assert.equal(parsed.benchmarks[0].bytesPerOp, 512)
   assert.equal(parsed.benchmarks[0].allocsPerOp, 7)
   assert.equal(parsed.benchmarks[1].mbPerSec, 1000)
+  assert.equal(parsed.benchmarks[2].extras['p99-ns'], 14865200)
+  assert.equal(parsed.benchmarks[2].extras.pending, 81)
+  assert.equal(parsed.benchmarks[2].extras['ns/op'], undefined)
+  assert.equal(parsed.benchmarks[3].package, 'github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore')
+  assert.deepEqual(parsed.metadata.packages, [
+    'github.com/KomeiDiSanXian/remilia/v2/state/filestore',
+    'github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore',
+  ])
+  assert.deepEqual(parsed.metadata.cpus, ['Test CPU Model'])
+  assert.equal(parsed.metadata.goos, 'linux')
+  assert.equal(parsed.metadata.goarch, 'amd64')
+  assert.deepEqual(parsed.warnings, [])
+})
+
+test('parseBenchmarkOutput reports malformed lines without crashing', () => {
+  const parsed = parseBenchmarkOutput(
+    ['BenchmarkEmpty', 'BenchmarkNoMetrics-8 100 PASS', 'BenchmarkGood-8 10 20 ns/op'].join('\n'),
+  )
+  assert.equal(parsed.count, 1)
+  assert.equal(parsed.warnings.length, 2)
+  assert.match(parsed.warnings[0], /malformed benchmark line/)
+  assert.match(parsed.warnings[1], /missing required metrics/)
 })
 
 test('discoverFuzzTargets finds native fuzz functions and package paths', () => {

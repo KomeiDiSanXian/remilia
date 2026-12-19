@@ -1873,6 +1873,20 @@ func (a *Adapter) doJSON(ctx context.Context, token, method, path string, payloa
 	return raw, nil
 }
 
+type qqHTTPStatusError struct {
+	status int
+	body   string
+}
+
+func (e *qqHTTPStatusError) Error() string {
+	if e.body != "" {
+		return fmt.Sprintf("qq: token HTTP status %d: %s", e.status, e.body)
+	}
+	return fmt.Sprintf("qq: token HTTP status %d", e.status)
+}
+
+func (e *qqHTTPStatusError) HTTPStatus() int { return e.status }
+
 func (a *Adapter) accessToken(ctx context.Context) (string, error) {
 	a.tokenMu.Lock()
 	if a.token != "" && time.Now().Before(a.tokenExpiry) {
@@ -1896,6 +1910,9 @@ func (a *Adapter) accessToken(ctx context.Context) (string, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", err
+	}
+	if resp.StatusCode >= 300 {
+		return "", &qqHTTPStatusError{status: resp.StatusCode, body: strings.TrimSpace(string(raw))}
 	}
 	var out struct {
 		AccessToken string           `json:"access_token"`
@@ -2069,6 +2086,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		Actions:          transport.CapSend | transport.CapDelete | transport.CapReact,
 		MaxTextBytes:     maxMarkdownBytes,
 		MaxMediaBytes:    maxMediaBytes,
+		MediaDownload:    true,
 		MediaUpload:      true,
 		Markdown:         true,
 		ARK:              true,

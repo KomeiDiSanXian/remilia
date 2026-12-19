@@ -1854,7 +1854,28 @@ func TestMediaDownloadConformance(t *testing.T) {
 					}
 					ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 					defer cancel()
+					if f.Context != nil {
+						var cleanup func()
+						ctx, cleanup = f.Context(ctx)
+						if cleanup != nil {
+							defer cleanup()
+						}
+					}
 					result, err := downloader.DownloadInboundMedia(ctx, f.Request(serverURL))
+					if f.WantErr != nil {
+						if err == nil {
+							t.Fatalf("DownloadInboundMedia succeeded, want errors.Is(err, %v)", f.WantErr)
+						}
+						if !errors.Is(err, f.WantErr) {
+							t.Fatalf("DownloadInboundMedia err = %v, want errors.Is(err, %v)", err, f.WantErr)
+						}
+						for _, secret := range f.Forbid {
+							if secret != "" && strings.Contains(err.Error(), secret) {
+								t.Fatalf("DownloadInboundMedia error leaked sensitive text %q: %v", secret, err)
+							}
+						}
+						return
+					}
 					if err != nil {
 						t.Fatalf("DownloadInboundMedia: %v", err)
 					}

@@ -166,7 +166,7 @@ CI 全绿只是其中一项条件，不是 Milestone 的充分条件。跨模块
 - `.github/workflows/issue-closure.yml` 调用 `scripts/check-issue-closure.mjs` 在 Bug Issue 被关闭（`issues: [closed]`）时检查：Issue 必须有 Scope / Acceptance Criteria / Verification Plan、验收项全部勾选，且仓库测试文件引用该 Issue 编号或 Issue 命名的 `Test...` 函数（或 Issue 中保留显式 `Exception: <reason>`）。不合规的关闭会被自动 reopen 并留言说明缺失证据。
 - 自动化可以检查模板字段、Issue 关联、验收映射和证据勾选等流程完整性，但不能用正则表达式或脚本判断测试是否真实验证了业务行为、是否覆盖异常/恢复路径、是否具有确定性或是否能抓住错误实现；这些由代码审查、专项验证和变异/故障注入证据负责。不得通过削弱断言、扩大超时或跳过测试使自动化变绿。
 - `.github/workflows/ci.yml` 的覆盖率高风险分区摘要与 `--require-services` 服务测试跳过检查、`.github/workflows/nightly-tests.yml` 的 nightly 历史 artifact 汇总、`scripts/check-release-ci.mjs` 的 tagged-commit CI 门禁校验与 `release-verify.yml` 的 checklist/证据 manifest 均只检查流程与证据完整性（必需 job/checklist 项/artifact 文件/命令记录是否存在，服务测试是否被跳过），不解析测试源码或用正则判断测试断言是否正确；测试正确性仍由代码审查、专项验证和变异/故障注入证据负责。
-- 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`、`node --test scripts/issue-closure.test.mjs`、`node --test scripts/test-quality.test.mjs`、`node --test scripts/release-evidence.test.mjs`、`node --test scripts/nightly.test.mjs`、`node --test scripts/workflow-gates.test.mjs`；发布前可用 `node scripts/check-release-evidence.mjs --manifest ... --require-ci` 校验本地证据 manifest。
+- 本地运行脚本测试：`node --test scripts/pr-governance.test.mjs`、`node --test scripts/issue-closure.test.mjs`、`node --test scripts/test-quality.test.mjs`、`node --test scripts/benchmark-compare.test.mjs`、`node --test scripts/perf/parity.test.mjs`、`node --test scripts/release-evidence.test.mjs`、`node --test scripts/nightly.test.mjs`、`node --test scripts/workflow-gates.test.mjs`；发布前可用 `node scripts/check-release-evidence.mjs --manifest ... --require-ci` 校验本地证据 manifest。
 - 自动化只能检查流程完整性，不能自动证明业务行为正确；不能把模板中存在 Checklist 视为验收完成。代码审查、人工复核证据和 Milestone 人工验收仍不可替代。
 
 ## 7. 相关文档

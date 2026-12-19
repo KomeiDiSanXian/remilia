@@ -161,6 +161,7 @@ egress:
 | admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等，active 行字节不变）；`MigrateFileAuditLogWithOptions` 支持 dry-run 统计，`VerifyMigratedFileAuditLog` 用 active-only keyring 验证。加密行按 JSON 顶层结构（`remilia_encrypted` 整数 schema + `sealed`）识别，不因明文字段含同名子串误判；明文审计文件中的伪加密/损坏行按损坏行跳过并记录日志，加密审计模式下 authentic 密文包装的解密/密钥错误保持类型化错误（#564） |
 | 备份记录 | `encrypt_backups` | `app.CreateStateBackup(ctx,cfg,account,namespaces)` / `RestoreStateBackup`、`secret/backup.Encode/Decode`；记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取；`secret/backup.MigrateFile` 与 `backup.ReencryptFile` 流式/原子重加密到 active key 并做 active-only 验证 |
 | 插件状态 | 继承 `pctx.State`（账号状态已包装） | 插件无需改动；UUID/状态读写语义保持不变 |
+| 媒体缓存 | `media.encryption` / `media.encrypt_key`（#583） | 独立 keyring 与 `RMEDIAC1`/`RMEDIAC2` 格式：local/object 对象按头部 key id 解密，`remilia media rekey` 迁移旧 key/明文对象；doctor/metrics 报告 `old_key_objects`，详见 [MEDIA_CACHE.md](MEDIA_CACHE.md) 第 7 节 |
 
 `state/encrypted` 语义：
 

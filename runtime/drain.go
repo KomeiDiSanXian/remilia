@@ -205,6 +205,11 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	if err := waitGroup(ctx, &r.dispatchWG); err != nil {
 		return r.drainIncomplete(ctx, res, DrainStageDispatch, err, started)
 	}
+	// #638：dispatch 队列中的事件可能因目标 chat 队列满而进入 admission waiter；
+	// 必须等它们真正交给 chat 队列后才能进入 chats 阶段。
+	if err := waitGroup(ctx, &r.admissionWG); err != nil {
+		return r.drainIncomplete(ctx, res, DrainStageDispatch, err, started)
+	}
 
 	// 3. 等待所有 chat 队列与在途 handler 完成（有界于 ctx）。
 	if chats != nil {

@@ -122,6 +122,7 @@ nav:
       - 44 — 适配器能力矩阵（生成）: notes/44-capability-matrix.md
   - 性能:
       - 性能文档索引: 05-performance/README.md
+      - 负载与持久化基准（2026-12）: 05-performance/V2_LOAD_PERSISTENCE_2026-12.md
       - post-#244 引擎复测: 05-performance/POST_244_ENGINE_2026-12.md
       - FSM 会话缓存与 state 复测: 05-performance/FSM_STATE_2026-12.md
       - v1/v2 性能对照（pre-#244）: 05-performance/V1_V2_PARITY_2026-12.md

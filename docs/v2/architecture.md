@@ -54,7 +54,8 @@ dispatchLoop ──▶ dispatchOne
   │ Codec.Decode → event.Event（补 Seq/DedupKey/TraceID）
   │ Dedup.Claim（receipt + epoch，fencing）
   │ 若 KindInteraction 且适配器实现 InteractionAcker：先执行平台 ACK（默认 2s 超时）
-  │ qos.ClassOf（interactive/bulk）→ ChatRunnerSet.SubmitWaitClass
+  │ qos.ClassOf（interactive/bulk）
+  │ 非阻塞 SubmitClass 快速路径；满队列时进入 per-chat admission FIFO（#638）
   │ 事件成功交给 chat actor 后：egress PublishEvent（非阻塞）
   ▼
 ChatRunnerSet（同 chat 严格串行；不同 chat 并行；interactive/bulk 加权队列与批量上限）
@@ -77,14 +78,14 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 ```
 
 - `Spool.Commit` 表示事件已处理、效果已进入 outbox（或已发送），不是“平台已收到”。
-- 同 chat 串行由 `ChatRunnerSet` 保证；不同 chat 可并行。interactive/bulk 调度与 `dispatch_batch`/`max_batch` 限制避免慢消费者/大积压饿死其他 chat/shard。
+- 同 chat 串行由 `ChatRunnerSet` 保证；不同 chat 可并行。interactive/bulk 调度与 `dispatch_batch`/`max_batch` 限制避免慢消费者/大积压饿死其他 chat/shard。某个 chat 队列满时由 Runtime 的 per-chat admission waiter 等待空位，共享 dispatchLoop 与其他 chat 继续前进（#638，见 [QOS §4.4](../04-operations/QOS.md)）；`ChatRunnerSet.Pending`/`WaitIdle` 使用 O(1) 计数器而非扫描 active chat（#639）。
 - 事件是 at-least-once：崩溃窗口可能重放；`DedupKey` 是最终去重依据。`Effect.DedupKey = Event.DedupKey + handlerID + ordinal`。
 - 交互按钮：`interaction.Router` 按 token 校验会话/用户/TTL、CAS 单次消费并调用 handler；`builtin/interactions` 提供账号级 `KindInteraction` matcher；`OnInteraction`/`OnInteractionChoice` 注册回调，`AwaitChoice`/`ApplyTextChoice` 与 FSM 协作；平台 ACK 在 engine 之前执行。
 
 ## 3. QoS、媒体与出站订阅
 
 - **QoS（#241）**：账号入口令牌桶/日配额在 `spool.Append` 前检查；`over_quota: wait` 阻塞反压、`reject` 返回 `qos.ErrQuotaExceeded`（HTTP 入口 503）。账号内部，Redis outbox shard 使用 SWRR 加权调度（`qos.weights`、`max_batch`、`shard_idle_ttl`），chat 队列按 interactive:bulk（默认 4:1，`dispatch_batch`）调度。相关指标：`remilia_v2_account_*`、outbox/spool 积压、queue age。
-- **媒体缓存（#238）**：`media.dir` 非空时启用。对象按 sha256 存于 `<dir>/ab/cd/<hash>`，索引/上传缓存原子写入，LRU/TTL/容量/条目上限与后台 GC；`encrypt_key` 可选 AES-GCM。`Runtime.Emit` 对发送效果调用 `media.PrepareEffect`，把本地媒体写入缓存并补 `MediaHash`，effect/outbox 只保存 hash/URL/路径，不写媒体字节。`media.Uploader` 复用 `(platform, account, hash)` 上传缓存；Satori/WeChat 适配器自动注入；缓存失败不阻断发送。
+- **媒体缓存（#238/#432/#557/#583）**：`media.dir` 非空或 `media.backend: object` 时启用。对象按 sha256 存于 `<dir>/ab/cd/<hash>`（或共享对象记录），索引/上传缓存原子写入，LRU/TTL/容量/条目上限与后台 GC；静态加密支持历史 `encrypt_key`（`RMEDIAC1`）与 `media.encryption` 多 key（`RMEDIAC2` key id 头），`remilia media rekey` 迁移旧 key/明文对象，doctor/metrics 报告 `old_key_objects`。入站媒体经 `transport.MediaDownloader`（Discord/OneBot/Milky/QQ 官方/Telegram/Satori/企业微信）下载/解密后由 `media.InboundDownloader` 内容寻址缓存；`Runtime.Emit` 对发送效果调用 `media.PrepareEffect`，把本地媒体写入缓存并补 `MediaHash`，effect/outbox 只保存 hash/URL/路径，不写媒体字节。`media.Uploader` 复用 `(platform, account, hash)` 上传缓存；Satori/WeChat 适配器自动注入；缓存失败不阻断发送。
 - **egress（#237）**：默认关闭；启用后 `PublishEvent` 在事件成功提交给 chat actor 后、`PublishEffect` 在平台发送成功后调用。每个订阅有独立有界队列（`queue_size`、`workers`、`drop_policy`），发布非阻塞 best-effort；投递按 `retry` 指数退避，失败/不可重试/关闭时写 JSONL DLQ（`dlq_dir`）或可选 Redis Stream；HMAC + timestamp 签名与 `secret_previous` 轮换；`Envelope` schema=1 并剥离平台扩展与媒体字节；egress 故障不影响 ingress/发送。
 
 ## 4. HA、租约与 drain/placement
