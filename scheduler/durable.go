@@ -441,6 +441,7 @@ func (s *Scheduler) persistJobLocked(j *job, runOwner string, runEpoch uint64) e
 		}
 		if ok {
 			j.persistedRaw = raw
+			j.reactivated = false
 			s.afterPersistLocked()
 			return nil
 		}
@@ -468,6 +469,7 @@ func (s *Scheduler) persistJobLocked(j *job, runOwner string, runEpoch uint64) e
 					}
 					if ok {
 						j.persistedRaw = raw
+						j.reactivated = false
 						s.afterPersistLocked()
 						return nil
 					}
@@ -486,6 +488,7 @@ func (s *Scheduler) persistJobLocked(j *job, runOwner string, runEpoch uint64) e
 			return fmt.Errorf("%w: job %s create raced", ErrStaleOwner, j.name)
 		}
 		j.persistedRaw = raw
+		j.reactivated = false
 		s.afterPersistLocked()
 		return nil
 	}
@@ -505,6 +508,7 @@ func (s *Scheduler) persistJobLocked(j *job, runOwner string, runEpoch uint64) e
 		return fmt.Errorf("%w: job %s persists conflicted", ErrStaleOwner, j.name)
 	}
 	j.persistedRaw = raw
+	j.reactivated = false
 	s.afterPersistLocked()
 	return nil
 }
@@ -528,6 +532,7 @@ func (s *Scheduler) isStaleAgainst(cur persistedSchedulerJob, runOwner string, r
 
 func (s *Scheduler) applyPersistedLocked(j *job, rec persistedSchedulerJob, raw []byte) {
 	j.persistedRaw = append([]byte(nil), raw...)
+	j.reactivated = false
 	if rec.Canceled || rec.Removed {
 		j.canceled = rec.Canceled
 		j.removed = rec.Removed
@@ -547,6 +552,28 @@ func (s *Scheduler) applyPersistedLocked(j *job, rec persistedSchedulerJob, raw 
 			}
 		}
 	}
+	s.applyPersistedStateLocked(j, rec)
+}
+
+// applyPersistedRegistrationLocked 在重新注册同名任务时合并持久记录。
+//
+// 持久记录处于 canceled/removed 终态时，重新注册代表新的激活意图：
+// 清除终态并按当前定义使用新的 Next（不继承旧终态记录的过期 Next）；历史/
+// 计数保留用于可观测性。显式取消在未重新注册时仍由 applyPersistedLocked
+// 保持终态，不会因重启自动复活。
+func (s *Scheduler) applyPersistedRegistrationLocked(j *job, rec persistedSchedulerJob, raw []byte) {
+	if rec.Canceled || rec.Removed {
+		j.persistedRaw = append([]byte(nil), raw...)
+		j.removed = false
+		j.canceled = false
+		j.reactivated = true
+		s.applyPersistedStateLocked(j, rec)
+		return
+	}
+	s.applyPersistedLocked(j, rec, raw)
+}
+
+func (s *Scheduler) applyPersistedStateLocked(j *job, rec persistedSchedulerJob) {
 	j.hasRun = rec.HasRun
 	j.lastSuccess = rec.LastSuccess
 	j.lastStart = rec.LastStart
@@ -799,6 +826,11 @@ func (s *Scheduler) persistRegistrationLocked(j *job, existed bool) error {
 	if decErr != nil {
 		return nil
 	}
+	if cur.Canceled || cur.Removed {
+		// 并发创建/取消竞争下仍按重新注册意图激活本地任务，待取得所有权后补写。
+		s.applyPersistedRegistrationLocked(j, cur, curRaw)
+		return nil
+	}
 	s.applyPersistedLocked(j, cur, curRaw)
 	return nil
 }
@@ -835,6 +867,16 @@ func (s *Scheduler) resyncPersistedLocked() {
 		if existing == nil {
 			if j := s.jobFromPersistedLocked(rec, item.Value); j != nil {
 				s.jobs = append(s.jobs, j)
+			}
+			continue
+		}
+		if existing.reactivated && (rec.Canceled || rec.Removed) {
+			// 重新注册已把本地任务激活；共享记录仍是旧终态时不要把终态覆盖回来，
+			// 所有权已可用则立即补写 active 记录。
+			if owned, _, _ := s.ownedNow(); owned {
+				if err := s.persistJobLocked(existing, "", 0); err != nil {
+					s.reportPersistError(err)
+				}
 			}
 			continue
 		}

@@ -339,7 +339,7 @@ func (b Bound) Validated() bool
 |---|---|
 | `Every(name, interval, fn) error` | 固定间隔任务 |
 | `After(name, delay, fn) error` | 一次性延迟任务 |
-| `Remove(name)` / `RemoveByPrefix(prefix)` | 删除 |
+| `Remove(name)` / `RemoveByPrefix(prefix)` | 删除；持久化模式写入 canceled/removed 终态，同名重新注册会清除终态并恢复调度 |
 | `RunNow(ctx, name) error` | 立即执行 |
 | `RunDue(ctx) error` | 同步执行全部到期任务并等待完成（按注册顺序；确定性回放/测试使用，#441） |
 | `NextDue() (time.Time, bool)` | 下一个待执行计划时间（确定性回放按虚拟时间推进，#441） |

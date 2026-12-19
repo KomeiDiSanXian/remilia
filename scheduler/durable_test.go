@@ -186,7 +186,8 @@ func TestSchedulerDurablePersistenceParity(t *testing.T) {
 			t.Fatalf("%s persisted cancellation = %+v, ok=%v", env.name, canceled, ok)
 		}
 
-		// 重启并重新注册：计数/历史/取消状态保留。
+		// 重启并重新注册：计数/历史保留；显式取消在未重新注册时持久保持，
+		// 同名重新注册后清除终态并激活（#532）。
 		s2 := New(
 			WithClock(clk.Now),
 			WithState(env.reopen()),
@@ -217,16 +218,438 @@ func TestSchedulerDurablePersistenceParity(t *testing.T) {
 		if len(history) != 3 {
 			t.Fatalf("%s history after restart = %d, want bounded 3", env.name, len(history))
 		}
-		if err := s2.Every("to-cancel", time.Hour, func(context.Context) error { return nil }); err != nil {
+		var canceledRan atomic.Int32
+		if err := s2.Every("to-cancel", time.Hour, func(context.Context) error {
+			canceledRan.Add(1)
+			return nil
+		}); err != nil {
 			t.Fatalf("%s re-register canceled: %v", env.name, err)
 		}
-		if st, ok := s2.Status("to-cancel"); !ok || !st.Canceled {
-			t.Fatalf("%s cancellation not persisted: %+v ok=%v", env.name, st, ok)
+		if st, ok := s2.Status("to-cancel"); !ok || st.Canceled || st.Removed {
+			t.Fatalf("%s re-registered cancellation not cleared: %+v ok=%v", env.name, st, ok)
 		}
-		if err := s2.RunNow(context.Background(), "to-cancel"); !errors.Is(err, ErrJobNotFound) {
-			t.Fatalf("%s RunNow canceled = %v, want ErrJobNotFound", env.name, err)
+		if err := s2.RunNow(context.Background(), "to-cancel"); err != nil {
+			t.Fatalf("%s RunNow re-registered canceled: %v", env.name, err)
+		}
+		if canceledRan.Load() != 1 {
+			t.Fatalf("%s re-registered canceled runs = %d, want 1", env.name, canceledRan.Load())
+		}
+		reopened := New(WithClock(clk.Now), WithState(env.reopen()))
+		if st, ok := reopened.Status("to-cancel"); !ok || st.Canceled || st.Removed || st.Runs != 1 {
+			t.Fatalf("%s reactivated record not persisted: %+v ok=%v", env.name, st, ok)
 		}
 	})
+}
+
+// #532 回归：durable scheduler 上 Remove/RemoveByPrefix 后同名重新注册必须
+// 清除 canceled/removed 终态并恢复为可触发任务（同实例和新实例均成立）。
+func TestSchedulerDurableRemoveReregisterSameInstanceAndRestartParity(t *testing.T) {
+	forEachSchedulerBackend(t, func(t *testing.T, env *durableStoreEnv) {
+		now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+		clk := newFakeClock(now)
+		own := newTestOwnership("node-a", 1, true)
+		s := New(WithClock(clk.Now), WithState(env.store), WithOwnership(own), WithMissedPolicy(MissedSkip))
+		const name = "workflow/r1/timer"
+		var runs atomic.Int32
+		fn := func(context.Context) error {
+			runs.Add(1)
+			return nil
+		}
+		if err := s.AddCron(name, "* * * * *", fn); err != nil {
+			t.Fatalf("%s AddCron: %v", env.name, err)
+		}
+		clk.Set(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC))
+		if err := s.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s first RunDue: %v", env.name, err)
+		}
+		if runs.Load() != 1 {
+			t.Fatalf("%s initial runs = %d, want 1", env.name, runs.Load())
+		}
+		// 模拟 workflow syncTimers / 插件卸载使用的 transient RemoveByPrefix。
+		s.RemoveByPrefix("workflow/")
+		if st, ok := s.Status(name); !ok || !st.Canceled || !st.Removed {
+			t.Fatalf("%s removed status = %+v, ok=%v", env.name, st, ok)
+		}
+		if jobs := s.Jobs(); len(jobs) != 0 {
+			t.Fatalf("%s Jobs after RemoveByPrefix = %v", env.name, jobs)
+		}
+		clk.Set(time.Date(2026, 1, 1, 0, 2, 5, 0, time.UTC))
+		if err := s.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s RunDue while removed: %v", env.name, err)
+		}
+		if runs.Load() != 1 {
+			t.Fatalf("%s removed job fired: runs=%d", env.name, runs.Load())
+		}
+
+		// 同一实例内同名重新注册：返回 nil 时必须真正激活并按新 Next 触发。
+		if err := s.AddCron(name, "* * * * *", fn); err != nil {
+			t.Fatalf("%s re-register same instance: %v", env.name, err)
+		}
+		if st, ok := s.Status(name); !ok || st.Canceled || st.Removed {
+			t.Fatalf("%s same-instance re-register status = %+v, ok=%v", env.name, st, ok)
+		}
+		if jobs := s.Jobs(); len(jobs) != 1 || jobs[0] != name {
+			t.Fatalf("%s Jobs after same-instance re-register = %v", env.name, jobs)
+		}
+		if next, ok := s.Next(name); !ok || !next.Equal(time.Date(2026, 1, 1, 0, 3, 0, 0, time.UTC)) {
+			t.Fatalf("%s same-instance next = %s, ok=%v, want 00:03", env.name, next, ok)
+		}
+		clk.Set(time.Date(2026, 1, 1, 0, 3, 5, 0, time.UTC))
+		if err := s.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s RunDue after same-instance re-register: %v", env.name, err)
+		}
+		if runs.Load() != 2 {
+			t.Fatalf("%s runs after same-instance re-register = %d, want 2", env.name, runs.Load())
+		}
+
+		// 移除后新 scheduler 启动并重新注册：持久终态必须被清除且任务可触发。
+		s.Remove(name)
+		s2 := New(
+			WithClock(clk.Now),
+			WithState(env.reopen()),
+			WithOwnership(newTestOwnership("node-a", 1, true)),
+			WithMissedPolicy(MissedSkip),
+		)
+		var restartedRuns atomic.Int32
+		if err := s2.AddCron(name, "* * * * *", func(context.Context) error {
+			restartedRuns.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s re-register after restart: %v", env.name, err)
+		}
+		if st, ok := s2.Status(name); !ok || st.Canceled || st.Removed {
+			t.Fatalf("%s restart re-register status = %+v, ok=%v", env.name, st, ok)
+		}
+		if jobs := s2.Jobs(); len(jobs) != 1 || jobs[0] != name {
+			t.Fatalf("%s restart Jobs = %v", env.name, jobs)
+		}
+		if next, ok := s2.Next(name); !ok || !next.Equal(time.Date(2026, 1, 1, 0, 4, 0, 0, time.UTC)) {
+			t.Fatalf("%s restart next = %s, ok=%v, want 00:04", env.name, next, ok)
+		}
+		clk.Set(time.Date(2026, 1, 1, 0, 4, 5, 0, time.UTC))
+		if err := s2.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s restart RunDue: %v", env.name, err)
+		}
+		if restartedRuns.Load() != 1 {
+			t.Fatalf("%s restart runs = %d, want 1", env.name, restartedRuns.Load())
+		}
+		reopened := New(WithClock(clk.Now), WithState(env.reopen()))
+		if st, ok := reopened.Status(name); !ok || st.Canceled || st.Removed || st.Runs != 3 {
+			t.Fatalf("%s persisted reactivated status = %+v, ok=%v", env.name, st, ok)
+		}
+	})
+}
+
+// #532 边界：重新注册使用新 schedule/interval/delay 时必须按当前定义计算
+// Next，不得沿用终态记录里的旧 Next；已完成一次性任务重新注册需重新计时。
+func TestSchedulerDurableReregisterUsesNewDefinitionParity(t *testing.T) {
+	forEachSchedulerBackend(t, func(t *testing.T, env *durableStoreEnv) {
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		clk := newFakeClock(now)
+		own := newTestOwnership("node-a", 1, true)
+		s := New(WithClock(clk.Now), WithState(env.store), WithOwnership(own), WithMissedPolicy(MissedSkip))
+		fn := func(context.Context) error { return nil }
+		if err := s.Every("interval", time.Hour, fn); err != nil {
+			t.Fatalf("%s Every: %v", env.name, err)
+		}
+		if err := s.AddCron("cron", "* * * * *", fn); err != nil {
+			t.Fatalf("%s AddCron: %v", env.name, err)
+		}
+		if err := s.After("once", time.Hour, fn); err != nil {
+			t.Fatalf("%s After: %v", env.name, err)
+		}
+		s.Remove("interval")
+		s.Remove("cron")
+		s.Remove("once")
+		clk.Set(time.Date(2026, 1, 1, 0, 6, 0, 0, time.UTC))
+		if err := s.Every("interval", 10*time.Minute, fn); err != nil {
+			t.Fatalf("%s re-register interval: %v", env.name, err)
+		}
+		if next, ok := s.Next("interval"); !ok || !next.Equal(time.Date(2026, 1, 1, 0, 16, 0, 0, time.UTC)) {
+			t.Fatalf("%s interval next = %s ok=%v, want 00:16", env.name, next, ok)
+		}
+		if err := s.AddCron("cron", "*/5 * * * *", fn); err != nil {
+			t.Fatalf("%s re-register cron: %v", env.name, err)
+		}
+		if next, ok := s.Next("cron"); !ok || !next.Equal(time.Date(2026, 1, 1, 0, 10, 0, 0, time.UTC)) {
+			t.Fatalf("%s cron next = %s ok=%v, want 00:10", env.name, next, ok)
+		}
+		if err := s.After("once", 2*time.Minute, fn); err != nil {
+			t.Fatalf("%s re-register once: %v", env.name, err)
+		}
+		if next, ok := s.Next("once"); !ok || !next.Equal(time.Date(2026, 1, 1, 0, 8, 0, 0, time.UTC)) {
+			t.Fatalf("%s once next = %s ok=%v, want 00:08", env.name, next, ok)
+		}
+	})
+}
+
+// #532 显式取消/一次性任务语义：未重新注册时重启不复活显式取消；已完成一次性
+// 任务重新注册后从新延迟开始；显式取消可由同名重注册重新激活。
+func TestSchedulerDurableExplicitOneShotCancelSemanticsParity(t *testing.T) {
+	forEachSchedulerBackend(t, func(t *testing.T, env *durableStoreEnv) {
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		clk := newFakeClock(now)
+		own := newTestOwnership("node-a", 1, true)
+		s := New(WithClock(clk.Now), WithState(env.store), WithOwnership(own))
+		var canceledRuns atomic.Int32
+		if err := s.After("operator-once", time.Hour, func(context.Context) error {
+			canceledRuns.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s After operator-once: %v", env.name, err)
+		}
+		s.Remove("operator-once")
+
+		// 重启且不重新注册：状态保持 canceled/removed，推进时间也不会触发。
+		restarted := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(own))
+		if st, ok := restarted.Status("operator-once"); !ok || !st.Canceled || !st.Removed {
+			t.Fatalf("%s explicit cancel not persisted = %+v ok=%v", env.name, st, ok)
+		}
+		if jobs := restarted.Jobs(); len(jobs) != 0 {
+			t.Fatalf("%s canceled job resurrected in Jobs = %v", env.name, jobs)
+		}
+		clk.Set(now.Add(2 * time.Hour))
+		if err := restarted.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s RunDue canceled restart: %v", env.name, err)
+		}
+		if canceledRuns.Load() != 0 {
+			t.Fatalf("%s canceled one-shot ran without re-registration: %d", env.name, canceledRuns.Load())
+		}
+
+		// 已完成一次性任务：Removed=true 但非显式 Cancel；重启只读仍保持结束态。
+		clk.Set(now)
+		var completedRuns atomic.Int32
+		completed := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(own))
+		if err := completed.After("completed-once", time.Hour, func(context.Context) error {
+			completedRuns.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s After completed-once: %v", env.name, err)
+		}
+		clk.Set(now.Add(time.Hour))
+		if err := completed.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s completed RunDue: %v", env.name, err)
+		}
+		if st, ok := completed.Status("completed-once"); !ok || !st.Removed || st.Canceled || st.Runs != 1 {
+			t.Fatalf("%s completed status = %+v ok=%v", env.name, st, ok)
+		}
+		readOnly := New(WithClock(clk.Now), WithState(env.reopen()))
+		if st, ok := readOnly.Status("completed-once"); !ok || !st.Removed || st.Canceled {
+			t.Fatalf("%s completed restart status = %+v ok=%v", env.name, st, ok)
+		}
+
+		// 重新注册已完成一次性任务：按新 delay 重新计时，不沿用旧到期时间立即执行。
+		rearmed := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(own))
+		if err := rearmed.After("completed-once", 30*time.Minute, func(context.Context) error {
+			completedRuns.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s re-register completed-once: %v", env.name, err)
+		}
+		if st, ok := rearmed.Status("completed-once"); !ok || st.Removed || st.Canceled {
+			t.Fatalf("%s rearmed status = %+v ok=%v", env.name, st, ok)
+		}
+		if next, ok := rearmed.Next("completed-once"); !ok || !next.Equal(now.Add(90*time.Minute)) {
+			t.Fatalf("%s rearmed next = %s ok=%v, want +30m from now", env.name, next, ok)
+		}
+		clk.Set(now.Add(90*time.Minute - time.Second))
+		if err := rearmed.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s rearmed early RunDue: %v", env.name, err)
+		}
+		if completedRuns.Load() != 1 {
+			t.Fatalf("%s rearmed ran early: runs=%d", env.name, completedRuns.Load())
+		}
+		clk.Set(now.Add(90 * time.Minute))
+		if err := rearmed.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s rearmed due RunDue: %v", env.name, err)
+		}
+		if completedRuns.Load() != 2 {
+			t.Fatalf("%s rearmed runs = %d, want 2", env.name, completedRuns.Load())
+		}
+
+		// 显式取消的一次性任务在同名重注册后重新激活并触发一次。
+		reCanceled := New(WithClock(clk.Now), WithState(env.reopen()), WithOwnership(own))
+		if err := reCanceled.After("operator-once", time.Hour, func(context.Context) error {
+			canceledRuns.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s re-register operator-once: %v", env.name, err)
+		}
+		if st, ok := reCanceled.Status("operator-once"); !ok || st.Canceled || st.Removed {
+			t.Fatalf("%s operator-once reactivated status = %+v ok=%v", env.name, st, ok)
+		}
+		if next, ok := reCanceled.Next("operator-once"); !ok || !next.Equal(clk.Now().Add(time.Hour)) {
+			t.Fatalf("%s operator-once next = %s ok=%v", env.name, next, ok)
+		}
+		clk.Set(clk.Now().Add(time.Hour))
+		if err := reCanceled.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s operator-once RunDue: %v", env.name, err)
+		}
+		if canceledRuns.Load() != 1 {
+			t.Fatalf("%s operator-once runs after re-register = %d, want 1", env.name, canceledRuns.Load())
+		}
+	})
+}
+
+// #532：非 owner（standby/预准备）重新注册终态任务时本地先激活；取得所有权
+// 后的首次执行/同步必须补写 active 记录并正常触发，不能被旧终态覆盖回去。
+func TestSchedulerDurableNonOwnerReregisterActivatesOnOwnership(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	clk := newFakeClock(now)
+	st := state.NewMemory()
+	owned := newTestOwnership("node-a", 1, true)
+	seed := New(WithClock(clk.Now), WithState(st), WithOwnership(owned))
+	if err := seed.AddCron("workflow/r1/timer", "* * * * *", func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("seed AddCron: %v", err)
+	}
+	seed.RemoveByPrefix("workflow/")
+
+	standbyOwn := newTestOwnership("node-a", 1, false)
+	standby := New(WithClock(clk.Now), WithState(st), WithOwnership(standbyOwn))
+	var runs atomic.Int32
+	if err := standby.AddCron("workflow/r1/timer", "* * * * *", func(context.Context) error {
+		runs.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatalf("standby AddCron: %v", err)
+	}
+	if st, ok := standby.Status("workflow/r1/timer"); !ok || st.Canceled || st.Removed {
+		t.Fatalf("standby local status = %+v ok=%v, want active", st, ok)
+	}
+	// 非 owner 不覆盖共享状态，仍保留旧候选终态，等待所有权转移后修复。
+	readOnly := New(WithClock(clk.Now), WithState(st))
+	if st, ok := readOnly.Status("workflow/r1/timer"); !ok || !st.Canceled || !st.Removed {
+		t.Fatalf("shared standby status = %+v ok=%v, want persisted terminal before ownership", st, ok)
+	}
+	standbyOwn.Set("node-a", 1, true)
+	clk.Set(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC))
+	if err := standby.RunDue(context.Background()); err != nil {
+		t.Fatalf("standby RunDue after ownership: %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("standby runs after ownership = %d, want 1", runs.Load())
+	}
+	reopened := New(WithClock(clk.Now), WithState(st))
+	if st, ok := reopened.Status("workflow/r1/timer"); !ok || st.Canceled || st.Removed || st.Runs != 1 {
+		t.Fatalf("persisted active after ownership = %+v ok=%v", st, ok)
+	}
+}
+
+type faultSchedulerStore struct {
+	state.Store
+	mu   sync.Mutex
+	fail func(namespace, key string, op string) error
+}
+
+func (s *faultSchedulerStore) setFail(fn func(namespace, key string, op string) error) {
+	s.mu.Lock()
+	s.fail = fn
+	s.mu.Unlock()
+}
+
+func (s *faultSchedulerStore) failure(namespace, key, op string) error {
+	s.mu.Lock()
+	fn := s.fail
+	s.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(namespace, key, op)
+}
+
+func (s *faultSchedulerStore) CAS(ctx context.Context, namespace, key string, old, new []byte) (bool, error) {
+	if err := s.failure(namespace, key, "cas"); err != nil {
+		return false, err
+	}
+	return s.Store.CAS(ctx, namespace, key, old, new)
+}
+
+func (s *faultSchedulerStore) Put(ctx context.Context, namespace, key string, value []byte, opts ...state.Opt) error {
+	if err := s.failure(namespace, key, "put"); err != nil {
+		return err
+	}
+	return s.Store.Put(ctx, namespace, key, value, opts...)
+}
+
+func (s *faultSchedulerStore) Delete(ctx context.Context, namespace, key string) error {
+	if err := s.failure(namespace, key, "delete"); err != nil {
+		return err
+	}
+	return s.Store.Delete(ctx, namespace, key)
+}
+
+// #532 错误/故障路径：重新注册时持久化失败必须返回明确错误并回滚内存注册，
+// 不得留下“Add 成功但任务不可见/不触发”的半状态。
+func TestSchedulerDurableReregisterPersistFailureRollsBack(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := newFakeClock(now)
+	base := state.NewMemory()
+	fault := &faultSchedulerStore{Store: base}
+	sentinel := errors.New("injected persist failure")
+	var reported []error
+	s := New(
+		WithClock(clk.Now),
+		WithState(fault),
+		WithPersistError(func(err error) { reported = append(reported, err) }),
+	)
+	if err := s.Every("flaky", time.Hour, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("seed Every: %v", err)
+	}
+	s.Remove("flaky")
+	if len(reported) != 0 {
+		t.Fatalf("unexpected persist error after remove: %v", reported)
+	}
+	fault.setFail(func(namespace, key, op string) error {
+		if op == "cas" && namespace == "scheduler" && key == "job/flaky" {
+			return sentinel
+		}
+		return nil
+	})
+	err := s.Every("flaky", time.Hour, func(context.Context) error { return nil })
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("re-register persist failure err = %v, want sentinel", err)
+	}
+	if st, ok := s.Status("flaky"); !ok || !st.Canceled || !st.Removed {
+		t.Fatalf("failed re-register left half-state: %+v ok=%v", st, ok)
+	}
+	if jobs := s.Jobs(); len(jobs) != 0 {
+		t.Fatalf("failed re-register exposed active job: %v", jobs)
+	}
+	readOnly := New(WithClock(clk.Now), WithState(base))
+	if st, ok := readOnly.Status("flaky"); !ok || !st.Canceled || !st.Removed {
+		t.Fatalf("persisted record changed on failed re-register: %+v ok=%v", st, ok)
+	}
+
+	// 故障恢复后重试重新注册成功并激活。
+	fault.setFail(nil)
+	if err := s.Every("flaky", time.Hour, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("retry re-register: %v", err)
+	}
+	if st, ok := s.Status("flaky"); !ok || st.Canceled || st.Removed {
+		t.Fatalf("retry status = %+v ok=%v", st, ok)
+	}
+	if err := s.RunNow(context.Background(), "flaky"); err != nil {
+		t.Fatalf("RunNow after retry: %v", err)
+	}
+
+	// Remove 持久化失败：仍立即停止本地触发并通过 OnPersistError 报告。
+	reported = nil
+	fault.setFail(func(namespace, key, op string) error {
+		if op == "cas" && namespace == "scheduler" && key == "job/flaky" {
+			return sentinel
+		}
+		return nil
+	})
+	s.Remove("flaky")
+	if len(reported) == 0 || !errors.Is(reported[0], sentinel) {
+		t.Fatalf("remove persist failure not reported: %v", reported)
+	}
+	if st, ok := s.Status("flaky"); !ok || !st.Canceled || !st.Removed {
+		t.Fatalf("remove persist failure did not stop local job: %+v ok=%v", st, ok)
+	}
+	if err := s.RunNow(context.Background(), "flaky"); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("RunNow after failed remove persist = %v, want ErrJobNotFound", err)
+	}
 }
 
 func TestSchedulerDurableCorruptStateIsolatedParity(t *testing.T) {

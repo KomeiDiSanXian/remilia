@@ -1,14 +1,17 @@
 package workflow
 
 import (
+	"context"
 	"maps"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/leaktest"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 	coreworkflow "github.com/KomeiDiSanXian/remilia/v2/workflow"
 )
 
@@ -120,6 +123,125 @@ func TestWorkflowTimerTriggerVirtualClockReloadAndCleanup(t *testing.T) {
 	}
 	if h.emitter.count() != 3 {
 		t.Fatalf("disabled workflow still emitted: %d", h.emitter.count())
+	}
+}
+
+// #532 回归：使用 durable scheduler 时，workflow 定时器规则在热重载、
+// disable/enable 与优雅重启（新 Host/scheduler 共享 state）后仍持续触发。
+func TestWorkflowDurableTimersSurviveReloadDisableEnableAndRestart(t *testing.T) {
+	leaktest.Check(t)
+	start := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	virtual := clock.NewVirtual(start)
+	store := state.NewMemory()
+	timerConfig := func(chatID, text string) map[string]any {
+		return buildConfig(map[string]any{
+			"id":      "tick",
+			"trigger": map[string]any{"type": "timer", "every": "1m", "chat_id": chatID},
+			"actions": listOf(map[string]any{"type": "send", "text": text}),
+		})
+	}
+	h := newHarness(t, harnessOptions{
+		config:           timerConfig("999", "tick"),
+		clock:            virtual,
+		store:            store,
+		durableScheduler: true,
+	})
+	const timerName = "workflow/tick/timer"
+	assertActive := func(t *testing.T, h *testHarness, label string) {
+		t.Helper()
+		st, ok := h.scheduler.Status(timerName)
+		if !ok || st.Canceled || st.Removed {
+			t.Fatalf("%s: timer status = %+v, ok=%v (want active)", label, st, ok)
+		}
+		found := false
+		for _, name := range h.scheduler.Jobs() {
+			if name == timerName {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s: Jobs = %v, want %s", label, h.scheduler.Jobs(), timerName)
+		}
+	}
+	advanceAndRun := func(t *testing.T, h *testHarness) {
+		t.Helper()
+		if err := h.clock.Advance(time.Minute); err != nil {
+			t.Fatalf("advance: %v", err)
+		}
+		if err := h.scheduler.RunDue(t.Context()); err != nil {
+			t.Fatalf("RunDue: %v", err)
+		}
+	}
+	assertActive(t, h, "initial")
+	advanceAndRun(t, h)
+	if effects := h.emitter.snapshot(); len(effects) != 1 || effects[0].Chat.ID != "999" || effectTexts(effects)[0] != "tick" {
+		t.Fatalf("initial timer effects = %+v", effects)
+	}
+
+	// 1) 成功热重载：先 RemoveByPrefix 再同名注册，durable scheduler 必须激活新定时器。
+	replaceConfig(h.config, timerConfig("888", "reloaded"))
+	if err := h.host.ReloadPlugin(t.Context(), "workflow"); err != nil {
+		t.Fatalf("reload durable timer: %v", err)
+	}
+	assertActive(t, h, "after reload")
+	if st, ok := h.scheduler.Status(timerName); !ok || st.Runs != 1 {
+		t.Fatalf("status after reload = %+v, ok=%v, want preserved runs=1", st, ok)
+	}
+	advanceAndRun(t, h)
+	effects := h.emitter.snapshot()
+	if len(effects) != 2 || effects[1].Chat.ID != "888" || effectTexts(effects)[1] != "reloaded" {
+		t.Fatalf("effects after reload = %+v", effects)
+	}
+
+	// 2) 停用/重新启用：停用持久化 canceled，重新启用同名注册后恢复触发。
+	if err := h.host.DisablePlugin(t.Context(), "workflow"); err != nil {
+		t.Fatalf("disable workflow: %v", err)
+	}
+	if schedulerHasWorkflowJob(h) {
+		t.Fatalf("timer job left after disable: %v", h.scheduler.Jobs())
+	}
+	if st, ok := h.scheduler.Status(timerName); !ok || !st.Canceled || !st.Removed {
+		t.Fatalf("disabled timer status = %+v, ok=%v", st, ok)
+	}
+	advanceAndRun(t, h)
+	if h.emitter.count() != 2 {
+		t.Fatalf("disabled durable timer fired: %d", h.emitter.count())
+	}
+	if err := h.host.EnablePlugin(t.Context(), "workflow"); err != nil {
+		t.Fatalf("enable workflow: %v", err)
+	}
+	inst, ok := h.host.Get("workflow")
+	if !ok {
+		t.Fatal("workflow instance missing after enable")
+	}
+	h.workflow = inst.(*Plugin)
+	assertActive(t, h, "after enable")
+	advanceAndRun(t, h)
+	effects = h.emitter.snapshot()
+	if len(effects) != 3 || effects[2].Chat.ID != "888" || effectTexts(effects)[2] != "reloaded" {
+		t.Fatalf("effects after enable = %+v", effects)
+	}
+
+	// 3) 优雅关闭后重启：新 Host/scheduler 共享同一 state，定时器规则继续触发。
+	stopCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := h.host.Stop(stopCtx); err != nil {
+		t.Fatalf("stop first host: %v", err)
+	}
+	if schedulerHasWorkflowJob(h) {
+		t.Fatalf("timer job left after stop: %v", h.scheduler.Jobs())
+	}
+	h2 := newHarness(t, harnessOptions{
+		config:           timerConfig("777", "restarted"),
+		clock:            virtual,
+		store:            store,
+		durableScheduler: true,
+	})
+	assertActive(t, h2, "after graceful restart")
+	advanceAndRun(t, h2)
+	effects2 := h2.emitter.snapshot()
+	if len(effects2) != 1 || effects2[0].Chat.ID != "777" || effectTexts(effects2)[0] != "restarted" {
+		t.Fatalf("restarted timer effects = %+v", effects2)
 	}
 }
 

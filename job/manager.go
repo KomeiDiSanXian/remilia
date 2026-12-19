@@ -199,15 +199,15 @@ func (m *Manager) effectiveCronOptions(spec Spec) scheduler.CronOptions {
 // Start 启动 Manager：把已注册的 cron 作业挂到 scheduler。
 //
 // 有 Schedule 的作业需要一个 CronScheduler；没有 scheduler 时 Start 返回错误。
+// Stop 完成后可以再次 Start（例如同一 durable scheduler 上的 Stop/Start 周期）；
+// 已取消作业保持 canceled，不会被重新挂上调度。
 func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.stopping {
-		return ErrStopped
-	}
 	if m.started {
 		return errors.New("job: manager already started")
 	}
+	wasStopping := m.stopping
 	m.loadAllPersistedLocked()
 	var scheduled []*entry
 	for _, id := range m.order {
@@ -222,6 +222,7 @@ func (m *Manager) Start() error {
 	}
 	m.baseCtx, m.baseCancel = context.WithCancel(context.Background())
 	m.started = true
+	m.stopping = false
 	var added []*entry
 	for _, e := range scheduled {
 		if err := m.addCronLocked(e); err != nil {
@@ -233,6 +234,7 @@ func (m *Manager) Start() error {
 			m.baseCtx = nil
 			m.baseCancel = nil
 			m.started = false
+			m.stopping = wasStopping
 			return err
 		}
 		added = append(added, e)
@@ -241,7 +243,8 @@ func (m *Manager) Start() error {
 }
 
 // Stop 取消在途执行并移除所有 cron 注册，然后等待执行 goroutine 结束。
-// Stop 之后 Manager 不可再次启动；后续 Run/Register 返回 ErrStopped。
+// Stop 返回后 Run/Register 返回 ErrStopped，直到再次 Start；再次 Start 会重新
+// 把未取消的 cron 作业注册到 scheduler（durable scheduler 会清除旧的 removed/canceled 记录）。
 func (m *Manager) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()

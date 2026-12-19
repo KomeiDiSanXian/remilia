@@ -22,7 +22,7 @@
 
 `--check`（`ParseConfig`）会校验 `timezone`、`jitter`、`missed_policy`、`max_backfill`、各 job 的 `schedule`（无效表达式、永不触发、无效时区、越界 jitter、重复 name）并在错误中给出精确路径，例如 `config: scheduler.jobs[0].schedule: scheduler: cron "* * *": ...`。声明式作业由 builtin `jobs` 插件注册到 `job.Manager`（使用调度器默认值与持久化状态），可在 `/job status <name>` 与 admin API 看到。
 
-插件仍通过 `pctx.Scheduler` / `(*jobs.Plugin).Manager()` 注册带回调的任务；恢复时插件重新注册定义即可合并持久化状态（回调本身不持久化）。
+插件仍通过 `pctx.Scheduler` / `(*jobs.Plugin).Manager()` 注册带回调的任务；恢复时插件重新注册定义即可合并持久化状态（回调本身不持久化）；终态（canceled/removed）记录在重新注册同名任务时清除并按当前定义重新激活。
 
 ## 2. 持久化 schema 与保留
 
@@ -42,7 +42,7 @@
 - 持久化作业数受 `max_jobs` 限制（优先回收 canceled/removed 最旧记录）；内存中已移除任务仍受原 `maxRetainedRemovedJobs=32` 上界约束。
 - claim 记录超过 `claim_retention` 或超过 512 条时回收；清理发生在启动与每 64 次持久化后，计入 `retention_cleanup_total`。
 - 重启后即使插件尚未重新注册回调，`Status`/`History`/admin 读接口仍可读取持久化的作业定义、状态与历史；回调注册后继续执行并保留历史。
-- 已取消状态是持久的：重启后插件重新注册同名作业时仍保持 `canceled`，不会恢复调度（需显式清理持久状态或换用新 ID）；纯内存模式保持 #176 的取消后可重注册行为。
+- 显式取消/移除（`Remove`/`RemoveByPrefix` 或 admin `/job cancel`）会把 `canceled/removed` 写入持久记录：重启后在未重新注册同名任务时仍保持终态，不会自动复活已取消的一次性任务或结束的一次性任务。以同名重新注册（`Add`/`Every`/`After`/`AddCron*`）表示新的激活意图，会清除终态并按当前 schedule/interval/delay 重新计算 `next`（保留历史/计数用于可观测性）；非 owner 预准备阶段的重新注册在取得所有权后补写 active 记录，不会被旧终态覆盖。workflow 定时器的 reload/disable-enable/重启、插件 Host 生命周期与 `job.Manager` 的 Stop/Start/重启均依赖该语义恢复调度；纯内存模式保持 #176 的取消后可重注册行为。
 
 ## 3. 错过触发点策略与重启恢复
 
@@ -102,7 +102,7 @@
 ## 7. 关闭与资源回收
 
 - `Scheduler.Stop` 取消并等待调度循环与在途任务 goroutine，释放 ticker；虚拟时钟测试断言 `Pending()==0`。
-- `job.Manager.Stop` / 插件 Teardown 取消在途作业（含重试退避/链式），等待 `WaitGroup`，不遗留 goroutine；持久化 running 记录在下次启动被协调为 failed 并追加 `interrupted` 历史。
+- `job.Manager.Stop` / 插件 Teardown 取消在途作业（含重试退避/链式），等待 `WaitGroup`，不遗留 goroutine；持久化 running 记录在下次启动被协调为 failed 并追加 `interrupted` 历史。`Stop` 返回后未取消的 cron 作业可在再次 `Start`（或新 Manager/scheduler 重启）时重新注册并清除 scheduler 的 removed/canceled 终态；已显式 `Cancel` 的作业保持 canceled 不再挂调度。
 - 持久化不额外启动后台清理 goroutine；清理在注册/启动/持久化批次边界同步执行，便于测试确定性。
 
 ## 8. 后端语义与限制

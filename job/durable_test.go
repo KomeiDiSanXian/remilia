@@ -518,6 +518,210 @@ func TestJobDurableStopCancelsInflightAndNoLeak(t *testing.T) {
 	}
 }
 
+// #532 回归：job.Manager 的 cron 作业在 durable scheduler 上经 Stop/Start、
+// 新 Manager + 新 scheduler 重启后必须继续触发；显式 Cancel 不随重启复活。
+func TestJobDurableCronSurvivesManagerStopStartAndRestart(t *testing.T) {
+	forEachJobBackend(t, func(t *testing.T, env *jobStoreEnv) {
+		start := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+		clk := &testClock{now: start}
+		own := newDurableOwnership("node-a", 1, true)
+		newSched := func(store state.Store) *scheduler.Scheduler {
+			return scheduler.New(
+				scheduler.WithClock(clk.Now),
+				scheduler.WithState(store),
+				scheduler.WithOwnership(own),
+				scheduler.WithMissedPolicy(scheduler.MissedSkip),
+			)
+		}
+		sched := newSched(env.store)
+		mgr := NewManager(
+			WithScheduler(sched),
+			WithClock(clk.Now),
+			WithState(env.store),
+			WithOwnership(own),
+			WithMissedPolicy(MissedSkip),
+		)
+		var runs atomic.Int32
+		if err := mgr.Register(Spec{ID: "cron", Schedule: "* * * * *"}, func(context.Context) error {
+			runs.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s Register: %v", env.name, err)
+		}
+		if err := mgr.Start(); err != nil {
+			t.Fatalf("%s Start: %v", env.name, err)
+		}
+		assertActive := func(t *testing.T, s *scheduler.Scheduler, label string) {
+			t.Helper()
+			st, ok := s.Status("jobs/cron")
+			if !ok || st.Canceled || st.Removed {
+				t.Fatalf("%s %s scheduler status = %+v ok=%v", env.name, label, st, ok)
+			}
+			jobs := s.Jobs()
+			found := false
+			for _, name := range jobs {
+				if name == "jobs/cron" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s %s scheduler Jobs = %v, want jobs/cron", env.name, label, jobs)
+			}
+		}
+		assertActive(t, sched, "initial")
+		clk.Set(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC))
+		if err := sched.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s first RunDue: %v", env.name, err)
+		}
+		if runs.Load() != 1 {
+			t.Fatalf("%s initial runs = %d, want 1", env.name, runs.Load())
+		}
+
+		if err := mgr.Stop(context.Background()); err != nil {
+			t.Fatalf("%s Stop: %v", env.name, err)
+		}
+		if jobs := sched.Jobs(); len(jobs) != 0 {
+			t.Fatalf("%s Jobs after Stop = %v", env.name, jobs)
+		}
+		if err := mgr.Run(context.Background(), "cron"); !errors.Is(err, ErrStopped) {
+			t.Fatalf("%s Run after Stop = %v, want ErrStopped", env.name, err)
+		}
+		// 同一 Manager 的 Stop/Start 周期：durable scheduler 必须清除 removed/canceled。
+		if err := mgr.Start(); err != nil {
+			t.Fatalf("%s restart same manager: %v", env.name, err)
+		}
+		assertActive(t, sched, "same-manager-stop-start")
+		clk.Set(time.Date(2026, 1, 1, 0, 2, 5, 0, time.UTC))
+		if err := sched.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s second RunDue: %v", env.name, err)
+		}
+		if runs.Load() != 2 {
+			t.Fatalf("%s runs after Stop/Start = %d, want 2", env.name, runs.Load())
+		}
+		if err := mgr.Stop(context.Background()); err != nil {
+			t.Fatalf("%s second Stop: %v", env.name, err)
+		}
+
+		// 模拟进程重启：新 scheduler + 新 Manager 共享同一持久化状态。
+		reopened := env.reopen()
+		sched2 := newSched(reopened)
+		mgr2 := NewManager(
+			WithScheduler(sched2),
+			WithClock(clk.Now),
+			WithState(reopened),
+			WithOwnership(own),
+			WithMissedPolicy(MissedSkip),
+		)
+		var restartedRuns atomic.Int32
+		if err := mgr2.Register(Spec{ID: "cron", Schedule: "* * * * *"}, func(context.Context) error {
+			restartedRuns.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s Register after restart: %v", env.name, err)
+		}
+		if err := mgr2.Start(); err != nil {
+			t.Fatalf("%s Start after restart: %v", env.name, err)
+		}
+		assertActive(t, sched2, "restart")
+		clk.Set(time.Date(2026, 1, 1, 0, 3, 5, 0, time.UTC))
+		if err := sched2.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s restart RunDue: %v", env.name, err)
+		}
+		if restartedRuns.Load() != 1 {
+			t.Fatalf("%s restart runs = %d, want 1", env.name, restartedRuns.Load())
+		}
+		st, ok := mgr2.Status("cron")
+		if !ok || st.Runs != 3 || !st.HasRun || !st.LastSuccess {
+			t.Fatalf("%s manager status after restart = %+v ok=%v", env.name, st, ok)
+		}
+
+		// 显式取消：移除调度并持久化 canceled；Stop/Start 后不 resurrect。
+		if !mgr2.Cancel("cron") {
+			t.Fatalf("%s Cancel = false", env.name)
+		}
+		if jobs := sched2.Jobs(); len(jobs) != 0 {
+			t.Fatalf("%s Jobs after Cancel = %v", env.name, jobs)
+		}
+		if err := mgr2.Stop(context.Background()); err != nil {
+			t.Fatalf("%s Stop canceled manager: %v", env.name, err)
+		}
+		if err := mgr2.Start(); err != nil {
+			t.Fatalf("%s Start canceled manager: %v", env.name, err)
+		}
+		if jobs := sched2.Jobs(); len(jobs) != 0 {
+			t.Fatalf("%s canceled cron resurrected after Stop/Start: %v", env.name, jobs)
+		}
+		clk.Set(time.Date(2026, 1, 1, 0, 4, 5, 0, time.UTC))
+		if err := sched2.RunDue(context.Background()); err != nil {
+			t.Fatalf("%s RunDue after cancel/start: %v", env.name, err)
+		}
+		if restartedRuns.Load() != 1 {
+			t.Fatalf("%s canceled cron fired after cancel/start: %d", env.name, restartedRuns.Load())
+		}
+	})
+}
+
+// #532 回归：Manager.Start 回滚会 Remove 已注册 cron（持久化 canceled），
+// 重试 Start 时必须能重新激活而不是静默失败。
+func TestJobDurableStartRollbackReregistersCron(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	clk := &testClock{now: start}
+	own := newDurableOwnership("node-a", 1, true)
+	st := state.NewMemory()
+	sched := scheduler.New(
+		scheduler.WithClock(clk.Now),
+		scheduler.WithState(st),
+		scheduler.WithOwnership(own),
+		scheduler.WithMissedPolicy(scheduler.MissedSkip),
+	)
+	// 预占 jobs/b 让 Manager.Start 在注册 b 时失败，从而触发已添加 a 的回滚。
+	if err := sched.AddCron("jobs/b", "* * * * *", func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("pre-register jobs/b: %v", err)
+	}
+	mgr := NewManager(
+		WithScheduler(sched),
+		WithClock(clk.Now),
+		WithState(st),
+		WithOwnership(own),
+		WithMissedPolicy(MissedSkip),
+	)
+	var aRuns atomic.Int32
+	if err := mgr.Register(Spec{ID: "a", Schedule: "* * * * *"}, func(context.Context) error {
+		aRuns.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatalf("Register a: %v", err)
+	}
+	if err := mgr.Register(Spec{ID: "b", Schedule: "*/5 * * * *"}, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("Register b: %v", err)
+	}
+	if err := mgr.Start(); err == nil {
+		t.Fatal("Start should fail because jobs/b is already registered")
+	}
+	if st, ok := sched.Status("jobs/a"); !ok || !st.Canceled || !st.Removed {
+		t.Fatalf("rollback did not persist cancellation for jobs/a: %+v ok=%v", st, ok)
+	}
+	if !mgr.Cancel("b") {
+		t.Fatal("Cancel b = false")
+	}
+	if err := mgr.Start(); err != nil {
+		t.Fatalf("Start retry after rollback: %v", err)
+	}
+	if st, ok := sched.Status("jobs/a"); !ok || st.Canceled || st.Removed {
+		t.Fatalf("jobs/a not reactivated after Start retry: %+v ok=%v", st, ok)
+	}
+	clk.Set(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC))
+	if err := sched.RunDue(context.Background()); err != nil {
+		t.Fatalf("RunDue after retry: %v", err)
+	}
+	if aRuns.Load() != 1 {
+		t.Fatalf("jobs/a runs after retry = %d, want 1", aRuns.Load())
+	}
+	if err := mgr.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
 func TestJobDurableMissedCronRecoveryWithScheduler(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
 	clk := &testClock{now: now}
