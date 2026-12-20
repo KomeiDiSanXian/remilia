@@ -333,9 +333,14 @@ func decodePayload(br *bufio.Reader, comp Component, opts VerifyOptions, sink pa
 			if err := state.ValidateKey(ns, key); err != nil {
 				return count, fmt.Errorf("%w: component %s line %d: %v", ErrCorrupt, comp.ID, lineNo, err)
 			}
-			// 所有状态记录必须位于组件账号作用域内（账号前缀 + "/"）；
-			// 未列在 manifest.Accounts 中的任意第三方 namespace 也必须拒绝（#535）。
-			if !strings.HasPrefix(ns, comp.Account+"/") {
+			if comp.Kind == KindPluginScope {
+				if !ValidPluginScopeNamespace(ns) {
+					return count, fmt.Errorf("%w: component %s line %d: record namespace %q is outside node/cluster plugin scope",
+						ErrScopeViolation, comp.ID, lineNo, ns)
+				}
+			} else if !strings.HasPrefix(ns, comp.Account+"/") {
+				// 所有账号状态记录必须位于组件账号作用域内（账号前缀 + "/"）；
+				// 未列在 manifest.Accounts 中的任意第三方 namespace 也必须拒绝（#535）。
 				return count, fmt.Errorf("%w: component %s line %d: record namespace %q is outside component account scope %q",
 					ErrScopeViolation, comp.ID, lineNo, ns, comp.Account)
 			}

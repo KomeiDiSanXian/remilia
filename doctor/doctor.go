@@ -202,6 +202,8 @@ type Config struct {
 	AllowUnsafeFileOutbox bool
 	// Listeners 是配置中会实际绑定监听的地址投影（#646）。
 	Listeners []Listener
+	// PluginScope 是 node/cluster 插件作用域状态存储诊断投影（#677，可选）。
+	PluginScope *PluginScopeConfig
 }
 
 // Listener 是一个监听地址及其配置来源路径（#646）。
@@ -450,6 +452,11 @@ func (s *session) checks() []checkSpec {
 	// 未配置任何密钥引用/provider/加密时保持既有检查数量与行为不变（#429）。
 	if s.cfg != nil && s.cfg.SecretConfigured {
 		checks = slices.Insert(checks, 7, checkSpec{"secrets", s.checkSecrets})
+	}
+	// #677：仅当调用方检测到插件作用域工件/Redis 后端时追加检查，避免没有
+	// node/cluster 状态的既有部署改变检查数量。
+	if s.cfg != nil && s.cfg.PluginScope != nil && s.cfg.PluginScope.Enabled {
+		checks = append(checks, checkSpec{"plugin-scope-state", s.checkPluginScopeState})
 	}
 	return checks
 }

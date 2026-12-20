@@ -47,6 +47,7 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 | `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail；同时复核规范化监听地址冲突（账号/admin/独立 pprof/启用 connector）、per-account spool/outbox/state 目录重叠与 `ha.mode: node` + file outbox，并记录显式 unsafe opt-in（`ha.allow_unsafe_shared_dirs`/`ha.outbox.allow_unsafe_file`）豁免详情 |
 | `data-dir` | 是 | 是 | 只探测已存在的 state/spool/outbox/dlq/lease 目录：在其中创建并删除 `.doctor-*` 探针文件验证可写；缺失目录不创建，按未初始化/不可用报告；账号目录重叠/嵌套不再静默去重，而是失败并列出双方账号/字段/路径（显式 unsafe opt-in 时记录豁免） |
 | `state-backend` | 是 | 是 | memory 直接通过；file/sqlite 只 `Open` + `List` 诊断 namespace；缺失的 state 路径报告为未初始化（skip）；redis 只 `PING`/`INFO` |
+| `plugin-scope-state` | 仅检测到 `<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db`（含另一后端遗留工件）或 Redis `plugin-state:` 时 | 是 | 只读诊断 node/cluster 插件作用域状态（#677）：报告 `records`/`namespaces`、`active_key_records`、`old_key_records`、`unknown_key_records`、`plaintext_records`、`incompatible_records`、`invalid_namespace_records`、`leftover`/`leftover_paths`；旧 key/未知 key/不兼容密文/非法 namespace/遗留工件（及严格策略明文）fail 并提示 `remilia state reencrypt --offline` 或验证迁移后清理旧后端工件；不输出状态值或密钥材料 |
 | `lease-backend` | 是 | 是 | file 目录可写且支持独占锁；redis `PING`；etcd 只读 `Get`；k8s 只检测 in-cluster 标记 |
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
@@ -70,7 +71,9 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 - WAL/outbox 检查**不调用** `wal.Open`/`fileoutbox.Open`。后者会在损坏或回收时重写日志；doctor
   只按帧格式扫描，尾部未写完的帧视为运行期正常现象。
 - state 的 file/sqlite 检查只打开存储并 `List(doctor, "", 1)`；不 `Put`/`Delete`/`CAS`。
-  未初始化的库标记为 skip，不会创建 `state.db`。
+  未初始化的库标记为 skip，不会创建 `state.db`。`plugin-scope-state` 只读枚举
+  `<state.dir>/plugin-scope` / `<state.dir>/plugin-scope.db` / Redis `plugin-state:` 记录并
+  分类信封 key 状态，不创建目录/数据库、不写回、不迁移。
 - Redis 只执行 `PING`/`INFO`/`TIME`；etcd 只 `Get` 一个不存在的 `doctor/probe` key。
 - 不连接事件网关、不消费 update/事件、不 `Enqueue` 效果、不获取生产 lease。
 - `media-backend` 离线模式只做对象存储配置/凭据字段校验（不访问 endpoint）；`--online`
@@ -190,7 +193,8 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
   检查只验证 `admin.listen` 与 `admin.token`/`admin.tokens` 规则，不探测 pprof listener 连通性。
 - `secrets` 检查只在配置了密钥引用、provider（`providers.file.dir`、`providers.vault.url/token`）
   或 `secrets.encryption` 时追加；仅设置 `secrets.timeout` 不改变默认检查数量与输出
-  （见 [密钥引用与信封加密](../04-operations/SECRETS.md)）。
+  （见 [密钥引用与信封加密](../04-operations/SECRETS.md)）。`plugin-scope-state` 仅在存在
+  插件作用域工件（或配置 Redis 后端）时追加，没有 node/cluster 状态的既有部署保持原检查数量。
 - Redis spool 探测复刻运行期连接参数；如果实际部署依赖 Redis AUTH 而运行期未传凭据，doctor 会
   如实报 `NOAUTH`，不会用 lease 凭据掩盖问题。
 - `unknown` 不会让命令失败；切换门禁应以 `summary.fail == 0` 且人工确认 `unknown` 为准。

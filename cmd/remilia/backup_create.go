@@ -20,13 +20,14 @@ import (
 )
 
 type backupCreateOptions struct {
-	ConfigPath     string
-	Out            string
-	Account        string
-	Offline        bool
-	LeaseProtected bool
-	IncludeMedia   bool
-	IncludeCache   bool
+	ConfigPath         string
+	Out                string
+	Account            string
+	Offline            bool
+	LeaseProtected     bool
+	IncludeMedia       bool
+	IncludeCache       bool
+	IncludePluginScope bool
 	// guardHooks 仅用于包内确定性测试注入租约/时钟；CLI 解析不设置。
 	guardHooks ownershipGuardHooks
 }
@@ -42,8 +43,9 @@ func parseBackupCreateArgs(args []string, stderr io.Writer) (backupCreateOptions
 	fs.BoolVar(&opts.LeaseProtected, "lease-protected", false, "hold account leases during backup (fails if actively owned)")
 	fs.BoolVar(&opts.IncludeMedia, "include-media", false, "include local media cache as a separate manifest component (excluded by default)")
 	fs.BoolVar(&opts.IncludeCache, "include-cache", false, "include rebuildable cache state namespaces (excluded by default)")
+	fs.BoolVar(&opts.IncludePluginScope, "include-plugin-scope", false, "include node/cluster plugin-scope state (@node/<id>/..., @cluster/...) as a separate manifest component (excluded by default)")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: remilia backup create --out <archive> [--config path] [--account tenant/platform/account] [--offline | --lease-protected] [--include-media] [--include-cache]")
+		fmt.Fprintln(stderr, "usage: remilia backup create --out <archive> [--config path] [--account tenant/platform/account] [--offline | --lease-protected] [--include-media] [--include-cache] [--include-plugin-scope]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -235,19 +237,65 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 			Flag:   "--include-media",
 		})
 	}
-	// #629：node/cluster 插件状态位于账号作用域之外的保留前缀，不进入账号
-	// 备份组件；明确报告未包含并提示单独备份共享状态后端。
-	nodePrefix, _ := app.PluginStateScopePrefix(plugin.ScopeNode, cfg.Node.ID)
-	addExcluded(backup.ExcludedComponent{
-		Name:    "node-plugin-state",
-		Account: nodePrefix,
-		Reason:  "node/cluster plugin state is stored outside account backup scope; back up or migrate the configured state backend separately",
-	})
-	addExcluded(backup.ExcludedComponent{
-		Name:    "cluster-plugin-state",
-		Account: app.ClusterScopePrefix,
-		Reason:  "node/cluster plugin state is stored outside account backup scope; back up or migrate the configured state backend separately",
-	})
+	archiveEntries := make([]backup.ArchiveEntry, 0, len(groups)+2)
+	if opts.IncludePluginScope {
+		// #677：node/cluster 插件状态位于账号作用域之外的保留前缀，显式加入为
+		// 独立 plugin-scope 组件（scope backup:plugin-state），默认仍排除。
+		scope := backup.PluginScopeScope()
+		pluginScopeEntries, err := snapshotPluginScopeState(ctx, cfg, app.PluginScopeStoreSpec{})
+		if err != nil {
+			return fmt.Errorf("snapshot plugin-scope state: %w", err)
+		}
+		for _, entry := range pluginScopeEntries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !backup.ValidPluginScopeNamespace(entry.Namespace) {
+				return fmt.Errorf("%w: plugin-scope namespace %q is outside @node/<id>/ or @cluster/ scope",
+					backup.ErrScopeViolation, entry.Namespace)
+			}
+			if schemaErr := schema.Check(entry.Namespace, entry.Key, entry.Value); schemaErr != nil {
+				addSchemaIssue(schemaErr)
+			}
+		}
+		records := make([]backup.StateRecord, 0, len(pluginScopeEntries))
+		for _, entry := range pluginScopeEntries {
+			records = append(records, backupRecordFromState(entry))
+		}
+		encMeta := backup.EncryptionMetadata(scope, ring)
+		archiveEntries = append(archiveEntries, backup.ArchiveEntry{
+			Component: backup.Component{
+				ID:              "node/plugin-scope",
+				Name:            "plugin-scope",
+				Kind:            backup.KindPluginScope,
+				Format:          backup.StatePayloadFormat,
+				Records:         len(records),
+				DefaultExcluded: true,
+				IncludedBy:      "--include-plugin-scope",
+				Encryption:      encMeta,
+			},
+			Encode: func(w io.Writer) error {
+				return backup.EncodeStateRecords(ctx, w, scope, ring, records)
+			},
+		})
+		totalRecords += len(records)
+	} else {
+		// #629：node/cluster 插件状态位于账号作用域之外的保留前缀，默认不进入
+		// 账号备份组件；明确报告排除并提供 --include-plugin-scope。
+		nodePrefix, _ := app.PluginStateScopePrefix(plugin.ScopeNode, cfg.Node.ID)
+		addExcluded(backup.ExcludedComponent{
+			Name:    "node-plugin-state",
+			Account: nodePrefix,
+			Reason:  "node/cluster plugin state is stored outside account backup scope; include with --include-plugin-scope or migrate/back up the configured state backend separately",
+			Flag:    "--include-plugin-scope",
+		})
+		addExcluded(backup.ExcludedComponent{
+			Name:    "cluster-plugin-state",
+			Account: app.ClusterScopePrefix,
+			Reason:  "node/cluster plugin state is stored outside account backup scope; include with --include-plugin-scope or migrate/back up the configured state backend separately",
+			Flag:    "--include-plugin-scope",
+		})
+	}
 	sort.Slice(excluded, func(i, j int) bool {
 		if excluded[i].Account != excluded[j].Account {
 			return excluded[i].Account < excluded[j].Account
@@ -262,7 +310,6 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 		groupKeys = append(groupKeys, key)
 	}
 	sort.Strings(groupKeys)
-	archiveEntries := make([]backup.ArchiveEntry, 0, len(groupKeys))
 	for _, key := range groupKeys {
 		group := groups[key]
 		records := group.records

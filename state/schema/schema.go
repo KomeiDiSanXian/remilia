@@ -7,14 +7,30 @@
 //   - `schema_version` 高于当前二进制支持的上限时返回 [ErrFutureVersion]
 //     （fail closed），调用方必须保留原始字节，不得覆盖或删除；
 //   - JSON 损坏或 `schema_version` 非整数返回 [ErrCorrupt]；
-//   - 未知 namespace/非 JSON 数据不在此层判断（由具体组件/插件解释）。
+//   - 未知 namespace/未知 key 形状/非 JSON 数据不在此层判断（由具体组件/插件解释）。
+//
+// 记录按完整 namespace（账号键 tenant/platform/account 前缀之后）与 key 形状解析；
+// 插件子命名空间（例如 <account>/my.ns/ai.kb 或 <account>/plugin/<plugin>/...）
+// 不会被按末尾路径段误分类为核心状态。
 //
 // 当前版本化记录清单（见 docs/v2/compatibility.md）：
 //   - fsm：session JSON schema_version=1
 //   - scheduler：job / claim JSON schema_version=1
 //   - jobs / job（builtin/jobs）：job JSON schema_version=1
 //   - ai.session / ai.policy / ai.budget：schema_version=1
-//   - ai.kb：document / index meta / index document schema_version=1
+//   - ai.kb：document（key `doc:` 前缀）schema_version=2；索引 meta/document
+//     （key `idx:` 前缀）schema_version=1
+//   - ai.quota：账号配额 usage/policy（key `account:` 前缀）schema_version=1
+//   - interaction：AI 审批记录（key `approval:` 前缀）schema_version=1；
+//     interaction token 记录（key `token:`）未带 schema_version，不在此层校验
+//   - connector:<name>：轮询游标（key `cursor`）schema_version=1
+//
+// 显式记录但不在此层校验（schema_version 字段缺失或不属于 state/schema）：
+//   - fsm-end：tombstone 十进制字符串，不是 JSON 对象
+//   - qos：持久化桶使用 `schema` 字段而非 `schema_version`
+//   - identity / permission / acl / 其它内置插件状态：当前无 schema_version 字段
+//   - plugin 运行时状态：由 plugin.Manifest.StateSchemaVersion 与
+//     plugin/state_schema.go 校验
 package schema
 
 import (
@@ -30,7 +46,7 @@ import (
 const (
 	// LegacyVersion 表示缺少 schema_version 字段的历史记录版本。
 	LegacyVersion = 0
-	// CurrentVersion 是通用当前版本（各组件已知最高兼容版本为 1）。
+	// CurrentVersion 是大多数版本化记录的当前版本（1）；ai.kb 文档为 2，见规则表。
 	CurrentVersion = 1
 )
 
@@ -77,19 +93,133 @@ func (e *Error) Unwrap() error {
 	return e.Issues[0].Err
 }
 
-// SupportedVersion 返回已知 namespace 的最高兼容 schema 版本。
-func SupportedVersion(namespace string) (int, bool) {
+var namespaceVersions = map[string]int{
+	"fsm":         1,
+	"scheduler":   1,
+	"jobs":        1,
+	"job":         1,
+	"ai.session":  1,
+	"ai.policy":   1,
+	"ai.budget":   1,
+	"ai.quota":    1,
+	"ai.kb":       2, // 文档 v2；索引 v1 通过 SupportedVersionFor 按 key 解析
+	"interaction": 1,
+}
+
+// logicalStateNamespace 从完整记录 namespace 中解析逻辑 namespace。
+//
+// 账号状态记录使用 <tenant>/<platform>/<account>/<logical-namespace> 布局，账号键
+// 固定 3 段；逻辑 namespace 取前 3 段之后的全部路径，因此
+// <account>/my.ns/ai.kb 会解析为 my.ns/ai.kb（未知），不会被降级成 ai.kb。
+// 同时保留直接逻辑 namespace（无前缀）的调用形态，以及历史单元测试使用的
+// acct/<logical> 单段前缀简写；插件作用域的 @node/@cluster 与 plugin/wasm/
+// connector 根前缀不会被当作账号前缀。
+func logicalStateNamespace(namespace string) string {
 	ns := strings.TrimSpace(namespace)
-	if idx := strings.LastIndex(ns, "/"); idx >= 0 {
-		ns = ns[idx+1:]
+	if ns == "" {
+		return ""
 	}
-	switch ns {
-	case "fsm", "scheduler", "jobs", "job",
-		"ai.session", "ai.policy", "ai.budget", "ai.kb":
-		return CurrentVersion, true
+	parts := strings.Split(ns, "/")
+	switch len(parts) {
+	case 1:
+		return parts[0]
+	case 2:
+		// 兼容既有 schema 单元测试/工具使用的 acct/<logical> 简写；其它二段
+		// 路径（如 my.ns/ai.kb、@cluster/scheduler）保留完整形态按未知处理。
+		if parts[0] == "acct" && parts[1] != "" {
+			return parts[1]
+		}
+		return ns
 	default:
+		if len(parts) < 4 || !looksLikeAccountPrefix(parts[:3]) {
+			return ns
+		}
+		return strings.Join(parts[3:], "/")
+	}
+}
+
+func looksLikeAccountPrefix(parts []string) bool {
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || strings.HasPrefix(part, "@") {
+			return false
+		}
+	}
+	switch parts[0] {
+	case "plugin", "wasm", "connector":
+		return false
+	}
+	return true
+}
+
+func isConnectorLogicalNamespace(logical string) bool {
+	if !strings.HasPrefix(logical, "connector:") {
+		return false
+	}
+	name := strings.TrimPrefix(logical, "connector:")
+	return name != "" && !strings.Contains(name, "/")
+}
+
+func exactNamespaceVersion(logical string) (int, bool) {
+	version, ok := namespaceVersions[logical]
+	return version, ok
+}
+
+// SupportedVersion 返回已知 namespace 的最高兼容 schema 版本。
+//
+// ai.kb 同时包含 v2 文档与 v1 索引记录，本函数返回该 namespace 的最大支持版本 2；
+// 需要按记录 key 精确分辨时使用 [SupportedVersionFor]。
+func SupportedVersion(namespace string) (int, bool) {
+	logical := logicalStateNamespace(namespace)
+	if logical == "" {
 		return 0, false
 	}
+	if version, ok := exactNamespaceVersion(logical); ok {
+		return version, true
+	}
+	if isConnectorLogicalNamespace(logical) {
+		return 1, true
+	}
+	return 0, false
+}
+
+// SupportedVersionFor 按完整 namespace 与 key 形状返回该记录的最高兼容 schema 版本。
+//
+// 未知 namespace 或已知 namespace 中未定义的 key 形状返回 (0, false)，表示
+// state/schema 不校验该记录（由具体组件/插件负责任务内版本校验）。
+func SupportedVersionFor(namespace, key string) (int, bool) {
+	logical := logicalStateNamespace(namespace)
+	if logical == "" {
+		return 0, false
+	}
+	switch logical {
+	case "ai.kb":
+		switch {
+		case strings.HasPrefix(key, "doc:"):
+			return 2, true
+		case strings.HasPrefix(key, "idx:"):
+			return 1, true
+		default:
+			return 0, false
+		}
+	case "interaction":
+		if strings.HasPrefix(key, "approval:") {
+			return 1, true
+		}
+		return 0, false
+	}
+	if version, ok := exactNamespaceVersion(logical); ok {
+		return version, true
+	}
+	if isConnectorLogicalNamespace(logical) {
+		if key == "cursor" {
+			return 1, true
+		}
+		return 0, false
+	}
+	return 0, false
 }
 
 // Inspect 返回版本化记录的 schema_version；缺少字段返回 LegacyVersion。
@@ -99,13 +229,12 @@ func Inspect(namespace, key string, raw []byte) (int, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return LegacyVersion, nil
 	}
+	max, known := SupportedVersionFor(namespace, key)
 	var probe map[string]jsonx.RawMessage
 	if err := jsonx.Unmarshal(trimmed, &probe); err != nil {
-		if _, known := SupportedVersion(namespace); known {
-			ver := LegacyVersion
-			sup, _ := SupportedVersion(namespace)
+		if known {
 			return 0, &Error{Issues: []Issue{{
-				Namespace: namespace, Key: key, SchemaVersion: ver, Supported: sup,
+				Namespace: namespace, Key: key, SchemaVersion: LegacyVersion, Supported: max,
 				Reason: "corrupt", Err: fmt.Errorf("%w: invalid JSON", ErrCorrupt),
 			}}}
 		}
@@ -117,13 +246,12 @@ func Inspect(namespace, key string, raw []byte) (int, error) {
 	}
 	ver, err := parseVersion(rawVersion)
 	if err != nil {
-		sup, _ := SupportedVersion(namespace)
+		sup, _ := SupportedVersionFor(namespace, key)
 		return 0, &Error{Issues: []Issue{{
-			Namespace: namespace, Key: key, Supported: sup,
+			Namespace: namespace, Key: key, SchemaVersion: ver, Supported: sup,
 			Reason: "corrupt", Err: fmt.Errorf("%w: invalid schema_version", ErrCorrupt),
 		}}}
 	}
-	max, known := SupportedVersion(namespace)
 	if !known {
 		return ver, nil
 	}

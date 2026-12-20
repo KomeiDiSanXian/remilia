@@ -131,13 +131,14 @@ type storageAccountReport struct {
 }
 
 type storageReport struct {
-	Schema   int                    `json:"schema"`
-	Repair   bool                   `json:"repair"`
-	Status   string                 `json:"status"`
-	Healthy  bool                   `json:"healthy"`
-	Warnings int                    `json:"warnings"`
-	Errors   int                    `json:"errors"`
-	Accounts []storageAccountReport `json:"accounts"`
+	Schema      int                       `json:"schema"`
+	Repair      bool                      `json:"repair"`
+	Status      string                    `json:"status"`
+	Healthy     bool                      `json:"healthy"`
+	Warnings    int                       `json:"warnings"`
+	Errors      int                       `json:"errors"`
+	Accounts    []storageAccountReport    `json:"accounts"`
+	PluginScope *pluginScopeStorageReport `json:"plugin_scope,omitempty"`
 }
 
 func parseStorageOptions(args []string, stderr io.Writer) (storageOptions, error) {
@@ -269,6 +270,7 @@ func executeStorageInspect(ctx context.Context, cfg *app.Config, opts storageOpt
 		}
 		before = append(before, inspectStorageAccount(ctx, cfg, ac))
 	}
+	report.PluginScope = inspectStoragePluginScope(ctx, cfg)
 	if !opts.Repair {
 		return finalizeStorageReport(report, before), nil
 	}
@@ -465,6 +467,14 @@ func finalizeStorageReport(report storageReport, accounts []storageAccountReport
 	for _, acct := range report.Accounts {
 		report.Warnings += len(acct.Warnings)
 		report.Errors += len(acct.Errors)
+	}
+	if report.PluginScope != nil {
+		switch report.PluginScope.Status {
+		case "error":
+			report.Errors++
+		case "warning":
+			report.Warnings++
+		}
 	}
 	switch {
 	case report.Errors > 0:
@@ -784,4 +794,5 @@ func printStorageReport(w io.Writer, report storageReport) {
 			fmt.Fprintf(w, "  error=%s\n", errText)
 		}
 	}
+	printPluginScopeStorageReport(w, report.PluginScope)
 }

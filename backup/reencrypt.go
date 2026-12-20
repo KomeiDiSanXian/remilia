@@ -112,9 +112,12 @@ func ReencryptFile(ctx context.Context, path string, keyring *envelope.Keyring, 
 			scope = comp.Encryption.Scope
 		}
 		if scope == "" {
-			if comp.Kind == KindMedia {
+			switch comp.Kind {
+			case KindMedia:
 				scope = MediaScope(comp.Account)
-			} else {
+			case KindPluginScope:
+				scope = PluginScopeScope()
+			default:
 				scope = AccountScope(comp.Account)
 			}
 		}

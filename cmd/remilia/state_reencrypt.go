@@ -105,20 +105,21 @@ type rekeyBackupReport struct {
 }
 
 type rekeyReport struct {
-	Schema          int                  `json:"schema"`
-	DryRun          bool                 `json:"dry_run"`
-	ActiveKeyID     string               `json:"active_key_id,omitempty"`
-	Accounts        []rekeyAccountReport `json:"accounts"`
-	Audit           *rekeyAuditReport    `json:"audit,omitempty"`
-	Backups         []rekeyBackupReport  `json:"backups,omitempty"`
-	Scanned         int                  `json:"scanned"`
-	Migrated        int                  `json:"migrated"`
-	AlreadyActive   int                  `json:"already_active"`
-	LegacyPlaintext int                  `json:"legacy_plaintext"`
-	WouldMigrate    int                  `json:"would_migrate,omitempty"`
-	Failed          int                  `json:"failed"`
-	Verified        bool                 `json:"verified"`
-	OK              bool                 `json:"ok"`
+	Schema          int                     `json:"schema"`
+	DryRun          bool                    `json:"dry_run"`
+	ActiveKeyID     string                  `json:"active_key_id,omitempty"`
+	Accounts        []rekeyAccountReport    `json:"accounts"`
+	PluginScope     *rekeyPluginScopeReport `json:"plugin_scope,omitempty"`
+	Audit           *rekeyAuditReport       `json:"audit,omitempty"`
+	Backups         []rekeyBackupReport     `json:"backups,omitempty"`
+	Scanned         int                     `json:"scanned"`
+	Migrated        int                     `json:"migrated"`
+	AlreadyActive   int                     `json:"already_active"`
+	LegacyPlaintext int                     `json:"legacy_plaintext"`
+	WouldMigrate    int                     `json:"would_migrate,omitempty"`
+	Failed          int                     `json:"failed"`
+	Verified        bool                    `json:"verified"`
+	OK              bool                    `json:"ok"`
 }
 
 func parseStateReencryptArgs(args []string, stderr io.Writer) (stateReencryptOptions, error) {
@@ -364,6 +365,22 @@ func executeStateReencrypt(ctx context.Context, cfg *app.Config, opts stateReenc
 		report.Failed += acct.Failed
 	}
 
+	// #677：node/cluster 插件作用域状态（Scope plugin-state）与账号状态一并扫描/
+	// 迁移/校验；缺失工件/未启用 encrypt_state 时按 no-op 成功报告。
+	pluginScopeReport, pluginScopeErr := reencryptPluginScope(ctx, cfg, opts)
+	if pluginScopeReport != nil {
+		report.PluginScope = pluginScopeReport
+		report.Scanned += pluginScopeReport.Scanned
+		report.Migrated += pluginScopeReport.Migrated
+		report.AlreadyActive += pluginScopeReport.AlreadyActive
+		report.LegacyPlaintext += pluginScopeReport.LegacyPlaintext
+		report.WouldMigrate += pluginScopeReport.WouldMigrate
+		report.Failed += pluginScopeReport.Failed
+	}
+	if pluginScopeErr != nil {
+		errs = append(errs, pluginScopeErr)
+	}
+
 	if cfg.EncryptsAudit() {
 		auditPath := cliAuditPath(cfg, opts.AuditPath)
 		auditReport := &rekeyAuditReport{Path: auditPath}
@@ -453,6 +470,9 @@ func executeStateReencrypt(ctx context.Context, cfg *app.Config, opts stateReenc
 				break
 			}
 		}
+		if report.PluginScope != nil && report.PluginScope.Skipped == "" && !report.PluginScope.Verified {
+			report.OK = false
+		}
 		if report.Audit != nil && report.Audit.Scanned > 0 && report.Audit.Verified != report.Audit.Scanned {
 			report.OK = false
 		}
@@ -521,6 +541,24 @@ func buildRekeyAuditEvents(cfg *app.Config, report rekeyReport) []control.AuditE
 			})
 		}
 	}
+	if report.PluginScope != nil {
+		if report.PluginScope.Failed > 0 {
+			events = append(events, control.AuditEvent{
+				Action: "state.reencrypt",
+				Target: "plugin-scope",
+				Actor:  "remilia-cli",
+				Result: control.AuditResultFailure,
+				Error:  report.PluginScope.Error,
+			})
+		} else if report.PluginScope.Migrated > 0 {
+			events = append(events, control.AuditEvent{
+				Action: "state.reencrypt",
+				Target: "plugin-scope",
+				Actor:  "remilia-cli",
+				Result: control.AuditResultSuccess,
+			})
+		}
+	}
 	if report.Audit != nil {
 		if report.Audit.Failed > 0 {
 			events = append(events, control.AuditEvent{
@@ -578,6 +616,21 @@ func printStateReencryptReport(w io.Writer, report rekeyReport) {
 		for _, ns := range acct.Namespaces {
 			fmt.Fprintf(w, "  namespace=%s scanned=%d migrated=%d already_active=%d legacy_plaintext=%d would_migrate=%d failed=%d verified=%t\n",
 				ns.Namespace, ns.Scanned, ns.Migrated, ns.AlreadyActive, ns.LegacyPlaintext, ns.WouldMigrate, ns.Failed, ns.Verified)
+		}
+	}
+	if report.PluginScope != nil {
+		if report.PluginScope.Skipped != "" {
+			fmt.Fprintf(w, "plugin_scope scope=%s store=%s skipped=%s\n",
+				report.PluginScope.Scope, report.PluginScope.Store, report.PluginScope.Skipped)
+		} else {
+			fmt.Fprintf(w, "plugin_scope scope=%s store=%s scanned=%d migrated=%d already_active=%d legacy_plaintext=%d would_migrate=%d failed=%d verified=%t\n",
+				report.PluginScope.Scope, report.PluginScope.Store, report.PluginScope.Scanned, report.PluginScope.Migrated,
+				report.PluginScope.AlreadyActive, report.PluginScope.LegacyPlaintext, report.PluginScope.WouldMigrate,
+				report.PluginScope.Failed, report.PluginScope.Verified)
+			for _, ns := range report.PluginScope.Namespaces {
+				fmt.Fprintf(w, "  plugin_scope_namespace=%s scanned=%d migrated=%d already_active=%d legacy_plaintext=%d would_migrate=%d failed=%d verified=%t\n",
+					ns.Namespace, ns.Scanned, ns.Migrated, ns.AlreadyActive, ns.LegacyPlaintext, ns.WouldMigrate, ns.Failed, ns.Verified)
+			}
 		}
 	}
 	if report.Audit != nil {
