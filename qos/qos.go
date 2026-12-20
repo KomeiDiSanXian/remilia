@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 	"time"
 
@@ -130,7 +131,8 @@ type Config struct {
 	MaxBatch int
 	// ShardIdleTTL 是调度器淘汰未观测 shard 的安全窗口；<=0 使用默认 5m。
 	ShardIdleTTL time.Duration
-	// PerSecond 是每账号入口令牌桶速率；0 表示不启用速率限制。
+	// PerSecond 是每账号入口令牌桶速率；0 表示不启用速率限制，必须为有限
+	// 非负值，NaN/±Inf 被 Validate/NewLimiter 拒绝（#681）。
 	PerSecond float64
 	// Burst 是每账号令牌桶容量；0 时取 max(1, ceil(per_second))。
 	Burst int
@@ -171,7 +173,7 @@ func (c Config) Normalize() Config {
 	if c.ShardIdleTTL <= 0 {
 		c.ShardIdleTTL = DefaultShardIdleTTL
 	}
-	if c.Burst <= 0 && c.PerSecond > 0 {
+	if c.Burst <= 0 && c.PerSecond > 0 && !math.IsNaN(c.PerSecond) && !math.IsInf(c.PerSecond, 0) {
 		c.Burst = max(int(c.PerSecond), 1)
 	}
 	if c.DispatchBatch <= 0 {
@@ -221,7 +223,10 @@ func (c Config) Validate() error {
 	if c.ShardIdleTTL <= 0 {
 		return fmt.Errorf("qos: shard_idle_ttl must be > 0, got %s", c.ShardIdleTTL)
 	}
-	if c.PerSecond < 0 {
+	if math.IsNaN(c.PerSecond) || math.IsInf(c.PerSecond, 0) {
+		return fmt.Errorf("qos: per_second must be finite, got %v", c.PerSecond)
+	}
+	if c.PerSecond < 0 || (c.PerSecond == 0 && math.Signbit(c.PerSecond)) {
 		return fmt.Errorf("qos: per_second must be >= 0, got %v", c.PerSecond)
 	}
 	if c.Burst < 0 {

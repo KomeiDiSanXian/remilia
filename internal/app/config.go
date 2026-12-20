@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -259,9 +260,11 @@ type ObservabilityConfig struct {
 
 // TracingConfig 是 OpenTelemetry OTLP/HTTP tracing 配置。
 type TracingConfig struct {
-	Enabled     bool              `yaml:"enabled"`
-	Endpoint    string            `yaml:"endpoint"`
-	ServiceName string            `yaml:"service_name"`
+	Enabled     bool   `yaml:"enabled"`
+	Endpoint    string `yaml:"endpoint"`
+	ServiceName string `yaml:"service_name"`
+	// SampleRatio 是采样比例；nil 在启用时默认 1.0，必须为有限且位于 [0,1]
+	// 的值，NaN/±Inf 无论 tracing 是否启用都会被校验拒绝（#681）。
 	SampleRatio *float64          `yaml:"sample_ratio"`
 	Insecure    bool              `yaml:"insecure"`
 	Headers     map[string]string `yaml:"headers"`
@@ -1036,7 +1039,8 @@ type QoSConfig struct {
 	// InteractiveWeight/BulkWeight 是 interactive/bulk 的调度权重，默认 4:1。
 	InteractiveWeight int `yaml:"interactive_weight"`
 	BulkWeight        int `yaml:"bulk_weight"`
-	// PerSecond 是每账号入口令牌桶速率；0 表示不做速率限制。
+	// PerSecond 是每账号入口令牌桶速率；0 表示不做速率限制，必须为有限非负值
+	// （NaN/±Inf 被校验拒绝，#681）。
 	PerSecond float64 `yaml:"per_second"`
 	// Burst 是每账号令牌桶容量；0 时取 max(1, ceil(per_second))。
 	Burst int `yaml:"burst"`
@@ -1530,7 +1534,7 @@ func (c *Config) applyDefaults() {
 	if c.QoS.OverQuota == "" {
 		c.QoS.OverQuota = string(qos.OverQuotaWait)
 	}
-	if c.QoS.PerSecond > 0 && c.QoS.Burst == 0 {
+	if c.QoS.PerSecond > 0 && !math.IsNaN(c.QoS.PerSecond) && !math.IsInf(c.QoS.PerSecond, 0) && c.QoS.Burst == 0 {
 		c.QoS.Burst = max(int(c.QoS.PerSecond), 1)
 	}
 	if c.HA.Lease.Prefix == "" {
@@ -2385,7 +2389,10 @@ func (c *Config) validateQoS() error {
 		return fmt.Errorf("config: qos.interactive_weight/qos.bulk_weight must be between 1 and 1000, got %d:%d",
 			q.InteractiveWeight, q.BulkWeight)
 	}
-	if q.PerSecond < 0 {
+	if math.IsNaN(q.PerSecond) || math.IsInf(q.PerSecond, 0) {
+		return fmt.Errorf("config: qos.per_second must be finite, got %v", q.PerSecond)
+	}
+	if q.PerSecond < 0 || (q.PerSecond == 0 && math.Signbit(q.PerSecond)) {
 		return fmt.Errorf("config: qos.per_second must be >= 0, got %v", q.PerSecond)
 	}
 	if q.Burst < 0 {
@@ -2482,6 +2489,12 @@ func ParseLogLevel(level string) (slog.Level, error) {
 // validateObservability 校验 tracing/pprof/coredump 的安全约束。
 func (c *Config) validateObservability() error {
 	tr := c.Observability.Tracing
+	if tr.SampleRatio != nil {
+		ratio := *tr.SampleRatio
+		if math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+			return fmt.Errorf("config: observability.tracing.sample_ratio must be finite, got %v", ratio)
+		}
+	}
 	if tr.Enabled {
 		if strings.TrimSpace(tr.Endpoint) == "" {
 			return errors.New("config: observability.tracing.endpoint is required when tracing is enabled")

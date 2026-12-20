@@ -8,17 +8,12 @@ import (
 	"sort"
 	"strings"
 
+	corearch "github.com/KomeiDiSanXian/remilia/v2/internal/archlint"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
-// Package 是从 go list 提取的最小包信息。
-type Package struct {
-	ImportPath   string   `json:"import_path"`
-	Dir          string   `json:"dir,omitempty"`
-	Imports      []string `json:"imports,omitempty"`
-	TestImports  []string `json:"test_imports,omitempty"`
-	XTestImports []string `json:"x_test_imports,omitempty"`
-}
+// Package 是共享 internal/archlint 的 go list 包信息别名（#675）。
+type Package = corearch.Package
 
 // Finding 是一条架构违规。
 type Finding struct {
@@ -192,27 +187,11 @@ func splitImportList(raw string) []string {
 }
 
 func moduleRelative(modulePath, importPath string) (string, bool) {
-	if importPath == modulePath {
-		return "", true
-	}
-	prefix := modulePath + "/"
-	if after, ok := strings.CutPrefix(importPath, prefix); ok {
-		return after, true
-	}
-	return "", false
+	return corearch.ModuleRelative(modulePath, importPath)
 }
 
 func topGroup(rel string) string {
-	if rel == "" {
-		return "(root)"
-	}
-	parts := strings.Split(rel, "/")
-	if len(parts) > 1 && parts[0] == "internal" {
-		// internal 各子包职责独立（jsonx/testutil/app/replay/logbuf/ttlmap），
-		// 不合并成一个巨型组，避免把内部工具依赖误报成组级循环。
-		return parts[0] + "/" + parts[1]
-	}
-	return parts[0]
+	return corearch.TopGroup(rel)
 }
 
 func isUnder(rel, prefix string) bool {
@@ -375,35 +354,10 @@ func Check(modulePath string, packages []Package, opts Options) Report {
 		}
 	}
 
-	// 6) 顶层包组循环检测（生产导入）。allowlist 以组集合精确匹配。
-	graph := make(map[string]map[string]bool)
-	edgePackages := make(map[string]string) // "a->b" -> example package edge
-	for _, pkg := range pkgs {
-		rel, ok := moduleRelative(modulePath, pkg.ImportPath)
-		if !ok {
-			continue
-		}
-		from := topGroup(rel)
-		if graph[from] == nil {
-			graph[from] = make(map[string]bool)
-		}
-		for _, imp := range pkg.Imports {
-			impRel, ok := moduleRelative(modulePath, imp)
-			if !ok {
-				continue
-			}
-			to := topGroup(impRel)
-			if to == from {
-				continue
-			}
-			graph[from][to] = true
-			key := from + "->" + to
-			if edgePackages[key] == "" || pkg.ImportPath < edgePackages[key] {
-				edgePackages[key] = pkg.ImportPath
-			}
-		}
-	}
-	cycles := detectGroupCycles(graph)
+	// 6) 任意长度顶层包组循环检测（生产导入，共享 internal/archlint）。
+	// allowlist 以排序后的循环组集合精确匹配。
+	groupGraph := corearch.BuildGroupGraph(modulePath, pkgs)
+	cycles := corearch.DetectGroupCycles(groupGraph.Edges)
 	allowByKey := make(map[string]CycleAllow, len(opts.AllowCycles))
 	for _, allow := range opts.AllowCycles {
 		groups := append([]string(nil), allow.Groups...)
@@ -423,30 +377,11 @@ func Check(modulePath string, packages []Package, opts Options) Report {
 			})
 			continue
 		}
-		var msg strings.Builder
-		msg.WriteString("group dependency cycle detected: " + strings.Join(cycle, " <-> "))
-		for i, from := range cycle {
-			to := cycle[(i+1)%len(cycle)]
-			if i == len(cycle)-1 {
-				// SCC 内边未必按排序顺序成环；补充真实边证据。
-				for _, next := range cycle {
-					if graph[from][next] && edgePackages[from+"->"+next] != "" {
-						msg.WriteString(fmt.Sprintf(" (%s imports %s via %s)", from, next, edgePackages[from+"->"+next]))
-						break
-					}
-				}
-				continue
-			}
-			if graph[from][to] && edgePackages[from+"->"+to] != "" {
-				msg.WriteString(fmt.Sprintf(" (%s imports %s via %s)", from, to, edgePackages[from+"->"+to]))
-				break
-			}
+		anchor := groupGraph.AnchorPackage(cycle)
+		if anchor == "" {
+			anchor = modulePath
 		}
-		anchor := modulePath
-		if pk, ok := edgePackages[cycle[0]+"->"+cycle[1]]; ok && pk != "" {
-			anchor = pk
-		}
-		add("group-cycle", anchor, "", "%s", msg.String())
+		add("group-cycle", anchor, "", "%s", groupGraph.CycleMessage(cycle))
 	}
 	for _, allow := range opts.AllowCycles {
 		groups := append([]string(nil), allow.Groups...)
@@ -494,35 +429,6 @@ func matchesAnyPrefix(rel string, prefixes []string) bool {
 
 func matchesAnyExactOrPrefix(rel string, prefixes []string) bool {
 	return matchesAnyPrefix(rel, prefixes)
-}
-
-// detectGroupCycles 返回直接互相导入的顶层包组对（按组名排序）。
-//
-// v2 的高层包组之间本就存在大量单向依赖与间接路径；本规则以可执行的
-// 组级“互导环”（A -> B 且 B -> A）作为历史遗留允许项，避免把整个应用
-// 编排 SCC 变成一个无法逐项移除的 allowlist 黑洞。
-func detectGroupCycles(graph map[string]map[string]bool) [][]string {
-	var cycles [][]string
-	seen := make(map[string]bool)
-	for a, edges := range graph {
-		for b := range edges {
-			if a >= b || !graph[b][a] {
-				continue
-			}
-			key := a + "," + b
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			pair := []string{a, b}
-			sort.Strings(pair)
-			cycles = append(cycles, pair)
-		}
-	}
-	sort.Slice(cycles, func(i, j int) bool {
-		return strings.Join(cycles[i], ",") < strings.Join(cycles[j], ",")
-	})
-	return cycles
 }
 
 // ensure imported by tests when file built alone.
