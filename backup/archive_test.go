@@ -73,9 +73,10 @@ func writeRawManifestHeader(t *testing.T, w io.Writer, rawManifest []byte) {
 func TestBackupArchiveRoundTripManifestStreamingAndAtomicWrite(t *testing.T) {
 	ctx := context.Background()
 	expiry := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	fsmValue := []byte(`{"schema_version":1,"value":"值"}`)
 	records := []StateRecord{
-		{Namespace: testAccount + "/fsm", Key: "会话-键", Value: []byte("值"), ExpiresAt: &expiry},
-		{Namespace: testAccount + "/fsm", Key: "empty", Value: nil},
+		{Namespace: testAccount + "/fsm", Key: "会话-键", Value: fsmValue, ExpiresAt: &expiry},
+		{Namespace: testAccount + "/misc", Key: "empty", Value: nil},
 		{Namespace: testAccount + "/acl", Key: "user:1", Value: []byte("allow")},
 	}
 	media := []MediaFile{{Path: "ab/cd/hash", Data: []byte("media-bytes"), Mode: 0o600}}
@@ -155,11 +156,11 @@ func TestBackupArchiveRoundTripManifestStreamingAndAtomicWrite(t *testing.T) {
 		t.Fatalf("decoded components = %+v", decoded.Components)
 	}
 	got := decodedByID[testAccount+"/fsm"].StateRecords
-	if got[0].Key != "empty" || got[0].Value == nil || len(got[0].Value) != 0 {
-		t.Fatalf("empty record round trip = %+v", got[0])
+	if got[0].Key != "会话-键" || string(got[0].Value) != string(fsmValue) || got[0].ExpiresAt == nil || !got[0].ExpiresAt.Equal(expiry) {
+		t.Fatalf("unicode TTL record round trip = %+v", got[0])
 	}
-	if got[1].Key != "会话-键" || string(got[1].Value) != "值" || got[1].ExpiresAt == nil || !got[1].ExpiresAt.Equal(expiry) {
-		t.Fatalf("unicode TTL record round trip = %+v", got[1])
+	if got[1].Key != "empty" || got[1].Value == nil || len(got[1].Value) != 0 {
+		t.Fatalf("empty record round trip = %+v", got[1])
 	}
 	if len(decodedByID["node/media"].MediaFiles) != 1 || string(decodedByID["node/media"].MediaFiles[0].Data) != "media-bytes" {
 		t.Fatalf("media files = %+v", decodedByID["node/media"].MediaFiles)
@@ -205,11 +206,11 @@ func makePlainArchive(t *testing.T) []byte {
 	data := []byte("hello")
 	var payload bytes.Buffer
 	if err := EncodeStateRecords(ctx, &payload, AccountScope(testAccount), nil, []StateRecord{
-		{Namespace: testAccount + "/fsm", Key: "k", Value: data},
+		{Namespace: testAccount + "/misc", Key: "k", Value: data},
 	}); err != nil {
 		t.Fatalf("EncodeStateRecords: %v", err)
 	}
-	comp := validComponent(testAccount+"/fsm", "fsm", KindState, testAccount, StatePayloadFormat, 1, payload.Bytes())
+	comp := validComponent(testAccount+"/misc", "misc", KindState, testAccount, StatePayloadFormat, 1, payload.Bytes())
 	var buf bytes.Buffer
 	if err := WriteArchive(&buf, testManifest([]string{testAccount}, comp), []ArchiveEntry{{
 		Component: comp, Data: payload.Bytes(),
@@ -332,6 +333,7 @@ func TestBackupEncryptedArchiveWrongKeyCorruptAndNoPlaintext(t *testing.T) {
 	ctx := context.Background()
 	ring := testKeyring(t, 0x22)
 	const sentinel = "TOP-SECRET-STATE-VALUE-428"
+	secretValue := []byte(`{"schema_version":1,"value":"` + sentinel + `"}`)
 	scope := AccountScope(testAccount)
 	comp := Component{
 		ID: testAccount + "/fsm", Name: "fsm", Kind: KindState, Account: testAccount,
@@ -343,7 +345,7 @@ func TestBackupEncryptedArchiveWrongKeyCorruptAndNoPlaintext(t *testing.T) {
 		Component: comp,
 		Encode: func(w io.Writer) error {
 			return EncodeStateRecords(ctx, w, scope, ring, []StateRecord{
-				{Namespace: testAccount + "/fsm", Key: "secret", Value: []byte(sentinel)},
+				{Namespace: testAccount + "/fsm", Key: "secret", Value: secretValue},
 			})
 		},
 	}}
@@ -375,7 +377,7 @@ func TestBackupEncryptedArchiveWrongKeyCorruptAndNoPlaintext(t *testing.T) {
 		t.Fatalf("VerifyReader with correct key = (%+v, %v)", report, err)
 	}
 	decoded, err := DecodeReader(bytes.NewReader(raw), VerifyOptions{Keyring: ring})
-	if err != nil || len(decoded.Components[0].StateRecords) != 1 || string(decoded.Components[0].StateRecords[0].Value) != sentinel {
+	if err != nil || len(decoded.Components[0].StateRecords) != 1 || string(decoded.Components[0].StateRecords[0].Value) != string(secretValue) {
 		t.Fatalf("DecodeReader with correct key = (%+v, %v)", decoded, err)
 	}
 	if _, err := VerifyReader(bytes.NewReader(raw), VerifyOptions{}); !errors.Is(err, envelope.ErrNoKey) {
@@ -683,7 +685,7 @@ func TestBackupLargeCorpusStreamingRepeatedWritesCleanup(t *testing.T) {
 		items = append(items, StateRecord{
 			Namespace: testAccount + "/fsm",
 			Key:       fmt.Sprintf("key-%05d", i),
-			Value:     bytes.Repeat([]byte{byte('a' + i%26)}, 64),
+			Value:     []byte(`{"schema_version":1,"value":"` + strings.Repeat(string(rune('a'+i%26)), 64) + `"}`),
 		})
 	}
 	payload := &bytes.Buffer{}
@@ -749,7 +751,7 @@ func BenchmarkBackupArchiveStreaming(b *testing.B) {
 		items = append(items, StateRecord{
 			Namespace: testAccount + "/fsm",
 			Key:       fmt.Sprintf("key-%05d", i),
-			Value:     bytes.Repeat([]byte("v"), 64),
+			Value:     []byte(`{"schema_version":1,"value":"` + strings.Repeat("v", 64) + `"}`),
 		})
 	}
 	comp := Component{

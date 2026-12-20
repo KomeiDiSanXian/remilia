@@ -34,7 +34,7 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 | `control` | admin HTTP API：只读视图（accounts/leases/shards/connectors/health/ready/metrics/doctor/logs）+ RBAC 写端点（插件/FSM/job/drain/config reload/config write）、幂等、审计、pprof（owner） |
 | `dlq` | handler 失败持久化死信日志（JSONL） |
 | `chaos` | drain/接管等故障注入测试辅助 |
-| `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring；`BuildRuntimeWithOptions` 使用 cleanup stack 保证部分构建失败逆序释放资源（#626）；node/cluster 持久化状态与 scope 前缀（`@node/<id>`、`@cluster`）校验/打开（#629） |
+| `internal/app` | 配置解析/校验（严格字段）、默认值、插件 registry 校验、transport/runtime/control/egress/media/identity/doctor/replay wiring；`BuildRuntimeWithOptions` 使用 cleanup stack 保证部分构建失败逆序释放资源（#626）；node/cluster 持久化状态与 scope 前缀（`@node/<id>`、`@cluster`）校验/打开（#629）；`node.id` 严格规范校验（ASCII `[A-Za-z0-9._-]`、首尾字母数字、≤128、无 `..`）与无损 `@node/<id>` 映射（#700） |
 | `internal/archtest` | 可执行的架构依赖检查：禁止 manifest/tooling 重依赖、runtime 窄导入、与 `tools/archlint` 共享 `internal/archlint` 的全模块顶层包组图/任意长度循环语义（#626/#627/#675） |
 | `internal/archlint` | `tools/archlint` 与 `internal/archtest` 共享的包组映射、确定性 Tarjan SCC 循环检测与包级边证据（#675） |
 | `internal/jsonx` / `internal/logbuf` / `internal/replay` / `internal/ttlmap` | JSON v2 封装、日志环形缓冲、离线回放报告/diff、TTL map |
@@ -48,7 +48,7 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 - **runtime 窄端口**：`runtime` 不导入 `plugin`（依赖快照为自有 `runtime.DependencyStatus`，由 `internal/app` 投影）或具体 `spool/wal`/`spool/redisstream`（配额分类通过 `Config.QuotaClassifier` 默认 `spool.IsQuotaExceeded`；媒体预处理通过 `Config.MediaPreparer` 注入）。drain 状态唯一所有者是 `Runtime.drainState`，对外只读不可变 `DrainSnapshot`；`AccountManager` 不保存第二份 drain phase/时间/错误。
 - **组级无环**：`media` 只依赖 `transport`，transport 适配器通过 `transport.MediaUploadCache` 注入上传缓存（不再导入 concrete `media`）；`spool` 只依赖 `delivery` 与 `transport` 无关的语义类型（不再导入 `transport`），transport 适配器可依赖 `spool`；`qos.GuardedSpool` 直接使用 `delivery` 中立 wire 类型（`transport` 通过类型别名保持 API 兼容），使 `qos` 不依赖 `transport`，解除历史上的 `effect -> qos -> transport -> effect` 三组循环（#675）；`secret/backup` 不再导入 `state`，state 快照/恢复能力迁到 `backup` 包（`SnapshotState`/`RestoreState`）。
 - **自动检查**：`internal/archtest` 在常规 `go test ./...` 中执行 `go list` 依赖检查，复用 `internal/archlint` 的全模块顶层包组图与任意长度 SCC 检测，与 `tools/archlint` 使用同一套分组/循环策略（不会分歧）；任何新增禁止边或顶层包组循环都会失败；`make test` / `make arch` / CI 自动覆盖。
-- **node/cluster 状态归属**：账号状态前缀为 `<tenant>/<platform>/<account>/`；node 插件状态使用 `@node/<node-id>/`，cluster 插件状态使用 `@cluster/`（共享 state 后端），由 `cmd/remilia` 打开并校验。存在 node/cluster 插件时 `state.backend=memory` 或缺少 `state.dir` 的 file/sqlite 配置被 `--check`/启动/doctor 拒绝；cluster Host 的 durable scheduler 绑定 `plugin.LeaderFence`（leader lease epoch），失租即 fencing。node/cluster 状态不在账号备份范围内，`remilia backup create` 在 manifest excluded 中显式报告。
+- **node/cluster 状态归属**：账号状态前缀为 `<tenant>/<platform>/<account>/`；node 插件状态使用 `@node/<node-id>/`，cluster 插件状态使用 `@cluster/`（共享 state 后端），由 `cmd/remilia` 打开并校验。存在 node/cluster 插件时 `state.backend=memory` 或缺少 `state.dir` 的 file/sqlite 配置被 `--check`/启动/doctor 拒绝；cluster Host 的 durable scheduler 绑定 `plugin.LeaderFence`（leader lease epoch），失租即 fencing。node/cluster 状态不在账号备份范围内，`remilia backup create` 在 manifest excluded 中显式报告。`node.id` 在配置校验阶段严格校验（#700）：合法 ID 逐字映射 `@node/<node.id>`（安全 ID `node-a`/`node-1`/UUID 布局不变），非法/空/碰撞风险 ID 在打开状态前拒绝；省略 `node.id` 使用保留的确定性 `_auto-<主机名 hex>`，显式配置不可占用该前缀。
 - **插件 AI 工具目录**：node/cluster Host 共享一个 `ai.ToolHub`，账号 Host 通过 `HostConfig.AIToolCatalogs` 聚合父目录并保持本地工具隔离；冲突确定性拒绝，生命周期移除仅清理本 owner（#631）。
 
 ## 2. 事件路径

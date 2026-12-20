@@ -120,7 +120,7 @@ func TestStateReencryptRotatesStateAuditAndBackups(t *testing.T) {
 	}
 
 	// backup 归档：旧 key 组件。
-	records := []backup.StateRecord{{Namespace: accountKey + "/fsm", Key: "old", Value: []byte("archive-old")}}
+	records := []backup.StateRecord{{Namespace: accountKey + "/fsm", Key: "old", Value: []byte(`{"schema_version":1,"value":"archive-old"}`)}}
 	entries := []backup.ArchiveEntry{{
 		Component: backup.Component{
 			ID: accountKey + "/fsm", Name: "fsm", Kind: backup.KindState, Account: accountKey,

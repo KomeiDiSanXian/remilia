@@ -1,6 +1,9 @@
 version: 1
 
 node:
+  # #700：1–128 字节 ASCII 字母/数字/._-，以字母或数字开头/结尾，且不含 ".."；
+  # 非法/显式空值在 --check/doctor/启动/备份前拒绝（不再做有损清洗）。省略该字段时
+  # 自动使用确定性保留回退 _auto-<主机名hex>，不会与显式 ID 碰撞。
   id: node-a
 
 # 进程日志（level/format/file/add_source 支持热加载）。
@@ -606,7 +609,7 @@ plugins:
   #   default_mute: 10m
   #   max_mute: 1h
   # verifycode:
-  #   enabled: true
+  #   enabled: true            # false 时不读取状态直接放行；/verify off 条件清理遗留挑战
   #   timeout: 2m
   #   max_attempts: 3
   #   action: mute            # mute | kick | none

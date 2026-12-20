@@ -51,7 +51,7 @@ manifest 主要字段：
 | `components[]` | 组件 id、name、kind（`state`/`media`/`rebuildable`/`plugin-scope`）、account（`plugin-scope` 组件为空，节点级）、payload 格式（`state-jsonl/v1` 或 `media-jsonl/v1`）、记录数、字节数、sha256、默认排除/显式包含标记、组件级加密元数据 |
 | `excluded[]` | 因默认策略未包含的组件及原因/显式开启 flag（含 `node-plugin-state`/`cluster-plugin-state` 与 `--include-plugin-scope`） |
 | `unknown_namespaces[]` | #650：不在已知 namespace 声明表中的记录（格式 `<account>/<logical-namespace>`），仍按通用 `state` 组件包含并输出 warning；不静默丢弃 |
-| `state_schema_issues[]` | #649：create 扫描到的未来版本/损坏状态记录（namespace/key/schema_version/supported/reason）；原始记录保留，verify/decode/restore 会 fail closed 拒绝 |
+| `state_schema_issues[]` | #649/#701：create 扫描到的缺失/未来版本、空/非对象或损坏状态记录（namespace/key/schema_version/supported/reason）；原始记录保留，verify/decode/restore 会 fail closed 拒绝 |
 | `encryption` | 顶层加密摘要：`enabled`、算法、作用域列表与 key id 列表（只含 key id，不含密钥值） |
 
 状态组件 payload 为逐行 JSON：未加密时 `schema:0` 行含 `namespace/key/value(base64)/expires_at`；
@@ -62,7 +62,7 @@ namespace/key 排序；空值保持非 nil 空切片语义；TTL 以 `expires_at
 丢弃已过期记录并保留未来过期时间。媒体组件逐行保存安全相对路径（拒绝 `..`、绝对路径、盘符/
 ADS、反斜杠、NUL 与空段）、mode 与 base64 数据。
 
-状态记录在恢复/校验时还会按 `state/schema` 按完整 namespace/key 形状检查版本（#649/#672/#679）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 key `doc:` 当前 `schema_version: 2` / 索引 key `idx:` 当前 `1`）、`interaction` 的 `approval:` 审批记录、`connector:<name>` 的 `cursor` 游标；缺少 `schema_version` 或 `schema_version=0` 的预发布记录不再按 legacy 接受，与未来版本或损坏 JSON 一样在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。插件子命名空间（如 `<account>/my.ns/ai.kb`、`<account>/my.ns/fsm`）不按核心规则误判。修复/重建预发布记录后重新创建归档即可。
+状态记录在恢复/校验时还会按 `state/schema` 按完整 namespace/key 形状检查版本（#649/#672/#679）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 key `doc:` 当前 `schema_version: 2` / 索引 key `idx:` 当前 `1`）、`interaction` 的 `approval:` 审批记录、`connector:<name>` 的 `cursor` 游标；缺少 `schema_version` 或 `schema_version=0` 的预发布记录不再按 legacy 接受，与空/空白/非对象（`null`/数组/数字/字符串）及未来版本或损坏 JSON 一样在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。插件子命名空间（如 `<account>/my.ns/ai.kb`、`<account>/my.ns/fsm`）及 `@node/...`/`@cluster/...` 插件作用域记录不按核心规则误判；tenant 为 `plugin`/`wasm`/`connector`/`@tenant` 的规范账号记录仍按逻辑 namespace 校验（#702）。修复/重建预发布或损坏记录后重新创建归档即可。
 
 ## 3. 组件分类与默认排除
 
@@ -86,7 +86,7 @@ memory/file/sqlite/Redis 目标与归档解码阶段一律返回 `backup: accoun
 | `media` | 节点级本地媒体缓存目录 `media.dir`（**默认排除**，独立 kind/media 条目） |
 | `plugin-scope` | 节点/cluster 插件作用域状态（独立 kind=`plugin-scope`、account 为空；namespace 限 `@node/<id>/...` 与 `@cluster/...`，**默认排除**，需 `--include-plugin-scope`；组件加密 scope `backup:plugin-state`） |
 
-状态记录同时按 `state/schema` 检查 schema 版本（#649/#672/#679）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 v2 / 索引 v1）、`interaction` 审批记录、`connector:<name>` 游标；缺少 `schema_version` 或 `schema_version=0` 的预发布记录不再按 legacy 接受；插件子命名空间不误判。未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/重建预发布记录后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md) 与 [预发布兼容性策略](../v2/pre-release-compatibility.md)。
+状态记录同时按 `state/schema` 检查 schema 版本（#649/#672/#679）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 v2 / 索引 v1）、`interaction` 审批记录、`connector:<name>` 游标；缺少 `schema_version` 或 `schema_version=0` 的预发布记录不再按 legacy 接受；空/非对象/损坏 JSON 同样拒绝（#701）；插件子命名空间与 `@node/...`/`@cluster/...` 不误判，tenant 为 `plugin`/`wasm`/`connector`/`@tenant` 的规范账号仍受 schema 校验（#702）。这些记录在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/重建预发布或损坏记录后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md) 与 [预发布兼容性策略](../v2/pre-release-compatibility.md)。
 
 默认归档包含所有账号 `state` 组件；`rebuildable`、本地媒体缓存与节点/cluster `plugin-scope`
 状态（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db` 或 Redis `plugin-state:`，
@@ -97,6 +97,13 @@ memory/file/sqlite/Redis 目标与归档解码阶段一律返回 `backup: accoun
 restore 仅恢复 `@node/<id>/...` 与 `@cluster/...` 记录并保留 durable scheduler 作业。
 `--include-media` 当前只支持 `media.backend: local`；`media.backend: object` 会明确报错
 （对象存储快照不在 #428 范围内）。
+
+- **Node ID 校验与报告（#700）**：`backup create`/`verify`/`restore` 加载配置时校验
+  `node.id`（ASCII `[A-Za-z0-9._-]`、首尾字母数字、≤128、无 `..`）；非法/显式空值在打开
+  状态或创建归档前失败（`config: node.id ...`），不会静默清洗。合法 ID 逐字映射
+  `@node/<node.id>`，`excluded[]` 与 stdout 的 `node-plugin-state` account 及 doctor 报告
+  显示真实生效节点 ID；省略 `node.id` 使用保留回退 `_auto-<主机名hex>`（不与显式 ID 碰撞）。
+  旧版有损清洗前缀的迁移说明见 [v2 兼容性矩阵](../v2/compatibility.md) #700 行。
 
 ## 4. CLI 用法
 

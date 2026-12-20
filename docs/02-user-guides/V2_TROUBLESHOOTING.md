@@ -1,6 +1,6 @@
 # v2 运维与故障排查
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-18）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20）
 
 本文对应 v2 当前实现（OneBot/Telegram/Milky/Satori/Discord/QQ/WeChat/Terminal；接口与迁移背景见 [40 — 功能对齐审计](../notes/40-v1-v2-parity-audit.md) 与 [35 — 接口决策](../notes/35-v2-interface-decisions.md)）。
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
@@ -111,7 +111,7 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
   epoch 初始化水位。只有账号停用并停止所有实例后、整体删除该账号 outbox 前缀时才
   清理水位 key；不要单独删除 `...:ob:epoch`（否则旧实例可能重新获得发送权）。
 - **不要**让两个节点使用同一个 `node.id`：文件 lease 会互斥，但 Redis lease
-  的 owner 标识会混淆排障。
+  的 owner 标识会混淆排障。`node.id` 必须是 1–128 字节 ASCII `[A-Za-z0-9._-]`、以字母/数字开头结尾且不含 `..`（#700）；含 `/`、`@`、空白、Unicode、首尾 `_`/`.`/`-`、超长或显式空值会令 `--check`/doctor/启动/备份以 `config: node.id ...` 失败，且不会打开状态。省略 `node.id` 使用确定性保留回退 `_auto-<主机名hex>`，显式配置不可使用 `_` 开头。旧版曾被清洗成其他前缀（如 `node/a`→`@node/node_a`、`a.`→`@node/a`）的部署先停机按 [兼容性矩阵](../v2/compatibility.md) #700 迁移说明处理旧 `@node/<sanitized>` 记录后再升级。
 - **监听/目录拓扑校验（#646）**：会实际绑定监听的账号 reverse/webhook、启用的
   webhook connector、`admin.listen` 与独立的 `observability.pprof.listen` 在规范化后
   （通配地址/`localhost`/回环别名/端口数值）不得同端口冲突；`pprof.listen` 等于

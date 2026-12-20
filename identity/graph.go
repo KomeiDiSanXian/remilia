@@ -66,13 +66,17 @@ var ErrSelfLink = errors.New("identity: cannot link an identity to itself")
 // ErrDisabled 表示 identity 功能未启用（所有图操作都是空操作）。
 var ErrDisabled = errors.New("identity: disabled")
 
-// Validate 校验租户标识：非空且不包含 '/' 或 NUL。
+// Validate 校验租户标识：非空、不包含 '/' 或 NUL，且不是保留的
+// @node/@cluster node/cluster 插件作用域根（#702）。
 func ValidateTenant(tenant string) error {
 	if strings.TrimSpace(tenant) == "" {
 		return fmt.Errorf("%w: tenant is empty", ErrInvalidTenant)
 	}
 	if strings.ContainsAny(tenant, "/\x00") {
 		return fmt.Errorf("%w: tenant contains '/' or NUL", ErrInvalidTenant)
+	}
+	if isReservedAccountTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is reserved for node/cluster plugin-scope state namespaces; choose a different tenant name such as \"default\"", ErrInvalidTenant, tenant)
 	}
 	return nil
 }

@@ -270,36 +270,40 @@ func (s *Scheduler) effectiveMissedPolicy() (MissedPolicy, bool) {
 }
 
 type persistedSchedulerJob struct {
-	SchemaVersion int            `json:"schema_version"`
-	Name          string         `json:"name"`
-	Kind          string         `json:"kind"`
-	Schedule      string         `json:"schedule,omitempty"`
-	Timezone      string         `json:"timezone,omitempty"`
-	Jitter        time.Duration  `json:"jitter,omitempty"`
-	JitterSeed    uint64         `json:"jitter_seed,omitempty"`
-	Interval      time.Duration  `json:"interval,omitempty"`
-	Singleton     bool           `json:"singleton,omitempty"`
-	MissedPolicy  MissedPolicy   `json:"missed_policy,omitempty"`
-	MaxBackfill   int            `json:"max_backfill,omitempty"`
-	Next          time.Time      `json:"next,omitzero"`
-	Removed       bool           `json:"removed,omitempty"`
-	Canceled      bool           `json:"canceled,omitempty"`
-	HasRun        bool           `json:"has_run,omitempty"`
-	LastSuccess   bool           `json:"last_success,omitempty"`
-	LastStart     time.Time      `json:"last_start,omitzero"`
-	LastEnd       time.Time      `json:"last_end,omitzero"`
-	LastDuration  time.Duration  `json:"last_duration,omitempty"`
-	LastError     string         `json:"last_error,omitempty"`
-	Runs          int64          `json:"runs,omitempty"`
-	Failures      int64          `json:"failures,omitempty"`
-	Skips         int64          `json:"skips,omitempty"`
-	History       []RunRecord    `json:"history,omitempty"`
-	Owner         string         `json:"owner,omitempty"`
-	Epoch         uint64         `json:"epoch,omitempty"`
-	UpdatedAt     time.Time      `json:"updated_at,omitzero"`
-	MissedTotal   int64          `json:"missed_total,omitempty"`
-	LeaderSkips   int64          `json:"leader_skips,omitempty"`
-	Extra         map[string]any `json:"extra,omitempty"`
+	SchemaVersion int           `json:"schema_version"`
+	Name          string        `json:"name"`
+	Kind          string        `json:"kind"`
+	Schedule      string        `json:"schedule,omitempty"`
+	Timezone      string        `json:"timezone,omitempty"`
+	Jitter        time.Duration `json:"jitter,omitempty"`
+	JitterSeed    uint64        `json:"jitter_seed,omitempty"`
+	Interval      time.Duration `json:"interval,omitempty"`
+	Singleton     bool          `json:"singleton,omitempty"`
+	MissedPolicy  MissedPolicy  `json:"missed_policy,omitempty"`
+	MaxBackfill   int           `json:"max_backfill,omitempty"`
+	Next          time.Time     `json:"next,omitzero"`
+	Removed       bool          `json:"removed,omitempty"`
+	Canceled      bool          `json:"canceled,omitempty"`
+	HasRun        bool          `json:"has_run,omitempty"`
+	LastSuccess   bool          `json:"last_success,omitempty"`
+	LastStart     time.Time     `json:"last_start,omitzero"`
+	LastEnd       time.Time     `json:"last_end,omitzero"`
+	LastDuration  time.Duration `json:"last_duration,omitempty"`
+	LastError     string        `json:"last_error,omitempty"`
+	Runs          int64         `json:"runs,omitempty"`
+	Failures      int64         `json:"failures,omitempty"`
+	Skips         int64         `json:"skips,omitempty"`
+	History       []RunRecord   `json:"history,omitempty"`
+	// PendingOccurrences/FinalizePending 记录部分 backfill / finalize 中止后的
+	// 未完成进度（#704）：仅追加可选字段，旧读取方忽略未知字段。
+	PendingOccurrences []time.Time    `json:"pending_occurrences,omitempty"`
+	FinalizePending    bool           `json:"finalize_pending,omitempty"`
+	Owner              string         `json:"owner,omitempty"`
+	Epoch              uint64         `json:"epoch,omitempty"`
+	UpdatedAt          time.Time      `json:"updated_at,omitzero"`
+	MissedTotal        int64          `json:"missed_total,omitempty"`
+	LeaderSkips        int64          `json:"leader_skips,omitempty"`
+	Extra              map[string]any `json:"extra,omitempty"`
 }
 
 type claimRecord struct {
@@ -374,30 +378,32 @@ func (s *Scheduler) newPersistedJobLocked(j *job) persistedSchedulerJob {
 		epoch = s.dur.ownership.Epoch()
 	}
 	rec := persistedSchedulerJob{
-		SchemaVersion: schedulerSchemaVersion,
-		Name:          j.name,
-		Kind:          kindOf(j),
-		Schedule:      j.scheduleExpr,
-		Interval:      j.interval,
-		Singleton:     j.singleton,
-		MissedPolicy:  j.missedPolicy,
-		MaxBackfill:   j.maxBackfill,
-		Next:          j.next,
-		Removed:       j.removed,
-		Canceled:      j.canceled,
-		HasRun:        j.hasRun,
-		LastSuccess:   j.lastSuccess,
-		LastStart:     j.lastStart,
-		LastEnd:       j.lastEnd,
-		LastDuration:  j.lastDuration,
-		LastError:     j.lastError,
-		Runs:          j.runs,
-		Failures:      j.failures,
-		Skips:         j.skips,
-		History:       append([]RunRecord(nil), j.history...),
-		Owner:         owner,
-		Epoch:         epoch,
-		UpdatedAt:     s.now().UTC(),
+		SchemaVersion:      schedulerSchemaVersion,
+		Name:               j.name,
+		Kind:               kindOf(j),
+		Schedule:           j.scheduleExpr,
+		Interval:           j.interval,
+		Singleton:          j.singleton,
+		MissedPolicy:       j.missedPolicy,
+		MaxBackfill:        j.maxBackfill,
+		Next:               j.next,
+		Removed:            j.removed,
+		Canceled:           j.canceled,
+		HasRun:             j.hasRun,
+		LastSuccess:        j.lastSuccess,
+		LastStart:          j.lastStart,
+		LastEnd:            j.lastEnd,
+		LastDuration:       j.lastDuration,
+		LastError:          j.lastError,
+		Runs:               j.runs,
+		Failures:           j.failures,
+		Skips:              j.skips,
+		History:            append([]RunRecord(nil), j.history...),
+		PendingOccurrences: append([]time.Time(nil), j.pending...),
+		FinalizePending:    j.finalizePending,
+		Owner:              owner,
+		Epoch:              epoch,
+		UpdatedAt:          s.now().UTC(),
 	}
 	if j.schedule != nil {
 		opts := j.schedule.Options()
@@ -547,6 +553,13 @@ func (s *Scheduler) applyPersistedLocked(j *job, rec persistedSchedulerJob, raw 
 		}
 	}
 	if rec.Kind == kindOf(j) && rec.Schedule == j.scheduleExpr && rec.Interval == j.interval {
+		if rec.Canceled || rec.Removed {
+			j.pending = nil
+			j.finalizePending = false
+		} else {
+			j.pending = append([]time.Time(nil), rec.PendingOccurrences...)
+			j.finalizePending = rec.FinalizePending
+		}
 		if !rec.Next.IsZero() {
 			j.next = rec.Next
 			if j.schedule != nil && rec.Next.Before(s.now()) {
@@ -972,10 +985,12 @@ func (s *Scheduler) claimOccurrenceFor(ctx context.Context, name string, occurre
 	return false, nil
 }
 
-// releaseClaimsFor 释放本实例在未提交/未完成执行中创建的 claim（#689）。
+// releaseClaimsFor 仅释放本实例已 claim 但尚未成功提交/执行完毕的 claim（#689/#704）。
 //
+// 调用方必须只传入 claimed-but-not-committed 的触发点；已由 recordOccurrence
+// 持久化成功的触发点 claim 必须保留，以防重试/接管重复执行已完成触发点。
 // 仅删除 owner/epoch 完全匹配自己的 claim，绝不误删新 owner/新 epoch 的抢占；
-// 释放后重试可重新执行该触发点（语义仍为 at-least-once）。
+// 释放后重试可重新执行该未完成触发点（语义仍为 at-least-once）。
 func (s *Scheduler) releaseClaimsFor(name string, occurrences []time.Time, owner string, epoch uint64) {
 	if !s.durableEnabled() || len(occurrences) == 0 || owner == "" {
 		return
@@ -1019,4 +1034,15 @@ type dueTask struct {
 	j              *job
 	occurrences    []time.Time
 	prevSkipMarked bool
+	// finalizeOnly 表示触发点已在之前运行中提交，当前仅重试 finalize 持久化（#704）。
+	finalizeOnly bool
+	// planSnap 保存规划阶段对 job/metrics 的修改，未提交任何触发点即中止时回滚（#704）。
+	planSnap    *duePlanSnapshot
+	missedAdded uint64
+}
+
+type duePlanSnapshot struct {
+	skips        int64
+	history      []RunRecord
+	recoveredDue bool
 }

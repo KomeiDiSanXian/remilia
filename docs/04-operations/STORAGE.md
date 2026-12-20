@@ -7,7 +7,11 @@
 `sqlitestore.InspectFile` 与 `redisstore.Inspect`，不替代 `remilia backup/restore`、
 `remilia doctor` 或 `remilia state migrate`。除账号 bucket 外，还只读诊断 node/cluster
 插件作用域状态存储（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db` 或 Redis
-前缀 `plugin-state:`，#677）。
+前缀 `plugin-state:`，#677）。node 作用域 namespace `@node/<id>/...` 仅由经配置校验的
+`node.id`（#700：ASCII `[A-Za-z0-9._-]`、首尾字母数字、≤128、无 `..`，字面无损映射）或
+省略 `node.id` 时的确定性保留回退 `_auto-<主机名hex>` 生成；非法/空/碰撞风险 ID 在
+`--check`/doctor/启动/本命令加载配置阶段被拒绝，不会打开状态。旧版有损清洗前缀的迁移见
+[兼容性矩阵](../v2/compatibility.md) #700 行。
 
 ## 1. 只读检查：`remilia storage inspect`
 
