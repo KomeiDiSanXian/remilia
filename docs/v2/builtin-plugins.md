@@ -1,6 +1,6 @@
 # v2 内置插件清单
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20）
 
 本文列出 `master`/v2 的 `builtin/` 插件（共 **30** 个，按 `builtin/all` 的 `Factories()` 注册）。
 以 `builtin/` 源码和机器人内 `/help` 为准；本文是导航，不是 API 契约。v1 插件文档已归档，见
@@ -33,7 +33,7 @@ customcommands/autoresponder 的管理命令仍使用账号级 state，因此保
 | `antispam` | `/antispam on\|off\|status`；`limit`/`window`/`reply` | 高频发言检测与提示/拦截 | [`builtin/antispam`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/antispam) |
 | `keywordfilter` | `/filter add\|del\|list\|on\|off [word]`；`words`/`action`（`delete`\|`reply`）/`reply` | 关键词过滤，可撤回或提示；仅已授权 admin 的 `/filter` 管理命令绕过扫描，非管理员以 `/filter` 开头的消息仍按普通内容扫描过滤 | [`builtin/keywordfilter`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/keywordfilter) |
 | `moderation` | `/mute <user\|@mention> [duration]`、`/kick <user\|@mention> [reason] [--ban]`、`/warn <user\|@mention> [reason]`、`/warnings [user\|@mention]`、`/clean <数量> [用户]`；`default_mute`/`max_mute` | 禁言/踢人/警告/查警告/清屏；警告持久化到 state；`--ban` 追加封禁动作；`/clean` 同时识别 `Caps.Mentions` 与 mention 段，无法解析的 mention 返回明确错误而不是按全体撤回 | [`builtin/moderation`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/moderation) |
-| `verifycode` | `/verify on\|off\|status`；`enabled`/`timeout`/`max_attempts`/`action`（`mute`\|`kick`\|`none`）/`mute_duration` | 入群验证码（只验证“是不是新人本人”，不授予角色；角色邀请码用 `/perm code`） | [`builtin/verifycode`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/verifycode) |
+| `verifycode` | `/verify on\|off\|status`；`enabled`/`timeout`/`max_attempts`/`action`（`mute`\|`kick`\|`none`）/`mute_duration` | 入群验证码（只验证“是不是新人本人”，不授予角色；角色邀请码用 `/perm code`）；门禁读取/损坏记录/持久化失败 fail closed（`verifycode.gate` 审计 + 结构化日志 + `gate_failures_total` 指标），达到上限先持久化 `Attempts` 再惩罚、成功后写入可选 `punished` 标记并 `DeleteIf` 条件删除，删除失败不虚报成功 | [`builtin/verifycode`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/verifycode) |
 | `ratelimit` | `/rl status\|bans\|unban\|reset\|limit\|stats`；`per_minute`/`per_command`/`ban_after`/`ban_duration`/`warn`/`purge_interval` | 按用户/会话/命令的 1 分钟滑动窗口限速、自动封禁与持久化；仅已授权 admin 的 `/rl`/`/ratelimit` 管理命令绕过限速与封禁，非管理员使用该前缀仍计数/拦截/封禁；封禁/解封先持久化再更新内存顺序执行 | [`builtin/ratelimit`](https://github.com/KomeiDiSanXian/remilia/tree/master/builtin/ratelimit) |
 
 ## 自动化
