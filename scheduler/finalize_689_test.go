@@ -512,8 +512,9 @@ func TestSchedulerDuePersistenceFailureRetriesPending689(t *testing.T) {
 	})
 }
 
-// #689：recordOccurrence 成功但 finalize/advance/remove 持久化失败时回滚内存计划状态、
-// 保留 pending 并报告错误；故障清除后重试完成推进/移除。
+// #689/#704：recordOccurrence 成功但 finalize/advance/remove 持久化失败时回滚内存计划状态、
+// 保留已提交 claim 与 finalizePending 标记并报告错误；故障清除后重试只补做 finalize
+// 推进/移除，不重跑 handler、不重复记录历史。
 func TestSchedulerFinalizePersistFailureKeepsPending689(t *testing.T) {
 	forEachSchedulerBackend(t, func(t *testing.T, env *durableStoreEnv) {
 		start := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
@@ -577,21 +578,28 @@ func TestSchedulerFinalizePersistFailureKeepsPending689(t *testing.T) {
 		if err := s.RunDue(context.Background()); err != nil {
 			t.Fatalf("%s RunDue retry after finalize fault clear: %v", env.name, err)
 		}
-		if onceRuns.Load() != 2 || everyRuns.Load() != 2 {
-			t.Fatalf("%s handler runs after finalize retry once=%d every=%d, want 2/2", env.name, onceRuns.Load(), everyRuns.Load())
+		// #704：已提交触发点的 claim 未释放，finalize 重试只推进/移除，不重复执行 handler。
+		if onceRuns.Load() != 1 || everyRuns.Load() != 1 {
+			t.Fatalf("%s handler runs after finalize retry once=%d every=%d, want 1/1 (no duplicate)", env.name, onceRuns.Load(), everyRuns.Load())
 		}
-		if st, _ := s.Status("once"); !st.Removed || st.Runs != 2 || st.Failures != 0 {
+		if st, _ := s.Status("once"); !st.Removed || st.Runs != 1 || st.Failures != 0 {
 			t.Fatalf("%s once after finalize retry = %+v", env.name, st)
 		}
-		if st, _ := s.Status("every"); st.Removed || st.Runs != 2 || !st.Next.Equal(dueAt.Add(time.Hour)) {
+		if st, _ := s.Status("every"); st.Removed || st.Runs != 1 || !st.Next.Equal(dueAt.Add(time.Hour)) {
 			t.Fatalf("%s every after finalize retry = %+v", env.name, st)
 		}
 		persisted := New(WithClock(clk.Now), WithState(env.reopen()), WithNamespace(ns), WithOwnership(own))
-		if st, k := persisted.Status("once"); !k || !st.Removed || st.Runs != 2 {
+		if st, k := persisted.Status("once"); !k || !st.Removed || st.Runs != 1 {
 			t.Fatalf("%s persisted once after finalize retry = %+v ok=%v", env.name, st, k)
 		}
-		if st, k := persisted.Status("every"); !k || st.Removed || !st.Next.Equal(dueAt.Add(time.Hour)) || st.Runs != 2 {
+		if st, k := persisted.Status("every"); !k || st.Removed || !st.Next.Equal(dueAt.Add(time.Hour)) || st.Runs != 1 {
 			t.Fatalf("%s persisted every after finalize retry = %+v ok=%v", env.name, st, k)
+		}
+		for _, name := range []string{"once", "every"} {
+			hist, _ := persisted.History(name, 0)
+			if len(hist) != 1 || !hist[0].Scheduled.Equal(dueAt) {
+				t.Fatalf("%s persisted %s history after finalize retry = %+v, want one record for %s", env.name, name, hist, dueAt)
+			}
 		}
 	})
 }
