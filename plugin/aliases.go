@@ -63,6 +63,9 @@ var ErrProcessNotImplemented = core.ErrProcessNotImplemented
 //pluginlint:allow: ErrInvalidCapability is a compatibility alias for the immutable sentinel error defined in plugin/core.
 var ErrInvalidCapability = core.ErrInvalidCapability
 
+//pluginlint:allow: ErrStateSchemaMigrationUnsupported is a compatibility alias for the immutable sentinel error defined in plugin/core.
+var ErrStateSchemaMigrationUnsupported = core.ErrStateSchemaMigrationUnsupported
+
 // Number 返回 float64 指针，用于 ConfigField 的 Min/Max 边界。
 func Number(v float64) *float64 { return new(v) }
 

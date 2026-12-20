@@ -45,7 +45,7 @@ qos:
   dispatch_batch: 32        # 单个 chat 一轮最多处理的事件数
   interactive_weight: 4     # interactive:bulk 调度权重
   bulk_weight: 1
-  per_second: 0             # 每账号入口令牌桶速率；0 关闭速率限制
+  per_second: 0             # 每账号入口令牌桶速率；0 关闭速率限制；必须为有限非负值（拒绝 NaN/±Inf）
   burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))
   daily_quota: 0            # 每账号每天（UTC）入口条数；0 不限制
   over_quota: wait          # wait | reject
@@ -62,14 +62,16 @@ qos:
 | `dispatch_batch` | 32 | 单个 chat 单轮事件数上限；用尽后让出 worker |
 | `interactive_weight` | 4 | interactive 每轮获得的调度信用 |
 | `bulk_weight` | 1 | bulk 每轮获得的调度信用 |
-| `per_second` | 0（关闭） | 每账号入口令牌桶补充速率 |
+| `per_second` | 0（关闭） | 每账号入口令牌桶补充速率；有限非负值，NaN/±Inf 被拒绝（`#681`） |
 | `burst` | 0 | 令牌桶容量；0 时自动取 `max(1, ceil(per_second))` |
 | `daily_quota` | 0（关闭） | 每账号每个 UTC 日允许的入口条数 |
 | `over_quota` | `wait` | `wait` 阻塞等待；`reject` 立即返回 `ErrQuotaExceeded` |
 
-配置校验在 `--check`/热加载阶段完成：负值、`burst` 没有 `per_second`、
-非法 `over_quota`、非法时长都会拒绝启动。`qos.enabled: false` 时其余字段仍会
-校验，避免重新开启后行为突变。
+配置校验在 `--check`/热加载阶段完成：负值/负零、`qos.per_second` 的非有限浮点
+（`.nan`/`.inf`/`-.inf`）、`burst` 没有 `per_second`、非法 `over_quota`、非法时长
+都会拒绝启动。`qos.enabled: false` 时其余字段仍会校验，避免重新开启后行为突变。
+库调用方直接构造 `qos.NewLimiter`/`qos.Config.Validate` 也会独立拒绝非有限
+`per_second`，不会静默关闭限流或绕过配额。
 
 ## 3. 公平调度（Redis outbox shards）
 
@@ -261,6 +263,10 @@ qos:
 - 持久化记录损坏或状态后端读写失败时 fail closed（返回 `qos.ErrQuotaStateUnavailable`），
   不会静默放行或把配额重置为 0；重复读取统计（`Stats`）不修改记录。Redis 集成测试在
   未设置 `REDIS_URL` 时显式 skipped，由 CI service 执行。
+- `qos` 是框架核心保留 state namespace（#673）：插件 Manifest 不得声明
+  `state_namespaces: [qos]`（Manifest/Registry/pluginlint 拒绝），插件 `Context.State`
+  访问 `qos` 或其前缀返回 `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied`
+  审计；核心保留表与核心常量由漂移测试锁定，插件子命名空间/名称包含 `qos` 子串不受影响。
 
 ## 6. 指标与状态
 

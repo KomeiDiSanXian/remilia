@@ -5,8 +5,9 @@
 //   - 非 cmd/ 包不得导入 cmd/ 包；
 //   - 基础抽象包不得导入具体后端/插件/应用装配；
 //   - manifest-core 辅助包不得依赖 engine/fsm/scheduler/job/AI/state/lease/runtime；
-//   - 顶层包组之间不得出现新的循环依赖；历史循环必须在显式 allowlist 中
-//     记录 owner、移除计划与跟踪 Issue，过期条目会让检查失败。
+//   - 顶层包组之间不得出现新的任意长度循环依赖（共享 internal/archlint 的
+//     确定性 SCC 检测与包级边证据）；历史循环必须在显式 allowlist 中记录
+//     owner、移除计划与跟踪 Issue，过期条目会让检查失败。
 //
 // 用法：go run ./tools/archlint [-root .] [-json]
 package main

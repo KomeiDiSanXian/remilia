@@ -4,9 +4,9 @@ import (
 	"context"
 	"sync"
 
+	"github.com/KomeiDiSanXian/remilia/v2/delivery"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
-	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 // GuardedSpool 在 spool.Append 之前做 per-account 配额检查。
@@ -29,10 +29,10 @@ type GuardedSpool struct {
 	// accepted 记录已成功持久化、尚未 Commit 的 receipt；同 receipt 的后续
 	// Append（webhook 适配器写入后 runtime 再写、平台重投）不再重复扣配额。
 	// Commit 成功后移除，避免无界增长。
-	accepted map[transport.Receipt]struct{}
+	accepted map[delivery.Receipt]struct{}
 	// inflight 串行化同 receipt 的并发 Append，避免两个请求同时错过 accepted
 	// 后重复消费配额；等待者在前一次失败后重新尝试获取配额。
-	inflight map[transport.Receipt]chan struct{}
+	inflight map[delivery.Receipt]chan struct{}
 }
 
 var _ spool.Spool = (*GuardedSpool)(nil)
@@ -69,7 +69,7 @@ func GuardWithMode(inner spool.Spool, limiter *Limiter, account identity.Account
 }
 
 // Append 先做配额检查（reject 立即拒绝 / wait 阻塞等待），再持久化。
-func (g *GuardedSpool) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
+func (g *GuardedSpool) Append(ctx context.Context, d delivery.Delivery) (spool.Stored, error) {
 	if d.Receipt == "" {
 		// 空 receipt 交给内层 spool 返回原有错误，不登记到去重表。
 		return g.inner.Append(ctx, d)
@@ -104,7 +104,7 @@ func (g *GuardedSpool) Append(ctx context.Context, d transport.Delivery) (spool.
 }
 
 // enterAppend 返回 receipt 是否已 accepted、等待中的信号或本次是否成为 owner。
-func (g *GuardedSpool) enterAppend(receipt transport.Receipt) (accepted bool, wait <-chan struct{}, owner bool) {
+func (g *GuardedSpool) enterAppend(receipt delivery.Receipt) (accepted bool, wait <-chan struct{}, owner bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if _, ok := g.accepted[receipt]; ok {
@@ -114,7 +114,7 @@ func (g *GuardedSpool) enterAppend(receipt transport.Receipt) (accepted bool, wa
 		return false, ch, false
 	}
 	if g.inflight == nil {
-		g.inflight = make(map[transport.Receipt]chan struct{})
+		g.inflight = make(map[delivery.Receipt]chan struct{})
 	}
 	ch := make(chan struct{})
 	g.inflight[receipt] = ch
@@ -122,12 +122,12 @@ func (g *GuardedSpool) enterAppend(receipt transport.Receipt) (accepted bool, wa
 }
 
 // finishAppend 记录成功 receipt 并唤醒等待同一 receipt 的 Append。
-func (g *GuardedSpool) finishAppend(receipt transport.Receipt, ok bool) {
+func (g *GuardedSpool) finishAppend(receipt delivery.Receipt, ok bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if ok {
 		if g.accepted == nil {
-			g.accepted = make(map[transport.Receipt]struct{})
+			g.accepted = make(map[delivery.Receipt]struct{})
 		}
 		g.accepted[receipt] = struct{}{}
 	}
@@ -147,12 +147,12 @@ func (g *GuardedSpool) acquire(ctx context.Context) error {
 }
 
 // Read 实现 spool.Spool。
-func (g *GuardedSpool) Read(ctx context.Context, from transport.Pos) ([]transport.Delivery, error) {
+func (g *GuardedSpool) Read(ctx context.Context, from delivery.Pos) ([]delivery.Delivery, error) {
 	return g.inner.Read(ctx, from)
 }
 
 // Commit 实现 spool.Spool；成功后清理已提交 receipt 的配额去重记录。
-func (g *GuardedSpool) Commit(ctx context.Context, receipt transport.Receipt) error {
+func (g *GuardedSpool) Commit(ctx context.Context, receipt delivery.Receipt) error {
 	if err := g.inner.Commit(ctx, receipt); err != nil {
 		return err
 	}
@@ -163,7 +163,7 @@ func (g *GuardedSpool) Commit(ctx context.Context, receipt transport.Receipt) er
 }
 
 // Replay 实现 spool.Spool。
-func (g *GuardedSpool) Replay(ctx context.Context) (<-chan transport.Delivery, error) {
+func (g *GuardedSpool) Replay(ctx context.Context) (<-chan delivery.Delivery, error) {
 	return g.inner.Replay(ctx)
 }
 

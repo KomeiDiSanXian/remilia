@@ -1,11 +1,13 @@
 # 统一存储检查与修复（`remilia storage inspect|repair`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20）
 
-本文说明 v2 本地存储的统一只读诊断与离线安全修复命令（#558）。它复用既有的
+本文说明 v2 本地存储的统一只读诊断与离线安全修复命令（#558/#677）。它复用既有的
 `spool/wal.Inspect`、`effect/fileoutbox.Inspect`、`filestore.Inspect`、
 `sqlitestore.InspectFile` 与 `redisstore.Inspect`，不替代 `remilia backup/restore`、
-`remilia doctor` 或 `remilia state migrate`。
+`remilia doctor` 或 `remilia state migrate`。除账号 bucket 外，还只读诊断 node/cluster
+插件作用域状态存储（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db` 或 Redis
+前缀 `plugin-state:`，#677）。
 
 ## 1. 只读检查：`remilia storage inspect`
 
@@ -43,6 +45,24 @@ remilia storage inspect --config config.v2.yaml --account default/onebot/10001 -
 - `redis_state`（`state.backend: redis`，omitempty）：仅 `SCAN` 指定账号前缀统计 key/
   namespace 数与无法解析的旧键布局数量，不读取值。
 
+顶层可选 `plugin_scope`（omitempty，检测到插件作用域工件/遗留工件或 Redis 插件作用域
+记录时输出；否则保持既有报告字节不变，#677）：
+
+- 位置与计数：`backend`、`location`、`present`、`records`、`namespaces[]`；`status` 与
+  bucket 相同（`healthy`/`warning`/`error`）。
+- 加密与 key 分布（`encrypt_state` 启用时分类信封记录，不读取/输出明文与密钥材料）：
+  `encrypted`、`active_key_id`、`key_ids[]`、`active_key_records`、`old_key_records`、
+  `unknown_key_records`、`plaintext_records`、`incompatible_records`。
+- 作用域/遗留：`invalid_namespace_records`（不在 `@node/<id>/...` 或 `@cluster/...` 的记录）、
+  `leftover`、`leftover_paths[]`（例如当前 `state.backend: sqlite` 但旧
+  `<state.dir>/plugin-scope` 目录仍存在，或反之）。
+- 判定：`incompatible_records>0` 或读取/解密/打开错误为 `error`（退出码 1）；存在旧 key/
+  未知 key/明文/非法 namespace/遗留工件为 `warning`（退出码 3），同时计入顶层
+  `warnings`/`errors` 与总 `status`。`storage inspect` 只报告，不迁移/删除插件作用域数据；
+  按提示运行 `remilia state reencrypt`/`state migrate` 或在验证迁移后手动清理旧后端遗留工件。
+  `remilia doctor` 在存在同类工件时追加 `plugin-scope-state` 检查并给出相同分类；账号与
+  插件作用域诊断均不输出状态值或密钥材料。
+
 退出码契约（`inspect` 与 `repair` 共用）：
 
 | 退出码 | 含义 |
@@ -59,10 +79,11 @@ SQLite 以 immutable 快照读取主库文件（不读取未 checkpoint 的 WAL�
 ## 2. JSON 报告
 
 顶层字段：`schema`、`repair`、`status`（`healthy|warning|error`）、`healthy`、
-`warnings`、`errors`、`accounts[]`；账号项包含 `account`、`status`、`wal_spool`、
-`file_outbox`、`filestore`、`sqlite`、可选 `redis_state`、`warnings[]`、`errors[]`。
-各 bucket 内嵌 `status`、可选 `before_status`、`changed`、`actions[]`、`error`。
-所有数组按稳定顺序输出；不包含当前时间或随机字段，因此相同磁盘状态重复运行输出字节一致。
+`warnings`、`errors`、`accounts[]`、可选 `plugin_scope`；账号项包含 `account`、`status`、
+`wal_spool`、`file_outbox`、`filestore`、`sqlite`、可选 `redis_state`、`warnings[]`、
+`errors[]`。各 bucket 与 `plugin_scope` 内嵌 `status`、可选 `before_status`、`changed`、
+`actions[]`、`error`。所有数组按稳定顺序输出；不包含当前时间或随机字段，因此相同磁盘状态
+重复运行输出字节一致。
 
 ## 3. 安全修复：`remilia storage inspect --repair` / `remilia storage repair`
 
@@ -82,6 +103,7 @@ remilia storage inspect --config config.v2.yaml --repair --offline \
 | filestore | 按 ReplaceScope journal 回滚或提交、清理遗留 `.stage-*`/`.old-*`/`.state-*.tmp`/journal 临时文件，重新打开并核对目录无损坏 | 损坏快照文件或损坏 journal 直接拒绝修复，不覆盖/删除旧数据 |
 | SQLite | 仅检查；`integrity_check` 失败报告 error | 不执行隐式修复/覆盖；请从备份恢复或用 `state migrate` |
 | Redis state | 仅只读统计 | 不执行删除/改写 |
+| 插件作用域状态（`plugin_scope`） | 只读诊断 `old_key`/`plaintext`/`incompatible`/`leftover` | 不自动迁移/删除；运行 `remilia state reencrypt --offline` 迁移密钥、`remilia state migrate` 迁移后端，验证后手动清理旧后端遗留工件 |
 
 所有权与审计：
 
@@ -97,11 +119,14 @@ remilia storage inspect --config config.v2.yaml --repair --offline \
 
 ## 4. 限制与测试覆盖
 
-- 范围仅覆盖本地 WAL spool、本地文件 outbox、filestore、SQLite 与 Redis state 只读统计；
-  Redis spool/outbox 流与对象存储媒体深度校验不在本命令范围（分别由 `remilia-replay` /
-  `remilia-dlq` / 备份媒体检查覆盖）。
+- 范围覆盖本地 WAL spool、本地文件 outbox、filestore、SQLite、Redis state 只读统计与
+  node/cluster 插件作用域状态（file `<state.dir>/plugin-scope`、sqlite `<state.dir>/plugin-scope.db`、
+  Redis 前缀 `plugin-state:`）只读诊断；Redis spool/outbox 流与对象存储媒体深度校验不在本命令
+  范围（分别由 `remilia-replay` / `remilia-dlq` / 备份媒体检查覆盖）。
 - 多账号修复逐个账号执行，不是跨账号事务；已修复账号保持完整，后续可重跑。
 - 不提供后台自动修复或远程管理 API；inspect 在运行中只读可用，repair 必须停机或持租约。
 - 已验证：健康/撕裂/损坏/孤儿/journal 崩溃窗口/只读哈希不变/重复输出确定性/lease 拒绝/
-  SQLite 只读完整性/corrupt snapshot 拒绝/修复幂等与审计；Redis state inspect 测试在设置
+  SQLite 只读完整性/corrupt snapshot 拒绝/修复幂等与审计；#677 插件作用域 plaintext/old-key/
+  incompatible/leftover 报告与 doctor `plugin-scope-state` 检查见
+  `cmd/remilia/plugin_scope_inspect_677_test.go`。Redis state/插件作用域 inspect 测试在设置
   `REDIS_URL` 时执行，本地未配置时显式跳过。

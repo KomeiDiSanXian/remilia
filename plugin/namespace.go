@@ -186,6 +186,11 @@ func (s *ownedStateStore) mapNamespace(namespace string) (string, error) {
 			return namespace, nil
 		}
 	}
+	// 核心保留 namespace（含 qos）必须优先于声明列表检查：即使声明校验被绕过，
+	// 已声明该 namespace 的插件也不得访问核心状态（#673 纵深防御）。
+	if IsReservedCoreStateNamespace(namespace) {
+		return deny("core framework namespace")
+	}
 	switch s.mode {
 	case stateNamespaceDeclared:
 		for owned := range s.owned {
@@ -193,17 +198,11 @@ func (s *ownedStateStore) mapNamespace(namespace string) (string, error) {
 				return namespace, nil
 			}
 		}
-		if IsReservedCoreStateNamespace(namespace) {
-			return deny("core framework namespace")
-		}
 		if owner, ok := s.owners(namespace); ok && owner != s.plugin {
 			return deny("owned by plugin " + owner)
 		}
 		return deny("namespace is not declared by plugin")
 	default:
-		if IsReservedCoreStateNamespace(namespace) {
-			return deny("core framework namespace")
-		}
 		if owner, ok := s.owners(namespace); ok && owner != s.plugin {
 			return deny("owned by plugin " + owner)
 		}
@@ -232,6 +231,12 @@ func (s *ownedStateStore) Put(ctx context.Context, namespace, key string, value 
 		if err := validatePluginWriteSchema(value, s.schemaVersion); err != nil {
 			return err
 		}
+		// 写前读取并拒绝覆盖未来/损坏版本记录（#674）。state.Store 没有带条件的
+		// Put；对 CAS/CASWithTTL/DeleteIf 使用后端条件操作关闭并发窗口，Put 的
+		// 残余窗口见 docs/v2/compatibility.md。
+		if _, _, err := s.readExistingForMutation(ctx, mapped, namespace, key); err != nil {
+			return err
+		}
 	}
 	return s.base.Put(ctx, mapped, key, value, opts...)
 }
@@ -245,6 +250,12 @@ func (s *ownedStateStore) CAS(ctx context.Context, namespace, key string, old, n
 		if err := validatePluginWriteSchema(new, s.schemaVersion); err != nil {
 			return false, err
 		}
+		if err := s.guardOldValueSchema(old, mapped, namespace, key); err != nil {
+			return false, err
+		}
+		if _, _, err := s.readExistingForMutation(ctx, mapped, namespace, key); err != nil {
+			return false, err
+		}
 	}
 	return s.base.CAS(ctx, mapped, key, old, new)
 }
@@ -252,6 +263,36 @@ func (s *ownedStateStore) CAS(ctx context.Context, namespace, key string, old, n
 func (s *ownedStateStore) Delete(ctx context.Context, namespace, key string) error {
 	mapped, err := s.mapNamespace(namespace)
 	if err != nil {
+		return err
+	}
+	if s.schemaVersion <= 0 {
+		return s.base.Delete(ctx, mapped, key)
+	}
+	// 优先使用后端原子条件删除（CondDelete）循环重读并重新校验，关闭
+	// read-then-delete 的 TOCTOU 窗口；版本/并发变化时不会误删新写入的未来记录。
+	if cond, ok := s.base.(state.CondDelete); ok {
+		for range maxStateMutationRetries {
+			raw, exists, err := s.readExistingForMutation(ctx, mapped, namespace, key)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return nil
+			}
+			deleted, err := cond.DeleteIf(ctx, mapped, key, raw)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return nil
+			}
+		}
+		return fmt.Errorf("plugin: delete %s/%s contended for %d attempts", namespace, key, maxStateMutationRetries)
+	}
+	// 后端未实现 CondDelete 时退化为读取校验后 Delete；残余窗口记录在
+	// docs/v2/compatibility.md。
+	_, exists, err := s.readExistingForMutation(ctx, mapped, namespace, key)
+	if err != nil || !exists {
 		return err
 	}
 	return s.base.Delete(ctx, mapped, key)
@@ -290,6 +331,12 @@ func (s *ownedTTL) CASWithTTL(ctx context.Context, namespace, key string, old, n
 		if err := validatePluginWriteSchema(new, s.schemaVersion); err != nil {
 			return false, err
 		}
+		if err := s.guardOldValueSchema(old, mapped, namespace, key); err != nil {
+			return false, err
+		}
+		if _, _, err := s.readExistingForMutation(ctx, mapped, namespace, key); err != nil {
+			return false, err
+		}
 	}
 	return s.base.(state.TTLCAS).CASWithTTL(ctx, mapped, key, old, new, ttl)
 }
@@ -300,6 +347,14 @@ func (s *ownedDelete) DeleteIf(ctx context.Context, namespace, key string, old [
 	mapped, err := s.mapNamespace(namespace)
 	if err != nil {
 		return false, err
+	}
+	if s.schemaVersion > 0 {
+		if err := s.guardOldValueSchema(old, mapped, namespace, key); err != nil {
+			return false, err
+		}
+		if _, _, err := s.readExistingForMutation(ctx, mapped, namespace, key); err != nil {
+			return false, err
+		}
 	}
 	return s.base.(state.CondDelete).DeleteIf(ctx, mapped, key, old)
 }
@@ -315,6 +370,12 @@ func (s *ownedTTLDelete) CASWithTTL(ctx context.Context, namespace, key string, 
 		if err := validatePluginWriteSchema(new, s.schemaVersion); err != nil {
 			return false, err
 		}
+		if err := s.guardOldValueSchema(old, mapped, namespace, key); err != nil {
+			return false, err
+		}
+		if _, _, err := s.readExistingForMutation(ctx, mapped, namespace, key); err != nil {
+			return false, err
+		}
 	}
 	return s.base.(state.TTLCAS).CASWithTTL(ctx, mapped, key, old, new, ttl)
 }
@@ -323,6 +384,14 @@ func (s *ownedTTLDelete) DeleteIf(ctx context.Context, namespace, key string, ol
 	mapped, err := s.mapNamespace(namespace)
 	if err != nil {
 		return false, err
+	}
+	if s.schemaVersion > 0 {
+		if err := s.guardOldValueSchema(old, mapped, namespace, key); err != nil {
+			return false, err
+		}
+		if _, _, err := s.readExistingForMutation(ctx, mapped, namespace, key); err != nil {
+			return false, err
+		}
 	}
 	return s.base.(state.CondDelete).DeleteIf(ctx, mapped, key, old)
 }

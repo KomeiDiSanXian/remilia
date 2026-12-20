@@ -27,6 +27,7 @@ type ExternalPlugin struct {
 	Events       []string `yaml:"events"`
 	Capabilities []string `yaml:"capabilities,omitempty"`
 	// StateSchemaVersion 是签名 manifest 声明的持久化状态 schema 版本（#649）。
+	// 外部 WASM 插件当前仅支持 0；非零在 manifest/材料化阶段被拒绝（#676）。
 	StateSchemaVersion int            `yaml:"state_schema_version,omitempty"`
 	Extra              map[string]any `yaml:",inline" json:"extra,omitempty"`
 }
@@ -337,7 +338,7 @@ func mergeExternalPluginNode(existing, rendered *yaml.Node) *yaml.Node {
 
 func isManagedExternalPluginKey(key string) bool {
 	switch key {
-	case "name", "path", "version", "scope", "events", "capabilities":
+	case "name", "path", "version", "scope", "events", "capabilities", "state_schema_version":
 		return true
 	default:
 		return false

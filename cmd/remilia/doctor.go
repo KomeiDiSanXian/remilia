@@ -234,7 +234,47 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 		out.Secrets = append(out.Secrets, connectorSecrets(account)...)
 	}
 	out.Secrets = append(out.Secrets, pluginRegistrySecrets(cfg)...)
+	out.PluginScope = projectDoctorPluginScope(cfg)
 	return out
+}
+
+// projectDoctorPluginScope 投影 node/cluster 插件作用域状态诊断（#677）。
+// 仅当当前 file/sqlite 配置存在插件作用域工件（含另一后端遗留工件）或使用
+// Redis 后端时启用；回调只读且结果不含密钥材料。
+func projectDoctorPluginScope(cfg *Config) *doctor.PluginScopeConfig {
+	if cfg == nil || !app.PluginScopeArtifactsPresent(cfg) {
+		return nil
+	}
+	return &doctor.PluginScopeConfig{
+		Enabled: true,
+		Inspect: func(ctx context.Context) doctor.PluginScopeStatus {
+			res := app.InspectPluginScopeState(ctx, cfg, app.PluginScopeStoreSpec{})
+			status := doctor.PluginScopeStatus{
+				Backend:                 res.Backend,
+				Location:                res.Location,
+				Present:                 res.Present,
+				Records:                 res.Records,
+				Namespaces:              append([]string(nil), res.Namespaces...),
+				Encrypted:               res.Encrypted,
+				ActiveKeyID:             res.ActiveKeyID,
+				KeyIDs:                  append([]string(nil), res.KeyIDs...),
+				ActiveKeyRecords:        res.ActiveKeyRecords,
+				OldKeyRecords:           res.OldKeyRecords,
+				UnknownKeyRecords:       res.UnknownKeyRecords,
+				PlaintextRecords:        res.PlaintextRecords,
+				IncompatibleRecords:     res.IncompatibleRecords,
+				InvalidNamespaceRecords: res.InvalidNamespaceRecords,
+				Leftover:                res.Leftover,
+				LeftoverPaths:           append([]string(nil), res.LeftoverPaths...),
+				AllowLegacyPlaintext:    cfg.Secrets.Encryption.AllowsLegacyPlaintext(),
+				Error:                   res.Error,
+			}
+			if status.Error != "" {
+				status.Error = secret.Redact(status.Error, cfg.SecretValues()...)
+			}
+			return status
+		},
+	}
 }
 
 // projectDoctorSecrets 把 app 密钥诊断投影为 doctor 类型（不含密钥值）。

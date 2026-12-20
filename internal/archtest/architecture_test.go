@@ -1,4 +1,4 @@
-// Package archtest 执行 v2 架构依赖方向/禁止边/组级循环的确定性检查（#626/#627）。
+// Package archtest 执行 v2 架构依赖方向/禁止边/组级循环的确定性检查（#626/#627/#675）。
 package archtest
 
 import (
@@ -6,9 +6,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"testing"
+
+	corearch "github.com/KomeiDiSanXian/remilia/v2/internal/archlint"
 )
 
 const modulePath = "github.com/KomeiDiSanXian/remilia/v2"
@@ -117,114 +118,67 @@ func TestRuntimeImportsAreNarrow626627(t *testing.T) {
 	}
 }
 
-// TestNoCoreGroupCycles626627 验证 media/transport/spool/state/secret/delivery
-// 的核心组级依赖无环（#627）；违反方向的新增 import 会使测试失败。
+// TestNoCoreGroupCycles626627 验证全模块顶层包组图（共享 internal/archlint，
+// 与 tools/archlint 同一语义，#675）无任意长度依赖循环，并回归 #627 的
+// media/transport/spool/state/secret/delivery 子集方向约束。
 func TestNoCoreGroupCycles626627(t *testing.T) {
 	imports := packageImports(t)
-	groups := []string{"media", "transport", "spool", "state", "secret", "delivery"}
-	inGroup := make(map[string]bool, len(groups))
-	for _, g := range groups {
-		inGroup[g] = true
-	}
-	groupOf := func(importPath string) string {
-		rel := strings.TrimPrefix(importPath, modulePath+"/")
-		if rel == importPath {
-			return ""
-		}
-		if i := strings.IndexByte(rel, '/'); i >= 0 {
-			rel = rel[:i]
-		}
-		if !inGroup[rel] {
-			return ""
-		}
-		return rel
-	}
-	graph := make(map[string]map[string]bool)
+	pkgs := make([]corearch.Package, 0, len(imports))
 	for pkg, imps := range imports {
-		from := groupOf(pkg)
-		if from == "" {
-			continue
-		}
-		for _, imp := range imps {
-			to := groupOf(imp)
-			if to == "" || to == from {
-				continue
-			}
-			if graph[from] == nil {
-				graph[from] = make(map[string]bool)
-			}
-			graph[from][to] = true
+		pkgs = append(pkgs, corearch.Package{ImportPath: pkg, Imports: imps})
+	}
+	graph := corearch.BuildGroupGraph(modulePath, pkgs)
+	cycles := corearch.DetectGroupCycles(graph.Edges)
+	if len(cycles) > 0 {
+		t.Fatalf("top-level group dependency cycle detected (shared archlint graph): %v", cycles)
+	}
+	for _, group := range []string{"media", "transport", "spool", "state", "secret", "delivery", "effect", "qos"} {
+		if _, ok := graph.Edges[group]; !ok {
+			t.Errorf("group %q missing from full archlint group graph", group)
 		}
 	}
-	if cycle := findCycle(graph); len(cycle) > 0 {
-		t.Fatalf("core group-level dependency cycle detected: %s", strings.Join(cycle, " -> "))
-	}
-	// 断言关键方向：media 只依赖 transport；spool 不依赖 transport；secret 不依赖 state。
-	if graph["spool"]["transport"] {
+	// 断言关键方向：media 只依赖 transport；spool 不依赖 transport；
+	// secret 不依赖 state；qos 使用 delivery 中立类型而不依赖 transport（#675）。
+	if graph.Edges["spool"]["transport"] {
 		t.Error("spool must not depend on transport (use delivery wire types)")
 	}
-	if graph["secret"]["state"] {
+	if graph.Edges["secret"]["state"] {
 		t.Error("secret must not depend on state")
 	}
-	if graph["media"]["transport"] == false {
-		res := make([]string, 0, len(graph["media"]))
-		for g := range graph["media"] {
-			res = append(res, g)
-		}
-		sort.Strings(res)
-		t.Logf("media core group edges = %v", res)
+	if graph.Edges["qos"]["transport"] {
+		t.Error("qos must not depend on transport (use delivery wire types, #675)")
+	}
+	if !graph.Edges["media"]["transport"] {
+		t.Logf("media -> transport edge not present; current media groups present=%v", len(graph.Edges["media"]))
 	}
 }
 
-func findCycle(graph map[string]map[string]bool) []string {
-	const (
-		white = 0
-		gray  = 1
-		black = 2
-	)
-	color := make(map[string]int)
-	var stack []string
-	var visit func(string) []string
-	visit = func(node string) []string {
-		color[node] = gray
-		stack = append(stack, node)
-		neighbors := make([]string, 0, len(graph[node]))
-		for next := range graph[node] {
-			neighbors = append(neighbors, next)
-		}
-		sort.Strings(neighbors)
-		for _, next := range neighbors {
-			switch color[next] {
-			case gray:
-				for i, n := range stack {
-					if n == next {
-						out := append([]string(nil), stack[i:]...)
-						return append(out, next)
-					}
-				}
-			case white:
-				if cycle := visit(next); len(cycle) > 0 {
-					return cycle
-				}
-			}
-		}
-		stack = stack[:len(stack)-1]
-		color[node] = black
-		return nil
+// TestCoreSubsetCycleDetectionUsesSharedArchlintGraph675 回归 #675：旧
+// internal/archtest 仅覆盖 media/transport/spool/state/secret/delivery 子集
+// 且与 archlint 的 pair-only 实现分歧；现在 synthetic 3-node 子集循环必须
+// 被共享的 BuildGroupGraph/DetectGroupCycles 检出，并带确定性包级边证据。
+func TestCoreSubsetCycleDetectionUsesSharedArchlintGraph675(t *testing.T) {
+	pkgs := []corearch.Package{
+		{ImportPath: modulePath + "/media/cache", Imports: []string{modulePath + "/transport"}},
+		{ImportPath: modulePath + "/transport", Imports: []string{modulePath + "/spool/wal"}},
+		{ImportPath: modulePath + "/spool/wal", Imports: []string{modulePath + "/media"}},
 	}
-	nodes := make([]string, 0, len(graph))
-	for node := range graph {
-		nodes = append(nodes, node)
+	graph := corearch.BuildGroupGraph(modulePath, pkgs)
+	cycles := corearch.DetectGroupCycles(graph.Edges)
+	if len(cycles) != 1 || strings.Join(cycles[0], ",") != "media,spool,transport" {
+		t.Fatalf("shared graph cycles = %v, want [[media spool transport]]", cycles)
 	}
-	sort.Strings(nodes)
-	for _, node := range nodes {
-		if color[node] == white {
-			if cycle := visit(node); len(cycle) > 0 {
-				return cycle
-			}
+	msg := graph.CycleMessage(cycles[0])
+	for _, want := range []string{
+		"media <-> spool <-> transport",
+		"media imports transport via " + modulePath + "/media/cache",
+		"transport imports spool via " + modulePath + "/transport",
+		"spool imports media via " + modulePath + "/spool/wal",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("cycle message = %q, want substring %q", msg, want)
 		}
 	}
-	return nil
 }
 
 func TestFindCycleDetectsSyntheticCycle(t *testing.T) {
@@ -233,14 +187,15 @@ func TestFindCycleDetectsSyntheticCycle(t *testing.T) {
 		"b": {"c": true},
 		"c": {"a": true},
 	}
-	if cycle := findCycle(graph); len(cycle) == 0 {
-		t.Fatal("findCycle failed to detect synthetic a->b->c->a cycle")
+	cycles := corearch.DetectGroupCycles(graph)
+	if len(cycles) != 1 || strings.Join(cycles[0], ",") != "a,b,c" {
+		t.Fatalf("DetectGroupCycles(a->b->c->a) = %v, want [[a b c]]", cycles)
 	}
 	acyclic := map[string]map[string]bool{
 		"a": {"b": true},
 		"b": {"c": true},
 	}
-	if cycle := findCycle(acyclic); len(cycle) != 0 {
-		t.Fatalf("findCycle reported cycle on DAG: %v", cycle)
+	if cycles := corearch.DetectGroupCycles(acyclic); len(cycles) != 0 {
+		t.Fatalf("DetectGroupCycles reported cycle on DAG: %v", cycles)
 	}
 }

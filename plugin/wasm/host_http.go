@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -52,17 +53,22 @@ type HTTPPolicy struct {
 	MaxResponseBytes int64
 	Timeout          time.Duration
 	Secrets          map[string]string
+	// AllowPrivateNetworks 显式允许目标解析到回环/私有/链路本地/ULA/CGNAT 等
+	// 非公网地址（#683），默认 false（拒绝所有非公网地址）。即使为 true，
+	// 多播/未指定/已知云元数据地址仍始终拒绝。不要在不可信插件上开启。
+	AllowPrivateNetworks bool
 }
 
 func normalizedHTTPPolicy(policy HTTPPolicy) HTTPPolicy {
 	out := HTTPPolicy{
-		AllowedHosts:     trimLowerList(policy.AllowedHosts),
-		AllowedSchemes:   trimLowerList(policy.AllowedSchemes),
-		AllowedMethods:   trimUpperList(policy.AllowedMethods),
-		AllowedHeaders:   trimLowerList(policy.AllowedHeaders),
-		MaxRequestBytes:  policy.MaxRequestBytes,
-		MaxResponseBytes: policy.MaxResponseBytes,
-		Timeout:          policy.Timeout,
+		AllowedHosts:         trimLowerList(policy.AllowedHosts),
+		AllowedSchemes:       trimLowerList(policy.AllowedSchemes),
+		AllowedMethods:       trimUpperList(policy.AllowedMethods),
+		AllowedHeaders:       trimLowerList(policy.AllowedHeaders),
+		MaxRequestBytes:      policy.MaxRequestBytes,
+		MaxResponseBytes:     policy.MaxResponseBytes,
+		Timeout:              policy.Timeout,
+		AllowPrivateNetworks: policy.AllowPrivateNetworks,
 	}
 	if len(out.AllowedSchemes) == 0 {
 		out.AllowedSchemes = []string{"https"}
@@ -191,14 +197,47 @@ func forbiddenGuestHeader(name string) bool {
 	}
 }
 
-func newSafeHTTPClient() *http.Client {
-	transport := &http.Transport{
-		// 不允许通过环境代理绕过目标 allowlist。
-		Proxy: nil,
-		DialContext: (&net.Dialer{
+// HTTPResolveFunc 解析受控 HTTP 目标主机名为 IP 列表（测试/嵌入注入）。
+type HTTPResolveFunc func(ctx context.Context, host string) ([]netip.Addr, error)
+
+// HTTPDialFunc 在校验并固定目标 IP 后执行底层直连拨号（测试/嵌入注入）。
+// address 始终是已校验的字面量 IP:port，而不是原始主机名。
+type HTTPDialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// errHTTPTargetResolveFailed 表示目标主机名解析失败或未返回地址；宿主对外只
+// 返回安全分类，不回显解析器错误中的内部地址。
+var errHTTPTargetResolveFailed = errors.New("wasm: http target resolution failed")
+
+func defaultHTTPResolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+type safeHTTPDialer struct {
+	resolver     HTTPResolveFunc
+	dial         HTTPDialFunc
+	allowPrivate bool
+}
+
+func newSafeHTTPClient(policy HTTPPolicy, resolver HTTPResolveFunc, dial HTTPDialFunc) *http.Client {
+	if resolver == nil {
+		resolver = defaultHTTPResolve
+	}
+	if dial == nil {
+		dialer := &net.Dialer{
 			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}
+		dial = dialer.DialContext
+	}
+	d := &safeHTTPDialer{
+		resolver:     resolver,
+		dial:         dial,
+		allowPrivate: policy.AllowPrivateNetworks,
+	}
+	transport := &http.Transport{
+		// 不允许通过环境代理绕过目标 allowlist。
+		Proxy:               nil,
+		DialContext:         d.dialContext,
 		TLSHandshakeTimeout: 5 * time.Second,
 		MaxIdleConns:        8,
 		MaxIdleConnsPerHost: 2,
@@ -212,6 +251,179 @@ func newSafeHTTPClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// dialContext 只把已校验的字面量 IP 交给底层拨号器，避免解析后再按主机名
+// 二次解析造成 DNS rebinding。DNS 返回多条记录时要求全部通过 IP 策略。
+func (d *safeHTTPDialer) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, errHTTPTargetResolveFailed
+	}
+	addrs, err := resolveHTTPTargetAddrs(ctx, host, d.resolver)
+	if err != nil {
+		return nil, err
+	}
+	validated := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		if err := validateHTTPTargetAddr(addr, d.allowPrivate); err != nil {
+			return nil, err
+		}
+		validated = append(validated, addr.Unmap())
+	}
+	var lastErr error
+	for _, addr := range validated {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		pinned := net.JoinHostPort(addr.String(), port)
+		conn, dialErr := d.dial(ctx, network, pinned)
+		if dialErr == nil {
+			return conn, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		lastErr = dialErr
+	}
+	if lastErr == nil {
+		return nil, errHTTPTargetResolveFailed
+	}
+	return nil, fmt.Errorf("dial target failed: %w", lastErr)
+}
+
+func resolveHTTPTargetAddrs(ctx context.Context, host string, resolver HTTPResolveFunc) ([]netip.Addr, error) {
+	normalized := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if normalized == "" {
+		return nil, errHTTPTargetResolveFailed
+	}
+	if addr, err := netip.ParseAddr(normalized); err == nil {
+		if addr.Zone() != "" || !addr.IsValid() {
+			return nil, fmt.Errorf("%w: scoped address", ErrHTTPTargetDenied)
+		}
+		return []netip.Addr{addr}, nil
+	}
+	if resolver == nil {
+		resolver = defaultHTTPResolve
+	}
+	addrs, err := resolver(ctx, normalized)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, errHTTPTargetResolveFailed
+	}
+	if len(addrs) == 0 {
+		return nil, errHTTPTargetResolveFailed
+	}
+	for _, addr := range addrs {
+		if !addr.IsValid() {
+			return nil, errHTTPTargetResolveFailed
+		}
+	}
+	return addrs, nil
+}
+
+func validateHTTPTargetAddr(addr netip.Addr, allowPrivate bool) error {
+	if !addr.IsValid() {
+		return fmt.Errorf("%w: invalid address", ErrHTTPTargetDenied)
+	}
+	if addr.Zone() != "" {
+		return fmt.Errorf("%w: scoped address", ErrHTTPTargetDenied)
+	}
+	addr = addr.Unmap()
+	if isMetadataHTTPAddr(addr) {
+		return fmt.Errorf("%w: metadata address", ErrHTTPTargetDenied)
+	}
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsLinkLocalMulticast() {
+		return fmt.Errorf("%w: non-public address", ErrHTTPTargetDenied)
+	}
+	if !isNonPublicHTTPAddr(addr) {
+		return nil
+	}
+	if allowPrivate && isPrivateOptInHTTPAddr(addr) {
+		return nil
+	}
+	return fmt.Errorf("%w: non-public address", ErrHTTPTargetDenied)
+}
+
+func isMetadataHTTPAddr(addr netip.Addr) bool {
+	if addr.Is4() {
+		a := addr.As4()
+		switch a {
+		case [4]byte{169, 254, 169, 254}, // AWS/GCP/Azure IMDS
+			[4]byte{169, 254, 170, 2},   // AWS ECS task metadata
+			[4]byte{100, 100, 100, 200}, // Alibaba Cloud metadata
+			[4]byte{192, 0, 0, 192}:     // Oracle Cloud metadata
+			return true
+		}
+		return false
+	}
+	return addr == netip.MustParseAddr("fd00:ec2::254") // AWS IPv6 IMDS
+}
+
+func isNonPublicHTTPAddr(addr netip.Addr) bool {
+	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	if addr.Is4() {
+		a := addr.As4()
+		switch {
+		case a[0] == 0: // 0.0.0.0/8
+			return true
+		case a[0] == 100 && a[1]&0xc0 == 64: // 100.64.0.0/10 CGNAT
+			return true
+		case a[0] == 192 && a[1] == 0 && a[2] == 0: // 192.0.0.0/24
+			return true
+		case a[0] == 198 && a[1]&0xfe == 18: // 198.18.0.0/15 benchmark
+			return true
+		case a[0] >= 224: // multicast/reserved/broadcast
+			return true
+		}
+		return false
+	}
+	b := addr.As16()
+	if b[0] == 0xfe && b[1]&0xc0 == 0xc0 { // fec0::/10 deprecated site-local
+		return true
+	}
+	// IPv4-compatible ::/96（已废弃）可能被内核映射到 IPv4。
+	allZero := true
+	for _, v := range b[:12] {
+		if v != 0 {
+			allZero = false
+			break
+		}
+	}
+	return allZero
+}
+
+func isPrivateOptInHTTPAddr(addr netip.Addr) bool {
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	if addr.Is4() {
+		a := addr.As4()
+		return a[0] == 100 && a[1]&0xc0 == 64
+	}
+	return false
+}
+
+func parseLiteralHostIP(hostname string) (netip.Addr, bool) {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(hostname), ".")
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+func (p *Plugin) httpTargetDeniedError() *HostError {
+	herr := p.hostError(HostErrDenied, plugin.CapabilityHTTP, "http target address is not allowed by network policy")
+	herr.cause = ErrHTTPTargetDenied
+	return herr
 }
 
 type httpHostAuth struct {
@@ -266,6 +478,12 @@ func (p *Plugin) handleHTTP(ctx context.Context, raw []byte) (any, *HostError) {
 	}
 	if !hostAllowlisted(parsed, policy.AllowedHosts) {
 		return nil, p.hostError(HostErrDenied, plugin.CapabilityHTTP, "http host is not allowlisted")
+	}
+	// 字面量 IP 主机同样受网络策略约束，且必须在发出请求/拨号前拒绝。
+	if literal, ok := parseLiteralHostIP(parsed.Hostname()); ok {
+		if err := validateHTTPTargetAddr(literal, policy.AllowPrivateNetworks); err != nil {
+			return nil, p.httpTargetDeniedError()
+		}
 	}
 
 	if len(req.Headers) > maxHTTPRequestHeader {
@@ -351,7 +569,7 @@ func (p *Plugin) handleHTTP(ctx context.Context, raw []byte) (any, *HostError) {
 	p.stats.httpRequests.Add(1)
 	client := p.httpClient
 	if client == nil {
-		client = newSafeHTTPClient()
+		client = newSafeHTTPClient(policy, p.httpResolver, p.httpDialContext)
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -401,10 +619,14 @@ func (p *Plugin) handleHTTP(ctx context.Context, raw []byte) (any, *HostError) {
 
 func (p *Plugin) httpRequestError(ctx, reqCtx context.Context, err error) *HostError {
 	switch {
+	case errors.Is(err, ErrHTTPTargetDenied):
+		return p.httpTargetDeniedError()
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(reqCtx.Err(), context.DeadlineExceeded):
 		return p.hostError(HostErrTimeout, plugin.CapabilityHTTP, "http request timed out")
 	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
 		return p.hostError(HostErrCanceled, plugin.CapabilityHTTP, "http request canceled")
+	case errors.Is(err, errHTTPTargetResolveFailed):
+		return p.hostError(HostErrUnavailable, plugin.CapabilityHTTP, "http target resolution failed")
 	default:
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
 			err = urlErr.Err
@@ -432,19 +654,32 @@ func hostAllowlisted(u *url.URL, allowed []string) bool {
 		return false
 	}
 	hostname := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	hostport := strings.ToLower(u.Host)
+	port := u.Port()
 	for _, raw := range allowed {
 		entry := strings.ToLower(strings.TrimSpace(raw))
 		if entry == "" {
 			continue
 		}
-		if strings.Contains(entry, ":") {
-			if entry == hostport {
+		if host, entryPort, err := net.SplitHostPort(entry); err == nil {
+			if entryPort != "" && strings.TrimSuffix(host, ".") == hostname && entryPort == port {
 				return true
 			}
 			continue
 		}
-		if entry == hostname {
+		if strings.HasPrefix(entry, "[") && strings.HasSuffix(entry, "]") {
+			if strings.TrimSuffix(strings.TrimSuffix(entry, "]"), "[") == hostname {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(entry, ":") {
+			if _, err := netip.ParseAddr(strings.TrimSuffix(entry, ".")); err == nil &&
+				strings.TrimSuffix(entry, ".") == hostname {
+				return true
+			}
+			continue
+		}
+		if strings.TrimSuffix(entry, ".") == hostname {
 			return true
 		}
 	}

@@ -163,6 +163,10 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 	if err != nil {
 		return err
 	}
+	pluginScopeEntries, havePluginScope, err := buildRestorePluginScopePlan(archive, opts.Account == "")
+	if err != nil {
+		return err
+	}
 	// 目标非空检查（默认禁止静默覆盖）。
 	for i := range plans {
 		if err := ctx.Err(); err != nil {
@@ -176,6 +180,16 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 		if len(existing) > 0 && !opts.Overwrite {
 			return fmt.Errorf("%w: target account %s is not empty (%d record(s)); restore requires an empty target or explicit --overwrite (audited)",
 				backup.ErrTargetNotEmpty, plan.Account.AccountRef().Key(), len(existing))
+		}
+	}
+	if havePluginScope {
+		existing, err := snapshotPluginScopeTarget(ctx, cfg, backend)
+		if err != nil {
+			return fmt.Errorf("inspect target plugin-scope state: %w", err)
+		}
+		if len(existing) > 0 && !opts.Overwrite {
+			return fmt.Errorf("%w: target plugin-scope state is not empty (%d record(s)); restore requires an empty target or explicit --overwrite (audited)",
+				backup.ErrTargetNotEmpty, len(existing))
 		}
 	}
 	if haveMedia {
@@ -199,11 +213,14 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 			totalRecords += len(plan.Entries)
 			fmt.Fprintf(stdout, "dry-run: would restore account=%s records=%d\n", plan.Account.AccountRef().Key(), len(plan.Entries))
 		}
+		if havePluginScope {
+			fmt.Fprintf(stdout, "dry-run: would restore plugin-scope records=%d\n", len(pluginScopeEntries))
+		}
 		if haveMedia {
 			fmt.Fprintf(stdout, "dry-run: would restore media files=%d\n", len(mediaFiles))
 		}
-		fmt.Fprintf(stdout, "dry-run: restore plan archive=%s accounts=%d media=%t records=%d overwrite=%t\n",
-			opts.Archive, len(plans), haveMedia, totalRecords, opts.Overwrite)
+		fmt.Fprintf(stdout, "dry-run: restore plan archive=%s accounts=%d media=%t plugin_scope=%t records=%d overwrite=%t\n",
+			opts.Archive, len(plans), haveMedia, havePluginScope, totalRecords, opts.Overwrite)
 		return nil
 	}
 	var auditLog *control.FileAuditLog
@@ -254,6 +271,14 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 			return err
 		}
 		if err := restoreAccountState(ctx, cfg, plan, backend); err != nil {
+			return err
+		}
+	}
+	if havePluginScope {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := restorePluginScopeState(ctx, cfg, pluginScopeEntries, backend); err != nil {
 			return err
 		}
 	}
@@ -323,8 +348,8 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 	for _, plan := range plans {
 		totalRecords += len(plan.Entries)
 	}
-	fmt.Fprintf(stdout, "restored archive=%s accounts=%d media=%t records=%d overwrite=%t doctor=pass\n",
-		opts.Archive, len(plans), haveMedia, totalRecords, opts.Overwrite)
+	fmt.Fprintf(stdout, "restored archive=%s accounts=%d media=%t plugin_scope=%t records=%d overwrite=%t doctor=pass\n",
+		opts.Archive, len(plans), haveMedia, havePluginScope, totalRecords, opts.Overwrite)
 	return nil
 }
 
@@ -551,12 +576,16 @@ func restoreAccountState(ctx context.Context, cfg *app.Config, plan restoreAccou
 }
 
 func verifyRestoredAccountEntries(accountKey string, expectedEntries, actual []state.Entry) error {
+	return verifyRestoredEntries("account "+accountKey, expectedEntries, actual)
+}
+
+func verifyRestoredEntries(label string, expectedEntries, actual []state.Entry) error {
 	now := time.Now()
 	expected := state.LiveEntries(expectedEntries, now)
 	actual = state.LiveEntries(actual, now)
 	if len(actual) != len(expected) || state.ChecksumEntries(actual) != state.ChecksumEntries(expected) {
-		return fmt.Errorf("post-restore verification failed for account %s: restored count=%d checksum=%s, archive count=%d checksum=%s",
-			accountKey, len(actual), state.ChecksumEntries(actual), len(expected), state.ChecksumEntries(expected))
+		return fmt.Errorf("post-restore verification failed for %s: restored count=%d checksum=%s, archive count=%d checksum=%s",
+			label, len(actual), state.ChecksumEntries(actual), len(expected), state.ChecksumEntries(expected))
 	}
 	expectedExpiry := make(map[string]bool, len(expected))
 	for _, entry := range expected {
@@ -565,7 +594,7 @@ func verifyRestoredAccountEntries(accountKey string, expectedEntries, actual []s
 	for _, entry := range actual {
 		wantExpiring := expectedExpiry[entry.Namespace+"\x00"+entry.Key]
 		if wantExpiring != (entry.ExpiresAt != nil) {
-			return fmt.Errorf("post-restore verification failed for account %s: TTL semantics mismatch at %s/%s", accountKey, entry.Namespace, entry.Key)
+			return fmt.Errorf("post-restore verification failed for %s: TTL semantics mismatch at %s/%s", label, entry.Namespace, entry.Key)
 		}
 	}
 	return nil
