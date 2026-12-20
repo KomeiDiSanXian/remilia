@@ -185,7 +185,7 @@ func parseRegistryManifest(data []byte, pkgName, expectedVersion string) (manife
 		return manifest, fmt.Errorf("%w: plugin %q manifest decode: %v", ErrIntegrity, pkgName, err)
 	}
 	if err := manifest.Validate(); err != nil {
-		return manifest, fmt.Errorf("%w: plugin %q manifest invalid: %v", ErrIntegrity, pkgName, err)
+		return manifest, fmt.Errorf("%w: plugin %q manifest invalid: %w", ErrIntegrity, pkgName, err)
 	}
 	switch {
 	case manifest.APIVersion != core.APIVersion:

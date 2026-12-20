@@ -1,8 +1,8 @@
 # WASM 插件运行时（`plugin/wasm`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19；实现 #186、#424）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20；实现 #186、#424、#676、#683）
 > **适用版本**：ABI v1（请求/响应 `schema: 1`；#424 增补能力宿主函数与 operation）
-> **最后更新**：2026-12-19
+> **最后更新**：2026-12-20
 
 v2 通过 `plugin/wasm` 在 [wazero](https://wazero.io/) 纯 Go 沙箱中运行 WebAssembly
 插件。wazero 不需要 cgo，也不依赖宿主操作系统的 WASM 运行时；插件与宿主共享
@@ -25,6 +25,7 @@ v2 通过 `plugin/wasm` 在 [wazero](https://wazero.io/) 纯 Go 沙箱中运行 
 | `Isolation` | `plugin.IsolationSandbox`（`"sandbox"`） |
 | `Name` | 非空，且在 Registry 中唯一 |
 | `Capabilities` | `[]plugin.Capability`，**默认空 = 不授予任何能力** |
+| `StateSchemaVersion` | 必须为 `0` 或省略；外部 WASM 插件不支持非零版本化状态迁移（#676，`>0` 显式拒绝） |
 
 `SourceNative`/`SourceBuiltin` 仍走 Go 工厂（`IsolationInProc`）；把 Go 工厂
 声明成 `wasm` 会在加载阶段失败。反之，WASM 文件也不能通过 builtin/native
@@ -206,9 +207,14 @@ host_state|host_config|host_scheduler|host_audit|host_http|host_media|host_i18n
   namespace 拥有权规则一致：native/builtin 未声明 namespace 时默认映射到
   `plugin/<plugin>/<namespace>`，显式声明后只能访问自身声明；任何越界访问返回
   `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied` 审计。
-- 插件若声明非零 `state_schema_version`（#649），状态记录必须为带整数 `schema_version`
-  的 JSON 对象；旧记录经 `Descriptor.MigrateState` 迁移，未来版本/损坏记录返回 typed error
-  且保留原始字节，不会静默重置。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
+- 外部 WASM 插件只支持未版本化状态（`state_schema_version` 必须为 `0` 或省略，#676）：
+  当前沙箱 ABI 没有状态迁移钩子，`state_schema_version > 0` 会在 Manifest 校验、
+  `Registry.Register`/`Verify`、WASM 加载器、`external_plugins` 配置解析/`--check`/启动
+  以及 pkgmgr 签名 manifest 材料化阶段显式拒绝（`plugin.ErrStateSchemaMigrationUnsupported`；
+  WASM loader 同时返回 `wasm.ErrInvalidManifest`，pkgmgr 同时返回 `ErrIntegrity`）。
+  拒绝发生在加载 guest、安装/升级制品或写入状态之前，已有磁盘状态字节保持不变且不会被
+  静默重置；`host_state` 按原始字节存取。版本化状态与 `Descriptor.MigrateState` 迁移
+  （#649）仅适用于内置/原生 Go 插件。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
 - 每次调用使用当前 `handle` 的调用 context（受 `CallTimeout` 与父 context 取消约束）；
   取消/超时返回 `canceled`/`timeout` 并让整次调用返回 `ErrCallTimeout`。
 - 存储错误返回 `state_error`（不崩溃宿主，不影响后续调用）；CAS 语义沿用 v2 state
@@ -288,7 +294,7 @@ YAML 声明规则。配置在 Setup 时做 JSON 快照，guest 只能读取不�
 
 | 策略字段 | 默认 | 说明 |
 |----------|------|------|
-| `AllowedHosts` / `allowed_hosts` | 空（拒绝所有） | 精确匹配 host（小写）；带 `:port` 的条目精确匹配 `host:port`，不带的仅匹配 hostname |
+| `AllowedHosts` / `allowed_hosts` | 空（拒绝所有） | 精确匹配 host（小写，忽略末尾`.`）；带 `:port` 的条目精确匹配 `host:port`，不带的仅匹配 hostname；IPv6 可用 `[addr]:port` 或 `[addr]` |
 | `AllowedSchemes` / `allowed_schemes` | `["https"]` | 仅支持 `http`/`https`；拒绝 URL userinfo |
 | `AllowedMethods` / `allowed_methods` | `["GET"]` | 请求方法白名单（大写） |
 | `AllowedHeaders` / `allowed_headers` | 空 | 允许 guest 设置的自定义请求头白名单；`Host`/`Content-Length`/`Transfer-Encoding`/`Connection` 等禁止 |
@@ -296,6 +302,7 @@ YAML 声明规则。配置在 Setup 时做 JSON 快照，guest 只能读取不�
 | `MaxResponseBytes` / `max_response_bytes` | 256 KiB | 响应体读取上限（超限返回 `limit_exceeded`） |
 | `Timeout` / `timeout` | 5s | 单次请求超时上限；请求 `timeout_ms` 只能缩小不能放大 |
 | `Secrets` / `secrets` | 空 | secret 名 → 真实值；guest 只能引用名称 |
+| `AllowPrivateNetworks` / `allow_private_networks` | `false` | 显式 opt-in 才允许回环/RFC1918/ULA/CGNAT/非元数据链路本地目标（#683）；已知云元数据、多播/未指定地址始终拒绝 |
 
 请求：
 
@@ -312,10 +319,25 @@ YAML 声明规则。配置在 Setup 时做 JSON 快照，guest 只能读取不�
 
 - 请求头 `auth`：宿主从策略 secrets 解析真实值并注入指定 header（默认
   `Authorization`，默认前缀 `Bearer `）；未知/未配置 secret 名称返回 `denied`。
-- 拒绝策略（host/scheme/method/header/secret）返回 `status=denied`、错误码 `denied`，
-  不发起网络请求，并记录 `wasm.host.denied` 审计、日志与指标。
+- 拒绝策略（host/scheme/method/header/secret/IP 网络策略）返回 `status=denied`、错误码
+  `denied`，不发起网络请求，并记录 `wasm.host.denied` 审计、日志与指标。
+- SSRF/DNS rebinding 防护（#683）：字面量 IP 主机与 DNS 解析返回的全部 IPv4/IPv6 地址
+  都按 IP 策略校验；默认拒绝回环（`127.0.0.0/8`、`::1`）、RFC1918 私有地址、链路本地
+  （`169.254.0.0/16`、`fe80::/10`）、ULA（`fc00::/7`）、CGNAT（`100.64.0.0/10`）、多播、
+  未指定、保留地址、IPv4-mapped IPv6、IPv4-compatible IPv6 与已知云元数据地址
+  （`169.254.169.254`、`169.254.170.2`、`100.100.100.200`、`192.0.0.192`、`fd00:ec2::254`）。
+  解析在受控拨号器内完成：多条记录必须全部通过，任一非公网/元数据记录即整体拒绝；校验
+  通过后使用字面量 IP（而非原始主机名）拨号以固定目标，防止验证与连接之间的 DNS
+  rebinding；每次新建连接重新解析校验，连接池仅复用已校验连接。显式设置
+  `allow_private_networks: true` 才允许回环/RFC1918/ULA/CGNAT/非元数据链路本地目标，
+  已知云元数据与多播/未指定始终拒绝；不要在不可信第三方插件上开启该 opt-in。
+  目标拒绝错误 unwrap 为 `wasm.ErrHostDenied`（guest 侧 `denied`）并带
+  `wasm.ErrHTTPTargetDenied` 分类；错误消息不回显目标 IP、解析器内部地址或原始解析错误。
 - 使用禁止环境代理与重定向跟随的客户端（3xx 原样返回，不跟随），避免重定向/代理
-  绕过 allowlist；测试/回放可通过 `Options.HTTPClient` 注入 `HTTPDoer`。
+  绕过 allowlist；测试/回放可通过 `Options.HTTPClient` 注入 `HTTPDoer`（注入客户端会
+  绕过默认受控拨号器的 IP 校验，只应用于受信任回放/测试）。确定性测试/嵌入可通过
+  `Options.HTTPResolver` 注入主机名解析器、`Options.HTTPDialContext` 注入校验并固定
+  IP 后的直连拨号钩子；默认客户端仍保持 allowlist/method/header/大小/超时/脱敏行为。
 - 响应返回 `{status, headers, body}`；非 UTF-8 响应体使用 `body_base64`。响应头
   value、响应体与错误消息在返回 guest 前替换所有已配置 secret 值为 `[REDACTED]`；
   `host_log`、错误、审计、日志同样脱敏，真实 secret 不会进入 guest 可见结果或日志。
@@ -512,6 +534,7 @@ external_plugins:
       max_request_bytes: 65536
       max_response_bytes: 262144
       timeout: 5s
+      # allow_private_networks: false  # 显式 opt-in 才允许回环/私有目标；默认拒绝
       secrets:
         api_key: "${WEATHER_API_KEY}"
 
@@ -528,8 +551,10 @@ plugins:
 
 `external_plugins` 的 `name/version/scope/capabilities` 组成加载器 Manifest；
 `source` 固定为 `wasm`、`isolation` 固定为 `sandbox`。version 默认 `0.0.0`，scope
-默认 `account`。加载失败（文件缺失、编译失败、ABI 不符、限制非法、信任校验失败）
-会中止启动并包含插件名/路径。`path` 按进程工作目录解析。
+默认 `account`。`state_schema_version` 必须省略或为 `0`（>0 在配置 `--check`/注册/
+WASM 加载/pkgmgr 安装更新阶段被显式拒绝，#676）。加载失败（文件缺失、编译失败、
+ABI 不符、限制非法、信任校验失败、非法 state_schema_version）会中止启动并包含
+插件名/路径。`path` 按进程工作目录解析。
 
 ---
 

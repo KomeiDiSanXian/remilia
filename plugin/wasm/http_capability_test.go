@@ -93,14 +93,15 @@ func TestHTTPCapabilityPolicyAllowlistLimitsAndSecretRedaction(t *testing.T) {
 		Logger: logger,
 		Audit:  func(rec plugin.AuditRecord) { audits = append(audits, rec) },
 		HTTPPolicy: HTTPPolicy{
-			AllowedHosts:     []string{host},
-			AllowedSchemes:   []string{"http"},
-			AllowedMethods:   []string{"GET"},
-			AllowedHeaders:   []string{"X-Test"},
-			MaxRequestBytes:  16,
-			MaxResponseBytes: 128,
-			Timeout:          200 * time.Millisecond,
-			Secrets:          map[string]string{"api_key": secret},
+			AllowedHosts:         []string{host},
+			AllowedSchemes:       []string{"http"},
+			AllowedMethods:       []string{"GET"},
+			AllowedHeaders:       []string{"X-Test"},
+			MaxRequestBytes:      16,
+			MaxResponseBytes:     128,
+			Timeout:              200 * time.Millisecond,
+			Secrets:              map[string]string{"api_key": secret},
+			AllowPrivateNetworks: true,
 		},
 	})
 	if err != nil {

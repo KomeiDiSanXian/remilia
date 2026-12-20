@@ -49,7 +49,7 @@ func TestSessionDeterministicClockIDsStateAndNoNetwork(t *testing.T) {
 			sdk.NowCall(),
 			sdk.ConfigCall(),
 			sdk.StatePut("kv", "counter", "1"),
-			sdk.HTTPCall(`{"method":"GET","url":"https://127.0.0.1:1/ping"}`),
+			sdk.HTTPCall(`{"method":"GET","url":"https://example.com/ping"}`),
 			sdk.LogCall(1, "secret-log-value-425"),
 		},
 		Effects: []sdk.Effect{sdk.TextEffect("pong")},
@@ -64,7 +64,7 @@ func TestSessionDeterministicClockIDsStateAndNoNetwork(t *testing.T) {
 		ConfigSchema: schema,
 		Seed:         42,
 		HTTPPolicy: wasm.HTTPPolicy{
-			AllowedHosts:   []string{"127.0.0.1:1"},
+			AllowedHosts:   []string{"example.com"},
 			AllowedSchemes: []string{"https"},
 			AllowedMethods: []string{"GET"},
 		},

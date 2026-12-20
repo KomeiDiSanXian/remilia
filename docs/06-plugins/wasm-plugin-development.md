@@ -445,7 +445,10 @@ node/cluster 插件事件由 `Host.DispatchEvent` 显式路由。测试中也可
 4. `handle` 在 `limits.call_timeout`（默认 5s）内返回；超时会关闭当前实例。
 5. 响应 JSON `schema` 为 `1`，效果字段/身份字段合法且无冲突。
 6. 需要的能力已在 Manifest/`external_plugins[].capabilities` 显式声明；HTTP 目标
-   在 `allowed_hosts`/`allowed_schemes`/`allowed_methods` 白名单内，secret 只引用名称。
+   在 `allowed_hosts`/`allowed_schemes`/`allowed_methods` 白名单内，secret 只引用名称；
+   默认拒绝回环/私有/链路本地/ULA/元数据等非公网解析地址（SSRF/DNS rebinding 防护，
+   #683），确需访问本地/私有目标时由运维显式设置 `http.allow_private_networks: true`
+   （已知云元数据始终拒绝）。WASM 外部插件 `state_schema_version` 必须为 `0`/省略（#676）。
 7. 启用信任策略时，`plugin.lock` 中的 version/source/manifest（含 capabilities）/
    artifact 哈希与签名和实际文件一致。
 

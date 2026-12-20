@@ -205,6 +205,10 @@ var (
 	ErrHostRequest = errors.New("wasm: invalid host request")
 	// ErrHostDenied 表示宿主策略拒绝（例如 HTTP allowlist/secret 引用）。
 	ErrHostDenied = errors.New("wasm: host request denied")
+	// ErrHTTPTargetDenied 表示受控 HTTP 的目标地址（字面量 IP 或 DNS 解析结果）
+	// 命中回环/私有/链路本地/ULA/多播/未指定/元数据等禁止网络策略（#683）。
+	// 它是 ErrHostDenied 的子类，便于同时按 denied 与 SSRF 目标拒绝分类。
+	ErrHTTPTargetDenied = fmt.Errorf("%w: http target address denied", ErrHostDenied)
 	// ErrHostTimeout 表示宿主函数内部操作超时（例如受控 HTTP）。
 	ErrHostTimeout = errors.New("wasm: host operation timed out")
 	// ErrUnavailable 表示能力可用但宿主侧依赖未配置（scheduler/i18n/media 等）。
@@ -269,11 +273,19 @@ type Options struct {
 	Audit func(plugin.AuditRecord)
 	// Account 是直接使用 New 时的账号标识；经 Host 加载时使用 Context.Account。
 	Account *identity.AccountRef
-	// HTTPPolicy 是 http 能力的 allowlist/大小/超时/secret 策略（#424）。
+	// HTTPPolicy 是 http 能力的 allowlist/大小/超时/secret 策略（#424/#683）。
 	HTTPPolicy HTTPPolicy
 	// HTTPClient 覆盖受控 HTTP 的客户端（测试/回放注入）；nil 使用禁止代理与
-	// 重定向的默认客户端。
+	// 重定向、带 DNS 解析校验与 IP pinning 的默认客户端。注入客户端会绕过
+	// 默认拨号器，仅应用于受信任的回放/测试场景。
 	HTTPClient HTTPDoer
+	// HTTPResolver 覆盖默认受控 HTTP 的主机名解析（确定性测试/嵌入注入）；
+	// nil 使用 net.DefaultResolver.LookupNetIP。解析结果会逐条校验 IP 策略，
+	// 选中地址以字面量 IP 拨号（防止 DNS rebinding）。
+	HTTPResolver HTTPResolveFunc
+	// HTTPDialContext 覆盖默认受控 HTTP 在校验并固定目标 IP 后的底层直连拨号
+	// （确定性测试/嵌入注入）；nil 使用带超时/keepalive 的 net.Dialer。
+	HTTPDialContext HTTPDialFunc
 	// HostCallObserver 在每次 guest 调用宿主函数后收到一份观察记录（#425）。
 	//
 	// 记录包含函数名、能力、请求/响应 JSON（能力函数）、状态码与结构化错误；
@@ -364,6 +376,8 @@ type Plugin struct {
 
 	httpPolicy       HTTPPolicy
 	httpClient       HTTPDoer
+	httpResolver     HTTPResolveFunc
+	httpDialContext  HTTPDialFunc
 	ownHTTP          *http.Client
 	secretValues     []string
 	hostCallObserver func(HostCall)
@@ -625,6 +639,8 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 		now:              b.opts.Now,
 		timers:           make(map[string]hostTimerState),
 		httpPolicy:       b.opts.HTTPPolicy,
+		httpResolver:     b.opts.HTTPResolver,
+		httpDialContext:  b.opts.HTTPDialContext,
 		hostCallObserver: b.opts.HostCallObserver,
 	}
 	p.slots = make(chan struct{}, b.opts.MaxConcurrency)
@@ -674,7 +690,7 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 	if b.opts.HTTPClient != nil {
 		p.httpClient = b.opts.HTTPClient
 	} else {
-		p.ownHTTP = newSafeHTTPClient()
+		p.ownHTTP = newSafeHTTPClient(p.httpPolicy, p.httpResolver, p.httpDialContext)
 		p.httpClient = p.ownHTTP
 	}
 	p.secretValues = collectSecretValues(b.opts.HTTPPolicy.Secrets, b.opts.ConfigSchema, configForSecrets(pctx, b.opts.Config))
