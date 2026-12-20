@@ -19,9 +19,12 @@ type StateNamespaceDeclaration struct {
 // 插件 Manifest 不得声明，插件 Context.State 也不得访问。
 func ReservedCoreStateNamespaces() []string {
 	return []string{
-		"fsm", "fsm-end", "scheduler", "state",
+		"fsm", "fsm-end", "scheduler", "qos", "state",
 		"cache", "rebuildable",
 		"plugin", "wasm", "connector", "identity",
+		// 仅由框架/发行版核心工具使用的命名空间：v1 导入器写入的权限导入状态、
+		// doctor 只读探测使用的诊断 namespace（#673）。
+		"permission-import", "doctor",
 	}
 }
 

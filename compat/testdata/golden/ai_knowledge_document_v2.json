@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "id": "current",
+  "title": "current",
+  "text": "current body",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "format": "text",
+  "scope": {
+    "visibility": "public"
+  }
+}

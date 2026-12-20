@@ -9,32 +9,36 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/doctor"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/app"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 	"github.com/KomeiDiSanXian/remilia/v2/state/filestore"
 	"github.com/KomeiDiSanXian/remilia/v2/state/migrate"
+	"github.com/KomeiDiSanXian/remilia/v2/state/schema"
 )
 
 type stateMigrateOptions struct {
-	ConfigPath     string
-	FromBackend    string
-	ToBackend      string
-	FromDir        string
-	ToDir          string
-	FromAddr       string
-	ToAddr         string
-	FromUsername   string
-	FromPassword   string
-	ToUsername     string
-	ToPassword     string
-	FromPrefix     string
-	ToPrefix       string
-	Account        string
-	DryRun         bool
-	Offline        bool
-	LeaseProtected bool
+	ConfigPath       string
+	FromBackend      string
+	ToBackend        string
+	FromDir          string
+	ToDir            string
+	FromAddr         string
+	ToAddr           string
+	FromUsername     string
+	FromPassword     string
+	ToUsername       string
+	ToPassword       string
+	FromPrefix       string
+	ToPrefix         string
+	FromPluginPrefix string
+	ToPluginPrefix   string
+	Account          string
+	DryRun           bool
+	Offline          bool
+	LeaseProtected   bool
 	// guardHooks 仅用于包内确定性测试注入租约/时钟；CLI 解析不设置。
 	guardHooks ownershipGuardHooks
 }
@@ -69,16 +73,18 @@ func printStateUsage(w io.Writer) {
 	fmt.Fprintln(w, "  remilia state migrate --to-backend memory|file|sqlite|redis [--from-backend ...] [--config path] [--account tenant/platform/account]")
 	fmt.Fprintln(w, "                         [--from-dir root] [--to-dir root] [--from-addr addr] [--to-addr addr]")
 	fmt.Fprintln(w, "                         [--from-username u] [--from-password p] [--to-username u] [--to-password p]")
-	fmt.Fprintln(w, "                         [--from-prefix state:] [--to-prefix state:] [--dry-run] [--offline | --lease-protected]")
+	fmt.Fprintln(w, "                         [--from-prefix state:] [--to-prefix state:] [--from-plugin-prefix plugin-state:] [--to-plugin-prefix plugin-state:] [--dry-run] [--offline | --lease-protected]")
 	fmt.Fprintln(w, "  remilia state reencrypt --config path [--account tenant/platform/account] [--dry-run] [--json]")
 	fmt.Fprintln(w, "                          [--offline | --lease-protected] [--backup file ...] [--backup-scope scope] [--audit-path path]")
 }
 
 func parseStateMigrateArgs(args []string, stderr io.Writer) (stateMigrateOptions, error) {
 	opts := stateMigrateOptions{
-		ConfigPath: "config.v2.yaml",
-		FromPrefix: "state:",
-		ToPrefix:   "state:",
+		ConfigPath:       "config.v2.yaml",
+		FromPrefix:       "state:",
+		ToPrefix:         "state:",
+		FromPluginPrefix: app.PluginScopeRedisPrefix,
+		ToPluginPrefix:   app.PluginScopeRedisPrefix,
 	}
 	fs := flag.NewFlagSet("state migrate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -95,6 +101,8 @@ func parseStateMigrateArgs(args []string, stderr io.Writer) (stateMigrateOptions
 	fs.StringVar(&opts.ToPassword, "to-password", "", "destination Redis password override")
 	fs.StringVar(&opts.FromPrefix, "from-prefix", "state:", "source Redis key prefix")
 	fs.StringVar(&opts.ToPrefix, "to-prefix", "state:", "destination Redis key prefix")
+	fs.StringVar(&opts.FromPluginPrefix, "from-plugin-prefix", app.PluginScopeRedisPrefix, "source Redis prefix for node/cluster plugin-scope state")
+	fs.StringVar(&opts.ToPluginPrefix, "to-plugin-prefix", app.PluginScopeRedisPrefix, "destination Redis prefix for node/cluster plugin-scope state")
 	fs.StringVar(&opts.Account, "account", "", "account to migrate: tenant/platform/account (default: all accounts)")
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "verify and print migration plan/conflicts without writing")
 	fs.BoolVar(&opts.Offline, "offline", false, "explicit offline mode (operator confirms node/account is stopped)")
@@ -124,6 +132,18 @@ func parseStateMigrateArgs(args []string, stderr io.Writer) (stateMigrateOptions
 		return opts, err
 	}
 	return opts, nil
+}
+
+func validateMigrateSourceSchema(entries []state.Entry) error {
+	live := state.LiveEntries(entries, time.Now())
+	items := make([]schema.Entry, 0, len(live))
+	for _, entry := range live {
+		items = append(items, schema.Entry{Namespace: entry.Namespace, Key: entry.Key, Value: entry.Value})
+	}
+	if issues := schema.InspectEntries(items); len(issues) > 0 {
+		return &schema.Error{Issues: issues}
+	}
+	return nil
 }
 
 func validateStateBackendFlag(flagName, backend string) error {
@@ -180,6 +200,15 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// #677：插件作用域迁移在任何账号写入前先做无写入预检（schema/冲突），避免
+	// plugin-scope 冲突时已经部分提交账号目标。
+	if !opts.DryRun {
+		preflight := opts
+		preflight.DryRun = true
+		if _, err := migratePluginScopeState(ctx, cfg, fromBackend, toBackend, preflight, io.Discard); err != nil {
+			return err
+		}
+	}
 	totalSource := 0
 	totalWritten := 0
 	for _, ac := range accounts {
@@ -204,10 +233,15 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 		if fromBackend == "redis" {
 			srcPrefix = accountKey + "/"
 		}
-		// 提前读取/校验源，避免目标后端在源损坏时被创建或修改。
-		if _, err := state.SnapshotFiltered(ctx, srcStore, srcPrefix); err != nil {
+		// 提前读取并校验源（含 schema 版本），避免目标后端在源损坏/未来版本时被创建或修改。
+		srcEntries, err := state.SnapshotFiltered(ctx, srcStore, srcPrefix)
+		if err != nil {
 			_ = closeSrc()
 			return fmt.Errorf("read source backend %s for account %s: %w", fromBackend, accountKey, err)
+		}
+		if err := validateMigrateSourceSchema(srcEntries); err != nil {
+			_ = closeSrc()
+			return fmt.Errorf("validate source schema for account %s: %w", accountKey, err)
 		}
 		dstPrefix := ""
 		if toBackend == "redis" {
@@ -280,9 +314,19 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 		fmt.Fprintf(stdout, "migrated account=%s records=%d written=%d skipped=%d verified=%t checksum=%s\n",
 			accountKey, result.SourceRecords, result.RecordsWritten, result.RecordsSkipped, result.Verified, result.Checksum)
 	}
+	// #677：同时迁移 node/cluster 插件作用域存储（@node/<id> / @cluster）。
+	pluginScope, err := migratePluginScopeState(ctx, cfg, fromBackend, toBackend, opts, stdout)
+	if err != nil {
+		return err
+	}
+	totalSource += pluginScope.SourceRecords
+	totalWritten += pluginScope.Written
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if opts.DryRun {
-		fmt.Fprintf(stdout, "dry-run: state migrate plan from=%s to=%s accounts=%d source_records=%d would_write=%d\n",
-			fromBackend, toBackend, len(accounts), totalSource, totalWritten)
+		fmt.Fprintf(stdout, "dry-run: state migrate plan from=%s to=%s accounts=%d source_records=%d would_write=%d plugin_scope_source_records=%d plugin_scope_would_write=%d\n",
+			fromBackend, toBackend, len(accounts), totalSource, totalWritten, pluginScope.SourceRecords, pluginScope.Written)
 		return nil
 	}
 	doctorInput := doctorInputFromFlags(doctorOptions{
@@ -299,8 +343,8 @@ func executeStateMigrate(ctx context.Context, cfg *app.Config, opts stateMigrate
 	if report.Failed() {
 		return fmt.Errorf("post-migrate doctor check failed: %d check(s) failed", report.Summary.Fail)
 	}
-	fmt.Fprintf(stdout, "state migrate complete from=%s to=%s accounts=%d source_records=%d written=%d verified=true\n",
-		fromBackend, toBackend, len(accounts), totalSource, totalWritten)
+	fmt.Fprintf(stdout, "state migrate complete from=%s to=%s accounts=%d source_records=%d written=%d plugin_scope_source_records=%d plugin_scope_written=%d verified=true\n",
+		fromBackend, toBackend, len(accounts), totalSource, totalWritten, pluginScope.SourceRecords, pluginScope.Written)
 	return nil
 }
 

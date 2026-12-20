@@ -29,7 +29,7 @@ type Manifest struct {
 
 `Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。`APIVersion` 必须严格等于 `plugin.APIVersion`（`"v2"`），builtin/native/WASM/pkgmgr/harness 一致执行（#652），拒绝空/`v1`/未来版本/大小写与空白变体；完整矩阵见 [v2 兼容性矩阵](compatibility.md)。
 
-状态 namespace 声明校验规则：名称匹配 `^[a-z][a-z0-9._-]{0,63}$`，不得使用核心保留 namespace（`fsm`/`fsm-end`/`scheduler`/`state`/`cache`/`rebuildable`/`plugin`/`wasm`/`connector`/`identity` 及其前缀），同一 Manifest/注册表不得重复或跨插件冲突；内置插件保留既有 namespace（如 `permission`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）。
+状态 namespace 声明校验规则：名称匹配 `^[a-z][a-z0-9._-]{0,63}$`，不得使用核心保留 namespace（`fsm`/`fsm-end`/`scheduler`/`qos`/`state`/`cache`/`rebuildable`/`plugin`/`wasm`/`connector`/`identity`/`permission-import`/`doctor` 及其前缀；`qos` 为框架持久化配额状态保留，#673），同一 Manifest/注册表不得重复或跨插件冲突；Manifest 校验、Registry.Register、pluginlint 与 Host `Context.State` 拥有权视图一致拒绝，声明/未声明访问 `qos` 都返回 `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied` 审计。内置插件保留既有 namespace（如 `permission`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`、`ai.quota`）。
 
 依赖校验与 doctor/`Host.Prepare` 一致（#610）：`Deps` 必选依赖缺失、同 scope 禁用、scope 方向非法、版本约束不满足或必选依赖成环导致启动失败；`OptionalDeps` 缺失或被禁用允许启动，但存在且同 scope 时版本约束/scope 仍被校验。`remilia doctor --online` 先解析外部密钥引用再探测平台/对象存储，解析失败时不发送探测请求（#550）。
 
@@ -90,6 +90,8 @@ type Factory func() *Descriptor
 ```
 
 `MigrateState`（#649）在 `Manifest.StateSchemaVersion > 0` 时启用：`Context.State.Get/List` 遇到旧版本记录会调用 `func(ctx context.Context, req plugin.StateMigration) ([]byte, error)`，其中 `req` 含逻辑 `Namespace`/`Key`、`FromVersion`、`ToVersion` 与 `Raw` 副本。钩子必须返回带 `schema_version == ToVersion` 的 JSON 对象；Host 校验结果后以 CAS 写回并重试并发竞争。钩子返回错误、结果非法、未来版本、无钩子或 JSON 损坏时分别返回 `plugin.ErrStateSchemaIncompatible`/`plugin.ErrStateSchemaCorrupt`，并保留原始字节。`Registry.Register` 拒绝 `MigrateState != nil` 但 `StateSchemaVersion <= 0` 的组合；`Put`/`CAS` 写入记录必须带当前 `schema_version`。
+
+写入/删除侧的未来版本保护（#674）：当 `Manifest.StateSchemaVersion = N > 0` 且目标 key 已存在 `schema_version > N` 的记录时，`Get`/`List` 以及 `Put`/`CAS`/`CASWithTTL`/`Delete`/`DeleteIf` 全部返回 typed `plugin.ErrStateSchemaIncompatible`，存储字节与 TTL 保持不变（即使 `CAS`/`DeleteIf` 的 `old` 传入未来版本字节也不会匹配覆盖）；已存在损坏记录同样 fail closed 返回 `ErrStateSchemaCorrupt`。`N=0` 保持未版本化原始 `Put`/`Delete` 语义；当前版本 N 与 legacy 0 的读迁移/显式 CAS/`Put`/`Delete` 路径继续工作。官方后端通过 `TTLCAS`/`CondDelete` 条件操作关闭并发窗口；`Put` 与未实现 `CondDelete` 的自定义后端使用读取校验后写入，存在文档化残余窗口（升级/降级期间不要混用旧/新 schema 写入者）。
 
 - `Setup` 返回插件实例（`any`），可被其他插件通过依赖解析使用。
 - `Bus` 订阅按订阅顺序同步投递；退订函数幂等且并发安全，退订/`closeOwner` 返回后即使
@@ -304,7 +306,7 @@ const (
     SessionSchemaVersion  = 1 // ai.session
     PolicySchemaVersion   = 1 // ai.policy
     BudgetSchemaVersion   = 1 // ai.budget
-    DocumentSchemaVersion = 1 // ai.kb
+    DocumentSchemaVersion = 2 // ai.kb documents（索引 idx:meta / idx:g:...:doc: 为 1）
 )
 type StateMigration struct {
     Namespace, Key     string
@@ -314,9 +316,9 @@ type StateMigration struct {
 type StateMigrateFunc func(context.Context, StateMigration) ([]byte, error)
 ```
 
-- `Manifest.StateSchemaVersion == 0`：沿用未版本化原始记录（旧插件/legacy builtin 兼容）。
-- `> 0`：该插件 namespace 中记录必须为 JSON 对象并带整数 `"schema_version"`。`0`/缺失字段按 legacy 读取；当前版本直接返回；旧版本调用 `Descriptor.MigrateState`；高于当前版本/无钩子/迁移失败/JSON 损坏返回 typed error 并保留原字节。
-- 核心记录（FSM 会话、scheduler job/claim、jobs、AI 会话/策略/预算/知识库）由 `state/schema` 统一检查；未来版本/损坏记录在迁移、备份、恢复、读取时 fail closed，不静默重置。详见 [v2 兼容性矩阵](compatibility.md)。
+- `Manifest.StateSchemaVersion == 0`：沿用未版本化原始记录（旧插件/legacy builtin 兼容；`Put`/`Delete` 不改写检查）。
+- `> 0`：该插件 namespace 中记录必须为 JSON 对象并带整数 `"schema_version"`。`0`/缺失字段按 legacy 读取；当前版本直接返回；旧版本调用 `Descriptor.MigrateState`；高于当前版本/无钩子/迁移失败/JSON 损坏返回 typed error 并保留原字节。写入/删除未来版本记录被拒绝（`ErrStateSchemaIncompatible`），损坏记录返回 `ErrStateSchemaCorrupt`（#674）。
+- 核心记录按完整 namespace + key 形状由 `state/schema` 统一检查：`fsm` / `scheduler`（job、claim）/ `jobs`、`job` / `ai.session` / `ai.policy` / `ai.budget` / `ai.quota`（`account:*`）/ `ai.kb`（`doc:` v2、`idx:` v1）/ `interaction`（`approval:` v1）/ `connector:<name>`（`cursor` v1）；未知 namespace、插件子命名空间（如 `<account>/my.ns/ai.kb`）与未定义 key 形状不误判；未来版本/损坏记录在迁移、备份、恢复、读取时 fail closed，不静默重置。详见 [v2 兼容性矩阵](compatibility.md)。
 
 ## effect
 
@@ -486,14 +488,22 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
   node/cluster 插件工具可被账号 `builtin/ai` 发现/执行（仍遵循 `ai.tool.*` 权限与
   `ai.tool` 审计），账号本地工具保持隔离、不跨账号泄漏。与父目录同名冲突在发布时确定性地
   返回 `ai.ErrToolConflict`；Disable/Reload/Teardown/Leader 失租移除对应 owner 的工具。
-- **node/cluster state 与 scheduler（#629）**：状态使用保留 namespace 前缀
+- **node/cluster state 与 scheduler（#629/#677）**：状态使用保留 namespace 前缀
   `@node/<node-id>` 与 `@cluster`（`state.backend=file|sqlite|redis`，持久化存储；
   `memory` 或缺少 `state.dir` 的配置在存在 node/cluster 插件时被 `--check`/启动/doctor 拒绝）。
-  cluster Host 的 scheduler 使用同一共享 state + `plugin.LeaderFence`（leader lease epoch
-  fencing）；Leader 失租时立即撤销所有权并取消 term 上下文，旧 leader 的迟到提交被
-  `scheduler.ErrStaleOwner` 拒绝，新 leader 从共享状态恢复插件状态与 durable 作业。
-  node/cluster 状态位于账号备份范围之外，`remilia backup create` 会在 manifest 的 excluded
-  中明确列出；需要单独备份/迁移配置的共享 state 后端。
+  存储位置：file 为 `<state.dir>/plugin-scope`，sqlite 为 `<state.dir>/plugin-scope.db`，
+  Redis 使用前缀 `plugin-state:`；启用 `secrets.encryption` + `encrypt_state` 时使用独立
+  `state/encrypted` scope `plugin-state`。cluster Host 的 scheduler 使用同一共享 state +
+  `plugin.LeaderFence`（leader lease epoch fencing）；Leader 失租时立即撤销所有权并取消
+  term 上下文，旧 leader 的迟到提交被 `scheduler.ErrStaleOwner` 拒绝，新 leader 从共享状态
+  恢复插件状态与 durable 作业。运维命令已覆盖该存储：`remilia state migrate` 同步迁移
+  `@node/@cluster` 记录（file/sqlite/redis，原子替换+校验），`remilia state reencrypt`
+  以 Scope `plugin-state` 扫描/迁移/验证并报告 `plugin_scope` 统计，`remilia backup create
+  --include-plugin-scope` 加入独立 `kind: plugin-scope` 组件（加密 scope `backup:plugin-state`；
+  默认排除并在 `excluded[]` 列出 `--include-plugin-scope`），`backup restore` 恢复该组件并
+  校验 `@node/<id>/`/`@cluster/` 作用域；doctor/storage inspect 报告旧 key/明文/不兼容/
+  leftover 插件作用域数据。详见 [BACKUP.md](../04-operations/BACKUP.md)、
+  [SECRETS.md](../04-operations/SECRETS.md)、[STORAGE.md](../04-operations/STORAGE.md)。
 
 ```go
 pctx.AITools.Register(ai.Tool{

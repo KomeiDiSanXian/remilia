@@ -261,6 +261,10 @@ qos:
 - 持久化记录损坏或状态后端读写失败时 fail closed（返回 `qos.ErrQuotaStateUnavailable`），
   不会静默放行或把配额重置为 0；重复读取统计（`Stats`）不修改记录。Redis 集成测试在
   未设置 `REDIS_URL` 时显式 skipped，由 CI service 执行。
+- `qos` 是框架核心保留 state namespace（#673）：插件 Manifest 不得声明
+  `state_namespaces: [qos]`（Manifest/Registry/pluginlint 拒绝），插件 `Context.State`
+  访问 `qos` 或其前缀返回 `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied`
+  审计；核心保留表与核心常量由漂移测试锁定，插件子命名空间/名称包含 `qos` 子串不受影响。
 
 ## 6. 指标与状态
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 // ErrStateSchemaIncompatible 表示插件持久化状态的 schema 版本不兼容或无法迁移。
@@ -89,6 +90,65 @@ func validatePluginWriteSchema(bytesValue []byte, target int) error {
 	if version != target {
 		return fmt.Errorf("%w: write schema_version %d, plugin target %d", ErrStateSchemaIncompatible, version, target)
 	}
+	return nil
+}
+
+const maxStateMutationRetries = 16
+
+// guardExistingRecordVersion 校验已存在记录的 schema_version（#674）。
+//
+// StateSchemaVersion>0 的插件不得覆盖/删除未来版本记录（以及无法解析的损坏记录）：
+// 现有记录版本高于目标版本时返回 typed ErrStateSchemaIncompatible，损坏时返回
+// ErrStateSchemaCorrupt；调用方在返回错误前不执行任何写入，原始字节保持不变。
+func (s *ownedStateStore) guardExistingRecordVersion(ctx context.Context, mappedNS, displayNS, key string, raw []byte) error {
+	if s.schemaVersion <= 0 {
+		return nil
+	}
+	version, err := inspectStateSchema(raw)
+	if err != nil {
+		return fmt.Errorf("%w: plugin %q record %s/%s: %v", ErrStateSchemaCorrupt, s.plugin, displayNS, key, err)
+	}
+	if version > s.schemaVersion {
+		return fmt.Errorf("%w: plugin %q record %s/%s schema_version %d exceeds supported %d",
+			ErrStateSchemaIncompatible, s.plugin, displayNS, key, version, s.schemaVersion)
+	}
+	_ = ctx
+	_ = mappedNS
+	return nil
+}
+
+// readExistingForMutation 读取现有记录并执行未来版本保护。返回 exists=false 表示
+// key 不存在（允许创建/删除幂等成功）；其它存储错误原样返回。
+func (s *ownedStateStore) readExistingForMutation(ctx context.Context, mappedNS, displayNS, key string) ([]byte, bool, error) {
+	if s.schemaVersion <= 0 {
+		return nil, false, nil
+	}
+	raw, err := s.base.Get(ctx, mappedNS, key)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if err := s.guardExistingRecordVersion(ctx, mappedNS, displayNS, key, raw); err != nil {
+		return nil, false, err
+	}
+	return raw, true, nil
+}
+
+// guardOldValueSchema 防止调用方把未来版本字节作为 CAS/DeleteIf 的 old 值：即使
+// 现有记录尚未观测为未来版本，并发写入未来记录后旧值匹配也不得覆盖/删除它。
+// 其它无法解析的 old 值保持原有“比较不匹配返回 false,nil”语义。
+func (s *ownedStateStore) guardOldValueSchema(old []byte, mappedNS, displayNS, key string) error {
+	if s.schemaVersion <= 0 || old == nil {
+		return nil
+	}
+	version, err := inspectStateSchema(old)
+	if err == nil && version > s.schemaVersion {
+		return fmt.Errorf("%w: plugin %q record %s/%s old schema_version %d exceeds supported %d",
+			ErrStateSchemaIncompatible, s.plugin, displayNS, key, version, s.schemaVersion)
+	}
+	_ = mappedNS
 	return nil
 }
 

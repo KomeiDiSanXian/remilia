@@ -1,10 +1,12 @@
 # 备份、恢复与跨后端状态迁移（`remilia backup` / `remilia state migrate`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20）
 
 本文说明 `remilia backup create|verify|restore` 与 `remilia state migrate` 的归档格式、
-一致性保护、加密、原子性、冲突策略与运维步骤（#428）。这些命令只操作 v2 `state.Store`
-中的账号状态与本地媒体缓存；平台凭据、配置文件与对象存储媒体不在归档范围内。
+一致性保护、加密、原子性、冲突策略与运维步骤（#428）。这些命令操作 v2 `state.Store`
+中的账号状态与本地媒体缓存，并覆盖 node/cluster 插件作用域状态（`plugin-scope` /
+`<state.dir>/plugin-scope` / `<state.dir>/plugin-scope.db` / Redis `plugin-state:`，#677）；
+平台凭据、配置文件与对象存储媒体不在归档范围内。
 
 ## 1. 前提与安全边界
 
@@ -46,20 +48,21 @@ manifest 主要字段：
 | `tool` | distribution/framework/commit 版本信息 |
 | `source.backend` / `source.state_format` | 来源状态后端（`memory/file/sqlite/redis`）与状态格式（`state/v1`） |
 | `accounts` | 排序后的账号 key 列表（`tenant/platform/account`） |
-| `components[]` | 组件 id、name、kind（`state`/`media`/`rebuildable`）、account、payload 格式（`state-jsonl/v1` 或 `media-jsonl/v1`）、记录数、字节数、sha256、默认排除/显式包含标记、组件级加密元数据 |
-| `excluded[]` | 因默认策略未包含的组件及原因/显式开启 flag |
+| `components[]` | 组件 id、name、kind（`state`/`media`/`rebuildable`/`plugin-scope`）、account（`plugin-scope` 组件为空，节点级）、payload 格式（`state-jsonl/v1` 或 `media-jsonl/v1`）、记录数、字节数、sha256、默认排除/显式包含标记、组件级加密元数据 |
+| `excluded[]` | 因默认策略未包含的组件及原因/显式开启 flag（含 `node-plugin-state`/`cluster-plugin-state` 与 `--include-plugin-scope`） |
 | `unknown_namespaces[]` | #650：不在已知 namespace 声明表中的记录（格式 `<account>/<logical-namespace>`），仍按通用 `state` 组件包含并输出 warning；不静默丢弃 |
 | `state_schema_issues[]` | #649：create 扫描到的未来版本/损坏状态记录（namespace/key/schema_version/supported/reason）；原始记录保留，verify/decode/restore 会 fail closed 拒绝 |
 | `encryption` | 顶层加密摘要：`enabled`、算法、作用域列表与 key id 列表（只含 key id，不含密钥值） |
 
 状态组件 payload 为逐行 JSON：未加密时 `schema:0` 行含 `namespace/key/value(base64)/expires_at`；
 启用备份加密时每行是 `schema:1` 的独立信封密文（复用 #429 `secret/envelope`：AES-256-GCM、
-key id、nonce、scope 与指纹，scope 为 `backup:<account>`；媒体为 `backup:media`）。记录按
+key id、nonce、scope 与指纹，scope 为 `backup:<account>`；媒体为 `backup:media`；
+`plugin-scope` 组件为 `backup:plugin-state`）。记录按
 namespace/key 排序；空值保持非 nil 空切片语义；TTL 以 `expires_at` 绝对时间保存，恢复/迁移时
 丢弃已过期记录并保留未来过期时间。媒体组件逐行保存安全相对路径（拒绝 `..`、绝对路径、盘符/
 ADS、反斜杠、NUL 与空段）、mode 与 base64 数据。
 
-状态记录在恢复/校验时还会按 `state/schema` 检查版本（#649）：已知 namespace（`fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）缺少 `schema_version` 的 legacy 记录按 0 接受；未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。升级二进制或修复记录后重新创建归档即可。
+状态记录在恢复/校验时还会按 `state/schema` 按完整 namespace/key 形状检查版本（#649/#672）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 key `doc:` 当前 `schema_version: 2` / 索引 key `idx:` 当前 `1`）、`interaction` 的 `approval:` 审批记录、`connector:<name>` 的 `cursor` 游标；缺少 `schema_version` 的 legacy 记录按 0 接受。插件子命名空间（如 `<account>/my.ns/ai.kb`、`<account>/my.ns/fsm`）不按核心规则误判。未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。升级二进制或修复记录后重新创建归档即可。
 
 ## 3. 组件分类与默认排除
 
@@ -81,13 +84,19 @@ memory/file/sqlite/Redis 目标与归档解码阶段一律返回 `backup: accoun
 | `plugin-state` | `wasm/<account>/<plugin>/*`、`plugin/<plugin>/*`（#650 默认 scoped）与已知内置插件 namespace（如 `ai.session`/`ai.policy`/`ai.budget`/`ai.kb`、welcome、customcommands、ratelimit、connector 等）；未知 namespace 报告到 `unknown_namespaces` 但归入通用 `state` 包含 |
 | `state` | 其余通用账号状态（含未知 namespace；不静默丢弃） |
 | `media` | 节点级本地媒体缓存目录 `media.dir`（**默认排除**，独立 kind/media 条目） |
+| `plugin-scope` | 节点/cluster 插件作用域状态（独立 kind=`plugin-scope`、account 为空；namespace 限 `@node/<id>/...` 与 `@cluster/...`，**默认排除**，需 `--include-plugin-scope`；组件加密 scope `backup:plugin-state`） |
 
-状态记录同时按 `state/schema` 检查 schema 版本（#649）：已知 namespace（`fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）缺少 `schema_version` 的 legacy 记录按 0 接受；未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/升级后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
+状态记录同时按 `state/schema` 检查 schema 版本（#649/#672）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 v2 / 索引 v1）、`interaction` 审批记录、`connector:<name>` 游标；缺少 `schema_version` 的 legacy 记录按 0 接受；插件子命名空间不误判。未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/升级后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
-默认归档包含所有 `state` 组件；`rebuildable` 与本地媒体缓存**默认不包含**，manifest 的
-`excluded[]` 会记录原因与开启 flag。只有分别显式传入 `--include-cache` / `--include-media` 时，
-才会生成单独的 `rebuildable` / `media` manifest 条目与 payload。`--include-media` 当前只支持
-`media.backend: local`；`media.backend: object` 会明确报错（对象存储快照不在 #428 范围内）。
+默认归档包含所有账号 `state` 组件；`rebuildable`、本地媒体缓存与节点/cluster `plugin-scope`
+状态（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db` 或 Redis `plugin-state:`，
+位于账号作用域之外）**默认不包含**，manifest 的 `excluded[]` 会记录原因与开启 flag
+（`--include-cache` / `--include-media` / `--include-plugin-scope`）。显式传入对应 flag 时，
+才会生成单独的 `rebuildable` / `media` / `plugin-scope` manifest 条目与 payload；
+`--include-plugin-scope` 创建的组件 id 为 `node/plugin-scope`、`kind: plugin-scope`、account 为空，
+restore 仅恢复 `@node/<id>/...` 与 `@cluster/...` 记录并保留 durable scheduler 作业。
+`--include-media` 当前只支持 `media.backend: local`；`media.backend: object` 会明确报错
+（对象存储快照不在 #428 范围内）。
 
 ## 4. CLI 用法
 
@@ -101,16 +110,20 @@ remilia backup create \
 # 仅备份一个账号；显式包含可重建缓存与本地媒体：
 remilia backup create --config config.v2.yaml --out backup.rbk \
   --account default/onebot/10001 --offline --include-cache --include-media
+# 包含节点/cluster 插件作用域状态（@node/<id>/...、@cluster/...）：
+remilia backup create --config config.v2.yaml --out backup.rbk \
+  --offline --include-plugin-scope
 ```
 
 | flag | 默认 | 说明 |
 |---|---|---|
 | `--config` | `config.v2.yaml` | v2 配置路径（决定账号、状态后端、租约、加密与媒体目录） |
 | `--out` | 必填（或单个位置参数） | 归档输出路径；同目录临时文件 + fsync + rename 原子写出；已存在则拒绝覆盖 |
-| `--account` | 全部账号 | 仅备份 `tenant/platform/account` |
+| `--account` | 全部账号 | 仅备份 `tenant/platform/account`；`plugin-scope` 为节点级独立组件，不随账号过滤拆分 |
 | `--offline` / `--lease-protected` | auto | 一致性保护模式（见第 1 节），互斥 |
 | `--include-media` | false | 显式包含本地媒体缓存，生成独立 media 组件 |
 | `--include-cache` | false | 显式包含 `rebuildable` 缓存状态组件 |
+| `--include-plugin-scope` | false | 显式包含 node/cluster 插件作用域状态，生成独立 `plugin-scope` 组件（id `node/plugin-scope`，加密 scope `backup:plugin-state`）；默认在 `excluded[]` 报告 |
 
 失败/取消不会留下半截归档或临时文件；源状态只读。加密由配置决定：当
 `secrets.encryption.enabled: true` 且 `encrypt_backups`（默认 true）启用时，使用
@@ -155,7 +168,7 @@ remilia backup restore --config config.v2.yaml --archive backup.rbk \
 |---|---|---|
 | `--archive` | 必填（或单个位置参数） | 归档路径 |
 | `--config` | `config.v2.yaml` | 目标配置；归档账号必须存在且账号 key 匹配，否则拒绝 |
-| `--account` | 归档全部账号 | 仅恢复指定账号（`tenant/platform/account`）；节点级 media 在此模式下不恢复 |
+| `--account` | 归档全部账号 | 仅恢复指定账号（`tenant/platform/account`）；节点级 media 与 `plugin-scope` 组件在此模式下不恢复 |
 | `--dry-run` | false | 校验归档、执行租约保护、目标非空检查并输出恢复计划；不写目标/目录/审计文件 |
 | `--overwrite` | false | 显式替换非空目标（状态/媒体）；写入审计事件；默认目标非空直接拒绝，不静默覆盖 |
 | `--offline` / `--lease-protected` | auto | 一致性保护模式，互斥 |
@@ -167,12 +180,18 @@ remilia backup restore --config config.v2.yaml --archive backup.rbk \
    匹配；在写任何目标前执行租约保护。
 2. 完整解码校验归档（错误 key/损坏/截断/缺失组件/作用域违规——包括 manifest 未列出的
    第三方 namespace——都在写目标前失败，对所有目标后端一致生效）。
-3. 目标非空检查（每个账号 store 的存活记录；媒体目录文件数；共享 Redis 仅检查该账号前缀）；
-   非空且无 `--overwrite` 返回 `backup: target is not empty`。`--dry-run` 到此输出计划并退出。
+3. 目标非空检查（每个账号 store 的存活记录；媒体目录文件数；`plugin-scope` 目标存储记录数；
+   共享 Redis 仅检查该账号前缀）；非空且无 `--overwrite` 返回 `backup: target is not empty`。
+   `--dry-run` 到此输出计划（含 `plugin_scope`）并退出，不创建缺失的 `plugin-scope` 工件。
 4. 按账号恢复：通过 `state.Replacer` 原子替换目标作用域（文件后端 staging+journal+rename、
    SQLite 单事务、Redis `MULTI/EXEC`、内存锁内替换），并重新打开目标核对记录数、确定性校验和与
-   TTL 语义（永久 vs 过期）。媒体组件用 staging+journal 原子替换目标目录；媒体非空默认拒绝，
-   `--overwrite` 审计后替换。归档只写目标账号作用域，共享 Redis 拒绝非账号前缀 namespace。
+   TTL 语义（永久 vs 过期）。`plugin-scope` 组件（仅在未使用 `--account` 时）通过独立
+   `state.Replacer` 原子替换 `<state.dir>/plugin-scope` / `<state.dir>/plugin-scope.db` /
+   Redis `plugin-state:` 原始 scope，校验每个记录 namespace 位于 `@node/<id>/...` 或
+   `@cluster/...` 并核对记录数/校验和/TTL；durable scheduler 作业随记录保留。媒体组件用
+   staging+journal 原子替换目标目录；媒体非空默认拒绝，`--overwrite` 审计后替换。归档只写
+   目标账号作用域与节点级 `plugin-scope`/media 作用域，共享 Redis 拒绝非账号前缀 namespace
+   （`plugin-scope` 使用 `plugin-state:` 前缀）。
 5. 若指定 `--overwrite`，向审计日志追加 `backup.restore.overwrite` 事件（动作、归档路径、账号、
    result、错误摘要；失败时尽量记录 failure；不写密钥值），随后运行 `remilia doctor` 离线检查；
    doctor 存在 fail 项时命令非零退出。doctor 仅读取恢复后的配置/状态。
@@ -206,7 +225,8 @@ remilia state migrate --config config.v2.yaml \
 | `--from-dir` / `--to-dir` | 空（使用配置路径） | file/sqlite 根目录覆盖：file 为 `<root>/<tenant>/<platform>/<account>/state`，sqlite 为 `<root>/<tenant>/<platform>/<account>/state.db` |
 | `--from-addr` / `--to-addr` | 空（回退配置 state/spool/lease/outbox 地址） | Redis 地址覆盖 |
 | `--from-username` / `--from-password` / `--to-username` / `--to-password` | 空（回退 `ha.lease` 凭据） | Redis 凭据覆盖；任一显式给出即整体生效 |
-| `--from-prefix` / `--to-prefix` | `state:` | Redis 键前缀 |
+| `--from-prefix` / `--to-prefix` | `state:` | Redis 账号状态键前缀 |
+| `--from-plugin-prefix` / `--to-plugin-prefix` | `plugin-state:` | Redis node/cluster 插件作用域状态键前缀（#677） |
 | `--account` | 全部账号 | 仅迁移指定账号 |
 | `--dry-run` | false | 只做快照、冲突检测与计划统计，不写目标、不做提交后校验/doctor |
 | `--offline` / `--lease-protected` | auto | 一致性保护模式，互斥 |
@@ -232,6 +252,14 @@ remilia state migrate --config config.v2.yaml \
 - 加密配置：`secrets.encryption` 与 `encrypt_state` 同样作用于源/目标 store；加密源在导出时
   解密、目标启用加密时按目标 active key 重新封装，历史明文按 `allow_legacy_plaintext` 策略
   读取，严格模式遇到历史明文返回 typed `plaintext not allowed`。
+- **node/cluster 插件作用域状态（#677）**：`state migrate` 同时迁移 `@node/<id>/...` 与
+  `@cluster/...` 记录（含 `@cluster/scheduler/job/...` 等 durable 作业/状态），不因仅迁移账号
+  而静默丢失。源/目标位置：file 为 `<from-dir|to-dir 或 state.dir>/plugin-scope`，sqlite 为
+  `<from-dir|to-dir 或 state.dir>/plugin-scope.db`，Redis 使用 `--from-plugin-prefix`/
+  `--to-plugin-prefix`（默认 `plugin-state:`）；加密 scope 固定为 `plugin-state`。实际写入前先做
+  无写入预检（schema/冲突），再以原子 `state.Replacer` 替换目标并验证记录/校验和/TTL；失败
+  或冲突时源/目标保持不变。源不存在且目标不存在/为空为 no-op 成功；幂等重跑报告
+  `already-migrated plugin_scope`，dry-run 不创建缺失目标。
 
 ## 6. 原子性、Journal 与中断恢复
 
@@ -246,8 +274,10 @@ remilia state migrate --config config.v2.yaml \
 
 - 文件目标处于 `old_moved` 崩溃窗口时旧目录可能暂时不在配置路径；CLI 在非空检查前调用
   `filestore.RecoverDir` 先回滚/提交 journal，避免把“暂时为空”误判为安全目标。
-- 恢复/迁移的原子性作用域是**单个账号目标 store（及节点媒体目录）**；多账号 CLI 逐个账号提交，
-  中途中断后已提交账号为完整新数据、未提交账号保持旧数据，可使用 `--overwrite` 安全重跑。
+- 恢复/迁移的原子性作用域是**单个账号目标 store（及节点媒体目录、节点级 plugin-scope 基础
+  store）**；多账号 CLI 逐个账号提交，中途中断后已提交账号为完整新数据、未提交账号保持旧数据，
+  可使用 `--overwrite` 安全重跑。`plugin-scope` 迁移在任何账号写入前预检冲突，避免其不兼容导致
+  账号部分提交。
 
 ## 7. 后端特性与已知限制
 
@@ -298,4 +328,4 @@ remilia state migrate --config config.v2.yaml \
 - 变异红/绿证据见 [`docs/v2/mutation-validation.md`](../v2/mutation-validation.md) 的 #428 / #535 行。
 - 相关运维命令：密钥轮换迁移见 [`remilia state reencrypt`](./SECRETS.md#43-密钥轮换流程remilia-state-reencrypt)；
   本地存储健康检查与离线安全修复见 [`remilia storage inspect|repair`](./STORAGE.md)。
-- 兼容性契约与 fixtures 见 [v2 兼容性矩阵](../v2/compatibility.md)；#650 namespace 分类/恢复拥有权测试与 #649 schema 报告/拒绝测试分别在 `cmd/remilia/backup_650_test.go`、`cmd/remilia/backup_649_test.go`、`compat/compat_test.go`。
+- 兼容性契约与 fixtures 见 [v2 兼容性矩阵](../v2/compatibility.md)；#650 namespace 分类/恢复拥有权测试与 #649 schema 报告/拒绝测试分别在 `cmd/remilia/backup_650_test.go`、`cmd/remilia/backup_649_test.go`、`compat/compat_test.go`；#672 当前 KB v2/索引 v1 与插件子命名空间测试见 `state/schema/schema_672_test.go`、`compat/schema_672_test.go`、`cmd/remilia/persistence_672_test.go`；#677 plugin-scope 迁移/重加密/备份恢复/检查测试见 `cmd/remilia/plugin_scope_677_test.go`、`cmd/remilia/plugin_scope_inspect_677_test.go`、`backup/plugin_scope_677_test.go`（Redis 测试在 `REDIS_URL` 未设置时显式跳过）。

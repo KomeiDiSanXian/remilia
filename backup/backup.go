@@ -44,6 +44,9 @@ const (
 	KindMedia = "media"
 	// KindRebuildable 是可重建缓存组件（默认排除，需显式 --include-cache）。
 	KindRebuildable = "rebuildable"
+	// KindPluginScope 是 node/cluster 插件作用域状态组件（默认排除，需显式
+	// --include-plugin-scope）；记录 namespace 使用 @node/<id>/... 与 @cluster/...。
+	KindPluginScope = "plugin-scope"
 
 	// EncryptionAlgorithm 是组件 payload 使用的信封加密算法标识。
 	EncryptionAlgorithm = "envelope-aes-256-gcm"
@@ -146,6 +149,11 @@ func MediaScope(accountKey string) string {
 	return "backup:media:" + accountKey
 }
 
+// PluginScopeScope 是 node/cluster 插件作用域状态组件的加密作用域。
+func PluginScopeScope() string {
+	return "backup:plugin-state"
+}
+
 // EncryptionMetadata 根据 keyring 生成组件加密元数据；keyring 为 nil 时返回 nil。
 func EncryptionMetadata(scope string, keyring *envelope.Keyring) *ComponentEncryption {
 	if keyring == nil {
@@ -230,6 +238,13 @@ func (c Component) Validate(m Manifest) error {
 		if err := validateAccountKey(c.Account); err != nil {
 			return fmt.Errorf("%w: component %q account: %v", ErrInvalidComponent, c.ID, err)
 		}
+	case KindPluginScope:
+		if c.Format != StatePayloadFormat {
+			return fmt.Errorf("%w: component %q has unsupported plugin-scope payload format %q", ErrInvalidComponent, c.ID, c.Format)
+		}
+		if c.Account != "" {
+			return fmt.Errorf("%w: plugin-scope component %q must be node-scoped (empty account)", ErrInvalidComponent, c.ID)
+		}
 	case KindMedia:
 		if c.Format != MediaPayloadFormat {
 			return fmt.Errorf("%w: component %q has unsupported media payload format %q", ErrInvalidComponent, c.ID, c.Format)
@@ -256,13 +271,30 @@ func (c Component) Validate(m Manifest) error {
 		return fmt.Errorf("%w: component %q is encrypted but manifest encryption summary is disabled", ErrCorrupt, c.ID)
 	}
 	expectedScope := AccountScope(c.Account)
-	if c.Kind == KindMedia {
+	switch c.Kind {
+	case KindMedia:
 		expectedScope = MediaScope(c.Account)
+	case KindPluginScope:
+		expectedScope = PluginScopeScope()
 	}
 	if c.Encryption.Scope != expectedScope {
 		return fmt.Errorf("%w: component %q encryption scope %q does not match expected scope %q", ErrScopeViolation, c.ID, c.Encryption.Scope, expectedScope)
 	}
 	return nil
+}
+
+// ValidPluginScopeNamespace 报告 namespace 是否位于 node/cluster 插件作用域保留前缀。
+func ValidPluginScopeNamespace(namespace string) bool {
+	ns := strings.TrimSpace(namespace)
+	if ns == "@cluster" || strings.HasPrefix(ns, "@cluster/") {
+		return true
+	}
+	if !strings.HasPrefix(ns, "@node/") {
+		return false
+	}
+	rest := strings.TrimPrefix(ns, "@node/")
+	id, _, ok := strings.Cut(rest, "/")
+	return ok && id != "" && !strings.Contains(id, "..")
 }
 
 func validateAccountKey(account string) error {
