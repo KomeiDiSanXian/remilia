@@ -606,7 +606,7 @@ plugins:
   #   default_mute: 10m
   #   max_mute: 1h
   # verifycode:
-  #   enabled: true
+  #   enabled: true            # false 时不读取状态直接放行；/verify off 条件清理遗留挑战
   #   timeout: 2m
   #   max_attempts: 3
   #   action: mute            # mute | kick | none

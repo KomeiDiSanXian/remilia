@@ -21,6 +21,14 @@
 //     门禁拦截并可重试；外部 effect + 状态的跨系统提交只能保证 at-least-once，
 //     若在 effect 成功与 punished 标记落盘之间崩溃/写入失败，重试可能再次发出
 //     惩罚，但不会提前放行或删除挑战。
+//
+// 开关语义（#699）：
+//   - 验证关闭（config enabled=false 或 /verify off）时 pending 直接放行且不
+//     读取状态，不产生尝试/惩罚/错误/指标/审计；store 故障也不阻塞普通消息与
+//     /verify 命令。
+//   - /verify off 先持久化关闭，再对 pending 挑战快照逐条 DeleteIf 条件清理；
+//     配置关闭或清理遗留的挑战在关闭期间被忽略，并在 /verify on 重新启用前
+//     再次条件清理，绝不作为错误答案重罚或误删并发产生的新挑战。
 package verifycode
 
 import (
@@ -30,7 +38,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,6 +166,7 @@ type ruleMetrics struct {
 // Plugin 管理入群验证。
 type Plugin struct {
 	mu          sync.RWMutex
+	toggleMu    sync.Mutex // 串行化 /verify on|off 的持久化与挑战清理（#699）
 	store       state.Store
 	engine      *engine.Engine
 	enabled     bool
@@ -289,11 +297,14 @@ func (p *Plugin) registerMetrics(reg *plugin.MetricsRegistrar) error {
 	})
 }
 
-func (p *Plugin) onJoin(c *engine.Context) error {
+func (p *Plugin) isEnabled() bool {
 	p.mu.RLock()
-	enabled := p.enabled
-	p.mu.RUnlock()
-	if !enabled {
+	defer p.mu.RUnlock()
+	return p.enabled
+}
+
+func (p *Plugin) onJoin(c *engine.Context) error {
+	if !p.isEnabled() {
 		return nil
 	}
 	chat := c.Event().Chat.ID
@@ -324,7 +335,13 @@ func (p *Plugin) onJoin(c *engine.Context) error {
 // #691：只有 state.ErrNotFound 代表“没有待验证挑战”；任何其他读取错误都必须
 // fail closed（返回 true 并缓存错误），让 Block matcher 进入 answer 报告错误并
 // 终止后续 handler，绝不能被当作无挑战而放行命令/AI/自动回复。
+//
+// #699：验证关闭时门禁必须直接放行（返回 false），不得调用 store.Get，也不得
+// 产生缓存错误/指标/审计/日志；普通消息与 /verify 管理命令不受状态后端故障影响。
 func (p *Plugin) pending(c *engine.Context) bool {
+	if !p.isEnabled() {
+		return false
+	}
 	ev := c.Event()
 	if ev.Sender.ID == "" || ev.Chat.ID == "" {
 		return false
@@ -341,6 +358,9 @@ func (p *Plugin) pending(c *engine.Context) bool {
 }
 
 func (p *Plugin) answer(c *engine.Context) error {
+	if !p.isEnabled() {
+		return nil
+	}
 	ev := c.Event()
 	chat, user := ev.Chat.ID, ev.Sender.ID
 	if chat == "" || user == "" {
@@ -349,6 +369,9 @@ func (p *Plugin) answer(c *engine.Context) error {
 	lock := p.answerLock(chat, user)
 	lock.Lock()
 	defer lock.Unlock()
+	if !p.isEnabled() {
+		return nil
+	}
 
 	ctx := c.Context()
 	if ctx == nil {
@@ -388,6 +411,9 @@ func (p *Plugin) resolveAnswer(c *engine.Context, ch challenge, raw []byte) erro
 	chat, user := ch.ChatID, ch.UserID
 	content := strings.TrimSpace(event.Content(ev))
 	for attempt := range maxAnswerRetries {
+		if !p.isEnabled() {
+			return nil
+		}
 		if err := ctx.Err(); err != nil {
 			return p.fail(c, "canceled", storageFailure(err))
 		}
@@ -420,6 +446,9 @@ func (p *Plugin) resolveAnswer(c *engine.Context, ch challenge, raw []byte) erro
 				// 挑战被并发修改/新入群覆盖/已被消费：重读后再决定，绝不删除新记录。
 				continue
 			}
+			if !p.isEnabled() {
+				return nil
+			}
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "验证通过。"})
 		}
 
@@ -448,6 +477,9 @@ func (p *Plugin) resolveAnswer(c *engine.Context, ch challenge, raw []byte) erro
 			}
 			return nil
 		}
+		if !p.isEnabled() {
+			return nil
+		}
 		return c.Reply(event.Segment{
 			Type: event.SegmentText,
 			Text: fmt.Sprintf("验证码错误，还可尝试 %d 次。", p.maxAttempts-updated.Attempts),
@@ -462,12 +494,18 @@ func (p *Plugin) resolveAnswer(c *engine.Context, ch challenge, raw []byte) erro
 // #692：惩罚发送失败时挑战保持 pending（Attempts 已持久化为上限），用户仍被
 // 门禁拦截且下次消息可重试惩罚；删除永远发生在惩罚成功之后。
 func (p *Plugin) consumeMaxAttempts(c *engine.Context, ch challenge, raw []byte) (bool, error) {
+	if !p.isEnabled() {
+		return false, nil
+	}
 	ctx := c.Context()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	k := key(ch.ChatID, ch.UserID)
 	if !ch.Punished {
+		if !p.isEnabled() {
+			return false, nil
+		}
 		if err := p.punish(c, ch); err != nil {
 			return false, p.fail(c, "punish", punishFailure(err))
 		}
@@ -492,6 +530,9 @@ func (p *Plugin) consumeMaxAttempts(c *engine.Context, ch challenge, raw []byte)
 	}
 	if !deleted {
 		return true, nil
+	}
+	if !p.isEnabled() {
+		return false, nil
 	}
 	if err := c.Reply(event.Segment{Type: event.SegmentText, Text: "验证失败次数过多，已处理。"}); err != nil {
 		return false, err
@@ -614,6 +655,66 @@ func (p *Plugin) answerLock(chat, user string) *sync.Mutex {
 	return &p.answerLocks[h%answerLockShards]
 }
 
+// setEnabled 串行化 /verify on|off 的持久化与挑战清理。
+//
+// 关闭先持久化 enabled=false 并更新内存标志，再对 pending 挑战快照逐条使用
+// DeleteIf 条件删除（并发修改或替换后的新挑战字节不同，不会被误删）；重新开启
+// 前先条件清理关闭期间可能遗留的挑战，确保旧验证码不会在启用后重新生效。
+func (p *Plugin) setEnabled(ctx context.Context, enabled bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.toggleMu.Lock()
+	defer p.toggleMu.Unlock()
+
+	if enabled {
+		if !p.isEnabled() {
+			if err := p.clearPendingChallenges(ctx); err != nil {
+				return err
+			}
+		}
+		if err := p.store.Put(ctx, namespace, "enabled", []byte("true")); err != nil {
+			return storageFailure(err)
+		}
+		p.mu.Lock()
+		p.enabled = true
+		p.mu.Unlock()
+		return nil
+	}
+
+	if err := p.store.Put(ctx, namespace, "enabled", []byte("false")); err != nil {
+		return storageFailure(err)
+	}
+	p.mu.Lock()
+	p.enabled = false
+	p.mu.Unlock()
+	return p.clearPendingChallenges(ctx)
+}
+
+// clearPendingChallenges 仅删除当前快照中仍保持原字节的 pending 挑战；List 与
+// DeleteIf 之间的并发更新/新入群记录会因条件不匹配而保留。
+func (p *Plugin) clearPendingChallenges(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return storageFailure(err)
+	}
+	items, err := p.store.List(ctx, namespace, "pending:", 0)
+	if err != nil {
+		return storageFailure(err)
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return storageFailure(err)
+		}
+		if !strings.HasPrefix(item.Key, "pending:") {
+			continue
+		}
+		if _, err := state.DeleteIf(ctx, p.store, namespace, item.Key, item.Value); err != nil {
+			return storageFailure(err)
+		}
+	}
+	return nil
+}
+
 func (p *Plugin) registerCommand() {
 	def := command.Definition{
 		Name:     "verify",
@@ -632,13 +733,9 @@ func (p *Plugin) registerCommand() {
 		switch args[0] {
 		case "on", "off":
 			enabled := args[0] == "on"
-			raw := []byte(strconv.FormatBool(enabled))
-			if err := p.store.Put(c.Context(), namespace, "enabled", raw); err != nil {
+			if err := p.setEnabled(c.Context(), enabled); err != nil {
 				return err
 			}
-			p.mu.Lock()
-			p.enabled = enabled
-			p.mu.Unlock()
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "入群验证已" + map[bool]string{true: "开启", false: "关闭"}[enabled] + "。"})
 		case "status":
 			p.mu.RLock()
