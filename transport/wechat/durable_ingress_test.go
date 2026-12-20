@@ -75,6 +75,8 @@ func newWechatDurableAdapter(t *testing.T, sp spool.Spool) (*Adapter, *wxCrypt) 
 		Token:          "token",
 		EncodingAESKey: aesKey,
 		ListenAddr:     "127.0.0.1:0",
+		ReplayWindow:   5 * time.Minute,
+		Now:            func() time.Time { return time.Unix(1700000001, 0) },
 		Spool:          sp,
 	})
 	if err != nil {

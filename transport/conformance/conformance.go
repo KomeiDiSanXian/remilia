@@ -539,6 +539,7 @@ func discordInteractionsAdapter() Adapter {
 				// 32 字节全零 Ed25519 公钥；只用于构造，不校验任何请求。
 				PublicKey: strings.Repeat("0", 64),
 				BotUserID: "bot",
+				Now:       func() time.Time { return time.Unix(1700000000, 0) },
 			})
 			if err != nil {
 				return nil, err
@@ -648,6 +649,7 @@ func qqWebhookAdapter() Adapter {
 				BaseURL:    baseURL,
 				TokenURL:   baseURL + "/token",
 				ListenAddr: "127.0.0.1:0",
+				Now:        func() time.Time { return time.Unix(1700000000, 0) },
 			})
 			if err != nil {
 				return nil, err
@@ -739,6 +741,7 @@ func wechatWebhookAdapter() Adapter {
 				Token:          wechatConformanceToken,
 				EncodingAESKey: wechatConformanceAESKey,
 				ListenAddr:     "127.0.0.1:0",
+				Now:            func() time.Time { return time.Unix(1700000001, 0) },
 			})
 			if err != nil {
 				return nil, err

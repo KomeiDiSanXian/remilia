@@ -51,6 +51,7 @@ func newAdapter(t *testing.T, aesKey string) *Adapter {
 		Token:          "token",
 		EncodingAESKey: aesKey,
 		ListenAddr:     "127.0.0.1:0",
+		Now:            func() time.Time { return time.Unix(1700000001, 0) },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

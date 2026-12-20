@@ -197,6 +197,7 @@ accounts:
       # secret: "${ONEBOT_SECRET}"     # mode: http_post 的 HMAC-SHA1 密钥
       path: "/"
       token: ""
+      # api_timeout: "10s"     # WS/HTTP POST API 调用超时（#678）；http_post 请求上下文与 nil HTTPClient 默认客户端均受此超时约束
       enrich_quote: false      # true 时用 get_msg 回查引用消息附件（每条引用多一次 API 调用）
     spool_dir: data/v2/default/onebot/10001/spool
     outbox_dir: data/v2/default/onebot/10001/outbox
@@ -303,6 +304,7 @@ accounts:
   #     # listen: "0.0.0.0:8095"
   #     # path: "/discord/interactions"
   #     # public_key: "${DISCORD_PUBLIC_KEY}"
+  #     # replay_window: "5m"          # interactions 签名时间戳允许偏差（前后各 5 分钟，含 PING；#682）
 
   # QQ 官方机器人（webhook 或 WebSocket gateway）示例：
   # - tenant: default
@@ -314,6 +316,7 @@ accounts:
   #     mode: webhook                 # webhook | ws
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
+  #     # replay_window: "5m"          # webhook 签名时间戳允许偏差（前后各 5 分钟；#682）
   #     # mode: ws                    # 主动连接官方 gateway，无需 listen
 
   # 企业微信智能机器人（推荐长连接）示例：
@@ -340,6 +343,7 @@ accounts:
   #     encoding_aes_key: "${WECHAT_ENCODING_AES_KEY}"
   #     listen: "0.0.0.0:8082"
   #     path: "/wechat/webhook"
+  #     # replay_window: "5m"          # POST 回调签名时间戳允许偏差（前后各 5 分钟；GET URL 校验豁免；#682）
 
   # 本地终端（开发/冒烟）：
   # - tenant: default

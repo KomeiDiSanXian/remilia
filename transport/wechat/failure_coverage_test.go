@@ -250,10 +250,12 @@ func TestWeChatWebhookNegativeBranches(t *testing.T) {
 	if code := do(httptest.NewRequest(http.MethodPut, "/wechat/webhook", nil)); code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT status = %d, want 405", code)
 	}
-	if code := do(httptest.NewRequest(http.MethodPost, "/wechat/webhook", strings.NewReader("{"))); code != http.StatusBadRequest {
+	badJSON := httptest.NewRequest(http.MethodPost, "/wechat/webhook?timestamp=1700000001&nonce=nonce&msg_signature=bad", strings.NewReader("{"))
+	if code := do(badJSON); code != http.StatusBadRequest {
 		t.Fatalf("POST bad JSON status = %d, want 400", code)
 	}
-	if code := do(httptest.NewRequest(http.MethodPost, "/wechat/webhook", strings.NewReader(`{}`))); code != http.StatusBadRequest {
+	missingEncrypt := httptest.NewRequest(http.MethodPost, "/wechat/webhook?timestamp=1700000001&nonce=nonce&msg_signature=bad", strings.NewReader(`{}`))
+	if code := do(missingEncrypt); code != http.StatusBadRequest {
 		t.Fatalf("POST missing encrypt status = %d, want 400", code)
 	}
 

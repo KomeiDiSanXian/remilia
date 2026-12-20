@@ -23,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -44,6 +45,11 @@ type Config struct {
 	EventBufferSize int
 	// HTTPClient 可选；非 nil 时替代 discordgo 默认 HTTP 客户端（测试可注入本地 mock）。
 	HTTPClient *http.Client
+	// ReplayWindow 是 interactions 模式 X-Signature-Timestamp 允许的前后偏差；
+	// <=0 时使用默认 5 分钟。关闭时间戳新鲜度校验会导致捕获请求可无限重放。
+	ReplayWindow time.Duration
+	// Now 是时间戳新鲜度校验使用的时钟（测试可注入）；nil 时使用 time.Now。
+	Now func() time.Time
 	// Spool 是入站持久化队列；interactions 模式非 nil 时必须在回 type=5 前 Append（#349）。
 	Spool spool.Spool
 	// BotUserID 是可选已知机器人用户 ID（#596），用于 @ 提及 IsSelf/DirectedAtBot
@@ -96,6 +102,12 @@ func New(cfg Config) (*Adapter, error) {
 			discordgo.IntentsGuildMembers |
 			discordgo.IntentsGuildMessageReactions
 	}
+	if cfg.ReplayWindow < 0 {
+		return nil, errors.New("discord: replay_window must be >= 0")
+	}
+	if cfg.ReplayWindow == 0 {
+		cfg.ReplayWindow = webhooktime.DefaultWindow
+	}
 	a := &Adapter{
 		cfg:     cfg,
 		events:  make(chan transport.Delivery, cfg.EventBufferSize),
@@ -121,6 +133,13 @@ func New(cfg Config) (*Adapter, error) {
 
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
+
+func (a *Adapter) timeNow() time.Time {
+	if a.cfg.Now != nil {
+		return a.cfg.Now()
+	}
+	return time.Now()
+}
 
 // Connect 打开 gateway。
 func (a *Adapter) Connect(ctx context.Context) error {

@@ -94,6 +94,8 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
    - Milky：`milky.base_url` 可访问、`access_token` 一致；事件走 WS，发送走 HTTP。
    - Satori：`satori.server_url`/`token`/`version` 与 SDK 一致；WS 断线会按 SN 续传。
    - Discord：token 与 intents（message content 需要在 Developer Portal 开启）。
+   - OneBot `http_post`：检查 `onebot.api_url` 可达与 `api_timeout`（默认 `10s`）；停滞 API 会超时返回错误并由 outbox 重试/进 DLQ，不会永久卡住 worker。
+   - 入站 webhook 401/403：Discord/QQ/企业微信 POST 的签名时间戳必须落在 `replay_window`（默认前后各 5 分钟，Unix 秒十进制）内；核对服务器时钟/NTP，排查抓到旧请求或毫秒/畸形时间戳；企业微信 GET URL 校验不检查新鲜度。
 
 ## 3. 账号接管 / 双 owner
 

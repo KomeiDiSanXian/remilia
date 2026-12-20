@@ -21,6 +21,7 @@ import (
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 )
 
 const maxInteractionBody = 4 << 20
@@ -30,9 +31,15 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxInteractionBody+1))
-	if err != nil || len(body) > maxInteractionBody {
-		http.Error(w, "bad body", http.StatusBadRequest)
+	ts := r.Header.Get("X-Signature-Timestamp")
+	if ts == "" {
+		http.Error(w, "missing timestamp", http.StatusUnauthorized)
+		return
+	}
+	// #682：在任何解析/入队/durable append 之前拒绝缺失、畸形或超出重放窗口的
+	// 时间戳（包括 type=1 PING），避免捕获的已签名请求被无限重放。
+	if err := webhooktime.Check(ts, a.timeNow(), a.cfg.ReplayWindow); err != nil {
+		http.Error(w, "stale timestamp", http.StatusUnauthorized)
 		return
 	}
 	sig, err := hex.DecodeString(r.Header.Get("X-Signature-Ed25519"))
@@ -40,9 +47,9 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad signature", http.StatusUnauthorized)
 		return
 	}
-	ts := r.Header.Get("X-Signature-Timestamp")
-	if ts == "" {
-		http.Error(w, "missing timestamp", http.StatusUnauthorized)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInteractionBody+1))
+	if err != nil || len(body) > maxInteractionBody {
+		http.Error(w, "bad body", http.StatusBadRequest)
 		return
 	}
 	msg := make([]byte, 0, len(ts)+len(body))

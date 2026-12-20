@@ -42,6 +42,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -93,6 +94,11 @@ type Config struct {
 	Intents int
 	// HTTPClient 可选。
 	HTTPClient *http.Client
+	// ReplayWindow 是 webhook X-Signature-Timestamp 允许的前后偏差；
+	// <=0 时使用默认 5 分钟。
+	ReplayWindow time.Duration
+	// Now 是时间戳新鲜度/票据过期校验使用的时钟（测试可注入）；nil 时使用 time.Now。
+	Now func() time.Time
 	// EventBufferSize 默认 128。
 	EventBufferSize int
 	// Spool 是入站持久化队列；非 nil 时 webhook 必须在回 op=12 前完成 Append（#349）。
@@ -184,6 +190,16 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.EventBufferSize <= 0 {
 		cfg.EventBufferSize = 128
 	}
+	if cfg.ReplayWindow < 0 {
+		return nil, errors.New("qq: replay_window must be >= 0")
+	}
+	if cfg.ReplayWindow == 0 {
+		cfg.ReplayWindow = webhooktime.DefaultWindow
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
@@ -203,7 +219,7 @@ func New(cfg Config) (*Adapter, error) {
 		tickets:   make(map[string]*ticket),
 		seqs:      make(map[string]*seqEntry),
 		seqTTL:    passiveTTL,
-		now:       time.Now,
+		now:       now,
 	}, nil
 }
 
@@ -484,6 +500,13 @@ type envelope struct {
 func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// #682：在读取/解析 body、spool append 与入队前校验签名时间戳新鲜度，
+	// 拒绝缺失、畸形、过旧或未来时间戳的重放请求。
+	ts := r.Header.Get(headerTimestamp)
+	if err := webhooktime.Check(ts, a.timeNow(), a.cfg.ReplayWindow); err != nil {
+		http.Error(w, "invalid signature timestamp", http.StatusUnauthorized)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
