@@ -1,6 +1,7 @@
 package job
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -295,6 +296,49 @@ func (m *Manager) persistJobLocked(e *entry, runOwner string, runEpoch uint64) e
 	}
 	e.persistedRaw = raw
 	m.afterPersistLocked()
+	return nil
+}
+
+// restorePersistedRawLocked 在回滚时把已存在作业的持久化记录恢复为尝试前的精确字节（#685）。
+//
+// 回滚期间不得复用 persistJobLocked 的旧 persistedRaw CAS 逻辑：记录可能已被本次
+// 尝试覆盖或删除，直接按原字节写回才能保证旧记录不丢失。
+func (m *Manager) restorePersistedRawLocked(id string, raw []byte) error {
+	if !m.durableEnabled() || len(raw) == 0 {
+		return nil
+	}
+	if m.dur.ownership != nil {
+		if owned, owner, epoch := m.ownedNow(); !owned {
+			m.metrics.staleCommits.Add(1)
+			return fmt.Errorf("%w: rollback restore %s owner=%s epoch=%d", ErrStaleOwner, id, owner, epoch)
+		}
+	}
+	if err := m.dur.store.Put(context.Background(), m.dur.namespace, jobStateKey(id), raw); err != nil {
+		return fmt.Errorf("job: rollback restore %s: %w", id, err)
+	}
+	return nil
+}
+
+// deleteRollbackCreatedLocked 删除本次失败尝试新建的持久化记录；仅当记录仍是本次
+// 写入的字节时才删除，避免误删并发写入或预先存在的损坏/未知记录（#685）。
+func (m *Manager) deleteRollbackCreatedLocked(id string, createdRaw []byte) error {
+	if !m.durableEnabled() || len(createdRaw) == 0 {
+		return nil
+	}
+	key := jobStateKey(id)
+	cur, err := m.dur.store.Get(context.Background(), m.dur.namespace, key)
+	if errors.Is(err, state.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("job: rollback read created %s: %w", id, err)
+	}
+	if !bytes.Equal(cur, createdRaw) {
+		return fmt.Errorf("job: rollback delete %s: record changed after create", id)
+	}
+	if err := m.dur.store.Delete(context.Background(), m.dur.namespace, key); err != nil {
+		return fmt.Errorf("job: rollback delete %s: %w", id, err)
+	}
 	return nil
 }
 

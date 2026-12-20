@@ -929,6 +929,63 @@ func (s *Scheduler) maxBackfillForJob(j *job) int {
 	return defaultMaxBackfill
 }
 
+func reverseTimes(in []time.Time) []time.Time {
+	out := make([]time.Time, len(in))
+	for i := range in {
+		out[i] = in[len(in)-1-i]
+	}
+	return out
+}
+
+type missedScan struct {
+	// latestRev 保存最近的 keep 个触发点，按时间倒序（[0] 为最近触发点）。
+	latestRev []time.Time
+	// smallRev 在不超过 missedScanLimit 的间隔内保存全部触发点（倒序），用于
+	// 保持既有小间隔 backfill 语义。
+	smallRev  []time.Time
+	counted   int64
+	truncated bool
+	nextAfter time.Time
+}
+
+// scanMissedReverse 从 now 反向枚举 [from, now] 内的 cron 触发点（#688）。
+//
+// 计数与保留数量都有界（countLimit / keep / missedScanLimit），不会为大间隔
+// 分配按错过次数增长的切片；超过 countLimit 时 truncated=true 表示 counted
+// 只是下界。
+func (s *Scheduler) scanMissedReverse(schedule *Cron, from, now time.Time, keep, countLimit int) missedScan {
+	res := missedScan{nextAfter: schedule.Next(now)}
+	if schedule == nil || from.IsZero() || from.After(now) {
+		return res
+	}
+	if keep < 1 {
+		keep = 1
+	}
+	if countLimit <= 0 {
+		countLimit = missedCountLimit
+	}
+	cur := schedule.Prev(now.Add(time.Nanosecond))
+	for !cur.IsZero() && !cur.Before(from) {
+		if res.counted >= int64(countLimit) {
+			res.truncated = true
+			break
+		}
+		res.counted++
+		if len(res.latestRev) < keep {
+			res.latestRev = append(res.latestRev, cur)
+		}
+		if len(res.smallRev) < missedScanLimit {
+			res.smallRev = append(res.smallRev, cur)
+		}
+		prev := schedule.Prev(cur)
+		if prev.IsZero() || !prev.Before(cur) {
+			break
+		}
+		cur = prev
+	}
+	return res
+}
+
 func (s *Scheduler) planDueLocked(now time.Time) []*dueTask {
 	s.syncOwnershipLocked()
 	gateOpen := s.shouldRun()
@@ -996,78 +1053,119 @@ func (s *Scheduler) planDueLocked(now time.Time) []*dueTask {
 		}
 
 		var occurrences []time.Time
+		jobPolicyConfigured := policyConfigured ||
+			(j.missedPolicy != "" && (s.dur == nil || j.missedPolicy != s.dur.missedPolicy))
 		if j.schedule == nil {
 			occurrences = []time.Time{j.next}
-		} else if !policyConfigured {
-			// 纯内存兼容路径：到期只执行一次。
+		} else if !jobPolicyConfigured {
+			// 纯内存默认兼容路径：到期只执行一次。
 			occurrences = []time.Time{j.next}
 		} else {
-			limit := missedScanLimit
-			if policy == MissedBackfill {
-				limit = max(max(s.maxBackfillForJob(j)+1, 2),
-					// 需要检测是否还有更多 missed 以计数/判断截断。
-					missedScanLimit)
+			// 先解析单作业覆盖策略，再决定扫描窗口/保留数量（#688）。
+			policyForJob := policy
+			if j.missedPolicy != "" {
+				policyForJob = j.missedPolicy
 			}
-			occ, truncated, nextAfter := s.collectOccurrences(j.schedule, j.next, now, limit)
-			if len(occ) == 0 {
-				j.next = nextAfter
+			switch policyForJob {
+			case MissedSkip, MissedRunOnce, MissedBackfill:
+			default:
+				policyForJob = MissedRunOnce
+			}
+			from := j.next
+			wasRecovered := j.recoveredDue
+			j.recoveredDue = false
+			maxBackfill := s.maxBackfillForJob(j)
+			keep := 1
+			if policyForJob == MissedBackfill && maxBackfill > keep {
+				keep = maxBackfill
+			}
+			scan := s.scanMissedReverse(j.schedule, from, now, keep, missedCountLimit)
+			if scan.counted == 0 {
+				j.next = scan.nextAfter
 				if j.next.IsZero() {
 					s.markRemovedLocked(j)
 				}
 				continue
 			}
-			policyForJob := policy
-			if j.missedPolicy != "" {
-				policyForJob = j.missedPolicy
-			}
-			wasRecovered := j.recoveredDue
-			j.recoveredDue = false
-			if len(occ) == 1 && (!wasRecovered || policyForJob != MissedSkip) {
-				occurrences = occ
+			latest := scan.latestRev[0]
+			if scan.counted == 1 && (!wasRecovered || policyForJob != MissedSkip) {
+				occurrences = []time.Time{latest}
 			} else {
 				switch policyForJob {
 				case MissedSkip:
-					missed := len(occ)
-					_ = truncated
-					j.skips += int64(missed)
+					missed := scan.counted
+					j.skips += missed
 					s.metrics.missed.Add(uint64(missed))
-					j.next = nextAfter
+					j.next = scan.nextAfter
 					if j.next.IsZero() {
 						s.markRemovedLocked(j)
 					}
+					errText := fmt.Sprintf("missed %d cron ticks skipped (policy=skip)", missed)
+					if scan.truncated {
+						errText = fmt.Sprintf("missed >=%d cron ticks skipped (policy=skip, truncated at %d)", missed, missedCountLimit)
+					}
 					s.appendHistoryLocked(j, RunRecord{
 						Name:      j.name,
-						Start:     occ[0],
+						Start:     from,
 						End:       now,
-						Scheduled: occ[0],
+						Scheduled: from,
 						Skipped:   true,
-						Error:     fmt.Sprintf("missed %d cron ticks skipped (policy=skip)", missed),
+						Error:     errText,
 					})
 					persistSkip(j)
 					continue
 				case MissedRunOnce:
-					missed := len(occ) - 1
-					j.skips += int64(missed)
+					missed := scan.counted - 1
+					j.skips += missed
 					s.metrics.missed.Add(uint64(missed))
-					occurrences = []time.Time{occ[len(occ)-1]}
+					occurrences = []time.Time{latest}
+					if scan.truncated {
+						s.appendHistoryLocked(j, RunRecord{
+							Name:      j.name,
+							Start:     from,
+							End:       now,
+							Scheduled: from,
+							Skipped:   true,
+							Error:     fmt.Sprintf("missed >=%d cron ticks skipped (policy=run-once, truncated at %d)", max(missed, 0), missedCountLimit),
+						})
+					}
 				case MissedBackfill:
-					maxBackfill := min(s.maxBackfillForJob(j), len(occ))
-					missed := len(occ) - maxBackfill
-					j.skips += int64(missed)
+					var chosen []time.Time
+					if scan.counted <= missedScanLimit {
+						// 小间隔保持既有语义：按时间顺序执行最早的 maxBackfill 个错过触发点。
+						all := reverseTimes(scan.smallRev)
+						take := min(maxBackfill, len(all))
+						chosen = append([]time.Time(nil), all[:take]...)
+					} else {
+						// 大间隔按最近优先保留，最终按时间顺序执行最近 maxBackfill 个触发点。
+						chosen = reverseTimes(scan.latestRev)
+					}
+					missed := max(scan.counted-int64(len(chosen)), 0)
+					j.skips += missed
 					s.metrics.missed.Add(uint64(missed))
-					occurrences = append([]time.Time(nil), occ[:maxBackfill]...)
+					occurrences = chosen
+					if scan.truncated {
+						s.appendHistoryLocked(j, RunRecord{
+							Name:      j.name,
+							Start:     from,
+							End:       now,
+							Scheduled: from,
+							Skipped:   true,
+							Error:     fmt.Sprintf("missed >=%d cron ticks skipped (policy=backfill, truncated at %d)", missed, missedCountLimit),
+						})
+					}
 				default:
-					occurrences = []time.Time{occ[len(occ)-1]}
+					occurrences = []time.Time{latest}
 				}
 			}
 		}
 		if len(occurrences) == 0 {
 			occurrences = []time.Time{now}
 		}
+		prevSkipMarked := j.skipMarked
 		j.running = true
 		j.skipMarked = false
-		j.lastStart = now
-		due = append(due, &dueTask{j: j, occurrences: occurrences})
+		due = append(due, &dueTask{j: j, occurrences: occurrences, prevSkipMarked: prevSkipMarked})
 	}
 	s.compactLocked()
 	return due
@@ -1099,14 +1197,13 @@ func (s *Scheduler) runDueTask(ctx context.Context, task *dueTask, now time.Time
 	}
 	var lastOwner string
 	var lastEpoch uint64
-	didRun := false
-	stale := false
+	var claimedOccurrences []time.Time
+	committed := false
+	aborted := false
 	for _, occurrence := range occurrences {
 		if err := ctx.Err(); err != nil {
-			if commitErr := s.recordOccurrence(j, now, occurrence, err, lastOwner, lastEpoch); commitErr != nil {
-				stale = stale || errors.Is(commitErr, ErrStaleOwner)
-			}
-			didRun = true
+			// 函数尚未执行：不记录失败/历史/推进/移除，保留 pending 供重试或新 owner（#689）。
+			aborted = true
 			break
 		}
 		runOwner, runEpoch := "", uint64(0)
@@ -1119,6 +1216,7 @@ func (s *Scheduler) runDueTask(ctx context.Context, task *dueTask, now time.Time
 			owned, owner, epoch := s.ownedNow()
 			if !owned {
 				s.metrics.leaderSkips.Add(1)
+				aborted = true
 				break
 			}
 			runOwner, runEpoch = owner, epoch
@@ -1126,42 +1224,58 @@ func (s *Scheduler) runDueTask(ctx context.Context, task *dueTask, now time.Time
 			claimed, err := s.claimOccurrenceFor(ctx, j.name, occurrence, owner, epoch)
 			if err != nil {
 				s.reportPersistError(err)
+				aborted = true
 				break
 			}
 			if !claimed {
 				continue
 			}
-		}
-		didRun = true
-		start := s.now()
-		err := runFunc(ctx, j.fn)
-		if err != nil {
-			s.onError(j.name, err)
-		}
-		if commitErr := s.recordOccurrence(j, start, occurrence, err, runOwner, runEpoch); commitErr != nil {
-			if errors.Is(commitErr, ErrStaleOwner) {
-				stale = true
+			claimedOccurrences = append(claimedOccurrences, occurrence)
+			// claim 成功后再次校验所有权，避免在抢占与执行之间失去租约仍运行 handler。
+			if ownedNow, _, _ := s.ownedNow(); !ownedNow {
+				s.metrics.leaderSkips.Add(1)
+				aborted = true
 				break
 			}
 		}
+		start := s.now()
+		runErr := runFunc(ctx, j.fn)
+		if runErr != nil {
+			s.onError(j.name, runErr)
+		}
+		if commitErr := s.recordOccurrence(j, start, occurrence, runErr, runOwner, runEpoch); commitErr != nil {
+			if errors.Is(commitErr, ErrStaleOwner) {
+				aborted = true
+				break
+			}
+			aborted = true
+			break
+		}
+		committed = true
 	}
-	s.finalizeScheduledTask(j, lastOwner, lastEpoch, didRun && !stale)
+	if aborted || !committed {
+		s.releaseClaimsFor(j.name, claimedOccurrences, lastOwner, lastEpoch)
+		s.abortScheduledTask(task)
+		return
+	}
+	if err := s.finalizeScheduledTask(task, lastOwner, lastEpoch, true); err != nil {
+		s.releaseClaimsFor(j.name, claimedOccurrences, lastOwner, lastEpoch)
+	}
 }
 
 func (s *Scheduler) recordOccurrence(j *job, start, occurrence time.Time, runErr error, runOwner string, runEpoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := snapshotJobRunLocked(j)
 	end := s.now()
 	j.lastStart = start
 	j.lastEnd = end
 	j.lastDuration = max(end.Sub(start), 0)
 	j.hasRun = true
 	j.runs++
-	s.metrics.runs.Add(1)
 	j.lastSuccess = runErr == nil
 	if runErr != nil {
 		j.failures++
-		s.metrics.failures.Add(1)
 		j.lastError = runErr.Error()
 	} else {
 		j.lastError = ""
@@ -1181,19 +1295,88 @@ func (s *Scheduler) recordOccurrence(j *job, start, occurrence time.Time, runErr
 	})
 	if s.durableEnabled() {
 		if err := s.persistJobLocked(j, runOwner, runEpoch); err != nil {
+			// 持久化失败时回滚内存执行记录，保持内存/持久状态一致并保留 pending 重试（#689）。
+			restoreJobRunLocked(j, prev)
 			s.reportPersistError(err)
 			return err
 		}
 	}
+	s.metrics.runs.Add(1)
+	if runErr != nil {
+		s.metrics.failures.Add(1)
+	}
 	return nil
 }
 
-// finalizeScheduledTask 在任务完成后更新下一次计划/移除状态并持久化。
-func (s *Scheduler) finalizeScheduledTask(j *job, runOwner string, runEpoch uint64, persist bool) {
+type jobRunSnapshot struct {
+	lastStart    time.Time
+	lastEnd      time.Time
+	lastDuration time.Duration
+	hasRun       bool
+	lastSuccess  bool
+	lastError    string
+	runs         int64
+	failures     int64
+	history      []RunRecord
+}
+
+func snapshotJobRunLocked(j *job) jobRunSnapshot {
+	return jobRunSnapshot{
+		lastStart:    j.lastStart,
+		lastEnd:      j.lastEnd,
+		lastDuration: j.lastDuration,
+		hasRun:       j.hasRun,
+		lastSuccess:  j.lastSuccess,
+		lastError:    j.lastError,
+		runs:         j.runs,
+		failures:     j.failures,
+		history:      append([]RunRecord(nil), j.history...),
+	}
+}
+
+func restoreJobRunLocked(j *job, snap jobRunSnapshot) {
+	j.lastStart = snap.lastStart
+	j.lastEnd = snap.lastEnd
+	j.lastDuration = snap.lastDuration
+	j.hasRun = snap.hasRun
+	j.lastSuccess = snap.lastSuccess
+	j.lastError = snap.lastError
+	j.runs = snap.runs
+	j.failures = snap.failures
+	j.history = snap.history
+}
+
+// abortScheduledTask 释放未执行/未提交的到期待执行任务：恢复 running/skipMarked，
+// 不改变 next/removed，也不持久化任何执行/移除记录（#689）。
+func (s *Scheduler) abortScheduledTask(task *dueTask) {
+	j := task.j
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j.running = false
+	j.skipMarked = task.prevSkipMarked
+	s.compactLocked()
+}
+
+// finalizeScheduledTask 在任务实际执行且持久化成功后更新下一次计划/移除状态并持久化（#689）。
+//
+// scheduled=false（手动 RunNow）只释放 running 状态，永不改变 next 或一次性移除状态。
+func (s *Scheduler) finalizeScheduledTask(task *dueTask, runOwner string, runEpoch uint64, scheduled bool) error {
+	j := task.j
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finalizeJobLocked(j, runOwner, runEpoch, scheduled)
+}
+
+func (s *Scheduler) finalizeJobLocked(j *job, runOwner string, runEpoch uint64, scheduled bool) error {
+	j.running = false
 	j.skipMarked = false
+	if !scheduled {
+		s.compactLocked()
+		return nil
+	}
+	prevNext := j.next
+	prevRemoved := j.removed
+	prevRemovedSeq := j.removedSeq
 	base := s.now()
 	if j.lastEnd.After(base) {
 		base = j.lastEnd
@@ -1209,54 +1392,34 @@ func (s *Scheduler) finalizeScheduledTask(j *job, runOwner string, runEpoch uint
 	default:
 		j.next = base.Add(j.interval)
 	}
-	if persist && s.durableEnabled() {
+	if s.durableEnabled() {
 		if err := s.persistJobLocked(j, runOwner, runEpoch); err != nil {
+			// 推进/移除持久化失败：回滚内存计划状态并报告，保留 pending 以便重试（#689）。
+			j.next = prevNext
+			j.removed = prevRemoved
+			j.removedSeq = prevRemovedSeq
 			s.reportPersistError(err)
+			s.compactLocked()
+			return err
 		}
 	}
 	s.compactLocked()
 	s.updateTickerLocked()
+	return nil
 }
 
 func (s *Scheduler) finish(j *job, start, scheduledAt time.Time, err error, scheduled bool, runOwner string, runEpoch uint64) error {
 	if commitErr := s.recordOccurrence(j, start, scheduledAt, err, runOwner, runEpoch); commitErr != nil {
-		s.finalizeScheduledTask(j, runOwner, runEpoch, false)
+		s.mu.Lock()
+		j.running = false
+		j.skipMarked = false
+		s.compactLocked()
+		s.mu.Unlock()
 		return commitErr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	j.running = false
-	j.skipMarked = false
-	switch {
-	case !scheduled:
-		// 手动触发只记录状态/历史，不改变周期或一次性任务的计划。
-	case j.once:
-		s.markRemovedLocked(j)
-	case j.schedule != nil:
-		base := s.now()
-		if j.lastEnd.After(base) {
-			base = j.lastEnd
-		}
-		j.next = j.schedule.Next(base)
-		if j.next.IsZero() {
-			s.markRemovedLocked(j)
-		}
-	default:
-		base := s.now()
-		if j.lastEnd.After(base) {
-			base = j.lastEnd
-		}
-		j.next = base.Add(j.interval)
-	}
-	var commitErr error
-	if s.durableEnabled() {
-		if err := s.persistJobLocked(j, runOwner, runEpoch); err != nil {
-			s.reportPersistError(err)
-			commitErr = err
-		}
-	}
-	s.compactLocked()
-	return commitErr
+	return s.finalizeJobLocked(j, runOwner, runEpoch, scheduled)
 }
 
 func runFunc(ctx context.Context, fn func(context.Context) error) (err error) {
@@ -1381,14 +1544,15 @@ func (s *Scheduler) runDueTaskSync(ctx context.Context, task *dueTask, now time.
 	}
 	var lastOwner string
 	var lastEpoch uint64
+	var claimedOccurrences []time.Time
 	var errs []error
-	didRun := false
-	stale := false
+	committed := false
+	aborted := false
 	for _, occurrence := range occurrences {
 		if err := ctx.Err(); err != nil {
-			didRun = true
-			_ = s.recordOccurrence(j, now, occurrence, err, lastOwner, lastEpoch)
+			// 未执行 handler：不记录失败/历史、不推进/移除，保留 pending（#689）。
 			errs = append(errs, err)
+			aborted = true
 			break
 		}
 		runOwner, runEpoch := "", uint64(0)
@@ -1401,6 +1565,7 @@ func (s *Scheduler) runDueTaskSync(ctx context.Context, task *dueTask, now time.
 			owned, owner, epoch := s.ownedNow()
 			if !owned {
 				s.metrics.leaderSkips.Add(1)
+				aborted = true
 				break
 			}
 			runOwner, runEpoch = owner, epoch
@@ -1409,13 +1574,19 @@ func (s *Scheduler) runDueTaskSync(ctx context.Context, task *dueTask, now time.
 			if err != nil {
 				s.reportPersistError(err)
 				errs = append(errs, err)
+				aborted = true
 				break
 			}
 			if !claimed {
 				continue
 			}
+			claimedOccurrences = append(claimedOccurrences, occurrence)
+			if ownedNow, _, _ := s.ownedNow(); !ownedNow {
+				s.metrics.leaderSkips.Add(1)
+				aborted = true
+				break
+			}
 		}
-		didRun = true
 		start := s.now()
 		err := runFunc(ctx, j.fn)
 		if err != nil {
@@ -1423,14 +1594,21 @@ func (s *Scheduler) runDueTaskSync(ctx context.Context, task *dueTask, now time.
 			errs = append(errs, fmt.Errorf("scheduler: job %s: %w", j.name, err))
 		}
 		if commitErr := s.recordOccurrence(j, start, occurrence, err, runOwner, runEpoch); commitErr != nil {
-			if errors.Is(commitErr, ErrStaleOwner) {
-				stale = true
-				errs = append(errs, commitErr)
-				break
-			}
+			errs = append(errs, commitErr)
+			aborted = true
+			break
 		}
+		committed = true
 	}
-	s.finalizeScheduledTask(j, lastOwner, lastEpoch, didRun && !stale)
+	if aborted || !committed {
+		s.releaseClaimsFor(j.name, claimedOccurrences, lastOwner, lastEpoch)
+		s.abortScheduledTask(task)
+		return errs
+	}
+	if err := s.finalizeScheduledTask(task, lastOwner, lastEpoch, true); err != nil {
+		s.releaseClaimsFor(j.name, claimedOccurrences, lastOwner, lastEpoch)
+		errs = append(errs, err)
+	}
 	return errs
 }
 
