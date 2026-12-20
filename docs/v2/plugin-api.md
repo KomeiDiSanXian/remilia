@@ -22,12 +22,13 @@ type Manifest struct {
     // 未声明时默认映射到 plugin/<name>/<namespace>。
     StateNamespaces            []string
     RebuildableStateNamespaces []string
-    // StateSchemaVersion：0 = 未版本化遗留；>0 = 版本化运行时状态 JSON 记录（#649）。
+    // StateSchemaVersion：0 = 未版本化遗留；>0 = 版本化运行时状态 JSON 记录
+    // （#649，仅 builtin/native；WASM/外部插件必须为 0，#676）。
     StateSchemaVersion int
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。`APIVersion` 必须严格等于 `plugin.APIVersion`（`"v2"`），builtin/native/WASM/pkgmgr/harness 一致执行（#652），拒绝空/`v1`/未来版本/大小写与空白变体；完整矩阵见 [v2 兼容性矩阵](compatibility.md)。
+`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。`APIVersion` 必须严格等于 `plugin.APIVersion`（`"v2"`），builtin/native/WASM/pkgmgr/harness 一致执行（#652），拒绝空/`v1`/未来版本/大小写与空白变体；`StateSchemaVersion < 0` 始终拒绝，`SourceWASM` 声明 `StateSchemaVersion > 0` 返回 `plugin.ErrStateSchemaMigrationUnsupported`（#676）。完整矩阵见 [v2 兼容性矩阵](compatibility.md)。
 
 状态 namespace 声明校验规则：名称匹配 `^[a-z][a-z0-9._-]{0,63}$`，不得使用核心保留 namespace（`fsm`/`fsm-end`/`scheduler`/`state`/`cache`/`rebuildable`/`plugin`/`wasm`/`connector`/`identity` 及其前缀），同一 Manifest/注册表不得重复或跨插件冲突；内置插件保留既有 namespace（如 `permission`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`）。
 
@@ -78,7 +79,7 @@ type Descriptor struct {
     Manifest     Manifest
     ConfigSchema   []ConfigField
     ValidateConfig func(map[string]any) error // 可选：schema 校验后的无 IO 语义校验（#440）
-    MigrateState   StateMigrateFunc           // 可选：旧 schema 状态记录迁移钩子（#649）
+    MigrateState   StateMigrateFunc           // 可选：旧 schema 状态记录迁移钩子（#649，仅 builtin/native）
     Setup          func(*Context) (any, error)
     Activate       func(*Context) error
     Deactivate     func(*Context) error
@@ -89,7 +90,7 @@ type Descriptor struct {
 type Factory func() *Descriptor
 ```
 
-`MigrateState`（#649）在 `Manifest.StateSchemaVersion > 0` 时启用：`Context.State.Get/List` 遇到旧版本记录会调用 `func(ctx context.Context, req plugin.StateMigration) ([]byte, error)`，其中 `req` 含逻辑 `Namespace`/`Key`、`FromVersion`、`ToVersion` 与 `Raw` 副本。钩子必须返回带 `schema_version == ToVersion` 的 JSON 对象；Host 校验结果后以 CAS 写回并重试并发竞争。钩子返回错误、结果非法、未来版本、无钩子或 JSON 损坏时分别返回 `plugin.ErrStateSchemaIncompatible`/`plugin.ErrStateSchemaCorrupt`，并保留原始字节。`Registry.Register` 拒绝 `MigrateState != nil` 但 `StateSchemaVersion <= 0` 的组合；`Put`/`CAS` 写入记录必须带当前 `schema_version`。
+`MigrateState`（#649）在 `Manifest.StateSchemaVersion > 0` 时启用：`Context.State.Get/List` 遇到旧版本记录会调用 `func(ctx context.Context, req plugin.StateMigration) ([]byte, error)`，其中 `req` 含逻辑 `Namespace`/`Key`、`FromVersion`、`ToVersion` 与 `Raw` 副本。钩子必须返回带 `schema_version == ToVersion` 的 JSON 对象；Host 校验结果后以 CAS 写回并重试并发竞争。钩子返回错误、结果非法、未来版本、无钩子或 JSON 损坏时分别返回 `plugin.ErrStateSchemaIncompatible`/`plugin.ErrStateSchemaCorrupt`，并保留原始字节。`Registry.Register` 拒绝 `MigrateState != nil` 但 `StateSchemaVersion <= 0` 的组合；`Put`/`CAS` 写入记录必须带当前 `schema_version`。`MigrateState` 与 `StateSchemaVersion > 0` 仅支持 builtin/native（inproc Go）插件；外部 WASM guest 没有迁移导出 ABI，因此 `SourceWASM` 的非零 schema 在 `Manifest.Validate`/`Registry.Register`/`wasm.Factory`/pkgmgr materialize/`external_plugins` 配置解析与 `--check` 阶段统一以 `plugin.ErrStateSchemaMigrationUnsupported` 拒绝（#676），不加载 guest、不触碰既有状态字节；WASM 状态固定走 schema `0` 的原始字节语义。
 
 - `Setup` 返回插件实例（`any`），可被其他插件通过依赖解析使用。
 - `Bus` 订阅按订阅顺序同步投递；退订函数幂等且并发安全，退订/`closeOwner` 返回后即使
@@ -209,7 +210,7 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `Account` | `*identity.AccountRef` |
 | `Scope` | `plugin.Scope` |
 | `Emitter` | `effect.Emitter` |
-| `State` | `state.Store`（账号隔离 + 插件 namespace 拥有权视图）。native/builtin 未声明 namespace 时默认映射 `plugin/<name>/<namespace>`；声明后仅可访问自身声明；核心/其他插件 namespace 拒绝并返回 `plugin.ErrStateNamespaceForbidden`、写 `plugin.state.denied` 审计（#650）。WASM 保持 `wasm/<account>/<name>` 前缀。`StateSchemaVersion > 0` 时按 §plugin.Descriptor 执行 schema 校验/迁移（#649） |
+| `State` | `state.Store`（账号隔离 + 插件 namespace 拥有权视图）。native/builtin 未声明 namespace 时默认映射 `plugin/<name>/<namespace>`；声明后仅可访问自身声明；核心/其他插件 namespace 拒绝并返回 `plugin.ErrStateNamespaceForbidden`、写 `plugin.state.denied` 审计（#650）。WASM 保持 `wasm/<account>/<name>` 前缀。`StateSchemaVersion > 0` 时 builtin/native 按 §plugin.Descriptor 执行 schema 校验/迁移（#649）；WASM 仅支持 `0`，非零声明在加载前拒绝（#676） |
 | `Engine` | `*engine.Engine` |
 | `Services` | `map[string]any`；账号 Host 注入 `platform` |
 | `FSM` | `*fsm.Manager` |
@@ -314,8 +315,8 @@ type StateMigration struct {
 type StateMigrateFunc func(context.Context, StateMigration) ([]byte, error)
 ```
 
-- `Manifest.StateSchemaVersion == 0`：沿用未版本化原始记录（旧插件/legacy builtin 兼容）。
-- `> 0`：该插件 namespace 中记录必须为 JSON 对象并带整数 `"schema_version"`。`0`/缺失字段按 legacy 读取；当前版本直接返回；旧版本调用 `Descriptor.MigrateState`；高于当前版本/无钩子/迁移失败/JSON 损坏返回 typed error 并保留原字节。
+- `Manifest.StateSchemaVersion == 0`：沿用未版本化原始记录（旧插件/legacy builtin 以及所有外部 WASM 插件；外部 WASM 的 `state_schema_version > 0` 在配置/Manifest/WASM loader/pkgmgr 阶段以 `plugin.ErrStateSchemaMigrationUnsupported` 拒绝，#676）。
+- `> 0`（仅 builtin/native）：该插件 namespace 中记录必须为 JSON 对象并带整数 `"schema_version"`。`0`/缺失字段按 legacy 读取；当前版本直接返回；旧版本调用 `Descriptor.MigrateState`；高于当前版本/无钩子/迁移失败/JSON 损坏返回 typed error 并保留原字节。
 - 核心记录（FSM 会话、scheduler job/claim、jobs、AI 会话/策略/预算/知识库）由 `state/schema` 统一检查；未来版本/损坏记录在迁移、备份、恢复、读取时 fail closed，不静默重置。详见 [v2 兼容性矩阵](compatibility.md)。
 
 ## effect

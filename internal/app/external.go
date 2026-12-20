@@ -45,6 +45,9 @@ func (c *Config) RegisterExternalPlugins(registry *plugin.Registry, logger *slog
 		if err := plugin.ValidatePluginName(name); err != nil {
 			return fmt.Errorf("config: external_plugins[%d]: invalid plugin name %q: %w", i, name, err)
 		}
+		if ep.StateSchemaVersion > 0 {
+			return fmt.Errorf("config: external plugin %q: %w", name, plugin.ErrStateSchemaMigrationUnsupported)
+		}
 		if _, err := os.Stat(path); err != nil {
 			return fmt.Errorf("config: external plugin %q: wasm module %s is not readable: %w (build the module or fix external_plugins[].path)", name, path, err)
 		}
@@ -117,14 +120,15 @@ func externalPluginOptions(ep ExternalPluginConfig, registry *plugin.Registry, l
 		Events:           kinds,
 		ConfigSchema:     append([]plugin.ConfigField(nil), ep.ConfigSchema...),
 		HTTPPolicy: wasm.HTTPPolicy{
-			AllowedHosts:     append([]string(nil), ep.HTTP.AllowedHosts...),
-			AllowedSchemes:   append([]string(nil), ep.HTTP.AllowedSchemes...),
-			AllowedMethods:   append([]string(nil), ep.HTTP.AllowedMethods...),
-			AllowedHeaders:   append([]string(nil), ep.HTTP.AllowedHeaders...),
-			MaxRequestBytes:  ep.HTTP.MaxRequestBytes,
-			MaxResponseBytes: ep.HTTP.MaxResponseBytes,
-			Timeout:          httpTimeout,
-			Secrets:          cloneStringMap(ep.HTTP.Secrets),
+			AllowedHosts:         append([]string(nil), ep.HTTP.AllowedHosts...),
+			AllowedSchemes:       append([]string(nil), ep.HTTP.AllowedSchemes...),
+			AllowedMethods:       append([]string(nil), ep.HTTP.AllowedMethods...),
+			AllowedHeaders:       append([]string(nil), ep.HTTP.AllowedHeaders...),
+			MaxRequestBytes:      ep.HTTP.MaxRequestBytes,
+			MaxResponseBytes:     ep.HTTP.MaxResponseBytes,
+			Timeout:              httpTimeout,
+			Secrets:              cloneStringMap(ep.HTTP.Secrets),
+			AllowPrivateNetworks: ep.HTTP.AllowPrivateNetworks,
 		},
 	}
 	if err := wasm.ValidateOptions(opts); err != nil {
@@ -180,6 +184,9 @@ func (c *Config) validateExternalPlugins() error {
 		}
 		if ep.StateSchemaVersion < 0 {
 			return fmt.Errorf("config: external_plugins[%d] (%s): state_schema_version must be >= 0", i, name)
+		}
+		if ep.StateSchemaVersion > 0 {
+			return fmt.Errorf("config: external_plugins[%d] (%s): %w", i, name, plugin.ErrStateSchemaMigrationUnsupported)
 		}
 		seen[name] = struct{}{}
 		switch scope := plugin.Scope(strings.TrimSpace(ep.Scope)); scope {

@@ -52,6 +52,8 @@ type HostError struct {
 	Code       HostErrorCode     `json:"code"`
 	Capability plugin.Capability `json:"capability,omitempty"`
 	Message    string            `json:"message"`
+	// cause 是可选的内部 Go 错误分类（不编入 guest JSON），用于 errors.Is 细分。
+	cause error
 }
 
 // Error 实现 error。
@@ -69,6 +71,9 @@ func (e *HostError) Error() string {
 func (e *HostError) Unwrap() error {
 	if e == nil {
 		return nil
+	}
+	if e.cause != nil {
+		return e.cause
 	}
 	switch e.Code {
 	case HostErrCapabilityDenied:

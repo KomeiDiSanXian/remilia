@@ -1,6 +1,7 @@
 package pkgmgr
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -10,61 +11,55 @@ import (
 )
 
 func TestPkgmgrRuntimeStateSchemaRefusesIncompatibleUpdateAndRollback649(t *testing.T) {
+	ctx := context.Background()
 	env := newTestEnv(t)
 	reg := env.newRegistry()
 	m1 := testManifest("weather", "1.0.0", "")
-	m1.StateSchemaVersion = 1
 	reg.addSigned(env.key, m1, nil, "", minimalWasm("schema-1.0"), minimalWasm("schema-1.0"), nil, "stable")
 	mgr := env.manager()
-	if _, err := mgr.Install(context.Background(), InstallRequest{Name: "weather"}); err != nil {
-		t.Fatalf("install schema1: %v", err)
-	}
-	m2 := testManifest("weather", "1.1.0", "")
-	m2.StateSchemaVersion = 2
-	reg.addSigned(env.key, m2, nil, "", minimalWasm("schema-1.1"), minimalWasm("schema-1.1"), nil, "stable")
-	if _, err := mgr.Update(context.Background(), UpdateRequest{Name: "weather"}); err != nil {
-		t.Fatalf("update schema2: %v", err)
+	if _, err := mgr.Install(ctx, InstallRequest{Name: "weather"}); err != nil {
+		t.Fatalf("install schema0 1.0: %v", err)
 	}
 	state, err := LoadState(env.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec, ok := state.activeRecord("weather")
-	if !ok || rec.Data.StateSchemaVersion != 2 {
-		t.Fatalf("active schema version = %+v, want 2", rec)
-	}
-	if len(rec.History) < 1 || rec.History[0].StateSchemaVersion != 1 || rec.History[0].Previous == nil || rec.History[0].Previous.StateSchemaVersion != 1 {
-		t.Fatalf("update snapshot state schema = %+v, want previous schema 1", rec.History)
+	if !ok || rec.Data.StateSchemaVersion != 0 {
+		t.Fatalf("active schema version = %+v, want 0", rec)
 	}
 	entries := configExternalPlugins(t, env.configPath)
-	if len(entries) != 1 || entries[0].StateSchemaVersion != 2 {
-		t.Fatalf("external_plugins state_schema_version = %+v, want 2", entries)
+	if len(entries) != 1 || entries[0].StateSchemaVersion != 0 {
+		t.Fatalf("external_plugins state_schema_version = %+v, want 0", entries)
 	}
-	before, err := LoadState(env.stateDir)
+	m2 := testManifest("weather", "1.1.0", "")
+	reg.addSigned(env.key, m2, nil, "", minimalWasm("schema-1.1"), minimalWasm("schema-1.1"), nil, "stable")
+	if _, err := mgr.Update(ctx, UpdateRequest{Name: "weather"}); err != nil {
+		t.Fatalf("update schema0 1.1: %v", err)
+	}
+	state, err = LoadState(env.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 回滚目标 manifest schema=1，而当前已安装/可能已写入 schema=2 状态：显式拒绝。
-	if _, err := mgr.Rollback(context.Background(), "weather"); !errors.Is(err, ErrRuntimeStateIncompatible) {
-		t.Fatalf("rollback schema2->1 err = %v, want ErrRuntimeStateIncompatible", err)
+	rec, ok = state.activeRecord("weather")
+	if !ok || rec.Data.Version != "1.1.0" || rec.Data.StateSchemaVersion != 0 {
+		t.Fatalf("active after update = %+v, want 1.1.0 schema0", rec)
 	}
-	after, err := LoadState(env.stateDir)
+	if len(rec.History) < 1 || rec.History[0].StateSchemaVersion != 0 || rec.History[0].Previous == nil || rec.History[0].Previous.Version != "1.0.0" {
+		t.Fatalf("update snapshot state schema = %+v, want previous 1.0.0 schema0", rec.History)
+	}
+	if _, err := mgr.Rollback(ctx, "weather"); err != nil {
+		t.Fatalf("rollback same schema0: %v", err)
+	}
+	state, err = LoadState(env.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	active, _ := after.activeRecord("weather")
-	if active.Data.Version != rec.Data.Version || active.Data.StateSchemaVersion != 2 {
-		t.Fatalf("rejected rollback modified active state: %+v", active.Data)
+	rec, ok = state.activeRecord("weather")
+	if !ok || rec.Data.Version != "1.0.0" || rec.Data.StateSchemaVersion != 0 {
+		t.Fatalf("rollback active = %+v, want 1.0.0 schema0", rec)
 	}
-	_ = before
 
-	// 版本更高的目标 manifest 如果声明更低的 state schema（降级）也必须拒绝。
-	m3 := testManifest("weather", "1.2.0", "")
-	m3.StateSchemaVersion = 1
-	reg.addSigned(env.key, m3, nil, "", minimalWasm("schema-1.2"), minimalWasm("schema-1.2"), nil, "stable")
-	if _, err := mgr.Update(context.Background(), UpdateRequest{Name: "weather"}); !errors.Is(err, ErrRuntimeStateIncompatible) {
-		t.Fatalf("update to lower state schema err = %v, want ErrRuntimeStateIncompatible", err)
-	}
 	// 包管理器自身状态也遵循 legacy schema 0 可读、写回升级；未来版本拒绝。
 	legacy, err := ParseState([]byte(`{"schema":0,"plugins":[]}`))
 	if err != nil || legacy.Schema != StateSchema {
@@ -73,36 +68,65 @@ func TestPkgmgrRuntimeStateSchemaRefusesIncompatibleUpdateAndRollback649(t *test
 	if _, err := ParseState([]byte(`{"schema":99,"plugins":[]}`)); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "unsupported state schema") {
 		t.Fatalf("ParseState future err = %v, want ErrInvalidConfig unsupported state schema", err)
 	}
-	// 兼容 schema 的回滚仍可工作，并保留目标 runtime state schema 版本。
-	if _, err := mgr.Rollback(context.Background(), "weather"); !errors.Is(err, ErrRuntimeStateIncompatible) {
-		t.Fatalf("rollback target schema1 err = %v, want ErrRuntimeStateIncompatible", err)
+
+	// 模拟 #676 之前已安装的 legacy 记录（活动 schema=2，目标快照 schema=0）：
+	// 回滚与升级都必须在写任何文件前被运行时状态 schema 守卫拒绝。
+	envLegacy := newTestEnv(t)
+	regLegacy := envLegacy.newRegistry()
+	l1 := testManifest("legacy", "1.0.0", "")
+	regLegacy.addSigned(envLegacy.key, l1, nil, "", minimalWasm("legacy-1.0"), minimalWasm("legacy-1.0"), nil, "stable")
+	mgrLegacy := envLegacy.manager()
+	if _, err := mgrLegacy.Install(ctx, InstallRequest{Name: "legacy"}); err != nil {
+		t.Fatalf("install legacy baseline: %v", err)
 	}
-	// Install 一个全新的 plugin 以覆盖同 schema 升级/回滚。
-	env2 := newTestEnv(t)
-	reg2 := env2.newRegistry()
-	a1 := testManifest("same", "1.0.0", "")
-	a1.StateSchemaVersion = 2
-	reg2.addSigned(env2.key, a1, nil, "", minimalWasm("same-1.0"), minimalWasm("same-1.0"), nil, "stable")
-	mgr2 := env2.manager()
-	if _, err := mgr2.Install(context.Background(), InstallRequest{Name: "same"}); err != nil {
-		t.Fatalf("install same-schema 1.0: %v", err)
-	}
-	a2 := testManifest("same", "1.1.0", "")
-	a2.StateSchemaVersion = 2
-	reg2.addSigned(env2.key, a2, nil, "", minimalWasm("same-1.1"), minimalWasm("same-1.1"), nil, "stable")
-	if _, err := mgr2.Update(context.Background(), UpdateRequest{Name: "same"}); err != nil {
-		t.Fatalf("update same-schema 1.1: %v", err)
-	}
-	if _, err := mgr2.Rollback(context.Background(), "same"); err != nil {
-		t.Fatalf("rollback compatible state schema: %v", err)
-	}
-	st2, err := LoadState(env2.stateDir)
+	l2 := testManifest("legacy", "1.1.0", "")
+	regLegacy.addSigned(envLegacy.key, l2, nil, "", minimalWasm("legacy-1.1"), minimalWasm("legacy-1.1"), nil, "stable")
+	legacyState, err := LoadState(envLegacy.stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	active2, ok := st2.activeRecord("same")
-	if !ok || active2.Data.Version != "1.0.0" || active2.Data.StateSchemaVersion != 2 {
-		t.Fatalf("rollback active = %+v, want version 1.0.0 schema 2", active2)
+	active, ok := legacyState.activeRecord("legacy")
+	if !ok {
+		t.Fatal("legacy active record missing")
+	}
+	active.Data.StateSchemaVersion = 2
+	legacyState.NextSnapshotID++
+	previous := cloneRecordData(active.Data)
+	previous.StateSchemaVersion = 0
+	previous.Version = "0.9.0"
+	active.History = []Snapshot{{
+		ID:                 legacyState.NextSnapshotID,
+		Operation:          "install",
+		Previous:           previous,
+		StateSchemaVersion: 0,
+	}}
+	stateBytes, err := MarshalState(legacyState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, statePath(envLegacy.stateDir), stateBytes)
+	beforeLegacy := readTestFile(t, statePath(envLegacy.stateDir))
+
+	if _, err := mgrLegacy.Rollback(ctx, "legacy"); !errors.Is(err, ErrRuntimeStateIncompatible) ||
+		!strings.Contains(err.Error(), "current=2") || !strings.Contains(err.Error(), "rollback_target=0") {
+		t.Fatalf("rollback legacy schema2->0 err = %v, want ErrRuntimeStateIncompatible current=2 rollback_target=0", err)
+	}
+	if after := readTestFile(t, statePath(envLegacy.stateDir)); !bytes.Equal(beforeLegacy, after) {
+		t.Fatalf("rejected rollback modified state file:\nbefore=%s\nafter=%s", beforeLegacy, after)
+	}
+	if _, err := mgrLegacy.Update(ctx, UpdateRequest{Name: "legacy"}); !errors.Is(err, ErrRuntimeStateIncompatible) {
+		t.Fatalf("update legacy schema2->0 err = %v, want ErrRuntimeStateIncompatible", err)
+	}
+	if after := readTestFile(t, statePath(envLegacy.stateDir)); !bytes.Equal(beforeLegacy, after) {
+		t.Fatalf("rejected update modified state file:\nbefore=%s\nafter=%s", beforeLegacy, after)
+	}
+	afterLegacy, err := LoadState(envLegacy.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stillActive, ok := afterLegacy.activeRecord("legacy")
+	if !ok || stillActive.Data.Version != "1.0.0" || stillActive.Data.StateSchemaVersion != 2 {
+		t.Fatalf("legacy active changed after rejected operations: %+v", stillActive)
 	}
 }
 

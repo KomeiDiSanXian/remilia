@@ -40,6 +40,16 @@ const (
 // 校验阶段被拒绝，而不是静默回退到 Go 工厂。
 var ErrProcessNotImplemented = errors.New("process runtime not implemented (use wasm)")
 
+// ErrStateSchemaMigrationUnsupported 表示 WASM/外部插件声明了非零
+// state_schema_version，但当前沙箱 ABI 没有状态迁移钩子（#676）。
+//
+// 外部 WASM 插件无法注册 Descriptor.MigrateState，允许声明 >0 会让旧记录在
+// 升级后触发 ErrStateSchemaIncompatible 而永久不可读；因此在 Manifest 校验、
+// Registry、WASM loader、pkgmgr 与配置 --check 阶段统一显式拒绝，保留 state=0
+// 的未版本化原始字节语义。内置/原生 Go 插件仍可使用版本化状态与
+// Descriptor.MigrateState。
+var ErrStateSchemaMigrationUnsupported = errors.New("state_schema_version > 0 is not supported for wasm/external plugins: no state migration hook/ABI is available")
+
 // Isolation 是插件隔离级别。
 type Isolation string
 
@@ -132,6 +142,9 @@ func (m Manifest) Validate() error {
 	}
 	if m.StateSchemaVersion < 0 {
 		return fmt.Errorf("plugin %s: state_schema_version must be >= 0", m.Name)
+	}
+	if m.Source == SourceWASM && m.StateSchemaVersion > 0 {
+		return fmt.Errorf("plugin %s: %w", m.Name, ErrStateSchemaMigrationUnsupported)
 	}
 	return nil
 }

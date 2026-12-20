@@ -31,7 +31,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `dlq` | handler 死信日志：`enabled`、`dir`、`retention`（#648；默认有界 256MiB/100000 条/720h/3 归档） |
 | `i18n` | locale bundle：`dir`、`fallback` |
 | `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427）；`plugins.lang` 为已弃用别名（最早 v2.9.0 移除，见 [兼容性矩阵](../v2/compatibility.md)） |
-| `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`/`capabilities`/`state_schema_version`（#186/#649） |
+| `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`/`capabilities`/`config_schema`/`limits`/`http`（含 `http.allow_private_networks`，默认 false，#683）；`state_schema_version` 仅允许 `0`/省略（>0 显式拒绝，#676；#186/#649） |
 | `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
 | `scheduler` | 持久化调度器/作业（#431）：`timezone`、`jitter`、`missed_policy`、`max_backfill`、`history_limit`、`history_retention`、`max_jobs`、`claim_retention`、`jobs[]`（[调度器](../04-operations/SCHEDULER.md)） |
 | `replay` | 仅 `remilia-replay` 读取的可选默认配置：`deterministic`、`seed`、`virtual_start`、`virtual_end`、`cassette`（`dir`、`mode`、`miss_policy`、大小上限/脱敏列表，#441） |

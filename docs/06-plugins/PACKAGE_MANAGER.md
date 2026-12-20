@@ -165,13 +165,17 @@ remilia plugin recover --json
   artifact/manifest 备份、安装元数据，最多保留 3 个）。`rollback` 在进入事务前校验快照元数据、
   备份哈希/签名与当前信任策略；校验失败（随时拒绝损坏或被篡改的备份）时现有状态保持不变。
   校验通过后恢复最近快照并删除该快照备份；若恢复到首次安装前，则移除插件配置/lockfile 条目/活动制品与状态记录。
-- **运行时状态 schema 保护（#649）**：安装/更新记录的 `state_schema_version` 来自签名
+- **运行时状态 schema 保护（#649/#676）**：安装/更新记录的 `state_schema_version` 来自签名
   manifest（`external_plugins[].state_schema_version` 同步写入签名 manifest 哈希，签名字段
-  不可由配置绕过）；`update` 拒绝目标 manifest 声明更低 `state_schema_version` 的请求
-  （`ErrRuntimeStateIncompatible`），`rollback` 在操作前记录的当前 runtime state schema 高于
-  目标快照/目标版本时返回同一 typed error 且不写任何文件；相同 schema 的升级与回滚正常。
-  快照/记录保留 `state_schema_version` 字段并在解析时校验非负；回滚不会把旧二进制暴露给
-  已按新 schema 写入的插件状态。
+  不可由配置绕过）。外部 WASM 插件当前没有状态迁移 ABI，签名 manifest 声明
+  `state_schema_version > 0` 时 `install`/`update`/`rollback` 在材料化/解析阶段返回
+  `ErrIntegrity`（同时保留 `plugin.ErrStateSchemaMigrationUnsupported` 分类），不写任何配置、
+  lockfile、制品或状态记录；配置中的非零值同样在 `external_plugins` 配置校验与 `--check`
+  被拒绝。对 #676 之前已安装的 legacy 记录，若活动/快照记录的 runtime state schema 高于
+  目标 manifest schema，`update`/`rollback` 仍返回 `ErrRuntimeStateIncompatible` 且不写任何
+  文件；回滚也不会激活 schema>0 的 legacy manifest 快照。快照/记录保留
+  `state_schema_version` 字段并在解析时校验非负；相同 schema（WASM 即 `0`）的升级与回滚正常，
+  不会把旧二进制暴露给已按新 schema 写入的插件状态。
 - 回滚提交前会重新校验快照的元数据一致性、备份 artifact/manifest 哈希，以及当前 `plugins.trust`
   策略下的 manifest/制品/签名/lockfile（含撤销 key）；备份缺失、损坏或被篡改（或快照在当前策略下
   无法通过 verify）时拒绝回滚且不修改现有状态。
@@ -336,7 +340,7 @@ remilia plugin recover --json
 
 - 注册表索引是单文件、有大小上限的 schema 1；不提供分页协议、搜索服务或托管市场。
 - 认证仅支持 Bearer token 环境变量与自定义 CA；不读取系统 keychain、不实现 OAuth/mTLS 客户端证书。
-- 只支持已签名的 `wasm` 外部插件；`builtin`/`native` 仍走构建期信任与 `pluginlint`；`process` 未实现。所有来源 manifest 的 `api_version` 必须严格为 `v2`（#652）；包管理状态 schema 1（legacy 0 可读并写回升级）与插件 `state_schema_version` 回滚保护见 [v2 兼容性矩阵](../v2/compatibility.md)。
+- 只支持已签名的 `wasm` 外部插件；`builtin`/`native` 仍走构建期信任与 `pluginlint`；`process` 未实现。所有来源 manifest 的 `api_version` 必须严格为 `v2`（#652）；外部 WASM 插件 `state_schema_version` 必须为 `0`/省略（>0 在材料化与配置校验显式拒绝，#676）；包管理状态 schema 1（legacy 0 可读并写回升级）与 legacy 记录 `state_schema_version` 回滚保护见 [v2 兼容性矩阵](../v2/compatibility.md)。
 - 回滚历史仅保留最近 3 个快照；更早状态需通过注册表重新安装或从备份恢复。
 - SBOM 是精简的确定性组件清单（schema 1），不是完整 SPDX/CycloneDX 文档。
 - 包管理器安装只维护 `external_plugins` 条目，不自动创建 `plugins.<name>` 配置段；插件配置仍由
