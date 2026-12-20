@@ -282,7 +282,10 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 	} else {
 		// #629：node/cluster 插件状态位于账号作用域之外的保留前缀，默认不进入
 		// 账号备份组件；明确报告排除并提供 --include-plugin-scope。
-		nodePrefix, _ := app.PluginStateScopePrefix(plugin.ScopeNode, cfg.Node.ID)
+		nodePrefix, err := app.PluginStateScopePrefix(plugin.ScopeNode, cfg.Node.ID)
+		if err != nil {
+			return fmt.Errorf("resolve node plugin-state scope: %w", err)
+		}
 		addExcluded(backup.ExcludedComponent{
 			Name:    "node-plugin-state",
 			Account: nodePrefix,

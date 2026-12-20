@@ -98,6 +98,13 @@ restore 仅恢复 `@node/<id>/...` 与 `@cluster/...` 记录并保留 durable sc
 `--include-media` 当前只支持 `media.backend: local`；`media.backend: object` 会明确报错
 （对象存储快照不在 #428 范围内）。
 
+- **Node ID 校验与报告（#700）**：`backup create`/`verify`/`restore` 加载配置时校验
+  `node.id`（ASCII `[A-Za-z0-9._-]`、首尾字母数字、≤128、无 `..`）；非法/显式空值在打开
+  状态或创建归档前失败（`config: node.id ...`），不会静默清洗。合法 ID 逐字映射
+  `@node/<node.id>`，`excluded[]` 与 stdout 的 `node-plugin-state` account 及 doctor 报告
+  显示真实生效节点 ID；省略 `node.id` 使用保留回退 `_auto-<主机名hex>`（不与显式 ID 碰撞）。
+  旧版有损清洗前缀的迁移说明见 [v2 兼容性矩阵](../v2/compatibility.md) #700 行。
+
 ## 4. CLI 用法
 
 ### 4.1 创建归档：`remilia backup create`

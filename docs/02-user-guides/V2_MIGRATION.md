@@ -1,6 +1,6 @@
 # v1 → v2 迁移与灰度手册
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20）
 
 > 完整差距、决策与实施进度见 [37 — v1→v2 迁移差距](../notes/37-v1-v2-migration-gap.md)；本文只覆盖可操作的单账号灰度步骤。跨版本兼容矩阵、旧记录迁移/未来版本拒绝与回滚规则见 [v2 兼容性矩阵](../v2/compatibility.md)。
 
@@ -68,6 +68,7 @@ ha:
 ```
 
 - 预发布别名 `plugins.lang`/`admin.token` 已在 v2.0 前移除：`plugins.lang` 使用 `plugins.i18n`，`admin.token` 使用 `admin.tokens` 的显式 `{name, role}` 规则；`--check`/doctor/启动/热加载会直接拒绝旧键。v2 beta/RC/dev 数据不保证与 2.0 兼容，详见 [v2 预发布兼容性策略](../v2/pre-release-compatibility.md) 与 [v2 兼容性矩阵](../v2/compatibility.md)。
+- `node.id` 规范（#700）：显式 ID 必须为 1–128 字节 ASCII `[A-Za-z0-9._-]`，以字母/数字开头和结尾，且不含 `..`；合法 ID（如 `node-a`、`node-1`、UUID）逐字映射 `@node/<node.id>`，不做清洗/大小写折叠。`node.id` 含 `/`、`@`、空白、Unicode、首尾 `_`/`.`/`-`、超长或显式空值时会在 `--check`/doctor/启动/热加载/备份前报 `config: node.id ...` 并停止，不会静默落到其他节点的 namespace。省略 `node.id` 使用确定性保留回退 `_auto-<主机名hex>`（显式配置不能以 `_` 开头，故不会与任何显式 ID 碰撞）。旧预发布部署若曾使用被旧版有损清洗的 `node.id`（如 `node/a`、`a.`、`@node/x`），升级前停机核对旧 `@node/<sanitized>` 记录：可把 `node.id` 改成与旧清洗前缀一致的合法 ID（`node_a`、`a`、`node_x`）直接继承旧记录，或先显式导出/迁移记录后再切换；无法构成合法规范 ID 的旧前缀不会被新二进制读取。详见 [兼容性矩阵](../v2/compatibility.md) #700 行与 [故障排查](V2_TROUBLESHOOTING.md)。
 
 启动（当前从源码；v2.0.0 发布后使用 `./remilia`）：
 
