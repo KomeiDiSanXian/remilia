@@ -40,7 +40,7 @@ func TestRemiliaBackupCreateRestoreAcrossBackends(t *testing.T) {
 				}
 				srcCfgPath := writeCLIBackupConfig(t, filepath.Join(subRoot, "src"), srcOpts)
 				seedCLIAccountEntries(t, srcCfgPath, acctKey, []cliSeedEntry{
-					{Namespace: "fsm", Key: "会话", Value: []byte("值"), TTL: time.Hour},
+					{Namespace: "fsm", Key: "会话", Value: []byte(`{"schema_version":1,"value":"值"}`), TTL: time.Hour},
 					{Namespace: "permission", Key: "user:1", Value: []byte("owner")},
 					{Namespace: "misc", Key: "empty", Value: nil},
 				})
@@ -74,7 +74,7 @@ func TestRemiliaBackupCreateRestoreAcrossBackends(t *testing.T) {
 				for _, check := range []struct {
 					namespace, key, want string
 				}{
-					{"fsm", "会话", "值"},
+					{"fsm", "会话", `{"schema_version":1,"value":"值"}`},
 					{"permission", "user:1", "owner"},
 				} {
 					got, err := getCLIAccountValue(t, dstCfgPath, acctKey, check.namespace, check.key)

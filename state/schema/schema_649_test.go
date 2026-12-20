@@ -44,8 +44,13 @@ func TestRecordSchemaInspectLegacyCurrentFutureCorruptAndUnknown649(t *testing.T
 	if v, err := Inspect("other", "k", []byte(`{"state":"unversioned"}`)); err != nil || v != LegacyVersion {
 		t.Fatalf("unknown namespace unversioned inspect = (%d, %v), want 0,nil", v, err)
 	}
-	if _, err := Inspect("acct/ai.session", "k", []byte("plain-text")); err != nil {
-		t.Fatalf("non-JSON arbitrary value rejected: %v", err)
+	// #701：已知 namespace/key 形状的非对象/非 JSON 值按损坏记录拒绝；未知
+	// namespace 仍保持 legacy 兼容。
+	if v, err := Inspect("other", "k", []byte("plain-text")); err != nil || v != LegacyVersion {
+		t.Fatalf("unknown namespace non-JSON inspect = (%d, %v), want 0,nil", v, err)
+	}
+	if _, err := Inspect("acct/ai.session", "k", []byte("plain-text")); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("known namespace non-JSON inspect err = %v, want ErrCorrupt", err)
 	}
 	entries := []Entry{
 		{Namespace: "acct/fsm", Key: "ok", Value: current},

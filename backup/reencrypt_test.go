@@ -35,7 +35,7 @@ func TestReencryptArchiveDryRunVerifyIdempotentAndErrors(t *testing.T) {
 	newRing := reencryptRing(t, "k2", map[string]byte{"k1": 0x71, "k2": 0x72})
 	account := "default/onebot/10001"
 	records := []backup.StateRecord{
-		{Namespace: account + "/fsm", Key: "a", Value: []byte("old-encrypted")},
+		{Namespace: account + "/fsm", Key: "a", Value: []byte(`{"schema_version":1,"value":"old-encrypted"}`)},
 		{Namespace: account + "/cache", Key: "b", Value: []byte("plaintext"), ExpiresAt: ptrTime(time.Now().Add(time.Hour))},
 	}
 	entries := []backup.ArchiveEntry{

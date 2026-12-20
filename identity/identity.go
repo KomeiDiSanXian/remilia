@@ -24,6 +24,17 @@ type AccountRef struct {
 // ErrInvalidAccountRef 表示账号标识缺字段或包含非法字符。
 var ErrInvalidAccountRef = errors.New("identity: invalid account ref")
 
+// 嵌套 node/cluster 作用域根由 config/identity 拒绝作为 tenant，避免物理 namespace
+// 与 @node/<id>/... / @cluster/... 插件状态重叠（#702）。
+func isReservedAccountTenant(tenant string) bool {
+	switch tenant {
+	case "@node", "@cluster":
+		return true
+	default:
+		return false
+	}
+}
+
 // Validate 校验三段均非空且不包含 '/' 或 NUL。
 func (a AccountRef) Validate() error {
 	for name, value := range map[string]string{
@@ -37,6 +48,9 @@ func (a AccountRef) Validate() error {
 		if strings.ContainsAny(value, "/\x00") {
 			return fmt.Errorf("%w: %s contains '/' or NUL", ErrInvalidAccountRef, name)
 		}
+	}
+	if isReservedAccountTenant(a.Tenant) {
+		return fmt.Errorf("%w: tenant %q is reserved for node/cluster plugin-scope state namespaces; choose a different tenant name such as \"default\"", ErrInvalidAccountRef, a.Tenant)
 	}
 	return nil
 }

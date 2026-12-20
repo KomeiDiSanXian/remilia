@@ -25,8 +25,8 @@ func TestRemiliaStateMigrateCLIFileToSQLiteDryRunIdempotentAndConflicts(t *testi
 		StateBackend: "file",
 	})
 	seedCLIAccountEntries(t, srcCfgPath, acct, []cliSeedEntry{
-		{Namespace: "fsm", Key: "会话", Value: []byte("session-value"), TTL: time.Hour},
-		{Namespace: "fsm", Key: "empty", Value: nil},
+		{Namespace: "fsm", Key: "会话", Value: []byte(`{"schema_version":1,"value":"session-value"}`), TTL: time.Hour},
+		{Namespace: "misc", Key: "empty", Value: nil},
 		{Namespace: "permission", Key: "user:1", Value: []byte(`["owner"]`)},
 		{Namespace: "jobs", Key: "job:1", Value: []byte(`{"schema_version":1,"state":"pending"}`)},
 		{Namespace: "acl", Key: "user:2", Value: []byte(`{"deny":true}`)},
@@ -186,7 +186,7 @@ func TestRemiliaStateMigrateCLIRedisRoundTripEnvGated(t *testing.T) {
 		StateBackend: "file",
 	})
 	seedCLIAccountEntries(t, srcCfgPath, acct, []cliSeedEntry{
-		{Namespace: "fsm", Key: "k-键", Value: []byte("v"), TTL: time.Hour},
+		{Namespace: "fsm", Key: "k-键", Value: []byte(`{"schema_version":1,"value":"v"}`), TTL: time.Hour},
 		{Namespace: "misc", Key: "empty", Value: nil},
 		{Namespace: "permission", Key: "user:1", Value: []byte("owner")},
 		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"schema_version":1,"seen":["a"],"etag":"t1"}`)},

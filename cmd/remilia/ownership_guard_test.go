@@ -365,7 +365,7 @@ func TestOwnershipGuardCancelsBackupCreateRestoreMigrateOnLeaseLoss(t *testing.T
 			Accounts:     []cliTestAccount{{Tenant: "default", Platform: "onebot", Account: "10001"}},
 			StateBackend: "file",
 		})
-		seedCLIAccountEntries(t, cfgPath, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte("v")}})
+		seedCLIAccountEntries(t, cfgPath, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte(`{"schema_version":1,"value":"v"}`)}})
 		cfg := loadCLITestConfig(t, cfgPath)
 		archive := filepath.Join(root, "lease-lost-create.rbk")
 		err := runWithBlockedLoss(t, func(ctx context.Context, hooks ownershipGuardHooks) error {
@@ -387,7 +387,7 @@ func TestOwnershipGuardCancelsBackupCreateRestoreMigrateOnLeaseLoss(t *testing.T
 			Accounts:     []cliTestAccount{{Tenant: "default", Platform: "onebot", Account: "10001"}},
 			StateBackend: "file",
 		})
-		seedCLIAccountEntries(t, srcCfg, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte("v")}})
+		seedCLIAccountEntries(t, srcCfg, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte(`{"schema_version":1,"value":"v"}`)}})
 		archive := filepath.Join(root, "lease-lost-restore.rbk")
 		code, out, errOut := execBackupCLI(t, ctx, "backup", "create", "--config", srcCfg, "--out", archive, "--offline")
 		assertCode(t, code, 0, out, errOut)
@@ -416,7 +416,7 @@ func TestOwnershipGuardCancelsBackupCreateRestoreMigrateOnLeaseLoss(t *testing.T
 			Accounts:     []cliTestAccount{{Tenant: "default", Platform: "onebot", Account: "10001"}},
 			StateBackend: "file",
 		})
-		seedCLIAccountEntries(t, srcCfgPath, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte("v")}})
+		seedCLIAccountEntries(t, srcCfgPath, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte(`{"schema_version":1,"value":"v"}`)}})
 		cfg := loadCLITestConfig(t, srcCfgPath)
 		dstRoot := filepath.Join(root, "migrate-dst")
 		err := runWithBlockedLoss(t, func(ctx context.Context, hooks ownershipGuardHooks) error {
@@ -444,7 +444,7 @@ func TestBackupCreateSurfacesReleaseFailure(t *testing.T) {
 		Accounts:     []cliTestAccount{{Tenant: "default", Platform: "onebot", Account: "10001"}},
 		StateBackend: "file",
 	})
-	seedCLIAccountEntries(t, cfgPath, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte("v")}})
+	seedCLIAccountEntries(t, cfgPath, acct, []cliSeedEntry{{Namespace: "fsm", Key: "k", Value: []byte(`{"schema_version":1,"value":"v"}`)}})
 	releaseErr := errors.New("release failed in test")
 	assigner := &guardFakeAssigner{releaseErr: releaseErr}
 	h := newGuardHarness(t, assigner)
