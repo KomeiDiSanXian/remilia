@@ -18,11 +18,11 @@ type LeaderConfig struct {
 	Key string
 	// Owner 是当前节点标识。
 	Owner string
-	// TTL 是租约时长。
+	// TTL 是租约时长，必须 > 0，零值默认 30s。
 	TTL time.Duration
-	// RenewInterval 默认 TTL/3。
+	// RenewInterval 是续约间隔，必须 > 0 且小于 TTL，零值默认 TTL/3。
 	RenewInterval time.Duration
-	// RetryInterval 是未抢到/失去租约后的重试间隔，默认 2s。
+	// RetryInterval 是未抢到/失去租约后的重试间隔，必须 > 0，零值默认 2s。
 	RetryInterval time.Duration
 	// NewHost 每次成为 leader 时创建全新的 Cluster Host。
 	NewHost func() (*Host, error)
@@ -139,14 +139,27 @@ func newLeaderWithHooks(cfg LeaderConfig, hooks leaderHooks) (*Leader, error) {
 	if cfg.Key == "" {
 		cfg.Key = "cluster/leader"
 	}
-	if cfg.TTL <= 0 {
+	if cfg.TTL < 0 {
+		return nil, fmt.Errorf("plugin: leader ttl must be > 0, got %s", cfg.TTL)
+	}
+	if cfg.TTL == 0 {
 		cfg.TTL = 30 * time.Second
 	}
-	if cfg.RenewInterval <= 0 {
+	if cfg.RenewInterval < 0 {
+		return nil, fmt.Errorf("plugin: leader renew interval must be > 0, got %s", cfg.RenewInterval)
+	}
+	if cfg.RenewInterval == 0 {
 		cfg.RenewInterval = cfg.TTL / 3
 	}
-	if cfg.RetryInterval <= 0 {
+	if cfg.RetryInterval < 0 {
+		return nil, fmt.Errorf("plugin: leader retry interval must be > 0, got %s", cfg.RetryInterval)
+	}
+	if cfg.RetryInterval == 0 {
 		cfg.RetryInterval = 2 * time.Second
+	}
+	// #680：续约必须严格早于租约到期，避免 split-brain 窗口。
+	if cfg.RenewInterval <= 0 || cfg.RenewInterval >= cfg.TTL {
+		return nil, fmt.Errorf("plugin: leader renew interval %s must be > 0 and less than ttl %s", cfg.RenewInterval, cfg.TTL)
 	}
 	now := hooks.now
 	if now == nil {
