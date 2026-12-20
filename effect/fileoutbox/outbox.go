@@ -554,6 +554,10 @@ func (o *Outbox) drain(q *outQueue) {
 		o.mu.Lock()
 		if o.failed != nil {
 			q.running = false
+			if len(q.items) == 0 && o.queues[q.shardKey] == q {
+				delete(o.queues, q.shardKey)
+			}
+			o.cond.Broadcast()
 			o.mu.Unlock()
 			return
 		}
@@ -562,6 +566,7 @@ func (o *Outbox) drain(q *outQueue) {
 			if o.queues[q.shardKey] == q {
 				delete(o.queues, q.shardKey)
 			}
+			o.cond.Broadcast()
 			o.mu.Unlock()
 			return
 		}
@@ -1042,7 +1047,7 @@ func (o *Outbox) WaitIdle(ctx context.Context) error {
 	defer o.mu.Unlock()
 	notified := false
 	for {
-		if len(o.pending) == 0 {
+		if len(o.pending) == 0 && len(o.queues) == 0 {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {

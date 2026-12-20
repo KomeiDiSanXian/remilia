@@ -91,7 +91,12 @@ func assertEntryPreserved674(t *testing.T, label string, before, after state.Ent
 		t.Fatalf("%s TTL presence changed: before=%v after=%v", label, beforeExp, afterExp)
 	}
 	if beforeExp && !before.ExpiresAt.Equal(*after.ExpiresAt) {
-		t.Fatalf("%s TTL changed: before=%v after=%v", label, *before.ExpiresAt, *after.ExpiresAt)
+		// Redis TTL 以毫秒精度和相对剩余时间恢复绝对过期时间，两次只读快照之间
+		// 会有亚毫秒级漂移；允许 1s 容差仍能捕获 TTL 被清除或重设为原始时长。
+		delta := before.ExpiresAt.Sub(*after.ExpiresAt)
+		if delta < -time.Second || delta > time.Second {
+			t.Fatalf("%s TTL changed: before=%v after=%v", label, *before.ExpiresAt, *after.ExpiresAt)
+		}
 	}
 }
 
