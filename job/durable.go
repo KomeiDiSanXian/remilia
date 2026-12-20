@@ -33,6 +33,31 @@ type Stats struct {
 	Recovered        uint64 `json:"recovered"`
 }
 
+// attemptWriteTracker 记录 ReplaceDeclarative 当前尝试对单个条目的持久化写入归属：
+// created 表示键在本次写入前不存在（由本次尝试创建），priorRaw 是首次覆盖前读到的
+// 精确字节，writtenRaw 是本次尝试最后一次成功写入的精确字节（#703）。
+type attemptWriteTracker struct {
+	wrote      bool
+	created    bool
+	priorRaw   []byte
+	writtenRaw []byte
+}
+
+func (e *entry) recordAttemptWrite(created bool, priorRaw, writtenRaw []byte) {
+	if e == nil || e.attempt == nil {
+		return
+	}
+	a := e.attempt
+	if !a.wrote {
+		a.wrote = true
+		a.created = created
+		if !created {
+			a.priorRaw = append([]byte(nil), priorRaw...)
+		}
+	}
+	a.writtenRaw = append([]byte(nil), writtenRaw...)
+}
+
 // Stats 返回累计指标快照。
 func (m *Manager) Stats() Stats {
 	if m == nil {
@@ -277,6 +302,7 @@ func (m *Manager) persistJobLocked(e *entry, runOwner string, runEpoch uint64) e
 			return fmt.Errorf("%w: job %s create raced", ErrStaleOwner, e.spec.ID)
 		}
 		e.persistedRaw = raw
+		e.recordAttemptWrite(true, nil, raw)
 		m.afterPersistLocked()
 		return nil
 	}
@@ -296,6 +322,7 @@ func (m *Manager) persistJobLocked(e *entry, runOwner string, runEpoch uint64) e
 		return fmt.Errorf("%w: job %s persist conflicted", ErrStaleOwner, e.spec.ID)
 	}
 	e.persistedRaw = raw
+	e.recordAttemptWrite(false, expected, raw)
 	m.afterPersistLocked()
 	return nil
 }
@@ -303,8 +330,10 @@ func (m *Manager) persistJobLocked(e *entry, runOwner string, runEpoch uint64) e
 // restorePersistedRawLocked 在回滚时把已存在作业的持久化记录恢复为尝试前的精确字节（#685）。
 //
 // 回滚期间不得复用 persistJobLocked 的旧 persistedRaw CAS 逻辑：记录可能已被本次
-// 尝试覆盖或删除，直接按原字节写回才能保证旧记录不丢失。
-func (m *Manager) restorePersistedRawLocked(id string, raw []byte) error {
+// 尝试覆盖或删除，直接按原字节写回才能保证旧记录不丢失。若调用方给出本次尝试实际
+// 写入的字节（writtenRaw，非空），则先确认记录仍等于本次写入，发现外部并发更新时
+// 返回冲突错误且不覆盖外部字节（#703）。
+func (m *Manager) restorePersistedRawLocked(id string, raw, writtenRaw []byte) error {
 	if !m.durableEnabled() || len(raw) == 0 {
 		return nil
 	}
@@ -314,14 +343,55 @@ func (m *Manager) restorePersistedRawLocked(id string, raw []byte) error {
 			return fmt.Errorf("%w: rollback restore %s owner=%s epoch=%d", ErrStaleOwner, id, owner, epoch)
 		}
 	}
+	if len(writtenRaw) > 0 {
+		cur, err := m.dur.store.Get(context.Background(), m.dur.namespace, jobStateKey(id))
+		if errors.Is(err, state.ErrNotFound) {
+			return fmt.Errorf("job: rollback restore %s: record missing after write", id)
+		}
+		if err != nil {
+			return fmt.Errorf("job: rollback read restore %s: %w", id, err)
+		}
+		if !bytes.Equal(cur, writtenRaw) {
+			return fmt.Errorf("job: rollback restore %s: record changed after write", id)
+		}
+	}
 	if err := m.dur.store.Put(context.Background(), m.dur.namespace, jobStateKey(id), raw); err != nil {
 		return fmt.Errorf("job: rollback restore %s: %w", id, err)
 	}
 	return nil
 }
 
+// restoreDeletedPersistedRawLocked 恢复本次尝试已条件删除的旧作业记录；若记录在
+// 删除后已被外部重建则保留外部字节并报告冲突（#703）。
+func (m *Manager) restoreDeletedPersistedRawLocked(id string, raw []byte) error {
+	if !m.durableEnabled() || len(raw) == 0 {
+		return nil
+	}
+	if m.dur.ownership != nil {
+		if owned, owner, epoch := m.ownedNow(); !owned {
+			m.metrics.staleCommits.Add(1)
+			return fmt.Errorf("%w: rollback restore deleted %s owner=%s epoch=%d", ErrStaleOwner, id, owner, epoch)
+		}
+	}
+	key := jobStateKey(id)
+	cur, err := m.dur.store.Get(context.Background(), m.dur.namespace, key)
+	if errors.Is(err, state.ErrNotFound) {
+		if err := m.dur.store.Put(context.Background(), m.dur.namespace, key, raw); err != nil {
+			return fmt.Errorf("job: rollback restore deleted %s: %w", id, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("job: rollback read deleted %s: %w", id, err)
+	}
+	if bytes.Equal(cur, raw) {
+		return nil
+	}
+	return fmt.Errorf("job: rollback restore deleted %s: record recreated after delete", id)
+}
+
 // deleteRollbackCreatedLocked 删除本次失败尝试新建的持久化记录；仅当记录仍是本次
-// 写入的字节时才删除，避免误删并发写入或预先存在的损坏/未知记录（#685）。
+// 写入的精确字节时才条件删除，避免误删并发写入或预先存在的损坏/未知记录（#685/#703）。
 func (m *Manager) deleteRollbackCreatedLocked(id string, createdRaw []byte) error {
 	if !m.durableEnabled() || len(createdRaw) == 0 {
 		return nil
@@ -337,10 +407,24 @@ func (m *Manager) deleteRollbackCreatedLocked(id string, createdRaw []byte) erro
 	if !bytes.Equal(cur, createdRaw) {
 		return fmt.Errorf("job: rollback delete %s: record changed after create", id)
 	}
-	if err := m.dur.store.Delete(context.Background(), m.dur.namespace, key); err != nil {
+	ok, err := state.DeleteIf(context.Background(), m.dur.store, m.dur.namespace, key, createdRaw)
+	if err != nil {
 		return fmt.Errorf("job: rollback delete %s: %w", id, err)
 	}
-	return nil
+	if ok {
+		return nil
+	}
+	cur, err = m.dur.store.Get(context.Background(), m.dur.namespace, key)
+	if errors.Is(err, state.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("job: rollback delete check %s: %w", id, err)
+	}
+	if !bytes.Equal(cur, createdRaw) {
+		return fmt.Errorf("job: rollback delete %s: record changed after create", id)
+	}
+	return fmt.Errorf("job: rollback delete %s: conditional delete did not apply", id)
 }
 
 // persistRegistrationLocked 在插件 Prepare/Setup 阶段（尚未取得租约或 standby
@@ -367,6 +451,7 @@ func (m *Manager) persistRegistrationLocked(e *entry, existed bool) error {
 	}
 	if ok {
 		e.persistedRaw = raw
+		e.recordAttemptWrite(true, nil, raw)
 		return nil
 	}
 	curRaw, getErr := m.dur.store.Get(context.Background(), m.dur.namespace, jobStateKey(e.spec.ID))

@@ -1,6 +1,7 @@
 package job
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"sort"
 
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 // ReplaceDeclarative 原子地把先前声明的作业集合 oldIDs 替换为 specs（#554）。
@@ -112,6 +114,8 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 		oldRaw []byte
 	}
 	var added []addedEntry
+	// deletedDetached 记录本次尝试已条件删除的旧作业，回滚仅恢复这些记录（#703）。
+	deletedDetached := make(map[string]bool)
 	durableOwned := false
 	if m.durableEnabled() {
 		durableOwned, _, _ = m.ownedNow()
@@ -153,39 +157,44 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 			}
 			if durableOwned && !ownedNow {
 				recordRollbackErr(fmt.Errorf("%w: rollback interrupted for %v: ownership lost", ErrStaleOwner, detachedIDs(detached)))
-			} else if durableOwned {
-				restored := make(map[string]bool, len(added))
-				for _, item := range added {
-					restored[item.id] = true
-					if len(item.oldRaw) > 0 {
-						recordRollbackErr(m.restorePersistedRawLocked(item.id, item.oldRaw))
-						continue
-					}
-					// 旧条目在尝试前没有持久化字节（或为全新作业）：仅清理本次成功写入的记录。
-					recordRollbackErr(m.deleteRollbackCreatedLocked(item.id, item.e.persistedRaw))
-				}
-				// 被移除的旧作业（以及删除失败/部分删除的旧作业）全部恢复为原字节。
-				var remaining []string
-				for id := range detached {
-					if !restored[id] {
-						remaining = append(remaining, id)
-					}
-				}
-				sort.Strings(remaining)
-				for _, id := range remaining {
-					old := oldEntries[id]
-					if old == nil || len(old.persistedRaw) == 0 {
-						continue
-					}
-					recordRollbackErr(m.restorePersistedRawLocked(id, old.persistedRaw))
-				}
 			} else {
-				// 非 owner 预准备阶段只可能创建新占位记录，不会覆盖旧记录；同样清理它们。
+				// #703：只撤销本次尝试实际写入的条目。观测/采纳到的外部记录
+				// （write tracker 未记录写入）保持原样，绝不传给删除/恢复逻辑。
 				for _, item := range added {
-					if len(item.oldRaw) > 0 {
+					var tr *attemptWriteTracker
+					if item.e != nil {
+						tr = item.e.attempt
+					}
+					if tr == nil || !tr.wrote {
 						continue
 					}
-					recordRollbackErr(m.deleteRollbackCreatedLocked(item.id, item.e.persistedRaw))
+					if tr.created {
+						recordRollbackErr(m.deleteRollbackCreatedLocked(item.id, tr.writtenRaw))
+						continue
+					}
+					prior := tr.priorRaw
+					if len(prior) == 0 {
+						prior = item.oldRaw
+					}
+					if len(prior) == 0 {
+						recordRollbackErr(fmt.Errorf("job: rollback restore %s: missing prior record bytes", item.id))
+						continue
+					}
+					recordRollbackErr(m.restorePersistedRawLocked(item.id, prior, tr.writtenRaw))
+				}
+				if durableOwned && len(deletedDetached) > 0 {
+					ids := make([]string, 0, len(deletedDetached))
+					for id := range deletedDetached {
+						ids = append(ids, id)
+					}
+					sort.Strings(ids)
+					for _, id := range ids {
+						old := oldEntries[id]
+						if old == nil || len(old.persistedRaw) == 0 {
+							continue
+						}
+						recordRollbackErr(m.restoreDeletedPersistedRawLocked(id, old.persistedRaw))
+					}
 				}
 			}
 		}
@@ -203,7 +212,7 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 		if old == nil {
 			old = m.entries[spec.ID] // 理论上已在 detached，仅防御。
 		}
-		e := &entry{spec: cloneSpec(spec), fn: fn, state: StatePending}
+		e := &entry{spec: cloneSpec(spec), fn: fn, state: StatePending, attempt: &attemptWriteTracker{}}
 		var oldRaw []byte
 		if old != nil && !old.orphan {
 			copyEntryProgress(e, old)
@@ -258,6 +267,7 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 
 	// 已成功加入新作业后再清理被移除作业的持久化记录；失败可整体回滚。
 	if m.durableEnabled() && durableOwned && m.dur != nil {
+		ids := make([]string, 0, len(detached))
 		for id, e := range detached {
 			if _, inNew := byID[id]; inNew {
 				continue
@@ -265,10 +275,40 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 			if e == nil || len(e.persistedRaw) == 0 {
 				continue
 			}
-			if err := m.dur.store.Delete(context.Background(), m.dur.namespace, jobStateKey(id)); err != nil {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			e := detached[id]
+			ok, err := state.DeleteIf(context.Background(), m.dur.store, m.dur.namespace, jobStateKey(id), e.persistedRaw)
+			if err != nil {
 				m.reportPersistError(err)
 				return rollback(err)
 			}
+			if !ok {
+				cur, getErr := m.dur.store.Get(context.Background(), m.dur.namespace, jobStateKey(id))
+				if errors.Is(getErr, state.ErrNotFound) {
+					continue
+				}
+				if getErr != nil {
+					m.reportPersistError(getErr)
+					return rollback(getErr)
+				}
+				if bytes.Equal(cur, e.persistedRaw) {
+					err := fmt.Errorf("%w: job %s delete conflicted: conditional delete did not apply", ErrStaleOwner, id)
+					m.reportPersistError(err)
+					return rollback(err)
+				}
+				err := fmt.Errorf("%w: job %s delete conflicted: record changed", ErrStaleOwner, id)
+				m.reportPersistError(err)
+				return rollback(err)
+			}
+			deletedDetached[id] = true
+		}
+	}
+	for _, item := range added {
+		if item.e != nil {
+			item.e.attempt = nil
 		}
 	}
 	return nil
