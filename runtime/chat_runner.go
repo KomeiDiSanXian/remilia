@@ -437,7 +437,7 @@ func (s *ChatRunnerSet) WaitIdle(ctx context.Context) error {
 	defer s.mu.Unlock()
 	notified := false
 	for {
-		if s.pendingLocked() == 0 {
+		if s.pendingLocked() == 0 && len(s.queues) == 0 {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
