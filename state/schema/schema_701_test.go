@@ -1,5 +1,7 @@
 package schema
 
+// 回归 #701：已知版本化记录的空值/非对象 fail closed 校验。
+
 import (
 	"errors"
 	"testing"

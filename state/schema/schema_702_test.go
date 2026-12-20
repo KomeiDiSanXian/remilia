@@ -1,5 +1,7 @@
 package schema
 
+// 回归 #702：保留根 tenant 之外的账号命名空间解析与 schema 校验。
+
 import (
 	"errors"
 	"testing"
