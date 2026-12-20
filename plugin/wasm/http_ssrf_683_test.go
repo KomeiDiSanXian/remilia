@@ -1,5 +1,7 @@
 package wasm
 
+// 回归 #683：对应缺陷的确定性回归测试。
+
 import (
 	"context"
 	"errors"

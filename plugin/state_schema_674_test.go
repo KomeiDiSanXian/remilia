@@ -1,5 +1,7 @@
 package plugin
 
+// 回归 #674：对应缺陷的确定性回归测试。
+
 import (
 	"bytes"
 	"context"
