@@ -146,8 +146,10 @@ Teardown+Setup 所有插件并丢失 matcher、定时器和 Bus 订阅：
   `ReloadSchedulerConfig` → `job.Manager.ReplaceDeclarative`。作业先在解析/校验阶段
   验证 cron、时区、jitter、missed policy、重复名，再在所有账号原子替换；非声明式
   后台作业保留、相同定义重复应用为 no-op、移除的声明式作业清理持久化记录；失败
-  （包括多账号部分失败或持久化失败）回滚旧作业集合与调度。修改其他 `scheduler.*`
-  字段仍按重启专属段报告，不会部分热改作业。
+  （包括多账号部分失败或持久化失败）回滚旧作业集合与调度：持久记录按尝试前精确字节
+  恢复、仅删除本次新建记录，回滚自身失败会同时报告原始错误与 `rollback incomplete`
+  （#685）；回滚不修改非声明式/未变更作业。修改其他 `scheduler.*` 字段仍按重启专属段
+  报告，不会部分热改作业。
 
 ## 5. admin 与 readiness
 

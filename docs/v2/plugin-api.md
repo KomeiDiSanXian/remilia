@@ -386,8 +386,9 @@ func (b Bound) Validated() bool
 | `Jobs() []string` / `Names() []string` | 查看 |
 | `AddCronWithOptions(name, expr, CronJobOptions, fn) error` | 扩展 cron：IANA 时区、可选秒、描述符、jitter、singleton、missed policy（#431） |
 | `Stats() Stats` | scheduler 累计指标快照（scheduled/runs/missed/leader skips/retention cleanup/corrupt/stale commits） |
+| `Cron.Next` / `Cron.Prev` / `Cron.NextBase` / `Cron.PrevBase` | 正向/反向下一次（严格早于参数）触发时间，支持时区/DST/秒级/jitter（#688） |
 
-账号 scheduler 在 `Activate` 后启动；`fn` 应使用 `pctx.Emitter` 发效果。`scheduler.New` 支持 `WithClock`、`WithPrimitives(clock.Source)` 与 `WithTimeSource(clock.TimerSource)`；传入 `*clock.Virtual` 时 ticker 也由虚拟时间驱动。持久化/HA 选项（additive）：`WithState(state.Store)`、`WithNamespace`、`WithOwnership(Ownership)`、`WithMissedPolicy`、`WithMaxBackfill`、`WithCronDefaults`、`WithHistoryRetention`、`WithMaxRetainedJobs`、`WithClaimRetention`。
+账号 scheduler 在 `Activate` 后启动；`fn` 应使用 `pctx.Emitter` 发效果。`scheduler.New` 支持 `WithClock`、`WithPrimitives(clock.Source)` 与 `WithTimeSource(clock.TimerSource)`；传入 `*clock.Virtual` 时 ticker 也由虚拟时间驱动。持久化/HA 选项（additive）：`WithState(state.Store)`、`WithNamespace`、`WithOwnership(Ownership)`、`WithMissedPolicy`、`WithMaxBackfill`、`WithCronDefaults`、`WithHistoryRetention`、`WithMaxRetainedJobs`、`WithClaimRetention`。大间隔 missed 处理从 `now` 反向选择最近触发点并显式标记截断（`>=N truncated`，计数上限 `4*missedScanLimit`）；执行前取消/失去所有权/claim 失败保持 pending，持久化失败回滚内存状态并保留重试（#688/#689）。
 
 `job.Manager` 同样支持 additive 选项：`WithState`、`WithNamespace`、`WithOwnership`、`WithMissedPolicy`、`WithMaxBackfill`、`WithCronDefaults`、`WithHistoryRetention`、`WithMaxRetainedJobs`、`WithOnPersistError`、`Stats()`；`job.Spec` 追加 `Timezone`、`Jitter`、`Singleton`、`MissedPolicy`、`MaxBackfill`。声明式 `scheduler.jobs` 通过 `plugin.Context.Services[plugin.ServiceScheduler]`（`scheduler.ServiceConfig`）由 builtin `jobs` 插件注册。持久化 schema、DST gap/fold（gap 跳过、fold 两次）、missed policy、cluster-singleton epoch fencing、重复执行窗口与指标详见 [持久化调度器与作业](../04-operations/SCHEDULER.md)。
 

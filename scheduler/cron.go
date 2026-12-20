@@ -427,6 +427,172 @@ func (c *Cron) NextBase(after time.Time) time.Time {
 	return c.nextBase(after, loc)
 }
 
+// Prev 返回严格早于 before 的最近一次触发时间（已应用 jitter，#688）。
+//
+// 与 Next 使用相同的时区、DST gap/fold 与 jitter 语义；在 5 年搜索范围内找不到
+// 时返回零值。
+func (c *Cron) Prev(before time.Time) time.Time {
+	if c == nil || before.IsZero() {
+		return time.Time{}
+	}
+	loc := c.loc
+	if loc == nil {
+		loc = before.Location()
+		if loc == nil {
+			loc = time.UTC
+		}
+	}
+	base := c.prevBase(before, loc)
+	if base.IsZero() {
+		return time.Time{}
+	}
+	if c.jitter <= 0 {
+		return base
+	}
+	var best time.Time
+	for b := base; !b.IsZero(); b = c.prevBase(b, loc) {
+		cand := b.Add(c.jitterOffset(b))
+		if cand.Before(before) && (best.IsZero() || cand.After(best)) {
+			best = cand
+		}
+		// 更早的基础触发点最多得到 b_old+jitter < b+jitter；若当前 b+jitter 已不晚于
+		// 已知最佳候选，则继续向前不可能改善结果。
+		if !best.IsZero() && !b.Add(c.jitter).After(best) {
+			break
+		}
+	}
+	if best.IsZero() {
+		return time.Time{}
+	}
+	return best.In(loc)
+}
+
+// PrevBase 返回未应用 jitter 的上一次基础触发时间。
+func (c *Cron) PrevBase(before time.Time) time.Time {
+	if c == nil || before.IsZero() {
+		return time.Time{}
+	}
+	loc := c.loc
+	if loc == nil {
+		loc = before.Location()
+		if loc == nil {
+			loc = time.UTC
+		}
+	}
+	return c.prevBase(before, loc)
+}
+
+func (c *Cron) prevBase(before time.Time, loc *time.Location) time.Time {
+	resolution := time.Minute
+	if c.hasSeconds {
+		resolution = time.Second
+	}
+	start := before.Truncate(resolution)
+	if !start.Before(before) {
+		start = start.Add(-resolution)
+	}
+	startLocal := start.In(loc)
+	y, mo, d := startLocal.Date()
+	limitLocal := startLocal.AddDate(-cronHorizonYears, 0, 0)
+	ly, lmo, ld := limitLocal.Date()
+	limitDate := time.Date(ly, lmo, ld, 0, 0, 0, 0, time.UTC)
+
+	hours := matchingValues(c.hour, 24, 0)
+	minutes := matchingValues(c.minute, 60, 0)
+	seconds := []int{0}
+	if c.hasSeconds {
+		seconds = matchingValues(c.second, 60, 0)
+	}
+	if len(hours) == 0 || len(minutes) == 0 || len(seconds) == 0 {
+		return time.Time{}
+	}
+	for {
+		dateUTC := time.Date(y, mo, d, 0, 0, 0, 0, time.UTC)
+		if dateUTC.Before(limitDate) {
+			return time.Time{}
+		}
+		if c.month&(uint64(1)<<uint(mo)) == 0 {
+			prev := time.Date(y, mo, 0, 0, 0, 0, 0, time.UTC)
+			y, mo, d = prev.Date()
+			continue
+		}
+		if !c.matchesDay(dateUTC) {
+			prev := dateUTC.AddDate(0, 0, -1)
+			y, mo, d = prev.Date()
+			continue
+		}
+		if cand, ok := c.prevCandidateOnDate(y, mo, d, loc, start, hours, minutes, seconds); ok {
+			return cand
+		}
+		prev := dateUTC.AddDate(0, 0, -1)
+		y, mo, d = prev.Date()
+	}
+}
+
+// prevCandidateOnDate 在指定本地日期反向枚举匹配墙钟时间，返回 <= start 的最近绝对时刻。
+func (c *Cron) prevCandidateOnDate(y int, mo time.Month, d int, loc *time.Location, start time.Time, hours, minutes, seconds []int) (time.Time, bool) {
+	dayStart := time.Date(y, mo, d, 0, 0, 0, 0, loc)
+	dayEnd := time.Date(y, mo, d+1, 0, 0, 0, 0, loc)
+	if !dayEnd.After(dayStart) {
+		dayEnd = dayStart.Add(24 * time.Hour)
+	}
+	offsets := activeOffsets(dayStart, dayEnd, loc)
+	var best time.Time
+	for _, off := range offsets {
+		// 固定偏移下 abs = wall - off；因此 wall <= start + off 等价于 abs <= start。
+		cutoff := start.Add(time.Duration(off) * time.Second).UTC()
+		cand, ok := prevWallCandidateForOffset(y, mo, d, off, loc, start, cutoff, hours, minutes, seconds)
+		if ok && (best.IsZero() || cand.After(best)) {
+			best = cand
+		}
+	}
+	if best.IsZero() {
+		return time.Time{}, false
+	}
+	return best.In(loc), true
+}
+
+func prevWallCandidateForOffset(y int, mo time.Month, d int, off int, loc *time.Location, start, cutoff time.Time, hours, minutes, seconds []int) (time.Time, bool) {
+	dateUTC := time.Date(y, mo, d, 0, 0, 0, 0, time.UTC)
+	cy, cmo, cd := cutoff.Date()
+	cutoffDateUTC := time.Date(cy, cmo, cd, 0, 0, 0, 0, time.UTC)
+	if dateUTC.After(cutoffDateUTC) {
+		return time.Time{}, false
+	}
+	limited := dateUTC.Equal(cutoffDateUTC)
+	cutHour, cutMinute, cutSecond := cutoff.Hour(), cutoff.Minute(), cutoff.Second()
+	for _, h := range slices.Backward(hours) {
+		if limited && h > cutHour {
+			continue
+		}
+		for _, m := range slices.Backward(minutes) {
+			if limited && h == cutHour && m > cutMinute {
+				continue
+			}
+			for _, sec := range slices.Backward(seconds) {
+				if limited && h == cutHour && m == cutMinute && sec > cutSecond {
+					continue
+				}
+				wallUTC := time.Date(y, mo, d, h, m, sec, 0, time.UTC)
+				abs := wallUTC.Add(-time.Duration(off) * time.Second)
+				if abs.After(start) {
+					continue
+				}
+				local := abs.In(loc)
+				if local.Year() != y || local.Month() != mo || local.Day() != d ||
+					local.Hour() != h || local.Minute() != m || local.Second() != sec {
+					continue
+				}
+				if _, actualOff := local.Zone(); actualOff != off {
+					continue
+				}
+				return local, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
 func (c *Cron) jitterOffset(base time.Time) time.Duration {
 	// FNV-1a 64 of expr + base unix nanos + seed; deterministic and stateless.
 	var h uint64 = 14695981039346656037

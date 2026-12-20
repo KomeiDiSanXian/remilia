@@ -34,7 +34,7 @@
 - `jobs` namespace（`job.Manager`）：
   - `job/<id>`：`persistedJob`（`schema_version: 1`）——`Spec` 定义/注册元数据、state/running/attempts、runs/failures/skips、last run/error、`next`、有界 `history`（含 `scheduled_at`/`interrupted`）、canceled、owner/epoch、updated_at。
 
-版本不匹配或 JSON 损坏的记录会被**隔离并报告**（`Stats().Corrupt` + `OnPersistError` / `OnError` 日志 + 指标），不会 panic，也不阻断其它记录；损坏的作业记录可在重新注册时被条件删除并覆盖修复。损坏的 claim 记录按 fail-closed 处理（视为已抢占，避免重复执行）。
+版本不匹配或 JSON 损坏的记录会被**隔离并报告**（`Stats().Corrupt` + `OnPersistError` / `OnError` 日志 + 指标），不会 panic，也不阻断其它记录；损坏/未来版本记录在读取、重新注册或 `ReplaceDeclarative` 回滚时保持原始字节并返回类型化错误（fail-closed），不会被覆盖或误删。损坏的 claim 记录按 fail-closed 处理（视为已抢占，避免重复执行）。
 
 保留边界：
 
@@ -49,9 +49,18 @@
 持久化模式启动时**保留**过期的 `next`，交由 missed policy 在到期处理时确定性决定；纯内存模式保持旧行为（`Start` 丢弃过期 cron 触发点、门关闭时丢弃）。
 
 - `skip`：跳过所有错过触发点（包括重启/接管时只错过 1 个的情况），把 `next` 推进到 `now` 之后，记一次 skip 历史与 `missed` 指标。
-- `run-once`：只执行最近一个触发点一次，其余计为 missed；不会逐条重放旧计划。
-- `backfill`：按时间顺序执行最早的最多 `max_backfill` 个触发点，其余跳过并把 `next` 推进到 `now` 之后。扫描上限 4096，永不无界重放。
+- `run-once`：只执行最近一个触发点（由 `Cron.Prev` 反向选取 `now` 之前最近的触发点）一次，其余计为 missed；不会逐条重放旧计划。
+- `backfill`：小间隔（不超过 `missedScanLimit=4096` 个触发点）保持既有语义，按时间顺序执行最早的至多 `max_backfill` 个触发点；超过该阈值的间隔从 `now` 反向选取最近的至多 `max_backfill` 个触发点并按时间正序执行，其余跳过并把 `next` 推进到 `now` 之后，永不无界重放。
+- 每作业 `missed_policy`/`max_backfill` 在扫描与限额计算之前解析，单作业覆盖（例如全局 `backfill` 但作业配置 `run-once`）立即生效。
+- 计数与截断：一次恢复最多反向计数 `missedCountLimit=4*missedScanLimit=16384` 个触发点；超过时 `missed` 指标与 `skips` 只记录下界（`16384`），历史明确写入 `missed >=... (truncated at 16384)`，不会把截断值当作精确计数或静默少计。小间隔（边界 4095/4096/4097、8192）计数精确。
 - 正常准点 tick（未发生恢复、仅一次到期）仍执行一次；所有策略均受 fake clock/控制时钟确定性测试覆盖。
+
+### 执行完成、回滚与 pending 语义（#689）
+
+- 只有 handler 真正开始执行、且 `recordOccurrence` 与推进 `next`/移除一次性任务的持久化提交均成功，才完成/移除到期任务；正常成功/失败执行记录与计数行为不变。
+- 执行前 `ctx` 取消、失去所有权/epoch、`claimOccurrenceFor` CAS 失败或 claim 冲突只释放 `running` 并保留 pending：不计 `runs`/`failures`、不写执行历史、不推进 `next`、不移除一次性任务、不持久化任何移除/推进记录；重启/新 owner 接管后仍会执行。
+- `recordOccurrence` 持久化失败时回滚内存执行统计/历史与 `missed` 指标，保留 pending；`finalize` 推进/移除持久化失败时回滚内存 `next`/移除状态并返回错误。失败路径会释放本次 owner/epoch 自己创建的 claim 以便重试（仍为 at-least-once，不承诺 exactly-once）。
+- 手动 `RunNow`（`scheduled=false`）无论成功或持久化失败都只记录手动执行状态/历史，永不改变 `next` 或移除一次性任务。
 
 ### 重复执行窗口（at-least-once）
 
@@ -76,6 +85,7 @@
 - 命名描述符：`@yearly`/`@annually`、`@monthly`、`@weekly`、`@daily`/`@midnight`、`@hourly`。
 - IANA 时区：表达式前缀 `CRON_TZ=<IANA>` 或 `TZ=<IANA>`（显式前缀优先），或 `CronOptions.Timezone` / `Spec.Timezone` / `scheduler.timezone`。非法或 `Local` 时区被拒绝；内嵌 IANA tzdata 保证跨平台一致。
 - Jitter：`CronOptions.Jitter` / `Spec.Jitter` / `scheduler.jitter`，默认 0，必须 `>=0` 且 `<=24h`。偏移由 `hash(expr, baseTime, JitterSeed)` 确定性映射到 `[0, jitter]`，无状态、可复现；`NextBase` 可查看未抖动基础时间。
+- `Cron.Next(after)` 与 `Cron.Prev(before)`：`Prev` 返回严格早于 `before` 的最近触发时间（`NextBase`/`PrevBase` 返回未抖动基础时间；秒级、IANA 时区、DST gap/fold 均参与计算）。抖动不超过调度分辨率时 `Prev` 与 `Next` 链严格互逆；抖动大于分辨率时 `Next` 链可能跳过基础触发点，`Prev` 返回满足偏移语义的最近候选。供大型错过间隔反向选择最近触发点与计数使用（#688）。
 - DST 语义（按绝对时间线枚举 + 当时生效时区偏移验证，确定性且跨平台一致）：
   - **gap（春季跳变不存在本地时间）**：跳过，不补跑，也不顺延到跳变后；下一次为下一个合法墙钟匹配。
   - **fold（秋季回拨重复本地时间）**：两个绝对时刻各触发一次（同一本地墙钟出现两次）。
@@ -93,7 +103,7 @@
   - `remilia_v2_scheduler_jobs_scheduled_total`：注册/调度任务数
   - `remilia_v2_scheduler_jobs_runs_total` / `..._failures_total`
   - `remilia_v2_scheduler_jobs_retries_total`：job.Manager 重试次数
-  - `remilia_v2_scheduler_jobs_missed_total`：被 skip/run-once/backfill 跳过的错过触发点数
+  - `remilia_v2_scheduler_jobs_missed_total`：被 skip/run-once/backfill 跳过的错过触发点数；超过 `missedCountLimit` 时为下界，历史带 `>=N (truncated at N)` 标记
   - `remilia_v2_scheduler_jobs_leader_skips_total`：非 owner/leader 跳过的到期触发数
   - `remilia_v2_scheduler_jobs_retention_cleanup_total`：历史/作业/claim 清理条数
   - `remilia_v2_scheduler_jobs_corrupt_records_total`：隔离的损坏持久记录数
@@ -119,7 +129,7 @@
   - 定义完全相同的作业不重建定时器/不重置计数与历史（重复应用/相同配置为 no-op）；
   - 变更/移除的作业若仍在运行则以 `job.ErrOverlap` 拒绝整次替换；成功后添加新 cron
     注册并写入持久化记录，移除的声明式作业删除其持久化记录；
-  - 校验、持久化或调度注册失败时回滚内存实例、顺序、定时器与尽力恢复持久化记录；
+  - 校验、持久化或调度注册失败时回滚内存实例、顺序、定时器与持久化记录：旧记录按尝试前的精确字节直接写回，只删除本次成功写入的新建记录，不对已覆盖/删除的 key 复用旧 `persistedRaw` CAS（#685）；非声明式/未变更作业不受影响。回滚自身失败（包括所有权丢失或写回失败）同时返回原始错误与 `job: rollback incomplete` 明细，不静默造成内存与持久状态分歧。
     多账号任一失败由配置事务按逆序回滚其他账号的旧作业集合，旧配置/旧作业继续生效。
 - 事务边界仍为 at-least-once：热替换不改变保险丝/claim 语义；失败回滚不能替代多实例
   lease fencing（见第 4 节）。Redis 集成测试仍仅在 `REDIS_URL` 设置时执行，否则按约定
