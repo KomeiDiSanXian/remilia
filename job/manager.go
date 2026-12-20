@@ -27,6 +27,9 @@ type entry struct {
 
 	orphan       bool
 	persistedRaw []byte
+	// attempt 仅在 ReplaceDeclarative 的一次尝试期间非 nil，用于记录本次尝试实际
+	// 写入（创建或覆盖）的持久记录；观察到/采纳的外部记录绝不记为本次写入（#703）。
+	attempt *attemptWriteTracker
 
 	runs         int64
 	failures     int64
