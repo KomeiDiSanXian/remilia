@@ -27,7 +27,7 @@
      部分 `/ai` 子命令）未移植；见 [AI 运维](../04-operations/AI.md)；
    - v1 外部权限 Provider 未移植；自定义角色/等级/授权与 importer 已覆盖常见场景；
    - v1 messagelog 历史由 `remilia-import -types messagelog` 导入 v2 JSONL/SQLite（#453）；request/reply 链、撤回/编辑墓碑、send_status 与 mentions 等 v1-only 字段在报告中显式列出；在线出站捕获仍不在 #167 范围内。
-   - process 插件运行时未实现（`SourceProcess` 被 Manifest 校验拒绝）；WASM 已实现；
+   - process 插件运行时未实现（`source: process` 被 Manifest 校验拒绝）；WASM 已实现；
    - Dashboard/Desktop/Android GUI 不交付（headless-first 决策）；配置管理由 owner-only
      `PUT /api/v1/config`（#452：原子持久化/备份/回滚/脱敏审计）与 `POST /api/v1/config/reload`
      （仅 `logging.*` 热加载子集）提供；
@@ -66,7 +66,7 @@
 |---|---|---|
 | v1 AI 高级能力 | 已实现 OpenAI 兼容/echo、MCP Streamable HTTP、state/filestore 关键词 KB、opt-in 历史、工具权限与流式；Anthropic、MCP stdio、技能/待办/计划/审批、多模态、部分 `/ai` 子命令未移植（[AI 运维](../04-operations/AI.md)） | 依赖上述能力的账号需继续留在 v1 或改写 |
 | 外部权限 Provider | 支持 owner/admin/trusted、自定义角色/等级、`/perm grant`、群角色与 importer；v1 Provider 未移植 | 依赖外部权限源的账号需映射到角色/授权 |
-| process 插件运行时 | `SourceProcess` 被 Manifest 校验拒绝；外部插件使用 `plugin/wasm`（wazero）+ `plugins.trust` | v1 进程插件需改写为 WASM 或原生插件 |
+| process 插件运行时 | `source: process` 被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）；外部插件使用 `plugin/wasm`（wazero）+ `plugins.trust` | v1 进程插件需改写为 WASM 或原生插件 |
 | GUI / 配置写入 | GUI 采用 headless-first 决策（不交付 Dashboard/Desktop/Android）；配置写入由 owner-only `PUT /api/v1/config` 提供（原子持久化/备份/回滚/重启报告，`logging.*` 热加载，[写 API](../02-user-guides/WRITE_API.md)） | GUI 依赖方按 WRITE_API 脚本化迁移；配置可用写 API 或脚本化管理 |
 | 平台两代都缺 | Telegram 投票/Ephemeral、Discord Modal/语音/Threads、QQ 频道本地图片/文件（仅图片 URL）等 | 属平台限制，非 v1→v2 回归；见 [44 能力矩阵](44-capability-matrix.md) |
 | 真实切换证据 | 本地进程级演练 PASS；真实平台账号/HA 演练待记录（#171） | 切换前需按 [V2_CUTOVER_DRILL](../02-user-guides/V2_CUTOVER_DRILL.md) 记录证据 |
@@ -93,7 +93,7 @@
   [v2 内置插件](../v2/builtin-plugins.md)、[v2 平台能力](../02-user-guides/PLATFORM_CAPABILITIES.md)、
   [写 API](../02-user-guides/WRITE_API.md)）以当前源码为准；v1 历史页面带 banner 并归档在
   「v1 历史文档」导航分组。
-- WASM 运行时见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md)；`SourceProcess` 仍被明确拒绝。
+- WASM 运行时见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md)；`source: process` 仍被明确拒绝。
 - 性能当前证据见 [POST_244_ENGINE_2026-12](../05-performance/POST_244_ENGINE_2026-12.md) 与
   [FSM_STATE_2026-12](../05-performance/FSM_STATE_2026-12.md)。
 

@@ -107,7 +107,7 @@ placement、egress、DLQ 与插件健康端点，展示：
 ### 2.1 用法
 
 ```bash
-# 实时视图（默认读取 config.v2.yaml 的 admin.listen/admin.token 与 tui.* 配置）
+# 实时视图（默认读取 config.v2.yaml 的 admin.listen/admin.tokens 与 tui.* 配置）
 remilia top --config config.v2.yaml
 
 # 单帧渲染（脚本/快照/CI）

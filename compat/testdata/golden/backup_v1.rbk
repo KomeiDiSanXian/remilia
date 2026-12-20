@@ -1,5 +1,5 @@
 REMILIA-BACKUP-V1
-{"type":"manifest","length":473,"sha256":"143d43d647d0f4e7203411b8ef10cfafe9ad42c382ae6c2350bdff0a6afeab4b"}
-{"format":"remilia.backup","schema_version":1,"created_at":"2026-12-19T10:00:00Z","tool":{},"source":{"backend":"file","state_format":"state/v1"},"accounts":["default/onebot/10001"],"components":[{"id":"default/onebot/10001/fsm","name":"fsm","kind":"state","account":"default/onebot/10001","format":"state-jsonl/v1","records":1,"size":136,"sha256":"2f79c7b51fb5ad1a8ac01d215b2c6ef7aee7a4bc1dae437d41bceb700f062eea","default_excluded":false}],"encryption":{"enabled":false}}{"type":"component","id":"default/onebot/10001/fsm","length":136,"sha256":"2f79c7b51fb5ad1a8ac01d215b2c6ef7aee7a4bc1dae437d41bceb700f062eea"}
-{"schema":0,"namespace":"default/onebot/10001/fsm","key":"legacy/chat/user","value":"eyJtYWNoaW5lIjoiZm9ybSIsInN0YXRlIjoic3RhcnQifQ=="}
-{"type":"end","components":1,"sha256":"d8da364377da4424fd650b7f3892053dac5413f5fa28fdfe9a557c244b985827"}
+{"type":"manifest","length":473,"sha256":"b83d457c7214fab045b0f20e0b2f5064eab204efaea896bd5ef9b6e110822903"}
+{"format":"remilia.backup","schema_version":1,"created_at":"2026-12-19T10:00:00Z","tool":{},"source":{"backend":"file","state_format":"state/v1"},"accounts":["default/onebot/10001"],"components":[{"id":"default/onebot/10001/fsm","name":"fsm","kind":"state","account":"default/onebot/10001","format":"state-jsonl/v1","records":1,"size":160,"sha256":"ee08df858dfdd702dcef4304a411a721a4d6984bf2835555872e2c9ade5f85c3","default_excluded":false}],"encryption":{"enabled":false}}{"type":"component","id":"default/onebot/10001/fsm","length":160,"sha256":"ee08df858dfdd702dcef4304a411a721a4d6984bf2835555872e2c9ade5f85c3"}
+{"schema":0,"namespace":"default/onebot/10001/fsm","key":"legacy/chat/user","value":"eyJzY2hlbWFfdmVyc2lvbiI6MSwibWFjaGluZSI6ImZvcm0iLCJzdGF0ZSI6InN0YXJ0In0="}
+{"type":"end","components":1,"sha256":"1bf8baebbcdd3dda44511842ddc76bab92d75f9245088438356ad018f6a3d55f"}

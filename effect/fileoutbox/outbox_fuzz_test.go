@@ -53,7 +53,8 @@ func FuzzOutboxLogFrameLoading(f *testing.F) {
 	binary.BigEndian.PutUint64(commitPayloadBytes[:8], 1)
 	binary.BigEndian.PutUint64(commitPayloadBytes[8:], uint64(time.Date(2100, 1, 2, 3, 4, 5, 0, time.UTC).UnixMilli()))
 	commitFrame := fuzzOutboxFrame(frameCommit, commitPayloadBytes)
-	legacyCommitFrame := fuzzOutboxFrame(frameCommit, commitPayloadBytes[:legacyCommitPayload])
+	// #679：预发布 8 字节 commit 帧（legacyCommitPayload）已移除；保留为损坏帧 fuzz seed。
+	shortCommitFrame := fuzzOutboxFrame(frameCommit, commitPayloadBytes[:8])
 	combined := append(append([]byte(nil), effectFrame...), commitFrame...)
 
 	for _, seed := range [][]byte{
@@ -63,7 +64,7 @@ func FuzzOutboxLogFrameLoading(f *testing.F) {
 		effectFrame,
 		combined,
 		fuzzOutboxFrame(frameEffect, append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, []byte(`not json`)...)),
-		legacyCommitFrame,
+		shortCommitFrame,
 		commitFrame,
 		fuzzOutboxFrame(99, []byte("bad type")),
 		append(append([]byte(nil), effectFrame...), []byte("garbage")...),

@@ -16,8 +16,7 @@ watch/rebalance/reload，以及 `remilia top` 只读终端与 `--json` 快照。
 ```yaml
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭
-  token: ""                  # 非空时要求 Authorization: Bearer <token>；等价于 owner
-  # tokens:                  # 可选：命名 token + RBAC（#187）
+  # tokens:                  # 命名 token + RBAC（#187）；非回环监听必须至少一条规则
   #   - {name: viewer,   token: "viewer-token",   role: viewer}
   #   - {name: operator, token: "operator-token", role: operator}
   #   - {name: owner,    token: "owner-token",    role: owner}
@@ -27,10 +26,10 @@ admin:
 ```
 
 - `admin.listen` 为空时不启动 admin/metrics。
-- 绑定非回环地址时必须设置 `admin.token` 或至少一个 `admin.tokens`，否则启动会被拒绝。
+- 绑定非回环地址时必须至少配置一条 `admin.tokens` 命名 token 规则，否则启动会被拒绝。
 - 未配置任何 token 且只绑定回环时，管理面不鉴权（本地 owner 模式）；不要把它暴露到公网。
-- `/healthz`、`/readyz` 始终公开；其余路径在配置 token 后要求 Bearer。
-- 单 token 配置保持向后兼容：`admin.token` 是一条 owner 规则。
+- `/healthz`、`/readyz` 始终公开；其余路径在配置 `admin.tokens` 后要求 Bearer。
+  预发布单 token 字段 `admin.token` 已在 v2.0 前移除（见 [预发布兼容性策略](../v2/pre-release-compatibility.md)）。
 
 ## 端点
 

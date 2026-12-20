@@ -105,17 +105,6 @@ func (t *transport) replay(req *http.Request, body []byte, fp, method, redactedU
 	if err != nil {
 		return nil, err
 	}
-	if !found {
-		if legacy := legacyRequestFingerprint(req, body); legacy != fp {
-			legacyEntry, legacyFound, legacySimilar, legacyErr := m.lookupEntry(t.service, legacy, method, redactedURL)
-			if legacyErr != nil {
-				return nil, legacyErr
-			}
-			if legacyFound {
-				entry, found, similar = legacyEntry, true, legacySimilar
-			}
-		}
-	}
 	if found {
 		resp, err := m.responseFromEntry(req, t.service, entry)
 		if err != nil {

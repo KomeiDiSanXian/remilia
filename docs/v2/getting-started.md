@@ -6,7 +6,7 @@ v2 是配置驱动的多账号运行时。标准使用不需要写 Go 代码：�
 
 > v1 的 `BotBuilder`/`core/context` 写法已经归档，见 [v1 快速开始](../01-getting-started/GETTING_STARTED.md)。
 >
-> 跨版本兼容、旧记录迁移与弃用时间线见 [v2 兼容性矩阵](compatibility.md)；`plugins.lang`/`admin.token` 仍兼容但会输出一次弃用告警（最早 `remilia v2.9.0` 移除），新配置请使用 `plugins.i18n` 与 `admin.tokens`。
+> 跨版本兼容与旧记录迁移见 [v2 兼容性矩阵](compatibility.md)；v2.0 前的 beta/RC/dev 预发布数据不保证与 2.0 兼容，v1 数据迁移兼容单独保留，详见 [v2 预发布兼容性策略](pre-release-compatibility.md)。预发布别名 `plugins.lang`/`admin.token` 已在 2.0 前移除，配置请使用 `plugins.i18n` 与 `admin.tokens`。
 
 ## 1. 前置条件
 
@@ -30,7 +30,8 @@ node:
 
 admin:
   listen: "127.0.0.1:8090"
-  token: ""                 # 绑定非回环地址时必须设置
+  # tokens:                 # 绑定非回环地址时必须至少配置一条 {name, token, role}
+  #   - {name: owner, token: "${ADMIN_TOKEN}", role: owner}
 
 accounts:
   - tenant: default
@@ -58,7 +59,7 @@ state:
 | `onebot.listen` + `path` | `reverse` 模式的监听地址 |
 | `spool_dir` / `outbox_dir` / `state_dir` | 必须与 v1 数据目录隔离 |
 | `state.backend` | `memory` / `file` / `sqlite` / `redis`；持久化推荐 `sqlite`，大状态/HA 用 `redis`。`file` 每次写入重写整个 namespace，建议仅用于小状态，或用 `state.max_entries` 限制单 namespace 条目数 |
-| `admin.listen` / `admin.token` / `admin.tokens` | 管理 API 与指标；读端点 viewer、写端点 operator/owner（[写 API](../02-user-guides/WRITE_API.md)）；非回环监听必须配 token |
+| `admin.listen` / `admin.tokens` | 管理 API 与指标；命名 token 规则（viewer/operator/owner）；读端点 viewer、写端点 operator/owner（[写 API](../02-user-guides/WRITE_API.md)）；非回环监听必须至少配置一条 token 规则 |
 | `observability.tracing` | 可选 OTLP/HTTP 追踪（默认关闭，重启生效） |
 | `observability.pprof` | 可选 pprof（默认关闭；非回环监听必须有 token） |
 | `observability.coredump` | 可选 SIGQUIT/SIGABRT dump hook（默认关闭） |
@@ -113,5 +114,5 @@ ws://127.0.0.1:8080/
 | `config ... is invalid` | 按 `--check` 报的字段修正；确认 `version: 1` |
 | OneBot 连不上 | 检查 `onebot.listen`/`path`/token；确认 OneBot 指向的是 v2 端口 |
 | 账号一直不 ready | 检查 lease 后端、是否被其他节点持有；看 `/api/v1/accounts` |
-| admin 启动被拒绝 | 非回环 `admin.listen` 必须设置 `admin.token` |
+| admin 启动被拒绝 | 非回环 `admin.listen` 必须在 `admin.tokens` 配置至少一条命名 token 规则 |
 | 数据异常 | 确认 v2 的 `spool_dir`/`outbox_dir`/`state_dir` 没有指向 v1 `data/` |

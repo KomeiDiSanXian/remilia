@@ -100,7 +100,11 @@ v1 is frozen on the `v1-archived` branch; do not add features to it.
 - A distribution tag requires `git diff <framework-tag>..HEAD -- ':!builtin' ':!cmd'` to be empty;
   if framework code changed, cut the framework tag first.
 - Pre-release: `v2.x.0-beta.N` / `v2.x.0-rc.N` and `remilia-v2.x.y-beta.N` / `-rc.N`. RCs do not
-  update `latest` or the Docker `latest` tag.
+  update `latest` or the Docker `latest` tag. Pre-release (beta/RC/nightly/dev) v2 data, config
+  aliases and wire formats are not guaranteed compatible with v2.0 unless explicitly listed as
+  v1-migration compatibility in `docs/v2/pre-release-compatibility.md`; only aliases actually
+  released at 2.0+ get deprecation windows. v1 data import (`cmd/remilia-import`) and its retained
+  legacy read paths are separate and must stay working.
 - `--version`, `/health`, `/metrics` and startup logs expose both `distribution_version` and
   `framework_version`.
 - `.goreleaser.yaml` builds `remilia`, `remilia-dlq`, `remilia-import` and `remilia-replay` from the root; the Docker

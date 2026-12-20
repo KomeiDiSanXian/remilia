@@ -70,11 +70,12 @@ var (
 
 // Document 是知识库中的一篇文档。
 //
-// 历史文档缺少 schema_version（视为版本 0）；读取兼容，下一次写入升级为
-// 当前 DocumentSchemaVersion。高于当前版本的记录返回 ErrDocumentIncompatible
-// 并保留原始字节。
+// v2.0 前缺少 schema_version（版本 0）的预发布记录不再兼容，读取返回
+// ErrDocumentIncompatible 并保留原始字节；显式 schema_version=1 的旧文档
+// 可通过 `remilia`/`/ai kb scope migrate` 显式迁移到当前 DocumentSchemaVersion。
+// 高于当前版本的记录同样返回 ErrDocumentIncompatible 并保留原始字节。
 type Document struct {
-	// SchemaVersion 是文档记录 schema 版本；旧记录缺失/0 视为 legacy。
+	// SchemaVersion 是文档记录 schema 版本；当前写入固定为 DocumentSchemaVersion。
 	SchemaVersion int               `json:"schema_version,omitempty"`
 	ID            string            `json:"id"`
 	Title         string            `json:"title,omitempty"`
@@ -98,7 +99,11 @@ func decodeKnowledgeDocument(raw []byte) (Document, error) {
 	if err := jsonx.Unmarshal(raw, &doc); err != nil {
 		return Document{}, fmt.Errorf("%w: decode error: %v", ErrDocumentCorrupt, err)
 	}
-	if doc.SchemaVersion < 0 || doc.SchemaVersion > DocumentSchemaVersion {
+	if doc.SchemaVersion <= 0 {
+		return Document{}, fmt.Errorf("%w: missing schema_version (pre-2.0 knowledgebase records are unsupported; current %d)",
+			ErrDocumentIncompatible, DocumentSchemaVersion)
+	}
+	if doc.SchemaVersion > DocumentSchemaVersion {
 		return Document{}, fmt.Errorf("%w: schema_version %d (want <= %d)",
 			ErrDocumentIncompatible, doc.SchemaVersion, DocumentSchemaVersion)
 	}

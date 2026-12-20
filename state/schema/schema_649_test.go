@@ -6,10 +6,14 @@ import (
 )
 
 func TestRecordSchemaInspectLegacyCurrentFutureCorruptAndUnknown649(t *testing.T) {
-	// 无 schema_version 的历史记录按 legacy 0 接受。
+	// #679：已知 namespace 缺少 schema_version 或 schema_version=0 均按预发布数据拒绝。
 	legacy := []byte(`{"state":"pending"}`)
-	if v, err := Inspect("acct/fsm", "machine/chat/user", legacy); err != nil || v != 0 {
-		t.Fatalf("legacy inspect = (%d, %v), want 0,nil", v, err)
+	if _, err := Inspect("acct/fsm", "machine/chat/user", legacy); !errors.Is(err, ErrMissingSchemaVersion) {
+		t.Fatalf("missing schema_version inspect err = %v, want ErrMissingSchemaVersion", err)
+	}
+	zero := []byte(`{"schema_version":0,"state":"pending"}`)
+	if _, err := Inspect("acct/fsm", "machine/chat/user", zero); !errors.Is(err, ErrMissingSchemaVersion) {
+		t.Fatalf("schema_version 0 inspect err = %v, want ErrMissingSchemaVersion", err)
 	}
 	// 当前版本接受。
 	current := []byte(`{"schema_version":1,"chat_id":"g"}`)
@@ -37,15 +41,25 @@ func TestRecordSchemaInspectLegacyCurrentFutureCorruptAndUnknown649(t *testing.T
 	if v, err := Inspect("other", "k", []byte(`{"schema_version":99}`)); err != nil || v != 99 {
 		t.Fatalf("unknown namespace inspect = (%d, %v)", v, err)
 	}
+	if v, err := Inspect("other", "k", []byte(`{"state":"unversioned"}`)); err != nil || v != LegacyVersion {
+		t.Fatalf("unknown namespace unversioned inspect = (%d, %v), want 0,nil", v, err)
+	}
 	if _, err := Inspect("acct/ai.session", "k", []byte("plain-text")); err != nil {
 		t.Fatalf("non-JSON arbitrary value rejected: %v", err)
 	}
 	entries := []Entry{
-		{Namespace: "acct/fsm", Key: "ok", Value: legacy},
+		{Namespace: "acct/fsm", Key: "ok", Value: current},
+		{Namespace: "acct/fsm", Key: "legacy", Value: legacy},
 		{Namespace: "acct/fsm", Key: "future", Value: future},
 	}
 	issues := InspectEntries(entries)
-	if len(issues) != 1 || issues[0].Key != "future" || !errors.Is(issues[0].Err, ErrFutureVersion) {
-		t.Fatalf("InspectEntries issues = %+v", issues)
+	if len(issues) != 2 {
+		t.Fatalf("InspectEntries issues = %+v, want 2", issues)
+	}
+	if issues[0].Key != "legacy" || !errors.Is(issues[0].Err, ErrMissingSchemaVersion) {
+		t.Fatalf("legacy issue = %+v", issues[0])
+	}
+	if issues[1].Key != "future" || !errors.Is(issues[1].Err, ErrFutureVersion) {
+		t.Fatalf("future issue = %+v", issues[1])
 	}
 }

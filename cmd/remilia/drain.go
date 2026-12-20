@@ -32,10 +32,10 @@ func parseDrainArgs(args []string, stderr io.Writer) (drainOptions, error) {
 	opts := drainOptions{Timeout: 30 * time.Second}
 	fs := flag.NewFlagSet("drain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.token)")
+	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.tokens)")
 	fs.StringVar(&opts.Account, "account", "", "account to drain: tenant/platform/account")
 	fs.StringVar(&opts.Admin, "admin", "", "override admin listen address (host:port)")
-	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: admin.token or first operator/owner token)")
+	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: first admin.tokens operator/owner token)")
 	fs.StringVar(&opts.IdempotencyKey, "idempotency-key", "", "optional Idempotency-Key header for safe retries")
 	fs.DurationVar(&opts.Timeout, "timeout", 30*time.Second, "drain timeout")
 	fs.Usage = func() {
@@ -75,7 +75,7 @@ func runDrainCommand(args []string, stdout, stderr io.Writer) int {
 
 	adminAddr := opts.Admin
 	token := opts.Token
-	// 未传 -token 时回退到配置文件中的 admin.token 或首条 operator/owner token；
+	// 未传 -token 时回退到配置文件中的首条 admin.tokens operator/owner token；
 	// 即使显式传了 -admin，也仍可复用同一份配置里的默认 token。
 	if adminAddr == "" || token == "" {
 		cfg, loadErr := LoadConfig(opts.ConfigPath)

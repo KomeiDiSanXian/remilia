@@ -74,7 +74,7 @@ media:
 | `ttl` | 168h | 从写入时间起算的保留时间 |
 | `upload_ttl` | 24h | 平台上传结果（media_id/URL）缓存时间 |
 | `gc_interval` | 1h | `cmd/remilia` 后台 GC ticker 周期 |
-| `encrypt_key` | 空 | 历史单密钥 AES-GCM（base64/hex，解码后 16/24/32 字节）；保持 `RMEDIAC1` 兼容读写，映射为 key id `legacy` |
+| `encrypt_key` | 空 | 仅作预发布缓存显式迁移输入：历史单密钥 AES-GCM（base64/hex，解码后 16/24/32 字节；`RMEDIAC1`，映射 key id `legacy`）；新部署使用 `media.encryption`，迁移完成（`remilia media rekey`）后移除（#679） |
 | `encryption.active_key_id` / `keys` | 空 | 多 key 轮换（#583）：每把 key 有唯一 `id` 与密钥材料（支持密钥引用）；新写入使用 active key 的 `RMEDIAC2` 头，旧 key 保留读取历史对象；与 `encrypt_key` 同时配置时 `encrypt_key` 继续解密历史 `RMEDIAC1` 对象 |
 | `object_store.endpoint` | 必需 | S3-compatible HTTP API 端点；默认强制 HTTPS，仅回环或显式 `allow_insecure_http` 允许 HTTP |
 | `object_store.bucket` / `region` / `prefix` | 必需 / `us-east-1` / `remilia-media/` | bucket、SigV4 region 与 key 前缀 |
@@ -397,7 +397,7 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
    保留的旧 key 读取。对象存储多节点部署应在所有节点更新后执行 rekey，并验证
    `remilia doctor --online` 的 `old_key_objects=0`。
 
-`media.encrypt_key` 保持兼容：仅配置它时继续写 `RMEDIAC1`；配置 `media.encryption` 后新写入
+`media.encrypt_key` 仅作为预发布缓存显式迁移工具（#679）：仅配置它时继续写 `RMEDIAC1` 供 `remilia media rekey` 迁移；新部署应直接配置 `media.encryption`；配置 `media.encryption` 后新写入
 使用 `RMEDIAC2`。覆盖 `--backend local|object` 可显式选择后端（需对应配置可用）；`--account`
 用于 `--lease-protected` 模式选择持有租约的账号；内容缓存是节点级共享存储，账号仅用于租约保护。
 

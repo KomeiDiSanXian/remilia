@@ -68,6 +68,8 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 ### 版本与发布
 
 - [41 — v2 版本模型](./notes/41-v2-versioning.md) — framework / distribution / plugin 三条版本线
+- [v2 预发布兼容性策略](./v2/pre-release-compatibility.md) — v2.0 前预发布数据边界、v1 迁移兼容保留清单与 #679 兼容项决策
+- [v2 兼容性矩阵](./v2/compatibility.md) — 持久化/线协议/配置格式矩阵与 golden fixtures
 - [v2 发布 runbook](./04-operations/RELEASE_RUNBOOK.md) — tag guard、CI 门禁校验、release verification、nightly 测试/snapshot 与 dry-run
 - [Issue / PR 验收与验证规范](./v2/acceptance.md) — 验收标准、PR 映射、风险验证矩阵与 Milestone 门槛
 - [Issue / PR 体系建设背景](./v2/issue_and_pr.md) — 质量闭环体系与分阶段执行计划

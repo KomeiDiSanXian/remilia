@@ -584,7 +584,8 @@ func TestTopAggregatesRealControlServerPagination580(t *testing.T) {
 		})
 	}
 	server, err := control.New(control.Config{
-		Node: "node-real-paged", Addr: "127.0.0.1:0", Token: "viewer-token",
+		Node: "node-real-paged", Addr: "127.0.0.1:0",
+		Tokens:   []control.TokenRule{{Name: "viewer", Token: "viewer-token", Role: control.RoleViewer}},
 		Now:      func() time.Time { return topFixedTime },
 		Accounts: func() []runtime.AccountStatus { return accounts },
 		Secrets:  nil,

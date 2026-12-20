@@ -129,7 +129,7 @@ type persistedJob struct {
 
 func jobStateKey(id string) string { return "job/" + id }
 
-// ErrRecordIncompatible 表示 job 持久化记录 schema 版本高于当前支持版本。
+// ErrRecordIncompatible 表示 job 持久化记录 schema 版本缺失或不兼容。
 var ErrRecordIncompatible = errors.New("job: persisted job schema incompatible")
 
 // ErrRecordCorrupt 表示 job 持久化记录 JSON 损坏。
@@ -142,7 +142,8 @@ func (m *Manager) decodeJobRecord(raw []byte) (persistedJob, error) {
 	}
 	if rec.SchemaVersion != jobSchemaVersion {
 		if rec.SchemaVersion == 0 {
-			rec.SchemaVersion = jobSchemaVersion
+			return persistedJob{}, fmt.Errorf("%w: missing schema_version (pre-2.0 job records are unsupported)",
+				ErrRecordIncompatible)
 		} else if rec.SchemaVersion > jobSchemaVersion {
 			return persistedJob{}, fmt.Errorf("%w: unsupported job schema version %d (want <= %d)",
 				ErrRecordIncompatible, rec.SchemaVersion, jobSchemaVersion)

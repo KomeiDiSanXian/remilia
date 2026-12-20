@@ -569,7 +569,7 @@ func TestConfigWriteRedactsTokensInResponseAuditAndFallbackLog(t *testing.T) {
 		result.Status.RestartRequired = []string{secret}
 		result.Status.Error = "previous error: " + secret
 		result.Changes = []ConfigChange{{
-			Path: "admin.token", Previous: secret, Current: secret, Redacted: true,
+			Path: "admin.tokens[0].token", Previous: secret, Current: secret, Redacted: true,
 		}}
 		return result, nil
 	}

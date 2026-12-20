@@ -29,16 +29,7 @@ const (
 	SourceNative  SourceKind = "native"
 	// SourceWASM 由 plugin/wasm 沙箱运行时加载（wazero）。
 	SourceWASM SourceKind = "wasm"
-	// SourceProcess 仅为 v1 兼容保留的取值，v2 尚未实现进程插件加载器；
-	// Manifest.Validate 会显式拒绝该来源（#186）。
-	SourceProcess SourceKind = "process"
 )
-
-// ErrProcessNotImplemented 表示插件声明了尚未实现的 process 运行时。
-//
-// v2 目前只提供 WASM 沙箱运行时；声明 SourceProcess 的插件会在 Manifest
-// 校验阶段被拒绝，而不是静默回退到 Go 工厂。
-var ErrProcessNotImplemented = errors.New("process runtime not implemented (use wasm)")
 
 // ErrStateSchemaMigrationUnsupported 表示 WASM/外部插件声明了非零
 // state_schema_version，但当前沙箱 ABI 没有状态迁移钩子（#676）。
@@ -56,7 +47,6 @@ type Isolation string
 const (
 	IsolationInProc  Isolation = "inproc"
 	IsolationSandbox Isolation = "sandbox"
-	IsolationProcess Isolation = "process"
 )
 
 // Manifest 是插件的静态声明。
@@ -124,10 +114,10 @@ func (m Manifest) Validate() error {
 		if m.Isolation != IsolationSandbox {
 			return fmt.Errorf("plugin %s: wasm must use sandbox isolation", m.Name)
 		}
-	case SourceProcess:
-		// #186：v2 只实现 WASM 沙箱运行时。process 来源即使 isolation 合法
-		// 也必须拒绝，避免 Manifest 声明与真实运行时不符。
-		return fmt.Errorf("plugin %s: %w", m.Name, ErrProcessNotImplemented)
+	case SourceKind("process"):
+		// v2 只实现 WASM 沙箱运行时；v1 process 插件须改写为 wasm/native。
+		// 保留显式文字拒绝，不导出已废弃的枚举/哨兵（#679）。
+		return fmt.Errorf("plugin %s: process runtime not implemented (use wasm)", m.Name)
 	default:
 		return fmt.Errorf("plugin %s: invalid source %q", m.Name, m.Source)
 	}

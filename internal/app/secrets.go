@@ -126,7 +126,6 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	if err := extractPluginRegistry(&cfg); err != nil {
 		return fail(err)
 	}
-	cfg.detectDeprecationWarnings()
 	cfg.applyDefaults()
 	// 收集配置中明文敏感字段（例如 env 展开后的 token）与解析值一起参与脱敏。
 	secrets = append(secrets, CollectConfigSecrets(&cfg)...)

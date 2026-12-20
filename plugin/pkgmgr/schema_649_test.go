@@ -60,10 +60,9 @@ func TestPkgmgrRuntimeStateSchemaRefusesIncompatibleUpdateAndRollback649(t *test
 		t.Fatalf("rollback active = %+v, want 1.0.0 schema0", rec)
 	}
 
-	// 包管理器自身状态也遵循 legacy schema 0 可读、写回升级；未来版本拒绝。
-	legacy, err := ParseState([]byte(`{"schema":0,"plugins":[]}`))
-	if err != nil || legacy.Schema != StateSchema {
-		t.Fatalf("ParseState legacy = (%+v, %v), want migrated schema 1", legacy, err)
+	// #679：包管理器自身状态 schema 0（缺失 schema）不再兼容；未来版本拒绝。
+	if _, err := ParseState([]byte(`{"schema":0,"plugins":[]}`)); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "missing state schema") {
+		t.Fatalf("ParseState schema 0 err = %v, want ErrInvalidConfig missing state schema", err)
 	}
 	if _, err := ParseState([]byte(`{"schema":99,"plugins":[]}`)); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "unsupported state schema") {
 		t.Fatalf("ParseState future err = %v, want ErrInvalidConfig unsupported state schema", err)

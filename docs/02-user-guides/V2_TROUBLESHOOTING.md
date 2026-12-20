@@ -6,7 +6,7 @@
 先确认 `config.v2.yaml` 的 `version`、`ha.mode`、`ha.profile` 与后端组合合法；
 可用 `remilia --config=config.v2.yaml --check` 做严格校验（未知字段会直接报错），
 再用 `remilia doctor --config=config.v2.yaml` 检查目录、后端、凭据与插件依赖
-（见 [启动前自检（doctor）](DOCTOR.md)）。旧配置键 `plugins.lang`/`admin.token` 仍兼容并会在 `--check`/doctor/启动/热加载输出一次弃用告警，最早 `remilia v2.9.0` 移除，详见 [v2 兼容性矩阵](../v2/compatibility.md)。
+（见 [启动前自检（doctor）](DOCTOR.md)）。预发布配置别名 `plugins.lang`/`admin.token` 已在 v2.0 前移除（改用 `plugins.i18n` 与 `admin.tokens`），旧键会让校验/启动/热加载直接失败；v2.0 前 beta/RC/dev 数据不保证兼容，v1 数据迁移兼容独立保留，详见 [v2 预发布兼容性策略](../v2/pre-release-compatibility.md) 与 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 ## 1. 快速检查
 
@@ -25,7 +25,7 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
 - 管理面健康与就绪：`/healthz` 只看进程存活并暴露 `config_reload`；`/readyz` 检查本节点持有账号的
   source/适配器健康与跨 scope stale，未就绪时返回 503 并在 `error` 中带 `health.reason`/`health.last_error`。
-  `admin.listen` 绑定非回环地址时必须配置 `admin.token` 或至少一个 `admin.tokens`，否则启动会被拒绝。
+  `admin.listen` 绑定非回环地址时必须至少配置一条 `admin.tokens` 规则，否则启动会被拒绝。
   `remilia doctor` 可在启动前离线检查目录/后端/凭据/插件/时钟偏差。
   详见 [管理 API](API_SERVER.md)、[doctor](DOCTOR.md)、[配置热加载](CONFIG_RELOAD.md) 与 [可观测性](OBSERVABILITY.md)。
 

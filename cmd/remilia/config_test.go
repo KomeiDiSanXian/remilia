@@ -77,13 +77,14 @@ accounts:
 func TestLoadConfigRejectsTokenWithoutAdmin(t *testing.T) {
 	path := writeConfig(t, `
 admin:
-  token: secret
+  tokens:
+    - {name: owner, token: secret, role: owner}
 accounts:
   - account: "10001"
     onebot: {listen: "127.0.0.1:8080"}
 `)
 	if _, err := LoadConfig(path); err == nil {
-		t.Fatal("expected admin token without listen to fail")
+		t.Fatal("expected admin tokens without listen to fail")
 	}
 }
 
@@ -109,8 +110,8 @@ accounts:
 	}
 }
 
-// TestConfigPluginNamesMatchManifests 覆盖 #285：plugins.* 必须对应真实 manifest，
-// 历史 plugins.lang 必须别名到 i18n，未知插件名必须被拒绝。
+// TestConfigPluginNamesMatchManifests 覆盖 #285/#679：plugins.* 必须对应真实 manifest；
+// 预发布别名 plugins.lang 已移除并给出迁移指引；未知插件名必须被拒绝。
 func TestConfigPluginNamesMatchManifests(t *testing.T) {
 	reg, err := newPluginRegistry()
 	if err != nil {
@@ -135,26 +136,28 @@ accounts:
   - account: "10001"
     onebot: {listen: "127.0.0.1:8080"}
 `)
-	cfg, err := LoadConfig(path)
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "plugins.lang was removed before v2.0") ||
+		!strings.Contains(err.Error(), "plugins.i18n") {
+		t.Fatalf("LoadConfig with plugins.lang = %v, want migration guidance", err)
+	}
+	i18nPath := writeConfig(t, `
+plugins:
+  i18n:
+    enabled: false
+accounts:
+  - account: "10001"
+    onebot: {listen: "127.0.0.1:8080"}
+`)
+	cfg, err := LoadConfig(i18nPath)
 	if err != nil {
-		t.Fatalf("LoadConfig with plugins.lang: %v", err)
-	}
-	if _, ok := cfg.Plugins["lang"]; ok {
-		t.Fatal("plugins.lang should be normalized away")
-	}
-	enabled, ok := cfg.Plugins["i18n"]["enabled"]
-	if !ok || enabled != false {
-		t.Fatalf("plugins.lang should alias to i18n.enabled=false, got %+v", cfg.Plugins["i18n"])
+		t.Fatalf("LoadConfig with plugins.i18n: %v", err)
 	}
 	if err := cfg.ValidatePluginNames(known); err != nil {
-		t.Fatalf("aliased plugin config should validate: %v", err)
+		t.Fatalf("plugins.i18n config should validate: %v", err)
 	}
 
 	for _, name := range examplePluginNames(t) {
 		if _, ok := reg.Manifest(name); ok {
-			continue
-		}
-		if _, ok := pluginAliases[name]; ok {
 			continue
 		}
 		t.Errorf("config.example.yaml documents unknown plugin %q", name)
@@ -549,7 +552,8 @@ func TestLoadConfigExpandsEnv(t *testing.T) {
 	path := writeConfig(t, `
 admin:
   listen: "127.0.0.1:8090"
-  token: "${REMILIA_TEST_TOKEN}"
+  tokens:
+    - {name: owner, token: "${REMILIA_TEST_TOKEN}", role: owner}
 accounts:
   - account: "10001"
     onebot:
@@ -560,8 +564,8 @@ accounts:
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.Admin.Token != "s3cret" || cfg.Accounts[0].OneBot.Token != "s3cret" {
-		t.Fatalf("env not expanded: admin=%q onebot=%q", cfg.Admin.Token, cfg.Accounts[0].OneBot.Token)
+	if len(cfg.Admin.Tokens) != 1 || cfg.Admin.Tokens[0].Token != "s3cret" || cfg.Accounts[0].OneBot.Token != "s3cret" {
+		t.Fatalf("env not expanded: admin=%+v onebot=%q", cfg.Admin.Tokens, cfg.Accounts[0].OneBot.Token)
 	}
 }
 
@@ -963,7 +967,8 @@ observability:
 			body: base + `
 admin:
   listen: "0.0.0.0:8090"
-  token: secret
+  tokens:
+    - {name: owner, token: secret, role: owner}
 observability:
   pprof: {enabled: true}
 `,

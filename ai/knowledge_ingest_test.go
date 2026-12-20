@@ -1257,7 +1257,7 @@ func TestListAndChunksBounded(t *testing.T) {
 	// 旧文档（无 chunk_refs）按需重算。
 	legacyStore := state.NewMemory()
 	legacy := NewKnowledgeBase(legacyStore, "kb")
-	raw, _ := jsonx.Marshal(Document{ID: "legacy", Title: "Legacy", Text: "legacy text"})
+	raw, _ := jsonx.Marshal(Document{ID: "legacy", Title: "Legacy", Text: "legacy text", SchemaVersion: 1})
 	if err := legacyStore.Put(ctx, "kb", "doc:legacy", raw); err != nil {
 		t.Fatalf("Put legacy: %v", err)
 	}

@@ -225,7 +225,7 @@ func TestKnowledgeScopeValidationNormalizationAndDefaults556(t *testing.T) {
 
 	// 旧记录（无 schema_version/scope）保持可读，默认 public 兼容；restricted
 	// 策略下同一旧记录默认不可见。
-	legacyRaw := []byte(`{"id":"legacy","title":"Legacy","text":"legacyonly old","metadata":{"source":"old.md"}}`)
+	legacyRaw := []byte(`{"schema_version":1,"id":"legacy","title":"Legacy","text":"legacyonly old","metadata":{"source":"old.md"}}`)
 	if err := base.Put(ctx, "kb", "doc:legacy", legacyRaw); err != nil {
 		t.Fatalf("put legacy: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestKnowledgeScopeValidationNormalizationAndDefaults556(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get legacy: %v", err)
 	}
-	if legacy.SchemaVersion != 0 || legacy.Scope != nil || kb.EffectiveScope(legacy).Visibility != ScopeVisibilityPublic {
+	if legacy.SchemaVersion != 1 || legacy.Scope != nil || kb.EffectiveScope(legacy).Visibility != ScopeVisibilityPublic {
 		t.Fatalf("legacy metadata = %+v effective=%+v", legacy, kb.EffectiveScope(legacy))
 	}
 	hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "legacyonly", Mode: RetrievalKeyword})
@@ -310,7 +310,7 @@ func TestKnowledgeScopeIsolationAcrossCallersAndRetrievalModes556(t *testing.T) 
 		}
 	}
 	ingest("public", "alpha public shared", cfg("public", nil))
-	if err := store.Put(ctx, "kb", "doc:legacy", []byte(`{"id":"legacy","title":"LEGACY","text":"alpha legacy shared","metadata":{"source":"docs/legacy.md"}}`)); err != nil {
+	if err := store.Put(ctx, "kb", "doc:legacy", []byte(`{"schema_version":1,"id":"legacy","title":"LEGACY","text":"alpha legacy shared","metadata":{"source":"docs/legacy.md"}}`)); err != nil {
 		t.Fatalf("put legacy: %v", err)
 	}
 	ingest("chat", "alpha chatonlyterm chatsecret", cfg("restricted", map[string][]string{"chats": {"chat-a"}}))
@@ -459,7 +459,7 @@ func TestKnowledgeScopeCorruptLegacyFaultAndMigrationPartial556(t *testing.T) {
 		}
 	}
 	putRaw("doc:corrupt", []byte(`{not-json`))
-	putRaw("doc:legacy", []byte(`{"id":"legacy","title":"Legacy","text":"alpha legacy","metadata":{"source":"old.md"}}`))
+	putRaw("doc:legacy", []byte(`{"schema_version":1,"id":"legacy","title":"Legacy","text":"alpha legacy","metadata":{"source":"old.md"}}`))
 	badScopeRaw, err := jsonx.Marshal(Document{ID: "bad-scope", Title: "Bad", Text: "alpha bad", SchemaVersion: DocumentSchemaVersion, Scope: &DocumentScope{Visibility: "weird"}})
 	if err != nil {
 		t.Fatalf("marshal bad-scope: %v", err)
@@ -557,7 +557,7 @@ func TestKnowledgeScopeCorruptLegacyFaultAndMigrationPartial556(t *testing.T) {
 	if _, err := NewKnowledgeBase(base2, "kb").Upsert(ctx, Document{ID: "stable", Title: "Stable", Text: "alpha stable"}); err != nil {
 		t.Fatalf("seed stable: %v", err)
 	}
-	legacyFaultRaw, err := jsonx.Marshal(Document{ID: "legacy-fault", Title: "LegacyFault", Text: "alpha legacy fault"})
+	legacyFaultRaw, err := jsonx.Marshal(Document{ID: "legacy-fault", Title: "LegacyFault", Text: "alpha legacy fault", SchemaVersion: 1})
 	if err != nil {
 		t.Fatalf("marshal legacy fault: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestKnowledgeScopeCorruptLegacyFaultAndMigrationPartial556(t *testing.T) {
 	// 迁移中途失败（第二篇写入失败）：返回错误，已写部分保留；重跑幂等完成。
 	base3 := state.NewMemory()
 	for _, id := range []string{"a", "b"} {
-		legacyRaw, marshalErr := jsonx.Marshal(Document{ID: id, Title: id, Text: "alpha " + id})
+		legacyRaw, marshalErr := jsonx.Marshal(Document{ID: id, Title: id, Text: "alpha " + id, SchemaVersion: 1})
 		if marshalErr != nil {
 			t.Fatalf("marshal legacy %s: %v", id, marshalErr)
 		}
@@ -652,7 +652,7 @@ func TestKnowledgeScopeAdminUpdateDeleteAndMigrationPolicy556(t *testing.T) {
 	ctx := context.Background()
 	base := state.NewMemory()
 	for _, id := range []string{"a", "b"} {
-		raw, err := jsonx.Marshal(Document{ID: id, Title: id, Text: "alpha " + id})
+		raw, err := jsonx.Marshal(Document{ID: id, Title: id, Text: "alpha " + id, SchemaVersion: 1})
 		if err != nil {
 			t.Fatalf("marshal legacy %s: %v", id, err)
 		}
@@ -667,7 +667,7 @@ func TestKnowledgeScopeAdminUpdateDeleteAndMigrationPolicy556(t *testing.T) {
 	}
 	rawA, _ := base.Get(ctx, "kb", "doc:a")
 	var decodedA Document
-	if err := jsonx.Unmarshal(rawA, &decodedA); err != nil || decodedA.SchemaVersion != 0 {
+	if err := jsonx.Unmarshal(rawA, &decodedA); err != nil || decodedA.SchemaVersion != 1 {
 		t.Fatalf("dry-run mutated doc a: %+v/%v", decodedA, err)
 	}
 	first, err := kb.MigrateScopes(ctx, ScopeMigrationOptions{Limit: 1})
@@ -736,7 +736,7 @@ func TestKnowledgeScopeAdminUpdateDeleteAndMigrationPolicy556(t *testing.T) {
 	// restricted 默认策略：legacy 默认隐藏；迁移补写 restricted 空 ACL；显式
 	// public scope 可恢复可见；删除 scope 回到 restricted；迁移显式覆盖 public。
 	baseRestricted := state.NewMemory()
-	rawLegacy, _ := jsonx.Marshal(Document{ID: "legacy", Title: "Legacy", Text: "alpha legacy"})
+	rawLegacy, _ := jsonx.Marshal(Document{ID: "legacy", Title: "Legacy", Text: "alpha legacy", SchemaVersion: 1})
 	if err := baseRestricted.Put(ctx, "kb", "doc:legacy", rawLegacy); err != nil {
 		t.Fatalf("put restricted legacy: %v", err)
 	}
@@ -774,7 +774,7 @@ func TestKnowledgeScopeAdminUpdateDeleteAndMigrationPolicy556(t *testing.T) {
 	}
 
 	baseOverride := state.NewMemory()
-	rawOverride, _ := jsonx.Marshal(Document{ID: "override", Title: "Override", Text: "alpha override"})
+	rawOverride, _ := jsonx.Marshal(Document{ID: "override", Title: "Override", Text: "alpha override", SchemaVersion: 1})
 	if err := baseOverride.Put(ctx, "kb", "doc:override", rawOverride); err != nil {
 		t.Fatalf("put override legacy: %v", err)
 	}
@@ -861,7 +861,7 @@ func TestKnowledgeScopeBackendMatrixPersistence556(t *testing.T) {
 			store, reopen, _ := b.open(t)
 			kb := newHybridKB(t, store, newSwitchEmbeddingProvider(16), EmbeddingOnErrorFail)
 			kb.now = scopeTestEventTime
-			legacyRaw := []byte(`{"id":"legacy","title":"Legacy","text":"alpha legacy matrix","metadata":{"source":"docs/legacy.md"}}`)
+			legacyRaw := []byte(`{"schema_version":1,"id":"legacy","title":"Legacy","text":"alpha legacy matrix","metadata":{"source":"docs/legacy.md"}}`)
 			if err := store.Put(ctx, "kb", "doc:legacy", legacyRaw); err != nil {
 				t.Fatalf("put legacy: %v", err)
 			}
@@ -979,7 +979,7 @@ func TestKnowledgeScopeRedisBackendContract556(t *testing.T) {
 	}
 	kb := newHybridKB(t, store, newSwitchEmbeddingProvider(16), EmbeddingOnErrorFail)
 	kb.now = scopeTestEventTime
-	if err := store.Put(ctx, "kb", "doc:legacy", []byte(`{"id":"legacy","title":"Legacy","text":"alpha legacy redis"}`)); err != nil {
+	if err := store.Put(ctx, "kb", "doc:legacy", []byte(`{"schema_version":1,"id":"legacy","title":"Legacy","text":"alpha legacy redis"}`)); err != nil {
 		t.Fatalf("put legacy: %v", err)
 	}
 	if _, err := kb.Ingest(ctx, IngestRequest{

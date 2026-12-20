@@ -2,8 +2,9 @@
 //
 // 约定：
 //   - 记录是 JSON 对象且带整数 `schema_version` 字段时，属于版本化记录；
-//   - 缺少 `schema_version` 的历史/未版本化记录按 legacy（版本 0）读取，
-//     由拥有者在下次写入时升级到当前版本；
+//   - 已知 namespace 的记录必须带当前版本 `schema_version`；缺少字段或
+//     `schema_version=0`（v2.0 前预发布数据）返回 [ErrMissingSchemaVersion]，
+//     不再按 legacy 0 静默升级（#679）；
 //   - `schema_version` 高于当前二进制支持的上限时返回 [ErrFutureVersion]
 //     （fail closed），调用方必须保留原始字节，不得覆盖或删除；
 //   - JSON 损坏或 `schema_version` 非整数返回 [ErrCorrupt]；
@@ -44,7 +45,8 @@ import (
 )
 
 const (
-	// LegacyVersion 表示缺少 schema_version 字段的历史记录版本。
+	// LegacyVersion 表示缺少 schema_version 字段的未版本化/未知 namespace 记录版本。
+	// 已知 namespace 不再接受该版本（#679）。
 	LegacyVersion = 0
 	// CurrentVersion 是大多数版本化记录的当前版本（1）；ai.kb 文档为 2，见规则表。
 	CurrentVersion = 1
@@ -55,6 +57,9 @@ var (
 	ErrFutureVersion = errors.New("state/schema: unsupported future schema version")
 	// ErrCorrupt 表示记录 JSON 损坏或 schema_version 字段非法。
 	ErrCorrupt = errors.New("state/schema: corrupt record")
+	// ErrMissingSchemaVersion 表示已知 namespace 的记录缺少 schema_version
+	// （v2.0 前预发布数据不保证兼容；调用方必须保留原始字节，不得覆盖）。
+	ErrMissingSchemaVersion = errors.New("state/schema: missing schema_version")
 )
 
 // Issue 描述一条记录的 schema 不兼容/损坏诊断（不含记录值）。
@@ -222,7 +227,8 @@ func SupportedVersionFor(namespace, key string) (int, bool) {
 	return 0, false
 }
 
-// Inspect 返回版本化记录的 schema_version；缺少字段返回 LegacyVersion。
+// Inspect 返回版本化记录的 schema_version；未知 namespace/key 形状缺少字段
+// 返回 LegacyVersion，已知记录缺少字段返回 ErrMissingSchemaVersion。
 // 不兼容/损坏时返回带 namespace/key 的 *Error。
 func Inspect(namespace, key string, raw []byte) (int, error) {
 	trimmed := bytes.TrimSpace(raw)
@@ -242,6 +248,12 @@ func Inspect(namespace, key string, raw []byte) (int, error) {
 	}
 	rawVersion, ok := probe["schema_version"]
 	if !ok {
+		if known {
+			return 0, &Error{Issues: []Issue{{
+				Namespace: namespace, Key: key, SchemaVersion: LegacyVersion, Supported: max,
+				Reason: "missing_schema_version", Err: fmt.Errorf("%w (want %d)", ErrMissingSchemaVersion, max),
+			}}}
+		}
 		return LegacyVersion, nil
 	}
 	ver, err := parseVersion(rawVersion)
@@ -259,6 +271,12 @@ func Inspect(namespace, key string, raw []byte) (int, error) {
 		return ver, &Error{Issues: []Issue{{
 			Namespace: namespace, Key: key, SchemaVersion: ver, Supported: max,
 			Reason: "corrupt", Err: fmt.Errorf("%w: negative schema_version", ErrCorrupt),
+		}}}
+	}
+	if ver == LegacyVersion {
+		return ver, &Error{Issues: []Issue{{
+			Namespace: namespace, Key: key, SchemaVersion: ver, Supported: max,
+			Reason: "missing_schema_version", Err: fmt.Errorf("%w: schema_version 0 is not supported (want %d)", ErrMissingSchemaVersion, max),
 		}}}
 	}
 	if ver > max {

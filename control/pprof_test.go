@@ -42,7 +42,7 @@ func TestPProfOnAdminMuxRequiresToken(t *testing.T) {
 	_, base := startServer(t, Config{
 		Node:     "node-a",
 		Addr:     "127.0.0.1:0",
-		Token:    "secret",
+		Tokens:   []TokenRule{{Name: "owner", Token: "secret", Role: RoleOwner}},
 		PProf:    true,
 		Accounts: func() []runtime.AccountStatus { return nil },
 	})

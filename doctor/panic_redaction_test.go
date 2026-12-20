@@ -21,7 +21,7 @@ import (
 func TestRunCheckRecoversPanicAndSanitizesSecret(t *testing.T) {
 	const secret = "PANIC_SECRET_TOKEN_123"
 	in := baseInput(t)
-	in.Config.Admin.Token = secret
+	in.Config.Secrets = append(in.Config.Secrets, secret)
 	s := newSession(in)
 
 	check := s.runCheck(context.Background(), "panic-check", func(context.Context) Check {

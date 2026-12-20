@@ -160,28 +160,6 @@ func TestRBACMatrix(t *testing.T) {
 	}
 }
 
-func TestLegacyTokenIsOwner(t *testing.T) {
-	fake := &fakeWrites{}
-	_, base := setupWriteServer(t, func(cfg *Config) {
-		fake.install(cfg)
-		cfg.Token = "legacy-owner"
-	})
-	result := do(t, requestSpec{Method: http.MethodPost, URL: base + "/api/v1/config/reload", Token: "legacy-owner"})
-	if result.Status != http.StatusOK {
-		t.Fatalf("legacy owner config reload = %d %s", result.Status, result.Body)
-	}
-	if resp := decodeMutation(t, result.Body); resp.Config == nil || !resp.Config.Applied ||
-		len(resp.Config.RestartRequired) != 1 || resp.Role != RoleOwner {
-		t.Fatalf("config reload response = %+v", resp)
-	}
-	if got := do(t, requestSpec{Method: http.MethodGet, URL: base + "/api/v1/accounts", Token: "legacy-owner"}); got.Status != http.StatusOK {
-		t.Fatalf("legacy owner read = %d", got.Status)
-	}
-	if got := do(t, requestSpec{Method: http.MethodGet, URL: base + "/api/v1/accounts", Token: "other"}); got.Status != http.StatusUnauthorized {
-		t.Fatalf("wrong token = %d", got.Status)
-	}
-}
-
 func TestTokenRotation(t *testing.T) {
 	// 轮换第一步：旧 token 与新 token 同时有效。
 	fake := &fakeWrites{}
@@ -213,30 +191,28 @@ func TestTokenRotation(t *testing.T) {
 
 func TestTokenRuleValidation(t *testing.T) {
 	tests := []struct {
-		name   string
-		legacy string
-		rules  []TokenRule
+		name  string
+		rules []TokenRule
 	}{
-		{"empty token", "", []TokenRule{{Name: "x", Token: "", Role: RoleViewer}}},
-		{"empty name", "", []TokenRule{{Name: " ", Token: "x", Role: RoleViewer}}},
-		{"invalid role", "", []TokenRule{{Name: "x", Token: "x", Role: Role("admin")}}},
-		{"duplicate name", "", []TokenRule{
+		{"empty token", []TokenRule{{Name: "x", Token: "", Role: RoleViewer}}},
+		{"empty name", []TokenRule{{Name: " ", Token: "x", Role: RoleViewer}}},
+		{"invalid role", []TokenRule{{Name: "x", Token: "x", Role: Role("admin")}}},
+		{"duplicate name", []TokenRule{
 			{Name: "x", Token: "a", Role: RoleViewer},
 			{Name: "X", Token: "b", Role: RoleViewer},
 		}},
-		{"duplicate secret", "", []TokenRule{
+		{"duplicate secret", []TokenRule{
 			{Name: "a", Token: "same", Role: RoleViewer},
 			{Name: "b", Token: "same", Role: RoleOperator},
 		}},
-		{"legacy duplicate", "legacy", []TokenRule{{Name: "admin", Token: "legacy", Role: RoleOwner}}},
-		{"whitespace secret", "", []TokenRule{{Name: "x", Token: "a b", Role: RoleViewer}}},
+		{"whitespace secret", []TokenRule{{Name: "x", Token: "a b", Role: RoleViewer}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := NormalizeTokenRules(tt.legacy, tt.rules); err == nil {
+			if _, err := NormalizeTokenRules(tt.rules); err == nil {
 				t.Fatal("expected validation error")
 			}
-			if _, err := New(Config{Node: "n", Addr: "127.0.0.1:0", Token: tt.legacy, Tokens: tt.rules}); err == nil {
+			if _, err := New(Config{Node: "n", Addr: "127.0.0.1:0", Tokens: tt.rules}); err == nil {
 				t.Fatal("New should reject invalid token rules")
 			}
 		})

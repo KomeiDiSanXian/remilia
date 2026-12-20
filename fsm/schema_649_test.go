@@ -13,8 +13,6 @@ import (
 func TestFSMSchemaLegacyMigrationAndFutureCorruptPreserved649(t *testing.T) {
 	ctx := context.Background()
 	store := state.NewMemory()
-	accountKey := "legacy"
-	_ = accountKey
 	m := New(store)
 	if err := m.Register(Definition{Name: "form", Initial: "start", TTL: time.Minute, Handler: func(*engine.Context, *Session) error { return nil }}); err != nil {
 		t.Fatal(err)
@@ -23,22 +21,27 @@ func TestFSMSchemaLegacyMigrationAndFutureCorruptPreserved649(t *testing.T) {
 	m.SetClock(func() time.Time { return clk })
 	c := engine.NewContext(ctx, ev("hello"), nil)
 	k := sessionKeyRaw("form", ScopeUser, "g1", "u1")
+
+	// #679：缺失 schema_version 的预发布会话拒绝并保留原字节。
 	legacy := []byte(`{"machine":"form","scope":"user","chat_id":"g1","user_id":"u1","state":"start","generation":1,"created_at":"2026-12-19T00:00:00Z","updated_at":"2026-12-19T00:00:00Z"}`)
 	if err := store.Put(ctx, namespace, k, legacy); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.Get(ctx, c, "form"); !errors.Is(err, ErrSessionIncompatible) {
+		t.Fatalf("schema-0 session Get err = %v, want ErrSessionIncompatible", err)
+	}
+	if got, _ := store.Get(ctx, namespace, k); string(got) != string(legacy) {
+		t.Fatalf("schema-0 session bytes changed: %q", got)
+	}
+	// 当前 schema 会话可正常读取与保存。
+	current := []byte(`{"schema_version":1,"machine":"form","scope":"user","chat_id":"g1","user_id":"u1","state":"start","generation":1,"created_at":"2026-12-19T00:00:00Z","updated_at":"2026-12-19T00:00:00Z"}`)
+	if err := store.Put(ctx, namespace, k, current); err != nil {
+		t.Fatal(err)
+	}
+	m.cacheDelete(k)
 	loaded, err := m.Get(ctx, c, "form")
 	if err != nil || loaded.SchemaVersion != SessionSchemaVersion || loaded.Machine != "form" {
-		t.Fatalf("legacy session load = (%+v, %v)", loaded, err)
-	}
-	loaded.Set("k", "v")
-	if err := m.Save(ctx, loaded); err != nil {
-		t.Fatalf("legacy session save/migrate: %v", err)
-	}
-	raw, _ := store.Get(ctx, namespace, k)
-	migrated, err := decodeSessionRecord(raw)
-	if err != nil || migrated.SchemaVersion != SessionSchemaVersion {
-		t.Fatalf("migrated session = (%q, %+v, %v)", raw, migrated, err)
+		t.Fatalf("current session load = (%+v, %v)", loaded, err)
 	}
 
 	future := []byte(`{"schema_version":99,"machine":"form","scope":"user","chat_id":"g1","user_id":"u1","state":"start","generation":1}`)

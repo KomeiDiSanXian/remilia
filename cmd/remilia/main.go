@@ -225,8 +225,8 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	if err := cfg.RegisterExternalPlugins(registry, nil); err != nil {
 		return err
 	}
-	// #285：--check 和启动都拒绝没有对应 manifest 的 plugins.* 配置；
-	// 历史别名（plugins.lang -> i18n）已在 LoadConfig 中归一化。
+	// #285/#679：--check 和启动都拒绝没有对应 manifest 的 plugins.* 配置；
+	// 预发布别名 plugins.lang 已移除，必须使用 plugins.i18n。
 	if err := cfg.ValidatePluginNames(registry.Names()); err != nil {
 		return err
 	}
@@ -245,7 +245,6 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if _, err := cfg.MediaObjectStoreSettings(); err != nil {
 			return err
 		}
-		app.WriteDeprecationWarnings(stderr, cfg)
 		log.Printf("[remilia] config %s is valid (version=%d accounts=%d plugins=%d logging=%s/%s reload=%t)",
 			*configPath, cfg.Version, len(cfg.Accounts), len(cfg.Plugins), cfg.Logging.Level, cfg.Logging.Format, cfg.Reload.Enabled)
 		return nil
@@ -263,7 +262,6 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 	// 让未显式注入 Logger 的插件回退到同一份可热加载配置。
 	slog.SetDefault(logger)
 	log.SetOutput(logMgr.Writer())
-	cfg.LogDeprecationWarnings(logger)
 
 	if cfg.HA.Mode == "node" && cfg.HA.Outbox.Backend == "file" && cfg.HA.Outbox.AllowUnsafeFile {
 		log.Printf("[warn] ha.mode=node with outbox backend file (ha.outbox.allow_unsafe_file: true): effects may be lost on crash takeover; use outbox backend redis")

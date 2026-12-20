@@ -228,10 +228,10 @@ func (s *SessionStore) decode(chatID string, raw []byte) (SessionRecord, error) 
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
 		return SessionRecord{}, fmt.Errorf("%w: invalid json", ErrSessionCorrupt)
 	}
-	switch {
-	case rec.SchemaVersion == 0: // 历史记录缺省版本，读取时升级到当前版本
-		rec.SchemaVersion = SessionSchemaVersion
-	case rec.SchemaVersion != SessionSchemaVersion:
+	if rec.SchemaVersion != SessionSchemaVersion {
+		if rec.SchemaVersion == 0 {
+			return SessionRecord{}, fmt.Errorf("%w: missing schema_version (pre-2.0 session records are unsupported)", ErrSessionIncompatible)
+		}
 		return SessionRecord{}, fmt.Errorf("%w: schema version %d", ErrSessionIncompatible, rec.SchemaVersion)
 	}
 	if rec.ChatID != chatID {

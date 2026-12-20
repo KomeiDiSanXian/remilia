@@ -50,7 +50,7 @@ func FuzzManifestJSONValidation(f *testing.F) {
 		if m.Name == "" {
 			t.Fatal("Validate accepted empty manifest name")
 		}
-		if m.Source == SourceProcess {
+		if m.Source == SourceKind("process") {
 			t.Fatal("Validate accepted unimplemented process source")
 		}
 		switch m.Scope {

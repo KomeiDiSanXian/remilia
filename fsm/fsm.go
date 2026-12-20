@@ -772,6 +772,8 @@ func (m *Manager) storedSession(ctx context.Context, k string) ([]byte, uint64, 
 		return nil, 0, fmt.Errorf("%w: decode stored session: %v", ErrSessionCorrupt, err)
 	}
 	switch {
+	case meta.SchemaVersion == 0:
+		return nil, 0, fmt.Errorf("%w: missing schema_version (pre-2.0 sessions are unsupported)", ErrSessionIncompatible)
 	case meta.SchemaVersion > SessionSchemaVersion:
 		return nil, 0, fmt.Errorf("%w: schema_version %d (want <= %d)", ErrSessionIncompatible, meta.SchemaVersion, SessionSchemaVersion)
 	case meta.SchemaVersion < 0:
@@ -786,12 +788,12 @@ func decodeSessionRecord(raw []byte) (Session, error) {
 		return Session{}, fmt.Errorf("%w: %v", ErrSessionCorrupt, err)
 	}
 	switch {
+	case s.SchemaVersion == 0:
+		return Session{}, fmt.Errorf("%w: missing schema_version (pre-2.0 sessions are unsupported)", ErrSessionIncompatible)
 	case s.SchemaVersion > SessionSchemaVersion:
 		return Session{}, fmt.Errorf("%w: schema_version %d (want <= %d)", ErrSessionIncompatible, s.SchemaVersion, SessionSchemaVersion)
 	case s.SchemaVersion < 0:
 		return Session{}, fmt.Errorf("%w: negative schema_version", ErrSessionCorrupt)
-	case s.SchemaVersion == 0:
-		s.SchemaVersion = SessionSchemaVersion
 	}
 	return s, nil
 }

@@ -69,101 +69,6 @@ type Config struct {
 	// Secrets 是密钥 provider/引用解析与可选信封加密配置（#429）；默认零值不改变行为。
 	Secrets    secret.Config `yaml:"secrets"`
 	secretMeta *secretMeta   `yaml:"-"`
-	// deprecations 记录本次加载命中的兼容别名/旧字段，供 --check/doctor/启动日志
-	// 各输出一次告警；不参与 YAML/JSON 序列化与配置比较。
-	deprecations []ConfigDeprecation `yaml:"-"`
-}
-
-// ConfigDeprecation 描述一个已弃用但仍被接受的配置键及其移除窗口。
-//
-// 只包含路径与说明，不包含配置值；打印到任何输出前仍需经过秘密脱敏。
-type ConfigDeprecation struct {
-	Code    string `json:"code"`
-	Path    string `json:"path"`
-	Message string `json:"message"`
-	Removal string `json:"removal"`
-}
-
-const (
-	// DeprecatedPluginsLangRemoval 是 plugins.lang 别名的最早移除版本。
-	DeprecatedPluginsLangRemoval = "remilia v2.9.0"
-	// DeprecatedAdminTokenRemoval 是 admin.token 单 token 字段的最早移除版本。
-	DeprecatedAdminTokenRemoval = "remilia v2.9.0"
-)
-
-// detectDeprecationWarnings 在归一化别名之前记录本次配置命中的旧键。
-func (c *Config) detectDeprecationWarnings() {
-	if c == nil {
-		return
-	}
-	if _, ok := c.Plugins["lang"]; ok {
-		c.recordDeprecation(ConfigDeprecation{
-			Code:    "plugins.lang",
-			Path:    "plugins.lang",
-			Message: "plugins.lang is a legacy alias for plugins.i18n; rename it to plugins.i18n",
-			Removal: DeprecatedPluginsLangRemoval,
-		})
-	}
-	if strings.TrimSpace(c.Admin.Token) != "" {
-		c.recordDeprecation(ConfigDeprecation{
-			Code:    "admin.token",
-			Path:    "admin.token",
-			Message: "admin.token is a legacy single-token field (owner rule name \"admin\"); migrate to admin.tokens with explicit name and role",
-			Removal: DeprecatedAdminTokenRemoval,
-		})
-	}
-}
-
-func (c *Config) recordDeprecation(warning ConfigDeprecation) {
-	if c == nil || warning.Code == "" {
-		return
-	}
-	for _, existing := range c.deprecations {
-		if existing.Code == warning.Code {
-			return
-		}
-	}
-	c.deprecations = append(c.deprecations, warning)
-}
-
-// DeprecationWarnings 返回本次配置命中的弃用告警副本（按检测顺序）。
-func (c *Config) DeprecationWarnings() []ConfigDeprecation {
-	if c == nil || len(c.deprecations) == 0 {
-		return nil
-	}
-	return append([]ConfigDeprecation(nil), c.deprecations...)
-}
-
-// DeprecationWarningLines 把弃用告警格式化为稳定、可读的单行文本。
-func (c *Config) DeprecationWarningLines() []string {
-	warnings := c.DeprecationWarnings()
-	out := make([]string, 0, len(warnings))
-	for _, warning := range warnings {
-		out = append(out, fmt.Sprintf("config: deprecated %s: %s (removal planned: %s)", warning.Path, warning.Message, warning.Removal))
-	}
-	return out
-}
-
-// LogDeprecationWarnings 每条弃用告警输出一次 warning 日志；logger 为 nil 时用默认日志器。
-func (c *Config) LogDeprecationWarnings(logger *slog.Logger) {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	for _, line := range c.DeprecationWarningLines() {
-		logger.Warn(line)
-	}
-}
-
-// WriteDeprecationWarnings 把每条弃用告警作为一行 `[warn] ...` 写入 w。
-func WriteDeprecationWarnings(w io.Writer, cfg *Config) int {
-	if w == nil || cfg == nil {
-		return 0
-	}
-	lines := cfg.DeprecationWarningLines()
-	for _, line := range lines {
-		fmt.Fprintf(w, "[warn] %s\n", line)
-	}
-	return len(lines)
 }
 
 // ExternalPluginConfig 是一个外部 WASM 插件的配置项。
@@ -281,7 +186,7 @@ type PProfConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// Listen 为空时复用 admin.listen；非空时启动独立 listener。
 	Listen string `yaml:"listen"`
-	// Token 为空时复用 admin.token；非回环监听必须能取到 token。
+	// Token 为空时复用首条 admin.tokens owner 规则；非回环监听必须能取到 token。
 	Token string `yaml:"token"`
 }
 
@@ -469,9 +374,7 @@ type IdentityConfig struct {
 // AdminConfig 是 admin API/metrics 配置。
 type AdminConfig struct {
 	Listen string `yaml:"listen"`
-	Token  string `yaml:"token"`
-	// Tokens 是额外的命名 token 规则（#187）；Token 仍等价于 Name="admin" 的
-	// owner 规则，单 token 配置保持向后兼容。
+	// Tokens 是命名 token 规则（#187）；每条规则必须显式提供 name/role。
 	Tokens []AdminTokenConfig `yaml:"tokens"`
 	// AuditPath 是写操作审计 JSONL 路径；admin.listen 非空时默认
 	// data/admin-audit.jsonl。
@@ -540,7 +443,7 @@ type AdminTokenConfig struct {
 	Role  string `yaml:"role"` // viewer（默认）| operator | owner
 }
 
-// AdminTokenRules 把配置转换为 control.TokenRule 并校验（含旧 Token 兼容规则）。
+// AdminTokenRules 把配置转换为 control.TokenRule 并校验。
 func (c *Config) AdminTokenRules() ([]control.TokenRule, error) {
 	rules := make([]control.TokenRule, 0, len(c.Admin.Tokens))
 	for i, item := range c.Admin.Tokens {
@@ -550,7 +453,7 @@ func (c *Config) AdminTokenRules() ([]control.TokenRule, error) {
 		}
 		rules = append(rules, control.TokenRule{Name: item.Name, Token: item.Token, Role: role})
 	}
-	normalized, err := control.NormalizeTokenRules(c.Admin.Token, rules)
+	normalized, err := control.NormalizeTokenRules(rules)
 	if err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
@@ -559,34 +462,25 @@ func (c *Config) AdminTokenRules() ([]control.TokenRule, error) {
 
 // AdminPrimaryToken 返回可复用于 pprof 等旁路监听的 token。
 //
-// 优先旧 admin.token；否则取第一条 owner 规则。没有 owner token 时返回空，
-// 旁路监听必须显式配置自己的 token。
+// 取第一条 owner 规则。没有 owner token 时返回空，旁路监听必须显式配置
+// 自己的 token。
 func (c *Config) AdminPrimaryToken() string {
-	if c.Admin.Token != "" {
-		return c.Admin.Token
-	}
 	return c.firstToken(func(role control.Role) bool { return role == control.RoleOwner })
 }
 
 // AdminOperatorToken 返回本机 CLI（如 remilia drain）可用的第一条 token。
 //
-// 优先旧 admin.token；否则取第一条 operator/owner 规则。没有合适 token 时
-// 返回空，CLI 必须显式传 --token。
+// 取第一条 operator/owner 规则。没有合适 token 时返回空，CLI 必须显式传
+// --token。
 func (c *Config) AdminOperatorToken() string {
-	if c.Admin.Token != "" {
-		return c.Admin.Token
-	}
 	return c.firstToken(func(role control.Role) bool { return role.Allows(control.RoleOperator) })
 }
 
 // AdminViewerToken 返回本机只读 CLI（如 remilia top）可用的最小权限 token。
 //
-// 优先旧 admin.token；否则取第一条 viewer/operator/owner 规则（按配置顺序，
-// viewer 通常排在最前）。没有合适 token 时返回空，CLI 必须显式传 --token。
+// 取第一条 viewer/operator/owner 规则（按配置顺序，viewer 通常排在最前）。
+// 没有合适 token 时返回空，CLI 必须显式传 --token。
 func (c *Config) AdminViewerToken() string {
-	if c.Admin.Token != "" {
-		return c.Admin.Token
-	}
 	return c.firstToken(func(role control.Role) bool { return role.Allows(control.RoleViewer) })
 }
 
@@ -1716,9 +1610,6 @@ func (c *Config) applyDefaults() {
 			c.Identity.Addr = c.HA.Lease.Addr
 		}
 	}
-	// #285：config.example.yaml 历史上写的是 plugins.lang，而 manifest 名为 i18n；
-	// 这里把旧配置名归一化，避免 operators 的 enabled:false 静默失效。
-	c.normalizePluginNames()
 	if c.Observability.Tracing.ServiceName == "" {
 		c.Observability.Tracing.ServiceName = "remilia"
 	}
@@ -1751,45 +1642,18 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// PluginAliases 把历史配置名映射到插件 manifest 名（#285）。
-var PluginAliases = map[string]string{
-	"lang": "i18n",
-}
-
-// normalizePluginNames 合并别名配置；显式的 manifest 名优先于别名。
-func (c *Config) normalizePluginNames() {
-	for alias, target := range PluginAliases {
-		raw, ok := c.Plugins[alias]
-		if !ok {
-			continue
-		}
-		merged := c.Plugins[target]
-		if merged == nil {
-			merged = make(map[string]any, len(raw))
-		}
-		for key, value := range raw {
-			if _, exists := merged[key]; !exists {
-				merged[key] = value
-			}
-		}
-		c.Plugins[target] = merged
-		delete(c.Plugins, alias)
-	}
-}
-
 // ValidatePluginNames 校验 plugins.* 都有对应的已注册 manifest（#285）。
 // 未知插件名必须让 --check 失败，而不是在启动时静默忽略。
 func (c *Config) ValidatePluginNames(known []string) error {
-	set := make(map[string]struct{}, len(known)+len(PluginAliases))
+	set := make(map[string]struct{}, len(known))
 	for _, name := range known {
 		set[name] = struct{}{}
 	}
 	for name := range c.Plugins {
-		target := name
-		if alias, ok := PluginAliases[name]; ok {
-			target = alias
+		if name == "lang" {
+			return errors.New("config: plugins.lang was removed before v2.0; use plugins.i18n")
 		}
-		if _, ok := set[target]; !ok {
+		if _, ok := set[name]; !ok {
 			return fmt.Errorf("config: plugins.%s has no registered plugin manifest", name)
 		}
 	}
@@ -1799,6 +1663,9 @@ func (c *Config) ValidatePluginNames(known []string) error {
 func (c *Config) validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("config: unsupported version %d", c.Version)
+	}
+	if _, ok := c.Plugins["lang"]; ok {
+		return errors.New("config: plugins.lang was removed before v2.0; use plugins.i18n")
 	}
 	if _, err := c.Scheduler.Settings(); err != nil {
 		return err
@@ -2156,17 +2023,17 @@ func parseReplayTime(raw string, endOfDay bool) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid time %q (want RFC3339 or YYYY-MM-DD)", raw)
 }
 
-// validateAdmin 校验 admin.token/tokens、审计与幂等配置（#187）。
+// validateAdmin 校验 admin.tokens、审计与幂等配置（#187）。
 //
 // 与 control.New 使用同一套 token 规则校验；public 监听必须至少配置一个 token，
-// 回环监听允许省略 token（沿用旧的本地免鉴权模式）。
+// 回环监听允许省略 token（本地免鉴权模式）。
 func (c *Config) validateAdmin() error {
 	rules, err := c.AdminTokenRules()
 	if err != nil {
 		return err
 	}
-	if (c.Admin.Token != "" || len(c.Admin.Tokens) > 0) && c.Admin.Listen == "" {
-		return errors.New("config: admin.token/admin.tokens require admin.listen")
+	if len(c.Admin.Tokens) > 0 && c.Admin.Listen == "" {
+		return errors.New("config: admin.tokens require admin.listen")
 	}
 	if c.Admin.Listen == "" {
 		if c.Admin.AuditPath != "" || c.Admin.IdempotencyPath != "" || c.Admin.IdempotencyTTL != "" {
@@ -2175,7 +2042,7 @@ func (c *Config) validateAdmin() error {
 		return nil
 	}
 	if len(rules) == 0 && !control.IsLoopbackListen(c.Admin.Listen) {
-		return fmt.Errorf("config: admin.token or admin.tokens is required when admin.listen %q is not loopback", c.Admin.Listen)
+		return fmt.Errorf("config: admin.tokens is required when admin.listen %q is not loopback", c.Admin.Listen)
 	}
 	if c.Admin.IdempotencyTTL != "" {
 		ttl, err := time.ParseDuration(c.Admin.IdempotencyTTL)

@@ -315,7 +315,7 @@ func schedulerClaimKey(name string, occurrence time.Time) string {
 	return "claim/" + name + "/" + strconv.FormatInt(occurrence.UTC().UnixNano(), 10)
 }
 
-// ErrRecordIncompatible 表示 scheduler 持久化记录 schema 版本高于当前支持版本。
+// ErrRecordIncompatible 表示 scheduler 持久化记录 schema 版本缺失或不兼容。
 var ErrRecordIncompatible = errors.New("scheduler: persisted job schema incompatible")
 
 // ErrRecordCorrupt 表示 scheduler 持久化记录 JSON 损坏。
@@ -328,8 +328,8 @@ func (s *Scheduler) decodeJobRecord(raw []byte) (persistedSchedulerJob, error) {
 	}
 	if rec.SchemaVersion != schedulerSchemaVersion {
 		if rec.SchemaVersion == 0 {
-			// legacy 记录缺少 schema_version：读取时升级，后续写回当前版本。
-			rec.SchemaVersion = schedulerSchemaVersion
+			return persistedSchedulerJob{}, fmt.Errorf("%w: missing schema_version (pre-2.0 scheduler records are unsupported)",
+				ErrRecordIncompatible)
 		} else if rec.SchemaVersion > schedulerSchemaVersion {
 			return persistedSchedulerJob{}, fmt.Errorf("%w: unsupported job schema version %d (want <= %d)",
 				ErrRecordIncompatible, rec.SchemaVersion, schedulerSchemaVersion)

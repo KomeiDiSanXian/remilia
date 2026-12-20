@@ -143,7 +143,7 @@ func TestKnowledgeBaseCorruptStoredDataAndStoreErrors(t *testing.T) {
 	if err := base.Put(ctx, "kb", "doc:corrupt", []byte("{not-json")); err != nil {
 		t.Fatalf("Put corrupt: %v", err)
 	}
-	noID := Document{ID: "", Title: "fallback", Text: "beta text"}
+	noID := Document{ID: "", Title: "fallback", Text: "beta text", SchemaVersion: 1}
 	raw, err := jsonx.Marshal(noID)
 	if err != nil {
 		t.Fatalf("marshal fallback: %v", err)

@@ -38,25 +38,39 @@ func TestMigrateSchemaLegacyAcceptedFutureCorruptPreserveDestination649(t *testi
 	ctx := context.Background()
 	src := state.NewMemory()
 	dst := state.NewMemory()
-	legacyFSM := []byte(`{"machine":"signup","state":"name"}`)
-	legacySession := []byte(`{"chat_id":"g","entries":[]}`)
-	if err := src.Put(ctx, "default/onebot/10001/fsm", "signup/g/u", legacyFSM); err != nil {
+	validFSM := []byte(`{"schema_version":1,"machine":"signup","state":"name"}`)
+	validSession := []byte(`{"schema_version":1,"chat_id":"g","entries":[]}`)
+	if err := src.Put(ctx, "default/onebot/10001/fsm", "signup/g/u", validFSM); err != nil {
 		t.Fatal(err)
 	}
-	if err := src.Put(ctx, "default/onebot/10001/ai.session", "chat:g", legacySession); err != nil {
+	if err := src.Put(ctx, "default/onebot/10001/ai.session", "chat:g", validSession); err != nil {
+		t.Fatal(err)
+	}
+	// #679：缺失 schema_version 的预发布记录不再接受，目标保持不变。
+	missing := []byte(`{"machine":"signup","state":"name"}`)
+	if err := src.Put(ctx, "default/onebot/10001/fsm", "signup/missing", missing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(ctx, src, dst, Options{}); !errors.Is(err, schema.ErrMissingSchemaVersion) {
+		t.Fatalf("migrate missing schema err = %v, want schema.ErrMissingSchemaVersion", err)
+	}
+	if len(snapshotMap649(t, dst)) != 0 {
+		t.Fatalf("destination written after missing schema refusal: %+v", snapshotMap649(t, dst))
+	}
+	if err := src.Delete(ctx, "default/onebot/10001/fsm", "signup/missing"); err != nil {
 		t.Fatal(err)
 	}
 	result, err := Run(ctx, src, dst, Options{})
 	if err != nil {
-		t.Fatalf("migrate legacy records: %v", err)
+		t.Fatalf("migrate current records: %v", err)
 	}
 	if result.RecordsWritten != 2 || !result.Verified {
 		t.Fatalf("migrate result = %+v, want 2 written verified", result)
 	}
 	// 历史记录原始字节不变（读取方负责迁移）。
 	after := snapshotMap649(t, dst)
-	if after["default/onebot/10001/fsm\x00signup/g/u"] != string(legacyFSM) ||
-		after["default/onebot/10001/ai.session\x00chat:g"] != string(legacySession) {
+	if after["default/onebot/10001/fsm\x00signup/g/u"] != string(validFSM) ||
+		after["default/onebot/10001/ai.session\x00chat:g"] != string(validSession) {
 		t.Fatalf("migrated destination = %+v", after)
 	}
 	if err := dst.Put(ctx, "default/onebot/10001/state", "marker", []byte("keep")); err != nil {

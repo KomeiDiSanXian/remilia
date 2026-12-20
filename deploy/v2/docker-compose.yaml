@@ -3,7 +3,7 @@
 # 用法：
 #   mkdir -p deploy/v2/config
 #   cp config.example.yaml deploy/v2/config/config.v2.yaml
-#   # 按 README 将容器内监听地址改为 0.0.0.0 并配置 admin.token/admin.tokens
+#   # 按 README 将容器内监听地址改为 0.0.0.0 并配置 admin.tokens 命名规则
 #   cp .env.example .env    # 可选：填写 TELEGRAM_BOT_TOKEN / ONEBOT_SECRET 等
 #   docker compose -f deploy/v2/docker-compose.yaml up -d
 #
@@ -35,7 +35,7 @@ services:
       # 容器内 onebot.listen 必须是 0.0.0.0:8080，宿主机才能访问。
       - "8080:8080"
       # admin API/metrics：默认只发布到宿主回环；容器内 admin.listen 需为
-      # 0.0.0.0:8090 并配置非空 admin.token/admin.tokens，健康检查与远程访问才可达。
+      # 0.0.0.0:8090 并配置非空 admin.tokens，健康检查与远程访问才可达。
       - "127.0.0.1:8090:8090"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]

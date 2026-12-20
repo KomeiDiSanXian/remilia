@@ -57,9 +57,6 @@ var LoadConfig = app.LoadConfig
 // 配置监听器使用它实现“先校验后应用”；与 LoadConfig 共用同一条路径。
 var ParseConfig = app.ParseConfig
 
-// pluginAliases 保留 master 配置名回归测试使用的包内视图（#285）。
-var pluginAliases = app.PluginAliases
-
 // duration 解析时长字符串；非法值返回 0（配置校验已提前拦截）。
 func duration(s string) time.Duration {
 	return app.Duration(s)

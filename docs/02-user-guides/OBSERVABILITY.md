@@ -33,7 +33,7 @@ observability:
   pprof:
     enabled: true
     listen: ""                # 空值复用 admin.listen
-    token: ""                 # 空值复用 admin.token 或首条 owner token
+    token: ""                 # 空值复用首条 admin.tokens owner 规则
   coredump:
     enabled: false
     dir: ""                   # 空值默认 data/coredump
@@ -49,7 +49,7 @@ observability:
 | `observability.tracing.headers` | — | 透传给 OTLP 请求，适合租户/认证头 |
 | `observability.pprof.enabled` | — | 默认 `false`，关闭时 `/debug/pprof/` 返回 404 |
 | `observability.pprof.listen` | 启用且无 admin 时 | 空值复用 `admin.listen`；非空时启用独立 listener |
-| `observability.pprof.token` | 非回环监听时 | 空值复用 `admin.token` 或首条 owner token；都为空且监听非回环时启动失败 |
+| `observability.pprof.token` | 非回环监听时 | 空值复用首条 `admin.tokens` owner 规则；都为空且监听非回环时启动失败 |
 | `observability.coredump.enabled` | — | 默认 `false`；仅排障时临时开启 |
 | `observability.coredump.dir` | — | 空值默认 `data/coredump` |
 
@@ -88,10 +88,10 @@ spool.append            runtime.runSource（接收 -> spool 持久化）
 
 - **默认关闭**。关闭时 admin mux 不注册 `/debug/pprof/`，独立 listener 也不会启动。
 - 挂载到 admin listener 时复用 admin 的认证规则，并要求 **owner** 角色：
-  `admin.token` 非空时要求 `Authorization: Bearer <token>`；未配置 token 时只允许
+  配置 `admin.tokens` 时要求 `Authorization: Bearer <token>`；未配置 token 时只允许
   回环监听。viewer/operator token 访问 `/debug/pprof/` 会得到 403。
 - 独立 listener（`observability.pprof.listen` 非空且不等于 `admin.listen`）使用
-  `observability.pprof.token`，为空时回退 `admin.token` 或首条 owner token；
+  `observability.pprof.token`，为空时回退首条 `admin.tokens` owner 规则；
   两者都为空时拒绝启动。
 - 不要把 pprof 暴露到公网。生产环境推荐 `127.0.0.1` + SSH 端口转发或内网 sidecar。
 
@@ -144,7 +144,7 @@ go vet ./...
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 启动报 `tracing.endpoint is required` | `enabled: true` 但未填 endpoint | 补 endpoint 或关闭 tracing |
-| 启动报 `pprof requires a token` | pprof 监听非回环且没有 token | 配 `observability.pprof.token`、`admin.token` 或一条 owner token |
+| 启动报 `pprof requires a token` | pprof 监听非回环且没有 token | 配 `observability.pprof.token` 或一条 `admin.tokens` owner 规则 |
 | `/debug/pprof/` 404 | pprof 未启用 | 设置 `observability.pprof.enabled: true` 并重启 |
 | `/debug/pprof/` 401 | token 校验失败 | 使用 admin/pprof token 的 Bearer 头 |
 | collector 没数据 | 采样为 0、endpoint/header 错误或网络不可达 | 检查 `sample_ratio`、collector 日志与 exporter 超时 |

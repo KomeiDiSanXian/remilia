@@ -577,21 +577,13 @@ func (s *Server) pluginHandler(action PluginAction) http.HandlerFunc {
 	}
 }
 
-// accountFromPath 解析两种路径形态：
-//   - 规范形态：/api/v1/.../{tenant}/{platform}/{account}/...；
-//   - v1 兼容形态：/api/v1/.../{account}/...，account 为 URL 转义后的三段 key。
+// accountFromPath 解析规范路径形态 /api/v1/.../{tenant}/{platform}/{account}/...。
 func accountFromPath(r *http.Request) identity.AccountRef {
-	account := identity.AccountRef{
+	return identity.AccountRef{
 		Tenant:   r.PathValue("tenant"),
 		Platform: r.PathValue("platform"),
 		Account:  r.PathValue("account"),
 	}
-	if account.Tenant == "" && account.Platform == "" {
-		if parsed, err := identity.ParseKey(account.Account); err == nil {
-			return parsed
-		}
-	}
-	return account
 }
 
 // fsmCancelHandler 处理 POST /api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel。
@@ -631,10 +623,7 @@ func (s *Server) fsmCancelHandler(w http.ResponseWriter, r *http.Request) {
 
 // jobHandler 处理 POST /api/v1/jobs/{rest...}，其中 rest 的最后一段是 run 或 cancel。
 //
-// rest 支持两种账号形态：
-//   - 规范形态：tenant/platform/account/<job...>/run；
-//   - v1 兼容形态：<account 转义段>/<job...>/run（PathValue 会先解码，因此看起来
-//     与规范形态相同）。
+// rest 使用规范账号形态 tenant/platform/account/<job...>/run。
 func (s *Server) jobHandler(w http.ResponseWriter, r *http.Request) {
 	account, job, actionRaw := parseJobPath(r.PathValue("rest"))
 	action := JobAction(actionRaw)
@@ -668,10 +657,7 @@ func (s *Server) jobHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// parseJobPath 从 rest 中解析账号、任务名与动作。
-//
-// 先按规范形态取前三段作为账号；再尝试把第一段当作完整账号 key（v1 兼容形态）。
-// 账号 key 在 PathValue 中已解码，所以转义形态最终也会走规范分支。
+// parseJobPath 从 rest 中解析规范三段账号、任务名与动作。
 func parseJobPath(raw string) (identity.AccountRef, string, string) {
 	raw = strings.Trim(raw, "/")
 	index := strings.LastIndex(raw, "/")
@@ -683,11 +669,6 @@ func parseJobPath(raw string) (identity.AccountRef, string, string) {
 	if len(parts) >= 4 {
 		if account, err := identity.ParseKey(strings.Join(parts[:3], "/")); err == nil {
 			return account, strings.Join(parts[3:], "/"), action
-		}
-	}
-	if len(parts) >= 2 {
-		if account, err := identity.ParseKey(parts[0]); err == nil {
-			return account, strings.Join(parts[1:], "/"), action
 		}
 	}
 	return identity.AccountRef{}, "", action

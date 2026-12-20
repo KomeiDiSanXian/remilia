@@ -34,9 +34,9 @@ const (
 	frameEffect uint16 = 1
 	frameCommit uint16 = 2
 
-	// 旧版 commit 帧只有 seq；新帧额外带提交时间（毫秒），用于按保留窗口压缩日志（#228）。
-	legacyCommitPayload = 8
-	commitPayload       = 16
+	// commit 帧包含 seq（8 字节）与提交时间（毫秒，8 字节），用于按保留窗口压缩日志（#228）。
+	// 预发布 8 字节 commit 帧（无时间戳）在 v2.0 前已移除支持，按损坏帧恢复（#679）。
+	commitPayload = 16
 
 	// defaultDoneRetention 与 gateway 的 24h 发送去重窗口一致（#228）。
 	defaultDoneRetention = 24 * time.Hour
@@ -337,8 +337,7 @@ func (o *Outbox) load() error {
 		key := dedupKey(e)
 		if at, ok := commits[seq]; ok {
 			expires := at.Add(o.cfg.DoneRetention)
-			// 旧版 commit 帧没有时间戳，无法判断保留窗口，压缩时直接丢弃（#228）。
-			if at.IsZero() || !expires.After(now) || key == "" || payloads[seq] == nil {
+			if !expires.After(now) || key == "" || payloads[seq] == nil {
 				continue
 			}
 			o.done[key] = expires
@@ -478,13 +477,11 @@ func decodeFrame(typ uint16, payload []byte) (logFrame, bool) {
 			return logFrame{}, false
 		}
 	case frameCommit:
-		if len(payload) != legacyCommitPayload && len(payload) != commitPayload {
+		if len(payload) != commitPayload {
 			return logFrame{}, false
 		}
 		fr.seq = binary.BigEndian.Uint64(payload[:8])
-		if len(payload) == commitPayload {
-			fr.commitAt = time.UnixMilli(int64(binary.BigEndian.Uint64(payload[8:16])))
-		}
+		fr.commitAt = time.UnixMilli(int64(binary.BigEndian.Uint64(payload[8:16])))
 	default:
 		return logFrame{}, false
 	}

@@ -162,7 +162,7 @@ egress:
 | admin 审计 | `admin.audit_path` + `encrypt_audit` | 启动时用 `control.OpenEncryptedFileAuditLog(path, keyring, "audit")` 逐行加密；历史明文行仍可查询；`control.MigrateFileAuditLog` 可将历史明文/旧 key 行原子迁移到 active key（重复执行幂等，active 行字节不变）；`MigrateFileAuditLogWithOptions` 支持 dry-run 统计，`VerifyMigratedFileAuditLog` 用 active-only keyring 验证。加密行按 JSON 顶层结构（`remilia_encrypted` 整数 schema + `sealed`）识别，不因明文字段含同名子串误判；明文审计文件中的伪加密/损坏行按损坏行跳过并记录日志，加密审计模式下 authentic 密文包装的解密/密钥错误保持类型化错误（#564） |
 | 备份记录 | `encrypt_backups` | 生产备份/恢复统一走 `backup` 包的 `.rbk` 归档（`backup.EncodeStateRecords`/`backup.ReencryptFile`），按 `backup:<account>` scope 记录级加密，跨账号 scope 恢复失败；未加密 `schema=0` 备份按 legacy 策略读取。`secret/backup` 旧 JSONL 记录格式仅保留给 `cmd/remilia/state_reencrypt.go --backup` 的旧备份重加密/迁移路径（无生产备份创建入口）；已移除 dead `app.CreateStateBackup/RestoreStateBackup` 与 `secret/backup.Snapshot/Restore`（#653） |
 | 插件状态 | 继承 `pctx.State`（账号状态已包装） | 插件无需改动；UUID/状态读写语义保持不变 |
-| 媒体缓存 | `media.encryption` / `media.encrypt_key`（#583） | 独立 keyring 与 `RMEDIAC1`/`RMEDIAC2` 格式：local/object 对象按头部 key id 解密，`remilia media rekey` 迁移旧 key/明文对象；doctor/metrics 报告 `old_key_objects`，详见 [MEDIA_CACHE.md](MEDIA_CACHE.md) 第 7 节 |
+| 媒体缓存 | `media.encryption` / `media.encrypt_key`（#583/#679） | 独立 keyring 与 `RMEDIAC2` 新格式；`encrypt_key`/`RMEDIAC1` 仅作预发布缓存显式迁移输入，由 `remilia media rekey` 迁移旧 key/明文对象并移除 `encrypt_key`；doctor/metrics 报告 `old_key_objects`，详见 [MEDIA_CACHE.md](MEDIA_CACHE.md) 第 7 节与 [预发布兼容性策略](../v2/pre-release-compatibility.md) |
 
 `state/encrypted` 语义：
 
@@ -266,9 +266,9 @@ remilia doctor --config config.v2.yaml --offline
 
 - **Public API**：仅新增 `secret`、`secret/envelope`、`secret/backup`（旧格式迁移/重加密，保留给 state reencrypt）、`state/encrypted` 与
   `internal/app` 的 `ParseOptions`/`ParseConfigWithOptions`/`LoadConfigForDoctor` 等；既有
-  `ParseConfig`/`LoadConfig` 签名与行为保持兼容。`plugins.lang`/`admin.token` 兼容别名会
-  在 `--check`/doctor/启动/热加载告警一次，最早 `remilia v2.9.0` 移除（见
-  [v2 兼容性矩阵](../v2/compatibility.md)）。
+  `ParseConfig`/`LoadConfig` 签名与行为保持兼容。预发布配置别名 `plugins.lang`/`admin.token`
+  已在 v2.0 前移除（分别改用 `plugins.i18n` / `admin.tokens`），不再输出弃用告警；数据格式边界见
+  [v2 预发布兼容性策略](../v2/pre-release-compatibility.md) 与 [v2 兼容性矩阵](../v2/compatibility.md)。
 - **Config Schema**：新增顶层 `secrets`（仅增不改）、`plugins.updater.api_token`；现有明文/
   `${ENV}` 配置继续有效。字符串值若以 `secret:` 开头会被视为引用（语法保留）。
 - **Event/Effect Wire**：不变；密钥值不会写入事件/effect 字段或 egress envelope。

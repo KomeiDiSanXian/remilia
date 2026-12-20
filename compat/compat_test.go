@@ -159,9 +159,12 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 
-	// AI 会话：legacy 0 读取并写回迁移到 1；future 99 typed 拒绝且保留字节。
+	// #679：v2.0 前缺失 schema_version（schema 0）的记录不再兼容；必须 typed
+	// 拒绝并保留原字节。future 99 同样 fail closed。
+
+	// AI 会话：缺失 schema_version 拒绝；future 99 拒绝且保留字节。
 	sessionStore := state.NewMemory()
-	legacySession := goldenBytes(t, "ai_session_legacy_v0.json")
+	legacySession := []byte(`{"chat_id":"legacy","revision":1,"created_at":"2026-12-19T09:00:00Z","updated_at":"2026-12-19T09:00:00Z","entries":[{"id":"u1","role":"user","content":"old"}]}`)
 	if err := sessionStore.Put(ctx, builtinai.SessionNamespace, "chat:legacy", legacySession); err != nil {
 		t.Fatal(err)
 	}
@@ -169,26 +172,15 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := sessions.Load(ctx, "legacy")
-	if err != nil || loaded.SchemaVersion != builtinai.SessionSchemaVersion || len(loaded.Entries) != 1 || loaded.Entries[0].Content != "old" {
-		t.Fatalf("legacy AI session load = (%+v, %v)", loaded, err)
+	if _, err := sessions.Load(ctx, "legacy"); !errors.Is(err, builtinai.ErrSessionIncompatible) {
+		t.Fatalf("schema-0 AI session load err = %v, want ErrSessionIncompatible", err)
 	}
-	appended, added, err := sessions.Append(ctx, "legacy", builtinai.SessionEntry{ID: "u2", Role: string(coreai.RoleUser), Content: "new"})
-	if err != nil || !added || appended.SchemaVersion != builtinai.SessionSchemaVersion || len(appended.Entries) != 2 {
-		t.Fatalf("legacy AI session migrate append = (%+v, added=%v, err=%v)", appended, added, err)
+	if raw, _ := sessionStore.Get(ctx, builtinai.SessionNamespace, "chat:legacy"); !bytes.Equal(raw, legacySession) {
+		t.Fatalf("schema-0 AI session bytes changed: %q", raw)
 	}
-	migratedRaw, err := sessionStore.Get(ctx, builtinai.SessionNamespace, "chat:legacy")
-	if err != nil {
-		t.Fatal(err)
+	if _, added, err := sessions.Append(ctx, "legacy", builtinai.SessionEntry{ID: "u2", Role: string(coreai.RoleUser), Content: "new"}); !errors.Is(err, builtinai.ErrSessionIncompatible) || added {
+		t.Fatalf("schema-0 AI session append = (added=%v, err=%v), want ErrSessionIncompatible", added, err)
 	}
-	var migrated struct {
-		SchemaVersion int                      `json:"schema_version"`
-		Entries       []builtinai.SessionEntry `json:"entries"`
-	}
-	if err := jsonx.Unmarshal(migratedRaw, &migrated); err != nil || migrated.SchemaVersion != builtinai.SessionSchemaVersion || len(migrated.Entries) != 2 {
-		t.Fatalf("migrated AI session bytes = (%s, %+v, %v)", migratedRaw, migrated, err)
-	}
-
 	futureSessionStore := state.NewMemory()
 	futureSession := goldenBytes(t, "ai_session_future_v99.json")
 	if err := futureSessionStore.Put(ctx, builtinai.SessionNamespace, "chat:future", futureSession); err != nil {
@@ -205,22 +197,28 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 		t.Fatalf("future AI session bytes changed: %q", raw)
 	}
 
-	// AI 知识库：legacy 0 可读（保留 legacy schema=0，#556），写入/MigrateScopes
-	// 升级为当前版本；future 99 typed 拒绝且保留字节（#649/#652）。
+	// AI 知识库：缺失 schema_version 拒绝；missing-scope v1 可显式迁移；
+	// future 99 拒绝且保留字节（#649/#652/#679）。
 	kbStore := state.NewMemory()
-	legacyKB := goldenBytes(t, "ai_knowledge_legacy_v0.json")
-	if err := kbStore.Put(ctx, coreai.DefaultKnowledgeNamespace, "doc:legacy", legacyKB); err != nil {
+	kb := coreai.NewKnowledgeBase(kbStore, "")
+	schema0KB := []byte(`{"id":"legacy0","title":"old","text":"legacy body","updated_at":"2026-12-19T00:00:00Z"}`)
+	if err := kbStore.Put(ctx, coreai.DefaultKnowledgeNamespace, "doc:legacy0", schema0KB); err != nil {
 		t.Fatal(err)
 	}
-	kb := coreai.NewKnowledgeBase(kbStore, "")
-	doc, err := kb.Get(ctx, "legacy")
-	if err != nil || doc.SchemaVersion != 0 || doc.Text != "legacy body" {
-		t.Fatalf("legacy KB document = (%+v, %v)", doc, err)
+	if _, err := kb.Get(ctx, "legacy0"); !errors.Is(err, coreai.ErrDocumentIncompatible) {
+		t.Fatalf("schema-0 KB document err = %v, want ErrDocumentIncompatible", err)
+	}
+	if raw, _ := kbStore.Get(ctx, coreai.DefaultKnowledgeNamespace, "doc:legacy0"); !bytes.Equal(raw, schema0KB) {
+		t.Fatalf("schema-0 KB bytes changed: %q", raw)
+	}
+	v1KB := []byte(`{"schema_version":1,"id":"legacy1","title":"v1","text":"legacy v1 body","updated_at":"2026-12-19T00:00:00Z"}`)
+	if err := kbStore.Put(ctx, coreai.DefaultKnowledgeNamespace, "doc:legacy1", v1KB); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := kb.MigrateScopes(ctx, coreai.ScopeMigrationOptions{}); err != nil {
-		t.Fatalf("migrate legacy KB document: %v", err)
+		t.Fatalf("migrate v1 KB document: %v", err)
 	}
-	migratedKB, err := kb.Get(ctx, "legacy")
+	migratedKB, err := kb.Get(ctx, "legacy1")
 	if err != nil || migratedKB.SchemaVersion != coreai.DocumentSchemaVersion {
 		t.Fatalf("migrated KB document = (%+v, %v)", migratedKB, err)
 	}
@@ -235,10 +233,10 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 		t.Fatalf("future KB bytes changed: %q", raw)
 	}
 
-	// FSM：legacy 0 读取并迁移；future 99 typed 拒绝且保留字节。
+	// FSM：缺失 schema_version 拒绝；future 99 拒绝且保留字节。
 	fsmStore := state.NewMemory()
-	legacyFSM := goldenBytes(t, "fsm_session_legacy_v0.json")
-	if err := fsmStore.Put(ctx, "fsm", "form/g1/u1", legacyFSM); err != nil {
+	schema0FSM := []byte(`{"machine":"form","scope":"user","chat_id":"g1","user_id":"u1","state":"start","generation":1}`)
+	if err := fsmStore.Put(ctx, "fsm", "form/g1/u1", schema0FSM); err != nil {
 		t.Fatal(err)
 	}
 	clock := time.Date(2026, 12, 19, 0, 0, 30, 0, time.UTC)
@@ -248,16 +246,11 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 	}
 	ev := event.Event{Chat: event.Chat{ID: "g1"}, Sender: event.User{ID: "u1"}}
 	ec := engine.NewContext(ctx, ev, nil)
-	session, err := manager.Get(ctx, ec, "form")
-	if err != nil || session.SchemaVersion != fsm.SessionSchemaVersion || session.State != "start" {
-		t.Fatalf("legacy FSM session = (%+v, %v)", session, err)
+	if _, err := manager.Get(ctx, ec, "form"); !errors.Is(err, fsm.ErrSessionIncompatible) {
+		t.Fatalf("schema-0 FSM session err = %v, want ErrSessionIncompatible", err)
 	}
-	if err := manager.Save(ctx, session); err != nil {
-		t.Fatalf("migrate FSM legacy save: %v", err)
-	}
-	migratedFSMRaw, _ := fsmStore.Get(ctx, "fsm", "form/g1/u1")
-	if !bytes.Contains(migratedFSMRaw, []byte(`"schema_version":1`)) {
-		t.Fatalf("migrated FSM bytes = %s, want schema_version 1", migratedFSMRaw)
+	if raw, _ := fsmStore.Get(ctx, "fsm", "form/g1/u1"); !bytes.Equal(raw, schema0FSM) {
+		t.Fatalf("schema-0 FSM bytes changed: %q", raw)
 	}
 	futureFSM := goldenBytes(t, "fsm_session_future_v99.json")
 	if err := fsmStore.Put(ctx, "fsm", "form/g1/u1", futureFSM); err != nil {
@@ -274,18 +267,9 @@ func TestGoldenStateAndMigrationFixtures652(t *testing.T) {
 		t.Fatalf("future FSM bytes changed: %q", raw)
 	}
 
-	// pkgmgr：legacy 0 读取升级为 schema 1；future 99 拒绝。
-	legacyState, err := pkgmgr.ParseState(goldenBytes(t, "pkgmgr_state_legacy_v0.json"))
-	if err != nil || legacyState.Schema != pkgmgr.StateSchema {
-		t.Fatalf("legacy pkgmgr state = (%+v, %v)", legacyState, err)
-	}
-	encoded, err := pkgmgr.MarshalState(legacyState)
-	if err != nil {
-		t.Fatalf("marshal migrated pkgmgr state: %v", err)
-	}
-	migratedState, err := pkgmgr.ParseState(encoded)
-	if err != nil || migratedState.Schema != pkgmgr.StateSchema {
-		t.Fatalf("migrated pkgmgr state = (%s, %+v, %v)", encoded, migratedState, err)
+	// pkgmgr：当前 schema 1 可读；缺失 schema 0 与 future 99 拒绝。
+	if _, err := pkgmgr.ParseState([]byte(`{"schema":0,"plugins":[]}`)); !errors.Is(err, pkgmgr.ErrInvalidConfig) {
+		t.Fatalf("schema-0 pkgmgr state err = %v, want ErrInvalidConfig", err)
 	}
 	v1State, err := pkgmgr.ParseState(goldenBytes(t, "pkgmgr_state_v1.json"))
 	if err != nil || v1State.Schema != pkgmgr.StateSchema {

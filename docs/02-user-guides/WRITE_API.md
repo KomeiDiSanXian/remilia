@@ -23,8 +23,6 @@ v2 的 admin 控制面在只读视图（账号/租约/分片/指标）之外，�
 ```yaml
 admin:
   listen: "127.0.0.1:8090"
-  # 单 token 兼容旧配置：等价于 name=admin、role=owner。
-  token: ""
   tokens:
     - {name: viewer,   token: "viewer-token",   role: viewer}
     - {name: operator, token: "operator-token", role: operator}
@@ -34,10 +32,10 @@ admin:
   idempotency_ttl: 24h                          # 默认值
 ```
 
-- 配置了 `admin.token` 或 `admin.tokens` 时，除 `/healthz`、`/readyz` 外的所有端点
-  都要求 `Authorization: Bearer <token>`。
-- **单 token 配置保持向后兼容**：`admin.token` 被规范化为 `name=admin` 的 owner 规则。
-- 绑定非回环地址时必须至少配置一个 token；只绑定回环且不配 token 时沿用旧的
+- 配置了 `admin.tokens` 时，除 `/healthz`、`/readyz` 外的所有端点
+  都要求 `Authorization: Bearer <token>`。每条规则必须显式提供 `name`/`role`；
+  预发布单 token 字段 `admin.token` 已在 v2.0 前移除（未知字段会被 `--check` 拒绝）。
+- 绑定非回环地址时必须至少配置一条 token 规则；只绑定回环且不配 token 时沿用
   “本地免鉴权”模式，所有请求以 `actor=loopback`、`role=owner` 运行。
 - 管理面不会把配置的 token 写入响应、`/api/v1/logs` 或审计文件。匹配前先做
   SHA-256，再用常量时间比较。
@@ -104,11 +102,8 @@ admin:
 ### 账号 key 与特殊字符
 
 - 账号统一是 `tenant/platform/account` 三段，路径里也保持三段，避免代理重新解码
-  `%2F`（与 #236 drain 的约定一致）。
-- 兼容 v1 风格的单段账号路径：`/api/v1/fsm/{account}/...` 与
-  `/api/v1/jobs/{account}/...`，其中 `{account}` 必须是 URL 转义后的
-  `tenant%2Fplatform%2Faccount`。规范的三段形态仍推荐使用；部分代理会解码 `%2F`，
-  导致单段形态无法路由。
+  `%2F`（与 #236 drain 的约定一致）。预发布 v1 风格的单段转义账号别名已移除（#679），
+  旧路径不再匹配。
 - FSM 的 `{user}` 在 chat-scope 会话没有 user 时写 `-`（空占位符）。
 - 任务名允许包含 `/`（插件通常用 `<plugin>/<job>` 前缀），因此 jobs 端点用尾部
   通配捕获，最后一段作为动作：
@@ -225,7 +220,7 @@ curl -s -X POST -H "Authorization: Bearer $OPERATOR_TOKEN" \
   #430 `resume` 保留 `invalid`/`unknown_account`/`invalid_transition`/`placement_denied`/
   `closed`/`timeout`/`error`，`drain_all` 保留 `closed`/`incomplete`/`partial`/`failure`，
   `placement.rebalance`/`placement.reload` 使用通用结果映射。
-- 写入前会用当前 token 规则表（含已配置的 `admin.token`）对字符串字段做脱敏，
+- 写入前会用当前 `admin.tokens` 规则表对字符串字段做脱敏，
   token 原文不会出现在文件里。审计只记录 token 的 `name`。
 - 审计失败不会改变业务响应，但会写一条 `[audit] append ...` 错误日志，并把该条
   记录退回标准日志，避免完全丢失。
@@ -639,7 +634,7 @@ curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
 ```
 
 `remilia drain`/`resume`/`drain-all` CLI 退出码一致：`0` 成功、`1` 失败/部分失败、
-`2` 用法或配置错误；未传 `--token` 时回退配置中的 `admin.token` 或首条 operator/owner
+`2` 用法或配置错误；未传 `--token` 时回退配置中的首条 `admin.tokens` operator/owner
 命名 token（`remilia top` 回退 viewer 优先）。placement watch 默认关闭；`placement.watch`
 配置、阈值/冷却与恢复流程见 [TOP_TUI.md](../04-operations/TOP_TUI.md) 与
 [DRAIN.md](../04-operations/DRAIN.md)。

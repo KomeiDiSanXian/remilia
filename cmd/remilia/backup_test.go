@@ -33,10 +33,10 @@ func TestRemiliaBackupCreateVerifyRestoreComponentsRoundTrip(t *testing.T) {
 		StateBackend: "file",
 	})
 	seedCLIAccountEntries(t, srcCfgPath, acctA, []cliSeedEntry{
-		{Namespace: "fsm", Key: "machine/chat/user", Value: []byte(`{"machine":"signup","step":2}`), TTL: time.Hour},
+		{Namespace: "fsm", Key: "machine/chat/user", Value: []byte(`{"schema_version":1,"machine":"signup","step":2}`), TTL: time.Hour},
 		{Namespace: "permission", Key: "user:1", Value: []byte(`["owner"]`)},
 		{Namespace: "acl", Key: "user:2", Value: []byte(`{"deny":true}`)},
-		{Namespace: "jobs", Key: "job:1", Value: []byte(`{"state":"pending"}`)},
+		{Namespace: "jobs", Key: "job:1", Value: []byte(`{"schema_version":1,"state":"pending"}`)},
 		{Namespace: "welcome", Key: "global:message", Value: []byte("欢迎")},
 		{Namespace: "wasm/default/onebot/10001/echo/data", Key: "k", Value: []byte("wasm-state")},
 		{Namespace: "misc", Key: "empty", Value: nil},
@@ -116,10 +116,10 @@ func TestRemiliaBackupCreateVerifyRestoreComponentsRoundTrip(t *testing.T) {
 		account, namespace, key, want string
 		empty                         bool
 	}{
-		{acctA, "fsm", "machine/chat/user", `{"machine":"signup","step":2}`, false},
+		{acctA, "fsm", "machine/chat/user", `{"schema_version":1,"machine":"signup","step":2}`, false},
 		{acctA, "permission", "user:1", `["owner"]`, false},
 		{acctA, "acl", "user:2", `{"deny":true}`, false},
-		{acctA, "jobs", "job:1", `{"state":"pending"}`, false},
+		{acctA, "jobs", "job:1", `{"schema_version":1,"state":"pending"}`, false},
 		{acctA, "welcome", "global:message", "欢迎", false},
 		{acctA, "wasm/default/onebot/10001/echo/data", "k", "wasm-state", false},
 		{acctA, "misc", "empty", "", true},

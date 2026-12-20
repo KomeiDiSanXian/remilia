@@ -51,12 +51,9 @@ secrets:
 
 admin:
   listen: "127.0.0.1:8090"   # 置空则关闭 admin API/metrics
-  # 已弃用：admin.token（单 token，等价 owner 规则）；请迁移到 admin.tokens 的显式
-  # {name, role} 规则。仍兼容并在 --check/doctor/启动/热加载各告警一次；
-  # 最早移除窗口 remilia v2.9.0（见 docs/v2/compatibility.md）。
-  token: ""
-  # 命名 token + RBAC（#187）。token 与 tokens 至少配置一个时，所有非健康检查端点
-  # 都要求 Bearer；单 token 配置保持向后兼容（owner）。
+  # 命名 token + RBAC（#187/#679）。配置 admin.tokens 后，所有非健康检查端点都
+  # 要求 Bearer；非回环监听必须至少配置一条规则。预发布单 token 字段 admin.token
+  # 已在 v2.0 前移除（见 docs/v2/pre-release-compatibility.md）。
   # tokens:
   #   - {name: viewer,   token: "viewer-token",   role: viewer}    # GET only
   #   - {name: operator, token: "operator-token", role: operator}  # 插件/FSM/任务/drain
@@ -121,7 +118,7 @@ observability:
   pprof:
     enabled: false           # 默认关闭；/debug/pprof/ 只在显式开启时挂载
     listen: ""               # 空值复用 admin.listen；可指定独立回环端口
-    token: ""                # 空值复用 admin.token 或首条 owner token；非回环监听必须能取到 token
+    token: ""                # 空值复用首条 admin.tokens owner 规则；非回环监听必须能取到 token
   coredump:
     enabled: false           # SIGQUIT/SIGABRT 时写 goroutine/heap dump
     dir: ""                  # 空值默认 data/coredump
@@ -395,7 +392,8 @@ state:
 #   upload_ttl: 24h               # (platform,account,hash)->media_id/URL 上传缓存 TTL
 #                                 # 内容对象被淘汰后，upload_ttl 内仍可直接复用上传结果
 #   gc_interval: 1h               # 后台 GC 周期；0 使用默认 1h
-#   encrypt_key: ""               # 可选历史 AES-GCM 密钥（base64/hex，解码后 16/24/32 字节；RMEDIAC1 兼容）
+#   encrypt_key: ""               # 仅作预发布缓存显式迁移输入（RMEDIAC1，base64/hex，16/24/32 字节）；
+#                                 # 新部署请直接使用 media.encryption；完成后用 remilia media rekey 迁移并移除
 #   # 可选多 key 轮换（#583）：新写入使用 active_key_id 的 RMEDIAC2 头，旧 key 解密历史对象；
 #   # `remilia media rekey` 离线/有界迁移对象，doctor/metrics 报告剩余旧 key 对象数。
 #   encryption:
@@ -758,8 +756,7 @@ plugins:
   #       interval: 5m
   #       initial: false
   # jobs: {}                  # /job list | /job status|run|cancel|history <id>（持久化状态见 docs/04-operations/SCHEDULER.md）
-  # i18n: {}                  # manifest 名为 i18n；已弃用别名 plugins.lang 仍兼容（告警一次，
-  #                            # 最早 remilia v2.9.0 移除，见 docs/v2/compatibility.md）；命令 /lang list | /lang set <locale>
+  # i18n: {}                  # manifest 名为 i18n（预发布别名 plugins.lang 已在 2.0 前移除，见 docs/v2/pre-release-compatibility.md）；命令 /lang list | /lang set <locale>
   # logviewer: {}             # /logs [n]
   # admin: {}                 # /admin status | /admin plugins
   # dice: {}                  # /r 2d6+3

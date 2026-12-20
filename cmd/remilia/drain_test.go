@@ -154,7 +154,7 @@ accounts:
 }
 
 // TestRunDrainCommandUsesConfigTokenWithAdminOverride 覆盖文档承诺：
-// 显式传 -admin 但未传 -token 时，仍从配置文件回退 admin.token/operator token。
+// 显式传 -admin 但未传 -token 时，仍从配置文件回退首条 admin.tokens operator/owner token。
 func TestRunDrainCommandUsesConfigTokenWithAdminOverride(t *testing.T) {
 	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
 	var gotAuth string

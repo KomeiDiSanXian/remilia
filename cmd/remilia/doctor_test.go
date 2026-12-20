@@ -149,7 +149,7 @@ func TestRunDoctorCommandFailExitCode(t *testing.T) {
 	// check can run. This is the intended fail-fast behavior for --check.
 	found := false
 	for _, check := range report.Checks {
-		if check.Name == "config" && check.Status == doctor.StatusFail && strings.Contains(check.Message, "admin.token") {
+		if check.Name == "config" && check.Status == doctor.StatusFail && strings.Contains(check.Message, "admin.tokens") {
 			found = true
 		}
 	}
@@ -188,7 +188,8 @@ func TestRunDoctorCommandConfigErrorRedaction(t *testing.T) {
 version: 1
 admin:
   listen: "127.0.0.1:18090"
-  token: `+secret+`
+  tokens:
+    - {name: owner, token: `+secret+`, role: owner}
 ha:
   lease:
     ttl: `+secret+`

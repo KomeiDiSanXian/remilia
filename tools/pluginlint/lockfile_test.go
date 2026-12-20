@@ -85,8 +85,8 @@ func New() *plugin.Descriptor {
 			Name:       "legacy",
 			Version:    "1.0.0",
 			Scope:      plugin.ScopeNode,
-			Source:     plugin.SourceProcess,
-			Isolation:  plugin.IsolationProcess,
+			Source:     "process",
+			Isolation:  "process",
 		},
 	}
 }

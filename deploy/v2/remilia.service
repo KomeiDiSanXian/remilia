@@ -40,7 +40,7 @@ ProtectHome=true
 # systemctl restart。
 ReadWritePaths=/var/lib/remilia /etc/remilia
 # 单账号监听端口（按实际配置调整）；admin 默认只绑定回环。
-# 如果 admin.listen 绑定非回环地址，必须同时配置 admin.token 或 admin.tokens。
+# 如果 admin.listen 绑定非回环地址，必须至少配置一条 admin.tokens 命名规则。
 AmbientCapabilities=
 # 允许绑定 <1024 端口时再加：
 # AmbientCapabilities=CAP_NET_BIND_SERVICE

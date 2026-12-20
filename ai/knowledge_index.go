@@ -179,9 +179,6 @@ func (idx *StateVectorIndex) clock() time.Time {
 }
 
 func normalizeIndexMeta(meta IndexMeta) IndexMeta {
-	if meta.SchemaVersion == 0 {
-		meta.SchemaVersion = IndexSchemaVersion
-	}
 	if meta.ChunkerVersion == 0 {
 		meta.ChunkerVersion = ChunkerVersion
 	}
@@ -202,9 +199,6 @@ func validateStoredMeta(meta IndexMeta) error {
 }
 
 func validateIndexDocument(doc IndexDocument, meta IndexMeta) error {
-	if doc.SchemaVersion == 0 {
-		doc.SchemaVersion = IndexSchemaVersion
-	}
 	if doc.SchemaVersion != IndexSchemaVersion {
 		return fmt.Errorf("%w: document schema version %d (want %d)", ErrIndexIncompatible, doc.SchemaVersion, IndexSchemaVersion)
 	}
@@ -705,9 +699,6 @@ func (idx *StateVectorIndex) Rebuild(ctx context.Context, meta IndexMeta, docs [
 	dimension := meta.Dimension
 	for i := range docs {
 		doc := &docs[i]
-		if doc.SchemaVersion == 0 {
-			doc.SchemaVersion = IndexSchemaVersion
-		}
 		if doc.SchemaVersion != IndexSchemaVersion {
 			return fmt.Errorf("%w: document schema version %d (want %d)", ErrIndexIncompatible, doc.SchemaVersion, IndexSchemaVersion)
 		}

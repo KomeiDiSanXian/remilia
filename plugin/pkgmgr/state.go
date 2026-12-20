@@ -136,11 +136,10 @@ func ParseState(data []byte) (*State, error) {
 	}
 	if state.Schema != StateSchema {
 		if state.Schema == 0 {
-			// legacy 包管理器状态缺少 schema 字段：读取兼容，写回时升级为 1。
-			state.Schema = StateSchema
-		} else {
-			return nil, fmt.Errorf("%w: unsupported state schema %d (want %d)", ErrInvalidConfig, state.Schema, StateSchema)
+			// 预发布 schema 0（缺失 schema 字段）在 v2.0 前移除兼容（#679）。
+			return nil, fmt.Errorf("%w: missing state schema (pre-2.0 pkgmgr state is unsupported; want %d)", ErrInvalidConfig, StateSchema)
 		}
+		return nil, fmt.Errorf("%w: unsupported state schema %d (want %d)", ErrInvalidConfig, state.Schema, StateSchema)
 	}
 	seen := make(map[string]struct{}, len(state.Plugins))
 	for i := range state.Plugins {

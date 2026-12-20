@@ -105,14 +105,6 @@ func (s *session) checkConfig(context.Context) Check {
 		details["qos_quota_persistence"] = "process-local (state.backend=memory): resets on drain/resume/restart; use file/sqlite/redis for persistent quotas"
 		check.Hint = "set state.backend=file/sqlite/redis to persist QoS daily_used/token bucket across drain/resume/restart/failover"
 	}
-	if len(s.cfg.Warnings) > 0 {
-		if len(s.cfg.Warnings) == 1 {
-			check.Message += "; deprecation warning: " + s.cfg.Warnings[0]
-		} else {
-			check.Message += fmt.Sprintf("; %d deprecation warnings: %s", len(s.cfg.Warnings), strings.Join(s.cfg.Warnings, " | "))
-		}
-		details["deprecation_warnings"] = append([]string(nil), s.cfg.Warnings...)
-	}
 	if len(optIns) > 0 {
 		check.Message += fmt.Sprintf("; unsafe opt-in enabled: %s", strings.Join(optIns, ", "))
 	}
@@ -872,12 +864,11 @@ func (s *session) checkAdmin(context.Context) Check {
 		return unknownCheck("config is unavailable; cannot validate admin.listen")
 	}
 	listen := strings.TrimSpace(s.cfg.Admin.Listen)
-	token := s.cfg.Admin.Token
-	hasToken := token != "" || s.cfg.Admin.Tokens > 0
+	hasToken := s.cfg.Admin.Tokens > 0
 	if listen == "" {
 		if hasToken {
-			check := failCheck("admin.token/admin.tokens is set but admin.listen is empty")
-			check.Hint = "set admin.listen or remove admin.token/admin.tokens"
+			check := failCheck("admin.tokens is set but admin.listen is empty")
+			check.Hint = "set admin.listen or remove admin.tokens"
 			return check
 		}
 		return skipCheck("admin API is disabled (admin.listen is empty)")
@@ -891,8 +882,8 @@ func (s *session) checkAdmin(context.Context) Check {
 	loopback := isLoopbackHost(host)
 	details := map[string]any{"listen": listen, "loopback": loopback, "token_set": hasToken, "token_rules": s.cfg.Admin.Tokens}
 	if !hasToken && !loopback {
-		check := failCheck("admin.listen %q is not loopback but admin.token/admin.tokens is empty", listen)
-		check.Hint = "bind 127.0.0.1/localhost or set admin.token/admin.tokens; control.New rejects this at startup"
+		check := failCheck("admin.listen %q is not loopback but admin.tokens is empty", listen)
+		check.Hint = "bind 127.0.0.1/localhost or set admin.tokens; control.New rejects this at startup"
 		check.Details = details
 		return check
 	}

@@ -44,8 +44,8 @@ func NewRegistry() *Registry {
 // SetTrustPolicy 设置插件供应链信任策略（#239）。
 //
 // policy 为 nil 表示关闭校验。builtin/native 由构建过程信任，注册时始终
-// 绕过验签；wasm 在策略存在时必须在 lockfile 中有匹配条目（process 已被
-// Manifest 校验拒绝）。
+// 绕过验签；wasm 在策略存在时必须在 lockfile 中有匹配条目（process 来源
+// 在 Manifest 校验阶段即被拒绝）。
 func (r *Registry) SetTrustPolicy(policy *trust.Policy) {
 	r.mu.Lock()
 	r.trust = policy
@@ -73,7 +73,7 @@ func (r *Registry) Verify(desc *Descriptor, artifact []byte) error {
 	switch desc.Manifest.Source {
 	case SourceBuiltin, SourceNative:
 		return nil
-	case SourceWASM, SourceProcess:
+	case SourceWASM:
 		policy := r.TrustPolicy()
 		if policy == nil {
 			return fmt.Errorf("plugin %s: %w", desc.Manifest.Name, trust.ErrNoPolicy)
@@ -104,7 +104,7 @@ func (r *Registry) Register(f Factory) error {
 	if err := d.Manifest.Validate(); err != nil {
 		return err
 	}
-	if d.Manifest.Source == SourceWASM || d.Manifest.Source == SourceProcess {
+	if d.Manifest.Source == SourceWASM {
 		if policy := r.TrustPolicy(); policy != nil {
 			if err := policy.VerifyDescriptor(trustDescriptor(d.Manifest), d.Manifest, nil); err != nil {
 				return fmt.Errorf("plugin %s: %w", d.Manifest.Name, err)

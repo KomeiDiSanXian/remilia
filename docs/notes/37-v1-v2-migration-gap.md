@@ -189,7 +189,7 @@
 
 - **GoReleaser**：新增 v2 build（`dir: v2` / `main: ./cmd/remilia`），独立产物名；`-X main.version`；nightly 同步；标签策略要先决定（`v*` 目前触发 v1 release，不能直接打 `v2.x`）。
 - **镜像/部署**：独立 `remilia-v2` 镜像；新 Dockerfile/entrypoint（`-config config.v2.yaml`、8080/8090、数据卷、非 root）；systemd unit；k8s 需 lease RBAC、正确的探针/端口/卷；不要复用 v1 的 k8s manifests。
-- **安全**：`admin.token` 为空时仅允许 loopback 或拒绝非 loopback 启动；支持 `${ENV}`/Secret；`/metrics` 鉴权与 Prometheus scrape 方案。
+- **安全**：`admin.tokens` 为空时仅允许 loopback 或拒绝非 loopback 启动；支持 `${ENV}`/Secret；`/metrics` 鉴权与 Prometheus scrape 方案。
 - **健康/版本**：`Ready` 接 `AccountManager`（租约/账号状态）；启动日志/health/metrics 输出版本；加 Go/process collectors。
 - **日志/可观测**：至少保留 stderr 结构化日志 + health + metrics；tracing/pprof/coredump/log API 可后置但要写入已知限制。
 - **Dashboard/Desktop/Android**：第一阶段 headless；v2 API 只读，无法支持 v1 dashboard/desktop 的管理功能。若要保留 GUI，需要先做 v2 写 API + 前端适配。

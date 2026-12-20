@@ -28,7 +28,7 @@ type Manifest struct {
 }
 ```
 
-`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`SourceProcess` 会被显式拒绝（`process runtime not implemented (use wasm)`）。`APIVersion` 必须严格等于 `plugin.APIVersion`（`"v2"`），builtin/native/WASM/pkgmgr/harness 一致执行（#652），拒绝空/`v1`/未来版本/大小写与空白变体；`StateSchemaVersion < 0` 始终拒绝，`SourceWASM` 声明 `StateSchemaVersion > 0` 返回 `plugin.ErrStateSchemaMigrationUnsupported`（#676）。完整矩阵见 [v2 兼容性矩阵](compatibility.md)。
+`Validate()` 校验 name/scope/source/isolation 组合、依赖语法与能力名（重复/未知能力会被拒绝）。`Name` 使用 `plugin.ValidatePluginName` 共享标识符规则（1..100 字节，首字符 ASCII 字母/数字，其余只允许字母/数字/`_`/`.`/`-`，拒绝 `/`、`\`、`:`、控制字符、`..`、前导 `.`/`-`/`_` 与保留名 `trust`/`registry`）；`external_plugins[]`、pkgmgr 索引/状态、scaffold 与 pluginlint 复用同一规则（#609）。`SourceBuiltin`/`SourceNative` 必须是 `IsolationInProc`；`SourceWASM` 必须是 `IsolationSandbox`；`source: process` 会被显式拒绝（`process runtime not implemented (use wasm)`；不导出已废弃的 process 枚举/隔离值/哨兵，#679）。`APIVersion` 必须严格等于 `plugin.APIVersion`（`"v2"`），builtin/native/WASM/pkgmgr/harness 一致执行（#652），拒绝空/`v1`/未来版本/大小写与空白变体；`StateSchemaVersion < 0` 始终拒绝，`SourceWASM` 声明 `StateSchemaVersion > 0` 返回 `plugin.ErrStateSchemaMigrationUnsupported`（#676）。完整矩阵见 [v2 兼容性矩阵](compatibility.md)。
 
 状态 namespace 声明校验规则：名称匹配 `^[a-z][a-z0-9._-]{0,63}$`，不得使用核心保留 namespace（`fsm`/`fsm-end`/`scheduler`/`qos`/`state`/`cache`/`rebuildable`/`plugin`/`wasm`/`connector`/`identity`/`permission-import`/`doctor` 及其前缀；`qos` 为框架持久化配额状态保留，#673），同一 Manifest/注册表不得重复或跨插件冲突；Manifest 校验、Registry.Register、pluginlint 与 Host `Context.State` 拥有权视图一致拒绝，声明/未声明访问 `qos` 都返回 `plugin.ErrStateNamespaceForbidden` 并写 `plugin.state.denied` 审计。内置插件保留既有 namespace（如 `permission`、`ai.session`、`ai.policy`、`ai.budget`、`ai.kb`、`ai.quota`）。
 
@@ -277,11 +277,10 @@ plugin.ScopeCluster  // cluster
 plugin.SourceBuiltin // builtin
 plugin.SourceNative  // native
 plugin.SourceWASM    // wasm（plugin/wasm 沙箱运行时）
-plugin.SourceProcess // process（未实现；Validate 拒绝，使用 wasm）
+// source: "process" 未实现：Validate 显式拒绝（process runtime not implemented (use wasm)）
 
 plugin.IsolationInProc
 plugin.IsolationSandbox
-plugin.IsolationProcess
 ```
 
 依赖方向：Account → Account/Node/Cluster；Node → Node/Cluster；Cluster → Cluster。
@@ -317,9 +316,9 @@ type StateMigration struct {
 type StateMigrateFunc func(context.Context, StateMigration) ([]byte, error)
 ```
 
-- `Manifest.StateSchemaVersion == 0`：沿用未版本化原始记录（旧插件/legacy builtin 以及所有外部 WASM 插件；外部 WASM 的 `state_schema_version > 0` 在配置/Manifest/WASM loader/pkgmgr 阶段以 `plugin.ErrStateSchemaMigrationUnsupported` 拒绝，#676）。
+- `Manifest.StateSchemaVersion == 0`：正式支持的未版本化插件状态模式，沿用原始 `Get/Put` 语义（不是 schema-0 迁移路径，#679；builtin/native 与所有外部 WASM 插件；外部 WASM 的 `state_schema_version > 0` 在配置/Manifest/WASM loader/pkgmgr 阶段以 `plugin.ErrStateSchemaMigrationUnsupported` 拒绝，#676）。
 - `> 0`（仅 builtin/native）：该插件 namespace 中记录必须为 JSON 对象并带整数 `"schema_version"`。`0`/缺失字段按 legacy 读取；当前版本直接返回；旧版本调用 `Descriptor.MigrateState`；高于当前版本/无钩子/迁移失败/JSON 损坏返回 typed error 并保留原字节。写入/删除未来版本记录被拒绝（`ErrStateSchemaIncompatible`），损坏记录返回 `ErrStateSchemaCorrupt`（#674）。
-- 核心记录按完整 namespace + key 形状由 `state/schema` 统一检查：`fsm` / `scheduler`（job、claim）/ `jobs`、`job` / `ai.session` / `ai.policy` / `ai.budget` / `ai.quota`（`account:*`）/ `ai.kb`（`doc:` v2、`idx:` v1）/ `interaction`（`approval:` v1）/ `connector:<name>`（`cursor` v1）；WASM/外部 `state_schema_version > 0` 在加载/安装前显式拒绝且保留状态字节（#676）；未知 namespace、插件子命名空间（如 `<account>/my.ns/ai.kb`）与未定义 key 形状不误判；未来版本/损坏记录在迁移、备份、恢复、读取时 fail closed，不静默重置。详见 [v2 兼容性矩阵](compatibility.md)。
+- 核心记录按完整 namespace + key 形状由 `state/schema` 统一检查：`fsm` / `scheduler`（job、claim）/ `jobs`、`job` / `ai.session` / `ai.policy` / `ai.budget` / `ai.quota`（`account:*`）/ `ai.kb`（`doc:` v2、`idx:` v1，仅显式 schema_version=1 文档可由 MigrateScopes 迁移）/ `interaction`（`approval:` v1）/ `connector:<name>`（`cursor` v1）；必须带当前 `schema_version`，缺失/0 返回 `schema.ErrMissingSchemaVersion`；WASM/外部 `state_schema_version > 0` 在加载/安装前显式拒绝且保留状态字节（#676）；未知 namespace、插件子命名空间（如 `<account>/my.ns/ai.kb`）与未定义 key 形状不误判；未来版本/损坏记录在迁移、备份、恢复、读取时 fail closed，不静默重置。详见 [v2 兼容性矩阵](compatibility.md)。
 
 ## effect
 
