@@ -307,7 +307,7 @@ func TestRemiliaBackupVerifyCorruptionTruncationAndEncryptionPolicy(t *testing.T
 	const sentinel = "ENCRYPTED-STATE-SENTINEL-428"
 	seedCLIAccountEntries(t, srcCfgPath, "default/onebot/10001", []cliSeedEntry{
 		{Namespace: "misc", Key: "secret", Value: []byte(sentinel)},
-		{Namespace: "fsm", Key: "s", Value: []byte("value"), TTL: time.Hour},
+		{Namespace: "fsm", Key: "s", Value: []byte(`{"schema_version":1,"value":"value"}`), TTL: time.Hour},
 	})
 	archive := filepath.Join(root, "encrypted.rbk")
 	code, out, errOut := execBackupCLI(t, ctx, "backup", "create", "--config", srcCfgPath, "--out", archive, "--offline")
@@ -457,7 +457,7 @@ func TestRemiliaBackupRestoreDryRunNonEmptyOverwriteAuditAndDoctor(t *testing.T)
 	})
 	seedCLIAccountEntries(t, srcCfgPath, acct, []cliSeedEntry{
 		{Namespace: "misc", Key: "new", Value: []byte("new-value")},
-		{Namespace: "fsm", Key: "session", Value: []byte("session"), TTL: time.Hour},
+		{Namespace: "fsm", Key: "session", Value: []byte(`{"schema_version":1,"value":"session"}`), TTL: time.Hour},
 	})
 	archive := filepath.Join(root, "backup.rbk")
 	code, out, errOut := execBackupCLI(t, ctx, "backup", "create", "--config", srcCfgPath, "--out", archive, "--offline")

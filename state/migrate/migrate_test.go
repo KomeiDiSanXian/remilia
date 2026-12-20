@@ -99,10 +99,11 @@ func seedSource(t *testing.T, store state.Store) (expiry time.Time, checksum str
 	t.Helper()
 	ctx := context.Background()
 	expiry = time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
-	if err := store.Put(ctx, "default/onebot/10001/fsm", "会话-键", []byte("值-1"), state.WithTTL(time.Hour)); err != nil {
+	fsmValue := []byte(`{"schema_version":1,"value":"值-1"}`)
+	if err := store.Put(ctx, "default/onebot/10001/fsm", "会话-键", fsmValue, state.WithTTL(time.Hour)); err != nil {
 		t.Fatalf("Put fsm TTL: %v", err)
 	}
-	if err := store.Put(ctx, "default/onebot/10001/fsm", "empty", nil); err != nil {
+	if err := store.Put(ctx, "default/onebot/10001/misc", "empty", nil); err != nil {
 		t.Fatalf("Put empty: %v", err)
 	}
 	if err := store.Put(ctx, "default/onebot/10001/permission", "user:10001", []byte("owner")); err != nil {
@@ -131,13 +132,14 @@ func checkDestinationSemantics(t *testing.T, dst state.Store, wantChecksum strin
 	if state.ChecksumEntries(entries) != wantChecksum {
 		t.Fatalf("dest checksum mismatch: got %s want %s", state.ChecksumEntries(entries), wantChecksum)
 	}
-	if got, err := dst.Get(ctx, "default/onebot/10001/fsm", "会话-键"); err != nil || string(got) != "值-1" {
+	fsmValue := `{"schema_version":1,"value":"值-1"}`
+	if got, err := dst.Get(ctx, "default/onebot/10001/fsm", "会话-键"); err != nil || string(got) != fsmValue {
 		t.Fatalf("unicode Get = (%q, %v)", got, err)
 	}
-	if got, err := dst.Get(ctx, "default/onebot/10001/fsm", "empty"); err != nil || got == nil || len(got) != 0 {
+	if got, err := dst.Get(ctx, "default/onebot/10001/misc", "empty"); err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("empty Get = (%#v, %v), want non-nil empty", got, err)
 	}
-	list, err := dst.List(ctx, "default/onebot/10001/fsm", "", 1)
+	list, err := dst.List(ctx, "default/onebot/10001/misc", "", 1)
 	if err != nil || len(list) != 1 || list[0].Key != "empty" {
 		t.Fatalf("List limit/order = (%+v, %v)", list, err)
 	}
@@ -202,7 +204,7 @@ func TestMigrateTTLBoundaryWithFakeClock(t *testing.T) {
 	src := state.NewMemoryWithClock(func() time.Time { return now })
 	dst := state.NewMemoryWithClock(func() time.Time { return now })
 	ctx := context.Background()
-	if err := src.Put(ctx, "acct/fsm", "session", []byte("s"), state.WithTTL(10*time.Minute)); err != nil {
+	if err := src.Put(ctx, "acct/fsm", "session", []byte(`{"schema_version":1,"value":"s"}`), state.WithTTL(10*time.Minute)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if _, err := Run(ctx, src, dst, Options{Now: func() time.Time { return now }}); err != nil {
@@ -227,19 +229,23 @@ func TestMigrateConflictsFailClosedWithoutDroppingOrLeakingValues(t *testing.T) 
 	src := state.NewMemory()
 	dst := state.NewMemory()
 	const sentinel = "conflict-secret-VALUE-428"
-	if err := src.Put(ctx, "acct/fsm", "diff", []byte("source-value")); err != nil {
+	sourceValue := []byte(`{"schema_version":1,"value":"source-value"}`)
+	sentinelValue := []byte(`{"schema_version":1,"value":"` + sentinel + `"}`)
+	sameValue := []byte(`{"schema_version":1,"value":"same-value"}`)
+	extraValue := []byte(`{"schema_version":1,"value":"extra-value"}`)
+	if err := src.Put(ctx, "acct/fsm", "diff", sourceValue); err != nil {
 		t.Fatal(err)
 	}
-	if err := src.Put(ctx, "acct/fsm", "ttlclass", []byte("same-value"), state.WithTTL(time.Hour)); err != nil {
+	if err := src.Put(ctx, "acct/fsm", "ttlclass", sameValue, state.WithTTL(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.Put(ctx, "acct/fsm", "diff", []byte(sentinel)); err != nil {
+	if err := dst.Put(ctx, "acct/fsm", "diff", sentinelValue); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.Put(ctx, "acct/fsm", "ttlclass", []byte("same-value")); err != nil {
+	if err := dst.Put(ctx, "acct/fsm", "ttlclass", sameValue); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.Put(ctx, "acct/fsm", "extra", []byte("extra-value")); err != nil {
+	if err := dst.Put(ctx, "acct/fsm", "extra", extraValue); err != nil {
 		t.Fatal(err)
 	}
 	beforeDst, err := state.SnapshotAll(ctx, dst)
@@ -271,15 +277,17 @@ func TestMigrateConflictsFailClosedWithoutDroppingOrLeakingValues(t *testing.T) 
 func TestMigratePartialResumeInterruptedFailureAndStoreErrors(t *testing.T) {
 	ctx := context.Background()
 	src := state.NewMemory()
-	if err := src.Put(ctx, "acct/fsm", "a", []byte("1")); err != nil {
+	valueA := []byte(`{"schema_version":1,"value":"1"}`)
+	valueB := []byte(`{"schema_version":1,"value":"2"}`)
+	if err := src.Put(ctx, "acct/fsm", "a", valueA); err != nil {
 		t.Fatal(err)
 	}
-	if err := src.Put(ctx, "acct/fsm", "b", []byte("2"), state.WithTTL(time.Hour)); err != nil {
+	if err := src.Put(ctx, "acct/fsm", "b", valueB, state.WithTTL(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	// 目标已有源子集（相同值且 TTL class 一致），代表中断后的部分迁移。
 	dst := state.NewMemory()
-	if err := dst.Put(ctx, "acct/fsm", "a", []byte("1")); err != nil {
+	if err := dst.Put(ctx, "acct/fsm", "a", valueA); err != nil {
 		t.Fatal(err)
 	}
 	injected := errors.New("injected interruption before commit")
@@ -303,7 +311,7 @@ func TestMigratePartialResumeInterruptedFailureAndStoreErrors(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	dst2 := state.NewMemory()
-	if err := dst2.Put(ctx, "acct/fsm", "a", []byte("1")); err != nil {
+	if err := dst2.Put(ctx, "acct/fsm", "a", valueA); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Run(canceled, src, dst2, Options{}); !errors.Is(err, context.Canceled) {
@@ -316,15 +324,15 @@ func TestMigratePartialResumeInterruptedFailureAndStoreErrors(t *testing.T) {
 
 	// 源/目标存储错误必须清理失败且不破坏旧目标。
 	failingDst := &faultStore{base: state.NewMemory(), failReplace: errors.New("disk full")}
-	if err := failingDst.base.Put(ctx, "acct/fsm", "a", []byte("1")); err != nil {
+	if err := failingDst.base.Put(ctx, "acct/fsm", "a", valueA); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Run(ctx, src, failingDst, Options{}); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("dest replace error = %v, want disk full", err)
 	}
 	got, err := failingDst.base.Get(ctx, "acct/fsm", "a")
-	if err != nil || string(got) != "1" {
-		t.Fatalf("old destination lost after ReplaceScope failure: (%q, %v)", got, err)
+	if err != nil || string(got) != string(valueA) {
+		t.Fatalf("old destination lost after ReplaceScope failure: (%q, %v), want %q", got, err, valueA)
 	}
 	failingSrc := &faultStore{base: state.NewMemory(), failNamespaces: errors.New("source io")}
 	if _, err := Run(ctx, failingSrc, state.NewMemory(), Options{}); err == nil || !strings.Contains(err.Error(), "source io") {
@@ -348,7 +356,8 @@ func TestMigrateEncryptedStoreReencryptsAndPreservesPlaintextSemantics(t *testin
 		t.Fatal(err)
 	}
 	src := state.NewMemory()
-	if err := src.Put(ctx, "acct/fsm", "k", []byte("secret-source")); err != nil {
+	secretValue := []byte(`{"schema_version":1,"value":"secret-source"}`)
+	if err := src.Put(ctx, "acct/fsm", "k", secretValue); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Run(ctx, src, encDst, Options{}); err != nil {
@@ -358,19 +367,19 @@ func TestMigrateEncryptedStoreReencryptsAndPreservesPlaintextSemantics(t *testin
 	if err != nil || !envelope.IsSealed(raw) || bytes.Contains(raw, []byte("secret-source")) {
 		t.Fatalf("inner dest not encrypted: %q, %v", raw, err)
 	}
-	if got, err := encDst.Get(ctx, "acct/fsm", "k"); err != nil || string(got) != "secret-source" {
+	if got, err := encDst.Get(ctx, "acct/fsm", "k"); err != nil || string(got) != string(secretValue) {
 		t.Fatalf("encrypted dst Get = (%q, %v)", got, err)
 	}
 	plainDst := state.NewMemory()
 	if _, err := Run(ctx, encDst, plainDst, Options{}); err != nil {
 		t.Fatalf("migrate encrypted->plaintext: %v", err)
 	}
-	if got, err := plainDst.Get(ctx, "acct/fsm", "k"); err != nil || string(got) != "secret-source" {
+	if got, err := plainDst.Get(ctx, "acct/fsm", "k"); err != nil || string(got) != string(secretValue) {
 		t.Fatalf("plain dst Get = (%q, %v)", got, err)
 	}
 	// 严格策略下加密 wrapper 遇到历史明文记录必须失败，不静默导出。
 	legacyInner := state.NewMemory()
-	if err := legacyInner.Put(ctx, "acct/fsm", "old", []byte("legacy")); err != nil {
+	if err := legacyInner.Put(ctx, "acct/fsm", "old", []byte(`{"schema_version":1,"value":"legacy"}`)); err != nil {
 		t.Fatal(err)
 	}
 	strict, err := encrypted.New(legacyInner, encrypted.Config{Scope: "acct/key", Keyring: ring, AllowLegacyPlaintext: false})
@@ -386,7 +395,7 @@ func TestMigrateConcurrentSameSourceDestinationRemainsAtomic(t *testing.T) {
 	ctx := context.Background()
 	src := state.NewMemory()
 	for i := range 20 {
-		if err := src.Put(ctx, "acct/fsm", fmt.Sprintf("k-%02d", i), []byte(fmt.Sprintf("v-%02d", i))); err != nil {
+		if err := src.Put(ctx, "acct/fsm", fmt.Sprintf("k-%02d", i), []byte(fmt.Sprintf(`{"schema_version":1,"value":"v-%02d"}`, i))); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -523,13 +532,16 @@ func TestMigrateConnectorNamespacePreservedAcrossBackends(t *testing.T) {
 					nestedNS    = "default/onebot/10001/connector:feed:state"
 					plainNS     = "default/onebot/10001/fsm"
 				)
-				for ns, key := range map[string]string{
-					connectorNS: "cursor",
-					nestedNS:    "k:1",
-					plainNS:     "user:1",
-				} {
-					if err := src.Put(ctx, ns, key, []byte("value:"+ns+":"+key)); err != nil {
-						t.Fatalf("seed Put %s/%s: %v", ns, key, err)
+				values := map[string]map[string][]byte{
+					connectorNS: {"cursor": []byte(`{"schema_version":1,"etag":"feed"}`)},
+					nestedNS:    {"k:1": []byte("value:" + nestedNS + ":k:1")},
+					plainNS:     {"user:1": []byte(`{"schema_version":1,"value":"plain"}`)},
+				}
+				for ns, keys := range values {
+					for key, value := range keys {
+						if err := src.Put(ctx, ns, key, value); err != nil {
+							t.Fatalf("seed Put %s/%s: %v", ns, key, err)
+						}
 					}
 				}
 				wantEntries, err := state.SnapshotAll(ctx, src)
@@ -544,14 +556,12 @@ func TestMigrateConnectorNamespacePreservedAcrossBackends(t *testing.T) {
 				if !result.Verified || result.SourceRecords != 3 || result.Checksum != wantChecksum {
 					t.Fatalf("result = %+v, want verified 3 checksum %s", result, wantChecksum)
 				}
-				for ns, key := range map[string]string{
-					connectorNS: "cursor",
-					nestedNS:    "k:1",
-					plainNS:     "user:1",
-				} {
-					got, err := dst.Get(ctx, ns, key)
-					if err != nil || string(got) != "value:"+ns+":"+key {
-						t.Fatalf("destination Get(%q,%q) = (%q, %v)", ns, key, got, err)
+				for ns, keys := range values {
+					for key, want := range keys {
+						got, err := dst.Get(ctx, ns, key)
+						if err != nil || !bytes.Equal(got, want) {
+							t.Fatalf("destination Get(%q,%q) = (%q, %v), want %q", ns, key, got, err, want)
+						}
 					}
 				}
 				destEntries, err := state.SnapshotAll(ctx, dst)
@@ -626,10 +636,10 @@ func TestMigrateVerificationFailsOnDestinationMismatch(t *testing.T) {
 			if tc.seedTTL {
 				opts = append(opts, state.WithTTL(time.Hour))
 			}
-			if err := src.Put(ctx, "default/onebot/10001/connector:feed", "cursor", []byte("v1"), opts...); err != nil {
+			if err := src.Put(ctx, "default/onebot/10001/connector:feed", "cursor", []byte(`{"schema_version":1,"value":"v1"}`), opts...); err != nil {
 				t.Fatalf("seed Put 1: %v", err)
 			}
-			if err := src.Put(ctx, "default/onebot/10001/fsm", "k", []byte("v2")); err != nil {
+			if err := src.Put(ctx, "default/onebot/10001/fsm", "k", []byte(`{"schema_version":1,"value":"v2"}`)); err != nil {
 				t.Fatalf("seed Put 2: %v", err)
 			}
 			dst := &faultStore{base: state.NewMemory(), mutateReplace: tc.transform}

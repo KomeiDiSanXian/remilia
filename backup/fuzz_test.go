@@ -20,7 +20,7 @@ func seedArchiveBytes() []byte {
 		Component: comp,
 		Encode: func(w io.Writer) error {
 			return EncodeStateRecords(ctx, w, AccountScope(testAccount), nil, []StateRecord{
-				{Namespace: testAccount + "/fsm", Key: "k", Value: []byte("v"), ExpiresAt: new(time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))},
+				{Namespace: testAccount + "/fsm", Key: "k", Value: []byte(`{"schema_version":1,"value":"v"}`), ExpiresAt: new(time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))},
 			})
 		},
 	}})

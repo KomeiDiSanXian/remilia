@@ -7,8 +7,10 @@
 //     不再按 legacy 0 静默升级（#679）；
 //   - `schema_version` 高于当前二进制支持的上限时返回 [ErrFutureVersion]
 //     （fail closed），调用方必须保留原始字节，不得覆盖或删除；
-//   - JSON 损坏或 `schema_version` 非整数返回 [ErrCorrupt]；
-//   - 未知 namespace/未知 key 形状/非 JSON 数据不在此层判断（由具体组件/插件解释）。
+//   - 已知 namespace/key 形状的记录为空、空白、非 JSON 对象（null/数组/数字/
+//     字符串）或 JSON 损坏、`schema_version` 非整数时返回 [ErrCorrupt]；
+//   - 未知 namespace/未知 key 形状不在此层判断（由具体组件/插件解释）；这些
+//     形状的非对象/非 JSON 数据保持 legacy 兼容行为。
 //
 // 记录按完整 namespace（账号键 tenant/platform/account 前缀之后）与 key 形状解析；
 // 插件子命名空间（例如 <account>/my.ns/ai.kb 或 <account>/plugin/<plugin>/...）
@@ -38,6 +40,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -113,12 +116,20 @@ var namespaceVersions = map[string]int{
 
 // logicalStateNamespace 从完整记录 namespace 中解析逻辑 namespace。
 //
-// 账号状态记录使用 <tenant>/<platform>/<account>/<logical-namespace> 布局，账号键
-// 固定 3 段；逻辑 namespace 取前 3 段之后的全部路径，因此
+// 账号状态记录使用规范四段布局 <tenant>/<platform>/<account>/<logical-namespace>，
+// 账号键固定 3 段；逻辑 namespace 取前 3 段之后的全部路径，因此
 // <account>/my.ns/ai.kb 会解析为 my.ns/ai.kb（未知），不会被降级成 ai.kb。
-// 同时保留直接逻辑 namespace（无前缀）的调用形态，以及历史单元测试使用的
-// acct/<logical> 单段前缀简写；插件作用域的 @node/@cluster 与 plugin/wasm/
-// connector 根前缀不会被当作账号前缀。
+// tenant 可以是任意非空值（包括 plugin/wasm/connector 或以 @ 开头），规范四段
+// 账号路径始终解析；保留的 @node/@cluster 根前缀属于 node/cluster 插件作用域
+// 状态，不被当作账号前缀。#702
+//
+// 该解析不会误分类合法的插件作用域布局：native/builtin 根状态为
+// plugin/<plugin>/<namespace>（3 段），WASM 账号状态为
+// wasm/<tenant>/<platform>/<account>/<plugin>/<namespace>（6 段，剥离后仍为
+// 3 段未知逻辑路径），node/cluster 使用 @node/... 与 @cluster/... 根前缀；
+// 账号内插件子命名空间（<account>/plugin/<plugin>/... 等）剥离账号前缀后
+// 以 plugin 开头，不是已知核心 namespace。同时保留直接逻辑 namespace（无前缀）
+// 的调用形态，以及历史单元测试使用的 acct/<logical> 单段前缀简写。
 func logicalStateNamespace(namespace string) string {
 	ns := strings.TrimSpace(namespace)
 	if ns == "" {
@@ -147,13 +158,20 @@ func looksLikeAccountPrefix(parts []string) bool {
 	if len(parts) != 3 {
 		return false
 	}
-	for _, part := range parts {
-		if part == "" || strings.HasPrefix(part, "@") {
-			return false
-		}
+	if slices.Contains(parts, "") {
+		return false
 	}
+	// @node/<node-id>/... 与 @cluster/... 是保留的 node/cluster 插件作用域
+	// 物理 namespace 根；即使 tenant 看起来像 @tenant，这两类根也不能当作账号。
+	// 其它 @ 前缀 tenant（例如 @tenant/onebot/10001/fsm）是规范账号路径，
+	// 在物理布局上与 @node/@cluster 不重叠（ValidPluginScopeNamespace 只接受
+	// 这两类根）。
 	switch parts[0] {
-	case "plugin", "wasm", "connector":
+	case "@node", "@cluster":
+		return false
+	}
+	// 仅 platform/account 段拒绝 @ 前缀，避免把异常插件路径误判为账号键。
+	if strings.HasPrefix(parts[1], "@") || strings.HasPrefix(parts[2], "@") {
 		return false
 	}
 	return true
@@ -229,20 +247,27 @@ func SupportedVersionFor(namespace, key string) (int, bool) {
 
 // Inspect 返回版本化记录的 schema_version；未知 namespace/key 形状缺少字段
 // 返回 LegacyVersion，已知记录缺少字段返回 ErrMissingSchemaVersion。
-// 不兼容/损坏时返回带 namespace/key 的 *Error。
+// 已知形状的空值/非对象/损坏 JSON 返回 *Error 包裹 ErrCorrupt；不兼容/损坏
+// 时返回带 namespace/key 的 *Error。
 func Inspect(namespace, key string, raw []byte) (int, error) {
+	max, known := SupportedVersionFor(namespace, key)
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 {
+		if known {
+			return 0, newCorruptError(namespace, key, max, "empty record")
+		}
 		return LegacyVersion, nil
 	}
-	max, known := SupportedVersionFor(namespace, key)
+	if trimmed[0] != '{' {
+		if known {
+			return 0, newCorruptError(namespace, key, max, "record is not a JSON object")
+		}
+		return LegacyVersion, nil
+	}
 	var probe map[string]jsonx.RawMessage
 	if err := jsonx.Unmarshal(trimmed, &probe); err != nil {
 		if known {
-			return 0, &Error{Issues: []Issue{{
-				Namespace: namespace, Key: key, SchemaVersion: LegacyVersion, Supported: max,
-				Reason: "corrupt", Err: fmt.Errorf("%w: invalid JSON", ErrCorrupt),
-			}}}
+			return 0, newCorruptError(namespace, key, max, "invalid JSON")
 		}
 		return LegacyVersion, nil
 	}
@@ -286,6 +311,13 @@ func Inspect(namespace, key string, raw []byte) (int, error) {
 		}}}
 	}
 	return ver, nil
+}
+
+func newCorruptError(namespace, key string, supported int, detail string) *Error {
+	return &Error{Issues: []Issue{{
+		Namespace: namespace, Key: key, SchemaVersion: LegacyVersion, Supported: supported,
+		Reason: "corrupt", Err: fmt.Errorf("%w: %s", ErrCorrupt, detail),
+	}}}
 }
 
 func parseVersion(raw jsonx.RawMessage) (int, error) {

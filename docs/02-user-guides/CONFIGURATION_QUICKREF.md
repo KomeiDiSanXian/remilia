@@ -66,6 +66,7 @@ accounts:
 ```
 
 数据目录必须与 v1 的 `data/` 隔离；不要复用 v1 的 DB/LevelDB/状态文件。
+- `tenant` 必填且不得包含 `/` 或 NUL；`@node` 与 `@cluster` 是 node/cluster 插件作用域保留根，不能作为账号 tenant（配置校验、`--check` 与 `doctor` 在运行前拒绝并提示改名）。`plugin`、`wasm`、`connector` 以及非保留的 `@` 前缀（如 `@tenant`）仍是合法 tenant，规范四段 `tenant/platform/account/<logical>` 路径中的已知状态记录照常解析并校验 schema（#702）。
 
 ### 账号连接器（#439）
 
@@ -395,6 +396,7 @@ external_plugins:
 | 账号不 ready | lease 被其他节点持有、后端不可用，或账号配置被禁用 |
 | 数据混在一起 | `spool_dir`/`outbox_dir`/`state_dir` 指向了 v1 `data/` |
 | admin 启动被拒绝 | 非回环监听没有配 `admin.tokens` 命名规则 |
+| 提示 tenant `...` is reserved | 账号使用了 `@node`/`@cluster`（node/cluster 插件作用域保留根）；改用其他 tenant 名（如 `default` 或 `@tenant`） |
 
 ## 相关
 
