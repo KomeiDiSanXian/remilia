@@ -115,7 +115,7 @@ observability:
     enabled: false           # true 时启用 OpenTelemetry OTLP/HTTP 追踪
     endpoint: "http://127.0.0.1:4318"  # OTLP/HTTP endpoint；启用时必填
     service_name: remilia    # 写入 resource 的 service.name
-    sample_ratio: 1.0        # 0..1；0 表示不采样
+    sample_ratio: 1.0        # 0..1 的有限浮点数；0 表示不采样
     insecure: true           # 明文 HTTP；连接 https collector 时设为 false
     headers: {}              # 可选认证头，例如 Authorization: "Bearer ..."
   pprof:
@@ -867,7 +867,7 @@ qos:
   dispatch_batch: 32        # 单个 chat 一轮最多处理的事件数（慢消费者让出 worker）
   interactive_weight: 4     # interactive:bulk 调度权重（默认 4:1）
   bulk_weight: 1
-  per_second: 0             # 每账号入口令牌桶速率；0 表示不启用配额
+  per_second: 0             # 每账号入口令牌桶速率，必须为有限非负数；0 表示不启用配额
   burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))
   daily_quota: 0            # 每账号每天（UTC）入口条数上限；0 表示不限
   over_quota: wait          # wait（阻塞等待、不丢事件）| reject（返回 ErrQuotaExceeded/503）

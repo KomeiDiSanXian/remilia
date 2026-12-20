@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 	"time"
 
@@ -171,7 +172,7 @@ func (c Config) Normalize() Config {
 	if c.ShardIdleTTL <= 0 {
 		c.ShardIdleTTL = DefaultShardIdleTTL
 	}
-	if c.Burst <= 0 && c.PerSecond > 0 {
+	if c.Burst <= 0 && c.PerSecond > 0 && !math.IsInf(c.PerSecond, 0) {
 		c.Burst = max(int(c.PerSecond), 1)
 	}
 	if c.DispatchBatch <= 0 {
@@ -220,6 +221,9 @@ func (c Config) Validate() error {
 	}
 	if c.ShardIdleTTL <= 0 {
 		return fmt.Errorf("qos: shard_idle_ttl must be > 0, got %s", c.ShardIdleTTL)
+	}
+	if math.IsNaN(c.PerSecond) || math.IsInf(c.PerSecond, 0) {
+		return fmt.Errorf("qos: per_second must be finite, got %v", c.PerSecond)
 	}
 	if c.PerSecond < 0 {
 		return fmt.Errorf("qos: per_second must be >= 0, got %v", c.PerSecond)

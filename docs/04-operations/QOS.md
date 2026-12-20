@@ -67,7 +67,7 @@ qos:
 | `daily_quota` | 0（关闭） | 每账号每个 UTC 日允许的入口条数 |
 | `over_quota` | `wait` | `wait` 阻塞等待；`reject` 立即返回 `ErrQuotaExceeded` |
 
-配置校验在 `--check`/热加载阶段完成：负值、`burst` 没有 `per_second`、
+配置校验在 `--check`/热加载阶段完成：负值、`per_second` 为 NaN/±Inf、`burst` 没有 `per_second`、
 非法 `over_quota`、非法时长都会拒绝启动。`qos.enabled: false` 时其余字段仍会
 校验，避免重新开启后行为突变。
 

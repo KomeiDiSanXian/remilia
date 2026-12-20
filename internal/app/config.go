@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -1530,7 +1531,7 @@ func (c *Config) applyDefaults() {
 	if c.QoS.OverQuota == "" {
 		c.QoS.OverQuota = string(qos.OverQuotaWait)
 	}
-	if c.QoS.PerSecond > 0 && c.QoS.Burst == 0 {
+	if c.QoS.PerSecond > 0 && !math.IsInf(c.QoS.PerSecond, 0) && c.QoS.Burst == 0 {
 		c.QoS.Burst = max(int(c.QoS.PerSecond), 1)
 	}
 	if c.HA.Lease.Prefix == "" {
@@ -2385,6 +2386,9 @@ func (c *Config) validateQoS() error {
 		return fmt.Errorf("config: qos.interactive_weight/qos.bulk_weight must be between 1 and 1000, got %d:%d",
 			q.InteractiveWeight, q.BulkWeight)
 	}
+	if math.IsNaN(q.PerSecond) || math.IsInf(q.PerSecond, 0) {
+		return fmt.Errorf("config: qos.per_second must be finite, got %v", q.PerSecond)
+	}
 	if q.PerSecond < 0 {
 		return fmt.Errorf("config: qos.per_second must be >= 0, got %v", q.PerSecond)
 	}
@@ -2482,6 +2486,9 @@ func ParseLogLevel(level string) (slog.Level, error) {
 // validateObservability 校验 tracing/pprof/coredump 的安全约束。
 func (c *Config) validateObservability() error {
 	tr := c.Observability.Tracing
+	if tr.SampleRatio != nil && (math.IsNaN(*tr.SampleRatio) || math.IsInf(*tr.SampleRatio, 0)) {
+		return fmt.Errorf("config: observability.tracing.sample_ratio must be finite, got %v", *tr.SampleRatio)
+	}
 	if tr.Enabled {
 		if strings.TrimSpace(tr.Endpoint) == "" {
 			return errors.New("config: observability.tracing.endpoint is required when tracing is enabled")

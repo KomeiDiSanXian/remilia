@@ -215,7 +215,7 @@ qos:
   dispatch_batch: 32
   interactive_weight: 4
   bulk_weight: 1
-  per_second: 0              # 0 关闭入口速率限制
+  per_second: 0              # 有限非负数；0 关闭入口速率限制
   burst: 0
   daily_quota: 0
   over_quota: wait           # wait | reject
@@ -231,7 +231,7 @@ observability:
     enabled: false
     endpoint: "http://127.0.0.1:4318"
     service_name: remilia
-    sample_ratio: 1.0
+    sample_ratio: 1.0        # 0..1 的有限浮点数
     insecure: true
     headers: {}
   pprof:

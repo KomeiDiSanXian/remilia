@@ -44,7 +44,7 @@ observability:
 | `observability.tracing.enabled` | — | 关闭时所有 tracing helper 走 no-op，无后台 exporter |
 | `observability.tracing.endpoint` | 启用时 | OTLP/HTTP 地址；缺省 scheme 时按 `insecure` 补 `http://`/`https://` |
 | `observability.tracing.service_name` | — | 默认 `remilia`，写入 OTel resource |
-| `observability.tracing.sample_ratio` | — | 默认 `1.0`；`0` = 不采样，子 span 跟随父 span |
+| `observability.tracing.sample_ratio` | — | 默认 `1.0`；必须是 0..1 的有限浮点数（NaN/±Inf 拒绝）；`0` = 不采样，子 span 跟随父 span |
 | `observability.tracing.insecure` | — | 明文 HTTP；连接 TLS collector 时设为 `false` |
 | `observability.tracing.headers` | — | 透传给 OTLP 请求，适合租户/认证头 |
 | `observability.pprof.enabled` | — | 默认 `false`，关闭时 `/debug/pprof/` 返回 404 |
