@@ -51,7 +51,7 @@ func TestLeaderRunStopsHostAndLeavesNoGoroutines(t *testing.T) {
 		Leases:        leases,
 		Owner:         "node-a",
 		TTL:           time.Hour,
-		RenewInterval: time.Hour,
+		RenewInterval: 10 * time.Minute,
 		RetryInterval: time.Hour,
 		NewHost: func() (*Host, error) {
 			return NewHost(HostConfig{Scope: ScopeCluster, Registry: reg})

@@ -18,11 +18,15 @@ type LeaderConfig struct {
 	Key string
 	// Owner 是当前节点标识。
 	Owner string
-	// TTL 是租约时长。
+	// TTL 是租约时长；0 使用默认 30s，负值被 NewLeader 拒绝，生效值必须 > 0。
 	TTL time.Duration
-	// RenewInterval 默认 TTL/3。
+	// RenewInterval 是租约续约 ticker 间隔；0 使用默认 TTL/3（极小 TTL 截断
+	// 为 0 时取 1ns 下限），负值被 NewLeader 拒绝，生效值必须满足
+	// 0 < RenewInterval < TTL；RenewInterval >= TTL 会在租约到期前来不及续约，
+	// 导致 split leadership。
 	RenewInterval time.Duration
-	// RetryInterval 是未抢到/失去租约后的重试间隔，默认 2s。
+	// RetryInterval 是未抢到/失去租约后的重试间隔；0 使用默认 2s，负值被
+	// NewLeader 拒绝，生效值必须 > 0。
 	RetryInterval time.Duration
 	// NewHost 每次成为 leader 时创建全新的 Cluster Host。
 	NewHost func() (*Host, error)
@@ -139,14 +143,39 @@ func newLeaderWithHooks(cfg LeaderConfig, hooks leaderHooks) (*Leader, error) {
 	if cfg.Key == "" {
 		cfg.Key = "cluster/leader"
 	}
-	if cfg.TTL <= 0 {
+	// #680：与 runtime.NewAccountManager 一致，拒绝会让租约在续约前过期的
+	// 时间配置；零值仍按文档取默认值，负值是显式非法值直接拒绝。
+	if cfg.TTL < 0 {
+		return nil, fmt.Errorf("plugin: leader ttl must not be negative (0 uses default 30s), got %s", cfg.TTL)
+	}
+	if cfg.TTL == 0 {
 		cfg.TTL = 30 * time.Second
 	}
-	if cfg.RenewInterval <= 0 {
+	if cfg.RenewInterval < 0 {
+		return nil, fmt.Errorf("plugin: leader renew interval must not be negative (0 uses default ttl/3), got %s", cfg.RenewInterval)
+	}
+	if cfg.RenewInterval == 0 {
 		cfg.RenewInterval = cfg.TTL / 3
+		if cfg.RenewInterval <= 0 {
+			// TTL 极小（如 2ns）时 TTL/3 截断为 0；取 1ns 下限后再由
+			// RenewInterval < TTL 校验决定是否可接受（TTL=1ns 会被拒绝）。
+			cfg.RenewInterval = time.Nanosecond
+		}
+	}
+	if cfg.RenewInterval <= 0 {
+		return nil, fmt.Errorf("plugin: leader renew interval must be > 0, got %s", cfg.RenewInterval)
+	}
+	if cfg.RenewInterval >= cfg.TTL {
+		return nil, fmt.Errorf("plugin: leader renew interval %s must be less than leader ttl %s", cfg.RenewInterval, cfg.TTL)
+	}
+	if cfg.RetryInterval < 0 {
+		return nil, fmt.Errorf("plugin: leader retry interval must not be negative (0 uses default 2s), got %s", cfg.RetryInterval)
+	}
+	if cfg.RetryInterval == 0 {
+		cfg.RetryInterval = 2 * time.Second
 	}
 	if cfg.RetryInterval <= 0 {
-		cfg.RetryInterval = 2 * time.Second
+		return nil, fmt.Errorf("plugin: leader retry interval must be > 0, got %s", cfg.RetryInterval)
 	}
 	now := hooks.now
 	if now == nil {

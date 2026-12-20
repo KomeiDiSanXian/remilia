@@ -219,7 +219,7 @@ qos:
   dispatch_batch: 32
   interactive_weight: 4
   bulk_weight: 1
-  per_second: 0              # 0 关闭入口速率限制
+  per_second: 0              # 0 关闭入口速率限制；必须为有限非负值（拒绝 NaN/±Inf）
   burst: 0
   daily_quota: 0
   over_quota: wait           # wait | reject
@@ -235,7 +235,7 @@ observability:
     enabled: false
     endpoint: "http://127.0.0.1:4318"
     service_name: remilia
-    sample_ratio: 1.0
+    sample_ratio: 1.0        # 0..1 的有限数；NaN/±Inf 始终被校验拒绝
     insecure: true
     headers: {}
   pprof:
@@ -381,7 +381,8 @@ external_plugins:
 
 - 配置支持 `${ENV}` 展开；secrets 建议通过环境变量注入；连接器还支持 `secret_file`（与 `secret` 互斥）。
 - 账号级 `connectors[]` 的合法性与 --check 共用同一严格校验；未知字段、非法模板/URL/头/时长会在启动前失败。详见 [通用入站连接器](../04-operations/CONNECTORS.md)。
-- `--check` 只校验配置（含插件 `ConfigSchema` 与 `ValidateConfig` 深层钩子，例如 `plugins.workflow` 规则/模板/表达式/秘密引用路径错误），不启动平台连接。
+- `--check` 只校验配置（含插件 `ConfigSchema` 与 `ValidateConfig` 深层钩子，例如 `plugins.workflow` 规则/模板/表达式/秘密引用路径错误），不启动平台连接；`qos.per_second` 与 `observability.tracing.sample_ratio` 的 `.nan`/`.inf`/`-.inf` 等非有限值会被明确拒绝（错误含字段路径）。
+- 启动路径、`--check`、插件信任策略解析与热加载写 API 复用同一 `ParseConfig` 校验，因此非法 `qos.per_second`/`observability.tracing.sample_ratio` 同样不会在热加载时被接受。
 - 非回环 `admin.listen` 必须设置 `admin.token` 或至少一个 `admin.tokens`。
 - `remilia doctor --config=config.v2.yaml` 额外检查目录、后端、凭据、插件与时钟偏差（[doctor](DOCTOR.md)）。
 
