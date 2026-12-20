@@ -207,13 +207,12 @@ func projectDoctorConfig(cfg *Config, path string) *doctor.Config {
 			Username: redisUser,
 			Password: redisPass,
 		},
-		Admin:            doctor.AdminConfig{Listen: cfg.Admin.Listen, Token: cfg.Admin.Token, Tokens: len(cfg.Admin.Tokens)},
+		Admin:            doctor.AdminConfig{Listen: cfg.Admin.Listen, Tokens: len(cfg.Admin.Tokens)},
 		Plugins:          cfg.Plugins,
 		PluginPackages:   inspectPluginPackages(cfg, path),
 		Secrets:          cfg.SecretValues(),
 		SecretConfigured: cfg.CheckSecretsConfigured() == nil,
 		QoSQuotaMemory:   cfg.State.Backend == "memory" && cfg.QoS.FairEnabled() && cfg.QoS.Settings().QuotaEnabled(),
-		Warnings:         cfg.DeprecationWarningLines(),
 		HAMode:           cfg.HA.Mode,
 		// #646：目录/监听冲突与 node+file outbox 的 unsafe 显式 opt-in 需投影给
 		// doctor，使告警/失败判定与 --check/启动一致。

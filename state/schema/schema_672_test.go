@@ -69,8 +69,8 @@ func TestAICurrentKnowledgeAndRegistryRecordsPassAndFutureFailClosed672(t *testi
 		t.Fatalf("current KB doc Inspect = (%d, %v), want (2,nil)", v, err)
 	}
 	legacyDoc := []byte(`{"id":"old","text":"legacy"}`)
-	if v, err := Inspect(account+"/ai.kb", "doc:old", legacyDoc); err != nil || v != 0 {
-		t.Fatalf("legacy KB doc Inspect = (%d, %v), want (0,nil)", v, err)
+	if _, err := Inspect(account+"/ai.kb", "doc:old", legacyDoc); !errors.Is(err, ErrMissingSchemaVersion) {
+		t.Fatalf("schema-0 KB doc Inspect err = %v, want ErrMissingSchemaVersion", err)
 	}
 	indexMeta := []byte(`{"schema_version":1,"generation":"g1"}`)
 	if err := Check(account+"/ai.kb", "idx:meta", indexMeta); err != nil {

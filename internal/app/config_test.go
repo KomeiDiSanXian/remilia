@@ -369,19 +369,6 @@ admin:
 	cfg, err = LoadConfig(writeConfigFile(t, adminBaseConfig+`
 admin:
   listen: "127.0.0.1:8090"
-  token: "legacy"
-`))
-	if err != nil {
-		t.Fatalf("LoadConfig legacy: %v", err)
-	}
-	rules, err = cfg.AdminTokenRules()
-	if err != nil || len(rules) != 1 || rules[0].Name != "admin" || rules[0].Role != "owner" || rules[0].Token != "legacy" {
-		t.Fatalf("legacy rules = %+v, %v", rules, err)
-	}
-
-	cfg, err = LoadConfig(writeConfigFile(t, adminBaseConfig+`
-admin:
-  listen: "127.0.0.1:8090"
   tokens:
     - {name: readonly, token: "viewer-token"}
 `))
@@ -439,8 +426,8 @@ func TestAdminTokenRulesFeedControl(t *testing.T) {
 	cfg, err := LoadConfig(writeConfigFile(t, adminBaseConfig+`
 admin:
   listen: "127.0.0.1:8090"
-  token: "legacy-owner"
   tokens:
+    - {name: owner, token: "owner-token", role: owner}
     - {name: viewer, token: "viewer-token", role: viewer}
 `))
 	if err != nil {
@@ -468,9 +455,11 @@ func TestLoadConfigAdminValidation(t *testing.T) {
 		ok   bool
 	}{
 		{
-			name: "token without listen",
+			name: "tokens without listen",
 			body: adminBaseConfig + `
-admin: {token: "secret"}
+admin:
+  tokens:
+    - {name: owner, token: "secret", role: owner}
 `,
 		},
 		{
@@ -513,16 +502,6 @@ admin:
   tokens:
     - {name: a, token: "same", role: viewer}
     - {name: b, token: "same", role: operator}
-`,
-		},
-		{
-			name: "legacy duplicate secret",
-			body: adminBaseConfig + `
-admin:
-  listen: "127.0.0.1:8090"
-  token: "legacy"
-  tokens:
-    - {name: ops, token: "legacy", role: operator}
 `,
 		},
 		{

@@ -3,7 +3,8 @@
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本文对应 #245 的发布流水线。两条发布线共用版本模型，但 tag、工作流和产物不同；
-版本规则见 [41 — v2 版本模型](../notes/41-v2-versioning.md)。
+版本规则见 [41 — v2 版本模型](../notes/41-v2-versioning.md)，预发布数据边界与 v1 迁移兼容见
+[v2 预发布兼容性策略](../v2/pre-release-compatibility.md)。
 
 ## 1. 发布线一览
 
@@ -43,6 +44,8 @@ nightly:      ^remilia-v2\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}$
 
 1. **先准备 CHANGELOG**。在 `CHANGELOG.md` 增加段落；首次发布可以继续用
    `## Unreleased（remilia v2.0.0 / framework v2.0.0）` 同时承载两条版本线。
+   发布说明需链接预发布兼容性策略：beta/RC/nightly/dev 的 v2 数据格式在 2.0 前不保证兼容，
+   仅 v1 数据迁移兼容路径保留。
    稳定版缺失对应段落时发布会在 validate 阶段失败；RC/beta 才会回退到 GitHub 自动生成的 notes。
    发布时工作流会把 tagged commit CI run、release verification workflow 与证据 artifact 链接追加到 CHANGELOG 派生的 Release notes（stable 的 notes 文件存在时）；建议在 CHANGELOG/Release issue 中同时链接高风险模块测试有效性证据（如 #406 记录）。
 2. **提交并推送 `master`**。发布 tag 必须指向已合并的提交，且该提交的 `ci.yml` push run 已成功通过全部必需 job（发布 preflight 会校验）。

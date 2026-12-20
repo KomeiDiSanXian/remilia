@@ -45,9 +45,9 @@ func TestDrainEndpointAuthAndResult(t *testing.T) {
 		calls   int
 	)
 	cfg := Config{
-		Node:  "node-a",
-		Addr:  "127.0.0.1:0",
-		Token: "secret",
+		Node:   "node-a",
+		Addr:   "127.0.0.1:0",
+		Tokens: []TokenRule{{Name: "owner", Token: "secret", Role: RoleOwner}},
 		Accounts: func() []runtime.AccountStatus {
 			return []runtime.AccountStatus{{Account: account, Owned: true, Ready: true}}
 		},
@@ -110,7 +110,7 @@ func TestDrainEndpointAuthAndResult(t *testing.T) {
 	}
 	if len(drainAudit) != 1 || drainAudit[0].Result != "success" ||
 		drainAudit[0].Account != account || drainAudit[0].RemoteAddr == "" ||
-		drainAudit[0].Actor != "admin" || drainAudit[0].Role != RoleOwner {
+		drainAudit[0].Actor != "owner" || drainAudit[0].Role != RoleOwner {
 		t.Fatalf("drain audit = %+v (all audit: %+v)", drainAudit, gotAudit)
 	}
 }

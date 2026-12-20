@@ -39,7 +39,7 @@ func TestVerifyDescriptorDriftAndPolicyEdges(t *testing.T) {
 	})
 	t.Run("source drift", func(t *testing.T) {
 		drifted := desc
-		drifted.Source = trust.SourceProcess
+		drifted.Source = trust.SourceNative
 		err := policy.VerifyDescriptor(drifted, manifest, artifact)
 		if err == nil || !strings.Contains(err.Error(), "source drift") {
 			t.Fatalf("source drift error = %v", err)

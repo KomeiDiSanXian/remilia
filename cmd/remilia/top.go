@@ -52,9 +52,9 @@ func parseTopArgs(args []string, stderr io.Writer) (topOptions, error) {
 	opts := topOptions{Timeout: 10 * time.Second}
 	fs := flag.NewFlagSet("top", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.token/tui.*)")
+	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.tokens/tui.*)")
 	fs.StringVar(&opts.Admin, "admin", "", "override admin listen address (host:port)")
-	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: admin.token or first viewer/operator/owner token)")
+	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: first admin.tokens viewer/operator/owner token)")
 	fs.BoolVar(&opts.JSON, "json", false, "print a deterministic JSON snapshot once and exit")
 	fs.BoolVar(&opts.Once, "once", false, "render one frame and exit")
 	fs.DurationVar(&opts.Interval, "interval", 0, "refresh interval for live mode (default: tui.interval or 2s)")

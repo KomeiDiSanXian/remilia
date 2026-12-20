@@ -376,7 +376,11 @@ func scopeAllows(scope DocumentScope, caller *ScopeContext) bool {
 }
 
 func validateStoredDocument(doc Document) error {
-	if doc.SchemaVersion < 0 || doc.SchemaVersion > DocumentSchemaVersion {
+	if doc.SchemaVersion <= 0 {
+		return fmt.Errorf("%w: missing schema_version (pre-2.0 knowledgebase records are unsupported; current %d)",
+			ErrDocumentSchemaIncompatible, DocumentSchemaVersion)
+	}
+	if doc.SchemaVersion > DocumentSchemaVersion {
 		return fmt.Errorf("%w: document schema version %d (current %d)",
 			ErrDocumentSchemaIncompatible, doc.SchemaVersion, DocumentSchemaVersion)
 	}
@@ -517,7 +521,11 @@ func (kb *KnowledgeBase) readDocumentForScopeUpdateLocked(ctx context.Context, i
 	if doc.ID == "" {
 		doc.ID = id
 	}
-	if doc.SchemaVersion < 0 || doc.SchemaVersion > DocumentSchemaVersion {
+	if doc.SchemaVersion <= 0 {
+		return Document{}, fmt.Errorf("%w: missing schema_version (pre-2.0 knowledgebase records are unsupported; current %d)",
+			ErrDocumentSchemaIncompatible, DocumentSchemaVersion)
+	}
+	if doc.SchemaVersion > DocumentSchemaVersion {
 		return Document{}, fmt.Errorf("%w: document schema version %d (current %d)",
 			ErrDocumentSchemaIncompatible, doc.SchemaVersion, DocumentSchemaVersion)
 	}
@@ -546,12 +554,12 @@ type ScopeMigrationResult struct {
 	IDs       []string `json:"ids,omitempty"`
 }
 
-// MigrateScopes 增量迁移既有 legacy 文档（schema_version 低于当前版本，含
-// 缺失 schema_version 的旧记录）：补写 ScopePolicy 默认 scope（或保留已有
-// 有效 scope）与当前 schema_version；已为当前版本的记录保持不变（幂等）。
-// 当前 schema 下显式删除 scope 的记录继续动态跟随默认策略，不会被迁移覆盖。
-// 损坏/不兼容文档计入 Skipped 并被隔离，不阻断其他文档。迁移不修改正文/
-// 分块/向量索引，也不删除任何旧嵌入条目。
+// MigrateScopes 增量迁移显式 schema_version=1 的旧文档到当前版本：补写
+// ScopePolicy 默认 scope（或保留已有有效 scope）与当前 schema_version；已为
+// 当前版本的记录保持不变（幂等）。缺失 schema_version（版本 0）的预发布记录
+// 不兼容并计入 Skipped，不阻断其他文档。当前 schema 下显式删除 scope 的记录
+// 继续动态跟随默认策略，不会被迁移覆盖。损坏/不兼容文档计入 Skipped 并被隔离。
+// 迁移不修改正文/分块/向量索引，也不删除任何旧嵌入条目。
 func (kb *KnowledgeBase) MigrateScopes(ctx context.Context, opts ScopeMigrationOptions) (ScopeMigrationResult, error) {
 	if kb == nil || kb.store == nil {
 		return ScopeMigrationResult{}, ErrKnowledgeBaseUnavailable

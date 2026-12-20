@@ -64,7 +64,8 @@ func (s *Server) jobReadHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "job path is required", Code: "invalid"})
 		return
 	}
-	// 兼容 v1 尾部动作：.../jobs/<account>/list 与 .../jobs/<account>/<job>/status|history。
+	// 只读端点：.../jobs/<tenant>/<platform>/<account>/list 与
+	// .../jobs/<tenant>/<platform>/<account>/<job>/status|history。
 	if strings.HasSuffix(raw, "/list") {
 		if s.cfg.JobList == nil {
 			writeJSON(w, http.StatusNotFound, errorResponse{Error: "job list endpoint is not enabled", Code: "not_found"})
@@ -143,15 +144,10 @@ func (s *Server) jobReadHandler(w http.ResponseWriter, r *http.Request) {
 func parseJobAccountPath(body string) (identity.AccountRef, error) {
 	body = strings.Trim(body, "/")
 	parts := strings.Split(body, "/")
-	if len(parts) >= 3 {
+	if len(parts) == 3 {
 		if account, err := identity.ParseKey(strings.Join(parts[:3], "/")); err == nil {
-			if len(parts) == 3 {
-				return account, nil
-			}
+			return account, nil
 		}
-	}
-	if len(parts) == 1 {
-		return identity.ParseKey(parts[0])
 	}
 	return identity.AccountRef{}, errors.New("job list path must be <tenant>/<platform>/<account>/list")
 }

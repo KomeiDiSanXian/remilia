@@ -919,8 +919,10 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
 `Query`（默认关键词 BM25 近似结果与旧版一致）、`Import`（v1 JSON 形状兼容）。
 `Query`/`QueryWithOptions`（显式 `Scope *ScopeContext`）与 `kb_search` 均在排序前
 执行 scope 过滤并返回 `Hit.Citation`；无 scope 上下文的调用仅可见 public/默认
-public 文档，显式 restricted 文档 fail closed。`schema_version` 缺失的旧记录保持
-可读并按 `kb.scope.default_visibility` 解析有效可见性（默认 `public`）。
+public 文档，显式 restricted 文档 fail closed。显式 `schema_version=1` 的旧文档保持
+可读并按 `kb.scope.default_visibility` 解析有效可见性（默认 `public`）；缺失
+`schema_version`（schema 0）的预发布记录不再兼容，返回 `ErrDocumentIncompatible`
+并保留原字节（#679）。
 
 ### 7.1 文档摄入、格式与确定性分块
 
@@ -1024,8 +1026,9 @@ Rebuild/Stats`）的内置实现是 `StateVectorIndex`，与文档同处注入�
 - **持久化**：Memory/File/SQLite 后端重启后按索引元数据与记录恢复查询；同一账号
   `state.Scoped` 隔离；`Reindex` 幂等（重复重建结果与全量构建一致），并发写入冲突
   重试，仍冲突返回 `ErrIndexConflict`。
-- **迁移**：旧 v2 文档（无 `chunk_refs`/`content_hash`）保持可读，`Chunks`/`List`/
-  `Stats` 按需计算分块；`/ai kb reindex` 从现有全部文档重建索引且不修改/丢失原文档。
+- **迁移**：显式 `schema_version=1` 的旧文档（无 `chunk_refs`/`content_hash`）保持可读，
+  `Chunks`/`List`/`Stats` 按需计算分块；缺失 `schema_version` 的 schema 0 预发布记录
+  不兼容并保留原字节；`/ai kb reindex` 从现有全部文档重建索引且不修改/丢失原文档。
   分块配置或嵌入 provider/model/dimension 变化后必须执行 reindex（旧索引不会被静默
   混用）；`IndexMeta` 版本不兼容时查询自动回退并报告 `incompatible`。
 
@@ -1058,7 +1061,8 @@ result, err := kb.Import(ctx, data)
 
 - **文档模型与 schema**：`Document.Scope`（`*DocumentScope`）与
   `Document.SchemaVersion` 持久化在 `doc:<id>` 记录中（当前
-  `DocumentSchemaVersion = 2`；旧记录缺失字段视为 legacy）。`DocumentScope` 字段为
+  `DocumentSchemaVersion = 2`；仅显式 `schema_version=1` 可由显式迁移工具升级，
+  缺失 `schema_version` 的预发布记录不兼容）。`DocumentScope` 字段为
   `visibility`（`public`|`restricted`）、`namespaces`/`chats`/`users`/`roles` 列表；
   `Upsert`/`Ingest`（含 JSON 输入 `scope`）与 `/ai kb import` 显式格式文档可在摄入
   时附带 scope，未显式指定时使用 `kb.scope.default_visibility`（默认 `public`）。
@@ -1090,8 +1094,8 @@ result, err := kb.Import(ctx, data)
   `admin` 权限并写入 `Action=ai.kb` 审计（`scope-list`/`scope-set`/`scope-delete`/
   `scope-migrate`，记录文档 ID、规范化 scope、schema 版本与迁移计数；失败/拒绝脱敏）。
   `set`/`delete` 只重写文档记录，不删除或重建嵌入索引。
-- **增量迁移与兼容**：`MigrateScopes` 按文档 ID 排序处理 `schema_version < 2` 的
-  legacy 记录，补写当前 schema 与显式默认 scope（可传入覆盖可见性），支持
+- **增量迁移与兼容**：`MigrateScopes` 按文档 ID 排序处理显式 `schema_version=1` 的
+  旧文档（缺失 schema_version 的 schema 0 记录视为不兼容并跳过），补写当前 schema 与显式默认 scope（可传入覆盖可见性），支持
   `limit` 分批、`dry_run` 预览、取消与失败后幂等重跑；损坏/不兼容记录计入
   `skipped` 并保持原样。当前 schema 下 `scope` 为 nil 的记录继续动态跟随
   `kb.scope.default_visibility`，不会被迁移覆盖。迁移不修改正文/分块，也不删除

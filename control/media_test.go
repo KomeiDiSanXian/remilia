@@ -191,7 +191,7 @@ func TestMediaAdminDisabledAndAuth(t *testing.T) {
 	}
 
 	// 配置 token 后 /api/v1/media 与其他读端点一样需要鉴权。
-	cfg.Token = "secret-token"
+	cfg.Tokens = []TokenRule{{Name: "viewer", Token: "secret-token", Role: RoleViewer}}
 	cfg.MediaStats = func() media.Stats { return media.Stats{Entries: 1} }
 	_, authBase := startServer(t, cfg)
 	if status, _ := get(t, authBase+"/api/v1/media", ""); status != http.StatusUnauthorized {

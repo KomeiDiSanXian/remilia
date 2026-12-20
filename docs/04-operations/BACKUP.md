@@ -62,7 +62,7 @@ namespace/key 排序；空值保持非 nil 空切片语义；TTL 以 `expires_at
 丢弃已过期记录并保留未来过期时间。媒体组件逐行保存安全相对路径（拒绝 `..`、绝对路径、盘符/
 ADS、反斜杠、NUL 与空段）、mode 与 base64 数据。
 
-状态记录在恢复/校验时还会按 `state/schema` 按完整 namespace/key 形状检查版本（#649/#672）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 key `doc:` 当前 `schema_version: 2` / 索引 key `idx:` 当前 `1`）、`interaction` 的 `approval:` 审批记录、`connector:<name>` 的 `cursor` 游标；缺少 `schema_version` 的 legacy 记录按 0 接受。插件子命名空间（如 `<account>/my.ns/ai.kb`、`<account>/my.ns/fsm`）不按核心规则误判。未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。升级二进制或修复记录后重新创建归档即可。
+状态记录在恢复/校验时还会按 `state/schema` 按完整 namespace/key 形状检查版本（#649/#672/#679）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 key `doc:` 当前 `schema_version: 2` / 索引 key `idx:` 当前 `1`）、`interaction` 的 `approval:` 审批记录、`connector:<name>` 的 `cursor` 游标；缺少 `schema_version` 或 `schema_version=0` 的预发布记录不再按 legacy 接受，与未来版本或损坏 JSON 一样在 `backup create` 中记录到 `state_schema_issues[]` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对它们返回 typed schema 错误且不写目标（restore 保持目标原状）。插件子命名空间（如 `<account>/my.ns/ai.kb`、`<account>/my.ns/fsm`）不按核心规则误判。修复/重建预发布记录后重新创建归档即可。
 
 ## 3. 组件分类与默认排除
 
@@ -86,7 +86,7 @@ memory/file/sqlite/Redis 目标与归档解码阶段一律返回 `backup: accoun
 | `media` | 节点级本地媒体缓存目录 `media.dir`（**默认排除**，独立 kind/media 条目） |
 | `plugin-scope` | 节点/cluster 插件作用域状态（独立 kind=`plugin-scope`、account 为空；namespace 限 `@node/<id>/...` 与 `@cluster/...`，**默认排除**，需 `--include-plugin-scope`；组件加密 scope `backup:plugin-state`） |
 
-状态记录同时按 `state/schema` 检查 schema 版本（#649/#672）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 v2 / 索引 v1）、`interaction` 审批记录、`connector:<name>` 游标；缺少 `schema_version` 的 legacy 记录按 0 接受；插件子命名空间不误判。未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/升级后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md)。
+状态记录同时按 `state/schema` 检查 schema 版本（#649/#672/#679）：已知记录 `fsm`、`scheduler`、`jobs`/`job`、`ai.session`、`ai.policy`、`ai.budget`、`ai.quota`、`ai.kb`（文档 v2 / 索引 v1）、`interaction` 审批记录、`connector:<name>` 游标；缺少 `schema_version` 或 `schema_version=0` 的预发布记录不再按 legacy 接受；插件子命名空间不误判。未来版本或损坏 JSON 在 `backup create` 中记录到 `state_schema_issues` 并输出 `warning: state schema mismatch ...`，**原始字节仍写入归档**；`verify`/`decode`/`restore` 对这些记录返回 typed schema 错误且不写目标（restore 保持目标原状）。修复/重建预发布记录后重新创建归档即可。详见 [v2 兼容性矩阵](../v2/compatibility.md) 与 [预发布兼容性策略](../v2/pre-release-compatibility.md)。
 
 默认归档包含所有账号 `state` 组件；`rebuildable`、本地媒体缓存与节点/cluster `plugin-scope`
 状态（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db` 或 Redis `plugin-state:`，

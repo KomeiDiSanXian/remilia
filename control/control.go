@@ -47,11 +47,8 @@ type Config struct {
 	Commit string
 	// Addr 是监听地址，如 127.0.0.1:8090。
 	Addr string
-	// Token 非空时要求 Authorization: Bearer <token>（/healthz、/readyz 除外）。
-	// 它等价于一条 Name="admin"、Role=owner 的兼容规则（#187）。
-	Token string
-	// Tokens 是额外的命名 token 规则（#187）；Token 与 Tokens 至少配置一个时
-	// 所有非健康检查端点都要求 Bearer 鉴权。
+	// Tokens 是命名 token 规则（#187）；非空时所有非健康检查端点都要求
+	// Bearer 鉴权。
 	Tokens []TokenRule
 	// Accounts 返回当前 owner 账号；默认返回空。
 	Accounts func() []runtime.AccountStatus
@@ -239,7 +236,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	tokens, err := normalizeTokenRules(cfg.Token, cfg.Tokens)
+	tokens, err := normalizeTokenRules(cfg.Tokens)
 	if err != nil {
 		return nil, err
 	}
@@ -356,14 +353,12 @@ func New(cfg Config) (*Server, error) {
 		mux.HandleFunc("POST /api/v1/plugins/{name}/disable", s.pluginHandler(PluginDisable))
 	}
 	if cfg.FSMCancel != nil {
-		// 账号 key 仍用三个 path value，避免代理重新解码 %2F（与 drain 一致）。
+		// 账号 key 用三个 path value，避免代理重新解码 %2F（与 drain 一致）。
 		mux.HandleFunc("POST /api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel", s.fsmCancelHandler)
-		// v1 风格的兼容别名：account 是 URL 转义后的 tenant/platform/account。
-		mux.HandleFunc("POST /api/v1/fsm/{account}/{machine}/{chat}/{user}/cancel", s.fsmCancelHandler)
 	}
 	if cfg.JobAction != nil {
 		// 任务名可能包含 '/'（插件常用 "<plugin>/<job>" 前缀）；用尾部通配捕获后
-		// 在 handler 内解析 canonical / v1 兼容两种账号形态。
+		// 在 handler 内按规范三段账号形态解析。
 		mux.HandleFunc("POST /api/v1/jobs/{rest...}", s.jobHandler)
 	}
 	if cfg.JobList != nil || cfg.JobStatus != nil || cfg.JobHistory != nil {

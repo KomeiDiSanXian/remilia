@@ -75,8 +75,7 @@ func (r Role) String() string { return string(r) }
 
 // TokenRule 是一条命名 token 规则（#187）。
 //
-// Name 只用于审计/日志，Token 永远不进入响应或日志。Role 为空时按 viewer 处理；
-// 旧的 admin.token 会被规范化为 Name="admin"、Role=owner 的规则。
+// Name 只用于审计/日志，Token 永远不进入响应或日志。Role 为空时按 viewer 处理。
 type TokenRule struct {
 	Name  string `json:"name"`
 	Token string `json:"-"`
@@ -103,17 +102,16 @@ func ActorFromContext(ctx context.Context) (Actor, bool) {
 	return actor, ok
 }
 
-// NormalizeTokenRules 校验并合并 token 规则；配置层与 control.New 共用同一套
-// 校验，保证 --check 能在启动前发现空 token、重复名称/密钥和非法角色。
-func NormalizeTokenRules(legacy string, extra []TokenRule) ([]TokenRule, error) {
-	return normalizeTokenRules(legacy, extra)
+// NormalizeTokenRules 校验 token 规则；配置层与 control.New 共用同一套校验，
+// 保证 --check 能在启动前发现空 token、重复名称/密钥和非法角色。
+func NormalizeTokenRules(rules []TokenRule) ([]TokenRule, error) {
+	return normalizeTokenRules(rules)
 }
 
-// normalizeTokenRules 把旧 Token 与 Tokens 合并成唯一规则表。
+// normalizeTokenRules 把配置的命名 token 规则校验为唯一规则表。
 //
-// 旧 Token 等价于一个 owner 规则（Name="admin"）。重复的名称或 token 值会让
-// 审计归属和角色判定产生歧义，因此直接拒绝。
-func normalizeTokenRules(legacy string, extra []TokenRule) ([]TokenRule, error) {
+// 重复的名称或 token 值会让审计归属和角色判定产生歧义，因此直接拒绝。
+func normalizeTokenRules(extra []TokenRule) ([]TokenRule, error) {
 	out := make([]TokenRule, 0, len(extra)+1)
 	names := make(map[string]struct{}, len(extra)+1)
 	tokens := make(map[[32]byte]string, len(extra)+1)
@@ -149,11 +147,6 @@ func normalizeTokenRules(legacy string, extra []TokenRule) ([]TokenRule, error) 
 		return nil
 	}
 
-	if strings.TrimSpace(legacy) != "" {
-		if err := add(TokenRule{Name: "admin", Token: legacy, Role: RoleOwner}); err != nil {
-			return nil, err
-		}
-	}
 	for _, rule := range extra {
 		if err := add(rule); err != nil {
 			return nil, err

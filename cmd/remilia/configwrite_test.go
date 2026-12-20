@@ -463,7 +463,7 @@ plugins:
 			_, base := startConfigWriteControlServer(t, control.Config{
 				Node:        "node-config-invalid",
 				Addr:        "127.0.0.1:0",
-				Token:       "owner-token",
+				Tokens:      []control.TokenRule{{Name: "owner", Token: "owner-token", Role: control.RoleOwner}},
 				AuditStore:  audit,
 				ConfigWrite: reloader.WriteConfig,
 				Reload:      reloader.Health,
@@ -521,7 +521,7 @@ plugins:
 		_, base := startConfigWriteControlServer(t, control.Config{
 			Node:        "node-config-minimal",
 			Addr:        "127.0.0.1:0",
-			Token:       "owner-token",
+			Tokens:      []control.TokenRule{{Name: "owner", Token: "owner-token", Role: control.RoleOwner}},
 			Audit:       func(control.AuditEvent) {},
 			ConfigWrite: reloader.WriteConfig,
 		})
@@ -783,7 +783,7 @@ func TestConfigWriteAuditedAndIdempotent(t *testing.T) {
 		_, baseFallback := startConfigWriteControlServer(t, control.Config{
 			Node:        "node-config-fallback",
 			Addr:        "127.0.0.1:0",
-			Token:       ownerToken,
+			Tokens:      []control.TokenRule{{Name: "owner", Token: ownerToken, Role: control.RoleOwner}},
 			ConfigWrite: reloaderFallback.WriteConfig,
 		})
 		status, raw, _ := configWriteRequest(t, http.MethodPut, baseFallback+"/api/v1/config", ownerToken, "", nextRaw)
@@ -1302,7 +1302,7 @@ func TestConfigWriteSchedulerAndReplayRestartRequiredAndHealth(t *testing.T) {
 	_, base := startConfigWriteControlServer(t, control.Config{
 		Node:        "node-config-restart",
 		Addr:        "127.0.0.1:0",
-		Token:       "owner-token",
+		Tokens:      []control.TokenRule{{Name: "owner", Token: "owner-token", Role: control.RoleOwner}},
 		Audit:       func(event control.AuditEvent) { auditMu.Lock(); audits = append(audits, event); auditMu.Unlock() },
 		Idempotency: control.NewMemoryIdempotencyStore(time.Hour),
 		ConfigWrite: reloader.WriteConfig,
@@ -1477,7 +1477,7 @@ func TestConfigWriteInvalidSchedulerRejectedBeforeApply(t *testing.T) {
 	_, base := startConfigWriteControlServer(t, control.Config{
 		Node:        "node-config-invalid-scheduler",
 		Addr:        "127.0.0.1:0",
-		Token:       "owner-token",
+		Tokens:      []control.TokenRule{{Name: "owner", Token: "owner-token", Role: control.RoleOwner}},
 		Audit:       func(control.AuditEvent) {},
 		ConfigWrite: reloader.WriteConfig,
 		Reload:      reloader.Health,

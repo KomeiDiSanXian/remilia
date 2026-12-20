@@ -3,7 +3,7 @@
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
 本目录提供最小可用的 Docker Compose 与 systemd 部署示例。示例默认使用
-`config.example.yaml` 的模板，并给出容器内 `0.0.0.0` 监听与 `admin.token`/`admin.tokens`
+`config.example.yaml` 的模板，并给出容器内 `0.0.0.0` 监听与 `admin.tokens`
 的必要配置说明。
 
 ## 配置准备
@@ -40,7 +40,8 @@ cp config.example.yaml deploy/v2/config/config.v2.yaml
 ```yaml
 admin:
   listen: "0.0.0.0:8090"
-  token: "change-me"       # 非回环 admin 必须配置 admin.token 或至少一个 admin.tokens；所有访问使用 Authorization: Bearer
+  tokens:
+    - {name: owner, token: "change-me", role: owner}  # 非回环 admin 必须至少配置一条命名 token 规则；所有访问使用 Authorization: Bearer
 
 accounts:
   - tenant: default
@@ -77,7 +78,7 @@ sudo chmod 0640 deploy/v2/config/config.v2.yaml
   文件系统只读失败，这是预期的只读模板行为。
 - 发布端口：OneBot `8080:8080`；admin `127.0.0.1:8090:8090`（默认只发布到宿主回环）。
   容器内进程若绑定 `127.0.0.1`，宿主发布端口无法访问；因此必须把 `listen` 改为
-  `0.0.0.0` 并配置 `admin.token` 或 `admin.tokens`。
+  `0.0.0.0` 并配置 `admin.tokens` 命名规则。
 - 数据卷 `remilia-data` 挂载到 `/app/data`；不要指向 v1 的 `data/`。
 - 仅本地 `docker compose -f deploy/v2/docker-compose.yaml config` 校验不会检查远端镜像是否存在。
 
@@ -135,7 +136,7 @@ curl -sSf http://127.0.0.1:8090/readyz
 - `config.example.yaml` 默认不引用环境变量；如果编辑后的配置使用 `${ENV}`，手工执行
   `--check` 时也要加载同一份环境变量（或直接用 `sudo systemctl start remilia`，由
   `ExecStartPre` 在 systemd 注入 `EnvironmentFile` 后校验）。
-- `admin.listen` 绑定非回环地址时必须配置 `admin.token` 或至少一个 `admin.tokens`。
+- `admin.listen` 绑定非回环地址时必须至少配置一条 `admin.tokens` 命名规则。
 - 二进制只处理 SIGINT/SIGTERM，不支持 SIGHUP 热加载；单元文件不声明 `ExecReload`。
   直接编辑配置后使用 `systemctl restart remilia`（不要用 `systemctl reload`）。
 - 配置目录 `/etc/remilia/config.v2.yaml`、数据目录 `/var/lib/remilia`；不要指向 v1 数据。
@@ -204,7 +205,7 @@ curl -sSf http://127.0.0.1:8090/metrics | grep remilia_v2
 - [ ] `--check` 通过
 - [ ] systemd 服务使用非 root 的 `remilia` 用户，配置 `0640`、环境变量文件 `0600`（非 world-readable）
 - [ ] 容器/服务端口可达（或明确只绑回环）
-- [ ] 容器内监听与非回环 `admin.token`/`admin.tokens` 已配置
+- [ ] 容器内监听与非回环 `admin.tokens` 已配置
 - [ ] `${ENV}` secrets 已通过 `env_file`/`EnvironmentFile` 注入
 - [ ] `/healthz`、`/readyz` 正常
 - [ ] `/api/v1/accounts` 中目标账号 `ready: true`

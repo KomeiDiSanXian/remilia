@@ -190,8 +190,6 @@ type Config struct {
 	// QoSQuotaMemory 表示启用了入口配额但 state.backend=memory：配额状态为
 	// 进程内易失，drain/resume/重启会重置（#630，doctor 明确告警）。
 	QoSQuotaMemory bool
-	// Warnings 是配置加载阶段记录的弃用/兼容告警（不含配置值）（#653）。
-	Warnings []string
 	// HAMode 是 ha.mode（standalone/process/node）；用于 node+file outbox 检查（#646）。
 	HAMode string
 	// AllowUnsafeSharedDirs 对应 ha.allow_unsafe_shared_dirs：允许目录重叠时
@@ -262,7 +260,6 @@ type LeaseBackend struct {
 // AdminConfig 是 admin API 配置。
 type AdminConfig struct {
 	Listen string
-	Token  string
 	// Tokens 是命名 token 规则数量（#187）；只用于判断是否配置了鉴权。
 	Tokens int
 }
@@ -573,7 +570,6 @@ func collectSecrets(cfg *Config) []string {
 		cfg.Lease.Password,
 		cfg.Spool.Password,
 		cfg.Outbox.Password,
-		cfg.Admin.Token,
 	}
 	secrets = append(secrets, cfg.Secrets...)
 

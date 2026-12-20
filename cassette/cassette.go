@@ -698,65 +698,6 @@ func requestFingerprintWithOptions(req *http.Request, body []byte, opts Options)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// legacyRequestFingerprint 保留旧版指纹算法，用于兼容读取不含自定义 redaction
-// 配置的既有磁带文件；新录制始终写入新指纹。
-func legacyRequestFingerprint(req *http.Request, body []byte) string {
-	var b strings.Builder
-	b.WriteString(strings.ToUpper(req.Method))
-	b.WriteByte('\n')
-	if req.URL != nil {
-		b.WriteString(strings.ToLower(req.URL.Scheme))
-		b.WriteByte('\n')
-		b.WriteString(strings.ToLower(req.URL.Host))
-		b.WriteByte('\n')
-		b.WriteString(req.URL.EscapedPath())
-		b.WriteByte('\n')
-		if q := req.URL.Query(); len(q) > 0 {
-			keys := make([]string, 0, len(q))
-			for k := range q {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				vals := append([]string(nil), q[k]...)
-				sort.Strings(vals)
-				for _, v := range vals {
-					b.WriteString(k)
-					b.WriteByte('=')
-					b.WriteString(v)
-					b.WriteByte('&')
-				}
-			}
-		}
-	}
-	b.WriteByte('\n')
-	names := make([]string, 0, len(req.Header))
-	for name := range req.Header {
-		lower := strings.ToLower(name)
-		if isSkippedHeader(lower) || isSensitiveHeader(lower, nil) {
-			continue
-		}
-		names = append(names, lower)
-	}
-	sort.Strings(names)
-	for _, lower := range names {
-		var vals []string
-		for name, v := range req.Header {
-			if strings.ToLower(name) == lower {
-				vals = append(vals, v...)
-			}
-		}
-		sort.Strings(vals)
-		b.WriteString(lower)
-		b.WriteByte(':')
-		b.WriteString(strings.Join(vals, "\x00"))
-		b.WriteByte('\n')
-	}
-	b.WriteString(bodyHash(body))
-	sum := sha256.Sum256([]byte(b.String()))
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
 func isSkippedHeader(lower string) bool {
 	switch lower {
 	case "content-length", "connection", "transfer-encoding", "keep-alive", "proxy-connection", "te", "upgrade", "host", "date":

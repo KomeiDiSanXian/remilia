@@ -52,7 +52,7 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 | `spool` | 是 | 是 | wal 只读扫描 `wal.log` 帧与 `commit.json`；redis 只 `PING` |
 | `outbox` | 是 | 是 | file 只读扫描 `outbox.log` 帧；redis 只 `PING` |
 | `media-backend` | 是 | 是 | 媒体缓存关闭时 skip；local 通过；object 离线只校验配置（不联网），`--online` 先解析外部密钥引用再执行只读 `HEAD bucket` 连通性/凭据探测；密钥解析失败不访问 endpoint；不输出 endpoint/凭据 |
-| `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须设置 `admin.token` 或至少一个 `admin.tokens` |
+| `admin` | 是 | 是 | `admin.listen` 必须是 `host:port`；非回环监听必须至少配置一条 `admin.tokens` 命名规则 |
 | `secrets` | 仅配置了密钥引用/provider/加密时 | 是 | 校验 provider 静态配置、本地 env/file 引用缺失/过期、provider 连通性（`--online` 才联网）与信封加密密钥（key id/解码/active）就绪；离线模式跳过外部 provider 网络检查并提示 `--online`；`--online` 在平台/媒体探测前解析全部外部引用；报告不包含任何密钥值。仅设置 `secrets.timeout` 不会追加此行 |
 | `platform-credentials` | 否（skip） | 是 | Telegram `getMe`、Discord `/users/@me`、QQ app token、Satori 事件端点连通性、Milky `get_login_info`；`--online` 外部密钥解析失败时直接失败并跳过所有平台请求（#550） |
 | `plugins` | 是 | 是 | 注册内置插件表，校验 `plugins.<name>` 是否存在、`enabled` 类型、依赖声明（`name@constraint` 版本约束、必选缺失/禁用、scope、必选依赖环与可选依赖缺失/禁用语义，与 Host 启动校验一致；#610），并按插件声明的 `ConfigSchema` 校验配置（类型/必填/枚举/未知键等，与 `--check`/启动一致；不执行插件 Setup） |
@@ -190,7 +190,7 @@ curl -s -H "Authorization: Bearer $REMILIA_ADMIN_TOKEN" \
   条件字段与未知键；`doctor` 不实例化插件、不执行 `Setup` 或依赖运行环境的插件自定义检查。
 - v2 已提供 `observability.pprof` 配置（见 [可观测性](OBSERVABILITY.md)），其字段、token
   规则与非回环监听约束由 `config` 检查（与 `--check` 同一加载校验路径）检查；`admin`
-  检查只验证 `admin.listen` 与 `admin.token`/`admin.tokens` 规则，不探测 pprof listener 连通性。
+  检查只验证 `admin.listen` 与 `admin.tokens` 规则，不探测 pprof listener 连通性；预发布别名 `plugins.lang`/`admin.token` 会在配置校验阶段直接失败（不再输出弃用告警）。
 - `secrets` 检查只在配置了密钥引用、provider（`providers.file.dir`、`providers.vault.url/token`）
   或 `secrets.encryption` 时追加；仅设置 `secrets.timeout` 不改变默认检查数量与输出
   （见 [密钥引用与信封加密](../04-operations/SECRETS.md)）。`plugin-scope-state` 仅在存在

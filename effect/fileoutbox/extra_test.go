@@ -110,12 +110,13 @@ func TestFileOutboxInvalidConfig(t *testing.T) {
 	}
 }
 
-func TestFileOutboxReopenRetentionEvictionAndLegacyCommit(t *testing.T) {
+func TestFileOutboxReopenRetentionEvictionAndUnsupportedLegacyCommit(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	oldAt := time.Unix(1000, 0).UTC()
 	// seq1: 普通旧 commit（时间戳远早于保留窗口）→ 丢弃且不重放。
-	// seq2: 旧版 commit 帧（只有 8 字节 seq，没有时间戳）→ 无法判断保留窗口，丢弃。
+	// seq2: 预发布 8 字节 commit 帧（无时间戳）→ #679 起不再接受，按损坏帧恢复；
+	//       对应效果未受支持提交保护，按 at-least-once 重放。
 	// seq4: 未提交效果 → 重放。
 	// 用 encodeSeq 填充 seq=2 的大端字节。
 	legacyPayload := encodeSeq(2)
@@ -142,21 +143,25 @@ func TestFileOutboxReopenRetentionEvictionAndLegacyCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenAndStart: %v", err)
 	}
-	select {
-	case got := <-sent:
-		if got != "pending" {
-			t.Fatalf("first replay = %q, want pending", got)
+	gotReplay := map[string]int{}
+	for range 2 {
+		select {
+		case got := <-sent:
+			gotReplay[got]++
+		case <-time.After(2 * time.Second):
+			t.Fatalf("replayed effects = %v, want old-legacy + pending", gotReplay)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("pending effect was not replayed")
+	}
+	if gotReplay["old-legacy"] != 1 || gotReplay["pending"] != 1 || gotReplay["old-sent"] != 0 {
+		t.Fatalf("replayed effects = %v, want old-legacy=1 pending=1 old-sent=0", gotReplay)
 	}
 	if err := o.WaitIdle(ctx); err != nil {
 		t.Fatalf("WaitIdle after replay: %v", err)
 	}
-	// WaitIdle 返回后所有 replay 已处理完：不得再有 committed/legacy 效果被发送。
+	// WaitIdle 返回后所有 replay 已处理完：不得再有多余重放。
 	select {
 	case got := <-sent:
-		t.Fatalf("committed/legacy effect replayed: %q", got)
+		t.Fatalf("unexpected extra replay: %q", got)
 	default:
 	}
 	// 旧 commit 已被逐出保留窗口：相同 DedupKey 可再次入队并发送。
@@ -177,11 +182,14 @@ func TestFileOutboxReopenRetentionEvictionAndLegacyCommit(t *testing.T) {
 	if err := o.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// 重写后的日志只包含 pending 与新写入记录，不含被淘汰/旧版 commit 帧。
+	// 重写后的日志只包含受支持的 16 字节 commit 帧，不含 8 字节预发布 commit 帧。
 	frames := readLogFrames(t, dir)
 	for _, fr := range frames {
-		if fr.seq <= 2 || (fr.typ == frameEffect && fr.effect.DedupKey == "old-legacy") {
-			t.Fatalf("evicted/legacy frame retained: typ=%d seq=%d effect=%+v", fr.typ, fr.seq, fr.effect)
+		if fr.typ == frameCommit && len(fr.payload) != commitPayload {
+			t.Fatalf("unsupported legacy commit frame retained: seq=%d len=%d", fr.seq, len(fr.payload))
+		}
+		if fr.seq == 1 {
+			t.Fatalf("evicted seq1 frame retained: typ=%d seq=%d", fr.typ, fr.seq)
 		}
 	}
 	// 重新打开不应重放任何已提交记录。
@@ -208,6 +216,46 @@ func TestFileOutboxReopenRetentionEvictionAndLegacyCommit(t *testing.T) {
 	}
 	if err := o2.Close(ctx); err != nil {
 		t.Fatalf("Close 2: %v", err)
+	}
+}
+
+func TestFileOutboxRejectsLegacyCommitPayload679(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	logData := append(effectFrameBytes(t, 1, eff("legacy-commit", "s")),
+		encodeFrame(frameCommit, encodeSeq(1))...)
+	logData = append(logData, effectFrameBytes(t, 2, eff("pending", "s"))...)
+	if err := os.WriteFile(filepath.Join(dir, "outbox.log"), logData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan string, 4)
+	o, err := OpenAndStart(ctx, Config{
+		Dir: dir, Workers: 1, DoneRetention: time.Hour,
+		Send: func(_ context.Context, e effect.Effect) error { sent <- e.DedupKey; return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = o.Close(context.Background()) }()
+	got := map[string]int{}
+	for range 2 {
+		select {
+		case key := <-sent:
+			got[key]++
+		case <-time.After(2 * time.Second):
+			t.Fatalf("replayed = %v, want both effects replayed (legacy commit rejected)", got)
+		}
+	}
+	if got["legacy-commit"] != 1 || got["pending"] != 1 {
+		t.Fatalf("replayed = %v, want legacy-commit=1 pending=1", got)
+	}
+	if err := o.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, fr := range readLogFrames(t, dir) {
+		if fr.typ == frameCommit && len(fr.payload) == 8 {
+			t.Fatalf("8-byte legacy commit frame survived rewrite: seq=%d", fr.seq)
+		}
 	}
 }
 

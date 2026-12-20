@@ -155,8 +155,9 @@ func TestManagerCacheExpiryAndZeroUpdatedAt573(t *testing.T) {
 		t.Fatalf("expired cache entry not removed: %d", cachedEntries)
 	}
 
-	// 零 UpdatedAt 的旧记录保持兼容：不按 TTL 过期。
-	legacy := `{"machine":"session","scope":"user","chat_id":"chat","user_id":"user","state":"legacy","generation":1}`
+	// 零 UpdatedAt 的当前 schema 记录不按 TTL 过期（#679 起缺 schema_version 的
+	// 预发布记录不再兼容）。
+	legacy := `{"schema_version":1,"machine":"session","scope":"user","chat_id":"chat","user_id":"user","state":"legacy","generation":1}`
 	if err := st.Put(ctx, namespace, "session/chat/user", []byte(legacy)); err != nil {
 		t.Fatalf("Put legacy: %v", err)
 	}

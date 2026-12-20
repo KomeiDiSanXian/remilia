@@ -139,14 +139,14 @@ remilia resume --account default/onebot/10001 --config config.v2.yaml
 
 CLI 通过 admin API 触发，不直接操作租约，避免绕过程序内“先排空再释放”的顺序。
 退出码：`0` 成功、`1` drain 失败/超时（drain-all 为部分/全部失败）、`2` 用法或配置错误。
-未传 `-token` 时会回退 `admin.token` 或首条 operator/owner 命名 token。
+未传 `-token` 时会回退首条 `admin.tokens` operator/owner 命名 token。
 `remilia top`（只读）与 `--json` 快照见 [TOP_TUI.md](./TOP_TUI.md)。
 
 ### Admin API
 
 ```http
 POST /api/v1/accounts/{tenant}/{platform}/{account}/drain
-Authorization: Bearer <admin.token>
+Authorization: Bearer <admin.tokens token>
 ```
 
 - 需要 `operator` 或 `owner` 角色；token/回环规则与其余端点一致，详见

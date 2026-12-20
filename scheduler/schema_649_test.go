@@ -11,27 +11,29 @@ import (
 func TestSchedulerSchemaLegacyMigrationAndFuturePreserved649(t *testing.T) {
 	ctx := context.Background()
 	store := state.NewMemory()
+	// #679：缺失 schema_version 的预发布记录拒绝，不得被注册覆盖。
 	legacy := []byte(`{"name":"legacy","kind":"every","interval":60000000000,"next":"2026-01-01T00:00:00Z","runs":1,"updated_at":"2025-12-31T23:00:00Z"}`)
 	if err := store.Put(ctx, "scheduler", "job/legacy", legacy); err != nil {
 		t.Fatal(err)
 	}
-	clk := time.Date(2025, 12, 31, 23, 30, 0, 0, time.UTC)
-	s := New(WithClock(func() time.Time { return clk }), WithState(store), WithOwnership(newTestOwnership("node-a", 1, true)))
-	st, ok := s.Status("legacy")
-	if !ok || st.Name != "legacy" {
-		t.Fatalf("legacy scheduler status = (%+v, %v)", st, ok)
-	}
-	// 重新注册同名任务触发持久化写回，升级 schema_version=1。
-	if err := s.Every("legacy", time.Minute, func(context.Context) error { return nil }); err != nil {
-		t.Fatalf("migrate legacy job: %v", err)
-	}
-	raw, err := store.Get(ctx, "scheduler", "job/legacy")
-	if err != nil {
+	// 当前 schema 记录可读取。
+	current := []byte(`{"schema_version":1,"name":"current","kind":"every","interval":60000000000,"next":"2026-01-01T00:00:00Z","runs":1,"updated_at":"2025-12-31T23:00:00Z"}`)
+	if err := store.Put(ctx, "scheduler", "job/current", current); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := s.decodeJobRecord(raw)
-	if err != nil || rec.SchemaVersion != schedulerSchemaVersion {
-		t.Fatalf("migrated job = (%+v, %v)", rec, err)
+	clk := time.Date(2025, 12, 31, 23, 30, 0, 0, time.UTC)
+	s := New(WithClock(func() time.Time { return clk }), WithState(store), WithOwnership(newTestOwnership("node-a", 1, true)))
+	if _, ok := s.Status("legacy"); ok {
+		t.Fatal("schema-0 scheduler record unexpectedly loaded")
+	}
+	if err := s.Every("legacy", time.Minute, func(context.Context) error { return nil }); !isErrRecordIncompatible(err) {
+		t.Fatalf("schema-0 scheduler error = %v, want ErrRecordIncompatible", err)
+	}
+	if got, _ := store.Get(ctx, "scheduler", "job/legacy"); string(got) != string(legacy) {
+		t.Fatalf("schema-0 scheduler bytes changed: %q", got)
+	}
+	if st, ok := s.Status("current"); !ok || st.Name != "current" {
+		t.Fatalf("current scheduler status = (%+v, %v)", st, ok)
 	}
 
 	future := []byte(`{"schema_version":99,"name":"future","kind":"every","interval":1000000000}`)

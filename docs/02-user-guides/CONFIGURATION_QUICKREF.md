@@ -20,17 +20,17 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `reload` | 配置轮询：`enabled`、`interval`（最小 1s） |
 | `tui` | `remilia top` 终端默认配置：`interval`、`width`（#430） |
 | `secrets` | 密钥 provider 引用与可选信封加密：`timeout`、`providers`、`encryption`（[密钥引用与信封加密](../04-operations/SECRETS.md)，#429） |
-| `admin` | 管理面：`listen`、`token`（已弃用，最早 v2.9.0 移除，改用 `tokens`）、`tokens`、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)） |
+| `admin` | 管理面：`listen`、`tokens`（命名 `{name, token, role}` 规则）、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)）；预发布 `admin.token` 已移除 |
 | `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`、`affinity`、`anti_affinity`（#236） |
 | `observability` | `tracing`、`pprof`、`coredump`（[可观测性](OBSERVABILITY.md)） |
 | `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`dlq_retention`（#648 有界保留/轮转）、`dlq_max_list_records`、`subscriptions[]`（#237） |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef`，可选 `connectors[]` 配置账号级入站连接器（#439） |
 | `state` | `backend: memory\|file\|sqlite\|redis`，可选 `dir`/`addr`/`max_entries` |
-| `media` | 媒体缓存：`backend: local|object`、`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encrypt_key`，以及 `object_store`（S3-compatible endpoint/bucket/region/凭据/重试，#238/#432） |
+| `media` | 媒体缓存：`backend: local|object`、`dir`、`max_bytes`、`max_entries`、`ttl`、`upload_ttl`、`gc_interval`、`encryption`（多 key 轮换）、仅作预发布缓存迁移输入的 `encrypt_key`（RMEDIAC1 + `remilia media rekey`），以及 `object_store`（S3-compatible endpoint/bucket/region/凭据/重试，#238/#432） |
 | `identity` | 跨平台身份图：`enabled`、`backend`、`dir`、`addr`、`max_entries`（#234） |
 | `dlq` | handler 死信日志：`enabled`、`dir`、`retention`（#648；默认有界 256MiB/100000 条/720h/3 归档） |
 | `i18n` | locale bundle：`dir`、`fallback` |
-| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427）；`plugins.lang` 为已弃用别名（最早 v2.9.0 移除，见 [兼容性矩阵](../v2/compatibility.md)） |
+| `plugins` | 插件配置 map；键是插件 manifest 名；保留键 `plugins.trust`（#239）与 `plugins.registry`（#427）；预发布别名 `plugins.lang` 已移除，使用 `plugins.i18n`（见 [预发布兼容性策略](../v2/pre-release-compatibility.md)） |
 | `external_plugins[]` | WASM 外部插件：`name`、`path`、可选 `version`/`scope`/`events`/`capabilities`/`config_schema`/`limits`/`http`（含 `http.allow_private_networks`，默认 false，#683）；`state_schema_version` 仅允许 `0`/省略（>0 显式拒绝，#676；#186/#649） |
 | `qos` | 公平调度与入口配额：`enabled`、`workers`、`weights`、`max_batch` 等（[QoS](../04-operations/QOS.md)） |
 | `scheduler` | 持久化调度器/作业（#431）：`timezone`、`jitter`、`missed_policy`、`max_backfill`、`history_limit`、`history_retention`、`max_jobs`、`claim_retention`、`jobs[]`（[调度器](../04-operations/SCHEDULER.md)） |
@@ -184,7 +184,7 @@ media:
   ttl: 168h
   upload_ttl: 24h
   gc_interval: 1h
-  encrypt_key: ""            # 可选：历史单密钥 AES-GCM（RMEDIAC1）
+  encrypt_key: ""            # 仅预发布缓存迁移输入（RMEDIAC1）；新部署用 encryption + remilia media rekey 迁移
   # encryption:              # 可选：多 key 媒体加密轮换（#583；新写入为 RMEDIAC2）
   #   active_key_id: "2026-12"
   #   keys:
@@ -383,7 +383,7 @@ external_plugins:
 - 账号级 `connectors[]` 的合法性与 --check 共用同一严格校验；未知字段、非法模板/URL/头/时长会在启动前失败。详见 [通用入站连接器](../04-operations/CONNECTORS.md)。
 - `--check` 只校验配置（含插件 `ConfigSchema` 与 `ValidateConfig` 深层钩子，例如 `plugins.workflow` 规则/模板/表达式/秘密引用路径错误），不启动平台连接；`qos.per_second` 与 `observability.tracing.sample_ratio` 的 `.nan`/`.inf`/`-.inf` 等非有限值会被明确拒绝（错误含字段路径）。
 - 启动路径、`--check`、插件信任策略解析与热加载写 API 复用同一 `ParseConfig` 校验，因此非法 `qos.per_second`/`observability.tracing.sample_ratio` 同样不会在热加载时被接受。
-- 非回环 `admin.listen` 必须设置 `admin.token` 或至少一个 `admin.tokens`。
+- 非回环 `admin.listen` 必须至少配置一条 `admin.tokens` 命名规则。
 - `remilia doctor --config=config.v2.yaml` 额外检查目录、后端、凭据、插件与时钟偏差（[doctor](DOCTOR.md)）。
 
 ## 常见错误
@@ -394,7 +394,7 @@ external_plugins:
 | OneBot 连不上 | `onebot.listen`/`path`/token 不一致，或反向 WS 指向了 v1 |
 | 账号不 ready | lease 被其他节点持有、后端不可用，或账号配置被禁用 |
 | 数据混在一起 | `spool_dir`/`outbox_dir`/`state_dir` 指向了 v1 `data/` |
-| admin 启动被拒绝 | 非回环监听没有配 `admin.token`/`admin.tokens` |
+| admin 启动被拒绝 | 非回环监听没有配 `admin.tokens` 命名规则 |
 
 ## 相关
 

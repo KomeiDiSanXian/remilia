@@ -8,9 +8,10 @@ v2 通过 `plugin/wasm` 在 [wazero](https://wazero.io/) 纯 Go 沙箱中运行 
 插件。wazero 不需要 cgo，也不依赖宿主操作系统的 WASM 运行时；插件与宿主共享
 进程，但只能访问自己的线性内存和宿主显式注册的 `remilia_host` 函数。
 
-**运行时选择**：只实现 WASM。`plugin.SourceProcess` 会被
+**运行时选择**：只实现 WASM。`source: process` 会被
 `plugin.Manifest.Validate` 和 `plugin.Registry.Register` 显式拒绝，错误为
-`process runtime not implemented (use wasm)`。进程插件加载器不在 v2 的支持范围内。
+`process runtime not implemented (use wasm)`。进程插件加载器不在 v2 的支持范围内，
+也不再导出废弃的 process 来源/隔离枚举或哨兵（#679）。
 
 ---
 

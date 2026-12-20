@@ -476,7 +476,8 @@ func TestConfigTopologyErrorsRedactSecrets646(t *testing.T) {
 	body := fmt.Sprintf(`version: 1
 admin:
   listen: "127.0.0.1:18090"
-  token: %q
+  tokens:
+    - {name: owner, token: %q, role: owner}
 accounts:
   - tenant: t
     account: "1"
@@ -495,7 +496,8 @@ accounts:
 	bodyDir := fmt.Sprintf(`version: 1
 admin:
   listen: "127.0.0.1:18090"
-  token: %q
+  tokens:
+    - {name: owner, token: %q, role: owner}
 accounts:
   - tenant: t
     account: "1"

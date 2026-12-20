@@ -52,7 +52,7 @@ go run ./cmd/remilia --config=config.v2.yaml
 - 审计与指标：`GET /api/v1/logs`、`GET /metrics`（Prometheus）
 - 写端点（需 operator/owner）：插件 reload/enable/disable、FSM 取消、任务 run/cancel、账号 drain；owner-only `POST /api/v1/config/reload`（只应用 `logging.*` 热加载子集）与 `PUT /api/v1/config`（校验后原子持久化完整配置、保留 `<config>.bak`、失败回滚并报告 `restart_required`，#452）
 
-设置 `admin.token`（等价 owner）或 `admin.tokens`（viewer/operator/owner）后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须配置 token（`--check` 会提前拒绝缺少 token 的公开监听地址）。写端点支持 `Idempotency-Key`、JSONL 审计与 `X-Request-Id`；配置写入的响应/审计/日志不泄露密钥。headless-first GUI 决策见 [写 API 与 RBAC](docs/02-user-guides/WRITE_API.md)。
+配置 `admin.tokens`（命名规则 + viewer/operator/owner 角色）后，除健康检查外的路径要求 `Authorization: Bearer <token>`；非回环监听必须至少配置一条 token 规则（`--check` 会提前拒绝缺少 token 的公开监听地址）。写端点支持 `Idempotency-Key`、JSONL 审计与 `X-Request-Id`；配置写入的响应/审计/日志不泄露密钥。headless-first GUI 决策见 [写 API 与 RBAC](docs/02-user-guides/WRITE_API.md)。
 
 ## 开发与测试
 
@@ -85,5 +85,5 @@ v1 文档保留在 `docs/` 中并标注为历史；迁移前请先确认目标�
 - `Effect.DedupKey` 由 `Event.DedupKey + handlerID + ordinal` 组成。
 - 插件作用域为 `Account` / `Node` / `Cluster`，依赖方向只能向更宽作用域。
 - 原生 Go 插件是编译期链接、同进程、可信代码；不承诺隔离。
-- 外部 WASM 插件通过 `plugin/wasm` 在 wazero 沙箱运行（`external_plugins`），`SourceProcess` 未实现。
+- 外部 WASM 插件通过 `plugin/wasm` 在 wazero 沙箱运行（`external_plugins`）；`source: process` 未实现，Manifest 校验会明确拒绝。
 - 同一账号不得 v1/v2 双跑；v2 数据目录必须与 v1 `data/` 分离。

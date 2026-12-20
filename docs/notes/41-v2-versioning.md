@@ -43,12 +43,15 @@ v1 曾经把 `cmd/bot` 和 framework 放在同一套 `v1.x.y` tag 下。结果�
 
 ## 4. 兼容承诺
 
-v2.x 内：
+**预发布边界**：v2.0.0 尚未发布；beta/RC/nightly/dev 预发布数据格式不保证与 2.0 兼容，除非在
+[v2 预发布兼容性策略](../v2/pre-release-compatibility.md) 中明确列为 v1 迁移兼容；预发布别名不建立弃用窗口。
+
+v2.0 起正式版本在 v2.x 内：
 
 - 插件 Go API 只增不改；破坏性变更必须 deprecate 一个 minor，再进 v3。
 - 配置只加可选键且带默认值；新增必填键需要自动迁移或显式报错。
 - event/effect wire 只加字段；state 迁移必须可回滚。
-- admin API/CLI 只增不改；废弃项保留至少一个 minor。
+- admin API/CLI 只增不改；已发布废弃项保留至少一个 minor。
 
 ## 5. 与里程碑的关系
 
@@ -70,6 +73,7 @@ v2.x 内：
 
 ## 6. 相关文档
 
+- [v2 预发布兼容性策略](../v2/pre-release-compatibility.md)
 - [v2 发布 runbook](../04-operations/RELEASE_RUNBOOK.md)
 - [文档规范](../STYLE_GUIDE.md)
 - [v1 → v2 迁移与灰度](../02-user-guides/V2_MIGRATION.md)

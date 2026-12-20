@@ -347,7 +347,6 @@ accounts:
       secret: old-onebot-secret
 admin:
   listen: "127.0.0.1:8090"
-  token: old-admin-token
   tokens:
     - name: owner
       token: old-owner-token
@@ -373,7 +372,6 @@ accounts:
       secret: new-onebot-secret
 admin:
   listen: "127.0.0.1:8091"
-  token: new-admin-token
   tokens:
     - name: owner
       token: new-owner-token
@@ -417,7 +415,6 @@ plugins:
 	for _, path := range []string{
 		"accounts[0].onebot.token",
 		"accounts[0].onebot.secret",
-		"admin.token",
 		"admin.tokens[0].token",
 		"observability.tracing.headers.Authorization",
 		"plugins.ai.api_key",
@@ -437,7 +434,6 @@ plugins:
 	for _, secret := range []string{
 		"old-onebot-token", "new-onebot-token",
 		"old-onebot-secret", "new-onebot-secret",
-		"old-admin-token", "new-admin-token",
 		"old-owner-token", "new-owner-token",
 		"old-header-secret", "new-header-secret",
 		"old-ai-key", "new-ai-key",
@@ -451,8 +447,9 @@ plugins:
 	}
 
 	// 新增/删除敏感字段也只显示 [redacted]，并保持 redacted 标记。
-	added := ConfigYAMLDiff([]byte("version: 1\n"), []byte("version: 1\nadmin:\n  token: brand-new\n"))
-	if len(added) != 1 || added[0].Path != "admin.token" || !added[0].Redacted ||
+	baseAccount := "version: 1\naccounts:\n  - account: \"1\"\n    onebot:\n      listen: \"127.0.0.1:8080\"\n"
+	added := ConfigYAMLDiff([]byte(baseAccount), []byte(baseAccount+"      token: brand-new\n"))
+	if len(added) != 1 || added[0].Path != "accounts[0].onebot.token" || !added[0].Redacted ||
 		added[0].Previous != "" || added[0].Current != configRedactedValue {
 		t.Fatalf("added secret diff = %+v", added)
 	}
@@ -481,7 +478,8 @@ func TestCollectConfigSecretsAndRedaction(t *testing.T) {
 	const envSecret = "env-telegram-secret"
 	t.Setenv("REMILIA_TEST_TELEGRAM_TOKEN", envSecret)
 	raw := []byte(`admin:
-  token: literal-admin
+  tokens:
+    - {name: owner, token: literal-admin, role: owner}
 accounts:
   - account: "10001"
     telegram:
@@ -508,7 +506,8 @@ accounts:
       token: parsed-onebot-token
 admin:
   listen: "127.0.0.1:8090"
-  token: parsed-admin-token
+  tokens:
+    - {name: owner, token: parsed-admin-token, role: owner}
 `))
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)

@@ -277,14 +277,11 @@ func TestFSMAndJobEndpoints(t *testing.T) {
 		t.Fatalf("missing fsm = %d %s", got.Status, got.Body)
 	}
 
-	// v1 风格别名：account 作为单个 URL 转义段。
+	// #679：预发布 v1 风格单段账号别名已移除。
 	escapedAccount := url.PathEscape("default/onebot/10001")
 	got = do(t, requestSpec{Method: http.MethodPost, URL: base + "/api/v1/fsm/" + escapedAccount + "/flip/group-1/user-1/cancel"})
-	if got.Status != http.StatusOK {
-		t.Fatalf("alias fsm cancel = %d %s", got.Status, got.Body)
-	}
-	if resp := decodeMutation(t, got.Body); resp.FSM == nil || resp.FSM.Account.Key() != "default/onebot/10001" {
-		t.Fatalf("alias fsm account = %+v", resp.FSM)
+	if got.Status != http.StatusNotFound {
+		t.Fatalf("removed v1 fsm alias = %d, want 404: %s", got.Status, got.Body)
 	}
 
 	jobURL := base + "/api/v1/jobs/default/onebot/10001/plugin/job/run"
@@ -305,12 +302,11 @@ func TestFSMAndJobEndpoints(t *testing.T) {
 		t.Fatalf("unexpected job cancel: %+v", resp.Job)
 	}
 
-	got = do(t, requestSpec{Method: http.MethodPost, URL: base + "/api/v1/jobs/" + escapedAccount + "/plugin/job/run"})
+	// 任务名允许包含 '/'；规范三段账号路径下仍可解析。
+	customJobURL := base + "/api/v1/jobs/default/onebot/10001/plugin/custom/run"
+	got = do(t, requestSpec{Method: http.MethodPost, URL: customJobURL})
 	if got.Status != http.StatusOK {
-		t.Fatalf("alias job run = %d %s", got.Status, got.Body)
-	}
-	if resp := decodeMutation(t, got.Body); resp.Job == nil || resp.Job.Name != "plugin/job" {
-		t.Fatalf("alias job = %+v", resp.Job)
+		t.Fatalf("canonical nested job run = %d %s", got.Status, got.Body)
 	}
 
 	for _, tt := range []struct {

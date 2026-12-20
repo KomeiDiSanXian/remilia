@@ -195,10 +195,10 @@ func TestRejectsMalformedManifest(t *testing.T) {
 		{
 			name: "process source",
 			mutate: func(m *plugin.Manifest) {
-				m.Source = plugin.SourceProcess
-				m.Isolation = plugin.IsolationProcess
+				m.Source = plugin.SourceKind("process")
+				m.Isolation = plugin.Isolation("process")
 			},
-			wantErr:  plugin.ErrProcessNotImplemented,
+			wantErr:  ErrInvalidManifest,
 			wantText: "process runtime not implemented",
 		},
 		{

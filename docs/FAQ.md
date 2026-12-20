@@ -55,7 +55,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 ### 支持 WASM / AI / Dashboard 吗？
 
 - WASM：已实现 `plugin/wasm`（wazero 沙箱、JSON ABI、`external_plugins` 配置）；外部插件可用 `plugin.lock` + ed25519 签名与 `plugins.trust` 做供应链校验，见 [WASM 运行时](06-plugins/WASM_RUNTIME.md) 与 [插件供应链](06-plugins/SUPPLY_CHAIN.md)。
-- process：未实现，`SourceProcess` 会被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）。
+- process：未实现，`source: process` 会被 Manifest 校验拒绝（`process runtime not implemented (use wasm)`）。
 - AI/MCP/Knowledgebase：已实现（#188、#436、#437、#438）：`ai` 框架包 + `builtin/ai` 插件支持 OpenAI/Anthropic/echo provider、多模态引用与流式工具调用、MCP Streamable HTTP/旧版 SSE/stdio（分页、`tools/list_changed` 原子刷新、有界重连与子进程清理）、state/filestore 关键词/混合知识库与 opt-in 消息历史；技能/待办/计划/审批等 v1 能力尚未移植，见 [AI、MCP 与知识库运维](04-operations/AI.md)。
 - 写 API/Dashboard：admin 保留只读视图，并提供 RBAC（viewer/operator/owner）运维写端点、`Idempotency-Key`、审计与 `/api/v1/logs`，见 [写 API 与 RBAC](02-user-guides/WRITE_API.md)。Dashboard/Desktop/Android GUI 不交付，采用 headless-first 决策（见 WRITE_API）；持久化配置写入已由 owner-only `PUT /api/v1/config` 提供（校验 schema/插件、原子持久化并保留 `<config>.bak`、失败回滚、返回已热加载段与 `restart_required`、密钥脱敏，#452），既有 `POST /api/v1/config/reload` 继续应用 `logging.*` 热加载子集。
 - 热加载与可观测性：`logging.*` 支持热加载（[配置热加载](02-user-guides/CONFIG_RELOAD.md)）；OpenTelemetry tracing、受保护 pprof 与 coredump hook 已实现（[可观测性](02-user-guides/OBSERVABILITY.md)），`observability.*` 修改需重启。
@@ -64,7 +64,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 
 ### 如何看健康/指标？
 
-配置 `admin.listen` 后访问 `/healthz`、`/readyz`、`/api/v1/accounts|leases|shards`、`/metrics`；非回环监听必须配置 `admin.token` 或至少一个 `admin.tokens`。`/readyz` 会检查持有账号的 source/适配器健康与跨 scope 依赖 stale。见 [v2 管理 API](02-user-guides/API_SERVER.md) 与 [运维与故障排查](02-user-guides/V2_TROUBLESHOOTING.md)。
+配置 `admin.listen` 后访问 `/healthz`、`/readyz`、`/api/v1/accounts|leases|shards`、`/metrics`；非回环监听必须至少配置一条 `admin.tokens` 命名规则。`/readyz` 会检查持有账号的 source/适配器健康与跨 scope 依赖 stale。见 [v2 管理 API](02-user-guides/API_SERVER.md) 与 [运维与故障排查](02-user-guides/V2_TROUBLESHOOTING.md)。
 
 ### 启动前如何自检？
 

@@ -280,7 +280,7 @@ remilia plugin recover --json
 
 ```
 <state_dir>/
-  state.json            # 受管插件元数据与有界回滚历史（schema 1；legacy schema 0 可读并在写回时升级；未来/损坏 schema 拒绝）
+  state.json            # 受管插件元数据与有界回滚历史（schema 1；预发布 schema 0 已移除，不再兼容读取；未来/损坏 schema 拒绝）
   transaction.json      # 当前事务 journal（仅提交窗口存在）
   tmp/                  # 暂存下载/解包/事务输入，提交或恢复后清理
   backups/<name>/       # 回滚快照的旧 artifact/manifest 备份
@@ -340,7 +340,7 @@ remilia plugin recover --json
 
 - 注册表索引是单文件、有大小上限的 schema 1；不提供分页协议、搜索服务或托管市场。
 - 认证仅支持 Bearer token 环境变量与自定义 CA；不读取系统 keychain、不实现 OAuth/mTLS 客户端证书。
-- 只支持已签名的 `wasm` 外部插件；`builtin`/`native` 仍走构建期信任与 `pluginlint`；`process` 未实现。所有来源 manifest 的 `api_version` 必须严格为 `v2`（#652）；外部 WASM 插件 `state_schema_version` 必须为 `0`/省略（>0 在材料化与配置校验显式拒绝，#676）；包管理状态 schema 1（legacy 0 可读并写回升级）与 legacy 记录 `state_schema_version` 回滚保护见 [v2 兼容性矩阵](../v2/compatibility.md)。
+- 只支持已签名的 `wasm` 外部插件；`builtin`/`native` 仍走构建期信任与 `pluginlint`；`process` 未实现。所有来源 manifest 的 `api_version` 必须严格为 `v2`（#652）；外部 WASM 插件 `state_schema_version` 必须为 `0`/省略（>0 在材料化与配置校验显式拒绝，#676）；包管理状态 schema 1（预发布 schema 0 已移除，不再兼容读取）与 legacy 记录 `state_schema_version` 回滚保护见 [v2 兼容性矩阵](../v2/compatibility.md) 与 [预发布兼容性策略](../v2/pre-release-compatibility.md)。
 - 回滚历史仅保留最近 3 个快照；更早状态需通过注册表重新安装或从备份恢复。
 - SBOM 是精简的确定性组件清单（schema 1），不是完整 SPDX/CycloneDX 文档。
 - 包管理器安装只维护 `external_plugins` 条目，不自动创建 `plugins.<name>` 配置段；插件配置仍由

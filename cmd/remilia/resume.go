@@ -30,10 +30,10 @@ func parseResumeArgs(args []string, stderr io.Writer) (resumeOptions, error) {
 	opts := resumeOptions{Timeout: 30 * time.Second}
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.token)")
+	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.tokens)")
 	fs.StringVar(&opts.Account, "account", "", "account to resume: tenant/platform/account")
 	fs.StringVar(&opts.Admin, "admin", "", "override admin listen address (host:port)")
-	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: admin.token or first operator/owner token)")
+	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: first admin.tokens operator/owner token)")
 	fs.StringVar(&opts.IdempotencyKey, "idempotency-key", "", "optional Idempotency-Key header for safe retries")
 	fs.DurationVar(&opts.Timeout, "timeout", 30*time.Second, "resume timeout")
 	fs.Usage = func() {
@@ -124,9 +124,9 @@ func parseDrainAllArgs(args []string, stderr io.Writer) (drainAllOptions, error)
 	opts := drainAllOptions{Timeout: 60 * time.Second}
 	fs := flag.NewFlagSet("drain-all", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.token)")
+	fs.StringVar(&opts.ConfigPath, "config", "config.v2.yaml", "v2 config path (used for admin.listen/admin.tokens)")
 	fs.StringVar(&opts.Admin, "admin", "", "override admin listen address (host:port)")
-	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: admin.token or first operator/owner token)")
+	fs.StringVar(&opts.Token, "token", "", "override admin bearer token (default: first admin.tokens operator/owner token)")
 	fs.StringVar(&opts.IdempotencyKey, "idempotency-key", "", "optional Idempotency-Key header for safe retries")
 	fs.DurationVar(&opts.Timeout, "timeout", 60*time.Second, "drain-all timeout")
 	fs.Usage = func() {

@@ -67,7 +67,7 @@ ha:
     backend: wal
 ```
 
-- 兼容别名 `plugins.lang`/`admin.token` 会输出一次弃用告警（`--check`/doctor/启动/热加载），仍可工作；最早 `remilia v2.9.0` 移除，迁移方式见 [v2 兼容性矩阵](../v2/compatibility.md)。
+- 预发布别名 `plugins.lang`/`admin.token` 已在 v2.0 前移除：`plugins.lang` 使用 `plugins.i18n`，`admin.token` 使用 `admin.tokens` 的显式 `{name, role}` 规则；`--check`/doctor/启动/热加载会直接拒绝旧键。v2 beta/RC/dev 数据不保证与 2.0 兼容，详见 [v2 预发布兼容性策略](../v2/pre-release-compatibility.md) 与 [v2 兼容性矩阵](../v2/compatibility.md)。
 
 启动（当前从源码；v2.0.0 发布后使用 `./remilia`）：
 
@@ -79,7 +79,7 @@ go run ./cmd/remilia --config=config.v2.yaml
 ```
 
 systemd / 容器示例见 `deploy/v2/remilia.service` 与
-`deploy/v2/docker-compose.yaml`，使用说明、容器内监听地址与 `admin.token` 配置见
+`deploy/v2/docker-compose.yaml`，使用说明、容器内监听地址与 `admin.tokens` 配置见
 仓库中的 `deploy/v2/README.md`。镜像为
 `ghcr.io/komeidisanxian/remilia`，不要复用 v1 镜像。
 
@@ -281,7 +281,7 @@ ha:
 - 原生插件必须无包级可变状态；可用 `go run ./tools/pluginlint ./builtin/...`
   做初步检查（可选）。
 - 外部插件运行时：WASM 已通过 `plugin/wasm`（wazero）实现并支持 `plugins.trust`
-  lockfile/签名校验；`SourceProcess` 未实现，Manifest 校验会明确拒绝。
+  lockfile/签名校验；`source: process` 未实现，Manifest 校验会明确拒绝（`process runtime not implemented (use wasm)`）。
 
 ### 6.1 v1 数据导入
 

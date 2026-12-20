@@ -4,7 +4,7 @@
 >
 > 适用对象：分发构建者、插件作者、部署运维。`builtin/native` 插件由构建过程信任；
 > 本文的验签流程针对 `wasm` 外部插件（运行时见 [WASM_RUNTIME.md](WASM_RUNTIME.md)）。
-> `process` 运行时未实现，`SourceProcess` 会被 Manifest 校验拒绝。
+> `process` 运行时未实现，`source: process` 会被 Manifest 校验拒绝。
 
 ## 1. 威胁模型
 
@@ -256,7 +256,7 @@ go run ./tools/pluginlint -lockfile plugin.lock -write-lock ./builtin/... ./plug
 ## 9. 边界与后续
 
 - `wasm` 运行时由 `plugin/wasm` 实现；`Registry.Verify` 在编译/实例化 guest 之前执行。
-- `process` 运行时未实现；声明 `SourceProcess` 的插件会在 Manifest 校验阶段失败。
+- `process` 运行时未实现；声明 `source: process` 的插件会在 Manifest 校验阶段失败（`process runtime not implemented (use wasm)`）。
 - `builtin/native` 不签名；它们由构建与发布流水线保证完整性。
 - 未知 manifest 字段当前由 `internal/jsonx` 忽略（与 v2 的 schema 只增不改一致）；
   manifest schema 扩展时 `pluginlint` 会因 “unknown field” 明确报错，提醒更新工具。

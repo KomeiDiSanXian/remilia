@@ -200,10 +200,10 @@ func (s *PolicyStore) decode(chatID string, raw []byte) (ChatPolicy, error) {
 	if err := jsonx.Unmarshal(raw, &policy); err != nil {
 		return ChatPolicy{}, fmt.Errorf("%w: invalid json", ErrPolicyCorrupt)
 	}
-	switch {
-	case policy.SchemaVersion == 0:
-		policy.SchemaVersion = PolicySchemaVersion
-	case policy.SchemaVersion != PolicySchemaVersion:
+	if policy.SchemaVersion != PolicySchemaVersion {
+		if policy.SchemaVersion == 0 {
+			return ChatPolicy{}, fmt.Errorf("%w: missing schema_version (pre-2.0 policy records are unsupported)", ErrPolicyIncompatible)
+		}
 		return ChatPolicy{}, fmt.Errorf("%w: schema version %d", ErrPolicyIncompatible, policy.SchemaVersion)
 	}
 	if policy.ChatID != chatID {
@@ -534,10 +534,10 @@ func (s *BudgetStore) decode(chatID string, raw []byte) (BudgetRecord, error) {
 	if err := jsonx.Unmarshal(raw, &rec); err != nil {
 		return BudgetRecord{}, fmt.Errorf("%w: invalid json", ErrBudgetCorrupt)
 	}
-	switch {
-	case rec.SchemaVersion == 0:
-		rec.SchemaVersion = BudgetSchemaVersion
-	case rec.SchemaVersion != BudgetSchemaVersion:
+	if rec.SchemaVersion != BudgetSchemaVersion {
+		if rec.SchemaVersion == 0 {
+			return BudgetRecord{}, fmt.Errorf("%w: missing schema_version (pre-2.0 budget records are unsupported)", ErrBudgetIncompatible)
+		}
 		return BudgetRecord{}, fmt.Errorf("%w: schema version %d", ErrBudgetIncompatible, rec.SchemaVersion)
 	}
 	if rec.ChatID != chatID {

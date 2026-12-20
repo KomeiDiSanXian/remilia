@@ -248,7 +248,6 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 				"SourceBuiltin": string(core.SourceBuiltin),
 				"SourceNative":  string(core.SourceNative),
 				"SourceWASM":    string(core.SourceWASM),
-				"SourceProcess": string(core.SourceProcess),
 			})
 			m.Source = core.SourceKind(value)
 			if err != nil {
@@ -258,7 +257,6 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
 				"IsolationInProc":  string(core.IsolationInProc),
 				"IsolationSandbox": string(core.IsolationSandbox),
-				"IsolationProcess": string(core.IsolationProcess),
 			})
 			m.Isolation = core.Isolation(value)
 			if err != nil {

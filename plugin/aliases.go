@@ -30,11 +30,9 @@ const (
 	SourceBuiltin = core.SourceBuiltin
 	SourceNative  = core.SourceNative
 	SourceWASM    = core.SourceWASM
-	SourceProcess = core.SourceProcess
 
 	IsolationInProc  = core.IsolationInProc
 	IsolationSandbox = core.IsolationSandbox
-	IsolationProcess = core.IsolationProcess
 
 	CapabilityState     = core.CapabilityState
 	CapabilityConfig    = core.CapabilityConfig
@@ -56,9 +54,6 @@ const (
 
 	MaxPluginNameLength = core.MaxPluginNameLength
 )
-
-//pluginlint:allow: ErrProcessNotImplemented is a compatibility alias for the immutable sentinel error defined in plugin/core.
-var ErrProcessNotImplemented = core.ErrProcessNotImplemented
 
 //pluginlint:allow: ErrInvalidCapability is a compatibility alias for the immutable sentinel error defined in plugin/core.
 var ErrInvalidCapability = core.ErrInvalidCapability

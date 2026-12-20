@@ -132,8 +132,8 @@ func TestPluginlintIgnoresGenericManifestJSONAndRejectsInvalidPluginManifest(t *
 		t.Fatalf("generic manifest.json infos=%v err=%v, want ignored", infos, err)
 	}
 	bad := wasmManifestForLint("bad-json")
-	bad.Source = plugin.SourceProcess
-	bad.Isolation = plugin.IsolationProcess
+	bad.Source = plugin.SourceKind("process")
+	bad.Isolation = plugin.Isolation("process")
 	badDir := writeManifestJSONProject(t, bad, nil)
 	if _, err := ScanManifests(badDir); err == nil || !strings.Contains(err.Error(), "process runtime not implemented") {
 		t.Fatalf("process manifest.json error = %v", err)

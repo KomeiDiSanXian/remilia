@@ -5,7 +5,7 @@
 // 显式 `//pluginlint:allow` 注释。
 //
 // 同时静态提取 plugin.Manifest 字面量并调用 Manifest.Validate：声明
-// SourceProcess 的插件会直接失败（v2 未实现进程运行时，#186）。提供
+// source process 的插件会直接失败（v2 未实现进程运行时，#186/#679）。提供
 // -lockfile 时还会检查 lockfile 漂移与外部插件签名。
 //
 // 用法：
@@ -70,8 +70,8 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	// Manifest 静态校验与 lockfile 无关：SourceProcess、未知字段、无法静态
-	// 求值的 Manifest 都应让 pluginlint 失败（#186）。
+	// Manifest 静态校验与 lockfile 无关：source process、未知字段、无法静态
+	// 求值的 Manifest 都应让 pluginlint 失败（#186/#679）。
 	manifests, err := scanManifestDirs(dirs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pluginlint: %v\n", err)

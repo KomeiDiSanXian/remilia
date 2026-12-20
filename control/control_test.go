@@ -208,7 +208,7 @@ func TestAuthAndReady(t *testing.T) {
 	cfg := Config{
 		Node:     "node-a",
 		Addr:     "127.0.0.1:0",
-		Token:    "secret",
+		Tokens:   []TokenRule{{Name: "owner", Token: "secret", Role: RoleOwner}},
 		Accounts: func() []runtime.AccountStatus { return nil },
 		Ready:    func(context.Context) error { return errors.New("fenced") },
 	}
@@ -244,7 +244,7 @@ func TestNewValidation(t *testing.T) {
 	if _, err := New(Config{Node: "n", Addr: ":0"}); err == nil {
 		t.Fatal("tokenless wildcard listen should fail")
 	}
-	if _, err := New(Config{Node: "n", Addr: "0.0.0.0:0", Token: "secret"}); err != nil {
+	if _, err := New(Config{Node: "n", Addr: "0.0.0.0:0", Tokens: []TokenRule{{Name: "owner", Token: "secret", Role: RoleOwner}}}); err != nil {
 		t.Fatalf("token-protected non-loopback listen should be allowed: %v", err)
 	}
 }
@@ -340,7 +340,7 @@ func TestDoctorEndpoint(t *testing.T) {
 		cfg := Config{
 			Node:     "node-a",
 			Addr:     "127.0.0.1:0",
-			Token:    "secret-token",
+			Tokens:   []TokenRule{{Name: "owner", Token: "secret-token", Role: RoleOwner}},
 			Accounts: func() []runtime.AccountStatus { return nil },
 			Doctor:   func(context.Context) doctor.Report { return passing },
 		}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
@@ -14,22 +13,32 @@ func TestKnowledgeDocumentSchemaGoldenLegacyAndFuturePreserved649(t *testing.T) 
 	store := state.NewMemory()
 	kb := NewKnowledgeBase(store, "")
 
+	// #679：缺失 schema_version（schema 0）的预发布文档拒绝并保留原字节。
 	legacy := []byte(`{"id":"legacy","title":"old","text":"legacy body","updated_at":"2026-12-19T00:00:00Z"}`)
 	if err := store.Put(ctx, DefaultKnowledgeNamespace, "doc:legacy", legacy); err != nil {
 		t.Fatal(err)
 	}
-	doc, err := kb.Get(ctx, "legacy")
-	// #556/#649 合并语义：旧记录读取保留 legacy schema_version=0，首次写入升级为当前版本。
-	if err != nil || doc.SchemaVersion != 0 || doc.ID != "legacy" {
-		t.Fatalf("legacy document Get = (%+v, %v)", doc, err)
+	if _, err := kb.Get(ctx, "legacy"); !errors.Is(err, ErrDocumentIncompatible) {
+		t.Fatalf("schema-0 document Get err = %v, want ErrDocumentIncompatible", err)
 	}
-	if _, err := kb.Upsert(ctx, Document{ID: "legacy", Title: "new", Text: "new body"}); err != nil {
-		t.Fatalf("legacy document migrate: %v", err)
+	if _, err := kb.Upsert(ctx, Document{ID: "legacy", Title: "new", Text: "new body"}); !errors.Is(err, ErrDocumentIncompatible) {
+		t.Fatalf("schema-0 document Upsert err = %v, want ErrDocumentIncompatible", err)
 	}
-	raw, _ := store.Get(ctx, DefaultKnowledgeNamespace, "doc:legacy")
-	var decoded Document
-	if err := jsonx.Unmarshal(raw, &decoded); err != nil || decoded.SchemaVersion != DocumentSchemaVersion {
-		t.Fatalf("migrated document = (%s, %+v, %v)", raw, decoded, err)
+	if raw, _ := store.Get(ctx, DefaultKnowledgeNamespace, "doc:legacy"); string(raw) != string(legacy) {
+		t.Fatalf("schema-0 document bytes changed: %q", raw)
+	}
+
+	// 显式 schema_version=1 旧文档仍可由显式 MigrateScopes 迁移到当前版本。
+	v1 := []byte(`{"schema_version":1,"id":"v1","title":"old","text":"legacy body","updated_at":"2026-12-19T00:00:00Z"}`)
+	if err := store.Put(ctx, DefaultKnowledgeNamespace, "doc:v1", v1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kb.MigrateScopes(ctx, ScopeMigrationOptions{}); err != nil {
+		t.Fatalf("migrate v1 document: %v", err)
+	}
+	migrated, err := kb.Get(ctx, "v1")
+	if err != nil || migrated.SchemaVersion != DocumentSchemaVersion {
+		t.Fatalf("migrated v1 document = (%+v, %v)", migrated, err)
 	}
 
 	future := []byte(`{"schema_version":99,"id":"future","title":"newer","text":"newer body"}`)

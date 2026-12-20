@@ -158,7 +158,7 @@ func TestDoctorDocsMatchBehavior551(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"admin.token` 或至少一个 `admin.tokens",
+		"admin.tokens` 命名规则",
 		"observability.pprof",
 		"ConfigSchema",
 		"secrets.timeout",

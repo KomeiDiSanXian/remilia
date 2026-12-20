@@ -39,7 +39,6 @@ const (
 	SourceBuiltin = "builtin"
 	SourceNative  = "native"
 	SourceWASM    = "wasm"
-	SourceProcess = "process"
 )
 
 // 可被 errors.Is 识别的失败原因；调用方（如 plugin/wasm 加载器）
@@ -260,7 +259,7 @@ func (e Entry) validate() error {
 		return fmt.Errorf("plugin %q: version is required", e.Name)
 	}
 	if !validSource(e.Source) {
-		return fmt.Errorf("plugin %q: invalid source %q (builtin|native|wasm|process)", e.Name, e.Source)
+		return fmt.Errorf("plugin %q: invalid source %q (builtin|native|wasm)", e.Name, e.Source)
 	}
 	if err := validateHash("manifest_sha256", e.ManifestSHA256); err != nil {
 		return fmt.Errorf("plugin %q: %w", e.Name, err)
@@ -308,12 +307,12 @@ func validateHash(field, value string) error {
 
 // IsExternalSource 报告来源是否为需要验签的外部代码。
 func IsExternalSource(source string) bool {
-	return source == SourceWASM || source == SourceProcess
+	return source == SourceWASM
 }
 
 func validSource(source string) bool {
 	switch source {
-	case SourceBuiltin, SourceNative, SourceWASM, SourceProcess:
+	case SourceBuiltin, SourceNative, SourceWASM:
 		return true
 	default:
 		return false
@@ -336,7 +335,7 @@ func (d Descriptor) Validate() error {
 		return fmt.Errorf("plugin trust: %s: version is required", d.Name)
 	}
 	if !validSource(d.Source) {
-		return fmt.Errorf("plugin trust: %s: invalid source %q (builtin|native|wasm|process)", d.Name, d.Source)
+		return fmt.Errorf("plugin trust: %s: invalid source %q (builtin|native|wasm)", d.Name, d.Source)
 	}
 	return nil
 }

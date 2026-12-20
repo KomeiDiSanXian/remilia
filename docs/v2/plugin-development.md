@@ -91,7 +91,7 @@ if err := reg.Register(hello.New); err != nil {
 > WASM 插件由 `plugin/wasm` 在 wazero 沙箱中加载，使用独立的 JSON ABI 与
 > `external_plugins` 配置；宿主能力默认全部拒绝，需在 Manifest/`external_plugins`
 > 显式声明 `Capabilities`。见 [WASM 运行时](../06-plugins/WASM_RUNTIME.md)。
-> `SourceProcess` 未实现，Manifest 校验会明确拒绝。
+> `source: process` 未实现，Manifest 校验会明确拒绝（`process runtime not implemented (use wasm)`）。
 
 ## 3. 生命周期
 

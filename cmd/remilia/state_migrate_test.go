@@ -28,10 +28,10 @@ func TestRemiliaStateMigrateCLIFileToSQLiteDryRunIdempotentAndConflicts(t *testi
 		{Namespace: "fsm", Key: "会话", Value: []byte("session-value"), TTL: time.Hour},
 		{Namespace: "fsm", Key: "empty", Value: nil},
 		{Namespace: "permission", Key: "user:1", Value: []byte(`["owner"]`)},
-		{Namespace: "jobs", Key: "job:1", Value: []byte(`{"state":"pending"}`)},
+		{Namespace: "jobs", Key: "job:1", Value: []byte(`{"schema_version":1,"state":"pending"}`)},
 		{Namespace: "acl", Key: "user:2", Value: []byte(`{"deny":true}`)},
 		{Namespace: "welcome", Key: "global:message", Value: []byte("欢迎")},
-		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"etag":"v1"}`)},
+		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"schema_version":1,"etag":"v1"}`)},
 	})
 	sourceEntries := snapshotCLIAccountRaw(t, srcCfgPath, acct)
 	sourceChecksum := state.ChecksumEntries(sourceEntries)
@@ -92,7 +92,7 @@ func TestRemiliaStateMigrateCLIFileToSQLiteDryRunIdempotentAndConflicts(t *testi
 		t.Fatal("migrated TTL key not found")
 	}
 	// connector:<name> 含冒号 namespace 必须可按原 namespace/key 读取（#535）。
-	if got, err := dst.Get(ctx, acct+"/connector:feed", "cursor"); err != nil || string(got) != `{"etag":"v1"}` {
+	if got, err := dst.Get(ctx, acct+"/connector:feed", "cursor"); err != nil || string(got) != `{"schema_version":1,"etag":"v1"}` {
 		t.Fatalf("migrated connector state = (%q, %v), want original namespace", got, err)
 	}
 
@@ -189,7 +189,7 @@ func TestRemiliaStateMigrateCLIRedisRoundTripEnvGated(t *testing.T) {
 		{Namespace: "fsm", Key: "k-键", Value: []byte("v"), TTL: time.Hour},
 		{Namespace: "misc", Key: "empty", Value: nil},
 		{Namespace: "permission", Key: "user:1", Value: []byte("owner")},
-		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"seen":["a"],"etag":"t1"}`)},
+		{Namespace: "connector:feed", Key: "cursor", Value: []byte(`{"schema_version":1,"seen":["a"],"etag":"t1"}`)},
 		{Namespace: "connector:feed:state", Key: "health:last", Value: []byte("up")},
 	})
 	sourceEntries := snapshotCLIAccountRaw(t, srcCfgPath, acct)
@@ -275,7 +275,7 @@ func TestRemiliaStateMigrateCLIRedisRoundTripEnvGated(t *testing.T) {
 	for _, check := range []struct {
 		namespace, key, want string
 	}{
-		{"connector:feed", "cursor", `{"seen":["a"],"etag":"t1"}`},
+		{"connector:feed", "cursor", `{"schema_version":1,"seen":["a"],"etag":"t1"}`},
 		{"connector:feed:state", "health:last", "up"},
 	} {
 		got, err := fileStore.Get(ctx, acct+"/"+check.namespace, check.key)
@@ -340,7 +340,7 @@ func TestRemiliaStateMigrateCLIRedisRoundTripEnvGated(t *testing.T) {
 		t.Fatalf("redis->redis migration checksum = %s, want %s", state.ChecksumEntries(copyEntries), sourceChecksum)
 	}
 	got, err := copyStore.Get(ctx, acct+"/connector:feed", "cursor")
-	if err != nil || string(got) != `{"seen":["a"],"etag":"t1"}` {
+	if err != nil || string(got) != `{"schema_version":1,"seen":["a"],"etag":"t1"}` {
 		t.Fatalf("redis->redis connector state = (%q, %v)", got, err)
 	}
 	// 源数据未被改变。
@@ -385,7 +385,7 @@ func TestConnectorNamespaceMigratesRedisToFile(t *testing.T) {
 		t.Fatalf("open redis source: %v", err)
 	}
 	connectorNS := acct + "/connector:feed"
-	if err := srcStore.Put(ctx, connectorNS, "cursor", []byte(`{"etag":"v1"}`), state.WithTTL(time.Hour)); err != nil {
+	if err := srcStore.Put(ctx, connectorNS, "cursor", []byte(`{"schema_version":1,"etag":"v1"}`), state.WithTTL(time.Hour)); err != nil {
 		t.Fatalf("Put connector cursor: %v", err)
 	}
 	if err := srcStore.Put(ctx, connectorNS, "health:last", []byte("ok")); err != nil {
@@ -426,7 +426,7 @@ func TestConnectorNamespaceMigratesRedisToFile(t *testing.T) {
 		t.Fatalf("file migration checksum = %s, want %s", state.ChecksumEntries(dstEntries), srcChecksum)
 	}
 	got, err := dstStore.Get(ctx, connectorNS, "cursor")
-	if err != nil || string(got) != `{"etag":"v1"}` {
+	if err != nil || string(got) != `{"schema_version":1,"etag":"v1"}` {
 		t.Fatalf("migrated connector cursor = (%q, %v), want original value at connector:feed", got, err)
 	}
 	if _, err := dstStore.Get(ctx, acct+"/connector", "feed:cursor"); !errors.Is(err, state.ErrNotFound) {
