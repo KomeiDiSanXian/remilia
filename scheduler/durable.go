@@ -114,6 +114,9 @@ const (
 	defaultClaimRetention  = 24 * time.Hour
 	maxClaimRecords        = 512
 	missedScanLimit        = 4096
+	// missedCountLimit 限制一次大间隔恢复为 missed 指标/计数扫描的最大触发点数（#688）；
+	// 超过时显式标记 truncated/“>=”，避免把截断值当作精确计数。
+	missedCountLimit = 4 * missedScanLimit
 )
 
 type durableState struct {
@@ -969,11 +972,51 @@ func (s *Scheduler) claimOccurrenceFor(ctx context.Context, name string, occurre
 	return false, nil
 }
 
+// releaseClaimsFor 释放本实例在未提交/未完成执行中创建的 claim（#689）。
+//
+// 仅删除 owner/epoch 完全匹配自己的 claim，绝不误删新 owner/新 epoch 的抢占；
+// 释放后重试可重新执行该触发点（语义仍为 at-least-once）。
+func (s *Scheduler) releaseClaimsFor(name string, occurrences []time.Time, owner string, epoch uint64) {
+	if !s.durableEnabled() || len(occurrences) == 0 || owner == "" {
+		return
+	}
+	if s.dur.ownership != nil {
+		owned, curOwner, curEpoch := s.ownedNow()
+		if !owned || curOwner != owner || curEpoch != epoch {
+			// 已失去所有权/epoch 已变化：不得用陈旧句柄写共享状态或删除新 owner 的 claim。
+			return
+		}
+	}
+	ctx := context.Background()
+	for _, occurrence := range occurrences {
+		key := schedulerClaimKey(name, occurrence)
+		curRaw, err := s.dur.store.Get(ctx, s.dur.namespace, key)
+		if err != nil {
+			if errors.Is(err, state.ErrNotFound) {
+				continue
+			}
+			s.reportPersistError(fmt.Errorf("scheduler: release claim read %s@%s: %w", name, occurrence.Format(time.RFC3339), err))
+			continue
+		}
+		var cur claimRecord
+		if err := jsonx.Unmarshal(curRaw, &cur); err != nil || cur.SchemaVersion != schedulerSchemaVersion || cur.Job != name {
+			continue
+		}
+		if cur.Owner != owner || cur.Epoch != epoch {
+			continue
+		}
+		if _, err := state.DeleteIf(ctx, s.dur.store, s.dur.namespace, key, curRaw); err != nil {
+			s.reportPersistError(fmt.Errorf("scheduler: release claim %s@%s: %w", name, occurrence.Format(time.RFC3339), err))
+		}
+	}
+}
+
 func (c claimRecord) InEpoch(owner string, epoch uint64) bool {
 	return c.Owner == owner && c.Epoch == epoch
 }
 
 type dueTask struct {
-	j           *job
-	occurrences []time.Time
+	j              *job
+	occurrences    []time.Time
+	prevSkipMarked bool
 }

@@ -1,6 +1,6 @@
 # 声明式工作流规则引擎（workflow，#440）
 
-> **状态：当前**（适用：framework v2.10+ / distribution remilia-v2.10+；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.10+ / distribution remilia-v2.10+；最后验证：2026-12-20）
 
 `workflow` 是分发版内置的账号级声明式自动化插件（框架核心包 `workflow/`，插件实现
 `builtin/workflow/`）。它把常见的平台事件、命令、定时器与连接器事件映射为**有界、
@@ -109,7 +109,7 @@ plugins:
 |---|---|---|
 | `event` | `kinds`（必填，事件类型列表） | 匹配指定 `event.Kind` 的事件；支持 `group_message`、`private_message`、`notice`、`interaction`、`member_join` 等全部标准 kind |
 | `command` | `name`、可选 `prefix`（默认 `/`）、可选 `kinds`（默认群/私聊/频道消息） | 按 `command.Parse` 解析正文并匹配命令名；仍走 engine 路由 |
-| `timer` | `every` / `after` / `cron` 三选一；可选 `chat_id`（模板）、`chat_is_group` | 通过账号级 `scheduler` 注册定时任务；合成 `synthetic` 事件再进入 `engine.Process`，同样经过中间件与 dedup |
+| `timer` | `every` / `after` / `cron` 三选一；可选 `chat_id`（模板）、`chat_is_group` | 通过账号级 `scheduler` 注册定时任务；合成 `synthetic` 事件再进入 `engine.Process`，同样经过中间件与 dedup；显式 `chat_id: ""` 编译为空模板并渲染为空会话 ID，省略时也不指定会话 |
 | `connector` | `name`（连接器名）、可选 `kinds` | 匹配 `connector` 入站事件（`event.ID` 以 `connector:<name>:` 开头），复用 `#439` 连接器事件链路 |
 
 定时器规则在离线回放中由虚拟时钟 `Scheduler.RunDue` 确定性驱动；同一触发时刻生成相同
@@ -130,7 +130,7 @@ plugins:
 | `state` | `key`（模板）、`scope`（`chat` 默认/`account`）、`exists`、`equals`/`not_equals`（模板，互斥） | 版本化键 `v1/<scope>/<owner>/<key>`；账号存储本身由 `state.Scoped` 隔离 |
 | `time` | `after`/`before`（`HH:MM` UTC） | 使用注入时钟；跨午夜窗口按 `after > before` 处理 |
 | `rate` | `limit`、`window`（10ms–24h）、`rate_key`（`rule/chat/user/chat_user/account`） | 账号内固定窗口计数；注入时钟驱动，虚拟时钟下完全确定 |
-| `text` | `op`（`equals/not_equals/contains/not_contains/prefix/suffix/regex`）、`pattern`、可选 `value` 模板（默认事件正文）、`case_sensitive` | `regex` 在配置校验阶段预编译 |
+| `text` | `op`（`equals/not_equals/contains/not_contains/prefix/suffix/regex`）、`pattern`、可选 `value` 模板（省略/null 时默认事件正文；显式 `value: ""` 编译为空模板并比较空字符串）、`case_sensitive` | `regex` 在配置校验阶段预编译 |
 | `expression` | `expr` | 白名单表达式语言，见第 5 节 |
 
 `state` 条件的缺失/空值语义：
@@ -139,6 +139,13 @@ plugins:
 - `equals` 要求 key 存在且值等于渲染后的模板结果；key 缺失时恒为 false，因此 `equals: ""` 只匹配“存在的空值”，不匹配缺失 key。
 - `not_equals` 在 key 缺失或存在值不等于渲染结果时为 true；存在空值时 `not_equals: ""` 为 false，缺失 key 时 `not_equals: ""` 为 true。
 - 同时配置 `exists` 与比较字段时按 AND 依次判断（先满足 `exists` 再比较）；同时显式出现 `equals` 与 `not_equals`（包括空字符串）仍在校验阶段拒绝。
+
+`text` 条件的 `value` 语义（#690）：
+
+- 是否使用自定义比较值取决于 `value` 字段是否显式出现（且非 null），而不是字符串是否非空；
+  显式 `value: ""` 同样在配置校验阶段编译，求值时渲染为 `""` 与 `pattern` 比较，绝不回落事件正文。
+- 省略 `value`（或写 `null`）时才使用默认事件正文；非字符串、非法模板或超过
+  `max_template_bytes` 的值按 `rules[i].conditions[j].value` 路径在校验阶段拒绝。
 
 ## 4. 动作
 
@@ -150,13 +157,13 @@ plugins:
 | 类型 | 字段 | 说明与上下文 |
 |---|---|---|
 | `reply` | `text` 模板、`markdown` | 通过当前 `engine.Context.Emit` 向事件会话发送标准 `send` 效果，沿用事件/handler/ordinal 去重键 |
-| `send` | `text` 模板、可选 `chat_id` 模板、`markdown` | 向事件会话或指定会话发送标准效果 |
+| `send` | `text` 模板、可选 `chat_id` 模板、`markdown` | 向事件会话或指定会话发送标准效果；`chat_id` 必须为非空模板字符串（显式 `chat_id: ""` 校验拒绝），省略时使用事件会话 |
 | `command` | `command`（必须在 `exposed_commands` 显式暴露）、`args[]` 模板（保留原始字符串，含空串/前后空白） | 先检查暴露条目的附加权限（Authorizer，fail closed），再构造合成消息事件交给 `engine.Process`；目标命令的 matcher 权限仍由 Engine/Authorizer 正常检查，无法绕过；重复进入工作流由调用旁路与深度/循环护栏阻止。合成命令文本在全部位置参数前插入显式 `--` 并逐个双引号转义（仅转义 `\` 与 `"`，换行/制表/CR 原样保留在引号内），因此任意渲染参数（包括前导 `-`/`--`、字面 `--`、引号/反斜杠、空串与 Unicode）都作为精确的单个位置参数传递，绝不合成 flag；直接用户命令的 `command.Parse` flag 语义不变 |
-| `fsm` | `machine`（必须在 `machines` 声明）、`state` 模板（静态值须为声明状态且按 transitions 可达；模板值执行期校验声明集合与迁移）、可选 `data` 模板 map | 通过 `fsm.Manager` 获取/创建（`Begin`）并保存会话状态；渲染状态非法或迁移不允许时在创建/修改会话前返回动作错误；`dry_run` 不触碰 FSM；声明的同名 machine 已由其它插件注册时复用已有 Definition |
+| `fsm` | `machine`（必须在 `machines` 声明）、`state` 模板（静态值须为声明状态且按 transitions 可达；模板值执行期校验声明集合与迁移）、可选 `data` 模板 map | 通过 `fsm.Manager` 获取/创建（`Begin`）并保存会话状态；渲染状态非法或迁移不允许时在创建/修改会话前返回动作错误；`data` 每个键的值（含显式 `""`）都编译并渲染后写入会话，显式空串写入空字符串，不再被丢弃；`dry_run` 不触碰 FSM；声明的同名 machine 已由其它插件注册时复用已有 Definition |
 | `ai` | `prompt` 模板、可选 `system` 模板、`model`、`max_tokens`、`permission`（默认 `ai.use`）、`reply`（默认 true） | 先按事件发送者执行 `engine.Authorizer`；通过 `Services["ai"]`/可选依赖 `ai` 调用 `workflow.AIService`（`builtin/ai` 实现 `Complete`，复用 Provider 与秘密脱敏）；请求携带账号/会话/规则作用域；离线模式不调用 |
 | `http` | `url` 模板、`method`（默认 GET）、`headers`（值可为模板或 `secret://name` 引用）、`body` 模板、`timeout`、可选 `permission` | 只允许 `https` 或回环 `http`，拒绝 URL 内嵌凭据；响应体与请求体受 `max_http_body_bytes` 限制；优先使用注入的 `plugin.ServiceHTTPClient`（离线 cassette/拒绝守卫兼容，保留调用方重定向策略），未注入时默认客户端对每一跳重定向重新执行 `parseHTTPURL` 端点准入并只允许同源（scheme/host/有效端口一致，拒绝 HTTPS→HTTP 降级与跨源，最多 10 跳），拒绝前清除自定义/秘密头且不把目标 URL 写入错误；请求 context 带账号/会话作用域；错误不包含秘密或响应正文 |
 | `state` | `op`（`set/delete/increment`）、`scope`（`chat` 默认/`account`）、`key` 模板、`set` 的 `value` 模板、`increment` 的 `delta`（默认 1）、可选 `ttl` | 使用版本化键与账号作用域 `state.Store`；键渲染后限制为 `[A-Za-z0-9_.:-]{1,256}`；`increment` 通过有界 CAS 重试循环原子读取并写回，带 `ttl` 时使用原子 `CASWithTTL` 刷新过期时间，冲突耗尽返回明确错误，目标值非整数时返回错误且不修改原值 |
-| `egress` | `text` 模板、可选 `kind`（默认 `notice`）、`chat_id`/`user_id` 模板、可选 `permission` | 通过注入的 `Services["egress"]` 发布合成标准 `event.Event`（账号/平台/会话/发送者作用域）；未注入即为动作失败，不静默回退为消息发送 |
+| `egress` | `text` 模板、可选 `kind`（默认 `notice`）、`chat_id`/`user_id` 模板、可选 `permission` | 通过注入的 `Services["egress"]` 发布合成标准 `event.Event`（账号/平台/会话/发送者作用域）；未注入即为动作失败，不静默回退为消息发送；显式空 `chat_id`/`user_id` 编译为空模板并渲染为空值，不回落事件会话/发送者，`chat_id` 渲染为空时按动作错误处理 |
 
 ### 4.1 非阻塞与死信策略
 
@@ -167,6 +174,22 @@ plugins:
 - 每个动作失败在审计中记录 `workflow.action`（`rule_id`/`action_type`/`action_index`/`status`，
   失败附带脱敏 `error`）；每条规则记录 `workflow.rule`（`rule_id`/`trigger`/`status`）。
 - 持久可靠投递仍由标准 effect/outbox 与 handler DLQ 负责；工作流死信环只做诊断，不替代 outbox。
+
+### 4.2 模板字段的显式空值与省略（#690）
+
+- 配置校验阶段编译所有模板字段，文档编译阶段按字段是否显式出现（含 `""`）保留非 nil
+  模板；显式空字符串渲染为 `""`，不再因 `raw == ""` 被静默丢弃为“未配置”。只有省略字段
+  （或 `null`）才走默认/跳过分支。secret:// 引用头保持原有字面量解析，不在此列。
+- 必填模板（`reply`/`send`/`egress` 的 `text`、`ai.prompt`、`http.url`、`fsm.state`、
+  `state.key`、`text.pattern`/`expr` 等）为空字符串时仍在配置校验阶段按精确字段路径拒绝。
+- 可选模板的保留语义：
+  - `fsm.data` 键存在即编译该值（含 `""`），执行时渲染并写入会话空字符串；省略键/整个 `data` 不写入。
+  - `text.value` 显式 `""` 比较渲染后的空字符串，不回落事件正文；省略/`null` 才使用默认事件正文。
+  - `egress.chat_id`/`user_id` 显式 `""` 渲染为空，不回落事件会话/发送者；`send.chat_id` 仍要求非空。
+  - `ai.system`、`http.body`、`http.headers` 值、`state.value`（`delete`/`increment`，执行期不读取）
+    与 `timer.chat_id` 的显式 `""` 均编译为空模板并渲染为空；`state` 的 `set` 仍要求非空
+    `value` 模板（显式 `""` 按 `rules[i].actions[j].value` 拒绝）。
+  - `command.args` 中的空字符串继续保留为精确空参数（#611）。
 
 ## 5. 模板与表达式
 

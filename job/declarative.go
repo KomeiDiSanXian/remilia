@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"sort"
 
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 )
@@ -106,16 +107,15 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 	}
 
 	type addedEntry struct {
-		id  string
-		e   *entry
-		new bool
+		id     string
+		e      *entry
+		oldRaw []byte
 	}
 	var added []addedEntry
 	durableOwned := false
 	if m.durableEnabled() {
 		durableOwned, _, _ = m.ownedNow()
 	}
-	var deletedOld []string
 	rollback := func(cause error) error {
 		// 撤销本次新增的 cron/ schedules 与持久化记录；恢复内存表后再恢复旧 cron。
 		for _, item := range added {
@@ -135,32 +135,62 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 				}
 			}
 		}
-		// 尽力恢复持久化状态：先清除本次新增/替换记录，再写回旧记录。
-		if durableOwned && m.dur != nil {
-			for _, item := range added {
-				if err := m.dur.store.Delete(context.Background(), m.dur.namespace, jobStateKey(item.id)); err != nil {
-					m.reportPersistError(err)
+		// 按尝试前的精确字节恢复旧记录，并删除本次新建/覆盖产生的记录（#685）。
+		// 注意不能对已被本次覆盖或删除的 key 复用旧的 persistedRaw CAS，否则必然
+		// ErrStaleOwner 并丢失旧记录。
+		var rollbackErrs []error
+		recordRollbackErr := func(err error) {
+			if err == nil {
+				return
+			}
+			rollbackErrs = append(rollbackErrs, err)
+			m.reportPersistError(err)
+		}
+		if m.durableEnabled() && m.dur != nil {
+			ownedNow := true
+			if m.dur.ownership != nil {
+				ownedNow, _, _ = m.ownedNow()
+			}
+			if durableOwned && !ownedNow {
+				recordRollbackErr(fmt.Errorf("%w: rollback interrupted for %v: ownership lost", ErrStaleOwner, detachedIDs(detached)))
+			} else if durableOwned {
+				restored := make(map[string]bool, len(added))
+				for _, item := range added {
+					restored[item.id] = true
+					if len(item.oldRaw) > 0 {
+						recordRollbackErr(m.restorePersistedRawLocked(item.id, item.oldRaw))
+						continue
+					}
+					// 旧条目在尝试前没有持久化字节（或为全新作业）：仅清理本次成功写入的记录。
+					recordRollbackErr(m.deleteRollbackCreatedLocked(item.id, item.e.persistedRaw))
+				}
+				// 被移除的旧作业（以及删除失败/部分删除的旧作业）全部恢复为原字节。
+				var remaining []string
+				for id := range detached {
+					if !restored[id] {
+						remaining = append(remaining, id)
+					}
+				}
+				sort.Strings(remaining)
+				for _, id := range remaining {
+					old := oldEntries[id]
+					if old == nil || len(old.persistedRaw) == 0 {
+						continue
+					}
+					recordRollbackErr(m.restorePersistedRawLocked(id, old.persistedRaw))
+				}
+			} else {
+				// 非 owner 预准备阶段只可能创建新占位记录，不会覆盖旧记录；同样清理它们。
+				for _, item := range added {
+					if len(item.oldRaw) > 0 {
+						continue
+					}
+					recordRollbackErr(m.deleteRollbackCreatedLocked(item.id, item.e.persistedRaw))
 				}
 			}
-			for _, item := range added {
-				old := oldEntries[item.id]
-				if old == nil || len(old.persistedRaw) == 0 {
-					continue
-				}
-				if err := m.persistJobLocked(old, "", 0); err != nil {
-					m.reportPersistError(err)
-				}
-			}
-			for _, id := range deletedOld {
-				old := oldEntries[id]
-				if old == nil || len(old.persistedRaw) == 0 {
-					continue
-				}
-				_ = m.dur.store.Delete(context.Background(), m.dur.namespace, jobStateKey(id))
-				if err := m.persistJobLocked(old, "", 0); err != nil {
-					m.reportPersistError(err)
-				}
-			}
+		}
+		if len(rollbackErrs) > 0 {
+			return errors.Join(cause, fmt.Errorf("job: rollback incomplete: %w", errors.Join(rollbackErrs...)))
 		}
 		return cause
 	}
@@ -174,20 +204,30 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 			old = m.entries[spec.ID] // 理论上已在 detached，仅防御。
 		}
 		e := &entry{spec: cloneSpec(spec), fn: fn, state: StatePending}
+		var oldRaw []byte
 		if old != nil && !old.orphan {
 			copyEntryProgress(e, old)
 			e.persistedRaw = append([]byte(nil), old.persistedRaw...)
-		} else if persisted, raw, loadErr := m.loadPersistedJob(spec.ID); loadErr == nil && persisted != nil {
+			if len(old.persistedRaw) > 0 {
+				oldRaw = append([]byte(nil), old.persistedRaw...)
+			}
+		} else if persisted, raw, loadErr := m.loadPersistedJob(spec.ID); loadErr != nil {
+			// 损坏/未来版本记录必须原样保留并拒绝替换（fail closed）。
+			return rollback(fmt.Errorf("job: load persisted %s: %w", spec.ID, loadErr))
+		} else if persisted != nil {
 			m.applyPersistedLocked(e, *persisted, raw)
 			e.spec = cloneSpec(spec)
 			e.fn = fn
 			e.orphan = false
 			e.running = false
 			e.state = StatePending
+			if len(raw) > 0 {
+				oldRaw = append([]byte(nil), raw...)
+			}
 		}
 		m.entries[spec.ID] = e
 		m.order = append(m.order, spec.ID)
-		added = append(added, addedEntry{id: spec.ID, e: e, new: old == nil})
+		added = append(added, addedEntry{id: spec.ID, e: e, oldRaw: oldRaw})
 
 		if m.durableEnabled() && durableOwned {
 			var persistErr error
@@ -229,10 +269,18 @@ func (m *Manager) ReplaceDeclarative(oldIDs []string, specs []Spec, fn Func) err
 				m.reportPersistError(err)
 				return rollback(err)
 			}
-			deletedOld = append(deletedOld, id)
 		}
 	}
 	return nil
+}
+
+func detachedIDs(detached map[string]*entry) []string {
+	ids := make([]string, 0, len(detached))
+	for id := range detached {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func (m *Manager) validateDeclarativeSpecLocked(spec Spec) error {

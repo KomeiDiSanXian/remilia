@@ -849,6 +849,7 @@ func (p *parseState) parseTrigger(path string, raw any) Trigger {
 				p.addErr(path+".chat_id", err)
 			} else {
 				trigger.ChatID = value
+				trigger.chatIDSet = true
 			}
 		}
 		if rawGroup, exists := obj["chat_is_group"]; exists && rawGroup != nil {
@@ -1092,6 +1093,9 @@ func (p *parseState) parseCondition(path string, raw any) (Condition, bool) {
 				p.addErr(path+".value", err)
 			} else {
 				cond.Value = value
+				// 显式 value（含空字符串）必须保留并编译为空模板；只有省略/null
+				// 才回落默认事件正文（#690）。
+				cond.valueSet = true
 			}
 		}
 		if rawCS, exists := obj["case_sensitive"]; exists && rawCS != nil {
@@ -1179,6 +1183,7 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 				p.add(path+".chat_id", "chat_id must be a non-empty template string")
 			} else if compile("chat_id", value) {
 				action.ChatID = value
+				action.chatIDSet = true
 			}
 		}
 		if value, ok := boolValue(obj["markdown"]); ok {
@@ -1266,6 +1271,7 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 				p.add(path+".system", "system must be a template string")
 			} else if compile("system", value) {
 				action.System = value
+				action.systemSet = true
 			}
 		}
 		if rawModel, exists := obj["model"]; exists && rawModel != nil {
@@ -1365,6 +1371,7 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 				p.add(path+".body", "body must be a template string")
 			} else if compile("body", value) {
 				action.Body = value
+				action.bodySet = true
 			}
 		}
 		if rawTimeout, exists := obj["timeout"]; exists && rawTimeout != nil {
@@ -1417,6 +1424,7 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 				p.add(path+".value", "value must be a template string")
 			} else if compile("value", value) {
 				action.Value = value
+				action.valueSet = true
 			}
 		}
 		if action.Op == "set" && action.Value == "" && strings.TrimSpace(action.Key) != "" {
@@ -1469,7 +1477,11 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 		egressFields := []struct {
 			name   string
 			target *string
-		}{{"chat_id", &action.ChatID}, {"user_id", &action.UserID}}
+			set    *bool
+		}{
+			{"chat_id", &action.ChatID, &action.chatIDSet},
+			{"user_id", &action.UserID, &action.userIDSet},
+		}
 		for _, field := range egressFields {
 			if rawValue, exists := obj[field.name]; exists && rawValue != nil {
 				value, ok := rawValue.(string)
@@ -1477,6 +1489,7 @@ func (p *parseState) parseAction(path string, raw any) (Action, bool) {
 					p.add(path+"."+field.name, "%s must be a template string", field.name)
 				} else if compile(field.name, value) {
 					*field.target = value
+					*field.set = true
 				}
 			}
 		}
@@ -1620,9 +1633,7 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 	if trigger.Cron != "" {
 		ct.cron, _ = scheduler.ParseCron(trigger.Cron)
 	}
-	if trigger.ChatID != "" {
-		ct.chatID, _ = compileTemplate(trigger.ChatID, p.limits.MaxTemplateBytes)
-	}
+	ct.chatID = compileOptional(trigger.ChatID, trigger.chatIDSet, p.limits.MaxTemplateBytes)
 	cr.trigger = ct
 	for i := range rule.Conditions {
 		cond := &rule.Conditions[i]
@@ -1635,16 +1646,11 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 		case ConditionState:
 			cc.key, _ = compileTemplate(cond.Key, p.limits.MaxTemplateBytes)
 			// 显式空字符串同样必须编译为模板指针，避免被当成未配置而跳过比较（#567）。
-			if cond.equalsSet || cond.Equals != "" {
-				cc.equals, _ = compileTemplate(cond.Equals, p.limits.MaxTemplateBytes)
-			}
-			if cond.notEqualsSet || cond.NotEquals != "" {
-				cc.notEquals, _ = compileTemplate(cond.NotEquals, p.limits.MaxTemplateBytes)
-			}
+			cc.equals = compileOptional(cond.Equals, cond.equalsSet, p.limits.MaxTemplateBytes)
+			cc.notEquals = compileOptional(cond.NotEquals, cond.notEqualsSet, p.limits.MaxTemplateBytes)
 		case ConditionText:
-			if cond.Value != "" {
-				cc.value, _ = compileTemplate(cond.Value, p.limits.MaxTemplateBytes)
-			}
+			// 显式 value（含 ""）必须编译；省略才回落事件正文（#690）。
+			cc.value = compileOptional(cond.Value, cond.valueSet, p.limits.MaxTemplateBytes)
 			cc.pattern = cond.Pattern
 			if cond.Op == "regex" {
 				expr := cond.Pattern
@@ -1672,27 +1678,21 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 	for i := range rule.Actions {
 		action := &rule.Actions[i]
 		ca := compiledAction{action: action, reply: true, index: i}
-		compileMaybe := func(raw string) *compiledTemplate {
-			if raw == "" {
-				return nil
-			}
-			tmpl, _ := compileTemplate(raw, p.limits.MaxTemplateBytes)
-			return tmpl
-		}
 		switch action.Type {
 		case ActionReply, ActionSend, ActionEgress:
-			ca.text = compileMaybe(action.Text)
-			ca.chatID = compileMaybe(action.ChatID)
-			ca.userID = compileMaybe(action.UserID)
+			// reply/send/egress 的 text 为必填非空模板，校验阶段已拒绝空串。
+			ca.text, _ = compileTemplate(action.Text, p.limits.MaxTemplateBytes)
+			// send/egress 的可选 chat_id / user_id：显式空串编译为空模板，省略才为 nil。
+			ca.chatID = compileOptional(action.ChatID, action.chatIDSet, p.limits.MaxTemplateBytes)
+			ca.userID = compileOptional(action.UserID, action.userIDSet, p.limits.MaxTemplateBytes)
 		case ActionCommand:
 			for _, arg := range action.Args {
-				// #611：空字符串参数也必须编译为空模板（render 得到 ""），不能被
-				// compileMaybe 的 raw=="" 快速路径变成 nil 模板。
+				// #611/#690：空字符串参数也必须编译为空模板（render 得到 ""）。
 				tmpl, _ := compileTemplate(arg, p.limits.MaxTemplateBytes)
 				ca.args = append(ca.args, tmpl)
 			}
 		case ActionFSM:
-			ca.state = compileMaybe(action.State)
+			ca.state, _ = compileTemplate(action.State, p.limits.MaxTemplateBytes)
 			if len(action.Data) > 0 {
 				ca.data = make(map[string]*compiledTemplate, len(action.Data))
 				keys := make([]string, 0, len(action.Data))
@@ -1701,18 +1701,19 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 				}
 				sort.Strings(keys)
 				for _, key := range keys {
-					ca.data[key] = compileMaybe(action.Data[key])
+					// data 键存在即显式配置，空值也编译为空模板（#690）。
+					ca.data[key] = compileOptional(action.Data[key], true, p.limits.MaxTemplateBytes)
 				}
 			}
 		case ActionAI:
-			ca.prompt = compileMaybe(action.Prompt)
-			ca.system = compileMaybe(action.System)
+			ca.prompt, _ = compileTemplate(action.Prompt, p.limits.MaxTemplateBytes)
+			ca.system = compileOptional(action.System, action.systemSet, p.limits.MaxTemplateBytes)
 			if action.Reply != nil {
 				ca.reply = *action.Reply
 			}
 		case ActionHTTP:
-			ca.url = compileMaybe(action.URL)
-			ca.body = compileMaybe(action.Body)
+			ca.url, _ = compileTemplate(action.URL, p.limits.MaxTemplateBytes)
+			ca.body = compileOptional(action.Body, action.bodySet, p.limits.MaxTemplateBytes)
 			if action.Timeout != "" {
 				ca.timeout, _ = time.ParseDuration(action.Timeout)
 			}
@@ -1730,13 +1731,14 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 					header.segments = segments
 					header.literal = true
 				} else {
-					header.tmpl = compileMaybe(value)
+					// header 键存在即显式配置，空值也编译为空模板。
+					header.tmpl = compileOptional(value, true, p.limits.MaxTemplateBytes)
 				}
 				ca.headers = append(ca.headers, header)
 			}
 		case ActionState:
-			ca.stateKey = compileMaybe(action.Key)
-			ca.value = compileMaybe(action.Value)
+			ca.stateKey, _ = compileTemplate(action.Key, p.limits.MaxTemplateBytes)
+			ca.value = compileOptional(action.Value, action.valueSet, p.limits.MaxTemplateBytes)
 			if action.TTL != "" {
 				ca.ttl, _ = time.ParseDuration(action.TTL)
 			}
@@ -1745,6 +1747,22 @@ func (p *parseState) compileRule(compiled *compiledDocument, rule *Rule, index i
 	}
 	_ = compiled
 	return cr
+}
+
+// compileOptional 编译可选模板字段，区分“省略”与“显式空字符串”（#690）。
+//
+// present 表示字段在配置中显式出现（包括 value/chat_id/body/data 值等为 ""）。
+// 只有未出现且原始值为空时才返回 nil；显式空字符串编译为非 nil 空模板并渲染 ""，
+// 避免校验接受却在编译时被静默丢弃。校验阶段已拒绝非法模板，此处保持忽略错误的约定。
+func compileOptional(raw string, present bool, maxBytes int) *compiledTemplate {
+	if !present && raw == "" {
+		return nil
+	}
+	tmpl, err := compileTemplate(raw, maxBytes)
+	if err != nil {
+		return nil
+	}
+	return tmpl
 }
 
 func secretSet(secrets map[string]string) map[string]struct{} {

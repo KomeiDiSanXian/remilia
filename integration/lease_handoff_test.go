@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -352,6 +353,7 @@ func TestAccountManagerDrainIncompleteRetainsLease(t *testing.T) {
 		t.Fatal("Push r-block failed")
 	}
 	recvWithin(t, handlerStarted, "handler start")
+	recvWithin(t, src.waiting, "source waiting for next delivery")
 
 	drainCtx, cancelDrain := context.WithCancel(ctx)
 	done := make(chan struct {
@@ -420,8 +422,11 @@ func releaseHandlerOnce(release chan struct{}) error {
 // context cancellation (used by Drain to stop intake).
 type cancelSignalSource struct {
 	*mock.Source
-	canceled chan struct{}
-	once     sync.Once
+	canceled    chan struct{}
+	waiting     chan struct{}
+	once        sync.Once
+	waitingOnce sync.Once
+	calls       atomic.Int32
 }
 
 // TestAccountManagerMemoryLeaseHandoff checks the same drain/handoff fencing
@@ -525,10 +530,17 @@ func TestAccountManagerMemoryLeaseHandoff(t *testing.T) {
 }
 
 func newCancelSignalSource(ref identity.AccountRef) *cancelSignalSource {
-	return &cancelSignalSource{Source: mock.NewSource(ref), canceled: make(chan struct{})}
+	return &cancelSignalSource{
+		Source:   mock.NewSource(ref),
+		canceled: make(chan struct{}),
+		waiting:  make(chan struct{}),
+	}
 }
 
 func (s *cancelSignalSource) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	if s.calls.Add(1) == 2 {
+		s.waitingOnce.Do(func() { close(s.waiting) })
+	}
 	d, err := s.Source.Recv(ctx)
 	if ctx.Err() != nil {
 		s.once.Do(func() { close(s.canceled) })

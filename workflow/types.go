@@ -247,6 +247,10 @@ type Trigger struct {
 	Connector   string   `json:"connector,omitempty"`
 	ChatID      string   `json:"chat_id,omitempty"`
 	ChatIsGroup bool     `json:"chat_is_group,omitempty"`
+
+	// chatIDSet 记录 timer trigger 的 chat_id 字段是否在配置中显式出现；
+	// 显式空字符串仍须编译为空模板（#690）。
+	chatIDSet bool
 }
 
 // Condition 描述规则条件。
@@ -275,10 +279,11 @@ type Condition struct {
 	CaseSensitive *bool    `json:"case_sensitive,omitempty"`
 	Expr          string   `json:"expr,omitempty"`
 
-	// equalsSet/notEqualsSet 记录 equals/not_equals 字段是否在配置中显式出现；
-	// Go 零值无法区分“省略”与“显式空字符串”，编译与互斥校验必须依赖显式存在性。
+	// equalsSet/notEqualsSet/valueSet 记录字段是否在配置中显式出现；
+	// Go 零值无法区分“省略”与“显式空字符串”，编译与互斥校验必须依赖显式存在性（#567/#690）。
 	equalsSet    bool
 	notEqualsSet bool
+	valueSet     bool
 }
 
 // Action 描述一个动作。
@@ -312,6 +317,14 @@ type Action struct {
 	TTL        string            `json:"ttl,omitempty"`
 	Kind       string            `json:"kind,omitempty"`
 	UserID     string            `json:"user_id,omitempty"`
+
+	// chatIDSet/userIDSet/systemSet/bodySet/valueSet 记录可选模板字段是否在配置中
+	// 显式出现；显式空字符串必须编译为空模板并渲染为 ""，不能按未配置丢弃（#690）。
+	chatIDSet bool
+	userIDSet bool
+	systemSet bool
+	bodySet   bool
+	valueSet  bool
 }
 
 // AIRequest 是工作流 AI 动作向 AI 服务发出的受限请求。
