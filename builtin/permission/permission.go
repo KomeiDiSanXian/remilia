@@ -87,9 +87,11 @@ type Plugin struct {
 	grants   map[string]map[string]bool
 	// roles 是自定义角色定义；内置 owner/admin/trusted 不在此表。
 	roles map[string]Role
-	// sharedRoles 记录当前定义来自/由租户共享存储管理的自定义角色名（#598）。
-	// 共享定义被降级/删除时据此移除本账号缓存，同时不误删仅配置/本地定义的角色。
-	sharedRoles map[string]bool
+	// roleOrigins 记录每个自定义角色定义的来源与优先级（#687）：
+	// config（plugins.permission.roles，始终优先）/ local（账号本地持久化）/
+	// shared（租户共享存储管理，可刷新/覆盖/删除）。共享刷新不得覆盖或删除
+	// config 角色，也不得用共享删除语义误删仅配置/本地定义的角色。
+	roleOrigins map[string]roleOrigin
 	// userRoles 是 user -> 角色名集合，持久化到 roles:<user>。
 	userRoles map[string]map[string]bool
 	// audit 写入结构化审计记录；未启用 auditlog 时为 nil（空操作）。
@@ -134,8 +136,12 @@ func setup(pctx *plugin.Context) (any, error) {
 		trusted:      stringSet(pctx.Config["trusted"]),
 		grants:       make(map[string]map[string]bool),
 		roles:        roles,
+		roleOrigins:  make(map[string]roleOrigin, len(roles)),
 		userRoles:    make(map[string]map[string]bool),
 		audit:        pctx.Audit,
+	}
+	for name := range roles {
+		p.roleOrigins[name] = roleOriginConfig
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
@@ -586,7 +592,9 @@ func (p *Plugin) rankLockedIDs(ids []string) int {
 // syncSubject 从租户共享存储刷新主体的授权与角色分配（#234、#598）。
 //
 // 同一租户的多个账号实例各有内存缓存；共享存储是主体数据的权威副本。
-// 授权变更（Grant/Revoke）与同步共用 persistMu，避免旧快照覆盖新写入。
+// 授权/角色写操作（Grant/Revoke/AssignRole/RevokeRole 及删除角色清理）使用
+// 共享权威读改写 + CAS 冲突重试，并在持久化成功后才更新本地缓存（#686）；
+// 同步/写操作共用 persistMu，避免本实例并发操作以旧快照覆盖新写入。
 // 共享存储读失败时 fail closed：清掉本账号共享缓存，避免继续授予可能已撤销
 // 的权限；角色定义本身在 refreshRolesForIDs/loadSharedRole 中按需刷新。
 func (p *Plugin) syncSubject(ctx context.Context, subject string) {
@@ -670,8 +678,8 @@ func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 //
 // 每次授权都读取已分配自定义角色的租户定义（“always reading tenant definition”
 // 方案）：角色定义数量有界，换取关联账号间降级/删除立即生效、不会因旧缓存继续
-// 授予已撤销权限。仅对 sharedRoles 管理或共享存在的新定义覆盖本地缓存；共享
-// 缺失时保留纯配置/本地定义。
+// 授予已撤销权限。仅刷新非 config 角色（#687）：config 角色始终优先，共享记录
+// 不会覆盖或删除它；共享-only 角色按来源覆盖/移除。
 func (p *Plugin) refreshRolesForIDs(ctx context.Context, ids []string) {
 	if p.subjectStore == nil {
 		return
@@ -714,7 +722,7 @@ func (p *Plugin) refreshAllKnownRoles(ctx context.Context) {
 			names[name] = true
 		}
 	}
-	for name := range p.sharedRoles {
+	for name := range p.roleOrigins {
 		if !isBuiltinRole(name) {
 			names[name] = true
 		}
@@ -727,11 +735,19 @@ func (p *Plugin) refreshAllKnownRoles(ctx context.Context) {
 
 // loadSharedRole 读取并应用共享角色定义；调用方必须持有 persistMu。
 //
-// 共享记录存在且有效时覆盖本账号缓存并标记 sharedRoles；被删除时移除共享
-// 管理缓存；记录损坏或存储失败时对共享管理缓存 fail closed。仅配置/本地定义
-// 的角色不受共享缺失影响。
+// 角色来源优先级（#687）：config > shared > local（仅当共享记录缺失时保留）。
+// config 角色在共享读取前直接跳过，任何共享记录（陈旧、缺失、损坏或读取失败）
+// 都不能覆盖或删除它。共享记录存在且有效时覆盖非 config 缓存并标记为 shared；
+// 被删除或读取失败时只移除 shared 来源缓存；记录损坏时对非 config 缓存 fail
+// closed。仅配置/本地定义的角色的缺失保护见 invalidateSharedRole。
 func (p *Plugin) loadSharedRole(ctx context.Context, name string) {
 	if p.subjectStore == nil || name == "" || isBuiltinRole(name) {
+		return
+	}
+	p.mu.RLock()
+	origin := p.roleOriginLocked(name)
+	p.mu.RUnlock()
+	if origin == roleOriginConfig {
 		return
 	}
 	raw, err := p.subjectStore.Get(ctx, namespace, roleKeyPrefix+name)
@@ -749,14 +765,18 @@ func (p *Plugin) loadSharedRole(ctx context.Context, name string) {
 			return
 		}
 		p.mu.Lock()
+		if p.roleOriginLocked(name) == roleOriginConfig {
+			p.mu.Unlock()
+			return
+		}
 		if p.roles == nil {
 			p.roles = make(map[string]Role)
 		}
-		if p.sharedRoles == nil {
-			p.sharedRoles = make(map[string]bool)
+		if p.roleOrigins == nil {
+			p.roleOrigins = make(map[string]roleOrigin)
 		}
 		p.roles[name] = role
-		p.sharedRoles[name] = true
+		p.roleOrigins[name] = roleOriginShared
 		p.mu.Unlock()
 	case errors.Is(err, state.ErrNotFound):
 		p.invalidateSharedRole(name, false)
@@ -767,14 +787,21 @@ func (p *Plugin) loadSharedRole(ctx context.Context, name string) {
 }
 
 // invalidateSharedRole 移除共享定义缓存；force=true 用于损坏共享记录 fail closed。
+//
+// config 来源角色永远不受影响（#687）；非 force 时只删除 shared 来源角色，
+// 保留仅本地/配置定义；force 时删除非 config 缓存以避免继续使用陈旧权限。
 func (p *Plugin) invalidateSharedRole(name string, force bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !force && !p.sharedRoles[name] {
+	origin := p.roleOriginLocked(name)
+	if origin == 0 || origin == roleOriginConfig {
+		return
+	}
+	if !force && origin != roleOriginShared {
 		return
 	}
 	delete(p.roles, name)
-	delete(p.sharedRoles, name)
+	delete(p.roleOrigins, name)
 }
 
 // allowsLocked 判断直接授权或角色权限是否覆盖 required；调用方持有 p.mu。
@@ -990,12 +1017,28 @@ func (p *Plugin) lockPersist() func() {
 //
 // #265：persistMu 覆盖“改内存 + 快照 + Put”，保证并发 Grant/Revoke 以同一
 // 顺序应用；持久化失败时回滚内存，调用方能得到明确错误而不是内存/磁盘分叉。
+// #686：usr_ 主体先读取租户共享权威集合，合并目标权限后 CAS 写回（冲突重试），
+// 成功后才更新本地缓存；不能用本账号可能陈旧的快照覆盖其他账号的授权。
 func (p *Plugin) Grant(ctx context.Context, userID, permission string) error {
 	permission = strings.TrimSpace(permission)
 	if permission == "" {
 		return fmt.Errorf("permission: empty permission")
 	}
 	defer p.lockPersist()()
+
+	if p.isSharedSubject(userID) {
+		err := p.mutateSharedSet(ctx, "user:"+userID, func(set map[string]bool) bool {
+			if set[permission] {
+				return false
+			}
+			set[permission] = true
+			return true
+		}, func(set map[string]bool) { p.applySharedGrants(userID, set) })
+		if err != nil {
+			return fmt.Errorf("permission: persist grant %q for %q: %w", permission, userID, err)
+		}
+		return nil
+	}
 
 	p.mu.Lock()
 	if p.grants == nil {
@@ -1022,12 +1065,29 @@ func (p *Plugin) Grant(ctx context.Context, userID, permission string) error {
 
 // Revoke 撤销权限并持久化（#265：与 Grant 共用 persistMu，撤销结果不会被
 // 并发写入的旧快照覆盖）。
+//
+// #686：usr_ 主体在共享权威集合上移除目标权限并 CAS 写回；只有权威集合确实
+// 为空时才条件删除 key，不会因本账号陈旧缓存为空而删除其他账号的授权。
 func (p *Plugin) Revoke(ctx context.Context, userID, permission string) error {
 	permission = strings.TrimSpace(permission)
 	if permission == "" {
 		return fmt.Errorf("permission: empty permission")
 	}
 	defer p.lockPersist()()
+
+	if p.isSharedSubject(userID) {
+		err := p.mutateSharedSet(ctx, "user:"+userID, func(set map[string]bool) bool {
+			if !set[permission] {
+				return false
+			}
+			delete(set, permission)
+			return true
+		}, func(set map[string]bool) { p.applySharedGrants(userID, set) })
+		if err != nil {
+			return fmt.Errorf("permission: persist revoke %q for %q: %w", permission, userID, err)
+		}
+		return nil
+	}
 
 	p.mu.Lock()
 	_, existed := p.grants[userID][permission]
@@ -1136,6 +1196,9 @@ func (p *Plugin) load(ctx context.Context) error {
 	if p.roles == nil {
 		p.roles = make(map[string]Role)
 	}
+	if p.roleOrigins == nil {
+		p.roleOrigins = make(map[string]roleOrigin)
+	}
 	for _, item := range roleItems {
 		name := strings.TrimPrefix(item.Key, roleKeyPrefix)
 		if name == "" {
@@ -1151,9 +1214,11 @@ func (p *Plugin) load(ctx context.Context) error {
 			continue
 		}
 		if _, exists := p.roles[name]; exists {
+			// 配置角色优先（#687），持久化副本不覆盖。
 			continue
 		}
 		p.roles[name] = role
+		p.roleOrigins[name] = roleOriginLocal
 	}
 	// 用户角色分配与直接授权分开持久化，避免角色名和权限串混淆。
 	assignmentItems, err := p.store.List(ctx, namespace, rolesKeyPrefix, 0)
@@ -1218,33 +1283,39 @@ func (p *Plugin) loadShared(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("permission: load shared roles: %w", err)
 	}
+	if p.roleOrigins == nil {
+		p.roleOrigins = make(map[string]roleOrigin)
+	}
 	for _, item := range roleItems {
 		name := strings.TrimPrefix(item.Key, roleKeyPrefix)
 		if name == "" {
 			continue
 		}
+		if p.roleOriginLocked(name) == roleOriginConfig {
+			// 配置角色优先于共享定义（#687）：冲突共享记录被忽略，保持 config 来源。
+			continue
+		}
 		var role Role
+		rawValid := true
 		if jsonx.Unmarshal(item.Value, &role) != nil {
-			continue
+			rawValid = false
+		} else {
+			role.Name = name
+			role = normalizeRole(role)
+			if validateRole(role) != nil {
+				rawValid = false
+			}
 		}
-		role.Name = name
-		role = normalizeRole(role)
-		if validateRole(role) != nil {
-			continue
-		}
-		if p.sharedRoles == nil {
-			p.sharedRoles = make(map[string]bool)
-		}
-		if _, exists := p.roles[name]; exists {
-			// 本地/配置角色已存在时仍标记共享管理，确保共享删除可传播。
-			p.sharedRoles[name] = true
+		if !rawValid {
+			// 损坏共享记录 fail closed，但不删除配置角色。
+			p.invalidateSharedRole(name, true)
 			continue
 		}
 		if p.roles == nil {
 			p.roles = make(map[string]Role)
 		}
 		p.roles[name] = role
-		p.sharedRoles[name] = true
+		p.roleOrigins[name] = roleOriginShared
 	}
 	assignmentItems, err := p.subjectStore.List(ctx, namespace, rolesKeyPrefix, 0)
 	if err != nil {

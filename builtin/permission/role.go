@@ -34,6 +34,34 @@ const (
 	rolesKeyPrefix = "roles:"
 )
 
+// roleOrigin 标识自定义角色定义的来源与优先级（#687）。
+//
+// 优先级：config > shared > local。
+//   - config：来自 plugins.permission.roles，始终优先，共享刷新不得覆盖或删除；
+//   - shared：来自租户共享存储（或运行时定义并写入共享存储），可被共享刷新
+//     降级/覆盖，共享缺失或损坏时 fail closed 移除；
+//   - local：仅来自账号本地持久化，共享记录存在时可由 shared 覆盖，共享缺失
+//     时保留本地定义。
+type roleOrigin uint8
+
+const (
+	roleOriginConfig roleOrigin = iota + 1
+	roleOriginLocal
+	roleOriginShared
+)
+
+// roleOriginLocked 返回角色来源；调用方持有 p.mu。手工构造/旧缓存中已存在但
+// 未登记来源的角色按 config 处理，确保不会被共享刷新误删（#687）。
+func (p *Plugin) roleOriginLocked(name string) roleOrigin {
+	if origin, ok := p.roleOrigins[name]; ok {
+		return origin
+	}
+	if _, ok := p.roles[name]; ok {
+		return roleOriginConfig
+	}
+	return 0
+}
+
 var (
 	// ErrRoleNotFound 表示角色未定义。
 	ErrRoleNotFound = errors.New("permission: role not found")
@@ -454,6 +482,10 @@ func (p *Plugin) DefineRoleChecked(ctx context.Context, actor string, role Role)
 
 // defineRole 先持久化再发布到内存（#357）：写入失败时内存角色表保持不变。
 // persistMu 串行化共享角色定义的写入与跨账号刷新/删除（#598）。
+//
+// 来源规则（#687）：运行时改写 config 角色时仍保留 config 来源，避免后续
+// 共享刷新用其他账号的共享记录覆盖本实例的配置优先角色；非 config 角色在
+// 启用身份共享时记为 shared，否则记为 local。重启后 config 定义重新优先。
 func (p *Plugin) defineRole(ctx context.Context, role Role) error {
 	defer p.lockPersist()()
 	if err := p.saveRole(ctx, role); err != nil {
@@ -463,13 +495,19 @@ func (p *Plugin) defineRole(ctx context.Context, role Role) error {
 	if p.roles == nil {
 		p.roles = make(map[string]Role)
 	}
-	p.roles[role.Name] = role
-	if p.subjectStore != nil {
-		if p.sharedRoles == nil {
-			p.sharedRoles = make(map[string]bool)
-		}
-		p.sharedRoles[role.Name] = true
+	if p.roleOrigins == nil {
+		p.roleOrigins = make(map[string]roleOrigin)
 	}
+	origin := p.roleOriginLocked(role.Name)
+	if origin != roleOriginConfig {
+		if p.subjectStore != nil {
+			origin = roleOriginShared
+		} else {
+			origin = roleOriginLocal
+		}
+	}
+	p.roles[role.Name] = role
+	p.roleOrigins[role.Name] = origin
 	p.mu.Unlock()
 	return nil
 }
@@ -554,15 +592,17 @@ func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 	}
 
 	updates := make(map[string][]string)
+	var sharedUsers []string
 	for user, names := range sharedHolders {
-		if roleNameInList(names, name) {
-			updates[user] = removeRoleFromList(names, name)
+		if roleNameInList(names, name) && identity.IsUserID(user) {
+			sharedUsers = append(sharedUsers, user)
 		}
 	}
+	sort.Strings(sharedUsers)
 	for user, names := range localHolders {
 		if p.subjectStore != nil && identity.IsUserID(user) {
-			// 主体分配持久化在共享存储：若共享列表已包含该角色则已加入
-			// updates；若共享无此角色则仅清理本地内存缓存，不覆盖共享数据。
+			// 主体分配持久化在共享存储：由下面的 CAS 读改写清理；若共享无此
+			// 角色则仅清理本地内存缓存，不覆盖共享数据。
 			continue
 		}
 		updates[user] = removeRoleFromList(names, name)
@@ -594,6 +634,19 @@ func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 	p.removeRoleFromMemory(name)
 
 	var errs []error
+	// #686：共享主体分配逐个走权威读改写 CAS，移除目标角色同时保留并发写入
+	// 的其他角色分配，且空集合才条件删除。
+	for _, user := range sharedUsers {
+		if err := p.mutateSharedSet(ctx, rolesKeyPrefix+user, func(set map[string]bool) bool {
+			if !set[name] {
+				return false
+			}
+			delete(set, name)
+			return true
+		}, func(set map[string]bool) { p.applySharedUserRoles(user, set) }); err != nil {
+			errs = append(errs, fmt.Errorf("permission: update roles for %q: %w", user, err))
+		}
+	}
 	for user, names := range updates {
 		if err := p.persistUserRoles(ctx, user, names); err != nil {
 			errs = append(errs, fmt.Errorf("permission: update roles for %q: %w", user, err))
@@ -602,9 +655,6 @@ func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 	// 持久化结果无论是否全部成功都先清理内存缓存，保证 fail closed；持久化
 	// 失败会通过返回值显式暴露，重启/重试前也不会继续授予已删除角色。
 	p.mu.Lock()
-	if p.userRoles == nil {
-		p.userRoles = make(map[string]map[string]bool)
-	}
 	for user, names := range updates {
 		if len(names) == 0 {
 			delete(p.userRoles, user)
@@ -617,6 +667,16 @@ func (p *Plugin) deleteRole(ctx context.Context, name string) error {
 			}
 		}
 		p.userRoles[user] = set
+	}
+	for _, user := range sharedUsers {
+		set := p.userRoles[user]
+		if set == nil {
+			continue
+		}
+		delete(set, name)
+		if len(set) == 0 {
+			delete(p.userRoles, user)
+		}
 	}
 	for user := range localHolders {
 		set := p.userRoles[user]
@@ -636,7 +696,7 @@ func (p *Plugin) removeRoleFromMemory(name string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.roles, name)
-	delete(p.sharedRoles, name)
+	delete(p.roleOrigins, name)
 }
 
 func roleNameInList(names []string, target string) bool {
@@ -686,13 +746,30 @@ func (p *Plugin) AssignRoleChecked(ctx context.Context, actor, target, roleName 
 // assignRole 先持久化新的角色集合，再更新内存（#357）。
 //
 // 持久化失败时 HasRole/Authorize 看不到未落盘的授权，重试可在后端恢复后成功。
+// #686：usr_ 主体先读取共享权威角色集合合并目标角色并 CAS 写回，避免覆盖
+// 其他账号写入的角色分配；成功后才更新本地缓存。
 func (p *Plugin) assignRole(ctx context.Context, userID, roleName string) error {
 	defer p.lockPersist()()
 	p.mu.Lock()
-	if _, ok := p.roleLocked(roleName); !ok {
-		p.mu.Unlock()
+	_, exists := p.roleLocked(roleName)
+	p.mu.Unlock()
+	if !exists {
 		return fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
 	}
+	if p.isSharedSubject(userID) {
+		err := p.mutateSharedSet(ctx, rolesKeyPrefix+userID, func(set map[string]bool) bool {
+			if set[roleName] {
+				return false
+			}
+			set[roleName] = true
+			return true
+		}, func(set map[string]bool) { p.applySharedUserRoles(userID, set) })
+		if err != nil {
+			return fmt.Errorf("permission: persist role %q for %q: %w", roleName, userID, err)
+		}
+		return nil
+	}
+	p.mu.Lock()
 	nextSet := make(map[string]bool, len(p.userRoles[userID])+1)
 	for name := range p.userRoles[userID] {
 		nextSet[name] = true
@@ -747,8 +824,24 @@ func (p *Plugin) RevokeRoleChecked(ctx context.Context, actor, target, roleName 
 }
 
 // revokeRole 先持久化撤销后的角色集合并检查删除/写入结果，再更新内存（#357）。
+//
+// #686：usr_ 主体在共享权威角色集合上移除目标角色并 CAS 写回，仅当权威集合
+// 为空时才条件删除，避免陈旧本地快照删除其他账号的角色分配。
 func (p *Plugin) revokeRole(ctx context.Context, userID, roleName string) error {
 	defer p.lockPersist()()
+	if p.isSharedSubject(userID) {
+		err := p.mutateSharedSet(ctx, rolesKeyPrefix+userID, func(set map[string]bool) bool {
+			if !set[roleName] {
+				return false
+			}
+			delete(set, roleName)
+			return true
+		}, func(set map[string]bool) { p.applySharedUserRoles(userID, set) })
+		if err != nil {
+			return fmt.Errorf("permission: persist role %q for %q: %w", roleName, userID, err)
+		}
+		return nil
+	}
 	p.mu.Lock()
 	nextSet := make(map[string]bool, len(p.userRoles[userID]))
 	for name := range p.userRoles[userID] {
