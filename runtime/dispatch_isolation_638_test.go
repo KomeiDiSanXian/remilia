@@ -276,7 +276,12 @@ func TestRuntimeDrainAndRetryWithAdmissionBacklog638(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("slow handler did not start (deadlock guard)")
 	}
-	waitRuntimeCond(t, "third event admission pending", func() bool { return rt.AdmissionPending() == 1 })
+	waitRuntimeCond(t, "third event admission pending", func() bool {
+		// 必须同时等待 s2 进入 chat 队列且 s3 进入 admission：
+		// 只检查 AdmissionPending()==1 可能仍在 s2 的 admission 阶段，
+		// 此时 s3 尚未 dispatch，Drain/Stop 会观察到与预期不同的阶段。
+		return rt.AdmissionPending() == 1 && rt.chats.Pending() == 2
+	})
 
 	drainCtx, cancelDrain := context.WithCancel(ctx)
 	defer cancelDrain()
@@ -394,7 +399,12 @@ func TestRuntimeStopAbortsAdmissionAndReleasesDedup638(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("slow handler did not start (deadlock guard)")
 	}
-	waitRuntimeCond(t, "third event admission pending", func() bool { return rt.AdmissionPending() == 1 })
+	waitRuntimeCond(t, "third event admission pending", func() bool {
+		// 必须同时等待 s2 进入 chat 队列且 s3 进入 admission：
+		// 只检查 AdmissionPending()==1 可能仍在 s2 的 admission 阶段，
+		// 此时 s3 尚未 dispatch，Drain/Stop 会观察到与预期不同的阶段。
+		return rt.AdmissionPending() == 1 && rt.chats.Pending() == 2
+	})
 	stopDone := make(chan error, 1)
 	go func() { stopDone <- rt.Stop(context.Background()) }()
 	waitRuntimeCond(t, "admission waiter aborted by Stop", func() bool {
