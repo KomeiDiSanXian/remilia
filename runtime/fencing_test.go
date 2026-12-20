@@ -46,6 +46,12 @@ func (c *controllableLease) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func (c *controllableLease) nowTime() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
 func (c *controllableLease) setPartitioned(owner string, blocked bool) {
 	c.mu.Lock()
 	if blocked {
@@ -163,8 +169,11 @@ func TestStaleHolderFencedAfterLeaseExpiryAndTakeover(t *testing.T) {
 	sharedSpool := spool.NewMemory()
 	dedup := state.NewMemoryDedup()
 	effects := make(chan recordedEffect, 8)
+	tickers := make(map[string]chan time.Time)
 
 	buildNode := func(node string) (*AccountManager, *mock.Source, func() *Runtime) {
+		tickCh := make(chan time.Time, 1)
+		tickers[node] = tickCh
 		src := mock.NewSource(account)
 		var mu sync.Mutex
 		var last *Runtime
@@ -207,12 +216,17 @@ func TestStaleHolderFencedAfterLeaseExpiryAndTakeover(t *testing.T) {
 			mu.Unlock()
 			return rt, nil
 		}
-		mgr, err := NewAccountManager(ManagerConfig{
+		mgr, err := newAccountManagerWithHooks(ManagerConfig{
 			Leases:         base.node(node),
 			LeaseTTL:       time.Minute,
 			RenewInterval:  5 * time.Millisecond,
 			SelfFenceGrace: 0,
 			NewRuntime:     factory,
+		}, managerHooks{
+			now: base.nowTime,
+			newTicker: func(time.Duration) (<-chan time.Time, func()) {
+				return tickCh, func() {}
+			},
 		})
 		if err != nil {
 			t.Fatalf("NewAccountManager(%s): %v", node, err)
@@ -254,6 +268,11 @@ func TestStaleHolderFencedAfterLeaseExpiryAndTakeover(t *testing.T) {
 	// 模拟 A 网络分区并越过租约 TTL：A 续约失败并被 manager 自隔离。
 	base.setPartitioned("A", true)
 	base.advance(2 * time.Minute)
+	select {
+	case tickers["A"] <- base.nowTime():
+	case <-ctx.Done():
+		t.Fatal("A renew tick blocked")
+	}
 	waitRuntimeCond(t, "A self-fenced", func() bool { return len(mgrA.Accounts()) == 0 })
 	oldRT := runtimeA()
 	waitRuntimeCond(t, "old runtime stopped", func() bool {
