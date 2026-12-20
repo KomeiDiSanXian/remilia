@@ -1026,6 +1026,22 @@ func (q QoSConfig) FairPolicy() *qos.ShardPolicy {
 // NodeConfig 是节点标识。
 type NodeConfig struct {
 	ID string `yaml:"id"`
+	// idDerived 表示 ID 由 applyDefaults 在省略 node.id 时生成的保留回退 ID。
+	idDerived bool
+}
+
+// validateNodeID 校验当前配置的 node.id（#700）。
+//
+// 显式配置必须满足 ValidateNodeID；省略 node.id 时 applyDefaults 生成的保留
+// 自动回退 ID 只在该标记为真时接受，用户无法显式配置保留命名空间来制造碰撞。
+func (c *Config) validateNodeID() error {
+	if c.Node.idDerived && validateAutoNodeID(c.Node.ID) == nil {
+		return nil
+	}
+	if err := ValidateNodeID(c.Node.ID); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	return nil
 }
 
 // AccountConfig 是一个账号的配置。
@@ -1347,12 +1363,12 @@ func (c *Config) applyDefaults() {
 			c.HA.Profile = "standard"
 		}
 	}
+	// #700：省略 node.id 时使用保留前缀的确定性自动回退 ID，绝不再回退到
+	// "node-1" 或把主机名做有损清洗，因此不会与任何显式合法 node.id 碰撞。
 	if c.Node.ID == "" {
 		host, _ := os.Hostname()
-		c.Node.ID = host
-	}
-	if c.Node.ID == "" {
-		c.Node.ID = "node-1"
+		c.Node.ID = derivedNodeID(host)
+		c.Node.idDerived = true
 	}
 	if c.HA.Lease.Backend == "" {
 		c.HA.Lease.Backend = "memory"
@@ -1666,6 +1682,9 @@ func (c *Config) validate() error {
 	}
 	if _, ok := c.Plugins["lang"]; ok {
 		return errors.New("config: plugins.lang was removed before v2.0; use plugins.i18n")
+	}
+	if err := c.validateNodeID(); err != nil {
+		return err
 	}
 	if _, err := c.Scheduler.Settings(); err != nil {
 		return err

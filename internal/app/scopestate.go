@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -42,14 +43,18 @@ const (
 //
 // node scope 每个 node ID 独立（重启同节点恢复）；cluster scope 所有节点共享
 // 同一前缀（leader failover 后新 leader 读取同一份状态与持久化调度作业）。
+//
+// #700：node ID 必须满足 ValidateNodeID 的规范格式（或为内部保留的自动回退
+// ID），前缀直接拼接原始 ID，不做任何有损清洗，因此两个不同的合法 node ID
+// 永远不会映射到同一个 @node/... 前缀。空/非法 node ID 直接报错，不再静默
+// 回退到 "node-1" 或做字符替换。
 func PluginStateScopePrefix(scope plugin.Scope, nodeID string) (string, error) {
 	switch scope {
 	case plugin.ScopeNode:
-		id := sanitizeScopeID(nodeID)
-		if id == "" {
-			id = "node-1"
+		if err := validateScopeNodeID(nodeID); err != nil {
+			return "", err
 		}
-		return NodeScopePrefix + id, nil
+		return NodeScopePrefix + nodeID, nil
 	case plugin.ScopeCluster:
 		return ClusterScopePrefix, nil
 	default:
@@ -57,25 +62,85 @@ func PluginStateScopePrefix(scope plugin.Scope, nodeID string) (string, error) {
 	}
 }
 
-func sanitizeScopeID(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
+const (
+	// NodeIDMaxLength 是显式配置 node.id 允许的最大字节数（#700）。
+	NodeIDMaxLength = 128
+	// nodeAutoIDPrefix 是省略 node.id 时自动派生 ID 的保留前缀。
+	// 显式 node.id 必须以 ASCII 字母/数字开头，因此不能占用该保留前缀。
+	nodeAutoIDPrefix = "_auto-"
+)
+
+// ValidateNodeID 校验显式配置的 node.id（#700）。
+//
+// 合法 node.id 必须为 1-128 字节 ASCII：只含字母、数字、'.', '_'、'-'，
+// 以字母或数字开头和结尾，且不包含 ".."。合法 ID 的字面值直接作为
+// @node/<node.id> 前缀，不折叠大小写、不裁剪、不做字符替换；因此任意两个
+// 不同的合法 node.id 都映射到不同的状态 namespace。'/', '@', 空白、Unicode、
+// 首尾标点、空串等容易在旧版有损清洗中碰撞的输入会被明确拒绝。
+func ValidateNodeID(nodeID string) error {
+	if nodeID == "" {
+		return errors.New("node.id is required (set a stable canonical node.id; omit it only to use the reserved automatic fallback)")
 	}
-	var b strings.Builder
-	for _, r := range raw {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-', r == '.':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
+	if len(nodeID) > NodeIDMaxLength {
+		return fmt.Errorf("node.id is too long (%d bytes; max %d)", len(nodeID), NodeIDMaxLength)
+	}
+	if strings.Contains(nodeID, "..") {
+		return fmt.Errorf("node.id %q must not contain \"..\"", nodeID)
+	}
+	if !isASCIIAlnum(nodeID[0]) || !isASCIIAlnum(nodeID[len(nodeID)-1]) {
+		return fmt.Errorf("node.id %q must start and end with an ASCII letter or digit", nodeID)
+	}
+	for i := 0; i < len(nodeID); i++ {
+		c := nodeID[i]
+		if isASCIIAlnum(c) || c == '.' || c == '_' || c == '-' {
+			continue
 		}
+		return fmt.Errorf("node.id %q contains unsupported character %q (allowed: ASCII letters, digits, '.', '_' or '-')", nodeID, c)
 	}
-	out := strings.Trim(b.String(), "_.")
-	if out == "" {
-		return ""
+	return nil
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// derivedNodeID 把自动回退主机名无损编码为保留 ID（#700）。
+//
+// 前缀固定以 '_' 开头，显式 ValidateNodeID 永不接受，因此自动回退 ID 不可能
+// 与用户配置的合法 node.id 碰撞；hex 编码对主机名是单射且确定性的，重启后
+// 会得到同一 ID。空主机名同样得到确定性的保留 ID。
+func derivedNodeID(hostname string) string {
+	return nodeAutoIDPrefix + hex.EncodeToString([]byte(hostname))
+}
+
+func validateAutoNodeID(nodeID string) error {
+	if !strings.HasPrefix(nodeID, nodeAutoIDPrefix) {
+		return fmt.Errorf("node.id %q is not a canonical node.id", nodeID)
 	}
-	return out
+	payload := strings.TrimPrefix(nodeID, nodeAutoIDPrefix)
+	if len(payload)%2 != 0 {
+		return fmt.Errorf("node.id %q has an invalid automatic fallback encoding", nodeID)
+	}
+	for i := 0; i < len(payload); i++ {
+		c := payload[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return fmt.Errorf("node.id %q has an invalid automatic fallback encoding", nodeID)
+	}
+	return nil
+}
+
+// validateScopeNodeID 接受显式合法 ID 或内部自动回退 ID；二者不可能互相碰撞。
+func validateScopeNodeID(nodeID string) error {
+	err := ValidateNodeID(nodeID)
+	if err == nil {
+		return nil
+	}
+	if validateAutoNodeID(nodeID) == nil {
+		return nil
+	}
+	return err
 }
 
 // HasNonAccountPlugins 判断注册表中是否存在启用（未被 disabled）的 node/cluster
@@ -314,11 +379,12 @@ func OpenPluginScopeStore(ctx context.Context, cfg *Config, spec PluginScopeStor
 	return wrapped, closeFn, nil
 }
 
-// OpenPluginStateStores 打开 node 与 cluster 作用域的插件状态存储（#629）。
+// OpenPluginStateStores 打开 node 与 cluster 作用域的插件状态存储（#629/#700）。
 //
 // 两者共享底层后端但使用互不重叠的 namespace 前缀（@node/<nodeID> 与
 // @cluster），并复用 cfg.State 后端、凭据与可选状态加密；返回的 close 关闭
-// 底层共享资源。
+// 底层共享资源。nodeID 在打开任何存储之前校验，非法/空/碰撞风险 ID 不会
+// 创建目录或打开状态后端。
 func OpenPluginStateStores(ctx context.Context, cfg *Config, nodeID string) (nodeStore, clusterStore state.Store, closeFn func() error, err error) {
 	if cfg == nil {
 		return nil, nil, nil, errors.New("config: nil config")
@@ -326,18 +392,16 @@ func OpenPluginStateStores(ctx context.Context, cfg *Config, nodeID string) (nod
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	base, closeFn, err := OpenPluginScopeStore(ctx, cfg, PluginScopeStoreSpec{})
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	nodePrefix, err := PluginStateScopePrefix(plugin.ScopeNode, nodeID)
 	if err != nil {
-		_ = closeFn()
-		return nil, nil, nil, err
+		return nil, nil, nil, fmt.Errorf("app: %w", err)
 	}
 	clusterPrefix, err := PluginStateScopePrefix(plugin.ScopeCluster, nodeID)
 	if err != nil {
-		_ = closeFn()
+		return nil, nil, nil, err
+	}
+	base, closeFn, err := OpenPluginScopeStore(ctx, cfg, PluginScopeStoreSpec{})
+	if err != nil {
 		return nil, nil, nil, err
 	}
 	return state.Scoped(base, nodePrefix), state.Scoped(base, clusterPrefix), closeFn, nil

@@ -83,6 +83,7 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	rawSensitive := CollectConfigSecretsFromYAML(raw)
 	// 与 v1 一致：支持 ${VAR}/$VAR 环境变量展开；缺失变量展开为空。
 	expanded := []byte(os.ExpandEnv(string(raw)))
+	nodeIDProvided := yamlContainsNodeID(expanded)
 	var cfg Config
 	dec := yaml.NewDecoder(bytes.NewReader(expanded))
 	dec.KnownFields(true)
@@ -120,6 +121,11 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	fail := func(err error) (*Config, error) {
 		return nil, errors.New(secret.Redact(err.Error(), secrets...))
 	}
+	// #700：显式配置但为空的 node.id 必须拒绝（省略 node.id 才使用保留自动
+	// 回退 ID）；避免空串/环境变量缺失静默落入共享 namespace。
+	if nodeIDProvided && strings.TrimSpace(cfg.Node.ID) == "" {
+		return fail(errors.New("config: node.id must not be empty when node.id is configured; omit node.id to use the reserved automatic fallback or set a canonical node.id"))
+	}
 	if err := extractPluginTrust(&cfg); err != nil {
 		return fail(err)
 	}
@@ -151,6 +157,42 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 		return nil, errors.New(secret.Redact(err.Error(), secrets...))
 	}
 	return &cfg, nil
+}
+
+// yamlContainsNodeID 报告原始 YAML 中是否显式出现 node.id 键（#700）。
+// 用于区分“省略 node.id 使用自动回退”与“显式配置空 node.id 必须拒绝”。
+func yamlContainsNodeID(raw []byte) bool {
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		return false
+	}
+	if root.Kind == yaml.DocumentNode {
+		if len(root.Content) == 0 {
+			return false
+		}
+		root = *root.Content[0]
+	}
+	if root.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "node" {
+			continue
+		}
+		node := root.Content[i+1]
+		if node.Kind == yaml.AliasNode && node.Alias != nil {
+			node = node.Alias
+		}
+		if node.Kind != yaml.MappingNode {
+			return false
+		}
+		for j := 0; j+1 < len(node.Content); j += 2 {
+			if node.Content[j].Value == "id" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type yamlResolutionResult struct {

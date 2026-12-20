@@ -1,6 +1,6 @@
 # v2 启动前自检（`remilia doctor`）
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-20）
 
 `remilia --check` 只校验配置文件本身。`remilia doctor` 在启动或切换账号前，额外验证数据目录、
 state/lease/spool/outbox 后端、admin 监听规则、平台凭据、插件清单与时钟偏差，并把结果输出为
@@ -44,7 +44,7 @@ Authorization 头、URL 内嵌凭据以及通过 `secret:` 引用解析的密钥
 
 | 名称 | 默认执行 | `--online` | 说明 |
 |---|---|---|---|
-| `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail；同时复核规范化监听地址冲突（账号/admin/独立 pprof/启用 connector）、per-account spool/outbox/state 目录重叠与 `ha.mode: node` + file outbox，并记录显式 unsafe opt-in（`ha.allow_unsafe_shared_dirs`/`ha.outbox.allow_unsafe_file`）豁免详情 |
+| `config` | 是 | 是 | 严格 YAML（未知字段报错）、配置校验（含 `node.id` 规范校验：ASCII `[A-Za-z0-9._-]`、首尾字母数字、≤128、无 `..`；拒绝非法/显式空 `node.id` 并报告 `config: node.id ...`）、`${VAR}` 展开；列出引用的环境变量名，缺少变量直接 fail；同时复核规范化监听地址冲突（账号/admin/独立 pprof/启用 connector）、per-account spool/outbox/state 目录重叠与 `ha.mode: node` + file outbox，并记录显式 unsafe opt-in（`ha.allow_unsafe_shared_dirs`/`ha.outbox.allow_unsafe_file`）豁免详情 |
 | `data-dir` | 是 | 是 | 只探测已存在的 state/spool/outbox/dlq/lease 目录：在其中创建并删除 `.doctor-*` 探针文件验证可写；缺失目录不创建，按未初始化/不可用报告；账号目录重叠/嵌套不再静默去重，而是失败并列出双方账号/字段/路径（显式 unsafe opt-in 时记录豁免） |
 | `state-backend` | 是 | 是 | memory 直接通过；file/sqlite 只 `Open` + `List` 诊断 namespace；缺失的 state 路径报告为未初始化（skip）；redis 只 `PING`/`INFO` |
 | `plugin-scope-state` | 仅检测到 `<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db`（含另一后端遗留工件）或 Redis `plugin-state:` 时 | 是 | 只读诊断 node/cluster 插件作用域状态（#677）：报告 `records`/`namespaces`、`active_key_records`、`old_key_records`、`unknown_key_records`、`plaintext_records`、`incompatible_records`、`invalid_namespace_records`、`leftover`/`leftover_paths`；旧 key/未知 key/不兼容密文/非法 namespace/遗留工件（及严格策略明文）fail 并提示 `remilia state reencrypt --offline` 或验证迁移后清理旧后端工件；不输出状态值或密钥材料 |

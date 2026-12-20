@@ -489,9 +489,13 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
   node/cluster 插件工具可被账号 `builtin/ai` 发现/执行（仍遵循 `ai.tool.*` 权限与
   `ai.tool` 审计），账号本地工具保持隔离、不跨账号泄漏。与父目录同名冲突在发布时确定性地
   返回 `ai.ErrToolConflict`；Disable/Reload/Teardown/Leader 失租移除对应 owner 的工具。
-- **node/cluster state 与 scheduler（#629/#677）**：状态使用保留 namespace 前缀
+- **node/cluster state 与 scheduler（#629/#677/#700）**：状态使用保留 namespace 前缀
   `@node/<node-id>` 与 `@cluster`（`state.backend=file|sqlite|redis`，持久化存储；
   `memory` 或缺少 `state.dir` 的配置在存在 node/cluster 插件时被 `--check`/启动/doctor 拒绝）。
+  显式 `node.id` 必须是 1–128 字节 ASCII `[A-Za-z0-9._-]`、以字母/数字开头结尾且不含 `..`，
+  合法 ID 逐字映射 `@node/<node-id>`（安全 ID `node-a`/`node-1`/UUID 布局不变）；非法/显式
+  空值在配置校验/`--check`/doctor/启动/备份前拒绝，省略 `node.id` 使用保留回退
+  `_auto-<主机名hex>`（显式配置不可占用，故不与任何显式 ID 碰撞）。
   存储位置：file 为 `<state.dir>/plugin-scope`，sqlite 为 `<state.dir>/plugin-scope.db`，
   Redis 使用前缀 `plugin-state:`；启用 `secrets.encryption` + `encrypt_state` 时使用独立
   `state/encrypted` scope `plugin-state`。cluster Host 的 scheduler 使用同一共享 state +
