@@ -240,11 +240,13 @@ func TestInteractionsMode(t *testing.T) {
 		t.Fatalf("key: %v", err)
 	}
 	a, err := New(Config{
-		Account:    identity.AccountRef{Tenant: "t", Platform: "discord", Account: "1"},
-		Token:      "tok",
-		Mode:       "interactions",
-		ListenAddr: "127.0.0.1:0",
-		PublicKey:  hex.EncodeToString(pub),
+		Account:      identity.AccountRef{Tenant: "t", Platform: "discord", Account: "1"},
+		Token:        "tok",
+		Mode:         "interactions",
+		ListenAddr:   "127.0.0.1:0",
+		PublicKey:    hex.EncodeToString(pub),
+		ReplayWindow: 5 * time.Minute,
+		Now:          func() time.Time { return time.Unix(1700000000, 0) },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

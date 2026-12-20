@@ -816,7 +816,7 @@ func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, 
 			Secret:      ac.OneBot.Secret,
 			Path:        ac.OneBot.Path,
 			AccessToken: ac.OneBot.Token,
-			APITimeout:  10 * time.Second,
+			APITimeout:  Duration(ac.OneBot.APITimeout),
 			EnrichQuote: ac.OneBot.EnrichQuote,
 			Spool:       sp,
 		})
@@ -872,13 +872,14 @@ func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, 
 		return a, a, a, nil
 	case "discord":
 		a, err := discord.New(discord.Config{
-			Account:    account,
-			Token:      ac.Discord.Token,
-			Mode:       ac.Discord.Mode,
-			ListenAddr: ac.Discord.Listen,
-			Path:       ac.Discord.Path,
-			PublicKey:  ac.Discord.PublicKey,
-			Spool:      sp,
+			Account:      account,
+			Token:        ac.Discord.Token,
+			Mode:         ac.Discord.Mode,
+			ListenAddr:   ac.Discord.Listen,
+			Path:         ac.Discord.Path,
+			PublicKey:    ac.Discord.PublicKey,
+			ReplayWindow: Duration(ac.Discord.ReplayWindow),
+			Spool:        sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -886,16 +887,17 @@ func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, 
 		return a, a, a, nil
 	case "qq":
 		a, err := qq.New(qq.Config{
-			Account:    account,
-			AppID:      ac.QQ.AppID,
-			AppSecret:  ac.QQ.AppSecret,
-			Mode:       ac.QQ.Mode,
-			BaseURL:    ac.QQ.BaseURL,
-			TokenURL:   ac.QQ.TokenURL,
-			ListenAddr: ac.QQ.Listen,
-			Path:       ac.QQ.Path,
-			Intents:    ac.QQ.Intents,
-			Spool:      sp,
+			Account:      account,
+			AppID:        ac.QQ.AppID,
+			AppSecret:    ac.QQ.AppSecret,
+			Mode:         ac.QQ.Mode,
+			BaseURL:      ac.QQ.BaseURL,
+			TokenURL:     ac.QQ.TokenURL,
+			ListenAddr:   ac.QQ.Listen,
+			Path:         ac.QQ.Path,
+			Intents:      ac.QQ.Intents,
+			ReplayWindow: Duration(ac.QQ.ReplayWindow),
+			Spool:        sp,
 		})
 		if err != nil {
 			return nil, nil, nil, err
@@ -915,6 +917,7 @@ func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, 
 			ReconnectDelay: Duration(ac.WeChat.ReconnectDelay),
 			MaxReconnect:   ac.WeChat.MaxReconnect,
 			DialTimeout:    Duration(ac.WeChat.DialTimeout),
+			ReplayWindow:   Duration(ac.WeChat.ReplayWindow),
 			MediaCache:     mediaCache,
 			Spool:          sp,
 		})

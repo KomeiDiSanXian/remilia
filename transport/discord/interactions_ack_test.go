@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -25,6 +26,9 @@ func newInteractionTestAdapter(t *testing.T, cfg Config) (*Adapter, ed25519.Priv
 	cfg.Mode = "interactions"
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.PublicKey = hex.EncodeToString(pub)
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Unix(1700000000, 0) }
+	}
 	a, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)

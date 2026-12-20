@@ -48,9 +48,11 @@ type Config struct {
 	// AccessToken 可选；非零时校验 query 或 Authorization。
 	AccessToken     string
 	EventBufferSize int
-	// APITimeout 是 WS API 调用超时；HTTP POST 模式使用 HTTPClient 默认超时。
+	// APITimeout 是 API 调用超时（WS API 与 http_post 请求上下文；nil HTTPClient
+	// 时的默认 HTTP 客户端也使用该超时），<=0 时默认 10s。
 	APITimeout time.Duration
-	// HTTPClient 可选；用于 HTTP POST API 与入站媒体下载（nil 使用默认客户端）。
+	// HTTPClient 可选；用于 HTTP POST API、管理 API 与入站媒体下载。提供时保留
+	// 调用方传输/TLS/代理/重定向策略；nil 时使用带 APITimeout 的默认客户端。
 	HTTPClient   *http.Client
 	ReconnectMin time.Duration
 	ReconnectMax time.Duration
@@ -231,7 +233,10 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		// 不能回落到无超时的 http.DefaultClient：fileoutbox 使用 detached context
+		// 调用 Send，停滞的 OneBot API 会永久占住 worker。默认客户端使用 APITimeout
+		// 作为硬超时；注入客户端时仍由 sendHTTP 的请求超时上下文兜底。
+		client = &http.Client{Timeout: cfg.APITimeout}
 	}
 	return &Adapter{
 		cfg:        cfg,
@@ -918,12 +923,22 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 }
 
 func (a *Adapter) sendHTTP(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := a.cfg.APITimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	echo := strconv.FormatUint(a.echo.Add(1), 10)
 	payload, err := injectEcho(cmd.Payload, echo)
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.APIURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.cfg.APIURL, bytes.NewReader(payload))
 	if err != nil {
 		return "", err
 	}
@@ -931,9 +946,11 @@ func (a *Adapter) sendHTTP(ctx context.Context, cmd transport.RawCommand) (trans
 	if a.cfg.AccessToken != "" {
 		req.Header.Set("Authorization", "Bearer "+a.cfg.AccessToken)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := a.httpClient().Do(req)
 	if err != nil {
-		return "", err
+		// 保留底层错误链（context.DeadlineExceeded/context.Canceled/传输错误），
+		// 让 outbox 的 effect.Retryable 与调用方可识别并重试/进入 DLQ。
+		return "", fmt.Errorf("onebot: http api request: %w", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))

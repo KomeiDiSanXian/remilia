@@ -799,6 +799,19 @@ func parseConfigDuration(key, raw string) (time.Duration, error) {
 	return d, nil
 }
 
+// validateOptionalPositiveDuration 校验可选时长字段：空串使用适配器/默认值，
+// 显式配置时必须是合法且 > 0 的时长（#678/#682）。
+func validateOptionalPositiveDuration(key, raw string) error {
+	d, err := parseConfigDuration(key, raw)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(raw) != "" && d <= 0 {
+		return fmt.Errorf("config: %s must be > 0", key)
+	}
+	return nil
+}
+
 // validateEgress 复用 egress 包校验，保证 --check 与启动路径一致。
 func (c *Config) validateEgress() error {
 	settings, err := c.EgressSettings()
@@ -1172,6 +1185,8 @@ type DiscordConfig struct {
 	Listen    string `yaml:"listen"`
 	Path      string `yaml:"path"`
 	PublicKey string `yaml:"public_key"`
+	// ReplayWindow 是 interactions 签名时间戳允许的前后偏差，默认 5m（#682）。
+	ReplayWindow string `yaml:"replay_window"`
 }
 
 // QQConfig 是 QQ 官方机器人（webhook/ws）配置。
@@ -1186,6 +1201,8 @@ type QQConfig struct {
 	// Intents 是 WebSocket gateway 的事件订阅掩码；0 表示使用适配器
 	// 安全默认值（不含需要平台特批的特权 intent）。
 	Intents int `yaml:"intents"`
+	// ReplayWindow 是 webhook 签名时间戳允许的前后偏差，默认 5m（#682）。
+	ReplayWindow string `yaml:"replay_window"`
 }
 
 // WeChatConfig 是企业微信智能机器人（webhook）配置。
@@ -1201,6 +1218,8 @@ type WeChatConfig struct {
 	ReconnectDelay string `yaml:"reconnect_delay"`
 	MaxReconnect   int    `yaml:"max_reconnect"`
 	DialTimeout    string `yaml:"dial_timeout"`
+	// ReplayWindow 是 webhook POST 签名时间戳允许的前后偏差，默认 5m（#682）。
+	ReplayWindow string `yaml:"replay_window"`
 }
 
 // TerminalConfig 是本地终端适配器配置。
@@ -1222,6 +1241,9 @@ type OneBotConfig struct {
 	// EnrichQuote 为 true 时用 get_msg 回查被引用消息，填充 reply 段的
 	// Extra["quoted"]；默认关闭以避免每条引用消息多一次 API 调用。
 	EnrichQuote bool `yaml:"enrich_quote"`
+	// APITimeout 是 WS/HTTP POST API 调用超时（#678），默认 10s；http_post
+	// 请求上下文与 nil HTTPClient 时默认 HTTP 客户端均受该超时约束。
+	APITimeout string `yaml:"api_timeout"`
 }
 
 // HAConfig 是租约/spool 配置。
@@ -1564,6 +1586,9 @@ func (c *Config) applyDefaults() {
 			if a.OneBot.Path == "" {
 				a.OneBot.Path = "/"
 			}
+			if a.OneBot.APITimeout == "" {
+				a.OneBot.APITimeout = "10s"
+			}
 		case "telegram":
 			if a.Telegram.Mode == "" {
 				a.Telegram.Mode = "polling"
@@ -1595,6 +1620,9 @@ func (c *Config) applyDefaults() {
 			if a.Discord.Path == "" {
 				a.Discord.Path = "/discord/interactions"
 			}
+			if a.Discord.ReplayWindow == "" {
+				a.Discord.ReplayWindow = "5m"
+			}
 		case "qq":
 			if a.QQ.Mode == "" {
 				a.QQ.Mode = "webhook"
@@ -1602,9 +1630,15 @@ func (c *Config) applyDefaults() {
 			if a.QQ.Path == "" {
 				a.QQ.Path = "/qq/webhook"
 			}
+			if a.QQ.ReplayWindow == "" {
+				a.QQ.ReplayWindow = "5m"
+			}
 		case "wechat":
 			if a.WeChat.Path == "" {
 				a.WeChat.Path = "/wechat/webhook"
+			}
+			if a.WeChat.ReplayWindow == "" {
+				a.WeChat.ReplayWindow = "5m"
 			}
 		}
 		if a.SpoolDir == "" {
@@ -1821,6 +1855,9 @@ func (c *Config) validate() error {
 		}
 		switch a.Platform {
 		case "onebot":
+			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].onebot.api_timeout", i), a.OneBot.APITimeout); err != nil {
+				return err
+			}
 			switch a.OneBot.Mode {
 			case "reverse":
 				if a.OneBot.Listen == "" {
@@ -1870,6 +1907,9 @@ func (c *Config) validate() error {
 			if a.Discord.Token == "" {
 				return fmt.Errorf("config: account[%d]: discord.token is required", i)
 			}
+			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].discord.replay_window", i), a.Discord.ReplayWindow); err != nil {
+				return err
+			}
 			switch a.Discord.Mode {
 			case "gateway":
 			case "interactions":
@@ -1883,6 +1923,9 @@ func (c *Config) validate() error {
 			if a.QQ.AppID == "" || a.QQ.AppSecret == "" {
 				return fmt.Errorf("config: account[%d]: qq.app_id and qq.app_secret are required", i)
 			}
+			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].qq.replay_window", i), a.QQ.ReplayWindow); err != nil {
+				return err
+			}
 			switch a.QQ.Mode {
 			case "webhook":
 				if a.QQ.Listen == "" {
@@ -1893,6 +1936,9 @@ func (c *Config) validate() error {
 				return fmt.Errorf("config: account[%d]: unsupported qq.mode %q", i, a.QQ.Mode)
 			}
 		case "wechat":
+			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].wechat.replay_window", i), a.WeChat.ReplayWindow); err != nil {
+				return err
+			}
 			mode := a.WeChat.Mode
 			if mode == "" {
 				if a.WeChat.Secret != "" {

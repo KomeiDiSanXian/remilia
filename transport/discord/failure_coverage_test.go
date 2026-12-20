@@ -342,6 +342,7 @@ func TestDiscordInteractionsNegativeBranches(t *testing.T) {
 		Mode:       "interactions",
 		ListenAddr: "127.0.0.1:0",
 		PublicKey:  hex.EncodeToString(pub),
+		Now:        func() time.Time { return time.Unix(1700000000, 0) },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -355,6 +356,8 @@ func TestDiscordInteractionsNegativeBranches(t *testing.T) {
 		t.Fatalf("GET status = %d, want 405", code)
 	}
 	oversized := httptest.NewRequest(http.MethodPost, "/discord/interactions", strings.NewReader(strings.Repeat("x", maxInteractionBody+1)))
+	oversized.Header.Set("X-Signature-Timestamp", "1700000000")
+	oversized.Header.Set("X-Signature-Ed25519", hex.EncodeToString(make([]byte, ed25519.SignatureSize)))
 	if code := do(oversized); code != http.StatusBadRequest {
 		t.Fatalf("oversized body status = %d, want 400", code)
 	}

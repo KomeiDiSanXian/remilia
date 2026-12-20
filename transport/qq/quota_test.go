@@ -29,6 +29,7 @@ func TestWebhookQuotaGuard533(t *testing.T) {
 		AppSecret:  "secret",
 		Mode:       "webhook",
 		ListenAddr: "127.0.0.1:0",
+		Now:        func() time.Time { return time.Unix(1700000000, 0) },
 		Spool:      sp,
 	})
 	if err != nil {

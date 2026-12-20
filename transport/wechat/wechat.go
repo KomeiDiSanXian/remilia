@@ -41,6 +41,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -78,6 +79,12 @@ type Config struct {
 	Path string
 	// HTTPClient 可选（response_url 回复、媒体下载）。
 	HTTPClient *http.Client
+	// ReplayWindow 是 webhook POST query timestamp 允许的前后偏差；
+	// <=0 时使用默认 5 分钟。GET URL 校验不检查新鲜度（无持久化副作用）。
+	ReplayWindow time.Duration
+	// Now 是时间戳新鲜度与被动 ticket 过期校验使用的时钟（测试可注入）；
+	// nil 时使用 time.Now。
+	Now func() time.Time
 	// EventBufferSize 默认 128。
 	EventBufferSize int
 	// ReconnectDelay 是长连接初始重连退避，默认 3s。
@@ -190,6 +197,16 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.EventBufferSize <= 0 {
 		cfg.EventBufferSize = 128
 	}
+	if cfg.ReplayWindow < 0 {
+		return nil, errors.New("wechat: replay_window must be >= 0")
+	}
+	if cfg.ReplayWindow == 0 {
+		cfg.ReplayWindow = webhooktime.DefaultWindow
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -200,7 +217,7 @@ func New(cfg Config) (*Adapter, error) {
 		kickCh:  make(chan struct{}),
 		tickets: make(map[string]*replyTicket),
 		done:    make(chan struct{}),
-		now:     time.Now,
+		now:     now,
 	}, nil
 }
 
@@ -500,6 +517,8 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	ts := q.Get("timestamp")
 	nonce := q.Get("nonce")
 	if r.Method == http.MethodGet {
+		// GET 仅做幂等的 URL 校验并返回 echostr，不 append/入队，因此保留签名校验
+		// 但不强制时间戳新鲜度；POST 回调必须同时校验新鲜度（#682）。
 		plain, err := a.crypt.VerifyURL(msgSig, ts, nonce, q.Get("echostr"))
 		if err != nil {
 			http.Error(w, "invalid signature", http.StatusForbidden)
@@ -511,6 +530,12 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// #682：在读取/解析 body、解密、spool append 与入队前拒绝缺失、畸形或
+	// 超出重放窗口的 query timestamp。
+	if err := webhooktime.Check(ts, a.timeNow(), a.cfg.ReplayWindow); err != nil {
+		http.Error(w, "invalid signature timestamp", http.StatusForbidden)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))

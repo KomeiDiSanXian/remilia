@@ -72,6 +72,7 @@ func newAdapter(t *testing.T, fake *fakeQQ) (*Adapter, *httptest.Server) {
 		BaseURL:    srv.URL,
 		TokenURL:   srv.URL + "/app/getAppAccessToken",
 		ListenAddr: "127.0.0.1:0",
+		Now:        func() time.Time { return time.Unix(1700000000, 0) },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
