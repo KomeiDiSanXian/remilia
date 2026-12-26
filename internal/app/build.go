@@ -69,6 +69,8 @@ type Deps struct {
 	// Shutdown 请求进程优雅退出（plugin.ServiceShutdown）；nil 时插件回退到
 	// 平台默认实现。生产入口注入根 context 的 cancel。
 	Shutdown func()
+	// Draining 查询账号/节点是否处于 drain 状态（plugin.ServiceDraining）；nil 表示不注入。
+	Draining func() bool
 	// Media 是节点级内容寻址媒体缓存（#238）；nil 表示未启用。
 	Media *media.Cache
 	// Identity 是节点级跨平台身份图服务（#234）；nil 表示未启用，插件需要
@@ -107,6 +109,9 @@ func (d Deps) services() map[string]any {
 	services := map[string]any{plugin.ServiceVersion: d.Version}
 	if d.Shutdown != nil {
 		services[plugin.ServiceShutdown] = d.Shutdown
+	}
+	if d.Draining != nil {
+		services[plugin.ServiceDraining] = d.Draining
 	}
 	if d.Media != nil {
 		services[plugin.ServiceMedia] = d.Media

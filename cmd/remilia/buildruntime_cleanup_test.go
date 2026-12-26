@@ -126,7 +126,7 @@ func TestBuildRuntimePartialFailureCleanup(t *testing.T) {
 						t.Fatalf("buildRuntime panicked: %v", r)
 					}
 				}()
-				_, err = buildRuntime(context.Background(), cfg, ac, registry, nil, slog.Default(), nil, nil, nil, plugin.VersionInfo{}, nil, nil, nil, nil, nil)
+				_, err = buildRuntime(context.Background(), cfg, ac, registry, nil, slog.Default(), nil, nil, nil, plugin.VersionInfo{}, nil, nil, nil, nil, nil, nil)
 			}()
 			if err == nil {
 				t.Fatal("buildRuntime should fail")

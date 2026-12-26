@@ -595,7 +595,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, sharedAITools, app.RuntimeOptions{Managed: true}, eventRouter)
+		return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, sharedAITools, app.RuntimeOptions{Managed: true}, draining, eventRouter)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -890,15 +890,15 @@ func newPluginHost(cfg plugin.HostConfig) (*plugin.Host, error) {
 }
 
 // buildRuntime 保留既有测试/调用签名，不注入密钥脱敏注册表。
-func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
-	return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, nil, mediaCache, version, identityManager, shutdown, egress, admin, extensions, nil, eventDispatchers...)
+func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, draining func() bool, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+	return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, nil, mediaCache, version, identityManager, shutdown, egress, admin, extensions, nil, app.RuntimeOptions{}, draining, eventDispatchers...)
 }
 
-func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
-	return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, redactor, mediaCache, version, identityManager, shutdown, egress, admin, extensions, sharedAITools, app.RuntimeOptions{}, eventDispatchers...)
+func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, draining func() bool, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+	return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, redactor, mediaCache, version, identityManager, shutdown, egress, admin, extensions, sharedAITools, app.RuntimeOptions{}, draining, eventDispatchers...)
 }
 
-func buildRuntimeWithRedactorOptions(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, opts app.RuntimeOptions, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+func buildRuntimeWithRedactorOptions(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, opts app.RuntimeOptions, draining func() bool, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
 	var eventDispatcher plugin.EventDispatcher
 	if len(eventDispatchers) > 0 {
 		eventDispatcher = eventDispatchers[0]
@@ -912,6 +912,7 @@ func buildRuntimeWithRedactorOptions(ctx context.Context, cfg *Config, ac Accoun
 		Redactor:        redactor,
 		Version:         version,
 		Shutdown:        shutdown,
+		Draining:        draining,
 		Media:           mediaCache,
 		Identity:        identityManager,
 		Egress:          egress,
