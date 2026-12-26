@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1733,6 +1734,9 @@ func (c *Config) validate() error {
 		if err := c.validateNodeSharedRedis(); err != nil {
 			return err
 		}
+		if err := c.validateNodeEtcdEndpoints(); err != nil {
+			return err
+		}
 		if c.HA.Outbox.Backend == "file" && !c.HA.Outbox.AllowUnsafeFile {
 			return errors.New("config: ha.mode node requires ha.outbox.backend: redis; the file outbox loses pending effects on crash takeover (set ha.outbox.backend: redis, or explicitly accept data loss with ha.outbox.allow_unsafe_file: true)")
 		}
@@ -2134,6 +2138,55 @@ func (c *Config) validateLeaseTimings() error {
 		return fmt.Errorf("config: ha.lease.grace (%s) must be less than ha.lease.ttl (%s)", grace, ttl)
 	}
 	return nil
+}
+
+// validateNodeEtcdEndpoints 确保 node 模式的 etcd 租约使用显式、非回环的
+// endpoints（#768）。applyDefaults 在非 node 场景仍保留 127.0.0.1:2379 默认，
+// 但 node 模式若隐式落到该默认值会让每个节点连接各自的本地 etcd，无法共享
+// 租约 key 并导致 split-brain；因此这里与共享 Redis 校验同等 fail closed。
+func (c *Config) validateNodeEtcdEndpoints() error {
+	if c.HA.Mode != "node" || c.HA.Lease.Backend != "etcd" {
+		return nil
+	}
+	if len(c.HA.Lease.Endpoints) == 0 {
+		return errors.New("config: ha.mode node requires ha.lease.endpoints with shared non-loopback etcd endpoints (no implicit localhost default)")
+	}
+	for i, ep := range c.HA.Lease.Endpoints {
+		raw := strings.TrimSpace(ep)
+		if raw == "" {
+			return fmt.Errorf("config: ha.lease.endpoints[%d] must not be empty in ha.mode node", i)
+		}
+		host, err := sharedEtcdEndpointHost(raw)
+		if err != nil {
+			return fmt.Errorf("config: ha.lease.endpoints[%d]: invalid etcd endpoint %q: %w", i, ep, err)
+		}
+		if host == "" || strings.EqualFold(host, "localhost") {
+			return fmt.Errorf("config: ha.lease.endpoints[%d]: ha.mode node requires shared non-loopback etcd endpoints, got loopback %q (no implicit localhost default)", i, ep)
+		}
+		if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+			return fmt.Errorf("config: ha.lease.endpoints[%d]: ha.mode node requires shared non-loopback etcd endpoints, got loopback/unspecified %q (no implicit localhost default)", i, ep)
+		}
+	}
+	return nil
+}
+
+// sharedEtcdEndpointHost 从 etcd endpoint（host:port 或带 scheme 的 URL）提取 host。
+func sharedEtcdEndpointHost(raw string) (string, error) {
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", err
+		}
+		if u.Host == "" {
+			return "", errors.New("missing host")
+		}
+		return u.Hostname(), nil
+	}
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", err
+	}
+	return host, nil
 }
 
 // validateNodeSharedRedis 确保 node 模式的共享 Redis 后端使用显式、非回环且一致的地址。

@@ -306,7 +306,7 @@ ha:
   mode: node
   lease:
     backend: etcd
-    endpoints: ["127.0.0.1:2379"]
+    endpoints: ["etcd.internal:2379"]
     username: lease-user
     password: lease-pass
   spool:
@@ -345,7 +345,7 @@ accounts:
 	}
 
 	k8sBody := strings.Replace(body, `backend: etcd
-    endpoints: ["127.0.0.1:2379"]`, `backend: k8s`, 1)
+    endpoints: ["etcd.internal:2379"]`, `backend: k8s`, 1)
 	cfg, err = ParseConfig([]byte(k8sBody))
 	if err != nil {
 		t.Fatalf("ParseConfig k8s: %v", err)

@@ -64,7 +64,7 @@ ha:
   mode: node
   lease:
     backend: etcd
-    endpoints: ["127.0.0.1:2379"]
+    endpoints: ["etcd.internal:2379"]
   spool:
     backend: redis
     addr: "10.0.0.5:6379"
@@ -88,7 +88,7 @@ ha:
   mode: node
   lease:
     backend: etcd
-    endpoints: ["127.0.0.1:2379"]
+    endpoints: ["etcd.internal:2379"]
   spool:
     backend: redis
     addr: "10.0.0.5:6379"
