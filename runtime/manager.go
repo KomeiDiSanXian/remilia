@@ -584,10 +584,19 @@ func (m *AccountManager) failAccount(key string, entry *accountEntry, cause erro
 		m.cfg.OnError(fmt.Errorf("runtime: lease lost for %s: %w", key, cause))
 	}
 	entry.rt.RevokeOwnership()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = entry.rt.Stop(ctx)
-	_ = m.cfg.Leases.Release(ctx, entry.lease)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = entry.rt.Stop(stopCtx)
+	stopCancel()
+	// #734：Release 使用与 Stop 独立的预算，避免 Stop 耗尽 5s 后 Release 立即
+	// 收到已取消 context 而把旧租约留到 TTL；ErrStale/ErrNotFound 视为已达成目标。
+	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), managerLeaseReleaseTimeout)
+	releaseErr := m.cfg.Leases.Release(releaseCtx, entry.lease)
+	releaseCancel()
+	if releaseErr != nil && !errors.Is(releaseErr, lease.ErrStale) && !errors.Is(releaseErr, lease.ErrNotFound) {
+		if m.cfg.OnError != nil {
+			m.cfg.OnError(fmt.Errorf("runtime: release lease for %s after self-fence: %w", key, releaseErr))
+		}
+	}
 }
 
 // managerLeaseReleaseTimeout 是 Stop 释放单个租约时的独立有界预算（#565）。
