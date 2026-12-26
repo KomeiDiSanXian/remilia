@@ -119,6 +119,11 @@ func TestRuntimeDispatchDoesNotHeadOfLineBlockOnFullChatQueue(t *testing.T) {
 	waitRuntimeCond(t, "third slow event parked in admission", func() bool {
 		return rt.AdmissionPending() == 1 && rt.AdmissionWaitingChats() == 1
 	})
+	// #782：fast handler 可在 admissionWaiter 调用 afterAdmitted 之前完成并发送
+	// fastHandled；等待计数稳定到 >=3 再断言，避免把回调时序误判为 head-of-line。
+	waitRuntimeCond(t, "dispatched counts first+second slow and fast", func() bool {
+		return rt.Stats().Dispatched >= 3
+	})
 	if got := rt.Stats().Dispatched; got < 3 {
 		t.Fatalf("dispatched while slow blocked = %d, want >= 3 (first+second slow and fast)", got)
 	}
