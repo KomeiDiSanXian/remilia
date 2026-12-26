@@ -63,6 +63,11 @@ func runBackupVerify(ctx context.Context, args []string, stdout, stderr io.Write
 		printRedactedError(stderr, "backup verify", inspectErr, nil)
 		return 1
 	}
+	// #766：framework 版本较新的归档必须升级二进制后再校验/恢复。
+	if err := backup.CheckToolCompatibility(manifest, resolvedFrameworkVersion()); err != nil {
+		printRedactedError(stderr, "backup verify", err, nil)
+		return 1
+	}
 	needKey := archiveHasEncryptedComponents(manifest)
 	// 只有显式传入或默认配置存在/加密归档需要时才加载配置，纯明文归档可离线校验。
 	configPath := strings.TrimSpace(opts.ConfigPath)
@@ -107,8 +112,9 @@ func runBackupVerify(ctx context.Context, args []string, stdout, stderr io.Write
 		return 1
 	}
 	report, err := backup.VerifyFile(opts.Archive, backup.VerifyOptions{
-		Keyring:         ring,
-		RejectPlaintext: rejectPlaintext,
+		Keyring:                 ring,
+		RejectPlaintext:         rejectPlaintext,
+		CurrentFrameworkVersion: resolvedFrameworkVersion(),
 	})
 	if err != nil {
 		printRedactedError(stderr, "backup verify", err, cfg)
