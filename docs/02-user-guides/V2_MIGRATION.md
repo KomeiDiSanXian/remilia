@@ -27,7 +27,7 @@ v1 的一个平台账号对应 v2 的一个 `AccountRef`：
 | `bot.telegram` | `accounts[].telegram`（`platform: telegram`） |
 | `bot.milky` | `accounts[].milky`（`platform: milky`） |
 | 全局 `data/` | `accounts[].spool_dir` / `outbox_dir` / `state_dir` |
-| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 29 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
+| `plugins:` map | `plugins.<name>`（配置/日志/启停）；当前 30 个内置插件见 [v2 内置插件](../v2/builtin-plugins.md) |
 | 权限/ACL | `plugins.permission` 的 `owners/admins/trusted`、自定义 `roles` + `/perm`；群主/群管理员只获得当前会话的 `chat-admin`，账号级 admin 需配置、角色或 `/perm grant` |
 | 插件状态 | `state.backend: memory|file|sqlite|redis`；持久化推荐 `sqlite`，大状态/HA 用 Redis；node 模式必须 Redis |
 | v1 messagelog（`data/db/messagelog.db`） | v2 `plugins.messagelog.dir`/`backend`；历史记录由 `remilia-import -types messagelog` 导入（#453） |
