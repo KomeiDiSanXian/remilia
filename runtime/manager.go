@@ -767,6 +767,10 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 			select {
 			case <-done:
 			case <-ctx.Done():
+				m.mu.Lock()
+				acquired := attempt.acquired
+				attemptLease := attempt.lease
+				m.mu.Unlock()
 				res := DrainResult{
 					Account:         account,
 					Phase:           DrainPhaseDraining,
@@ -775,6 +779,10 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 					FinishedAt:      m.now().UTC(),
 					DurationSeconds: m.now().Sub(started).Seconds(),
 					Error:           ctx.Err().Error(),
+				}
+				if acquired {
+					res.Epoch = attemptLease.Epoch
+					res.NextEpoch = attemptLease.Epoch + 1
 				}
 				m.mu.Lock()
 				m.drainResults[key] = res
@@ -820,7 +828,38 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 			m.recordDrain(res, "success")
 			return res, nil
 		}
+		drained, hasRecord := m.drained[key]
+		prior, hasPrior := m.drainResults[key]
 		m.mu.Unlock()
+		if drained {
+			// #739：start 阶段超时后 startOne 已完成清理并释放租约；重试 Drain
+			// 幂等返回 stopped 成功，而不是把已放弃的启动误报为 ErrNotOwned。
+			finished := m.now().UTC()
+			res := DrainResult{
+				Account:    account,
+				Phase:      DrainPhaseStopped,
+				Reason:     lease.ReasonDrained,
+				StartedAt:  started.UTC(),
+				FinishedAt: finished,
+			}
+			if hasRecord && hasPrior {
+				if !prior.StartedAt.IsZero() {
+					res.StartedAt = prior.StartedAt
+				}
+				res.Epoch = prior.Epoch
+				res.NextEpoch = prior.NextEpoch
+				res.SpoolPending = prior.SpoolPending
+				res.OutboxPending = prior.OutboxPending
+			}
+			if !res.StartedAt.IsZero() && finished.After(res.StartedAt) {
+				res.DurationSeconds = finished.Sub(res.StartedAt).Seconds()
+			}
+			m.mu.Lock()
+			m.drainResults[key] = res
+			m.mu.Unlock()
+			m.recordDrain(res, "success")
+			return res, nil
+		}
 		res := DrainResult{
 			Account:         account,
 			Phase:           DrainPhaseStopped,
