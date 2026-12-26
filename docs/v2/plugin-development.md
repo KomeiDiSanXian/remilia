@@ -1,6 +1,6 @@
 # v2 插件开发指南
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-27）
 
 v2 插件是**函数式 Descriptor**：一个 `plugin.Factory` 返回全新的 `*plugin.Descriptor`，由 `plugin.Registry` 注册、`plugin.Host` 按 scope 管理生命周期。没有 v1 的 `SetupContext`、`ctx.Service[T]`、`EventBus`、`Privileged`。
 
@@ -23,12 +23,13 @@ type Plugin struct{}
 func New() *plugin.Descriptor {
     return &plugin.Descriptor{
         Manifest: plugin.Manifest{
-            APIVersion: "v2",
-            Name:       "hello",
-            Version:    "1.0.0",
-            Scope:      plugin.ScopeAccount,
-            Source:     plugin.SourceBuiltin, // 外部原生插件用 SourceNative
-            Isolation:  plugin.IsolationInProc,
+            APIVersion:  "v2",
+            Name:        "hello",
+            Version:     "1.0.0",
+            Description: "最小原生插件示例：回复 /hello [name]",
+            Scope:       plugin.ScopeAccount,
+            Source:      plugin.SourceNative,
+            Isolation:   plugin.IsolationInProc,
         },
         Setup: func(pctx *plugin.Context) (any, error) {
             if pctx.Engine == nil {
@@ -40,19 +41,24 @@ func New() *plugin.Descriptor {
                 Summary:  "打招呼",
                 Category: "示例",
             }
-            pctx.Engine.OnDefinition(event.KindGroupMessage, def).
-                Handle(func(c *engine.Context) error {
-                    name := "world"
-                    if args := c.Args(); len(args) > 0 {
-                        name = args[0]
-                    }
-                    return c.Reply(event.Segment{Type: event.SegmentText, Text: "hello, " + name})
-                })
+            handler := func(c *engine.Context) error {
+                name := "world"
+                if args := c.Args(); len(args) > 0 {
+                    name = args[0]
+                }
+                return c.Reply(event.Segment{Type: event.SegmentText, Text: "hello, " + name})
+            }
+            for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
+                pctx.Engine.OnDefinition(kind, def).ID("hello/" + string(kind)).Handle(handler)
+            }
             return &Plugin{}, nil
         },
     }
 }
 ```
+
+仓库内的完整可运行最小示例是 `examples/plugins/hello`（`hello.go` + `hello_test.go`）；其中
+`SourceNative` 用于外部原生 Go 插件，内置插件使用 `SourceBuiltin`。
 
 注册：
 
@@ -63,7 +69,9 @@ if err := reg.Register(hello.New); err != nil {
 }
 ```
 
-`cmd/remilia/main.go` 负责 `Registry` + `Host` 的装配；自定义二进制可参考 `plugin.HostConfig`。
+`cmd/remilia/main.go` 负责内置插件的 `Registry` + `Host` 装配；自定义二进制可参考
+`plugin.HostConfig` 与 `examples/plugins/hello/hello_test.go` 的 Host/Engine 装配，运行与
+验证命令见第 7 节。
 
 ## 2. Manifest
 
@@ -79,6 +87,9 @@ if err := reg.Register(hello.New); err != nil {
 | `Deps` | 必选依赖（支持 `name@constraint` 版本约束），缺失/禁用/版本不满足时拒绝启动 |
 | `OptionalDeps` | 可选依赖；存在时先于本插件启动并注入，缺失/禁用不阻塞 |
 | `Capabilities` | 显式能力授予（`state`/`config`/`scheduler`/`audit`/`http`/`media`/`i18n`）；默认空表示不授予任何能力，仅 WASM 强制生效 |
+| `StateNamespaces` (`state_namespaces`) | 显式声明插件拥有的 state namespace（#650）；未声明的 native/builtin 插件默认落在 `plugin/<name>/` 隔离前缀；核心保留 namespace、跨插件冲突或重复声明在 Manifest/Registry/pluginlint 阶段拒绝 |
+| `RebuildableStateNamespaces` (`rebuildable_state_namespaces`) | 声明可重建缓存 namespace（#650）；备份默认排除，显式 `--include-cache` 才包含；命名规则与冲突校验同 `state_namespaces` |
+| `StateSchemaVersion` (`state_schema_version`) | 持久化运行时状态的 schema 版本（#649）；`0`/省略表示未版本化的原始字节语义，builtin/native `>0` 时写入带 `schema_version` 的 JSON 记录并可配合 `Descriptor.MigrateState` 迁移旧记录；WASM 只支持 `0`/省略，`>0` 在 Manifest/Registry/WASM loader/pkgmgr/`--check` 阶段显式拒绝（#676） |
 
 依赖方向只能向更宽 scope：Account → Node/Cluster，Node → Cluster，Cluster 只能依赖 Cluster。
 
@@ -203,6 +214,22 @@ ConfigSchema: []plugin.ConfigField{
 - 默认值同样必须满足约束；非法 schema 在 `Registry.Register`/`ValidateConfigSchema`/`--check`
   阶段直接失败；校验错误包含 `plugin: config "<name>": config key "<key>"` 路径与原因。
 
+## 5. 状态、效果与调度
+
+- **状态**：`pctx.State` 是账号隔离的 `state.Store`，接口为 `Get/Put/CAS/Delete/List`（`namespace,key`）。大状态用 sqlite/Redis 后端；不要自己开文件。插件只能访问自己声明/默认映射的 namespace；核心或其它插件 namespace 会被拒绝并写审计（#650）。内置/原生 Go 插件需要版本化状态时可在 `Manifest.StateSchemaVersion` 声明目标版本（`>0`）、写入带整数 `schema_version` 的 JSON 记录，并在 `Descriptor.MigrateState` 提供旧版本迁移钩子；未来版本/损坏记录返回 typed error 并保留原字节，不静默重置（#649）。外部 WASM 插件当前没有状态迁移 ABI，`state_schema_version` 必须为 `0`/省略（`>0` 在配置 `--check`/注册/加载/pkgmgr 显式拒绝，#676），状态保持原始字节语义。完整规则见 [插件 API](plugin-api.md) 与 [兼容性矩阵](compatibility.md)。
+- **效果**：handler 内用 `engine.Context.Reply/Emit/EmitTo`；异步/定时任务用 `pctx.Emitter.Emit(ctx, effect.Effect{...})`。
+- **定时任务**：`pctx.Scheduler.Every(name, interval, fn)` / `After`；在 `Activate` 后才会启动。`fn` 里用 `pctx.Emitter`。
+- **FSM**：`pctx.FSM` 是账号级多步会话；用法见 `fsm/` 源码、`builtin/` 示例与 [v2 Cookbook](../07-cookbook/COOKBOOK.md) 的 FSM 配方。
+
+## 6. 命令与权限
+
+- 简单命令：`Eng.OnCommand(kind, "ping")`。
+- 需要别名/参数/flag/子命令/帮助/权限/类型化参数校验：`Eng.OnDefinition(kind, command.Definition{...})`，参数声明见 [v2 命令系统](command-system.md)（`command.Argument` / `Definition.Bind` / `Bound.Validated`）。
+- 详细语法见 [v2 命令系统](command-system.md)。
+- 权限：`Definition.Permissions` 和 `Matcher.Permissions` 由 engine `Authorizer` 统一判定；群主/群管理员只获得会话级 `chat-admin`。
+- Authorizer 所有权：插件实例实现 `engine.Authorizer` 并在 `Setup` 中调用 `Engine.SetAuthorizer(self)` 时，Host 会在停用/卸载/`Stop` 拆除该实例时调用 `Engine.ClearAuthorizer(self)`，清空后 `Engine.Authorize` 按拒绝（fail closed）处理。`permission` 与 `admin`、`pluginctrl` 一样属于受保护核心插件：`/plugin unload` 与 `/admin disable` 都拒绝操作它们。
+- 不要自己解析原始文本；用 `c.Args()`、`c.Flag()`、`c.Invocation()`。
+
 ## 6.5 WASM 插件脚手架与本地测试（#425）
 
 外部 WASM 插件作者可使用分发版 CLI 与公开 testkit：
@@ -233,32 +260,19 @@ func configString(cfg map[string]any, key, def string) string {
 }
 ```
 
-## 5. 状态、效果与调度
-
-- **状态**：`pctx.State` 是账号隔离的 `state.Store`，接口为 `Get/Put/CAS/Delete/List`（`namespace,key`）。大状态用 sqlite/Redis 后端；不要自己开文件。插件只能访问自己声明/默认映射的 namespace；核心或其它插件 namespace 会被拒绝并写审计（#650）。内置/原生 Go 插件需要版本化状态时可在 `Manifest.StateSchemaVersion` 声明目标版本（`>0`）、写入带整数 `schema_version` 的 JSON 记录，并在 `Descriptor.MigrateState` 提供旧版本迁移钩子；未来版本/损坏记录返回 typed error 并保留原字节，不静默重置（#649）。外部 WASM 插件当前没有状态迁移 ABI，`state_schema_version` 必须为 `0`/省略（`>0` 在配置 `--check`/注册/加载/pkgmgr 显式拒绝，#676），状态保持原始字节语义。完整规则见 [插件 API](plugin-api.md) 与 [兼容性矩阵](compatibility.md)。
-- **效果**：handler 内用 `engine.Context.Reply/Emit/EmitTo`；异步/定时任务用 `pctx.Emitter.Emit(ctx, effect.Effect{...})`。
-- **定时任务**：`pctx.Scheduler.Every(name, interval, fn)` / `After`；在 `Activate` 后才会启动。`fn` 里用 `pctx.Emitter`。
-- **FSM**：`pctx.FSM` 是账号级多步会话；用法见 `fsm/` 源码、`builtin/` 示例与 [v2 Cookbook](../07-cookbook/COOKBOOK.md) 的 FSM 配方。
-
-## 6. 命令与权限
-
-- 简单命令：`Eng.OnCommand(kind, "ping")`。
-- 需要别名/参数/flag/子命令/帮助/权限/类型化参数校验：`Eng.OnDefinition(kind, command.Definition{...})`，参数声明见 [v2 命令系统](command-system.md)（`command.Argument` / `Definition.Bind` / `Bound.Validated`）。
-- 详细语法见 [v2 命令系统](command-system.md)。
-- 权限：`Definition.Permissions` 和 `Matcher.Permissions` 由 engine `Authorizer` 统一判定；群主/群管理员只获得会话级 `chat-admin`。
-- Authorizer 所有权：插件实例实现 `engine.Authorizer` 并在 `Setup` 中调用 `Engine.SetAuthorizer(self)` 时，Host 会在停用/卸载/`Stop` 拆除该实例时调用 `Engine.ClearAuthorizer(self)`，清空后 `Engine.Authorize` 按拒绝（fail closed）处理。`permission` 与 `admin`、`pluginctrl` 一样属于受保护核心插件：`/plugin unload` 与 `/admin disable` 都拒绝操作它们。
-- 不要自己解析原始文本；用 `c.Args()`、`c.Flag()`、`c.Invocation()`。
-
 ## 7. 测试与检查
 
 ```bash
-go test ./builtin/hello -run TestHello -v
-go run ./tools/pluginlint ./builtin/hello
+# 最小原生插件示例：go test 验证 Host/Engine 装配与 /hello [name] 命令
+go test ./examples/plugins/hello -run TestHello -v
+go run ./tools/pluginlint ./examples/plugins/hello
+
 # 外部 WASM 插件（#425）
 remilia plugin test --dir <plugin-dir>
 ```
 
-- 用 `state.NewMemory()`、`engine.New()` 做单元测试；参考 `builtin/ping/ping_test.go`。
+- 用 `state.NewMemory()`、`engine.New()` 做单元测试；参考 `examples/plugins/hello/hello_test.go`
+  与 `builtin/ping/ping_test.go`（完整 Host 启动与命令处理）。
 - 处理器可能被并发调用；不要共享可变全局状态。
 - 注册的 matcher 必须能被 `Engine.Validate()` 校验（命令名、正则等）。
 

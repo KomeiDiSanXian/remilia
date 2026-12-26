@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/scaffold"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/wasm/harness"
@@ -20,6 +21,64 @@ func repoRoot(t *testing.T) string {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 	return root
+}
+
+func TestSDKModuleVersionMatchesVersionJSON(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRoot(t), "version.json"))
+	if err != nil {
+		t.Fatalf("read version.json: %v", err)
+	}
+	var version struct {
+		Framework string `json:"framework"`
+	}
+	if err := jsonx.Unmarshal(data, &version); err != nil {
+		t.Fatalf("parse version.json: %v", err)
+	}
+	if version.Framework == "" {
+		t.Fatal("version.json framework is empty")
+	}
+	want := "v" + version.Framework
+	if scaffold.SDKModuleVersion != want {
+		t.Fatalf("scaffold.SDKModuleVersion = %q, want %q from version.json framework %q", scaffold.SDKModuleVersion, want, version.Framework)
+	}
+}
+
+func TestGenerateGoModUsesFrameworkVersion(t *testing.T) {
+	root := repoRoot(t)
+	wantRequire := "require github.com/KomeiDiSanXian/remilia/v2 " + scaffold.SDKModuleVersion
+	cases := []struct {
+		name        string
+		sdkPath     string
+		wantReplace bool
+	}{
+		{name: "without sdk path"},
+		{name: "with sdk path", sdkPath: root, wantReplace: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "version-demo")
+			if _, err := scaffold.Generate(dir, scaffold.Options{Name: "version-demo", SDKPath: tc.sdkPath}); err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+			if err != nil {
+				t.Fatalf("read generated go.mod: %v", err)
+			}
+			text := string(data)
+			if !strings.Contains(text, wantRequire+"\n") {
+				t.Fatalf("go.mod missing %q:\n%s", wantRequire, text)
+			}
+			replacePrefix := "replace github.com/KomeiDiSanXian/remilia/v2 => "
+			if tc.wantReplace {
+				wantReplace := replacePrefix + filepath.ToSlash(root)
+				if !strings.Contains(text, wantReplace+"\n") {
+					t.Fatalf("go.mod missing %q:\n%s", wantReplace, text)
+				}
+			} else if strings.Contains(text, replacePrefix) {
+				t.Fatalf("go.mod without SDKPath unexpectedly contains replace:\n%s", text)
+			}
+		})
+	}
 }
 
 func TestGenerateWritesBuildableProject(t *testing.T) {

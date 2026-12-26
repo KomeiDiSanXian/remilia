@@ -25,8 +25,8 @@ import (
 const (
 	// ProjectSchema 是生成项目 plugin.yaml 的 schema 版本。
 	ProjectSchema = 1
-	// SDKModuleVersion 是生成项目 go.mod 中声明的 framework 版本。
-	SDKModuleVersion = "v2.7.0"
+	// SDKModuleVersion 是生成项目 go.mod 中声明的 framework 版本（须与仓库根 version.json.framework 一致）。
+	SDKModuleVersion = "v2.0.0"
 	// DefaultVersion 是生成 manifest 的默认版本。
 	DefaultVersion = "1.0.0"
 	// DefaultScope 是生成 manifest 的默认作用域。
