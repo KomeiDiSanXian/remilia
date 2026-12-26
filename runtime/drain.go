@@ -11,6 +11,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
 var (
@@ -251,6 +252,12 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	chats := r.chats
 	r.mu.Unlock()
 
+	// #759：立即关闭直接 append 入口并等待在途 Append 完成后才继续；
+	// 之后到达的 webhook 直接 append 返回 spool.ErrDraining（适配器 503）。
+	if gate, ok := r.cfg.Spool.(interface{ BeginDrain() }); ok {
+		gate.BeginDrain()
+	}
+
 	// 1. 停止 intake：取消 source 读取循环，保留 spool/chat/outbox 运行。
 	if sourceCancel != nil {
 		sourceCancel()
@@ -285,13 +292,27 @@ func (r *Runtime) Drain(ctx context.Context) (DrainResult, error) {
 	}
 
 	// 4. 等待 spool pending 归零（handler 成功提交，或 decode 失败显式 commit）。
+	// #759：chats idle 后仍存在非 handler failure 的 pending 记录（例如 drain
+	// 前落入 spool 但未进入 dispatch 的 direct append）时先做一次有界 orphan
+	// replay；失败记录保持未提交，避免误提交。
 	r.notifyDrainStage(DrainStageSpool)
+	if err := r.recoverOrphanedPending(ctx); err != nil {
+		return r.drainIncomplete(ctx, res, DrainStageSpool, err, started)
+	}
 	if err := r.waitSpoolEmpty(ctx); err != nil {
 		return r.drainIncomplete(ctx, res, DrainStageSpool, err, started)
 	}
 
 	// 5. 等待 outbox 排空；分布式 outbox 只保证本实例在途效果结束。
 	r.notifyDrainStage(DrainStageOutbox)
+	if err := r.waitOutboxIdle(ctx); err != nil {
+		return r.drainIncomplete(ctx, res, DrainStageOutbox, err, started)
+	}
+	// #759：与 Emit 的 ownMu 读写锁同步，永久关闭 effectsReady 后再确认一次
+	// outbox idle；Drain 返回后 Emit 一律 ErrNotActive，不会漏下 race 入队效果。
+	r.ownMu.Lock()
+	r.effectsReady.Store(false)
+	r.ownMu.Unlock()
 	if err := r.waitOutboxIdle(ctx); err != nil {
 		return r.drainIncomplete(ctx, res, DrainStageOutbox, err, started)
 	}
@@ -389,6 +410,87 @@ func (r *Runtime) waitSpoolEmpty(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// recoverOrphanedPending 在 chats idle 后重放 spool 中未提交且非 handler failure
+// 的记录（#759）；由 drain 的 spool 阶段调用，返回后由 waitSpoolEmpty 判定最终状态。
+func (r *Runtime) recoverOrphanedPending(ctx context.Context) error {
+	if r.cfg.Spool == nil {
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pending, err := r.drainSpoolPending(ctx)
+		if err != nil {
+			return err
+		}
+		if pending == 0 {
+			return nil
+		}
+		ch, err := r.cfg.Spool.Replay(ctx)
+		if err != nil {
+			return fmt.Errorf("runtime: orphan replay: %w", err)
+		}
+		processed := 0
+		seen := make(map[transport.Receipt]struct{})
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case d, ok := <-ch:
+				if !ok {
+					goto replayed
+				}
+				if r.isFailedReceipt(d.Receipt) {
+					continue
+				}
+				if _, dup := seen[d.Receipt]; dup {
+					continue
+				}
+				seen[d.Receipt] = struct{}{}
+				r.dispatchOne(ctx, dispatchItem{
+					ctx:      ctx,
+					delivery: d,
+					stored:   spool.Stored{Receipt: d.Receipt, Seq: d.Seq, Pos: d.Pos},
+				})
+				processed++
+			}
+		}
+	replayed:
+		if processed == 0 {
+			// 剩余 pending 全部是 handler failure（或空 replay）：保持 incomplete 语义。
+			return nil
+		}
+		if err := waitGroup(ctx, &r.admissionWG); err != nil {
+			return err
+		}
+		if r.chats != nil {
+			if err := r.chats.WaitIdle(ctx); err != nil {
+				return err
+			}
+		}
+		// 再检查 pending；若仍有 pending 循环下一轮，但失败记录会被跳过。
+		next, err := r.drainSpoolPending(ctx)
+		if err != nil {
+			return err
+		}
+		if next >= pending && next > 0 {
+			// 没有观测到进展（例如提交失败/失败标记）：交给 waitSpoolEmpty 按 ctx 语义处理。
+			return nil
+		}
+	}
+}
+
+func (r *Runtime) drainSpoolPending(ctx context.Context) (uint64, error) {
+	if r.cfg.Spool == nil {
+		return 0, nil
+	}
+	if counter, ok := r.cfg.Spool.(spool.PendingCounter); ok {
+		return counter.PendingCount(ctx)
+	}
+	return r.cfg.Spool.Stats().Pending, nil
 }
 
 // waitOutboxIdle 等待 outbox 实现的可选 IdleWaiter；没有该接口时视为已排空。

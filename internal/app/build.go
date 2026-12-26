@@ -256,6 +256,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	if quota != nil {
 		sp = qos.GuardWithMode(sp, quota, account, cfg.QoS.QuotaMode())
 	}
+	// #759：最外层 DrainGate 让 Drain 立即关闭直接 append 入口（适配器与 runtime 共享同一 gate）。
+	if gate := spool.NewDrainGate(sp); gate != nil {
+		sp = gate
+	}
 	source, codec, sink, err := buildTransportWithMediaAndSpool(ac, deps.Media, sp)
 	if err != nil {
 		return failBuild(err)

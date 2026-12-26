@@ -346,6 +346,10 @@ type Runtime struct {
 	// dedupRetryWait 等待 claim 重试退避；返回错误表示运行期生命周期结束（#534）。
 	// 测试可注入可控屏障/虚拟时钟，生产默认使用 timer。
 	dedupRetryWait func(context.Context, time.Duration) error
+	// #759：本轮运行中 handler/emit 失败的 receipt；Drain orphan replay 跳过这些
+	// 记录，避免把失败事件误当作 orphan 提交。
+	failedMu       sync.Mutex
+	failedReceipts map[transport.Receipt]struct{}
 
 	// drainMu 串行化 Drain 调用，允许 ctx 超时后重试同一次 drain（#236）。
 	drainMu sync.Mutex
@@ -977,6 +981,9 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.stopping = false
 	r.drain.resetForStart()
 	r.dispatchClosed = false
+	r.failedMu.Lock()
+	clear(r.failedReceipts)
+	r.failedMu.Unlock()
 	// #267/#534：运行期 source/dispatch/chat、outbox Starter 与 lifecycle Active
 	// 使用独立于 Start 调用方 ctx 的生命周期：调用方取消启动 ctx 不会停止入口、
 	// 队列或 outbox worker；只有显式 Stop（或 Drain 完成）才取消 runtime lifetime。
@@ -1774,6 +1781,7 @@ func (r *Runtime) wrapHandler() Handler {
 		if err := r.commitSpoolFenced(ctx, receipt, epoch); err != nil {
 			return err
 		}
+		r.clearFailedReceipt(receipt)
 		return nil
 	})
 }
@@ -1794,7 +1802,35 @@ func (r *Runtime) failHandlerFenced(ctx context.Context, e event.Event, err erro
 	if !r.ownershipHeldFor(epoch) {
 		return ErrNotActive
 	}
+	if receipt, ok := dispatchReceiptFromContext(ctx); ok && receipt != "" {
+		r.markFailedReceipt(receipt)
+	}
 	return r.failHandler(ctx, e, err)
+}
+
+func (r *Runtime) markFailedReceipt(receipt transport.Receipt) {
+	r.failedMu.Lock()
+	if r.failedReceipts == nil {
+		r.failedReceipts = make(map[transport.Receipt]struct{})
+	}
+	r.failedReceipts[receipt] = struct{}{}
+	r.failedMu.Unlock()
+}
+
+func (r *Runtime) clearFailedReceipt(receipt transport.Receipt) {
+	if receipt == "" {
+		return
+	}
+	r.failedMu.Lock()
+	delete(r.failedReceipts, receipt)
+	r.failedMu.Unlock()
+}
+
+func (r *Runtime) isFailedReceipt(receipt transport.Receipt) bool {
+	r.failedMu.Lock()
+	_, ok := r.failedReceipts[receipt]
+	r.failedMu.Unlock()
+	return ok
 }
 
 func (r *Runtime) report(err error) {

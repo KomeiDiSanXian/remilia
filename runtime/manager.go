@@ -949,6 +949,9 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		releaseCtx, releaseCancel = context.WithTimeout(context.Background(), 5*time.Second)
 		defer releaseCancel()
 	}
+	// #759：先撤销本地所有权/fence 再 Release，避免 release 后到 Stop 前的窗口
+	// 旧 owner 仍能 Emit 或写入共享状态。
+	useRuntimeDrain.RevokeOwnership()
 	releaseErr := m.cfg.Leases.Release(releaseCtx, releaseLease)
 	if releaseErr != nil && (errors.Is(releaseErr, lease.ErrStale) || errors.Is(releaseErr, lease.ErrNotFound)) {
 		// 租约已经过期或被接任者接管：handover 目标已达成。
@@ -958,7 +961,6 @@ func (m *AccountManager) Drain(ctx context.Context, account identity.AccountRef)
 		res.Error = releaseErr.Error()
 	}
 
-	useRuntimeDrain.RevokeOwnership()
 	stopErr := useRuntimeDrain.Stop(releaseCtx)
 	snap = useRuntimeDrain.DrainSnapshot()
 	phase := snap.Phase
