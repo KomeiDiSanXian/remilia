@@ -76,6 +76,7 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 - Fake Clock 或注入的 `now func() time.Time`。
 - 显式 Barrier / Hook。
 - 可控的收发信号或可观察事件序列。
+- 标准库 `testing/synctest`（Go 1.27）：纯内存且所有同步原语都在 bubble 内的并发、超时、退避、重试测试优先使用 `synctest.Test` + 虚拟时钟 + `synctest.Wait()`；详见 §4.3。
 
 禁止：
 
@@ -101,6 +102,7 @@ PR 门禁中的测试禁止依赖不确定时间。推荐使用：
 - **唯一命名空间**：`internal/testutil.UniqueName(t, prefix)` 组合清洗后的测试名、进程 PID、进程内原子序号与 `crypto/rand.Text()`，不依赖 `time.Now().UnixNano()`；Redis/etcd/文件集成测试使用它并通过 `t.Cleanup` 删除自己的前缀。
 - **可控时钟与 Hook**：`scheduler`（tick/after 注入）、`plugin`（host/leader 超时上下文与时钟/ticker）、`builtin/auditlog`/`messagelog`/`ratelimit`（retention/purge ticker 与触发信号）、`cmd/remilia`（reloader ticker/debounce、shutdown 上下文工厂）、`effect`/`effect/fileoutbox`（outbox 关闭/空闲/落盘 Hook）、`egress`（队列关闭信号、`HTTPConfig.Now`）、`qos`（`WithClock`/等待器注入）、`lease/redislease`（可选 `Config.WatchInterval` 与确定性过期）、`runtime`（ack 超时上下文、manager 时钟/ticker、drain/stop 阶段信号）、`spool/wal`（测试用容量限制 setter）、`transport/telegram`（until_date 编码时钟）均通过默认生产语义不变的注入点验证时序；租约过期接管测试通过撤销 key/lease 而不是等待 TTL。
 - **负向并发断言**：`builtin/permission` 的 Grant/Revoke 持久化竞态测试通过包内 `persistGate` 信号量与 `testing/synctest` 的 `synctest.Wait()` 证明 Revoke 在 Grant 持久化期间阻塞，不使用负向 `time.Sleep`。
+- **`testing/synctest` 迁移（#729）**：纯内存的并发/超时/退避/重试与负向并发断言统一优先使用 `synctest.Test`：bubble 内 `time.Now`/`Sleep`/`After`/`NewTimer`/`NewTicker` 与 `context.WithTimeout` 使用虚拟时钟，`synctest.Wait()` 等待所有 goroutine 持久阻塞，通道/hook 作为同步屏障。约束：`t.Run`/`t.Parallel`/`T.Deadline` 不能在 bubble 内调用（在叶子子测试回调内建立 bubble）；bubble 内注册的 `t.Cleanup` 在 bubble 返回前执行，需确保 `Stop`/`Close`/goroutine 在 bubble 内退出，阻塞 gate/release 通道需在成功与失败路径都通过 `defer`/`sync.Once` 释放；`leaktest.Check` 保留在 bubble 外层。`httptest.NewRecorder`/`httptest.NewRequest` 或自定义内存 `RoundTripper` 不是真实网络；而 `httptest.NewServer`/真实监听与 WebSocket、Redis/etcd/TCP、子进程与崩溃辅助、wazero `CallTimeout` 等可被外部事件解除阻塞的等待属于真实时间边界，保留在 synctest 外。临时目录上的普通文件 I/O 可在同步点均使用 bubble 内通道/hook/`synctest.Wait()` 且不依赖虚拟定时器打断阻塞 syscall 的前提下包入 bubble（如 `fileoutbox` WaitIdle 测试），worker/文件句柄必须在 bubble 内退出/关闭；阻塞型真实目录、故障注入文件系统等明确故障边界测试仍留在 bubble 外。迁移后审计保留的 `time.Sleep`/`time.After` 必须逐项归类为 bubble 内虚拟定时器、宽裕死锁保护或上述真实时间边界。
 - **全局状态恢复**：OTel provider 与 propagator、标准库 `log` 输出/flags、环境变量、`cmd/remilia` 版本变量等都在 `t.Cleanup` 中恢复，测试不依赖进程全局可变状态。
 - **明确保留的真实时间边界**（静态 grep 审计时逐项归类，禁止把短睡眠重新当作正确性判据）：
   - 系统与故障测试的子进程阻塞/崩溃模拟（如 `time.Sleep(time.Hour)` 停放子进程）、外部 Redis/etcd 服务断连/恢复、网络分区、`chaos` 信号 kill 等待与外部服务就绪轮询。

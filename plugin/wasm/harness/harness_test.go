@@ -747,7 +747,9 @@ func TestDevSessionWatcherTriggersReloadAndCancellation(t *testing.T) {
 		}
 	case err := <-reloadErrs:
 		t.Fatalf("watcher reload error: %v", err)
-	case <-time.After(5 * time.Second):
+	// #729：watcher Reload 内部执行真实 go build 子进程（真实时间边界）；
+	// 5s 守卫在 Windows -race 全量并发下会偶发超时，使用宽裕死锁保护。
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for watcher reload")
 	}
 	res, err := dev.ProcessEventSpec(context.Background(), harness.FixtureEvent{Kind: "group_message", Text: "ping"})

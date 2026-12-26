@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
@@ -1121,21 +1122,25 @@ func TestPollClosesResponseBodyOnStatusesAndSizeLimit(t *testing.T) {
 	}
 }
 
+// #729：使用 synctest 虚拟时钟推进 5ms 请求超时，RoundTripper 在 bubble 内
+// 持久阻塞于请求上下文取消，不依赖真实等待。
 func TestPollRequestTimeoutClassifiedAsUpstream(t *testing.T) {
-	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	})}
-	cfg := basePollConfig(t, "https://example.com/feed", state.NewMemory())
-	cfg.HTTPClient = client
-	cfg.Timeout = 5 * time.Millisecond
-	src := newPollSource(t, cfg)
-	if _, err := src.PollOnce(context.Background()); !errors.Is(err, connector.ErrUpstream) {
-		t.Fatalf("PollOnce timeout = %v, want ErrUpstream", err)
-	}
-	if src.Ready() || src.LastError() == nil {
-		t.Fatalf("timeout health not recorded: %+v", src.Status().Health)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		cfg := basePollConfig(t, "https://example.com/feed", state.NewMemory())
+		cfg.HTTPClient = client
+		cfg.Timeout = 5 * time.Millisecond
+		src := newPollSource(t, cfg)
+		if _, err := src.PollOnce(context.Background()); !errors.Is(err, connector.ErrUpstream) {
+			t.Fatalf("PollOnce timeout = %v, want ErrUpstream", err)
+		}
+		if src.Ready() || src.LastError() == nil {
+			t.Fatalf("timeout health not recorded: %+v", src.Status().Health)
+		}
+	})
 }
 
 // conformanceFeedServer 提供固定 feed，每次 Trigger 更新 feed；fresh source 与新

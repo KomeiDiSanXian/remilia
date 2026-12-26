@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -315,49 +316,54 @@ func TestConcurrentAppendUniqueAndReplay(t *testing.T) {
 
 // #200：appendCh 满（flusher 卡在 fsync）时，Append 必须响应 ctx 取消，
 // 而不是一直等队列腾空。
+// #729：使用 synctest bubble 与虚拟时钟验证取消路径；cancel 通过 defer 保证失败时也解除阻塞。
 func TestAppendCancelWhileQueueFull(t *testing.T) {
-	// 不启动 flusher，直接把队列塞满后验证取消路径。
-	w := &WAL{
-		byReceipt: make(map[transport.Receipt]*entry),
-		appendCh:  make(chan *appendRequest, 1),
-		stopCh:    make(chan struct{}),
-	}
-	w.appendCh <- &appendRequest{delivery: delivery("occupied"), result: make(chan appendResult, 1)}
+	synctest.Test(t, func(t *testing.T) {
+		// 不启动 flusher，直接把队列塞满后验证取消路径。
+		w := &WAL{
+			byReceipt: make(map[transport.Receipt]*entry),
+			appendCh:  make(chan *appendRequest, 1),
+			stopCh:    make(chan struct{}),
+		}
+		w.appendCh <- &appendRequest{delivery: delivery("occupied"), result: make(chan appendResult, 1)}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	reserved := make(chan struct{}, 1)
-	hook := func(_ transport.Receipt, waiting bool) {
-		if !waiting {
-			select {
-			case reserved <- struct{}{}:
-			default:
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		reserved := make(chan struct{}, 1)
+		hook := func(_ transport.Receipt, waiting bool) {
+			if !waiting {
+				select {
+				case reserved <- struct{}{}:
+				default:
+				}
 			}
 		}
-	}
-	w.reserveHook.Store(&hook)
-	defer w.reserveHook.Store(nil)
+		w.reserveHook.Store(&hook)
+		defer w.reserveHook.Store(nil)
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := w.Append(ctx, delivery("blocked"))
-		done <- err
-	}()
-	// 等 Append 完成预占并进入 select，再取消：不依赖固定 sleep。
-	select {
-	case <-reserved:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Append did not reach reservation")
-	}
-	cancel()
-
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Append err = %v, want context.Canceled", err)
+		done := make(chan error, 1)
+		go func() {
+			_, err := w.Append(ctx, delivery("blocked"))
+			done <- err
+		}()
+		// 等 Append 完成预占并进入 select，再取消：不依赖固定 sleep。
+		select {
+		case <-reserved:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Append did not reach reservation")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Append blocked on full queue despite canceled context (#200)")
-	}
+		synctest.Wait()
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Append err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Append blocked on full queue despite canceled context (#200)")
+		}
+	})
 }
 
 // largeDelivery 构造带指定 payload 大小的 delivery，便于把 WAL 写到回收阈值。

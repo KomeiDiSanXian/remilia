@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -102,210 +103,252 @@ func newRaceManager637(t *testing.T, leases lease.Assigner, accounts []identity.
 	return mgr
 }
 
+// #729：本文件启动/drain 竞态测试迁移到 synctest，阻塞 Connect 的释放门控
+// 在 bubble 内通过 sync.Once + defer 保证失败路径也会关闭。
 // TestManagerDrainDuringBlockedStart637 回归 #637：startOne 在 Connect 阻塞时
 // 并发 Drain 不得返回 ErrNotOwned；必须标记 drain 意图、取消启动并等待
 // runtime/lease 清理完成后返回 stopped，且 Reconcile 不复活 drained 账号。
 func TestManagerDrainDuringBlockedStart637(t *testing.T) {
-	ctx := context.Background()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-drain"}
-	leases := lease.NewMemory()
-	t.Cleanup(leases.Close)
-	src := newBlockingConnectSource(account, true)
-	var calls atomic.Int32
-	mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-drain"}
+		leases := lease.NewMemory()
+		t.Cleanup(leases.Close)
+		src := newBlockingConnectSource(account, true)
+		var calls atomic.Int32
+		mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+		var releaseOnce sync.Once
+		releaseSource := func() { releaseOnce.Do(func() { close(src.release) }) }
+		defer func() {
+			releaseSource()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Stop(stopCtx)
+		}()
 
-	startErr := make(chan error, 1)
-	go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
-	waitSourceSignal637(t, "Connect entered", src.entered)
+		startErr := make(chan error, 1)
+		go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
+		waitSourceSignal637(t, "Connect entered", src.entered)
 
-	drainDone := make(chan struct {
-		res DrainResult
-		err error
-	}, 1)
-	go func() {
-		res, err := mgr.Drain(ctx, account)
-		drainDone <- struct {
+		drainDone := make(chan struct {
 			res DrainResult
 			err error
-		}{res, err}
-	}()
-	waitSourceSignal637(t, "start context canceled", src.canceled)
-	select {
-	case got := <-drainDone:
-		t.Fatalf("Drain returned before blocked start released: %+v", got)
-	default:
-	}
-	close(src.release)
-	select {
-	case err := <-startErr:
-		if err != nil {
-			t.Fatalf("Start error = %v, want nil (drain-aborted startup)", err)
+		}, 1)
+		go func() {
+			res, err := mgr.Drain(ctx, account)
+			drainDone <- struct {
+				res DrainResult
+				err error
+			}{res, err}
+		}()
+		waitSourceSignal637(t, "start context canceled", src.canceled)
+		select {
+		case got := <-drainDone:
+			t.Fatalf("Drain returned before blocked start released: %+v", got)
+		default:
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return")
-	}
-	var got struct {
-		res DrainResult
-		err error
-	}
-	select {
-	case got = <-drainDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Drain did not return")
-	}
-	if got.err != nil || got.res.Phase != DrainPhaseStopped {
-		t.Fatalf("Drain = %+v, %v; want nil error + stopped", got.res, got.err)
-	}
-	if len(mgr.Accounts()) != 0 {
-		t.Fatalf("account still active after Drain race: %v", mgr.Accounts())
-	}
-	if _, err := leases.Acquire(ctx, "account/"+account.Key(), time.Minute); err != nil {
-		t.Fatalf("lease not released after drain-aborted start: %v", err)
-	}
-	if err := mgr.Reconcile(ctx, []identity.AccountRef{account}); err != nil {
-		t.Fatalf("Reconcile after drain: %v", err)
-	}
-	if len(mgr.Accounts()) != 0 {
-		t.Fatalf("Reconcile resurrected drained account during startup race")
-	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := mgr.Stop(stopCtx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
+		releaseSource()
+		select {
+		case err := <-startErr:
+			if err != nil {
+				t.Fatalf("Start error = %v, want nil (drain-aborted startup)", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return")
+		}
+		var got struct {
+			res DrainResult
+			err error
+		}
+		select {
+		case got = <-drainDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Drain did not return")
+		}
+		if got.err != nil || got.res.Phase != DrainPhaseStopped {
+			t.Fatalf("Drain = %+v, %v; want nil error + stopped", got.res, got.err)
+		}
+		if len(mgr.Accounts()) != 0 {
+			t.Fatalf("account still active after Drain race: %v", mgr.Accounts())
+		}
+		if _, err := leases.Acquire(ctx, "account/"+account.Key(), time.Minute); err != nil {
+			t.Fatalf("lease not released after drain-aborted start: %v", err)
+		}
+		if err := mgr.Reconcile(ctx, []identity.AccountRef{account}); err != nil {
+			t.Fatalf("Reconcile after drain: %v", err)
+		}
+		if len(mgr.Accounts()) != 0 {
+			t.Fatalf("Reconcile resurrected drained account during startup race")
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mgr.Stop(stopCtx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	})
 }
 
 // TestManagerDrainAllCoversStartingAccount637 回归 #637：DrainAll 快照必须包含
 // 正在启动的账号，不能漏掉后让其变成 active。
 func TestManagerDrainAllCoversStartingAccount637(t *testing.T) {
-	ctx := context.Background()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-drain-all"}
-	leases := lease.NewMemory()
-	t.Cleanup(leases.Close)
-	src := newBlockingConnectSource(account, true)
-	var calls atomic.Int32
-	mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-drain-all"}
+		leases := lease.NewMemory()
+		t.Cleanup(leases.Close)
+		src := newBlockingConnectSource(account, true)
+		var calls atomic.Int32
+		mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+		var releaseOnce sync.Once
+		releaseSource := func() { releaseOnce.Do(func() { close(src.release) }) }
+		defer func() {
+			releaseSource()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Stop(stopCtx)
+		}()
 
-	startErr := make(chan error, 1)
-	go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
-	waitSourceSignal637(t, "Connect entered", src.entered)
-	type allOutcome struct {
-		results []DrainResult
-		err     error
-	}
-	done := make(chan allOutcome, 1)
-	go func() {
-		results, err := mgr.DrainAll(ctx)
-		done <- allOutcome{results, err}
-	}()
-	waitSourceSignal637(t, "start context canceled", src.canceled)
-	close(src.release)
-	var got allOutcome
-	select {
-	case got = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("DrainAll did not return")
-	}
-	if got.err != nil || len(got.results) != 1 || got.results[0].Phase != DrainPhaseStopped {
-		t.Fatalf("DrainAll = %+v, %v; want 1 stopped result", got.results, got.err)
-	}
-	select {
-	case err := <-startErr:
-		if err != nil {
-			t.Fatalf("Start error = %v, want nil", err)
+		startErr := make(chan error, 1)
+		go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
+		waitSourceSignal637(t, "Connect entered", src.entered)
+		type allOutcome struct {
+			results []DrainResult
+			err     error
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return")
-	}
-	if len(mgr.Accounts()) != 0 {
-		t.Fatalf("account active after DrainAll race: %v", mgr.Accounts())
-	}
+		done := make(chan allOutcome, 1)
+		go func() {
+			results, err := mgr.DrainAll(ctx)
+			done <- allOutcome{results, err}
+		}()
+		waitSourceSignal637(t, "start context canceled", src.canceled)
+		releaseSource()
+		var got allOutcome
+		select {
+		case got = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("DrainAll did not return")
+		}
+		if got.err != nil || len(got.results) != 1 || got.results[0].Phase != DrainPhaseStopped {
+			t.Fatalf("DrainAll = %+v, %v; want 1 stopped result", got.results, got.err)
+		}
+		select {
+		case err := <-startErr:
+			if err != nil {
+				t.Fatalf("Start error = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return")
+		}
+		if len(mgr.Accounts()) != 0 {
+			t.Fatalf("account active after DrainAll race: %v", mgr.Accounts())
+		}
+	})
 }
 
 // TestManagerStopCancelsBlockedStart637 回归 #637：Stop 必须取消并等待正在
 // Connect 的 startOne 完成清理、释放租约后才返回。
 func TestManagerStopCancelsBlockedStart637(t *testing.T) {
-	ctx := context.Background()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-stop"}
-	leases := lease.NewMemory()
-	t.Cleanup(leases.Close)
-	src := newBlockingConnectSource(account, true)
-	var calls atomic.Int32
-	mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-stop"}
+		leases := lease.NewMemory()
+		t.Cleanup(leases.Close)
+		src := newBlockingConnectSource(account, true)
+		var calls atomic.Int32
+		mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+		var releaseOnce sync.Once
+		releaseSource := func() { releaseOnce.Do(func() { close(src.release) }) }
+		defer func() {
+			releaseSource()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Stop(stopCtx)
+		}()
 
-	startErr := make(chan error, 1)
-	go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
-	waitSourceSignal637(t, "Connect entered", src.entered)
+		startErr := make(chan error, 1)
+		go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
+		waitSourceSignal637(t, "Connect entered", src.entered)
 
-	stopErr := make(chan error, 1)
-	go func() { stopErr <- mgr.Stop(ctx) }()
-	waitSourceSignal637(t, "start context canceled by Stop", src.canceled)
-	select {
-	case err := <-stopErr:
-		t.Fatalf("Stop returned before blocked start finished cleanup: %v", err)
-	default:
-	}
-	close(src.release)
-	select {
-	case err := <-stopErr:
-		if err != nil {
-			t.Fatalf("Stop error = %v", err)
+		stopErr := make(chan error, 1)
+		go func() { stopErr <- mgr.Stop(ctx) }()
+		waitSourceSignal637(t, "start context canceled by Stop", src.canceled)
+		select {
+		case err := <-stopErr:
+			t.Fatalf("Stop returned before blocked start finished cleanup: %v", err)
+		default:
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Stop did not return")
-	}
-	select {
-	case err := <-startErr:
-		if !errors.Is(err, ErrClosed) {
-			t.Fatalf("Start error after Stop = %v, want ErrClosed", err)
+		releaseSource()
+		select {
+		case err := <-stopErr:
+			if err != nil {
+				t.Fatalf("Stop error = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not return")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return")
-	}
-	if len(mgr.Accounts()) != 0 {
-		t.Fatalf("account active after Stop race: %v", mgr.Accounts())
-	}
-	if _, err := leases.Acquire(ctx, "account/"+account.Key(), time.Minute); err != nil {
-		t.Fatalf("lease not released after Stop during start: %v", err)
-	}
+		select {
+		case err := <-startErr:
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("Start error after Stop = %v, want ErrClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return")
+		}
+		if len(mgr.Accounts()) != 0 {
+			t.Fatalf("account active after Stop race: %v", mgr.Accounts())
+		}
+		if _, err := leases.Acquire(ctx, "account/"+account.Key(), time.Minute); err != nil {
+			t.Fatalf("lease not released after Stop during start: %v", err)
+		}
+	})
 }
 
 // TestManagerReconcileSkipsInFlightStart637 回归 #637：Reconcile 不得对正在
 // 启动的账号重复创建 runtime/抢租约。
 func TestManagerReconcileSkipsInFlightStart637(t *testing.T) {
-	ctx := context.Background()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-reconcile"}
-	leases := lease.NewMemory()
-	t.Cleanup(leases.Close)
-	src := newBlockingConnectSource(account, true)
-	var calls atomic.Int32
-	mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "race-reconcile"}
+		leases := lease.NewMemory()
+		t.Cleanup(leases.Close)
+		src := newBlockingConnectSource(account, true)
+		var calls atomic.Int32
+		mgr := newRaceManager637(t, leases, []identity.AccountRef{account}, &src, &calls)
+		var releaseOnce sync.Once
+		releaseSource := func() { releaseOnce.Do(func() { close(src.release) }) }
+		defer func() {
+			releaseSource()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Stop(stopCtx)
+		}()
 
-	startErr := make(chan error, 1)
-	go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
-	waitSourceSignal637(t, "Connect entered", src.entered)
-	if err := mgr.Reconcile(ctx, []identity.AccountRef{account}); err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("factory calls = %d, want 1 (Reconcile must skip in-flight start)", got)
-	}
-	close(src.release)
-	select {
-	case err := <-startErr:
-		if err != nil {
-			t.Fatalf("Start error = %v", err)
+		startErr := make(chan error, 1)
+		go func() { startErr <- mgr.Start(ctx, []identity.AccountRef{account}) }()
+		waitSourceSignal637(t, "Connect entered", src.entered)
+		if err := mgr.Reconcile(ctx, []identity.AccountRef{account}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return")
-	}
-	if len(mgr.Accounts()) != 1 {
-		t.Fatalf("accounts after start = %v, want 1", mgr.Accounts())
-	}
-	// 阻塞源 Connect 返回后 Recv 立即等待 ctx；正常 Stop 清理。
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := mgr.Stop(stopCtx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("factory calls = %d, want 1 (Reconcile must skip in-flight start)", got)
+		}
+		releaseSource()
+		select {
+		case err := <-startErr:
+			if err != nil {
+				t.Fatalf("Start error = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return")
+		}
+		if len(mgr.Accounts()) != 1 {
+			t.Fatalf("accounts after start = %v, want 1", mgr.Accounts())
+		}
+		// 阻塞源 Connect 返回后 Recv 立即等待 ctx；正常 Stop 清理。
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mgr.Stop(stopCtx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	})
 }

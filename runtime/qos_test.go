@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -140,115 +141,133 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+// TestRuntimeQuotaReject 迁移到 synctest（#729）：虚拟时钟下配额令牌按事件
+// 处理顺序确定性耗尽，用 Wait 取代真实时间轮询。
 func TestRuntimeQuotaReject(t *testing.T) {
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
-	limiter, err := qos.NewLimiter(qos.Config{PerSecond: 1, Burst: 1})
-	if err != nil {
-		t.Fatalf("NewLimiter: %v", err)
-	}
-	src := mock.NewSource(account)
-	sp := spool.NewMemory()
-	var handled atomic.Int64
-	var quotaErrs atomic.Int64
-	rt, err := New(Config{
-		Account:   account,
-		Sources:   []transport.Source{src},
-		Codec:     testCodec{},
-		Spool:     sp,
-		Handler:   HandlerFunc(func(context.Context, event.Event) error { handled.Add(1); return nil }),
-		Quota:     limiter,
-		QuotaMode: qos.OverQuotaReject,
-		OnError: func(err error) {
-			if errors.Is(err, qos.ErrQuotaExceeded) {
-				quotaErrs.Add(1)
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	ctx := context.Background()
-	if err := rt.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer rt.Stop(ctx)
-	for i := range 3 {
-		if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + itoa(i)), Raw: transport.RawEvent{Payload: []byte("chat")}}) {
-			t.Fatal("Push failed")
+	synctest.Test(t, func(t *testing.T) {
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+		limiter, err := qos.NewLimiter(qos.Config{PerSecond: 1, Burst: 1})
+		if err != nil {
+			t.Fatalf("NewLimiter: %v", err)
 		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for (quotaErrs.Load() < 2 || handled.Load() < 1) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if quotaErrs.Load() < 2 {
-		t.Fatalf("quota errors = %d, want >= 2", quotaErrs.Load())
-	}
-	if handled.Load() != 1 {
-		t.Fatalf("handled = %d, want 1", handled.Load())
-	}
-	if got := rt.QoSStatus(); got.Throttled < 2 || got.ThrottledByReason["rate"] < 2 {
-		t.Fatalf("QoS status = %+v", got)
-	}
-	if nacked := src.Nacked(); len(nacked) < 2 {
-		t.Fatalf("nacked = %v, want >= 2", nacked)
-	}
+		src := mock.NewSource(account)
+		sp := spool.NewMemory()
+		var handled atomic.Int64
+		var quotaErrs atomic.Int64
+		rt, err := New(Config{
+			Account:   account,
+			Sources:   []transport.Source{src},
+			Codec:     testCodec{},
+			Spool:     sp,
+			Handler:   HandlerFunc(func(context.Context, event.Event) error { handled.Add(1); return nil }),
+			Quota:     limiter,
+			QuotaMode: qos.OverQuotaReject,
+			OnError: func(err error) {
+				if errors.Is(err, qos.ErrQuotaExceeded) {
+					quotaErrs.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		if err := rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = rt.Stop(ctx) }()
+		for i := range 3 {
+			if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + itoa(i)), Raw: transport.RawEvent{Payload: []byte("chat")}}) {
+				t.Fatal("Push failed")
+			}
+		}
+		synctest.Wait()
+		if quotaErrs.Load() < 2 {
+			t.Fatalf("quota errors = %d, want >= 2", quotaErrs.Load())
+		}
+		if handled.Load() != 1 {
+			t.Fatalf("handled = %d, want 1", handled.Load())
+		}
+		if got := rt.QoSStatus(); got.Throttled < 2 || got.ThrottledByReason["rate"] < 2 {
+			t.Fatalf("QoS status = %+v", got)
+		}
+		if nacked := src.Nacked(); len(nacked) < 2 {
+			t.Fatalf("nacked = %v, want >= 2", nacked)
+		}
+	})
 }
 
+// TestRuntimeQuotaWaitDoesNotDrop 迁移到 synctest（#729）：等待 quota 恢复的
+// 事件在虚拟时钟推进后全部处理并提交，不依赖真实时间轮询。
 func TestRuntimeQuotaWaitDoesNotDrop(t *testing.T) {
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
-	limiter, err := qos.NewLimiter(qos.Config{PerSecond: 1000, Burst: 1})
-	if err != nil {
-		t.Fatalf("NewLimiter: %v", err)
-	}
-	src := mock.NewSource(account)
-	sp := spool.NewMemory()
-	var handled atomic.Int64
-	var quotaErrs atomic.Int64
-	rt, err := New(Config{
-		Account:   account,
-		Sources:   []transport.Source{src},
-		Codec:     testCodec{},
-		Spool:     sp,
-		Handler:   HandlerFunc(func(context.Context, event.Event) error { handled.Add(1); return nil }),
-		Quota:     limiter,
-		QuotaMode: qos.OverQuotaWait,
-		OnError: func(err error) {
-			if errors.Is(err, qos.ErrQuotaExceeded) {
-				quotaErrs.Add(1)
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	ctx := context.Background()
-	if err := rt.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer rt.Stop(ctx)
-	for i := range 5 {
-		if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + itoa(i)), Raw: transport.RawEvent{Payload: []byte("chat")}}) {
-			t.Fatal("Push failed")
+	synctest.Test(t, func(t *testing.T) {
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+		limiter, err := qos.NewLimiter(qos.Config{PerSecond: 1000, Burst: 1})
+		if err != nil {
+			t.Fatalf("NewLimiter: %v", err)
 		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for (handled.Load() < 5 || sp.Stats().Committed < 5) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if handled.Load() != 5 || sp.Stats().Appended != 5 {
-		t.Fatalf("handled=%d appended=%d, want 5", handled.Load(), sp.Stats().Appended)
-	}
-	if quotaErrs.Load() != 0 {
-		t.Fatalf("wait mode must not report quota errors, got %d", quotaErrs.Load())
-	}
-	status := rt.QoSStatus()
-	if status.QuotaEnabled != true || status.Throttled == 0 {
-		t.Fatalf("QoS status = %+v", status)
-	}
-	if status.QueueWaitCount == 0 || status.QueueAgeSeconds < 0 {
-		t.Fatalf("queue wait histogram not observed: %+v", status)
-	}
+		src := mock.NewSource(account)
+		sp := spool.NewMemory()
+		var handled atomic.Int64
+		var quotaErrs atomic.Int64
+		handledCh := make(chan struct{}, 5)
+		rt, err := New(Config{
+			Account: account,
+			Sources: []transport.Source{src},
+			Codec:   testCodec{},
+			Spool:   sp,
+			Handler: HandlerFunc(func(context.Context, event.Event) error {
+				handled.Add(1)
+				handledCh <- struct{}{}
+				return nil
+			}),
+			Quota:     limiter,
+			QuotaMode: qos.OverQuotaWait,
+			OnError: func(err error) {
+				if errors.Is(err, qos.ErrQuotaExceeded) {
+					quotaErrs.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		if err := rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = rt.Stop(ctx) }()
+		for i := range 5 {
+			if !src.Push(transport.Delivery{Receipt: transport.Receipt("r" + itoa(i)), Raw: transport.RawEvent{Payload: []byte("chat")}}) {
+				t.Fatal("Push failed")
+			}
+		}
+		// 根 goroutine 阻塞等待处理信号时，bubble 会自动推进虚拟时钟触发
+		// limiter 的等待计时器；time.After 仅作为虚拟死锁保护。
+		timeout := time.After(5 * time.Second)
+		for range 5 {
+			select {
+			case <-handledCh:
+			case <-timeout:
+				t.Fatal("timed out waiting for quota-waited handler (deadlock guard)")
+			}
+		}
+		synctest.Wait()
+		stats := sp.Stats()
+		if handled.Load() != 5 || stats.Appended != 5 || stats.Committed != 5 {
+			t.Fatalf("handled=%d appended=%d committed=%d, want 5", handled.Load(), stats.Appended, stats.Committed)
+		}
+		if quotaErrs.Load() != 0 {
+			t.Fatalf("wait mode must not report quota errors, got %d", quotaErrs.Load())
+		}
+		status := rt.QoSStatus()
+		if status.QuotaEnabled != true || status.Throttled == 0 {
+			t.Fatalf("QoS status = %+v", status)
+		}
+		if status.QueueWaitCount == 0 || status.QueueAgeSeconds < 0 {
+			t.Fatalf("queue wait histogram not observed: %+v", status)
+		}
+	})
 }
 
 // TestRuntimeQuotaSharedGuardedSpoolDirectAppend533 回归 #533：app 层先包装

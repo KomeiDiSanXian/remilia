@@ -455,102 +455,108 @@ func TestLoadSkipsCorruptedFrameAndKeepsLaterEffects(t *testing.T) {
 // TestCommitAppendFailureDoesNotMarkDurable 覆盖 #214：commit 帧写失败时不能
 // 静默标记 done；outbox 应进入 poison 状态、上报 OnError，并在重启后重放该效果。
 func TestCommitAppendFailureDoesNotMarkDurable(t *testing.T) {
-	dir := t.TempDir()
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
-	errCh := make(chan error, 4)
-	o, err := openAndStartWithHooks(context.Background(), Config{
-		Dir:     dir,
-		Workers: 1,
-		Send: func(context.Context, effect.Effect) error {
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			<-release
-			return nil
-		},
-		OnError: func(_ effect.Effect, err error) { errCh <- err },
-	}, openHooks{
-		appendFault: func(typ uint16) error {
-			if typ == frameCommit {
-				return errors.New("injected commit failure")
-			}
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	cleanupFileOutbox(t, o)
-	t.Cleanup(releaseSend)
-
-	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("send did not start")
-	}
-	releaseSend()
-	select {
-	case err := <-errCh:
-		if !strings.Contains(err.Error(), "commit") {
-			t.Fatalf("OnError = %v, want commit error", err)
+	// #729：在 file-backed barrier 中启用 synctest 虚拟时钟，关闭与错误同步
+	// 全部使用通道屏障与 Wait 断言，5s 定时器仅作 bubble 内死锁保护。
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+		errCh := make(chan error, 4)
+		o, err := openAndStartWithHooks(context.Background(), Config{
+			Dir:     dir,
+			Workers: 1,
+			Send: func(context.Context, effect.Effect) error {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+				return nil
+			},
+			OnError: func(_ effect.Effect, err error) { errCh <- err },
+		}, openHooks{
+			appendFault: func(typ uint16) error {
+				if typ == frameCommit {
+					return errors.New("injected commit failure")
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("commit error was not reported")
-	}
+		defer func() {
+			releaseSend()
+			_ = o.Close(context.Background())
+		}()
 
-	o.mu.Lock()
-	_, done := o.done["a"]
-	seq, pending := o.pending["a"]
-	_, retained := o.effects[seq]
-	failed := o.failed != nil
-	o.mu.Unlock()
-	if done {
-		t.Fatal("effect marked done without a durable commit frame")
-	}
-	if !pending || !retained {
-		t.Fatalf("pending=%v retained=%v, want true/true", pending, retained)
-	}
-	if !failed {
-		t.Fatal("outbox did not enter poison state")
-	}
-	if err := o.Enqueue(context.Background(), eff("b", "s")); !errors.Is(err, ErrPoisoned) {
-		t.Fatalf("Enqueue after commit failure = %v, want ErrPoisoned", err)
-	}
-	if err := o.Close(context.Background()); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	replayed := make(chan effect.Effect, 1)
-	o2, err := OpenAndStart(context.Background(), Config{
-		Dir:     dir,
-		Workers: 1,
-		Send: func(_ context.Context, e effect.Effect) error {
-			replayed <- e
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("Reopen: %v", err)
-	}
-	cleanupFileOutbox(t, o2)
-	select {
-	case e := <-replayed:
-		if e.DedupKey != "a" {
-			t.Fatalf("replayed %q, want a", e.DedupKey)
+		if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
+			t.Fatalf("Enqueue: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("uncommitted effect was not replayed after restart")
-	}
-	if err := o2.Close(context.Background()); err != nil {
-		t.Fatalf("Close 2: %v", err)
-	}
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("send did not start")
+		}
+		releaseSend()
+		select {
+		case err := <-errCh:
+			if !strings.Contains(err.Error(), "commit") {
+				t.Fatalf("OnError = %v, want commit error", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("commit error was not reported")
+		}
+
+		o.mu.Lock()
+		_, done := o.done["a"]
+		seq, pending := o.pending["a"]
+		_, retained := o.effects[seq]
+		failed := o.failed != nil
+		o.mu.Unlock()
+		if done {
+			t.Fatal("effect marked done without a durable commit frame")
+		}
+		if !pending || !retained {
+			t.Fatalf("pending=%v retained=%v, want true/true", pending, retained)
+		}
+		if !failed {
+			t.Fatal("outbox did not enter poison state")
+		}
+		if err := o.Enqueue(context.Background(), eff("b", "s")); !errors.Is(err, ErrPoisoned) {
+			t.Fatalf("Enqueue after commit failure = %v, want ErrPoisoned", err)
+		}
+		if err := o.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		replayed := make(chan effect.Effect, 1)
+		o2, err := OpenAndStart(context.Background(), Config{
+			Dir:     dir,
+			Workers: 1,
+			Send: func(_ context.Context, e effect.Effect) error {
+				replayed <- e
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Reopen: %v", err)
+		}
+		defer func() { _ = o2.Close(context.Background()) }()
+		select {
+		case e := <-replayed:
+			if e.DedupKey != "a" {
+				t.Fatalf("replayed %q, want a", e.DedupKey)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("uncommitted effect was not replayed after restart")
+		}
+		if err := o2.Close(context.Background()); err != nil {
+			t.Fatalf("Close 2: %v", err)
+		}
+	})
 }
 
 // TestDoneRetentionCompactsLog 覆盖 #228：commit 记录超过保留窗口后，日志压缩
@@ -686,97 +692,102 @@ func TestFileOutboxRemovesStaleCompactTemps(t *testing.T) {
 // TestFileOutboxCloseCanceledContextStillTerminal 覆盖 #271：即使 Close 的 ctx
 // 已取消，也必须等待在途/排队的发送结束、sync+close 日志，且第二次 Close 安全。
 func TestFileOutboxCloseCanceledContextStillTerminal(t *testing.T) {
-	dir := t.TempDir()
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
-	var closeWaitOnce sync.Once
-	closeWaiting := make(chan struct{})
-	var sends, inFlight atomic.Int32
-	o, err := openAndStartWithHooks(context.Background(), Config{
-		Dir:       dir,
-		Workers:   1,
-		QueueSize: 4,
-		Send: func(context.Context, effect.Effect) error {
-			sends.Add(1)
-			inFlight.Add(1)
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			<-release
-			inFlight.Add(-1)
-			return nil
-		},
-	}, openHooks{onCloseWait: func() { closeWaitOnce.Do(func() { close(closeWaiting) }) }})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	cleanupFileOutbox(t, o)
-	t.Cleanup(releaseSend)
-	if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
-		t.Fatalf("Enqueue a: %v", err)
-	}
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("send did not start")
-	}
-	// b 排在同一个 shard 上；Close 必须把它和在途的 a 一起排空。
-	if err := o.Enqueue(context.Background(), eff("b", "s")); err != nil {
-		t.Fatalf("Enqueue b: %v", err)
-	}
-
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- o.Close(canceled) }()
-	waitFileSignal(t, "Close reaching in-flight wait", closeWaiting)
-	select {
-	case err := <-closeDone:
-		t.Fatalf("Close returned before in-flight send finished: %v", err)
-	default:
-	}
-	releaseSend()
-	select {
-	case err := <-closeDone:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Close error = %v, want context.Canceled", err)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+		var closeWaitOnce sync.Once
+		closeWaiting := make(chan struct{})
+		var sends, inFlight atomic.Int32
+		o, err := openAndStartWithHooks(context.Background(), Config{
+			Dir:       dir,
+			Workers:   1,
+			QueueSize: 4,
+			Send: func(context.Context, effect.Effect) error {
+				sends.Add(1)
+				inFlight.Add(1)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+				inFlight.Add(-1)
+				return nil
+			},
+		}, openHooks{onCloseWait: func() { closeWaitOnce.Do(func() { close(closeWaiting) }) }})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not return after queued sends finished")
-	}
-	if got := inFlight.Load(); got != 0 {
-		t.Fatalf("in-flight sends = %d after Close, want 0", got)
-	}
-	sent := sends.Load()
-	if sent != 2 {
-		t.Fatalf("sends during Close = %d, want 2 (in-flight + queued)", sent)
-	}
-	o.mu.Lock()
-	fileOpen := o.file != nil
-	terminalErr := o.closeErr
-	o.mu.Unlock()
-	if fileOpen {
-		t.Fatal("log file is still open after Close")
-	}
-	if terminalErr != nil {
-		t.Fatalf("terminal close error = %v, want nil", terminalErr)
-	}
-	if err := o.Enqueue(context.Background(), eff("c", "s")); !errors.Is(err, ErrClosed) {
-		t.Fatalf("Enqueue after Close = %v, want ErrClosed", err)
-	}
-	if err := o.Close(context.Background()); err != nil {
-		t.Fatalf("second Close = %v, want terminal nil", err)
-	}
-	if got := sends.Load(); got != sent {
-		t.Fatalf("sends after Close = %d, want %d", got, sent)
-	}
-	// 日志已关闭：Windows 上可以直接删除目录（句柄泄漏时这里会失败）。
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatalf("RemoveAll after Close: %v", err)
-	}
+		defer func() {
+			releaseSend()
+			_ = o.Close(context.Background())
+		}()
+		if err := o.Enqueue(context.Background(), eff("a", "s")); err != nil {
+			t.Fatalf("Enqueue a: %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("send did not start")
+		}
+		// b 排在同一个 shard 上；Close 必须把它和在途的 a 一起排空。
+		if err := o.Enqueue(context.Background(), eff("b", "s")); err != nil {
+			t.Fatalf("Enqueue b: %v", err)
+		}
+
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- o.Close(canceled) }()
+		waitFileSignal(t, "Close reaching in-flight wait", closeWaiting)
+		synctest.Wait()
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned before in-flight send finished: %v", err)
+		default:
+		}
+		releaseSend()
+		select {
+		case err := <-closeDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Close error = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not return after queued sends finished")
+		}
+		if got := inFlight.Load(); got != 0 {
+			t.Fatalf("in-flight sends = %d after Close, want 0", got)
+		}
+		sent := sends.Load()
+		if sent != 2 {
+			t.Fatalf("sends during Close = %d, want 2 (in-flight + queued)", sent)
+		}
+		o.mu.Lock()
+		fileOpen := o.file != nil
+		terminalErr := o.closeErr
+		o.mu.Unlock()
+		if fileOpen {
+			t.Fatal("log file is still open after Close")
+		}
+		if terminalErr != nil {
+			t.Fatalf("terminal close error = %v, want nil", terminalErr)
+		}
+		if err := o.Enqueue(context.Background(), eff("c", "s")); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Enqueue after Close = %v, want ErrClosed", err)
+		}
+		if err := o.Close(context.Background()); err != nil {
+			t.Fatalf("second Close = %v, want terminal nil", err)
+		}
+		if got := sends.Load(); got != sent {
+			t.Fatalf("sends after Close = %d, want %d", got, sent)
+		}
+		// 日志已关闭：Windows 上可以直接删除目录（句柄泄漏时这里会失败）。
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatalf("RemoveAll after Close: %v", err)
+		}
+	})
 }
 
 func frameTypes(frames []logFrame) []uint16 {

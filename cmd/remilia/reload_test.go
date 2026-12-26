@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
@@ -366,73 +367,76 @@ func (s *sequenceReader) read(string) ([]byte, error) {
 
 // TestConfigReloaderDebouncesRapidWrites 确认防抖窗口内只应用最终内容。
 func TestConfigReloaderDebouncesRapidWrites(t *testing.T) {
-	first := reloadConfigBody("debug", "text")
-	second := reloadConfigBody("warn", "json")
-	ticks := make(chan time.Time)
-	var stopOnce sync.Once
-	stopped := make(chan struct{})
-	reader := &sequenceReader{values: [][]byte{first, second}, readSignal: make(chan struct{}, 16)}
-	rec := &loggingRecorder{appliedCh: make(chan struct{}, 4)}
-	r, err := newConfigReloader(reloadOptions{
-		Enabled:  true,
-		Path:     "config.yaml",
-		Interval: time.Hour,
-		Debounce: time.Hour,
-		Logger:   discardLogger(),
-		Initial:  parseBody(t, first),
-		Apply:    rec.apply,
-		ReadFile: reader.read,
-		NewTicker: func(time.Duration) (<-chan time.Time, func()) {
-			return ticks, func() { stopOnce.Do(func() { close(stopped) }) }
-		},
-		WaitDebounce: func(ctx context.Context, _ time.Duration) bool {
-			select {
-			case <-ctx.Done():
-				return false
-			default:
-				return true
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("newConfigReloader: %v", err)
-	}
-	ctx := t.Context()
-	r.Start(ctx)
-	defer r.Close()
-
-	sendTick := func() {
-		t.Helper()
-		select {
-		case ticks <- time.Time{}:
-		case <-time.After(5 * time.Second):
-			t.Fatal("watcher did not receive tick (deadlock guard)")
+	// #729：防抖测试使用内存读取器与手动 ticker，放入 synctest 气泡避免真实超时等待。
+	synctest.Test(t, func(t *testing.T) {
+		first := reloadConfigBody("debug", "text")
+		second := reloadConfigBody("warn", "json")
+		ticks := make(chan time.Time)
+		var stopOnce sync.Once
+		stopped := make(chan struct{})
+		reader := &sequenceReader{values: [][]byte{first, second}, readSignal: make(chan struct{}, 16)}
+		rec := &loggingRecorder{appliedCh: make(chan struct{}, 4)}
+		r, err := newConfigReloader(reloadOptions{
+			Enabled:  true,
+			Path:     "config.yaml",
+			Interval: time.Hour,
+			Debounce: time.Hour,
+			Logger:   discardLogger(),
+			Initial:  parseBody(t, first),
+			Apply:    rec.apply,
+			ReadFile: reader.read,
+			NewTicker: func(time.Duration) (<-chan time.Time, func()) {
+				return ticks, func() { stopOnce.Do(func() { close(stopped) }) }
+			},
+			WaitDebounce: func(ctx context.Context, _ time.Duration) bool {
+				select {
+				case <-ctx.Done():
+					return false
+				default:
+					return true
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("newConfigReloader: %v", err)
 		}
-	}
-	// 第一次轮询读取 first，settle 再读到 second，第二轮 settle 稳定后应用 second。
-	sendTick()
-	select {
-	case <-rec.appliedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("rapid writes were not applied (deadlock guard)")
-	}
-	if rec.count() != 1 {
-		t.Fatalf("apply count after rapid writes = %d, want 1", rec.count())
-	}
-	if got := rec.last(); got.Level != "warn" || got.Format != "json" {
-		t.Fatalf("applied logging = %+v, want final content", got)
-	}
-	// 第二次 tick 读取相同内容不得再次应用；第三次 tick 阻塞确认上一轮已完成。
-	sendTick()
-	select {
-	case <-reader.readSignal:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not read stable content")
-	}
-	sendTick()
-	if rec.count() != 1 {
-		t.Fatalf("rapid writes applied %d times, want 1", rec.count())
-	}
+		ctx := t.Context()
+		r.Start(ctx)
+		defer r.Close()
+
+		sendTick := func() {
+			t.Helper()
+			select {
+			case ticks <- time.Time{}:
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not receive tick (deadlock guard)")
+			}
+		}
+		// 第一次轮询读取 first，settle 再读到 second，第二轮 settle 稳定后应用 second。
+		sendTick()
+		select {
+		case <-rec.appliedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rapid writes were not applied (deadlock guard)")
+		}
+		if rec.count() != 1 {
+			t.Fatalf("apply count after rapid writes = %d, want 1", rec.count())
+		}
+		if got := rec.last(); got.Level != "warn" || got.Format != "json" {
+			t.Fatalf("applied logging = %+v, want final content", got)
+		}
+		// 第二次 tick 读取相同内容不得再次应用；第三次 tick 阻塞确认上一轮已完成。
+		sendTick()
+		select {
+		case <-reader.readSignal:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watcher did not read stable content")
+		}
+		sendTick()
+		if rec.count() != 1 {
+			t.Fatalf("rapid writes applied %d times, want 1", rec.count())
+		}
+	})
 }
 
 func TestConfigReloaderDisabledIsNoop(t *testing.T) {

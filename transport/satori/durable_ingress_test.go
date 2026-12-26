@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -101,198 +102,222 @@ func newSatoriDurableAdapter(t *testing.T, sp spool.Spool) *Adapter {
 // TestWebhookAdapterDoesNotAckBeforeDurableAppend 回归 #537：Satori webhook
 // 配置 spool 时必须在返回 2xx 前完成 durable Append；append 失败返回可重试
 // 的 503 且不把事件放入内存队列；未配置 spool 时保持旧参考行为。
+// #729：叶子子测试在 synctest bubble 中以通道同步验证顺序，Close/Cleanup 也在
+// bubble 内完成。
 func TestWebhookAdapterDoesNotAckBeforeDurableAppend(t *testing.T) {
 	t.Run("AppendFailureReturns503WithoutACK", func(t *testing.T) {
-		sp := newSatoriDurableSpool(errors.New("spool: disk full"))
-		a := newSatoriDurableAdapter(t, sp)
-		rec := httptest.NewRecorder()
-		a.handleWebhook(rec, satoriDurableRequest(sampleEvent))
+		synctest.Test(t, func(t *testing.T) {
+			sp := newSatoriDurableSpool(errors.New("spool: disk full"))
+			a := newSatoriDurableAdapter(t, sp)
+			rec := httptest.NewRecorder()
+			a.handleWebhook(rec, satoriDurableRequest(sampleEvent))
 
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("append failure status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
-		}
-		if got := sp.calls.Load(); got != 1 {
-			t.Fatalf("Spool.Append calls = %d, want 1", got)
-		}
-		if got := len(a.events); got != 0 {
-			t.Fatalf("append failure enqueued %d event(s)", got)
-		}
-		stats := sp.Stats()
-		if stats.Appended != 0 || stats.Deduped != 0 {
-			t.Fatalf("spool stats = %+v, want no persisted row", stats)
-		}
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("append failure status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := sp.calls.Load(); got != 1 {
+				t.Fatalf("Spool.Append calls = %d, want 1", got)
+			}
+			if got := len(a.events); got != 0 {
+				t.Fatalf("append failure enqueued %d event(s)", got)
+			}
+			stats := sp.Stats()
+			if stats.Appended != 0 || stats.Deduped != 0 {
+				t.Fatalf("spool stats = %+v, want no persisted row", stats)
+			}
+		})
 	})
 
 	t.Run("AppendBeforeACK", func(t *testing.T) {
-		sp := newSatoriDurableSpool(nil)
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var releaseOnce sync.Once
-		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
-		defer releaseFn()
-		sp.onAppend = func(context.Context) error {
-			close(started)
-			<-release
-			return nil
-		}
-		a := newSatoriDurableAdapter(t, sp)
-		w := newSatoriTestResponseWriter()
-		req := satoriDurableRequest(sampleEvent)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			a.handleWebhook(w, req)
-		}()
+		synctest.Test(t, func(t *testing.T) {
+			sp := newSatoriDurableSpool(nil)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releaseFn()
+			sp.onAppend = func(context.Context) error {
+				close(started)
+				<-release
+				return nil
+			}
+			a := newSatoriDurableAdapter(t, sp)
+			w := newSatoriTestResponseWriter()
+			req := satoriDurableRequest(sampleEvent)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				a.handleWebhook(w, req)
+			}()
 
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Spool.Append was not called")
-		}
-		select {
-		case <-w.wrote:
-			t.Fatal("platform ACK written before durable append completed")
-		default:
-		}
-		releaseFn()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("webhook handler did not finish after append")
-		}
+			synctest.Wait()
+			select {
+			case <-started:
+			default:
+				t.Fatal("Spool.Append was not called")
+			}
+			select {
+			case <-w.wrote:
+				t.Fatal("platform ACK written before durable append completed")
+			default:
+			}
+			releaseFn()
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatal("webhook handler did not finish after append")
+			}
 
-		if w.code != http.StatusOK {
-			t.Fatalf("response = %d %q, want 200", w.code, w.body.String())
-		}
-		if got := sp.calls.Load(); got != 1 {
-			t.Fatalf("Spool.Append calls = %d, want 1", got)
-		}
-		stats := sp.Stats()
-		if stats.Appended != 1 || stats.Deduped != 0 {
-			t.Fatalf("spool stats = %+v, want appended=1 deduped=0", stats)
-		}
-		items, err := sp.Read(context.Background(), "")
-		if err != nil || len(items) != 1 {
-			t.Fatalf("spool read = %d %v, want 1 persisted delivery", len(items), err)
-		}
-		var delivered transport.Delivery
-		select {
-		case delivered = <-a.events:
-		default:
-			t.Fatal("delivery not enqueued after append")
-		}
-		if items[0].Receipt != delivered.Receipt || delivered.Receipt != "satori:11" {
-			t.Fatalf("persisted receipt = %q, enqueued receipt = %q, want satori:11", items[0].Receipt, delivered.Receipt)
-		}
-		if delivered.Cursor == nil || *delivered.Cursor != "satori:11" {
-			t.Fatalf("enqueued cursor = %v, want satori:11", delivered.Cursor)
-		}
+			if w.code != http.StatusOK {
+				t.Fatalf("response = %d %q, want 200", w.code, w.body.String())
+			}
+			if got := sp.calls.Load(); got != 1 {
+				t.Fatalf("Spool.Append calls = %d, want 1", got)
+			}
+			stats := sp.Stats()
+			if stats.Appended != 1 || stats.Deduped != 0 {
+				t.Fatalf("spool stats = %+v, want appended=1 deduped=0", stats)
+			}
+			items, err := sp.Read(context.Background(), "")
+			if err != nil || len(items) != 1 {
+				t.Fatalf("spool read = %d %v, want 1 persisted delivery", len(items), err)
+			}
+			var delivered transport.Delivery
+			select {
+			case delivered = <-a.events:
+			default:
+				t.Fatal("delivery not enqueued after append")
+			}
+			if items[0].Receipt != delivered.Receipt || delivered.Receipt != "satori:11" {
+				t.Fatalf("persisted receipt = %q, enqueued receipt = %q, want satori:11", items[0].Receipt, delivered.Receipt)
+			}
+			if delivered.Cursor == nil || *delivered.Cursor != "satori:11" {
+				t.Fatalf("enqueued cursor = %v, want satori:11", delivered.Cursor)
+			}
+		})
 	})
 
 	t.Run("HashReceiptWhenSNMissingDeduplicatesRetry", func(t *testing.T) {
-		sp := newSatoriDurableSpool(nil)
-		a := newSatoriDurableAdapter(t, sp)
-		body := `{"type":"message-created","timestamp":1700000000,"message":{"id":"m-hash","content":"hi","channel":{"id":"c1","type":0},"user":{"id":"u1","name":"a"}}}`
-		for range 2 {
-			rec := httptest.NewRecorder()
-			a.handleWebhook(rec, satoriDurableRequest(body))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("hash receipt webhook status = %d, want 200", rec.Code)
+		synctest.Test(t, func(t *testing.T) {
+			sp := newSatoriDurableSpool(nil)
+			a := newSatoriDurableAdapter(t, sp)
+			body := `{"type":"message-created","timestamp":1700000000,"message":{"id":"m-hash","content":"hi","channel":{"id":"c1","type":0},"user":{"id":"u1","name":"a"}}}`
+			for range 2 {
+				rec := httptest.NewRecorder()
+				a.handleWebhook(rec, satoriDurableRequest(body))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("hash receipt webhook status = %d, want 200", rec.Code)
+				}
 			}
-		}
-		if got := sp.calls.Load(); got != 2 {
-			t.Fatalf("Spool.Append calls = %d, want 2", got)
-		}
-		stats := sp.Stats()
-		if stats.Appended != 1 || stats.Deduped != 1 {
-			t.Fatalf("spool stats = %+v, want appended=1 deduped=1", stats)
-		}
-		var delivered transport.Delivery
-		select {
-		case delivered = <-a.events:
-		default:
-			t.Fatal("delivery not enqueued")
-		}
-		if !strings.HasPrefix(string(delivered.Receipt), "satori:hash:") {
-			t.Fatalf("hash receipt = %q, want satori:hash: prefix", delivered.Receipt)
-		}
-		second := <-a.events
-		if second.Receipt != delivered.Receipt {
-			t.Fatalf("retry receipt = %q, want stable %q", second.Receipt, delivered.Receipt)
-		}
+			if got := sp.calls.Load(); got != 2 {
+				t.Fatalf("Spool.Append calls = %d, want 2", got)
+			}
+			stats := sp.Stats()
+			if stats.Appended != 1 || stats.Deduped != 1 {
+				t.Fatalf("spool stats = %+v, want appended=1 deduped=1", stats)
+			}
+			var delivered transport.Delivery
+			select {
+			case delivered = <-a.events:
+			default:
+				t.Fatal("delivery not enqueued")
+			}
+			if !strings.HasPrefix(string(delivered.Receipt), "satori:hash:") {
+				t.Fatalf("hash receipt = %q, want satori:hash: prefix", delivered.Receipt)
+			}
+			synctest.Wait()
+			var second transport.Delivery
+			select {
+			case second = <-a.events:
+			default:
+				t.Fatal("retry delivery not enqueued")
+			}
+			if second.Receipt != delivered.Receipt {
+				t.Fatalf("retry receipt = %q, want stable %q", second.Receipt, delivered.Receipt)
+			}
+		})
 	})
 
 	t.Run("CanceledAppendDoesNotACKOrEnqueue", func(t *testing.T) {
-		sp := newSatoriDurableSpool(nil)
-		started := make(chan struct{})
-		sp.onAppend = func(ctx context.Context) error {
-			close(started)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		a := newSatoriDurableAdapter(t, sp)
-		ctx, cancel := context.WithCancel(context.Background())
-		req := satoriDurableRequest(sampleEvent).WithContext(ctx)
-		rec := httptest.NewRecorder()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			a.handleWebhook(rec, req)
-		}()
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Spool.Append was not called")
-		}
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("webhook handler did not return after cancellation")
-		}
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("canceled append status = %d, want 503", rec.Code)
-		}
-		if got := len(a.events); got != 0 {
-			t.Fatalf("canceled append enqueued %d event(s)", got)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			sp := newSatoriDurableSpool(nil)
+			started := make(chan struct{})
+			sp.onAppend = func(ctx context.Context) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			a := newSatoriDurableAdapter(t, sp)
+			ctx, cancel := context.WithCancel(context.Background())
+			req := satoriDurableRequest(sampleEvent).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				a.handleWebhook(rec, req)
+			}()
+			synctest.Wait()
+			select {
+			case <-started:
+			default:
+				t.Fatal("Spool.Append was not called")
+			}
+			cancel()
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatal("webhook handler did not return after cancellation")
+			}
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("canceled append status = %d, want 503", rec.Code)
+			}
+			if got := len(a.events); got != 0 {
+				t.Fatalf("canceled append enqueued %d event(s)", got)
+			}
+		})
 	})
 
 	t.Run("CloseBeforeDrainLeavesEventPersisted", func(t *testing.T) {
-		sp := newSatoriDurableSpool(nil)
-		a := newSatoriDurableAdapter(t, sp)
-		rec := httptest.NewRecorder()
-		a.handleWebhook(rec, satoriDurableRequest(sampleEvent))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("webhook status = %d, want 200", rec.Code)
-		}
-		// 模拟进程关闭：平台已收到 200，但 runtime 尚未 Recv/Commit；事件必须
-		// 已在 spool 中可恢复。
-		if err := a.Close(context.Background()); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		items, err := sp.Read(context.Background(), "")
-		if err != nil || len(items) != 1 || items[0].Receipt != "satori:11" {
-			t.Fatalf("spool after close = %+v %v, want persisted satori:11", items, err)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			sp := newSatoriDurableSpool(nil)
+			a := newSatoriDurableAdapter(t, sp)
+			rec := httptest.NewRecorder()
+			a.handleWebhook(rec, satoriDurableRequest(sampleEvent))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("webhook status = %d, want 200", rec.Code)
+			}
+			// 模拟进程关闭：平台已收到 200，但 runtime 尚未 Recv/Commit；事件必须
+			// 已在 spool 中可恢复。
+			if err := a.Close(context.Background()); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			items, err := sp.Read(context.Background(), "")
+			if err != nil || len(items) != 1 || items[0].Receipt != "satori:11" {
+				t.Fatalf("spool after close = %+v %v, want persisted satori:11", items, err)
+			}
+		})
 	})
 
 	t.Run("NoSpoolPreservesReferenceBehavior", func(t *testing.T) {
-		a := newSatoriDurableAdapter(t, nil)
-		rec := httptest.NewRecorder()
-		a.handleWebhook(rec, satoriDurableRequest(sampleEvent))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("no-spool webhook status = %d, want 200", rec.Code)
-		}
-		var delivered transport.Delivery
-		select {
-		case delivered = <-a.events:
-		default:
-			t.Fatal("no-spool delivery not enqueued")
-		}
-		if delivered.Receipt != "satori:11" {
-			t.Fatalf("no-spool receipt = %q, want satori:11", delivered.Receipt)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			a := newSatoriDurableAdapter(t, nil)
+			rec := httptest.NewRecorder()
+			a.handleWebhook(rec, satoriDurableRequest(sampleEvent))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("no-spool webhook status = %d, want 200", rec.Code)
+			}
+			var delivered transport.Delivery
+			select {
+			case delivered = <-a.events:
+			default:
+				t.Fatal("no-spool delivery not enqueued")
+			}
+			if delivered.Receipt != "satori:11" {
+				t.Fatalf("no-spool receipt = %q, want satori:11", delivered.Receipt)
+			}
+		})
 	})
 }
 

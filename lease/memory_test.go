@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -67,27 +68,30 @@ func TestExpireAndFencing(t *testing.T) {
 	}
 }
 
+// TestWatch 迁移到 synctest（#729），time.After 成为虚拟时钟死锁保护。
 func TestWatch(t *testing.T) {
-	ctx := context.Background()
-	m := newMemoryWithClock(time.Now)
-	defer m.Close()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		m := newMemoryWithClock(time.Now)
+		defer m.Close()
 
-	ch, err := m.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	l, err := m.Acquire(ctx, "account/a", time.Minute)
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
-	}
-	select {
-	case a := <-ch:
-		if a.Key != l.Key || a.Owner != l.Owner || a.Epoch != l.Epoch {
-			t.Fatalf("unexpected assignment: %+v", a)
+		ch, err := m.Watch(ctx)
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for assignment")
-	}
+		l, err := m.Acquire(ctx, "account/a", time.Minute)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		select {
+		case a := <-ch:
+			if a.Key != l.Key || a.Owner != l.Owner || a.Epoch != l.Epoch {
+				t.Fatalf("unexpected assignment: %+v", a)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for assignment")
+		}
+	})
 }
 
 // TestMemoryValidationUnknownKeysAndRenewDeadline 覆盖 #397：空 key、非正 TTL、
@@ -156,83 +160,88 @@ func TestMemoryValidationUnknownKeysAndRenewDeadline(t *testing.T) {
 
 // TestMemoryWatchCloseSlowConsumerAndCanceledContext 覆盖 #397：
 // 取消的 ctx 被拒绝、Close 关闭 channel 且重复 Close 安全、慢消费者不阻塞写入。
+// #729 迁移到 synctest。
 func TestMemoryWatchCloseSlowConsumerAndCanceledContext(t *testing.T) {
-	ctx := context.Background()
-	m := newMemoryWithClock(time.Now)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		m := newMemoryWithClock(time.Now)
 
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if ch, err := m.Watch(canceled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Watch canceled ctx = %v (ch=%v), want context.Canceled", err, ch != nil)
-	}
-
-	ch, err := m.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	capacity := cap(ch)
-	if capacity == 0 {
-		t.Fatal("watch channel should be buffered")
-	}
-	// 不读取 channel，写入超过缓冲容量的事件：Acquire 不能被慢消费者阻塞，
-	// 多余通知按后端契约丢弃。
-	for i := range capacity + 10 {
-		key := fmt.Sprintf("slow/%d", i)
-		if _, err := m.Acquire(ctx, key, time.Minute); err != nil {
-			t.Fatalf("Acquire %s with full watch buffer: %v", key, err)
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if ch, err := m.Watch(canceled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Watch canceled ctx = %v (ch=%v), want context.Canceled", err, ch != nil)
 		}
-	}
-	if got := len(ch); got != capacity {
-		t.Fatalf("buffered watch events = %d, want %d", got, capacity)
-	}
-	// 慢消费者仍能排空已缓冲事件，channel 保持打开。
-	for range capacity {
+
+		ch, err := m.Watch(ctx)
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		capacity := cap(ch)
+		if capacity == 0 {
+			t.Fatal("watch channel should be buffered")
+		}
+		// 不读取 channel，写入超过缓冲容量的事件：Acquire 不能被慢消费者阻塞，
+		// 多余通知按后端契约丢弃。
+		for i := range capacity + 10 {
+			key := fmt.Sprintf("slow/%d", i)
+			if _, err := m.Acquire(ctx, key, time.Minute); err != nil {
+				t.Fatalf("Acquire %s with full watch buffer: %v", key, err)
+			}
+		}
+		if got := len(ch); got != capacity {
+			t.Fatalf("buffered watch events = %d, want %d", got, capacity)
+		}
+		// 慢消费者仍能排空已缓冲事件，channel 保持打开。
+		for range capacity {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					t.Fatal("watch channel closed unexpectedly")
+				}
+			default:
+				t.Fatal("buffered watch events drained too early")
+			}
+		}
+		m.Close()
+		m.Close() // 重复 Close 必须安全。
 		select {
 		case _, ok := <-ch:
-			if !ok {
-				t.Fatal("watch channel closed unexpectedly")
+			if ok {
+				t.Fatal("watch channel delivered event after Close")
 			}
-		default:
-			t.Fatal("buffered watch events drained too early")
+		case <-time.After(time.Second):
+			t.Fatal("Close did not close watch channel")
 		}
-	}
-	m.Close()
-	m.Close() // 重复 Close 必须安全。
-	select {
-	case _, ok := <-ch:
-		if ok {
-			t.Fatal("watch channel delivered event after Close")
+		// Close 后通知被丢弃且不能向已关闭 channel 发送而 panic。
+		if _, err := m.Acquire(ctx, "after/close", time.Minute); err != nil {
+			t.Fatalf("Acquire after Close: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("Close did not close watch channel")
-	}
-	// Close 后通知被丢弃且不能向已关闭 channel 发送而 panic。
-	if _, err := m.Acquire(ctx, "after/close", time.Minute); err != nil {
-		t.Fatalf("Acquire after Close: %v", err)
-	}
+	})
 }
 
 // TestMemoryWatchReleaseOwnershipEvent 验证 Release 发布 owner 清空、epoch 递增的
-// 所有权变更事件（#397）。
+// 所有权变更事件（#397）。#729 迁移到 synctest。
 func TestMemoryWatchReleaseOwnershipEvent(t *testing.T) {
-	ctx := context.Background()
-	m := newMemoryWithClock(time.Now)
-	defer m.Close()
-	ch, err := m.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	l, err := m.Acquire(ctx, "account/release-watch", time.Minute)
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
-	}
-	if got := <-ch; got.Owner != l.Owner || got.Epoch != l.Epoch {
-		t.Fatalf("acquire event = %+v, want owner=%s epoch=%d", got, l.Owner, l.Epoch)
-	}
-	if err := m.Release(ctx, l); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	if got := <-ch; got.Key != l.Key || got.Owner != "" || got.Epoch != l.Epoch+1 {
-		t.Fatalf("release event = %+v, want key=%s owner empty epoch=%d", got, l.Key, l.Epoch+1)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		m := newMemoryWithClock(time.Now)
+		defer m.Close()
+		ch, err := m.Watch(ctx)
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		l, err := m.Acquire(ctx, "account/release-watch", time.Minute)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		if got := <-ch; got.Owner != l.Owner || got.Epoch != l.Epoch {
+			t.Fatalf("acquire event = %+v, want owner=%s epoch=%d", got, l.Owner, l.Epoch)
+		}
+		if err := m.Release(ctx, l); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		if got := <-ch; got.Key != l.Key || got.Owner != "" || got.Epoch != l.Epoch+1 {
+			t.Fatalf("release event = %+v, want key=%s owner empty epoch=%d", got, l.Key, l.Epoch+1)
+		}
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -330,36 +331,40 @@ func TestQueueDropOldest(t *testing.T) {
 }
 
 func TestQueueCloseWakesAllWaiters(t *testing.T) {
-	q := newEnvelopeQueue(8, DropOldest)
-	const workers = 4
-	waiting := make(chan struct{}, workers)
-	q.onPopWait = func() { waiting <- struct{}{} }
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			if _, ok := q.pop(context.Background()); ok {
-				t.Error("empty closed queue must not return an item")
-			}
-		})
-	}
-	for range workers {
-		select {
-		case <-waiting:
-		case <-time.After(5 * time.Second):
-			t.Fatal("worker did not enter pop wait (deadlock guard)")
+	synctest.Test(t, func(t *testing.T) {
+		q := newEnvelopeQueue(8, DropOldest)
+		defer q.close() // 失败路径也唤醒等待 worker，避免 bubble 内 goroutine 悬挂
+		const workers = 4
+		waiting := make(chan struct{}, workers)
+		q.onPopWait = func() { waiting <- struct{}{} }
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				if _, ok := q.pop(context.Background()); ok {
+					t.Error("empty closed queue must not return an item")
+				}
+			})
 		}
-	}
-	q.close()
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("close did not wake all workers")
-	}
+		for range workers {
+			select {
+			case <-waiting:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not enter pop wait (deadlock guard)")
+			}
+		}
+		synctest.Wait()
+		q.close()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("close did not wake all workers")
+		}
+	})
 }
 
 func TestQueueDropNewest(t *testing.T) {
@@ -378,91 +383,105 @@ func TestQueueDropNewest(t *testing.T) {
 }
 
 func TestDispatcherFiltersAndStats(t *testing.T) {
-	table := map[string]*fakeSink{}
-	onlyEvents := testSubscription("events")
-	onlyEvents.Filters = Filters{Types: []Type{TypeEvent}}
-	effects := testSubscription("effects")
-	effects.Filters = Filters{Types: []Type{TypeEffect}}
-	d := newTestDispatcher(t, testConfig(t, onlyEvents, effects), table)
+	synctest.Test(t, func(t *testing.T) {
+		table := map[string]*fakeSink{}
+		onlyEvents := testSubscription("events")
+		onlyEvents.Filters = Filters{Types: []Type{TypeEvent}}
+		effects := testSubscription("effects")
+		effects.Filters = Filters{Types: []Type{TypeEffect}}
+		d := newTestDispatcher(t, testConfig(t, onlyEvents, effects), table)
 
-	d.PublishEvent(context.Background(), testEvent("e1"))
-	d.PublishEffect(context.Background(), identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}, testEffect())
+		d.PublishEvent(context.Background(), testEvent("e1"))
+		d.PublishEffect(context.Background(), identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}, testEffect())
 
-	waitFor(t, "both subscriptions deliver", func() bool {
-		return statsFor(d, "events").Delivered == 1 && statsFor(d, "effects").Delivered == 1
+		// #729：fake sink 非阻塞，worker 处理完队列后会持久阻塞在空队列 pop 上；
+		// synctest.Wait 等待全部 goroutine 持久阻塞，从而无需真实时间轮询。
+		synctest.Wait()
+		if got := statsFor(d, "events").Delivered; got != 1 {
+			t.Fatalf("events delivered = %d, want 1", got)
+		}
+		if got := statsFor(d, "effects").Delivered; got != 1 {
+			t.Fatalf("effects delivered = %d, want 1", got)
+		}
+		if attempts, deliveries, _ := table["events"].snapshot(); attempts != 1 || deliveries[0].Envelope.Type != TypeEvent {
+			t.Fatalf("events sink got %d deliveries: %+v", attempts, deliveries)
+		}
+		if attempts, deliveries, _ := table["effects"].snapshot(); attempts != 1 || deliveries[0].Envelope.Type != TypeEffect {
+			t.Fatalf("effects sink got %d deliveries: %+v", attempts, deliveries)
+		}
 	})
-	if attempts, deliveries, _ := table["events"].snapshot(); attempts != 1 || deliveries[0].Envelope.Type != TypeEvent {
-		t.Fatalf("events sink got %d deliveries: %+v", attempts, deliveries)
-	}
-	if attempts, deliveries, _ := table["effects"].snapshot(); attempts != 1 || deliveries[0].Envelope.Type != TypeEffect {
-		t.Fatalf("effects sink got %d deliveries: %+v", attempts, deliveries)
-	}
 }
 
 func TestDispatcherSlowSinkDoesNotBlockPublish(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{})
-	var startedOnce sync.Once
-	var releaseOnce sync.Once
-	releaseSink := func() { releaseOnce.Do(func() { close(release) }) }
-	table := map[string]*fakeSink{
-		"slow": {
-			block:   release,
-			onBlock: func() { startedOnce.Do(func() { close(started) }) },
-		},
-	}
-	d := newTestDispatcher(t, testConfig(t, testSubscription("slow")), table)
-	t.Cleanup(releaseSink)
-	d.PublishEvent(context.Background(), testEvent("e0"))
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow sink did not block worker (deadlock guard)")
-	}
-	published := make(chan struct{})
-	go func() {
-		for i := range 200 {
-			d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		started := make(chan struct{})
+		var startedOnce sync.Once
+		var releaseOnce sync.Once
+		releaseSink := func() { releaseOnce.Do(func() { close(release) }) }
+		table := map[string]*fakeSink{
+			"slow": {
+				block:   release,
+				onBlock: func() { startedOnce.Do(func() { close(started) }) },
+			},
 		}
-		close(published)
-	}()
-	select {
-	case <-published:
-	case <-time.After(5 * time.Second):
-		t.Fatal("publishing blocked on slow sink (deadlock guard)")
-	}
-	if got := statsFor(d, "slow").Dropped; got == 0 {
-		t.Fatal("expected queue drops with blocked sink, got none")
-	}
-	releaseSink()
+		d := newTestDispatcher(t, testConfig(t, testSubscription("slow")), table)
+		defer releaseSink()
+		d.PublishEvent(context.Background(), testEvent("e0"))
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("slow sink did not block worker (deadlock guard)")
+		}
+		synctest.Wait()
+		published := make(chan struct{})
+		go func() {
+			for i := range 200 {
+				d.PublishEvent(context.Background(), testEvent("e"+string(rune('0'+i%10))))
+			}
+			close(published)
+		}()
+		select {
+		case <-published:
+		case <-time.After(5 * time.Second):
+			t.Fatal("publishing blocked on slow sink (deadlock guard)")
+		}
+		if got := statsFor(d, "slow").Dropped; got == 0 {
+			t.Fatal("expected queue drops with blocked sink, got none")
+		}
+		releaseSink()
+	})
 }
 
 func TestDispatcherPermanentErrorGoesToDLQ(t *testing.T) {
-	table := map[string]*fakeSink{
-		"sub": {fail: func(int, Delivery) error {
-			return &PermanentError{Err: errors.New("receiver rejected payload")}
-		}},
-	}
-	d := newTestDispatcher(t, testConfig(t, testSubscription("sub")), table)
-	d.PublishEvent(context.Background(), testEvent("e1"))
-	waitFor(t, "permanent error dead-lettered", func() bool {
+	synctest.Test(t, func(t *testing.T) {
+		table := map[string]*fakeSink{
+			"sub": {fail: func(int, Delivery) error {
+				return &PermanentError{Err: errors.New("receiver rejected payload")}
+			}},
+		}
+		d := newTestDispatcher(t, testConfig(t, testSubscription("sub")), table)
+		d.PublishEvent(context.Background(), testEvent("e1"))
+		// worker 完成死信落盘后会持久阻塞在空队列 pop；Wait 返回即表示处理完成。
+		synctest.Wait()
+		if got := statsFor(d, "sub").DLQ; got != 1 {
+			t.Fatalf("DLQ count = %d, want 1: %+v", got, statsFor(d, "sub"))
+		}
 		st := statsFor(d, "sub")
-		return st.DLQ == 1
+		if st.Failed != 1 || st.Delivered != 0 {
+			t.Fatalf("unexpected stats: %+v", st)
+		}
+		records, err := d.DLQ().List(context.Background(), "sub")
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(records) != 1 || records[0].DeliveryID != "e1" || records[0].BodyHash == "" {
+			t.Fatalf("unexpected dlq records: %+v", records)
+		}
+		if records[0].BodyHash != BodyHash(records[0].Body) {
+			t.Fatal("dlq body hash does not match body")
+		}
 	})
-	st := statsFor(d, "sub")
-	if st.Failed != 1 || st.Delivered != 0 {
-		t.Fatalf("unexpected stats: %+v", st)
-	}
-	records, err := d.DLQ().List(context.Background(), "sub")
-	if err != nil {
-		t.Fatalf("List: %v", err)
-	}
-	if len(records) != 1 || records[0].DeliveryID != "e1" || records[0].BodyHash == "" {
-		t.Fatalf("unexpected dlq records: %+v", records)
-	}
-	if records[0].BodyHash != BodyHash(records[0].Body) {
-		t.Fatal("dlq body hash does not match body")
-	}
 }
 
 func TestDispatcherCloseDrainsQueued(t *testing.T) {
@@ -488,64 +507,81 @@ func TestDispatcherCloseDrainsQueued(t *testing.T) {
 }
 
 func TestDispatcherImportsRequeued(t *testing.T) {
-	dir := t.TempDir()
-	store, err := OpenDLQ(dir)
-	if err != nil {
-		t.Fatalf("OpenDLQ: %v", err)
-	}
-	env := EnvelopeForEvent(testEvent("e-requeue"))
-	body, err := jsonx.Marshal(env)
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	if err := store.Append(DLQRecord{
-		Subscription: "sub",
-		DeliveryID:   "e-requeue",
-		Type:         TypeEvent,
-		Kind:         env.Kind,
-		Attempts:     3,
-		Reason:       "receiver unavailable",
-		BodyHash:     BodyHash(body),
-		Body:         body,
-	}); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	if _, err := store.Requeue(context.Background(), "sub", "e-requeue"); err != nil {
-		t.Fatalf("Requeue: %v", err)
-	}
-	table := map[string]*fakeSink{}
-	cfg := testConfig(t, testSubscription("sub"))
-	cfg.DLQDir = dir
-	d := newTestDispatcher(t, cfg, table)
-	waitFor(t, "requeued delivery", func() bool { return statsFor(d, "sub").Delivered == 1 })
-	attempts, deliveries, _ := table["sub"].snapshot()
-	if attempts != 1 || deliveries[0].Envelope.ID != "e-requeue" {
-		t.Fatalf("unexpected requeue delivery: %d %+v", attempts, deliveries)
-	}
-	if envelopes, err := store.Requeued("sub"); err != nil || len(envelopes) != 0 {
-		t.Fatalf("requeue file not cleared: %v %+v", err, envelopes)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := OpenDLQ(dir)
+		if err != nil {
+			t.Fatalf("OpenDLQ: %v", err)
+		}
+		env := EnvelopeForEvent(testEvent("e-requeue"))
+		body, err := jsonx.Marshal(env)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if err := store.Append(DLQRecord{
+			Subscription: "sub",
+			DeliveryID:   "e-requeue",
+			Type:         TypeEvent,
+			Kind:         env.Kind,
+			Attempts:     3,
+			Reason:       "receiver unavailable",
+			BodyHash:     BodyHash(body),
+			Body:         body,
+		}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		if _, err := store.Requeue(context.Background(), "sub", "e-requeue"); err != nil {
+			t.Fatalf("Requeue: %v", err)
+		}
+		table := map[string]*fakeSink{}
+		cfg := testConfig(t, testSubscription("sub"))
+		cfg.DLQDir = dir
+		d := newTestDispatcher(t, cfg, table)
+		// New 已同步导入 requeue；worker 投递后会持久阻塞在空队列 pop。
+		synctest.Wait()
+		if got := statsFor(d, "sub").Delivered; got != 1 {
+			t.Fatalf("delivered = %d, want 1", got)
+		}
+		attempts, deliveries, _ := table["sub"].snapshot()
+		if attempts != 1 || deliveries[0].Envelope.ID != "e-requeue" {
+			t.Fatalf("unexpected requeue delivery: %d %+v", attempts, deliveries)
+		}
+		if envelopes, err := store.Requeued("sub"); err != nil || len(envelopes) != 0 {
+			t.Fatalf("requeue file not cleared: %v %+v", err, envelopes)
+		}
+	})
 }
 
 // TestDispatcherRetriesThenSucceeds 覆盖“flaky receiver”：前两次 5xx，第三次成功。
 func TestDispatcherRetriesThenSucceeds(t *testing.T) {
-	var attempts atomic.Int32
-	table := map[string]*fakeSink{
-		"flaky": {fail: func(int, Delivery) error {
-			if attempts.Add(1) < 3 {
-				return &StatusError{Code: 503, Status: "503 Service Unavailable"}
-			}
-			return nil
-		}},
-	}
-	d := newTestDispatcher(t, testConfig(t, testSubscription("flaky")), table)
-	d.PublishEvent(context.Background(), testEvent("e1"))
-	waitFor(t, "retry success", func() bool { return statsFor(d, "flaky").Delivered == 1 })
-	st := statsFor(d, "flaky")
-	if st.Failed != 2 || st.DLQ != 0 {
-		t.Fatalf("unexpected stats: %+v", st)
-	}
-	if attempts.Load() != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts.Load())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		delivered := make(chan struct{})
+		var deliveredOnce sync.Once
+		table := map[string]*fakeSink{
+			"flaky": {fail: func(int, Delivery) error {
+				if attempts.Add(1) < 3 {
+					return &StatusError{Code: 503, Status: "503 Service Unavailable"}
+				}
+				deliveredOnce.Do(func() { close(delivered) })
+				return nil
+			}},
+		}
+		d := newTestDispatcher(t, testConfig(t, testSubscription("flaky")), table)
+		d.PublishEvent(context.Background(), testEvent("e1"))
+		// 退避计时器使用 synctest 虚拟时钟，三次尝试与重试在 bubble 内确定性完成。
+		select {
+		case <-delivered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("retry success did not complete: attempts=%d stats=%+v", attempts.Load(), statsFor(d, "flaky"))
+		}
+		synctest.Wait()
+		st := statsFor(d, "flaky")
+		if st.Failed != 2 || st.DLQ != 0 || st.Delivered != 1 {
+			t.Fatalf("unexpected stats: %+v", st)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts.Load())
+		}
+	})
 }

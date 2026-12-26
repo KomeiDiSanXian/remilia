@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
@@ -1322,45 +1323,48 @@ func TestAIAccountQuotaCancellationProviderErrorRetryAndStoreFailure584(t *testi
 	}
 
 	t.Run("stop cancels and refunds reservation", func(t *testing.T) {
-		store := state.NewMemory()
-		eng, h, em, p := startSessionHost(t, cfg, nil, store, nil)
-		p.now = func() time.Time { return current }
-		grantPermission(t, eng, em, "u", permissionUse)
-		blocking := &blockingTestProvider{entered: make(chan struct{})}
-		p.provider = blocking
-		done := make(chan error, 1)
-		go func() {
-			ev := aiEvent("slow-turn", "g", "u", "/ai slow")
-			inner := &captureEmitter{}
-			err := eng.Process(engine.WithEmitter(context.Background(), inner), ev)
-			done <- err
-		}()
-		select {
-		case <-blocking.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("provider did not start (deadlock guard)")
-		}
-		status, err := p.AccountQuota(ctx)
-		if err != nil || status.Usage.PendingCount != 1 || status.Usage.RequestsUsed != 1 {
-			t.Fatalf("mid-turn quota = (%+v, %v), want pending=1 requests=1", status.Usage, err)
-		}
-		// 通过 /ai stop 取消当前 chat 请求。
-		stopEm := &captureEmitter{}
-		if err := eng.Process(engine.WithEmitter(context.Background(), stopEm), aiEvent("stop-turn", "g", "u", "/ai stop")); err != nil {
-			t.Fatalf("stop process: %v", err)
-		}
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("canceled turn did not return (deadlock guard)")
-		}
-		status, err = p.AccountQuota(ctx)
-		if err != nil || status.Usage.PendingCount != 0 || status.Usage.RequestsUsed != 0 || status.Usage.TokensUsed != 0 {
-			t.Fatalf("quota after canceled turn = (%+v, %v), want refunded", status.Usage, err)
-		}
-		if err := h.Stop(ctx); err != nil {
-			t.Fatal(err)
-		}
+		// #729：仅迁移这条纯内存取消/退款子测试，验证 /ai stop 取消并退回预留。
+		synctest.Test(t, func(t *testing.T) {
+			store := state.NewMemory()
+			eng, h, em, p := startSessionHost(t, cfg, nil, store, nil)
+			p.now = func() time.Time { return current }
+			grantPermission(t, eng, em, "u", permissionUse)
+			blocking := &blockingTestProvider{entered: make(chan struct{})}
+			p.provider = blocking
+			done := make(chan error, 1)
+			go func() {
+				ev := aiEvent("slow-turn", "g", "u", "/ai slow")
+				inner := &captureEmitter{}
+				err := eng.Process(engine.WithEmitter(context.Background(), inner), ev)
+				done <- err
+			}()
+			select {
+			case <-blocking.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("provider did not start (deadlock guard)")
+			}
+			status, err := p.AccountQuota(ctx)
+			if err != nil || status.Usage.PendingCount != 1 || status.Usage.RequestsUsed != 1 {
+				t.Fatalf("mid-turn quota = (%+v, %v), want pending=1 requests=1", status.Usage, err)
+			}
+			// 通过 /ai stop 取消当前 chat 请求。
+			stopEm := &captureEmitter{}
+			if err := eng.Process(engine.WithEmitter(context.Background(), stopEm), aiEvent("stop-turn", "g", "u", "/ai stop")); err != nil {
+				t.Fatalf("stop process: %v", err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("canceled turn did not return (deadlock guard)")
+			}
+			status, err = p.AccountQuota(ctx)
+			if err != nil || status.Usage.PendingCount != 0 || status.Usage.RequestsUsed != 0 || status.Usage.TokensUsed != 0 {
+				t.Fatalf("quota after canceled turn = (%+v, %v), want refunded", status.Usage, err)
+			}
+			if err := h.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
 	})
 
 	t.Run("provider failure refunds and retry charges once", func(t *testing.T) {

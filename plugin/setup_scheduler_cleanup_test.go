@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/clock"
@@ -273,138 +274,154 @@ func TestFailedSetupDurableSchedulerCleanupAndRetry546(t *testing.T) {
 // #546 回归：超时 Setup 必须立即清理超时前注册的任务，并清理迟到 goroutine
 // 在超时后注册的任务；清理完成前阻止重试，清理后重试成功且无孤儿任务/触发。
 func TestTimedOutSetupCleansSchedulerJobsIncludingLateRegistrations546(t *testing.T) {
-	ctx := context.Background()
-	start := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
-	virtual := clock.NewVirtual(start)
-	sched := scheduler.New(scheduler.WithPrimitives(clock.Source{Clock: virtual}))
-	var attempts atomic.Int32
-	var earlyRuns, lateRuns, freshRuns atomic.Int32
-	started := make(chan struct{})
-	release := make(chan struct{})
-	lateDone := make(chan struct{})
-	cleared := make(chan string, 1)
+	// #729：超时 Setup 调度任务清理与迟到注册围栏在 synctest 气泡内验证。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		start := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+		virtual := clock.NewVirtual(start)
+		sched := scheduler.New(scheduler.WithPrimitives(clock.Source{Clock: virtual}))
+		var attempts atomic.Int32
+		var earlyRuns, lateRuns, freshRuns atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		lateDone := make(chan struct{})
+		cleared := make(chan string, 1)
 
-	reg := NewRegistry()
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				if attempts.Add(1) == 1 {
-					if err := pctx.Scheduler.Every("slow/early", time.Minute, func(context.Context) error {
-						earlyRuns.Add(1)
+		reg := NewRegistry()
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					if attempts.Add(1) == 1 {
+						if err := pctx.Scheduler.Every("slow/early", time.Minute, func(context.Context) error {
+							earlyRuns.Add(1)
+							return nil
+						}); err != nil {
+							return nil, err
+						}
+						close(started)
+						<-release
+						if err := pctx.Scheduler.Every("slow/late", time.Minute, func(context.Context) error {
+							lateRuns.Add(1)
+							return nil
+						}); err != nil {
+							return nil, err
+						}
+						close(lateDone)
+						return "slow-late", errors.New("late setup boom")
+					}
+					if err := pctx.Scheduler.Every("slow/fresh", time.Minute, func(context.Context) error {
+						freshRuns.Add(1)
 						return nil
 					}); err != nil {
 						return nil, err
 					}
-					close(started)
-					<-release
-					if err := pctx.Scheduler.Every("slow/late", time.Minute, func(context.Context) error {
-						lateRuns.Add(1)
-						return nil
-					}); err != nil {
-						return nil, err
-					}
-					close(lateDone)
-					return "slow-late", errors.New("late setup boom")
-				}
-				if err := pctx.Scheduler.Every("slow/fresh", time.Minute, func(context.Context) error {
-					freshRuns.Add(1)
-					return nil
-				}); err != nil {
-					return nil, err
-				}
-				return "slow-ok", nil
-			},
+					return "slow-ok", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
 
-	hooks, cancels := manualTimeoutHook()
-	account := identityForTest()
-	h, err := newHostWithHooks(HostConfig{
-		Scope:        ScopeAccount,
-		Account:      &account,
-		Registry:     reg,
-		Scheduler:    sched,
-		SetupTimeout: 20 * time.Millisecond,
-		Primitives:   clock.Source{Clock: virtual},
-	}, hooks)
-	if err != nil {
-		t.Fatalf("newHostWithHooks: %v", err)
-	}
-	t.Cleanup(func() { _ = h.Stop(context.Background()) })
-	h.onLateSetupClear = func(name string) { cleared <- name }
-
-	startErr := make(chan error, 1)
-	go func() { startErr <- h.Start(ctx) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("slow Setup did not start (deadlock guard)")
-	}
-	select {
-	case cancel := <-cancels:
-		cancel()
-	case <-time.After(2 * time.Second):
-		t.Fatal("setup timeout context missing")
-	}
-	select {
-	case err := <-startErr:
-		if err == nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("Start err = %v, want context.Canceled", err)
+		hooks, cancels := manualTimeoutHook()
+		account := identityForTest()
+		h, err := newHostWithHooks(HostConfig{
+			Scope:        ScopeAccount,
+			Account:      &account,
+			Registry:     reg,
+			Scheduler:    sched,
+			SetupTimeout: 20 * time.Millisecond,
+			Primitives:   clock.Source{Clock: virtual},
+		}, hooks)
+		if err != nil {
+			t.Fatalf("newHostWithHooks: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Start did not return after timeout (deadlock guard)")
-	}
-	if _, ok := h.Get("slow"); ok {
-		t.Fatal("timed-out plugin instance still registered")
-	}
-	assertSchedulerJobAbsent546(t, sched, "slow/early")
-	assertSchedulerJobAbsent546(t, sched, "slow/late")
-	if len(sched.Jobs()) != 0 {
-		t.Fatalf("Jobs after timed-out Setup = %v, want none", sched.Jobs())
-	}
-	advanceAndRunDue546(t, virtual, sched, time.Minute)
-	if earlyRuns.Load() != 0 {
-		t.Fatalf("early timeout job fired: %d", earlyRuns.Load())
-	}
+		t.Cleanup(func() {
+			releaseNow()
+			for {
+				select {
+				case cancel := <-cancels:
+					cancel()
+				default:
+					_ = h.Stop(context.Background())
+					return
+				}
+			}
+		})
+		h.onLateSetupClear = func(name string) { cleared <- name }
 
-	if err := h.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
-		t.Fatalf("Prepare while late Setup running = %v, want timed-out setup error", err)
-	}
+		startErr := make(chan error, 1)
+		go func() { startErr <- h.Start(ctx) }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow Setup did not start (deadlock guard)")
+		}
+		select {
+		case cancel := <-cancels:
+			cancel()
+		case <-time.After(2 * time.Second):
+			t.Fatal("setup timeout context missing")
+		}
+		select {
+		case err := <-startErr:
+			if err == nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Start did not return after timeout (deadlock guard)")
+		}
+		if _, ok := h.Get("slow"); ok {
+			t.Fatal("timed-out plugin instance still registered")
+		}
+		assertSchedulerJobAbsent546(t, sched, "slow/early")
+		assertSchedulerJobAbsent546(t, sched, "slow/late")
+		if len(sched.Jobs()) != 0 {
+			t.Fatalf("Jobs after timed-out Setup = %v, want none", sched.Jobs())
+		}
+		advanceAndRunDue546(t, virtual, sched, time.Minute)
+		if earlyRuns.Load() != 0 {
+			t.Fatalf("early timeout job fired: %d", earlyRuns.Load())
+		}
 
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late Setup did not finish (deadlock guard)")
-	}
-	waitLateSetupCleared(t, h, "slow", cleared)
-	assertSchedulerJobAbsent546(t, sched, "slow/early")
-	assertSchedulerJobAbsent546(t, sched, "slow/late")
-	if len(sched.Jobs()) != 0 {
-		t.Fatalf("Jobs after late Setup cleanup = %v, want none", sched.Jobs())
-	}
-	advanceAndRunDue546(t, virtual, sched, time.Minute)
-	if lateRuns.Load() != 0 {
-		t.Fatalf("late Setup job fired: %d", lateRuns.Load())
-	}
+		if err := h.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
+			t.Fatalf("Prepare while late Setup running = %v, want timed-out setup error", err)
+		}
 
-	if err := h.Start(ctx); err != nil {
-		t.Fatalf("retry Start after late cleanup: %v", err)
-	}
-	assertSchedulerJobActive546(t, sched, "slow/fresh")
-	advanceAndRunDue546(t, virtual, sched, time.Minute)
-	if freshRuns.Load() != 1 {
-		t.Fatalf("fresh job runs = %d, want 1", freshRuns.Load())
-	}
-	if err := h.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if len(sched.Jobs()) != 0 {
-		t.Fatalf("Jobs after Stop = %v, want none", sched.Jobs())
-	}
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late Setup did not finish (deadlock guard)")
+		}
+		waitLateSetupCleared(t, h, "slow", cleared)
+		assertSchedulerJobAbsent546(t, sched, "slow/early")
+		assertSchedulerJobAbsent546(t, sched, "slow/late")
+		if len(sched.Jobs()) != 0 {
+			t.Fatalf("Jobs after late Setup cleanup = %v, want none", sched.Jobs())
+		}
+		advanceAndRunDue546(t, virtual, sched, time.Minute)
+		if lateRuns.Load() != 0 {
+			t.Fatalf("late Setup job fired: %d", lateRuns.Load())
+		}
+
+		if err := h.Start(ctx); err != nil {
+			t.Fatalf("retry Start after late cleanup: %v", err)
+		}
+		assertSchedulerJobActive546(t, sched, "slow/fresh")
+		advanceAndRunDue546(t, virtual, sched, time.Minute)
+		if freshRuns.Load() != 1 {
+			t.Fatalf("fresh job runs = %d, want 1", freshRuns.Load())
+		}
+		if err := h.Stop(ctx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if len(sched.Jobs()) != 0 {
+			t.Fatalf("Jobs after Stop = %v, want none", sched.Jobs())
+		}
+	})
 }
 
 // #546 回归：Activate 失败/超时同样清理 Setup 与 Activate 期间注册的调度任务，
@@ -481,130 +498,145 @@ func TestActivateFailureAndTimeoutSchedulerCleanup546(t *testing.T) {
 	})
 
 	t.Run("activate timeout late registration", func(t *testing.T) {
-		ctx := context.Background()
-		virtual := clock.NewVirtual(time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC))
-		sched := scheduler.New(scheduler.WithPrimitives(clock.Source{Clock: virtual}))
-		var activateAttempts atomic.Int32
-		var setupRuns, lateRuns atomic.Int32
-		started := make(chan struct{})
-		release := make(chan struct{})
-		lateDone := make(chan struct{})
-		cleared := make(chan string, 1)
-		reg := NewRegistry()
-		if err := reg.Register(func() *Descriptor {
-			return &Descriptor{
-				Manifest: testManifest("actslow", ScopeAccount),
-				Setup: func(pctx *Context) (any, error) {
-					if err := pctx.Scheduler.Every("actslow/setup", time.Minute, func(context.Context) error {
-						setupRuns.Add(1)
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			virtual := clock.NewVirtual(time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC))
+			sched := scheduler.New(scheduler.WithPrimitives(clock.Source{Clock: virtual}))
+			var activateAttempts atomic.Int32
+			var setupRuns, lateRuns atomic.Int32
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+			lateDone := make(chan struct{})
+			cleared := make(chan string, 1)
+			reg := NewRegistry()
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("actslow", ScopeAccount),
+					Setup: func(pctx *Context) (any, error) {
+						if err := pctx.Scheduler.Every("actslow/setup", time.Minute, func(context.Context) error {
+							setupRuns.Add(1)
+							return nil
+						}); err != nil {
+							return nil, err
+						}
+						return "actslow-instance", nil
+					},
+					Activate: func(pctx *Context) error {
+						if activateAttempts.Add(1) > 1 {
+							return nil
+						}
+						close(started)
+						<-release
+						if err := pctx.Scheduler.Every("actslow/late", time.Minute, func(context.Context) error {
+							lateRuns.Add(1)
+							return nil
+						}); err != nil {
+							return err
+						}
+						close(lateDone)
 						return nil
-					}); err != nil {
-						return nil, err
-					}
-					return "actslow-instance", nil
-				},
-				Activate: func(pctx *Context) error {
-					if activateAttempts.Add(1) > 1 {
-						return nil
-					}
-					close(started)
-					<-release
-					if err := pctx.Scheduler.Every("actslow/late", time.Minute, func(context.Context) error {
-						lateRuns.Add(1)
-						return nil
-					}); err != nil {
-						return err
-					}
-					close(lateDone)
-					return nil
-				},
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
 			}
-		}); err != nil {
-			t.Fatalf("Register: %v", err)
-		}
-		hooks, cancels := manualTimeoutHook()
-		account := identityForTest()
-		h, err := newHostWithHooks(HostConfig{
-			Scope:        ScopeAccount,
-			Account:      &account,
-			Registry:     reg,
-			Scheduler:    sched,
-			SetupTimeout: 20 * time.Millisecond,
-			Primitives:   clock.Source{Clock: virtual},
-		}, hooks)
-		if err != nil {
-			t.Fatalf("newHostWithHooks: %v", err)
-		}
-		t.Cleanup(func() { _ = h.Stop(context.Background()) })
-		h.onLateSetupClear = func(name string) { cleared <- name }
-
-		if err := h.Prepare(ctx); err != nil {
-			t.Fatalf("Prepare: %v", err)
-		}
-		select {
-		case <-cancels:
-		case <-time.After(2 * time.Second):
-			t.Fatal("setup timeout cancel missing")
-		}
-		assertSchedulerJobActive546(t, sched, "actslow/setup")
-
-		activateErr := make(chan error, 1)
-		go func() { activateErr <- h.Activate(ctx) }()
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("slow Activate did not start (deadlock guard)")
-		}
-		select {
-		case cancel := <-cancels:
-			cancel()
-		case <-time.After(2 * time.Second):
-			t.Fatal("activate timeout context missing")
-		}
-		select {
-		case err := <-activateErr:
-			if err == nil || !errors.Is(err, context.Canceled) {
-				t.Fatalf("Activate err = %v, want context.Canceled", err)
+			hooks, cancels := manualTimeoutHook()
+			account := identityForTest()
+			h, err := newHostWithHooks(HostConfig{
+				Scope:        ScopeAccount,
+				Account:      &account,
+				Registry:     reg,
+				Scheduler:    sched,
+				SetupTimeout: 20 * time.Millisecond,
+				Primitives:   clock.Source{Clock: virtual},
+			}, hooks)
+			if err != nil {
+				t.Fatalf("newHostWithHooks: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Activate did not return after timeout (deadlock guard)")
-		}
-		assertSchedulerJobAbsent546(t, sched, "actslow/setup")
-		assertSchedulerJobAbsent546(t, sched, "actslow/late")
-		if len(sched.Jobs()) != 0 {
-			t.Fatalf("Jobs after timed-out Activate = %v, want none", sched.Jobs())
-		}
-		advanceAndRunDue546(t, virtual, sched, time.Minute)
-		if setupRuns.Load() != 0 {
-			t.Fatalf("timed-out Activate Setup job fired: %d", setupRuns.Load())
-		}
-		if err := h.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
-			t.Fatalf("Prepare while late Activate running = %v, want timed-out setup error", err)
-		}
+			t.Cleanup(func() {
+				releaseNow()
+				for {
+					select {
+					case cancel := <-cancels:
+						cancel()
+					default:
+						_ = h.Stop(context.Background())
+						return
+					}
+				}
+			})
+			h.onLateSetupClear = func(name string) { cleared <- name }
 
-		close(release)
-		select {
-		case <-lateDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("late Activate did not finish (deadlock guard)")
-		}
-		waitLateSetupCleared(t, h, "actslow", cleared)
-		assertSchedulerJobAbsent546(t, sched, "actslow/late")
-		if len(sched.Jobs()) != 0 {
-			t.Fatalf("Jobs after late Activate cleanup = %v, want none", sched.Jobs())
-		}
-		advanceAndRunDue546(t, virtual, sched, time.Minute)
-		if lateRuns.Load() != 0 {
-			t.Fatalf("late Activate job fired: %d", lateRuns.Load())
-		}
-		if err := h.Start(ctx); err != nil {
-			t.Fatalf("retry Start after Activate timeout: %v", err)
-		}
-		assertSchedulerJobActive546(t, sched, "actslow/setup")
-		advanceAndRunDue546(t, virtual, sched, time.Minute)
-		if setupRuns.Load() != 1 {
-			t.Fatalf("retried Setup job runs = %d, want 1", setupRuns.Load())
-		}
+			if err := h.Prepare(ctx); err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+			select {
+			case <-cancels:
+			case <-time.After(2 * time.Second):
+				t.Fatal("setup timeout cancel missing")
+			}
+			assertSchedulerJobActive546(t, sched, "actslow/setup")
+
+			activateErr := make(chan error, 1)
+			go func() { activateErr <- h.Activate(ctx) }()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("slow Activate did not start (deadlock guard)")
+			}
+			select {
+			case cancel := <-cancels:
+				cancel()
+			case <-time.After(2 * time.Second):
+				t.Fatal("activate timeout context missing")
+			}
+			select {
+			case err := <-activateErr:
+				if err == nil || !errors.Is(err, context.Canceled) {
+					t.Fatalf("Activate err = %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Activate did not return after timeout (deadlock guard)")
+			}
+			assertSchedulerJobAbsent546(t, sched, "actslow/setup")
+			assertSchedulerJobAbsent546(t, sched, "actslow/late")
+			if len(sched.Jobs()) != 0 {
+				t.Fatalf("Jobs after timed-out Activate = %v, want none", sched.Jobs())
+			}
+			advanceAndRunDue546(t, virtual, sched, time.Minute)
+			if setupRuns.Load() != 0 {
+				t.Fatalf("timed-out Activate Setup job fired: %d", setupRuns.Load())
+			}
+			if err := h.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
+				t.Fatalf("Prepare while late Activate running = %v, want timed-out setup error", err)
+			}
+
+			releaseNow()
+			select {
+			case <-lateDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("late Activate did not finish (deadlock guard)")
+			}
+			waitLateSetupCleared(t, h, "actslow", cleared)
+			assertSchedulerJobAbsent546(t, sched, "actslow/late")
+			if len(sched.Jobs()) != 0 {
+				t.Fatalf("Jobs after late Activate cleanup = %v, want none", sched.Jobs())
+			}
+			advanceAndRunDue546(t, virtual, sched, time.Minute)
+			if lateRuns.Load() != 0 {
+				t.Fatalf("late Activate job fired: %d", lateRuns.Load())
+			}
+			if err := h.Start(ctx); err != nil {
+				t.Fatalf("retry Start after Activate timeout: %v", err)
+			}
+			assertSchedulerJobActive546(t, sched, "actslow/setup")
+			advanceAndRunDue546(t, virtual, sched, time.Minute)
+			if setupRuns.Load() != 1 {
+				t.Fatalf("retried Setup job runs = %d, want 1", setupRuns.Load())
+			}
+		})
 	})
 }
 
@@ -684,129 +716,144 @@ func TestReloadRollbackSchedulerCleanupPreservesOldJobs546(t *testing.T) {
 	})
 
 	t.Run("in-place reload timeout removes late jobs and keeps old", func(t *testing.T) {
-		ctx := context.Background()
-		virtual := clock.NewVirtual(time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC))
-		sched := scheduler.New(scheduler.WithPrimitives(clock.Source{Clock: virtual}))
-		var reloadAttempts atomic.Int32
-		var oldRuns, newRuns, lateRuns atomic.Int32
-		started := make(chan struct{})
-		release := make(chan struct{})
-		lateDone := make(chan struct{})
-		cleared := make(chan string, 1)
-		reg := NewRegistry()
-		if err := reg.Register(func() *Descriptor {
-			return &Descriptor{
-				Manifest: testManifest("p", ScopeAccount),
-				Setup: func(pctx *Context) (any, error) {
-					if err := pctx.Scheduler.Every("p/old", time.Minute, func(context.Context) error {
-						oldRuns.Add(1)
-						return nil
-					}); err != nil {
-						return nil, err
-					}
-					return "p-old", nil
-				},
-				Reload: func(prev any, pctx *Context) (any, error) {
-					if reloadAttempts.Add(1) > 1 {
-						return prev, nil
-					}
-					if err := pctx.Scheduler.Every("p/new", time.Minute, func(context.Context) error {
-						newRuns.Add(1)
-						return nil
-					}); err != nil {
-						return prev, err
-					}
-					close(started)
-					<-release
-					if err := pctx.Scheduler.Every("p/late", time.Minute, func(context.Context) error {
-						lateRuns.Add(1)
-						return nil
-					}); err != nil {
-						return prev, err
-					}
-					close(lateDone)
-					return prev, errors.New("late reload boom")
-				},
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			virtual := clock.NewVirtual(time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC))
+			sched := scheduler.New(scheduler.WithPrimitives(clock.Source{Clock: virtual}))
+			var reloadAttempts atomic.Int32
+			var oldRuns, newRuns, lateRuns atomic.Int32
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+			lateDone := make(chan struct{})
+			cleared := make(chan string, 1)
+			reg := NewRegistry()
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("p", ScopeAccount),
+					Setup: func(pctx *Context) (any, error) {
+						if err := pctx.Scheduler.Every("p/old", time.Minute, func(context.Context) error {
+							oldRuns.Add(1)
+							return nil
+						}); err != nil {
+							return nil, err
+						}
+						return "p-old", nil
+					},
+					Reload: func(prev any, pctx *Context) (any, error) {
+						if reloadAttempts.Add(1) > 1 {
+							return prev, nil
+						}
+						if err := pctx.Scheduler.Every("p/new", time.Minute, func(context.Context) error {
+							newRuns.Add(1)
+							return nil
+						}); err != nil {
+							return prev, err
+						}
+						close(started)
+						<-release
+						if err := pctx.Scheduler.Every("p/late", time.Minute, func(context.Context) error {
+							lateRuns.Add(1)
+							return nil
+						}); err != nil {
+							return prev, err
+						}
+						close(lateDone)
+						return prev, errors.New("late reload boom")
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
 			}
-		}); err != nil {
-			t.Fatalf("Register: %v", err)
-		}
-		hooks, cancels := manualTimeoutHook()
-		account := identityForTest()
-		h, err := newHostWithHooks(HostConfig{
-			Scope:        ScopeAccount,
-			Account:      &account,
-			Registry:     reg,
-			Scheduler:    sched,
-			SetupTimeout: 20 * time.Millisecond,
-			Primitives:   clock.Source{Clock: virtual},
-		}, hooks)
-		if err != nil {
-			t.Fatalf("newHostWithHooks: %v", err)
-		}
-		t.Cleanup(func() { _ = h.Stop(context.Background()) })
-		h.onLateSetupClear = func(name string) { cleared <- name }
-		if err := h.Start(ctx); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		select {
-		case <-cancels:
-		case <-time.After(2 * time.Second):
-			t.Fatal("setup timeout cancel missing")
-		}
-		assertSchedulerJobActive546(t, sched, "p/old")
-
-		reloadErr := make(chan error, 1)
-		go func() { reloadErr <- h.ReloadPlugin(ctx, "p") }()
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("Reload hook did not start (deadlock guard)")
-		}
-		select {
-		case cancel := <-cancels:
-			cancel()
-		case <-time.After(2 * time.Second):
-			t.Fatal("reload timeout context missing")
-		}
-		select {
-		case err := <-reloadErr:
-			if err == nil || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "reload") {
-				t.Fatalf("ReloadPlugin err = %v, want reload context.Canceled", err)
+			hooks, cancels := manualTimeoutHook()
+			account := identityForTest()
+			h, err := newHostWithHooks(HostConfig{
+				Scope:        ScopeAccount,
+				Account:      &account,
+				Registry:     reg,
+				Scheduler:    sched,
+				SetupTimeout: 20 * time.Millisecond,
+				Primitives:   clock.Source{Clock: virtual},
+			}, hooks)
+			if err != nil {
+				t.Fatalf("newHostWithHooks: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("ReloadPlugin did not return after timeout (deadlock guard)")
-		}
-		assertSchedulerJobActive546(t, sched, "p/old")
-		assertSchedulerJobAbsent546(t, sched, "p/new")
-		if len(sched.Jobs()) != 1 || sched.Jobs()[0] != "p/old" {
-			t.Fatalf("Jobs after timed-out reload = %v, want [p/old]", sched.Jobs())
-		}
-		if err := h.ReloadPlugin(ctx, "p"); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
-			t.Fatalf("ReloadPlugin while late Reload running = %v, want timed-out setup error", err)
-		}
+			t.Cleanup(func() {
+				releaseNow()
+				for {
+					select {
+					case cancel := <-cancels:
+						cancel()
+					default:
+						_ = h.Stop(context.Background())
+						return
+					}
+				}
+			})
+			h.onLateSetupClear = func(name string) { cleared <- name }
+			if err := h.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			select {
+			case <-cancels:
+			case <-time.After(2 * time.Second):
+				t.Fatal("setup timeout cancel missing")
+			}
+			assertSchedulerJobActive546(t, sched, "p/old")
 
-		close(release)
-		select {
-		case <-lateDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("late Reload did not finish (deadlock guard)")
-		}
-		waitLateSetupCleared(t, h, "p", cleared)
-		assertSchedulerJobActive546(t, sched, "p/old")
-		assertSchedulerJobAbsent546(t, sched, "p/late")
-		if len(sched.Jobs()) != 1 || sched.Jobs()[0] != "p/old" {
-			t.Fatalf("Jobs after late Reload cleanup = %v, want [p/old]", sched.Jobs())
-		}
-		advanceAndRunDue546(t, virtual, sched, time.Minute)
-		if oldRuns.Load() != 1 || newRuns.Load() != 0 || lateRuns.Load() != 0 {
-			t.Fatalf("runs after reload timeout old=%d new=%d late=%d, want 1/0/0",
-				oldRuns.Load(), newRuns.Load(), lateRuns.Load())
-		}
-		if err := h.ReloadPlugin(ctx, "p"); err != nil {
-			t.Fatalf("retry ReloadPlugin after late cleanup: %v", err)
-		}
-		assertSchedulerJobActive546(t, sched, "p/old")
+			reloadErr := make(chan error, 1)
+			go func() { reloadErr <- h.ReloadPlugin(ctx, "p") }()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Reload hook did not start (deadlock guard)")
+			}
+			select {
+			case cancel := <-cancels:
+				cancel()
+			case <-time.After(2 * time.Second):
+				t.Fatal("reload timeout context missing")
+			}
+			select {
+			case err := <-reloadErr:
+				if err == nil || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "reload") {
+					t.Fatalf("ReloadPlugin err = %v, want reload context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("ReloadPlugin did not return after timeout (deadlock guard)")
+			}
+			assertSchedulerJobActive546(t, sched, "p/old")
+			assertSchedulerJobAbsent546(t, sched, "p/new")
+			if len(sched.Jobs()) != 1 || sched.Jobs()[0] != "p/old" {
+				t.Fatalf("Jobs after timed-out reload = %v, want [p/old]", sched.Jobs())
+			}
+			if err := h.ReloadPlugin(ctx, "p"); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
+				t.Fatalf("ReloadPlugin while late Reload running = %v, want timed-out setup error", err)
+			}
+
+			releaseNow()
+			select {
+			case <-lateDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("late Reload did not finish (deadlock guard)")
+			}
+			waitLateSetupCleared(t, h, "p", cleared)
+			assertSchedulerJobActive546(t, sched, "p/old")
+			assertSchedulerJobAbsent546(t, sched, "p/late")
+			if len(sched.Jobs()) != 1 || sched.Jobs()[0] != "p/old" {
+				t.Fatalf("Jobs after late Reload cleanup = %v, want [p/old]", sched.Jobs())
+			}
+			advanceAndRunDue546(t, virtual, sched, time.Minute)
+			if oldRuns.Load() != 1 || newRuns.Load() != 0 || lateRuns.Load() != 0 {
+				t.Fatalf("runs after reload timeout old=%d new=%d late=%d, want 1/0/0",
+					oldRuns.Load(), newRuns.Load(), lateRuns.Load())
+			}
+			if err := h.ReloadPlugin(ctx, "p"); err != nil {
+				t.Fatalf("retry ReloadPlugin after late cleanup: %v", err)
+			}
+			assertSchedulerJobActive546(t, sched, "p/old")
+		})
 	})
 
 	t.Run("failed non-in-place reload restore removes failed jobs and keeps restored", func(t *testing.T) {

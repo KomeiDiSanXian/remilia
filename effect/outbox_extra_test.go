@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -17,46 +18,51 @@ func (e *testRateLimitedError) Error() string             { return "rate limited
 func (e *testRateLimitedError) RetryAfter() time.Duration { return e.after }
 
 func TestMemoryOutboxRunsShardsInParallel(t *testing.T) {
-	ctx := context.Background()
-	started := make(chan string, 2)
-	release := make(chan struct{})
-	o, err := NewMemoryOutbox(ctx, OutboxConfig{
-		Workers: 2,
-		Send: func(_ context.Context, e Effect) error {
-			started <- e.ShardKey
-			<-release
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewMemoryOutbox: %v", err)
-	}
-	cleanupMemoryOutbox(t, o)
-	var releaseOnce sync.Once
-	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseSend)
-	if err := o.Enqueue(ctx, eff("a", "s1")); err != nil {
-		t.Fatalf("Enqueue a: %v", err)
-	}
-	if err := o.Enqueue(ctx, eff("b", "s2")); err != nil {
-		t.Fatalf("Enqueue b: %v", err)
-	}
-	got := map[string]bool{}
-	for range 2 {
-		select {
-		case shard := <-started:
-			got[shard] = true
-		case <-time.After(5 * time.Second):
-			t.Fatalf("both shards did not start concurrently; started=%v", got)
+	// #729：synctest bubble 验证跨 shard 并行启动，释放闸门用 defer+Once 保证失败路径解锁。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		started := make(chan string, 2)
+		release := make(chan struct{})
+		o, err := NewMemoryOutbox(ctx, OutboxConfig{
+			Workers: 2,
+			Send: func(_ context.Context, e Effect) error {
+				started <- e.ShardKey
+				<-release
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMemoryOutbox: %v", err)
 		}
-	}
-	releaseSend()
-	if !got["s1"] || !got["s2"] {
-		t.Fatalf("started shards = %v, want s1 and s2", got)
-	}
-	if err := o.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+		var releaseOnce sync.Once
+		releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+		defer func() {
+			releaseSend()
+			_ = o.Close(context.Background())
+		}()
+		if err := o.Enqueue(ctx, eff("a", "s1")); err != nil {
+			t.Fatalf("Enqueue a: %v", err)
+		}
+		if err := o.Enqueue(ctx, eff("b", "s2")); err != nil {
+			t.Fatalf("Enqueue b: %v", err)
+		}
+		got := map[string]bool{}
+		for range 2 {
+			select {
+			case shard := <-started:
+				got[shard] = true
+			case <-time.After(5 * time.Second):
+				t.Fatalf("both shards did not start concurrently; started=%v", got)
+			}
+		}
+		releaseSend()
+		if !got["s1"] || !got["s2"] {
+			t.Fatalf("started shards = %v, want s1 and s2", got)
+		}
+		if err := o.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
 }
 
 func TestMemoryOutboxRecoversSendPanic(t *testing.T) {
@@ -190,56 +196,59 @@ func TestMemoryOutboxRetryAfterPrecedence(t *testing.T) {
 }
 
 func TestMemoryOutboxCloseDuringBackoffDoesNotHang(t *testing.T) {
-	ctx := context.Background()
-	started := make(chan struct{}, 1)
-	backoffEntered := make(chan struct{}, 1)
-	var calls atomic.Int32
-	o, err := NewMemoryOutbox(ctx, OutboxConfig{
-		Workers:     1,
-		MaxAttempts: 5,
-		RetryDelay:  time.Hour,
-		Send: func(context.Context, Effect) error {
-			if calls.Add(1) == 1 {
-				started <- struct{}{}
-			}
-			return errors.New("transient")
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewMemoryOutbox: %v", err)
-	}
-	cleanupMemoryOutbox(t, o)
-	o.waitRetry = func(waitCtx context.Context, stop <-chan struct{}, _ time.Duration) bool {
-		select {
-		case backoffEntered <- struct{}{}:
-		default:
-		}
-		select {
-		case <-waitCtx.Done():
-			return false
-		case <-stop:
-			return false
-		}
-	}
-	if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	waitTestSignal(t, "send start", started)
-	waitTestSignal(t, "retry backoff", backoffEntered)
-	// worker 已进入重试退避等待；Close 通过 close 信号唤醒它，无需等待 RetryDelay。
-	done := make(chan error, 1)
-	go func() { done <- o.Close(context.Background()) }()
-	select {
-	case err := <-done:
+	// #729：synctest bubble 下验证 Close 唤醒退避等待，不依赖真实时间。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		started := make(chan struct{}, 1)
+		backoffEntered := make(chan struct{}, 1)
+		var calls atomic.Int32
+		o, err := NewMemoryOutbox(ctx, OutboxConfig{
+			Workers:     1,
+			MaxAttempts: 5,
+			RetryDelay:  time.Hour,
+			Send: func(context.Context, Effect) error {
+				if calls.Add(1) == 1 {
+					started <- struct{}{}
+				}
+				return errors.New("transient")
+			},
+		})
 		if err != nil {
-			t.Fatalf("Close error = %v, want nil", err)
+			t.Fatalf("NewMemoryOutbox: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close hung in retry backoff (deadlock guard)")
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("send calls after Close = %d, want 1 (no retry after close)", got)
-	}
+		defer func() { _ = o.Close(context.Background()) }()
+		o.waitRetry = func(waitCtx context.Context, stop <-chan struct{}, _ time.Duration) bool {
+			select {
+			case backoffEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-waitCtx.Done():
+				return false
+			case <-stop:
+				return false
+			}
+		}
+		if err := o.Enqueue(ctx, eff("a", "s")); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		waitTestSignal(t, "send start", started)
+		waitTestSignal(t, "retry backoff", backoffEntered)
+		// worker 已进入重试退避等待；Close 通过 close 信号唤醒它，无需等待 RetryDelay。
+		done := make(chan error, 1)
+		go func() { done <- o.Close(context.Background()) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Close error = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close hung in retry backoff (deadlock guard)")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("send calls after Close = %d, want 1 (no retry after close)", got)
+		}
+	})
 }
 
 func TestMemoryOutboxInvalidConfigAndEnqueueValidation(t *testing.T) {

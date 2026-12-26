@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -245,34 +246,35 @@ func (p *memoryProvider) Resolve(ctx context.Context, req secret.Request) (secre
 	return v, nil
 }
 
+// TestResolverBoundedTimeoutAndRedaction 验证 provider 调用受统一超时约束且
+// 错误不泄漏密钥值。#729：在 synctest bubble 中用虚拟时钟验证 30ms 超时，
+// 不依赖真实墙钟或耗时断言。
 func TestResolverBoundedTimeoutAndRedaction(t *testing.T) {
-	deadlineSeen := make(chan time.Duration, 1)
-	blocking := &deadlineProbeProvider{deadlineSeen: deadlineSeen}
-	r, err := secret.NewResolver(secret.Config{Timeout: "30ms"}, secret.ResolverOptions{
-		Providers: []secret.Provider{blocking},
-	})
-	if err != nil {
-		t.Fatalf("NewResolver: %v", err)
-	}
-	start := time.Now()
-	_, err = r.Resolve(context.Background(), "secret:probe/blocking@v1")
-	if !errors.Is(err, secret.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("resolve error = %v, want ErrTimeout + DeadlineExceeded", err)
-	}
-	select {
-	case remaining := <-deadlineSeen:
-		if remaining <= 0 || remaining > 30*time.Millisecond {
-			t.Fatalf("provider deadline remaining = %s, want <= 30ms", remaining)
+	synctest.Test(t, func(t *testing.T) {
+		deadlineSeen := make(chan time.Duration, 1)
+		blocking := &deadlineProbeProvider{deadlineSeen: deadlineSeen}
+		r, err := secret.NewResolver(secret.Config{Timeout: "30ms"}, secret.ResolverOptions{
+			Providers: []secret.Provider{blocking},
+		})
+		if err != nil {
+			t.Fatalf("NewResolver: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("provider was not called with a bounded context deadline")
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("bounded timeout took too long: %s", elapsed)
-	}
-	if strings.Contains(err.Error(), "blocking-secret-value") {
-		t.Fatalf("error leaked value: %v", err)
-	}
+		_, err = r.Resolve(context.Background(), "secret:probe/blocking@v1")
+		if !errors.Is(err, secret.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("resolve error = %v, want ErrTimeout + DeadlineExceeded", err)
+		}
+		select {
+		case remaining := <-deadlineSeen:
+			if remaining <= 0 || remaining > 30*time.Millisecond {
+				t.Fatalf("provider deadline remaining = %s, want <= 30ms", remaining)
+			}
+		default:
+			t.Fatal("provider was not called with a bounded context deadline")
+		}
+		if strings.Contains(err.Error(), "blocking-secret-value") {
+			t.Fatalf("error leaked value: %v", err)
+		}
+	})
 }
 
 type deadlineProbeProvider struct {

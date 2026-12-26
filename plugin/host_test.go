@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -380,74 +381,88 @@ func TestActivateFailureRollsBack(t *testing.T) {
 }
 
 func TestSetupTimeout(t *testing.T) {
-	reg := NewRegistry()
-	slowStarted := make(chan struct{})
-	var torndown int
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("fast", ScopeAccount),
-			Setup:    func(*Context) (any, error) { return "fast", nil },
-			Teardown: func(*Context) error {
-				torndown++
-				return nil
-			},
+	// #729：Setup 超时与后续清理在 synctest 气泡内确定性验证。
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		slowStarted := make(chan struct{})
+		var torndown int
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("fast", ScopeAccount),
+				Setup:    func(*Context) (any, error) { return "fast", nil },
+				Teardown: func(*Context) error {
+					torndown++
+					return nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register fast: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register fast: %v", err)
-	}
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow", ScopeAccount, "fast"),
-			Setup: func(c *Context) (any, error) {
-				close(slowStarted)
-				<-c.Ctx.Done()
-				return nil, c.Ctx.Err()
-			},
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow", ScopeAccount, "fast"),
+				Setup: func(c *Context) (any, error) {
+					close(slowStarted)
+					<-c.Ctx.Done()
+					return nil, c.Ctx.Err()
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register slow: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register slow: %v", err)
-	}
-	acc := identityForTest()
-	hooks, cancels := manualTimeoutHook()
-	h, err := newHostWithHooks(HostConfig{
-		Scope:        ScopeAccount,
-		Account:      &acc,
-		Registry:     reg,
-		SetupTimeout: 20 * time.Millisecond,
-	}, hooks)
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	started := make(chan error, 1)
-	go func() { started <- h.Start(context.Background()) }()
-	select {
-	case <-slowStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow setup did not start (deadlock guard)")
-	}
-	select {
-	case fastCancel := <-cancels:
-		fastCancel()
-	case <-time.After(5 * time.Second):
-		t.Fatal("fast setup timeout context missing")
-	}
-	select {
-	case slowCancel := <-cancels:
-		slowCancel()
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow setup timeout context missing")
-	}
-	select {
-	case err := <-started:
-		if err == nil {
-			t.Fatal("expected setup timeout")
+		acc := identityForTest()
+		hooks, cancels := manualTimeoutHook()
+		h, err := newHostWithHooks(HostConfig{
+			Scope:        ScopeAccount,
+			Account:      &acc,
+			Registry:     reg,
+			SetupTimeout: 20 * time.Millisecond,
+		}, hooks)
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return after setup timeout (deadlock guard)")
-	}
-	if torndown != 1 {
-		t.Fatalf("fast plugin teardown = %d, want 1", torndown)
-	}
+		t.Cleanup(func() {
+			for {
+				select {
+				case cancel := <-cancels:
+					cancel()
+				default:
+					_ = h.Stop(context.Background())
+					return
+				}
+			}
+		})
+		started := make(chan error, 1)
+		go func() { started <- h.Start(context.Background()) }()
+		select {
+		case <-slowStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("slow setup did not start (deadlock guard)")
+		}
+		select {
+		case fastCancel := <-cancels:
+			fastCancel()
+		case <-time.After(5 * time.Second):
+			t.Fatal("fast setup timeout context missing")
+		}
+		select {
+		case slowCancel := <-cancels:
+			slowCancel()
+		case <-time.After(5 * time.Second):
+			t.Fatal("slow setup timeout context missing")
+		}
+		select {
+		case err := <-started:
+			if err == nil {
+				t.Fatal("expected setup timeout")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return after setup timeout (deadlock guard)")
+		}
+		if torndown != 1 {
+			t.Fatalf("fast plugin teardown = %d, want 1", torndown)
+		}
+	})
 }
 
 func TestHostGenerationLifecycle(t *testing.T) {
@@ -874,79 +889,95 @@ func TestHostReloadDoubleFailureMarksDisabled(t *testing.T) {
 // TestSetupTimeoutLeavesNoMatchers 覆盖 #281：忽略 ctx 的 Setup 在超时后
 // 再注册 matcher，不能让它在引擎里继续处理事件。
 func TestSetupTimeoutLeavesNoMatchers(t *testing.T) {
-	reg := NewRegistry()
-	release := make(chan struct{})
-	started := make(chan struct{})
-	lateDone := make(chan struct{})
-	var hits atomic.Int32
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow", ScopeAccount),
-			Setup: func(c *Context) (any, error) {
-				close(started)
-				<-release
-				if c.Engine != nil {
-					c.Engine.OnCommand("group_message", "slowcmd").ID("slow/cmd").Handle(func(*engine.Context) error {
-						hits.Add(1)
-						return nil
-					})
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		started := make(chan struct{})
+		lateDone := make(chan struct{})
+		var hits atomic.Int32
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow", ScopeAccount),
+				Setup: func(c *Context) (any, error) {
+					close(started)
+					<-release
+					if c.Engine != nil {
+						c.Engine.OnCommand("group_message", "slowcmd").ID("slow/cmd").Handle(func(*engine.Context) error {
+							hits.Add(1)
+							return nil
+						})
+					}
+					close(lateDone)
+					return nil, errors.New("late setup")
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		eng := engine.New()
+		account := identityForTest()
+		hooks, cancels := manualTimeoutHook()
+		h, err := newHostWithHooks(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+			SetupTimeout: 20 * time.Millisecond,
+		}, hooks)
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseNow()
+			for {
+				select {
+				case cancel := <-cancels:
+					cancel()
+				default:
+					_ = h.Stop(context.Background())
+					return
 				}
-				close(lateDone)
-				return nil, errors.New("late setup")
-			},
+			}
+		})
+		startDone := make(chan error, 1)
+		go func() { startDone <- h.Start(context.Background()) }()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("slow setup did not start (deadlock guard)")
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	eng := engine.New()
-	account := identityForTest()
-	hooks, cancels := manualTimeoutHook()
-	h, err := newHostWithHooks(HostConfig{
-		Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng,
-		SetupTimeout: 20 * time.Millisecond,
-	}, hooks)
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	startDone := make(chan error, 1)
-	go func() { startDone <- h.Start(context.Background()) }()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow setup did not start (deadlock guard)")
-	}
-	select {
-	case cancel := <-cancels:
-		cancel()
-	case <-time.After(5 * time.Second):
-		t.Fatal("setup timeout context missing")
-	}
-	select {
-	case err := <-startDone:
-		if err == nil {
-			t.Fatal("expected setup timeout")
+		select {
+		case cancel := <-cancels:
+			cancel()
+		case <-time.After(5 * time.Second):
+			t.Fatal("setup timeout context missing")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return after setup timeout (deadlock guard)")
-	}
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late setup did not finish")
-	}
-	// Engine 的命令索引可能已在迟到注册前构建；Process 会读取最新 state。
-	ev := event.Event{
-		ID: "e", DedupKey: "d", Kind: "group_message", Seq: 1,
-		Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
-		Segments: []event.Segment{{Type: event.SegmentText, Text: "/slowcmd"}},
-	}
-	if err := eng.Process(context.Background(), ev); err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if hits.Load() != 0 {
-		t.Fatalf("timed-out setup registered a live matcher: hits=%d", hits.Load())
-	}
+		select {
+		case err := <-startDone:
+			if err == nil {
+				t.Fatal("expected setup timeout")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return after setup timeout (deadlock guard)")
+		}
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late setup did not finish")
+		}
+		// Engine 的命令索引可能已在迟到注册前构建；Process 会读取最新 state。
+		ev := event.Event{
+			ID: "e", DedupKey: "d", Kind: "group_message", Seq: 1,
+			Tenant: "t", Platform: "p", Account: "a", Chat: event.Chat{ID: "g"},
+			Segments: []event.Segment{{Type: event.SegmentText, Text: "/slowcmd"}},
+		}
+		if err := eng.Process(context.Background(), ev); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("timed-out setup registered a live matcher: hits=%d", hits.Load())
+		}
+	})
 }
 
 // TestDisablePluginTeardownErrorRemainsRecoverable 覆盖 #281：teardown 报错

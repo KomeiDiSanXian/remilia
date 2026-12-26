@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -359,92 +360,95 @@ func TestHybridFallbackPaths(t *testing.T) {
 }
 
 func TestHybridFiltersNamespaceIsolationAndCancellation(t *testing.T) {
-	ctx := context.Background()
-	provider := &queryOverrideEmbeddingProvider{
-		model:     "m1",
-		dim:       2,
-		queryText: "alpha",
-		queryVec:  []float64{1, 0},
-		vectors: map[string][]float64{
-			"alpha a": {1, 0},
-			"alpha b": {0, 1},
-		},
-	}
-	store := state.NewMemory()
-	kb := newHybridKB(t, store, provider, EmbeddingOnErrorFail)
-	if _, err := kb.Ingest(ctx, IngestRequest{ID: "a", Title: "a", Format: FormatText, Content: []byte("alpha a"), Metadata: map[string]string{"channel": "a", "tenant": "t1"}}); err != nil {
-		t.Fatalf("Ingest a: %v", err)
-	}
-	if _, err := kb.Ingest(ctx, IngestRequest{ID: "b", Title: "b", Format: FormatText, Content: []byte("alpha b"), Metadata: map[string]string{"channel": "b", "tenant": "t1"}}); err != nil {
-		t.Fatalf("Ingest b: %v", err)
-	}
-	hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid, Filters: map[string]string{"channel": "a"}})
-	if err != nil || len(hits) != 1 || hits[0].Document.ID != "a" {
-		t.Fatalf("filtered hybrid hits = %+v, %v", hits, err)
-	}
-	hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalKeyword, Filters: map[string]string{"channel": "b"}})
-	if err != nil || len(hits) != 1 || hits[0].Document.ID != "b" {
-		t.Fatalf("filtered keyword hits = %+v, %v", hits, err)
-	}
-	hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid, Filters: map[string]string{"tenant": "missing"}})
-	if err != nil || len(hits) != 0 {
-		t.Fatalf("non-matching filter hits = %+v, %v", hits, err)
-	}
-
-	// 租户/渠道隔离：state.Scoped 与不同 namespace 均不可见。
-	base := state.NewMemory()
-	tenantA := newHybridKB(t, state.Scoped(base, "tenant/a"), provider, EmbeddingOnErrorFail)
-	tenantB := newHybridKB(t, state.Scoped(base, "tenant/b"), provider, EmbeddingOnErrorFail)
-	if _, err := tenantA.Ingest(ctx, IngestRequest{ID: "private", Title: "alpha", Format: FormatText, Content: []byte("alpha a")}); err != nil {
-		t.Fatalf("tenantA Ingest: %v", err)
-	}
-	if hits, err := tenantB.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid}); err != nil || len(hits) != 0 {
-		t.Fatalf("tenantB cross hits = %+v, %v", hits, err)
-	}
-	if _, err := tenantB.Get(ctx, "private"); !errors.Is(err, ErrDocumentNotFound) {
-		t.Fatalf("tenantB Get = %v, want ErrDocumentNotFound", err)
-	}
-	channelA, err := NewKnowledgeBaseWithConfig(base, "kb-channel-a", DefaultKnowledgeConfig())
-	if err != nil {
-		t.Fatalf("NewKnowledgeBaseWithConfig channelA: %v", err)
-	}
-	channelB, err := NewKnowledgeBaseWithConfig(base, "kb-channel-b", DefaultKnowledgeConfig())
-	if err != nil {
-		t.Fatalf("NewKnowledgeBaseWithConfig channelB: %v", err)
-	}
-	if _, err := channelA.Upsert(ctx, Document{ID: "only-a", Title: "alpha", Text: "alpha channel"}); err != nil {
-		t.Fatalf("channelA Upsert: %v", err)
-	}
-	if hits, err := channelB.Query(ctx, "alpha", 5); err != nil || len(hits) != 0 {
-		t.Fatalf("channelB cross hits = %+v, %v", hits, err)
-	}
-
-	// 查询取消：返回 context.Canceled，不产生 fallback 结果。
-	block := make(chan struct{})
-	defer close(block)
-	entered := make(chan struct{}, 1)
-	provider.setBlock(block, entered)
-	cancelCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() {
-		_, err := kb.QueryWithOptions(cancelCtx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
-		done <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("query did not call embedding provider")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled query error = %v, want context.Canceled", err)
+	// #729：查询取消路径放入 synctest 气泡，避免依赖真实时钟等待。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		provider := &queryOverrideEmbeddingProvider{
+			model:     "m1",
+			dim:       2,
+			queryText: "alpha",
+			queryVec:  []float64{1, 0},
+			vectors: map[string][]float64{
+				"alpha a": {1, 0},
+				"alpha b": {0, 1},
+			},
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("query did not return after cancel")
-	}
-	provider.setBlock(nil, nil)
+		store := state.NewMemory()
+		kb := newHybridKB(t, store, provider, EmbeddingOnErrorFail)
+		if _, err := kb.Ingest(ctx, IngestRequest{ID: "a", Title: "a", Format: FormatText, Content: []byte("alpha a"), Metadata: map[string]string{"channel": "a", "tenant": "t1"}}); err != nil {
+			t.Fatalf("Ingest a: %v", err)
+		}
+		if _, err := kb.Ingest(ctx, IngestRequest{ID: "b", Title: "b", Format: FormatText, Content: []byte("alpha b"), Metadata: map[string]string{"channel": "b", "tenant": "t1"}}); err != nil {
+			t.Fatalf("Ingest b: %v", err)
+		}
+		hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid, Filters: map[string]string{"channel": "a"}})
+		if err != nil || len(hits) != 1 || hits[0].Document.ID != "a" {
+			t.Fatalf("filtered hybrid hits = %+v, %v", hits, err)
+		}
+		hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalKeyword, Filters: map[string]string{"channel": "b"}})
+		if err != nil || len(hits) != 1 || hits[0].Document.ID != "b" {
+			t.Fatalf("filtered keyword hits = %+v, %v", hits, err)
+		}
+		hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid, Filters: map[string]string{"tenant": "missing"}})
+		if err != nil || len(hits) != 0 {
+			t.Fatalf("non-matching filter hits = %+v, %v", hits, err)
+		}
+
+		// 租户/渠道隔离：state.Scoped 与不同 namespace 均不可见。
+		base := state.NewMemory()
+		tenantA := newHybridKB(t, state.Scoped(base, "tenant/a"), provider, EmbeddingOnErrorFail)
+		tenantB := newHybridKB(t, state.Scoped(base, "tenant/b"), provider, EmbeddingOnErrorFail)
+		if _, err := tenantA.Ingest(ctx, IngestRequest{ID: "private", Title: "alpha", Format: FormatText, Content: []byte("alpha a")}); err != nil {
+			t.Fatalf("tenantA Ingest: %v", err)
+		}
+		if hits, err := tenantB.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid}); err != nil || len(hits) != 0 {
+			t.Fatalf("tenantB cross hits = %+v, %v", hits, err)
+		}
+		if _, err := tenantB.Get(ctx, "private"); !errors.Is(err, ErrDocumentNotFound) {
+			t.Fatalf("tenantB Get = %v, want ErrDocumentNotFound", err)
+		}
+		channelA, err := NewKnowledgeBaseWithConfig(base, "kb-channel-a", DefaultKnowledgeConfig())
+		if err != nil {
+			t.Fatalf("NewKnowledgeBaseWithConfig channelA: %v", err)
+		}
+		channelB, err := NewKnowledgeBaseWithConfig(base, "kb-channel-b", DefaultKnowledgeConfig())
+		if err != nil {
+			t.Fatalf("NewKnowledgeBaseWithConfig channelB: %v", err)
+		}
+		if _, err := channelA.Upsert(ctx, Document{ID: "only-a", Title: "alpha", Text: "alpha channel"}); err != nil {
+			t.Fatalf("channelA Upsert: %v", err)
+		}
+		if hits, err := channelB.Query(ctx, "alpha", 5); err != nil || len(hits) != 0 {
+			t.Fatalf("channelB cross hits = %+v, %v", hits, err)
+		}
+
+		// 查询取消：返回 context.Canceled，不产生 fallback 结果。
+		block := make(chan struct{})
+		defer close(block)
+		entered := make(chan struct{}, 1)
+		provider.setBlock(block, entered)
+		cancelCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := kb.QueryWithOptions(cancelCtx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("query did not call embedding provider")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled query error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("query did not return after cancel")
+		}
+		provider.setBlock(nil, nil)
+	})
 }
 
 func TestKnowledgeStatsAndKeywordCompatibility(t *testing.T) {

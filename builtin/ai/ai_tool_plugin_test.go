@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
@@ -680,226 +681,231 @@ func TestAICommandToolOptInSchemaInvocationAndPermissionMatrix(t *testing.T) {
 }
 
 func TestAIPluginToolTimeoutPanicConcurrencyAndUnload(t *testing.T) {
-	var calls atomic.Int32
-	var panicCalls atomic.Int32
-	holdStarted := make(chan chan struct{}, 8)
-	releaseProgress := make(chan struct{}, 8)
-	var active, maxActive atomic.Int32
-	factory := aiToolTestPluginFactory("limitp", func(pctx *plugin.Context) (any, error) {
-		tools := []struct {
-			tool coreai.Tool
-			exec coreai.ToolExecutor
-		}{
-			{coreai.Tool{Name: "ok", Permission: "ai.tool.limitp.ok"}, coreai.ToolExecutorFunc(func(_ context.Context, _ jsonx.RawMessage) (string, error) {
-				calls.Add(1)
-				return "ok-result", nil
-			})},
-			{coreai.Tool{Name: "boom", Permission: "ai.tool.limitp.boom"}, coreai.ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
-				panicCalls.Add(1)
-				panic("plugin-boom-435")
-			})},
-			{coreai.Tool{Name: "slow", Permission: "ai.tool.limitp.slow"}, coreai.ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
-				calls.Add(1)
-				<-ctx.Done()
-				return "", ctx.Err()
-			})},
-			{coreai.Tool{Name: "hold", Permission: "ai.tool.limitp.hold"}, coreai.ToolExecutorFunc(func(_ context.Context, _ jsonx.RawMessage) (string, error) {
-				now := active.Add(1)
-				for {
-					prev := maxActive.Load()
-					if now <= prev || maxActive.CompareAndSwap(prev, now) {
-						break
+	// #729：工具超时、并发槽位与解除加载的同步屏障在 synctest 气泡内确定性验证。
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		var panicCalls atomic.Int32
+		holdStarted := make(chan chan struct{}, 8)
+		releaseProgress := make(chan struct{}, 8)
+		var active, maxActive atomic.Int32
+		factory := aiToolTestPluginFactory("limitp", func(pctx *plugin.Context) (any, error) {
+			tools := []struct {
+				tool coreai.Tool
+				exec coreai.ToolExecutor
+			}{
+				{coreai.Tool{Name: "ok", Permission: "ai.tool.limitp.ok"}, coreai.ToolExecutorFunc(func(_ context.Context, _ jsonx.RawMessage) (string, error) {
+					calls.Add(1)
+					return "ok-result", nil
+				})},
+				{coreai.Tool{Name: "boom", Permission: "ai.tool.limitp.boom"}, coreai.ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
+					panicCalls.Add(1)
+					panic("plugin-boom-435")
+				})},
+				{coreai.Tool{Name: "slow", Permission: "ai.tool.limitp.slow"}, coreai.ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
+					calls.Add(1)
+					<-ctx.Done()
+					return "", ctx.Err()
+				})},
+				{coreai.Tool{Name: "hold", Permission: "ai.tool.limitp.hold"}, coreai.ToolExecutorFunc(func(_ context.Context, _ jsonx.RawMessage) (string, error) {
+					now := active.Add(1)
+					for {
+						prev := maxActive.Load()
+						if now <= prev || maxActive.CompareAndSwap(prev, now) {
+							break
+						}
 					}
+					rel := make(chan struct{})
+					holdStarted <- rel
+					<-rel
+					active.Add(-1)
+					return "held-done", nil
+				})},
+			}
+			for _, item := range tools {
+				if err := pctx.AITools.Register(item.tool, item.exec); err != nil {
+					return nil, err
 				}
-				rel := make(chan struct{})
-				holdStarted <- rel
-				<-rel
-				active.Add(-1)
-				return "held-done", nil
-			})},
+			}
+			return "limitp", nil
+		})
+		eng, h, em, p := startAIToolHost(t, map[string]any{
+			"provider":        "echo",
+			"stream":          false,
+			"max_tool_rounds": 2,
+			"tools":           map[string]any{"max_concurrency": 2},
+		}, aiToolHostOptions{extras: []plugin.Factory{factory}})
+		grantPermission(t, eng, em, "u", permissionUse)
+		for _, name := range []string{"ok", "boom", "slow", "hold"} {
+			grantPermission(t, eng, em, "u", "ai.tool.limitp."+name)
 		}
-		for _, item := range tools {
-			if err := pctx.AITools.Register(item.tool, item.exec); err != nil {
-				return nil, err
+
+		// 超时：注入立即到期的 timeout context（不依赖真实睡眠），映射为安全超时消息与审计。
+		p.toolTimeoutCtx = func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithDeadline(parent, time.Unix(0, 0))
+			return ctx, cancel
+		}
+		em.reset()
+		processEvent(t, eng, em, aiEvent("timeout", "g", "u", `/ai [[tool:plugin_limitp_slow {}]]`))
+		if calls.Load() != 0 {
+			t.Fatalf("timed out tool ran handler: %d", calls.Load())
+		}
+		if !strings.Contains(em.text(), "工具执行超时") {
+			t.Fatalf("timeout reply = %q", em.text())
+		}
+		p.toolTimeoutCtx = nil
+
+		// panic 恢复：不崩溃引擎，转换为工具错误并完成审计。
+		var auditMu sync.Mutex
+		var audits []plugin.AuditRecord
+		p.audit = func(rec plugin.AuditRecord) {
+			auditMu.Lock()
+			audits = append(audits, rec)
+			auditMu.Unlock()
+		}
+		takeAudits := func() []plugin.AuditRecord {
+			auditMu.Lock()
+			defer auditMu.Unlock()
+			out := append([]plugin.AuditRecord(nil), audits...)
+			audits = nil
+			return out
+		}
+		em.reset()
+		processEvent(t, eng, em, aiEvent("panic", "g", "u", `/ai [[tool:plugin_limitp_boom {}]]`))
+		if panicCalls.Load() != 1 {
+			t.Fatalf("panic handler calls = %d", panicCalls.Load())
+		}
+		if !strings.Contains(em.text(), "工具执行失败") || !strings.Contains(em.text(), "panic") {
+			t.Fatalf("panic reply = %q", em.text())
+		}
+		panicAudits := takeAudits()
+		if len(panicAudits) != 1 || panicAudits[0].Meta["status"] != "error" || !strings.Contains(fmt.Sprint(panicAudits[0].Meta["error"]), "panic") {
+			t.Fatalf("panic audits = %+v", panicAudits)
+		}
+		em.reset()
+		processEvent(t, eng, em, aiEvent("after-panic", "g", "u", `/ai [[tool:plugin_limitp_ok {}]]`))
+		if !strings.Contains(em.text(), "ok-result") {
+			t.Fatalf("engine unusable after panic: %q", em.text())
+		}
+		_ = takeAudits()
+
+		// 并发上限：max_concurrency=2，第三个调用等待；屏障确定性证明无超额。
+		p.onToolSlotBlocked = func() { releaseProgress <- struct{}{} }
+		var wg sync.WaitGroup
+		results := make([]string, 3)
+		processErrs := make([]error, 3)
+		for i := range 3 {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				chat := fmt.Sprintf("chat-%d", i)
+				local := &captureEmitter{}
+				ev := aiEvent(fmt.Sprintf("hold-%d", i), chat, "u", `/ai [[tool:plugin_limitp_hold {}]]`)
+				processErrs[i] = eng.Process(engine.WithEmitter(context.Background(), local), ev)
+				results[i] = local.text()
+			}(i)
+		}
+		waitStartedRel := func() chan struct{} {
+			select {
+			case rel := <-holdStarted:
+				return rel
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for hold handler start (deadlock guard)")
+				return nil
 			}
 		}
-		return "limitp", nil
-	})
-	eng, h, em, p := startAIToolHost(t, map[string]any{
-		"provider":        "echo",
-		"stream":          false,
-		"max_tool_rounds": 2,
-		"tools":           map[string]any{"max_concurrency": 2},
-	}, aiToolHostOptions{extras: []plugin.Factory{factory}})
-	grantPermission(t, eng, em, "u", permissionUse)
-	for _, name := range []string{"ok", "boom", "slow", "hold"} {
-		grantPermission(t, eng, em, "u", "ai.tool.limitp."+name)
-	}
-
-	// 超时：注入立即到期的 timeout context（不依赖真实睡眠），映射为安全超时消息与审计。
-	p.toolTimeoutCtx = func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-		ctx, cancel := context.WithDeadline(parent, time.Unix(0, 0))
-		return ctx, cancel
-	}
-	em.reset()
-	processEvent(t, eng, em, aiEvent("timeout", "g", "u", `/ai [[tool:plugin_limitp_slow {}]]`))
-	if calls.Load() != 0 {
-		t.Fatalf("timed out tool ran handler: %d", calls.Load())
-	}
-	if !strings.Contains(em.text(), "工具执行超时") {
-		t.Fatalf("timeout reply = %q", em.text())
-	}
-	p.toolTimeoutCtx = nil
-
-	// panic 恢复：不崩溃引擎，转换为工具错误并完成审计。
-	var auditMu sync.Mutex
-	var audits []plugin.AuditRecord
-	p.audit = func(rec plugin.AuditRecord) {
-		auditMu.Lock()
-		audits = append(audits, rec)
-		auditMu.Unlock()
-	}
-	takeAudits := func() []plugin.AuditRecord {
-		auditMu.Lock()
-		defer auditMu.Unlock()
-		out := append([]plugin.AuditRecord(nil), audits...)
-		audits = nil
-		return out
-	}
-	em.reset()
-	processEvent(t, eng, em, aiEvent("panic", "g", "u", `/ai [[tool:plugin_limitp_boom {}]]`))
-	if panicCalls.Load() != 1 {
-		t.Fatalf("panic handler calls = %d", panicCalls.Load())
-	}
-	if !strings.Contains(em.text(), "工具执行失败") || !strings.Contains(em.text(), "panic") {
-		t.Fatalf("panic reply = %q", em.text())
-	}
-	panicAudits := takeAudits()
-	if len(panicAudits) != 1 || panicAudits[0].Meta["status"] != "error" || !strings.Contains(fmt.Sprint(panicAudits[0].Meta["error"]), "panic") {
-		t.Fatalf("panic audits = %+v", panicAudits)
-	}
-	em.reset()
-	processEvent(t, eng, em, aiEvent("after-panic", "g", "u", `/ai [[tool:plugin_limitp_ok {}]]`))
-	if !strings.Contains(em.text(), "ok-result") {
-		t.Fatalf("engine unusable after panic: %q", em.text())
-	}
-	_ = takeAudits()
-
-	// 并发上限：max_concurrency=2，第三个调用等待；屏障确定性证明无超额。
-	p.onToolSlotBlocked = func() { releaseProgress <- struct{}{} }
-	var wg sync.WaitGroup
-	results := make([]string, 3)
-	processErrs := make([]error, 3)
-	for i := range 3 {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			chat := fmt.Sprintf("chat-%d", i)
-			local := &captureEmitter{}
-			ev := aiEvent(fmt.Sprintf("hold-%d", i), chat, "u", `/ai [[tool:plugin_limitp_hold {}]]`)
-			processErrs[i] = eng.Process(engine.WithEmitter(context.Background(), local), ev)
-			results[i] = local.text()
-		}(i)
-	}
-	waitStartedRel := func() chan struct{} {
+		firstRel := waitStartedRel()
+		secondRel := waitStartedRel()
 		select {
-		case rel := <-holdStarted:
-			return rel
+		case <-releaseProgress:
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for hold handler start (deadlock guard)")
-			return nil
+			t.Fatal("third concurrent call did not block on tool concurrency limit")
 		}
-	}
-	firstRel := waitStartedRel()
-	secondRel := waitStartedRel()
-	select {
-	case <-releaseProgress:
-	case <-time.After(3 * time.Second):
-		t.Fatal("third concurrent call did not block on tool concurrency limit")
-	}
-	if active.Load() != 2 || maxActive.Load() != 2 {
-		t.Fatalf("active=%d maxActive=%d, want 2/2", active.Load(), maxActive.Load())
-	}
-	close(firstRel)
-	thirdRel := waitStartedRel()
-	if maxActive.Load() > 2 {
-		t.Fatalf("concurrency limit exceeded: maxActive=%d", maxActive.Load())
-	}
-	close(secondRel)
-	close(thirdRel)
-	wg.Wait()
-	for i := range 3 {
-		if processErrs[i] != nil {
-			t.Fatalf("concurrent Process %d error = %v", i, processErrs[i])
+		if active.Load() != 2 || maxActive.Load() != 2 {
+			t.Fatalf("active=%d maxActive=%d, want 2/2", active.Load(), maxActive.Load())
 		}
-		if !strings.Contains(results[i], "held-done") {
-			t.Fatalf("concurrent call %d reply = %q", i, results[i])
+		close(firstRel)
+		thirdRel := waitStartedRel()
+		if maxActive.Load() > 2 {
+			t.Fatalf("concurrency limit exceeded: maxActive=%d", maxActive.Load())
 		}
-	}
-	if maxActive.Load() != 2 {
-		t.Fatalf("maxActive = %d, want 2", maxActive.Load())
-	}
-	p.onToolSlotBlocked = nil
-	_ = h
+		close(secondRel)
+		close(thirdRel)
+		wg.Wait()
+		for i := range 3 {
+			if processErrs[i] != nil {
+				t.Fatalf("concurrent Process %d error = %v", i, processErrs[i])
+			}
+			if !strings.Contains(results[i], "held-done") {
+				t.Fatalf("concurrent call %d reply = %q", i, results[i])
+			}
+		}
+		if maxActive.Load() != 2 {
+			t.Fatalf("maxActive = %d, want 2", maxActive.Load())
+		}
+		p.onToolSlotBlocked = nil
+		_ = h
+	})
 }
 
 func TestAIPluginUnloadDuringCallCancelsAndReturnsSafeError(t *testing.T) {
-	started := make(chan struct{})
-	finished := make(chan struct{})
-	var calls atomic.Int32
-	factory := aiToolTestPluginFactory("unloadp", func(pctx *plugin.Context) (any, error) {
-		tool := coreai.Tool{Name: "block", Permission: "ai.tool.unloadp.block"}
-		exec := coreai.ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
-			calls.Add(1)
-			close(started)
-			<-ctx.Done()
-			close(finished)
-			return "", ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		finished := make(chan struct{})
+		var calls atomic.Int32
+		factory := aiToolTestPluginFactory("unloadp", func(pctx *plugin.Context) (any, error) {
+			tool := coreai.Tool{Name: "block", Permission: "ai.tool.unloadp.block"}
+			exec := coreai.ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
+				calls.Add(1)
+				close(started)
+				<-ctx.Done()
+				close(finished)
+				return "", ctx.Err()
+			})
+			if err := pctx.AITools.Register(tool, exec); err != nil {
+				return nil, err
+			}
+			return "unloadp", nil
 		})
-		if err := pctx.AITools.Register(tool, exec); err != nil {
-			return nil, err
+		eng, h, em, _ := startAIToolHost(t, map[string]any{
+			"provider":        "echo",
+			"stream":          false,
+			"max_tool_rounds": 2,
+		}, aiToolHostOptions{extras: []plugin.Factory{factory}})
+		grantPermission(t, eng, em, "u", permissionUse)
+		grantPermission(t, eng, em, "u", "ai.tool.unloadp.block")
+		em.reset()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			err := eng.Process(engine.WithEmitter(context.Background(), em), aiEvent("unload-call", "g", "u", `/ai [[tool:plugin_unloadp_block {}]]`))
+			if err != nil {
+				t.Errorf("Process after unload: %v", err)
+			}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("tool handler did not start")
 		}
-		return "unloadp", nil
+		if err := h.DisablePlugin(context.Background(), "unloadp"); err != nil {
+			t.Fatalf("DisablePlugin: %v", err)
+		}
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("tool handler context not canceled on plugin unload")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("AI tool loop did not return after plugin unload (deadlock guard)")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("handler calls = %d, want 1", calls.Load())
+		}
+		reply := em.text()
+		if !strings.Contains(reply, "工具不存在或已移除") && !strings.Contains(reply, "工具调用已取消") {
+			t.Fatalf("reply after unload = %q", reply)
+		}
 	})
-	eng, h, em, _ := startAIToolHost(t, map[string]any{
-		"provider":        "echo",
-		"stream":          false,
-		"max_tool_rounds": 2,
-	}, aiToolHostOptions{extras: []plugin.Factory{factory}})
-	grantPermission(t, eng, em, "u", permissionUse)
-	grantPermission(t, eng, em, "u", "ai.tool.unloadp.block")
-	em.reset()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		err := eng.Process(engine.WithEmitter(context.Background(), em), aiEvent("unload-call", "g", "u", `/ai [[tool:plugin_unloadp_block {}]]`))
-		if err != nil {
-			t.Errorf("Process after unload: %v", err)
-		}
-	}()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("tool handler did not start")
-	}
-	if err := h.DisablePlugin(context.Background(), "unloadp"); err != nil {
-		t.Fatalf("DisablePlugin: %v", err)
-	}
-	select {
-	case <-finished:
-	case <-time.After(2 * time.Second):
-		t.Fatal("tool handler context not canceled on plugin unload")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("AI tool loop did not return after plugin unload (deadlock guard)")
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("handler calls = %d, want 1", calls.Load())
-	}
-	reply := em.text()
-	if !strings.Contains(reply, "工具不存在或已移除") && !strings.Contains(reply, "工具调用已取消") {
-		t.Fatalf("reply after unload = %q", reply)
-	}
 }
