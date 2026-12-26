@@ -49,6 +49,7 @@ CI 的 `Test` job 显式运行 `go test -count=1 -race -shuffle=on ./compat`，�
 ## 2. 升级与降级/回滚策略
 
 - **预发布升级**：2.0.0 前的 beta/RC/nightly/dev 数据不保证兼容；升级前按 [pre-release-compatibility.md](pre-release-compatibility.md) 重建或使用显式迁移工具。schema 0 / 旧别名 / 旧帧格式拒绝并保留原字节，不静默覆盖。
+- **默认数据路径（#761）**：v2.0 起未显式配置的默认写入路径统一位于 `data/v2/...`（账号 `data/v2/<tenant>/<platform>/<account>/{spool,outbox,state,dlq}`、`data/v2/lease`、`data/v2/egress/dlq`、`data/v2/identity`、`data/v2/coredump`、`data/v2/admin-audit.jsonl`、`data/v2/admin-idempotency.json`），与 v1 `data/` 隔离；显式配置路径保持原值。预发布版本曾默认写入裸 `data/...`，升级前请按需显式配置路径或迁移数据，框架不会自动移动旧目录。
 - **滚动升级（2.0 起）**：先升级节点二进制；旧节点读取旧/当前记录正常，新节点读取已发布历史版本记录并按需迁移；超出当前版本的记录不会被新节点猜测，也不会被旧节点覆盖。
 - **状态迁移**：`remilia state migrate` 在写入目标前检查源/目标 schema；遇到缺失/未来/损坏/空或非对象记录返回 `*schema.Error`，源/目标字节均不被修改。迁移本身按原始字节复制，读取方负责惰性升级。
 - **Node ID 与插件作用域 namespace（#700）**：升级前先核对 `node.id` 是否满足规范（ASCII 字母/数字/`._-`，首尾字母数字，无 `..`，≤128 字节）；非法配置在 `--check`/doctor/启动/备份前 fail closed，不会静默清洗成其他节点前缀。省略 `node.id` 使用确定性保留回退 `_auto-<hex>`（不可被显式配置占用）。历史预发布数据若来自旧有损清洗前缀，按格式矩阵中 #700 迁移说明显式核对/迁移记录后再升级，不存在自动 namespace 重写。
