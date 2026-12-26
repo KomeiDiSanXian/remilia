@@ -2704,9 +2704,7 @@ func (c *Config) AccountDLQDirPath(ac AccountConfig) string {
 // DefaultDataPath 返回 v2 默认数据根目录 data/v2 下的路径（#761）。
 // 与 v1 曾使用的 data/ 目录隔离，避免省略可选路径时混用旧数据。
 func DefaultDataPath(parts ...string) string {
-	all := make([]string, 0, 2+len(parts))
-	all = append(all, "data", "v2")
-	all = append(all, parts...)
+	all := append([]string{"data", "v2"}, parts...)
 	return filepath.Join(all...)
 }
 
