@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KomeiDiSanXian/remilia/v2/clock"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
@@ -103,7 +104,11 @@ func TestSchedulerAccountFailoverFencesStaleOwner(t *testing.T) {
 			LeaseTTL:       time.Minute,
 			RenewInterval:  5 * time.Millisecond,
 			SelfFenceGrace: 0,
-			NewRuntime:     factory,
+			// #770：Manager 与 controllableLease 使用同一时间基线；否则慢 runner
+			// 先完成一次成功续约会把 Expires 写成真实时钟，partition+advance 后
+			// 需要等待真实 1 分钟才 self-fence，导致测试偶发超时。
+			Primitives: clock.Source{Clock: clock.Func(base.nowTime)},
+			NewRuntime: factory,
 		})
 		if err != nil {
 			t.Fatalf("NewAccountManager(%s): %v", node, err)
