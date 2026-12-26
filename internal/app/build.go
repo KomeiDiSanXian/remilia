@@ -194,12 +194,15 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 		}
 		cleanups.Push("state", closeState)
 	}
-	st = state.Scoped(st, account.Key())
 	fence := runtime.NewLeaseFence()
 	// 独立构建（未经过 AccountManager）的 runtime 由本地实例持有所属权；
 	// AccountManager 在 Start 前会以真实 lease owner/epoch 覆盖（#431）。
-	// QoS 持久化（#630）与 scheduler ownership（#431）共享同一 fence。
+	// QoS 持久化（#630）、scheduler ownership（#431）与账号状态写入共享同一 fence（#731）。
 	fence.SetLease("local", 0)
+	st = state.Scoped(st, account.Key())
+	// #731：插件/FSM/scheduler/connector 的账号状态写入必须经过 lease fencing；
+	// 自围栏或旧 epoch 的迟到写入返回 state.ErrNotOwned。
+	st = state.Fenced(st, fence)
 	var quota *qos.Limiter
 	if cfg.QoS.FairEnabled() && settings.QuotaEnabled() {
 		var err error

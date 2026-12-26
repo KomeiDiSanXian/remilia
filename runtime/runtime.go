@@ -1504,6 +1504,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	r.observeQueueAge(item.delivery)
 	dispatchEpoch := r.epoch.Load()
 	ctx = withDispatchEpoch(ctx, dispatchEpoch)
+	ctx = state.WithEpoch(ctx, dispatchEpoch)
 	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
@@ -1688,6 +1689,7 @@ func (r *Runtime) wrapHandler() Handler {
 		if !r.ownershipHeldFor(epoch) {
 			return ErrNotActive
 		}
+		ctx = state.WithEpoch(ctx, epoch)
 		// #633：把 handler 上下文链接到 ownershipCtx；lease loss 自围栏时立即取消。
 		handlerCtx, cancel := context.WithCancel(ctx)
 		r.ownMu.RLock()

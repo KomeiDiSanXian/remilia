@@ -104,14 +104,14 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 ## 4. HA、租约与 drain/placement
 
 - 每个账号一把 lease；key 形如 `account/{tenant}/{platform}/{account}`。
-- `epoch` 随接管单调递增，注入 `Effect` 与 dedup claim；旧 owner 的续租失败后 self-fence，停止发送。Redis outbox 额外维护账号级持久 epoch 水位 key `{a:...}:ob:epoch`（无 TTL，只增不减），enqueue/requeue/claim/renew/finish/重试/dead-letter 均拒绝低于水位的旧 epoch，TURN 释放或 TTL 过期不会解除 fencing；旧 keyspace 首次 claim/enqueue 自动初始化水位。
+- `epoch` 随接管单调递增，注入 `Effect` 与 dedup claim；旧 owner 的续租失败后 self-fence，停止发送。Redis outbox 额外维护账号级持久 epoch 水位 key `{a:...}:ob:epoch`（无 TTL，只增不减），enqueue/requeue/claim/renew/finish/重试/dead-letter 均拒绝低于水位的旧 epoch，TURN 释放或 TTL 过期不会解除 fencing；旧 keyspace 首次 claim/enqueue 自动初始化水位。账号共享状态经 `state.Fenced` 绑定同一 `LeaseFence` 与 dispatch epoch：自围栏/失租后 `Put/CAS/CASWithTTL/Delete/DeleteIf` 返回 `state.ErrNotOwned`，旧 dispatch epoch 在新 epoch 下也不能写入（#731）。
 - `AccountManager` 负责续租、reconcile、接管、placement 过滤与 drain；`Runtime` 只在持有 lease 时 Activate。`plugin.NewLeader` 与 `runtime.NewAccountManager` 使用同一租约时序不变量：生效后 `TTL > 0`、`0 < RenewInterval < TTL`、`RetryInterval > 0`；零值按文档取默认（TTL 30s、Renew TTL/3、Retry 2s，极小 TTL 默认续约取 1ns 下限后仍需小于 TTL），负值/`RenewInterval >= TTL` 在构造时拒绝，避免租约在续约前过期造成 split leadership（#680）。
 - 计划内 handover 先 drain：停 intake → 排空 dispatch/chat → 等待 spool pending 归零 → 等待 outbox idle → 带 `lease.Reason="drained"` 立即 Release（不 wait TTL）→ 停止资源；接任者下一次 Acquire 递增 epoch。crash takeover 仍是 `lease.ttl + reconcile`。放置策略 `placement.*`（node_labels/capacity/accounts/affinity/anti_affinity）在启动/接管前过滤账号。
 - 多节点必须使用严格 lease（etcd/k8s）+ Redis spool/outbox；`mode: node` 使用 Redis lease 需显式 `allow_unsafe_redis` 并接受 failover 窗口风险。`--check`/启动/doctor 默认拒绝 `mode: node` + file outbox（`ha.outbox.allow_unsafe_file` 显式 unsafe opt-in 才放行并告警），并拒绝规范化后的重复监听地址以及重叠/嵌套的 per-account `spool_dir`/`outbox_dir`/`state_dir`（`ha.allow_unsafe_shared_dirs` 显式 unsafe opt-in 才放行并告警）；正常不同地址/目录与 `pprof.listen == admin.listen` 复用不受影响。
 
 ## 5. 状态与身份
 
-- `state.Store`：`Get/Put/CAS/Delete/List`，按 `namespace/key` 隔离，支持 TTL/CAS；`state.Scoped` 做账号/租户 namespace 隔离。
+- `state.Store`：`Get/Put/CAS/Delete/List`，按 `namespace/key` 隔离，支持 TTL/CAS；`state.Scoped` 做账号/租户 namespace 隔离；`state.Fenced` 组合 lease ownership/epoch fencing 且保留 `TTLCAS`/`CondDelete` 能力声明。
 - 单机推荐 `sqlite`；小状态可用 `file`（写放大，`state.max_entries` 限制单 namespace）；HA 用 `redis`（node 模式强制 Redis）。FSM 会话、scheduler/job（`scheduler`/`jobs` namespace，版本化 JSON 记录、CAS claim 与 epoch fencing，历史/claim/作业数量有界，#431）、permission/ACL、interaction token、插件状态、AI 知识库、auditlog/messagelog 元数据都走 state 或专用持久化。
 - `identity`：默认按账号 + 平台 UID 识别。启用 `identity.enabled` 后使用租户级 `Graph`（`User` + `Link`，CAS 写、唯一反向索引）；`/link` 关联码仅在私聊签发/兑换、单次使用、带 TTL，`bind` 是唯一显式合并入口，`erase` 撤销未使用关联码；permission/moderation 通过租户共享存储按主体 ID 共享角色/警告，permission 共享主体写入使用权威读改写 + CAS 重试且角色来源优先级为 config > shared > local（#686/#687），unlink 不删除平台本地状态；`ResolveUser` 供上层按主体解析。
 
