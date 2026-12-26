@@ -446,7 +446,7 @@ func TestDrainHandoverFileLease(t *testing.T) {
 	}
 	defer leasesB.Close()
 
-	sp := spool.NewMemory()
+	sp := &drainCommitSignalSpool736{Memory: spool.NewMemory(), commits: make(chan transport.Receipt, 16)}
 	rec := &effectRecorder{}
 	sourceA := mock.NewSource(account)
 	leasesARecord := &releaseReasonLease{Assigner: leasesA}
@@ -499,6 +499,20 @@ func TestDrainHandoverFileLease(t *testing.T) {
 	if keys["eff-pending-after-drain"] != 1 {
 		t.Fatalf("B did not replay pending spool: %v", keys)
 	}
+	// effect 发送可能早于 handler 的 spool.Commit；等待 pending-after-drain 的
+	// commit 信号再断言 pending=0，避免异步提交窗口造成抖动。
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case receipt := <-sp.commits:
+			if receipt == "pending-after-drain" {
+				goto committed
+			}
+		case <-deadline:
+			t.Fatalf("pending-after-drain was not committed, pending=%d", sp.Stats().Pending)
+		}
+	}
+committed:
 	for _, e := range rec.snapshot() {
 		if e.DedupKey == "eff-pending-after-drain" && e.Epoch < 2 {
 			t.Fatalf("successor effect epoch = %d, want >= 2", e.Epoch)
@@ -510,6 +524,21 @@ func TestDrainHandoverFileLease(t *testing.T) {
 	if err := mgrB.Stop(ctx); err != nil {
 		t.Fatalf("Stop B: %v", err)
 	}
+}
+
+// drainCommitSignalSpool736 在每次 spool.Commit 成功后发送 receipt，用于确定性等待
+// 异步 handler 提交完成（避免用 effects 发送时间推断 spool pending）。
+type drainCommitSignalSpool736 struct {
+	*spool.Memory
+	commits chan transport.Receipt
+}
+
+func (s *drainCommitSignalSpool736) Commit(ctx context.Context, receipt transport.Receipt) error {
+	if err := s.Memory.Commit(ctx, receipt); err != nil {
+		return err
+	}
+	s.commits <- receipt
+	return nil
 }
 
 // appendSignalSpool 在共享 Memory 的第 target 次 append 完成后关闭 ch，

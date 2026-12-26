@@ -178,7 +178,7 @@ func (o managedSchedulerOwnership) Owned() bool {
 	if !o.fence.Owned() {
 		return false
 	}
-	return !(o.fence.Owner() == "local" && o.fence.Epoch() == 0)
+	return o.fence.Owner() != "local" || o.fence.Epoch() != 0
 }
 
 func (o managedSchedulerOwnership) Owner() string {
