@@ -11,7 +11,7 @@
 | 发布线 | tag | 工作流 | 产物 | `latest` |
 |---|---|---|---|---|
 | Framework | `v2.x.y`、`v2.x.y-beta.N`、`v2.x.y-rc.N` | `release-framework.yml` | 仅 GitHub Release 说明；**不构建二进制/镜像** | 永不更新 |
-| Distribution | `remilia-v2.x.y`、`remilia-v2.x.y-beta.N`、`remilia-v2.x.y-rc.N` | `release-distribution.yml` | `remilia`、`remilia-dlq`、`remilia-import` 归档、checksums、GHCR 镜像、attestation | 仅 stable |
+| Distribution | `remilia-v2.x.y`、`remilia-v2.x.y-beta.N`、`remilia-v2.x.y-rc.N` | `release-distribution.yml` | `remilia`、`remilia-dlq`、`remilia-import`、`remilia-replay` 归档、checksums、GHCR 镜像、attestation | 仅 stable |
 | Nightly snapshot | `remilia-v2.x.y-nightly.YYYYMMDD` | `nightly.yml` | 可下载 snapshot（artifact 名即版本名） | 无 Release |
 | Nightly tests | 不发布版本（每天 01:00 UTC 对默认分支运行） | `nightly-tests.yml` | 全量/chaos/fuzz/benchmark 结果与 `nightly-summary.json` artifact（保留 90 天） | 无 Release |
 
@@ -166,13 +166,13 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2_build_info
 `nightly.yml` 每天 00:00 UTC 运行，也可以手动触发。版本显式计算：
 
 ```text
-nightly = remilia-v<latest-stable-framework-tag>-nightly.<UTC YYYYMMDD>
+nightly = remilia-<latest-stable-framework-tag>-nightly.<UTC YYYYMMDD>
 ```
 
 - base 取最新的 stable `v2.x.y` tag；还没有 stable framework tag 时才读取 `version.json.framework` 兜底。
 - 绝不从 `v1.*` tag 或 `git describe` 推导，也不会生成 `v1.*` 版本。
 - snapshot 不构建镜像、不创建 GitHub Release；artifact 名就是版本名，例如
-  `remilia-v2.0.0-nightly.20261213`，内含 `dist/nightly-version.txt`。
+  `remilia-v2.0.0-nightly.20261227`，内含 `dist/nightly-version.txt`。
 
 ### 7.1 夜间测试（nightly-tests.yml）
 

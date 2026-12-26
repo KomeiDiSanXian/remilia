@@ -53,7 +53,7 @@ func parseBackupRestoreArgs(args []string, stderr io.Writer) (backupRestoreOptio
 	fs.BoolVar(&opts.RemapNodeScope, "remap-node-scope", false, "rewrite @node/<archive-node-id>/ plugin-scope namespaces to @node/<config-node-id>/")
 	fs.StringVar(&opts.AuditPath, "audit-path", "", "audit log path override for overwrite (default admin.audit_path or data/admin-audit.jsonl)")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: remilia backup restore --archive <archive> [--config path] [--account tenant/platform/account] [--dry-run] [--overwrite] [--offline | --lease-protected] [--remap-node-scope]")
+		fmt.Fprintln(stderr, "usage: remilia backup restore --archive <archive> [--config path] [--account tenant/platform/account] [--dry-run] [--overwrite] [--offline | --lease-protected] [--remap-node-scope] [--audit-path path]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
