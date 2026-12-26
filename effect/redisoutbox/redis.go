@@ -315,6 +315,12 @@ func (o *Outbox) Start(ctx context.Context) error {
 		o.stateMu.Unlock()
 		return effect.ErrOutboxClosed
 	}
+	// #757：start 前先把持久 epoch 水位提升到 max(watermark, current epoch)，
+	// 使新 owner 尚未 Enqueue/claim 时旧 epoch 的 renew/finish 也立即被 fence。
+	if _, err := raiseEpochScript.Run(ctx, o.client, []string{o.epochKey()}, o.epoch.Load()).Int64(); err != nil {
+		o.stateMu.Unlock()
+		return fmt.Errorf("redisoutbox: raise epoch watermark: %w", err)
+	}
 	if !o.started.CompareAndSwap(false, true) {
 		o.stateMu.Unlock()
 		return ErrAlreadyStarted
