@@ -31,6 +31,20 @@ type AccountAdmin struct {
 	Host      *plugin.Host
 	FSM       *fsm.Manager
 	Scheduler *scheduler.Scheduler
+	// active 是可选运行态判定；nil 表示始终可用（直接构造的测试/嵌入句柄）。
+	active func() bool
+}
+
+// SetActivePredicate 设置该账号句柄是否处于可管理状态（active/owned）。
+func (h *AccountAdmin) SetActivePredicate(fn func() bool) {
+	if h == nil {
+		return
+	}
+	h.active = fn
+}
+
+func (h *AccountAdmin) available() bool {
+	return h != nil && (h.active == nil || h.active())
 }
 
 // NewAdmin 创建空的账号管理注册表。
@@ -82,7 +96,10 @@ func (a *Admin) Handle(account identity.AccountRef) (*AccountAdmin, bool) {
 	a.mu.RLock()
 	handle, ok := a.accounts[account.Key()]
 	a.mu.RUnlock()
-	return handle, ok
+	if !ok || !handle.available() {
+		return nil, false
+	}
+	return handle, true
 }
 
 // Plugins 实现 control.Config.Plugins。
@@ -141,7 +158,13 @@ func (a *Admin) JobHistory(ctx context.Context, ref control.JobRef, limit int) (
 
 // PluginAction 执行插件 reload/enable/disable 并返回操作后的状态。
 func (h *AccountAdmin) PluginAction(ctx context.Context, action control.PluginAction, name string) (control.PluginState, error) {
-	if h == nil || h.Host == nil {
+	if h == nil {
+		return control.PluginState{}, control.Internalf("plugin host is not available")
+	}
+	if !h.available() {
+		return control.PluginState{}, control.NotFoundf("account %s is not active on this node", h.Account.Key())
+	}
+	if h.Host == nil {
 		return control.PluginState{}, control.Internalf("plugin host is not available")
 	}
 	manifest, ok := h.manifest(name)
@@ -178,6 +201,9 @@ func (h *AccountAdmin) PluginAction(ctx context.Context, action control.PluginAc
 func (h *AccountAdmin) CancelFSM(ctx context.Context, ref control.FSMRef) error {
 	if h == nil || h.FSM == nil {
 		return control.Internalf("fsm manager is not available")
+	}
+	if !h.available() {
+		return control.NotFoundf("account %s is not active on this node", h.Account.Key())
 	}
 	canceled, err := h.FSM.Cancel(ctx, ref.Machine, ref.Chat, ref.User)
 	if err != nil {
@@ -218,6 +244,9 @@ func (h *AccountAdmin) jobManager() *job.Manager {
 func (h *AccountAdmin) JobAction(ctx context.Context, name string, action control.JobAction) (control.JobState, error) {
 	if h == nil {
 		return control.JobState{}, control.Internalf("account admin is not available")
+	}
+	if !h.available() {
+		return control.JobState{}, control.NotFoundf("account %s is not active on this node", h.Account.Key())
 	}
 	if mgr := h.jobManager(); mgr != nil {
 		if _, ok := mgr.Status(name); ok {
@@ -286,6 +315,9 @@ func (h *AccountAdmin) Jobs(_ context.Context, _ identity.AccountRef) ([]control
 	if h == nil {
 		return nil, control.Internalf("account admin is not available")
 	}
+	if !h.available() {
+		return nil, control.NotFoundf("account %s is not active on this node", h.Account.Key())
+	}
 	seen := make(map[string]bool)
 	out := make([]control.JobState, 0)
 	if mgr := h.jobManager(); mgr != nil {
@@ -312,6 +344,9 @@ func (h *AccountAdmin) JobStatus(_ context.Context, ref control.JobRef) (control
 	if h == nil {
 		return control.JobState{}, control.Internalf("account admin is not available")
 	}
+	if !h.available() {
+		return control.JobState{}, control.NotFoundf("account %s is not active on this node", h.Account.Key())
+	}
 	if mgr := h.jobManager(); mgr != nil {
 		if st, ok := mgr.Status(ref.Job); ok {
 			return managerJobState(st), nil
@@ -335,6 +370,9 @@ func (h *AccountAdmin) JobHistory(_ context.Context, ref control.JobRef, limit i
 	}
 	if h == nil {
 		return nil, control.Internalf("account admin is not available")
+	}
+	if !h.available() {
+		return nil, control.NotFoundf("account %s is not active on this node", h.Account.Key())
 	}
 	if mgr := h.jobManager(); mgr != nil {
 		if _, ok := mgr.Status(ref.Job); ok {
@@ -374,7 +412,9 @@ func (a *Admin) JobsAll(ctx context.Context) ([]control.JobListEntry, error) {
 	a.mu.RLock()
 	handles := make([]*AccountAdmin, 0, len(a.accounts))
 	for _, h := range a.accounts {
-		handles = append(handles, h)
+		if h.available() {
+			handles = append(handles, h)
+		}
 	}
 	a.mu.RUnlock()
 	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
@@ -404,7 +444,9 @@ func (a *Admin) FSMList(ctx context.Context) ([]control.FSMSessionEntry, error) 
 	a.mu.RLock()
 	handles := make([]*AccountAdmin, 0, len(a.accounts))
 	for _, h := range a.accounts {
-		handles = append(handles, h)
+		if h.available() {
+			handles = append(handles, h)
+		}
 	}
 	a.mu.RUnlock()
 	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
@@ -442,7 +484,9 @@ func (a *Admin) PluginInventory() []control.PluginInventoryEntry {
 	a.mu.RLock()
 	handles := make([]*AccountAdmin, 0, len(a.accounts))
 	for _, h := range a.accounts {
-		handles = append(handles, h)
+		if h.available() {
+			handles = append(handles, h)
+		}
 	}
 	a.mu.RUnlock()
 	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
@@ -474,7 +518,9 @@ func (a *Admin) JobMetrics() []control.JobMetric {
 	a.mu.RLock()
 	handles := make([]*AccountAdmin, 0, len(a.accounts))
 	for _, h := range a.accounts {
-		handles = append(handles, h)
+		if h.available() {
+			handles = append(handles, h)
+		}
 	}
 	a.mu.RUnlock()
 	sort.Slice(handles, func(i, j int) bool { return handles[i].Account.Key() < handles[j].Account.Key() })
