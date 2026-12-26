@@ -67,12 +67,18 @@ func snapshotPluginScopeState(ctx context.Context, cfg *app.Config, spec app.Plu
 	return entries, nil
 }
 
-func buildRestorePluginScopePlan(archive *backup.Archive, include bool) ([]state.Entry, bool, error) {
+// buildRestorePluginScopePlan 校验备份中的 node/cluster 插件作用域记录并生成恢复条目。
+//
+// #754：@node/<archive-id>/... 必须与目标 cfg.Node.ID 一致；不匹配时默认拒绝，
+// 只有显式 remapNodeScope 才重写到目标 node 前缀（@cluster/ 不变）。多个不同
+// archive node id 视为歧义并拒绝。
+func buildRestorePluginScopePlan(archive *backup.Archive, include bool, targetNodeID string, remapNodeScope bool) ([]state.Entry, bool, error) {
 	if archive == nil {
 		return nil, false, fmt.Errorf("%w: archive is nil", backup.ErrCorrupt)
 	}
 	var entries []state.Entry
 	have := false
+	nodeIDs := map[string]struct{}{}
 	for _, dc := range archive.Components {
 		comp := dc.Component
 		if comp.Kind != backup.KindPluginScope {
@@ -93,10 +99,67 @@ func buildRestorePluginScopePlan(archive *backup.Archive, include bool) ([]state
 				return nil, false, fmt.Errorf("%w: plugin-scope record namespace %q is outside @node/<id>/ or @cluster/ scope",
 					backup.ErrScopeViolation, rec.Namespace)
 			}
+			if id, ok := pluginScopeNodeID(rec.Namespace); ok {
+				nodeIDs[id] = struct{}{}
+			}
 			entries = append(entries, stateEntryFromBackup(rec))
 		}
 	}
-	return entries, have, nil
+	if !have || len(nodeIDs) == 0 {
+		return entries, have, nil
+	}
+	if len(nodeIDs) > 1 {
+		ids := make([]string, 0, len(nodeIDs))
+		for id := range nodeIDs {
+			ids = append(ids, id)
+		}
+		// map iteration order does not matter for rejection, but sort for deterministic test errors.
+		for i := 0; i < len(ids); i++ {
+			for j := i + 1; j < len(ids); j++ {
+				if ids[j] < ids[i] {
+					ids[i], ids[j] = ids[j], ids[i]
+				}
+			}
+		}
+		return nil, false, fmt.Errorf("%w: plugin-scope archive contains multiple node scopes %v; refusing ambiguous restore",
+			backup.ErrScopeViolation, ids)
+	}
+	var archiveNodeID string
+	for id := range nodeIDs {
+		archiveNodeID = id
+	}
+	target := strings.TrimSpace(targetNodeID)
+	if target == "" {
+		return nil, false, fmt.Errorf("%w: config node.id is empty; cannot verify plugin-scope archive node %q",
+			backup.ErrScopeViolation, archiveNodeID)
+	}
+	if archiveNodeID == target {
+		return entries, true, nil
+	}
+	if !remapNodeScope {
+		return nil, false, fmt.Errorf("%w: plugin-scope archive belongs to node %q but config node.id is %q; pass --remap-node-scope to rewrite @node/%s/ to @node/%s/",
+			backup.ErrScopeViolation, archiveNodeID, target, archiveNodeID, target)
+	}
+	fromPrefix := "@node/" + archiveNodeID + "/"
+	toPrefix := "@node/" + target + "/"
+	for i := range entries {
+		if after, ok := strings.CutPrefix(entries[i].Namespace, fromPrefix); ok {
+			entries[i].Namespace = toPrefix + after
+		}
+	}
+	return entries, true, nil
+}
+
+func pluginScopeNodeID(namespace string) (string, bool) {
+	if !strings.HasPrefix(namespace, "@node/") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(namespace, "@node/")
+	id, _, ok := strings.Cut(rest, "/")
+	if !ok || id == "" || strings.Contains(id, "..") {
+		return "", false
+	}
+	return id, true
 }
 
 // snapshotPluginScopeTarget 只读检查当前配置后端的目标 plugin-scope 存储；

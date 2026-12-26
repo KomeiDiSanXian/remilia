@@ -25,6 +25,7 @@ type cliTestAccount struct {
 }
 
 type cliTestConfigOptions struct {
+	NodeID            string
 	Accounts          []cliTestAccount
 	StateBackend      string
 	StateDir          string
@@ -58,9 +59,12 @@ func writeCLIBackupConfig(t *testing.T, root string, opts cliTestConfigOptions) 
 	if opts.LeaseBackend == "" {
 		opts.LeaseBackend = "memory"
 	}
+	if opts.NodeID == "" {
+		opts.NodeID = "cli-test-node"
+	}
 	var b strings.Builder
 	b.WriteString("version: 1\n")
-	b.WriteString("node: {id: cli-test-node}\n")
+	b.WriteString("node: {id: " + opts.NodeID + "}\n")
 	b.WriteString("logging: {level: error, format: text}\n")
 	b.WriteString("accounts:\n")
 	for i, ac := range opts.Accounts {
