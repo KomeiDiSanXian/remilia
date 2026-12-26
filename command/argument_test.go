@@ -102,6 +102,65 @@ func TestBindOptionalZeroValues(t *testing.T) {
 	}
 }
 
+// TestBindOptionalZeroRespectsMinMax 回归 #722：省略的可选参数缺省零值
+// 同样必须满足数值 Min/Max，满足时保持原有零值绑定行为。
+func TestBindOptionalZeroRespectsMinMax(t *testing.T) {
+	t.Run("rejects out of range zero", func(t *testing.T) {
+		cases := []struct {
+			name string
+			arg  Argument
+		}{
+			{name: "text min", arg: Argument{Name: "x", Min: new(float64(1))}},
+			{name: "int min", arg: Argument{Name: "x", Type: ArgInt, Min: new(float64(1))}},
+			{name: "float max", arg: Argument{Name: "x", Type: ArgFloat, Max: new(float64(-1))}},
+			{name: "duration min", arg: Argument{Name: "x", Type: ArgDuration, Min: new(float64(1))}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				def := Definition{Name: "opt", Arguments: []Argument{tc.arg}}
+				bound, err := def.Bind(Invocation{Name: "opt"})
+				if err == nil {
+					t.Fatalf("Bind accepted out-of-range optional zero: %+v", bound)
+				}
+				if bound.Validated() {
+					t.Fatal("failed Bind must not be marked validated")
+				}
+			})
+		}
+	})
+
+	t.Run("accepts in range zero", func(t *testing.T) {
+		def := Definition{
+			Name: "opt",
+			Arguments: []Argument{
+				{Name: "text", Min: new(float64(0))},
+				{Name: "int", Type: ArgInt, Min: new(float64(0)), Max: new(float64(1))},
+				{Name: "float", Type: ArgFloat, Min: new(float64(-1)), Max: new(float64(0))},
+				{Name: "duration", Type: ArgDuration, Min: new(float64(0))},
+			},
+		}
+		bound, err := def.Bind(Invocation{Name: "opt"})
+		if err != nil {
+			t.Fatalf("Bind in-range optional zero: %v", err)
+		}
+		if !bound.Validated() || bound.Len() != 4 {
+			t.Fatalf("bound = %+v, want validated with 4 zero values", bound)
+		}
+		if s, _ := bound.String("text"); s != "" {
+			t.Fatalf("text zero = %q", s)
+		}
+		if n, _ := bound.Int("int"); n != 0 {
+			t.Fatalf("int zero = %d", n)
+		}
+		if f, _ := bound.Float("float"); f != 0 {
+			t.Fatalf("float zero = %v", f)
+		}
+		if d, _ := bound.Duration("duration"); d != 0 {
+			t.Fatalf("duration zero = %v", d)
+		}
+	})
+}
+
 func TestBindErrors(t *testing.T) {
 	intDef := Definition{
 		Name:      "timer",

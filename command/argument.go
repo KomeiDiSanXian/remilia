@@ -207,11 +207,16 @@ func (d Definition) Bind(inv Invocation) (Bound, error) {
 			}
 			b.values = append(b.values, v)
 		default:
+			zero := zeroValue(arg.effectiveType())
+			// 回归 #722：缺省可选参数同样必须满足数值上下界，否则 Bound 会携带越界零值。
+			if err := arg.checkNumericBounds(zero); err != nil {
+				return Bound{}, err
+			}
 			b.values = append(b.values, Value{
 				Name:  arg.Name,
 				Type:  arg.effectiveType(),
 				Raw:   "",
-				Value: zeroValue(arg.effectiveType()),
+				Value: zero,
 			})
 		}
 		b.byName[arg.Name] = i
@@ -250,6 +255,11 @@ func (a Argument) checkValue(raw string, value any) error {
 			return fmt.Errorf("参数 <%s> 的值 %q 不符合格式 %s", a.Name, raw, a.Pattern)
 		}
 	}
+	return a.checkNumericBounds(value)
+}
+
+// checkNumericBounds 校验数值/长度边界；非数值类型直接通过。
+func (a Argument) checkNumericBounds(value any) error {
 	num, ok := a.numericValue(value)
 	if !ok {
 		return nil

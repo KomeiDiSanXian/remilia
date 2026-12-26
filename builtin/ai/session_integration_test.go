@@ -507,12 +507,17 @@ func (p *controlProvider) enter(ctx context.Context, req coreai.Request, fn func
 		p.active--
 		p.mu.Unlock()
 	}()
-	signalNonBlocking(p.chans(p.started, key))
 	if p.streamPartial && fn != nil {
 		if err := fn(coreai.Delta{Content: "partial"}); err != nil {
+			if ctx.Err() != nil {
+				signalNonBlocking(p.chans(p.cancelled, key))
+			}
 			return coreai.Response{}, err
 		}
 	}
+	// 回归 #725：先发送 partial 再发出 started 信号，避免 /ai stop 在回调检查 ctx
+	// 之前取消而导致 cancelledFor 漏发、测试误报超时。
+	signalNonBlocking(p.chans(p.started, key))
 	select {
 	case <-ctx.Done():
 		signalNonBlocking(p.chans(p.cancelled, key))

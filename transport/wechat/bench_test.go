@@ -72,13 +72,13 @@ func BenchmarkWechatEncode(b *testing.B) {
 			},
 		},
 		{
+			// 回归 #724：被动回复不允许媒体与文本/按钮混用，纯媒体回复才可编码。
 			name: "Image",
 			eff: effect.Effect{
 				Action:  effect.ActionSend,
 				ReplyTo: "reply-1",
 				Chat:    event.Chat{ID: "u1", IsDM: true},
 				Message: effect.Message{Segments: []event.Segment{
-					{Type: event.SegmentText, Text: "caption"},
 					{Type: event.SegmentImage, URL: "https://example.com/a.png", Name: "a.png", MIME: "image/png"},
 				}},
 			},

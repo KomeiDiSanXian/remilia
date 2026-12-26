@@ -43,6 +43,8 @@ func FuzzEventWireUnmarshal(f *testing.F) {
 	} {
 		f.Add(seed)
 	}
+	// 回归 #723：显式空数组/空对象解码出的非 nil 空集合在 omitempty 往返后变 nil。
+	f.Add([]byte(`{"schema":1,"id":"empty-arrays","dedup_key":"k","tenant":"t","platform":"p","account":"a","kind":"notice","occurred_at":"2026-01-02T03:04:05Z","received_at":"2026-01-02T03:04:05Z","chat":{"id":"c"},"sender":{"id":"u"},"segments":[],"caps":{"mentions":[]},"refs":{}}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 64<<10 {
 			return
@@ -75,24 +77,49 @@ func FuzzEventWireUnmarshal(f *testing.F) {
 		if err != nil {
 			t.Fatalf("round-trip Unmarshal: %v\n%s", err, encoded)
 		}
-		if round.Schema != ev.Schema ||
-			round.ID != ev.ID ||
-			round.DedupKey != ev.DedupKey ||
-			round.NativeID != ev.NativeID ||
-			round.Tenant != ev.Tenant ||
-			round.Platform != ev.Platform ||
-			round.Account != ev.Account ||
-			round.Kind != ev.Kind ||
-			round.Seq != ev.Seq ||
-			!round.OccurredAt.Equal(ev.OccurredAt) ||
-			!round.ReceivedAt.Equal(ev.ReceivedAt) ||
-			!reflect.DeepEqual(round.Chat, ev.Chat) ||
-			!reflect.DeepEqual(round.Sender, ev.Sender) ||
-			!reflect.DeepEqual(round.Segments, ev.Segments) ||
-			!reflect.DeepEqual(round.Caps, ev.Caps) {
-			t.Fatalf("wire round-trip mismatch:\n got=%+v\nwant=%+v", round, ev)
+		got := canonicalEventForRoundTrip(round)
+		want := canonicalEventForRoundTrip(ev)
+		if got.Schema != want.Schema ||
+			got.ID != want.ID ||
+			got.DedupKey != want.DedupKey ||
+			got.NativeID != want.NativeID ||
+			got.Tenant != want.Tenant ||
+			got.Platform != want.Platform ||
+			got.Account != want.Account ||
+			got.Kind != want.Kind ||
+			got.Seq != want.Seq ||
+			!got.OccurredAt.Equal(want.OccurredAt) ||
+			!got.ReceivedAt.Equal(want.ReceivedAt) ||
+			!reflect.DeepEqual(got.Chat, want.Chat) ||
+			!reflect.DeepEqual(got.Sender, want.Sender) ||
+			!reflect.DeepEqual(got.Segments, want.Segments) ||
+			!reflect.DeepEqual(got.Caps, want.Caps) {
+			t.Fatalf("wire round-trip mismatch:\n got=%+v\nwant=%+v", got, want)
 		}
 	})
+}
+
+// canonicalEventForRoundTrip 把空切片/空 map 归一化为 nil（回归 #723）。
+// JSON 无法区分缺省与 []/{}，Marshal 的 omitempty 会省略空集合；往返比较应忽略这种表示差异。
+func canonicalEventForRoundTrip(e Event) Event {
+	if len(e.Segments) == 0 {
+		e.Segments = nil
+	} else {
+		segments := append([]Segment(nil), e.Segments...)
+		for i := range segments {
+			if len(segments[i].Extra) == 0 {
+				segments[i].Extra = nil
+			}
+		}
+		e.Segments = segments
+	}
+	if len(e.Caps.Mentions) == 0 {
+		e.Caps.Mentions = nil
+	}
+	if len(e.Refs) == 0 {
+		e.Refs = nil
+	}
+	return e
 }
 
 func FuzzEventContentAndIdentity(f *testing.F) {

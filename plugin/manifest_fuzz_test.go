@@ -24,6 +24,8 @@ func FuzzManifestJSONValidation(f *testing.F) {
 		[]byte(`{"api_version":"v2","name":"unicode-\u0000","version":"1.0.0","scope":"account","source":"builtin","isolation":"inproc"}`),
 		[]byte(`null`),
 		[]byte(`{`),
+		// 回归 #723：显式空数组解码出的非 nil 空切片在 omitempty 往返后变 nil。
+		[]byte(`{"api_version":"v2","name":"empty-arrays","version":"1.0.0","scope":"node","source":"wasm","isolation":"sandbox","deps":[],"optional_deps":[],"capabilities":[],"state_namespaces":[],"rebuildable_state_namespaces":[]}`),
 	} {
 		f.Add(seed)
 	}
@@ -88,8 +90,30 @@ func FuzzManifestJSONValidation(f *testing.F) {
 		if err := jsonx.Unmarshal(raw1, &round); err != nil {
 			t.Fatalf("round-trip Unmarshal: %v", err)
 		}
-		if !reflect.DeepEqual(m, round) {
-			t.Fatalf("manifest round-trip mismatch:\n got=%+v\nwant=%+v", round, m)
+		// 回归 #723：JSON 空数组与缺省无法区分，omitempty 往返后空切片变 nil。
+		got := canonicalManifestForRoundTrip(round)
+		want := canonicalManifestForRoundTrip(m)
+		if !reflect.DeepEqual(want, got) {
+			t.Fatalf("manifest round-trip mismatch:\n got=%+v\nwant=%+v", got, want)
 		}
 	})
+}
+
+func canonicalManifestForRoundTrip(m Manifest) Manifest {
+	if len(m.Deps) == 0 {
+		m.Deps = nil
+	}
+	if len(m.OptionalDeps) == 0 {
+		m.OptionalDeps = nil
+	}
+	if len(m.Capabilities) == 0 {
+		m.Capabilities = nil
+	}
+	if len(m.StateNamespaces) == 0 {
+		m.StateNamespaces = nil
+	}
+	if len(m.RebuildableStateNamespaces) == 0 {
+		m.RebuildableStateNamespaces = nil
+	}
+	return m
 }
