@@ -701,6 +701,16 @@ func (r *Runtime) ReplyPolicy() effect.ReplyPolicy {
 	return r.cfg.ReplyPolicy
 }
 
+// Active 报告运行时当前是否处于 active 状态（已启动且未停止/未进入 drain）。
+func (r *Runtime) Active() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.started && !r.stopped && r.active
+}
+
 // Ready 报告运行时是否已启动、未停止且入口健康（#267）。
 // 适配器通过 LastError/LastErrorAt 或 GatewayHealthy 暴露的入口故障同样
 // 会使 Ready 为 false，恢复后自动回到 true。

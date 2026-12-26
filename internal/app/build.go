@@ -160,6 +160,39 @@ type RuntimeOptions struct {
 	Outbox effect.Outbox
 	// State 覆盖状态存储；设置后不再按配置构建，且由调用方负责关闭。
 	State state.Store
+	// Managed 表示 runtime 由 AccountManager 管理：真实 lease 设置前的
+	// synthetic local/0 fence 不算 scheduler 所有权，管理员句柄仅在 Active 后可操作（#736）。
+	Managed bool
+}
+
+// managedSchedulerOwnership 把 synthetic local/0（standby Prepare / lease 前）
+// 视为未持有；真实 SetLease(owner, epoch>0) 后透传底层 fence。
+type managedSchedulerOwnership struct {
+	fence *runtime.LeaseFence
+}
+
+func (o managedSchedulerOwnership) Owned() bool {
+	if o.fence == nil {
+		return false
+	}
+	if !o.fence.Owned() {
+		return false
+	}
+	return !(o.fence.Owner() == "local" && o.fence.Epoch() == 0)
+}
+
+func (o managedSchedulerOwnership) Owner() string {
+	if o.fence == nil {
+		return ""
+	}
+	return o.fence.Owner()
+}
+
+func (o managedSchedulerOwnership) Epoch() uint64 {
+	if o.fence == nil {
+		return 0
+	}
+	return o.fence.Epoch()
 }
 
 // BuildRuntime 按节点依赖构造单账号运行时（生产路径）。
@@ -260,11 +293,15 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	eng.SetPrimitives(primitives)
 	fsmMgr := fsm.New(st)
 	fsmMgr.SetClock(primitives.Now)
+	var schedulerOwnership scheduler.Ownership = fence
+	if opts.Managed {
+		schedulerOwnership = managedSchedulerOwnership{fence: fence}
+	}
 	sched := scheduler.New(
 		scheduler.WithPrimitives(primitives),
 		scheduler.WithState(st),
 		scheduler.WithNamespace("scheduler"),
-		scheduler.WithOwnership(fence),
+		scheduler.WithOwnership(schedulerOwnership),
 		scheduler.WithMissedPolicy(schedSettings.MissedPolicy),
 		scheduler.WithMaxBackfill(schedSettings.MaxBackfill),
 		scheduler.WithHistoryLimit(schedSettings.HistoryLimit),
@@ -454,6 +491,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	}
 	if deps.Admin != nil {
 		handle = NewAccountAdmin(account, deps.Registry, host, fsmMgr, sched)
+		if opts.Managed {
+			// #736：standby Prepared 但未 active/未持有 lease 的账号不暴露为可操作。
+			handle.SetActivePredicate(rt.Active)
+		}
 		deps.Admin.Register(handle)
 	}
 	if lazy != nil {

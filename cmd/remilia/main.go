@@ -595,7 +595,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 		if !ok {
 			return nil, fmt.Errorf("account %s not configured", account.Key())
 		}
-		return buildRuntimeWithRedactor(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, sharedAITools, eventRouter)
+		return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, secretRegistry, mediaCache, currentVersionInfo(), identityManager, func() { cancel() }, egressPublisher, nodeAdmin, extensions, sharedAITools, app.RuntimeOptions{Managed: true}, eventRouter)
 	}
 	var placementMu sync.Mutex
 	lastPlacementSkip := make(map[string]string)
@@ -895,6 +895,10 @@ func buildRuntime(ctx context.Context, cfg *Config, ac AccountConfig, registry *
 }
 
 func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
+	return buildRuntimeWithRedactorOptions(ctx, cfg, ac, registry, resolver, logger, bundle, logs, redactor, mediaCache, version, identityManager, shutdown, egress, admin, extensions, sharedAITools, app.RuntimeOptions{}, eventDispatchers...)
+}
+
+func buildRuntimeWithRedactorOptions(ctx context.Context, cfg *Config, ac AccountConfig, registry *plugin.Registry, resolver plugin.Resolver, logger *slog.Logger, bundle *i18n.Bundle, logs *logbuf.Buffer, redactor *secret.Registry, mediaCache *media.Cache, version plugin.VersionInfo, identityManager identity.Manager, shutdown func(), egress app.EgressPublisher, admin *app.Admin, extensions *plugin.ExtensionRegistry, sharedAITools *coreai.ToolHub, opts app.RuntimeOptions, eventDispatchers ...plugin.EventDispatcher) (*runtime.Runtime, error) {
 	var eventDispatcher plugin.EventDispatcher
 	if len(eventDispatchers) > 0 {
 		eventDispatcher = eventDispatchers[0]
@@ -915,7 +919,7 @@ func buildRuntimeWithRedactor(ctx context.Context, cfg *Config, ac AccountConfig
 		Extensions:      extensions,
 		EventDispatcher: eventDispatcher,
 		AITools:         sharedAITools,
-	}, app.RuntimeOptions{})
+	}, opts)
 }
 
 // mediaStatsFunc 把媒体缓存统计适配成 control.Config 的回调；未启用时返回 nil。

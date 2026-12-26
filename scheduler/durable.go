@@ -372,11 +372,7 @@ func (s *Scheduler) loadPersistedJob(name string) (*persistedSchedulerJob, []byt
 }
 
 func (s *Scheduler) newPersistedJobLocked(j *job) persistedSchedulerJob {
-	_, owner, epoch := s.ownedNow()
-	if s.dur != nil && s.dur.ownership != nil {
-		owner = s.dur.ownership.Owner()
-		epoch = s.dur.ownership.Epoch()
-	}
+	owned, owner, epoch := s.ownedNow()
 	rec := persistedSchedulerJob{
 		SchemaVersion:      schedulerSchemaVersion,
 		Name:               j.name,
@@ -401,9 +397,11 @@ func (s *Scheduler) newPersistedJobLocked(j *job) persistedSchedulerJob {
 		History:            append([]RunRecord(nil), j.history...),
 		PendingOccurrences: append([]time.Time(nil), j.pending...),
 		FinalizePending:    j.finalizePending,
-		Owner:              owner,
-		Epoch:              epoch,
 		UpdatedAt:          s.now().UTC(),
+	}
+	if owned {
+		rec.Owner = owner
+		rec.Epoch = epoch
 	}
 	if j.schedule != nil {
 		opts := j.schedule.Options()
