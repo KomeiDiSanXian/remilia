@@ -67,6 +67,9 @@ var (
 	ErrRecordCountMismatch  = errors.New("backup: record count mismatch")
 	ErrTargetNotEmpty       = errors.New("backup: target is not empty")
 	ErrUnsupportedOperation = errors.New("backup: unsupported operation")
+	// ErrIncompatibleFramework 表示归档由比当前二进制更新的 framework 创建，
+	// 读取/恢复会 fail closed 以避免静默写入无法解释的状态（#766）。
+	ErrIncompatibleFramework = errors.New("backup: incompatible framework version")
 )
 
 // ToolInfo 是创建归档时的工具版本信息。

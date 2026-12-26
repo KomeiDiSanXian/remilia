@@ -109,6 +109,10 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 	if err != nil {
 		return err
 	}
+	// #766：较新 framework 归档拒绝恢复（含 --dry-run），且在任何目标写入/租约保护前失败。
+	if err := backup.CheckToolCompatibility(manifest, resolvedFrameworkVersion()); err != nil {
+		return err
+	}
 	selectedKeys, err := selectRestoreAccounts(manifest, cfg, opts.Account)
 	if err != nil {
 		return err
@@ -154,13 +158,18 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 		}
 	}
 	archive, err := backup.DecodeFile(opts.Archive, backup.VerifyOptions{
-		Keyring:         ring,
-		RejectPlaintext: rejectPlaintext,
+		Keyring:                 ring,
+		RejectPlaintext:         rejectPlaintext,
+		CurrentFrameworkVersion: resolvedFrameworkVersion(),
 	})
 	if err != nil {
 		return err
 	}
 	backend := normalizeStateBackend(cfg.State.Backend)
+	if backend == "memory" {
+		// #766：memory 目标不是持久化恢复，明确警告避免误当持久化数据。
+		fmt.Fprintln(stdout, "warning: state.backend=memory is ephemeral; restored records are lost when this process exits; use file/sqlite/redis for durable restore")
+	}
 	plans, mediaFiles, haveMedia, err := buildRestorePlan(archive, cfg, selectedKeys, backend, opts.Account == "")
 	if err != nil {
 		return err

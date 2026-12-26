@@ -58,6 +58,9 @@ type VerifyOptions struct {
 	RejectPlaintext bool
 	// MaxLineBytes 限制单行大小；<=0 使用 DefaultMaxLineBytes。
 	MaxLineBytes int
+	// CurrentFrameworkVersion 是执行读取/恢复的当前 framework 版本（#766）。
+	// 可用于拒绝由更新 framework 创建的归档；为空表示不检查（库调用方兼容）。
+	CurrentFrameworkVersion string
 }
 
 // ComponentReport 是单个组件的校验结果。
@@ -435,6 +438,11 @@ func walkArchive(r io.Reader, opts VerifyOptions, sink archiveSink) (VerifyRepor
 	br := bufio.NewReaderSize(r, 64<<10)
 	man, manifestRaw, err := readManifestFrame(br)
 	if err != nil {
+		return VerifyReport{}, err
+	}
+	// #766：较新 framework 创建的归档 fail closed，避免旧二进制静默接受
+	// 未知 namespace/记录语义；缺省 current 版本时不检查。
+	if err := CheckToolCompatibility(man, opts.CurrentFrameworkVersion); err != nil {
 		return VerifyReport{}, err
 	}
 	report := VerifyReport{

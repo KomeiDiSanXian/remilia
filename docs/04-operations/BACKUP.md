@@ -45,7 +45,7 @@ manifest 主要字段：
 |---|---|
 | `format` / `schema_version` | `remilia.backup` / 当前 `1`；不兼容版本返回 `unsupported manifest version` |
 | `created_at` | UTC 创建时间 |
-| `tool` | distribution/framework/commit 版本信息 |
+| `tool` | distribution/framework/commit 版本信息；`tool.framework_version` 用于恢复兼容性 gate（#766） |
 | `source.backend` / `source.state_format` | 来源状态后端（`memory/file/sqlite/redis`）与状态格式（`state/v1`） |
 | `accounts` | 排序后的账号 key 列表（`tenant/platform/account`） |
 | `components[]` | 组件 id、name、kind（`state`/`media`/`rebuildable`/`plugin-scope`）、account（`plugin-scope` 组件为空，节点级）、payload 格式（`state-jsonl/v1` 或 `media-jsonl/v1`）、记录数、字节数、sha256、默认排除/显式包含标记、组件级加密元数据 |
@@ -157,6 +157,13 @@ no key）。`components` 缺失/多余、截断、篡改、记录数不符、不
 可操作错误。严格策略（启用加密、备份加密开启且 `allow_legacy_plaintext: false`）下，明文归档
 被拒绝（`plaintext not allowed`）。
 
+**framework 版本 gate（#766）**：manifest `tool.framework_version` 与当前 `resolvedFrameworkVersion()`
+都按 semver 比较；归档 framework 高于当前二进制（较新 major/minor/patch 或同核心正式版高于当前
+预发布版）时 `backup verify`、`backup restore`（含 `--dry-run`）与库层 `VerifyReader`/`DecodeReader`
+（传入 `VerifyOptions.CurrentFrameworkVersion`）一律 fail closed 返回 `backup: incompatible framework version`
+并提示升级 remilia 或使用匹配 framework 版本，不写目标。归档 framework 等于/低于当前版本可读取
+（升级后恢复旧归档）；空值、`dev` 或非法 semver 视为未知版本放行以兼容本地/历史归档。
+
 ### 4.3 恢复：`remilia backup restore`
 
 ```bash
@@ -184,7 +191,8 @@ remilia backup restore --config config.v2.yaml --archive backup.rbk \
 
 恢复流程：
 
-1. 读取并校验 manifest/版本；按配置构造 keyring，检查加密/明文策略；确认归档账号与目标配置
+1. 读取并校验 manifest/版本与 framework 兼容性（较新 framework 归档 fail closed，#766）；按配置
+   构造 keyring，检查加密/明文策略；确认归档账号与目标配置
    匹配；在写任何目标前执行租约保护。
 2. 完整解码校验归档（错误 key/损坏/截断/缺失组件/作用域违规——包括 manifest 未列出的
    第三方 namespace——都在写目标前失败，对所有目标后端一致生效）。
@@ -305,8 +313,9 @@ remilia state migrate --config config.v2.yaml \
 - **Redis 事务**：`ReplaceScope` 使用 `MULTI/EXEC`，要求所有键位于同一 Redis 实例/槽位；当前
   键布局未加 hash tag，Redis Cluster 跨槽事务会返回错误且不产生部分写入。
 - **memory 后端**：进程内状态无跨进程持久化；备份/迁移到 memory 只在当前命令生命周期内验
-  证路径，恢复命令写入后即随进程结束；跨进程持久化请用 file/sqlite/redis。memory 租约无法
-  探测其它进程所有权。
+  证路径，恢复命令写入后即随进程结束（`backup restore --dry-run` 与实际 restore 均会输出
+  `warning: state.backend=memory is ephemeral ...` 警告，#766）；跨进程持久化请用 file/sqlite/redis。
+  memory 租约无法探测其它进程所有权。
 - **对象存储媒体**：`media.backend: object` 不进入归档（`--include-media` 明确报错）；对象存储
   备份目标不在 #428 范围。
 - **多账号恢复**：非全局跨账号事务（见第 6 节）。
