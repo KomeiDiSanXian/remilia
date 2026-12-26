@@ -82,6 +82,10 @@ test('CI PR gate keeps full race suite, services, hard fmt failure and coverage 
   assert.match(build, /GOOS=windows GOARCH=amd64 go build/)
   assert.match(ci, /scripts\/workflow-gates\.test\.mjs/)
 
+  const releaseConfig = jobBlock(ci, 'release-config')
+  assert.match(releaseConfig, /scripts\/release-metadata\.test\.mjs/)
+  assert.match(releaseConfig, /node scripts\/check-release-metadata\.mjs/)
+
   const guardrails = jobBlock(ci, 'guardrails')
   assert.match(guardrails, /pr-governance\.test\.mjs/)
   assert.match(guardrails, /issue-closure\.test\.mjs/)

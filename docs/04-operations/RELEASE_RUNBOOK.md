@@ -70,10 +70,14 @@ nightly:      ^remilia-v2\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}$
 5. **本地预检**（可选，但推荐在推 tag 前执行）：
 
    ```bash
+   node scripts/check-release-metadata.mjs
+   make release-metadata-check
    node scripts/check-release-tags.mjs --tag remilia-v2.0.0
    make release-check TAG=remilia-v2.0.0
    node scripts/check-release-ci.mjs --repo KomeiDiSanXian/remilia --tag remilia-v2.0.0 --mode dry-run
    ```
+
+   `check-release-metadata.mjs`（`make release-metadata-check`）不依赖 git tag，可在 PR/合并前校验 `version.json`、CHANGELOG 的 framework/distribution release notes 段落、`.goreleaser.yaml` 四产物/镜像/ldflags、scaffold SDK 版本与 runbook 产物清单；CI `Release config` job 同样执行。
 
 6. **观察工作流**：distribution 为 `validate` → `verify` → `goreleaser` → attestation → `gh release create`；framework 为 `validate` → `verify` → `framework`。
    发布完成后核验版本注入（见第 6 节），并确认 Release notes/summary 中已记录 tagged commit CI run 与 verification workflow/证据 artifact 链接。
