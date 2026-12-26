@@ -149,19 +149,7 @@ func TestBuildRuntimeWebhookQuotaReject533(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for handler (deadlock guard)")
 	}
-	drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
-	res, err := rt.Drain(drainCtx)
-	drainCancel()
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if res.SpoolPending != 0 {
-		t.Fatalf("drain result = %+v, want spool pending 0", res)
-	}
-	if got := rt.SpoolStats(); got.Appended != 1 || got.Committed != 1 || got.Pending != 0 {
-		t.Fatalf("spool stats after first event = %+v, want appended=1 committed=1 pending=0", got)
-	}
-
+	// #759 之后 drain 会关闭直接 append 入口；quota reject 在运行期验证。
 	if status := postQuotaWebhook(t, ctx, url, oneBotPingBody(43)); status != http.StatusServiceUnavailable {
 		t.Fatalf("over-quota request status = %d, want 503", status)
 	}
@@ -177,5 +165,17 @@ func TestBuildRuntimeWebhookQuotaReject533(t *testing.T) {
 	if !status.QuotaEnabled || status.OverQuota != "reject" ||
 		status.Throttled != 1 || status.ThrottledByReason["rate"] != 1 {
 		t.Fatalf("QoS status = %+v, want throttled=1 rate=1", status)
+	}
+	drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
+	res, err := rt.Drain(drainCtx)
+	drainCancel()
+	if err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if res.SpoolPending != 0 {
+		t.Fatalf("drain result = %+v, want spool pending 0", res)
+	}
+	if got := rt.SpoolStats(); got.Appended != 1 || got.Committed != 1 || got.Pending != 0 {
+		t.Fatalf("spool stats after drain = %+v, want appended=1 committed=1 pending=0", got)
 	}
 }

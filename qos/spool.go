@@ -57,7 +57,7 @@ func GuardWithMode(inner spool.Spool, limiter *Limiter, account identity.Account
 	default:
 		mode = OverQuotaReject
 	}
-	if g, ok := inner.(*GuardedSpool); ok && g.limiter == limiter && g.account == account && g.mode == mode {
+	if g := existingGuarded(inner); g != nil && g.limiter == limiter && g.account == account && g.mode == mode {
 		return inner
 	}
 	return &GuardedSpool{
@@ -65,6 +65,19 @@ func GuardWithMode(inner spool.Spool, limiter *Limiter, account identity.Account
 		limiter: limiter,
 		account: account,
 		mode:    mode,
+	}
+}
+
+// existingGuarded 沿 Unwrap 链查找已有 GuardedSpool，使外层包装（如
+// spool.DrainGate）不导致 runtime 重复扣配额（#759）。
+func existingGuarded(inner spool.Spool) *GuardedSpool {
+	switch v := inner.(type) {
+	case *GuardedSpool:
+		return v
+	case interface{ Unwrap() spool.Spool }:
+		return existingGuarded(v.Unwrap())
+	default:
+		return nil
 	}
 }
 
