@@ -197,6 +197,7 @@ nightly = remilia-v<latest-stable-framework-tag>-nightly.<UTC YYYYMMDD>
 | `state-backend-contract` | `./state/...` 契约测试（Memory/File/SQLite/Redis） | `state-summary.json` |
 | `transport-conformance` | `./transport/conformance/...` 与 capability matrix 漂移检查 | `conformance-summary.json` |
 | `recovery-migration` | `./cmd/remilia-import/...`、`./cmd/remilia-replay/...`、`./spool/wal/...`、`./chaos/...` | `recovery-migration-summary.json` |
+| `backup-restore-compat` | `./backup/...`、`./state/migrate/...`、`./compat/...` 与 `./cmd/remilia` 的 backup/restore/migrate/plugin-scope 专项测试（`-race -shuffle=on`） | `backup-restore-compat-summary.json`、`backup-restore-compat-cli-summary.json` |
 | `critical-e2e` | `./internal/app/...`、`./runtime/...`、`./engine/...`、`./control/...` | `critical-e2e-summary.json` |
 | `high-risk` | State/Spool/Effect/Lease/Runtime/Plugin/Transport/AI/Identity/Interaction 高风险包 | `high-risk-summary.json` |
 | `perf-regression` | 全仓 benchmark 基线捕获与机器可读摘要 | `benchmarks.txt`、`benchmark-summary.json` |

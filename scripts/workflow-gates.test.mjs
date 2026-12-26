@@ -8,12 +8,26 @@ import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { RELEASE_CHECKLIST, REQUIRED_CI_JOBS } from './release-evidence-lib.mjs'
+import {
+  BACKUP_RESTORE_COMPAT_PACKAGES,
+  RELEASE_CHECKLIST,
+  REQUIRED_CI_JOBS,
+  validateBackupRestoreCompatCoverage,
+} from './release-evidence-lib.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 function read(path) {
   return readFileSync(resolve(root, path), 'utf8')
+}
+
+function stepBlock(yaml, name) {
+  const marker = `- name: ${name}`
+  const start = yaml.indexOf(marker)
+  assert.notEqual(start, -1, `step ${name} exists`)
+  const rest = yaml.slice(start + marker.length)
+  const next = rest.search(/\n\s+- name:/)
+  return next === -1 ? rest : rest.slice(0, next)
 }
 
 function jobBlock(yaml, jobId) {
@@ -199,6 +213,45 @@ test('release verification workflow executes every required checklist item and u
   assert.match(verify, /run-parity\.mjs/)
   assert.match(verify, /--require-nonempty/)
   assert.match(verify, /cmd\/remilia-import/)
+})
+
+test('release verification workflow runs backup/restore and version compatibility gate (#744)', () => {
+  const verify = read('.github/workflows/release-verify.yml')
+  const step = stepBlock(
+    verify,
+    'Release checklist - backup/restore and version compatibility',
+  )
+  const item = RELEASE_CHECKLIST.find((entry) => entry.id === 'backup-restore-compat')
+  assert.ok(item, 'backup-restore-compat checklist item exists')
+  for (const pkg of BACKUP_RESTORE_COMPAT_PACKAGES) {
+    assert.ok(
+      item.commands.some((command) => command.includes(pkg)),
+      `release evidence checklist includes ${pkg}`,
+    )
+    assert.ok(
+      step.includes(pkg),
+      `release-verify backup/restore step executes ${pkg}`,
+    )
+  }
+  for (const flag of ['-count=1', '-race', '-shuffle=on', '-run']) {
+    assert.ok(step.includes(flag), `release-verify backup/restore step uses ${flag}`)
+  }
+  assert.match(step, /run-go-test\.mjs/)
+  assert.match(step, /check-test-quality\.mjs/)
+  assert.match(step, /--require-services/)
+  assert.match(step, /-run '\^\(TestRemiliaBackup\|TestBackup\|/)
+  assert.match(step, /TestStateMigrate/)
+  assert.match(step, /TestStorageInspectAndDoctorReportPluginScopeFindings/)
+  for (const artifact of item.artifacts) {
+    assert.ok(step.includes(artifact), `release-verify backup/restore step records ${artifact}`)
+  }
+
+  assert.equal(validateBackupRestoreCompatCoverage([step]).ok, true)
+  for (const pkg of BACKUP_RESTORE_COMPAT_PACKAGES) {
+    const broken = validateBackupRestoreCompatCoverage([step.replaceAll(pkg, '')])
+    assert.equal(broken.ok, false)
+    assert.ok(broken.missingPackages.includes(pkg), `removing ${pkg} fails workflow gate`)
+  }
 })
 
 test('coverage policy config keeps project advisory and avoids repo-wide fixed threshold', () => {
