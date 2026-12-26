@@ -301,7 +301,7 @@ func TestRuntimeStopDuringReplayReturnsCleanly764(t *testing.T) {
 		ctx := context.Background()
 		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "replay-stop-764"}
 		src := &closeCountingSource764{blockingConnectSource: newBlockingConnectSource(account, false)}
-		close(src.blockingConnectSource.release)
+		close(src.release)
 		lc := &blockingLifecycle764{}
 		mem := spool.NewMemory()
 		if _, err := mem.Append(ctx, transport.Delivery{Receipt: "pending-r", Raw: transport.RawEvent{Payload: []byte("chat")}}); err != nil {
