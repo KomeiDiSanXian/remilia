@@ -8,6 +8,20 @@ import "github.com/redis/go-redis/v9"
 //   - 仅在账号停用并整体删除该账号 outbox 前缀（含水位键）时才清理。
 //
 // 旧 keyspace 没有水位键时保持兼容：claim 会从现存 TURN 的更高 epoch 初始化水位。
+// raiseEpochScript 在 Start 时原子提升持久 epoch 水位（MAX 语义，无 TTL）。
+// #757：新 owner 仅 Start 尚未 Enqueue/claim 时也必须立即 fence 旧 epoch。
+var raiseEpochScript = redis.NewScript(`
+local rawWater = redis.call('GET', KEYS[1])
+local water = -1
+if rawWater then water = tonumber(rawWater) or -1 end
+local epoch = tonumber(ARGV[1]) or 0
+if epoch > water then
+  redis.call('SET', KEYS[1], epoch)
+  water = epoch
+end
+return water
+`)
+
 var (
 	enqueueScript = redis.NewScript(`
 local rawWater = redis.call('GET', KEYS[6])
