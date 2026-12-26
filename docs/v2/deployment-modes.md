@@ -51,7 +51,7 @@
 
 - **持久化**：推荐 `state.backend: sqlite`（按账号 `state_dir` 存放 `state.db`；每次 Put 更新一行）或 `file`（小状态；每次重写整个 namespace，可用 `state.max_entries` 限制）；`spool.backend: wal` 把入站记录持久化到 `spool_dir` 并保留可选 JSONL 归档；`outbox.backend: file` 持久化未发送效果。`memory` 仅易失调试。
 - **插件**：Account 作用域插件状态通过 `state.Store` 落到账号 `state_dir`；Node/Cluster 作用域使用 `state.dir` 下的 `plugin-scope`/`plugin-scope.db`（需要持久化 state 后端；`--check`/doctor 拒绝不满足条件的配置）。外部 WASM 插件的 `.wasm`/manifest、信任密钥、`plugin.lock` 与安装目录是节点本地文件，需纳入部署与备份。
-- **消息恢复**：正常 SIGINT/SIGTERM 停机在 20s 预算内停止 intake、排空 spool/outbox 并释放租约；异常崩溃后重启会重放 WAL 中未提交记录与 file outbox 中的待发送效果，语义为 at-least-once（可能需要发送侧按 `DedupKey` 去重）。
+- **消息恢复**：正常 SIGINT/SIGTERM 停机在 20s 预算内停止 intake、排空 spool/outbox 并释放租约；异常崩溃后重启会重放 WAL 中未提交记录与 file outbox 中的待发送效果，语义为 at-least-once（可能需要发送侧按 `DedupKey` 去重）。**故障边界（#776）**：handler 执行中途进程崩溃时事件保持 WAL 未提交，重启 replay 重新执行 handler 并最终提交；若 transport 已发送成功但 outbox commit 帧尚未落盘，重启重放未提交 effect 时，已持久化的 `SentStore` mark 会让 `effect.DedupSend` 跳过重复发送并完成 commit；单机默认 `SentStore` 为 memory，进程崩溃丢失 mark 时会再次发送（明确 at-least-once，需要 gateway/`DedupKey` 去重）。这两条边界由 `effect/fileoutbox` 的 `TestSentBeforeOutboxCommitBoundary776` 与 `integration` 的 `TestCrashMidHandlerRecovery776` 自动化验证。
 - **备份/迁移**：`remilia backup create|verify|restore` 覆盖账号 state/FSM/调度/权限/ACL/插件状态与 node/cluster plugin-scope（默认排除本地媒体与 cache，可用显式 flag 包含）；`remilia state migrate` 支持 memory/file/sqlite/redis 之间的跨后端迁移（先 `--dry-run`，停机或 `--lease-protected`）。单机磁盘丢失只能从备份恢复；单机没有跨机自动接管。
 
 ## 3. 分布式部署依赖清单
@@ -160,6 +160,7 @@ go run ./cmd/remilia --config=deploy/v2/ha/node-b.yaml --check
 
 - 单机启动/停机 wiring：`cmd/remilia/integration_399_test.go` 的 `TestRunWithStartupShutdownWiringRealComponents`
 - 单机 WAL/file outbox 重启恢复与回放：`integration/pipeline_test.go` 的 `TestRuntimeWALFileOutboxPipelineRestartAndReplay`
+- 崩溃边界（#776）：`effect/fileoutbox/sent_commit_776_test.go` 的 `TestSentBeforeOutboxCommitBoundary776`（发送成功/commit 未落盘 with persisted/missing SentStore）与 `integration/crash_mid_handler_776_test.go` 的 `TestCrashMidHandlerRecovery776`（handler 阻塞时 kill 子进程后 replay/commit/去重）
 - 文件租约 handoff：`integration/lease_handoff_test.go` 的 `TestAccountManagerFileLeaseHandoffRealStateOutbox`
 - 多节点接管 / Redis outbox failover（env-gated，`REDIS_URL`/`ETCD_ENDPOINTS`）：`chaos/two_node_test.go` 的 `TestTwoNodeTakeoverDeliversPendingEffects`、`internal/app/node_redis_failover_646_test.go` 的 `TestNodeRedisOutboxFailoverDeliversPendingEffect646`
 
