@@ -1407,6 +1407,12 @@ func (r *Runtime) stopStarted(ctx context.Context, sourceCancel, lifetimeCancel,
 
 func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 	defer r.wg.Done()
+	// #741：Drain 会取消 sourceCtx 停止 intake，但已经 Recv 到的一条 delivery
+	// 必须完成 durable Append -> dispatch；显式 Stop 取消 stopCtx 才中止处理。
+	procCtx := r.stopCtx
+	if procCtx == nil {
+		procCtx = ctx
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1431,6 +1437,9 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			return
 		}
 		for _, d := range deliveries {
+			if procCtx.Err() != nil {
+				return
+			}
 			// #241/#533：入口配额统一由 GuardedSpool.Append 在持久化前检查。
 			// wait 模式阻塞到配额恢复（source 停止读取形成反压）；reject 模式
 			// 返回 *qos.QuotaError（errors.Is(ErrQuotaExceeded)）。
@@ -1439,34 +1448,38 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			}
 			// spool.append 覆盖“接收 -> 持久化”阶段；span context 随 dispatchItem
 			// 进入 event.ingest，形成同一条 trace。
-			spanCtx, span := observability.StartSpan(ctx, "spool.append",
+			spanCtx, span := observability.StartSpan(procCtx, "spool.append",
 				attribute.String("event.receipt", string(d.Receipt)),
 				attribute.Int64("event.seq", int64(d.Seq)),
 			)
-			stored, err := r.appendWithSpoolQuotaBackpressure(ctx, spanCtx, d)
+			stored, err := r.appendWithSpoolQuotaBackpressure(procCtx, spanCtx, d)
 			if err != nil {
 				span.RecordError(err)
 				span.SetStatus(codes.Error, "spool append")
 				span.End()
+				if procCtx.Err() != nil {
+					// 显式 Stop 中止处理：直接结束 source（当前 delivery 未 durable 或由上层重投）。
+					return
+				}
 				if ctx.Err() != nil {
-					// 等待配额期间上下文取消：直接结束 source，不对当前 delivery
-					// 执行 Nack-and-continue（#351）。
+					// Drain 已启动且当前 delivery append 失败：intake 结束，不在 drain
+					// 期间执行 Nack-and-continue 继续拉取/处理后续 delivery。
 					return
 				}
 				// reject 模式由 GuardedSpool 返回 *qos.QuotaError；Limiter
 				// 已记录 throttled，这里只上报错误并 Nack。
 				r.report(fmt.Errorf("runtime: spool append: %w", err))
-				_ = src.Nack(ctx, d.Receipt, err)
+				_ = src.Nack(procCtx, d.Receipt, err)
 				continue
 			}
 			span.SetAttributes(attribute.Int64("spool.seq", int64(stored.Seq)))
 			span.End()
-			if err := src.Ack(ctx, d.Receipt); err != nil {
+			if err := src.Ack(procCtx, d.Receipt); err != nil {
 				r.report(fmt.Errorf("runtime: source ack: %w", err))
 			}
 			if d.Cursor != nil {
 				if committer, ok := src.(transport.CursorCommitter); ok {
-					if err := committer.CommitCursor(ctx, *d.Cursor); err != nil {
+					if err := committer.CommitCursor(procCtx, *d.Cursor); err != nil {
 						r.report(fmt.Errorf("runtime: source cursor commit: %w", err))
 					}
 				}
@@ -1475,7 +1488,7 @@ func (r *Runtime) runSource(ctx context.Context, src transport.Source) {
 			d.Seq = stored.Seq
 			d.Pos = stored.Pos
 			select {
-			case <-ctx.Done():
+			case <-procCtx.Done():
 				return
 			case r.dispatch <- dispatchItem{ctx: spanCtx, delivery: d, stored: stored}:
 			}
