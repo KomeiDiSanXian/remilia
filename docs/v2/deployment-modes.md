@@ -158,6 +158,7 @@ go run ./cmd/remilia --config=deploy/v2/ha/node-b.yaml --check
 
 自动化校验覆盖在 `cmd/remilia/deploy_docs_test.go`（解析并 `--check` 单机与 HA 示例、校验 node 模式共享地址/凭据与唯一 `node.id`、解析 `docker-compose.ha.yaml`、断言文档链接与关键依赖内容）。相关测试证据：
 
+- 部署示例集成（#784）：`cmd/remilia/deploy_examples_runtime_784_test.go` 的 `TestDeploySingleNodeExampleRuntime784`（真实 `config.example.yaml` 临时化后完整启动/优雅停机/WAL+outbox+sqlite 产物）与 `internal/app/deploy_examples_ha_784_test.go` 的 `TestDeployHAExamplesRuntime784`（读取真实 `ha/node-a.yaml`/`node-b.yaml` 字段，CI Redis/etcd service 下验证两节点 lease 竞争与接管；本地无服务显式 skip）
 - 单机启动/停机 wiring：`cmd/remilia/integration_399_test.go` 的 `TestRunWithStartupShutdownWiringRealComponents`
 - 单机 WAL/file outbox 重启恢复与回放：`integration/pipeline_test.go` 的 `TestRuntimeWALFileOutboxPipelineRestartAndReplay`
 - 崩溃边界（#776）：`effect/fileoutbox/sent_commit_776_test.go` 的 `TestSentBeforeOutboxCommitBoundary776`（发送成功/commit 未落盘 with persisted/missing SentStore）与 `integration/crash_mid_handler_776_test.go` 的 `TestCrashMidHandlerRecovery776`（handler 阻塞时 kill 子进程后 replay/commit/去重）
