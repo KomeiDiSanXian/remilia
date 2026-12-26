@@ -2,7 +2,7 @@
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
-本文只列插件作者最常用的 v2 符号；以 `plugin/` 源码为准。
+本文只列插件作者最常用的 v2 符号；稳定性等级与完整包清单见 [v2 API 稳定性承诺](api-stability.md)（本文常用入口默认 Extension API；`plugin/` 源码为最终签名参考，外部插件不应导入 `internal/`）。
 
 ## plugin.Manifest
 
