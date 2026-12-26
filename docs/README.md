@@ -9,12 +9,13 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 ### 上手与迁移
 
 - [v2 快速开始](./v2/getting-started.md) — 配置、启动、接入 OneBot
+- [v2 部署模式（Single Node 与分布式 HA）](./v2/deployment-modes.md) — 双模式支持矩阵、依赖清单、共享/节点本地组件与切换成本
 - [v2 用户指南索引](./02-user-guides/README.md) — 当前用户指南与运维入口
 - [v1 → v2 迁移与灰度](./02-user-guides/V2_MIGRATION.md) — 单账号切换、回滚、HA、数据隔离
 - [v2 切换/回滚演练](./02-user-guides/V2_CUTOVER_DRILL.md) — 本地演练步骤与真实账号证据清单
 - [v2 运维与故障排查](./02-user-guides/V2_TROUBLESHOOTING.md) — lease/spool/outbox/DLQ/doctor
 - [v2 常见问题](./FAQ.md) — 部署/权限/插件/运维高频问题
-- 部署示例：仓库根目录 `deploy/v2/README.md` 与 `deploy/v2/docker-compose.yaml`、`deploy/v2/remilia.service`
+- 部署示例：仓库根目录 `deploy/v2/README.md` 与 `deploy/v2/docker-compose.yaml`、`deploy/v2/remilia.service`；多节点示例 `deploy/v2/docker-compose.ha.yaml`、`deploy/v2/ha/node-a.yaml`、`deploy/v2/ha/node-b.yaml`
 
 ### v2 架构
 

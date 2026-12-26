@@ -1,0 +1,90 @@
+# Remilia v2 多节点 HA 示例：节点 A（#753）。
+#
+# 与 deploy/v2/ha/node-b.yaml 一起配合 deploy/v2/docker-compose.ha.yaml 使用：
+# - 两个节点共享同一个 Redis（spool/state/outbox/dedup/sent）和 etcd（strict lease）；
+# - 账号列表相同，同一账号同一时刻只有一个节点持有 lease 并处理事件；
+# - node.id、监听端口、本地目录必须每个节点唯一；本文件使用 node-a 与 8080/8090。
+#
+# 配置中的 ${ENV} 由进程环境展开（Compose 通过 ../../.env 注入）：
+#   ADMIN_TOKEN_A  : 本节点 admin API 的 owner token（必填，勿提交真实值）
+#   REDIS_USERNAME / REDIS_PASSWORD : 所有共享 Redis 消费方共用的凭据（节点 A/B 必须相同）
+#   ETCD_USERNAME / ETCD_PASSWORD   : 仅用于 etcd 租约，绝不会发送给 Redis
+#   ONEBOT_TOKEN                    : OneBot 反向 WS token（可选，与 OneBot 侧一致）
+#
+# 本地校验（示例占位地址不需要真实服务）：
+#   ADMIN_TOKEN_A=example-owner-a REDIS_PASSWORD=example-redis ONEBOT_TOKEN= \
+#     go run ./cmd/remilia --config=deploy/v2/ha/node-a.yaml --check
+version: 1
+
+node:
+  id: node-a
+
+logging:
+  level: info
+  format: json
+
+admin:
+  listen: "0.0.0.0:8090"
+  tokens:
+    - name: owner-a
+      token: "${ADMIN_TOKEN_A}"
+      role: owner
+  # 以下是节点本地文件（admin audit / idempotency 不跨节点共享）。
+  audit_path: /app/data/node-a/admin/audit.jsonl
+  idempotency_path: /app/data/node-a/admin/idempotency.json
+  idempotency_ttl: 24h
+
+# node 模式共享 Redis：state 是顶层字段，addr 必须显式、非回环且与 ha.spool.addr /
+# ha.outbox.addr 完全一致（--check 会拒绝缺失、回环或不一致）。
+state:
+  backend: redis
+  addr: "redis:6379"
+
+ha:
+  mode: node
+  profile: strict
+  # 需要 Cluster 作用域插件时设为 true；两个节点都可参与 cluster/leader 竞选。
+  cluster_leader: true
+  lease:
+    backend: etcd
+    endpoints: ["etcd:2379"]
+    username: "${ETCD_USERNAME}"
+    password: "${ETCD_PASSWORD}"
+    ttl: 10s
+    renew: 3s
+    grace: 0s
+  spool:
+    backend: redis
+    addr: "redis:6379"
+    # 显式 ha.spool.username/password 统一用于 spool/state/outbox/dedup/sent/identity；
+    # 节点 A 与节点 B 必须使用相同地址与凭据。
+    username: "${REDIS_USERNAME}"
+    password: "${REDIS_PASSWORD}"
+  outbox:
+    backend: redis
+    addr: "redis:6379"
+
+# 多节点共享媒体时启用对象存储（S3 兼容 API）；本地 media.dir 仅在单节点有意义。
+# media:
+#   backend: object
+#   object_store:
+#     endpoint: "https://s3.example.com"
+#     bucket: "remilia-media"
+#     region: "us-east-1"
+#     prefix: "remilia-media"
+#     access_key: "${MEDIA_S3_ACCESS_KEY}"
+#     secret_key: "${MEDIA_S3_SECRET_KEY}"
+
+accounts:
+  - tenant: default
+    platform: onebot
+    account: "10001"
+    onebot:
+      mode: reverse
+      listen: "0.0.0.0:8080"     # 节点 A 使用 8080；Compose 映射到宿主 18080
+      path: "/"
+      token: "${ONEBOT_TOKEN}"
+    # node 模式下这些目录仍必须每节点/每账号独立且不嵌套；不要把节点 A 的目录挂给节点 B。
+    spool_dir: /app/data/node-a/default/onebot/10001/spool
+    outbox_dir: /app/data/node-a/default/onebot/10001/outbox
+    state_dir: /app/data/node-a/default/onebot/10001/state

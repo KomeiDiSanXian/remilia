@@ -186,7 +186,7 @@ v2 的 at-least-once 语义意味着崩溃窗口内可能重复回复；OneBot �
 
 ## 5. HA 模式
 
-两台及以上节点（完整可解析示例见 `config.example.yaml` 末尾的 node 模式块；`state` 是顶层字段，完整配置还需要上面的 `accounts[]`）：
+两台及以上节点（完整可解析示例见 `config.example.yaml` 末尾的 node 模式块以及 `deploy/v2/ha/node-a.yaml`/`node-b.yaml`；`state` 是顶层字段，完整配置还需要上面的 `accounts[]`）。双模式支持矩阵、依赖清单与切换成本见 [v2 部署模式](../v2/deployment-modes.md)：
 
 ```yaml
 state:
