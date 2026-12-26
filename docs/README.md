@@ -59,7 +59,7 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 - [v2 插件开发指南](./v2/plugin-development.md) — Manifest/Descriptor/Host/Context、ConfigSchema、生命周期
 - [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口（含依赖生命周期、ConfigSchema）
 - [v2 命令系统](./v2/command-system.md) — Definition/Argument/Bind/Validated/Parse/OnDefinition/权限/帮助
-- [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 29 个 builtin 插件的命令/配置入口与源码位置
+- [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 30 个 builtin 插件的命令/配置入口与源码位置
 - [WASM 运行时](./06-plugins/WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`（#186）
 - [WASM 插件开发](./06-plugins/wasm-plugin-development.md) — Rust/C 最小示例与本地验证
 - [插件供应链：lockfile、签名与信任策略](./06-plugins/SUPPLY_CHAIN.md) — builtin 豁免、外部插件签名、密钥轮换与 CI 校验（#239）

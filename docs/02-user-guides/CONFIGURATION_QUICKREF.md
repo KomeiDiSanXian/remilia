@@ -21,7 +21,7 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 | `tui` | `remilia top` 终端默认配置：`interval`、`width`（#430） |
 | `secrets` | 密钥 provider 引用与可选信封加密：`timeout`、`providers`、`encryption`（[密钥引用与信封加密](../04-operations/SECRETS.md)，#429） |
 | `admin` | 管理面：`listen`、`tokens`（命名 `{name, token, role}` 规则）、`audit_path`、`idempotency_path`、`idempotency_ttl`（[写 API](WRITE_API.md)）；预发布 `admin.token` 已移除 |
-| `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`、`affinity`、`anti_affinity`（#236） |
+| `placement` | 节点放置策略：`node_labels`、`capacity`、`accounts`（`labels`）、`affinity`/`anti_affinity`（`match_node_labels`/`match_account_labels`、`tenants`/`platforms`/`accounts`）（#236） |
 | `observability` | `tracing`、`pprof`、`coredump`（[可观测性](OBSERVABILITY.md)） |
 | `egress` | 出站事件订阅：`enabled`、`queue_size`、`workers`、`drop_policy`、`dlq_dir`、`dlq_retention`（#648 有界保留/轮转）、`dlq_max_list_records`、`subscriptions[]`（#237） |
 | `accounts[]` | 账号列表；每个账号一个 `AccountRef`，可选 `connectors[]` 配置账号级入站连接器（#439） |
@@ -65,7 +65,7 @@ accounts:
     reply_policy: fail       # fail | fallback_active
 ```
 
-数据目录必须与 v1 的 `data/` 隔离；不要复用 v1 的 DB/LevelDB/状态文件。
+数据目录必须与 v1 的 `data/` 隔离；不要复用 v1 的 DB/LevelDB/状态文件。示例显式配置 `data/v2/...`；若省略 `spool_dir`/`outbox_dir`/`state_dir`，当前代码默认按账号生成 `data/<tenant>/<platform>/<account>/{spool,outbox,state}`，部署时请显式指定 `data/v2/...` 或独立目录。
 - `tenant` 必填且不得包含 `/` 或 NUL；`@node` 与 `@cluster` 是 node/cluster 插件作用域保留根，不能作为账号 tenant（配置校验、`--check` 与 `doctor` 在运行前拒绝并提示改名）。`plugin`、`wasm`、`connector` 以及非保留的 `@` 前缀（如 `@tenant`）仍是合法 tenant，规范四段 `tenant/platform/account/<logical>` 路径中的已知状态记录照常解析并校验 schema（#702）。
 
 ### 账号连接器（#439）
@@ -132,14 +132,15 @@ accounts:
 ```yaml
 state:
   backend: sqlite            # memory | file | sqlite | redis
-  # dir: data/v2/state       # file/sqlite 默认目录
+  # dir: ""                 # 可选根目录：配置后 sqlite 写入 <dir>/<tenant>/<platform>/<account>/state.db；
+  #                         # 留空时 sqlite 用账号 <state_dir>/state.db，账号状态默认目录为 data/<tenant>/<platform>/<account>/state
   # addr: 127.0.0.1:6379    # redis
   # max_entries: 1000       # 仅 file：单 namespace 条目上限，0 不限制
 ```
 
 - `memory`：仅单进程、重启丢失，适合测试。
-- `file`：原子快照，大 namespace 有写放大；小状态可用，可用 `max_entries` 快速失败。
-- `sqlite`：单行更新，推荐的单机持久化后端。
+- `file`：原子快照，大 namespace 有写放大；小状态可用，可用 `max_entries` 快速失败。账号状态目录使用账号 `state_dir`（未配置时默认 `data/<tenant>/<platform>/<account>/state`）。
+- `sqlite`：单行更新，推荐的单机持久化后端。配置 `state.dir` 时数据库为 `<state.dir>/<tenant>/<platform>/<account>/state.db`；留空时为账号 `<state_dir>/state.db`。
 - `redis`：HA/多节点共享；node 模式强制 Redis。
 
 ## 持久化调度与作业（#431）

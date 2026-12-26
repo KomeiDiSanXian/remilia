@@ -23,7 +23,7 @@
 ## 插件
 
 - [v2 插件文档索引](../06-plugins/README.md) — 插件开发/API/命令/WASM/供应链
-- [v2 内置插件](../v2/builtin-plugins.md) — 当前 29 个 builtin 插件
+- [v2 内置插件](../v2/builtin-plugins.md) — 当前 30 个 builtin 插件
 - [v2 插件开发指南](../v2/plugin-development.md) — Manifest/Descriptor/Host/ConfigSchema/生命周期
 - [v2 命令系统](../v2/command-system.md) — Definition/Argument/Bind/Validated/权限/帮助
 

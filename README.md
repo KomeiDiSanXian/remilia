@@ -36,7 +36,7 @@ go run ./cmd/remilia --config=config.v2.yaml
 |---|---|
 | 运行时 | durable spool（WAL/Redis Stream）、lease/fencing（memory/file/Redis/etcd/K8s）、file/Redis outbox + DLQ、runtime.Runtime/AccountManager、多账号隔离 |
 | 传输 | OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、Satori（WS/webhook）、Discord（gateway/interactions）、QQ 官方（webhook/WS gateway）、企业微信（长连接/webhook）、Terminal |
-| 功能层 | 命令/别名/类型化参数与校验/flag/子命令、权限、FSM、scheduler/job、i18n、state（memory/file/sqlite/Redis）、AI/MCP/知识库、29 个 builtin 插件 |
+| 功能层 | 命令/别名/类型化参数与校验/flag/子命令、权限、FSM、scheduler/job、i18n、state（memory/file/sqlite/Redis）、AI/MCP/知识库、30 个 builtin 插件 |
 | 运维 | admin API（只读视图 + RBAC 写端点）、Prometheus metrics、OpenTelemetry tracing/pprof/coredump、`--check`、`remilia doctor`、`remilia-dlq`（Redis outbox/egress DLQ）、`remilia dlq handlers`（handler DLQ 检查/重投）、`remilia storage inspect\|repair`（存储诊断/安全修复）、`remilia state reencrypt`（离线密钥轮换）、`remilia-import`、`remilia-replay`（离线回放/diff） |
 
 平台/插件细节见 [v2 文档](docs/README.md)。

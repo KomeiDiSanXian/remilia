@@ -96,6 +96,8 @@ tui:
 #   affinity:                  # 全部 selector 匹配才参与
 #     - match_node_labels:
 #         zone: edge-a
+#       match_account_labels:  # 必须与 placement.accounts.<key>.labels 键值相等
+#         tier: hot
 #   anti_affinity:             # 任意一个 selector 匹配就跳过
 #     - tenants: [spam]
 #   # #430 可选 placement watch/rebalance；默认 enabled:false 保持 Reconcile 行为。
@@ -314,9 +316,12 @@ accounts:
   #     app_id: "${QQ_APP_ID}"
   #     app_secret: "${QQ_APP_SECRET}"
   #     mode: webhook                 # webhook | ws
+  #     base_url: "https://api.bot.qq.com"                    # OpenAPI base URL（默认）
+  #     token_url: "https://bots.qq.com/app/getAppAccessToken" # app access token 端点（默认）
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
   #     # replay_window: "5m"          # webhook 签名时间戳允许偏差（前后各 5 分钟；#682）
+  #     # intents: 0                   # WebSocket gateway 事件订阅掩码；0/省略使用适配器安全默认（不含特权 intent）
   #     # mode: ws                    # 主动连接官方 gateway，无需 listen
 
   # 企业微信智能机器人（推荐长连接）示例：
@@ -468,7 +473,7 @@ plugins:
   #   max_index_bytes: 2097152       # 索引大小上限
   #   max_artifact_bytes: 52428800   # 下载制品/归档大小上限（50MiB）
   #   max_extract_bytes: 104857600   # 归档解压内容累计上限（100MiB）
-  #   max_extract_files: 64          # 归档条目数上限（<=10000）（<=10000）
+  #   max_extract_files: 64          # 归档条目数上限（<=10000）
   # #239 插件供应链信任策略。trust 是保留键，不是插件名。
   # 启用后 wasm 外部插件必须在 lockfile 中有匹配条目；builtin/native
   # 由构建过程信任（仍用 pluginlint 检查版本/manifest 漂移）。
@@ -926,6 +931,9 @@ ha:
     # dir: data/v2/lease
     # backend: redis
     # addr: redis.internal:6379   # node 模式禁止 localhost
+    # allow_unsafe_redis: true    # 仅 ha.mode: node + backend: redis 显式必填，且要求 ha.profile: standard（无严格 fencing，存在 failover 窗口风险）
+    # backend: k8s
+    # namespace: default          # Kubernetes Lease namespace（省略默认 default）
     # backend: etcd
     # endpoints: ["127.0.0.1:2379"]
     # username / password 只用于对应租约后端（etcd/k8s 凭据绝不会发送给 Redis）

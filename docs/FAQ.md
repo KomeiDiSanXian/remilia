@@ -50,7 +50,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 
 ### 有哪些内置插件？
 
-当前 **29 个** builtin 插件，见 [v2 内置插件](v2/builtin-plugins.md)。以 `builtin/` 和 `/help` 为准。
+当前 **30 个** builtin 插件，见 [v2 内置插件](v2/builtin-plugins.md)。以 `builtin/` 和 `/help` 为准。
 
 ### 支持 WASM / AI / Dashboard 吗？
 
@@ -80,7 +80,7 @@ v2 是 at-least-once；崩溃窗口可能重放。`DedupKey` 是入口去重依�
 
 ### 如何迁移 v1 账号？
 
-见 [v1 → v2 迁移](02-user-guides/V2_MIGRATION.md)。当前已支持 ACL 白名单/黑名单/disabled 模式、自定义角色与等级、messagelog 查询/统计/保留、auditlog 结构化查询、moderation 警告/清理、welcome/farewell 全局与会话覆盖、scheduler cron 与 job 重试/链式任务、类型化命令参数、插件 ConfigSchema/事件总线、WASM 与信任策略、AI/MCP/知识库等。仍需注意的限制：v1 外部权限 Provider 未移植；v1 messagelog 导入未包含（需手工导出 JSONL，相关 scope 决定见 #167）；process 插件运行时未实现；Dashboard/GUI 不交付，配置管理使用 owner-only `PUT /api/v1/config`/`POST /api/v1/config/reload` 与脚本化流程（headless 决策见 [写 API](02-user-guides/WRITE_API.md)）；AI 部分 v1 能力未移植（见 [AI 运维](04-operations/AI.md)）。
+见 [v1 → v2 迁移](02-user-guides/V2_MIGRATION.md)（messagelog 历史导入细节见其 6.1 节与 `CHANGELOG.md` #453）。当前已支持 ACL 白名单/黑名单/disabled 模式、自定义角色与等级、messagelog 查询/统计/保留、auditlog 结构化查询、moderation 警告/清理、welcome/farewell 全局与会话覆盖、scheduler cron 与 job 重试/链式任务、类型化命令参数、插件 ConfigSchema/事件总线、WASM 与信任策略、AI/MCP/知识库等；v1 messagelog 历史已支持由 `remilia-import -types messagelog` 幂等导入 v2 JSONL/SQLite（#453），保留时间戳、chat/user/event ID、text、`direction`（出站历史保留 `direction=out`）与附件元数据，v1 的 request/reply 链、撤回/编辑墓碑、出站发送状态与 mentions 无法由 v2 record schema 表达而在报告中显式列出（不中止有效记录），在线出站捕获仍不在范围内。仍需注意的限制：v1 外部权限 Provider 未移植；process 插件运行时未实现；Dashboard/GUI 不交付，配置管理使用 owner-only `PUT /api/v1/config`/`POST /api/v1/config/reload` 与脚本化流程（headless 决策见 [写 API](02-user-guides/WRITE_API.md)）；AI 部分 v1 能力未移植（见 [AI 运维](04-operations/AI.md)）。
 
 ## 已知限制
 
