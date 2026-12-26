@@ -108,6 +108,11 @@ func TestStateFenced731HandlerContextBindsEpochAndRejectsStaleWrites(t *testing.
 
 	// 阶段 1：模拟 lease 丢失/自围栏；旧 handler 即使忽略取消也不能写共享状态。
 	rt.RevokeOwnership()
+	select {
+	case <-hctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler context was not canceled after RevokeOwnership")
+	}
 	close(phase1)
 	waitFenceResult731(t, results, "background-after-self-fence")
 	waitFenceResult731(t, results, "handler-context-after-self-fence")
