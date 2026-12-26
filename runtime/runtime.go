@@ -66,7 +66,25 @@ func (r *Runtime) ReloadPluginConfig(ctx context.Context, name string, raw map[s
 	if !ok {
 		return nil
 	}
+	// #764：reload 与 Stop/未准备状态互斥；prepared（含 standby）生命周期可热更新。
+	if err := r.beginLifecycleReload(); err != nil {
+		return err
+	}
+	defer r.lifecycleMu.RUnlock()
 	return loader.ReloadPluginConfig(ctx, name, raw)
+}
+
+// beginLifecycleReload 校验生命周期处于可 reload 状态并持有 lifecycleMu 读锁。
+func (r *Runtime) beginLifecycleReload() error {
+	r.lifecycleMu.RLock()
+	r.mu.Lock()
+	ok := r.prepared && !r.stopped && !r.stopping && r.runtimePrepareAttempt == nil
+	r.mu.Unlock()
+	if !ok {
+		r.lifecycleMu.RUnlock()
+		return ErrNotActive
+	}
+	return nil
 }
 
 // SchedulerJobsReloader 是可选 lifecycle 能力：热替换声明式 scheduler.jobs（#554）。
@@ -85,6 +103,10 @@ func (r *Runtime) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.Service
 	if !ok {
 		return nil
 	}
+	if err := r.beginLifecycleReload(); err != nil {
+		return err
+	}
+	defer r.lifecycleMu.RUnlock()
 	return loader.ReloadSchedulerJobs(ctx, cfg)
 }
 
@@ -269,9 +291,105 @@ func (h *queueWaitHistogram) snapshot() (uint64, float64, []uint64) {
 	return h.count, h.sumSecs, append([]uint64(nil), h.buckets...)
 }
 
+// runtimePrepareAttempt 是一次进行中的 Prepare（#764）。多个并发 Prepare 等待同一完成信号
+// 并观察同一结果；done 关闭后 err 只读。
+type runtimePrepareAttempt struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error
+}
+
+// runtimeStartAttempt 是一次进行中的 Start（#764）。stopRequested/cancel 由 Stop 设置与调用，
+// done 在 Start 完成清理或启动成功后关闭；Stop 等待它保证线性化。
+type runtimeStartAttempt struct {
+	done          chan struct{}
+	cancel        context.CancelFunc
+	stopRequested bool
+}
+
+// lifecycleGate 是串行化 Reload 与 Activate/Lifecycle.Stop 的读写锁（#764）。
+// 用 channel 唤醒而不是 sync.RWMutex，使测试在 testing/synctest 中可确定性
+// 观察等待状态；仅用于低频生命周期操作，不在数据热路径。
+type lifecycleGate struct {
+	mu         sync.Mutex
+	readers    int
+	writer     bool
+	writerWait bool
+	changed    chan struct{}
+}
+
+func (g *lifecycleGate) waitLocked() <-chan struct{} {
+	if g.changed == nil {
+		g.changed = make(chan struct{})
+	}
+	return g.changed
+}
+
+func (g *lifecycleGate) notifyLocked() {
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
+	}
+}
+
+func (g *lifecycleGate) Lock() {
+	for {
+		g.mu.Lock()
+		if !g.writer && g.readers == 0 {
+			g.writer = true
+			g.writerWait = false
+			g.mu.Unlock()
+			return
+		}
+		g.writerWait = true
+		ch := g.waitLocked()
+		g.mu.Unlock()
+		<-ch
+	}
+}
+
+func (g *lifecycleGate) Unlock() {
+	g.mu.Lock()
+	g.writer = false
+	g.writerWait = false
+	g.notifyLocked()
+	g.mu.Unlock()
+}
+
+func (g *lifecycleGate) RLock() {
+	for {
+		g.mu.Lock()
+		if !g.writer && !g.writerWait {
+			g.readers++
+			g.mu.Unlock()
+			return
+		}
+		ch := g.waitLocked()
+		g.mu.Unlock()
+		<-ch
+	}
+}
+
+func (g *lifecycleGate) RUnlock() {
+	g.mu.Lock()
+	g.readers--
+	if g.readers == 0 {
+		g.notifyLocked()
+	}
+	g.mu.Unlock()
+}
+
 // Runtime 是单个账号的运行时。
 type Runtime struct {
 	cfg Config
+
+	// #764：runtimePrepareAttempt/runtimeStartAttempt 是生命周期并发协调状态，由 mu 保护。
+	// Prepare 为 singleflight；Start 进行中时 Stop 通过 runtimeStartAttempt 请求取消并等待，
+	// 避免 Stop 与阻塞/回放中的 Start 交错清理资源。
+	runtimePrepareAttempt *runtimePrepareAttempt
+	runtimeStartAttempt   *runtimeStartAttempt
+	// lifecycleMu 串行化 Reload 与 Activate/Lifecycle.Stop，#764。
+	lifecycleMu lifecycleGate
 
 	mu sync.Mutex
 	// lifetimeCtx 是运行期生命周期上下文：从 Start 调用方 ctx 派生但不继承
@@ -928,6 +1046,9 @@ func (r *Runtime) isStopping() bool {
 
 // Prepare 只构造插件/校验资源，不连接 source、不启动 outbox worker、不发消息。
 func (r *Runtime) Prepare(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.mu.Lock()
 	if r.started || r.stopped {
 		r.mu.Unlock()
@@ -937,19 +1058,48 @@ func (r *Runtime) Prepare(ctx context.Context) error {
 		r.mu.Unlock()
 		return nil
 	}
-	r.prepared = true
-	r.mu.Unlock()
-
-	if r.cfg.Lifecycle != nil {
-		if err := r.cfg.Lifecycle.Prepare(ctx); err != nil {
-			_ = r.cfg.Lifecycle.Stop(context.Background())
+	// #764：Prepare singleflight；并发调用等待同一次 Lifecycle.Prepare 的结果，
+	// 不会在准备完成前观察到 prepared=true。
+	if att := r.runtimePrepareAttempt; att != nil {
+		done := att.done
+		r.mu.Unlock()
+		select {
+		case <-done:
 			r.mu.Lock()
-			r.prepared = false
+			err := att.err
 			r.mu.Unlock()
-			return fmt.Errorf("runtime: prepare lifecycle: %w", err)
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	return nil
+	prepCtx, prepCancel := context.WithCancel(ctx)
+	att := &runtimePrepareAttempt{done: make(chan struct{}), cancel: prepCancel}
+	r.runtimePrepareAttempt = att
+	r.mu.Unlock()
+
+	var err error
+	if r.cfg.Lifecycle != nil {
+		r.lifecycleMu.Lock()
+		err = r.cfg.Lifecycle.Prepare(prepCtx)
+		if err != nil {
+			_ = r.cfg.Lifecycle.Stop(context.Background())
+			err = fmt.Errorf("runtime: prepare lifecycle: %w", err)
+		}
+		r.lifecycleMu.Unlock()
+	}
+	prepCancel()
+	r.mu.Lock()
+	if err == nil {
+		r.prepared = true
+	}
+	att.err = err
+	if r.runtimePrepareAttempt == att {
+		r.runtimePrepareAttempt = nil
+	}
+	close(att.done)
+	r.mu.Unlock()
+	return err
 }
 
 // Prepared 报告 Prepare 是否已完成。
@@ -964,17 +1114,56 @@ func (r *Runtime) Prepared() bool {
 // 这样 replay 产生的效果可以走已建立的发送连接，同时避免 replay 与新事件
 // 在 chat 队列中乱序。
 func (r *Runtime) Start(ctx context.Context) error {
-	if err := r.Prepare(ctx); err != nil {
-		return err
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	r.mu.Lock()
-	if r.started {
+	if r.runtimeStartAttempt != nil || r.started {
 		r.mu.Unlock()
 		return errors.New("runtime: already started")
 	}
 	if r.stopped {
 		r.mu.Unlock()
 		return errors.New("runtime: already stopped")
+	}
+	attempt := &runtimeStartAttempt{done: make(chan struct{})}
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	attempt.cancel = attemptCancel
+	r.runtimeStartAttempt = attempt
+	r.mu.Unlock()
+
+	defer func() {
+		attemptCancel()
+		r.mu.Lock()
+		if r.runtimeStartAttempt == attempt {
+			r.runtimeStartAttempt = nil
+		}
+		r.mu.Unlock()
+		close(attempt.done)
+	}()
+	aborted := func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return attempt.stopRequested || r.stopped
+	}
+
+	if err := r.Prepare(attemptCtx); err != nil {
+		if aborted() {
+			return ErrClosed
+		}
+		return err
+	}
+	// Stop 可能在 Prepare 期间到达：尚未连接任何资源，只需停止已准备的 lifecycle。
+	if aborted() {
+		r.stopPreparedOnAbort()
+		return ErrClosed
+	}
+
+	r.mu.Lock()
+	if attempt.stopRequested || r.stopped {
+		r.mu.Unlock()
+		r.stopPreparedOnAbort()
+		return ErrClosed
 	}
 	r.started = true
 	r.health = healthState{}
@@ -1010,7 +1199,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 	go r.dispatchLoop(sourceCtx)
 	r.mu.Unlock()
 
-	if err := ctx.Err(); err != nil {
+	if err := attemptCtx.Err(); err != nil {
+		if aborted() {
+			r.cleanupStart()
+			return ErrClosed
+		}
 		r.cleanupStart()
 		return fmt.Errorf("runtime: start context: %w", err)
 	}
@@ -1018,7 +1211,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	// 成功后 source 生命周期必须与启动调用 ctx 解耦（#534），否则 startOne
 	// 返回后取消 attemptCtx 会立刻关闭刚建立的监听/连接（#630）。
 	connectCtx, connectCancel := context.WithCancel(r.sourceHostCtx)
-	stopConnectWatch := context.AfterFunc(ctx, connectCancel)
+	stopConnectWatch := context.AfterFunc(attemptCtx, connectCancel)
 	connectActive := true
 	defer func() {
 		if connectActive {
@@ -1027,8 +1220,16 @@ func (r *Runtime) Start(ctx context.Context) error {
 		}
 	}()
 	for _, src := range r.cfg.Sources {
+		if aborted() {
+			r.cleanupStart()
+			return ErrClosed
+		}
 		if err := src.Connect(connectCtx); err != nil {
 			connectErr := fmt.Errorf("runtime: connect source: %w", err)
+			if aborted() {
+				r.cleanupStart()
+				return ErrClosed
+			}
 			// #267：连接失败也要留下健康诊断，避免运行时静默不可用。
 			r.markUnhealthy("source connect error", connectErr)
 			r.cleanupStart()
@@ -1036,12 +1237,20 @@ func (r *Runtime) Start(ctx context.Context) error {
 		}
 	}
 	if !stopConnectWatch() {
-		if err := ctx.Err(); err != nil {
+		if aborted() {
+			r.cleanupStart()
+			return ErrClosed
+		}
+		if err := attemptCtx.Err(); err != nil {
 			r.cleanupStart()
 			return fmt.Errorf("runtime: start context: %w", err)
 		}
 	}
 	connectActive = false
+	if aborted() {
+		r.cleanupStart()
+		return ErrClosed
+	}
 
 	// outbox 可能重放旧效果，必须在 source 连接建立之后启动。
 	if starter, ok := r.cfg.Outbox.(effect.Starter); ok {
@@ -1049,38 +1258,97 @@ func (r *Runtime) Start(ctx context.Context) error {
 			setter.SetEpoch(r.Epoch())
 		}
 		if err := starter.Start(lifetimeCtx); err != nil {
+			if aborted() {
+				r.cleanupStart()
+				return ErrClosed
+			}
 			r.cleanupStart()
 			return fmt.Errorf("runtime: start outbox: %w", err)
 		}
 	}
+	if aborted() {
+		r.cleanupStart()
+		return ErrClosed
+	}
 	r.effectsReady.Store(true)
 	if r.cfg.Lifecycle != nil {
-		if err := r.cfg.Lifecycle.Activate(lifetimeCtx); err != nil {
+		// #764：Activate 与 Reload/Stop 串行化；Stop 已请求时不再激活。
+		r.lifecycleMu.Lock()
+		if aborted() {
+			r.lifecycleMu.Unlock()
 			r.cleanupStart()
-			return fmt.Errorf("runtime: activate lifecycle: %w", err)
+			return ErrClosed
 		}
+		activateErr := r.cfg.Lifecycle.Activate(lifetimeCtx)
+		r.lifecycleMu.Unlock()
+		if activateErr != nil {
+			if aborted() {
+				r.cleanupStart()
+				return ErrClosed
+			}
+			r.cleanupStart()
+			return fmt.Errorf("runtime: activate lifecycle: %w", activateErr)
+		}
+	}
+	if aborted() {
+		r.cleanupStart()
+		return ErrClosed
 	}
 
 	if r.replayEnabled() {
-		if err := r.replay(ctx); err != nil {
+		if err := r.replay(attemptCtx); err != nil {
+			if aborted() {
+				r.cleanupStart()
+				return ErrClosed
+			}
 			r.cleanupStart()
 			return err
 		}
 	}
-
-	for _, src := range r.cfg.Sources {
-		r.wg.Add(1)
-		go r.runSource(sourceCtx, src)
+	if aborted() {
+		r.cleanupStart()
+		return ErrClosed
 	}
+
 	r.mu.Lock()
+	// 最后一次提交检查：Stop 在 r.mu 下设置 stopRequested；若先于此处则中止，
+	// 若晚于此处则会等待 attempt.done 后走正常 Stop 停止已启动实例。
+	if attempt.stopRequested || r.stopped {
+		r.mu.Unlock()
+		r.cleanupStart()
+		return ErrClosed
+	}
+	for range r.cfg.Sources {
+		r.wg.Add(1)
+	}
 	r.active = true
 	r.mu.Unlock()
+	for _, src := range r.cfg.Sources {
+		go r.runSource(sourceCtx, src)
+	}
 	return nil
+}
+
+// stopPreparedOnAbort 在 Start 尚未连接 source/启动 outbox 前被 Stop 中止时，
+// 仅关闭已经成功 Prepare 的 lifecycle（#764）。
+func (r *Runtime) stopPreparedOnAbort() {
+	r.mu.Lock()
+	prepared := r.prepared
+	r.prepared = false
+	r.mu.Unlock()
+	if !prepared || r.cfg.Lifecycle == nil {
+		return
+	}
+	r.lifecycleMu.Lock()
+	_ = r.cfg.Lifecycle.Stop(context.Background())
+	r.lifecycleMu.Unlock()
 }
 
 func (r *Runtime) cleanupStart() {
 	r.mu.Lock()
 	r.stopping = true
+	prepared := r.prepared
+	r.prepared = false
 	lifetimeCancel := r.lifetimeCancel
 	sourceHostCancel := r.sourceHostCancel
 	stopCancel := r.stopCancel
@@ -1126,8 +1394,10 @@ func (r *Runtime) cleanupStart() {
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
 		_ = r.cfg.Outbox.Close(context.Background())
 	}
-	if r.cfg.Lifecycle != nil {
+	if prepared && r.cfg.Lifecycle != nil {
+		r.lifecycleMu.Lock()
 		_ = r.cfg.Lifecycle.Stop(context.Background())
+		r.lifecycleMu.Unlock()
 	}
 	if r.cfg.OnStop != nil {
 		_ = r.cfg.OnStop(context.Background())
@@ -1138,6 +1408,18 @@ func (r *Runtime) cleanupStart() {
 	r.active = false
 	r.stopping = false
 	r.drain.phase = ""
+	if att := r.runtimeStartAttempt; att != nil && att.stopRequested {
+		// Stop 已请求中止启动：至此启动清理完成，实例进入终态 stopped，
+		// 后续 Stop 返回同一结果，Start 拒绝。
+		r.stopped = true
+		r.drain.phase = DrainPhaseStopped
+		if r.stopDone == nil {
+			r.stopErr = nil
+			done := make(chan struct{})
+			r.stopDone = done
+			close(done)
+		}
+	}
 	r.mu.Unlock()
 	r.RevokeOwnership()
 }
@@ -1256,58 +1538,130 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	r.mu.Lock()
-	if r.stopped {
-		done := r.stopDone
-		if done == nil {
+	// #764：若 Start 正在进行，Stop 在其 runtimeStartAttempt 上登记取消并等待启动侧完成
+	// 清理/提交，再在线性化后的状态上执行正常停止；不会与 Start 交错关闭 dispatch。
+	waitedStart := false
+	for {
+		r.mu.Lock()
+		if r.stopped {
+			done := r.stopDone
+			if done == nil {
+				r.mu.Unlock()
+				return nil
+			}
 			r.mu.Unlock()
-			return nil
+			return r.waitStop(ctx, done)
 		}
-		r.mu.Unlock()
-		return r.waitStop(ctx, done)
-	}
-	if !r.started {
-		if !r.prepared {
+		if att := r.runtimeStartAttempt; att != nil {
+			att.stopRequested = true
+			cancel := att.cancel
+			lifetimeCancel := r.lifetimeCancel
+			sourceHostCancel := r.sourceHostCancel
+			stopCancel := r.stopCancel
+			sourceCancel := r.sourceCancel
+			chatCancel := r.chatCancel
+			admissionCancel := r.admissionCancel
+			done := att.done
 			r.mu.Unlock()
-			return nil
+			waitedStart = true
+			if cancel != nil {
+				cancel()
+			}
+			if admissionCancel != nil {
+				admissionCancel()
+			}
+			if stopCancel != nil {
+				stopCancel()
+			}
+			if sourceCancel != nil {
+				sourceCancel()
+			}
+			if chatCancel != nil {
+				chatCancel()
+			}
+			if lifetimeCancel != nil {
+				lifetimeCancel()
+			}
+			if sourceHostCancel != nil {
+				sourceHostCancel()
+			}
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if !r.started {
+			if att := r.runtimePrepareAttempt; att != nil {
+				cancel := att.cancel
+				done := att.done
+				r.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+				select {
+				case <-done:
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if !r.prepared {
+				if waitedStart {
+					// Start 已中止/失败退出：Stop 作为线性化后的终态操作，
+					// 标记 stopped 并返回 nil（资源已由启动侧清理一次）。
+					r.stopped = true
+					r.stopping = false
+					r.stopErr = nil
+					r.drain.phase = DrainPhaseStopped
+					done := make(chan struct{})
+					r.stopDone = done
+					close(done)
+					r.mu.Unlock()
+					return nil
+				}
+				r.mu.Unlock()
+				return nil
+			}
+			done := make(chan struct{})
+			r.stopDone = done
+			r.stopped = true
+			r.prepared = false
+			r.drain.phase = DrainPhaseStopped
+			r.mu.Unlock()
+			go func() {
+				err := r.stopPrepared(context.WithoutCancel(ctx))
+				r.finishStop(done, err)
+			}()
+			return r.waitStop(ctx, done)
 		}
 		done := make(chan struct{})
 		r.stopDone = done
 		r.stopped = true
-		r.prepared = false
-		r.drain.phase = DrainPhaseStopped
+		sourceCancel := r.sourceCancel
+		lifetimeCancel := r.lifetimeCancel
+		sourceHostCancel := r.sourceHostCancel
+		stopCancel := r.stopCancel
+		chatCancel := r.chatCancel
+		admissionCancel := r.admissionCancel
+		chats := r.chats
+		dispatch := r.closeDispatchLocked()
 		r.mu.Unlock()
+		if admissionCancel != nil {
+			// #638：中止仍在等待满队列空位的 admission waiter；这些事件保持 spool
+			// 未提交并可重启重放，Stop 不会在共享 dispatch loop 上死锁。
+			admissionCancel()
+		}
+
+		// 清理使用去取消上下文：单个调用者超时/取消只影响其自己的等待结果，
+		// 不会把半关闭状态留给其他调用者；关闭顺序与既有 #262/#534 契约一致。
 		go func() {
-			err := r.stopPrepared(context.WithoutCancel(ctx))
+			err := r.stopStarted(context.WithoutCancel(ctx), sourceCancel, lifetimeCancel, sourceHostCancel, stopCancel, chatCancel, chats, dispatch)
 			r.finishStop(done, err)
 		}()
 		return r.waitStop(ctx, done)
 	}
-	done := make(chan struct{})
-	r.stopDone = done
-	r.stopped = true
-	sourceCancel := r.sourceCancel
-	lifetimeCancel := r.lifetimeCancel
-	sourceHostCancel := r.sourceHostCancel
-	stopCancel := r.stopCancel
-	chatCancel := r.chatCancel
-	admissionCancel := r.admissionCancel
-	chats := r.chats
-	dispatch := r.closeDispatchLocked()
-	r.mu.Unlock()
-	if admissionCancel != nil {
-		// #638：中止仍在等待满队列空位的 admission waiter；这些事件保持 spool
-		// 未提交并可重启重放，Stop 不会在共享 dispatch loop 上死锁。
-		admissionCancel()
-	}
-
-	// 清理使用去取消上下文：单个调用者超时/取消只影响其自己的等待结果，
-	// 不会把半关闭状态留给其他调用者；关闭顺序与既有 #262/#534 契约一致。
-	go func() {
-		err := r.stopStarted(context.WithoutCancel(ctx), sourceCancel, lifetimeCancel, sourceHostCancel, stopCancel, chatCancel, chats, dispatch)
-		r.finishStop(done, err)
-	}()
-	return r.waitStop(ctx, done)
 }
 
 // waitStop 等待共享 Stop 完成；调用者 ctx 超时/取消只结束本次等待并返回 ctx 错误，
@@ -1357,7 +1711,9 @@ func (r *Runtime) stopPrepared(ctx context.Context) error {
 	var err error
 	if r.cfg.Lifecycle != nil {
 		r.notifyStopStage("lifecycle")
+		r.lifecycleMu.Lock()
 		err = r.cfg.Lifecycle.Stop(ctx)
+		r.lifecycleMu.Unlock()
 	}
 	if r.cfg.CloseOutbox && r.cfg.Outbox != nil {
 		r.notifyStopStage("outbox")
@@ -1409,9 +1765,11 @@ func (r *Runtime) stopStarted(ctx context.Context, sourceCancel, lifetimeCancel,
 	}
 	if r.cfg.Lifecycle != nil {
 		r.notifyStopStage("lifecycle")
+		r.lifecycleMu.Lock()
 		if err := r.cfg.Lifecycle.Stop(ctx); err != nil && closeErr == nil {
 			closeErr = err
 		}
+		r.lifecycleMu.Unlock()
 	}
 	if r.cfg.OnStop != nil {
 		r.notifyStopStage("onstop")
