@@ -1,0 +1,143 @@
+# Remilia v2 多节点 HA 最小完整示例（#753）。
+#
+# 组成：
+#   redis      : 共享 Redis（>=6.2 单 endpoint；AOF 持久化；maxmemory-policy=noeviction）
+#   etcd       : etcd v3（strict lease 后端，默认前缀 lease:）
+#   remilia-a  : 节点 A，ha.mode=node，node.id=node-a，挂载 ./ha/node-a.yaml
+#   remilia-b  : 节点 B，ha.mode=node，node.id=node-b，挂载 ./ha/node-b.yaml
+#
+# 用法：
+#   cp .env.example .env
+#   # 编辑 .env：至少填写 ADMIN_TOKEN_A、ADMIN_TOKEN_B（以及 REDIS_PASSWORD 等；
+#   # 不要提交 .env，建议 chmod 0600 .env）
+#   docker compose -f deploy/v2/docker-compose.ha.yaml config
+#   docker compose -f deploy/v2/docker-compose.ha.yaml up -d
+#   curl -sSf http://127.0.0.1:18090/healthz   # remilia-a admin
+#   curl -sSf http://127.0.0.1:18091/healthz   # remilia-b admin
+#
+# 说明：
+# - 两个节点共享同一 Redis/etcd、同一账号 default/onebot/10001 与相同 Redis 凭据；
+#   只有持有账号 lease 的节点处理该账号，另一节点 standby 竞争接管。
+# - node.id、监听端口（8080/8090 vs 8081/8091）、本地目录（/app/data/node-a vs node-b）
+#   与数据卷（remilia-a-data vs remilia-b-data）必须每节点独立。
+# - 配置文件按只读单文件挂载（:ro），避免示例文件被运行时改写；此时 owner config
+#   write API（PUT /api/v1/config，需要同目录可写并原子 rename）不可用，请修改宿主机
+#   ./ha/node-*.yaml 后执行 docker compose -f deploy/v2/docker-compose.ha.yaml up -d --force-recreate。
+# - stop_grace_period=45s 大于 cmd/remilia 20s 优雅停机预算（shutdownTimeout）并留有余量；
+#   低于预算会在 drain/outbox 排空与 lease 释放前被 SIGKILL（#645）。
+# - 生产环境请启用 Redis 认证/隔离、etcd 认证/RBAC 与 TLS，并把本地示例地址/端口替换为
+#   实际基础设施；健康检查只验证进程/服务存活，不替代真实多节点接管演练。
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: remilia-ha-redis
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - |
+        if [ -n "$$REDIS_PASSWORD" ]; then
+          exec redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+        fi
+        exec redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$$REDIS_PASSWORD" ]; then REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping; else redis-cli ping; fi | grep -q PONG'
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.20
+    container_name: remilia-ha-etcd
+    restart: unless-stopped
+    command:
+      - etcd
+      - --name=etcd
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd:2380
+      - --initial-cluster=etcd=http://etcd:2380
+      - --initial-cluster-state=new
+    environment:
+      ETCDCTL_API: "3"
+    volumes:
+      - etcd-data:/etcd-data
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  remilia-a:
+    image: ghcr.io/komeidisanxian/remilia:latest
+    container_name: remilia-a
+    restart: unless-stopped
+    command: ["--config=/app/config/config.v2.yaml"]
+    env_file:
+      - path: ../../.env
+        required: false
+    depends_on:
+      redis:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    stop_grace_period: 45s
+    volumes:
+      - ./ha/node-a.yaml:/app/config/config.v2.yaml:ro
+      - remilia-a-data:/app/data
+    ports:
+      # OneBot 反向 WS（节点 A 容器内 onebot.listen=0.0.0.0:8080）
+      - "18080:8080"
+      # admin API/metrics（节点 A 容器内 admin.listen=0.0.0.0:8090）
+      - "127.0.0.1:18090:8090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  remilia-b:
+    image: ghcr.io/komeidisanxian/remilia:latest
+    container_name: remilia-b
+    restart: unless-stopped
+    command: ["--config=/app/config/config.v2.yaml"]
+    env_file:
+      - path: ../../.env
+        required: false
+    depends_on:
+      redis:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    stop_grace_period: 45s
+    volumes:
+      - ./ha/node-b.yaml:/app/config/config.v2.yaml:ro
+      - remilia-b-data:/app/data
+    ports:
+      # OneBot 反向 WS（节点 B 容器内 onebot.listen=0.0.0.0:8081）
+      - "18081:8081"
+      # admin API/metrics（节点 B 容器内 admin.listen=0.0.0.0:8091）
+      - "127.0.0.1:18091:8091"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8091/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  redis-data:
+  etcd-data:
+  remilia-a-data:
+  remilia-b-data:

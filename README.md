@@ -28,7 +28,7 @@ go run ./cmd/remilia --config=config.v2.yaml
 ./remilia --config=config.v2.yaml
 ```
 
-容器/systemd 示例见 `deploy/v2/`；镜像为 `ghcr.io/komeidisanxian/remilia`。
+容器/systemd 示例见 `deploy/v2/`；镜像为 `ghcr.io/komeidisanxian/remilia`。单机与多节点 HA 的支持范围、依赖清单和示例见 [v2 部署模式](docs/v2/deployment-modes.md)。
 
 ## 当前能力
 
@@ -69,6 +69,7 @@ Redis/etcd 集成测试通过 `REDIS_URL` / `ETCD_ENDPOINTS` 启用，未设置�
 
 - [v2 文档首页](docs/README.md)
 - [v2 快速开始](docs/v2/getting-started.md)
+- [v2 部署模式（Single Node 与分布式 HA）](docs/v2/deployment-modes.md)
 - [v1 → v2 迁移与灰度](docs/02-user-guides/V2_MIGRATION.md)
 - [v2 运维与故障排查](docs/02-user-guides/V2_TROUBLESHOOTING.md)
 - [v2 管理 API](docs/02-user-guides/API_SERVER.md) 与 [写 API/RBAC](docs/02-user-guides/WRITE_API.md)

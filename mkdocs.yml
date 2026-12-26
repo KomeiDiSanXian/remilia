@@ -56,6 +56,7 @@ extra:
 nav:
   - 首页: README.md
   - v2 快速开始: v2/getting-started.md
+  - v2 部署模式: v2/deployment-modes.md
   - v2 架构总览: v2/architecture.md
   - 迁移与切换:
       - 用户指南索引: 02-user-guides/README.md

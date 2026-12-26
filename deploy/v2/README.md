@@ -2,9 +2,10 @@
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
 
-本目录提供最小可用的 Docker Compose 与 systemd 部署示例。示例默认使用
-`config.example.yaml` 的模板，并给出容器内 `0.0.0.0` 监听与 `admin.tokens`
-的必要配置说明。
+本目录提供最小可用的 Docker Compose、systemd 与多节点 HA 部署示例。单机示例默认使用
+`config.example.yaml` 的模板，并给出容器内 `0.0.0.0` 监听、持久化 state 与 `admin.tokens`
+的必要配置说明；多节点示例见本文[多节点 HA 示例](#多节点-ha-示例)与
+[docs/v2/deployment-modes.md](../../docs/v2/deployment-modes.md)（两种模式的正式支持范围、依赖清单与切换成本）。
 
 ## 配置准备
 
@@ -13,10 +14,15 @@ cp config.example.yaml config.v2.yaml
 ```
 
 - 数据目录必须与 v1 `data/` 隔离；示例使用 `data/v2/...`。
+- **单机持久化**：生产单机请显式设置 `state.backend: sqlite`（推荐；`config.example.yaml` 已采用）
+  或小状态使用 `file`，并保留 `spool_dir`/`outbox_dir`/`state_dir` 在持久化磁盘上。**不要用
+  `state.backend: memory` 作为生产单机配置**：进程重启后插件状态、FSM、permission、scheduler
+  等都会丢失。Docker 示例把 `remilia-data` 卷挂到 `/app/data` 保存这些目录。
 - 单机：`ha.mode: process` + `ha.lease.backend: memory|file` + `ha.spool.backend: wal` + `ha.outbox.backend: file`。
 - 跨机 HA：`ha.lease.backend: etcd|k8s` + `ha.spool.backend: redis` + `ha.outbox.backend: redis`
   + `state.backend: redis`；完整 node 模式示例见 `config.example.yaml` 末尾的
-  `node 模式示例`（`state` 是顶层字段，`state.addr` / `ha.spool.addr` / `ha.outbox.addr`
+  `node 模式示例` 以及本目录可直接校验的 `docker-compose.ha.yaml`、`ha/node-a.yaml`、`ha/node-b.yaml`
+  （`state` 是顶层字段，`state.addr` / `ha.spool.addr` / `ha.outbox.addr`
   必须显式且一致，不能使用回环地址）。
 - 仓库根目录配置示例中的目录、lease 字段以 `config.example.yaml` 为准（lease 目录为 `ha.lease.dir`）。
 - 启动前校验：
@@ -33,15 +39,20 @@ go run ./cmd/remilia --config=config.v2.yaml --check
 ```bash
 mkdir -p deploy/v2/config
 cp config.example.yaml deploy/v2/config/config.v2.yaml
+# 确认 deploy/v2/config/config.v2.yaml 中 state.backend 为 sqlite（持久化推荐），
+# 且 spool_dir/outbox_dir/state_dir 位于 /app/data 卷下。
 ```
 
-为了让发布端口在容器内可达，编辑 `deploy/v2/config/config.v2.yaml` 中的容器监听地址与 admin 认证：
+为了让发布端口在容器内可达，编辑 `deploy/v2/config/config.v2.yaml` 中的容器监听地址、持久化 state 后端与 admin 认证：
 
 ```yaml
 admin:
   listen: "0.0.0.0:8090"
   tokens:
-    - {name: owner, token: "change-me", role: owner}  # 非回环 admin 必须至少配置一条命名 token 规则；所有访问使用 Authorization: Bearer
+    - {name: owner, token: "change-me", role: owner}  # 非回环 admin 必须配置命名 token 规则（生产改用 ${ADMIN_TOKEN}/secret 引用）；所有访问使用 Authorization: Bearer
+
+state:
+  backend: sqlite          # 持久化推荐；memory 会在重启后丢失状态
 
 accounts:
   - tenant: default
@@ -92,6 +103,71 @@ docker compose -f deploy/v2/docker-compose.yaml up -d
 curl -sSf http://127.0.0.1:8090/healthz
 curl -sSf http://127.0.0.1:8090/readyz
 ```
+
+## 多节点 HA 示例
+
+完整可校验的多节点示例位于：
+
+- [`docker-compose.ha.yaml`](docker-compose.ha.yaml)：`redis`（7.x，AOF + `maxmemory-policy noeviction`）、
+  `etcd`（v3）、`remilia-a`、`remilia-b` 四个服务，含健康检查、`stop_grace_period: 45s`、
+  独立配置与数据卷。
+- [`ha/node-a.yaml`](ha/node-a.yaml)、[`ha/node-b.yaml`](ha/node-b.yaml)：两个完整的
+  `ha.mode: node` + `ha.profile: strict` 配置，共享 `redis:6379` / `etcd:2379` 和相同 Redis
+  凭据，`state.backend: redis`、`ha.spool.backend: redis`、`ha.outbox.backend: redis`，
+  `node.id` 分别为 `node-a`/`node-b`，监听端口与本地目录各自独立，`admin.tokens` 使用
+  `${ADMIN_TOKEN_A}`/`${ADMIN_TOKEN_B}` 环境变量占位。
+
+依赖要求、双模式支持矩阵、单机到分布式切换与必须共享/节点本地组件清单见
+[docs/v2/deployment-modes.md](../../docs/v2/deployment-modes.md)。
+
+### 启动与校验
+
+```bash
+# 1) 准备环境变量（至少填写 ADMIN_TOKEN_A / ADMIN_TOKEN_B；建议 chmod 0600 .env）
+cp .env.example .env
+# 编辑 .env：
+#   ADMIN_TOKEN_A / ADMIN_TOKEN_B（必填，互不相同且勿提交真实值）
+#   REDIS_USERNAME / REDIS_PASSWORD（两个节点使用相同值；留空则示例 Redis 不启用认证）
+#   ETCD_USERNAME / ETCD_PASSWORD（仅在 etcd 开启认证时填写；etcd/k8s 凭据不会发送给 Redis）
+#   ONEBOT_TOKEN（可选）
+set -a; . ./.env; set +a   # 让下面的 --check 看到同一份 ${ENV}
+
+# 2) 静态校验两个节点配置（不需要真实 Redis/etcd）
+go run ./cmd/remilia --config=deploy/v2/ha/node-a.yaml --check
+go run ./cmd/remilia --config=deploy/v2/ha/node-b.yaml --check
+
+# 3) 渲染并启动 Compose
+docker compose -f deploy/v2/docker-compose.ha.yaml config
+docker compose -f deploy/v2/docker-compose.ha.yaml up -d
+
+# 4) 检查两个节点（admin 端口仅发布到宿主回环）
+curl -sSf http://127.0.0.1:18090/healthz
+curl -sSf http://127.0.0.1:18090/readyz
+curl -sSf http://127.0.0.1:18091/healthz
+curl -sSf http://127.0.0.1:18091/readyz
+curl -sSf -H "Authorization: Bearer $ADMIN_TOKEN_A" http://127.0.0.1:18090/api/v1/accounts
+curl -sSf -H "Authorization: Bearer $ADMIN_TOKEN_B" http://127.0.0.1:18091/api/v1/accounts
+```
+
+- 两个节点挂载同一账号 `default/onebot/10001` 以竞争 lease：只有一个节点 `owned: true`，
+  另一节点 `owned: false`；停掉 owner 后另一节点在 `lease.ttl + reconcile` 内接管。
+- 端口：`remilia-a` 发布 `18080:8080`（OneBot）与 `127.0.0.1:18090:8090`（admin）；
+  `remilia-b` 发布 `18081:8081` 与 `127.0.0.1:18091:8091`。容器内监听分别为
+  `0.0.0.0:8080`/`8090` 与 `0.0.0.0:8081`/`8091`。
+- 挂载：节点配置按单文件只读挂载到 `/app/config/config.v2.yaml:ro`（节点 A/B 分别挂载
+  `./ha/node-a.yaml`/`./ha/node-b.yaml`），数据卷分别为 `remilia-a-data`/`remilia-b-data`
+  挂载到 `/app/data`。只读挂载下 owner-only `PUT /api/v1/config` 不可用（配置写 API 需要
+  同目录可写并原子 rename + `.bak`）；请修改宿主机文件后执行
+  `docker compose -f deploy/v2/docker-compose.ha.yaml up -d --force-recreate`。
+- 健康检查：`redis` 用 `redis-cli ping`（按 `REDIS_PASSWORD` 自动认证），`etcd` 用
+  `etcdctl endpoint health`，`remilia-a`/`remilia-b` 分别请求自己 admin 端口的 `/healthz`；
+  两个 remilia 服务在 redis/etcd 健康后才启动。
+- 编排器停机宽限为 `stop_grace_period: 45s`（运行时停机预算 20s + 余量）；不要降低。
+- 示例面向本地验证，Redis/etcd 未启用生产认证/TLS；生产环境按
+  [deployment-modes](../../docs/v2/deployment-modes.md) 配置 Redis 认证/单 endpoint/noeviction、
+  etcd v3 认证/RBAC 或 K8s Lease RBAC、NTP、共享 S3 媒体与一致 keyring/trust/lockfile/外置插件。
+- 不要用 `state.backend: memory` 复制成单机生产配置；单机请保持 `sqlite`（或持久化 `file`）
+  与持久化数据卷。
 
 ## systemd
 
@@ -216,7 +292,9 @@ curl -sSf http://127.0.0.1:8090/metrics | grep remilia_v2
 
 ## 相关
 
+- [v2 部署模式（Single Node vs 分布式 HA）](../../docs/v2/deployment-modes.md)
 - [v2 快速开始](../../docs/v2/getting-started.md)
+- [多节点 Compose 示例](docker-compose.ha.yaml)、[节点 A 配置](ha/node-a.yaml)、[节点 B 配置](ha/node-b.yaml)
 - [v2 迁移与切换](../../docs/02-user-guides/V2_MIGRATION.md)
 - [切换/回滚演练](../../docs/02-user-guides/V2_CUTOVER_DRILL.md)
 - [v2 运维与故障排查](../../docs/02-user-guides/V2_TROUBLESHOOTING.md)
