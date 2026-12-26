@@ -218,7 +218,7 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `FSM` | `*fsm.Manager` |
 | `Scheduler` | `*scheduler.Scheduler` |
 | `I18n` | `*i18n.Bundle` |
-| `Logs` | `*logbuf.Buffer`；账号 Host 为按账号隔离的有界只读视图（不返回其他账号/未归属全局日志，写入前脱敏；#563） |
+| `Logs` | `plugin.LogBuffer`；账号 Host 为按账号隔离的有界只读视图（不返回其他账号/未归属全局日志，写入前脱敏；#563） |
 | `Audit` | `func(AuditRecord)` 结构化审计写入（未启用 auditlog 时为空操作） |
 | `Config` | `map[string]any`（`plugins.<name>`，经 ConfigSchema 校验/填默认值） |
 | `Logger` | `*slog.Logger` |
@@ -514,11 +514,11 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
 pctx.AITools.Register(ai.Tool{
     Name:        "lookup",                 // 逻辑名；暴露名见下
     Description: "查询本地能力",
-    Schema:      jsonx.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}`),
+    Schema:      ai.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}`),
     Permission:  "ai.tool.demo.lookup",    // 可为空（不额外检查）；仍受 tools.permissions 覆盖
     RequiresApproval: false,               // true 时需交互审批
     Timeout:          15 * time.Second,    // 0 使用 plugins.ai.tools.timeout（默认 30s，上限 5m）
-}, ai.ToolExecutorFunc(func(ctx context.Context, args jsonx.RawMessage) (string, error) {
+}, ai.ToolExecutorFunc(func(ctx context.Context, args ai.RawMessage) (string, error) {
     return "结果", nil
 }))
 _ = pctx.AITools.Unregister("lookup")      // 幂等；不存在返回 nil

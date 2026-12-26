@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
 // Role 是对话消息角色。
@@ -27,7 +25,7 @@ type ToolCall struct {
 	// Name 是工具名（对 MCP 工具是暴露给模型的名字）。
 	Name string `json:"name"`
 	// Arguments 是 JSON 对象；空值表示 {}。
-	Arguments jsonx.RawMessage `json:"arguments,omitempty"`
+	Arguments RawMessage `json:"arguments,omitempty"`
 }
 
 // ThinkingBlock 是 Anthropic extended thinking 返回的思考/脱敏思考块。
@@ -66,10 +64,10 @@ type Message struct {
 // ResponseFormat 是结构化输出请求配置。
 type ResponseFormat struct {
 	// Type 为 text、json_object 或 json_schema。
-	Type   string           `json:"type"`
-	Name   string           `json:"name,omitempty"`
-	Schema jsonx.RawMessage `json:"schema,omitempty"`
-	Strict bool             `json:"strict,omitempty"`
+	Type   string     `json:"type"`
+	Name   string     `json:"name,omitempty"`
+	Schema RawMessage `json:"schema,omitempty"`
+	Strict bool       `json:"strict,omitempty"`
 }
 
 // ReasoningConfig 是推理控制配置。
@@ -330,9 +328,9 @@ func parseEchoToolCalls(content string) []ToolCall {
 		if !validToolName(name) {
 			continue
 		}
-		args := jsonx.RawMessage("{}")
-		if raw = strings.TrimSpace(raw); raw != "" && jsonx.RawMessage(raw).IsValid() {
-			args = jsonx.RawMessage(append([]byte(nil), raw...))
+		args := RawMessage("{}")
+		if raw = strings.TrimSpace(raw); raw != "" && RawMessage(raw).IsValid() {
+			args = RawMessage(append([]byte(nil), raw...))
 		}
 		calls = append(calls, ToolCall{
 			ID:        fmt.Sprintf("echo_call_%d", len(calls)+1),

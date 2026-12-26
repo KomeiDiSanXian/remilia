@@ -262,7 +262,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			finalCalls = append(finalCalls, ToolCall{
 				ID:        id,
 				Name:      state.name,
-				Arguments: normalizeArguments(jsonx.RawMessage(state.args.Bytes())),
+				Arguments: normalizeArguments(RawMessage(state.args.Bytes())),
 			})
 		}
 		thinkingIndexes := make([]int, 0, len(thinkingStates))
@@ -347,14 +347,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			var payload struct {
 				Index        int `json:"index"`
 				ContentBlock struct {
-					Type      string           `json:"type"`
-					Text      string           `json:"text,omitempty"`
-					Thinking  string           `json:"thinking,omitempty"`
-					Signature string           `json:"signature,omitempty"`
-					Data      string           `json:"data,omitempty"`
-					ID        string           `json:"id,omitempty"`
-					Name      string           `json:"name,omitempty"`
-					Input     jsonx.RawMessage `json:"input,omitempty"`
+					Type      string     `json:"type"`
+					Text      string     `json:"text,omitempty"`
+					Thinking  string     `json:"thinking,omitempty"`
+					Signature string     `json:"signature,omitempty"`
+					Data      string     `json:"data,omitempty"`
+					ID        string     `json:"id,omitempty"`
+					Name      string     `json:"name,omitempty"`
+					Input     RawMessage `json:"input,omitempty"`
 				} `json:"content_block"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
@@ -557,7 +557,7 @@ type anthropicBlock struct {
 	Source    *anthropicSource `json:"source,omitempty"`
 	ID        string           `json:"id,omitempty"`
 	Name      string           `json:"name,omitempty"`
-	Input     jsonx.RawMessage `json:"input,omitempty"`
+	Input     RawMessage       `json:"input,omitempty"`
 	ToolUseID string           `json:"tool_use_id,omitempty"`
 	Content   []anthropicBlock `json:"content,omitempty"`
 	Title     string           `json:"title,omitempty"`
@@ -571,9 +571,9 @@ type anthropicSource struct {
 }
 
 type anthropicTool struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description,omitempty"`
-	InputSchema jsonx.RawMessage `json:"input_schema"`
+	Name        string     `json:"name"`
+	Description string     `json:"description,omitempty"`
+	InputSchema RawMessage `json:"input_schema"`
 }
 
 type anthropicThinking struct {
@@ -690,7 +690,7 @@ func (p *AnthropicProvider) buildRequest(req Request, stream bool) (anthropicReq
 	for _, tool := range req.Tools {
 		schema := tool.Schema
 		if len(schema) == 0 || !schema.IsValid() {
-			schema = jsonx.RawMessage(`{"type":"object","properties":{}}`)
+			schema = RawMessage(`{"type":"object","properties":{}}`)
 		}
 		out.Tools = append(out.Tools, anthropicTool{
 			Name:        tool.Name,
@@ -813,14 +813,14 @@ type anthropicResponse struct {
 }
 
 type anthropicResponseBlock struct {
-	Type      string           `json:"type"`
-	Text      string           `json:"text,omitempty"`
-	Thinking  string           `json:"thinking,omitempty"`
-	Signature string           `json:"signature,omitempty"`
-	Data      string           `json:"data,omitempty"`
-	ID        string           `json:"id,omitempty"`
-	Name      string           `json:"name,omitempty"`
-	Input     jsonx.RawMessage `json:"input,omitempty"`
+	Type      string     `json:"type"`
+	Text      string     `json:"text,omitempty"`
+	Thinking  string     `json:"thinking,omitempty"`
+	Signature string     `json:"signature,omitempty"`
+	Data      string     `json:"data,omitempty"`
+	ID        string     `json:"id,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	Input     RawMessage `json:"input,omitempty"`
 }
 
 func toAnthropicMessage(decoded anthropicResponse) (Message, string, error) {

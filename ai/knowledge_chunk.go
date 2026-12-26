@@ -509,7 +509,7 @@ type jsonDocumentInput struct {
 	Text      string            `json:"text,omitempty"`
 	Content   string            `json:"content,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
-	Scope     jsonx.RawMessage  `json:"scope,omitempty"`
+	Scope     RawMessage        `json:"scope,omitempty"`
 	UpdatedAt any               `json:"updated_at,omitempty"`
 }
 

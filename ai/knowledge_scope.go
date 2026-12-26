@@ -256,7 +256,7 @@ func ParseDocumentScopeJSON(data []byte) (DocumentScope, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return DocumentScope{}, fmt.Errorf("%w: scope must be a JSON object", ErrInvalidScope)
 	}
-	var fields map[string]jsonx.RawMessage
+	var fields map[string]RawMessage
 	if err := jsonx.Unmarshal(trimmed, &fields); err != nil {
 		return DocumentScope{}, fmt.Errorf("%w: decode scope: %v", ErrInvalidScope, err)
 	}

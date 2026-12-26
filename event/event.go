@@ -94,8 +94,8 @@ type Segment struct {
 	// MIME 是媒体类型，如 image/png。
 	MIME string `json:"mime,omitempty"`
 	// Size 是媒体字节数。
-	Size  int64                       `json:"size,omitempty"`
-	Extra map[string]jsonx.RawMessage `json:"extra,omitempty"`
+	Size  int64                 `json:"size,omitempty"`
+	Extra map[string]RawMessage `json:"extra,omitempty"`
 }
 
 // Chat 是会话标识。
@@ -133,7 +133,7 @@ type Caps struct {
 }
 
 // Refs 是平台扩展的版本化入口；键名由平台适配器声明。
-type Refs map[string]jsonx.RawMessage
+type Refs map[string]RawMessage
 
 // Event 是 v2 的不可变 wire 事件。
 type Event struct {

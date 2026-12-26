@@ -60,7 +60,7 @@ func (t *streamableHTTPTransport) Start(context.Context, *MCPClient) error { ret
 
 func (t *streamableHTTPTransport) Close() error { return nil }
 
-func (t *streamableHTTPTransport) RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (jsonx.RawMessage, error) {
+func (t *streamableHTTPTransport) RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (RawMessage, error) {
 	httpReq, err := t.newRequest(ctx, http.MethodPost, t.endpoint, payload, req.Method != "initialize")
 	if err != nil {
 		return nil, err
@@ -127,7 +127,7 @@ func (t *streamableHTTPTransport) newRequest(ctx context.Context, method, endpoi
 	return httpReq, nil
 }
 
-func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Reader, id int64) (jsonx.RawMessage, error) {
+func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Reader, id int64) (RawMessage, error) {
 	decoder := newSSEDecoder(r)
 	decoder.maxLine = int(t.client.resourceLimits.maxResponseBytes)
 	if decoder.maxLine <= 0 {
@@ -135,7 +135,7 @@ func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Re
 	}
 	var data []string
 	dataSize := 0
-	flush := func() (jsonx.RawMessage, bool, error) {
+	flush := func() (RawMessage, bool, error) {
 		if len(data) == 0 {
 			return nil, false, nil
 		}
@@ -242,15 +242,15 @@ func (c *MCPClient) httpError(resp *http.Response) error {
 }
 
 // decodeSSEResponse 解析完整响应体中的 SSE 消息（兼容旧测试与 fuzz 入口）。
-func decodeSSEResponse(r io.Reader, id int64) (jsonx.RawMessage, error) {
+func decodeSSEResponse(r io.Reader, id int64) (RawMessage, error) {
 	return decodeSSEResponseWithHandler(r, id, nil)
 }
 
-func decodeSSEResponseWithHandler(r io.Reader, id int64, onNotification MCPNotificationHandler) (jsonx.RawMessage, error) {
+func decodeSSEResponseWithHandler(r io.Reader, id int64, onNotification MCPNotificationHandler) (RawMessage, error) {
 	scanner := bufio.NewScanner(&mcpLimitedStream{r: r, left: maxMCPResponseBytes})
 	scanner.Buffer(make([]byte, 64*1024), maxMCPResponseBytes)
 	var data []string
-	flush := func() (jsonx.RawMessage, bool, error) {
+	flush := func() (RawMessage, bool, error) {
 		if len(data) == 0 {
 			return nil, false, nil
 		}
@@ -488,7 +488,7 @@ func (c *MCPClient) runHTTPWatch(ctx context.Context) (error, bool) {
 // --- Legacy HTTP+SSE transport (protocol 2024-11-05) ---
 
 type mcpAsyncResult struct {
-	result jsonx.RawMessage
+	result RawMessage
 	err    error
 }
 
@@ -745,7 +745,7 @@ func (t *legacySSETransport) messageEndpoint() string {
 	return t.messageURL
 }
 
-func (t *legacySSETransport) RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (jsonx.RawMessage, error) {
+func (t *legacySSETransport) RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (RawMessage, error) {
 	messageURL := t.messageEndpoint()
 	if messageURL == "" {
 		return nil, fmt.Errorf("%w: legacy sse message endpoint is not ready", ErrMCPTransport)

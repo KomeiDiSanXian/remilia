@@ -283,9 +283,9 @@ remilia plugin test --dir <plugin-dir>
 pctx.AITools.Register(ai.Tool{
     Name:        "lookup",
     Description: "示例工具",
-    Schema:      jsonx.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
+    Schema:      ai.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
     Permission:  "ai.tool.demo.lookup",
-}, ai.ToolExecutorFunc(func(ctx context.Context, args jsonx.RawMessage) (string, error) {
+}, ai.ToolExecutorFunc(func(ctx context.Context, args ai.RawMessage) (string, error) {
     return "ok", nil
 }))
 // 需要用户确认的敏感工具设置 RequiresApproval: true（使用 interaction token 单次审批）

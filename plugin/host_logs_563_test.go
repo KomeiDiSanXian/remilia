@@ -26,7 +26,7 @@ func TestHostAccountLogsViewAndLoggerMetadata563(t *testing.T) {
 	if _, err := shared.WriteAccount("t/p/a", []byte("account-A-own\n")); err != nil {
 		t.Fatalf("A write: %v", err)
 	}
-	var captured *logbuf.Buffer
+	var captured LogBuffer
 	reg := NewRegistry()
 	if err := reg.Register(func() *Descriptor {
 		return &Descriptor{
