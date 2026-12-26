@@ -106,6 +106,7 @@ nav:
       - v2 版本模型: notes/41-v2-versioning.md
       - v2 预发布兼容性策略: v2/pre-release-compatibility.md
       - v2 兼容性矩阵: v2/compatibility.md
+      - v2 API 稳定性承诺: v2/api-stability.md
       - 发布 runbook: 04-operations/RELEASE_RUNBOOK.md
       - Issue / PR 验收与验证规范: v2/acceptance.md
       - Issue / PR 体系建设背景: v2/issue_and_pr.md

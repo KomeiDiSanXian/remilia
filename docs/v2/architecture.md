@@ -168,4 +168,5 @@ handler 完成 → Spool.Commit(receipt)；handler 失败 → DLQ + 不提交（
 - [41 — v2 版本模型](../notes/41-v2-versioning.md)
 - [42 — 历史回放](../notes/42-v2-replay.md)、[43 — 出站流式](../notes/43-outbound-streaming.md)、[44 — 能力矩阵](../notes/44-capability-matrix.md)、[45 — drain/placement](../notes/45-v2-drain-placement.md)
 - [v2 兼容性矩阵](compatibility.md)
+- [v2 API 稳定性承诺与包清单](api-stability.md)
 - [v2 插件开发指南](plugin-development.md)、[WASM 运行时](../06-plugins/WASM_RUNTIME.md)、[插件供应链](../06-plugins/SUPPLY_CHAIN.md)、[插件包管理器](../06-plugins/PACKAGE_MANAGER.md)

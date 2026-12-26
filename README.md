@@ -74,6 +74,7 @@ Redis/etcd 集成测试通过 `REDIS_URL` / `ETCD_ENDPOINTS` 启用，未设置�
 - [v2 管理 API](docs/02-user-guides/API_SERVER.md) 与 [写 API/RBAC](docs/02-user-guides/WRITE_API.md)
 - [v2 内置插件](docs/v2/builtin-plugins.md)
 - [v2 架构总览](docs/v2/architecture.md)
+- [v2 API 稳定性承诺](docs/v2/api-stability.md)
 - [文档规范](docs/STYLE_GUIDE.md)
 
 v1 文档保留在 `docs/` 中并标注为历史；迁移前请先确认目标账号的平台/插件在 v2 的覆盖范围内。
