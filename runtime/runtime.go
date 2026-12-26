@@ -508,6 +508,24 @@ func dispatchEpochFromContext(ctx context.Context) (uint64, bool) {
 	return epoch, ok
 }
 
+// dispatchReceiptKey 绑定 spool 持久化记录的真实 receipt，供成功提交使用。
+//
+// #733：Event.DedupKey 可能与 delivery Receipt 不同；Commit 必须使用 stored receipt，
+// 否则 Memory/WAL 返回 ErrNotFound、Redis Stream 静默 no-op。
+type dispatchReceiptKey struct{}
+
+func withDispatchReceipt(ctx context.Context, receipt transport.Receipt) context.Context {
+	return context.WithValue(ctx, dispatchReceiptKey{}, receipt)
+}
+
+func dispatchReceiptFromContext(ctx context.Context) (transport.Receipt, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	receipt, ok := ctx.Value(dispatchReceiptKey{}).(transport.Receipt)
+	return receipt, ok
+}
+
 // resolveInteractionAcker 返回交互平台 ACK 的实现。
 //
 // 显式配置优先；否则按 Sources 顺序发现，最后尝试 Codec（嵌入式场景常把
@@ -1505,6 +1523,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 	dispatchEpoch := r.epoch.Load()
 	ctx = withDispatchEpoch(ctx, dispatchEpoch)
 	ctx = state.WithEpoch(ctx, dispatchEpoch)
+	ctx = withDispatchReceipt(ctx, item.stored.Receipt)
 	e, err := r.cfg.Codec.Decode(item.delivery)
 	if err != nil {
 		r.report(fmt.Errorf("runtime: decode: %w", err))
@@ -1722,10 +1741,14 @@ func (r *Runtime) wrapHandler() Handler {
 			return ErrNotActive
 		}
 		r.handled.Add(1)
-		if e.DedupKey == "" {
+		receipt := transport.Receipt(e.DedupKey)
+		if stored, ok := dispatchReceiptFromContext(ctx); ok && stored != "" {
+			receipt = stored
+		}
+		if receipt == "" {
 			return nil
 		}
-		if err := r.commitSpoolFenced(ctx, transport.Receipt(e.DedupKey), epoch); err != nil {
+		if err := r.commitSpoolFenced(ctx, receipt, epoch); err != nil {
 			return err
 		}
 		return nil
