@@ -72,7 +72,7 @@ OneBot（reverse/forward/http_post）、Telegram（polling/webhook）、Milky、
 
 ### DLQ 怎么处理？
 
-Redis outbox 的重试耗尽效果在 `{a:<tenant>/<platform>/<account>}:ob:dlq`；用 `remilia-dlq --list` / `--requeue=<stream-id>` 人工处理。handler 失败在 `dlq.enabled: true` 时写 `handler.jsonl`（默认 `data/<tenant>/<platform>/<account>/dlq/handler.jsonl`，可用 `dlq.dir` 覆盖）；用 `remilia dlq handlers list` 脱敏检查、`remilia dlq handlers redrive` 在停机/租约保护下重投，见 [Handler DLQ](04-operations/DLQ.md)。存储健康用 `remilia storage inspect` 只读诊断、`--repair` 离线安全修复，见 [存储检查与修复](04-operations/STORAGE.md)；密钥轮换用 `remilia state reencrypt`，见 [密钥轮换](04-operations/SECRETS.md)。
+Redis outbox 的重试耗尽效果在 `{a:<tenant>/<platform>/<account>}:ob:dlq`；用 `remilia-dlq --list` / `--requeue=<stream-id>` 人工处理。handler 失败在 `dlq.enabled: true` 时写 `handler.jsonl`（默认 `data/v2/<tenant>/<platform>/<account>/dlq/handler.jsonl`，可用 `dlq.dir` 覆盖）；用 `remilia dlq handlers list` 脱敏检查、`remilia dlq handlers redrive` 在停机/租约保护下重投，见 [Handler DLQ](04-operations/DLQ.md)。存储健康用 `remilia storage inspect` 只读诊断、`--repair` 离线安全修复，见 [存储检查与修复](04-operations/STORAGE.md)；密钥轮换用 `remilia state reencrypt`，见 [密钥轮换](04-operations/SECRETS.md)。
 
 ### 为什么回复重复？
 

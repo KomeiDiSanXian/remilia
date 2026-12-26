@@ -36,7 +36,7 @@ accounts:
 	if !enabled.Identity.Enabled || enabled.Identity.Backend != "file" {
 		t.Fatalf("identity = %+v", enabled.Identity)
 	}
-	if enabled.Identity.Dir != filepath.Join("data", "identity") {
+	if enabled.Identity.Dir != filepath.Join("data", "v2", "identity") {
 		t.Fatalf("identity.dir = %q", enabled.Identity.Dir)
 	}
 

@@ -362,7 +362,7 @@ type IdentityConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// Backend 是身份图存储：memory | file | redis；默认 memory。
 	Backend string `yaml:"backend"`
-	// Dir 是 file 后端的目录；默认 data/identity。不同租户按 namespace 隔离。
+	// Dir 是 file 后端的目录；默认 data/v2/identity。不同租户按 namespace 隔离。
 	Dir string `yaml:"dir"`
 	// Addr 是 redis 后端的地址；空值依次回退 state.addr、ha.spool.addr、
 	// ha.lease.addr。凭据使用共享 Redis 凭据（RedisCredentials，#536）。
@@ -377,10 +377,10 @@ type AdminConfig struct {
 	// Tokens 是命名 token 规则（#187）；每条规则必须显式提供 name/role。
 	Tokens []AdminTokenConfig `yaml:"tokens"`
 	// AuditPath 是写操作审计 JSONL 路径；admin.listen 非空时默认
-	// data/admin-audit.jsonl。
+	// data/v2/admin-audit.jsonl。
 	AuditPath string `yaml:"audit_path"`
 	// IdempotencyPath 是 Idempotency-Key 记录文件；admin.listen 非空时默认
-	// data/admin-idempotency.json。
+	// data/v2/admin-idempotency.json。
 	IdempotencyPath string `yaml:"idempotency_path"`
 	// IdempotencyTTL 是幂等记录保留时间；默认 24h。
 	IdempotencyTTL string `yaml:"idempotency_ttl"`
@@ -590,7 +590,7 @@ type EgressConfig struct {
 	Workers int `yaml:"workers"`
 	// DropPolicy 是队列满时的丢弃策略：drop_oldest（默认）| drop_newest。
 	DropPolicy string `yaml:"drop_policy"`
-	// DLQDir 是死信目录；空值默认 data/egress/dlq。
+	// DLQDir 是死信目录；空值默认 data/v2/egress/dlq。
 	DLQDir string `yaml:"dlq_dir"`
 	// DLQRetention 是 egress JSONL 死信的保留/轮转配置。
 	DLQRetention RetentionConfig `yaml:"dlq_retention"`
@@ -1420,7 +1420,7 @@ func (c *Config) applyDefaults() {
 			c.Egress.DropPolicy = string(egress.DropOldest)
 		}
 		if c.Egress.DLQDir == "" {
-			c.Egress.DLQDir = filepath.Join("data", "egress", "dlq")
+			c.Egress.DLQDir = DefaultDataPath("egress", "dlq")
 		}
 		c.Egress.DLQRetention.applyDefaults()
 		if c.Egress.DLQMaxListRecords <= 0 {
@@ -1479,7 +1479,7 @@ func (c *Config) applyDefaults() {
 		c.HA.Lease.Prefix = "lease:"
 	}
 	if c.HA.Lease.Dir == "" {
-		c.HA.Lease.Dir = filepath.Join("data", "lease")
+		c.HA.Lease.Dir = DefaultDataPath("lease")
 	}
 	if c.HA.Lease.TTL == "" {
 		c.HA.Lease.TTL = "10s"
@@ -1562,13 +1562,13 @@ func (c *Config) applyDefaults() {
 			}
 		}
 		if a.SpoolDir == "" {
-			a.SpoolDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "spool")
+			a.SpoolDir = DefaultDataPath(a.Tenant, a.Platform, a.Account, "spool")
 		}
 		if a.OutboxDir == "" {
-			a.OutboxDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "outbox")
+			a.OutboxDir = DefaultDataPath(a.Tenant, a.Platform, a.Account, "outbox")
 		}
 		if a.StateDir == "" {
-			a.StateDir = filepath.Join("data", a.Tenant, a.Platform, a.Account, "state")
+			a.StateDir = DefaultDataPath(a.Tenant, a.Platform, a.Account, "state")
 		}
 		if a.ReplyPolicy == "" {
 			a.ReplyPolicy = "fail"
@@ -1614,7 +1614,7 @@ func (c *Config) applyDefaults() {
 		c.Identity.Backend = "memory"
 	}
 	if c.Identity.Enabled && c.Identity.Dir == "" {
-		c.Identity.Dir = filepath.Join("data", "identity")
+		c.Identity.Dir = DefaultDataPath("identity")
 	}
 	if c.Identity.Enabled && c.Identity.Addr == "" {
 		switch {
@@ -1637,14 +1637,14 @@ func (c *Config) applyDefaults() {
 		c.Observability.PProf.Listen = c.Admin.Listen
 	}
 	if c.Observability.CoreDump.Enabled && c.Observability.CoreDump.Dir == "" {
-		c.Observability.CoreDump.Dir = filepath.Join("data", "coredump")
+		c.Observability.CoreDump.Dir = DefaultDataPath("coredump")
 	}
 	if c.Admin.Listen != "" {
 		if c.Admin.AuditPath == "" {
-			c.Admin.AuditPath = filepath.Join("data", "admin-audit.jsonl")
+			c.Admin.AuditPath = DefaultDataPath("admin-audit.jsonl")
 		}
 		if c.Admin.IdempotencyPath == "" {
-			c.Admin.IdempotencyPath = filepath.Join("data", "admin-idempotency.json")
+			c.Admin.IdempotencyPath = DefaultDataPath("admin-idempotency.json")
 		}
 		if c.Admin.IdempotencyTTL == "" {
 			c.Admin.IdempotencyTTL = "24h"
@@ -2698,7 +2698,16 @@ func (c *Config) AccountDLQDirPath(ac AccountConfig) string {
 	if c.DLQ.Dir != "" {
 		return filepath.Join(c.DLQ.Dir, ac.Tenant, ac.Platform, ac.Account)
 	}
-	return filepath.Join("data", ac.Tenant, ac.Platform, ac.Account, "dlq")
+	return DefaultDataPath(ac.Tenant, ac.Platform, ac.Account, "dlq")
+}
+
+// DefaultDataPath 返回 v2 默认数据根目录 data/v2 下的路径（#761）。
+// 与 v1 曾使用的 data/ 目录隔离，避免省略可选路径时混用旧数据。
+func DefaultDataPath(parts ...string) string {
+	all := make([]string, 0, 2+len(parts))
+	all = append(all, "data", "v2")
+	all = append(all, parts...)
+	return filepath.Join(all...)
 }
 
 // DisabledPlugins 返回显式 enabled: false 的插件集合。
