@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/leaktest"
@@ -16,66 +17,71 @@ import (
 // 恢复：worker 阻塞发送时填满 QueueSize=8 的队列，第 10 个入队必须返回
 // ErrBackpressure；释放后全部 9 个效果完成发送、Pending 归零且内部队列清空。
 func TestMemoryOutboxSoakBackpressureAndRecovery(t *testing.T) {
+	// #729：bubble 内以通道屏障与 WaitIdle 验证背压恢复，leaktest 保留在外层。
 	leaktest.Check(t)
-	ctx := context.Background()
-	sendStarted := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
-	var startedOnce sync.Once
-	var sent atomic.Int32
-	o, err := NewMemoryOutbox(ctx, OutboxConfig{
-		Workers:   1,
-		QueueSize: 8,
-		Send: func(context.Context, Effect) error {
-			startedOnce.Do(func() { close(sendStarted) })
-			<-release
-			sent.Add(1)
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewMemoryOutbox: %v", err)
-	}
-	t.Cleanup(func() { _ = o.Close(context.Background()) })
-	t.Cleanup(releaseSend)
-
-	if err := o.Enqueue(ctx, eff("inflight", "s")); err != nil {
-		t.Fatalf("Enqueue inflight: %v", err)
-	}
-	select {
-	case <-sendStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not start first send")
-	}
-	for i := range 8 {
-		if err := o.Enqueue(ctx, eff(fmt.Sprintf("queued-%d", i), "s")); err != nil {
-			t.Fatalf("Enqueue queued-%d: %v", i, err)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sendStarted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
+		var startedOnce sync.Once
+		var sent atomic.Int32
+		o, err := NewMemoryOutbox(ctx, OutboxConfig{
+			Workers:   1,
+			QueueSize: 8,
+			Send: func(context.Context, Effect) error {
+				startedOnce.Do(func() { close(sendStarted) })
+				<-release
+				sent.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMemoryOutbox: %v", err)
 		}
-	}
-	if err := o.Enqueue(ctx, eff("overflow", "s")); !errors.Is(err, ErrBackpressure) {
-		t.Fatalf("Enqueue overflow = %v, want ErrBackpressure", err)
-	}
-	o.mu.Lock()
-	queueLen := len(o.queues["s"].items)
-	pending := len(o.pending)
-	o.mu.Unlock()
-	if queueLen != 8 || pending != 9 {
-		t.Fatalf("queue=%d pending=%d, want 8/9", queueLen, pending)
-	}
-	releaseSend()
-	if err := o.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
-	if sent.Load() != 9 {
-		t.Fatalf("sent = %d, want 9", sent.Load())
-	}
-	o.mu.Lock()
-	queues, pendingMap, ready := len(o.queues), len(o.pending), len(o.ready)
-	o.mu.Unlock()
-	if queues != 0 || pendingMap != 0 || ready != 0 {
-		t.Fatalf("post-drain queues=%d pending=%d ready=%d, want 0/0/0", queues, pendingMap, ready)
-	}
+		defer func() {
+			releaseSend()
+			_ = o.Close(context.Background())
+		}()
+
+		if err := o.Enqueue(ctx, eff("inflight", "s")); err != nil {
+			t.Fatalf("Enqueue inflight: %v", err)
+		}
+		select {
+		case <-sendStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not start first send")
+		}
+		for i := range 8 {
+			if err := o.Enqueue(ctx, eff(fmt.Sprintf("queued-%d", i), "s")); err != nil {
+				t.Fatalf("Enqueue queued-%d: %v", i, err)
+			}
+		}
+		if err := o.Enqueue(ctx, eff("overflow", "s")); !errors.Is(err, ErrBackpressure) {
+			t.Fatalf("Enqueue overflow = %v, want ErrBackpressure", err)
+		}
+		o.mu.Lock()
+		queueLen := len(o.queues["s"].items)
+		pending := len(o.pending)
+		o.mu.Unlock()
+		if queueLen != 8 || pending != 9 {
+			t.Fatalf("queue=%d pending=%d, want 8/9", queueLen, pending)
+		}
+		releaseSend()
+		if err := o.WaitIdle(ctx); err != nil {
+			t.Fatalf("WaitIdle: %v", err)
+		}
+		if sent.Load() != 9 {
+			t.Fatalf("sent = %d, want 9", sent.Load())
+		}
+		o.mu.Lock()
+		queues, pendingMap, ready := len(o.queues), len(o.pending), len(o.ready)
+		o.mu.Unlock()
+		if queues != 0 || pendingMap != 0 || ready != 0 {
+			t.Fatalf("post-drain queues=%d pending=%d ready=%d, want 0/0/0", queues, pendingMap, ready)
+		}
+	})
 }
 
 // TestMemoryOutboxSoakRetryAndDeadLetterBounds 覆盖批量重试与死信边界：
@@ -83,92 +89,95 @@ func TestMemoryOutboxSoakBackpressureAndRecovery(t *testing.T) {
 // 永久失败键恰好尝试 3 次并各触发 1 次死信，其余成功各只投递 1 次，
 // Pending 清零后可继续恢复入队。
 func TestMemoryOutboxSoakRetryAndDeadLetterBounds(t *testing.T) {
+	// #729：bubble 内验证批量重试/死信边界，leaktest 保留在外层。
 	leaktest.Check(t)
-	ctx := context.Background()
-	var mu sync.Mutex
-	attempts := make(map[string]int)
-	var succeeded atomic.Int32
-	deadKeys := make(chan string, 40)
-	o, err := NewMemoryOutbox(ctx, OutboxConfig{
-		Workers:     4,
-		QueueSize:   16,
-		MaxAttempts: 3,
-		RetryDelay:  0,
-		Send: func(_ context.Context, e Effect) error {
-			mu.Lock()
-			attempts[e.DedupKey]++
-			attempt := attempts[e.DedupKey]
-			mu.Unlock()
-			if e.DedupKey[:1] == "d" {
-				return errors.New("permanent")
-			}
-			if attempt == 1 && e.DedupKey[:1] == "t" {
-				return errors.New("transient")
-			}
-			succeeded.Add(1)
-			return nil
-		},
-		OnDeadLetter: func(e Effect, _ error) {
-			deadKeys <- e.DedupKey
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewMemoryOutbox: %v", err)
-	}
-	t.Cleanup(func() { _ = o.Close(context.Background()) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var mu sync.Mutex
+		attempts := make(map[string]int)
+		var succeeded atomic.Int32
+		deadKeys := make(chan string, 40)
+		o, err := NewMemoryOutbox(ctx, OutboxConfig{
+			Workers:     4,
+			QueueSize:   16,
+			MaxAttempts: 3,
+			RetryDelay:  0,
+			Send: func(_ context.Context, e Effect) error {
+				mu.Lock()
+				attempts[e.DedupKey]++
+				attempt := attempts[e.DedupKey]
+				mu.Unlock()
+				if e.DedupKey[:1] == "d" {
+					return errors.New("permanent")
+				}
+				if attempt == 1 && e.DedupKey[:1] == "t" {
+					return errors.New("transient")
+				}
+				succeeded.Add(1)
+				return nil
+			},
+			OnDeadLetter: func(e Effect, _ error) {
+				deadKeys <- e.DedupKey
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMemoryOutbox: %v", err)
+		}
+		defer func() { _ = o.Close(context.Background()) }()
 
-	const total = 40
-	for i := range total {
-		key := fmt.Sprintf("s-%02d", i)
-		if i%5 == 0 {
-			key = fmt.Sprintf("dead-%02d", i)
-		} else if i%2 == 0 {
-			key = fmt.Sprintf("t-%02d", i)
+		const total = 40
+		for i := range total {
+			key := fmt.Sprintf("s-%02d", i)
+			if i%5 == 0 {
+				key = fmt.Sprintf("dead-%02d", i)
+			} else if i%2 == 0 {
+				key = fmt.Sprintf("t-%02d", i)
+			}
+			if err := o.Enqueue(ctx, eff(key, fmt.Sprintf("shard-%d", i%4))); err != nil {
+				t.Fatalf("Enqueue(%s): %v", key, err)
+			}
 		}
-		if err := o.Enqueue(ctx, eff(key, fmt.Sprintf("shard-%d", i%4))); err != nil {
-			t.Fatalf("Enqueue(%s): %v", key, err)
+		if err := o.WaitIdle(ctx); err != nil {
+			t.Fatalf("WaitIdle: %v", err)
 		}
-	}
-	if err := o.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
-	dead := 0
-	for range 8 {
-		select {
-		case <-deadKeys:
-			dead++
-		case <-time.After(5 * time.Second):
-			t.Fatalf("dead letter callbacks = %d, want 8", dead)
+		dead := 0
+		for range 8 {
+			select {
+			case <-deadKeys:
+				dead++
+			case <-time.After(5 * time.Second):
+				t.Fatalf("dead letter callbacks = %d, want 8", dead)
+			}
 		}
-	}
-	if dead != 8 || succeeded.Load() != 32 {
-		t.Fatalf("dead=%d succeeded=%d, want 8/32", dead, succeeded.Load())
-	}
-	if err := o.Enqueue(ctx, eff("after", "shard-0")); err != nil {
-		t.Fatalf("Enqueue after recovery: %v", err)
-	}
-	if err := o.WaitIdle(ctx); err != nil {
-		t.Fatalf("WaitIdle after recovery: %v", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	for i := range total {
-		key := fmt.Sprintf("s-%02d", i)
-		wantAttempts := 1
-		if i%5 == 0 {
-			key = fmt.Sprintf("dead-%02d", i)
-			wantAttempts = 3
-		} else if i%2 == 0 {
-			key = fmt.Sprintf("t-%02d", i)
-			wantAttempts = 2
+		if dead != 8 || succeeded.Load() != 32 {
+			t.Fatalf("dead=%d succeeded=%d, want 8/32", dead, succeeded.Load())
 		}
-		if got := attempts[key]; got != wantAttempts {
-			t.Fatalf("attempts[%s] = %d, want %d", key, got, wantAttempts)
+		if err := o.Enqueue(ctx, eff("after", "shard-0")); err != nil {
+			t.Fatalf("Enqueue after recovery: %v", err)
 		}
-	}
-	if o.Pending() != 0 {
-		t.Fatalf("pending after recovery = %d, want 0", o.Pending())
-	}
+		if err := o.WaitIdle(ctx); err != nil {
+			t.Fatalf("WaitIdle after recovery: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for i := range total {
+			key := fmt.Sprintf("s-%02d", i)
+			wantAttempts := 1
+			if i%5 == 0 {
+				key = fmt.Sprintf("dead-%02d", i)
+				wantAttempts = 3
+			} else if i%2 == 0 {
+				key = fmt.Sprintf("t-%02d", i)
+				wantAttempts = 2
+			}
+			if got := attempts[key]; got != wantAttempts {
+				t.Fatalf("attempts[%s] = %d, want %d", key, got, wantAttempts)
+			}
+		}
+		if o.Pending() != 0 {
+			t.Fatalf("pending after recovery = %d, want 0", o.Pending())
+		}
+	})
 }
 
 // TestMemoryOutboxSoakDoneRetentionBounds 覆盖 DoneRetention 周期性淘汰：

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -615,21 +616,25 @@ func TestOnlineTransportErrorRedaction(t *testing.T) {
 	}
 }
 
+// TestPerCheckTimeoutDoesNotAbortOthers 验证单项检查超时不会中断其余检查。
+// #729：使用 synctest 虚拟时钟推进 20ms 单项超时，避免真实等待。
 func TestPerCheckTimeoutDoesNotAbortOthers(t *testing.T) {
-	in := baseInput(t)
-	in.Timeout = 20 * time.Millisecond
-	in.Config.State = StateBackend{Backend: "redis", Addr: "127.0.0.1:6379"}
-	in.Probe = blockingProbe{}
-	report := Run(context.Background(), in)
-	if len(report.Checks) != 12 {
-		t.Fatalf("checks = %d", len(report.Checks))
-	}
-	if check := findCheck(t, report, "state-backend"); check.Status != StatusFail {
-		t.Fatalf("state = %+v", check)
-	}
-	if check := findCheck(t, report, "config"); check.Status != StatusPass {
-		t.Fatalf("config should still run: %+v", check)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		in := baseInput(t)
+		in.Timeout = 20 * time.Millisecond
+		in.Config.State = StateBackend{Backend: "redis", Addr: "127.0.0.1:6379"}
+		in.Probe = blockingProbe{}
+		report := Run(context.Background(), in)
+		if len(report.Checks) != 12 {
+			t.Fatalf("checks = %d", len(report.Checks))
+		}
+		if check := findCheck(t, report, "state-backend"); check.Status != StatusFail {
+			t.Fatalf("state = %+v", check)
+		}
+		if check := findCheck(t, report, "config"); check.Status != StatusPass {
+			t.Fatalf("config should still run: %+v", check)
+		}
+	})
 }
 
 func TestConfigErrorRedaction(t *testing.T) {

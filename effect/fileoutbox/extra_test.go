@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -463,79 +464,84 @@ func TestFileOutboxMultiShardFIFOParallel(t *testing.T) {
 }
 
 func TestFileOutboxCloseDuringRetryLeavesEffectForReplay(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	var calls int
-	var mu sync.Mutex
-	started := make(chan struct{}, 1)
-	o, err := OpenAndStart(ctx, Config{
-		Dir:         dir,
-		Workers:     1,
-		MaxAttempts: 5,
-		RetryDelay:  time.Hour,
-		Send: func(context.Context, effect.Effect) error {
-			mu.Lock()
-			calls++
-			mu.Unlock()
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			return errors.New("transient")
-		},
-	})
-	if err != nil {
-		t.Fatalf("OpenAndStart: %v", err)
-	}
-	if err := o.Enqueue(ctx, eff("retry-me", "s")); err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("send did not start")
-	}
-	done := make(chan error, 1)
-	go func() { done <- o.Close(ctx) }()
-	select {
-	case err := <-done:
+	// #729：使用 synctest 虚拟 RetryDelay 与通道屏障，Close 必须立即唤醒退避等待。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		var calls int
+		var mu sync.Mutex
+		started := make(chan struct{}, 1)
+		o, err := OpenAndStart(ctx, Config{
+			Dir:         dir,
+			Workers:     1,
+			MaxAttempts: 5,
+			RetryDelay:  time.Hour,
+			Send: func(context.Context, effect.Effect) error {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				return errors.New("transient")
+			},
+		})
 		if err != nil {
-			t.Fatalf("Close: %v", err)
+			t.Fatalf("OpenAndStart: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close hung in RetryDelay sleep instead of waking on close signal")
-	}
-	mu.Lock()
-	gotCalls := calls
-	mu.Unlock()
-	if gotCalls != 1 {
-		t.Fatalf("send calls after Close = %d, want 1 (no retry after close)", gotCalls)
-	}
+		defer func() { _ = o.Close(context.Background()) }()
+		if err := o.Enqueue(ctx, eff("retry-me", "s")); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("send did not start")
+		}
+		done := make(chan error, 1)
+		go func() { done <- o.Close(ctx) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close hung in RetryDelay sleep instead of waking on close signal")
+		}
+		mu.Lock()
+		gotCalls := calls
+		mu.Unlock()
+		if gotCalls != 1 {
+			t.Fatalf("send calls after Close = %d, want 1 (no retry after close)", gotCalls)
+		}
 
-	// 未 commit 的效果必须仍在日志中，重开后重放。
-	replayed := make(chan string, 2)
-	o2, err := OpenAndStart(ctx, Config{
-		Dir:     dir,
-		Workers: 1,
-		Send: func(_ context.Context, e effect.Effect) error {
-			replayed <- e.DedupKey
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	select {
-	case got := <-replayed:
-		if got != "retry-me" {
-			t.Fatalf("replayed = %q, want retry-me", got)
+		// 未 commit 的效果必须仍在日志中，重开后重放。
+		replayed := make(chan string, 2)
+		o2, err := OpenAndStart(ctx, Config{
+			Dir:     dir,
+			Workers: 1,
+			Send: func(_ context.Context, e effect.Effect) error {
+				replayed <- e.DedupKey
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("uncommitted effect was not replayed after reopen")
-	}
-	if err := o2.Close(ctx); err != nil {
-		t.Fatalf("Close 2: %v", err)
-	}
+		defer func() { _ = o2.Close(context.Background()) }()
+		select {
+		case got := <-replayed:
+			if got != "retry-me" {
+				t.Fatalf("replayed = %q, want retry-me", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("uncommitted effect was not replayed after reopen")
+		}
+		if err := o2.Close(ctx); err != nil {
+			t.Fatalf("Close 2: %v", err)
+		}
+	})
 }
 
 func TestFileOutboxEnqueueValidation(t *testing.T) {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -126,49 +128,55 @@ func TestManagerReplaceDeclarativeValidatesReplacesIdempotentlyAndPreservesOther
 }
 
 func TestManagerReplaceDeclarativeRejectsRunningJob(t *testing.T) {
-	fake := newFakeScheduler()
-	m := NewManager(WithScheduler(fake), WithClock(func() time.Time { return time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC) }))
-	fn := func(context.Context) error { return nil }
-	if err := m.Register(Spec{ID: "run", Schedule: "* * * * *"}, fn); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := m.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = m.Stop(ctx)
+	// #729：拒绝替换运行中任务的屏障在 synctest 气泡内验证；失败路径同样释放任务。
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeScheduler()
+		m := NewManager(WithScheduler(fake), WithClock(func() time.Time { return time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC) }))
+		fn := func(context.Context) error { return nil }
+		if err := m.Register(Spec{ID: "run", Schedule: "* * * * *"}, fn); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = m.Stop(ctx)
+		})
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseNow)
+		if err := m.Register(Spec{ID: "block"}, func(context.Context) error {
+			close(started)
+			<-release
+			return nil
+		}); err != nil {
+			t.Fatalf("Register block: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- m.Run(context.Background(), "block") }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocking job did not start (test barrier)")
+		}
+		err := m.ReplaceDeclarative([]string{"block"}, []Spec{{ID: "block", Schedule: "@hourly"}}, fn)
+		if !errors.Is(err, ErrOverlap) {
+			releaseNow()
+			<-done
+			t.Fatalf("running job replacement err = %v, want ErrOverlap", err)
+		}
+		releaseNow()
+		if runErr := <-done; runErr != nil {
+			t.Fatalf("block Run: %v", runErr)
+		}
+		if _, ok := m.Status("block"); !ok {
+			t.Fatal("running job removed after rejected replace")
+		}
 	})
-	started := make(chan struct{})
-	release := make(chan struct{})
-	if err := m.Register(Spec{ID: "block"}, func(context.Context) error {
-		close(started)
-		<-release
-		return nil
-	}); err != nil {
-		t.Fatalf("Register block: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- m.Run(context.Background(), "block") }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("blocking job did not start (test barrier)")
-	}
-	err := m.ReplaceDeclarative([]string{"block"}, []Spec{{ID: "block", Schedule: "@hourly"}}, fn)
-	if !errors.Is(err, ErrOverlap) {
-		close(release)
-		<-done
-		t.Fatalf("running job replacement err = %v, want ErrOverlap", err)
-	}
-	close(release)
-	if runErr := <-done; runErr != nil {
-		t.Fatalf("block Run: %v", runErr)
-	}
-	if _, ok := m.Status("block"); !ok {
-		t.Fatal("running job removed after rejected replace")
-	}
 }
 
 func TestManagerReplaceDeclarativeRollsBackOnPersistenceFailure(t *testing.T) {

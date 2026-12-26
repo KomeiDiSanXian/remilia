@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -86,49 +88,55 @@ func TestJobManagerSoakHistoryBoundsAndRetryRecovery(t *testing.T) {
 // 跳过与历史上界：任务阻塞期间第二次触发返回 ErrOverlap 且只记录 skip；
 // 释放后首个运行成功，历史受 historyLimit=2 限制且执行次数恰好 1。
 func TestJobManagerSoakOverlapAndHistoryBound(t *testing.T) {
-	m := NewManager(WithHistoryLimit(2))
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var executions atomic.Int32
-	if err := m.Register(Spec{ID: "blocking"}, func(context.Context) error {
-		executions.Add(1)
-		close(started)
-		<-release
-		return nil
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- m.Run(t.Context(), "blocking") }()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocking job did not start")
-	}
-	if err := m.Run(t.Context(), "blocking"); !errors.Is(err, ErrOverlap) {
-		t.Fatalf("overlapping Run = %v, want ErrOverlap", err)
-	}
-	close(release)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("first Run: %v", err)
+	// #729：重叠跳过与历史上界在 synctest 气泡内确定性验证。
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(WithHistoryLimit(2))
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseNow)
+		var executions atomic.Int32
+		if err := m.Register(Spec{ID: "blocking"}, func(context.Context) error {
+			executions.Add(1)
+			close(started)
+			<-release
+			return nil
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("first Run did not finish")
-	}
-	if executions.Load() != 1 {
-		t.Fatalf("executions = %d, want 1", executions.Load())
-	}
-	history, ok := m.History("blocking", 0)
-	if !ok || len(history) != 2 {
-		t.Fatalf("history = (%d, %v), want 2 (skipped + success)", len(history), ok)
-	}
-	if !history[0].Skipped || !history[1].Success {
-		t.Fatalf("history = %+v, want skipped then success", history)
-	}
-	status, _ := m.Status("blocking")
-	if status.Runs != 1 || status.Skips != 1 || status.State != StateSucceeded {
-		t.Fatalf("status = %+v, want runs=1 skips=1 succeeded", status)
-	}
+		done := make(chan error, 1)
+		go func() { done <- m.Run(t.Context(), "blocking") }()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocking job did not start")
+		}
+		if err := m.Run(t.Context(), "blocking"); !errors.Is(err, ErrOverlap) {
+			t.Fatalf("overlapping Run = %v, want ErrOverlap", err)
+		}
+		releaseNow()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("first Run: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("first Run did not finish")
+		}
+		if executions.Load() != 1 {
+			t.Fatalf("executions = %d, want 1", executions.Load())
+		}
+		history, ok := m.History("blocking", 0)
+		if !ok || len(history) != 2 {
+			t.Fatalf("history = (%d, %v), want 2 (skipped + success)", len(history), ok)
+		}
+		if !history[0].Skipped || !history[1].Success {
+			t.Fatalf("history = %+v, want skipped then success", history)
+		}
+		status, _ := m.Status("blocking")
+		if status.Runs != 1 || status.Skips != 1 || status.State != StateSucceeded {
+			t.Fatalf("status = %+v, want runs=1 skips=1 succeeded", status)
+		}
+	})
 }

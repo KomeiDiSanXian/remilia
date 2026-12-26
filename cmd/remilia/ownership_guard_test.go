@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
@@ -197,83 +198,107 @@ func TestOwnershipGuardAbortsOnLeaseLoss(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assigner := &guardFakeAssigner{renewErr: tc.renewErr}
-			h := newGuardHarness(t, assigner)
-			h.blockAfterAcquire()
-			resultCh := make(chan guardAcquireResult, 1)
-			go func() {
-				g, err := acquireOwnershipGuardWith(context.Background(), testGuardConfig(), testGuardRefs(), false, true, h.hooks)
-				resultCh <- guardAcquireResult{guard: g, err: err}
-			}()
+			// #729：续约失败/租约丢失路径使用注入时钟与手动 ticker，在 synctest 气泡内验证。
+			synctest.Test(t, func(t *testing.T) {
+				assigner := &guardFakeAssigner{renewErr: tc.renewErr}
+				h := newGuardHarness(t, assigner)
+				h.blockAfterAcquire()
+				resultCh := make(chan guardAcquireResult, 1)
+				var g *ownershipGuard
+				t.Cleanup(func() {
+					h.releaseBlock()
+					synctest.Wait()
+					if g == nil {
+						select {
+						case g = <-h.guardCh:
+						default:
+						}
+					}
+					if g == nil {
+						select {
+						case res := <-resultCh:
+							g = res.guard
+						default:
+						}
+					}
+					if g != nil {
+						_ = g.Close()
+					}
+				})
+				go func() {
+					g, err := acquireOwnershipGuardWith(context.Background(), testGuardConfig(), testGuardRefs(), false, true, h.hooks)
+					resultCh <- guardAcquireResult{guard: g, err: err}
+				}()
 
-			var g *ownershipGuard
-			select {
-			case g = <-h.guardCh:
-			case res := <-resultCh:
-				t.Fatalf("acquire returned before test barrier: guard=%v err=%v", res.guard != nil, res.err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for ownership guard acquisition")
-			}
-			advanced := h.now.Add(7 * time.Second)
-			h.setNow(advanced)
-			h.tickCh <- h.now
+				select {
+				case g = <-h.guardCh:
+				case res := <-resultCh:
+					g = res.guard
+					t.Fatalf("acquire returned before test barrier: guard=%v err=%v", res.guard != nil, res.err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for ownership guard acquisition")
+				}
+				advanced := h.now.Add(7 * time.Second)
+				h.setNow(advanced)
+				h.tickCh <- h.now
 
-			waitGuardCanceled(t, g)
-			lost := g.Err()
-			if !errors.Is(lost, ErrLeaseLost) {
-				t.Fatalf("guard.Err() = %v, want ErrLeaseLost", lost)
-			}
-			if tc.wantLease != nil && !errors.Is(lost, tc.wantLease) {
-				t.Fatalf("guard.Err() = %v, want wrapped %v", lost, tc.wantLease)
-			}
-			if !strings.Contains(lost.Error(), tc.wantInText) {
-				t.Fatalf("guard.Err() = %q, want substring %q", lost, tc.wantInText)
-			}
-			if !errors.Is(g.Context().Err(), context.Canceled) {
-				t.Fatalf("guard context err = %v, want context.Canceled", g.Context().Err())
-			}
-			renewed := assigner.renewedLeases()
-			if len(renewed) != 1 {
-				t.Fatalf("renew calls = %d, want 1", len(renewed))
-			}
-			wantExpiry := advanced.Add(ttl)
-			if !renewed[0].Expires.Equal(wantExpiry) {
-				t.Fatalf("renew lease expiry = %s, want injected now+ttl %s", renewed[0].Expires, wantExpiry)
-			}
+				waitGuardCanceled(t, g)
+				lost := g.Err()
+				if !errors.Is(lost, ErrLeaseLost) {
+					t.Fatalf("guard.Err() = %v, want ErrLeaseLost", lost)
+				}
+				if tc.wantLease != nil && !errors.Is(lost, tc.wantLease) {
+					t.Fatalf("guard.Err() = %v, want wrapped %v", lost, tc.wantLease)
+				}
+				if !strings.Contains(lost.Error(), tc.wantInText) {
+					t.Fatalf("guard.Err() = %q, want substring %q", lost, tc.wantInText)
+				}
+				if !errors.Is(g.Context().Err(), context.Canceled) {
+					t.Fatalf("guard context err = %v, want context.Canceled", g.Context().Err())
+				}
+				renewed := assigner.renewedLeases()
+				if len(renewed) != 1 {
+					t.Fatalf("renew calls = %d, want 1", len(renewed))
+				}
+				wantExpiry := advanced.Add(ttl)
+				if !renewed[0].Expires.Equal(wantExpiry) {
+					t.Fatalf("renew lease expiry = %s, want injected now+ttl %s", renewed[0].Expires, wantExpiry)
+				}
 
-			h.releaseBlock()
-			var res guardAcquireResult
-			select {
-			case res = <-resultCh:
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for guard acquisition result")
-			}
-			if res.err != nil || res.guard != g {
-				t.Fatalf("acquire result = guard:%p err:%v, want same guard and nil error", res.guard, res.err)
-			}
-			closeErr := g.Close()
-			if !errors.Is(closeErr, ErrLeaseLost) {
-				t.Fatalf("Close error = %v, want ErrLeaseLost", closeErr)
-			}
-			if tc.wantLease != nil && !errors.Is(closeErr, tc.wantLease) {
-				t.Fatalf("Close error = %v, want wrapped %v", closeErr, tc.wantLease)
-			}
-			again := g.Close()
-			if again == nil || again.Error() != closeErr.Error() {
-				t.Fatalf("second Close = %v, want same error as first (%v)", again, closeErr)
-			}
-			released := assigner.releasedLeases()
-			if len(released) != 1 || released[0].Key != "account/default/onebot/10001" {
-				t.Fatalf("released leases = %+v, want account lease", released)
-			}
-			countAfterClose := assigner.renewCount()
-			select {
-			case h.tickCh <- advanced:
-			default:
-			}
-			if got := assigner.renewCount(); got != countAfterClose {
-				t.Fatalf("renew continued after Close: %d -> %d", countAfterClose, got)
-			}
+				h.releaseBlock()
+				var res guardAcquireResult
+				select {
+				case res = <-resultCh:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for guard acquisition result")
+				}
+				if res.err != nil || res.guard != g {
+					t.Fatalf("acquire result = guard:%p err:%v, want same guard and nil error", res.guard, res.err)
+				}
+				closeErr := g.Close()
+				if !errors.Is(closeErr, ErrLeaseLost) {
+					t.Fatalf("Close error = %v, want ErrLeaseLost", closeErr)
+				}
+				if tc.wantLease != nil && !errors.Is(closeErr, tc.wantLease) {
+					t.Fatalf("Close error = %v, want wrapped %v", closeErr, tc.wantLease)
+				}
+				again := g.Close()
+				if again == nil || again.Error() != closeErr.Error() {
+					t.Fatalf("second Close = %v, want same error as first (%v)", again, closeErr)
+				}
+				released := assigner.releasedLeases()
+				if len(released) != 1 || released[0].Key != "account/default/onebot/10001" {
+					t.Fatalf("released leases = %+v, want account lease", released)
+				}
+				countAfterClose := assigner.renewCount()
+				select {
+				case h.tickCh <- advanced:
+				default:
+				}
+				if got := assigner.renewCount(); got != countAfterClose {
+					t.Fatalf("renew continued after Close: %d -> %d", countAfterClose, got)
+				}
+			})
 		})
 	}
 }

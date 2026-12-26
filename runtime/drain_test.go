@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -119,62 +120,69 @@ func newDrainRuntime(t *testing.T, account identity.AccountRef, sp *spool.Memory
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = rt.Stop(ctx)
+		_ = outbox.Close(context.Background())
 	})
 	return rt
 }
 
 // TestRuntimeDrainSettlesInFlightEffects 覆盖 drain 的核心顺序：停止 intake 后
 // 已 append 的事件仍会执行并发送效果，spool pending 归零后 Drain 才返回。
+// #729 迁移到 synctest，用 Wait 取代真实时间轮询。
 func TestRuntimeDrainSettlesInFlightEffects(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "drain"}
-	src := mock.NewSource(account)
-	sp := spool.NewMemory()
-	rec := &effectRecorder{}
-	rt := newDrainRuntime(t, account, sp, src, rec)
-	if err := rt.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	for i := range 3 {
-		if !src.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("r%d", i)), Raw: transport.RawEvent{Payload: []byte("ping")}}) {
-			t.Fatalf("push r%d failed", i)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "drain"}
+		src := mock.NewSource(account)
+		sp := spool.NewMemory()
+		rec := &effectRecorder{}
+		rt := newDrainRuntime(t, account, sp, src, rec)
+		if err := rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
 		}
-	}
-	waitRecorder(t, rec, 3)
+		for i := range 3 {
+			if !src.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("r%d", i)), Raw: transport.RawEvent{Payload: []byte("ping")}}) {
+				t.Fatalf("push r%d failed", i)
+			}
+		}
+		synctest.Wait()
+		if got := rec.count(); got != 3 {
+			t.Fatalf("effects = %d, want 3", got)
+		}
 
-	res, err := rt.Drain(ctx)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if res.Phase != DrainPhaseDrained || res.Reason != lease.ReasonDrained {
-		t.Fatalf("drain result = %+v", res)
-	}
-	if res.SpoolPending != 0 || res.OutboxPending != 0 {
-		t.Fatalf("drain pending = spool %d outbox %d", res.SpoolPending, res.OutboxPending)
-	}
-	if got := sp.Stats().Pending; got != 0 {
-		t.Fatalf("spool pending = %d, want 0", got)
-	}
-	if got := rec.count(); got != 3 {
-		t.Fatalf("effects = %d, want 3", got)
-	}
-	// 同一 chat 的事件串行处理，outbox 同 shard FIFO：效果顺序必须与事件顺序一致。
-	effects := rec.snapshot()
-	for i, e := range effects {
-		if want := fmt.Sprintf("eff-r%d", i); e.DedupKey != want {
-			t.Fatalf("effect[%d] = %s, want %s", i, e.DedupKey, want)
+		res, err := rt.Drain(ctx)
+		if err != nil {
+			t.Fatalf("Drain: %v", err)
 		}
-	}
-	if rt.Ready() {
-		t.Fatal("draining runtime must not be Ready")
-	}
-	if err := rt.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if got := rt.DrainPhase(); got != DrainPhaseStopped {
-		t.Fatalf("phase after Stop = %s", got)
-	}
+		if res.Phase != DrainPhaseDrained || res.Reason != lease.ReasonDrained {
+			t.Fatalf("drain result = %+v", res)
+		}
+		if res.SpoolPending != 0 || res.OutboxPending != 0 {
+			t.Fatalf("drain pending = spool %d outbox %d", res.SpoolPending, res.OutboxPending)
+		}
+		if got := sp.Stats().Pending; got != 0 {
+			t.Fatalf("spool pending = %d, want 0", got)
+		}
+		if got := rec.count(); got != 3 {
+			t.Fatalf("effects = %d, want 3", got)
+		}
+		// 同一 chat 的事件串行处理，outbox 同 shard FIFO：效果顺序必须与事件顺序一致。
+		effects := rec.snapshot()
+		for i, e := range effects {
+			if want := fmt.Sprintf("eff-r%d", i); e.DedupKey != want {
+				t.Fatalf("effect[%d] = %s, want %s", i, e.DedupKey, want)
+			}
+		}
+		if rt.Ready() {
+			t.Fatal("draining runtime must not be Ready")
+		}
+		if err := rt.Stop(ctx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if got := rt.DrainPhase(); got != DrainPhaseStopped {
+			t.Fatalf("phase after Stop = %s", got)
+		}
+	})
 }
 
 // TestRuntimeDrainCompletesWithConcurrentWALDuplicateReceipt 覆盖 #350 的
@@ -246,95 +254,110 @@ func TestRuntimeDrainCompletesWithConcurrentWALDuplicateReceipt(t *testing.T) {
 }
 
 // TestRuntimeDrainContextExpiry 覆盖 ctx 到期：返回类型化错误、保留 partial
-// drain 状态，并且运行时仍然可以被 Stop。
+// drain 状态，并且运行时仍然可以被 Stop。#729 迁移到 synctest，50ms 期限由
+// 虚拟时钟确定性触发。
 func TestRuntimeDrainContextExpiry(t *testing.T) {
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "ctx"}
-	src := mock.NewSource(account)
-	sp := spool.NewMemory()
-	rec := &effectRecorder{}
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var once sync.Once
-	outbox, err := effect.NewMemoryOutbox(context.Background(), effect.OutboxConfig{
-		Workers: 1,
-		Send:    rec.send,
-	})
-	if err != nil {
-		t.Fatalf("NewMemoryOutbox: %v", err)
-	}
-	var rt *Runtime
-	rt, err = New(Config{
-		Account:     account,
-		Sources:     []transport.Source{src},
-		Codec:       drainCodec{},
-		Spool:       sp,
-		Outbox:      outbox,
-		CloseOutbox: true,
-		Handler: HandlerFunc(func(ctx context.Context, e event.Event) error {
-			once.Do(func() { started <- struct{}{} })
-			<-release
-			return rt.Emit(ctx, effect.Effect{
-				ID: "eff", DedupKey: "eff", ShardKey: "s", Chat: e.Chat, Action: effect.ActionSend,
-			})
-		}),
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if err := rt.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if !src.Push(transport.Delivery{Receipt: "r1"}) {
-		t.Fatal("push failed")
-	}
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not start")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "ctx"}
+		src := mock.NewSource(account)
+		sp := spool.NewMemory()
+		rec := &effectRecorder{}
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var once sync.Once
+		outbox, err := effect.NewMemoryOutbox(context.Background(), effect.OutboxConfig{
+			Workers: 1,
+			Send:    rec.send,
+		})
+		if err != nil {
+			t.Fatalf("NewMemoryOutbox: %v", err)
+		}
+		var rt *Runtime
+		rt, err = New(Config{
+			Account:     account,
+			Sources:     []transport.Source{src},
+			Codec:       drainCodec{},
+			Spool:       sp,
+			Outbox:      outbox,
+			CloseOutbox: true,
+			Handler: HandlerFunc(func(ctx context.Context, e event.Event) error {
+				once.Do(func() { started <- struct{}{} })
+				<-release
+				return rt.Emit(ctx, effect.Effect{
+					ID: "eff", DedupKey: "eff", ShardKey: "s", Chat: e.Chat, Action: effect.ActionSend,
+				})
+			}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		var releaseOnce sync.Once
+		releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+		defer func() {
+			releaseHandler()
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stopCancel()
+			_ = rt.Stop(stopCtx)
+			_ = outbox.Close(context.Background())
+		}()
+		if err := rt.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if !src.Push(transport.Delivery{Receipt: "r1"}) {
+			t.Fatal("push failed")
+		}
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("handler did not start")
+		}
 
-	drainCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	res, err := rt.Drain(drainCtx)
-	if err == nil {
-		t.Fatal("Drain should fail on ctx expiry")
-	}
-	if !errors.Is(err, ErrDrainIncomplete) {
-		t.Fatalf("error = %v, want ErrDrainIncomplete", err)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want deadline exceeded", err)
-	}
-	var incomplete *DrainIncompleteError
-	if !errors.As(err, &incomplete) || incomplete.Stage != DrainStageChats {
-		t.Fatalf("incomplete = %+v", incomplete)
-	}
-	if res.Phase != DrainPhaseDraining {
-		t.Fatalf("phase = %s, want draining", res.Phase)
-	}
-	if got := rt.DrainPhase(); got != DrainPhaseDraining {
-		t.Fatalf("runtime phase = %s", got)
-	}
+		drainCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		res, err := rt.Drain(drainCtx)
+		if err == nil {
+			t.Fatal("Drain should fail on ctx expiry")
+		}
+		if !errors.Is(err, ErrDrainIncomplete) {
+			t.Fatalf("error = %v, want ErrDrainIncomplete", err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want deadline exceeded", err)
+		}
+		var incomplete *DrainIncompleteError
+		if !errors.As(err, &incomplete) || incomplete.Stage != DrainStageChats {
+			t.Fatalf("incomplete = %+v", incomplete)
+		}
+		if res.Phase != DrainPhaseDraining {
+			t.Fatalf("phase = %s, want draining", res.Phase)
+		}
+		if got := rt.DrainPhase(); got != DrainPhaseDraining {
+			t.Fatalf("runtime phase = %s", got)
+		}
 
-	close(release)
-	retryCtx, retryCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer retryCancel()
-	retry, err := rt.Drain(retryCtx)
-	if err != nil {
-		t.Fatalf("Drain retry: %v", err)
-	}
-	if retry.Phase != DrainPhaseDrained {
-		t.Fatalf("retry phase = %s", retry.Phase)
-	}
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer stopCancel()
-	if err := rt.Stop(stopCtx); err != nil {
-		t.Fatalf("Stop after incomplete drain: %v", err)
-	}
-	waitRecorder(t, rec, 1)
-	if got := sp.Stats().Pending; got != 0 {
-		t.Fatalf("spool pending = %d after Stop", got)
-	}
+		releaseHandler()
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer retryCancel()
+		retry, err := rt.Drain(retryCtx)
+		if err != nil {
+			t.Fatalf("Drain retry: %v", err)
+		}
+		if retry.Phase != DrainPhaseDrained {
+			t.Fatalf("retry phase = %s", retry.Phase)
+		}
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopCancel()
+		if err := rt.Stop(stopCtx); err != nil {
+			t.Fatalf("Stop after incomplete drain: %v", err)
+		}
+		if got := rec.count(); got != 1 {
+			t.Fatalf("effects = %d, want 1", got)
+		}
+		if got := sp.Stats().Pending; got != 0 {
+			t.Fatalf("spool pending = %d after Stop", got)
+		}
+	})
 }
 
 // newHandoverManager 构造使用共享 spool 的 manager；每个节点有自己的 source。
@@ -489,70 +512,93 @@ func TestDrainHandoverFileLease(t *testing.T) {
 	}
 }
 
+// appendSignalSpool 在共享 Memory 的第 target 次 append 完成后关闭 ch，
+// 用于确定性等待全部事件 durable 写入，而不必等待 handler 全部落定。
+type appendSignalSpool struct {
+	*spool.Memory
+	target uint64
+	ch     chan struct{}
+	once   sync.Once
+}
+
+func (s *appendSignalSpool) Append(ctx context.Context, d transport.Delivery) (spool.Stored, error) {
+	stored, err := s.Memory.Append(ctx, d)
+	if err == nil && s.Memory.Stats().Appended >= s.target {
+		s.once.Do(func() { close(s.ch) })
+	}
+	return stored, err
+}
+
 // TestDrainDuringTraffic 覆盖 drain 期间的流量：所有已 append 的事件都必须
-// 在 Drain 返回前处理并发出效果，spool pending 归零。
+// 在 Drain 返回前处理并发出效果，spool pending 归零。#729 迁移到 synctest。
 func TestDrainDuringTraffic(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "traffic"}
-	leases := lease.NewMemory()
-	defer leases.Close()
-	sp := spool.NewMemory()
-	rec := &effectRecorder{}
-	src := mock.NewSource(account)
-	mgr := newHandoverManager(t, leases, account, sp, src, rec, PlacementPolicy{})
-	if err := mgr.Start(ctx, []identity.AccountRef{account}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	const total = 16
-	for i := range total {
-		if !src.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("r%d", i))}) {
-			t.Fatalf("push r%d failed", i)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "traffic"}
+		leases := lease.NewMemory()
+		defer leases.Close()
+		sp := &appendSignalSpool{Memory: spool.NewMemory(), target: 16, ch: make(chan struct{})}
+		rec := &effectRecorder{}
+		src := mock.NewSource(account)
+		mgr := newHandoverManager(t, leases, account, sp, src, rec, PlacementPolicy{})
+		defer func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stopCancel()
+			_ = mgr.Stop(stopCtx)
+		}()
+		if err := mgr.Start(ctx, []identity.AccountRef{account}); err != nil {
+			t.Fatalf("Start: %v", err)
 		}
-	}
-	// 等待所有事件 durable 写入 spool：drain 只保证已 append 的事件不丢。
-	deadline := time.Now().Add(5 * time.Second)
-	for sp.Stats().Appended < total {
-		if time.Now().After(deadline) {
+		const total = 16
+		for i := range total {
+			if !src.Push(transport.Delivery{Receipt: transport.Receipt(fmt.Sprintf("r%d", i))}) {
+				t.Fatalf("push r%d failed", i)
+			}
+		}
+		// 等待所有事件 durable 写入 spool：drain 只保证已 append 的事件不丢。
+		// 此时 handler 可能仍在处理剩余事件，Drain 会等待它们完成。
+		select {
+		case <-sp.ch:
+		case <-time.After(15 * time.Second):
 			t.Fatalf("spool appended = %d, want %d", sp.Stats().Appended, total)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// 在 handler 仍在处理剩余事件时开始 drain。
-	res, err := mgr.Drain(ctx, account)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if res.Phase != DrainPhaseStopped {
-		t.Fatalf("result phase = %s", res.Phase)
-	}
-	if got := sp.Stats().Pending; got != 0 {
-		t.Fatalf("spool pending = %d after drain", got)
-	}
-	keys := rec.keys()
-	if len(keys) != total {
-		t.Fatalf("effects = %d, want %d: %v", len(keys), total, keys)
-	}
-	for i := range total {
-		if keys[fmt.Sprintf("eff-r%d", i)] != 1 {
-			t.Fatalf("effect eff-r%d = %d, want 1", i, keys[fmt.Sprintf("eff-r%d", i)])
+		// 在 handler 仍在处理剩余事件时开始 drain。
+		res, err := mgr.Drain(ctx, account)
+		if err != nil {
+			t.Fatalf("Drain: %v", err)
 		}
-	}
-	if got := len(mgr.Accounts()); got != 0 {
-		t.Fatalf("manager still owns %d accounts", got)
-	}
-	status := mgr.Status()
-	if len(status) != 1 || status[0].Owned || status[0].Drain.Phase != DrainPhaseStopped {
-		t.Fatalf("account status after drain = %+v", status)
-	}
-	metrics := mgr.DrainMetrics()
-	stats, ok := metrics.Accounts[account.Key()]
-	if !ok || stats.Handover["success"] != 1 {
-		t.Fatalf("drain metrics = %+v", metrics)
-	}
-	if stats.DurationCount != 1 || len(stats.DurationBuckets) != len(DrainDurationBuckets) {
-		t.Fatalf("duration stats = %+v", stats)
-	}
+		if res.Phase != DrainPhaseStopped {
+			t.Fatalf("result phase = %s", res.Phase)
+		}
+		if got := sp.Stats().Pending; got != 0 {
+			t.Fatalf("spool pending = %d after drain", got)
+		}
+		keys := rec.keys()
+		if len(keys) != total {
+			t.Fatalf("effects = %d, want %d: %v", len(keys), total, keys)
+		}
+		for i := range total {
+			if keys[fmt.Sprintf("eff-r%d", i)] != 1 {
+				t.Fatalf("effect eff-r%d = %d, want 1", i, keys[fmt.Sprintf("eff-r%d", i)])
+			}
+		}
+		if got := len(mgr.Accounts()); got != 0 {
+			t.Fatalf("manager still owns %d accounts", got)
+		}
+		status := mgr.Status()
+		if len(status) != 1 || status[0].Owned || status[0].Drain.Phase != DrainPhaseStopped {
+			t.Fatalf("account status after drain = %+v", status)
+		}
+		metrics := mgr.DrainMetrics()
+		stats, ok := metrics.Accounts[account.Key()]
+		if !ok || stats.Handover["success"] != 1 {
+			t.Fatalf("drain metrics = %+v", metrics)
+		}
+		if stats.DurationCount != 1 || len(stats.DurationBuckets) != len(DrainDurationBuckets) {
+			t.Fatalf("duration stats = %+v", stats)
+		}
+	})
 }
 
 // TestManagerDrainNotOwned 覆盖未持有账号时的类型化错误。
@@ -853,92 +899,110 @@ func TestManagerResumeDrainedAccount(t *testing.T) {
 	}
 }
 
-// TestManagerDrainingFlag 覆盖插件 draining 服务读取的状态。
+// TestManagerDrainingFlag 覆盖插件 draining 服务读取的状态。#729 迁移到 synctest。
 func TestManagerDrainingFlag(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "flag"}
-	leases := lease.NewMemory()
-	defer leases.Close()
-	sp := spool.NewMemory()
-	rec := &effectRecorder{}
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	factory := func(ref identity.AccountRef) (*Runtime, error) {
-		outbox, err := effect.NewMemoryOutbox(context.Background(), effect.OutboxConfig{Workers: 1, Send: rec.send})
-		if err != nil {
-			return nil, err
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "flag"}
+		leases := lease.NewMemory()
+		defer leases.Close()
+		sp := spool.NewMemory()
+		rec := &effectRecorder{}
+		started := make(chan struct{}, 1)
+		releaseCh := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+		factory := func(ref identity.AccountRef) (*Runtime, error) {
+			outbox, err := effect.NewMemoryOutbox(context.Background(), effect.OutboxConfig{Workers: 1, Send: rec.send})
+			if err != nil {
+				return nil, err
+			}
+			return New(Config{
+				Account:     ref,
+				Sources:     []transport.Source{mock.NewSource(ref)},
+				Codec:       drainCodec{},
+				Spool:       sp,
+				Outbox:      outbox,
+				CloseOutbox: true,
+				Handler: HandlerFunc(func(ctx context.Context, e event.Event) error {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-releaseCh
+					return nil
+				}),
+			})
 		}
-		return New(Config{
-			Account:     ref,
-			Sources:     []transport.Source{mock.NewSource(ref)},
-			Codec:       drainCodec{},
-			Spool:       sp,
-			Outbox:      outbox,
-			CloseOutbox: true,
-			Handler: HandlerFunc(func(ctx context.Context, e event.Event) error {
-				select {
-				case started <- struct{}{}:
-				default:
-				}
-				<-release
-				return nil
-			}),
+		mgr, err := NewAccountManager(ManagerConfig{
+			Leases: leases, LeaseTTL: time.Minute, RenewInterval: 100 * time.Millisecond, NewRuntime: factory,
 		})
-	}
-	mgr, err := NewAccountManager(ManagerConfig{
-		Leases: leases, LeaseTTL: time.Minute, RenewInterval: 100 * time.Millisecond, NewRuntime: factory,
-	})
-	if err != nil {
-		t.Fatalf("NewAccountManager: %v", err)
-	}
-	if err := mgr.Start(ctx, []identity.AccountRef{account}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if mgr.Draining() {
-		t.Fatal("manager reports draining before drain")
-	}
-	if !injectPush(t, mgr) {
-		t.Fatal("push failed")
-	}
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not start")
-	}
-	drainStarted := make(chan struct{})
-	var drainStartedOnce sync.Once
-	mgr.mu.Lock()
-	for _, entry := range mgr.entries {
-		entry.rt.drainStageHook = func(stage string) {
-			if stage == DrainStageSources {
-				drainStartedOnce.Do(func() { close(drainStarted) })
+		if err != nil {
+			t.Fatalf("NewAccountManager: %v", err)
+		}
+		defer func() {
+			release()
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stopCancel()
+			_ = mgr.Stop(stopCtx)
+		}()
+		if err := mgr.Start(ctx, []identity.AccountRef{account}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if mgr.Draining() {
+			t.Fatal("manager reports draining before drain")
+		}
+		if !injectPush(t, mgr) {
+			t.Fatal("push failed")
+		}
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("handler did not start")
+		}
+		drainStarted := make(chan struct{})
+		var drainStartedOnce sync.Once
+		mgr.mu.Lock()
+		for _, entry := range mgr.entries {
+			entry.rt.drainStageHook = func(stage string) {
+				if stage == DrainStageSources {
+					drainStartedOnce.Do(func() { close(drainStarted) })
+				}
 			}
 		}
-	}
-	mgr.mu.Unlock()
-	drainDone := make(chan error, 1)
-	go func() {
-		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := mgr.Drain(drainCtx, account)
-		drainDone <- err
-	}()
-	select {
-	case <-drainStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("manager drain did not start (deadlock guard)")
-	}
-	if !mgr.Draining() {
-		t.Fatal("manager did not report draining once drain started")
-	}
-	close(release)
-	if err := <-drainDone; err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if mgr.Draining() {
-		t.Fatal("manager still reports draining after Drain")
-	}
+		mgr.mu.Unlock()
+		drainDone := make(chan error, 1)
+		go func() {
+			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := mgr.Drain(drainCtx, account)
+			drainDone <- err
+		}()
+		synctest.Wait()
+		select {
+		case <-drainStarted:
+		default:
+			t.Fatal("manager drain did not start (deadlock guard)")
+		}
+		if !mgr.Draining() {
+			t.Fatal("manager did not report draining once drain started")
+		}
+		release()
+		synctest.Wait()
+		select {
+		case err := <-drainDone:
+			if err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+		default:
+			t.Fatal("Drain did not return")
+		}
+		if mgr.Draining() {
+			t.Fatal("manager still reports draining after Drain")
+		}
+	})
 }
 
 // injectPush 向 manager 当前持有的运行时 source 推送一条记录。

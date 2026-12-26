@@ -258,7 +258,10 @@ func TestOutboxFaultCommitWriteFailurePoisonsAndReplays(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenAndStart: %v", err)
 	}
-	t.Cleanup(func() { _ = o.Close(context.Background()) })
+	t.Cleanup(func() {
+		release()
+		_ = o.Close(context.Background())
+	})
 	if err := o.Enqueue(ctx, eff("replay", "s")); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -285,16 +288,10 @@ func TestOutboxFaultCommitWriteFailurePoisonsAndReplays(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("commit failure was not reported")
 	}
-	// 等待 poison 生效后再断言。
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if err := o.Enqueue(ctx, eff("blocked", "s")); errors.Is(err, ErrPoisoned) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("outbox did not become poisoned after commit write failure")
-		}
-		time.Sleep(5 * time.Millisecond)
+	// #729：poison 在返回 OnError 之前已写入 o.failed；无需真实时间轮询，
+	// 收到 commit 错误后直接断言后续 Enqueue 被拒绝。
+	if err := o.Enqueue(ctx, eff("blocked", "s")); !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("Enqueue after commit write failure = %v, want ErrPoisoned", err)
 	}
 	if err := o.Close(ctx); err != nil {
 		t.Fatalf("Close after poison = %v, want nil (existing contract closes log)", err)

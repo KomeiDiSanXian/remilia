@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -72,21 +73,115 @@ func TestRuntimeSpoolQuotaAppliesBackpressure(t *testing.T) {
 		{name: "redis-stream-quota", err: redisstream.ErrQuotaExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "quota"}
+			// #729：内存 spool 路径迁移到 synctest；time.After 成为虚拟时钟保护。
+			synctest.Test(t, func(t *testing.T) {
+				account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "quota"}
+				src := mock.NewSource(account)
+				gate := &quotaGateSpool{inner: spool.NewMemory(), err: tc.err}
+				gate.blocked.Store(true)
+				quotaErrCh := make(chan error, 1)
+				handledCh := make(chan struct{}, 1)
+				rt, err := New(Config{
+					Account: account,
+					Sources: []transport.Source{src},
+					Codec:   testCodec{},
+					Spool:   gate,
+					Handler: HandlerFunc(func(context.Context, event.Event) error {
+						handledCh <- struct{}{}
+						return nil
+					}),
+					OnError: func(err error) {
+						select {
+						case quotaErrCh <- err:
+						default:
+						}
+					},
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() {
+					stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = rt.Stop(stopCtx)
+				})
+				if err := rt.Start(context.Background()); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				if !src.Push(transport.Delivery{
+					Receipt: "r1",
+					Raw:     transport.RawEvent{Payload: []byte("chat-1")},
+				}) {
+					t.Fatal("Push failed")
+				}
+
+				select {
+				case <-quotaErrCh:
+				case <-time.After(4 * time.Second):
+					t.Fatal("timed out waiting for spool quota backpressure report")
+				}
+				health := rt.Health()
+				if health.Ready || health.Reason == "" {
+					t.Fatalf("health while blocked = %+v, want not ready with reason", health)
+				}
+				if health.LastError == "" || !strings.Contains(health.LastError, "quota") {
+					t.Fatalf("health last error = %q, want quota error", health.LastError)
+				}
+				if got := rt.Stats(); got.Ingested != 0 || got.Handled != 0 {
+					t.Fatalf("stats while blocked = %+v, want no ingest/handled", got)
+				}
+				if len(src.Acked()) != 0 || len(src.Nacked()) != 0 {
+					t.Fatalf("acked=%v nacked=%v while blocked, want none", src.Acked(), src.Nacked())
+				}
+
+				// 配额恢复：等待中的 delivery 必须被持久化、处理、ACK，且没有 Nack 丢弃。
+				gate.blocked.Store(false)
+				select {
+				case <-handledCh:
+				case <-time.After(4 * time.Second):
+					t.Fatal("timed out waiting for delivery after quota recovery")
+				}
+				if len(src.Nacked()) != 0 {
+					t.Fatalf("nacked = %v, want no Nack-and-drop on quota error", src.Nacked())
+				}
+				if acked := src.Acked(); len(acked) != 1 || acked[0] != "r1" {
+					t.Fatalf("acked = %v, want [r1]", acked)
+				}
+				if health := rt.Health(); !health.Ready || health.Reason != "" {
+					t.Fatalf("health after recovery = %+v, want ready with no reason", health)
+				}
+				if got := rt.Stats(); got.Ingested != 1 {
+					t.Fatalf("ingested after recovery = %d, want 1", got.Ingested)
+				}
+				if gate.calls.Load() < 2 {
+					// 第一次调用失败，必须至少经过一次重试才成功。
+					t.Fatalf("append calls = %d, want at least one retry after quota recovery", gate.calls.Load())
+				}
+				// Stop 等待 chat 队列排空，确保 handler 后的 spool.Commit 完成。
+				stopRuntime(t, rt)
+				if got := rt.Stats(); got.Handled != 1 {
+					t.Fatalf("handled after recovery = %d, want 1", got.Handled)
+				}
+				if stats := gate.inner.Stats(); stats.Committed != 1 || stats.Pending != 0 {
+					t.Fatalf("inner spool stats = %+v, want committed=1 pending=0", stats)
+				}
+			})
+		})
+	}
+
+	t.Run("context-cancel-unblocks", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "quota-cancel"}
 			src := mock.NewSource(account)
-			gate := &quotaGateSpool{inner: spool.NewMemory(), err: tc.err}
+			gate := &quotaGateSpool{inner: spool.NewMemory(), err: wal.ErrQuotaExceeded}
 			gate.blocked.Store(true)
 			quotaErrCh := make(chan error, 1)
-			handledCh := make(chan struct{}, 1)
 			rt, err := New(Config{
 				Account: account,
 				Sources: []transport.Source{src},
 				Codec:   testCodec{},
 				Spool:   gate,
-				Handler: HandlerFunc(func(context.Context, event.Event) error {
-					handledCh <- struct{}{}
-					return nil
-				}),
+				Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
 				OnError: func(err error) {
 					select {
 					case quotaErrCh <- err:
@@ -97,122 +192,36 @@ func TestRuntimeSpoolQuotaAppliesBackpressure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			if err := rt.Start(context.Background()); err != nil {
+			startCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			defer func() {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stopCancel()
+				_ = rt.Stop(stopCtx)
+			}()
+			if err := rt.Start(startCtx); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			t.Cleanup(func() {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = rt.Stop(stopCtx)
-			})
 			if !src.Push(transport.Delivery{
-				Receipt: "r1",
+				Receipt: "r-cancel",
 				Raw:     transport.RawEvent{Payload: []byte("chat-1")},
 			}) {
 				t.Fatal("Push failed")
 			}
-
 			select {
 			case <-quotaErrCh:
 			case <-time.After(4 * time.Second):
-				t.Fatal("timed out waiting for spool quota backpressure report")
+				t.Fatal("timed out waiting for quota backpressure")
 			}
-			health := rt.Health()
-			if health.Ready || health.Reason == "" {
-				t.Fatalf("health while blocked = %+v, want not ready with reason", health)
-			}
-			if health.LastError == "" || !strings.Contains(health.LastError, "quota") {
-				t.Fatalf("health last error = %q, want quota error", health.LastError)
-			}
-			if got := rt.Stats(); got.Ingested != 0 || got.Handled != 0 {
-				t.Fatalf("stats while blocked = %+v, want no ingest/handled", got)
-			}
-			if len(src.Acked()) != 0 || len(src.Nacked()) != 0 {
-				t.Fatalf("acked=%v nacked=%v while blocked, want none", src.Acked(), src.Nacked())
-			}
-
-			// 配额恢复：等待中的 delivery 必须被持久化、处理、ACK，且没有 Nack 丢弃。
-			gate.blocked.Store(false)
-			select {
-			case <-handledCh:
-			case <-time.After(4 * time.Second):
-				t.Fatal("timed out waiting for delivery after quota recovery")
-			}
-			if len(src.Nacked()) != 0 {
-				t.Fatalf("nacked = %v, want no Nack-and-drop on quota error", src.Nacked())
-			}
-			if acked := src.Acked(); len(acked) != 1 || acked[0] != "r1" {
-				t.Fatalf("acked = %v, want [r1]", acked)
-			}
-			if health := rt.Health(); !health.Ready || health.Reason != "" {
-				t.Fatalf("health after recovery = %+v, want ready with no reason", health)
-			}
-			if got := rt.Stats(); got.Ingested != 1 {
-				t.Fatalf("ingested after recovery = %d, want 1", got.Ingested)
-			}
-			if gate.calls.Load() < 2 {
-				// 第一次调用失败，必须至少经过一次重试才成功。
-				t.Fatalf("append calls = %d, want at least one retry after quota recovery", gate.calls.Load())
-			}
-			// Stop 等待 chat 队列排空，确保 handler 后的 spool.Commit 完成。
+			cancel()
 			stopRuntime(t, rt)
-			if got := rt.Stats(); got.Handled != 1 {
-				t.Fatalf("handled after recovery = %d, want 1", got.Handled)
+			if len(src.Nacked()) != 0 || len(src.Acked()) != 0 {
+				t.Fatalf("acked=%v nacked=%v, want neither after cancellation", src.Acked(), src.Nacked())
 			}
-			if stats := gate.inner.Stats(); stats.Committed != 1 || stats.Pending != 0 {
-				t.Fatalf("inner spool stats = %+v, want committed=1 pending=0", stats)
+			if rt.Stats().Ingested != 0 {
+				t.Fatalf("ingested = %d, want 0", rt.Stats().Ingested)
 			}
 		})
-	}
-
-	t.Run("context-cancel-unblocks", func(t *testing.T) {
-		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "quota-cancel"}
-		src := mock.NewSource(account)
-		gate := &quotaGateSpool{inner: spool.NewMemory(), err: wal.ErrQuotaExceeded}
-		gate.blocked.Store(true)
-		quotaErrCh := make(chan error, 1)
-		rt, err := New(Config{
-			Account: account,
-			Sources: []transport.Source{src},
-			Codec:   testCodec{},
-			Spool:   gate,
-			Handler: HandlerFunc(func(context.Context, event.Event) error { return nil }),
-			OnError: func(err error) {
-				select {
-				case quotaErrCh <- err:
-				default:
-				}
-			},
-		})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		startCtx, cancel := context.WithCancel(context.Background())
-		if err := rt.Start(startCtx); err != nil {
-			cancel()
-			t.Fatalf("Start: %v", err)
-		}
-		if !src.Push(transport.Delivery{
-			Receipt: "r-cancel",
-			Raw:     transport.RawEvent{Payload: []byte("chat-1")},
-		}) {
-			cancel()
-			t.Fatal("Push failed")
-		}
-		select {
-		case <-quotaErrCh:
-		case <-time.After(4 * time.Second):
-			cancel()
-			t.Fatal("timed out waiting for quota backpressure")
-		}
-		cancel()
-		stopRuntime(t, rt)
-		if len(src.Nacked()) != 0 || len(src.Acked()) != 0 {
-			t.Fatalf("acked=%v nacked=%v, want neither after cancellation", src.Acked(), src.Nacked())
-		}
-		if rt.Stats().Ingested != 0 {
-			t.Fatalf("ingested = %d, want 0", rt.Stats().Ingested)
-		}
 	})
 
 	t.Run("redis-stream-maxlen", func(t *testing.T) {

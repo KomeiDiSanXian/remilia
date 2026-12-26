@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -126,91 +127,96 @@ func TestPluginDoctorChecksAppendStableEntries(t *testing.T) {
 // TestPluginDoctorCheckPanicTimeoutAndSecretRedaction 覆盖故障隔离与脱敏：
 // 单个插件检查 panic/超时被记录为稳定条目，不阻止后续检查；panic/输出中的
 // 凭据被统一替换为 <redacted>（#426）。
+// #729：在 synctest bubble 中用虚拟时钟验证 20ms 插件检查超时，并在 bubble
+// 内等待超时 goroutine 退出、执行 Host Stop/Cleanup。
 func TestPluginDoctorCheckPanicTimeoutAndSecretRedaction(t *testing.T) {
-	const secret = "PLUGIN_DOCTOR_SECRET_42"
-	release := make(chan struct{})
-	blockDone := make(chan struct{})
-	var blockedOnce sync.Once
-	t.Cleanup(func() {
-		blockedOnce.Do(func() { close(release) })
-	})
-	var afterRan atomic.Bool
-	var panicSawSecret atomic.Bool
-	_, ext := startDoctorExtensionHost(t, "ops", map[string]any{"api_key": secret}, func(pctx *plugin.Context) error {
-		if err := pctx.DoctorChecks.Add(plugin.DoctorCheck{
-			Name:    "blocked",
-			Timeout: 20 * time.Millisecond,
-			Check: func(context.Context) plugin.DoctorResult {
-				<-release
-				close(blockDone)
-				return plugin.DoctorResult{Status: plugin.DoctorPass, Message: "late"}
-			},
-		}); err != nil {
-			return err
-		}
-		if err := pctx.DoctorChecks.Add(plugin.DoctorCheck{
-			Name: "panics",
-			Check: func(context.Context) plugin.DoctorResult {
-				panic(fmt.Sprintf("boom token=%s url=https://user:%s@example.test/x?access_token=%s", secret, secret, secret))
-			},
-		}); err != nil {
-			return err
-		}
-		return pctx.DoctorChecks.Add(plugin.DoctorCheck{
-			Name: "after",
-			Check: func(context.Context) plugin.DoctorResult {
-				afterRan.Store(true)
-				panicSawSecret.Store(true)
-				return plugin.DoctorResult{
-					Status:  plugin.DoctorPass,
-					Message: "ok with " + secret,
-					Details: map[string]any{"credential": secret},
-				}
-			},
+	synctest.Test(t, func(t *testing.T) {
+		const secret = "PLUGIN_DOCTOR_SECRET_42"
+		release := make(chan struct{})
+		blockDone := make(chan struct{})
+		var blockedOnce sync.Once
+		t.Cleanup(func() {
+			blockedOnce.Do(func() { close(release) })
 		})
+		var afterRan atomic.Bool
+		var panicSawSecret atomic.Bool
+		_, ext := startDoctorExtensionHost(t, "ops", map[string]any{"api_key": secret}, func(pctx *plugin.Context) error {
+			if err := pctx.DoctorChecks.Add(plugin.DoctorCheck{
+				Name:    "blocked",
+				Timeout: 20 * time.Millisecond,
+				Check: func(context.Context) plugin.DoctorResult {
+					<-release
+					close(blockDone)
+					return plugin.DoctorResult{Status: plugin.DoctorPass, Message: "late"}
+				},
+			}); err != nil {
+				return err
+			}
+			if err := pctx.DoctorChecks.Add(plugin.DoctorCheck{
+				Name: "panics",
+				Check: func(context.Context) plugin.DoctorResult {
+					panic(fmt.Sprintf("boom token=%s url=https://user:%s@example.test/x?access_token=%s", secret, secret, secret))
+				},
+			}); err != nil {
+				return err
+			}
+			return pctx.DoctorChecks.Add(plugin.DoctorCheck{
+				Name: "after",
+				Check: func(context.Context) plugin.DoctorResult {
+					afterRan.Store(true)
+					panicSawSecret.Store(true)
+					return plugin.DoctorResult{
+						Status:  plugin.DoctorPass,
+						Message: "ok with " + secret,
+						Details: map[string]any{"credential": secret},
+					}
+				},
+			})
+		})
+		in := baseInput(t)
+		in.Config.Secrets = []string{secret}
+		in.Extensions = ext
+		in.Timeout = time.Second
+		report := Run(context.Background(), in)
+		if !afterRan.Load() {
+			t.Fatal("check after panic/timeout did not run")
+		}
+		if !panicSawSecret.Load() {
+			t.Fatal("test fixture did not exercise secret")
+		}
+		if len(report.Checks) != 15 {
+			t.Fatalf("checks = %d, want 15", len(report.Checks))
+		}
+		blocked := findCheck(t, report, "plugin.ops.blocked")
+		if blocked.Status != StatusFail || !strings.Contains(blocked.Message, "timed out") {
+			t.Fatalf("blocked check = %+v, want fail timeout", blocked)
+		}
+		panicked := findCheck(t, report, "plugin.ops.panics")
+		if panicked.Status != StatusUnknown || !strings.Contains(panicked.Message, "plugin check panicked") {
+			t.Fatalf("panic check = %+v, want unknown panic", panicked)
+		}
+		after := findCheck(t, report, "plugin.ops.after")
+		if after.Status != StatusPass || !strings.Contains(after.Message, Redacted) {
+			t.Fatalf("after check = %+v, want pass redacted", after)
+		}
+		raw, err := jsonx.Marshal(report)
+		if err != nil {
+			t.Fatalf("Marshal report: %v", err)
+		}
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("report leaked plugin secret: %s", raw)
+		}
+		if !strings.Contains(string(raw), Redacted) {
+			t.Fatalf("report missing redaction marker: %s", raw)
+		}
+		blockedOnce.Do(func() { close(release) })
+		synctest.Wait()
+		select {
+		case <-blockDone:
+		default:
+			t.Fatal("timed-out plugin doctor check goroutine did not exit after release")
+		}
 	})
-	in := baseInput(t)
-	in.Config.Secrets = []string{secret}
-	in.Extensions = ext
-	in.Timeout = time.Second
-	report := Run(context.Background(), in)
-	if !afterRan.Load() {
-		t.Fatal("check after panic/timeout did not run")
-	}
-	if !panicSawSecret.Load() {
-		t.Fatal("test fixture did not exercise secret")
-	}
-	if len(report.Checks) != 15 {
-		t.Fatalf("checks = %d, want 15", len(report.Checks))
-	}
-	blocked := findCheck(t, report, "plugin.ops.blocked")
-	if blocked.Status != StatusFail || !strings.Contains(blocked.Message, "timed out") {
-		t.Fatalf("blocked check = %+v, want fail timeout", blocked)
-	}
-	panicked := findCheck(t, report, "plugin.ops.panics")
-	if panicked.Status != StatusUnknown || !strings.Contains(panicked.Message, "plugin check panicked") {
-		t.Fatalf("panic check = %+v, want unknown panic", panicked)
-	}
-	after := findCheck(t, report, "plugin.ops.after")
-	if after.Status != StatusPass || !strings.Contains(after.Message, Redacted) {
-		t.Fatalf("after check = %+v, want pass redacted", after)
-	}
-	raw, err := jsonx.Marshal(report)
-	if err != nil {
-		t.Fatalf("Marshal report: %v", err)
-	}
-	if strings.Contains(string(raw), secret) {
-		t.Fatalf("report leaked plugin secret: %s", raw)
-	}
-	if !strings.Contains(string(raw), Redacted) {
-		t.Fatalf("report missing redaction marker: %s", raw)
-	}
-	blockedOnce.Do(func() { close(release) })
-	select {
-	case <-blockDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed-out plugin doctor check goroutine did not exit after release")
-	}
 }
 
 // TestPluginDoctorDetailsBounded 覆盖输出边界：插件 details 的键数/切片/深度/

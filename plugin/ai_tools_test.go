@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	coreai "github.com/KomeiDiSanXian/remilia/v2/ai"
@@ -492,96 +493,99 @@ func (b *aiToolTestBarrier) executor() coreai.ToolExecutor {
 }
 
 func TestHostAIToolsDisableAndReloadCancelInFlightCalls(t *testing.T) {
-	ctx := context.Background()
-	reg := NewRegistry()
-	barriers := make(chan *aiToolTestBarrier, 4)
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("blocker", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				barrier := &aiToolTestBarrier{started: make(chan struct{}), finished: make(chan struct{})}
-				barriers <- barrier
-				tool := coreai.Tool{Name: "block", Permission: "ai.tool.block"}
-				if err := pctx.AITools.Register(tool, barrier.executor()); err != nil {
-					return nil, err
-				}
-				return "blocker", nil
-			},
-			Reload: func(prev any, pctx *Context) (any, error) {
-				tool := coreai.Tool{Name: "block", Permission: "ai.tool.block"}
-				exec := coreai.ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
-					return "new-handler", nil
-				})
-				if err := pctx.AITools.Register(tool, exec); err != nil {
-					return nil, err
-				}
-				return prev, nil
-			},
+	// #729：在途工具调用取消与 Reload 代次检查在 synctest 气泡内验证。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		reg := NewRegistry()
+		barriers := make(chan *aiToolTestBarrier, 4)
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("blocker", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					barrier := &aiToolTestBarrier{started: make(chan struct{}), finished: make(chan struct{})}
+					barriers <- barrier
+					tool := coreai.Tool{Name: "block", Permission: "ai.tool.block"}
+					if err := pctx.AITools.Register(tool, barrier.executor()); err != nil {
+						return nil, err
+					}
+					return "blocker", nil
+				},
+				Reload: func(prev any, pctx *Context) (any, error) {
+					tool := coreai.Tool{Name: "block", Permission: "ai.tool.block"}
+					exec := coreai.ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
+						return "new-handler", nil
+					})
+					if err := pctx.AITools.Register(tool, exec); err != nil {
+						return nil, err
+					}
+					return prev, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	account := identityForTest()
-	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	if err := h.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	firstBarrier := <-barriers
-	exposed := coreai.PluginToolName("blocker", "block")
-	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		account := identityForTest()
+		h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		if err := h.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		firstBarrier := <-barriers
+		exposed := coreai.PluginToolName("blocker", "block")
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := h.AITools().ExecuteResult(ctx, exposed, nil, aiToolTestAuthorizer("ai.tool.block"))
-		errCh <- err
-	}()
-	waitPluginSignal(t, firstBarrier.started, "tool handler started")
-	if err := h.DisablePlugin(ctx, "blocker"); err != nil {
-		t.Fatalf("DisablePlugin: %v", err)
-	}
-	select {
-	case err := <-errCh:
-		if !errors.Is(err, coreai.ErrToolNotFound) {
-			t.Fatalf("in-flight disable error = %v, want ErrToolNotFound", err)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := h.AITools().ExecuteResult(ctx, exposed, nil, aiToolTestAuthorizer("ai.tool.block"))
+			errCh <- err
+		}()
+		waitPluginSignal(t, firstBarrier.started, "tool handler started")
+		if err := h.DisablePlugin(ctx, "blocker"); err != nil {
+			t.Fatalf("DisablePlugin: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight call did not return after DisablePlugin")
-	}
-	waitPluginSignal(t, firstBarrier.finished, "handler canceled on disable")
-	if h.AITools().Has(exposed) {
-		t.Fatal("tool still present after DisablePlugin")
-	}
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, coreai.ErrToolNotFound) {
+				t.Fatalf("in-flight disable error = %v, want ErrToolNotFound", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight call did not return after DisablePlugin")
+		}
+		waitPluginSignal(t, firstBarrier.finished, "handler canceled on disable")
+		if h.AITools().Has(exposed) {
+			t.Fatal("tool still present after DisablePlugin")
+		}
 
-	// 重新启用并验证 Reload 原地替换也会取消旧代次调用、拒绝旧结果。
-	if err := h.EnablePlugin(ctx, "blocker"); err != nil {
-		t.Fatalf("EnablePlugin: %v", err)
-	}
-	secondBarrier := <-barriers
-	errCh2 := make(chan error, 1)
-	go func() {
-		_, err := h.AITools().ExecuteResult(ctx, exposed, nil, aiToolTestAuthorizer("ai.tool.block"))
-		errCh2 <- err
-	}()
-	waitPluginSignal(t, secondBarrier.started, "second tool handler started")
-	if err := h.ReloadPlugin(ctx, "blocker"); err != nil {
-		t.Fatalf("ReloadPlugin: %v", err)
-	}
-	select {
-	case err := <-errCh2:
-		if !errors.Is(err, coreai.ErrToolNotFound) {
-			t.Fatalf("in-flight reload error = %v, want ErrToolNotFound", err)
+		// 重新启用并验证 Reload 原地替换也会取消旧代次调用、拒绝旧结果。
+		if err := h.EnablePlugin(ctx, "blocker"); err != nil {
+			t.Fatalf("EnablePlugin: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight call did not return after ReloadPlugin")
-	}
-	waitPluginSignal(t, secondBarrier.finished, "handler canceled on reload")
-	out, err := h.AITools().ExecuteResult(ctx, exposed, nil, aiToolTestAuthorizer("ai.tool.block"))
-	if err != nil || out.Content != "new-handler" {
-		t.Fatalf("reloaded handler = (%+v, %v)", out, err)
-	}
+		secondBarrier := <-barriers
+		errCh2 := make(chan error, 1)
+		go func() {
+			_, err := h.AITools().ExecuteResult(ctx, exposed, nil, aiToolTestAuthorizer("ai.tool.block"))
+			errCh2 <- err
+		}()
+		waitPluginSignal(t, secondBarrier.started, "second tool handler started")
+		if err := h.ReloadPlugin(ctx, "blocker"); err != nil {
+			t.Fatalf("ReloadPlugin: %v", err)
+		}
+		select {
+		case err := <-errCh2:
+			if !errors.Is(err, coreai.ErrToolNotFound) {
+				t.Fatalf("in-flight reload error = %v, want ErrToolNotFound", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight call did not return after ReloadPlugin")
+		}
+		waitPluginSignal(t, secondBarrier.finished, "handler canceled on reload")
+		out, err := h.AITools().ExecuteResult(ctx, exposed, nil, aiToolTestAuthorizer("ai.tool.block"))
+		if err != nil || out.Content != "new-handler" {
+			t.Fatalf("reloaded handler = (%+v, %v)", out, err)
+		}
+	})
 }
 
 func waitPluginSignal(t *testing.T, ch <-chan struct{}, what string) {
@@ -594,56 +598,72 @@ func waitPluginSignal(t *testing.T, ch <-chan struct{}, what string) {
 }
 
 func TestHostAIToolsLateSetupTimeoutLeavesNoOrphan(t *testing.T) {
-	ctx := context.Background()
-	reg := NewRegistry()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	lateErr := make(chan error, 1)
-	if err := reg.Register(aiToolTestFactory("slow", func(pctx *Context) (any, error) {
-		tool, exec := aiToolTestEvent("staged")
-		if err := pctx.AITools.Register(tool, exec); err != nil {
-			return nil, err
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		reg := NewRegistry()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		lateErr := make(chan error, 1)
+		if err := reg.Register(aiToolTestFactory("slow", func(pctx *Context) (any, error) {
+			tool, exec := aiToolTestEvent("staged")
+			if err := pctx.AITools.Register(tool, exec); err != nil {
+				return nil, err
+			}
+			close(started)
+			<-release
+			lateTool, lateExec := aiToolTestEvent("late")
+			lateErr <- pctx.AITools.Register(lateTool, lateExec)
+			return "slow", nil
+		})); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-		close(started)
-		<-release
-		lateTool, lateExec := aiToolTestEvent("late")
-		lateErr <- pctx.AITools.Register(lateTool, lateExec)
-		return "slow", nil
-	})); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	hooks, cancels := manualTimeoutHook()
-	account := identityForTest()
-	h, err := newHostWithHooks(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg}, hooks)
-	if err != nil {
-		t.Fatalf("newHostWithHooks: %v", err)
-	}
-	startErr := make(chan error, 1)
-	go func() { startErr <- h.Start(ctx) }()
-	waitPluginSignal(t, started, "slow setup started")
-	cancel := <-cancels
-	cancel()
-	select {
-	case err := <-startErr:
-		if err == nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("Start timeout error = %v, want context.Canceled", err)
+		hooks, cancels := manualTimeoutHook()
+		account := identityForTest()
+		h, err := newHostWithHooks(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg}, hooks)
+		if err != nil {
+			t.Fatalf("newHostWithHooks: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Start did not time out")
-	}
-	if len(h.AITools().List()) != 0 {
-		t.Fatalf("timed out setup exposed staged tool: %+v", h.AITools().List())
-	}
-	close(release)
-	select {
-	case err := <-lateErr:
-		if !errors.Is(err, ErrExtensionClosed) {
-			t.Fatalf("late Register error = %v, want ErrExtensionClosed", err)
+		t.Cleanup(func() {
+			releaseNow()
+			for {
+				select {
+				case cancel := <-cancels:
+					cancel()
+				default:
+					_ = h.Stop(context.Background())
+					return
+				}
+			}
+		})
+		startErr := make(chan error, 1)
+		go func() { startErr <- h.Start(ctx) }()
+		waitPluginSignal(t, started, "slow setup started")
+		cancel := <-cancels
+		cancel()
+		select {
+		case err := <-startErr:
+			if err == nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start timeout error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Start did not time out")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("late setup did not finish")
-	}
-	if len(h.AITools().List()) != 0 {
-		t.Fatalf("late registration leaked tool: %+v", h.AITools().List())
-	}
+		if len(h.AITools().List()) != 0 {
+			t.Fatalf("timed out setup exposed staged tool: %+v", h.AITools().List())
+		}
+		releaseNow()
+		select {
+		case err := <-lateErr:
+			if !errors.Is(err, ErrExtensionClosed) {
+				t.Fatalf("late Register error = %v, want ErrExtensionClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("late setup did not finish")
+		}
+		if len(h.AITools().List()) != 0 {
+			t.Fatalf("late registration leaked tool: %+v", h.AITools().List())
+		}
+	})
 }

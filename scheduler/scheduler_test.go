@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -89,108 +90,115 @@ func waitLoopDeadlock(t *testing.T, done <-chan struct{}, what string) {
 }
 
 func TestEveryRunsRepeatedly(t *testing.T) {
-	clock := newFakeClock(at(0, 0, 0))
-	driver := newTickDriver()
-	var n atomic.Int32
-	ran := make(chan struct{}, 8)
-	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
-	if err := s.Every("tick", 20*time.Millisecond, func(context.Context) error {
-		n.Add(1)
-		ran <- struct{}{}
-		return nil
-	}); err != nil {
-		t.Fatalf("Every: %v", err)
-	}
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stopScheduler(t, s)
+	// #729：手动 ticker 驱动调度循环与死锁守卫在 synctest 气泡内确定性验证。
+	synctest.Test(t, func(t *testing.T) {
+		clock := newFakeClock(at(0, 0, 0))
+		driver := newTickDriver()
+		var n atomic.Int32
+		ran := make(chan struct{}, 8)
+		s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
+		if err := s.Every("tick", 20*time.Millisecond, func(context.Context) error {
+			n.Add(1)
+			ran <- struct{}{}
+			return nil
+		}); err != nil {
+			t.Fatalf("Every: %v", err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer stopScheduler(t, s)
 
-	for i := range 3 {
-		clock.Set(at(0, 0, 0).Add(time.Duration(i+1) * 20 * time.Millisecond))
-		driver.tick(t)
-		waitLoopDeadlock(t, ran, "job run")
-		s.jobsWG.Wait()
-	}
-	if got := n.Load(); got != 3 {
-		t.Fatalf("runs = %d, want 3", got)
-	}
-	stopScheduler(t, s)
-	waitLoopDeadlock(t, driver.ticker.Stopped(), "ticker stop")
-	if got := n.Load(); got != 3 {
-		t.Fatalf("job kept running after Stop: runs = %d", got)
-	}
+		for i := range 3 {
+			clock.Set(at(0, 0, 0).Add(time.Duration(i+1) * 20 * time.Millisecond))
+			driver.tick(t)
+			waitLoopDeadlock(t, ran, "job run")
+			s.jobsWG.Wait()
+		}
+		if got := n.Load(); got != 3 {
+			t.Fatalf("runs = %d, want 3", got)
+		}
+		stopScheduler(t, s)
+		waitLoopDeadlock(t, driver.ticker.Stopped(), "ticker stop")
+		if got := n.Load(); got != 3 {
+			t.Fatalf("job kept running after Stop: runs = %d", got)
+		}
+	})
 }
 
 func TestAfterRunsOnce(t *testing.T) {
-	clock := newFakeClock(at(0, 0, 0))
-	driver := newTickDriver()
-	var n atomic.Int32
-	ran := make(chan struct{}, 2)
-	s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
-	if err := s.After("once", 10*time.Millisecond, func(context.Context) error {
-		n.Add(1)
-		ran <- struct{}{}
-		return nil
-	}); err != nil {
-		t.Fatalf("After: %v", err)
-	}
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stopScheduler(t, s)
+	synctest.Test(t, func(t *testing.T) {
+		clock := newFakeClock(at(0, 0, 0))
+		driver := newTickDriver()
+		var n atomic.Int32
+		ran := make(chan struct{}, 2)
+		s := New(append([]Option{WithClock(clock.Now)}, driver.options()...)...)
+		if err := s.After("once", 10*time.Millisecond, func(context.Context) error {
+			n.Add(1)
+			ran <- struct{}{}
+			return nil
+		}); err != nil {
+			t.Fatalf("After: %v", err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer stopScheduler(t, s)
 
-	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
-	driver.tick(t)
-	waitLoopDeadlock(t, ran, "once job")
-	s.jobsWG.Wait()
-	st, ok := s.Status("once")
-	if !ok || st.Runs != 1 || !st.Removed {
-		t.Fatalf("once status = %+v, ok=%v", st, ok)
-	}
+		clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+		driver.tick(t)
+		waitLoopDeadlock(t, ran, "once job")
+		s.jobsWG.Wait()
+		st, ok := s.Status("once")
+		if !ok || st.Runs != 1 || !st.Removed {
+			t.Fatalf("once status = %+v, ok=%v", st, ok)
+		}
 
-	clock.Set(at(0, 0, 0).Add(20 * time.Millisecond))
-	driver.tick(t)
-	s.jobsWG.Wait()
-	if n.Load() != 1 {
-		t.Fatalf("once job ran %d times", n.Load())
-	}
+		clock.Set(at(0, 0, 0).Add(20 * time.Millisecond))
+		driver.tick(t)
+		s.jobsWG.Wait()
+		if n.Load() != 1 {
+			t.Fatalf("once job ran %d times", n.Load())
+		}
+	})
 }
 
 func TestShouldRunGatesJobs(t *testing.T) {
-	clock := newFakeClock(at(0, 0, 0))
-	driver := newTickDriver()
-	var n atomic.Int32
-	var allowed atomic.Bool
-	ran := make(chan struct{}, 2)
-	s := New(append([]Option{
-		WithClock(clock.Now),
-		WithShouldRun(func() bool { return allowed.Load() }),
-	}, driver.options()...)...)
-	if err := s.Every("gated", 10*time.Millisecond, func(context.Context) error {
-		n.Add(1)
-		ran <- struct{}{}
-		return nil
-	}); err != nil {
-		t.Fatalf("Every: %v", err)
-	}
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stopScheduler(t, s)
+	synctest.Test(t, func(t *testing.T) {
+		clock := newFakeClock(at(0, 0, 0))
+		driver := newTickDriver()
+		var n atomic.Int32
+		var allowed atomic.Bool
+		ran := make(chan struct{}, 2)
+		s := New(append([]Option{
+			WithClock(clock.Now),
+			WithShouldRun(func() bool { return allowed.Load() }),
+		}, driver.options()...)...)
+		if err := s.Every("gated", 10*time.Millisecond, func(context.Context) error {
+			n.Add(1)
+			ran <- struct{}{}
+			return nil
+		}); err != nil {
+			t.Fatalf("Every: %v", err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer stopScheduler(t, s)
 
-	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
-	driver.tick(t)
-	if n.Load() != 0 {
-		t.Fatalf("gated job ran %d times", n.Load())
-	}
-	allowed.Store(true)
-	driver.tick(t)
-	waitLoopDeadlock(t, ran, "gated job after gate opened")
-	s.jobsWG.Wait()
-	if n.Load() != 1 {
-		t.Fatalf("gated job runs after open = %d, want 1", n.Load())
-	}
+		clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+		driver.tick(t)
+		if n.Load() != 0 {
+			t.Fatalf("gated job ran %d times", n.Load())
+		}
+		allowed.Store(true)
+		driver.tick(t)
+		waitLoopDeadlock(t, ran, "gated job after gate opened")
+		s.jobsWG.Wait()
+		if n.Load() != 1 {
+			t.Fatalf("gated job runs after open = %d, want 1", n.Load())
+		}
+	})
 }
 
 func TestDuplicateAndInvalidJobs(t *testing.T) {

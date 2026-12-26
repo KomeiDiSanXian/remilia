@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -350,47 +351,42 @@ func (l *flakyWatchLease) Watch(ctx context.Context) (<-chan lease.Assignment, e
 	return l.watchCh, nil
 }
 
+// TestPlacementWatchObservesOwnershipChangesReconnectsAndCancels 覆盖 watch 订阅
+// 失败重连、归属变化触发评估与 ctx 取消退出的完整路径。#729 迁移到 synctest：
+// 用 synctest.Wait 等待每个阶段落定，不再轮询真实时间。
 func TestPlacementWatchObservesOwnershipChangesReconnectsAndCancels(t *testing.T) {
-	accounts := placementAccounts()[:2]
-	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	leases := lease.NewMemory()
-	t.Cleanup(leases.Close)
-	flaky := &flakyWatchLease{Memory: leases, watchErr: true, watchCh: make(chan lease.Assignment, 4)}
-	tickCh := make(chan time.Time)
-	hooks := managerHooks{
-		now: func() time.Time { return now },
-		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
-			// watch 默认 interval 为 5s；renew ticker（1h）使用永不触发的通道，
-			// 避免测试驱动 tick 被租约续期循环消费。
-			if d == 5*time.Second {
-				return tickCh, func() {}
-			}
-			return make(chan time.Time), func() {}
-		},
-	}
-	f := newPlacementFixtureWithLeases(t, flaky, accounts, PlacementPolicy{}, PlacementWatchConfig{
-		Enabled: true, Hysteresis: 1, MaxMovesPerCycle: 1,
-	}, hooks)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- f.RunPlacementWatch(ctx) }()
-	t.Cleanup(cancel)
-
-	// 第一次 tick：Watch 后端失败 -> 重试成功，尚无策略违规。
-	tickCh <- now
-	{
-		deadline := time.Now().Add(2 * time.Second)
-		ok := false
-		for time.Now().Before(deadline) {
-			report := f.PlacementReport()
-			if report.Watch.Evaluations >= 1 && report.Watch.WatchBackendErrors >= 1 {
-				ok = true
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := placementAccounts()[:2]
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		leases := lease.NewMemory()
+		t.Cleanup(leases.Close)
+		flaky := &flakyWatchLease{Memory: leases, watchErr: true, watchCh: make(chan lease.Assignment, 4)}
+		tickCh := make(chan time.Time)
+		hooks := managerHooks{
+			now: func() time.Time { return now },
+			newTicker: func(d time.Duration) (<-chan time.Time, func()) {
+				// watch 默认 interval 为 5s；renew ticker（1h）使用永不触发的通道，
+				// 避免测试驱动 tick 被租约续期循环消费。
+				if d == 5*time.Second {
+					return tickCh, func() {}
+				}
+				return make(chan time.Time), func() {}
+			},
 		}
-		if !ok {
+		f := newPlacementFixtureWithLeases(t, flaky, accounts, PlacementPolicy{}, PlacementWatchConfig{
+			Enabled: true, Hysteresis: 1, MaxMovesPerCycle: 1,
+		}, hooks)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- f.RunPlacementWatch(ctx) }()
+		t.Cleanup(cancel)
+
+		// 第一次 tick：Watch 后端失败 -> 重试成功，尚无策略违规。
+		tickCh <- now
+		synctest.Wait()
+		report := f.PlacementReport()
+		if report.Watch.Evaluations < 1 || report.Watch.WatchBackendErrors < 1 {
 			flaky.mu.Lock()
 			calls := flaky.watchCalls
 			flaky.mu.Unlock()
@@ -401,61 +397,67 @@ func TestPlacementWatchObservesOwnershipChangesReconnectsAndCancels(t *testing.T
 			}
 			t.Fatalf("watch did not record backend failure and first evaluation: report=%+v calls=%d", f.PlacementReport(), calls)
 		}
-	}
 
-	// 更新策略产生违规，并通过 watch 归属变化事件触发评估（不依赖 tick）。
-	if err := f.UpdatePlacementPolicy(PlacementPolicy{
-		AntiAffinity: []PlacementSelector{{Tenants: []string{"t"}}},
-	}); err != nil {
-		t.Fatalf("UpdatePlacementPolicy: %v", err)
-	}
-	flaky.watchCh <- lease.Assignment{Key: "account/t/p/a", Owner: "other", Epoch: 2}
-	waitForRuntimeCondition(t, func() bool {
-		owned := f.Accounts()
-		report := f.PlacementReport()
-		return len(owned) == 1 && owned[0].Key() == "t/p/b" && report.Watch.Moves == 1
-	}, "watch did not react to ownership change")
-
-	// 关闭 watch 通道后，下一次 tick 重连并继续收敛剩余账号。
-	close(flaky.watchCh)
-	flaky.mu.Lock()
-	flaky.watchCh = make(chan lease.Assignment, 4)
-	flaky.mu.Unlock()
-	tickCh <- now
-	{
-		deadline := time.Now().Add(2 * time.Second)
-		ok := false
-		for time.Now().Before(deadline) {
+		// 更新策略产生违规，并通过 watch 归属变化事件触发评估（不依赖 tick）。
+		if err := f.UpdatePlacementPolicy(PlacementPolicy{
+			AntiAffinity: []PlacementSelector{{Tenants: []string{"t"}}},
+		}); err != nil {
+			t.Fatalf("UpdatePlacementPolicy: %v", err)
+		}
+		flaky.watchCh <- lease.Assignment{Key: "account/t/p/a", Owner: "other", Epoch: 2}
+		synctest.Wait()
+		{
+			owned := f.Accounts()
 			report := f.PlacementReport()
-			if len(f.Accounts()) == 0 && report.Watch.Moves == 2 && report.Watch.Evaluations >= 3 {
-				ok = true
-				break
+			if len(owned) != 1 || owned[0].Key() != "t/p/b" || report.Watch.Moves != 1 {
+				flaky.mu.Lock()
+				calls := flaky.watchCalls
+				flaky.mu.Unlock()
+				select {
+				case err := <-done:
+					t.Fatalf("watch exited early: %v report=%+v accounts=%+v calls=%d", err, f.PlacementReport(), f.Accounts(), calls)
+				default:
+				}
+				t.Fatalf("watch did not react to ownership change: report=%+v accounts=%+v calls=%d", f.PlacementReport(), f.Accounts(), calls)
 			}
-			time.Sleep(5 * time.Millisecond)
 		}
-		if !ok {
-			flaky.mu.Lock()
-			calls := flaky.watchCalls
-			flaky.mu.Unlock()
-			select {
-			case err := <-done:
-				t.Fatalf("watch exited early: %v report=%+v accounts=%+v calls=%d", err, f.PlacementReport(), f.Accounts(), calls)
-			default:
-			}
-			t.Fatalf("watch did not reconnect and drain remaining account: report=%+v accounts=%+v calls=%d", f.PlacementReport(), f.Accounts(), calls)
-		}
-	}
 
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("RunPlacementWatch returned %v", err)
+		// 关闭 watch 通道后，下一次 tick 重连并继续收敛剩余账号。
+		close(flaky.watchCh)
+		flaky.mu.Lock()
+		flaky.watchCh = make(chan lease.Assignment, 4)
+		flaky.mu.Unlock()
+		tickCh <- now
+		synctest.Wait()
+		{
+			report := f.PlacementReport()
+			if len(f.Accounts()) != 0 || report.Watch.Moves != 2 || report.Watch.Evaluations < 3 {
+				flaky.mu.Lock()
+				calls := flaky.watchCalls
+				flaky.mu.Unlock()
+				select {
+				case err := <-done:
+					t.Fatalf("watch exited early: %v report=%+v accounts=%+v calls=%d", err, f.PlacementReport(), f.Accounts(), calls)
+				default:
+				}
+				t.Fatalf("watch did not reconnect and drain remaining account: report=%+v accounts=%+v calls=%d", f.PlacementReport(), f.Accounts(), calls)
+			}
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("RunPlacementWatch did not stop on context cancel")
-	}
-	waitForRuntimeCondition(t, func() bool { return !f.PlacementReport().Watch.Running }, "watch running flag not cleared")
+
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("RunPlacementWatch returned %v", err)
+			}
+		default:
+			t.Fatal("RunPlacementWatch did not stop on context cancel")
+		}
+		if f.PlacementReport().Watch.Running {
+			t.Fatal("watch running flag not cleared")
+		}
+	})
 }
 
 // RunPlacementWatch uses a separate lease wrapper; share helper construction.
@@ -490,18 +492,6 @@ func newPlacementFixtureWithLeases(t *testing.T, leases lease.Assigner, accounts
 		_ = mgr.Stop(ctx)
 	})
 	return mgr
-}
-
-func waitForRuntimeCondition(t *testing.T, cond func() bool, msg string) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("%s", msg)
 }
 
 func TestResumeAccountStateTransitionsAndIsolation(t *testing.T) {

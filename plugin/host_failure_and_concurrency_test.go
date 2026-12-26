@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -31,349 +32,373 @@ func waitLateSetupCleared(t *testing.T, h *Host, name string, cleared <-chan str
 // Activate 超时后必须清理已注册 matcher/订阅、fence 迟到注册，并在迟到
 // goroutine 退出前阻止重新 Prepare；退出后恢复可用。
 func TestActivateTimeoutFencesLateSideEffectsAndBlocksRetry(t *testing.T) {
-	ctx := context.Background()
-	eng := engine.New()
-	bus := NewBus()
-	reg := NewRegistry()
+	// #729：超时围栏与迟到副作用清理在 synctest 气泡内使用虚拟时钟验证。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng := engine.New()
+		bus := NewBus()
+		reg := NewRegistry()
 
-	var hits, busHits atomic.Int32
-	var attempts atomic.Int32
-	release := make(chan struct{})
-	started := make(chan struct{})
-	lateDone := make(chan struct{})
-	cleared := make(chan string, 1)
+		var hits, busHits atomic.Int32
+		var attempts atomic.Int32
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		started := make(chan struct{})
+		lateDone := make(chan struct{})
+		cleared := make(chan string, 1)
 
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow-act", ScopeAccount),
-			Setup:    func(*Context) (any, error) { return &reloadTestPlugin{}, nil },
-			Activate: func(pctx *Context) error {
-				if attempts.Add(1) > 1 {
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow-act", ScopeAccount),
+				Setup:    func(*Context) (any, error) { return &reloadTestPlugin{}, nil },
+				Activate: func(pctx *Context) error {
+					if attempts.Add(1) > 1 {
+						return nil
+					}
+					pctx.Engine.OnCommand(event.KindGroupMessage, "early-act").ID("slow-act/early").Handle(func(*engine.Context) error {
+						hits.Add(1)
+						return nil
+					})
+					pctx.Bus.Subscribe("act.early", func(context.Context, any) error {
+						busHits.Add(1)
+						return nil
+					})
+					close(started)
+					<-release
+					pctx.Engine.OnCommand(event.KindGroupMessage, "late-act").ID("slow-act/late").Handle(func(*engine.Context) error {
+						hits.Add(1)
+						return nil
+					})
+					pctx.Bus.Subscribe("act.late", func(context.Context, any) error {
+						busHits.Add(1)
+						return nil
+					})
+					close(lateDone)
 					return nil
-				}
-				pctx.Engine.OnCommand(event.KindGroupMessage, "early-act").ID("slow-act/early").Handle(func(*engine.Context) error {
-					hits.Add(1)
-					return nil
-				})
-				pctx.Bus.Subscribe("act.early", func(context.Context, any) error {
-					busHits.Add(1)
-					return nil
-				})
-				close(started)
-				<-release
-				pctx.Engine.OnCommand(event.KindGroupMessage, "late-act").ID("slow-act/late").Handle(func(*engine.Context) error {
-					hits.Add(1)
-					return nil
-				})
-				pctx.Bus.Subscribe("act.late", func(context.Context, any) error {
-					busHits.Add(1)
-					return nil
-				})
-				close(lateDone)
-				return nil
-			},
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	account := identityForTest()
-	h, err := NewHost(HostConfig{
-		Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng, Bus: bus,
-		SetupTimeout: 20 * time.Millisecond,
+		account := identityForTest()
+		h, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng, Bus: bus,
+			SetupTimeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseNow()
+			_ = h.Stop(context.Background())
+		})
+		h.onLateSetupClear = func(name string) { cleared <- name }
+
+		startErr := make(chan error, 1)
+		go func() { startErr <- h.Start(ctx) }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Activate did not start")
+		}
+		err = <-startErr
+		if err == nil || !strings.Contains(err.Error(), "activate") || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Start err = %v, want activate deadline exceeded", err)
+		}
+		if _, ok := h.Get("slow-act"); ok {
+			t.Fatal("timed-out plugin instance still registered")
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/early-act")); err != nil {
+			t.Fatalf("process early command: %v", err)
+		}
+		if err := bus.Publish(ctx, "act.early", nil); err != nil {
+			t.Fatalf("publish early event: %v", err)
+		}
+		if hits.Load() != 0 || busHits.Load() != 0 {
+			t.Fatalf("early Activate side effects leaked: hits=%d bus=%d", hits.Load(), busHits.Load())
+		}
+		if err := h.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
+			t.Fatalf("Prepare while late Activate running = %v, want timed-out setup error", err)
+		}
+
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late Activate did not finish")
+		}
+		waitLateSetupCleared(t, h, "slow-act", cleared)
+
+		if err := eng.Process(ctx, lifecycleEvent("/late-act")); err != nil {
+			t.Fatalf("process late command: %v", err)
+		}
+		if err := bus.Publish(ctx, "act.late", nil); err != nil {
+			t.Fatalf("publish late event: %v", err)
+		}
+		if hits.Load() != 0 || busHits.Load() != 0 {
+			t.Fatalf("late Activate side effects survived timeout: hits=%d bus=%d", hits.Load(), busHits.Load())
+		}
+		// 迟到 goroutine 退出后可以重新启动。
+		if err := h.Start(ctx); err != nil {
+			t.Fatalf("restart after late Activate: %v", err)
+		}
+		if h.Generation() == 0 {
+			t.Fatal("restart did not allocate a generation")
+		}
+		if err := h.Stop(ctx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	h.onLateSetupClear = func(name string) { cleared <- name }
-
-	startErr := make(chan error, 1)
-	go func() { startErr <- h.Start(ctx) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Activate did not start")
-	}
-	err = <-startErr
-	if err == nil || !strings.Contains(err.Error(), "activate") || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Start err = %v, want activate deadline exceeded", err)
-	}
-	if _, ok := h.Get("slow-act"); ok {
-		t.Fatal("timed-out plugin instance still registered")
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/early-act")); err != nil {
-		t.Fatalf("process early command: %v", err)
-	}
-	if err := bus.Publish(ctx, "act.early", nil); err != nil {
-		t.Fatalf("publish early event: %v", err)
-	}
-	if hits.Load() != 0 || busHits.Load() != 0 {
-		t.Fatalf("early Activate side effects leaked: hits=%d bus=%d", hits.Load(), busHits.Load())
-	}
-	if err := h.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
-		t.Fatalf("Prepare while late Activate running = %v, want timed-out setup error", err)
-	}
-
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late Activate did not finish")
-	}
-	waitLateSetupCleared(t, h, "slow-act", cleared)
-
-	if err := eng.Process(ctx, lifecycleEvent("/late-act")); err != nil {
-		t.Fatalf("process late command: %v", err)
-	}
-	if err := bus.Publish(ctx, "act.late", nil); err != nil {
-		t.Fatalf("publish late event: %v", err)
-	}
-	if hits.Load() != 0 || busHits.Load() != 0 {
-		t.Fatalf("late Activate side effects survived timeout: hits=%d bus=%d", hits.Load(), busHits.Load())
-	}
-	// 迟到 goroutine 退出后可以重新启动。
-	if err := h.Start(ctx); err != nil {
-		t.Fatalf("restart after late Activate: %v", err)
-	}
-	if h.Generation() == 0 {
-		t.Fatal("restart did not allocate a generation")
-	}
-	if err := h.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
 }
 
 // TestReloadTimeoutRollsBackRegistrationsAndClosesTimedOutInstance 覆盖 #401：
 // Reload 超时必须回滚新代次 matcher/订阅、保留旧实例，并关闭超时后返回的新实例；
 // 迟到 goroutine 退出前阻止其他生命周期操作，退出后恢复重载。
 func TestReloadTimeoutRollsBackRegistrationsAndClosesTimedOutInstance(t *testing.T) {
-	ctx := context.Background()
-	eng := engine.New()
-	bus := NewBus()
-	reg := NewRegistry()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng := engine.New()
+		bus := NewBus()
+		reg := NewRegistry()
 
-	oldInstance := &reloadTestPlugin{}
-	var newInstance *reloadTestPlugin
-	var calls atomic.Int32
-	var keepHits, leakedHits, keepBus, leakedBus atomic.Int32
-	release := make(chan struct{})
-	started := make(chan struct{})
-	lateDone := make(chan struct{})
-	cleared := make(chan string, 1)
+		oldInstance := &reloadTestPlugin{}
+		var newInstance *reloadTestPlugin
+		var calls atomic.Int32
+		var keepHits, leakedHits, keepBus, leakedBus atomic.Int32
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		started := make(chan struct{})
+		lateDone := make(chan struct{})
+		cleared := make(chan string, 1)
 
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("flaky", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				pctx.Engine.OnCommand(event.KindGroupMessage, "keep-reload").ID("flaky/keep").Handle(func(*engine.Context) error {
-					keepHits.Add(1)
-					return nil
-				})
-				pctx.Bus.Subscribe("keep.event", func(context.Context, any) error {
-					keepBus.Add(1)
-					return nil
-				})
-				return oldInstance, nil
-			},
-			Reload: func(prev any, pctx *Context) (any, error) {
-				if calls.Add(1) > 1 {
-					return prev, nil
-				}
-				pctx.Engine.OnCommand(event.KindGroupMessage, "leak-reload").ID("flaky/leak-early").Handle(func(*engine.Context) error {
-					leakedHits.Add(1)
-					return nil
-				})
-				pctx.Bus.Subscribe("leak.early", func(context.Context, any) error {
-					leakedBus.Add(1)
-					return nil
-				})
-				close(started)
-				<-release
-				pctx.Engine.OnCommand(event.KindGroupMessage, "late-reload").ID("flaky/leak-late").Handle(func(*engine.Context) error {
-					leakedHits.Add(1)
-					return nil
-				})
-				pctx.Bus.Subscribe("leak.late", func(context.Context, any) error {
-					leakedBus.Add(1)
-					return nil
-				})
-				newInstance = &reloadTestPlugin{}
-				close(lateDone)
-				return newInstance, nil
-			},
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("flaky", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Engine.OnCommand(event.KindGroupMessage, "keep-reload").ID("flaky/keep").Handle(func(*engine.Context) error {
+						keepHits.Add(1)
+						return nil
+					})
+					pctx.Bus.Subscribe("keep.event", func(context.Context, any) error {
+						keepBus.Add(1)
+						return nil
+					})
+					return oldInstance, nil
+				},
+				Reload: func(prev any, pctx *Context) (any, error) {
+					if calls.Add(1) > 1 {
+						return prev, nil
+					}
+					pctx.Engine.OnCommand(event.KindGroupMessage, "leak-reload").ID("flaky/leak-early").Handle(func(*engine.Context) error {
+						leakedHits.Add(1)
+						return nil
+					})
+					pctx.Bus.Subscribe("leak.early", func(context.Context, any) error {
+						leakedBus.Add(1)
+						return nil
+					})
+					close(started)
+					<-release
+					pctx.Engine.OnCommand(event.KindGroupMessage, "late-reload").ID("flaky/leak-late").Handle(func(*engine.Context) error {
+						leakedHits.Add(1)
+						return nil
+					})
+					pctx.Bus.Subscribe("leak.late", func(context.Context, any) error {
+						leakedBus.Add(1)
+						return nil
+					})
+					newInstance = &reloadTestPlugin{}
+					close(lateDone)
+					return newInstance, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	account := identityForTest()
-	h, err := NewHost(HostConfig{
-		Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng, Bus: bus,
-		SetupTimeout: 20 * time.Millisecond,
+		account := identityForTest()
+		h, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng, Bus: bus,
+			SetupTimeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseNow()
+			_ = h.Stop(context.Background())
+		})
+		h.onLateSetupClear = func(name string) { cleared <- name }
+		if err := h.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		reloadErr := make(chan error, 1)
+		go func() { reloadErr <- h.ReloadPlugin(ctx, "flaky") }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Reload hook did not start")
+		}
+		err = <-reloadErr
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "reload") {
+			t.Fatalf("ReloadPlugin err = %v, want reload deadline exceeded", err)
+		}
+		if got, ok := h.Get("flaky"); !ok || got != oldInstance {
+			t.Fatalf("instance after timed-out reload = (%#v,%v), want old instance", got, ok)
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/keep-reload")); err != nil {
+			t.Fatalf("process old command: %v", err)
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/leak-reload")); err != nil {
+			t.Fatalf("process leaked command: %v", err)
+		}
+		if err := bus.Publish(ctx, "keep.event", nil); err != nil {
+			t.Fatalf("publish old event: %v", err)
+		}
+		if err := bus.Publish(ctx, "leak.early", nil); err != nil {
+			t.Fatalf("publish leaked event: %v", err)
+		}
+		if keepHits.Load() != 1 || keepBus.Load() != 1 {
+			t.Fatalf("old instance lost after timeout: hits=%d bus=%d", keepHits.Load(), keepBus.Load())
+		}
+		if leakedHits.Load() != 0 || leakedBus.Load() != 0 {
+			t.Fatalf("timed-out reload side effects survived: hits=%d bus=%d", leakedHits.Load(), leakedBus.Load())
+		}
+		if err := h.ReloadPlugin(ctx, "flaky"); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
+			t.Fatalf("second ReloadPlugin while late reload running = %v, want timed-out error", err)
+		}
+		if err := h.DisablePlugin(ctx, "flaky"); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
+			t.Fatalf("DisablePlugin while late reload running = %v, want timed-out error", err)
+		}
+
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late Reload hook did not finish")
+		}
+		waitLateSetupCleared(t, h, "flaky", cleared)
+		if newInstance == nil || !newInstance.closed.Load() {
+			t.Fatal("timed-out Reload returned a new instance that was not closed")
+		}
+		if oldInstance.closed.Load() {
+			t.Fatal("old instance must remain open after timed-out in-place reload")
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/late-reload")); err != nil {
+			t.Fatalf("process late leaked command: %v", err)
+		}
+		if err := bus.Publish(ctx, "leak.late", nil); err != nil {
+			t.Fatalf("publish late leaked event: %v", err)
+		}
+		if leakedHits.Load() != 0 || leakedBus.Load() != 0 {
+			t.Fatalf("late Reload side effects survived timeout: hits=%d bus=%d", leakedHits.Load(), leakedBus.Load())
+		}
+		if err := h.ReloadPlugin(ctx, "flaky"); err != nil {
+			t.Fatalf("ReloadPlugin after late cleanup: %v", err)
+		}
+		if got, _ := h.Get("flaky"); got != oldInstance {
+			t.Fatalf("instance after recovery reload = %#v, want old", got)
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	h.onLateSetupClear = func(name string) { cleared <- name }
-	if err := h.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = h.Stop(ctx) }()
-
-	reloadErr := make(chan error, 1)
-	go func() { reloadErr <- h.ReloadPlugin(ctx, "flaky") }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Reload hook did not start")
-	}
-	err = <-reloadErr
-	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "reload") {
-		t.Fatalf("ReloadPlugin err = %v, want reload deadline exceeded", err)
-	}
-	if got, ok := h.Get("flaky"); !ok || got != oldInstance {
-		t.Fatalf("instance after timed-out reload = (%#v,%v), want old instance", got, ok)
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/keep-reload")); err != nil {
-		t.Fatalf("process old command: %v", err)
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/leak-reload")); err != nil {
-		t.Fatalf("process leaked command: %v", err)
-	}
-	if err := bus.Publish(ctx, "keep.event", nil); err != nil {
-		t.Fatalf("publish old event: %v", err)
-	}
-	if err := bus.Publish(ctx, "leak.early", nil); err != nil {
-		t.Fatalf("publish leaked event: %v", err)
-	}
-	if keepHits.Load() != 1 || keepBus.Load() != 1 {
-		t.Fatalf("old instance lost after timeout: hits=%d bus=%d", keepHits.Load(), keepBus.Load())
-	}
-	if leakedHits.Load() != 0 || leakedBus.Load() != 0 {
-		t.Fatalf("timed-out reload side effects survived: hits=%d bus=%d", leakedHits.Load(), leakedBus.Load())
-	}
-	if err := h.ReloadPlugin(ctx, "flaky"); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
-		t.Fatalf("second ReloadPlugin while late reload running = %v, want timed-out error", err)
-	}
-	if err := h.DisablePlugin(ctx, "flaky"); err == nil || !strings.Contains(err.Error(), "timed-out setup still running") {
-		t.Fatalf("DisablePlugin while late reload running = %v, want timed-out error", err)
-	}
-
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late Reload hook did not finish")
-	}
-	waitLateSetupCleared(t, h, "flaky", cleared)
-	if newInstance == nil || !newInstance.closed.Load() {
-		t.Fatal("timed-out Reload returned a new instance that was not closed")
-	}
-	if oldInstance.closed.Load() {
-		t.Fatal("old instance must remain open after timed-out in-place reload")
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/late-reload")); err != nil {
-		t.Fatalf("process late leaked command: %v", err)
-	}
-	if err := bus.Publish(ctx, "leak.late", nil); err != nil {
-		t.Fatalf("publish late leaked event: %v", err)
-	}
-	if leakedHits.Load() != 0 || leakedBus.Load() != 0 {
-		t.Fatalf("late Reload side effects survived timeout: hits=%d bus=%d", leakedHits.Load(), leakedBus.Load())
-	}
-	if err := h.ReloadPlugin(ctx, "flaky"); err != nil {
-		t.Fatalf("ReloadPlugin after late cleanup: %v", err)
-	}
-	if got, _ := h.Get("flaky"); got != oldInstance {
-		t.Fatalf("instance after recovery reload = %#v, want old", got)
-	}
 }
 
 // TestSetupTimeoutClosesLateInstanceAndAllowsRestart 覆盖 #401：超时 Setup
 // 迟到返回的实例必须被关闭，迟到 matcher 被丢弃，清理后可重新 Start。
 func TestSetupTimeoutClosesLateInstanceAndAllowsRestart(t *testing.T) {
-	ctx := context.Background()
-	eng := engine.New()
-	reg := NewRegistry()
-	var attempts atomic.Int32
-	var hits atomic.Int32
-	var lateInstance *reloadTestPlugin
-	release := make(chan struct{})
-	started := make(chan struct{})
-	lateDone := make(chan struct{})
-	cleared := make(chan string, 1)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng := engine.New()
+		reg := NewRegistry()
+		var attempts atomic.Int32
+		var hits atomic.Int32
+		var lateInstance *reloadTestPlugin
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		started := make(chan struct{})
+		lateDone := make(chan struct{})
+		cleared := make(chan string, 1)
 
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow-setup", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				if attempts.Add(1) > 1 {
-					pctx.Engine.OnCommand(event.KindGroupMessage, "fresh-cmd").ID("slow-setup/fresh").Handle(func(*engine.Context) error {
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow-setup", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					if attempts.Add(1) > 1 {
+						pctx.Engine.OnCommand(event.KindGroupMessage, "fresh-cmd").ID("slow-setup/fresh").Handle(func(*engine.Context) error {
+							hits.Add(1)
+							return nil
+						})
+						return &reloadTestPlugin{}, nil
+					}
+					close(started)
+					<-release
+					pctx.Engine.OnCommand(event.KindGroupMessage, "late-setup").ID("slow-setup/late").Handle(func(*engine.Context) error {
 						hits.Add(1)
 						return nil
 					})
-					return &reloadTestPlugin{}, nil
-				}
-				close(started)
-				<-release
-				pctx.Engine.OnCommand(event.KindGroupMessage, "late-setup").ID("slow-setup/late").Handle(func(*engine.Context) error {
-					hits.Add(1)
-					return nil
-				})
-				lateInstance = &reloadTestPlugin{}
-				close(lateDone)
-				return lateInstance, nil
-			},
+					lateInstance = &reloadTestPlugin{}
+					close(lateDone)
+					return lateInstance, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	account := identityForTest()
-	h, err := NewHost(HostConfig{
-		Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng,
-		SetupTimeout: 20 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	h.onLateSetupClear = func(name string) { cleared <- name }
+		account := identityForTest()
+		h, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Engine: eng,
+			SetupTimeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseNow()
+			_ = h.Stop(context.Background())
+		})
+		h.onLateSetupClear = func(name string) { cleared <- name }
 
-	startErr := make(chan error, 1)
-	go func() { startErr <- h.Start(ctx) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Setup did not start")
-	}
-	if err := <-startErr; err == nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Start err = %v, want deadline exceeded", err)
-	}
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late Setup did not finish")
-	}
-	waitLateSetupCleared(t, h, "slow-setup", cleared)
-	if lateInstance == nil || !lateInstance.closed.Load() {
-		t.Fatal("timed-out Setup late instance was not closed")
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/late-setup")); err != nil {
-		t.Fatalf("process late setup command: %v", err)
-	}
-	if hits.Load() != 0 {
-		t.Fatalf("late setup matcher survived: hits=%d", hits.Load())
-	}
-	if err := h.Start(ctx); err != nil {
-		t.Fatalf("restart after timeout: %v", err)
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/fresh-cmd")); err != nil {
-		t.Fatalf("process fresh command: %v", err)
-	}
-	if hits.Load() != 1 {
-		t.Fatalf("fresh matcher hits = %d, want 1", hits.Load())
-	}
-	if err := h.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
+		startErr := make(chan error, 1)
+		go func() { startErr <- h.Start(ctx) }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Setup did not start")
+		}
+		if err := <-startErr; err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Start err = %v, want deadline exceeded", err)
+		}
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late Setup did not finish")
+		}
+		waitLateSetupCleared(t, h, "slow-setup", cleared)
+		if lateInstance == nil || !lateInstance.closed.Load() {
+			t.Fatal("timed-out Setup late instance was not closed")
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/late-setup")); err != nil {
+			t.Fatalf("process late setup command: %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("late setup matcher survived: hits=%d", hits.Load())
+		}
+		if err := h.Start(ctx); err != nil {
+			t.Fatalf("restart after timeout: %v", err)
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/fresh-cmd")); err != nil {
+			t.Fatalf("process fresh command: %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("fresh matcher hits = %d, want 1", hits.Load())
+		}
+		if err := h.Stop(ctx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	})
 }
 
 // TestPrepareFactoryNilRollsBack 覆盖 #401：工厂返回 nil 时必须回滚已 Setup
@@ -1283,124 +1308,131 @@ func TestTwoHostsExplicitGroupCleanupIsolation531(t *testing.T) {
 }
 
 func TestSharedEngineTimeoutFenceDoesNotBlockOtherHost(t *testing.T) {
-	ctx := context.Background()
-	eng := engine.New()
-	regSlow := NewRegistry()
-	regFast := NewRegistry()
-	var slowHits, fastHits atomic.Int32
-	var slowAttempts atomic.Int32
-	release := make(chan struct{})
-	started := make(chan struct{})
-	lateDone := make(chan struct{})
-	cleared := make(chan string, 1)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng := engine.New()
+		regSlow := NewRegistry()
+		regFast := NewRegistry()
+		var slowHits, fastHits atomic.Int32
+		var slowAttempts atomic.Int32
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		started := make(chan struct{})
+		lateDone := make(chan struct{})
+		cleared := make(chan string, 1)
 
-	if err := regSlow.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				if slowAttempts.Add(1) > 1 {
-					pctx.Engine.OnCommand(event.KindGroupMessage, "slow-ok").ID("slow/ok").Handle(func(*engine.Context) error {
+		if err := regSlow.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					if slowAttempts.Add(1) > 1 {
+						pctx.Engine.OnCommand(event.KindGroupMessage, "slow-ok").ID("slow/ok").Handle(func(*engine.Context) error {
+							slowHits.Add(1)
+							return nil
+						})
+						return "slow-ok", nil
+					}
+					close(started)
+					<-release
+					pctx.Engine.OnCommand(event.KindGroupMessage, "slow-late").ID("slow/late").Handle(func(*engine.Context) error {
 						slowHits.Add(1)
 						return nil
 					})
-					return "slow-ok", nil
-				}
-				close(started)
-				<-release
-				pctx.Engine.OnCommand(event.KindGroupMessage, "slow-late").ID("slow/late").Handle(func(*engine.Context) error {
-					slowHits.Add(1)
-					return nil
-				})
-				close(lateDone)
-				return "slow-late", nil
-			},
+					close(lateDone)
+					return "slow-late", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register slow: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register slow: %v", err)
-	}
-	if err := regFast.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("fast", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				pctx.Engine.OnCommand(event.KindGroupMessage, "fast-cmd").ID("fast/cmd").Handle(func(*engine.Context) error {
-					fastHits.Add(1)
-					return nil
-				})
-				return "fast", nil
-			},
+		if err := regFast.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("fast", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Engine.OnCommand(event.KindGroupMessage, "fast-cmd").ID("fast/cmd").Handle(func(*engine.Context) error {
+						fastHits.Add(1)
+						return nil
+					})
+					return "fast", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register fast: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register fast: %v", err)
-	}
-	accSlow := identityForTest()
-	accSlow.Account = "slow"
-	hSlow, err := NewHost(HostConfig{
-		Scope: ScopeAccount, Account: &accSlow, Registry: regSlow, Engine: eng,
-		SetupTimeout: 20 * time.Millisecond,
+		accSlow := identityForTest()
+		accSlow.Account = "slow"
+		hSlow, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &accSlow, Registry: regSlow, Engine: eng,
+			SetupTimeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewHost slow: %v", err)
+		}
+		hSlow.onLateSetupClear = func(name string) { cleared <- name }
+		accFast := identityForTest()
+		accFast.Account = "fast"
+		hFast, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &accFast, Registry: regFast, Engine: eng,
+		})
+		if err != nil {
+			t.Fatalf("NewHost fast: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseNow()
+			_ = hFast.Stop(context.Background())
+			_ = hSlow.Stop(context.Background())
+		})
+
+		slowErr := make(chan error, 1)
+		go func() { slowErr <- hSlow.Start(ctx) }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow Setup did not start")
+		}
+		if err := <-slowErr; err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("slow Start err = %v, want timeout", err)
+		}
+
+		// slow 的 setup goroutine 仍阻塞并持有超时清理标记；另一个 Host 必须可正常启动/处理事件。
+		if err := hFast.Start(ctx); err != nil {
+			t.Fatalf("fast Start while slow late setup running: %v", err)
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/fast-cmd")); err != nil {
+			t.Fatalf("process fast-cmd: %v", err)
+		}
+		if fastHits.Load() != 1 {
+			t.Fatalf("fast hits = %d, want 1", fastHits.Load())
+		}
+
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow late Setup did not finish")
+		}
+		waitLateSetupCleared(t, hSlow, "slow", cleared)
+		if err := eng.Process(ctx, lifecycleEvent("/slow-late")); err != nil {
+			t.Fatalf("process slow-late: %v", err)
+		}
+		if slowHits.Load() != 0 {
+			t.Fatalf("slow late matcher survived: hits=%d", slowHits.Load())
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/fast-cmd")); err != nil {
+			t.Fatalf("process fast-cmd after slow cleanup: %v", err)
+		}
+		if fastHits.Load() != 2 {
+			t.Fatalf("fast hits after slow timeout = %d, want 2", fastHits.Load())
+		}
+		if err := hSlow.Start(ctx); err != nil {
+			t.Fatalf("slow restart: %v", err)
+		}
+		if err := eng.Process(ctx, lifecycleEvent("/slow-ok")); err != nil {
+			t.Fatalf("process slow-ok: %v", err)
+		}
+		if slowHits.Load() != 1 {
+			t.Fatalf("slow ok hits = %d, want 1", slowHits.Load())
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewHost slow: %v", err)
-	}
-	hSlow.onLateSetupClear = func(name string) { cleared <- name }
-	accFast := identityForTest()
-	accFast.Account = "fast"
-	hFast, err := NewHost(HostConfig{
-		Scope: ScopeAccount, Account: &accFast, Registry: regFast, Engine: eng,
-	})
-	if err != nil {
-		t.Fatalf("NewHost fast: %v", err)
-	}
-
-	slowErr := make(chan error, 1)
-	go func() { slowErr <- hSlow.Start(ctx) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("slow Setup did not start")
-	}
-	if err := <-slowErr; err == nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("slow Start err = %v, want timeout", err)
-	}
-
-	// slow 的 setup goroutine 仍阻塞并持有超时清理标记；另一个 Host 必须可正常启动/处理事件。
-	if err := hFast.Start(ctx); err != nil {
-		t.Fatalf("fast Start while slow late setup running: %v", err)
-	}
-	defer func() { _ = hFast.Stop(ctx) }()
-	if err := eng.Process(ctx, lifecycleEvent("/fast-cmd")); err != nil {
-		t.Fatalf("process fast-cmd: %v", err)
-	}
-	if fastHits.Load() != 1 {
-		t.Fatalf("fast hits = %d, want 1", fastHits.Load())
-	}
-
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("slow late Setup did not finish")
-	}
-	waitLateSetupCleared(t, hSlow, "slow", cleared)
-	if err := eng.Process(ctx, lifecycleEvent("/slow-late")); err != nil {
-		t.Fatalf("process slow-late: %v", err)
-	}
-	if slowHits.Load() != 0 {
-		t.Fatalf("slow late matcher survived: hits=%d", slowHits.Load())
-	}
-	if err := eng.Process(ctx, lifecycleEvent("/fast-cmd")); err != nil {
-		t.Fatalf("process fast-cmd after slow cleanup: %v", err)
-	}
-	if fastHits.Load() != 2 {
-		t.Fatalf("fast hits after slow timeout = %d, want 2", fastHits.Load())
-	}
-	if err := hSlow.Start(ctx); err != nil {
-		t.Fatalf("slow restart: %v", err)
-	}
-	defer func() { _ = hSlow.Stop(ctx) }()
-	if err := eng.Process(ctx, lifecycleEvent("/slow-ok")); err != nil {
-		t.Fatalf("process slow-ok: %v", err)
-	}
-	if slowHits.Load() != 1 {
-		t.Fatalf("slow ok hits = %d, want 1", slowHits.Load())
-	}
 }

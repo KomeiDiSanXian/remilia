@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -243,53 +244,56 @@ func TestIngestDuplicateUpdateAtomicAndIdempotent(t *testing.T) {
 }
 
 func TestIngestCancelMidEmbeddingLeavesPreviousIntact(t *testing.T) {
-	ctx := context.Background()
-	provider := newSwitchEmbeddingProvider(16)
-	kb := newHybridKB(t, state.NewMemory(), provider, EmbeddingOnErrorFail)
-	first, err := kb.Ingest(ctx, IngestRequest{ID: "doc-1", Title: "v1", Format: FormatText, Content: []byte("alpha beta gamma")})
-	if err != nil {
-		t.Fatalf("Ingest v1: %v", err)
-	}
-	indexBefore, _, err := kb.Index().GetDocument(ctx, "doc-1")
-	if err != nil {
-		t.Fatalf("GetDocument v1: %v", err)
-	}
-
-	block := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	provider.setBlock(block, entered)
-	cancelCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() {
-		_, err := kb.Ingest(cancelCtx, IngestRequest{ID: "doc-1", Title: "v2", Format: FormatText, Content: []byte("completely different")})
-		done <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("embedding provider was not called")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled ingest error = %v, want context.Canceled", err)
+	// #729：嵌入阻塞与取消使用 synctest 虚拟时钟，避免真实超时等待。
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		provider := newSwitchEmbeddingProvider(16)
+		kb := newHybridKB(t, state.NewMemory(), provider, EmbeddingOnErrorFail)
+		first, err := kb.Ingest(ctx, IngestRequest{ID: "doc-1", Title: "v1", Format: FormatText, Content: []byte("alpha beta gamma")})
+		if err != nil {
+			t.Fatalf("Ingest v1: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("ingest did not return after cancel")
-	}
-	provider.setBlock(nil, nil)
-	got, err := kb.Get(ctx, "doc-1")
-	if err != nil || got.Text != "alpha beta gamma" || got.Title != "v1" || got.ContentHash != first.Document.ContentHash {
-		t.Fatalf("document changed after canceled ingest: %+v, %v", got, err)
-	}
-	indexAfter, _, err := kb.Index().GetDocument(ctx, "doc-1")
-	if err != nil {
-		t.Fatalf("GetDocument after cancel: %v", err)
-	}
-	if indexAfter.ContentHash != indexBefore.ContentHash || len(indexAfter.Chunks) != len(indexBefore.Chunks) {
-		t.Fatalf("index changed after canceled ingest: %+v vs %+v", indexAfter, indexBefore)
-	}
+		indexBefore, _, err := kb.Index().GetDocument(ctx, "doc-1")
+		if err != nil {
+			t.Fatalf("GetDocument v1: %v", err)
+		}
+
+		block := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		provider.setBlock(block, entered)
+		cancelCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := kb.Ingest(cancelCtx, IngestRequest{ID: "doc-1", Title: "v2", Format: FormatText, Content: []byte("completely different")})
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("embedding provider was not called")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled ingest error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ingest did not return after cancel")
+		}
+		provider.setBlock(nil, nil)
+		got, err := kb.Get(ctx, "doc-1")
+		if err != nil || got.Text != "alpha beta gamma" || got.Title != "v1" || got.ContentHash != first.Document.ContentHash {
+			t.Fatalf("document changed after canceled ingest: %+v, %v", got, err)
+		}
+		indexAfter, _, err := kb.Index().GetDocument(ctx, "doc-1")
+		if err != nil {
+			t.Fatalf("GetDocument after cancel: %v", err)
+		}
+		if indexAfter.ContentHash != indexBefore.ContentHash || len(indexAfter.Chunks) != len(indexBefore.Chunks) {
+			t.Fatalf("index changed after canceled ingest: %+v vs %+v", indexAfter, indexBefore)
+		}
+	})
 }
 
 func TestIngestCancelBetweenDocumentAndIndexWritesRollsBack(t *testing.T) {
@@ -664,111 +668,113 @@ func TestIngestPersistenceAndMigrationAcrossBackends(t *testing.T) {
 }
 
 func TestReindexCorruptionIncompatibilityAndCancellation(t *testing.T) {
-	ctx := context.Background()
-	base := state.NewMemory()
-	provider := newSwitchEmbeddingProvider(16)
-	kb := newHybridKB(t, base, provider, EmbeddingOnErrorFail)
-	for _, id := range []string{"a", "b"} {
-		if _, err := kb.Ingest(ctx, IngestRequest{ID: id, Title: id, Format: FormatText, Content: []byte("alpha beta " + id)}); err != nil {
-			t.Fatalf("Ingest %s: %v", id, err)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		base := state.NewMemory()
+		provider := newSwitchEmbeddingProvider(16)
+		kb := newHybridKB(t, base, provider, EmbeddingOnErrorFail)
+		for _, id := range []string{"a", "b"} {
+			if _, err := kb.Ingest(ctx, IngestRequest{ID: id, Title: id, Format: FormatText, Content: []byte("alpha beta " + id)}); err != nil {
+				t.Fatalf("Ingest %s: %v", id, err)
+			}
 		}
-	}
-	if _, err := kb.Reindex(ctx); err != nil {
-		t.Fatalf("Reindex: %v", err)
-	}
-	meta, err := kb.Index().Meta(ctx)
-	if err != nil {
-		t.Fatalf("Meta: %v", err)
-	}
-	// 损坏单个索引文档记录。
-	corruptKey := "idx:g:" + meta.Generation + ":doc:a"
-	if err := base.Put(ctx, "kb", corruptKey, []byte("{corrupt")); err != nil {
-		t.Fatalf("Put corrupt: %v", err)
-	}
-	stats, err := kb.Stats(ctx)
-	if err != nil || stats.IndexState != IndexStateCorrupt || stats.IndexCorrupt == 0 {
-		t.Fatalf("stats after corrupt = %+v, %v", stats, err)
-	}
-	hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
-	if err != nil || len(hits) == 0 || !hits[0].Fallback {
-		t.Fatalf("hybrid query corrupt = %+v, %v", hits, err)
-	}
-	stats, err = kb.Stats(ctx)
-	if err != nil || stats.LastFallbackReason != "index_corrupt" {
-		t.Fatalf("fallback reason after corrupt = %+v, %v", stats, err)
-	}
-	if _, err := kb.Reindex(ctx); err != nil {
-		t.Fatalf("Reindex repair: %v", err)
-	}
-	stats, err = kb.Stats(ctx)
-	if err != nil || stats.IndexState != IndexStateReady || stats.IndexCorrupt != 0 {
-		t.Fatalf("stats after repair = %+v, %v", stats, err)
-	}
-
-	// 不兼容索引版本。
-	badMeta := meta
-	badMeta.SchemaVersion = IndexSchemaVersion + 99
-	rawMeta, _ := jsonx.Marshal(badMeta)
-	if err := base.Put(ctx, "kb", "idx:meta", rawMeta); err != nil {
-		t.Fatalf("Put bad meta: %v", err)
-	}
-	stats, err = kb.Stats(ctx)
-	if err != nil || stats.IndexState != IndexStateIncompatible {
-		t.Fatalf("stats incompatible = %+v, %v", stats, err)
-	}
-	hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
-	if err != nil || len(hits) == 0 || !hits[0].Fallback {
-		t.Fatalf("hybrid query incompatible = %+v, %v", hits, err)
-	}
-	stats, err = kb.Stats(ctx)
-	if err != nil || stats.LastFallbackReason != "index_incompatible" {
-		t.Fatalf("fallback reason incompatible = %+v, %v", stats, err)
-	}
-	if _, err := kb.Reindex(ctx); err != nil {
-		t.Fatalf("Reindex incompatible repair: %v", err)
-	}
-
-	// Reindex 取消/失败保留旧索引。
-	metaBefore, err := kb.Index().Meta(ctx)
-	if err != nil {
-		t.Fatalf("Meta before cancel: %v", err)
-	}
-	block := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	provider.setBlock(block, entered)
-	cancelCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() {
-		_, err := kb.Reindex(cancelCtx)
-		done <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reindex did not call embedding provider")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled reindex = %v, want context.Canceled", err)
+		if _, err := kb.Reindex(ctx); err != nil {
+			t.Fatalf("Reindex: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("reindex did not return after cancel")
-	}
-	provider.setBlock(nil, nil)
-	metaAfter, err := kb.Index().Meta(ctx)
-	if err != nil || metaAfter.Generation != metaBefore.Generation {
-		t.Fatalf("meta changed after canceled reindex: %+v -> %+v, %v", metaBefore, metaAfter, err)
-	}
-	stats, err = kb.Stats(ctx)
-	if err != nil || stats.IndexState != IndexStateReady {
-		t.Fatalf("stats after canceled reindex = %+v, %v", stats, err)
-	}
-	hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
-	if err != nil || len(hits) == 0 || hits[0].Fallback {
-		t.Fatalf("hybrid query after canceled reindex = %+v, %v", hits, err)
-	}
+		meta, err := kb.Index().Meta(ctx)
+		if err != nil {
+			t.Fatalf("Meta: %v", err)
+		}
+		// 损坏单个索引文档记录。
+		corruptKey := "idx:g:" + meta.Generation + ":doc:a"
+		if err := base.Put(ctx, "kb", corruptKey, []byte("{corrupt")); err != nil {
+			t.Fatalf("Put corrupt: %v", err)
+		}
+		stats, err := kb.Stats(ctx)
+		if err != nil || stats.IndexState != IndexStateCorrupt || stats.IndexCorrupt == 0 {
+			t.Fatalf("stats after corrupt = %+v, %v", stats, err)
+		}
+		hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
+		if err != nil || len(hits) == 0 || !hits[0].Fallback {
+			t.Fatalf("hybrid query corrupt = %+v, %v", hits, err)
+		}
+		stats, err = kb.Stats(ctx)
+		if err != nil || stats.LastFallbackReason != "index_corrupt" {
+			t.Fatalf("fallback reason after corrupt = %+v, %v", stats, err)
+		}
+		if _, err := kb.Reindex(ctx); err != nil {
+			t.Fatalf("Reindex repair: %v", err)
+		}
+		stats, err = kb.Stats(ctx)
+		if err != nil || stats.IndexState != IndexStateReady || stats.IndexCorrupt != 0 {
+			t.Fatalf("stats after repair = %+v, %v", stats, err)
+		}
+
+		// 不兼容索引版本。
+		badMeta := meta
+		badMeta.SchemaVersion = IndexSchemaVersion + 99
+		rawMeta, _ := jsonx.Marshal(badMeta)
+		if err := base.Put(ctx, "kb", "idx:meta", rawMeta); err != nil {
+			t.Fatalf("Put bad meta: %v", err)
+		}
+		stats, err = kb.Stats(ctx)
+		if err != nil || stats.IndexState != IndexStateIncompatible {
+			t.Fatalf("stats incompatible = %+v, %v", stats, err)
+		}
+		hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
+		if err != nil || len(hits) == 0 || !hits[0].Fallback {
+			t.Fatalf("hybrid query incompatible = %+v, %v", hits, err)
+		}
+		stats, err = kb.Stats(ctx)
+		if err != nil || stats.LastFallbackReason != "index_incompatible" {
+			t.Fatalf("fallback reason incompatible = %+v, %v", stats, err)
+		}
+		if _, err := kb.Reindex(ctx); err != nil {
+			t.Fatalf("Reindex incompatible repair: %v", err)
+		}
+
+		// Reindex 取消/失败保留旧索引。
+		metaBefore, err := kb.Index().Meta(ctx)
+		if err != nil {
+			t.Fatalf("Meta before cancel: %v", err)
+		}
+		block := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		provider.setBlock(block, entered)
+		cancelCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := kb.Reindex(cancelCtx)
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reindex did not call embedding provider")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled reindex = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("reindex did not return after cancel")
+		}
+		provider.setBlock(nil, nil)
+		metaAfter, err := kb.Index().Meta(ctx)
+		if err != nil || metaAfter.Generation != metaBefore.Generation {
+			t.Fatalf("meta changed after canceled reindex: %+v -> %+v, %v", metaBefore, metaAfter, err)
+		}
+		stats, err = kb.Stats(ctx)
+		if err != nil || stats.IndexState != IndexStateReady {
+			t.Fatalf("stats after canceled reindex = %+v, %v", stats, err)
+		}
+		hits, err = kb.QueryWithOptions(ctx, QueryOptions{Text: "alpha", Mode: RetrievalHybrid})
+		if err != nil || len(hits) == 0 || hits[0].Fallback {
+			t.Fatalf("hybrid query after canceled reindex = %+v, %v", hits, err)
+		}
+	})
 }
 
 func TestIngestConcurrentOperationsNoLostUpdates(t *testing.T) {
@@ -1034,73 +1040,75 @@ func TestIncrementalIndexMutationsDoNotRescan(t *testing.T) {
 }
 
 func TestReindexRetriesAfterConcurrentMutationWithoutLostUpdates(t *testing.T) {
-	ctx := context.Background()
-	store := state.NewMemory()
-	provider := newSwitchEmbeddingProvider(16)
-	kb := newHybridKB(t, store, provider, EmbeddingOnErrorFail)
-	for _, id := range []string{"a", "b", "old"} {
-		if _, err := kb.Ingest(ctx, IngestRequest{ID: id, Title: id, Format: FormatText, Content: []byte("alpha beta " + id)}); err != nil {
-			t.Fatalf("Ingest %s: %v", id, err)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := state.NewMemory()
+		provider := newSwitchEmbeddingProvider(16)
+		kb := newHybridKB(t, store, provider, EmbeddingOnErrorFail)
+		for _, id := range []string{"a", "b", "old"} {
+			if _, err := kb.Ingest(ctx, IngestRequest{ID: id, Title: id, Format: FormatText, Content: []byte("alpha beta " + id)}); err != nil {
+				t.Fatalf("Ingest %s: %v", id, err)
+			}
 		}
-	}
-	block := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	provider.setBlock(block, entered)
-	done := make(chan struct {
-		stats KnowledgeStats
-		err   error
-	}, 1)
-	go func() {
-		stats, err := kb.Reindex(ctx)
-		done <- struct {
+		block := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		provider.setBlock(block, entered)
+		done := make(chan struct {
 			stats KnowledgeStats
 			err   error
-		}{stats: stats, err: err}
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reindex did not enter embedding")
-	}
-	// Reindex 已完成快照并阻塞在嵌入；期间删除文档并追加新文档，提交时必须检测冲突重试。
-	if err := kb.Delete(ctx, "old"); err != nil {
-		t.Fatalf("concurrent Delete: %v", err)
-	}
-	if _, err := kb.Upsert(ctx, Document{ID: "late", Title: "late", Text: "late alpha"}); err != nil {
-		t.Fatalf("concurrent Upsert: %v", err)
-	}
-	provider.setBlock(nil, nil)
-	close(block)
-	var result struct {
-		stats KnowledgeStats
-		err   error
-	}
-	select {
-	case result = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("reindex did not finish")
-	}
-	if result.err != nil {
-		t.Fatalf("Reindex after conflict: %v", result.err)
-	}
-	if result.stats.Documents != 3 || result.stats.IndexState != IndexStateReady || result.stats.StaleDocuments != 0 {
-		t.Fatalf("Reindex stats = %+v", result.stats)
-	}
-	if _, err := kb.Get(ctx, "old"); !errors.Is(err, ErrDocumentNotFound) {
-		t.Fatalf("deleted doc reappeared: %v", err)
-	}
-	for _, id := range []string{"a", "b", "late"} {
-		if _, ok, err := kb.Index().GetDocument(ctx, id); err != nil || !ok {
-			t.Fatalf("index missing %s after reindex retry: ok=%v err=%v", id, ok, err)
+		}, 1)
+		go func() {
+			stats, err := kb.Reindex(ctx)
+			done <- struct {
+				stats KnowledgeStats
+				err   error
+			}{stats: stats, err: err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reindex did not enter embedding")
 		}
-	}
-	if _, ok, err := kb.Index().GetDocument(ctx, "old"); err != nil || ok {
-		t.Fatalf("deleted doc index survived: ok=%v err=%v", ok, err)
-	}
-	hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "late alpha", Mode: RetrievalHybrid})
-	if err != nil || len(hits) == 0 || hits[0].Document.ID != "late" || hits[0].Fallback {
-		t.Fatalf("hybrid query after reindex retry = %+v, %v", hits, err)
-	}
+		// Reindex 已完成快照并阻塞在嵌入；期间删除文档并追加新文档，提交时必须检测冲突重试。
+		if err := kb.Delete(ctx, "old"); err != nil {
+			t.Fatalf("concurrent Delete: %v", err)
+		}
+		if _, err := kb.Upsert(ctx, Document{ID: "late", Title: "late", Text: "late alpha"}); err != nil {
+			t.Fatalf("concurrent Upsert: %v", err)
+		}
+		provider.setBlock(nil, nil)
+		close(block)
+		var result struct {
+			stats KnowledgeStats
+			err   error
+		}
+		select {
+		case result = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reindex did not finish")
+		}
+		if result.err != nil {
+			t.Fatalf("Reindex after conflict: %v", result.err)
+		}
+		if result.stats.Documents != 3 || result.stats.IndexState != IndexStateReady || result.stats.StaleDocuments != 0 {
+			t.Fatalf("Reindex stats = %+v", result.stats)
+		}
+		if _, err := kb.Get(ctx, "old"); !errors.Is(err, ErrDocumentNotFound) {
+			t.Fatalf("deleted doc reappeared: %v", err)
+		}
+		for _, id := range []string{"a", "b", "late"} {
+			if _, ok, err := kb.Index().GetDocument(ctx, id); err != nil || !ok {
+				t.Fatalf("index missing %s after reindex retry: ok=%v err=%v", id, ok, err)
+			}
+		}
+		if _, ok, err := kb.Index().GetDocument(ctx, "old"); err != nil || ok {
+			t.Fatalf("deleted doc index survived: ok=%v err=%v", ok, err)
+		}
+		hits, err := kb.QueryWithOptions(ctx, QueryOptions{Text: "late alpha", Mode: RetrievalHybrid})
+		if err != nil || len(hits) == 0 || hits[0].Document.ID != "late" || hits[0].Fallback {
+			t.Fatalf("hybrid query after reindex retry = %+v, %v", hits, err)
+		}
+	})
 }
 
 type batchingEmbeddingProvider struct {

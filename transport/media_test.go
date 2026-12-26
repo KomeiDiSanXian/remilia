@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -453,69 +454,76 @@ func TestHTTPMediaDownloadTLSDefaults(t *testing.T) {
 
 // TestHTTPMediaDownloadCancellationAndTimeout 验证预取消、读取中取消与慢响应超时
 // 都及时返回 typed error，且不依赖 sleep 猜测完成时机。
+// #729：叶子子测试各自在 synctest bubble 中用虚拟时钟验证 20ms 超时与取消同步。
 func TestHTTPMediaDownloadCancellationAndTimeout(t *testing.T) {
 	t.Run("pre-canceled", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		_, err := HTTPMediaDownload(ctx, HTTPMediaDownloadOptions{
-			URL: "http://example.test/a",
-			Client: &http.Client{Transport: mediaHTTPRoundTripFunc(func(*http.Request) (*http.Response, error) {
-				t.Fatal("transport must not be called for canceled ctx")
-				return nil, nil
-			})},
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := HTTPMediaDownload(ctx, HTTPMediaDownloadOptions{
+				URL: "http://example.test/a",
+				Client: &http.Client{Transport: mediaHTTPRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					t.Fatal("transport must not be called for canceled ctx")
+					return nil, nil
+				})},
+			})
+			if !errors.Is(err, ErrMediaDownload) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("pre-canceled err = %v", err)
+			}
 		})
-		if !errors.Is(err, ErrMediaDownload) || !errors.Is(err, context.Canceled) {
-			t.Fatalf("pre-canceled err = %v", err)
-		}
 	})
 
 	t.Run("cancel-mid-stream", func(t *testing.T) {
-		started := make(chan struct{})
-		client := &http.Client{Transport: mediaHTTPRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Header:        http.Header{},
-				ContentLength: -1,
-				Body:          &waitMediaBody{ctx: req.Context(), started: started},
-			}, nil
-		})}
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			_, err := HTTPMediaDownload(ctx, HTTPMediaDownloadOptions{Client: client, URL: "http://example.test/a"})
-			errCh <- err
-		}()
-		<-started
-		cancel()
-		err := <-errCh
-		if !errors.Is(err, ErrMediaDownload) || !errors.Is(err, context.Canceled) {
-			t.Fatalf("mid-stream cancel err = %v", err)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			client := &http.Client{Transport: mediaHTTPRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{},
+					ContentLength: -1,
+					Body:          &waitMediaBody{ctx: req.Context(), started: started},
+				}, nil
+			})}
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := HTTPMediaDownload(ctx, HTTPMediaDownloadOptions{Client: client, URL: "http://example.test/a"})
+				errCh <- err
+			}()
+			<-started
+			cancel()
+			err := <-errCh
+			if !errors.Is(err, ErrMediaDownload) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("mid-stream cancel err = %v", err)
+			}
+		})
 	})
 
 	t.Run("slow-reader-timeout", func(t *testing.T) {
-		deadlineSeen := make(chan bool, 1)
-		client := &http.Client{Transport: mediaHTTPRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			_, hasDeadline := req.Context().Deadline()
-			deadlineSeen <- hasDeadline
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Header:        http.Header{},
-				ContentLength: -1,
-				Body:          &waitMediaBody{ctx: req.Context()},
-			}, nil
-		})}
-		_, err := HTTPMediaDownload(context.Background(), HTTPMediaDownloadOptions{
-			Client:   client,
-			URL:      "http://example.test/a",
-			Timeout:  20 * time.Millisecond,
-			MaxBytes: 1024,
+		synctest.Test(t, func(t *testing.T) {
+			deadlineSeen := make(chan bool, 1)
+			client := &http.Client{Transport: mediaHTTPRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				_, hasDeadline := req.Context().Deadline()
+				deadlineSeen <- hasDeadline
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{},
+					ContentLength: -1,
+					Body:          &waitMediaBody{ctx: req.Context()},
+				}, nil
+			})}
+			_, err := HTTPMediaDownload(context.Background(), HTTPMediaDownloadOptions{
+				Client:   client,
+				URL:      "http://example.test/a",
+				Timeout:  20 * time.Millisecond,
+				MaxBytes: 1024,
+			})
+			if !errors.Is(err, ErrMediaDownload) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("timeout err = %v, want ErrMediaDownload + DeadlineExceeded", err)
+			}
+			if !<-deadlineSeen {
+				t.Fatal("request context missing timeout deadline")
+			}
 		})
-		if !errors.Is(err, ErrMediaDownload) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("timeout err = %v, want ErrMediaDownload + DeadlineExceeded", err)
-		}
-		if !<-deadlineSeen {
-			t.Fatal("request context missing timeout deadline")
-		}
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/state"
@@ -66,73 +67,76 @@ func onlyActiveTicker(t *testing.T, src *recordingTickSource, want time.Duration
 // 回归 #613：Start 后迟到的短周期任务必须触发 ticker 重建；移除任务后周期
 // 拉长；AddCron 后切换到 250ms；Stop/Start 循环不泄漏 ticker。
 func TestSchedulerLateJobReschedulesTicker613(t *testing.T) {
-	clock := newFakeClock(at(0, 0, 0))
-	src := &recordingTickSource{}
-	s := New(WithClock(clock.Now), withTickSource(src.newTicker))
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stopScheduler(t, s)
-	initial := onlyActiveTicker(t, src, time.Second)
+	// #729：使用手动 ticker 源与注入时钟，在 synctest 气泡内验证迟到任务重建 ticker。
+	synctest.Test(t, func(t *testing.T) {
+		clock := newFakeClock(at(0, 0, 0))
+		src := &recordingTickSource{}
+		s := New(WithClock(clock.Now), withTickSource(src.newTicker))
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer stopScheduler(t, s)
+		initial := onlyActiveTicker(t, src, time.Second)
 
-	ran := make(chan struct{}, 4)
-	if err := s.Every("fast", 10*time.Millisecond, func(context.Context) error {
-		ran <- struct{}{}
-		return nil
-	}); err != nil {
-		t.Fatalf("Every fast: %v", err)
-	}
-	fastTicker := onlyActiveTicker(t, src, 10*time.Millisecond)
-	if !initial.stopped.Load() {
-		t.Fatal("initial 1s ticker was not stopped after reschedule")
-	}
-	if fastTicker == initial {
-		t.Fatal("ticker was not recreated for 10ms job")
-	}
+		ran := make(chan struct{}, 4)
+		if err := s.Every("fast", 10*time.Millisecond, func(context.Context) error {
+			ran <- struct{}{}
+			return nil
+		}); err != nil {
+			t.Fatalf("Every fast: %v", err)
+		}
+		fastTicker := onlyActiveTicker(t, src, 10*time.Millisecond)
+		if !initial.stopped.Load() {
+			t.Fatal("initial 1s ticker was not stopped after reschedule")
+		}
+		if fastTicker == initial {
+			t.Fatal("ticker was not recreated for 10ms job")
+		}
 
-	// 驱动新 ticker：clock 推进到任务到期时间，任务应按新周期触发。
-	clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
-	fastTicker.ch <- clock.Now()
-	select {
-	case <-ran:
-	case <-time.After(5 * time.Second):
-		t.Fatal("late fast job did not run on rescheduled ticker (deadlock guard)")
-	}
-	s.jobsWG.Wait()
+		// 驱动新 ticker：clock 推进到任务到期时间，任务应按新周期触发。
+		clock.Set(at(0, 0, 0).Add(10 * time.Millisecond))
+		fastTicker.ch <- clock.Now()
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("late fast job did not run on rescheduled ticker (deadlock guard)")
+		}
+		s.jobsWG.Wait()
 
-	// 移除最快的任务后周期拉长回 1s（无活动短任务），旧 ticker 被停止。
-	s.Remove("fast")
-	onlyActiveTicker(t, src, time.Second)
-	if !fastTicker.stopped.Load() {
-		t.Fatal("fast ticker was not stopped after removal")
-	}
+		// 移除最快的任务后周期拉长回 1s（无活动短任务），旧 ticker 被停止。
+		s.Remove("fast")
+		onlyActiveTicker(t, src, time.Second)
+		if !fastTicker.stopped.Load() {
+			t.Fatal("fast ticker was not stopped after removal")
+		}
 
-	// 迟到注册的 cron 任务使用 250ms 轮询。
-	if err := s.AddCron("cron", "* * * * *", func(context.Context) error { return nil }); err != nil {
-		t.Fatalf("AddCron: %v", err)
-	}
-	cronTicker := onlyActiveTicker(t, src, 250*time.Millisecond)
+		// 迟到注册的 cron 任务使用 250ms 轮询。
+		if err := s.AddCron("cron", "* * * * *", func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("AddCron: %v", err)
+		}
+		cronTicker := onlyActiveTicker(t, src, 250*time.Millisecond)
 
-	stopScheduler(t, s)
-	if active := src.active(); len(active) != 0 {
-		t.Fatalf("active tickers after Stop = %d, want 0", len(active))
-	}
-	if !cronTicker.stopped.Load() {
-		t.Fatal("cron ticker not stopped by Stop")
-	}
+		stopScheduler(t, s)
+		if active := src.active(); len(active) != 0 {
+			t.Fatalf("active tickers after Stop = %d, want 0", len(active))
+		}
+		if !cronTicker.stopped.Load() {
+			t.Fatal("cron ticker not stopped by Stop")
+		}
 
-	// Stop 后再次 Start：重新登记 ticker，再次 Stop 仍无泄漏。
-	if err := s.Start(); err != nil {
-		t.Fatalf("second Start: %v", err)
-	}
-	second := onlyActiveTicker(t, src, 250*time.Millisecond)
-	if second == cronTicker {
-		t.Fatal("second Start reused stopped ticker")
-	}
-	stopScheduler(t, s)
-	if active := src.active(); len(active) != 0 {
-		t.Fatalf("active tickers after second Stop = %d, want 0", len(active))
-	}
+		// Stop 后再次 Start：重新登记 ticker，再次 Stop 仍无泄漏。
+		if err := s.Start(); err != nil {
+			t.Fatalf("second Start: %v", err)
+		}
+		second := onlyActiveTicker(t, src, 250*time.Millisecond)
+		if second == cronTicker {
+			t.Fatal("second Start reused stopped ticker")
+		}
+		stopScheduler(t, s)
+		if active := src.active(); len(active) != 0 {
+			t.Fatalf("active tickers after second Stop = %d, want 0", len(active))
+		}
+	})
 }
 
 // 回归 #613：最小周期地板、无效注册不改 ticker、较慢任务不触发无意义重建。

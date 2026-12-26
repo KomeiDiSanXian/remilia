@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
@@ -181,137 +182,140 @@ func (s *configFileStore) read(string) ([]byte, error) {
 // ReloadNow 读取新文件也不能并发进入 apply；最终只应用两次且配置顺序正确。
 // 可抓住 applyMu 缺失/顺序错误/Health 与 watcher 之间的竞态。
 func TestConfigReloaderWatcherAndReloadNowSerializeConcurrentApply(t *testing.T) {
-	initial := reloadConfigBody("info", "text")
-	next := reloadConfigBody("debug", "text")
-	third := reloadConfigBody("warn", "json")
-	store := &configFileStore{
-		content:   initial,
-		third:     third,
-		thirdSeen: make(chan struct{}),
-	}
+	// #729：watcher 与手动 ReloadNow 的串行化在 synctest 气泡内验证，使用虚拟时钟与内存配置源。
+	synctest.Test(t, func(t *testing.T) {
+		initial := reloadConfigBody("info", "text")
+		next := reloadConfigBody("debug", "text")
+		third := reloadConfigBody("warn", "json")
+		store := &configFileStore{
+			content:   initial,
+			third:     third,
+			thirdSeen: make(chan struct{}),
+		}
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
 
-	var active, maxActive atomic.Int32
-	var calls atomic.Int32
-	var appliedMu sync.Mutex
-	var applied []LoggingConfig
-	appliedCh := make(chan LoggingConfig, 8)
-	apply := func(cfg *Config) error {
-		cur := active.Add(1)
-		for {
-			max := maxActive.Load()
-			if cur <= max || maxActive.CompareAndSwap(max, cur) {
-				break
+		var active, maxActive atomic.Int32
+		var calls atomic.Int32
+		var appliedMu sync.Mutex
+		var applied []LoggingConfig
+		appliedCh := make(chan LoggingConfig, 8)
+		apply := func(cfg *Config) error {
+			cur := active.Add(1)
+			for {
+				max := maxActive.Load()
+				if cur <= max || maxActive.CompareAndSwap(max, cur) {
+					break
+				}
+			}
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			appliedMu.Lock()
+			applied = append(applied, cfg.Logging)
+			appliedMu.Unlock()
+			appliedCh <- cfg.Logging
+			active.Add(-1)
+			return nil
+		}
+		appliedSnapshot := func() []LoggingConfig {
+			appliedMu.Lock()
+			defer appliedMu.Unlock()
+			return append([]LoggingConfig(nil), applied...)
+		}
+
+		r, err := newConfigReloader(reloadOptions{
+			Enabled:  true,
+			Path:     "config.yaml",
+			Interval: time.Millisecond,
+			Debounce: 0,
+			Logger:   discardLogger(),
+			Initial:  parseBody(t, initial),
+			Apply:    apply,
+			ReadFile: store.read,
+		})
+		if err != nil {
+			t.Fatalf("newConfigReloader: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(func() {
+			releaseFirst()
+			cancel()
+			r.Close()
+		})
+		r.Start(ctx)
+
+		store.set(next)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watcher did not apply changed config; health=%+v", r.Health())
+		}
+		if got := appliedSnapshot(); len(got) != 0 {
+			t.Fatalf("apply recorded %d configs before first apply released: %v", len(got), got)
+		}
+
+		store.set(third)
+		type reloadNowOutcome struct {
+			result control.ConfigReloadResult
+			err    error
+		}
+		reloadNowCh := make(chan reloadNowOutcome, 1)
+		go func() {
+			result, err := r.ReloadNow(context.Background())
+			reloadNowCh <- reloadNowOutcome{result: result, err: err}
+		}()
+		select {
+		case <-store.thirdSeen:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ReloadNow did not read the updated third config")
+		}
+		releaseFirst()
+
+		var outcome reloadNowOutcome
+		select {
+		case outcome = <-reloadNowCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ReloadNow did not return")
+		}
+		if outcome.err != nil {
+			t.Fatalf("ReloadNow: %v", outcome.err)
+		}
+		if !outcome.result.Applied || outcome.result.Status.Error != "" {
+			t.Fatalf("ReloadNow result = %+v, want applied without error", outcome.result)
+		}
+		if got := maxActive.Load(); got != 1 {
+			t.Fatalf("apply max concurrency = %d, want 1", got)
+		}
+		var sequence []LoggingConfig
+		for len(sequence) < 2 {
+			select {
+			case lg := <-appliedCh:
+				sequence = append(sequence, lg)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for applied configs, got %v", sequence)
 			}
 		}
-		if calls.Add(1) == 1 {
-			close(entered)
-			<-release
+		if sequence[0].Level != "debug" || sequence[0].Format != "text" {
+			t.Fatalf("first applied = %+v, want debug/text", sequence[0])
 		}
-		appliedMu.Lock()
-		applied = append(applied, cfg.Logging)
-		appliedMu.Unlock()
-		appliedCh <- cfg.Logging
-		active.Add(-1)
-		return nil
-	}
-	appliedSnapshot := func() []LoggingConfig {
-		appliedMu.Lock()
-		defer appliedMu.Unlock()
-		return append([]LoggingConfig(nil), applied...)
-	}
+		if sequence[1].Level != "warn" || sequence[1].Format != "json" {
+			t.Fatalf("second applied = %+v, want warn/json", sequence[1])
+		}
+		if status := r.Health(); status.Error != "" || len(status.RestartRequired) != 0 {
+			t.Fatalf("unexpected health: %+v", status)
+		}
 
-	r, err := newConfigReloader(reloadOptions{
-		Enabled:  true,
-		Path:     "config.yaml",
-		Interval: time.Millisecond,
-		Debounce: 0,
-		Logger:   discardLogger(),
-		Initial:  parseBody(t, initial),
-		Apply:    apply,
-		ReadFile: store.read,
-	})
-	if err != nil {
-		t.Fatalf("newConfigReloader: %v", err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() {
-		releaseFirst()
 		cancel()
 		r.Close()
-	})
-	r.Start(ctx)
-
-	store.set(next)
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("watcher did not apply changed config; health=%+v", r.Health())
-	}
-	if got := appliedSnapshot(); len(got) != 0 {
-		t.Fatalf("apply recorded %d configs before first apply released: %v", len(got), got)
-	}
-
-	store.set(third)
-	type reloadNowOutcome struct {
-		result control.ConfigReloadResult
-		err    error
-	}
-	reloadNowCh := make(chan reloadNowOutcome, 1)
-	go func() {
-		result, err := r.ReloadNow(context.Background())
-		reloadNowCh <- reloadNowOutcome{result: result, err: err}
-	}()
-	select {
-	case <-store.thirdSeen:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ReloadNow did not read the updated third config")
-	}
-	releaseFirst()
-
-	var outcome reloadNowOutcome
-	select {
-	case outcome = <-reloadNowCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ReloadNow did not return")
-	}
-	if outcome.err != nil {
-		t.Fatalf("ReloadNow: %v", outcome.err)
-	}
-	if !outcome.result.Applied || outcome.result.Status.Error != "" {
-		t.Fatalf("ReloadNow result = %+v, want applied without error", outcome.result)
-	}
-	if got := maxActive.Load(); got != 1 {
-		t.Fatalf("apply max concurrency = %d, want 1", got)
-	}
-	var sequence []LoggingConfig
-	for len(sequence) < 2 {
-		select {
-		case lg := <-appliedCh:
-			sequence = append(sequence, lg)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for applied configs, got %v", sequence)
+		if got := len(appliedSnapshot()); got != 2 {
+			t.Fatalf("applied count = %d, want 2", got)
 		}
-	}
-	if sequence[0].Level != "debug" || sequence[0].Format != "text" {
-		t.Fatalf("first applied = %+v, want debug/text", sequence[0])
-	}
-	if sequence[1].Level != "warn" || sequence[1].Format != "json" {
-		t.Fatalf("second applied = %+v, want warn/json", sequence[1])
-	}
-	if status := r.Health(); status.Error != "" || len(status.RestartRequired) != 0 {
-		t.Fatalf("unexpected health: %+v", status)
-	}
-
-	cancel()
-	r.Close()
-	if got := len(appliedSnapshot()); got != 2 {
-		t.Fatalf("applied count = %d, want 2", got)
-	}
+	})
 }
 
 // firstChangeReader 首次读取返回初始内容（供 seed 使用），之后返回新内容并在
@@ -345,54 +349,56 @@ func (r *firstChangeReader) read(string) ([]byte, error) {
 // 窗口时收到 context 取消可以立即退出且不会应用尚未稳定的配置；若 settle
 // 忽略 ctx.Done，Close 会被长防抖阻塞并被测试超时捕获。
 func TestConfigReloaderCloseCancelsWatcherDuringDebounce(t *testing.T) {
-	initial := reloadConfigBody("info", "text")
-	next := reloadConfigBody("debug", "json")
-	reader := &firstChangeReader{
-		initial: initial,
-		next:    next,
-		changed: make(chan struct{}),
-	}
-	rec := &loggingRecorder{}
-	r, err := newConfigReloader(reloadOptions{
-		Enabled:  true,
-		Path:     "config.yaml",
-		Interval: time.Millisecond,
-		Debounce: time.Hour,
-		Logger:   discardLogger(),
-		Initial:  parseBody(t, initial),
-		Apply:    rec.apply,
-		ReadFile: reader.read,
-	})
-	if err != nil {
-		t.Fatalf("newConfigReloader: %v", err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() {
-		cancel()
-		r.Close()
-	})
-	r.Start(ctx)
+	synctest.Test(t, func(t *testing.T) {
+		initial := reloadConfigBody("info", "text")
+		next := reloadConfigBody("debug", "json")
+		reader := &firstChangeReader{
+			initial: initial,
+			next:    next,
+			changed: make(chan struct{}),
+		}
+		rec := &loggingRecorder{}
+		r, err := newConfigReloader(reloadOptions{
+			Enabled:  true,
+			Path:     "config.yaml",
+			Interval: time.Millisecond,
+			Debounce: time.Hour,
+			Logger:   discardLogger(),
+			Initial:  parseBody(t, initial),
+			Apply:    rec.apply,
+			ReadFile: reader.read,
+		})
+		if err != nil {
+			t.Fatalf("newConfigReloader: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(func() {
+			cancel()
+			r.Close()
+		})
+		r.Start(ctx)
 
-	select {
-	case <-reader.changed:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("watcher did not read changed config; health=%+v", r.Health())
-	}
-	cancel()
-	done := make(chan struct{})
-	go func() {
-		r.Close()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not cancel watcher debounce")
-	}
-	if got := rec.count(); got != 0 {
-		t.Fatalf("debounced config applied %d times, want 0", got)
-	}
-	if status := r.Health(); status.Error != "" {
-		t.Fatalf("health error = %q, want empty", status.Error)
-	}
+		select {
+		case <-reader.changed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watcher did not read changed config; health=%+v", r.Health())
+		}
+		cancel()
+		done := make(chan struct{})
+		go func() {
+			r.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not cancel watcher debounce")
+		}
+		if got := rec.count(); got != 0 {
+			t.Fatalf("debounced config applied %d times, want 0", got)
+		}
+		if status := r.Health(); status.Error != "" {
+			t.Fatalf("health error = %q, want empty", status.Error)
+		}
+	})
 }

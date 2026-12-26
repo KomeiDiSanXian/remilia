@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
@@ -142,128 +143,134 @@ func TestManagerRetryExhausted(t *testing.T) {
 }
 
 func TestManagerCancelDuringBackoff(t *testing.T) {
-	sleeperStarted := make(chan struct{}, 1)
-	m := NewManager(WithSleeper(func(ctx context.Context, _ time.Duration) error {
-		sleeperStarted <- struct{}{}
-		<-ctx.Done()
-		return ctx.Err()
-	}))
-	if err := m.Register(Spec{
-		ID:    "cancel",
-		Retry: Retry{Max: 5, Backoff: time.Hour},
-	}, func(context.Context) error {
-		return errors.New("retry me")
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- m.Run(context.Background(), "cancel") }()
-	select {
-	case <-sleeperStarted:
-	case <-time.After(time.Second):
-		t.Fatal("backoff sleep did not start")
-	}
-	if !m.Cancel("cancel") {
-		t.Fatal("Cancel = false")
-	}
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run = %v, want context.Canceled", err)
-	}
-	st, _ := m.Status("cancel")
-	if st.State != StateCanceled || st.Running {
-		t.Fatalf("status = %+v", st)
-	}
-	if err := m.Run(context.Background(), "cancel"); !errors.Is(err, ErrCanceled) {
-		t.Fatalf("Run after cancel = %v", err)
-	}
-	if m.Cancel("cancel") {
-		t.Fatal("second Cancel should be false")
-	}
+	// #729：取消与重试退避路径使用 synctest 气泡，屏障驱动且无真实等待。
+	synctest.Test(t, func(t *testing.T) {
+		sleeperStarted := make(chan struct{}, 1)
+		m := NewManager(WithSleeper(func(ctx context.Context, _ time.Duration) error {
+			sleeperStarted <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}))
+		if err := m.Register(Spec{
+			ID:    "cancel",
+			Retry: Retry{Max: 5, Backoff: time.Hour},
+		}, func(context.Context) error {
+			return errors.New("retry me")
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		t.Cleanup(func() { m.Cancel("cancel") })
+		done := make(chan error, 1)
+		go func() { done <- m.Run(context.Background(), "cancel") }()
+		select {
+		case <-sleeperStarted:
+		case <-time.After(time.Second):
+			t.Fatal("backoff sleep did not start")
+		}
+		if !m.Cancel("cancel") {
+			t.Fatal("Cancel = false")
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		st, _ := m.Status("cancel")
+		if st.State != StateCanceled || st.Running {
+			t.Fatalf("status = %+v", st)
+		}
+		if err := m.Run(context.Background(), "cancel"); !errors.Is(err, ErrCanceled) {
+			t.Fatalf("Run after cancel = %v", err)
+		}
+		if m.Cancel("cancel") {
+			t.Fatal("second Cancel should be false")
+		}
+	})
 }
 
 // 修复 #382：Cancel 后旧 run 仍在不配合取消地执行时，重新注册同一 ID 不得
 // 创建新条目并启动并发执行；必须拒绝直到旧 run 退出。
 func TestReRegisterCanceledJobRejectsOverlap(t *testing.T) {
-	m := NewManager()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseJob := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseJob()
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseJob := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseJob()
 
-	var current, maxRunning atomic.Int32
-	track := func(block bool) Func {
-		return func(context.Context) error {
-			n := current.Add(1)
-			for {
-				p := maxRunning.Load()
-				if n <= p || maxRunning.CompareAndSwap(p, n) {
-					break
+		var current, maxRunning atomic.Int32
+		track := func(block bool) Func {
+			return func(context.Context) error {
+				n := current.Add(1)
+				for {
+					p := maxRunning.Load()
+					if n <= p || maxRunning.CompareAndSwap(p, n) {
+						break
+					}
 				}
+				if block {
+					close(started)
+					<-release
+				}
+				current.Add(-1)
+				return nil
 			}
-			if block {
-				close(started)
-				<-release
-			}
-			current.Add(-1)
-			return nil
 		}
-	}
 
-	if err := m.Register(Spec{ID: "reload"}, track(true)); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	firstDone := make(chan error, 1)
-	go func() { firstDone <- m.Run(context.Background(), "reload") }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("job did not start")
-	}
-	if !m.Cancel("reload") {
-		t.Fatal("Cancel = false")
-	}
+		if err := m.Register(Spec{ID: "reload"}, track(true)); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- m.Run(context.Background(), "reload") }()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("job did not start")
+		}
+		if !m.Cancel("reload") {
+			t.Fatal("Cancel = false")
+		}
 
-	regErr := m.Register(Spec{ID: "reload"}, track(false))
-	if regErr == nil {
-		// 旧实现接受重注册；立即 Run 复现新条目与原 run 并发执行。
-		_ = m.Run(context.Background(), "reload")
-	}
-	if got := maxRunning.Load(); got != 1 {
+		regErr := m.Register(Spec{ID: "reload"}, track(false))
+		if regErr == nil {
+			// 旧实现接受重注册；立即 Run 复现新条目与原 run 并发执行。
+			_ = m.Run(context.Background(), "reload")
+		}
+		if got := maxRunning.Load(); got != 1 {
+			releaseJob()
+			<-firstDone
+			t.Fatalf("maxRunning = %d, want 1 (re-Register err=%v)", got, regErr)
+		}
+		if !errors.Is(regErr, ErrOverlap) {
+			releaseJob()
+			<-firstDone
+			t.Fatalf("Register while canceled run active = %v, want ErrOverlap", regErr)
+		}
+		if err := m.Run(context.Background(), "reload"); !errors.Is(err, ErrCanceled) {
+			t.Fatalf("Run while canceled run active = %v, want ErrCanceled", err)
+		}
 		releaseJob()
-		<-firstDone
-		t.Fatalf("maxRunning = %d, want 1 (re-Register err=%v)", got, regErr)
-	}
-	if !errors.Is(regErr, ErrOverlap) {
-		releaseJob()
-		<-firstDone
-		t.Fatalf("Register while canceled run active = %v, want ErrOverlap", regErr)
-	}
-	if err := m.Run(context.Background(), "reload"); !errors.Is(err, ErrCanceled) {
-		t.Fatalf("Run while canceled run active = %v, want ErrCanceled", err)
-	}
-	releaseJob()
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first Run: %v", err)
-	}
-	if got := maxRunning.Load(); got != 1 {
-		t.Fatalf("maxRunning = %d after old run, want 1", got)
-	}
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first Run: %v", err)
+		}
+		if got := maxRunning.Load(); got != 1 {
+			t.Fatalf("maxRunning = %d after old run, want 1", got)
+		}
 
-	// 旧 run 真正退出后，同一 ID 可以重新注册并正常执行。
-	if err := m.Register(Spec{ID: "reload"}, track(false)); err != nil {
-		t.Fatalf("Register after old run exit: %v", err)
-	}
-	if err := m.Run(context.Background(), "reload"); err != nil {
-		t.Fatalf("Run after re-register: %v", err)
-	}
-	if got := maxRunning.Load(); got != 1 {
-		t.Fatalf("maxRunning = %d after re-register run, want 1", got)
-	}
-	st, ok := m.Status("reload")
-	if !ok || st.State != StateSucceeded || st.Runs != 1 || st.Running {
-		t.Fatalf("status = %+v, ok=%v", st, ok)
-	}
+		// 旧 run 真正退出后，同一 ID 可以重新注册并正常执行。
+		if err := m.Register(Spec{ID: "reload"}, track(false)); err != nil {
+			t.Fatalf("Register after old run exit: %v", err)
+		}
+		if err := m.Run(context.Background(), "reload"); err != nil {
+			t.Fatalf("Run after re-register: %v", err)
+		}
+		if got := maxRunning.Load(); got != 1 {
+			t.Fatalf("maxRunning = %d after re-register run, want 1", got)
+		}
+		st, ok := m.Status("reload")
+		if !ok || st.State != StateSucceeded || st.Runs != 1 || st.Running {
+			t.Fatalf("status = %+v, ok=%v", st, ok)
+		}
+	})
 }
 
 func TestManagerChainSuccess(t *testing.T) {
@@ -343,47 +350,53 @@ func TestManagerChainStopsOnFailure(t *testing.T) {
 }
 
 func TestManagerNoOverlap(t *testing.T) {
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	m := NewManager()
-	if err := m.Register(Spec{ID: "slow"}, func(context.Context) error {
-		started <- struct{}{}
-		<-release
-		return nil
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- m.Run(context.Background(), "slow") }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("job did not start")
-	}
-	err := m.Run(context.Background(), "slow")
-	if !errors.Is(err, ErrOverlap) {
-		t.Fatalf("second Run = %v, want ErrOverlap", err)
-	}
-	st, _ := m.Status("slow")
-	if !st.Running || st.Skips != 1 {
-		t.Fatalf("status = %+v", st)
-	}
-	history, _ := m.History("slow", 0)
-	if len(history) != 1 || !history[0].Skipped {
-		t.Fatalf("history = %+v", history)
-	}
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatalf("first Run: %v", err)
-	}
-	waitFor(t, time.Second, func() bool {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseNow)
+		m := NewManager()
+		if err := m.Register(Spec{ID: "slow"}, func(context.Context) error {
+			started <- struct{}{}
+			<-release
+			return nil
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- m.Run(context.Background(), "slow") }()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("job did not start")
+		}
+		err := m.Run(context.Background(), "slow")
+		if !errors.Is(err, ErrOverlap) {
+			t.Fatalf("second Run = %v, want ErrOverlap", err)
+		}
 		st, _ := m.Status("slow")
-		return !st.Running && st.Runs == 1
+		if !st.Running || st.Skips != 1 {
+			t.Fatalf("status = %+v", st)
+		}
+		history, _ := m.History("slow", 0)
+		if len(history) != 1 || !history[0].Skipped {
+			t.Fatalf("history = %+v", history)
+		}
+		releaseNow()
+		if err := <-done; err != nil {
+			t.Fatalf("first Run: %v", err)
+		}
+		synctest.Wait()
+		st, _ = m.Status("slow")
+		if st.Running || st.Runs != 1 {
+			t.Fatalf("status after run = %+v, want not running with 1 run", st)
+		}
+		history, _ = m.History("slow", 0)
+		if len(history) != 2 || !history[0].Skipped || !history[1].Success {
+			t.Fatalf("history = %+v", history)
+		}
 	})
-	history, _ = m.History("slow", 0)
-	if len(history) != 2 || !history[0].Skipped || !history[1].Success {
-		t.Fatalf("history = %+v", history)
-	}
 }
 
 func TestManagerCancelRemovesSchedule(t *testing.T) {
@@ -592,28 +605,30 @@ func TestManagerInvalidSpecs(t *testing.T) {
 }
 
 func TestManagerTimeout(t *testing.T) {
-	m := NewManager()
-	if err := m.Register(Spec{ID: "timeout", Timeout: 20 * time.Millisecond}, func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	runDone := make(chan error, 1)
-	go func() { runDone <- m.Run(context.Background(), "timeout") }()
-	var err error
-	select {
-	case err = <-runDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not respect timeout (deadlock guard)")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Run = %v, want deadline exceeded", err)
-	}
-	st, _ := m.Status("timeout")
-	if st.State != StateFailed || st.Attempts != 1 {
-		t.Fatalf("status = %+v", st)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager()
+		if err := m.Register(Spec{ID: "timeout", Timeout: 20 * time.Millisecond}, func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		runDone := make(chan error, 1)
+		go func() { runDone <- m.Run(context.Background(), "timeout") }()
+		var err error
+		select {
+		case err = <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not respect timeout (deadlock guard)")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Run = %v, want deadline exceeded", err)
+		}
+		st, _ := m.Status("timeout")
+		if st.State != StateFailed || st.Attempts != 1 {
+			t.Fatalf("status = %+v", st)
+		}
+	})
 }
 
 func TestManagerChainCycle(t *testing.T) {
@@ -654,33 +669,36 @@ func TestManagerPanicRecovered(t *testing.T) {
 }
 
 func TestManagerStopCancelsInFlight(t *testing.T) {
-	m := NewManager()
-	started := make(chan struct{})
-	if err := m.Register(Spec{ID: "block"}, func(ctx context.Context) error {
-		close(started)
-		<-ctx.Done()
-		return ctx.Err()
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- m.Run(context.Background(), "block") }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("job did not start")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := m.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run = %v, want context.Canceled", err)
-	}
-	if err := m.Run(context.Background(), "block"); !errors.Is(err, ErrStopped) {
-		t.Fatalf("Run after Stop = %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager()
+		started := make(chan struct{})
+		if err := m.Register(Spec{ID: "block"}, func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		t.Cleanup(func() { _ = m.Stop(context.Background()) })
+		done := make(chan error, 1)
+		go func() { done <- m.Run(context.Background(), "block") }()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("job did not start")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := m.Stop(ctx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if err := m.Run(context.Background(), "block"); !errors.Is(err, ErrStopped) {
+			t.Fatalf("Run after Stop = %v", err)
+		}
+	})
 }
 
 type testClock struct {

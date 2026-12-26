@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/clock"
@@ -606,107 +607,124 @@ func TestPluginExtensionFailedSetupRollbackAndTimeout(t *testing.T) {
 	})
 
 	t.Run("setup timeout fences late registration", func(t *testing.T) {
-		ext := NewExtensionRegistry()
-		reg := NewRegistry()
-		hooks, cancels := manualTimeoutHook()
-		var attempts atomic.Int32
-		release := make(chan struct{})
-		started := make(chan struct{})
-		lateResult := make(chan []error, 1)
-		cleared := make(chan string, 1)
-		if err := reg.Register(func() *Descriptor {
-			return &Descriptor{
-				Manifest: testManifest("slowops", ScopeNode),
-				Setup: func(pctx *Context) (any, error) {
-					if err := pctx.Metrics.Add(testMetricFamily("early_timeout", 1)); err != nil {
-						return nil, err
-					}
-					if attempts.Add(1) == 1 {
-						close(started)
-						<-release
-						lateResult <- []error{
-							pctx.Metrics.Add(testMetricFamily("late_timeout", 2)),
-							pctx.DoctorChecks.Add(DoctorCheck{Name: "late_check", Check: func(context.Context) DoctorResult {
-								return DoctorResult{Status: DoctorPass}
-							}}),
-							pctx.AdminRoutes.Add(AdminRoute{
-								Method: http.MethodGet, Path: "late", RequiredRole: AdminRoleViewer,
-								Handler: func(http.ResponseWriter, *http.Request) {},
-							}),
-							pctx.Health.Set(HealthHealthy, "late health"),
+		// #729：仅该子测试为纯内存超时围栏路径，使用 synctest 气泡验证。
+		synctest.Test(t, func(t *testing.T) {
+			ext := NewExtensionRegistry()
+			reg := NewRegistry()
+			hooks, cancels := manualTimeoutHook()
+			var attempts atomic.Int32
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+			started := make(chan struct{})
+			lateResult := make(chan []error, 1)
+			cleared := make(chan string, 1)
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("slowops", ScopeNode),
+					Setup: func(pctx *Context) (any, error) {
+						if err := pctx.Metrics.Add(testMetricFamily("early_timeout", 1)); err != nil {
+							return nil, err
+						}
+						if attempts.Add(1) == 1 {
+							close(started)
+							<-release
+							lateResult <- []error{
+								pctx.Metrics.Add(testMetricFamily("late_timeout", 2)),
+								pctx.DoctorChecks.Add(DoctorCheck{Name: "late_check", Check: func(context.Context) DoctorResult {
+									return DoctorResult{Status: DoctorPass}
+								}}),
+								pctx.AdminRoutes.Add(AdminRoute{
+									Method: http.MethodGet, Path: "late", RequiredRole: AdminRoleViewer,
+									Handler: func(http.ResponseWriter, *http.Request) {},
+								}),
+								pctx.Health.Set(HealthHealthy, "late health"),
+							}
+							return &extensionTestPlugin{}, nil
+						}
+						if err := pctx.AdminRoutes.Add(AdminRoute{
+							Method: http.MethodGet, Path: "after", RequiredRole: AdminRoleViewer,
+							Handler: func(http.ResponseWriter, *http.Request) {},
+						}); err != nil {
+							return nil, err
 						}
 						return &extensionTestPlugin{}, nil
-					}
-					if err := pctx.AdminRoutes.Add(AdminRoute{
-						Method: http.MethodGet, Path: "after", RequiredRole: AdminRoleViewer,
-						Handler: func(http.ResponseWriter, *http.Request) {},
-					}); err != nil {
-						return nil, err
-					}
-					return &extensionTestPlugin{}, nil
-				},
-			}
-		}); err != nil {
-			t.Fatalf("Register: %v", err)
-		}
-		h, err := newHostWithHooks(HostConfig{Scope: ScopeNode, Registry: reg, Extensions: ext, SetupTimeout: time.Second}, hooks)
-		if err != nil {
-			t.Fatalf("newHostWithHooks: %v", err)
-		}
-		h.onLateSetupClear = func(name string) { cleared <- name }
-		startErr := make(chan error, 1)
-		go func() { startErr <- h.Start(ctx) }()
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("setup did not start")
-		}
-		cancel := <-cancels
-		cancel()
-		err = <-startErr
-		if err == nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("timeout Start err = %v, want context.Canceled", err)
-		}
-		if len(ext.PluginMetrics()) != 0 {
-			t.Fatalf("timed-out setup leaked metric: %+v", ext.PluginMetrics())
-		}
-		close(release)
-		select {
-		case lateErrs := <-lateResult:
-			for i, lateErr := range lateErrs {
-				if !errors.Is(lateErr, ErrExtensionClosed) {
-					t.Fatalf("late registration %d error = %v, want ErrExtensionClosed", i, lateErr)
+					},
 				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("late setup did not finish")
-		}
-		select {
-		case got := <-cleared:
-			if got != "slowops" {
-				t.Fatalf("cleared plugin = %q", got)
+			h, err := newHostWithHooks(HostConfig{Scope: ScopeNode, Registry: reg, Extensions: ext, SetupTimeout: time.Second}, hooks)
+			if err != nil {
+				t.Fatalf("newHostWithHooks: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("late setup clear hook did not fire")
-		}
-		if len(ext.PluginMetrics()) != 0 || len(ext.AdminRoutes()) != 0 {
-			t.Fatal("timed-out setup left orphan registrations")
-		}
-		if err := h.Start(ctx); err != nil {
-			t.Fatalf("restart after timeout: %v", err)
-		}
-		if len(ext.PluginMetrics()) != 1 || ext.PluginMetrics()[0].Name != "remilia_v2_plugin_slowops_early_timeout" {
-			t.Fatalf("metrics after recovery = %+v", ext.PluginMetrics())
-		}
-		if len(ext.AdminRoutes()) != 1 {
-			t.Fatalf("admin routes after recovery = %+v", ext.AdminRoutes())
-		}
-		if err := h.Stop(ctx); err != nil {
-			t.Fatalf("Stop: %v", err)
-		}
-		if len(ext.PluginMetrics()) != 0 || len(ext.AdminRoutes()) != 0 {
-			t.Fatal("registrations survived Stop")
-		}
+			t.Cleanup(func() {
+				releaseNow()
+				for {
+					select {
+					case cancel := <-cancels:
+						cancel()
+					default:
+						_ = h.Stop(context.Background())
+						return
+					}
+				}
+			})
+			h.onLateSetupClear = func(name string) { cleared <- name }
+			startErr := make(chan error, 1)
+			go func() { startErr <- h.Start(ctx) }()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("setup did not start")
+			}
+			cancel := <-cancels
+			cancel()
+			err = <-startErr
+			if err == nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("timeout Start err = %v, want context.Canceled", err)
+			}
+			if len(ext.PluginMetrics()) != 0 {
+				t.Fatalf("timed-out setup leaked metric: %+v", ext.PluginMetrics())
+			}
+			releaseNow()
+			select {
+			case lateErrs := <-lateResult:
+				for i, lateErr := range lateErrs {
+					if !errors.Is(lateErr, ErrExtensionClosed) {
+						t.Fatalf("late registration %d error = %v, want ErrExtensionClosed", i, lateErr)
+					}
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("late setup did not finish")
+			}
+			select {
+			case got := <-cleared:
+				if got != "slowops" {
+					t.Fatalf("cleared plugin = %q", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("late setup clear hook did not fire")
+			}
+			if len(ext.PluginMetrics()) != 0 || len(ext.AdminRoutes()) != 0 {
+				t.Fatal("timed-out setup left orphan registrations")
+			}
+			if err := h.Start(ctx); err != nil {
+				t.Fatalf("restart after timeout: %v", err)
+			}
+			if len(ext.PluginMetrics()) != 1 || ext.PluginMetrics()[0].Name != "remilia_v2_plugin_slowops_early_timeout" {
+				t.Fatalf("metrics after recovery = %+v", ext.PluginMetrics())
+			}
+			if len(ext.AdminRoutes()) != 1 {
+				t.Fatalf("admin routes after recovery = %+v", ext.AdminRoutes())
+			}
+			if err := h.Stop(ctx); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if len(ext.PluginMetrics()) != 0 || len(ext.AdminRoutes()) != 0 {
+				t.Fatal("registrations survived Stop")
+			}
+		})
 	})
 }
 

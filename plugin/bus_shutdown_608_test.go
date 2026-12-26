@@ -62,32 +62,38 @@ func TestBusBlockedPublishDoesNotInvokeAfterUnsubscribe608(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bus := NewBus()
-			var calls atomic.Int32
-			unsubscribe := tc.subscribe(bus, "topic", func(context.Context, any) error {
-				calls.Add(1)
-				return nil
-			})
-			ctx := newBlockingErrContext()
-			done := make(chan error, 1)
-			go func() { done <- bus.Publish(ctx, "topic", nil) }()
-			<-ctx.entered
-			tc.close(bus)
-			if tc.name == "unsubscribe" {
-				unsubscribe()
-			}
-			close(ctx.release)
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("Publish error = %v, want nil", err)
+			// #729：在 synctest 气泡内验证取消/关闭后的总线快照语义。
+			synctest.Test(t, func(t *testing.T) {
+				bus := NewBus()
+				var calls atomic.Int32
+				unsubscribe := tc.subscribe(bus, "topic", func(context.Context, any) error {
+					calls.Add(1)
+					return nil
+				})
+				ctx := newBlockingErrContext()
+				var releaseOnce sync.Once
+				releaseNow := func() { releaseOnce.Do(func() { close(ctx.release) }) }
+				t.Cleanup(releaseNow)
+				done := make(chan error, 1)
+				go func() { done <- bus.Publish(ctx, "topic", nil) }()
+				<-ctx.entered
+				tc.close(bus)
+				if tc.name == "unsubscribe" {
+					unsubscribe()
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Publish did not return after blocked context released")
-			}
-			if calls.Load() != 0 {
-				t.Fatalf("handler invoked %d times after unsubscribe returned", calls.Load())
-			}
+				releaseNow()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("Publish error = %v, want nil", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Publish did not return after blocked context released")
+				}
+				if calls.Load() != 0 {
+					t.Fatalf("handler invoked %d times after unsubscribe returned", calls.Load())
+				}
+			})
 		})
 	}
 }
@@ -141,6 +147,8 @@ func TestHostLifecycleDrainsInFlightBusHandlerBeforeTeardown608(t *testing.T) {
 				reg := NewRegistry()
 				entered := make(chan struct{})
 				release := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
 				handlerExited := make(chan struct{})
 				teardownCalls := make(chan string, 4)
 				var setups, oldHandlerCalls atomic.Int32
@@ -173,6 +181,8 @@ func TestHostLifecycleDrainsInFlightBusHandlerBeforeTeardown608(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewHost: %v", err)
 				}
+				t.Cleanup(func() { _ = h.Stop(context.Background()) })
+				t.Cleanup(releaseNow)
 				if err := h.Start(ctx); err != nil {
 					t.Fatalf("Start: %v", err)
 				}
@@ -201,7 +211,7 @@ func TestHostLifecycleDrainsInFlightBusHandlerBeforeTeardown608(t *testing.T) {
 				default:
 				}
 
-				close(release)
+				releaseNow()
 				if err := <-publishDone; err != nil {
 					t.Fatalf("Publish: %v", err)
 				}
@@ -239,48 +249,51 @@ func TestHostLifecycleDrainsInFlightBusHandlerBeforeTeardown608(t *testing.T) {
 }
 
 func TestHostDisableFromBusHandlerDoesNotDeadlock608(t *testing.T) {
-	ctx := context.Background()
-	bus := NewBus()
-	reg := NewRegistry()
-	var h *Host
-	var calls atomic.Int32
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("selfstop", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				pctx.Bus.Subscribe("self.stop", func(ctx context.Context, _ any) error {
-					calls.Add(1)
-					return h.DisablePlugin(ctx, "selfstop")
-				})
-				return "selfstop", nil
-			},
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		bus := NewBus()
+		reg := NewRegistry()
+		var h *Host
+		var calls atomic.Int32
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("selfstop", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("self.stop", func(ctx context.Context, _ any) error {
+						calls.Add(1)
+						return h.DisablePlugin(ctx, "selfstop")
+					})
+					return "selfstop", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	account := identityForTest()
-	var err error
-	h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus})
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	if err := h.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- bus.Publish(ctx, "self.stop", nil) }()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Publish self-stop: %v", err)
+		account := identityForTest()
+		var err error
+		h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("DisablePlugin called from bus handler deadlocked")
-	}
-	if err := bus.Publish(ctx, "self.stop", nil); err != nil {
-		t.Fatalf("Publish after self-stop: %v", err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("handler calls = %d, want 1", calls.Load())
-	}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		if err := h.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- bus.Publish(ctx, "self.stop", nil) }()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Publish self-stop: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DisablePlugin called from bus handler deadlocked")
+		}
+		if err := bus.Publish(ctx, "self.stop", nil); err != nil {
+			t.Fatalf("Publish after self-stop: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("handler calls = %d, want 1", calls.Load())
+		}
+	})
 }

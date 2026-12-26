@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -417,77 +418,80 @@ func TestManagerReplaceDeclarativeOwnerDeleteConflictPreservesExternal703(t *tes
 // #703：两个 Manager 共享 store 的真实并发交错（channel barrier 确定性同步）：
 // standby 阻塞在 create-CAS 时 leader 创建记录，随后 standby 后续 spec 失败回滚。
 func TestManagerReplaceDeclarativeConcurrentStandbyLeaderRace703(t *testing.T) {
-	now := time.Date(2026, 1, 2, 14, 0, 0, 0, time.UTC)
-	base := state.NewMemory()
-	sentinelBoom := errors.New("job703 injected boom create failure")
-	fault := &job703FaultStore{Store: base}
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseNow)
-	fault.setHook(func(op, namespace, key string, old, new []byte) error {
-		if namespace != "jobs" {
+	// #729：内存 store 的并发交错由通道屏障驱动，在 synctest 气泡内验证。
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 1, 2, 14, 0, 0, 0, time.UTC)
+		base := state.NewMemory()
+		sentinelBoom := errors.New("job703 injected boom create failure")
+		fault := &job703FaultStore{Store: base}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseNow)
+		fault.setHook(func(op, namespace, key string, old, new []byte) error {
+			if namespace != "jobs" {
+				return nil
+			}
+			if op == "cas" && key == jobStateKey("shared") && len(old) == 0 {
+				close(entered)
+				<-release
+				return nil
+			}
+			if op == "cas" && key == jobStateKey("boom") {
+				return sentinelBoom
+			}
 			return nil
+		})
+		standby := NewManager(
+			WithClock(func() time.Time { return now }),
+			WithState(fault),
+			WithOwnership(newDurableOwnership("standby", 1, false)),
+		)
+		leader := NewManager(
+			WithClock(func() time.Time { return now }),
+			WithState(base),
+			WithOwnership(newDurableOwnership("leader", 7, true)),
+		)
+		fn := func(context.Context) error { return nil }
+		done := make(chan error, 1)
+		go func() {
+			done <- standby.ReplaceDeclarative(nil, []Spec{
+				{ID: "shared", Schedule: "@daily"},
+				{ID: "boom", Schedule: "@hourly"},
+			}, fn)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlock guard: standby did not reach create CAS")
 		}
-		if op == "cas" && key == jobStateKey("shared") && len(old) == 0 {
-			close(entered)
-			<-release
-			return nil
+		if err := leader.Register(Spec{ID: "shared", Schedule: "@daily"}, fn); err != nil {
+			releaseNow()
+			t.Fatalf("leader Register during standby prepare: %v", err)
 		}
-		if op == "cas" && key == jobStateKey("boom") {
-			return sentinelBoom
+		leaderRaw, err := base.Get(context.Background(), "jobs", jobStateKey("shared"))
+		if err != nil {
+			releaseNow()
+			t.Fatalf("leader record after Register: %v", err)
 		}
-		return nil
+		leaderRaw = append([]byte(nil), leaderRaw...)
+		releaseNow()
+		if err := <-done; !errors.Is(err, sentinelBoom) {
+			t.Fatalf("standby Replace err = %v, want injected boom failure", err)
+		}
+		job703AssertRecord(t, "concurrent race", base, "shared", leaderRaw)
+		rec, decErr := standby.decodeJobRecord(mustGet703(t, base, "shared"))
+		if decErr != nil {
+			t.Fatalf("decode leader record: %v", decErr)
+		}
+		if rec.Owner != "leader" || rec.Epoch != 7 {
+			t.Fatalf("leader owner/epoch = (%q,%d), want (leader,7)", rec.Owner, rec.Epoch)
+		}
+		if _, ok := standby.Status("shared"); ok {
+			t.Fatal("standby memory retained shared after rollback")
+		}
 	})
-	standby := NewManager(
-		WithClock(func() time.Time { return now }),
-		WithState(fault),
-		WithOwnership(newDurableOwnership("standby", 1, false)),
-	)
-	leader := NewManager(
-		WithClock(func() time.Time { return now }),
-		WithState(base),
-		WithOwnership(newDurableOwnership("leader", 7, true)),
-	)
-	fn := func(context.Context) error { return nil }
-	done := make(chan error, 1)
-	go func() {
-		done <- standby.ReplaceDeclarative(nil, []Spec{
-			{ID: "shared", Schedule: "@daily"},
-			{ID: "boom", Schedule: "@hourly"},
-		}, fn)
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("deadlock guard: standby did not reach create CAS")
-	}
-	if err := leader.Register(Spec{ID: "shared", Schedule: "@daily"}, fn); err != nil {
-		releaseNow()
-		t.Fatalf("leader Register during standby prepare: %v", err)
-	}
-	leaderRaw, err := base.Get(context.Background(), "jobs", jobStateKey("shared"))
-	if err != nil {
-		releaseNow()
-		t.Fatalf("leader record after Register: %v", err)
-	}
-	leaderRaw = append([]byte(nil), leaderRaw...)
-	releaseNow()
-	if err := <-done; !errors.Is(err, sentinelBoom) {
-		t.Fatalf("standby Replace err = %v, want injected boom failure", err)
-	}
-	job703AssertRecord(t, "concurrent race", base, "shared", leaderRaw)
-	rec, decErr := standby.decodeJobRecord(mustGet703(t, base, "shared"))
-	if decErr != nil {
-		t.Fatalf("decode leader record: %v", decErr)
-	}
-	if rec.Owner != "leader" || rec.Epoch != 7 {
-		t.Fatalf("leader owner/epoch = (%q,%d), want (leader,7)", rec.Owner, rec.Epoch)
-	}
-	if _, ok := standby.Status("shared"); ok {
-		t.Fatal("standby memory retained shared after rollback")
-	}
 }
 
 // #703：回滚路径注入 Get/Put/Delete 故障必须显式返回（rollback incomplete）并保留

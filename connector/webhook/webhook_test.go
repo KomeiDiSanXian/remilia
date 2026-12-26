@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
@@ -84,6 +85,26 @@ func newTestSource(t *testing.T, cfg Config) *Source {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer closeCancel()
 		_ = src.Close(closeCtx)
+	})
+	return src
+}
+
+// newInMemoryTestSource 构造已就绪但不启动真实监听的 Source，供 #729 的
+// ServeHTTP/recorder 内存测试在 synctest bubble 内使用：真实 net.Listen 的
+// Accept goroutine 会阻塞在非 bubble 系统调用上，无法形成可持久阻塞的 bubble。
+// 这里只跳过监听启动，Handler/Ack/Nack/Recv/Close 行为与断言保持不变；真实
+// 监听生命周期由 conformance 测试覆盖。
+func newInMemoryTestSource(t *testing.T, cfg Config) *Source {
+	t.Helper()
+	src, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	src.mu.Lock()
+	src.connected = true
+	src.mu.Unlock()
+	t.Cleanup(func() {
+		_ = src.Close(context.Background())
 	})
 	return src
 }
@@ -214,85 +235,90 @@ func rejectRequest(t *testing.T, src *Source, req *http.Request) *testWriter {
 	return w
 }
 
+// TestWebhookAcceptAckAfterSpoolAppendAndMapping 验证 HTTP 响应在 durable spool
+// append 与 Ack 之后才写出，并验证映射、去重与密钥不泄漏。
+// #729：在 synctest bubble 中以内存储 spool、recorder 与通道同步执行。
 func TestWebhookAcceptAckAfterSpoolAppendAndMapping(t *testing.T) {
-	src := newTestSource(t, baseConfig())
-	recording := spool.NewMemory()
-	ctx := context.Background()
+	synctest.Test(t, func(t *testing.T) {
+		src := newInMemoryTestSource(t, baseConfig())
+		recording := spool.NewMemory()
+		ctx := context.Background()
 
-	body := []byte(testBody)
-	req := signedRequest(ctx, body, testSecret, webhookNow(), "application/json; charset=utf-8")
-	req.Header.Set("Authorization", "Bearer "+testSecret)
-	req.Header.Set("X-Remilia-Delivery", "d-1")
-	w, done, d := issueRequest(t, src, req)
-	if d.Receipt == "" {
-		t.Fatal("empty delivery receipt")
-	}
-	if got := d.Raw.Headers[connector.HeaderConnector]; got != "ci" {
-		t.Fatalf("connector header = %q, want ci", got)
-	}
-	if len(d.Raw.Headers) != 1 {
-		t.Fatalf("delivery headers contain request data: %+v", d.Raw.Headers)
-	}
-	if bytes.Contains(d.Raw.Payload, []byte(testSecret)) {
-		t.Fatal("delivery payload leaked request secret/header")
-	}
-	ev, err := connector.NewCodec(nil).Decode(d)
-	if err != nil {
-		t.Fatalf("Decode: %v", err)
-	}
-	if ev.Chat.ID != "ci/remilia" || ev.Sender.ID != "alice" || ev.NativeID != "d-1" ||
-		ev.Segments[0].Text != "push: fix" || !ev.OccurredAt.Equal(time.Date(2026, 12, 19, 11, 59, 0, 0, time.UTC)) {
-		t.Fatalf("mapped event = %+v", ev)
-	}
-	wantKey := connector.MakeDedupKey(testAccount(), "ci", "ci/remilia", "d-1")
-	if ev.DedupKey != wantKey || string(d.Receipt) != wantKey {
-		t.Fatalf("dedup key = %q receipt = %q, want %q", ev.DedupKey, d.Receipt, wantKey)
-	}
-	if _, err := recording.Append(ctx, d); err != nil {
-		t.Fatalf("spool.Append: %v", err)
-	}
-	select {
-	case <-w.wrote:
-		t.Fatal("HTTP response acknowledged before Ack")
-	default:
-	}
-	if err := src.Ack(ctx, d.Receipt); err != nil {
-		t.Fatalf("Ack: %v", err)
-	}
-	waitHandlerDone(t, done)
-	if w.Code() != http.StatusOK {
-		t.Fatalf("status = %d, want 200", w.Code())
-	}
-	if strings.Contains(w.BodyString(), testSecret) || strings.Contains(string(mustJSON(t, src.Status())), testSecret) {
-		t.Fatal("secret leaked into response or status")
-	}
-	stats := src.Status()
-	if stats.Intake != 1 || stats.Accepted != 1 || stats.Rejected != 0 || stats.Errors != 0 {
-		t.Fatalf("stats after accept = %+v", stats)
-	}
-	if !stats.Health.LastSuccess.Equal(webhookNow()) || !stats.Health.Ready {
-		t.Fatalf("health = %+v", stats.Health)
-	}
+		body := []byte(testBody)
+		req := signedRequest(ctx, body, testSecret, webhookNow(), "application/json; charset=utf-8")
+		req.Header.Set("Authorization", "Bearer "+testSecret)
+		req.Header.Set("X-Remilia-Delivery", "d-1")
+		w, done, d := issueRequest(t, src, req)
+		if d.Receipt == "" {
+			t.Fatal("empty delivery receipt")
+		}
+		if got := d.Raw.Headers[connector.HeaderConnector]; got != "ci" {
+			t.Fatalf("connector header = %q, want ci", got)
+		}
+		if len(d.Raw.Headers) != 1 {
+			t.Fatalf("delivery headers contain request data: %+v", d.Raw.Headers)
+		}
+		if bytes.Contains(d.Raw.Payload, []byte(testSecret)) {
+			t.Fatal("delivery payload leaked request secret/header")
+		}
+		ev, err := connector.NewCodec(nil).Decode(d)
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if ev.Chat.ID != "ci/remilia" || ev.Sender.ID != "alice" || ev.NativeID != "d-1" ||
+			ev.Segments[0].Text != "push: fix" || !ev.OccurredAt.Equal(time.Date(2026, 12, 19, 11, 59, 0, 0, time.UTC)) {
+			t.Fatalf("mapped event = %+v", ev)
+		}
+		wantKey := connector.MakeDedupKey(testAccount(), "ci", "ci/remilia", "d-1")
+		if ev.DedupKey != wantKey || string(d.Receipt) != wantKey {
+			t.Fatalf("dedup key = %q receipt = %q, want %q", ev.DedupKey, d.Receipt, wantKey)
+		}
+		if _, err := recording.Append(ctx, d); err != nil {
+			t.Fatalf("spool.Append: %v", err)
+		}
+		select {
+		case <-w.wrote:
+			t.Fatal("HTTP response acknowledged before Ack")
+		default:
+		}
+		if err := src.Ack(ctx, d.Receipt); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+		waitHandlerDone(t, done)
+		if w.Code() != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code())
+		}
+		if strings.Contains(w.BodyString(), testSecret) || strings.Contains(string(mustJSON(t, src.Status())), testSecret) {
+			t.Fatal("secret leaked into response or status")
+		}
+		stats := src.Status()
+		if stats.Intake != 1 || stats.Accepted != 1 || stats.Rejected != 0 || stats.Errors != 0 {
+			t.Fatalf("stats after accept = %+v", stats)
+		}
+		if !stats.Health.LastSuccess.Equal(webhookNow()) || !stats.Health.Ready {
+			t.Fatalf("health = %+v", stats.Health)
+		}
 
-	// 同一入站身份在 fresh timestamp/body 下仍产生相同 DedupKey，spool 去重。
-	req2 := signedRequest(ctx, body, testSecret, webhookNow(), "application/json")
-	w2, done2, d2 := issueRequest(t, src, req2)
-	if d2.Receipt != d.Receipt {
-		t.Fatalf("duplicate receipt = %q, want %q", d2.Receipt, d.Receipt)
-	}
-	if _, err := recording.Append(ctx, d2); err != nil {
-		t.Fatalf("spool.Append duplicate: %v", err)
-	}
-	if err := src.Ack(ctx, d2.Receipt); err != nil {
-		t.Fatalf("Ack duplicate: %v", err)
-	}
-	waitHandlerDone(t, done2)
-	if w2.Code() != http.StatusOK {
-		t.Fatalf("duplicate status = %d, want 200", w2.Code())
-	}
-	if sp := recording.Stats(); sp.Appended != 1 || sp.Deduped != 1 {
-		t.Fatalf("spool stats = %+v, want appended=1 deduped=1", sp)
-	}
+		// 同一入站身份在 fresh timestamp/body 下仍产生相同 DedupKey，spool 去重。
+		req2 := signedRequest(ctx, body, testSecret, webhookNow(), "application/json")
+		w2, done2, d2 := issueRequest(t, src, req2)
+		if d2.Receipt != d.Receipt {
+			t.Fatalf("duplicate receipt = %q, want %q", d2.Receipt, d.Receipt)
+		}
+		if _, err := recording.Append(ctx, d2); err != nil {
+			t.Fatalf("spool.Append duplicate: %v", err)
+		}
+		if err := src.Ack(ctx, d2.Receipt); err != nil {
+			t.Fatalf("Ack duplicate: %v", err)
+		}
+		waitHandlerDone(t, done2)
+		if w2.Code() != http.StatusOK {
+			t.Fatalf("duplicate status = %d, want 200", w2.Code())
+		}
+		if sp := recording.Stats(); sp.Appended != 1 || sp.Deduped != 1 {
+			t.Fatalf("spool stats = %+v, want appended=1 deduped=1", sp)
+		}
+	})
 }
 
 func mustJSON(t *testing.T, v any) []byte {
@@ -304,40 +330,44 @@ func mustJSON(t *testing.T, v any) []byte {
 	return raw
 }
 
+// TestWebhookNackReturns503BeforeDurableAppend 验证 Nack 时返回 503 且不泄漏
+// 错误细节，随后重试可成功。#729：在 synctest bubble 中执行。
 func TestWebhookNackReturns503BeforeDurableAppend(t *testing.T) {
-	src := newTestSource(t, baseConfig())
-	ctx := context.Background()
-	req := signedRequest(ctx, []byte(testBody), testSecret, webhookNow(), "application/json")
-	w, done, d := issueRequest(t, src, req)
-	if err := src.Nack(ctx, d.Receipt, errors.New("spool quota exceeded")); err != nil {
-		t.Fatalf("Nack: %v", err)
-	}
-	waitHandlerDone(t, done)
-	if w.Code() != http.StatusServiceUnavailable {
-		t.Fatalf("status after Nack = %d, want 503", w.Code())
-	}
-	if strings.Contains(w.BodyString(), testSecret) || strings.Contains(w.BodyString(), "quota") {
-		t.Fatalf("response leaked error detail: %q", w.BodyString())
-	}
-	stats := src.Status()
-	if stats.Accepted != 0 || stats.Rejected != 1 || stats.Backpressure != 1 || stats.Nacks != 1 || stats.Errors != 1 {
-		t.Fatalf("unexpected stats after Nack: %+v", stats)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		src := newInMemoryTestSource(t, baseConfig())
+		ctx := context.Background()
+		req := signedRequest(ctx, []byte(testBody), testSecret, webhookNow(), "application/json")
+		w, done, d := issueRequest(t, src, req)
+		if err := src.Nack(ctx, d.Receipt, errors.New("spool quota exceeded")); err != nil {
+			t.Fatalf("Nack: %v", err)
+		}
+		waitHandlerDone(t, done)
+		if w.Code() != http.StatusServiceUnavailable {
+			t.Fatalf("status after Nack = %d, want 503", w.Code())
+		}
+		if strings.Contains(w.BodyString(), testSecret) || strings.Contains(w.BodyString(), "quota") {
+			t.Fatalf("response leaked error detail: %q", w.BodyString())
+		}
+		stats := src.Status()
+		if stats.Accepted != 0 || stats.Rejected != 1 || stats.Backpressure != 1 || stats.Nacks != 1 || stats.Errors != 1 {
+			t.Fatalf("unexpected stats after Nack: %+v", stats)
+		}
 
-	// 重试可成功。
-	req2 := signedRequest(ctx, []byte(testBody), testSecret, webhookNow(), "application/json")
-	w2, done2, d2 := issueRequest(t, src, req2)
-	recording := spool.NewMemory()
-	if _, err := recording.Append(ctx, d2); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	if err := src.Ack(ctx, d2.Receipt); err != nil {
-		t.Fatalf("Ack retry: %v", err)
-	}
-	waitHandlerDone(t, done2)
-	if w2.Code() != http.StatusOK {
-		t.Fatalf("retry status = %d, want 200", w2.Code())
-	}
+		// 重试可成功。
+		req2 := signedRequest(ctx, []byte(testBody), testSecret, webhookNow(), "application/json")
+		w2, done2, d2 := issueRequest(t, src, req2)
+		recording := spool.NewMemory()
+		if _, err := recording.Append(ctx, d2); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		if err := src.Ack(ctx, d2.Receipt); err != nil {
+			t.Fatalf("Ack retry: %v", err)
+		}
+		waitHandlerDone(t, done2)
+		if w2.Code() != http.StatusOK {
+			t.Fatalf("retry status = %d, want 200", w2.Code())
+		}
+	})
 }
 
 func TestWebhookSignatureTimestampReplayWindow(t *testing.T) {
@@ -599,65 +629,69 @@ func TestWebhookConfigValidationAndSecretResolution(t *testing.T) {
 	}
 }
 
+// TestWebhookConcurrentDuplicatesRaceFree 验证并发重复请求只追加一次 spool，
+// 所有请求得到相同 Receipt 并返回 200。#729：在 synctest bubble 中执行。
 func TestWebhookConcurrentDuplicatesRaceFree(t *testing.T) {
-	src := newTestSource(t, baseConfig())
-	ctx := context.Background()
-	const total = 16
-	recording := spool.NewMemory()
-	body := []byte(testBody)
-	type result struct {
-		w    *testWriter
-		done chan struct{}
-	}
-	results := make(chan result, total)
-	var wg sync.WaitGroup
-	for range total {
-		wg.Go(func() {
-			req := signedRequest(ctx, body, testSecret, webhookNow(), "application/json")
-			w, done := startHandler(t, src, req)
-			results <- result{w: w, done: done}
-		})
-	}
-	var receipts []transport.Receipt
-	for range total {
-		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ds, err := src.Recv(dctx)
-		cancel()
-		if err != nil {
-			t.Fatalf("Recv: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		src := newInMemoryTestSource(t, baseConfig())
+		ctx := context.Background()
+		const total = 16
+		recording := spool.NewMemory()
+		body := []byte(testBody)
+		type result struct {
+			w    *testWriter
+			done chan struct{}
 		}
-		for _, d := range ds {
-			receipts = append(receipts, d.Receipt)
-			if _, err := recording.Append(ctx, d); err != nil {
-				t.Fatalf("Append: %v", err)
+		results := make(chan result, total)
+		var wg sync.WaitGroup
+		for range total {
+			wg.Go(func() {
+				req := signedRequest(ctx, body, testSecret, webhookNow(), "application/json")
+				w, done := startHandler(t, src, req)
+				results <- result{w: w, done: done}
+			})
+		}
+		var receipts []transport.Receipt
+		for range total {
+			dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			ds, err := src.Recv(dctx)
+			cancel()
+			if err != nil {
+				t.Fatalf("Recv: %v", err)
 			}
-			if err := src.Ack(ctx, d.Receipt); err != nil {
-				t.Fatalf("Ack: %v", err)
+			for _, d := range ds {
+				receipts = append(receipts, d.Receipt)
+				if _, err := recording.Append(ctx, d); err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+				if err := src.Ack(ctx, d.Receipt); err != nil {
+					t.Fatalf("Ack: %v", err)
+				}
 			}
 		}
-	}
-	var collect []result
-	for range total {
-		collect = append(collect, <-results)
-	}
-	wg.Wait()
-	for _, item := range collect {
-		waitHandlerDone(t, item.done)
-		if item.w.Code() != http.StatusOK {
-			t.Fatalf("concurrent status = %d, want 200", item.w.Code())
+		var collect []result
+		for range total {
+			collect = append(collect, <-results)
 		}
-	}
-	for i, r := range receipts {
-		if r != receipts[0] {
-			t.Fatalf("receipt[%d] = %q differs from %q", i, r, receipts[0])
+		wg.Wait()
+		for _, item := range collect {
+			waitHandlerDone(t, item.done)
+			if item.w.Code() != http.StatusOK {
+				t.Fatalf("concurrent status = %d, want 200", item.w.Code())
+			}
 		}
-	}
-	if sp := recording.Stats(); sp.Appended != 1 || sp.Deduped != total-1 {
-		t.Fatalf("spool stats = %+v, want appended=1 deduped=%d", sp, total-1)
-	}
-	if stats := src.Status(); stats.Accepted != total || stats.Rejected != 0 {
-		t.Fatalf("stats = %+v", stats)
-	}
+		for i, r := range receipts {
+			if r != receipts[0] {
+				t.Fatalf("receipt[%d] = %q differs from %q", i, r, receipts[0])
+			}
+		}
+		if sp := recording.Stats(); sp.Appended != 1 || sp.Deduped != total-1 {
+			t.Fatalf("spool stats = %+v, want appended=1 deduped=%d", sp, total-1)
+		}
+		if stats := src.Status(); stats.Accepted != total || stats.Rejected != 0 {
+			t.Fatalf("stats = %+v", stats)
+		}
+	})
 }
 
 type conformanceDriver struct {

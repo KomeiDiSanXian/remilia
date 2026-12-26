@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
@@ -307,56 +309,65 @@ func TestStopRemovesRegistrationGroups(t *testing.T) {
 // TestLateSetupBusSubscriptionRemovedAfterTimeout 覆盖 #358：超时 Setup 的
 // 迟到 goroutine 不能再向插件总线订阅或收到事件；超时前已建立的订阅也要清掉。
 func TestLateSetupBusSubscriptionRemovedAfterTimeout(t *testing.T) {
-	bus := NewBus()
-	release := make(chan struct{})
-	lateDone := make(chan struct{})
-	var hits atomic.Int32
-	reg := NewRegistry()
-	if err := reg.Register(func() *Descriptor {
-		return &Descriptor{
-			Manifest: testManifest("slow", ScopeAccount),
-			Setup: func(pctx *Context) (any, error) {
-				pctx.Bus.Subscribe("early.event", func(context.Context, any) error {
-					hits.Add(1)
-					return nil
-				})
-				<-release
-				pctx.Bus.Subscribe("late.event", func(context.Context, any) error {
-					hits.Add(1)
-					return nil
-				})
-				close(lateDone)
-				return "slow", nil
-			},
+	// #729：超时 Setup 的迟到总线订阅清理在 synctest 气泡内验证（本文件无 leaktest）。
+	synctest.Test(t, func(t *testing.T) {
+		bus := NewBus()
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		lateDone := make(chan struct{})
+		var hits atomic.Int32
+		reg := NewRegistry()
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("slow", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("early.event", func(context.Context, any) error {
+						hits.Add(1)
+						return nil
+					})
+					<-release
+					pctx.Bus.Subscribe("late.event", func(context.Context, any) error {
+						hits.Add(1)
+						return nil
+					})
+					close(lateDone)
+					return "slow", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
 		}
-	}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	account := identityForTest()
-	h, err := NewHost(HostConfig{
-		Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
-		SetupTimeout: 20 * time.Millisecond,
+		account := identityForTest()
+		h, err := NewHost(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+			SetupTimeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseNow()
+			_ = h.Stop(context.Background())
+		})
+		ctx := context.Background()
+		if err := h.Start(ctx); err == nil {
+			t.Fatal("expected setup timeout")
+		}
+		releaseNow()
+		select {
+		case <-lateDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late setup did not finish")
+		}
+		if err := bus.Publish(ctx, "early.event", nil); err != nil {
+			t.Fatalf("publish early.event: %v", err)
+		}
+		if err := bus.Publish(ctx, "late.event", nil); err != nil {
+			t.Fatalf("publish late.event: %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("timed-out setup retained bus subscriptions: hits=%d", hits.Load())
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	ctx := context.Background()
-	if err := h.Start(ctx); err == nil {
-		t.Fatal("expected setup timeout")
-	}
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late setup did not finish")
-	}
-	if err := bus.Publish(ctx, "early.event", nil); err != nil {
-		t.Fatalf("publish early.event: %v", err)
-	}
-	if err := bus.Publish(ctx, "late.event", nil); err != nil {
-		t.Fatalf("publish late.event: %v", err)
-	}
-	if hits.Load() != 0 {
-		t.Fatalf("timed-out setup retained bus subscriptions: hits=%d", hits.Load())
-	}
 }

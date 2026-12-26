@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
@@ -191,94 +192,99 @@ func TestToolHubExecutePermissionBeforeHandlerAndPanicRecovery(t *testing.T) {
 func TestToolHubRemovalAndReplacementCancelInFlightAndRejectStaleResult(t *testing.T) {
 	authorizer := AuthorizerFunc(func(context.Context, string) bool { return true })
 
+	// #729：在 synctest 气泡内验证移除/替换取消在途调用与拒绝过期结果，避免真实时钟等待。
 	t.Run("remove cancels context and returns not found", func(t *testing.T) {
-		hub := NewToolHub()
-		started := make(chan struct{})
-		finished := make(chan struct{})
-		var canceled atomic.Bool
-		if err := hub.ReplaceOwner("host/demo", []ToolRegistration{{
-			Tool: Tool{Name: "blocking"},
-			Executor: ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
-				close(started)
-				<-ctx.Done()
-				canceled.Store(true)
-				close(finished)
-				return "", ctx.Err()
-			}),
-		}}); err != nil {
-			t.Fatalf("ReplaceOwner: %v", err)
-		}
-		errCh := make(chan error, 1)
-		go func() {
-			_, err := hub.ExecuteResult(context.Background(), "blocking", nil, authorizer)
-			errCh <- err
-		}()
-		<-started
-		hub.RemoveOwner("host/demo")
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, ErrToolNotFound) {
-				t.Fatalf("in-flight remove error = %v, want ErrToolNotFound", err)
+		synctest.Test(t, func(t *testing.T) {
+			hub := NewToolHub()
+			started := make(chan struct{})
+			finished := make(chan struct{})
+			var canceled atomic.Bool
+			if err := hub.ReplaceOwner("host/demo", []ToolRegistration{{
+				Tool: Tool{Name: "blocking"},
+				Executor: ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
+					close(started)
+					<-ctx.Done()
+					canceled.Store(true)
+					close(finished)
+					return "", ctx.Err()
+				}),
+			}}); err != nil {
+				t.Fatalf("ReplaceOwner: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("in-flight tool call did not return after RemoveOwner (deadlock guard)")
-		}
-		<-finished
-		if !canceled.Load() {
-			t.Fatal("handler context was not canceled on RemoveOwner")
-		}
-		if hub.Has("blocking") {
-			t.Fatal("tool still present after RemoveOwner")
-		}
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := hub.ExecuteResult(context.Background(), "blocking", nil, authorizer)
+				errCh <- err
+			}()
+			<-started
+			hub.RemoveOwner("host/demo")
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, ErrToolNotFound) {
+					t.Fatalf("in-flight remove error = %v, want ErrToolNotFound", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight tool call did not return after RemoveOwner (deadlock guard)")
+			}
+			<-finished
+			if !canceled.Load() {
+				t.Fatal("handler context was not canceled on RemoveOwner")
+			}
+			if hub.Has("blocking") {
+				t.Fatal("tool still present after RemoveOwner")
+			}
+		})
 	})
 
 	t.Run("replacement rejects stale success and cancels old generation", func(t *testing.T) {
-		hub := NewToolHub()
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var oldCalls, newCalls atomic.Int32
-		if err := hub.ReplaceOwner("host/demo", []ToolRegistration{{
-			Tool: Tool{Name: "same"},
-			Executor: ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
-				oldCalls.Add(1)
-				close(started)
-				<-release // 故意忽略 ctx，验证 hub 的 stale 结果检查
-				return "stale", nil
-			}),
-		}}); err != nil {
-			t.Fatalf("ReplaceOwner old: %v", err)
-		}
-		errCh := make(chan error, 1)
-		go func() {
-			_, err := hub.ExecuteResult(context.Background(), "same", nil, authorizer)
-			errCh <- err
-		}()
-		<-started
-		if err := hub.ReplaceOwner("host/demo", []ToolRegistration{{
-			Tool: Tool{Name: "same"},
-			Executor: ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
-				newCalls.Add(1)
-				return "fresh", nil
-			}),
-		}}); err != nil {
-			t.Fatalf("ReplaceOwner new: %v", err)
-		}
-		close(release)
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, ErrToolNotFound) {
-				t.Fatalf("stale success error = %v, want ErrToolNotFound", err)
+		synctest.Test(t, func(t *testing.T) {
+			hub := NewToolHub()
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var oldCalls, newCalls atomic.Int32
+			if err := hub.ReplaceOwner("host/demo", []ToolRegistration{{
+				Tool: Tool{Name: "same"},
+				Executor: ToolExecutorFunc(func(ctx context.Context, _ jsonx.RawMessage) (string, error) {
+					oldCalls.Add(1)
+					close(started)
+					<-release // 故意忽略 ctx，验证 hub 的 stale 结果检查
+					return "stale", nil
+				}),
+			}}); err != nil {
+				t.Fatalf("ReplaceOwner old: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("stale tool call did not return (deadlock guard)")
-		}
-		out, err := hub.ExecuteResult(context.Background(), "same", nil, authorizer)
-		if err != nil || out.Content != "fresh" || newCalls.Load() != 1 {
-			t.Fatalf("fresh tool = (%+v, %v) calls=%d", out, err, newCalls.Load())
-		}
-		if oldCalls.Load() != 1 {
-			t.Fatalf("old executor calls = %d, want 1", oldCalls.Load())
-		}
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := hub.ExecuteResult(context.Background(), "same", nil, authorizer)
+				errCh <- err
+			}()
+			<-started
+			if err := hub.ReplaceOwner("host/demo", []ToolRegistration{{
+				Tool: Tool{Name: "same"},
+				Executor: ToolExecutorFunc(func(context.Context, jsonx.RawMessage) (string, error) {
+					newCalls.Add(1)
+					return "fresh", nil
+				}),
+			}}); err != nil {
+				t.Fatalf("ReplaceOwner new: %v", err)
+			}
+			close(release)
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, ErrToolNotFound) {
+					t.Fatalf("stale success error = %v, want ErrToolNotFound", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("stale tool call did not return (deadlock guard)")
+			}
+			out, err := hub.ExecuteResult(context.Background(), "same", nil, authorizer)
+			if err != nil || out.Content != "fresh" || newCalls.Load() != 1 {
+				t.Fatalf("fresh tool = (%+v, %v) calls=%d", out, err, newCalls.Load())
+			}
+			if oldCalls.Load() != 1 {
+				t.Fatalf("old executor calls = %d, want 1", oldCalls.Load())
+			}
+		})
 	})
 }
 

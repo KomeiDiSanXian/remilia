@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -116,145 +117,158 @@ func newAckRuntimeWithHooks(t *testing.T, account identity.AccountRef, src trans
 }
 
 // TestRuntimeAcksInteractionBeforeHandler 验证 ACK 先于业务处理完成：
-// handler 只有在看到 ACK 之后才会返回。
+// handler 只有在看到 ACK 之后才会返回。#729 迁移到 synctest。
 func TestRuntimeAcksInteractionBeforeHandler(t *testing.T) {
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
-	src := mock.NewSource(account)
-	acker := newRecordingAcker()
-	handled := make(chan struct{})
-	var ackSeen bool
-	var mu sync.Mutex
-	rt := newAckRuntime(t, account, src, interactionCodec{kind: event.KindInteraction},
-		HandlerFunc(func(context.Context, event.Event) error {
-			select {
-			case <-acker.acked:
-				mu.Lock()
-				ackSeen = true
-				mu.Unlock()
-			case <-time.After(2 * time.Second):
-				return errors.New("handler ran before platform ack")
-			}
-			close(handled)
-			return nil
-		}), acker, time.Second, nil)
-	ctx := context.Background()
-	if err := rt.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer rt.Stop(ctx)
-	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
-		t.Fatal("Push failed")
-	}
-	select {
-	case <-handled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not run")
-	}
-	calls, events := acker.snapshot()
-	if calls != 1 || len(events) != 1 || events[0].Kind != event.KindInteraction {
-		t.Fatalf("acker calls=%d events=%+v", calls, events)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !ackSeen {
-		t.Fatal("handler ran without observing the platform ack")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+		src := mock.NewSource(account)
+		acker := newRecordingAcker()
+		handled := make(chan struct{})
+		var ackSeen bool
+		var mu sync.Mutex
+		rt := newAckRuntime(t, account, src, interactionCodec{kind: event.KindInteraction},
+			HandlerFunc(func(context.Context, event.Event) error {
+				select {
+				case <-acker.acked:
+					mu.Lock()
+					ackSeen = true
+					mu.Unlock()
+				case <-time.After(2 * time.Second):
+					return errors.New("handler ran before platform ack")
+				}
+				close(handled)
+				return nil
+			}), acker, time.Second, nil)
+		ctx := context.Background()
+		if err := rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = rt.Stop(ctx) }()
+		if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
+			t.Fatal("Push failed")
+		}
+		select {
+		case <-handled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not run")
+		}
+		calls, events := acker.snapshot()
+		if calls != 1 || len(events) != 1 || events[0].Kind != event.KindInteraction {
+			t.Fatalf("acker calls=%d events=%+v", calls, events)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !ackSeen {
+			t.Fatal("handler ran without observing the platform ack")
+		}
+	})
 }
 
 // TestRuntimeAckTimeoutDoesNotBlockHandler 验证 ACK 超时只上报错误：
-// 业务处理不会被拖过 AckTimeout。
+// 业务处理不会被拖过 AckTimeout。#729 迁移到 synctest。
 func TestRuntimeAckTimeoutDoesNotBlockHandler(t *testing.T) {
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
-	src := mock.NewSource(account)
-	block := make(chan struct{})
-	ackStarted := make(chan struct{}, 1)
-	acker := newRecordingAcker()
-	acker.block = block
-	acker.started = ackStarted
-	acker.ignoreCtx = true
-	errs := make(chan error, 4)
-	handled := make(chan struct{})
-	timeoutCtxs := make(chan context.CancelFunc, 2)
-	hooks := runtimeHooks{
-		ackTimeoutCtx: func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithCancel(parent)
-			timeoutCtxs <- cancel
-			return ctx, cancel
-		},
-	}
-	rt := newAckRuntimeWithHooks(t, account, src, interactionCodec{kind: event.KindInteraction},
-		HandlerFunc(func(context.Context, event.Event) error {
-			close(handled)
-			return nil
-		}), acker, 30*time.Millisecond, func(err error) {
-			select {
-			case errs <- err:
-			default:
-			}
-		}, hooks)
-	ctx := context.Background()
-	if err := rt.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer rt.Stop(ctx)
-	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
-		t.Fatal("Push failed")
-	}
-	select {
-	case cancel := <-timeoutCtxs:
+	synctest.Test(t, func(t *testing.T) {
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+		src := mock.NewSource(account)
+		block := make(chan struct{})
+		var blockOnce sync.Once
+		closeBlock := func() { blockOnce.Do(func() { close(block) }) }
+		defer closeBlock()
+		ackStarted := make(chan struct{}, 1)
+		acker := newRecordingAcker()
+		acker.block = block
+		acker.started = ackStarted
+		acker.ignoreCtx = true
+		errs := make(chan error, 4)
+		handled := make(chan struct{})
+		timeoutCtxs := make(chan context.CancelFunc, 2)
+		hooks := runtimeHooks{
+			ackTimeoutCtx: func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(parent)
+				timeoutCtxs <- cancel
+				return ctx, cancel
+			},
+		}
+		rt := newAckRuntimeWithHooks(t, account, src, interactionCodec{kind: event.KindInteraction},
+			HandlerFunc(func(context.Context, event.Event) error {
+				close(handled)
+				return nil
+			}), acker, 30*time.Millisecond, func(err error) {
+				select {
+				case errs <- err:
+				default:
+				}
+			}, hooks)
+		ctx := context.Background()
+		if err := rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() {
+			closeBlock()
+			_ = rt.Stop(ctx)
+		}()
+		if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
+			t.Fatal("Push failed")
+		}
 		select {
-		case <-ackStarted:
+		case cancel := <-timeoutCtxs:
+			select {
+			case <-ackStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ack did not start (deadlock guard)")
+			}
+			cancel()
 		case <-time.After(5 * time.Second):
-			t.Fatal("ack did not start (deadlock guard)")
+			t.Fatal("ack timeout context was not created (deadlock guard)")
 		}
-		cancel()
-	case <-time.After(5 * time.Second):
-		t.Fatal("ack timeout context was not created (deadlock guard)")
-	}
-	// ack 仍阻塞且忽略 ctx；超时取消后 handler 必须立即继续执行。
-	select {
-	case <-handled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handler blocked by slow ack")
-	}
-	select {
-	case err := <-errs:
-		if err == nil || !strings.Contains(err.Error(), "ack interaction") {
-			t.Fatalf("reported error = %v", err)
+		// ack 仍阻塞且忽略 ctx；超时取消后 handler 必须立即继续执行。
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handler blocked by slow ack")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("ack timeout was not reported")
-	}
-	close(block)
+		select {
+		case err := <-errs:
+			if err == nil || !strings.Contains(err.Error(), "ack interaction") {
+				t.Fatalf("reported error = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ack timeout was not reported")
+		}
+		closeBlock()
+	})
 }
 
 // TestRuntimeDoesNotAckOtherKinds 验证只有 KindInteraction 走 ACK 阶段。
+// #729 迁移到 synctest。
 func TestRuntimeDoesNotAckOtherKinds(t *testing.T) {
-	account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
-	src := mock.NewSource(account)
-	acker := newRecordingAcker()
-	handled := make(chan struct{})
-	rt := newAckRuntime(t, account, src, interactionCodec{kind: event.KindGroupMessage},
-		HandlerFunc(func(context.Context, event.Event) error {
-			close(handled)
-			return nil
-		}), acker, time.Second, nil)
-	ctx := context.Background()
-	if err := rt.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer rt.Stop(ctx)
-	if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
-		t.Fatal("Push failed")
-	}
-	select {
-	case <-handled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not run")
-	}
-	if calls, _ := acker.snapshot(); calls != 0 {
-		t.Fatalf("non-interaction event acked %d times", calls)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		account := identity.AccountRef{Tenant: "t", Platform: "p", Account: "a"}
+		src := mock.NewSource(account)
+		acker := newRecordingAcker()
+		handled := make(chan struct{})
+		rt := newAckRuntime(t, account, src, interactionCodec{kind: event.KindGroupMessage},
+			HandlerFunc(func(context.Context, event.Event) error {
+				close(handled)
+				return nil
+			}), acker, time.Second, nil)
+		ctx := context.Background()
+		if err := rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = rt.Stop(ctx) }()
+		if !src.Push(transport.Delivery{Receipt: "r1", Raw: transport.RawEvent{Payload: []byte("x")}}) {
+			t.Fatal("Push failed")
+		}
+		select {
+		case <-handled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not run")
+		}
+		if calls, _ := acker.snapshot(); calls != 0 {
+			t.Fatalf("non-interaction event acked %d times", calls)
+		}
+	})
 }
 
 // TestResolveInteractionAckerFromSource 验证未显式配置时从 Source 发现 ACK 实现。
