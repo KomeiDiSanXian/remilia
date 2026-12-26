@@ -16,8 +16,8 @@ import (
 //
 //	if err := pctx.AITools.Register(ai.Tool{
 //	    Name: "lookup", Description: "...", Permission: "ai.tool.demo.lookup",
-//	    Schema: jsonx.RawMessage(`{"type":"object","properties":{...}}`),
-//	}, ai.ToolExecutorFunc(func(ctx context.Context, args jsonx.RawMessage) (string, error) {
+//	    Schema: ai.RawMessage(`{"type":"object","properties":{...}}`),
+//	}, ai.ToolExecutorFunc(func(ctx context.Context, args ai.RawMessage) (string, error) {
 //	    return "...", nil
 //	})); err != nil { return err }
 //

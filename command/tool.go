@@ -164,7 +164,7 @@ func (d Definition) ToolTimeout() time.Duration {
 // int→integer、float→number、bool→boolean、duration→string(format=duration)。
 // Choices→enum、Default→default、Min/Max→minimum/maximum（duration 为
 // x-min-seconds/x-max-seconds，text/user 为 minLength/maxLength）、Pattern→pattern。
-func (d Definition) ToolSchema() (jsonx.RawMessage, error) {
+func (d Definition) ToolSchema() (RawMessage, error) {
 	if err := d.validateArguments(); err != nil {
 		return nil, err
 	}
@@ -276,7 +276,7 @@ func (d Definition) ToolSchema() (jsonx.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("command %q: encode tool schema: %w", d.Name, err)
 	}
-	return jsonx.RawMessage(raw), nil
+	return RawMessage(raw), nil
 }
 
 func schemaEnumValue(typ ArgType, choice string) (any, error) {
@@ -357,7 +357,7 @@ func (d Definition) BindFlags(inv Invocation) (map[string]Value, error) {
 // 参数/flag、超出 Choices/Pattern/Min/Max 或 Bind 校验失败都返回错误；缺省
 // 可选位置参数按 Default（无默认值时按类型零值）补齐，flags 使用 Default。
 // 解码/校验错误不包含原始参数值，便于安全回传模型与审计。
-func (d Definition) BuildToolInvocation(raw jsonx.RawMessage) (Invocation, error) {
+func (d Definition) BuildToolInvocation(raw RawMessage) (Invocation, error) {
 	if d.Tool == nil {
 		return Invocation{}, fmt.Errorf("command %q is not exposed as an AI tool", d.Name)
 	}
@@ -371,12 +371,12 @@ func (d Definition) BuildToolInvocation(raw jsonx.RawMessage) (Invocation, error
 	if trimmed[0] != '{' {
 		return Invocation{}, fmt.Errorf("command tool %s: arguments must be a JSON object", d.Name)
 	}
-	var values map[string]jsonx.RawMessage
+	var values map[string]RawMessage
 	if err := jsonx.Unmarshal(trimmed, &values); err != nil {
 		return Invocation{}, fmt.Errorf("command tool %s: invalid arguments JSON", d.Name)
 	}
 	if values == nil {
-		values = map[string]jsonx.RawMessage{}
+		values = map[string]RawMessage{}
 	}
 	known := make(map[string]struct{}, len(d.Arguments)+len(d.Flags))
 	for _, arg := range d.Arguments {
@@ -470,7 +470,7 @@ func setToolFlag(inv *Invocation, flag Argument, rawText string) {
 	delete(inv.BoolFlags, flag.Name)
 }
 
-func decodeToolArgument(arg Argument, raw jsonx.RawMessage) (string, error) {
+func decodeToolArgument(arg Argument, raw RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return "", fmt.Errorf("argument %q must be a JSON %s", arg.Name, schemaTypeName(arg.effectiveType()))

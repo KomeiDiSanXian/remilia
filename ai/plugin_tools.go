@@ -7,8 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
 // ToolHub 是账号 Host 生命周期管理的插件 AI 工具目录（#435）。
@@ -280,7 +278,7 @@ func (h *ToolHub) List() []Tool {
 // 并合并提供方生命周期 context：提供方被替换/移除时取消执行；如果执行期间
 // 提供方被移除或替换，即使执行器忽略取消返回成功也返回 [ErrToolNotFound]，
 // 避免已移除工具继续暴露结果（#435）。
-func (h *ToolHub) ExecuteResult(ctx context.Context, name string, args jsonx.RawMessage, authorizer Authorizer) (ToolResult, error) {
+func (h *ToolHub) ExecuteResult(ctx context.Context, name string, args RawMessage, authorizer Authorizer) (ToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}

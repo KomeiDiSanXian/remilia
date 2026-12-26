@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
 var (
@@ -35,7 +33,7 @@ type Tool struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	// Schema 是工具参数的 JSON Schema；空值按 {"type":"object"} 处理。
-	Schema jsonx.RawMessage `json:"schema,omitempty"`
+	Schema RawMessage `json:"schema,omitempty"`
 	// Permission 是执行前必须通过的权限串；空表示不额外检查。
 	// MCP 工具固定为 ai.tool.<server>.<name>。
 	Permission string `json:"permission,omitempty"`
@@ -54,19 +52,19 @@ type ToolResult struct {
 
 // ToolExecutor 执行一次工具调用。
 type ToolExecutor interface {
-	Execute(ctx context.Context, args jsonx.RawMessage) (string, error)
+	Execute(ctx context.Context, args RawMessage) (string, error)
 }
 
 // ToolResultExecutor 是可选接口：支持返回文本+多模态内容片段的工具执行器。
 type ToolResultExecutor interface {
-	ExecuteResult(ctx context.Context, args jsonx.RawMessage) (ToolResult, error)
+	ExecuteResult(ctx context.Context, args RawMessage) (ToolResult, error)
 }
 
 // ToolExecutorFunc 让普通函数实现 ToolExecutor。
-type ToolExecutorFunc func(ctx context.Context, args jsonx.RawMessage) (string, error)
+type ToolExecutorFunc func(ctx context.Context, args RawMessage) (string, error)
 
 // Execute 实现 ToolExecutor。
-func (f ToolExecutorFunc) Execute(ctx context.Context, args jsonx.RawMessage) (string, error) {
+func (f ToolExecutorFunc) Execute(ctx context.Context, args RawMessage) (string, error) {
 	if f == nil {
 		return "", errors.New("ai: tool executor is nil")
 	}
@@ -127,7 +125,7 @@ func ValidateTool(tool Tool, exec ToolExecutor) (Tool, error) {
 		if !tool.Schema.IsValid() {
 			return Tool{}, fmt.Errorf("%w: %s schema is not valid JSON", ErrInvalidTool, tool.Name)
 		}
-		tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+		tool.Schema = RawMessage(append([]byte(nil), tool.Schema...))
 	}
 	tool.Permission = strings.TrimSpace(tool.Permission)
 	return tool, nil
@@ -217,7 +215,7 @@ func (r *Registry) List() []Tool {
 	for _, entry := range r.entries {
 		tool := entry.tool
 		if len(tool.Schema) > 0 {
-			tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+			tool.Schema = RawMessage(append([]byte(nil), tool.Schema...))
 		}
 		out = append(out, tool)
 	}
@@ -250,7 +248,7 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	}
 	tool := entry.tool
 	if len(tool.Schema) > 0 {
-		tool.Schema = jsonx.RawMessage(append([]byte(nil), tool.Schema...))
+		tool.Schema = RawMessage(append([]byte(nil), tool.Schema...))
 	}
 	return tool, true
 }
@@ -259,7 +257,7 @@ func (r *Registry) Get(name string) (Tool, bool) {
 //
 // 权限检查发生在执行器之前：未通过时返回包装了 [ErrToolDenied] 的错误，
 // 执行器绝不会被调用。授权器为 nil 且工具声明了权限时一律拒绝。
-func (r *Registry) Execute(ctx context.Context, name string, args jsonx.RawMessage, authorizer Authorizer) (string, error) {
+func (r *Registry) Execute(ctx context.Context, name string, args RawMessage, authorizer Authorizer) (string, error) {
 	result, err := r.ExecuteResult(ctx, name, args, authorizer)
 	if err != nil {
 		return "", err
@@ -271,7 +269,7 @@ func (r *Registry) Execute(ctx context.Context, name string, args jsonx.RawMessa
 //
 // 权限检查、参数规范化与 panic 恢复语义与 Execute 一致；普通 ToolExecutor
 // 返回的文本被包装为 ToolResult{Content: text}。
-func (r *Registry) ExecuteResult(ctx context.Context, name string, args jsonx.RawMessage, authorizer Authorizer) (ToolResult, error) {
+func (r *Registry) ExecuteResult(ctx context.Context, name string, args RawMessage, authorizer Authorizer) (ToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
@@ -299,7 +297,7 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args jsonx.Ra
 // executeToolResult 把 executor 的 panic 转成普通错误，避免单个工具故障逃逸到
 // 引擎事件循环并中断整轮 AI 对话/审计；实现 ToolResultExecutor 的工具保留多模态
 // 结果分片，普通文本工具包装为 ToolResult{Content: text}。
-func executeToolResult(ctx context.Context, exec ToolExecutor, args jsonx.RawMessage) (out ToolResult, err error) {
+func executeToolResult(ctx context.Context, exec ToolExecutor, args RawMessage) (out ToolResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			out = ToolResult{}
@@ -320,15 +318,15 @@ func executeToolResult(ctx context.Context, exec ToolExecutor, args jsonx.RawMes
 	return ToolResult{Content: text}, nil
 }
 
-func normalizeToolArguments(raw jsonx.RawMessage) (jsonx.RawMessage, error) {
+func normalizeToolArguments(raw RawMessage) (RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return jsonx.RawMessage(`{}`), nil
+		return RawMessage(`{}`), nil
 	}
-	if !jsonx.RawMessage(trimmed).IsValid() || trimmed[0] != '{' {
+	if !RawMessage(trimmed).IsValid() || trimmed[0] != '{' {
 		return nil, fmt.Errorf("%w: arguments must be a JSON object", ErrInvalidArguments)
 	}
-	return jsonx.RawMessage(append([]byte(nil), trimmed...)), nil
+	return RawMessage(append([]byte(nil), trimmed...)), nil
 }
 
 // validToolName 允许模型函数名常见字符，避免 MCP/工具名把权限串或协议打乱。

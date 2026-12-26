@@ -57,16 +57,16 @@ func DefaultDLQOptions() DLQOptions {
 // Body 保存原始 Envelope JSON，便于 remilia-dlq 重新入队；BodyHash 用于
 // 校验记录完整性。Reason 只包含错误文本，不包含 secret 或响应正文。
 type DLQRecord struct {
-	Time         time.Time        `json:"time"`
-	Subscription string           `json:"subscription"`
-	DeliveryID   string           `json:"delivery_id"`
-	Type         Type             `json:"type"`
-	Kind         string           `json:"kind"`
-	Attempts     int              `json:"attempts"`
-	Status       int              `json:"status,omitempty"`
-	Reason       string           `json:"reason"`
-	BodyHash     string           `json:"body_hash"`
-	Body         jsonx.RawMessage `json:"body"`
+	Time         time.Time  `json:"time"`
+	Subscription string     `json:"subscription"`
+	DeliveryID   string     `json:"delivery_id"`
+	Type         Type       `json:"type"`
+	Kind         string     `json:"kind"`
+	Attempts     int        `json:"attempts"`
+	Status       int        `json:"status,omitempty"`
+	Reason       string     `json:"reason"`
+	BodyHash     string     `json:"body_hash"`
+	Body         RawMessage `json:"body"`
 }
 
 // DLQ 是每个订阅一个 JSONL 文件的死信存储。

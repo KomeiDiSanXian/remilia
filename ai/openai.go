@@ -421,9 +421,9 @@ type openAIResponseFormat struct {
 }
 
 type openAIJSONSchema struct {
-	Name   string           `json:"name"`
-	Schema jsonx.RawMessage `json:"schema"`
-	Strict bool             `json:"strict,omitempty"`
+	Name   string     `json:"name"`
+	Schema RawMessage `json:"schema"`
+	Strict bool       `json:"strict,omitempty"`
 }
 
 func toOpenAIResponseFormat(format *ResponseFormat) *openAIResponseFormat {
@@ -495,10 +495,10 @@ type openAITool struct {
 }
 
 type openAIFunction struct {
-	Name        string           `json:"name,omitempty"`
-	Description string           `json:"description,omitempty"`
-	Parameters  jsonx.RawMessage `json:"parameters,omitempty"`
-	Arguments   string           `json:"arguments,omitempty"`
+	Name        string     `json:"name,omitempty"`
+	Description string     `json:"description,omitempty"`
+	Parameters  RawMessage `json:"parameters,omitempty"`
+	Arguments   string     `json:"arguments,omitempty"`
 }
 
 type openAIToolCall struct {
@@ -672,7 +672,7 @@ func toOpenAITools(tools []Tool) []openAITool {
 	for _, tool := range tools {
 		params := tool.Schema
 		if len(params) == 0 || !params.IsValid() {
-			params = jsonx.RawMessage(`{"type":"object","properties":{}}`)
+			params = RawMessage(`{"type":"object","properties":{}}`)
 		}
 		out = append(out, openAITool{
 			Type: "function",
@@ -708,7 +708,7 @@ func toMessage(msg openAIMessage) Message {
 		out.ToolCalls = append(out.ToolCalls, ToolCall{
 			ID:        id,
 			Name:      call.Function.Name,
-			Arguments: normalizeArguments(jsonx.RawMessage(call.Function.Arguments)),
+			Arguments: normalizeArguments(RawMessage(call.Function.Arguments)),
 		})
 	}
 	return out
@@ -735,12 +735,12 @@ func sortedToolCalls(calls map[int]ToolCall) []ToolCall {
 	return out
 }
 
-func normalizeArguments(raw jsonx.RawMessage) jsonx.RawMessage {
+func normalizeArguments(raw RawMessage) RawMessage {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || !jsonx.RawMessage(trimmed).IsValid() {
-		return jsonx.RawMessage(`{}`)
+	if len(trimmed) == 0 || !RawMessage(trimmed).IsValid() {
+		return RawMessage(`{}`)
 	}
-	return jsonx.RawMessage(append([]byte(nil), trimmed...))
+	return RawMessage(append([]byte(nil), trimmed...))
 }
 
 func providerHTTPErrorWithNow(provider string, resp *http.Response, req Request, apiKey string, now func() time.Time) error {

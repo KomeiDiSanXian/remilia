@@ -289,8 +289,8 @@ func (c *MCPClient) Resources(ctx context.Context) ([]MCPResource, error) {
 			return nil, err
 		}
 		var result struct {
-			Resources  []MCPResource    `json:"resources"`
-			NextCursor jsonx.RawMessage `json:"nextCursor,omitempty"`
+			Resources  []MCPResource `json:"resources"`
+			NextCursor RawMessage    `json:"nextCursor,omitempty"`
 		}
 		if err := jsonx.Unmarshal(raw, &result); err != nil {
 			return nil, c.wrapCallError(ctx, "resources/list", fmt.Errorf("%w: decode: %w", ErrMCPProtocol, err))
@@ -389,7 +389,7 @@ func (c *MCPClient) ResourceTemplates(ctx context.Context) ([]MCPResourceTemplat
 		}
 		var result struct {
 			ResourceTemplates []MCPResourceTemplate `json:"resourceTemplates"`
-			NextCursor        jsonx.RawMessage      `json:"nextCursor,omitempty"`
+			NextCursor        RawMessage            `json:"nextCursor,omitempty"`
 		}
 		if err := jsonx.Unmarshal(raw, &result); err != nil {
 			return nil, c.wrapCallError(ctx, "resources/templates/list", fmt.Errorf("%w: decode: %w", ErrMCPProtocol, err))
@@ -547,8 +547,8 @@ func (c *MCPClient) Prompts(ctx context.Context) ([]MCPPrompt, error) {
 			return nil, err
 		}
 		var result struct {
-			Prompts    []MCPPrompt      `json:"prompts"`
-			NextCursor jsonx.RawMessage `json:"nextCursor,omitempty"`
+			Prompts    []MCPPrompt `json:"prompts"`
+			NextCursor RawMessage  `json:"nextCursor,omitempty"`
 		}
 		if err := jsonx.Unmarshal(raw, &result); err != nil {
 			return nil, c.wrapCallError(ctx, "prompts/list", fmt.Errorf("%w: decode: %w", ErrMCPProtocol, err))

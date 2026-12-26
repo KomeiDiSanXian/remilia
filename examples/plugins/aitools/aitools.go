@@ -8,6 +8,7 @@ package aitools
 
 import (
 	"context"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"strings"
 
@@ -15,7 +16,6 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/command"
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
-	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
@@ -45,7 +45,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if err := pctx.AITools.Register(coreai.Tool{
 		Name:        "lookup",
 		Description: "示例插件工具：按关键词返回本地演示结果（无网络请求）",
-		Schema: jsonx.RawMessage(`{
+		Schema: coreai.RawMessage(`{
 			"type":"object",
 			"properties":{
 				"query":{"type":"string","description":"关键词"},
@@ -55,7 +55,7 @@ func setup(pctx *plugin.Context) (any, error) {
 			"additionalProperties":false
 		}`),
 		Permission: "ai.tool.example.lookup",
-	}, coreai.ToolExecutorFunc(func(ctx context.Context, raw jsonx.RawMessage) (string, error) {
+	}, coreai.ToolExecutorFunc(func(ctx context.Context, raw coreai.RawMessage) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
@@ -63,7 +63,7 @@ func setup(pctx *plugin.Context) (any, error) {
 			Query string `json:"query"`
 			Limit int    `json:"limit"`
 		}
-		if err := jsonx.Unmarshal(raw, &args); err != nil {
+		if err := jsonv2.Unmarshal(raw, &args); err != nil {
 			return "", fmt.Errorf("aitools: invalid lookup arguments")
 		}
 		query := strings.TrimSpace(args.Query)

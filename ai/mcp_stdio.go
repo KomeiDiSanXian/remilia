@@ -432,7 +432,7 @@ func (t *stdioTransport) enqueue(ctx context.Context, payload []byte) error {
 	}
 }
 
-func (t *stdioTransport) RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (jsonx.RawMessage, error) {
+func (t *stdioTransport) RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (RawMessage, error) {
 	var pendingCh chan mcpAsyncResult
 	if wantResponse {
 		pendingCh = make(chan mcpAsyncResult, 1)

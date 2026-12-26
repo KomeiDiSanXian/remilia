@@ -47,7 +47,7 @@ type Context struct {
 	I18n *i18n.Bundle
 	// Logs 是进程内日志环形缓冲（只读）。账号 Host 拿到的是仅包含本账号条目的
 	// 有界视图，node/cluster Host 看到进程级缓冲（#563）。
-	Logs *logbuf.Buffer
+	Logs LogBuffer
 	// Audit 写入结构化审计记录；未启用 auditlog 时是安全的空操作。
 	Audit func(AuditRecord)
 	// PluginNames 返回当前 Host 已启动插件名（排序，实时）。
@@ -120,7 +120,7 @@ type HostConfig struct {
 	// I18n 是账号级 locale bundle（只读）。
 	I18n *i18n.Bundle
 	// Logs 是进程内日志环形缓冲（只读）；账号 Host 注入按账号隔离的视图（#563）。
-	Logs *logbuf.Buffer
+	Logs LogBuffer
 	// Config 是 per-plugin 配置（plugins.<name>）。
 	//
 	// 配置层的保留键 "enabled"（用于显式停用插件）不受 ConfigSchema 的未知键
@@ -1358,12 +1358,17 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		aiToolsReg = &AIToolRegistrar{session: session}
 	}
 	logs := h.cfg.Logs
-	if logs != nil && h.cfg.Scope == ScopeAccount {
-		accountKey := ""
-		if h.cfg.Account != nil {
-			accountKey = h.cfg.Account.Key()
+	if buf, ok := logs.(*logbuf.Buffer); ok {
+		if buf == nil {
+			logs = nil
+		} else if h.cfg.Scope == ScopeAccount {
+			// 官方实现支持按账号切分视图；外部自定义 LogBuffer 保持其提供的视图。
+			accountKey := ""
+			if h.cfg.Account != nil {
+				accountKey = h.cfg.Account.Key()
+			}
+			logs = buf.AccountView(accountKey)
 		}
-		logs = logs.AccountView(accountKey)
 	}
 	pluginSchema := []ConfigField(nil)
 	if h.cfg.Registry != nil {

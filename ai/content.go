@@ -135,23 +135,23 @@ func (p *ContentPart) UnmarshalJSON(raw []byte) error {
 		return ErrInvalidContent
 	}
 	var wire struct {
-		Type      ContentPartType  `json:"type"`
-		Text      string           `json:"text,omitempty"`
-		URL       string           `json:"url,omitempty"`
-		MediaHash string           `json:"media_hash,omitempty"`
-		MIME      string           `json:"mime,omitempty"`
-		Name      string           `json:"name,omitempty"`
-		Size      int64            `json:"size,omitempty"`
-		Data      jsonx.RawMessage `json:"data,omitempty"`
-		Base64    jsonx.RawMessage `json:"base64,omitempty"`
-		Bytes     jsonx.RawMessage `json:"bytes,omitempty"`
+		Type      ContentPartType `json:"type"`
+		Text      string          `json:"text,omitempty"`
+		URL       string          `json:"url,omitempty"`
+		MediaHash string          `json:"media_hash,omitempty"`
+		MIME      string          `json:"mime,omitempty"`
+		Name      string          `json:"name,omitempty"`
+		Size      int64           `json:"size,omitempty"`
+		Data      RawMessage      `json:"data,omitempty"`
+		Base64    RawMessage      `json:"base64,omitempty"`
+		Bytes     RawMessage      `json:"bytes,omitempty"`
 	}
 	if err := jsonx.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
 	for _, field := range []struct {
 		name  string
-		value jsonx.RawMessage
+		value RawMessage
 	}{
 		{name: "data", value: wire.Data},
 		{name: "base64", value: wire.Base64},

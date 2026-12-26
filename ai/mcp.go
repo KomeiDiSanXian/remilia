@@ -89,14 +89,14 @@ type MCPReconnectConfig struct {
 }
 
 // MCPNotificationHandler 接收服务器发来的 JSON-RPC 通知（无 id 消息）。
-type MCPNotificationHandler func(method string, params jsonx.RawMessage)
+type MCPNotificationHandler func(method string, params RawMessage)
 
 // mcpTransport 是 MCP JSON-RPC 传输实现契约。
 type mcpTransport interface {
 	// Start 建立持久连接/子进程（Streamable HTTP 为空操作）。
 	Start(ctx context.Context, c *MCPClient) error
 	// RoundTrip 发送一条 JSON-RPC 请求或通知，并按需等待 id 匹配的响应。
-	RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (jsonx.RawMessage, error)
+	RoundTrip(ctx context.Context, req rpcRequest, payload []byte, wantResponse bool) (RawMessage, error)
 	// Close 释放传输资源并等待后台 goroutine/子进程退出（幂等）。
 	Close() error
 }
@@ -598,8 +598,8 @@ func (c *MCPClient) protocolVersionSnapshot() string {
 
 // InitializeResult 是 initialize 响应的必要字段。
 type InitializeResult struct {
-	ProtocolVersion string           `json:"protocolVersion"`
-	Capabilities    jsonx.RawMessage `json:"capabilities,omitempty"`
+	ProtocolVersion string     `json:"protocolVersion"`
+	Capabilities    RawMessage `json:"capabilities,omitempty"`
 	ServerInfo      struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
@@ -676,7 +676,7 @@ func (c *MCPClient) hasNotificationHandler() bool {
 	return c.notification != nil || c.toolsChanged != nil || c.resourcesChanged != nil || c.promptsChanged != nil
 }
 
-func (c *MCPClient) dispatchNotification(method string, params jsonx.RawMessage) {
+func (c *MCPClient) dispatchNotification(method string, params RawMessage) {
 	if method == "" {
 		return
 	}
@@ -1127,12 +1127,12 @@ func (c *MCPClient) sanitizeMCPError(e *MCPError) *MCPError {
 	out := *e
 	out.Message = c.redactor.redact(out.Message)
 	if len(out.Data) > 0 {
-		out.Data = jsonx.RawMessage(c.redactor.redact(string(out.Data)))
+		out.Data = RawMessage(c.redactor.redact(string(out.Data)))
 	}
 	return &out
 }
 
-func (c *MCPClient) doTimedCall(ctx context.Context, transport mcpTransport, method string, params any, wantResponse bool) (jsonx.RawMessage, error) {
+func (c *MCPClient) doTimedCall(ctx context.Context, transport mcpTransport, method string, params any, wantResponse bool) (RawMessage, error) {
 	if transport == nil {
 		return nil, c.wrapCallError(ctx, method, ErrMCPNotInitialized)
 	}
@@ -1193,7 +1193,7 @@ func (c *MCPClient) bindLifecycleCancel(ctx context.Context, cancel context.Canc
 }
 
 // call 发送一次带 id 的 JSON-RPC 请求，并按配置在可重试错误上重连重试。
-func (c *MCPClient) call(ctx context.Context, method string, params any) (jsonx.RawMessage, error) {
+func (c *MCPClient) call(ctx context.Context, method string, params any) (RawMessage, error) {
 	if c == nil {
 		return nil, errors.New("ai: mcp client is nil")
 	}
@@ -1372,9 +1372,9 @@ func (c *MCPClient) handleTransportClosed(gen uint64, _ error) {
 
 // MCPTool 是 tools/list 返回的工具定义。
 type MCPTool struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description,omitempty"`
-	InputSchema jsonx.RawMessage `json:"inputSchema,omitempty"`
+	Name        string     `json:"name"`
+	Description string     `json:"description,omitempty"`
+	InputSchema RawMessage `json:"inputSchema,omitempty"`
 }
 
 // Tools 调用 tools/list 并跟随 nextCursor 分页直到完成，返回按名称排序、
@@ -1408,8 +1408,8 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, error) {
 			return nil, err
 		}
 		var result struct {
-			Tools      []MCPTool        `json:"tools"`
-			NextCursor jsonx.RawMessage `json:"nextCursor,omitempty"`
+			Tools      []MCPTool  `json:"tools"`
+			NextCursor RawMessage `json:"nextCursor,omitempty"`
 		}
 		if err := jsonx.Unmarshal(raw, &result); err != nil {
 			return nil, fmt.Errorf("ai: mcp %s tools/list: %w: decode: %w", c.name, ErrMCPProtocol, err)
@@ -1427,9 +1427,9 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, error) {
 			}
 			if len(tool.InputSchema) > 0 {
 				if !tool.InputSchema.IsValid() || !isJSONObject(tool.InputSchema) {
-					tool.InputSchema = jsonx.RawMessage(`{"type":"object"}`)
+					tool.InputSchema = RawMessage(`{"type":"object"}`)
 				} else {
-					tool.InputSchema = jsonx.RawMessage(append([]byte(nil), tool.InputSchema...))
+					tool.InputSchema = RawMessage(append([]byte(nil), tool.InputSchema...))
 				}
 			}
 			collected = append(collected, tool)
@@ -1446,7 +1446,7 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, error) {
 	return nil, fmt.Errorf("ai: mcp %s tools/list: %w: %w: page count exceeds %d", c.name, ErrMCPProtocol, ErrMCPLimit, limits.maxToolPages)
 }
 
-func parseMCPCursor(raw jsonx.RawMessage) (string, error) {
+func parseMCPCursor(raw RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", nil
@@ -1464,7 +1464,7 @@ func parseMCPCursor(raw jsonx.RawMessage) (string, error) {
 	return cursor, nil
 }
 
-func isJSONObject(raw jsonx.RawMessage) bool {
+func isJSONObject(raw RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && trimmed[0] == '{'
 }
@@ -1536,7 +1536,7 @@ func sanitizeToolName(value string) string {
 func (t MCPTool) AsTool(server string) Tool {
 	schema := t.InputSchema
 	if len(schema) == 0 || !schema.IsValid() || !isJSONObject(schema) {
-		schema = jsonx.RawMessage(`{"type":"object","properties":{}}`)
+		schema = RawMessage(`{"type":"object","properties":{}}`)
 	}
 	return Tool{
 		Name:        MCPToolName(server, t.Name),
@@ -1556,7 +1556,7 @@ type mcpToolExecutor struct {
 	name   string
 }
 
-func (e mcpToolExecutor) Execute(ctx context.Context, args jsonx.RawMessage) (string, error) {
+func (e mcpToolExecutor) Execute(ctx context.Context, args RawMessage) (string, error) {
 	return e.client.CallTool(ctx, e.name, args)
 }
 
@@ -1569,7 +1569,7 @@ type MCPContent struct {
 }
 
 // CallTool 调用一个远程工具，返回文本化结果。
-func (c *MCPClient) CallTool(ctx context.Context, name string, args jsonx.RawMessage) (string, error) {
+func (c *MCPClient) CallTool(ctx context.Context, name string, args RawMessage) (string, error) {
 	if c == nil {
 		return "", errors.New("ai: mcp client is nil")
 	}
@@ -1588,8 +1588,8 @@ func (c *MCPClient) CallTool(ctx context.Context, name string, args jsonx.RawMes
 		return "", err
 	}
 	params := struct {
-		Name      string           `json:"name"`
-		Arguments jsonx.RawMessage `json:"arguments"`
+		Name      string     `json:"name"`
+		Arguments RawMessage `json:"arguments"`
 	}{Name: name, Arguments: normalized}
 	raw, err := c.call(ctx, "tools/call", params)
 	if err != nil {
@@ -1655,20 +1655,20 @@ type rpcRequest struct {
 }
 
 type rpcResponse struct {
-	JSONRPC string           `json:"jsonrpc,omitempty"`
-	ID      int64            `json:"id,omitzero"`
-	Method  string           `json:"method,omitempty"`
-	Params  jsonx.RawMessage `json:"params,omitempty"`
-	Result  jsonx.RawMessage `json:"result,omitempty"`
-	Error   *MCPError        `json:"error,omitempty"`
+	JSONRPC string     `json:"jsonrpc,omitempty"`
+	ID      int64      `json:"id,omitzero"`
+	Method  string     `json:"method,omitempty"`
+	Params  RawMessage `json:"params,omitempty"`
+	Result  RawMessage `json:"result,omitempty"`
+	Error   *MCPError  `json:"error,omitempty"`
 }
 
 // MCPError 是 JSON-RPC error 或 HTTP 错误的可读表示。
 type MCPError struct {
-	Code    int              `json:"code,omitempty"`
-	Message string           `json:"message,omitempty"`
-	Data    jsonx.RawMessage `json:"data,omitempty"`
-	Status  int              `json:"-"`
+	Code    int        `json:"code,omitempty"`
+	Message string     `json:"message,omitempty"`
+	Data    RawMessage `json:"data,omitempty"`
+	Status  int        `json:"-"`
 }
 
 func (e *MCPError) Error() string {
@@ -1702,9 +1702,9 @@ func readLimited(r io.Reader, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-func resultOrNull(raw jsonx.RawMessage) jsonx.RawMessage {
+func resultOrNull(raw RawMessage) RawMessage {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return jsonx.RawMessage("null")
+		return RawMessage("null")
 	}
 	return raw
 }
