@@ -54,7 +54,7 @@ func parseRedisURL784(t *testing.T, raw string) (addr, username, password string
 func parseEtcdEndpoints784(t *testing.T, raw string) []string {
 	t.Helper()
 	var endpoints []string
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
