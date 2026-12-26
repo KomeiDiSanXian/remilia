@@ -23,6 +23,8 @@ func repoRoot(t *testing.T) string {
 	return root
 }
 
+// 回归 #743：scaffold 生成的 SDK 模块版本必须与 version.json framework 一致，
+// 防止再次固定到不存在的预发布版本号导致外部插件构建失败。
 func TestSDKModuleVersionMatchesVersionJSON(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(repoRoot(t), "version.json"))
 	if err != nil {
