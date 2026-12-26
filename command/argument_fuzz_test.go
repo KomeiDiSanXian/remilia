@@ -124,6 +124,8 @@ func FuzzCommandDefinitionBind(f *testing.F) {
 		[]byte(`{"definition":{"name":"flt","arguments":[{"name":"f","type":"float","required":true,"min":0,"max":1}]},"invocation":{"name":"flt","args":["NaN"]}}`),
 		[]byte(`{"definition":{"name":"flt","arguments":[{"name":"f","type":"float","required":true,"min":0,"max":1}]},"invocation":{"name":"flt","args":["Inf"]}}`),
 		[]byte(`{"definition":{"name":"flt","arguments":[{"name":"f","type":"float","required":true,"min":0,"max":1}]},"invocation":{"name":"flt","args":["0.5"]}}`),
+		// 回归 #722：省略缺省可选参数时不得绕过 min/max 校验。
+		[]byte(`{"definition":{"name":"opt","arguments":[{"name":"x","min":1}]},"invocation":{"name":"opt"}}`),
 		[]byte(`{`),
 		[]byte(`null`),
 	} {

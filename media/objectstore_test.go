@@ -868,11 +868,17 @@ func TestObjectStoreCancellationFaultRecoveryAndLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("put cancellation aborts and leaves no object", func(t *testing.T) {
+	t.Run("put cancellation returns promptly and late completion stays consistent", func(t *testing.T) {
+		// 回归 #726：取消时已被服务端接受的 PUT 仍可能在释放后完成，断言不能与
+		// fake S3 handler 的完成时序竞争；验证本地缓存未提前发布且晚完成对象保持一致。
 		f := newFakeS3(t, "media-bucket")
 		cache := newObjectTestCache(t, f, "cancel", func(c *Config) { c.ObjectStoreConfig.MaxRetries = 0 })
 		started := make(chan struct{})
 		release := make(chan struct{})
+		stored := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseNow()
 		var once sync.Once
 		f.setBeforeStorePut(func(key string) int {
 			if strings.Contains(key, "/records/") {
@@ -883,6 +889,9 @@ func TestObjectStoreCancellationFaultRecoveryAndLifecycle(t *testing.T) {
 			}
 			return 0
 		})
+		f.mu.Lock()
+		f.afterStorePut = func(string) { close(stored) }
+		f.mu.Unlock()
 		reqCtx, cancel := context.WithCancel(ctx)
 		result := make(chan error, 1)
 		data := []byte("cancel object put")
@@ -894,16 +903,24 @@ func TestObjectStoreCancellationFaultRecoveryAndLifecycle(t *testing.T) {
 		cancel()
 		select {
 		case err := <-result:
-			close(release)
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancelled Put = %v, want context.Canceled", err)
 			}
 		case <-time.After(5 * time.Second):
-			close(release)
 			t.Fatal("cancelled Put did not return promptly")
 		}
-		if _, ok := f.rawObject(recordFullKey("cancel", HashBytes(data))); ok {
-			t.Fatal("cancelled Put left visible object")
+		if stats := cache.Stats(); stats.Entries != 0 || stats.BackendErrors != 0 {
+			t.Fatalf("cancelled Put published local state before backend completion: %+v", stats)
+		}
+		releaseNow()
+		select {
+		case <-stored:
+		case <-time.After(5 * time.Second):
+			t.Fatal("accepted PUT did not finish after release")
+		}
+		got, err := cache.Store.Get(ctx, Ref{Hash: HashBytes(data)})
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("late completed object = %q, %v; want intact payload", got, err)
 		}
 	})
 
