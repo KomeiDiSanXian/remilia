@@ -36,7 +36,7 @@
 - AI 原语：`ai`（`Tool`、`RawMessage`、`ToolExecutorFunc`、`Registry`、`Provider`、`MCPClient`、`KnowledgeBase`）。
 - 工作流表达式/规则（实验性）：`workflow` 当前为 **Experimental API**。
 
-插件不需要、也不应导入 `internal/*`、`cmd/*`、`builtin/*`、具体后端实现（如 `state/sqlitestore`、`spool/wal`、`effect/fileoutbox`）来完成上述能力——这些由账号 Host 通过 `plugin.Context`/`plugin.Context.Services` 注入，或通过配置装配。
+插件不需要、也不应导入 `internal/*`、`cmd/*`、`builtin/*`、具体后端实现（如 `state/sqlitestore`、`spool/wal`、`effect/fileoutbox`）来完成上述能力——这些由账号 Host 通过 `plugin.Context`/`plugin.Context.Services` 注入，或通过配置装配。Runtime / AccountManager / AccountRuntime 的职责边界与已批准窄依赖见 [v2 架构总览 §1.2](architecture.md)。
 
 ## 3. 包稳定性清单
 

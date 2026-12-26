@@ -98,22 +98,112 @@ func TestManifestAndToolingPackagesStayLightweight627(t *testing.T) {
 	}
 }
 
-// TestRuntimeImportsAreNarrow626627 验证 runtime 不依赖 plugin 包或具体 spool
-// 后端，spool 配额分类由 runtime 自有端口/后端中立哨兵完成。
-func TestRuntimeImportsAreNarrow626627(t *testing.T) {
+// runtimeImportViolations 返回 runtime 导入列表中违反窄端口/层边界契约的包
+// （#626/#627/#778）。允许根抽象（spool/effect/state/lease/media/connector 等），
+// 禁止具体后端实现、plugin 及上层编排/控制面包。
+func runtimeImportViolations(imports []string) []string {
+	forbiddenPrefixes := []string{
+		modulePath + "/plugin",
+		modulePath + "/effect/fileoutbox",
+		modulePath + "/effect/redisoutbox",
+		modulePath + "/spool/wal",
+		modulePath + "/spool/redisstream",
+		modulePath + "/state/filestore",
+		modulePath + "/state/sqlitestore",
+		modulePath + "/state/redisstore",
+		modulePath + "/state/encrypted",
+		modulePath + "/lease/filelease",
+		modulePath + "/lease/etcdlease",
+		modulePath + "/lease/k8slease",
+		modulePath + "/lease/redislease",
+		modulePath + "/media/cache",
+		modulePath + "/connector/",
+		modulePath + "/internal/app",
+		modulePath + "/control",
+		modulePath + "/doctor",
+		modulePath + "/builtin",
+		modulePath + "/cmd",
+		modulePath + "/tools",
+	}
+	var violations []string
+	for _, imp := range imports {
+		for _, prefix := range forbiddenPrefixes {
+			matched := imp == prefix || strings.HasPrefix(imp, prefix+"/")
+			if strings.HasSuffix(prefix, "/") {
+				matched = strings.HasPrefix(imp, prefix)
+			}
+			if matched {
+				violations = append(violations, imp)
+				break
+			}
+		}
+	}
+	return violations
+}
+
+// TestRuntimeImportsAreNarrow626627778 验证 runtime 不依赖 plugin 包或具体
+// spool/effect/state/lease 后端与上层编排包（#626/#627/#778）；spool 配额分类与
+// 媒体预处理通过 runtime 自有端口/后端中立哨兵完成。
+func TestRuntimeImportsAreNarrow626627778(t *testing.T) {
 	imports := packageImports(t)
 	runtimeImports := imports[modulePath+"/runtime"]
 	if len(runtimeImports) == 0 {
 		t.Fatalf("runtime imports not found")
 	}
-	forbidden := map[string]bool{
-		modulePath + "/plugin":            true,
-		modulePath + "/spool/wal":         true,
-		modulePath + "/spool/redisstream": true,
+	if violations := runtimeImportViolations(runtimeImports); len(violations) > 0 {
+		t.Errorf("runtime imports violate boundary contract (#778): %v", violations)
 	}
-	for _, imp := range runtimeImports {
-		if forbidden[imp] {
-			t.Errorf("runtime must not import %s", imp)
+}
+
+// TestRuntimeImportGuard778 用 synthetic 导入证明边界守卫会拒绝新增的具体
+// 后端与上层编排依赖，而不是只对当前依赖集碰巧通过（#778）。
+func TestRuntimeImportGuard778(t *testing.T) {
+	allowed := []string{
+		modulePath + "/clock",
+		modulePath + "/connector",
+		modulePath + "/effect",
+		modulePath + "/engine",
+		modulePath + "/event",
+		modulePath + "/identity",
+		modulePath + "/lease",
+		modulePath + "/media",
+		modulePath + "/observability",
+		modulePath + "/qos",
+		modulePath + "/scheduler",
+		modulePath + "/spool",
+		modulePath + "/state",
+		modulePath + "/transport",
+	}
+	if violations := runtimeImportViolations(allowed); len(violations) != 0 {
+		t.Fatalf("allowed narrow imports rejected: %v", violations)
+	}
+	forbidden := []string{
+		modulePath + "/plugin",
+		modulePath + "/plugin/wasm",
+		modulePath + "/effect/fileoutbox",
+		modulePath + "/effect/redisoutbox",
+		modulePath + "/spool/wal",
+		modulePath + "/spool/redisstream",
+		modulePath + "/state/filestore",
+		modulePath + "/state/sqlitestore",
+		modulePath + "/state/redisstore",
+		modulePath + "/state/encrypted",
+		modulePath + "/lease/filelease",
+		modulePath + "/lease/etcdlease",
+		modulePath + "/lease/k8slease",
+		modulePath + "/lease/redislease",
+		modulePath + "/media/cache",
+		modulePath + "/connector/webhook",
+		modulePath + "/internal/app",
+		modulePath + "/control",
+		modulePath + "/doctor",
+		modulePath + "/builtin/ai",
+		modulePath + "/cmd/remilia",
+		modulePath + "/tools/pluginlint",
+	}
+	for _, imp := range forbidden {
+		if got := runtimeImportViolations([]string{imp}); len(got) != 1 || got[0] != imp {
+			t.Errorf("runtimeImportViolations([%q]) = %v, want [%q]", imp, got, imp)
 		}
 	}
 }

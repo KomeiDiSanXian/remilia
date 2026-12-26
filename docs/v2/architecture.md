@@ -45,11 +45,47 @@ v2 的目标是「多账号 × 多实例」：每个账号有独立的运行时�
 ## 1.1 依赖方向与架构约束（#626/#627）
 
 - **leaf 核心**：`delivery`（投递 wire）、`event`、`identity`、`plugin/core`、`plugin/trust` 不依赖上层运行时/插件宿主。`plugin/pkgmgr`、`plugin/scaffold`、`tools/pluginlint` 只依赖 `plugin/core`/`plugin/trust` 等轻量包，不得传递依赖 `engine`/`fsm`/`scheduler`/`ai`/`state`/`lease`。
-- **runtime 窄端口**：`runtime` 不导入 `plugin`（依赖快照为自有 `runtime.DependencyStatus`，由 `internal/app` 投影）或具体 `spool/wal`/`spool/redisstream`（配额分类通过 `Config.QuotaClassifier` 默认 `spool.IsQuotaExceeded`；媒体预处理通过 `Config.MediaPreparer` 注入）。drain 状态唯一所有者是 `Runtime.drainState`，对外只读不可变 `DrainSnapshot`；`AccountManager` 不保存第二份 drain phase/时间/错误。
+- **runtime 窄端口（#778 扩展守卫）**：`runtime` 不导入 `plugin`/`plugin/...`、具体后端（`effect/fileoutbox`、`effect/redisoutbox`、`spool/wal`、`spool/redisstream`、`state/filestore`、`state/sqlitestore`、`state/redisstore`、`state/encrypted`、`lease/filelease`、`lease/etcdlease`、`lease/k8slease`、`lease/redislease`、`media/cache`、`connector/...` 子包）或上层编排包（`internal/app`、`control`、`doctor`、`builtin/...`、`cmd/...`、`tools/...`）；依赖快照为自有 `runtime.DependencyStatus`，配额分类通过 `Config.QuotaClassifier` 默认 `spool.IsQuotaExceeded`；媒体预处理通过 `Config.MediaPreparer` 注入。`internal/archtest` 的 `runtimeImportViolations` 同时被实际依赖检查与 synthetic 守卫测试覆盖。drain 状态唯一所有者是 `Runtime.drainState`，对外只读不可变 `DrainSnapshot`；`AccountManager` 不保存第二份 drain phase/时间/错误。
 - **组级无环**：`media` 只依赖 `transport`，transport 适配器通过 `transport.MediaUploadCache` 注入上传缓存（不再导入 concrete `media`）；`spool` 只依赖 `delivery` 与 `transport` 无关的语义类型（不再导入 `transport`），transport 适配器可依赖 `spool`；`qos.GuardedSpool` 直接使用 `delivery` 中立 wire 类型（`transport` 通过类型别名保持 API 兼容），使 `qos` 不依赖 `transport`，解除历史上的 `effect -> qos -> transport -> effect` 三组循环（#675）；`secret/backup` 不再导入 `state`，state 快照/恢复能力迁到 `backup` 包（`SnapshotState`/`RestoreState`）。
 - **自动检查**：`internal/archtest` 在常规 `go test ./...` 中执行 `go list` 依赖检查，复用 `internal/archlint` 的全模块顶层包组图与任意长度 SCC 检测，与 `tools/archlint` 使用同一套分组/循环策略（不会分歧）；任何新增禁止边或顶层包组循环都会失败；`make test` / `make arch` / CI 自动覆盖。
 - **node/cluster 状态归属**：账号状态前缀为 `<tenant>/<platform>/<account>/`；node 插件状态使用 `@node/<node-id>/`，cluster 插件状态使用 `@cluster/`（共享 state 后端），由 `cmd/remilia` 打开并校验。存在 node/cluster 插件时 `state.backend=memory` 或缺少 `state.dir` 的 file/sqlite 配置被 `--check`/启动/doctor 拒绝；cluster Host 的 durable scheduler 绑定 `plugin.LeaderFence`（leader lease epoch），失租即 fencing。node/cluster 状态不在账号备份范围内，`remilia backup create` 在 manifest excluded 中显式报告。`node.id` 在配置校验阶段严格校验（#700）：合法 ID 逐字映射 `@node/<node.id>`（安全 ID `node-a`/`node-1`/UUID 布局不变），非法/空/碰撞风险 ID 在打开状态前拒绝；省略 `node.id` 使用保留的确定性 `_auto-<主机名 hex>`，显式配置不可占用该前缀。
 - **插件 AI 工具目录**：node/cluster Host 共享一个 `ai.ToolHub`，账号 Host 通过 `HostConfig.AIToolCatalogs` 聚合父目录并保持本地工具隔离；冲突确定性拒绝，生命周期移除仅清理本 owner（#631）。
+
+## 1.2 Runtime / AccountManager / AccountRuntime 职责边界（#778 审计）
+
+本节是 v2 发布前的职责边界审计结论；`internal/archtest` 的 `runtimeImportViolations` 守卫实际检查依赖，避免文档与代码漂移。
+
+| 能力 | 所有者 | Runtime 的职责 | 不负责方 / 协作方式 |
+|---|---|---|---|
+| 单账号运行实例 / 生命周期 | `runtime.Runtime`（AccountRuntime） | 独立 `Prepare → Start → Drain → Stop`；ingress/dispatch/chat/emit/commit/outbox 协作；持有 `LeaseFence` 视图 | `AccountManager` 不直接操作 spool/outbox/plugin host 内部；通过 `Prepare/Start/Drain/Stop` 驱动 Runtime |
+| 账号注册、期望集合、接管编排 | `runtime.AccountManager` | 由 `NewRuntime` 工厂创建 Runtime；Manager 调 `Prepare/Start` 并传入 lease owner/epoch | Manager 拥有 `entries`/`prepared`/`drained`/placement/drain 结果快照；不实现 handler/事件处理/消息发送/状态存储 |
+| 租约与 fencing | `lease.Assigner/Lease` + `runtime.LeaseFence` | 拿 lease 后 Activate；失租/self-fence 立即撤销 effects/state 写权限 | Manager 负责 Acquire/Renew/Release 与失败 self-fence；Runtime 不直接调用 lease backend 包 |
+| 事件持久化与消费进度 | `spool.Spool`（WAL/Redis 等由 `internal/app` 注入） | 通过窄接口 Append/Replay/Commit/Stats 使用；不导入具体后端 | `internal/app` 负责选择/构建/包装（Quota/DrainGate）；`runtime` 禁止导入 `spool/wal`/`spool/redisstream` |
+| 副作用持久化/发送/重试 | `effect.Outbox`（file/Redis 由 `internal/app` 注入） | `Emit` 选择 `Outbox.Enqueue` 或 `Outbox == nil` 时 `Codec.Encode + Sink.Send` 退化路径；维护 effectsReady/所有权门禁 | Outbox 实现负责持久化/重试/去重/DLQ；Runtime 不导入 `effect/fileoutbox`/`effect/redisoutbox` |
+| 传输适配器 | `transport.Source/Codec/Sink` 接口 | 连接/读取/ACK/Cursor、Codec 编解码、Sink 发送或注入 Outbox send 链 | 具体平台适配器由 `internal/app` 构建；Runtime 只依赖 `transport` 抽象 |
+| 状态与去重 | `state.Store` / `state.DedupStore` / `effect.SentStore` | 通过 `state.Scoped`/`state.Fenced` 注入的窄接口使用；Dedup claim 通过 `Config.Dedup` | 具体后端（file/sqlite/Redis/encrypted）由 `internal/app` 构建；Runtime 不导入具体 state 后端 |
+| 插件加载/实例/生命周期 | `plugin.Host`（由 `internal/app` 创建） | 通过 `runtime.Lifecycle` 窄接口 `Prepare/Activate/Stop` 与可选 `PluginConfigReloader`/`SchedulerJobsReloader` 协作；不导入 `plugin` 包 | 插件权限/依赖/Setup/Reload 由 `plugin.Host` 管理；Runtime 只提供单账号运行上下文 |
+| 定时任务与持久化作业 | `scheduler` / `job`（经 `plugin.Host` 或外部注入） | 通过 `Lifecycle`/`SchedulerJobsReloader` 与 `LeaseFence`（`scheduler.Ownership`）协作 | 调度/恢复/claim/CAS 由 scheduler/job 实现；Runtime 不持有定时器或作业存储 |
+| 控制面/运维观察 | `control` / `doctor` / `cmd/remilia` | 通过 `AccountManager`/`Runtime` 的只读快照（`Status`/`DrainSnapshot`/`Health`/`Stats`）与 admin 回调观察 | Runtime 不导入 `control`/`doctor`/`cmd`；编排与 HTTP/RBAC 不在 Runtime |
+
+审计问题结论：
+
+1. **Runtime 是否直接持有所有具体基础设施实现？** 否。`runtime.Config` 通过 `spool.Spool`、`effect.Outbox`、`transport.Source/Codec/Sink`、`state.DedupStore`、`effect.SentStore`/`Media`、`Lifecycle` 等接口/窄端口协作；`qos.Limiter`/`LeaseFence`/`clock.Source` 是共享策略/原语值，不是后端实现。具体 WAL/Redis/File/SQLite/Plugin Host 由 `internal/app` 构建注入；`archtest` 禁止 `runtime` 导入对应具体后端子包与 `plugin`。
+2. **AccountManager 是否同时负责资源创建、运行协调和业务状态？** Manager 只负责账号期望集合、lease acquire/renew/release、placement 过滤、drain/takeover 编排、runtime 工厂调用与 status 快照聚合；不持有事件、spool 记录、outbox 效果、插件实例或业务状态；`Runtime.drainState` 是唯一 drain 状态所有者，Manager 只保存结果快照用于 admin/metrics。
+3. **AccountRuntime 是否能独立管理自身生命周期？** 能。`runtime.New(Config{...})` 可直接使用，不依赖 `AccountManager`；`Prepare`（singleflight、无 IO 副作用）、`Start`（连接 source→outbox→Activate→replay→runSource）、`Drain`（停 intake→dispatch/chat→spool→outbox→fence/释放）、`Stop`（共享 singleflight、取消/等待并发 Start、资源恰好清理一次）在 `runtime/runtime_prepare_test.go`、`runtime/runtime_lifecycle`/`start_drain_race_637_test.go`/`stop_concurrency_571_test.go`/`drain_fault_test.go` 与 #764 回归测试覆盖。
+4. **模块之间是否通过明确接口协作，而不是通过 Runtime 传递依赖？** 是。插件通过 `plugin.Context`/`Host` 直接获得 Engine/State/FSM/Scheduler/Egress 等能力；`internal/app` 负责 wiring；Control Plane 读取 Runtime/Manager 快照；Scheduler 通过 `Ownership` 接口/`LeaseFence` 协作；`internal/archtest` 检测顶层包组循环禁止反向/环形依赖（当前 allowlist 为空，`go test ./internal/archtest` 与 `tools/archlint` 共同执行）。
+5. **是否存在循环依赖，或只有通过 Runtime 才能访问某项能力？** 无顶层包组循环（`TestNoCoreGroupCycles626627` / `archlint`）。插件/调度/状态/传输能力均有独立包与公开接口，Runtime 只是单账号协调者，不是能力唯一入口。
+
+已批准窄依赖清单（新增依赖须更新本节与 `internal/archtest` 评审）：
+
+- `runtime → connector`：仅用于 `ConnectorStatuses` 的 `connector.Stats` 只读状态投影（禁止导入 `connector/webhook` 等具体实现子包）。
+- `runtime → qos`：interactive/bulk 分类、SWRR 与 `qos.Limiter` 策略端口。
+- `runtime → scheduler`：`SchedulerJobsReloader` 配置类型与服务接口（不创建 scheduler/存储作业）。
+- `runtime → engine`：事件处理引擎（单账号 handler 执行）。
+- `runtime → media`：仅抽象 `media.Store`/`PrepareEffect` 端口（禁止 `media/cache` 具体实现子包）。
+- `runtime → observability`：tracing span 辅助（无 exporter/控制面依赖）。
+
+证据测试：`internal/archtest`（`TestRuntimeImportsAreNarrow626627778`、`TestRuntimeImportGuard778`、`TestNoCoreGroupCycles626627`）、`runtime` 独立生命周期/故障测试、`integration` 崩溃边界与 handoff 测试。
 
 ## 2. 事件路径
 
