@@ -206,7 +206,7 @@ media:
 identity:
   enabled: false             # 默认关闭；启用后 /link 注册
   backend: memory            # memory | file | redis；node 模式必须 redis
-  # dir: data/identity
+  # dir: data/v2/identity
   # addr: 127.0.0.1:6379
   # max_entries: 1000
 

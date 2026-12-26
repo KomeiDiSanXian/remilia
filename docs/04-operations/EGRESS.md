@@ -76,7 +76,7 @@ egress:
 | `queue_size` | `256` | 单订阅队列；队列满只丢弃并计数，不阻塞发布方。 |
 | `workers` | `1` | 单订阅并发投递数；>1 时同一订阅内不保证顺序。 |
 | `drop_policy` | `drop_oldest` | 队列满时丢最旧（保留新事件）或丢最新。 |
-| `dlq_dir` | `data/egress/dlq` | 死信目录；启用时必填（默认值由配置解析填充）。 |
+| `dlq_dir` | `data/v2/egress/dlq` | 死信目录；启用时必填（默认值由配置解析填充）。 |
 | `dlq_retention.*` | 有界默认（256 MiB / 100000 条 / 720h / 3 归档） | 见 §5.1；显式 `disabled: true` 才关闭全部限制；负数/0s 关闭对应维度（无界需显式配置）。 |
 | `dlq_max_list_records` | `10000` | 运维列表默认上限；超出返回 typed limit 错误，避免大文件无界内存。 |
 | `name` | — | 订阅名，唯一，进入 metrics label 与 DLQ 文件名。 |

@@ -352,10 +352,10 @@ admin:
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.Admin.AuditPath != filepath.Join("data", "admin-audit.jsonl") {
+	if cfg.Admin.AuditPath != filepath.Join("data", "v2", "admin-audit.jsonl") {
 		t.Fatalf("audit_path = %q", cfg.Admin.AuditPath)
 	}
-	if cfg.Admin.IdempotencyPath != filepath.Join("data", "admin-idempotency.json") {
+	if cfg.Admin.IdempotencyPath != filepath.Join("data", "v2", "admin-idempotency.json") {
 		t.Fatalf("idempotency_path = %q", cfg.Admin.IdempotencyPath)
 	}
 	if cfg.Admin.IdempotencyTTL != "24h" {
