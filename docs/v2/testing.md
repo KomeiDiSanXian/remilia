@@ -204,6 +204,7 @@ Release 前在 PR 门禁基础上额外执行（由 `release-framework.yml` / `r
 - State 后端契约测试（Memory / File / SQLite / Redis）。
 - Transport Conformance 与 capability matrix 漂移检查。
 - 持久化恢复测试与数据迁移测试（importer/replay/WAL/chaos）。
+- 备份/恢复与版本兼容矩阵测试（`./backup/...`、`./state/migrate/...`、`./compat/...` 与 `./cmd/remilia` 的 backup/restore/migrate/plugin-scope 专项测试；使用 `-count=1 -race -shuffle=on` 并保留 `backup-restore-compat-summary.json` / `backup-restore-compat-cli-summary.json` 证据）。
 - 关键链路 E2E。
 - 高风险模块专项测试与测试有效性检查（有效性证据由 PR/Issue/Release 记录）。
 - 性能回归检查（规范化 benchmark workload + `benchmark-summary.json` schema 2 元数据 + 下载最近 nightly baseline 的 `benchmark-compare.mjs` 相对中位数/噪声分类报告 `benchmark-comparison.json`/`.md`，并运行 `cmd/remilia-bench --suite smoke` 有界负载烟雾；Release 基线与证据 artifact 保留 90 天，详见 `docs/05-performance/README.md`）；`v1-archived` 可获取时还执行有界 v1/v2 parity smoke 并归档到 `release-artifacts/parity`（不可获取时显式记录跳过）。

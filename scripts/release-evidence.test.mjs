@@ -11,12 +11,14 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import {
+  BACKUP_RESTORE_COMPAT_PACKAGES,
   buildReleaseEvidence,
   evaluateCiEvidence,
   RELEASE_CHECKLIST,
   renderReleaseEvidenceSummary,
   REQUIRED_CI_JOBS,
   selectSuccessfulCiRun,
+  validateBackupRestoreCompatCoverage,
   validateReleaseEvidence,
   verifyRequiredCiJobs,
 } from './release-evidence-lib.mjs'
@@ -206,6 +208,89 @@ test('release evidence manifest validation checks completeness, not test correct
     validateReleaseEvidence(wrongKind).errors.join('\n'),
     /not a framework tag/,
   )
+})
+
+test('backup/restore and version compatibility checklist item cannot lose required coverage (#744)', () => {
+  const item = RELEASE_CHECKLIST.find((entry) => entry.id === 'backup-restore-compat')
+  assert.ok(item, 'backup-restore-compat checklist item exists')
+  assert.deepEqual(item.artifacts, [
+    'backup-restore-compat-summary.json',
+    'backup-restore-compat-cli-summary.json',
+  ])
+  for (const pkg of ['./backup/...', './state/migrate/...', './compat/...', './cmd/remilia']) {
+    assert.ok(
+      item.commands.some((command) => command.includes(pkg)),
+      `backup-restore-compat commands include ${pkg}`,
+    )
+  }
+  const commandText = item.commands.join('\n')
+  for (const flag of ['-count=1', '-race', '-shuffle=on']) {
+    assert.ok(commandText.includes(flag), `backup-restore-compat commands include ${flag}`)
+  }
+  const cliCommand = item.commands.find((command) =>
+    /(?:^|\s)\.\/cmd\/remilia(?=$|\s)/.test(command),
+  )
+  assert.ok(cliCommand, 'focused cmd/remilia command exists')
+  assert.match(cliCommand, /-race/)
+  assert.match(cliCommand, /-shuffle=on/)
+  assert.match(cliCommand, /-run '/)
+  for (const token of [
+    'TestRemiliaBackup',
+    'TestBackup',
+    'TestRemiliaStateMigrate',
+    'TestStateMigrate',
+    'TestStateReencrypt',
+    'TestStorageInspectAndDoctorReportPluginScopeFindings',
+  ]) {
+    assert.ok(cliCommand.includes(token), `cmd/remilia focused pattern covers ${token}`)
+  }
+
+  assert.equal(validateBackupRestoreCompatCoverage(item.commands).ok, true)
+  const partial = validateBackupRestoreCompatCoverage([
+    'go test -count=1 -race -shuffle=on ./backup/... ./state/migrate/... ./compat/...',
+    'go test -count=1 -race -shuffle=on -run X ./cmd/remilia-import/...',
+  ])
+  assert.equal(partial.ok, false)
+  assert.deepEqual(partial.missingPackages, ['./cmd/remilia'])
+
+  const manifestOptions = {
+    tag: 'v2.0.0',
+    kind: 'framework',
+    commit: SHA,
+    workflowRunUrl: 'https://github.com/KomeiDiSanXian/remilia/actions/runs/43',
+    generatedAt: '2026-12-19T00:00:00Z',
+  }
+  const manifest = buildReleaseEvidence(manifestOptions)
+  assert.equal(validateReleaseEvidence(manifest).ok, true)
+  const repeated = buildReleaseEvidence(manifestOptions)
+  assert.deepEqual(repeated.checklist, manifest.checklist)
+  const evidenceItem = manifest.checklist.find((entry) => entry.id === 'backup-restore-compat')
+  assert.ok(evidenceItem)
+  for (const pkg of BACKUP_RESTORE_COMPAT_PACKAGES) {
+    assert.ok(
+      evidenceItem.commands.some((command) => command.includes(pkg)),
+      `generated evidence manifest records ${pkg}`,
+    )
+  }
+
+  for (const pkg of BACKUP_RESTORE_COMPAT_PACKAGES) {
+    const broken = {
+      ...manifest,
+      checklist: manifest.checklist.map((entry) =>
+        entry.id === 'backup-restore-compat'
+          ? {
+              ...entry,
+              commands: entry.commands.map((command) => command.replaceAll(pkg, '')),
+            }
+          : entry,
+      ),
+    }
+    assert.match(
+      validateReleaseEvidence(broken).errors.join('\n'),
+      new RegExp(`backup-restore-compat.*${pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+      `removing ${pkg} fails release evidence validation`,
+    )
+  }
 })
 
 test('write-release-evidence and check-release-evidence enforce artifacts and CI link', (t) => {

@@ -24,6 +24,48 @@ export const REQUIRED_CI_JOBS = [
   { id: 'build', name: 'Build' },
 ]
 
+// 备份/恢复与版本兼容是 Release 必查项（#744）：迁移、兼容 golden 与 CLI 专项测试
+// 必须显式出现在 checklist 命令中，不能只依赖全量测试套件覆盖。
+export const BACKUP_RESTORE_COMPAT_PACKAGES = [
+  './backup/...',
+  './state/migrate/...',
+  './compat/...',
+  './cmd/remilia',
+]
+
+export const BACKUP_RESTORE_COMPAT_REQUIRED_FLAGS = [
+  '-count=1',
+  '-race',
+  '-shuffle=on',
+  '-run',
+]
+
+export const BACKUP_RESTORE_COMPAT_CLI_TEST_PATTERN =
+  '^(TestRemiliaBackup|TestBackup|TestRemiliaStateMigrate|TestStateMigrate|TestStateReencrypt|TestConnectorNamespaceMigrates|TestStorageInspectAndDoctorReportPluginScopeFindings|TestCheckRejectsPreReleaseConfigAliases|TestDoctorRejectsPreReleaseConfigAliases|TestStartupAndReloadRejectPreReleaseConfigAliases|TestCheckRejectsNonZeroExternalPluginStateSchema|TestCheckAcceptsResolvableReservedTenants|TestCheckAndDoctorRejectReservedNodeClusterTenants)'
+
+export function validateBackupRestoreCompatCoverage(
+  commands,
+  {
+    packages = BACKUP_RESTORE_COMPAT_PACKAGES,
+    flags = BACKUP_RESTORE_COMPAT_REQUIRED_FLAGS,
+  } = {},
+) {
+  const list = Array.isArray(commands) ? commands.map((command) => String(command)) : []
+  const missingPackages = packages.filter((pkg) => {
+    const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(`(?:^|\\s)${escaped}(?=$|\\s)`)
+    return !list.some((command) => pattern.test(command))
+  })
+  const missingFlags = flags.filter(
+    (flag) => !list.some((command) => command.includes(flag)),
+  )
+  return {
+    ok: missingPackages.length === 0 && missingFlags.length === 0,
+    missingPackages,
+    missingFlags,
+  }
+}
+
 export const RELEASE_CHECKLIST = [
   {
     id: 'full-race-suite',
@@ -69,6 +111,20 @@ export const RELEASE_CHECKLIST = [
     commands: [
       'node scripts/run-go-test.mjs --results release-artifacts/recovery-results.jsonl -count=1 -race -shuffle=on -timeout 600s ./cmd/remilia-import/... ./cmd/remilia-replay/... ./spool/wal/... ./chaos/...',
       'node scripts/check-test-quality.mjs --results release-artifacts/recovery-results.jsonl --require-services --label release-recovery-migration --summary release-artifacts/recovery-migration-summary.json',
+    ],
+  },
+  {
+    id: 'backup-restore-compat',
+    title: 'Backup/restore and version compatibility tests (backup, state migrate, compat, cmd/remilia focused)',
+    artifacts: [
+      'backup-restore-compat-summary.json',
+      'backup-restore-compat-cli-summary.json',
+    ],
+    commands: [
+      'node scripts/run-go-test.mjs --results release-artifacts/backup-restore-compat-results.jsonl -count=1 -race -shuffle=on -timeout 600s ./backup/... ./state/migrate/... ./compat/...',
+      `node scripts/run-go-test.mjs --results release-artifacts/backup-restore-compat-cli-results.jsonl -count=1 -race -shuffle=on -timeout 300s -run '${BACKUP_RESTORE_COMPAT_CLI_TEST_PATTERN}' ./cmd/remilia`,
+      'node scripts/check-test-quality.mjs --results release-artifacts/backup-restore-compat-results.jsonl --require-services --label release-backup-restore-compat --summary release-artifacts/backup-restore-compat-summary.json',
+      'node scripts/check-test-quality.mjs --results release-artifacts/backup-restore-compat-cli-results.jsonl --require-services --label release-backup-restore-compat-cli --summary release-artifacts/backup-restore-compat-cli-summary.json',
     ],
   },
   {
@@ -319,6 +375,16 @@ export function validateReleaseEvidence(
       }
       if (!Array.isArray(item.commands) || item.commands.length === 0) {
         errors.push(`release checklist item ${required.id} must record commands`)
+      } else if (required.id === 'backup-restore-compat') {
+        const coverage = validateBackupRestoreCompatCoverage(item.commands)
+        if (!coverage.ok) {
+          errors.push(
+            `release checklist item ${required.id} is missing backup/restore and compatibility coverage: ${[
+              ...coverage.missingPackages,
+              ...coverage.missingFlags,
+            ].join(', ')}`,
+          )
+        }
       }
     }
   }
