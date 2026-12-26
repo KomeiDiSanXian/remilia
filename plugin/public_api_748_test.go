@@ -32,7 +32,7 @@ func TestPublicAPIContract748(t *testing.T) {
 	}
 	cancel()
 
-	var raw ai.RawMessage = jsontext.Value(`{"type":"object"}`)
+	raw := useAIRawMessage(jsontext.Value(`{"type":"object"}`))
 	tool, err := ai.ValidateTool(ai.Tool{
 		Name:   "lookup",
 		Schema: raw,
@@ -51,7 +51,7 @@ func TestPublicAPIContract748(t *testing.T) {
 	if err != nil || len(cmdSchema) == 0 || !cmdSchema.IsValid() {
 		t.Fatalf("Definition.ToolSchema = %q, %v", cmdSchema, err)
 	}
-	var _ command.RawMessage = cmdSchema
+	_ = useCommandRaw(cmdSchema)
 
 	seg := event.Segment{
 		Type:  event.SegmentText,
@@ -62,7 +62,7 @@ func TestPublicAPIContract748(t *testing.T) {
 	if string(seg.Extra["k"]) != "1" || string(ev.Refs["r"]) != "{}" {
 		t.Fatalf("event raw fields = %+v / %+v", seg, ev)
 	}
-	var body egress.RawMessage = jsontext.Value(`{}`)
+	body := useEgressRaw(jsontext.Value(`{}`))
 	rec := egress.DLQRecord{Body: body}
 	if string(rec.Body) != "{}" {
 		t.Fatalf("egress DLQ Body = %q", rec.Body)
@@ -80,3 +80,7 @@ func TestPublicAPIContract748(t *testing.T) {
 		t.Fatalf("host.Stop: %v", err)
 	}
 }
+
+func useAIRawMessage(v ai.RawMessage) ai.RawMessage         { return v }
+func useCommandRaw(v command.RawMessage) command.RawMessage { return v }
+func useEgressRaw(v egress.RawMessage) egress.RawMessage    { return v }
