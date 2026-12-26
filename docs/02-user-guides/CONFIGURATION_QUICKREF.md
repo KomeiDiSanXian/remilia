@@ -284,6 +284,7 @@ ha:
   lease:
     backend: memory          # memory | file | redis | etcd | k8s
     # addr / username / password / endpoints / namespace / prefix / dir
+    # #768：node 模式 etcd 必须显式非回环 endpoints（省略/回环/0.0.0.0 均拒绝）
     # allow_unsafe_redis: false
     # #536：ttl > 0、renew > 0 且 renew < ttl、grace >= 0 且 grace < ttl；默认 10s/3s/0s
     ttl: 10s
@@ -306,7 +307,8 @@ ha:
 - 单机多进程：`lease: file`；数据目录必须按进程/账号隔离。
 - 跨机 HA：`lease: etcd|k8s` + `spool: redis` + `outbox: redis`；node 模式下
   `spool/state/outbox/identity` 的共享 Redis 地址必须一致，共享凭据通过
-  `ha.spool.username/password` 配置（etcd/k8s 租约凭据不发送给 Redis）。
+  `ha.spool.username/password` 配置（etcd/k8s 租约凭据不发送给 Redis）；
+  `lease: etcd` 必须显式填写非回环 `ha.lease.endpoints`（省略不会回退共享本地默认）。
 - `file` outbox 在 kill -9 下仍有跨机丢失/重复窗口；exactly-once 不是端到端保证。
 
 ## 日志与热加载

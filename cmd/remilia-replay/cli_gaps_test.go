@@ -433,7 +433,7 @@ node: {id: test}
 state: {backend: redis}
 ha:
   mode: node
-  lease: {backend: etcd, endpoints: ["127.0.0.1:2379"]}
+  lease: {backend: etcd, endpoints: ["etcd.internal:2379"]}
   spool: {backend: redis}
   outbox: {backend: file}
 ` + accountBlock,

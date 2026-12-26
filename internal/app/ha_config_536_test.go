@@ -144,7 +144,7 @@ version: 1
 state: {backend: redis}
 ha:
   mode: node
-  lease: {backend: etcd, endpoints: ["127.0.0.1:2379"], username: etcd-user, password: etcd-pass}
+  lease: {backend: etcd, endpoints: ["etcd.internal:2379"], username: etcd-user, password: etcd-pass}
   spool: {backend: redis, addr: "redis-a.internal:6379"}
   outbox: {backend: redis}
 ` + extra + `

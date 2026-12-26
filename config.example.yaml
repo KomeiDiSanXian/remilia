@@ -927,7 +927,7 @@ ha:
     # backend: redis
     # addr: redis.internal:6379   # node 模式禁止 localhost
     # backend: etcd
-    # endpoints: ["127.0.0.1:2379"]
+    # endpoints: ["127.0.0.1:2379"]   # node 模式必须显式非回环共享 endpoints（#768）
     # username / password 只用于对应租约后端（etcd/k8s 凭据绝不会发送给 Redis）
   spool:
     backend: wal          # wal | redis
