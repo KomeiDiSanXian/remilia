@@ -1,4 +1,4 @@
-.PHONY: all build build-dlq build-import build-replay test test-short coverage fuzz-seed fuzz-nightly fuzz-smoke conformance matrix lint arch clean tidy fmt vet docker-build docker-binary run check release-check print-version help
+.PHONY: all build build-dlq build-import build-replay test test-short coverage fuzz-seed fuzz-nightly fuzz-smoke conformance matrix lint arch clean tidy fmt vet docker-build docker-binary run check release-metadata-check release-check print-version help
 
 APP_NAME              ?= remilia
 
@@ -53,6 +53,7 @@ help:
 	@echo "  make check        - validate config.v2.yaml (if present)"
 	@echo "  make docker-build - Build the container image"
 	@echo "  make run          - Run the bot with config.v2.yaml"
+	@echo "  make release-metadata-check - Validate release metadata without requiring git tags"
 	@echo "  make release-check TAG=<tag> - Validate a framework/distribution tag locally"
 	@echo "  make clean        - Remove build artifacts"
 
@@ -136,6 +137,9 @@ docker-binary:
 
 run:
 	$(GO) run ./cmd/remilia --config=config.v2.yaml
+
+release-metadata-check:
+	node scripts/check-release-metadata.mjs
 
 release-check:
 ifndef TAG
