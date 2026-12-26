@@ -43,7 +43,7 @@ func printBackupUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	fmt.Fprintln(w, "  remilia backup create --out <archive> [--config path] [--account tenant/platform/account] [--offline | --lease-protected] [--include-media] [--include-cache]")
 	fmt.Fprintln(w, "  remilia backup verify --archive <archive> [--config path]")
-	fmt.Fprintln(w, "  remilia backup restore --archive <archive> [--config path] [--account tenant/platform/account] [--dry-run] [--overwrite] [--offline | --lease-protected]")
+	fmt.Fprintln(w, "  remilia backup restore --archive <archive> [--config path] [--account tenant/platform/account] [--dry-run] [--overwrite] [--offline | --lease-protected] [--remap-node-scope]")
 }
 
 // classifyStateNamespace 把账号内逻辑 namespace 映射到稳定组件分类。

@@ -33,6 +33,7 @@ type backupRestoreOptions struct {
 	Overwrite      bool
 	Offline        bool
 	LeaseProtected bool
+	RemapNodeScope bool
 	AuditPath      string
 	// guardHooks 仅用于包内确定性测试注入租约/时钟；CLI 解析不设置。
 	guardHooks ownershipGuardHooks
@@ -49,9 +50,10 @@ func parseBackupRestoreArgs(args []string, stderr io.Writer) (backupRestoreOptio
 	fs.BoolVar(&opts.Overwrite, "overwrite", false, "replace non-empty target (audited)")
 	fs.BoolVar(&opts.Offline, "offline", false, "explicit offline mode (operator confirms node/account is stopped)")
 	fs.BoolVar(&opts.LeaseProtected, "lease-protected", false, "hold account leases during restore (fails if actively owned)")
+	fs.BoolVar(&opts.RemapNodeScope, "remap-node-scope", false, "rewrite @node/<archive-node-id>/ plugin-scope namespaces to @node/<config-node-id>/")
 	fs.StringVar(&opts.AuditPath, "audit-path", "", "audit log path override for overwrite (default admin.audit_path or data/admin-audit.jsonl)")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: remilia backup restore --archive <archive> [--config path] [--account tenant/platform/account] [--dry-run] [--overwrite] [--offline | --lease-protected]")
+		fmt.Fprintln(stderr, "usage: remilia backup restore --archive <archive> [--config path] [--account tenant/platform/account] [--dry-run] [--overwrite] [--offline | --lease-protected] [--remap-node-scope]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -163,7 +165,7 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 	if err != nil {
 		return err
 	}
-	pluginScopeEntries, havePluginScope, err := buildRestorePluginScopePlan(archive, opts.Account == "")
+	pluginScopeEntries, havePluginScope, err := buildRestorePluginScopePlan(archive, opts.Account == "", cfg.Node.ID, opts.RemapNodeScope)
 	if err != nil {
 		return err
 	}
@@ -215,6 +217,9 @@ func executeBackupRestore(ctx context.Context, cfg *app.Config, opts backupResto
 		}
 		if havePluginScope {
 			fmt.Fprintf(stdout, "dry-run: would restore plugin-scope records=%d\n", len(pluginScopeEntries))
+			if opts.RemapNodeScope {
+				fmt.Fprintf(stdout, "dry-run: plugin-scope node namespaces remapped to @node/%s/\n", cfg.Node.ID)
+			}
 		}
 		if haveMedia {
 			fmt.Fprintf(stdout, "dry-run: would restore media files=%d\n", len(mediaFiles))

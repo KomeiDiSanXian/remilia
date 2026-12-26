@@ -179,6 +179,7 @@ remilia backup restore --config config.v2.yaml --archive backup.rbk \
 | `--dry-run` | false | 校验归档、执行租约保护、目标非空检查并输出恢复计划；不写目标/目录/审计文件 |
 | `--overwrite` | false | 显式替换非空目标（状态/媒体）；写入审计事件；默认目标非空直接拒绝，不静默覆盖 |
 | `--offline` / `--lease-protected` | auto | 一致性保护模式，互斥 |
+| `--remap-node-scope` | false | `--include-plugin-scope` 归档中的 `@node/<archive-id>/...` 与当前 `node.id` 不同时显式重写为 `@node/<config-node-id>/...`（`@cluster/...` 不变）；默认不匹配直接拒绝 |
 | `--audit-path` | `admin.audit_path`（空则 `data/admin-audit.jsonl`） | 覆盖操作的审计 JSONL 路径；若启用 `encrypt_audit` 则逐行信封加密 |
 
 恢复流程：
@@ -195,7 +196,11 @@ remilia backup restore --config config.v2.yaml --archive backup.rbk \
    TTL 语义（永久 vs 过期）。`plugin-scope` 组件（仅在未使用 `--account` 时）通过独立
    `state.Replacer` 原子替换 `<state.dir>/plugin-scope` / `<state.dir>/plugin-scope.db` /
    Redis `plugin-state:` 原始 scope，校验每个记录 namespace 位于 `@node/<id>/...` 或
-   `@cluster/...` 并核对记录数/校验和/TTL；durable scheduler 作业随记录保留。媒体组件用
+   `@cluster/...` 并核对记录数/校验和/TTL；durable scheduler 作业随记录保留。归档中的
+   `@node/<archive-id>/...` 必须与目标配置 `node.id` 一致，不一致时默认（含 `--dry-run`）
+   以 `backup: scope violation` 拒绝且不写目标；确需把旧节点备份恢复到新节点 id 时显式传
+   `--remap-node-scope`，仅将 `@node/<archive-id>/` 前缀重写为 `@node/<config-node-id>/`，
+   归档包含多个不同 node id 前缀时仍拒绝歧义恢复。媒体组件用
    staging+journal 原子替换目标目录；媒体非空默认拒绝，`--overwrite` 审计后替换。归档只写
    目标账号作用域与节点级 `plugin-scope`/media 作用域，共享 Redis 拒绝非账号前缀 namespace
    （`plugin-scope` 使用 `plugin-state:` 前缀）。

@@ -575,23 +575,23 @@ func TestBackupRestorePluginScopeComponentAndDefaults677(t *testing.T) {
 		EncryptionKeyID: "k1",
 		EncryptionKey:   key,
 	})
-	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfg, "--archive", archive, "--offline", "--dry-run")
+	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfg, "--archive", archive, "--offline", "--dry-run", "--remap-node-scope")
 	assertCode(t, code, 0, out, errOut)
 	assertContainsFold(t, out, "plugin-scope")
 	assertFileAbsent(t, filepath.Join(dstStateDir, app.PluginScopeFileDirName))
-	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfg, "--archive", archive, "--offline")
+	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfg, "--archive", archive, "--offline", "--remap-node-scope")
 	assertCode(t, code, 0, out, errOut)
 	assertContainsFold(t, out, "plugin_scope=true")
 	dstCfgLoaded := loadCLITestConfig(t, dstCfg)
-	got, err := readPluginScopeValue(t, dstCfgLoaded, nodeID, false, "plugin", "node-key")
+	got, err := readPluginScopeValue(t, dstCfgLoaded, dstCfgLoaded.Node.ID, false, "plugin", "node-key")
 	if err != nil || string(got) != "node-value" {
 		t.Fatalf("restored plugin-scope node value = (%q, %v)", got, err)
 	}
-	got, err = readPluginScopeValue(t, dstCfgLoaded, nodeID, true, "plugin", "cluster-key")
+	got, err = readPluginScopeValue(t, dstCfgLoaded, dstCfgLoaded.Node.ID, true, "plugin", "cluster-key")
 	if err != nil || string(got) != "cluster-value" {
 		t.Fatalf("restored plugin-scope cluster value = (%q, %v)", got, err)
 	}
-	_, clusterStore, closeFn, err := app.OpenPluginStateStores(ctx, dstCfgLoaded, nodeID)
+	_, clusterStore, closeFn, err := app.OpenPluginStateStores(ctx, dstCfgLoaded, dstCfgLoaded.Node.ID)
 	if err != nil {
 		t.Fatalf("open restored plugin scope: %v", err)
 	}
@@ -619,14 +619,14 @@ func TestBackupRestorePluginScopeComponentAndDefaults677(t *testing.T) {
 		nil,
 		[]cliSeedEntry{{Namespace: "plugin", Key: "cluster-key", Value: []byte("existing-target")}},
 	)
-	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", emptyAccountCfg, "--archive", archive, "--offline")
+	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", emptyAccountCfg, "--archive", archive, "--offline", "--remap-node-scope")
 	if code == 0 {
 		t.Fatalf("restore over non-empty plugin-scope target succeeded without --overwrite: %s", out)
 	}
 	assertContainsFold(t, errOut, "plugin-scope")
 	assertContainsFold(t, errOut, "not empty")
 	emptyAccountCfgLoaded := loadCLITestConfig(t, emptyAccountCfg)
-	got, err = readPluginScopeValue(t, emptyAccountCfgLoaded, nodeID, true, "plugin", "cluster-key")
+	got, err = readPluginScopeValue(t, emptyAccountCfgLoaded, emptyAccountCfgLoaded.Node.ID, true, "plugin", "cluster-key")
 	if err != nil || string(got) != "existing-target" {
 		t.Fatalf("target plugin-scope changed after rejected restore: (%q, %v)", got, err)
 	}
@@ -659,10 +659,10 @@ func TestBackupRestorePluginScopeRedisEnvGated677(t *testing.T) {
 		StateBackend: "sqlite",
 		StateDir:     dstStateDir,
 	})
-	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfg, "--archive", archive, "--offline")
+	code, out, errOut = execBackupCLI(t, ctx, "backup", "restore", "--config", dstCfg, "--archive", archive, "--offline", "--remap-node-scope")
 	assertCode(t, code, 0, out, errOut)
 	dstCfgLoaded := loadCLITestConfig(t, dstCfg)
-	got, err := readPluginScopeValue(t, dstCfgLoaded, nodeID, false, "plugin", "k-"+unique)
+	got, err := readPluginScopeValue(t, dstCfgLoaded, dstCfgLoaded.Node.ID, false, "plugin", "k-"+unique)
 	if err != nil || string(got) != "node-redis-backup" {
 		t.Fatalf("restored redis plugin-scope value = (%q, %v)", got, err)
 	}
