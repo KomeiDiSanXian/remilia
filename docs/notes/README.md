@@ -57,6 +57,7 @@
 | 43 | 当前（v2 流式） | [出站流式消息模型](43-outbound-streaming.md) | `effect.Message.Stream`、企业微信长连接流式与 `Capabilities.Stream`（#184） |
 | 44 | 当前（v2 生成矩阵） | [适配器能力矩阵](44-capability-matrix.md) | 由 `cmd/transport-matrix` 从 `transport/conformance` 生成的逐模式能力位/接口/缺口（#240） |
 | 45 | 当前（v2 drain/placement） | [v2 账号 drain、placement 与 handover](45-v2-drain-placement.md) | 计划内 handover 顺序、lease 释放/fencing、outbox idle、重复窗口、放置策略与指标（#236） |
+| 46 | 当前（v2 QQ 官方对照） | [QQ 官方 API 重新整理与覆盖对照](46-qq-official-api-coverage.md) | QQ 官方 api-v2 文档重组、v2 `transport/qq` 实现/测试映射与剩余缺口（2026-12，#823–#830） |
 | 附 | 历史（v1） | [Handle 方法设计分析](HANDLE_METHOD_DESIGN_ANALYSIS.md) | 终结点 API 的取舍讨论（由 03-architecture 移入的内部设计文档） |
 | 附 | 历史（v1） | [OutboundDispatcher 实现方案](OUTBOUND_DISPATCHER_PLAN.md) | 出站调度层的设计方案存档（v1 已实现，配套 21） |
 | 附 | 历史（v1） | [Trie 前缀树](trie.md) | 命令补全的前缀树实现细节（08 的配套深潜） |
