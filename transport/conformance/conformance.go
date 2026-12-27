@@ -212,6 +212,7 @@ var interfaceSpecs = []struct {
 	{"GroupFolderManager", func(v any) bool { _, ok := v.(transport.GroupFolderManager); return ok }},
 	{"GroupFileMover", func(v any) bool { _, ok := v.(transport.GroupFileMover); return ok }},
 	{"RoleManager", func(v any) bool { _, ok := v.(transport.RoleManager); return ok }},
+	{"GuildMemberManager", func(v any) bool { _, ok := v.(transport.GuildMemberManager); return ok }},
 	{"ProxyFetcher", func(v any) bool { _, ok := v.(transport.ProxyFetcher); return ok }},
 	{"MetaProvider", func(v any) bool { _, ok := v.(transport.MetaProvider); return ok }},
 	{"InternalCaller", func(v any) bool { _, ok := v.(transport.InternalCaller); return ok }},

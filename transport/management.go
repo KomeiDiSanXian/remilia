@@ -653,6 +653,38 @@ type RoleManager interface {
 	UnsetMemberRole(ctx context.Context, guildID, userID, roleID string) error
 }
 
+// GuildMember 是频道成员（QQ 官方频道 Member）。
+type GuildMember struct {
+	UserID      string
+	DisplayName string
+	Nick        string
+	AvatarURL   string
+	UnionID     string
+	IsBot       bool
+	Roles       []string
+	JoinedAt    time.Time
+	Deaf        bool
+	Mute        bool
+	Pending     bool
+}
+
+// GuildMemberRemoveOptions 是移除频道成员的附加选项。
+// DeleteHistoryMsgDays 仅支持 -1（全部）、0（不删除）、3/7/15/30。
+type GuildMemberRemoveOptions struct {
+	AddToBlacklist       bool
+	DeleteHistoryMsgDays int
+}
+
+// GuildMemberManager 是频道成员列表/详情/移除与身份组成员查询能力。
+type GuildMemberManager interface {
+	// ListGuildMembers 返回频道全部成员（实现方自动分页并按 user id 去重）。
+	ListGuildMembers(ctx context.Context, guildID string) ([]GuildMember, error)
+	GetGuildMember(ctx context.Context, guildID, userID string) (GuildMember, error)
+	RemoveGuildMember(ctx context.Context, guildID, userID string, options GuildMemberRemoveOptions) error
+	// ListRoleMembers 返回指定身份组下的全部成员（实现方自动分页）。
+	ListRoleMembers(ctx context.Context, guildID, roleID string) ([]GuildMember, error)
+}
+
 // ProxyResponse 是代理下载的结果。
 type ProxyResponse struct {
 	StatusCode int
