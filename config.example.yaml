@@ -317,7 +317,7 @@ accounts:
   #     app_secret: "${QQ_APP_SECRET}"
   #     mode: webhook                 # webhook | ws
   #     base_url: "https://api.bot.qq.com"                    # OpenAPI base URL（默认）
-  #     token_url: "https://bots.qq.com/app/getAppAccessToken" # app access token 端点（默认）
+  #     token_url: "https://api.bot.qq.com/app/getAppAccessToken" # app access token 端点（默认）
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
   #     # replay_window: "5m"          # webhook 签名时间戳允许偏差（前后各 5 分钟；#682）

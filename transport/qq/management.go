@@ -35,11 +35,7 @@ var (
 
 // KickMember 实现 transport.GroupManager。
 func (a *Adapter) KickMember(ctx context.Context, groupID, userID string, permanent bool) error {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = a.doJSON(ctx, token, http.MethodPost, "/v2/groups/"+groupID+"/batch_remove_members", map[string]any{
+	_, err := a.doJSON(ctx, http.MethodPost, "/v2/groups/"+groupID+"/batch_remove_members", map[string]any{
 		"member_openids":          []string{userID},
 		"add_to_member_blacklist": permanent,
 	})
@@ -48,10 +44,6 @@ func (a *Adapter) KickMember(ctx context.Context, groupID, userID string, perman
 
 // BanMember 实现 transport.GroupManager。
 func (a *Adapter) BanMember(ctx context.Context, groupID, userID string, duration time.Duration) error {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return err
-	}
 	state := map[string]any{"member_openid": userID}
 	if duration <= 0 {
 		state["op"] = "del"
@@ -59,7 +51,7 @@ func (a *Adapter) BanMember(ctx context.Context, groupID, userID string, duratio
 		state["op"] = "add"
 		state["mute_expire_at"] = time.Now().Add(duration).Format(time.RFC3339)
 	}
-	_, err = a.doJSON(ctx, token, http.MethodPost, "/v2/groups/"+groupID+"/restrict_chat_setting", map[string]any{
+	_, err := a.doJSON(ctx, http.MethodPost, "/v2/groups/"+groupID+"/restrict_chat_setting", map[string]any{
 		"members": []any{state},
 	})
 	return err
@@ -72,11 +64,7 @@ func (a *Adapter) SetAdmin(context.Context, string, string, bool) error {
 
 // DeleteMemberMessage 实现 transport.AutoModerator。
 func (a *Adapter) DeleteMemberMessage(ctx context.Context, groupID, messageID string) error {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = a.doJSON(ctx, token, http.MethodDelete, "/v2/groups/"+groupID+"/messages/"+messageID, map[string]any{})
+	_, err := a.doJSON(ctx, http.MethodDelete, "/v2/groups/"+groupID+"/messages/"+messageID, map[string]any{})
 	return err
 }
 
@@ -95,11 +83,7 @@ type qqGroupInfo struct {
 
 // GetGroupInfo 实现 transport.GroupInfoProvider。
 func (a *Adapter) GetGroupInfo(ctx context.Context, groupID string) (transport.GroupInfo, error) {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return transport.GroupInfo{}, err
-	}
-	raw, err := a.doJSON(ctx, token, http.MethodGet, "/v2/groups/"+groupID+"/info", map[string]any{})
+	raw, err := a.doJSON(ctx, http.MethodGet, "/v2/groups/"+groupID+"/info", map[string]any{})
 	if err != nil {
 		return transport.GroupInfo{}, err
 	}
@@ -155,10 +139,6 @@ func qqRole(raw string) event.GroupRole {
 // maxGroupMemberListMembers 名成员；检测所有已访问游标（包括 A→B→A 这类
 // 非相邻循环），超限或循环返回 typed error，避免卡死或无界内存增长。
 func (a *Adapter) GetGroupMemberList(ctx context.Context, groupID string) ([]transport.GroupMemberInfo, error) {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var list []transport.GroupMemberInfo
 	cursor := ""
 	seen := make(map[string]struct{})
@@ -173,7 +153,7 @@ func (a *Adapter) GetGroupMemberList(ctx context.Context, groupID string) ([]tra
 		if cursor != "" {
 			path += "?cursor=" + url.QueryEscape(cursor)
 		}
-		raw, err := a.doJSON(ctx, token, http.MethodGet, path, map[string]any{})
+		raw, err := a.doJSON(ctx, http.MethodGet, path, map[string]any{})
 		if err != nil {
 			return nil, err
 		}
@@ -206,11 +186,7 @@ func (a *Adapter) GetGroupMemberList(ctx context.Context, groupID string) ([]tra
 
 // GetGroupMember 实现 transport.GroupInfoProvider。
 func (a *Adapter) GetGroupMember(ctx context.Context, groupID, userID string) (transport.GroupMemberInfo, error) {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return transport.GroupMemberInfo{}, err
-	}
-	raw, err := a.doJSON(ctx, token, http.MethodGet, "/v2/groups/"+groupID+"/members/"+userID, map[string]any{})
+	raw, err := a.doJSON(ctx, http.MethodGet, "/v2/groups/"+groupID+"/members/"+userID, map[string]any{})
 	if err != nil {
 		return transport.GroupMemberInfo{}, err
 	}
@@ -228,11 +204,7 @@ func (a *Adapter) GetJoinedGroups(context.Context) ([]transport.GroupInfo, error
 
 // GetUserInfo 实现 transport.UserInfoProvider。
 func (a *Adapter) GetUserInfo(ctx context.Context, userID string) (transport.UserProfile, error) {
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return transport.UserProfile{}, err
-	}
-	raw, err := a.doJSON(ctx, token, http.MethodGet, "/v2/users/"+userID+"/info", map[string]any{})
+	raw, err := a.doJSON(ctx, http.MethodGet, "/v2/users/"+userID+"/info", map[string]any{})
 	if err != nil {
 		return transport.UserProfile{}, err
 	}

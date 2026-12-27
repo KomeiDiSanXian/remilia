@@ -49,7 +49,7 @@ import (
 
 const (
 	defaultBaseURL  = "https://api.bot.qq.com"
-	defaultTokenURL = "https://bots.qq.com/app/getAppAccessToken"
+	defaultTokenURL = "https://api.bot.qq.com/app/getAppAccessToken"
 	headerSignature = "X-Signature-Ed25519"
 	headerTimestamp = "X-Signature-Timestamp"
 	// passiveTTL 是频道/频道私信及事件回复的被动窗口（官方 5 分钟）。
@@ -84,7 +84,7 @@ type Config struct {
 	Mode string
 	// BaseURL 默认 https://api.bot.qq.com；沙箱可覆盖。
 	BaseURL string
-	// TokenURL 默认 https://bots.qq.com/app/getAppAccessToken。
+	// TokenURL 默认 https://api.bot.qq.com/app/getAppAccessToken。
 	TokenURL string
 	// ListenAddr 是 webhook 监听地址，如 127.0.0.1:8081。
 	ListenAddr string
@@ -144,6 +144,42 @@ type Adapter struct {
 	tokenMu     sync.Mutex
 	token       string
 	tokenExpiry time.Time
+	tokenFetch  *tokenFetch
+}
+
+// tokenFetch 表示一次进行中的 access_token 请求；并发调用者共享同一结果，
+// 避免请求放大和旧响应覆盖新 token（#823）。
+type tokenFetch struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// qqTokenError 是 token 端点 HTTP 200 响应体中的业务错误码（#823）。
+type qqTokenError struct {
+	Code    int64
+	Message string
+}
+
+func (e *qqTokenError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("qq: token error %d: %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("qq: token error %d", e.Code)
+}
+
+// qqAPIError 是 QQ OpenAPI 响应体中的业务错误码（err_code / code，#823）。
+type qqAPIError struct {
+	Code    int64
+	Message string
+	TraceID string
+}
+
+func (e *qqAPIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("qq: api error %d: %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("qq: api error %d", e.Code)
 }
 
 type ticket struct {
@@ -1614,42 +1650,21 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		return "", err
 	}
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return "", err
-	}
 	if call.Method == "send_media" {
-		return a.sendMedia(ctx, token, call.Path, call.Params)
+		return a.sendMedia(ctx, call.Path, call.Params)
 	}
 	// 空 params 的 PUT/DELETE（频道表情表态、撤回）按平台约定不发送请求体。
 	var body []byte
+	var err error
 	if len(call.Params) > 0 {
 		body, err = jsonx.Marshal(call.Params)
 		if err != nil {
 			return "", err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, call.Method, a.cfg.BaseURL+call.Path, bytes.NewReader(body))
+	raw, err := a.doAPI(ctx, call.Method, call.Path, body)
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "QQBot "+token)
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		a.invalidateToken()
-		return "", fmt.Errorf("qq: unauthorized")
-	}
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("qq: api status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -1663,7 +1678,7 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	return transport.Receipt(out.ID), nil
 }
 
-func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, params map[string]any) (transport.Receipt, error) {
+func (a *Adapter) sendMedia(ctx context.Context, messagePath string, params map[string]any) (transport.Receipt, error) {
 	uploadPath, _ := params["upload_path"].(string)
 	mediaType := intValue(params["media_type"])
 	if uploadPath == "" || mediaType == 0 {
@@ -1689,7 +1704,7 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 			name = filepath.Base(p)
 		}
 		if len(raw) > chunkedUploadThreshold {
-			fileInfo, err = a.uploadChunked(ctx, token, uploadPath, mediaType, name, raw)
+			fileInfo, err = a.uploadChunked(ctx, uploadPath, mediaType, name, raw)
 			if err != nil {
 				return "", err
 			}
@@ -1701,7 +1716,7 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 		return "", errors.New("qq: media requires url or path")
 	}
 	if fileInfo == "" {
-		raw, err := a.doJSON(ctx, token, http.MethodPost, uploadPath, upload)
+		raw, err := a.doJSON(ctx, http.MethodPost, uploadPath, upload)
 		if err != nil {
 			return "", err
 		}
@@ -1723,7 +1738,7 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 			msg[key] = v
 		}
 	}
-	resp, err := a.doJSON(ctx, token, http.MethodPost, messagePath, msg)
+	resp, err := a.doJSON(ctx, http.MethodPost, messagePath, msg)
 	if err != nil {
 		return "", err
 	}
@@ -1739,7 +1754,7 @@ func (a *Adapter) sendMedia(ctx context.Context, token, messagePath string, para
 	return transport.Receipt(out.ID), nil
 }
 
-func (a *Adapter) uploadChunked(ctx context.Context, token, uploadPath string, fileType int, name string, data []byte) (string, error) {
+func (a *Adapter) uploadChunked(ctx context.Context, uploadPath string, fileType int, name string, data []byte) (string, error) {
 	basePath := strings.TrimSuffix(uploadPath, "/files")
 	prepare := map[string]any{
 		"file_type": fileType,
@@ -1749,7 +1764,7 @@ func (a *Adapter) uploadChunked(ctx context.Context, token, uploadPath string, f
 		"sha1":      sha1Hex(data),
 		"md5_10m":   md5Hex(firstBytes(data, 10_002_432)),
 	}
-	raw, err := a.doJSON(ctx, token, http.MethodPost, basePath+"/upload_prepare", prepare)
+	raw, err := a.doJSON(ctx, http.MethodPost, basePath+"/upload_prepare", prepare)
 	if err != nil {
 		return "", fmt.Errorf("qq: chunked upload prepare: %w", err)
 	}
@@ -1784,14 +1799,14 @@ func (a *Adapter) uploadChunked(ctx context.Context, token, uploadPath string, f
 		if partIndex == 0 && i > 0 {
 			partIndex = i
 		}
-		if _, err := a.doJSON(ctx, token, http.MethodPost, basePath+"/upload_part_finish", map[string]any{
+		if _, err := a.doJSON(ctx, http.MethodPost, basePath+"/upload_part_finish", map[string]any{
 			"upload_id":  prep.UploadID,
 			"part_index": partIndex,
 		}); err != nil {
 			return "", fmt.Errorf("qq: upload_part_finish %d: %w", partIndex, err)
 		}
 	}
-	raw, err = a.doJSON(ctx, token, http.MethodPost, uploadPath, map[string]any{
+	raw, err = a.doJSON(ctx, http.MethodPost, uploadPath, map[string]any{
 		"file_type":    fileType,
 		"upload_id":    prep.UploadID,
 		"srv_send_msg": false,
@@ -1888,11 +1903,42 @@ func mimeForExt(ext string) string {
 	}
 }
 
-func (a *Adapter) doJSON(ctx context.Context, token, method, path string, payload any) ([]byte, error) {
+func (a *Adapter) doJSON(ctx context.Context, method, path string, payload any) ([]byte, error) {
 	body, err := jsonx.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
+	return a.doAPI(ctx, method, path, body)
+}
+
+// doAPI 执行需要 QQBot access token 的 OpenAPI 请求（#823）。
+//
+// 统一处理 HTTP 状态、响应体 err_code/code 业务错误码，以及文档规定的
+// 40011027（AccessToken 无效或过期）刷新后最多重试一次。
+func (a *Adapter) doAPI(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	for attempt := range 2 {
+		token, err := a.accessToken(ctx)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := a.apiRequest(ctx, token, method, path, body)
+		if err != nil {
+			return nil, err
+		}
+		if apiErr := parseQQAPIError(raw); apiErr != nil {
+			if apiErr.Code == 40011027 && attempt == 0 {
+				a.invalidateToken()
+				continue
+			}
+			apiErr.Message = a.redactQQMediaText(apiErr.Message)
+			return nil, apiErr
+		}
+		return raw, nil
+	}
+	return nil, errors.New("qq: api request retry exhausted")
+}
+
+func (a *Adapter) apiRequest(ctx context.Context, token, method, path string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, a.cfg.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -1910,12 +1956,39 @@ func (a *Adapter) doJSON(ctx context.Context, token, method, path string, payloa
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		a.invalidateToken()
-		return nil, fmt.Errorf("qq: unauthorized")
+		return nil, errors.New("qq: unauthorized")
 	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("qq: api status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		msg := a.redactQQMediaText(strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("qq: api status %d: %s", resp.StatusCode, msg)
 	}
 	return raw, nil
+}
+
+// parseQQAPIError 解析 OpenAPI 成功 HTTP 响应体中的业务错误码（#823）。
+// 官方统一字段为 err_code；兼容旧频道接口的 code 字段。成功响应（0/缺失）返回 nil。
+func parseQQAPIError(raw []byte) *qqAPIError {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var env struct {
+		ErrCode jsonx.RawMessage `json:"err_code"`
+		Code    jsonx.RawMessage `json:"code"`
+		Message string           `json:"message"`
+		TraceID string           `json:"trace_id"`
+	}
+	if err := jsonx.Unmarshal(trimmed, &env); err != nil {
+		return nil
+	}
+	code := parseSeconds(env.ErrCode)
+	if code == 0 {
+		code = parseSeconds(env.Code)
+	}
+	if code == 0 {
+		return nil
+	}
+	return &qqAPIError{Code: code, Message: env.Message, TraceID: env.TraceID}
 }
 
 type qqHTTPStatusError struct {
@@ -1932,39 +2005,84 @@ func (e *qqHTTPStatusError) Error() string {
 
 func (e *qqHTTPStatusError) HTTPStatus() int { return e.status }
 
+// accessToken 返回有效 access token；并发调用共享同一次进行中的请求（#823）。
 func (a *Adapter) accessToken(ctx context.Context) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a.tokenMu.Lock()
-	if a.token != "" && time.Now().Before(a.tokenExpiry) {
+	if a.token != "" && a.timeNow().Before(a.tokenExpiry) {
 		tok := a.token
 		a.tokenMu.Unlock()
 		return tok, nil
 	}
+	if w := a.tokenFetch; w != nil {
+		a.tokenMu.Unlock()
+		select {
+		case <-w.done:
+			return w.token, w.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	w := &tokenFetch{done: make(chan struct{})}
+	a.tokenFetch = w
 	a.tokenMu.Unlock()
 
+	token, expiry, err := a.fetchAccessToken(ctx)
+	a.tokenMu.Lock()
+	if err == nil {
+		a.token = token
+		a.tokenExpiry = expiry
+	}
+	w.token, w.err = token, err
+	if a.tokenFetch == w {
+		a.tokenFetch = nil
+	}
+	close(w.done)
+	a.tokenMu.Unlock()
+	return token, err
+}
+
+func (a *Adapter) fetchAccessToken(ctx context.Context) (string, time.Time, error) {
 	body, _ := jsonx.Marshal(map[string]string{"appId": a.cfg.AppID, "clientSecret": a.cfg.AppSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.TokenURL, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("qq: token: %w", err)
+		return "", time.Time{}, fmt.Errorf("qq: token: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if resp.StatusCode >= 300 {
-		return "", &qqHTTPStatusError{status: resp.StatusCode, body: strings.TrimSpace(string(raw))}
+		return "", time.Time{}, &qqHTTPStatusError{
+			status: resp.StatusCode,
+			body:   a.redactQQMediaText(strings.TrimSpace(string(raw))),
+		}
 	}
 	var out struct {
 		AccessToken string           `json:"access_token"`
 		ExpiresIn   jsonx.RawMessage `json:"expires_in"`
+		Code        jsonx.RawMessage `json:"code"`
+		Message     string           `json:"message"`
 	}
-	if err := jsonx.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
-		return "", fmt.Errorf("qq: token response: %s", strings.TrimSpace(string(raw)))
+	if err := jsonx.Unmarshal(raw, &out); err != nil {
+		return "", time.Time{}, errors.New("qq: token response is not valid JSON")
+	}
+	if code := parseSeconds(out.Code); code != 0 {
+		return "", time.Time{}, &qqTokenError{
+			Code:    code,
+			Message: a.redactQQMediaText(strings.TrimSpace(out.Message)),
+		}
+	}
+	if out.AccessToken == "" {
+		return "", time.Time{}, errors.New("qq: token response missing access_token")
 	}
 	expires := 60 * time.Minute
 	if n := parseSeconds(out.ExpiresIn); n > 0 {
@@ -1973,11 +2091,7 @@ func (a *Adapter) accessToken(ctx context.Context) (string, error) {
 	if expires > time.Minute {
 		expires -= time.Minute
 	}
-	a.tokenMu.Lock()
-	a.token = out.AccessToken
-	a.tokenExpiry = time.Now().Add(expires)
-	a.tokenMu.Unlock()
-	return out.AccessToken, nil
+	return out.AccessToken, a.timeNow().Add(expires), nil
 }
 
 func (a *Adapter) invalidateToken() {
