@@ -132,7 +132,17 @@ coredump 信号 hook 都在 `cmd/remilia` 启动阶段初始化，运行期不�
 `/healthz` 的 `config_reload` 字段会显示最近一次重载状态。其余 `observability.*`
 变更请通过滚动重启应用。
 
-## 7. 验收与排障
+## 8. pprof / tracing 与 v1 的取舍决策（#718）
+
+评估结论：**不加入内建自动周期 profiling、mutex/block 配置项、`/debug/pprof/stats` 与 `/debug/pprof/snapshot` 端点或自适应 tracing 采样**。
+
+- v2 保留受 owner/token/回环保护的按需 `/debug/pprof/`、可选 coredump hook（`observability.coredump.*`，SIGQUIT/SIGABRT 写 goroutine/heap dump）和 OTLP/HTTP tracing；这些能力已覆盖临时排障与崩溃现场，且安全边界明确。
+- 持续 profiling 应由部署层负责（sidecar/collector 通过 loopback 抓取受保护的 pprof，或临时开启后关闭），不在 bot 进程内维护定时采集器、输出目录轮转和额外文件权限面。
+- tracing 采样固定为 OpenTelemetry `ParentBased(TraceIDRatioBased(sample_ratio))`：根 span 按 `sample_ratio` 决定，子 span 继承父决策，行为确定、无全局 CPU/内存耦合；`observability.*` 配置变更需重启，`/healthz` 的 `config_reload` 会报告重启需求。不移植 v1 自适应采样器（`AdaptiveSampler`）；如需动态降低采样，请在部署/collector 侧调整或滚动重启改 `sample_ratio`。
+- mutex/block profiling 仅在排障时通过临时运行时配置/标准库开关处理，v2 不新增配置字段；默认关闭行为保持不变。
+- 若后续确有持续 profiling/自适应采样需求，应单独开 feature issue 并明确资源/安全/确定性约束。
+
+## 9. 验收与排障
 
 ```bash
 go test -count=1 -race ./observability ./control ./runtime ./cmd/remilia

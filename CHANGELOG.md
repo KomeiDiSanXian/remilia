@@ -96,6 +96,7 @@
 - **Context 类型扩展、字符串辅助与 Clone 隔离（#708）**：新增 `engine.Extensions` 类型键并发安全容器（`SetTyped`/`GetTyped`/`GetOrInitTyped`/`DeleteTyped`/`Get`/`Set`/`Delete`/`GetOrInit`/`Snapshot`/`Clear`，与字符串键 `Get`/`Set` 完全隔离、类型不匹配安全返回），`Context.Delete`/`All` 与 `GetString`/`MustGetString`/`GetInt`/`GetInt64`/`GetBool`/`GetFloat64` nil 安全辅助；新增 `Context.Clone`/`Cancel`（保留 deadline/事件/emitter/matcher 身份与扩展快照，脱离原取消链路、独立取消，明确浅拷贝可变值共享与 effect at-least-once 语义）和 `Context.SetStdContext`（并发安全替换/恢复中间件派生标准 context）；不增加纯字符串路径的事件分配，文档补充复制/并发/异步 emit 契约。
 
 - **handler 弹性中间件（#710）**：`middleware` 新增 `NewTimeout`（协作式 deadline 注入/恢复，包装 `ErrTimeout`，低基数超时 hook）、`NewRetry`（总尝试次数/指数可取消退避/可重试谓词/`RetryAttempt`/低基数 hook，明确 effect 重复 at-least-once 语义）、`NewCircuitBreaker`（closed/open/half-open 状态机、阈值/ResetTimeout/HalfOpenMaxRequests/HalfOpenTimeout、typed `ErrCircuitOpen`、并发半开探测、`IsFailure`、可选 `CircuitStatePersister`/`StateCircuitPersister` 版本化账号隔离持久化与 fail-closed 损坏/未来版本校验、保存失败 hook、低基数 hooks panic 隔离）；全部无后台 goroutine、timer 在取消/返回时停止，测试使用 `testing/synctest`/fake clock 覆盖状态转换、并发、取消、持久化/重启/损坏/失败与 effect 记账。
+- **增强能力取舍决策（#706/#707/#711/#715/#716/#717/#718/#720）**：在 v1/v2 功能对齐审计新增 §7 决策表并更新 [可观测性](docs/02-user-guides/OBSERVABILITY.md) §8：明确不向 v2 框架加入声明式回调 FSM、rule 级延迟副作用/正则元数据、OneBot/Milky 专用邀请/公告管理接口、通用健康检查树、内建 handler 遥测标签、适配器/出站在线 observer、pprof 自动采集/自适应采样与独立 Go 控制面 SDK；逐项记录与 v2 现有 FSM/workflow、中间件、平台接口、doctor/health/ready、Prometheus/OTel span、outbox/DLQ 与 REST/CLI 的替代映射和迁移边界，避免重复审计与扩大公共 API 兼容面。
 
 ### 修复
 
