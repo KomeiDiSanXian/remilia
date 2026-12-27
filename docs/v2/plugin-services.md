@@ -1,0 +1,115 @@
+# v2 插件服务与依赖的类型化访问
+
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x）
+
+插件通过 `plugin.Context.Services` 获取框架服务与同 scope 依赖实例。为了减少字符串键与类型断言的样板代码，并提供清晰的“一次性快照 / 实时依赖”区分，`plugin` 包提供以下公共入口：
+
+```go
+func RequireService[T any](ctx *plugin.Context, name string) (T, error)
+func OptionalService[T any](ctx *plugin.Context, name string) (T, bool)
+func WatchDependency[T any](ctx *plugin.Context, name string) (*plugin.DependencyHandle[T], error)
+```
+
+> `plugin.Dependency` 已经是 Manifest 依赖约束（`name@constraint`）的公共类型别名，因此实时依赖句柄命名为 `plugin.DependencyHandle[T]`，两者不要混淆。
+
+## 快照与实时依赖的区别
+
+| 入口 | 数据来源 | 更新语义 | 适用场景 |
+|---|---|---|---|
+| `Context.Services[name]` | Setup 时注入的 map 快照 | 永不自动更新；依赖插件 reload/disable/enable 后仍是旧引用 | 读取进程级只读服务（版本、调度器默认配置等）或自行缓存 |
+| `RequireService[T]` | 同一个 `Context.Services` 快照 | 同上；返回值是带类型的快照引用 | 必选服务/同 scope 依赖在 Setup 时解析一次 |
+| `OptionalService[T]` | 同一个 `Context.Services` 快照 | 同上；缺失或类型不匹配返回 `(zero, false)` | 可选服务探测，不因缺失阻塞 Setup |
+| `WatchDependency[T]` | `Manifest.Deps` / `Manifest.OptionalDeps` 声明的依赖 | `Current()` 每次通过 `Context.ResolveDep` 解析当前 generation/实例；`Stale()` 对应 `Context.DepStale` | 需要跟随依赖 reload/disable/enable 的场景 |
+
+`WatchDependency` 只接受在 `Manifest.Deps` 或 `Manifest.OptionalDeps` 中声明的依赖名；未声明的名字会在创建句柄时立即返回错误，并列出已声明的依赖。
+
+`Current()` 解析到新实例并不代表 Setup 时注入的 `Context.Services` 快照被替换：`Stale()` 仍会报告 `true`，直到依赖方自身重新 Setup。这是刻意保留的只读快照语义。
+
+## 使用示例
+
+### 必选服务（快照）
+
+```go
+func Setup(pctx *plugin.Context) (any, error) {
+    cfg, err := plugin.RequireService[scheduler.ServiceConfig](pctx, plugin.ServiceScheduler)
+    if err != nil {
+        return nil, err
+    }
+    return &Plugin{defaults: cfg}, nil
+}
+```
+
+失败信息包含插件名、服务键、期望类型和当前可用键，例如：
+
+```
+plugin "jobs": required service "scheduler" is not available (want scheduler.ServiceConfig; available: ai.tools, version)
+```
+
+类型不匹配或值为 nil（包括接口中保存的 typed nil）同样会返回明确错误，不会静默降级。
+
+### 可选服务
+
+```go
+if cache, ok := plugin.OptionalService[myCache](pctx, "media"); ok {
+    p.cache = cache
+}
+```
+
+`OptionalService` 对缺失、错误类型、nil 与 nil Context 都返回 `(zero, false)`，不会 panic。
+
+### 持续观察依赖
+
+```go
+type Plugin struct {
+    storage *plugin.DependencyHandle[Storage]
+}
+
+func Setup(pctx *plugin.Context) (any, error) {
+    storage, err := plugin.WatchDependency[Storage](pctx, "storage")
+    if err != nil {
+        return nil, err
+    }
+    return &Plugin{storage: storage}, nil
+}
+
+func (p *Plugin) handle(ctx context.Context) error {
+    current, err := p.storage.MustCurrent()
+    if err != nil {
+        return fmt.Errorf("storage 暂时不可用: %w", err)
+    }
+    stale, _ := p.storage.Stale()
+    if stale {
+        p.logger.Debug("已切换到新依赖实例")
+    }
+    return current.Save(ctx, data)
+}
+```
+
+- `Current() (T, bool)`：依赖当前不可用、被停用或类型不匹配时返回 `(zero, false)`。
+- `MustCurrent() (T, error)`：与 `Current()` 相同，但显式返回缺失/nil/类型不匹配错误。
+- `Stale() (stale, known bool)`：与 `Context.DepStale(name)` 完全一致，报告 Setup 时注入的引用相对当前实例是否已过期。
+- `Name() string`：返回句柄监视的依赖名。
+
+依赖变化通知仍通过 `Context.Bus` 的 `TopicPluginDependencyChanged` 发布；需要事件驱动刷新时在 Setup/Activate 订阅即可。
+
+## 常用服务键
+
+| 常量 | 键名 | 值类型 / 说明 |
+|---|---|---|
+| `plugin.ServiceScheduler` | `scheduler` | `scheduler.ServiceConfig`，调度器默认配置与声明式作业 |
+| `plugin.ServiceVersion` | `version` | `plugin.VersionInfo`，运行期版本信息 |
+| `plugin.ServiceShutdown` | `shutdown` | `func()`，请求进程优雅退出 |
+| `plugin.ServiceDraining` | `draining` | `func() bool` 或 `bool`，drain 状态 |
+| `plugin.ServiceOffline` | `offline` | `bool`，离线回放进程 |
+| `plugin.ServiceMedia` | `media` | `*media.Cache`，节点级媒体缓存 |
+| `plugin.ServiceInteractions` | `interactions` | `*interaction.Router`，账号级交互回调路由 |
+| `plugin.ServiceAITools` | `ai.tools` | `*ai.ToolHub`，Host 共享插件 AI 工具目录 |
+| `plugin.ServiceHTTPClient` | `http_client` | 外部 HTTP 客户端提供者（见 `Context.HTTPClient`） |
+
+同 scope 依赖插件会以插件名作为服务键注入，例如依赖 `storage` 后可用 `RequireService[*Storage](pctx, "storage")` 或 `WatchDependency[*Storage](pctx, "storage")` 访问。
+
+## 相关
+
+- [v2 插件开发指南](plugin-development.md)
+- [v2 插件 API 参考](plugin-api.md)
+- [v2 插件类型化配置](plugin-config.md)

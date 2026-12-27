@@ -32,9 +32,13 @@ type Context struct {
 	Ctx     context.Context
 	Account *identity.AccountRef
 	Scope   Scope
-	Emitter effect.Emitter
-	State   state.Store
-	Engine  *engine.Engine
+	// PluginName 是当前插件在 Manifest 中声明的名字。
+	// Host 在 Setup/Activate/Deactivate/Teardown/Reload 构造的 Context 中都会填充；
+	// 手工构造的 Context 可能为空字符串。供日志、错误信息与类型化辅助函数使用。
+	PluginName string
+	Emitter    effect.Emitter
+	State      state.Store
+	Engine     *engine.Engine
 	// Services 是 Setup 时的依赖/共享服务快照。
 	// 同 scope 依赖插件被 reload/disable/enable 后，这里的旧引用不会自动更新；
 	// 需要持续访问时用 Context.ResolveDep 重新解析（#308）。
@@ -96,7 +100,8 @@ type Context struct {
 	// Resolver 允许运行期重新解析跨 scope 依赖。
 	Resolver Resolver
 
-	depScopes map[string]Scope
+	depScopes    map[string]Scope
+	declaredDeps map[string]bool
 	// depRevisions 记录同 scope 依赖注入时的实例 revision（#308）。
 	// Host generation 只在 Prepare 时变化，同 incarnation 内的 reload 不会改变它，
 	// 因此同 scope 依赖是否被替换只能按实例 revision 判断。
@@ -1314,10 +1319,12 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 	}
 	generations := make(map[string]Generation)
 	scopes := make(map[string]Scope)
+	declaredDeps := make(map[string]bool)
 	depRevisions := make(map[string]uint64)
 	if _, ok := h.cfg.Registry.Manifest(name); ok {
 		deps := h.cfg.Registry.dependencies(name)
 		for _, dep := range deps.all() {
+			declaredDeps[dep.Name] = true
 			if inst, ok := instances[dep.Name]; ok {
 				services[dep.Name] = inst
 				generations[dep.Name] = generation
@@ -1396,6 +1403,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Ctx:             ctx,
 		Account:         h.cfg.Account,
 		Scope:           h.cfg.Scope,
+		PluginName:      name,
 		Emitter:         h.cfg.Emitter,
 		State:           h.pluginStateStore(name),
 		Engine:          regEngine,
@@ -1431,6 +1439,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		AdminRoutes:  routesReg,
 		AITools:      aiToolsReg,
 		depScopes:    scopes,
+		declaredDeps: declaredDeps,
 		depRevisions: depRevisions,
 		host:         h,
 	}
