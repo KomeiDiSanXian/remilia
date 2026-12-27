@@ -182,13 +182,18 @@ func TestNativeDevSessionLifecycleReloadAndRollback820(t *testing.T) {
 	dir := generateNativeProject(t, "native-dev-test")
 	watcher := newFakeWatcher820()
 	var (
-		logMu sync.Mutex
-		logs  []string
+		logMu     sync.Mutex
+		logs      []string
+		logNotify = make(chan struct{}, 1)
 	)
 	onLog := func(line string) {
 		logMu.Lock()
 		logs = append(logs, line)
 		logMu.Unlock()
+		select {
+		case logNotify <- struct{}{}:
+		default:
+		}
 	}
 	reloads := make(chan error, 4)
 	dev, err := nativedev.NewSession(context.Background(), nativedev.Options{
@@ -291,11 +296,22 @@ func TestNativeDevSessionLifecycleReloadAndRollback820(t *testing.T) {
 	if count, ok := stateValue(res, "plugin/native-dev-test/native-dev-test", "count"); !ok || count != "4" {
 		t.Fatalf("state after source reload = %+v, want count=4", res.State)
 	}
-	logMu.Lock()
-	logJoined := strings.Join(logs, "\n")
-	logMu.Unlock()
-	if !strings.Contains(logJoined, "native-dev-log-line") {
-		t.Fatalf("runner logs missing plugin stdout line: %q", logJoined)
+	// #873：插件 stdout 与协议响应走独立管道，日志由后台 goroutine 异步转发；
+	// 用 OnLog 通知等待目标日志到达，避免依赖调度顺序造成偶发失败。
+	logDeadline := time.NewTimer(5 * time.Second)
+	defer logDeadline.Stop()
+	for {
+		logMu.Lock()
+		logJoined := strings.Join(logs, "\n")
+		logMu.Unlock()
+		if strings.Contains(logJoined, "native-dev-log-line") {
+			break
+		}
+		select {
+		case <-logNotify:
+		case <-logDeadline.C:
+			t.Fatalf("runner logs missing plugin stdout line: %q", logJoined)
+		}
 	}
 
 	// 构建失败保留旧 Runner 与状态。
