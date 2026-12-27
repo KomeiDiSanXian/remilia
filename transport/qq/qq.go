@@ -1916,7 +1916,7 @@ func (a *Adapter) doJSON(ctx context.Context, method, path string, payload any) 
 // 统一处理 HTTP 状态、响应体 err_code/code 业务错误码，以及文档规定的
 // 40011027（AccessToken 无效或过期）刷新后最多重试一次。
 func (a *Adapter) doAPI(ctx context.Context, method, path string, body []byte) ([]byte, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		token, err := a.accessToken(ctx)
 		if err != nil {
 			return nil, err
