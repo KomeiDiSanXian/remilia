@@ -30,6 +30,24 @@ var eventDataRefTypes = map[string]struct{}{
 	"CHANNEL_DELETE":                 {},
 	"MESSAGE_AUDIT_PASS":             {},
 	"MESSAGE_AUDIT_REJECT":           {},
+	// #865：论坛/开放论坛与语音成员事件（与 #861 白名单共用 qq:event_data）。
+	"FORUM_THREAD_CREATE":                {},
+	"FORUM_THREAD_UPDATE":                {},
+	"FORUM_THREAD_DELETE":                {},
+	"FORUM_POST_CREATE":                  {},
+	"FORUM_POST_DELETE":                  {},
+	"FORUM_REPLY_CREATE":                 {},
+	"FORUM_REPLY_DELETE":                 {},
+	"FORUM_PUBLISH_AUDIT_RESULT":         {},
+	"OPEN_FORUM_THREAD_CREATE":           {},
+	"OPEN_FORUM_THREAD_UPDATE":           {},
+	"OPEN_FORUM_THREAD_DELETE":           {},
+	"OPEN_FORUM_POST_CREATE":             {},
+	"OPEN_FORUM_POST_DELETE":             {},
+	"OPEN_FORUM_REPLY_CREATE":            {},
+	"OPEN_FORUM_REPLY_DELETE":            {},
+	"AUDIO_OR_LIVE_CHANNEL_MEMBER_ENTER": {},
+	"AUDIO_OR_LIVE_CHANNEL_MEMBER_EXIT":  {},
 }
 
 func applyEventDataRef(ev *event.Event, eventType string, dataRaw []byte) {

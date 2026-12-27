@@ -835,6 +835,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		OwnerID          string           `json:"owner_id"`
 		OpUserID         string           `json:"op_user_id"`
 		ApplyAt          string           `json:"apply_at"`
+		AuthorID         string           `json:"author_id"`
 		MessageType      int              `json:"message_type"`
 		MessageScene     messageScene     `json:"message_scene"`
 		ARKData          jsonx.RawMessage `json:"ark_data"`
@@ -879,6 +880,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	ev.Sender.ID = firstNonEmpty(
 		data.Author.MemberOpenID, data.Author.UserOpenID, data.Author.ID,
 		data.MemberOpenID, data.OpMemberOpenID, data.OpenID, data.UserOpenID, data.GroupMemberOpenID,
+		data.AuthorID,
 	)
 	ev.Sender.DisplayName = firstNonEmpty(data.Author.MemberNickname, data.Author.Username, data.Username)
 	ev.Sender.AvatarURL = data.Author.Avatar
@@ -1161,7 +1163,7 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 	}
 	applyInboundRefs(&ev, data.MessageType, data.ARKData, data.Nudge, rawMsgElements, data.MessageScene)
-	// #861：非消息/非互动白名单事件保留原始内层 d JSON，补齐未建模字段。
+	// #861/#865：非消息/非互动白名单事件与论坛/开放论坛/语音成员事件保留原始内层 d JSON。
 	applyEventDataRef(&ev, eventType, dataRaw)
 	// 被动回复 ticket：消息事件用 msg_id，事件回复用外层 envelope event_id（#825）。
 	// #824：窗口按场景区分：单聊/群聊 60 分钟，频道/频道私信及其他事件 5 分钟。
