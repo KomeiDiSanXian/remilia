@@ -812,6 +812,31 @@ type ForumManager interface {
 	DeleteForumThread(ctx context.Context, channelID, threadID string) error
 }
 
+// ChannelAudioControl 是 QQ 频道音频控制参数（AudioControl）。
+type ChannelAudioControl struct {
+	// Status 是播放状态：0=开始，1=暂停，2=继续，3=停止。
+	Status int
+	// AudioURL 仅在 Status=AudioStatusStart 时使用。
+	AudioURL string
+	// Text 是可选状态文本，仅在 Status=AudioStatusStart 时使用。
+	Text string
+}
+
+// 频道音频播放状态常量（QQ AudioControl.STATUS）。
+const (
+	AudioStatusStart  = 0
+	AudioStatusPause  = 1
+	AudioStatusResume = 2
+	AudioStatusStop   = 3
+)
+
+// ChannelAudioManager 是 QQ 语音子频道音频控制与上麦/下麦能力。
+type ChannelAudioManager interface {
+	ControlChannelAudio(ctx context.Context, channelID string, control ChannelAudioControl) error
+	JoinChannelMic(ctx context.Context, channelID string) error
+	LeaveChannelMic(ctx context.Context, channelID string) error
+}
+
 // ProxyResponse 是代理下载的结果。
 type ProxyResponse struct {
 	StatusCode int
