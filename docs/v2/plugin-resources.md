@@ -151,6 +151,10 @@ func newDescriptor() *plugin.Descriptor {
 - **Disable/Teardown**：`Deactivate` 调用 `Stop`、`Teardown` 调用 `Close`；`Close`
   的错误会经 Host teardown 路径合并返回。
 
+## 内置插件示例
+
+`builtin/ratelimit`（清理过期封禁/窗口）、`builtin/auditlog` 与 `builtin/messagelog`（周期保留清理）已采用 `plugin.Resources` 管理后台 worker：`Setup` 创建作用域并登记 worker/存储 closer，`Activate` 启动、`Deactivate` 停止、`Teardown`/`Close` 关闭资源并等待 worker 退出后再关闭存储。测试钩子（`newTicker`、`onPurge`/`onRetention`、直接 `startPurge`/`startRetention` 与手工构造 `Plugin`）保持兼容。
+
 ## 确定性测试建议
 
 测试 worker 启停、取消与清理顺序时使用 channel/barrier、`context.WithCancel` 或

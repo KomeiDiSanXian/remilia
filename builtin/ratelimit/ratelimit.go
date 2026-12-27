@@ -131,10 +131,9 @@ type Plugin struct {
 	newTicker func(time.Duration) (<-chan time.Time, func())
 	onPurge   func()
 
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	closeErr  error
+	resources     *plugin.Resources
+	resourcesOnce sync.Once
+	workerOnce    sync.Once
 }
 
 // New 返回插件工厂描述符。
@@ -163,7 +162,19 @@ func New() *plugin.Descriptor {
 	}
 	d.Activate = func(pctx *plugin.Context) error {
 		if instance != nil {
-			instance.startPurge(pctx.Ctx)
+			return instance.startPurge(pctx.Ctx)
+		}
+		return nil
+	}
+	d.Deactivate = func(*plugin.Context) error {
+		if instance != nil {
+			return instance.stopPurge()
+		}
+		return nil
+	}
+	d.Teardown = func(*plugin.Context) error {
+		if instance != nil {
+			return instance.Close()
 		}
 		return nil
 	}
@@ -204,6 +215,8 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
 	}
+	p.initResources(pctx)
+	p.registerPurgeWorker()
 	p.registerMatchers()
 	p.registerCommands()
 	return p, nil
@@ -698,48 +711,70 @@ func (p *Plugin) pruneWindowsLocked(now time.Time) {
 	}
 }
 
-func (p *Plugin) startPurge(parent context.Context) {
-	if p.cfg.purgeInterval <= 0 {
-		return
-	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
-	p.cancel = cancel
-	p.wg.Go(func() {
-		var ticks <-chan time.Time
-		var stop func()
-		if p.newTicker != nil {
-			ticks, stop = p.newTicker(p.cfg.purgeInterval)
-		} else {
-			ticker := time.NewTicker(p.cfg.purgeInterval)
-			ticks, stop = ticker.C, ticker.Stop
-		}
-		defer stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticks:
-				p.purgeExpired(ctx)
-				if p.onPurge != nil {
-					p.onPurge()
-				}
-			}
+func (p *Plugin) initResources(pctx *plugin.Context) *plugin.Resources {
+	p.resourcesOnce.Do(func() {
+		if p.resources == nil {
+			p.resources = plugin.NewResources(pctx)
 		}
 	})
+	return p.resources
+}
+
+func (p *Plugin) registerPurgeWorker() {
+	p.workerOnce.Do(func() {
+		if p.cfg.purgeInterval <= 0 {
+			return
+		}
+		p.initResources(nil).Go(p.purgeLoop)
+	})
+}
+
+func (p *Plugin) startPurge(parent context.Context) error {
+	if p.cfg.purgeInterval <= 0 {
+		return nil
+	}
+	res := p.initResources(nil)
+	p.registerPurgeWorker()
+	return res.Start(resourcesStartContext(parent))
+}
+
+func (p *Plugin) stopPurge() error {
+	return p.initResources(nil).Stop(context.Background())
+}
+
+func (p *Plugin) purgeLoop(ctx context.Context) {
+	var ticks <-chan time.Time
+	var stop func()
+	if p.newTicker != nil {
+		ticks, stop = p.newTicker(p.cfg.purgeInterval)
+	} else {
+		ticker := time.NewTicker(p.cfg.purgeInterval)
+		ticks, stop = ticker.C, ticker.Stop
+	}
+	defer stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			p.purgeExpired(ctx)
+			if p.onPurge != nil {
+				p.onPurge()
+			}
+		}
+	}
+}
+
+func resourcesStartContext(parent context.Context) context.Context {
+	if parent == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(parent)
 }
 
 // Close 停止后台清理循环；Host 在 Teardown 时调用。
 func (p *Plugin) Close() error {
-	p.closeOnce.Do(func() {
-		if p.cancel != nil {
-			p.cancel()
-		}
-		p.wg.Wait()
-	})
-	return p.closeErr
+	return p.initResources(nil).Close(context.Background())
 }
 
 // Bans 返回当前封禁快照（测试/诊断）。

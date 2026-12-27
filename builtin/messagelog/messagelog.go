@@ -72,15 +72,15 @@ type Plugin struct {
 	logger            *slog.Logger
 	store             historyStore
 	engine            *engine.Engine
+	offline           bool
 
 	// onRetention 是测试钩子：每轮后台清理后调用。
 	onRetention func()
 	newTicker   func(time.Duration) (<-chan time.Time, func())
 
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	closeErr  error
+	resources     *plugin.Resources
+	resourcesOnce sync.Once
+	workerOnce    sync.Once
 }
 
 type config struct {
@@ -102,7 +102,8 @@ type Config struct {
 
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
-	return &plugin.Descriptor{
+	var instance *Plugin
+	d := &plugin.Descriptor{
 		Manifest: plugin.Manifest{
 			APIVersion:  "v2",
 			Name:        "messagelog",
@@ -113,8 +114,38 @@ func New() *plugin.Descriptor {
 			Isolation:   plugin.IsolationInProc,
 		},
 		ConfigSchema: plugin.MustSchemaFor[Config](),
-		Setup:        setup,
 	}
+	d.Setup = func(pctx *plugin.Context) (any, error) {
+		inst, err := setup(pctx)
+		if err != nil {
+			return nil, err
+		}
+		p, ok := inst.(*Plugin)
+		if !ok {
+			return nil, fmt.Errorf("messagelog: setup returned %T, want *Plugin", inst)
+		}
+		instance = p
+		return p, nil
+	}
+	d.Activate = func(pctx *plugin.Context) error {
+		if instance == nil || instance.offline {
+			return nil
+		}
+		return instance.startRetention(pctx.Ctx)
+	}
+	d.Deactivate = func(*plugin.Context) error {
+		if instance != nil {
+			return instance.stopRetention()
+		}
+		return nil
+	}
+	d.Teardown = func(*plugin.Context) error {
+		if instance != nil {
+			return instance.Close()
+		}
+		return nil
+	}
+	return d
 }
 
 func setup(pctx *plugin.Context) (any, error) {
@@ -148,11 +179,13 @@ func setup(pctx *plugin.Context) (any, error) {
 		logger:            logger,
 		store:             store,
 		engine:            pctx.Engine,
+		offline:           offline,
 	}
+	p.initResources(pctx)
 	if !offline {
-		// Setup 里先跑一轮保留清理；后台周期任务在 Close 时停止。
+		// Setup 里先跑一轮保留清理；后台周期任务由 Activate 启动、Close 停止。
 		p.runRetention(pctx.Ctx)
-		p.startRetention(pctx.Ctx)
+		p.registerRetentionWorker()
 	}
 	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage, event.KindGuildMessage, event.KindMessageUpdate} {
 		pctx.Engine.On(kind).
@@ -246,21 +279,48 @@ func (p *Plugin) runRetention(ctx context.Context) {
 //
 // Host 会用带超时的 context 包裹 Setup/Activate，并在返回后立即 cancel；
 // 因此后台 goroutine 不能直接使用 pctx.Ctx，否则会在 Setup 结束时被取消。
-func (p *Plugin) startRetention(parent context.Context) {
+func (p *Plugin) initResources(pctx *plugin.Context) *plugin.Resources {
+	p.resourcesOnce.Do(func() {
+		if p.resources == nil {
+			p.resources = plugin.NewResources(pctx)
+		}
+		if p.store != nil {
+			p.resources.AddCloser(p.store)
+		}
+	})
+	return p.resources
+}
+
+func (p *Plugin) registerRetentionWorker() {
+	p.workerOnce.Do(func() {
+		if p.retentionInterval <= 0 {
+			return
+		}
+		p.initResources(nil).Go(p.retentionLoop)
+	})
+}
+
+func (p *Plugin) startRetention(parent context.Context) error {
 	if p.retentionInterval <= 0 {
-		return
+		return nil
 	}
+	res := p.initResources(nil)
+	p.registerRetentionWorker()
+	return res.Start(resourcesStartContext(parent))
+}
+
+func (p *Plugin) stopRetention() error {
+	return p.initResources(nil).Stop(context.Background())
+}
+
+func resourcesStartContext(parent context.Context) context.Context {
 	if parent == nil {
-		parent = context.Background()
+		return context.Background()
 	}
-	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
-	p.cancel = cancel
-	p.wg.Add(1)
-	go p.retentionLoop(ctx)
+	return context.WithoutCancel(parent)
 }
 
 func (p *Plugin) retentionLoop(ctx context.Context) {
-	defer p.wg.Done()
 	var ticks <-chan time.Time
 	var stop func()
 	if p.newTicker != nil {
@@ -388,16 +448,7 @@ func (p *Plugin) readError(c *engine.Context, err error) error {
 }
 
 // Close 实现 io.Closer；Host 在 Teardown 时自动调用。
+// Resources.Close 先停止后台清理并等待退出，再通过 LIFO cleanup 关闭存储。
 func (p *Plugin) Close() error {
-	p.closeOnce.Do(func() {
-		if p.cancel != nil {
-			p.cancel()
-		}
-		// 等待后台清理循环退出，避免 Close 返回后仍访问已关闭的存储。
-		p.wg.Wait()
-		if p.store != nil {
-			p.closeErr = p.store.Close()
-		}
-	})
-	return p.closeErr
+	return p.initResources(nil).Close(context.Background())
 }
