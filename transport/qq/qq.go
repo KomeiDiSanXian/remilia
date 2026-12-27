@@ -925,17 +925,20 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "qq/" + eventType
 	}
-	// 被动回复 ticket：消息事件用 msg_id，互动事件用 event_id。
+	// 被动回复 ticket：消息事件用 msg_id，事件回复用外层 envelope event_id（#825）。
 	// #824：窗口按场景区分：单聊/群聊 60 分钟，频道/频道私信及其他事件 5 分钟。
+	// 频道/频道私信的事件回复支持 GUILD_MEMBER_*、MESSAGE_REACTION_* 等，
+	// C2C/群聊支持 C2C_MSG_RECEIVE、FRIEND_ADD、GROUP_ADD_ROBOT 等。
+	receiptKey := string(d.Receipt)
 	switch ev.Kind {
 	case event.KindPrivateMessage, event.KindGroupMessage:
 		if data.ID != "" {
-			a.putTicket(string(d.Receipt), data.ID, "", passiveTTLForEvent(eventType))
+			a.putTicket(receiptKey, data.ID, "", passiveTTLForEvent(eventType))
 		}
-	case event.KindInteraction:
+	default:
 		// #216：QQ 被动 event_id 必须使用外层 envelope id，而不是内层 d.id。
 		if eventID := firstNonEmpty(outerID, data.ID); eventID != "" {
-			a.putTicket(string(d.Receipt), "", eventID, passiveTTL)
+			a.putTicket(receiptKey, "", eventID, passiveTTL)
 		}
 	}
 	return ev, nil
@@ -1065,12 +1068,15 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	params := map[string]any{}
 	var method, path string
 	passiveReply := false
+	channelPassive := false
 	chatID := e.Chat.ID
 	if chatID == "" {
 		return transport.RawCommand{}, errors.New("qq: chat id is required")
 	}
 	group := e.Chat.IsGroup && e.Chat.ParentID == ""
-	guild := e.Chat.ParentID != ""
+	dm := e.Chat.IsDM && e.Chat.ParentID != ""
+	guild := e.Chat.ParentID != "" && !dm
+	channel := guild || dm
 	switch e.Action {
 	case effect.ActionSend:
 		text := textOf(e.Message.Segments)
@@ -1086,7 +1092,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			return transport.RawCommand{}, errors.New("qq: empty content")
 		}
 		switch {
-		case mediaType != 0 && !guild:
+		case mediaType != 0 && !channel:
 			// 富媒体消息（msg_type=7）不能同时携带 Markdown/ARK；正文
 			// 降级为纯文本，保证图片和说明文字都不丢。
 			passiveReply = true
@@ -1103,15 +1109,21 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			if mediaPath != "" {
 				params["media_path"] = mediaPath
 			}
-		case guild:
+		case channel:
 			method = http.MethodPost
-			path = "/channels/" + chatID + "/messages"
+			path = qqChannelMessagePath(chatID, e.Chat.ParentID, dm)
+			// #825：频道/频道私信文档支持 msg_id/event_id 被动回复；无 ReplyTo
+			// 时保持主动消息，不要求 ticket。
+			if e.ReplyTo != "" {
+				passiveReply = true
+				channelPassive = true
+			}
 			// #371：频道消息接口不做 /files 富媒体上传，图片通过 image URL 字段
 			// 由平台转存；不能静默丢掉图片只发正文。频道文件/本地图片当前没有
 			// 可用的 JSON 发送通道，必须返回 typed ErrNotSupported。
 			if mediaType != 0 {
 				if mediaType != 1 || mediaURL == "" {
-					return transport.RawCommand{}, fmt.Errorf("%w: qq guild channel media supports image URLs only", transport.ErrNotSupported)
+					return transport.RawCommand{}, fmt.Errorf("%w: qq channel media supports image URLs only", transport.ErrNotSupported)
 				}
 				if content := qqMediaContent(text, e.Message); content != "" {
 					params["content"] = content
@@ -1186,6 +1198,8 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		method = http.MethodDelete
 		if group {
 			path = "/v2/groups/" + chatID + "/messages/" + e.Message.MessageID
+		} else if dm {
+			path = "/dms/" + e.Chat.ParentID + "/messages/" + e.Message.MessageID
 		} else if !guild {
 			path = "/v2/users/" + chatID + "/messages/" + e.Message.MessageID
 		} else {
@@ -1197,7 +1211,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	var payload []byte
 	var err error
 	if passiveReply {
-		payload, err = a.marshalPassiveReply(e, params, method, path)
+		if channelPassive {
+			payload, err = a.marshalChannelPassiveReply(e, params, method, path)
+		} else {
+			payload, err = a.marshalPassiveReply(e, params, method, path)
+		}
 	} else {
 		payload, err = jsonx.Marshal(map[string]any{"method": method, "path": path, "params": params})
 	}
@@ -1344,6 +1362,26 @@ func (a *Adapter) evictOldestSeqLocked() {
 	}
 }
 
+// marshalChannelPassiveReply 解析频道/频道私信的被动回复 ticket 并附加
+// msg_id 或 event_id（#825）。频道发送接口文档不使用 msg_seq，因此不分配
+// 序号；无 ticket 或已过期返回 effect.ErrReplyWindowExpired。
+func (a *Adapter) marshalChannelPassiveReply(e effect.Effect, params map[string]any, method, path string) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t, ok := a.ticketLocked(e.ReplyTo, a.timeNow())
+	if !ok {
+		return nil, effect.ErrReplyWindowExpired
+	}
+	if t.msgID != "" {
+		params["msg_id"] = t.msgID
+	} else if t.eventID != "" {
+		params["event_id"] = t.eventID
+	} else {
+		return nil, effect.ErrReplyWindowExpired
+	}
+	return jsonx.Marshal(map[string]any{"method": method, "path": path, "params": params})
+}
+
 // marshalPassiveReply 在持有 a.mu 的情况下解析被动回复 ticket、为该效果
 // 分配/复用 msg_seq 并序列化命令（#592）。校验或编码失败时不会留下已消耗
 // 的序号；同一效果重复编码（outbox/网络重试）返回完全一致的 payload。
@@ -1400,6 +1438,15 @@ func qqBasePath(chatID string, group bool) string {
 		return "/v2/groups/" + chatID
 	}
 	return "/v2/users/" + chatID
+}
+
+// qqChannelMessagePath 返回频道子频道或频道私信的消息接口路径（#825）。
+// 频道私信文档使用 /dms/{guild_id}/messages，普通子频道使用 /channels/{channel_id}/messages。
+func qqChannelMessagePath(chatID, guildID string, dm bool) string {
+	if dm {
+		return "/dms/" + guildID + "/messages"
+	}
+	return "/channels/" + chatID + "/messages"
 }
 
 // qqMarkdown 返回可直接发送的 Markdown 正文；超长或为空时返回空串，
