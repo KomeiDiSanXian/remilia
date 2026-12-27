@@ -1589,7 +1589,6 @@ func TestConcurrentEmitAndOutboxReadsAreRaceClean(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	for i := range workers {
-		i := i
 		wg.Go(func() {
 			<-start
 			if err := env.SendMessage(fmt.Sprintf("msg-%02d", i)); err != nil {
