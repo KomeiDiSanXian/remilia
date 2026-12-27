@@ -215,6 +215,62 @@ type GroupJoinRequestManager interface {
 	DecideGroupJoinRequest(ctx context.Context, groupID, memberID string, decision GroupJoinDecision) error
 }
 
+// JoinApprovalStrategy 是 QQ 群入群自动审批策略。
+type JoinApprovalStrategy struct {
+	ID                 string
+	GroupOpenIDs       []string
+	GroupIDs           []string
+	WhitelistUserCount int
+	Enabled            bool
+	ExpireAt           time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	Remark             string
+}
+
+// JoinApprovalStrategyCreate 是创建入群自动审批策略的参数。
+// GroupOpenIDs 与 GroupIDs 必须二选一，各最多 100 个。
+type JoinApprovalStrategyCreate struct {
+	GroupOpenIDs []string
+	GroupIDs     []string
+	Enabled      *bool
+	ExpireAt     *time.Time
+	Remark       string
+}
+
+// JoinApprovalGroupAction 是修改策略时增删关联群的操作。
+// GroupOpenIDs 与 GroupIDs 必须二选一，各最多 100 个。
+type JoinApprovalGroupAction struct {
+	Add          bool
+	GroupOpenIDs []string
+	GroupIDs     []string
+}
+
+// JoinApprovalStrategyPatch 是修改入群自动审批策略的参数（nil 字段不修改）。
+type JoinApprovalStrategyPatch struct {
+	Enabled     *bool
+	ExpireAt    *time.Time
+	GroupAction *JoinApprovalGroupAction
+	Remark      *string
+}
+
+// JoinApprovalWhitelistResult 是修改策略白名单后的返回结果。
+type JoinApprovalWhitelistResult struct {
+	StrategyID         string
+	WhitelistUserCount int
+	UpdatedAt          time.Time
+}
+
+// JoinApprovalStrategyManager 是入群自动审批策略管理能力。
+type JoinApprovalStrategyManager interface {
+	ListJoinApprovalStrategies(ctx context.Context) ([]JoinApprovalStrategy, error)
+	CreateJoinApprovalStrategy(ctx context.Context, input JoinApprovalStrategyCreate) (JoinApprovalStrategy, error)
+	UpdateJoinApprovalStrategy(ctx context.Context, strategyID string, patch JoinApprovalStrategyPatch) (JoinApprovalStrategy, error)
+	DeleteJoinApprovalStrategy(ctx context.Context, strategyID string) error
+	ExecuteJoinApprovalStrategy(ctx context.Context, strategyID string) error
+	UpdateJoinApprovalWhitelist(ctx context.Context, strategyID string, users []string, add bool) (JoinApprovalWhitelistResult, error)
+}
+
 // UserInfoProvider 是用户信息查询能力。
 type UserInfoProvider interface {
 	GetUserInfo(ctx context.Context, userID string) (UserProfile, error)

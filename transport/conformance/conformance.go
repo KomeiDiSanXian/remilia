@@ -197,6 +197,7 @@ var interfaceSpecs = []struct {
 	{"GroupBlacklistManager", func(v any) bool { _, ok := v.(transport.GroupBlacklistManager); return ok }},
 	{"GroupMuteStateProvider", func(v any) bool { _, ok := v.(transport.GroupMuteStateProvider); return ok }},
 	{"GroupJoinRequestManager", func(v any) bool { _, ok := v.(transport.GroupJoinRequestManager); return ok }},
+	{"JoinApprovalStrategyManager", func(v any) bool { _, ok := v.(transport.JoinApprovalStrategyManager); return ok }},
 	{"UserInfoProvider", func(v any) bool { _, ok := v.(transport.UserInfoProvider); return ok }},
 	{"SessionNotifier", func(v any) bool { _, ok := v.(transport.SessionNotifier); return ok }},
 	{"MessageHistoryProvider", func(v any) bool { _, ok := v.(transport.MessageHistoryProvider); return ok }},

@@ -641,14 +641,293 @@ func (a *Adapter) GetUserAvatarURL(ctx context.Context, userID string) (string, 
 	return p.AvatarURL, nil
 }
 
+// Join approval strategy management（#841）。
+
+const (
+	maxJoinApprovalGroups        = 100
+	maxJoinApprovalWhitelist     = 10000
+	joinApprovalStrategyEndpoint = "/v2/groups/join_approval_strategy"
+)
+
+type qqJoinApprovalStrategy struct {
+	StrategyID         string   `json:"strategy_id"`
+	GroupOpenIDs       []string `json:"group_openids"`
+	GroupIDs           []string `json:"group_ids"`
+	WhitelistUserCount int      `json:"whitelist_user_count"`
+	IsEnable           string   `json:"is_enable"`
+	ExpireAt           string   `json:"expire_at"`
+	CreatedAt          string   `json:"created_at"`
+	UpdatedAt          string   `json:"updated_at"`
+	Remark             string   `json:"remark"`
+}
+
+func qqParseOptionalTime(raw string) time.Time {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+func (s qqJoinApprovalStrategy) transport() transport.JoinApprovalStrategy {
+	return transport.JoinApprovalStrategy{
+		ID:                 s.StrategyID,
+		GroupOpenIDs:       append([]string(nil), s.GroupOpenIDs...),
+		GroupIDs:           append([]string(nil), s.GroupIDs...),
+		WhitelistUserCount: s.WhitelistUserCount,
+		Enabled:            s.IsEnable == "on",
+		ExpireAt:           qqParseOptionalTime(s.ExpireAt),
+		CreatedAt:          qqParseOptionalTime(s.CreatedAt),
+		UpdatedAt:          qqParseOptionalTime(s.UpdatedAt),
+		Remark:             s.Remark,
+	}
+}
+
+func validateJoinApprovalGroups(openIDs, groupIDs []string) error {
+	if (len(openIDs) == 0) == (len(groupIDs) == 0) {
+		return errors.New("qq: group_openids and group_ids must be mutually exclusive and one is required")
+	}
+	if len(openIDs) > maxJoinApprovalGroups || len(groupIDs) > maxJoinApprovalGroups {
+		return fmt.Errorf("qq: join approval strategy group list exceeds %d", maxJoinApprovalGroups)
+	}
+	return nil
+}
+
+// ListJoinApprovalStrategies 实现 transport.JoinApprovalStrategyManager（#841）。
+func (a *Adapter) ListJoinApprovalStrategies(ctx context.Context) ([]transport.JoinApprovalStrategy, error) {
+	var out []transport.JoinApprovalStrategy
+	cursor := ""
+	seen := make(map[string]struct{})
+	total := 0
+	for page := 1; page <= maxGroupMemberPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cursor != "" {
+			seen[cursor] = struct{}{}
+		}
+		path := joinApprovalStrategyEndpoint + "?limit=50"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		raw, err := a.doJSON(ctx, http.MethodGet, path, map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			Strategies []qqJoinApprovalStrategy `json:"strategies"`
+			NextCursor string                   `json:"next_cursor"`
+		}
+		if err := jsonx.Unmarshal(raw, &result); err != nil {
+			return nil, err
+		}
+		if total+len(result.Strategies) > maxGroupMemberListMembers {
+			return nil, fmt.Errorf("%w: exceeds %d join approval strategies", ErrGroupListLimit, maxGroupMemberListMembers)
+		}
+		total += len(result.Strategies)
+		for _, item := range result.Strategies {
+			out = append(out, item.transport())
+		}
+		if result.NextCursor == "" {
+			return out, nil
+		}
+		if result.NextCursor == cursor {
+			return nil, fmt.Errorf("%w: cursor %q repeats immediately", ErrGroupListCycle, result.NextCursor)
+		}
+		if _, ok := seen[result.NextCursor]; ok {
+			return nil, fmt.Errorf("%w: cursor %q revisited", ErrGroupListCycle, result.NextCursor)
+		}
+		cursor = result.NextCursor
+	}
+	return nil, fmt.Errorf("%w: exceeds %d pages", ErrGroupListPageLimit, maxGroupMemberPages)
+}
+
+// CreateJoinApprovalStrategy 实现 transport.JoinApprovalStrategyManager（#841）。
+func (a *Adapter) CreateJoinApprovalStrategy(ctx context.Context, input transport.JoinApprovalStrategyCreate) (transport.JoinApprovalStrategy, error) {
+	if err := validateJoinApprovalGroups(input.GroupOpenIDs, input.GroupIDs); err != nil {
+		return transport.JoinApprovalStrategy{}, err
+	}
+	body := map[string]any{}
+	if len(input.GroupOpenIDs) > 0 {
+		body["group_openids"] = append([]string(nil), input.GroupOpenIDs...)
+	} else {
+		body["group_ids"] = append([]string(nil), input.GroupIDs...)
+	}
+	if input.Enabled != nil {
+		body["is_enable"] = "off"
+		if *input.Enabled {
+			body["is_enable"] = "on"
+		}
+	}
+	if input.ExpireAt != nil && !input.ExpireAt.IsZero() {
+		body["expire_at"] = input.ExpireAt.Format(time.RFC3339)
+	}
+	if input.Remark != "" {
+		body["remark"] = input.Remark
+	}
+	raw, err := a.doJSON(ctx, http.MethodPost, joinApprovalStrategyEndpoint, body)
+	if err != nil {
+		return transport.JoinApprovalStrategy{}, err
+	}
+	var result struct {
+		StrategyID string `json:"strategy_id"`
+		IsEnable   string `json:"is_enable"`
+		ExpireAt   string `json:"expire_at"`
+	}
+	if err := jsonx.Unmarshal(raw, &result); err != nil {
+		return transport.JoinApprovalStrategy{}, err
+	}
+	if result.StrategyID == "" {
+		return transport.JoinApprovalStrategy{}, errors.New("qq: create join approval strategy returned no strategy_id")
+	}
+	out := transport.JoinApprovalStrategy{
+		ID:           result.StrategyID,
+		GroupOpenIDs: append([]string(nil), input.GroupOpenIDs...),
+		GroupIDs:     append([]string(nil), input.GroupIDs...),
+		Enabled:      result.IsEnable == "on",
+		ExpireAt:     qqParseOptionalTime(result.ExpireAt),
+		Remark:       input.Remark,
+	}
+	if result.IsEnable == "" && input.Enabled != nil {
+		out.Enabled = *input.Enabled
+	}
+	return out, nil
+}
+
+// UpdateJoinApprovalStrategy 实现 transport.JoinApprovalStrategyManager（#841）。
+func (a *Adapter) UpdateJoinApprovalStrategy(ctx context.Context, strategyID string, patch transport.JoinApprovalStrategyPatch) (transport.JoinApprovalStrategy, error) {
+	if strings.TrimSpace(strategyID) == "" {
+		return transport.JoinApprovalStrategy{}, errors.New("qq: join approval strategy id is required")
+	}
+	if patch.Enabled == nil && patch.ExpireAt == nil && patch.GroupAction == nil && patch.Remark == nil {
+		return transport.JoinApprovalStrategy{}, errors.New("qq: join approval strategy patch is empty")
+	}
+	body := map[string]any{}
+	if patch.Enabled != nil {
+		body["is_enable"] = "off"
+		if *patch.Enabled {
+			body["is_enable"] = "on"
+		}
+	}
+	if patch.ExpireAt != nil {
+		if patch.ExpireAt.IsZero() {
+			body["expire_at"] = ""
+		} else {
+			body["expire_at"] = patch.ExpireAt.Format(time.RFC3339)
+		}
+	}
+	if patch.Remark != nil {
+		body["remark"] = *patch.Remark
+	}
+	if patch.GroupAction != nil {
+		if err := validateJoinApprovalGroups(patch.GroupAction.GroupOpenIDs, patch.GroupAction.GroupIDs); err != nil {
+			return transport.JoinApprovalStrategy{}, err
+		}
+		action := map[string]any{"op": "del"}
+		if patch.GroupAction.Add {
+			action["op"] = "add"
+		}
+		if len(patch.GroupAction.GroupOpenIDs) > 0 {
+			action["group_openids"] = append([]string(nil), patch.GroupAction.GroupOpenIDs...)
+		} else {
+			action["group_ids"] = append([]string(nil), patch.GroupAction.GroupIDs...)
+		}
+		body["group_action"] = action
+	}
+	raw, err := a.doJSON(ctx, http.MethodPatch, joinApprovalStrategyEndpoint+"/"+url.PathEscape(strategyID), body)
+	if err != nil {
+		return transport.JoinApprovalStrategy{}, err
+	}
+	var result struct {
+		IsEnable string `json:"is_enable"`
+		ExpireAt string `json:"expire_at"`
+	}
+	if err := jsonx.Unmarshal(raw, &result); err != nil {
+		return transport.JoinApprovalStrategy{}, err
+	}
+	out := transport.JoinApprovalStrategy{
+		ID:       strategyID,
+		Enabled:  result.IsEnable == "on",
+		ExpireAt: qqParseOptionalTime(result.ExpireAt),
+	}
+	if result.IsEnable == "" && patch.Enabled != nil {
+		out.Enabled = *patch.Enabled
+	}
+	if result.ExpireAt == "" && patch.ExpireAt != nil {
+		out.ExpireAt = *patch.ExpireAt
+	}
+	if patch.Remark != nil {
+		out.Remark = *patch.Remark
+	}
+	return out, nil
+}
+
+// DeleteJoinApprovalStrategy 实现 transport.JoinApprovalStrategyManager（#841）。
+func (a *Adapter) DeleteJoinApprovalStrategy(ctx context.Context, strategyID string) error {
+	if strings.TrimSpace(strategyID) == "" {
+		return errors.New("qq: join approval strategy id is required")
+	}
+	_, err := a.doJSON(ctx, http.MethodDelete, joinApprovalStrategyEndpoint+"/"+url.PathEscape(strategyID), map[string]any{})
+	return err
+}
+
+// ExecuteJoinApprovalStrategy 实现 transport.JoinApprovalStrategyManager（#841）。
+func (a *Adapter) ExecuteJoinApprovalStrategy(ctx context.Context, strategyID string) error {
+	if strings.TrimSpace(strategyID) == "" {
+		return errors.New("qq: join approval strategy id is required")
+	}
+	_, err := a.doJSON(ctx, http.MethodPost, joinApprovalStrategyEndpoint+"/"+url.PathEscape(strategyID)+"/execute", map[string]any{})
+	return err
+}
+
+// UpdateJoinApprovalWhitelist 实现 transport.JoinApprovalStrategyManager（#841）。
+func (a *Adapter) UpdateJoinApprovalWhitelist(ctx context.Context, strategyID string, users []string, add bool) (transport.JoinApprovalWhitelistResult, error) {
+	if strings.TrimSpace(strategyID) == "" {
+		return transport.JoinApprovalWhitelistResult{}, errors.New("qq: join approval strategy id is required")
+	}
+	if len(users) == 0 {
+		return transport.JoinApprovalWhitelistResult{}, errors.New("qq: join approval whitelist requires at least one user")
+	}
+	if len(users) > maxJoinApprovalWhitelist {
+		return transport.JoinApprovalWhitelistResult{}, fmt.Errorf("qq: join approval whitelist exceeds %d users per request", maxJoinApprovalWhitelist)
+	}
+	op := "del"
+	if add {
+		op = "add"
+	}
+	raw, err := a.doJSON(ctx, http.MethodPost, joinApprovalStrategyEndpoint+"/"+url.PathEscape(strategyID)+"/whitelist_users", map[string]any{
+		"op":              op,
+		"whitelist_users": append([]string(nil), users...),
+	})
+	if err != nil {
+		return transport.JoinApprovalWhitelistResult{}, err
+	}
+	var result struct {
+		StrategyID         string `json:"strategy_id"`
+		WhitelistUserCount int    `json:"whitelist_user_count"`
+		UpdatedAt          string `json:"updated_at"`
+	}
+	if err := jsonx.Unmarshal(raw, &result); err != nil {
+		return transport.JoinApprovalWhitelistResult{}, err
+	}
+	return transport.JoinApprovalWhitelistResult{
+		StrategyID:         result.StrategyID,
+		WhitelistUserCount: result.WhitelistUserCount,
+		UpdatedAt:          qqParseOptionalTime(result.UpdatedAt),
+	}, nil
+}
+
 var (
-	_ transport.GroupManager              = (*Adapter)(nil)
-	_ transport.AutoModerator             = (*Adapter)(nil)
-	_ transport.GroupInfoProvider         = (*Adapter)(nil)
-	_ transport.UserInfoProvider          = (*Adapter)(nil)
-	_ transport.GroupBotStateProvider     = (*Adapter)(nil)
-	_ transport.GroupAnnouncementProvider = (*Adapter)(nil)
-	_ transport.GroupBlacklistManager     = (*Adapter)(nil)
-	_ transport.GroupMuteStateProvider    = (*Adapter)(nil)
-	_ transport.GroupJoinRequestManager   = (*Adapter)(nil)
+	_ transport.GroupManager                = (*Adapter)(nil)
+	_ transport.AutoModerator               = (*Adapter)(nil)
+	_ transport.GroupInfoProvider           = (*Adapter)(nil)
+	_ transport.UserInfoProvider            = (*Adapter)(nil)
+	_ transport.GroupBotStateProvider       = (*Adapter)(nil)
+	_ transport.GroupAnnouncementProvider   = (*Adapter)(nil)
+	_ transport.GroupBlacklistManager       = (*Adapter)(nil)
+	_ transport.GroupMuteStateProvider      = (*Adapter)(nil)
+	_ transport.GroupJoinRequestManager     = (*Adapter)(nil)
+	_ transport.JoinApprovalStrategyManager = (*Adapter)(nil)
 )
