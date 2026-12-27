@@ -271,6 +271,102 @@ type JoinApprovalStrategyManager interface {
 	UpdateJoinApprovalWhitelist(ctx context.Context, strategyID string, users []string, add bool) (JoinApprovalWhitelistResult, error)
 }
 
+// BotMenuSwitch 是 QQ 自定义菜单开关配置。
+type BotMenuSwitch struct {
+	SwitchID string `json:"switch_id"`
+	Default  bool   `json:"default"`
+}
+
+// BotSubMenuItem 是 QQ 自定义菜单二级项。
+type BotSubMenuItem struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	SendMessage string `json:"send_message,omitempty"`
+	Link        string `json:"link,omitempty"`
+}
+
+// BotMenuItem 是 QQ 自定义菜单一级项。
+type BotMenuItem struct {
+	Name         string           `json:"name"`
+	Type         string           `json:"type"`
+	SubMenuItems []BotSubMenuItem `json:"sub_menu_items,omitempty"`
+	SendMessage  string           `json:"send_message,omitempty"`
+	Link         string           `json:"link,omitempty"`
+	Switch       *BotMenuSwitch   `json:"switch,omitempty"`
+}
+
+// BotMenu 是 QQ 全局自定义菜单配置。
+type BotMenu struct {
+	Items []BotMenuItem `json:"items"`
+}
+
+// BotMenuState 是查询到的菜单状态；未设置菜单时 Menu 为 nil。
+type BotMenuState struct {
+	Version int
+	Menu    *BotMenu
+}
+
+// BotMenuManager 是全局自定义菜单管理能力（QQ 仅 C2C）。
+type BotMenuManager interface {
+	GetBotMenu(ctx context.Context) (BotMenuState, error)
+	SetBotMenu(ctx context.Context, menu BotMenu) (version int, err error)
+}
+
+// CommandPanelItem 是指令面板中的元素。
+type CommandPanelItem struct {
+	Name      string `json:"name,omitempty"`
+	Desc      string `json:"desc,omitempty"`
+	Type      string `json:"type,omitempty"`
+	OnlyAdmin bool   `json:"only_admin,omitempty"`
+	Link      string `json:"link,omitempty"`
+}
+
+// CommandPanel 是指令面板配置内容。
+type CommandPanel struct {
+	Items   []CommandPanelItem `json:"items,omitempty"`
+	Remark  string             `json:"remark,omitempty"`
+	Version int                `json:"version,omitempty"`
+}
+
+// CommandPanelRecord 是指令面板记录。
+type CommandPanelRecord struct {
+	ID           string
+	Scope        string
+	TargetType   string
+	Panel        CommandPanel
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	Version      int
+	UserOpenIDs  []string
+	GroupOpenIDs []string
+}
+
+// CommandPanelCreate 是创建指令面板的参数。
+type CommandPanelCreate struct {
+	Scope        string
+	TargetType   string
+	UserOpenIDs  []string
+	GroupOpenIDs []string
+	Panel        CommandPanel
+}
+
+// CommandPanelTargetPatch 是指令面板关联对象增删参数。
+type CommandPanelTargetPatch struct {
+	Add          bool
+	UserOpenIDs  []string
+	GroupOpenIDs []string
+}
+
+// CommandPanelManager 是指令面板管理能力。
+type CommandPanelManager interface {
+	ListCommandPanels(ctx context.Context, scope string) ([]CommandPanelRecord, error)
+	CreateCommandPanel(ctx context.Context, input CommandPanelCreate) (panelID string, err error)
+	GetCommandPanel(ctx context.Context, panelID string) (CommandPanelRecord, error)
+	UpdateCommandPanel(ctx context.Context, panelID string, panel CommandPanel) (version int, err error)
+	DeleteCommandPanel(ctx context.Context, panelID string) error
+	UpdateCommandPanelTargets(ctx context.Context, panelID string, patch CommandPanelTargetPatch) error
+}
+
 // UserInfoProvider 是用户信息查询能力。
 type UserInfoProvider interface {
 	GetUserInfo(ctx context.Context, userID string) (UserProfile, error)
