@@ -22,6 +22,8 @@ const (
 	RefMessageIdx         = "qq:message_idx"
 	RefRefMsgIdx          = "qq:ref_msg_idx"
 	RefAuthToken          = "qq:auth_token"
+	// RefMsgElements 是完整入站 msg_elements 原始 JSON（含嵌套 ark_data/引用元素，#867）。
+	RefMsgElements = "qq:msg_elements"
 )
 
 func nonEmptyRawJSON(raw jsonx.RawMessage) bool {
@@ -49,7 +51,15 @@ func rawJSONString(v string) jsonx.RawMessage {
 	return raw
 }
 
-func applyInboundRefs(ev *event.Event, messageType int, arkData, nudge jsonx.RawMessage, scene messageScene) {
+func nonEmptyRawElementsJSON(raw jsonx.RawMessage) bool {
+	if !nonEmptyRawJSON(raw) {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "[]" && trimmed != "{}"
+}
+
+func applyInboundRefs(ev *event.Event, messageType int, arkData, nudge, msgElements jsonx.RawMessage, scene messageScene) {
 	// 复用已有 Refs，避免覆盖其他分支写入的键（如 #855 互动事件）。
 	refs := ev.Refs
 	set := func(key string, raw jsonx.RawMessage) {
@@ -66,6 +76,9 @@ func applyInboundRefs(ev *event.Event, messageType int, arkData, nudge jsonx.Raw
 	}
 	if nonEmptyRawJSON(nudge) {
 		set(RefNudge, append(jsonx.RawMessage(nil), nudge...))
+	}
+	if nonEmptyRawElementsJSON(msgElements) {
+		set(RefMsgElements, append(jsonx.RawMessage(nil), msgElements...))
 	}
 	if src := strings.TrimSpace(scene.Source); src != "" {
 		set(RefMessageSceneSource, rawJSONString(src))

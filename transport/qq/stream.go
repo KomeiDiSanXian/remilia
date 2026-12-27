@@ -51,10 +51,25 @@ func (a *Adapter) encodeStream(e effect.Effect, params map[string]any, chatID st
 	if len(e.Message.Buttons) > 0 {
 		return "", "", fmt.Errorf("%w: qq streaming does not support buttons", transport.ErrNotSupported)
 	}
-	// #847：流式仅支持 text/markdown 正文；其它发送选项不能静默丢弃。
-	if e.Message.Card != nil || len(e.Message.SuggestPrompts) > 0 || e.Message.Wakeup ||
-		e.Message.ForceVerifyImageResource || (e.Message.ARK != nil && (e.Message.ARK.TemplateID > 0 || len(e.Message.ARK.Fields) > 0)) {
-		return "", "", fmt.Errorf("%w: qq streaming does not support message card/suggest_prompt/is_wakeup/verify options", transport.ErrNotSupported)
+	if e.Message.Wakeup && e.ReplyTo != "" {
+		return "", "", errors.New("qq: is_wakeup cannot be combined with a passive reply")
+	}
+	// #847/#867：流式仅支持 text/markdown 正文，支持 suggest_prompt/is_wakeup；
+	// 其余发送选项不能静默丢弃。
+	if e.Message.Card != nil || e.Message.MarkdownTemplate != nil || e.Message.ForceVerifyImageResource ||
+		(e.Message.ARK != nil && (e.Message.ARK.TemplateID > 0 || len(e.Message.ARK.Fields) > 0)) {
+		return "", "", fmt.Errorf("%w: qq streaming does not support message card/markdown template/verify/ark options", transport.ErrNotSupported)
+	}
+	var suggestPrompts []any
+	if len(e.Message.SuggestPrompts) > 0 {
+		if !spec.Final {
+			return "", "", errors.New("qq: stream suggest_prompt requires the final fragment")
+		}
+		list, err := qqSuggestPrompts(e.Message.SuggestPrompts)
+		if err != nil {
+			return "", "", err
+		}
+		suggestPrompts = list
 	}
 	for _, seg := range e.Message.Segments {
 		switch seg.Type {
@@ -76,9 +91,16 @@ func (a *Adapter) encodeStream(e effect.Effect, params map[string]any, chatID st
 	}
 	state := 1
 	if spec.Final {
-		// QQ 文档对流式结束使用 input_state=10（生成结束）；20 用于完成态
-		// 携带自动建议，当前 effect 模型无 suggest_prompt，因此使用 10。
+		// QQ 文档对流式结束使用 input_state=10（生成结束）；携带自动建议的
+		// 完成态使用 20（仅状态 20 的消息可带 suggest_prompt）。
 		state = 10
+		if len(suggestPrompts) > 0 {
+			state = 20
+			params["suggest_prompt"] = suggestPrompts
+		}
+	}
+	if e.Message.Wakeup {
+		params["is_wakeup"] = true
 	}
 	params["input_mode"] = "replace"
 	params["input_state"] = state
@@ -97,23 +119,33 @@ func (a *Adapter) sendStream(ctx context.Context, chatID string, params map[stri
 		return "", errors.New("qq: stream command missing stream id")
 	}
 	index := intValue(params["index"])
+	isWakeup, _ := params["is_wakeup"].(bool)
 	anchor := ""
 	if v, ok := params["msg_id"].(string); ok && v != "" {
 		anchor = "m:" + v
 	} else if v, ok := params["event_id"].(string); ok && v != "" {
 		anchor = "e:" + v
 	}
-	if anchor == "" {
-		return "", effect.ErrReplyWindowExpired
-	}
-	key := chatID + "\x00" + anchor + "\x00" + logicalID
 	now := a.timeNow()
+	wakeupKey := chatID + "\x00wakeup\x00" + logicalID
 
 	a.streamMu.Lock()
 	for k, binding := range a.streams {
 		if now.After(binding.expires) {
 			delete(a.streams, k)
 		}
+	}
+	key := chatID + "\x00" + anchor + "\x00" + logicalID
+	if anchor == "" {
+		// #867：is_wakeup 消息不依赖被动 msg_id/event_id；首片必须是 wakeup，
+		// 后续分片复用同一逻辑流的 wakeup 绑定。
+		if !isWakeup {
+			if _, ok := a.streams[wakeupKey]; !ok {
+				a.streamMu.Unlock()
+				return "", effect.ErrReplyWindowExpired
+			}
+		}
+		key = wakeupKey
 	}
 	binding, hasBinding := a.streams[key]
 	if hasBinding && now.After(binding.expires) {

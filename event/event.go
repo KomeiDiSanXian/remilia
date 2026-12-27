@@ -81,7 +81,10 @@ type Segment struct {
 	URL       string      `json:"url,omitempty"`
 	Name      string      `json:"name,omitempty"`
 	ReplyToID string      `json:"reply_to_id,omitempty"`
-	UserID    string      `json:"user_id,omitempty"`
+	// ReplyIgnoreGetMessageError 表示引用消息时忽略平台获取被引用消息详情失败
+	// （QQ message_reference.ignore_get_message_error，默认 false）。
+	ReplyIgnoreGetMessageError bool   `json:"reply_ignore_get_message_error,omitzero"`
+	UserID                     string `json:"user_id,omitempty"`
 	// FaceID 是平台表情 ID（OneBot face id、Satori emoji id、Milky face_id）。
 	FaceID string `json:"face_id,omitempty"`
 	// MediaID 是平台上传后的媒体 ID（QQ/WeChat/Discord/Satori 等）。
