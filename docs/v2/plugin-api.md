@@ -107,6 +107,20 @@ type Factory func() *Descriptor
 
 ## plugin.ConfigSchema / ValidateConfig
 
+### 类型化配置（#793）
+
+```go
+func SchemaFor[T any]() ([]ConfigField, error)
+func MustSchemaFor[T any]() []ConfigField
+func DecodeConfig[T any](raw map[string]any) (T, error)
+```
+
+- 从 Go 结构体导出字段派生 `ConfigSchema`：键取 `yaml` 标签、其次 `json`、否则 `snake_case` 字段名；`plugin:"-"`/`yaml:"-"` 跳过；支持 `string`/整数/`float32|64`/`bool`/`time.Duration`/`[]string`/`any` 与指向标量的指针。
+- `plugin` 标签（`;` 分隔）：`required`、`secret`、`file_path`、`must_exist`、`description=...`、`default=...`、`enum=a,b`、`pattern=...`/`regex=...`、`min=...`/`max=...`、`required_if=<key>:<op>[:<value>]`、`when=<key>:<op>[:<value>]`；`required` 与 `default` 不可同时使用。
+- `SchemaFor` 校验结构体/标签并返回错误（`MustSchemaFor` 在 Descriptor 字面量中 panic 包装错误）；`DecodeConfig` 用同一 schema 执行 `ValidateConfig` 语义（保留键 `enabled` 容忍、默认值、类型转换、secret 脱敏）并解码为 `T`；与 `ValidateConfig`/`Registry.ValidatePluginConfigs`/Host Setup/Reload 接受/拒绝一致。详见 [类型化配置](plugin-config.md)。
+
+### 显式 ConfigSchema
+
 ```go
 type ConfigField struct {
     // #425 新增（均可选）：
@@ -211,6 +225,7 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `Ctx` | `context.Context` |
 | `Account` | `*identity.AccountRef` |
 | `Scope` | `plugin.Scope` |
+| `PluginName` | `string`：当前插件 Manifest `Name`；Setup/Activate/Deactivate/Teardown/Reload 均填充（#794） |
 | `Emitter` | `effect.Emitter` |
 | `State` | `state.Store`（账号隔离 + 插件 namespace 拥有权视图）。native/builtin 未声明 namespace 时默认映射 `plugin/<name>/<namespace>`；声明后仅可访问自身声明；核心/其他插件 namespace 拒绝并返回 `plugin.ErrStateNamespaceForbidden`、写 `plugin.state.denied` 审计（#650）。WASM 保持 `wasm/<account>/<name>` 前缀。`StateSchemaVersion > 0` 时 builtin/native 按 §plugin.Descriptor 执行 schema 校验/迁移（#649）；WASM 仅支持 `0`，非零声明在加载前拒绝（#676） |
 | `Engine` | `*engine.Engine` |
@@ -235,9 +250,113 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `HTTPClient(service)` | 读取 `Context.Services[ServiceHTTPClient]` 注入的外部 HTTP 客户端（`HTTPClientProvider` / `func(string) *http.Client` / `*http.Client`），未配置返回 nil；用于 cassette 录制/回放边界（#441） |
 | `AITools` | `*plugin.AIToolRegistrar`（nil-safe）；`Register`/`Unregister`/`List` 向 `builtin/ai` 提供插件 AI 工具，随生命周期原子提交/回滚与清理（#435）；详见“插件 AI 工具提供者与命令工具” |
 
+## 类型化服务与依赖访问（#794）
+
+```go
+func RequireService[T any](ctx *Context, name string) (T, error)
+func OptionalService[T any](ctx *Context, name string) (T, bool)
+func WatchDependency[T any](ctx *Context, name string) (*DependencyHandle[T], error)
+
+type DependencyHandle[T any] struct{ /* ... */ }
+func (d *DependencyHandle[T]) Name() string
+func (d *DependencyHandle[T]) Current() (T, bool)
+func (d *DependencyHandle[T]) MustCurrent() (T, error)
+func (d *DependencyHandle[T]) Stale() (stale, known bool)
+```
+
+- `RequireService[T]` 读取 `Context.Services` 的 Setup 快照；缺失/类型不匹配/nil（含 typed nil）/nil Context 返回含插件名、服务键、期望类型与实际可用键（排序，`available: none`）的错误。
+- `OptionalService[T]` 对匹配值返回 `(value,true)`，缺失/错误类型/nil/nil Context 返回 `(zero,false)` 且不 panic。
+- `WatchDependency[T]` 只接受 Manifest `Deps`/`OptionalDeps` 中声明的依赖名；未声明时立即返回错误并列出已声明名称。`Current` 每次通过 `Context.ResolveDep` 解析当前 generation/实例，`MustCurrent` 显式返回缺失/nil/类型不匹配错误，`Stale` 与 `Context.DepStale` 一致。类型名使用 `DependencyHandle` 以避免与 Manifest 约束别名 `plugin.Dependency` 冲突。
+- 快照与实时语义不可混用：`Context.Services`/`RequireService`/`OptionalService` 永不自动更新；依赖 Reload/Disable/Enable 后需要刷新时使用 `WatchDependency` 或订阅 `TopicPluginDependencyChanged`。常用服务常量：`ServiceVersion`、`ServiceShutdown`、`ServiceDraining`、`ServiceOffline`、`ServiceMedia`、`ServiceInteractions`、`ServiceScheduler`、`ServiceAITools`、`ServiceHTTPClient`。详见 [服务与依赖](plugin-services.md)。
+
+## 插件资源作用域（#795）
+
+```go
+func NewResources(ctx *Context) *Resources
+
+func (r *Resources) Go(fn func(context.Context))
+func (r *Resources) AddCloser(c io.Closer)
+func (r *Resources) AddCleanup(name string, fn func() error)
+func (r *Resources) AddCancel(fn context.CancelFunc)
+func (r *Resources) Start(ctx context.Context) error
+func (r *Resources) Stop(ctx context.Context) error
+func (r *Resources) Close(ctx context.Context) error
+func (r *Resources) Running() int
+
+var (
+    ErrResourcesClosed = errors.New("plugin: resources: scope is closed")
+    ErrResourcesActive = errors.New("plugin: resources: previous workers are still running")
+)
+```
+
+- `NewResources` 从 `Context.Ctx` 继承 Values 并用 `context.WithoutCancel` 脱离操作 context 的取消链；nil Context/Ctx 回退 `context.Background()`。
+- Setup 中 `Go(fn)` 只登记 worker，不运行（standby 安全）；`Activate` 调用 `Start` 后运行；`Stop` 取消派生 context 并等待退出（尊重 ctx 截止时间，返回 `errors.Join` 且不泄漏 waiter goroutine；保留注册以便再次 `Start`）；`Close` 停止 worker 并按 LIFO 执行 closer/cleanup/cancel，`errors.Join` 合并错误；`Close` 幂等、首次返回错误、后续返回 nil；`Start` 在 `Close` 后返回 `ErrResourcesClosed`；`Go`/`Add*` 在 Close 后忽略；并发 `Go/Start/Stop/Close` race-free。详见 [资源作用域](plugin-resources.md)。
+
+## 命令注册辅助（#798）
+
+```go
+type CommandOptions struct {
+    Rules    []engine.Rule
+    Block    bool
+    OnDenied engine.Handler
+}
+
+func RegisterCommand(ctx *Context, def command.Definition, handler engine.Handler, kinds ...event.Kind) error
+func RegisterCommandWith(ctx *Context, def command.Definition, handler engine.Handler, opts CommandOptions, kinds ...event.Kind) error
+```
+
+- 立即校验 nil Context/Engine、空 `PluginName`、nil handler、`Definition.Validate()`、空/重复 kind 以及同一 Setup 内重复 ID；校验失败不注册任何 matcher。错误包含插件名、命令名与原因。
+- matcher ID 为 `<plugin>/<command>/<kind>`，跨 Host Reload/Disable/Enable 稳定，随 Host 注册分组清理，不同插件同名命令互不冲突；`Rules`/`Block`/`OnDenied` 与手写 `Engine.OnDefinition` 链行为一致；完整 Engine API（Regex/Prefix/Once/TTL/Priority/Use 等）仍可混用。详见 [命令注册辅助](plugin-commands.md)。
+
+## 诊断 API 与交付前校验（#799）
+
+```go
+const (
+    DiagnosticError = "error"; DiagnosticWarning = "warning"; DiagnosticInfo = "info"
+    // Stages: manifest/identifier/api_version/scope/source/isolation/dependency/
+    // capability/config_schema/config/capability_enforcement
+)
+type Diagnostic struct {
+    Plugin      string         `json:"plugin,omitempty"`
+    Stage       string         `json:"stage"`
+    Severity    string         `json:"severity"`
+    Reason      string         `json:"reason"`
+    Details     map[string]any `json:"details,omitempty"`
+    Suggestions []string       `json:"suggestions,omitempty"`
+}
+func (d Diagnostic) IsError() bool
+func HasDiagnosticError(diags []Diagnostic) bool
+func DiagnoseDescriptor(desc *Descriptor, registry *Registry) []Diagnostic
+func DiagnoseConfig(desc *Descriptor, raw map[string]any) []Diagnostic
+```
+
+- `DiagnoseDescriptor` 校验 Manifest 各字段、依赖语法与 Registry 中依赖可用性/scope/版本（可选依赖缺失为 warning）、能力与 ConfigSchema，并始终附加 `capability_enforcement` 说明（Native/Builtin warning：Capabilities 仅元数据；WASM info：沙箱默认拒绝强制生效）；输出顺序稳定。
+- `DiagnoseConfig` 用同一 ConfigSchema 校验配置并运行 `Descriptor.ValidateConfig` 钩子；reason 按声明 secret/启发式敏感键脱敏，诊断不携带原始配置值。
+- CLI `remilia plugin validate [dir] [--dir path] [--json] [--trust-config path] [--lockfile path] [--artifact path] [--no-tests]`：WASM 检查 plugin.yaml/manifest/schema/config/fixtures/package/trust（lockfile、manifest/artifact 哈希、签名、吊销/未知 key）；Native 检查 plugin.yaml/go.mod/公共导入边界并运行 `go test ./...`（签名要求 N/A）；`--json` 输出 `{dir,plugin,type,ok,checks[]}`。详见 [交付前校验](plugin-validation.md)。
+
+## plugin/plugintest（#796）
+
+公共测试工具包 `github.com/KomeiDiSanXian/remilia/v2/plugin/plugintest` 提供不依赖 `internal/`、真实平台、Redis/etcd 的 Plugin Integration Test 环境：
+
+```go
+env := plugintest.New(t,
+    plugintest.WithConfig("hello", map[string]any{"greeting": "hi"}),
+    plugintest.WithService("platform", fakePlatform),
+)
+_ = env.Install(hello.New()) // 或 env.Register(factory)
+_ = env.Start()
+_ = env.SendMessage("/hello Remilia")
+env.AssertReply("hi, Remilia")
+_ = env.ReloadConfig("hello", map[string]any{"greeting": "welcome"})
+state := env.PluginState("hello")
+_ = env.Close()
+```
+
+核心 API：`New(t, opts...)`、`Option`（`WithConfig`/`WithService`/`WithState`/`WithAccount`/`WithPrimitives`/`WithLogger`/`WithScope`/`WithSetupTimeout`）、`Install`/`Register`、`Start`/`Stop`/`Reload`/`ReloadConfig`/`Disable`/`Enable`/`Instance`/`Generation`/`DependencyStatus`/`Close`、`Account`/`Engine`/`Host`/`Registry`/`Bus`/`Service`/`State`/`PluginState`/`Outbox`/`Manifest`/`HasCapability`、`SendMessage`/`SendGroupMessage`/`SendPrivateMessage`/`Emit`、`AssertReply`/`AssertReplies`/`AssertNoReplies`。Capabilities 对 Native 仅为元数据（与 WASM harness 的拒绝执行区分）。详见 [插件测试指南](plugin-testing.md)。
+
 ## 依赖生命周期
 
-依赖在 `Setup` 时一次性注入 `Context.Services`，之后的生命周期规则如下：
+依赖在 `Setup` 时一次性注入 `Context.Services`，之后的生命周期规则如下（推荐通过 `RequireService`/`OptionalService`/`WatchDependency` 访问）：
 
 - **必选依赖（`Manifest.Deps`）**：`Prepare`、`EnablePlugin`、`ReloadPlugin` 都会按
   “已加载且已启用”的插件集合校验必选依赖闭包（#306）。不满足时操作失败、插件保持停用
@@ -709,9 +828,17 @@ def := command.Definition{
 
 ## 相关
 
+- [v2 插件 Quick Start](plugin-quickstart.md)
 - [v2 兼容性矩阵](compatibility.md)
 - [v2 架构约束](architecture.md)
 - [v2 插件开发指南](plugin-development.md)
+- [v2 插件类型化配置](plugin-config.md)
+- [v2 插件服务与依赖](plugin-services.md)
+- [v2 插件资源作用域](plugin-resources.md)
+- [v2 插件测试指南](plugin-testing.md)
+- [v2 插件命令注册辅助](plugin-commands.md)
+- [v2 插件交付前校验](plugin-validation.md)
+- [v2 插件 DX 审计与验收](plugin-dx-audit.md)
 - [v2 命令系统](command-system.md)
 - [v2 平台能力](../02-user-guides/PLATFORM_CAPABILITIES.md)
-- `plugin/manifest.go`、`plugin/host.go`、`plugin/registry.go`、`plugin/extensions.go`
+- 源码参考：`plugin/config_typed.go`、`plugin/services_typed.go`、`plugin/resources.go`、`plugin/commands.go`、`plugin/diagnose.go`、`plugin/plugintest/`、`plugin/core/`

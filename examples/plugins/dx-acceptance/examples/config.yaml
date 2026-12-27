@@ -1,0 +1,8 @@
+# 验收插件的示例配置片段（Distribution plugins 段）。
+# 必选依赖 storage 与 dx-acceptance 同处 account scope；可选依赖 metrics 未安装也应正常启动。
+plugins:
+  storage:
+    enabled: true
+  dx-acceptance:
+    greeting: hello
+    timeout: 3s

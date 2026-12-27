@@ -85,4 +85,5 @@ WASM 项目包含 `manifest.json`、`config.schema.json`、`config.yaml`、`fixt
 - 命令注册辅助 API：[plugin-commands.md](plugin-commands.md)
 - 完整开发指南：[plugin-development.md](plugin-development.md)
 - API 参考：[plugin-api.md](plugin-api.md)
-- 交付前校验：`remilia plugin validate`（完整说明见 `docs/v2/plugin-validation.md`）
+- 交付前校验：[plugin-validation.md](plugin-validation.md)（`remilia plugin validate`、信任/lockfile/签名检查与结构化诊断）
+- Plugin DX 审计与端到端验收：[plugin-dx-audit.md](plugin-dx-audit.md)（`examples/plugins/dx-acceptance` 独立 Go module 示例）
