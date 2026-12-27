@@ -44,7 +44,7 @@
 | Markdown / ARK / Embed | 单聊/群聊自定义 Markdown 已开放；ARK 模板 23/24/37；频道 embed/markdown/ark | `qqMarkdown`、`qqARK`、按钮/Embeds 降级；超长降级纯文本 | 已实现（#183） |
 | 消息按钮 / 文本交互 | keyboard `<qqbot-at-user id="" />`、`<qqbot-at-everyone />`；旧 `<@id>`/`@everyone` 即将弃用；按钮 action type 0/1/2 | `qqKeyboard`；`textOf` 生成新 mention 格式；`Decode` 解析 mentions 数组/@all | 本轮修复 mention 新格式 #827；按钮高级字段见 §9 |
 | 流式发送单聊消息 | `POST /v2/users/{openid}/stream_messages`：首片返回 `id` 为 `stream_msg_id`；index 递增；input_mode replace/append；input_state 1/10/20；content_type text/markdown；msg_id/event_id/msg_seq | `stream.go`：`encodeStream`、`sendStream`、stream binding 缓存；`Capabilities.Stream=true` | 本轮实现 #829（PR #838）；测试 `stream_test.go::TestQQStream*829`，conformance QQ stream 检查 |
-| 入站附件/引用/卡片/戳一戳 | attachments（image/voice/video/file）；message_scene ext（msg_idx/ref_msg_idx/auth_token）；ark_data；nudge | 附件类型映射、当前 msg_elements 选择、Caps.Mentions；#845 `ref_msg_idx` 生成 `SegmentReply`；ark_data/nudge 结构化字段未建模 | 部分实现，见 §9 |
+| 入站附件/引用/卡片/戳一戳 | attachments（image/voice/video/file）；message_scene ext（msg_idx/ref_msg_idx/auth_token）；ark_data；nudge | 附件类型映射、当前 msg_elements 选择、Caps.Mentions；#849 `ark_data`/`nudge`/`message_type` 与 scene ext 写入 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离）；#845 `ref_msg_idx` 生成 `SegmentReply` | 部分实现，见 §9 |
 | 入站 @ 与 Caps | `mentions` 数组含 member_openid/is_you/scope=all/member_role；`content` 中 `<@id>`/`<@all>` | `Decode` mentions/Caps 构建、SegmentMentionAll、去 token 正文 | 本轮修复 #827；测试 `TestQQGroupMentionsAndAll827` |
 
 ## 4. 互动事件（INTERACTION_CREATE）
@@ -93,7 +93,8 @@
 | #839 | 本文档 PR | QQ 官方文档重组与全量覆盖对照 | docs build / 文档测试 |
 | #841 | #842 | 入群自动审批策略 CRUD/execute/whitelist | `transport/qq/join_approval_strategy_test.go` |
 | #843 | #844 | 全局自定义菜单与指令面板管理 | `transport/qq/menu_panel_test.go` |
-| #845 | 本行 PR | 引用回复 `message_reference`/入站 `ref_msg_idx` 与单聊输入中 | `transport/qq/reply_typing_test.go` |
+| #845 | #846 | 引用回复 `message_reference`/入站 `ref_msg_idx` 与单聊输入中 | `transport/qq/reply_typing_test.go` |
+| #849 | 本行 PR | 入站 ARK/nudge/message_scene ext 写入 `Event.Refs` | `transport/qq/inbound_refs_test.go` |
 
 ## 8. 一致性校验
 
@@ -108,8 +109,8 @@
 1. **入群自动审批策略**：`GET/POST/PATCH/DELETE /v2/groups/join_approval_strategy`、`.../{id}/execute`、`.../{id}/whitelist_users`。
 2. **自定义菜单与指令面板**：`/v2/menu`、`/v2/panels*`。
 3. **频道/频道管理 v1 长尾**：`/users/@me`、`/users/@me/guilds`、`/guilds/{id}` 及子频道/成员/角色/权限/公告/论坛/日程/音频/小程序、`/users/@me/dms`、`/v2/generate_url_link`。
-4. **发送消息字段**：图文卡片 `msg_type=8`（card/tuwen）、`suggest_prompt` 自动建议、`is_wakeup` 互动召回、`force_verify_image_resource`；按钮高级字段（`group_id`/`enter`/`reply`/`anchor`/`modal`/permission `specify_*`）、Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）。`message_reference` 与单聊输入中 `msg_type=6` 已由 #845 补齐。
-5. **入站结构化消息**：`ark_data`/`nudge`/`message_type=104` 的完整 typed 建模；`message_scene.ext` 的 `auth_token` 未建模（`ref_msg_idx` 已由 #845 映射为 `SegmentReply`）。
+4. **发送消息字段（剩余）**：图文卡片 `msg_type=8`（card/tuwen）、`suggest_prompt` 自动建议、`is_wakeup` 互动召回、`force_verify_image_resource`；按钮高级字段（`group_id`/`enter`/`reply`/`anchor`/`modal`/permission `specify_*`）、Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）。`message_reference` 与单聊输入中 `msg_type=6` 已由 #845 补齐。
+5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；剩余：`msg_elements[].ark_data`/嵌套 `msg_elements` 递归结构的完整展开、以及 `msg_elements` 被引用消息的完整正文/附件快照。
 6. **互动事件细分**：type 12 快捷菜单 `feature_id`、type 13 反馈选项、type 14-19 操作/授权数据未写入通用 Event 字段（当前仅按钮数据写入段 Extra）。
 7. **WebSocket 细节**：分片（`/gateway/bot`、Shard()/`qq.shard` 配置当前报告不可分片）、close code 4006/4007/4914/4915 的精细重试策略、服务端主动 op1 心跳响应；默认 intents 中历史兼容位（1<<18/1<<19）待与官方新表确认后精简。
 8. **频道表情表态用户列表**：`GET .../reactions/{type}/{id}?cookie=&limit=` 未提供可选接口。
