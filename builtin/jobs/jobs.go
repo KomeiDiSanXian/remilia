@@ -95,13 +95,12 @@ func New() *plugin.Descriptor {
 			handler := func(c *engine.Context) error {
 				return p.handle(c, sched)
 			}
-			for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-				pctx.Engine.OnDefinition(kind, def).
-					ID("jobs/" + string(kind)).
-					OnDenied(func(c *engine.Context) error {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-					}).
-					Handle(handler)
+			if err := plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+				OnDenied: func(c *engine.Context) error {
+					return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+				},
+			}, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+				return nil, err
 			}
 			return p, nil
 		},

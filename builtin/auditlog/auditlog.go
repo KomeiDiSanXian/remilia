@@ -231,7 +231,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			Priority(3000).
 			Handle(p.capture)
 	}
-	p.registerCommands()
+	if err := p.registerCommands(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 

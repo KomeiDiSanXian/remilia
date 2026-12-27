@@ -113,7 +113,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			Block().
 			Handle(func(*engine.Context) error { return nil })
 	}
-	p.registerManage()
+	if err := p.registerManage(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -182,7 +184,7 @@ func (p *Plugin) filter(c *engine.Context) error {
 	return c.Reply(event.Segment{Type: event.SegmentText, Text: reply})
 }
 
-func (p *Plugin) registerManage() {
+func (p *Plugin) registerManage(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:     "filter",
 		Usage:    "/filter <add|del|list|on|off> [word]",
@@ -235,14 +237,11 @@ func (p *Plugin) registerManage() {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
 		}
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("keywordfilter/manage/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(handler)
-	}
+	return plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 // Add 添加禁用词。

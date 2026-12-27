@@ -201,11 +201,13 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 	if !offline {
 		p.handlePending(pctx.Ctx)
 	}
-	p.registerCommands(pctx)
+	if err := p.registerCommands(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
-func (p *Plugin) registerCommands(pctx *plugin.Context) {
+func (p *Plugin) registerCommands(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:        "update",
 		Usage:       "/update <check|status|apply|rollback>",
@@ -221,14 +223,11 @@ func (p *Plugin) registerCommands(pctx *plugin.Context) {
 		},
 		Examples: []string{"/update check", "/update status", "/update apply", "/update rollback"},
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		pctx.Engine.OnDefinition(kind, def).
-			ID("updater/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin（或 updater.manage）权限。"})
-			}).
-			Handle(p.handleCommand)
-	}
+	return plugin.RegisterCommandWith(pctx, def, p.handleCommand, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin（或 updater.manage）权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) handleCommand(c *engine.Context) error {

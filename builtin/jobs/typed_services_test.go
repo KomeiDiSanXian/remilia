@@ -22,10 +22,11 @@ func TestJobsSetupToleratesInvalidSchedulerService(t *testing.T) {
 	for name, services := range cases {
 		t.Run(name, func(t *testing.T) {
 			inst, err := New().Setup(&plugin.Context{
-				Ctx:      context.Background(),
-				Engine:   engine.New(),
-				State:    state.NewMemory(),
-				Services: services,
+				Ctx:        context.Background(),
+				PluginName: "jobs",
+				Engine:     engine.New(),
+				State:      state.NewMemory(),
+				Services:   services,
 			})
 			if err != nil {
 				t.Fatalf("Setup: %v", err)

@@ -16,10 +16,11 @@ import (
 func TestPurgeResourcesDescriptorLifecycle(t *testing.T) {
 	d := New()
 	pctx := &plugin.Context{
-		Ctx:    context.Background(),
-		Engine: engine.New(),
-		State:  state.NewMemory(),
-		Config: map[string]any{"per_minute": 30, "ban_after": 0, "purge_interval": "1h"},
+		Ctx:        context.Background(),
+		PluginName: "ratelimit",
+		Engine:     engine.New(),
+		State:      state.NewMemory(),
+		Config:     map[string]any{"per_minute": 30, "ban_after": 0, "purge_interval": "1h"},
 	}
 	inst, err := d.Setup(pctx)
 	if err != nil {

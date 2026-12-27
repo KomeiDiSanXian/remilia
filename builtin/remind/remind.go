@@ -77,7 +77,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			return nil, err
 		}
 	}
-	p.registerCommands()
+	if err := p.registerCommands(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -116,7 +118,7 @@ func (p *Plugin) due(ctx context.Context) error {
 	return nil
 }
 
-func (p *Plugin) registerCommands() {
+func (p *Plugin) registerCommands(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:     "remind",
 		Aliases:  []string{"timer"},
@@ -160,9 +162,7 @@ func (p *Plugin) registerCommands() {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("已设置提醒 %s（%s 后）。", r.ID, d)})
 		}
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).ID("remind/" + string(kind)).Handle(handler)
-	}
+	return plugin.RegisterCommand(pctx, def, handler, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) add(ctx context.Context, ev event.Event, text string, d time.Duration) (reminder, error) {

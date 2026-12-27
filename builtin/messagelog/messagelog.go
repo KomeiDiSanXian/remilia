@@ -193,7 +193,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			Priority(4000).
 			Handle(p.append)
 	}
-	p.registerCommand()
+	if err := p.registerCommand(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -340,7 +342,7 @@ func (p *Plugin) retentionLoop(ctx context.Context) {
 	}
 }
 
-func (p *Plugin) registerCommand() {
+func (p *Plugin) registerCommand(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:        "msglog",
 		Usage:       "/msglog tail [n] | /msglog query [chat=<id>] [user=<id>] [event=<id>] [kw=<text>] [since=<...>] [until=<...>] [limit=<n>] | /msglog stats [since=<...>] [top=<n>] [words=1]",
@@ -348,14 +350,11 @@ func (p *Plugin) registerCommand() {
 		Category:    "管理",
 		Permissions: []string{"admin"},
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("messagelog/cmd/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(p.handleCommand)
-	}
+	return plugin.RegisterCommandWith(pctx, def, p.handleCommand, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) handleCommand(c *engine.Context) error {

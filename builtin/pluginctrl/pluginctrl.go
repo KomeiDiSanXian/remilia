@@ -80,7 +80,9 @@ func setup(pctx *plugin.Context) (any, error) {
 	// #281：具名注册。reload 时同名中间件原位替换，不会叠加读取旧 off 表的
 	// 闭包，也不会泄漏中间件实例。
 	pctx.Engine.UseNamed("pluginctrl", p.middleware)
-	p.register()
+	if err := p.register(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -103,7 +105,7 @@ func (p *Plugin) disabled(pluginName, chatID string) bool {
 	return p.off[pluginName][chatID]
 }
 
-func (p *Plugin) register() {
+func (p *Plugin) register(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:        "plugin",
 		Aliases:     []string{"pluginctrl", "service"},
@@ -170,14 +172,11 @@ func (p *Plugin) register() {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
 		}
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("pluginctrl/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(handler)
-	}
+	return plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 // handleUnload 执行账号级卸载并写入与真实结果一致的审计记录（#602）。

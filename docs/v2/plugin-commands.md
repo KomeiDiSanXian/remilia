@@ -80,6 +80,12 @@ func Setup(pctx *plugin.Context) (any, error) {
 
 辅助 API 与直接 Engine 调用可以混用，互不干扰。
 
+## 内置插件采用情况
+
+以下内置插件的群聊/私聊多事件命令注册已改用 `plugin.RegisterCommand`/`RegisterCommandWith`，matcher ID 统一为 `<plugin>/<command>/<kind>`：`about`、`help`、`dice`、`antispam`、`verifycode`、`broadcast`、`subscription`、`stats`、`jobs`、`updater`、`messagelog`、`logviewer`、`ratelimit`、`acl`、`admin`、`pluginctrl`、`remind`、`keywordfilter`、`auditlog`。
+
+仍保留完整 `Engine` API 的内置插件（文档化例外）：`identity`（公开/管理员双 matcher + Block）、`welcome`（按会话/全局作用域规则）、`moderation`（条件 self/target 警告 matcher）、`lang`（优先级与隐藏 reload matcher）、`customcommands`/`autoresponder`（运行期动态注册自定义命令）、`ping`/`interactions`（自定义匹配规则）以及 `workflow`/`ai`（自定义引擎作用域/优先级）。这些插件的命令行为与既有 ID 保持兼容。
+
 ## 相关
 
 - [v2 插件开发指南](plugin-development.md)

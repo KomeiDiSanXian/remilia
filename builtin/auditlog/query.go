@@ -13,6 +13,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
 )
 
 // logsUsage 是 /logs 与 /audit 的用法说明；参数错误时原样返回给用户。
@@ -42,7 +43,7 @@ func logSubcommands(name string) bool {
 	}
 }
 
-func (p *Plugin) registerCommands() {
+func (p *Plugin) registerCommands(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:        "logs",
 		Usage:       "/logs <recent|search|user|action|stats|export|help> [...]",
@@ -77,18 +78,17 @@ func (p *Plugin) registerCommands() {
 	denied := func(c *engine.Context) error {
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def, rule).
-			ID("auditlog/logs/" + string(kind)).
-			Block().
-			OnDenied(denied).
-			Handle(p.handleLogs)
-		p.engine.OnDefinition(kind, auditDef).
-			ID("auditlog/audit/" + string(kind)).
-			Block().
-			OnDenied(denied).
-			Handle(p.handleAudit)
+	if err := plugin.RegisterCommandWith(pctx, def, p.handleLogs, plugin.CommandOptions{
+		Rules:    []engine.Rule{rule},
+		Block:    true,
+		OnDenied: denied,
+	}, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+		return err
 	}
+	return plugin.RegisterCommandWith(pctx, auditDef, p.handleAudit, plugin.CommandOptions{
+		Block:    true,
+		OnDenied: denied,
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) handleLogs(c *engine.Context) error {

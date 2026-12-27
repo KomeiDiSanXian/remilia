@@ -115,7 +115,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			}
 		}
 	}
-	p.registerCommand()
+	if err := p.registerCommand(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -172,7 +174,7 @@ func (p *Plugin) check(ctx context.Context, feed Feed) error {
 	return p.store.Put(ctx, namespace, key, []byte(hash))
 }
 
-func (p *Plugin) registerCommand() {
+func (p *Plugin) registerCommand(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:        "sub",
 		Usage:       "/sub <list|check> [name]",
@@ -180,41 +182,39 @@ func (p *Plugin) registerCommand() {
 		Category:    "管理",
 		Permissions: []string{"admin"},
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("subscription/cmd/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(func(c *engine.Context) error {
-				args := c.Args()
-				if len(args) == 0 {
-					return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：" + def.Usage})
-				}
-				switch args[0] {
-				case "list":
-					names := p.names()
-					if len(names) == 0 {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "暂无订阅源。"})
-					}
-					return c.Reply(event.Segment{Type: event.SegmentText, Text: "订阅源：" + strings.Join(names, ", ")})
-				case "check":
-					if len(args) < 2 {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/sub check <name>"})
-					}
-					feed, ok := p.feed(args[1])
-					if !ok {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知订阅源：" + args[1]})
-					}
-					if err := p.check(c.Context(), feed); err != nil {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "检查失败：" + err.Error()})
-					}
-					return c.Reply(event.Segment{Type: event.SegmentText, Text: "已检查 " + feed.Name + "。"})
-				default:
-					return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
-				}
-			})
+	handler := func(c *engine.Context) error {
+		args := c.Args()
+		if len(args) == 0 {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：" + def.Usage})
+		}
+		switch args[0] {
+		case "list":
+			names := p.names()
+			if len(names) == 0 {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "暂无订阅源。"})
+			}
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "订阅源：" + strings.Join(names, ", ")})
+		case "check":
+			if len(args) < 2 {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "用法：/sub check <name>"})
+			}
+			feed, ok := p.feed(args[1])
+			if !ok {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知订阅源：" + args[1]})
+			}
+			if err := p.check(c.Context(), feed); err != nil {
+				return c.Reply(event.Segment{Type: event.SegmentText, Text: "检查失败：" + err.Error()})
+			}
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "已检查 " + feed.Name + "。"})
+		default:
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
+		}
 	}
+	return plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) names() []string {

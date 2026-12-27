@@ -159,7 +159,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			Block().
 			Handle(func(*engine.Context) error { return nil })
 	}
-	p.registerCommand()
+	if err := p.registerCommand(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -238,7 +240,7 @@ func (p *Plugin) blocked(ev event.Event) bool {
 	return len(p.allowChats) > 0 && !p.allowChats[ev.Chat.ID]
 }
 
-func (p *Plugin) registerCommand() {
+func (p *Plugin) registerCommand(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:    cmdName,
 		Prefix:  cmdPrefix,
@@ -315,18 +317,15 @@ func (p *Plugin) registerCommand() {
 			return c.Reply(textSegment("未知子命令：" + args[0] + "；用法：" + def.Usage))
 		}
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("acl/manage/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				// #223：被拦截的用户/会话里对非管理员保持静默，避免放行 /acl 后产生噪音回复。
-				if p.blocked(c.Event()) {
-					return nil
-				}
-				return c.Reply(textSegment("权限不足：需要 admin 权限。"))
-			}).
-			Handle(handler)
-	}
+	return plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			// #223：被拦截的用户/会话里对非管理员保持静默，避免放行 /acl 后产生噪音回复。
+			if p.blocked(c.Event()) {
+				return nil
+			}
+			return c.Reply(textSegment("权限不足：需要 admin 权限。"))
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 // handleMode 处理 /acl mode：无参数查看当前模式，有参数则切换并持久化。

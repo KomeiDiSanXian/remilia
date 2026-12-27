@@ -22,10 +22,11 @@ func TestUpdaterOfflineServiceUsesTypedHelper(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			inst, err := New().Setup(&plugin.Context{
-				Ctx:      context.Background(),
-				Engine:   engine.New(),
-				Config:   map[string]any{"data_dir": t.TempDir()},
-				Services: map[string]any{plugin.ServiceOffline: tc.service},
+				Ctx:        context.Background(),
+				PluginName: "updater",
+				Engine:     engine.New(),
+				Config:     map[string]any{"data_dir": t.TempDir()},
+				Services:   map[string]any{plugin.ServiceOffline: tc.service},
 			})
 			if err != nil {
 				t.Fatalf("Setup: %v", err)

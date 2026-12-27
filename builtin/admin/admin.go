@@ -103,13 +103,12 @@ func New() *plugin.Descriptor {
 					return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
 				}
 			}
-			for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-				pctx.Engine.OnDefinition(kind, def).
-					ID("admin/" + string(kind)).
-					OnDenied(func(c *engine.Context) error {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-					}).
-					Handle(handler)
+			if err := plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+				OnDenied: func(c *engine.Context) error {
+					return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+				},
+			}, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+				return nil, err
 			}
 			return &Plugin{}, nil
 		},

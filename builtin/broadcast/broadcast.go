@@ -92,7 +92,9 @@ func setup(pctx *plugin.Context) (any, error) {
 			Priority(1000).
 			Handle(p.track)
 	}
-	p.registerCommand()
+	if err := p.registerCommand(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -144,7 +146,7 @@ func (p *Plugin) track(c *engine.Context) error {
 	}
 }
 
-func (p *Plugin) registerCommand() {
+func (p *Plugin) registerCommand(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:        "broadcast",
 		Aliases:     []string{"bc"},
@@ -185,14 +187,11 @@ func (p *Plugin) registerCommand() {
 		}
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: "已发送到 " + strconv.Itoa(sent) + " 个会话。"})
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("broadcast/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(handler)
-	}
+	return plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 // Chats 返回已记录会话（排序）。
