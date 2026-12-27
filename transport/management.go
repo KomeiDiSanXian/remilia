@@ -754,6 +754,64 @@ type PinnedMessageManager interface {
 	UnpinMessage(ctx context.Context, channelID, messageID string) error
 }
 
+// ChannelOnlineProvider 是子频道当前在线成员数查询能力。
+type ChannelOnlineProvider interface {
+	GetChannelOnlineCount(ctx context.Context, channelID string) (int, error)
+}
+
+// GuildMessageSetting 是频道消息频率/私信设置。
+type GuildMessageSetting struct {
+	DisableCreateDM   bool
+	DisablePushMsg    bool
+	ChannelIDs        []string
+	ChannelPushMaxNum int
+}
+
+// GuildMessageSettingProvider 是频道消息设置查询能力。
+type GuildMessageSettingProvider interface {
+	GetGuildMessageSetting(ctx context.Context, guildID string) (GuildMessageSetting, error)
+}
+
+// ForumThread 是论坛帖子。
+type ForumThread struct {
+	GuildID   string
+	ChannelID string
+	AuthorID  string
+	ThreadID  string
+	Title     string
+	Content   string
+	DateTime  time.Time
+}
+
+// ForumThreadCreate 是创建论坛帖子的参数（Format: 1=text, 2=html, 3=markdown, 4=json）。
+type ForumThreadCreate struct {
+	Title   string
+	Content string
+	Format  int
+}
+
+// 论坛帖子内容格式常量（QQ 官方 ForumThread format）。
+const (
+	ForumFormatText     = 1
+	ForumFormatHTML     = 2
+	ForumFormatMarkdown = 3
+	ForumFormatJSON     = 4
+)
+
+// ForumThreadCreateResult 是创建论坛帖子的异步任务结果。
+type ForumThreadCreateResult struct {
+	TaskID     string
+	CreateTime time.Time
+}
+
+// ForumManager 是频道论坛帖子查询/创建/删除能力。
+type ForumManager interface {
+	ListForumThreads(ctx context.Context, channelID string) ([]ForumThread, bool, error)
+	GetForumThread(ctx context.Context, channelID, threadID string) (ForumThread, error)
+	CreateForumThread(ctx context.Context, channelID string, input ForumThreadCreate) (ForumThreadCreateResult, error)
+	DeleteForumThread(ctx context.Context, channelID, threadID string) error
+}
+
 // ProxyResponse 是代理下载的结果。
 type ProxyResponse struct {
 	StatusCode int

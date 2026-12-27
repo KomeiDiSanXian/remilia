@@ -76,7 +76,8 @@
 | 获取机器人详情 `/users/@me`、频道列表 `/users/@me/guilds`、频道详情/子频道 CRUD `/guilds/...`、私信创建 `/users/@me/dms`、分享链接 `/v2/generate_url_link` | 已实现（#851：`GetBotInfo`、`ListGuilds`、`GetGuild`、`ListGuildChannels`、`CreateGuildChannel`、`GetGuildChannel`、`UpdateGuildChannel`、`DeleteGuildChannel`、`CreateDirectMessageChannel`、`GenerateShareLink`；列表兼容数组/对象两种响应 shape） |
 | 频道成员与身份组 | #859：`GuildMemberManager`（成员列表 after 分页去重、详情、移除、身份组成员分页）+ `RoleManager`（角色列表/创建/更新/删除、成员角色 PUT/DELETE）；`body` 仅允许 name/color/hoist，不支持字段/空 patch 返回 `ErrNotSupported` | 已实现（测试 `guild_members_test.go`） |
 | 频道权限/禁言/API 权限/精华消息 | #863 补齐子频道用户/身份组权限查询与修改、频道 API 权限列表/申请、单人/批量/全员禁言（Clear/EndAt/Duration）、精华消息列表/添加/移除（all 清空） | 已实现（测试 `channel_admin_test.go`） |
-| 论坛帖子 `/channels/{id}/threads...` 与频道公告/日程/音频/小程序 | 未实现（论坛另见 §9；标注【已下线】的旧接口不计划实现） |
+| 子频道在线人数 `/channels/{id}/online_nums`、频道消息设置 `/guilds/{id}/message/setting`、论坛帖子 `/channels/{id}/threads*`、论坛/开放论坛/语音成员事件原始字段 | 已实现（#865：`ChannelOnlineProvider`、`GuildMessageSettingProvider`、`ForumManager`，`Refs["qq:event_data"]`） |
+| 频道公告/日程/音频控制/小程序 | 活跃音频控制待 #871；已下线旧公告/日程不计划实现；小程序仅为前端说明无后端接口 |
 | 自定义菜单 `/v2/menu` GET/PUT、指令面板 `/v2/panels` CRUD + target | 见 #843（PR #844） |
 | 群公告/机器人状态/黑名单/禁言/入群申请 | 已实现（#830） |
 | 素材库 / 群聊与单聊富媒体上传 / 流式消息 | 已实现（#183 / #826 / #829） |
@@ -109,6 +110,7 @@
 | #859 | 本行 PR | 频道成员管理（列表/详情/移除/角色成员）与 RoleManager（角色 CRUD/成员角色） | `transport/qq/guild_members_test.go` |
 | #861 | 本行 PR | 非消息/互动事件原始字段保留到 `Refs["qq:event_data"]` | `transport/qq/event_data_refs_test.go` |
 | #863 | 本行 PR | 子频道权限、API 权限、频道禁言（单人/批量/全员）、精华消息 | `transport/qq/channel_admin_test.go` |
+| #865 | 本行 PR | 子频道在线人数、频道消息设置、论坛帖子 CRUD、论坛/语音事件原始 Refs | `transport/qq/channel_extras_test.go` |
 
 ## 8. 一致性校验
 
@@ -122,7 +124,7 @@
 
 1. **入群自动审批策略**：`GET/POST/PATCH/DELETE /v2/groups/join_approval_strategy`、`.../{id}/execute`、`.../{id}/whitelist_users`。
 2. **自定义菜单与指令面板**：`/v2/menu`、`/v2/panels*`。
-3. **频道/频道管理 v1 长尾（剩余）**：基础机器人/频道/子频道/私信/分享链接由 #851 跟踪；成员/角色由 #859 实现；权限/API 权限/禁言/精华消息由 #863 实现；剩余活跃接口：论坛帖子（`GET/PUT/DELETE /channels/{id}/threads...`、thread/post/reply CRUD 与 FORUM_* 事件细节）；文档标注【已下线】的频道公告旧接口、日程、音频控制、小程序接口不计划实现（仅保留历史资料）。
+3. **频道/频道管理 v1 长尾（剩余）**：基础机器人/频道/子频道/私信/分享链接由 #851 跟踪；成员/角色由 #859 实现；权限/API 权限/禁言/精华消息由 #863 实现；论坛帖子与在线人数/消息设置由 #865 实现；剩余活跃项为音频控制（#871 跟踪）；文档标注【已下线】的频道旧公告/子频道公告、日程不计划实现；小程序页面仅为前端说明，无后端 OpenAPI 接口。
 4. **发送消息字段（剩余）**：图文卡片 `msg_type=8`、`suggest_prompt`、`is_wakeup`、`force_verify_image_resource`、主动消息与按钮高级字段已由 #847 补齐；`message_reference`（含 `ignore_get_message_error`）与输入中 `msg_type=6` 已由 #845/#867 补齐；流式 `suggest_prompt`/`is_wakeup` 与 Markdown 模板参数（`custom_template_id` + `params`，当前文档标注已废弃）已由 #867 补齐。剩余仅：已废弃整数 `template_id` 旧字段未建模；流式 `input_state=11` 中间自动建议态未单独暴露。
 5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；#867 已将完整 `msg_elements`（含嵌套 `ark_data`/递归元素）原始 JSON 写入 `Refs["qq:msg_elements"]`；剩余：嵌套元素的 typed 模型未单独暴露，消费者按需解析原始 JSON。
 6. **互动事件细分（已补齐）**：#855 已将 type 12 快捷菜单 `feature_id`、type 13 反馈 `feedback_opt`/`checked`/`message_scene.ext`、type 14/15/16 `action`、type 18/19 `authorize_data` 写入段 Extra（有路由 token 时）与 `Refs["qq:interaction_data"]`（总是保留原始内层 data），并按官方文档仅对 type 11/12 执行 ACK。剩余：文档未定义的 type 17 无专门语义，仅保留原始 Refs。
