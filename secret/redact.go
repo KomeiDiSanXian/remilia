@@ -32,7 +32,8 @@ func (r *Registry) Add(values ...string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	seen := make(map[string]struct{}, len(r.values)+len(values))
+	// 不把两个 len 相加作为 map hint：相加可能溢出，map 会自动扩容。
+	seen := make(map[string]struct{}, len(r.values))
 	for _, v := range r.values {
 		seen[v] = struct{}{}
 	}

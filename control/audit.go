@@ -219,7 +219,8 @@ func (l *FileAuditLog) Query(filter AuditFilter) ([]AuditEvent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("control: read audit log: %w", err)
 	}
-	events := make([]AuditEvent, 0, strings.Count(string(raw), "\n"))
+	// 预分配容量取固定小块，避免按文件内容行数/查询 limit 直接分配大切片。
+	events := make([]AuditEvent, 0, defaultAuditLimit)
 	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
@@ -246,7 +247,7 @@ func (l *FileAuditLog) Query(filter AuditFilter) ([]AuditEvent, error) {
 	if limit > maxAuditLimit {
 		limit = maxAuditLimit
 	}
-	out := make([]AuditEvent, 0, min(limit, len(events)))
+	out := make([]AuditEvent, 0, defaultAuditLimit)
 	for i := len(events) - 1; i >= 0 && len(out) < limit; i-- {
 		if filter.matches(events[i]) {
 			out = append(out, events[i])
