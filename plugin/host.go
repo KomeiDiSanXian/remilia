@@ -102,6 +102,7 @@ type Context struct {
 
 	depScopes    map[string]Scope
 	declaredDeps map[string]bool
+	commandState *commandRegistrationState
 	// depRevisions 记录同 scope 依赖注入时的实例 revision（#308）。
 	// Host generation 只在 Prepare 时变化，同 incarnation 内的 reload 不会改变它，
 	// 因此同 scope 依赖是否被替换只能按实例 revision 判断。
@@ -1440,6 +1441,7 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		AITools:      aiToolsReg,
 		depScopes:    scopes,
 		declaredDeps: declaredDeps,
+		commandState: newCommandRegistrationState(),
 		depRevisions: depRevisions,
 		host:         h,
 	}
