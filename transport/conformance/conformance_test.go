@@ -2042,13 +2042,18 @@ func TestPassiveAndAckDeadlineContract(t *testing.T) {
 			if caps.Passive.MaxAge > 0 {
 				e := probeEffect()
 				cmd, err := h.Encode(e)
-				activePush := a.Name == "wechat" && a.Mode == "ws"
+				// 官方支持无 ticket 主动消息的适配器：企业微信 ws 长连接、
+				// QQ 官方群聊/单聊（文档支持主动消息与 is_wakeup）。
+				activePush := (a.Name == "wechat" && a.Mode == "ws") || a.Name == "qq"
 				if activePush {
 					if err != nil {
-						t.Fatalf("长期连接模式无 ticket 的主动推送编码失败: %v", err)
+						t.Fatalf("支持主动推送的适配器无 ticket 编码失败: %v", err)
 					}
-					if cmd.Headers["active"] != "1" {
+					if a.Name == "wechat" && cmd.Headers["active"] != "1" {
 						t.Fatalf("主动推送缺少 active=1 头: %v", cmd.Headers)
+					}
+					if len(cmd.Payload) == 0 {
+						t.Fatal("主动推送编码结果缺少 payload")
 					}
 				} else if !errors.Is(err, effect.ErrReplyWindowExpired) {
 					t.Fatalf("无 ticket 编码 err = %v，want ErrReplyWindowExpired", err)

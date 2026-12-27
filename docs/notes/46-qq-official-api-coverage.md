@@ -34,7 +34,7 @@
 |---|---|---|---|
 | 被动消息窗口 | 单聊 60 分钟/4 次；群聊 60 分钟/5 次（管理员 50 次）；频道/频道私信 5 分钟 | `passiveTTLForEvent`、`groupC2CPassiveTTL`、ticket TTL 与 seq 缓存对齐 | 本轮修复 #824（PR #832）；测试 `passive_window_test.go::TestQQPassiveWindow*824` |
 | 消息去重 / msg_seq | 相同 msg_id+msg_seq 去重；重试复用同一序号 | `seqForEffectLocked`、`passiveSeqIdentity`、`rollbackSeqAssignmentLocked` | 已实现（#592 回归测试）；#824 对齐窗口 |
-| 发送单聊/群聊消息 | `/v2/users/{openid}/messages`、`/v2/groups/{openid}/messages`；msg_type 0/2/3/7；msg_id/event_id/msg_seq；`message_reference` 引用回复；单聊 `msg_type=6` 输入中 | `Encode` 单聊/群聊分支；`marshalPassiveReply`；`qqReplyToID`；`typing.go::SendTyping`（`TypingNotifier` + `CapTyping`） | 已实现；#825 修复群/单聊 event_id ticket 记录；#845 补齐引用回复与输入中 |
+| 发送单聊/群聊消息 | `/v2/users/{openid}/messages`、`/v2/groups/{openid}/messages`；msg_type 0/2/3/7/8；主动消息（无 msg_id/event_id）与被动 msg_id/event_id/msg_seq；`message_reference` 引用回复；单聊 `msg_type=6` 输入中；`card` 图文卡片、`suggest_prompt`、`is_wakeup`、`force_verify_image_resource` | `Encode` 单聊/群聊分支；`marshalPassiveReply`；主动/被动由 `ReplyTo` 区分；`qqTuwenCard`、`qqSuggestPrompts`、`qqReplyToID`；`typing.go::SendTyping`（`TypingNotifier` + `CapTyping`） | 已实现；#825 修复 event_id ticket；#845 补齐引用回复与输入中；#847 补齐主动消息与发送选项 |
 | 发送频道消息 | `POST /channels/{channel_id}/messages`；被动 `msg_id`/`event_id` | `Encode` 频道分支 + `marshalChannelPassiveReply` | 本轮修复 #825（PR #833，频道回复此前未带被动标记） |
 | 频道私信 | `POST /dms/{guild_id}/messages`、`DELETE /dms/{guild_id}/messages/{message_id}` | `qqChannelMessagePath`、`Encode`/`ActionDelete` dm 分支 | 本轮修复 #825（此前误用 `/channels`） |
 | 撤回消息 | 单聊/群聊/频道/频道私信撤回；超过 2 分钟不可撤回 | `ActionDelete` 四条路径 | 已实现（平台时限由 API 返回） |
@@ -42,7 +42,7 @@
 | 富媒体消息 / 分片上传 | 整文件 ≤5MB；分片 `upload_prepare`（block_size 字符串）→ PUT → `upload_part_finish`（block_size/md5）→ `/files` 合并（file_name）；硬限制 200MB；图片/视频/语音/文件 file_type 1/2/3/4；`srv_send_msg=false` 仅取 file_info | `sendMedia`、`uploadChunked`、`uploadChunked` 解析、`mediaOf`、`mediaContentType`、`maxMediaBytes=200MiB` | 本轮修复 #826（PR #835）；测试 `rich_media_test.go::*826` |
 | 素材库（Markdown 图片） | `/v2/media-images` prepare/complete/list/delete；10MB、png/jpeg/gif/webp；最长 90 天滑动过期 | `material.go`：`UploadMaterial/ListMaterials/GetMaterial/DeleteMaterial` | 已实现（#183；测试 `rich_test.go::TestMaterial*`） |
 | Markdown / ARK / Embed | 单聊/群聊自定义 Markdown 已开放；ARK 模板 23/24/37；频道 embed/markdown/ark | `qqMarkdown`、`qqARK`、按钮/Embeds 降级；超长降级纯文本 | 已实现（#183） |
-| 消息按钮 / 文本交互 | keyboard `<qqbot-at-user id="" />`、`<qqbot-at-everyone />`；旧 `<@id>`/`@everyone` 即将弃用；按钮 action type 0/1/2 | `qqKeyboard`；`textOf` 生成新 mention 格式；`Decode` 解析 mentions 数组/@all | 本轮修复 mention 新格式 #827；按钮高级字段见 §9 |
+| 消息按钮 / 文本交互 | keyboard `<qqbot-at-user id="" />`、`<qqbot-at-everyone />`；旧 `<@id>`/`@everyone` 即将弃用；按钮 action type 0/1/2；`visited_label`/style 0,1,3、`group_id`、`enter`/`reply`/`anchor`、`modal`、`permission{type,specify_user_ids,specify_role_ids}` | `qqKeyboard`/`qqButtonModal` 映射与校验；`effect.Button` 高级字段；`textOf` 生成新 mention 格式；`Decode` 解析 mentions 数组/@all | 本轮修复 mention 新格式 #827；#847 补齐按钮高级字段 |
 | 流式发送单聊消息 | `POST /v2/users/{openid}/stream_messages`：首片返回 `id` 为 `stream_msg_id`；index 递增；input_mode replace/append；input_state 1/10/20；content_type text/markdown；msg_id/event_id/msg_seq | `stream.go`：`encodeStream`、`sendStream`、stream binding 缓存；`Capabilities.Stream=true` | 本轮实现 #829（PR #838）；测试 `stream_test.go::TestQQStream*829`，conformance QQ stream 检查 |
 | 入站附件/引用/卡片/戳一戳 | attachments（image/voice/video/file）；message_scene ext（msg_idx/ref_msg_idx/auth_token）；ark_data；nudge | 附件类型映射、当前 msg_elements 选择、Caps.Mentions；#849 `ark_data`/`nudge`/`message_type` 与 scene ext 写入 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离）；#845 `ref_msg_idx` 生成 `SegmentReply` | 部分实现，见 §9 |
 | 入站 @ 与 Caps | `mentions` 数组含 member_openid/is_you/scope=all/member_role；`content` 中 `<@id>`/`<@all>` | `Decode` mentions/Caps 构建、SegmentMentionAll、去 token 正文 | 本轮修复 #827；测试 `TestQQGroupMentionsAndAll827` |
@@ -97,6 +97,7 @@
 | #845 | #846 | 引用回复 `message_reference`/入站 `ref_msg_idx` 与单聊输入中 | `transport/qq/reply_typing_test.go` |
 | #849 | 本行 PR | 入站 ARK/nudge/message_scene ext 写入 `Event.Refs` | `transport/qq/inbound_refs_test.go` |
 | #851 | 本行 PR | 机器人信息、频道/子频道 CRUD、频道私信创建、分享链接 | `transport/qq/guild_test.go` |
+| #847 | 本行 PR | 主动消息、图文卡片/suggest_prompt/is_wakeup/force_verify、按钮高级字段 | `transport/qq/send_options_test.go`、`effect/send_options_test.go` |
 
 ## 8. 一致性校验
 
@@ -111,7 +112,7 @@
 1. **入群自动审批策略**：`GET/POST/PATCH/DELETE /v2/groups/join_approval_strategy`、`.../{id}/execute`、`.../{id}/whitelist_users`。
 2. **自定义菜单与指令面板**：`/v2/menu`、`/v2/panels*`。
 3. **频道/频道管理 v1 长尾（剩余）**：核心机器人/频道/子频道/私信会话/分享链接已由 #851 实现；剩余活跃接口：频道成员列表/详情、成员角色增删、角色列表/CRUD、子频道权限查询/修改、成员禁言（单人/批量）、频道 API 权限查询/申请、精华消息（pins）、论坛帖子（threads/thread/post）；文档标注【已下线】的频道公告旧接口、日程、音频控制、小程序接口不计划实现（仅保留历史资料）。
-4. **发送消息字段（剩余）**：图文卡片 `msg_type=8`（card/tuwen）、`suggest_prompt` 自动建议、`is_wakeup` 互动召回、`force_verify_image_resource`；按钮高级字段（`group_id`/`enter`/`reply`/`anchor`/`modal`/permission `specify_*`）、Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）。`message_reference` 与单聊输入中 `msg_type=6` 已由 #845 补齐。
+4. **发送消息字段（剩余）**：Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）；流式消息的 `suggest_prompt`/`is_wakeup` 帧尚未实现（当前流式设置这些 Send 选项返回 typed `ErrNotSupported`）。图文卡片 `msg_type=8`、`suggest_prompt`、`is_wakeup`、`force_verify_image_resource`、主动消息与按钮高级字段已由 #847 补齐；`message_reference` 与输入中 `msg_type=6` 已由 #845 补齐。
 5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；剩余：`msg_elements[].ark_data`/嵌套 `msg_elements` 递归结构的完整展开、以及 `msg_elements` 被引用消息的完整正文/附件快照。
 6. **互动事件细分**：type 12 快捷菜单 `feature_id`、type 13 反馈选项、type 14-19 操作/授权数据未写入通用 Event 字段（当前仅按钮数据写入段 Extra）。
 7. **WebSocket 细节**：分片（`/gateway/bot`、Shard()/`qq.shard` 配置当前报告不可分片）、close code 4006/4007/4914/4915 的精细重试策略、服务端主动 op1 心跳响应；默认 intents 中历史兼容位（1<<18/1<<19）待与官方新表确认后精简。

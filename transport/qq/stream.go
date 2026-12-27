@@ -51,6 +51,11 @@ func (a *Adapter) encodeStream(e effect.Effect, params map[string]any, chatID st
 	if len(e.Message.Buttons) > 0 {
 		return "", "", fmt.Errorf("%w: qq streaming does not support buttons", transport.ErrNotSupported)
 	}
+	// #847：流式仅支持 text/markdown 正文；其它发送选项不能静默丢弃。
+	if e.Message.Card != nil || len(e.Message.SuggestPrompts) > 0 || e.Message.Wakeup ||
+		e.Message.ForceVerifyImageResource || (e.Message.ARK != nil && (e.Message.ARK.TemplateID > 0 || len(e.Message.ARK.Fields) > 0)) {
+		return "", "", fmt.Errorf("%w: qq streaming does not support message card/suggest_prompt/is_wakeup/verify options", transport.ErrNotSupported)
+	}
 	for _, seg := range e.Message.Segments {
 		switch seg.Type {
 		case event.SegmentText, event.SegmentMention, event.SegmentMentionAll:
