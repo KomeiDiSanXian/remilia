@@ -391,3 +391,64 @@ func TestCheckRejectsInvalidSecretConfigSchemaWithoutLeak(t *testing.T) {
 		t.Fatalf("secret value leaked by --check: err=%v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
 	}
 }
+
+func TestRemiliaPluginNewNativeAndInitAlias797(t *testing.T) {
+	root := cmdRepoRoot(t)
+	dir := filepath.Join(t.TempDir(), "native-cli")
+	var stdout, stderr bytes.Buffer
+	code := runPluginCommand([]string{"init", "native-cli", "--type", "native", "--dir", dir, "--sdk", root}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("plugin init native exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"created native-cli", "config.go", "plugin.go", "handler.go", "plugin_test.go", "examples/config.yaml", "docs/README.md"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("plugin init native output missing %q: %s", want, stdout.String())
+		}
+	}
+	descriptor, err := os.ReadFile(filepath.Join(dir, "plugin.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(descriptor), "type: native\n") || !strings.Contains(string(descriptor), "name: native-cli\n") {
+		t.Fatalf("native plugin.yaml = %s", descriptor)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatalf("native scaffold must not duplicate manifest.json: err=%v", err)
+	}
+	output, err := runRepoCommand(t, dir, []string{"GOPROXY=off"}, "go", "test", "./...")
+	if err != nil {
+		t.Fatalf("generated native go test failed: %v\n%s", err, output)
+	}
+
+	// 非法 --type 必须清晰报错。
+	stdout.Reset()
+	stderr.Reset()
+	code = runPluginCommand([]string{"new", "bad-type", "--type", "process", "--dir", filepath.Join(t.TempDir(), "bad-type"), "--sdk", root}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "invalid type") || !strings.Contains(stderr.String(), "want wasm|native") {
+		t.Fatalf("invalid --type exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	// 未指定 --type 时保持现有 WASM 行为。
+	wasmDir := filepath.Join(t.TempDir(), "wasm-default")
+	stdout.Reset()
+	stderr.Reset()
+	code = runPluginCommand([]string{"new", "wasm-default", "--dir", wasmDir, "--sdk", root}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("default plugin new exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	wantFiles := []string{"manifest.json", "config.schema.json", "fixtures/ping_emits_pong.json", "main.go"}
+	for _, rel := range wantFiles {
+		if _, err := os.Stat(filepath.Join(wasmDir, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("default wasm scaffold missing %s: %v", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(wasmDir, "handler.go")); !os.IsNotExist(err) {
+		t.Fatalf("default wasm scaffold unexpectedly has native handler.go: err=%v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runPluginCommand([]string{"help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "plugin init") || !strings.Contains(stdout.String(), "--type wasm|native") {
+		t.Fatalf("plugin help missing init/type: code=%d %s", code, stdout.String())
+	}
+}

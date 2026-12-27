@@ -21,12 +21,13 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/wasm/harness"
 )
 
-func generatePluginProject(dir, name, version, scope string, caps []string, sdkPath string, force bool) (scaffold.Result, error) {
+func generatePluginProject(dir, name, version, scope, projectType string, caps []string, sdkPath string, force bool) (scaffold.Result, error) {
 	opts := scaffold.Options{
 		Name:         name,
 		Version:      version,
 		Scope:        scope,
 		Capabilities: caps,
+		Type:         projectType,
 		SDKPath:      sdkPath,
 		Force:        force,
 	}
@@ -82,6 +83,7 @@ func runPluginNew(args []string, stdout, stderr io.Writer) int {
 		dir          string
 		version      string
 		scope        string
+		projectType  string
 		sdk          string
 		force        bool
 		capabilities pluginStringList
@@ -91,6 +93,7 @@ func runPluginNew(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.dir, "dir", "", "output directory (default: <name>)")
 	fs.StringVar(&opts.version, "version", "1.0.0", "plugin version")
 	fs.StringVar(&opts.scope, "scope", "account", "plugin scope: account|node|cluster")
+	fs.StringVar(&opts.projectType, "type", "wasm", "project type: wasm|native")
 	fs.StringVar(&opts.sdk, "sdk", "", "local remilia/v2 module path for go.mod replace (default: auto-detect or REMILIA_SDK_PATH)")
 	fs.BoolVar(&opts.force, "force", false, "overwrite generated files in a non-empty directory")
 	fs.Var(&opts.capabilities, "capability", "capability grant (repeatable/comma-separated; default config,state)")
@@ -98,7 +101,7 @@ func runPluginNew(args []string, stdout, stderr io.Writer) int {
 		return pluginFlagUsageError("new", err, stderr)
 	}
 	if fs.NArg() != 1 {
-		return pluginFlagUsageError("new", errors.New("usage: remilia plugin new <name> [--dir path] [--sdk path]"), stderr)
+		return pluginFlagUsageError("new", errors.New("usage: remilia plugin (new|init) <name> [--type wasm|native] [--dir path] [--sdk path]"), stderr)
 	}
 	sdkPath := strings.TrimSpace(opts.sdk)
 	if sdkPath == "" {
@@ -107,7 +110,7 @@ func runPluginNew(args []string, stdout, stderr io.Writer) int {
 	if sdkPath == "" {
 		sdkPath = detectLocalSDKRoot()
 	}
-	result, err := generatePluginProject(opts.dir, fs.Arg(0), opts.version, opts.scope, opts.capabilities.values, sdkPath, opts.force)
+	result, err := generatePluginProject(opts.dir, fs.Arg(0), opts.version, opts.scope, opts.projectType, opts.capabilities.values, sdkPath, opts.force)
 	if err != nil {
 		fmt.Fprintf(stderr, "remilia plugin new: %v\n", err)
 		return 1
