@@ -48,7 +48,7 @@ func TestPluginDXAcceptanceIndependentModule800(t *testing.T) {
 
 	// 导入边界二次确认：不出现框架 internal/ 或 cmd/。
 	listOutput := run("go", "list", "-f", "{{range .Imports}}{{println .}}{{end}}", "./...")
-	for _, importPath := range strings.Fields(listOutput) {
+	for importPath := range strings.FieldsSeq(listOutput) {
 		if strings.Contains(importPath, "github.com/KomeiDiSanXian/remilia/v2/internal") ||
 			strings.Contains(importPath, "github.com/KomeiDiSanXian/remilia/v2/cmd") {
 			t.Fatalf("acceptance plugin imports forbidden framework package %q", importPath)
