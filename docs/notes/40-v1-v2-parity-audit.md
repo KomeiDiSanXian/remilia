@@ -70,6 +70,7 @@
 | GUI / 配置写入 | GUI 采用 headless-first 决策（不交付 Dashboard/Desktop/Android）；配置写入由 owner-only `PUT /api/v1/config` 提供（原子持久化/备份/回滚/重启报告，`logging.*` 热加载，[写 API](../02-user-guides/WRITE_API.md)） | GUI 依赖方按 WRITE_API 脚本化迁移；配置可用写 API 或脚本化管理 |
 | 平台两代都缺 | Telegram 投票/Ephemeral、Discord Modal/语音/Threads、QQ 频道本地图片/文件（仅图片 URL）等 | 属平台限制，非 v1→v2 回归；见 [44 能力矩阵](44-capability-matrix.md) |
 | 真实切换证据 | 本地进程级演练 PASS；真实平台账号/HA 演练待记录（#171） | 切换前需按 [V2_CUTOVER_DRILL](../02-user-guides/V2_CUTOVER_DRILL.md) 记录证据 |
+| v1 过载控制/中间件热更新 | **明确不移植**（#719）：cost-class admission、Backpressure、AdaptiveRateLimiter、AdaptiveDegradation、`hotreload.Bridge` 与 ADR D-12 冲突；由账号 QoS/入口配额/per-chat admission/outbox 退避/DLQ、#710 超时/重试/熔断与重启生效配置替代，见 [V2 迁移手册 §6.2](../02-user-guides/V2_MIGRATION.md) | 迁移前按矩阵调整 `qos.*` 并移除 v1 中间件配置；没有隐式 CPU/内存自适应降级 |
 | 发布 tag | 发布流水线与 runbook 已就绪；当前无 `remilia-v2.0.0` tag | 现阶段从源码运行 |
 
 ## 3. 需要特别说明的语义差异

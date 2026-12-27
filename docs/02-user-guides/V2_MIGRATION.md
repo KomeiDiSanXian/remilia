@@ -400,3 +400,67 @@ v1 的 messagelog 默认位于 `<v1 data>/db/messagelog.db`（若 v1 配置了 `
   迁移近期历史时请按需调整保留天数。
 
 > #264 更新：v1 ACL `whitelist` 已通过 #165 迁移为 v2 whitelist，不再中止导入。
+
+### 6.2 v1 过载控制与中间件配置迁移（#719）
+
+v2 故意将执行模型改为**同步 Engine + 账号级 Runtime QoS/ChatRunner + 持久 spool/outbox**（ADR D-12：`Engine.Process` 在调用方 goroutine 同步执行，不移植 `ExecPool`/`ExecProfile`/`OutboundDispatcher`）。因此 v1 的 admission/backpressure/adaptive limiter/adaptive degradation/hot-reload bridge **不作为 handler 中间件移植**；下面给出每项的 v2 替代、监控项与明确的能力边界。
+
+| v1 能力 | v2 决策 | 替代实现 / 迁移方式 | 观测与限制 |
+|---|---|---|---|
+| `middleware/admission` cost-class（local/io）预算、`SlowP50`/`MinSamples`、`Matcher.OnReject`/`Cost` | **不移植**（成本分类/ExecProfile 与 D-12 冲突） | 用账号级入口配额 `qos.per_second`/`burst`/`daily_quota`/`over_quota`（`wait` 或 `reject`）约束单账号入口；`qos.dispatch_batch`、`interactive_weight`/`bulk_weight` 控制调度批次与优先级；handler 级超时/重试/熔断用 #710 `middleware.NewTimeout`/`NewRetry`/`NewCircuitBreaker`；`qos.Limiter`/`GuardedSpool` 保证拒绝发生在 spool 写入前 | `remilia_v2_account_throttled_total{reason}`、`remilia_v2_account_queue_age_seconds`、`remilia_v2_spool_pending`、`/api/v1/accounts` 的 `qos` 字段；不再按 handler 动态估时或调用 `OnReject`，需要按 handler 隔离时拆账号或拆 matcher 到独立队列/账号 |
+| `middleware.Backpressure`（drop/block/trywait、drop 指标） | **不移植为 handler 中间件** | 入站天然有界：每个 chat 串行队列满时进入该 chat 的 FIFO admission（总量上限 `max(1024, dispatch_queue_size×4)`），共享 `dispatchLoop` 不被单个 chat 阻塞；spool 未提交事件形成端到端背压。入口级“丢弃/拒绝”用 `qos.over_quota: reject`（返回 503/`qos.ErrQuotaExceeded`）；“等待”用默认 `over_quota: wait`；已 append 的 spool 事件不会被静默丢弃 | `remilia_v2_account_throttled_total`、`remilia_v2_account_admission_pending`、`remilia_v2_account_admission_waiting_chats`、`remilia_v2_account_queue_age_seconds`；reject 依赖平台重投且推送型适配器可能丢事件，严格保护后端时需确认平台支持重试 |
+| `ratelimit.AdaptiveRateLimiter`（按 CPU/内存/latency 自适应并发、`UpdateConfig`） | **不移植**（跨账号共享主机信号，易震荡且难确定性测试） | 静态、可持久化的账号入口配额（`qos.*`，支持 `state.backend` 为 `file`/`sqlite`/`redis` 时跨重启/HA 连续）；平台侧 429/`Retry-After` 由 outbox 重试退避处理；容量规划用外部监控/编排（systemd/K8s HPA 或增加进程/账号配额），不在 handler 内读取主机 CPU/内存 | 监控 `qos` 配额余量/日用量指标与 outbox retry/DLQ；自适应需要运维手动/外部脚本调整配置并重启（`qos.*` 属重启生效段） |
+| `degradation.AdaptiveDegradation`（CPU/内存/goroutine 阈值 0–3 级、按优先级 drop/delay/simplify） | **不移植**（v2 用显式 QoS 优先级、配额、重试/熔断/DLQ 替代隐式全局降级） | `qos.interactive_weight`/`bulk_weight` 保证交互事件优先、bulk 不饿死；`qos.per_second`/`daily_quota` 限制过载入口；handler 级 `Retry`/`CircuitBreaker`（#710）对下游故障快速失败/半开探测；需要业务降级时用插件配置/功能开关，或通过部署层减少账号/流量 | `remilia_v2_events_by_class_total{class}`、`remilia_v2_account_queue_age_seconds`、`remilia_v2_events_handler_errors_total`、outbox retry/DLQ 指标；没有隐式“自动降级级别”，不会因主机压力静默丢弃业务动作 |
+| `hotreload.Bridge`（向 limiter/retry/circuit/dedup/degradation/tracing/pprof 推送阈值） | **不移植通用 bridge** | v2 配置按段分类：`logging.*`、`egress` 密钥轮换、仅 `scheduler.jobs[]` 变化与声明 `Descriptor.Reload` 的账号级插件（如 `workflow`）可原子热加载；`qos.*`、`accounts[]`、`ha.*`、`state.*`、`observability.*` 等列为重启生效，`/healthz` 的 `config_reload.restart_required`/`restart_diagnostics` 明确报告；owner-only `PUT /api/v1/config` 提供校验、原子持久化、备份/回滚、幂等与审计 | 热加载失败保留上一份完整配置并回滚已应用段/插件（#607）；健康/指标/pprof 变更需滚动重启；不再运行期修改中间件阈值或 tracing 采样 |
+
+**v1 配置 → v2 配置示例（示意；v1 键名以 `v1-archived` 为准）：**
+
+```yaml
+# v1（历史，不再由 v2 读取）
+middleware:
+  admission:
+    local: {limit: 8, queue: 32, wait_timeout: 100ms}
+  backpressure: {limit: 128, policy: drop}
+  degradation_cpu_threshold: 80.0
+  degradation_memory_threshold: 85.0
+# 依赖 hotreload.Bridge 推送 retry/circuit/degradation 阈值
+```
+
+```yaml
+# v2：显式 QoS + 持久入口配额 + 重启生效边界
+qos:
+  enabled: true
+  per_second: 50              # 账号入口速率
+  burst: 100                  # 令牌桶容量；0 时自动取 ceil(per_second)
+  daily_quota: 500000         # 每 UTC 日入口上限；0 不限
+  over_quota: reject          # wait | reject；reject 返回 503/qos.ErrQuotaExceeded
+  dispatch_batch: 32          # 单 chat 单轮最多事件数
+  interactive_weight: 4       # interactive:bulk 调度权重
+  bulk_weight: 1
+  workers: 8                  # Redis outbox 并发 shard 数
+  max_batch: 64               # 单 shard 单轮效果数
+  weights:                    # outbox shard/chat 权重（不是账号权重）
+    "123456": 4
+reload:
+  enabled: true
+  interval: 2s                # 仅 logging.*/egress 密钥/scheduler.jobs/可重载插件会热应用
+# 修改 qos.* 后观察 /healthz config_reload.restart_required，并按滚动重启应用
+```
+
+**v1 handler 中间件 → v2 中间件映射：**
+
+```go
+// v1：middleware.Timeout / resilience.Retry / resilience.CircuitBreaker
+// v2（#710）：middleware.NewTimeout / NewRetry / NewCircuitBreaker
+timeoutMW, _ := middleware.NewTimeout(2 * time.Second)
+retryMW, _ := middleware.NewRetry(middleware.RetryConfig{
+    MaxAttempts: 3, BackoffBase: 100 * time.Millisecond, BackoffMax: time.Second,
+})
+cb, _ := middleware.NewCircuitBreaker(middleware.CircuitBreakerConfig{
+    FailureThreshold: 5, SuccessThreshold: 2,
+    ResetTimeout: 30 * time.Second, HalfOpenMaxRequests: 2,
+})
+eng.Use(timeoutMW, retryMW, cb.Middleware())
+```
+
+迁移检查顺序：先按 `docs/04-operations/QOS.md` 设置账号配额/优先级并确认 `--check`；再删除对 v1 `middleware.Backpressure`/`adaptive`/`degradation`/`hotreload.Bridge` 的依赖；最后把 `hotreload.Bridge` 能热改但 v2 重启生效的配置纳入滚动重启流程，并在切换演练中记录 `/healthz config_reload` 与上述指标。
