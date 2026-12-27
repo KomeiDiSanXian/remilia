@@ -363,6 +363,19 @@ _ = env.Close()
 
 核心 API：`New(t, opts...)`、`Option`（`WithConfig`/`WithService`/`WithState`/`WithAccount`/`WithPrimitives`/`WithLogger`/`WithScope`/`WithSetupTimeout`）、`Install`/`Register`、`Start`/`Stop`/`Reload`/`ReloadConfig`/`Disable`/`Enable`/`Instance`/`Generation`/`DependencyStatus`/`Close`、`Account`/`Engine`/`Host`/`Registry`/`Bus`/`Service`/`State`/`PluginState`/`Outbox`/`Manifest`/`HasCapability`、`SendMessage`/`SendGroupMessage`/`SendPrivateMessage`/`Emit`、`AssertReply`/`AssertReplies`/`AssertNoReplies`。Capabilities 对 Native 仅为元数据（与 WASM harness 的拒绝执行区分）。详见 [插件测试指南](plugin-testing.md)。
 
+## plugin/nativedev（#820）
+
+Native 插件本地开发 Runner 的公共工具包 `github.com/KomeiDiSanXian/remilia/v2/plugin/nativedev`（Extension API，供 `remilia plugin dev` 与程序化 dev 工具使用）：
+
+```go
+dev, _ := nativedev.NewSession(ctx, nativedev.Options{Dir: "./my-plugin"})
+defer dev.Close()
+res, _ := dev.ProcessEventSpec(ctx, nativedev.EventSpec{Kind: "group_message", Text: "/hello Remilia"})
+_, _ = dev.Reload(ctx) // 源码/配置变化时重建/重启，失败保留旧 Runner
+```
+
+核心 API：`NewSession(ctx, Options)`、`Session.ProcessEventSpec`/`Reload`/`StartWatcher`/`Close`/`Project`/`Config`/`StateDir`、`EventSpec`/`Result`/`StateEntry`/`ReloadResult`、`LoadProject`/`LoadPluginConfig`、`SourceWatcher`/`NewPollingWatcher`、`RunMain`（生成 Runner 的入口）。Runner 生成临时独立 Go module 并编译为子进程（不使用 Go 标准库 plugin 动态加载），组合真实 `plugin.Registry`/`Host`/`engine.Engine` 与文件 State；日志经 `Options.OnLog` 转发、事件错误在 `Result.Error`。`--state-dir`/`Options.StateDir` 可跨会话保留状态。Native Runner 是进程内可信代码，不是 WASM 沙箱，不提供网络/能力隔离。CLI 用法：`remilia plugin dev --dir <native-project> [--type native] [--event json] [--config path] [--state-dir path] [--json]`。
+
 ## 依赖生命周期
 
 依赖在 `Setup` 时一次性注入 `Context.Services`，之后的生命周期规则如下（推荐通过 `(*Context).RequireService`/`OptionalService`/`WatchDependency` 方法访问）：
@@ -851,4 +864,4 @@ def := command.Definition{
 - [v2 插件 DX 审计与验收](plugin-dx-audit.md)
 - [v2 命令系统](command-system.md)
 - [v2 平台能力](../02-user-guides/PLATFORM_CAPABILITIES.md)
-- 源码参考：`plugin/config_typed.go`、`plugin/services_typed.go`、`plugin/resources.go`、`plugin/commands.go`、`plugin/diagnose.go`、`plugin/plugintest/`、`plugin/core/`
+- 源码参考：`plugin/config_typed.go`、`plugin/services_typed.go`、`plugin/resources.go`、`plugin/commands.go`、`plugin/diagnose.go`、`plugin/plugintest/`、`plugin/nativedev/`、`plugin/core/`
