@@ -51,6 +51,11 @@ admin:
 | POST | `/api/v1/placement/rebalance` | operator | #430 评估/执行 placement 再平衡；默认 `dry_run=true` |
 | POST | `/api/v1/placement/reload` | owner | #430 从最新已接受配置重载 placement 策略 |
 | POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
+| GET | `/api/v1/accounts/{tenant}/{platform}/{account}/engine/commands` | viewer | 账号 Engine 命令元数据（同名/别名/描述/用法/分类/权限/分组/示例，支持 `limit`/`cursor` 与 `category` 过滤；#713） |
+| GET | `/api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers` | viewer | 账号 Engine matcher 统计（total/active/global/grouped/temp/once/ttl/block/disabled_groups）与全局 Block 状态（#713） |
+| GET | `/api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/groups` | viewer | matcher 分组列表（名称/matcher 数/临时项数/启停状态，支持分页；#713） |
+| POST | `/api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/groups/{name}/enable`、`/disable` | operator | 运行期启停 matcher 分组；幂等/审计，状态为本节点该账号运行期本地状态（#713） |
+| POST | `/api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/global/enable`、`/disable` | operator | 切换全局单 matcher/Block 模式；幂等/审计，重启或账号重建后恢复关闭（#713） |
 | POST | `/api/v1/fsm/{tenant}/{platform}/{account}/{machine}/{chat}/{user}/cancel` | operator | 取消 FSM 会话 |
 | POST | `/api/v1/jobs/{tenant}/{platform}/{account}/{job...}` | operator | 最后一段为 `run` 或 `cancel` |
 | POST | `/api/v1/config/reload` | owner | 重新读取配置并热加载可热应用子集（logging/egress 密钥/scheduler.jobs/可重载插件，#554） |
@@ -78,6 +83,29 @@ source `Recv`/`Connect` 错误、Telegram 永久非重试鉴权/轮询错误、Q
 `error` 包含 `health.reason` 与 `health.last_error`。适配器恢复轮询或重新收到
 READY/RESUMED 后 runtime 自动恢复就绪，`/readyz` 回到 200；`/healthz` 始终保持
 200 liveness。
+
+### Engine 控制端点 v1 对照（#713）
+
+v2 是多账号节点，因此 engine 查询/控制端点统一按规范三段账号路径
+`/api/v1/accounts/{tenant}/{platform}/{account}/engine/...` 定位，不接受含糊的全局
+“the engine”；未知/未运行账号返回 404 `not_found`，空 Engine 返回空列表/零统计。
+读取要求 viewer+，写操作要求 operator+ 并复用 `Idempotency-Key`/request ID/审计/脱敏。
+分组启停与全局 Block 仅是本节点该账号 Engine 的运行期本地状态：插件 reload/enable/disable
+不会清空已设置的分组停用或全局 Block（重新注册的 matcher 仍遵守它们）；账号 runtime
+停止/重启会重建 Engine 并恢复默认（全部分组启用、全局 Block 关闭），状态不跨进程持久化。
+
+| v1 端点 | v2 状态 | 说明 |
+|---|---|---|
+| `GET /api/v1/engine/commands` | 已提供（账号级） | 返回 `commands` 与分页元数据；`category` 可过滤 |
+| `GET /api/v1/engine/matchers` | 已提供（账号级） | 返回 `stats`（含全局 Block 状态）；`global` 计无分组 matcher |
+| `GET /api/v1/engine/matchers/groups` | 已提供（账号级） | 返回 `groups`（名称/数量/临时项/启停状态） |
+| `POST /api/v1/engine/matchers/group/{name}/enable`、`/disable` | 已提供（账号级） | v2 路径为 `.../engine/matchers/groups/{name}/enable`、`/disable` |
+| `POST /api/v1/engine/matchers/global/enable`、`/disable` | 已提供（账号级） | v2 路径为 `.../engine/matchers/global/enable`、`/disable` |
+| `GET /api/v1/version` | 有意不提供 | 版本字段见 `/healthz` 的 `version`/`distribution_version`/`framework_version` |
+| `/auth/verify` 与 v1 响应信封 | 有意不迁移 | 统一 Bearer token + RBAC；错误/响应结构见本文与 [写 API](WRITE_API.md) |
+| `GET /api/v1/logs` | 语义调整 | v2 为控制面审计查询；运行日志走 `GET /api/v1/events?types=log` SSE |
+| permission CRUD 端点 | 插件归属 | `builtin/permission` 命令与插件 `AdminRoutes` |
+| `/api/v1/bots` 与 platform add/delete/restart | 有意不提供 | 账号/平台变更通过配置写入与重启；见 headless-first 决策 |
 
 不存在 `/api/v1/version`。v1 的 bots/plugins/platforms/config/RBAC 端点没有 1:1 迁移；
 v2 等价能力以本文与 [写 API](WRITE_API.md) 为准。配置管理提供 owner-only

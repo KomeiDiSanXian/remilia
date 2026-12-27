@@ -229,6 +229,7 @@ type MutationResponse struct {
 	Plugin         *PluginState          `json:"plugin,omitempty"`
 	FSM            *FSMCancelResult      `json:"fsm,omitempty"`
 	Job            *JobState             `json:"job,omitempty"`
+	Engine         *EngineMutationResult `json:"engine,omitempty"`
 	Config         *ConfigReloadResult   `json:"config,omitempty"`
 	ConfigWrite    *ConfigWriteResult    `json:"config_write,omitempty"`
 	ConfigValidate *ConfigValidateResult `json:"config_validate,omitempty"`

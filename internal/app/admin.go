@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/KomeiDiSanXian/remilia/v2/control"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/fsm"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/job"
@@ -29,6 +30,7 @@ type AccountAdmin struct {
 	Account   identity.AccountRef
 	Registry  *plugin.Registry
 	Host      *plugin.Host
+	Engine    *engine.Engine
 	FSM       *fsm.Manager
 	Scheduler *scheduler.Scheduler
 	// active 是可选运行态判定；nil 表示始终可用（直接构造的测试/嵌入句柄）。
@@ -109,6 +111,84 @@ func (a *Admin) Plugins(ctx context.Context, account identity.AccountRef, action
 		return control.PluginState{}, control.NotFoundf("account %s is not running on this node", account.Key())
 	}
 	return handle.PluginAction(ctx, action, name)
+}
+
+func (a *Admin) engineFor(account identity.AccountRef) (*engine.Engine, error) {
+	handle, ok := a.Handle(account)
+	if !ok {
+		return nil, control.NotFoundf("account %s is not running on this node", account.Key())
+	}
+	if handle.Engine == nil {
+		return nil, control.Internalf("engine is not available")
+	}
+	return handle.Engine, nil
+}
+
+// EngineCommands 实现 control.EngineControl。
+func (a *Admin) EngineCommands(ctx context.Context, account identity.AccountRef) ([]engine.CommandInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	eng, err := a.engineFor(account)
+	if err != nil {
+		return nil, err
+	}
+	return eng.Commands(), nil
+}
+
+// EngineMatcherStats 实现 control.EngineControl。
+func (a *Admin) EngineMatcherStats(ctx context.Context, account identity.AccountRef) (engine.MatcherStats, error) {
+	if err := ctx.Err(); err != nil {
+		return engine.MatcherStats{}, err
+	}
+	eng, err := a.engineFor(account)
+	if err != nil {
+		return engine.MatcherStats{}, err
+	}
+	return eng.MatcherStats(), nil
+}
+
+// EngineMatcherGroups 实现 control.EngineControl。
+func (a *Admin) EngineMatcherGroups(ctx context.Context, account identity.AccountRef) ([]engine.MatcherGroupInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	eng, err := a.engineFor(account)
+	if err != nil {
+		return nil, err
+	}
+	return eng.MatcherGroups(), nil
+}
+
+// SetEngineGroupEnabled 实现 control.EngineControl。
+func (a *Admin) SetEngineGroupEnabled(ctx context.Context, account identity.AccountRef, group string, enabled bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if group == "" {
+		return control.Invalidf("matcher group is required")
+	}
+	eng, err := a.engineFor(account)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		return eng.EnableGroup(group)
+	}
+	return eng.DisableGroup(group)
+}
+
+// SetEngineGlobalBlock 实现 control.EngineControl。
+func (a *Admin) SetEngineGlobalBlock(ctx context.Context, account identity.AccountRef, block bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	eng, err := a.engineFor(account)
+	if err != nil {
+		return err
+	}
+	eng.SetGlobalBlock(block)
+	return nil
 }
 
 // FSMCancel 实现 control.Config.FSMCancel。

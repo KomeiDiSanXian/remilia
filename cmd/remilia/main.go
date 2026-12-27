@@ -689,6 +689,7 @@ func runWith(parent context.Context, args []string, stdout, stderr io.Writer) er
 			AuditStore:               auditStore,
 			Idempotency:              idempotency,
 			Plugins:                  nodeAdmin.Plugins,
+			Engine:                   nodeAdmin,
 			FSMCancel:                nodeAdmin.FSMCancel,
 			JobAction:                nodeAdmin.JobAction,
 			JobList:                  nodeAdmin.Jobs,
