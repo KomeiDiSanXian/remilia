@@ -1173,10 +1173,24 @@ cd {{NAME}}
 # 3. 运行测试（不需要 Redis/etcd，也不会连接真实平台）
 GOWORK=off go test ./...
 
-# 4. 交付前校验（Manifest/导入边界/go test；失败会给出 stage/reason/修复建议）
+# 4. 本地开发反馈循环（自动编译临时 Runner、装载插件并注入模拟事件；--type 可省略自动识别）
+remilia plugin dev --dir . --event '{"kind":"group_message","text":"/hello Remilia"}'
+remilia plugin dev --dir . --event '{"kind":"group_message","text":"/hello Remilia"}' --json
+
+# 5. 交付前校验（Manifest/导入边界/go test；失败会给出 stage/reason/修复建议）
 remilia plugin validate --dir .
 remilia plugin validate --dir . --json
 {{BT}}{{BT}}{{BT}}
+
+## 本地开发调试
+
+{{BT}}remilia plugin dev{{BT}} 会生成临时独立 Go module Runner（不使用 Go 标准库 plugin 动态加载），
+编译并启动子进程，以本地 mock 账号（{{BT}}default/onebot/10001{{BT}}）装载本插件并处理
+{{BT}}--event{{BT}}/stdin JSON 事件。源码或配置变化时自动重建/重启；构建、配置校验或候选启动失败会
+保留此前可用的 Runner 与配置；{{BT}}examples/config.yaml{{BT}} 的 {{BT}}plugins.{{NAME}}{{BT}} 片段与直接
+配置 map 均可使用（{{BT}}--config{{BT}} 可覆盖）。状态默认保存在本次会话临时目录并在重启间保留，
+{{BT}}--state-dir{{BT}} 可跨会话保留测试数据。插件日志输出到 stderr，{{BT}}--json{{BT}} 输出与 WASM dev
+一致的结构化结果。Native Runner 运行的是进程内可信代码，**不是** WASM 沙箱，不会强制隔离网络或能力。
 
 ## 配置
 

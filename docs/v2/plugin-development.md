@@ -329,6 +329,9 @@ stale, _ := dep.Stale()             // 与 Context.DepStale 一致，判断 Setu
 remilia plugin new my-plugin --type native --sdk /path/to/remilia
 remilia plugin init my-plugin --type native --sdk /path/to/remilia  # 等价别名
 cd my-plugin && GOWORK=off go test ./...
+# Native 本地开发 Runner：自动识别 type: native，临时 Runner module + 子进程 + 源码/配置热重启
+remilia plugin dev --dir . --event '{"kind":"group_message","text":"/hello Remilia"}'
+remilia plugin dev --dir . --type native --json --state-dir .remilia-dev/state
 remilia plugin validate --dir .
 
 # WASM：默认 type=wasm（#425）
@@ -338,7 +341,7 @@ remilia plugin dev  --dir echo                   # 重建/热重载 + mock 平�
 remilia plugin inspect --dir echo
 ```
 
-- **Native 模板**生成 `go.mod`（可选 `go.sum` 本地 replace）、`plugin.yaml`（`type: native`）、`config.go`、`plugin.go`、`handler.go`、`plugin_test.go`、`examples/config.yaml`、`docs/README.md`；只导入公共 API（`plugin`/`engine`/`event`/`command`/`state`/`plugin/plugintest`），不含 `internal/`/`cmd/`，模板测试覆盖默认值/覆盖、命令回复、State、成功/失败 Reload。Quick Start 见 [v2 插件 Quick Start](plugin-quickstart.md)，完整验收示例见 `examples/plugins/dx-acceptance`。
+- **Native 模板**生成 `go.mod`（可选 `go.sum` 本地 replace）、`plugin.yaml`（`type: native`）、`config.go`、`plugin.go`、`handler.go`、`plugin_test.go`、`examples/config.yaml`、`docs/README.md`；只导入公共 API（`plugin`/`engine`/`event`/`command`/`state`/`plugin/plugintest`），不含 `internal/`/`cmd/`，模板测试覆盖默认值/覆盖、命令回复、State、成功/失败 Reload。`remilia plugin dev` 对 Native 项目自动识别 `type: native`（也可显式 `--type native`），由 `plugin/nativedev` 生成临时独立 Go module Runner 并编译为子进程，装载真实 `plugin.Registry`/`plugin.Host`/`engine.Engine` 与文件 State，处理 `--event`/stdin 事件并捕获效果/State/日志/错误；源码与配置变化触发重建/重启，失败时回滚旧 Runner 与配置，`--state-dir` 跨会话保留测试数据。Native Runner 是进程内可信代码，不是 WASM 沙箱。Quick Start 见 [v2 插件 Quick Start](plugin-quickstart.md)，完整验收示例见 `examples/plugins/dx-acceptance`。
 - **WASM 生成项目**包含 `manifest.json`、`config.schema.json`、`plugin.go`（`plugin/wasm/sdk` 声明）、`fixtures/*.json`、`remilia.yaml` 与锁定 lockfile/sign/verify/pluginlint/--check 流程的 README。`plugin/wasm/sdk` 是纯 Go guest SDK（确定性构建符合 v2 ABI 的 `.wasm`，无需 TinyGo/Rust/wat2wasm）；`plugin/wasm/harness` 提供确定性虚拟时钟（默认 `2026-01-01T00:00:00Z`）、种子化 ID、账号/插件隔离状态、mock 平台、效果/宿主调用/能力拒绝捕获与默认拒绝网络的 HTTP 客户端。fixture 断言 `effects`/`host_calls`（子集匹配）、`capability_denials`（子集匹配）与 `state`（严格匹配），失败输出路径化 diff。完整 fixture 格式、热重载/失败回滚/清理语义与签名工作流见 [WASM 插件开发指南](../06-plugins/wasm-plugin-development.md)；`pluginlint` 同时扫描外部项目的 `manifest.json` 并校验 lockfile/签名漂移。
 
 ## 7. 测试与检查

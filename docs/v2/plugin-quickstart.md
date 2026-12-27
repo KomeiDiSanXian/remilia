@@ -31,10 +31,17 @@ cd my-plugin
 # 3. 运行单元 + 集成测试（不需要 Redis/etcd/真实平台）
 GOWORK=off go test ./...
 
-# 4. 交付前校验（Manifest/公共导入边界/go test）
+# 4. 本地开发反馈循环：自动编译临时 Runner、装载插件并注入模拟事件
+#    --type 可省略（按 plugin.yaml 的 type: native 自动识别）
+remilia plugin dev --dir . --event '{"kind":"group_message","text":"/hello Remilia"}'
+remilia plugin dev --dir . --event '{"kind":"group_message","text":"/hello Remilia"}' --json
+
+# 5. 交付前校验（Manifest/公共导入边界/go test）
 remilia plugin validate --dir .
 remilia plugin validate --dir . --json
 ```
+
+`remilia plugin dev` 对 Native 项目生成临时独立 Go module Runner，编译并启动子进程（不使用 Go 标准库 `plugin` 动态加载），以本地 mock 账号 `default/onebot/10001` 装载插件，捕获回复效果、State、日志与错误。监视源码/`plugin.yaml`/`go.mod`/`go.sum`/配置变化并自动重建或重启；构建、配置校验或候选启动失败时保留旧的可用 Runner 与配置。配置默认读取 `examples/config.yaml` 的 `plugins.<name>` 片段（也支持直接配置 map、`--config` 覆盖与缺失配置）；State 默认在会话内跨重启保留，`--state-dir` 可跨会话保留测试数据。Native Runner 运行的是进程内可信代码，不是 WASM 沙箱，不提供网络/能力隔离。
 
 生成项目包含：`go.mod`（可选 `go.sum`）、`plugin.yaml`（`type: native`）、`config.go`、`plugin.go`、`handler.go`、`plugin_test.go`、`examples/config.yaml`、`docs/README.md`、`.gitignore`。模板演示了：
 

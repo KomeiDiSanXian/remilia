@@ -17,6 +17,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/nativedev"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/scaffold"
 	"github.com/KomeiDiSanXian/remilia/v2/plugin/wasm/harness"
 )
@@ -228,6 +229,8 @@ func runPluginDev(args []string, stdout, stderr io.Writer) int {
 		json          bool
 		seed          uint64
 		watchInterval time.Duration
+		projectType   string
+		stateDir      string
 	}
 	fs := flag.NewFlagSet("plugin dev", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -238,14 +241,27 @@ func runPluginDev(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&opts.json, "json", false, "print event results as single-line JSON")
 	fs.Uint64Var(&opts.seed, "seed", 1, "deterministic ID generator seed")
 	fs.DurationVar(&opts.watchInterval, "watch-interval", 250*time.Millisecond, "polling watcher interval")
+	fs.StringVar(&opts.projectType, "type", "auto", "project type: auto|wasm|native")
+	fs.StringVar(&opts.stateDir, "state-dir", "", "persistent dev state directory (native)")
 	if err := parsePluginFlags(fs, args); err != nil {
 		return pluginFlagUsageError("dev", err, stderr)
 	}
 	if fs.NArg() != 0 {
-		return pluginFlagUsageError("dev", errors.New("usage: remilia plugin dev [--dir path] [--event json] [--no-watch]"), stderr)
+		return pluginFlagUsageError("dev", errors.New("usage: remilia plugin dev [--dir path] [--type auto|wasm|native] [--config path] [--event json] [--no-watch] [--json] [--state-dir path]"), stderr)
+	}
+	projectType := strings.ToLower(strings.TrimSpace(opts.projectType))
+	switch projectType {
+	case "", "auto":
+		projectType = detectPluginDevType(opts.dir)
+	case "wasm", "native":
+	default:
+		return pluginFlagUsageError("dev", fmt.Errorf("invalid --type %q (want auto|wasm|native)", opts.projectType), stderr)
 	}
 	ctx, cancel := newPluginCommandContext()
 	defer cancel()
+	if projectType == "native" {
+		return runNativePluginDev(ctx, opts.dir, opts.config, opts.event, opts.noWatch, opts.json, opts.seed, opts.watchInterval, opts.stateDir, stdout, stderr)
+	}
 	var singleEvent *harness.FixtureEvent
 	if strings.TrimSpace(opts.event) != "" {
 		var spec harness.FixtureEvent
@@ -356,6 +372,145 @@ func runPluginDev(args []string, stdout, stderr io.Writer) int {
 			result, runErr := dev.ProcessEventSpec(ctx, spec)
 			outputDevResult(stdout, stderr, result, runErr, opts.json)
 		}
+	}
+}
+
+func detectPluginDevType(dir string) string {
+	desc, ok, err := readValidateProjectDescriptor(filepath.Join(dir, "plugin.yaml"))
+	if err == nil && ok && strings.EqualFold(strings.TrimSpace(desc.Type), "native") {
+		return "native"
+	}
+	return "wasm"
+}
+
+func runNativePluginDev(ctx context.Context, dir, configPath, eventJSON string, noWatch, jsonOutput bool, seed uint64, watchInterval time.Duration, stateDir string, stdout, stderr io.Writer) int {
+	var singleEvent *nativedev.EventSpec
+	if strings.TrimSpace(eventJSON) != "" {
+		var spec nativedev.EventSpec
+		if err := jsonx.Unmarshal([]byte(eventJSON), &spec); err != nil {
+			fmt.Fprintf(stderr, "remilia plugin dev: parse --event: %v\n", err)
+			return 2
+		}
+		singleEvent = &spec
+	}
+	dev, err := nativedev.NewSession(ctx, nativedev.Options{
+		Dir:           dir,
+		ConfigPath:    configPath,
+		StateDir:      stateDir,
+		Seed:          seed,
+		WatchInterval: watchInterval,
+		OnLog: func(line string) {
+			fmt.Fprintf(stderr, "[plugin] %s\n", line)
+		},
+		OnReload: func(result nativedev.ReloadResult, err error) {
+			if err != nil {
+				fmt.Fprintf(stderr, "[reload] error: %v\n", err)
+				return
+			}
+			if result.Changed {
+				fmt.Fprintf(stderr, "[reload] source_rebuilt=%t config_reloaded=%t\n", result.SourceRebuilt, result.ConfigReloaded)
+			}
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "remilia plugin dev: %v\n", err)
+		return 1
+	}
+	closeDev := func() bool {
+		if err := dev.Close(); err != nil {
+			fmt.Fprintf(stderr, "remilia plugin dev: close: %v\n", err)
+			return false
+		}
+		return true
+	}
+	defer closeDev()
+
+	if singleEvent != nil {
+		result, runErr := dev.ProcessEventSpec(ctx, *singleEvent)
+		converted := nativeDevResultToHarness(result)
+		if exit := outputDevResult(stdout, stderr, converted, runErr, jsonOutput); exit != 0 {
+			return exit
+		}
+		return 0
+	}
+
+	project := dev.Project()
+	if project == nil {
+		fmt.Fprintln(stderr, "remilia plugin dev: project unavailable")
+		return 1
+	}
+	fmt.Fprintf(stdout, "dev ready: plugin=%s type=native scope=%s clock=%s state_dir=%s config=%s mock_platform=local trusted_inproc=true sandbox=false\n",
+		project.Manifest.Name, project.Manifest.Scope, nativedev.DefaultStartTime, dev.StateDir(), project.ConfigPath)
+	if !noWatch {
+		if err := dev.StartWatcher(ctx); err != nil {
+			fmt.Fprintf(stderr, "remilia plugin dev: start watcher: %v\n", err)
+			return 1
+		}
+	}
+	lines := make(chan string)
+	stdinErr := make(chan error, 1)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			stdinErr <- err
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			if !closeDev() {
+				return 1
+			}
+			return 0
+		case raw, ok := <-lines:
+			if !ok {
+				select {
+				case err := <-stdinErr:
+					if err != nil {
+						fmt.Fprintf(stderr, "remilia plugin dev: read stdin: %v\n", err)
+						return 1
+					}
+				default:
+				}
+				if !closeDev() {
+					return 1
+				}
+				return 0
+			}
+			line := strings.TrimSpace(raw)
+			if line == "" {
+				continue
+			}
+			var spec nativedev.EventSpec
+			if err := jsonx.Unmarshal([]byte(line), &spec); err != nil {
+				fmt.Fprintf(stderr, "remilia plugin dev: invalid event JSON: %v\n", err)
+				continue
+			}
+			result, runErr := dev.ProcessEventSpec(ctx, spec)
+			outputDevResult(stdout, stderr, nativeDevResultToHarness(result), runErr, jsonOutput)
+		}
+	}
+}
+
+func nativeDevResultToHarness(result nativedev.Result) harness.RunResult {
+	state := make([]harness.StateEntry, len(result.State))
+	for i, entry := range result.State {
+		state[i] = harness.StateEntry{Namespace: entry.Namespace, Key: entry.Key, Value: entry.Value}
+	}
+	return harness.RunResult{
+		Effects: result.Effects,
+		Audits:  result.Audits,
+		State:   state,
+		Error:   result.Error,
 	}
 }
 

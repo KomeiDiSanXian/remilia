@@ -29,6 +29,7 @@
 - 插件 DX 扩展 API（plugin DX）：类型化配置 `plugin.SchemaFor[T]`/`MustSchemaFor[T]`/`DecodeConfig[T]` 与 `(*plugin.Context).DecodeConfig[T]()`；类型化服务与依赖 `(*plugin.Context).RequireService[T]`/`OptionalService[T]`/`WatchDependency[T]`（包级同名函数保留为兼容包装）、`DependencyHandle[T]`、`ServiceInstance.As[T]`；资源作用域 `plugin.NewResources`/`Resources`/`ErrResourcesClosed`/`ErrResourcesActive`；命令辅助 `RegisterCommand`/`RegisterCommandWith`/`CommandOptions`；诊断 `Diagnostic`/`DiagnoseDescriptor`/`DiagnoseConfig`/`HasDiagnosticError`。
 - 插件轻量核心：`plugin/core`（Manifest/ConfigSchema/标识校验/公开常量），供 manifest-only 工具与外部 host 使用。
 - 插件测试：`plugin/plugintest`（`New`/`Environment`、假平台账号与服务、确定性事件注入、Outbox 断言、状态与依赖 fixture；面向 Native 插件，不导入 `internal/`，WASM 沙箱测试使用 `plugin/wasm/harness`）。
+- Native 开发 Runner：`plugin/nativedev`（`NewSession`/`Session`、`ProcessEventSpec`/`Reload`/`StartWatcher`/`Close`、`EventSpec`/`Result`、`LoadProject`/`LoadPluginConfig`；临时独立 Go module Runner + 子进程，不动态加载 Go plugin，进程内可信而非沙箱）。
 - CLI 交付校验：`remilia plugin validate`、`remilia plugin new/init --type native|wasm` 属于 distribution CLI 契约（参数/JSON 报告字段稳定；不属于 Go API）。
 - 事件与效果：`event`（`Event`、`Segment`、`RawMessage`、`DedupKey` 生成）、`effect`（`Effect`、`Emitter`、`Outbox` 契约）。
 - 状态：`state`（`Store`、`Scoped`、`TTLCAS`/`CondDelete` 可选扩展、`DedupStore`）。
@@ -77,7 +78,7 @@
 | `media` | Public API | 内容寻址媒体缓存与上传/下载抽象 |
 | `middleware` | Extension API | 通用中间件（Dedup/Cooldown/Timeout/Retry/CircuitBreaker） |
 | `observability` | Public API | OpenTelemetry tracing、pprof/coredump 辅助 |
-| `plugin` | Extension API | 插件 Manifest/Registry/Host/Context、Bus、LogBuffer、Leader/Fence 与测试工具 `plugin/plugintest` |
+| `plugin` | Extension API | 插件 Manifest/Registry/Host/Context、Bus、LogBuffer、Leader/Fence 与工具 `plugin/plugintest`/`plugin/nativedev`/`plugin/scaffold` |
 | `qos` | Public API | per-account 配额、公平调度与 GuardedSpool |
 | `runtime` | Public API | 单账号 Runtime、AccountManager、drain/fencing 协调 |
 | `scheduler` | Extension API | 持久化定时/cron 作业与所有权 fencing |

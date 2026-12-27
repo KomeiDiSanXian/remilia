@@ -225,18 +225,21 @@ Usage:
   remilia plugin recover [--config path] [--json]
   remilia plugin new     <name> [--type wasm|native] [--dir path] [--version 1.0.0] [--scope account|node|cluster] [--capability list] [--sdk path] [--force]
   remilia plugin init    <name> ... (alias of new)
-  remilia plugin dev     [--dir path] [--config path] [--event json] [--no-watch] [--json]
+  remilia plugin dev     [--dir path] [--type auto|wasm|native] [--config path] [--event json] [--no-watch] [--json] [--state-dir path]
   remilia plugin test    [--dir path] [--fixtures path] [--artifact path] [--no-build] [--run name] [--concurrency n] [--json]
   remilia plugin inspect [--dir path] [--json]
   remilia plugin validate [dir] [--dir path] [--json] [--trust-config path] [--lockfile path] [--artifact path] [--no-tests]
 
 Notes:
-  - new/dev/test/inspect are the local WASM guest SDK & harness tooling (#425): new scaffolds a
-    buildable Go SDK project with manifest/config schema/fixtures/README; --type native scaffolds an
+  - new/dev/test/inspect are the local plugin tooling (#425/#820): new scaffolds a buildable WASM
+    guest SDK project with manifest/config schema/fixtures/README; --type native scaffolds an
     independent Go module native plugin using typed config/services/resources/plugintest; init is an
-    alias of new; dev rebuilds and hot-reloads guest/config with a deterministic mock platform; test
-    runs fixture assertions (effects, host calls, capability denials, state) through the real wazero
-    sandbox and exits non-zero with path diffs.
+    alias of new; dev rebuilds and hot-reloads guest/config with a deterministic mock platform for
+    WASM, and for native projects (auto-detected from plugin.yaml type: native or --type native)
+    builds a temporary runner module + subprocess, injects local events, captures effects/state/
+    logs and keeps state across rebuilds (trusted in-process code, not sandboxed); test runs fixture
+    assertions (effects, host calls, capability denials, state) through the real wazero sandbox and
+    exits non-zero with path diffs.
   - validate runs pre-delivery checks for wasm projects (manifest/api/source/scope/dependencies/
     capabilities/config schema/config/fixtures/package files/trust) and native Go projects
     (plugin.yaml/go.mod/Go sources/public-API-only imports/go test ./...). Output reports stage, reason,

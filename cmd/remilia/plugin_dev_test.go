@@ -392,6 +392,67 @@ func TestCheckRejectsInvalidSecretConfigSchemaWithoutLeak(t *testing.T) {
 	}
 }
 
+func TestRemiliaPluginNativeDevCLI820(t *testing.T) {
+	root := cmdRepoRoot(t)
+	dir := filepath.Join(t.TempDir(), "native-dev-cli")
+	var stdout, stderr bytes.Buffer
+	if code := runPluginCommand([]string{"new", "native-dev-cli", "--type", "native", "--dir", dir, "--sdk", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("plugin new native exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	parseResult := func(extra ...string) (int, string, string, struct {
+		harness.RunResult
+		RunError string `json:"run_error"`
+	}) {
+		var payload struct {
+			harness.RunResult
+			RunError string `json:"run_error"`
+		}
+		stdout.Reset()
+		stderr.Reset()
+		args := []string{"dev", "--dir", dir, "--event", `{"kind":"group_message","text":"/hello Remilia"}`, "--json", "--state-dir", stateDir}
+		args = append(args, extra...)
+		code := runPluginCommand(args, &stdout, &stderr)
+		if code == 0 {
+			if err := jsonx.Unmarshal(stdout.Bytes(), &payload); err != nil {
+				t.Fatalf("parse native dev JSON: %v\n%s", err, stdout.String())
+			}
+		}
+		return code, stdout.String(), stderr.String(), payload
+	}
+	code, out, errOut, payload := parseResult()
+	if code != 0 {
+		t.Fatalf("native plugin dev exit=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	if len(payload.Effects) != 1 || payload.Effects[0].Message.Segments[0].Text != "hello, Remilia" {
+		t.Fatalf("native dev effects = %+v", payload.Effects)
+	}
+	if len(payload.State) != 1 || payload.State[0].Key != "count" || payload.State[0].Value != "1" {
+		t.Fatalf("native dev state = %+v, want count=1", payload.State)
+	}
+	if payload.RunError != "" {
+		t.Fatalf("native dev run_error = %q", payload.RunError)
+	}
+
+	// 显式 --type native 与 --state-dir 跨会话保留状态。
+	code, out, errOut, payload = parseResult("--type", "native")
+	if code != 0 {
+		t.Fatalf("native plugin dev --type native exit=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	if len(payload.State) != 1 || payload.State[0].Key != "count" || payload.State[0].Value != "2" {
+		t.Fatalf("native dev persisted state = %+v, want count=2", payload.State)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runPluginCommand([]string{"dev", "--dir", dir, "--type", "bogus"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("invalid --type exit=%d, want 2", code)
+	}
+	if code := runPluginCommand([]string{"dev", "--dir", dir, "--event", `{"kind":`}, &stdout, &stderr); code != 2 {
+		t.Fatalf("invalid native --event exit=%d, want 2", code)
+	}
+}
+
 func TestRemiliaPluginNewNativeAndInitAlias797(t *testing.T) {
 	root := cmdRepoRoot(t)
 	dir := filepath.Join(t.TempDir(), "native-cli")
