@@ -8,7 +8,7 @@
 // ActionReact 发表或移除表情表态。
 //
 // 本地媒体 ≤5MB 走 /files base64 直传，更大文件走 upload_prepare 分片上传
-// （≤100MB），再以 msg_type=7 富媒体消息发送。素材库（material.go）用于把
+// （≤200MB），再以 msg_type=7 富媒体消息发送。素材库（material.go）用于把
 // Markdown 图片预上传为 qqbot-media:// 引用。
 package qq
 
@@ -59,8 +59,8 @@ const (
 	// chunkedUploadThreshold 以上的本地文件走 upload_prepare 分片上传，
 	// 避免 base64 请求体膨胀（官方 /files 直传适合小文件）。
 	chunkedUploadThreshold = 5 << 20
-	// maxMediaBytes 是分片上传允许的单文件上限（官方 100MB）。
-	maxMediaBytes = 100 << 20
+	// maxMediaBytes 是分片上传允许的单文件上限（官方富媒体硬限制 200MB）。
+	maxMediaBytes = 200 << 20
 	// maxSeqEntries 是 passive 回复序号缓存的上限（#275）。正常被动回复窗口内
 	// 需要保留每个 msg_id 的已用序号；超过上限时按过期时间淘汰最早的条目，
 	// 避免长期运行后 map 无界增长。
@@ -1827,6 +1827,10 @@ func mediaOf(segs []event.Segment) (fileType int, url, path, name string) {
 		switch s.Type {
 		case event.SegmentImage:
 			fileType = 1
+		case event.SegmentVideo:
+			fileType = 2
+		case event.SegmentAudio:
+			fileType = 3
 		case event.SegmentFile:
 			fileType = 4
 		default:
@@ -1887,17 +1891,20 @@ func (a *Adapter) sendMedia(ctx context.Context, messagePath string, params map[
 	if uploadPath == "" || mediaType == 0 {
 		return "", errors.New("qq: invalid media command")
 	}
-	upload := map[string]any{"file_type": mediaType}
+	upload := map[string]any{"file_type": mediaType, "srv_send_msg": false}
 	var fileInfo string
 	if u, ok := params["media_url"].(string); ok && u != "" {
 		upload["url"] = u
 	} else if p, ok := params["media_path"].(string); ok && p != "" {
+		if info, err := os.Stat(p); err == nil && info.Size() > maxMediaBytes {
+			return "", fmt.Errorf("qq: media exceeds 200MB limit")
+		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			return "", fmt.Errorf("qq: read media: %w", err)
 		}
 		if len(raw) > maxMediaBytes {
-			return "", fmt.Errorf("qq: media exceeds 100MB limit")
+			return "", fmt.Errorf("qq: media exceeds 200MB limit")
 		}
 		if len(raw) == 0 {
 			return "", errors.New("qq: media file is empty")
@@ -1972,45 +1979,60 @@ func (a *Adapter) uploadChunked(ctx context.Context, uploadPath string, fileType
 		return "", fmt.Errorf("qq: chunked upload prepare: %w", err)
 	}
 	var prep struct {
-		UploadID  string `json:"upload_id"`
-		BlockSize int    `json:"block_size"`
+		UploadID  string           `json:"upload_id"`
+		BlockSize jsonx.RawMessage `json:"block_size"`
 		Parts     []struct {
-			Index        int    `json:"index"`
-			PresignedURL string `json:"presigned_url"`
+			Index        int              `json:"index"`
+			PresignedURL string           `json:"presigned_url"`
+			BlockSize    jsonx.RawMessage `json:"block_size"`
 		} `json:"parts"`
 	}
 	if err := jsonx.Unmarshal(raw, &prep); err != nil {
 		return "", fmt.Errorf("qq: decode upload_prepare: %w", err)
 	}
-	if prep.UploadID == "" || prep.BlockSize <= 0 || len(prep.Parts) == 0 {
+	// 文档响应中 block_size / parts[].block_size 为字符串（如 "10485760"），
+	// 兼容数字形式与仅 parts[].block_size 提供的情况（#826）。
+	blockSize := parseBlockSize(prep.BlockSize)
+	if blockSize <= 0 && len(prep.Parts) > 0 {
+		blockSize = parseBlockSize(prep.Parts[0].BlockSize)
+	}
+	if prep.UploadID == "" || blockSize <= 0 || len(prep.Parts) == 0 {
 		return "", fmt.Errorf("qq: invalid upload_prepare response: %s", strings.TrimSpace(string(raw)))
 	}
 	contentType := mediaContentType(fileType, name, data)
 	for i, part := range prep.Parts {
-		start := i * prep.BlockSize
+		start := i * blockSize
 		if start >= len(data) {
 			break
 		}
-		end := min(start+prep.BlockSize, len(data))
+		end := min(start+blockSize, len(data))
+		chunk := data[start:end]
 		if part.PresignedURL == "" {
 			return "", fmt.Errorf("qq: upload_prepare part %d has no presigned_url", i)
 		}
-		if err := a.putChunk(ctx, part.PresignedURL, contentType, data[start:end]); err != nil {
+		if err := a.putChunk(ctx, part.PresignedURL, contentType, chunk); err != nil {
 			return "", fmt.Errorf("qq: chunked upload part %d: %w", i, err)
 		}
 		partIndex := part.Index
 		if partIndex == 0 && i > 0 {
 			partIndex = i
 		}
+		partBlockSize := parseBlockSize(part.BlockSize)
+		if partBlockSize <= 0 {
+			partBlockSize = blockSize
+		}
 		if _, err := a.doJSON(ctx, http.MethodPost, basePath+"/upload_part_finish", map[string]any{
 			"upload_id":  prep.UploadID,
 			"part_index": partIndex,
+			"block_size": strconv.Itoa(partBlockSize),
+			"md5":        md5Hex(chunk),
 		}); err != nil {
 			return "", fmt.Errorf("qq: upload_part_finish %d: %w", partIndex, err)
 		}
 	}
 	raw, err = a.doJSON(ctx, http.MethodPost, uploadPath, map[string]any{
 		"file_type":    fileType,
+		"file_name":    name,
 		"upload_id":    prep.UploadID,
 		"srv_send_msg": false,
 	})
@@ -2074,13 +2096,18 @@ func mediaContentType(fileType int, name string, data []byte) string {
 	case len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
 		return "image/webp"
 	}
-	if fileType == 1 {
-		return "image/png"
-	}
 	if ext := strings.ToLower(filepath.Ext(name)); ext != "" {
-		if ct := mimeForExt(ext); ct != "" {
+		if ct := mimeForExt(ext); ct != "application/octet-stream" {
 			return ct
 		}
+	}
+	switch fileType {
+	case 1:
+		return "image/png"
+	case 2:
+		return "video/mp4"
+	case 3:
+		return "audio/mpeg"
 	}
 	return "application/octet-stream"
 }
@@ -2099,8 +2126,16 @@ func mimeForExt(ext string) string {
 		return "application/pdf"
 	case ".mp4":
 		return "video/mp4"
+	case ".mov":
+		return "video/quicktime"
 	case ".mp3":
 		return "audio/mpeg"
+	case ".wav":
+		return "audio/wav"
+	case ".ogg":
+		return "audio/ogg"
+	case ".silk":
+		return "audio/silk"
 	default:
 		return "application/octet-stream"
 	}
@@ -2302,6 +2337,18 @@ func (a *Adapter) invalidateToken() {
 	a.token = ""
 	a.tokenExpiry = time.Time{}
 	a.tokenMu.Unlock()
+}
+
+// maxParsedBlockSize 是 upload_prepare block_size 的合理上限（1 GiB）。
+const maxParsedBlockSize = 1 << 30
+
+// parseBlockSize 解析 JSON 数字/数字字符串并限制到 [1,1GiB]，避免窄化转换溢出。
+func parseBlockSize(raw jsonx.RawMessage) int {
+	n := parseSeconds(raw)
+	if n <= 0 || n > maxParsedBlockSize {
+		return 0
+	}
+	return int(n)
 }
 
 func parseSeconds(raw jsonx.RawMessage) int64 {
