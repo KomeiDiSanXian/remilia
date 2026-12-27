@@ -129,10 +129,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Account != nil {
 		account = *pctx.Account
 	}
-	offline := false
-	if value, ok := pctx.Services[plugin.ServiceOffline].(bool); ok {
-		offline = value
-	}
+	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
 	root, cancel := context.WithCancel(context.Background())
 	p := &Plugin{
 		root:       root,
@@ -547,12 +544,26 @@ func metricSamples(values map[string]int64, label string) []plugin.MetricSample 
 }
 
 func aiResolver(pctx *plugin.Context) func() coreworkflow.AIService {
+	handle, handleErr := plugin.WatchDependency[coreworkflow.AIService](pctx, "ai")
+	initialLive := false
+	if handleErr == nil {
+		_, initialLive = handle.Current()
+	}
 	return func() coreworkflow.AIService {
+		if handleErr == nil {
+			if svc, ok := handle.Current(); ok {
+				return svc
+			}
+			if initialLive {
+				// 依赖曾被 Host 注入：disable 后必须回到不可用，不能回退到 Setup 快照。
+				return nil
+			}
+		}
+		if svc, ok := plugin.OptionalService[coreworkflow.AIService](pctx, coreworkflow.ServiceAIService); ok {
+			return svc
+		}
 		if pctx == nil {
 			return nil
-		}
-		if svc, ok := pctx.Services[coreworkflow.ServiceAIService].(coreworkflow.AIService); ok {
-			return svc
 		}
 		if inst, ok := pctx.ResolveDep("ai"); ok {
 			if svc, ok := inst.Value.(coreworkflow.AIService); ok {
@@ -564,9 +575,6 @@ func aiResolver(pctx *plugin.Context) func() coreworkflow.AIService {
 }
 
 func egressFromContext(pctx *plugin.Context) coreworkflow.EgressPublisher {
-	if pctx == nil || pctx.Services == nil {
-		return nil
-	}
-	pub, _ := pctx.Services[coreworkflow.ServiceEgress].(coreworkflow.EgressPublisher)
+	pub, _ := plugin.OptionalService[coreworkflow.EgressPublisher](pctx, coreworkflow.ServiceEgress)
 	return pub
 }

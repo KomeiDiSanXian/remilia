@@ -162,7 +162,7 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 	if abs, err := filepath.Abs(cfg.dataDir); err == nil {
 		cfg.dataDir = abs
 	}
-	offline := offlineFromServices(pctx.Services)
+	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
 	if !offline {
 		if err := os.MkdirAll(cfg.dataDir, 0o755); err != nil {
 			return nil, fmt.Errorf("updater: 创建数据目录 %s 失败: %w", cfg.dataDir, err)
@@ -646,11 +646,6 @@ func versionFromServices(services map[string]any) plugin.VersionInfo {
 		}
 	}
 	return plugin.VersionInfo{}
-}
-
-func offlineFromServices(services map[string]any) bool {
-	v, _ := services[plugin.ServiceOffline].(bool)
-	return v
 }
 
 func shutdownFromServices(services map[string]any) func() {

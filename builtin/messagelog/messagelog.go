@@ -125,7 +125,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	offline := offlineFromServices(pctx.Services)
+	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
 	var store historyStore
 	if offline {
 		// #345：离线回放使用空存储，Setup 与事件处理都不得触碰生产归档目录。

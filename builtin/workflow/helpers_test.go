@@ -277,6 +277,7 @@ type harnessOptions struct {
 	omitHTTPClient   bool
 	store            state.Store
 	durableScheduler bool
+	extraFactories   []plugin.Factory
 }
 
 func newHarness(t *testing.T, opts harnessOptions) *testHarness {
@@ -323,6 +324,11 @@ func newHarness(t *testing.T, opts harnessOptions) *testHarness {
 	registry := plugin.NewRegistry()
 	if err := registry.Register(New); err != nil {
 		t.Fatalf("register workflow: %v", err)
+	}
+	for _, factory := range opts.extraFactories {
+		if err := registry.Register(factory); err != nil {
+			t.Fatalf("register extra factory: %v", err)
+		}
 	}
 	if err := registry.Register(func() *plugin.Descriptor {
 		return &plugin.Descriptor{
