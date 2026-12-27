@@ -4,10 +4,12 @@
 
 ## v2 当前文档
 
-- [v2 插件开发指南](../v2/plugin-development.md) — Manifest/Descriptor/Host/Context/生命周期、ConfigSchema、Reload
+- [v2 插件 Quick Start](../v2/plugin-quickstart.md) — Native/WASM 插件创建、配置、测试、校验与运行
+- [v2 插件开发指南](../v2/plugin-development.md) — 开发者 API 分类、Manifest/Descriptor/Host/Context/生命周期、ConfigSchema、Reload、资源所有权
+- [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口（类型化配置/服务/资源/命令辅助/plugintest/诊断）
+- [v2 插件类型化配置](../v2/plugin-config.md) · [服务与依赖](../v2/plugin-services.md) · [资源作用域](../v2/plugin-resources.md) · [命令注册辅助](../v2/plugin-commands.md) · [测试指南](../v2/plugin-testing.md) · [交付前校验](../v2/plugin-validation.md) · [DX 审计与验收](../v2/plugin-dx-audit.md)
 - [WASM 运行时](WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`
 - [WASM 插件开发](wasm-plugin-development.md) — Go guest SDK、`remilia plugin new/dev/test/inspect` 脚手架与本地测试 harness、fixture 契约、ConfigSchema 扩展、Rust/C 最小示例与签名/校验工作流（#424/#425）
-- [v2 插件 API 参考](../v2/plugin-api.md) — 常用符号与接口（含 ConfigSchema、依赖生命周期、命令参数绑定）
 - [v2 命令系统](../v2/command-system.md) — Definition/Argument/Bind/Validated/Parse/OnDefinition/权限/帮助
 - [v2 内置插件](../v2/builtin-plugins.md) — 当前 30 个 builtin 插件（命令/配置/源码链接）
 - [插件供应链：lockfile、签名与信任策略](SUPPLY_CHAIN.md) — builtin 豁免、外部插件签名、密钥轮换与 CI 校验

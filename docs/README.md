@@ -56,8 +56,16 @@ Remilia v2 是配置驱动的多账号运行时。v1 文档仍保留在仓库中
 ### 插件
 
 - [插件文档索引](./06-plugins/README.md) — v2 当前插件文档与 v1 历史插件索引
-- [v2 插件开发指南](./v2/plugin-development.md) — Manifest/Descriptor/Host/Context、ConfigSchema、生命周期
-- [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口（含依赖生命周期、ConfigSchema）
+- [v2 插件 Quick Start](./v2/plugin-quickstart.md) — 从模板创建 Native/WASM 插件、配置、测试、校验与运行
+- [v2 插件开发指南](./v2/plugin-development.md) — 开发者 API 分类、Manifest/Descriptor、生命周期与 Reload、ConfigSchema、资源所有权
+- [v2 插件 API 参考](./v2/plugin-api.md) — 常用符号与接口（类型化配置/服务/资源/命令辅助/plugintest/诊断）
+- [v2 插件类型化配置](./v2/plugin-config.md) — 单一 Go Config 结构体派生 ConfigSchema 与 DecodeConfig
+- [v2 插件服务与依赖](./v2/plugin-services.md) — 快照 vs 实时依赖句柄（RequireService/OptionalService/WatchDependency）
+- [v2 插件资源作用域](./v2/plugin-resources.md) — 生命周期绑定的 goroutine/取消/closer/LIFO 清理
+- [v2 插件测试指南](./v2/plugin-testing.md) — `plugin/plugintest` 假平台、事件注入、Outbox/State/依赖 fixture
+- [v2 插件命令注册辅助](./v2/plugin-commands.md) — 多事件注册、选项映射与稳定 ID
+- [v2 插件交付前校验](./v2/plugin-validation.md) — `remilia plugin validate` 与结构化诊断 API
+- [v2 插件 DX 审计与验收](./v2/plugin-dx-audit.md) — 体验审计映射、独立 Go module 验收示例与证据
 - [v2 命令系统](./v2/command-system.md) — Definition/Argument/Bind/Validated/Parse/OnDefinition/权限/帮助
 - [v2 内置插件清单](./v2/builtin-plugins.md) — 当前 30 个 builtin 插件的命令/配置入口与源码位置
 - [WASM 运行时](./06-plugins/WASM_RUNTIME.md) — wazero 沙箱、ABI、限制、生命周期、engine 事件桥接与 `external_plugins`（#186）

@@ -93,8 +93,16 @@ nav:
       - drain/placement 设计（#236）: notes/45-v2-drain-placement.md
   - v2 插件开发:
       - 插件文档索引: 06-plugins/README.md
+      - 插件 Quick Start: v2/plugin-quickstart.md
       - 插件开发指南: v2/plugin-development.md
       - 插件 API 参考: v2/plugin-api.md
+      - 类型化配置: v2/plugin-config.md
+      - 服务与依赖: v2/plugin-services.md
+      - 资源作用域: v2/plugin-resources.md
+      - 插件测试指南: v2/plugin-testing.md
+      - 命令注册辅助: v2/plugin-commands.md
+      - 交付前校验: v2/plugin-validation.md
+      - 插件 DX 审计与验收: v2/plugin-dx-audit.md
       - WASM 运行时: 06-plugins/WASM_RUNTIME.md
       - WASM 插件开发: 06-plugins/wasm-plugin-development.md
       - 插件供应链: 06-plugins/SUPPLY_CHAIN.md
