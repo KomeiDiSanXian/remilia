@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,6 +32,10 @@ const (
 	DefaultVersion = "1.0.0"
 	// DefaultScope 是生成 manifest 的默认作用域。
 	DefaultScope = string(core.ScopeAccount)
+	// TypeWASM 是 WASM SDK 插件项目类型（默认）。
+	TypeWASM = "wasm"
+	// TypeNative 是独立 Go module 的原生插件项目类型。
+	TypeNative = "native"
 )
 
 // Options 控制 remilia plugin new 生成内容。
@@ -39,6 +44,8 @@ type Options struct {
 	Version      string
 	Scope        string
 	Capabilities []string
+	// Type 是项目类型：""/"wasm" 生成 WASM SDK 项目，"native" 生成原生 Go 插件项目。
+	Type string
 	// SDKPath 非空时在 go.mod 写入本地 replace（离线构建/测试使用）。
 	SDKPath string
 	// Force 允许覆盖已存在的非空目录中的同名生成文件。
@@ -80,6 +87,15 @@ func NormalizeOptions(opts Options) (Options, error) {
 	default:
 		return Options{}, fmt.Errorf("scaffold: invalid scope %q (account|node|cluster)", opts.Scope)
 	}
+	projectType := strings.ToLower(strings.TrimSpace(opts.Type))
+	if projectType == "" {
+		projectType = TypeWASM
+	}
+	switch projectType {
+	case TypeWASM, TypeNative:
+	default:
+		return Options{}, fmt.Errorf("scaffold: invalid type %q (want wasm|native)", opts.Type)
+	}
 	caps := opts.Capabilities
 	if len(caps) == 0 {
 		caps = []string{string(core.CapabilityConfig), string(core.CapabilityState)}
@@ -112,6 +128,7 @@ func NormalizeOptions(opts Options) (Options, error) {
 		Version:      version,
 		Scope:        scope,
 		Capabilities: normalizedCaps,
+		Type:         projectType,
 		SDKPath:      sdkPath,
 		Force:        opts.Force,
 	}, nil
@@ -128,8 +145,13 @@ func Manifest(opts Options) core.Manifest {
 	manifest.Name = opts.Name
 	manifest.Version = opts.Version
 	manifest.Scope = core.Scope(opts.Scope)
-	manifest.Source = core.SourceWASM
-	manifest.Isolation = core.IsolationSandbox
+	if strings.TrimSpace(opts.Type) == TypeNative {
+		manifest.Source = core.SourceNative
+		manifest.Isolation = core.IsolationInProc
+	} else {
+		manifest.Source = core.SourceWASM
+		manifest.Isolation = core.IsolationSandbox
+	}
 	manifest.Capabilities = caps
 	return manifest
 }
@@ -224,7 +246,12 @@ func Generate(dir string, opts Options) (Result, error) {
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return Result{}, fmt.Errorf("scaffold: stat output directory %s: %w", abs, statErr)
 	}
-	files, err := renderFiles(opts)
+	var files map[string]string
+	if opts.Type == TypeNative {
+		files, err = renderNativeFiles(opts)
+	} else {
+		files, err = renderFiles(opts)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -662,6 +689,564 @@ func renderReadme(opts Options) string {
 		"{{BT}}", "`",
 	)
 	return replacer.Replace(template)
+}
+
+func renderNativeFiles(opts Options) (map[string]string, error) {
+	pkg := nativeGoPackageName(opts.Name)
+	goMod, goSum, err := renderNativeGoMod(opts)
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]string{
+		"go.mod":               goMod,
+		"plugin.yaml":          fmt.Sprintf("schema: %d\nname: %s\ntype: %s\n", ProjectSchema, opts.Name, TypeNative),
+		"config.go":            renderNativeConfigSource(opts, pkg),
+		"plugin.go":            renderNativePluginSource(opts, pkg),
+		"handler.go":           renderNativeHandlerSource(opts, pkg),
+		"plugin_test.go":       renderNativePluginTest(opts, pkg),
+		"examples/config.yaml": renderNativeExampleConfig(opts),
+		"docs/README.md":       renderNativeReadme(opts, pkg),
+		".gitignore":           "dist/\ncoverage.out\n*.test\n",
+	}
+	if goSum != "" {
+		files["go.sum"] = goSum
+	}
+	return files, nil
+}
+
+func nativeGoPackageName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	pkg := b.String()
+	if pkg == "" || pkg[0] < 'a' || pkg[0] > 'z' {
+		pkg = "plugin_" + pkg
+	}
+	if token.Lookup(pkg).IsKeyword() {
+		pkg = "plugin_" + pkg
+	}
+	return pkg
+}
+
+func renderNativeGoMod(opts Options) (string, string, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "module example.com/%s\n\ngo 1.27\n\nrequire github.com/KomeiDiSanXian/remilia/v2 %s\n", opts.Name, SDKModuleVersion)
+	var goSum string
+	if opts.SDKPath != "" {
+		extras, err := sdkGoModRequires(opts.SDKPath)
+		if err != nil {
+			return "", "", err
+		}
+		if extras != "" {
+			b.WriteString("\n")
+			b.WriteString(extras)
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "\nreplace github.com/KomeiDiSanXian/remilia/v2 => %s\n", opts.SDKPath)
+		sum, err := os.ReadFile(filepath.Join(opts.SDKPath, "go.sum"))
+		if err == nil {
+			goSum = strings.ReplaceAll(string(sum), "\r\n", "\n")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", fmt.Errorf("scaffold: read SDK go.sum: %w", err)
+		}
+	}
+	return b.String(), goSum, nil
+}
+
+// sdkGoModRequires 提取 SDK 根模块 go.mod 的 require 条目，使独立 Native 插件
+// 模块在本地 replace + GOWORK=off 下无需 go mod tidy 即可离线编译/测试。
+func sdkGoModRequires(sdkPath string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(sdkPath, "go.mod"))
+	if err != nil {
+		return "", fmt.Errorf("scaffold: native SDK path %s requires readable go.mod: %w", sdkPath, err)
+	}
+	content := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(content, "\n")
+	var blocks []string
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "require (") {
+			var block strings.Builder
+			block.WriteString("require (\n")
+			for i++; i < len(lines); i++ {
+				entry := strings.TrimSpace(lines[i])
+				if entry == ")" {
+					block.WriteString(")\n")
+					break
+				}
+				if entry != "" {
+					block.WriteString("\t")
+					block.WriteString(entry)
+					block.WriteString("\n")
+				}
+			}
+			blocks = append(blocks, strings.TrimRight(block.String(), "\n"))
+			continue
+		}
+		if strings.HasPrefix(trimmed, "require ") && !strings.Contains(trimmed, "(") {
+			blocks = append(blocks, trimmed)
+		}
+	}
+	return strings.Join(blocks, "\n\n"), nil
+}
+
+func nativeScopeConst(scope string) string {
+	switch core.Scope(scope) {
+	case core.ScopeNode:
+		return "plugin.ScopeNode"
+	case core.ScopeCluster:
+		return "plugin.ScopeCluster"
+	default:
+		return "plugin.ScopeAccount"
+	}
+}
+
+func nativeCapabilitiesLiteral(capabilities []string) string {
+	known := map[string]string{
+		string(core.CapabilityState):     "plugin.CapabilityState",
+		string(core.CapabilityConfig):    "plugin.CapabilityConfig",
+		string(core.CapabilityScheduler): "plugin.CapabilityScheduler",
+		string(core.CapabilityAudit):     "plugin.CapabilityAudit",
+		string(core.CapabilityHTTP):      "plugin.CapabilityHTTP",
+		string(core.CapabilityMedia):     "plugin.CapabilityMedia",
+		string(core.CapabilityI18N):      "plugin.CapabilityI18N",
+	}
+	parts := make([]string, 0, len(capabilities))
+	for _, capability := range capabilities {
+		if name, ok := known[capability]; ok {
+			parts = append(parts, name)
+		} else {
+			parts = append(parts, fmt.Sprintf("%q", capability))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func nativeTemplate(template string, replacements ...string) string {
+	return strings.NewReplacer(replacements...).Replace(template)
+}
+
+func renderNativeConfigSource(opts Options, pkg string) string {
+	const template = `package {{PKG}}
+
+import "time"
+
+// Config 是本插件唯一的配置定义：结构体字段 + plugin 标签同时派生 ConfigSchema，
+// Host Setup、Reload、--check 与 plugin.DecodeConfig 使用同一套校验规则。
+//
+// 在 Distribution 配置中对应 plugins.{{NAME}}（见 examples/config.yaml）。
+type Config struct {
+	Greeting string        {{BT}}yaml:"greeting" plugin:"default=hello;description=回复前缀"{{BT}}
+	Count    int           {{BT}}yaml:"count" plugin:"default=3;min=1;max=10;description=状态计数上限示例"{{BT}}
+	Timeout  time.Duration {{BT}}yaml:"timeout" plugin:"default=5s;description=可选操作超时"{{BT}}
+}
+`
+	return nativeTemplate(template, "{{PKG}}", pkg, "{{NAME}}", opts.Name, "{{BT}}", "`")
+}
+
+func renderNativePluginSource(opts Options, pkg string) string {
+	const template = `package {{PKG}}
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/KomeiDiSanXian/remilia/v2/command"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+const (
+	PluginName = "{{NAME}}"
+	Version    = "{{VERSION}}"
+)
+
+// Plugin 是插件运行期实例；所有可变配置通过 mu 保护，支持原位 Reload。
+type Plugin struct {
+	mu        sync.RWMutex
+	cfg       Config
+	state     state.Store
+	resources *plugin.Resources
+}
+
+// New 返回原生插件 Descriptor。模板只使用公共扩展 API（plugin/engine/event/command/state）。
+func New() *plugin.Descriptor {
+	var current *Plugin
+	return &plugin.Descriptor{
+		Manifest: plugin.Manifest{
+			APIVersion:  "v2",
+			Name:        PluginName,
+			Version:     Version,
+			Description: "Remilia v2 原生插件模板（/hello [name]）",
+			Scope:       {{SCOPE}},
+			Source:      plugin.SourceNative,
+			Isolation:   plugin.IsolationInProc,
+			// 声明必选/可选依赖（名称需与同 scope 已注册/启用的插件一致）：
+			// Deps:         []string{"storage"},
+			// OptionalDeps: []string{"metrics"},
+			Capabilities: []plugin.Capability{{{CAPS}}},
+		},
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup: func(pctx *plugin.Context) (any, error) {
+			cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+			if err != nil {
+				return nil, err
+			}
+			// Setup 只登记资源，不启动后台任务（standby 安全）。
+			resources := plugin.NewResources(pctx)
+			resources.Go(func(ctx context.Context) {
+				<-ctx.Done()
+			})
+			current = &Plugin{cfg: cfg, state: pctx.State, resources: resources}
+			def := command.Definition{
+				Name:     "hello",
+				Usage:    "/hello [name]",
+				Summary:  "与插件打招呼",
+				Category: "示例",
+			}
+			if err := plugin.RegisterCommand(pctx, def, current.handleHello, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+				return nil, err
+			}
+			// 可选依赖/服务示例（声明依赖后使用）：
+			// if storage, ok := plugin.OptionalService[Storage](pctx, "storage"); ok { ... }
+			// storage, err := plugin.WatchDependency[Storage](pctx, "storage")
+			return current, nil
+		},
+		Activate: func(pctx *plugin.Context) error {
+			if current == nil {
+				return nil
+			}
+			return current.resources.Start(pctx.Ctx)
+		},
+		Deactivate: func(pctx *plugin.Context) error {
+			if current == nil {
+				return nil
+			}
+			return current.resources.Stop(pctx.Ctx)
+		},
+		Teardown: func(pctx *plugin.Context) error {
+			if current == nil {
+				return nil
+			}
+			return current.resources.Close(pctx.Ctx)
+		},
+		// 原位 Reload：重新解码并校验配置，成功才替换；失败时 Host 保留旧配置/实例。
+		Reload: func(prev any, pctx *plugin.Context) (any, error) {
+			p, ok := prev.(*Plugin)
+			if !ok {
+				return nil, fmt.Errorf("{{NAME}}: unexpected instance type %T", prev)
+			}
+			cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+			if err != nil {
+				return nil, err
+			}
+			p.setConfig(cfg)
+			return p, nil
+		},
+	}
+}
+
+func (p *Plugin) config() Config {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cfg
+}
+
+func (p *Plugin) setConfig(cfg Config) {
+	p.mu.Lock()
+	p.cfg = cfg
+	p.mu.Unlock()
+}
+`
+	return nativeTemplate(template,
+		"{{PKG}}", pkg,
+		"{{NAME}}", opts.Name,
+		"{{VERSION}}", opts.Version,
+		"{{SCOPE}}", nativeScopeConst(opts.Scope),
+		"{{CAPS}}", nativeCapabilitiesLiteral(opts.Capabilities),
+	)
+}
+
+func renderNativeHandlerSource(opts Options, pkg string) string {
+	const template = `package {{PKG}}
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/state"
+)
+
+// handleHello 实现 /hello [name]：读取当前配置、更新插件命名空间状态并回复消息。
+func (p *Plugin) handleHello(c *engine.Context) error {
+	name := "world"
+	if args := c.Args(); len(args) > 0 && args[0] != "" {
+		name = args[0]
+	}
+	cfg := p.config()
+	if p.state != nil {
+		ctx := c.Context()
+		count := 0
+		raw, err := p.state.Get(ctx, PluginName, "count")
+		switch {
+		case err == nil:
+			if parsed, parseErr := strconv.Atoi(string(raw)); parseErr == nil {
+				count = parsed
+			}
+		case errors.Is(err, state.ErrNotFound):
+		default:
+			return fmt.Errorf("{{NAME}}: read state: %w", err)
+		}
+		if err := p.state.Put(ctx, PluginName, "count", []byte(strconv.Itoa(count+1))); err != nil {
+			return fmt.Errorf("{{NAME}}: write state: %w", err)
+		}
+	}
+	return c.Reply(event.Segment{Type: event.SegmentText, Text: cfg.Greeting + ", " + name})
+}
+`
+	return nativeTemplate(template, "{{PKG}}", pkg, "{{NAME}}", opts.Name)
+}
+
+func renderNativePluginTest(opts Options, pkg string) string {
+	const template = `package {{PKG}}
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/plugin"
+	"github.com/KomeiDiSanXian/remilia/v2/plugin/plugintest"
+)
+
+func TestManifestAndConfigDefaults(t *testing.T) {
+	desc := New()
+	if err := desc.Manifest.Validate(); err != nil {
+		t.Fatalf("manifest invalid: %v", err)
+	}
+	if desc.Manifest.APIVersion != plugin.APIVersion ||
+		desc.Manifest.Source != plugin.SourceNative ||
+		desc.Manifest.Isolation != plugin.IsolationInProc ||
+		len(desc.Manifest.Capabilities) == 0 {
+		t.Fatalf("manifest = %+v, want native/inproc with declared capability", desc.Manifest)
+	}
+	if err := plugin.ValidateConfigSchema(plugin.MustSchemaFor[Config]()); err != nil {
+		t.Fatalf("ConfigSchema invalid: %v", err)
+	}
+	cfg, err := plugin.DecodeConfig[Config](map[string]any{})
+	if err != nil {
+		t.Fatalf("DecodeConfig defaults: %v", err)
+	}
+	if cfg.Greeting != "hello" || cfg.Count != 3 || cfg.Timeout != 5*time.Second {
+		t.Fatalf("defaults = %+v, want hello/3/5s", cfg)
+	}
+	cfg, err = plugin.DecodeConfig[Config](map[string]any{"greeting": "hi", "count": 7, "timeout": "2s"})
+	if err != nil {
+		t.Fatalf("DecodeConfig override: %v", err)
+	}
+	if cfg.Greeting != "hi" || cfg.Count != 7 || cfg.Timeout != 2*time.Second {
+		t.Fatalf("override = %+v, want hi/7/2s", cfg)
+	}
+}
+
+func TestPluginIntegrationReplyStateAndReload(t *testing.T) {
+	env := plugintest.New(t, plugintest.WithConfig(PluginName, map[string]any{"greeting": "hi"}))
+	if err := env.Install(New()); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if err := env.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := env.SendMessage("/hello Remilia"); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	env.AssertReply("hi, Remilia")
+
+	store := env.PluginState(PluginName)
+	raw, err := store.Get(context.Background(), PluginName, "count")
+	if err != nil || string(raw) != "1" {
+		t.Fatalf("state count = %q, %v, want 1", raw, err)
+	}
+
+	env.Outbox().Reset()
+	if err := env.ReloadConfig(PluginName, map[string]any{"greeting": "welcome"}); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if err := env.SendMessage("/hello"); err != nil {
+		t.Fatalf("SendMessage after reload: %v", err)
+	}
+	env.AssertReply("welcome, world")
+	raw, err = store.Get(context.Background(), PluginName, "count")
+	if err != nil || string(raw) != "2" {
+		t.Fatalf("state count after reload = %q, %v, want 2", raw, err)
+	}
+
+	// 非法配置 Reload 必须失败并保留旧配置；状态继续累积。
+	env.Outbox().Reset()
+	if err := env.ReloadConfig(PluginName, map[string]any{"greeting": 123}); err == nil {
+		t.Fatal("ReloadConfig with wrong config type unexpectedly succeeded")
+	}
+	if err := env.SendMessage("/hello Remilia"); err != nil {
+		t.Fatalf("SendMessage after failed reload: %v", err)
+	}
+	env.AssertReply("welcome, Remilia")
+	raw, err = store.Get(context.Background(), PluginName, "count")
+	if err != nil || string(raw) != "3" {
+		t.Fatalf("state count after failed reload = %q, %v, want 3", raw, err)
+	}
+	if err := env.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestInvalidConfigRejectedAtStart(t *testing.T) {
+	env := plugintest.New(t, plugintest.WithConfig(PluginName, map[string]any{"greeting": 123}))
+	if err := env.Install(New()); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	err := env.Start()
+	if err == nil || !strings.Contains(err.Error(), ` + "`config key \"greeting\"`" + `) {
+		t.Fatalf("Start invalid config err = %v, want config key greeting", err)
+	}
+}
+`
+	return nativeTemplate(template, "{{PKG}}", pkg, "{{NAME}}", opts.Name)
+}
+
+func renderNativeExampleConfig(opts Options) string {
+	const template = `# 将以下片段合并到 Distribution 配置的 plugins 段（plugins.{{NAME}}）。
+# 配置键由 config.go 的 Config 结构体与 plugin 标签唯一决定；修改后 Host Reload
+# 会重新校验并触发插件的 Reload 钩子。
+plugins:
+  {{NAME}}:
+    greeting: hello
+    count: 3
+    timeout: 5s
+`
+	return nativeTemplate(template, "{{NAME}}", opts.Name)
+}
+
+func renderNativeReadme(opts Options, pkg string) string {
+	const template = `# {{NAME}} — Remilia v2 原生 Go 插件
+
+由 {{BT}}remilia plugin new {{NAME}} --type native{{BT}} 生成的官方 Native 插件骨架。
+项目是**独立 Go module**，只依赖 Remilia 公共扩展 API，不导入 {{BT}}internal/{{BT}} / {{BT}}cmd/{{BT}}，
+也不需要阅读 Host 内部实现。
+
+## 目录结构
+
+| 文件 | 说明 |
+|---|---|
+| {{BT}}go.mod{{BT}} / {{BT}}go.sum{{BT}} | 独立 Go module（可选本地 SDK replace 与离线校验和） |
+| {{BT}}plugin.go{{BT}} | Descriptor：Manifest（native/inproc）、Setup/Activate/Deactivate/Teardown/Reload |
+| {{BT}}config.go{{BT}} | 唯一的类型化 Config 结构体（yaml + plugin 标签派生 ConfigSchema） |
+| {{BT}}handler.go{{BT}} | {{BT}}/hello [name]{{BT}} 命令处理器：读取配置、写 State、Reply 回复 |
+| {{BT}}plugin_test.go{{BT}} | 单元测试 + {{BT}}plugin/plugintest{{BT}} 集成测试（默认值/覆盖、回复、状态、Reload 与失败回滚） |
+| {{BT}}plugin.yaml{{BT}} | 项目元数据：schema/name/type: native（不重复定义 Manifest 或 schema） |
+| {{BT}}examples/config.yaml{{BT}} | Distribution {{BT}}plugins.{{NAME}}{{BT}} 配置示例 |
+| {{BT}}docs/README.md{{BT}} | 本 Quick Start |
+| {{BT}}.gitignore{{BT}} | 本地构建/覆盖率忽略项 |
+
+## Quick Start
+
+{{BT}}{{BT}}{{BT}}bash
+# 1. 创建原生插件（--sdk 指向本地 Remilia 仓库可离线编译；也可用 --type wasm 创建 WASM 项目）
+remilia plugin new {{NAME}} --type native --sdk /path/to/remilia
+# 等价别名：remilia plugin init {{NAME}} --type native --sdk /path/to/remilia
+
+cd {{NAME}}
+
+# 2. 修改配置：编辑 config.go 的 Config 与 examples/config.yaml（键只定义一次）
+
+# 3. 运行测试（不需要 Redis/etcd，也不会连接真实平台）
+GOWORK=off go test ./...
+
+# 4. 交付前校验（Manifest/导入边界/go test；失败会给出 stage/reason/修复建议）
+remilia plugin validate --dir .
+remilia plugin validate --dir . --json
+{{BT}}{{BT}}{{BT}}
+
+## 配置
+
+{{BT}}config.go{{BT}} 是配置的唯一权威定义；{{BT}}plugin.MustSchemaFor[Config](){{BT}} 生成
+ConfigSchema，Setup/Reload 通过 {{BT}}plugin.DecodeConfig[Config](pctx.Config){{BT}} 解码，不再手写
+{{BT}}pctx.Config["key"].(T){{BT}} 断言。示例：
+
+{{BT}}{{BT}}{{BT}}yaml
+plugins:
+  {{NAME}}:
+    greeting: hello   # default=hello
+    count: 3          # default=3; min=1; max=10
+    timeout: 5s       # default=5s
+{{BT}}{{BT}}{{BT}}
+
+非法配置会在 {{BT}}remilia plugin validate{{BT}}、Distribution {{BT}}--check{{BT}} 与 Host Setup/Reload
+时被同一规则拒绝；{{BT}}secret{{BT}} 字段不会出现在错误或日志中。
+
+## 在 Distribution 中运行
+
+Native 插件是**编译期集成**的同进程插件（不是动态安装的 {{BT}}.wasm{{BT}}）：
+
+1. 在 Distribution 的 Go module 中 {{BT}}require{{BT}} 本插件模块（本地开发可加 {{BT}}replace{{BT}} 指向本目录）。
+2. 在装配入口使用公共 API 注册构造器 {{BT}}{{PKG}}.New{{BT}}；Host 会按 {{BT}}plugins.{{NAME}}{{BT}}
+   配置执行 ConfigSchema 校验、Setup/Activate 与事件路由：
+
+{{BT}}{{BT}}{{BT}}go
+import (
+    "github.com/KomeiDiSanXian/remilia/v2/plugin"
+    {{PKG}} "example.com/{{NAME}}"
+)
+
+reg := plugin.NewRegistry()
+if err := reg.Register({{PKG}}.New); err != nil {
+    return err
+}
+{{BT}}{{BT}}{{BT}}
+
+3. 将 {{BT}}examples/config.yaml{{BT}} 中的 {{BT}}plugins.{{NAME}}{{BT}} 片段合并到 Distribution 配置；
+   启动后向账号发送 {{BT}}/hello Remilia{{BT}}（群聊或私聊）即可收到 {{BT}}hello, Remilia{{BT}}。
+4. 修改 {{BT}}plugins.{{NAME}}.{{BT}} 配置（如 {{BT}}greeting{{BT}}）并通过 Distribution/{{BT}}plugin.ReloadConfig{{BT}}
+   触发受支持的 Reload：模板使用原位 Reload，校验成功才替换配置；校验失败保留旧实例/旧配置。
+   测试里可直接用 {{BT}}env.ReloadConfig(PluginName, map[string]any{"greeting": "welcome"}){{BT}} 验证。
+
+## 依赖、能力与生命周期
+
+- 声明依赖：在 {{BT}}plugin.go{{BT}} 的 Manifest 中取消注释 {{BT}}Deps: []string{"storage"}{{BT}}
+  （必选）或 {{BT}}OptionalDeps{{BT}}（可选）；用 {{BT}}plugin.RequireService[T](pctx, "storage"){{BT}}
+  读取一次快照，或用 {{BT}}plugin.WatchDependency[T](pctx, "storage"){{BT}} 跟随依赖 Reload/Disable/Enable。
+- 模板 Manifest 已声明 {{BT}}Capabilities: [{{CAPS}}]{{BT}}。**Native 与 WASM 的能力模型不同**：
+  Native/Builtin 是进程内可信代码，{{BT}}Manifest.Capabilities{{BT}} 只作声明元数据，**不会**提供沙箱级权限隔离；
+  只有 WASM 沙箱会默认拒绝未声明的能力调用。需要能力隔离时请使用 WASM 插件。
+- 生命周期：{{BT}}Setup{{BT}} 解析配置并登记资源（{{BT}}plugin.NewResources(pctx){{BT}}）；{{BT}}Activate{{BT}} 调用
+  {{BT}}resources.Start{{BT}} 启动后台 worker；{{BT}}Deactivate{{BT}} 调用 {{BT}}Stop{{BT}} 取消并等待退出；
+  {{BT}}Teardown{{BT}} 调用 {{BT}}Close{{BT}} 按 LIFO 释放 closer/cleanup。Reload 失败时旧实例与资源保持可用。
+- 命令注册使用 {{BT}}plugin.RegisterCommand{{BT}} 同时绑定群聊/私聊，复杂 matcher 仍可直接使用完整 Engine API。
+
+## 相关文档
+
+- {{BT}}docs/v2/plugin-quickstart.md{{BT}}（Quick Start）
+- {{BT}}docs/v2/plugin-development.md{{BT}}（生命周期、Reload 与开发指南）
+- {{BT}}docs/v2/plugin-api.md{{BT}}（API 参考）
+- {{BT}}docs/v2/plugin-validation.md{{BT}}（{{BT}}remilia plugin validate{{BT}}）
+`
+	return nativeTemplate(template,
+		"{{NAME}}", opts.Name,
+		"{{PKG}}", pkg,
+		"{{CAPS}}", strings.Join(opts.Capabilities, ", "),
+		"{{BT}}", "`",
+	)
 }
 
 // FileDigest 返回生成文件集合的确定性摘要（用于幂等性测试/报告）。
