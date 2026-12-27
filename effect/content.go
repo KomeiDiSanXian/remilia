@@ -34,6 +34,50 @@ type Button struct {
 	Row int `json:"row,omitempty"`
 	// Emoji 是按钮前展示的 emoji（Discord/Telegram）。
 	Emoji string `json:"emoji,omitempty"`
+	// VisitedLabel 是点击后按钮文字（QQ render_data.visited_label）；空时回退 Label。
+	VisitedLabel string `json:"visited_label,omitempty"`
+	// GroupID 是 QQ 按钮分组 ID（仅回调按钮有效）。
+	GroupID string `json:"group_id,omitempty"`
+	// Enter 表示 QQ 指令按钮点击后直接发送（仅单聊指令按钮）。
+	Enter bool `json:"enter,omitzero"`
+	// Reply 表示 QQ 指令按钮带引用回复本消息（仅指令按钮）。
+	Reply bool `json:"reply,omitzero"`
+	// Anchor 为 1 时 QQ 指令按钮点击后唤起选图器（仅单聊指令按钮）。
+	Anchor int `json:"anchor,omitzero"`
+	// Modal 是 QQ 点击后二次确认弹窗。
+	Modal *ButtonModal `json:"modal,omitempty"`
+	// Permission 是 QQ 按钮操作权限；nil 时默认所有人可操作。
+	Permission *ButtonPermission `json:"permission,omitempty"`
+}
+
+// ButtonModal 是按钮点击后的二次确认配置（QQ）。
+type ButtonModal struct {
+	// Content 是确认提示文本（≤40 字符，不能含 URL）。
+	Content string `json:"content,omitempty"`
+	// ConfirmText 是确认按钮文字（≤4 字符，空时平台默认“确认”）。
+	ConfirmText string `json:"confirm_text,omitempty"`
+	// CancelText 是取消按钮文字（≤4 字符，空时平台默认“取消”）。
+	CancelText string `json:"cancel_text,omitempty"`
+}
+
+// ButtonPermission 是按钮操作权限（QQ）。
+//
+// Type：0=指定用户，1=管理员，2=所有人，3=指定身份组（仅频道）。
+type ButtonPermission struct {
+	Type    int      `json:"type"`
+	UserIDs []string `json:"user_ids,omitempty"`
+	RoleIDs []string `json:"role_ids,omitempty"`
+}
+
+// LinkCard 是平台无关的图文链接卡片（标题/描述/链接/图片）。
+//
+// 目前 QQ 官方映射为 msg_type=8 的 tuwen 卡片；其他平台不支持时忽略或
+// 由调用方通过 Segments/Markdown 提供降级正文。
+type LinkCard struct {
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	URL         string `json:"url,omitempty"`
+	ImageURL    string `json:"image_url,omitempty"`
 }
 
 // EmbedField 是 Embed 内的单个字段。

@@ -1325,19 +1325,81 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
 		markdown := qqMarkdown(e.Message)
 		ark := qqARK(e.Message.ARK)
+		// #847：高级按钮解析/校验只做一次，供所有场景复用。
+		var keyboard map[string]any
+		if len(e.Message.Buttons) > 0 {
+			kb, err := qqKeyboard(e.Message.Buttons)
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
+			keyboard = kb
+		}
+		if e.Message.Card != nil {
+			if channel {
+				return transport.RawCommand{}, fmt.Errorf("%w: qq card messages are only supported in C2C/group chats", transport.ErrNotSupported)
+			}
+			if mediaType != 0 || strings.TrimSpace(e.Message.Markdown) != "" || ark != nil {
+				return transport.RawCommand{}, errors.New("qq: card cannot be combined with media, markdown, or ark")
+			}
+		}
+		var suggestPrompts []any
+		if len(e.Message.SuggestPrompts) > 0 {
+			if channel || group || !e.Chat.IsDM || mediaType != 0 || e.Message.Card != nil || ark != nil {
+				return transport.RawCommand{}, fmt.Errorf("%w: qq suggest_prompt is only supported for C2C text/markdown messages", transport.ErrNotSupported)
+			}
+			list, err := qqSuggestPrompts(e.Message.SuggestPrompts)
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
+			suggestPrompts = list
+		}
+		if e.Message.Wakeup {
+			if channel || group || !e.Chat.IsDM {
+				return transport.RawCommand{}, fmt.Errorf("%w: qq is_wakeup is only supported in C2C chats", transport.ErrNotSupported)
+			}
+			if e.ReplyTo != "" {
+				return transport.RawCommand{}, errors.New("qq: is_wakeup cannot be combined with a passive reply")
+			}
+		}
+		if e.Message.ForceVerifyImageResource {
+			if channel {
+				return transport.RawCommand{}, fmt.Errorf("%w: qq force_verify_image_resource is only supported in C2C/group markdown", transport.ErrNotSupported)
+			}
+			if markdown == "" || mediaType != 0 || e.Message.Card != nil || ark != nil {
+				return transport.RawCommand{}, errors.New("qq: force_verify_image_resource requires markdown content")
+			}
+		}
 		// Markdown 超长或只含空白时 qqMarkdown 返回空；此时把 Markdown
 		// 降级为纯文本，而不是把空正文发给平台。
-		if markdown == "" && strings.TrimSpace(e.Message.Markdown) != "" && text == "" && mediaType == 0 {
+		if markdown == "" && strings.TrimSpace(e.Message.Markdown) != "" && text == "" && mediaType == 0 && e.Message.Card == nil {
 			text = qqPlainTextFallback(e.Message)
 		}
-		if text == "" && mediaType == 0 && markdown == "" && ark == nil {
+		if text == "" && mediaType == 0 && markdown == "" && ark == nil && e.Message.Card == nil {
 			return transport.RawCommand{}, errors.New("qq: empty content")
 		}
 		switch {
+		case e.Message.Card != nil:
+			card, err := qqTuwenCard(e.Message.Card)
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
+			if e.ReplyTo != "" {
+				passiveReply = true
+			}
+			basePath := qqBasePath(chatID, group)
+			method = http.MethodPost
+			path = basePath + "/messages"
+			params["card"] = card
+			params["msg_type"] = 8
+			if keyboard != nil {
+				params["keyboard"] = keyboard
+			}
 		case mediaType != 0 && !channel:
 			// 富媒体消息（msg_type=7）不能同时携带 Markdown/ARK；正文
 			// 降级为纯文本，保证图片和说明文字都不丢。
-			passiveReply = true
+			if e.ReplyTo != "" {
+				passiveReply = true
+			}
 			basePath := qqBasePath(chatID, group)
 			method = "send_media"
 			path = basePath + "/messages"
@@ -1371,8 +1433,8 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 					params["content"] = content
 				}
 				params["image"] = mediaURL
-				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
-					params["keyboard"] = kb
+				if keyboard != nil {
+					params["keyboard"] = keyboard
 				}
 				break
 			}
@@ -1382,18 +1444,21 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 				params["ark"] = ark
 			case markdown != "":
 				params["markdown"] = map[string]any{"content": markdown}
-				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
-					params["keyboard"] = kb
+				if keyboard != nil {
+					params["keyboard"] = keyboard
 				}
 			default:
 				params["content"] = withEmbeds(text, e.Message.Embeds)
 				params["msg_type"] = 0
-				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
-					params["keyboard"] = kb
+				if keyboard != nil {
+					params["keyboard"] = keyboard
 				}
 			}
 		default:
-			passiveReply = true
+			// #847：群/单聊无 ReplyTo 时为主动消息；有 ReplyTo 时才要求被动 ticket。
+			if e.ReplyTo != "" {
+				passiveReply = true
+			}
 			basePath := qqBasePath(chatID, group)
 			method = http.MethodPost
 			path = basePath + "/messages"
@@ -1402,18 +1467,28 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 				params["ark"] = ark
 				params["msg_type"] = 3
 			case markdown != "":
-				params["markdown"] = map[string]any{"content": markdown}
+				md := map[string]any{"content": markdown}
+				if e.Message.ForceVerifyImageResource {
+					md["force_verify_image_resource"] = true
+				}
+				params["markdown"] = md
 				params["msg_type"] = 2
-				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
-					params["keyboard"] = kb
+				if keyboard != nil {
+					params["keyboard"] = keyboard
 				}
 			default:
 				params["content"] = withEmbeds(text, e.Message.Embeds)
 				params["msg_type"] = 0
-				if kb := qqKeyboard(e.Message.Buttons); kb != nil {
-					params["keyboard"] = kb
+				if keyboard != nil {
+					params["keyboard"] = keyboard
 				}
 			}
+		}
+		if len(suggestPrompts) > 0 {
+			params["suggest_prompt"] = suggestPrompts
+		}
+		if e.Message.Wakeup {
+			params["is_wakeup"] = true
 		}
 		// #845：群聊/单聊/频道/富媒体消息统一透传引用回复。
 		if replyTo := qqReplyToID(e.Message.Segments); replyTo != "" {
@@ -1813,9 +1888,60 @@ func withEmbeds(text string, embeds []effect.Embed) string {
 	return strings.TrimSpace(strings.Join(parts, "\n"))
 }
 
-func qqKeyboard(buttons []effect.Button) map[string]any {
+// qqSuggestPrompts 校验并映射 QQ 自动建议（#847）。
+func qqSuggestPrompts(prompts []string) ([]any, error) {
+	const maxPrompts, maxRunes = 3, 20
+	if len(prompts) > maxPrompts {
+		return nil, fmt.Errorf("qq: suggest_prompt supports at most %d prompts", maxPrompts)
+	}
+	out := make([]any, 0, len(prompts))
+	for i, raw := range prompts {
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			return nil, fmt.Errorf("qq: suggest_prompt[%d] is empty", i)
+		}
+		if utf8.RuneCountInString(text) > maxRunes {
+			return nil, fmt.Errorf("qq: suggest_prompt[%d] exceeds %d characters", i, maxRunes)
+		}
+		out = append(out, map[string]any{"text": text})
+	}
+	return out, nil
+}
+
+// qqTuwenCard 校验并映射 QQ msg_type=8 图文卡片（#847）。
+func qqTuwenCard(card *effect.LinkCard) (map[string]any, error) {
+	if card == nil {
+		return nil, errors.New("qq: card is required")
+	}
+	title := strings.TrimSpace(card.Title)
+	desc := strings.TrimSpace(card.Description)
+	if title == "" || utf8.RuneCountInString(title) > 50 {
+		return nil, errors.New("qq: card title must be 1..50 characters")
+	}
+	if desc == "" || utf8.RuneCountInString(desc) > 200 {
+		return nil, errors.New("qq: card description must be 1..200 characters")
+	}
+	if !strings.HasPrefix(card.URL, "https://") || len(card.URL) > 1024 {
+		return nil, errors.New("qq: card url must be https:// and at most 1024 bytes")
+	}
+	if !strings.HasPrefix(card.ImageURL, "https://") || len(card.ImageURL) > 1024 {
+		return nil, errors.New("qq: card image_url must be https:// and at most 1024 bytes")
+	}
+	return map[string]any{
+		"type": "tuwen",
+		"content": map[string]any{
+			"title":       title,
+			"description": desc,
+			"url":         card.URL,
+			"pic_url":     card.ImageURL,
+		},
+	}, nil
+}
+
+// qqKeyboard 映射 QQ 内嵌键盘并校验高级字段（#847）。
+func qqKeyboard(buttons []effect.Button) (map[string]any, error) {
 	if len(buttons) == 0 {
-		return nil
+		return nil, nil
 	}
 	type row struct {
 		key  int
@@ -1849,8 +1975,11 @@ func qqKeyboard(buttons []effect.Button) map[string]any {
 		outButtons := make([]any, 0, len(items))
 		for _, b := range items {
 			style := 0
-			if b.Style == effect.ButtonPrimary {
+			switch b.Style {
+			case effect.ButtonPrimary:
 				style = 1
+			case effect.ButtonDanger:
+				style = 3
 			}
 			actionType, data := 1, b.ID
 			if b.Style == effect.ButtonLink && b.URL != "" {
@@ -1859,24 +1988,105 @@ func qqKeyboard(buttons []effect.Button) map[string]any {
 			if b.Command != "" {
 				actionType, data = 2, b.Command
 			}
+			if (b.Enter || b.Reply || b.Anchor != 0) && actionType != 2 {
+				return nil, fmt.Errorf("qq: button %q enter/reply/anchor are only valid for command buttons", b.ID)
+			}
+			if b.Anchor < 0 {
+				return nil, fmt.Errorf("qq: button %q anchor must be non-negative", b.ID)
+			}
+			visitedLabel := b.VisitedLabel
+			if visitedLabel == "" {
+				visitedLabel = b.Label
+			}
+			action := map[string]any{
+				"type":           actionType,
+				"data":           data,
+				"unsupport_tips": "当前版本不支持此操作",
+			}
+			permission := map[string]any{"type": 2}
+			if b.Permission != nil {
+				p := b.Permission
+				if p.Type < 0 || p.Type > 3 {
+					return nil, fmt.Errorf("qq: button %q permission type %d is out of range 0..3", b.ID, p.Type)
+				}
+				if p.Type == 0 && len(p.UserIDs) == 0 {
+					return nil, fmt.Errorf("qq: button %q permission type 0 requires user_ids", b.ID)
+				}
+				if p.Type == 3 && len(p.RoleIDs) == 0 {
+					return nil, fmt.Errorf("qq: button %q permission type 3 requires role_ids", b.ID)
+				}
+				permission = map[string]any{"type": p.Type}
+				if len(p.UserIDs) > 0 {
+					permission["specify_user_ids"] = append([]string(nil), p.UserIDs...)
+				}
+				if len(p.RoleIDs) > 0 {
+					permission["specify_role_ids"] = append([]string(nil), p.RoleIDs...)
+				}
+			}
+			action["permission"] = permission
+			if b.GroupID != "" {
+				action["group_id"] = b.GroupID
+			}
+			if actionType == 2 {
+				if b.Enter {
+					action["enter"] = true
+				}
+				if b.Reply {
+					action["reply"] = true
+				}
+				if b.Anchor != 0 {
+					action["anchor"] = b.Anchor
+				}
+			}
+			if b.Modal != nil {
+				modal, err := qqButtonModal(b.ID, b.Modal)
+				if err != nil {
+					return nil, err
+				}
+				action["modal"] = modal
+			}
 			outButtons = append(outButtons, map[string]any{
 				"id": b.ID,
 				"render_data": map[string]any{
 					"label":         b.Label,
-					"visited_label": b.Label,
+					"visited_label": visitedLabel,
 					"style":         style,
 				},
-				"action": map[string]any{
-					"type":           actionType,
-					"data":           data,
-					"permission":     map[string]any{"type": 2},
-					"unsupport_tips": "当前版本不支持此操作",
-				},
+				"action": action,
 			})
 		}
 		outRows = append(outRows, map[string]any{"buttons": outButtons})
 	}
-	return map[string]any{"content": map[string]any{"rows": outRows}}
+	return map[string]any{"content": map[string]any{"rows": outRows}}, nil
+}
+
+// qqButtonModal 校验并映射 QQ 按钮二次确认弹窗（#847）。
+func qqButtonModal(buttonID string, modal *effect.ButtonModal) (map[string]any, error) {
+	content := strings.TrimSpace(modal.Content)
+	if content == "" {
+		return nil, fmt.Errorf("qq: button %q modal content is required", buttonID)
+	}
+	if utf8.RuneCountInString(content) > 40 {
+		return nil, fmt.Errorf("qq: button %q modal content exceeds 40 characters", buttonID)
+	}
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
+		return nil, fmt.Errorf("qq: button %q modal content must not contain a URL", buttonID)
+	}
+	if utf8.RuneCountInString(modal.ConfirmText) > 4 {
+		return nil, fmt.Errorf("qq: button %q modal confirm_text exceeds 4 characters", buttonID)
+	}
+	if utf8.RuneCountInString(modal.CancelText) > 4 {
+		return nil, fmt.Errorf("qq: button %q modal cancel_text exceeds 4 characters", buttonID)
+	}
+	out := map[string]any{"content": content}
+	if modal.ConfirmText != "" {
+		out["confirm_text"] = modal.ConfirmText
+	}
+	if modal.CancelText != "" {
+		out["cancel_text"] = modal.CancelText
+	}
+	return out, nil
 }
 
 func mediaOf(segs []event.Segment) (fileType int, url, path, name string) {

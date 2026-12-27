@@ -58,6 +58,15 @@ type Message struct {
 	Buttons []Button `json:"buttons,omitempty"`
 	// Embeds 是富文本卡片；不支持的平台降级为文本。
 	Embeds []Embed `json:"embeds,omitempty"`
+	// Card 是图文链接卡片（目前 QQ 官方映射为 msg_type=8 tuwen 卡片）。
+	// 不支持的平台忽略；不能与 ARK/Markdown/media 同时在 QQ 发送。
+	Card *LinkCard `json:"card,omitempty"`
+	// SuggestPrompts 是自动建议文本（QQ 单聊文本/Markdown 消息，最多 3 条）。
+	SuggestPrompts []string `json:"suggest_prompts,omitempty"`
+	// Wakeup 表示互动召回消息（QQ 单聊 is_wakeup，与被动回复互斥）。
+	Wakeup bool `json:"wakeup,omitzero"`
+	// ForceVerifyImageResource 要求 QQ Markdown 校验图片转存结果。
+	ForceVerifyImageResource bool `json:"force_verify_image_resource,omitzero"`
 	// Ephemeral 请求“仅调用者可见”（Discord interaction followup）。
 	Ephemeral bool `json:"ephemeral,omitempty"`
 	// MessageID 是编辑/撤回/回应的目标消息 ID。
