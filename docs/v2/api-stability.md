@@ -27,6 +27,7 @@
 
 - 插件契约：`plugin.Manifest`、`plugin.Descriptor`、`plugin.Registry`、`plugin.HostConfig`/`plugin.Context`、`plugin.Factory`、`plugin.Bus`、`plugin.LogBuffer`（`plugin.NewLogBuffer`）、`plugin.Scope`、`plugin.Capability`、`plugin.VersionInfo`。
 - 插件轻量核心：`plugin/core`（Manifest/ConfigSchema/标识校验/公开常量），供 manifest-only 工具与外部 host 使用。
+- 插件测试：`plugin/plugintest`（`New`/`Environment`、假平台账号与服务、确定性事件注入、Outbox 断言、状态与依赖 fixture；面向 Native 插件，不导入 `internal/`，WASM 沙箱测试使用 `plugin/wasm/harness`）。
 - 事件与效果：`event`（`Event`、`Segment`、`RawMessage`、`DedupKey` 生成）、`effect`（`Effect`、`Emitter`、`Outbox` 契约）。
 - 状态：`state`（`Store`、`Scoped`、`TTLCAS`/`CondDelete` 可选扩展、`DedupStore`）。
 - 消息管线与命令：`engine`（`Engine`、`Context`、`Matcher`、`Authorizer`）、`command`（`Definition`、`Argument`、`RawMessage`）、`middleware`。
@@ -74,7 +75,7 @@
 | `media` | Public API | 内容寻址媒体缓存与上传/下载抽象 |
 | `middleware` | Extension API | 通用中间件（Dedup/Cooldown/Timeout/Retry/CircuitBreaker） |
 | `observability` | Public API | OpenTelemetry tracing、pprof/coredump 辅助 |
-| `plugin` | Extension API | 插件 Manifest/Registry/Host/Context、Bus、LogBuffer、Leader/Fence |
+| `plugin` | Extension API | 插件 Manifest/Registry/Host/Context、Bus、LogBuffer、Leader/Fence 与测试工具 `plugin/plugintest` |
 | `qos` | Public API | per-account 配额、公平调度与 GuardedSpool |
 | `runtime` | Public API | 单账号 Runtime、AccountManager、drain/fencing 协调 |
 | `scheduler` | Extension API | 持久化定时/cron 作业与所有权 fencing |
@@ -98,5 +99,6 @@
 - [v2 兼容性矩阵](compatibility.md)
 - [v2 插件开发指南](plugin-development.md)
 - [v2 插件 API 参考](plugin-api.md)
+- [v2 插件测试指南](plugin-testing.md)
 - [v2 预发布兼容性策略](pre-release-compatibility.md)
 - [41 — v2 版本模型](../notes/41-v2-versioning.md)
