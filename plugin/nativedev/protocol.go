@@ -56,7 +56,7 @@ type runnerRequest struct {
 type runnerResponse struct {
 	Op       string               `json:"op"`
 	Error    string               `json:"error,omitempty"`
-	Manifest plugin.Manifest      `json:"manifest,omitempty"`
+	Manifest plugin.Manifest      `json:"manifest"`
 	Schema   []plugin.ConfigField `json:"config_schema,omitempty"`
 	Config   map[string]any       `json:"config,omitempty"`
 	Result   *Result              `json:"result,omitempty"`

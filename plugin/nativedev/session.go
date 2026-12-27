@@ -695,7 +695,7 @@ func (s *Session) closeResources() error {
 
 func removeAllWithRetry(dir string) error {
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := range 5 {
 		if err = os.RemoveAll(dir); err == nil {
 			return nil
 		}
