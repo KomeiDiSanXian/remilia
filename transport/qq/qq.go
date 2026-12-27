@@ -157,7 +157,7 @@ type tokenFetch struct {
 
 // qqTokenError 是 token 端点 HTTP 200 响应体中的业务错误码（#823）。
 type qqTokenError struct {
-	Code    int
+	Code    int64
 	Message string
 }
 
@@ -170,7 +170,7 @@ func (e *qqTokenError) Error() string {
 
 // qqAPIError 是 QQ OpenAPI 响应体中的业务错误码（err_code / code，#823）。
 type qqAPIError struct {
-	Code    int
+	Code    int64
 	Message string
 	TraceID string
 }
@@ -1988,7 +1988,7 @@ func parseQQAPIError(raw []byte) *qqAPIError {
 	if code == 0 {
 		return nil
 	}
-	return &qqAPIError{Code: int(code), Message: env.Message, TraceID: env.TraceID}
+	return &qqAPIError{Code: code, Message: env.Message, TraceID: env.TraceID}
 }
 
 type qqHTTPStatusError struct {
@@ -2077,7 +2077,7 @@ func (a *Adapter) fetchAccessToken(ctx context.Context) (string, time.Time, erro
 	}
 	if code := parseSeconds(out.Code); code != 0 {
 		return "", time.Time{}, &qqTokenError{
-			Code:    int(code),
+			Code:    code,
 			Message: a.redactQQMediaText(strings.TrimSpace(out.Message)),
 		}
 	}
