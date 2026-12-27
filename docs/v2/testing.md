@@ -31,6 +31,7 @@
 - 系统与故障测试证明故障条件下的可靠性、恢复能力和隔离性。
 - 性能与长期稳定性测试证明性能、资源使用和长期稳定性约束。
 - 高风险模块（state/persistence、spool/outbox、lease/runtime/HA、plugin host/lifecycle、platform adapter、AI/MCP/KB）的专项验证矩阵以 [acceptance.md](./acceptance.md) 第 4 节为准。
+- **多账号/多 Scope 插件 Runtime 集成门禁（#819）**：v2 发布前必须以集成测试证明插件在真实多账号、多 Scope 拓扑中工作，而不仅是单 Host 的 `plugin/plugintest`。门禁证据为 `integration/plugin_scope_runtime_test.go` 的 `TestPluginScopeRuntimeMultiAccountIsolationAndDispatch819`：两账号经真实 `runtime.AccountManager`/`Runtime`（真实 WAL spool、file outbox、SQLite state、`runtime`/Host 生命周期、确定性虚拟时钟 Scheduler）运行 account Host，并通过生产等价 dispatcher 分发到共享 node/cluster Host；验证 per-account 命令/State/Effect 隔离、account→node→cluster 依赖解析与 node Reload 刷新、node/cluster 事件分发、required 依赖拒绝禁用、optional 依赖变更通知、配置重载有效/失败回滚、并发事件与 reload/disable、Shutdown 清理及 SQLite 状态重启续存。`plugin/plugintest` 仅覆盖 Level 1 单 Host/单账号；Level 3 Spool/Outbox/Lease/Fencing 故障与集群恢复仍由现有专项故障/夜间测试覆盖，不能用本集成测试替代。
 
 > 对外文档、Issue 和 PR 中统一使用上述测试类别名称描述测试责任与证据，不使用内部编号简称。
 
