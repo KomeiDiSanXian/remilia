@@ -855,15 +855,10 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		} `json:"author"`
 		Attachments []inboundAttachment `json:"attachments"`
 		MsgElements []msgElement        `json:"msg_elements"`
-		// #235：INTERACTION_CREATE 的按钮回调数据在 data.resolved 中。
+		// #235/#855：INTERACTION_CREATE 的回调数据在 data.resolved 中。
 		Data struct {
-			Type     int `json:"type"`
-			Resolved struct {
-				ButtonData string `json:"button_data"`
-				ButtonID   string `json:"button_id"`
-				MessageID  string `json:"message_id"`
-				UserID     string `json:"user_id"`
-			} `json:"resolved"`
+			Type     int                   `json:"type"`
+			Resolved qqInteractionResolved `json:"resolved"`
 		} `json:"data"`
 	}
 	if err := jsonx.Unmarshal(dataRaw, &data); err != nil {
@@ -977,18 +972,20 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		} else if ev.Chat.ID != "" {
 			ev.Chat.IsDM = true
 		}
-		// #235：按钮点击的回调数据在 data.resolved；写入文本段与 Extra，供
-		// 框架按 token 路由，插件不再需要解析原始 payload。
-		buttonData := firstNonEmpty(data.Data.Resolved.ButtonData, data.Data.Resolved.ButtonID)
-		if buttonData != "" {
+		// #235/#855：互动回调数据写入文本段与 Extra，供框架按 token 路由；
+		// 快捷菜单无 button_data 时回退 feature_id，其它类型字段与原始
+		// data JSON 分别写入 Extra 与 Refs，插件无需解析事件外层原始 payload。
+		resolved := data.Data.Resolved
+		token := firstNonEmpty(resolved.ButtonData, resolved.FeatureID)
+		extra := interactionSegmentExtra(data.Type, data.Data.Type, resolved)
+		if token != "" {
 			ev.Segments = append(ev.Segments, event.Segment{
-				Type: event.SegmentText,
-				Text: buttonData,
-				Extra: map[string]jsonx.RawMessage{
-					"button_data": jsonx.RawMessage(strconv.Quote(buttonData)),
-				},
+				Type:  event.SegmentText,
+				Text:  token,
+				Extra: extra,
 			})
 		}
+		applyInteractionRefs(&ev, data.Type, data.Data.Type, dataRaw)
 	case "C2C_MSG_REJECT", "C2C_MSG_RECEIVE":
 		ev.Kind = event.KindMsgPermission
 		ev.Chat.ID = firstNonEmpty(data.OpenID, data.UserOpenID, data.Author.UserOpenID, data.Author.ID)

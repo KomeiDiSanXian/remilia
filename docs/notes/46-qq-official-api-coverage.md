@@ -51,8 +51,8 @@
 
 | 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
 |---|---|---|---|
-| 互动事件响应 | 收到 type=11/12 后 3 秒内 `PUT /interactions/{interaction_id}` body `{"code":0}`；同 id 只能回应一次；id 取内层 d.id | `interaction.go::AckInteraction`（`transport.InteractionAcker`）、`Capabilities.AckDeadline=3s`、幂等/并发合并缓存 | 本轮实现 #828（PR #836）；测试 `interaction_ack_test.go::TestQQAckInteraction*828` |
-| 互动事件字段 | resolved.button_data/button_id/feature_id/message_id 等；type 13-19 | `Decode` 取 button_data/button_id 写入文本段 Extra；其它 type 字段未逐一建模 | 已实现按钮路由最小集；其它类型字段见 §9 |
+| 互动事件响应 | 仅 type=11（消息按钮）/12（快捷菜单）需在 3 秒内 `PUT /interactions/{interaction_id}` body `{"code":0}`；同 id 只能回应一次；id 取内层 d.id | `interaction.go::AckInteraction`（`transport.InteractionAcker`）、`Capabilities.AckDeadline=3s`、幂等/并发合并缓存；#855 按 `Refs["qq:interaction_type"]` 门控，已知 type 13–19 no-op | 已实现 #828；#855 补齐类型门控；测试 `interaction_ack_test.go`、`interaction_fields_test.go` |
+| 互动事件字段 | type 11 按钮、12 快捷菜单 `feature_id`、13 反馈 `feedback_opt`/`checked`/`message_scene.ext`、14 清空、15 故事集 `action`、16 切换模型 `action`、18/19 授权 `authorize_data` | `Decode` 生成路由文本段（button_data 优先、缺失回退 feature_id）+ 完整段 Extra；`Refs[qq:interaction_type]`/`Refs[qq:interaction_data]` 保留类型与原始内层 data JSON（type 14/15/16/18/19 无 token 时不强造段，字段从 raw data 读取） | 本轮实现 #855；测试 `TestQQInteractionFields*855`、`TestQQInteractionAckTypeGate855` |
 
 ## 5. 群管理与机器人信息
 
@@ -99,6 +99,7 @@
 | #851 | 本行 PR | 机器人信息、频道/子频道 CRUD、频道私信创建、分享链接 | `transport/qq/guild_test.go` |
 | #847 | 本行 PR | 主动消息、图文卡片/suggest_prompt/is_wakeup/force_verify、按钮高级字段 | `transport/qq/send_options_test.go`、`effect/send_options_test.go` |
 | #853 | 本行 PR | WS 分片 `/gateway/bot`、close code 分类、服务端 op1 心跳、默认 intents 精简 | `transport/qq/ws_sharding_test.go`、`internal/app/qq_shard_config_test.go` |
+| #855 | 本行 PR | 互动事件 type 12–19 字段写入 Extra/Refs、快捷菜单 feature_id 路由、ACK 仅 11/12 | `transport/qq/interaction_fields_test.go` |
 
 ## 8. 一致性校验
 
@@ -115,7 +116,7 @@
 3. **频道/频道管理 v1 长尾（剩余）**：核心机器人/频道/子频道/私信会话/分享链接已由 #851 实现；剩余活跃接口：频道成员列表/详情、成员角色增删、角色列表/CRUD、子频道权限查询/修改、成员禁言（单人/批量）、频道 API 权限查询/申请、精华消息（pins）、论坛帖子（threads/thread/post）；文档标注【已下线】的频道公告旧接口、日程、音频控制、小程序接口不计划实现（仅保留历史资料）。
 4. **发送消息字段（剩余）**：Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）；流式消息的 `suggest_prompt`/`is_wakeup` 帧尚未实现（当前流式设置这些 Send 选项返回 typed `ErrNotSupported`）。图文卡片 `msg_type=8`、`suggest_prompt`、`is_wakeup`、`force_verify_image_resource`、主动消息与按钮高级字段已由 #847 补齐；`message_reference` 与输入中 `msg_type=6` 已由 #845 补齐。
 5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；剩余：`msg_elements[].ark_data`/嵌套 `msg_elements` 递归结构的完整展开、以及 `msg_elements` 被引用消息的完整正文/附件快照。
-6. **互动事件细分**：type 12 快捷菜单 `feature_id`、type 13 反馈选项、type 14-19 操作/授权数据未写入通用 Event 字段（当前仅按钮数据写入段 Extra）。
+6. **互动事件细分（已补齐）**：#855 已将 type 12 快捷菜单 `feature_id`、type 13 反馈 `feedback_opt`/`checked`/`message_scene.ext`、type 14/15/16 `action`、type 18/19 `authorize_data` 写入段 Extra（有路由 token 时）与 `Refs["qq:interaction_data"]`（总是保留原始内层 data），并按官方文档仅对 type 11/12 执行 ACK。剩余：文档未定义的 type 17 无专门语义，仅保留原始 Refs。
 7. **WebSocket 细节（已补齐）**：#853 已实现 `/gateway/bot` 分片地址、`shard_id`/`shard_count` 配置与 `Shard()/Shardable`（ws）、4006/4007/4008/4009/4900–4913/永久码分类重试、服务端 op1 心跳回复、默认 intents 移除 1<<18/1<<19（保留事件页确认的 `GROUP_MEMBER_EVENT 1<<24`）。剩余：多分片实例的上层调度器（由部署层按 shard_id/count 启动多个进程/实例），不在单适配器内实现。
 8. **频道表情表态用户列表**：`GET .../reactions/{type}/{id}?cookie=&limit=` 未提供可选接口。
 9. **官方 SDK demo**：getting-started 仅提供 botgo/botpy/bot-node-sdk 链接，无额外协议要求；v2 使用自有实现。
