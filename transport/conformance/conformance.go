@@ -640,7 +640,7 @@ func qqWebhookAdapter() Adapter {
 	return Adapter{
 		Name: "qq",
 		Mode: "webhook",
-		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；MediaDownload 通过附件 URL + QQBot access token 下载（100MiB/60s 上限，错误脱敏 token/app secret）。",
+		Note: "webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；MediaDownload 通过附件 URL + QQBot access token 下载（200MiB/60s 上限，错误脱敏 token/app secret）；富媒体上传支持 ≤5MB 直传与 ≤200MB 分片上传（图片/视频/语音/文件）。",
 		New: func(env Env) (Handle, error) {
 			baseURL := env.URL
 			if baseURL == "" {

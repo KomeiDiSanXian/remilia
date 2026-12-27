@@ -27,8 +27,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | onebot | forward | send, delete, mute, kick | media_upload, media_download, forward, group_files, ocr | 4500 字节 | — | — |
 | onebot | http_post | send, delete, mute, kick | media_upload, media_download, forward, group_files, ocr | 4500 字节 | — | — |
 | onebot | reverse | send, delete, mute, kick | media_upload, media_download, forward, group_files, ocr | 4500 字节 | — | — |
-| qq | webhook | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions, stream | 4000 字节 | 100 MiB | 1h |
-| qq | ws | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions, stream | 4000 字节 | 100 MiB | 1h |
+| qq | webhook | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions, stream | 4000 字节 | 200 MiB | 1h |
+| qq | ws | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions, stream | 4000 字节 | 200 MiB | 1h |
 | satori | webhook | send, edit, delete, react | media_upload, media_download, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
 | satori | ws | send, edit, delete, react | media_upload, media_download, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
 | telegram | polling | send, edit, delete, react | media_upload, media_download, buttons | 4096 字节 | 50 MiB | — |
@@ -73,7 +73,7 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | onebot | forward | — | — | 正向 WS 模式，能力声明与 reverse 相同；MediaDownload 支持事件 URL 直接下载与 API 解析。 |
 | onebot | http_post | — | — | HTTP POST 事件模式，能力声明与 reverse 相同；MediaDownload 支持事件 URL 直接下载与 get_file API 解析。 |
 | onebot | reverse | — | — | forward/http_post 模式的能力声明与 reverse 相同；QuoteEnrich 跟随 onebot.enrich_quote 配置（默认关闭）；MediaDownload 支持事件 URL 直接下载与 get_file/get_image/get_record API 解析（50MiB 上限，错误脱敏 access token）。 |
-| qq | webhook | — | passive_window: QQ 被动回复窗口由平台文档定义：单聊 60 分钟/4 次、群聊 60 分钟/5 次（管理员 50 次）、频道与频道私信 5 分钟；Capabilities 报告最大窗口 60 分钟，mock 只能验证 ticket 存在与过期<br>ack_deadline: QQ 互动事件要求 3 秒内 PUT /interactions/{id} 回应；mock 只能验证请求路径/幂等与 AckDeadline 声明 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；MediaDownload 通过附件 URL + QQBot access token 下载（100MiB/60s 上限，错误脱敏 token/app secret）。 |
+| qq | webhook | — | passive_window: QQ 被动回复窗口由平台文档定义：单聊 60 分钟/4 次、群聊 60 分钟/5 次（管理员 50 次）、频道与频道私信 5 分钟；Capabilities 报告最大窗口 60 分钟，mock 只能验证 ticket 存在与过期<br>ack_deadline: QQ 互动事件要求 3 秒内 PUT /interactions/{id} 回应；mock 只能验证请求路径/幂等与 AckDeadline 声明 | webhook 与 ws 的能力声明相同，差别只在入站传输；CapReact 仅在频道消息有效（ChannelReactions）。频道图片通过 image URL 发送，频道本地图片/文件返回 ErrNotSupported（#371）；MediaDownload 通过附件 URL + QQBot access token 下载（200MiB/60s 上限，错误脱敏 token/app secret）；富媒体上传支持 ≤5MB 直传与 ≤200MB 分片上传（图片/视频/语音/文件）。 |
 | qq | ws | — | passive_window: QQ 被动回复窗口由平台文档定义：单聊 60 分钟/4 次、群聊 60 分钟/5 次（管理员 50 次）、频道与频道私信 5 分钟；Capabilities 报告最大窗口 60 分钟，mock 只能验证 ticket 存在与过期<br>ack_deadline: QQ 互动事件要求 3 秒内 PUT /interactions/{id} 回应；mock 只能验证请求路径/幂等与 AckDeadline 声明 | MediaDownload 与 webhook 相同（附件 URL + QQBot access token 下载，错误脱敏）；网关事件序号只在 spool durable append 后通过 Ack/CommitCursor 推进，Nack/失败触发重连并向平台发 op6 Resume 从最后已提交序号重放（#537）。 |
 | satori | webhook | — | — | MediaDownload 与 ws 相同，通过 Satori proxy 路由下载。 |
 | satori | ws | — | — | ws 与 webhook 的能力声明相同（都不随接入方式变化）；网关事件靠 CommitCursor 提交 SN；MediaDownload 通过 Satori proxy 路由（Bearer 鉴权、30MiB 上限、错误脱敏 token）。 |
