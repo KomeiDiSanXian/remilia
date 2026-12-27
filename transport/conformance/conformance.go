@@ -659,7 +659,7 @@ func qqWebhookAdapter() Adapter {
 		Decode:        []Fixture{qqGroupFixture},
 		MediaFixtures: qqMediaFixtures(),
 		Unverified: []Unverified{
-			{"passive_window", "QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在"},
+			{"passive_window", "QQ 被动回复窗口由平台文档定义：单聊 60 分钟/4 次、群聊 60 分钟/5 次（管理员 50 次）、频道与频道私信 5 分钟；Capabilities 报告最大窗口 60 分钟，mock 只能验证 ticket 存在与过期"},
 		},
 	}
 }
@@ -690,7 +690,7 @@ func qqWSAdapter() Adapter {
 		Decode:        []Fixture{qqGroupFixture},
 		MediaFixtures: qqMediaFixtures(),
 		Unverified: []Unverified{
-			{"passive_window", "QQ 被动回复窗口（5 分钟、同一条消息最多 5 条回复）由平台文档定义，mock 只能验证 ticket 存在"},
+			{"passive_window", "QQ 被动回复窗口由平台文档定义：单聊 60 分钟/4 次、群聊 60 分钟/5 次（管理员 50 次）、频道与频道私信 5 分钟；Capabilities 报告最大窗口 60 分钟，mock 只能验证 ticket 存在与过期"},
 		},
 	}
 }

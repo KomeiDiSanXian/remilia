@@ -417,7 +417,7 @@ func TestQQTicketAndSeqExpiryWithClock(t *testing.T) {
 	if err := jsonx.Unmarshal(second.Payload, &callSecond); err != nil || callSecond.Params.MsgSeq != 2 {
 		t.Fatalf("second seq = %+v err=%v", callSecond, err)
 	}
-	now = now.Add(passiveTTL + time.Second)
+	now = now.Add(groupC2CPassiveTTL + time.Second)
 	if _, err := encode("first"); !errors.Is(err, effect.ErrReplyWindowExpired) {
 		t.Fatalf("expired ticket err = %v, want ErrReplyWindowExpired", err)
 	}
