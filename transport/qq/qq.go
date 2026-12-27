@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -151,6 +152,12 @@ type Adapter struct {
 	token       string
 	tokenExpiry time.Time
 	tokenFetch  *tokenFetch
+
+	// 重试策略内部钩子（#868）：默认 250ms 指数退避 + 50% 抖动，
+	// 测试可注入 retryBase/retryJitter/retrySleep 验证退避序列且不真实等待。
+	retryBase   time.Duration
+	retryJitter func() float64
+	retrySleep  func(context.Context, time.Duration) error
 
 	// ackMu 保护互动事件 ACK 的去重缓存与并发请求合并（#828）。
 	ackMu             sync.Mutex
@@ -2437,12 +2444,108 @@ func (a *Adapter) doJSON(ctx context.Context, method, path string, payload any) 
 	return a.doAPI(ctx, method, path, body)
 }
 
+const (
+	// maxQQRetries 是单次 OpenAPI/token 请求的最大重试次数（总尝试 maxQQRetries+1 次，共享预算）。
+	maxQQRetries = 2
+	// defaultQQRetryBase 是官方建议的指数退避基数（测试可覆盖）。
+	defaultQQRetryBase = 250 * time.Millisecond
+	// qqRetryJitterRatio 是 [0, base*ratio] 范围内的随机抖动比例。
+	qqRetryJitterRatio = 0.5
+)
+
+func isRetryableQQAPICode(code int64) bool {
+	return code >= 50000000 && code <= 59999999
+}
+
+func isRetryableTokenError(err error) bool {
+	if tokenErr, ok := errors.AsType[*qqTokenError](err); ok {
+		return tokenErr.Code == 100001
+	}
+	if statusErr, ok := errors.AsType[*qqHTTPStatusError](err); ok {
+		return statusErr.status == http.StatusTooManyRequests
+	}
+	return false
+}
+
+func (a *Adapter) retryBaseDuration() time.Duration {
+	if a.retryBase > 0 {
+		return a.retryBase
+	}
+	return defaultQQRetryBase
+}
+
+// retryDelay 返回第 attempt 次重试（0-based）的退避时长：base*2^attempt 加抖动。
+func (a *Adapter) retryDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	delay := a.retryBaseDuration() << attempt
+	jitterFn := a.retryJitter
+	if jitterFn == nil {
+		jitterFn = rand.Float64
+	}
+	frac := jitterFn()
+	if frac < 0 {
+		frac = 0
+	} else if frac > 1 {
+		frac = 1
+	}
+	return delay + time.Duration(float64(delay)*qqRetryJitterRatio*frac)
+}
+
+func (a *Adapter) retrySleepContext(ctx context.Context, delay time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.retrySleep != nil {
+		if err := a.retrySleep(ctx, delay); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type qqAPIStatusError struct {
+	status int
+	body   string
+}
+
+func (e *qqAPIStatusError) Error() string {
+	if e.body != "" {
+		return fmt.Sprintf("qq: api status %d: %s", e.status, e.body)
+	}
+	return fmt.Sprintf("qq: api status %d", e.status)
+}
+
+func (e *qqAPIStatusError) HTTPStatus() int { return e.status }
+
 // doAPI 执行需要 QQBot access token 的 OpenAPI 请求（#823）。
 //
 // 统一处理 HTTP 状态、响应体 err_code/code 业务错误码，以及文档规定的
-// 40011027（AccessToken 无效或过期）刷新后最多重试一次。
+// 40011027（AccessToken 无效或过期，刷新后最多一次）和 50000000~59999999
+// （服务端内部错误，指数退避 + 抖动 + 有界重试）重试策略（#868）。
 func (a *Adapter) doAPI(ctx context.Context, method, path string, body []byte) ([]byte, error) {
-	for attempt := range 2 {
+	refreshed := false
+	useBackoff := false
+	backoffAttempt := 0
+	for attempt := 0; attempt <= maxQQRetries; attempt++ {
+		if attempt > 0 && useBackoff {
+			if err := a.retrySleepContext(ctx, a.retryDelay(backoffAttempt)); err != nil {
+				return nil, err
+			}
+			backoffAttempt++
+		}
 		token, err := a.accessToken(ctx)
 		if err != nil {
 			return nil, err
@@ -2452,8 +2555,16 @@ func (a *Adapter) doAPI(ctx context.Context, method, path string, body []byte) (
 			return nil, err
 		}
 		if apiErr := parseQQAPIError(raw); apiErr != nil {
-			if apiErr.Code == 40011027 && attempt == 0 {
+			if apiErr.Code == 40011027 && !refreshed {
+				refreshed = true
 				a.invalidateToken()
+				useBackoff = false
+				if attempt < maxQQRetries {
+					continue
+				}
+			}
+			if isRetryableQQAPICode(apiErr.Code) && attempt < maxQQRetries {
+				useBackoff = true
 				continue
 			}
 			apiErr.Message = a.redactQQMediaText(apiErr.Message)
@@ -2486,7 +2597,7 @@ func (a *Adapter) apiRequest(ctx context.Context, token, method, path string, bo
 	}
 	if resp.StatusCode >= 300 {
 		msg := a.redactQQMediaText(strings.TrimSpace(string(raw)))
-		return nil, fmt.Errorf("qq: api status %d: %s", resp.StatusCode, msg)
+		return nil, &qqAPIStatusError{status: resp.StatusCode, body: msg}
 	}
 	return raw, nil
 }
@@ -2571,6 +2682,24 @@ func (a *Adapter) accessToken(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) fetchAccessToken(ctx context.Context) (string, time.Time, error) {
+	for attempt := 0; attempt <= maxQQRetries; attempt++ {
+		if attempt > 0 {
+			if err := a.retrySleepContext(ctx, a.retryDelay(attempt-1)); err != nil {
+				return "", time.Time{}, err
+			}
+		}
+		token, expiry, err := a.fetchAccessTokenOnce(ctx)
+		if err == nil {
+			return token, expiry, nil
+		}
+		if !isRetryableTokenError(err) || attempt == maxQQRetries {
+			return "", time.Time{}, err
+		}
+	}
+	return "", time.Time{}, errors.New("qq: token request retry exhausted")
+}
+
+func (a *Adapter) fetchAccessTokenOnce(ctx context.Context) (string, time.Time, error) {
 	body, _ := jsonx.Marshal(map[string]string{"appId": a.cfg.AppID, "clientSecret": a.cfg.AppSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.TokenURL, bytes.NewReader(body))
 	if err != nil {

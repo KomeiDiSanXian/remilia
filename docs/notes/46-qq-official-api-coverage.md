@@ -9,8 +9,8 @@
 | 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
 |---|---|---|---|
 | 启动接入（getting-started） | AppID / AppSecret；Token 鉴权已废弃，使用 Access Token | `transport/qq.Config.AppID/AppSecret`；`New` 派生 Ed25519 密钥 | 已实现 |
-| 获取访问凭证（access-token） | `POST https://api.bot.qq.com/app/getAppAccessToken`；HTTP 200 业务错误在响应体 `code`；有效期 7200s，过期前 60s 刷新；并发不应重复获取 | `defaultTokenURL`、`accessToken`、`fetchAccessToken`、`tokenFetch` singleflight | 本轮修复 #823（PR #831）；测试 `token_errors_test.go::TestQQToken*823` |
-| API 调用指南（api-call-guide） | Base URL `https://api.bot.qq.com`；`Authorization: QQBot <token>`；错误以响应体 `err_code` 为准；`40011027` 刷新 token 后重试；其它错误不无限重试 | `doAPI`、`apiRequest`、`parseQQAPIError`、`qqAPIError` | 本轮修复 #823；HTTP 200 业务错误/40011027 单次重试测试 `TestQQAPIError*823` |
+| 获取访问凭证（access-token） | `POST https://api.bot.qq.com/app/getAppAccessToken`；HTTP 200 业务错误在响应体 `code`；有效期 7200s，过期前 60s 刷新；并发不应重复获取；`100001`/HTTP 429 可退避重试 | `defaultTokenURL`、`accessToken`、`fetchAccessToken`、`tokenFetch` singleflight；token 端点 100001/429 有界重试（#868） | 本轮修复 #823（PR #831）；重试策略测试 `api_retry_test.go::TestQQTokenRetry868`；`token_errors_test.go::TestQQToken*823` |
+| API 调用指南（api-call-guide） | Base URL `https://api.bot.qq.com`；`Authorization: QQBot <token>`；错误以响应体 `err_code` 为准；`40011027` 刷新 token 后重试（最多一次）；`50000000~59999999` 指数退避+抖动+次数上限；其它错误不重试 | `doAPI`、`apiRequest`、`parseQQAPIError`、`qqAPIError`；`maxQQRetries=2` 共享 3 次尝试预算、250ms 指数退避+50% 抖动（#868） | 本轮修复 #823/#868；重试测试 `api_retry_test.go::TestQQAPIRetryServerErrors868`、`TestQQAPIError*823` |
 | 唯一身份机制 | 不同 AppID 下 user/group/member openid 不同 | Decode 保留平台字段，不自行跨 AppID 合并 | 已实现（平台语义） |
 | 全链路追踪 | 响应头 `X-Tps-trace-ID` / body `trace_id` | `qqAPIError.TraceID` 解析保留 | 已实现（#823） |
 
@@ -101,6 +101,7 @@
 | #853 | 本行 PR | WS 分片 `/gateway/bot`、close code 分类、服务端 op1 心跳、默认 intents 精简 | `transport/qq/ws_sharding_test.go`、`internal/app/qq_shard_config_test.go` |
 | #855 | 本行 PR | 互动事件 type 12–19 字段写入 Extra/Refs、快捷菜单 feature_id 路由、ACK 仅 11/12 | `transport/qq/interaction_fields_test.go` |
 | #857 | 本行 PR | 频道消息表情表态用户列表（分页/游标/边界） | `transport/qq/reaction_users_test.go` |
+| #868 | 本行 PR | OpenAPI 5xx err_code 有界指数退避+抖动重试、token 100001/429 重试、不可重试错误立即失败 | `transport/qq/api_retry_test.go` |
 
 ## 8. 一致性校验
 
