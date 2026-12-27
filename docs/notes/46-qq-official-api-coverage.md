@@ -21,9 +21,9 @@
 | Webhook 签名校验 | Ed25519；`X-Signature-Ed25519` / `X-Signature-Timestamp`；`timestamp+body` 验签 | `verifySignature`、`webhooktime.Check`（`ReplayWindow` 默认前后 5 分钟） | 已实现（#682 回归测试 `replay_window_test.go`） |
 | Webhook 回调地址验证（op=13） | `plain_token`/`event_ts` 返回 `plain_token` + Ed25519 签名 | `handleWebhook` op=13 分支 | 已实现（`TestWebhookValidationAndDispatch`） |
 | Webhook Dispatch（op=0）/心跳（op=1） | op=0 事件；回 op=12 ACK；op=1 回 op=11 | `handleWebhook`；先 spool durable append 再 ACK，失败 503 | 已实现（#349/#537） |
-| WebSocket Gateway | `GET /gateway` 获取 wss；op10 Hello；op2 Identify；op1 心跳；op6 Resume；op7/op9 处理 | `ws.go`：`connectWS`、`authFrame`、`gatewayURL`、`wsSession`、durable 序号提交 | 已实现（#219/#537；fuzz/测试见 `ws_*_test.go`） |
-| WebSocket 错误码 | 4006/4007 需重新 Identify；4009 可 Resume；4914/4915 不可连接 | 当前 op9 / Resume 未 ACK 时 reset 回退 Identify；未逐一按 close code 分类 4914/4915 | 部分实现，见 §9 缺口 |
-| Intents | GUILDS 1<<0、GUILD_MEMBERS 1<<1、GUILD_MESSAGES 1<<9、GUILD_MESSAGE_REACTIONS 1<<10、DIRECT_MESSAGE 1<<12、GROUP_MEMBER_EVENT 1<<24、GROUP_AND_C2C_EVENT 1<<25、INTERACTION 1<<26、MESSAGE_AUDIT 1<<27、FORUMS_EVENT 1<<28、AUDIO_ACTION 1<<29、PUBLIC_GUILD_MESSAGES 1<<30 | `Config.Intents`；默认值排除特权位；显式配置原样使用 | 已实现（#219）；默认值中历史兼容位是否精简见 §9 |
+| WebSocket Gateway | `GET /gateway`（分片用 `GET /gateway/bot`）获取 wss；op10 Hello；op2 Identify（含 `shard:[id,count]`）；op1 客户端/服务端心跳；op6 Resume；op7/op9 处理 | `ws.go`：`connectWS`、`authFrameWithShard`、`gatewayURL`、`wsSession`、durable 序号提交；`Config.ShardID/ShardCount` + `Shard()`/`Shardable`（ws） | 已实现（#219/#537；#853 分片与服务端 op1 心跳；测试 `ws_*_test.go`、`ws_sharding_test.go`） |
+| WebSocket 错误码 | 4006/4007 重新 Identify；4008/4009 可继续 Resume；4900–4913 重新 Identify；4001/4002/4010–4014、4914/4915 不可重试 | `ws.go` close code 分类：保留/重置 session、永久错误停止后台重连并记录 gateway 错误 | 本轮实现 #853（`TestQQWSCloseCodeHandling853`） |
+| Intents | GUILDS 1<<0、GUILD_MEMBERS 1<<1、GUILD_MESSAGES 1<<9、GUILD_MESSAGE_REACTIONS 1<<10、DIRECT_MESSAGE 1<<12、GROUP_MEMBER_EVENT 1<<24（事件页）、GROUP_AND_C2C_EVENT 1<<25、INTERACTION 1<<26、MESSAGE_AUDIT 1<<27、FORUMS_EVENT 1<<28、AUDIO_ACTION 1<<29、PUBLIC_GUILD_MESSAGES 1<<30 | `Config.Intents`；默认值排除特权位并移除废弃 1<<18/1<<19；显式配置原样使用 | 已实现（#219；#853 按官方最新 payload 表精简默认值，事件页确认 1<<24） |
 | 通用载荷/opcode | `id/op/d/s/t`；opcode 0/1/2/6/7/9/10/11/12/13 | `envelope` / `wsPayload` / `wsAuthFrame` | 已实现 |
 | 事件类型：C2C/群聊/好友/权限 | C2C_MESSAGE_CREATE、GROUP_AT/GROUP_MESSAGE_CREATE、FRIEND_ADD/DEL、C2C_MSG_RECEIVE/REJECT、GROUP_ADD/DEL_ROBOT、GROUP_MEMBER_ADD/REMOVE、GROUP_JOIN_REQUEST、GROUP_BOT_*、GROUP_MEMBER_ROLE_CHANGE、INTERACTION_CREATE、SUBSCRIBE_MESSAGE_STATUS | `Decode` 事件分类与 chat/sender/role/union/avatar 映射；`classify` 会话 ID | 本轮修复/补齐 #827（PR #834）；测试 `TestQQNewEventClassification827` |
 | 事件类型：频道/频道私信/表态/审核 | AT_MESSAGE_CREATE、MESSAGE_CREATE、DIRECT_MESSAGE_CREATE、MESSAGE_DELETE、MESSAGE_REACTION_ADD/REMOVE、GUILD_*、CHANNEL_*、MESSAGE_AUDIT_* | `Decode` 对应 Kind（Reaction/MessageDelete/ChannelChange/GuildChange/MessageAudit 等）；官方 reaction 嵌套 shape | 本轮修复 #827；测试 `TestQQDecodeOfficialReactionShape827` |
@@ -98,6 +98,7 @@
 | #849 | 本行 PR | 入站 ARK/nudge/message_scene ext 写入 `Event.Refs` | `transport/qq/inbound_refs_test.go` |
 | #851 | 本行 PR | 机器人信息、频道/子频道 CRUD、频道私信创建、分享链接 | `transport/qq/guild_test.go` |
 | #847 | 本行 PR | 主动消息、图文卡片/suggest_prompt/is_wakeup/force_verify、按钮高级字段 | `transport/qq/send_options_test.go`、`effect/send_options_test.go` |
+| #853 | 本行 PR | WS 分片 `/gateway/bot`、close code 分类、服务端 op1 心跳、默认 intents 精简 | `transport/qq/ws_sharding_test.go`、`internal/app/qq_shard_config_test.go` |
 
 ## 8. 一致性校验
 
@@ -115,6 +116,6 @@
 4. **发送消息字段（剩余）**：Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）；流式消息的 `suggest_prompt`/`is_wakeup` 帧尚未实现（当前流式设置这些 Send 选项返回 typed `ErrNotSupported`）。图文卡片 `msg_type=8`、`suggest_prompt`、`is_wakeup`、`force_verify_image_resource`、主动消息与按钮高级字段已由 #847 补齐；`message_reference` 与输入中 `msg_type=6` 已由 #845 补齐。
 5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；剩余：`msg_elements[].ark_data`/嵌套 `msg_elements` 递归结构的完整展开、以及 `msg_elements` 被引用消息的完整正文/附件快照。
 6. **互动事件细分**：type 12 快捷菜单 `feature_id`、type 13 反馈选项、type 14-19 操作/授权数据未写入通用 Event 字段（当前仅按钮数据写入段 Extra）。
-7. **WebSocket 细节**：分片（`/gateway/bot`、Shard()/`qq.shard` 配置当前报告不可分片）、close code 4006/4007/4914/4915 的精细重试策略、服务端主动 op1 心跳响应；默认 intents 中历史兼容位（1<<18/1<<19）待与官方新表确认后精简。
+7. **WebSocket 细节（已补齐）**：#853 已实现 `/gateway/bot` 分片地址、`shard_id`/`shard_count` 配置与 `Shard()/Shardable`（ws）、4006/4007/4008/4009/4900–4913/永久码分类重试、服务端 op1 心跳回复、默认 intents 移除 1<<18/1<<19（保留事件页确认的 `GROUP_MEMBER_EVENT 1<<24`）。剩余：多分片实例的上层调度器（由部署层按 shard_id/count 启动多个进程/实例），不在单适配器内实现。
 8. **频道表情表态用户列表**：`GET .../reactions/{type}/{id}?cookie=&limit=` 未提供可选接口。
 9. **官方 SDK demo**：getting-started 仅提供 botgo/botpy/bot-node-sdk 链接，无额外协议要求；v2 使用自有实现。

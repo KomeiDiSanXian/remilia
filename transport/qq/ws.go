@@ -38,7 +38,9 @@ const (
 	//   - 1<<29 AUDIO_ACTION（音频操作）
 	//
 	// 需要这些事件时在配置里显式设置 qq.intents，例如 1<<25|1<<26|1<<30。
-	defaultIntents = 1<<0 | 1<<1 | 1<<18 | 1<<19 | 1<<24 | 1<<25 | 1<<30
+	// #853：按官方 2026-12 payload intents 表移除废弃的 1<<18/1<<19；
+	// 事件页仍确认 GROUP_MEMBER_EVENT 为 1<<24，保留。
+	defaultIntents = 1<<0 | 1<<1 | 1<<24 | 1<<25 | 1<<30
 	// privilegedIntents 汇总默认值排除的特权位，供注释、测试与排查引用。
 	privilegedIntents = 1<<9 | 1<<10 | 1<<12 | 1<<26 | 1<<27 | 1<<28 | 1<<29
 	qqReconnectMin    = time.Second
@@ -291,14 +293,25 @@ func (a *Adapter) effectiveIntents() int {
 	return defaultIntents
 }
 
-// identifyFrame 构造首次连接或无效会话后的 op2 Identify 载荷。
+// identifyFrame 构造默认单分片的 op2 Identify 载荷（#219）。
 func identifyFrame(token string, intents int) wsAuthFrame {
+	return identifyFrameWithShard(token, intents, 0, 1)
+}
+
+// identifyFrameWithShard 构造指定分片的 op2 Identify 载荷（#853）。
+func identifyFrameWithShard(token string, intents, shardID, shardCount int) wsAuthFrame {
+	if shardCount <= 0 {
+		shardCount = 1
+	}
+	if shardID < 0 || shardID >= shardCount {
+		shardID, shardCount = 0, 1
+	}
 	return wsAuthFrame{
 		Op: 2,
 		D: wsAuthData{
 			Token:   "QQBot " + token,
 			Intents: intents,
-			Shard:   []int{0, 1},
+			Shard:   []int{shardID, shardCount},
 			Properties: map[string]string{
 				"$os": "linux", "$browser": "remilia", "$device": "remilia",
 			},
@@ -319,12 +332,17 @@ func resumeFrame(token, sessionID string, seq int64) wsAuthFrame {
 	}
 }
 
-// authFrame 优先复用会话发送 Resume；没有可恢复会话时回退 Identify。
+// authFrame 优先复用会话发送 Resume；没有可恢复会话时回退默认单分片 Identify。
 func authFrame(token string, intents int, session *wsSession) wsAuthFrame {
+	return authFrameWithShard(token, intents, session, 0, 1)
+}
+
+// authFrameWithShard 在 Identify 时携带分片配置；Resume 帧不带分片/ints（#853）。
+func authFrameWithShard(token string, intents int, session *wsSession, shardID, shardCount int) wsAuthFrame {
 	if sessionID := session.id(); sessionID != "" {
 		return resumeFrame(token, sessionID, session.lastSeq())
 	}
-	return identifyFrame(token, intents)
+	return identifyFrameWithShard(token, intents, shardID, shardCount)
 }
 
 // runWS 是 WS 后台重连循环（#267）。
@@ -372,6 +390,11 @@ func (a *Adapter) runWS(ctx context.Context, done chan struct{}, ready chan<- er
 		// #267：后台重连失败也要暴露给 readiness，而不是静默重试。
 		a.recordGatewayError(err)
 		report(err)
+		// #853：永久 close code（无效 opcode/payload、无效 shard/intents/version、
+		// 无权限、已下架/封禁等）不可重试，停止后台循环。
+		if isQQWSFatal(err) {
+			return
+		}
 		if time.Since(started) >= time.Minute {
 			delay = qqReconnectMin
 		}
@@ -424,7 +447,11 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
 	_, data, err := conn.ReadMessage()
 	if err != nil {
-		return fmt.Errorf("qq: ws hello: %w", err)
+		wrapped := wrapQQWSReadError("hello", err)
+		if code, ok := qqWSCloseCode(wrapped); ok && code >= 4000 && !qqWSResumeRetryableClose(code) {
+			session.reset()
+		}
+		return wrapped
 	}
 	var hello wsPayload
 	if err := jsonx.Unmarshal(data, &hello); err != nil || hello.Op != 10 {
@@ -450,14 +477,17 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 		}
 		return conn.WriteMessage(websocket.TextMessage, raw)
 	}
-	auth := authFrame(token, a.effectiveIntents(), session)
+	auth := authFrameWithShard(token, a.effectiveIntents(), session, a.cfg.ShardID, a.cfg.ShardCount)
 	resuming := auth.Op == 6
 	// Resume 后没有等到 READY/RESUMED 就断开，说明服务端不认这个会话；
 	// 清空状态让下次重连回退 Identify，避免反复 Resume 失败（#219）。
+	// #853：4008/4009 官方允许重试 Resume，必须保留会话不清理。
 	acked := false
 	defer func() {
 		if resuming && !acked && retErr != nil {
-			session.reset()
+			if code, ok := qqWSCloseCode(retErr); !ok || !qqWSResumeRetryableClose(code) {
+				session.reset()
+			}
 		}
 	}()
 	if err := write(auth); err != nil {
@@ -492,7 +522,14 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
-			return fmt.Errorf("qq: ws read: %w", err)
+			wrapped := wrapQQWSReadError("read", err)
+			// #853：官方 4xxx 错误中 4008/4009 可继续 Resume；其余 4xxx
+			//（4006/4007、4900–4913、永久码）清空会话下次 Identify。
+			// 普通网络断开/1000/1001/1006 保留会话继续 Resume（#267）。
+			if code, ok := qqWSCloseCode(wrapped); ok && code >= 4000 && !qqWSResumeRetryableClose(code) {
+				session.reset()
+			}
+			return wrapped
 		}
 		var frame wsPayload
 		if err := jsonx.Unmarshal(raw, &frame); err != nil {
@@ -502,6 +539,16 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 		// 只有 runtime 完成 spool durable append 并调用 Ack/CommitCursor 后
 		// 才推进 Resume 序号。
 		switch frame.Op {
+		case 1:
+			// #853：服务端也可发送 op1 心跳（Send/Receive）；立即回发客户端
+			// 心跳帧，d 为当前最新 durable seq（无序号时为 null）。
+			var d any
+			if seq := session.lastSeq(); seq > 0 {
+				d = seq
+			}
+			if err := write(map[string]any{"op": 1, "d": d}); err != nil {
+				return err
+			}
 		case 0:
 			switch frame.T {
 			case "READY":
@@ -572,8 +619,68 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	}
 }
 
+// qqWSCloseError 保留 gateway close code（#853）。
+type qqWSCloseError struct {
+	op   string
+	code int
+	text string
+}
+
+func (e *qqWSCloseError) Error() string {
+	if e.text != "" {
+		return fmt.Sprintf("qq: ws %s close %d: %s", e.op, e.code, e.text)
+	}
+	return fmt.Sprintf("qq: ws %s close %d", e.op, e.code)
+}
+
+func wrapQQWSReadError(op string, err error) error {
+	if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
+		return &qqWSCloseError{op: op, code: ce.Code, text: ce.Text}
+	}
+	return fmt.Errorf("qq: ws %s: %w", op, err)
+}
+
+func qqWSCloseCode(err error) (int, bool) {
+	if ce, ok := errors.AsType[*qqWSCloseError](err); ok {
+		return ce.code, true
+	}
+	if raw, ok := errors.AsType[*websocket.CloseError](err); ok {
+		return raw.Code, true
+	}
+	return 0, false
+}
+
+// qqWSResumeRetryableClose 按官方错误表判断 close 后是否允许继续 Resume。
+func qqWSResumeRetryableClose(code int) bool {
+	switch code {
+	case 4008, 4009:
+		return true
+	default:
+		return false
+	}
+}
+
+// isQQWSFatal 判断 close code 是否为不可重试的永久错误。
+func isQQWSFatal(err error) bool {
+	code, ok := qqWSCloseCode(err)
+	if !ok {
+		return false
+	}
+	switch code {
+	case 4001, 4002, 4010, 4011, 4012, 4013, 4014, 4914, 4915:
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *Adapter) gatewayURL(ctx context.Context) (string, error) {
-	raw, err := a.doAPI(ctx, http.MethodGet, "/gateway", nil)
+	// #853：分片启用时使用 /gateway/bot 获取带分片信息的接入点。
+	endpoint := "/gateway"
+	if a.cfg.ShardCount > 1 {
+		endpoint = "/gateway/bot"
+	}
+	raw, err := a.doAPI(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", fmt.Errorf("qq: gateway: %w", err)
 	}

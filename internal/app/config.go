@@ -1122,6 +1122,9 @@ type QQConfig struct {
 	// Intents 是 WebSocket gateway 的事件订阅掩码；0 表示使用适配器
 	// 安全默认值（不含需要平台特批的特权 intent）。
 	Intents int `yaml:"intents"`
+	// ShardID / ShardCount 是 WebSocket gateway 分片配置（#853）；仅 ws 模式允许。
+	ShardID    int `yaml:"shard_id"`
+	ShardCount int `yaml:"shard_count"`
 	// ReplayWindow 是 webhook 签名时间戳允许的前后偏差，默认 5m（#682）。
 	ReplayWindow string `yaml:"replay_window"`
 }
@@ -1826,7 +1829,21 @@ func (c *Config) validate() error {
 			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].qq.replay_window", i), a.QQ.ReplayWindow); err != nil {
 				return err
 			}
-			switch a.QQ.Mode {
+			if a.QQ.ShardCount < 0 {
+				return fmt.Errorf("config: account[%d]: qq.shard_count must be >= 0", i)
+			}
+			shardCount := a.QQ.ShardCount
+			if shardCount == 0 {
+				shardCount = 1
+			}
+			if a.QQ.ShardID < 0 || a.QQ.ShardID >= shardCount {
+				return fmt.Errorf("config: account[%d]: qq.shard_id %d out of range [0,%d)", i, a.QQ.ShardID, shardCount)
+			}
+			mode := a.QQ.Mode
+			if mode == "" {
+				mode = "webhook"
+			}
+			switch mode {
 			case "webhook":
 				if a.QQ.Listen == "" {
 					return fmt.Errorf("config: account[%d]: qq.listen is required in webhook mode", i)
@@ -1834,6 +1851,9 @@ func (c *Config) validate() error {
 			case "ws":
 			default:
 				return fmt.Errorf("config: account[%d]: unsupported qq.mode %q", i, a.QQ.Mode)
+			}
+			if mode != "ws" && (a.QQ.ShardID != 0 || a.QQ.ShardCount > 1) {
+				return fmt.Errorf("config: account[%d]: qq sharding is only supported in ws mode", i)
 			}
 		case "wechat":
 			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].wechat.replay_window", i), a.WeChat.ReplayWindow); err != nil {

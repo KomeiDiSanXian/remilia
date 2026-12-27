@@ -95,6 +95,10 @@ type Config struct {
 	// 1<<12、1<<26–1<<29），避免缺少权限的机器人被 gateway 以 4014 关闭。
 	// 显式设置时按位原样使用，例如 1<<25|1<<30 只订阅群/C2C 与公域消息。
 	Intents int
+	// ShardID / ShardCount 是 WebSocket gateway 分片配置（#853）。
+	// ShardCount 为 0 时按 1（不分片）处理；仅 ws 模式允许分片。
+	ShardID    int
+	ShardCount int
 	// HTTPClient 可选。
 	HTTPClient *http.Client
 	// ReplayWindow 是 webhook X-Signature-Timestamp 允许的前后偏差；
@@ -232,6 +236,18 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if cfg.Mode == "webhook" && cfg.ListenAddr == "" {
 		return nil, errors.New("qq: listen is required in webhook mode")
+	}
+	if cfg.ShardCount < 0 {
+		return nil, errors.New("qq: shard_count must be >= 0")
+	}
+	if cfg.ShardCount == 0 {
+		cfg.ShardCount = 1
+	}
+	if cfg.ShardID < 0 || cfg.ShardID >= cfg.ShardCount {
+		return nil, fmt.Errorf("qq: shard_id %d out of range [0,%d)", cfg.ShardID, cfg.ShardCount)
+	}
+	if cfg.Mode != "ws" && (cfg.ShardID != 0 || cfg.ShardCount > 1) {
+		return nil, errors.New("qq: sharding is only supported in ws mode")
 	}
 	if cfg.Path == "" {
 		cfg.Path = "/qq/webhook"
@@ -507,8 +523,16 @@ func (a *Adapter) commitWSSeq(sessionID string, seq int64) {
 	}
 }
 
-// Shard 表示 QQ 官方无分片。
-func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
+// Shard 返回 QQ WebSocket gateway 分片配置（#853）。
+//
+// 未连接或单分片时按契约返回 0/1/false；连接成功且配置多分片时返回
+// 配置的 shard_id/shard_count/true。webhook 模式不支持分片。
+func (a *Adapter) Shard() (int, int, bool) {
+	if a.cfg.Mode != "ws" || a.cfg.ShardCount <= 1 || !a.GatewayHealthy() {
+		return 0, 1, false
+	}
+	return a.cfg.ShardID, a.cfg.ShardCount, true
+}
 
 // Limits 返回 QQ 常见配额提示。
 func (a *Adapter) Limits() transport.RateLimits { return transport.RateLimits{PerSecond: 5, Burst: 10} }
@@ -2786,9 +2810,8 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		ARK:              true,
 		Materials:        true,
 		ChannelReactions: true,
-		// #278：Shard() 始终返回 (0,1,false)，ws Identify 也固定 shard [0,1]，
-		// 因此不能按模式声明可分片；真正实现分片前必须报告不可分片。
-		Shardable: false,
+		// #853：ws 模式支持 /gateway/bot 与 Identify shard 配置；webhook 不涉及分片。
+		Shardable: a.cfg.Mode == "ws",
 		Buttons:   true,
 		// #824：QQ 单聊/群聊被动窗口为 60 分钟（频道/私信仍为 5 分钟），
 		// 能力字段报告平台最大窗口；场景差异见 conformance Unverified 说明。

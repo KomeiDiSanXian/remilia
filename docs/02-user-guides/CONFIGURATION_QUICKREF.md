@@ -117,7 +117,7 @@ accounts:
 | `milky` | `base_url`、`access_token` |
 | `satori` | `server_url`、`token`、`version`、`mode: ws|webhook`、`listen`/`path`、`platform`/`user_id`（原生 internal 调用） |
 | `discord` | `token`、`mode: gateway|interactions`、`listen`/`path`、`public_key`（interactions）、`replay_window`（默认 `5m`） |
-| `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`base_url`、`token_url`、`listen`/`path`、`intents`、`replay_window`（默认 `5m`） |
+| `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`base_url`、`token_url`、`listen`/`path`、`intents`、`shard_id`/`shard_count`（ws 分片，默认 0/1）、`replay_window`（默认 `5m`） |
 | `wechat` | `bot_id`、`mode: ws|webhook`、`secret`（ws）、`token`/`encoding_aes_key`（webhook）、`endpoint`、`listen`/`path`、`reconnect_delay`、`max_reconnect`、`dial_timeout`、`replay_window`（默认 `5m`） |
 | `terminal` | `chat_id`、`prompt` |
 
