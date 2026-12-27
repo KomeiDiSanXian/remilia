@@ -186,7 +186,9 @@ func Key(token string) string { return "token:" + token }
 // 文本段仍然是主路径（Discord custom_id、Telegram callback_data、QQ button_data、
 // Satori button id、企业微信 event_key 都会被解码成文本）；Extra 是精确来源，
 // 优先级更高，避免正文里混入其它文本时取错。
-var tokenFromEventKeys = [...]string{"callback_data", "custom_id", "button_id", "button_data", "event_key"}
+// #855：QQ 互动事件同时暴露 button_id（按钮标识）与 button_data（回调数据），
+// button_data 才是可路由 token，必须优先于 button_id。
+var tokenFromEventKeys = [...]string{"callback_data", "custom_id", "button_data", "button_id", "event_key"}
 
 // TokenFromEvent 从交互事件中提取回调 token。
 //

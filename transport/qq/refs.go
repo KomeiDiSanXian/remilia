@@ -50,7 +50,8 @@ func rawJSONString(v string) jsonx.RawMessage {
 }
 
 func applyInboundRefs(ev *event.Event, messageType int, arkData, nudge jsonx.RawMessage, scene messageScene) {
-	var refs event.Refs
+	// 复用已有 Refs，避免覆盖其他分支写入的键（如 #855 互动事件）。
+	refs := ev.Refs
 	set := func(key string, raw jsonx.RawMessage) {
 		if refs == nil {
 			refs = event.Refs{}
@@ -81,5 +82,7 @@ func applyInboundRefs(ev *event.Event, messageType int, arkData, nudge jsonx.Raw
 			set(item.refKey, rawJSONString(v))
 		}
 	}
-	ev.Refs = refs
+	if len(refs) > 0 {
+		ev.Refs = refs
+	}
 }
