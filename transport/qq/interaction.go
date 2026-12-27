@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -30,6 +31,15 @@ var _ transport.InteractionAcker = (*Adapter)(nil)
 func (a *Adapter) AckInteraction(ctx context.Context, ev event.Event) error {
 	if ev.Kind != event.KindInteraction {
 		return nil
+	}
+	// #855：官方仅 type=11（消息按钮）与 type=12（快捷菜单）需要 PUT 回应；
+	// 已知 type 为 13–19 时直接 no-op，不发送无意义请求。旧合成事件无 type 时
+	// 保持原有 ACK 行为以兼容调用方。
+	if raw, ok := ev.Refs[RefInteractionType]; ok && len(raw) > 0 {
+		var typ int
+		if err := jsonx.Unmarshal(raw, &typ); err == nil && typ != 0 && typ != 11 && typ != 12 {
+			return nil
+		}
 	}
 	id := strings.TrimSpace(ev.NativeID)
 	if id == "" {
