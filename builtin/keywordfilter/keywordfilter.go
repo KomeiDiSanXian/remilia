@@ -35,6 +35,15 @@ type Plugin struct {
 	reply   string
 }
 
+// Config 是 plugins.keywordfilter 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+// 字段保留 any 类型以兼容 #394 的历史容错契约：畸形配置值忽略并回退默认值，不使插件启动失败。
+type Config struct {
+	Action  any `yaml:"action" plugin:"description=命中禁用词后的动作（delete|kick|reply 等）"`
+	Reply   any `yaml:"reply" plugin:"description=action=reply 时的回复文本"`
+	Enabled any `yaml:"enabled" plugin:"description=是否启用关键词过滤"`
+	Words   any `yaml:"words" plugin:"description=初始禁用词列表"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -48,7 +57,8 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"keywordfilter"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -56,28 +66,35 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("keywordfilter: engine is required")
 	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("keywordfilter: %w", err)
+	}
 	st := pctx.State
 	if st == nil {
 		st = state.NewMemory()
+	}
+	action := "delete"
+	if raw, ok := cfg.Action.(string); ok && raw != "" {
+		action = raw
+	}
+	reply := "消息包含禁用词，已处理。"
+	if raw, ok := cfg.Reply.(string); ok && raw != "" {
+		reply = raw
+	}
+	enabled := true
+	if raw, ok := cfg.Enabled.(bool); ok {
+		enabled = raw
 	}
 	p := &Plugin{
 		store:   st,
 		engine:  pctx.Engine,
 		words:   make(map[string]bool),
-		enabled: true,
-		action:  "delete",
-		reply:   "消息包含禁用词，已处理。",
+		enabled: enabled,
+		action:  action,
+		reply:   reply,
 	}
-	if raw, ok := pctx.Config["action"].(string); ok && raw != "" {
-		p.action = raw
-	}
-	if raw, ok := pctx.Config["reply"].(string); ok && raw != "" {
-		p.reply = raw
-	}
-	if raw, ok := pctx.Config["enabled"].(bool); ok {
-		p.enabled = raw
-	}
-	for _, word := range stringList(pctx.Config["words"]) {
+	for _, word := range stringList(cfg.Words) {
 		p.words[word] = true
 	}
 	if err := p.load(pctx.Ctx); err != nil {

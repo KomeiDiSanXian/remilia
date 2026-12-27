@@ -62,14 +62,19 @@ const (
 	// enforcementPriority / gatePriority 必须早于命令 matcher（默认 0）执行。
 	enforcementPriority = -5000
 	gatePriority        = -4999
-
-	defaultPerMinute     = 30
-	defaultBanAfter      = 5
-	defaultBanDuration   = 10 * time.Minute
-	defaultPurgeInterval = time.Minute
 )
 
-// config 是 plugins.ratelimit 的运行时配置。
+// Config 是 plugins.ratelimit 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	PerMinute     int           `yaml:"per_minute" plugin:"default=30;description=每个用户在每个会话内每分钟允许的消息数"`
+	PerCommand    any           `yaml:"per_command" plugin:"description=命令名到每分钟上限的映射；0 表示关闭该命令的独立限额"`
+	BanAfter      int           `yaml:"ban_after" plugin:"default=5;description=累计超限次数达到该值后自动封禁，0 表示关闭自动封禁"`
+	BanDuration   time.Duration `yaml:"ban_duration" plugin:"default=10m0s;description=自动封禁时长，0 表示永久"`
+	Warn          bool          `yaml:"warn" plugin:"default=true;description=窗口内首次被拦截时是否回复提示"`
+	PurgeInterval time.Duration `yaml:"purge_interval" plugin:"default=1m0s;description=过期封禁的后台清理周期"`
+}
+
+// config 是 plugins.ratelimit 归一化后的运行时配置。
 type config struct {
 	perMinute     int
 	perCommand    map[string]int
@@ -146,20 +151,7 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"ratelimit"},
 		},
-		ConfigSchema: []plugin.ConfigField{
-			{Key: "per_minute", Type: plugin.ConfigTypeInt, Default: defaultPerMinute,
-				Description: "每个用户在每个会话内每分钟允许的消息数"},
-			{Key: "per_command", Type: plugin.ConfigTypeAny,
-				Description: "命令名到每分钟上限的映射；0 表示关闭该命令的独立限额"},
-			{Key: "ban_after", Type: plugin.ConfigTypeInt, Default: defaultBanAfter,
-				Description: "累计超限次数达到该值后自动封禁，0 表示关闭自动封禁"},
-			{Key: "ban_duration", Type: plugin.ConfigTypeDuration, Default: defaultBanDuration.String(),
-				Description: "自动封禁时长，0 表示永久"},
-			{Key: "warn", Type: plugin.ConfigTypeBool, Default: true,
-				Description: "窗口内首次被拦截时是否回复提示"},
-			{Key: "purge_interval", Type: plugin.ConfigTypeDuration, Default: defaultPurgeInterval.String(),
-				Description: "过期封禁的后台清理周期"},
-		},
+		ConfigSchema: plugin.MustSchemaFor[Config](),
 	}
 	d.Setup = func(pctx *plugin.Context) (any, error) {
 		p, err := setup(pctx)
@@ -218,24 +210,25 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 }
 
 func loadConfig(pctx *plugin.Context) (config, error) {
+	decoded, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return config{}, fmt.Errorf("ratelimit: %w", err)
+	}
 	cfg := config{
-		perMinute:     defaultPerMinute,
+		perMinute:     decoded.PerMinute,
 		perCommand:    make(map[string]int),
-		banAfter:      defaultBanAfter,
-		banDuration:   defaultBanDuration,
-		warn:          true,
-		purgeInterval: defaultPurgeInterval,
+		banAfter:      decoded.BanAfter,
+		banDuration:   decoded.BanDuration,
+		warn:          decoded.Warn,
+		purgeInterval: decoded.PurgeInterval,
 	}
-	if raw, ok := pctx.Config["per_minute"].(int); ok {
-		if raw < 1 {
-			return cfg, fmt.Errorf("ratelimit: per_minute 必须为正整数，得到 %d", raw)
-		}
-		cfg.perMinute = raw
+	if cfg.perMinute < 1 {
+		return cfg, fmt.Errorf("ratelimit: per_minute 必须为正整数，得到 %d", cfg.perMinute)
 	}
-	if raw, ok := pctx.Config["per_command"]; ok && raw != nil {
-		m, ok := raw.(map[string]any)
+	if decoded.PerCommand != nil {
+		m, ok := decoded.PerCommand.(map[string]any)
 		if !ok {
-			return cfg, fmt.Errorf("ratelimit: per_command 必须是 map，得到 %T", raw)
+			return cfg, fmt.Errorf("ratelimit: per_command 必须是 map，得到 %T", decoded.PerCommand)
 		}
 		for name, value := range m {
 			cmd := normalizeCommand(name)
@@ -249,28 +242,14 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 			cfg.perCommand[cmd] = n
 		}
 	}
-	if raw, ok := pctx.Config["ban_after"].(int); ok {
-		if raw < 0 {
-			return cfg, fmt.Errorf("ratelimit: ban_after 不能为负数，得到 %d", raw)
-		}
-		cfg.banAfter = raw
+	if cfg.banAfter < 0 {
+		return cfg, fmt.Errorf("ratelimit: ban_after 不能为负数，得到 %d", cfg.banAfter)
 	}
-	if raw, ok := pctx.Config["ban_duration"].(string); ok && strings.TrimSpace(raw) != "" {
-		d, err := time.ParseDuration(strings.TrimSpace(raw))
-		if err != nil || d < 0 {
-			return cfg, fmt.Errorf("ratelimit: ban_duration 无效：%q", raw)
-		}
-		cfg.banDuration = d
+	if cfg.banDuration < 0 {
+		return cfg, fmt.Errorf("ratelimit: ban_duration 不能为负数，得到 %v", cfg.banDuration)
 	}
-	if raw, ok := pctx.Config["warn"].(bool); ok {
-		cfg.warn = raw
-	}
-	if raw, ok := pctx.Config["purge_interval"].(string); ok && strings.TrimSpace(raw) != "" {
-		d, err := time.ParseDuration(strings.TrimSpace(raw))
-		if err != nil || d <= 0 {
-			return cfg, fmt.Errorf("ratelimit: purge_interval 无效：%q", raw)
-		}
-		cfg.purgeInterval = d
+	if cfg.purgeInterval <= 0 {
+		return cfg, fmt.Errorf("ratelimit: purge_interval 必须为正数，得到 %v", cfg.purgeInterval)
 	}
 	return cfg, nil
 }

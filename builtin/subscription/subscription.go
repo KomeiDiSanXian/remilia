@@ -47,6 +47,12 @@ type Plugin struct {
 	feeds   map[string]Feed
 }
 
+// Config 是 plugins.subscription 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+// Feeds 保留 any 以承接列表形式的订阅源定义。
+type Config struct {
+	Feeds any `yaml:"feeds" plugin:"description=HTTP 订阅源列表（name/url/chat_id/group/template/interval/initial）"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -60,13 +66,18 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"subscription"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("subscription: engine is required")
+	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("subscription: %w", err)
 	}
 	st := pctx.State
 	if st == nil {
@@ -84,7 +95,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Account != nil {
 		p.account = *pctx.Account
 	}
-	for _, feed := range parseFeeds(pctx.Config["feeds"]) {
+	for _, feed := range parseFeeds(cfg.Feeds) {
 		if feed.Name == "" || feed.URL == "" || feed.ChatID == "" {
 			continue
 		}

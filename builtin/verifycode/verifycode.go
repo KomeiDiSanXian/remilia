@@ -206,6 +206,15 @@ type pendingLookup struct {
 	err error
 }
 
+// Config 是 plugins.verifycode 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	Enabled      bool          `yaml:"enabled" plugin:"default=true;description=是否启用入群验证"`
+	Timeout      time.Duration `yaml:"timeout" plugin:"default=2m;description=验证超时时间"`
+	MaxAttempts  int           `yaml:"max_attempts" plugin:"default=3;description=允许的最大尝试次数"`
+	Action       string        `yaml:"action" plugin:"default=mute;description=验证失败后的动作（mute|kick|none）"`
+	MuteDuration time.Duration `yaml:"mute_duration" plugin:"default=10m;description=action=mute 时的禁言时长"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -219,13 +228,18 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"verifycode"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("verifycode: engine is required")
+	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("verifycode: %w", err)
 	}
 	st := pctx.State
 	if st == nil {
@@ -235,33 +249,30 @@ func setup(pctx *plugin.Context) (any, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	timeout := 2 * time.Minute
+	if cfg.Timeout > 0 {
+		timeout = cfg.Timeout
+	}
+	maxAttempts := 3
+	if cfg.MaxAttempts > 0 {
+		maxAttempts = cfg.MaxAttempts
+	}
+	action := "mute"
+	if cfg.Action != "" {
+		action = cfg.Action
+	}
+	mute := 10 * time.Minute
+	if cfg.MuteDuration > 0 {
+		mute = cfg.MuteDuration
+	}
 	p := &Plugin{
-		store: st, engine: pctx.Engine, enabled: true,
-		timeout: 2 * time.Minute, maxAttempts: 3, action: "mute", mute: 10 * time.Minute,
+		store: st, engine: pctx.Engine, enabled: cfg.Enabled,
+		timeout: timeout, maxAttempts: maxAttempts, action: action, mute: mute,
 		now: pctx.Now, logger: logger, audit: pctx.Audit,
 	}
 	p.pendingKey = fmt.Sprintf("\x00verifycode.pending.%p", p)
 	if p.now == nil {
 		p.now = time.Now
-	}
-	if raw, ok := pctx.Config["enabled"].(bool); ok {
-		p.enabled = raw
-	}
-	if raw, ok := pctx.Config["timeout"].(string); ok {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			p.timeout = d
-		}
-	}
-	if raw, ok := pctx.Config["max_attempts"].(int); ok && raw > 0 {
-		p.maxAttempts = raw
-	}
-	if raw, ok := pctx.Config["action"].(string); ok && raw != "" {
-		p.action = raw
-	}
-	if raw, ok := pctx.Config["mute_duration"].(string); ok {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			p.mute = d
-		}
 	}
 	if pctx.Metrics != nil {
 		if err := p.registerMetrics(pctx.Metrics); err != nil && p.logger != nil {

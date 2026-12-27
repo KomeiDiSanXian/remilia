@@ -37,6 +37,12 @@ type chatRecord struct {
 	IsGroup bool   `json:"is_group,omitempty"`
 }
 
+// Config 是 plugins.broadcast 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	GroupsOnly bool `yaml:"groups_only" plugin:"default=false;description=仅记录群聊会话"`
+	MaxChats   int  `yaml:"max_chats" plugin:"default=200;description=记录会话数量上限"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -50,7 +56,8 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"broadcast"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -58,20 +65,23 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("broadcast: engine is required")
 	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("broadcast: %w", err)
+	}
 	st := pctx.State
 	if st == nil {
 		st = state.NewMemory()
 	}
+	maxChats := 200
+	if cfg.MaxChats > 0 {
+		maxChats = cfg.MaxChats
+	}
 	p := &Plugin{
 		store: st, engine: pctx.Engine,
 		chats: make(map[string]event.Chat), pending: make(map[string]chan struct{}),
-		maxChats: 200,
-	}
-	if raw, ok := pctx.Config["groups_only"].(bool); ok {
-		p.groupsOnly = raw
-	}
-	if raw, ok := pctx.Config["max_chats"].(int); ok && raw > 0 {
-		p.maxChats = raw
+		groupsOnly: cfg.GroupsOnly,
+		maxChats:   maxChats,
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err

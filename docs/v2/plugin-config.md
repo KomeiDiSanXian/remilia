@@ -88,6 +88,10 @@ func New() *plugin.Descriptor {
 
 `SchemaFor[T]` 的返回值同样经过 `ValidateConfigSchema` 校验，非法标签、重复键、无效默认值、条件引用未知字段等会在 `Registry.Register` / `--check` 前失败。
 
+## 复杂内置插件的例外
+
+`builtin/identity`、`ratelimit`、`updater`，以及 `antispam`、`dice`、`verifycode`、`broadcast`、`keywordfilter`、`moderation`、`welcome`、`subscription`、`customcommands`、`autoresponder`、`permission`、`auditlog`、`messagelog` 已统一使用单一 Go `Config` 结构体派生 `ConfigSchema` 并通过 `plugin.DecodeConfig` 解码（历史容错型字段保留 `any`/宽松解析语义）。`builtin/ai` 与 `builtin/workflow` 的配置包含嵌套规则/供应商/会话策略文档，仍保留显式 `ConfigSchema` + 自定义 `ValidateConfig`/`loadConfig` 解析器，不强行套用扁平结构体；普通插件仍应优先使用 `SchemaFor`/`DecodeConfig`。
+
 ## 相关
 
 - [v2 插件开发指南](plugin-development.md)

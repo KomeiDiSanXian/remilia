@@ -29,6 +29,11 @@ import (
 
 const defaultCodeTTL = 10 * time.Minute
 
+// Config 是 plugins.identity 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	CodeTTL time.Duration `yaml:"code_ttl" plugin:"default=10m;description=一次性关联码有效期"`
+}
+
 // Plugin 是 /link 命令插件。
 type Plugin struct {
 	engine  *engine.Engine
@@ -50,27 +55,22 @@ func New() *plugin.Descriptor {
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
 		},
-		ConfigSchema: []plugin.ConfigField{
-			{
-				Key:         "code_ttl",
-				Type:        plugin.ConfigTypeDuration,
-				Default:     "10m",
-				Description: "一次性关联码有效期",
-			},
-		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("identity: %w", err)
+	}
 	p := &Plugin{ttl: defaultCodeTTL, audit: pctx.Audit}
 	if pctx.Account != nil {
 		p.account = *pctx.Account
 	}
-	if raw, ok := pctx.Config["code_ttl"].(string); ok {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			p.ttl = d
-		}
+	if cfg.CodeTTL > 0 {
+		p.ttl = cfg.CodeTTL
 	}
 	manager, _ := pctx.Services["identity"].(coreidentity.Manager)
 	if manager == nil || !manager.Enabled() || coreidentity.ValidateTenant(p.account.Tenant) != nil {
