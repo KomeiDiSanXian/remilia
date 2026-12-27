@@ -524,10 +524,12 @@ func TestGroupAndUserManagement(t *testing.T) {
 	if err != nil || up.DisplayName != "alice" || !up.AllowProactiveMsg {
 		t.Fatalf("user = %+v %v", up, err)
 	}
-	if err := a.KickMember(ctx, "g1", "u1", true); err != nil {
+	if err := a.KickMember(ctx, "g1", "u1", false); err != nil {
 		t.Fatalf("kick: %v", err)
 	}
-	if lastPath != "/v2/groups/g1/batch_remove_members" || !strings.Contains(lastBody, `"add_to_member_blacklist":true`) {
+	if lastPath != "/v2/groups/g1/batch_remove_members" ||
+		!strings.Contains(lastBody, `"member_openids":["u1"]`) ||
+		strings.Contains(lastBody, "add_to_member_blacklist") {
 		t.Fatalf("kick request = %s %s", lastPath, lastBody)
 	}
 	if err := a.BanMember(ctx, "g1", "u1", time.Minute); err != nil {
