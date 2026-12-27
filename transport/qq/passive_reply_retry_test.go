@@ -302,7 +302,7 @@ func TestQQPassiveReplyFailedEncodeDoesNotAdvance592(t *testing.T) {
 		t.Fatalf("valid effect msg_seq after failures = %d, want 1", seq)
 	}
 
-	now = now.Add(passiveTTL + time.Second)
+	now = now.Add(groupC2CPassiveTTL + time.Second)
 	if _, err := a.Encode(valid); !errors.Is(err, effect.ErrReplyWindowExpired) {
 		t.Fatalf("Encode expired ticket err = %v, want ErrReplyWindowExpired", err)
 	}

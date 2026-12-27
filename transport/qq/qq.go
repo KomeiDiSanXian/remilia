@@ -52,7 +52,10 @@ const (
 	defaultTokenURL = "https://bots.qq.com/app/getAppAccessToken"
 	headerSignature = "X-Signature-Ed25519"
 	headerTimestamp = "X-Signature-Timestamp"
-	passiveTTL      = 5 * time.Minute
+	// passiveTTL 是频道/频道私信及事件回复的被动窗口（官方 5 分钟）。
+	// 单聊/群聊消息按官方 20261117 变更记录为 60 分钟，见 groupC2CPassiveTTL。
+	passiveTTL         = 5 * time.Minute
+	groupC2CPassiveTTL = 60 * time.Minute
 	// chunkedUploadThreshold 以上的本地文件走 upload_prepare 分片上传，
 	// 避免 base64 请求体膨胀（官方 /files 直传适合小文件）。
 	chunkedUploadThreshold = 5 << 20
@@ -147,6 +150,8 @@ type ticket struct {
 	msgID   string
 	eventID string
 	expires time.Time
+	// ttl 是出票时的窗口长度，用于让 msg_seq 缓存与 ticket 生命周期对齐（#824）。
+	ttl time.Duration
 }
 
 // seqEntry 是某个 msg_id 已使用的最大 passive 回复序号（#275）。
@@ -921,10 +926,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Chat.ID = "qq/" + eventType
 	}
 	// 被动回复 ticket：消息事件用 msg_id，互动事件用 event_id。
+	// #824：窗口按场景区分：单聊/群聊 60 分钟，频道/频道私信及其他事件 5 分钟。
 	switch ev.Kind {
 	case event.KindPrivateMessage, event.KindGroupMessage:
 		if data.ID != "" {
-			a.putTicket(string(d.Receipt), data.ID, "", passiveTTL)
+			a.putTicket(string(d.Receipt), data.ID, "", passiveTTLForEvent(eventType))
 		}
 	case event.KindInteraction:
 		// #216：QQ 被动 event_id 必须使用外层 envelope id，而不是内层 d.id。
@@ -1011,16 +1017,29 @@ func (a *Adapter) timeNow() time.Time {
 	return time.Now()
 }
 
+// passiveTTLForEvent 返回 QQ 官方当前文档规定的消息被动回复窗口（#824）。
+func passiveTTLForEvent(eventType string) time.Duration {
+	switch eventType {
+	case "C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE":
+		return groupC2CPassiveTTL
+	default:
+		return passiveTTL
+	}
+}
+
 func (a *Adapter) putTicket(key, msgID, eventID string, ttl time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if ttl <= 0 {
+		ttl = passiveTTL
+	}
 	now := a.timeNow()
 	for k, t := range a.tickets {
 		if now.After(t.expires) {
 			delete(a.tickets, k)
 		}
 	}
-	a.tickets[key] = &ticket{msgID: msgID, eventID: eventID, expires: now.Add(ttl)}
+	a.tickets[key] = &ticket{msgID: msgID, eventID: eventID, expires: now.Add(ttl), ttl: ttl}
 }
 
 func (a *Adapter) ticketLocked(key string, now time.Time) (*ticket, bool) {
@@ -1217,11 +1236,14 @@ func (a *Adapter) nextSeq(msgID string) uint64 {
 // seqForEffectLocked 返回同一被动窗口内某个效果身份对应的 msg_seq。
 // 已分配过时复用（created=false），否则分配下一个序号（created=true）。
 // 调用方必须持有 a.mu；编码失败时可用 created 回滚本次分配。
-func (a *Adapter) seqForEffectLocked(msgID, effectKey string, now time.Time) (seq uint64, created bool) {
+func (a *Adapter) seqForEffectLocked(msgID, effectKey string, now, expires time.Time) (seq uint64, created bool) {
+	if !expires.After(now) {
+		expires = now.Add(a.seqTTLOrDefault())
+	}
 	entry := a.seqEntryLocked(msgID, now)
 	if entry.effects != nil {
 		if assigned, ok := entry.effects[effectKey]; ok {
-			entry.expires = now.Add(a.seqTTLOrDefault())
+			entry.expires = expires
 			return assigned, false
 		}
 	}
@@ -1242,7 +1264,7 @@ func (a *Adapter) seqForEffectLocked(msgID, effectKey string, now time.Time) (se
 		}
 	}
 	entry.effects[effectKey] = entry.seq
-	entry.expires = now.Add(a.seqTTLOrDefault())
+	entry.expires = expires
 	return entry.seq, true
 }
 
@@ -1340,7 +1362,7 @@ func (a *Adapter) marshalPassiveReply(e effect.Effect, params map[string]any, me
 	)
 	if t.msgID != "" {
 		identity = passiveSeqIdentity(e)
-		seq, created = a.seqForEffectLocked(t.msgID, identity, now)
+		seq, created = a.seqForEffectLocked(t.msgID, identity, now, t.expires)
 		params["msg_id"] = t.msgID
 		params["msg_seq"] = seq
 	} else if t.eventID != "" {
@@ -2119,6 +2141,8 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		// 因此不能按模式声明可分片；真正实现分片前必须报告不可分片。
 		Shardable: false,
 		Buttons:   true,
-		Passive:   transport.PassiveLimits{MaxAge: passiveTTL},
+		// #824：QQ 单聊/群聊被动窗口为 60 分钟（频道/私信仍为 5 分钟），
+		// 能力字段报告平台最大窗口；场景差异见 conformance Unverified 说明。
+		Passive: transport.PassiveLimits{MaxAge: groupC2CPassiveTTL},
 	}
 }
