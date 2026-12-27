@@ -145,6 +145,11 @@ type Adapter struct {
 	token       string
 	tokenExpiry time.Time
 	tokenFetch  *tokenFetch
+
+	// ackMu 保护互动事件 ACK 的去重缓存与并发请求合并（#828）。
+	ackMu             sync.Mutex
+	ackedInteractions map[string]time.Time
+	ackPending        map[string]chan struct{}
 }
 
 // tokenFetch 表示一次进行中的 access_token 请求；并发调用者共享同一结果，
@@ -2258,5 +2263,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		// #824：QQ 单聊/群聊被动窗口为 60 分钟（频道/私信仍为 5 分钟），
 		// 能力字段报告平台最大窗口；场景差异见 conformance Unverified 说明。
 		Passive: transport.PassiveLimits{MaxAge: groupC2CPassiveTTL},
+		// #828：QQ 消息按钮/快捷菜单互动事件需在 3 秒内 PUT /interactions/{id}。
+		AckDeadline: 3 * time.Second,
 	}
 }
