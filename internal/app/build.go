@@ -503,6 +503,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg *Config, ac AccountConfig,
 	}
 	if deps.Admin != nil {
 		handle = NewAccountAdmin(account, deps.Registry, host, fsmMgr, sched)
+		handle.Engine = eng
 		if opts.Managed {
 			// #736：standby Prepared 但未 active/未持有 lease 的账号不暴露为可操作。
 			handle.SetActivePredicate(rt.Active)

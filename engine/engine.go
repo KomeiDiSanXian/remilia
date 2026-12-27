@@ -64,6 +64,9 @@ type engineState struct {
 	middlewares []namedMiddleware
 	authorizer  Authorizer
 	errs        []error
+	// globalBlock 为 true 时一次事件最多执行首个命中的 matcher（含拒绝路径），
+	// 等价于给每个 matcher 临时加上 Block 语义；运行期可通过 SetGlobalBlock 切换。
+	globalBlock bool
 	// interactions 是插件注册的交互回调服务（#235）。
 	interactions InteractionService
 
@@ -134,6 +137,7 @@ func (s *engineState) fork() *engineState {
 		clock:        s.clock,
 		primitives:   s.primitives,
 		interactions: s.interactions,
+		globalBlock:  s.globalBlock,
 	}
 }
 
@@ -769,6 +773,156 @@ func (e *Engine) GroupDisabled(group string) bool {
 	return off
 }
 
+// GlobalBlock 报告全局“单 matcher/Block”模式是否开启。
+func (e *Engine) GlobalBlock() bool {
+	if e == nil || e.engineCore == nil {
+		return false
+	}
+	return e.state.Load().(*engineState).globalBlock
+}
+
+// SetGlobalBlock 开启或关闭全局“单 matcher/Block”模式（#713）。
+//
+// 开启后每次事件在首个命中 matcher 的允许或拒绝路径执行后停止后续路由，
+// 等价于所有 matcher 都带 Block；关闭后恢复各 matcher 自身的 Block 语义。
+// 该状态是运行期本地状态，重新创建 Engine/重启账号后恢复为关闭。
+func (e *Engine) SetGlobalBlock(block bool) *Engine {
+	if e == nil || e.engineCore == nil {
+		return e
+	}
+	e.write.Lock()
+	defer e.write.Unlock()
+	cur := e.state.Load().(*engineState)
+	if cur.globalBlock == block {
+		return e
+	}
+	next := cur.fork()
+	next.globalBlock = block
+	e.state.Store(next)
+	return e
+}
+
+// MatcherStats 是 Engine 的 matcher 统计快照（#713）。
+type MatcherStats struct {
+	// Total 是当前已注册且未删除/未过期的全部 matcher 数（含停用分组）。
+	Total int `json:"total"`
+	// Active 是当前会参与路由的 matcher 数（排除停用分组与已过期项）。
+	Active int `json:"active"`
+	// Global 是未绑定分组的 matcher 数；Grouped 是绑定非空分组的 matcher 数。
+	Global  int `json:"global"`
+	Grouped int `json:"grouped"`
+	// Groups 是不同非空分组名数量（含仅存在于停用集合中的分组）。
+	Groups int `json:"groups"`
+	// Temp 是 Once/TTL matcher 数；Once/TTL 为各自数量。
+	Temp int `json:"temp"`
+	Once int `json:"once"`
+	TTL  int `json:"ttl"`
+	// Block 是启用 Block 的 matcher 数。
+	Block int `json:"block"`
+	// DisabledGroups 是当前已停用的分组数量。
+	DisabledGroups int  `json:"disabled_groups"`
+	GlobalBlock    bool `json:"global_block"`
+}
+
+// MatcherGroupInfo 描述一个 matcher 分组的注册与启停状态。
+type MatcherGroupInfo struct {
+	Name     string `json:"name"`
+	Matchers int    `json:"matchers"`
+	Temp     int    `json:"temp"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// MatcherStats 返回当前 matcher 路由状态的确定性快照（#713）。
+func (e *Engine) MatcherStats() MatcherStats {
+	if e == nil || e.engineCore == nil {
+		return MatcherStats{}
+	}
+	state := e.state.Load().(*engineState)
+	now := state.now()
+	stats := MatcherStats{
+		DisabledGroups: len(state.disabled),
+		GlobalBlock:    state.globalBlock,
+	}
+	groupNames := make(map[string]struct{}, len(state.disabled))
+	for name := range state.disabled {
+		groupNames[name] = struct{}{}
+	}
+	for _, m := range state.matchers {
+		if !matcherLive(m, state, now) {
+			continue
+		}
+		stats.Total++
+		_, disabled := state.disabled[m.group]
+		if !disabled {
+			stats.Active++
+		}
+		if m.group == "" {
+			stats.Global++
+		} else {
+			stats.Grouped++
+			groupNames[m.group] = struct{}{}
+		}
+		if m.isTemp() {
+			stats.Temp++
+		}
+		if m.once {
+			stats.Once++
+		}
+		if m.ttl > 0 {
+			stats.TTL++
+		}
+		if m.block {
+			stats.Block++
+		}
+	}
+	stats.Groups = len(groupNames)
+	return stats
+}
+
+// MatcherGroups 返回按名称排序的分组快照（含已停用/空分组，Enabled 反映状态）。
+func (e *Engine) MatcherGroups() []MatcherGroupInfo {
+	if e == nil || e.engineCore == nil {
+		return []MatcherGroupInfo{}
+	}
+	state := e.state.Load().(*engineState)
+	now := state.now()
+	byName := make(map[string]*MatcherGroupInfo, len(state.disabled))
+	for name := range state.disabled {
+		byName[name] = &MatcherGroupInfo{Name: name, Enabled: false}
+	}
+	for _, m := range state.matchers {
+		if m.group == "" || !matcherLive(m, state, now) {
+			continue
+		}
+		entry := byName[m.group]
+		if entry == nil {
+			entry = &MatcherGroupInfo{Name: m.group, Enabled: true}
+			byName[m.group] = entry
+		}
+		entry.Matchers++
+		if m.isTemp() {
+			entry.Temp++
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]MatcherGroupInfo, 0, len(names))
+	for _, name := range names {
+		out = append(out, *byName[name])
+	}
+	return out
+}
+
+func matcherLive(m *Matcher, state *engineState, now time.Time) bool {
+	if m == nil || m.handler == nil || m.removed.Load() {
+		return false
+	}
+	return !(m.isTemp() && m.expired(now))
+}
+
 func (e *Engine) setGroupDisabled(group string, disabled bool) error {
 	if group == "" {
 		return ErrGroupNameEmpty
@@ -1102,7 +1256,7 @@ func (e *Engine) dispatchLazyCandidates(ctx context.Context, ev event.Event, sta
 						e.detach(m)
 					}
 				}
-				if m.block {
+				if m.block || state.globalBlock {
 					break
 				}
 				continue
@@ -1130,7 +1284,7 @@ func (e *Engine) dispatchLazyCandidates(ctx context.Context, ev event.Event, sta
 		if hasTemps && m.once && m.used.Load() {
 			e.detach(m)
 		}
-		if m.block {
+		if m.block || state.globalBlock {
 			break
 		}
 	}
@@ -1201,7 +1355,7 @@ func (e *Engine) dispatchCandidates(ctx context.Context, ev event.Event, state *
 				}
 				// #307：拒绝路径与允许路径保持一致，Block 的 matcher 在拒绝处理
 				// 结束后停止路由，避免躲过权限检查的 fallback 或重复拒绝回复。
-				if m.block {
+				if m.block || state.globalBlock {
 					break
 				}
 				continue
@@ -1230,7 +1384,7 @@ func (e *Engine) dispatchCandidates(ctx context.Context, ev event.Event, state *
 		if hasTemps && m.once && m.used.Load() {
 			e.detach(m)
 		}
-		if m.block {
+		if m.block || state.globalBlock {
 			break
 		}
 	}
@@ -1286,6 +1440,7 @@ type CommandInfo struct {
 	Arguments   []command.Argument   `json:"arguments,omitempty"`
 	Examples    []string             `json:"examples,omitempty"`
 	MatcherID   string               `json:"matcher_id"`
+	Group       string               `json:"group,omitempty"`
 }
 
 // Commands 返回已注册命令的元数据快照（按 category/name 排序）。
@@ -1321,6 +1476,7 @@ func (e *Engine) Commands() []CommandInfo {
 				Arguments:   cloneArguments(m.def.Arguments),
 				Examples:    append([]string(nil), m.def.Examples...),
 				MatcherID:   m.id,
+				Group:       m.group,
 			})
 		case m.command != "":
 			out = append(out, CommandInfo{
@@ -1329,6 +1485,7 @@ func (e *Engine) Commands() []CommandInfo {
 				Usage:       "/" + m.command,
 				Permissions: append([]string(nil), m.perms...),
 				MatcherID:   m.id,
+				Group:       m.group,
 			})
 		}
 	}

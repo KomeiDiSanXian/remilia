@@ -42,7 +42,7 @@
 |---|---|---|
 | 运行时/HA | spool/lease/outbox/DLQ/ChatRunner/drain/placement/admin/metrics/接管 | ✅ 达成并超过 v1 |
 | 传输 | 8 平台；QQ Markdown/ARK/素材库/频道回应、OneBot forward/群文件/OCR、Milky/Satori 高级 API、WeChat 流式与流式模型、交互 ACK | ✅ 主体与多数高级特性；两代都缺项见 §2 |
-| Engine/命令 | 定义/别名/类型化参数与校验/flag/子命令/help/priority/Block/per-matcher middleware/OnDenied/临时 matcher/分组启停 | ✅ 对齐 |
+| Engine/命令 | 定义/别名/类型化参数与校验/flag/子命令/help/priority/Block/per-matcher middleware/OnDenied/临时 matcher/分组启停；账号级 engine 控制 API（commands/matchers/groups/global Block，#713） | ✅ 对齐 |
 | 权限 | 统一 Authorizer；owner/admin/trusted/自定义角色/等级/grants/群角色/角色邀请码；群主/管理员仅 `chat-admin` | ✅ 对齐（无外部 Provider） |
 | ACL | disabled/blacklist/whitelist 三种用户模式 + 会话黑白名单 + 备注/统计/清空 + v1 导入 | ✅ 对齐 |
 | State | memory/file/sqlite/redis + Scoped + TTL/CAS + file `max_entries` | ✅ 对齐 |
@@ -55,7 +55,7 @@
 | 审计 | auditlog SQLite/JSONL、结构化查询/导出/保留、管理动作审计 | ✅ 对齐 |
 | moderation / welcome / ratelimit / 规则命令 | 警告/清理/kick --ban；欢迎/告别/global/会话覆盖；`/rl`；`/cmd`、`/auto` 变量/模式/冷却/持久化 | ✅ 对齐 |
 | 可观测/配置 | Prometheus、OTel tracing、受保护 pprof、coredump、`logging.*` 热加载、doctor | ✅ 对齐 |
-| 控制面 | 只读视图 + RBAC（viewer/operator/owner）写端点、持久化配置写入（#452）、幂等、审计、`/api/v1/logs`、headless GUI 决策 | ✅ 对齐；无 GUI |
+| 控制面 | 只读视图 + RBAC（viewer/operator/owner）写端点、账号级 engine 查询/分组与全局 Block 控制（#713）、持久化配置写入（#452）、幂等、审计、`/api/v1/logs`、headless GUI 决策 | ✅ 对齐；无 GUI |
 | AI/MCP/KB | `ai` 框架包 + `builtin/ai`：OpenAI 兼容/echo、工具权限、MCP HTTP、state/filestore 关键词 KB、opt-in 历史、流式 | ✅ 新最小路径；v1 高级功能部分缺口 |
 | 数据迁移 | permission/ACL/welcome/customcommands/autoresponder/messagelog + KB JSON Import | ✅ 单账号可迁移 |
 | 发布/部署 | GoReleaser/Docker/systemd/版本双线/runbook；当前尚无 v2 正式 tag | ✅ 流水线就绪 |

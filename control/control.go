@@ -72,6 +72,8 @@ type Config struct {
 	WriteTimeout time.Duration
 	// Plugins 可选；非 nil 时提供插件 reload/enable/disable 写端点。
 	Plugins func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error)
+	// Engine 可选；非 nil 时提供账号级 engine 查询、matcher 分组启停与全局 Block 控制端点（#713）。
+	Engine EngineControl
 	// FSMCancel 可选；非 nil 时提供 FSM 会话取消端点。
 	FSMCancel func(context.Context, FSMRef) error
 	// JobAction 可选；非 nil 时提供任务 run/cancel 端点。
@@ -351,6 +353,17 @@ func New(cfg Config) (*Server, error) {
 		mux.HandleFunc("POST /api/v1/plugins/{name}/reload", s.pluginHandler(PluginReload))
 		mux.HandleFunc("POST /api/v1/plugins/{name}/enable", s.pluginHandler(PluginEnable))
 		mux.HandleFunc("POST /api/v1/plugins/{name}/disable", s.pluginHandler(PluginDisable))
+	}
+	if cfg.Engine != nil {
+		// #713：engine 控制/introspection 端点按账号定位，避免多账号节点上
+		// "the engine" 指代含糊；读取需要 viewer+，写操作走 operator+ 审计/幂等路径。
+		mux.HandleFunc("GET /api/v1/accounts/{tenant}/{platform}/{account}/engine/commands", s.handleEngineCommands)
+		mux.HandleFunc("GET /api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers", s.handleEngineMatchers)
+		mux.HandleFunc("GET /api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/groups", s.handleEngineGroups)
+		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/groups/{name}/enable", s.engineGroupHandler(true))
+		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/groups/{name}/disable", s.engineGroupHandler(false))
+		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/global/enable", s.engineGlobalHandler(true))
+		mux.HandleFunc("POST /api/v1/accounts/{tenant}/{platform}/{account}/engine/matchers/global/disable", s.engineGlobalHandler(false))
 	}
 	if cfg.FSMCancel != nil {
 		// 账号 key 用三个 path value，避免代理重新解码 %2F（与 drain 一致）。
