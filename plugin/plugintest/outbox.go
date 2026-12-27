@@ -67,12 +67,7 @@ func (o *Outbox) Texts() []string {
 
 // HasMessage 报告是否捕获到文本恰好等于 text 的效果。
 func (o *Outbox) HasMessage(text string) bool {
-	for _, got := range o.Texts() {
-		if got == text {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(o.Texts(), text)
 }
 
 // HasMessageContaining 报告是否捕获到文本包含 substr 的效果。

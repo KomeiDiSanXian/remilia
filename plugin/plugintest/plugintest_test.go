@@ -73,8 +73,8 @@ func (f *fakeTB) runCleanups() {
 	f.mu.Lock()
 	cleanups := append([]func(){}, f.cleanups...)
 	f.mu.Unlock()
-	for i := len(cleanups) - 1; i >= 0; i-- {
-		cleanups[i]()
+	for _, cleanup := range slices.Backward(cleanups) {
+		cleanup()
 	}
 }
 
@@ -1259,7 +1259,7 @@ func TestRepeatedCreateCloseLeavesNoGoroutineGrowth(t *testing.T) {
 	_ = newEnv()
 	runtime.Gosched()
 	baseline := runtime.NumGoroutine()
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		_ = newEnv()
 	}
 	runtime.Gosched()
@@ -1588,18 +1588,16 @@ func TestConcurrentEmitAndOutboxReadsAreRaceClean(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			if err := env.SendMessage(fmt.Sprintf("msg-%02d", i)); err != nil {
 				errs <- err
 				return
 			}
 			_ = env.Outbox().Texts()
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -1613,7 +1611,7 @@ func TestConcurrentEmitAndOutboxReadsAreRaceClean(t *testing.T) {
 	}
 	slices.Sort(texts)
 	want := make([]string, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		want[i] = fmt.Sprintf("echo:msg-%02d", i)
 	}
 	slices.Sort(want)
