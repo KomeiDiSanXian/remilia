@@ -672,12 +672,18 @@ func (a *Adapter) classify(env envelope) (chatID, native, kind string, err error
 	switch env.T {
 	case "C2C_MESSAGE_CREATE":
 		chatID = firstNonEmpty(d.Author.UserOpenID, d.Author.ID, d.UserOpenID, d.OpenID)
-	case "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MEMBER_ADD", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST", "GROUP_MSG_REJECT":
+	case "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MEMBER_ADD", "GROUP_MEMBER_REMOVE", "GROUP_MEMBER_ROLE_CHANGE", "GROUP_JOIN_REQUEST", "GROUP_MSG_REJECT", "GROUP_MSG_RECEIVE", "GROUP_BOT_PROACTIVE_MSG_CHANGE", "GROUP_BOT_RECV_SCOPE_CHANGE", "GROUP_BOT_PERMISSION_CHANGE":
 		chatID = d.GroupOpenID
+	case "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE":
+		chatID = d.ID
+	case "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE":
+		chatID = firstNonEmpty(d.ID, d.ChannelID)
+	case "MESSAGE_AUDIT_PASS", "MESSAGE_AUDIT_REJECT":
+		chatID = d.ChannelID
 	case "AT_MESSAGE_CREATE", "MESSAGE_CREATE", "DIRECT_MESSAGE_CREATE", "MESSAGE_DELETE", "PUBLIC_MESSAGE_DELETE", "DIRECT_MESSAGE_DELETE", "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE", "INTERACTION_CREATE":
 		// 互动事件把 user_openid 放在顶层，没有 author（#216）。
 		chatID = firstNonEmpty(d.ChannelID, d.GroupOpenID, d.UserOpenID, d.OpenID, d.Author.UserOpenID)
-	case "FRIEND_ADD", "FRIEND_DEL", "C2C_MSG_REJECT":
+	case "FRIEND_ADD", "FRIEND_DEL", "C2C_MSG_REJECT", "C2C_MSG_RECEIVE":
 		// 好友/单聊权限事件只有顶层 openid（#266）。
 		chatID = firstNonEmpty(d.OpenID, d.Author.UserOpenID, d.Author.ID, d.UserOpenID)
 	default:
@@ -697,9 +703,14 @@ func qqPayloadDigest(payload []byte) string {
 }
 
 type inboundAttachment struct {
-	ContentType string `json:"content_type"`
-	URL         string `json:"url"`
-	Filename    string `json:"filename"`
+	ContentType  string `json:"content_type"`
+	URL          string `json:"url"`
+	Filename     string `json:"filename"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	Size         int64  `json:"size"`
+	VoiceWAVURL  string `json:"voice_wav_url"`
+	ASRReferText string `json:"asr_refer_text"`
 }
 
 // msgElement 是 msg_elements 中的单条消息元素（#202）。
@@ -750,24 +761,53 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		GroupMemberOpenID string           `json:"group_member_openid"`
 		UserOpenID        string           `json:"user_openid"`
 		MemberOpenID      string           `json:"member_openid"`
+		MemberRole        string           `json:"member_role"`
 		OpMemberOpenID    string           `json:"op_member_openid"`
 		OpenID            string           `json:"openid"`
 		UserID            string           `json:"user_id"`
 		MessageID         string           `json:"message_id"`
+		AuditID           string           `json:"audit_id"`
 		EmojiID           string           `json:"emoji_id"`
 		EmojiName         string           `json:"emoji_name"`
-		EmojiType         int              `json:"type"`
-		ChannelID         string           `json:"channel_id"`
-		GuildID           string           `json:"guild_id"`
-		ChatType          int              `json:"chat_type"`
-		MessageScene      messageScene     `json:"message_scene"`
-		Author            struct {
+		Type              int              `json:"type"`
+		Emoji             struct {
+			ID   string `json:"id"`
+			Type int    `json:"type"`
+		} `json:"emoji"`
+		Target struct {
+			ID   string `json:"id"`
+			Type int    `json:"type"`
+		} `json:"target"`
+		ChannelID        string       `json:"channel_id"`
+		GuildID          string       `json:"guild_id"`
+		ChatType         int          `json:"chat_type"`
+		UnionGroupOpenID string       `json:"union_group_openid"`
+		UnionOpenID      string       `json:"union_openid"`
+		Username         string       `json:"username"`
+		Name             string       `json:"name"`
+		OwnerID          string       `json:"owner_id"`
+		OpUserID         string       `json:"op_user_id"`
+		ApplyAt          string       `json:"apply_at"`
+		MessageScene     messageScene `json:"message_scene"`
+		Mentions         []struct {
+			ID             string `json:"id"`
+			Username       string `json:"username"`
+			Bot            bool   `json:"bot"`
+			MemberOpenID   string `json:"member_openid"`
+			MemberRole     string `json:"member_role"`
+			MemberNickname string `json:"member_nickname"`
+			IsYou          bool   `json:"is_you"`
+			Scope          string `json:"scope"`
+		} `json:"mentions"`
+		Author struct {
 			ID             string `json:"id"`
 			UserOpenID     string `json:"user_openid"`
 			MemberOpenID   string `json:"member_openid"`
+			UnionOpenID    string `json:"union_openid"`
 			Username       string `json:"username"`
 			MemberNickname string `json:"member_nickname"`
 			MemberRole     string `json:"member_role"`
+			Avatar         string `json:"avatar"`
 			Bot            bool   `json:"bot"`
 		} `json:"author"`
 		Attachments []inboundAttachment `json:"attachments"`
@@ -795,9 +835,12 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		data.Author.MemberOpenID, data.Author.UserOpenID, data.Author.ID,
 		data.MemberOpenID, data.OpMemberOpenID, data.OpenID, data.UserOpenID, data.GroupMemberOpenID,
 	)
-	ev.Sender.DisplayName = firstNonEmpty(data.Author.MemberNickname, data.Author.Username)
+	ev.Sender.DisplayName = firstNonEmpty(data.Author.MemberNickname, data.Author.Username, data.Username)
+	ev.Sender.AvatarURL = data.Author.Avatar
+	ev.Sender.UnionID = firstNonEmpty(data.Author.UnionOpenID, data.UnionOpenID)
 	ev.Sender.IsBot = data.Author.Bot
-	ev.Sender.GroupRole = groupRole(data.Author.MemberRole)
+	ev.Sender.GroupRole = groupRole(firstNonEmpty(data.Author.MemberRole, data.MemberRole))
+	ev.Chat.UnionID = data.UnionGroupOpenID
 	// #215：消息事件 timestamp 是 RFC3339 字符串，非消息事件是 Unix 整数
 	// （秒/毫秒），统一由 parseQQTimestamp 兼容，解析失败时保留当前时间。
 	if ts, ok := parseQQTimestamp(data.Timestamp); ok {
@@ -827,14 +870,23 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Chat.ID = data.ChannelID
 	case "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE":
 		// #369：保留回应方向与表情/消息标识，KindReaction 保持不变。
+		// #827：官方事件使用 emoji:{id,type} / target:{id,type} 嵌套结构，
+		// 同时兼容旧扁平 emoji_id/emoji_name/type/message_id 形态。
 		ev.Kind = event.KindReaction
 		ev.ReactionRemove = eventType == "MESSAGE_REACTION_REMOVE"
 		ev.Chat.ID = data.ChannelID
-		ev.NativeID = firstNonEmpty(data.MessageID, data.ID, ev.NativeID)
+		ev.Chat.ParentID = data.GuildID
+		messageID := firstNonEmpty(data.Target.ID, data.MessageID, data.ID)
+		ev.NativeID = firstNonEmpty(messageID, ev.NativeID)
 		ev.Sender.ID = firstNonEmpty(data.UserID, ev.Sender.ID)
-		if data.EmojiType == 1 && data.EmojiID != "" {
-			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFace, FaceID: data.EmojiID})
-		} else if emoji := firstNonEmpty(data.EmojiName, data.EmojiID); emoji != "" {
+		emojiID := firstNonEmpty(data.Emoji.ID, data.EmojiID)
+		emojiType := data.Emoji.Type
+		if emojiType == 0 {
+			emojiType = data.Type
+		}
+		if emojiType == 1 && emojiID != "" {
+			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentFace, FaceID: emojiID})
+		} else if emoji := firstNonEmpty(data.EmojiName, emojiID); emoji != "" {
 			ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentText, Text: emoji})
 		}
 	case "GROUP_ADD_ROBOT":
@@ -857,6 +909,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Kind = event.KindRequest
 		ev.Chat.ID = data.GroupOpenID
 		ev.Chat.IsGroup = true
+		if data.ApplyAt != "" {
+			if ts, err := time.Parse(time.RFC3339, data.ApplyAt); err == nil {
+				ev.OccurredAt = ts
+			}
+		}
 	case "FRIEND_ADD":
 		ev.Kind = event.KindFriendAdded
 		// #266：好友事件没有 author，会话就是顶层 openid（单聊）。
@@ -889,16 +946,40 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 				},
 			})
 		}
-	case "C2C_MSG_REJECT", "GROUP_MSG_REJECT":
+	case "C2C_MSG_REJECT", "C2C_MSG_RECEIVE":
 		ev.Kind = event.KindMsgPermission
-		// #266：消息权限变更同样要落到真实会话，避免合成 qq/<type>。
-		if data.GroupOpenID != "" || eventType == "GROUP_MSG_REJECT" {
-			ev.Chat.ID = data.GroupOpenID
-			ev.Chat.IsGroup = true
-		} else {
-			ev.Chat.ID = firstNonEmpty(data.OpenID, data.UserOpenID, data.Author.UserOpenID, data.Author.ID)
+		ev.Chat.ID = firstNonEmpty(data.OpenID, data.UserOpenID, data.Author.UserOpenID, data.Author.ID)
+		if ev.Chat.ID != "" {
 			ev.Chat.IsDM = true
 		}
+	case "GROUP_MSG_REJECT", "GROUP_MSG_RECEIVE", "GROUP_BOT_PROACTIVE_MSG_CHANGE", "GROUP_BOT_RECV_SCOPE_CHANGE", "GROUP_BOT_PERMISSION_CHANGE":
+		ev.Kind = event.KindMsgPermission
+		ev.Chat.ID = data.GroupOpenID
+		if ev.Chat.ID != "" {
+			ev.Chat.IsGroup = true
+		}
+	case "GROUP_MEMBER_ROLE_CHANGE":
+		ev.Kind = event.KindMemberUpdate
+		ev.Chat.ID = data.GroupOpenID
+		ev.Chat.IsGroup = true
+		ev.Sender.ID = firstNonEmpty(data.MemberOpenID, ev.Sender.ID)
+		ev.Sender.GroupRole = groupRole(firstNonEmpty(data.MemberRole, data.Author.MemberRole))
+	case "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE":
+		ev.Kind = event.KindGuildChange
+		ev.Chat.ID = data.ID
+		ev.Chat.Name = data.Name
+		ev.Sender.ID = firstNonEmpty(data.OpUserID, data.OwnerID, ev.Sender.ID)
+	case "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE":
+		ev.Kind = event.KindChannelChange
+		ev.Chat.ID = data.ID
+		ev.Chat.ParentID = data.GuildID
+		ev.Chat.Name = data.Name
+		ev.Sender.ID = firstNonEmpty(data.OpUserID, data.OwnerID, ev.Sender.ID)
+	case "MESSAGE_AUDIT_PASS", "MESSAGE_AUDIT_REJECT":
+		ev.Kind = event.KindMessageAudit
+		ev.Chat.ID = data.ChannelID
+		ev.Chat.ParentID = data.GuildID
+		ev.NativeID = firstNonEmpty(data.MessageID, data.AuditID, ev.NativeID)
 	case "SUBSCRIBE_MESSAGE_STATUS":
 		ev.Kind = event.KindNotice
 	default:
@@ -930,24 +1011,75 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			}
 			seenMedia[att.URL] = true
 		}
-		segType := event.SegmentFile
-		if strings.HasPrefix(att.ContentType, "image/") {
-			segType = event.SegmentImage
+		ct := strings.ToLower(strings.TrimSpace(att.ContentType))
+		seg := event.Segment{URL: att.URL, Name: att.Filename, MIME: att.ContentType, Size: att.Size}
+		switch {
+		case strings.HasPrefix(ct, "image/"):
+			seg.Type = event.SegmentImage
+		case ct == "voice" || strings.HasPrefix(ct, "audio/"):
+			seg.Type = event.SegmentAudio
+			if att.VoiceWAVURL != "" || att.ASRReferText != "" {
+				seg.Extra = map[string]jsonx.RawMessage{}
+				if att.VoiceWAVURL != "" {
+					seg.Extra["voice_wav_url"] = jsonx.RawMessage(strconv.Quote(att.VoiceWAVURL))
+				}
+				if att.ASRReferText != "" {
+					seg.Extra["asr_refer_text"] = jsonx.RawMessage(strconv.Quote(att.ASRReferText))
+				}
+			}
+		case strings.HasPrefix(ct, "video/"):
+			seg.Type = event.SegmentVideo
+		default:
+			seg.Type = event.SegmentFile
 		}
-		ev.Segments = append(ev.Segments, event.Segment{Type: segType, URL: att.URL, Name: att.Filename})
+		ev.Segments = append(ev.Segments, seg)
 	}
-	// #268：QQ 不单独下发 mention 列表，@ 目标只存在于正文 <@!openid> 中。
-	// 先解析成 mention 段并填充 Caps，再拼正文，避免把目标身份从文本里
-	// 不可恢复地剥掉（旧 stripMentions 的做法）。
+	// #268/#827：官方群消息同时下发 mentions 数组（含 is_you/scope=all/
+	// member_role 等），正文也含 <@member_openid>/<@all>；优先使用 mentions
+	// 数组，旧 payload 无数组时回退正文解析。
 	mentions := parseQQMentions(content)
+	mentionAll := false
+	for _, m := range mentions {
+		if m.userID == "all" {
+			mentionAll = true
+		}
+	}
 	if isMessageKind(ev.Kind) {
 		ev.Caps.MentionAware = true
-		// @机器人事件（群/频道）本身就以机器人为触发对象；QQ 不下发机器人
-		// 自身 openid，因此把首个 mention 视为机器人自身，其余为普通成员。
+		// @机器人事件（群/频道）本身就以机器人为触发对象；GROUP_MESSAGE_CREATE
+		// 全量模式通过 mentions[].is_you 判断是否 @ 了机器人。
 		ev.Caps.DirectedAtBot = eventType == "GROUP_AT_MESSAGE_CREATE" || eventType == "AT_MESSAGE_CREATE"
-		if len(mentions) > 0 {
+		if len(data.Mentions) > 0 {
+			ev.Caps.Mentions = make([]event.User, 0, len(data.Mentions))
+			for _, m := range data.Mentions {
+				if m.Scope == "all" {
+					mentionAll = true
+				}
+				id := firstNonEmpty(m.MemberOpenID, m.ID)
+				if id == "" && m.Scope == "all" {
+					id = "all"
+				}
+				if id == "" {
+					continue
+				}
+				user := event.User{
+					ID:          id,
+					DisplayName: firstNonEmpty(m.MemberNickname, m.Username),
+					IsBot:       m.Bot,
+					GroupRole:   groupRole(m.MemberRole),
+				}
+				if m.IsYou && m.Scope != "all" {
+					user.IsSelf = true
+					ev.Caps.DirectedAtBot = true
+				}
+				ev.Caps.Mentions = append(ev.Caps.Mentions, user)
+			}
+		} else if len(mentions) > 0 {
 			ev.Caps.Mentions = make([]event.User, 0, len(mentions))
 			for i, m := range mentions {
+				if m.userID == "all" {
+					continue
+				}
 				ev.Caps.Mentions = append(ev.Caps.Mentions, event.User{
 					ID:     m.userID,
 					IsSelf: ev.Caps.DirectedAtBot && i == 0,
@@ -957,6 +1089,9 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	}
 	if contentSegs := qqContentSegments(content, mentions); len(contentSegs) > 0 {
 		ev.Segments = append(contentSegs, ev.Segments...)
+	}
+	if mentionAll && !hasMentionAllSegment(ev.Segments) {
+		ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMentionAll})
 	}
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "qq/" + eventType
@@ -2171,7 +2306,11 @@ func textOf(segs []event.Segment) string {
 		case event.SegmentText:
 			b.WriteString(s.Text)
 		case event.SegmentMention:
-			b.WriteString("<@!" + s.UserID + ">")
+			// 文档 text-chain：#827 使用 <qqbot-at-user id="" /> 新格式
+			// （旧 <@userid> 即将弃用）。
+			b.WriteString(`<qqbot-at-user id="` + s.UserID + `" />`)
+		case event.SegmentMentionAll:
+			b.WriteString("<qqbot-at-everyone />")
 		}
 	}
 	return strings.TrimSpace(b.String())
@@ -2218,7 +2357,7 @@ func parseQQMentions(content string) []qqMentionToken {
 	return out
 }
 
-// qqContentSegments 按 mention 位置把正文切成 text/mention 段（#268）。
+// qqContentSegments 按 mention 位置把正文切成 text/mention/mention_all 段（#268/#827）。
 //
 // 首段只裁掉左侧空白、末段只裁掉右侧空白，段内空格原样保留，
 // 这样 event.Content 拼接后仍与 stripMentions 的结果一致，命令解析不受影响。
@@ -2239,7 +2378,11 @@ func qqContentSegments(content string, mentions []qqMentionToken) []event.Segmen
 		if text != "" {
 			segs = append(segs, event.Segment{Type: event.SegmentText, Text: text})
 		}
-		segs = append(segs, event.Segment{Type: event.SegmentMention, UserID: m.userID})
+		if m.userID == "all" {
+			segs = append(segs, event.Segment{Type: event.SegmentMentionAll})
+		} else {
+			segs = append(segs, event.Segment{Type: event.SegmentMention, UserID: m.userID})
+		}
 		last = m.end
 	}
 	if text := strings.TrimRightFunc(content[last:], unicode.IsSpace); text != "" {
@@ -2260,6 +2403,15 @@ func qqContentSegments(content string, mentions []qqMentionToken) []event.Segmen
 		}
 	}
 	return segs
+}
+
+func hasMentionAllSegment(segs []event.Segment) bool {
+	for _, seg := range segs {
+		if seg.Type == event.SegmentMentionAll {
+			return true
+		}
+	}
+	return false
 }
 
 func groupRole(s string) event.GroupRole {
