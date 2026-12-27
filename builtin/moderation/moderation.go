@@ -184,10 +184,10 @@ func setup(pctx *plugin.Context) (any, error) {
 		maxMute:     maxMute,
 		rings:       make(map[string]*chatRing),
 	}
-	if resolver, ok := pctx.Services["identity"].(identity.Resolver); ok {
+	if resolver, ok := plugin.OptionalService[identity.Resolver](pctx, "identity"); ok {
 		p.resolver = resolver
 	}
-	if manager, ok := pctx.Services["identity"].(identity.Manager); ok && manager != nil && manager.Enabled() && pctx.Account != nil {
+	if manager, ok := plugin.OptionalService[identity.Manager](pctx, "identity"); ok && manager.Enabled() && pctx.Account != nil {
 		p.subjectStore, _ = manager.SharedStore(pctx.Account.Tenant)
 	}
 	p.register()

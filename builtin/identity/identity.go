@@ -72,7 +72,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if cfg.CodeTTL > 0 {
 		p.ttl = cfg.CodeTTL
 	}
-	manager, _ := pctx.Services["identity"].(coreidentity.Manager)
+	manager, _ := plugin.OptionalService[coreidentity.Manager](pctx, "identity")
 	if manager == nil || !manager.Enabled() || coreidentity.ValidateTenant(p.account.Tenant) != nil {
 		// identity.enabled=false：/link 不注册，保持账号级默认行为。
 		return p, nil

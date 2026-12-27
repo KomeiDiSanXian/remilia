@@ -500,10 +500,7 @@ func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]a
 }
 
 func identityResolver(pctx *plugin.Context) identity.Resolver {
-	if pctx == nil {
-		return nil
-	}
-	resolver, _ := pctx.Services["identity"].(identity.Resolver)
+	resolver, _ := plugin.OptionalService[identity.Resolver](pctx, "identity")
 	return resolver
 }
 
@@ -512,8 +509,8 @@ func identitySubjectStore(pctx *plugin.Context) state.Store {
 	if pctx == nil || pctx.Account == nil {
 		return nil
 	}
-	manager, ok := pctx.Services["identity"].(identity.Manager)
-	if !ok || manager == nil || !manager.Enabled() {
+	manager, ok := plugin.OptionalService[identity.Manager](pctx, "identity")
+	if !ok || !manager.Enabled() {
 		return nil
 	}
 	store, _ := manager.SharedStore(pctx.Account.Tenant)

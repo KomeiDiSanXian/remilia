@@ -108,6 +108,8 @@ func (p *Plugin) handle(ctx context.Context) error {
 
 同 scope 依赖插件会以插件名作为服务键注入，例如依赖 `storage` 后可用 `RequireService[*Storage](pctx, "storage")` 或 `WatchDependency[*Storage](pctx, "storage")` 访问。
 
+内置插件的典型用法可直接参考：`builtin/identity`、`builtin/permission`、`builtin/moderation` 用 `OptionalService` 读取 `identity`；`builtin/jobs` 用 `OptionalService[scheduler.ServiceConfig]` 读取调度器配置；`builtin/ai` 与 `builtin/workflow` 用 `WatchDependency` 跟踪同 scope 的可选依赖（`messagelog`/`ai`），并在依赖缺失、错误类型或 typed nil 时安全降级；`builtin/updater`、`builtin/auditlog`、`builtin/messagelog` 用 `OptionalService[bool]` 检测离线回放。`builtin/about` 的双类型版本格式化等特殊适配仍保留独立辅助函数。
+
 ## 相关
 
 - [v2 插件开发指南](plugin-development.md)

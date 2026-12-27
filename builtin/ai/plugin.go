@@ -231,20 +231,21 @@ func setup(pctx *plugin.Context) (any, error) {
 		activeRuns:      make(map[string]map[string]context.CancelFunc),
 		logWindows:      make(map[string]logWindowState),
 	}
-	if cache, ok := pctx.Services[plugin.ServiceMedia].(*media.Cache); ok && cache != nil && cache.Store != nil {
+	if cache, ok := plugin.OptionalService[*media.Cache](pctx, plugin.ServiceMedia); ok && cache.Store != nil {
 		p.media = cache.Store
-	} else if store, ok := pctx.Services[plugin.ServiceMedia].(media.Store); ok {
+	} else if store, ok := plugin.OptionalService[media.Store](pctx, plugin.ServiceMedia); ok {
 		p.media = store
 	}
-	if hub, ok := pctx.Services[plugin.ServiceAITools].(*coreai.ToolHub); ok {
+	if hub, ok := plugin.OptionalService[*coreai.ToolHub](pctx, plugin.ServiceAITools); ok {
 		p.toolHub = hub
 	}
 	if !cfg.enabled {
 		return p, nil
 	}
-	offline := offlineFromServices(pctx.Services)
-	_, injectedHTTP := pctx.Services[plugin.ServiceHTTPClient]
-	p.streamSupported = platformSupportsStream(pctx.Services["platform"])
+	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
+	_, injectedHTTP := plugin.OptionalService[any](pctx, plugin.ServiceHTTPClient)
+	platform, _ := plugin.OptionalService[any](pctx, "platform")
+	p.streamSupported = platformSupportsStream(platform)
 	provider, err := buildProvider(cfg, pctx)
 	if err != nil {
 		return nil, err
@@ -565,10 +566,17 @@ func (p *Plugin) registerKnowledgeTool(cfg pluginConfig) {
 }
 
 func (p *Plugin) bindHistory(pctx *plugin.Context) {
-	if source, ok := pctx.Services["messagelog"].(historyProvider); ok {
+	if source, ok := plugin.OptionalService[historyProvider](pctx, "messagelog"); ok {
 		p.history = source
 	}
-	// 可选依赖可能被 reload/disable；每次请求重新解析，避免持有过期实例。
+	// 可选依赖可能被 reload/disable；每次请求经 WatchDependency 解析当前可用实例。
+	if handle, err := plugin.WatchDependency[historyProvider](pctx, "messagelog"); err == nil {
+		p.resolveHistory = func() historyProvider {
+			source, _ := handle.Current()
+			return source
+		}
+		return
+	}
 	p.resolveHistory = func() historyProvider {
 		if instance, ok := pctx.ResolveDep("messagelog"); ok {
 			if source, ok := instance.Value.(historyProvider); ok {
@@ -806,11 +814,6 @@ func defUsage(c *engine.Context) string {
 		return def.Usage
 	}
 	return "/ai <提示词>"
-}
-
-func offlineFromServices(services map[string]any) bool {
-	value, _ := services[plugin.ServiceOffline].(bool)
-	return value
 }
 
 func platformSupportsStream(service any) bool {
