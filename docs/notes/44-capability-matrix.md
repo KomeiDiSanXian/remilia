@@ -27,8 +27,8 @@ go test -count=1 -race ./transport/conformance/... # 一致性套件
 | onebot | forward | send, delete, mute, kick | media_upload, media_download, forward, group_files, ocr | 4500 字节 | — | — |
 | onebot | http_post | send, delete, mute, kick | media_upload, media_download, forward, group_files, ocr | 4500 字节 | — | — |
 | onebot | reverse | send, delete, mute, kick | media_upload, media_download, forward, group_files, ocr | 4500 字节 | — | — |
-| qq | webhook | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions | 4000 字节 | 100 MiB | 1h |
-| qq | ws | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions | 4000 字节 | 100 MiB | 1h |
+| qq | webhook | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions, stream | 4000 字节 | 100 MiB | 1h |
+| qq | ws | send, delete, react | media_upload, media_download, buttons, markdown, ark, materials, channel_reactions, stream | 4000 字节 | 100 MiB | 1h |
 | satori | webhook | send, edit, delete, react | media_upload, media_download, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
 | satori | ws | send, edit, delete, react | media_upload, media_download, buttons, guild_roles, proxy_fetch, meta_api, internal_api | 4000 字节 | 30 MiB | — |
 | telegram | polling | send, edit, delete, react | media_upload, media_download, buttons | 4096 字节 | 50 MiB | — |

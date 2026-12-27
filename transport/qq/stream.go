@@ -1,0 +1,170 @@
+package qq
+
+// stream.go 实现 QQ 官方单聊流式消息（#829）。
+//
+// 文档：POST /v2/users/{user_openid}/stream_messages
+//   - 首片不传 stream_msg_id，由服务端响应 id 返回 stream_msg_id；
+//   - 后续分片携带上一片返回的 stream_msg_id 与递增 index；
+//   - effect.Message.Stream 为累计快照语义，因此使用 input_mode=replace；
+//   - input_state=1 生成中，10 生成结束；群聊不支持流式（typed ErrNotSupported）。
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+const (
+	// maxStreamBindings 限制适配器内 stream_msg_id 缓存条目数。
+	maxStreamBindings = 4096
+	// streamBindingTTL 是逻辑流到平台 stream_msg_id 的缓存时间，覆盖最大被动窗口。
+	streamBindingTTL = 60 * time.Minute
+)
+
+type streamBinding struct {
+	id      string
+	expires time.Time
+}
+
+// encodeStream 校验并编码单聊流式分片。被动 msg_id/msg_seq 或 event_id 由
+// Encode 外层的 marshalPassiveReply 统一附加。
+func (a *Adapter) encodeStream(e effect.Effect, params map[string]any, chatID string) (method, path string, err error) {
+	spec := e.Message.Stream
+	if spec == nil {
+		return "", "", errors.New("qq: missing stream spec")
+	}
+	if err := spec.Validate(); err != nil {
+		return "", "", err
+	}
+	if !e.Chat.IsDM || e.Chat.ParentID != "" {
+		return "", "", fmt.Errorf("%w: qq streaming is only supported in C2C chats", transport.ErrNotSupported)
+	}
+	if len(e.Message.Buttons) > 0 {
+		return "", "", fmt.Errorf("%w: qq streaming does not support buttons", transport.ErrNotSupported)
+	}
+	for _, seg := range e.Message.Segments {
+		switch seg.Type {
+		case event.SegmentText, event.SegmentMention, event.SegmentMentionAll:
+			continue
+		default:
+			return "", "", fmt.Errorf("%w: qq streaming does not support %s segments", transport.ErrNotSupported, seg.Type)
+		}
+	}
+	contentType := "text"
+	content := e.Message.Markdown
+	if strings.TrimSpace(content) != "" {
+		contentType = "markdown"
+	} else {
+		content = textOf(e.Message.Segments)
+	}
+	if strings.TrimSpace(content) == "" {
+		return "", "", errors.New("qq: empty stream content")
+	}
+	state := 1
+	if spec.Final {
+		// QQ 文档对流式结束使用 input_state=10（生成结束）；20 用于完成态
+		// 携带自动建议，当前 effect 模型无 suggest_prompt，因此使用 10。
+		state = 10
+	}
+	params["input_mode"] = "replace"
+	params["input_state"] = state
+	params["index"] = spec.Seq
+	params["content_type"] = contentType
+	params["content_raw"] = content
+	params["_stream_id"] = spec.ID
+	return "send_stream", "/v2/users/" + url.PathEscape(chatID) + "/stream_messages", nil
+}
+
+// sendStream 发送一个流式分片，维护逻辑流到平台 stream_msg_id 的绑定。
+func (a *Adapter) sendStream(ctx context.Context, chatID string, params map[string]any) (transport.Receipt, error) {
+	logicalID, _ := params["_stream_id"].(string)
+	delete(params, "_stream_id")
+	if logicalID == "" {
+		return "", errors.New("qq: stream command missing stream id")
+	}
+	index := intValue(params["index"])
+	anchor := ""
+	if v, ok := params["msg_id"].(string); ok && v != "" {
+		anchor = "m:" + v
+	} else if v, ok := params["event_id"].(string); ok && v != "" {
+		anchor = "e:" + v
+	}
+	if anchor == "" {
+		return "", effect.ErrReplyWindowExpired
+	}
+	key := chatID + "\x00" + anchor + "\x00" + logicalID
+	now := a.timeNow()
+
+	a.streamMu.Lock()
+	for k, binding := range a.streams {
+		if now.After(binding.expires) {
+			delete(a.streams, k)
+		}
+	}
+	binding, hasBinding := a.streams[key]
+	if hasBinding && now.After(binding.expires) {
+		delete(a.streams, key)
+		hasBinding = false
+	}
+	a.streamMu.Unlock()
+
+	if hasBinding {
+		params["stream_msg_id"] = binding.id
+	} else if index > 0 {
+		return "", fmt.Errorf("qq: stream seq %d has no stream_msg_id; send seq 0 first", index)
+	}
+	raw, err := a.doJSON(ctx, http.MethodPost, "/v2/users/"+url.PathEscape(chatID)+"/stream_messages", params)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if len(raw) > 0 {
+		if err := jsonx.Unmarshal(raw, &out); err != nil {
+			return "", fmt.Errorf("qq: decode stream response: %w", err)
+		}
+	}
+	if out.ID == "" {
+		return "", errors.New("qq: stream response missing id")
+	}
+	expires := a.timeNow().Add(streamBindingTTL)
+	a.streamMu.Lock()
+	if a.streams == nil {
+		a.streams = make(map[string]streamBinding)
+	}
+	if len(a.streams) >= maxStreamBindings {
+		a.evictOldestStreamLocked(now)
+	}
+	a.streams[key] = streamBinding{id: out.ID, expires: expires}
+	a.streamMu.Unlock()
+	return transport.Receipt(out.ID), nil
+}
+
+// evictOldestStreamLocked 在流绑定缓存达到上限时淘汰最早过期条目。
+// 调用方必须持有 a.streamMu。
+func (a *Adapter) evictOldestStreamLocked(now time.Time) {
+	var oldestKey string
+	var oldest time.Time
+	for key, binding := range a.streams {
+		if now.After(binding.expires) {
+			delete(a.streams, key)
+			continue
+		}
+		if oldestKey == "" || binding.expires.Before(oldest) {
+			oldestKey, oldest = key, binding.expires
+		}
+	}
+	if oldestKey != "" && len(a.streams) >= maxStreamBindings {
+		delete(a.streams, oldestKey)
+	}
+}

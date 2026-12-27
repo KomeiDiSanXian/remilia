@@ -890,8 +890,44 @@ var capabilityChecks = []capCheck{
 		name:     "stream",
 		declared: func(c transport.Capabilities) bool { return c.Stream },
 		check: func(t *testing.T, a Adapter, h Handle, ticket string) {
-			if a.Name != "wechat" || a.Mode != "ws" {
+			supported := (a.Name == "wechat" && a.Mode == "ws") || a.Name == "qq"
+			if !supported {
 				t.Fatalf("未覆盖的平台流式结构化断言: %s/%s", a.Name, a.Mode)
+			}
+			if a.Name == "qq" {
+				for i, final := range []bool{false, true} {
+					e := probeEffect()
+					e.ReplyTo = ticket
+					e.Chat = event.Chat{ID: "conformance-user", IsDM: true}
+					e.Message.Stream = &effect.StreamSpec{ID: "conformance-stream", Seq: i, Final: final}
+					e.Message.Segments = []event.Segment{{Type: event.SegmentText, Text: "conformance-body"}}
+					cmd, err := h.Encode(e)
+					if err != nil {
+						t.Fatalf("QQ 流式分片 %d 编码失败: %v", i, err)
+					}
+					var call struct {
+						Method string         `json:"method"`
+						Path   string         `json:"path"`
+						Params map[string]any `json:"params"`
+					}
+					decodeCommandPayload(t, cmd, &call)
+					if call.Method != "send_stream" || call.Path != "/v2/users/conformance-user/stream_messages" {
+						t.Fatalf("QQ 流式命令结构错误: %s", cmd.Payload)
+					}
+					wantState := float64(1)
+					if final {
+						wantState = 10
+					}
+					if call.Params["input_mode"] != "replace" ||
+						call.Params["input_state"] != wantState ||
+						call.Params["index"] != float64(i) ||
+						call.Params["content_type"] != "text" ||
+						call.Params["content_raw"] != "conformance-body" ||
+						call.Params["msg_id"] == nil {
+						t.Fatalf("QQ 流式 params 错误: %s", cmd.Payload)
+					}
+				}
+				return
 			}
 			var firstID string
 			for i, final := range []bool{false, true} {
