@@ -112,4 +112,4 @@ func (p *Plugin) handle(ctx context.Context) error {
 
 - [v2 插件开发指南](plugin-development.md)
 - [v2 插件 API 参考](plugin-api.md)
-- [v2 插件类型化配置](plugin-config.md)
+- v2 插件类型化配置：见 `docs/v2/plugin-config.md`（#793）
