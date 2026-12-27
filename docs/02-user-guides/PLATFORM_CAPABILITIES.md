@@ -1,6 +1,6 @@
 # v2 平台能力
 
-> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-19）
+> **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-28）
 >
 > 最终以 `transport.Capabilities()`、适配器实现与生成的 [44 — 适配器能力矩阵](../notes/44-capability-matrix.md) 为准；
 > 一致性套件位于 `transport/conformance`，漂移校验命令为 `go run ./cmd/transport-matrix -check`。
