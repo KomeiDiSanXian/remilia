@@ -351,7 +351,7 @@ func (a *Adapter) StartPlatform(ctx stdctx.Context, handler func(platform.Event)
 
 | 平台 | `mode` 取值 | 说明 |
 |---|---|---|
-| `qq` | `webhook`（默认）/ `ws` | 官方 Webhook 回调，或主动连接官方 WebSocket 网关（`intents` 可选） |
+| `qq` | `webhook`（默认）/ `ws` | 官方 Webhook 回调，或主动连接官方 WebSocket 网关（`intents`、`shard_id`/`shard_count` 可选） |
 | `onebot` | `forward_ws`（默认）/ `reverse_ws` / `http_post` | 主动连接、被动接受 WS 连入、HTTP POST 事件上报 |
 | `discord` | `gateway`（默认）/ `interactions` | 常驻 Gateway，或只接 HTTP Interactions（斜杠命令/按钮/表单） |
 | `satori` | `ws`（默认）/ `webhook` | 常驻 WS 订阅，或由 SDK 反向 POST 事件 |

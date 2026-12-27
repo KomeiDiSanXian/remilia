@@ -950,6 +950,8 @@ func buildTransportWithMediaAndSpool(ac AccountConfig, mediaCache *media.Cache, 
 			ListenAddr:   ac.QQ.Listen,
 			Path:         ac.QQ.Path,
 			Intents:      ac.QQ.Intents,
+			ShardID:      ac.QQ.ShardID,
+			ShardCount:   ac.QQ.ShardCount,
 			ReplayWindow: Duration(ac.QQ.ReplayWindow),
 			Spool:        sp,
 		})
