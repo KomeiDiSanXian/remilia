@@ -38,7 +38,7 @@
 | 发送频道消息 | `POST /channels/{channel_id}/messages`；被动 `msg_id`/`event_id` | `Encode` 频道分支 + `marshalChannelPassiveReply` | 本轮修复 #825（PR #833，频道回复此前未带被动标记） |
 | 频道私信 | `POST /dms/{guild_id}/messages`、`DELETE /dms/{guild_id}/messages/{message_id}` | `qqChannelMessagePath`、`Encode`/`ActionDelete` dm 分支 | 本轮修复 #825（此前误用 `/channels`） |
 | 撤回消息 | 单聊/群聊/频道/频道私信撤回；超过 2 分钟不可撤回 | `ActionDelete` 四条路径 | 已实现（平台时限由 API 返回） |
-| 频道表情表态 | `PUT/DELETE /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}` | `ActionReact`、`qqReaction`；事件解码 #827 | 已实现（#183/#369）；#827 修复嵌套事件 shape |
+| 频道表情表态 | `PUT/DELETE /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}`；用户列表 `GET .../reactions/{type}/{id}?cookie=&limit=` | `ActionReact`、`qqReaction`；事件解码 #827；`ReactionUserProvider.ListReactionUsers` 自动分页/游标转义/循环与上限保护 | 已实现（#183/#369/#827）；#857 补齐表态用户列表 |
 | 富媒体消息 / 分片上传 | 整文件 ≤5MB；分片 `upload_prepare`（block_size 字符串）→ PUT → `upload_part_finish`（block_size/md5）→ `/files` 合并（file_name）；硬限制 200MB；图片/视频/语音/文件 file_type 1/2/3/4；`srv_send_msg=false` 仅取 file_info | `sendMedia`、`uploadChunked`、`uploadChunked` 解析、`mediaOf`、`mediaContentType`、`maxMediaBytes=200MiB` | 本轮修复 #826（PR #835）；测试 `rich_media_test.go::*826` |
 | 素材库（Markdown 图片） | `/v2/media-images` prepare/complete/list/delete；10MB、png/jpeg/gif/webp；最长 90 天滑动过期 | `material.go`：`UploadMaterial/ListMaterials/GetMaterial/DeleteMaterial` | 已实现（#183；测试 `rich_test.go::TestMaterial*`） |
 | Markdown / ARK / Embed | 单聊/群聊自定义 Markdown 已开放；ARK 模板 23/24/37；频道 embed/markdown/ark | `qqMarkdown`、`qqARK`、按钮/Embeds 降级；超长降级纯文本 | 已实现（#183） |
@@ -100,6 +100,7 @@
 | #847 | 本行 PR | 主动消息、图文卡片/suggest_prompt/is_wakeup/force_verify、按钮高级字段 | `transport/qq/send_options_test.go`、`effect/send_options_test.go` |
 | #853 | 本行 PR | WS 分片 `/gateway/bot`、close code 分类、服务端 op1 心跳、默认 intents 精简 | `transport/qq/ws_sharding_test.go`、`internal/app/qq_shard_config_test.go` |
 | #855 | 本行 PR | 互动事件 type 12–19 字段写入 Extra/Refs、快捷菜单 feature_id 路由、ACK 仅 11/12 | `transport/qq/interaction_fields_test.go` |
+| #857 | 本行 PR | 频道消息表情表态用户列表（分页/游标/边界） | `transport/qq/reaction_users_test.go` |
 
 ## 8. 一致性校验
 
@@ -118,5 +119,5 @@
 5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；剩余：`msg_elements[].ark_data`/嵌套 `msg_elements` 递归结构的完整展开、以及 `msg_elements` 被引用消息的完整正文/附件快照。
 6. **互动事件细分（已补齐）**：#855 已将 type 12 快捷菜单 `feature_id`、type 13 反馈 `feedback_opt`/`checked`/`message_scene.ext`、type 14/15/16 `action`、type 18/19 `authorize_data` 写入段 Extra（有路由 token 时）与 `Refs["qq:interaction_data"]`（总是保留原始内层 data），并按官方文档仅对 type 11/12 执行 ACK。剩余：文档未定义的 type 17 无专门语义，仅保留原始 Refs。
 7. **WebSocket 细节（已补齐）**：#853 已实现 `/gateway/bot` 分片地址、`shard_id`/`shard_count` 配置与 `Shard()/Shardable`（ws）、4006/4007/4008/4009/4900–4913/永久码分类重试、服务端 op1 心跳回复、默认 intents 移除 1<<18/1<<19（保留事件页确认的 `GROUP_MEMBER_EVENT 1<<24`）。剩余：多分片实例的上层调度器（由部署层按 shard_id/count 启动多个进程/实例），不在单适配器内实现。
-8. **频道表情表态用户列表**：`GET .../reactions/{type}/{id}?cookie=&limit=` 未提供可选接口。
+8. **频道表情表态用户列表（已补齐）**：#857 新增 `transport.ReactionUserProvider` 与 QQ `ListReactionUsers`（`GET .../reactions/{type}/{id}?cookie=&limit=`，自动分页/游标转义/循环与页数上限/ctx 取消）。
 9. **官方 SDK demo**：getting-started 仅提供 botgo/botpy/bot-node-sdk 链接，无额外协议要求；v2 使用自有实现。

@@ -703,6 +703,21 @@ type TypingNotifier interface {
 	SendTyping(ctx context.Context, chatID string) error
 }
 
+// ReactionUser 是频道消息表情表态的用户。
+type ReactionUser struct {
+	ID          string
+	DisplayName string
+	AvatarURL   string
+}
+
+// ReactionUserProvider 是频道消息表情表态用户列表查询能力。
+//
+// emojiType：1=系统表情，2=emoji；emojiID 为对应表情 ID。实现方自动分页
+// 返回完整列表，或在平台只支持单页时返回当前可获取结果（按适配器文档）。
+type ReactionUserProvider interface {
+	ListReactionUsers(ctx context.Context, channelID, messageID string, emojiType int, emojiID string) ([]ReactionUser, error)
+}
+
 // As 是可选接口断言的泛型辅助。
 func As[T any](v any) (T, bool) {
 	t, ok := v.(T)

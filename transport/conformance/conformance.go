@@ -217,6 +217,7 @@ var interfaceSpecs = []struct {
 	{"InternalCaller", func(v any) bool { _, ok := v.(transport.InternalCaller); return ok }},
 	{"OCRService", func(v any) bool { _, ok := v.(transport.OCRService); return ok }},
 	{"TypingNotifier", func(v any) bool { _, ok := v.(transport.TypingNotifier); return ok }},
+	{"ReactionUserProvider", func(v any) bool { _, ok := v.(transport.ReactionUserProvider); return ok }},
 	{"CursorCommitter", func(v any) bool { _, ok := v.(transport.CursorCommitter); return ok }},
 }
 
