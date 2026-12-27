@@ -92,4 +92,4 @@ func New() *plugin.Descriptor {
 
 - [v2 插件开发指南](plugin-development.md)
 - [v2 插件 API 参考](plugin-api.md)
-- [ConfigSchema 参考实现](../../plugin/core/config_schema.go)
+- `ConfigSchema` 参考实现：`plugin/core/config_schema.go`
