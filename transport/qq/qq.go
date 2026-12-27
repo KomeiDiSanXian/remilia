@@ -150,6 +150,10 @@ type Adapter struct {
 	ackMu             sync.Mutex
 	ackedInteractions map[string]time.Time
 	ackPending        map[string]chan struct{}
+
+	// streamMu 保护流式消息逻辑流 → 平台 stream_msg_id 的缓存（#829）。
+	streamMu sync.Mutex
+	streams  map[string]streamBinding
 }
 
 // tokenFetch 表示一次进行中的 access_token 请求；并发调用者共享同一结果，
@@ -1255,6 +1259,15 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 	channel := guild || dm
 	switch e.Action {
 	case effect.ActionSend:
+		if e.Message.Stream != nil {
+			var err error
+			method, path, err = a.encodeStream(e, params, chatID)
+			if err != nil {
+				return transport.RawCommand{}, err
+			}
+			passiveReply = true
+			break
+		}
 		text := textOf(e.Message.Segments)
 		mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
 		markdown := qqMarkdown(e.Message)
@@ -1839,6 +1852,9 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	}
 	if call.Method == "send_media" {
 		return a.sendMedia(ctx, call.Path, call.Params)
+	}
+	if call.Method == "send_stream" {
+		return a.sendStream(ctx, cmd.ChatID, call.Params)
 	}
 	// 空 params 的 PUT/DELETE（频道表情表态、撤回）按平台约定不发送请求体。
 	var body []byte
@@ -2464,5 +2480,7 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 		Passive: transport.PassiveLimits{MaxAge: groupC2CPassiveTTL},
 		// #828：QQ 消息按钮/快捷菜单互动事件需在 3 秒内 PUT /interactions/{id}。
 		AckDeadline: 3 * time.Second,
+		// #829：文档支持单聊流式消息；群聊/频道不支持。
+		Stream: true,
 	}
 }
