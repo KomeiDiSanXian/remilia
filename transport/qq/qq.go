@@ -739,7 +739,8 @@ type msgElement struct {
 // messageScene 是 message_scene；ext 中的 msg_idx= 指向当前消息元素，
 // ref_msg_idx= 指向被引用消息元素。
 type messageScene struct {
-	Ext []string `json:"ext"`
+	Source string   `json:"source"`
+	Ext    []string `json:"ext"`
 }
 
 // Decode 实现 transport.Codec。
@@ -793,17 +794,20 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			ID   string `json:"id"`
 			Type int    `json:"type"`
 		} `json:"target"`
-		ChannelID        string       `json:"channel_id"`
-		GuildID          string       `json:"guild_id"`
-		ChatType         int          `json:"chat_type"`
-		UnionGroupOpenID string       `json:"union_group_openid"`
-		UnionOpenID      string       `json:"union_openid"`
-		Username         string       `json:"username"`
-		Name             string       `json:"name"`
-		OwnerID          string       `json:"owner_id"`
-		OpUserID         string       `json:"op_user_id"`
-		ApplyAt          string       `json:"apply_at"`
-		MessageScene     messageScene `json:"message_scene"`
+		ChannelID        string           `json:"channel_id"`
+		GuildID          string           `json:"guild_id"`
+		ChatType         int              `json:"chat_type"`
+		UnionGroupOpenID string           `json:"union_group_openid"`
+		UnionOpenID      string           `json:"union_openid"`
+		Username         string           `json:"username"`
+		Name             string           `json:"name"`
+		OwnerID          string           `json:"owner_id"`
+		OpUserID         string           `json:"op_user_id"`
+		ApplyAt          string           `json:"apply_at"`
+		MessageType      int              `json:"message_type"`
+		MessageScene     messageScene     `json:"message_scene"`
+		ARKData          jsonx.RawMessage `json:"ark_data"`
+		Nudge            jsonx.RawMessage `json:"nudge"`
 		Mentions         []struct {
 			ID             string `json:"id"`
 			Username       string `json:"username"`
@@ -1117,6 +1121,8 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "qq/" + eventType
 	}
+	// #849：结构化入站字段（ARK/nudge/message_type/message_scene ext）写入 Refs。
+	applyInboundRefs(&ev, data.MessageType, data.ARKData, data.Nudge, data.MessageScene)
 	// 被动回复 ticket：消息事件用 msg_id，事件回复用外层 envelope event_id（#825）。
 	// #824：窗口按场景区分：单聊/群聊 60 分钟，频道/频道私信及其他事件 5 分钟。
 	// 频道/频道私信的事件回复支持 GUILD_MEMBER_*、MESSAGE_REACTION_* 等，
