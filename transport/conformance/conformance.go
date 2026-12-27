@@ -220,6 +220,7 @@ var interfaceSpecs = []struct {
 	{"ChannelOnlineProvider", func(v any) bool { _, ok := v.(transport.ChannelOnlineProvider); return ok }},
 	{"GuildMessageSettingProvider", func(v any) bool { _, ok := v.(transport.GuildMessageSettingProvider); return ok }},
 	{"ForumManager", func(v any) bool { _, ok := v.(transport.ForumManager); return ok }},
+	{"ChannelAudioManager", func(v any) bool { _, ok := v.(transport.ChannelAudioManager); return ok }},
 	{"ProxyFetcher", func(v any) bool { _, ok := v.(transport.ProxyFetcher); return ok }},
 	{"MetaProvider", func(v any) bool { _, ok := v.(transport.MetaProvider); return ok }},
 	{"InternalCaller", func(v any) bool { _, ok := v.(transport.InternalCaller); return ok }},
