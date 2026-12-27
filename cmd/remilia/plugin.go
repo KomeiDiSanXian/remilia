@@ -199,6 +199,8 @@ func runPluginCommand(args []string, stdout, stderr io.Writer) int {
 		return runPluginTest(args[1:], stdout, stderr)
 	case "inspect":
 		return runPluginInspect(args[1:], stdout, stderr)
+	case "validate":
+		return runPluginValidate(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		pluginUsage(stdout)
 		return 0
@@ -226,6 +228,7 @@ Usage:
   remilia plugin dev     [--dir path] [--config path] [--event json] [--no-watch] [--json]
   remilia plugin test    [--dir path] [--fixtures path] [--artifact path] [--no-build] [--run name] [--concurrency n] [--json]
   remilia plugin inspect [--dir path] [--json]
+  remilia plugin validate [dir] [--dir path] [--json] [--trust-config path] [--lockfile path] [--artifact path] [--no-tests]
 
 Notes:
   - new/dev/test/inspect are the local WASM guest SDK & harness tooling (#425): new scaffolds a
@@ -234,6 +237,10 @@ Notes:
     alias of new; dev rebuilds and hot-reloads guest/config with a deterministic mock platform; test
     runs fixture assertions (effects, host calls, capability denials, state) through the real wazero
     sandbox and exits non-zero with path diffs.
+  - validate runs pre-delivery checks for wasm projects (manifest/api/source/scope/dependencies/
+    capabilities/config schema/config/fixtures/package files/trust) and native Go projects
+    (plugin.yaml/go.mod/Go sources/public-API-only imports/go test ./...). Output reports stage, reason,
+    details and suggested action; --json prints stable structured checks.
   - install/update fetch signed manifest + artifact from plugins.registry.sources (local directory or HTTPS index),
     verify checksum/manifest/lockfile signature/trust policy, then stage and commit atomically.
   - Failures leave existing artifacts, external_plugins config and plugin lockfile unchanged.
