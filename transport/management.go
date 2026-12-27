@@ -685,6 +685,75 @@ type GuildMemberManager interface {
 	ListRoleMembers(ctx context.Context, guildID, roleID string) ([]GuildMember, error)
 }
 
+// ChannelPermission 是子频道用户/身份组权限（QQ 权限位图字符串）。
+type ChannelPermission struct {
+	ChannelID   string
+	UserID      string
+	RoleID      string
+	Permissions string
+}
+
+// ChannelPermissionManager 是子频道用户/身份组权限查询与修改能力。
+type ChannelPermissionManager interface {
+	GetChannelUserPermissions(ctx context.Context, channelID, userID string) (ChannelPermission, error)
+	UpdateChannelUserPermissions(ctx context.Context, channelID, userID, add, remove string) error
+	GetChannelRolePermissions(ctx context.Context, channelID, roleID string) (ChannelPermission, error)
+	UpdateChannelRolePermissions(ctx context.Context, channelID, roleID, add, remove string) error
+}
+
+// GuildAPIPermission 是频道接口权限条目。
+type GuildAPIPermission struct {
+	Path        string
+	Method      string
+	Description string
+	Authorized  bool
+}
+
+// GuildAPIPermissionDemand 是频道接口权限授权申请记录。
+type GuildAPIPermissionDemand struct {
+	GuildID     string
+	ChannelID   string
+	Path        string
+	Method      string
+	Title       string
+	Description string
+}
+
+// GuildAPIPermissionManager 是频道 API 权限查询与授权申请能力。
+type GuildAPIPermissionManager interface {
+	ListGuildAPIPermissions(ctx context.Context, guildID string) ([]GuildAPIPermission, error)
+	DemandGuildAPIPermission(ctx context.Context, guildID, channelID, path, method, description string) (GuildAPIPermissionDemand, error)
+}
+
+// GuildMuteSpec 是频道禁言参数：Clear 解除禁言；否则 EndAt 与 Duration 二选一。
+type GuildMuteSpec struct {
+	Clear    bool
+	EndAt    *time.Time
+	Duration time.Duration
+}
+
+// GuildMuteManager 是频道单人/批量/全员禁言能力。
+type GuildMuteManager interface {
+	MuteGuildMember(ctx context.Context, guildID, userID string, spec GuildMuteSpec) error
+	// MuteGuildMembers 批量禁言/解禁，返回平台报告成功的 user_ids。
+	MuteGuildMembers(ctx context.Context, guildID string, userIDs []string, spec GuildMuteSpec) ([]string, error)
+	MuteGuild(ctx context.Context, guildID string, spec GuildMuteSpec) error
+}
+
+// PinnedMessage 是子频道精华消息列表。
+type PinnedMessage struct {
+	GuildID    string
+	ChannelID  string
+	MessageIDs []string
+}
+
+// PinnedMessageManager 是子频道精华消息查询/添加/移除能力。
+type PinnedMessageManager interface {
+	ListPinnedMessages(ctx context.Context, channelID string) (PinnedMessage, error)
+	PinMessage(ctx context.Context, channelID, messageID string) (PinnedMessage, error)
+	UnpinMessage(ctx context.Context, channelID, messageID string) error
+}
+
 // ProxyResponse 是代理下载的结果。
 type ProxyResponse struct {
 	StatusCode int
