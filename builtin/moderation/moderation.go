@@ -133,6 +133,12 @@ type Plugin struct {
 	rings   map[string]*chatRing
 }
 
+// Config 是 plugins.moderation 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	DefaultMute time.Duration `yaml:"default_mute" plugin:"default=10m;description=未指定时长时的默认禁言时长"`
+	MaxMute     time.Duration `yaml:"max_mute" plugin:"default=1h;description=单次禁言允许的最大时长"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -146,7 +152,8 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"moderation"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -154,15 +161,27 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("moderation: engine is required")
 	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("moderation: %w", err)
+	}
 	st := pctx.State
 	if st == nil {
 		st = state.NewMemory()
 	}
+	defaultMute := 10 * time.Minute
+	if cfg.DefaultMute > 0 {
+		defaultMute = cfg.DefaultMute
+	}
+	maxMute := time.Hour
+	if cfg.MaxMute > 0 {
+		maxMute = cfg.MaxMute
+	}
 	p := &Plugin{
 		engine:      pctx.Engine,
 		store:       st,
-		defaultMute: 10 * time.Minute,
-		maxMute:     time.Hour,
+		defaultMute: defaultMute,
+		maxMute:     maxMute,
 		rings:       make(map[string]*chatRing),
 	}
 	if resolver, ok := pctx.Services["identity"].(identity.Resolver); ok {
@@ -170,16 +189,6 @@ func setup(pctx *plugin.Context) (any, error) {
 	}
 	if manager, ok := pctx.Services["identity"].(identity.Manager); ok && manager != nil && manager.Enabled() && pctx.Account != nil {
 		p.subjectStore, _ = manager.SharedStore(pctx.Account.Tenant)
-	}
-	if raw, ok := pctx.Config["default_mute"].(string); ok {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			p.defaultMute = d
-		}
-	}
-	if raw, ok := pctx.Config["max_mute"].(string); ok {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			p.maxMute = d
-		}
 	}
 	p.register()
 	return p, nil

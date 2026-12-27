@@ -171,6 +171,11 @@ type Plugin struct {
 	cooldown map[string]time.Time // (chat,user,rule) -> 到期时间
 }
 
+// Config 是 plugins.autoresponder 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	Rules any `yaml:"rules" plugin:"description=初始自动回复规则（规则数组或匹配文本到回复的映射）"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -184,13 +189,18 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"autoresponder"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("autoresponder: engine is required")
+	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("autoresponder: %w", err)
 	}
 	st := pctx.State
 	if st == nil {
@@ -209,7 +219,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		cooldown: make(map[string]time.Time),
 		now:      time.Now,
 	}
-	p.applyConfig(pctx.Config["rules"])
+	p.applyConfig(cfg.Rules)
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
 	}

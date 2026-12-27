@@ -111,6 +111,16 @@ type config struct {
 	adoptedLegacyJSONL string
 }
 
+// Config 是 plugins.auditlog 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+// RetentionDays/RetentionInterval/Backend 保留 any 以兼容既有配置的宽松兼容语义。
+type Config struct {
+	Dir               string `yaml:"dir" plugin:"description=数据目录；默认 data/<tenant>/<platform>/<account>"`
+	Path              string `yaml:"path" plugin:"description=SQLite/JSONL 文件路径；默认 <dir>/audit.db 或 audit.jsonl"`
+	Backend           any    `yaml:"backend" plugin:"description=存储后端：sqlite | jsonl"`
+	RetentionDays     any    `yaml:"retention_days" plugin:"description=保留天数，默认 30"`
+	RetentionInterval any    `yaml:"retention_interval" plugin:"description=后台保留清理周期，默认 1h"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -123,7 +133,8 @@ func New() *plugin.Descriptor {
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -198,13 +209,16 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 }
 
 func loadConfigFor(pctx *plugin.Context, offline bool) (config, error) {
+	decoded, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return config{}, fmt.Errorf("auditlog: %w", err)
+	}
 	cfg := config{
+		dir:               strings.TrimSpace(decoded.Dir),
+		path:              strings.TrimSpace(decoded.Path),
 		backend:           backendSQLite,
 		retentionDays:     defaultRetentionDays,
 		retentionInterval: defaultRetentionInterval,
-	}
-	if raw, ok := pctx.Config["dir"].(string); ok {
-		cfg.dir = strings.TrimSpace(raw)
 	}
 	if cfg.dir == "" {
 		base := filepath.Join("data")
@@ -213,15 +227,9 @@ func loadConfigFor(pctx *plugin.Context, offline bool) (config, error) {
 		}
 		cfg.dir = base
 	}
-	pathConfigured := false
-	if raw, ok := pctx.Config["path"].(string); ok {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			cfg.path = trimmed
-			pathConfigured = true
-		}
-	}
+	pathConfigured := cfg.path != ""
 	backendConfigured := false
-	if raw, ok := pctx.Config["backend"].(string); ok && strings.TrimSpace(raw) != "" {
+	if raw, ok := decoded.Backend.(string); ok && strings.TrimSpace(raw) != "" {
 		cfg.backend = strings.ToLower(strings.TrimSpace(raw))
 		backendConfigured = true
 	} else if strings.HasSuffix(strings.ToLower(cfg.path), ".jsonl") {
@@ -243,13 +251,13 @@ func loadConfigFor(pctx *plugin.Context, offline bool) (config, error) {
 	default:
 		return cfg, fmt.Errorf("auditlog: 未知 backend %q（可选 sqlite|jsonl）", cfg.backend)
 	}
-	if raw, ok := configInt(pctx.Config["retention_days"]); ok && raw > 0 {
+	if raw, ok := configInt(decoded.RetentionDays); ok && raw > 0 {
 		if raw > maxRetentionDays {
 			return cfg, fmt.Errorf("auditlog: retention_days %d exceeds limit %d", raw, maxRetentionDays)
 		}
 		cfg.retentionDays = int(raw)
 	}
-	if raw, ok := pctx.Config["retention_interval"].(string); ok && strings.TrimSpace(raw) != "" {
+	if raw, ok := decoded.RetentionInterval.(string); ok && strings.TrimSpace(raw) != "" {
 		interval, err := time.ParseDuration(strings.TrimSpace(raw))
 		if err != nil || interval <= 0 {
 			return cfg, fmt.Errorf("auditlog: retention_interval 无效：%q", raw)

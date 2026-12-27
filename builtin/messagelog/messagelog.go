@@ -91,6 +91,15 @@ type config struct {
 	retentionInterval time.Duration
 }
 
+// Config 是 plugins.messagelog 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+// Backend/RetentionDays/RetentionInterval 保留 any 以兼容既有配置的宽松兼容语义。
+type Config struct {
+	Dir               string `yaml:"dir" plugin:"description=归档数据目录；默认 data/<tenant>/<platform>/<account>/messages"`
+	Backend           any    `yaml:"backend" plugin:"description=存储后端：jsonl | sqlite"`
+	RetentionDays     any    `yaml:"retention_days" plugin:"description=保留天数，默认 30"`
+	RetentionInterval any    `yaml:"retention_interval" plugin:"description=后台保留清理周期，默认 1h"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -103,7 +112,8 @@ func New() *plugin.Descriptor {
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -155,13 +165,15 @@ func setup(pctx *plugin.Context) (any, error) {
 }
 
 func loadConfig(pctx *plugin.Context) (config, error) {
+	decoded, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return config{}, fmt.Errorf("messagelog: %w", err)
+	}
 	cfg := config{
+		dir:               strings.TrimSpace(decoded.Dir),
 		backend:           backendJSONL,
 		retentionDays:     defaultRetentionDays,
 		retentionInterval: defaultRetentionInterval,
-	}
-	if raw, ok := pctx.Config["dir"].(string); ok {
-		cfg.dir = strings.TrimSpace(raw)
 	}
 	if cfg.dir == "" {
 		base := filepath.Join("data")
@@ -170,7 +182,7 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 		}
 		cfg.dir = filepath.Join(base, "messages")
 	}
-	if raw, ok := pctx.Config["backend"].(string); ok {
+	if raw, ok := decoded.Backend.(string); ok {
 		cfg.backend = strings.ToLower(strings.TrimSpace(raw))
 	}
 	switch cfg.backend {
@@ -178,10 +190,10 @@ func loadConfig(pctx *plugin.Context) (config, error) {
 	default:
 		return cfg, fmt.Errorf("messagelog: 未知 backend %q（可选 jsonl|sqlite）", cfg.backend)
 	}
-	if raw, ok := pctx.Config["retention_days"].(int); ok && raw > 0 {
+	if raw, ok := decoded.RetentionDays.(int); ok && raw > 0 {
 		cfg.retentionDays = raw
 	}
-	if raw, ok := pctx.Config["retention_interval"].(string); ok && strings.TrimSpace(raw) != "" {
+	if raw, ok := decoded.RetentionInterval.(string); ok && strings.TrimSpace(raw) != "" {
 		interval, err := time.ParseDuration(strings.TrimSpace(raw))
 		if err != nil || interval <= 0 {
 			return cfg, fmt.Errorf("messagelog: retention_interval 无效：%q", raw)

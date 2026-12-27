@@ -18,6 +18,12 @@ type Plugin struct {
 	maxSides int
 }
 
+// Config 是 plugins.dice 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	MaxDice  int `yaml:"max_dice" plugin:"default=100;description=单次表达式允许的最大骰子数量"`
+	MaxSides int `yaml:"max_sides" plugin:"default=1000;description=单个骰子允许的最大面数"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -30,7 +36,8 @@ func New() *plugin.Descriptor {
 			Source:      plugin.SourceBuiltin,
 			Isolation:   plugin.IsolationInProc,
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -38,12 +45,16 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("dice: engine is required")
 	}
-	p := &Plugin{maxDice: 100, maxSides: 1000}
-	if raw, ok := pctx.Config["max_dice"].(int); ok && raw > 0 {
-		p.maxDice = raw
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("dice: %w", err)
 	}
-	if raw, ok := pctx.Config["max_sides"].(int); ok && raw > 0 {
-		p.maxSides = raw
+	p := &Plugin{maxDice: 100, maxSides: 1000}
+	if cfg.MaxDice > 0 {
+		p.maxDice = cfg.MaxDice
+	}
+	if cfg.MaxSides > 0 {
+		p.maxSides = cfg.MaxSides
 	}
 	def := command.Definition{
 		Name:     "r",

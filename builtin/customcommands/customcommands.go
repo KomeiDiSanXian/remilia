@@ -153,6 +153,11 @@ type Plugin struct {
 	cooldown map[string]time.Time // (chat,user,rule) -> 到期时间
 }
 
+// Config 是 plugins.customcommands 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	Commands any `yaml:"commands" plugin:"description=初始自定义命令定义（名称到回复或规则对象的映射）"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -166,13 +171,18 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"customcommands"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("customcommands: engine is required")
+	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("customcommands: %w", err)
 	}
 	st := pctx.State
 	if st == nil {
@@ -197,7 +207,7 @@ func setup(pctx *plugin.Context) (any, error) {
 		now:        time.Now,
 		accountKey: accountKey,
 	}
-	p.applyConfig(pctx.Config["commands"])
+	p.applyConfig(cfg.Commands)
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
 	}

@@ -187,6 +187,14 @@ type Plugin struct {
 	chats    map[string]*settings
 }
 
+// Config 是 plugins.welcome 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	Message         string `yaml:"message" plugin:"default=欢迎 {user} 加入 {chat}！;description=欢迎消息模板"`
+	Enabled         bool   `yaml:"enabled" plugin:"default=true;description=是否启用欢迎消息"`
+	FarewellMessage string `yaml:"farewell_message" plugin:"default={user} 离开了 {group}。;description=告别消息模板"`
+	FarewellEnabled bool   `yaml:"farewell_enabled" plugin:"default=false;description=是否启用告别消息"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -200,7 +208,8 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"welcome"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -208,44 +217,38 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("welcome: engine is required")
 	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("welcome: %w", err)
+	}
 	st := pctx.State
 	if st == nil {
 		st = state.NewMemory()
 	}
-	p := &Plugin{
-		store:  st,
-		engine: pctx.Engine,
-		defaults: defaults{
-			welcomeEnabled:   true,
-			welcomeTemplate:  defaultWelcomeText,
-			farewellEnabled:  false,
-			farewellTemplate: defaultFarewellText,
-		},
-		chats: make(map[string]*settings),
+	def := defaults{
+		welcomeEnabled:   cfg.Enabled,
+		welcomeTemplate:  defaultWelcomeText,
+		farewellEnabled:  cfg.FarewellEnabled,
+		farewellTemplate: defaultFarewellText,
 	}
-	applyConfig(&p.defaults, pctx.Config)
+	if strings.TrimSpace(cfg.Message) != "" {
+		def.welcomeTemplate = cfg.Message
+	}
+	if strings.TrimSpace(cfg.FarewellMessage) != "" {
+		def.farewellTemplate = cfg.FarewellMessage
+	}
+	p := &Plugin{
+		store:    st,
+		engine:   pctx.Engine,
+		defaults: def,
+		chats:    make(map[string]*settings),
+	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err
 	}
 	p.registerEvents()
 	p.registerCommands()
 	return p, nil
-}
-
-// applyConfig 用 plugins.welcome.* 初始化账号级默认值。
-func applyConfig(def *defaults, cfg map[string]any) {
-	if raw, ok := cfg["message"].(string); ok && strings.TrimSpace(raw) != "" {
-		def.welcomeTemplate = raw
-	}
-	if raw, ok := cfg["enabled"].(bool); ok {
-		def.welcomeEnabled = raw
-	}
-	if raw, ok := cfg["farewell_message"].(string); ok && strings.TrimSpace(raw) != "" {
-		def.farewellTemplate = raw
-	}
-	if raw, ok := cfg["farewell_enabled"].(bool); ok {
-		def.farewellEnabled = raw
-	}
 }
 
 func (p *Plugin) registerEvents() {

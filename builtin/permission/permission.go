@@ -98,6 +98,15 @@ type Plugin struct {
 	audit func(plugin.AuditRecord)
 }
 
+// Config 是 plugins.permission 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+// 字段保留 any 以兼容既有配置形态（列表/映射/单个字符串及嵌套角色定义）。
+type Config struct {
+	Roles   any `yaml:"roles" plugin:"description=自定义角色定义（列表或 name->role 映射）"`
+	Owners  any `yaml:"owners" plugin:"description=owner 用户 ID 列表或单个字符串"`
+	Admins  any `yaml:"admins" plugin:"description=admin 用户 ID 列表或单个字符串"`
+	Trusted any `yaml:"trusted" plugin:"description=trusted 用户 ID 列表或单个字符串"`
+}
+
 // New 返回 permission 插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -111,16 +120,21 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"permission"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
 func setup(pctx *plugin.Context) (any, error) {
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("permission: %w", err)
+	}
 	st := pctx.State
 	if st == nil {
 		st = state.NewMemory()
 	}
-	roles, err := parseRolesConfig(pctx.Config["roles"])
+	roles, err := parseRolesConfig(cfg.Roles)
 	if err != nil {
 		return nil, fmt.Errorf("permission: roles: %w", err)
 	}
@@ -131,9 +145,9 @@ func setup(pctx *plugin.Context) (any, error) {
 		store:        st,
 		subjectStore: identitySubjectStore(pctx),
 		resolver:     identityResolver(pctx),
-		owners:       stringSet(pctx.Config["owners"]),
-		admins:       stringSet(pctx.Config["admins"]),
-		trusted:      stringSet(pctx.Config["trusted"]),
+		owners:       stringSet(cfg.Owners),
+		admins:       stringSet(cfg.Admins),
+		trusted:      stringSet(cfg.Trusted),
 		grants:       make(map[string]map[string]bool),
 		roles:        roles,
 		roleOrigins:  make(map[string]roleOrigin, len(roles)),

@@ -38,6 +38,14 @@ type Plugin struct {
 	warned  map[string]time.Time
 }
 
+// Config 是 plugins.antispam 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	Window  time.Duration `yaml:"window" plugin:"default=5s;description=高频检测时间窗口"`
+	Limit   int           `yaml:"limit" plugin:"default=5;description=窗口内允许的消息条数上限"`
+	Enabled bool          `yaml:"enabled" plugin:"default=true;description=是否启用高频检测"`
+	Reply   string        `yaml:"reply" plugin:"default=发言太快，请稍后再试。;description=触发限流时的提示文本"`
+}
+
 // New 返回插件工厂描述符。
 func New() *plugin.Descriptor {
 	return &plugin.Descriptor{
@@ -51,7 +59,8 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"antispam"},
 		},
-		Setup: setup,
+		ConfigSchema: plugin.MustSchemaFor[Config](),
+		Setup:        setup,
 	}
 }
 
@@ -59,30 +68,32 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("antispam: engine is required")
 	}
+	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	if err != nil {
+		return nil, fmt.Errorf("antispam: %w", err)
+	}
 	st := pctx.State
 	if st == nil {
 		st = state.NewMemory()
 	}
+	window := 5 * time.Second
+	if cfg.Window > 0 {
+		window = cfg.Window
+	}
+	limit := 5
+	if cfg.Limit > 0 {
+		limit = cfg.Limit
+	}
+	reply := "发言太快，请稍后再试。"
+	if cfg.Reply != "" {
+		reply = cfg.Reply
+	}
 	p := &Plugin{
 		store: st, engine: pctx.Engine,
-		window: 5 * time.Second, limit: 5, enabled: true,
-		reply:  "发言太快，请稍后再试。",
+		window: window, limit: limit, enabled: cfg.Enabled,
+		reply:  reply,
 		counts: make(map[string][]time.Time),
 		warned: make(map[string]time.Time),
-	}
-	if raw, ok := pctx.Config["window"].(string); ok {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			p.window = d
-		}
-	}
-	if raw, ok := pctx.Config["limit"].(int); ok && raw > 0 {
-		p.limit = raw
-	}
-	if raw, ok := pctx.Config["enabled"].(bool); ok {
-		p.enabled = raw
-	}
-	if raw, ok := pctx.Config["reply"].(string); ok && raw != "" {
-		p.reply = raw
 	}
 	if err := p.load(pctx.Ctx); err != nil {
 		return nil, err

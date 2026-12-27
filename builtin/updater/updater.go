@@ -63,7 +63,22 @@ const (
 	historyLimit   = 20
 )
 
-// config 是 plugins.updater 的运行时配置。
+// Config 是 plugins.updater 的类型化配置，同时作为 ConfigSchema 的唯一来源。
+type Config struct {
+	Repo               string        `yaml:"repo" plugin:"default=KomeiDiSanXian/remilia;description=GitHub 仓库（owner/repo）"`
+	Channel            string        `yaml:"channel" plugin:"default=stable;description=发布通道：stable | rc | beta"`
+	APIBase            string        `yaml:"api_base" plugin:"default=https://api.github.com;description=GitHub API 根地址；仅测试/本地镜像可用 http://127.0.0.1"`
+	AllowPrerelease    bool          `yaml:"allow_prerelease" plugin:"default=false;description=忽略 channel 限制，接受任意预发布版本"`
+	AllowDowngrade     bool          `yaml:"allow_downgrade" plugin:"default=false;description=允许 apply 安装低于当前 distribution 版本的 Release"`
+	Checksum           bool          `yaml:"checksum" plugin:"default=true;description=要求 checksums.txt 的 sha256 校验（关闭时必须配置 attestation_command）"`
+	AttestationCommand string        `yaml:"attestation_command" plugin:"description=来源校验命令（如 gh）；执行 <cmd> attestation verify <file> --repo <repo>"`
+	APIToken           string        `yaml:"api_token" plugin:"description=可选 GitHub API Bearer token（支持 secret 引用；不写入日志/错误/审计）"`
+	DataDir            string        `yaml:"data_dir" plugin:"description=pending 标记/重启器日志目录；默认 data/<tenant>/<platform>/<account>/updater"`
+	RestartArgs        []string      `yaml:"restart_args" plugin:"description=重启新进程时使用的参数；空表示沿用当前 os.Args[1:]"`
+	BootGrace          time.Duration `yaml:"boot_grace" plugin:"default=1m0s;description=新进程启动确认宽限；超过后版本不匹配则回滚"`
+}
+
+// config 是 plugins.updater 归一化后的运行时配置。
 type config struct {
 	repo               string
 	channel            string
@@ -126,30 +141,7 @@ func New() *plugin.Descriptor {
 			Isolation:       plugin.IsolationInProc,
 			StateNamespaces: []string{"updater"},
 		},
-		ConfigSchema: []plugin.ConfigField{
-			{Key: "repo", Type: plugin.ConfigTypeString, Default: defaultRepo,
-				Description: "GitHub 仓库（owner/repo）"},
-			{Key: "channel", Type: plugin.ConfigTypeString, Default: defaultChannel,
-				Description: "发布通道：stable | rc | beta"},
-			{Key: "api_base", Type: plugin.ConfigTypeString, Default: defaultAPIBase,
-				Description: "GitHub API 根地址；仅测试/本地镜像可用 http://127.0.0.1"},
-			{Key: "allow_prerelease", Type: plugin.ConfigTypeBool, Default: false,
-				Description: "忽略 channel 限制，接受任意预发布版本"},
-			{Key: "allow_downgrade", Type: plugin.ConfigTypeBool, Default: false,
-				Description: "允许 apply 安装低于当前 distribution 版本的 Release"},
-			{Key: "checksum", Type: plugin.ConfigTypeBool, Default: true,
-				Description: "要求 checksums.txt 的 sha256 校验（关闭时必须配置 attestation_command）"},
-			{Key: "attestation_command", Type: plugin.ConfigTypeString, Default: "",
-				Description: "来源校验命令（如 gh）；执行 <cmd> attestation verify <file> --repo <repo>"},
-			{Key: "api_token", Type: plugin.ConfigTypeString, Default: "",
-				Description: "可选 GitHub API Bearer token（支持 secret 引用；不写入日志/错误/审计）"},
-			{Key: "data_dir", Type: plugin.ConfigTypeString, Default: "",
-				Description: "pending 标记/重启器日志目录；默认 data/<tenant>/<platform>/<account>/updater"},
-			{Key: "restart_args", Type: plugin.ConfigTypeStringList, Default: []string{},
-				Description: "重启新进程时使用的参数；空表示沿用当前 os.Args[1:]"},
-			{Key: "boot_grace", Type: plugin.ConfigTypeDuration, Default: defaultBootGrace.String(),
-				Description: "新进程启动确认宽限；超过后版本不匹配则回滚"},
-		},
+		ConfigSchema: plugin.MustSchemaFor[Config](),
 		Setup: func(pctx *plugin.Context) (any, error) {
 			return setup(pctx)
 		},
@@ -558,38 +550,22 @@ func defaultDataDir(account *identity.AccountRef) string {
 }
 
 func loadConfig(raw map[string]any) (config, error) {
-	cfg := config{
-		repo:      defaultRepo,
-		channel:   defaultChannel,
-		apiBase:   defaultAPIBase,
-		checksum:  true,
-		bootGrace: defaultBootGrace,
+	decoded, err := plugin.DecodeConfig[Config](raw)
+	if err != nil {
+		return config{}, fmt.Errorf("updater: %w", err)
 	}
-	if raw != nil {
-		cfg.repo = configString(raw, "repo", cfg.repo)
-		cfg.channel = strings.ToLower(strings.TrimSpace(configString(raw, "channel", cfg.channel)))
-		cfg.apiBase = strings.TrimRight(configString(raw, "api_base", cfg.apiBase), "/")
-		cfg.allowPrerelease = configBool(raw, "allow_prerelease", cfg.allowPrerelease)
-		cfg.allowDowngrade = configBool(raw, "allow_downgrade", cfg.allowDowngrade)
-		cfg.checksum = configBool(raw, "checksum", cfg.checksum)
-		cfg.attestationCommand = strings.TrimSpace(configString(raw, "attestation_command", ""))
-		cfg.apiToken = strings.TrimSpace(configString(raw, "api_token", ""))
-		cfg.dataDir = strings.TrimSpace(configString(raw, "data_dir", ""))
-		cfg.restartArgs = configStrings(raw, "restart_args")
-		if value, ok := raw["boot_grace"]; ok {
-			switch v := value.(type) {
-			case time.Duration:
-				cfg.bootGrace = v
-			case string:
-				parsed, err := time.ParseDuration(strings.TrimSpace(v))
-				if err != nil {
-					return config{}, fmt.Errorf("updater: boot_grace 不是合法时长 %q: %w", v, err)
-				}
-				cfg.bootGrace = parsed
-			default:
-				return config{}, fmt.Errorf("updater: boot_grace 类型错误 %T", value)
-			}
-		}
+	cfg := config{
+		repo:               strings.TrimSpace(decoded.Repo),
+		channel:            strings.ToLower(strings.TrimSpace(decoded.Channel)),
+		apiBase:            strings.TrimRight(decoded.APIBase, "/"),
+		allowPrerelease:    decoded.AllowPrerelease,
+		allowDowngrade:     decoded.AllowDowngrade,
+		checksum:           decoded.Checksum,
+		attestationCommand: strings.TrimSpace(decoded.AttestationCommand),
+		apiToken:           strings.TrimSpace(decoded.APIToken),
+		dataDir:            strings.TrimSpace(decoded.DataDir),
+		restartArgs:        append([]string(nil), decoded.RestartArgs...),
+		bootGrace:          decoded.BootGrace,
 	}
 	switch cfg.channel {
 	case "stable", "rc", "beta":
@@ -697,36 +673,6 @@ func drainFromServices(services map[string]any) func() bool {
 			value := v
 			return func() bool { return value }
 		}
-	}
-	return nil
-}
-
-func configString(raw map[string]any, key, def string) string {
-	if v, ok := raw[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func configBool(raw map[string]any, key string, def bool) bool {
-	if v, ok := raw[key].(bool); ok {
-		return v
-	}
-	return def
-}
-
-func configStrings(raw map[string]any, key string) []string {
-	switch v := raw[key].(type) {
-	case []string:
-		return append([]string(nil), v...)
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
 	}
 	return nil
 }

@@ -249,7 +249,7 @@ accounts:
   updater:
     enabled: false
     boot_grace: 5s
-  permission:
+  about:
     some_future_key: true
 `+base)
 		if err != nil {
