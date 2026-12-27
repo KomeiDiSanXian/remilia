@@ -335,7 +335,8 @@ func TestContextCloneDeadlineAndNil708(t *testing.T) {
 	}
 	clone.Cancel()
 	// SetStdContext(nil) 归一化为 Background；普通 Context Cancel 无效果。
-	expired.SetStdContext(nil)
+	var nilStd context.Context
+	expired.SetStdContext(nilStd)
 	if expired.Context() == nil || expired.Context().Err() != nil {
 		t.Fatalf("SetStdContext(nil) = %v", expired.Context())
 	}
