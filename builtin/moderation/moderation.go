@@ -161,7 +161,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("moderation: engine is required")
 	}
-	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	cfg, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return nil, fmt.Errorf("moderation: %w", err)
 	}
@@ -184,10 +184,10 @@ func setup(pctx *plugin.Context) (any, error) {
 		maxMute:     maxMute,
 		rings:       make(map[string]*chatRing),
 	}
-	if resolver, ok := plugin.OptionalService[identity.Resolver](pctx, "identity"); ok {
+	if resolver, ok := pctx.OptionalService[identity.Resolver]("identity"); ok {
 		p.resolver = resolver
 	}
-	if manager, ok := plugin.OptionalService[identity.Manager](pctx, "identity"); ok && manager.Enabled() && pctx.Account != nil {
+	if manager, ok := pctx.OptionalService[identity.Manager]("identity"); ok && manager.Enabled() && pctx.Account != nil {
 		p.subjectStore, _ = manager.SharedStore(pctx.Account.Tenant)
 	}
 	p.register()

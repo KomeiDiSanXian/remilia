@@ -379,60 +379,55 @@ func (c *Context) All() map[string]any {
 	return out
 }
 
-// GetString 读取字符串值；键不存在或类型不匹配返回 "", false。
-func (c *Context) GetString(key string) (string, bool) {
+// GetAs 按请求类型读取字符串键扩展值；键不存在或类型不匹配返回 (zero, false)。
+// nil Context 安全。
+func (c *Context) GetAs[T any](key string) (T, bool) {
+	var zero T
 	v, ok := c.Get(key)
 	if !ok {
-		return "", false
+		return zero, false
 	}
-	s, ok := v.(string)
-	return s, ok
+	typed, ok := v.(T)
+	if !ok {
+		return zero, false
+	}
+	return typed, true
+}
+
+// MustGetAs 读取指定类型的扩展值；键不存在或类型不匹配返回零值。nil Context 安全。
+func (c *Context) MustGetAs[T any](key string) T {
+	typed, _ := c.GetAs[T](key)
+	return typed
+}
+
+// GetString 读取字符串值；键不存在或类型不匹配返回 "", false。
+func (c *Context) GetString(key string) (string, bool) {
+	return c.GetAs[string](key)
 }
 
 // MustGetString 读取字符串值；键不存在或类型不匹配返回空字符串。
 func (c *Context) MustGetString(key string) string {
-	s, _ := c.GetString(key)
-	return s
+	return c.MustGetAs[string](key)
 }
 
 // GetInt 读取 int 值；键不存在或类型不匹配返回 0, false。
 func (c *Context) GetInt(key string) (int, bool) {
-	v, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	n, ok := v.(int)
-	return n, ok
+	return c.GetAs[int](key)
 }
 
 // GetInt64 读取 int64 值；键不存在或类型不匹配返回 0, false。
 func (c *Context) GetInt64(key string) (int64, bool) {
-	v, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	n, ok := v.(int64)
-	return n, ok
+	return c.GetAs[int64](key)
 }
 
 // GetBool 读取 bool 值；键不存在或类型不匹配返回 false, false。
 func (c *Context) GetBool(key string) (bool, bool) {
-	v, ok := c.Get(key)
-	if !ok {
-		return false, false
-	}
-	b, ok := v.(bool)
-	return b, ok
+	return c.GetAs[bool](key)
 }
 
 // GetFloat64 读取 float64 值；键不存在或类型不匹配返回 0, false。
 func (c *Context) GetFloat64(key string) (float64, bool) {
-	v, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	f, ok := v.(float64)
-	return f, ok
+	return c.GetAs[float64](key)
 }
 
 // Ext 返回类型键扩展存储（#708）；未使用前不分配，nil 上下文返回 nil。

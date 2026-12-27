@@ -156,7 +156,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
+	offline, _ := pctx.OptionalService[bool](plugin.ServiceOffline)
 	var store historyStore
 	if offline {
 		// #345：离线回放使用空存储，Setup 与事件处理都不得触碰生产归档目录。
@@ -200,7 +200,7 @@ func setup(pctx *plugin.Context) (any, error) {
 }
 
 func loadConfig(pctx *plugin.Context) (config, error) {
-	decoded, err := plugin.DecodeConfig[Config](pctx.Config)
+	decoded, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return config{}, fmt.Errorf("messagelog: %w", err)
 	}

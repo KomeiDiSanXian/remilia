@@ -896,7 +896,7 @@ func New() *plugin.Descriptor {
 		},
 		ConfigSchema: plugin.MustSchemaFor[Config](),
 		Setup: func(pctx *plugin.Context) (any, error) {
-			cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+			cfg, err := pctx.DecodeConfig[Config]()
 			if err != nil {
 				return nil, err
 			}
@@ -916,8 +916,8 @@ func New() *plugin.Descriptor {
 				return nil, err
 			}
 			// 可选依赖/服务示例（声明依赖后使用）：
-			// if storage, ok := plugin.OptionalService[Storage](pctx, "storage"); ok { ... }
-			// storage, err := plugin.WatchDependency[Storage](pctx, "storage")
+			// if storage, ok := pctx.OptionalService[Storage]("storage"); ok { ... }
+			// storage, err := pctx.WatchDependency[Storage]("storage")
 			return current, nil
 		},
 		Activate: func(pctx *plugin.Context) error {
@@ -944,7 +944,7 @@ func New() *plugin.Descriptor {
 			if !ok {
 				return nil, fmt.Errorf("{{NAME}}: unexpected instance type %T", prev)
 			}
-			cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+			cfg, err := pctx.DecodeConfig[Config]()
 			if err != nil {
 				return nil, err
 			}
@@ -1181,7 +1181,7 @@ remilia plugin validate --dir . --json
 ## 配置
 
 {{BT}}config.go{{BT}} 是配置的唯一权威定义；{{BT}}plugin.MustSchemaFor[Config](){{BT}} 生成
-ConfigSchema，Setup/Reload 通过 {{BT}}plugin.DecodeConfig[Config](pctx.Config){{BT}} 解码，不再手写
+ConfigSchema，Setup/Reload 通过 {{BT}}pctx.DecodeConfig[Config](){{BT}} 解码，不再手写
 {{BT}}pctx.Config["key"].(T){{BT}} 断言。示例：
 
 {{BT}}{{BT}}{{BT}}yaml
@@ -1224,8 +1224,8 @@ if err := reg.Register({{PKG}}.New); err != nil {
 ## 依赖、能力与生命周期
 
 - 声明依赖：在 {{BT}}plugin.go{{BT}} 的 Manifest 中取消注释 {{BT}}Deps: []string{"storage"}{{BT}}
-  （必选）或 {{BT}}OptionalDeps{{BT}}（可选）；用 {{BT}}plugin.RequireService[T](pctx, "storage"){{BT}}
-  读取一次快照，或用 {{BT}}plugin.WatchDependency[T](pctx, "storage"){{BT}} 跟随依赖 Reload/Disable/Enable。
+  （必选）或 {{BT}}OptionalDeps{{BT}}（可选）；用 {{BT}}pctx.RequireService[T]("storage"){{BT}}
+  读取一次快照，或用 {{BT}}pctx.WatchDependency[T]("storage"){{BT}} 跟随依赖 Reload/Disable/Enable。
 - 模板 Manifest 已声明 {{BT}}Capabilities: [{{CAPS}}]{{BT}}。**Native 与 WASM 的能力模型不同**：
   Native/Builtin 是进程内可信代码，{{BT}}Manifest.Capabilities{{BT}} 只作声明元数据，**不会**提供沙箱级权限隔离；
   只有 WASM 沙箱会默认拒绝未声明的能力调用。需要能力隔离时请使用 WASM 插件。

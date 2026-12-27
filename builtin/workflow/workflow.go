@@ -129,7 +129,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Account != nil {
 		account = *pctx.Account
 	}
-	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
+	offline, _ := pctx.OptionalService[bool](plugin.ServiceOffline)
 	root, cancel := context.WithCancel(context.Background())
 	p := &Plugin{
 		root:       root,
@@ -544,7 +544,7 @@ func metricSamples(values map[string]int64, label string) []plugin.MetricSample 
 }
 
 func aiResolver(pctx *plugin.Context) func() coreworkflow.AIService {
-	handle, handleErr := plugin.WatchDependency[coreworkflow.AIService](pctx, "ai")
+	handle, handleErr := pctx.WatchDependency[coreworkflow.AIService]("ai")
 	initialLive := false
 	if handleErr == nil {
 		_, initialLive = handle.Current()
@@ -559,14 +559,14 @@ func aiResolver(pctx *plugin.Context) func() coreworkflow.AIService {
 				return nil
 			}
 		}
-		if svc, ok := plugin.OptionalService[coreworkflow.AIService](pctx, coreworkflow.ServiceAIService); ok {
+		if svc, ok := pctx.OptionalService[coreworkflow.AIService](coreworkflow.ServiceAIService); ok {
 			return svc
 		}
 		if pctx == nil {
 			return nil
 		}
 		if inst, ok := pctx.ResolveDep("ai"); ok {
-			if svc, ok := inst.Value.(coreworkflow.AIService); ok {
+			if svc, ok := inst.As[coreworkflow.AIService](); ok {
 				return svc
 			}
 		}
@@ -575,6 +575,6 @@ func aiResolver(pctx *plugin.Context) func() coreworkflow.AIService {
 }
 
 func egressFromContext(pctx *plugin.Context) coreworkflow.EgressPublisher {
-	pub, _ := plugin.OptionalService[coreworkflow.EgressPublisher](pctx, coreworkflow.ServiceEgress)
+	pub, _ := pctx.OptionalService[coreworkflow.EgressPublisher](coreworkflow.ServiceEgress)
 	return pub
 }

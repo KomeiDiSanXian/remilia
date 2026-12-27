@@ -15,9 +15,9 @@ v2 插件是**函数式 Descriptor**：一个 `plugin.Factory` 返回全新的 `
 | **Plugin Metadata** | 声明插件身份、版本、scope、来源、依赖、能力与状态命名空间 | `plugin.Manifest`、`plugin.Descriptor`、`plugin.Factory` | 本文第 2 节、[插件 API](plugin-api.md) |
 | **Lifecycle** | 初始化、启动、停止、拆除与可选原位重载 | `Descriptor.Setup/Activate/Deactivate/Teardown/Reload` | 本文第 3 节 |
 | **Resources** | 生命周期绑定的 goroutine、取消、closer 与清理 | `plugin.NewResources`、`Resources.Go/AddCloser/AddCleanup/AddCancel/Start/Stop/Close` | [资源作用域](plugin-resources.md) |
-| **Config** | 单一类型化配置定义生成 ConfigSchema 并解码 | `plugin.MustSchemaFor[T]`、`plugin.SchemaFor[T]`、`plugin.DecodeConfig[T]`；兼容旧 `ConfigSchema` | [类型化配置](plugin-config.md)、本文 4.1 |
+| **Config** | 单一类型化配置定义生成 ConfigSchema 并解码 | `plugin.MustSchemaFor[T]`、`plugin.SchemaFor[T]`、`(*plugin.Context).DecodeConfig[T]()`/`plugin.DecodeConfig[T]`；兼容旧 `ConfigSchema` | [类型化配置](plugin-config.md)、本文 4.1 |
 | **Event** | 接收消息/事件并回复或发出效果 | `plugin.RegisterCommand`、`Context.Engine.OnDefinition/OnCommand/OnRegex/...`、`engine.Context.Reply/Emit` | 本文第 6 节、[命令系统](command-system.md) |
-| **Services / Dependencies** | 获取框架服务、同 scope 依赖快照与实时依赖句柄 | `RequireService[T]`、`OptionalService[T]`、`WatchDependency[T]`、`Context.PluginName`、`Context.ResolveDep`/`DepStale` | [服务与依赖](plugin-services.md)、本文 4.2 |
+| **Services / Dependencies** | 获取框架服务、同 scope 依赖快照与实时依赖句柄 | `(*Context).RequireService[T]`、`OptionalService[T]`、`WatchDependency[T]`、`ServiceInstance.As[T]`、`Context.PluginName`、`Context.ResolveDep`/`DepStale` | [服务与依赖](plugin-services.md)、本文 4.2 |
 | **State** | 持久化插件自己的状态，遵守 namespace 所有权 | `Context.State`（`state.Store`）、`Manifest.StateNamespaces`、`StateSchemaVersion` | 本文第 5 节、[插件 API](plugin-api.md) |
 | **Capability** | 声明能力需求（WASM 强制执行；Native/Builtin 仅元数据） | `Manifest.Capabilities`、`plugin.Capability*` | 本文第 2 节、[WASM 运行时](../06-plugins/WASM_RUNTIME.md) |
 | **Commands** | 一次注册到多个事件类型并生成稳定 ID | `plugin.RegisterCommand`、`plugin.RegisterCommandWith`、`plugin.CommandOptions` | [命令注册辅助](plugin-commands.md) |
@@ -220,7 +220,7 @@ func (p *Plugin) Teardown(pctx *plugin.Context) error   { return p.resources.Clo
 
 ### 4.1 类型化配置（`ConfigSchema` / `ValidateConfig`）
 
-推荐维护**一份 Go 结构体定义**：`plugin.SchemaFor[T]`/`plugin.MustSchemaFor[T]` 从字段与 `plugin` 标签派生 `ConfigSchema`，`plugin.DecodeConfig[T]` 用同一份 schema 校验、填默认值并解码；`--check`、Host Setup、`ReloadPluginConfig`、`Registry.ValidatePluginConfigs` 与插件自身使用完全相同的校验规则。详细标签语法/支持类型/一致性保证见 [类型化配置](plugin-config.md)。
+推荐维护**一份 Go 结构体定义**：`plugin.SchemaFor[T]`/`plugin.MustSchemaFor[T]` 从字段与 `plugin` 标签派生 `ConfigSchema`，`pctx.DecodeConfig[T]()`（或包级 `plugin.DecodeConfig[T](raw)` 处理原始 map）用同一份 schema 校验、填默认值并解码；`--check`、Host Setup、`ReloadPluginConfig`、`Registry.ValidatePluginConfigs` 与插件自身使用完全相同的校验规则。详细标签语法/支持类型/一致性保证见 [类型化配置](plugin-config.md)。
 
 ```go
 type Config struct {
@@ -234,7 +234,7 @@ Descriptor{
     Manifest:     plugin.Manifest{/* ... */},
     ConfigSchema: plugin.MustSchemaFor[Config](),
     Setup: func(pctx *plugin.Context) (any, error) {
-        cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+        cfg, err := pctx.DecodeConfig[Config]()
         if err != nil {
             return nil, err
         }
@@ -289,11 +289,11 @@ ConfigSchema: []plugin.ConfigField{
 
 ```go
 // Setup 时一次性快照：框架服务或同 scope 依赖；错误包含插件名/服务键/期望类型/可用键。
-schedulerCfg, err := plugin.RequireService[scheduler.ServiceConfig](pctx, plugin.ServiceScheduler)
-cache, ok := plugin.OptionalService[myCache](pctx, "media") // 缺失/错误类型/nil 返回 (zero,false)
+schedulerCfg, err := pctx.RequireService[scheduler.ServiceConfig](plugin.ServiceScheduler)
+cache, ok := pctx.OptionalService[myCache]("media") // 缺失/错误类型/nil 返回 (zero,false)
 
 // 持续访问声明依赖：Manifest.Deps / OptionalDeps 中声明的名称才能创建句柄。
-dep, err := plugin.WatchDependency[*Storage](pctx, "storage")
+dep, err := pctx.WatchDependency[*Storage]("storage")
 if err != nil {
     return nil, err // 未声明依赖时立即报错并列出已声明依赖
 }
@@ -301,8 +301,8 @@ current, err := dep.MustCurrent() // 每次通过 ResolveDep 解析当前 genera
 stale, _ := dep.Stale()             // 与 Context.DepStale 一致，判断 Setup 快照是否过期
 ```
 
-- `RequireService[T]` / `OptionalService[T]` 读取 `Context.Services` 快照，**不会**随依赖 Reload/Disable/Enable 自动更新。
-- `WatchDependency[T]` 返回 `*plugin.DependencyHandle[T]`：`Current() (T,bool)`、`MustCurrent() (T,error)`、`Stale() (bool,bool)`、`Name()`；类型名用 `DependencyHandle` 避免与 Manifest 约束别名 `plugin.Dependency` 冲突。
+- `(*Context).RequireService[T]` / `OptionalService[T]` 读取 `Context.Services` 快照，**不会**随依赖 Reload/Disable/Enable 自动更新（包级 `plugin.RequireService`/`OptionalService` 是同语义兼容包装）。
+- `(*Context).WatchDependency[T]` 返回 `*plugin.DependencyHandle[T]`：`Current() (T,bool)`、`MustCurrent() (T,error)`、`Stale() (bool,bool)`、`Name()`；类型名用 `DependencyHandle` 避免与 Manifest 约束别名 `plugin.Dependency` 冲突。`ServiceInstance.As[T]()` 可安全提取 `ResolveDep` 结果（缺失/错误类型/typed nil 返回 `(zero,false)`）。
 - `Context.PluginName` 可在任意生命周期回调中标识当前插件。常用服务常量见 [服务与依赖](plugin-services.md)；依赖变化通知仍通过 `TopicPluginDependencyChanged` 发布。必选依赖方仍加载时，依赖的 Reload/Disable 会被 Host 显式拒绝。
 
 ## 5. 状态、效果与调度
@@ -444,10 +444,10 @@ def := command.Definition{
 |---|---|
 | 在 `Setup` 里连接平台/起 goroutine | 移到 `Activate`，用 `plugin.Resources` 启动并在 `Deactivate` 停止 |
 | 用 `plugin.Descriptor{SetupContext...}` | 改用 `Manifest` + `Setup(*plugin.Context)` |
-| 认为 `ctx.Services["platform"]` 一定存在 | 用 `plugin.RequireService[T]`/`OptionalService[T]`（或 `transport.As`），处理缺失/类型错误/`ErrNotSupported` |
-| 手写 `pctx.Config["key"].(T)` 与默认值 | 用单一 Go `Config` + `plugin.MustSchemaFor[T]`/`DecodeConfig[T]` |
+| 认为 `ctx.Services["platform"]` 一定存在 | 用 `ctx.RequireService[T]`/`ctx.OptionalService[T]`（或 `transport.As`），处理缺失/类型错误/`ErrNotSupported` |
+| 手写 `pctx.Config["key"].(T)` 与默认值 | 用单一 Go `Config` + `plugin.MustSchemaFor[T]` + `pctx.DecodeConfig[T]()` |
 | 认为 Native 声明 `Capabilities` 就有沙箱隔离 | Native/Builtin 是进程内可信代码，`Capabilities` 仅元数据；需要隔离使用 WASM |
-| 依赖 reload 后仍使用 `Context.Services` 旧引用 | 用 `plugin.WatchDependency[T]`（`Current`/`MustCurrent`/`Stale`）或订阅依赖变化事件 |
+| 依赖 reload 后仍使用 `Context.Services` 旧引用 | 用 `pctx.WatchDependency[T]`（`Current`/`MustCurrent`/`Stale`）或订阅依赖变化事件 |
 | 依赖 account 插件却声明 node scope | 调整 scope；依赖只能向更宽 scope |
 | 配置键用目录名 | 用 Manifest `Name`（如 `i18n`，不是 `lang`） |
 

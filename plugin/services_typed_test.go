@@ -36,23 +36,23 @@ func TestRequireAndOptionalService794(t *testing.T) {
 		},
 	}
 
-	gotCfg, err := RequireService[scheduler.ServiceConfig](ctx, ServiceScheduler)
+	gotCfg, err := ctx.RequireService[scheduler.ServiceConfig](ServiceScheduler)
 	if err != nil {
 		t.Fatalf("RequireService(scheduler): %v", err)
 	}
 	if !reflectServiceConfigEqual(gotCfg, serviceCfg) {
 		t.Fatalf("RequireService(scheduler) = %+v, want %+v", gotCfg, serviceCfg)
 	}
-	gotIdentity, err := RequireService[*typedServiceFake](ctx, "identity")
+	gotIdentity, err := ctx.RequireService[*typedServiceFake]("identity")
 	if err != nil || gotIdentity != identity {
 		t.Fatalf("RequireService(identity) = %v/%v, want %p", gotIdentity, err, identity)
 	}
-	gotInterface, err := RequireService[typedServiceManager](ctx, "identity")
+	gotInterface, err := ctx.RequireService[typedServiceManager]("identity")
 	if err != nil || gotInterface.ID() != "identity-1" {
 		t.Fatalf("RequireService(interface) = %v/%v, want identity-1", gotInterface, err)
 	}
 
-	if _, err := RequireService[*typedServiceFake](ctx, "missing"); err == nil ||
+	if _, err := ctx.RequireService[*typedServiceFake]("missing"); err == nil ||
 		!strings.Contains(err.Error(), `plugin "demo"`) ||
 		!strings.Contains(err.Error(), `"missing"`) ||
 		!strings.Contains(err.Error(), "is not available") ||
@@ -60,21 +60,21 @@ func TestRequireAndOptionalService794(t *testing.T) {
 		!strings.Contains(err.Error(), "available: identity, nil, scheduler, typednil, wrong") {
 		t.Fatalf("missing service err = %v", err)
 	}
-	if _, err := RequireService[string](ctx, "identity"); err == nil ||
+	if _, err := ctx.RequireService[string]("identity"); err == nil ||
 		!strings.Contains(err.Error(), "want string") ||
 		!strings.Contains(err.Error(), "got *plugin.typedServiceFake") {
 		t.Fatalf("wrong type err = %v", err)
 	}
-	if _, err := RequireService[*typedServiceFake](ctx, "nil"); err == nil ||
+	if _, err := ctx.RequireService[*typedServiceFake]("nil"); err == nil ||
 		!strings.Contains(err.Error(), "is nil") ||
 		!strings.Contains(err.Error(), "want *plugin.typedServiceFake") {
 		t.Fatalf("untyped nil err = %v", err)
 	}
-	if _, err := RequireService[*typedServiceFake](ctx, "typednil"); err == nil ||
+	if _, err := ctx.RequireService[*typedServiceFake]("typednil"); err == nil ||
 		!strings.Contains(err.Error(), "is nil") {
 		t.Fatalf("typed nil err = %v", err)
 	}
-	if _, err := RequireService[any](ctx, "typednil"); err == nil ||
+	if _, err := ctx.RequireService[any]("typednil"); err == nil ||
 		!strings.Contains(err.Error(), "is nil") {
 		t.Fatalf("typed nil stored as any err = %v", err)
 	}
@@ -83,19 +83,19 @@ func TestRequireAndOptionalService794(t *testing.T) {
 		t.Fatalf("nil context err = %v", err)
 	}
 	emptyCtx := &Context{PluginName: "empty"}
-	if _, err := RequireService[string](emptyCtx, "x"); err == nil ||
+	if _, err := emptyCtx.RequireService[string]("x"); err == nil ||
 		!strings.Contains(err.Error(), "available: none") {
 		t.Fatalf("empty services err = %v", err)
 	}
 
-	if value, ok := OptionalService[scheduler.ServiceConfig](ctx, ServiceScheduler); !ok || !reflectServiceConfigEqual(value, serviceCfg) {
+	if value, ok := ctx.OptionalService[scheduler.ServiceConfig](ServiceScheduler); !ok || !reflectServiceConfigEqual(value, serviceCfg) {
 		t.Fatalf("OptionalService(scheduler) = %+v/%v", value, ok)
 	}
-	if value, ok := OptionalService[*typedServiceFake](ctx, "identity"); !ok || value != identity {
+	if value, ok := ctx.OptionalService[*typedServiceFake]("identity"); !ok || value != identity {
 		t.Fatalf("OptionalService(identity) = %v/%v", value, ok)
 	}
 	for _, name := range []string{"missing", "wrong", "nil", "typednil", "", "unknown"} {
-		if value, ok := OptionalService[*typedServiceFake](ctx, name); ok || value != nil {
+		if value, ok := ctx.OptionalService[*typedServiceFake](name); ok || value != nil {
 			t.Fatalf("OptionalService(%q) = %v/%v, want zero/false", name, value, ok)
 		}
 	}
@@ -113,7 +113,7 @@ func TestWatchDependencyValidation794(t *testing.T) {
 		PluginName:   "demo",
 		declaredDeps: map[string]bool{"base": true, "optbase": true},
 	}
-	handle, err := WatchDependency[*typedServiceFake](ctx, "base")
+	handle, err := ctx.WatchDependency[*typedServiceFake]("base")
 	if err != nil {
 		t.Fatalf("WatchDependency declared: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestWatchDependencyValidation794(t *testing.T) {
 		t.Fatalf("Stale() = %v/%v, Context.DepStale = %v/%v", stale, known, ctxStale, ctxKnown)
 	}
 
-	if _, err := WatchDependency[*typedServiceFake](ctx, "other"); err == nil ||
+	if _, err := ctx.WatchDependency[*typedServiceFake]("other"); err == nil ||
 		!strings.Contains(err.Error(), `"other"`) ||
 		!strings.Contains(err.Error(), "not declared") ||
 		!strings.Contains(err.Error(), "declared: base, optbase") {
@@ -148,7 +148,7 @@ func TestWatchDependencyValidation794(t *testing.T) {
 		!strings.Contains(err.Error(), "context is nil") {
 		t.Fatalf("nil context err = %v", err)
 	}
-	if _, err := WatchDependency[*typedServiceFake](ctx, ""); err == nil ||
+	if _, err := ctx.WatchDependency[*typedServiceFake](""); err == nil ||
 		!strings.Contains(err.Error(), "dependency name is required") {
 		t.Fatalf("empty dependency name err = %v", err)
 	}
@@ -232,28 +232,28 @@ func TestTypedDependencyLifecycleContract794(t *testing.T) {
 					t.Errorf("Setup PluginName = %q, want feature", pctx.PluginName)
 				}
 				var err error
-				reqSnap, err = RequireService[*typedDepInstance](pctx, "reqbase")
+				reqSnap, err = pctx.RequireService[*typedDepInstance]("reqbase")
 				if err != nil {
 					return nil, err
 				}
 				var ok bool
-				optSnap, ok = OptionalService[*typedDepInstance](pctx, "optbase")
+				optSnap, ok = pctx.OptionalService[*typedDepInstance]("optbase")
 				if !ok {
 					return nil, fmt.Errorf("optional dependency optbase missing at Setup")
 				}
-				reqWatch, err = WatchDependency[*typedDepInstance](pctx, "reqbase")
+				reqWatch, err = pctx.WatchDependency[*typedDepInstance]("reqbase")
 				if err != nil {
 					return nil, err
 				}
-				optWatch, err = WatchDependency[*typedDepInstance](pctx, "optbase")
+				optWatch, err = pctx.WatchDependency[*typedDepInstance]("optbase")
 				if err != nil {
 					return nil, err
 				}
-				wrongWatch, err = WatchDependency[string](pctx, "reqbase")
+				wrongWatch, err = pctx.WatchDependency[string]("reqbase")
 				if err != nil {
 					return nil, err
 				}
-				if _, err := WatchDependency[*typedDepInstance](pctx, "undeclared"); err == nil ||
+				if _, err := pctx.WatchDependency[*typedDepInstance]("undeclared"); err == nil ||
 					!strings.Contains(err.Error(), "declared: optbase, reqbase") {
 					return nil, fmt.Errorf("undeclared WatchDependency err = %v", err)
 				}
@@ -328,7 +328,7 @@ func TestTypedDependencyLifecycleContract794(t *testing.T) {
 	if stale, known := optWatch.Stale(); stale != func() bool { s, _ := capturedCtx.DepStale("optbase"); return s }() || !known {
 		t.Fatal("optWatch.Stale must match Context.DepStale after disable")
 	}
-	if got, ok := OptionalService[*typedDepInstance](capturedCtx, "optbase"); !ok || got != optSnap {
+	if got, ok := capturedCtx.OptionalService[*typedDepInstance]("optbase"); !ok || got != optSnap {
 		t.Fatalf("OptionalService snapshot changed after disable: %v/%v", got, ok)
 	}
 
@@ -376,10 +376,10 @@ func TestTypedDependencyLifecycleContract794(t *testing.T) {
 	}
 
 	// 快照引用永远不随依赖变化自动更新。
-	if got, err := RequireService[*typedDepInstance](capturedCtx, "reqbase"); err != nil || got != reqSnap {
+	if got, err := capturedCtx.RequireService[*typedDepInstance]("reqbase"); err != nil || got != reqSnap {
 		t.Fatalf("RequireService snapshot = %v/%v, want %p", got, err, reqSnap)
 	}
-	if got, ok := OptionalService[*typedDepInstance](capturedCtx, "optbase"); !ok || got != optSnap {
+	if got, ok := capturedCtx.OptionalService[*typedDepInstance]("optbase"); !ok || got != optSnap {
 		t.Fatalf("OptionalService snapshot = %v/%v, want %p", got, ok, optSnap)
 	}
 
