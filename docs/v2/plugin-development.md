@@ -267,14 +267,21 @@ func configString(cfg map[string]any, key, def string) string {
 go test ./examples/plugins/hello -run TestHello -v
 go run ./tools/pluginlint ./examples/plugins/hello
 
+# 原生插件公开测试工具（Plugin Testing Kit，真实 Host + 假平台/出站/状态/依赖 fixture）
+go test ./plugin/plugintest -v
+
 # 外部 WASM 插件（#425）
 remilia plugin test --dir <plugin-dir>
 ```
 
-- 用 `state.NewMemory()`、`engine.New()` 做单元测试；参考 `examples/plugins/hello/hello_test.go`
+- 纯 handler/配置逻辑可直接做单元测试；需要真实 Host 生命周期、配置校验、依赖刷新、`Disable`/`Enable`、`Reload` 或 Outbox 断言时使用
+  `plugin/plugintest`：`env := plugintest.New(t)` + `Install`/`Start` + 事件注入 + `AssertReply`/`AssertReplies`/`AssertNoReplies`，见
+  [v2 插件测试指南](plugin-testing.md)。
+- 也可用 `state.NewMemory()`、`engine.New()` 做更底层的单元测试；参考 `examples/plugins/hello/hello_test.go`
   与 `builtin/ping/ping_test.go`（完整 Host 启动与命令处理）。
 - 处理器可能被并发调用；不要共享可变全局状态。
 - 注册的 matcher 必须能被 `Engine.Validate()` 校验（命令名、正则等）。
+- 测试保持确定性：用 channel/`sync.WaitGroup`/barrier/可控时钟同步，不要用 `time.Sleep` 或真实耗时阈值。
 
 ## 8. 运维扩展：指标、健康、doctor 与 admin 路由（#426）
 
@@ -346,6 +353,7 @@ def := command.Definition{
 ## 相关
 
 - [v2 插件 API 参考](plugin-api.md)
+- [v2 插件测试指南](plugin-testing.md)
 - [v2 兼容性矩阵](compatibility.md)（旧状态迁移、APIVersion 校验、降级/回滚）
 - [v2 架构约束](architecture.md)（依赖方向、禁止导入与可执行 archlint）
 - [v2 命令系统](command-system.md)
