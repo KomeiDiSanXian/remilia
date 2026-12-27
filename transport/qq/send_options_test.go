@@ -327,7 +327,7 @@ func TestQQSendPromptWakeupVerify847(t *testing.T) {
 		})
 	}
 
-	// 流式消息拒绝这些发送选项。
+	// 流式消息拒绝这些发送选项（suggest_prompt/is_wakeup 自 #867 起支持）。
 	now := time.Unix(1700000000, 0)
 	streamAdapter := newQQStreamAdapter829(t, &now, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{}`))
@@ -338,8 +338,7 @@ func TestQQSendPromptWakeupVerify847(t *testing.T) {
 		mutate func(*effect.Message)
 	}{
 		{"card", func(m *effect.Message) { m.Card = &effect.LinkCard{Title: "t"} }},
-		{"prompt", func(m *effect.Message) { m.SuggestPrompts = []string{"a"} }},
-		{"wakeup", func(m *effect.Message) { m.Wakeup = true }},
+		{"template", func(m *effect.Message) { m.MarkdownTemplate = &effect.MarkdownTemplate{ID: "tpl"} }},
 		{"verify", func(m *effect.Message) { m.ForceVerifyImageResource = true }},
 		{"ark", func(m *effect.Message) { m.ARK = &effect.ARKCard{TemplateID: 23} }},
 	} {

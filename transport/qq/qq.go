@@ -1149,8 +1149,18 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "qq/" + eventType
 	}
-	// #849：结构化入站字段（ARK/nudge/message_type/message_scene ext）写入 Refs。
-	applyInboundRefs(&ev, data.MessageType, data.ARKData, data.Nudge, data.MessageScene)
+	// #849/#867：结构化入站字段（ARK/nudge/message_type/message_scene ext/
+	// 完整 msg_elements 原始 JSON）写入 Refs。
+	var rawMsgElements jsonx.RawMessage
+	if len(data.MsgElements) > 0 {
+		var raw struct {
+			MsgElements jsonx.RawMessage `json:"msg_elements"`
+		}
+		if err := jsonx.Unmarshal(dataRaw, &raw); err == nil {
+			rawMsgElements = raw.MsgElements
+		}
+	}
+	applyInboundRefs(&ev, data.MessageType, data.ARKData, data.Nudge, rawMsgElements, data.MessageScene)
 	// 被动回复 ticket：消息事件用 msg_id，事件回复用外层 envelope event_id（#825）。
 	// #824：窗口按场景区分：单聊/群聊 60 分钟，频道/频道私信及其他事件 5 分钟。
 	// 频道/频道私信的事件回复支持 GUILD_MEMBER_*、MESSAGE_REACTION_* 等，
@@ -1183,17 +1193,30 @@ func sceneRefMsgIdx(scene messageScene) string {
 	return ""
 }
 
-// qqReplyToID 返回消息段中第一个有效的引用目标 ID（#845）。
-func qqReplyToID(segs []event.Segment) string {
+func qqReplySegment(segs []event.Segment) (string, bool) {
 	for _, seg := range segs {
 		if seg.Type != event.SegmentReply {
 			continue
 		}
 		if id := strings.TrimSpace(seg.ReplyToID); id != "" {
-			return id
+			return id, seg.ReplyIgnoreGetMessageError
 		}
 	}
-	return ""
+	return "", false
+}
+
+// qqMessageReference 构造引用回复对象（#845/#867）；仅当显式设置时携带
+// ignore_get_message_error。
+func qqMessageReference(segs []event.Segment) map[string]any {
+	id, ignore := qqReplySegment(segs)
+	if id == "" {
+		return nil
+	}
+	ref := map[string]any{"message_id": id}
+	if ignore {
+		ref["ignore_get_message_error"] = true
+	}
+	return ref
 }
 
 // currentMsgElement 根据 message_scene.ext 中的 msg_idx= 定位当前消息元素（#202）。
@@ -1346,12 +1369,21 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			if err != nil {
 				return transport.RawCommand{}, err
 			}
-			passiveReply = true
+			if !e.Message.Wakeup {
+				passiveReply = true
+			}
 			break
 		}
 		text := textOf(e.Message.Segments)
 		mediaType, mediaURL, mediaPath, mediaName := mediaOf(e.Message.Segments)
 		markdown := qqMarkdown(e.Message)
+		markdownTemplate, err := qqMarkdownTemplate(e.Message)
+		if err != nil {
+			return transport.RawCommand{}, err
+		}
+		if markdownTemplate != nil && (mediaType != 0 || e.Message.Card != nil || qqARK(e.Message.ARK) != nil) {
+			return transport.RawCommand{}, fmt.Errorf("%w: qq markdown template cannot be combined with media/card/ark", transport.ErrNotSupported)
+		}
 		ark := qqARK(e.Message.ARK)
 		// #847：高级按钮解析/校验只做一次，供所有场景复用。
 		var keyboard map[string]any
@@ -1393,7 +1425,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			if channel {
 				return transport.RawCommand{}, fmt.Errorf("%w: qq force_verify_image_resource is only supported in C2C/group markdown", transport.ErrNotSupported)
 			}
-			if markdown == "" || mediaType != 0 || e.Message.Card != nil || ark != nil {
+			if (markdown == "" && markdownTemplate == nil) || mediaType != 0 || e.Message.Card != nil || ark != nil {
 				return transport.RawCommand{}, errors.New("qq: force_verify_image_resource requires markdown content")
 			}
 		}
@@ -1402,7 +1434,7 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		if markdown == "" && strings.TrimSpace(e.Message.Markdown) != "" && text == "" && mediaType == 0 && e.Message.Card == nil {
 			text = qqPlainTextFallback(e.Message)
 		}
-		if text == "" && mediaType == 0 && markdown == "" && ark == nil && e.Message.Card == nil {
+		if text == "" && mediaType == 0 && markdown == "" && markdownTemplate == nil && ark == nil && e.Message.Card == nil {
 			return transport.RawCommand{}, errors.New("qq: empty content")
 		}
 		switch {
@@ -1470,6 +1502,11 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			case ark != nil:
 				// 频道消息没有 msg_type，ARK 由 ark 字段决定消息形态。
 				params["ark"] = ark
+			case markdownTemplate != nil:
+				params["markdown"] = markdownTemplate
+				if keyboard != nil {
+					params["keyboard"] = keyboard
+				}
 			case markdown != "":
 				params["markdown"] = map[string]any{"content": markdown}
 				if keyboard != nil {
@@ -1494,6 +1531,15 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			case ark != nil:
 				params["ark"] = ark
 				params["msg_type"] = 3
+			case markdownTemplate != nil:
+				if e.Message.ForceVerifyImageResource {
+					markdownTemplate["force_verify_image_resource"] = true
+				}
+				params["markdown"] = markdownTemplate
+				params["msg_type"] = 2
+				if keyboard != nil {
+					params["keyboard"] = keyboard
+				}
 			case markdown != "":
 				md := map[string]any{"content": markdown}
 				if e.Message.ForceVerifyImageResource {
@@ -1518,9 +1564,9 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 		if e.Message.Wakeup {
 			params["is_wakeup"] = true
 		}
-		// #845：群聊/单聊/频道/富媒体消息统一透传引用回复。
-		if replyTo := qqReplyToID(e.Message.Segments); replyTo != "" {
-			params["message_reference"] = map[string]any{"message_id": replyTo}
+		// #845/#867：群聊/单聊/频道/富媒体消息统一透传引用回复与忽略详情错误标记。
+		if ref := qqMessageReference(e.Message.Segments); ref != nil {
+			params["message_reference"] = ref
 		}
 	case effect.ActionReact:
 		// QQ 官方只有频道消息支持表情表态；群聊/单聊没有对应接口。
@@ -1796,6 +1842,38 @@ func qqChannelMessagePath(chatID, guildID string, dm bool) string {
 		return "/dms/" + guildID + "/messages"
 	}
 	return "/channels/" + chatID + "/messages"
+}
+
+// qqMarkdownTemplate 校验并编码 QQ Markdown 模板参数（#867）。
+func qqMarkdownTemplate(msg effect.Message) (map[string]any, error) {
+	tpl := msg.MarkdownTemplate
+	if tpl == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(msg.Markdown) != "" {
+		return nil, errors.New("qq: markdown template cannot be combined with markdown content")
+	}
+	id := strings.TrimSpace(tpl.ID)
+	if id == "" {
+		return nil, errors.New("qq: markdown template id is required")
+	}
+	out := map[string]any{"custom_template_id": id}
+	if len(tpl.Params) > 0 {
+		params := make([]any, 0, len(tpl.Params))
+		for i, param := range tpl.Params {
+			key := strings.TrimSpace(param.Key)
+			if key == "" {
+				return nil, fmt.Errorf("qq: markdown template params[%d] key is required", i)
+			}
+			if len(param.Values) == 0 {
+				return nil, fmt.Errorf("qq: markdown template params[%d] values are required", i)
+			}
+			values := append([]string(nil), param.Values...)
+			params = append(params, map[string]any{"key": key, "values": values})
+		}
+		out["params"] = params
+	}
+	return out, nil
 }
 
 // qqMarkdown 返回可直接发送的 Markdown 正文；超长或为空时返回空串，

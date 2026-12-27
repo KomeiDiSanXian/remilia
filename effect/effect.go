@@ -36,6 +36,9 @@ type Message struct {
 	// 应使用 Segments 或 PlainTextFromMarkdown 降级为纯文本。两者同时存在时
 	// Markdown 优先，Segments 作为可降级正文。
 	Markdown string `json:"markdown,omitempty"`
+	// MarkdownTemplate 使用平台模板发送 Markdown（目前 QQ 官方支持
+	// custom_template_id + params）。与 Markdown 正文互斥。
+	MarkdownTemplate *MarkdownTemplate `json:"markdown_template,omitempty"`
 	// ARK 是 QQ 官方 ARK 模板卡片（typed extra，目前仅 QQ 支持）。
 	//
 	// 这是刻意保留的平台专属例外：ARK 没有其他平台的等价物，若强行做成

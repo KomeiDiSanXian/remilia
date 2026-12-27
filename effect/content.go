@@ -80,6 +80,21 @@ type LinkCard struct {
 	ImageURL    string `json:"image_url,omitempty"`
 }
 
+// MarkdownParam 是 Markdown 模板参数（QQ custom_template_id 对应的 key/values）。
+type MarkdownParam struct {
+	Key    string   `json:"key"`
+	Values []string `json:"values"`
+}
+
+// MarkdownTemplate 是平台模板化 Markdown 消息内容。
+//
+// 目前 QQ 官方映射为 markdown.custom_template_id + params；其它平台不支持时
+// 应忽略或由调用方通过 Segments/Markdown 提供降级正文。
+type MarkdownTemplate struct {
+	ID     string          `json:"id"`
+	Params []MarkdownParam `json:"params,omitempty"`
+}
+
 // EmbedField 是 Embed 内的单个字段。
 type EmbedField struct {
 	Name   string `json:"name,omitempty"`
