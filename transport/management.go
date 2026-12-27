@@ -24,6 +24,12 @@ type GroupInfo struct {
 	MemberCount int
 	Description string
 	UnionID     string
+	// OwnerID / OwnerUnionID 是群主标识（平台提供时填充，QQ 官方文档 20261211 新增）。
+	OwnerID      string
+	OwnerUnionID string
+	// Category / Tags 是平台提供的群分类与标签（QQ 官方 group_class_text/group_tags）。
+	Category string
+	Tags     []string
 }
 
 // GroupMemberInfo 是群成员信息。
@@ -64,6 +70,149 @@ type GroupInfoProvider interface {
 	GetGroupMemberList(ctx context.Context, groupID string) ([]GroupMemberInfo, error)
 	GetGroupMember(ctx context.Context, groupID, userID string) (GroupMemberInfo, error)
 	GetJoinedGroups(ctx context.Context) ([]GroupInfo, error)
+}
+
+// GroupBotPermission 是机器人在群内的管理员权限项及群主授权状态。
+type GroupBotPermission struct {
+	Permission      string
+	GroupAuthorized bool
+}
+
+// GroupBotState 是机器人在群内的状态信息（QQ 官方 bot_state 接口）。
+type GroupBotState struct {
+	MemberID          string
+	JoinedAt          time.Time
+	AllowProactiveMsg bool
+	RecvMsgSetting    string
+	Role              event.GroupRole
+	AdminPermissions  []GroupBotPermission
+}
+
+// GroupBotStateProvider 是机器人群内状态查询能力。
+type GroupBotStateProvider interface {
+	GetGroupBotState(ctx context.Context, groupID string) (GroupBotState, error)
+}
+
+// GroupAnnouncement 是群公告或入群须知条目。
+type GroupAnnouncement struct {
+	Content       string
+	PublishTime   time.Time
+	Pinned        bool
+	PublisherID   string
+	PublisherName string
+	ReadCount     int
+	Images        []string
+	Type          string
+}
+
+// GroupAnnouncementProvider 是群公告列表查询能力（实现方负责分页并返回全部条目）。
+type GroupAnnouncementProvider interface {
+	ListGroupAnnouncements(ctx context.Context, groupID string) ([]GroupAnnouncement, error)
+}
+
+// GroupBlacklistEntry 是群黑名单中的成员信息。
+type GroupBlacklistEntry struct {
+	UserID      string
+	UnionID     string
+	DisplayName string
+	BannedAt    time.Time
+	IsBot       bool
+}
+
+// GroupBlacklistManager 是群黑名单查询与操作能力。
+type GroupBlacklistManager interface {
+	// ListGroupBlacklist 返回完整群黑名单（实现方自动分页）。
+	ListGroupBlacklist(ctx context.Context, groupID string) ([]GroupBlacklistEntry, error)
+	// UpdateGroupBlacklist 将 userIDs 加入（add=true）或移出（add=false）黑名单；
+	// 返回平台报告的失败 openid 列表。单次最多 20 个由实现方按平台约束处理。
+	UpdateGroupBlacklist(ctx context.Context, groupID string, userIDs []string, add bool) (failed []string, err error)
+}
+
+// GroupMuteScheduleRule 是定时全员禁言规则。
+type GroupMuteScheduleRule struct {
+	TaskID  string
+	StartAt time.Time
+	EndAt   time.Time
+	Enabled bool
+}
+
+// GroupMuteRecurringRule 是周期性全员禁言规则。
+type GroupMuteRecurringRule struct {
+	TaskID    string
+	Weekdays  []int
+	StartTime string
+	EndTime   string
+	Enabled   bool
+}
+
+// GroupGlobalMuteRule 是群级全员禁言配置。
+type GroupGlobalMuteRule struct {
+	Mode           string
+	ScheduleRules  []GroupMuteScheduleRule
+	RecurringRules []GroupMuteRecurringRule
+}
+
+// GroupMemberMuteState 是处于禁言中的成员状态。
+type GroupMemberMuteState struct {
+	UserID       string
+	DisplayName  string
+	UnionID      string
+	MuteExpireAt time.Time
+}
+
+// GroupMuteState 是群禁言状态（全员规则 + 成员级禁言）。
+type GroupMuteState struct {
+	GlobalRule GroupGlobalMuteRule
+	Members    []GroupMemberMuteState
+}
+
+// GroupMuteStateProvider 是群禁言状态查询能力。
+type GroupMuteStateProvider interface {
+	GetGroupMuteState(ctx context.Context, groupID string) (GroupMuteState, error)
+}
+
+// GroupJoinRequestReviewQA 是入群申请的问答校验条目。
+type GroupJoinRequestReviewQA struct {
+	Question string
+	Answer   string
+}
+
+// GroupJoinRequestVerifyInfo 是入群申请验证方式。
+type GroupJoinRequestVerifyInfo struct {
+	Method        string
+	VerifyMessage string
+	ReviewQA      []GroupJoinRequestReviewQA
+}
+
+// GroupJoinRequest 是入群申请条目。
+type GroupJoinRequest struct {
+	ID                     string
+	UserID                 string
+	UnionID                string
+	DisplayName            string
+	RiskTips               string
+	ApplyAt                time.Time
+	ApplySource            string
+	InvitedBy              string
+	IsBot                  bool
+	VerifyInfo             GroupJoinRequestVerifyInfo
+	AutoApprovedStrategyID string
+}
+
+// GroupJoinDecision 是群入群申请审批参数。
+type GroupJoinDecision struct {
+	RequestID      string
+	Approve        bool
+	RejectReason   string
+	AddToBlacklist bool
+}
+
+// GroupJoinRequestManager 是入群申请查询与审批能力。
+type GroupJoinRequestManager interface {
+	// ListGroupJoinRequests 返回完整入群申请列表（实现方自动分页）。
+	ListGroupJoinRequests(ctx context.Context, groupID string) ([]GroupJoinRequest, error)
+	// DecideGroupJoinRequest 审批 memberID 的入群申请（approve/decline）。
+	DecideGroupJoinRequest(ctx context.Context, groupID, memberID string, decision GroupJoinDecision) error
 }
 
 // UserInfoProvider 是用户信息查询能力。
