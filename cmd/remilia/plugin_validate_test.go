@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -510,69 +509,13 @@ func TestPluginValidateWasmTrustChecks799(t *testing.T) {
 	})
 }
 
-func writeNativeValidateProject799(t *testing.T, dir, name, root string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	descriptor := "schema: 1\nname: " + name + "\ntype: native\n"
-	if err := os.WriteFile(filepath.Join(dir, "plugin.yaml"), []byte(descriptor), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	goMod := "module example.com/" + name + "\n\ngo 1.27\n\nrequire github.com/KomeiDiSanXian/remilia/v2 v2.0.0\n\nreplace github.com/KomeiDiSanXian/remilia/v2 => " + filepath.ToSlash(root) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if sum, err := os.ReadFile(filepath.Join(root, "go.sum")); err == nil {
-		if err := os.WriteFile(filepath.Join(dir, "go.sum"), sum, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pluginGo := `package native_demo
-
-import "github.com/KomeiDiSanXian/remilia/v2/plugin"
-
-func Descriptor() *plugin.Descriptor {
-	return &plugin.Descriptor{
-		Manifest: plugin.Manifest{
-			APIVersion: plugin.APIVersion,
-			Name:       "` + name + `",
-			Version:    "1.0.0",
-			Scope:      plugin.ScopeAccount,
-			Source:     plugin.SourceNative,
-			Isolation:  plugin.IsolationInProc,
-		},
-	}
-}
-`
-	if err := os.WriteFile(filepath.Join(dir, "plugin.go"), []byte(pluginGo), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	pluginTest := `package native_demo
-
-import "testing"
-
-func TestManifestValid(t *testing.T) {
-	if err := Descriptor().Manifest.Validate(); err != nil {
-		t.Fatalf("manifest invalid: %v", err)
-	}
-}
-`
-	if err := os.WriteFile(filepath.Join(dir, "plugin_test.go"), []byte(pluginTest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tidy := exec.CommandContext(context.Background(), "go", "mod", "tidy")
-	tidy.Dir = dir
-	tidy.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
-	if output, err := tidy.CombinedOutput(); err != nil {
-		t.Fatalf("prepare native test project go mod tidy: %v\n%s", err, output)
-	}
-}
-
 func TestPluginValidateNativeProject799(t *testing.T) {
 	root := cmdRepoRoot(t)
 	dir := filepath.Join(t.TempDir(), "native-demo")
-	writeNativeValidateProject799(t, dir, "native-demo", root)
+	var genOut, genErr bytes.Buffer
+	if code := runPluginCommand([]string{"new", "native-demo", "--type", "native", "--dir", dir, "--sdk", root}, &genOut, &genErr); code != 0 {
+		t.Fatalf("plugin new --type native exit=%d stdout=%s stderr=%s", code, genOut.String(), genErr.String())
+	}
 
 	code, stdout, stderr := runValidateCLI799(t, "--dir", dir, "--json")
 	if code != 0 {
@@ -595,7 +538,7 @@ func TestPluginValidateNativeProject799(t *testing.T) {
 
 	t.Run("no tests", func(t *testing.T) {
 		noTestsDir := filepath.Join(t.TempDir(), "native-no-tests")
-		writeNativeValidateProject799(t, noTestsDir, "native-demo", root)
+		copyProjectDir799(t, dir, noTestsDir)
 		code, stdout, _ := runValidateCLI799(t, "--dir", noTestsDir, "--no-tests", "--json")
 		if code != 0 {
 			t.Fatalf("no-tests validate exit=%d: %s", code, stdout)
@@ -608,14 +551,14 @@ func TestPluginValidateNativeProject799(t *testing.T) {
 
 	t.Run("forbidden internal import", func(t *testing.T) {
 		badDir := filepath.Join(t.TempDir(), "native-internal")
-		writeNativeValidateProject799(t, badDir, "native-demo", root)
+		copyProjectDir799(t, dir, badDir)
 		source, err := os.ReadFile(filepath.Join(badDir, "plugin.go"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		mutated := strings.Replace(string(source),
-			`import "github.com/KomeiDiSanXian/remilia/v2/plugin"`,
-			"import (\n\t_ \"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx\"\n\t\"github.com/KomeiDiSanXian/remilia/v2/plugin\"\n)", 1)
+			`"github.com/KomeiDiSanXian/remilia/v2/plugin"`,
+			"_ \"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx\"\n\t\"github.com/KomeiDiSanXian/remilia/v2/plugin\"", 1)
 		if err := os.WriteFile(filepath.Join(badDir, "plugin.go"), []byte(mutated), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -632,7 +575,7 @@ func TestPluginValidateNativeProject799(t *testing.T) {
 
 	t.Run("failing tests", func(t *testing.T) {
 		badDir := filepath.Join(t.TempDir(), "native-failing")
-		writeNativeValidateProject799(t, badDir, "native-demo", root)
+		copyProjectDir799(t, dir, badDir)
 		if err := os.WriteFile(filepath.Join(badDir, "plugin_test.go"), []byte("package native_demo\n\nimport \"testing\"\n\nfunc TestFail(t *testing.T) { t.Fatal(\"plugin contract boom\") }\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -649,7 +592,7 @@ func TestPluginValidateNativeProject799(t *testing.T) {
 
 	t.Run("missing plugin.yaml metadata fields and files", func(t *testing.T) {
 		badDir := filepath.Join(t.TempDir(), "native-missing")
-		writeNativeValidateProject799(t, badDir, "native-demo", root)
+		copyProjectDir799(t, dir, badDir)
 		if err := os.Remove(filepath.Join(badDir, "go.mod")); err != nil {
 			t.Fatal(err)
 		}
@@ -673,31 +616,6 @@ func TestPluginValidateNativeProject799(t *testing.T) {
 		check := findValidateCheck799(report, validateStageTests, plugin.DiagnosticError, "canceled")
 		if check == nil {
 			t.Fatalf("cancellation diagnostic missing: %+v", report.Checks)
-		}
-	})
-
-	t.Run("generated native scaffold", func(t *testing.T) {
-		scaffoldDir := filepath.Join(t.TempDir(), "generated-native")
-		var stdout, stderr bytes.Buffer
-		if code := runPluginCommand([]string{"new", "generated-native", "--type", "native", "--dir", scaffoldDir, "--sdk", root}, &stdout, &stderr); code != 0 {
-			t.Fatalf("plugin new --type native exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
-		}
-		code, stdoutText, stderrText := runValidateCLI799(t, "--dir", scaffoldDir, "--json")
-		if code != 0 {
-			t.Fatalf("validate generated native scaffold exit=%d stdout=%s stderr=%s", code, stdoutText, stderrText)
-		}
-		report := parseValidateReport799(t, stdoutText)
-		if !report.OK || report.Type != "native" || report.Plugin != "generated-native" {
-			t.Fatalf("generated native scaffold report = %+v", report)
-		}
-		if findValidateCheck799(report, validateStageTests, plugin.DiagnosticInfo, "go test ./... passed") == nil {
-			t.Fatalf("generated native scaffold tests check missing: %+v", report.Checks)
-		}
-		if findValidateCheck799(report, validateStageImports, plugin.DiagnosticInfo, "public framework packages") == nil {
-			t.Fatalf("generated native scaffold imports check missing: %+v", report.Checks)
-		}
-		if findValidateCheck799(report, validateStageTrust, plugin.DiagnosticInfo, "signature requirement N/A for native") == nil {
-			t.Fatalf("generated native scaffold trust N/A check missing: %+v", report.Checks)
 		}
 	})
 }
