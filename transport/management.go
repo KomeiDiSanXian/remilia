@@ -367,6 +367,101 @@ type CommandPanelManager interface {
 	UpdateCommandPanelTargets(ctx context.Context, panelID string, patch CommandPanelTargetPatch) error
 }
 
+// BotProfile 是机器人自身资料（QQ 官方 /users/@me）。
+type BotProfile struct {
+	ID           string
+	DisplayName  string
+	AvatarURL    string
+	IsBot        bool
+	UnionID      string
+	UnionAccount string
+	// ShareURL / WelcomeMessage 来自平台响应示例的可选字段。
+	ShareURL       string
+	WelcomeMessage string
+}
+
+// BotInfoProvider 是机器人自身资料查询能力。
+type BotInfoProvider interface {
+	GetBotInfo(ctx context.Context) (BotProfile, error)
+}
+
+// GuildInfo 是频道（guild）基本信息。
+type GuildInfo struct {
+	ID          string
+	Name        string
+	IconURL     string
+	OwnerID     string
+	Owner       bool
+	MemberCount int
+	MaxMembers  int
+	Description string
+	JoinedAt    time.Time
+}
+
+// GuildChannel 是频道下的子频道。
+type GuildChannel struct {
+	ID              string
+	GuildID         string
+	Name            string
+	Type            int
+	SubType         int
+	Position        int
+	ParentID        string
+	OwnerID         string
+	PrivateType     int
+	SpeakPermission int
+	ApplicationID   string
+	Permissions     string
+}
+
+// GuildChannelCreate 是创建子频道的参数。
+type GuildChannelCreate struct {
+	Name            string
+	Type            int
+	SubType         int
+	Position        int
+	ParentID        string
+	PrivateType     int
+	PrivateUserIDs  []string
+	SpeakPermission int
+	ApplicationID   string
+}
+
+// GuildChannelPatch 是修改子频道的参数（nil 字段不修改）。
+type GuildChannelPatch struct {
+	Name            *string
+	Position        *int
+	ParentID        *string
+	PrivateType     *int
+	SpeakPermission *int
+}
+
+// DirectMessageChannel 是频道私信会话（guild/channel 标识与创建时间）。
+type DirectMessageChannel struct {
+	GuildID   string
+	ChannelID string
+	CreatedAt time.Time
+}
+
+// GuildManager 是频道与子频道管理能力（QQ 官方频道 v1 接口）。
+type GuildManager interface {
+	// ListGuilds 返回机器人所在全部频道（实现方负责分页）。
+	ListGuilds(ctx context.Context) ([]GuildInfo, error)
+	GetGuild(ctx context.Context, guildID string) (GuildInfo, error)
+	ListGuildChannels(ctx context.Context, guildID string) ([]GuildChannel, error)
+	CreateGuildChannel(ctx context.Context, guildID string, input GuildChannelCreate) (GuildChannel, error)
+	GetGuildChannel(ctx context.Context, channelID string) (GuildChannel, error)
+	UpdateGuildChannel(ctx context.Context, channelID string, patch GuildChannelPatch) (GuildChannel, error)
+	DeleteGuildChannel(ctx context.Context, channelID string) error
+	// CreateDirectMessageChannel 创建与同频道成员的私信会话。
+	CreateDirectMessageChannel(ctx context.Context, recipientID, sourceGuildID string) (DirectMessageChannel, error)
+}
+
+// ShareLinkGenerator 是机器人分享/邀请链接生成能力。
+type ShareLinkGenerator interface {
+	GenerateShareLink(ctx context.Context, callbackData string) (string, error)
+}
+
 // UserInfoProvider 是用户信息查询能力。
 type UserInfoProvider interface {
 	GetUserInfo(ctx context.Context, userID string) (UserProfile, error)

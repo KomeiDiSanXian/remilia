@@ -72,11 +72,12 @@
 
 | 官方文档接口组 | v2 状态 |
 |---|---|
-| 获取机器人详情 `/users/@me`、频道列表 `/users/@me/guilds`、频道详情/子频道 CRUD `/guilds/...`、频道成员/角色/权限/禁言、频道公告/论坛/日程/音频/小程序、私信创建 `/users/@me/dms`、分享链接 `/v2/generate_url_link` | 未实现（频道 v1 管理长尾接口；当前仅支持频道消息发送/撤回/表态/被动回复与频道事件解码） |
-| 自定义菜单 `/v2/menu` GET/PUT、指令面板 `/v2/panels` CRUD + target | 未实现（长尾管理接口） |
+| 获取机器人详情 `/users/@me`、频道列表 `/users/@me/guilds`、频道详情/子频道 CRUD `/guilds/...`、私信创建 `/users/@me/dms`、分享链接 `/v2/generate_url_link` | 已实现（#851：`GetBotInfo`、`ListGuilds`、`GetGuild`、`ListGuildChannels`、`CreateGuildChannel`、`GetGuildChannel`、`UpdateGuildChannel`、`DeleteGuildChannel`、`CreateDirectMessageChannel`、`GenerateShareLink`；列表兼容数组/对象两种响应 shape） |
+| 频道成员/角色/权限/禁言、频道公告/论坛（及已下线的日程/音频/小程序/旧公告接口） | 未实现，见 §9；已下线接口不计划实现 |
+| 自定义菜单 `/v2/menu` GET/PUT、指令面板 `/v2/panels` CRUD + target | 见 #843（PR #844） |
 | 群公告/机器人状态/黑名单/禁言/入群申请 | 已实现（#830） |
 | 素材库 / 群聊与单聊富媒体上传 / 流式消息 | 已实现（#183 / #826 / #829） |
-| 入群自动审批策略 | 未实现 |
+| 入群自动审批策略 | 已实现（#841/PR #842） |
 
 ## 7. 本轮修复与回归证据索引
 
@@ -95,6 +96,7 @@
 | #843 | #844 | 全局自定义菜单与指令面板管理 | `transport/qq/menu_panel_test.go` |
 | #845 | #846 | 引用回复 `message_reference`/入站 `ref_msg_idx` 与单聊输入中 | `transport/qq/reply_typing_test.go` |
 | #849 | 本行 PR | 入站 ARK/nudge/message_scene ext 写入 `Event.Refs` | `transport/qq/inbound_refs_test.go` |
+| #851 | 本行 PR | 机器人信息、频道/子频道 CRUD、频道私信创建、分享链接 | `transport/qq/guild_test.go` |
 
 ## 8. 一致性校验
 
@@ -108,7 +110,7 @@
 
 1. **入群自动审批策略**：`GET/POST/PATCH/DELETE /v2/groups/join_approval_strategy`、`.../{id}/execute`、`.../{id}/whitelist_users`。
 2. **自定义菜单与指令面板**：`/v2/menu`、`/v2/panels*`。
-3. **频道/频道管理 v1 长尾**：`/users/@me`、`/users/@me/guilds`、`/guilds/{id}` 及子频道/成员/角色/权限/公告/论坛/日程/音频/小程序、`/users/@me/dms`、`/v2/generate_url_link`。
+3. **频道/频道管理 v1 长尾（剩余）**：核心机器人/频道/子频道/私信会话/分享链接已由 #851 实现；剩余活跃接口：频道成员列表/详情、成员角色增删、角色列表/CRUD、子频道权限查询/修改、成员禁言（单人/批量）、频道 API 权限查询/申请、精华消息（pins）、论坛帖子（threads/thread/post）；文档标注【已下线】的频道公告旧接口、日程、音频控制、小程序接口不计划实现（仅保留历史资料）。
 4. **发送消息字段（剩余）**：图文卡片 `msg_type=8`（card/tuwen）、`suggest_prompt` 自动建议、`is_wakeup` 互动召回、`force_verify_image_resource`；按钮高级字段（`group_id`/`enter`/`reply`/`anchor`/`modal`/permission `specify_*`）、Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）。`message_reference` 与单聊输入中 `msg_type=6` 已由 #845 补齐。
 5. **入站结构化消息（剩余）**：顶层 `ark_data`/`nudge`/`message_type` 与 `message_scene.ext`（source/msg_idx/ref_msg_idx/auth_token）已由 #849 暴露到 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离），`ref_msg_idx` 引用段见 #845；剩余：`msg_elements[].ark_data`/嵌套 `msg_elements` 递归结构的完整展开、以及 `msg_elements` 被引用消息的完整正文/附件快照。
 6. **互动事件细分**：type 12 快捷菜单 `feature_id`、type 13 反馈选项、type 14-19 操作/授权数据未写入通用 Event 字段（当前仅按钮数据写入段 Extra）。
