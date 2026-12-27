@@ -121,7 +121,9 @@ type Adapter struct {
 	events  chan transport.Delivery
 	closed  bool
 	tickets map[string]*ticket
-	seqs    map[string]*seqEntry
+	// ticketSerial 为 ticket 分配递增序号，用于选择会话最新的被动 ticket（#845）。
+	ticketSerial uint64
+	seqs         map[string]*seqEntry
 	// seqTTL 是 seqs 条目的存活时间，默认等于被动回复窗口 passiveTTL；
 	// 测试可以注入更短的值（#275）。
 	seqTTL time.Duration
@@ -197,6 +199,10 @@ type ticket struct {
 	expires time.Time
 	// ttl 是出票时的窗口长度，用于让 msg_seq 缓存与 ticket 生命周期对齐（#824）。
 	ttl time.Duration
+	// chatID/direct/order 供 SendTyping 定位会话最新的 C2C 被动 ticket（#845）。
+	chatID string
+	direct bool
+	order  uint64
 }
 
 // seqEntry 是某个 msg_id 已使用的最大 passive 回复序号（#275）。
@@ -1102,6 +1108,12 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if mentionAll && !hasMentionAllSegment(ev.Segments) {
 		ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMentionAll})
 	}
+	// #845：message_scene.ext 的 ref_msg_idx 是被引用消息索引，映射为 reply 段。
+	if isMessageKind(ev.Kind) {
+		if ref := sceneRefMsgIdx(data.MessageScene); ref != "" {
+			ev.Segments = append([]event.Segment{{Type: event.SegmentReply, ReplyToID: ref}}, ev.Segments...)
+		}
+	}
 	if ev.Chat.ID == "" {
 		ev.Chat.ID = "qq/" + eventType
 	}
@@ -1113,15 +1125,41 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	switch ev.Kind {
 	case event.KindPrivateMessage, event.KindGroupMessage:
 		if data.ID != "" {
-			a.putTicket(receiptKey, data.ID, "", passiveTTLForEvent(eventType))
+			// #845：标记 C2C 会话 ticket，供 TypingNotifier 定位与校验。
+			a.putTicketForChat(receiptKey, data.ID, "", ev.Chat.ID, eventType == "C2C_MESSAGE_CREATE", passiveTTLForEvent(eventType))
 		}
 	default:
 		// #216：QQ 被动 event_id 必须使用外层 envelope id，而不是内层 d.id。
 		if eventID := firstNonEmpty(outerID, data.ID); eventID != "" {
-			a.putTicket(receiptKey, "", eventID, passiveTTL)
+			a.putTicketForChat(receiptKey, "", eventID, ev.Chat.ID, false, passiveTTL)
 		}
 	}
 	return ev, nil
+}
+
+// sceneRefMsgIdx 提取 message_scene.ext 中的 ref_msg_idx=（#845）。
+func sceneRefMsgIdx(scene messageScene) string {
+	for _, ext := range scene.Ext {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(ext), "ref_msg_idx="); ok {
+			if id := strings.TrimSpace(v); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// qqReplyToID 返回消息段中第一个有效的引用目标 ID（#845）。
+func qqReplyToID(segs []event.Segment) string {
+	for _, seg := range segs {
+		if seg.Type != event.SegmentReply {
+			continue
+		}
+		if id := strings.TrimSpace(seg.ReplyToID); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // currentMsgElement 根据 message_scene.ext 中的 msg_idx= 定位当前消息元素（#202）。
@@ -1211,6 +1249,11 @@ func passiveTTLForEvent(eventType string) time.Duration {
 }
 
 func (a *Adapter) putTicket(key, msgID, eventID string, ttl time.Duration) {
+	a.putTicketForChat(key, msgID, eventID, "", false, ttl)
+}
+
+// putTicketForChat 记录被动回复 ticket，并附带会话与类型元数据（#845）。
+func (a *Adapter) putTicketForChat(key, msgID, eventID, chatID string, direct bool, ttl time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if ttl <= 0 {
@@ -1222,7 +1265,11 @@ func (a *Adapter) putTicket(key, msgID, eventID string, ttl time.Duration) {
 			delete(a.tickets, k)
 		}
 	}
-	a.tickets[key] = &ticket{msgID: msgID, eventID: eventID, expires: now.Add(ttl), ttl: ttl}
+	a.ticketSerial++
+	a.tickets[key] = &ticket{
+		msgID: msgID, eventID: eventID, expires: now.Add(ttl), ttl: ttl,
+		chatID: chatID, direct: direct, order: a.ticketSerial,
+	}
 }
 
 func (a *Adapter) ticketLocked(key string, now time.Time) (*ticket, bool) {
@@ -1361,6 +1408,10 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 					params["keyboard"] = kb
 				}
 			}
+		}
+		// #845：群聊/单聊/频道/富媒体消息统一透传引用回复。
+		if replyTo := qqReplyToID(e.Message.Segments); replyTo != "" {
+			params["message_reference"] = map[string]any{"message_id": replyTo}
 		}
 	case effect.ActionReact:
 		// QQ 官方只有频道消息支持表情表态；群聊/单聊没有对应接口。
@@ -1943,7 +1994,7 @@ func (a *Adapter) sendMedia(ctx context.Context, messagePath string, params map[
 		"msg_type": 7,
 		"media":    map[string]any{"file_info": fileInfo},
 	}
-	for _, key := range []string{"msg_id", "msg_seq", "event_id"} {
+	for _, key := range []string{"msg_id", "msg_seq", "event_id", "message_reference"} {
 		if v, ok := params[key]; ok {
 			msg[key] = v
 		}
@@ -2509,7 +2560,8 @@ func (a *Adapter) Capabilities() transport.Capabilities {
 	return transport.Capabilities{
 		// CapReact 对应频道消息；群聊/单聊没有表情表态接口，调用方可用
 		// ChannelReactions 判断这一限制。
-		Actions:          transport.CapSend | transport.CapDelete | transport.CapReact,
+		// #845：单聊支持 input_notify（msg_type=6），通过 TypingNotifier 暴露。
+		Actions:          transport.CapSend | transport.CapDelete | transport.CapReact | transport.CapTyping,
 		MaxTextBytes:     maxMarkdownBytes,
 		MaxMediaBytes:    maxMediaBytes,
 		MediaDownload:    true,
