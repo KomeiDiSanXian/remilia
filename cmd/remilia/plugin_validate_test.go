@@ -675,6 +675,31 @@ func TestPluginValidateNativeProject799(t *testing.T) {
 			t.Fatalf("cancellation diagnostic missing: %+v", report.Checks)
 		}
 	})
+
+	t.Run("generated native scaffold", func(t *testing.T) {
+		scaffoldDir := filepath.Join(t.TempDir(), "generated-native")
+		var stdout, stderr bytes.Buffer
+		if code := runPluginCommand([]string{"new", "generated-native", "--type", "native", "--dir", scaffoldDir, "--sdk", root}, &stdout, &stderr); code != 0 {
+			t.Fatalf("plugin new --type native exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		code, stdoutText, stderrText := runValidateCLI799(t, "--dir", scaffoldDir, "--json")
+		if code != 0 {
+			t.Fatalf("validate generated native scaffold exit=%d stdout=%s stderr=%s", code, stdoutText, stderrText)
+		}
+		report := parseValidateReport799(t, stdoutText)
+		if !report.OK || report.Type != "native" || report.Plugin != "generated-native" {
+			t.Fatalf("generated native scaffold report = %+v", report)
+		}
+		if findValidateCheck799(report, validateStageTests, plugin.DiagnosticInfo, "go test ./... passed") == nil {
+			t.Fatalf("generated native scaffold tests check missing: %+v", report.Checks)
+		}
+		if findValidateCheck799(report, validateStageImports, plugin.DiagnosticInfo, "public framework packages") == nil {
+			t.Fatalf("generated native scaffold imports check missing: %+v", report.Checks)
+		}
+		if findValidateCheck799(report, validateStageTrust, plugin.DiagnosticInfo, "signature requirement N/A for native") == nil {
+			t.Fatalf("generated native scaffold trust N/A check missing: %+v", report.Checks)
+		}
+	})
 }
 
 func TestPluginValidateCLIUsageAndUnknownType799(t *testing.T) {
