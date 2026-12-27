@@ -620,9 +620,7 @@ func validateNativeProject(ctx context.Context, dir string, desc validateProject
 		add(validateStagePackage, plugin.DiagnosticError, "project has no Go source files",
 			map[string]any{"dir": dir}, "Add the plugin Go sources (plugin.go/config.go/handler.go)")
 	}
-	for _, d := range parseDiags {
-		checks = append(checks, d)
-	}
+	checks = append(checks, parseDiags...)
 	for _, source := range sources {
 		for _, importPath := range source.imports {
 			if isForbiddenFrameworkImport(importPath) {
