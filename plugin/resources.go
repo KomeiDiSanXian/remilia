@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 )
 
@@ -336,8 +337,8 @@ func (r *Resources) Close(ctx context.Context) error {
 	if err := r.stopActive(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	for i := len(cleanups) - 1; i >= 0; i-- {
-		if err := runResourceCleanup(cleanups[i]); err != nil {
+	for _, cleanup := range slices.Backward(cleanups) {
+		if err := runResourceCleanup(cleanup); err != nil {
 			errs = append(errs, err)
 		}
 	}

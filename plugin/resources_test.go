@@ -57,16 +57,16 @@ func TestResourcesNilAndDefaults(t *testing.T) {
 		if got := r.Running(); got != 0 {
 			t.Fatalf("Running() = %d, want 0", got)
 		}
-		if err := r.Start(nil); err != nil {
+		if err := r.Start(nil); err != nil { //nolint:staticcheck // nil context is explicitly supported by Resources
 			t.Fatalf("Start(nil) = %v, want nil", err)
 		}
-		if err := r.Stop(nil); err != nil {
+		if err := r.Stop(nil); err != nil { //nolint:staticcheck // nil context is explicitly supported by Resources
 			t.Fatalf("Stop(nil) = %v, want nil", err)
 		}
-		if err := r.Close(nil); err != nil {
+		if err := r.Close(nil); err != nil { //nolint:staticcheck // nil context is explicitly supported by Resources
 			t.Fatalf("Close(nil) = %v, want nil", err)
 		}
-		if err := r.Close(nil); err != nil {
+		if err := r.Close(nil); err != nil { //nolint:staticcheck // nil context is explicitly supported by Resources
 			t.Fatalf("second Close(nil) = %v, want nil", err)
 		}
 
@@ -477,7 +477,7 @@ func TestResourcesClosedRejectsFurtherWork(t *testing.T) {
 		if err := r.Start(context.Background()); !errors.Is(err, ErrResourcesClosed) {
 			t.Fatalf("Start after Close = %v, want ErrResourcesClosed", err)
 		}
-		if err := r.Start(nil); !errors.Is(err, ErrResourcesClosed) {
+		if err := r.Start(nil); !errors.Is(err, ErrResourcesClosed) { //nolint:staticcheck // nil context is explicitly supported by Resources
 			t.Fatalf("Start(nil) after Close = %v, want ErrResourcesClosed", err)
 		}
 		if got := r.Running(); got != 0 {
