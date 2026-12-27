@@ -920,7 +920,7 @@ func matcherLive(m *Matcher, state *engineState, now time.Time) bool {
 	if m == nil || m.handler == nil || m.removed.Load() {
 		return false
 	}
-	return !(m.isTemp() && m.expired(now))
+	return !m.isTemp() || !m.expired(now)
 }
 
 func (e *Engine) setGroupDisabled(group string, disabled bool) error {
