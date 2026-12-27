@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -400,7 +399,7 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	if err != nil {
 		return err
 	}
-	url, err := a.gatewayURL(ctx, token)
+	url, err := a.gatewayURL(ctx)
 	if err != nil {
 		return err
 	}
@@ -573,23 +572,10 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	}
 }
 
-func (a *Adapter) gatewayURL(ctx context.Context, token string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.BaseURL+"/gateway", nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "QQBot "+token)
-	resp, err := a.client.Do(req)
+func (a *Adapter) gatewayURL(ctx context.Context) (string, error) {
+	raw, err := a.doAPI(ctx, http.MethodGet, "/gateway", nil)
 	if err != nil {
 		return "", fmt.Errorf("qq: gateway: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("qq: gateway status %d: %s", resp.StatusCode, string(raw))
 	}
 	var out struct {
 		URL string `json:"url"`

@@ -75,11 +75,7 @@ func (a *Adapter) UploadMaterial(ctx context.Context, upload transport.MaterialU
 		return transport.Material{}, err
 	}
 	fileName := materialFileName(upload.Name, ext)
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return transport.Material{}, err
-	}
-	raw, err := a.doJSON(ctx, token, http.MethodPost, "/v2/media-images/prepare", map[string]any{
+	raw, err := a.doJSON(ctx, http.MethodPost, "/v2/media-images/prepare", map[string]any{
 		"file_name":    fileName,
 		"file_size":    len(upload.Data),
 		"content_type": contentType,
@@ -107,7 +103,7 @@ func (a *Adapter) UploadMaterial(ctx context.Context, upload transport.MaterialU
 		// COS 未返回 ETag 时平台仍接受本地计算的 MD5。
 		etag = md5Hex(upload.Data)
 	}
-	raw, err = a.doJSON(ctx, token, http.MethodPost, "/v2/media-images/complete", map[string]any{
+	raw, err = a.doJSON(ctx, http.MethodPost, "/v2/media-images/complete", map[string]any{
 		"upload_id": prepared.UploadID,
 		"md5":       etag,
 	})
@@ -146,10 +142,6 @@ func (a *Adapter) ListMaterials(ctx context.Context) ([]transport.Material, erro
 	if err := a.requireMaterialAPI(); err != nil {
 		return nil, err
 	}
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var out []transport.Material
 	cursor := ""
 	for range maxMaterialPages {
@@ -157,7 +149,7 @@ func (a *Adapter) ListMaterials(ctx context.Context) ([]transport.Material, erro
 		if cursor != "" {
 			path += "&cursor=" + url.QueryEscape(cursor)
 		}
-		raw, err := a.doJSON(ctx, token, http.MethodGet, path, map[string]any{})
+		raw, err := a.doJSON(ctx, http.MethodGet, path, map[string]any{})
 		if err != nil {
 			return nil, qqOptionalError(err)
 		}
@@ -211,11 +203,7 @@ func (a *Adapter) DeleteMaterial(ctx context.Context, materialID string) error {
 	if strings.TrimSpace(materialID) == "" {
 		return fmt.Errorf("qq: material id is empty")
 	}
-	token, err := a.accessToken(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = a.doJSON(ctx, token, http.MethodDelete, "/v2/media-images/"+url.PathEscape(materialID)+"/delete", map[string]any{})
+	_, err := a.doJSON(ctx, http.MethodDelete, "/v2/media-images/"+url.PathEscape(materialID)+"/delete", map[string]any{})
 	return qqOptionalError(err)
 }
 

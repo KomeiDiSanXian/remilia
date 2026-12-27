@@ -14,7 +14,7 @@ import (
 
 const (
 	telegramDefaultBase = "https://api.telegram.org"
-	qqDefaultTokenURL   = "https://bots.qq.com/app/getAppAccessToken"
+	qqDefaultTokenURL   = "https://api.bot.qq.com/app/getAppAccessToken"
 )
 
 // checkCredentials 在 --online 模式下探测平台凭据；离线模式直接跳过。
