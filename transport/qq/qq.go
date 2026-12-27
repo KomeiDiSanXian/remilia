@@ -1161,6 +1161,8 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		}
 	}
 	applyInboundRefs(&ev, data.MessageType, data.ARKData, data.Nudge, rawMsgElements, data.MessageScene)
+	// #861：非消息/非互动白名单事件保留原始内层 d JSON，补齐未建模字段。
+	applyEventDataRef(&ev, eventType, dataRaw)
 	// 被动回复 ticket：消息事件用 msg_id，事件回复用外层 envelope event_id（#825）。
 	// #824：窗口按场景区分：单聊/群聊 60 分钟，频道/频道私信及其他事件 5 分钟。
 	// 频道/频道私信的事件回复支持 GUILD_MEMBER_*、MESSAGE_REACTION_* 等，

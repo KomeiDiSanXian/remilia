@@ -27,6 +27,7 @@
 | 通用载荷/opcode | `id/op/d/s/t`；opcode 0/1/2/6/7/9/10/11/12/13 | `envelope` / `wsPayload` / `wsAuthFrame` | 已实现 |
 | 事件类型：C2C/群聊/好友/权限 | C2C_MESSAGE_CREATE、GROUP_AT/GROUP_MESSAGE_CREATE、FRIEND_ADD/DEL、C2C_MSG_RECEIVE/REJECT、GROUP_ADD/DEL_ROBOT、GROUP_MEMBER_ADD/REMOVE、GROUP_JOIN_REQUEST、GROUP_BOT_*、GROUP_MEMBER_ROLE_CHANGE、INTERACTION_CREATE、SUBSCRIBE_MESSAGE_STATUS | `Decode` 事件分类与 chat/sender/role/union/avatar 映射；`classify` 会话 ID | 本轮修复/补齐 #827（PR #834）；测试 `TestQQNewEventClassification827` |
 | 事件类型：频道/频道私信/表态/审核 | AT_MESSAGE_CREATE、MESSAGE_CREATE、DIRECT_MESSAGE_CREATE、MESSAGE_DELETE、MESSAGE_REACTION_ADD/REMOVE、GUILD_*、CHANNEL_*、MESSAGE_AUDIT_* | `Decode` 对应 Kind（Reaction/MessageDelete/ChannelChange/GuildChange/MessageAudit 等）；官方 reaction 嵌套 shape | 本轮修复 #827；测试 `TestQQDecodeOfficialReactionShape827` |
+| 事件特有字段补充 | 群角色变更 previous_member_role/admin_permissions、入群申请 verify_info/auto_approved、好友 scene/scene_param/short_code、机器人权限/主动消息/接收范围变更、订阅状态 result、频道/子频道元数据、消息审核字段 | 非消息/非互动白名单事件将原始内层 d JSON 写入 `Refs["qq:event_data"]`（DLQ 脱敏剥离）；通用 Kind/Chat/Sender/NativeID 保持 | 本轮实现 #861；测试 `TestQQEventDataRefs*861` |
 
 ## 3. 消息收发
 
@@ -105,6 +106,7 @@
 | #868 | 本行 PR | OpenAPI 5xx err_code 有界指数退避+抖动重试、token 100001/429 重试、不可重试错误立即失败 | `transport/qq/api_retry_test.go` |
 | #867 | 本行 PR | 流式 suggest_prompt/is_wakeup（state 20）、Markdown 模板参数、引用 ignore_get_message_error、入站完整 msg_elements Refs | `transport/qq/message_gaps_test.go`、`effect/markdown_template_test.go` |
 | #859 | 本行 PR | 频道成员管理（列表/详情/移除/角色成员）与 RoleManager（角色 CRUD/成员角色） | `transport/qq/guild_members_test.go` |
+| #861 | 本行 PR | 非消息/互动事件原始字段保留到 `Refs["qq:event_data"]` | `transport/qq/event_data_refs_test.go` |
 
 ## 8. 一致性校验
 
