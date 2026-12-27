@@ -29,6 +29,19 @@ type ServiceInstance struct {
 	Generation Generation `json:"generation"`
 }
 
+// As 安全地按请求类型提取服务实例值；缺失、类型不匹配或 typed nil 返回 (zero, false)。
+func (s ServiceInstance) As[T any]() (T, bool) {
+	var zero T
+	if s.Value == nil {
+		return zero, false
+	}
+	value, ok := s.Value.(T)
+	if !ok || isNilServiceValue(value) {
+		return zero, false
+	}
+	return value, true
+}
+
 // GenerationResolver 是 Resolver 的可选扩展：解析时一并返回 generation。
 type GenerationResolver interface {
 	Resolver

@@ -13,7 +13,7 @@ import (
 // 旧引用不会自动更新；需要跟随依赖代次刷新时请使用 WatchDependency。
 // 缺失、类型不匹配、nil（含 typed nil）以及 nil Context 都会返回可操作的错误，
 // 错误中列出插件名、服务键、期望类型与当前可用键。
-func RequireService[T any](ctx *Context, name string) (T, error) {
+func (ctx *Context) RequireService[T any](name string) (T, error) {
 	var zero T
 	if ctx == nil {
 		return zero, fmt.Errorf("plugin: RequireService(%q): context is nil (want %s)", name, typedServiceName[T]())
@@ -41,10 +41,15 @@ func RequireService[T any](ctx *Context, name string) (T, error) {
 	return value, nil
 }
 
+// RequireService 是 (*Context).RequireService 的兼容包装；新代码优先使用方法形式。
+func RequireService[T any](ctx *Context, name string) (T, error) {
+	return ctx.RequireService[T](name)
+}
+
 // OptionalService 与 RequireService 读取同一个 Setup 时快照，但用于可选服务：
 // 服务缺失、类型不匹配、nil（含 typed nil）或 nil Context 时返回 (zero, false)，
 // 不会 panic 也不会产生错误。需要区分“缺失”与“类型不匹配”时使用 RequireService。
-func OptionalService[T any](ctx *Context, name string) (T, bool) {
+func (ctx *Context) OptionalService[T any](name string) (T, bool) {
 	var zero T
 	if ctx == nil || name == "" {
 		return zero, false
@@ -58,6 +63,11 @@ func OptionalService[T any](ctx *Context, name string) (T, bool) {
 		return zero, false
 	}
 	return value, true
+}
+
+// OptionalService 是 (*Context).OptionalService 的兼容包装；新代码优先使用方法形式。
+func OptionalService[T any](ctx *Context, name string) (T, bool) {
+	return ctx.OptionalService[T](name)
 }
 
 // DependencyHandle 是声明依赖的实时视图。它不是 Setup 时快照：
@@ -74,7 +84,7 @@ type DependencyHandle[T any] struct {
 // WatchDependency 为 Manifest.Deps 或 Manifest.OptionalDeps 中声明的依赖创建
 // 类型化的实时句柄。未声明的依赖名会立即返回错误并列出当前已声明依赖；
 // 必选与可选依赖均可创建句柄。
-func WatchDependency[T any](ctx *Context, name string) (*DependencyHandle[T], error) {
+func (ctx *Context) WatchDependency[T any](name string) (*DependencyHandle[T], error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("plugin: WatchDependency(%q): context is nil", name)
 	}
@@ -88,6 +98,11 @@ func WatchDependency[T any](ctx *Context, name string) (*DependencyHandle[T], er
 			prefix, name, declaredDependencyNames(ctx))
 	}
 	return &DependencyHandle[T]{ctx: ctx, name: name}, nil
+}
+
+// WatchDependency 是 (*Context).WatchDependency 的兼容包装；新代码优先使用方法形式。
+func WatchDependency[T any](ctx *Context, name string) (*DependencyHandle[T], error) {
+	return ctx.WatchDependency[T](name)
 }
 
 // Name 返回该句柄监视的依赖名。
@@ -106,14 +121,10 @@ func (d *DependencyHandle[T]) Current() (T, bool) {
 		return zero, false
 	}
 	inst, ok := d.ctx.ResolveDep(d.name)
-	if !ok || inst.Value == nil {
+	if !ok {
 		return zero, false
 	}
-	value, ok := inst.Value.(T)
-	if !ok || isNilServiceValue(value) {
-		return zero, false
-	}
-	return value, true
+	return inst.As[T]()
 }
 
 // MustCurrent 与 Current 语义相同，但显式返回依赖不可用、nil 或类型不匹配的错误。

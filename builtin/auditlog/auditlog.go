@@ -172,7 +172,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, errors.New("auditlog: engine is required")
 	}
-	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
+	offline, _ := pctx.OptionalService[bool](plugin.ServiceOffline)
 	cfg, err := loadConfigFor(pctx, offline)
 	if err != nil {
 		return nil, err
@@ -238,12 +238,12 @@ func setup(pctx *plugin.Context) (any, error) {
 }
 
 func loadConfig(pctx *plugin.Context) (config, error) {
-	offline, _ := plugin.OptionalService[bool](pctx, plugin.ServiceOffline)
+	offline, _ := pctx.OptionalService[bool](plugin.ServiceOffline)
 	return loadConfigFor(pctx, offline)
 }
 
 func loadConfigFor(pctx *plugin.Context, offline bool) (config, error) {
-	decoded, err := plugin.DecodeConfig[Config](pctx.Config)
+	decoded, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return config{}, fmt.Errorf("auditlog: %w", err)
 	}

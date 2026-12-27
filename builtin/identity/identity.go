@@ -61,7 +61,7 @@ func New() *plugin.Descriptor {
 }
 
 func setup(pctx *plugin.Context) (any, error) {
-	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	cfg, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
@@ -72,7 +72,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if cfg.CodeTTL > 0 {
 		p.ttl = cfg.CodeTTL
 	}
-	manager, _ := plugin.OptionalService[coreidentity.Manager](pctx, "identity")
+	manager, _ := pctx.OptionalService[coreidentity.Manager]("identity")
 	if manager == nil || !manager.Enabled() || coreidentity.ValidateTenant(p.account.Tenant) != nil {
 		// identity.enabled=false：/link 不注册，保持账号级默认行为。
 		return p, nil

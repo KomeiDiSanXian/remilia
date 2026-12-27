@@ -51,20 +51,20 @@ func New() *plugin.Descriptor {
 		},
 		ConfigSchema: plugin.MustSchemaFor[Config](),
 		Setup: func(pctx *plugin.Context) (any, error) {
-			cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+			cfg, err := pctx.DecodeConfig[Config]()
 			if err != nil {
 				return nil, err
 			}
 			// 必选依赖：一次性类型化快照 + 可跟随 Reload/Disable/Enable 的实时句柄。
-			if _, err := plugin.RequireService[*Storage](pctx, StoragePluginName); err != nil {
+			if _, err := pctx.RequireService[*Storage](StoragePluginName); err != nil {
 				return nil, err
 			}
-			storage, err := plugin.WatchDependency[*Storage](pctx, StoragePluginName)
+			storage, err := pctx.WatchDependency[*Storage](StoragePluginName)
 			if err != nil {
 				return nil, err
 			}
 			// 可选依赖缺失必须被容忍（本验收 Distribution 未安装 metrics）。
-			_, _ = plugin.OptionalService[any](pctx, "metrics")
+			_, _ = pctx.OptionalService[any]("metrics")
 
 			resources := plugin.NewResources(pctx)
 			resources.Go(func(ctx context.Context) {
@@ -105,7 +105,7 @@ func New() *plugin.Descriptor {
 			if !ok {
 				return nil, fmt.Errorf("%s: unexpected instance type %T", PluginName, prev)
 			}
-			cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+			cfg, err := pctx.DecodeConfig[Config]()
 			if err != nil {
 				return nil, err
 			}

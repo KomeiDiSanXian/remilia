@@ -2,7 +2,7 @@
 
 > **状态：当前**（适用：framework v2.x / distribution remilia-v2.x；最后验证：2026-12-27）
 
-插件配置只需要维护**一份 Go 结构体定义**：`plugin.SchemaFor[T]` 从字段与标签派生 `ConfigSchema`，`plugin.DecodeConfig[T]` 用同一份 schema 校验并解码配置。`remilia --check`、Host Setup、`ReloadPluginConfig` 与插件自身读取配置共享同一套校验规则。
+插件配置只需要维护**一份 Go 结构体定义**：`plugin.SchemaFor[T]` 从字段与标签派生 `ConfigSchema`，`pctx.DecodeConfig[T]()`（或包级 `plugin.DecodeConfig[T](raw)` 解码任意原始 map）用同一份 schema 校验并解码配置。`remilia --check`、Host Setup、`ReloadPluginConfig` 与插件自身读取配置共享同一套校验规则。
 
 ## 最小示例
 
@@ -28,7 +28,7 @@ func New() *plugin.Descriptor {
         Manifest:     plugin.Manifest{/* ... */},
         ConfigSchema: plugin.MustSchemaFor[Config](),
         Setup: func(pctx *plugin.Context) (any, error) {
-            cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+            cfg, err := pctx.DecodeConfig[Config]()
             if err != nil {
                 return nil, err
             }
@@ -90,7 +90,7 @@ func New() *plugin.Descriptor {
 
 ## 复杂内置插件的例外
 
-`builtin/identity`、`ratelimit`、`updater`，以及 `antispam`、`dice`、`verifycode`、`broadcast`、`keywordfilter`、`moderation`、`welcome`、`subscription`、`customcommands`、`autoresponder`、`permission`、`auditlog`、`messagelog` 已统一使用单一 Go `Config` 结构体派生 `ConfigSchema` 并通过 `plugin.DecodeConfig` 解码（历史容错型字段保留 `any`/宽松解析语义）。`builtin/ai` 与 `builtin/workflow` 的配置包含嵌套规则/供应商/会话策略文档，仍保留显式 `ConfigSchema` + 自定义 `ValidateConfig`/`loadConfig` 解析器，不强行套用扁平结构体；普通插件仍应优先使用 `SchemaFor`/`DecodeConfig`。
+`builtin/identity`、`ratelimit`、`updater`，以及 `antispam`、`dice`、`verifycode`、`broadcast`、`keywordfilter`、`moderation`、`welcome`、`subscription`、`customcommands`、`autoresponder`、`permission`、`auditlog`、`messagelog` 已统一使用单一 Go `Config` 结构体派生 `ConfigSchema` 并优先通过 `pctx.DecodeConfig[Config]()` 解码（原始 map 路径使用包级 `plugin.DecodeConfig[Config](raw)`；历史容错型字段保留 `any`/宽松解析语义）。`builtin/ai` 与 `builtin/workflow` 的配置包含嵌套规则/供应商/会话策略文档，仍保留显式 `ConfigSchema` + 自定义 `ValidateConfig`/`loadConfig` 解析器，不强行套用扁平结构体；普通插件仍应优先使用 `SchemaFor`/`DecodeConfig`。
 
 ## 相关
 

@@ -38,10 +38,10 @@ remilia plugin validate --dir . --json
 
 生成项目包含：`go.mod`（可选 `go.sum`）、`plugin.yaml`（`type: native`）、`config.go`、`plugin.go`、`handler.go`、`plugin_test.go`、`examples/config.yaml`、`docs/README.md`、`.gitignore`。模板演示了：
 
-- 单一 Go `Config` 结构体通过 `plugin.MustSchemaFor[Config]()` + `plugin.DecodeConfig[Config]` 驱动校验与解码；
+- 单一 Go `Config` 结构体通过 `plugin.MustSchemaFor[Config]()` + `pctx.DecodeConfig[Config]()` 驱动校验与解码（包级 `plugin.DecodeConfig[Config](raw)` 保留用于原始 map）；
 - `plugin.RegisterCommand` 一次注册群聊/私聊命令，`plugin.Resources` 管理 worker 生命周期，`plugin.Context.State` 持久化状态；
 - `plugin/plugintest` 覆盖配置默认值/覆盖、命令回复、状态、成功 Reload 与非法配置 Reload 回滚；
-- Manifest 声明 Native/inproc 与 Capability；依赖声明（`Deps`/`OptionalDeps`）与 `RequireService`/`WatchDependency` 示例留在模板注释中。
+- Manifest 声明 Native/inproc 与 Capability；依赖声明（`Deps`/`OptionalDeps`）与 `pctx.RequireService`/`pctx.WatchDependency` 方法示例留在模板注释中。
 
 ### 在示例 Distribution 中运行
 

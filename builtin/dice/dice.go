@@ -45,7 +45,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if pctx.Engine == nil {
 		return nil, fmt.Errorf("dice: engine is required")
 	}
-	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	cfg, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return nil, fmt.Errorf("dice: %w", err)
 	}

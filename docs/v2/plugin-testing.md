@@ -164,7 +164,7 @@ _, err = env.PluginState("demo").Get(ctx, "qos", "bucket") // ErrStateNamespaceF
 - 用 `Install`/`Register` 安装依赖描述符/工厂，用 `WithService` 注入假平台服务；同 scope 依赖实例由真实 Host 在 `Setup` 时注入 `Context.Services`，并支持 `Context.ResolveDep(name)` 运行期重新解析。
 - 必选依赖（`Manifest.Deps`）缺失或被禁用时 `Start`/`Enable`/`Reload` 失败并带插件名与依赖名；必选依赖方存在时 `Reload`/`Disable` 依赖会被拒绝。
 - 可选依赖（`Manifest.OptionalDeps`）缺失、禁用均不阻止启动；存在时按依赖顺序先启动并注入服务。
-- Host 已配置 `Bus`：依赖 reload/disable/enable 时向仍加载的依赖方同步发布 `TopicPluginDependencyChanged`（负载 `plugin.DependencyChangedEvent`），插件按 `Plugin`/`Name` 过滤后调用 `ResolveDep` 刷新引用（#308）。可直接 `env.Bus().Subscribe(...)` 观察通知，或在插件 `Setup` 中订阅 `pctx.Bus`。启用 #794 的类型化服务 API（如 `plugin.WatchDependency[T]`）时，它们运行在同一真实 `Context`/Host 上，无需 plugintest 特有适配。
+- Host 已配置 `Bus`：依赖 reload/disable/enable 时向仍加载的依赖方同步发布 `TopicPluginDependencyChanged`（负载 `plugin.DependencyChangedEvent`），插件按 `Plugin`/`Name` 过滤后调用 `ResolveDep` 刷新引用（#308）。可直接 `env.Bus().Subscribe(...)` 观察通知，或在插件 `Setup` 中订阅 `pctx.Bus`。启用 #794 的类型化服务 API（如 `pctx.WatchDependency[T](...)` 方法；包级 `plugin.WatchDependency` 保留为兼容包装）时，它们运行在同一真实 `Context`/Host 上，无需 plugintest 特有适配。
 
 ```go
 pctx.Bus.Subscribe(plugin.TopicPluginDependencyChanged, func(_ context.Context, payload any) error {
@@ -173,7 +173,9 @@ pctx.Bus.Subscribe(plugin.TopicPluginDependencyChanged, func(_ context.Context, 
         return nil
     }
     if inst, ok := pctx.ResolveDep("storage"); ok {
-        storage = inst.Value.(*Storage)
+        if typed, ok := inst.As[*Storage](); ok {
+            storage = typed
+        }
     }
     return nil
 })

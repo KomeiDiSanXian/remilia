@@ -26,7 +26,7 @@
 插件作者通常只需要以下公共入口（均属于 Extension API）：
 
 - 插件契约：`plugin.Manifest`、`plugin.Descriptor`、`plugin.Registry`、`plugin.HostConfig`/`plugin.Context`（含 `PluginName`）、`plugin.Factory`、`plugin.Bus`、`plugin.LogBuffer`（`plugin.NewLogBuffer`）、`plugin.Scope`、`plugin.Capability`、`plugin.VersionInfo`。
-- 插件 DX 扩展 API（plugin DX）：类型化配置 `plugin.SchemaFor[T]`/`MustSchemaFor[T]`/`DecodeConfig[T]`；类型化服务与依赖 `RequireService[T]`/`OptionalService[T]`/`WatchDependency[T]`/`DependencyHandle[T]`；资源作用域 `plugin.NewResources`/`Resources`/`ErrResourcesClosed`/`ErrResourcesActive`；命令辅助 `RegisterCommand`/`RegisterCommandWith`/`CommandOptions`；诊断 `Diagnostic`/`DiagnoseDescriptor`/`DiagnoseConfig`/`HasDiagnosticError`。
+- 插件 DX 扩展 API（plugin DX）：类型化配置 `plugin.SchemaFor[T]`/`MustSchemaFor[T]`/`DecodeConfig[T]` 与 `(*plugin.Context).DecodeConfig[T]()`；类型化服务与依赖 `(*plugin.Context).RequireService[T]`/`OptionalService[T]`/`WatchDependency[T]`（包级同名函数保留为兼容包装）、`DependencyHandle[T]`、`ServiceInstance.As[T]`；资源作用域 `plugin.NewResources`/`Resources`/`ErrResourcesClosed`/`ErrResourcesActive`；命令辅助 `RegisterCommand`/`RegisterCommandWith`/`CommandOptions`；诊断 `Diagnostic`/`DiagnoseDescriptor`/`DiagnoseConfig`/`HasDiagnosticError`。
 - 插件轻量核心：`plugin/core`（Manifest/ConfigSchema/标识校验/公开常量），供 manifest-only 工具与外部 host 使用。
 - 插件测试：`plugin/plugintest`（`New`/`Environment`、假平台账号与服务、确定性事件注入、Outbox 断言、状态与依赖 fixture；面向 Native 插件，不导入 `internal/`，WASM 沙箱测试使用 `plugin/wasm/harness`）。
 - CLI 交付校验：`remilia plugin validate`、`remilia plugin new/init --type native|wasm` 属于 distribution CLI 契约（参数/JSON 报告字段稳定；不属于 Go API）。

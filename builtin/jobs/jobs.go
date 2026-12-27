@@ -39,7 +39,7 @@ func New() *plugin.Descriptor {
 				return nil, fmt.Errorf("jobs: engine is required")
 			}
 			sched := pctx.Scheduler
-			serviceCfg, _ := plugin.OptionalService[scheduler.ServiceConfig](pctx, plugin.ServiceScheduler)
+			serviceCfg, _ := pctx.OptionalService[scheduler.ServiceConfig](plugin.ServiceScheduler)
 			opts := make([]job.Option, 0, 12)
 			if sched != nil {
 				opts = append(opts, job.WithScheduler(sched))

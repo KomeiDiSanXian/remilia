@@ -115,6 +115,16 @@ func DecodeConfig[T any](raw map[string]any) (T, error) {
 	return value.Interface().(T), nil
 }
 
+// DecodeConfig 解码当前 Context.Config（nil Context 或 nil Config 按空配置处理），
+// 使用与包级 DecodeConfig 完全相同的校验、默认值与脱敏规则。
+func (c *Context) DecodeConfig[T any]() (T, error) {
+	var raw map[string]any
+	if c != nil {
+		raw = c.Config
+	}
+	return DecodeConfig[T](raw)
+}
+
 type typedConfigField struct {
 	index  []int
 	key    string

@@ -250,9 +250,16 @@ Host 汇总时填充 `Plugin` 与 `Account`（插件已显式填写 `Account` �
 | `HTTPClient(service)` | 读取 `Context.Services[ServiceHTTPClient]` 注入的外部 HTTP 客户端（`HTTPClientProvider` / `func(string) *http.Client` / `*http.Client`），未配置返回 nil；用于 cassette 录制/回放边界（#441） |
 | `AITools` | `*plugin.AIToolRegistrar`（nil-safe）；`Register`/`Unregister`/`List` 向 `builtin/ai` 提供插件 AI 工具，随生命周期原子提交/回滚与清理（#435）；详见“插件 AI 工具提供者与命令工具” |
 
-## 类型化服务与依赖访问（#794）
+## 类型化服务与依赖访问（#794 / #817）
 
 ```go
+func (ctx *Context) RequireService[T any](name string) (T, error)
+func (ctx *Context) OptionalService[T any](name string) (T, bool)
+func (ctx *Context) WatchDependency[T any](name string) (*DependencyHandle[T], error)
+func (ctx *Context) DecodeConfig[T any]() (T, error)
+func (s ServiceInstance) As[T any]() (T, bool)
+
+// 兼容包装（包级 API 保留；新代码优先使用方法形式）
 func RequireService[T any](ctx *Context, name string) (T, error)
 func OptionalService[T any](ctx *Context, name string) (T, bool)
 func WatchDependency[T any](ctx *Context, name string) (*DependencyHandle[T], error)
@@ -264,9 +271,11 @@ func (d *DependencyHandle[T]) MustCurrent() (T, error)
 func (d *DependencyHandle[T]) Stale() (stale, known bool)
 ```
 
-- `RequireService[T]` 读取 `Context.Services` 的 Setup 快照；缺失/类型不匹配/nil（含 typed nil）/nil Context 返回含插件名、服务键、期望类型与实际可用键（排序，`available: none`）的错误。
-- `OptionalService[T]` 对匹配值返回 `(value,true)`，缺失/错误类型/nil/nil Context 返回 `(zero,false)` 且不 panic。
-- `WatchDependency[T]` 只接受 Manifest `Deps`/`OptionalDeps` 中声明的依赖名；未声明时立即返回错误并列出已声明名称。`Current` 每次通过 `Context.ResolveDep` 解析当前 generation/实例，`MustCurrent` 显式返回缺失/nil/类型不匹配错误，`Stale` 与 `Context.DepStale` 一致。类型名使用 `DependencyHandle` 以避免与 Manifest 约束别名 `plugin.Dependency` 冲突。
+- `(*Context).RequireService[T](name)` 读取 `Context.Services` 的 Setup 快照；缺失/类型不匹配/nil（含 typed nil）/nil receiver 返回含插件名、服务键、期望类型与实际可用键（排序，`available: none`）的错误。
+- `(*Context).OptionalService[T](name)` 对匹配值返回 `(value,true)`，缺失/错误类型/nil/nil receiver 返回 `(zero,false)` 且不 panic。
+- `(*Context).WatchDependency[T](name)` 只接受 Manifest `Deps`/`OptionalDeps` 中声明的依赖名；未声明时立即返回错误并列出已声明名称。`Current` 每次通过 `Context.ResolveDep` 解析当前 generation/实例，`MustCurrent` 显式返回缺失/nil/类型不匹配错误，`Stale` 与 `Context.DepStale` 一致。类型名使用 `DependencyHandle` 以避免与 Manifest 约束别名 `plugin.Dependency` 冲突。
+- `(*Context).DecodeConfig[T]()` 以与包级 `plugin.DecodeConfig[T](raw)` 相同的 schema/校验/默认值/脱敏规则解码 `Context.Config`（nil receiver 或 nil Config 按空配置处理）；包级函数继续用于原始 map 场景。
+- `ServiceInstance.As[T]()` 安全提取 `ResolveDep` 返回实例的类型化非 nil 值；类型不匹配、缺失或 typed nil 返回 `(zero, false)`。
 - 快照与实时语义不可混用：`Context.Services`/`RequireService`/`OptionalService` 永不自动更新；依赖 Reload/Disable/Enable 后需要刷新时使用 `WatchDependency` 或订阅 `TopicPluginDependencyChanged`。常用服务常量：`ServiceVersion`、`ServiceShutdown`、`ServiceDraining`、`ServiceOffline`、`ServiceMedia`、`ServiceInteractions`、`ServiceScheduler`、`ServiceAITools`、`ServiceHTTPClient`。详见 [服务与依赖](plugin-services.md)。
 
 ## 插件资源作用域（#795）
@@ -356,7 +365,7 @@ _ = env.Close()
 
 ## 依赖生命周期
 
-依赖在 `Setup` 时一次性注入 `Context.Services`，之后的生命周期规则如下（推荐通过 `RequireService`/`OptionalService`/`WatchDependency` 访问）：
+依赖在 `Setup` 时一次性注入 `Context.Services`，之后的生命周期规则如下（推荐通过 `(*Context).RequireService`/`OptionalService`/`WatchDependency` 方法访问）：
 
 - **必选依赖（`Manifest.Deps`）**：`Prepare`、`EnablePlugin`、`ReloadPlugin` 都会按
   “已加载且已启用”的插件集合校验必选依赖闭包（#306）。不满足时操作失败、插件保持停用
@@ -463,7 +472,8 @@ type Emitter interface {
 | `Definition() (command.Definition, bool)` | 命中定义 |
 | `Get(key) (any, bool)` / `Set(key, value)` | 字符串键请求内扩展（事件内跨 matcher 共享） |
 | `Delete(key)` / `All() map[string]any` | 删除/浅拷贝全部字符串键扩展（不含内部序号记录） |
-| `GetString` / `MustGetString` / `GetInt` / `GetInt64` / `GetBool` / `GetFloat64` | nil 安全的字符串键类型读取；类型不匹配返回零值与 `false` |
+| `GetAs[T](key)` / `MustGetAs[T](key)` | Go 1.27 泛型方法：nil 安全的字符串键类型读取；缺失/类型不匹配返回零值与 `false`（`MustGetAs` 仅返回零值） |
+| `GetString` / `MustGetString` / `GetInt` / `GetInt64` / `GetBool` / `GetFloat64` | 兼容便捷方法，委托到 `GetAs`/`MustGetAs`，行为不变 |
 | `Ext() *Extensions` | 类型键扩展存储（`SetTyped[T]`/`GetTyped[T]`/`GetOrInitTyped[T]`/`DeleteTyped[T]`、`Get`/`Set`/`Delete`/`GetOrInit`/`Snapshot`/`Clear`），与字符串键完全隔离；键为 `reflect.Type`，nil 安全且并发安全 |
 | `SetStdContext(context.Context)` | 中间件注入/恢复派生标准 context（trace/deadline）；保存原值并在返回前恢复，避免泄漏到后续 matcher |
 | `Clone() *Context` / `Cancel()` | 创建可脱离原事件生命周期的副本；保留 deadline 与扩展快照、隔离取消链路，独立 `Cancel()` |

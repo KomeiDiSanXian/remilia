@@ -225,7 +225,7 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 }
 
 func loadConfig(pctx *plugin.Context) (config, error) {
-	decoded, err := plugin.DecodeConfig[Config](pctx.Config)
+	decoded, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return config{}, fmt.Errorf("ratelimit: %w", err)
 	}

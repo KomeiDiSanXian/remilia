@@ -126,7 +126,7 @@ func New() *plugin.Descriptor {
 }
 
 func setup(pctx *plugin.Context) (any, error) {
-	cfg, err := plugin.DecodeConfig[Config](pctx.Config)
+	cfg, err := pctx.DecodeConfig[Config]()
 	if err != nil {
 		return nil, fmt.Errorf("permission: %w", err)
 	}
@@ -500,7 +500,7 @@ func (p *Plugin) auditChange(c *engine.Context, action string, meta map[string]a
 }
 
 func identityResolver(pctx *plugin.Context) identity.Resolver {
-	resolver, _ := plugin.OptionalService[identity.Resolver](pctx, "identity")
+	resolver, _ := pctx.OptionalService[identity.Resolver]("identity")
 	return resolver
 }
 
@@ -509,7 +509,7 @@ func identitySubjectStore(pctx *plugin.Context) state.Store {
 	if pctx == nil || pctx.Account == nil {
 		return nil
 	}
-	manager, ok := plugin.OptionalService[identity.Manager](pctx, "identity")
+	manager, ok := pctx.OptionalService[identity.Manager]("identity")
 	if !ok || !manager.Enabled() {
 		return nil
 	}

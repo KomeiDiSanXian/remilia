@@ -236,7 +236,7 @@ func TestDecodeConfigHostSetupAndReloadParity793(t *testing.T) {
 			},
 			ConfigSchema: plugin.MustSchemaFor[typedTestConfig](),
 			Setup: func(pctx *plugin.Context) (any, error) {
-				cfg, err := plugin.DecodeConfig[typedTestConfig](pctx.Config)
+				cfg, err := pctx.DecodeConfig[typedTestConfig]()
 				if err != nil {
 					return nil, err
 				}
