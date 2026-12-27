@@ -25,7 +25,7 @@ const rlUsage = `用法：
 日志检索：/logs recent|search|user|action|stats（auditlog）
 消息统计：/msglog stats [since=...] [top=N] [words=1]（messagelog）`
 
-func (p *Plugin) registerCommands() {
+func (p *Plugin) registerCommands(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:    "rl",
 		Aliases: []string{"ratelimit"},
@@ -44,14 +44,11 @@ func (p *Plugin) registerCommands() {
 			{Name: "stats", Summary: "查看累计统计"},
 		},
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("ratelimit/cmd/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return replyText(c, "权限不足：需要 admin 权限。")
-			}).
-			Handle(p.handleCommand)
-	}
+	return plugin.RegisterCommandWith(pctx, def, p.handleCommand, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return replyText(c, "权限不足：需要 admin 权限。")
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) handleCommand(c *engine.Context) error {

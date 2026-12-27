@@ -46,10 +46,8 @@ func New() *plugin.Descriptor {
 			handler := func(c *engine.Context) error {
 				return reply(c, render(pctx.Engine, c.Args()))
 			}
-			for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-				pctx.Engine.OnDefinition(kind, def).
-					ID("help/" + string(kind)).
-					Handle(handler)
+			if err := plugin.RegisterCommand(pctx, def, handler, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+				return nil, err
 			}
 			return &Plugin{}, nil
 		},

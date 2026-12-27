@@ -218,7 +218,9 @@ func setup(pctx *plugin.Context) (*Plugin, error) {
 	p.initResources(pctx)
 	p.registerPurgeWorker()
 	p.registerMatchers()
-	p.registerCommands()
+	if err := p.registerCommands(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 

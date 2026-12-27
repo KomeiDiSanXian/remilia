@@ -290,7 +290,9 @@ func setup(pctx *plugin.Context) (any, error) {
 		Priority(-700).
 		Block().
 		Handle(p.answer)
-	p.registerCommand()
+	if err := p.registerCommand(pctx); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -726,7 +728,7 @@ func (p *Plugin) clearPendingChallenges(ctx context.Context) error {
 	return nil
 }
 
-func (p *Plugin) registerCommand() {
+func (p *Plugin) registerCommand(pctx *plugin.Context) error {
 	def := command.Definition{
 		Name:     "verify",
 		Usage:    "/verify <on|off|status>",
@@ -757,14 +759,11 @@ func (p *Plugin) registerCommand() {
 			return c.Reply(event.Segment{Type: event.SegmentText, Text: "未知子命令：" + args[0]})
 		}
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		p.engine.OnDefinition(kind, def).
-			ID("verifycode/cmd/" + string(kind)).
-			OnDenied(func(c *engine.Context) error {
-				return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
-			}).
-			Handle(handler)
-	}
+	return plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+		OnDenied: func(c *engine.Context) error {
+			return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要 admin 权限。"})
+		},
+	}, event.KindGroupMessage, event.KindPrivateMessage)
 }
 
 func (p *Plugin) load(ctx context.Context) error {

@@ -19,10 +19,11 @@ import (
 func TestRetentionResourcesDescriptorLifecycle(t *testing.T) {
 	d := New()
 	pctx := &plugin.Context{
-		Ctx:    context.Background(),
-		Engine: engine.New(),
-		State:  state.NewMemory(),
-		Config: map[string]any{"dir": t.TempDir(), "backend": backendJSONL, "retention_interval": "1h"},
+		Ctx:        context.Background(),
+		PluginName: "auditlog",
+		Engine:     engine.New(),
+		State:      state.NewMemory(),
+		Config:     map[string]any{"dir": t.TempDir(), "backend": backendJSONL, "retention_interval": "1h"},
 	}
 	inst, err := d.Setup(pctx)
 	if err != nil {

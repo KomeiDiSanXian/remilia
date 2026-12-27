@@ -22,10 +22,11 @@ func TestMessagelogOfflineServiceUsesTypedHelper(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			inst, err := setup(&plugin.Context{
-				Ctx:      context.Background(),
-				Engine:   engine.New(),
-				Config:   map[string]any{"dir": t.TempDir(), "backend": backendJSONL},
-				Services: map[string]any{plugin.ServiceOffline: tc.service},
+				Ctx:        context.Background(),
+				PluginName: "messagelog",
+				Engine:     engine.New(),
+				Config:     map[string]any{"dir": t.TempDir(), "backend": backendJSONL},
+				Services:   map[string]any{plugin.ServiceOffline: tc.service},
 			})
 			if err != nil {
 				t.Fatalf("setup: %v", err)

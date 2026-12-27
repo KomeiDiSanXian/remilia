@@ -71,13 +71,13 @@ func New() *plugin.Descriptor {
 				parsed, err := strconv.Atoi(args[0])
 				return err == nil && parsed > 0
 			}
-			for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-				pctx.Engine.OnDefinition(kind, def, onlyBareOrNumber).
-					ID("logviewer/" + string(kind)).
-					OnDenied(func(c *engine.Context) error {
-						return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要账号级 admin 权限查看本账号日志（会话级 chat-admin 无权读取日志）。"})
-					}).
-					Handle(handler)
+			if err := plugin.RegisterCommandWith(pctx, def, handler, plugin.CommandOptions{
+				Rules: []engine.Rule{onlyBareOrNumber},
+				OnDenied: func(c *engine.Context) error {
+					return c.Reply(event.Segment{Type: event.SegmentText, Text: "权限不足：需要账号级 admin 权限查看本账号日志（会话级 chat-admin 无权读取日志）。"})
+				},
+			}, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+				return nil, err
 			}
 			return &Plugin{}, nil
 		},

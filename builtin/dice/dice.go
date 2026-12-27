@@ -76,8 +76,8 @@ func setup(pctx *plugin.Context) (any, error) {
 		}
 		return c.Reply(event.Segment{Type: event.SegmentText, Text: fmt.Sprintf("🎲 %s = %d\n%s", expr, total, detail)})
 	}
-	for _, kind := range []event.Kind{event.KindGroupMessage, event.KindPrivateMessage} {
-		pctx.Engine.OnDefinition(kind, def).ID("dice/" + string(kind)).Handle(handler)
+	if err := plugin.RegisterCommand(pctx, def, handler, event.KindGroupMessage, event.KindPrivateMessage); err != nil {
+		return nil, err
 	}
 	return p, nil
 }
