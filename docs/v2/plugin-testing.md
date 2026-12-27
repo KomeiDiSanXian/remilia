@@ -7,7 +7,10 @@
 ## 1. 测试分层
 
 - **单元测试**：直接测试纯函数、配置解码、命令参数处理或业务逻辑，不必创建 Host。可以只构造 `engine.Context`、`event.Event`、`effect.Message`，或用 `state.NewMemory()`/`engine.New()` 验证局部行为。
-- **插件集成测试**：使用 `plugintest.New(t)` 创建 `Environment`。它组合真实的内存 `state.Store`、`engine.Engine`、`plugin.Registry`、`plugin.Host` 与 `plugin.Bus`，走真实生命周期（`Setup`/`Activate`/`Deactivate`/`Teardown`/`Reload`）、`ConfigSchema` 校验与默认值填充、依赖解析、`DisablePlugin`/`EnablePlugin`、Bus 生命周期通知和 generation 语义。
+- **插件集成测试（Level 1 / Level 2 边界）**：
+  - **Level 1 — Plugin Unit / Host Test**：使用 `plugintest.New(t)` 创建 `Environment`。它组合真实的内存 `state.Store`、`engine.Engine`、`plugin.Registry`、`plugin.Host` 与 `plugin.Bus`，走真实生命周期（`Setup`/`Activate`/`Deactivate`/`Teardown`/`Reload`）、`ConfigSchema` 校验与默认值填充、依赖解析、`DisablePlugin`/`EnablePlugin`、Bus 生命周期通知和 generation 语义；默认单 Host/单账号，不包含真实 WAL/Outbox/多账号/多 Scope Runtime。
+  - **Level 2 — Plugin Runtime Integration**：多个账号、Account Scope 与 Node/Cluster Scope、真实 `runtime.AccountManager`/`Runtime`、WAL Spool、file outbox、SQLite State、Scheduler 与 Engine/Host 组合的集成测试放在 `integration/`，但**不放进 `plugintest`**。当前发布门禁证据为 `integration/plugin_scope_runtime_test.go` 的 `TestPluginScopeRuntimeMultiAccountIsolationAndDispatch819`（两账号并发事件与隔离、account→node→cluster 依赖解析/刷新、node/cluster 事件分发、required/optional 依赖生命周期、虚拟时钟调度、多账号配置重载与失败回滚、并发 reload/disable、Shutdown 清理与 SQLite 状态持久化重启）。
+  - **Level 3 — Distribution / Cluster Fault Test**：真实 Spool/Outbox/Lease/Fencing、崩溃/断连/分区/租约过期/多实例竞争与恢复仍由现有 `runtime`/`integration`/`cmd/remilia` 专项故障测试和夜间/Release 验证负责，不塞进 `plugintest`，也不由单机 Level 2 测试替代。
 - **WASM 沙箱测试**：仍使用 `plugin/wasm/harness`（真实 wazero 沙箱、fixture、capability 拒绝捕获）。`plugin/plugintest` 面向进程内 Native Go 插件，不模拟 WASM 沙箱。
 
 ## 2. 快速开始
@@ -200,6 +203,7 @@ pctx.Bus.Subscribe(plugin.TopicPluginDependencyChanged, func(_ context.Context, 
 - `Emit` 只做事件归一化与同步路由，不模拟平台回执、落盘 Spool、Outbox 重试/去重（`effect.MemoryOutbox` 等有独立测试）。
 - `PluginState` 不模拟 Host 的 `StateSchemaVersion` 迁移/写入版本校验（见第 6 节）。
 - 包与测试均禁止导入 `internal/`。
+- 多账号/多 Scope 的 Runtime、真实 WAL/Outbox/SQLite/Scheduler 与依赖 Reload 组合验证属于 Level 2，使用 `integration/` 中的 `TestPluginScopeRuntimeMultiAccountIsolationAndDispatch819`（#819）；`plugintest` 不模拟这些运行时组件，Level 3 故障/集群恢复也不在本包范围内。
 
 ## 相关文档
 
