@@ -72,7 +72,7 @@
 | `job` | Extension API | 后台作业（重试/退避/链式/历史） |
 | `lease` | Public API | 分布式租约与 fencing epoch 契约及后端 |
 | `media` | Public API | 内容寻址媒体缓存与上传/下载抽象 |
-| `middleware` | Extension API | 通用中间件（Dedup/Cooldown） |
+| `middleware` | Extension API | 通用中间件（Dedup/Cooldown/Timeout/Retry/CircuitBreaker） |
 | `observability` | Public API | OpenTelemetry tracing、pprof/coredump 辅助 |
 | `plugin` | Extension API | 插件 Manifest/Registry/Host/Context、Bus、LogBuffer、Leader/Fence |
 | `qos` | Public API | per-account 配额、公平调度与 GuardedSpool |

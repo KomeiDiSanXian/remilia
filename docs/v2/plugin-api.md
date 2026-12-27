@@ -357,6 +357,35 @@ type Emitter interface {
 
 `Engine.SetPrimitives(clock.Source)` / `Engine.SetClock(func() time.Time)` 用于在测试或确定性回放中注入这些原语；`SetPrimitives` 未设置字段保留现有实现。插件 handler 应优先使用 `engine.Context`/`plugin.Context` 的便捷方法或 `HTTPClient(service)`，而不是直接调用 `time.Now`、`math/rand` 或自建 `http.Client`，这样确定性模式和 cassette record/replay 才能覆盖该行为。
 
+## middleware：超时、重试与熔断（#710）
+
+`middleware` 包在 `Dedup`/`Cooldown` 之外新增可组合的 handler 弹性中间件：
+
+```go
+timeoutMW, err := middleware.NewTimeout(2*time.Second, middleware.WithTimeoutHook(func(ev middleware.TimeoutEvent) {
+    slog.Warn("handler timeout", "handler", ev.HandlerID, "group", ev.MatcherGroup)
+}))
+retryMW, err := middleware.NewRetry(middleware.RetryConfig{
+    MaxAttempts: 3, BackoffBase: 100 * time.Millisecond, BackoffMax: time.Second,
+})
+cb, err := middleware.NewCircuitBreaker(middleware.CircuitBreakerConfig{
+    FailureThreshold: 5, SuccessThreshold: 2,
+    ResetTimeout: 30 * time.Second, HalfOpenMaxRequests: 2, HalfOpenTimeout: 10 * time.Second,
+}, middleware.WithCircuitStatePersister(middleware.StateCircuitPersister{
+    Store: state.Scoped(pctx.State, accountKey), Namespace: "circuit", Key: pctx.HandlerID,
+}))
+eng.Use(timeoutMW)
+eng.Use(retryMW)
+eng.Use(cb.Middleware())
+```
+
+- **`NewTimeout`**：为 handler 派生带 deadline 的标准 context 并写入 `Context.SetStdContext`，返回后恢复原 context；到期且父 context 未先取消时返回包装 `ErrTimeout` 的错误（`errors.Is(err, middleware.ErrTimeout)` 与 `context.DeadlineExceeded` 均为 true）。超时是协作式的：handler 必须观察 `c.Context().Done()/Err()` 或把 context 传给下游调用；中间件不启动无法回收的 goroutine，不满足取消契约的阻塞 handler 不会被强行终止。
+- **`NewRetry`**：`MaxAttempts` 是包含首次执行的总尝试次数；仅重试 `ShouldRetry(err)`（默认排除 `context.Canceled`/`context.DeadlineExceeded`）；退避为可取消 timer（`testing/synctest` 下确定性推进），非可重试错误和 context 取消立即停止，次数耗尽返回最后一次错误。handler 内可用 `middleware.RetryAttempt(c)` 读取当前 1-based 尝试序号。重试会在同一 Context 上再次执行 handler，已经 emit 的效果已经进入 emitter/outbox；重复尝试使用递增 ordinal 生成新的 effect ID/DedupKey，可能在 outbox 产生重复发送，框架不破坏 effect 记账且仍为 at-least-once，handler 应尽量幂等。运行期 DLQ/outbox 重试仍由 runtime/effect 层负责，与此中间件不冲突、不重复包装同一层。
+- **`NewCircuitBreaker`**：实现 `closed`→`open`（连续失败达到阈值）→`half-open`（`ResetTimeout` 后）→`closed`（连续成功达到阈值）或重新 `open`（探测失败 / `HalfOpenTimeout`）的状态机；`half-open` 并发探测受 `HalfOpenMaxRequests` 限制，超出返回 `*CircuitOpenError`（`errors.Is(err, middleware.ErrCircuitOpen)`）并带 `RetryAfter`。`context.Canceled` 默认不计失败且释放探测槽；可通过 `IsFailure` 自定义。失败阈值/成功阈值/超时/并发槽位为零或负数在构造时返回错误。
+- **持久化**：`CircuitStatePersister` 以版本化 JSON（`schema_version: 1`）保存状态；`StateCircuitPersister` 使用调用方提供的 `state.Scoped(store, account)` 和独立 `Key`，因此天然按账号隔离并跨重启恢复。损坏 JSON、非法字段、旧/未来版本或加载失败会让 `NewCircuitBreaker` 失败（fail-closed），不会静默重置；保存失败通过 `OnPersistError` 报告且不改变 handler 返回值，内存状态仍保持有效。Load/Save 不应回调同一个 breaker 实例。
+- **可观测性**：`TimeoutEvent`/`RetryEvent`/`CircuitRejectEvent`/`CircuitStateChange` 与 hooks 只包含 handler/分组/事件类型等低基数、非敏感字段，不记录用户、会话、消息内容或密钥；回调 panic 会被隔离，不改变控制流或返回错误。Prometheus 指标可在外层 hook 中按这些固定字段累计。
+- 所有中间件不启动后台 goroutine；退避 timer 在取消/返回时停止。测试覆盖 `testing/synctest` 虚拟时钟、fake clock、并发半开探测、状态持久化/损坏/未来版本与 hook panic 隔离。
+
 ## 命令参数绑定（command）
 
 ```go
