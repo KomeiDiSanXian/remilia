@@ -132,6 +132,7 @@ nav:
       - 40 — v1/v2 功能对齐审计: notes/40-v1-v2-parity-audit.md
       - 43 — 出站流式消息: notes/43-outbound-streaming.md
       - 44 — 适配器能力矩阵（生成）: notes/44-capability-matrix.md
+      - 46 — QQ 官方 API 对照: notes/46-qq-official-api-coverage.md
   - 性能:
       - 性能文档索引: 05-performance/README.md
       - 负载与持久化基准（2026-12）: 05-performance/V2_LOAD_PERSISTENCE_2026-12.md

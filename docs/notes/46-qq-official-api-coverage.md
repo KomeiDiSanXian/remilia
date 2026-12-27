@@ -1,0 +1,113 @@
+# 46 — QQ 官方 Bot API 重新整理与 v2 覆盖对照（2026-12）
+
+> 参考官方文档：<https://bot.q.qq.com/wiki/develop/api-v2/>（2026-12-27 抓取 api-v2 共 198 个页面做全量对照）。
+> 本文把分散的历史页面/autogen 页面按实现主题重新组织，并记录 v2 适配器 `transport/qq` 的实现位置、回归测试和剩余缺口。
+> 能力位/接口/模式差异的机器可读来源仍是 [44 — 适配器能力矩阵](44-capability-matrix.md)（`cmd/transport-matrix` 生成，CI 校验），本文不替代它。
+
+## 1. 接入与鉴权
+
+| 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
+|---|---|---|---|
+| 启动接入（getting-started） | AppID / AppSecret；Token 鉴权已废弃，使用 Access Token | `transport/qq.Config.AppID/AppSecret`；`New` 派生 Ed25519 密钥 | 已实现 |
+| 获取访问凭证（access-token） | `POST https://api.bot.qq.com/app/getAppAccessToken`；HTTP 200 业务错误在响应体 `code`；有效期 7200s，过期前 60s 刷新；并发不应重复获取 | `defaultTokenURL`、`accessToken`、`fetchAccessToken`、`tokenFetch` singleflight | 本轮修复 #823（PR #831）；测试 `token_errors_test.go::TestQQToken*823` |
+| API 调用指南（api-call-guide） | Base URL `https://api.bot.qq.com`；`Authorization: QQBot <token>`；错误以响应体 `err_code` 为准；`40011027` 刷新 token 后重试；其它错误不无限重试 | `doAPI`、`apiRequest`、`parseQQAPIError`、`qqAPIError` | 本轮修复 #823；HTTP 200 业务错误/40011027 单次重试测试 `TestQQAPIError*823` |
+| 唯一身份机制 | 不同 AppID 下 user/group/member openid 不同 | Decode 保留平台字段，不自行跨 AppID 合并 | 已实现（平台语义） |
+| 全链路追踪 | 响应头 `X-Tps-trace-ID` / body `trace_id` | `qqAPIError.TraceID` 解析保留 | 已实现（#823） |
+
+## 2. 事件订阅与通知
+
+| 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
+|---|---|---|---|
+| Webhook 签名校验 | Ed25519；`X-Signature-Ed25519` / `X-Signature-Timestamp`；`timestamp+body` 验签 | `verifySignature`、`webhooktime.Check`（`ReplayWindow` 默认前后 5 分钟） | 已实现（#682 回归测试 `replay_window_test.go`） |
+| Webhook 回调地址验证（op=13） | `plain_token`/`event_ts` 返回 `plain_token` + Ed25519 签名 | `handleWebhook` op=13 分支 | 已实现（`TestWebhookValidationAndDispatch`） |
+| Webhook Dispatch（op=0）/心跳（op=1） | op=0 事件；回 op=12 ACK；op=1 回 op=11 | `handleWebhook`；先 spool durable append 再 ACK，失败 503 | 已实现（#349/#537） |
+| WebSocket Gateway | `GET /gateway` 获取 wss；op10 Hello；op2 Identify；op1 心跳；op6 Resume；op7/op9 处理 | `ws.go`：`connectWS`、`authFrame`、`gatewayURL`、`wsSession`、durable 序号提交 | 已实现（#219/#537；fuzz/测试见 `ws_*_test.go`） |
+| WebSocket 错误码 | 4006/4007 需重新 Identify；4009 可 Resume；4914/4915 不可连接 | 当前 op9 / Resume 未 ACK 时 reset 回退 Identify；未逐一按 close code 分类 4914/4915 | 部分实现，见 §9 缺口 |
+| Intents | GUILDS 1<<0、GUILD_MEMBERS 1<<1、GUILD_MESSAGES 1<<9、GUILD_MESSAGE_REACTIONS 1<<10、DIRECT_MESSAGE 1<<12、GROUP_MEMBER_EVENT 1<<24、GROUP_AND_C2C_EVENT 1<<25、INTERACTION 1<<26、MESSAGE_AUDIT 1<<27、FORUMS_EVENT 1<<28、AUDIO_ACTION 1<<29、PUBLIC_GUILD_MESSAGES 1<<30 | `Config.Intents`；默认值排除特权位；显式配置原样使用 | 已实现（#219）；默认值中历史兼容位是否精简见 §9 |
+| 通用载荷/opcode | `id/op/d/s/t`；opcode 0/1/2/6/7/9/10/11/12/13 | `envelope` / `wsPayload` / `wsAuthFrame` | 已实现 |
+| 事件类型：C2C/群聊/好友/权限 | C2C_MESSAGE_CREATE、GROUP_AT/GROUP_MESSAGE_CREATE、FRIEND_ADD/DEL、C2C_MSG_RECEIVE/REJECT、GROUP_ADD/DEL_ROBOT、GROUP_MEMBER_ADD/REMOVE、GROUP_JOIN_REQUEST、GROUP_BOT_*、GROUP_MEMBER_ROLE_CHANGE、INTERACTION_CREATE、SUBSCRIBE_MESSAGE_STATUS | `Decode` 事件分类与 chat/sender/role/union/avatar 映射；`classify` 会话 ID | 本轮修复/补齐 #827（PR #834）；测试 `TestQQNewEventClassification827` |
+| 事件类型：频道/频道私信/表态/审核 | AT_MESSAGE_CREATE、MESSAGE_CREATE、DIRECT_MESSAGE_CREATE、MESSAGE_DELETE、MESSAGE_REACTION_ADD/REMOVE、GUILD_*、CHANNEL_*、MESSAGE_AUDIT_* | `Decode` 对应 Kind（Reaction/MessageDelete/ChannelChange/GuildChange/MessageAudit 等）；官方 reaction 嵌套 shape | 本轮修复 #827；测试 `TestQQDecodeOfficialReactionShape827` |
+
+## 3. 消息收发
+
+| 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
+|---|---|---|---|
+| 被动消息窗口 | 单聊 60 分钟/4 次；群聊 60 分钟/5 次（管理员 50 次）；频道/频道私信 5 分钟 | `passiveTTLForEvent`、`groupC2CPassiveTTL`、ticket TTL 与 seq 缓存对齐 | 本轮修复 #824（PR #832）；测试 `passive_window_test.go::TestQQPassiveWindow*824` |
+| 消息去重 / msg_seq | 相同 msg_id+msg_seq 去重；重试复用同一序号 | `seqForEffectLocked`、`passiveSeqIdentity`、`rollbackSeqAssignmentLocked` | 已实现（#592 回归测试）；#824 对齐窗口 |
+| 发送单聊/群聊消息 | `/v2/users/{openid}/messages`、`/v2/groups/{openid}/messages`；msg_type 0/2/3/7；msg_id/event_id/msg_seq | `Encode` 单聊/群聊分支；`marshalPassiveReply` | 已实现；#825 修复群/单聊 event_id ticket 记录 |
+| 发送频道消息 | `POST /channels/{channel_id}/messages`；被动 `msg_id`/`event_id` | `Encode` 频道分支 + `marshalChannelPassiveReply` | 本轮修复 #825（PR #833，频道回复此前未带被动标记） |
+| 频道私信 | `POST /dms/{guild_id}/messages`、`DELETE /dms/{guild_id}/messages/{message_id}` | `qqChannelMessagePath`、`Encode`/`ActionDelete` dm 分支 | 本轮修复 #825（此前误用 `/channels`） |
+| 撤回消息 | 单聊/群聊/频道/频道私信撤回；超过 2 分钟不可撤回 | `ActionDelete` 四条路径 | 已实现（平台时限由 API 返回） |
+| 频道表情表态 | `PUT/DELETE /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}` | `ActionReact`、`qqReaction`；事件解码 #827 | 已实现（#183/#369）；#827 修复嵌套事件 shape |
+| 富媒体消息 / 分片上传 | 整文件 ≤5MB；分片 `upload_prepare`（block_size 字符串）→ PUT → `upload_part_finish`（block_size/md5）→ `/files` 合并（file_name）；硬限制 200MB；图片/视频/语音/文件 file_type 1/2/3/4；`srv_send_msg=false` 仅取 file_info | `sendMedia`、`uploadChunked`、`uploadChunked` 解析、`mediaOf`、`mediaContentType`、`maxMediaBytes=200MiB` | 本轮修复 #826（PR #835）；测试 `rich_media_test.go::*826` |
+| 素材库（Markdown 图片） | `/v2/media-images` prepare/complete/list/delete；10MB、png/jpeg/gif/webp；最长 90 天滑动过期 | `material.go`：`UploadMaterial/ListMaterials/GetMaterial/DeleteMaterial` | 已实现（#183；测试 `rich_test.go::TestMaterial*`） |
+| Markdown / ARK / Embed | 单聊/群聊自定义 Markdown 已开放；ARK 模板 23/24/37；频道 embed/markdown/ark | `qqMarkdown`、`qqARK`、按钮/Embeds 降级；超长降级纯文本 | 已实现（#183） |
+| 消息按钮 / 文本交互 | keyboard `<qqbot-at-user id="" />`、`<qqbot-at-everyone />`；旧 `<@id>`/`@everyone` 即将弃用；按钮 action type 0/1/2 | `qqKeyboard`；`textOf` 生成新 mention 格式；`Decode` 解析 mentions 数组/@all | 本轮修复 mention 新格式 #827；按钮高级字段见 §9 |
+| 流式发送单聊消息 | `POST /v2/users/{openid}/stream_messages`：首片返回 `id` 为 `stream_msg_id`；index 递增；input_mode replace/append；input_state 1/10/20；content_type text/markdown；msg_id/event_id/msg_seq | `stream.go`：`encodeStream`、`sendStream`、stream binding 缓存；`Capabilities.Stream=true` | 本轮实现 #829（PR #838）；测试 `stream_test.go::TestQQStream*829`，conformance QQ stream 检查 |
+| 入站附件/引用/卡片/戳一戳 | attachments（image/voice/video/file）；message_scene ext（msg_idx/ref_msg_idx/auth_token）；ark_data；nudge | 附件类型映射、当前 msg_elements 选择、Caps.Mentions；引用段/卡片/戳一戳结构化字段未建模 | 部分实现，见 §9 |
+| 入站 @ 与 Caps | `mentions` 数组含 member_openid/is_you/scope=all/member_role；`content` 中 `<@id>`/`<@all>` | `Decode` mentions/Caps 构建、SegmentMentionAll、去 token 正文 | 本轮修复 #827；测试 `TestQQGroupMentionsAndAll827` |
+
+## 4. 互动事件（INTERACTION_CREATE）
+
+| 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
+|---|---|---|---|
+| 互动事件响应 | 收到 type=11/12 后 3 秒内 `PUT /interactions/{interaction_id}` body `{"code":0}`；同 id 只能回应一次；id 取内层 d.id | `interaction.go::AckInteraction`（`transport.InteractionAcker`）、`Capabilities.AckDeadline=3s`、幂等/并发合并缓存 | 本轮实现 #828（PR #836）；测试 `interaction_ack_test.go::TestQQAckInteraction*828` |
+| 互动事件字段 | resolved.button_data/button_id/feature_id/message_id 等；type 13-19 | `Decode` 取 button_data/button_id 写入文本段 Extra；其它 type 字段未逐一建模 | 已实现按钮路由最小集；其它类型字段见 §9 |
+
+## 5. 群管理与机器人信息
+
+| 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |
+|---|---|---|---|
+| 获取群基本信息 | group_openid/name/finger_memo/class_text/tags/member_num/union_group_openid/owner_openid/owner_union_openid | `GetGroupInfo` + `transport.GroupInfo` 扩展 | 本轮补齐 #830（PR #837） |
+| 群成员列表/详情 | 游标分页、member_openid/username/member_role/bot/joined_at/union_openid | `GetGroupMemberList`、`GetGroupMember`（游标转义/循环/上限 #595） | 已实现；#830 路径转义 |
+| 群成员批量移除 / 黑名单 | `batch_remove_members` 仅 `member_openids`；黑名单 `GET/POST member_blacklist`（add/del，≤20） | `KickMember`（permanent 走黑名单）、`ListGroupBlacklist`、`UpdateGroupBlacklist` | 本轮修复/补齐 #830 |
+| 群禁言状态/设置 | `GET/POST restrict_chat_setting`：global_rule/members；单成员最大 30 天 | `BanMember`（30 天上限 + 注入时钟 + del 空到期）、`GetGroupMuteState` | 本轮修复/补齐 #830 |
+| 机器人群内状态 | `GET bot_state`：role/recv_msg_setting/allow_proactive_msg/admin_permissions | `GetGroupBotState`（`transport.GroupBotStateProvider`） | 本轮补齐 #830 |
+| 群公告 | `GET announces`（游标分页，公告+入群须知） | `ListGroupAnnouncements` | 本轮补齐 #830 |
+| 入群申请 | `GET join_request_list`；`POST approval_join_request/{member_openid}` approve/decline | `ListGroupJoinRequests`、`DecideGroupJoinRequest` | 本轮补齐 #830 |
+| 入群自动审批策略 | `/v2/groups/join_approval_strategy` CRUD/execute/whitelist | 未实现 | 缺口，见 §9 |
+| 好友/用户信息 | `/v2/users/{openid}/info`（username/avatar/union_openid/allow_proactive_msg） | `GetUserInfo`、`GetUserAvatarURL` | 已实现；#830 路径转义 |
+
+## 6. 机器人 / 频道 / 用户 / 菜单面板与其他接口
+
+| 官方文档接口组 | v2 状态 |
+|---|---|
+| 获取机器人详情 `/users/@me`、频道列表 `/users/@me/guilds`、频道详情/子频道 CRUD `/guilds/...`、频道成员/角色/权限/禁言、频道公告/论坛/日程/音频/小程序、私信创建 `/users/@me/dms`、分享链接 `/v2/generate_url_link` | 未实现（频道 v1 管理长尾接口；当前仅支持频道消息发送/撤回/表态/被动回复与频道事件解码） |
+| 自定义菜单 `/v2/menu` GET/PUT、指令面板 `/v2/panels` CRUD + target | 未实现（长尾管理接口） |
+| 群公告/机器人状态/黑名单/禁言/入群申请 | 已实现（#830） |
+| 素材库 / 群聊与单聊富媒体上传 / 流式消息 | 已实现（#183 / #826 / #829） |
+| 入群自动审批策略 | 未实现 |
+
+## 7. 本轮修复与回归证据索引
+
+| Issue | PR | 主题 | 主要测试 |
+|---|---|---|---|
+| #823 | #831 | token 端点/业务错误/并发刷新、OpenAPI `err_code` 与 40011027 重试、默认域名 | `transport/qq/token_errors_test.go`、`doctor/qq_token_url_test.go` |
+| #824 | #832 | 被动回复窗口按场景 60m/5m、seq 缓存对齐 | `transport/qq/passive_window_test.go` |
+| #825 | #833 | 频道/频道私信被动回复与 `/dms` 路径、事件 event_id ticket | `transport/qq/channel_dm_test.go` |
+| #826 | #835 | 分片上传 block_size/file_name/md5、200MB、音视频类型、srv_send_msg | `transport/qq/rich_media_test.go` |
+| #827 | #834 | 官方 reaction 嵌套 shape、mentions/@all、附件类型、新事件分类、出站 mention | `transport/qq/inbound_decode_test.go` |
+| #828 | #836 | 互动事件 ACK `PUT /interactions/{id}` 与 3s AckDeadline | `transport/qq/interaction_ack_test.go` |
+| #829 | #838 | 单聊流式消息 `stream_messages` 与 stream_msg_id 绑定 | `transport/qq/stream_test.go`、conformance stream |
+| #830 | #837 | 群管理接口补齐、Kick/Ban 契约、GroupInfo 新字段 | `transport/qq/group_management_test.go` |
+| #839 | 本文档 PR | QQ 官方文档重组与全量覆盖对照 | docs build / 文档测试 |
+
+## 8. 一致性校验
+
+- `go test -count=1 -race ./transport/qq ./transport/conformance`
+- `go run ./cmd/transport-matrix -check`（矩阵漂移校验；更改能力声明/接口时必须重新生成 `docs/notes/44-capability-matrix.md`）
+- `go test -count=1 -race ./...`（PR 合并前必须全绿；Redis/etcd 测试在 CI 服务容器中执行）
+
+## 9. 仍未覆盖 / 后续跟踪（诚实缺口）
+
+以下条目在 2026-12-27 全量对照中确认仍缺失或仅部分实现，**不声称已支持**；如需要可在后续 issue 中按模块拆分：
+
+1. **入群自动审批策略**：`GET/POST/PATCH/DELETE /v2/groups/join_approval_strategy`、`.../{id}/execute`、`.../{id}/whitelist_users`。
+2. **自定义菜单与指令面板**：`/v2/menu`、`/v2/panels*`。
+3. **频道/频道管理 v1 长尾**：`/users/@me`、`/users/@me/guilds`、`/guilds/{id}` 及子频道/成员/角色/权限/公告/论坛/日程/音频/小程序、`/users/@me/dms`、`/v2/generate_url_link`。
+4. **发送消息字段**：图文卡片 `msg_type=8`（card/tuwen）、输入中 `msg_type=6`（input_notify/TypingNotifier）、`message_reference` 引用回复、`suggest_prompt` 自动建议、`is_wakeup` 互动召回、`force_verify_image_resource`；按钮高级字段（`group_id`/`enter`/`reply`/`anchor`/`modal`/permission `specify_*`）、Markdown 模板参数（`template_id`/`custom_template_id`/`params` 已废弃但仍可能被存量账号使用）。
+5. **入站结构化消息**：`ark_data`/`nudge`/`message_type=104` 的完整 typed 建模；`message_scene.ext` 的 `auth_token`/`ref_msg_idx` 目前只用于定位当前消息元素，不暴露引用段完整内容。
+6. **互动事件细分**：type 12 快捷菜单 `feature_id`、type 13 反馈选项、type 14-19 操作/授权数据未写入通用 Event 字段（当前仅按钮数据写入段 Extra）。
+7. **WebSocket 细节**：分片（`/gateway/bot`、Shard()/`qq.shard` 配置当前报告不可分片）、close code 4006/4007/4914/4915 的精细重试策略、服务端主动 op1 心跳响应；默认 intents 中历史兼容位（1<<18/1<<19）待与官方新表确认后精简。
+8. **频道表情表态用户列表**：`GET .../reactions/{type}/{id}?cookie=&limit=` 未提供可选接口。
+9. **官方 SDK demo**：getting-started 仅提供 botgo/botpy/bot-node-sdk 链接，无额外协议要求；v2 使用自有实现。
