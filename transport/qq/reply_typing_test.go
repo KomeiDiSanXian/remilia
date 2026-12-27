@@ -292,7 +292,7 @@ func TestQQTypingSend845(t *testing.T) {
 	}
 	seedQQTypingC2C845(t, a)
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := a.SendTyping(context.Background(), "u1"); err != nil {
 			t.Fatalf("SendTyping #%d: %v", i, err)
 		}
@@ -367,12 +367,10 @@ func TestQQTypingConcurrentAndCancel845(t *testing.T) {
 	const workers = 8
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			errCh <- a.SendTyping(context.Background(), "u1")
-		}()
+		})
 	}
 	wg.Wait()
 	close(errCh)
