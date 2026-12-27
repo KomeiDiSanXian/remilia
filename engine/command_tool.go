@@ -257,7 +257,6 @@ func (e *Engine) InvokeCommandTool(ctx context.Context, kind event.Kind, ev even
 	matcher := cand.matcher
 	bundle := &contextBundle{
 		data: contextData{
-			std:          ctx,
 			ev:           ev,
 			emitter:      emitter,
 			interactions: state.interactions,
@@ -266,6 +265,7 @@ func (e *Engine) InvokeCommandTool(ctx context.Context, kind event.Kind, ev even
 			slashInv:     &invCopy,
 		},
 	}
+	bundle.data.setContext(ctx)
 	if matcher.prefix != "/" {
 		bundle.data.customInv = &customInvStore{byPrefix: map[string]*command.Invocation{matcher.prefix: &invCopy}}
 	}

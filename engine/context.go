@@ -7,8 +7,10 @@ package engine
 import (
 	"context"
 	"errors"
+	"maps"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/clock"
@@ -31,9 +33,18 @@ type Context struct {
 	idx int
 }
 
+// stdContextHolder 包装标准 context 供 atomic.Pointer 发布；独立 holder 类型
+// 避免 atomic.Value 对具体动态类型的限制，并让 SetStdContext 并发安全。
+type stdContextHolder struct {
+	ctx context.Context
+}
+
 // contextData 是单个事件共享的数据；handler 保留 Context 后仍可安全读取。
 type contextData struct {
-	std          context.Context
+	// std 指向当前标准 context；初始值指向内嵌 stdHolder，避免每事件额外分配。
+	std atomic.Pointer[stdContextHolder]
+	// stdHolder 是初始标准 context 的存储；仅在首次发布前写入。
+	stdHolder    stdContextHolder
 	ev           event.Event
 	emitter      effect.Emitter
 	interactions InteractionService
@@ -50,6 +61,52 @@ type contextData struct {
 	ordCtx *Context
 	ordVal int
 	ext    contextExt
+	// cancel/cancelMu 供 Clone 的独立 Cancel 使用；原事件 contextData 为 nil。
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
+}
+
+func (d *contextData) setContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.std.Load() == nil {
+		// 初始化阶段（尚未发布给其它 goroutine）：复用内嵌 holder，零额外分配。
+		d.stdHolder.ctx = ctx
+		d.std.Store(&d.stdHolder)
+		return
+	}
+	d.std.Store(&stdContextHolder{ctx: ctx})
+}
+
+func (d *contextData) context() context.Context {
+	if d == nil {
+		return nil
+	}
+	holder := d.std.Load()
+	if holder == nil {
+		return nil
+	}
+	return holder.ctx
+}
+
+func (d *contextData) setCancel(cancel context.CancelFunc) {
+	d.cancelMu.Lock()
+	d.cancel = cancel
+	d.cancelMu.Unlock()
+}
+
+func (d *contextData) cancelContext() {
+	if d == nil {
+		return
+	}
+	d.cancelMu.Lock()
+	cancel := d.cancel
+	d.cancel = nil
+	d.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // ordinalMapKey 是 ext.values 中保存多 Context 序号的私有键。
@@ -65,6 +122,9 @@ type customInvStore struct {
 type contextExt struct {
 	mu     sync.Mutex
 	values map[string]any
+	// typed 是类型键扩展存储（#708）；在首次 Ext() 时惰性分配，纯字符串键
+	// handler 不承担额外分配。
+	typed *Extensions
 }
 
 // contextBundle 将事件共享数据与首个 Context 视图放在同一次分配中。
@@ -84,11 +144,11 @@ func NewContext(ctx context.Context, ev event.Event, emitter effect.Emitter) *Co
 		ctx = context.Background()
 	}
 	b := &contextBundle{data: contextData{
-		std:        ctx,
 		ev:         ev,
 		emitter:    emitter,
 		primitives: clock.Normalize(clock.Source{}),
 	}}
+	b.data.setContext(ctx)
 	b.ctx.data = &b.data
 	return &b.ctx
 }
@@ -143,7 +203,19 @@ func (c *Context) Context() context.Context {
 	if c == nil || c.data == nil {
 		return nil
 	}
-	return c.data.std
+	return c.data.context()
+}
+
+// SetStdContext 替换当前 Context 视图使用的标准 context（#708）。
+//
+// 主要供中间件注入派生 context（例如 OTel trace context 或 handler deadline），
+// 调用方应在返回前用 defer 恢复原值：orig := c.Context(); c.SetStdContext(derived);
+// defer c.SetStdContext(orig)。nil 会归一化为 context.Background()；并发安全。
+func (c *Context) SetStdContext(ctx context.Context) {
+	if c == nil || c.data == nil {
+		return
+	}
+	c.data.setContext(ctx)
 }
 
 // Event 返回当前事件。
@@ -280,6 +352,180 @@ func (c *Context) Set(key string, value any) {
 	c.data.ext.values[key] = value
 }
 
+// Delete 删除字符串键扩展值；不存在或 nil 上下文时为空操作（#708）。
+func (c *Context) Delete(key string) {
+	if c == nil || c.data == nil || key == ordinalMapKey {
+		return
+	}
+	c.data.ext.mu.Lock()
+	delete(c.data.ext.values, key)
+	c.data.ext.mu.Unlock()
+}
+
+// All 返回字符串键扩展值的浅拷贝（不含内部序号记录）；nil 上下文返回 nil。
+func (c *Context) All() map[string]any {
+	if c == nil || c.data == nil {
+		return nil
+	}
+	c.data.ext.mu.Lock()
+	defer c.data.ext.mu.Unlock()
+	out := make(map[string]any, len(c.data.ext.values))
+	for key, value := range c.data.ext.values {
+		if key == ordinalMapKey {
+			continue
+		}
+		out[key] = value
+	}
+	return out
+}
+
+// GetString 读取字符串值；键不存在或类型不匹配返回 "", false。
+func (c *Context) GetString(key string) (string, bool) {
+	v, ok := c.Get(key)
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+// MustGetString 读取字符串值；键不存在或类型不匹配返回空字符串。
+func (c *Context) MustGetString(key string) string {
+	s, _ := c.GetString(key)
+	return s
+}
+
+// GetInt 读取 int 值；键不存在或类型不匹配返回 0, false。
+func (c *Context) GetInt(key string) (int, bool) {
+	v, ok := c.Get(key)
+	if !ok {
+		return 0, false
+	}
+	n, ok := v.(int)
+	return n, ok
+}
+
+// GetInt64 读取 int64 值；键不存在或类型不匹配返回 0, false。
+func (c *Context) GetInt64(key string) (int64, bool) {
+	v, ok := c.Get(key)
+	if !ok {
+		return 0, false
+	}
+	n, ok := v.(int64)
+	return n, ok
+}
+
+// GetBool 读取 bool 值；键不存在或类型不匹配返回 false, false。
+func (c *Context) GetBool(key string) (bool, bool) {
+	v, ok := c.Get(key)
+	if !ok {
+		return false, false
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+// GetFloat64 读取 float64 值；键不存在或类型不匹配返回 0, false。
+func (c *Context) GetFloat64(key string) (float64, bool) {
+	v, ok := c.Get(key)
+	if !ok {
+		return 0, false
+	}
+	f, ok := v.(float64)
+	return f, ok
+}
+
+// Ext 返回类型键扩展存储（#708）；未使用前不分配，nil 上下文返回 nil。
+// 与字符串键 Get/Set 完全隔离；返回的容器在事件内共享，Clone 后副本独立。
+func (c *Context) Ext() *Extensions {
+	if c == nil || c.data == nil {
+		return nil
+	}
+	c.data.ext.mu.Lock()
+	if c.data.ext.typed == nil {
+		c.data.ext.typed = newExtensions()
+	}
+	ext := c.data.ext.typed
+	c.data.ext.mu.Unlock()
+	return ext
+}
+
+// Clone 创建可脱离原事件生命周期使用的 Context 副本（#708）。
+//
+// 副本保留事件、emitter、交互服务、注入原语、当前 matcher 身份（HandlerID/
+// Command/Args/Definition）以及字符串键与类型键扩展的快照；扩展写入互不影响
+// （字符串和类型扩展 map 复制，值本身浅共享）。标准 context 保留原 deadline
+// 但与原始取消链路隔离，并通过独立 cancel 支持 Cancel；原 std context 被取消
+// 不会取消副本，副本 Cancel 也不影响原语境。
+//
+// emitter/outbox 约定不变：Clone 不会把 emit 变成同步发送，也不承诺 exactly-once；
+// 副本与原始 Context 共享事件与 HandlerID，重复 emit 仍按 effect DedupKey 去重、
+// 重试/故障窗口保持 at-least-once。nil 上下文返回 nil。
+func (c *Context) Clone() *Context {
+	if c == nil || c.data == nil {
+		return nil
+	}
+	src := c.data
+	base := src.context()
+	if base == nil {
+		base = context.Background()
+	}
+	// WithoutCancel 保留 values（含 OTel span），但会移除 deadline/cancel；
+	// 用原 deadline 重新派生，保持“保留 deadline、独立取消”的契约。
+	detached := context.WithoutCancel(base)
+	var std context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := base.Deadline(); ok {
+		std, cancel = context.WithDeadline(detached, deadline)
+	} else {
+		std, cancel = context.WithCancel(detached)
+	}
+	dst := &contextData{
+		ev:           src.ev,
+		emitter:      src.emitter,
+		interactions: src.interactions,
+		primitives:   src.primitives,
+		slashInv:     src.slashInv,
+	}
+	dst.setContext(std)
+	dst.setCancel(cancel)
+	if len(src.matchers) > 0 {
+		dst.matchers = append([]*Matcher(nil), src.matchers...)
+	}
+	if src.customInv != nil {
+		src.customInv.mu.Lock()
+		if src.customInv.byPrefix != nil {
+			dst.customInv = &customInvStore{byPrefix: make(map[string]*command.Invocation, len(src.customInv.byPrefix))}
+			maps.Copy(dst.customInv.byPrefix, src.customInv.byPrefix)
+		}
+		src.customInv.mu.Unlock()
+	}
+	src.ext.mu.Lock()
+	if src.ext.values != nil {
+		dst.ext.values = make(map[string]any, len(src.ext.values))
+		for key, value := range src.ext.values {
+			if key == ordinalMapKey {
+				continue
+			}
+			dst.ext.values[key] = value
+		}
+	}
+	typed := src.ext.typed
+	src.ext.mu.Unlock()
+	if typed != nil {
+		dst.ext.typed = typed.clone()
+	}
+	return &Context{data: dst, idx: c.idx}
+}
+
+// Cancel 取消 Clone 创建的独立标准 context；对普通 Context 为空操作，可并发/重复调用。
+func (c *Context) Cancel() {
+	if c == nil || c.data == nil {
+		return
+	}
+	c.data.cancelContext()
+}
+
 // Reply 发送一条文本/段消息。
 func (c *Context) Reply(segments ...event.Segment) error {
 	return c.Emit(effect.ActionSend, effect.Message{Segments: segments})
@@ -414,7 +660,7 @@ func (c *Context) emit(chat event.Chat, target string, action effect.Action, msg
 		Chat:     chat,
 		Message:  msg,
 	}
-	return data.emitter.Emit(data.std, eff)
+	return data.emitter.Emit(data.context(), eff)
 }
 
 // buildEffectID 在栈上拼出 eventID/handlerID/ordinal，避免多次字符串拼接。

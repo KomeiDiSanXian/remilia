@@ -82,7 +82,7 @@ type contextArena100 struct {
 }
 
 func initContextData(d *contextData, std context.Context, ev event.Event, emitter effect.Emitter, interactions InteractionService, matchers []*Matcher, primitives clock.Source) {
-	d.std = std
+	d.setContext(std)
 	d.ev = ev
 	d.emitter = emitter
 	d.interactions = interactions

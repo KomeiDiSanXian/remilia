@@ -342,11 +342,18 @@ type Emitter interface {
 | `Flag(name) (string, bool)` / `BoolFlag(name)` | flag |
 | `Invocation() (command.Invocation, bool)` | 完整解析结果 |
 | `Definition() (command.Definition, bool)` | 命中定义 |
-| `Get(key) (any, bool)` / `Set(key, value)` | 请求内扩展 |
+| `Get(key) (any, bool)` / `Set(key, value)` | 字符串键请求内扩展（事件内跨 matcher 共享） |
+| `Delete(key)` / `All() map[string]any` | 删除/浅拷贝全部字符串键扩展（不含内部序号记录） |
+| `GetString` / `MustGetString` / `GetInt` / `GetInt64` / `GetBool` / `GetFloat64` | nil 安全的字符串键类型读取；类型不匹配返回零值与 `false` |
+| `Ext() *Extensions` | 类型键扩展存储（`SetTyped[T]`/`GetTyped[T]`/`GetOrInitTyped[T]`/`DeleteTyped[T]`、`Get`/`Set`/`Delete`/`GetOrInit`/`Snapshot`/`Clear`），与字符串键完全隔离；键为 `reflect.Type`，nil 安全且并发安全 |
+| `SetStdContext(context.Context)` | 中间件注入/恢复派生标准 context（trace/deadline）；保存原值并在返回前恢复，避免泄漏到后续 matcher |
+| `Clone() *Context` / `Cancel()` | 创建可脱离原事件生命周期的副本；保留 deadline 与扩展快照、隔离取消链路，独立 `Cancel()` |
 | `Context() context.Context` | 标准 context |
 | `HandlerID()` / `MatcherGroup()` | 稳定标识/插件分组 |
 | `Clock()` / `Random()` / `IDGenerator()` | 注入的时间/随机/ID 原语（#441）；默认真实实现 |
 | `Now()` / `NewID(prefix)` / `RandIntN(n)` / `RandFloat64()` | 使用注入原语的便捷方法 |
+
+`Clone()` 的复制语义（#708）：字符串键 map 与类型键 map 都是浅拷贝，副本与原 Context 后续写入互不影响；map 中的可变值（切片、map、指针、带锁结构体）仍与原始引用共享，需要独立修改时调用方必须自行深拷贝或加锁。副本的 `Context()` 保留原 deadline 与值（含 trace span），但用 `context.WithoutCancel` 脱离原取消链路并可独立 `Cancel()`；`Cancel()` 幂等，对非 Clone 上下文为空操作。副本保留事件、emitter、交互服务与当前 matcher 身份，因此可在 handler 返回后异步使用；但 `Reply`/`Emit` 仍是异步入队（无同步发送结果 Future），与原始 Context 共享事件/HandlerID，重复 emit 按 DedupKey 去重且重试/故障窗口保持 at-least-once，不承诺 exactly-once。`Clone()` 不会复制 effect ordinal 状态，后台任务应把它当作新的消费/发送起点，不要与原 handler 并发重复发送同一条消息。标准 context 的相关值/取消隔离由调用方根据异步任务生命周期调用 `Cancel()` 释放 timer 资源。
 
 `Engine.SetPrimitives(clock.Source)` / `Engine.SetClock(func() time.Time)` 用于在测试或确定性回放中注入这些原语；`SetPrimitives` 未设置字段保留现有实现。插件 handler 应优先使用 `engine.Context`/`plugin.Context` 的便捷方法或 `HTTPClient(service)`，而不是直接调用 `time.Now`、`math/rand` 或自建 `http.Client`，这样确定性模式和 cassette record/replay 才能覆盖该行为。
 

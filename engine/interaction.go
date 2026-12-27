@@ -293,5 +293,5 @@ func (c *Context) registerInteraction(value string, desc *InteractionHandlerDesc
 		SingleUse:         true,
 		HandlerDescriptor: cloneInteractionHandlerDescriptor(desc),
 	}
-	return svc.RegisterInteraction(c.data.std, c.data.ev, spec, h)
+	return svc.RegisterInteraction(c.Context(), c.data.ev, spec, h)
 }
