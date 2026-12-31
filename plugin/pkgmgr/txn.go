@@ -91,10 +91,19 @@ func newTxn(stateDir, operation, plugin string) (*txn, error) {
 	}, nil
 }
 
+// cleanupStage 仅在 state_dir 中不存在 transaction.json 时删除本事务暂存目录。
+// 未完成的 journal 仍引用 old-* 备份，提前删除暂存会让 Recover 无法恢复旧文件（#916）。
 func (t *txn) cleanupStage() {
-	if t != nil && t.stageDir != "" {
-		_ = os.RemoveAll(t.stageDir)
+	if t == nil || t.stageDir == "" {
+		return
 	}
+	if _, err := os.Stat(journalPath(t.stateDir)); err == nil {
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		// 无法确认 journal 不存在时保守保留备份。
+		return
+	}
+	_ = os.RemoveAll(t.stageDir)
 }
 
 func (t *txn) addTarget(path string) error {
@@ -217,8 +226,9 @@ func (t *txn) journalFor(state string) *journal {
 
 // commit 写入 journal 后按顺序替换/删除目标，全部成功后清理 journal。
 //
-// 任意错误都会从 journal 备份恢复旧文件；hook 返回 errCrashSimulated 模拟
-// 进程崩溃，保留 prepared journal 交由下一次 Recover 确定性回滚。
+// 任意错误都会从 journal 备份恢复旧文件；若恢复本身失败则保留 prepared journal
+// 与全部 old-* 暂存备份，返回 ErrTransactionPending 交由下一次 Recover 重试。
+// hook 返回 errCrashSimulated 模拟进程崩溃，同样保留 prepared journal。
 func (t *txn) commit(ctx context.Context, hook txnHook) error {
 	if err := ctx.Err(); err != nil {
 		t.cleanupStage()
@@ -251,9 +261,11 @@ func (t *txn) commit(ctx context.Context, hook txnHook) error {
 	rollback := func(cause error) error {
 		restoreErr := restoreJournal(t.stateDir, j)
 		if restoreErr != nil {
-			return errors.Join(cause, fmt.Errorf("plugin pkgmgr: rollback failed (journal kept at %s): %w", journalPath(t.stateDir), restoreErr))
+			return errors.Join(cause, ErrTransactionPending, fmt.Errorf("plugin pkgmgr: rollback failed (journal kept at %s): %w", journalPath(t.stateDir), restoreErr))
 		}
-		_ = os.Remove(journalPath(t.stateDir))
+		if err := os.Remove(journalPath(t.stateDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(cause, ErrTransactionPending, fmt.Errorf("plugin pkgmgr: remove rollback journal at %s: %w", journalPath(t.stateDir), err))
+		}
 		t.cleanupStage()
 		return cause
 	}
