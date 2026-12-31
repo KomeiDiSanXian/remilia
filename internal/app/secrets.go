@@ -81,13 +81,40 @@ func ParseConfig(data []byte) (*Config, error) {
 // ParseConfigWithOptions 是 ParseConfig 的可注入版本（离线解析/测试时钟）。
 func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	rawSensitive := CollectConfigSecretsFromYAML(raw)
-	// 与 v1 一致：支持 ${VAR}/$VAR 环境变量展开；缺失变量展开为空。
-	expanded := []byte(os.ExpandEnv(string(raw)))
-	nodeIDProvided := yamlContainsNodeID(expanded)
-	var cfg Config
-	dec := yaml.NewDecoder(bytes.NewReader(expanded))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+	// #918：先把原始 YAML 解析为节点树，再仅在标量节点上展开环境变量。
+	// 与 v1 一致支持 ${VAR}/$VAR（缺失变量展开为空），但环境变量值中的
+	// YAML 元字符/换行只作为标量值保留，不会改变文档结构。
+	var root yaml.Node
+	rootDec := yaml.NewDecoder(bytes.NewReader(raw))
+	rootErr := rootDec.Decode(&root)
+	if rootErr != nil && !errors.Is(rootErr, io.EOF) {
+		return nil, fmt.Errorf("config: %s", secret.Redact(rootErr.Error(), rawSensitive...))
+	}
+	envChanged := false
+	if rootErr == nil {
+		envChanged = expandConfigEnvNode(&root)
+	}
+	nodeIDProvided := yamlNodeContainsNodeID(&root)
+
+	decodeStrict := func(data []byte) (*Config, error) {
+		var cfg Config
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return &cfg, nil
+	}
+	source := raw
+	if envChanged {
+		encoded, err := yaml.Marshal(&root)
+		if err != nil {
+			return nil, fmt.Errorf("config: re-encode env-expanded config: %w", err)
+		}
+		source = encoded
+	}
+	cfg, err := decodeStrict(source)
+	if err != nil {
 		return nil, fmt.Errorf("config: %s", secret.Redact(err.Error(), rawSensitive...))
 	}
 	resolver, err := secret.NewResolver(cfg.Secrets, secret.ResolverOptions{
@@ -98,7 +125,7 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: secrets: %s", secret.Redact(err.Error(), rawSensitive...))
 	}
-	meta, resolvedValues, resolvedAny, resolveErr := resolveConfigSecretRefs(expanded, resolver, opts.Offline)
+	meta, resolvedValues, resolvedAny, resolveErr := resolveConfigSecretRefs(&root, resolver, opts.Offline)
 	if resolveErr != nil {
 		return nil, secret.RedactError(resolveErr, rawSensitive...)
 	}
@@ -107,10 +134,8 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("config: re-encode resolved secrets: %w", err)
 		}
-		var next Config
-		dec = yaml.NewDecoder(bytes.NewReader(encoded))
-		dec.KnownFields(true)
-		if err := dec.Decode(&next); err != nil && !errors.Is(err, io.EOF) {
+		next, err := decodeStrict(encoded)
+		if err != nil {
 			return nil, fmt.Errorf("config: %s", secret.Redact(err.Error(), append(rawSensitive, resolvedValues...)...))
 		}
 		cfg = next
@@ -126,15 +151,15 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	if nodeIDProvided && strings.TrimSpace(cfg.Node.ID) == "" {
 		return fail(errors.New("config: node.id must not be empty when node.id is configured; omit node.id to use the reserved automatic fallback or set a canonical node.id"))
 	}
-	if err := extractPluginTrust(&cfg); err != nil {
+	if err := extractPluginTrust(cfg); err != nil {
 		return fail(err)
 	}
-	if err := extractPluginRegistry(&cfg); err != nil {
+	if err := extractPluginRegistry(cfg); err != nil {
 		return fail(err)
 	}
 	cfg.applyDefaults()
 	// 收集配置中明文敏感字段（例如 env 展开后的 token）与解析值一起参与脱敏。
-	secrets = append(secrets, CollectConfigSecrets(&cfg)...)
+	secrets = append(secrets, CollectConfigSecrets(cfg)...)
 	for _, value := range cfg.Secrets.Encryption.Keys {
 		if value.Key != "" {
 			secrets = append(secrets, value.Key)
@@ -156,21 +181,117 @@ func ParseConfigWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, errors.New(secret.Redact(err.Error(), secrets...))
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
-// yamlContainsNodeID 报告原始 YAML 中是否显式出现 node.id 键（#700）。
+// expandConfigEnvNode 在已解析的 YAML 标量节点上执行 ${VAR}/$VAR 展开（#918）。
+//
+// 标量节点保持为单个标量值：环境变量值中的 #、": "、引号、反斜杠、换行与
+// 制表符都会按字面值保留，不会产生新映射键或改变文档结构。未加引号的普通
+// 标量在展开后若仍是单一纯 YAML 标量（例如 8080/true），则沿用原解析器的
+// 类型解析结果以兼容旧语义；否则按字符串安全引用。别名指向的锚点只展开一次。
+func expandConfigEnvNode(root *yaml.Node) bool {
+	if root == nil {
+		return false
+	}
+	visited := make(map[*yaml.Node]bool)
+	changed := false
+	var walk func(node *yaml.Node, isKey bool)
+	walk = func(node *yaml.Node, isKey bool) {
+		if node == nil || visited[node] {
+			return
+		}
+		visited[node] = true
+		switch node.Kind {
+		case yaml.DocumentNode:
+			for _, child := range node.Content {
+				walk(child, false)
+			}
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				walk(node.Content[i], true)
+				walk(node.Content[i+1], false)
+			}
+		case yaml.SequenceNode:
+			for _, child := range node.Content {
+				walk(child, false)
+			}
+		case yaml.AliasNode:
+			if node.Alias != nil {
+				walk(node.Alias, isKey)
+			}
+		case yaml.ScalarNode:
+			if !strings.Contains(node.Value, "$") {
+				return
+			}
+			expanded := os.ExpandEnv(node.Value)
+			if expanded == node.Value {
+				return
+			}
+			changed = true
+			node.Value = expanded
+			if isKey {
+				node.Tag = "!!str"
+				node.Style = yaml.DoubleQuotedStyle
+				return
+			}
+			if node.Tag != "" && node.Tag != "!!str" {
+				return
+			}
+			if node.Style == 0 {
+				if expanded == "" {
+					node.Tag = "!!null"
+					return
+				}
+				if tag := resolvePlainYAMLNodeTag(expanded); tag != "" {
+					node.Tag = tag
+					if tag != "!!str" {
+						return
+					}
+				}
+			}
+			node.Tag = "!!str"
+			node.Style = yaml.DoubleQuotedStyle
+		}
+	}
+	walk(root, false)
+	return changed
+}
+
+// resolvePlainYAMLNodeTag 仅对“整体仍是一个纯标量且值未被截断/改写”的展开值
+// 复用 YAML 类型解析（int/float/bool/null/timestamp），避免破坏旧行为；
+// 含注释符、映射分隔符或换行的值返回空串，由调用方按字符串保留。
+func resolvePlainYAMLNodeTag(value string) string {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(value), &doc); err != nil {
+		return ""
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return ""
+	}
+	scalar := doc.Content[0]
+	if scalar.Kind != yaml.ScalarNode || scalar.Value != value || scalar.Anchor != "" || scalar.Alias != nil {
+		return ""
+	}
+	switch scalar.Tag {
+	case "!!int", "!!float", "!!bool", "!!null", "!!timestamp":
+		return scalar.Tag
+	default:
+		return ""
+	}
+}
+
+// yamlNodeContainsNodeID 报告已解析 YAML 中是否显式出现 node.id 键（#700）。
 // 用于区分“省略 node.id 使用自动回退”与“显式配置空 node.id 必须拒绝”。
-func yamlContainsNodeID(raw []byte) bool {
-	var root yaml.Node
-	if err := yaml.Unmarshal(raw, &root); err != nil {
+func yamlNodeContainsNodeID(root *yaml.Node) bool {
+	if root == nil {
 		return false
 	}
 	if root.Kind == yaml.DocumentNode {
 		if len(root.Content) == 0 {
 			return false
 		}
-		root = *root.Content[0]
+		root = root.Content[0]
 	}
 	if root.Kind != yaml.MappingNode {
 		return false
@@ -200,17 +321,11 @@ type yamlResolutionResult struct {
 	refs []SecretRefInfo
 }
 
-func resolveConfigSecretRefs(expanded []byte, resolver *secret.Resolver, offline bool) (yamlResolutionResult, []string, bool, error) {
-	var root yaml.Node
-	dec := yaml.NewDecoder(bytes.NewReader(expanded))
-	if err := dec.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
-		// 语法错误由严格解码路径报告；这里为空文档时返回空结果。
-		if strings.TrimSpace(string(expanded)) == "" {
-			return yamlResolutionResult{}, nil, false, nil
-		}
-		return yamlResolutionResult{}, nil, false, nil
+func resolveConfigSecretRefs(root *yaml.Node, resolver *secret.Resolver, offline bool) (yamlResolutionResult, []string, bool, error) {
+	if root == nil {
+		root = &yaml.Node{}
 	}
-	result := yamlResolutionResult{root: &root}
+	result := yamlResolutionResult{root: root}
 	var values []string
 	changed := false
 	cache := make(map[string]secret.Value)
@@ -301,7 +416,7 @@ func resolveConfigSecretRefs(expanded []byte, resolver *secret.Resolver, offline
 		}
 		return nil
 	}
-	if err := walk(&root, "", false); err != nil {
+	if err := walk(root, "", false); err != nil {
 		return yamlResolutionResult{}, nil, false, err
 	}
 	return result, values, changed, nil
