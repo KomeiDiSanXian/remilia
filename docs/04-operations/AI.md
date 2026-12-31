@@ -794,8 +794,9 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
 3. 按 `allow_tools`/`deny_tools` 过滤，再按 `tools.allowed`/`tools.permissions`
    映射；暴露名为 `<server>_<tool>`（组件中的 `_` 与非 `[A-Za-z0-9-]` 字节编码为
    `-zHH`，字面量 `-z` 中的 `-` 编码为 `-z2d`，组件间保留唯一未转义的 `_`；超长
-   截断附带完整名称 SHA-256 短后缀；同名冲突确定性追加 `_2`/`_3`…），权限默认
-   `ai.tool.<server>.<tool>`（组件内 `.`/`%` 百分号转义）；
+   截断附带 `__` 标记与完整名称 SHA-256 的 16 位十六进制后缀，且不切断转义序列；
+   同名冲突确定性追加 `_2`/`_3`…），权限默认 `ai.tool.<server>.<tool>`（组件内
+   `.`/`%` 百分号转义）；
 4. `tools/call` 返回文本/非文本内容（单工具输出上限 16 KiB，按 UTF-8 截断），
    `isError=true` 映射为 `ai.ErrMCPToolError` 并脱敏；每个工具经统一
    `Registry` 授权/审计，未授权不会触达服务器。

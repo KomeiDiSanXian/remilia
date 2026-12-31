@@ -457,7 +457,10 @@ type MCPClient struct {
 	// initSem 是容量为 1 的信号量，替代不可取消的 sync.Mutex：等待重连/
 	// 初始化时可通过调用方 context 及时取消（#910）。
 	initSem chan struct{}
-	nextID  atomic.Int64
+
+	// testInitWaitHook 仅供包内测试在初始化信号量忙时同步等待状态（#910）。
+	testInitWaitHook func()
+	nextID           atomic.Int64
 
 	// everInitialized 记录客户端是否曾成功完成握手；用于区分“从未初始化”
 	// 与会话过期后的协调重连窗口（#910）。
@@ -722,15 +725,15 @@ func (c *MCPClient) dispatchNotification(method string, params RawMessage) {
 		c.notifStarted = true
 		go c.notificationLoop(c.notifWake, c.notifDone)
 	}
-	item := mcpNotification{method: method}
-	if len(params) > 0 {
-		item.params = append(RawMessage(nil), params...)
-	}
-	size := len(item.method) + len(item.params)
+	size := len(method) + len(params)
 	if len(c.notifQueue) >= mcpNotificationQueueSize ||
 		c.notifQueuedBytes+size > mcpNotificationQueueBytes {
 		c.notifDropped.Add(1)
 		return
+	}
+	item := mcpNotification{method: method}
+	if len(params) > 0 {
+		item.params = append(RawMessage(nil), params...)
 	}
 	c.notifQueue = append(c.notifQueue, item)
 	c.notifQueuedBytes += size
@@ -878,6 +881,16 @@ func (c *MCPClient) lockInit(ctx context.Context) error {
 		return ctx.Err()
 	case <-c.initSem:
 		return nil
+	default:
+	}
+	if c.testInitWaitHook != nil {
+		c.testInitWaitHook()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.initSem:
+		return nil
 	}
 }
 
@@ -885,10 +898,17 @@ func (c *MCPClient) unlockInit() {
 	c.initSem <- struct{}{}
 }
 
-func (c *MCPClient) recordInitResult(err error) {
+// recordInitResult 记录初始化结果。调用方自身 context 被取消/超时的失败不
+// 发布为共享的权威失败（lastInitErr），避免一个取消的 leader 毒化其他健康
+// 等待者；等待者会看到“同一轮尚未产生权威失败”并用自己的 context 重试（#910）。
+func (c *MCPClient) recordInitResult(ctx context.Context, err error) {
 	c.mu.Lock()
 	if err != nil {
-		c.lastInitErr = err
+		if ctx != nil && ctx.Err() != nil {
+			c.lastInitErr = nil
+		} else {
+			c.lastInitErr = err
+		}
 	} else if c.initialized {
 		c.lastInitErr = nil
 	}
@@ -901,7 +921,7 @@ func (c *MCPClient) initializeAttempt(ctx context.Context, startWatch bool) (Ini
 	}
 	defer c.unlockInit()
 	result, err := c.initializeLocked(ctx, startWatch)
-	c.recordInitResult(err)
+	c.recordInitResult(ctx, err)
 	return result, err
 }
 
@@ -1376,6 +1396,7 @@ func (c *MCPClient) call(ctx context.Context, method string, params any) (RawMes
 	var lastErr error
 	var failedGen uint64
 	needReinit := false
+	forceReinit := false
 	gen, initialized, transport := c.generationSnapshot()
 	if !initialized || transport == nil {
 		if !c.cfg.Reconnect.Enabled || !c.hasEverInitialized() {
@@ -1399,7 +1420,13 @@ func (c *MCPClient) call(ctx context.Context, method string, params any) (RawMes
 			}
 		}
 		if needReinit {
-			if _, err := c.reinitializeForGen(ctx, failedGen); err != nil {
+			var err error
+			if forceReinit {
+				_, err = c.reinitializeForGen(ctx, failedGen)
+			} else {
+				_, err = c.waitReinitializeForGen(ctx, failedGen)
+			}
+			if err != nil {
 				lastErr = err
 				failedGen, _, _ = c.generationSnapshot()
 				if ctx.Err() != nil {
@@ -1428,6 +1455,7 @@ func (c *MCPClient) call(ctx context.Context, method string, params any) (RawMes
 			}
 			failedGen = gen
 			needReinit = true
+			forceReinit = false
 			continue
 		}
 		raw, err := c.doTimedCall(ctx, transport, method, params, true)
@@ -1443,6 +1471,7 @@ func (c *MCPClient) call(ctx context.Context, method string, params any) (RawMes
 		}
 		failedGen = gen
 		needReinit = true
+		forceReinit = true
 	}
 	return nil, lastErr
 }
@@ -1483,7 +1512,7 @@ func (c *MCPClient) ensureCallable(ctx context.Context) error {
 		if c.Initialized() {
 			return nil
 		}
-		_, err := c.reinitializeForGen(ctx, gen)
+		_, err := c.waitReinitializeForGen(ctx, gen)
 		if err == nil {
 			if c.Initialized() {
 				return nil
@@ -1508,11 +1537,25 @@ func (c *MCPClient) ensureCallable(ctx context.Context) error {
 	return lastErr
 }
 
-// reinitializeForGen 在初始化互斥下重建传输/握手；若其他协程已经完成重连则复用。
+// reinitializeForGen 在初始化互斥下重建传输/握手（显式失败代次语义）。
+// 当 failedGen 仍是当前代次时，即使 initialized=true（例如同代次遇到瞬态
+// 503/429，传输仍可用但需要重新握手刷新会话）也会重建并触发重连回调；
+// 若其他协程已经推进到更新且已初始化的代次则复用（#910）。
+func (c *MCPClient) reinitializeForGen(ctx context.Context, failedGen uint64) (bool, error) {
+	return c.reinitializeForGenWithMode(ctx, failedGen, true)
+}
+
+// waitReinitializeForGen 用于“观察到会话未初始化”的等待者：若其他协程已经
+// 完成初始化（含同一代次正在进行的初始化），直接复用而不重复握手（#910）。
+func (c *MCPClient) waitReinitializeForGen(ctx context.Context, failedGen uint64) (bool, error) {
+	return c.reinitializeForGenWithMode(ctx, failedGen, false)
+}
+
+// reinitializeForGenWithMode 在初始化互斥下协调重建传输/握手。
 // 返回 performed=true 表示本次确实重新初始化了传输（调用方/内部负责触发重连回调）。
 // 同一轮中若另一个调用方已经尝试并失败，等待者复用其失败结果而不是重复尝试，
 // 保证并发重连尝试次数受配置上限约束（#910）。
-func (c *MCPClient) reinitializeForGen(ctx context.Context, failedGen uint64) (bool, error) {
+func (c *MCPClient) reinitializeForGenWithMode(ctx context.Context, failedGen uint64, force bool) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1528,11 +1571,13 @@ func (c *MCPClient) reinitializeForGen(ctx context.Context, failedGen uint64) (b
 	initialized := c.initialized
 	lastErr := c.lastInitErr
 	c.mu.RUnlock()
-	if initialized {
+	if initialized && (!force || gen != failedGen) {
 		c.unlockInit()
 		return false, nil
 	}
 	if gen != failedGen {
+		// 未初始化且代次已推进：复用同一轮中其他协程的权威失败（或视为
+		// 可重试的会话不可用，让调用方以自己的 context 继续重试）。
 		c.unlockInit()
 		if lastErr != nil {
 			return false, lastErr
@@ -1540,7 +1585,7 @@ func (c *MCPClient) reinitializeForGen(ctx context.Context, failedGen uint64) (b
 		return false, fmt.Errorf("%w: session unavailable", ErrMCPTransport)
 	}
 	_, err := c.initializeLocked(ctx, true)
-	c.recordInitResult(err)
+	c.recordInitResult(ctx, err)
 	c.unlockInit()
 	if err != nil {
 		return false, err
@@ -1748,16 +1793,48 @@ func escapePermissionComponent(value string) string {
 // '_' 及非 [A-Za-z0-9-] 字节按 -zHH（两位小写十六进制）转义，字面量 "-z"
 // 中的 '-' 转义为 -z2d；组件之间使用唯一未转义的 '_' 分隔。输出仅包含
 // [A-Za-z0-9_-]，不含需转义字符的字母/数字/连字符名称保持不变。
-// 超长名称仍截断为 128 字节，并附加基于完整名称的 SHA-256 短后缀以保持区分度。
+// 超长名称仍截断为 128 字节，并附加 "__" 标记 + 基于完整名称的 SHA-256
+// 16 位十六进制后缀以保持区分度；截断不会切断 -zHH 转义序列。
 func MCPToolName(server, name string) string {
 	out := escapeMCPNameComponent(server) + "_" + escapeMCPNameComponent(name)
 	if len(out) <= maxMCPToolNameLength {
 		return out
 	}
+	// 未截断编码仅包含一个未转义的 '_'（组件内部 '_' 已编码为 -z5f），
+	// 因此双下划线标记 "__" 不可能出现在合法未截断输出中，避免截断结果
+	// 与某个未截断的 (server,name) 组合碰撞（#910）。
 	sum := sha256.Sum256([]byte(out))
-	suffix := "_" + hex.EncodeToString(sum[:6])
+	suffix := "__" + hex.EncodeToString(sum[:8])
 	prefixLen := maxMCPToolNameLength - len(suffix)
-	return out[:prefixLen] + suffix
+	prefix := safeMCPNamePrefix(out, prefixLen)
+	prefix = strings.TrimSuffix(prefix, "_")
+	return prefix + suffix
+}
+
+// safeMCPNamePrefix 返回不超过 max 字节、且不切断 -zHH 转义序列的前缀。
+func safeMCPNamePrefix(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
+		return s
+	}
+	last := 0
+	for i := 0; i < len(s); {
+		tokenLen := 1
+		if s[i] == '-' && i+1 < len(s) && s[i+1] == 'z' {
+			tokenLen = 4
+			if i+tokenLen > len(s) {
+				tokenLen = len(s) - i
+			}
+		}
+		if i+tokenLen > max {
+			break
+		}
+		i += tokenLen
+		last = i
+	}
+	return s[:last]
 }
 
 func escapeMCPNameComponent(value string) string {

@@ -57,7 +57,7 @@ func TestMCPLegacySSEInitializeHonorsConfiguredTimeout910(t *testing.T) {
 		Name:      "sse-timeout",
 		Transport: MCPTransportSSE,
 		URL:       server.URL + "/sse",
-		Timeout:   100 * time.Millisecond,
+		Timeout:   250 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewMCPClient: %v", err)
@@ -594,6 +594,175 @@ func TestMCPNotificationQueueBoundedAndFIFO910(t *testing.T) {
 	}
 }
 
+func TestMCPLeaderCancellationDoesNotPoisonHealthyWaiter910(t *testing.T) {
+	leaktest.Check(t)
+	type testRoleKey struct{}
+	const (
+		roleLeader = "leader"
+		roleWaiter = "waiter"
+	)
+	var initCount atomic.Int32
+	var mu sync.Mutex
+	currentSession := ""
+	reinitStarted := make(chan struct{}, 1)
+	releaseSecond := make(chan struct{})
+	var releaseSecondOnce sync.Once
+	releaseSecondInit := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	expiredArrived := make(chan struct{}, 2)
+	expiredGate := make(chan struct{})
+	var expiredGateOnce sync.Once
+	releaseExpired := func() { expiredGateOnce.Do(func() { close(expiredGate) }) }
+	t.Cleanup(releaseExpired)
+	t.Cleanup(releaseSecondInit)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req rpcRequest
+		if err := jsonx.Unmarshal(raw, &req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			n := initCount.Add(1)
+			if n == 2 {
+				select {
+				case reinitStarted <- struct{}{}:
+				default:
+				}
+				// 第二次握手被取消，模拟 leader 取消毒化共享失败状态。
+				select {
+				case <-r.Context().Done():
+					return
+				case <-releaseSecond:
+					return
+				}
+			}
+			session := fmt.Sprintf("sess-leader-%d", n)
+			mu.Lock()
+			currentSession = session
+			mu.Unlock()
+			w.Header().Set("Mcp-Session-Id", session)
+			writeMCPJSONRPC(w, req.ID, map[string]any{"protocolVersion": "2025-06-18"}, nil)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			mu.Lock()
+			want := currentSession
+			mu.Unlock()
+			if r.Header.Get("Mcp-Session-Id") != want {
+				// 让两个并发调用都先拿到 404（均已通过 ensureCallable）再各自重试。
+				expiredArrived <- struct{}{}
+				select {
+				case <-expiredGate:
+				case <-r.Context().Done():
+					return
+				}
+				http.Error(w, "session expired", http.StatusNotFound)
+				return
+			}
+			writeMCPJSONRPC(w, req.ID, map[string]any{"tools": []any{map[string]any{"name": "echo"}}}, nil)
+		default:
+			writeMCPJSONRPC(w, req.ID, nil, map[string]any{"code": -32601, "message": "no"})
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	leaderSleepEntered := make(chan struct{}, 1)
+	waiterSleepEntered := make(chan struct{}, 1)
+	leaderGo := make(chan struct{})
+	waiterGo := make(chan struct{})
+	var leaderGoOnce, waiterGoOnce sync.Once
+	releaseLeaderGo := func() { leaderGoOnce.Do(func() { close(leaderGo) }) }
+	releaseWaiterGo := func() { waiterGoOnce.Do(func() { close(waiterGo) }) }
+	t.Cleanup(releaseLeaderGo)
+	t.Cleanup(releaseWaiterGo)
+	client, err := NewMCPClient(MCPConfig{
+		Name: "leader-cancel", URL: server.URL, Timeout: 2 * time.Second,
+		Reconnect: MCPReconnectConfig{
+			Enabled: true, MaxAttempts: 5, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond,
+			Sleep: func(ctx context.Context, _ time.Duration) error {
+				switch ctx.Value(testRoleKey{}) {
+				case roleLeader:
+					leaderSleepEntered <- struct{}{}
+					select {
+					case <-leaderGo:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				case roleWaiter:
+					waiterSleepEntered <- struct{}{}
+					select {
+					case <-waiterGo:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return ctx.Err()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMCPClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	mu.Lock()
+	currentSession = "expired"
+	mu.Unlock()
+
+	leaderCancelCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderCtx := context.WithValue(leaderCancelCtx, testRoleKey{}, roleLeader)
+	waiterCtx := context.WithValue(context.Background(), testRoleKey{}, roleWaiter)
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := client.Tools(leaderCtx)
+		leaderDone <- err
+	}()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := client.Tools(waiterCtx)
+		waiterDone <- err
+	}()
+	waitMCP(t, expiredArrived, "leader 404 response arrived")
+	waitMCP(t, expiredArrived, "healthy waiter 404 response arrived")
+	releaseExpired()
+	waitMCP(t, leaderSleepEntered, "leader entered 404 retry backoff")
+	waitMCP(t, waiterSleepEntered, "healthy waiter entered 404 retry backoff")
+	releaseLeaderGo()
+	waitMCP(t, reinitStarted, "blocked leader reinit handshake")
+
+	initWaits := make(chan struct{}, 4)
+	client.testInitWaitHook = func() {
+		select {
+		case initWaits <- struct{}{}:
+		default:
+		}
+	}
+	releaseWaiterGo()
+	waitMCP(t, initWaits, "healthy waiter blocked on leader reinit")
+	cancelLeader()
+	leaderErr := awaitMCPError910(t, leaderDone, "canceled leader Tools")
+	if !errors.Is(leaderErr, ErrMCPTimeout) || !errors.Is(leaderErr, context.Canceled) {
+		t.Fatalf("canceled leader error = %v, want ErrMCPTimeout wrapping context.Canceled", leaderErr)
+	}
+	if err := awaitMCPError910(t, waiterDone, "healthy waiter after leader cancel"); err != nil {
+		t.Fatalf("healthy waiter failed because leader was canceled: %v", err)
+	}
+	if got := initCount.Load(); got != 3 {
+		t.Fatalf("initialize count = %d, want 3 (initial + canceled leader + healthy waiter retry)", got)
+	}
+	if !client.Initialized() {
+		t.Fatal("client not initialized after healthy waiter recovery")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestMCPInitLockWaitRespectsContextCancellation910(t *testing.T) {
 	client, err := NewMCPClient(MCPConfig{Name: "lock", URL: "http://127.0.0.1:1/mcp"})
 	if err != nil {
@@ -789,17 +958,21 @@ func TestMCPConcurrentCallersWaitForCoordinatedReinitAndCancel910(t *testing.T) 
 	}()
 	waitMCP(t, reinitStarted, "blocked coordinated reinit")
 
+	initWaits := make(chan struct{}, 4)
+	client.testInitWaitHook = func() {
+		select {
+		case initWaits <- struct{}{}:
+		default:
+		}
+	}
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	canceledDone := make(chan error, 1)
 	go func() {
 		_, err := client.CallTool(canceledCtx, "echo", nil)
 		canceledDone <- err
 	}()
-	healthyDone := make(chan error, 1)
-	go func() {
-		_, err := client.Tools(context.Background())
-		healthyDone <- err
-	}()
+	// 等待取消方确实阻塞在初始化信号量上后再取消，避免测试依赖调度时机。
+	waitMCP(t, initWaits, "canceled waiter entered init lock wait")
 	cancel()
 	err = awaitMCPError910(t, canceledDone, "canceled caller waiting for reinit")
 	if !errors.Is(err, ErrMCPTimeout) || !errors.Is(err, context.Canceled) {
@@ -811,6 +984,12 @@ func TestMCPConcurrentCallersWaitForCoordinatedReinitAndCancel910(t *testing.T) 
 	if client.isClosed() {
 		t.Fatal("canceled waiter unexpectedly closed healthy client")
 	}
+	healthyDone := make(chan error, 1)
+	go func() {
+		_, err := client.Tools(context.Background())
+		healthyDone <- err
+	}()
+	waitMCP(t, initWaits, "healthy waiter entered init lock wait")
 	releaseReinit()
 	if err := awaitMCPError910(t, leaderDone, "leader reconnect"); err != nil {
 		t.Fatalf("leader Tools after reinit: %v", err)
@@ -961,4 +1140,293 @@ func TestMCPToolIdentityEscapingIsInjective910(t *testing.T) {
 	if firstCalls.Load() != 1 || secondCalls.Load() != 0 {
 		t.Fatalf("executor calls = first:%d second:%d, want 1/0", firstCalls.Load(), secondCalls.Load())
 	}
+}
+
+func TestMCPToolNameTruncationDomainSeparation910(t *testing.T) {
+	truncated := MCPToolName(strings.Repeat("a", 120), strings.Repeat("b", 20))
+	if len(truncated) > maxMCPToolNameLength {
+		t.Fatalf("truncated name len = %d, want <= %d", len(truncated), maxMCPToolNameLength)
+	}
+	if !strings.Contains(truncated, "__") {
+		t.Fatalf("truncated name %q missing __ marker", truncated)
+	}
+	for _, r := range truncated {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		t.Fatalf("truncated name %q contains invalid character %q", truncated, r)
+	}
+	oldCollision := MCPToolName(strings.Repeat("a", 115), "b3fd7c2a301c")
+	if truncated == oldCollision {
+		t.Fatalf("truncated name collides with legal untruncated name: %q", truncated)
+	}
+	if strings.Contains(oldCollision, "__") {
+		t.Fatalf("untruncated name unexpectedly contains marker: %q", oldCollision)
+	}
+	boundaryUntruncated := MCPToolName(strings.Repeat("a", 110), strings.Repeat("b", 17))
+	if len(boundaryUntruncated) != 128 || strings.Contains(boundaryUntruncated, "__") {
+		t.Fatalf("boundary untruncated name = %q (len=%d), want 128 without marker", boundaryUntruncated, len(boundaryUntruncated))
+	}
+	if truncated == boundaryUntruncated {
+		t.Fatalf("truncated name collides with 128-byte untruncated name: %q", truncated)
+	}
+	if strings.Count(MCPToolName("srv", "echo"), "_") != 1 {
+		t.Fatal("untruncated encoded name must contain exactly one delimiter underscore")
+	}
+
+	// 截断不能切断 -zHH 转义序列：在第 110 字节预算处 "__" 换成 -z5f 的中间。
+	server := strings.Repeat("a", 108) + "_" + strings.Repeat("c", 20)
+	escaped := MCPToolName(server, "b")
+	before, after, ok := strings.Cut(escaped, "__")
+	if !ok || len(escaped) > maxMCPToolNameLength {
+		t.Fatalf("escaped truncation result = %q (len=%d)", escaped, len(escaped))
+	}
+	prefix := before
+	if prefix != strings.Repeat("a", 108) {
+		t.Fatalf("truncated escape prefix = %q, want %q", prefix, strings.Repeat("a", 108))
+	}
+	if !strings.HasPrefix(escapeMCPNameComponent(server)+"_b", prefix) {
+		t.Fatalf("prefix %q is not a prefix of full encoding", prefix)
+	}
+	suffix := after
+	if len(suffix) != 16 {
+		t.Fatalf("truncation hash suffix len = %d, want 16: %q", len(suffix), escaped)
+	}
+	for _, r := range suffix {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+			continue
+		}
+		t.Fatalf("truncation hash suffix %q contains invalid character %q", suffix, r)
+	}
+	if got := MCPToolName(strings.Repeat("a", 120), strings.Repeat("b", 20)); got != truncated {
+		t.Fatalf("truncated name not deterministic: %q vs %q", truncated, got)
+	}
+}
+
+func TestMCPTransientHTTPErrorRehandshakesAndNotifiesReconnect910(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			leaktest.Check(t)
+			var initCount atomic.Int32
+			var mu sync.Mutex
+			currentSession := ""
+			var failOnce atomic.Bool
+			failOnce.Store(true)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var req rpcRequest
+				if err := jsonx.Unmarshal(raw, &req); err != nil {
+					http.Error(w, "bad json", http.StatusBadRequest)
+					return
+				}
+				switch req.Method {
+				case "initialize":
+					n := initCount.Add(1)
+					session := fmt.Sprintf("sess-transient-%d", n)
+					mu.Lock()
+					currentSession = session
+					mu.Unlock()
+					w.Header().Set("Mcp-Session-Id", session)
+					writeMCPJSONRPC(w, req.ID, map[string]any{"protocolVersion": "2025-06-18"}, nil)
+				case "notifications/initialized":
+					w.WriteHeader(http.StatusAccepted)
+				case "tools/list":
+					mu.Lock()
+					want := currentSession
+					mu.Unlock()
+					if r.Header.Get("Mcp-Session-Id") != want {
+						http.Error(w, "session expired", http.StatusNotFound)
+						return
+					}
+					if failOnce.Swap(false) {
+						http.Error(w, "transient failure", status)
+						return
+					}
+					writeMCPJSONRPC(w, req.ID, map[string]any{"tools": []any{map[string]any{"name": "echo"}}}, nil)
+				default:
+					writeMCPJSONRPC(w, req.ID, nil, map[string]any{"code": -32601, "message": "no"})
+				}
+			}))
+			t.Cleanup(server.Close)
+			client, err := NewMCPClient(MCPConfig{
+				Name: "transient", URL: server.URL, Timeout: 2 * time.Second,
+				Reconnect: MCPReconnectConfig{
+					Enabled: true, MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond,
+					Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewMCPClient: %v", err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			reconnected := make(chan struct{}, 2)
+			client.SetReconnectHandler(func() {
+				select {
+				case reconnected <- struct{}{}:
+				default:
+				}
+			})
+			if _, err := client.Initialize(context.Background()); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			tools, err := client.Tools(context.Background())
+			if err != nil || len(tools) != 1 || tools[0].Name != "echo" {
+				t.Fatalf("Tools after transient %d = (%+v, %v)", status, tools, err)
+			}
+			if got := initCount.Load(); got != 2 {
+				t.Fatalf("initialize count = %d, want 2 (same-generation transient re-handshake)", got)
+			}
+			if got := client.SessionID(); got != "sess-transient-2" {
+				t.Fatalf("session after transient %d = %q, want sess-transient-2", status, got)
+			}
+			select {
+			case <-reconnected:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("reconnect callback not invoked after transient %d (deadlock guard)", status)
+			}
+			if err := client.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}
+
+func TestMCPNotificationQueueByteBound910(t *testing.T) {
+	type byteQueueHarness struct {
+		client    *MCPClient
+		delivered chan string
+		release   func()
+	}
+	newHarness := func(t *testing.T) *byteQueueHarness {
+		t.Helper()
+		client, err := NewMCPClient(MCPConfig{Name: "byte-queue", URL: "http://127.0.0.1:1/mcp"})
+		if err != nil {
+			t.Fatalf("NewMCPClient: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		entered := make(chan struct{}, 1)
+		gate := make(chan struct{})
+		var gateOnce sync.Once
+		release := func() { gateOnce.Do(func() { close(gate) }) }
+		t.Cleanup(release)
+		delivered := make(chan string, 8)
+		var calls atomic.Int32
+		digest := func(params jsonx.RawMessage) string {
+			if len(params) <= 16 {
+				return string(params)
+			}
+			return fmt.Sprintf("%d:%c", len(params), params[0])
+		}
+		client.SetNotificationHandler(func(_ string, params jsonx.RawMessage) {
+			delivered <- digest(params)
+			if calls.Add(1) == 1 {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+		})
+		client.dispatchNotification("n", jsonx.RawMessage(`"0"`))
+		waitMCP(t, entered, "byte queue handler entered")
+		return &byteQueueHarness{client: client, delivered: delivered, release: release}
+	}
+	expectDeliveries := func(t *testing.T, delivered <-chan string, wants ...string) {
+		t.Helper()
+		for i, want := range wants {
+			select {
+			case got := <-delivered:
+				if got != want {
+					t.Fatalf("delivery[%d] = %q, want %q", i, got, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for delivery %d (deadlock guard)", i)
+			}
+		}
+		select {
+		case got := <-delivered:
+			t.Fatalf("unexpected extra delivery %q", got)
+		default:
+		}
+	}
+	closeAndCheck := func(t *testing.T, client *MCPClient) {
+		t.Helper()
+		if err := client.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		client.notifQueueMu.Lock()
+		queueLen := len(client.notifQueue)
+		queuedBytes := client.notifQueuedBytes
+		done := client.notifDone
+		client.notifQueueMu.Unlock()
+		if queueLen != 0 || queuedBytes != 0 {
+			t.Fatalf("notification queue not cleared on Close: len=%d bytes=%d", queueLen, queuedBytes)
+		}
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("notification worker did not exit after Close (deadlock guard)")
+			}
+		}
+	}
+
+	t.Run("single oversized payload dropped without blocking or enqueue", func(t *testing.T) {
+		leaktest.Check(t)
+		h := newHarness(t)
+		oversized := jsonx.RawMessage(strings.Repeat("x", mcpNotificationQueueBytes+1))
+		h.client.dispatchNotification("n", oversized)
+		if got := h.client.notifDropped.Load(); got != 1 {
+			t.Fatalf("dropped after oversized notification = %d, want 1", got)
+		}
+		h.client.dispatchNotification("n", jsonx.RawMessage(`"keep"`))
+		if got := h.client.notifDropped.Load(); got != 1 {
+			t.Fatalf("dropped after accepted small notification = %d, want 1", got)
+		}
+		h.release()
+		expectDeliveries(t, h.delivered, `"0"`, `"keep"`)
+		if got := h.client.notifDropped.Load(); got != 1 {
+			t.Fatalf("dropped after drain = %d, want 1", got)
+		}
+		closeAndCheck(t, h.client)
+	})
+
+	t.Run("cumulative payloads stop at byte bound while below count bound", func(t *testing.T) {
+		leaktest.Check(t)
+		h := newHarness(t)
+		perPayload := mcpNotificationQueueBytes / 4
+		payloads := make([]jsonx.RawMessage, 4)
+		for i := range payloads {
+			payloads[i] = jsonx.RawMessage(strings.Repeat(string(rune('1'+i)), perPayload))
+		}
+		for _, payload := range payloads {
+			h.client.dispatchNotification("n", payload)
+		}
+		if got := h.client.notifDropped.Load(); got != 1 {
+			t.Fatalf("dropped after cumulative overflow = %d, want 1 (4th exceeds byte bound)", got)
+		}
+		h.client.notifQueueMu.Lock()
+		queuedLen := len(h.client.notifQueue)
+		queuedBytes := h.client.notifQueuedBytes
+		h.client.notifQueueMu.Unlock()
+		if queuedLen != 3 || queuedBytes <= 0 || queuedBytes > mcpNotificationQueueBytes {
+			t.Fatalf("queued state = len:%d bytes:%d, want 3 items within %d bytes", queuedLen, queuedBytes, mcpNotificationQueueBytes)
+		}
+		h.client.dispatchNotification("n", jsonx.RawMessage(`"tail"`))
+		if got := h.client.notifDropped.Load(); got != 1 {
+			t.Fatalf("dropped after tail = %d, want 1 (tail fits remaining byte budget)", got)
+		}
+		h.release()
+		expectDeliveries(t, h.delivered,
+			`"0"`,
+			fmt.Sprintf("%d:1", perPayload),
+			fmt.Sprintf("%d:2", perPayload),
+			fmt.Sprintf("%d:3", perPayload),
+			`"tail"`,
+		)
+		if got := h.client.notifDropped.Load(); got != 1 {
+			t.Fatalf("dropped after drain = %d, want 1", got)
+		}
+		closeAndCheck(t, h.client)
+	})
 }
