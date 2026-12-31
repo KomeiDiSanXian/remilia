@@ -431,25 +431,21 @@ func (m *Manager) ensureLoaded(service string) (*serviceCassette, error) {
 
 func (m *Manager) serviceLocked(service string) (*serviceCassette, error) {
 	service = normalizeService(service)
-	if sc, ok := m.services[service]; ok {
-		if !sc.loaded {
-			if err := m.loadLocked(service, sc); err != nil {
-				return nil, err
-			}
-		}
+	if sc, ok := m.services[service]; ok && sc.loaded {
 		return sc, nil
 	}
 	sc := &serviceCassette{}
-	m.services[service] = sc
 	if err := m.loadLocked(service, sc); err != nil {
+		delete(m.services, service)
 		return nil, err
 	}
+	m.services[service] = sc
 	return sc, nil
 }
 
 func (m *Manager) loadLocked(service string, sc *serviceCassette) error {
-	sc.loaded = true
 	if m.opts.Mode != ModeReplay {
+		sc.loaded = true
 		return nil
 	}
 	path := m.pathFor(service)
@@ -457,9 +453,10 @@ func (m *Manager) loadLocked(service string, sc *serviceCassette) error {
 	if err != nil {
 		if os.IsNotExist(err) {
 			sc.fileMissing = true
+			sc.loaded = true
 			return nil
 		}
-		return fmt.Errorf("cassette: read %s: %w", path, err)
+		return &CorruptError{Path: path, Reason: "read failed: " + err.Error()}
 	}
 	var file cassetteFile
 	if err := jsonx.Unmarshal(data, &file); err != nil {
@@ -477,6 +474,7 @@ func (m *Manager) loadLocked(service string, sc *serviceCassette) error {
 		}
 	}
 	sc.entries = file.Entries
+	sc.loaded = true
 	return nil
 }
 
@@ -646,12 +644,17 @@ func requestFingerprintWithOptions(req *http.Request, body []byte, opts Options)
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
+			writeQueryField := func(value string) {
+				b.WriteString(strconv.Itoa(len(value)))
+				b.WriteByte(':')
+				b.WriteString(value)
+			}
 			for _, k := range keys {
+				writeQueryField(k)
 				if isSensitiveQuery(k, opts.RedactQuery) {
-					b.WriteString(k)
-					b.WriteByte('=')
-					b.WriteString(Redacted)
-					b.WriteByte('&')
+					b.WriteByte('S')
+					writeQueryField(Redacted)
+					b.WriteByte('\n')
 					continue
 				}
 				vals := append([]string(nil), q[k]...)
@@ -659,12 +662,13 @@ func requestFingerprintWithOptions(req *http.Request, body []byte, opts Options)
 					vals[i] = redactValue(vals[i], opts.RedactValues)
 				}
 				sort.Strings(vals)
+				b.WriteByte('V')
+				b.WriteString(strconv.Itoa(len(vals)))
+				b.WriteByte(':')
 				for _, v := range vals {
-					b.WriteString(k)
-					b.WriteByte('=')
-					b.WriteString(v)
-					b.WriteByte('&')
+					writeQueryField(v)
 				}
+				b.WriteByte('\n')
 			}
 		}
 	}
