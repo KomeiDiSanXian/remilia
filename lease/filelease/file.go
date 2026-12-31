@@ -46,8 +46,8 @@ type Assigner struct {
 	held   map[string]*heldLease
 	closed bool
 
-	// afterUnlock 是测试钩子：在锁释放之后、Release/Close 返回之前调用，
-	// 用于确定性验证解锁与新 owner 写 meta 的竞态（生产路径为 nil，#889）。
+	// afterUnlock 是测试钩子：在 Unlock 之后、Close 及任何 meta 删除之前调用，
+	// 用于确定性验证解锁窗口内新 owner 写 meta 的竞态（生产路径为 nil，#889）。
 	afterUnlock func(key string)
 }
 
@@ -186,10 +186,12 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 	// 自己的 meta，若在此之后删除会误删新 owner 的元数据。
 	_ = removeMeta(a.cfg.Dir, hashKey(l.Key))
 	unlockErr := h.lock.Unlock()
-	closeErr := h.lock.Close()
+	// 钩子紧贴 Unlock，先于 Close 及任何可能的 meta 删除（#889）：让测试能在
+	// 解锁窗口内让新 owner 写入 meta，并验证旧 owner 后续步骤不会删除它。
 	if hook := a.afterUnlock; hook != nil {
 		hook(l.Key)
 	}
+	closeErr := h.lock.Close()
 	if unlockErr != nil {
 		return fmt.Errorf("filelease: unlock: %w", unlockErr)
 	}
@@ -267,14 +269,15 @@ func (a *Assigner) Close() error {
 			_ = removeMeta(a.cfg.Dir, hashKey(key))
 		}
 		unlockErr := h.lock.Unlock()
+		// 钩子紧贴 Unlock，先于 Close 及任何可能的 meta 删除（#889）。
+		if hook := a.afterUnlock; hook != nil {
+			hook(key)
+		}
 		if unlockErr != nil {
 			errs = append(errs, fmt.Errorf("filelease: unlock %s: %w", key, unlockErr))
 		}
 		if err := h.lock.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("filelease: close lock %s: %w", key, err))
-		}
-		if hook := a.afterUnlock; hook != nil {
-			hook(key)
 		}
 		delete(a.held, key)
 	}

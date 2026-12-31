@@ -509,7 +509,11 @@ func TestRedisStreamScriptsWallClockTrimContract889(t *testing.T) {
 	}
 	requireContains("appendScript", appendScript,
 		"redis.call('TIME')",
+		"local cur = redis.call('GET', KEYS[6]) or '0-0'",
+		"local cms, cseq = string.match(cur, '^(%d+)%-(%d+)$')",
+		"if not cms then return end",
 		"local cut = now - window",
+		"if cut <= cms then\n      minid = string.format('%d-0', cut)\n    else\n      minid = string.format('%d-%d', cms, cseq + 1)\n    end",
 		"redis.call('XTRIM', KEYS[3], 'MINID', minid)",
 		"local maxlen = tonumber(ARGV[4]) or 0",
 		"local window = tonumber(ARGV[5]) or 0",
@@ -740,6 +744,149 @@ func TestRedisStreamAuditWindowTrimRecoveryService889(t *testing.T) {
 		xlen, err := client.XLen(ctx, sp.streamKey).Result()
 		if err != nil || xlen != 0 {
 			t.Fatalf("XLEN after wall-clock commit trim = %d/%v, want 0", xlen, err)
+		}
+	})
+}
+
+// TestRedisStreamAppendTrimWatermarkCapService889 是 #889 的真实 Redis 服务测试：
+// 验证 appendScript 的 commit 水位上限（cut <= cms 分支与 cms-(cseq+1) fallback）
+// 在真实 Lua/XTRIM 下不会裁剪墙钟已过期但仍未提交的条目，从而不会误删待处理记录。
+// 未设置 REDIS_URL 时显式跳过，由 CI Redis service 执行。
+func TestRedisStreamAppendTrimWatermarkCapService889(t *testing.T) {
+	if os.Getenv("REDIS_URL") == "" {
+		t.Skip("REDIS_URL not set; skipping #889 Redis Stream append watermark-cap service test (env-gated)")
+	}
+	ctx := context.Background()
+	receiptsOf := func(msgs []redis.XMessage) []string {
+		t.Helper()
+		out := make([]string, 0, len(msgs))
+		for _, msg := range msgs {
+			out = append(out, fmt.Sprint(msg.Values["receipt"]))
+		}
+		return out
+	}
+
+	t.Run("empty-watermark-preserves-old-uncommitted", func(t *testing.T) {
+		sp, client := testSpoolWith(t, Config{
+			MaxLen:      4,
+			AuditWindow: time.Hour,
+			DedupTTL:    time.Hour,
+		})
+		serverNow, err := client.Time(ctx).Result()
+		if err != nil {
+			t.Fatalf("Time: %v", err)
+		}
+		oldMs := serverNow.Add(-3 * time.Hour).UnixMilli()
+		id0 := fmt.Sprintf("%d-0", oldMs)
+		id1 := fmt.Sprintf("%d-0", oldMs+1)
+		for i, id := range []string{id0, id1} {
+			if err := client.XAdd(ctx, &redis.XAddArgs{
+				Stream: sp.streamKey,
+				ID:     id,
+				Values: map[string]any{
+					"receipt": fmt.Sprintf("old-uncommitted-%d", i),
+					"seq":     i + 1,
+					"payload": "{}",
+				},
+			}).Err(); err != nil {
+				t.Fatalf("seed old-uncommitted-%d: %v", i, err)
+			}
+		}
+		if err := client.Set(ctx, sp.seqKey, 2, 0).Err(); err != nil {
+			t.Fatalf("seed seq: %v", err)
+		}
+		if err := client.Set(ctx, sp.pendingKey, 2, 0).Err(); err != nil {
+			t.Fatalf("seed pending: %v", err)
+		}
+		// commit 水位保持空（0-0）；墙钟已过的未提交记录必须全部保留。
+		if stored, err := sp.Append(ctx, delivery("new-with-empty-watermark")); err != nil || stored.Seq != 3 {
+			t.Fatalf("Append with empty watermark = (%+v, %v), want seq 3", stored, err)
+		}
+		msgs, err := client.XRange(ctx, sp.streamKey, "-", "+").Result()
+		if err != nil {
+			t.Fatalf("XRange: %v", err)
+		}
+		got := receiptsOf(msgs)
+		want := []string{"old-uncommitted-0", "old-uncommitted-1", "new-with-empty-watermark"}
+		if len(got) != len(want) {
+			t.Fatalf("stream receipts = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("stream receipts = %v, want %v", got, want)
+			}
+		}
+		if exists, err := client.Exists(ctx, sp.commitKey).Result(); err != nil || exists != 0 {
+			t.Fatalf("commit watermark exists=%d/%v, want absent", exists, err)
+		}
+	})
+
+	t.Run("lower-watermark-preserves-old-uncommitted", func(t *testing.T) {
+		sp, client := testSpoolWith(t, Config{
+			MaxLen:      4,
+			AuditWindow: time.Hour,
+			DedupTTL:    time.Hour,
+		})
+		serverNow, err := client.Time(ctx).Result()
+		if err != nil {
+			t.Fatalf("Time: %v", err)
+		}
+		baseMs := serverNow.Add(-3 * time.Hour).UnixMilli()
+		committedID := fmt.Sprintf("%d-0", baseMs)
+		uncommittedIDs := []string{
+			fmt.Sprintf("%d-0", baseMs+1000),
+			fmt.Sprintf("%d-0", baseMs+2000),
+		}
+		if err := client.XAdd(ctx, &redis.XAddArgs{
+			Stream: sp.streamKey,
+			ID:     committedID,
+			Values: map[string]any{"receipt": "old-committed", "seq": 1, "payload": "{}"},
+		}).Err(); err != nil {
+			t.Fatalf("seed old-committed: %v", err)
+		}
+		for i, id := range uncommittedIDs {
+			if err := client.XAdd(ctx, &redis.XAddArgs{
+				Stream: sp.streamKey,
+				ID:     id,
+				Values: map[string]any{
+					"receipt": fmt.Sprintf("old-uncommitted-%d", i),
+					"seq":     i + 2,
+					"payload": "{}",
+				},
+			}).Err(); err != nil {
+				t.Fatalf("seed old-uncommitted-%d: %v", i, err)
+			}
+		}
+		if err := client.Set(ctx, sp.commitKey, committedID, 0).Err(); err != nil {
+			t.Fatalf("seed commit watermark: %v", err)
+		}
+		if err := client.Set(ctx, sp.seqKey, 3, 0).Err(); err != nil {
+			t.Fatalf("seed seq: %v", err)
+		}
+		if err := client.Set(ctx, sp.pendingKey, 2, 0).Err(); err != nil {
+			t.Fatalf("seed pending: %v", err)
+		}
+		// commit 水位低于墙钟截止点且落后于未提交记录：只允许裁剪 <= 水位
+		// 的已提交条目（old-committed），旧未提交条目必须保留。
+		if stored, err := sp.Append(ctx, delivery("new-with-lower-watermark")); err != nil || stored.Seq != 4 {
+			t.Fatalf("Append with lower watermark = (%+v, %v), want seq 4", stored, err)
+		}
+		msgs, err := client.XRange(ctx, sp.streamKey, "-", "+").Result()
+		if err != nil {
+			t.Fatalf("XRange: %v", err)
+		}
+		got := receiptsOf(msgs)
+		want := []string{"old-uncommitted-0", "old-uncommitted-1", "new-with-lower-watermark"}
+		if len(got) != len(want) {
+			t.Fatalf("stream receipts = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("stream receipts = %v, want %v", got, want)
+			}
+		}
+		if gotCommit, err := client.Get(ctx, sp.commitKey).Result(); err != nil || gotCommit != committedID {
+			t.Fatalf("commit watermark after Append = %q/%v, want unchanged %q", gotCommit, err, committedID)
 		}
 	})
 }

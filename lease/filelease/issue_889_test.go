@@ -11,8 +11,8 @@ import (
 
 // TestReleaseRemovesMetaBeforeUnlockHandoff889 回归 #889：Release 必须在仍持有
 // 文件锁时删除自己的 .meta；若先解锁再删除，接任者可能在窗口内已获取锁并写入
-// 新 meta，随后被旧 owner 的延迟删除误删。afterUnlock 钩子在解锁后同步让
-// 新 owner 接管，确定性验证新 meta 保留。
+// 新 meta，随后被旧 owner 的延迟删除误删。afterUnlock 钩子紧贴 Unlock（早于
+// Close 与一切 meta 删除）让新 owner 并发接管写 meta，确定性验证新 meta 保留。
 func TestReleaseRemovesMetaBeforeUnlockHandoff889(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -65,7 +65,8 @@ func TestReleaseRemovesMetaBeforeUnlockHandoff889(t *testing.T) {
 }
 
 // TestCloseRemovesMetaBeforeUnlockHandoff889 回归 #889：Close 同样必须先删除
-// meta 再解锁，确保新 owner 在解锁窗口写入的 meta 不被旧 owner 删除。
+// meta 再解锁；afterUnlock 在 Unlock 后、Close 前让新 owner 写入 meta，确保
+// 后续 Close/清理不会删除新 owner 的 meta。
 func TestCloseRemovesMetaBeforeUnlockHandoff889(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
