@@ -75,46 +75,17 @@ func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]
 	if c == nil {
 		return fmt.Errorf("%w: onebot has no active connection", transport.ErrNotSupported)
 	}
-	echo := strconv.FormatUint(a.echo.Add(1), 10)
-	data, err := injectEcho(payload, echo)
+	_, resp, err := a.wsRequest(ctx, c, payload)
 	if err != nil {
 		return err
 	}
-	ch := make(chan apiResponse, 1)
-	a.mu.Lock()
-	a.pending[echo] = ch
-	a.mu.Unlock()
-	c.mu.Lock()
-	err = c.conn.WriteMessage(1, data)
-	c.mu.Unlock()
-	if err != nil {
-		a.mu.Lock()
-		delete(a.pending, echo)
-		a.mu.Unlock()
-		return err
+	if resp.Retcode != 0 {
+		return newAPIError(action, resp)
 	}
-	timer := time.NewTimer(a.cfg.APITimeout)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		a.mu.Lock()
-		delete(a.pending, echo)
-		a.mu.Unlock()
-		return ctx.Err()
-	case <-timer.C:
-		a.mu.Lock()
-		delete(a.pending, echo)
-		a.mu.Unlock()
-		return errors.New("onebot: api timeout")
-	case resp := <-ch:
-		if resp.Retcode != 0 {
-			return newAPIError(action, resp)
-		}
-		if out != nil && len(resp.Data) > 0 {
-			return jsonx.Unmarshal(resp.Data, out)
-		}
-		return nil
+	if out != nil && len(resp.Data) > 0 {
+		return jsonx.Unmarshal(resp.Data, out)
 	}
+	return nil
 }
 
 // apiCallError 是带 action/retcode 的 API 错误。

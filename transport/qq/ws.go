@@ -15,11 +15,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/wskeep"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -421,6 +423,25 @@ func (a *Adapter) runWS(ctx context.Context, done chan struct{}, ready chan<- er
 //
 // onReady 在收到 READY/RESUMED（鉴权确认）后调用一次；非 nil 时由
 // runWS 用于结束 Connect 的等待（#267）。
+func (a *Adapter) wsGatewayEndpoint(ctx context.Context) (string, error) {
+	if a.wsGatewayURL != nil {
+		return a.wsGatewayURL(ctx)
+	}
+	return a.gatewayURL(ctx)
+}
+
+func (a *Adapter) dialWS(ctx context.Context, url string) (wskeep.Conn, error) {
+	if a.wsDial != nil {
+		return a.wsDial(ctx, url)
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second, Proxy: http.ProxyFromEnvironment}
+	conn, _, err := dialer.DialContext(ctx, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
 func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady func()) (retErr error) {
 	// 直接调用 connectWS 的测试/单连接路径也把会话挂到适配器上，使
 	// Ack/CommitCursor/Nack 能定位当前会话（#537）。
@@ -429,12 +450,11 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	if err != nil {
 		return err
 	}
-	url, err := a.gatewayURL(ctx)
+	url, err := a.wsGatewayEndpoint(ctx)
 	if err != nil {
 		return err
 	}
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second, Proxy: http.ProxyFromEnvironment}
-	conn, _, err := dialer.DialContext(ctx, url, nil)
+	conn, err := a.dialWS(ctx, url)
 	if err != nil {
 		return fmt.Errorf("qq: ws dial: %w", err)
 	}
@@ -472,41 +492,103 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 	if interval <= 0 {
 		interval = 45 * time.Second
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	// #903：每次心跳等待 op11 ACK 的窗口；read deadline 覆盖心跳+ACK 窗口。
+	ackTimeout := a.wsHeartbeatAckTimeout
+	if ackTimeout <= 0 {
+		ackTimeout = max(interval, time.Second)
+	}
+	readTimeout := interval + 2*ackTimeout
+	writeTimeout := a.wsWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 10 * time.Second
+	}
 
 	var writeMu sync.Mutex
 	write := func(v any) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
 		raw, err := jsonx.Marshal(v)
 		if err != nil {
 			return err
 		}
-		return conn.WriteMessage(websocket.TextMessage, raw)
+		return wskeep.Write(conn, &writeMu, ctx, websocket.TextMessage, raw, writeTimeout)
 	}
 	auth := authFrameWithShard(token, a.effectiveIntents(), session, a.cfg.ShardID, a.cfg.ShardCount)
 	resuming := auth.Op == 6
-	// Resume 后没有等到 READY/RESUMED 就断开，说明服务端不认这个会话；
-	// 清空状态让下次重连回退 Identify，避免反复 Resume 失败（#219）。
+	// #903：只有显式非重试 close code 才在 Resume 未确认时清空会话；普通
+	// 传输断开/读超时/1000/1001/1006 保留 session_id/seq 供下次 op6 Resume。
 	// #853：4008/4009 官方允许重试 Resume，必须保留会话不清理。
 	acked := false
 	defer func() {
 		if resuming && !acked && retErr != nil {
-			if code, ok := qqWSCloseCode(retErr); !ok || !qqWSResumeRetryableClose(code) {
+			if code, ok := qqWSCloseCode(retErr); ok && code >= 4000 && !qqWSResumeRetryableClose(code) {
 				session.reset()
 			}
 		}
 	}()
+	// #903：Hello 之后鉴权仍未完成时继续保留有限读 deadline，不再清空。
+	_ = conn.SetReadDeadline(time.Now().Add(wsHandshakeTimeout))
 	if err := write(auth); err != nil {
 		return err
 	}
-	// #267：鉴权帧发出后必须在有限时间内收到 READY/RESUMED，否则连接视为
-	// 失败（例如错误 intents 被 4014 关闭、gateway 只回 Hello）。
-	_ = conn.SetReadDeadline(time.Now().Add(wsHandshakeTimeout))
 
+	var ready atomic.Bool
+	conn.SetPongHandler(func(string) error {
+		if !ready.Load() {
+			return nil
+		}
+		return conn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+
+	var hbSent, hbAcked atomic.Uint64
 	hbCtx, cancelHB := context.WithCancel(ctx)
-	defer cancelHB()
+	hbErrCh := make(chan error, 1)
+	hbDone := make(chan struct{})
+	reportHB := func(err error) {
+		select {
+		case hbErrCh <- err:
+		default:
+		}
+		_ = conn.Close()
+	}
+	var hbAckMu sync.Mutex
+	var hbAckTimer *time.Timer
+	var hbAckGen uint64
+	stopAckTimerLocked := func() {
+		hbAckGen++
+		if hbAckTimer != nil {
+			hbAckTimer.Stop()
+			hbAckTimer = nil
+		}
+	}
+	armAckTimer := func(sent uint64) {
+		hbAckMu.Lock()
+		defer hbAckMu.Unlock()
+		if hbAckTimer != nil || hbAcked.Load() >= sent {
+			return
+		}
+		hbAckGen++
+		gen := hbAckGen
+		hbAckTimer = time.AfterFunc(ackTimeout, func() {
+			hbAckMu.Lock()
+			if gen != hbAckGen {
+				hbAckMu.Unlock()
+				return
+			}
+			hbAckTimer = nil
+			unacked := hbAcked.Load() < sent
+			hbAckMu.Unlock()
+			if unacked {
+				reportHB(errors.New("qq: ws heartbeat ack timeout"))
+			}
+		})
+	}
+	ackHeartbeat := func() {
+		hbAckMu.Lock()
+		hbAcked.Store(hbSent.Load())
+		stopAckTimerLocked()
+		hbAckMu.Unlock()
+	}
 	go func() {
+		defer close(hbDone)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -514,21 +596,39 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
+				sent := hbSent.Add(1)
 				var d any
 				if seq := session.lastSeq(); seq > 0 {
 					d = seq
 				}
 				if err := write(map[string]any{"op": 1, "d": d}); err != nil {
-					cancelHB()
+					reportHB(fmt.Errorf("qq: ws heartbeat: %w", err))
 					return
 				}
+				armAckTimer(sent)
 			}
 		}
 	}()
+	defer func() {
+		hbAckMu.Lock()
+		stopAckTimerLocked()
+		hbAckMu.Unlock()
+		cancelHB()
+		_ = conn.Close()
+		<-hbDone
+	}()
+	// #267：鉴权帧发出后必须在有限时间内收到 READY/RESUMED，否则连接视为
+	// 失败（例如错误 intents 被 4014 关闭、gateway 只回 Hello）。
+	_ = conn.SetReadDeadline(time.Now().Add(wsHandshakeTimeout))
 
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
+			select {
+			case herr := <-hbErrCh:
+				return herr
+			default:
+			}
 			wrapped := wrapQQWSReadError("read", err)
 			// #853：官方 4xxx 错误中 4008/4009 可继续 Resume；其余 4xxx
 			//（4006/4007、4900–4913、永久码）清空会话下次 Identify。
@@ -537,6 +637,9 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 				session.reset()
 			}
 			return wrapped
+		}
+		if ready.Load() {
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		}
 		var frame wsPayload
 		if err := jsonx.Unmarshal(raw, &frame); err != nil {
@@ -556,17 +659,21 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 			if err := write(map[string]any{"op": 1, "d": d}); err != nil {
 				return err
 			}
+		case 11:
+			// #903：op11 是 op1 心跳的 ACK；记录已确认到当前已发送心跳。
+			ackHeartbeat()
 		case 0:
 			switch frame.T {
 			case "READY":
 				// 新会话：清空旧状态并记录 READY 下发的 session_id（#219）。
-				var ready struct {
+				var readyFrame struct {
 					SessionID string `json:"session_id"`
 				}
-				_ = jsonx.Unmarshal(frame.D, &ready)
-				session.begin(ready.SessionID, frame.S)
+				_ = jsonx.Unmarshal(frame.D, &readyFrame)
+				session.begin(readyFrame.SessionID, frame.S)
 				acked = true
-				_ = conn.SetReadDeadline(time.Time{})
+				ready.Store(true)
+				_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 				a.clearGatewayError()
 				if onReady != nil {
 					onReady()
@@ -577,7 +684,8 @@ func (a *Adapter) connectWS(ctx context.Context, session *wsSession, onReady fun
 				// pending dispatch（#537）。
 				session.observeControl(frame.S)
 				acked = true
-				_ = conn.SetReadDeadline(time.Time{})
+				ready.Store(true)
+				_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 				a.clearGatewayError()
 				if onReady != nil {
 					onReady()

@@ -28,6 +28,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/wskeep"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -104,10 +105,14 @@ type Adapter struct {
 	// 用于确定性复现“新连接立即断开时旧调度 goroutine 尚未退出”的竞态（#472）。
 	afterReadLoopStarted func()
 	originPolicy         originPolicy
+	// #903：WS 保活与 deadline 默认值；仅包内测试可覆盖，不改变公开 Config。
+	heartbeatInterval time.Duration
+	heartbeatTimeout  time.Duration
+	dialFn            func() (*wsConn, error)
 }
 
 type wsConn struct {
-	conn *websocket.Conn
+	conn wskeep.Conn
 	mu   sync.Mutex
 }
 
@@ -266,13 +271,15 @@ func New(cfg Config) (*Adapter, error) {
 		client = &http.Client{Timeout: cfg.APITimeout}
 	}
 	return &Adapter{
-		cfg:          cfg,
-		client:       client,
-		conns:        make(map[*wsConn]struct{}),
-		events:       make(chan transport.Delivery, cfg.EventBufferSize),
-		pending:      make(map[string]chan apiResponse),
-		chatScopes:   make(map[string]string),
-		originPolicy: origins,
+		cfg:               cfg,
+		client:            client,
+		conns:             make(map[*wsConn]struct{}),
+		events:            make(chan transport.Delivery, cfg.EventBufferSize),
+		pending:           make(map[string]chan apiResponse),
+		chatScopes:        make(map[string]string),
+		originPolicy:      origins,
+		heartbeatInterval: wskeep.DefaultPingInterval,
+		heartbeatTimeout:  wskeep.DefaultReadTimeout,
 	}, nil
 }
 
@@ -470,6 +477,9 @@ func validSignatureHeader(header string) bool {
 }
 
 func (a *Adapter) dial() (*wsConn, error) {
+	if a.dialFn != nil {
+		return a.dialFn()
+	}
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	header := http.Header{}
 	if a.cfg.AccessToken != "" {
@@ -591,7 +601,18 @@ func (a *Adapter) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func (a *Adapter) readLoop(c *wsConn) {
 	defer a.wg.Done()
+	baseCtx := a.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	hbCtx, cancelHB := context.WithCancel(baseCtx)
+	var hbDone chan struct{}
 	defer func() {
+		cancelHB()
+		_ = c.conn.Close()
+		if hbDone != nil {
+			<-hbDone
+		}
 		a.mu.Lock()
 		delete(a.conns, c)
 		if a.forward == c {
@@ -599,14 +620,32 @@ func (a *Adapter) readLoop(c *wsConn) {
 		}
 		closed := a.closed
 		a.mu.Unlock()
-		_ = c.conn.Close()
 		if !closed && a.cfg.Mode == "forward" {
 			a.scheduleReconnect()
 		}
 	}()
+	timeout := a.heartbeatTimeout
+	if timeout <= 0 {
+		timeout = wskeep.DefaultReadTimeout
+	}
+	if err := wskeep.ArmReadDeadline(c.conn, timeout, time.Now); err != nil {
+		return
+	}
+	hbDone = make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		wskeep.RunPing(hbCtx, a.heartbeatInterval, func() error {
+			return a.writeWS(hbCtx, c, websocket.PingMessage, []byte(wskeep.PingPayload))
+		}, func(error) {
+			_ = c.conn.Close()
+		})
+	}()
 	for {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
+			return
+		}
+		if err := wskeep.RefreshReadDeadline(c.conn, timeout, time.Now); err != nil {
 			return
 		}
 		var env envelope
@@ -622,10 +661,71 @@ func (a *Adapter) readLoop(c *wsConn) {
 			continue
 		}
 		select {
-		case <-a.ctx.Done():
+		case <-baseCtx.Done():
 			return
 		case a.events <- d:
 		}
+	}
+}
+
+func (a *Adapter) apiTimeout() time.Duration {
+	if a.cfg.APITimeout > 0 {
+		return a.cfg.APITimeout
+	}
+	return 10 * time.Second
+}
+
+// writeWS 在写锁下执行带 deadline 的 WS 写入；失败时关闭连接，使读循环退出
+// 并在 forward 模式触发重连（#903）。
+func (a *Adapter) writeWS(ctx context.Context, c *wsConn, messageType int, data []byte) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := wskeep.Write(c.conn, &c.mu, ctx, messageType, data, a.apiTimeout()); err != nil {
+		_ = c.conn.Close()
+		return err
+	}
+	return nil
+}
+
+// wsRequest 发送 OneBot WS API 请求并等待同 echo 响应；写入与等待共用
+// APITimeout/调用方 context 边界，失败时清理 pending 并关闭失效连接（#903）。
+func (a *Adapter) wsRequest(parent context.Context, c *wsConn, payload []byte) (string, apiResponse, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	echo := strconv.FormatUint(a.echo.Add(1), 10)
+	data, err := injectEcho(payload, echo)
+	if err != nil {
+		return echo, apiResponse{}, err
+	}
+	ch := make(chan apiResponse, 1)
+	a.mu.Lock()
+	a.pending[echo] = ch
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.pending, echo)
+		a.mu.Unlock()
+	}()
+	reqCtx, cancel := context.WithTimeout(parent, a.apiTimeout())
+	defer cancel()
+	if err := a.writeWS(reqCtx, c, websocket.TextMessage, data); err != nil {
+		if perr := parent.Err(); perr != nil {
+			return echo, apiResponse{}, perr
+		}
+		if wskeep.IsTimeout(err) || reqCtx.Err() != nil {
+			return echo, apiResponse{}, fmt.Errorf("onebot: api timeout: %w", context.DeadlineExceeded)
+		}
+		return echo, apiResponse{}, err
+	}
+	select {
+	case <-parent.Done():
+		return echo, apiResponse{}, parent.Err()
+	case <-reqCtx.Done():
+		return echo, apiResponse{}, fmt.Errorf("onebot: api timeout: %w", context.DeadlineExceeded)
+	case resp := <-ch:
+		return echo, resp, nil
 	}
 }
 
@@ -956,43 +1056,14 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	if c == nil {
 		return "", errors.New("onebot: no active connection")
 	}
-	echo := strconv.FormatUint(a.echo.Add(1), 10)
-	payload, err := injectEcho(cmd.Payload, echo)
+	echo, resp, err := a.wsRequest(ctx, c, cmd.Payload)
 	if err != nil {
 		return "", err
 	}
-	ch := make(chan apiResponse, 1)
-	a.mu.Lock()
-	a.pending[echo] = ch
-	a.mu.Unlock()
-	c.mu.Lock()
-	err = c.conn.WriteMessage(websocket.TextMessage, payload)
-	c.mu.Unlock()
-	if err != nil {
-		a.mu.Lock()
-		delete(a.pending, echo)
-		a.mu.Unlock()
-		return "", err
+	if resp.Retcode != 0 {
+		return "", fmt.Errorf("onebot: api retcode %d", resp.Retcode)
 	}
-	timer := time.NewTimer(a.cfg.APITimeout)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		a.mu.Lock()
-		delete(a.pending, echo)
-		a.mu.Unlock()
-		return "", ctx.Err()
-	case <-timer.C:
-		a.mu.Lock()
-		delete(a.pending, echo)
-		a.mu.Unlock()
-		return "", errors.New("onebot: api timeout")
-	case resp := <-ch:
-		if resp.Retcode != 0 {
-			return "", fmt.Errorf("onebot: api retcode %d", resp.Retcode)
-		}
-		return transport.Receipt(echo), nil
-	}
+	return transport.Receipt(echo), nil
 }
 
 func (a *Adapter) sendHTTP(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
