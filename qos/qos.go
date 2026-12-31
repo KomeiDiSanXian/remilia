@@ -132,7 +132,8 @@ type Config struct {
 	// ShardIdleTTL 是调度器淘汰未观测 shard 的安全窗口；<=0 使用默认 5m。
 	ShardIdleTTL time.Duration
 	// PerSecond 是每账号入口令牌桶速率；0 表示不启用速率限制，必须为有限
-	// 非负值，NaN/±Inf 被 Validate/NewLimiter 拒绝（#681）。
+	// 非负值，NaN/±Inf 被 Validate/NewLimiter 拒绝（#681）；其 ceil 必须能
+	// 表示为 int（<= MaxInt），否则 Validate/NewLimiter 拒绝（#895）。
 	PerSecond float64
 	// Burst 是每账号令牌桶容量；0 时取 max(1, ceil(per_second))。
 	Burst int
@@ -174,7 +175,7 @@ func (c Config) Normalize() Config {
 		c.ShardIdleTTL = DefaultShardIdleTTL
 	}
 	if c.Burst <= 0 && c.PerSecond > 0 && !math.IsNaN(c.PerSecond) && !math.IsInf(c.PerSecond, 0) {
-		c.Burst = max(int(c.PerSecond), 1)
+		c.Burst = autoBurst(c.PerSecond)
 	}
 	if c.DispatchBatch <= 0 {
 		c.DispatchBatch = DefaultDispatchBatch
@@ -196,6 +197,34 @@ func (c Config) Normalize() Config {
 // QuotaEnabled 报告是否配置了任何入口配额。
 func (c Config) QuotaEnabled() bool {
 	return c.PerSecond > 0 || c.Burst > 0 || c.DailyQuota > 0
+}
+
+// autoBurst 返回 Burst=0 时的默认令牌桶容量 max(1, ceil(perSecond))。
+//
+// 超出 int 可表示范围的 ceil 饱和到 MaxInt，避免平台相关的 int 溢出回绕；
+// Validate 对同一上界显式拒绝，二者保持一致（#895）。
+func autoBurst(perSecond float64) int {
+	if perSecond <= 0 || math.IsNaN(perSecond) || math.IsInf(perSecond, 0) {
+		return 0
+	}
+	ceil := math.Ceil(perSecond)
+	if ceil < 1 {
+		return 1
+	}
+	if ceil >= maxBurstExclusive() {
+		return math.MaxInt
+	}
+	return int(ceil)
+}
+
+// maxBurstExclusive 是 ceil(per_second) 可安全转换为 int 的排他上界。
+//
+// 64 位下 float64(math.MaxInt) 会舍入到 2^63（已超出 MaxInt），不能用
+// `ceil <= float64(math.MaxInt)` 判断；+1 后 64 位仍为 2^63、32 位为 2^31，
+// 恰好把可表示整数与溢出区间分开。
+func maxBurstExclusive() float64 {
+	maxInt := int(^uint(0) >> 1)
+	return float64(maxInt) + 1
 }
 
 // Validate 校验配置；返回第一个错误。
@@ -228,6 +257,9 @@ func (c Config) Validate() error {
 	}
 	if c.PerSecond < 0 || (c.PerSecond == 0 && math.Signbit(c.PerSecond)) {
 		return fmt.Errorf("qos: per_second must be >= 0, got %v", c.PerSecond)
+	}
+	if c.PerSecond > 0 && math.Ceil(c.PerSecond) >= maxBurstExclusive() {
+		return fmt.Errorf("qos: per_second overflows burst capacity (ceil must fit in int), got %v", c.PerSecond)
 	}
 	if c.Burst < 0 {
 		return fmt.Errorf("qos: burst must be >= 0, got %d", c.Burst)
@@ -313,17 +345,20 @@ const (
 
 // PickTable 实现 interactive:bulk 的确定性加权选择。
 //
-// 规则：只要 interactive 就绪且本轮 interactive 信用大于 0，就优先
-// interactive；否则选择 bulk 并把信用重置为 interactiveWeight。当 bulk 队列
-// 为空时 interactive 永远不会被信用阻塞，避免空闲容量浪费。
+// 两档各自维护当前周期的剩余信用；两档都就绪时按
+// interactive×interactiveWeight、bulk×bulkWeight 的周期顺序选择，周期信用
+// 耗尽后重置。稳态（两档都持续积压）下选择序列是 I×interactiveWeight,
+// B×bulkWeight 的循环；因此 bulk 最多等待 interactiveWeight 个 interactive
+// 轮次，interactive 最多等待 bulkWeight 个 bulk 轮次（默认 4:1 时分别 4/1 轮）。
 //
-// 稳态（两档都持续积压）下选择序列是 I×interactiveWeight, B×bulkWeight 的
-// 循环；因此 bulk 对 interactive 的推迟上界是 interactiveWeight+bulkWeight
-// 次选择（默认 5 次），interactive 对 bulk 的推迟上界是 1 次选择。
+// 任一档为空时只选择非空档并重置周期信用：空队列不会阻塞另一档，空闲期间
+// 也不会积累信用或压迫随后就绪的 interactive。
 type PickTable struct {
 	Interactive int
 	Bulk        int
-	credit      int
+
+	interactiveCredit int
+	bulkCredit        int
 }
 
 // NewPickTable 创建选择表；权重 <=0 时使用默认值。
@@ -334,26 +369,52 @@ func NewPickTable(interactive, bulk int) *PickTable {
 	if bulk <= 0 {
 		bulk = DefaultBulkWeight
 	}
-	return &PickTable{Interactive: interactive, Bulk: bulk, credit: interactive}
+	return &PickTable{
+		Interactive:       interactive,
+		Bulk:              bulk,
+		interactiveCredit: interactive,
+		bulkCredit:        bulk,
+	}
 }
 
 // Next 返回本轮应选择的队列；两个队列都为空时返回 ok=false。
 func (p *PickTable) Next(interactiveReady, bulkReady bool) (NextIndex, bool) {
-	if !interactiveReady && !bulkReady {
+	switch {
+	case !interactiveReady && !bulkReady:
 		return NextBulk, false
-	}
-	if interactiveReady && (p.credit > 0 || !bulkReady) {
-		p.credit--
+	case !bulkReady:
+		p.Reset()
 		return NextInteractive, true
-	}
-	if bulkReady {
-		p.credit = p.Interactive
+	case !interactiveReady:
+		p.Reset()
 		return NextBulk, true
 	}
-	// bulk 为空且 interactive 信用为 0：清空信用并继续挑选 interactive。
-	p.credit = p.Interactive
+	if p.interactiveCredit <= 0 && p.bulkCredit <= 0 {
+		p.Reset()
+	}
+	if p.interactiveCredit > 0 {
+		p.interactiveCredit--
+		return NextInteractive, true
+	}
+	if p.bulkCredit > 0 {
+		p.bulkCredit--
+		return NextBulk, true
+	}
+	// 周期信用异常时兜底重新开始，避免返回未初始化状态。
+	p.Reset()
+	p.interactiveCredit--
 	return NextInteractive, true
 }
 
-// Reset 把信用重置为满额（停止/恢复时调用）。
-func (p *PickTable) Reset() { p.credit = p.Interactive }
+// Reset 把两档周期信用重置为满额（停止/恢复或空队列后调用）。
+func (p *PickTable) Reset() {
+	interactive, bulk := p.Interactive, p.Bulk
+	if interactive <= 0 {
+		interactive = DefaultInteractiveWeight
+	}
+	if bulk <= 0 {
+		bulk = DefaultBulkWeight
+	}
+	p.interactiveCredit = interactive
+	p.bulkCredit = bulk
+}

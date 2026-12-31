@@ -45,8 +45,8 @@ qos:
   dispatch_batch: 32        # 单个 chat 一轮最多处理的事件数
   interactive_weight: 4     # interactive:bulk 调度权重
   bulk_weight: 1
-  per_second: 0             # 每账号入口令牌桶速率；0 关闭速率限制；必须为有限非负值（拒绝 NaN/±Inf）
-  burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))
+  per_second: 0             # 每账号入口令牌桶速率；0 关闭速率限制；必须为有限非负值（拒绝 NaN/±Inf 与 burst 溢出）
+  burst: 0                  # 令牌桶容量；0 时取 max(1, ceil(per_second))（ceil 溢出时归一化饱和到 MaxInt）
   daily_quota: 0            # 每账号每天（UTC）入口条数；0 不限制
   over_quota: wait          # wait | reject
 ```
@@ -62,16 +62,19 @@ qos:
 | `dispatch_batch` | 32 | 单个 chat 单轮事件数上限；用尽后让出 worker |
 | `interactive_weight` | 4 | interactive 每轮获得的调度信用 |
 | `bulk_weight` | 1 | bulk 每轮获得的调度信用 |
-| `per_second` | 0（关闭） | 每账号入口令牌桶补充速率；有限非负值，NaN/±Inf 被拒绝（`#681`） |
-| `burst` | 0 | 令牌桶容量；0 时自动取 `max(1, ceil(per_second))` |
+| `per_second` | 0（关闭） | 每账号入口令牌桶补充速率；有限非负值，NaN/±Inf 被拒绝（`#681`），`ceil(per_second)` 必须不超过 `int` 上限 `MaxInt`（#895） |
+| `burst` | 0 | 令牌桶容量；0 时自动取 `max(1, ceil(per_second))`；`ceil` 超过 `MaxInt` 时 `Normalize` 饱和到 `MaxInt`，`Validate`/`NewLimiter`/`--check` 拒绝该配置（#895） |
 | `daily_quota` | 0（关闭） | 每账号每个 UTC 日允许的入口条数 |
 | `over_quota` | `wait` | `wait` 阻塞等待；`reject` 立即返回 `ErrQuotaExceeded` |
 
 配置校验在 `--check`/热加载阶段完成：负值/负零、`qos.per_second` 的非有限浮点
-（`.nan`/`.inf`/`-.inf`）、`burst` 没有 `per_second`、非法 `over_quota`、非法时长
-都会拒绝启动。`qos.enabled: false` 时其余字段仍会校验，避免重新开启后行为突变。
+（`.nan`/`.inf`/`-.inf`）、`ceil(per_second)` 超出 `int` 上限 `MaxInt` 的溢出速率、
+`burst` 没有 `per_second`、非法 `over_quota`、非法时长都会拒绝启动。
+`burst: 0` 的自动值使用 `max(1, ceil(per_second))`；`Normalize` 对超大有限速率
+饱和到 `MaxInt` 而不发生 `int` 溢出回绕，`Validate` 使用同一上界显式拒绝。
+`qos.enabled: false` 时其余字段仍会校验，避免重新开启后行为突变。
 库调用方直接构造 `qos.NewLimiter`/`qos.Config.Validate` 也会独立拒绝非有限
-`per_second`，不会静默关闭限流或绕过配额。
+`per_second` 与溢出速率，不会静默关闭限流、绕过配额或产生截断后的 burst。
 
 ## 3. 公平调度（Redis outbox shards）
 
@@ -139,19 +142,24 @@ qos:
 
 `ChatRunnerSet` 维护 interactive/bulk 两个就绪 FIFO：
 
-- interactive 信用初始为 `interactive_weight`；每次选择 interactive 减 1；
-  选择 bulk 时把信用重置为 `interactive_weight`；
-- bulk 为空时 interactive 不会被信用阻塞，空闲容量不会浪费；
+- 两档各自维护当前周期的剩余信用，初始分别为 `interactive_weight` 与
+  `bulk_weight`；两档都持续就绪时按
+  `interactive×interactive_weight, bulk×bulk_weight` 的周期顺序选择，
+  周期信用耗尽后重置（默认 4:1，即 4 个 interactive 后 1 个 bulk）；
+- 任一档为空时只选择非空档并重置周期信用：空队列不会被信用阻塞，空闲容量
+  不会浪费，也不会在空闲期间积累信用或在恢复后压迫另一档；
 - 单个 chat 单轮最多处理 `dispatch_batch` 条，然后重新排到对应队列尾部。
 
-因此：
+因此稳态（两档都持续积压）下权重比例严格为
+`interactive_weight:bulk_weight`（#895）：
 
-- **interactive 相对 bulk**：只要 interactive 队列非空，最坏只会在信用为 0 时
-  让出 **1 个 bulk 轮次**（≤ `dispatch_batch` 条），bulk 的积压长度不影响它；
+- **interactive 相对 bulk**：周期从 interactive 段开始；interactive 保持就绪时
+  最坏只在当前周期的 bulk 段等待 **`bulk_weight` 个 bulk 轮次**
+  （默认 1 个，即 ≤ `1 × dispatch_batch` 条事件），bulk 的积压长度不影响它；
   若同时有多个 interactive chat 排队，它们之间仍是 FIFO（同优先级不做插队）；
-- **bulk 相对 interactive**：最多等 `interactive_weight` 个 interactive 轮次再
-  加 1 个 bulk 轮次；默认 4:1 时最坏约 `(4+1) × dispatch_batch` 条事件，
-  bulk 不会被饿死；
+- **bulk 相对 interactive**：最多等待 `interactive_weight` 个 interactive 轮次
+  （默认 4 个，即 ≤ `4 × dispatch_batch` 条事件）进入 bulk 段，随后连续获得
+  `bulk_weight` 个轮次；bulk 不会被饿死；
 - 多 worker（`chat_workers` 默认 16）时按并发度放大，但同一 chat 仍严格串行，
   不会因为优先级打乱事件顺序。
 
@@ -307,8 +315,9 @@ Prometheus（labels 均含 `node`、`tenant`、`platform`、`account`）：
 2. 看 `remilia_v2_events_by_class_total` 是否 interactive 占比异常低；
 3. 检查是否所有 interactive 事件都挤在同一个 chat（同一 chat 必须串行），
    或多个账号共享同一平台限流；
-4. 调大 `interactive_weight` 只会改变 bulk 的等待上界，不会降低 interactive
-   的 1 轮延迟；真正有效的是降低 handler 耗时或拆分 chat。
+4. 调大 `interactive_weight` 会增加 bulk 的等待轮次上限，调小 `bulk_weight`
+   可缩短 interactive 在 bulk 段的最大等待轮次；真正有效的是降低 handler 耗时
+   或拆分 chat。
 
 **Redis outbox 积压**
 

@@ -1477,7 +1477,8 @@ func (c *Config) applyDefaults() {
 		c.QoS.OverQuota = string(qos.OverQuotaWait)
 	}
 	if c.QoS.PerSecond > 0 && !math.IsNaN(c.QoS.PerSecond) && !math.IsInf(c.QoS.PerSecond, 0) && c.QoS.Burst == 0 {
-		c.QoS.Burst = max(int(c.QoS.PerSecond), 1)
+		// 与 qos.Config.Normalize 的 max(1, ceil(per_second)) 与 MaxInt 溢出处理保持一致（#895）。
+		c.QoS.Burst = qos.Config{PerSecond: c.QoS.PerSecond}.Normalize().Burst
 	}
 	if c.HA.Lease.Prefix == "" {
 		c.HA.Lease.Prefix = "lease:"
