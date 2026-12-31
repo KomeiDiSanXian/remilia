@@ -52,10 +52,7 @@ func (s *pluginStateStore) mapNamespace(namespace string) (string, error) {
 	}
 	manifest, hasManifest := s.env.registry.Manifest(s.plugin)
 	if hasManifest && manifest.Source == plugin.SourceWASM {
-		prefix := "wasm/" + s.plugin
-		if s.env.scope == plugin.ScopeAccount {
-			prefix = "wasm/" + s.env.account.Key() + "/" + s.plugin
-		}
+		prefix := s.env.wasmNamespacePrefix(s.plugin)
 		if namespace == prefix || strings.HasPrefix(namespace, prefix+"/") {
 			return namespace, nil
 		}
@@ -88,6 +85,13 @@ func (s *pluginStateStore) mapNamespace(namespace string) (string, error) {
 		return s.deny(namespace, "owned by plugin "+owner)
 	}
 	return "plugin/" + s.plugin + "/" + namespace, nil
+}
+
+func (e *Environment) wasmNamespacePrefix(pluginName string) string {
+	if e.scope == plugin.ScopeAccount {
+		return "wasm/" + e.account.Key() + "/" + pluginName
+	}
+	return "wasm/" + pluginName
 }
 
 func (s *pluginStateStore) owner(namespace string) (string, bool) {

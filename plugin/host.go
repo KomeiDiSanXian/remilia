@@ -857,11 +857,10 @@ func pluginConfigFor(name string, d *Descriptor, raw map[string]any) (map[string
 	}
 	var cfg map[string]any
 	if hasSchema {
-		// "enabled" 是配置层保留键（用于显式停用插件）；除非 schema 显式声明，
+		// "enabled" 等配置层保留键由 ValidateConfig 统一放行；除非 schema 显式声明，
 		// 否则不参与未知键校验，但会原样保留给插件读取。
-		reserved := map[string]bool{"enabled": true}
 		var err error
-		cfg, err = validateConfig(d.ConfigSchema, raw, reserved)
+		cfg, err = ValidateConfig(d.ConfigSchema, raw)
 		if err != nil {
 			return nil, fmt.Errorf("plugin: config %q: %w", name, err)
 		}
@@ -1862,7 +1861,7 @@ func validateNamedPluginConfig(registry *Registry, name string, raw map[string]a
 	}
 	var cfg map[string]any
 	if hasSchema {
-		validated, err := validateConfig(schema, raw, map[string]bool{"enabled": true})
+		validated, err := ValidateConfig(schema, raw)
 		if err != nil {
 			return fmt.Errorf("plugin: config %q: %w", name, err)
 		}

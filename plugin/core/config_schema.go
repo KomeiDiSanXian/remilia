@@ -113,11 +113,22 @@ func (f ConfigField) IsSecret() bool {
 	return err == nil && typ == ConfigTypeSecret
 }
 
+// HostReservedConfigKeys 返回 Host 配置层保留键集合的副本。
+//
+// "enabled" 用于在 plugins.<name> 中显式停用插件，即使未在 ConfigSchema 中
+// 声明也不会被当作未知键拒绝，并会原样保留给插件读取。调用方修改返回值不会
+// 影响后续校验。
+func HostReservedConfigKeys() map[string]bool {
+	return map[string]bool{"enabled": true}
+}
+
 // ValidateConfig 按 schema 校验一份插件配置，返回填充默认值后的新 map。
 //
 // 语义：
 //   - schema 为空时不做任何校验，返回 raw 的浅拷贝；
 //   - schema 中未声明的键视为错误（未知键），便于在启动前发现拼写错误；
+//   - Host 配置层保留键（HostReservedConfigKeys，例如 "enabled"）即使未在
+//     schema 中声明也允许出现并原样保留；
 //   - 值为 null 等价于缺失：有 Default 填默认值，Required 则报错；
 //   - 已知键按声明类型校验，并在必要时归一化（如 float64(3) -> int(3)、[]any -> []string）；
 //   - enum/pattern/min/max/secret/file_path 与 required_if/when 条件校验见 ConfigField；
@@ -127,13 +138,19 @@ func (f ConfigField) IsSecret() bool {
 // 非法正则/边界、条件引用未知键等）时也会返回错误；这类错误通常在 Registry.Register
 // 阶段就会被拒绝。
 func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, error) {
-	return validateConfig(schema, raw, nil)
+	return validateConfig(schema, raw, HostReservedConfigKeys())
 }
 
-// ValidateConfigWithReserved 与 ValidateConfig 相同，并允许调用方声明保留键
-// （例如 Host 的 "enabled"）即使未出现在 schema 中也不报未知键。
+// ValidateConfigWithReserved 与 ValidateConfig 相同，并允许调用方声明额外保留键
+// 即使未出现在 schema 中也不报未知键；Host 配置层保留键始终生效。
 func ValidateConfigWithReserved(schema []ConfigField, raw map[string]any, reserved map[string]bool) (map[string]any, error) {
-	return validateConfig(schema, raw, reserved)
+	merged := HostReservedConfigKeys()
+	for key, allowed := range reserved {
+		if allowed {
+			merged[key] = true
+		}
+	}
+	return validateConfig(schema, raw, merged)
 }
 
 // validateConfig 是 ValidateConfig 的内部实现；reserved 中的键即使未在 schema

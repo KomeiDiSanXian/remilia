@@ -156,13 +156,11 @@ func normalizePrimitives(src clock.Source) clock.Source {
 }
 
 func (e *Environment) hostConfig() plugin.HostConfig {
-	return plugin.HostConfig{
+	cfg := plugin.HostConfig{
 		Scope:        e.scope,
-		Account:      &e.account,
 		Registry:     e.registry,
 		Emitter:      e.outbox,
 		State:        e.state,
-		Engine:       e.engine,
 		Config:       cloneConfig(e.configs),
 		Services:     cloneAnyMap(e.services),
 		Logger:       e.logger,
@@ -170,6 +168,16 @@ func (e *Environment) hostConfig() plugin.HostConfig {
 		SetupTimeout: e.setupTimeout,
 		Primitives:   e.primitives,
 	}
+	// 与生产 Host 拓扑保持一致：account scope 的 Host 携带账号并通过 Engine
+	// 驱动事件；node/cluster scope 的 Host 不携带账号（WASM state 前缀因此为
+	// wasm/<plugin>/...）也没有 Engine，事件经 Host.DispatchEvent 交给
+	// EventReceiver。
+	if e.scope == plugin.ScopeAccount {
+		account := e.account
+		cfg.Account = &account
+		cfg.Engine = e.engine
+	}
+	return cfg
 }
 
 func cloneConfig(src map[string]map[string]any) map[string]map[string]any {
@@ -577,6 +585,11 @@ func (e *Environment) SendPrivateMessage(chatID, text string) error {
 
 // Emit 注入一个事件并同步执行 Engine matcher 与 Host EventReceiver 分发。
 //
+// account scope 由真实 Engine 处理事件（WASM 插件通过 bridge 注册 matcher），
+// 不再额外调用 Host.DispatchEvent，避免同一 WASM 插件被处理两次；node/cluster
+// scope 的 Host 没有 Engine，事件通过 Host.DispatchEvent 分发给 EventReceiver
+// （WASM 插件），因此每个插件实例只处理一次。
+//
 // 调用方只需提供关心的字段：缺失的 Schema/Tenant/Platform/Account/Sender/
 // Chat.ID/Kind/OccurredAt/ReceivedAt/ID/NativeID/DedupKey/Seq 会用环境账号、
 // 确定性时钟与单调序列补齐。未 Start 或环境已关闭时返回错误。插件产生的
@@ -593,7 +606,9 @@ func (e *Environment) Emit(ev event.Event) error {
 			errs = append(errs, err)
 		}
 	}
-	if e.host != nil {
+	// account scope 的 WASM matcher 已在 Engine 中执行；再次 Host.DispatchEvent
+	// 会触发 HandlePluginEvent 造成 guest/effect 双重分发（#917）。
+	if e.scope != plugin.ScopeAccount && e.host != nil {
 		if err := e.host.DispatchEvent(ctx, normalized, e.outbox); err != nil {
 			errs = append(errs, err)
 		}
