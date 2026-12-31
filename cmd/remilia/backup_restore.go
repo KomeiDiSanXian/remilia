@@ -615,7 +615,7 @@ func verifyRestoredEntries(label string, expectedEntries, actual []state.Entry) 
 }
 
 func verifyRestoredMedia(targetDir string, expected []backup.MediaFile) error {
-	actual, err := backup.CollectMediaFiles(targetDir)
+	actual, err := backup.CollectMediaSources(targetDir)
 	if err != nil {
 		return fmt.Errorf("verify restored media: %w", err)
 	}
@@ -626,11 +626,44 @@ func verifyRestoredMedia(targetDir string, expected []backup.MediaFile) error {
 	for _, file := range expected {
 		want[file.Path] = file.Data
 	}
+	buf := make([]byte, 64<<10)
 	for _, file := range actual {
 		data, ok := want[file.Path]
-		if !ok || !bytes.Equal(data, file.Data) {
+		if !ok || int64(len(data)) != file.Size {
 			return fmt.Errorf("post-restore media verification failed at %q", file.Path)
 		}
+		delete(want, file.Path)
+		restored, err := os.Open(filepath.Join(targetDir, filepath.FromSlash(file.Path)))
+		if err != nil {
+			return fmt.Errorf("post-restore media verification failed at %q: %w", file.Path, err)
+		}
+		offset := 0
+		for {
+			n, readErr := restored.Read(buf)
+			if n > 0 {
+				if offset+n > len(data) || !bytes.Equal(buf[:n], data[offset:offset+n]) {
+					_ = restored.Close()
+					return fmt.Errorf("post-restore media verification failed at %q", file.Path)
+				}
+				offset += n
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				_ = restored.Close()
+				return fmt.Errorf("post-restore media verification failed at %q: %w", file.Path, readErr)
+			}
+		}
+		if closeErr := restored.Close(); closeErr != nil {
+			return fmt.Errorf("post-restore media verification failed at %q: %w", file.Path, closeErr)
+		}
+		if offset != len(data) {
+			return fmt.Errorf("post-restore media verification failed at %q", file.Path)
+		}
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("post-restore media verification failed: %d expected file(s) missing", len(want))
 	}
 	return nil
 }
