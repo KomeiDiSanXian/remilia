@@ -1,12 +1,17 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 )
 
@@ -216,32 +221,122 @@ type PlacementRebalanceResponse struct {
 	RequestID string                           `json:"request_id,omitempty"`
 }
 
+// maxPlacementRebalanceBody 是 rebalance JSON 请求体上限。
+const maxPlacementRebalanceBody = 64 << 10
+
+var errPlacementRebalanceBodyTooLarge = errors.New("placement rebalance body exceeds 64 KiB")
+
+// parsePlacementRebalanceDryRunQuery 解析 query 中的 dry_run（兼容旧语义）。
+func parsePlacementRebalanceDryRunQuery(values url.Values) (dryRun bool, present bool, err error) {
+	raw, ok := values["dry_run"]
+	if !ok {
+		return true, false, nil
+	}
+	if len(raw) != 1 {
+		return false, true, Invalidf("dry_run must be specified once")
+	}
+	switch strings.ToLower(strings.TrimSpace(raw[0])) {
+	case "", "true", "1", "yes":
+		return true, true, nil
+	case "false", "0", "no":
+		return false, true, nil
+	default:
+		return false, true, Invalidf("dry_run must be true or false")
+	}
+}
+
+// parsePlacementRebalanceBody 严格解析可选的 JSON body。
+//
+// 仅允许 `{"dry_run": <bool>}`；空 body 视为未指定，非对象、未知字段、重复字段、
+// 非布尔值或超过大小上限均拒绝（#919）。
+func parsePlacementRebalanceBody(r *http.Request) (dryRun *bool, status int, err error) {
+	if r.Body == nil {
+		return nil, 0, nil
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(r.Body, maxPlacementRebalanceBody+1))
+	if readErr != nil {
+		return nil, http.StatusBadRequest, Invalidf("read rebalance body: %v", readErr)
+	}
+	if len(raw) > maxPlacementRebalanceBody {
+		return nil, http.StatusRequestEntityTooLarge, errPlacementRebalanceBodyTooLarge
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, 0, nil
+	}
+	var fields map[string]jsonx.RawMessage
+	if err := jsonx.Unmarshal(raw, &fields); err != nil {
+		return nil, http.StatusBadRequest, Invalidf("rebalance body must be a JSON object: %v", err)
+	}
+	if fields == nil {
+		return nil, http.StatusBadRequest, Invalidf("rebalance body must be a JSON object")
+	}
+	var unknown []string
+	for key := range fields {
+		if key != "dry_run" {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return nil, http.StatusBadRequest, Invalidf("unknown field %q in rebalance body", unknown[0])
+	}
+	rawValue, ok := fields["dry_run"]
+	if !ok {
+		return nil, 0, nil
+	}
+	switch string(bytes.TrimSpace(rawValue)) {
+	case "true":
+		value := true
+		return &value, 0, nil
+	case "false":
+		value := false
+		return &value, 0, nil
+	default:
+		return nil, http.StatusBadRequest, Invalidf("dry_run in rebalance body must be a JSON boolean")
+	}
+}
+
+func rebalanceBodyError(status int, err error, requestID string) (int, errorResponse, error) {
+	code := "invalid"
+	if status == http.StatusRequestEntityTooLarge {
+		code = "request_too_large"
+	}
+	return status, errorResponse{Error: err.Error(), Code: code, RequestID: requestID}, err
+}
+
 // handlePlacementRebalance 执行一次 placement 评估/再平衡（支持 dry_run）。
 //
-// dry_run 可通过 query `dry_run=true|false` 或 JSON body 指定；默认 true
-// （显式调用也必须显式请求执行 drain），避免误触迁移。
+// dry_run 解析规则（#919，文档同 WRITE_API/TOP_TUI/DRAIN）：
+//   - 默认 true（显式调用也必须显式请求执行 drain），避免误触迁移；
+//   - query `dry_run=true|false`（兼容空值、1/0、yes/no，重复参数拒绝）或 JSON
+//     body `{"dry_run": true|false}` 均可指定，显式值覆盖默认；
+//   - query 与 body 同时提供时必须一致，冲突返回 400 invalid（不静默覆盖）；
+//   - body 仅允许 dry_run 字段，非对象/未知字段/非布尔/超过 64KiB 在调用
+//     PlacementRebalance 前拒绝（400/413）。
 func (s *Server) handlePlacementRebalance(w http.ResponseWriter, r *http.Request) {
 	s.handleMutation(w, r, mutation{
 		Action:   "placement.rebalance",
 		Target:   "placement",
 		Required: RoleOperator,
 		Timeout:  s.cfg.DrainTimeout,
-		Run: func(ctx context.Context, _ *http.Request, actor Actor, requestID string) (int, any, error) {
+		Run: func(ctx context.Context, req *http.Request, actor Actor, requestID string) (int, any, error) {
+			queryDryRun, queryPresent, err := parsePlacementRebalanceDryRunQuery(req.URL.Query())
+			if err != nil {
+				return http.StatusBadRequest, errorResponse{Error: err.Error(), Code: "invalid", RequestID: requestID}, err
+			}
+			bodyDryRun, bodyStatus, err := parsePlacementRebalanceBody(req)
+			if err != nil {
+				return rebalanceBodyError(bodyStatus, err, requestID)
+			}
+			if queryPresent && bodyDryRun != nil && queryDryRun != *bodyDryRun {
+				err := Invalidf("dry_run query and body disagree")
+				return http.StatusBadRequest, errorResponse{Error: err.Error(), Code: "invalid", RequestID: requestID}, err
+			}
 			dryRun := true
-			if raw, ok := r.URL.Query()["dry_run"]; ok {
-				if len(raw) != 1 {
-					err := Invalidf("dry_run must be specified once")
-					return http.StatusBadRequest, errorResponse{Error: err.Error(), Code: "invalid", RequestID: requestID}, err
-				}
-				switch strings.ToLower(strings.TrimSpace(raw[0])) {
-				case "", "true", "1", "yes":
-					dryRun = true
-				case "false", "0", "no":
-					dryRun = false
-				default:
-					err := Invalidf("dry_run must be true or false")
-					return http.StatusBadRequest, errorResponse{Error: err.Error(), Code: "invalid", RequestID: requestID}, err
-				}
+			if queryPresent {
+				dryRun = queryDryRun
+			} else if bodyDryRun != nil {
+				dryRun = *bodyDryRun
 			}
 			resp := PlacementRebalanceResponse{DryRun: dryRun, Actor: actor.Name, Role: actor.Role, RequestID: requestID}
 			if s.cfg.PlacementRebalance == nil {

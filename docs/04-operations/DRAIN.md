@@ -166,6 +166,7 @@ POST /api/v1/accounts/drain-all                 # operator：节点级 drain 本
 POST /api/v1/accounts/{t}/{p}/{a}/resume        # operator：恢复已 drain 账号
 POST /api/v1/placement/reload                   # owner：重载最新已接受配置的 placement 策略
 POST /api/v1/placement/rebalance?dry_run=false  # operator：显式执行一次再平衡（默认 dry-run=true）
+POST /api/v1/placement/rebalance                 # 也支持 JSON body {"dry_run":false}；query/body 冲突返回 400（#919）
 ```
 
 - `drain-all` 按账号 key 升序依次执行既有 `Drain` 状态机，返回 `{results,count,errors?,error?}`；
@@ -260,8 +261,9 @@ placement:
   `POST /api/v1/config/reload` 接受配置（`restart_required` 包含 `placement`）→
   `POST /api/v1/placement/reload`（owner）原子应用最新策略 → `GET /api/v1/placement`
   查看判定 → `POST /api/v1/placement/rebalance`（默认 dry-run）对比计划 →
-  `?dry_run=false` 显式执行或启用 watch 自动收敛。策略校验失败不会替换旧策略，也不会
-  自动迁移账号。
+  `?dry_run=false` 或 body `{"dry_run":false}` 显式执行或启用 watch 自动收敛。
+  query 与 body 同时提供时必须一致，冲突/未知字段/非布尔值返回 400（#919）。策略校验
+  失败不会替换旧策略，也不会自动迁移账号。
 - 指标：`remilia_v2_placement_watch_enabled/running`、`..._evaluations_total`、
   `..._moves_total{result}`、`..._move_errors_total`、`..._backend_errors_total`、
   `..._skipped_total{reason}`（label 固定低基数，契约只增不改）。

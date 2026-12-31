@@ -48,7 +48,7 @@ admin:
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 触发账号 drain（#236）；200/409/408/500 |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/resume` | operator | #430 恢复本节点已 drain 账号；404 未知账号/409 非法转换或放置拒绝/400 参数非法 |
 | POST | `/api/v1/accounts/drain-all` | operator | #430 节点级 drain 本节点持有账号；结果逐账号返回 |
-| POST | `/api/v1/placement/rebalance` | operator | #430 评估/执行 placement 再平衡；默认 `dry_run=true` |
+| POST | `/api/v1/placement/rebalance` | operator | #430 评估/执行 placement 再平衡；默认 `dry_run=true`，支持 query/body `dry_run`（冲突/未知字段 400，#919） |
 | POST | `/api/v1/placement/reload` | owner | #430 从最新已接受配置重载 placement 策略 |
 | POST | `/api/v1/plugins/{name}/reload`、`/enable`、`/disable`（query `account=t/p/a`） | operator | 运行期插件管理 |
 | GET | `/api/v1/accounts/{tenant}/{platform}/{account}/engine/commands` | viewer | 账号 Engine 命令元数据（同名/别名/描述/用法/分类/权限/分组/示例，支持 `limit`/`cursor` 与 `category` 过滤；#713） |

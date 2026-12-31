@@ -21,14 +21,18 @@ const DefaultIdempotencyTTL = 24 * time.Hour
 // 幂等记录总量上限；超限时丢弃最旧的记录，避免文件无界增长。
 const maxIdempotencyRecords = 10000
 
-// IdempotencyRecord 缓存一次写请求的状态与响应体。
+// IdempotencyRecord 缓存一次写请求的状态、脱敏后的响应体与可重放响应头。
+//
+// Headers 是选择性保存的响应头（至少包含 ETag），值在保存前已脱敏（#919）；
+// 旧版本记录缺少该字段时按空 map 处理，保持 schema 向后兼容。
 type IdempotencyRecord struct {
-	Key         string    `json:"key"`
-	RequestHash string    `json:"request_hash"`
-	Status      int       `json:"status"`
-	Body        string    `json:"body"`
-	BodyHash    string    `json:"body_hash"`
-	CreatedAt   time.Time `json:"created_at"`
+	Key         string            `json:"key"`
+	RequestHash string            `json:"request_hash"`
+	Status      int               `json:"status"`
+	Body        string            `json:"body"`
+	BodyHash    string            `json:"body_hash"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	CreatedAt   time.Time         `json:"created_at"`
 }
 
 // IdempotencyStore 是 Idempotency-Key 的持久化接口。
