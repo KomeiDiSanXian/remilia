@@ -157,7 +157,7 @@ func (s *FileStore) Health(ctx context.Context) error {
 	return nil
 }
 
-// Close 把索引落盘并拒绝后续操作。
+// Close 把索引（含内存中的访问时间/命中计数）落盘并拒绝后续操作。
 func (s *FileStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -295,7 +295,6 @@ func (s *FileStore) Open(ctx context.Context, ref Ref) (io.ReadCloser, error) {
 				return nil, seekErr
 			}
 			s.recordHitLocked(&entry, now)
-			_ = s.persistLocked()
 			return f, nil
 		}
 	}
@@ -333,7 +332,6 @@ func (s *FileStore) Stat(ctx context.Context, ref Ref) (Entry, error) {
 		return Entry{}, ErrNotFound
 	}
 	s.recordHitLocked(&entry, now)
-	_ = s.persistLocked()
 	return entry, nil
 }
 
@@ -542,19 +540,20 @@ func (s *FileStore) readLocked(ctx context.Context, ref Ref) ([]byte, Entry, err
 		return nil, Entry{}, err
 	}
 	s.recordHitLocked(&entry, now)
-	s.entries[normalized.Hash] = entry
-	if err := s.persistLocked(); err != nil {
-		return nil, Entry{}, err
-	}
 	return data, entry, nil
 }
 
-// markAccess 更新最近访问时间，不影响命中计数。
+// markAccess 更新最近访问时间，不影响命中计数；由下一次结构变更写入或 Close
+// 一并落盘（#896）。
 func (s *FileStore) markAccess(entry *Entry, now time.Time) {
 	entry.Accessed = now
 }
 
-// recordHitLocked 更新访问时间与命中计数。
+// recordHitLocked 更新内存中的访问时间与命中计数（#896）。
+//
+// 读命中不重写索引：结构变更、GC、修复或 Close 时会把累计的访问元数据随
+// 完整索引一起同步落盘。进程崩溃可能丢失最近未落盘的命中计数，但对象字节、
+// TTL、MIME/Name 与来源索引仍保持原有持久化语义。
 func (s *FileStore) recordHitLocked(entry *Entry, now time.Time) {
 	s.hits.Add(1)
 	entry.Accessed = now
@@ -913,7 +912,10 @@ func isObjectName(name string) bool {
 	return true
 }
 
-// persistLocked 原子写入索引：临时文件 + rename。
+// persistLocked 原子写入索引：临时文件 + fsync + rename。
+//
+// 只在结构变更（Put/元数据刷新/Delete/GC/惰性过期清理/修复）与 Close 时调用；
+// 读命中仅更新内存元数据，不在这里触发整表排序/序列化/fsync（#896）。
 func (s *FileStore) persistLocked() error {
 	hashes := make([]string, 0, len(s.entries))
 	for hash := range s.entries {
