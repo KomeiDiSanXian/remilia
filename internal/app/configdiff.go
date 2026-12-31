@@ -390,11 +390,22 @@ func ConfigYAMLDiff(previousRaw, nextRaw []byte) []control.ConfigChange {
 // CollectConfigSecretsFromYAML 从原始 YAML 中收集敏感字段值（含 ${ENV} 展开后的值）。
 //
 // 用于在配置校验/应用失败时对返回错误与审计日志做兜底脱敏，确保即使错误文本
-// 引用了配置值也不会泄露密钥。
+// 引用了配置值也不会泄露密钥。环境变量展开在已解析的标量节点上执行（#918），
+// 因此环境变量中的 YAML 元字符不会影响敏感值提取。
 func CollectConfigSecretsFromYAML(raw []byte) []string {
 	seen := make(map[string]struct{})
-	collectSensitiveLeafValues([]byte(os.ExpandEnv(string(raw))), seen)
 	collectSensitiveLeafValues(raw, seen)
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		// 语法错误时保留旧的尽力而为脱敏路径；正常配置走标量节点展开。
+		if len(bytes.TrimSpace(raw)) > 0 {
+			collectSensitiveLeafValues([]byte(os.ExpandEnv(string(raw))), seen)
+		}
+	} else if expandConfigEnvNode(&root) {
+		if encoded, err := yaml.Marshal(&root); err == nil {
+			collectSensitiveLeafValues(encoded, seen)
+		}
+	}
 	return sortedSecretValues(seen)
 }
 

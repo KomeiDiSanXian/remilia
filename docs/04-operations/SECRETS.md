@@ -36,8 +36,10 @@ secrets:
 
 `secret` 引用可出现在任意字符串字段（账号凭据、egress/connector 密钥、插件配置、
 `plugins.trust.keys[].public_key`、`plugins.updater.api_token`、`secrets.encryption.keys[].key` 等）。
-`${VAR}` / `$VAR` 环境变量展开仍在 YAML 解析前执行（缺失变量展开为空，保持旧语义）；
-`secret:` 引用在其后解析。`secrets.providers` 内部不支持 `secret:` 引用（避免递归解析）。
+`${VAR}` / `$VAR` 环境变量展开在 YAML 解析后仅作用于标量节点（缺失变量展开为空，保持旧
+语义；未加引号的普通标量仍按原 YAML 类型解析）。环境变量值中的 `#`、`: `、引号、反斜杠、
+换行等按字面标量字符串保留，不会截断标量或注入新键；`secret:` 引用在其后解析。
+`secrets.providers` 内部不支持 `secret:` 引用（避免递归解析）。
 
 ### 引用语法
 

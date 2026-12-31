@@ -50,13 +50,15 @@ func (o ConfigWriteOps) normalized() ConfigWriteOps {
 
 // ConfigFileStore 负责把一份原始 YAML 配置原子持久化到配置路径。
 //
-// 语义（#452）：
+// 语义（#452、#918）：
 //   - 先执行 ParseConfig（schema/未知字段/枚举等）与 Validate（插件名/ConfigSchema）；
 //     校验失败不读写磁盘；
-//   - 备份上一份配置到 <Path>.bak（0600，原子替换）；
+//   - 先把上一份配置暂存为同目录临时备份（0600），不触碰现有 <Path>.bak；
 //   - 通过同目录临时文件（fsync） + rename 替换目标文件，保留原文件权限位；
 //   - 目标替换后调用 commit 应用运行期配置；commit 失败、提交前取消或应用失败时
-//     用原内容原子回滚目标文件（原文件不存在则删除新文件）；
+//     用原内容原子回滚目标文件（原文件不存在则删除新文件），并丢弃暂存备份，
+//     已有 <Path>.bak 保持逐字节不变；此前没有备份时仍保留上一份目标配置为 .bak；
+//   - 只有目标替换且 commit 成功后才原子发布新备份到 <Path>.bak；
 //   - 错误与差异均按敏感字段脱敏，不把配置内容/密钥写入错误文本。
 //
 // 并发串行化由调用方负责（configReloader 持有 applyMu）。
@@ -211,40 +213,154 @@ func (s *ConfigFileStore) Write(
 	if err := ctx.Err(); err != nil {
 		return meta, fmt.Errorf("config write canceled: %w", err)
 	}
+
+	// #918：暂存备份与目标，提交成功前不覆盖旧 .bak；任何失败/取消都保留旧 .bak
+	// 原样（若此前没有 .bak，沿用既有契约保留上一份目标配置）。
+	var (
+		stagedBackup    string
+		backupPending   bool
+		oldBackupExists bool
+	)
 	if exists {
-		if err := writeConfigAtomic(ctx, ops, backupPath, original, 0o600, true); err != nil {
-			if isContextError(err) {
-				return meta, fmt.Errorf("config write canceled: %w", err)
+		info, statErr := ops.Stat(backupPath)
+		switch {
+		case statErr == nil:
+			if info.IsDir() {
+				return meta, control.Internalf("config write: %s",
+					RedactSecrets("write backup: backup path is a directory", secrets))
+			}
+			oldBackupExists = true
+		case !errors.Is(statErr, os.ErrNotExist):
+			return meta, control.Internalf("config write: %s",
+				RedactSecrets("write backup: stat backup: "+statErr.Error(), secrets))
+		}
+		temp, stageErr := stageConfigAtomic(ctx, ops, backupPath, original, 0o600, true)
+		if stageErr != nil {
+			if isContextError(stageErr) {
+				return meta, fmt.Errorf("config write canceled: %w", stageErr)
 			}
 			return meta, control.Internalf("config write: %s",
-				RedactSecrets("write backup: "+err.Error(), secrets))
+				RedactSecrets("write backup: "+stageErr.Error(), secrets))
 		}
+		stagedBackup = temp
+		backupPending = true
+		defer func() {
+			if backupPending && stagedBackup != "" {
+				_ = ops.Remove(stagedBackup)
+			}
+		}()
+	}
+	abortBackup := func() error {
+		if !backupPending {
+			return nil
+		}
+		backupPending = false
+		if oldBackupExists {
+			_ = ops.Remove(stagedBackup)
+			return nil
+		}
+		if err := ops.Rename(stagedBackup, backupPath); err != nil {
+			_ = ops.Remove(stagedBackup)
+			return err
+		}
+		syncConfigDir(filepath.Dir(backupPath))
+		return nil
+	}
+	backupFailureResult := func(base error, backupErr error, canceled bool) error {
+		if backupErr == nil {
+			if canceled {
+				return fmt.Errorf("config write canceled: %w", base)
+			}
+			return nil
+		}
+		backupDetail := RedactSecrets(backupErr.Error(), secrets)
+		if canceled {
+			return fmt.Errorf("config write canceled: %w; backup update failed: %s", base, backupDetail)
+		}
+		return control.Internalf("config write: %s; backup update failed: %s",
+			RedactSecrets(base.Error(), secrets), backupDetail)
 	}
 	if err := ctx.Err(); err != nil {
+		if abortErr := abortBackup(); abortErr != nil {
+			return meta, backupFailureResult(err, abortErr, true)
+		}
 		return meta, fmt.Errorf("config write canceled: %w", err)
 	}
-	if err := writeConfigAtomic(ctx, ops, path, raw, mode, true); err != nil {
+
+	stagedTarget, stageErr := stageConfigAtomic(ctx, ops, path, raw, mode, true)
+	if stageErr != nil {
+		abortErr := abortBackup()
+		if isContextError(stageErr) {
+			if abortErr != nil {
+				return meta, backupFailureResult(stageErr, abortErr, true)
+			}
+			return meta, fmt.Errorf("config write canceled: %w", stageErr)
+		}
+		detail := "replace config: " + stageErr.Error()
+		if abortErr != nil {
+			detail += "; backup update failed: " + abortErr.Error()
+		}
+		return meta, control.Internalf("config write: %s", RedactSecrets(detail, secrets))
+	}
+	targetPending := true
+	defer func() {
+		if targetPending && stagedTarget != "" {
+			_ = ops.Remove(stagedTarget)
+		}
+	}()
+	if err := ops.Rename(stagedTarget, path); err != nil {
+		abortErr := abortBackup()
 		if isContextError(err) {
+			if abortErr != nil {
+				return meta, backupFailureResult(err, abortErr, true)
+			}
 			return meta, fmt.Errorf("config write canceled: %w", err)
 		}
-		return meta, control.Internalf("config write: %s",
-			RedactSecrets("replace config: "+err.Error(), secrets))
+		detail := "replace config: " + err.Error()
+		if abortErr != nil {
+			detail += "; backup update failed: " + abortErr.Error()
+		}
+		return meta, control.Internalf("config write: %s", RedactSecrets(detail, secrets))
 	}
+	targetPending = false
+	syncConfigDir(filepath.Dir(path))
 	if err := ctx.Err(); err != nil {
-		if rbErr := rollbackConfigFile(ops, path, original, exists, mode); rbErr != nil {
+		rbErr := rollbackConfigFile(ops, path, original, exists, mode)
+		abortErr := abortBackup()
+		if rbErr != nil || abortErr != nil {
+			detail := ""
+			switch {
+			case rbErr != nil && abortErr != nil:
+				detail = "rollback failed: " + RedactSecrets(rbErr.Error(), secrets) +
+					"; backup update failed: " + RedactSecrets(abortErr.Error(), secrets)
+			case rbErr != nil:
+				detail = "rollback failed: " + RedactSecrets(rbErr.Error(), secrets)
+			default:
+				detail = "backup update failed: " + RedactSecrets(abortErr.Error(), secrets)
+			}
 			return meta, control.Internalf("config write canceled but rollback failed: %s; backup at %s",
-				RedactSecrets(rbErr.Error(), secrets), backupPath)
+				detail, backupPath)
 		}
 		return meta, fmt.Errorf("config write canceled: %w", err)
 	}
 
 	if commit != nil {
 		if commitErr := commit(previous, next, meta); commitErr != nil {
-			if rbErr := rollbackConfigFile(ops, path, original, exists, mode); rbErr != nil {
-				return meta, control.Internalf("config write rejected: %s; rollback failed: %s; backup at %s",
-					RedactSecrets(commitErr.Error(), secrets),
-					RedactSecrets(rbErr.Error(), secrets),
-					backupPath)
+			rbErr := rollbackConfigFile(ops, path, original, exists, mode)
+			abortErr := abortBackup()
+			if rbErr != nil || abortErr != nil {
+				detail := ""
+				switch {
+				case rbErr != nil && abortErr != nil:
+					detail = "rollback failed: " + RedactSecrets(rbErr.Error(), secrets) +
+						"; backup update failed: " + RedactSecrets(abortErr.Error(), secrets)
+				case rbErr != nil:
+					detail = "rollback failed: " + RedactSecrets(rbErr.Error(), secrets)
+				default:
+					detail = "rollback failed: backup update failed: " + RedactSecrets(abortErr.Error(), secrets)
+				}
+				return meta, control.Internalf("config write rejected: %s; %s; backup at %s",
+					RedactSecrets(commitErr.Error(), secrets), detail, backupPath)
 			}
 			if isContextError(commitErr) {
 				return meta, fmt.Errorf("config write canceled: %w", commitErr)
@@ -252,6 +368,15 @@ func (s *ConfigFileStore) Write(
 			return meta, control.Conflictf("config rejected: apply: %s",
 				RedactSecrets(commitErr.Error(), secrets))
 		}
+	}
+	if backupPending {
+		backupPending = false
+		if err := ops.Rename(stagedBackup, backupPath); err != nil {
+			_ = ops.Remove(stagedBackup)
+			return meta, control.Internalf("config write: %s",
+				RedactSecrets("publish backup: "+err.Error(), secrets))
+		}
+		syncConfigDir(filepath.Dir(backupPath))
 	}
 	return meta, nil
 }
@@ -462,7 +587,7 @@ func readConfigOriginal(ops ConfigWriteOps, path string) ([]byte, bool, os.FileM
 	return raw, true, mode, nil
 }
 
-func writeConfigAtomic(ctx context.Context, ops ConfigWriteOps, target string, data []byte, mode os.FileMode, ctxHook bool) error {
+func stageConfigAtomic(ctx context.Context, ops ConfigWriteOps, target string, data []byte, mode os.FileMode, ctxHook bool) (string, error) {
 	if mode == 0 {
 		mode = 0o600
 	}
@@ -470,32 +595,41 @@ func writeConfigAtomic(ctx context.Context, ops ConfigWriteOps, target string, d
 	pattern := "." + filepath.Base(target) + ".tmp-*"
 	temp, err := ops.WriteTemp(dir, pattern, data, mode)
 	if err != nil {
-		return err
+		return "", err
 	}
-	cleanup := true
+	ready := false
 	defer func() {
-		if cleanup && temp != "" {
+		if !ready && temp != "" {
 			_ = ops.Remove(temp)
 		}
 	}()
 	if ops.BeforeRename != nil {
 		if err := ops.BeforeRename(temp, target); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if ctxHook && ops.BeforeRenameCtx != nil {
 		if err := ops.BeforeRenameCtx(ctx, temp, target); err != nil {
-			return err
+			return "", err
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
 	}
-	if err := ops.Rename(temp, target); err != nil {
+	ready = true
+	return temp, nil
+}
+
+func writeConfigAtomic(ctx context.Context, ops ConfigWriteOps, target string, data []byte, mode os.FileMode, ctxHook bool) error {
+	temp, err := stageConfigAtomic(ctx, ops, target, data, mode, ctxHook)
+	if err != nil {
 		return err
 	}
-	cleanup = false
-	syncConfigDir(dir)
+	if err := ops.Rename(temp, target); err != nil {
+		_ = ops.Remove(temp)
+		return err
+	}
+	syncConfigDir(filepath.Dir(target))
 	return nil
 }
 
