@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -121,6 +122,9 @@ type busCore struct {
 	// 同 goroutine 在 handler 内使用非 invocation context 直接调用 Host
 	// 生命周期 API 的自等待（#914）。
 	activeGoroutines map[uint64]int
+	// activeStacks 按 goroutine 记录嵌套 Bus invocation 栈，用于校验 context
+	// 携带的 invocation 标记属于当前在途 handler（#914）。
+	activeStacks map[uint64][]*busInvocation
 }
 
 type busSubscription struct {
@@ -136,8 +140,9 @@ type busSubscription struct {
 type busInvocationKey struct{}
 
 type busInvocation struct {
-	sub    *busSubscription
-	parent *busInvocation
+	sub       *busSubscription
+	parent    *busInvocation
+	goroutine uint64
 }
 
 // NewBus 创建空事件总线。
@@ -148,6 +153,7 @@ func NewBus() *Bus {
 		active:           make(map[*busSubscription]int),
 		drainingOwners:   make(map[string]int),
 		activeGoroutines: make(map[uint64]int),
+		activeStacks:     make(map[uint64][]*busInvocation),
 	}}
 }
 
@@ -229,12 +235,13 @@ func (b *Bus) Publish(ctx context.Context, topic string, payload any) error {
 			errs = append(errs, err)
 			break
 		}
-		if !b.core.beginInvoke(sub, goID) {
+		inv := newBusInvocation(ctx, sub, goID)
+		if !b.core.beginInvoke(sub, goID, inv) {
 			continue
 		}
-		invokeCtx := withBusInvocation(ctx, sub)
+		invokeCtx := withBusInvocation(ctx, inv)
 		err := func() error {
-			defer b.core.finishInvoke(sub, goID)
+			defer b.core.finishInvoke(sub, goID, inv)
 			return invokeHandler(sub, invokeCtx, payload)
 		}()
 		if err != nil {
@@ -253,7 +260,7 @@ func (c *busCore) isClosed(sub *busSubscription) bool {
 // beginInvoke 在 core 锁内再次检查 closed 并登记在途 handler；退订只会在
 // 此登记之后发生的调用才被视为“已开始”，因此快照捕获后被退订的订阅不会
 // 在退订返回后开始执行 handler（#608）。
-func (c *busCore) beginInvoke(sub *busSubscription, goID uint64) bool {
+func (c *busCore) beginInvoke(sub *busSubscription, goID uint64, inv *busInvocation) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if sub.closed || c.ownerDrainingLocked(sub.owner) {
@@ -271,11 +278,15 @@ func (c *busCore) beginInvoke(sub *busSubscription, goID uint64) bool {
 			c.activeGoroutines = make(map[uint64]int)
 		}
 		c.activeGoroutines[goID]++
+		if c.activeStacks == nil {
+			c.activeStacks = make(map[uint64][]*busInvocation)
+		}
+		c.activeStacks[goID] = append(c.activeStacks[goID], inv)
 	}
 	return true
 }
 
-func (c *busCore) finishInvoke(sub *busSubscription, goID uint64) {
+func (c *busCore) finishInvoke(sub *busSubscription, goID uint64, inv *busInvocation) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if goID != 0 {
@@ -283,6 +294,20 @@ func (c *busCore) finishInvoke(sub *busSubscription, goID uint64) {
 			delete(c.activeGoroutines, goID)
 		} else {
 			c.activeGoroutines[goID] = n - 1
+		}
+		if stack := c.activeStacks[goID]; len(stack) > 0 {
+			for i, s := range slices.Backward(stack) {
+				if s != inv {
+					continue
+				}
+				stack = append(stack[:i], stack[i+1:]...)
+				break
+			}
+			if len(stack) == 0 {
+				delete(c.activeStacks, goID)
+			} else {
+				c.activeStacks[goID] = stack
+			}
 		}
 	}
 	remaining := c.active[sub] - 1
@@ -309,15 +334,20 @@ func invokeHandler(sub *busSubscription, ctx context.Context, payload any) (err 
 	return nil
 }
 
-func withBusInvocation(ctx context.Context, sub *busSubscription) context.Context {
+func newBusInvocation(ctx context.Context, sub *busSubscription, goID uint64) *busInvocation {
 	parent, _ := ctx.Value(busInvocationKey{}).(*busInvocation)
-	return context.WithValue(ctx, busInvocationKey{}, &busInvocation{sub: sub, parent: parent})
+	return &busInvocation{sub: sub, parent: parent, goroutine: goID}
+}
+
+func withBusInvocation(ctx context.Context, inv *busInvocation) context.Context {
+	return context.WithValue(ctx, busInvocationKey{}, inv)
 }
 
 func currentBusInvocation(ctx context.Context, sub *busSubscription) bool {
 	inv, _ := contextBusInvocation(ctx)
+	goID := currentGoroutineID()
 	for inv != nil {
-		if inv.sub == sub {
+		if inv.sub == sub && inv.goroutine == goID {
 			return true
 		}
 		inv = inv.parent
@@ -331,6 +361,32 @@ func contextBusInvocation(ctx context.Context) (*busInvocation, bool) {
 	}
 	inv, ok := ctx.Value(busInvocationKey{}).(*busInvocation)
 	return inv, ok
+}
+
+// invocationMarkerCurrent 报告 ctx 携带的 Bus invocation 标记是否属于当前
+// goroutine 正在执行的最内层 Bus handler（#914）。
+func (b *Bus) invocationMarkerCurrent(ctx context.Context, goID uint64) bool {
+	if b == nil || b.core == nil || ctx == nil || goID == 0 {
+		return false
+	}
+	inv, ok := contextBusInvocation(ctx)
+	if !ok || inv == nil || inv.goroutine != goID {
+		return false
+	}
+	c := b.core
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	stack := c.activeStacks[goID]
+	if len(stack) == 0 {
+		return false
+	}
+	top := stack[len(stack)-1]
+	for cur := inv; cur != nil; cur = cur.parent {
+		if cur == top {
+			return true
+		}
+	}
+	return false
 }
 
 // hasActiveGoroutine 报告指定 goroutine 是否正在本总线执行 handler（#914）。

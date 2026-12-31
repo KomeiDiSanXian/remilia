@@ -274,8 +274,10 @@ func (l *Leader) Run(ctx context.Context) error {
 			outcome := l.runRenewLoop(termCtx, ticks, getLease, setLease, termFence)
 			if outcome.lost {
 				termFence.setOwned(false)
-				l.report(fmt.Errorf("plugin: leader lease lost: %w", outcome.err))
+				// 先取消 term context 再调用可能阻塞的 OnError，确保失租后
+				// host/任务立即收到取消信号（#914 复审附注）。
 				termCancel()
+				l.report(fmt.Errorf("plugin: leader lease lost: %w", outcome.err))
 			}
 			stopTicks()
 			renewEnd <- outcome

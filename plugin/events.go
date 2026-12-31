@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -37,7 +38,7 @@ type dispatchInvocation struct {
 }
 
 func dispatchInvocationFromContext(ctx context.Context, target *dispatchInvocation) bool {
-	if ctx == nil || target == nil {
+	if ctx == nil || target == nil || target.goroutine != currentGoroutineID() {
 		return false
 	}
 	inv, _ := ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation)
@@ -58,8 +59,47 @@ func (h *Host) finishDispatchInvocation(inv *dispatchInvocation) {
 			delete(h.dispatchActive, inv.name)
 		}
 	}
+	if stack := h.dispatchStacks[inv.goroutine]; len(stack) > 0 {
+		for i, s := range slices.Backward(stack) {
+			if s != inv {
+				continue
+			}
+			stack = append(stack[:i], stack[i+1:]...)
+			break
+		}
+		if len(stack) == 0 {
+			delete(h.dispatchStacks, inv.goroutine)
+		} else {
+			h.dispatchStacks[inv.goroutine] = stack
+		}
+	}
 	close(inv.idle)
 	h.mu.Unlock()
+}
+
+// dispatchMarkerCurrent 报告 ctx 携带的 Dispatch invocation 标记是否属于
+// 当前 goroutine 正在执行的最内层 Dispatch handler（#914）。
+func (h *Host) dispatchMarkerCurrent(ctx context.Context, goID uint64) bool {
+	if h == nil || ctx == nil || goID == 0 {
+		return false
+	}
+	inv, _ := ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation)
+	if inv == nil || inv.goroutine != goID {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	stack := h.dispatchStacks[goID]
+	if len(stack) == 0 {
+		return false
+	}
+	top := stack[len(stack)-1]
+	for cur := inv; cur != nil; cur = cur.parent {
+		if cur == top {
+			return true
+		}
+	}
+	return false
 }
 
 // currentGoroutineHasDispatchInvocation 报告当前 goroutine 是否正在执行本
@@ -185,6 +225,12 @@ func (h *Host) DispatchEvent(ctx context.Context, ev event.Event, emitter effect
 			h.dispatchActive[name] = active
 		}
 		active[inv] = struct{}{}
+		if inv.goroutine != 0 {
+			if h.dispatchStacks == nil {
+				h.dispatchStacks = make(map[uint64][]*dispatchInvocation)
+			}
+			h.dispatchStacks[inv.goroutine] = append(h.dispatchStacks[inv.goroutine], inv)
+		}
 		h.mu.Unlock()
 
 		callCtx := context.WithValue(ctx, dispatchInvocationKey{}, inv)

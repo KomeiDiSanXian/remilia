@@ -2357,6 +2357,283 @@ func (c *issue914HostLifecycleCaller) HandlePluginEvent(context.Context, event.E
 	return c.host.DisablePlugin(context.Background(), c.name)
 }
 
+type issue914CallbackCaller struct {
+	call func(context.Context) error
+}
+
+func (c *issue914CallbackCaller) HandlePluginEvent(ctx context.Context, _ event.Event, _ effect.Emitter) error {
+	return c.call(ctx)
+}
+
+type issue914CallbackTarget struct {
+	pctx *Context
+	name string
+}
+
+func (t *issue914CallbackTarget) HandlePluginEvent(_ context.Context, ev event.Event, _ effect.Emitter) error {
+	if ev.ID != "target" {
+		return nil
+	}
+	return t.pctx.DisablePlugin(t.name)
+}
+
+// TestContextCallbacksDoNotRetainCallerInvocationMarkers914 覆盖复审发现 1：
+// 从 Bus/Dispatch handler 发起 Reload/Enable 时，传递给新 Hook/Context 回调的
+// callbackCtx 必须剥离旧调用方的内部 invocation 标记；否则插件自身 handler
+// 后续调用 pctx.DisablePlugin 会绕过重入守卫并等待自己的 handler 死锁。
+func TestContextCallbacksDoNotRetainCallerInvocationMarkers914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		for _, op := range []string{"reload", "enable"} {
+			t.Run(kind+"/"+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					bus := NewBus()
+					reg := NewRegistry()
+					var h *Host
+					var leakedMarker atomic.Bool
+					targetSetup := func(pctx *Context) (any, error) {
+						if _, ok := contextBusInvocation(pctx.Ctx); ok {
+							leakedMarker.Store(true)
+						}
+						if _, ok := pctx.Ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation); ok {
+							leakedMarker.Store(true)
+						}
+						if kind == "bus" {
+							pctx.Bus.Subscribe("target.event", func(context.Context, any) error {
+								return pctx.DisablePlugin("targetp914")
+							})
+							return &issue914CallbackTarget{pctx: pctx, name: "targetp914"}, nil
+						}
+						return &issue914CallbackTarget{pctx: pctx, name: "targetp914"}, nil
+					}
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("targetp914", ScopeAccount),
+							Setup:    targetSetup,
+						}
+					}); err != nil {
+						t.Fatalf("Register target: %v", err)
+					}
+					callerSetup := func(pctx *Context) (any, error) {
+						call := func(ctx context.Context) error {
+							if op == "reload" {
+								return h.ReloadPlugin(ctx, "targetp914")
+							}
+							return h.EnablePlugin(ctx, "targetp914")
+						}
+						if kind == "bus" {
+							pctx.Bus.Subscribe("caller.event", func(ctx context.Context, _ any) error {
+								return call(ctx)
+							})
+							return &issue914CallbackCaller{call: call}, nil
+						}
+						return &issue914CallbackCaller{call: call}, nil
+					}
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("callerp914", ScopeAccount),
+							Setup:    callerSetup,
+						}
+					}); err != nil {
+						t.Fatalf("Register caller: %v", err)
+					}
+					account := identityForTest()
+					cfg := HostConfig{
+						Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+					}
+					if op == "enable" {
+						cfg.Disabled = map[string]bool{"targetp914": true}
+					}
+					var err error
+					h, err = NewHost(cfg)
+					if err != nil {
+						t.Fatalf("NewHost: %v", err)
+					}
+					t.Cleanup(func() { _ = h.Stop(context.Background()) })
+					if err := h.Start(context.Background()); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+					if op == "reload" {
+						if _, ok := h.Get("targetp914"); !ok {
+							t.Fatal("target plugin not started for reload case")
+						}
+					} else if h.Loaded("targetp914") {
+						t.Fatal("target plugin loaded before enable case")
+					}
+
+					if kind == "bus" {
+						if err := bus.Publish(context.Background(), "caller.event", nil); err != nil {
+							t.Fatalf("caller trigger error: %v", err)
+						}
+					} else {
+						if err := h.DispatchEvent(context.Background(), event.Event{ID: "caller"}, issue914Emitter{}); err != nil {
+							t.Fatalf("caller dispatch error: %v", err)
+						}
+					}
+					if leakedMarker.Load() {
+						t.Fatal("internal Bus/Dispatch invocation marker leaked into new Hook/Callback context")
+					}
+					if _, ok := h.Get("targetp914"); !ok {
+						t.Fatalf("target plugin missing after %s", op)
+					}
+
+					done := make(chan error, 1)
+					if kind == "bus" {
+						go func() { done <- bus.Publish(context.Background(), "target.event", nil) }()
+					} else {
+						go func() {
+							done <- h.DispatchEvent(context.Background(), event.Event{ID: "target"}, issue914Emitter{})
+						}()
+					}
+					select {
+					case err := <-done:
+						if !errors.Is(err, ErrLifecycleReentrant) {
+							t.Fatalf("same-goroutine callback from %s handler error = %v, want ErrLifecycleReentrant", kind, err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("same-goroutine callback from %s handler deadlocked", kind)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestInPlaceReloadReplacementRetiresOldBusEpochSubscriptions914 覆盖复审
+// 发现 2：原位 Reload 返回不同实例并关闭旧实例时，必须关闭旧 epoch 的 Bus
+// 订阅，旧事件不得再投递到已关闭实例；新 epoch（Reload hook）订阅仍可用。
+// 同实例幂等重载继续保留旧订阅。
+func TestInPlaceReloadReplacementRetiresOldBusEpochSubscriptions914(t *testing.T) {
+	t.Run("replacement retires old epoch keeps new", func(t *testing.T) {
+		bus := NewBus()
+		reg := NewRegistry()
+		oldInst := newIssue914Receiver()
+		newInst := newIssue914Receiver()
+		var oldPctx *Context
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("retirep914", ScopeNode),
+				Setup: func(pctx *Context) (any, error) {
+					oldPctx = pctx
+					pctx.Bus.Subscribe("oldsub.event", func(context.Context, any) error {
+						return oldInst.HandlePluginEvent(context.Background(), event.Event{ID: "old"}, issue914Emitter{})
+					})
+					return oldInst, nil
+				},
+				Reload: func(prev any, pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("newsub.event", func(context.Context, any) error {
+						return newInst.HandlePluginEvent(context.Background(), event.Event{ID: "new"}, issue914Emitter{})
+					})
+					return newInst, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		h, err := NewHost(HostConfig{Scope: ScopeNode, Registry: reg, Bus: bus})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := bus.Publish(context.Background(), "oldsub.event", nil); err != nil {
+			t.Fatalf("initial old publish: %v", err)
+		}
+		if oldInst.calls.Load() != 1 {
+			t.Fatalf("old calls before reload = %d, want 1", oldInst.calls.Load())
+		}
+		if err := h.ReloadPlugin(context.Background(), "retirep914"); err != nil {
+			t.Fatalf("ReloadPlugin: %v", err)
+		}
+		if got, ok := h.Get("retirep914"); !ok || got != newInst {
+			t.Fatalf("instance after reload = %v/%v, want newInst", got, ok)
+		}
+		if !oldInst.closed.Load() || oldInst.closeCalls.Load() != 1 {
+			t.Fatalf("old instance close = %v/%d, want closed/1", oldInst.closed.Load(), oldInst.closeCalls.Load())
+		}
+		if newInst.closeCalls.Load() != 0 {
+			t.Fatalf("new instance closed: %d", newInst.closeCalls.Load())
+		}
+		if err := bus.Publish(context.Background(), "oldsub.event", nil); err != nil {
+			t.Fatalf("post-reload old publish: %v", err)
+		}
+		if oldInst.calls.Load() != 1 {
+			t.Fatalf("old subscription delivered after replacement close: calls=%d, want 1", oldInst.calls.Load())
+		}
+		if oldInst.sawClosed.Load() {
+			t.Fatal("old handler invoked on closed old instance")
+		}
+		if err := bus.Publish(context.Background(), "newsub.event", nil); err != nil {
+			t.Fatalf("post-reload new publish: %v", err)
+		}
+		if newInst.calls.Load() != 1 {
+			t.Fatalf("new-epoch subscription calls = %d, want 1", newInst.calls.Load())
+		}
+		// 旧 epoch 封闭后迟到订阅不得复活，也不应投递。
+		if oldPctx != nil {
+			oldPctx.Bus.Subscribe("lateold.event", func(context.Context, any) error {
+				oldInst.calls.Add(1)
+				return nil
+			})
+			if err := bus.Publish(context.Background(), "lateold.event", nil); err != nil {
+				t.Fatalf("late old publish: %v", err)
+			}
+			if oldInst.calls.Load() != 1 {
+				t.Fatalf("late old-epoch subscription was delivered: calls=%d", oldInst.calls.Load())
+			}
+		}
+	})
+
+	t.Run("same instance retains old epoch subscriptions", func(t *testing.T) {
+		bus := NewBus()
+		reg := NewRegistry()
+		inst := newIssue914Receiver()
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("keepsubp914", ScopeNode),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("keep.event", func(context.Context, any) error {
+						return inst.HandlePluginEvent(context.Background(), event.Event{ID: "keep"}, issue914Emitter{})
+					})
+					return inst, nil
+				},
+				Reload: func(prev any, pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("newkeep.event", func(context.Context, any) error {
+						return inst.HandlePluginEvent(context.Background(), event.Event{ID: "newkeep"}, issue914Emitter{})
+					})
+					return prev, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		h, err := NewHost(HostConfig{Scope: ScopeNode, Registry: reg, Bus: bus})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := h.ReloadPlugin(context.Background(), "keepsubp914"); err != nil {
+			t.Fatalf("same-instance ReloadPlugin: %v", err)
+		}
+		if inst.closeCalls.Load() != 0 {
+			t.Fatalf("same-instance reload closed instance: %d", inst.closeCalls.Load())
+		}
+		if err := bus.Publish(context.Background(), "keep.event", nil); err != nil {
+			t.Fatalf("keep publish: %v", err)
+		}
+		if err := bus.Publish(context.Background(), "newkeep.event", nil); err != nil {
+			t.Fatalf("newkeep publish: %v", err)
+		}
+		if inst.calls.Load() != 2 {
+			t.Fatalf("same-instance reload subscription calls = %d, want 2", inst.calls.Load())
+		}
+	})
+}
+
 // issue914Leases 是可控时钟的内存租约实现，用于确定性验证 Leader 续约时序。
 type issue914Leases struct {
 	mu        sync.Mutex

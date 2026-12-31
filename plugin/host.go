@@ -36,6 +36,19 @@ import (
 //pluginlint:allow: ErrLifecycleReentrant is an immutable sentinel error.
 var ErrLifecycleReentrant = errors.New("plugin: reentrant lifecycle operation")
 
+// strippedInvocationMarker 用于覆盖/移除传给插件 Hook/Context 回调的
+// 内部 Bus/Dispatch invocation ctx 标记，同时保留所有用户 context 值（#914）。
+type strippedInvocationMarker struct{}
+
+func stripInvocationMarkers(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, busInvocationKey{}, strippedInvocationMarker{})
+	ctx = context.WithValue(ctx, dispatchInvocationKey{}, strippedInvocationMarker{})
+	return ctx
+}
+
 // currentGoroutineID 返回当前 goroutine 的运行时标识，用于在生命周期钩子
 // 直接调用 Host 生命周期 API（包括传入新 context.Background()）时识别
 // 同 goroutine 自等待，同时不误伤并发的外部生命周期调用（#914）。
@@ -82,17 +95,18 @@ func (h *Host) checkLifecycleContextReentrant(ctx context.Context) error {
 	if h == nil {
 		return nil
 	}
+	goID := currentGoroutineID()
 	if h.hookActiveOnCurrentGoroutine() {
 		return fmt.Errorf("%w: lifecycle call from active plugin hook", ErrLifecycleReentrant)
 	}
-	if h.bus != nil && h.bus.hasActiveGoroutine(currentGoroutineID()) {
-		if _, ok := contextBusInvocation(ctx); !ok {
-			return fmt.Errorf("%w: lifecycle call from active Bus handler with non-invocation context", ErrLifecycleReentrant)
+	if h.bus != nil && h.bus.hasActiveGoroutine(goID) {
+		if !h.bus.invocationMarkerCurrent(ctx, goID) {
+			return fmt.Errorf("%w: lifecycle call from active Bus handler without current invocation context", ErrLifecycleReentrant)
 		}
 	}
 	if h.currentGoroutineHasDispatchInvocation() {
-		if _, ok := ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation); !ok {
-			return fmt.Errorf("%w: lifecycle call from active Dispatch handler with non-invocation context", ErrLifecycleReentrant)
+		if !h.dispatchMarkerCurrent(ctx, goID) {
+			return fmt.Errorf("%w: lifecycle call from active Dispatch handler without current invocation context", ErrLifecycleReentrant)
 		}
 	}
 	return nil
@@ -351,6 +365,9 @@ type Host struct {
 	// 必须等待其排空（#914）。dispatchQuiescing 标记正在排空/拆除的插件名。
 	dispatchActive    map[string]map[*dispatchInvocation]struct{}
 	dispatchQuiescing map[string]bool
+	// dispatchStacks 按 goroutine 记录嵌套 DispatchEvent invocation 栈，用于
+	// 校验调用方 context 标记确实属于当前在途 invocation（#914）。
+	dispatchStacks map[uint64][]*dispatchInvocation
 
 	// extensions/extSessions 保存插件扩展注册表与当前生命周期会话（#426）；
 	// 会话按 opMu 串行发布/关闭，健康上报按会话锁 + 注册表锁更新。
@@ -434,6 +451,7 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 		busEpochs:         make(map[string][]uint64),
 		dispatchActive:    make(map[string]map[*dispatchInvocation]struct{}),
 		dispatchQuiescing: make(map[string]bool),
+		dispatchStacks:    make(map[uint64][]*dispatchInvocation),
 		extensions:        extensions,
 		extSessions:       make(map[string]*extensionSession),
 		aiTools:           aiTools,
@@ -515,6 +533,34 @@ func (h *Host) closeBusEpoch(name string, epoch uint64) {
 		return
 	}
 	h.bus.closeOwnerEpoch(name, epoch)
+}
+
+// retireBusEpochsExcept 在替换实例成功后关闭旧实例遗留的 Bus 代次订阅，
+// 仅保留本次原位重载尝试的 epoch（#914）。同实例幂等重载不调用，以保留订阅。
+func (h *Host) retireBusEpochsExcept(name string, keep uint64) {
+	if h == nil || name == "" {
+		return
+	}
+	h.mu.Lock()
+	epochs := append([]uint64(nil), h.busEpochs[name]...)
+	kept := make([]uint64, 0, 1)
+	for _, epoch := range epochs {
+		if epoch == keep {
+			kept = append(kept, epoch)
+		}
+	}
+	if len(kept) == 0 {
+		delete(h.busEpochs, name)
+	} else {
+		h.busEpochs[name] = kept
+	}
+	h.mu.Unlock()
+	for _, epoch := range epochs {
+		if epoch == keep {
+			continue
+		}
+		h.closeBusEpoch(name, epoch)
+	}
 }
 
 // pluginDrainError 表示拆除前的事件处理器排空失败；调用方据此中止拆除并
@@ -1349,6 +1395,7 @@ func (h *Host) reset() {
 	h.generation = 0
 	h.dispatchActive = make(map[string]map[*dispatchInvocation]struct{})
 	h.dispatchQuiescing = make(map[string]bool)
+	h.dispatchStacks = make(map[uint64][]*dispatchInvocation)
 	// 保留 deps：Stop 后 DependencyStatus 仍把最近一次注入的依赖报告为
 	// present=false / stale=true；下一次 Prepare 成功开始时再重置。
 }
@@ -1715,6 +1762,9 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	// 剥离调用方（可能来自 Bus/Dispatch handler）的内部 invocation 标记，
+	// 避免迟到标记进入 Hook/Callback 后绕过重入校验或误跳过排空等待（#914）。
+	baseCtx = stripInvocationMarkers(baseCtx)
 	// 回调在生命周期钩子结束后仍可能被插件（如命令处理器）长期持有使用：
 	// 保留父 context 的值，但剥离钩子超时/取消，避免 Setup 返回后回调永久
 	// 被已取消的超时 context 拒绝（#914）。
@@ -2356,9 +2406,12 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		h.bumpRevisionLocked(name)
 	}
 	h.mu.Unlock()
-	// #913：新实例提交成功后按优雅关闭语义回收被替换的旧实例；返回同一
-	// 实例的幂等重载不会关闭。关闭错误只记录告警，不回滚已生效的新实例。
+	// #913/#914：新实例提交成功后按优雅关闭语义回收被替换的旧实例，并先关闭
+	// 旧实例遗留的 Bus 代次订阅，避免旧 handler 在 closed 实例上继续收到事件；
+	// 仅保留本次重载尝试的 epoch（新实例在 Reload hook 中注册的订阅）。
+	// 返回同一实例的幂等重载不关闭实例也不回收旧订阅。
 	if changed {
+		h.retireBusEpochsExcept(name, busEpoch)
 		if err := closePluginInstance(prev, true); err != nil && h.cfg.Logger != nil {
 			h.cfg.Logger.Warn("plugin: close replaced instance failed", "plugin", name, "error", err)
 		}
