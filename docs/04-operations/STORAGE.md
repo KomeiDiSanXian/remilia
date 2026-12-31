@@ -29,8 +29,11 @@ remilia storage inspect --config config.v2.yaml --account default/onebot/10001 -
 | `--offline` / `--lease-protected` | auto | 仅 `--repair` 使用；一致性保护模式（互斥） |
 | `--audit-path` | `admin.audit_path` 或 `data/admin-audit.jsonl` | 修复变更/失败审计日志路径 |
 
-检查严格只读：不打开写句柄、不创建目录/临时文件/审计文件、不截断/压缩/重写日志；
-`inspect` 前后所有文件内容哈希保持不变（SQLite 以 `mode=ro&immutable=1` 只读打开）。
+检查严格只读：不写源存储文件、不在源目录创建目录/`-wal`/`-shm`/临时文件、不截断/压缩/重写日志；
+`inspect` 前后源目录所有文件内容哈希保持不变。SQLite bucket 会把主库与当前存在的 `-wal` 复制到系统临时目录，
+在临时快照副本上执行只读检查（临时目录在检查结束后清理），因此能读取 live writer 尚未 checkpoint 的 WAL 数据，
+同时不触碰源库及其 `-wal`/`-shm`；若持续并发写入导致快照无法稳定，则返回明确的 `busy` 错误，
+而不是误报空库或缺少 schema。
 输出**不包含状态/事件/效果的原始值或密钥材料**，仅包含计数、偏移/状态、路径与脱敏错误。
 
 每个账号报告以下 bucket（JSON 固定字段；`status` 取 `healthy` / `warning` / `error` /
@@ -77,8 +80,10 @@ remilia storage inspect --config config.v2.yaml --account default/onebot/10001 -
 | `2` | 用法/参数错误 |
 
 运行中的账号出现尾部 `truncated` 属于正常追加窗口，只报 warning；只有停机后确认才应修复。
-SQLite 以 immutable 快照读取主库文件（不读取未 checkpoint 的 WAL，也不创建 `-wal/-shm`），
-请按维护窗口/快照语义理解；WAL/outbox/filestore 在活跃追加期间读取的是某一时刻的只读快照。
+SQLite 检查通过临时目录快照读取主库与 live `-wal`（包含尚未 checkpoint 的已提交 WAL 数据与 schema）；
+复制期间检测源文件大小/mtime 变化并在不稳定时重试，持续变化则返回明确的 `busy` 错误。
+该过程不会在源目录创建或修改数据库、`-wal` 或 `-shm` 文件，临时副本在检查结束后清理。
+请按某一时刻的一致性快照理解结果；WAL/outbox/filestore 在活跃追加期间读取的是某一时刻的只读快照。
 
 ## 2. JSON 报告
 

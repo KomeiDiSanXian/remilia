@@ -37,6 +37,9 @@ type Store struct {
 	db *sql.DB
 	// now 用于 TTL 计算；生产固定为 time.Now，测试可在包内注入确定性时钟。
 	now func() time.Time
+	// beforeExpiryCleanup 仅测试使用：Get 读取到过期行后、执行清理前调用；
+	// 生产保持 nil，用于确定性复现读取与清理之间的并发写入交错（#887）。
+	beforeExpiryCleanup func()
 }
 
 // Open 打开/创建状态库。
@@ -112,7 +115,17 @@ func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) 
 		return nil, err
 	}
 	if expired(expiresAt, s.now()) {
-		_, _ = s.db.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key)
+		if s.beforeExpiryCleanup != nil {
+			s.beforeExpiryCleanup()
+		}
+		// 修复 #887：只删除本次读到的过期行。并发 Put 可能已写入新值/新 TTL，
+		// 无条件按 key 删除会误删新值；条件删除失败（busy/locked/canceled）必须上抛。
+		if _, err := s.db.ExecContext(ctx, `
+DELETE FROM state
+WHERE namespace = ? AND key = ? AND expires_at = ? AND value = ?`,
+			namespace, key, expiresAt, state.CloneValue(value)); err != nil {
+			return nil, err
+		}
 		return nil, state.ErrNotFound
 	}
 	// value 列是 BLOB NOT NULL；空 blob 统一读成非 nil 空切片，Put(nil) 与 Put([]byte{}) 结果一致。
@@ -180,10 +193,16 @@ func (s *Store) cas(ctx context.Context, namespace, key string, old, new []byte,
 		return false, err
 	}
 	if ok && expired(expiresAt, s.now()) {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE namespace = ? AND key = ?", namespace, key); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM state
+WHERE namespace = ? AND key = ? AND expires_at = ? AND value = ?`,
+			namespace, key, expiresAt, state.CloneValue(value)); err != nil {
 			return false, err
 		}
 		ok = false
+		// 过期行已清理；未指定新 TTL 时新写入的值必须按无过期（expires_at=0）处理，
+		// 不能沿用刚删除的过期时间戳。
+		expiresAt = 0
 	}
 	if old == nil {
 		if ok {
