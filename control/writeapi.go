@@ -553,11 +553,20 @@ func (s *Server) applyReplayHeaders(header http.Header, saved map[string]string)
 	}
 }
 
+// fingerprintDomainV2 是当前指纹预映像的域分隔前缀（#919）。
+//
+// 旧版指纹预映像以 HTTP 方法 token 开头（base + ContentLength + "\x00" + body）；
+// 当前指纹以首字节 0x00 的域前缀开头，因此当前 body 无法构造出旧版预映像，反之亦然。
+// 若去掉该前缀，body C = strconv.Itoa(len(B)) + "\x00" + B 会使 current(C) 与 legacy(B)
+// 完全相同，导致不同请求体错误重放（review #946）。
+const fingerprintDomainV2 = "\x00v2\x00"
+
 // requestFingerprints 保存当前指纹与旧版本（包含 ContentLength）指纹候选。
 //
 // 旧版本记录在升级后 24h TTL 内仍可能存在于持久化文件；对同一方法/路径/查询/
 // If-Match/请求体，兼容匹配旧帧指纹（含原始 Content-Length 或 chunked=-1），
-// 避免升级后重试被误判为 idempotency_conflict（#919）。
+// 避免升级后重试被误判为 idempotency_conflict（#919）。旧候选保持未加前缀的
+// 旧格式，当前指纹加版本域前缀，二者预映像不会再碰撞。
 type requestFingerprints struct {
 	current string
 	legacy  []string
@@ -607,7 +616,7 @@ func requestFingerprintsFor(r *http.Request) (requestFingerprints, error) {
 	base.WriteString(r.Header.Get(HeaderIfMatch))
 	base.WriteByte(0)
 
-	current := base.String() + string(body)
+	current := fingerprintDomainV2 + base.String() + string(body)
 	legacy := make([]string, 0, 2)
 	seen := make(map[string]struct{}, 2)
 	for _, contentLength := range []int64{r.ContentLength, int64(len(body)), -1} {

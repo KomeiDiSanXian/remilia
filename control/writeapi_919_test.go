@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,6 +62,15 @@ func assertNoSecretForms(t *testing.T, label string, raw []byte, secrets ...stri
 			}
 		}
 	}
+}
+
+// legacyRequestFingerprint 按旧版本未加域前缀、包含 ContentLength 的预映像计算指纹，
+// 用于构造升级前持久化记录夹具（#919）。
+func legacyRequestFingerprint(t *testing.T, r *http.Request, body []byte, contentLength int64) string {
+	t.Helper()
+	return hashString(r.Method + "\x00" + r.URL.EscapedPath() + "\x00" +
+		r.URL.Query().Encode() + "\x00" + r.Header.Get(HeaderIfMatch) + "\x00" +
+		strconv.FormatInt(contentLength, 10) + "\x00" + string(body))
 }
 
 // TestIdempotencyRecordPersistsRedactedResponseAndReplaysAfterRestart919 覆盖：
@@ -247,6 +257,274 @@ func TestIdempotencyLegacyRecordReplayScrubsSecret919(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatalf("legacy replay invoked callback %d times", calls.Load())
 	}
+}
+
+// TestIdempotencyFingerprintDomainSeparationAndLegacyFixtures919 覆盖审查 #946：
+// 当前指纹必须有版本域前缀，避免 current(len(B)+"\x00"+B)==legacy(B) 的不同请求体
+// 碰撞重放；旧版非空 Content-Length 与 chunked(-1) 记录仍须匹配重放。
+func TestIdempotencyFingerprintDomainSeparationAndLegacyFixtures919(t *testing.T) {
+	const target = "/api/v1/plugins/ping/reload?account=default/onebot/10001"
+	const bodyB = `{"action":"reload","n":1}`
+	bodyC := strconv.Itoa(len(bodyB)) + "\x00" + bodyB
+
+	reqB := httptest.NewRequest(http.MethodPost, target, strings.NewReader(bodyB))
+	reqC := httptest.NewRequest(http.MethodPost, target, strings.NewReader(bodyC))
+	fpB, err := requestFingerprintsFor(reqB)
+	if err != nil {
+		t.Fatalf("fingerprints B: %v", err)
+	}
+	fpC, err := requestFingerprintsFor(reqC)
+	if err != nil {
+		t.Fatalf("fingerprints C: %v", err)
+	}
+	legacyB := legacyRequestFingerprint(t, reqB, []byte(bodyB), int64(len(bodyB)))
+	legacyChunkedB := legacyRequestFingerprint(t, reqB, []byte(bodyB), -1)
+	if fpB.current == legacyB || fpC.current == legacyB {
+		t.Fatal("current fingerprint must be domain-separated from legacy ContentLength preimage")
+	}
+	if fpB.matches(fpC.current) {
+		t.Fatal("request body B must not match new-format record for crafted body len(B)+NUL+B")
+	}
+	if fpC.matches(fpB.current) {
+		t.Fatal("crafted body len(B)+NUL+B must not match new-format record for body B")
+	}
+	if !fpB.matches(legacyB) {
+		t.Fatal("legacy ContentLength fingerprint for body B must still match body B")
+	}
+	if !fpB.matches(legacyChunkedB) {
+		t.Fatal("legacy chunked(-1) fingerprint for body B must still match body B")
+	}
+	if fpC.matches(legacyB) {
+		t.Fatal("crafted length-prefixed body must not match legacy record for body B")
+	}
+	prefixedReq := httptest.NewRequest(http.MethodPost, target, strings.NewReader(fingerprintDomainV2+bodyB))
+	fpPrefixed, err := requestFingerprintsFor(prefixedReq)
+	if err != nil {
+		t.Fatalf("fingerprints prefixed: %v", err)
+	}
+	if fpPrefixed.matches(legacyB) || fpB.matches(fpPrefixed.current) {
+		t.Fatal("crafted domain-prefixed body must not match legacy/new records")
+	}
+
+	// HTTP 集成：先存入新格式的 crafted body C 记录，同 key 换 body B 必须 409。
+	t.Run("new record does not replay for colliding body", func(t *testing.T) {
+		var calls atomic.Int32
+		cfg := writeTestConfig()
+		cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
+			calls.Add(1)
+			return PluginState{Name: "ping", Enabled: true, Loaded: true}, nil
+		}
+		_, base := startServer(t, cfg)
+		endpoint := base + target
+		headers := map[string]string{HeaderIdempotencyKey: "collision-key-919"}
+		first := do(t, requestSpec{Method: http.MethodPost, URL: endpoint, Body: bodyC, Headers: headers})
+		if first.Status != http.StatusOK || first.Header.Get(HeaderIdempotent) != "" {
+			t.Fatalf("crafted body first = %d headers=%v %s", first.Status, first.Header, first.Body)
+		}
+		conflict := do(t, requestSpec{Method: http.MethodPost, URL: endpoint, Body: bodyB, Headers: headers})
+		if conflict.Status != http.StatusConflict || conflict.Header.Get(HeaderIdempotent) != "" ||
+			decodeError(t, conflict.Body).Code != "idempotency_conflict" {
+			t.Fatalf("colliding body = %d headers=%v %s, want 409 conflict", conflict.Status, conflict.Header, conflict.Body)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("callback calls = %d, want 1", calls.Load())
+		}
+	})
+
+	// 旧记录夹具：非空 Content-Length 与 chunked(-1) 以及跨分帧重试均仍可重放。
+	const storedBody = `{"ok":true}`
+	for _, tc := range []struct {
+		name           string
+		recordCL       int64
+		requestChunked bool
+	}{
+		{"legacy non-empty content-length record", int64(len(bodyB)), false},
+		{"legacy chunked -1 record", -1, true},
+		{"legacy content-length record with chunked retry", int64(len(bodyB)), true},
+		{"legacy chunked record with content-length retry", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
+			store := newMemoryIdempotencyStore(time.Hour, func() time.Time { return now })
+			reqTemplate := httptest.NewRequest(http.MethodPost, target, strings.NewReader(bodyB))
+			legacyFP := legacyRequestFingerprint(t, reqTemplate, []byte(bodyB), tc.recordCL)
+			const key = "legacy-fixture-919"
+			if err := store.Put(IdempotencyRecord{
+				Key: key, RequestHash: legacyFP, Status: http.StatusOK,
+				Body: storedBody, BodyHash: hashString(storedBody), CreatedAt: now,
+			}); err != nil {
+				t.Fatalf("Put legacy fixture: %v", err)
+			}
+			var calls atomic.Int32
+			cfg := writeTestConfig()
+			cfg.Idempotency = store
+			cfg.Plugins = func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error) {
+				calls.Add(1)
+				return PluginState{Name: "ping", Enabled: true, Loaded: true}, nil
+			}
+			_, base := startServer(t, cfg)
+			got := doFramedRequestWithKey(t, http.MethodPost, base+target, bodyB, key, tc.requestChunked)
+			if got.err != nil {
+				t.Fatalf("legacy fixture request: %v", got.err)
+			}
+			if got.status != http.StatusOK || got.header.Get(HeaderIdempotent) != "true" ||
+				string(got.body) != storedBody {
+				t.Fatalf("legacy fixture replay = %d headers=%v body=%s", got.status, got.header, got.body)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("legacy fixture invoked callback %d times", calls.Load())
+			}
+		})
+	}
+}
+
+// TestIdempotencyReplayHeadersAreScrubbed919 覆盖 ETag/Location/Retry-After 含
+// 原文和 JSON 转义形式秘密时，在线响应、持久化记录/文件、重启重放与旧记录重放
+// 响应头均必须脱敏（移除任一环节的头脱敏都会失败）。
+func TestIdempotencyReplayHeadersAreScrubbed919(t *testing.T) {
+	const (
+		etagSecret     = "ETAG\"SECRET\\919"
+		locationSecret = "LOC\"SECRET\\919"
+		retrySecret    = "RETRY\"SECRET\\919"
+	)
+	secrets := []string{etagSecret, locationSecret, retrySecret}
+	headerValues := map[string]string{
+		"ETag":        `"` + etagSecret + `|` + secretJSONForms(etagSecret)[1] + `"`,
+		"Location":    "/next?token=" + locationSecret + "&json=" + secretJSONForms(locationSecret)[1],
+		"Retry-After": "5;secret=" + retrySecret + ";json=" + secretJSONForms(retrySecret)[1],
+	}
+	storePath := filepath.Join(t.TempDir(), "idempotency.json")
+	store, err := OpenFileIdempotencyStore(storePath, time.Hour)
+	if err != nil {
+		t.Fatalf("OpenFileIdempotencyStore: %v", err)
+	}
+	var calls atomic.Int32
+	makeConfig := func(store IdempotencyStore) Config {
+		cfg := writeTestConfig()
+		cfg.Idempotency = store
+		cfg.Secrets = append([]string(nil), secrets...)
+		return cfg
+	}
+	actor := Actor{Name: "owner", Role: RoleOwner, Source: "token"}
+	const key = "header-secret-key-919"
+	newRequest := func(key string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/tests/headers", strings.NewReader("payload"))
+		req = req.WithContext(WithActor(req.Context(), actor))
+		req.Header.Set(HeaderIdempotencyKey, key)
+		return req
+	}
+	makeMutation := func(w http.ResponseWriter) mutation {
+		return mutation{
+			Action: "test.headers", Target: "headers", Required: RoleOperator,
+			Run: func(context.Context, *http.Request, Actor, string) (int, any, error) {
+				calls.Add(1)
+				for name, value := range headerValues {
+					w.Header().Set(name, value)
+				}
+				return http.StatusOK, map[string]string{"ok": "true"}, nil
+			},
+		}
+	}
+	checkHeaders := func(t *testing.T, label string, header http.Header) {
+		t.Helper()
+		for _, name := range []string{"ETag", "Location", "Retry-After"} {
+			values := header.Values(name)
+			if len(values) == 0 {
+				t.Fatalf("%s missing header %s: %v", label, name, header)
+			}
+			joined := strings.Join(values, ", ")
+			assertNoSecretForms(t, label+" "+name, []byte(joined), secrets...)
+			if !strings.Contains(joined, redactedValue) {
+				t.Fatalf("%s header %s missing redaction marker: %q", label, name, joined)
+			}
+		}
+	}
+
+	server, err := New(makeConfig(store))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	firstRec := httptest.NewRecorder()
+	server.handleMutation(firstRec, newRequest(key), makeMutation(firstRec))
+	if firstRec.Code != http.StatusOK || firstRec.Header().Get(HeaderIdempotent) != "" {
+		t.Fatalf("first = %d headers=%v %s", firstRec.Code, firstRec.Header(), firstRec.Body.String())
+	}
+	checkHeaders(t, "online headers", firstRec.Header())
+
+	record, ok := store.Get(key)
+	if !ok {
+		t.Fatal("header record missing")
+	}
+	for _, name := range []string{"ETag", "Location", "Retry-After"} {
+		if _, ok := record.Headers[name]; !ok {
+			t.Fatalf("persisted headers missing %s: %v", name, record.Headers)
+		}
+	}
+	for name, value := range record.Headers {
+		assertNoSecretForms(t, "persisted header "+name, []byte(value), secrets...)
+		if !strings.Contains(value, redactedValue) {
+			t.Fatalf("persisted header %s missing redaction marker: %q", name, value)
+		}
+	}
+	assertNoSecretForms(t, "idempotency file headers", mustReadFile(t, storePath), secrets...)
+
+	// 重启后从文件记录恢复响应头，仍须无秘密且与首次响应一致。
+	store2, err := OpenFileIdempotencyStore(storePath, time.Hour)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	server2, err := New(makeConfig(store2))
+	if err != nil {
+		t.Fatalf("New restarted: %v", err)
+	}
+	replayRec := httptest.NewRecorder()
+	server2.handleMutation(replayRec, newRequest(key), makeMutation(replayRec))
+	if replayRec.Code != http.StatusOK || replayRec.Header().Get(HeaderIdempotent) != "true" {
+		t.Fatalf("replay = %d headers=%v %s", replayRec.Code, replayRec.Header(), replayRec.Body.String())
+	}
+	checkHeaders(t, "replayed headers", replayRec.Header())
+	for _, name := range []string{"ETag", "Location", "Retry-After"} {
+		if replayRec.Header().Get(name) != firstRec.Header().Get(name) {
+			t.Fatalf("replayed header %s = %q, want %q", name, replayRec.Header().Get(name), firstRec.Header().Get(name))
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("callback calls = %d, want 1", calls.Load())
+	}
+
+	// 旧记录（持久化时未脱敏 headers）重放时也必须清洗响应头。
+	t.Run("legacy unredacted headers scrubbed on replay", func(t *testing.T) {
+		now := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
+		legacyStore := newMemoryIdempotencyStore(time.Hour, func() time.Time { return now })
+		const legacyKey = "legacy-header-key-919"
+		reqForFP := newRequest(legacyKey)
+		fingerprint, err := requestFingerprint(reqForFP)
+		if err != nil {
+			t.Fatalf("requestFingerprint: %v", err)
+		}
+		rawHeaders := map[string]string{}
+		maps.Copy(rawHeaders, headerValues)
+		if err := legacyStore.Put(IdempotencyRecord{
+			Key: legacyKey, RequestHash: fingerprint, Status: http.StatusOK,
+			Body: `{"ok":"true"}`, BodyHash: hashString(`{"ok":"true"}`),
+			Headers: rawHeaders, CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("Put legacy header record: %v", err)
+		}
+		legacyServer, err := New(makeConfig(legacyStore))
+		if err != nil {
+			t.Fatalf("New legacy: %v", err)
+		}
+		legacyRec := httptest.NewRecorder()
+		legacyServer.handleMutation(legacyRec, newRequest(legacyKey), makeMutation(legacyRec))
+		if legacyRec.Code != http.StatusOK || legacyRec.Header().Get(HeaderIdempotent) != "true" {
+			t.Fatalf("legacy header replay = %d headers=%v %s", legacyRec.Code, legacyRec.Header(), legacyRec.Body.String())
+		}
+		checkHeaders(t, "legacy replayed headers", legacyRec.Header())
+		if calls.Load() != 1 {
+			t.Fatalf("legacy header replay invoked callback: calls=%d", calls.Load())
+		}
+	})
 }
 
 // TestControlResponsesRedactJSONEscapedSecrets919 覆盖引号/反斜杠/换行/Unicode
@@ -474,6 +752,11 @@ type framedHTTPResult struct {
 
 func doFramedRequest(t *testing.T, method, url, body string, chunked bool) framedHTTPResult {
 	t.Helper()
+	return doFramedRequestWithKey(t, method, url, body, "chunk-key-919", chunked)
+}
+
+func doFramedRequestWithKey(t *testing.T, method, url, body, key string, chunked bool) framedHTTPResult {
+	t.Helper()
 	req, err := http.NewRequest(method, url, io.NopCloser(strings.NewReader(body)))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
@@ -485,7 +768,7 @@ func doFramedRequest(t *testing.T, method, url, body string, chunked bool) frame
 		req.ContentLength = int64(len(body))
 		req.TransferEncoding = nil
 	}
-	req.Header.Set(HeaderIdempotencyKey, "chunk-key-919")
+	req.Header.Set(HeaderIdempotencyKey, key)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return framedHTTPResult{err: err}
