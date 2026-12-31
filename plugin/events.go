@@ -37,20 +37,6 @@ type dispatchInvocation struct {
 	parent    *dispatchInvocation
 }
 
-func dispatchInvocationFromContext(ctx context.Context, target *dispatchInvocation) bool {
-	if ctx == nil || target == nil || target.goroutine != currentGoroutineID() {
-		return false
-	}
-	inv, _ := ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation)
-	for inv != nil {
-		if inv == target {
-			return true
-		}
-		inv = inv.parent
-	}
-	return false
-}
-
 func (h *Host) finishDispatchInvocation(inv *dispatchInvocation) {
 	h.mu.Lock()
 	if active := h.dispatchActive[inv.name]; active != nil {
@@ -125,16 +111,17 @@ func (h *Host) currentGoroutineHasDispatchInvocation() bool {
 }
 
 // waitDispatchIdle 等待某个插件名的所有在途 DispatchEvent 调用退出；ctx 取消
-// 时返回 ctx.Err()。若调用栈来自该调用本身（ctx 携带当前 invocation），跳过
-// 自身以避免同步回调内自死锁（与 Bus.waitOwnerIdle 的 #608 语义一致）。
+// 时返回 ctx.Err()。仅跳过当前 goroutine 自身的在途 invocation（含嵌套
+// DispatchEvent），其它 goroutine 的同插件调用照常等待（与 Bus 语义一致，#914）。
 func (h *Host) waitDispatchIdle(ctx context.Context, name string) error {
 	if h == nil {
 		return nil
 	}
+	goID := currentGoroutineID()
 	h.mu.Lock()
 	var waits []<-chan struct{}
 	for inv := range h.dispatchActive[name] {
-		if dispatchInvocationFromContext(ctx, inv) {
+		if goID != 0 && inv.goroutine == goID {
 			continue
 		}
 		waits = append(waits, inv.idle)

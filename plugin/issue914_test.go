@@ -2634,6 +2634,256 @@ func TestInPlaceReloadReplacementRetiresOldBusEpochSubscriptions914(t *testing.T
 	})
 }
 
+// TestBusDrainWaitsOtherGoroutineSameSubscription914 覆盖复审发现 1：
+// 同一 Bus 订阅被两个 goroutine 并发调用时，第二个 handler 通过自身 handler
+// ctx 调用 DisablePlugin 只能跳过当前 goroutine 的 invocation，必须继续等待
+// 第一个 goroutine 仍在阻塞的 handler，不能关闭其仍存活的实例。
+func TestBusDrainWaitsOtherGoroutineSameSubscription914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := NewBus()
+		reg := NewRegistry()
+		receiver := newIssue914Receiver()
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+		firstSawClosed := atomic.Bool{}
+		secondResult := make(chan error, 1)
+		var calls atomic.Int32
+		var h *Host
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("samesub914", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("same.event", func(ctx context.Context, _ any) error {
+						switch calls.Add(1) {
+						case 1:
+							close(firstEntered)
+							<-releaseFirst
+							if receiver.closed.Load() {
+								firstSawClosed.Store(true)
+							}
+							return nil
+						case 2:
+							<-firstEntered
+							err := h.DisablePlugin(ctx, "samesub914")
+							secondResult <- err
+							return nil
+						default:
+							return nil
+						}
+					})
+					return receiver, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		account := identityForTest()
+		var err error
+		h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			release()
+			_ = h.Stop(context.Background())
+		})
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- bus.Publish(context.Background(), "same.event", nil) }()
+		select {
+		case <-firstEntered:
+		case <-time.After(time.Second):
+			t.Fatal("first handler did not start")
+		}
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- bus.Publish(context.Background(), "same.event", nil) }()
+		synctest.Wait()
+		select {
+		case err := <-secondResult:
+			t.Fatalf("second handler DisablePlugin returned while first handler blocked: %v", err)
+		default:
+		}
+		if receiver.closeCalls.Load() != 0 || receiver.closed.Load() {
+			t.Fatalf("instance closed while first same-sub handler blocked: close=%d closed=%v",
+				receiver.closeCalls.Load(), receiver.closed.Load())
+		}
+		if got, ok := h.Get("samesub914"); !ok || got != receiver {
+			t.Fatalf("plugin removed while first same-sub handler blocked: %v/%v", got, ok)
+		}
+
+		release()
+		select {
+		case err := <-firstDone:
+			if err != nil {
+				t.Fatalf("first publish error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("first publish did not finish")
+		}
+		select {
+		case err := <-secondResult:
+			if err != nil {
+				t.Fatalf("second handler DisablePlugin error = %v, want nil", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("second handler DisablePlugin did not finish after first handler exit")
+		}
+		select {
+		case err := <-secondDone:
+			if err != nil {
+				t.Fatalf("second publish error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("second publish did not finish")
+		}
+		if firstSawClosed.Load() {
+			t.Fatal("first handler resumed on closed instance")
+		}
+		if receiver.closeCalls.Load() != 1 || !receiver.closed.Load() {
+			t.Fatalf("receiver after drain = close=%d closed=%v, want 1/true",
+				receiver.closeCalls.Load(), receiver.closed.Load())
+		}
+		if h.Loaded("samesub914") || !h.Disabled("samesub914") {
+			t.Fatalf("plugin state after disable: loaded=%v disabled=%v",
+				h.Loaded("samesub914"), h.Disabled("samesub914"))
+		}
+	})
+}
+
+type issue914NestedDispatchReceiver struct {
+	host     *Host
+	name     string
+	receiver *issue914Receiver
+}
+
+func (r *issue914NestedDispatchReceiver) HandlePluginEvent(ctx context.Context, ev event.Event, emitter effect.Emitter) error {
+	switch ev.ID {
+	case "outer":
+		// 全新 context 丢失外层 dispatch invocation parent 链。
+		return r.host.DispatchEvent(context.Background(), event.Event{ID: "inner"}, emitter)
+	case "inner":
+		return r.host.DisablePlugin(ctx, r.name)
+	default:
+		return nil
+	}
+}
+
+func (r *issue914NestedDispatchReceiver) Close() error {
+	return r.receiver.Close()
+}
+
+// TestNestedFreshContextPublishAndDispatchSelfDrainNoDeadlock914 覆盖复审
+// 发现 2：外层 Bus/Dispatch handler 同步使用全新 context 嵌套内层调用时，
+// 内层 handler 的 DisablePlugin 必须按当前 goroutine 的在途 invocation 记录
+// 跳过自身与同 goroutine 外层调用，不能依赖 ctx parent 链而自死锁。
+func TestNestedFreshContextPublishAndDispatchSelfDrainNoDeadlock914(t *testing.T) {
+	t.Run("bus", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			bus := NewBus()
+			reg := NewRegistry()
+			receiver := newIssue914Receiver()
+			var h *Host
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("nestedbus914", ScopeAccount),
+					Setup: func(pctx *Context) (any, error) {
+						pctx.Bus.Subscribe("outer.event", func(context.Context, any) error {
+							return bus.Publish(context.Background(), "inner.event", nil)
+						})
+						pctx.Bus.Subscribe("inner.event", func(ctx context.Context, _ any) error {
+							return h.DisablePlugin(ctx, "nestedbus914")
+						})
+						return receiver, nil
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			account := identityForTest()
+			var err error
+			h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus})
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			t.Cleanup(func() { _ = h.Stop(context.Background()) })
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- bus.Publish(context.Background(), "outer.event", nil) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("nested Bus publish error: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("nested fresh-context Bus handler DisablePlugin deadlocked")
+			}
+			if receiver.closeCalls.Load() != 1 || !receiver.closed.Load() {
+				t.Fatalf("receiver after nested bus disable = close=%d closed=%v, want 1/true",
+					receiver.closeCalls.Load(), receiver.closed.Load())
+			}
+			if !h.Disabled("nestedbus914") {
+				t.Fatal("plugin not disabled after nested Bus self-drain")
+			}
+		})
+	})
+
+	t.Run("dispatch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := NewRegistry()
+			receiver := newIssue914Receiver()
+			inst := &issue914NestedDispatchReceiver{name: "nesteddisp914", receiver: receiver}
+			var h *Host
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("nesteddisp914", ScopeAccount),
+					Setup: func(*Context) (any, error) {
+						inst.host = h
+						return inst, nil
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			account := identityForTest()
+			var err error
+			h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			t.Cleanup(func() { _ = h.Stop(context.Background()) })
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- h.DispatchEvent(context.Background(), event.Event{ID: "outer"}, issue914Emitter{})
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("nested DispatchEvent error: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("nested fresh-context Dispatch handler DisablePlugin deadlocked")
+			}
+			if receiver.closeCalls.Load() != 1 || !receiver.closed.Load() {
+				t.Fatalf("receiver after nested dispatch disable = close=%d closed=%v, want 1/true",
+					receiver.closeCalls.Load(), receiver.closed.Load())
+			}
+			if !h.Disabled("nesteddisp914") {
+				t.Fatal("plugin not disabled after nested Dispatch self-drain")
+			}
+		})
+	})
+}
+
 // issue914Leases 是可控时钟的内存租约实现，用于确定性验证 Leader 续约时序。
 type issue914Leases struct {
 	mu        sync.Mutex

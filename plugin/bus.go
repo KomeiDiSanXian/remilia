@@ -111,9 +111,10 @@ type busCore struct {
 	// closedEpochs 保存已封闭的 (owner, epoch)：之后通过这些 Bus 视图发起
 	// 的迟到订阅会被直接丢弃（#358）。
 	closedEpochs map[busEpochKey]struct{}
-	// active 记录正在执行 handler 的订阅；closeOwner/waitOwnerIdle 据此等待
-	// 在途 handler 退出（#608）。closed 与 active 均由 mu 保护。
-	active map[*busSubscription]int
+	// activeInvocations 按 invocation 记录每个在途 Bus handler，waitOwnerIdle
+	// 以 invocation 粒度的 idle 通道等待，避免同订阅另一 goroutine 的 handler
+	// 被当前 goroutine 的 self-skip 误跳过（#914）。
+	activeInvocations map[*busInvocation]struct{}
 	// drainingOwners 记录正在排空的所有者（完整 owner 前缀）。排空期间
 	// beginInvoke 拒绝启动新的 handler；排空失败时 abortOwnerDrain 可恢复，
 	// 排空成功时 finishOwnerDrain 永久退订（#914）。
@@ -133,8 +134,6 @@ type busSubscription struct {
 	epoch  uint64
 	handle Handler
 	closed bool
-	// idle 在 active>0 时非 nil；active 归零时关闭并置 nil。
-	idle chan struct{}
 }
 
 type busInvocationKey struct{}
@@ -143,17 +142,18 @@ type busInvocation struct {
 	sub       *busSubscription
 	parent    *busInvocation
 	goroutine uint64
+	idle      chan struct{}
 }
 
 // NewBus 创建空事件总线。
 func NewBus() *Bus {
 	return &Bus{core: &busCore{
-		subs:             make(map[string][]*busSubscription),
-		closedEpochs:     make(map[busEpochKey]struct{}),
-		active:           make(map[*busSubscription]int),
-		drainingOwners:   make(map[string]int),
-		activeGoroutines: make(map[uint64]int),
-		activeStacks:     make(map[uint64][]*busInvocation),
+		subs:              make(map[string][]*busSubscription),
+		closedEpochs:      make(map[busEpochKey]struct{}),
+		activeInvocations: make(map[*busInvocation]struct{}),
+		drainingOwners:    make(map[string]int),
+		activeGoroutines:  make(map[uint64]int),
+		activeStacks:      make(map[uint64][]*busInvocation),
 	}}
 }
 
@@ -266,13 +266,10 @@ func (c *busCore) beginInvoke(sub *busSubscription, goID uint64, inv *busInvocat
 	if sub.closed || c.ownerDrainingLocked(sub.owner) {
 		return false
 	}
-	if c.active == nil {
-		c.active = make(map[*busSubscription]int)
+	if c.activeInvocations == nil {
+		c.activeInvocations = make(map[*busInvocation]struct{})
 	}
-	if c.active[sub] == 0 {
-		sub.idle = make(chan struct{})
-	}
-	c.active[sub]++
+	c.activeInvocations[inv] = struct{}{}
 	if goID != 0 {
 		if c.activeGoroutines == nil {
 			c.activeGoroutines = make(map[uint64]int)
@@ -289,6 +286,13 @@ func (c *busCore) beginInvoke(sub *busSubscription, goID uint64, inv *busInvocat
 func (c *busCore) finishInvoke(sub *busSubscription, goID uint64, inv *busInvocation) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.activeInvocations != nil {
+		delete(c.activeInvocations, inv)
+	}
+	if inv.idle != nil {
+		close(inv.idle)
+		inv.idle = nil
+	}
 	if goID != 0 {
 		if n := c.activeGoroutines[goID]; n <= 1 {
 			delete(c.activeGoroutines, goID)
@@ -310,16 +314,6 @@ func (c *busCore) finishInvoke(sub *busSubscription, goID uint64, inv *busInvoca
 			}
 		}
 	}
-	remaining := c.active[sub] - 1
-	if remaining > 0 {
-		c.active[sub] = remaining
-		return
-	}
-	delete(c.active, sub)
-	if sub.idle != nil {
-		close(sub.idle)
-		sub.idle = nil
-	}
 }
 
 func invokeHandler(sub *busSubscription, ctx context.Context, payload any) (err error) {
@@ -336,23 +330,16 @@ func invokeHandler(sub *busSubscription, ctx context.Context, payload any) (err 
 
 func newBusInvocation(ctx context.Context, sub *busSubscription, goID uint64) *busInvocation {
 	parent, _ := ctx.Value(busInvocationKey{}).(*busInvocation)
-	return &busInvocation{sub: sub, parent: parent, goroutine: goID}
+	return &busInvocation{
+		sub:       sub,
+		parent:    parent,
+		goroutine: goID,
+		idle:      make(chan struct{}),
+	}
 }
 
 func withBusInvocation(ctx context.Context, inv *busInvocation) context.Context {
 	return context.WithValue(ctx, busInvocationKey{}, inv)
-}
-
-func currentBusInvocation(ctx context.Context, sub *busSubscription) bool {
-	inv, _ := contextBusInvocation(ctx)
-	goID := currentGoroutineID()
-	for inv != nil {
-		if inv.sub == sub && inv.goroutine == goID {
-			return true
-		}
-		inv = inv.parent
-	}
-	return false
 }
 
 func contextBusInvocation(ctx context.Context) (*busInvocation, bool) {
@@ -517,8 +504,8 @@ func (b *Bus) hasActiveOwnerEpoch(owner string, epoch uint64) bool {
 	c := b.core
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for sub := range c.active {
-		if sub.owner == fullOwner && sub.epoch == epoch {
+	for inv := range c.activeInvocations {
+		if inv.sub.owner == fullOwner && inv.sub.epoch == epoch {
 			return true
 		}
 	}
@@ -527,32 +514,28 @@ func (b *Bus) hasActiveOwnerEpoch(owner string, epoch uint64) bool {
 
 // waitOwnerEpochIdle 仅等待指定所有者指定 epoch 的在途 handler 退出，不等待
 // 旧 epoch/其它订阅的 handler（#914）。用于失败的原位重载在关闭半成品新实例
-// 前排空本次钩子注册的 Bus handler。
+// 前排空本次钩子注册的 Bus handler。仅跳过当前 goroutine 的在途 invocation。
 func (b *Bus) waitOwnerEpochIdle(ctx context.Context, owner string, epoch uint64) error {
 	if b == nil || b.core == nil || owner == "" || epoch == 0 {
 		return nil
 	}
 	fullOwner := joinOwner(b.owner, owner)
 	c := b.core
-	type waiter struct {
-		sub  *busSubscription
-		idle <-chan struct{}
-	}
+	goID := currentGoroutineID()
 	c.mu.Lock()
-	var candidates []waiter
-	for sub := range c.active {
-		if sub.owner == fullOwner && sub.epoch == epoch && sub.idle != nil {
-			candidates = append(candidates, waiter{sub: sub, idle: sub.idle})
+	var waits []<-chan struct{}
+	for inv := range c.activeInvocations {
+		if inv.sub.owner != fullOwner || inv.sub.epoch != epoch {
+			continue
+		}
+		if goID != 0 && inv.goroutine == goID {
+			continue
+		}
+		if inv.idle != nil {
+			waits = append(waits, inv.idle)
 		}
 	}
 	c.mu.Unlock()
-	waits := make([]<-chan struct{}, 0, len(candidates))
-	for _, candidate := range candidates {
-		if currentBusInvocation(ctx, candidate.sub) {
-			continue
-		}
-		waits = append(waits, candidate.idle)
-	}
 	if len(waits) == 0 {
 		return nil
 	}
@@ -596,33 +579,29 @@ func (c *busCore) closeOwnerLocked(owner string) int {
 // waitOwnerIdle 等待某个所有者（含子所有者/历史代次，即使订阅已从表中移除）
 // 的在途 handler 全部退出。ctx 取消时返回 ctx.Err()（#608）。
 //
-// 若调用栈本身处于该订阅的 handler 回调中（handler 同步触发 Host 停用），
-// 会跳过对当前调用链上订阅的等待，避免自死锁。
+// 仅跳过当前 goroutine 自身的在途 invocation（handler 同步触发 Host 停用），
+// 其它 goroutine 即使在同一个订阅上的在途 invocation 也照常等待（#914）。
 func (b *Bus) waitOwnerIdle(ctx context.Context, owner string) error {
 	if b == nil || b.core == nil || owner == "" {
 		return nil
 	}
 	fullOwner := joinOwner(b.owner, owner)
 	c := b.core
-	type waiter struct {
-		sub  *busSubscription
-		idle <-chan struct{}
-	}
+	goID := currentGoroutineID()
 	c.mu.Lock()
-	var candidates []waiter
-	for sub := range c.active {
-		if busOwnerMatches(sub.owner, fullOwner) && sub.idle != nil {
-			candidates = append(candidates, waiter{sub: sub, idle: sub.idle})
+	var waits []<-chan struct{}
+	for inv := range c.activeInvocations {
+		if !busOwnerMatches(inv.sub.owner, fullOwner) {
+			continue
+		}
+		if goID != 0 && inv.goroutine == goID {
+			continue
+		}
+		if inv.idle != nil {
+			waits = append(waits, inv.idle)
 		}
 	}
 	c.mu.Unlock()
-	waits := make([]<-chan struct{}, 0, len(candidates))
-	for _, candidate := range candidates {
-		if currentBusInvocation(ctx, candidate.sub) {
-			continue
-		}
-		waits = append(waits, candidate.idle)
-	}
 	if len(waits) == 0 {
 		return nil
 	}
