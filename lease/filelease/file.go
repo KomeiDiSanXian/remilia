@@ -3,6 +3,7 @@
 // 语义：锁由操作系统维护，进程崩溃/退出时自动释放；epoch 持久化在旁路文件，
 // 每次接管单调 +1，供 fencing 使用。TTL 只用于观测和 lease 记录，锁本身不会
 // 因超时自动释放。锁文件永远不删除，避免删除后重建导致的 inode 双 owner。
+// .meta 的写入与删除都必须在持有 OS 锁期间完成，避免解锁后误删接任者 meta（#889）。
 package filelease
 
 import (
@@ -44,6 +45,10 @@ type Assigner struct {
 	mu     sync.Mutex
 	held   map[string]*heldLease
 	closed bool
+
+	// afterUnlock 是测试钩子：在 Unlock 之后、Close 及任何 meta 删除之前调用，
+	// 用于确定性验证解锁窗口内新 owner 写 meta 的竞态（生产路径为 nil，#889）。
+	afterUnlock func(key string)
 }
 
 type heldLease struct {
@@ -177,9 +182,13 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 		return lease.ErrStale
 	}
 	delete(a.held, l.Key)
-	unlockErr := h.lock.Unlock()
-	closeErr := h.lock.Close()
+	// #889：meta 必须在仍持锁时删除；解锁后新 owner 可能立即获得锁并写入
+	// 自己的 meta，若在此之后删除会误删新 owner 的元数据。
 	_ = removeMeta(a.cfg.Dir, hashKey(l.Key))
+	// 解锁与钩子是不可分割的单一操作（#889）：钩子必须在 Unlock 后立即执行，
+	// 使任何位于解锁调用点之后的延迟清理/删除都发生在钩子之后并能被测试捕获。
+	unlockErr := a.unlockAndNotify(h, l.Key)
+	closeErr := h.lock.Close()
 	if unlockErr != nil {
 		return fmt.Errorf("filelease: unlock: %w", unlockErr)
 	}
@@ -187,6 +196,18 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 		return fmt.Errorf("filelease: close lock: %w", closeErr)
 	}
 	return nil
+}
+
+// unlockAndNotify 原子地执行解锁并立即调用 afterUnlock 测试钩子（#889）。
+// Release/Close 不得在调用点直接调用 h.lock.Unlock：把解锁与钩子封装成单一
+// 调用后，任何插在解锁调用点之后的延迟 meta 删除都会晚于钩子执行，从而被
+// 解锁窗口 handoff 测试捕获。
+func (a *Assigner) unlockAndNotify(h *heldLease, key string) error {
+	err := h.lock.Unlock()
+	if hook := a.afterUnlock; hook != nil {
+		hook(key)
+	}
+	return err
 }
 
 // Watch 轮询 meta 文件，报告 owner/epoch 变化。
@@ -250,16 +271,18 @@ func (a *Assigner) Close() error {
 	var errs []error
 	for key, h := range a.held {
 		locked := h.lock.Locked()
-		unlockErr := h.lock.Unlock()
+		// 锁已丢失时 meta 可能属于接任者，不能误删（#397）；仍持锁时必须
+		// 先删除自己的 meta 再解锁，避免解锁后接任者写入的新 meta 被旧
+		// owner 的延迟删除覆盖（#889）。
+		if locked {
+			_ = removeMeta(a.cfg.Dir, hashKey(key))
+		}
+		unlockErr := a.unlockAndNotify(h, key)
 		if unlockErr != nil {
 			errs = append(errs, fmt.Errorf("filelease: unlock %s: %w", key, unlockErr))
 		}
 		if err := h.lock.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("filelease: close lock %s: %w", key, err))
-		}
-		// 锁已丢失时 meta 可能属于接任者，不能误删（#397）。
-		if locked && unlockErr == nil {
-			_ = removeMeta(a.cfg.Dir, hashKey(key))
 		}
 		delete(a.held, key)
 	}

@@ -3,7 +3,8 @@
 // 键布局：<prefix><encoded-namespace>:<key>。namespace 中的 '%' 与 ':' 编码为
 // %25/%3A（普通 namespace 保持原样），因此 connector:<name> 等含冒号 namespace
 // 可跨后端导出/迁移无损往返（#535）。值按原始字节保存，TTL 使用 Redis PX。
-// CAS 通过 Lua 保证原子性，并在更新时保留原 TTL。
+// CAS 通过 Lua 保证原子性，并在更新时保留原 TTL；正的亚毫秒 TTL 至少按 1ms
+// 生效，PTTL=0 的临期 key 在 CAS 后仍保持将过期语义（#889）。
 package redisstore
 
 import (
@@ -36,7 +37,9 @@ type Store struct {
 	prefix string
 }
 
-var casScript = redis.NewScript(`
+// casScriptSource 是 CAS/CASWithTTL 的 Lua 源码；保留为常量便于确定性测试
+// 校验脚本契约（#889）。
+const casScriptSource = `
 local cur = redis.call('GET', KEYS[1])
 local expectMissing = ARGV[1] == '1'
 if expectMissing then
@@ -50,10 +53,15 @@ if newttl and newttl > 0 then
   redis.call('SET', KEYS[1], ARGV[3], 'PX', newttl)
 else
   redis.call('SET', KEYS[1], ARGV[3])
-  if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end
+  -- PTTL 返回 -1（无过期）/-2（key 不存在）时不加过期；>=0（含 0，
+  -- 即剩余不足 1ms）都必须保留 expiring 语义，否则 SET 会把 key 变成
+  -- 永久 key（#889）。0 按至少 1ms 续上，避免 PEXPIRE 0 立即删除。
+  if ttl >= 0 then redis.call('PEXPIRE', KEYS[1], math.max(ttl, 1)) end
 end
 return 1
-`)
+`
+
+var casScript = redis.NewScript(casScriptSource)
 
 // deleteIfScript 仅当值等于 ARGV[1] 时删除，用于 fsm 的世代条件删除（修复 #279）。
 var deleteIfScript = redis.NewScript(`
@@ -130,7 +138,8 @@ func (s *Store) CAS(ctx context.Context, ns, key string, old, new []byte) (bool,
 }
 
 // CASWithTTL 实现 state.TTLCAS：CAS 成功时用 ttl 刷新过期时间（修复 #279）。
-// ttl <= 0 时保留当前 TTL，与 CAS 行为一致。
+// ttl <= 0 时保留当前 TTL，与 CAS 行为一致；正的亚毫秒 TTL 至少按 1ms 处理，
+// 避免截断成 0 误走“保留旧 TTL”分支导致新建 key 不过期（#889）。
 func (s *Store) CASWithTTL(ctx context.Context, ns, key string, old, new []byte, ttl time.Duration) (bool, error) {
 	if err := validate(ns, key); err != nil {
 		return false, err
@@ -141,7 +150,7 @@ func (s *Store) CASWithTTL(ctx context.Context, ns, key string, old, new []byte,
 	}
 	millis := int64(0)
 	if ttl > 0 {
-		millis = ttl.Milliseconds()
+		millis = max(ttl.Milliseconds(), 1)
 	}
 	res, err := casScript.Run(ctx, s.client, []string{s.k(ns, key)}, missing, old, new, millis).Int()
 	if err != nil {

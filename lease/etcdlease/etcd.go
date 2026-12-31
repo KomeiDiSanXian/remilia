@@ -1,6 +1,8 @@
 // Package etcdlease 用 etcd lease + txn 实现 strict 租约。
 //
 // epoch 使用 key 的 CreateRevision：每次接管都会创建新 key，revision 单调递增。
+// key 的 value 使用可读的 "owner|leaseID" 编码（兼容既有数据）；Owner 不能包含
+// '|'，否则 Open 在连接前拒绝（#889）。
 package etcdlease
 
 import (
@@ -24,8 +26,10 @@ type Config struct {
 	Password    string
 	DialTimeout time.Duration
 	Client      *clientv3.Client
-	Owner       string
-	Prefix      string
+	// Owner 是节点标识，不能包含 '|'：value 使用可读的 "owner|leaseID"
+	// 编码（与既有数据兼容），含分隔符会导致查找/续约/释放解析歧义（#889）。
+	Owner  string
+	Prefix string
 }
 
 // Assigner 是 etcd 租约实现。
@@ -46,6 +50,11 @@ type Assigner struct {
 func Open(ctx context.Context, cfg Config) (*Assigner, error) {
 	if cfg.Owner == "" {
 		return nil, errors.New("etcdlease: owner is required")
+	}
+	// #889：value 使用 "owner|leaseID" 可读编码；含 '|' 的 owner 与旧格式
+	// 存在解析歧义（Acquire 成功但 Renew/Release/lookup 失败），在连接前拒绝。
+	if strings.Contains(cfg.Owner, "|") {
+		return nil, errors.New("etcdlease: owner must not contain '|'")
 	}
 	cfg = normalizeConfig(cfg)
 	client := cfg.Client
@@ -280,9 +289,11 @@ func (a *Assigner) Close() error {
 	return nil
 }
 
+// parseValue 解析既有 "owner|leaseID" 值；owner 不能为空，且 leaseID 必须为
+// 十进制整数，因此含 '|' 的历史歧义值（如 "a|b|123"）会被拒绝（#889）。
 func parseValue(raw string) (string, clientv3.LeaseID, error) {
 	parts := strings.SplitN(raw, "|", 2)
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" {
 		return "", 0, errors.New("etcdlease: invalid value")
 	}
 	id, err := strconv.ParseInt(parts[1], 10, 64)

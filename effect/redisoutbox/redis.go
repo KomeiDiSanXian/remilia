@@ -12,6 +12,8 @@
 //     或 TTL 过期不会让旧 epoch 重新获得发送权（#568）。
 //   - 发送前 renew TURN，失租后旧 owner 在下一次发送前停止。
 //   - effect JSON 存在独立 HASH，commit 时随 LIST 项原子删除，结构自带 GC。
+//   - Enqueue/Requeue 统一使用 DedupKey 或 Effect.ID fallback 作为去重/索引键；
+//     Requeue 同样受 ShardQueueSize 配额约束并保留损坏/不匹配的 DLQ 记录（#889）。
 package redisoutbox
 
 import (
@@ -361,10 +363,7 @@ func (o *Outbox) Enqueue(ctx context.Context, e effect.Effect) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	dedup := e.DedupKey
-	if dedup == "" {
-		dedup = e.ID
-	}
+	dedup := effectDedupKey(e)
 	if dedup == "" {
 		return errors.New("redisoutbox: missing dedup key/id")
 	}
@@ -456,6 +455,11 @@ func (o *Outbox) DeadLetters(ctx context.Context, from string, count int64) ([]D
 }
 
 // Requeue 把一条 DLQ 效果重新入队，重置 dedup marker、attempts 与 notbefore。
+//
+// #889：接受仅用 Effect.ID 入队的记录（Enqueue 以 ID 作为 dedup fallback 时
+// 持久化的 Effect.DedupKey 为空）；DLQ 的 dedup 字段必须与 Effect.DedupKey
+// 或 Effect.ID fallback 一致，否则按损坏记录拒绝。与 Enqueue 一致，目标 shard
+// 队列达到 ShardQueueSize 时返回 effect.ErrBackpressure 并保留 DLQ 记录。
 func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, error) {
 	if streamID == "" {
 		return effect.Effect{}, ErrDLQNotFound
@@ -468,7 +472,8 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 		return effect.Effect{}, ErrDLQNotFound
 	}
 	dl := decodeDeadLetter(msgs[0])
-	if dl.DedupKey == "" || dl.ShardKey == "" || dl.Effect.DedupKey == "" {
+	dedup := dl.DedupKey
+	if dedup == "" || dl.ShardKey == "" || effectDedupKey(dl.Effect) != dedup {
 		return effect.Effect{}, errors.New("redisoutbox: dlq entry is incomplete or corrupt")
 	}
 	raw, err := jsonx.Marshal(dl.Effect)
@@ -477,22 +482,23 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 	}
 	keys := []string{
 		o.prefix + "dlq",
-		o.prefix + "dedup:" + dl.DedupKey,
+		o.prefix + "dedup:" + dedup,
 		o.prefix + "seq",
-		o.prefix + "e:" + dl.DedupKey,
+		o.prefix + "e:" + dedup,
 		o.listKey(dl.ShardKey),
 		o.prefix + "active",
 		o.epochKey(),
 	}
 	res, err := requeueScript.Run(ctx, o.client, keys,
 		streamID,
-		dl.DedupKey,
+		dedup,
 		dl.ShardKey,
 		string(raw),
 		o.cfg.PendingTTL.Milliseconds(),
 		o.cfg.DedupTTL.Milliseconds(),
 		o.epoch.Load(),
 		time.Now().UnixMilli(),
+		o.cfg.ShardQueueSize,
 	).Int64()
 	if err != nil {
 		return effect.Effect{}, fmt.Errorf("redisoutbox: requeue: %w", err)
@@ -500,6 +506,9 @@ func (o *Outbox) Requeue(ctx context.Context, streamID string) (effect.Effect, e
 	if res == -2 {
 		o.counters.staleEpoch.Add(1)
 		return effect.Effect{}, fmt.Errorf("%w: requeue epoch %d rejected by higher observed epoch", ErrStaleEpoch, o.epoch.Load())
+	}
+	if res == -3 {
+		return effect.Effect{}, effect.ErrBackpressure
 	}
 	if res != 1 {
 		return effect.Effect{}, ErrDLQNotFound
@@ -1222,6 +1231,15 @@ func (o *Outbox) token() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return o.cfg.InstanceID + "|" + strconv.FormatUint(o.epoch.Load(), 10) + "|" + hex.EncodeToString(b[:])
+}
+
+// effectDedupKey 返回效果在 outbox 中的去重/索引键：优先 DedupKey，缺失时
+// 回退到 Effect.ID（#889）。Enqueue 与 Requeue 必须使用同一规则。
+func effectDedupKey(e effect.Effect) string {
+	if e.DedupKey != "" {
+		return e.DedupKey
+	}
+	return e.ID
 }
 
 func (o *Outbox) listKey(shard string) string { return o.prefix + "q:" + shard }
