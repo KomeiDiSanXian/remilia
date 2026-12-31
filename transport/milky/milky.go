@@ -25,8 +25,17 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/wskeep"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+const (
+	// chatSceneTTL 与 maxChatScenes 限定历史查询学到的 chatID -> message_scene
+	// 路由缓存（#908）。过期或容量淘汰后的裸 chatID 回落到默认 group 路由；
+	// 显式 private:/group: 前缀仍然优先，不受缓存影响。
+	chatSceneTTL  = 24 * time.Hour
+	maxChatScenes = 4096
 )
 
 // Config 是 Milky 适配器配置。
@@ -67,8 +76,11 @@ type Adapter struct {
 	selfID int64
 	// chatScenes 记录从入站事件/历史响应学到的 chatID -> message_scene（#545）。
 	// 裸 chatID 无法从数字本身区分群/好友，因此 GetMessage/GetHistory 对
-	// 已知会话复用学到的 scene；未知会话默认 group 保持兼容。
-	chatScenes map[string]string
+	// 已知会话复用学到的 scene；未知会话默认 group 保持兼容。缓存有 TTL
+	// 与容量上限（#908），长期运行不会随聊天数量无界增长。
+	chatScenes *ttlmap.Cache
+	// now 可在测试注入时钟以验证缓存过期；nil 时使用 time.Now（#908）。
+	now func() time.Time
 }
 
 // New 校验配置并创建适配器。
@@ -90,15 +102,23 @@ func New(cfg Config) (*Adapter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Adapter{
+	a := &Adapter{
 		cfg:               cfg,
 		client:            client,
 		events:            make(chan transport.Delivery, 128),
-		chatScenes:        make(map[string]string),
 		heartbeatInterval: wskeep.DefaultPingInterval,
 		heartbeatTimeout:  wskeep.DefaultReadTimeout,
 		writeTimeout:      wskeep.DefaultWriteTimeout,
-	}, nil
+	}
+	a.chatScenes = ttlmap.New(chatSceneTTL, maxChatScenes, a.timeNow)
+	return a, nil
+}
+
+func (a *Adapter) timeNow() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 type wsConn struct {
@@ -800,7 +820,9 @@ func encodeSegments(segs []event.Segment) ([]map[string]any, error) {
 		case event.SegmentFile:
 			// 文件必须走 upload_*_file，不能放进消息段。
 		default:
-			return nil, nil
+			// #908：未支持的段（如 forward）必须显式失败，不能返回空切片导致
+			// Encode 静默丢弃已编码的文本/文件或以空消息错误掩盖。
+			return nil, fmt.Errorf("%w: milky: unsupported segment %s", transport.ErrNotSupported, s.Type)
 		}
 	}
 	return out, nil

@@ -28,9 +28,18 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/wskeep"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
+)
+
+const (
+	// chatScopeTTL 与 maxChatScopes 限定历史查询学到的 chatID -> 会话类型
+	// 路由缓存（#908）。过期或容量淘汰后的裸 chatID 回落到默认 group 路由；
+	// 显式 private:/group: 前缀仍然优先，不受缓存影响。
+	chatScopeTTL  = 24 * time.Hour
+	maxChatScopes = 4096
 )
 
 // Config 是 OneBot 适配器配置。
@@ -91,8 +100,11 @@ type Adapter struct {
 	echo     atomic.Uint64
 	// chatScopes 记录从 Decode/历史响应学到的 chatID -> "group"/"private"（#545）。
 	// 裸 chatID 无法区分群号/QQ 号，历史查询优先使用学到的会话类型，未知时
-	// 默认 group 保持旧行为；显式 private:/group: 前缀始终优先。
-	chatScopes map[string]string
+	// 默认 group 保持旧行为；显式 private:/group: 前缀始终优先。缓存有 TTL
+	// 与容量上限（#908），长期运行不会随聊天数量无界增长。
+	chatScopes *ttlmap.Cache
+	// now 可在测试注入时钟以验证缓存过期；nil 时使用 time.Now（#908）。
+	now func() time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -270,17 +282,25 @@ func New(cfg Config) (*Adapter, error) {
 		// 作为硬超时；注入客户端时仍由 sendHTTP 的请求超时上下文兜底。
 		client = &http.Client{Timeout: cfg.APITimeout}
 	}
-	return &Adapter{
+	a := &Adapter{
 		cfg:               cfg,
 		client:            client,
 		conns:             make(map[*wsConn]struct{}),
 		events:            make(chan transport.Delivery, cfg.EventBufferSize),
 		pending:           make(map[string]chan apiResponse),
-		chatScopes:        make(map[string]string),
 		originPolicy:      origins,
 		heartbeatInterval: wskeep.DefaultPingInterval,
 		heartbeatTimeout:  wskeep.DefaultReadTimeout,
-	}, nil
+	}
+	a.chatScopes = ttlmap.New(chatScopeTTL, maxChatScopes, a.timeNow)
+	return a, nil
+}
+
+func (a *Adapter) timeNow() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func (a *Adapter) httpClient() *http.Client {

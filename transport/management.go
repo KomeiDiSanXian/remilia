@@ -479,6 +479,8 @@ type SessionNotifier interface {
 // chatID 约定（#545）：优先接受 Decode 得到的 event.Chat.ID；不同平台无法仅从
 // 数字 ID 区分群/私聊时，适配器从已解码事件/历史响应学习会话类型，并保留显式
 // `private:<id>` / `group:<id>` 前缀用于确定路由（未知裸 ID 默认按群聊处理）。
+// 学习缓存必须有界（TTL/容量上限，#908）：OneBot/Milky 默认 24h、4096 条；
+// 缓存过期或淘汰后裸 ID 安全回落到默认群聊路由，显式前缀不受影响。
 // 历史事件必须携带稳定唯一的 ID/DedupKey，OccurredAt 在平台提供消息时间时取
 // 平台时间而不是编码时的当前时间；不支持的平台/参数返回明确错误。
 type MessageHistoryProvider interface {

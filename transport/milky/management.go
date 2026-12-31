@@ -319,25 +319,22 @@ func (a *Adapter) rememberChatScene(chatID string, group bool, rawScene string) 
 			scene = "friend"
 		}
 	}
-	a.mu.Lock()
 	if a.chatScenes == nil {
-		a.chatScenes = make(map[string]string)
+		return
 	}
-	a.chatScenes[chatID] = scene
-	a.mu.Unlock()
+	a.chatScenes.Put(chatID, scene)
 }
 
 func (a *Adapter) knownChatScene(chatID string) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.chatScenes == nil {
 		return ""
 	}
-	return a.chatScenes[chatID]
+	return a.chatScenes.Get(chatID)
 }
 
 // resolveMilkyScene 解析历史查询的会话：显式 private:/group: 前缀优先；
-// 裸 ID 使用 Decode/历史响应学到的场景，未知时默认 group 保持兼容。
+// 裸 ID 使用 Decode/历史响应学到的场景（缓存有 TTL/容量上限，#908），
+// 未知或因过期/淘汰缺失时默认 group 保持兼容。
 func (a *Adapter) resolveMilkyScene(chatID string) (string, int64, error) {
 	raw := strings.TrimSpace(chatID)
 	scene := ""
