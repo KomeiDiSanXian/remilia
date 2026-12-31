@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -51,22 +50,9 @@ type OpenAIEmbeddingProvider struct {
 
 // NewOpenAIEmbeddingProvider 校验配置并创建提供方。
 func NewOpenAIEmbeddingProvider(cfg OpenAIEmbeddingConfig) (*OpenAIEmbeddingProvider, error) {
-	base := strings.TrimSpace(cfg.BaseURL)
-	if base == "" {
-		base = defaultOpenAIEmbeddingBaseURL
-	}
-	u, err := url.Parse(base)
+	base, err := normalizeEndpointBaseURL("embedding", cfg.BaseURL, defaultOpenAIEmbeddingBaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("ai: embedding base_url: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("ai: embedding base_url must be http(s), got %q", u.Scheme)
-	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-		return nil, fmt.Errorf("ai: embedding base_url must use https unless it is loopback: %s", base)
-	}
-	if u.Host == "" {
-		return nil, errors.New("ai: embedding base_url has no host")
+		return nil, err
 	}
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {

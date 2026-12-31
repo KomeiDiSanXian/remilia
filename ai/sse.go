@@ -12,7 +12,12 @@ import (
 // ErrStreamProtocol 表示流式响应协议错误（截断、缺失终止事件、非法帧等）。
 var ErrStreamProtocol = errors.New("ai: stream protocol error")
 
-const maxSSELineBytes = maxResponseBytes
+const (
+	maxSSELineBytes        = maxResponseBytes
+	maxSSEStreamBytes      = maxResponseBytes
+	maxSSEEvents           = 65536
+	maxStreamBufferedBytes = maxResponseBytes / 2
+)
 
 // sseFrame 是解析出的一个 Server-Sent Events 事件帧。
 type sseFrame struct {
@@ -23,27 +28,39 @@ type sseFrame struct {
 
 // sseDecoder 是确定性的、单 goroutine 的 SSE 解析器。
 //
-// 它不启动后台 goroutine，按行读取并限制单行/单帧大小（maxSSELineBytes），
-// 支持任意网络分片、CRLF/LF、注释/event/id/retry 字段、多行 data 合并；
-// 空行分发事件，EOF 时若已有 data 行也会确定性分发最后一个事件。
+// 它不启动后台 goroutine，按行读取并限制单行/单帧/累计流大小/事件数量，
+// 支持任意网络分片、UTF-8 BOM、CRLF/LF/CR 行结束、注释/event/id/retry 字段、
+// 多行 data 合并；空行分发事件，EOF 时若已有 data 行也会确定性分发最后一个事件。
 type sseDecoder struct {
-	r        *bufio.Reader
-	maxLine  int
-	event    string
-	id       string
-	data     []string
-	dataSize int
-	eof      bool
+	r          *bufio.Reader
+	maxLine    int
+	maxTotal   int
+	maxEvents  int
+	event      string
+	id         string
+	data       []string
+	dataSize   int
+	totalBytes int
+	events     int
+	eof        bool
+	bomChecked bool
+	skipLF     bool
 }
 
 func newSSEDecoder(r io.Reader) *sseDecoder {
 	return &sseDecoder{
-		r:       bufio.NewReaderSize(r, 32*1024),
-		maxLine: maxSSELineBytes,
+		r:         bufio.NewReaderSize(r, 32*1024),
+		maxLine:   maxSSELineBytes,
+		maxTotal:  maxSSEStreamBytes,
+		maxEvents: maxSSEEvents,
 	}
 }
 
-var errSSELineTooLong = errors.New("ai: sse line exceeds size limit: token too long")
+var (
+	errSSELineTooLong    = fmt.Errorf("%w: sse line exceeds size limit: token too long", ErrStreamProtocol)
+	errSSEStreamTooLarge = fmt.Errorf("%w: sse stream exceeds size limit", ErrStreamProtocol)
+	errSSETooManyEvents  = fmt.Errorf("%w: sse stream exceeds event limit", ErrStreamProtocol)
+)
 
 // Next 返回下一个带 data 的事件帧；流正常结束时返回 io.EOF。
 func (d *sseDecoder) Next(ctx context.Context) (sseFrame, error) {
@@ -61,15 +78,23 @@ func (d *sseDecoder) Next(ctx context.Context) (sseFrame, error) {
 					return sseFrame{}, io.EOF
 				}
 				d.eof = true
-				if frames, ok := d.dispatch(); ok {
-					return frames, nil
+				frame, ok, dispatchErr := d.dispatchFrame()
+				if dispatchErr != nil {
+					return sseFrame{}, dispatchErr
+				}
+				if ok {
+					return frame, nil
 				}
 				return sseFrame{}, io.EOF
 			}
 			return sseFrame{}, err
 		}
 		if line == "" {
-			if frame, ok := d.dispatch(); ok {
+			frame, ok, dispatchErr := d.dispatchFrame()
+			if dispatchErr != nil {
+				return sseFrame{}, dispatchErr
+			}
+			if ok {
 				return frame, nil
 			}
 			continue
@@ -104,6 +129,18 @@ func (d *sseDecoder) Next(ctx context.Context) (sseFrame, error) {
 	}
 }
 
+func (d *sseDecoder) dispatchFrame() (sseFrame, bool, error) {
+	frame, ok := d.dispatch()
+	if !ok {
+		return sseFrame{}, false, nil
+	}
+	d.events++
+	if d.maxEvents > 0 && d.events > d.maxEvents {
+		return sseFrame{}, false, errSSETooManyEvents
+	}
+	return frame, true, nil
+}
+
 func (d *sseDecoder) dispatch() (sseFrame, bool) {
 	event := d.event
 	id := d.id
@@ -122,36 +159,68 @@ func (d *sseDecoder) dispatch() (sseFrame, bool) {
 	return sseFrame{Event: event, Data: strings.Join(dataLines, "\n"), ID: id}, true
 }
 
+// stripBOM 只剥离流开头的一次 UTF-8 BOM；BOM 可被任意分片拆开。
+func (d *sseDecoder) stripBOM() {
+	if d.bomChecked {
+		return
+	}
+	d.bomChecked = true
+	b1, err := d.r.Peek(1)
+	if err != nil || len(b1) < 1 || b1[0] != 0xEF {
+		return
+	}
+	b2, err := d.r.Peek(2)
+	if err != nil || len(b2) < 2 || b2[1] != 0xBB {
+		return
+	}
+	b3, err := d.r.Peek(3)
+	if err != nil || len(b3) < 3 || b3[2] != 0xBF {
+		return
+	}
+	_, _ = d.r.Discard(3)
+	d.totalBytes += 3
+}
+
 func (d *sseDecoder) readLine() (string, error) {
+	d.stripBOM()
 	var buf []byte
 	for {
-		frag, err := d.r.ReadSlice('\n')
-		if len(buf)+len(frag) > d.maxLine+2 {
-			return "", errSSELineTooLong
-		}
-		buf = append(buf, frag...)
-		switch {
-		case errors.Is(err, bufio.ErrBufferFull):
-			continue
-		case err == nil:
-			return trimSSELineEnding(buf), nil
-		case errors.Is(err, io.EOF):
-			if len(buf) == 0 {
-				return "", io.EOF
+		b, err := d.r.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(buf) == 0 {
+					return "", io.EOF
+				}
+				return d.finishLine(buf)
 			}
-			return trimSSELineEnding(buf), nil
-		default:
 			return "", fmt.Errorf("ai: sse read: %w", err)
+		}
+		d.totalBytes++
+		if d.skipLF {
+			d.skipLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		switch b {
+		case '\n':
+			return d.finishLine(buf)
+		case '\r':
+			// CR 或 CRLF 行结束；后续 LF 在下一行开头被跳过。
+			d.skipLF = true
+			return d.finishLine(buf)
+		default:
+			if len(buf) >= d.maxLine {
+				return "", errSSELineTooLong
+			}
+			buf = append(buf, b)
 		}
 	}
 }
 
-func trimSSELineEnding(buf []byte) string {
-	if n := len(buf); n > 0 && buf[n-1] == '\n' {
-		buf = buf[:n-1]
+func (d *sseDecoder) finishLine(buf []byte) (string, error) {
+	if d.maxTotal > 0 && d.totalBytes > d.maxTotal {
+		return "", errSSEStreamTooLarge
 	}
-	if n := len(buf); n > 0 && buf[n-1] == '\r' {
-		buf = buf[:n-1]
-	}
-	return string(buf)
+	return string(buf), nil
 }

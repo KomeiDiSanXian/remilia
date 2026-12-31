@@ -163,7 +163,7 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req Request) (Response, er
 	}
 	return Response{
 		Message:      message,
-		Usage:        toAnthropicUsage(decoded.Usage),
+		Usage:        toAnthropicUsageValue(decoded.Usage),
 		Model:        decoded.Model,
 		FinishReason: finish,
 	}, nil
@@ -223,8 +223,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				return err
 			}
 		}
-		usage := toAnthropicUsage(decoded.Usage)
-		return fn(Delta{ToolCalls: msg.ToolCalls, ThinkingBlocks: msg.ThinkingBlocks, Usage: &usage, Done: true})
+		return fn(Delta{ToolCalls: msg.ToolCalls, ThinkingBlocks: msg.ThinkingBlocks, Usage: anthropicUsagePtr(decoded.Usage), Done: true})
 	}
 
 	decoder := newSSEDecoder(resp.Body)
@@ -243,9 +242,21 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 	thinkingStates := make(map[int]*thinkingState)
 	blockKinds := make(map[int]string)
 	var (
-		usage    anthropicUsage
-		sawEvent bool
+		usage         anthropicUsage
+		hasUsage      bool
+		bufferedBytes int
+		sawEvent      bool
 	)
+	addBuffered := func(n int) error {
+		if n <= 0 {
+			return nil
+		}
+		if n > maxStreamBufferedBytes-bufferedBytes {
+			return fmt.Errorf("%w: anthropic stream buffered content exceeds %d bytes", ErrStreamProtocol, maxStreamBufferedBytes)
+		}
+		bufferedBytes += n
+		return nil
+	}
 	emitFinal := func() error {
 		finalCalls := make([]ToolCall, 0, len(toolStates))
 		indexes := make([]int, 0, len(toolStates))
@@ -293,8 +304,12 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				thinkingBlocks = append(thinkingBlocks, ThinkingBlock{Type: "redacted_thinking", Data: state.data})
 			}
 		}
-		converted := toAnthropicUsage(usage)
-		return fn(Delta{ToolCalls: finalCalls, ThinkingBlocks: thinkingBlocks, Usage: &converted, Done: true})
+		var converted *Usage
+		if hasUsage {
+			value := toAnthropicUsage(usage)
+			converted = &value
+		}
+		return fn(Delta{ToolCalls: finalCalls, ThinkingBlocks: thinkingBlocks, Usage: converted, Done: true})
 	}
 	for {
 		frame, decodeErr := decoder.Next(ctx)
@@ -305,7 +320,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			if ctxErr := checkContext(ctx); ctxErr != nil {
 				return ctxErr
 			}
-			if errors.Is(decodeErr, errSSELineTooLong) {
+			if errors.Is(decodeErr, ErrStreamProtocol) {
 				return fmt.Errorf("ai: anthropic stream: %w", decodeErr)
 			}
 			return wrapRequestError("anthropic", decodeErr)
@@ -331,16 +346,19 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			sawEvent = true
 			var payload struct {
 				Message struct {
-					Model string         `json:"model,omitempty"`
-					Usage anthropicUsage `json:"usage"`
+					Model string          `json:"model,omitempty"`
+					Usage *anthropicUsage `json:"usage"`
 				} `json:"message"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
 				return fmt.Errorf("%w: anthropic decode message_start: %v", ErrStreamProtocol, err)
 			}
-			if payload.Message.Usage.InputTokens > 0 || payload.Message.Usage.OutputTokens > 0 {
-				usage.InputTokens = payload.Message.Usage.InputTokens
-				usage.OutputTokens = payload.Message.Usage.OutputTokens
+			if payload.Message.Usage != nil {
+				hasUsage = true
+				if payload.Message.Usage.InputTokens > 0 || payload.Message.Usage.OutputTokens > 0 {
+					usage.InputTokens = payload.Message.Usage.InputTokens
+					usage.OutputTokens = payload.Message.Usage.OutputTokens
+				}
 			}
 		case "content_block_start":
 			sawEvent = true
@@ -361,9 +379,15 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				return fmt.Errorf("%w: anthropic decode content_block_start: %v", ErrStreamProtocol, err)
 			}
 			index := payload.Index
+			if err := validateAnthropicBlockIndex(index); err != nil {
+				return err
+			}
 			blockKinds[index] = payload.ContentBlock.Type
 			switch payload.ContentBlock.Type {
 			case "thinking", "redacted_thinking":
+				if err := addBuffered(len(payload.ContentBlock.Thinking) + len(payload.ContentBlock.Signature) + len(payload.ContentBlock.Data)); err != nil {
+					return err
+				}
 				state := &thinkingState{
 					kind: payload.ContentBlock.Type,
 					data: payload.ContentBlock.Data,
@@ -378,6 +402,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				if len(payload.ContentBlock.Input) > 0 {
 					trimmed := bytes.TrimSpace(payload.ContentBlock.Input)
 					if string(trimmed) != "{}" && string(trimmed) != "null" {
+						if err := addBuffered(len(trimmed)); err != nil {
+							return err
+						}
 						state.args.Write(trimmed)
 					}
 				}
@@ -418,6 +445,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				return fmt.Errorf("%w: anthropic decode content_block_delta: %v", ErrStreamProtocol, err)
 			}
 			index := payload.Index
+			if err := validateAnthropicBlockIndex(index); err != nil {
+				return err
+			}
 			switch payload.Delta.Type {
 			case "text_delta":
 				if payload.Delta.Text != "" {
@@ -426,6 +456,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 					}
 				}
 			case "input_json_delta":
+				if err := addBuffered(len(payload.Delta.PartialJSON)); err != nil {
+					return err
+				}
 				state := toolStates[index]
 				if state == nil {
 					state = &toolState{}
@@ -440,6 +473,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 					return err
 				}
 			case "thinking_delta":
+				if err := addBuffered(len(payload.Delta.Thinking)); err != nil {
+					return err
+				}
 				if state := thinkingStates[index]; state != nil {
 					state.thinking.WriteString(payload.Delta.Thinking)
 				} else {
@@ -453,6 +489,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 					}
 				}
 			case "signature_delta":
+				if err := addBuffered(len(payload.Delta.Signature)); err != nil {
+					return err
+				}
 				state := thinkingStates[index]
 				if state == nil {
 					state = &thinkingState{kind: "thinking"}
@@ -464,22 +503,34 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			}
 		case "content_block_stop":
 			sawEvent = true
+			var payload struct {
+				Index int `json:"index"`
+			}
+			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
+				return fmt.Errorf("%w: anthropic decode content_block_stop: %v", ErrStreamProtocol, err)
+			}
+			if err := validateAnthropicBlockIndex(payload.Index); err != nil {
+				return err
+			}
 		case "message_delta":
 			sawEvent = true
 			var payload struct {
 				Delta struct {
 					StopReason string `json:"stop_reason,omitempty"`
 				} `json:"delta"`
-				Usage anthropicUsage `json:"usage"`
+				Usage *anthropicUsage `json:"usage"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
 				return fmt.Errorf("%w: anthropic decode message_delta: %v", ErrStreamProtocol, err)
 			}
-			if payload.Usage.OutputTokens > 0 {
-				usage.OutputTokens = payload.Usage.OutputTokens
-			}
-			if payload.Usage.InputTokens > 0 {
-				usage.InputTokens = payload.Usage.InputTokens
+			if payload.Usage != nil {
+				hasUsage = true
+				if payload.Usage.OutputTokens > 0 {
+					usage.OutputTokens = payload.Usage.OutputTokens
+				}
+				if payload.Usage.InputTokens > 0 {
+					usage.InputTokens = payload.Usage.InputTokens
+				}
 			}
 		case "message_stop":
 			return emitFinal()
@@ -796,6 +847,21 @@ func toAnthropicUsage(usage anthropicUsage) Usage {
 	}
 }
 
+func toAnthropicUsageValue(usage *anthropicUsage) Usage {
+	if usage == nil {
+		return Usage{}
+	}
+	return toAnthropicUsage(*usage)
+}
+
+func anthropicUsagePtr(usage *anthropicUsage) *Usage {
+	if usage == nil {
+		return nil
+	}
+	converted := toAnthropicUsage(*usage)
+	return &converted
+}
+
 type anthropicErrorDetail struct {
 	Type    string `json:"type,omitempty"`
 	Message string `json:"message"`
@@ -808,7 +874,7 @@ type anthropicResponse struct {
 	Model      string                   `json:"model"`
 	Content    []anthropicResponseBlock `json:"content"`
 	StopReason string                   `json:"stop_reason"`
-	Usage      anthropicUsage           `json:"usage"`
+	Usage      *anthropicUsage          `json:"usage"`
 	Error      *anthropicErrorDetail    `json:"error,omitempty"`
 }
 
@@ -821,6 +887,15 @@ type anthropicResponseBlock struct {
 	ID        string     `json:"id,omitempty"`
 	Name      string     `json:"name,omitempty"`
 	Input     RawMessage `json:"input,omitempty"`
+}
+
+const maxAnthropicBlockIndex = 1023
+
+func validateAnthropicBlockIndex(index int) error {
+	if index < 0 || index > maxAnthropicBlockIndex {
+		return fmt.Errorf("%w: anthropic content block index %d out of range", ErrStreamProtocol, index)
+	}
+	return nil
 }
 
 func toAnthropicMessage(decoded anthropicResponse) (Message, string, error) {

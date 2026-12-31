@@ -231,18 +231,8 @@ func normalizeMCPConfig(cfg MCPConfig) (MCPConfig, error) {
 		if rawURL == "" {
 			return out, fmt.Errorf("ai: mcp server %s: url is required", name)
 		}
-		u, err := url.Parse(rawURL)
-		if err != nil {
-			return out, fmt.Errorf("ai: mcp server %s: url: %w", name, err)
-		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return out, fmt.Errorf("ai: mcp server %s: url must be http(s)", name)
-		}
-		if u.Host == "" {
-			return out, fmt.Errorf("ai: mcp server %s: url has no host", name)
-		}
-		if u.Scheme == "http" && !cfg.AllowInsecureHTTP && !isLoopbackHost(u.Hostname()) {
-			return out, fmt.Errorf("ai: mcp server %s: http is only allowed for loopback unless allow_insecure_http is set", name)
+		if _, err := validateEndpointURL("mcp server "+name+":", "url", rawURL, true, cfg.AllowInsecureHTTP); err != nil {
+			return out, err
 		}
 		out.URL = rawURL
 	case MCPTransportStdio:

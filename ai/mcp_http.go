@@ -133,6 +133,7 @@ func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Re
 	if decoder.maxLine <= 0 {
 		decoder.maxLine = maxMCPResponseBytes
 	}
+	decoder.maxTotal = decoder.maxLine
 	var data []string
 	dataSize := 0
 	flush := func() (RawMessage, bool, error) {
@@ -457,6 +458,7 @@ func (c *MCPClient) runHTTPWatch(ctx context.Context) (error, bool) {
 	if decoder.maxLine <= 0 {
 		decoder.maxLine = maxMCPResponseBytes
 	}
+	decoder.maxTotal = decoder.maxLine
 	for {
 		frame, err := decoder.Next(ctx)
 		if err != nil {
@@ -574,6 +576,7 @@ func (t *legacySSETransport) Start(ctx context.Context, c *MCPClient) error {
 	if decoder.maxLine <= 0 {
 		decoder.maxLine = maxMCPResponseBytes
 	}
+	decoder.maxTotal = decoder.maxLine
 	// 先同步读取 endpoint 事件，再移交后台持续消费。
 	// 启动阶段用等待 context 限制握手，同时流本身绑定客户端生命周期。
 	for {
