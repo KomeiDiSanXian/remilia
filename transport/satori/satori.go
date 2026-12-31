@@ -34,6 +34,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/wskeep"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -81,7 +82,7 @@ type Adapter struct {
 	client *http.Client
 
 	mu           sync.Mutex
-	conn         *websocket.Conn
+	conn         *wsConn
 	server       *http.Server
 	ln           net.Listener
 	events       chan transport.Delivery
@@ -91,6 +92,12 @@ type Adapter struct {
 	closed       bool
 	reconnecting bool
 	lastSN       int64
+	// #903：WS 保活/deadline 默认值；仅包内测试可覆盖。
+	heartbeatInterval time.Duration
+	heartbeatTimeout  time.Duration
+	writeTimeout      time.Duration
+	dialFn            func() (*wsConn, error)
+	afterReadLoop     func()
 	// #901：pending 是 lastSN 之后已收到但尚未确认的 SN（升序）；只有连续
 	// 已 Ack/CommitCursor 的前缀才推进 lastSN，Nack/失败 SN 保留 gap 等待重连重放。
 	pending    []int64
@@ -147,7 +154,19 @@ func New(cfg Config) (*Adapter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Adapter{cfg: cfg, client: client, events: make(chan transport.Delivery, 128)}, nil
+	return &Adapter{
+		cfg:               cfg,
+		client:            client,
+		events:            make(chan transport.Delivery, 128),
+		heartbeatInterval: wskeep.DefaultPingInterval,
+		heartbeatTimeout:  wskeep.DefaultReadTimeout,
+		writeTimeout:      wskeep.DefaultWriteTimeout,
+	}, nil
+}
+
+type wsConn struct {
+	conn wskeep.Conn
+	mu   sync.Mutex
 }
 
 // Identity 实现 transport.Source。
@@ -226,14 +245,18 @@ func (a *Adapter) wsURL() string {
 	return base + "/" + a.cfg.Version + "/events"
 }
 
-func (a *Adapter) dial() (*websocket.Conn, error) {
+func (a *Adapter) dial() (*wsConn, error) {
+	if a.dialFn != nil {
+		return a.dialFn()
+	}
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 	defer cancel()
-	conn, _, err := dialer.DialContext(ctx, a.wsURL(), nil)
+	raw, _, err := dialer.DialContext(ctx, a.wsURL(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("satori: dial: %w", err)
 	}
+	conn := &wsConn{conn: raw}
 	body := map[string]any{}
 	if a.cfg.Token != "" {
 		body["token"] = a.cfg.Token
@@ -244,30 +267,79 @@ func (a *Adapter) dial() (*websocket.Conn, error) {
 	if sn > 0 {
 		body["sn"] = sn
 	}
-	if err := conn.WriteJSON(map[string]any{"op": 3, "body": body}); err != nil {
-		_ = conn.Close()
+	payload, err := jsonx.Marshal(map[string]any{"op": 3, "body": body})
+	if err != nil {
+		_ = conn.conn.Close()
+		return nil, fmt.Errorf("satori: identify: %w", err)
+	}
+	if err := a.writeWS(a.ctx, conn, websocket.TextMessage, payload); err != nil {
+		_ = conn.conn.Close()
 		return nil, fmt.Errorf("satori: identify: %w", err)
 	}
 	return conn, nil
 }
 
-func (a *Adapter) readLoop(conn *websocket.Conn) {
+func (a *Adapter) writeWS(ctx context.Context, conn *wsConn, messageType int, data []byte) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	timeout := a.writeTimeout
+	if timeout <= 0 {
+		timeout = wskeep.DefaultWriteTimeout
+	}
+	if err := wskeep.Write(conn.conn, &conn.mu, ctx, messageType, data, timeout); err != nil {
+		_ = conn.conn.Close()
+		return err
+	}
+	return nil
+}
+
+func (a *Adapter) readLoop(conn *wsConn) {
 	defer a.wg.Done()
+	baseCtx := a.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	hbCtx, cancelHB := context.WithCancel(baseCtx)
+	var hbDone chan struct{}
 	defer func() {
+		cancelHB()
+		_ = conn.conn.Close()
+		if hbDone != nil {
+			<-hbDone
+		}
 		a.mu.Lock()
 		if a.conn == conn {
 			a.conn = nil
 		}
 		closed := a.closed
 		a.mu.Unlock()
-		_ = conn.Close()
 		if !closed {
 			a.scheduleReconnect()
 		}
 	}()
+	timeout := a.heartbeatTimeout
+	if timeout <= 0 {
+		timeout = wskeep.DefaultReadTimeout
+	}
+	if err := wskeep.ArmReadDeadline(conn.conn, timeout, time.Now); err != nil {
+		return
+	}
+	hbDone = make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		wskeep.RunPing(hbCtx, a.heartbeatInterval, func() error {
+			return a.writeWS(hbCtx, conn, websocket.PingMessage, []byte(wskeep.PingPayload))
+		}, func(error) {
+			_ = conn.conn.Close()
+		})
+	}()
 	for {
-		_, data, err := conn.ReadMessage()
+		_, data, err := conn.conn.ReadMessage()
 		if err != nil {
+			return
+		}
+		if err := wskeep.RefreshReadDeadline(conn.conn, timeout, time.Now); err != nil {
 			return
 		}
 		var frame struct {
@@ -279,7 +351,13 @@ func (a *Adapter) readLoop(conn *websocket.Conn) {
 		}
 		switch frame.Op {
 		case 1: // PING
-			_ = conn.WriteJSON(map[string]any{"op": 2, "body": nil})
+			payload, err := jsonx.Marshal(map[string]any{"op": 2, "body": nil})
+			if err != nil {
+				continue
+			}
+			if err := a.writeWS(baseCtx, conn, websocket.TextMessage, payload); err != nil {
+				return
+			}
 		case 0: // EVENT
 			var ev struct {
 				SN int64 `json:"sn"`
@@ -302,7 +380,7 @@ func (a *Adapter) readLoop(conn *websocket.Conn) {
 				d.Cursor = &cursor
 			}
 			select {
-			case <-a.ctx.Done():
+			case <-baseCtx.Done():
 				return
 			case a.events <- d:
 			}
@@ -344,13 +422,17 @@ func (a *Adapter) scheduleReconnect() {
 			a.mu.Lock()
 			if a.closed {
 				a.mu.Unlock()
-				_ = conn.Close()
+				_ = conn.conn.Close()
 				return
 			}
 			a.conn = conn
+			hook := a.afterReadLoop
 			a.mu.Unlock()
 			a.wg.Add(1)
 			go a.readLoop(conn)
+			if hook != nil {
+				hook()
+			}
 			return
 		}
 	})
@@ -496,13 +578,13 @@ func (a *Adapter) nackSN(sn int64) {
 	if !a.pendingSet[sn] {
 		_ = a.addPendingSNLocked(sn)
 	}
-	var conn *websocket.Conn
+	var conn *wsConn
 	if a.cfg.Mode == "ws" {
 		conn = a.conn
 	}
 	a.mu.Unlock()
 	if conn != nil {
-		_ = conn.Close()
+		_ = conn.conn.Close()
 	}
 }
 
@@ -530,7 +612,7 @@ func (a *Adapter) Close(ctx context.Context) error {
 	a.ln = nil
 	a.mu.Unlock()
 	if conn != nil {
-		_ = conn.Close()
+		_ = conn.conn.Close()
 	}
 	if srv != nil {
 		_ = srv.Shutdown(ctx)

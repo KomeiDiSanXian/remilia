@@ -39,14 +39,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gorilla/websocket"
-
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/wskeep"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -159,7 +158,12 @@ type Adapter struct {
 	wsErrAt   time.Time
 	wsHealthy bool
 	wsSession *wsSession
-	wsConn    *websocket.Conn
+	wsConn    wskeep.Conn
+	// #903：WS 写超时/心跳 ACK 超时默认值与测试注入点（生产为 nil/0）。
+	wsWriteTimeout        time.Duration
+	wsHeartbeatAckTimeout time.Duration
+	wsGatewayURL          func(context.Context) (string, error)
+	wsDial                func(context.Context, string) (wskeep.Conn, error)
 
 	tokenMu     sync.Mutex
 	token       string
@@ -330,6 +334,7 @@ func New(cfg Config) (*Adapter, error) {
 		seqTTL:         passiveTTL,
 		now:            now,
 		mediaHostRules: mediaRules,
+		wsWriteTimeout: 10 * time.Second,
 	}, nil
 }
 
@@ -547,13 +552,13 @@ func (a *Adapter) clearWSSession(session *wsSession) {
 	a.wsMu.Unlock()
 }
 
-func (a *Adapter) setWSConn(conn *websocket.Conn) {
+func (a *Adapter) setWSConn(conn wskeep.Conn) {
 	a.wsMu.Lock()
 	a.wsConn = conn
 	a.wsMu.Unlock()
 }
 
-func (a *Adapter) clearWSConn(conn *websocket.Conn) {
+func (a *Adapter) clearWSConn(conn wskeep.Conn) {
 	a.wsMu.Lock()
 	if a.wsConn == conn {
 		a.wsConn = nil
