@@ -7,13 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -34,6 +34,8 @@ type Config struct {
 	Addr              string
 	MaxBodyBytes      int64
 	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
 }
 
@@ -72,7 +74,13 @@ func New(cfg Config) (*Receiver, error) {
 		cfg.MaxBodyBytes = 4 << 20
 	}
 	if cfg.ReadHeaderTimeout <= 0 {
-		cfg.ReadHeaderTimeout = 10 * time.Second
+		cfg.ReadHeaderTimeout = inboundhttp.DefaultReadHeaderTimeout
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = inboundhttp.DefaultReadTimeout
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = inboundhttp.DefaultIdleTimeout
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
@@ -103,9 +111,15 @@ func (r *Receiver) Start(ctx context.Context) error {
 		r.mu.Unlock()
 		return fmt.Errorf("webhook: listen: %w", err)
 	}
-	srv := &http.Server{
-		Handler:           r.Handler(),
+	srv, err := inboundhttp.NewServer(r.Handler(), inboundhttp.Timeouts{
 		ReadHeaderTimeout: r.cfg.ReadHeaderTimeout,
+		ReadTimeout:       r.cfg.ReadTimeout,
+		IdleTimeout:       r.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		r.mu.Unlock()
+		return err
 	}
 	stopCh := make(chan struct{})
 	waiterDone := make(chan struct{})
@@ -220,9 +234,16 @@ func (r *Receiver) handle(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, r.cfg.MaxBodyBytes))
+	body, err := inboundhttp.ReadBody(w, req, r.cfg.MaxBodyBytes, r.cfg.ReadTimeout)
 	if err != nil {
-		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			http.Error(w, "request timeout", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "invalid body", http.StatusBadRequest)
+		}
 		return
 	}
 	if r.cfg.Verify != nil {

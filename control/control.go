@@ -422,6 +422,9 @@ func New(cfg Config) (*Server, error) {
 	s.http = &http.Server{
 		Handler:           s.auth(s.redactMiddleware(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	return s, nil
 }

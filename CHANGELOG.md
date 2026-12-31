@@ -119,6 +119,7 @@
 - **v2 第二轮审计修复（#181、#228、#247、#256–#285）**：修复 `chat-admin` 跨会话写全局配置、`/stats` 跨会话泄露、importer 权限扩展/ACL 白名单/重跑、权限并发持久化、WAL 回收空洞、Runtime 排空丢失回复、fileoutbox/Redis Stream 关闭与保留、source 健康、QQ/Milky/Satori mention 与票据、Discord 交互、FSM 代数 CAS、state 后端一致性、Makefile/控制面等问题；补齐对应回归测试与性能/迁移文档。
 - **v2 第三轮审计修复（#305–#308、#314）**：Redis spool 继承 lease 凭据、插件必需依赖闭包在 enable/reload 时校验、denied 路径遵守 `Block()`、同 scope 依赖重载后刷新引用、antispam/keywordfilter 改为条件 `Block()`；`TestRuntimeTracePropagation` 的时序抖动仍由 #333 跟踪。
 - **权限模型**：群主/群管理员不再获得账号级 `admin`，仅禁言/踢人等真正会话内命令使用 `chat-admin`；welcome/verifycode/keywordfilter/antispam/customcommands/autoresponder 等账号级状态命令保持 `admin`，直到按会话存储落地（#259）。账号级命令仍需配置的 owner/admin 或显式授权。
+- **入站端点安全加固（#902）**：OneBot 反向 WS 移除 `CheckOrigin: true` 默认，跨源浏览器握手默认拒绝（无 `Origin` 的 OneBot 客户端、同源与 `onebot.allowed_origins` 白名单放行，token 鉴权不绕过 Origin 检查）；OneBot/Telegram/Satori/QQ/WeChat/Discord/connector webhook 等入站 HTTP 服务器统一设置 `ReadHeaderTimeout`/`ReadTimeout`/`IdleTimeout`、`MaxHeaderBytes` 与请求体读取截止时间/大小上限（超限 `413`、读超时 `408`），Webhook 在读取 body 前预检时间戳/签名头/`Content-Length`；QQ 入站媒体仅向可信官方/白名单 HTTPS 主机（`qq.trusted_media_hosts` 可扩展，回环 HTTP 仅用于本地测试）携带 `QQBot` token，任意 `Segment.URL` 与合并转发 URL 不再泄露凭据并返回 `ErrMediaInvalid`。
 - `golang.org/x/net` 升级到 v0.64.0，Go 工具链固定 1.27.5，修复 govulncheck 报告的 7 个标准库漏洞。
 
 ### CI 与发布质量门禁（#405）

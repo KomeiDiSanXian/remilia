@@ -32,6 +32,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -67,6 +68,11 @@ type Config struct {
 	// Append（#537）。为 nil 时保持旧行为（仅入内存队列），供不接 spool 的
 	// 测试/独立适配器参考路径使用。
 	Spool spool.Spool
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时；
+	// 零值使用 10s/30s/120s。
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -126,6 +132,17 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ReconnectMax <= 0 {
 		cfg.ReconnectMax = time.Minute
 	}
+	timeouts, err := inboundhttp.Timeouts{
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}.Normalize()
+	if err != nil {
+		return nil, fmt.Errorf("satori: %w", err)
+	}
+	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
+	cfg.ReadTimeout = timeouts.ReadTimeout
+	cfg.IdleTimeout = timeouts.IdleTimeout
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
@@ -173,7 +190,16 @@ func (a *Adapter) connectWebhook() error {
 		a.cancel()
 		return fmt.Errorf("satori: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		a.cancel()
+		return fmt.Errorf("satori: server: %w", err)
+	}
 	a.mu.Lock()
 	a.server = srv
 	a.ln = ln

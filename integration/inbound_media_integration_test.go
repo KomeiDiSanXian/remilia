@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -415,7 +416,16 @@ func TestInboundMediaFourPlatformsDownloadCacheAndOutboundReference557(t *testin
 			name: "qq", hits: &qqHits,
 			payload: []byte(`{"id":"evt-qq","op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"msg-qq","content":"","timestamp":"2026-12-19T00:00:00Z","group_openid":"g1","author":{"member_openid":"u1","member_nickname":"alice"},"msg_elements":[{"msg_idx":"CUR","content":"","attachments":[{"content_type":"image/png","url":"` + server.URL + `/qq.png","filename":"qq.png"}]}],"message_scene":{"ext":["msg_idx=CUR"]}}}`),
 			build: func(t *testing.T) (transport.MediaDownloader, transport.Codec, string, string) {
-				a, err := qq.New(qq.Config{Account: accountFor("qq"), AppID: "app-557", AppSecret: qqSecret, Mode: "ws", BaseURL: server.URL, TokenURL: server.URL + "/token"})
+				mediaURL, err := url.Parse(server.URL)
+				if err != nil {
+					t.Fatalf("parse server URL: %v", err)
+				}
+				// #902：测试夹具显式信任本地 httptest 主机；生产默认只信任 QQ 官方媒体域名。
+				a, err := qq.New(qq.Config{
+					Account: accountFor("qq"), AppID: "app-557", AppSecret: qqSecret, Mode: "ws",
+					BaseURL: server.URL, TokenURL: server.URL + "/token",
+					TrustedMediaHosts: []string{mediaURL.Hostname()},
+				})
 				if err != nil {
 					t.Fatalf("qq.New: %v", err)
 				}

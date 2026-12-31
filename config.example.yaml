@@ -199,6 +199,11 @@ accounts:
       # secret: "${ONEBOT_SECRET}"     # mode: http_post 的 HMAC-SHA1 密钥
       path: "/"
       token: ""
+      # allowed_origins: []    # 反向 WS 跨源浏览器 Origin 白名单（#902）：默认只允许同源与无 Origin 的非浏览器客户端；
+      #                        # 条目为完整 http/https origin，如 "https://ops.example.com"
+      # read_header_timeout: "10s"  # 入站 HTTP/WS 服务器超时（#902）；零值使用 10s/30s/120s
+      # read_timeout: "30s"         # 同时约束 http_post 请求体读取截止时间
+      # idle_timeout: "120s"
       # api_timeout: "10s"     # WS/HTTP POST API 调用超时（#678）；http_post 请求上下文与 nil HTTPClient 默认客户端均受此超时约束
       enrich_quote: false      # true 时用 get_msg 回查引用消息附件（每条引用多一次 API 调用）
     spool_dir: data/v2/default/onebot/10001/spool
@@ -223,6 +228,8 @@ accounts:
     #       content_types: [application/json]
     #       queue_size: 256
     #       read_header_timeout: 10s
+    #       read_timeout: 30s            # 请求体读取截止时间（#902）
+    #       idle_timeout: 120s           # keep-alive 空闲连接超时（#902）
     #       shutdown_timeout: 10s
     #     mapping:
     #       kind: notice
@@ -271,6 +278,9 @@ accounts:
   #     # listen: "0.0.0.0:8443"
   #     # path: "/telegram/webhook"
   #     # webhook_secret: "${TELEGRAM_WEBHOOK_SECRET}"
+  #     # read_header_timeout: "10s"   # 入站 HTTP 超时（#902）；省略使用 10s/30s/120s
+  #     # read_timeout: "30s"
+  #     # idle_timeout: "120s"
 
   # Milky 示例（WS 事件 + HTTP API）：
   # - tenant: default
@@ -294,6 +304,9 @@ accounts:
   #     # path: "/satori/webhook"
   #     # platform: discord           # 可选：原生 internal 调用的 Satori-Platform
   #     # user_id: "1234567890"       # 可选：原生 internal 调用的 Satori-User-ID
+  #     # read_header_timeout: "10s"   # 入站 HTTP 超时（#902）；省略使用 10s/30s/120s
+  #     # read_timeout: "30s"
+  #     # idle_timeout: "120s"
 
   # Discord gateway / interactions 示例：
   # - tenant: default
@@ -307,6 +320,9 @@ accounts:
   #     # path: "/discord/interactions"
   #     # public_key: "${DISCORD_PUBLIC_KEY}"
   #     # replay_window: "5m"          # interactions 签名时间戳允许偏差（前后各 5 分钟，含 PING；#682）
+  #     # read_header_timeout: "10s"   # 入站 HTTP 超时（#902）；省略使用 10s/30s/120s
+  #     # read_timeout: "30s"
+  #     # idle_timeout: "120s"
 
   # QQ 官方机器人（webhook 或 WebSocket gateway）示例：
   # - tenant: default
@@ -321,6 +337,11 @@ accounts:
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
   #     # replay_window: "5m"          # webhook 签名时间戳允许偏差（前后各 5 分钟；#682）
+  #     # trusted_media_hosts: []      # 入站媒体下载允许携带 QQBot token 的额外主机白名单（host/host:port/*.domain；#902）
+  #     #                             # 默认仅信任 QQ 官方媒体域名（https），任意 Segment.URL 不会收到凭据
+  #     # read_header_timeout: "10s"   # 入站 HTTP 超时（#902）；省略使用 10s/30s/120s
+  #     # read_timeout: "30s"
+  #     # idle_timeout: "120s"
   #     # intents: 0                   # WS gateway 事件订阅掩码；0/省略使用默认值（含 INTERACTION 1<<26，回调按钮依赖；#877）
   #     #                             # 账号无 INTERACTION 权限时 gateway 会 4014 关闭：显式配置 intents 去掉 1<<26（例如 1124073475）
   #     # shard_id: 0                  # WS 分片 ID（0 <= shard_id < shard_count；仅 ws 模式；#853）
@@ -352,6 +373,9 @@ accounts:
   #     listen: "0.0.0.0:8082"
   #     path: "/wechat/webhook"
   #     # replay_window: "5m"          # POST 回调签名时间戳允许偏差（前后各 5 分钟；GET URL 校验豁免；#682）
+  #     # read_header_timeout: "10s"   # 入站 HTTP 超时（#902）；省略使用 10s/30s/120s
+  #     # read_timeout: "30s"
+  #     # idle_timeout: "120s"
 
   # 本地终端（开发/冒烟）：
   # - tenant: default

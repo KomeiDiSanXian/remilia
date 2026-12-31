@@ -112,13 +112,13 @@ accounts:
 
 | `platform` | 关键字段 |
 |---|---|
-| `onebot` | `mode`、`listen`/`path`（reverse）、`ws_url`（forward）、`api_url`/`secret`（http_post）、`token`、`api_timeout`（默认 `10s`）、`enrich_quote` |
-| `telegram` | `token`、`base_url`、`mode: polling|webhook`、`poll_timeout`、`listen`/`path`/`webhook_secret` |
+| `onebot` | `mode`、`listen`/`path`（reverse）、`ws_url`（forward）、`api_url`/`secret`（http_post）、`token`、`allowed_origins`（反向 WS 跨源 Origin 白名单，默认拒绝跨源浏览器）、`api_timeout`（默认 `10s`）、`enrich_quote`、`read_header_timeout`/`read_timeout`/`idle_timeout`（默认 `10s`/`30s`/`120s`） |
+| `telegram` | `token`、`base_url`、`mode: polling|webhook`、`poll_timeout`、`listen`/`path`/`webhook_secret`、`read_header_timeout`/`read_timeout`/`idle_timeout`（默认 `10s`/`30s`/`120s`） |
 | `milky` | `base_url`、`access_token` |
-| `satori` | `server_url`、`token`、`version`、`mode: ws|webhook`、`listen`/`path`、`platform`/`user_id`（原生 internal 调用） |
-| `discord` | `token`、`mode: gateway|interactions`、`listen`/`path`、`public_key`（interactions）、`replay_window`（默认 `5m`） |
-| `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`base_url`、`token_url`、`listen`/`path`、`intents`、`shard_id`/`shard_count`（ws 分片，默认 0/1）、`replay_window`（默认 `5m`） |
-| `wechat` | `bot_id`、`mode: ws|webhook`、`secret`（ws）、`token`/`encoding_aes_key`（webhook）、`endpoint`、`listen`/`path`、`reconnect_delay`、`max_reconnect`、`dial_timeout`、`replay_window`（默认 `5m`） |
+| `satori` | `server_url`、`token`、`version`、`mode: ws|webhook`、`listen`/`path`、`platform`/`user_id`（原生 internal 调用）、`read_header_timeout`/`read_timeout`/`idle_timeout`（默认 `10s`/`30s`/`120s`） |
+| `discord` | `token`、`mode: gateway|interactions`、`listen`/`path`、`public_key`（interactions）、`replay_window`（默认 `5m`）、`read_header_timeout`/`read_timeout`/`idle_timeout`（默认 `10s`/`30s`/`120s`） |
+| `qq` | `app_id`、`app_secret`、`mode: webhook|ws`、`base_url`、`token_url`、`listen`/`path`、`intents`、`shard_id`/`shard_count`（ws 分片，默认 0/1）、`replay_window`（默认 `5m`）、`trusted_media_hosts`（默认只信任 QQ 官方媒体域名，额外 host/host:port/*.domain）、`read_header_timeout`/`read_timeout`/`idle_timeout`（默认 `10s`/`30s`/`120s`） |
+| `wechat` | `bot_id`、`mode: ws|webhook`、`secret`（ws）、`token`/`encoding_aes_key`（webhook）、`endpoint`、`listen`/`path`、`reconnect_delay`、`max_reconnect`、`dial_timeout`、`replay_window`（默认 `5m`）、`read_header_timeout`/`read_timeout`/`idle_timeout`（默认 `10s`/`30s`/`120s`） |
 | `terminal` | `chat_id`、`prompt` |
 
 各平台的完整示例见 `config.example.yaml` 中被注释的块。
@@ -126,6 +126,7 @@ accounts:
 - **OneBot `http_post` API 超时（#678）**：`onebot.api_timeout`（默认 `10s`）同时约束 WS API 调用与 HTTP POST 请求上下文；未注入 `HTTPClient` 时使用带该超时的默认客户端，注入客户端保留调用方的传输/TLS/代理/重定向策略。停滞的 OneBot API 会让发送返回可重试错误并最终进入 DLQ，而不是永久占用 outbox worker。
 - **入站 webhook 签名时间戳防重放（#682）**：Discord interactions、QQ 官方 webhook 与企业微信 POST 回调会校验签名时间戳（Unix 秒）落在 `replay_window` 前后对称窗口内（默认前后各 `5m`），缺失、畸形、溢出、过早或过晚的请求在解析/解密/spool append/入队前直接返回 `401`（WeChat 为 `403`）。服务器时钟偏移接近窗口上限时请校准 NTP，或在明确风险下调整 `replay_window`（必须 `> 0`）。企业微信 GET URL 校验仅验签并返回 `echostr`，不要求时间戳新鲜度。
 - **入站 webhook 返回 401/403 排查**：先核对服务器时钟与签名平台时间是否在 `replay_window` 内；Discord `X-Signature-Timestamp`、QQ `X-Signature-Timestamp`、企业微信 query `timestamp` 必须是 Unix 秒十进制数字，不能使用毫秒或带符号/空格。
+- **入站端点加固（#902）**：OneBot 反向 WS 默认拒绝跨源浏览器 `Origin` 握手（无 `Origin` 的 OneBot 客户端与同源/`allowed_origins` 白名单放行，token 鉴权不绕过 Origin 检查）；所有入站 HTTP 服务器（OneBot/Telegram/Satori/QQ/WeChat/Discord/connector webhook）统一设置 `ReadHeaderTimeout`（默认 `10s`）、`ReadTimeout`（默认 `30s`）、`IdleTimeout`（默认 `120s`）与 `1 MiB` 请求头上限，请求体读取同时受各自大小上限与 `read_timeout` 截止时间约束，超限返回 `413`、读超时返回 `408`；QQ 入站媒体只有可信官方/白名单主机（HTTPS；回环 HTTP 仅用于本地）才携带 `QQBot` token，任意 `Segment.URL` 或转发记录 URL 返回 `ErrMediaInvalid` 且不请求 token 端点。
 
 ## 状态
 

@@ -7,10 +7,11 @@ package telegram
 
 import (
 	"crypto/subtle"
-	"io"
+	"errors"
 	"net/http"
 	"strconv"
 
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
@@ -29,9 +30,16 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody+1))
-	if err != nil || len(body) > maxWebhookBody {
-		http.Error(w, "bad body", http.StatusBadRequest)
+	body, err := inboundhttp.ReadBody(w, r, maxWebhookBody, a.cfg.ReadTimeout)
+	if err != nil {
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			http.Error(w, "request timeout", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "bad body", http.StatusBadRequest)
+		}
 		return
 	}
 	var u update

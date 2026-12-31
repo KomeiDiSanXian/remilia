@@ -44,12 +44,11 @@ func Sign(secret, timestamp string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifySignature 校验接收到的 timestamp 与签名。
+// CheckTimestamp 校验 timestamp 为 Unix 秒且落在重放窗口内。
 //
-// secrets 按顺序尝试，全部非空 secret 都接受：secret 轮换期间接收方应同时
-// 传入新 secret 与 secret_previous。window<=0 时使用 DefaultReplayWindow；
-// timestamp 只接受 Unix 秒。
-func VerifySignature(signature, timestamp string, body []byte, now time.Time, window time.Duration, secrets ...string) error {
+// 供入站处理器在读取请求体之前先行拒绝缺失/畸形/过期时间戳；window<=0 时
+// 使用 DefaultReplayWindow。
+func CheckTimestamp(timestamp string, now time.Time, window time.Duration) error {
 	if window <= 0 {
 		window = DefaultReplayWindow
 	}
@@ -61,10 +60,39 @@ func VerifySignature(signature, timestamp string, body []byte, now time.Time, wi
 	if now.Sub(at) > window || at.Sub(now) > window {
 		return fmt.Errorf("%w: skew exceeds %s", ErrTimestamp, window)
 	}
+	return nil
+}
+
+// ValidateSignatureHeader 校验签名头语法：sha256=<64 位十六进制>。
+//
+// 仅做格式预检，必须在读取请求体之前调用；真正签名比较仍由 VerifySignature
+// 在读取 body 后执行。
+func ValidateSignatureHeader(signature string) error {
 	got := strings.TrimSpace(signature)
-	if !strings.HasPrefix(got, "sha256=") {
+	const prefix = "sha256="
+	if !strings.HasPrefix(got, prefix) {
 		return ErrSignature
 	}
+	decoded, err := hex.DecodeString(got[len(prefix):])
+	if err != nil || len(decoded) != sha256.Size {
+		return ErrSignature
+	}
+	return nil
+}
+
+// VerifySignature 校验接收到的 timestamp 与签名。
+//
+// secrets 按顺序尝试，全部非空 secret 都接受：secret 轮换期间接收方应同时
+// 传入新 secret 与 secret_previous。window<=0 时使用 DefaultReplayWindow；
+// timestamp 只接受 Unix 秒。
+func VerifySignature(signature, timestamp string, body []byte, now time.Time, window time.Duration, secrets ...string) error {
+	if err := CheckTimestamp(timestamp, now, window); err != nil {
+		return err
+	}
+	if err := ValidateSignatureHeader(signature); err != nil {
+		return err
+	}
+	got := strings.TrimSpace(signature)
 	for _, secret := range secrets {
 		if secret == "" {
 			continue

@@ -392,6 +392,13 @@ func qqMediaFixtures() []MediaFixture {
 		},
 		WantErr: transport.ErrMediaInvalid,
 		Forbid:  []string{"conformance-secret", "conformance-token"},
+	}, {
+		Name: "qq-untrusted-host-rejected-without-credentials",
+		Request: func(string) transport.MediaDownloadRequest {
+			return transport.MediaDownloadRequest{URL: "https://untrusted.invalid/attachment.png"}
+		},
+		WantErr: transport.ErrMediaInvalid,
+		Forbid:  []string{conformanceQQToken, "conformance-secret", "untrusted.invalid"},
 	}}
 	out = append(out, directMediaFailureFixturesWithToken("qq", "/fail.png", tokenHandler)...)
 	return out

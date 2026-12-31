@@ -187,8 +187,8 @@ func TestTelegramWebhookNegativePaths(t *testing.T) {
 		if code := do(http.MethodPost, `{"update_id":0}`, "s3cret"); code != http.StatusBadRequest {
 			t.Fatalf("missing update_id status = %d, want 400", code)
 		}
-		if code := do(http.MethodPost, strings.Repeat("x", maxWebhookBody+1), "s3cret"); code != http.StatusBadRequest {
-			t.Fatalf("oversized body status = %d, want 400", code)
+		if code := do(http.MethodPost, strings.Repeat("x", maxWebhookBody+1), "s3cret"); code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized body status = %d, want 413", code)
 		}
 		if code := do(http.MethodPost, valid, "s3cret"); code != http.StatusOK {
 			t.Fatalf("valid webhook status = %d, want 200", code)

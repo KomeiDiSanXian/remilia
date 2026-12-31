@@ -40,6 +40,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -102,6 +103,11 @@ type Config struct {
 	MediaCache transport.MediaUploadCache
 	// Spool 是入站持久化队列；webhook 模式非 nil 时必须在回 200 前 Append（#349）。
 	Spool spool.Spool
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时；
+	// 零值使用 10s/30s/120s。
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 }
 
 // ResolveMode 返回实际接入方式。
@@ -203,6 +209,17 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ReplayWindow == 0 {
 		cfg.ReplayWindow = webhooktime.DefaultWindow
 	}
+	timeouts, err := inboundhttp.Timeouts{
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}.Normalize()
+	if err != nil {
+		return nil, fmt.Errorf("wechat: %w", err)
+	}
+	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
+	cfg.ReadTimeout = timeouts.ReadTimeout
+	cfg.IdleTimeout = timeouts.IdleTimeout
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -282,7 +299,18 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		a.mu.Unlock()
 		return fmt.Errorf("wechat: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		a.mu.Lock()
+		a.connected = false
+		a.mu.Unlock()
+		return fmt.Errorf("wechat: server: %w", err)
+	}
 	a.mu.Lock()
 	a.server = srv
 	a.ln = ln
@@ -538,9 +566,21 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid signature timestamp", http.StatusForbidden)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	// 缺少签名/nonce 不可能通过后续 DecryptMessage，先于 body 读取拒绝。
+	if strings.TrimSpace(msgSig) == "" || strings.TrimSpace(nonce) == "" {
+		http.Error(w, "invalid signature", http.StatusForbidden)
+		return
+	}
+	body, err := inboundhttp.ReadBody(w, r, 4<<20, a.cfg.ReadTimeout)
 	if err != nil {
-		http.Error(w, "read", http.StatusBadRequest)
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			http.Error(w, "request timeout", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "read", http.StatusBadRequest)
+		}
 		return
 	}
 	var env struct {

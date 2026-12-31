@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -24,6 +23,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/connector"
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
 )
 
@@ -34,6 +34,8 @@ const (
 	DefaultMaxBodyBytes      = 4 << 20 // 4 MiB
 	DefaultQueueSize         = 256
 	DefaultReadHeaderTimeout = 10 * time.Second
+	DefaultReadTimeout       = 30 * time.Second
+	DefaultIdleTimeout       = 120 * time.Second
 	DefaultShutdownTimeout   = 10 * time.Second
 	DefaultContentType       = "application/json"
 )
@@ -62,8 +64,10 @@ type Config struct {
 	ContentTypes []string
 	// QueueSize 是待 Runtime 消费的 delivery 队列上限；满时 handler 等待或按请求 ctx 取消。
 	QueueSize int
-	// ReadHeaderTimeout/ShutdownTimeout 控制 HTTP 服务器。
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout/ShutdownTimeout 控制 HTTP 服务器与请求体读取截止时间。
 	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
 	Mapping           connector.Mapping
 	// Now 是签名窗口与状态时间源（测试可注入）；nil 时使用 time.Now。
@@ -94,6 +98,12 @@ func (c Config) normalize() Config {
 	}
 	if c.ReadHeaderTimeout == 0 {
 		c.ReadHeaderTimeout = DefaultReadHeaderTimeout
+	}
+	if c.ReadTimeout == 0 {
+		c.ReadTimeout = DefaultReadTimeout
+	}
+	if c.IdleTimeout == 0 {
+		c.IdleTimeout = DefaultIdleTimeout
 	}
 	if c.ShutdownTimeout == 0 {
 		c.ShutdownTimeout = DefaultShutdownTimeout
@@ -135,6 +145,12 @@ func (c Config) Validate() error {
 	}
 	if normalized.ReadHeaderTimeout <= 0 {
 		return fmt.Errorf("%w: read_header_timeout must be > 0", connector.ErrInvalidConfig)
+	}
+	if normalized.ReadTimeout <= 0 {
+		return fmt.Errorf("%w: read_timeout must be > 0", connector.ErrInvalidConfig)
+	}
+	if normalized.IdleTimeout <= 0 {
+		return fmt.Errorf("%w: idle_timeout must be > 0", connector.ErrInvalidConfig)
 	}
 	if normalized.ShutdownTimeout <= 0 {
 		return fmt.Errorf("%w: shutdown_timeout must be > 0", connector.ErrInvalidConfig)
@@ -285,9 +301,14 @@ func (s *Source) Connect(ctx context.Context) error {
 		s.recordError(fmt.Errorf("%w: %v", connector.ErrListen, err))
 		return fmt.Errorf("%w: %v", connector.ErrListen, err)
 	}
-	srv := &http.Server{
-		Handler:           s.Handler(),
+	srv, err := inboundhttp.NewServer(s.Handler(), inboundhttp.Timeouts{
 		ReadHeaderTimeout: s.cfg.ReadHeaderTimeout,
+		ReadTimeout:       s.cfg.ReadTimeout,
+		IdleTimeout:       s.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		return err
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -565,13 +586,31 @@ func (s *Source) handle(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, http.StatusUnsupportedMediaType, "unsupported media type", connector.ErrUnsupportedMediaType, false)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, s.cfg.MaxBodyBytes+1))
-	if err != nil {
-		s.reject(w, http.StatusBadRequest, "invalid body", connector.ErrInvalidPayload, false)
+	// 在读取请求体之前先拒绝超限声明、过期/畸形时间戳与畸形签名头，
+	// 避免未认证请求触发无界或昂贵的 body 读取；body 读取本身仍受
+	// MaxBodyBytes 与 ReadTimeout 截止时间约束（#902）。
+	if r.ContentLength > s.cfg.MaxBodyBytes {
+		s.reject(w, http.StatusRequestEntityTooLarge, "body too large", connector.ErrBodyTooLarge, false)
 		return
 	}
-	if int64(len(body)) > s.cfg.MaxBodyBytes {
-		s.reject(w, http.StatusRequestEntityTooLarge, "body too large", connector.ErrBodyTooLarge, false)
+	if err := egress.CheckTimestamp(r.Header.Get(s.cfg.TimestampHeader), s.now(), s.cfg.ReplayWindow); err != nil {
+		s.reject(w, http.StatusUnauthorized, "timestamp outside replay window", connector.ErrTimestampOutsideWindow, false)
+		return
+	}
+	if err := egress.ValidateSignatureHeader(r.Header.Get(s.cfg.SignatureHeader)); err != nil {
+		s.reject(w, http.StatusUnauthorized, "invalid signature", connector.ErrInvalidSignature, false)
+		return
+	}
+	body, err := inboundhttp.ReadBody(w, r, s.cfg.MaxBodyBytes, s.cfg.ReadTimeout)
+	if err != nil {
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			s.reject(w, http.StatusRequestEntityTooLarge, "body too large", connector.ErrBodyTooLarge, false)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			s.reject(w, http.StatusRequestTimeout, "request timeout", connector.ErrInvalidRequest, false)
+		default:
+			s.reject(w, http.StatusBadRequest, "invalid body", connector.ErrInvalidPayload, false)
+		}
 		return
 	}
 	verifyErr := egress.VerifySignature(

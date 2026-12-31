@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,14 +19,21 @@ import (
 
 func qqMediaAdapter(t *testing.T, baseURL string, client *http.Client) *Adapter {
 	t.Helper()
+	var trusted []string
+	if parsed, err := url.Parse(baseURL); err == nil && parsed.Hostname() != "" {
+		// 测试夹具显式把本地 httptest 主机加入可信媒体主机；默认配置仍拒绝
+		// 任意第三方 URL（见 #902 回归测试）。
+		trusted = []string{parsed.Hostname()}
+	}
 	a, err := New(Config{
-		Account:    identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
-		AppID:      "qq-app-557",
-		AppSecret:  "qq-app-secret-557",
-		Mode:       "ws",
-		BaseURL:    baseURL,
-		TokenURL:   baseURL + "/token",
-		HTTPClient: client,
+		Account:           identity.AccountRef{Tenant: "t", Platform: "qq", Account: "1"},
+		AppID:             "qq-app-557",
+		AppSecret:         "qq-app-secret-557",
+		Mode:              "ws",
+		BaseURL:           baseURL,
+		TokenURL:          baseURL + "/token",
+		TrustedMediaHosts: trusted,
+		HTTPClient:        client,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

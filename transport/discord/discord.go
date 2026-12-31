@@ -21,6 +21,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
@@ -56,6 +57,11 @@ type Config struct {
 	// 判定。gateway 模式会从 READY/会话状态学习并刷新；interactions 模式可在
 	// 未连接 gateway 时通过该字段提供，缺失时保持 mention-aware 但不标 IsSelf。
 	BotUserID string
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 interactions HTTP 服务器超时；
+	// 零值使用 10s/30s/120s。
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -108,6 +114,17 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ReplayWindow == 0 {
 		cfg.ReplayWindow = webhooktime.DefaultWindow
 	}
+	timeouts, err := inboundhttp.Timeouts{
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}.Normalize()
+	if err != nil {
+		return nil, fmt.Errorf("discord: %w", err)
+	}
+	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
+	cfg.ReadTimeout = timeouts.ReadTimeout
+	cfg.IdleTimeout = timeouts.IdleTimeout
 	a := &Adapter{
 		cfg:     cfg,
 		events:  make(chan transport.Delivery, cfg.EventBufferSize),
@@ -278,7 +295,15 @@ func (a *Adapter) startInteractions() error {
 	if err != nil {
 		return fmt.Errorf("discord: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("discord: server: %w", err)
+	}
 	a.mu.Lock()
 	a.server = srv
 	a.ln = ln
