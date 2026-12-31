@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
@@ -635,20 +636,22 @@ func fillMessage(ev *event.Event, m *message, edited bool, botID int64, botUsern
 	ev.Caps.CanDelete = true
 }
 
+// stripBotCommand 只移除首个命令 token 上匹配的 @username 后缀，
+// 其余参数（含换行、制表符与连续空白）按原始字节保留（#900）。
 func stripBotCommand(text, username string) string {
 	if username == "" || !strings.HasPrefix(text, "/") {
 		return text
 	}
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
+	end := strings.IndexFunc(text, unicode.IsSpace)
+	if end < 0 {
+		end = len(text)
+	}
+	token := text[:end]
+	suffix := "@" + username
+	if len(token) <= len(suffix) || !strings.EqualFold(token[len(token)-len(suffix):], suffix) {
 		return text
 	}
-	suffix := "@" + username
-	if len(fields[0]) > len(suffix) && strings.EqualFold(fields[0][len(fields[0])-len(suffix):], suffix) {
-		fields[0] = fields[0][:len(fields[0])-len(suffix)]
-		return strings.Join(fields, " ")
-	}
-	return text
+	return token[:len(token)-len(suffix)] + text[end:]
 }
 
 func parseMentions(text string, entities []entity, botID int64, botUsername string) []event.User {
@@ -1090,6 +1093,147 @@ func (a *Adapter) ticket(key string) string {
 	return a.tickets.Get(key)
 }
 
+// maxTelegramResponseBytes 是 Bot API 响应体读取上限。
+const maxTelegramResponseBytes = 8 << 20
+
+// redactedError 在保留底层错误链（便于 errors.Is/As）的同时，只暴露脱敏文本。
+// Error() 不会再次格式化底层 *url.Error 中的完整 Bot API URL（#900）。
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+// Error 实现 error。
+func (e *redactedError) Error() string { return e.msg }
+
+// Unwrap 返回脱敏后的底层错误。
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// redactTelegramText 抹掉 bot token、请求 endpoint 与 BaseURL，避免错误文本、
+// 日志、健康状态与 DLQ 记录泄漏凭据（#900）。
+func (a *Adapter) redactTelegramText(text string, extras ...string) string {
+	if text == "" {
+		return text
+	}
+	// 先替换完整 URL（可能包含 token），再兜底替换 token，避免残留 URL 片段。
+	for _, secret := range extras {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	if a.cfg.BaseURL != "" {
+		text = strings.ReplaceAll(text, a.cfg.BaseURL, "[REDACTED]")
+	}
+	if a.cfg.Token != "" {
+		// 连同 Bot API 路径前缀一起替换，避免残留 /bot[REDACTED]/... 片段。
+		text = strings.ReplaceAll(text, "/file/bot"+a.cfg.Token, "[REDACTED]")
+		text = strings.ReplaceAll(text, "/bot"+a.cfg.Token, "[REDACTED]")
+		text = strings.ReplaceAll(text, a.cfg.Token, "[REDACTED]")
+	}
+	return text
+}
+
+// redactError 在错误文本包含敏感信息时返回脱敏错误，否则原样返回以保留错误类型。
+func (a *Adapter) redactError(err error, extras ...string) error {
+	if err == nil {
+		return nil
+	}
+	raw := err.Error()
+	safe := a.redactTelegramText(raw, extras...)
+	if safe == raw {
+		return err
+	}
+	return &redactedError{msg: safe, cause: errors.New(safe)}
+}
+
+func (a *Adapter) endpoint(method string) string {
+	return a.cfg.BaseURL + "/bot" + a.cfg.Token + "/" + method
+}
+
+// sanitizeRequestError 把请求执行错误转成脱敏错误：剥离 *url.Error 外壳，避免
+// 其 URL 字段通过 Error()/errors.As 暴露，同时保留 context 取消/超时错误链。
+func (a *Adapter) sanitizeRequestError(method, endpoint string, err error) error {
+	if err == nil {
+		return nil
+	}
+	cause := err
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		if urlErr.Err != nil {
+			cause = urlErr.Err
+		} else {
+			cause = nil
+		}
+	}
+	text := "request failed"
+	if cause != nil {
+		raw := cause.Error()
+		text = a.redactTelegramText(raw, endpoint)
+		if text != raw {
+			// 底层文本也含敏感信息时替换为脱敏错误，避免 Unwrap 后再次泄漏。
+			cause = errors.New(text)
+		}
+	}
+	return &redactedError{
+		msg:   fmt.Sprintf("telegram: %s request failed: %s", a.redactTelegramText(method, endpoint), text),
+		cause: cause,
+	}
+}
+
+// executeRequest 集中构造并执行 Telegram Bot API 请求，统一处理响应读取与
+// 错误脱敏/分类（#900）。
+func (a *Adapter) executeRequest(ctx context.Context, method, contentType string, body io.Reader) (*apiResponse, error) {
+	endpoint := a.endpoint(method)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return nil, a.sanitizeRequestError(method, endpoint, err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, a.sanitizeRequestError(method, endpoint, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTelegramResponseBytes))
+	if err != nil {
+		return nil, a.sanitizeRequestError(method, endpoint, err)
+	}
+	return a.classifyAPIResponse(endpoint, resp.StatusCode, raw)
+}
+
+// classifyAPIResponse 是 call/sendFile 共用的 API 响应/错误分类器（#900）：
+// 429 + retry_after 映射为 *transport.RateLimitedError，其余非 ok 响应保留
+// Telegram error_code/description（非 JSON 错误也保留 HTTP 状态），并对描述脱敏。
+func (a *Adapter) classifyAPIResponse(endpoint string, status int, raw []byte) (*apiResponse, error) {
+	var api apiResponse
+	if err := jsonx.Unmarshal(raw, &api); err != nil {
+		// #267：非 JSON 的 4xx/5xx 响应也要保留 HTTP 错误码，避免永久鉴权失败
+		// 被当成可重试的解码/网络错误。
+		if status >= http.StatusBadRequest {
+			description := strings.TrimSpace(string(raw))
+			if description == "" {
+				description = http.StatusText(status)
+			}
+			return nil, &apiError{Code: status, Description: a.redactTelegramText(description, endpoint)}
+		}
+		return nil, fmt.Errorf("telegram: decode response (status %d): %w", status, a.redactError(err, endpoint))
+	}
+	if !api.OK {
+		code := api.ErrorCode
+		if code == 0 {
+			code = status
+		}
+		description := a.redactTelegramText(api.Description, endpoint)
+		if code == http.StatusTooManyRequests && api.Parameters.RetryAfter > 0 {
+			return nil, &transport.RateLimitedError{
+				After:   time.Duration(api.Parameters.RetryAfter) * time.Second,
+				Message: description,
+			}
+		}
+		return nil, &apiError{Code: code, Description: description}
+	}
+	return &api, nil
+}
+
 func (a *Adapter) sendFile(ctx context.Context, method string, params map[string]any) (transport.Receipt, error) {
 	field := strings.TrimSuffix(method, "File")
 	field = strings.ToLower(strings.TrimPrefix(field, "send"))
@@ -1100,7 +1244,7 @@ func (a *Adapter) sendFile(ctx context.Context, method string, params map[string
 	delete(params, field+"_file")
 	file, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("telegram: open media: %w", err)
+		return "", a.redactError(fmt.Errorf("telegram: open media: %w", err))
 	}
 	defer func() { _ = file.Close() }()
 	var buf bytes.Buffer
@@ -1123,35 +1267,17 @@ func (a *Adapter) sendFile(ctx context.Context, method string, params map[string
 	}
 	part, err := writer.CreateFormFile(field, filepath.Base(path))
 	if err != nil {
-		return "", err
+		return "", a.redactError(err)
 	}
 	if _, err := io.Copy(part, file); err != nil {
-		return "", err
+		return "", a.redactError(err)
 	}
 	if err := writer.Close(); err != nil {
-		return "", err
+		return "", a.redactError(err)
 	}
-	endpoint := a.cfg.BaseURL + "/bot" + a.cfg.Token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+	api, err := a.executeRequest(ctx, method, writer.FormDataContentType(), &buf)
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return "", err
-	}
-	var api apiResponse
-	if err := jsonx.Unmarshal(raw, &api); err != nil {
-		return "", fmt.Errorf("telegram: decode file response: %w", err)
-	}
-	if !api.OK {
-		return "", fmt.Errorf("telegram: api error %d: %s", api.ErrorCode, api.Description)
 	}
 	var msg struct {
 		MessageID int64 `json:"message_id"`
@@ -1170,50 +1296,17 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 	if params != nil {
 		raw, err := jsonx.Marshal(params)
 		if err != nil {
-			return err
+			return a.redactError(err)
 		}
 		body = raw
 	}
-	endpoint := a.cfg.BaseURL + "/bot" + a.cfg.Token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	api, err := a.executeRequest(ctx, method, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return err
-	}
-	var api apiResponse
-	if err := jsonx.Unmarshal(raw, &api); err != nil {
-		// #267：非 JSON 的 4xx/5xx 响应也要保留 HTTP 错误码，避免永久鉴权失败
-		// 被当成可重试的解码/网络错误。
-		if resp.StatusCode >= http.StatusBadRequest {
-			description := strings.TrimSpace(string(raw))
-			if description == "" {
-				description = http.StatusText(resp.StatusCode)
-			}
-			return &apiError{Code: resp.StatusCode, Description: description}
-		}
-		return fmt.Errorf("telegram: decode response (status %d): %w", resp.StatusCode, err)
-	}
-	if !api.OK {
-		if api.ErrorCode == http.StatusTooManyRequests && api.Parameters.RetryAfter > 0 {
-			return &transport.RateLimitedError{
-				After:   time.Duration(api.Parameters.RetryAfter) * time.Second,
-				Message: api.Description,
-			}
-		}
-		return &apiError{Code: api.ErrorCode, Description: api.Description}
 	}
 	if out != nil && len(api.Result) > 0 {
 		if err := jsonx.Unmarshal(api.Result, out); err != nil {
-			return fmt.Errorf("telegram: decode result: %w", err)
+			return fmt.Errorf("telegram: decode result: %w", a.redactError(err, a.endpoint(method)))
 		}
 	}
 	return nil
