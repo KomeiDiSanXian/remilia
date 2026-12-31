@@ -391,7 +391,7 @@ diags = plugin.DiagnoseConfig(desc, rawConfig)      // 同 ValidateConfig + Vali
 - `pctx.Metrics.Add(plugin.MetricFamily{...})`：注册 `remilia_v2_plugin_<plugin>_<name>` 指标族（counter/gauge），自动带 `node/plugin/scope/account` 标签；重复/冲突指标名与敏感标签被拒绝，单次抓取基数/标签长度有界，采集 panic/超时隔离。
 - `pctx.Health.Set(state, reason)`：上报 `healthy`/`degraded`/`unhealthy`（后两者必须给原因），暴露于 `GET /api/v1/plugins/health`；默认不影响 `/readyz`，需显式配置 `admin.plugin_health_affects_ready: true` 才让 `unhealthy` 阻塞就绪。
 - `pctx.DoctorChecks.Add(plugin.DoctorCheck{...})`：注册带超时（默认 5s、最大 10s）的 doctor 检查，名称稳定为 `plugin.<plugin>.<name>`（account scope 含账号 key）；单项失败/超时/panic 不影响其他检查，输出经过密钥脱敏与长度有界。
-- `pctx.AdminRoutes.Add(plugin.AdminRoute{...})`：在 `/api/v1/plugins/<plugin>/<path>`（account scope 带 `/accounts/<tenant>/<platform>/<account>`）注册显式 `RequiredRole`（`viewer`/`operator`/`owner`）路由；拒绝空路径、通配符、穿越、保留前缀与 nil handler，派发带角色复核、请求/响应体上限、超时、panic 恢复和脱敏。
+- `pctx.AdminRoutes.Add(plugin.AdminRoute{...})`：在 `/api/v1/plugins/<plugin>/<path>`（account scope 带 `/accounts/<tenant>/<platform>/<account>`）注册显式 `RequiredRole`（`viewer`/`operator`/`owner`）路由；拒绝空路径、通配符、穿越、保留前缀与 nil handler，派发带角色复核、请求/响应体上限、超时、panic 恢复和脱敏。非读方法进入控制面审计/幂等 mutation 路径（`Idempotency-Key` 重放/冲突、缓冲响应重放），GET/HEAD 保持只读行为（#920）。
 
 注册只在生命周期成功提交后原子生效：失败的 Setup/Activate/Reload 不留下孤儿注册，失败的 `Reload` 保留旧注册，Disable/Teardown 移除全部注册并使旧实例的 `Health` 句柄失效。示例见 [`examples/plugins/opsstatus`](https://github.com/KomeiDiSanXian/remilia/tree/master/examples/plugins/opsstatus) 与对应测试；完整 API 与限制见 [v2 插件 API 参考](plugin-api.md)。
 

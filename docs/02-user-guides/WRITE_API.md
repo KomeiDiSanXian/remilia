@@ -79,7 +79,7 @@ admin:
 | GET | `/metrics` | viewer | Prometheus |
 | GET | `/api/v1/logs` | viewer | 审计查询（需配置 audit store） |
 | GET | `/api/v1/plugins/health` | viewer | 插件上报的结构化健康状态（`healthy`/`degraded`/`unhealthy` + 脱敏原因，仅上报过的插件；#426） |
-| * | `/api/v1/plugins/<plugin>/<relative>` | 路由声明 | 插件注册的 RBAC admin 路由；account scope 前缀为 `/accounts/<tenant>/<platform>/<account>`；方法/路径/角色在注册时校验（#426） |
+| * | `/api/v1/plugins/<plugin>/<relative>` | 路由声明 | 插件注册的 RBAC admin 路由；account scope 前缀为 `/accounts/<tenant>/<platform>/<account>`；方法/路径/角色在注册时校验（#426）；非读方法统一走审计/幂等 mutation 路径（#920），GET/HEAD 保持只读 |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 账号 handover（#236） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/resume` | operator | 恢复本节点已 drain 账号（#430）；未知账号 404、非法转换/放置拒绝 409 |
 | POST | `/api/v1/accounts/drain-all` | operator | 节点级 drain 本节点持有账号（#430），逐账号返回结果 |
@@ -129,7 +129,7 @@ admin:
 | 502 | 插件 admin 路由响应超过 256KiB（`plugin_response_too_large`） |
 | 504 | 插件 admin 路由超过声明的超时（默认 10s，最大 30s；客户端取消映射 408） |
 
-插件 admin 路由（#426）在 `/api/v1/plugins/<plugin>/` 命名空间下注册，注册时拒绝空路径、通配符、路径穿越、保留前缀与 nil handler；派发前再次校验路由声明的 `RequiredRole`（viewer `<` operator `<` owner），非 GET 方法仍受全局 operator 下限约束。响应在独立超时内缓冲并统一脱敏（admin token、插件配置密钥（含 ConfigSchema 任意键名声明的 `ConfigTypeSecret`/`Secret:true` 值，#606）与 Bearer/userinfo/query 凭据形态替换为 `<redacted>`），非法/危险响应头被丢弃。插件健康默认不影响 `/readyz`；显式配置 `admin.plugin_health_affects_ready: true` 后，`unhealthy` 插件会让 `/readyz` 返回 503（`degraded` 不阻塞，`/healthz` 不受影响）。
+插件 admin 路由（#426）在 `/api/v1/plugins/<plugin>/` 命名空间下注册，注册时拒绝空路径、通配符、路径穿越、保留前缀与 nil handler；派发前再次校验路由声明的 `RequiredRole`（viewer `<` operator `<` owner），非 GET 方法仍受全局 operator 下限约束。响应在独立超时内缓冲并统一脱敏（admin token、插件配置密钥（含 ConfigSchema 任意键名声明的 `ConfigTypeSecret`/`Secret:true` 值，#606）与 Bearer/userinfo/query 凭据形态替换为 `<redacted>`），非法/危险响应头被丢弃。非读方法（POST/PUT/PATCH/DELETE，方法名按大小写规范化）进入与核心写端点相同的 `handleMutation` 路径（#920）：支持 `Idempotency-Key` 重放/冲突，缓冲响应按原始状态码/正文/白名单响应头（含 `Content-Type`）重放；成功、handler 解析/业务失败、角色拒绝、超时、panic、请求/响应超限和未匹配写路由都会产生审计（action `plugin.route.<plugin>`，target `<METHOD> <path>`，含 actor/role/request-id/status/result，密钥统一脱敏且不保存响应原文），5xx/超时不写入幂等记录（与其他写端点一致）。GET/HEAD 读方法保持原只读行为，不要求也不消费幂等键；插件在请求处理期间被禁用/重载时，审计、响应与幂等重放使用请求开始时的路由密钥快照脱敏。插件健康默认不影响 `/readyz`；显式配置 `admin.plugin_health_affects_ready: true` 后，`unhealthy` 插件会让 `/readyz` 返回 503（`degraded` 不阻塞，`/healthz` 不受影响）。
 
 错误响应统一为：
 
@@ -178,9 +178,9 @@ curl -s -X POST -H "Authorization: Bearer $OPERATOR_TOKEN" \
   同一指纹并重放（#919）。同一个 key 但指纹不同返回 `409`，错误码 `idempotency_conflict`。
   带 key 的请求体上限 1MiB，超出返回 `413`。配置校验/写入/回滚的幂等语义相同（见下文）。
 - 命中记录时返回原始状态码/脱敏后的响应体，并带 `Idempotency-Replayed: true`；记录保存
-  并恢复选定响应头（`ETag`/`Location`/`Retry-After`），例如配置写入的 `ETag` 在重放
-  （含重启后）保持不变（#919）。`X-Request-Id` 是**当前**请求的 id，响应体里的
-  `request_id` 保持第一次的值。
+  并恢复选定响应头（`ETag`/`Location`/`Retry-After`；插件 admin 路由响应另保留
+  `Content-Type`），例如配置写入的 `ETag` 在重放（含重启后）保持不变（#919/#920）。
+  `X-Request-Id` 是**当前**请求的 id，响应体里的 `request_id` 保持第一次的值。
 - 幂等记录在写入前先对响应 payload 做结构化脱敏，并对序列化字节做 JSON 转义变体兜底
   清洗；记录文件不保存 admin token、配置密钥及其 JSON 转义形式，旧记录重放时也会再次
   清洗在线响应（#919）。
@@ -197,9 +197,11 @@ curl -s -X POST -H "Authorization: Bearer $OPERATOR_TOKEN" \
 ## 审计
 
 每一次到达处理链的写请求都会产生一条审计，包括成功、业务失败、冲突、超时、
-角色拒绝（403）、未鉴权（401）和幂等重放。默认写入
-`data/admin-audit.jsonl`（JSONL、0600、逐条 fsync），也可通过 `admin.audit_path`
-覆盖；未配置可写路径时退回标准日志。
+角色拒绝（403）、未鉴权（401）和幂等重放。插件 admin 非读路由的审计 action 为
+`plugin.route.<plugin>`、target 为 `<METHOD> <path>`（含 actor/role/request-id/
+status/result，不记录查询串或秘密）；未匹配写路由记录 `plugin.route` 失败审计
+（#920）。默认写入 `data/admin-audit.jsonl`（JSONL、0600、逐条 fsync），也可通过
+`admin.audit_path` 覆盖；未配置可写路径时退回标准日志。
 
 字段：
 
