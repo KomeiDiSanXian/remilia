@@ -303,6 +303,15 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   同样校验目标存活/匹配并重指向，仅在不存在匹配存活对象时删除；瞬时后端错误不当作孤儿。
   同一 hash 与并发 Put/Delete 交错后若目标重新存活，条件删除后会复核并恢复索引，避免
   留下悬空指针或误删存活索引（#572）。
+- 本地文件后端读取时同样校验明文 sha256（`Open` 以流式哈希校验后返回文件句柄，
+  `Get`/`Open` 解密后校验）：本地对象缺失时尝试从 `media.Config.ObjectStore` 镜像
+  原子恢复；本地对象 hash 不匹配时隔离（删除）损坏本地文件并尝试从镜像恢复，
+  无镜像或镜像确认缺失时返回 typed `ErrCorrupt` 并移除索引条目；密文认证失败
+  （错误密钥/损坏密文）仍返回 typed `ErrNoKey`/`ErrUnknownKey`/`ErrWrongKey`，
+  不自动隔离本地对象。读取路径**从不调用**对象后端 `Delete`：只有本地缺失且后端
+  明确返回 `ErrNotFound` 才清理本地索引元数据；后端瞬时错误（超时/5xx/网络等）
+  保留索引条目与镜像并返回包装错误，重试可直接从镜像恢复。配置镜像时，打开本地
+  索引会保留本地文件缺失的条目以便恢复；纯本地缓存仍按原行为丢弃缺失文件条目。
 - 读取时重新计算 sha256：缺失返回 typed `media.ErrNotFound`（miss），内容不匹配返回
   typed `media.ErrCorrupt` 并隔离删除该记录，之后访问按 miss 处理；损坏/截断 header
   同样归类为 `ErrCorrupt`。加密对象解密认证失败（密文损坏或 keyring 中同 id 密钥
@@ -364,12 +373,26 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
 
 ### 7.1 加密格式与读取顺序
 
-- **明文对象**：不以 `RMEDIAC1`/`RMEDIAC2` 开头的对象按明文读取（兼容开启加密前的历史缓存）。
+- **明文对象**：普通明文对象按原始字节保存与读取（兼容开启加密前的历史缓存）。
+  若未启用加密时内容以 `RMEDIAC1`/`RMEDIAC2` 或明文转义前缀 `RMEDIAP1` 开头，
+  写入时保存为 `RMEDIAP1|原始字节`（仅剥离一层，因此任意字节包括 `RMEDIAP1`
+  本身都可无损往返），读取时先剥离转义前缀再校验 sha256，与密文格式无歧义；
+  该转义对 local 文件与共享对象记录的内容字节一致生效（#906）。
 - **历史 `RMEDIAC1`**：`encrypt_key` 单密钥写入的 `magic("RMEDIAC1")|nonce|ciphertext`（AES-GCM），
   继续可读；`encrypt_key` 映射为 key id `legacy`。配置 keyring 时可用 `encrypt_key` 保留旧
   legacy 密钥，或提供 id 为 `legacy` 的 keyring key 解密历史对象。
 - **`RMEDIAC2`**：`magic("RMEDIAC2")|uint16 keyIDLen|keyID|nonce|ciphertext`，头部作为 AAD；
   新写入使用 `media.encryption.active_key_id` 对应密钥，读取按头部 key id 从 keyring 选择密钥。
+- **历史魔数明文兼容（#906）**：修复前未加密写入且以 `RMEDIAC1`/`RMEDIAC2` 开头的
+  明文对象仍可读：解码时若原始字节自身的 sha256 等于内容寻址 hash，则按历史明文
+  返回（真实密文的原始字节 hash 不会等于明文 hash，不改变 `ErrNoKey` 等语义）；
+  `remilia media rekey` 会将其按明文迁移为 active key 密文。`KeyReport`/doctor 仅
+  读取对象头前缀，对此类极少数历史对象可能仍按魔数计入 legacy/keyed，完成 rekey
+  后恢复一致。
+- **格式/迁移影响**：未以保留前缀开头的历史明文、`RMEDIAC1` 与 `RMEDIAC2` 密文字节
+  格式不变；新写入的魔数前缀明文使用新转义格式 `RMEDIAP1`。回退到不支持该转义的
+  旧版本会把 `RMEDIAP1` 当作原始内容返回，因此升级/回滚须在同一版本线内进行或
+  先迁移/清空受影响缓存（预发布数据不保证跨版本兼容）。
 - **错误语义**：完全没有可用密钥配置时读取加密对象返回 `ErrNoKey`；key id 已从 keyring 移除
   返回 `ErrUnknownKey`（错误文本包含 key id、不含密钥材料，并提示保留旧 key 或运行 rekey）；
   同 key id 错误材料/密文损坏返回 `ErrWrongKey`（对象后端同时归类为 `ErrCorrupt` 且不隔离

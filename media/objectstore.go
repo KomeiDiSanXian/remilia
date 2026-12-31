@@ -907,15 +907,16 @@ func (s *ObjectStore) fetchAndVerify(ctx context.Context, hash string, entry Ent
 	if recEntry.Hash != hash {
 		return nil, info, fmt.Errorf("%w: record hash mismatch", ErrCorrupt)
 	}
-	plain, err := s.crypto.decrypt(raw)
+	plain, _, err := s.crypto.decodeAndVerify(raw, hash)
 	if err != nil {
 		if errors.Is(err, ErrNoKey) || errors.Is(err, ErrUnknownKey) {
 			return nil, info, err
 		}
+		if errors.Is(err, errHashMismatch) {
+			// 内容 hash 不一致（非认证解密失败）同样可隔离删除。
+			return nil, info, err
+		}
 		return nil, info, fmt.Errorf("%w: %w: %w", ErrCorrupt, errObjectDecrypt, err)
-	}
-	if HashBytes(plain) != hash {
-		return nil, info, fmt.Errorf("%w: content hash mismatch", ErrCorrupt)
 	}
 	return plain, info, nil
 }

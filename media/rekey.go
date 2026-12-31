@@ -305,22 +305,15 @@ func (s *FileStore) Rekey(ctx context.Context, opts RekeyOptions) (RekeyReport, 
 			return report, fmt.Errorf("media: rekey read object: %w", err)
 		}
 		report.Scanned++
-		cls, err := s.crypto.classifyRaw(raw)
+		origCls, origClsErr := s.crypto.classifyRaw(raw)
+		plain, cls, err := s.crypto.decodeAndVerify(raw, entry.Hash)
 		if err != nil {
 			s.mu.Unlock()
 			report.Failed++
+			if errors.Is(err, errHashMismatch) {
+				return report, fmt.Errorf("%w: rekey content hash mismatch for %s", ErrCorrupt, entry.Hash)
+			}
 			return report, err
-		}
-		plain, err := s.crypto.decrypt(raw)
-		if err != nil {
-			s.mu.Unlock()
-			report.Failed++
-			return report, err
-		}
-		if HashBytes(plain) != entry.Hash {
-			s.mu.Unlock()
-			report.Failed++
-			return report, fmt.Errorf("%w: rekey content hash mismatch for %s", ErrCorrupt, entry.Hash)
 		}
 		if cls.encrypted && cls.keyID == s.crypto.activeKeyID() {
 			report.AlreadyActive++
@@ -362,7 +355,7 @@ func (s *FileStore) Rekey(ctx context.Context, opts RekeyOptions) (RekeyReport, 
 			}
 		}
 		report.Migrated++
-		if cls.encrypted && cls.keyID != s.crypto.activeKeyID() {
+		if origClsErr == nil && origCls.encrypted && origCls.keyID != s.crypto.activeKeyID() {
 			report.OldKeyObjects--
 		}
 		if cls.kind == "legacy" {
@@ -588,16 +581,13 @@ func (s *ObjectStore) rekeyObject(ctx context.Context, hash string, limit int64,
 		if entry.Hash != hash {
 			return fmt.Errorf("%w: record hash mismatch", ErrCorrupt)
 		}
-		cls, err := s.crypto.classifyRaw(raw)
+		origCls, origClsErr := s.crypto.classifyRaw(raw)
+		plain, cls, err := s.crypto.decodeAndVerify(raw, hash)
 		if err != nil {
+			if errors.Is(err, errHashMismatch) {
+				return fmt.Errorf("%w: rekey content hash mismatch for %s", ErrCorrupt, hash)
+			}
 			return err
-		}
-		plain, err := s.crypto.decrypt(raw)
-		if err != nil {
-			return err
-		}
-		if HashBytes(plain) != hash {
-			return fmt.Errorf("%w: rekey content hash mismatch for %s", ErrCorrupt, hash)
 		}
 		if cls.encrypted && cls.keyID == s.crypto.activeKeyID() {
 			report.Scanned++
@@ -634,7 +624,7 @@ func (s *ObjectStore) rekeyObject(ctx context.Context, hash string, limit int64,
 		}
 		report.Scanned++
 		report.Migrated++
-		if cls.encrypted && cls.keyID != s.crypto.activeKeyID() {
+		if origClsErr == nil && origCls.encrypted && origCls.keyID != s.crypto.activeKeyID() {
 			report.OldKeyObjects--
 		}
 		if cls.kind == "legacy" {
