@@ -94,8 +94,21 @@ type Plugin struct {
 	roleOrigins map[string]roleOrigin
 	// userRoles 是 user -> 角色名集合，持久化到 roles:<user>。
 	userRoles map[string]map[string]bool
+	// builtinRanks 是 owners/admins/trusted 的合并等级索引（setup 构建；
+	// 直接构造的测试 Plugin 为 nil 时回退到三个原始 map）。
+	builtinRanks map[string]int
+	// authIndex 按用户缓存热路径所需的内置等级与直接授权快照（setup/写操作维护）；
+	// 为 nil 时回退到原始 grants/userRoles map，保证直接构造的测试 Plugin 仍正确。
+	authIndex map[string]*authEntry
 	// audit 写入结构化审计记录；未启用 auditlog 时为 nil（空操作）。
 	audit func(plugin.AuditRecord)
+}
+
+// authEntry 是 Authorize 热路径的只读快照；写操作在 p.mu 下整体替换。
+type authEntry struct {
+	rank      int
+	exact     []string
+	wildcards []string
 }
 
 // Config 是 plugins.permission 的类型化配置，同时作为 ConfigSchema 的唯一来源。
@@ -163,6 +176,7 @@ func setup(pctx *plugin.Context) (any, error) {
 	if p.resolver != nil && pctx.Account != nil {
 		p.applyIdentityAliases(pctx.Ctx, *pctx.Account)
 	}
+	p.rebuildAuthIndexes()
 	if pctx.Engine != nil {
 		pctx.Engine.SetAuthorizer(p)
 		registerCommands(pctx.Engine, p)
@@ -580,6 +594,78 @@ func (p *Plugin) applyIdentityAliases(ctx context.Context, account identity.Acco
 			}
 		}
 	}
+	p.rebuildBuiltinRanksLocked()
+	if p.authIndex != nil {
+		p.rebuildAuthIndexEntriesLocked()
+	}
+}
+
+// rebuildAuthIndexes 在 setup/load 与 identity alias 合并完成后构建热路径索引。
+func (p *Plugin) rebuildAuthIndexes() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rebuildBuiltinRanksLocked()
+	p.authIndex = make(map[string]*authEntry)
+	p.rebuildAuthIndexEntriesLocked()
+}
+
+// rebuildBuiltinRanksLocked 把三个内置身份集合合并为一次 map 查询；调用方持有 p.mu。
+func (p *Plugin) rebuildBuiltinRanksLocked() {
+	ranks := make(map[string]int, len(p.owners)+len(p.admins)+len(p.trusted))
+	for id := range p.trusted {
+		ranks[id] = rankTrusted
+	}
+	for id := range p.admins {
+		ranks[id] = rankAdmin
+	}
+	for id := range p.owners {
+		ranks[id] = rankOwner
+	}
+	p.builtinRanks = ranks
+}
+
+func (p *Plugin) rebuildAuthIndexEntriesLocked() {
+	if p.authIndex == nil {
+		return
+	}
+	p.authIndex = make(map[string]*authEntry, len(p.grants)+len(p.builtinRanks))
+	for id := range p.grants {
+		p.refreshAuthEntryLocked(id)
+	}
+	for id := range p.builtinRanks {
+		p.refreshAuthEntryLocked(id)
+	}
+}
+
+func isWildcardGrant(permission string) bool {
+	return len(permission) > 0 && permission[len(permission)-1] == '*'
+}
+
+// refreshAuthEntryLocked 重新生成某用户的热路径快照；调用方持有 p.mu。
+func (p *Plugin) refreshAuthEntryLocked(userID string) {
+	if p.authIndex == nil {
+		return
+	}
+	grants := p.grants[userID]
+	rank := 0
+	if len(p.builtinRanks) > 0 {
+		rank = p.builtinRanks[userID]
+	}
+	if rank == 0 && len(grants) == 0 {
+		delete(p.authIndex, userID)
+		return
+	}
+	entry := &authEntry{rank: rank}
+	for perm := range grants {
+		if isWildcardGrant(perm) {
+			entry.wildcards = append(entry.wildcards, perm)
+		} else {
+			entry.exact = append(entry.exact, perm)
+		}
+	}
+	sort.Strings(entry.exact)
+	sort.Strings(entry.wildcards)
+	p.authIndex[userID] = entry
 }
 
 // visibleIDs 返回权限查询需要检查的键：原始 UID 与解析后的主体。
@@ -630,20 +716,24 @@ func (p *Plugin) syncSubject(ctx context.Context, subject string) {
 				p.grants = make(map[string]map[string]bool)
 			}
 			p.grants[subject] = set
+			p.refreshAuthEntryLocked(subject)
 			p.mu.Unlock()
 		} else {
 			p.mu.Lock()
 			delete(p.grants, subject)
+			p.refreshAuthEntryLocked(subject)
 			p.mu.Unlock()
 		}
 	case errors.Is(err, state.ErrNotFound):
 		p.mu.Lock()
 		delete(p.grants, subject)
+		p.refreshAuthEntryLocked(subject)
 		p.mu.Unlock()
 	default:
 		// 共享存储错误 fail closed，不保留旧授权缓存。
 		p.mu.Lock()
 		delete(p.grants, subject)
+		p.refreshAuthEntryLocked(subject)
 		p.mu.Unlock()
 	}
 
@@ -815,28 +905,118 @@ func (p *Plugin) invalidateSharedRole(name string, force bool) {
 	delete(p.roleOrigins, name)
 }
 
-// allowsLocked 判断直接授权或角色权限是否覆盖 required；调用方持有 p.mu。
-func (p *Plugin) allowsLocked(ids []string, required string) bool {
-	for _, id := range ids {
-		grants := p.grants[id]
-		if grants[required] || grants["*"] {
-			return true
+func (p *Plugin) allowsRolesLocked(id, required string) bool {
+	if len(p.userRoles) == 0 {
+		return false
+	}
+	for roleName := range p.userRoles[id] {
+		role, ok := p.roleLocked(roleName)
+		if !ok {
+			continue
 		}
-		for have := range grants {
+		for _, have := range role.Permissions {
 			if permissionAllows(have, required) {
 				return true
 			}
 		}
-		for roleName := range p.userRoles[id] {
-			role, ok := p.roleLocked(roleName)
-			if !ok {
-				continue
+	}
+	return false
+}
+
+// allowsOneLocked 判断单个用户/主体键的直接授权或角色权限是否覆盖 required；
+// 调用方持有 p.mu。用于直接构造 Plugin（authIndex 未构建）的兼容路径。
+func (p *Plugin) allowsOneLocked(id, required string) bool {
+	grants := p.grants[id]
+	if len(grants) > 0 {
+		if grants[required] || grants["*"] {
+			return true
+		}
+		for have := range grants {
+			if isWildcardGrant(have) && permissionAllows(have, required) {
+				return true
 			}
-			for _, have := range role.Permissions {
-				if permissionAllows(have, required) {
-					return true
-				}
+		}
+	}
+	return p.allowsRolesLocked(id, required)
+}
+
+func (p *Plugin) allowsOneResolvedLocked(id string, entry *authEntry, required string) bool {
+	if p.authIndex == nil {
+		return p.allowsOneLocked(id, required)
+	}
+	if entry != nil {
+		for _, have := range entry.exact {
+			if have == required {
+				return true
 			}
+		}
+		for _, have := range entry.wildcards {
+			if permissionAllows(have, required) {
+				return true
+			}
+		}
+	}
+	return p.allowsRolesLocked(id, required)
+}
+
+func (p *Plugin) rankWithEntryLocked(id string, entry *authEntry) int {
+	if p.authIndex == nil {
+		return p.rankLocked(id)
+	}
+	rank := 0
+	if entry != nil {
+		rank = entry.rank
+	}
+	if len(p.userRoles) > 0 {
+		for name := range p.userRoles[id] {
+			if role, ok := p.roleLocked(name); ok && role.Level > rank {
+				rank = role.Level
+			}
+		}
+	}
+	return rank
+}
+
+// authorizeLocked 在已持有 p.mu 读锁时执行等级/权限判定。
+func (p *Plugin) authorizeLocked(primaryID, secondaryID string, groupRole event.GroupRole, permissions []string) bool {
+	var primaryEntry, secondaryEntry *authEntry
+	rank := 0
+	if p.authIndex != nil {
+		primaryEntry = p.authIndex[primaryID]
+		rank = p.rankWithEntryLocked(primaryID, primaryEntry)
+		if secondaryID != "" && secondaryID != primaryID {
+			secondaryEntry = p.authIndex[secondaryID]
+			if r := p.rankWithEntryLocked(secondaryID, secondaryEntry); r > rank {
+				rank = r
+			}
+		}
+	} else {
+		rank = p.rankLocked(primaryID)
+		if secondaryID != "" && secondaryID != primaryID {
+			if r := p.rankLocked(secondaryID); r > rank {
+				rank = r
+			}
+		}
+	}
+	// #217：群角色只授予当前会话的 chat-admin，不再改写账号级 rank。
+	chatAdmin := groupRole == event.GroupRoleOwner || groupRole == event.GroupRoleAdmin
+	for _, required := range permissions {
+		if required == "user" {
+			return true
+		}
+		if required == permChatAdmin && (chatAdmin || rank >= rankAdmin) {
+			return true
+		}
+		requiredRank := permissionRank(required)
+		if requiredRank > 0 && rank >= requiredRank {
+			return true
+		}
+		if p.allowsOneResolvedLocked(primaryID, primaryEntry, required) {
+			return true
+		}
+		if secondaryID != "" && secondaryID != primaryID &&
+			p.allowsOneResolvedLocked(secondaryID, secondaryEntry, required) {
+			return true
 		}
 	}
 	return false
@@ -865,34 +1045,23 @@ func (p *Plugin) Authorize(ctx context.Context, ev event.Event, permissions ...s
 		return false
 	}
 	user := ev.Sender.ID
-	subject := p.subject(ctx, ev.AccountRef(), user)
-	p.syncSubject(ctx, subject)
-	ids := p.visibleIDs(user, subject)
-	p.refreshRolesForIDs(ctx, ids)
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	// rank 由配置的内置身份与已分配角色的最高等级共同决定；
-	// 角色权限在下面按角色索引直接匹配，不在热路径重建 effective 集合。
-	rank := p.rankLockedIDs(ids)
-	// #217：群角色只授予当前会话的 chat-admin，不再改写账号级 rank。
-	chatAdmin := ev.Sender.GroupRole == event.GroupRoleOwner || ev.Sender.GroupRole == event.GroupRoleAdmin
-	for _, required := range permissions {
-		if required == "user" {
-			return true
-		}
-		if required == permChatAdmin && (chatAdmin || rank >= rankAdmin) {
-			return true
-		}
-		requiredRank := permissionRank(required)
-		if requiredRank > 0 && rank >= requiredRank {
-			return true
-		}
-		if p.allowsLocked(ids, required) {
-			return true
+	secondary := ""
+	// 未启用 identity/shared-subject 时跳过 subject 解析与共享刷新钩子，
+	// 避免默认部署在每次鉴权时支付无操作调用开销。
+	if p.resolver != nil || p.subjectStore != nil {
+		subject := p.subject(ctx, ev.AccountRef(), user)
+		p.syncSubject(ctx, subject)
+		ids := p.visibleIDs(user, subject)
+		p.refreshRolesForIDs(ctx, ids)
+		if subject != "" && subject != user {
+			secondary = subject
 		}
 	}
-	return false
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	// rank 由配置的内置身份与已分配角色的最高等级共同决定；
+	// 角色权限在下面按角色索引直接匹配，不在热路径重建 effective 集合。
+	return p.authorizeLocked(user, secondary, ev.Sender.GroupRole, permissions)
 }
 
 // permissionAllows 判断一条已持有的权限串是否覆盖 required。
@@ -1060,6 +1229,7 @@ func (p *Plugin) Grant(ctx context.Context, userID, permission string) error {
 	}
 	_, existed := p.grants[userID][permission]
 	p.grants[userID][permission] = true
+	p.refreshAuthEntryLocked(userID)
 	raw, err := marshalGrantsLocked(p.grants[userID])
 	p.mu.Unlock()
 	if err != nil {
@@ -1105,6 +1275,7 @@ func (p *Plugin) Revoke(ctx context.Context, userID, permission string) error {
 	if p.grants[userID] != nil {
 		delete(p.grants[userID], permission)
 	}
+	p.refreshAuthEntryLocked(userID)
 	empty := len(p.grants[userID]) == 0
 	var raw []byte
 	var err error
@@ -1143,6 +1314,7 @@ func (p *Plugin) restoreGrant(userID, permission string, existed bool) {
 			if len(set) == 0 {
 				delete(p.grants, userID)
 			}
+			p.refreshAuthEntryLocked(userID)
 		}
 		return
 	}
@@ -1153,6 +1325,7 @@ func (p *Plugin) restoreGrant(userID, permission string, existed bool) {
 		p.grants[userID] = make(map[string]bool)
 	}
 	p.grants[userID][permission] = true
+	p.refreshAuthEntryLocked(userID)
 }
 
 // Has 判断用户是否被显式授权。
@@ -1197,6 +1370,7 @@ func (p *Plugin) load(ctx context.Context) error {
 			set[perm] = true
 		}
 		p.grants[user] = set
+		p.refreshAuthEntryLocked(user)
 	}
 	// 自定义角色定义。配置里的 roles 优先于持久化定义：配置是声明式的，
 	// /perm role define 的运行时覆盖在重启后会被配置重新覆盖。
@@ -1289,6 +1463,7 @@ func (p *Plugin) loadShared(ctx context.Context) error {
 			}
 		}
 		p.grants[user] = set
+		p.refreshAuthEntryLocked(user)
 	}
 	roleItems, err := p.subjectStore.List(ctx, namespace, roleKeyPrefix, 0)
 	if err != nil {

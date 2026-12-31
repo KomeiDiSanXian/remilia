@@ -124,6 +124,7 @@ func (p *Plugin) applySharedGrants(userID string, set map[string]bool) {
 	defer p.mu.Unlock()
 	if len(set) == 0 {
 		delete(p.grants, userID)
+		p.refreshAuthEntryLocked(userID)
 		return
 	}
 	if p.grants == nil {
@@ -134,6 +135,7 @@ func (p *Plugin) applySharedGrants(userID string, set map[string]bool) {
 		copied[perm] = true
 	}
 	p.grants[userID] = copied
+	p.refreshAuthEntryLocked(userID)
 }
 
 // applySharedUserRoles 用权威共享角色分配快照替换本地缓存（调用方持有 persistMu）。

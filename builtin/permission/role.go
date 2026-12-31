@@ -881,17 +881,25 @@ func (p *Plugin) lookupRole(name string) (Role, bool) {
 
 func (p *Plugin) rankLocked(userID string) int {
 	rank := 0
-	switch {
-	case p.owners[userID]:
-		rank = rankOwner
-	case p.admins[userID]:
-		rank = rankAdmin
-	case p.trusted[userID]:
-		rank = rankTrusted
+	if p.builtinRanks != nil {
+		if len(p.builtinRanks) > 0 {
+			rank = p.builtinRanks[userID]
+		}
+	} else {
+		switch {
+		case p.owners[userID]:
+			rank = rankOwner
+		case p.admins[userID]:
+			rank = rankAdmin
+		case p.trusted[userID]:
+			rank = rankTrusted
+		}
 	}
-	for name := range p.userRoles[userID] {
-		if role, ok := p.roleLocked(name); ok && role.Level > rank {
-			rank = role.Level
+	if len(p.userRoles) > 0 {
+		for name := range p.userRoles[userID] {
+			if role, ok := p.roleLocked(name); ok && role.Level > rank {
+				rank = role.Level
+			}
 		}
 	}
 	return rank
