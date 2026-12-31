@@ -3,6 +3,7 @@ package ai
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // tokenize 把文本切成检索 token。
@@ -51,6 +52,58 @@ func tokenize(text string) []string {
 	flushWord()
 	flushCJK()
 	return out
+}
+
+// scanLowerTokens 按 tokenize 的规则遍历已小写文本的 token，并把每个
+// token 作为 lower 的子串传给 emit，避免为未匹配的文档 token 分配字符串。
+func scanLowerTokens(lower string, emit func(token string)) {
+	var (
+		wordStart                = -1
+		wordEnd                  = -1
+		cjkPrevStart, cjkPrevEnd = -1, -1
+		cjkCount                 int
+	)
+	flushWord := func() {
+		if wordStart >= 0 {
+			emit(lower[wordStart:wordEnd])
+			wordStart, wordEnd = -1, -1
+		}
+	}
+	flushCJK := func() {
+		if cjkCount == 1 {
+			emit(lower[cjkPrevStart:cjkPrevEnd])
+		}
+		cjkCount = 0
+		cjkPrevStart, cjkPrevEnd = -1, -1
+	}
+	for i := 0; i < len(lower); {
+		r, size := utf8.DecodeRuneInString(lower[i:])
+		end := i + size
+		switch {
+		case isCJK(r):
+			flushWord()
+			if cjkCount == 0 {
+				cjkCount = 1
+			} else {
+				// 连续汉字按相邻二字组切分；每遇到下一个字即可输出上一对。
+				emit(lower[cjkPrevStart:end])
+				cjkCount++
+			}
+			cjkPrevStart, cjkPrevEnd = i, end
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
+			flushCJK()
+			if wordStart < 0 {
+				wordStart = i
+			}
+			wordEnd = end
+		default:
+			flushWord()
+			flushCJK()
+		}
+		i = end
+	}
+	flushWord()
+	flushCJK()
 }
 
 // uniqueTokens 去重并保留首次出现顺序。
