@@ -36,22 +36,44 @@ func newFlakyDedup(err error, failFirst int32, failing bool) *flakyDedup {
 	return d
 }
 
-func (d *flakyDedup) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+func (d *flakyDedup) nextFailure() bool {
 	d.claims.Add(1)
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	shouldFail := d.failing.Load()
 	if d.left > 0 {
 		d.left--
 		shouldFail = true
 	}
-	d.mu.Unlock()
-	if shouldFail {
+	return shouldFail
+}
+
+func (d *flakyDedup) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	if d.nextFailure() {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		return false, d.err
 	}
 	return d.inner.Claim(ctx, key, ttl)
+}
+
+func (d *flakyDedup) ClaimStatus(ctx context.Context, key string, ttl time.Duration) (state.ClaimResult, error) {
+	if d.nextFailure() {
+		if err := ctx.Err(); err != nil {
+			return state.ClaimResult{}, err
+		}
+		return state.ClaimResult{}, d.err
+	}
+	return d.inner.ClaimStatus(ctx, key, ttl)
+}
+
+func (d *flakyDedup) MarkClaimDone(ctx context.Context, key string, ttl time.Duration) error {
+	return d.inner.MarkClaimDone(ctx, key, ttl)
+}
+
+func (d *flakyDedup) MarkClaimFailed(ctx context.Context, key string, ttl time.Duration) error {
+	return d.inner.MarkClaimFailed(ctx, key, ttl)
 }
 
 func (d *flakyDedup) Release(ctx context.Context, key string) error {

@@ -648,6 +648,22 @@ func dispatchReceiptFromContext(ctx context.Context) (transport.Receipt, bool) {
 	return receipt, ok
 }
 
+// dispatchDedupClaimKey 绑定 worker-side dedup claim key，供 handler 成功/失败时
+// 更新 claim 终态（#886）；值在 dispatchOne 取得 claim 后写入，随 handler 上下文传播。
+type dispatchDedupClaimKey struct{}
+
+func withDispatchDedupClaimKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, dispatchDedupClaimKey{}, key)
+}
+
+func dispatchDedupClaimKeyFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	key, ok := ctx.Value(dispatchDedupClaimKey{}).(string)
+	return key, ok
+}
+
 // resolveInteractionAcker 返回交互平台 ACK 的实现。
 //
 // 显式配置优先；否则按 Sources 顺序发现，最后尝试 Codec（嵌入式场景常把
@@ -1950,7 +1966,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			stopLink = context.AfterFunc(r.stopCtx, cancelClaim)
 		}
 		claimKey = r.cfg.Account.Key() + "/" + state.ClaimKey(string(item.stored.Receipt), dispatchEpoch)
-		ok, stopped := r.claimDedup(claimCtx, claimKey)
+		claim, stopped := r.claimDedup(claimCtx, claimKey)
 		stopLink()
 		cancelClaim()
 		if stopped {
@@ -1958,10 +1974,15 @@ func (r *Runtime) dispatchOne(ctx context.Context, item dispatchItem) {
 			// 记录保持 pending，下一次启动重放时继续处理（#534）。
 			return
 		}
-		if !ok {
-			_ = r.commitSpoolFenced(ctx, item.stored.Receipt, dispatchEpoch)
+		if !claim.Acquired {
+			// #886：只有已确认 done 的 claim 才能安全提交 spool；in_progress
+			// （首个 handler 仍在途）或 failed/未知状态必须保持 pending 可重放。
+			if claim.State == state.ClaimStateDone {
+				_ = r.commitSpoolFenced(ctx, item.stored.Receipt, dispatchEpoch)
+			}
 			return
 		}
+		ctx = withDispatchDedupClaimKey(ctx, claimKey)
 	}
 	if !r.ownershipHeldFor(dispatchEpoch) {
 		return
@@ -2018,9 +2039,9 @@ func waitDedupClaimRetry(ctx context.Context, delay time.Duration) error {
 // claimDedup 在 Dedup.Claim 后端失败时按退避重试，避免 delivery 被静默消费。
 //
 // 返回 stopped=true 表示运行期生命周期结束、重试被取消；此时既不调用
-// handler 也不提交 spool，delivery 保持可重放。claim 成功（首次或去重）时
-// stopped=false 且 ok 为 Claim 的结果。
-func (r *Runtime) claimDedup(ctx context.Context, key string) (ok, stopped bool) {
+// handler 也不提交 spool，delivery 保持可重放。claim 成功（首次、done 去重
+// 或失败重试）时 stopped=false；result.State 区分 in_progress/done/failed（#886）。
+func (r *Runtime) claimDedup(ctx context.Context, key string) (state.ClaimResult, bool) {
 	wait := r.dedupRetryWait
 	if wait == nil {
 		wait = waitDedupClaimRetry
@@ -2028,19 +2049,19 @@ func (r *Runtime) claimDedup(ctx context.Context, key string) (ok, stopped bool)
 	delay := dedupClaimBackoffMin
 	reported := false
 	for {
-		claimed, err := r.cfg.Dedup.Claim(ctx, key, r.cfg.ClaimTTL)
+		result, err := r.claimDedupOnce(ctx, key)
 		if err == nil {
-			return claimed, false
+			return result, false
 		}
 		if ctx.Err() != nil {
-			return false, true
+			return state.ClaimResult{}, true
 		}
 		if !reported {
 			reported = true
 			r.report(fmt.Errorf("runtime: dedup claim: %w", err))
 		}
 		if waitErr := wait(ctx, delay); waitErr != nil {
-			return false, true
+			return state.ClaimResult{}, true
 		}
 		if delay < dedupClaimBackoffMax {
 			delay *= 2
@@ -2049,6 +2070,22 @@ func (r *Runtime) claimDedup(ctx context.Context, key string) (ok, stopped bool)
 			}
 		}
 	}
+}
+
+// claimDedupOnce 调用支持状态扩展的存储；旧 DedupStore 的 Claim=false 只能
+// 证明存在 claim，不能证明已成功完成，因此保守映射为 in_progress（#886）。
+func (r *Runtime) claimDedupOnce(ctx context.Context, key string) (state.ClaimResult, error) {
+	if store, ok := r.cfg.Dedup.(state.ClaimStatusStore); ok {
+		return store.ClaimStatus(ctx, key, r.cfg.ClaimTTL)
+	}
+	claimed, err := r.cfg.Dedup.Claim(ctx, key, r.cfg.ClaimTTL)
+	if err != nil {
+		return state.ClaimResult{}, err
+	}
+	if claimed {
+		return state.ClaimResult{Acquired: true, State: state.ClaimStateInProgress}, nil
+	}
+	return state.ClaimResult{Acquired: false, State: state.ClaimStateInProgress}, nil
 }
 
 // emitTracker 记录 handler 执行期间的效果入队失败（#262）。
@@ -2129,6 +2166,9 @@ func (r *Runtime) wrapHandler() Handler {
 			return ErrNotActive
 		}
 		r.handled.Add(1)
+		if claimKey, ok := dispatchDedupClaimKeyFromContext(ctx); ok && claimKey != "" {
+			r.completeDedupClaim(ctx, claimKey)
+		}
 		receipt := transport.Receipt(e.DedupKey)
 		if stored, ok := dispatchReceiptFromContext(ctx); ok && stored != "" {
 			receipt = stored
@@ -2142,6 +2182,37 @@ func (r *Runtime) wrapHandler() Handler {
 		r.clearFailedReceipt(receipt)
 		return nil
 	})
+}
+
+// completeDedupClaim 把 handler 成功完成的 claim 标记为 done（#886），使重复
+// 投递可安全提交 spool 而无需再次执行 handler。
+func (r *Runtime) completeDedupClaim(ctx context.Context, key string) {
+	if r.cfg.Dedup == nil || key == "" {
+		return
+	}
+	store, ok := r.cfg.Dedup.(state.ClaimStatusStore)
+	if !ok {
+		return
+	}
+	if err := store.MarkClaimDone(context.WithoutCancel(ctx), key, r.cfg.ClaimTTL); err != nil {
+		r.report(fmt.Errorf("runtime: dedup claim done: %w", err))
+	}
+}
+
+// failDedupClaim 把 handler 失败的 claim 标记为 failed（旧存储退化为 Release），
+// 使 receipt 保持 pending 并在重放/重投时重新执行（#886）。
+func (r *Runtime) failDedupClaim(ctx context.Context, key string) {
+	if r.cfg.Dedup == nil || key == "" {
+		return
+	}
+	cleanCtx := context.WithoutCancel(ctx)
+	if store, ok := r.cfg.Dedup.(state.ClaimStatusStore); ok {
+		if err := store.MarkClaimFailed(cleanCtx, key, r.cfg.ClaimTTL); err != nil {
+			r.report(fmt.Errorf("runtime: dedup claim failed: %w", err))
+		}
+		return
+	}
+	r.releaseDedupClaim(cleanCtx, key)
 }
 
 // failHandler 记录 handler 错误并写入 DLQ（可选）；返回的错误阻止 spool 提交。
@@ -2162,6 +2233,9 @@ func (r *Runtime) failHandlerFenced(ctx context.Context, e event.Event, err erro
 	}
 	if receipt, ok := dispatchReceiptFromContext(ctx); ok && receipt != "" {
 		r.markFailedReceipt(receipt)
+	}
+	if claimKey, ok := dispatchDedupClaimKeyFromContext(ctx); ok && claimKey != "" {
+		r.failDedupClaim(ctx, claimKey)
 	}
 	return r.failHandler(ctx, e, err)
 }
