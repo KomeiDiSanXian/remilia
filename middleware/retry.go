@@ -71,6 +71,9 @@ func RetryAttempt(c *engine.Context) int {
 // 重试会在同一 Context 上再次调用 handler，已经 emit 的效果已进入 emitter/outbox：
 // 重试产生的效果使用递增 ordinal 与新的 effect ID/DedupKey，可能在 outbox 产生
 // 重复发送；框架不破坏 effect 记账，也仍保持 at-least-once，handler 应尽量幂等。
+//
+// 中间件返回（包括错误、取消与 panic）时会恢复进入前的 RetryAttempt 扩展；
+// 进入前不存在该扩展时删除它，嵌套 Retry 不会泄漏内层尝试序号。
 func NewRetry(cfg RetryConfig, opts ...RetryOption) (engine.Middleware, error) {
 	if cfg.MaxAttempts < 1 {
 		return nil, errors.New("middleware: retry MaxAttempts must be >= 1")
@@ -101,6 +104,17 @@ func NewRetry(cfg RetryConfig, opts ...RetryOption) (engine.Middleware, error) {
 	}
 	return func(next engine.Handler) engine.Handler {
 		return func(c *engine.Context) error {
+			// #893：类型扩展按事件共享，进入前保存原值并在退出时恢复/删除，
+			// 防止 RetryAttempt 在中间件返回后泄漏到后续 matcher 或嵌套调用。
+			ext := c.Ext()
+			previous, hadPrevious := ext.GetTyped[retryAttemptValue]()
+			defer func() {
+				if hadPrevious {
+					ext.SetTyped(previous)
+					return
+				}
+				ext.DeleteTyped[retryAttemptValue]()
+			}()
 			ctx := c.Context()
 			if ctx == nil {
 				ctx = context.Background()
