@@ -400,10 +400,7 @@ func newSession(in Input) *session {
 	if probe == nil {
 		probe = defaultProbe{}
 	}
-	client := in.HTTPClient
-	if client == nil {
-		client = &http.Client{}
-	}
+	client := withDoctorRedirectGuard(in.HTTPClient)
 	discord := strings.TrimRight(strings.TrimSpace(in.DiscordAPIBase), "/")
 	if discord == "" {
 		discord = "https://discord.com/api/v10"

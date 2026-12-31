@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -303,6 +304,10 @@ func (s *session) request(ctx context.Context, method, endpoint string, body []b
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
+		if redirectErr, ok := errors.AsType[*doctorRedirectError](err); ok {
+			// 去掉 url.Error 中的目标 Location，避免查询串或路径进入报告。
+			return 0, nil, redirectErr
+		}
 		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()

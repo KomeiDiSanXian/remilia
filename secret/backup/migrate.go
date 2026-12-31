@@ -38,9 +38,11 @@ var ErrMigrationIncomplete = errors.New("secret/backup: migration incomplete")
 // MigrateFile 将 secret/backup JSONL 文件中的历史明文行与旧 key 密文行迁移到
 // active key；已使用 active key 的行保持原字节，重复执行幂等。
 //
-// fallbackScope 用于没有密文头可推断作用域的历史明文行（为空时尝试从记录的
-// namespace 前缀推导 backup:<tenant>/<platform>/<account>，或复用文件中唯一
-// 的密文头作用域）。迁移写入同目录临时文件，并在重命名前使用 active-only
+// 每条历史明文行的作用域优先从记录 namespace 前缀推导
+// backup:<tenant>/<platform>/<account>，因此混合账号文件按行分别封装在对应
+// 账号作用域下；fallbackScope 仅在 namespace 无法推导作用域时使用，并与可推导
+// 作用域冲突时返回类型化 ErrScopeMismatch。无法确定作用域或存在多个候选密文
+// 作用域时同样拒绝。迁移写入同目录临时文件，并在重命名前使用 active-only
 // keyring 回读验证；失败不会破坏原文件。
 func MigrateFile(ctx context.Context, path string, keyring *envelope.Keyring, fallbackScope string, opts MigrateOptions) (MigrateReport, error) {
 	if strings.TrimSpace(path) == "" {
@@ -55,11 +57,12 @@ func MigrateFile(ctx context.Context, path string, keyring *envelope.Keyring, fa
 	if err := ctx.Err(); err != nil {
 		return MigrateReport{}, err
 	}
+	fallback := strings.TrimSpace(fallbackScope)
 	file, err := os.Open(path)
 	if err != nil {
 		return MigrateReport{}, fmt.Errorf("secret/backup: open: %w", err)
 	}
-	_, legacyScope, scanErr := discoverBackupScopes(file, fallbackScope)
+	encryptedScopes, scanErr := discoverBackupScopes(ctx, file, fallback)
 	closeErr := file.Close()
 	if scanErr != nil {
 		return MigrateReport{}, scanErr
@@ -177,12 +180,13 @@ func MigrateFile(ctx context.Context, path string, keyring *envelope.Keyring, fa
 				}
 			}
 		case SchemaLegacy:
-			if legacyScope == "" {
-				return report, fmt.Errorf("%w: backup scope is required for legacy plaintext line %d (provide --backup-scope or --account)", envelope.ErrScopeMismatch, lineNo)
-			}
 			var row legacyLine
 			if err := jsonx.Unmarshal(trimmed, &row); err != nil || row.Namespace == "" || row.Key == "" {
 				return report, fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
+			}
+			lineScope, err := resolveLegacyScope(row.Namespace, fallback, encryptedScopes, lineNo)
+			if err != nil {
+				return report, err
 			}
 			value, err := base64.StdEncoding.DecodeString(row.Value)
 			if err != nil {
@@ -199,7 +203,7 @@ func MigrateFile(ctx context.Context, path string, keyring *envelope.Keyring, fa
 				if err != nil {
 					return report, fmt.Errorf("secret/backup: line %d: encode: %w", lineNo, err)
 				}
-				sealed, err := keyring.Seal(legacyScope, plain)
+				sealed, err := keyring.Seal(lineScope, plain)
 				if err != nil {
 					return report, fmt.Errorf("secret/backup: line %d: seal: %w", lineNo, err)
 				}
@@ -352,19 +356,30 @@ func VerifyMigratedFile(ctx context.Context, path string, keyring *envelope.Keyr
 	return verified, nil
 }
 
-func discoverBackupScopes(r io.Reader, fallbackScope string) (map[string]struct{}, string, error) {
+type legacyScopeRef struct {
+	lineNo    int
+	namespace string
+}
+
+func discoverBackupScopes(ctx context.Context, r io.Reader, fallbackScope string) (map[string]struct{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fallback := strings.TrimSpace(fallbackScope)
 	scopes := make(map[string]struct{})
-	var firstLegacyNamespace string
+	var legacy []legacyScopeRef
 	lineNo := 0
 	reader := bufio.NewReaderSize(r, 64<<10)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		line, atEOF, err := readMigrationLine(reader)
 		if err != nil {
 			if errors.Is(err, io.EOF) && len(line) == 0 {
 				break
 			}
-			return nil, "", fmt.Errorf("secret/backup: line %d: %w", lineNo+1, err)
+			return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo+1, err)
 		}
 		if len(line) == 0 && atEOF {
 			break
@@ -381,53 +396,74 @@ func discoverBackupScopes(r io.Reader, fallbackScope string) (map[string]struct{
 			Schema int `json:"schema"`
 		}
 		if err := jsonx.Unmarshal(trimmed, &probe); err != nil {
-			return nil, "", fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
+			return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
 		}
 		switch probe.Schema {
 		case SchemaEncrypted:
 			var row sealedLine
 			if err := jsonx.Unmarshal(trimmed, &row); err != nil || strings.TrimSpace(row.Sealed) == "" {
-				return nil, "", fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
+				return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
 			}
 			blob, err := base64.StdEncoding.DecodeString(row.Sealed)
 			if err != nil {
-				return nil, "", fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
+				return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
 			}
 			scope, err := envelope.HeaderScope(blob)
 			if err != nil {
-				return nil, "", fmt.Errorf("secret/backup: line %d: %w", lineNo, err)
+				return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo, err)
 			}
 			scopes[scope] = struct{}{}
 		case SchemaLegacy:
-			if firstLegacyNamespace == "" {
-				var row legacyLine
-				if err := jsonx.Unmarshal(trimmed, &row); err == nil {
-					firstLegacyNamespace = row.Namespace
-				}
+			var row legacyLine
+			if err := jsonx.Unmarshal(trimmed, &row); err != nil || strings.TrimSpace(row.Namespace) == "" || strings.TrimSpace(row.Key) == "" {
+				return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
 			}
+			legacy = append(legacy, legacyScopeRef{lineNo: lineNo, namespace: row.Namespace})
 		default:
-			return nil, "", fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
+			return nil, fmt.Errorf("secret/backup: line %d: %w", lineNo, envelope.ErrCorrupt)
 		}
 		if atEOF {
 			break
 		}
 	}
-	legacyScope := fallback
-	if legacyScope == "" {
-		if len(scopes) == 1 {
-			for scope := range scopes {
-				legacyScope = scope
-			}
-		} else if inferred := scopeFromNamespace(firstLegacyNamespace); inferred != "" {
-			legacyScope = inferred
+	for _, ref := range legacy {
+		if _, err := resolveLegacyScope(ref.namespace, fallback, scopes, ref.lineNo); err != nil {
+			return nil, err
 		}
 	}
-	return scopes, legacyScope, nil
+	return scopes, nil
+}
+
+// resolveLegacyScope 为每条历史明文记录确定独立封装作用域：namespace 前缀可推导
+// 时使用该账号作用域，并拒绝与显式 fallback 冲突；仅无法推导时回退到显式
+// fallback 或文件中唯一的密文作用域。
+func resolveLegacyScope(namespace, fallback string, encryptedScopes map[string]struct{}, lineNo int) (string, error) {
+	fallback = strings.TrimSpace(fallback)
+	inferred := scopeFromNamespace(namespace)
+	if inferred != "" {
+		if fallback != "" && fallback != inferred {
+			return "", fmt.Errorf("%w: legacy plaintext line %d namespace %q resolves to scope %q, conflicts with fallback scope %q", envelope.ErrScopeMismatch, lineNo, namespace, inferred, fallback)
+		}
+		return inferred, nil
+	}
+	if fallback != "" {
+		return fallback, nil
+	}
+	if len(encryptedScopes) == 1 {
+		for scope := range encryptedScopes {
+			return scope, nil
+		}
+	}
+	if len(encryptedScopes) > 1 {
+		return "", fmt.Errorf("%w: legacy plaintext line %d namespace %q has no account scope prefix and file has %d encrypted scopes (provide --backup-scope or fix the record namespace)", envelope.ErrScopeMismatch, lineNo, namespace, len(encryptedScopes))
+	}
+	return "", fmt.Errorf("%w: legacy plaintext line %d namespace %q has no account scope prefix (provide --backup-scope or fix the record namespace)", envelope.ErrScopeMismatch, lineNo, namespace)
 }
 
 func scopeFromNamespace(namespace string) string {
+	namespace = strings.TrimSpace(namespace)
 	parts := strings.Split(namespace, "/")
-	if len(parts) < 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+	if len(parts) < 4 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" || strings.TrimSpace(parts[3]) == "" {
 		return ""
 	}
 	return "backup:" + parts[0] + "/" + parts[1] + "/" + parts[2]
