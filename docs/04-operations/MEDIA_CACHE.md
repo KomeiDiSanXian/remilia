@@ -20,12 +20,19 @@ v2 的媒体缓存把入站/出站媒体按内容哈希（sha256）保存一份�
   uploads.json               # (platform, account, hash) -> media_id/URL 上传缓存
   ab/cd/abcd...              # 对象字节，路径为 sha256 的前 2/2 位分片
   index.json.corrupt-<时间戳>   # 索引损坏时的隔离备份
-  .tmp-* / .index-* / .uploads-*  # 原子写入残留；GC 会清理
+  .tmp-* / .index-* / .uploads-*  # 原子写入临时文件；提交期间持有目录读锁，崩溃残留由 GC 清理
 ```
 
 - 对象路径固定为 `<dir>/ab/cd/<64 位十六进制 sha256>`；相同字节只占一个条目。
+- 对象路径拼接只接受规范的小写 64 位十六进制 sha256：公开读写入口仍接受
+  `sha256:` 前缀/大写并归一化，内部 `objectPath`、索引键校验与 `InspectFileKeys`
+  拒绝非规范 hash、前缀、空白与 `../` 等路径分隔符（无效索引键计入 `errors`
+  并跳过，不读取缓存目录外文件，#907）。
 - 索引与上传缓存都是 JSON，写入走“临时文件 + fsync + rename”，权限 `0600`；
-  缓存目录权限 `0700`。
+  缓存目录权限 `0700`。同一 `media.dir` 上的 FileStore 与 UploadCache 通过目录级
+  读写锁协调临时文件提交与 GC 孤儿扫描：提交期间持有目录读锁，GC 清理临时残留
+  持有目录写锁，不会删除正在提交的 `.tmp-*`/`.index-*`/`.uploads-*`；目录锁仅在
+  同一进程内生效，`media.dir` 应按单进程/单节点本地缓存使用（#907）。
 - `index.json` 只在结构变更（`Put`/元数据刷新、`Delete`、`GC`、惰性过期清理、
   索引修复）与 `Close` 时同步原子落盘；`Get`/`Stat`/`Open` 命中仅在内存更新
   `accessed`/`hits`，不在读路径重写或 fsync 索引，也不因索引写失败而失败。
@@ -79,7 +86,7 @@ media:
 | `ttl` | 168h | 从写入时间起算的保留时间 |
 | `upload_ttl` | 24h | 平台上传结果（media_id/URL）缓存时间 |
 | `gc_interval` | 1h | `cmd/remilia` 后台 GC ticker 周期 |
-| `encrypt_key` | 空 | 仅作预发布缓存显式迁移输入：历史单密钥 AES-GCM（base64/hex，解码后 16/24/32 字节；`RMEDIAC1`，映射 key id `legacy`）；新部署使用 `media.encryption`，迁移完成（`remilia media rekey`）后移除（#679） |
+| `encrypt_key` | 空 | 仅作预发布缓存显式迁移输入：历史单密钥 AES-GCM（密钥支持 `hex:`/`base64:`/`raw:` 前缀，无前缀按 hex → base64 → 原文确定性解析，解码后 16/24/32 字节；`RMEDIAC1`，映射 key id `legacy`）；新部署使用 `media.encryption`，迁移完成（`remilia media rekey`）后移除（#679/#907） |
 | `encryption.active_key_id` / `keys` | 空 | 多 key 轮换（#583）：每把 key 有唯一 `id` 与密钥材料（支持密钥引用）；新写入使用 active key 的 `RMEDIAC2` 头，旧 key 保留读取历史对象；与 `encrypt_key` 同时配置时 `encrypt_key` 继续解密历史 `RMEDIAC1` 对象 |
 | `object_store.endpoint` | 必需 | S3-compatible HTTP API 端点；默认强制 HTTPS，仅回环或显式 `allow_insecure_http` 允许 HTTP |
 | `object_store.bucket` / `region` / `prefix` | 必需 / `us-east-1` / `remilia-media/` | bucket、SigV4 region 与 key 前缀 |
@@ -97,6 +104,14 @@ typed `ErrUnknownKey`（包含 key id 与执行 `remilia media rekey` 的提示�
 错误密钥或密文损坏返回 `ErrWrongKey`。`media.encryption.keys[].key` 支持与
 `secrets` 相同的 `secret:` 引用及 `${ENV}` 展开，配置校验/`--check`/doctor 错误
 均不包含密钥材料。
+
+`media.encrypt_key` 与 `media.encryption.keys[].key` 的密钥材料统一经
+`media.DecodeKey` 解析，格式与 `secret/envelope.DecodeKey`（#604）一致：支持
+大小写不敏感的显式前缀 `hex:`、`base64:`、`raw:`；无前缀时按确定性顺序
+**hex → base64（标准/Raw/URL）→ 长度 16/24/32 的原文** 解析（#907）。因此
+32 位十六进制文本按 16 字节 hex 解析，32 位 base64 字母表文本按 24 字节 base64
+解析；需要字面 32 字节原文必须写 `raw:`，需要把纯 hex 文本按 base64 解析必须写
+`base64:`。非法格式/长度返回不含密钥文本的错误。
 
 `--check` 只做静态字段与凭据文件校验，不访问 endpoint；`media.object_store` 的未知键
 会像其他配置段一样被严格 YAML 拒绝。对象存储凭据/endpoint 不会进入日志、错误文本、
@@ -120,7 +135,9 @@ metrics 或 doctor 报告。
   GC 会补删过期条目。
 - **GC**：`media.Cache.GC` 依次执行上传缓存过期清理、内容过期删除、容量淘汰与孤儿清理。
   `cmd/remilia` 在启动时立即执行一次，随后按 `gc_interval` 运行，进程退出时停止 ticker。
-  local 后端清理分片目录中未索引对象/临时文件；object 后端清理孤儿 `access/`、
+  local 后端清理分片目录中未索引对象/临时文件；临时文件提交与 GC 清理通过目录
+  读写锁互斥，不会删除并发上传缓存/内容写入正在提交的 `.tmp-*`/`.index-*`/`.uploads-*`
+  文件（#907）；object 后端清理孤儿 `access/`、
   `lookup/` 索引并返回有界计数（单次 `List` 上限 100000 个对象/页数有界）。
   并发 GC 与读取/写入/上传缓存刷新通过单对象原子提交 + `If-Match` 条件删除保证
   不删除已被并发刷新/引用的对象；失败 GC 不破坏已提交状态，可安全重跑。
@@ -190,6 +207,9 @@ id, err := uploader.Upload(ctx, "telegram", "bot-1", transport.Media{
 > 拒绝 HTTPS→HTTP 降级、跨主机剥离敏感头、TLS≥1.2、Content-Length/截断/大小检查、
 > typed error 与 URL/密钥脱敏），不再保留独立默认 HTTP 客户端。`(*media.Cache).DownloadInbound`
 > 为同一 downloader 实例复用持久 `InboundDownloader`，保留跨调用并发去重语义。
+> #907 起 `Fetcher.Fetch` 的 URL 解析错误不再包装携带完整原始 URL 的 `*url.Error`，
+> 只返回固定脱敏分类（保留 `transport.ErrMediaInvalid`），查询串 token 与 userinfo
+> 不会进入错误文本。
 
 ## 5. 入站媒体下载/解密（#433）
 
@@ -453,7 +473,8 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   object 后端离线标记 pending、`--online` 扫描；`media-backend` 检查 details 提供
   `active_key_id`/`key_ids`/`key_scanned`/`plaintext_objects`/`legacy_format_objects`/
   `old_key_objects`/`unknown_key_objects`。存在旧 key/未知 key 对象时检查失败并提示运行
-  `remilia media rekey`；报告不包含密钥材料。
+  `remilia media rekey`；报告不包含密钥材料。local 离线扫描只打开规范 64 位小写
+  hex 索引键对应对象；非规范/路径穿越键计入 `errors` 并跳过（#907）。
 - `/metrics` 新增 `remilia_v2_media_old_key_objects`（gauge）：当前媒体缓存中非 active key
   加密对象数量（含历史 `RMEDIAC1`）；仅在配置媒体加密时上报。
 

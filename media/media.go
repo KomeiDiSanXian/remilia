@@ -196,6 +196,16 @@ func NormalizeHash(hash string) (string, error) {
 	return h, nil
 }
 
+// canonicalHash 只接受已经规范化的 64 位小写十六进制 sha256（不接受前缀、
+// 大写、空白或路径分隔符），用于任何会拼接到文件路径或对象 key 的 hash。
+func canonicalHash(hash string) (string, error) {
+	normalized, err := NormalizeHash(hash)
+	if err != nil || normalized != hash {
+		return "", ErrInvalidHash
+	}
+	return normalized, nil
+}
+
 // normalizeRef 校验并归一化引用；不修改原引用。
 func normalizeRef(ref Ref) (Ref, error) {
 	hash, err := NormalizeHash(ref.Hash)
@@ -206,10 +216,18 @@ func normalizeRef(ref Ref) (Ref, error) {
 	return ref, nil
 }
 
-// DecodeKey 解析 encrypt_key 配置。
+// DecodeKey 解析 encrypt_key 与 media.encryption 密钥材料，返回 16/24/32
+// 字节密钥；错误信息不会包含密钥本身。
 //
-// 支持 base64（标准/Raw/URL 变体）、hex，以及长度正好是 16/24/32 字节的
-// 原始字符串。错误信息不会包含密钥本身。
+// 支持大小写不敏感的显式前缀 hex:、base64:、raw:。无前缀时按确定性顺序解析
+// （与 envelope.DecodeKey #604 一致）：
+//  1. 合法 hex 且解码后为 16/24/32 字节；
+//  2. 合法 base64（标准/Raw/URL）且解码后为 16/24/32 字节；
+//  3. 恰好 16/24/32 字节的字面原文（仅在不是合法 hex/base64 密钥时）。
+//
+// 因此 32 位十六进制字符串按 16 字节 hex 解析，32 位 base64 字母表字符串按
+// 24 字节 base64 解析；需要字面 32 字节原文时必须使用 raw: 前缀，需要把纯
+// hex 文本按 base64 解析时必须使用 base64: 前缀。
 func DecodeKey(encoded string) ([]byte, error) {
 	s := strings.TrimSpace(encoded)
 	if s == "" {
@@ -218,13 +236,20 @@ func DecodeKey(encoded string) ([]byte, error) {
 	lower := strings.ToLower(s)
 	switch {
 	case strings.HasPrefix(lower, "hex:"):
-		key, err := hex.DecodeString(s[len("hex:"):])
+		key, err := hex.DecodeString(strings.TrimSpace(s[len("hex:"):]))
 		if err != nil {
 			return nil, errors.New("media: encrypt_key is not valid hex")
 		}
 		return validateKey(key)
 	case strings.HasPrefix(lower, "base64:"):
 		return decodeBase64Key(s[len("base64:"):])
+	case strings.HasPrefix(lower, "raw:"):
+		return validateKey([]byte(s[len("raw:"):]))
+	}
+	if key, err := hex.DecodeString(s); err == nil {
+		if _, ok := keyLengthOK(len(key)); ok {
+			return key, nil
+		}
 	}
 	encodings := []*base64.Encoding{
 		base64.StdEncoding,
@@ -239,15 +264,10 @@ func DecodeKey(encoded string) ([]byte, error) {
 			}
 		}
 	}
-	if key, err := hex.DecodeString(s); err == nil {
-		if _, ok := keyLengthOK(len(key)); ok {
-			return key, nil
-		}
-	}
 	if len(s) == 16 || len(s) == 24 || len(s) == 32 {
 		return []byte(s), nil
 	}
-	return nil, errors.New("media: encrypt_key must be base64/hex with 16, 24 or 32 decoded bytes")
+	return nil, errors.New("media: encrypt_key must be hex/base64/raw with 16, 24 or 32 bytes (use hex:/base64:/raw: prefix when ambiguous)")
 }
 
 func decodeBase64Key(s string) ([]byte, error) {

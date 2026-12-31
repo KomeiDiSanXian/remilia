@@ -173,7 +173,7 @@ func TestStoreMissingObjectRemovesEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+	if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 		t.Fatalf("Remove object: %v", err)
 	}
 	if _, err := store.Get(ctx, ref); !errors.Is(err, ErrNotFound) {
@@ -202,7 +202,7 @@ func TestStoreCorruptEncryptedObjectReturnsExplicitError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	objectPath := store.objectPath(ref.Hash)
+	objectPath := mustObjectPath907(t, store, ref.Hash)
 
 	if err := os.WriteFile(objectPath, append([]byte(nil), encryptMagic...), 0o600); err != nil {
 		t.Fatalf("WriteFile truncated: %v", err)
@@ -265,7 +265,7 @@ func TestStoreObjectBackendFailureBranches(t *testing.T) {
 		if _, err := store.Put(ctx, data, Meta{}); err == nil || !strings.Contains(err.Error(), "object store put") {
 			t.Fatalf("Put with failing backend = %v, want object store put error", err)
 		}
-		objectPath := store.objectPath(HashBytes(data))
+		objectPath := mustObjectPath907(t, store, HashBytes(data))
 		if _, err := os.Stat(objectPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("local object left behind after backend failure: %v", err)
 		}
@@ -294,7 +294,7 @@ func TestStoreObjectBackendFailureBranches(t *testing.T) {
 		if stats := store.Stats(); stats.Entries != 0 || stats.Bytes != 0 {
 			t.Fatalf("entry survived failed backend delete: %+v", stats)
 		}
-		if _, err := os.Stat(store.objectPath(ref.Hash)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(mustObjectPath907(t, store, ref.Hash)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("local object survived Delete: %v", err)
 		}
 	})
@@ -307,7 +307,7 @@ func TestStoreObjectBackendFailureBranches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+		if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 			t.Fatalf("Remove local object: %v", err)
 		}
 		backendErr := errors.New("backend read failed")

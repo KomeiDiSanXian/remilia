@@ -60,7 +60,7 @@ func TestMediaKeyringValidationAndErrors583(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put legacy: %v", err)
 	}
-	rawOld, err := os.ReadFile(legacy.objectPath(oldRef.Hash))
+	rawOld, err := os.ReadFile(mustObjectPath907(t, legacy, oldRef.Hash))
 	if err != nil {
 		t.Fatalf("read legacy raw: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestMediaKeyringValidationAndErrors583(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put keyed: %v", err)
 	}
-	rawNew, err := os.ReadFile(rotated.objectPath(newRef.Hash))
+	rawNew, err := os.ReadFile(mustObjectPath907(t, rotated, newRef.Hash))
 	if err != nil {
 		t.Fatalf("read keyed raw: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestMediaKeyringValidationAndErrors583(t *testing.T) {
 		t.Fatalf("wrong key altered entries: %+v", stats)
 	}
 	// 密文损坏（同 key id）同样 typed ErrWrongKey。
-	corruptPath := activeOnly.objectPath(newRef.Hash)
+	corruptPath := mustObjectPath907(t, activeOnly, newRef.Hash)
 	rawCorrupt, err := os.ReadFile(corruptPath)
 	if err != nil {
 		t.Fatalf("read raw corrupt target: %v", err)
@@ -629,7 +629,7 @@ func TestMediaRekeyInterruptResumeWrongKeyAndConcurrentOpen583(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Put seed: %v", err)
 		}
-		rawBefore, _ := os.ReadFile(seed.objectPath(ref.Hash))
+		rawBefore, _ := os.ReadFile(mustObjectPath907(t, seed, ref.Hash))
 		_ = seed.Close()
 
 		// 旧 key 缺失：rekey 返回 ErrUnknownKey，不修改对象。
@@ -640,7 +640,7 @@ func TestMediaRekeyInterruptResumeWrongKeyAndConcurrentOpen583(t *testing.T) {
 		if _, err := store.Rekey(ctx, RekeyOptions{}); !errors.Is(err, ErrUnknownKey) {
 			t.Fatalf("rekey missing key err = %v, want ErrUnknownKey", err)
 		}
-		if rawAfter, _ := os.ReadFile(store.objectPath(ref.Hash)); !bytes.Equal(rawBefore, rawAfter) {
+		if rawAfter, _ := os.ReadFile(mustObjectPath907(t, store, ref.Hash)); !bytes.Equal(rawBefore, rawAfter) {
 			t.Fatal("failed rekey corrupted object bytes")
 		}
 		_ = store.Close()
@@ -653,7 +653,7 @@ func TestMediaRekeyInterruptResumeWrongKeyAndConcurrentOpen583(t *testing.T) {
 		if _, err := storeWrong.Rekey(ctx, RekeyOptions{}); !errors.Is(err, ErrWrongKey) {
 			t.Fatalf("rekey wrong key err = %v, want ErrWrongKey", err)
 		}
-		if rawAfter, _ := os.ReadFile(storeWrong.objectPath(ref.Hash)); !bytes.Equal(rawBefore, rawAfter) {
+		if rawAfter, _ := os.ReadFile(mustObjectPath907(t, storeWrong, ref.Hash)); !bytes.Equal(rawBefore, rawAfter) {
 			t.Fatal("wrong-key rekey corrupted object bytes")
 		}
 		_ = storeWrong.Close()
@@ -755,7 +755,7 @@ func TestMediaRekeyFaultInjectionWrongKeyAndConcurrentRead583(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		rawPath := store.objectPath(ref.Hash)
+		rawPath := mustObjectPath907(t, store, ref.Hash)
 		oldRaw, _ := os.ReadFile(rawPath)
 		mirror.putErr = errors.New("mirror write failed")
 		store2, err := Open(Config{Dir: dir, EncryptKey: oldKey, Keyring: ringRot, ObjectStore: mirror})

@@ -299,7 +299,8 @@ type StateConfig struct {
 // backend=local（默认）时只有 dir 非空才启用；backend=object 时使用
 // object_store 配置的共享 S3 兼容对象存储（dir 可留空，本地文件不自动迁移）。
 // 上限/保留时间的 0 值在 applyDefaults 中替换为默认值。
-// encrypt_key 支持 base64/hex；密钥不会写入日志或 metrics。
+// encrypt_key 支持 hex:/base64:/raw: 前缀，无前缀按 hex→base64→原文解析；
+// 密钥不会写入日志或 metrics。
 type MediaConfig struct {
 	// Backend 选择缓存后端：local（默认）或 object。
 	Backend string `yaml:"backend"`
@@ -314,8 +315,8 @@ type MediaConfig struct {
 	// UploadTTL 是 (platform, account, hash) -> media_id/URL 的缓存保留时间；
 	// 0 使用默认 24h。
 	UploadTTL string `yaml:"upload_ttl"`
-	// EncryptKey 是可选 AES-GCM 密钥（base64/hex/16-32 字节原文），保持
-	// RMEDIAC1 兼容读写；密钥不会写入日志。
+	// EncryptKey 是可选 AES-GCM 密钥（hex:/base64:/raw: 前缀或无前缀
+	// hex→base64→原文；16/24/32 字节），保持 RMEDIAC1 兼容读写；密钥不会写入日志。
 	EncryptKey string `yaml:"encrypt_key"`
 	// Encryption 是多 key 轮换配置（#583）：新写入使用 active_key_id，保留的
 	// 旧 key 用于读取历史对象；与 encrypt_key 同时配置时 encrypt_key 仍作为
