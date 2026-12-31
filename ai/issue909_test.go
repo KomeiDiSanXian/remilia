@@ -326,6 +326,7 @@ func TestMCPRedactorPolicySensitiveNamesLengthAndEncoding909(t *testing.T) {
 			"X-Mode":        "prod",
 			"X-Long-Note":   longExtra,
 			"X-Url-Token":   urlHeader,
+			"X-Max-Tokens":  "100",
 		},
 		Env: map[string]string{
 			"API_TOKEN":         envSecret,
@@ -334,12 +335,13 @@ func TestMCPRedactorPolicySensitiveNamesLengthAndEncoding909(t *testing.T) {
 			"MCP_TEST_EXPLICIT": explicitSecret,
 			"SPECIAL_TOKEN":     specialSecret,
 			"URL_TOKEN":         urlEnv,
+			"MAX_TOKENS":        "100",
 		},
 		Args: []string{"--api-key", argSecret, "--token=" + eqSecret},
 	}
 	redactor := newMCPRedactor(cfg)
 
-	normal := "version 1.2 is ready; mode=prod debug yes"
+	normal := "version 1.2 is ready; mode=prod debug yes max_tokens 100"
 	if got := redactor.redact(normal); got != normal {
 		t.Fatalf("short non-sensitive values corrupted normal text: got %q, want %q", got, normal)
 	}
@@ -611,6 +613,89 @@ func TestMCPStdioCallToolRedactsEnvSecretsButKeepsShortValues909(t *testing.T) {
 			}
 			if strings.Contains(echoOut, form.value) || !strings.Contains(echoOut, "[REDACTED]") {
 				t.Fatalf("stdio env/arg URL form %s output = %q", form.name, echoOut)
+			}
+		}
+	}
+}
+
+func TestListModelsPathEscapeRawSlashAssignmentTail909(t *testing.T) {
+	prompts := []struct {
+		name      string
+		prompt    string
+		forbidden string
+	}{
+		{name: "subdelim_amp", prompt: "AUDIT <PROMPT>&SENTINEL/909", forbidden: "SENTINEL/909"},
+		{name: "subdelim_semicolon_amp", prompt: "DELIM; AND & PROMPT/909 SENTINEL", forbidden: "SENTINEL"},
+	}
+	providers := []struct {
+		name    string
+		factory func(*testing.T, string, http.RoundTripper) issue909Provider
+	}{
+		{name: "openai", factory: issue909OpenAIProviderForTest},
+		{name: "anthropic", factory: issue909AnthropicProviderForTest},
+	}
+	ctx := context.Background()
+	for _, promptCase := range prompts {
+		form := strings.ReplaceAll(url.PathEscape(promptCase.prompt), "%2F", "/")
+		errorText := "GET https://api.example.invalid/v1/models?prompt=" + form + "&limit=1"
+		for _, providerCase := range providers {
+			for _, mode := range []string{"transport", "decode", "http400"} {
+				t.Run(providerCase.name+"/"+promptCase.name+"/"+mode, func(t *testing.T) {
+					baseErr := errors.New("issue909 path assignment base")
+					leakyErr := fmt.Errorf("injected %s: %w", errorText, baseErr)
+					var rt http.RoundTripper
+					switch mode {
+					case "transport":
+						rt = issue909RoundTripFunc(func(*http.Request) (*http.Response, error) {
+							return nil, leakyErr
+						})
+					case "decode":
+						rt = issue909RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Status:     "200 OK",
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       issue909FailingBody{err: leakyErr},
+								Request:    req,
+							}, nil
+						})
+					case "http400":
+						rt = issue909RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusBadRequest,
+								Status:     "400 Bad Request",
+								Header:     http.Header{"Content-Type": []string{"text/plain"}},
+								Body:       io.NopCloser(strings.NewReader(errorText)),
+								Request:    req,
+							}, nil
+						})
+					}
+					provider := providerCase.factory(t, "sk-key-909", rt)
+					err := provider.callListModels(ctx)
+					if err == nil {
+						t.Fatal("error = nil")
+					}
+					if mode == "http400" {
+						var providerErr *ProviderError
+						if !errors.As(err, &providerErr) || providerErr.Status != http.StatusBadRequest {
+							t.Fatalf("HTTP 400 error = %#v (%v)", err, err)
+						}
+					} else if !errors.Is(err, baseErr) {
+						t.Fatalf("error chain lost base error: %v", err)
+					}
+					text := err.Error()
+					for _, forbidden := range []string{form, promptCase.prompt, promptCase.forbidden, "&" + promptCase.forbidden} {
+						if strings.Contains(text, forbidden) {
+							t.Fatalf("ListModels error leaked %q: %q", forbidden, text)
+						}
+					}
+					if !strings.Contains(text, "prompt=[REDACTED_PROMPT]") || !strings.Contains(text, "[REDACTED_PROMPT]") {
+						t.Fatalf("ListModels error missing prompt marker: %q", text)
+					}
+					if !strings.Contains(text, "&limit=1") {
+						t.Fatalf("ListModels error lost clear next query parameter: %q", text)
+					}
+				})
 			}
 		}
 	}

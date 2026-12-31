@@ -77,6 +77,7 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 					"X-Mode":        "prod",
 					"X-Long-Note":   longExtra,
 					"X-Url-Token":   urlHeader,
+					"X-Max-Tokens":  "100",
 				},
 			},
 			map[string]any{
@@ -89,6 +90,7 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 					"MODE":              "debug",
 					"MCP_TEST_EXPLICIT": explicitSecret,
 					"SPECIAL_TOKEN":     specialSecret,
+					"MAX_TOKENS":        "100",
 				},
 				"args": []any{"--api-key", argSecret, "--token=" + eqSecret},
 			},
@@ -99,7 +101,7 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 	}
 	redactor := newSecretRedactor(cfg)
 
-	normal := "version 1.2 is ready; mode=prod debug"
+	normal := "version 1.2 is ready; mode=prod debug max_tokens 100"
 	if got := redactor.redact(normal); got != normal {
 		t.Fatalf("short non-sensitive values corrupted normal text: got %q, want %q", got, normal)
 	}

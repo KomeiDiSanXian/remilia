@@ -886,14 +886,123 @@ func redactSensitiveErrorAssignmentAt(text string, start int) (string, int, bool
 		}
 		return text[start:valueStart] + string(q) + placeholder + string(q), end, true
 	}
-	end := valueStart
-	for end < len(text) && !isErrorAssignmentValueDelimiter(text[end]) {
-		end++
-	}
+	urlStyle := isErrorAssignmentURLContext(text, start) || errorAssignmentValueLooksURLEncoded(text, valueStart)
+	end := errorAssignmentValueEnd(text, valueStart, urlStyle)
 	if end == valueStart {
 		return "", start, false
 	}
 	return text[start:valueStart] + placeholder, end, true
+}
+
+func errorAssignmentValueEnd(text string, valueStart int, urlStyle bool) int {
+	end := valueStart
+	for end < len(text) {
+		c := text[end]
+		if isErrorAssignmentStructuralDelimiter(c) {
+			break
+		}
+		if c == '&' {
+			if isErrorQueryParamSuffix(text, end) {
+				break
+			}
+			end++
+			continue
+		}
+		if urlStyle {
+			// PathEscape/raw-slash 形式会把 ; , ' ( ) ? 等子分隔符保留在值内，
+			// 不能把它们当作赋值结束；直到结构性边界或可识别的下一查询参数。
+			end++
+			continue
+		}
+		if c == ';' || c == ',' {
+			if isErrorAssignmentBoundaryAhead(text, end+1) {
+				break
+			}
+			end++
+			continue
+		}
+		end++
+	}
+	return end
+}
+
+func isErrorAssignmentURLContext(text string, start int) bool {
+	if start > 0 && (text[start-1] == '?' || text[start-1] == '&') {
+		return true
+	}
+	tokenStart := start
+	for tokenStart > 0 && !isErrorAssignmentStructuralDelimiter(text[tokenStart-1]) {
+		tokenStart--
+	}
+	return strings.ContainsAny(text[tokenStart:start], "?&")
+}
+
+func errorAssignmentValueLooksURLEncoded(text string, valueStart int) bool {
+	for i := valueStart; i < len(text); i++ {
+		c := text[i]
+		if isErrorAssignmentStructuralDelimiter(c) {
+			return false
+		}
+		if c == '%' {
+			return true
+		}
+	}
+	return false
+}
+
+// isErrorQueryParamSuffix 判断当前位置以 & 开始的剩余查询串是否为结构清晰的
+// 下一组 key=value 参数（如 &limit=1）；仅在整段剩余参数都简单可识别时返回
+// true，避免把 PathEscape 值内部的 & 误判为边界而泄漏后续提示词（#909）。
+func isErrorQueryParamSuffix(text string, amp int) bool {
+	i := amp
+	for i < len(text) {
+		if text[i] != '&' {
+			return false
+		}
+		i++
+		nameStart := i
+		for i < len(text) && isErrorAssignmentNameByte(text[i]) {
+			i++
+		}
+		if i == nameStart || i >= len(text) || text[i] != '=' {
+			return false
+		}
+		i++
+		valueStart := i
+		for i < len(text) && isSimpleErrorQueryValueByte(text[i]) {
+			i++
+		}
+		if i == valueStart {
+			return false
+		}
+		if i == len(text) || isErrorAssignmentStructuralDelimiter(text[i]) {
+			return true
+		}
+		if text[i] != '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleErrorQueryValueByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '-' || b == '_' || b == '.' || b == '~' || b == ':'
+}
+
+func isErrorAssignmentBoundaryAhead(text string, pos int) bool {
+	i := pos
+	for i < len(text) && isErrorAssignmentSpace(text[i]) {
+		i++
+	}
+	nameStart := i
+	for i < len(text) && isErrorAssignmentNameByte(text[i]) {
+		i++
+	}
+	if i == nameStart || i >= len(text) {
+		return false
+	}
+	return text[i] == '=' || text[i] == ':'
 }
 
 func errorAssignmentPlaceholder(name string) string {
@@ -931,9 +1040,9 @@ func isErrorAssignmentSpace(b byte) bool {
 	}
 }
 
-func isErrorAssignmentValueDelimiter(b byte) bool {
+func isErrorAssignmentStructuralDelimiter(b byte) bool {
 	switch b {
-	case ' ', '\t', '\n', '\r', '&', ';', ',', '}', ']', ')', '>', '"', '\'', '{', '[', '?', '|':
+	case ' ', '\t', '\n', '\r', '"', '{', '}', '[', ']', '<', '>', '|':
 		return true
 	default:
 		return false

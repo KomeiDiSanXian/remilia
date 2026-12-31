@@ -307,12 +307,36 @@ func mcpSensitiveArgName(name string) bool {
 	if name == "" {
 		return false
 	}
-	for _, marker := range []string{"token", "secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential", "cookie"} {
+	for _, marker := range []string{"secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential", "cookie"} {
 		if strings.Contains(name, marker) {
 			return true
 		}
 	}
+	for _, segment := range mcpNameSegments(name) {
+		if segment == "token" || strings.HasSuffix(segment, "token") {
+			return true
+		}
+	}
 	return false
+}
+
+func mcpNameSegments(name string) []string {
+	var segments []string
+	start := -1
+	for i := 0; i <= len(name); i++ {
+		alnum := i < len(name) && (name[i] >= 'a' && name[i] <= 'z' || name[i] >= '0' && name[i] <= '9')
+		if alnum {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			segments = append(segments, name[start:i])
+			start = -1
+		}
+	}
+	return segments
 }
 
 func (r *secretRedactor) redact(text string) string {

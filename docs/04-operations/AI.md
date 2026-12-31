@@ -339,11 +339,14 @@ plugins:
   与 URL/query/path 编码（`url.QueryEscape`、`+`/`%20`、`url.PathEscape`；每种形式都派生
   `%2F` 还原为字面 `/` 的原始斜杠变体及小写百分号变体），并按长度降序替换；错误文本中的
   `key=`/`prompt=`/`input=` 敏感赋值（含 URL 查询分隔符、
-  JSON `"prompt": "..."`、引号空格及转义引号）也会被遮蔽。MCP `tools/call` 对成功
+  JSON `"prompt": "..."`、引号空格及转义引号）也会被遮蔽；无请求上下文的 ListModels
+  赋值解析不会在 PathEscape 值内的 `& ; , ' ( ) ?` 等子分隔符处提前截断，而是脱敏到
+  结构性边界或可识别的下一 `key=value` 参数（如 `&limit=1`），避免泄漏提示词尾部。MCP `tools/call` 对成功
   与 `isError=true` 输出都先脱敏全部渲染字段与完整输出，再做 UTF-8 字节截断，避免
   截断边界泄漏秘密前缀；错误/日志与审计不记录提示词、工具参数或原始媒体字节。
   MCP 脱敏器对敏感名称（Authorization/API key/token 等）的值及其原文/JSON/HTML-JSON/
-  URL 变体始终替换；非敏感名称的 header/env 值仅在长度 >= 8 rune 时进入全局替换表，
+  URL 变体始终替换；`token` 按名称分段识别（覆盖 `access_token`/`X-Token` 等，避免把
+  `max_tokens` 误判为秘密）；非敏感名称的 header/env 值仅在长度 >= 8 rune 时进入全局替换表，
   避免 `X-Version: 1` 之类的短值破坏正常内容。
 - 流式正文脱敏会保留可能继续补全成配置秘密或 10 位关联码的尾部前缀（有界 holdback），
   待安全后再发送累计快照；任何中间或最终快照都不会泄露被分片拆开的秘密/关联码前缀，
