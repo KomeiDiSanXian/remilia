@@ -30,6 +30,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -763,6 +765,7 @@ type inboundAttachment struct {
 // 回复消息会同时包含当前消息与被引用消息，msg_idx 用于区分。
 type msgElement struct {
 	MsgIdx      string              `json:"msg_idx"`
+	MessageType int                 `json:"message_type"`
 	Content     string              `json:"content"`
 	Attachments []inboundAttachment `json:"attachments"`
 }
@@ -865,6 +868,8 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		} `json:"author"`
 		Attachments []inboundAttachment `json:"attachments"`
 		MsgElements []msgElement        `json:"msg_elements"`
+		// #882：103 引用合并转发时的并行消息视图（msg_nodes 兜底）。
+		ParallelMessage parallelMessage `json:"parallel_message"`
 		// #235/#855：INTERACTION_CREATE 的回调数据在 data.resolved 中。
 		Data struct {
 			Type     int                   `json:"type"`
@@ -1043,12 +1048,28 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	}
 	attachments := data.Attachments
 	content := data.Content
+	// #882：103 引用 102 时从 msg_elements[0]（可缺 message_type）或
+	// parallel_message.msg_nodes 提取被引用的合并转发记录。
+	var quotedFwd *event.ForwardRecord
+	if isMessageKind(ev.Kind) && data.MessageType == 103 {
+		quotedFwd = quotedForwardRecord(data.MsgElements, data.ParallelMessage)
+	}
 	// #202：只合并当前消息元素的附件，避免把被引用消息的图片/文件算到当前消息；
 	// 无法从 message_scene.ext 定位时回退第一个元素，绝不合并全部元素。
 	if elem := currentMsgElement(data.MsgElements, data.MessageScene); elem != nil {
 		attachments = append(attachments, elem.Attachments...)
-		if content == "" {
+		// 103 引用的合并转发记录不能作为回复正文兜底（#882）。
+		if content == "" && (data.MessageType != 103 || quotedFwd == nil) {
 			content = elem.Content
+		}
+	}
+	// #882：102 合并转发解析为结构化 SegmentForward；解析失败保留原 content
+	// 作为普通文本兜底，保证不丢数据。
+	var forwardSeg *event.Segment
+	if isMessageKind(ev.Kind) && data.MessageType == 102 {
+		if seg, ok := forwardSegment(content); ok {
+			forwardSeg = &seg
+			content = ""
 		}
 	}
 	var seenMedia map[string]bool
@@ -1080,6 +1101,15 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 			}
 		case strings.HasPrefix(ct, "video/"):
 			seg.Type = event.SegmentVideo
+		case ct == "file":
+			// #881：真实平台把用户视频以 content_type=file + .mp4 文件名下发；
+			// 按扩展名识别视频并归一化 MIME，其它普通文件仍保持 SegmentFile。
+			if mime := qqVideoMIMEForFilename(att.Filename); mime != "" {
+				seg.Type = event.SegmentVideo
+				seg.MIME = mime
+			} else {
+				seg.Type = event.SegmentFile
+			}
 		default:
 			seg.Type = event.SegmentFile
 		}
@@ -1149,10 +1179,27 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 	if mentionAll && !hasMentionAllSegment(ev.Segments) {
 		ev.Segments = append(ev.Segments, event.Segment{Type: event.SegmentMentionAll})
 	}
-	// #845：message_scene.ext 的 ref_msg_idx 是被引用消息索引，映射为 reply 段。
+	if forwardSeg != nil {
+		// 102 记录内容不作为普通文本段暴露，避免记录内命令误触发 handler。
+		ev.Segments = append([]event.Segment{*forwardSeg}, ev.Segments...)
+	}
+	// #845/#882：message_scene.ext 的 ref_msg_idx 是被引用消息索引，映射为
+	// reply 段；被引用消息是 102 合并转发时把结构化记录挂到 reply.Extra。
 	if isMessageKind(ev.Kind) {
-		if ref := sceneRefMsgIdx(data.MessageScene); ref != "" {
-			ev.Segments = append([]event.Segment{{Type: event.SegmentReply, ReplyToID: ref}}, ev.Segments...)
+		ref := sceneRefMsgIdx(data.MessageScene)
+		if ref != "" {
+			replySeg := event.Segment{Type: event.SegmentReply, ReplyToID: ref}
+			if quotedFwd != nil {
+				if raw, err := jsonx.Marshal(quotedFwd); err == nil {
+					replySeg.Extra = map[string]jsonx.RawMessage{
+						event.SegmentExtraQuotedForward: jsonx.RawMessage(raw),
+					}
+				}
+			}
+			ev.Segments = append([]event.Segment{replySeg}, ev.Segments...)
+		} else if quotedFwd != nil {
+			// 防御：无 ref_msg_idx 但被引用元素是合并转发时作为 forward 段保留。
+			ev.Segments = append([]event.Segment{forwardRecordSegment(quotedFwd)}, ev.Segments...)
 		}
 	}
 	if ev.Chat.ID == "" {
@@ -1406,6 +1453,19 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			}
 			keyboard = kb
 		}
+		// #876：QQ 仅在 Markdown 消息上渲染消息按钮（text/Markdown 均按
+		// msg_type=2 发送）；卡片/富媒体/ARK/流式等非 Markdown 形态不能挂载
+		// 按钮，必须在发送前返回 typed ErrNotSupported，不能静默丢弃 keyboard。
+		if keyboard != nil {
+			switch {
+			case e.Message.Card != nil:
+				return transport.RawCommand{}, fmt.Errorf("%w: qq buttons require markdown and cannot be combined with card", transport.ErrNotSupported)
+			case mediaType != 0:
+				return transport.RawCommand{}, fmt.Errorf("%w: qq buttons require markdown and cannot be combined with media", transport.ErrNotSupported)
+			case ark != nil:
+				return transport.RawCommand{}, fmt.Errorf("%w: qq buttons require markdown and cannot be combined with ark", transport.ErrNotSupported)
+			}
+		}
 		if e.Message.Card != nil {
 			if channel {
 				return transport.RawCommand{}, fmt.Errorf("%w: qq card messages are only supported in C2C/group chats", transport.ErrNotSupported)
@@ -1441,6 +1501,22 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 				return transport.RawCommand{}, errors.New("qq: force_verify_image_resource requires markdown content")
 			}
 		}
+		// #876：带按钮的纯文本消息升级为 Markdown（msg_type=2 / markdown.content）
+		// 以匹配平台“仅 Markdown 支持消息按钮”的约束；超长或空白 Markdown 降级
+		// 场景不能退回 msg_type=0 静默丢弃 keyboard，直接返回明确错误。
+		if keyboard != nil {
+			if strings.TrimSpace(e.Message.Markdown) != "" && markdown == "" {
+				return transport.RawCommand{}, fmt.Errorf("%w: qq markdown with buttons is empty or exceeds %d bytes", transport.ErrNotSupported, maxMarkdownBytes)
+			}
+			if markdown == "" && markdownTemplate == nil {
+				mdText := withEmbeds(text, e.Message.Embeds)
+				if mdText == "" || len(mdText) > maxMarkdownBytes {
+					return transport.RawCommand{}, fmt.Errorf("%w: qq buttons require non-empty markdown content within %d bytes", transport.ErrNotSupported, maxMarkdownBytes)
+				}
+				markdown = mdText
+				text = ""
+			}
+		}
 		// Markdown 超长或只含空白时 qqMarkdown 返回空；此时把 Markdown
 		// 降级为纯文本，而不是把空正文发给平台。
 		if markdown == "" && strings.TrimSpace(e.Message.Markdown) != "" && text == "" && mediaType == 0 && e.Message.Card == nil {
@@ -1463,9 +1539,6 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			path = basePath + "/messages"
 			params["card"] = card
 			params["msg_type"] = 8
-			if keyboard != nil {
-				params["keyboard"] = keyboard
-			}
 		case mediaType != 0 && !channel:
 			// 富媒体消息（msg_type=7）不能同时携带 Markdown/ARK；正文
 			// 降级为纯文本，保证图片和说明文字都不丢。
@@ -1505,9 +1578,6 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 					params["content"] = content
 				}
 				params["image"] = mediaURL
-				if keyboard != nil {
-					params["keyboard"] = keyboard
-				}
 				break
 			}
 			switch {
@@ -1527,9 +1597,6 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			default:
 				params["content"] = withEmbeds(text, e.Message.Embeds)
 				params["msg_type"] = 0
-				if keyboard != nil {
-					params["keyboard"] = keyboard
-				}
 			}
 		default:
 			// #847：群/单聊无 ReplyTo 时为主动消息；有 ReplyTo 时才要求被动 ticket。
@@ -1565,9 +1632,6 @@ func (a *Adapter) Encode(e effect.Effect) (transport.RawCommand, error) {
 			default:
 				params["content"] = withEmbeds(text, e.Message.Embeds)
 				params["msg_type"] = 0
-				if keyboard != nil {
-					params["keyboard"] = keyboard
-				}
 			}
 		}
 		if len(suggestPrompts) > 0 {
@@ -1828,6 +1892,10 @@ func intValue(v any) int {
 	case int:
 		return n
 	case int64:
+		return int(n)
+	case uint:
+		return int(n)
+	case uint64:
 		return int(n)
 	case float64:
 		return int(n)
@@ -2229,6 +2297,30 @@ func mediaOf(segs []event.Segment) (fileType int, url, path, name string) {
 	return 0, "", "", ""
 }
 
+// qqDuplicatePassiveReply 判断错误是否为同一被动回复 msg_id+msg_seq 的
+// 平台去重响应（#878）。仅在命令确实携带 msg_id 与 msg_seq 时把平台
+// 业务码 40054005 视为“已投递”（幂等成功），其它错误与主动消息保持原样。
+func qqDuplicatePassiveReply(err error, params map[string]any) bool {
+	if err == nil || params == nil {
+		return false
+	}
+	if id, ok := params["msg_id"].(string); !ok || strings.TrimSpace(id) == "" {
+		return false
+	}
+	if intValue(params["msg_seq"]) <= 0 {
+		return false
+	}
+	if apiErr, ok := errors.AsType[*qqAPIError](err); ok && apiErr.Code == 40054005 {
+		return true
+	}
+	if statusErr, ok := errors.AsType[*qqAPIStatusError](err); ok {
+		if apiErr := parseQQAPIError([]byte(statusErr.body)); apiErr != nil && apiErr.Code == 40054005 {
+			return true
+		}
+	}
+	return false
+}
+
 // Send 实现 transport.Sink。
 func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport.Receipt, error) {
 	var call struct {
@@ -2256,6 +2348,10 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	}
 	raw, err := a.doAPI(ctx, call.Method, call.Path, body)
 	if err != nil {
+		if qqDuplicatePassiveReply(err, call.Params) {
+			// 平台已按同 msg_id+msg_seq 去重（outbox 重试的幂等成功，#878）。
+			return transport.Receipt("qq:ok"), nil
+		}
 		return "", err
 	}
 	var out struct {
@@ -2335,6 +2431,9 @@ func (a *Adapter) sendMedia(ctx context.Context, messagePath string, params map[
 	}
 	resp, err := a.doJSON(ctx, http.MethodPost, messagePath, msg)
 	if err != nil {
+		if qqDuplicatePassiveReply(err, params) {
+			return transport.Receipt("qq:ok"), nil
+		}
 		return "", err
 	}
 	var out struct {
@@ -2523,6 +2622,33 @@ func mimeForExt(ext string) string {
 		return "audio/silk"
 	default:
 		return "application/octet-stream"
+	}
+}
+
+// qqVideoMIMEForFilename 按扩展名识别 QQ 通用 file 附件中的视频并归一化 MIME
+// （#881）。仅识别明确视频扩展名；未知/空文件名返回空串，保持 SegmentFile。
+func qqVideoMIMEForFilename(filename string) string {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(filename))) {
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".mov":
+		return "video/quicktime"
+	case ".webm":
+		return "video/webm"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".avi":
+		return "video/x-msvideo"
+	case ".flv":
+		return "video/x-flv"
+	case ".wmv":
+		return "video/x-ms-wmv"
+	case ".3gp":
+		return "video/3gpp"
+	case ".mpeg", ".mpg":
+		return "video/mpeg"
+	default:
+		return ""
 	}
 }
 
@@ -2932,42 +3058,119 @@ func parseQQMentions(content string) []qqMentionToken {
 	return out
 }
 
-// qqContentSegments 按 mention 位置把正文切成 text/mention/mention_all 段（#268/#827）。
+// qqInlineFaceRe 匹配 QQ 文本链内联系统表情标记：
+// `<faceType=1,faceId="178",ext="...">`（#879，与 v1 报文核验一致）。
+// 只接受完整闭合标签；畸形/未闭合标记保留为普通文本，不丢弃上下文。
+var qqInlineFaceRe = regexp.MustCompile(`<faceType=\d+,\s*faceId="([^"]*)",\s*ext="([^"]*)"\s*>`)
+
+// qqFaceToken 是正文中的一个 face 内联标记位置与解析结果。
+type qqFaceToken struct {
+	faceID     string
+	text       string
+	start, end int
+}
+
+// parseQQFaceTokens 解析正文中的 QQ 系统表情内联标记（#879）。
+func parseQQFaceTokens(content string) []qqFaceToken {
+	locs := qqInlineFaceRe.FindAllStringSubmatchIndex(content, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	out := make([]qqFaceToken, 0, len(locs))
+	for _, loc := range locs {
+		out = append(out, qqFaceToken{
+			faceID: content[loc[2]:loc[3]],
+			text:   decodeQQFaceExt(content[loc[4]:loc[5]]),
+			start:  loc[0],
+			end:    loc[1],
+		})
+	}
+	return out
+}
+
+// decodeQQFaceExt 解码 face 标记 ext（base64 的 {"text":"显示文本"}）。
+// 空/非法 base64 或非 JSON 返回空串，不泄漏元数据也不 panic。
+func decodeQQFaceExt(ext string) string {
+	if ext == "" {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(ext)
+	if err != nil {
+		// 兼容缺少 padding 的 base64。
+		raw, err = base64.RawStdEncoding.DecodeString(ext)
+		if err != nil {
+			raw, err = base64.URLEncoding.DecodeString(ext)
+			if err != nil {
+				return ""
+			}
+		}
+	}
+	var payload struct {
+		Text string `json:"text"`
+	}
+	if err := jsonx.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return payload.Text
+}
+
+// qqContentSegments 按 mention/face 内联标记位置把正文切成
+// text/mention/mention_all/face 段（#268/#827/#879）。
 //
 // 首段只裁掉左侧空白、末段只裁掉右侧空白，段内空格原样保留，
 // 这样 event.Content 拼接后仍与 stripMentions 的结果一致，命令解析不受影响。
 func qqContentSegments(content string, mentions []qqMentionToken) []event.Segment {
-	if len(mentions) == 0 {
+	faces := parseQQFaceTokens(content)
+	if len(mentions) == 0 && len(faces) == 0 {
 		if content = strings.TrimSpace(content); content != "" {
 			return []event.Segment{{Type: event.SegmentText, Text: content}}
 		}
 		return nil
 	}
-	segs := make([]event.Segment, 0, 2*len(mentions)+1)
+	type inlineToken struct {
+		start, end int
+		seg        event.Segment
+	}
+	tokens := make([]inlineToken, 0, len(mentions)+len(faces))
+	for _, m := range mentions {
+		seg := event.Segment{Type: event.SegmentMention, UserID: m.userID}
+		if m.userID == "all" {
+			seg = event.Segment{Type: event.SegmentMentionAll}
+		}
+		tokens = append(tokens, inlineToken{start: m.start, end: m.end, seg: seg})
+	}
+	for _, f := range faces {
+		tokens = append(tokens, inlineToken{
+			start: f.start,
+			end:   f.end,
+			seg:   event.Segment{Type: event.SegmentFace, FaceID: f.faceID, Text: f.text},
+		})
+	}
+	sort.SliceStable(tokens, func(i, j int) bool { return tokens[i].start < tokens[j].start })
+	segs := make([]event.Segment, 0, len(tokens)*2+1)
 	last := 0
-	for i, m := range mentions {
-		text := content[last:m.start]
+	for i, tok := range tokens {
+		if tok.start < last {
+			continue
+		}
+		text := content[last:tok.start]
 		if i == 0 {
 			text = strings.TrimLeftFunc(text, unicode.IsSpace)
 		}
 		if text != "" {
 			segs = append(segs, event.Segment{Type: event.SegmentText, Text: text})
 		}
-		if m.userID == "all" {
-			segs = append(segs, event.Segment{Type: event.SegmentMentionAll})
-		} else {
-			segs = append(segs, event.Segment{Type: event.SegmentMention, UserID: m.userID})
-		}
-		last = m.end
+		segs = append(segs, tok.seg)
+		last = tok.end
 	}
 	if text := strings.TrimRightFunc(content[last:], unicode.IsSpace); text != "" {
 		segs = append(segs, event.Segment{Type: event.SegmentText, Text: text})
 	}
 	// 正文以 mention 开头时（例如 “@bot /ping”），紧跟其后的文本段才是
 	// 正文起点，需要裁掉左空白；段内空白保持原样，避免把相邻单词粘连。
-	if len(segs) > 0 && segs[0].Type == event.SegmentMention {
+	if len(segs) > 0 && (segs[0].Type == event.SegmentMention || segs[0].Type == event.SegmentMentionAll) {
 		for i := 1; i < len(segs); i++ {
-			if segs[i].Type == event.SegmentMention {
+			if segs[i].Type == event.SegmentMention || segs[i].Type == event.SegmentMentionAll {
 				continue
 			}
 			segs[i].Text = strings.TrimLeftFunc(segs[i].Text, unicode.IsSpace)

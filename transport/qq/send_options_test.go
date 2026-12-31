@@ -106,7 +106,6 @@ func TestQQCardMessage847(t *testing.T) {
 		Message: effect.Message{
 			Card:     card,
 			Segments: []event.Segment{{Type: event.SegmentText, Text: "fallback"}},
-			Buttons:  []effect.Button{{ID: "b1", Label: "打开", Style: effect.ButtonLink, URL: "https://example.com"}},
 		},
 	})
 	if err != nil {
@@ -125,11 +124,19 @@ func TestQQCardMessage847(t *testing.T) {
 		content["url"] != "https://example.com/weather" || content["pic_url"] != "https://example.com/weather.png" {
 		t.Fatalf("card content = %+v", gotCard["content"])
 	}
-	if call.Params["keyboard"] == nil {
-		t.Fatalf("card should keep keyboard: %+v", call.Params)
-	}
 	if _, ok := call.Params["content"]; ok {
 		t.Fatalf("card message must not carry text content: %+v", call.Params)
+	}
+	// #876：QQ 只在 Markdown 消息上渲染按钮，卡片+按钮必须在发送前明确拒绝。
+	if _, err := a.Encode(effect.Effect{
+		Action: effect.ActionSend,
+		Chat:   group,
+		Message: effect.Message{
+			Card:    card,
+			Buttons: []effect.Button{{ID: "b1", Label: "打开", Style: effect.ButtonLink, URL: "https://example.com"}},
+		},
+	}); !errors.Is(err, transport.ErrNotSupported) {
+		t.Fatalf("card+buttons err = %v, want ErrNotSupported", err)
 	}
 
 	// 被动卡片仍附加 msg_id/msg_seq。

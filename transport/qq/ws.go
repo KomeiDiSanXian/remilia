@@ -24,15 +24,19 @@ import (
 )
 
 const (
-	// defaultIntents 是未显式配置 qq.intents 时的安全默认值（#219）：
-	// 频道基础事件、群/C2C 事件、公域频道消息等非特权订阅。
+	// defaultIntents 是未显式配置 qq.intents 时的默认订阅（#219/#877）：
+	// 频道基础事件、群/C2C 事件、公域频道消息，以及 INTERACTION（1<<26）。
 	//
-	// 刻意排除的特权 intent（需要平台单独开通，缺失时 gateway 会以 4014
+	// #877：Capabilities.Buttons=true，QQ 回调按钮依赖 interaction 事件；
+	// 默认值若排除 1<<26，点击回调按钮时客户端只会提示“请求第三方失败”，
+	// 不会收到 INTERACTION_CREATE。因此默认包含 1<<26；账号缺少 INTERACTION
+	// 权限时 gateway 会以 4014 关闭，需显式配置 qq.intents 去掉该位。
+	//
+	// 仍然排除、需要平台单独开通的特权 intent（缺失时 gateway 会以 4014
 	// 关闭连接）：
 	//   - 1<<9  GUILD_MESSAGES（私域频道消息）
 	//   - 1<<10 GUILD_MESSAGE_REACTIONS（表情表态）
 	//   - 1<<12 DIRECT_MESSAGE（私信消息）
-	//   - 1<<26 INTERACTION（互动事件）
 	//   - 1<<27 MESSAGE_AUDIT（消息审核）
 	//   - 1<<28 FORUMS_EVENT（论坛事件）
 	//   - 1<<29 AUDIO_ACTION（音频操作）
@@ -40,9 +44,12 @@ const (
 	// 需要这些事件时在配置里显式设置 qq.intents，例如 1<<25|1<<26|1<<30。
 	// #853：按官方 2026-12 payload intents 表移除废弃的 1<<18/1<<19；
 	// 事件页仍确认 GROUP_MEMBER_EVENT 为 1<<24，保留。
-	defaultIntents = 1<<0 | 1<<1 | 1<<24 | 1<<25 | 1<<30
+	defaultIntents = 1<<0 | 1<<1 | 1<<24 | 1<<25 | interactionIntent | 1<<30
+	// interactionIntent 是 QQ 互动事件（按钮回调/快捷菜单/反馈等）intent 位；
+	// 默认包含（#877），账号缺少权限时通过显式 qq.intents 去掉。
+	interactionIntent = 1 << 26
 	// privilegedIntents 汇总默认值排除的特权位，供注释、测试与排查引用。
-	privilegedIntents = 1<<9 | 1<<10 | 1<<12 | 1<<26 | 1<<27 | 1<<28 | 1<<29
+	privilegedIntents = 1<<9 | 1<<10 | 1<<12 | 1<<27 | 1<<28 | 1<<29
 	qqReconnectMin    = time.Second
 	qqReconnectMax    = time.Minute
 	// wsHandshakeTimeout 是 Connect 等待首个 READY/RESUMED（或首个失败）的
@@ -627,10 +634,15 @@ type qqWSCloseError struct {
 }
 
 func (e *qqWSCloseError) Error() string {
-	if e.text != "" {
-		return fmt.Sprintf("qq: ws %s close %d: %s", e.op, e.code, e.text)
+	msg := fmt.Sprintf("qq: ws %s close %d", e.op, e.code)
+	if e.code == 4014 {
+		// #877：4014 表示 intents 无效或缺少对应权限；给出可操作提示。
+		msg += " (invalid intents or missing permission; callback buttons require INTERACTION 1<<26; if the account lacks INTERACTION permission, set qq.intents explicitly without 1<<26)"
 	}
-	return fmt.Sprintf("qq: ws %s close %d", e.op, e.code)
+	if e.text != "" {
+		msg += ": " + e.text
+	}
+	return msg
 }
 
 func wrapQQWSReadError(op string, err error) error {

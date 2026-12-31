@@ -570,6 +570,10 @@ var capabilityChecks = []capCheck{
 					Method string `json:"method"`
 					Path   string `json:"path"`
 					Params struct {
+						MsgType  int `json:"msg_type"`
+						Markdown struct {
+							Content string `json:"content"`
+						} `json:"markdown"`
 						Keyboard struct {
 							Content struct {
 								Rows []struct {
@@ -588,7 +592,10 @@ var capabilityChecks = []capCheck{
 					} `json:"params"`
 				}
 				decodeCommandPayload(t, cmd, &call)
+				// #876：QQ 按钮只在 Markdown 消息上渲染；按钮能力路径必须产生
+				// msg_type=2 + markdown.content + keyboard，不能是 msg_type=0。
 				if call.Method != "POST" || call.Path != "/v2/groups/conformance-chat/messages" ||
+					call.Params.MsgType != 2 || call.Params.Markdown.Content == "" ||
 					len(call.Params.Keyboard.Content.Rows) != 1 ||
 					len(call.Params.Keyboard.Content.Rows[0].Buttons) != 1 {
 					t.Fatalf("qq 按钮编码结构不对: %s", cmd.Payload)

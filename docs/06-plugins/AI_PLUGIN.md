@@ -61,6 +61,13 @@
 > 纯文本回复、富媒体回复、频道消息不附加按钮，请使用 `/ai retry`、`/ai reset`
 > 命令。
 >
+> 补充（#877）：QQ WS 模式默认 intents 已包含 `INTERACTION`（`1<<26`，默认掩码
+> `1191182339`），可正常收到 `INTERACTION_CREATE` 并 ACK 回调按钮；若账号缺少
+> INTERACTION 权限，gateway 会以 4014 关闭并在错误中提示在 `qq.intents` 显式
+> 去掉 `1<<26`（此时回调按钮不可用）。消息按钮仅在 Markdown 消息上渲染：纯文本+
+> 按钮会自动升级为 Markdown（`msg_type=2`），卡片/媒体/ARK/流式+按钮返回
+> `ErrNotSupported`（#876）。
+>
 > 复杂任务触发计划（create_plan）时推送的"计划已创建"消息、以及 `/ai plan`
 > 状态回复同样会附加指令按钮："查看计划"（`/ai plan`，单聊手机端自动发送，
 > 长任务执行期间一键刷新进度）与"停止生成"（`/ai stop`，不自动发送，仅在

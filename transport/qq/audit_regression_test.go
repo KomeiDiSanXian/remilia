@@ -295,7 +295,8 @@ func TestDecodeInteractionIdentityAndEventTicket(t *testing.T) {
 	}
 }
 
-// #219：默认 intent 必须避开特权位；显式配置时原样使用。
+// #219/#877：默认 intent 避开剩余特权位但包含 INTERACTION（按钮回调依赖）；
+// 显式配置时原样使用。
 func TestWSIntentsConfig(t *testing.T) {
 	a := parityQQAdapter()
 	if got := a.effectiveIntents(); got != defaultIntents {
@@ -304,8 +305,8 @@ func TestWSIntentsConfig(t *testing.T) {
 	if defaultIntents&privilegedIntents != 0 {
 		t.Fatalf("default intents include privileged bits: %#x", defaultIntents&privilegedIntents)
 	}
-	if defaultIntents&(1<<25) == 0 || defaultIntents&(1<<30) == 0 {
-		t.Fatalf("default intents missing group/C2C or public messages: %#x", defaultIntents)
+	if defaultIntents&(1<<25) == 0 || defaultIntents&(1<<30) == 0 || defaultIntents&interactionIntent == 0 {
+		t.Fatalf("default intents missing group/C2C, public messages or interaction: %#x", defaultIntents)
 	}
 
 	explicit := 1<<25 | 1<<26 | 1<<30

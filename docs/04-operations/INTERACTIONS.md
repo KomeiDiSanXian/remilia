@@ -316,6 +316,15 @@ Discord 要求 3 秒内 ACK，企业微信要求 5 秒内响应。runtime 在 **
 - 排查“按钮点了没反应”：先看 `interactions` 插件的日志 `outcome` 与 `kind`；
   `no_handler` 表示旧数据没有描述符、kind 未注册（对应插件未加载/被停用）或描述符
   损坏/版本不支持；`unknown` 表示按钮来自更早的版本或其它账号/记录已过期清理。
+- QQ WS 模式默认 intents 包含 `INTERACTION`（`1<<26`，默认掩码 `1191182339`），
+  回调按钮（type=11）依赖该 intent；此前默认遗漏会导致客户端提示“请求第三方失败”
+  且收不到 `INTERACTION_CREATE`。若账号缺少 `INTERACTION` 权限，gateway 会以
+  4014 关闭连接并返回含 `qq.intents`/`1<<26` 的可操作错误；在 `qq.intents` 显式
+  去掉该位（例如 `1124073475`）即可连接，但该账号的回调按钮不可用。WS + `1<<26`
+  可避免旧 webhook 回调投递延迟造成的“请求第三方失败”现象。
+- QQ 消息按钮只支持 Markdown 消息：纯文本+按钮会自动升级为 `msg_type=2` 的
+  `markdown.content` + `keyboard`；卡片/富媒体/ARK/流式+按钮在发送前返回
+  `transport.ErrNotSupported`，不会再出现 HTTP 200 但按钮静默消失。
 - 进程重启/滚动升级时：`AwaitChoice` 与 `builtin/ai` 审批（以及通过描述符 API 注册的
   插件流程）会在新实例中恢复处理，前提是 state 后端持久化一致且对应插件/FSM 机已加载；
   普通 `OnInteraction`/`OnInteractionChoice` 闭包与未注册 kind 仍按 `no_handler` 安全
