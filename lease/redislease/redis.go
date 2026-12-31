@@ -1,7 +1,8 @@
 // Package redislease 实现基于 Redis 的租约。
 //
 // 语义：单 key `SET NX PX` + 持久 epoch INCR；租约过期可被新 owner 接管，
-// epoch 单调递增用于 fencing。
+// epoch 单调递增用于 fencing。Owner 不能包含 '|'；Watch 每个 tick 遍历完整
+// SCAN 游标页（#889）。
 package redislease
 
 import (
@@ -203,25 +204,21 @@ func (a *Assigner) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				keys, _, err := a.client.Scan(ctx, 0, a.prefix+"*", 100).Result()
+				entries, err := a.scanLeaseEntries(ctx)
 				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
 					continue
 				}
-				current := make(map[string]string, len(keys))
-				for _, full := range keys {
-					if strings.HasSuffix(full, ":epoch") {
+				current := make(map[string]string, len(entries))
+				for _, entry := range entries {
+					current[entry.full] = entry.raw
+					if last[entry.full] == entry.raw {
 						continue
 					}
-					raw, err := a.client.Get(ctx, full).Result()
-					if err != nil {
-						continue
-					}
-					current[full] = raw
-					if last[full] == raw {
-						continue
-					}
-					owner, epoch := parseValue(raw)
-					key := strings.TrimPrefix(full, a.prefix)
+					owner, epoch := parseValue(entry.raw)
+					key := strings.TrimPrefix(entry.full, a.prefix)
 					key = strings.TrimSuffix(strings.TrimPrefix(key, "{"), "}")
 					select {
 					case ch <- lease.Assignment{Key: key, Owner: owner, Epoch: epoch}:
@@ -233,6 +230,61 @@ func (a *Assigner) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
 		}
 	}()
 	return ch, nil
+}
+
+type leaseScanEntry struct {
+	full string
+	raw  string
+}
+
+// scanLeaseEntries 使用 SCAN 游标遍历所有租约 key（#889），跳过 :epoch 旁路键，
+// 按扫描顺序返回并去重。旧实现每个 tick 只读取 cursor=0 的第一页，超过单页
+// （100 key）的租约会被 Watch 永久遗漏。
+func (a *Assigner) scanLeaseEntries(ctx context.Context) ([]leaseScanEntry, error) {
+	pattern := a.prefix + "*"
+	var entries []leaseScanEntry
+	seen := make(map[string]struct{})
+	var cursor uint64
+	for {
+		keys, next, err := a.client.Scan(ctx, cursor, pattern, 100).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, full := range keys {
+			if strings.HasSuffix(full, ":epoch") {
+				continue
+			}
+			if _, dup := seen[full]; dup {
+				continue
+			}
+			raw, err := a.client.Get(ctx, full).Result()
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			seen[full] = struct{}{}
+			entries = append(entries, leaseScanEntry{full: full, raw: raw})
+		}
+		if next == 0 {
+			return entries, nil
+		}
+		cursor = next
+	}
+}
+
+// scanLeaseValues 是 scanLeaseEntries 的 map 视图，供测试/内部调用方使用。
+func (a *Assigner) scanLeaseValues(ctx context.Context) (map[string]string, error) {
+	entries, err := a.scanLeaseEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	current := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		current[entry.full] = entry.raw
+	}
+	return current, nil
 }
 
 // Close 关闭自建 client。

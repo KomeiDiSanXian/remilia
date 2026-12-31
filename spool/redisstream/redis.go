@@ -1,7 +1,9 @@
 // Package redisstream 实现基于 Redis Streams 的远程 spool。
 //
 // 语义见 docs/notes/35 §6.1：自定义 XRANGE 游标、连续 commit 水位 +
-// done ZSET 支持乱序提交、Lua 原子 dedup+seq+XADD。
+// done ZSET 支持乱序提交、Lua 原子 dedup+seq+XADD。审计窗口按 Redis 服务端
+// 墙钟裁剪已提交条目（不超过 commit 水位，未提交条目不会被裁剪），Append
+// 在配额判断前先裁剪过期提交记录以恢复满配额后的写入（#889）。
 package redisstream
 
 import (
@@ -41,6 +43,28 @@ func (redisQuotaError) Is(target error) bool { return target == spool.ErrQuotaEx
 // #272：dedup:<receipt> 带 TTL，只承担 24h 发送去重；未提交记录另由持久 hash
 // ridx:<receipt> 索引，dedup 过期后仍可 Commit，也不会重复 XADD。
 const appendScript = `
+local function trim_committed_expired(window)
+  local cur = redis.call('GET', KEYS[6]) or '0-0'
+  local cms, cseq = string.match(cur, '^(%d+)%-(%d+)$')
+  if not cms then return end
+  cms = tonumber(cms)
+  cseq = tonumber(cseq)
+  local minid
+  if window > 0 then
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    local cut = now - window
+    if cut < 0 then cut = 0 end
+    if cut <= cms then
+      minid = string.format('%d-0', cut)
+    else
+      minid = string.format('%d-%d', cms, cseq + 1)
+    end
+  else
+    minid = string.format('%d-%d', cms, cseq + 1)
+  end
+  redis.call('XTRIM', KEYS[3], 'MINID', minid)
+end
 local existing = redis.call('GET', KEYS[1])
 if existing then
   local id, seq = string.match(existing, '^(.*)|(%d+)$')
@@ -53,6 +77,10 @@ if pending then
   return {1, tonumber(pseq), pid}
 end
 local maxlen = tonumber(ARGV[4]) or 0
+local window = tonumber(ARGV[5]) or 0
+-- #889：配额判断前按 Redis 服务端墙钟裁剪已提交且超出审计窗口的记录；
+-- 裁剪阈值不超过 commit 水位，未提交记录永不被配额裁剪。
+trim_committed_expired(window)
 if maxlen > 0 and redis.call('XLEN', KEYS[3]) >= maxlen then
   return {2, 0, ''}
 end
@@ -97,8 +125,9 @@ return {0, seq, id}
 
 // commitScript 推进连续水位、清理 done/ridx，并裁剪已提交且超出审计窗口的条目。
 //
-// #272：trim 阈值永远不大于 commit 水位，未提交记录不会被裁剪；ARGV[3] < 0
-// 表示立即裁剪已提交记录。
+// #272/#889：trim 阈值按 Redis 服务端墙钟计算且永远不大于 commit 水位，
+// 未提交记录不会被裁剪；wall clock 越过审计窗口后即使 commit 水位停滞也能
+// 在下一次 Append/Commit 释放配额。ARGV[3] <= 0 表示立即裁剪已提交记录。
 const commitScript = `
 local function parse_id(id)
   local ms, seq = string.match(id, '^(%d+)%-(%d+)$')
@@ -110,15 +139,37 @@ local function id_le(a, b)
   if am == bm then return as <= bs end
   return am < bm
 end
+local function trim_committed_expired(current, window)
+  local cms, cseq = parse_id(current)
+  if not cms then return end
+  local minid
+  if window > 0 then
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    local cut = now - window
+    if cut < 0 then cut = 0 end
+    if cut <= cms then
+      minid = string.format('%d-0', cut)
+    else
+      minid = string.format('%d-%d', cms, cseq + 1)
+    end
+  else
+    minid = string.format('%d-%d', cms, cseq + 1)
+  end
+  redis.call('XTRIM', KEYS[3], 'MINID', minid)
+end
 local current = redis.call('GET', KEYS[1]) or '0-0'
 local id = ARGV[1]
+local window = tonumber(ARGV[3]) or 0
 if id_le(id, current) then
   redis.call('ZREM', KEYS[2], id)
   redis.call('HDEL', KEYS[4], ARGV[2])
+  trim_committed_expired(current, window)
   return 0
 end
 if redis.call('ZSCORE', KEYS[2], id) then
   redis.call('HDEL', KEYS[4], ARGV[2])
+  trim_committed_expired(current, window)
   return 0
 end
 local pending = redis.call('GET', KEYS[5])
@@ -139,17 +190,7 @@ while true do
 end
 redis.call('SET', KEYS[1], current)
 redis.call('HDEL', KEYS[4], ARGV[2])
-local ms, seq = parse_id(current)
-local window = tonumber(ARGV[3]) or 0
-local minid
-if window > 0 then
-  local cut = ms - window
-  if cut < 0 then cut = 0 end
-  minid = string.format('%d-0', cut)
-else
-  minid = string.format('%d-%d', ms, seq + 1)
-end
-redis.call('XTRIM', KEYS[3], 'MINID', minid)
+trim_committed_expired(current, window)
 return 1
 `
 
@@ -187,11 +228,13 @@ type Config struct {
 
 	DedupTTL    time.Duration
 	ReplayBatch int64
-	// AuditWindow 是已提交条目在 Stream 中的保留窗口（#272）。
-	// 0 表示默认 1h；负数表示提交后立即裁剪。
+	// AuditWindow 是已提交条目在 Stream 中的保留窗口（#272/#889）。
+	// 按 Redis 服务端墙钟计算，Append/Commit 都会裁剪超出窗口且已提交的条目；
+	// 未提交条目永不被审计窗口裁剪。0 表示默认 1h；负数表示提交后立即裁剪。
 	AuditWindow time.Duration
 	// MaxLen 是 Stream 的最大长度配额（#272）：达到后 Append 返回
-	// ErrQuotaExceeded 形成背压，绝不静默裁剪未提交记录。
+	// ErrQuotaExceeded 形成背压，绝不静默裁剪未提交记录；达到上限时
+	// Append 会先按审计窗口裁剪已过期提交记录再判断配额（#889）。
 	// 0 表示默认 1<<20；负数表示不限制。
 	MaxLen int64
 }
@@ -286,6 +329,17 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 // Account 返回账号标识。
 func (s *Spool) Account() identity.AccountRef { return s.account }
 
+// auditWindowMillis 返回传给 Lua 脚本的审计窗口毫秒数（#889）。
+// 非正窗口在 Open 中已归一化为 0（立即裁剪）；正的亚毫秒窗口至少按 1ms
+// 处理，避免被 .Milliseconds() 截断成 0 而改变保留语义。
+func (s *Spool) auditWindowMillis() int64 {
+	if s.auditWindow <= 0 {
+		return 0
+	}
+	ms := max(s.auditWindow.Milliseconds(), 1)
+	return ms
+}
+
 // Append 原子去重并写入 Stream。
 func (s *Spool) Append(ctx context.Context, d deliverywire.Delivery) (spool.Stored, error) {
 	if d.Receipt == "" {
@@ -302,7 +356,7 @@ func (s *Spool) Append(ctx context.Context, d deliverywire.Delivery) (spool.Stor
 	}
 	keys := []string{s.dedupKey + string(d.Receipt), s.seqKey, s.streamKey, s.ridxKey, s.pendingKey, s.commitKey, s.doneKey}
 	res, err := redis.NewScript(appendScript).Run(ctx, s.client, keys,
-		s.dedupTTL.Milliseconds(), string(payload), string(d.Receipt), s.maxLen).Slice()
+		s.dedupTTL.Milliseconds(), string(payload), string(d.Receipt), s.maxLen, s.auditWindowMillis()).Slice()
 	if err != nil {
 		return spool.Stored{}, fmt.Errorf("redisstream: append: %w", err)
 	}
@@ -371,7 +425,7 @@ func (s *Spool) Commit(ctx context.Context, receipt deliverywire.Receipt) error 
 	}
 	keys := []string{s.commitKey, s.doneKey, s.streamKey, s.ridxKey, s.pendingKey}
 	changed, err := redis.NewScript(commitScript).Run(ctx, s.client, keys,
-		id, string(receipt), s.auditWindow.Milliseconds()).Int()
+		id, string(receipt), s.auditWindowMillis()).Int()
 	if err != nil {
 		return fmt.Errorf("redisstream: commit: %w", err)
 	}
