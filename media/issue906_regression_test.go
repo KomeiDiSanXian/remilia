@@ -1110,6 +1110,155 @@ func TestMediaIssue906RekeyEscapedMagicPlaintextLocalAndObject(t *testing.T) {
 	}
 }
 
+func TestMediaIssue906S3BackendMirrorEscapedPlaintext(t *testing.T) {
+	ctx := context.Background()
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	payloads := []struct {
+		name string
+		data []byte
+	}{
+		{"rmmediac1", join([]byte("RMEDIAC1"), []byte(" s3 mirror payload"))},
+		{"rmmediac2", join([]byte("RMEDIAC2"), []byte(" s3 mirror payload"))},
+		{"rmmediap1", join([]byte("RMEDIAP1"), []byte(" s3 mirror payload"))},
+	}
+
+	f := newFakeS3(t, "media-bucket")
+	for i, payload := range payloads {
+		prefix := fmt.Sprintf("s3mirror906%d", i)
+		t.Run("escaped mirror/"+payload.name, func(t *testing.T) {
+			cfg := f.objectConfig(prefix)
+			// 精确 max_bytes 边界：原始内容长度等于上限，转义后多 8 字节前缀。
+			cfg.MaxBytes = int64(len(payload.data))
+			backend, err := NewS3Backend(*cfg)
+			if err != nil {
+				t.Fatalf("NewS3Backend: %v", err)
+			}
+			t.Cleanup(func() { _ = backend.Close() })
+			dir := t.TempDir()
+			store := newTestStore(t, Config{
+				Dir:         dir,
+				MaxBytes:    int64(len(payload.data)),
+				MaxEntries:  10,
+				ObjectStore: backend,
+				TTL:         time.Hour,
+			})
+			ref, err := store.Put(ctx, payload.data, Meta{MIME: "application/octet-stream", Name: payload.name + ".bin"})
+			if err != nil {
+				t.Fatalf("Put magic-prefixed plaintext with S3 mirror: %v", err)
+			}
+			if ref.Hash != HashBytes(payload.data) || ref.Size != int64(len(payload.data)) {
+				t.Fatalf("ref = %+v, want original hash/size", ref)
+			}
+			wantRaw := join(plaintextEscapeMagic, payload.data)
+			if localRaw := issue906RawLocal(t, store, ref.Hash); !bytes.Equal(localRaw, wantRaw) {
+				t.Fatalf("local raw = %q, want escaped %q", localRaw, wantRaw)
+			}
+			key := prefix + "/" + contentObjectKey(ref.Hash)
+			mirrorObj, ok := f.rawObject(key)
+			if !ok {
+				t.Fatal("S3 mirror object missing")
+			}
+			if !bytes.Equal(mirrorObj.data, wantRaw) {
+				t.Fatalf("S3 mirror raw = %q, want escaped plaintext", mirrorObj.data)
+			}
+			// S3Backend.Get 校验 RMEDIAP1 解转义后的 hash 并返回 at-rest 字节。
+			mirrored, err := backend.Get(ctx, Ref{Hash: "sha256:" + ref.Hash})
+			if err != nil || !bytes.Equal(mirrored, wantRaw) {
+				t.Fatalf("S3 mirror Get = %q, %v; want escaped raw", mirrored, err)
+			}
+			// S3Backend.Put 对已存在 escaped 对象幂等且校验解转义 hash。
+			if err := backend.Put(ctx, Ref{Hash: ref.Hash}, wantRaw); err != nil {
+				t.Fatalf("S3 mirror idempotent escaped Put: %v", err)
+			}
+			if err := backend.Put(ctx, Ref{Hash: HashBytes([]byte("wrong"))}, wantRaw); !errors.Is(err, ErrHashMismatch) {
+				t.Fatalf("S3 mirror escaped Put wrong hash = %v, want ErrHashMismatch", err)
+			}
+			// 转义后超过 max_bytes 允许的 +8 开销时必须拒绝。
+			tooBigPlain := append(append([]byte(nil), payload.data...), 'x')
+			tooBigEscaped := join(plaintextEscapeMagic, tooBigPlain)
+			if err := backend.Put(ctx, Ref{Hash: HashBytes(tooBigPlain)}, tooBigEscaped); !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("S3 mirror oversize escaped Put = %v, want ErrTooLarge", err)
+			}
+
+			got, err := store.Get(ctx, ref)
+			if err != nil || !bytes.Equal(got, payload.data) {
+				t.Fatalf("Get = %q, %v; want original payload", got, err)
+			}
+			opened, err := issue906ReadAll(store.Open(ctx, ref))
+			if err != nil || !bytes.Equal(opened, payload.data) {
+				t.Fatalf("Open = %q, %v; want original payload", opened, err)
+			}
+
+			// 本地删除后从真实 S3Backend 镜像恢复（不重新 Put）。
+			if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+				t.Fatalf("remove local: %v", err)
+			}
+			got, err = store.Get(ctx, ref)
+			if err != nil || !bytes.Equal(got, payload.data) {
+				t.Fatalf("Get after local delete = %q, %v; want mirror restore", got, err)
+			}
+			if restored := issue906RawLocal(t, store, ref.Hash); !bytes.Equal(restored, wantRaw) {
+				t.Fatalf("local not restored from S3 mirror: %q", restored)
+			}
+			opened, err = issue906ReadAll(store.Open(ctx, ref))
+			if err != nil || !bytes.Equal(opened, payload.data) {
+				t.Fatalf("Open after restore = %q, %v", opened, err)
+			}
+
+			// 篡改 S3 中的 escaped 明文字节：校验失败返回 ErrCorrupt，不误当密文。
+			corruptEscaped := join(plaintextEscapeMagic, []byte("tampered S3 plaintext"))
+			f.rawPut(key, corruptEscaped, nil)
+			if _, err := backend.Get(ctx, ref); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("S3 mirror corrupt escaped Get = %v, want ErrCorrupt", err)
+			}
+		})
+	}
+
+	t.Run("legacy raw magic plaintext on S3 mirror", func(t *testing.T) {
+		f2 := newFakeS3(t, "media-bucket")
+		cfg := f2.objectConfig("s3legacy906")
+		cfg.MaxBytes = 1 << 20
+		backend, err := NewS3Backend(*cfg)
+		if err != nil {
+			t.Fatalf("NewS3Backend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close() })
+		store := newTestStore(t, Config{Dir: t.TempDir(), MaxBytes: 1 << 20, ObjectStore: backend})
+		rawPayloads := [][]byte{
+			join([]byte("RMEDIAC1"), []byte(" legacy raw S3 mirror plaintext")),
+			join([]byte("RMEDIAC2"), []byte(" legacy raw S3 mirror plaintext")),
+		}
+		for _, rawPayload := range rawPayloads {
+			ref, err := store.Put(ctx, rawPayload, Meta{MIME: "text/plain", Name: "legacy-s3.bin"})
+			if err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			// 模拟修复前镜像中未转义的魔数前缀明文（S3Backend 对 RMEDIAC1/2 按密文跳过 hash）。
+			if err := backend.Put(ctx, ref, rawPayload); err != nil {
+				t.Fatalf("seed legacy raw S3 mirror object: %v", err)
+			}
+			mirrored, err := backend.Get(ctx, ref)
+			if err != nil || !bytes.Equal(mirrored, rawPayload) {
+				t.Fatalf("legacy raw S3 mirror Get = %q, %v", mirrored, err)
+			}
+			if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+				t.Fatalf("remove local: %v", err)
+			}
+			got, err := store.Get(ctx, ref)
+			if err != nil || !bytes.Equal(got, rawPayload) {
+				t.Fatalf("Get legacy raw S3 mirror restore = %q, %v", got, err)
+			}
+			if restored := issue906RawLocal(t, store, ref.Hash); !bytes.Equal(restored, rawPayload) {
+				t.Fatalf("local not restored with legacy raw bytes: %q", restored)
+			}
+			opened, err := issue906ReadAll(store.Open(ctx, ref))
+			if err != nil || !bytes.Equal(opened, rawPayload) {
+				t.Fatalf("Open legacy raw S3 mirror = %q, %v", opened, err)
+			}
+		}
+	})
+}
+
 func k2OnlyRing(t *testing.T, k2 []byte) *Keyring {
 	t.Helper()
 	ring, err := NewKeyring("k2", EncryptionKey{ID: "k2", Material: k2})

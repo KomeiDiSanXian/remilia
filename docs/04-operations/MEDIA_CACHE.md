@@ -339,7 +339,10 @@ ref, err := inbound.Download(ctx, media.InboundRequest{
   state 始终只保存 hash/URL/路径引用，不写媒体字节。
 - 程序化 API 仍可给 `media.Config.ObjectStore` 注入 `media.Backend` 作为 local 镜像
   （兼容原有行为，含 `encrypt_key` 密文镜像；`media.S3Backend` 可直接充当该镜像）；
-  配置文件的 `media.backend: object` 使用上述共享记录布局。
+  配置文件的 `media.backend: object` 使用上述共享记录布局。`S3Backend` 作为镜像时
+  同时接受 `RMEDIAC1`/`RMEDIAC2` 密文与 `RMEDIAP1` 转义明文（#906）：转义明文按
+  剥离一层前缀后的内容校验 sha256，大小上限额外允许 8 字节转义开销；历史未转义的
+  魔数前缀明文镜像保持按原样存取。
 
 ### 6.3 安全与错误模型
 
