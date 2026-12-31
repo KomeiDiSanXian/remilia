@@ -129,19 +129,27 @@ SDK 不改变线协议/宿主 ABI，raw ABI 仍完全可用。
 ```
 
   - `capabilities` 非 nil 时覆盖 Manifest 能力（验证默认拒绝/能力拒绝）；
-  - `config` 与项目 `config.yaml` 合并后经 ConfigSchema 校验/默认填充（secret 不回显）；
+  - `config` 与项目 `config.yaml` 合并后经 ConfigSchema 校验/默认填充（secret 字段/值
+    与敏感键值在 host_config 响应、Harness RunResult/HostCalls（含完整 effect 嵌套结构、
+    state、audit、error 与 CLI `run_error`）与 CLI JSON 中替换为 `[REDACTED]`，含 JSON/URL
+    转义形态；`ReloadConfig`/`ReloadArtifact`/`DevSession.Reload` 累积保留旧+新 secret
+    模式以脱敏保留状态、旧观察与 `DevSession.StateSnapshot`；#915）；
   - `event.proactive=true` 走 `HandleProactive`；`event` 未填字段使用 MockPlatform 默认值；
   - `expect.effects` / `expect.host_calls` / `expect.capability_denials` 为**字段子集 + 数组严格**
     匹配（guest 可省略宿主补齐的 id/dedup/shard；数组长度严格以捕获多余/缺失项）；
   - `expect.state` 为**严格相等**（排序后的 guest 可见状态列表，显式 `[]` 表示必须为空）；
-  - `host_calls` 的 `request`/`response` 按 JSON 解析后子集比较；`host_log`/`host_now` 也记录在
+  - `host_calls` 的 `request`/`response` 按 JSON 解析后子集比较，且观察记录中的
+    request/response/error 已脱敏 secret（#915）；`host_log`/`host_now` 也记录在
     `host_calls`（`function`、`request`/`level` 或 `response` 毫秒字符串）；
   - `expect.error_contains` 非空断言 guest/协议错误文本包含；否则任何执行错误都会失败；
   - 重复 fixture 名称、非 `schema: 1`、缺失 `event`、未知 capability 在加载阶段报错；
   - 所有断言失败汇总为带路径的 diff，`remilia plugin test` 返回退出码 1。
 - **故障/恢复语义**：`DevSession.Reload` 同步重新扫描指纹；构建失败、新 guest 加载失败、
   或配置校验失败都会保留旧实例/旧配置/状态，修复后再次重载成功；`Session.ReloadConfig`/
-  `ReloadArtifact` 同样失败保留旧实例。`DevSession.Close` 取消并等待 watcher、关闭 guest、
+  `ReloadArtifact` 同样失败保留旧实例；成功轮换后的 secret 脱敏模式与旧模式合并累积
+  （`DevSession.Reload` 在替换 candidate 前继承旧 session 累积模式），保留状态/历史观察/
+  `StateSnapshot` 中的旧 secret 与新 secret 均不会出现在 RunResult/CLI JSON 中。
+  `DevSession.Close` 取消并等待 watcher、关闭 guest、
   重试清理临时目录（失败会报告错误）；`PollingWatcher.Close`/会话均无 goroutine 泄漏。
 
 ### 0.5.4 ConfigSchema 扩展与校验（#425）

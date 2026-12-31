@@ -68,6 +68,12 @@ func (p *Plugin) handleState(ctx context.Context, raw []byte) (any, *HostError) 
 		if err != nil {
 			return nil, stateCallError(p, ctx, err)
 		}
+		if limit := p.hostResponseLimitBytes(); limit > 0 {
+			base, marshalErr := jsonx.Marshal(hostResponse{OK: true, Result: map[string]any{"value": ""}})
+			if marshalErr == nil && int64(len(base)-2)+int64(len(value)) > limit {
+				return nil, p.hostError(HostErrLimitExceeded, plugin.CapabilityState, fmt.Sprintf("state response exceeds limit %d bytes", limit))
+			}
+		}
 		return map[string]any{"value": string(value)}, nil
 	case "put":
 		if len(req.Value) > maxStateValueBytes {
@@ -123,9 +129,50 @@ func (p *Plugin) handleState(ctx context.Context, raw []byte) (any, *HostError) 
 		if err != nil {
 			return nil, stateCallError(p, ctx, err)
 		}
-		out := make([]stateHostItem, len(items))
-		for i, item := range items {
-			out[i] = stateHostItem{Key: item.Key, Value: string(item.Value)}
+		if len(items) > limit {
+			items = items[:limit]
+		}
+		// 在复制 value/构造响应与 JSON 序列化前累计计算响应字节数，避免
+		// limit*maxStateValueBytes 级别（如 1000*1MiB）的宿主内存峰值（#915）。
+		limitBytes := p.hostResponseLimitBytes()
+		used := int64(0)
+		if limitBytes > 0 {
+			base, marshalErr := jsonx.Marshal(hostResponse{OK: true, Result: map[string]any{"items": []stateHostItem{}}})
+			if marshalErr != nil {
+				return nil, p.hostError(HostErrInternal, plugin.CapabilityState, "encode state list response")
+			}
+			used = int64(len(base))
+			if used > limitBytes {
+				return nil, p.hostError(HostErrLimitExceeded, plugin.CapabilityState, fmt.Sprintf("state list response exceeds limit %d bytes", limitBytes))
+			}
+		}
+		out := make([]stateHostItem, 0, len(items))
+		for _, item := range items {
+			key := p.redactString(item.Key)
+			// 下界检查先于 string(item.Value) 复制：超限大值不会整批 materialize。
+			lowerBound := int64(len(key)) + int64(len(item.Value)) + int64(len(`{"key":"","value":""}`))
+			if len(out) > 0 {
+				lowerBound++
+			}
+			if limitBytes > 0 && used+lowerBound > limitBytes {
+				return nil, p.hostError(HostErrLimitExceeded, plugin.CapabilityState, fmt.Sprintf("state list response exceeds limit %d bytes", limitBytes))
+			}
+			candidate := stateHostItem{Key: key, Value: p.redactString(string(item.Value))}
+			if limitBytes > 0 {
+				encoded, marshalErr := jsonx.Marshal(candidate)
+				if marshalErr != nil {
+					return nil, p.hostError(HostErrInternal, plugin.CapabilityState, "encode state list item")
+				}
+				added := int64(len(encoded))
+				if len(out) > 0 {
+					added++
+				}
+				if used+added > limitBytes {
+					return nil, p.hostError(HostErrLimitExceeded, plugin.CapabilityState, fmt.Sprintf("state list response exceeds limit %d bytes", limitBytes))
+				}
+				used += added
+			}
+			out = append(out, candidate)
 		}
 		return map[string]any{"items": out}, nil
 	default:
@@ -138,6 +185,15 @@ func normalizeHostContext(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return ctx
+}
+
+// hostResponseLimitBytes 返回宿主能力响应上限；未配置（0）表示不限制，
+// 与 writeHostResponse 的既有语义保持一致（New/Options.normalized 会填入默认值）。
+func (p *Plugin) hostResponseLimitBytes() int64 {
+	if p == nil || p.opts.ResponseSizeMax == 0 {
+		return 0
+	}
+	return int64(p.opts.ResponseSizeMax)
 }
 
 func validateGuestNamespace(namespace string) error {
@@ -216,6 +272,9 @@ func (p *Plugin) handleConfig(_ context.Context, raw []byte) (any, *HostError) {
 	var result any
 	if err := jsonx.Unmarshal(p.configJSON, &result); err != nil {
 		return nil, p.hostError(HostErrInternal, plugin.CapabilityConfig, "decode plugin config: "+err.Error())
+	}
+	if redacted, changed := p.redactJSONValue(result); changed {
+		return redacted, nil
 	}
 	return result, nil
 }

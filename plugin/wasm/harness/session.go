@@ -249,17 +249,18 @@ type Session struct {
 	audits    []plugin.AuditRecord
 	emitted   []effect.Effect
 
-	opts     Options
-	clock    *clock.Virtual
-	ids      clock.IDGenerator
-	manifest plugin.Manifest
-	schema   []plugin.ConfigField
-	config   map[string]any
-	account  *identity.AccountRef
-	state    *TrackedStore
-	plugin   *wasm.Plugin
-	artifact string
-	closed   bool
+	opts           Options
+	clock          *clock.Virtual
+	ids            clock.IDGenerator
+	manifest       plugin.Manifest
+	schema         []plugin.ConfigField
+	config         map[string]any
+	account        *identity.AccountRef
+	state          *TrackedStore
+	plugin         *wasm.Plugin
+	artifact       string
+	secretPatterns []string
+	closed         bool
 }
 
 // NewSession 校验配置、加载 .wasm 并返回可执行事件的 Session。
@@ -300,15 +301,16 @@ func NewSession(ctx context.Context, opts Options) (*Session, error) {
 		stateStore = NewTrackedStore(value)
 	}
 	s := &Session{
-		opts:     opts,
-		clock:    clk,
-		ids:      clock.NewSeededIDGenerator(opts.Seed),
-		manifest: cloneManifest(opts.Manifest),
-		schema:   schema,
-		config:   validated,
-		account:  account,
-		state:    stateStore,
-		artifact: opts.ArtifactPath,
+		opts:           opts,
+		clock:          clk,
+		ids:            clock.NewSeededIDGenerator(opts.Seed),
+		manifest:       cloneManifest(opts.Manifest),
+		schema:         schema,
+		config:         validated,
+		account:        account,
+		state:          stateStore,
+		artifact:       opts.ArtifactPath,
+		secretPatterns: harnessSecretPatterns(opts.HTTPPolicy.Secrets, schema, validated),
 	}
 	if err := s.loadPluginLocked(ctx); err != nil {
 		return nil, err
@@ -548,10 +550,74 @@ func (s *Session) process(ctx context.Context, ev event.Event, proactive bool) (
 	}
 	if err != nil {
 		res.Error = err.Error()
-		return res, err
+	}
+	s.redactRunResultLocked(&res)
+	if err != nil {
+		return res, s.redactSessionErrorLocked(err)
 	}
 	return res, nil
 }
+
+// redactRunResultLocked 对 RunResult 的观察/状态/错误/效果输出应用会话累积
+// secret 脱敏，确保 harness 结果与 CLI JSON 不包含当前或历史配置/HTTP secret
+// （#915）。调用方必须持有 s.mu。
+func (s *Session) redactRunResultLocked(res *RunResult) {
+	if res == nil || len(s.secretPatterns) == 0 {
+		return
+	}
+	for i := range res.HostCalls {
+		call := &res.HostCalls[i]
+		call.Function = redactHarnessText(call.Function, s.secretPatterns)
+		call.Capability = plugin.Capability(redactHarnessText(string(call.Capability), s.secretPatterns))
+		call.Request = redactHarnessText(call.Request, s.secretPatterns)
+		call.Response = redactHarnessText(call.Response, s.secretPatterns)
+		call.ErrorCode = wasm.HostErrorCode(redactHarnessText(string(call.ErrorCode), s.secretPatterns))
+		call.Error = redactHarnessText(call.Error, s.secretPatterns)
+	}
+	for i := range res.CapabilityDenials {
+		denial := &res.CapabilityDenials[i]
+		denial.Capability = redactHarnessText(denial.Capability, s.secretPatterns)
+		denial.Function = redactHarnessText(denial.Function, s.secretPatterns)
+		denial.Message = redactHarnessText(denial.Message, s.secretPatterns)
+	}
+	for i := range res.Audits {
+		rec := &res.Audits[i]
+		rec.Action = redactHarnessText(rec.Action, s.secretPatterns)
+		rec.Content = redactHarnessText(rec.Content, s.secretPatterns)
+		rec.UserID = redactHarnessText(rec.UserID, s.secretPatterns)
+		rec.ChatID = redactHarnessText(rec.ChatID, s.secretPatterns)
+		rec.Account = redactHarnessText(rec.Account, s.secretPatterns)
+		if rec.Meta != nil {
+			rec.Meta = redactHarnessValue(rec.Meta, s.secretPatterns).(map[string]any)
+		}
+	}
+	res.State = redactHarnessStateEntries(res.State, s.secretPatterns)
+	for i := range res.Effects {
+		redactHarnessEffect(&res.Effects[i], s.secretPatterns)
+	}
+	res.Error = redactHarnessText(res.Error, s.secretPatterns)
+}
+
+// redactSessionErrorLocked 脱敏 harness 返回的错误文本，同时保留原错误链以便
+// errors.Is/errors.As 分类；防止 CLI 非 JSON/JSON 的 run_error 泄露 secret（#915）。
+func (s *Session) redactSessionErrorLocked(err error) error {
+	if err == nil || len(s.secretPatterns) == 0 {
+		return err
+	}
+	message := redactHarnessText(err.Error(), s.secretPatterns)
+	if message == err.Error() {
+		return err
+	}
+	return &redactedHarnessError{err: err, message: message}
+}
+
+type redactedHarnessError struct {
+	err     error
+	message string
+}
+
+func (e *redactedHarnessError) Error() string { return e.message }
+func (e *redactedHarnessError) Unwrap() error { return e.err }
 
 func denialsFromCalls(calls []wasm.HostCall) []Denial {
 	out := make([]Denial, 0)
@@ -589,6 +655,8 @@ func (s *Session) ReloadConfig(ctx context.Context, raw map[string]any) error {
 	old := s.plugin
 	s.plugin = candidate
 	s.config = validated
+	reloadedPatterns := harnessSecretPatterns(s.opts.HTTPPolicy.Secrets, s.schema, validated)
+	s.secretPatterns = mergeHarnessSecretPatterns(s.secretPatterns, reloadedPatterns)
 	if old != nil {
 		_ = old.Close()
 	}
@@ -625,6 +693,8 @@ func (s *Session) ReloadArtifact(ctx context.Context, artifactPath string, manif
 	s.artifact = artifactPath
 	s.manifest = cloneManifest(manifest)
 	s.config = validated
+	reloadedPatterns := harnessSecretPatterns(s.opts.HTTPPolicy.Secrets, s.schema, validated)
+	s.secretPatterns = mergeHarnessSecretPatterns(s.secretPatterns, reloadedPatterns)
 	if old != nil {
 		_ = old.Close()
 	}

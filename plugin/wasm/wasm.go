@@ -83,6 +83,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -288,9 +289,11 @@ type Options struct {
 	HTTPDialContext HTTPDialFunc
 	// HostCallObserver 在每次 guest 调用宿主函数后收到一份观察记录（#425）。
 	//
-	// 记录包含函数名、能力、请求/响应 JSON（能力函数）、状态码与结构化错误；
-	// host_log/host_now 也会被记录。观察者在 guest 调用期间同步执行（持有实例
-	// 调用锁），必须快速返回且不得回调 Plugin 方法。nil 表示不观察。
+	// 记录包含函数名、能力、脱敏后的请求/响应 JSON（能力函数）、状态码与
+	// 结构化错误；host_log/host_now 也会被记录。请求/响应/错误中的已配置
+	// secret 与 JSON 转义形态统一替换为 [REDACTED]（#915）。观察者在 guest
+	// 调用期间同步执行（持有实例调用锁），必须快速返回且不得回调 Plugin 方法。
+	// nil 表示不观察。
 	HostCallObserver func(HostCall)
 }
 
@@ -652,7 +655,6 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 		p.audit = pctx.Audit
 		p.i18n = pctx.I18n
 		p.now = firstNow(b.opts.Now, pctx.Clock)
-		p.configJSON, p.configErr = marshalConfig(pctx.Config)
 		p.stateStore = scopedState(pctx.State, p.account, b.manifest.Name)
 		if pctx.Services != nil {
 			if raw, ok := pctx.Services[plugin.ServiceMedia]; ok {
@@ -681,9 +683,6 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 	if p.stateStore == nil {
 		p.stateStore = scopedState(b.opts.State, p.account, b.manifest.Name)
 	}
-	if p.configJSON == nil && p.configErr == nil && len(b.opts.Config) > 0 {
-		p.configJSON, p.configErr = marshalConfig(b.opts.Config)
-	}
 	if p.now == nil {
 		p.now = time.Now
 	}
@@ -693,7 +692,14 @@ func (b *builder) newPlugin(baseCtx context.Context, pctx *plugin.Context) (*Plu
 		p.ownHTTP = newSafeHTTPClient(p.httpPolicy, p.httpResolver, p.httpDialContext)
 		p.httpClient = p.ownHTTP
 	}
-	p.secretValues = collectSecretValues(b.opts.HTTPPolicy.Secrets, b.opts.ConfigSchema, configForSecrets(pctx, b.opts.Config))
+	effectiveConfig := configForSecrets(pctx, b.opts.Config)
+	p.secretValues = buildSecretRedactionPatterns(collectSecretValues(b.opts.HTTPPolicy.Secrets, b.opts.ConfigSchema, effectiveConfig))
+	if pctx != nil {
+		p.configJSON, p.configErr = p.configSnapshotJSON(pctx.Config)
+	}
+	if p.configJSON == nil && p.configErr == nil && len(b.opts.Config) > 0 {
+		p.configJSON, p.configErr = p.configSnapshotJSON(b.opts.Config)
+	}
 
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(b.opts.MemoryLimitPages).
@@ -742,6 +748,35 @@ func marshalConfig(cfg map[string]any) ([]byte, error) {
 	return data, nil
 }
 
+// configSnapshotJSON 生成 guest 可见的只读配置快照。
+//
+// ConfigSchema 声明为 secret（ConfigTypeSecret 或 Secret:true）的字段值
+// 以 "[REDACTED]" 占位，其余所有已配置 secret 值（含键名启发式、HTTP
+// policy secrets）也会在序列化后统一脱敏（#915），因此 host_config 结果、
+// HostCallObserver 与 harness/CLI JSON 都不会回显真实 secret。
+func (p *Plugin) configSnapshotJSON(cfg map[string]any) ([]byte, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	safe := make(map[string]any, len(cfg))
+	maps.Copy(safe, cfg)
+	if p != nil {
+		for _, field := range p.opts.ConfigSchema {
+			if !field.IsSecret() {
+				continue
+			}
+			if _, ok := safe[field.Key]; ok {
+				safe[field.Key] = "[REDACTED]"
+			}
+		}
+	}
+	data, err := marshalConfig(safe)
+	if err != nil {
+		return nil, err
+	}
+	return p.redactJSONBytes(data), nil
+}
+
 func scopedState(base state.Store, account *identity.AccountRef, pluginName string) state.Store {
 	if base == nil {
 		return nil
@@ -774,14 +809,15 @@ func configForSecrets(pctx *plugin.Context, fallback map[string]any) map[string]
 	return fallback
 }
 
-// collectSecretValues 合并 HTTP secret 与 ConfigSchema 中声明为 secret 的
-// 配置值（#425/#606），确保它们不会出现在宿主错误、日志、审计或 guest 可见结果中。
+// collectSecretValues 合并 HTTP secret、ConfigSchema 中声明为 secret 的
+// 配置值与键名启发式敏感配置值（#425/#606/#915），确保它们不会出现在
+// 宿主错误、日志、审计、观察记录或 guest 可见结果中。
 func collectSecretValues(httpSecrets map[string]string, schema []plugin.ConfigField, cfg map[string]any) []string {
 	values := make([]string, 0, len(httpSecrets))
 	for _, value := range httpSecrets {
 		values = append(values, value)
 	}
-	values = append(values, plugin.ConfigSchemaSecrets(cfg, schema)...)
+	values = append(values, plugin.ConfigSecretsWithSchema(cfg, schema)...)
 	return normalizeSecretValues(values)
 }
 
