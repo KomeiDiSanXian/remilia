@@ -571,15 +571,16 @@ func decodeExactJSONValue(dec *jsontext.Decoder) (any, error) {
 
 func parseExactJSONNumber(raw string) (any, error) {
 	if !strings.ContainsAny(raw, ".eE") {
-		if strings.HasPrefix(raw, "-") {
-			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				return n, nil
+		// 先用有符号解析覆盖 MinInt64..MaxInt64（含正数 0..MaxInt64），
+		// 避免任何 uint64 -> int64 转换；超出 int64 的非负整数再用
+		// ParseUint 精确保存为 uint64。
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n, nil
+		}
+		if !strings.HasPrefix(raw, "-") {
+			if u, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				return u, nil
 			}
-		} else if u, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			if u <= math.MaxInt64 {
-				return int64(u), nil
-			}
-			return u, nil
 		}
 		// 超出 int64/uint64 的整数字面量回落到 float64；仍超出 float64
 		// 可表示范围时返回错误（与 encoding/json/v2 一致）。

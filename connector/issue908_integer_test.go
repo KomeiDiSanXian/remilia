@@ -18,8 +18,10 @@ func TestDecodeJSONPayloadPreservesExactIntegerIDs908(t *testing.T) {
 	body := []byte(`{
 		"id": 9007199254740993,
 		"max_int64": 9223372036854775807,
+		"above_int64": 9223372036854775808,
 		"min_int64": -9223372036854775808,
 		"max_uint64": 18446744073709551615,
+		"above_uint64": 18446744073709551616,
 		"nested": {"id": 9007199254740995, "list": [9007199254740997, 9223372036854775807]},
 		"fraction": 1.5,
 		"integral_float": 2.0,
@@ -40,11 +42,17 @@ func TestDecodeJSONPayloadPreservesExactIntegerIDs908(t *testing.T) {
 	if got := obj["max_int64"]; got != int64(math.MaxInt64) {
 		t.Fatalf("max_int64 = %#v (%T), want %d", got, got, int64(math.MaxInt64))
 	}
+	if got := obj["above_int64"]; got != uint64(9223372036854775808) {
+		t.Fatalf("above_int64 = %#v (%T), want uint64 9223372036854775808", got, got)
+	}
 	if got := obj["min_int64"]; got != int64(math.MinInt64) {
 		t.Fatalf("min_int64 = %#v (%T), want %d", got, got, int64(math.MinInt64))
 	}
 	if got := obj["max_uint64"]; got != uint64(math.MaxUint64) {
 		t.Fatalf("max_uint64 = %#v (%T), want uint64 %d", got, got, uint64(math.MaxUint64))
+	}
+	if got := obj["above_uint64"]; got != float64(18446744073709551616) {
+		t.Fatalf("above_uint64 = %#v (%T), want float64 fallback", got, got)
 	}
 	if got := flat["id"]; got != int64(9007199254740993) {
 		t.Fatalf("flat[id] = %#v (%T), want exact int64", got, got)
