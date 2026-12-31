@@ -321,7 +321,8 @@ accounts:
   #     listen: "0.0.0.0:8081"
   #     path: "/qq/webhook"
   #     # replay_window: "5m"          # webhook 签名时间戳允许偏差（前后各 5 分钟；#682）
-  #     # intents: 0                   # WebSocket gateway 事件订阅掩码；0/省略使用适配器安全默认（不含特权 intent）
+  #     # intents: 0                   # WS gateway 事件订阅掩码；0/省略使用默认值（含 INTERACTION 1<<26，回调按钮依赖；#877）
+  #     #                             # 账号无 INTERACTION 权限时 gateway 会 4014 关闭：显式配置 intents 去掉 1<<26（例如 1124073475）
   #     # shard_id: 0                  # WS 分片 ID（0 <= shard_id < shard_count；仅 ws 模式；#853）
   #     # shard_count: 1               # WS 分片总数（>1 时走 /gateway/bot，默认 1 不分片）
   #     # mode: ws                    # 主动连接官方 gateway，无需 listen

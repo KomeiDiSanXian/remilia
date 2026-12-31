@@ -2,6 +2,7 @@ package qq
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
@@ -38,6 +39,12 @@ func FuzzQQDecodeWire(f *testing.F) {
 		[]byte(`{"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"content":"no ids"}}`),
 		[]byte(`{"op":0,"id":"evt10","t":"GROUP_AT_MESSAGE_CREATE","d":{"content":"<@!","timestamp":null}}`),
 		[]byte(`{"op":0,"id":"evt11","t":"GROUP_AT_MESSAGE_CREATE","d":{"content":"<@!> <@u2>","author":{"member_role":"owner"}}}`),
+		// #879：内联 QQ 系统表情标记（合法与畸形）。
+		[]byte(`{"op":0,"id":"evt12","t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"m-face","group_openid":"g1","content":"<faceType=1,faceId=\"178\",ext=\"eyJ0ZXh0Ijoi5pac55y856yRIn0=\">😴<faceType=1,faceId=\"9\",ext=\"%%%\">","author":{"member_openid":"u1"}}}`),
+		// #882：102 直发合并转发与 103 引用合并转发。
+		[]byte(`{"op":0,"id":"evt13","t":"GROUP_MESSAGE_CREATE","d":{"id":"m-102","group_openid":"g1","message_type":102,"content":"[群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] /cmd\n[发送者] A\n[附件1] 类型:图片 文件名:a.png 尺寸:10x20 大小:1KB URL:https://e/a.png","author":{"member_openid":"u1"}}}`),
+		[]byte(`{"op":0,"id":"evt14","t":"C2C_MESSAGE_CREATE","d":{"id":"m-103","message_type":103,"content":"看","message_scene":{"ext":["ref_msg_idx=REF"]},"msg_elements":[{"content":"[记录]\n=== 消息 1 ===\n[消息内容] hi\n[发送者] A"}],"parallel_message":{"msg_nodes":[{"message_type":0,"content":"[聊天记录]"}]},"author":{"user_openid":"u1"}}}`),
+		[]byte(`{"op":0,"id":"evt15","t":"C2C_MESSAGE_CREATE","d":{"id":"m-file-video","message_type":0,"content":"","attachments":[{"content_type":"file","filename":"clip.mp4","url":"https://e/v.mp4","size":10}],"author":{"user_openid":"u1"}}}`),
 		[]byte(`{}`),
 		[]byte(`null`),
 		[]byte(`{`),
@@ -85,6 +92,11 @@ func FuzzQQMentionsAndContent(f *testing.F) {
 		"<@u1>   <@u2>   ",
 		"prefix\n<@u1>\tmulti space",
 		"\x00<@\xff>",
+		// #879：内联 face 标记（合法、空 ext、畸形/未闭合、超深嵌套）。
+		`<faceType=1,faceId="178",ext="eyJ0ZXh0Ijoi5pac55y856yRIn0=">😴`,
+		`a <faceType=1,faceId="9",ext=""> b <faceType=2,faceId="",ext="%%%"> c`,
+		`<faceType=1,faceId="9",ext="bnVsbA==">`,
+		`<faceType=1,faceId="9",ext="`,
 	} {
 		f.Add(seed)
 	}
@@ -122,6 +134,47 @@ func FuzzQQMentionsAndContent(f *testing.F) {
 		if mentionSegs != len(mentions) {
 			t.Fatalf("mention segments = %d, want %d (segments=%+v)", mentionSegs, len(mentions), segs)
 		}
+	})
+}
+
+// FuzzQQForwardRecord882 针对合并转发扁平文本解析（#882）：确定性、无 panic、
+// 嵌套深度有界；任意文本解析失败时调用方走普通文本兜底。
+func FuzzQQForwardRecord882(f *testing.F) {
+	for _, seed := range []string{
+		"",
+		"plain text",
+		"=== 消息 1 ===",
+		"[标题]\n=== 消息 1 ===\n[消息内容] hi\n[发送者] A\n",
+		"[标题]\n=== 消息 1 ===\n[发送者] A\n[附件1] 类型:图片 文件名:a.png 尺寸:600x503 大小:30.8KB URL:https://e/a.png",
+		"=== 消息 1 ===\n[消息内容] [标题]\n[消息类型] 引用消息\n[关联消息]\n--- 第1条 ---\n    [消息内容] hi\n    [发送者] A",
+		"=== 消息 1 ===\n[关联消息]\n--- 第1条 ---\n    [关联消息]\n    --- 第1条 ---\n        [消息内容] deep\n",
+		"[标题]\r\n=== 消息 1 ===\r\n[消息内容] crlf\r\n[发送者] A",
+		strings.Repeat("    ", 200) + "--- 第1条 ---",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, content string) {
+		if len(content) > 64<<10 {
+			return
+		}
+		rec1, ok1 := parseForwardRecord(content)
+		rec2, ok2 := parseForwardRecord(content)
+		if ok1 != ok2 || (ok1 && !reflect.DeepEqual(rec1, rec2)) {
+			t.Fatalf("parseForwardRecord not deterministic for %q: %+v/%v vs %+v/%v", content, rec1, ok1, rec2, ok2)
+		}
+		if !ok1 {
+			return
+		}
+		var walk func(nodes []event.ForwardNode, depth int)
+		walk = func(nodes []event.ForwardNode, depth int) {
+			if depth > maxForwardRecordDepth+1 {
+				t.Fatalf("forward record nesting unbounded: depth=%d content=%q", depth, content)
+			}
+			for _, n := range nodes {
+				walk(n.Related, depth+1)
+			}
+		}
+		walk(rec1.Nodes, 0)
 	})
 }
 

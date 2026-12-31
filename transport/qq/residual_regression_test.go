@@ -414,6 +414,10 @@ func TestWSConnectFailsOnInvalidIntents(t *testing.T) {
 	if !strings.Contains(err.Error(), "4014") {
 		t.Fatalf("Connect error = %v, want close code 4014", err)
 	}
+	// #877：缺少 INTERACTION 权限时 4014 必须给出可操作提示，而非静默成功。
+	if !strings.Contains(err.Error(), "qq.intents") || !strings.Contains(err.Error(), "1<<26") {
+		t.Fatalf("4014 error = %v, want actionable qq.intents/1<<26 guidance", err)
+	}
 	if a.GatewayHealthy() {
 		t.Fatal("GatewayHealthy = true after 4014")
 	}

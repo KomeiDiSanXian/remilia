@@ -37,8 +37,10 @@ type qqMaterial struct {
 	URL        string `json:"url"`
 	FileName   string `json:"file_name"`
 	PreviewURL string `json:"preview_url"`
-	CreatedAt  int64  `json:"created_at"`
-	ExpiresAt  int64  `json:"expires_at"`
+	// #875：真实列表响应把 created_at/expires_at 也返回为 JSON 字符串
+	// （如 "1767225600"）；用 RawMessage 兼容字符串与数字两种形态。
+	CreatedAt jsonx.RawMessage `json:"created_at"`
+	ExpiresAt jsonx.RawMessage `json:"expires_at"`
 }
 
 func (m qqMaterial) material() transport.Material {
@@ -47,11 +49,11 @@ func (m qqMaterial) material() transport.Material {
 		URL:  m.URL,
 		Name: m.FileName,
 	}
-	if m.CreatedAt > 0 {
-		out.CreatedAt = time.Unix(m.CreatedAt, 0)
+	if ts := parseSeconds(m.CreatedAt); ts > 0 {
+		out.CreatedAt = time.Unix(ts, 0)
 	}
-	if m.ExpiresAt > 0 {
-		out.ExpiresAt = time.Unix(m.ExpiresAt, 0)
+	if ts := parseSeconds(m.ExpiresAt); ts > 0 {
+		out.ExpiresAt = time.Unix(ts, 0)
 	}
 	if ext := strings.ToLower(filepath.Ext(m.FileName)); ext != "" {
 		out.MIME = mimeForExt(ext)
@@ -153,10 +155,12 @@ func (a *Adapter) ListMaterials(ctx context.Context) ([]transport.Material, erro
 		if err != nil {
 			return nil, qqOptionalError(err)
 		}
+		// #875：平台 GET /v2/media-images 把 total 返回为 JSON 字符串（如 "0"）；
+		// 该字段不参与分页（以 next_cursor 为准），不建模即可兼容字符串/数字/
+		// 缺省三种形态，同时保持 Images/NextCursor 的强类型校验。
 		var result struct {
 			Images     []qqMaterial `json:"images"`
 			NextCursor string       `json:"next_cursor"`
-			Total      int          `json:"total"`
 		}
 		if err := jsonx.Unmarshal(raw, &result); err != nil {
 			return nil, fmt.Errorf("qq: decode material list: %w", err)

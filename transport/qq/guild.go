@@ -21,10 +21,12 @@ import (
 const maxGuildListLimit = 100
 
 type qqBotProfile struct {
-	ID               string `json:"id"`
-	Username         string `json:"username"`
-	Avatar           string `json:"avatar"`
-	Bot              bool   `json:"bot"`
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Avatar   string `json:"avatar"`
+	// #880：真实 /users/@me 响应可能不包含 bot 字段；用指针区分“缺省”
+	// 与显式 false，缺省时按机器人自身资料返回 IsBot=true。
+	Bot              *bool  `json:"bot"`
 	UnionOpenID      string `json:"union_openid"`
 	UnionUserAccount string `json:"union_user_account"`
 	ShareURL         string `json:"share_url"`
@@ -41,11 +43,17 @@ func (a *Adapter) GetBotInfo(ctx context.Context) (transport.BotProfile, error) 
 	if err := jsonx.Unmarshal(raw, &out); err != nil {
 		return transport.BotProfile{}, err
 	}
+	// /users/@me 是机器人自身资料：平台缺省 bot 字段时仍应视为机器人；
+	// 若平台显式返回 bot=true/false 则保留显式值（#880）。
+	isBot := true
+	if out.Bot != nil {
+		isBot = *out.Bot
+	}
 	return transport.BotProfile{
 		ID:             out.ID,
 		DisplayName:    out.Username,
 		AvatarURL:      out.Avatar,
-		IsBot:          out.Bot,
+		IsBot:          isBot,
 		UnionID:        out.UnionOpenID,
 		UnionAccount:   out.UnionUserAccount,
 		ShareURL:       out.ShareURL,

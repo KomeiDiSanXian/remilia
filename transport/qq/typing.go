@@ -76,7 +76,7 @@ func (a *Adapter) SendTyping(ctx context.Context, chatID string) error {
 	msgID := latest.msgID
 	a.mu.Unlock()
 
-	_, err := a.doJSON(ctx, http.MethodPost, "/v2/users/"+url.PathEscape(chatID)+"/messages", map[string]any{
+	params := map[string]any{
 		"msg_type": 6,
 		"input_notify": map[string]any{
 			"input_type":   qqTypingInputType,
@@ -84,7 +84,11 @@ func (a *Adapter) SendTyping(ctx context.Context, chatID string) error {
 		},
 		"msg_id":  msgID,
 		"msg_seq": seq,
-	})
+	}
+	_, err := a.doJSON(ctx, http.MethodPost, "/v2/users/"+url.PathEscape(chatID)+"/messages", params)
+	if err != nil && qqDuplicatePassiveReply(err, params) {
+		return nil
+	}
 	return err
 }
 

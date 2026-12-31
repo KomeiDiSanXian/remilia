@@ -161,6 +161,12 @@ func (a *Adapter) sendStream(ctx context.Context, chatID string, params map[stri
 	}
 	raw, err := a.doJSON(ctx, http.MethodPost, "/v2/users/"+url.PathEscape(chatID)+"/stream_messages", params)
 	if err != nil {
+		if qqDuplicatePassiveReply(err, params) {
+			if hasBinding {
+				return transport.Receipt(binding.id), nil
+			}
+			return transport.Receipt("qq:ok"), nil
+		}
 		return "", err
 	}
 	var out struct {

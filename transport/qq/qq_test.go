@@ -466,8 +466,17 @@ func TestEncodeKeyboardAndEmbeds(t *testing.T) {
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if !strings.Contains(call.Params["content"].(string), "T") {
-		t.Fatalf("content = %v", call.Params["content"])
+	// #876：带按钮的纯文本消息升级为 Markdown（msg_type=2 + markdown.content
+	// + keyboard），不再发送平台会忽略按钮的 msg_type=0+keyboard。
+	md, ok := call.Params["markdown"].(map[string]any)
+	if !ok || !strings.Contains(md["content"].(string), "T") {
+		t.Fatalf("markdown = %+v", call.Params["markdown"])
+	}
+	if call.Params["msg_type"] != float64(2) {
+		t.Fatalf("msg_type = %v, want 2 (markdown)", call.Params["msg_type"])
+	}
+	if _, ok := call.Params["content"]; ok {
+		t.Fatalf("markdown message must not carry plain content: %+v", call.Params)
 	}
 	kb, ok := call.Params["keyboard"].(map[string]any)
 	if !ok {

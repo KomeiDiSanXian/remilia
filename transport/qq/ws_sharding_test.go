@@ -448,12 +448,13 @@ func TestQQWSServerHeartbeat853(t *testing.T) {
 	})
 }
 
-// #853：默认 intents 移除废弃位 1<<18/1<<19，显式配置保持不变。
+// #853/#877：默认 intents 移除废弃位 1<<18/1<<19，默认包含 INTERACTION 1<<26；
+// 显式配置保持不变（可用于缺少 INTERACTION 权限的账号去掉该位）。
 func TestQQWSIntents853(t *testing.T) {
 	if defaultIntents&(1<<18) != 0 || defaultIntents&(1<<19) != 0 {
 		t.Fatalf("default intents still include removed bits: %#x", defaultIntents)
 	}
-	for _, bit := range []int{0, 1, 24, 25, 30} {
+	for _, bit := range []int{0, 1, 24, 25, 26, 30} {
 		if defaultIntents&(1<<bit) == 0 {
 			t.Fatalf("default intents missing bit %d: %#x", bit, defaultIntents)
 		}
