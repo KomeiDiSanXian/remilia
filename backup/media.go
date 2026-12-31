@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,10 +12,21 @@ import (
 	"strings"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
+	"github.com/KomeiDiSanXian/remilia/v2/secret/envelope"
 )
 
-// CollectMediaFiles 扫描本地媒体缓存目录，返回排序后的文件快照（路径为 slash 相对路径）。
-func CollectMediaFiles(root string) ([]MediaFile, error) {
+// MediaSource 是媒体文件的流式来源元数据（不含文件内容）。
+//
+// 备份创建应使用 CollectMediaSources + EncodeMediaSources，按块读取文件，
+// 避免像 CollectMediaFiles 那样把整个媒体文件载入内存（#922）。
+type MediaSource struct {
+	Path string
+	Mode uint32
+	Size int64
+}
+
+// CollectMediaSources 扫描本地媒体缓存目录，返回排序后的文件元数据，不读取内容。
+func CollectMediaSources(root string) ([]MediaSource, error) {
 	root = strings.TrimSpace(root)
 	if root == "" {
 		return nil, nil
@@ -28,7 +41,7 @@ func CollectMediaFiles(root string) ([]MediaFile, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("backup: media path %s is not a directory", root)
 	}
-	var files []MediaFile
+	var sources []MediaSource
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -53,10 +66,6 @@ func CollectMediaFiles(root string) ([]MediaFile, error) {
 		if err := ValidateRelativePath(slash); err != nil {
 			return err
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -65,14 +74,127 @@ func CollectMediaFiles(root string) ([]MediaFile, error) {
 		if mode == 0 {
 			mode = 0o600
 		}
-		files = append(files, MediaFile{Path: slash, Data: data, Mode: mode})
+		sources = append(sources, MediaSource{Path: slash, Mode: mode, Size: info.Size()})
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("backup: collect media files: %w", err)
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	sort.Slice(sources, func(i, j int) bool { return sources[i].Path < sources[j].Path })
+	return sources, nil
+}
+
+// CollectMediaFiles 扫描本地媒体缓存目录，返回排序后的文件快照（路径为 slash 相对路径）。
+//
+// 该函数会把所有文件内容读入内存，仅保留用于小规模校验/兼容调用方；备份创建
+// 路径应使用 CollectMediaSources/EncodeMediaSources 流式处理大文件（#922）。
+func CollectMediaFiles(root string) ([]MediaFile, error) {
+	root = strings.TrimSpace(root)
+	sources, err := CollectMediaSources(root)
+	if err != nil {
+		return nil, err
+	}
+	if len(sources) == 0 {
+		return nil, nil
+	}
+	files := make([]MediaFile, 0, len(sources))
+	for _, src := range sources {
+		full, err := mediaSourcePath(root, src.Path)
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return nil, fmt.Errorf("backup: collect media files: %w", err)
+		}
+		files = append(files, MediaFile{Path: src.Path, Data: data, Mode: src.Mode})
+	}
 	return files, nil
+}
+
+// EncodeMediaSources 按块流式读取 root 下的媒体源并编码为 media-jsonl/v1 payload。
+//
+// 读取、哈希与编码都按媒体块大小有界，不把整个文件加载进内存；输出格式与
+// EncodeMediaFiles 相同，组件 Records 仍表示逻辑媒体文件数（#922）。
+func EncodeMediaSources(ctx context.Context, w io.Writer, scope string, keyring *envelope.Keyring, root string, sources []MediaSource) error {
+	if w == nil {
+		return errors.New("backup: writer is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if keyring != nil && strings.TrimSpace(scope) == "" {
+		return fmt.Errorf("%w: backup scope is required", envelope.ErrScopeMismatch)
+	}
+	root = strings.TrimSpace(root)
+	if root == "" && len(sources) > 0 {
+		return errors.New("backup: media root is required")
+	}
+	items := make([]MediaSource, 0, len(sources))
+	seen := make(map[string]struct{}, len(sources))
+	for _, src := range sources {
+		if err := ValidateRelativePath(src.Path); err != nil {
+			return err
+		}
+		if _, dup := seen[src.Path]; dup {
+			return fmt.Errorf("%w: duplicate media path %q", ErrCorrupt, src.Path)
+		}
+		seen[src.Path] = struct{}{}
+		items = append(items, MediaSource{Path: src.Path, Mode: normalizeMediaMode(src.Mode), Size: src.Size})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
+	var workspace []byte
+	if len(items) > 0 {
+		workspace = make([]byte, mediaChunkBytes)
+	}
+	for i, src := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		full, err := mediaSourcePath(root, src.Path)
+		if err != nil {
+			return err
+		}
+		file, err := os.Open(full)
+		if err != nil {
+			return fmt.Errorf("backup: encode media source %d: %w", i, err)
+		}
+		info, statErr := file.Stat()
+		if statErr == nil && !info.Mode().IsRegular() {
+			statErr = fmt.Errorf("%w: media source %q is not a regular file", ErrUnsafePath, src.Path)
+		}
+		if statErr != nil {
+			_ = file.Close()
+			return fmt.Errorf("backup: encode media source %d: %w", i, statErr)
+		}
+		encodeErr := encodeMediaStream(ctx, w, scope, keyring, src.Path, src.Mode, file, workspace)
+		closeErr := file.Close()
+		if err := errors.Join(encodeErr, closeErr); err != nil {
+			return fmt.Errorf("backup: encode media source %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func mediaSourcePath(root, rel string) (string, error) {
+	if err := ValidateRelativePath(rel); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(root) == "" {
+		return "", errors.New("backup: media root is required")
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(absRoot, filepath.FromSlash(rel))
+	if err := ensureWithin(absRoot, full); err != nil {
+		return "", err
+	}
+	return full, nil
 }
 
 // MediaDirEmpty 报告媒体目标目录是否为空（不存在视为空）。
@@ -139,7 +261,7 @@ func restoreMediaDirWithRename(targetDir string, files []MediaFile, overwrite bo
 		if mode == 0 {
 			mode = 0o600
 		}
-		items = append(items, MediaFile{Path: file.Path, Data: append([]byte(nil), file.Data...), Mode: mode})
+		items = append(items, MediaFile{Path: file.Path, Data: file.Data, Mode: mode})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
 	parent := filepath.Dir(absTarget)

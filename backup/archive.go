@@ -510,12 +510,7 @@ func walkArchive(r io.Reader, opts VerifyOptions, sink archiveSink) (VerifyRepor
 				seenRecords[id] = struct{}{}
 				return nil
 			},
-			onMedia: func(c Component, file MediaFile) error {
-				if sink.onMedia != nil {
-					return sink.onMedia(c, file)
-				}
-				return nil
-			},
+			onMedia: sink.onMedia,
 		}
 		count, err := decodePayload(payloadBR, comp, opts, wrappedSink)
 		if err != nil {
@@ -609,7 +604,8 @@ func DecodeReader(r io.Reader, opts VerifyOptions) (*Archive, error) {
 		},
 		onMedia: func(comp Component, file MediaFile) error {
 			dc := findOrCreateDecoded(archive, comp)
-			dc.MediaFiles = append(dc.MediaFiles, file.Clone())
+			// decodePayload 已为新记录分配独立缓冲，直接移交所有权避免整文件二次复制。
+			dc.MediaFiles = append(dc.MediaFiles, file)
 			return nil
 		},
 	}

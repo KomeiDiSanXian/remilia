@@ -334,7 +334,7 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 		})
 	}
 	if opts.IncludeMedia {
-		files, err := backup.CollectMediaFiles(cfg.Media.Dir)
+		sources, err := backup.CollectMediaSources(cfg.Media.Dir)
 		if err != nil {
 			return err
 		}
@@ -346,13 +346,13 @@ func executeBackupCreate(ctx context.Context, cfg *app.Config, opts backupCreate
 				Name:            "media",
 				Kind:            backup.KindMedia,
 				Format:          backup.MediaPayloadFormat,
-				Records:         len(files),
+				Records:         len(sources),
 				DefaultExcluded: true,
 				IncludedBy:      "--include-media",
 				Encryption:      encMeta,
 			},
 			Encode: func(w io.Writer) error {
-				return backup.EncodeMediaFiles(ctx, w, scope, ring, files)
+				return backup.EncodeMediaSources(ctx, w, scope, ring, cfg.Media.Dir, sources)
 			},
 		})
 	}
