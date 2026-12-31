@@ -1,0 +1,82 @@
+package ai
+
+// #909: builtin AI 插件 MCP 脱敏器的敏感名称/长度策略与 JSON 转义秘密回归测试。
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
+	const (
+		headerSecret   = "HEADER-SECRET-909"
+		apiKeySecret   = "header-api-key-909"
+		envSecret      = "env-token-909"
+		argSecret      = "arg-secret-909"
+		eqSecret       = "eq-secret-909"
+		querySecret    = "query-secret-909"
+		explicitSecret = "EXPLICIT-ENV-SECRET-437"
+		longExtra      = "long-non-sensitive-value-909"
+		specialSecret  = "line1\nline2\"quoted\""
+	)
+	cfg, err := loadConfig(map[string]any{
+		"provider": "echo",
+		"mcp": map[string]any{"servers": []any{
+			map[string]any{
+				"name": "http",
+				"url":  "https://mcp.example.invalid/rpc?access_token=" + querySecret,
+				"headers": map[string]any{
+					"Authorization": "Bearer " + headerSecret,
+					"X-Api-Key":     apiKeySecret,
+					"X-Version":     "1",
+					"X-Mode":        "prod",
+					"X-Long-Note":   longExtra,
+				},
+			},
+			map[string]any{
+				"name":      "local",
+				"transport": "stdio",
+				"command":   "helper",
+				"env": map[string]any{
+					"API_TOKEN":         envSecret,
+					"MODE":              "debug",
+					"MCP_TEST_EXPLICIT": explicitSecret,
+					"SPECIAL_TOKEN":     specialSecret,
+				},
+				"args": []any{"--api-key", argSecret, "--token=" + eqSecret},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	redactor := newSecretRedactor(cfg)
+
+	normal := "version 1.2 is ready; mode=prod debug"
+	if got := redactor.redact(normal); got != normal {
+		t.Fatalf("short non-sensitive values corrupted normal text: got %q, want %q", got, normal)
+	}
+	if got := redactor.redact("extra " + longExtra); strings.Contains(got, longExtra) || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("long non-sensitive value not redacted: %q", got)
+	}
+	payload := strings.Join([]string{
+		"Authorization: Bearer " + headerSecret,
+		"header " + apiKeySecret + " env " + envSecret + " query " + querySecret,
+		"args " + argSecret + " eq " + eqSecret + " explicit " + explicitSecret,
+	}, "\n")
+	redacted := redactor.redact(payload)
+	for _, secret := range []string{headerSecret, apiKeySecret, envSecret, querySecret, argSecret, eqSecret, explicitSecret} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("redactor leaked %q: %q", secret, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "[REDACTED]") {
+		t.Fatalf("redacted payload missing marker: %q", redacted)
+	}
+	if got := redactor.redact("raw " + specialSecret); strings.Contains(got, "line2") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("raw special-character secret leaked: %q", got)
+	}
+	if got := redactor.redact(`{"field":"line1\nline2\"quoted\""}`); strings.Contains(got, "line2") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("JSON-escaped special-character secret leaked: %q", got)
+	}
+}

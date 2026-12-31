@@ -513,14 +513,29 @@ func redactPromptValues(text string, values []string) string {
 		}
 	}
 	for _, prompt := range sortedSecrets(prompts) {
-		if encoded, err := jsonx.Marshal(prompt); err == nil && len(encoded) >= 2 && encoded[0] == '"' && encoded[len(encoded)-1] == '"' {
-			if escaped := string(encoded[1 : len(encoded)-1]); escaped != prompt {
-				text = strings.ReplaceAll(text, escaped, redactedPromptPlaceholder)
-			}
+		if escaped := jsonEscapedVariant(prompt); escaped != "" {
+			text = strings.ReplaceAll(text, escaped, redactedPromptPlaceholder)
 		}
 		text = strings.ReplaceAll(text, prompt, redactedPromptPlaceholder)
 	}
 	return text
+}
+
+// jsonEscapedVariant 返回 value 在 JSON 字符串内部的转义形式；无特殊字符或
+// 编码失败时返回空串。用于在替换原文之外同时遮蔽结构化 JSON 输出中的秘密。
+func jsonEscapedVariant(value string) string {
+	if value == "" {
+		return ""
+	}
+	encoded, err := jsonx.Marshal(value)
+	if err != nil || len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+		return ""
+	}
+	escaped := string(encoded[1 : len(encoded)-1])
+	if escaped == value {
+		return ""
+	}
+	return escaped
 }
 
 // embeddingRedactionRequest 把嵌入输入包装为请求消息，以复用 Chat 相同的
@@ -569,7 +584,90 @@ func redactErrorText(err error, redact func(string) string) error {
 // redactSecrets 替换给定秘密（API key）并兼容 "Bearer <key>" 形式。
 func redactSecrets(text string, secrets ...string) string {
 	for _, secret := range sortedSecrets(secrets) {
+		if escaped := jsonEscapedVariant(secret); escaped != "" {
+			text = strings.ReplaceAll(text, escaped, "[REDACTED]")
+		}
 		text = strings.ReplaceAll(text, secret, "[REDACTED]")
 	}
 	return text
+}
+
+// redactProviderMessage 对 Provider 消息/错误应用与 HTTP 错误路径一致的
+// API key、请求提示词及敏感赋值脱敏（覆盖无请求上下文的 ListModels 等路径）。
+func redactProviderMessage(text, apiKey string, req Request) string {
+	if text == "" {
+		return text
+	}
+	text = redactPromptText(redactSecrets(text, apiKey), req)
+	return redactSensitiveErrorAssignments(text)
+}
+
+// redactProviderError 在不破坏 errors.Is/As 错误链的前提下脱敏 Provider 错误文本。
+func redactProviderError(err error, apiKey string, req Request) error {
+	return redactErrorText(err, func(text string) string {
+		return redactProviderMessage(text, apiKey, req)
+	})
+}
+
+// redactSensitiveErrorAssignments 遮蔽错误文本中形如 key=.../prompt=... 的
+// 敏感赋值；即使调用没有请求上下文（如 ListModels），回显的提示词也不会泄漏。
+func redactSensitiveErrorAssignments(text string) string {
+	if text == "" || !strings.Contains(text, "=") {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		start := i
+		for i < len(text) && !isErrorFieldSpace(text[i]) {
+			i++
+		}
+		out.WriteString(redactSensitiveErrorField(text[start:i]))
+		spaceStart := i
+		for i < len(text) && isErrorFieldSpace(text[i]) {
+			i++
+		}
+		if i > spaceStart {
+			out.WriteString(text[spaceStart:i])
+		}
+	}
+	return out.String()
+}
+
+func isErrorFieldSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+func redactSensitiveErrorField(field string) string {
+	name, value, ok := strings.Cut(field, "=")
+	if !ok || value == "" {
+		return field
+	}
+	trimmedName := strings.TrimLeft(strings.TrimSpace(name), "\"'({[")
+	if !looksSensitiveErrorAssignment(trimmedName) {
+		return field
+	}
+	placeholder := "[REDACTED]"
+	switch strings.ToLower(trimmedName) {
+	case "prompt", "input", "messages", "message":
+		placeholder = redactedPromptPlaceholder
+	}
+	return name + "=" + placeholder
+}
+
+func looksSensitiveErrorAssignment(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	switch name {
+	case "key", "prompt", "input", "messages", "message":
+		return true
+	}
+	return looksSensitiveMCPName(name)
 }

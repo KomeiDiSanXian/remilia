@@ -209,5 +209,5 @@ func (p *OpenAIEmbeddingProvider) redactInputs(text string, texts []string) stri
 	if p == nil || text == "" {
 		return text
 	}
-	return redactPromptText(redactSecrets(text, p.apiKey), embeddingRedactionRequest(texts))
+	return redactProviderMessage(text, p.apiKey, embeddingRedactionRequest(texts))
 }

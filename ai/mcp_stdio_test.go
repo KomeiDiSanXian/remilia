@@ -326,7 +326,8 @@ func TestMCPStdioTransportContractAllowlistCwdArgsAndCleanup(t *testing.T) {
 		t.Fatalf("env tool: %v", err)
 	}
 	if !strings.Contains(envOut, "MCP_TEST_ALLOWED=allowed-value-437") ||
-		!strings.Contains(envOut, "MCP_TEST_EXPLICIT="+explicitSecret) ||
+		!strings.Contains(envOut, "MCP_TEST_EXPLICIT=[REDACTED]") ||
+		strings.Contains(envOut, explicitSecret) ||
 		!strings.Contains(envOut, "PATH=") ||
 		strings.Contains(envOut, "blocked-secret-437") ||
 		!strings.Contains(envOut, "MCP_TEST_BLOCKED=\n") && !strings.HasSuffix(envOut, "MCP_TEST_BLOCKED=") {

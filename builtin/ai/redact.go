@@ -1,9 +1,13 @@
 package ai
 
 import (
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
 
 // secretRedactor 遮蔽配置中的 API key 与 MCP 请求头值，避免远端错误回显或
@@ -13,6 +17,8 @@ type secretRedactor struct {
 	secrets  []string
 	linkCode *regexp.Regexp
 }
+
+const minMCPNonSensitiveValueRunes = 8
 
 func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 	seen := make(map[string]struct{})
@@ -25,6 +31,37 @@ func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 			return
 		}
 		seen[value] = struct{}{}
+		if escaped := jsonEscapedRedactionVariant(value); escaped != "" {
+			if _, ok := seen[escaped]; !ok {
+				seen[escaped] = struct{}{}
+			}
+		}
+	}
+	addNamed := func(name, value string) {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return
+		}
+		sensitive := mcpSensitiveArgName(name)
+		if !sensitive && utf8.RuneCountInString(trimmed) < minMCPNonSensitiveValueRunes {
+			return
+		}
+		add(trimmed)
+		// 常见的 "Bearer <token>" 形式：同时遮蔽凭据部分，防止远端只回显 token。
+		if scheme, token, ok := strings.Cut(trimmed, " "); ok {
+			switch strings.ToLower(strings.TrimSpace(scheme)) {
+			case "bearer", "basic", "token":
+				token = strings.TrimSpace(token)
+				if token != "" && (sensitive || utf8.RuneCountInString(token) >= minMCPNonSensitiveValueRunes) {
+					add(token)
+				}
+			}
+		}
+		if key, val, ok := strings.Cut(trimmed, "="); ok && mcpSensitiveArgName(key) {
+			if val = strings.TrimSpace(val); val != "" {
+				add(val)
+			}
+		}
 	}
 	add(cfg.apiKey)
 	if cfg.fallback != nil {
@@ -32,25 +69,31 @@ func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 	}
 	add(cfg.kb.embedding.apiKey)
 	for _, server := range cfg.mcp.servers {
-		for _, value := range server.headers {
-			trimmed := strings.TrimSpace(value)
-			add(trimmed)
-			// 常见的 "Bearer <token>" 形式：同时遮蔽凭据部分，防止远端只回显 token。
-			if scheme, token, ok := strings.Cut(trimmed, " "); ok {
-				switch strings.ToLower(scheme) {
-				case "bearer", "basic", "token":
-					add(token)
-				}
-			}
+		for name, value := range server.headers {
+			addNamed(name, value)
 		}
-		for _, value := range server.env {
-			add(value)
+		for name, value := range server.env {
+			addNamed(name, value)
 		}
 		for i, arg := range server.args {
 			if key, val, ok := strings.Cut(arg, "="); ok && mcpSensitiveArgName(key) {
-				add(val)
+				addNamed(key, val)
 			} else if mcpSensitiveArgName(arg) && i+1 < len(server.args) {
-				add(server.args[i+1])
+				addNamed(arg, server.args[i+1])
+			}
+		}
+		if u, err := url.Parse(server.url); err == nil && u.RawQuery != "" {
+			query, _ := url.ParseQuery(u.RawQuery)
+			for key, vals := range query {
+				if !mcpSensitiveArgName(key) {
+					continue
+				}
+				for _, val := range vals {
+					addNamed(key, val)
+					if escaped := url.QueryEscape(strings.TrimSpace(val)); escaped != "" && escaped != strings.TrimSpace(val) {
+						add(escaped)
+					}
+				}
 			}
 		}
 	}
@@ -71,12 +114,27 @@ func newSecretRedactor(cfg pluginConfig) *secretRedactor {
 	}
 }
 
+func jsonEscapedRedactionVariant(value string) string {
+	if value == "" {
+		return ""
+	}
+	encoded, err := jsonx.Marshal(value)
+	if err != nil || len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+		return ""
+	}
+	escaped := string(encoded[1 : len(encoded)-1])
+	if escaped == value {
+		return ""
+	}
+	return escaped
+}
+
 func mcpSensitiveArgName(name string) bool {
 	name = strings.ToLower(strings.TrimLeft(strings.TrimSpace(name), "-"))
 	if name == "" {
 		return false
 	}
-	for _, marker := range []string{"token", "secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential"} {
+	for _, marker := range []string{"token", "secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential", "cookie"} {
 		if strings.Contains(name, marker) {
 			return true
 		}
