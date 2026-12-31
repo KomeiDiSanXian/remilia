@@ -6,9 +6,7 @@ package satori
 // Authorization: Bearer <token> 鉴权。成功必须返回 2xx，否则 SDK 会重投。
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"io"
 	"net/http"
 	"strconv"
@@ -57,13 +55,7 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad event", http.StatusBadRequest)
 		return
 	}
-	receipt := ""
-	if ev.SN > 0 {
-		receipt = "satori:" + strconv.FormatInt(ev.SN, 10)
-	} else {
-		sum := sha256.Sum256(body)
-		receipt = "satori:hash:" + hex.EncodeToString(sum[:])
-	}
+	receipt := satoriReceipt(ev.SN, body)
 	d := transport.Delivery{Receipt: transport.Receipt(receipt), Raw: transport.RawEvent{Payload: body}}
 	if ev.SN > 0 {
 		cursor := transport.Cursor(receipt)

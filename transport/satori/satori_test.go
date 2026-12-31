@@ -52,7 +52,7 @@ func TestSatoriConnectDecodeSend(t *testing.T) {
 	})
 	mux.HandleFunc("/v1/message.create", func(w http.ResponseWriter, r *http.Request) {
 		gotMethod <- "message.create"
-		_, _ = w.Write([]byte(`{"id":"m2"}`))
+		_, _ = w.Write([]byte(`[{"id":"m2","content":"x"}]`))
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
