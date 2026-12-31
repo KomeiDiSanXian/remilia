@@ -123,7 +123,7 @@ func (s *Store) Get(ctx context.Context, namespace, key string) ([]byte, error) 
 		if _, err := s.db.ExecContext(ctx, `
 DELETE FROM state
 WHERE namespace = ? AND key = ? AND expires_at = ? AND value = ?`,
-			namespace, key, expiresAt, value); err != nil {
+			namespace, key, expiresAt, state.CloneValue(value)); err != nil {
 			return nil, err
 		}
 		return nil, state.ErrNotFound
@@ -196,10 +196,13 @@ func (s *Store) cas(ctx context.Context, namespace, key string, old, new []byte,
 		if _, err := tx.ExecContext(ctx, `
 DELETE FROM state
 WHERE namespace = ? AND key = ? AND expires_at = ? AND value = ?`,
-			namespace, key, expiresAt, value); err != nil {
+			namespace, key, expiresAt, state.CloneValue(value)); err != nil {
 			return false, err
 		}
 		ok = false
+		// 过期行已清理；未指定新 TTL 时新写入的值必须按无过期（expires_at=0）处理，
+		// 不能沿用刚删除的过期时间戳。
+		expiresAt = 0
 	}
 	if old == nil {
 		if ok {

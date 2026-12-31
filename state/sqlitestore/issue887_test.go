@@ -106,6 +106,67 @@ func TestGetExpiredBoundaryAndIdempotentCleanup887(t *testing.T) {
 	}
 }
 
+// 过期零长度值（nil / []byte{}）必须能被 Get 条件删除清理，且过期后 CAS(nil,...)
+// 可以重建可读的新值（修复评审发现：绑定 nil 变成 SQL NULL 导致条件删除匹配 0 行）。
+func TestExpiredEmptyValuesCleanup887(t *testing.T) {
+	base := time.Unix(1_700_700_000, 0).UTC()
+	now := base
+	store, err := Open(Config{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	cases := []struct {
+		name  string
+		value []byte
+	}{
+		{name: "nil", value: nil},
+		{name: "empty", value: []byte{}},
+	}
+	for _, tc := range cases {
+		for _, prefix := range []string{"get", "cas"} {
+			key := prefix + "-" + tc.name
+			if err := store.Put(ctx, "ns", key, tc.value, state.WithTTL(time.Minute)); err != nil {
+				t.Fatalf("Put %s: %v", key, err)
+			}
+		}
+	}
+	now = base.Add(2 * time.Minute)
+
+	for _, tc := range cases {
+		t.Run("Get/"+tc.name, func(t *testing.T) {
+			key := "get-" + tc.name
+			for i := range 2 {
+				if _, err := store.Get(ctx, "ns", key); !errors.Is(err, state.ErrNotFound) {
+					t.Fatalf("Get expired attempt %d = %v, want ErrNotFound", i, err)
+				}
+				var count int
+				if err := store.db.QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM state WHERE namespace = ? AND key = ?", "ns", key).Scan(&count); err != nil {
+					t.Fatalf("count: %v", err)
+				}
+				if count != 0 {
+					t.Fatalf("expired empty row retained after Get attempt %d: count=%d", i, count)
+				}
+			}
+		})
+		t.Run("CAS/"+tc.name, func(t *testing.T) {
+			key := "cas-" + tc.name
+			ok, err := store.CAS(ctx, "ns", key, nil, []byte("fresh"))
+			if err != nil || !ok {
+				t.Fatalf("CAS(nil, fresh) after expiry = %v, %v; want true, nil", ok, err)
+			}
+			got, err := store.Get(ctx, "ns", key)
+			if err != nil || string(got) != "fresh" {
+				t.Fatalf("Get after CAS recreate = %q, %v; want fresh", got, err)
+			}
+		})
+	}
+}
+
 // 异常路径：过期清理遇到写锁/busy 必须上抛错误而不是静默成功或误删；
 // 锁释放后同一过期行仍可被幂等清理并恢复写入。
 func TestGetExpiredCleanupErrorPropagatesAndRecovers887(t *testing.T) {
