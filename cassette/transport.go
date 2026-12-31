@@ -37,22 +37,22 @@ func (t *transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	if closed {
 		return nil, ErrClosed
 	}
-	body, readErr := readRequestBody(req, m.opts.MaxRequestBytes)
-	if readErr != nil {
-		return nil, readErr
-	}
-	method := strings.ToUpper(req.Method)
-	redactedURL := m.redactedURL(req.URL)
 	if m.opts.Mode == ModeOff {
-		resp, err = m.opts.Base.RoundTrip(cloneRequestWithBody(req, body))
+		resp, err = m.opts.Base.RoundTrip(req)
 		if err != nil {
 			return nil, sanitizeRoundTripError(err)
 		}
 		return resp, nil
 	}
+	method := strings.ToUpper(req.Method)
+	redactedURL := m.redactedURL(req.URL)
 	if m.opts.Mode == ModeReject {
 		m.recordCall("unrecorded", t.service, method, redactedURL)
 		return nil, &UnrecordedError{Service: t.service, Method: method, URL: redactedURL}
+	}
+	body, readErr := readRequestBody(req, m.opts.MaxRequestBytes)
+	if readErr != nil {
+		return nil, readErr
 	}
 	fp := m.requestFingerprint(req, body)
 	if _, loadErr := m.ensureLoaded(t.service); loadErr != nil {
