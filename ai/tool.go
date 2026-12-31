@@ -35,7 +35,8 @@ type Tool struct {
 	// Schema 是工具参数的 JSON Schema；空值按 {"type":"object"} 处理。
 	Schema RawMessage `json:"schema,omitempty"`
 	// Permission 是执行前必须通过的权限串；空表示不额外检查。
-	// MCP 工具固定为 ai.tool.<server>.<name>。
+	// MCP 工具固定由 ToolPermission 生成（ai.tool.<server>.<name>，组件中的
+	// '.'/'%' 使用百分号转义以保证不同 server/name 组合唯一，#910）。
 	Permission string `json:"permission,omitempty"`
 	// RequiresApproval 表示调用前需要当前用户通过交互 token 明确批准（#435）。
 	RequiresApproval bool `json:"requires_approval,omitempty"`

@@ -414,7 +414,8 @@ tool 消息，然后继续回答。`max_tool_rounds` 限制工具轮数，`maxTo
 
 - 内置知识库检索：`ai.tool.kb.search`；
 - MCP：`ai.tool.<server>.<tool>`（服务器名来自 `mcp.servers[].name`，工具名来自
-  MCP `tools/list`）；
+  MCP `tools/list`；组件中的 `.` 与 `%` 分别转义为 `%2E`/`%25`，不含这些字符的
+  简单名称保持原形式，避免 `(server,tool)` 不同组合共享权限身份）；
 - 插件工具：注册时声明的权限串（暴露名 `plugin_<sanitized-plugin>_<sanitized-name>`）；
 - 显式 opt-in 命令工具：`ToolSpec.Permission`，空值默认 `ai.tool.command.<command>`；
 - 可用 `plugins.ai.tools.permissions.<暴露名>` 覆盖以上所有来源。
@@ -791,8 +792,10 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
    畸形/循环游标返回 `ErrMCPProtocol`（限制错误同时 `errors.Is(err, ai.ErrMCPLimit)`）；
    非法非对象 `inputSchema` 归一化为 `{"type":"object"}`，按名称去重并稳定排序；
 3. 按 `allow_tools`/`deny_tools` 过滤，再按 `tools.allowed`/`tools.permissions`
-   映射；暴露名为 `<server>_<tool>`（非 `[A-Za-z0-9_-]` 字符替换为 `_`，同名冲突
-   确定性追加 `_2`/`_3`…），权限默认 `ai.tool.<server>.<tool>`；
+   映射；暴露名为 `<server>_<tool>`（组件中的 `_` 与非 `[A-Za-z0-9-]` 字节编码为
+   `-zHH`，字面量 `-z` 中的 `-` 编码为 `-z2d`，组件间保留唯一未转义的 `_`；超长
+   截断附带完整名称 SHA-256 短后缀；同名冲突确定性追加 `_2`/`_3`…），权限默认
+   `ai.tool.<server>.<tool>`（组件内 `.`/`%` 百分号转义）；
 4. `tools/call` 返回文本/非文本内容（单工具输出上限 16 KiB，按 UTF-8 截断），
    `isError=true` 映射为 `ai.ErrMCPToolError` 并脱敏；每个工具经统一
    `Registry` 授权/审计，未授权不会触达服务器。
@@ -822,8 +825,11 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
   指数退避受 `max_delay` 限制），瞬态连接/5xx/408/425/429/404 会话失效会重新
   握手、重建 stdio 子进程/SSE 流并触发工具刷新；401/403/400/协议/超时/上下文
   取消不重试；重连成功回调仅投递刷新任务，取消/关闭后立即停止重试；
-- 单次请求默认 10s 超时（最大 5m），取消/超时映射为
-  `errors.Is(err, ai.ErrMCPTimeout)`；HTTP 非 2xx/JSON-RPC error 映射为
+- 单次请求与传输启动/旧版 SSE endpoint 发现均受同一配置超时约束（默认 10s，最大
+  5m），取消/超时映射为 `errors.Is(err, ai.ErrMCPTimeout)`；SSE 事件流本身仍绑定
+  客户端生命周期而不是握手超时；通知处理器在独立 worker 上异步执行，读取循环仅向
+  有界 FIFO 队列非阻塞投递（队列满时丢弃最新通知），因此处理器可安全调用嵌套
+  RPC/`Close` 且不会阻塞传输读取循环；HTTP 非 2xx/JSON-RPC error 映射为
   `*ai.MCPError`（`Code`/`Message`/`Data`/`Status`，消息与 Data 已脱敏）；
   普通 JSON 响应上限 4 MB，SSE 单行/单消息受同一上限约束；一次性请求的 SSE 响应
   另受累计流大小限制，解码器超限统一映射为 `ErrMCPProtocol`+`ErrMCPLimit`；
@@ -873,7 +879,7 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
   `resources.allow` 非空且运行时资源列表只缓存通过策略的条目。
 - **只读资源工具**：`resources.expose` 每项用 `alias` 或默认派生名暴露为
   `mcp.<server>.resource.<alias>`（命中 `tools.allowed` 过滤；权限默认
-  `ai.tool.mcp.<server>.resource.<alias>`，可由 `tools.permissions` 覆盖）。执行器
+  `ai.tool.mcp%2E<server>.resource%2E<alias>`，可由 `tools.permissions` 覆盖）。执行器
   仅读取配置的固定 URI 或按 `name` 解析当前缓存中通过策略的 URI，忽略模型参数，
   不存在“任意 URI”工具入口；输出经统一工具授权/审计（`Action=ai.tool`）、账号工具
   配额与 16 KiB 截断。`resources/list_changed` 刷新资源/模板缓存并使用

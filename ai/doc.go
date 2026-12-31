@@ -13,7 +13,7 @@
 //   - [MCPClient]：JSON-RPC 2.0 over Streamable HTTP、旧版 HTTP+SSE 与 stdio
 //     的 MCP 客户端，负责 initialize / 分页 tools/list / tools/call、通知
 //     （tools/list_changed）、有界重连与清理，并把远程工具暴露为带
-//     ai.tool.<server>.<name> 权限的 [Tool]；
+//     [ToolPermission]（ai.tool.<server>.<name>，特殊字符可逆转义）权限的 [Tool]；
 //   - [KnowledgeBase]：基于 state.Store 的文档存储、确定性分块、
 //     关键词/混合检索（BM25 近似 + 可选嵌入向量）；默认无嵌入保持兼容，
 //     向量不可用时自动回退关键词；
