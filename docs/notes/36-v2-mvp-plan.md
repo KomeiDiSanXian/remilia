@@ -134,7 +134,7 @@ tools/pluginlint/          # 可选 AST 检查
 - 重复 Effect 只发送一次；
 - outbox 在进程重启后继续重试；
 - OneBot 反向 WS 断线重连后继续消费；
-- worker 的 `DedupStore.Claim` key 包含 lease epoch；`Claim=false` 仍然 `Commit` spool 记录。
+- worker 的 `DedupStore.Claim` key 包含 lease epoch；只有 `done` 终态 claim 的重复投递（`Claim=false` 且状态为 done）可以 `Commit` spool，`in_progress`/`failed` 保持 pending 可重放（#886）。
 
 **风险**
 

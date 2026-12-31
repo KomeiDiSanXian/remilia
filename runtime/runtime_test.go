@@ -230,16 +230,24 @@ func TestRuntimeEngineOutbox(t *testing.T) {
 }
 
 type observingDedup struct {
-	state.DedupStore
+	*state.MemoryDedup
 	claims chan bool
 }
 
 func (d *observingDedup) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	ok, err := d.DedupStore.Claim(ctx, key, ttl)
+	ok, err := d.MemoryDedup.Claim(ctx, key, ttl)
 	if err == nil {
 		d.claims <- ok
 	}
 	return ok, err
+}
+
+func (d *observingDedup) ClaimStatus(ctx context.Context, key string, ttl time.Duration) (state.ClaimResult, error) {
+	result, err := d.MemoryDedup.ClaimStatus(ctx, key, ttl)
+	if err == nil {
+		d.claims <- result.Acquired
+	}
+	return result, err
 }
 
 func TestRuntimeDedupClaim(t *testing.T) {
@@ -256,7 +264,7 @@ func TestRuntimeDedupClaim(t *testing.T) {
 	var calls int
 	var mu sync.Mutex
 	handled := make(chan struct{}, 2)
-	dedup := &observingDedup{DedupStore: state.NewMemoryDedup(), claims: make(chan bool, 4)}
+	dedup := &observingDedup{MemoryDedup: state.NewMemoryDedup(), claims: make(chan bool, 4)}
 	rt, err := New(Config{
 		Account: account,
 		Sources: []transport.Source{src},

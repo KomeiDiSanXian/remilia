@@ -114,7 +114,7 @@ type Spool interface {
 - **polling/WS**：读取 → `Spool.Append` → `Source.Ack`（推进平台游标）→ 处理 → `Spool.Commit`。`Cursor` 是平台 offset；`Pos` 是 spool 位置，两者不能混用。
 - **重复投递**：`Append` 必须以 `Receipt` 为唯一键**原子去重**（唯一索引 / SETNX / Lua）；已存在直接返回成功（webhook 返回 200），不重复写、不重新分配 `Seq`。
 - **两层去重**：入口去重由 `Spool.Append` 负责；处理去重由 worker 在 `Append` 之后调用 `DedupStore.Claim` 负责。顺序不能反：先 claim 再 append，一旦 append 失败，重试会被误判为“已收”而丢消息。
-- **claim 键**：`DedupStore.Claim` 的 key 必须嵌入 lease epoch，例如 `receipt + "/" + epoch`；否则崩溃重放会被死亡实例仍存活的 claim 抑制。`claim_ttl`、去重保留窗口、spool 审计窗口是三个独立参数；`Claim=false` 仍必须 `Commit` 该 spool 记录。
+- **claim 键**：`DedupStore.Claim` 的 key 必须嵌入 lease epoch，例如 `receipt + "/" + epoch`；否则崩溃重放会被死亡实例仍存活的 claim 抑制。`claim_ttl`、去重保留窗口、spool 审计窗口是三个独立参数。处理阶段 claim 必须区分 `in_progress` / `done` / `failed`：只有 `done` 终态才允许 `Claim=false` 路径 `Commit` spool；in_progress 或 failed 必须保持 pending 可重放（#886）。旧 `DedupStore` 仍兼容，但 `Claim=false` 无法证明 done 时保守不提交，实现 `state.ClaimStatusStore` 可选扩展可获得跨重启终态语义。
 - **处理完成**：效果进入 outbox 后 `Spool.Commit`，表示“已接受处理”，不表示“已发送”。本地 WAL 用连续水位；远程 Redis 用“连续 commit 水位 + done ZSET”支持乱序提交，replay = `XRANGE(commit, +]` 减去 done。发送失败由 outbox 重试。
 - **背压**：spool 有每账号配额；磁盘满/远程不可用返回 503；禁止静默 drop。
 - **顺序**：spool 是到达顺序，不等于 chat 顺序；chat 顺序由 `ChatRunner` 保证。

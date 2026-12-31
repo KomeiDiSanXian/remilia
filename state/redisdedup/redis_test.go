@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
 func testStore(t *testing.T) (*Store, *redis.Client) {
@@ -101,6 +103,53 @@ func TestClaimValidationAndContext(t *testing.T) {
 	}
 	if err := s.Release(canceled, "k"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Release(canceled) = %v; want context.Canceled", err)
+	}
+}
+
+func TestClaimStatusStatesAndLegacyValue886(t *testing.T) {
+	ctx := context.Background()
+	s, client := testStore(t)
+
+	first, err := s.ClaimStatus(ctx, "k", time.Minute)
+	if err != nil || !first.Acquired || first.State != state.ClaimStateInProgress {
+		t.Fatalf("first ClaimStatus = %+v, %v; want acquired in_progress", first, err)
+	}
+	second, err := s.ClaimStatus(ctx, "k", time.Minute)
+	if err != nil || second.Acquired || second.State != state.ClaimStateInProgress {
+		t.Fatalf("second ClaimStatus = %+v, %v; want not acquired in_progress", second, err)
+	}
+	if err := s.MarkClaimDone(ctx, "k", time.Minute); err != nil {
+		t.Fatalf("MarkClaimDone: %v", err)
+	}
+	done, err := s.ClaimStatus(ctx, "k", time.Minute)
+	if err != nil || done.Acquired || done.State != state.ClaimStateDone {
+		t.Fatalf("ClaimStatus after done = %+v, %v; want not acquired done", done, err)
+	}
+	if ok, err := s.Claim(ctx, "k", time.Minute); err != nil || ok {
+		t.Fatalf("Claim after done = %v, %v; want false, nil", ok, err)
+	}
+	if err := s.Release(ctx, "k"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	retry, err := s.ClaimStatus(ctx, "k", time.Minute)
+	if err != nil || !retry.Acquired || retry.State != state.ClaimStateInProgress {
+		t.Fatalf("ClaimStatus after release = %+v, %v; want acquired in_progress", retry, err)
+	}
+	if err := s.MarkClaimFailed(ctx, "k", time.Minute); err != nil {
+		t.Fatalf("MarkClaimFailed: %v", err)
+	}
+	afterFail, err := s.ClaimStatus(ctx, "k", time.Minute)
+	if err != nil || !afterFail.Acquired || afterFail.State != state.ClaimStateInProgress {
+		t.Fatalf("ClaimStatus after failure = %+v, %v; want acquired in_progress", afterFail, err)
+	}
+
+	// 旧版本 "1" 无法证明终态已完成，必须按 in_progress 保守处理。
+	if err := client.Set(ctx, s.prefix+"legacy", "1", time.Minute).Err(); err != nil {
+		t.Fatalf("seed legacy key: %v", err)
+	}
+	legacy, err := s.ClaimStatus(ctx, "legacy", time.Minute)
+	if err != nil || legacy.Acquired || legacy.State != state.ClaimStateInProgress {
+		t.Fatalf("legacy ClaimStatus = %+v, %v; want not acquired in_progress", legacy, err)
 	}
 }
 
