@@ -6,6 +6,7 @@ package fsm
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -79,6 +80,23 @@ type Session struct {
 	Generation uint64 `json:"generation,omitempty"`
 
 	ended bool
+	// baseHash 记录句柄加载或上次保存时 store 中原始记录的摘要；同代数保存
+	// 发现内容已被其它并发更新时返回冲突，而不是静默覆盖（修复 #891）。
+	// 不参与 JSON schema，旧数据与现有 API 保持不变。
+	baseHash [sha256.Size]byte
+	hasBase  bool
+}
+
+func (s *Session) markBase(raw []byte) {
+	if s == nil {
+		return
+	}
+	s.baseHash = sha256.Sum256(raw)
+	s.hasBase = true
+}
+
+func (s *Session) baseMatches(raw []byte) bool {
+	return s == nil || !s.hasBase || s.baseHash == sha256.Sum256(raw)
 }
 
 // Set 写入会话数据。
@@ -406,6 +424,7 @@ func (m *Manager) begin(ctx context.Context, s *Session, ttl time.Duration) erro
 		}
 		if ok {
 			s.ended = false
+			s.markBase(raw)
 			m.cachePut(k, s, ttl)
 			return nil
 		}
@@ -448,11 +467,15 @@ func (m *Manager) End(ctx context.Context, s *Session) error {
 	// 代数提升到墓碑之上，因此这个墓碑不会遮蔽新会话。
 	tomb := []byte(strconv.FormatUint(s.Generation, 10))
 	if err := m.store.Put(ctx, endNamespace, k, tomb, state.WithTTL(m.tombstoneTTL(s.Machine))); err != nil {
+		m.cacheDelete(k)
 		return err
 	}
 	for range casRetries {
 		ok, err := state.DeleteIf(ctx, m.store, namespace, k, old)
 		if err != nil {
+			// 墓碑已写入：删除失败也要立即失效缓存，使 Get/Sessions/AllSessions
+			// 与墓碑一致；不标记 ended，调用方可用同一句柄重试 End 清理残留记录。
+			m.cacheDelete(k)
 			return err
 		}
 		if ok {
@@ -466,15 +489,14 @@ func (m *Manager) End(ctx context.Context, s *Session) error {
 			m.cacheDelete(k)
 			return err
 		}
-		if old == nil {
-			// 其它 End 已经删除成功，当前句柄视为过期。
-			break
-		}
-		if gen != s.Generation {
-			break
+		if old == nil || gen != s.Generation {
+			// 其它 End 已删除会话，或 Begin 已创建新代数：当前句柄过期。
+			s.ended = true
+			m.cacheDelete(k)
+			return fmt.Errorf("fsm: session %s changed during End: %w", k, state.ErrNotFound)
 		}
 	}
-	s.ended = true
+	// 重试耗尽：保留墓碑并失效缓存，但不标记 ended，以便稍后重试 End 清理。
 	m.cacheDelete(k)
 	return fmt.Errorf("fsm: session %s changed during End: %w", k, state.ErrNotFound)
 }
@@ -572,6 +594,7 @@ func (m *Manager) Reload(ctx context.Context, s *Session) (*Session, error) {
 		m.cacheDelete(k)
 		return nil, state.ErrNotFound
 	}
+	latest.markBase(raw)
 	m.cachePut(k, &latest, remaining)
 	return cloneSession(&latest), nil
 }
@@ -598,6 +621,8 @@ func (m *Manager) sessionExpired(def Definition, s *Session, now time.Time) bool
 // 修复 #203：Save 不会重新创建 store 中已不存在的会话。
 // 修复 #279：Save 以会话代数为条件做 CAS；过期句柄无法覆盖 Begin 之后的新会话，
 // CAS 冲突时重新读取并校验代数，而不是直接 Put。
+// 修复 #891：同一代数下若 store 内容已被其它并发 Save 修改，Save 返回冲突错误
+// 而不是用旧句柄快照静默覆盖较新数据。
 func (m *Manager) Save(ctx context.Context, s *Session) error {
 	if s == nil || s.ended {
 		return nil
@@ -653,6 +678,16 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 			m.cacheDelete(key)
 			return nil, state.ErrNotFound
 		}
+		// 修复 #891：缓存命中同样校验墓碑，避免 End 墓碑写入后本地缓存仍
+		// 返回已结束会话。
+		tomb, err := m.tombstoneGen(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if tomb > 0 && tomb >= cached.Generation {
+			m.cacheDelete(key)
+			return nil, state.ErrNotFound
+		}
 		return cached, nil
 	}
 	// 缓存未命中：读 store，再用墓碑代数判断会话是否已被 End（修复 #203/#279）。
@@ -673,6 +708,7 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	}
 	// 墓碑只对代数不高于它的会话生效；旧版本墓碑 "1" 也能结束代数为 0 的旧记录。
 	if tomb > 0 && tomb >= s.Generation {
+		m.cacheDelete(key)
 		return nil, state.ErrNotFound
 	}
 	now := m.now()
@@ -688,6 +724,7 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if !s.UpdatedAt.IsZero() {
 		remaining = s.UpdatedAt.Add(remaining).Sub(now)
 	}
+	s.markBase(raw)
 	m.cachePut(key, &s, remaining)
 	return cloneSession(&s), nil
 }
@@ -727,12 +764,19 @@ func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error
 			return fmt.Errorf("fsm: session %s generation %d is stale (store has %d): %w",
 				k, s.Generation, gen, state.ErrNotFound)
 		}
+		// 修复 #891：代数相同但存储内容已变化，说明存在同代数的并发写入；
+		// 返回冲突而不是用当前句柄覆盖更新后的数据。
+		if !s.baseMatches(old) {
+			m.cacheDelete(k)
+			return fmt.Errorf("fsm: save session %s: %w", k, errSessionConflict)
+		}
 		ok, err := m.casWrite(ctx, k, old, rawNew, ttl)
 		if err != nil {
 			m.cacheDelete(k)
 			return err
 		}
 		if ok {
+			s.markBase(rawNew)
 			m.cachePut(k, s, ttl)
 			return nil
 		}
@@ -751,6 +795,17 @@ func (m *Manager) casWrite(ctx context.Context, k string, old, new []byte, ttl t
 		return state.CASWithTTL(ctx, m.store, namespace, k, old, new, ttl)
 	}
 	return m.store.CAS(ctx, namespace, k, old, new)
+}
+
+// sessionRecordGeneration 只解析记录中的 generation 字段，供列表过滤墓碑使用。
+func sessionRecordGeneration(raw []byte) (uint64, bool) {
+	var meta struct {
+		Generation uint64 `json:"generation"`
+	}
+	if err := jsonx.Unmarshal(raw, &meta); err != nil {
+		return 0, false
+	}
+	return meta.Generation, true
 }
 
 // storedSession 读取 store 中的原始记录与代数；不存在时返回 (nil, 0, nil)。
@@ -899,6 +954,9 @@ func (m *Manager) endAll(c *engine.Context) error {
 }
 
 // Sessions 返回某会话机的活动会话 key（用于诊断/管理）。
+//
+// 修复 #891：即使 End 写入墓碑后条件删除失败导致 store 仍保留会话记录，
+// 墓碑代数不高于会话代数的记录也不再出现在活动会话列表中。
 func (m *Manager) Sessions(ctx context.Context, machine string) ([]string, error) {
 	items, err := m.store.List(ctx, namespace, machine+"/", 0)
 	if err != nil {
@@ -906,6 +964,16 @@ func (m *Manager) Sessions(ctx context.Context, machine string) ([]string, error
 	}
 	out := make([]string, 0, len(items))
 	for _, item := range items {
+		gen, ok := sessionRecordGeneration(item.Value)
+		if ok {
+			tomb, err := m.tombstoneGen(ctx, item.Key)
+			if err != nil {
+				return nil, err
+			}
+			if tomb > 0 && tomb >= gen {
+				continue
+			}
+		}
 		out = append(out, item.Key)
 	}
 	sort.Strings(out)
@@ -941,6 +1009,15 @@ func (m *Manager) AllSessions(ctx context.Context) ([]Session, error) {
 				continue
 			}
 			if m.sessionExpired(def, &s, now) {
+				continue
+			}
+			// 修复 #891：墓碑代数不高于会话代数时视为已结束，即使会话记录
+			// 因 End 条件删除失败仍留在 store 中也不列出。
+			tomb, tombErr := m.tombstoneGen(ctx, item.Key)
+			if tombErr != nil {
+				return nil, tombErr
+			}
+			if tomb > 0 && tomb >= s.Generation {
 				continue
 			}
 			out = append(out, s)

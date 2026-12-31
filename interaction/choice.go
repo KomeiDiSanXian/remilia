@@ -330,9 +330,9 @@ func ApplyTextChoice(ctx context.Context, mgr *fsm.Manager, sess *fsm.Session, t
 		if err := mgr.Save(ctx, &next); err != nil {
 			return err
 		}
-		sess.State = next.State
-		sess.UpdatedAt = next.UpdatedAt
-		sess.Data = next.Data
+		// 整体复制 next（包含 Save 后更新的内部基线元数据，#891）：调用方在
+		// FSM handler 内更新会话视图后，route 随后保存同一句柄时不会误报冲突。
+		*sess = next
 		chosen = choice
 		matched = true
 		return nil
