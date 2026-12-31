@@ -236,10 +236,10 @@ func evalFunction(name string, args []any) (any, error) {
 		if len(args) != 2 {
 			return nil, fmt.Errorf("default expects 2 arguments")
 		}
-		if isTruthy(args[0]) {
-			return args[0], nil
+		if isTruthy(args[1]) {
+			return args[1], nil
 		}
-		return args[1], nil
+		return args[0], nil
 	case "coalesce":
 		for _, arg := range args {
 			if isTruthy(arg) {

@@ -533,11 +533,8 @@ func (x *Executor) doStateAction(ctx context.Context, comp *compiledDocument, ca
 	}
 	fullKey := StateKey(action.Scope, x.cfg.Account, ev.Chat.ID, key)
 	store := x.cfg.Store
-	if dry || x.DryRun() {
+	if dry {
 		store = x.preview
-	} else if x.cfg.StoreSwitch != nil {
-		// 正常模式始终使用基础 store；dry-run 切换不影响真实写入。
-		store = x.cfg.Store
 	}
 	var opts []state.Opt
 	if ca.ttl > 0 {

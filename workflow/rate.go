@@ -2,14 +2,16 @@ package workflow
 
 import (
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 )
 
 type rateEntry struct {
-	window int64
-	count  int
-	seen   time.Time
+	window  int64
+	count   int
+	seen    time.Time
+	expires time.Time
 }
 
 type rateTracker struct {
@@ -25,32 +27,41 @@ func newRateTracker(maxKeys int) *rateTracker {
 	return &rateTracker{entries: make(map[string]rateEntry), maxKeys: maxKeys}
 }
 
-// allow 在固定窗口内计数并返回是否未超过 limit。
+// allow 按 rate key + window 独立维护固定窗口计数，并返回是否未超过 limit。
+// 同一 key 的不同窗口使用不同条目，互不覆盖（#890）。
 func (t *rateTracker) allow(key string, limit int, window time.Duration, now time.Time) bool {
 	if t == nil || limit <= 0 || window <= 0 {
 		return true
 	}
 	windowNanos := window.Nanoseconds()
-	bucket := now.UnixNano() / windowNanos
+	nowNanos := now.UnixNano()
+	bucket := nowNanos / windowNanos
+	rem := nowNanos % windowNanos
+	if rem < 0 {
+		rem += windowNanos
+	}
+	expires := now.Add(window - time.Duration(rem))
+	entryKey := key + "\x00" + strconv.FormatInt(windowNanos, 10)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	entry := t.entries[key]
-	if entry.window != bucket {
-		entry = rateEntry{window: bucket}
+	entry := t.entries[entryKey]
+	if entry.window != bucket || entry.expires.IsZero() || !now.Before(entry.expires) {
+		entry = rateEntry{window: bucket, expires: expires}
 	}
 	entry.count++
 	entry.seen = now
-	t.entries[key] = entry
+	t.entries[entryKey] = entry
 	if len(t.entries) > t.maxKeys {
-		t.pruneLocked(bucket)
+		t.pruneLocked(now)
 	}
 	return entry.count <= limit
 }
 
-func (t *rateTracker) pruneLocked(currentBucket int64) {
-	// 先删除过期窗口，仍超限时按最近使用时间（再按 key）淘汰最旧项，保证确定性。
+func (t *rateTracker) pruneLocked(now time.Time) {
+	// 先按每个条目自己的窗口到期时间删除过期项；仍超限时按最近使用时间
+	// （再按 key）淘汰最旧项，保证确定性。
 	for key, entry := range t.entries {
-		if entry.window != currentBucket {
+		if !now.Before(entry.expires) {
 			delete(t.entries, key)
 		}
 	}

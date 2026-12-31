@@ -129,7 +129,7 @@ plugins:
 | `permission` | `any_of[]`、`all_of[]` | 通过 `engine.Authorizer` 判定；未注入 Authorizer 时 fail closed |
 | `state` | `key`（模板）、`scope`（`chat` 默认/`account`）、`exists`、`equals`/`not_equals`（模板，互斥） | 版本化键 `v1/<scope>/<owner>/<key>`；账号存储本身由 `state.Scoped` 隔离 |
 | `time` | `after`/`before`（`HH:MM` UTC） | 使用注入时钟；跨午夜窗口按 `after > before` 处理 |
-| `rate` | `limit`、`window`（10ms–24h）、`rate_key`（`rule/chat/user/chat_user/account`） | 账号内固定窗口计数；注入时钟驱动，虚拟时钟下完全确定 |
+| `rate` | `limit`、`window`（10ms–24h）、`rate_key`（`rule/chat/user/chat_user/account`） | 账号内固定窗口计数，按 `rate_key` + `window` 独立维护与过期（同一 key 的多个窗口互不覆盖）；注入时钟驱动，虚拟时钟下完全确定 |
 | `text` | `op`（`equals/not_equals/contains/not_contains/prefix/suffix/regex`）、`pattern`、可选 `value` 模板（省略/null 时默认事件正文；显式 `value: ""` 编译为空模板并比较空字符串）、`case_sensitive` | `regex` 在配置校验阶段预编译 |
 | `expression` | `expr` | 白名单表达式语言，见第 5 节 |
 
@@ -205,6 +205,8 @@ plugins:
   `upper`、`lower`、`trim`、`trimPrefix`、`trimSuffix`、`replace`、`split`、`join`、
   `contains`、`hasPrefix`、`hasSuffix`、`in`、`len`、`default`、`coalesce`、
   `add`、`sub`、`mul`、`div`、`mod`、`min`、`max`、`atoi`、`string`、`toJSON`、`sha256`。
+- 函数语义：`default fallback value`（或 `default("fallback", value)`）在 `value` 为真值时返回 `value`，
+  否则返回 `fallback`；`coalesce` 返回第一个真值参数。
 - 模板允许安全内建：`and/or/not/eq/ne/lt/le/gt/ge/len/index/slice/print/printf/println/html/js/urlquery`；
   禁止 `call`、`template`、`define`、`block` 与任何未注册函数（`env`、`exec`、`readFile` 等不可用）。
 - 表达式语法（`condition.type: expression`）：点路径（`.content`、`.user.id`）、字符串/数字/布尔、
@@ -261,7 +263,7 @@ plugins:
   1. 先完整执行 `ParseConfig`（含路径校验与模板/表达式/正则编译）；失败直接返回错误，
      旧规则与旧定时器不变，并把脱敏后的校验错误保留到 `LastValidationErrors()`/dry-run 报告；
   2. 同步定时器：先移除 `workflow/` 前缀任务，再按新文档注册；注册失败恢复旧定时器并返回错误；使用 durable scheduler 时同名重新注册会清除旧的 canceled/removed 终态并按当前定义重新激活，重载/停用启用/优雅重启后定时器继续触发；
-  3. 原子替换执行器文档指针（并发事件读取不可变快照，不会看到半套规则），同步并发上限、
+  3. 原子替换执行器文档指针（并发事件读取不可变快照，执行模式与规则均绑定到该快照，不会看到半套规则或切换模式），同步并发上限、
      限流配置并清空 dry-run 预览/计划/事件规则去重 claim；
   4. 新配置引入 matcher/命令/指标时在 Host 的内联重载注册代次内注册；Host 回滚会移除失败尝试。
 - `plugin.Host.ReloadPlugin` 在内联 Reload 前会重新执行 ConfigSchema + `ValidateConfig`；
