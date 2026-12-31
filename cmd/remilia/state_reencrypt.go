@@ -105,19 +105,19 @@ type rekeyBackupReport struct {
 }
 
 type rekeyReport struct {
-	Schema          int                     `json:"schema"`
-	DryRun          bool                    `json:"dry_run"`
-	ActiveKeyID     string                  `json:"active_key_id,omitempty"`
-	Accounts        []rekeyAccountReport    `json:"accounts"`
 	PluginScope     *rekeyPluginScopeReport `json:"plugin_scope,omitempty"`
 	Audit           *rekeyAuditReport       `json:"audit,omitempty"`
+	ActiveKeyID     string                  `json:"active_key_id,omitempty"`
+	Accounts        []rekeyAccountReport    `json:"accounts"`
 	Backups         []rekeyBackupReport     `json:"backups,omitempty"`
+	Schema          int                     `json:"schema"`
 	Scanned         int                     `json:"scanned"`
 	Migrated        int                     `json:"migrated"`
 	AlreadyActive   int                     `json:"already_active"`
 	LegacyPlaintext int                     `json:"legacy_plaintext"`
 	WouldMigrate    int                     `json:"would_migrate,omitempty"`
 	Failed          int                     `json:"failed"`
+	DryRun          bool                    `json:"dry_run"`
 	Verified        bool                    `json:"verified"`
 	OK              bool                    `json:"ok"`
 }

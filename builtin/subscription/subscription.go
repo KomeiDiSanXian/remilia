@@ -30,9 +30,9 @@ type Feed struct {
 	Name     string
 	URL      string
 	ChatID   string
-	Group    bool
-	Interval time.Duration
 	Template string
+	Interval time.Duration
+	Group    bool
 	Initial  bool
 }
 

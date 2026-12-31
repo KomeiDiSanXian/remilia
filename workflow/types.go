@@ -255,30 +255,29 @@ type Trigger struct {
 
 // Condition 描述规则条件。
 type Condition struct {
-	Type          string   `json:"type"`
-	Negate        bool     `json:"negate,omitempty"`
-	Values        []string `json:"values,omitempty"`
-	IDs           []string `json:"ids,omitempty"`
 	IsGroup       *bool    `json:"is_group,omitempty"`
 	IsDM          *bool    `json:"is_dm,omitempty"`
-	AnyOf         []string `json:"any_of,omitempty"`
-	AllOf         []string `json:"all_of,omitempty"`
+	Exists        *bool    `json:"exists,omitempty"`
+	CaseSensitive *bool    `json:"case_sensitive,omitempty"`
+	Type          string   `json:"type"`
 	Key           string   `json:"key,omitempty"`
 	Scope         string   `json:"scope,omitempty"`
-	Exists        *bool    `json:"exists,omitempty"`
 	Equals        string   `json:"equals,omitempty"`
 	NotEquals     string   `json:"not_equals,omitempty"`
 	After         string   `json:"after,omitempty"`
 	Before        string   `json:"before,omitempty"`
-	Limit         int      `json:"limit,omitempty"`
 	Window        string   `json:"window,omitempty"`
 	RateKey       string   `json:"rate_key,omitempty"`
 	Op            string   `json:"op,omitempty"`
 	Value         string   `json:"value,omitempty"`
 	Pattern       string   `json:"pattern,omitempty"`
-	CaseSensitive *bool    `json:"case_sensitive,omitempty"`
 	Expr          string   `json:"expr,omitempty"`
-
+	Values        []string `json:"values,omitempty"`
+	IDs           []string `json:"ids,omitempty"`
+	AnyOf         []string `json:"any_of,omitempty"`
+	AllOf         []string `json:"all_of,omitempty"`
+	Limit         int      `json:"limit,omitempty"`
+	Negate        bool     `json:"negate,omitempty"`
 	// equalsSet/notEqualsSet/valueSet 记录字段是否在配置中显式出现；
 	// Go 零值无法区分“省略”与“显式空字符串”，编译与互斥校验必须依赖显式存在性（#567/#690）。
 	equalsSet    bool
@@ -288,36 +287,35 @@ type Condition struct {
 
 // Action 描述一个动作。
 type Action struct {
+	Data       map[string]string `json:"data,omitempty"`
+	Reply      *bool             `json:"reply,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
 	Type       string            `json:"type"`
 	OnError    string            `json:"on_error,omitempty"`
 	Text       string            `json:"text,omitempty"`
-	Markdown   bool              `json:"markdown,omitempty"`
 	ChatID     string            `json:"chat_id,omitempty"`
 	Command    string            `json:"command,omitempty"`
-	Args       []string          `json:"args,omitempty"`
 	Machine    string            `json:"machine,omitempty"`
 	State      string            `json:"state,omitempty"`
-	Data       map[string]string `json:"data,omitempty"`
 	Prompt     string            `json:"prompt,omitempty"`
 	System     string            `json:"system,omitempty"`
 	Model      string            `json:"model,omitempty"`
-	MaxTokens  int               `json:"max_tokens,omitempty"`
 	Permission string            `json:"permission,omitempty"`
-	Reply      *bool             `json:"reply,omitempty"`
 	URL        string            `json:"url,omitempty"`
 	Method     string            `json:"method,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
 	Body       string            `json:"body,omitempty"`
 	Timeout    string            `json:"timeout,omitempty"`
 	Op         string            `json:"op,omitempty"`
 	Scope      string            `json:"scope,omitempty"`
 	Key        string            `json:"key,omitempty"`
 	Value      string            `json:"value,omitempty"`
-	Delta      int               `json:"delta,omitempty"`
 	TTL        string            `json:"ttl,omitempty"`
 	Kind       string            `json:"kind,omitempty"`
 	UserID     string            `json:"user_id,omitempty"`
-
+	Args       []string          `json:"args,omitempty"`
+	MaxTokens  int               `json:"max_tokens,omitempty"`
+	Delta      int               `json:"delta,omitempty"`
+	Markdown   bool              `json:"markdown,omitempty"`
 	// chatIDSet/userIDSet/systemSet/bodySet/valueSet 记录可选模板字段是否在配置中
 	// 显式出现；显式空字符串必须编译为空模板并渲染为 ""，不能按未配置丢弃（#690）。
 	chatIDSet bool

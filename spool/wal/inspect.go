@@ -27,15 +27,15 @@ type Info struct {
 	Bytes int64 `json:"bytes"`
 	// NextSeq 是日志与 commit.json 中最大的 Seq。
 	NextSeq uint64 `json:"next_seq"`
-	// Truncated 表示尾部有未写完的记录（运行期正常现象）。
-	Truncated bool `json:"truncated"`
 	// OrphanTempFiles / OrphanBackupFiles 表示压缩中断遗留的 wal.log.tmp / wal.log.bak。
 	OrphanTempFiles   int `json:"orphan_temp_files"`
 	OrphanBackupFiles int `json:"orphan_backup_files"`
 	// HistoryFiles/Bytes/TornTail 描述 <dir>/history 归档文件（只读检查尾部）。
-	HistoryFiles    int   `json:"history_files"`
-	HistoryBytes    int64 `json:"history_bytes"`
-	HistoryTornTail bool  `json:"history_torn_tail"`
+	HistoryFiles int   `json:"history_files"`
+	HistoryBytes int64 `json:"history_bytes"`
+	// Truncated 表示尾部有未写完的记录（运行期正常现象）。
+	Truncated       bool `json:"truncated"`
+	HistoryTornTail bool `json:"history_torn_tail"`
 }
 
 // Inspect 只读扫描 dir 下的 wal.log 与 commit.json。

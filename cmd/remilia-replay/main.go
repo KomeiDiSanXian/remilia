@@ -77,27 +77,26 @@ func main() {
 }
 
 type options struct {
-	configPath  string
-	account     string
-	from        string
-	to          string
-	limit       int
-	out         string
-	baseline    string
-	failOnDiff  bool
-	stateDir    string
-	showVersion bool
-
-	deterministic            bool
-	seed                     uint64
+	configPath               string
+	account                  string
+	from                     string
+	to                       string
+	out                      string
+	baseline                 string
+	stateDir                 string
 	virtualStart             string
 	virtualEnd               string
 	cassetteDir              string
 	cassetteMode             string
 	cassetteMiss             string
+	limit                    int
+	seed                     uint64
 	cassetteMaxResponseBytes int64
 	cassetteMaxRequestBytes  int64
 	cassetteMaxEntries       int
+	failOnDiff               bool
+	showVersion              bool
+	deterministic            bool
 }
 
 func run(args []string, stdout, stderr io.Writer) int {

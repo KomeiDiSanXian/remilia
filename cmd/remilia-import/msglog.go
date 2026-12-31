@@ -26,14 +26,14 @@ const (
 
 // msglogImportOptions 是 v1 messagelog 导入参数；runWith 与测试共用。
 type msglogImportOptions struct {
+	// onBatch 是测试钩子：每批成功提交后调用。
+	onBatch         func(batchIndex int) error
 	sourcePath      string
 	targetDir       string
 	targetBackend   string
-	dryRun          bool
 	batchSize       int
+	dryRun          bool
 	missingSourceOK bool
-	// onBatch 是测试钩子：每批成功提交后调用。
-	onBatch func(batchIndex int) error
 }
 
 // msglogFieldStats 汇总 v1-only 字段的出现次数与样例行号（报告有界输出）。

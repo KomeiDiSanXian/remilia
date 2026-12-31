@@ -69,23 +69,23 @@ type SegmentExpect struct {
 // OccurredAt 为零时只要求解码后的时间非零（例如 terminal 使用当前时间）；
 // SenderName 为空表示不检查昵称；DedupKey 必须等于 Delivery.Receipt。
 type Fixture struct {
+	OccurredAt    time.Time
 	Name          string
 	Payload       string
 	Kind          event.Kind
 	ChatID        string
-	ChatIsGroup   bool
 	ParentID      string
 	SenderID      string
 	SenderName    string
 	SenderRole    event.GroupRole
-	SegmentCount  int
 	FirstSegment  event.SegmentType
-	OccurredAt    time.Time
 	NativeID      string
-	MentionAware  bool
-	DirectedAtBot bool
 	Mentions      []event.User
 	Segments      []SegmentExpect
+	SegmentCount  int
+	ChatIsGroup   bool
+	MentionAware  bool
+	DirectedAtBot bool
 }
 
 // Unverified 记录“已声明，但 mock 无法验证”的能力。

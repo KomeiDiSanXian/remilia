@@ -61,20 +61,20 @@ type Record struct {
 
 // Snapshot 是执行一次变更前的状态，用于 rollback 或 crash recovery 之外的显式回滚。
 type Snapshot struct {
-	ID              uint64          `json:"id"`
-	Operation       string          `json:"operation"`
-	At              string          `json:"at,omitempty"`
-	Previous        *RecordData     `json:"previous,omitempty"`
-	ConfigEntry     *ExternalPlugin `json:"config_entry,omitempty"`
-	ConfigPresent   bool            `json:"config_present,omitempty"`
-	LockEntry       *trust.Entry    `json:"lock_entry,omitempty"`
-	LockPresent     bool            `json:"lock_present,omitempty"`
-	ArtifactBackup  string          `json:"artifact_backup,omitempty"`
-	ArtifactPresent bool            `json:"artifact_present,omitempty"`
-	ManifestBackup  string          `json:"manifest_backup,omitempty"`
-	ManifestPresent bool            `json:"manifest_present,omitempty"`
+	Previous       *RecordData     `json:"previous,omitempty"`
+	ConfigEntry    *ExternalPlugin `json:"config_entry,omitempty"`
+	LockEntry      *trust.Entry    `json:"lock_entry,omitempty"`
+	Operation      string          `json:"operation"`
+	At             string          `json:"at,omitempty"`
+	ArtifactBackup string          `json:"artifact_backup,omitempty"`
+	ManifestBackup string          `json:"manifest_backup,omitempty"`
+	ID             uint64          `json:"id"`
 	// StateSchemaVersion 是操作前活动记录的运行时状态 schema 版本（#649）。
-	StateSchemaVersion int `json:"state_schema_version,omitempty"`
+	StateSchemaVersion int  `json:"state_schema_version,omitempty"`
+	ConfigPresent      bool `json:"config_present,omitempty"`
+	LockPresent        bool `json:"lock_present,omitempty"`
+	ArtifactPresent    bool `json:"artifact_present,omitempty"`
+	ManifestPresent    bool `json:"manifest_present,omitempty"`
 }
 
 // statePath 返回状态文件路径。

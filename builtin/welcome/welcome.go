@@ -80,10 +80,10 @@ const (
 
 // defaults 是 plugins.welcome.* 提供的账号级默认值。
 type defaults struct {
-	welcomeEnabled   bool
 	welcomeTemplate  string
-	farewellEnabled  bool
 	farewellTemplate string
+	welcomeEnabled   bool
+	farewellEnabled  bool
 }
 
 func (d defaults) enabled(kind messageKind) bool {
@@ -190,8 +190,8 @@ type Plugin struct {
 // Config 是 plugins.welcome 的类型化配置，同时作为 ConfigSchema 的唯一来源。
 type Config struct {
 	Message         string `yaml:"message" plugin:"default=欢迎 {user} 加入 {chat}！;description=欢迎消息模板"`
-	Enabled         bool   `yaml:"enabled" plugin:"default=true;description=是否启用欢迎消息"`
 	FarewellMessage string `yaml:"farewell_message" plugin:"default={user} 离开了 {group}。;description=告别消息模板"`
+	Enabled         bool   `yaml:"enabled" plugin:"default=true;description=是否启用欢迎消息"`
 	FarewellEnabled bool   `yaml:"farewell_enabled" plugin:"default=false;description=是否启用告别消息"`
 }
 

@@ -24,49 +24,49 @@ type Middleware func(Handler) Handler
 
 // Matcher 描述一个路由规则。
 type Matcher struct {
+	err        error
 	engine     *Engine
-	kind       event.Kind
-	command    string
 	def        *command.Definition
-	names      []string
-	prefix     string
-	exact      string
-	prefixText string
 	regex      *regexp.Regexp
-	perms      []string
-	rules      []Rule
 	handler    Handler
 	denied     Handler
 	mws        atomic.Pointer[middlewareSnapshot]
+	chain      atomic.Pointer[matcherChain]
+	kind       event.Kind
+	command    string
+	prefix     string
+	exact      string
+	prefixText string
+	id         string
+	group      string
+	// groupKey 是注册状态隔离键；Host 可见分组标签仍是 group。
+	groupKey string
+	names    []string
+	perms    []string
+	rules    []Rule
+	priority int
+	order    int
+	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
+	groupEpoch uint64
+	ttl        time.Duration
+	startedAt  atomic.Int64
+	expiresAt  atomic.Int64
+	used       atomic.Bool
+	removed    atomic.Bool
 	block      bool
 	indexed    bool
 	// indexedSimple 表示索引命中的 OnCommand 且没有额外结构约束，候选出现即命中。
 	indexedSimple bool
 	// plain 表示没有结构约束与命令约束的普通 matcher；候选列表已过滤 kind，
 	// 分发时可直接执行规则，不必走 match 的通用分支。
-	plain    bool
-	priority int
-	order    int
-	id       string
-	group    string
-	// groupKey 是注册状态隔离键；Host 可见分组标签仍是 group。
-	groupKey string
+	plain bool
 	// groupBound 表示创建 matcher 时已由 Engine/Host 绑定注册分组键与代次。
 	// 绑定后显式 Group() 只能修改公开标签，不能改写隔离键（#531）。
 	groupBound bool
-	// groupEpoch 是创建 matcher 时的插件注册代次（#281）。
-	groupEpoch uint64
 	// groupExplicit 表示调用方通过 Group() 显式指定公开分组标签（#280/#531）。
 	groupExplicit bool
-	err           error
 	// once/ttl 在 Handle 之前配置，注册后只读；运行时状态用原子字段。
-	once      bool
-	ttl       time.Duration
-	used      atomic.Bool
-	removed   atomic.Bool
-	startedAt atomic.Int64
-	expiresAt atomic.Int64
-	chain     atomic.Pointer[matcherChain]
+	once bool
 }
 
 // middlewareSnapshot 是 per-matcher 中间件的不可变快照。

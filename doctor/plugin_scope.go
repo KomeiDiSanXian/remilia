@@ -19,22 +19,22 @@ type PluginScopeConfig struct {
 type PluginScopeStatus struct {
 	Backend                 string
 	Location                string
-	Present                 bool
-	Records                 int
-	Namespaces              []string
-	Encrypted               bool
 	ActiveKeyID             string
+	Error                   string
+	Namespaces              []string
 	KeyIDs                  []string
+	LeftoverPaths           []string
+	Records                 int
 	ActiveKeyRecords        int
 	OldKeyRecords           int
 	UnknownKeyRecords       int
 	PlaintextRecords        int
 	IncompatibleRecords     int
 	InvalidNamespaceRecords int
+	Present                 bool
+	Encrypted               bool
 	Leftover                bool
-	LeftoverPaths           []string
 	AllowLegacyPlaintext    bool
-	Error                   string
 }
 
 func (s PluginScopeStatus) details() map[string]any {

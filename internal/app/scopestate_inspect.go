@@ -20,21 +20,21 @@ import (
 type PluginScopeInspection struct {
 	Backend                 string   `json:"backend"`
 	Location                string   `json:"location,omitempty"`
-	Present                 bool     `json:"present"`
-	Records                 int      `json:"records"`
-	Namespaces              []string `json:"namespaces,omitempty"`
-	Encrypted               bool     `json:"encrypted"`
 	ActiveKeyID             string   `json:"active_key_id,omitempty"`
+	Error                   string   `json:"error,omitempty"`
+	Namespaces              []string `json:"namespaces,omitempty"`
 	KeyIDs                  []string `json:"key_ids,omitempty"`
+	LeftoverPaths           []string `json:"leftover_paths,omitempty"`
+	Records                 int      `json:"records"`
 	ActiveKeyRecords        int      `json:"active_key_records"`
 	OldKeyRecords           int      `json:"old_key_records"`
 	UnknownKeyRecords       int      `json:"unknown_key_records"`
 	PlaintextRecords        int      `json:"plaintext_records"`
 	IncompatibleRecords     int      `json:"incompatible_records"`
 	InvalidNamespaceRecords int      `json:"invalid_namespace_records"`
+	Present                 bool     `json:"present"`
+	Encrypted               bool     `json:"encrypted"`
 	Leftover                bool     `json:"leftover"`
-	LeftoverPaths           []string `json:"leftover_paths,omitempty"`
-	Error                   string   `json:"error,omitempty"`
 }
 
 // HasFindings 报告检查结果是否包含需要运维关注的项。

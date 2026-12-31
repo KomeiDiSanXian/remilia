@@ -35,21 +35,14 @@ import (
 
 // Config 是 admin server 配置。
 type Config struct {
-	// Node 是节点标识，写入响应与 metrics label。
-	Node string
-	// Version 是 distribution 版本的兼容字段，可为空。
-	Version string
-	// DistributionVersion 是 distribution 版本；空时回落到 Version。
-	DistributionVersion string
-	// FrameworkVersion 是 framework 版本（v2.x.y），可为空。
-	FrameworkVersion string
-	// Commit 是构建提交，可为空。
-	Commit string
-	// Addr 是监听地址，如 127.0.0.1:8090。
-	Addr string
-	// Tokens 是命名 token 规则（#187）；非空时所有非健康检查端点都要求
-	// Bearer 鉴权。
-	Tokens []TokenRule
+	// AuditStore 可选；非 nil 时持久化审计并启用 GET /api/v1/logs。
+	AuditStore AuditStore
+	// Idempotency 可选；为空时使用进程内 24h 存储。
+	Idempotency IdempotencyStore
+	// Engine 可选；非 nil 时提供账号级 engine 查询、matcher 分组启停与全局 Block 控制端点（#713）。
+	Engine EngineControl
+	// LogSource 可选；为 SSE 日志流提供日志尾读与订阅（#430）。
+	LogSource LogSource
 	// Accounts 返回当前 owner 账号；默认返回空。
 	Accounts func() []runtime.AccountStatus
 	// Drains 可选；返回 drain/handover 累计快照（#236）。
@@ -60,20 +53,10 @@ type Config struct {
 	DrainAll func(context.Context) ([]runtime.DrainResult, error)
 	// Resume 可选；非 nil 时提供 POST /api/v1/accounts/{tenant}/{platform}/{account}/resume（#430）。
 	Resume func(context.Context, identity.AccountRef) (runtime.ResumeResult, error)
-	// DrainTimeout 是单个 drain 请求的上限，默认 30s。
-	DrainTimeout time.Duration
 	// Audit 可选；写操作审计回调，用于把记录转发到外部 sink。
 	Audit func(AuditEvent)
-	// AuditStore 可选；非 nil 时持久化审计并启用 GET /api/v1/logs。
-	AuditStore AuditStore
-	// Idempotency 可选；为空时使用进程内 24h 存储。
-	Idempotency IdempotencyStore
-	// WriteTimeout 是单个写请求的上限，默认 30s。
-	WriteTimeout time.Duration
 	// Plugins 可选；非 nil 时提供插件 reload/enable/disable 写端点。
 	Plugins func(context.Context, identity.AccountRef, PluginAction, string) (PluginState, error)
-	// Engine 可选；非 nil 时提供账号级 engine 查询、matcher 分组启停与全局 Block 控制端点（#713）。
-	Engine EngineControl
 	// FSMCancel 可选；非 nil 时提供 FSM 会话取消端点。
 	FSMCancel func(context.Context, FSMRef) error
 	// JobAction 可选；非 nil 时提供任务 run/cancel 端点。
@@ -103,12 +86,6 @@ type Config struct {
 	PlacementRebalance func(context.Context, bool) (runtime.PlacementRebalanceResult, error)
 	// PlacementReload 可选；从最新已接受配置重新加载 placement 策略（owner，#430）。
 	PlacementReload func(context.Context) (runtime.PlacementPolicy, error)
-	// LogSource 可选；为 SSE 日志流提供日志尾读与订阅（#430）。
-	LogSource LogSource
-	// SSEMaxSubscribers/SSESubscriberBuffer/SSEHeartbeat 控制 SSE 有界订阅（#430）。
-	SSEMaxSubscribers   int
-	SSESubscriberBuffer int
-	SSEHeartbeat        time.Duration
 	// Now 可选时钟注入（测试确定性用）；默认 time.Now。
 	Now func() time.Time
 	// ConfigReload 可选；非 nil 时提供 owner-only 的 POST /api/v1/config/reload。
@@ -151,21 +128,44 @@ type Config struct {
 	ConnectorStats func() []connector.Stats
 	// Registry 可选；默认新建独立 registry。
 	Registry *prometheus.Registry
-	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
-	// 端点复用 admin 的 token/回环校验；默认关闭。
-	PProf bool
 	// Extensions 可选；插件扩展注册表（#426）。非 nil 时暴露插件命名空间
 	// 指标（并入 GET /metrics）、GET /api/v1/plugins/health 与插件 admin 路由。
 	Extensions *plugin.ExtensionRegistry
+	// SecretValues 可选动态敏感值源（配置热加载后可更新）；与 Secrets 合并。
+	SecretValues func() []string
+	// Node 是节点标识，写入响应与 metrics label。
+	Node string
+	// Version 是 distribution 版本的兼容字段，可为空。
+	Version string
+	// DistributionVersion 是 distribution 版本；空时回落到 Version。
+	DistributionVersion string
+	// FrameworkVersion 是 framework 版本（v2.x.y），可为空。
+	FrameworkVersion string
+	// Commit 是构建提交，可为空。
+	Commit string
+	// Addr 是监听地址，如 127.0.0.1:8090。
+	Addr string
+	// Tokens 是命名 token 规则（#187）；非空时所有非健康检查端点都要求
+	// Bearer 鉴权。
+	Tokens []TokenRule
+	// Secrets 是静态敏感值列表（#429）；额外用于脱敏响应、审计与错误。
+	Secrets []string
+	// DrainTimeout 是单个 drain 请求的上限，默认 30s。
+	DrainTimeout time.Duration
+	// WriteTimeout 是单个写请求的上限，默认 30s。
+	WriteTimeout time.Duration
+	// SSEMaxSubscribers/SSESubscriberBuffer/SSEHeartbeat 控制 SSE 有界订阅（#430）。
+	SSEMaxSubscribers   int
+	SSESubscriberBuffer int
+	SSEHeartbeat        time.Duration
 	// PluginMetricTimeout 是单个插件指标采集回调的超时；<=0 使用默认 2s。
 	PluginMetricTimeout time.Duration
+	// PProf 为 true 时在 admin mux 上挂载 /debug/pprof/。
+	// 端点复用 admin 的 token/回环校验；默认关闭。
+	PProf bool
 	// PluginHealthAffectsReady 为 true 时，任一插件上报 unhealthy 会让 /readyz
 	// 返回 503；默认 false（插件健康只用于观测，不静默影响运行时就绪）。
 	PluginHealthAffectsReady bool
-	// Secrets 是静态敏感值列表（#429）；额外用于脱敏响应、审计与错误。
-	Secrets []string
-	// SecretValues 可选动态敏感值源（配置热加载后可更新）；与 Secrets 合并。
-	SecretValues func() []string
 }
 
 // Server 是 admin HTTP server。
@@ -988,10 +988,10 @@ type healthResponse struct {
 
 // mediaHealthStatus 是 /healthz 中的媒体后端健康摘要（#432）。
 type mediaHealthStatus struct {
-	Enabled bool   `json:"enabled"`
 	Backend string `json:"backend,omitempty"`
-	Healthy bool   `json:"healthy"`
 	Error   string `json:"error,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Healthy bool   `json:"healthy"`
 }
 
 // mediaResponse 是 GET /api/v1/media 的统计响应（#432）。

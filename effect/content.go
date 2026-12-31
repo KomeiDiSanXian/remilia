@@ -18,6 +18,10 @@ const (
 
 // Button 是跨平台交互按钮。
 type Button struct {
+	// Modal 是 QQ 点击后二次确认弹窗。
+	Modal *ButtonModal `json:"modal,omitempty"`
+	// Permission 是 QQ 按钮操作权限；nil 时默认所有人可操作。
+	Permission *ButtonPermission `json:"permission,omitempty"`
 	// ID 是回调标识（Discord custom_id / Telegram callback_data / QQ data）。
 	ID string `json:"id,omitempty"`
 	// Label 是按钮文字。
@@ -28,26 +32,22 @@ type Button struct {
 	Command string `json:"command,omitempty"`
 	// Style 是平台尽力映射的样式。
 	Style ButtonStyle `json:"style,omitempty"`
-	// Disabled 表示按钮不可点击（Discord/QQ）。
-	Disabled bool `json:"disabled,omitempty"`
-	// Row 为 0 时每个按钮独占一行；1..5 表示显式行号。
-	Row int `json:"row,omitempty"`
 	// Emoji 是按钮前展示的 emoji（Discord/Telegram）。
 	Emoji string `json:"emoji,omitempty"`
 	// VisitedLabel 是点击后按钮文字（QQ render_data.visited_label）；空时回退 Label。
 	VisitedLabel string `json:"visited_label,omitempty"`
 	// GroupID 是 QQ 按钮分组 ID（仅回调按钮有效）。
 	GroupID string `json:"group_id,omitempty"`
+	// Row 为 0 时每个按钮独占一行；1..5 表示显式行号。
+	Row int `json:"row,omitempty"`
+	// Anchor 为 1 时 QQ 指令按钮点击后唤起选图器（仅单聊指令按钮）。
+	Anchor int `json:"anchor,omitzero"`
+	// Disabled 表示按钮不可点击（Discord/QQ）。
+	Disabled bool `json:"disabled,omitempty"`
 	// Enter 表示 QQ 指令按钮点击后直接发送（仅单聊指令按钮）。
 	Enter bool `json:"enter,omitzero"`
 	// Reply 表示 QQ 指令按钮带引用回复本消息（仅指令按钮）。
 	Reply bool `json:"reply,omitzero"`
-	// Anchor 为 1 时 QQ 指令按钮点击后唤起选图器（仅单聊指令按钮）。
-	Anchor int `json:"anchor,omitzero"`
-	// Modal 是 QQ 点击后二次确认弹窗。
-	Modal *ButtonModal `json:"modal,omitempty"`
-	// Permission 是 QQ 按钮操作权限；nil 时默认所有人可操作。
-	Permission *ButtonPermission `json:"permission,omitempty"`
 }
 
 // ButtonModal 是按钮点击后的二次确认配置（QQ）。

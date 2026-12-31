@@ -383,9 +383,9 @@ func blockedRule(c *engine.Context) bool {
 
 // decision 是一次限速判定的结果。
 type decision struct {
+	ban     *banRecord
 	blocked bool
 	banned  bool
-	ban     *banRecord
 	warn    bool
 }
 

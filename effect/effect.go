@@ -31,11 +31,6 @@ const (
 
 // Message 是平台无关的出站消息。
 type Message struct {
-	Segments []event.Segment `json:"segments,omitempty"`
-	// Markdown 是 Markdown 正文。支持的平台按 Markdown 渲染；不支持的平台
-	// 应使用 Segments 或 PlainTextFromMarkdown 降级为纯文本。两者同时存在时
-	// Markdown 优先，Segments 作为可降级正文。
-	Markdown string `json:"markdown,omitempty"`
 	// MarkdownTemplate 使用平台模板发送 Markdown（目前 QQ 官方支持
 	// custom_template_id + params）。与 Markdown 正文互斥。
 	MarkdownTemplate *MarkdownTemplate `json:"markdown_template,omitempty"`
@@ -45,10 +40,6 @@ type Message struct {
 	// 通用 Card 只会得到无法映射的字段。不支持的平台必须忽略 ARK，并按
 	// Markdown / Segments / Embeds 降级。
 	ARK *ARKCard `json:"ark,omitempty"`
-	// Forward 非空时表示发送合并转发：每个节点是一条独立消息，顺序即展示顺序。
-	// 支持的平台（如 OneBot）发送合并转发；不支持的平台可以忽略或按文本降级。
-	// Forward 与 Segments 可以同时存在，适配器按自身能力选择一种发送方式。
-	Forward []ForwardNode `json:"forward,omitempty"`
 	// Stream 非空时表示本消息是一条流式消息的一个分片（#184）。
 	//
 	// 正文仍在 Segments/Markdown 中，且必须是“截至本分片的累计快照”，不是
@@ -57,32 +48,41 @@ type Message struct {
 	// 内容。支持流式的适配器用平台原生流式消息替换/刷新同一条气泡；
 	// 不支持的适配器只发送 Final 分片（见 transport.StreamFallback）。
 	Stream *StreamSpec `json:"stream,omitempty"`
+	// Card 是图文链接卡片（目前 QQ 官方映射为 msg_type=8 tuwen 卡片）。
+	// 不支持的平台忽略；不能与 ARK/Markdown/media 同时在 QQ 发送。
+	Card *LinkCard `json:"card,omitempty"`
+	// Markdown 是 Markdown 正文。支持的平台按 Markdown 渲染；不支持的平台
+	// 应使用 Segments 或 PlainTextFromMarkdown 降级为纯文本。两者同时存在时
+	// Markdown 优先，Segments 作为可降级正文。
+	Markdown string `json:"markdown,omitempty"`
+	// MessageID 是编辑/撤回/回应的目标消息 ID。
+	MessageID string `json:"message_id,omitempty"`
+	// MediaHash 是消息级媒体内容引用（#238）；多个媒体段时以各段的
+	// Segment.MediaHash 为准，这里只保存第一个媒体段的 hash，便于不支持
+	// 多媒体的平台快速定位缓存对象。effect/outbox 只持久化 hash，不含字节。
+	MediaHash string          `json:"media_hash,omitempty"`
+	Segments  []event.Segment `json:"segments,omitempty"`
+	// Forward 非空时表示发送合并转发：每个节点是一条独立消息，顺序即展示顺序。
+	// 支持的平台（如 OneBot）发送合并转发；不支持的平台可以忽略或按文本降级。
+	// Forward 与 Segments 可以同时存在，适配器按自身能力选择一种发送方式。
+	Forward []ForwardNode `json:"forward,omitempty"`
 	// Buttons 是交互按钮；不支持的平台忽略或降级。
 	Buttons []Button `json:"buttons,omitempty"`
 	// Embeds 是富文本卡片；不支持的平台降级为文本。
 	Embeds []Embed `json:"embeds,omitempty"`
-	// Card 是图文链接卡片（目前 QQ 官方映射为 msg_type=8 tuwen 卡片）。
-	// 不支持的平台忽略；不能与 ARK/Markdown/media 同时在 QQ 发送。
-	Card *LinkCard `json:"card,omitempty"`
 	// SuggestPrompts 是自动建议文本（QQ 单聊文本/Markdown 消息，最多 3 条）。
 	SuggestPrompts []string `json:"suggest_prompts,omitempty"`
+	// Duration 是禁言时长（ActionMute）。
+	Duration time.Duration `json:"duration,omitempty"`
 	// Wakeup 表示互动召回消息（QQ 单聊 is_wakeup，与被动回复互斥）。
 	Wakeup bool `json:"wakeup,omitzero"`
 	// ForceVerifyImageResource 要求 QQ Markdown 校验图片转存结果。
 	ForceVerifyImageResource bool `json:"force_verify_image_resource,omitzero"`
 	// Ephemeral 请求“仅调用者可见”（Discord interaction followup）。
 	Ephemeral bool `json:"ephemeral,omitempty"`
-	// MessageID 是编辑/撤回/回应的目标消息 ID。
-	MessageID string `json:"message_id,omitempty"`
-	// MediaHash 是消息级媒体内容引用（#238）；多个媒体段时以各段的
-	// Segment.MediaHash 为准，这里只保存第一个媒体段的 hash，便于不支持
-	// 多媒体的平台快速定位缓存对象。effect/outbox 只持久化 hash，不含字节。
-	MediaHash string `json:"media_hash,omitempty"`
 	// ReactionRemove 为 true 时，ActionReact 表示移除机器人已有的回应；
 	// 为 false 表示添加回应。不支持的平台可忽略或回落为添加。
 	ReactionRemove bool `json:"reaction_remove,omitempty"`
-	// Duration 是禁言时长（ActionMute）。
-	Duration time.Duration `json:"duration,omitempty"`
 	// Ban 表示管理动作附带封禁语义；不支持的平台退化为普通踢出/移除。
 	// 目前用于 ActionKick（踢出并封禁）。
 	Ban bool `json:"ban,omitempty"`

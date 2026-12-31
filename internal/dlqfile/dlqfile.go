@@ -109,15 +109,15 @@ func (p Policy) Enabled() bool {
 
 // Stats 是一份 DLQ JSONL 文件的流式统计。
 type Stats struct {
+	Oldest      time.Time `json:"oldest,omitzero"`
+	Newest      time.Time `json:"newest,omitzero"`
 	Path        string    `json:"path"`
-	Exists      bool      `json:"exists"`
 	Bytes       int64     `json:"bytes"`
 	Records     int       `json:"records"`
 	Malformed   int       `json:"malformed"`
-	TornTail    bool      `json:"torn_tail"`
-	Oldest      time.Time `json:"oldest,omitzero"`
-	Newest      time.Time `json:"newest,omitzero"`
 	completeEnd int64
+	Exists      bool `json:"exists"`
+	TornTail    bool `json:"torn_tail"`
 }
 
 // ScanFile 流式扫描 JSONL 文件，不把整份文件载入内存。

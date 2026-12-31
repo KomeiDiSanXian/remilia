@@ -11,17 +11,19 @@ import (
 // 测试不依赖 TinyGo/wat2wasm：所有 section 都用最小 LEB128 编码直接写入，
 // 这样 CI 只需要 Go 工具链就能覆盖真实编译/实例化路径。
 type fixtureOptions struct {
-	pages    uint32
-	maxPages uint32
-	allocPtr uint32
-	respPtr  uint32
-	logPtr   uint32
 	response string
 	logText  string
 	// firstError 非空时，handle 第一次返回该错误 JSON，之后返回 response。
 	// guest 内存 7000 处用 1 字节记录“已经失败过”。
 	firstError string
-
+	// hostCalls 按顺序在 handle 内调用能力宿主函数，并把返回值 i64 写到
+	// StatusPtr 供测试读取（#424）。
+	hostCalls    []hostCallSpec
+	pages        uint32
+	maxPages     uint32
+	allocPtr     uint32
+	respPtr      uint32
+	logPtr       uint32
 	omitMemory   bool
 	omitAlloc    bool
 	omitHandle   bool
@@ -35,9 +37,6 @@ type fixtureOptions struct {
 	importWASI bool
 	// noHostImports 生成不导入任何宿主函数的模块。
 	noHostImports bool
-	// hostCalls 按顺序在 handle 内调用能力宿主函数，并把返回值 i64 写到
-	// StatusPtr 供测试读取（#424）。
-	hostCalls []hostCallSpec
 	// logRequest 为 true 时把 handle 收到的请求 JSON 作为日志输出，用于断言
 	// event/command/timer/proactive 请求内容。
 	logRequest bool

@@ -61,9 +61,9 @@ type leaseObject struct {
 
 type leaseSpec struct {
 	HolderIdentity       string `json:"holderIdentity,omitempty"`
-	LeaseDurationSeconds int32  `json:"leaseDurationSeconds,omitempty"`
 	AcquireTime          string `json:"acquireTime,omitempty"`
 	RenewTime            string `json:"renewTime,omitempty"`
+	LeaseDurationSeconds int32  `json:"leaseDurationSeconds,omitempty"`
 	LeaseTransitions     int32  `json:"leaseTransitions,omitempty"`
 }
 

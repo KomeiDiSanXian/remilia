@@ -169,29 +169,29 @@ type JobRef struct {
 
 // JobState 是任务状态快照（读/写端点共用；#431 追加持久化/调度字段）。
 type JobState struct {
+	Next         time.Time     `json:"next,omitzero"`
+	LastStart    time.Time     `json:"last_start,omitzero"`
+	LastEnd      time.Time     `json:"last_end,omitzero"`
 	Name         string        `json:"name"`
 	Kind         string        `json:"kind,omitempty"`
 	Schedule     string        `json:"schedule,omitempty"`
 	Timezone     string        `json:"timezone,omitempty"`
-	Jitter       time.Duration `json:"jitter,omitempty"`
-	Singleton    bool          `json:"singleton,omitempty"`
 	MissedPolicy string        `json:"missed_policy,omitempty"`
-	MaxBackfill  int           `json:"max_backfill,omitempty"`
 	State        string        `json:"state,omitempty"`
-	Next         time.Time     `json:"next,omitzero"`
-	Running      bool          `json:"running"`
-	Removed      bool          `json:"removed"`
-	Canceled     bool          `json:"canceled"`
+	LastError    string        `json:"last_error,omitempty"`
+	Jitter       time.Duration `json:"jitter,omitempty"`
+	MaxBackfill  int           `json:"max_backfill,omitempty"`
 	Attempts     int           `json:"attempts,omitempty"`
 	Runs         int64         `json:"runs"`
 	Failures     int64         `json:"failures"`
 	Skips        int64         `json:"skips,omitempty"`
+	LastDuration time.Duration `json:"last_duration,omitempty"`
+	Singleton    bool          `json:"singleton,omitempty"`
+	Running      bool          `json:"running"`
+	Removed      bool          `json:"removed"`
+	Canceled     bool          `json:"canceled"`
 	HasRun       bool          `json:"has_run,omitempty"`
 	LastSuccess  bool          `json:"last_success,omitempty"`
-	LastStart    time.Time     `json:"last_start,omitzero"`
-	LastEnd      time.Time     `json:"last_end,omitzero"`
-	LastDuration time.Duration `json:"last_duration,omitempty"`
-	LastError    string        `json:"last_error,omitempty"`
 }
 
 // JobRecord 是统一的执行历史记录（scheduler/job 两种来源字段归一化）。

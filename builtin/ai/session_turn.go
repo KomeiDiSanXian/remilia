@@ -14,10 +14,10 @@ import (
 
 type chatTurnOptions struct {
 	prompt       string
+	userEntryID  string
 	parts        []coreai.ContentPart
 	appendUser   bool
 	skipLastUser bool
-	userEntryID  string
 	prepareRetry bool
 }
 

@@ -249,8 +249,8 @@ func TestContextBoolFlagReflectsFinalFlagOccurrence539(t *testing.T) {
 	e := New()
 	type seen struct {
 		flag  string
-		bare  bool
 		value string
+		bare  bool
 		ok    bool
 	}
 	var got []seen

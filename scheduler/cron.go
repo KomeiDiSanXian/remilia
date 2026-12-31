@@ -45,19 +45,19 @@ type CronOptions struct {
 //   - 秋季回拨造成的重复本地时间（fold）会在两个绝对时刻各触发一次。
 //     这是按绝对时间线枚举的确定性结果，跨平台由内嵌 IANA 时区库保证一致。
 type Cron struct {
+	loc        *time.Location
 	expr       string
-	hasSeconds bool
 	second     uint64
 	minute     uint64
 	hour       uint64
 	dom        uint64
 	month      uint64
 	dow        uint64
-	domStar    bool
-	dowStar    bool
-	loc        *time.Location
 	jitter     time.Duration
 	jitterSeed uint64
+	hasSeconds bool
+	domStar    bool
+	dowStar    bool
 }
 
 type cronField struct {

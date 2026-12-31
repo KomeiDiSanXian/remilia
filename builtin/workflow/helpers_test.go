@@ -269,15 +269,15 @@ type testHarness struct {
 }
 
 type harnessOptions struct {
+	start            time.Time
+	store            state.Store
 	config           map[string]any
 	clock            *clock.Virtual
-	offline          bool
 	authorizer       *stubAuthorizer
-	start            time.Time
-	omitHTTPClient   bool
-	store            state.Store
-	durableScheduler bool
 	extraFactories   []plugin.Factory
+	offline          bool
+	omitHTTPClient   bool
+	durableScheduler bool
 }
 
 func newHarness(t *testing.T, opts harnessOptions) *testHarness {

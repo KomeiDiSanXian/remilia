@@ -147,69 +147,67 @@ type RunRecord struct {
 
 // JobStatus 是任务状态快照。
 type JobStatus struct {
+	Next         time.Time     `json:"next"`
+	LastStart    time.Time     `json:"last_start"`
+	LastEnd      time.Time     `json:"last_end"`
 	Name         string        `json:"name"`
 	Kind         string        `json:"kind"` // every / after / cron
 	Schedule     string        `json:"schedule,omitempty"`
 	Timezone     string        `json:"timezone,omitempty"`
-	Jitter       time.Duration `json:"jitter,omitempty"`
-	Singleton    bool          `json:"singleton,omitempty"`
 	MissedPolicy MissedPolicy  `json:"missed_policy,omitempty"`
+	LastError    string        `json:"last_error,omitempty"`
+	Jitter       time.Duration `json:"jitter,omitempty"`
 	Interval     time.Duration `json:"interval,omitempty"`
-	Next         time.Time     `json:"next"`
+	LastDuration time.Duration `json:"last_duration"`
+	Runs         int64         `json:"runs"`
+	Failures     int64         `json:"failures"`
+	Skips        int64         `json:"skips"`
+	Singleton    bool          `json:"singleton,omitempty"`
 	Running      bool          `json:"running"`
 	Removed      bool          `json:"removed"`
 	Canceled     bool          `json:"canceled"`
 	HasRun       bool          `json:"has_run"`
 	LastSuccess  bool          `json:"last_success"`
-	LastStart    time.Time     `json:"last_start"`
-	LastEnd      time.Time     `json:"last_end"`
-	LastDuration time.Duration `json:"last_duration"`
-	LastError    string        `json:"last_error,omitempty"`
-	Runs         int64         `json:"runs"`
-	Failures     int64         `json:"failures"`
-	Skips        int64         `json:"skips"`
 }
 
 type job struct {
-	name         string
-	interval     time.Duration
-	schedule     *Cron
-	scheduleExpr string
 	next         time.Time
+	lastStart    time.Time
+	lastEnd      time.Time
+	schedule     *Cron
 	fn           func(context.Context) error
+	name         string
+	scheduleExpr string
+	missedPolicy MissedPolicy
+	lastError    string
+	persistedRaw []byte
+	// pending 保存已规划但尚未成功提交的触发点（#704）。部分 backfill 中止后
+	// 仅重试这些触发点，保留 #688 的选择结果并避免重跑已提交触发点。
+	pending      []time.Time
+	history      []RunRecord
+	interval     time.Duration
+	removedSeq   uint64
+	maxBackfill  int
+	runs         int64
+	failures     int64
+	skips        int64
+	lastDuration time.Duration
 	once         bool
 	running      bool
 	removed      bool
 	canceled     bool
 	skipMarked   bool
-	removedSeq   uint64
-
 	orphan       bool
-	persistedRaw []byte
 	// reactivated 表示该任务以终态（canceled/removed）持久记录重新注册，
 	// 本地已激活但尚未把 active 记录写回共享状态（非 owner 预准备阶段）。
 	reactivated  bool
 	singleton    bool
-	missedPolicy MissedPolicy
-	maxBackfill  int
 	recoveredDue bool
-	// pending 保存已规划但尚未成功提交的触发点（#704）。部分 backfill 中止后
-	// 仅重试这些触发点，保留 #688 的选择结果并避免重跑已提交触发点。
-	pending []time.Time
 	// finalizePending 表示所有触发点均已提交，仅剩推进/移除持久化未完成（#704）。
 	// 重试时只执行 finalize，不再重跑 handler。
 	finalizePending bool
-
-	runs         int64
-	failures     int64
-	skips        int64
-	hasRun       bool
-	lastSuccess  bool
-	lastStart    time.Time
-	lastEnd      time.Time
-	lastDuration time.Duration
-	lastError    string
-	history      []RunRecord
+	hasRun          bool
+	lastSuccess     bool
 }
 
 // Scheduler 是单进程定时器。
@@ -1391,17 +1389,17 @@ func (s *Scheduler) recordOccurrence(j *job, start, occurrence time.Time, runErr
 type jobRunSnapshot struct {
 	lastStart       time.Time
 	lastEnd         time.Time
-	lastDuration    time.Duration
-	hasRun          bool
-	lastSuccess     bool
+	next            time.Time
 	lastError       string
+	history         []RunRecord
+	pending         []time.Time
+	lastDuration    time.Duration
 	runs            int64
 	failures        int64
-	history         []RunRecord
-	next            time.Time
-	removed         bool
 	removedSeq      uint64
-	pending         []time.Time
+	hasRun          bool
+	lastSuccess     bool
+	removed         bool
 	finalizePending bool
 }
 

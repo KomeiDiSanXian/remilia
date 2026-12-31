@@ -65,39 +65,38 @@ type ConfigCondition struct {
 //	    {Key: "cert", Type: plugin.ConfigTypeFilePath, RequiredIf: &plugin.ConfigCondition{Key: "mode", Value: "safe"}},
 //	}
 type ConfigField struct {
+	// Default 是缺省值；仅在 Key 缺失（或为 null）时填入。Required 与 Default 互斥。
+	Default any `yaml:"default,omitempty" json:"default,omitempty"`
+	// Min 是闭区间下界（#425）：数值型为数值下界；字符串为 rune 长度；string_list 为元素个数。
+	Min *float64 `yaml:"min,omitempty" json:"min,omitempty"`
+	// Max 是闭区间上界（#425）；语义同 Min。
+	Max *float64 `yaml:"max,omitempty" json:"max,omitempty"`
+	// RequiredIf 表示条件必填（#425）：条件满足时该键必须显式配置（或由 Default 提供）。
+	RequiredIf *ConfigCondition `yaml:"required_if,omitempty" json:"required_if,omitempty"`
+	// When 表示条件校验（#425）：条件不满足时跳过 enum/pattern/min/max 校验（类型与转换仍执行）。
+	When *ConfigCondition `yaml:"when,omitempty" json:"when,omitempty"`
+	re   *regexp.Regexp
 	// Key 是配置键名（必填）。
 	Key string `yaml:"key" json:"key"`
 	// Type 是期望类型，取值见 ConfigType* 常量；空串等价于 ConfigTypeAny。
 	// 为便于从 v1 迁移，也接受 "[]string"、"float64"、"map" 写法。
 	Type string `yaml:"type,omitempty" json:"type,omitempty"`
-	// Required 表示该键必须由用户显式配置。
-	Required bool `yaml:"required,omitempty" json:"required,omitempty"`
-	// Default 是缺省值；仅在 Key 缺失（或为 null）时填入。Required 与 Default 互斥。
-	Default any `yaml:"default,omitempty" json:"default,omitempty"`
 	// Description 是面向用户的说明（不参与校验）。
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	// Enum 限制允许取值（#425）；适用于 string/secret/file_path/int/float/bool。
-	Enum []string `yaml:"enum,omitempty" json:"enum,omitempty"`
 	// Pattern 是 string/secret/file_path（以及 string_list 每个元素）必须匹配的 Go RE2 正则（#425）。
 	Pattern string `yaml:"pattern,omitempty" json:"pattern,omitempty"`
 	// Regex 是 Pattern 的别名（YAML/JSON 兼容字段）；两者不能同时设置。
 	Regex string `yaml:"regex,omitempty" json:"regex,omitempty"`
-	// Min 是闭区间下界（#425）：数值型为数值下界；字符串为 rune 长度；string_list 为元素个数。
-	Min *float64 `yaml:"min,omitempty" json:"min,omitempty"`
-	// Max 是闭区间上界（#425）；语义同 Min。
-	Max *float64 `yaml:"max,omitempty" json:"max,omitempty"`
+	typ   string
+	// Enum 限制允许取值（#425）；适用于 string/secret/file_path/int/float/bool。
+	Enum []string `yaml:"enum,omitempty" json:"enum,omitempty"`
+	// Required 表示该键必须由用户显式配置。
+	Required bool `yaml:"required,omitempty" json:"required,omitempty"`
 	// Secret 标记该字段值为敏感值（#425）：校验错误、诊断日志与审计不会回显原值。
 	Secret bool `yaml:"secret,omitempty" json:"secret,omitempty"`
 	// MustExist 仅用于 file_path：为 true 时校验路径存在且是普通文件（#425）。
 	MustExist bool `yaml:"must_exist,omitempty" json:"must_exist,omitempty"`
-	// RequiredIf 表示条件必填（#425）：条件满足时该键必须显式配置（或由 Default 提供）。
-	RequiredIf *ConfigCondition `yaml:"required_if,omitempty" json:"required_if,omitempty"`
-	// When 表示条件校验（#425）：条件不满足时跳过 enum/pattern/min/max 校验（类型与转换仍执行）。
-	When *ConfigCondition `yaml:"when,omitempty" json:"when,omitempty"`
-
-	secret bool // 归一化后是否按 secret 处理（Type=secret 或 Secret=true）
-	typ    string
-	re     *regexp.Regexp
+	secret    bool // 归一化后是否按 secret 处理（Type=secret 或 Secret=true）
 }
 
 // Number 返回 float64 指针，便于在 ConfigField 中书写 Min/Max 边界。

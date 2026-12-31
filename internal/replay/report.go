@@ -54,11 +54,11 @@ type Report struct {
 
 // Determinism 描述确定性回放模式（#441）。
 type Determinism struct {
-	Enabled      bool      `json:"enabled"`
-	Seed         string    `json:"seed,omitempty"`
-	VirtualClock bool      `json:"virtual_clock,omitempty"`
 	VirtualStart time.Time `json:"virtual_start,omitzero"`
 	VirtualEnd   time.Time `json:"virtual_end,omitzero"`
+	Seed         string    `json:"seed,omitempty"`
+	Enabled      bool      `json:"enabled"`
+	VirtualClock bool      `json:"virtual_clock,omitempty"`
 	Normalized   bool      `json:"normalized,omitempty"`
 }
 

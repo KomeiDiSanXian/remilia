@@ -326,10 +326,10 @@ func TestStateHostCrossAccountAndPluginIsolation(t *testing.T) {
 
 type blockingPutStore struct {
 	state.Store
-	mu       sync.Mutex
-	used     bool
 	started  chan struct{}
 	release  chan struct{}
+	mu       sync.Mutex
+	used     bool
 	deadline bool
 }
 

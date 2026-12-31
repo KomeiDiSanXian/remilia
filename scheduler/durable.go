@@ -121,20 +121,20 @@ const (
 
 type durableState struct {
 	store            state.Store
-	namespace        string
 	ownership        Ownership
+	onError          func(error)
+	namespace        string
 	missedPolicy     MissedPolicy
-	missedPolicySet  bool
-	maxBackfill      int
 	cronDefaults     CronOptions
+	maxBackfill      int
 	historyRetention time.Duration
 	maxJobs          int
 	claimRetention   time.Duration
-	onError          func(error)
+	ops              int
+	missedPolicySet  bool
 	loaded           bool
 	lastOwned        bool
 	ownershipInit    bool
-	ops              int
 }
 
 func newDurableState() *durableState {
@@ -270,40 +270,40 @@ func (s *Scheduler) effectiveMissedPolicy() (MissedPolicy, bool) {
 }
 
 type persistedSchedulerJob struct {
-	SchemaVersion int           `json:"schema_version"`
-	Name          string        `json:"name"`
-	Kind          string        `json:"kind"`
-	Schedule      string        `json:"schedule,omitempty"`
-	Timezone      string        `json:"timezone,omitempty"`
-	Jitter        time.Duration `json:"jitter,omitempty"`
-	JitterSeed    uint64        `json:"jitter_seed,omitempty"`
-	Interval      time.Duration `json:"interval,omitempty"`
-	Singleton     bool          `json:"singleton,omitempty"`
-	MissedPolicy  MissedPolicy  `json:"missed_policy,omitempty"`
-	MaxBackfill   int           `json:"max_backfill,omitempty"`
-	Next          time.Time     `json:"next,omitzero"`
-	Removed       bool          `json:"removed,omitempty"`
-	Canceled      bool          `json:"canceled,omitempty"`
-	HasRun        bool          `json:"has_run,omitempty"`
-	LastSuccess   bool          `json:"last_success,omitempty"`
-	LastStart     time.Time     `json:"last_start,omitzero"`
-	LastEnd       time.Time     `json:"last_end,omitzero"`
-	LastDuration  time.Duration `json:"last_duration,omitempty"`
-	LastError     string        `json:"last_error,omitempty"`
-	Runs          int64         `json:"runs,omitempty"`
-	Failures      int64         `json:"failures,omitempty"`
-	Skips         int64         `json:"skips,omitempty"`
-	History       []RunRecord   `json:"history,omitempty"`
+	Next         time.Time      `json:"next,omitzero"`
+	LastStart    time.Time      `json:"last_start,omitzero"`
+	LastEnd      time.Time      `json:"last_end,omitzero"`
+	UpdatedAt    time.Time      `json:"updated_at,omitzero"`
+	Extra        map[string]any `json:"extra,omitempty"`
+	Name         string         `json:"name"`
+	Kind         string         `json:"kind"`
+	Schedule     string         `json:"schedule,omitempty"`
+	Timezone     string         `json:"timezone,omitempty"`
+	MissedPolicy MissedPolicy   `json:"missed_policy,omitempty"`
+	LastError    string         `json:"last_error,omitempty"`
+	Owner        string         `json:"owner,omitempty"`
+	History      []RunRecord    `json:"history,omitempty"`
 	// PendingOccurrences/FinalizePending 记录部分 backfill / finalize 中止后的
 	// 未完成进度（#704）：仅追加可选字段，旧读取方忽略未知字段。
-	PendingOccurrences []time.Time    `json:"pending_occurrences,omitempty"`
-	FinalizePending    bool           `json:"finalize_pending,omitempty"`
-	Owner              string         `json:"owner,omitempty"`
-	Epoch              uint64         `json:"epoch,omitempty"`
-	UpdatedAt          time.Time      `json:"updated_at,omitzero"`
-	MissedTotal        int64          `json:"missed_total,omitempty"`
-	LeaderSkips        int64          `json:"leader_skips,omitempty"`
-	Extra              map[string]any `json:"extra,omitempty"`
+	PendingOccurrences []time.Time   `json:"pending_occurrences,omitempty"`
+	SchemaVersion      int           `json:"schema_version"`
+	Jitter             time.Duration `json:"jitter,omitempty"`
+	JitterSeed         uint64        `json:"jitter_seed,omitempty"`
+	Interval           time.Duration `json:"interval,omitempty"`
+	MaxBackfill        int           `json:"max_backfill,omitempty"`
+	LastDuration       time.Duration `json:"last_duration,omitempty"`
+	Runs               int64         `json:"runs,omitempty"`
+	Failures           int64         `json:"failures,omitempty"`
+	Skips              int64         `json:"skips,omitempty"`
+	Epoch              uint64        `json:"epoch,omitempty"`
+	MissedTotal        int64         `json:"missed_total,omitempty"`
+	LeaderSkips        int64         `json:"leader_skips,omitempty"`
+	Singleton          bool          `json:"singleton,omitempty"`
+	Removed            bool          `json:"removed,omitempty"`
+	Canceled           bool          `json:"canceled,omitempty"`
+	HasRun             bool          `json:"has_run,omitempty"`
+	LastSuccess        bool          `json:"last_success,omitempty"`
+	FinalizePending    bool          `json:"finalize_pending,omitempty"`
 }
 
 type claimRecord struct {

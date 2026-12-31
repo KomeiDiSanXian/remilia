@@ -12,12 +12,12 @@ import (
 
 // InspectInfo 是 SQLite 状态库的只读健康快照。
 type InspectInfo struct {
-	Exists      bool     `json:"exists"`
-	IntegrityOK bool     `json:"integrity_ok"`
 	Integrity   []string `json:"integrity,omitempty"`
 	Rows        int64    `json:"rows"`
 	LiveRows    int64    `json:"live_rows"`
 	Namespaces  int64    `json:"namespaces"`
+	Exists      bool     `json:"exists"`
+	IntegrityOK bool     `json:"integrity_ok"`
 	SchemaOK    bool     `json:"schema_ok"`
 }
 

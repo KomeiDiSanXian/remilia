@@ -34,17 +34,17 @@ func waitAIMCPCondition(t *testing.T, what string, condition func() bool) {
 }
 
 type fakeBuiltinMCPServer struct {
-	mu             sync.Mutex
-	tools          []string
-	failList       bool
-	session        string
-	initCount      int
-	listCount      int
-	callCount      int
-	invalidateNext bool
 	watchReady     chan struct{}
 	triggerNotify  chan struct{}
 	watchEnded     chan struct{}
+	session        string
+	tools          []string
+	initCount      int
+	listCount      int
+	callCount      int
+	mu             sync.Mutex
+	failList       bool
+	invalidateNext bool
 }
 
 func newFakeBuiltinMCPServer(tools ...string) *fakeBuiltinMCPServer {

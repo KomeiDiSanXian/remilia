@@ -156,16 +156,16 @@ type SecretProviderCheck struct {
 
 // SecretEncryptionCheck 是信封加密就绪状态。
 type SecretEncryptionCheck struct {
-	Enabled              bool
 	ActiveKeyID          string
+	Error                string
 	KeyIDs               []string
+	Enabled              bool
 	EncryptState         bool
 	EncryptAudit         bool
 	EncryptBackups       bool
 	AllowLegacyPlaintext bool
 	Ready                bool
 	Pending              bool
-	Error                string
 }
 
 // Config 是 doctor 需要的配置快照。

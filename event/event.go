@@ -124,15 +124,15 @@ type User struct {
 
 // Caps 是事件携带的显式能力，替代 v1 的接口断言。
 type Caps struct {
+	Mentions []User `json:"mentions,omitempty"`
 	// MentionAware 为 true 时，Mentions/DirectedAtBot 是权威结果；
 	// 为 false 表示平台无法感知 @（v1 OnMentionedBot 的宽松语义）。
-	MentionAware  bool   `json:"mention_aware,omitempty"`
-	Edited        bool   `json:"edited,omitempty"`
-	DirectedAtBot bool   `json:"directed_at_bot,omitempty"`
-	Mentions      []User `json:"mentions,omitempty"`
-	CanEdit       bool   `json:"can_edit,omitempty"`
-	CanDelete     bool   `json:"can_delete,omitempty"`
-	CanReact      bool   `json:"can_react,omitempty"`
+	MentionAware  bool `json:"mention_aware,omitempty"`
+	Edited        bool `json:"edited,omitempty"`
+	DirectedAtBot bool `json:"directed_at_bot,omitempty"`
+	CanEdit       bool `json:"can_edit,omitempty"`
+	CanDelete     bool `json:"can_delete,omitempty"`
+	CanReact      bool `json:"can_react,omitempty"`
 }
 
 // Refs 是平台扩展的版本化入口；键名由平台适配器声明。

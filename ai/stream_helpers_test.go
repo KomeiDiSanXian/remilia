@@ -40,12 +40,12 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 
 // trackingBody 是一个可观测 Close 次数且可阻塞 Read 的响应体。
 type trackingBody struct {
-	data      []byte
-	pos       int
 	blockCh   <-chan struct{}
 	ctxDone   <-chan struct{}
-	closed    atomic.Bool
 	closeSeen chan struct{}
+	data      []byte
+	pos       int
+	closed    atomic.Bool
 	closeOnce atomic.Int32
 }
 

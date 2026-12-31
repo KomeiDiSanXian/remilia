@@ -131,14 +131,14 @@ type storageAccountReport struct {
 }
 
 type storageReport struct {
-	Schema      int                       `json:"schema"`
-	Repair      bool                      `json:"repair"`
+	PluginScope *pluginScopeStorageReport `json:"plugin_scope,omitempty"`
 	Status      string                    `json:"status"`
-	Healthy     bool                      `json:"healthy"`
+	Accounts    []storageAccountReport    `json:"accounts"`
+	Schema      int                       `json:"schema"`
 	Warnings    int                       `json:"warnings"`
 	Errors      int                       `json:"errors"`
-	Accounts    []storageAccountReport    `json:"accounts"`
-	PluginScope *pluginScopeStorageReport `json:"plugin_scope,omitempty"`
+	Repair      bool                      `json:"repair"`
+	Healthy     bool                      `json:"healthy"`
 }
 
 func parseStorageOptions(args []string, stderr io.Writer) (storageOptions, error) {

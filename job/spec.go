@@ -130,27 +130,27 @@ type Record struct {
 
 // Status 是作业状态快照。
 type Status struct {
+	LastStart    time.Time     `json:"last_start"`
+	LastEnd      time.Time     `json:"last_end"`
+	Next         time.Time     `json:"next"`
 	ID           string        `json:"id"`
 	Schedule     string        `json:"schedule,omitempty"`
 	Timezone     string        `json:"timezone,omitempty"`
-	Jitter       time.Duration `json:"jitter,omitempty"`
-	Singleton    bool          `json:"singleton,omitempty"`
 	MissedPolicy MissedPolicy  `json:"missed_policy,omitempty"`
-	MaxBackfill  int           `json:"max_backfill,omitempty"`
-	Chain        []string      `json:"chain,omitempty"`
 	State        State         `json:"state"`
-	Running      bool          `json:"running"`
+	LastError    string        `json:"last_error,omitempty"`
+	Chain        []string      `json:"chain,omitempty"`
+	Jitter       time.Duration `json:"jitter,omitempty"`
+	MaxBackfill  int           `json:"max_backfill,omitempty"`
 	Attempts     int           `json:"attempts"`
 	Runs         int64         `json:"runs"`
 	Failures     int64         `json:"failures"`
 	Skips        int64         `json:"skips"`
+	LastDuration time.Duration `json:"last_duration"`
+	Singleton    bool          `json:"singleton,omitempty"`
+	Running      bool          `json:"running"`
 	HasRun       bool          `json:"has_run"`
 	LastSuccess  bool          `json:"last_success"`
-	LastStart    time.Time     `json:"last_start"`
-	LastEnd      time.Time     `json:"last_end"`
-	LastDuration time.Duration `json:"last_duration"`
-	LastError    string        `json:"last_error,omitempty"`
-	Next         time.Time     `json:"next"`
 }
 
 // CronScheduler 是 Manager 需要的调度器能力，*scheduler.Scheduler 满足该接口。

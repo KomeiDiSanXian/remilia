@@ -307,19 +307,19 @@ func configTypeForGo(typ reflect.Type, tag typedConfigTag) (string, error) {
 }
 
 type typedConfigTag struct {
-	required     bool
-	secret       bool
-	filePath     bool
-	mustExist    bool
-	description  string
-	defaultSet   bool
-	defaultValue string
-	enum         []string
-	pattern      string
 	min          *float64
 	max          *float64
 	requiredIf   *ConfigCondition
 	when         *ConfigCondition
+	description  string
+	defaultValue string
+	pattern      string
+	enum         []string
+	required     bool
+	secret       bool
+	filePath     bool
+	mustExist    bool
+	defaultSet   bool
 }
 
 func parseTypedConfigTag(raw string) (typedConfigTag, error) {

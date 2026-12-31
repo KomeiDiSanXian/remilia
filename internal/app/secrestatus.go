@@ -36,16 +36,16 @@ type SecretProviderStatus struct {
 
 // EncryptionStatus 是信封加密配置/密钥就绪状态（不含密钥材料）。
 type EncryptionStatus struct {
-	Enabled              bool     `json:"enabled"`
 	ActiveKeyID          string   `json:"active_key_id,omitempty"`
+	Error                string   `json:"error,omitempty"`
 	KeyIDs               []string `json:"key_ids,omitempty"`
+	Enabled              bool     `json:"enabled"`
 	EncryptState         bool     `json:"encrypt_state"`
 	EncryptAudit         bool     `json:"encrypt_audit"`
 	EncryptBackups       bool     `json:"encrypt_backups"`
 	AllowLegacyPlaintext bool     `json:"allow_legacy_plaintext"`
 	Ready                bool     `json:"ready"`
 	Pending              bool     `json:"pending,omitempty"`
-	Error                string   `json:"error,omitempty"`
 }
 
 // SecretStatusReport 是 doctor 使用的密钥/加密诊断投影。

@@ -14,21 +14,21 @@ import (
 
 // Info 是 filestore 目录的只读健康快照。
 type Info struct {
-	Exists         bool     `json:"exists"`
+	JournalPhase   string   `json:"journal_phase,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
 	SnapshotFiles  int      `json:"snapshot_files"`
 	Namespaces     int      `json:"namespaces"`
 	Entries        int      `json:"entries"`
 	ExpiredEntries int      `json:"expired_entries"`
 	CorruptFiles   int      `json:"corrupt_files"`
-	JournalPresent bool     `json:"journal_present"`
-	JournalValid   bool     `json:"journal_valid"`
-	JournalPhase   string   `json:"journal_phase,omitempty"`
 	StageDirs      int      `json:"stage_dirs"`
 	OldDirs        int      `json:"old_dirs"`
 	TempFiles      int      `json:"temp_files"`
 	JournalTemps   int      `json:"journal_temps"`
+	Exists         bool     `json:"exists"`
+	JournalPresent bool     `json:"journal_present"`
+	JournalValid   bool     `json:"journal_valid"`
 	NeedsRepair    bool     `json:"needs_repair"`
-	Warnings       []string `json:"warnings,omitempty"`
 }
 
 // RepairResult 是 filestore 修复前后的快照与执行动作。

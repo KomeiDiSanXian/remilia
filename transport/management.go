@@ -202,8 +202,8 @@ type GroupJoinRequest struct {
 // GroupJoinDecision 是群入群申请审批参数。
 type GroupJoinDecision struct {
 	RequestID      string
-	Approve        bool
 	RejectReason   string
+	Approve        bool
 	AddToBlacklist bool
 }
 
@@ -655,14 +655,14 @@ type RoleManager interface {
 
 // GuildMember 是频道成员（QQ 官方频道 Member）。
 type GuildMember struct {
+	JoinedAt    time.Time
 	UserID      string
 	DisplayName string
 	Nick        string
 	AvatarURL   string
 	UnionID     string
-	IsBot       bool
 	Roles       []string
-	JoinedAt    time.Time
+	IsBot       bool
 	Deaf        bool
 	Mute        bool
 	Pending     bool

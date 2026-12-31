@@ -36,8 +36,8 @@ const defaultServiceName = "remilia"
 
 // Config 是 tracing 配置。
 type Config struct {
-	// Enabled 为 false 时不创建 exporter，helper 全部退化为 no-op。
-	Enabled bool
+	// Headers 是附加到 OTLP 请求的认证/租户头。
+	Headers map[string]string
 	// Endpoint 是 OTLP/HTTP 端点，例如 http://127.0.0.1:4318 或
 	// https://otlp.example.com/otlp。缺少 scheme 时按 Insecure 补全。
 	Endpoint string
@@ -46,10 +46,10 @@ type Config struct {
 	// SampleRatio 是根 span 的采样比例（0..1）；<=0 表示不采样，>=1 表示全采样。
 	// 子 span 跟随父 span 的采样决定（ParentBased）。
 	SampleRatio float64
+	// Enabled 为 false 时不创建 exporter，helper 全部退化为 no-op。
+	Enabled bool
 	// Insecure 为 true 时使用明文 HTTP。
 	Insecure bool
-	// Headers 是附加到 OTLP 请求的认证/租户头。
-	Headers map[string]string
 }
 
 // Shutdown 关闭 exporter 并 flush 缓冲的 span；可安全重复调用。

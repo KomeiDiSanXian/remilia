@@ -323,8 +323,8 @@ func (s *Server) pluginHealthReadyError() error {
 }
 
 type pluginRouteResult struct {
-	panicked bool
 	panicVal any
+	panicked bool
 	overflow bool
 }
 

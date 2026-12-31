@@ -312,10 +312,10 @@ func New(opts Options) (*Manager, error) {
 }
 
 type serviceCassette struct {
-	loaded      bool
-	entries     []Entry
 	index       map[string][]int
 	cursors     map[string]int
+	entries     []Entry
+	loaded      bool
 	dirty       bool
 	fileMissing bool
 }

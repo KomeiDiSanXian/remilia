@@ -15,21 +15,21 @@ import (
 )
 
 type typedTestConfig struct {
+	Any         any           `yaml:"anything"`
+	Maybe       *int          `yaml:"maybe"`
 	Mode        string        `yaml:"mode" plugin:"required;enum=fast,safe;description=运行模式"`
-	Timeout     time.Duration `yaml:"timeout" plugin:"default=10s"`
-	Retries     int           `yaml:"retries" plugin:"default=3;min=1;max=5"`
-	Limit       int64         `yaml:"limit" plugin:"default=100"`
-	Unsigned    uint16        `yaml:"unsigned" plugin:"default=7"`
-	Ratio       float64       `yaml:"ratio" plugin:"default=0.5;min=0;max=1"`
-	EnabledFlag bool          `yaml:"enabled_flag" plugin:"default=true"`
-	Tags        []string      `yaml:"tags" plugin:"default=a,b;min=1;max=4"`
 	APIKey      string        `yaml:"api_key" plugin:"secret;pattern=^tok-"`
 	Cert        string        `yaml:"cert" plugin:"file_path;required_if=mode:equals:safe"`
 	Webhook     string        `yaml:"webhook" plugin:"when=mode:not_equals:fast;pattern=^https://"`
-	Maybe       *int          `yaml:"maybe"`
 	Ignored     string        `yaml:"ignored" plugin:"-"`
-	Any         any           `yaml:"anything"`
+	Tags        []string      `yaml:"tags" plugin:"default=a,b;min=1;max=4"`
+	Timeout     time.Duration `yaml:"timeout" plugin:"default=10s"`
+	Retries     int           `yaml:"retries" plugin:"default=3;min=1;max=5"`
+	Limit       int64         `yaml:"limit" plugin:"default=100"`
+	Ratio       float64       `yaml:"ratio" plugin:"default=0.5;min=0;max=1"`
 	MaxTokens   int           `yaml:"max_tokens"`
+	Unsigned    uint16        `yaml:"unsigned" plugin:"default=7"`
+	EnabledFlag bool          `yaml:"enabled_flag" plugin:"default=true"`
 }
 
 func TestSchemaForDerivesFields793(t *testing.T) {

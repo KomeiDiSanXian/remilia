@@ -197,16 +197,16 @@ func openRedisAdmin(ctx context.Context, ref identity.AccountRef, redisURL, addr
 type egressOptions struct {
 	Dir          string
 	Subscription string
-	List         bool
 	Requeue      string
-	Prune        bool
-	Stats        bool
+	MaxAge       string
+	ArchiveDir   string
 	Limit        int
 	MaxBytes     int64
 	MaxRecords   int
-	MaxAge       string
-	ArchiveDir   string
 	MaxArchives  int
+	List         bool
+	Prune        bool
+	Stats        bool
 	Disabled     bool
 }
 

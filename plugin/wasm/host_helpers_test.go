@@ -10,11 +10,11 @@ import (
 )
 
 type hostCallOutcome struct {
-	Status uint32
-	Raw    []byte
-	OK     bool
 	Result any
 	Error  *HostError
+	Raw    []byte
+	Status uint32
+	OK     bool
 }
 
 func manifestWithCapabilities(name string, scope plugin.Scope, capabilities ...plugin.Capability) plugin.Manifest {

@@ -13,12 +13,12 @@ import (
 )
 
 type pluginScopeMigrateResult struct {
-	Checked         bool
+	Checksum        string
 	SourceRecords   int
 	Written         int
+	Checked         bool
 	AlreadyMigrated bool
 	Verified        bool
-	Checksum        string
 }
 
 func buildPluginScopeMigrateSpec(cfg *app.Config, backend, rootDir, addr, username, password, prefix string) app.PluginScopeStoreSpec {

@@ -105,16 +105,16 @@ type ExternalPluginConfig struct {
 
 // ExternalPluginLimitsConfig 是外部 WASM 插件的 YAML 沙箱限制（#424）。
 type ExternalPluginLimitsConfig struct {
-	// MemoryLimitPages 是线性内存页上限（64 KiB/页）；0 使用默认 256。
-	MemoryLimitPages uint32 `yaml:"memory_limit_pages"`
 	// CallTimeout 是单次调用超时（如 5s）；空使用默认 5s。
 	CallTimeout string `yaml:"call_timeout"`
-	// ResponseSizeMax 是单次 handle 响应字节上限；0 使用默认 1 MiB。
-	ResponseSizeMax uint32 `yaml:"response_size_max"`
 	// MaxModuleBytes 是 .wasm 文件字节上限；0 使用默认 50 MiB。
 	MaxModuleBytes int64 `yaml:"max_module_bytes"`
 	// MaxConcurrency 是同一实例允许的最大并发调用数；0 使用默认 8。
 	MaxConcurrency int `yaml:"max_concurrency"`
+	// MemoryLimitPages 是线性内存页上限（64 KiB/页）；0 使用默认 256。
+	MemoryLimitPages uint32 `yaml:"memory_limit_pages"`
+	// ResponseSizeMax 是单次 handle 响应字节上限；0 使用默认 1 MiB。
+	ResponseSizeMax uint32 `yaml:"response_size_max"`
 }
 
 // ExternalPluginHTTPConfig 是外部 WASM 插件受控 HTTP 的策略（#424）。
@@ -172,14 +172,14 @@ type ObservabilityConfig struct {
 
 // TracingConfig 是 OpenTelemetry OTLP/HTTP tracing 配置。
 type TracingConfig struct {
-	Enabled     bool   `yaml:"enabled"`
-	Endpoint    string `yaml:"endpoint"`
-	ServiceName string `yaml:"service_name"`
 	// SampleRatio 是采样比例；nil 在启用时默认 1.0，必须为有限且位于 [0,1]
 	// 的值，NaN/±Inf 无论 tracing 是否启用都会被校验拒绝（#681）。
 	SampleRatio *float64          `yaml:"sample_ratio"`
-	Insecure    bool              `yaml:"insecure"`
 	Headers     map[string]string `yaml:"headers"`
+	Endpoint    string            `yaml:"endpoint"`
+	ServiceName string            `yaml:"service_name"`
+	Enabled     bool              `yaml:"enabled"`
+	Insecure    bool              `yaml:"insecure"`
 }
 
 // PProfConfig 是 pprof 配置；默认关闭。
