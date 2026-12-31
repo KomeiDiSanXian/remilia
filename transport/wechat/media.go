@@ -301,7 +301,7 @@ func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaD
 	if filename == "" {
 		filename = payload.Filename
 	}
-	return transport.NewMediaDownloadResult(plain, mimeType, filename), nil
+	return transport.NewOwnedMediaDownloadResult(plain, mimeType, filename), nil
 }
 
 // decryptMediaStrict 是入站媒体接口使用的严格解密：密文必须按 AES 块对齐，

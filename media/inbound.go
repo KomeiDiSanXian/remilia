@@ -296,17 +296,25 @@ func (d *InboundDownloader) downloadMiss(
 	if result.Size > limit {
 		return Ref{}, 0, fmt.Errorf("%w: %w", ErrTooLarge, transport.ErrMediaTooLarge)
 	}
-	reader, err := result.Reader(ctx)
-	if err != nil {
-		return Ref{}, 0, err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(reader, limit+1))
-	closeErr := reader.Close()
-	if readErr != nil {
-		return Ref{}, 0, readErr
-	}
-	if closeErr != nil {
-		return Ref{}, 0, closeErr
+	// 有界缓冲结果直接复用 result.Data，避免 io.ReadAll 再复制一份完整媒体；
+	// Open 非 nil 时仍按接口约定优先走流式读取，Data 为 nil 时保持 Reader 报错语义（#897）。
+	var data []byte
+	if result.Open == nil && result.Data != nil {
+		data = result.Data
+	} else {
+		reader, err := result.Reader(ctx)
+		if err != nil {
+			return Ref{}, 0, err
+		}
+		var readErr, closeErr error
+		data, readErr = io.ReadAll(io.LimitReader(reader, limit+1))
+		closeErr = reader.Close()
+		if readErr != nil {
+			return Ref{}, 0, readErr
+		}
+		if closeErr != nil {
+			return Ref{}, 0, closeErr
+		}
 	}
 	if int64(len(data)) > limit {
 		return Ref{}, 0, fmt.Errorf("%w: %w", ErrTooLarge, transport.ErrMediaTooLarge)

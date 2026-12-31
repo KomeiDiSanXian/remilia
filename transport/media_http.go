@@ -7,6 +7,7 @@ package transport
 //   - 默认拒绝 HTTPS→HTTP 降级重定向，最多 5 次跳转；
 //   - 跨主机重定向时剥离 Authorization/Cookie 与调用方附加的自定义头；
 //   - 默认 HTTP 客户端与自定义 *http.Transport 的 TLS 最低版本为 1.2；
+//   - nil/默认 Transport 复用包级共享加固连接池，自定义 *http.Transport 逐次克隆隔离；
 //   - 响应体按 MaxBytes 有界读取，Content-Length 超限时提前拒绝；
 //   - 超时、取消、截断与策略错误都包装为 typed error；
 //   - 错误文本不包含原始 URL 与调用方声明的敏感字符串。
@@ -22,6 +23,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -218,20 +220,45 @@ func mediaHTTPClient(base *http.Client, initial *url.URL, headerNames []string) 
 	return &c
 }
 
-// hardenedMediaTransport 保留调用方自定义 Transport，同时确保 *http.Transport
-// 的最低 TLS 版本不低于 1.2 且不修改共享实例。
+var (
+	hardenedMediaDefaultOnce      sync.Once
+	hardenedMediaDefaultTransport http.RoundTripper
+)
+
+// hardenedMediaTransport 返回满足最低 TLS 1.2 的 Transport。
+//
+// 调用方未指定 Transport 或使用 http.DefaultTransport 时，复用包级共享的加固
+// 默认 Transport（连接池跨下载复用，#897）；自定义 *http.Transport 仍逐次克隆，
+// 确保不修改调用方配置且不同调用相互隔离。不按任意指针缓存自定义 Transport。
 func hardenedMediaTransport(rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
-		base, ok := http.DefaultTransport.(*http.Transport)
-		if !ok {
-			return http.DefaultTransport
-		}
-		rt = base
+		return sharedHardenedMediaTransport()
 	}
 	t, ok := rt.(*http.Transport)
 	if !ok {
 		return rt
 	}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && t == base {
+		return sharedHardenedMediaTransport()
+	}
+	return cloneHardenedMediaTransport(t)
+}
+
+// sharedHardenedMediaTransport 只初始化一次包级默认 Transport（#897）。
+func sharedHardenedMediaTransport() http.RoundTripper {
+	hardenedMediaDefaultOnce.Do(func() {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			hardenedMediaDefaultTransport = http.DefaultTransport
+			return
+		}
+		hardenedMediaDefaultTransport = cloneHardenedMediaTransport(base)
+	})
+	return hardenedMediaDefaultTransport
+}
+
+// cloneHardenedMediaTransport 克隆 *http.Transport 并确保 TLS 最低版本不低于 1.2。
+func cloneHardenedMediaTransport(t *http.Transport) *http.Transport {
 	cloned := t.Clone()
 	var tlsConfig *tls.Config
 	if cloned.TLSClientConfig == nil {

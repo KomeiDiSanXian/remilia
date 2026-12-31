@@ -80,7 +80,7 @@ func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaD
 	if filename == "" {
 		filename = payload.Filename
 	}
-	return transport.NewMediaDownloadResult(payload.Data, mimeType, filename), nil
+	return transport.NewOwnedMediaDownloadResult(payload.Data, mimeType, filename), nil
 }
 
 // classifyQQMediaError 把 token 获取或附件下载失败映射为 typed error，并脱敏

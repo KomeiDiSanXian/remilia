@@ -75,21 +75,33 @@ type MediaDownloadResult struct {
 }
 
 // NewMediaDownloadResult 根据解密后的字节构造结果，计算 sha256 并补默认 MIME。
+//
+// 本函数会克隆 data 以隔离调用方后续修改；当调用方需要避免额外拷贝时使用
+// NewOwnedMediaDownloadResult 转移缓冲所有权。
 func NewMediaDownloadResult(data []byte, mimeType, filename string) MediaDownloadResult {
-	cloned := bytes.Clone(data)
-	if cloned == nil {
-		cloned = []byte{}
+	return NewOwnedMediaDownloadResult(bytes.Clone(data), mimeType, filename)
+}
+
+// NewOwnedMediaDownloadResult 根据调用方转移所有权的字节构造结果，计算 sha256
+// 并补默认 MIME。
+//
+// 本函数不复制 data：调用方必须把 data 的所有权转移给返回值，调用后不得再修改
+// 或复用该切片；nil 会规范化为非 nil 的空切片以保持与 NewMediaDownloadResult
+// 一致的空值语义。适用于适配器从网络/解密得到的新分配缓冲，可避免重复拷贝（#897）。
+func NewOwnedMediaDownloadResult(data []byte, mimeType, filename string) MediaDownloadResult {
+	if data == nil {
+		data = []byte{}
 	}
-	if mimeType == "" && len(cloned) > 0 {
-		mimeType = http.DetectContentType(cloned)
+	if mimeType == "" && len(data) > 0 {
+		mimeType = http.DetectContentType(data)
 	}
-	sum := sha256.Sum256(cloned)
+	sum := sha256.Sum256(data)
 	return MediaDownloadResult{
 		Hash:     hex.EncodeToString(sum[:]),
 		MIME:     mimeType,
 		Filename: filename,
-		Size:     int64(len(cloned)),
-		Data:     cloned,
+		Size:     int64(len(data)),
+		Data:     data,
 	}
 }
 

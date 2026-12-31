@@ -91,7 +91,7 @@ func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaD
 	if filename == "" {
 		filename = payload.Filename
 	}
-	return transport.NewMediaDownloadResult(payload.Data, mimeType, filename), nil
+	return transport.NewOwnedMediaDownloadResult(payload.Data, mimeType, filename), nil
 }
 
 // mediaResolveError 把 getFile 失败归类为 typed error，并清除 token/媒体 URL。
