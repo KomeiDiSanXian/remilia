@@ -164,7 +164,8 @@ type Executor struct {
 	defaultHTTP *http.Client
 
 	claimsMu sync.Mutex
-	claims   map[string]time.Time
+	claims   map[string]eventClaim
+	claimSeq uint64
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -211,7 +212,7 @@ func NewExecutor(cfg ExecutorConfig) *Executor {
 		rate:        newRateTracker(DefaultLimits().MaxRateKeys),
 		dryRate:     newRateTracker(DefaultLimits().MaxRateKeys),
 		now:         cfg.Clock.Now,
-		claims:      make(map[string]time.Time),
+		claims:      make(map[string]eventClaim),
 		deadLimit:   DefaultLimits().DeadLetterLimit,
 		defaultHTTP: newDefaultWorkflowHTTPClient(),
 	}
@@ -242,7 +243,7 @@ func (x *Executor) Install(doc *Document) error {
 	x.plansMu.Lock()
 	x.plans = nil
 	x.plansMu.Unlock()
-	if x.DryRun() {
+	if x.dryRunFor(doc.compiled) {
 		x.storeSwitch.Set(x.preview)
 	} else {
 		x.storeSwitch.Set(x.cfg.Store)
@@ -278,10 +279,15 @@ func (x *Executor) DryRun() bool {
 	if x == nil {
 		return true
 	}
-	if x.cfg.Offline {
+	return x.dryRunFor(x.doc.Load())
+}
+
+// dryRunFor 根据文档快照决定无副作用预览模式，避免在途事件被并发 Install
+// 改变执行模式（#890）；离线模式始终强制 dry-run。
+func (x *Executor) dryRunFor(comp *compiledDocument) bool {
+	if x == nil || x.cfg.Offline {
 		return true
 	}
-	comp := x.doc.Load()
 	return comp == nil || comp.doc.DryRun
 }
 
@@ -453,11 +459,11 @@ func (x *Executor) ExecuteEvent(c *engine.Context) error {
 		x.recordLimit(comp, "", "recursion")
 		return nil
 	}
+	dry := x.dryRunFor(comp)
 	if ruleID, ok := TimerRuleFromContext(ctx); ok {
-		return x.executeTimerRule(ctx, c, comp, ruleID)
+		return x.executeTimerRule(ctx, c, comp, ruleID, dry)
 	}
 	ev := c.Event()
-	dry := x.DryRun()
 	stack := workflowStack(ctx)
 	budget := &actionBudget{remaining: limits.MaxActionsPerEvent}
 	redactor := comp.redactor
@@ -489,7 +495,7 @@ func (x *Executor) ExecuteEvent(c *engine.Context) error {
 			}
 			continue
 		}
-		stop := x.runRule(ctx, c, comp, cr, ev, stack, budget, redactor)
+		stop := x.runRule(ctx, c, comp, cr, ev, stack, budget, redactor, dry)
 		if stop {
 			break
 		}
@@ -497,7 +503,7 @@ func (x *Executor) ExecuteEvent(c *engine.Context) error {
 	return nil
 }
 
-func (x *Executor) executeTimerRule(ctx context.Context, c *engine.Context, comp *compiledDocument, ruleID string) error {
+func (x *Executor) executeTimerRule(ctx context.Context, c *engine.Context, comp *compiledDocument, ruleID string, dry bool) error {
 	cr, ok := comp.byID[ruleID]
 	if !ok || !cr.rule.Enabled || cr.rule.Trigger.Type != TriggerTimer {
 		return nil
@@ -510,7 +516,7 @@ func (x *Executor) executeTimerRule(ctx context.Context, c *engine.Context, comp
 	budget := &actionBudget{remaining: comp.doc.Limits.MaxActionsPerEvent}
 	stack := workflowStack(ctx)
 	if containsString(stack, ruleID) {
-		if x.DryRun() {
+		if dry {
 			x.appendPlan(PlanRecord{
 				Schema: PlanSchema, EventID: ev.ID, DedupKey: ev.DedupKey,
 				EventKind: string(ev.Kind), RuleID: ruleID, RuleOrder: cr.order,
@@ -523,11 +529,11 @@ func (x *Executor) executeTimerRule(ctx context.Context, c *engine.Context, comp
 		}
 		return nil
 	}
-	if x.DryRun() {
+	if dry {
 		x.planRule(ctx, c, comp, cr, ev, budget, stack)
 		return nil
 	}
-	x.runRule(ctx, c, comp, cr, ev, stack, budget, comp.redactor)
+	x.runRule(ctx, c, comp, cr, ev, stack, budget, comp.redactor, dry)
 	return nil
 }
 
@@ -586,7 +592,12 @@ func (x *Executor) eventKey(ev event.Event) string {
 	return "content:" + hex.EncodeToString(sum[:])
 }
 
-func (x *Executor) claimEventRule(ruleID, eventKey string, ttl time.Duration) bool {
+type eventClaim struct {
+	expires time.Time
+	token   uint64
+}
+
+func (x *Executor) claimEventRule(ruleID, eventKey string, ttl time.Duration) (uint64, bool) {
 	if ttl <= 0 {
 		ttl = DefaultLimits().DedupTTL
 	}
@@ -594,15 +605,15 @@ func (x *Executor) claimEventRule(ruleID, eventKey string, ttl time.Duration) bo
 	key := ruleID + "\x00" + eventKey
 	x.claimsMu.Lock()
 	defer x.claimsMu.Unlock()
-	if expires, ok := x.claims[key]; ok {
-		if now.Before(expires) {
-			return false
+	if claim, ok := x.claims[key]; ok {
+		if now.Before(claim.expires) {
+			return 0, false
 		}
 		delete(x.claims, key)
 	}
 	if len(x.claims) > 4096 {
-		for k, expires := range x.claims {
-			if !now.Before(expires) {
+		for k, claim := range x.claims {
+			if !now.Before(claim.expires) {
 				delete(x.claims, k)
 			}
 		}
@@ -612,18 +623,34 @@ func (x *Executor) claimEventRule(ruleID, eventKey string, ttl time.Duration) bo
 				keys = append(keys, k)
 			}
 			sort.Slice(keys, func(i, j int) bool {
-				if x.claims[keys[i]].Equal(x.claims[keys[j]]) {
+				a, b := x.claims[keys[i]], x.claims[keys[j]]
+				if a.expires.Equal(b.expires) {
 					return keys[i] < keys[j]
 				}
-				return x.claims[keys[i]].Before(x.claims[keys[j]])
+				return a.expires.Before(b.expires)
 			})
 			for _, k := range keys[:len(keys)-4096] {
 				delete(x.claims, k)
 			}
 		}
 	}
-	x.claims[key] = now.Add(ttl)
-	return true
+	x.claimSeq++
+	token := x.claimSeq
+	x.claims[key] = eventClaim{expires: now.Add(ttl), token: token}
+	return token, true
+}
+
+// releaseEventRule 仅释放本次 claim 持有的条目，避免并发重装/重新 claim 后误删新 claim。
+func (x *Executor) releaseEventRule(ruleID, eventKey string, token uint64) {
+	if token == 0 {
+		return
+	}
+	key := ruleID + "\x00" + eventKey
+	x.claimsMu.Lock()
+	if claim, ok := x.claims[key]; ok && claim.token == token {
+		delete(x.claims, key)
+	}
+	x.claimsMu.Unlock()
 }
 
 // evaluateConditions 在给定上下文中按顺序求值条件；返回是否满足与逐项结果。
@@ -946,7 +973,7 @@ func (x *Executor) templateData(ev event.Event, ruleID string) map[string]any {
 }
 
 func (x *Executor) recordLimit(comp *compiledDocument, ruleID, kind string) {
-	if x.DryRun() {
+	if x.dryRunFor(comp) {
 		x.incLimit(kind)
 		return
 	}
@@ -1194,6 +1221,9 @@ func (s *semaphore) broadcastLocked() {
 func (s *semaphore) acquire(ctx context.Context, onWait func()) (bool, error) {
 	waited := false
 	for {
+		if err := ctx.Err(); err != nil {
+			return waited, err
+		}
 		s.mu.Lock()
 		if s.active < s.limit {
 			s.active++
@@ -1233,9 +1263,8 @@ type ruleOutcome struct {
 }
 
 // runRule 在并发/超时/动作预算约束下执行一条规则；失败不会返回给 engine。
-func (x *Executor) runRule(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ev event.Event, stack []string, budget *actionBudget, redactor *Redactor) bool {
+func (x *Executor) runRule(ctx context.Context, c *engine.Context, comp *compiledDocument, cr *compiledRule, ev event.Event, stack []string, budget *actionBudget, redactor *Redactor, dry bool) bool {
 	limits := comp.doc.Limits
-	dry := x.DryRun()
 	data := x.templateData(ev, cr.rule.ID)
 	passed, condPlans, condErrs := x.evaluateConditions(ctx, c, comp, cr, ev, dry, data)
 	if dry {
@@ -1266,10 +1295,10 @@ func (x *Executor) runRule(ctx context.Context, c *engine.Context, comp *compile
 		return false
 	}
 	eventKey := x.eventKey(ev)
-	if !x.claimEventRule(cr.rule.ID, eventKey, limits.DedupTTL) {
+	claimToken, claimed := x.claimEventRule(cr.rule.ID, eventKey, limits.DedupTTL)
+	if !claimed {
 		return false
 	}
-	x.incRun(cr.rule.ID)
 	waited, err := x.sem.acquire(ctx, func() {
 		x.incLimit("concurrency")
 		if x.cfg.OnConcurrencyWait != nil {
@@ -1277,9 +1306,11 @@ func (x *Executor) runRule(ctx context.Context, c *engine.Context, comp *compile
 		}
 	})
 	if err != nil {
+		x.releaseEventRule(cr.rule.ID, eventKey, claimToken)
 		return true
 	}
 	_ = waited
+	x.incRun(cr.rule.ID)
 	ruleCtx, cancel := context.WithCancel(ctx)
 	var timedOut atomic.Bool
 	resultCh := make(chan ruleOutcome, 1)
@@ -1406,7 +1437,7 @@ func (x *Executor) planRule(ctx context.Context, c *engine.Context, comp *compil
 		return false
 	}
 	eventKey := x.eventKey(ev)
-	if !x.claimEventRule(cr.rule.ID, eventKey, comp.doc.Limits.DedupTTL) {
+	if _, claimed := x.claimEventRule(cr.rule.ID, eventKey, comp.doc.Limits.DedupTTL); !claimed {
 		plan.Status = "skipped"
 		plan.Errors = append(plan.Errors, "duplicate event suppressed by dedup")
 		x.appendPlan(plan)

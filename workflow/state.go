@@ -289,20 +289,24 @@ func (p *PreviewStore) List(ctx context.Context, namespace, prefix string, limit
 	return out, nil
 }
 
-// Diffs 返回按 key 聚合的变更副本（按首次变更顺序，保留首次 Before 与最终 After/Op）。
-func (p *PreviewStore) Diffs() []StateDiff {
+// rawDiffs 返回按 key 聚合差异的未截断副本（调用方决定脱敏/截断顺序）。
+func (p *PreviewStore) rawDiffs() []StateDiff {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := make([]StateDiff, len(p.diffs))
-	for i, diff := range p.diffs {
-		diff.Before = truncatePreviewValue(diff.Before, nil)
-		diff.After = truncatePreviewValue(diff.After, nil)
-		out[i] = diff
+	return append([]StateDiff(nil), p.diffs...)
+}
+
+// Diffs 返回按 key 聚合的变更副本（按首次变更顺序，保留首次 Before 与最终 After/Op）。
+func (p *PreviewStore) Diffs() []StateDiff {
+	diffs := p.rawDiffs()
+	for i := range diffs {
+		diffs[i].Before = truncatePreviewValue(diffs[i].Before, nil)
+		diffs[i].After = truncatePreviewValue(diffs[i].After, nil)
 	}
-	return out
+	return diffs
 }
 
 // Mark 返回追加式变更日志的当前位置，可作为 DiffsFrom 的稳定游标。
@@ -336,8 +340,9 @@ func (p *PreviewStore) DiffsFrom(mark int) []StateDiff {
 }
 
 // RedactedDiffs 返回按 key 聚合差异经脱敏器和长度截断后的副本。
+// 必须先对原始值脱敏再截断，避免跨截断边界的秘密前缀泄漏（#890）。
 func (p *PreviewStore) RedactedDiffs(redactor *Redactor) []StateDiff {
-	diffs := p.Diffs()
+	diffs := p.rawDiffs()
 	for i := range diffs {
 		diffs[i].Before = truncatePreviewValue(diffs[i].Before, redactor)
 		diffs[i].After = truncatePreviewValue(diffs[i].After, redactor)
