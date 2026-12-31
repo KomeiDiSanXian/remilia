@@ -305,7 +305,8 @@ func (s *session) request(ctx context.Context, method, endpoint string, body []b
 	resp, err := s.client.Do(req)
 	if err != nil {
 		if redirectErr, ok := errors.AsType[*doctorRedirectError](err); ok {
-			// 去掉 url.Error 中的目标 Location，避免查询串或路径进入报告。
+			// guard/caller 拒绝与 Location 解析失败均归一化为固定重定向错误，
+			// 去掉 url.Error 中的目标 Location/路径/query，避免进入报告。
 			return 0, nil, redirectErr
 		}
 		return 0, nil, err

@@ -257,7 +257,8 @@ remilia doctor --config config.v2.yaml --offline
   引用原文发送给外部端点。provider 拒绝/超时/缺失时 `secrets` 检查失败，平台/媒体
   检查明确报告密钥解析失败且不发起探测请求（#550）。平台凭据与媒体探测的重定向策略
   只允许同源 http/https 跳转，拒绝跨源、HTTPS→HTTP 降级、userinfo、非法目标与超过
-  10 跳；拒绝前清空请求头与请求体，错误文本不包含重定向 Location 或凭据（#921）。
+  10 跳；策略拒绝、调用方 CheckRedirect 拒绝与畸形 Location 解析失败均归一化为固定重定向
+  错误，拒绝前清空请求头与请求体，错误文本不包含重定向 Location/路径/查询或凭据（#921）。
 - 报告 details 包含引用路径/provider/name/version、provider 状态、加密 `active_key_id`/`key_ids`/
   `encrypt_*`/`ready`，**不包含密钥值、密钥材料或认证头**；`--json` 输出经统一 redactor 清洗。
 - 存在 node/cluster 插件作用域工件（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db`

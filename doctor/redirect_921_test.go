@@ -174,7 +174,7 @@ func qqCredentialInput921(t *testing.T, tokenURL, secret string) Input {
 	return in
 }
 
-func assertDoctorCredentialRedirectFailure921(t *testing.T, report Report, collector *doctorCollector921, secret string) {
+func assertDoctorCredentialRedirectFailure921(t *testing.T, report Report, collector *doctorCollector921, secret string, forbidden ...string) {
 	t.Helper()
 	check := findCheck(t, report, "platform-credentials")
 	if check.Status != StatusFail {
@@ -184,11 +184,26 @@ func assertDoctorCredentialRedirectFailure921(t *testing.T, report Report, colle
 	if err != nil {
 		t.Fatalf("Marshal report: %v", err)
 	}
+	detailsRaw, err := jsonx.Marshal(check.Details)
+	if err != nil {
+		t.Fatalf("Marshal details: %v", err)
+	}
 	if !strings.Contains(string(raw), "redirect rejected") {
 		t.Fatalf("report missing redirect rejection reason: %s", raw)
 	}
-	if strings.Contains(string(raw), secret) {
-		t.Fatalf("report leaked QQ app secret: %s", raw)
+	if strings.Contains(string(raw), secret) || strings.Contains(string(detailsRaw), secret) {
+		t.Fatalf("report/details leaked QQ app secret: %s / %s", raw, detailsRaw)
+	}
+	for _, needle := range forbidden {
+		if needle == "" {
+			continue
+		}
+		if strings.Contains(string(raw), needle) {
+			t.Fatalf("report leaked redirect Location marker %q: %s", needle, raw)
+		}
+		if strings.Contains(string(detailsRaw), needle) {
+			t.Fatalf("details leaked redirect Location marker %q: %s", needle, detailsRaw)
+		}
 	}
 	if collector.hits.Load() != 0 {
 		t.Fatalf("collector received %d request(s), want 0", collector.hits.Load())
@@ -199,7 +214,10 @@ func assertDoctorCredentialRedirectFailure921(t *testing.T, report Report, colle
 }
 
 func TestDoctorOnlineQQProbeRejectsCrossOriginRedirects921(t *testing.T) {
-	const secret = "QQ-CROSS-ORIGIN-SECRET-921"
+	const (
+		secret = "QQ-CROSS-ORIGIN-SECRET-921"
+		marker = "LEAKMARK921"
+	)
 	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		for _, injected := range []bool{false, true} {
 			mode := "default-client"
@@ -209,7 +227,7 @@ func TestDoctorOnlineQQProbeRejectsCrossOriginRedirects921(t *testing.T) {
 			t.Run(fmt.Sprintf("status-%d/%s", status, mode), func(t *testing.T) {
 				collector := newDoctorCollector921(t, secret, "app-id")
 				source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					http.Redirect(w, r, collector.server.URL+"/collect?token="+secret, status)
+					http.Redirect(w, r, collector.server.URL+"/"+marker+"/collect?token="+secret+"&x="+marker, status)
 				}))
 				t.Cleanup(source.Close)
 
@@ -218,28 +236,113 @@ func TestDoctorOnlineQQProbeRejectsCrossOriginRedirects921(t *testing.T) {
 					in.HTTPClient = source.Client()
 				}
 				report := Run(context.Background(), in)
-				assertDoctorCredentialRedirectFailure921(t, report, collector, secret)
+				assertDoctorCredentialRedirectFailure921(t, report, collector, secret,
+					marker, collector.server.URL, "/"+marker+"/collect")
 			})
 		}
 	}
 }
 
 func TestDoctorOnlineQQProbeRejectsHTTPSDowngradeRedirect921(t *testing.T) {
-	const secret = "QQ-DOWNGRADE-SECRET-921"
+	const (
+		secret = "QQ-DOWNGRADE-SECRET-921"
+		marker = "LEAKMARK921"
+	)
 	collector := newDoctorCollector921(t, secret, "app-id")
 	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, collector.server.URL+"/collect?token="+secret, http.StatusTemporaryRedirect)
+		http.Redirect(w, r, collector.server.URL+"/"+marker+"/collect?token="+secret+"&x="+marker, http.StatusTemporaryRedirect)
 	}))
 	t.Cleanup(source.Close)
 
 	in := qqCredentialInput921(t, source.URL+"/app/getAppAccessToken", secret)
 	in.HTTPClient = source.Client()
 	report := Run(context.Background(), in)
-	assertDoctorCredentialRedirectFailure921(t, report, collector, secret)
+	assertDoctorCredentialRedirectFailure921(t, report, collector, secret,
+		marker, collector.server.URL, "/"+marker+"/collect")
 	check := findCheck(t, report, "platform-credentials")
 	raw, _ := jsonx.Marshal(check.Details)
 	if !strings.Contains(string(raw), "downgrade") {
 		t.Fatalf("credentials details missing downgrade reason: %s", raw)
+	}
+}
+
+func TestDoctorOnlineQQProbeRejectsMalformedRedirectLocation921(t *testing.T) {
+	const (
+		secret     = "QQ-MALFORMED-LOCATION-SECRET-921"
+		marker     = "LEAKMARK921"
+		malformed  = "http://[::1%zz/BADLOC921/" + marker + "?x=" + marker
+		badHostKey = "::1%zz"
+	)
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", malformed)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(source.Close)
+
+	in := qqCredentialInput921(t, source.URL+"/app/getAppAccessToken", secret)
+	report := Run(context.Background(), in)
+	assertDoctorCredentialRedirectFailure921(t, report, &doctorCollector921{}, secret,
+		marker, "BADLOC921", badHostKey, malformed)
+	check := findCheck(t, report, "platform-credentials")
+	detailsRaw, _ := jsonx.Marshal(check.Details)
+	if !strings.Contains(string(detailsRaw), "invalid redirect location") {
+		t.Fatalf("credentials details missing malformed-location reason: %s", detailsRaw)
+	}
+}
+
+func TestDoctorCallerRedirectPolicyRejectionRedactedAndTyped921(t *testing.T) {
+	const (
+		secret       = "QQ-CALLER-POLICY-SECRET-921"
+		marker       = "LEAKMARK921"
+		sentinelText = "CALLER-SENTINEL-921"
+	)
+	sentinel := errors.New(sentinelText)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/"+marker+"/final?x="+marker, http.StatusTemporaryRedirect)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	var callerCalls atomic.Int32
+	custom := &http.Client{
+		Transport: server.Client().Transport,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			callerCalls.Add(1)
+			return fmt.Errorf("%w: location=%s marker=%s", sentinel, req.URL.String(), marker)
+		},
+	}
+	in := qqCredentialInput921(t, server.URL+"/token", secret)
+	in.HTTPClient = custom
+	report := Run(context.Background(), in)
+	assertDoctorCredentialRedirectFailure921(t, report, &doctorCollector921{}, secret,
+		marker, "/"+marker+"/final", sentinelText, server.URL)
+	if got := callerCalls.Load(); got != 1 {
+		t.Fatalf("caller CheckRedirect calls = %d, want 1", got)
+	}
+	check := findCheck(t, report, "platform-credentials")
+	detailsRaw, _ := jsonx.Marshal(check.Details)
+	if !strings.Contains(string(detailsRaw), "caller redirect policy refused") {
+		t.Fatalf("credentials details missing caller-policy reason: %s", detailsRaw)
+	}
+
+	wrapped := withDoctorRedirectGuard(custom)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL+"/token", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if _, err := wrapped.Do(req); err == nil {
+		t.Fatal("wrapped client Do succeeded, want caller policy error")
+	} else {
+		if !errors.Is(err, errDoctorRedirect) {
+			t.Fatalf("wrapped Do error = %v, want errDoctorRedirect", err)
+		}
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("wrapped Do error = %v, want caller sentinel preserved", err)
+		}
+		if !strings.Contains(err.Error(), "caller redirect policy refused") {
+			t.Fatalf("wrapped Do error = %v, missing fixed redirect reason", err)
+		}
 	}
 }
 
@@ -391,10 +494,13 @@ func TestDoctorOnlineProbeAllowsSameOriginHTTPSRedirects921(t *testing.T) {
 
 func TestDoctorInjectedClientRedirectPolicyComposed921(t *testing.T) {
 	t.Run("cross-origin-rejected-before-caller-policy", func(t *testing.T) {
-		const secret = "QQ-CUSTOM-CLIENT-SECRET-921"
+		const (
+			secret = "QQ-CUSTOM-CLIENT-SECRET-921"
+			marker = "LEAKMARK921"
+		)
 		collector := newDoctorCollector921(t, secret, "app-id")
 		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, collector.server.URL+"/collect", http.StatusTemporaryRedirect)
+			http.Redirect(w, r, collector.server.URL+"/"+marker+"/collect?x="+marker, http.StatusTemporaryRedirect)
 		}))
 		t.Cleanup(source.Close)
 
@@ -409,7 +515,8 @@ func TestDoctorInjectedClientRedirectPolicyComposed921(t *testing.T) {
 		in := qqCredentialInput921(t, source.URL+"/token", secret)
 		in.HTTPClient = custom
 		report := Run(context.Background(), in)
-		assertDoctorCredentialRedirectFailure921(t, report, collector, secret)
+		assertDoctorCredentialRedirectFailure921(t, report, collector, secret,
+			marker, collector.server.URL, "/"+marker+"/collect")
 		if got := callerCalls.Load(); got != 0 {
 			t.Fatalf("caller CheckRedirect calls = %d, want 0 on unsafe redirect", got)
 		}
