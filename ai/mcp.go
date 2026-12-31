@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
@@ -351,45 +352,63 @@ func normalizeMCPConfig(cfg MCPConfig) (MCPConfig, error) {
 
 // mcpRedactor 遮蔽 MCP 配置中的请求头凭据、显式环境变量与敏感命令行参数，
 // 防止远端错误或子进程 stderr 回显进入错误/日志/审计。
+//
+// 敏感名称（Authorization/API key/token 等）的值始终进入替换表；非敏感名称的
+// 值仅在长度达到 minMCPNonSensitiveValueRunes 时才作为秘密处理，避免
+// X-Version: 1 之类的短值把正常文本（如 "1.2"）误替换为 [REDACTED]（#909）。
 type mcpRedactor struct {
 	secrets []string
 }
 
+const minMCPNonSensitiveValueRunes = 8
+
 func newMCPRedactor(cfg MCPConfig) *mcpRedactor {
 	var values []string
-	add := func(v string) {
+	addValue := func(v string) {
 		v = strings.TrimSpace(v)
 		if v == "" {
 			return
 		}
 		values = append(values, v)
-		if scheme, token, ok := strings.Cut(v, " "); ok {
+	}
+	addNamed := func(name, v string) {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return
+		}
+		sensitive := looksSensitiveMCPName(name)
+		if !sensitive && utf8.RuneCountInString(trimmed) < minMCPNonSensitiveValueRunes {
+			return
+		}
+		addValue(trimmed)
+		if scheme, token, ok := strings.Cut(trimmed, " "); ok {
 			switch strings.ToLower(strings.TrimSpace(scheme)) {
 			case "bearer", "basic", "token":
-				if token = strings.TrimSpace(token); token != "" {
-					values = append(values, token)
+				token = strings.TrimSpace(token)
+				if token != "" && (sensitive || utf8.RuneCountInString(token) >= minMCPNonSensitiveValueRunes) {
+					addValue(token)
 				}
 			}
 		}
-		if key, val, ok := strings.Cut(v, "="); ok && looksSensitiveMCPName(key) {
+		if key, val, ok := strings.Cut(trimmed, "="); ok && looksSensitiveMCPName(key) {
 			if val = strings.TrimSpace(val); val != "" {
-				values = append(values, val)
+				addValue(val)
 			}
 		}
 	}
-	for _, v := range cfg.Headers {
-		add(v)
+	for name, v := range cfg.Headers {
+		addNamed(name, v)
 	}
-	for _, v := range cfg.Env {
-		add(v)
+	for name, v := range cfg.Env {
+		addNamed(name, v)
 	}
 	for i, arg := range cfg.Args {
 		if key, val, ok := strings.Cut(arg, "="); ok && looksSensitiveMCPName(key) {
-			add(val)
+			addNamed(key, val)
 			continue
 		}
 		if looksSensitiveMCPName(arg) && i+1 < len(cfg.Args) {
-			add(cfg.Args[i+1])
+			addNamed(arg, cfg.Args[i+1])
 		}
 	}
 	if u, err := url.Parse(cfg.URL); err == nil && u.RawQuery != "" {
@@ -399,11 +418,11 @@ func newMCPRedactor(cfg MCPConfig) *mcpRedactor {
 				continue
 			}
 			for _, val := range vals {
-				add(val)
+				addNamed(key, val)
 			}
 		}
 	}
-	return &mcpRedactor{secrets: sortedSecrets(values)}
+	return &mcpRedactor{secrets: redactionVariants(values)}
 }
 
 func looksSensitiveMCPName(name string) bool {
@@ -411,12 +430,36 @@ func looksSensitiveMCPName(name string) bool {
 	if name == "" {
 		return false
 	}
-	for _, marker := range []string{"token", "secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential", "cookie"} {
+	for _, marker := range []string{"secret", "password", "passwd", "api_key", "api-key", "apikey", "auth", "credential", "cookie"} {
 		if strings.Contains(name, marker) {
 			return true
 		}
 	}
+	for _, segment := range mcpNameSegments(name) {
+		if segment == "token" || strings.HasSuffix(segment, "token") {
+			return true
+		}
+	}
 	return false
+}
+
+func mcpNameSegments(name string) []string {
+	var segments []string
+	start := -1
+	for i := 0; i <= len(name); i++ {
+		alnum := i < len(name) && (name[i] >= 'a' && name[i] <= 'z' || name[i] >= '0' && name[i] <= '9')
+		if alnum {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			segments = append(segments, name[start:i])
+			start = -1
+		}
+	}
+	return segments
 }
 
 func (r *mcpRedactor) redact(text string) string {
@@ -1300,6 +1343,17 @@ func (c *MCPClient) sanitizeMCPError(e *MCPError) *MCPError {
 	return &out
 }
 
+func (c *MCPClient) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var redact func(string) string
+	if c != nil {
+		redact = c.redactor.redact
+	}
+	return redactErrorText(err, redact)
+}
+
 func (c *MCPClient) doTimedStart(ctx context.Context, transport mcpTransport) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1326,7 +1380,7 @@ func (c *MCPClient) doTimedCall(ctx context.Context, transport mcpTransport, met
 		payload, err = jsonx.Marshal(rpcRequest{JSONRPC: "2.0", Method: method, Params: params})
 	}
 	if err != nil {
-		return nil, fmt.Errorf("ai: mcp %s %s encode: %w", c.name, method, err)
+		return nil, c.redactError(fmt.Errorf("ai: mcp %s %s encode: %w", c.name, method, err))
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1686,11 +1740,11 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, error) {
 			NextCursor RawMessage `json:"nextCursor,omitempty"`
 		}
 		if err := jsonx.Unmarshal(raw, &result); err != nil {
-			return nil, fmt.Errorf("ai: mcp %s tools/list: %w: decode: %w", c.name, ErrMCPProtocol, err)
+			return nil, c.redactError(fmt.Errorf("ai: mcp %s tools/list: %w: decode: %w", c.name, ErrMCPProtocol, err))
 		}
 		nextCursor, err := parseMCPCursor(result.NextCursor)
 		if err != nil {
-			return nil, fmt.Errorf("ai: mcp %s tools/list: %w", c.name, err)
+			return nil, c.redactError(fmt.Errorf("ai: mcp %s tools/list: %w", c.name, err))
 		}
 		for _, tool := range result.Tools {
 			if strings.TrimSpace(tool.Name) == "" {
@@ -1946,20 +2000,28 @@ func (c *MCPClient) CallTool(ctx context.Context, name string, args RawMessage) 
 		IsError bool         `json:"isError,omitempty"`
 	}
 	if err := jsonx.Unmarshal(raw, &result); err != nil {
-		return "", fmt.Errorf("%w: decode tools/call: %w", ErrMCPProtocol, err)
+		return "", c.redactError(fmt.Errorf("%w: decode tools/call: %w", ErrMCPProtocol, err))
 	}
-	output := renderMCPContent(result.Content, c.resourceLimits.maxToolOutput)
+	for i := range result.Content {
+		item := &result.Content[i]
+		item.Type = c.redactor.redact(item.Type)
+		item.Text = c.redactor.redact(item.Text)
+		item.Data = c.redactor.redact(item.Data)
+		item.MIMEType = c.redactor.redact(item.MIMEType)
+	}
+	output := c.redactor.redact(renderMCPContentRaw(result.Content))
+	output = truncateMCPOutput(output, c.resourceLimits.maxToolOutput)
 	if result.IsError {
-		output = c.redactor.redact(output)
 		return output, fmt.Errorf("%w: tool %s: %s", ErrMCPToolError, name, output)
 	}
 	return output, nil
 }
 
 func renderMCPContent(content []MCPContent, maxBytes int) string {
-	if maxBytes <= 0 {
-		maxBytes = maxMCPToolOutputBytes
-	}
+	return truncateMCPOutput(renderMCPContentRaw(content), maxBytes)
+}
+
+func renderMCPContentRaw(content []MCPContent) string {
 	var b strings.Builder
 	for _, item := range content {
 		switch item.Type {
@@ -1980,6 +2042,13 @@ func renderMCPContent(content []MCPContent, maxBytes int) string {
 	out := strings.TrimSpace(b.String())
 	if out == "" {
 		return "（工具没有返回文本内容）"
+	}
+	return out
+}
+
+func truncateMCPOutput(out string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = maxMCPToolOutputBytes
 	}
 	if len(out) > maxBytes {
 		cut := maxBytes

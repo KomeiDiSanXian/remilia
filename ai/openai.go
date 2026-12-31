@@ -163,14 +163,14 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req Request) (Response, error
 	}
 	httpReq, err := p.newRequest(ctx, req, false)
 	if err != nil {
-		return Response{}, err
+		return Response{}, p.redactError(err, req)
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return Response{}, ctxErr
 		}
-		return Response{}, wrapRequestError("openai", err)
+		return Response{}, p.redactError(wrapRequestError("openai", err), req)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -178,7 +178,7 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req Request) (Response, error
 	}
 	var decoded openAIResponse
 	if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-		return Response{}, fmt.Errorf("ai: openai decode response: %w", err)
+		return Response{}, p.redactError(fmt.Errorf("ai: openai decode response: %w", err), req)
 	}
 	if decoded.Error != nil {
 		return Response{}, &ProviderError{Provider: "openai", Type: decoded.Error.Type, Message: p.redactMessage(decoded.Error.Message, req)}
@@ -218,14 +218,14 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 	}
 	httpReq, err := p.newRequest(ctx, req, true)
 	if err != nil {
-		return err
+		return p.redactError(err, req)
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return ctxErr
 		}
-		return wrapRequestError("openai", err)
+		return p.redactError(wrapRequestError("openai", err), req)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -234,7 +234,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
 		var decoded openAIResponse
 		if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-			return fmt.Errorf("ai: openai decode response: %w", err)
+			return p.redactError(fmt.Errorf("ai: openai decode response: %w", err), req)
 		}
 		if decoded.Error != nil {
 			return &ProviderError{Provider: "openai", Type: decoded.Error.Type, Message: p.redactMessage(decoded.Error.Message, req)}
@@ -273,9 +273,9 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 				return ctxErr
 			}
 			if errors.Is(decodeErr, ErrStreamProtocol) {
-				return fmt.Errorf("ai: openai stream: %w", decodeErr)
+				return p.redactError(fmt.Errorf("ai: openai stream: %w", decodeErr), req)
 			}
-			return wrapRequestError("openai", decodeErr)
+			return p.redactError(wrapRequestError("openai", decodeErr), req)
 		}
 		data := strings.TrimSpace(frame.Data)
 		if data == "" {
@@ -287,7 +287,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 		sawStream = true
 		var chunk openAIStreamChunk
 		if err := jsonx.Unmarshal([]byte(data), &chunk); err != nil {
-			return fmt.Errorf("%w: openai decode stream chunk: %w", ErrStreamProtocol, err)
+			return p.redactError(fmt.Errorf("%w: openai decode stream chunk: %w", ErrStreamProtocol, err), req)
 		}
 		if chunk.Error != nil {
 			return &ProviderError{
@@ -806,7 +806,7 @@ func providerHTTPErrorWithNow(provider string, resp *http.Response, req Request,
 	if message == "" {
 		message = http.StatusText(resp.StatusCode)
 	}
-	message = redactPromptText(redactSecrets(message, apiKey), req)
+	message = redactProviderMessage(message, apiKey, req)
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), now)
 	return &ProviderError{Provider: provider, Status: resp.StatusCode, Message: message, Type: decoded.Type, RetryAfter: retryAfter}
 }
@@ -816,7 +816,11 @@ func (p *OpenAIProvider) httpError(resp *http.Response, req Request) error {
 }
 
 func (p *OpenAIProvider) redactMessage(message string, req Request) string {
-	return redactPromptText(redactSecrets(message, p.apiKey), req)
+	return redactProviderMessage(message, p.apiKey, req)
+}
+
+func (p *OpenAIProvider) redactError(err error, req Request) error {
+	return redactProviderError(err, p.apiKey, req)
 }
 
 func decodeLimitedJSON(r io.Reader, out any) error {

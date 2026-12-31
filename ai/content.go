@@ -512,15 +512,216 @@ func redactPromptValues(text string, values []string) string {
 			prompts = append(prompts, trimmed)
 		}
 	}
-	for _, prompt := range sortedSecrets(prompts) {
-		if encoded, err := jsonx.Marshal(prompt); err == nil && len(encoded) >= 2 && encoded[0] == '"' && encoded[len(encoded)-1] == '"' {
-			if escaped := string(encoded[1 : len(encoded)-1]); escaped != prompt {
-				text = strings.ReplaceAll(text, escaped, redactedPromptPlaceholder)
-			}
-		}
-		text = strings.ReplaceAll(text, prompt, redactedPromptPlaceholder)
+	return redactValueList(text, prompts, redactedPromptPlaceholder)
+}
+
+func redactValueList(text string, values []string, placeholder string) string {
+	if text == "" || placeholder == "" {
+		return text
+	}
+	for _, variant := range redactionVariants(values) {
+		text = strings.ReplaceAll(text, variant, placeholder)
 	}
 	return text
+}
+
+// redactionVariants 生成原文及 JSON/HTML-JSON/URL 编码变体，去重后按长度降序、
+// 字典序排列，确保长变体优先替换，避免短串先替换破坏长串匹配（#909）。
+func redactionVariants(values []string) []string {
+	var out []string
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		out = append(out, valueRedactionVariants(value)...)
+	}
+	return sortedSecrets(out)
+}
+
+func valueRedactionVariants(value string) []string {
+	if value == "" {
+		return nil
+	}
+	variants := []string{value}
+	add := func(candidate string) {
+		if candidate != "" {
+			variants = append(variants, candidate)
+		}
+	}
+
+	jsonBody := jsonEscapedBody(value)
+	if jsonBody != "" && jsonBody != value {
+		add(jsonBody)
+	}
+	htmlBody := jsonHTMLEscapedVariant(jsonBody)
+	for _, candidate := range append([]string{jsonBody}, jsonHTMLCaseVariants(htmlBody)...) {
+		if candidate == "" || candidate == value || (candidate == jsonBody && jsonBody == "") {
+			continue
+		}
+		add(candidate)
+		if upper := uppercaseJSONUnicodeEscapes(candidate); upper != candidate {
+			add(upper)
+		}
+	}
+
+	query := url.QueryEscape(value)
+	baseURLCandidates := []string{query}
+	if strings.Contains(query, "+") {
+		baseURLCandidates = append(baseURLCandidates, strings.ReplaceAll(query, "+", "%20"))
+	}
+	if path := url.PathEscape(value); path != "" {
+		baseURLCandidates = append(baseURLCandidates, path)
+	}
+	for _, candidate := range baseURLCandidates {
+		if candidate == "" || candidate == value {
+			continue
+		}
+		forms := []string{candidate, lowercasePercentHex(candidate)}
+		for _, form := range forms {
+			if form == "" || form == value {
+				continue
+			}
+			add(form)
+			if rawSlash := percentRawSlashVariant(form); rawSlash != "" {
+				add(rawSlash)
+				if lower := lowercasePercentHex(rawSlash); lower != rawSlash {
+					add(lower)
+				}
+			}
+		}
+	}
+	return variants
+}
+
+// percentRawSlashVariant 把百分号编码的 "/"（%2F/%2f）还原为字面量 "/"，
+// 覆盖路径/查询字符串在日志或错误文本中不被转义斜杠的回显形式（#909）。
+func percentRawSlashVariant(candidate string) string {
+	raw := strings.ReplaceAll(candidate, "%2F", "/")
+	raw = strings.ReplaceAll(raw, "%2f", "/")
+	if raw == candidate {
+		return ""
+	}
+	return raw
+}
+
+func jsonEscapedBody(value string) string {
+	if value == "" {
+		return ""
+	}
+	encoded, err := jsonx.Marshal(value)
+	if err != nil || len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+		return ""
+	}
+	return string(encoded[1 : len(encoded)-1])
+}
+
+func jsonHTMLEscapedVariant(escaped string) string {
+	if escaped == "" || !strings.ContainsAny(escaped, "<>&") {
+		return ""
+	}
+	return strings.NewReplacer(
+		"<", `\u003c`,
+		">", `\u003e`,
+		"&", `\u0026`,
+	).Replace(escaped)
+}
+
+func jsonHTMLCaseVariants(base string) []string {
+	if base == "" {
+		return nil
+	}
+	out := []string{base}
+	hasLT := strings.Contains(base, `\u003c`)
+	hasGT := strings.Contains(base, `\u003e`)
+	if !hasLT && !hasGT {
+		return out
+	}
+	for _, upperLT := range []bool{false, true} {
+		for _, upperGT := range []bool{false, true} {
+			if !upperLT && !upperGT {
+				continue
+			}
+			if upperLT && !hasLT || upperGT && !hasGT {
+				continue
+			}
+			variant := base
+			if upperLT {
+				variant = strings.ReplaceAll(variant, `\u003c`, `\u003C`)
+			}
+			if upperGT {
+				variant = strings.ReplaceAll(variant, `\u003e`, `\u003E`)
+			}
+			out = append(out, variant)
+		}
+	}
+	return out
+}
+
+func uppercaseJSONUnicodeEscapes(text string) string {
+	if !strings.Contains(text, `\u`) {
+		return text
+	}
+	raw := []byte(text)
+	changed := false
+	for i := 0; i+5 < len(raw); i++ {
+		if raw[i] != '\\' || raw[i+1] != 'u' {
+			continue
+		}
+		backslashes := 1
+		for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			continue
+		}
+		valid := true
+		for k := i + 2; k < i+6; k++ {
+			switch {
+			case raw[k] >= '0' && raw[k] <= '9':
+			case raw[k] >= 'a' && raw[k] <= 'f':
+				raw[k] = raw[k] - 'a' + 'A'
+				changed = true
+			case raw[k] >= 'A' && raw[k] <= 'F':
+			default:
+				valid = false
+			}
+			if !valid {
+				break
+			}
+		}
+		if valid {
+			i += 5
+		}
+	}
+	if !changed {
+		return text
+	}
+	return string(raw)
+}
+
+func lowercasePercentHex(text string) string {
+	if !strings.Contains(text, "%") {
+		return text
+	}
+	raw := []byte(text)
+	changed := false
+	for i := 0; i+2 < len(raw); i++ {
+		if raw[i] != '%' {
+			continue
+		}
+		for k := i + 1; k <= i+2; k++ {
+			if raw[k] >= 'A' && raw[k] <= 'F' {
+				raw[k] = raw[k] - 'A' + 'a'
+				changed = true
+			}
+		}
+		i += 2
+	}
+	if !changed {
+		return text
+	}
+	return string(raw)
 }
 
 // embeddingRedactionRequest 把嵌入输入包装为请求消息，以复用 Chat 相同的
@@ -568,8 +769,297 @@ func redactErrorText(err error, redact func(string) string) error {
 
 // redactSecrets 替换给定秘密（API key）并兼容 "Bearer <key>" 形式。
 func redactSecrets(text string, secrets ...string) string {
-	for _, secret := range sortedSecrets(secrets) {
-		text = strings.ReplaceAll(text, secret, "[REDACTED]")
+	if text == "" {
+		return text
+	}
+	for _, variant := range redactionVariants(secrets) {
+		text = strings.ReplaceAll(text, variant, "[REDACTED]")
 	}
 	return text
+}
+
+// redactProviderMessage 对 Provider 消息/错误应用与 HTTP 错误路径一致的
+// API key、请求提示词及敏感赋值脱敏（覆盖无请求上下文的 ListModels 等路径）。
+func redactProviderMessage(text, apiKey string, req Request) string {
+	if text == "" {
+		return text
+	}
+	text = redactPromptText(redactSecrets(text, apiKey), req)
+	return redactSensitiveErrorAssignments(text)
+}
+
+// redactProviderError 在不破坏 errors.Is/As 错误链的前提下脱敏 Provider 错误文本。
+func redactProviderError(err error, apiKey string, req Request) error {
+	return redactErrorText(err, func(text string) string {
+		return redactProviderMessage(text, apiKey, req)
+	})
+}
+
+// redactSensitiveErrorAssignments 遮蔽错误文本中形如 key=.../prompt=...、
+// URL 查询参数与 JSON "prompt": "..." 的敏感赋值；支持引号内空格/转义引号、
+// ? & ; , { [ 等分隔符与无请求上下文（如 ListModels）的回显。
+func redactSensitiveErrorAssignments(text string) string {
+	if text == "" || (!strings.Contains(text, "=") && !strings.Contains(text, ":")) {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		if replacement, end, ok := redactSensitiveErrorAssignmentAt(text, i); ok {
+			out.WriteString(replacement)
+			i = end
+			continue
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	return out.String()
+}
+
+func redactSensitiveErrorAssignmentAt(text string, start int) (string, int, bool) {
+	if start > len(text) || start < 0 {
+		return "", start, false
+	}
+	if start > 0 && !isErrorAssignmentStartBoundary(text[start-1]) {
+		return "", start, false
+	}
+	j := start
+	quote := byte(0)
+	if text[j] == '"' || text[j] == '\'' {
+		quote = text[j]
+		j++
+	}
+	nameStart := j
+	for j < len(text) && isErrorAssignmentNameByte(text[j]) {
+		j++
+	}
+	if j == nameStart {
+		return "", start, false
+	}
+	name := text[nameStart:j]
+	if !looksSensitiveErrorAssignment(name) {
+		return "", start, false
+	}
+	if quote != 0 {
+		if j >= len(text) || text[j] != quote {
+			return "", start, false
+		}
+		j++
+	}
+	k := j
+	for k < len(text) && isErrorAssignmentSpace(text[k]) {
+		k++
+	}
+	if k >= len(text) || (text[k] != '=' && text[k] != ':') {
+		return "", start, false
+	}
+	valueStart := k + 1
+	for valueStart < len(text) && isErrorAssignmentSpace(text[valueStart]) {
+		valueStart++
+	}
+	if valueStart >= len(text) {
+		return "", start, false
+	}
+	placeholder := errorAssignmentPlaceholder(name)
+	if text[valueStart] == '"' || text[valueStart] == '\'' {
+		q := text[valueStart]
+		end := valueStart + 1
+		closed := false
+		for end < len(text) {
+			if text[end] == '\\' {
+				if end+1 < len(text) {
+					end += 2
+				} else {
+					end++
+				}
+				continue
+			}
+			if text[end] == q {
+				end++
+				closed = true
+				break
+			}
+			end++
+		}
+		if !closed {
+			return text[start:valueStart] + string(q) + placeholder + string(q), len(text), true
+		}
+		return text[start:valueStart] + string(q) + placeholder + string(q), end, true
+	}
+	urlStyle := isErrorAssignmentURLContext(text, start) || errorAssignmentValueLooksURLEncoded(text, valueStart)
+	end := errorAssignmentValueEnd(text, valueStart, urlStyle)
+	if end == valueStart {
+		return "", start, false
+	}
+	return text[start:valueStart] + placeholder, end, true
+}
+
+func errorAssignmentValueEnd(text string, valueStart int, urlStyle bool) int {
+	end := valueStart
+	for end < len(text) {
+		c := text[end]
+		if isErrorAssignmentStructuralDelimiter(c) {
+			break
+		}
+		if c == '&' {
+			if isErrorQueryParamSuffix(text, end) {
+				break
+			}
+			end++
+			continue
+		}
+		if urlStyle {
+			// PathEscape/raw-slash 形式会把 ; , ' ( ) ? 等子分隔符保留在值内，
+			// 不能把它们当作赋值结束；直到结构性边界或可识别的下一查询参数。
+			end++
+			continue
+		}
+		if c == ';' || c == ',' {
+			if isErrorAssignmentBoundaryAhead(text, end+1) {
+				break
+			}
+			end++
+			continue
+		}
+		end++
+	}
+	return end
+}
+
+func isErrorAssignmentURLContext(text string, start int) bool {
+	if start > 0 && (text[start-1] == '?' || text[start-1] == '&') {
+		return true
+	}
+	tokenStart := start
+	for tokenStart > 0 && !isErrorAssignmentStructuralDelimiter(text[tokenStart-1]) {
+		tokenStart--
+	}
+	return strings.ContainsAny(text[tokenStart:start], "?&")
+}
+
+func errorAssignmentValueLooksURLEncoded(text string, valueStart int) bool {
+	for i := valueStart; i < len(text); i++ {
+		c := text[i]
+		if isErrorAssignmentStructuralDelimiter(c) {
+			return false
+		}
+		if c == '%' {
+			return true
+		}
+	}
+	return false
+}
+
+// isErrorQueryParamSuffix 判断当前位置以 & 开始的剩余查询串是否为结构清晰的
+// 下一组 key=value 参数（如 &limit=1）；仅在整段剩余参数都简单可识别时返回
+// true，避免把 PathEscape 值内部的 & 误判为边界而泄漏后续提示词（#909）。
+func isErrorQueryParamSuffix(text string, amp int) bool {
+	i := amp
+	for i < len(text) {
+		if text[i] != '&' {
+			return false
+		}
+		i++
+		nameStart := i
+		for i < len(text) && isErrorAssignmentNameByte(text[i]) {
+			i++
+		}
+		if i == nameStart || i >= len(text) || text[i] != '=' {
+			return false
+		}
+		i++
+		valueStart := i
+		for i < len(text) && isSimpleErrorQueryValueByte(text[i]) {
+			i++
+		}
+		if i == valueStart {
+			return false
+		}
+		if i == len(text) || isErrorAssignmentStructuralDelimiter(text[i]) {
+			return true
+		}
+		if text[i] != '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleErrorQueryValueByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '-' || b == '_' || b == '.' || b == '~' || b == ':'
+}
+
+func isErrorAssignmentBoundaryAhead(text string, pos int) bool {
+	i := pos
+	for i < len(text) && isErrorAssignmentSpace(text[i]) {
+		i++
+	}
+	nameStart := i
+	for i < len(text) && isErrorAssignmentNameByte(text[i]) {
+		i++
+	}
+	if i == nameStart || i >= len(text) {
+		return false
+	}
+	return text[i] == '=' || text[i] == ':'
+}
+
+func errorAssignmentPlaceholder(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "input", "messages", "message":
+		return redactedPromptPlaceholder
+	}
+	if strings.Contains(lower, "prompt") {
+		return redactedPromptPlaceholder
+	}
+	return "[REDACTED]"
+}
+
+func isErrorAssignmentStartBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '?', '&', ';', ',', '{', '[', '(', ')', '"', '\'', ':', '=', '<', '>', '|', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+func isErrorAssignmentNameByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '_' || b == '-' || b == '.' || b == '%'
+}
+
+func isErrorAssignmentSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+func isErrorAssignmentStructuralDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '"', '{', '}', '[', ']', '<', '>', '|':
+		return true
+	default:
+		return false
+	}
+}
+
+func looksSensitiveErrorAssignment(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	if strings.Contains(name, "prompt") {
+		return true
+	}
+	switch name {
+	case "key", "input", "messages", "message":
+		return true
+	}
+	return looksSensitiveMCPName(name)
 }

@@ -137,14 +137,14 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req Request) (Response, er
 	}
 	httpReq, err := p.newRequest(ctx, req, false)
 	if err != nil {
-		return Response{}, err
+		return Response{}, p.redactError(err, req)
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return Response{}, ctxErr
 		}
-		return Response{}, wrapRequestError("anthropic", err)
+		return Response{}, p.redactError(wrapRequestError("anthropic", err), req)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -152,14 +152,14 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req Request) (Response, er
 	}
 	var decoded anthropicResponse
 	if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-		return Response{}, fmt.Errorf("ai: anthropic decode response: %w", err)
+		return Response{}, p.redactError(fmt.Errorf("ai: anthropic decode response: %w", err), req)
 	}
 	if decoded.Error != nil {
 		return Response{}, p.providerErrorFor(decoded.Error, 0, req)
 	}
 	message, finish, err := toAnthropicMessage(decoded)
 	if err != nil {
-		return Response{}, err
+		return Response{}, p.redactError(err, req)
 	}
 	return Response{
 		Message:      message,
@@ -188,14 +188,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 	}
 	httpReq, err := p.newRequest(ctx, req, true)
 	if err != nil {
-		return err
+		return p.redactError(err, req)
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return ctxErr
 		}
-		return wrapRequestError("anthropic", err)
+		return p.redactError(wrapRequestError("anthropic", err), req)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -204,14 +204,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
 		var decoded anthropicResponse
 		if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-			return fmt.Errorf("ai: anthropic decode response: %w", err)
+			return p.redactError(fmt.Errorf("ai: anthropic decode response: %w", err), req)
 		}
 		if decoded.Error != nil {
 			return p.providerErrorFor(decoded.Error, 0, req)
 		}
 		msg, _, err := toAnthropicMessage(decoded)
 		if err != nil {
-			return err
+			return p.redactError(err, req)
 		}
 		if msg.Reasoning != "" {
 			if err := fn(Delta{Reasoning: msg.Reasoning}); err != nil {
@@ -321,9 +321,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				return ctxErr
 			}
 			if errors.Is(decodeErr, ErrStreamProtocol) {
-				return fmt.Errorf("ai: anthropic stream: %w", decodeErr)
+				return p.redactError(fmt.Errorf("ai: anthropic stream: %w", decodeErr), req)
 			}
-			return wrapRequestError("anthropic", decodeErr)
+			return p.redactError(wrapRequestError("anthropic", decodeErr), req)
 		}
 		data := strings.TrimSpace(frame.Data)
 		if data == "" {
@@ -334,7 +334,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 			Type string `json:"type"`
 		}
 		if err := jsonx.Unmarshal([]byte(data), &envelope); err != nil {
-			return fmt.Errorf("%w: anthropic decode stream event: %v", ErrStreamProtocol, err)
+			return p.redactError(fmt.Errorf("%w: anthropic decode stream event: %v", ErrStreamProtocol, err), req)
 		}
 		if eventType == "" {
 			eventType = envelope.Type
@@ -351,7 +351,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				} `json:"message"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
-				return fmt.Errorf("%w: anthropic decode message_start: %v", ErrStreamProtocol, err)
+				return p.redactError(fmt.Errorf("%w: anthropic decode message_start: %v", ErrStreamProtocol, err), req)
 			}
 			if payload.Message.Usage != nil {
 				hasUsage = true
@@ -376,7 +376,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				} `json:"content_block"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
-				return fmt.Errorf("%w: anthropic decode content_block_start: %v", ErrStreamProtocol, err)
+				return p.redactError(fmt.Errorf("%w: anthropic decode content_block_start: %v", ErrStreamProtocol, err), req)
 			}
 			index := payload.Index
 			if err := validateAnthropicBlockIndex(index); err != nil {
@@ -442,7 +442,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				} `json:"delta"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
-				return fmt.Errorf("%w: anthropic decode content_block_delta: %v", ErrStreamProtocol, err)
+				return p.redactError(fmt.Errorf("%w: anthropic decode content_block_delta: %v", ErrStreamProtocol, err), req)
 			}
 			index := payload.Index
 			if err := validateAnthropicBlockIndex(index); err != nil {
@@ -507,7 +507,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				Index int `json:"index"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
-				return fmt.Errorf("%w: anthropic decode content_block_stop: %v", ErrStreamProtocol, err)
+				return p.redactError(fmt.Errorf("%w: anthropic decode content_block_stop: %v", ErrStreamProtocol, err), req)
 			}
 			if err := validateAnthropicBlockIndex(payload.Index); err != nil {
 				return err
@@ -521,7 +521,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				Usage *anthropicUsage `json:"usage"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
-				return fmt.Errorf("%w: anthropic decode message_delta: %v", ErrStreamProtocol, err)
+				return p.redactError(fmt.Errorf("%w: anthropic decode message_delta: %v", ErrStreamProtocol, err), req)
 			}
 			if payload.Usage != nil {
 				hasUsage = true
@@ -539,7 +539,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, fn func(Del
 				Error *anthropicErrorDetail `json:"error"`
 			}
 			if err := jsonx.Unmarshal([]byte(data), &payload); err != nil {
-				return fmt.Errorf("%w: anthropic decode error event: %v", ErrStreamProtocol, err)
+				return p.redactError(fmt.Errorf("%w: anthropic decode error event: %v", ErrStreamProtocol, err), req)
 			}
 			if payload.Error == nil {
 				return &ProviderError{Provider: "anthropic", Message: "stream error"}
@@ -957,7 +957,7 @@ func (p *AnthropicProvider) httpError(resp *http.Response, req Request) error {
 	if message == "" {
 		message = http.StatusText(resp.StatusCode)
 	}
-	message = redactPromptText(redactSecrets(message, p.apiKey), req)
+	message = redactProviderMessage(message, p.apiKey, req)
 	providerErr := &ProviderError{
 		Provider:   "anthropic",
 		Status:     resp.StatusCode,
@@ -970,6 +970,10 @@ func (p *AnthropicProvider) httpError(resp *http.Response, req Request) error {
 	return providerErr
 }
 
+func (p *AnthropicProvider) redactError(err error, req Request) error {
+	return redactProviderError(err, p.apiKey, req)
+}
+
 func (p *AnthropicProvider) providerErrorFor(detail *anthropicErrorDetail, status int, req Request) error {
 	if detail == nil {
 		detail = &anthropicErrorDetail{Message: "anthropic provider error"}
@@ -978,7 +982,7 @@ func (p *AnthropicProvider) providerErrorFor(detail *anthropicErrorDetail, statu
 		Provider: "anthropic",
 		Status:   status,
 		Type:     detail.Type,
-		Message:  redactPromptText(redactSecrets(detail.Message, p.apiKey), req),
+		Message:  redactProviderMessage(detail.Message, p.apiKey, req),
 	}
 	switch detail.Type {
 	case "overloaded_error":
@@ -1021,7 +1025,7 @@ func (p *AnthropicProvider) ListModels(ctx context.Context) ([]ModelInfo, error)
 	endpoint := p.baseURL + "/models?limit=1000"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("ai: anthropic models request: %w", err)
+		return nil, p.redactError(fmt.Errorf("ai: anthropic models request: %w", err), Request{})
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("anthropic-version", p.apiVersion)
@@ -1033,7 +1037,7 @@ func (p *AnthropicProvider) ListModels(ctx context.Context) ([]ModelInfo, error)
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, wrapRequestError("anthropic", err)
+		return nil, p.redactError(wrapRequestError("anthropic", err), Request{})
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1048,7 +1052,7 @@ func (p *AnthropicProvider) ListModels(ctx context.Context) ([]ModelInfo, error)
 		Error *anthropicErrorDetail `json:"error,omitempty"`
 	}
 	if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-		return nil, fmt.Errorf("ai: anthropic decode models response: %w", err)
+		return nil, p.redactError(fmt.Errorf("ai: anthropic decode models response: %w", err), Request{})
 	}
 	if decoded.Error != nil {
 		return nil, p.providerErrorFor(decoded.Error, 0, Request{})

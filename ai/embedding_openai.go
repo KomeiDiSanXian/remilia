@@ -106,6 +106,9 @@ func (p *OpenAIEmbeddingProvider) Embed(ctx context.Context, texts []string) ([]
 	if len(texts) > maxEmbeddingBatch {
 		return nil, fmt.Errorf("%w: %d texts exceeds batch limit %d", ErrEmbeddingTooLarge, len(texts), maxEmbeddingBatch)
 	}
+	redactErr := func(text string) string {
+		return p.redactInputs(text, texts)
+	}
 	body := struct {
 		Model string   `json:"model"`
 		Input []string `json:"input"`
@@ -115,11 +118,11 @@ func (p *OpenAIEmbeddingProvider) Embed(ctx context.Context, texts []string) ([]
 	}
 	raw, err := jsonx.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("ai: encode embedding request: %w", err)
+		return nil, redactErrorText(fmt.Errorf("%w: encode embedding request: %w", ErrEmbeddingUnavailable, err), redactErr)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/embeddings", bytes.NewReader(raw))
 	if err != nil {
-		return nil, fmt.Errorf("ai: embedding request: %w", err)
+		return nil, redactErrorText(fmt.Errorf("%w: embedding request: %w", ErrEmbeddingUnavailable, err), redactErr)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -131,7 +134,7 @@ func (p *OpenAIEmbeddingProvider) Embed(ctx context.Context, texts []string) ([]
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%w: %s", ErrEmbeddingUnavailable, p.redactInputs(err.Error(), texts))
+		return nil, redactErrorText(fmt.Errorf("%w: %w", ErrEmbeddingUnavailable, err), redactErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -149,7 +152,7 @@ func (p *OpenAIEmbeddingProvider) Embed(ctx context.Context, texts []string) ([]
 		} `json:"error,omitempty"`
 	}
 	if err := decodeLimitedJSON(resp.Body, &decoded); err != nil {
-		return nil, fmt.Errorf("%w: decode embedding response: %s", ErrEmbeddingUnavailable, p.redactInputs(err.Error(), texts))
+		return nil, redactErrorText(fmt.Errorf("%w: decode embedding response: %w", ErrEmbeddingUnavailable, err), redactErr)
 	}
 	if decoded.Error != nil {
 		return nil, &EmbeddingError{Provider: "openai", Message: p.redactInputs(decoded.Error.Message, texts)}
@@ -209,5 +212,5 @@ func (p *OpenAIEmbeddingProvider) redactInputs(text string, texts []string) stri
 	if p == nil || text == "" {
 		return text
 	}
-	return redactPromptText(redactSecrets(text, p.apiKey), embeddingRedactionRequest(texts))
+	return redactProviderMessage(text, p.apiKey, embeddingRedactionRequest(texts))
 }
