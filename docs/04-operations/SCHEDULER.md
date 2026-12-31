@@ -39,7 +39,7 @@
 保留边界：
 
 - 每个作业历史受 `history_limit` 条数限制，并可按 `history_retention` 淘汰过期记录。
-- 持久化作业数受 `max_jobs` 限制（优先回收 canceled/removed 最旧记录）；内存中已移除任务仍受原 `maxRetainedRemovedJobs=32` 上界约束。
+- 持久化作业数受 `max_jobs` 限制，但只回收终态记录（scheduler 的 canceled/removed，job 的 canceled/succeeded/failed）；活跃作业即使超过上限也会保留。回收成功后同步清理对应内存持久化基线（清除旧 `persistedRaw`），不删除仍注册的 job 内存条目/顺序，避免后续 CAS 继续使用已删除字节而永久冲突（#892）；内存中已移除任务仍受原 `maxRetainedRemovedJobs=32` 上界约束。
 - claim 记录超过 `claim_retention` 或超过 512 条时回收；清理发生在启动与每 64 次持久化后，计入 `retention_cleanup_total`。
 - 重启后即使插件尚未重新注册回调，`Status`/`History`/admin 读接口仍可读取持久化的作业定义、状态与历史；回调注册后继续执行并保留历史。
 - 显式取消/移除（`Remove`/`RemoveByPrefix` 或 admin `/job cancel`）会把 `canceled/removed` 写入持久记录：重启后在未重新注册同名任务时仍保持终态，不会自动复活已取消的一次性任务或结束的一次性任务。以同名重新注册（`Add`/`Every`/`After`/`AddCron*`）表示新的激活意图，会清除终态并按当前 schedule/interval/delay 重新计算 `next`（保留历史/计数用于可观测性）；非 owner 预准备阶段的重新注册在取得所有权后补写 active 记录，不会被旧终态覆盖。workflow 定时器的 reload/disable-enable/重启、插件 Host 生命周期与 `job.Manager` 的 Stop/Start/重启均依赖该语义恢复调度；纯内存模式保持 #176 的取消后可重注册行为。
@@ -84,8 +84,8 @@
 - 6 段（可选秒字段）：`秒 分 时 日 月 周`。
 - 命名描述符：`@yearly`/`@annually`、`@monthly`、`@weekly`、`@daily`/`@midnight`、`@hourly`。
 - IANA 时区：表达式前缀 `CRON_TZ=<IANA>` 或 `TZ=<IANA>`（显式前缀优先），或 `CronOptions.Timezone` / `Spec.Timezone` / `scheduler.timezone`。非法或 `Local` 时区被拒绝；内嵌 IANA tzdata 保证跨平台一致。
-- Jitter：`CronOptions.Jitter` / `Spec.Jitter` / `scheduler.jitter`，默认 0，必须 `>=0` 且 `<=24h`。偏移由 `hash(expr, baseTime, JitterSeed)` 确定性映射到 `[0, jitter]`，无状态、可复现；`NextBase` 可查看未抖动基础时间。
-- `Cron.Next(after)` 与 `Cron.Prev(before)`：`Prev` 返回严格早于 `before` 的最近触发时间（`NextBase`/`PrevBase` 返回未抖动基础时间；秒级、IANA 时区、DST gap/fold 均参与计算）。抖动不超过调度分辨率时 `Prev` 与 `Next` 链严格互逆；抖动大于分辨率时 `Next` 链可能跳过基础触发点，`Prev` 返回满足偏移语义的最近候选。供大型错过间隔反向选择最近触发点与计数使用（#688）。
+- Jitter：`CronOptions.Jitter` / `Spec.Jitter` / `scheduler.jitter`，默认 0，必须 `>=0` 且 `<=24h`。偏移由 `hash(expr, baseTime, JitterSeed)` 确定性映射到 `[0, jitter]`，无状态、可复现；`NextBase`/`PrevBase` 返回 `Next`/`Prev` 触发时间对应的未抖动基础触发点（触发时间 = 基础点 + 该点确定性偏移）。
+- `Cron.Next(after)` 与 `Cron.Prev(before)`：`Next` 返回严格晚于 `after` 的完整触发集合中最早的 jitter 后触发时间（跨基础触发点扫描全部候选，即使 jitter 大于调度间隔也不跳过重排后的更早触发点）；`Prev` 返回严格早于 `before` 的最近触发时间，二者互逆。`NextBase`/`PrevBase` 返回对应触发时间的基础点（秒级、IANA 时区、DST gap/fold 均参与计算）。供 missed 策略反向选择最近触发点与计数使用（#688/#892）。
 - DST 语义（按绝对时间线枚举 + 当时生效时区偏移验证，确定性且跨平台一致）：
   - **gap（春季跳变不存在本地时间）**：跳过，不补跑，也不顺延到跳变后；下一次为下一个合法墙钟匹配。
   - **fold（秋季回拨重复本地时间）**：两个绝对时刻各触发一次（同一本地墙钟出现两次）。

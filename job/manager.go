@@ -61,6 +61,7 @@ type Manager struct {
 
 	started  bool
 	stopping bool
+	stopDone chan struct{}
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -127,18 +128,18 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 		return ErrStopped
 	}
 	previous, exists := m.entries[spec.ID]
-	if exists && previous.orphan && previous.fn == nil {
-		// 持久化占位记录（无回调）允许被插件重新注册的回调替换。
-		exists = false
-		previous = nil
-	}
-	if exists && previous.state != StateCanceled {
-		return fmt.Errorf("%w: %s", ErrAlreadyRegistered, spec.ID)
-	}
-	// 修复 #382：已取消任务的旧 run 可能尚未退出（非协作任务忽略 ctx）。
-	// 旧 run 结束前拒绝重注册，确保同一 ID 永不并发执行。
-	if exists && previous.running {
-		return fmt.Errorf("%w: %s: canceled run still active", ErrOverlap, spec.ID)
+	// 持久化占位记录（无回调）允许被插件重新注册的回调替换；它已占用 m.order
+	// 中唯一位置，替换时不得再次追加，失败回滚时恢复原占位条目（#892）。
+	replacingOrphan := exists && previous.orphan && previous.fn == nil
+	if exists && !replacingOrphan {
+		if previous.state != StateCanceled {
+			return fmt.Errorf("%w: %s", ErrAlreadyRegistered, spec.ID)
+		}
+		// 修复 #382：已取消任务的旧 run 可能尚未退出（非协作任务忽略 ctx）。
+		// 旧 run 结束前拒绝重注册，确保同一 ID 永不并发执行。
+		if previous.running {
+			return fmt.Errorf("%w: %s: canceled run still active", ErrOverlap, spec.ID)
+		}
 	}
 	e := &entry{spec: spec, fn: fn, state: StatePending}
 	if persisted != nil {
@@ -152,7 +153,7 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 	}
 	if m.durableEnabled() {
 		if err := m.persistRegistrationLocked(e, persisted != nil); err != nil {
-			if previous != nil {
+			if exists {
 				m.entries[spec.ID] = previous
 			} else {
 				delete(m.entries, spec.ID)
@@ -165,7 +166,7 @@ func (m *Manager) Register(spec Spec, fn Func) error {
 	m.metrics.scheduled.Add(1)
 	if m.started && spec.Schedule != "" && e.state != StateCanceled {
 		if err := m.addCronLocked(e); err != nil {
-			if previous != nil {
+			if exists {
 				m.entries[spec.ID] = previous
 			} else {
 				delete(m.entries, spec.ID)
@@ -254,8 +255,12 @@ func (m *Manager) Stop(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	if m.stopping {
+		done := m.stopDone
 		m.mu.Unlock()
-		return nil
+		if done == nil {
+			return nil
+		}
+		return waitStopDone(ctx, done)
 	}
 	m.stopping = true
 	m.started = false
@@ -272,6 +277,8 @@ func (m *Manager) Stop(ctx context.Context) error {
 			e.cancel()
 		}
 	}
+	done := make(chan struct{})
+	m.stopDone = done
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -281,11 +288,21 @@ func (m *Manager) Stop(ctx context.Context) error {
 			m.scheduler.Remove(name)
 		}
 	}
-	done := make(chan struct{})
 	go func() {
 		m.wg.Wait()
 		close(done)
 	}()
+	return waitStopDone(ctx, done)
+}
+
+// waitStopDone 等待共享停止屏障完成或调用方 ctx 截止；所有并发/重复 Stop
+// 共用同一屏障，避免首个 Stop 超时后后续调用误报已完成（#892）。
+func waitStopDone(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	default:
+	}
 	select {
 	case <-done:
 		return nil

@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -605,12 +606,13 @@ func (s *Scheduler) loadDurableLocked() {
 	if !s.durableEnabled() || s.dur.loaded {
 		return
 	}
-	s.dur.loaded = true
 	items, err := s.dur.store.List(context.Background(), s.dur.namespace, "job/", 0)
 	if err != nil {
 		s.reportPersistError(fmt.Errorf("scheduler: list persisted jobs: %w", err))
 		return
 	}
+	// 仅在 List 成功后标记已加载；瞬时错误必须在下次访问时重试，避免永久隐藏持久作业。
+	s.dur.loaded = true
 	for _, item := range items {
 		rec, err := s.decodeJobRecord(item.Value)
 		if err != nil {
@@ -716,9 +718,10 @@ func (s *Scheduler) cleanupRetentionLocked() {
 		items, err := s.dur.store.List(context.Background(), s.dur.namespace, "job/", 0)
 		if err == nil && len(items) > maxJobs {
 			type candidate struct {
-				key string
-				at  time.Time
-				rem bool
+				key  string
+				name string
+				raw  []byte
+				at   time.Time
 			}
 			cands := make([]candidate, 0, len(items))
 			for _, item := range items {
@@ -726,12 +729,16 @@ func (s *Scheduler) cleanupRetentionLocked() {
 				if decErr != nil {
 					continue
 				}
-				cands = append(cands, candidate{key: item.Key, at: rec.UpdatedAt, rem: rec.Removed || rec.Canceled})
+				// 只回收已移除/已取消的终态记录；活跃任务即使超过 max_jobs 也必须保留，
+				// 避免删除其持久记录后内存 persistedRaw 失配导致后续 CAS 全部失败。
+				if !rec.Removed && !rec.Canceled {
+					continue
+				}
+				cands = append(cands, candidate{
+					key: item.Key, name: rec.Name, raw: item.Value, at: rec.UpdatedAt,
+				})
 			}
 			sort.Slice(cands, func(i, j int) bool {
-				if cands[i].rem != cands[j].rem {
-					return cands[i].rem
-				}
 				if !cands[i].at.Equal(cands[j].at) {
 					return cands[i].at.Before(cands[j].at)
 				}
@@ -749,6 +756,7 @@ func (s *Scheduler) cleanupRetentionLocked() {
 				}
 				deleted++
 				s.metrics.retentionCleanup.Add(1)
+				s.reconcileEvictedJobLocked(c.name, c.raw)
 			}
 		} else if err != nil {
 			s.reportPersistError(fmt.Errorf("scheduler: list persisted jobs for retention: %w", err))
@@ -797,6 +805,20 @@ func (s *Scheduler) cleanupRetentionLocked() {
 		}
 	}
 	_ = deleted
+}
+
+// reconcileEvictedJobLocked 在回收持久记录后清除对应内存任务的 persistedRaw，
+// 避免后续持久化继续用已删除记录的旧字节做 CAS 而永久冲突（#892）。
+// 终态任务仍保留在内存用于 Status/History 可观测性（受 maxRetainedRemovedJobs 约束）。
+func (s *Scheduler) reconcileEvictedJobLocked(name string, raw []byte) {
+	for _, j := range s.jobs {
+		if j.name != name {
+			continue
+		}
+		if len(j.persistedRaw) > 0 && bytes.Equal(j.persistedRaw, raw) {
+			j.persistedRaw = nil
+		}
+	}
 }
 
 // persistRegistrationLocked 持久化作业注册定义（#431）。

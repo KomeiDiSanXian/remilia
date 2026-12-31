@@ -134,14 +134,20 @@ func TestCronJitterDeterministicBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := a.Next(from)
-	if first.Before(time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)) || first.After(time.Date(2026, 1, 1, 0, 1, 5, 0, time.UTC)) {
+	if !first.After(from) {
+		t.Fatalf("jittered Next = %s, must be strictly after %s", first, from)
+	}
+	if base := a.NextBase(from); !base.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("NextBase = %s, want 00:00 (base of earliest jittered trigger after %s)", base, from)
+	}
+	if !first.Equal(a.NextBase(from).Add(a.jitterOffset(a.NextBase(from)))) {
+		t.Fatalf("Next = %s does not equal NextBase + jitter offset", first)
+	}
+	if first.Before(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || first.After(time.Date(2026, 1, 1, 0, 0, 5, 0, time.UTC)) {
 		t.Fatalf("jittered Next = %s out of bounds", first)
 	}
 	if second := b.Next(from); !second.Equal(first) {
 		t.Fatalf("jitter not deterministic: %s != %s", second, first)
-	}
-	if base := a.NextBase(from); !base.Equal(time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)) {
-		t.Fatalf("NextBase = %s", base)
 	}
 	otherSeed, err := ParseCronWithOptions("* * * * *", CronOptions{Jitter: 5 * time.Second, JitterSeed: 43})
 	if err != nil {

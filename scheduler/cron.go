@@ -391,31 +391,26 @@ func (c *Cron) Options() CronOptions {
 // Next 返回严格晚于 after 的下一次触发时间（已应用 jitter）。
 //
 // 未显式设置时区时沿用 after 所在时区；结果精确到秒（秒级表达式）或分钟。
+// jitter 大于调度间隔时会跨基础触发点重排，Next 扫描所有可能早于当前最佳
+// 候选的基础点并取最早的 jitter 后触发时间，不再只抖动单个 nextBase（#892）。
 func (c *Cron) Next(after time.Time) time.Time {
-	if c == nil {
-		return time.Time{}
-	}
-	loc := c.loc
-	if loc == nil {
-		loc = after.Location()
-		if loc == nil {
-			loc = time.UTC
-		}
-	}
-	base := c.nextBase(after, loc)
-	if base.IsZero() {
-		return time.Time{}
-	}
-	if c.jitter > 0 {
-		base = base.Add(c.jitterOffset(base))
-	}
+	next, _ := c.nextTrigger(after)
+	return next
+}
+
+// NextBase 返回 Next(after) 对应的未应用 jitter 的基础触发时间。
+//
+// 无 jitter 时与 Next 相同；有 jitter 时满足 Next(after) ==
+// NextBase(after)+jitterOffset(NextBase(after)) 且结果落在
+// [NextBase(after), NextBase(after)+Jitter] 内（#892）。
+func (c *Cron) NextBase(after time.Time) time.Time {
+	_, base := c.nextTrigger(after)
 	return base
 }
 
-// NextBase 返回未应用 jitter 的下一次基础触发时间。
-func (c *Cron) NextBase(after time.Time) time.Time {
+func (c *Cron) nextTrigger(after time.Time) (time.Time, time.Time) {
 	if c == nil {
-		return time.Time{}
+		return time.Time{}, time.Time{}
 	}
 	loc := c.loc
 	if loc == nil {
@@ -424,16 +419,57 @@ func (c *Cron) NextBase(after time.Time) time.Time {
 			loc = time.UTC
 		}
 	}
-	return c.nextBase(after, loc)
+	if c.jitter <= 0 {
+		base := c.nextBase(after, loc)
+		if base.IsZero() {
+			return time.Time{}, time.Time{}
+		}
+		base = base.In(loc)
+		return base, base
+	}
+	// 偏移范围 [0, jitter]：只有 base > after-jitter 才可能产生 > after 的触发。
+	// 触发时间不随 base 单调（jitter 大于间隔时可重排），因此继续扫描到 base
+	// 已经不小于当前最佳触发时间为止；后续 base 的触发时间 >= base 不可能更早。
+	var best, bestBase time.Time
+	start := after.Add(-c.jitter)
+	for b := c.nextBase(start, loc); !b.IsZero(); b = c.nextBase(b, loc) {
+		if !best.IsZero() && b.After(best) {
+			break
+		}
+		cand := b.Add(c.jitterOffset(b))
+		if !cand.After(after) {
+			continue
+		}
+		if best.IsZero() || cand.Before(best) || (cand.Equal(best) && b.After(bestBase)) {
+			best = cand
+			bestBase = b
+		}
+	}
+	if best.IsZero() {
+		return time.Time{}, time.Time{}
+	}
+	return best.In(loc), bestBase.In(loc)
 }
 
 // Prev 返回严格早于 before 的最近一次触发时间（已应用 jitter，#688）。
 //
 // 与 Next 使用相同的时区、DST gap/fold 与 jitter 语义；在 5 年搜索范围内找不到
-// 时返回零值。
+// 时返回零值。jitter 大于间隔时返回完整触发集合中严格早于 before 的最大值，
+// 与 Next 互为逆（#892）。
 func (c *Cron) Prev(before time.Time) time.Time {
+	prev, _ := c.prevTrigger(before)
+	return prev
+}
+
+// PrevBase 返回 Prev(before) 对应的未应用 jitter 的基础触发时间（#892）。
+func (c *Cron) PrevBase(before time.Time) time.Time {
+	_, base := c.prevTrigger(before)
+	return base
+}
+
+func (c *Cron) prevTrigger(before time.Time) (time.Time, time.Time) {
 	if c == nil || before.IsZero() {
-		return time.Time{}
+		return time.Time{}, time.Time{}
 	}
 	loc := c.loc
 	if loc == nil {
@@ -444,16 +480,18 @@ func (c *Cron) Prev(before time.Time) time.Time {
 	}
 	base := c.prevBase(before, loc)
 	if base.IsZero() {
-		return time.Time{}
+		return time.Time{}, time.Time{}
 	}
 	if c.jitter <= 0 {
-		return base
+		base = base.In(loc)
+		return base, base
 	}
-	var best time.Time
+	var best, bestBase time.Time
 	for b := base; !b.IsZero(); b = c.prevBase(b, loc) {
 		cand := b.Add(c.jitterOffset(b))
-		if cand.Before(before) && (best.IsZero() || cand.After(best)) {
+		if cand.Before(before) && (best.IsZero() || cand.After(best) || (cand.Equal(best) && b.After(bestBase))) {
 			best = cand
+			bestBase = b
 		}
 		// 更早的基础触发点最多得到 b_old+jitter < b+jitter；若当前 b+jitter 已不晚于
 		// 已知最佳候选，则继续向前不可能改善结果。
@@ -462,24 +500,9 @@ func (c *Cron) Prev(before time.Time) time.Time {
 		}
 	}
 	if best.IsZero() {
-		return time.Time{}
+		return time.Time{}, time.Time{}
 	}
-	return best.In(loc)
-}
-
-// PrevBase 返回未应用 jitter 的上一次基础触发时间。
-func (c *Cron) PrevBase(before time.Time) time.Time {
-	if c == nil || before.IsZero() {
-		return time.Time{}
-	}
-	loc := c.loc
-	if loc == nil {
-		loc = before.Location()
-		if loc == nil {
-			loc = time.UTC
-		}
-	}
-	return c.prevBase(before, loc)
+	return best.In(loc), bestBase.In(loc)
 }
 
 func (c *Cron) prevBase(before time.Time, loc *time.Location) time.Time {

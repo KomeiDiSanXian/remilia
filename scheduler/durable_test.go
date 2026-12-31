@@ -1099,6 +1099,9 @@ func TestSchedulerRetentionBoundsAndCleanupParity(t *testing.T) {
 				}
 			}
 		}
+		// 将 j0/j1 显式移除为终态；活跃 j2/j3 必须保留（#892）。
+		s.Remove("j0")
+		s.Remove("j1")
 		// 推进时钟触发历史时间保留淘汰。
 		clk.Set(clk.Now().Add(2 * time.Hour))
 		if err := s.RunNow(context.Background(), "j3"); err != nil {
