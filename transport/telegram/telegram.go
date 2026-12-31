@@ -1,7 +1,8 @@
 // Package telegram 是 v2 的 Telegram Bot 适配器（long polling）。
 //
 // 实现 Source/Codec/Sink：消息/编辑/回调/成员事件入站，发送/编辑/撤回/回应出站。
-// getUpdates 的 offset 在 Ack（spool 持久化成功）后推进，崩溃时最多重复投递。
+// getUpdates 的 offset 只在连续已 Ack（spool 持久化成功）的更新前缀上推进，
+// 失败/Nack 的更新保留 gap，崩溃或瞬时失败时最多重复投递（#901）。
 package telegram
 
 import (
@@ -62,8 +63,12 @@ type Adapter struct {
 	cfg    Config
 	client *http.Client
 
-	mu          sync.Mutex
-	offset      int64
+	mu     sync.Mutex
+	offset int64
+	// pending 记录已从 getUpdates 收到但尚未确认的 update_id 状态（#901）：
+	// true 表示已 Ack/CommitCursor（durable），false 表示未确认或 Nack。
+	// offset 只推进到最早未确认 gap 之前，禁止后续成功更新跳过失败更新。
+	pending     map[int64]bool
 	connected   bool
 	closed      bool
 	server      *http.Server
@@ -266,11 +271,13 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 		}
 	}
 	out := make([]transport.Delivery, 0, len(updates))
+	observed := make([]int64, 0, len(updates))
 	for _, u := range updates {
 		raw, err := jsonx.Marshal(u)
 		if err != nil {
 			continue
 		}
+		observed = append(observed, u.UpdateID)
 		cursor := transport.Cursor(fmt.Sprintf("tg:%d", u.UpdateID))
 		out = append(out, transport.Delivery{
 			Receipt: transport.Receipt(fmt.Sprintf("tg:%d", u.UpdateID)),
@@ -278,6 +285,13 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 			Cursor:  &cursor,
 		})
 	}
+	// #901：先登记整批未确认更新，随后乱序到达的 Ack/CommitCursor 才能看到
+	// 更早的 gap，避免 offset 直接跳到批内最大 update_id+1。
+	a.mu.Lock()
+	for _, id := range observed {
+		a.observeUpdateLocked(id)
+	}
+	a.mu.Unlock()
 	return out, nil
 }
 
@@ -311,39 +325,119 @@ func (a *Adapter) clearPollError() {
 	a.mu.Unlock()
 }
 
-// Ack 在 spool 持久化后推进 offset。
+// Ack 在 spool 持久化后确认该 update，并只推进连续已确认前缀的 offset（#901）。
 func (a *Adapter) Ack(_ context.Context, receipt transport.Receipt) error {
 	id, ok := parseReceipt(receipt)
 	if !ok {
 		return nil
 	}
 	a.mu.Lock()
-	if id+1 > a.offset {
-		a.offset = id + 1
+	a.ackUpdateLocked(id)
+	a.mu.Unlock()
+	return nil
+}
+
+// Nack 保留失败 update 的未确认 gap，不推进 offset；后续 Ack/CommitCursor
+// 不得跳过该 gap，下轮 getUpdates 会从 gap 重新拉取（#901）。
+func (a *Adapter) Nack(_ context.Context, receipt transport.Receipt, _ error) error {
+	id, ok := parseReceipt(receipt)
+	if !ok {
+		return nil
+	}
+	a.mu.Lock()
+	if id >= a.offset {
+		if a.pending == nil {
+			a.pending = make(map[int64]bool)
+		}
+		if _, exists := a.pending[id]; !exists {
+			a.pending[id] = false
+		}
+		a.advanceOffsetLocked()
 	}
 	a.mu.Unlock()
 	return nil
 }
 
-// Nack 是 no-op：offset 不推进，下轮会重投。
-func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
-
-// CommitCursor 在 spool 持久化后推进 offset。
+// CommitCursor 在 spool 持久化后确认游标对应 update，同样受未确认 gap 约束（#901）。
 func (a *Adapter) CommitCursor(_ context.Context, cursor transport.Cursor) error {
-	s := string(cursor)
-	if !strings.HasPrefix(s, "tg:") {
-		return nil
-	}
-	id, err := strconv.ParseInt(strings.TrimPrefix(s, "tg:"), 10, 64)
-	if err != nil {
+	id, ok := parseReceipt(transport.Receipt(cursor))
+	if !ok {
 		return nil
 	}
 	a.mu.Lock()
-	if id+1 > a.offset {
-		a.offset = id + 1
-	}
+	a.ackUpdateLocked(id)
 	a.mu.Unlock()
 	return nil
+}
+
+// observeUpdateLocked 把 getUpdates 返回的 update 登记为未确认（#901）。
+// 已确认（id < offset）或已在跟踪中的更新保持原状态，避免重投把已 Ack 状态回退。
+func (a *Adapter) observeUpdateLocked(id int64) {
+	if id < a.offset {
+		return
+	}
+	if a.pending == nil {
+		a.pending = make(map[int64]bool)
+	}
+	if _, ok := a.pending[id]; !ok {
+		a.pending[id] = false
+	}
+}
+
+// ackUpdateLocked 标记 update 已 durable，并按最早未确认 gap 推进 offset（#901）。
+func (a *Adapter) ackUpdateLocked(id int64) {
+	if id < a.offset {
+		return
+	}
+	if a.pending == nil {
+		a.pending = make(map[int64]bool)
+	}
+	a.pending[id] = true
+	a.advanceOffsetLocked()
+}
+
+// advanceOffsetLocked 计算连续已确认前缀之后的 offset（#901）：
+// 若仍有未确认的已观察更新，offset 最多推进到最小的未确认 update_id；
+// 否则推进到已确认最大 update_id+1。越过 offset 的已确认记录会被清理。
+func (a *Adapter) advanceOffsetLocked() {
+	if len(a.pending) == 0 {
+		return
+	}
+	var (
+		minUnacked int64
+		maxAcked   int64
+		hasUnacked bool
+		hasAcked   bool
+	)
+	for id, acked := range a.pending {
+		if id < a.offset {
+			continue
+		}
+		if acked {
+			if !hasAcked || id > maxAcked {
+				maxAcked, hasAcked = id, true
+			}
+			continue
+		}
+		if !hasUnacked || id < minUnacked {
+			minUnacked, hasUnacked = id, true
+		}
+	}
+	switch {
+	case hasUnacked:
+		if minUnacked > a.offset {
+			a.offset = minUnacked
+		}
+	case hasAcked:
+		if maxAcked+1 > a.offset {
+			a.offset = maxAcked + 1
+		}
+	}
+	for id := range a.pending {
+		if id < a.offset {
+			delete(a.pending, id)
+		}
+	}
 }
 
 // Shard 表示 Telegram 无分片。
