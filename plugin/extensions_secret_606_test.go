@@ -352,8 +352,8 @@ func TestExtensionsSecretsNewSessionUsesRegistrySchemaThroughHost606(t *testing.
 	}
 	t.Cleanup(func() { _ = host.Stop(context.Background()) })
 	health := ext.Health()
-	if len(health) != 1 || !strings.Contains(health[0].Reason, secret) {
-		t.Fatalf("health fixture reason = %+v", health)
+	if len(health) != 1 || strings.Contains(health[0].Reason, secret) || !strings.Contains(health[0].Reason, "<redacted>") {
+		t.Fatalf("health reason not redacted at ingest = %+v", health)
 	}
 	if !containsString(health[0].Secrets, secret) {
 		t.Fatalf("health entry secrets = %v, want %q", health[0].Secrets, secret)

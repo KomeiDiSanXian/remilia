@@ -58,6 +58,33 @@ func (r *AIToolRegistrar) List() []coreai.Tool {
 	return r.session.listAITools()
 }
 
+// withSessionTarget 沿后继链找到当前生效会话并在其会话锁内执行 fn。
+// Setup 会话在 Activate/同实例 Reload 后保持未关闭以复用健康句柄，但 AI 工具
+// 与健康变更必须落到当前会话，不能基于旧快照覆盖当前注册（#913）。
+func (s *extensionSession) withSessionTarget(fn func(*extensionSession) error) error {
+	if s == nil {
+		return ErrExtensionClosed
+	}
+	cur := s
+	for hops := 0; cur != nil && hops < 64; hops++ {
+		cur.mu.Lock()
+		if cur.closed {
+			cur.mu.Unlock()
+			return ErrExtensionClosed
+		}
+		if cur.successor != nil {
+			next := cur.successor
+			cur.mu.Unlock()
+			cur = next
+			continue
+		}
+		err := fn(cur)
+		cur.mu.Unlock()
+		return err
+	}
+	return ErrExtensionClosed
+}
+
 func (s *extensionSession) addAITool(tool coreai.Tool, exec coreai.ToolExecutor) error {
 	if s == nil {
 		return ErrExtensionClosed
@@ -72,44 +99,46 @@ func (s *extensionSession) addAITool(tool coreai.Tool, exec coreai.ToolExecutor)
 	if err != nil {
 		return err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrExtensionClosed
-	}
-	if s.aiTools == nil {
-		s.aiTools = make(map[string]coreai.ToolRegistration)
-	}
-	if s.aiAddedTools == nil {
-		s.aiAddedTools = make(map[string]bool)
-	}
-	if s.aiAddedTools[exposed] {
-		return fmt.Errorf("%w: tool %q: %w", ErrExtensionDuplicate, exposed, coreai.ErrToolConflict)
-	}
-	prev, hadPrev := s.aiTools[exposed]
-	prevAdded := s.aiAddedTools[exposed]
-	if !hadPrev && len(s.aiTools) >= coreai.MaxToolsPerOwner {
-		return fmt.Errorf("%w: plugin %q exceeds %d AI tools", ErrExtensionInvalid, s.plugin, coreai.MaxToolsPerOwner)
-	}
-	s.aiTools[exposed] = coreai.ToolRegistration{Tool: normalized, Executor: exec}
-	s.aiAddedTools[exposed] = true
-	if s.committed {
-		if err := s.publishAIToolsLocked(); err != nil {
-			if hadPrev {
-				s.aiTools[exposed] = prev
-			} else {
-				delete(s.aiTools, exposed)
-			}
-			if prevAdded {
-				s.aiAddedTools[exposed] = true
-			} else {
-				delete(s.aiAddedTools, exposed)
-			}
-			return err
+	registration := coreai.ToolRegistration{Tool: normalized, Executor: exec}
+	return s.withSessionTarget(func(target *extensionSession) error {
+		if target.aiTools == nil {
+			target.aiTools = make(map[string]coreai.ToolRegistration)
 		}
-	}
-	return nil
+		if target.aiAddedTools == nil {
+			target.aiAddedTools = make(map[string]bool)
+		}
+		if target.aiAddedTools[exposed] {
+			return fmt.Errorf("%w: tool %q: %w", ErrExtensionDuplicate, exposed, coreai.ErrToolConflict)
+		}
+		prev, hadPrev := target.aiTools[exposed]
+		prevAdded := target.aiAddedTools[exposed]
+		if !hadPrev && len(target.aiTools) >= coreai.MaxToolsPerOwner {
+			return fmt.Errorf("%w: plugin %q exceeds %d AI tools", ErrExtensionInvalid, target.plugin, coreai.MaxToolsPerOwner)
+		}
+		target.aiTools[exposed] = registration
+		target.aiAddedTools[exposed] = true
+		if target.committed {
+			if err := target.publishAIToolsLocked(); err != nil {
+				if hadPrev {
+					target.aiTools[exposed] = prev
+				} else {
+					delete(target.aiTools, exposed)
+				}
+				if prevAdded {
+					target.aiAddedTools[exposed] = true
+				} else {
+					delete(target.aiAddedTools, exposed)
+				}
+				return err
+			}
+		} else {
+			if target.aiStaged == nil {
+				target.aiStaged = make(map[string]aiToolStage)
+			}
+			target.aiStaged[exposed] = aiToolStage{reg: registration}
+		}
+		return nil
+	})
 }
 
 func (s *extensionSession) removeAITool(name string) error {
@@ -121,67 +150,74 @@ func (s *extensionSession) removeAITool(name string) error {
 		return nil
 	}
 	exposed := coreai.PluginToolName(s.plugin, name)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrExtensionClosed
-	}
-	prev, ok := s.aiTools[exposed]
-	if !ok {
-		return nil
-	}
-	prevAdded := s.aiAddedTools[exposed]
-	delete(s.aiTools, exposed)
-	delete(s.aiAddedTools, exposed)
-	if s.committed {
-		if err := s.publishAIToolsLocked(); err != nil {
-			s.aiTools[exposed] = prev
-			s.aiAddedTools[exposed] = prevAdded
-			return err
+	return s.withSessionTarget(func(target *extensionSession) error {
+		prev, ok := target.aiTools[exposed]
+		if !ok {
+			return nil
 		}
-	}
-	return nil
+		prevAdded := target.aiAddedTools[exposed]
+		delete(target.aiTools, exposed)
+		delete(target.aiAddedTools, exposed)
+		if target.committed {
+			if err := target.publishAIToolsLocked(); err != nil {
+				target.aiTools[exposed] = prev
+				target.aiAddedTools[exposed] = prevAdded
+				return err
+			}
+		} else {
+			if target.aiStaged == nil {
+				target.aiStaged = make(map[string]aiToolStage)
+			}
+			target.aiStaged[exposed] = aiToolStage{remove: true}
+		}
+		return nil
+	})
 }
 
 func (s *extensionSession) listAITools() []coreai.Tool {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.aiTools) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(s.aiTools))
-	for name := range s.aiTools {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]coreai.Tool, 0, len(names))
-	for _, name := range names {
-		reg := s.aiTools[name]
-		tool := reg.Tool
-		if len(tool.Schema) > 0 {
-			tool.Schema = append([]byte(nil), tool.Schema...)
+	var out []coreai.Tool
+	_ = s.withSessionTarget(func(target *extensionSession) error {
+		if len(target.aiTools) == 0 {
+			return nil
 		}
-		out = append(out, tool)
-	}
+		names := make([]string, 0, len(target.aiTools))
+		for name := range target.aiTools {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		out = make([]coreai.Tool, 0, len(names))
+		for _, name := range names {
+			reg := target.aiTools[name]
+			tool := reg.Tool
+			if len(tool.Schema) > 0 {
+				tool.Schema = append([]byte(nil), tool.Schema...)
+			}
+			out = append(out, tool)
+		}
+		return nil
+	})
 	return out
 }
 
 func (s *extensionSession) aiToolSnapshotLocked() []coreai.ToolRegistration {
-	if len(s.aiTools) == 0 {
+	return aiToolSnapshotFromMap(s.aiTools)
+}
+
+func aiToolSnapshotFromMap(tools map[string]coreai.ToolRegistration) []coreai.ToolRegistration {
+	if len(tools) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(s.aiTools))
-	for name := range s.aiTools {
+	names := make([]string, 0, len(tools))
+	for name := range tools {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	out := make([]coreai.ToolRegistration, 0, len(names))
 	for _, name := range names {
-		reg := s.aiTools[name]
+		reg := tools[name]
 		tool := reg.Tool
 		if len(tool.Schema) > 0 {
 			tool.Schema = append([]byte(nil), tool.Schema...)
@@ -192,10 +228,13 @@ func (s *extensionSession) aiToolSnapshotLocked() []coreai.ToolRegistration {
 }
 
 func (s *extensionSession) publishAIToolsLocked() error {
+	return s.publishAIToolsSnapshotLocked(s.aiToolSnapshotLocked())
+}
+
+func (s *extensionSession) publishAIToolsSnapshotLocked(snapshot []coreai.ToolRegistration) error {
 	if s == nil || s.host == nil || s.host.aiTools == nil {
 		return nil
 	}
-	snapshot := s.aiToolSnapshotLocked()
 	if len(snapshot) == 0 {
 		s.host.aiTools.RemoveOwner(s.ownerKey)
 		return nil
