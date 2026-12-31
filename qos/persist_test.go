@@ -73,6 +73,43 @@ func quotaStateBackends() []quotaStateBackend {
 	}
 }
 
+// quotaStateBackendsWithRedis 追加 Redis 后端（REDIS_URL 未设置时显式 skip），
+// 供 #895 的所有后端 fencing 契约测试覆盖 memory/file/sqlite/redis。
+func quotaStateBackendsWithRedis() []quotaStateBackend {
+	backends := quotaStateBackends()
+	return append(backends, quotaStateBackend{name: "redis", open: func(t *testing.T) (state.Store, func()) {
+		rawURL := os.Getenv("REDIS_URL")
+		if rawURL == "" {
+			t.Skip("REDIS_URL not set; Redis quota persistence integration test skipped")
+		}
+		parsed, err := redis.ParseURL(rawURL)
+		if err != nil {
+			t.Fatalf("ParseURL: %v", err)
+		}
+		client := redis.NewClient(parsed)
+		ctx := context.Background()
+		if err := client.Ping(ctx).Err(); err != nil {
+			_ = client.Close()
+			t.Fatalf("Ping: %v", err)
+		}
+		prefix := testutil.UniqueName(t, "qos-persist-") + ":"
+		s, err := redisstore.Open(ctx, redisstore.Config{Client: client, Prefix: prefix})
+		if err != nil {
+			_ = client.Close()
+			t.Fatalf("redisstore.Open: %v", err)
+		}
+		return s, func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			keys, _ := client.Keys(cleanupCtx, prefix+"*").Result()
+			if len(keys) > 0 {
+				_ = client.Del(cleanupCtx, keys...).Err()
+			}
+			_ = client.Close()
+		}
+	}})
+}
+
 func TestLimiterPersistentContinuityFencingDayRollover630(t *testing.T) {
 	for _, backend := range quotaStateBackends() {
 		t.Run(backend.name, func(t *testing.T) {

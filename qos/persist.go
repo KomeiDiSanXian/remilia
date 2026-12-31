@@ -191,8 +191,9 @@ func (l *Limiter) checkOwnership(epoch uint64) error {
 	if l.persist == nil || l.persist.ownership == nil {
 		return nil
 	}
-	cur := l.persist.ownership.Epoch()
-	if cur > 0 && !l.persist.ownership.Owned() {
+	ownership := l.persist.ownership
+	cur := ownership.Epoch()
+	if !ownership.Owned() {
 		return ErrNotOwner
 	}
 	if epoch > cur {
@@ -239,10 +240,13 @@ func (l *Limiter) allowPersistent(ctx context.Context, ref identity.AccountRef, 
 			if pb.Account != "" && pb.Account != ref.Key() {
 				return 0, fmt.Errorf("%w: account mismatch %q", ErrQuotaStateUnavailable, pb.Account)
 			}
-			if oerr := l.checkOwnership(pb.Epoch); oerr != nil {
-				return 0, oerr
-			}
-		} else {
+		}
+		// #895：缺失记录创建与已有记录更新都必须先校验 lease 所有权/epoch，
+		// 失租或自围栏的旧 owner 不得评估并 CAS 创建持久化配额状态。
+		if oerr := l.checkOwnership(pb.Epoch); oerr != nil {
+			return 0, oerr
+		}
+		if missing {
 			raw = nil
 			pb = persistedBucket{
 				Schema:       persistSchemaVersion,
