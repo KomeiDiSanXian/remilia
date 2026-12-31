@@ -189,8 +189,11 @@ func bearerToken(header string) string {
 }
 
 // isReadMethod 报告请求是否属于只读方法。
+//
+// 方法名按大小写无关、去除首尾空白后归类，与 plugin.ExtensionRegistry 的
+// 路由查找和插件 admin 路由分派保持一致（#920）。
 func isReadMethod(method string) bool {
-	switch method {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	default:

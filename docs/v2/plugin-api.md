@@ -646,7 +646,8 @@ pctx.AdminRoutes.Add(plugin.AdminRoute{
 
 - 挂载路径：`/api/v1/plugins/<plugin>/<path>`；account scope 为 `/api/v1/plugins/<plugin>/accounts/<tenant>/<platform>/<account>/<path>`，天然按插件/账号命名空间隔离，冲突在发布时以 `ErrExtensionConflict` 拒绝。
 - 派发沿用 admin auth 中间件，并再次校验 `RequiredRole`（viewer < operator < owner）；非 GET 方法仍受全局 operator 下限保护。未授权/缺 token 请求返回 401/403 并写审计，不进入 handler。
-- 安全边界：请求体最多 1 MiB（超限 413）；响应在独立超时内缓冲，最多 256 KiB（超限 502）；handler panic 恢复为 500 `plugin_panic`；错误、响应头与响应体（含常见 Bearer/userinfo/query 凭据形态与 token/配置密钥，包括 `ConfigTypeSecret`/`Secret:true` 任意键名值，#606）统一脱敏为 `<redacted>`；危险/非法响应头被丢弃。
+- 非读方法（POST/PUT/PATCH/DELETE，方法名按大小写规范化）进入控制面写 mutation 路径（#920）：支持 `Idempotency-Key` 重放/冲突与副作用去重，响应缓冲后按原始状态码/正文/白名单响应头（含 `Content-Type`）重放；成功、handler 失败、角色拒绝、超时、panic、请求/响应超限与未匹配写路由均写审计（`plugin.route.<plugin>`，target `<METHOD> <path>`，含 actor/role/request-id/status/result，秘密脱敏）。GET/HEAD 读方法保持原只读行为，不要求/不消费幂等键。5xx 与超时不写入幂等记录（与其他写端点一致）。
+- 安全边界：请求体最多 1 MiB（超限 413）；响应在独立超时内缓冲，最多 256 KiB（超限 502）；handler panic 恢复为 500 `plugin_panic`；错误、响应头与响应体（含常见 Bearer/userinfo/query 凭据形态与 token/配置密钥，包括 `ConfigTypeSecret`/`Secret:true` 任意键名值，#606）以及 JSON 转义变体统一脱敏为 `<redacted>`；危险/非法响应头被丢弃。插件在请求处理期间被禁用/重载时，按请求开始时的路由快照脱敏响应与审计（旧配置秘密不会因注册表快照切换而泄漏）。
 
 ### 生命周期
 

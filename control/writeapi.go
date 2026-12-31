@@ -253,6 +253,19 @@ type mutation struct {
 	// AuditExtra 可选；在业务执行结束、审计落盘前补充结构化字段（例如
 	// config.write 的脱敏差异摘要）。403/幂等冲突等未进入 Run 的路径不会调用。
 	AuditExtra func(event *AuditEvent, status int, err error)
+	// RedactSecrets 可选；在审计与重放响应写出前额外替换的请求级秘密快照。
+	// 插件 admin 路由匹配时记录当前配置密钥，避免插件在请求并发期间被禁用/
+	// 重载后从当前注册表快照消失而导致审计或重放泄漏（#920）。
+	RedactSecrets []string
+}
+
+// rawMutationResponse 是 mutation 回调直接产生的原始 HTTP 响应（目前用于插件
+// admin 写路由）。非 nil 时 executeMutation 跳过 JSON 信封序列化，但保留状态、
+// 响应头与正文，并继续执行脱敏、幂等记录/重放与审计。
+type rawMutationResponse struct {
+	Status int
+	Header http.Header
+	Body   []byte
 }
 
 type keyLock struct {
@@ -272,7 +285,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 	w.Header().Set(HeaderRequestID, requestID)
 	w.Header().Set("Cache-Control", "no-store")
 	if !actor.Role.Allows(m.Required) {
-		s.audit(AuditEvent{
+		s.auditMutationEvent(m, AuditEvent{
 			Action: m.Action, Target: m.Target, Account: m.Account,
 			Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
 			RequestID: requestID, Result: AuditResultDenied, Status: http.StatusForbidden,
@@ -291,7 +304,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 		return
 	}
 	if !validIdempotencyKey(key) {
-		s.audit(AuditEvent{
+		s.auditMutationEvent(m, AuditEvent{
 			Action: m.Action, Target: m.Target, Account: m.Account,
 			Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
 			RequestID: requestID, Result: AuditResultFailure, Status: http.StatusBadRequest,
@@ -308,7 +321,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 	defer unlock()
 	fingerprints, err := requestFingerprintsFor(r)
 	if err != nil {
-		s.audit(AuditEvent{
+		s.auditMutationEvent(m, AuditEvent{
 			Action: m.Action, Target: m.Target, Account: m.Account,
 			Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
 			RequestID: requestID, Result: AuditResultFailure, Status: http.StatusRequestEntityTooLarge,
@@ -321,7 +334,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 	}
 	if record, found := s.cfg.Idempotency.Get(key); found {
 		if !fingerprints.matches(record.RequestHash) {
-			s.audit(AuditEvent{
+			s.auditMutationEvent(m, AuditEvent{
 				Action: m.Action, Target: m.Target, Account: m.Account,
 				Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
 				RequestID: requestID, Result: AuditResultConflict, Status: http.StatusConflict,
@@ -335,12 +348,14 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 			return
 		}
 		w.Header().Set(HeaderIdempotent, "true")
-		w.Header().Set("Content-Type", "application/json")
-		s.applyReplayHeaders(w.Header(), record.Headers)
+		s.applyReplayHeaders(w.Header(), record.Headers, m.RedactSecrets...)
+		if w.Header().Get("Content-Type") == "" && len(record.Body) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		w.WriteHeader(record.Status)
 		// 旧版本记录可能未脱敏；重放前再做一次兜底清洗，避免历史文件泄漏秘密。
-		_, _ = io.WriteString(w, s.scrubTokens(record.Body))
-		s.audit(AuditEvent{
+		_, _ = io.WriteString(w, s.scrubMutationValue(record.Body, m.RedactSecrets))
+		s.auditMutationEvent(m, AuditEvent{
 			Action: m.Action, Target: m.Target, Account: m.Account,
 			Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
 			RequestID: requestID, Result: AuditResultReplayed, Status: record.Status,
@@ -367,19 +382,41 @@ func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutat
 	if status <= 0 {
 		status = http.StatusOK
 	}
-	// 先对结构化 payload 做预序列化脱敏，再做 JSON 转义变体兜底清洗；在线响应与
-	// 幂等记录共用同一份已脱敏字节，确保落盘记录不含秘密（#919）。
-	payload = s.redactPayload(payload)
-	raw, err := jsonx.Marshal(payload)
-	if err != nil {
-		status = http.StatusInternalServerError
-		raw, _ = jsonx.Marshal(errorResponse{Error: "encode response", Code: "internal", RequestID: requestID})
-		if opErr == nil {
-			opErr = err
-		}
+	rawResp, isRaw := payload.(*rawMutationResponse)
+	if rawResp == nil {
+		isRaw = false
 	}
-	raw = []byte(s.scrubTokens(string(raw)))
-	headers := s.captureReplayableResponseHeaders(w.Header())
+	var raw []byte
+	if isRaw {
+		if rawResp.Status > 0 {
+			status = rawResp.Status
+		}
+		for name, values := range rawResp.Header {
+			if name == "" {
+				continue
+			}
+			w.Header()[name] = append([]string(nil), values...)
+		}
+		w.Header().Set(HeaderRequestID, requestID)
+		w.Header().Set("Cache-Control", "no-store")
+		raw = append([]byte(nil), rawResp.Body...)
+		raw = []byte(s.scrubMutationValue(string(raw), m.RedactSecrets))
+	} else {
+		// 先对结构化 payload 做预序列化脱敏，再做 JSON 转义变体兜底清洗；在线响应与
+		// 幂等记录共用同一份已脱敏字节，确保落盘记录不含秘密（#919）。
+		payload = s.redactPayload(payload)
+		var err error
+		raw, err = jsonx.Marshal(payload)
+		if err != nil {
+			status = http.StatusInternalServerError
+			raw, _ = jsonx.Marshal(errorResponse{Error: "encode response", Code: "internal", RequestID: requestID})
+			if opErr == nil {
+				opErr = err
+			}
+		}
+		raw = []byte(s.scrubTokens(string(raw)))
+	}
+	headers := s.captureReplayableResponseHeaders(w.Header(), m.RedactSecrets...)
 	if opErr == nil && status >= http.StatusBadRequest {
 		opErr = errors.New(http.StatusText(status))
 	}
@@ -418,11 +455,34 @@ func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutat
 	if m.AuditExtra != nil {
 		m.AuditExtra(&event, status, opErr)
 	}
-	s.audit(event)
+	s.auditMutationEvent(m, event)
 
-	w.Header().Set("Content-Type", "application/json")
+	if !isRaw {
+		w.Header().Set("Content-Type", "application/json")
+	}
 	w.WriteHeader(status)
 	_, _ = w.Write(raw)
+}
+
+// auditMutationEvent 在写入审计前额外应用请求级秘密快照（#920）。
+func (s *Server) auditMutationEvent(m mutation, event AuditEvent) {
+	for _, secret := range m.RedactSecrets {
+		if secret != "" {
+			redactAuditEvent(&event, secret)
+		}
+	}
+	s.audit(event)
+}
+
+// scrubMutationValue 用全局秘密与请求级秘密快照清洗字符串（#919/#920）。
+func (s *Server) scrubMutationValue(value string, extraSecrets []string) string {
+	value = s.scrubTokens(value)
+	for _, secret := range extraSecrets {
+		if secret != "" {
+			value = redactValue(value, secret)
+		}
+	}
+	return value
 }
 
 // runMutation 隔离回调 panic，避免一个插件/任务故障拖垮整个 admin server。
@@ -496,10 +556,11 @@ func validIdempotencyKey(key string) bool {
 
 // replayableResponseHeaders 是幂等记录持久化并在重放时恢复的响应头白名单。
 //
-// 目前写端点会设置 ETag（配置写入/校验/回滚）；Location/Retry-After 为后续
-// 写端点保留。共同响应头（Content-Type/Cache-Control/X-Request-Id）由重放路径
-// 按当前请求重新生成，不写入记录。
-var replayableResponseHeaders = []string{"ETag", "Location", "Retry-After"}
+// 核心写端点会设置 ETag（配置写入/校验/回滚）；Location/Retry-After 为后续
+// 写端点保留；Content-Type 用于插件 admin 原始响应（#920）在重放时保持首次
+// 响应类型（旧记录缺少该字段时仍按 JSON 响应处理）。Cache-Control/X-Request-Id
+// 始终由重放路径按当前请求重新生成，不写入记录。
+var replayableResponseHeaders = []string{"ETag", "Location", "Retry-After", "Content-Type"}
 
 func normalizeReplayableResponseHeader(name string) (string, bool) {
 	for _, allowed := range replayableResponseHeaders {
@@ -517,15 +578,16 @@ func sanitizeReplayHeaderValue(value string) string {
 }
 
 // captureReplayableResponseHeaders 读取并脱敏白名单响应头，同时把脱敏值写回
-// 在线响应，保证在线响应与幂等记录一致（#919）。
-func (s *Server) captureReplayableResponseHeaders(header http.Header) map[string]string {
+// 在线响应，保证在线响应与幂等记录一致（#919/#920）。extraSecrets 为可选的
+// 请求级秘密快照。
+func (s *Server) captureReplayableResponseHeaders(header http.Header, extraSecrets ...string) map[string]string {
 	var captured map[string]string
 	for _, name := range replayableResponseHeaders {
 		values := header.Values(name)
 		if len(values) == 0 {
 			continue
 		}
-		cleaned := sanitizeReplayHeaderValue(s.scrubTokens(strings.Join(values, ", ")))
+		cleaned := sanitizeReplayHeaderValue(s.scrubMutationValue(strings.Join(values, ", "), extraSecrets))
 		if cleaned == "" {
 			continue
 		}
@@ -539,13 +601,13 @@ func (s *Server) captureReplayableResponseHeaders(header http.Header) map[string
 }
 
 // applyReplayHeaders 恢复幂等记录中的白名单响应头并再次脱敏（兼容旧记录）。
-func (s *Server) applyReplayHeaders(header http.Header, saved map[string]string) {
+func (s *Server) applyReplayHeaders(header http.Header, saved map[string]string, extraSecrets ...string) {
 	for name, value := range saved {
 		allowed, ok := normalizeReplayableResponseHeader(name)
 		if !ok {
 			continue
 		}
-		cleaned := sanitizeReplayHeaderValue(s.scrubTokens(value))
+		cleaned := sanitizeReplayHeaderValue(s.scrubMutationValue(value, extraSecrets))
 		if cleaned == "" {
 			continue
 		}
