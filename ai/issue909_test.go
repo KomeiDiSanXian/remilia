@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 )
@@ -29,6 +31,55 @@ type issue909FailingBody struct {
 
 func (b issue909FailingBody) Read([]byte) (int, error) { return 0, b.err }
 func (b issue909FailingBody) Close() error             { return nil }
+
+func issue909LowerPercent(text string) string {
+	raw := []byte(text)
+	for i := 0; i+2 < len(raw); i++ {
+		if raw[i] != '%' {
+			continue
+		}
+		for k := i + 1; k <= i+2; k++ {
+			if raw[k] >= 'A' && raw[k] <= 'F' {
+				raw[k] = raw[k] - 'A' + 'a'
+			}
+		}
+		i += 2
+	}
+	return string(raw)
+}
+
+type issue909EncodedURLForm struct {
+	name  string
+	value string
+}
+
+func issue909URLForms(secret string) []issue909EncodedURLForm {
+	query := url.QueryEscape(secret)
+	query20 := strings.ReplaceAll(query, "+", "%20")
+	path := url.PathEscape(secret)
+	raw := []issue909EncodedURLForm{
+		{name: "query_escape", value: query},
+		{name: "query_pct20", value: query20},
+		{name: "path_escape", value: path},
+		{name: "query_raw_slash", value: strings.ReplaceAll(query, "%2F", "/")},
+		{name: "query_pct20_raw_slash", value: strings.ReplaceAll(query20, "%2F", "/")},
+		{name: "path_raw_slash", value: strings.ReplaceAll(path, "%2F", "/")},
+	}
+	seen := make(map[string]bool)
+	out := make([]issue909EncodedURLForm, 0, len(raw)*2)
+	add := func(name, value string) {
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		out = append(out, issue909EncodedURLForm{name: name, value: value})
+	}
+	for _, form := range raw {
+		add(form.name, form.value)
+		add(form.name+"_lower_percent", issue909LowerPercent(form.value))
+	}
+	return out
+}
 
 type issue909Provider interface {
 	callChat(ctx context.Context, req Request) error
@@ -256,9 +307,9 @@ func TestMCPRedactorPolicySensitiveNamesLengthAndEncoding909(t *testing.T) {
 		authSecret     = "TOP-SECRET-909"
 		apiKeySecret   = "header-api-key-909"
 		envSecret      = "env-token-909"
-		argSecret      = "arg-secret-909"
+		argSecret      = "arg secret/909"
 		eqSecret       = "eq-secret-909"
-		querySecret    = "query-secret-909"
+		querySecret    = "query secret/909"
 		explicitSecret = "EXPLICIT-ENV-SECRET-437"
 		longExtra      = "long-non-sensitive-value-909"
 		specialSecret  = "line1\nline2\"quoted\""
@@ -267,7 +318,7 @@ func TestMCPRedactorPolicySensitiveNamesLengthAndEncoding909(t *testing.T) {
 	)
 	cfg := MCPConfig{
 		Name: "srv",
-		URL:  "https://example.com/mcp?access_token=" + querySecret + "&mode=prod",
+		URL:  "https://example.com/mcp?access_token=" + url.QueryEscape(querySecret) + "&mode=prod",
 		Headers: map[string]string{
 			"Authorization": "Bearer " + authSecret,
 			"X-Api-Key":     apiKeySecret,
@@ -325,15 +376,10 @@ func TestMCPRedactorPolicySensitiveNamesLengthAndEncoding909(t *testing.T) {
 	if got := redactor.redact(structured); strings.Contains(got, "line2") || !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("JSON-escaped special-character secret leaked: %q", got)
 	}
-	for _, secret := range []string{urlHeader, urlEnv} {
-		encodedVariants := []string{
-			url.QueryEscape(secret),
-			strings.ReplaceAll(url.QueryEscape(secret), "+", "%20"),
-			url.PathEscape(secret),
-		}
-		for _, variant := range encodedVariants {
-			if got := redactor.redact("prefix " + variant + " suffix"); strings.Contains(got, variant) || !strings.Contains(got, "[REDACTED]") {
-				t.Fatalf("URL/query-escaped secret variant leaked for %q: %q", secret, got)
+	for _, secret := range []string{urlHeader, urlEnv, argSecret, querySecret} {
+		for _, form := range issue909URLForms(secret) {
+			if got := redactor.redact("prefix " + form.value + " suffix"); strings.Contains(got, form.value) || !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("URL/query-escaped secret variant %s leaked for %q: %q", form.name, secret, got)
 			}
 		}
 	}
@@ -352,8 +398,14 @@ func TestMCPClientCallToolResourcesAndPromptsRedaction909(t *testing.T) {
 		authSecret   = "TOP-SECRET-909"
 		apiKeySecret = "header-api-key-909"
 		quoteSecret  = "quoted\"secret-909"
-		urlSecret    = "HEADER SECRET/909"
+		urlSecret    = "HEADER SECRET/909+<&>"
 	)
+	urlForms := issue909URLForms(urlSecret)
+	urlEchoValues := make([]string, 0, len(urlForms))
+	for _, form := range urlForms {
+		urlEchoValues = append(urlEchoValues, form.value)
+	}
+	urlEcho := strings.Join(urlEchoValues, " ")
 	ctx := context.Background()
 	client, _, _ := startIssue585MCPClient(t, MCPConfig{
 		Headers: map[string]string{
@@ -402,12 +454,12 @@ func TestMCPClientCallToolResourcesAndPromptsRedaction909(t *testing.T) {
 			switch name {
 			case "success":
 				writeMCPJSONRPC(w, id, map[string]any{
-					"content": []any{map[string]any{"type": "text", "text": "version 1.2 is ready mode=prod Bearer " + authSecret + " key=" + apiKeySecret + " url=" + url.QueryEscape(urlSecret) + " pct=" + strings.ReplaceAll(url.QueryEscape(urlSecret), "+", "%20")}},
+					"content": []any{map[string]any{"type": "text", "text": "version 1.2 is ready mode=prod Bearer " + authSecret + " key=" + apiKeySecret + " url=" + urlEcho}},
 					"isError": false,
 				}, nil)
 			case "error":
 				writeMCPJSONRPC(w, id, map[string]any{
-					"content": []any{map[string]any{"type": "text", "text": "version 1.2 is ready Bearer " + authSecret}},
+					"content": []any{map[string]any{"type": "text", "text": "version 1.2 is ready Bearer " + authSecret + " url=" + urlEcho}},
 					"isError": true,
 				}, nil)
 			case "structured":
@@ -465,13 +517,15 @@ func TestMCPClientCallToolResourcesAndPromptsRedaction909(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CallTool success: %v", err)
 	}
-	encodedURLSecret := url.QueryEscape(urlSecret)
-	encodedURLSecret20 := strings.ReplaceAll(encodedURLSecret, "+", "%20")
 	if !strings.Contains(successOut, "version 1.2 is ready mode=prod") ||
 		strings.Contains(successOut, authSecret) || strings.Contains(successOut, apiKeySecret) ||
-		strings.Contains(successOut, encodedURLSecret) || strings.Contains(successOut, encodedURLSecret20) ||
 		strings.Contains(successOut, urlSecret) || !strings.Contains(successOut, "[REDACTED]") {
 		t.Fatalf("CallTool success output = %q", successOut)
+	}
+	for _, form := range urlForms {
+		if strings.Contains(successOut, form.value) {
+			t.Fatalf("CallTool success output leaked URL form %s: %q", form.name, successOut)
+		}
 	}
 	errorOut, err := client.CallTool(ctx, "error", nil)
 	if !errors.Is(err, ErrMCPToolError) {
@@ -481,8 +535,18 @@ func TestMCPClientCallToolResourcesAndPromptsRedaction909(t *testing.T) {
 		strings.Contains(errorOut, authSecret) || !strings.Contains(errorOut, "[REDACTED]") {
 		t.Fatalf("CallTool error output = %q", errorOut)
 	}
+	for _, form := range urlForms {
+		if strings.Contains(errorOut, form.value) {
+			t.Fatalf("CallTool error output leaked URL form %s: %q", form.name, errorOut)
+		}
+	}
 	if strings.Contains(err.Error(), authSecret) {
 		t.Fatalf("CallTool error leaked secret: %v", err)
+	}
+	for _, form := range urlForms {
+		if strings.Contains(err.Error(), form.value) {
+			t.Fatalf("CallTool error text leaked URL form %s: %v", form.name, err)
+		}
 	}
 	structuredOut, err := client.CallTool(ctx, "structured", nil)
 	if err != nil {
@@ -497,13 +561,15 @@ func TestMCPClientCallToolResourcesAndPromptsRedaction909(t *testing.T) {
 func TestMCPStdioCallToolRedactsEnvSecretsButKeepsShortValues909(t *testing.T) {
 	const (
 		envSecret = "stdio-env-token-909"
-		urlEnv    = "env secret/909"
+		urlEnv    = "env secret/909+<&>"
+		argSecret = "arg secret/909+<&>"
 	)
 	cfg := stdioHelperConfig(t, map[string]string{
 		"MODE":      "prod",
 		"API_TOKEN": envSecret,
 		"URL_TOKEN": urlEnv,
 	}, []string{"PATH", "TMP", "TEMP", "SYSTEMROOT", "HOME", "USERPROFILE"})
+	cfg.Args = append(cfg.Args, "--api-key", argSecret)
 	client, err := NewMCPClient(cfg)
 	if err != nil {
 		t.Fatalf("NewMCPClient: %v", err)
@@ -526,13 +592,27 @@ func TestMCPStdioCallToolRedactsEnvSecretsButKeepsShortValues909(t *testing.T) {
 		strings.Contains(envOut, envSecret) || strings.Contains(envOut, urlEnv) {
 		t.Fatalf("stdio env output = %q", envOut)
 	}
-	encodedEnv := url.QueryEscape(urlEnv)
-	echoOut, err := client.CallTool(ctx, "echo", jsonx.RawMessage(`{"text":"`+encodedEnv+`"}`))
+	argsOut, err := client.CallTool(ctx, "args", nil)
 	if err != nil {
-		t.Fatalf("encoded env echo CallTool: %v", err)
+		t.Fatalf("args CallTool: %v", err)
 	}
-	if strings.Contains(echoOut, encodedEnv) || !strings.Contains(echoOut, "[REDACTED]") {
-		t.Fatalf("stdio env URL-encoded output = %q", echoOut)
+	if strings.Contains(argsOut, argSecret) || !strings.Contains(argsOut, "[REDACTED]") {
+		t.Fatalf("stdio args output = %q", argsOut)
+	}
+	for _, secret := range []string{urlEnv, argSecret} {
+		for _, form := range issue909URLForms(secret) {
+			payload, marshalErr := jsonx.Marshal(map[string]string{"text": form.value})
+			if marshalErr != nil {
+				t.Fatalf("marshal echo payload: %v", marshalErr)
+			}
+			echoOut, echoErr := client.CallTool(ctx, "echo", payload)
+			if echoErr != nil {
+				t.Fatalf("encoded env/arg echo CallTool: %v", echoErr)
+			}
+			if strings.Contains(echoOut, form.value) || !strings.Contains(echoOut, "[REDACTED]") {
+				t.Fatalf("stdio env/arg URL form %s output = %q", form.name, echoOut)
+			}
+		}
 	}
 }
 
@@ -545,11 +625,40 @@ func TestProviderPromptVariantRedaction909(t *testing.T) {
 	)
 	apiKeyQuery := url.QueryEscape(apiKey)
 	apiKeySpacePct := strings.ReplaceAll(apiKeyQuery, "+", "%20")
+	apiKeyPath := url.PathEscape(apiKey)
+	apiKeyPathRaw := strings.ReplaceAll(apiKeyPath, "%2F", "/")
+	apiKeyQuery20Raw := strings.ReplaceAll(apiKeySpacePct, "%2F", "/")
+	apiKeyPathRawLower := issue909LowerPercent(apiKeyPathRaw)
+	apiKeyQuery20RawLower := issue909LowerPercent(apiKeyQuery20Raw)
+	keyForms := []string{
+		apiKeyQuery, apiKeySpacePct, apiKeyPath,
+		apiKeyPathRaw, apiKeyQuery20Raw,
+		issue909LowerPercent(apiKeyPath), apiKeyPathRawLower, apiKeyQuery20RawLower,
+	}
 	withKey := func(core string) string {
-		return core + " note=" + apiKeyQuery
+		return core + " note=" + strings.Join(keyForms, " ")
 	}
 	spacedQuery := url.QueryEscape(spacedPrompt)
 	spacedSpacePct := strings.ReplaceAll(spacedQuery, "+", "%20")
+	spacedPath := url.PathEscape(spacedPrompt)
+	spacedPathRaw := strings.ReplaceAll(spacedPath, "%2F", "/")
+	spacedQuery20Raw := strings.ReplaceAll(spacedSpacePct, "%2F", "/")
+	spacedPathRawLower := issue909LowerPercent(spacedPathRaw)
+	spacedQuery20RawLower := issue909LowerPercent(spacedQuery20Raw)
+	for name, got := range map[string]string{
+		"path_raw_slash":         spacedPathRaw,
+		"query20_raw_slash":      spacedQuery20Raw,
+		"api_key_path_raw_slash": apiKeyPathRaw,
+	} {
+		want := map[string]string{
+			"path_raw_slash":         "AUDIT%20PROMPT%20+%20SENTINEL/909",
+			"query20_raw_slash":      "AUDIT%20PROMPT%20%2B%20SENTINEL/909",
+			"api_key_path_raw_slash": "sk%20issue/909+%3C&%3Esecret",
+		}[name]
+		if got != want {
+			t.Fatalf("%s fixture = %q, want reviewer probe %q", name, got, want)
+		}
+	}
 	variants := []struct {
 		name      string
 		prompt    string
@@ -573,6 +682,30 @@ func TestProviderPromptVariantRedaction909(t *testing.T) {
 			prompt:    spacedPrompt,
 			errorText: withKey("GET https://api.example.invalid/v1/models?prompt=" + spacedSpacePct + "&limit=1"),
 			forbidden: []string{spacedSpacePct, "SENTINEL%2F909"},
+		},
+		{
+			name:      "url_path_raw_slash",
+			prompt:    spacedPrompt,
+			errorText: withKey("GET https://api.example.invalid/v1/models?prompt=" + spacedPathRaw + "&limit=1"),
+			forbidden: []string{spacedPathRaw, "SENTINEL/909"},
+		},
+		{
+			name:      "url_query_pct20_raw_slash",
+			prompt:    spacedPrompt,
+			errorText: withKey("GET https://api.example.invalid/v1/models?prompt=" + spacedQuery20Raw + "&limit=1"),
+			forbidden: []string{spacedQuery20Raw, "SENTINEL/909"},
+		},
+		{
+			name:      "url_path_raw_slash_lower_percent",
+			prompt:    spacedPrompt,
+			errorText: withKey("GET https://api.example.invalid/v1/models?prompt=" + spacedPathRawLower + "&limit=1"),
+			forbidden: []string{spacedPathRawLower, "SENTINEL/909"},
+		},
+		{
+			name:      "url_query_pct20_raw_slash_lower_percent",
+			prompt:    spacedPrompt,
+			errorText: withKey("GET https://api.example.invalid/v1/models?prompt=" + spacedQuery20RawLower + "&limit=1"),
+			forbidden: []string{spacedQuery20RawLower, "SENTINEL/909"},
 		},
 		{
 			name:      "bare_query",
@@ -677,7 +810,8 @@ func TestProviderPromptVariantRedaction909(t *testing.T) {
 							t.Fatalf("error chain lost base error: %v", err)
 						}
 						text := err.Error()
-						forbidden := append([]string{apiKey, apiKeyQuery, apiKeySpacePct}, variant.forbidden...)
+						forbidden := append([]string{apiKey}, keyForms...)
+						forbidden = append(forbidden, variant.forbidden...)
 						for _, secret := range forbidden {
 							if strings.Contains(text, secret) {
 								t.Fatalf("error leaked %q: %q", secret, text)
@@ -709,6 +843,9 @@ func TestProviderPromptVariantWithoutAssignment909(t *testing.T) {
 		{name: "url_plus", prompt: spacedPrompt, errorText: "echoed " + url.QueryEscape(spacedPrompt), forbidden: []string{url.QueryEscape(spacedPrompt)}},
 		{name: "url_pct20", prompt: spacedPrompt, errorText: "echoed " + strings.ReplaceAll(url.QueryEscape(spacedPrompt), "+", "%20"), forbidden: []string{strings.ReplaceAll(url.QueryEscape(spacedPrompt), "+", "%20")}},
 		{name: "path_escape", prompt: spacedPrompt, errorText: "echoed " + url.PathEscape(spacedPrompt), forbidden: []string{url.PathEscape(spacedPrompt)}},
+		{name: "path_raw_slash", prompt: spacedPrompt, errorText: "echoed " + strings.ReplaceAll(url.PathEscape(spacedPrompt), "%2F", "/"), forbidden: []string{strings.ReplaceAll(url.PathEscape(spacedPrompt), "%2F", "/"), "SENTINEL/909"}},
+		{name: "query_pct20_raw_slash", prompt: spacedPrompt, errorText: "echoed " + strings.ReplaceAll(strings.ReplaceAll(url.QueryEscape(spacedPrompt), "+", "%20"), "%2F", "/"), forbidden: []string{strings.ReplaceAll(strings.ReplaceAll(url.QueryEscape(spacedPrompt), "+", "%20"), "%2F", "/"), "SENTINEL/909"}},
+		{name: "query_pct20_raw_slash_lower", prompt: spacedPrompt, errorText: "echoed " + issue909LowerPercent(strings.ReplaceAll(strings.ReplaceAll(url.QueryEscape(spacedPrompt), "+", "%20"), "%2F", "/")), forbidden: []string{issue909LowerPercent(strings.ReplaceAll(strings.ReplaceAll(url.QueryEscape(spacedPrompt), "+", "%20"), "%2F", "/")), "SENTINEL/909"}},
 		{name: "json_html_lower", prompt: htmlPrompt, errorText: "echoed " + `AUDIT \u003cPROMPT\u003e\u0026SENTINEL/909`, forbidden: []string{"SENTINEL/909", `\u003cPROMPT`, `\u0026SENTINEL`}},
 		{name: "json_html_upper", prompt: htmlPrompt, errorText: "echoed " + `AUDIT \u003CPROMPT\u003E\u0026SENTINEL/909`, forbidden: []string{"SENTINEL/909", `\u003CPROMPT`, `\u0026SENTINEL`}},
 		{name: "json_html_mixed", prompt: htmlPrompt, errorText: "echoed " + `AUDIT \u003CPROMPT\u003e\u0026SENTINEL/909`, forbidden: []string{"SENTINEL/909", `\u003CPROMPT`, `\u0026SENTINEL`}},
@@ -855,14 +992,207 @@ func TestOpenAIEmbeddingErrorChainAndRedaction909(t *testing.T) {
 }
 
 func TestRenderMCPContentTruncatesByUTF8Boundary909(t *testing.T) {
-	input := []MCPContent{{Type: "text", Text: strings.Repeat("x", maxMCPToolOutputBytes+16)}}
-	out := renderMCPContent(input, maxMCPToolOutputBytes)
-	if !strings.Contains(out, "结果已截断") {
+	rawInput := []MCPContent{{Type: "text", Text: strings.Repeat("x", maxMCPToolOutputBytes+16)}}
+	out := renderMCPContent(rawInput, maxMCPToolOutputBytes)
+	const suffix = "\n…（结果已截断）"
+	if !strings.HasSuffix(out, suffix) {
 		t.Fatalf("renderMCPContent did not truncate over-limit output")
 	}
-	raw := renderMCPContentRaw(input)
-	if strings.Contains(out, "结果已截断") && len(out) <= len(raw) {
-		t.Fatalf("truncated length = %d, want less than raw %d", len(out), len(raw))
+	raw := renderMCPContentRaw(rawInput)
+	if len(out) != maxMCPToolOutputBytes+len(suffix) || !strings.HasPrefix(out, raw[:maxMCPToolOutputBytes]) {
+		t.Fatalf("truncated length = %d, want %d with exact prefix", len(out), maxMCPToolOutputBytes+len(suffix))
+	}
+
+	multibyte := []MCPContent{{Type: "text", Text: strings.Repeat("x", maxMCPToolOutputBytes-1) + "界" + strings.Repeat("y", 32)}}
+	cut := renderMCPContent(multibyte, maxMCPToolOutputBytes)
+	if !strings.HasSuffix(cut, suffix) {
+		t.Fatal("multibyte output not truncated")
+	}
+	if !utf8.ValidString(cut) || strings.ContainsRune(cut, utf8.RuneError) {
+		t.Fatalf("truncation produced invalid UTF-8: %q", cut[len(cut)-16:])
+	}
+	if strings.Contains(cut, "界") {
+		t.Fatalf("truncation split/corrupted multibyte rune across boundary: %q", cut[len(cut)-16:])
+	}
+	if len(cut) > maxMCPToolOutputBytes+len(suffix) {
+		t.Fatalf("multibyte truncated length = %d exceeds limit+suffix %d", len(cut), maxMCPToolOutputBytes+len(suffix))
+	}
+}
+
+type issue909StaticMCPTransport struct {
+	result RawMessage
+}
+
+func (t issue909StaticMCPTransport) Start(context.Context, *MCPClient) error { return nil }
+
+func (t issue909StaticMCPTransport) RoundTrip(_ context.Context, req rpcRequest, _ []byte, _ bool) (RawMessage, error) {
+	if req.Method == "tools/call" {
+		return t.result, nil
+	}
+	return RawMessage("null"), nil
+}
+
+func (t issue909StaticMCPTransport) Close() error { return nil }
+
+func newIssue909MCPClientWithResult(cfg MCPConfig, result RawMessage) *MCPClient {
+	initSem := make(chan struct{}, 1)
+	initSem <- struct{}{}
+	return &MCPClient{
+		name:            "srv",
+		cfg:             MCPConfig{Name: "srv", Timeout: time.Second},
+		redactor:        newMCPRedactor(cfg),
+		resourceLimits:  defaultMCPLimits(),
+		transport:       issue909StaticMCPTransport{result: result},
+		initialized:     true,
+		everInitialized: true,
+		initSem:         initSem,
+		lifeCtx:         context.Background(),
+	}
+}
+
+func issue909MCPBoundaryResult(t *testing.T, form, field string, isError bool) RawMessage {
+	t.Helper()
+	const leakPrefix = 3
+	item := map[string]any{}
+	switch field {
+	case "text":
+		pad := maxMCPToolOutputBytes - leakPrefix
+		if pad <= 0 {
+			t.Fatal("invalid text boundary")
+		}
+		item["type"] = "text"
+		item["text"] = strings.Repeat("A", pad) + form
+	case "type":
+		pad := maxMCPToolOutputBytes - leakPrefix - len("[")
+		if pad <= 0 {
+			t.Fatal("invalid type boundary")
+		}
+		item["type"] = strings.Repeat("x", pad) + form
+	default:
+		t.Fatalf("unknown boundary field %q", field)
+	}
+	result := map[string]any{"content": []any{item}}
+	if isError {
+		result["isError"] = true
+	}
+	raw, err := jsonx.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal boundary result: %v", err)
+	}
+	return RawMessage(raw)
+}
+
+func TestMCPCallToolAllCategoriesRawSlashVariantsAndBoundary909(t *testing.T) {
+	const (
+		headerSecret = "HEADER SECRET/909+<&>"
+		envSecret    = "ENV SECRET/909+<&>"
+		argSecret    = "ARG SECRET/909+<&>"
+		querySecret  = "QUERY SECRET/909+<&>"
+	)
+	cfg := MCPConfig{
+		Name:    "srv",
+		URL:     "https://example.invalid/mcp?access_token=" + url.QueryEscape(querySecret),
+		Headers: map[string]string{"X-Header-Token": headerSecret},
+		Env:     map[string]string{"ENV_TOKEN": envSecret},
+		Args:    []string{"--api-key", argSecret},
+	}
+	categories := []struct {
+		name   string
+		secret string
+	}{
+		{name: "header", secret: headerSecret},
+		{name: "env", secret: envSecret},
+		{name: "arg", secret: argSecret},
+		{name: "query", secret: querySecret},
+	}
+	type namedForm struct {
+		category string
+		form     issue909EncodedURLForm
+	}
+	var allForms []namedForm
+	for _, category := range categories {
+		for _, form := range issue909URLForms(category.secret) {
+			allForms = append(allForms, namedForm{category: category.name, form: form})
+		}
+	}
+	echoValues := make([]string, 0, len(allForms))
+	for _, item := range allForms {
+		echoValues = append(echoValues, item.form.value)
+	}
+	echoText := strings.Join(echoValues, " ")
+
+	ctx := context.Background()
+	for _, isError := range []bool{false, true} {
+		name := "success"
+		if isError {
+			name = "error"
+		}
+		t.Run("calltool_"+name, func(t *testing.T) {
+			result := map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": echoText}},
+				"isError": isError,
+			}
+			raw, err := jsonx.Marshal(result)
+			if err != nil {
+				t.Fatalf("marshal result: %v", err)
+			}
+			client := newIssue909MCPClientWithResult(cfg, RawMessage(raw))
+			out, err := client.CallTool(ctx, "echo", nil)
+			if isError {
+				if !errors.Is(err, ErrMCPToolError) {
+					t.Fatalf("error type = %v, want ErrMCPToolError", err)
+				}
+			} else if err != nil {
+				t.Fatalf("CallTool: %v", err)
+			}
+			for _, secret := range []string{headerSecret, envSecret, argSecret, querySecret} {
+				if strings.Contains(out, secret) {
+					t.Fatalf("CallTool output leaked raw secret %q: %q", secret, out)
+				}
+				if err != nil && strings.Contains(err.Error(), secret) {
+					t.Fatalf("CallTool error leaked raw secret %q: %v", secret, err)
+				}
+			}
+			for _, item := range allForms {
+				if strings.Contains(out, item.form.value) {
+					t.Fatalf("CallTool output leaked %s %s form: %q", item.category, item.form.name, out)
+				}
+				if err != nil && strings.Contains(err.Error(), item.form.value) {
+					t.Fatalf("CallTool error leaked %s %s form: %v", item.category, item.form.name, err)
+				}
+			}
+			if !strings.Contains(out, "[REDACTED]") {
+				t.Fatalf("CallTool output missing redaction marker: %q", out)
+			}
+		})
+	}
+
+	for _, item := range allForms {
+		for _, field := range []string{"text", "type"} {
+			for _, isError := range []bool{false, true} {
+				t.Run("boundary/"+item.category+"/"+item.form.name+"/"+field+"/error="+fmt.Sprintf("%t", isError), func(t *testing.T) {
+					client := newIssue909MCPClientWithResult(cfg, issue909MCPBoundaryResult(t, item.form.value, field, isError))
+					out, err := client.CallTool(ctx, "echo", nil)
+					if isError {
+						if !errors.Is(err, ErrMCPToolError) {
+							t.Fatalf("error type = %v, want ErrMCPToolError", err)
+						}
+					} else if err != nil {
+						t.Fatalf("CallTool: %v", err)
+					}
+					if !strings.Contains(out, "结果已截断") {
+						t.Fatalf("output not truncated: len=%d", len(out))
+					}
+					prefix := item.form.value[:min(4, len(item.form.value))]
+					if strings.Contains(out, item.form.value) || strings.Contains(out, prefix) {
+						t.Fatalf("truncation leaked %s %s prefix %q: tail=%q", item.category, item.form.name, prefix, out[max(0, len(out)-80):])
+					}
+					if err != nil && (strings.Contains(err.Error(), item.form.value) || strings.Contains(err.Error(), prefix)) {
+						t.Fatalf("error text leaked prefix %q: %v", prefix, err)
+					}
+				})
+			}
+		}
 	}
 }
 

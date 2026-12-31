@@ -336,8 +336,9 @@ plugins:
   提示词正文为 `[REDACTED_PROMPT]`；嵌入与 Chat/Stream/ListModels 的 HTTP、传输、
   解码错误同样脱敏 API key 与提示词/输入文档/查询正文。脱敏变体同时覆盖原文、
   JSON/HTML-JSON 转义（含 `<`/`>`/`&` 的 `\u003c`/`\u003e`/`\u0026` 及大写十六进制）
-  与 URL/query/path 编码（`url.QueryEscape`、`+`/`%20`、`url.PathEscape`），并按长度
-  降序替换；错误文本中的 `key=`/`prompt=`/`input=` 敏感赋值（含 URL 查询分隔符、
+  与 URL/query/path 编码（`url.QueryEscape`、`+`/`%20`、`url.PathEscape`；每种形式都派生
+  `%2F` 还原为字面 `/` 的原始斜杠变体及小写百分号变体），并按长度降序替换；错误文本中的
+  `key=`/`prompt=`/`input=` 敏感赋值（含 URL 查询分隔符、
   JSON `"prompt": "..."`、引号空格及转义引号）也会被遮蔽。MCP `tools/call` 对成功
   与 `isError=true` 输出都先脱敏全部渲染字段与完整输出，再做 UTF-8 字节截断，避免
   截断边界泄漏秘密前缀；错误/日志与审计不记录提示词、工具参数或原始媒体字节。

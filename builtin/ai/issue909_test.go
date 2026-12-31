@@ -8,25 +8,68 @@ import (
 	"testing"
 )
 
+func issue909LowerPercentForTest(text string) string {
+	raw := []byte(text)
+	for i := 0; i+2 < len(raw); i++ {
+		if raw[i] != '%' {
+			continue
+		}
+		for k := i + 1; k <= i+2; k++ {
+			if raw[k] >= 'A' && raw[k] <= 'F' {
+				raw[k] = raw[k] - 'A' + 'a'
+			}
+		}
+		i += 2
+	}
+	return string(raw)
+}
+
+func issue909URLVariantFormsForTest(secret string) []string {
+	query := url.QueryEscape(secret)
+	query20 := strings.ReplaceAll(query, "+", "%20")
+	path := url.PathEscape(secret)
+	raw := []string{
+		query,
+		query20,
+		path,
+		strings.ReplaceAll(query, "%2F", "/"),
+		strings.ReplaceAll(query20, "%2F", "/"),
+		strings.ReplaceAll(path, "%2F", "/"),
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(raw)*2)
+	for _, variant := range raw {
+		for _, form := range []string{variant, issue909LowerPercentForTest(variant)} {
+			if form == "" || seen[form] {
+				continue
+			}
+			seen[form] = true
+			out = append(out, form)
+		}
+	}
+	return out
+}
+
 func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 	const (
 		headerSecret   = "HEADER-SECRET-909"
 		apiKeySecret   = "header-api-key-909"
 		envSecret      = "env-token-909"
-		argSecret      = "arg-secret-909"
+		argSecret      = "ARG SECRET/909+<&>"
 		eqSecret       = "eq-secret-909"
-		querySecret    = "query-secret-909"
+		querySecret    = "QUERY SECRET/909+<&>"
 		explicitSecret = "EXPLICIT-ENV-SECRET-437"
 		longExtra      = "long-non-sensitive-value-909"
 		specialSecret  = "line1\nline2\"quoted\""
 		urlHeader      = "HEADER SECRET/909+<&>"
+		urlEnv         = "ENV SECRET/909+<&>"
 	)
 	cfg, err := loadConfig(map[string]any{
 		"provider": "echo",
 		"mcp": map[string]any{"servers": []any{
 			map[string]any{
 				"name": "http",
-				"url":  "https://mcp.example.invalid/rpc?access_token=" + querySecret,
+				"url":  "https://mcp.example.invalid/rpc?access_token=" + url.QueryEscape(querySecret),
 				"headers": map[string]any{
 					"Authorization": "Bearer " + headerSecret,
 					"X-Api-Key":     apiKeySecret,
@@ -42,6 +85,7 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 				"command":   "helper",
 				"env": map[string]any{
 					"API_TOKEN":         envSecret,
+					"URL_TOKEN":         urlEnv,
 					"MODE":              "debug",
 					"MCP_TEST_EXPLICIT": explicitSecret,
 					"SPECIAL_TOKEN":     specialSecret,
@@ -82,13 +126,11 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 	if got := redactor.redact(`{"field":"line1\nline2\"quoted\""}`); strings.Contains(got, "line2") || !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("JSON-escaped special-character secret leaked: %q", got)
 	}
-	for _, variant := range []string{
-		url.QueryEscape(urlHeader),
-		strings.ReplaceAll(url.QueryEscape(urlHeader), "+", "%20"),
-		url.PathEscape(urlHeader),
-	} {
-		if got := redactor.redact("prefix " + variant + " suffix"); strings.Contains(got, variant) || !strings.Contains(got, "[REDACTED]") {
-			t.Fatalf("URL/query-escaped header secret variant leaked: %q", got)
+	for _, secret := range []string{urlHeader, urlEnv, argSecret, querySecret} {
+		for _, variant := range issue909URLVariantFormsForTest(secret) {
+			if got := redactor.redact("prefix " + variant + " suffix"); strings.Contains(got, variant) || !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("URL/query-escaped secret variant leaked for %q: %q", secret, got)
+			}
 		}
 	}
 	for _, variant := range []string{

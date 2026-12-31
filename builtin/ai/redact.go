@@ -146,26 +146,41 @@ func valueRedactionVariants(value string) []string {
 		}
 	}
 	query := url.QueryEscape(value)
-	urlCandidates := []string{query}
+	baseURLCandidates := []string{query}
 	if strings.Contains(query, "+") {
-		urlCandidates = append(urlCandidates, strings.ReplaceAll(query, "+", "%20"))
+		baseURLCandidates = append(baseURLCandidates, strings.ReplaceAll(query, "+", "%20"))
 	}
 	if path := url.PathEscape(value); path != "" {
-		urlCandidates = append(urlCandidates, path)
+		baseURLCandidates = append(baseURLCandidates, path)
 	}
-	if strings.Contains(query, "%2F") {
-		urlCandidates = append(urlCandidates, strings.ReplaceAll(query, "%2F", "/"))
-	}
-	for _, candidate := range urlCandidates {
+	for _, candidate := range baseURLCandidates {
 		if candidate == "" || candidate == value {
 			continue
 		}
-		add(candidate)
-		if lower := lowercasePercentHex(candidate); lower != candidate {
-			add(lower)
+		forms := []string{candidate, lowercasePercentHex(candidate)}
+		for _, form := range forms {
+			if form == "" || form == value {
+				continue
+			}
+			add(form)
+			if rawSlash := percentRawSlashVariant(form); rawSlash != "" {
+				add(rawSlash)
+				if lower := lowercasePercentHex(rawSlash); lower != rawSlash {
+					add(lower)
+				}
+			}
 		}
 	}
 	return variants
+}
+
+func percentRawSlashVariant(candidate string) string {
+	raw := strings.ReplaceAll(candidate, "%2F", "/")
+	raw = strings.ReplaceAll(raw, "%2f", "/")
+	if raw == candidate {
+		return ""
+	}
+	return raw
 }
 
 func jsonEscapedBody(value string) string {
