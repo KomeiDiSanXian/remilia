@@ -1276,7 +1276,10 @@ func (kb *KnowledgeBase) QueryWithOptions(ctx context.Context, opts QueryOptions
 		return nil, nil
 	}
 	if mode == RetrievalKeyword || weights.Vector == 0 {
-		hits := keywordHits(docs, text, limit, false)
+		hits, err := keywordHitsContext(ctx, docs, text, limit, false)
+		if err != nil {
+			return nil, err
+		}
 		kb.metrics.lastRetrievalMode.Store("keyword")
 		kb.recordQuery(false, "", start)
 		return kb.decorateHits(hits), nil
@@ -1286,7 +1289,10 @@ func (kb *KnowledgeBase) QueryWithOptions(ctx context.Context, opts QueryOptions
 		return nil, err
 	}
 	if fallbackReason != "" {
-		fallbackHits := keywordHits(docs, text, limit, true)
+		fallbackHits, err := keywordHitsContext(ctx, docs, text, limit, true)
+		if err != nil {
+			return nil, err
+		}
 		kb.metrics.lastRetrievalMode.Store("keyword-fallback")
 		kb.recordQuery(true, fallbackReason, start)
 		return kb.decorateHits(fallbackHits), nil
@@ -1321,6 +1327,9 @@ func (kb *KnowledgeBase) snapshotDocs(ctx context.Context, filters map[string]st
 	filtered := make([]Document, 0, len(docs))
 	denied := 0
 	for _, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		visible, scopeErr := kb.documentVisible(doc, scope)
 		if scopeErr != nil {
 			// 损坏/不兼容的 scope 元数据隔离为不可见，不阻断其他文档查询。
@@ -1396,30 +1405,80 @@ func matchesFilters(doc Document, filters map[string]string) bool {
 // lexicalScores 计算与旧版 Query 完全一致的 BM25 近似分数（含标题/正文
 // 包含加分）；返回与 docs 对齐的分数，0 表示无匹配。
 func lexicalScores(docs []Document, text string) []float64 {
+	scores, _ := lexicalScoresContext(context.Background(), docs, text)
+	return scores
+}
+
+type lexicalOccurrence struct {
+	token int
+	count int
+}
+
+// lexicalScoresContext 与 lexicalScores 结果一致，并在文档扫描与打分循环中
+// 检查 ctx 取消；只为查询词计算文档长度与出现次数，不构建全文 token/tf 结构。
+func lexicalScoresContext(ctx context.Context, docs []Document, text string) ([]float64, error) {
 	scores := make([]float64, len(docs))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(docs) == 0 {
-		return scores
+		return scores, nil
 	}
 	queryTokens := uniqueTokens(tokenize(text))
 	if len(queryTokens) == 0 {
-		return scores
+		return scores, nil
 	}
-	docTokens := make([][]string, len(docs))
-	df := make(map[string]int, len(queryTokens))
-	totalLength := 0
-	for i, doc := range docs {
-		tokens := tokenize(doc.Title + " " + doc.Title + " " + doc.Text)
-		docTokens[i] = tokens
-		totalLength += len(tokens)
-		seen := make(map[string]bool, len(tokens))
-		for _, token := range tokens {
-			if seen[token] {
-				continue
-			}
-			seen[token] = true
-			df[token]++
+	queryIndex := make(map[string]int, len(queryTokens))
+	for i, token := range queryTokens {
+		queryIndex[token] = i
+	}
+	lengths := make([]int, len(docs))
+	docFreq := make([]int, len(queryTokens))
+	bonuses := make([]uint8, len(docs))
+	counts := make([]int, len(queryTokens))
+	occurrences := make([]lexicalOccurrence, 0, len(docs))
+	offsets := make([]int, len(docs)+1)
+	lowerQuery := strings.ToLower(text)
+	length := 0
+	weight := 1
+	scanToken := func(token string) {
+		length += weight
+		if idx, ok := queryIndex[token]; ok {
+			counts[idx] += weight
 		}
 	}
+	totalLength := 0
+	for i, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lowerTitle := strings.ToLower(doc.Title)
+		lowerText := strings.ToLower(doc.Text)
+		var bonus uint8
+		if lowerTitle != "" && strings.Contains(lowerTitle, lowerQuery) {
+			bonus |= 1
+		}
+		if strings.Contains(lowerText, lowerQuery) {
+			bonus |= 2
+		}
+		bonuses[i] = bonus
+		length = 0
+		weight = 2
+		scanLowerTokens(lowerTitle, scanToken)
+		weight = 1
+		scanLowerTokens(lowerText, scanToken)
+		lengths[i] = length
+		totalLength += length
+		offsets[i] = len(occurrences)
+		for idx := range queryTokens {
+			if count := counts[idx]; count > 0 {
+				occurrences = append(occurrences, lexicalOccurrence{token: idx, count: count})
+				docFreq[idx]++
+				counts[idx] = 0
+			}
+		}
+	}
+	offsets[len(docs)] = len(occurrences)
 	avgLength := float64(totalLength) / float64(len(docs))
 	if avgLength <= 0 {
 		avgLength = 1
@@ -1428,39 +1487,45 @@ func lexicalScores(docs []Document, text string) []float64 {
 		k1 = 1.2
 		b  = 0.75
 	)
-	lowerQuery := strings.ToLower(text)
-	for i, doc := range docs {
-		tf := make(map[string]int, len(queryTokens))
-		for _, token := range docTokens[i] {
-			tf[token]++
+	n := float64(len(docs))
+	for i := range docs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		length := float64(len(docTokens[i]))
+		length := float64(lengths[i])
 		var score float64
-		for _, token := range queryTokens {
-			freq := tf[token]
-			if freq == 0 {
-				continue
-			}
-			n := float64(len(docs))
-			docFreq := float64(df[token])
-			idf := math.Log(1 + (n-docFreq+0.5)/(docFreq+0.5))
+		for _, occ := range occurrences[offsets[i]:offsets[i+1]] {
+			freq := occ.count
+			docFrequency := float64(docFreq[occ.token])
+			idf := math.Log(1 + (n-docFrequency+0.5)/(docFrequency+0.5))
 			score += idf * (float64(freq) * (k1 + 1)) / (float64(freq) + k1*(1-b+b*length/avgLength))
 		}
-		if title := strings.ToLower(doc.Title); title != "" && strings.Contains(title, lowerQuery) {
+		if bonuses[i]&1 != 0 {
 			score += 1.5
 		}
-		if strings.Contains(strings.ToLower(doc.Text), lowerQuery) {
+		if bonuses[i]&2 != 0 {
 			score += 0.25
 		}
 		scores[i] = score
 	}
-	return scores
+	return scores, nil
 }
 
 func keywordHits(docs []Document, text string, limit int, fallback bool) []Hit {
-	scores := lexicalScores(docs, text)
+	hits, _ := keywordHitsContext(context.Background(), docs, text, limit, fallback)
+	return hits
+}
+
+func keywordHitsContext(ctx context.Context, docs []Document, text string, limit int, fallback bool) ([]Hit, error) {
+	scores, err := lexicalScoresContext(ctx, docs, text)
+	if err != nil {
+		return nil, err
+	}
 	hits := make([]Hit, 0, len(docs))
 	for i, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		score := scores[i]
 		if score <= 0 {
 			continue
@@ -1482,7 +1547,7 @@ func keywordHits(docs []Document, text string, limit int, fallback bool) []Hit {
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
-	return hits
+	return hits, nil
 }
 
 func classifyEmbeddingFallback(err error) string {
@@ -1583,6 +1648,9 @@ func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text s
 	agg := make(map[string]*docVectors, len(docs))
 	accepted := 0
 	for _, match := range matches {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		if _, ok := docIndex[match.DocumentID]; !ok {
 			continue
 		}
@@ -1608,7 +1676,10 @@ func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text s
 	if accepted == 0 {
 		return nil, "index_stale", nil
 	}
-	lexical := lexicalScores(docs, text)
+	lexical, err := lexicalScoresContext(ctx, docs, text)
+	if err != nil {
+		return nil, "", err
+	}
 	var maxLexical float64
 	for _, score := range lexical {
 		if score > maxLexical {
@@ -1617,6 +1688,9 @@ func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text s
 	}
 	hits := make([]Hit, 0, len(docs))
 	for i, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		entry := agg[doc.ID]
 		hasVec := entry != nil && entry.has
 		var vecRaw float64
@@ -1907,6 +1981,9 @@ func (kb *KnowledgeBase) Stats(ctx context.Context) (KnowledgeStats, error) {
 	docChunks := 0
 	docHashes := make(map[string]string, len(docs))
 	for _, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return KnowledgeStats{}, err
+		}
 		docHashes[doc.ID] = documentContentHash(doc)
 		if len(doc.ChunkRefs) > 0 {
 			docChunks += len(doc.ChunkRefs)
@@ -1924,9 +2001,19 @@ func (kb *KnowledgeBase) Stats(ctx context.Context) (KnowledgeStats, error) {
 	stats.EmbeddingDimension = info.Dimension
 	indexState := IndexStateKeywordOnly
 	if kb.index != nil {
-		indexStats, err := kb.index.Stats(ctx)
-		if err != nil {
-			return KnowledgeStats{}, err
+		var (
+			indexStats    VectorIndexStats
+			indexedHashes map[string]string
+			indexErr      error
+		)
+		if stateIndex, ok := kb.index.(*StateVectorIndex); ok {
+			// 单次索引扫描同时完成计数与 stale 校验，避免第二次全量解码。
+			indexStats, indexedHashes, indexErr = stateIndex.statsWithHashes(ctx, providerActive && len(docs) > 0)
+		} else {
+			indexStats, indexErr = kb.index.Stats(ctx)
+		}
+		if indexErr != nil {
+			return KnowledgeStats{}, indexErr
 		}
 		if indexStats.SchemaVersion != 0 {
 			stats.IndexVersion = indexStats.SchemaVersion
@@ -1962,18 +2049,26 @@ func (kb *KnowledgeBase) Stats(ctx context.Context) (KnowledgeStats, error) {
 			case len(docs) == 0:
 				indexState = IndexStateEmpty
 			default:
-				indexDocs, listErr := kb.index.ListDocuments(ctx)
-				if listErr != nil && !errors.Is(listErr, ErrIndexCorrupt) {
-					return KnowledgeStats{}, listErr
-				}
-				indexed := make(map[string]IndexDocument, len(indexDocs))
-				for _, doc := range indexDocs {
-					indexed[doc.DocumentID] = doc
+				if indexedHashes == nil {
+					indexDocs, listErr := kb.index.ListDocuments(ctx)
+					if listErr != nil && !errors.Is(listErr, ErrIndexCorrupt) {
+						return KnowledgeStats{}, listErr
+					}
+					indexedHashes = make(map[string]string, len(indexDocs))
+					for _, doc := range indexDocs {
+						if err := ctx.Err(); err != nil {
+							return KnowledgeStats{}, err
+						}
+						indexedHashes[doc.DocumentID] = doc.ContentHash
+					}
 				}
 				stale := 0
 				for _, doc := range docs {
-					indexDoc, ok := indexed[doc.ID]
-					if !ok || indexDoc.ContentHash != docHashes[doc.ID] {
+					if err := ctx.Err(); err != nil {
+						return KnowledgeStats{}, err
+					}
+					hash, ok := indexedHashes[doc.ID]
+					if !ok || hash != docHashes[doc.ID] {
 						stale++
 					}
 				}
@@ -2104,6 +2199,9 @@ func (kb *KnowledgeBase) listUnlocked(ctx context.Context) ([]Document, error) {
 	}
 	docs := make([]Document, 0, len(items))
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var doc Document
 		if err := jsonx.Unmarshal(item.Value, &doc); err != nil {
 			continue

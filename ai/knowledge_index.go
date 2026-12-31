@@ -646,7 +646,8 @@ func (idx *StateVectorIndex) ListDocuments(ctx context.Context) ([]IndexDocument
 }
 
 func (idx *StateVectorIndex) listDocumentsLocked(ctx context.Context, meta IndexMeta) ([]IndexDocument, int, int, int, error) {
-	items, err := idx.store.List(ctx, idx.namespace, indexGenerationPrefix(meta.Generation), 0)
+	prefix := indexGenerationPrefix(meta.Generation)
+	items, err := idx.store.List(ctx, idx.namespace, prefix, 0)
 	if err != nil {
 		return nil, 0, 0, 0, fmt.Errorf("ai: list knowledgebase index: %w", err)
 	}
@@ -655,6 +656,9 @@ func (idx *StateVectorIndex) listDocumentsLocked(ctx context.Context, meta Index
 	chunks := 0
 	bytesTotal := 0
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, 0, err
+		}
 		bytesTotal += len(item.Value)
 		var doc IndexDocument
 		if err := jsonx.Unmarshal(item.Value, &doc); err != nil {
@@ -665,12 +669,13 @@ func (idx *StateVectorIndex) listDocumentsLocked(ctx context.Context, meta Index
 			corrupt++
 			continue
 		}
-		expectedID := strings.TrimPrefix(item.Key, indexGenerationPrefix(meta.Generation))
+		expectedID := strings.TrimPrefix(item.Key, prefix)
 		if doc.DocumentID != expectedID {
 			corrupt++
 			continue
 		}
-		docs = append(docs, cloneIndexDocument(doc))
+		// jsonx.Unmarshal 已为本次读取分配独立对象，无需再次深拷贝向量/元数据。
+		docs = append(docs, doc)
 		chunks += len(doc.Chunks)
 	}
 	sort.Slice(docs, func(i, j int) bool { return docs[i].DocumentID < docs[j].DocumentID })
@@ -820,31 +825,96 @@ func (idx *StateVectorIndex) nextGeneration(meta IndexMeta, docs []IndexDocument
 	return candidate
 }
 
+type indexDocumentScan struct {
+	documents    int
+	corrupt      int
+	chunks       int
+	vectorChunks int
+	bytesTotal   int
+	hashes       map[string]string
+}
+
+// scanDocumentsLocked 单遍扫描索引记录并完成校验/计数，不保留或克隆文档；
+// collectHashes 为 true 时同时记录有效文档的 content_hash 供 stale 校验使用。
+func (idx *StateVectorIndex) scanDocumentsLocked(ctx context.Context, meta IndexMeta, collectHashes bool) (indexDocumentScan, error) {
+	prefix := indexGenerationPrefix(meta.Generation)
+	items, err := idx.store.List(ctx, idx.namespace, prefix, 0)
+	if err != nil {
+		return indexDocumentScan{}, fmt.Errorf("ai: list knowledgebase index: %w", err)
+	}
+	scan := indexDocumentScan{}
+	if collectHashes {
+		scan.hashes = make(map[string]string, len(items))
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return indexDocumentScan{}, err
+		}
+		scan.bytesTotal += len(item.Value)
+		var doc IndexDocument
+		if err := jsonx.Unmarshal(item.Value, &doc); err != nil {
+			scan.corrupt++
+			continue
+		}
+		if err := validateIndexDocument(doc, meta); err != nil {
+			scan.corrupt++
+			continue
+		}
+		if doc.DocumentID != strings.TrimPrefix(item.Key, prefix) {
+			scan.corrupt++
+			continue
+		}
+		scan.documents++
+		scan.chunks += len(doc.Chunks)
+		for _, chunk := range doc.Chunks {
+			if len(chunk.Vector) > 0 {
+				scan.vectorChunks++
+			}
+		}
+		if collectHashes {
+			scan.hashes[doc.DocumentID] = doc.ContentHash
+		}
+	}
+	return scan, nil
+}
+
 // Stats 实现 VectorIndex；索引损坏/不兼容时通过 State 与 Corrupt 报告，
 // 只有底层 state 读写错误才返回 error。
 func (idx *StateVectorIndex) Stats(ctx context.Context) (VectorIndexStats, error) {
+	stats, _, err := idx.statsWithHashes(ctx, false)
+	return stats, err
+}
+
+// statsWithHashes 单遍扫描索引生成统计；collectHashes 为 true 时同时返回
+// 有效索引文档的 document_id -> content_hash，供混合 Stats 在一次扫描中完成
+// 计数与 stale 校验。
+func (idx *StateVectorIndex) statsWithHashes(ctx context.Context, collectHashes bool) (VectorIndexStats, map[string]string, error) {
 	if err := idx.ready(); err != nil {
-		return VectorIndexStats{}, err
+		return VectorIndexStats{}, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return VectorIndexStats{}, err
+		return VectorIndexStats{}, nil, err
 	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
+	return idx.statsLocked(ctx, collectHashes)
+}
+
+func (idx *StateVectorIndex) statsLocked(ctx context.Context, collectHashes bool) (VectorIndexStats, map[string]string, error) {
 	stats := VectorIndexStats{SchemaVersion: IndexSchemaVersion, State: IndexStateEmpty}
 	rawMeta, err := idx.store.Get(ctx, idx.namespace, indexMetaKey)
 	if err != nil {
 		if errors.Is(err, state.ErrNotFound) {
-			return stats, nil
+			return stats, nil, nil
 		}
-		return VectorIndexStats{}, fmt.Errorf("ai: read knowledgebase index meta: %w", err)
+		return VectorIndexStats{}, nil, fmt.Errorf("ai: read knowledgebase index meta: %w", err)
 	}
 	stats.Bytes += len(rawMeta)
 	var meta IndexMeta
 	if err := jsonx.Unmarshal(rawMeta, &meta); err != nil {
 		stats.State = IndexStateCorrupt
 		stats.Corrupt = 1
-		return stats, nil
+		return stats, nil, nil
 	}
 	stats.SchemaVersion = meta.SchemaVersion
 	stats.Generation = meta.Generation
@@ -859,27 +929,21 @@ func (idx *StateVectorIndex) Stats(ctx context.Context) (VectorIndexStats, error
 			stats.State = IndexStateCorrupt
 			stats.Corrupt = 1
 		}
-		return stats, nil
+		return stats, nil, nil
 	}
-	docs, corrupt, chunks, bytesTotal, err := idx.listDocumentsLocked(ctx, meta)
+	scan, err := idx.scanDocumentsLocked(ctx, meta, collectHashes)
 	if err != nil {
-		return VectorIndexStats{}, err
+		return VectorIndexStats{}, nil, err
 	}
-	stats.Documents = len(docs)
-	stats.Chunks = chunks
-	stats.Bytes += bytesTotal
-	stats.Corrupt = corrupt
-	for _, doc := range docs {
-		for _, chunk := range doc.Chunks {
-			if len(chunk.Vector) > 0 {
-				stats.VectorChunks++
-			}
-		}
-	}
-	if corrupt > 0 {
+	stats.Documents = scan.documents
+	stats.Chunks = scan.chunks
+	stats.VectorChunks = scan.vectorChunks
+	stats.Bytes += scan.bytesTotal
+	stats.Corrupt = scan.corrupt
+	if stats.Corrupt > 0 {
 		stats.State = IndexStateCorrupt
 	} else {
 		stats.State = IndexStateReady
 	}
-	return stats, nil
+	return stats, scan.hashes, nil
 }
