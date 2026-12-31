@@ -370,9 +370,6 @@ func newMCPRedactor(cfg MCPConfig) *mcpRedactor {
 			return
 		}
 		values = append(values, v)
-		if escaped := jsonEscapedVariant(v); escaped != "" {
-			values = append(values, escaped)
-		}
 	}
 	addNamed := func(name, v string) {
 		trimmed := strings.TrimSpace(v)
@@ -422,13 +419,10 @@ func newMCPRedactor(cfg MCPConfig) *mcpRedactor {
 			}
 			for _, val := range vals {
 				addNamed(key, val)
-				if escaped := url.QueryEscape(strings.TrimSpace(val)); escaped != "" && escaped != strings.TrimSpace(val) {
-					addValue(escaped)
-				}
 			}
 		}
 	}
-	return &mcpRedactor{secrets: sortedSecrets(values)}
+	return &mcpRedactor{secrets: redactionVariants(values)}
 }
 
 func looksSensitiveMCPName(name string) bool {
@@ -1986,12 +1980,13 @@ func (c *MCPClient) CallTool(ctx context.Context, name string, args RawMessage) 
 	}
 	for i := range result.Content {
 		item := &result.Content[i]
+		item.Type = c.redactor.redact(item.Type)
 		item.Text = c.redactor.redact(item.Text)
 		item.Data = c.redactor.redact(item.Data)
 		item.MIMEType = c.redactor.redact(item.MIMEType)
 	}
-	output := renderMCPContent(result.Content, c.resourceLimits.maxToolOutput)
-	output = c.redactor.redact(output)
+	output := c.redactor.redact(renderMCPContentRaw(result.Content))
+	output = truncateMCPOutput(output, c.resourceLimits.maxToolOutput)
 	if result.IsError {
 		return output, fmt.Errorf("%w: tool %s: %s", ErrMCPToolError, name, output)
 	}
@@ -1999,9 +1994,10 @@ func (c *MCPClient) CallTool(ctx context.Context, name string, args RawMessage) 
 }
 
 func renderMCPContent(content []MCPContent, maxBytes int) string {
-	if maxBytes <= 0 {
-		maxBytes = maxMCPToolOutputBytes
-	}
+	return truncateMCPOutput(renderMCPContentRaw(content), maxBytes)
+}
+
+func renderMCPContentRaw(content []MCPContent) string {
 	var b strings.Builder
 	for _, item := range content {
 		switch item.Type {
@@ -2022,6 +2018,13 @@ func renderMCPContent(content []MCPContent, maxBytes int) string {
 	out := strings.TrimSpace(b.String())
 	if out == "" {
 		return "（工具没有返回文本内容）"
+	}
+	return out
+}
+
+func truncateMCPOutput(out string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = maxMCPToolOutputBytes
 	}
 	if len(out) > maxBytes {
 		cut := maxBytes

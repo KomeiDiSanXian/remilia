@@ -512,18 +512,83 @@ func redactPromptValues(text string, values []string) string {
 			prompts = append(prompts, trimmed)
 		}
 	}
-	for _, prompt := range sortedSecrets(prompts) {
-		if escaped := jsonEscapedVariant(prompt); escaped != "" {
-			text = strings.ReplaceAll(text, escaped, redactedPromptPlaceholder)
-		}
-		text = strings.ReplaceAll(text, prompt, redactedPromptPlaceholder)
+	return redactValueList(text, prompts, redactedPromptPlaceholder)
+}
+
+func redactValueList(text string, values []string, placeholder string) string {
+	if text == "" || placeholder == "" {
+		return text
+	}
+	for _, variant := range redactionVariants(values) {
+		text = strings.ReplaceAll(text, variant, placeholder)
 	}
 	return text
 }
 
-// jsonEscapedVariant 返回 value 在 JSON 字符串内部的转义形式；无特殊字符或
-// 编码失败时返回空串。用于在替换原文之外同时遮蔽结构化 JSON 输出中的秘密。
-func jsonEscapedVariant(value string) string {
+// redactionVariants 生成原文及 JSON/HTML-JSON/URL 编码变体，去重后按长度降序、
+// 字典序排列，确保长变体优先替换，避免短串先替换破坏长串匹配（#909）。
+func redactionVariants(values []string) []string {
+	var out []string
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		out = append(out, valueRedactionVariants(value)...)
+	}
+	return sortedSecrets(out)
+}
+
+func valueRedactionVariants(value string) []string {
+	if value == "" {
+		return nil
+	}
+	variants := []string{value}
+	add := func(candidate string) {
+		if candidate != "" {
+			variants = append(variants, candidate)
+		}
+	}
+
+	jsonBody := jsonEscapedBody(value)
+	if jsonBody != "" && jsonBody != value {
+		add(jsonBody)
+	}
+	htmlBody := jsonHTMLEscapedVariant(jsonBody)
+	for _, candidate := range append([]string{jsonBody}, jsonHTMLCaseVariants(htmlBody)...) {
+		if candidate == "" || candidate == value || (candidate == jsonBody && jsonBody == "") {
+			continue
+		}
+		add(candidate)
+		if upper := uppercaseJSONUnicodeEscapes(candidate); upper != candidate {
+			add(upper)
+		}
+	}
+
+	query := url.QueryEscape(value)
+	urlCandidates := []string{query}
+	if strings.Contains(query, "+") {
+		urlCandidates = append(urlCandidates, strings.ReplaceAll(query, "+", "%20"))
+	}
+	if path := url.PathEscape(value); path != "" {
+		urlCandidates = append(urlCandidates, path)
+	}
+	if strings.Contains(query, "%2F") {
+		urlCandidates = append(urlCandidates, strings.ReplaceAll(query, "%2F", "/"))
+	}
+	for _, candidate := range urlCandidates {
+		if candidate == "" || candidate == value {
+			continue
+		}
+		add(candidate)
+		if lower := lowercasePercentHex(candidate); lower != candidate {
+			add(lower)
+		}
+	}
+	return variants
+}
+
+func jsonEscapedBody(value string) string {
 	if value == "" {
 		return ""
 	}
@@ -531,11 +596,115 @@ func jsonEscapedVariant(value string) string {
 	if err != nil || len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
 		return ""
 	}
-	escaped := string(encoded[1 : len(encoded)-1])
-	if escaped == value {
+	return string(encoded[1 : len(encoded)-1])
+}
+
+func jsonHTMLEscapedVariant(escaped string) string {
+	if escaped == "" || !strings.ContainsAny(escaped, "<>&") {
 		return ""
 	}
-	return escaped
+	return strings.NewReplacer(
+		"<", `\u003c`,
+		">", `\u003e`,
+		"&", `\u0026`,
+	).Replace(escaped)
+}
+
+func jsonHTMLCaseVariants(base string) []string {
+	if base == "" {
+		return nil
+	}
+	out := []string{base}
+	hasLT := strings.Contains(base, `\u003c`)
+	hasGT := strings.Contains(base, `\u003e`)
+	if !hasLT && !hasGT {
+		return out
+	}
+	for _, upperLT := range []bool{false, true} {
+		for _, upperGT := range []bool{false, true} {
+			if !upperLT && !upperGT {
+				continue
+			}
+			if upperLT && !hasLT || upperGT && !hasGT {
+				continue
+			}
+			variant := base
+			if upperLT {
+				variant = strings.ReplaceAll(variant, `\u003c`, `\u003C`)
+			}
+			if upperGT {
+				variant = strings.ReplaceAll(variant, `\u003e`, `\u003E`)
+			}
+			out = append(out, variant)
+		}
+	}
+	return out
+}
+
+func uppercaseJSONUnicodeEscapes(text string) string {
+	if !strings.Contains(text, `\u`) {
+		return text
+	}
+	raw := []byte(text)
+	changed := false
+	for i := 0; i+5 < len(raw); i++ {
+		if raw[i] != '\\' || raw[i+1] != 'u' {
+			continue
+		}
+		backslashes := 1
+		for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			continue
+		}
+		valid := true
+		for k := i + 2; k < i+6; k++ {
+			switch {
+			case raw[k] >= '0' && raw[k] <= '9':
+			case raw[k] >= 'a' && raw[k] <= 'f':
+				raw[k] = raw[k] - 'a' + 'A'
+				changed = true
+			case raw[k] >= 'A' && raw[k] <= 'F':
+			default:
+				valid = false
+			}
+			if !valid {
+				break
+			}
+		}
+		if valid {
+			i += 5
+		}
+	}
+	if !changed {
+		return text
+	}
+	return string(raw)
+}
+
+func lowercasePercentHex(text string) string {
+	if !strings.Contains(text, "%") {
+		return text
+	}
+	raw := []byte(text)
+	changed := false
+	for i := 0; i+2 < len(raw); i++ {
+		if raw[i] != '%' {
+			continue
+		}
+		for k := i + 1; k <= i+2; k++ {
+			if raw[k] >= 'A' && raw[k] <= 'F' {
+				raw[k] = raw[k] - 'A' + 'a'
+				changed = true
+			}
+		}
+		i += 2
+	}
+	if !changed {
+		return text
+	}
+	return string(raw)
 }
 
 // embeddingRedactionRequest 把嵌入输入包装为请求消息，以复用 Chat 相同的
@@ -583,11 +752,11 @@ func redactErrorText(err error, redact func(string) string) error {
 
 // redactSecrets 替换给定秘密（API key）并兼容 "Bearer <key>" 形式。
 func redactSecrets(text string, secrets ...string) string {
-	for _, secret := range sortedSecrets(secrets) {
-		if escaped := jsonEscapedVariant(secret); escaped != "" {
-			text = strings.ReplaceAll(text, escaped, "[REDACTED]")
-		}
-		text = strings.ReplaceAll(text, secret, "[REDACTED]")
+	if text == "" {
+		return text
+	}
+	for _, variant := range redactionVariants(secrets) {
+		text = strings.ReplaceAll(text, variant, "[REDACTED]")
 	}
 	return text
 }
@@ -609,32 +778,134 @@ func redactProviderError(err error, apiKey string, req Request) error {
 	})
 }
 
-// redactSensitiveErrorAssignments 遮蔽错误文本中形如 key=.../prompt=... 的
-// 敏感赋值；即使调用没有请求上下文（如 ListModels），回显的提示词也不会泄漏。
+// redactSensitiveErrorAssignments 遮蔽错误文本中形如 key=.../prompt=...、
+// URL 查询参数与 JSON "prompt": "..." 的敏感赋值；支持引号内空格/转义引号、
+// ? & ; , { [ 等分隔符与无请求上下文（如 ListModels）的回显。
 func redactSensitiveErrorAssignments(text string) string {
-	if text == "" || !strings.Contains(text, "=") {
+	if text == "" || (!strings.Contains(text, "=") && !strings.Contains(text, ":")) {
 		return text
 	}
 	var out strings.Builder
 	out.Grow(len(text))
 	for i := 0; i < len(text); {
-		start := i
-		for i < len(text) && !isErrorFieldSpace(text[i]) {
-			i++
+		if replacement, end, ok := redactSensitiveErrorAssignmentAt(text, i); ok {
+			out.WriteString(replacement)
+			i = end
+			continue
 		}
-		out.WriteString(redactSensitiveErrorField(text[start:i]))
-		spaceStart := i
-		for i < len(text) && isErrorFieldSpace(text[i]) {
-			i++
-		}
-		if i > spaceStart {
-			out.WriteString(text[spaceStart:i])
-		}
+		out.WriteByte(text[i])
+		i++
 	}
 	return out.String()
 }
 
-func isErrorFieldSpace(b byte) bool {
+func redactSensitiveErrorAssignmentAt(text string, start int) (string, int, bool) {
+	if start > len(text) || start < 0 {
+		return "", start, false
+	}
+	if start > 0 && !isErrorAssignmentStartBoundary(text[start-1]) {
+		return "", start, false
+	}
+	j := start
+	quote := byte(0)
+	if text[j] == '"' || text[j] == '\'' {
+		quote = text[j]
+		j++
+	}
+	nameStart := j
+	for j < len(text) && isErrorAssignmentNameByte(text[j]) {
+		j++
+	}
+	if j == nameStart {
+		return "", start, false
+	}
+	name := text[nameStart:j]
+	if !looksSensitiveErrorAssignment(name) {
+		return "", start, false
+	}
+	if quote != 0 {
+		if j >= len(text) || text[j] != quote {
+			return "", start, false
+		}
+		j++
+	}
+	k := j
+	for k < len(text) && isErrorAssignmentSpace(text[k]) {
+		k++
+	}
+	if k >= len(text) || (text[k] != '=' && text[k] != ':') {
+		return "", start, false
+	}
+	valueStart := k + 1
+	for valueStart < len(text) && isErrorAssignmentSpace(text[valueStart]) {
+		valueStart++
+	}
+	if valueStart >= len(text) {
+		return "", start, false
+	}
+	placeholder := errorAssignmentPlaceholder(name)
+	if text[valueStart] == '"' || text[valueStart] == '\'' {
+		q := text[valueStart]
+		end := valueStart + 1
+		closed := false
+		for end < len(text) {
+			if text[end] == '\\' {
+				if end+1 < len(text) {
+					end += 2
+				} else {
+					end++
+				}
+				continue
+			}
+			if text[end] == q {
+				end++
+				closed = true
+				break
+			}
+			end++
+		}
+		if !closed {
+			return text[start:valueStart] + string(q) + placeholder + string(q), len(text), true
+		}
+		return text[start:valueStart] + string(q) + placeholder + string(q), end, true
+	}
+	end := valueStart
+	for end < len(text) && !isErrorAssignmentValueDelimiter(text[end]) {
+		end++
+	}
+	if end == valueStart {
+		return "", start, false
+	}
+	return text[start:valueStart] + placeholder, end, true
+}
+
+func errorAssignmentPlaceholder(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "input", "messages", "message":
+		return redactedPromptPlaceholder
+	}
+	if strings.Contains(lower, "prompt") {
+		return redactedPromptPlaceholder
+	}
+	return "[REDACTED]"
+}
+
+func isErrorAssignmentStartBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '?', '&', ';', ',', '{', '[', '(', ')', '"', '\'', ':', '=', '<', '>', '|', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+func isErrorAssignmentNameByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '_' || b == '-' || b == '.' || b == '%'
+}
+
+func isErrorAssignmentSpace(b byte) bool {
 	switch b {
 	case ' ', '\t', '\n', '\r':
 		return true
@@ -643,21 +914,13 @@ func isErrorFieldSpace(b byte) bool {
 	}
 }
 
-func redactSensitiveErrorField(field string) string {
-	name, value, ok := strings.Cut(field, "=")
-	if !ok || value == "" {
-		return field
+func isErrorAssignmentValueDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '&', ';', ',', '}', ']', ')', '>', '"', '\'', '{', '[', '?', '|':
+		return true
+	default:
+		return false
 	}
-	trimmedName := strings.TrimLeft(strings.TrimSpace(name), "\"'({[")
-	if !looksSensitiveErrorAssignment(trimmedName) {
-		return field
-	}
-	placeholder := "[REDACTED]"
-	switch strings.ToLower(trimmedName) {
-	case "prompt", "input", "messages", "message":
-		placeholder = redactedPromptPlaceholder
-	}
-	return name + "=" + placeholder
 }
 
 func looksSensitiveErrorAssignment(name string) bool {
@@ -665,8 +928,11 @@ func looksSensitiveErrorAssignment(name string) bool {
 	if name == "" {
 		return false
 	}
+	if strings.Contains(name, "prompt") {
+		return true
+	}
 	switch name {
-	case "key", "prompt", "input", "messages", "message":
+	case "key", "input", "messages", "message":
 		return true
 	}
 	return looksSensitiveMCPName(name)

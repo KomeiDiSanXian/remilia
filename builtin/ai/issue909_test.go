@@ -3,6 +3,7 @@ package ai
 // #909: builtin AI 插件 MCP 脱敏器的敏感名称/长度策略与 JSON 转义秘密回归测试。
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,7 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 		explicitSecret = "EXPLICIT-ENV-SECRET-437"
 		longExtra      = "long-non-sensitive-value-909"
 		specialSecret  = "line1\nline2\"quoted\""
+		urlHeader      = "HEADER SECRET/909+<&>"
 	)
 	cfg, err := loadConfig(map[string]any{
 		"provider": "echo",
@@ -31,6 +33,7 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 					"X-Version":     "1",
 					"X-Mode":        "prod",
 					"X-Long-Note":   longExtra,
+					"X-Url-Token":   urlHeader,
 				},
 			},
 			map[string]any{
@@ -78,5 +81,23 @@ func TestAIMCPRedactorSensitiveNamesLengthAndEncoding909(t *testing.T) {
 	}
 	if got := redactor.redact(`{"field":"line1\nline2\"quoted\""}`); strings.Contains(got, "line2") || !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("JSON-escaped special-character secret leaked: %q", got)
+	}
+	for _, variant := range []string{
+		url.QueryEscape(urlHeader),
+		strings.ReplaceAll(url.QueryEscape(urlHeader), "+", "%20"),
+		url.PathEscape(urlHeader),
+	} {
+		if got := redactor.redact("prefix " + variant + " suffix"); strings.Contains(got, variant) || !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("URL/query-escaped header secret variant leaked: %q", got)
+		}
+	}
+	for _, variant := range []string{
+		strings.NewReplacer("<", `\u003c`, ">", `\u003e`, "&", `\u0026`).Replace(urlHeader),
+		strings.NewReplacer("<", `\u003C`, ">", `\u003E`, "&", `\u0026`).Replace(urlHeader),
+	} {
+		if got := redactor.redact(`{"field":"` + variant + `"}`); strings.Contains(got, `\u003`) || strings.Contains(got, `\u0026`) ||
+			!strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("HTML-JSON escaped header secret leaked: %q", got)
+		}
 	}
 }

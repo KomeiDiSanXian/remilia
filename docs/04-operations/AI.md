@@ -334,11 +334,16 @@ plugins:
   凭据部分）在回复、错误、状态/工具列表、日志与审计中统一替换为 `[REDACTED]`；
   Provider 层自身也会在错误消息中脱敏 API key，并替换请求消息中长度 >= 8 rune 的
   提示词正文为 `[REDACTED_PROMPT]`；嵌入与 Chat/Stream/ListModels 的 HTTP、传输、
-  解码错误同样脱敏 API key 与提示词/输入文档/查询正文；MCP `tools/call` 无论成功
-  或 `isError=true` 都先脱敏输出再返回，错误/日志与审计不记录提示词、工具参数或
-  原始媒体字节。MCP 脱敏器对敏感名称（Authorization/API key/token 等）始终替换，
-  非敏感名称的 header/env 值仅在长度 >= 8 rune 时进入全局替换表，避免 `X-Version: 1`
-  之类的短值破坏正常内容；包含 JSON 特殊字符/换行的秘密同时遮蔽其 JSON 转义形式。
+  解码错误同样脱敏 API key 与提示词/输入文档/查询正文。脱敏变体同时覆盖原文、
+  JSON/HTML-JSON 转义（含 `<`/`>`/`&` 的 `\u003c`/`\u003e`/`\u0026` 及大写十六进制）
+  与 URL/query/path 编码（`url.QueryEscape`、`+`/`%20`、`url.PathEscape`），并按长度
+  降序替换；错误文本中的 `key=`/`prompt=`/`input=` 敏感赋值（含 URL 查询分隔符、
+  JSON `"prompt": "..."`、引号空格及转义引号）也会被遮蔽。MCP `tools/call` 对成功
+  与 `isError=true` 输出都先脱敏全部渲染字段与完整输出，再做 UTF-8 字节截断，避免
+  截断边界泄漏秘密前缀；错误/日志与审计不记录提示词、工具参数或原始媒体字节。
+  MCP 脱敏器对敏感名称（Authorization/API key/token 等）的值及其原文/JSON/HTML-JSON/
+  URL 变体始终替换；非敏感名称的 header/env 值仅在长度 >= 8 rune 时进入全局替换表，
+  避免 `X-Version: 1` 之类的短值破坏正常内容。
 - 流式正文脱敏会保留可能继续补全成配置秘密或 10 位关联码的尾部前缀（有界 holdback），
   待安全后再发送累计快照；任何中间或最终快照都不会泄露被分片拆开的秘密/关联码前缀，
   最终快照全量脱敏。
@@ -802,8 +807,10 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
    同名冲突确定性追加 `_2`/`_3`…），权限默认 `ai.tool.<server>.<tool>`（组件内
    `.`/`%` 百分号转义）；
 4. `tools/call` 返回文本/非文本内容（单工具输出上限 16 KiB，按 UTF-8 截断），
-   成功输出与 `isError=true` 输出都先经配置秘密脱敏；`isError=true` 仍映射为
-   `ai.ErrMCPToolError`；每个工具经统一 `Registry` 授权/审计，未授权不会触达服务器。
+   成功输出与 `isError=true` 输出都先对 type/text/data/mimeType 等全部渲染字段及完整
+   渲染文本做配置秘密脱敏（含 JSON/HTML/URL 变体），再执行字节截断，避免秘密跨截断
+   边界残留前缀；`isError=true` 仍映射为 `ai.ErrMCPToolError`；每个工具经统一
+   `Registry` 授权/审计，未授权不会触达服务器。
 
 传输：
 
@@ -843,8 +850,8 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
 - 明文 `http` 仅允许回环地址或显式 `allow_insecure_http: true`；默认 HTTP
   客户端限制同主机/不降级重定向；错误、日志与审计统一脱敏 MCP headers
   （含 Bearer/Basic/Token 凭据）、显式 env、敏感 args 与 URL 敏感查询参数。
-  敏感名称的值始终替换；非敏感名称的 header/env 值仅在长度 >= 8 rune 时替换，
-  短非敏感值不会污染资源/提示词/普通输出。
+  敏感名称的值及其原文/JSON/HTML-JSON/URL 编码变体始终替换；非敏感名称的
+  header/env 值仅在长度 >= 8 rune 时替换，短非敏感值不会污染资源/提示词/普通输出。
 
 生命周期与清理：`builtin/ai` 设置 `Close()`（插件实例实现 `io.Closer`），Host
 在 Disable/Reload/Stop 时调用；关闭会取消刷新 worker、重连退避、HTTP 监听流、
@@ -1172,9 +1179,11 @@ result, err := kb.Import(ctx, data)
 - API key（含 `kb.embedding.api_key`、`fallback.api_key`）通过 `${ENV}` 注入，不要提交
   到仓库或写进聊天；`/ai status`、`/ai kb stats` 不显示 key；回复、日志、错误与审计
   统一脱敏。Provider 错误消息还会替换请求中长度 >= 8 rune 的提示词正文为
-  `[REDACTED_PROMPT]`；Chat/Stream/ListModels 与嵌入提供方的 HTTP/传输/解码错误
-  同样脱敏 API key 与提示词/输入文档/查询正文；MCP tools/call 成功与错误输出都会
-  脱敏；错误、日志与审计默认不记录提示词、工具参数或原始媒体字节。
+  `[REDACTED_PROMPT]`；Chat/Stream/ListModels 与嵌入提供方的 HTTP/传输/解码/请求
+  错误同样脱敏 API key 与提示词/输入文档/查询正文，保留 `errors.Is/As` 错误链，
+  并覆盖 URL/query/path 编码、JSON/HTML-JSON 转义与错误文本中引号/JSON/查询参数
+  形式的敏感赋值；MCP tools/call 成功与错误输出都会在截断前完成字段与完整文本脱敏；
+  错误、日志与审计默认不记录提示词、工具参数或原始媒体字节。
 - 嵌入提供方、OpenAI/Anthropic provider 与 fallback provider 都是外部信任边界：
   `base_url` 非回环地址必须 `https`、不得携带用户信息/query/fragment，默认客户端
   拒绝跨主机/降级重定向；密钥只发送到配置的兼容端点（Anthropic 使用 `x-api-key`）。
