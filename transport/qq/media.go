@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -35,6 +36,16 @@ func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaD
 			return transport.MediaDownloadResult{}, fmt.Errorf("%w: qq official media id resolution is not supported; provide the attachment url", transport.ErrNotSupported)
 		}
 		return transport.MediaDownloadResult{}, fmt.Errorf("%w: qq attachment url is required", transport.ErrMediaInvalid)
+	}
+	parsed, err := url.Parse(target)
+	if err != nil || parsed == nil || parsed.Host == "" || parsed.User != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return transport.MediaDownloadResult{}, fmt.Errorf("%w: qq media url is invalid", transport.ErrMediaInvalid)
+	}
+	if !a.isTrustedMediaURL(parsed) {
+		// #902：任意 Segment.URL（尤其转发文本解析出的 URL）不得触发 token
+		// 获取或携带 Authorization；凭据头只发送给可信官方/白名单主机。
+		return transport.MediaDownloadResult{}, fmt.Errorf("%w: qq media host is not trusted", transport.ErrMediaInvalid)
 	}
 	timeout := qqMediaDownloadTimeout
 	if req.Timeout > 0 && req.Timeout < timeout {

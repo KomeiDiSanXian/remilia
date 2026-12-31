@@ -47,6 +47,8 @@ type ConnectorWebhookConfig struct {
 	ContentTypes       []string `yaml:"content_types"`
 	QueueSize          int      `yaml:"queue_size"`
 	ReadHeaderTimeout  string   `yaml:"read_header_timeout"`
+	ReadTimeout        string   `yaml:"read_timeout"`
+	IdleTimeout        string   `yaml:"idle_timeout"`
 	ShutdownTimeout    string   `yaml:"shutdown_timeout"`
 }
 
@@ -116,6 +118,14 @@ func (c ConnectorConfig) toWebhookConfig(account identity.AccountRef) (webhook.C
 	if err != nil {
 		return webhook.Config{}, err
 	}
+	readTimeout, err := connectorDuration(prefix+".read_timeout", c.Webhook.ReadTimeout)
+	if err != nil {
+		return webhook.Config{}, err
+	}
+	idleTimeout, err := connectorDuration(prefix+".idle_timeout", c.Webhook.IdleTimeout)
+	if err != nil {
+		return webhook.Config{}, err
+	}
 	shutdownTimeout, err := connectorDuration(prefix+".shutdown_timeout", c.Webhook.ShutdownTimeout)
 	if err != nil {
 		return webhook.Config{}, err
@@ -134,6 +144,8 @@ func (c ConnectorConfig) toWebhookConfig(account identity.AccountRef) (webhook.C
 		ContentTypes:       append([]string(nil), c.Webhook.ContentTypes...),
 		QueueSize:          c.Webhook.QueueSize,
 		ReadHeaderTimeout:  readHeaderTimeout,
+		ReadTimeout:        readTimeout,
+		IdleTimeout:        idleTimeout,
 		ShutdownTimeout:    shutdownTimeout,
 		Mapping:            c.Mapping.toConnector(),
 	}, nil

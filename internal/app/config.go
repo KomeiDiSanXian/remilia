@@ -32,6 +32,8 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/runtime"
 	"github.com/KomeiDiSanXian/remilia/v2/scheduler"
 	"github.com/KomeiDiSanXian/remilia/v2/secret"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
+	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
 )
 
 // Config 是 v2 节点/账号配置。
@@ -716,6 +718,22 @@ func validateOptionalPositiveDuration(key, raw string) error {
 	return nil
 }
 
+func validatePlatformHTTPTimeouts(index int, platform, header, read, idle string) error {
+	prefix := fmt.Sprintf("account[%d].%s", index, platform)
+	for _, field := range []struct {
+		key, value string
+	}{
+		{"read_header_timeout", header},
+		{"read_timeout", read},
+		{"idle_timeout", idle},
+	} {
+		if err := validateOptionalPositiveDuration(prefix+"."+field.key, field.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateEgress 复用 egress 包校验，保证 --check 与启动路径一致。
 func (c *Config) validateEgress() error {
 	settings, err := c.EgressSettings()
@@ -1076,6 +1094,10 @@ type TelegramConfig struct {
 	Path          string `yaml:"path"`
 	WebhookSecret string `yaml:"webhook_secret"`
 	PollTimeout   string `yaml:"poll_timeout"`
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时（#902）。
+	ReadHeaderTimeout string `yaml:"read_header_timeout"`
+	ReadTimeout       string `yaml:"read_timeout"`
+	IdleTimeout       string `yaml:"idle_timeout"`
 }
 
 // MilkyConfig 是 Milky WS+HTTP 配置。
@@ -1097,6 +1119,10 @@ type SatoriConfig struct {
 	// 适配器名 satori；留空表示不发送该头。
 	Platform string `yaml:"platform"`
 	UserID   string `yaml:"user_id"`
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时（#902）。
+	ReadHeaderTimeout string `yaml:"read_header_timeout"`
+	ReadTimeout       string `yaml:"read_timeout"`
+	IdleTimeout       string `yaml:"idle_timeout"`
 }
 
 // DiscordConfig 是 Discord 配置。
@@ -1108,6 +1134,10 @@ type DiscordConfig struct {
 	PublicKey string `yaml:"public_key"`
 	// ReplayWindow 是 interactions 签名时间戳允许的前后偏差，默认 5m（#682）。
 	ReplayWindow string `yaml:"replay_window"`
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 interactions HTTP 服务器超时（#902）。
+	ReadHeaderTimeout string `yaml:"read_header_timeout"`
+	ReadTimeout       string `yaml:"read_timeout"`
+	IdleTimeout       string `yaml:"idle_timeout"`
 }
 
 // QQConfig 是 QQ 官方机器人（webhook/ws）配置。
@@ -1127,6 +1157,12 @@ type QQConfig struct {
 	ShardCount int `yaml:"shard_count"`
 	// ReplayWindow 是 webhook 签名时间戳允许的前后偏差，默认 5m（#682）。
 	ReplayWindow string `yaml:"replay_window"`
+	// TrustedMediaHosts 是入站媒体下载允许携带 QQBot token 的额外主机白名单（#902）。
+	TrustedMediaHosts []string `yaml:"trusted_media_hosts"`
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时（#902）。
+	ReadHeaderTimeout string `yaml:"read_header_timeout"`
+	ReadTimeout       string `yaml:"read_timeout"`
+	IdleTimeout       string `yaml:"idle_timeout"`
 }
 
 // WeChatConfig 是企业微信智能机器人（webhook）配置。
@@ -1144,6 +1180,10 @@ type WeChatConfig struct {
 	DialTimeout    string `yaml:"dial_timeout"`
 	// ReplayWindow 是 webhook POST 签名时间戳允许的前后偏差，默认 5m（#682）。
 	ReplayWindow string `yaml:"replay_window"`
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时（#902）。
+	ReadHeaderTimeout string `yaml:"read_header_timeout"`
+	ReadTimeout       string `yaml:"read_timeout"`
+	IdleTimeout       string `yaml:"idle_timeout"`
 }
 
 // TerminalConfig 是本地终端适配器配置。
@@ -1162,12 +1202,19 @@ type OneBotConfig struct {
 	Secret string `yaml:"secret"`
 	Path   string `yaml:"path"`
 	Token  string `yaml:"token"`
+	// AllowedOrigins 是反向 WS 允许的跨源浏览器 Origin 白名单（#902）。
+	AllowedOrigins []string `yaml:"allowed_origins"`
 	// EnrichQuote 为 true 时用 get_msg 回查被引用消息，填充 reply 段的
 	// Extra["quoted"]；默认关闭以避免每条引用消息多一次 API 调用。
 	EnrichQuote bool `yaml:"enrich_quote"`
 	// APITimeout 是 WS/HTTP POST API 调用超时（#678），默认 10s；http_post
 	// 请求上下文与 nil HTTPClient 时默认 HTTP 客户端均受该超时约束。
 	APITimeout string `yaml:"api_timeout"`
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制入站 HTTP/WS 服务器超时；
+	// 空值使用适配器默认 10s/30s/120s（#902）。
+	ReadHeaderTimeout string `yaml:"read_header_timeout"`
+	ReadTimeout       string `yaml:"read_timeout"`
+	IdleTimeout       string `yaml:"idle_timeout"`
 }
 
 // HAConfig 是租约/spool 配置。
@@ -1762,6 +1809,12 @@ func (c *Config) validate() error {
 			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].onebot.api_timeout", i), a.OneBot.APITimeout); err != nil {
 				return err
 			}
+			if err := validatePlatformHTTPTimeouts(i, "onebot", a.OneBot.ReadHeaderTimeout, a.OneBot.ReadTimeout, a.OneBot.IdleTimeout); err != nil {
+				return err
+			}
+			if err := onebot.ValidateAllowedOrigins(a.OneBot.AllowedOrigins); err != nil {
+				return fmt.Errorf("config: account[%d].onebot.allowed_origins: %w", i, err)
+			}
 			switch a.OneBot.Mode {
 			case "reverse":
 				if a.OneBot.Listen == "" {
@@ -1785,6 +1838,9 @@ func (c *Config) validate() error {
 			if _, err := time.ParseDuration(a.Telegram.PollTimeout); err != nil {
 				return fmt.Errorf("config: account[%d]: invalid telegram.poll_timeout: %w", i, err)
 			}
+			if err := validatePlatformHTTPTimeouts(i, "telegram", a.Telegram.ReadHeaderTimeout, a.Telegram.ReadTimeout, a.Telegram.IdleTimeout); err != nil {
+				return err
+			}
 			switch a.Telegram.Mode {
 			case "polling":
 			case "webhook":
@@ -1797,6 +1853,9 @@ func (c *Config) validate() error {
 		case "satori":
 			if a.Satori.ServerURL == "" {
 				return fmt.Errorf("config: account[%d]: satori.server_url is required", i)
+			}
+			if err := validatePlatformHTTPTimeouts(i, "satori", a.Satori.ReadHeaderTimeout, a.Satori.ReadTimeout, a.Satori.IdleTimeout); err != nil {
+				return err
 			}
 			switch a.Satori.Mode {
 			case "ws":
@@ -1814,6 +1873,9 @@ func (c *Config) validate() error {
 			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].discord.replay_window", i), a.Discord.ReplayWindow); err != nil {
 				return err
 			}
+			if err := validatePlatformHTTPTimeouts(i, "discord", a.Discord.ReadHeaderTimeout, a.Discord.ReadTimeout, a.Discord.IdleTimeout); err != nil {
+				return err
+			}
 			switch a.Discord.Mode {
 			case "gateway":
 			case "interactions":
@@ -1829,6 +1891,12 @@ func (c *Config) validate() error {
 			}
 			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].qq.replay_window", i), a.QQ.ReplayWindow); err != nil {
 				return err
+			}
+			if err := validatePlatformHTTPTimeouts(i, "qq", a.QQ.ReadHeaderTimeout, a.QQ.ReadTimeout, a.QQ.IdleTimeout); err != nil {
+				return err
+			}
+			if err := qq.ValidateTrustedMediaHosts(a.QQ.TrustedMediaHosts); err != nil {
+				return fmt.Errorf("config: account[%d].qq.trusted_media_hosts: %w", i, err)
 			}
 			if a.QQ.ShardCount < 0 {
 				return fmt.Errorf("config: account[%d]: qq.shard_count must be >= 0", i)
@@ -1858,6 +1926,9 @@ func (c *Config) validate() error {
 			}
 		case "wechat":
 			if err := validateOptionalPositiveDuration(fmt.Sprintf("account[%d].wechat.replay_window", i), a.WeChat.ReplayWindow); err != nil {
+				return err
+			}
+			if err := validatePlatformHTTPTimeouts(i, "wechat", a.WeChat.ReadHeaderTimeout, a.WeChat.ReadTimeout, a.WeChat.IdleTimeout); err != nil {
 				return err
 			}
 			mode := a.WeChat.Mode

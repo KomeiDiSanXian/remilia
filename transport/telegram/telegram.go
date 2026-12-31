@@ -27,6 +27,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/ttlmap"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -56,6 +57,11 @@ type Config struct {
 	AllowedUpdates []string
 	// Spool 是入站持久化队列；webhook 模式非 nil 时必须在回 200 前 Append（#349）。
 	Spool spool.Spool
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时；
+	// 零值使用 10s/30s/120s。
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -119,6 +125,17 @@ func New(cfg Config) (*Adapter, error) {
 	if len(cfg.AllowedUpdates) == 0 {
 		cfg.AllowedUpdates = []string{"message", "edited_message", "callback_query", "my_chat_member"}
 	}
+	timeouts, err := inboundhttp.Timeouts{
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}.Normalize()
+	if err != nil {
+		return nil, fmt.Errorf("telegram: %w", err)
+	}
+	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
+	cfg.ReadTimeout = timeouts.ReadTimeout
+	cfg.IdleTimeout = timeouts.IdleTimeout
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: cfg.PollTimeout + 15*time.Second}
@@ -178,7 +195,18 @@ func (a *Adapter) startWebhook() error {
 		a.mu.Unlock()
 		return fmt.Errorf("telegram: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		a.mu.Lock()
+		a.connected = false
+		a.mu.Unlock()
+		return fmt.Errorf("telegram: server: %w", err)
+	}
 	a.mu.Lock()
 	a.server = srv
 	a.ln = ln

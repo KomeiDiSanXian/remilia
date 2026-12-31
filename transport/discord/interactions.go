@@ -12,7 +12,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
-	"io"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,6 +20,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 
 	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 )
@@ -47,9 +48,16 @@ func (a *Adapter) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad signature", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxInteractionBody+1))
-	if err != nil || len(body) > maxInteractionBody {
-		http.Error(w, "bad body", http.StatusBadRequest)
+	body, err := inboundhttp.ReadBody(w, r, maxInteractionBody, a.cfg.ReadTimeout)
+	if err != nil {
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			http.Error(w, "request timeout", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "bad body", http.StatusBadRequest)
+		}
 		return
 	}
 	msg := make([]byte, 0, len(ts)+len(body))

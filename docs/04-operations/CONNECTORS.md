@@ -134,6 +134,8 @@ accounts:
           content_types: [application/json]     # 默认 application/json
           queue_size: 256                       # 待 Runtime 消费队列上限
           read_header_timeout: 10s
+          read_timeout: 30s                     # 请求体读取截止时间（#902）；超时 408
+          idle_timeout: 120s                    # keep-alive 空闲连接超时（#902）
           shutdown_timeout: 10s
         mapping:
           kind: notice
@@ -195,7 +197,7 @@ accounts:
 | `X-Remilia-Signature` | `sha256=HMAC-SHA256(secret, timestamp + "." + body)` |
 | `Content-Type` | 允许列表之一（默认 `application/json`，可带参数如 `; charset=utf-8`） |
 
-校验顺序：方法/就绪 → Content-Type → 读取并限制 body 大小 → 校验时间戳窗口（前后各 `replay_window`）+ 常量时间签名 → 解析 JSON/映射模板 → Runtime spool append → Ack → `200`。`secret_previous` 在轮换期间同时接受旧密钥，发送端切换新密钥并重启后即可移除旧值。
+校验顺序（#902）：方法/就绪 → Content-Type → `Content-Length` 上限预检 → 时间戳窗口（前后各 `replay_window`）与签名头格式预检 → 在 `max_body_bytes` 与 `read_timeout` 截止时间内读取 body → 校验时间戳 + 常量时间签名 → 解析 JSON/映射模板 → Runtime spool append → Ack → `200`。缺失/畸形/过期签名头与超限声明在读取 body 前即被拒绝，避免未认证请求触发无界读取；`secret_previous` 在轮换期间同时接受旧密钥，发送端切换新密钥并重启后即可移除旧值。
 
 本地手工验证示例（Python 标准库生成签名）：
 
@@ -222,7 +224,8 @@ PY
 | `400 Bad Request` | JSON 无法解析或模板映射失败 |
 | `401 Unauthorized` | 签名错误/缺失，或时间戳超出重放窗口（响应正文区分 `invalid signature` / `timestamp outside replay window`） |
 | `405 Method Not Allowed` | 非 POST |
-| `413 Request Entity Too Large` | 请求体超过 `max_body_bytes` |
+| `408 Request Timeout` | 请求体读取超过 `read_timeout` / body deadline（#902） |
+| `413 Request Entity Too Large` | 请求体超过 `max_body_bytes`（含 `Content-Length` 预检） |
 | `415 Unsupported Media Type` | Content-Type 缺失或不在 `content_types` |
 | `503 Service Unavailable` | 未就绪、已关闭、队列背压或 spool Append 失败（Runtime Nack）；上游应重试，相同事件由确定性 DedupKey 去重 |
 

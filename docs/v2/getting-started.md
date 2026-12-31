@@ -60,6 +60,7 @@ state:
 | `accounts[].tenant/platform/account` | 账号唯一标识，对应 v2 的 `AccountRef` |
 | `onebot.mode` | `reverse`（v2 监听）/ `forward`（v2 连接 OneBot）/ `http_post` |
 | `onebot.listen` + `path` | `reverse` 模式的监听地址 |
+| `onebot.allowed_origins` | 可选：反向 WS 跨源浏览器 Origin 白名单；默认拒绝跨源浏览器握手，无 `Origin` 的非浏览器客户端与同源放行（#902） |
 | `spool_dir` / `outbox_dir` / `state_dir` | 必须与 v1 数据目录隔离 |
 | `node.id` | 节点标识（同时用于 lease owner 与 node 插件状态 `@node/<node.id>`）。必须为 1–128 字节 ASCII 字母/数字/`._-`，以字母或数字开头/结尾且不含 `..`（#700）；非法或显式空值在 `--check`/doctor/启动/热加载/备份前拒绝；省略时使用确定性保留回退 `_auto-<主机名hex>`，不会与显式 ID 碰撞 |
 | `state.backend` | `memory` / `file` / `sqlite` / `redis`；持久化推荐 `sqlite`，大状态/HA 用 `redis`。`memory` 重启后丢失插件/FSM/permission 等状态，只能用于调试；`file` 每次写入重写整个 namespace，建议仅用于小状态，或用 `state.max_entries` 限制单 namespace 条目数（完整对比与多节点依赖见 [v2 部署模式](deployment-modes.md)） |

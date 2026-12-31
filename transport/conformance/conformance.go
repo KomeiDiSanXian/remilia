@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -663,14 +664,15 @@ func qqWebhookAdapter() Adapter {
 				baseURL = "http://127.0.0.1:1"
 			}
 			a, err := qq.New(qq.Config{
-				Account:    account("qq"),
-				AppID:      "conformance-app",
-				AppSecret:  "conformance-secret",
-				Mode:       "webhook",
-				BaseURL:    baseURL,
-				TokenURL:   baseURL + "/token",
-				ListenAddr: "127.0.0.1:0",
-				Now:        func() time.Time { return time.Unix(1700000000, 0) },
+				Account:           account("qq"),
+				AppID:             "conformance-app",
+				AppSecret:         "conformance-secret",
+				Mode:              "webhook",
+				BaseURL:           baseURL,
+				TokenURL:          baseURL + "/token",
+				ListenAddr:        "127.0.0.1:0",
+				Now:               func() time.Time { return time.Unix(1700000000, 0) },
+				TrustedMediaHosts: conformanceTrustedMediaHosts(baseURL),
 			})
 			if err != nil {
 				return nil, err
@@ -697,12 +699,13 @@ func qqWSAdapter() Adapter {
 				baseURL = "http://127.0.0.1:1"
 			}
 			a, err := qq.New(qq.Config{
-				Account:   account("qq"),
-				AppID:     "conformance-app",
-				AppSecret: "conformance-secret",
-				Mode:      "ws",
-				BaseURL:   baseURL,
-				TokenURL:  baseURL + "/token",
+				Account:           account("qq"),
+				AppID:             "conformance-app",
+				AppSecret:         "conformance-secret",
+				Mode:              "ws",
+				BaseURL:           baseURL,
+				TokenURL:          baseURL + "/token",
+				TrustedMediaHosts: conformanceTrustedMediaHosts(baseURL),
 			})
 			if err != nil {
 				return nil, err
@@ -716,6 +719,14 @@ func qqWSAdapter() Adapter {
 			{"ack_deadline", "QQ 互动事件要求 3 秒内 PUT /interactions/{id} 回应；mock 只能验证请求路径/幂等与 AckDeadline 声明"},
 		},
 	}
+}
+
+func conformanceTrustedMediaHosts(rawURL string) []string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
+	}
+	return []string{parsed.Hostname()}
 }
 
 func wechatWSAdapter() Adapter {

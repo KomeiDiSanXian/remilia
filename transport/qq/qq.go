@@ -44,6 +44,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/webhooktime"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
@@ -113,6 +114,16 @@ type Config struct {
 	EventBufferSize int
 	// Spool 是入站持久化队列；非 nil 时 webhook 必须在回 op=12 前完成 Append（#349）。
 	Spool spool.Spool
+	// TrustedMediaHosts 是入站媒体下载时允许携带 QQBot access token 的主机
+	// 白名单补充项（host、host:port 或 *.domain）。默认始终信任 QQ 官方媒体
+	// 域名（multimedia.nt.qq.com.cn 等）；不在白名单的任意 Segment.URL
+	// （包括转发记录解析出的 URL）不会收到凭据（#902）。
+	TrustedMediaHosts []string
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制 webhook HTTP 服务器超时；
+	// 零值使用 10s/30s/120s。
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 }
 
 // Adapter 同时实现 transport.Source、Codec、Sink。
@@ -154,6 +165,8 @@ type Adapter struct {
 	token       string
 	tokenExpiry time.Time
 	tokenFetch  *tokenFetch
+
+	mediaHostRules []mediaHostRule
 
 	// 重试策略内部钩子（#868）：默认 250ms 指数退避 + 50% 抖动，
 	// 测试可注入 retryBase/retryJitter/retrySleep 验证退避序列且不真实等待。
@@ -277,6 +290,21 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ReplayWindow == 0 {
 		cfg.ReplayWindow = webhooktime.DefaultWindow
 	}
+	timeouts, err := inboundhttp.Timeouts{
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}.Normalize()
+	if err != nil {
+		return nil, fmt.Errorf("qq: %w", err)
+	}
+	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
+	cfg.ReadTimeout = timeouts.ReadTimeout
+	cfg.IdleTimeout = timeouts.IdleTimeout
+	mediaRules, err := newMediaHostRules(cfg.TrustedMediaHosts)
+	if err != nil {
+		return nil, fmt.Errorf("qq: trusted_media_hosts: %w", err)
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -292,15 +320,16 @@ func New(cfg Config) (*Adapter, error) {
 	seed = seed[:ed25519.SeedSize]
 	priv := ed25519.NewKeyFromSeed(seed)
 	return &Adapter{
-		cfg:       cfg,
-		client:    client,
-		key:       priv,
-		publicKey: priv.Public().(ed25519.PublicKey),
-		events:    make(chan transport.Delivery, cfg.EventBufferSize),
-		tickets:   make(map[string]*ticket),
-		seqs:      make(map[string]*seqEntry),
-		seqTTL:    passiveTTL,
-		now:       now,
+		cfg:            cfg,
+		client:         client,
+		key:            priv,
+		publicKey:      priv.Public().(ed25519.PublicKey),
+		events:         make(chan transport.Delivery, cfg.EventBufferSize),
+		tickets:        make(map[string]*ticket),
+		seqs:           make(map[string]*seqEntry),
+		seqTTL:         passiveTTL,
+		now:            now,
+		mediaHostRules: mediaRules,
 	}, nil
 }
 
@@ -358,7 +387,16 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		a.mu.Unlock()
 		return fmt.Errorf("qq: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		a.mu.Unlock()
+		return fmt.Errorf("qq: server: %w", err)
+	}
 	a.server = srv
 	a.ln = ln
 	a.mu.Unlock()
@@ -586,6 +624,8 @@ type envelope struct {
 	S  int64            `json:"s"`
 }
 
+const maxQQWebhookBody = 8 << 20
+
 func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -598,9 +638,21 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid signature timestamp", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	// 签名头缺失或格式非法时无需读取 body 即可拒绝（#902）。
+	if !validSignatureHeader(r.Header) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	body, err := inboundhttp.ReadBody(w, r, maxQQWebhookBody, a.cfg.ReadTimeout)
 	if err != nil {
-		http.Error(w, "read", http.StatusBadRequest)
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			http.Error(w, "request timeout", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "read", http.StatusBadRequest)
+		}
 		return
 	}
 	if !a.verifySignature(r.Header, body) {
@@ -662,17 +714,29 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Adapter) verifySignature(h http.Header, body []byte) bool {
-	sigHex := h.Get(headerSignature)
-	ts := h.Get(headerTimestamp)
-	if sigHex == "" || ts == "" {
+	sig, ok := decodeSignatureHeader(h)
+	if !ok {
 		return false
+	}
+	msg := append([]byte(h.Get(headerTimestamp)), body...)
+	return ed25519.Verify(a.publicKey, msg, sig)
+}
+
+func validSignatureHeader(h http.Header) bool {
+	_, ok := decodeSignatureHeader(h)
+	return ok
+}
+
+func decodeSignatureHeader(h http.Header) ([]byte, bool) {
+	sigHex := h.Get(headerSignature)
+	if sigHex == "" || h.Get(headerTimestamp) == "" {
+		return nil, false
 	}
 	sig, err := hex.DecodeString(sigHex)
 	if err != nil || len(sig) != ed25519.SignatureSize {
-		return false
+		return nil, false
 	}
-	msg := append([]byte(ts), body...)
-	return ed25519.Verify(a.publicKey, msg, sig)
+	return sig, true
 }
 
 func (a *Adapter) parseDelivery(env envelope) (transport.Delivery, error) {

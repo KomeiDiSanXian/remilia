@@ -358,8 +358,8 @@ func TestDiscordInteractionsNegativeBranches(t *testing.T) {
 	oversized := httptest.NewRequest(http.MethodPost, "/discord/interactions", strings.NewReader(strings.Repeat("x", maxInteractionBody+1)))
 	oversized.Header.Set("X-Signature-Timestamp", "1700000000")
 	oversized.Header.Set("X-Signature-Ed25519", hex.EncodeToString(make([]byte, ed25519.SignatureSize)))
-	if code := do(oversized); code != http.StatusBadRequest {
-		t.Fatalf("oversized body status = %d, want 400", code)
+	if code := do(oversized); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", code)
 	}
 
 	body := `{"id":"i1","type":2,"channel_id":"c1","data":{"name":"ping"}}`

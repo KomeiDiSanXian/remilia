@@ -44,6 +44,9 @@ curl -s http://127.0.0.1:8090/metrics | grep remilia_v2
 
 1. **OneBot 反向 WS 是否连上**：检查 OneBot 侧反向 WS 地址是否为
    `ws://<v2-host>:<onebot.listen>/<path>`，token 与 `accounts[].onebot.token` 一致。
+   若返回 `403` 且客户端来自浏览器，请检查 `Origin`：默认只允许同源与无 `Origin`
+   的非浏览器客户端；需要跨源浏览器接入时把完整 origin 加入 `onebot.allowed_origins`
+   （#902）。
 2. **账号是否 ready**：`/api/v1/accounts` 中该账号存在且 `ready: true`。
    若账号不存在，说明本节点没抢到 lease（standby 正常）或 lease 后端不可用。
 3. **spool 是否在涨**：`spool.pending` 持续增长说明 handler/outbox 卡住。

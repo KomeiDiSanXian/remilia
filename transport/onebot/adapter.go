@@ -26,6 +26,7 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/inboundhttp"
 	"github.com/KomeiDiSanXian/remilia/v2/internal/jsonx"
 	"github.com/KomeiDiSanXian/remilia/v2/spool"
 	"github.com/KomeiDiSanXian/remilia/v2/transport"
@@ -48,6 +49,16 @@ type Config struct {
 	// AccessToken 可选；非零时校验 query 或 Authorization。
 	AccessToken     string
 	EventBufferSize int
+	// AllowedOrigins 是反向 WS 允许的跨源浏览器 Origin 白名单（完整
+	// http/https origin，如 https://ops.example.com；省略 scheme 时按
+	// http/https 同 host 处理）。默认只允许无 Origin 的非浏览器客户端与
+	// 同源请求，跨源浏览器握手默认拒绝（#902）。
+	AllowedOrigins []string
+	// ReadHeaderTimeout/ReadTimeout/IdleTimeout 控制入站 HTTP/WS 服务器超时；
+	// 零值使用 10s/30s/120s。
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
 	// APITimeout 是 API 调用超时（WS API 与 http_post 请求上下文；nil HTTPClient
 	// 时的默认 HTTP 客户端也使用该超时），<=0 时默认 10s。
 	APITimeout time.Duration
@@ -92,6 +103,7 @@ type Adapter struct {
 	// afterReadLoopStarted 仅测试使用：成功重连并启动 readLoop 后调用（生产为 nil）。
 	// 用于确定性复现“新连接立即断开时旧调度 goroutine 尚未退出”的竞态（#472）。
 	afterReadLoopStarted func()
+	originPolicy         originPolicy
 }
 
 type wsConn struct {
@@ -231,6 +243,21 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.APITimeout <= 0 {
 		cfg.APITimeout = 10 * time.Second
 	}
+	timeouts, err := inboundhttp.Timeouts{
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}.Normalize()
+	if err != nil {
+		return nil, fmt.Errorf("onebot: %w", err)
+	}
+	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
+	cfg.ReadTimeout = timeouts.ReadTimeout
+	cfg.IdleTimeout = timeouts.IdleTimeout
+	origins, err := newOriginPolicy(cfg.AllowedOrigins)
+	if err != nil {
+		return nil, fmt.Errorf("onebot: allowed_origins: %w", err)
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		// 不能回落到无超时的 http.DefaultClient：fileoutbox 使用 detached context
@@ -239,12 +266,13 @@ func New(cfg Config) (*Adapter, error) {
 		client = &http.Client{Timeout: cfg.APITimeout}
 	}
 	return &Adapter{
-		cfg:        cfg,
-		client:     client,
-		conns:      make(map[*wsConn]struct{}),
-		events:     make(chan transport.Delivery, cfg.EventBufferSize),
-		pending:    make(map[string]chan apiResponse),
-		chatScopes: make(map[string]string),
+		cfg:          cfg,
+		client:       client,
+		conns:        make(map[*wsConn]struct{}),
+		events:       make(chan transport.Delivery, cfg.EventBufferSize),
+		pending:      make(map[string]chan apiResponse),
+		chatScopes:   make(map[string]string),
+		originPolicy: origins,
 	}, nil
 }
 
@@ -293,7 +321,16 @@ func (a *Adapter) Connect(parent context.Context) error {
 		a.cancel()
 		return fmt.Errorf("onebot: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		a.cancel()
+		return fmt.Errorf("onebot: server: %w", err)
+	}
 	a.mu.Lock()
 	a.server = srv
 	a.listener = ln
@@ -318,7 +355,16 @@ func (a *Adapter) startHTTPPost() error {
 		a.cancel()
 		return fmt.Errorf("onebot: listen: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
+		ReadHeaderTimeout: a.cfg.ReadHeaderTimeout,
+		ReadTimeout:       a.cfg.ReadTimeout,
+		IdleTimeout:       a.cfg.IdleTimeout,
+	})
+	if err != nil {
+		_ = ln.Close()
+		a.cancel()
+		return fmt.Errorf("onebot: server: %w", err)
+	}
 	a.mu.Lock()
 	a.server = srv
 	a.listener = ln
@@ -335,17 +381,35 @@ func (a *Adapter) startHTTPPost() error {
 	return nil
 }
 
+const maxHTTPPostBody = 16 << 20
+
 func (a *Adapter) handleHTTPPost(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	if err != nil {
-		http.Error(w, "read", http.StatusBadRequest)
+	if r.ContentLength > maxHTTPPostBody {
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if !a.validSignature(body, r.Header.Get("X-Signature")) {
+	signature := r.Header.Get("X-Signature")
+	if a.cfg.Secret != "" && !validSignatureHeader(signature) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	body, err := inboundhttp.ReadBody(w, r, maxHTTPPostBody, a.cfg.ReadTimeout)
+	if err != nil {
+		switch {
+		case errors.Is(err, inboundhttp.ErrBodyTooLarge):
+			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, inboundhttp.ErrBodyTimeout):
+			http.Error(w, "request timeout", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "read", http.StatusBadRequest)
+		}
+		return
+	}
+	if !a.validSignature(body, signature) {
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
@@ -386,14 +450,23 @@ func (a *Adapter) validSignature(body []byte, header string) bool {
 	if a.cfg.Secret == "" {
 		return true
 	}
-	sig := strings.TrimPrefix(header, "sha1=")
-	if sig == "" {
+	if !validSignatureHeader(header) {
 		return false
 	}
+	sig := strings.TrimPrefix(header, "sha1=")
 	mac := hmac.New(sha1.New, []byte(a.cfg.Secret))
 	mac.Write(body)
 	want := hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(want))
+}
+
+func validSignatureHeader(header string) bool {
+	sig := strings.TrimPrefix(strings.TrimSpace(header), "sha1=")
+	if len(sig) != sha1.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(sig)
+	return err == nil
 }
 
 func (a *Adapter) dial() (*wsConn, error) {
@@ -498,7 +571,7 @@ func (a *Adapter) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	up := websocket.Upgrader{CheckOrigin: a.originPolicy.allow}
 	raw, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return

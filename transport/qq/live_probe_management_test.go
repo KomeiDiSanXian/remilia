@@ -454,16 +454,16 @@ func liveRunMediaProbe(ctx context.Context, a *Adapter, st *liveState, dir strin
 			add(r)
 		}
 	}
-	// 无可达 URL
+	// 非可信主机 URL：不得携带/获取 token（#902）
 	{
-		r := liveResult{Name: "DownloadInboundMedia(bad_url)", Expected: "ErrMediaDownload"}
+		r := liveResult{Name: "DownloadInboundMedia(untrusted_url)", Expected: "ErrMediaInvalid"}
 		callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		_, err := a.DownloadInboundMedia(callCtx, transport.MediaDownloadRequest{URL: "https://127.0.0.1:1/remilia-live-missing.png"})
 		cancel()
-		if errors.Is(err, transport.ErrMediaDownload) {
-			r.OK, r.Status, r.Detail = true, "pass", "ErrMediaDownload"
+		if errors.Is(err, transport.ErrMediaInvalid) {
+			r.OK, r.Status, r.Detail = true, "pass", "ErrMediaInvalid"
 		} else {
-			r.Status, r.Error = "fail", fmt.Sprintf("want ErrMediaDownload, got %v", err)
+			r.Status, r.Error = "fail", fmt.Sprintf("want ErrMediaInvalid, got %v", err)
 		}
 		add(r)
 	}
