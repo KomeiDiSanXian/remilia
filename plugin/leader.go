@@ -100,16 +100,6 @@ func (f *LeaderFence) Owned() bool {
 	return f.owned
 }
 
-func (f *LeaderFence) update(epoch uint64, owned bool) {
-	if f == nil {
-		return
-	}
-	f.mu.Lock()
-	f.epoch = epoch
-	f.owned = owned
-	f.mu.Unlock()
-}
-
 func (f *LeaderFence) setOwned(owned bool) {
 	if f == nil {
 		return
@@ -117,6 +107,23 @@ func (f *LeaderFence) setOwned(owned bool) {
 	f.mu.Lock()
 	f.owned = owned
 	f.mu.Unlock()
+}
+
+// renew 仅在 term 仍持有所有权时更新 epoch，避免续约竞态把已 fencing 的
+// term 重新标成 owned（#914）。
+func (f *LeaderFence) renew(epoch uint64) bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.owned {
+		return false
+	}
+	if epoch != 0 {
+		f.epoch = epoch
+	}
+	return true
 }
 
 type leaderHooks struct {
@@ -209,7 +216,16 @@ func (l *Leader) Fence() *LeaderFence {
 	return l.fence
 }
 
+type leaderRenewOutcome struct {
+	lost bool
+	err  error
+}
+
 // Run 阻塞运行 leader 循环，直到 ctx 取消。
+//
+// #914：续约 goroutine 必须在 NewHost/Start/OnActive 之前启动，避免慢启动
+// 期间租约到期；续约失败立即 fencing、取消 term context 并阻止 OnActive 或
+// 旧实例继续执行集群任务。
 func (l *Leader) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		held, err := l.cfg.Leases.Acquire(ctx, l.cfg.Key, l.cfg.TTL)
@@ -231,34 +247,140 @@ func (l *Leader) Run(ctx context.Context) error {
 		l.fence = termFence
 		l.mu.Unlock()
 		termCtx, termCancel := context.WithCancel(ctx)
+		ticks, stopTicks := l.newTicker(l.cfg.RenewInterval)
+
+		var leaseMu sync.Mutex
+		currentLease := held
+		getLease := func() lease.Lease {
+			leaseMu.Lock()
+			defer leaseMu.Unlock()
+			return currentLease
+		}
+		setLease := func(next lease.Lease) {
+			leaseMu.Lock()
+			currentLease = next
+			leaseMu.Unlock()
+		}
+		clearFence := func() {
+			l.mu.Lock()
+			if l.fence == termFence {
+				l.fence = nil
+			}
+			l.mu.Unlock()
+		}
+
+		renewEnd := make(chan leaderRenewOutcome, 1)
+		go func() {
+			outcome := l.runRenewLoop(termCtx, ticks, getLease, setLease, termFence)
+			if outcome.lost {
+				termFence.setOwned(false)
+				// 先取消 term context 再调用可能阻塞的 OnError，确保失租后
+				// host/任务立即收到取消信号（#914 复审附注）。
+				termCancel()
+				l.report(fmt.Errorf("plugin: leader lease lost: %w", outcome.err))
+			}
+			stopTicks()
+			renewEnd <- outcome
+		}()
+
 		var host *Host
 		if l.cfg.NewHostWithFence != nil {
 			host, err = l.cfg.NewHostWithFence(termFence)
 		} else {
 			host, err = l.cfg.NewHost()
 		}
-		if err == nil {
-			err = host.Start(termCtx)
-		}
 		if err != nil {
 			termFence.setOwned(false)
 			termCancel()
-			l.mu.Lock()
-			l.fence = nil
-			l.mu.Unlock()
+			<-renewEnd
+			_ = l.cfg.Leases.Release(ctx, getLease())
+			clearFence()
 			l.report(fmt.Errorf("plugin: leader host: %w", err))
-			_ = l.cfg.Leases.Release(ctx, held)
 			if !l.sleepFn(ctx, l.cfg.RetryInterval) {
 				return nil
 			}
 			continue
 		}
+
+		// 若续约在 NewHost 期间已经失败，跳过 Start 并直接释放重试。
+		if !termFence.Owned() {
+			termCancel()
+			<-renewEnd
+			_ = l.cfg.Leases.Release(ctx, getLease())
+			clearFence()
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+
+		startCh := make(chan error, 1)
+		go func() { startCh <- host.Start(termCtx) }()
+		var startErr error
+		lostDuringStart := false
+		select {
+		case startErr = <-startCh:
+		case <-termCtx.Done():
+			if !termFence.Owned() && ctx.Err() == nil {
+				lostDuringStart = true
+			} else {
+				startErr = <-startCh
+			}
+		}
+		if lostDuringStart {
+			<-renewEnd
+			termFence.setOwned(false)
+			termCancel()
+			l.setActive(false)
+			// Start 仍可能忽略取消而继续运行；异步等待其返回后停止可能已启动
+			// 的 host，同时立即释放租约与 fence 让其他节点接管（#914）。
+			go func() {
+				if err := <-startCh; err == nil {
+					l.stopHost(host)
+				}
+			}()
+			_ = l.cfg.Leases.Release(context.Background(), getLease())
+			clearFence()
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		if startErr != nil {
+			termFence.setOwned(false)
+			termCancel()
+			outcome := <-renewEnd
+			_ = l.cfg.Leases.Release(ctx, getLease())
+			clearFence()
+			if !outcome.lost {
+				l.report(fmt.Errorf("plugin: leader host: %w", startErr))
+			}
+			if !l.sleepFn(ctx, l.cfg.RetryInterval) {
+				return nil
+			}
+			continue
+		}
+
+		// Start 返回成功但续约失败可能与完成信号竞争；OnActive 前再次检查所有权。
+		if !termFence.Owned() {
+			<-renewEnd
+			termFence.setOwned(false)
+			termCancel()
+			l.stopHost(host)
+			_ = l.cfg.Leases.Release(context.Background(), getLease())
+			clearFence()
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+
 		l.setActive(true)
 		if l.cfg.OnActive != nil {
 			l.cfg.OnActive(host)
 		}
 
-		lost := l.renewLoop(termCtx, &held, termFence)
+		outcome := <-renewEnd
 		// 立即撤销所有权并取消 term 上下文，确保迟到/in-flight 集群任务被
 		// fencing 拒绝且收到取消信号，再进入 OnInactive/Stop。
 		termFence.setOwned(false)
@@ -268,36 +390,45 @@ func (l *Leader) Run(ctx context.Context) error {
 			l.cfg.OnInactive(host)
 		}
 		l.stopHost(host)
-		_ = l.cfg.Leases.Release(context.Background(), held)
-		l.mu.Lock()
-		if l.fence == termFence {
-			l.fence = nil
-		}
-		l.mu.Unlock()
-		if !lost {
+		_ = l.cfg.Leases.Release(context.Background(), getLease())
+		clearFence()
+		if !outcome.lost {
 			return nil
 		}
 	}
 	return nil
 }
 
-func (l *Leader) renewLoop(ctx context.Context, held *lease.Lease, fence *LeaderFence) bool {
-	ticks, stop := l.newTicker(l.cfg.RenewInterval)
-	defer stop()
+func (l *Leader) runRenewLoop(
+	ctx context.Context,
+	ticks <-chan time.Time,
+	getLease func() lease.Lease,
+	setLease func(lease.Lease),
+	fence *LeaderFence,
+) leaderRenewOutcome {
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return leaderRenewOutcome{}
 		case <-ticks:
-			next := *held
+			if ctx.Err() != nil {
+				return leaderRenewOutcome{}
+			}
+			next := getLease()
 			next.Expires = l.now().Add(l.cfg.TTL)
 			if err := l.cfg.Leases.Renew(ctx, next); err != nil {
-				fence.setOwned(false)
-				l.report(fmt.Errorf("plugin: leader lease lost: %w", err))
-				return true
+				if ctx.Err() != nil {
+					return leaderRenewOutcome{}
+				}
+				return leaderRenewOutcome{lost: true, err: err}
 			}
-			*held = next
-			fence.update(next.Epoch, true)
+			if ctx.Err() != nil {
+				return leaderRenewOutcome{}
+			}
+			setLease(next)
+			if !fence.renew(next.Epoch) {
+				return leaderRenewOutcome{lost: true, err: errors.New("leader fence already revoked")}
+			}
 		}
 	}
 }
