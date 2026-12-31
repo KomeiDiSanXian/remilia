@@ -427,22 +427,28 @@ func ParseTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// normalizeFloat64 把整数值的 float64 转成 int64，避免模板输出科学计数法
+// （例如大数字 ID）；非整数/超范围值保持原样。
+func normalizeFloat64(value float64) any {
+	// 2^63 本身不能表示为 int64；用半开区间避免 float64(math.MaxInt64)
+	// 被四舍五入成 2^63 后错误转换溢出。
+	const (
+		minInt64Float          = -1 << 63
+		maxInt64ExclusiveFloat = 1 << 63
+	)
+	if math.Trunc(value) == value && value >= minInt64Float && value < maxInt64ExclusiveFloat {
+		return int64(value)
+	}
+	return value
+}
+
 // NormalizeJSONValue 递归规范化 JSON 解码值：DecodeJSONPayload 已把整数保持为
 // 精确的 int64/uint64（#908），这里继续把旧路径传入的整数值 float64 转成 int64，
 // 避免模板输出科学计数法（例如大数字 ID）。非整数/超范围值保持原样。
 func NormalizeJSONValue(v any) any {
 	switch value := v.(type) {
 	case float64:
-		// 2^63 本身不能表示为 int64；用半开区间避免 float64(math.MaxInt64)
-		// 被四舍五入成 2^63 后错误转换溢出。
-		const (
-			minInt64Float          = -1 << 63
-			maxInt64ExclusiveFloat = 1 << 63
-		)
-		if math.Trunc(value) == value && value >= minInt64Float && value < maxInt64ExclusiveFloat {
-			return int64(value)
-		}
-		return value
+		return normalizeFloat64(value)
 	case map[string]any:
 		out := make(map[string]any, len(value))
 		for k, item := range value {
@@ -464,13 +470,12 @@ func NormalizeJSONValue(v any) any {
 //
 // 数字使用原始十进制文本解析（#908）：整数在 int64/uint64 范围内保持精确，
 // 避免经 float64 丢失 >2^53 的 snowflake/64 位 ID；带小数点或指数的值仍按
-// float64 语义解码，并在 NormalizeJSONValue 中保持原有整数归一化行为。
+// float64 语义解码并归一化整数浮点值。
 func DecodeJSONPayload(body []byte) (payload any, flat map[string]any, err error) {
 	decoded, err := decodeExactJSON(body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: invalid json", ErrInvalidPayload)
 	}
-	decoded = NormalizeJSONValue(decoded)
 	if obj, ok := decoded.(map[string]any); ok {
 		flat = make(map[string]any, len(obj))
 		maps.Copy(flat, obj)
@@ -589,7 +594,7 @@ func parseExactJSONNumber(raw string) (any, error) {
 	if err != nil || math.IsInf(value, 0) || math.IsNaN(value) {
 		return nil, fmt.Errorf("JSON number %q out of range", raw)
 	}
-	return value, nil
+	return normalizeFloat64(value), nil
 }
 
 // Parse Content-Type 辅助：取 media type 并去掉参数。
