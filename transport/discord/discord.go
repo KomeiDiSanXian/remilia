@@ -77,6 +77,11 @@ type Adapter struct {
 	ln      net.Listener
 	events  chan transport.Delivery
 	closed  bool
+	// connecting 串行化 Connect，防止并发 Connect 创建多个 session/listener（#904）。
+	connecting bool
+	// beforeSessionInit 仅包内测试用于确定性停在 Connect 的会话创建之前；
+	// 生产为 nil，不改变生命周期语义（#904）。
+	beforeSessionInit func()
 	// ctx 在 Close 时取消，用于解除 gateway 背压阻塞（#905）。
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -181,14 +186,34 @@ func (a *Adapter) timeNow() time.Time {
 
 // Connect 打开 gateway。
 func (a *Adapter) Connect(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// #904：Connect 必须拒绝已关闭适配器；connecting 标记把并发 Connect
+	// 串行化，保证只有一个 session/listener 被创建并被 Close 追踪。
 	a.mu.Lock()
-	if a.session != nil {
+	if a.closed {
+		a.mu.Unlock()
+		return errDiscordClosed
+	}
+	if a.session != nil || a.connecting {
 		a.mu.Unlock()
 		return errors.New("discord: already connected")
 	}
+	a.connecting = true
+	hook := a.beforeSessionInit
 	a.mu.Unlock()
+	failConnect := func() {
+		a.mu.Lock()
+		a.connecting = false
+		a.mu.Unlock()
+	}
+	if hook != nil {
+		hook()
+	}
 	s, err := discordgo.New("Bot " + a.cfg.Token)
 	if err != nil {
+		failConnect()
 		return fmt.Errorf("discord: new session: %w", err)
 	}
 	if a.cfg.HTTPClient != nil {
@@ -200,15 +225,39 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	s.Identify.Intents = a.cfg.Intents
 	a.registerHandlers(s)
 	a.mu.Lock()
+	if a.closed {
+		a.connecting = false
+		a.mu.Unlock()
+		_ = s.Close()
+		return errDiscordClosed
+	}
 	a.session = s
 	a.mu.Unlock()
+	failSession := func(err error) error {
+		a.mu.Lock()
+		if a.session == s {
+			a.session = nil
+		}
+		a.connecting = false
+		a.mu.Unlock()
+		return err
+	}
 	if a.cfg.Mode == "interactions" {
 		if err := a.startInteractions(); err != nil {
-			a.mu.Lock()
-			a.session = nil
-			a.mu.Unlock()
-			return err
+			return failSession(err)
 		}
+		a.mu.Lock()
+		if a.closed {
+			if a.session == s {
+				a.session = nil
+			}
+			a.connecting = false
+			a.mu.Unlock()
+			_ = s.Close()
+			return errDiscordClosed
+		}
+		a.connecting = false
+		a.mu.Unlock()
 		return nil
 	}
 	done := make(chan error, 1)
@@ -216,15 +265,37 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	select {
 	case err := <-done:
 		if err != nil {
-			a.mu.Lock()
-			a.session = nil
-			a.mu.Unlock()
-			return fmt.Errorf("discord: open: %w", err)
+			return failSession(fmt.Errorf("discord: open: %w", err))
 		}
+		a.mu.Lock()
+		if a.closed {
+			if a.session == s {
+				a.session = nil
+			}
+			a.connecting = false
+			a.mu.Unlock()
+			_ = s.Close()
+			return errDiscordClosed
+		}
+		a.connecting = false
+		a.mu.Unlock()
 		// Open 返回前已处理 READY/RESUMED；同步一次会话状态中的机器人 ID，
 		// 避免依赖事件 handler 与 Decode 的纯调度顺序（#596）。
 		a.setSelfID(sessionSelfID(s))
 		return nil
+	case <-a.done:
+		a.mu.Lock()
+		if a.session == s {
+			a.session = nil
+		}
+		a.connecting = false
+		a.mu.Unlock()
+		go func() {
+			if err := <-done; err == nil {
+				_ = s.Close()
+			}
+		}()
+		return errDiscordClosed
 	case <-ctx.Done():
 		// 取消时立即解除 a.session，避免 Open 仍在后台时后续 Connect 永远报 already connected；
 		// 后台 Open 若最终成功则关闭它，防止泄漏连接。
@@ -235,6 +306,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		if a.cfg.BotUserID == "" {
 			a.selfID = ""
 		}
+		a.connecting = false
 		a.mu.Unlock()
 		go func() {
 			if err := <-done; err == nil {
@@ -329,6 +401,12 @@ func (a *Adapter) startInteractions() error {
 		return fmt.Errorf("discord: server: %w", err)
 	}
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = ln.Close()
+		_ = srv.Close()
+		return errDiscordClosed
+	}
 	a.server = srv
 	a.ln = ln
 	a.mu.Unlock()

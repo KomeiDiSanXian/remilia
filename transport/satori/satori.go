@@ -90,6 +90,7 @@ type Adapter struct {
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 	closed       bool
+	connecting   bool
 	reconnecting bool
 	lastSN       int64
 	// #903：WS 保活/deadline 默认值；仅包内测试可覆盖。
@@ -108,6 +109,12 @@ type Adapter struct {
 // maxSatoriPendingSNs 限制已收到但尚未 durable 提交的 SN 数，避免持续失败时
 // pending 无界增长；达到上限后读循环断开连接，重连从 lastSN 重放（#901）。
 const maxSatoriPendingSNs = 4096
+
+// ErrNotConnected 表示在 Connect 成功建立连接之前调用 Recv（#904）。
+var ErrNotConnected = errors.New("satori: not connected")
+
+// ErrClosed 表示适配器已关闭或连接上下文已结束（#904）。
+var ErrClosed = errors.New("satori: closed")
 
 // New 校验配置并创建适配器。
 func New(cfg Config) (*Adapter, error) {
@@ -174,39 +181,69 @@ func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
 // Connect 建立 WS 连接或启动 webhook server。
 func (a *Adapter) Connect(parent context.Context) error {
-	a.mu.Lock()
-	if a.conn != nil || a.server != nil {
-		a.mu.Unlock()
-		return errors.New("satori: already connected")
-	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	a.ctx, a.cancel = context.WithCancel(parent)
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	if a.conn != nil || a.server != nil || a.connecting {
+		a.mu.Unlock()
+		return errors.New("satori: already connected")
+	}
+	a.connecting = true
+	runCtx, cancel := context.WithCancel(parent)
+	a.ctx, a.cancel = runCtx, cancel
 	mode := a.cfg.Mode
 	a.mu.Unlock()
+	fail := func(err error) error {
+		cancel()
+		a.mu.Lock()
+		if a.ctx == runCtx {
+			a.ctx = nil
+			a.cancel = nil
+			a.connecting = false
+		}
+		a.mu.Unlock()
+		return err
+	}
 	if mode == "webhook" {
-		return a.connectWebhook()
+		if err := a.connectWebhook(runCtx); err != nil {
+			return fail(err)
+		}
+		a.mu.Lock()
+		closed := a.closed
+		a.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
+		return nil
 	}
 	conn, err := a.dial()
 	if err != nil {
-		a.cancel()
-		return err
+		return fail(err)
 	}
 	a.mu.Lock()
+	if a.closed || a.ctx != runCtx {
+		a.mu.Unlock()
+		_ = conn.conn.Close()
+		return fail(ErrClosed)
+	}
 	a.conn = conn
-	a.mu.Unlock()
+	a.connecting = false
 	a.wg.Add(1)
+	a.mu.Unlock()
 	go a.readLoop(conn)
 	return nil
 }
 
-func (a *Adapter) connectWebhook() error {
+func (a *Adapter) connectWebhook(runCtx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
 	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
 	if err != nil {
-		a.cancel()
 		return fmt.Errorf("satori: listen: %w", err)
 	}
 	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
@@ -216,16 +253,24 @@ func (a *Adapter) connectWebhook() error {
 	})
 	if err != nil {
 		_ = ln.Close()
-		a.cancel()
 		return fmt.Errorf("satori: server: %w", err)
 	}
 	a.mu.Lock()
+	if a.closed || a.ctx != runCtx {
+		a.mu.Unlock()
+		_ = ln.Close()
+		_ = srv.Close()
+		return ErrClosed
+	}
 	a.server = srv
 	a.ln = ln
+	a.connecting = false
+	a.wg.Add(1)
 	a.mu.Unlock()
-	a.wg.Go(func() {
+	go func() {
+		defer a.wg.Done()
 		_ = srv.Serve(ln)
-	})
+	}()
 	return nil
 }
 
@@ -440,14 +485,41 @@ func (a *Adapter) scheduleReconnect() {
 
 // Recv 实现 transport.Source。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// #904：Connect 之前 a.ctx 为 nil，不能直接 select Done；返回 typed 错误。
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrClosed
+	}
+	runCtx := a.ctx
+	a.mu.Unlock()
+	if runCtx == nil {
+		return nil, ErrNotConnected
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-a.ctx.Done():
-		return nil, errors.New("satori: closed")
+	case <-runCtx.Done():
+		a.mu.Lock()
+		closed := a.closed
+		current := a.ctx
+		a.mu.Unlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		if current == nil {
+			return nil, ErrNotConnected
+		}
+		if current != runCtx {
+			return a.Recv(ctx)
+		}
+		return nil, ErrClosed
 	case d, ok := <-a.events:
 		if !ok {
-			return nil, errors.New("satori: closed")
+			return nil, ErrClosed
 		}
 		return []transport.Delivery{d}, nil
 	}

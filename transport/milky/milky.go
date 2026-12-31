@@ -57,6 +57,8 @@ type Adapter struct {
 	cfg    Config
 	client *http.Client
 
+	// #904：Recv/Connect/Close 的生命周期错误为 typed error：
+	// ErrNotConnected（Connect 前）与 ErrClosed（已关闭/上下文结束）。
 	mu           sync.Mutex
 	conn         *wsConn
 	events       chan transport.Delivery
@@ -64,6 +66,7 @@ type Adapter struct {
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 	closed       bool
+	connecting   bool
 	reconnecting bool
 	// #903：WS 保活/deadline 默认值；仅包内测试可覆盖。
 	heartbeatInterval time.Duration
@@ -82,6 +85,12 @@ type Adapter struct {
 	// now 可在测试注入时钟以验证缓存过期；nil 时使用 time.Now（#908）。
 	now func() time.Time
 }
+
+// ErrNotConnected 表示在 Connect 成功建立连接之前调用 Recv（#904）。
+var ErrNotConnected = errors.New("milky: not connected")
+
+// ErrClosed 表示适配器已关闭或连接上下文已结束（#904）。
+var ErrClosed = errors.New("milky: closed")
 
 // New 校验配置并创建适配器。
 func New(cfg Config) (*Adapter, error) {
@@ -131,35 +140,59 @@ func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
 // Connect 校验 API 并连接 WS。
 func (a *Adapter) Connect(parent context.Context) error {
-	a.mu.Lock()
-	if a.conn != nil {
-		a.mu.Unlock()
-		return errors.New("milky: already connected")
-	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	a.ctx, a.cancel = context.WithCancel(parent)
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	if a.conn != nil || a.connecting {
+		a.mu.Unlock()
+		return errors.New("milky: already connected")
+	}
+	// #904：Connect 串行化并先把生命周期上下文挂到适配器上；setup 调用
+	// （get_login_info / dial）必须使用该上下文，而不是 context.Background()。
+	a.connecting = true
+	runCtx, cancel := context.WithCancel(parent)
+	a.ctx, a.cancel = runCtx, cancel
 	a.mu.Unlock()
+	fail := func(err error) error {
+		cancel()
+		a.mu.Lock()
+		if a.ctx == runCtx {
+			a.ctx = nil
+			a.cancel = nil
+			a.connecting = false
+		}
+		a.mu.Unlock()
+		return err
+	}
+	if err := runCtx.Err(); err != nil {
+		return fail(fmt.Errorf("milky: get_login_info: %w", err))
+	}
 	var info struct {
 		UserID int64 `json:"user_id"`
 	}
-	if err := a.call(context.Background(), "get_login_info", nil, &info); err != nil {
-		a.cancel()
-		return fmt.Errorf("milky: get_login_info: %w", err)
+	if err := a.call(runCtx, "get_login_info", nil, &info); err != nil {
+		return fail(fmt.Errorf("milky: get_login_info: %w", err))
 	}
-	a.mu.Lock()
-	a.selfID = info.UserID
-	a.mu.Unlock()
 	conn, err := a.dial()
 	if err != nil {
-		a.cancel()
-		return err
+		return fail(err)
 	}
 	a.mu.Lock()
+	if a.closed || a.ctx != runCtx {
+		a.mu.Unlock()
+		_ = conn.conn.Close()
+		return fail(ErrClosed)
+	}
+	a.selfID = info.UserID
 	a.conn = conn
-	a.mu.Unlock()
+	a.connecting = false
 	a.wg.Add(1)
+	a.mu.Unlock()
 	go a.readLoop(conn)
 	return nil
 }
@@ -316,14 +349,42 @@ func (a *Adapter) scheduleReconnect() {
 
 // Recv 实现 transport.Source。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// #904：Connect 之前 a.ctx 为 nil，直接 select a.ctx.Done() 会 panic；
+	// 这里先在同一把锁下读取连接上下文和关闭状态，返回 typed 错误。
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrClosed
+	}
+	runCtx := a.ctx
+	a.mu.Unlock()
+	if runCtx == nil {
+		return nil, ErrNotConnected
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-a.ctx.Done():
-		return nil, errors.New("milky: closed")
+	case <-runCtx.Done():
+		a.mu.Lock()
+		closed := a.closed
+		current := a.ctx
+		a.mu.Unlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		if current == nil {
+			return nil, ErrNotConnected
+		}
+		if current != runCtx {
+			return a.Recv(ctx)
+		}
+		return nil, ErrClosed
 	case d, ok := <-a.events:
 		if !ok {
-			return nil, errors.New("milky: closed")
+			return nil, ErrClosed
 		}
 		return []transport.Delivery{d}, nil
 	}
