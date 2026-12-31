@@ -102,36 +102,66 @@ func (g *StoreGraph) Link(ctx context.Context, tenant, userID string, link Link)
 			return User{}, err
 		}
 		if found {
-			switch {
-			case userID == "":
-				return User{}, fmt.Errorf("%w: %s already belongs to %s", ErrLinkConflict, link.Key(), owner)
-			case owner != userID:
-				// 残影索引（主体已消失）允许回收，不作为冲突。
-				if _, ok, gerr := g.get(ctx, owner); gerr != nil {
-					return User{}, gerr
-				} else if ok {
-					return User{}, fmt.Errorf("%w: %s already belongs to %s", ErrLinkConflict, link.Key(), owner)
-				}
+			// 反向索引可能指向已删除主体（崩溃/半提交残影）：确认主体仍存在，
+			// 不存在则条件删除索引并重试，覆盖创建与附加两条路径（#888）。
+			_, ok, gerr := g.get(ctx, owner)
+			if gerr != nil {
+				return User{}, gerr
+			}
+			if !ok {
 				if _, derr := state.DeleteIf(ctx, g.store, namespace, linkKey(link), []byte(owner)); derr != nil {
 					return User{}, derr
 				}
 				continue
 			}
+			if userID == "" || owner != userID {
+				return User{}, fmt.Errorf("%w: %s already belongs to %s", ErrLinkConflict, link.Key(), owner)
+			}
 		}
 
-		targetID := userID
-		creating := targetID == ""
-		if creating {
-			id, err := newUserID()
+		if userID == "" {
+			// 创建新主体：先写主体记录再占用反向索引，避免并发创建者在索引
+			// 已写入而主体尚未落盘的窗口内把正常创建误判为死索引（#888）。
+			targetID, err := newUserID()
 			if err != nil {
 				return User{}, err
 			}
-			targetID = id
+			user := User{
+				ID:        targetID,
+				Tenant:    g.tenant,
+				CreatedAt: g.now().UTC(),
+				Links:     []Link{link},
+			}
+			raw, err := jsonx.Marshal(user)
+			if err != nil {
+				return User{}, err
+			}
+			ok, err := g.store.CAS(ctx, namespace, userKey(targetID), nil, raw)
+			if err != nil {
+				return User{}, err
+			}
+			if !ok {
+				return User{}, fmt.Errorf("identity: user id %q already exists", targetID)
+			}
+			ok, err = g.store.CAS(ctx, namespace, linkKey(link), nil, []byte(targetID))
+			if err != nil {
+				_, _ = state.DeleteIf(ctx, g.store, namespace, userKey(targetID), raw)
+				return User{}, err
+			}
+			if !ok {
+				// 其他创建者/附加者已占用索引：回收本次新建的主体并重试，
+				// 下一轮会看到 live owner 并返回 ErrLinkConflict。
+				if _, derr := state.DeleteIf(ctx, g.store, namespace, userKey(targetID), raw); derr != nil {
+					return User{}, derr
+				}
+				continue
+			}
+			return user, nil
 		}
 
 		claimed := false
 		if !found {
-			ok, err := g.store.CAS(ctx, namespace, linkKey(link), nil, []byte(targetID))
+			ok, err := g.store.CAS(ctx, namespace, linkKey(link), nil, []byte(userID))
 			if err != nil {
 				return User{}, err
 			}
@@ -141,11 +171,11 @@ func (g *StoreGraph) Link(ctx context.Context, tenant, userID string, link Link)
 			claimed = true
 		}
 
-		user, err := g.attachLink(ctx, targetID, link, creating)
+		user, err := g.attachLink(ctx, userID, link)
 		if err != nil {
 			// 只在本次真正占用索引时释放；预存在的同主体索引保持不动。
 			if claimed {
-				_, _ = state.DeleteIf(ctx, g.store, namespace, linkKey(link), []byte(targetID))
+				_, _ = state.DeleteIf(ctx, g.store, namespace, linkKey(link), []byte(userID))
 			}
 			return User{}, err
 		}
@@ -154,28 +184,8 @@ func (g *StoreGraph) Link(ctx context.Context, tenant, userID string, link Link)
 	return User{}, fmt.Errorf("identity: link %s: too much contention", link.Key())
 }
 
-// attachLink 把 link 写入主体；creating 为 true 时用 CAS 创建主体。
-func (g *StoreGraph) attachLink(ctx context.Context, userID string, link Link, creating bool) (User, error) {
-	if creating {
-		user := User{
-			ID:        userID,
-			Tenant:    g.tenant,
-			CreatedAt: g.now().UTC(),
-			Links:     []Link{link},
-		}
-		raw, err := jsonx.Marshal(user)
-		if err != nil {
-			return User{}, err
-		}
-		ok, err := g.store.CAS(ctx, namespace, userKey(userID), nil, raw)
-		if err != nil {
-			return User{}, err
-		}
-		if !ok {
-			return User{}, fmt.Errorf("identity: user id %q already exists", userID)
-		}
-		return user, nil
-	}
+// attachLink 把 link 写入已存在主体；使用 CAS 重试避免并发更新互相覆盖。
+func (g *StoreGraph) attachLink(ctx context.Context, userID string, link Link) (User, error) {
 	for range linkAttempts {
 		raw, err := g.store.Get(ctx, namespace, userKey(userID))
 		if errors.Is(err, state.ErrNotFound) {
