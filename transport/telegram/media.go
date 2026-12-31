@@ -111,24 +111,17 @@ func (a *Adapter) mediaResolveError(ctx context.Context, err error) error {
 		return fmt.Errorf("%w: %w", transport.ErrMediaDownload, context.DeadlineExceeded)
 	}
 	if apiErr, ok := errors.AsType[*apiError](err); ok {
-		desc := a.redactMediaText(apiErr.Description)
+		desc := a.redactTelegramText(apiErr.Description)
 		if apiErr.Code >= 400 && apiErr.Code < 500 &&
 			apiErr.Code != http.StatusRequestTimeout && apiErr.Code != http.StatusTooManyRequests {
 			return fmt.Errorf("%w: telegram getFile rejected (status %d): %s", transport.ErrMediaInvalid, apiErr.Code, desc)
 		}
 		return fmt.Errorf("%w: telegram getFile failed (status %d): %s", transport.ErrMediaDownload, apiErr.Code, desc)
 	}
-	return fmt.Errorf("%w: telegram getFile failed: %s", transport.ErrMediaDownload, a.redactMediaText(err.Error()))
+	return fmt.Errorf("%w: telegram getFile failed: %s", transport.ErrMediaDownload, a.redactTelegramText(err.Error()))
 }
 
 func mediaTimeoutError(err error) bool {
 	var timeout interface{ Timeout() bool }
 	return errors.As(err, &timeout) && timeout.Timeout()
-}
-
-func (a *Adapter) redactMediaText(text string) string {
-	if a.cfg.Token != "" {
-		text = strings.ReplaceAll(text, a.cfg.Token, "[REDACTED]")
-	}
-	return text
 }
