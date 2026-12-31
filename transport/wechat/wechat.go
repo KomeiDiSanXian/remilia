@@ -135,9 +135,11 @@ type Adapter struct {
 	events    chan transport.Delivery
 	closed    bool
 	connected bool
-	ws        *wsClient
-	runCancel context.CancelFunc
-	kicked    bool
+	// connecting 串行化 Connect，防止 Close 与 setup 交错泄漏监听器/运行循环（#904）。
+	connecting bool
+	ws         *wsClient
+	runCancel  context.CancelFunc
+	kicked     bool
 	// kickErr/kickCh 向 Recv 与健康访问器暴露 disconnected_event 踢下线（#375）。
 	kickErr   error
 	kickErrAt time.Time
@@ -241,15 +243,25 @@ func New(cfg Config) (*Adapter, error) {
 // ErrKicked 表示企业微信通知同一 BotID 在另一进程订阅，当前连接被踢下线（#375）。
 var ErrKicked = errors.New("wechat: kicked by another connection (disconnected_event)")
 
+// ErrClosed 表示适配器已关闭（#904）。
+var ErrClosed = errors.New("wechat: closed")
+
 // Identity 实现 transport.Source。
 func (a *Adapter) Identity() identity.AccountRef { return a.cfg.Account }
 
 // Connect 启动长连接或 webhook server。
 func (a *Adapter) Connect(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a.mu.Lock()
-	if a.connected || a.closed {
+	if a.closed {
 		a.mu.Unlock()
-		return errors.New("wechat: already connected or closed")
+		return ErrClosed
+	}
+	if a.connected || a.connecting {
+		a.mu.Unlock()
+		return errors.New("wechat: already connected")
 	}
 	// #375：被踢下线后允许重新连接；为新的连接周期重置健康错误与唤醒通道。
 	if a.kicked || a.kickErr != nil || a.kickCh == nil {
@@ -259,12 +271,27 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	a.kickErr = nil
 	a.kickErrAt = time.Time{}
 	a.connected = true
+	a.connecting = true
 	mode := a.mode
 	a.mu.Unlock()
+	fail := func() {
+		a.mu.Lock()
+		a.connected = false
+		a.connecting = false
+		a.runCancel = nil
+		a.mu.Unlock()
+	}
 
 	if mode == ModeWS {
 		runCtx, cancel := context.WithCancel(context.Background())
 		a.mu.Lock()
+		if a.closed {
+			a.connected = false
+			a.connecting = false
+			a.mu.Unlock()
+			cancel()
+			return ErrClosed
+		}
 		a.runCancel = cancel
 		a.mu.Unlock()
 		ready := make(chan error, 1)
@@ -273,19 +300,24 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		case err := <-ready:
 			if err != nil {
 				cancel()
-				a.mu.Lock()
-				a.connected = false
-				a.runCancel = nil
-				a.mu.Unlock()
+				fail()
 				return err
 			}
+			a.mu.Lock()
+			if a.closed {
+				a.connected = false
+				a.connecting = false
+				a.runCancel = nil
+				a.mu.Unlock()
+				cancel()
+				return ErrClosed
+			}
+			a.connecting = false
+			a.mu.Unlock()
 			return nil
 		case <-ctx.Done():
 			cancel()
-			a.mu.Lock()
-			a.connected = false
-			a.runCancel = nil
-			a.mu.Unlock()
+			fail()
 			return ctx.Err()
 		}
 	}
@@ -294,9 +326,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	mux.HandleFunc(a.cfg.Path, a.handleWebhook)
 	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
 	if err != nil {
-		a.mu.Lock()
-		a.connected = false
-		a.mu.Unlock()
+		fail()
 		return fmt.Errorf("wechat: listen: %w", err)
 	}
 	srv, err := inboundhttp.NewServer(mux, inboundhttp.Timeouts{
@@ -306,14 +336,21 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	})
 	if err != nil {
 		_ = ln.Close()
-		a.mu.Lock()
-		a.connected = false
-		a.mu.Unlock()
+		fail()
 		return fmt.Errorf("wechat: server: %w", err)
 	}
 	a.mu.Lock()
+	if a.closed {
+		a.connected = false
+		a.connecting = false
+		a.mu.Unlock()
+		_ = ln.Close()
+		_ = srv.Close()
+		return ErrClosed
+	}
 	a.server = srv
 	a.ln = ln
+	a.connecting = false
 	a.mu.Unlock()
 	go func() { _ = srv.Serve(ln) }()
 	return nil
@@ -331,14 +368,23 @@ func (a *Adapter) Addr() string {
 
 // Recv 实现 transport.Source。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a.mu.Lock()
-	kicked := a.kicked
-	kickErr := a.kickErr
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrClosed
+	}
+	// #904：踢下线与重连耗尽都通过 kickErr 对外暴露为 source 健康错误；
+	// 已记录终态错误时 Recv 必须立即返回错误而不是永久阻塞。
+	if a.kickErr != nil {
+		err := a.kickErr
+		a.mu.Unlock()
+		return nil, err
+	}
 	kickCh := a.kickCh
 	a.mu.Unlock()
-	if kicked && kickErr != nil {
-		return nil, kickErr
-	}
 	select {
 	case <-ctx.Done():
 		// #375：被踢下线的健康错误优先于 context 超时，runtime 必须能观察到。
@@ -346,6 +392,8 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 			return nil, err
 		}
 		return nil, ctx.Err()
+	case <-a.done:
+		return nil, ErrClosed
 	case <-kickCh:
 		if err := a.kickError(); err != nil {
 			return nil, err
@@ -353,20 +401,17 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 		return nil, ErrKicked
 	case d, ok := <-a.events:
 		if !ok {
-			return nil, errors.New("wechat: closed")
+			return nil, ErrClosed
 		}
 		return []transport.Delivery{d}, nil
 	}
 }
 
-// kickError 返回当前连接周期的被踢健康错误；未处于被踢状态时返回 nil。
+// kickError 返回当前连接周期的终态健康错误；未处于不健康状态时返回 nil。
 func (a *Adapter) kickError() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.kicked && a.kickErr != nil {
-		return a.kickErr
-	}
-	return nil
+	return a.kickErr
 }
 
 // LastError 返回最近一次导致连接不健康的错误（#375，与 telegram/qq 同名）。
@@ -454,6 +499,7 @@ func (a *Adapter) Close(ctx context.Context) error {
 	ws := a.ws
 	a.ws = nil
 	a.connected = false
+	a.connecting = false
 	a.mu.Unlock()
 	close(a.done)
 	if cancel != nil {

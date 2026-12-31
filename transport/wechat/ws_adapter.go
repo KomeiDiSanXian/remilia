@@ -7,6 +7,7 @@ package wechat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -55,6 +56,9 @@ func (a *Adapter) runWS(ctx context.Context, ready chan<- error) {
 		} else {
 			attempts++
 			if a.cfg.MaxReconnect > 0 && attempts > a.cfg.MaxReconnect {
+				// #904：重连耗尽必须把适配器标为不健康/断开、记录 LastError、
+				// 唤醒 Recv 并清理 runCancel，否则会留下永久“假健康”的死连接。
+				a.markWSReconnectExhausted(err)
 				return
 			}
 		}
@@ -98,6 +102,36 @@ func (a *Adapter) runWSSession(ctx context.Context, onReady func()) error {
 	}
 }
 
+// markWSReconnectExhausted 在 MaxReconnect 耗尽后把连接状态收敛为断开/不健康：
+// 清理 connected/runCancel/ws，记录 LastError，并关闭健康唤醒通道让 Recv 与
+// runtime 观察到错误；随后的 Connect 会重置该状态并允许恢复（#904）。
+func (a *Adapter) markWSReconnectExhausted(lastErr error) {
+	if lastErr == nil {
+		lastErr = errors.New("wechat: reconnect exhausted")
+	}
+	exhausted := fmt.Errorf("wechat: reconnect exhausted: %w", lastErr)
+	a.mu.Lock()
+	if a.closed || a.kicked {
+		a.mu.Unlock()
+		return
+	}
+	a.connected = false
+	a.connecting = false
+	cancel := a.runCancel
+	a.runCancel = nil
+	a.ws = nil
+	a.kickErr = exhausted
+	a.kickErrAt = time.Now()
+	if a.kickCh != nil {
+		close(a.kickCh)
+		a.kickCh = nil
+	}
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // handleKick 处理 disconnected_event（#375）：标记被踢、清理连接状态并唤醒
 // Recv/健康检查，让 runtime 能把 source 标为不健康；之后 Connect 可重新连接。
 func (a *Adapter) handleKick() {
@@ -108,10 +142,12 @@ func (a *Adapter) handleKick() {
 	}
 	a.kicked = true
 	a.connected = false
+	a.connecting = false
 	a.kickErr = fmt.Errorf("%w (bot_id=%s)", ErrKicked, a.cfg.BotID)
 	a.kickErrAt = time.Now()
 	if a.kickCh != nil {
 		close(a.kickCh)
+		a.kickCh = nil
 	}
 	ws := a.ws
 	a.ws = nil

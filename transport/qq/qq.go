@@ -246,6 +246,9 @@ type seqEntry struct {
 	effects map[string]uint64
 }
 
+// ErrClosed 表示适配器已关闭，或其 WebSocket 会话已关闭（#904）。
+var ErrClosed = errors.New("qq: closed")
+
 // New 校验配置并创建适配器。
 func New(cfg Config) (*Adapter, error) {
 	if err := cfg.Account.Validate(); err != nil {
@@ -352,6 +355,10 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return ErrClosed
+	}
 	if a.server != nil || a.wsCancel != nil {
 		a.mu.Unlock()
 		return errors.New("qq: already connected")
@@ -371,6 +378,13 @@ func (a *Adapter) Connect(ctx context.Context) error {
 			if err != nil {
 				a.failWSConnect(cancel, done)
 				return err
+			}
+			a.mu.Lock()
+			closed := a.closed
+			a.mu.Unlock()
+			if closed {
+				a.failWSConnect(cancel, done)
+				return ErrClosed
 			}
 			return nil
 		case <-ctx.Done():
@@ -489,12 +503,15 @@ func (a *Adapter) Addr() string {
 
 // Recv 实现 transport.Source。
 func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case d, ok := <-a.events:
 		if !ok {
-			return nil, errors.New("qq: closed")
+			return nil, ErrClosed
 		}
 		return []transport.Delivery{d}, nil
 	}

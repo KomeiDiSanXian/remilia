@@ -88,6 +88,11 @@ type wsClient struct {
 
 	mu      sync.Mutex
 	pending map[string]chan *Frame
+	// #904：同一 req_id 的请求（尤其是并发被动回复/流式刷新）必须串行等待
+	// 平台回执，否则后注册的 waiter 会覆盖先注册的 waiter，造成超时/错配。
+	pendingKeys map[string]*pendingKey
+	// onReplyWait 仅供包内测试在 waiter 进入串行队列时同步；生产为 nil。
+	onReplyWait func(reqID string)
 
 	onEvent func(reqID string, body jsonx.RawMessage)
 
@@ -95,12 +100,20 @@ type wsClient struct {
 	once   sync.Once
 }
 
+// pendingKey 是同一 req_id 的引用计数串行闸门：token 容量 1，refs 保护在
+// wsClient.mu 下；最后一个等待者退出后删除 map 项，避免长期运行无界增长。
+type pendingKey struct {
+	token chan struct{}
+	refs  int
+}
+
 func newWSClient(cfg Config, onEvent func(string, jsonx.RawMessage)) *wsClient {
 	return &wsClient{
-		cfg:     cfg,
-		pending: make(map[string]chan *Frame),
-		onEvent: onEvent,
-		closed:  make(chan struct{}),
+		cfg:         cfg,
+		pending:     make(map[string]chan *Frame),
+		pendingKeys: make(map[string]*pendingKey),
+		onEvent:     onEvent,
+		closed:      make(chan struct{}),
 	}
 }
 
@@ -144,30 +157,7 @@ func (c *wsClient) request(ctx context.Context, cmd string, body any) (*Frame, e
 	if err != nil {
 		return nil, err
 	}
-	ch := make(chan *Frame, 1)
-	c.mu.Lock()
-	c.pending[reqID] = ch
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.pending, reqID)
-		c.mu.Unlock()
-	}()
-	raw, err := marshalFrameBody(body)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.write(Frame{Cmd: cmd, Headers: FrameHeaders{ReqID: reqID}, Body: raw}); err != nil {
-		return nil, err
-	}
-	select {
-	case f := <-ch:
-		return f, nil
-	case <-ctx.Done():
-		return nil, fmt.Errorf("wechat: %s wait receipt: %w", cmd, ctx.Err())
-	case <-c.closed:
-		return nil, errors.New("wechat: connection closed")
-	}
+	return c.waitReply(ctx, reqID, cmd, body)
 }
 
 func (c *wsClient) reply(ctx context.Context, reqID, cmd string, body any) error {
@@ -185,6 +175,82 @@ func (c *wsClient) replyWait(ctx context.Context, reqID, cmd string, body any) (
 	if reqID == "" {
 		return nil, errors.New("wechat: missing req_id")
 	}
+	return c.waitReply(ctx, reqID, cmd, body)
+}
+
+// acquirePendingKey 取得 reqID 对应的串行闸门；等待期间响应 ctx 取消或连接关闭。
+func (c *wsClient) acquirePendingKey(ctx context.Context, reqID string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.Lock()
+	key := c.pendingKeys[reqID]
+	if key == nil {
+		key = &pendingKey{token: make(chan struct{}, 1)}
+		c.pendingKeys[reqID] = key
+	}
+	key.refs++
+	hook := c.onReplyWait
+	c.mu.Unlock()
+	release := func() {
+		c.mu.Lock()
+		key.refs--
+		if key.refs == 0 && c.pendingKeys[reqID] == key {
+			delete(c.pendingKeys, reqID)
+		}
+		c.mu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	select {
+	case key.token <- struct{}{}:
+	default:
+		if hook != nil {
+			hook(reqID)
+		}
+		select {
+		case key.token <- struct{}{}:
+		case <-ctx.Done():
+			release()
+			return nil, ctx.Err()
+		case <-c.closed:
+			release()
+			return nil, errors.New("wechat: connection closed")
+		}
+	}
+	// 取得闸门后再次检查取消/关闭，避免 select 竞态下发出一帧已取消的请求。
+	if err := ctx.Err(); err != nil {
+		<-key.token
+		release()
+		return nil, err
+	}
+	select {
+	case <-c.closed:
+		<-key.token
+		release()
+		return nil, errors.New("wechat: connection closed")
+	default:
+	}
+	return func() {
+		<-key.token
+		release()
+	}, nil
+}
+
+func (c *wsClient) waitReply(ctx context.Context, reqID, cmd string, body any) (*Frame, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	releaseKey, err := c.acquirePendingKey(ctx, reqID)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("wechat: %s wait receipt: %w", cmd, err)
+		}
+		return nil, err
+	}
+	defer releaseKey()
 	ch := make(chan *Frame, 1)
 	c.mu.Lock()
 	c.pending[reqID] = ch
