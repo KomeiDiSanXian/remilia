@@ -95,6 +95,12 @@ func (s *Session) markBase(raw []byte) {
 	s.hasBase = true
 }
 
+// baseMatches 校验句柄基线是否仍等于 store 原始内容。
+//
+// 通过 Manager 的 Begin/Get/Reload/AllSessions 获得的句柄都带有基线并参与
+// 同代数冲突检测；外部手动构造、未经 Manager 读取的 Session 没有基线
+// （hasBase=false），保持按代数 CAS 的旧行为（fail-open）以兼容既有直接
+// 构造 Session 调用 Save 的用法。
 func (s *Session) baseMatches(raw []byte) bool {
 	return s == nil || !s.hasBase || s.baseHash == sha256.Sum256(raw)
 }
@@ -402,11 +408,11 @@ func (m *Manager) begin(ctx context.Context, s *Session, ttl time.Duration) erro
 			return err
 		}
 		// 墓碑代数是新代数必须越过的下界（没有墓碑时为 0）。
-		tomb, err := m.tombstoneGen(ctx, k)
+		tomb, hasTomb, err := m.lookupTombstone(ctx, k)
 		if err != nil {
 			return err
 		}
-		if tomb > gen {
+		if hasTomb && tomb > gen {
 			gen = tomb
 		}
 		if gen == math.MaxUint64 {
@@ -576,11 +582,11 @@ func (m *Manager) Reload(ctx context.Context, s *Session) (*Session, error) {
 	if latest.Machine != def.Name {
 		return nil, errors.New("fsm: session machine mismatch")
 	}
-	tomb, err := m.tombstoneGen(ctx, k)
+	tomb, hasTomb, err := m.lookupTombstone(ctx, k)
 	if err != nil {
 		return nil, err
 	}
-	if tomb > 0 && tomb >= latest.Generation {
+	if hasTomb && tomb >= latest.Generation {
 		m.cacheDelete(k)
 		return nil, state.ErrNotFound
 	}
@@ -680,11 +686,11 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 		}
 		// 修复 #891：缓存命中同样校验墓碑，避免 End 墓碑写入后本地缓存仍
 		// 返回已结束会话。
-		tomb, err := m.tombstoneGen(ctx, key)
+		tomb, hasTomb, err := m.lookupTombstone(ctx, key)
 		if err != nil {
 			return nil, err
 		}
-		if tomb > 0 && tomb >= cached.Generation {
+		if hasTomb && tomb >= cached.Generation {
 			m.cacheDelete(key)
 			return nil, state.ErrNotFound
 		}
@@ -702,12 +708,13 @@ func (m *Manager) load(ctx context.Context, def Definition, ev event.Event) (*Se
 	if s.Machine != def.Name {
 		return nil, errors.New("fsm: session machine mismatch")
 	}
-	tomb, err := m.tombstoneGen(ctx, key)
+	tomb, hasTomb, err := m.lookupTombstone(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	// 墓碑只对代数不高于它的会话生效；旧版本墓碑 "1" 也能结束代数为 0 的旧记录。
-	if tomb > 0 && tomb >= s.Generation {
+	// 墓碑只对代数不高于它的会话生效；旧版本墓碑 "1" 和写入代数 0 的
+	// 墓碑 "0" 都能结束代数为 0 的旧记录。
+	if hasTomb && tomb >= s.Generation {
 		m.cacheDelete(key)
 		return nil, state.ErrNotFound
 	}
@@ -750,12 +757,12 @@ func (m *Manager) save(ctx context.Context, s *Session, ttl time.Duration) error
 			m.cacheDelete(k)
 			return fmt.Errorf("fsm: session %s no longer exists: %w", k, state.ErrNotFound)
 		}
-		tomb, err := m.tombstoneGen(ctx, k)
+		tomb, hasTomb, err := m.lookupTombstone(ctx, k)
 		if err != nil {
 			m.cacheDelete(k)
 			return err
 		}
-		if tomb > 0 && tomb >= s.Generation {
+		if hasTomb && tomb >= s.Generation {
 			m.cacheDelete(k)
 			return fmt.Errorf("fsm: session %s already ended: %w", k, state.ErrNotFound)
 		}
@@ -853,24 +860,31 @@ func decodeSessionRecord(raw []byte) (Session, error) {
 	return s, nil
 }
 
-// tombstoneGen 返回 End 墓碑记录的会话代数；不存在时返回 0。
+// lookupTombstone 返回 End 墓碑记录的会话代数以及墓碑是否存在。
 //
-// 旧版本墓碑写的是 "1"，可以正常解析；无法解析的值按“已结束”处理，
-// 返回最大代数，让旧数据仍然生效。
-func (m *Manager) tombstoneGen(ctx context.Context, k string) (uint64, error) {
+// 修复 #891 复审：墓碑代数 0（记录内容 "0"）与“没有墓碑”必须区分；前者
+// 应结束代数为 0 的旧 schema v1 会话。旧版本墓碑写的是 "1"，可以正常解析；
+// 无法解析的值按“已结束”处理，返回最大代数，让旧数据仍然生效。
+func (m *Manager) lookupTombstone(ctx context.Context, k string) (uint64, bool, error) {
 	raw, err := m.store.Get(ctx, endNamespace, k)
 	switch {
 	case err == nil:
 		gen, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
 		if parseErr != nil {
-			return math.MaxUint64, nil
+			return math.MaxUint64, true, nil
 		}
-		return gen, nil
+		return gen, true, nil
 	case errors.Is(err, state.ErrNotFound):
-		return 0, nil
+		return 0, false, nil
 	default:
-		return 0, err
+		return 0, false, err
 	}
+}
+
+// tombstoneGen 返回 End 墓碑记录的会话代数；不存在时返回 0。
+func (m *Manager) tombstoneGen(ctx context.Context, k string) (uint64, error) {
+	gen, _, err := m.lookupTombstone(ctx, k)
+	return gen, err
 }
 
 // tombstoneTTL 保证墓碑比任何缓存视图活得更久（revalidation + session TTL）。
@@ -966,11 +980,11 @@ func (m *Manager) Sessions(ctx context.Context, machine string) ([]string, error
 	for _, item := range items {
 		gen, ok := sessionRecordGeneration(item.Value)
 		if ok {
-			tomb, err := m.tombstoneGen(ctx, item.Key)
+			tomb, hasTomb, err := m.lookupTombstone(ctx, item.Key)
 			if err != nil {
 				return nil, err
 			}
-			if tomb > 0 && tomb >= gen {
+			if hasTomb && tomb >= gen {
 				continue
 			}
 		}
@@ -1013,13 +1027,16 @@ func (m *Manager) AllSessions(ctx context.Context) ([]Session, error) {
 			}
 			// 修复 #891：墓碑代数不高于会话代数时视为已结束，即使会话记录
 			// 因 End 条件删除失败仍留在 store 中也不列出。
-			tomb, tombErr := m.tombstoneGen(ctx, item.Key)
+			tomb, hasTomb, tombErr := m.lookupTombstone(ctx, item.Key)
 			if tombErr != nil {
 				return nil, tombErr
 			}
-			if tomb > 0 && tomb >= s.Generation {
+			if hasTomb && tomb >= s.Generation {
 				continue
 			}
+			// 修复 #891 复审：AllSessions 返回的快照同样携带当前存储内容基线，
+			// 防止基于旧快照的 Save 绕过同代数内容冲突检测静默覆盖新数据。
+			s.markBase(item.Value)
 			out = append(out, s)
 		}
 	}
@@ -1076,12 +1093,12 @@ func (m *Manager) Cancel(ctx context.Context, machine, chatID, userID string) (b
 		m.cacheDelete(k)
 		return false, nil
 	}
-	tomb, err := m.tombstoneGen(ctx, k)
+	tomb, hasTomb, err := m.lookupTombstone(ctx, k)
 	if err != nil {
 		return false, err
 	}
 	// 墓碑代数不低于当前会话时，会话已经结束（可能是另一个 Manager 写的）。
-	if tomb > 0 && tomb >= session.Generation {
+	if hasTomb && tomb >= session.Generation {
 		m.cacheDelete(k)
 		return false, nil
 	}

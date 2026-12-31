@@ -672,3 +672,207 @@ func TestFSMCanceledRouteAndDeleteIfLeaveCoherentState891(t *testing.T) {
 		}
 	})
 }
+
+// 回归 #891 复审：legacy schema v1 省略 generation（代数 0）的记录在 End 写入
+// 墓碑 "0" 后 DeleteIf 失败时，墓碑存在但代数为 0 不能被当作“无墓碑”；Get、
+// Sessions、AllSessions、Cancel、旧句柄 Save 与重试 End 必须全部与墓碑一致。
+func TestFSMLegacyGenerationZeroEndDeleteIfFailureAgreesWithTombstone891(t *testing.T) {
+	cases := []struct {
+		name  string
+		fail  func(*issue891FaultStore)
+		clear func(*issue891FaultStore)
+	}{
+		{
+			name:  "error",
+			fail:  func(s *issue891FaultStore) { s.failErr.Store(true) },
+			clear: func(s *issue891FaultStore) { s.failErr.Store(false) },
+		},
+		{
+			name:  "false",
+			fail:  func(s *issue891FaultStore) { s.failFalse.Store(true) },
+			clear: func(s *issue891FaultStore) { s.failFalse.Store(false) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			const legacyKey = "legacy/chat/user"
+			legacy := []byte(`{"schema_version":1,"machine":"legacy","scope":"user","chat_id":"chat","user_id":"user","state":"start","data":{"nested":{"step":1}}}`)
+			store := &issue891FaultStore{Memory: state.NewMemory()}
+			if err := store.Put(ctx, namespace, legacyKey, legacy); err != nil {
+				t.Fatalf("seed legacy record: %v", err)
+			}
+			m := New(store)
+			registerIssue891Machine(t, m, "legacy", nil)
+			c := engine.NewContext(ctx, issue891Event("init"), nil)
+			handle, err := m.Get(ctx, c, "legacy")
+			if err != nil {
+				t.Fatalf("Get legacy: %v", err)
+			}
+			if handle.Generation != 0 {
+				t.Fatalf("legacy generation = %d, want 0", handle.Generation)
+			}
+			// 再次 Get 走缓存命中，确认缓存已持有该 legacy 会话。
+			if _, err := m.Get(ctx, c, "legacy"); err != nil {
+				t.Fatalf("prime cached Get legacy: %v", err)
+			}
+
+			tc.fail(store)
+			endErr := m.End(ctx, handle)
+			if endErr == nil {
+				t.Fatal("End succeeded while DeleteIf was failing")
+			}
+			if tc.name == "error" && !errors.Is(endErr, errIssue891DeleteIf) {
+				t.Fatalf("End error = %v, want injected DeleteIf error", endErr)
+			}
+			tombRaw, err := store.Get(ctx, endNamespace, legacyKey)
+			if err != nil || string(tombRaw) != "0" {
+				t.Fatalf("legacy tombstone = (%q, %v), want present generation 0", tombRaw, err)
+			}
+			m.cacheMu.Lock()
+			cached := len(m.cache)
+			m.cacheMu.Unlock()
+			if cached != 0 {
+				t.Fatalf("failed legacy End left %d cached entries", cached)
+			}
+
+			if _, err := m.Get(ctx, c, "legacy"); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("Get legacy after failed End = %v, want ErrNotFound", err)
+			}
+			if keys, err := m.Sessions(ctx, "legacy"); err != nil || len(keys) != 0 {
+				t.Fatalf("Sessions legacy after failed End = (%v, %v), want empty", keys, err)
+			}
+			if all, err := m.AllSessions(ctx); err != nil || len(all) != 0 {
+				t.Fatalf("AllSessions after failed legacy End = (%+v, %v), want empty", all, err)
+			}
+			if canceled, err := m.Cancel(ctx, "legacy", "chat", "user"); err != nil || canceled {
+				t.Fatalf("Cancel legacy after failed End = (%v, %v), want (false, nil)", canceled, err)
+			}
+
+			handle.Set("resurrect", true)
+			if err := m.Save(ctx, handle); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("stale legacy Save after failed End = %v, want ErrNotFound", err)
+			}
+			if raw, err := store.Get(ctx, namespace, legacyKey); err != nil || string(raw) != string(legacy) {
+				t.Fatalf("stale legacy Save changed record = (%q, %v), want original bytes", raw, err)
+			}
+
+			m2 := New(store)
+			registerIssue891Machine(t, m2, "legacy", nil)
+			c2 := engine.NewContext(ctx, issue891Event("read"), nil)
+			if _, err := m2.Get(ctx, c2, "legacy"); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("other Manager Get legacy after failed End = %v, want ErrNotFound", err)
+			}
+			if keys, err := m2.Sessions(ctx, "legacy"); err != nil || len(keys) != 0 {
+				t.Fatalf("other Manager Sessions legacy = (%v, %v), want empty", keys, err)
+			}
+			if all, err := m2.AllSessions(ctx); err != nil || len(all) != 0 {
+				t.Fatalf("other Manager AllSessions legacy = (%+v, %v), want empty", all, err)
+			}
+
+			tc.clear(store)
+			if err := m.End(ctx, handle); err != nil {
+				t.Fatalf("retry legacy End: %v", err)
+			}
+			if _, err := store.Get(ctx, namespace, legacyKey); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("legacy record remains after retry End: %v", err)
+			}
+			if _, err := m.Get(ctx, c, "legacy"); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("Get legacy after retry End = %v, want ErrNotFound", err)
+			}
+			if keys, err := m.Sessions(ctx, "legacy"); err != nil || len(keys) != 0 {
+				t.Fatalf("Sessions legacy after retry End = (%v, %v), want empty", keys, err)
+			}
+			if all, err := m.AllSessions(ctx); err != nil || len(all) != 0 {
+				t.Fatalf("AllSessions legacy after retry End = (%+v, %v), want empty", all, err)
+			}
+
+			// 墓碑 "0" 不得遮蔽之后 Begin 的新代数会话。
+			fresh, err := m.Begin(ctx, c, "legacy")
+			if err != nil {
+				t.Fatalf("Begin after legacy End cleanup: %v", err)
+			}
+			if fresh.Generation != 1 {
+				t.Fatalf("fresh generation after legacy gen0 = %d, want 1", fresh.Generation)
+			}
+			got, err := m.Get(ctx, c, "legacy")
+			if err != nil || got.Generation != fresh.Generation {
+				t.Fatalf("Get after legacy Begin = (%+v, %v), want generation %d", got, err, fresh.Generation)
+			}
+		})
+	}
+}
+
+// 回归 #891 复审：AllSessions 返回的快照必须携带存储内容基线；基于旧快照的
+// Save 与并发 Get 句柄冲突时必须返回内容冲突，而不是静默覆盖获胜更新。
+func TestFSMAllSessionsSnapshotSaveDetectsContentConflict891(t *testing.T) {
+	ctx := context.Background()
+	store := state.NewMemory()
+	m := New(store)
+	registerIssue891Machine(t, m, "form", nil)
+	c := engine.NewContext(ctx, issue891Event("init"), nil)
+	if _, err := m.Begin(ctx, c, "form"); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	snapshots, err := m.AllSessions(ctx)
+	if err != nil || len(snapshots) != 1 {
+		t.Fatalf("AllSessions = (%+v, %v), want 1 session", snapshots, err)
+	}
+	snapshot := snapshots[0]
+	fresh, err := m.Get(ctx, c, "form")
+	if err != nil {
+		t.Fatalf("Get fresh: %v", err)
+	}
+	fresh.Set("winner", "fresh")
+	if err := m.Save(ctx, fresh); err != nil {
+		t.Fatalf("Save fresh: %v", err)
+	}
+	if err := m.Save(ctx, fresh); err != nil {
+		t.Fatalf("resave fresh: %v", err)
+	}
+
+	snapshot.Set("loser", "stale")
+	if err := m.Save(ctx, &snapshot); !errors.Is(err, errSessionConflict) {
+		t.Fatalf("stale AllSessions snapshot Save = %v, want errSessionConflict", err)
+	}
+	got, err := m.Get(ctx, c, "form")
+	if err != nil {
+		t.Fatalf("Get after snapshot conflict: %v", err)
+	}
+	if v, _ := got.Get("winner"); v != "fresh" {
+		t.Fatalf("winner overwritten after snapshot conflict: %#v", got.Data)
+	}
+	if _, ok := got.Get("loser"); ok {
+		t.Fatalf("stale snapshot data persisted: %#v", got.Data)
+	}
+	m2 := New(store)
+	registerIssue891Machine(t, m2, "form", nil)
+	got2, err := m2.Get(ctx, engine.NewContext(ctx, issue891Event("read"), nil), "form")
+	if err != nil {
+		t.Fatalf("other Manager Get: %v", err)
+	}
+	if v, _ := got2.Get("winner"); v != "fresh" {
+		t.Fatalf("stored winner overwritten by snapshot: %#v", got2.Data)
+	}
+	if _, ok := got2.Get("loser"); ok {
+		t.Fatalf("stored stale snapshot data: %#v", got2.Data)
+	}
+
+	// 新快照拥有最新基线，正常修改与保存仍应成功。
+	snapshots, err = m.AllSessions(ctx)
+	if err != nil || len(snapshots) != 1 {
+		t.Fatalf("AllSessions after conflict = (%+v, %v), want 1 session", snapshots, err)
+	}
+	usable := snapshots[0]
+	usable.Set("after", true)
+	if err := m.Save(ctx, &usable); err != nil {
+		t.Fatalf("Save fresh AllSessions snapshot: %v", err)
+	}
+	final, err := m.Get(ctx, c, "form")
+	if err != nil {
+		t.Fatalf("Get after snapshot save: %v", err)
+	}
+	if v, _ := final.Get("after"); v != true {
+		t.Fatalf("fresh snapshot save missing: %#v", final.Data)
+	}
+}
