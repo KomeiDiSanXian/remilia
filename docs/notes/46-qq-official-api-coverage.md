@@ -119,14 +119,14 @@
 | #867 | #870 | 流式 suggest_prompt/is_wakeup（state 20）、Markdown 模板参数、引用 ignore_get_message_error、入站完整 msg_elements Refs | `transport/qq/message_gaps_test.go`、`effect/markdown_template_test.go` |
 | #868 | #869 | OpenAPI 5xx err_code 有界指数退避+抖动重试、token 100001/429 重试、不可重试错误立即失败 | `transport/qq/api_retry_test.go` |
 | #871 | #872 | 频道音频控制（START/PAUSE/RESUME/STOP）与机器人上麦/下麦 | `transport/qq/channel_audio_test.go` |
-| #875 | 待补 | 素材列表字符串 total 兼容 | `transport/qq/material_total_test.go` |
-| #876 | 待补 | 消息按钮仅 Markdown：纯文本自动升级、不支持组合返回 ErrNotSupported | `transport/qq/buttons_test.go`、`transport/conformance/conformance_test.go` |
-| #877 | 待补 | WS 默认 intents 包含 INTERACTION 1<<26、4014 可操作错误 | `transport/qq/ws_intents_877_test.go` |
-| #878 | 待补 | 被动回复 40054005 去重幂等成功、outbox 不死信 | `transport/qq/passive_dedup_test.go` |
-| #879 | 待补 | 入站内联 face 标记解析为 SegmentFace | `transport/qq/inline_face_test.go` |
-| #880 | 待补 | `/users/@me` 缺 bot 字段时 IsBot=true | `transport/qq/botinfo_regression_test.go` |
-| #881 | 待补 | 入站视频 content_type=file + .mp4 归一化为 SegmentVideo | `transport/qq/inbound_video_test.go` |
-| #882 | 待补 | 入站合并转发 102/103 结构化解析与兜底 | `transport/qq/forward_test.go` |
+| #875 | #883 | 素材列表字符串 total 兼容 | `transport/qq/material_total_test.go` |
+| #876 | #883 | 消息按钮仅 Markdown：纯文本自动升级、不支持组合返回 ErrNotSupported | `transport/qq/buttons_test.go`、`transport/conformance/conformance_test.go` |
+| #877 | #883 | WS 默认 intents 包含 INTERACTION 1<<26、4014 可操作错误 | `transport/qq/ws_intents_877_test.go` |
+| #878 | #883 | 被动回复 40054005 去重幂等成功、outbox 不死信 | `transport/qq/passive_dedup_test.go` |
+| #879 | #883 | 入站内联 face 标记解析为 SegmentFace | `transport/qq/inline_face_test.go` |
+| #880 | #883 | `/users/@me` 缺 bot 字段时 IsBot=true | `transport/qq/botinfo_regression_test.go` |
+| #881 | #883 | 入站视频 content_type=file + .mp4 归一化为 SegmentVideo | `transport/qq/inbound_video_test.go` |
+| #882 | #883 | 入站合并转发 102/103 结构化解析与兜底 | `transport/qq/forward_test.go` |
 
 ## 8. 一致性校验
 
