@@ -94,6 +94,18 @@ func redactHarnessText(text string, patterns []string) string {
 	return text
 }
 
+func redactHarnessStateEntries(entries []StateEntry, patterns []string) []StateEntry {
+	if len(patterns) == 0 {
+		return entries
+	}
+	for i := range entries {
+		entries[i].Namespace = redactHarnessText(entries[i].Namespace, patterns)
+		entries[i].Key = redactHarnessText(entries[i].Key, patterns)
+		entries[i].Value = redactHarnessText(entries[i].Value, patterns)
+	}
+	return entries
+}
+
 func redactHarnessStrings(values []string, patterns []string) []string {
 	if len(values) == 0 {
 		return values

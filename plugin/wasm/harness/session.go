@@ -591,11 +591,7 @@ func (s *Session) redactRunResultLocked(res *RunResult) {
 			rec.Meta = redactHarnessValue(rec.Meta, s.secretPatterns).(map[string]any)
 		}
 	}
-	for i := range res.State {
-		res.State[i].Namespace = redactHarnessText(res.State[i].Namespace, s.secretPatterns)
-		res.State[i].Key = redactHarnessText(res.State[i].Key, s.secretPatterns)
-		res.State[i].Value = redactHarnessText(res.State[i].Value, s.secretPatterns)
-	}
+	res.State = redactHarnessStateEntries(res.State, s.secretPatterns)
 	for i := range res.Effects {
 		redactHarnessEffect(&res.Effects[i], s.secretPatterns)
 	}

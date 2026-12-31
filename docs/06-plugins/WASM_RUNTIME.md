@@ -458,8 +458,9 @@ case errors.Is(err, wasm.ErrHostTimeout):      // HTTP 超时
   写 `wasm.host.denied` 审计；secret 在日志、错误、审计、guest 结果、`HostCallObserver`
   的请求/响应/错误以及 harness RunResult/CLI JSON 中统一脱敏（含 JSON 与 URL 转义形态，
   覆盖 effect 全部字符串字段/嵌套 segment/button/embed/forward/card/ARK/template/extra
-  与审计 account；配置/产物 reload 会累积保留旧+新 secret 模式以脱敏保留状态和旧观察，
-  CLI `run_error` 文本同样脱敏，#915）。
+  与审计 account；配置/产物 reload（含 `Session.ReloadConfig`/`ReloadArtifact` 与
+  `DevSession.Reload`）会累积保留旧+新 secret 模式以脱敏保留状态、旧观察与
+  `DevSession.StateSnapshot`，CLI `run_error` 文本同样脱敏，#915）。
 
 ---
 
@@ -693,7 +694,7 @@ section + 能力宿主调用/请求日志模式），不依赖 TinyGo/wat2wasm/�
 | `TestNodeAndClusterScopeEventDispatch` / `TestAccountScopeEngineBridgePreservesFixtureBehavior` | node/cluster 显式路由、Disable/Enable/Stop、#186 兼容 |
 | `TestWasmMetricsRegisteredInHostExtensions` | 指标注册与 Collect 样本 |
 | `TestWasmTrustPolicyCheckedBeforeInstantiation` / `TestWasmModuleSizeAndPathLimits` / `FuzzWASMProtocolJSON` / `FuzzParseEventKindsList` | 信任、模块限制、协议/fixture fuzz |
-| `TestHostCallObserverRedactsConfigAndPayloadSecrets915` / `TestHostCallObserverRedactsErrorSecrets915` / `TestHarnessRunResultRedactsSecrets915` / `TestHarnessRunResultRedactsAllEffectStringFields915` / `TestHarnessSecretRotationAccumulatesRedactionAcrossReloads915` / `TestPluginDevJSONRedactsEffectSecrets915` | observer/harness/配置快照/全部 effect 字段/CLI JSON secret 脱敏与累积轮换 |
+| `TestHostCallObserverRedactsConfigAndPayloadSecrets915` / `TestHostCallObserverRedactsErrorSecrets915` / `TestHarnessRunResultRedactsSecrets915` / `TestHarnessRunResultRedactsAllEffectStringFields915` / `TestHarnessSecretRotationAccumulatesRedactionAcrossReloads915` / `TestDevSessionReloadAccumulatesSecretRedaction915` / `TestPluginDevJSONRedactsEffectSecrets915` | observer/harness/配置快照/全部 effect 字段/DevSession reload/StateSnapshot/CLI JSON secret 脱敏与累积轮换 |
 | `TestHTTPSSRFEmbeddedIPv6PolicyMatrix915` / `TestHTTPAllowlistBracketedIPv6Forms915` / `TestHTTPSSRFEmbeddedIPv6AndBracketedAllowlistEndToEnd915` | NAT64/6to4/Teredo/mapped SSRF 策略与 bracketed IPv6 allowlist |
 | `TestHostStateListEnforcesCumulativeResponseLimit915` / `TestHostSchedulerTimerCapEnforced915` | state 累计响应字节上限与每插件定时器上限 |
 

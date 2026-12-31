@@ -277,7 +277,8 @@ func (d *DevSession) ProcessEventSpec(ctx context.Context, spec FixtureEvent) (R
 	return d.session.ProcessEvent(ctx, ev)
 }
 
-// StateSnapshot 返回跨重载保留的 guest 可见状态快照。
+// StateSnapshot 返回跨重载保留的 guest 可见状态快照（已按当前会话累积
+// secret 模式脱敏，与 RunResult/CLI JSON 一致；#915）。
 func (d *DevSession) StateSnapshot(ctx context.Context) []StateEntry {
 	if ctx == nil {
 		ctx = context.Background()
@@ -287,7 +288,12 @@ func (d *DevSession) StateSnapshot(ctx context.Context) []StateEntry {
 	if d.session == nil {
 		return nil
 	}
-	return d.session.snapshotStateLocked(ctx)
+	session := d.session
+	session.mu.Lock()
+	entries := session.snapshotStateLocked(ctx)
+	patterns := append([]string(nil), session.secretPatterns...)
+	session.mu.Unlock()
+	return redactHarnessStateEntries(entries, patterns)
 }
 
 // Reload 重新扫描项目文件并在需要时原子热重载 guest/config。
@@ -384,6 +390,16 @@ func (d *DevSession) Reload(ctx context.Context) (ReloadResult, error) {
 		return attemptAndFail(fmt.Errorf("harness: dev reload load: %w", nerr))
 	}
 	oldSession := d.session
+	if oldSession != nil {
+		// 跨 config/artifact 热重载累积保留旧 secret 模式，确保保留状态与
+		// 旧观察中的历史 secret 仍被脱敏（#915）。
+		oldSession.mu.Lock()
+		inheritedPatterns := append([]string(nil), oldSession.secretPatterns...)
+		oldSession.mu.Unlock()
+		candidate.mu.Lock()
+		candidate.secretPatterns = mergeHarnessSecretPatterns(inheritedPatterns, candidate.secretPatterns)
+		candidate.mu.Unlock()
+	}
 	oldArtifact := d.artifact
 	d.session = candidate
 	d.project = project

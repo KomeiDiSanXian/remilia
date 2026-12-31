@@ -132,8 +132,8 @@ SDK 不改变线协议/宿主 ABI，raw ABI 仍完全可用。
   - `config` 与项目 `config.yaml` 合并后经 ConfigSchema 校验/默认填充（secret 字段/值
     与敏感键值在 host_config 响应、Harness RunResult/HostCalls（含完整 effect 嵌套结构、
     state、audit、error 与 CLI `run_error`）与 CLI JSON 中替换为 `[REDACTED]`，含 JSON/URL
-    转义形态；`ReloadConfig`/`ReloadArtifact` 累积保留旧+新 secret 模式以脱敏保留状态与
-    旧观察；#915）；
+    转义形态；`ReloadConfig`/`ReloadArtifact`/`DevSession.Reload` 累积保留旧+新 secret
+    模式以脱敏保留状态、旧观察与 `DevSession.StateSnapshot`；#915）；
   - `event.proactive=true` 走 `HandleProactive`；`event` 未填字段使用 MockPlatform 默认值；
   - `expect.effects` / `expect.host_calls` / `expect.capability_denials` 为**字段子集 + 数组严格**
     匹配（guest 可省略宿主补齐的 id/dedup/shard；数组长度严格以捕获多余/缺失项）；
@@ -146,8 +146,9 @@ SDK 不改变线协议/宿主 ABI，raw ABI 仍完全可用。
   - 所有断言失败汇总为带路径的 diff，`remilia plugin test` 返回退出码 1。
 - **故障/恢复语义**：`DevSession.Reload` 同步重新扫描指纹；构建失败、新 guest 加载失败、
   或配置校验失败都会保留旧实例/旧配置/状态，修复后再次重载成功；`Session.ReloadConfig`/
-  `ReloadArtifact` 同样失败保留旧实例；成功轮换后的 secret 脱敏模式与旧模式合并累积，
-  保留状态/历史观察中的旧 secret 与新 secret 均不会出现在 RunResult/CLI JSON 中。
+  `ReloadArtifact` 同样失败保留旧实例；成功轮换后的 secret 脱敏模式与旧模式合并累积
+  （`DevSession.Reload` 在替换 candidate 前继承旧 session 累积模式），保留状态/历史观察/
+  `StateSnapshot` 中的旧 secret 与新 secret 均不会出现在 RunResult/CLI JSON 中。
   `DevSession.Close` 取消并等待 watcher、关闭 guest、
   重试清理临时目录（失败会报告错误）；`PollingWatcher.Close`/会话均无 goroutine 泄漏。
 
