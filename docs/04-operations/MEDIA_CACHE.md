@@ -228,7 +228,7 @@ type MediaDownloader interface {
 | OneBot | reverse / forward / http_post | 是 | 事件 URL 直接按共享 HTTP 策略下载；仅有 `file`/`file_id` 时通过 API 解析（优先 `get_file`，按 MIME/文件名回退 `get_image`/`get_record`；支持 `base64` 返回，不读取服务端本地路径）；硬上限 50 MiB、默认超时 30s；API 鉴权/拒绝返回 `ErrMediaInvalid`、无活动连接返回 `ErrNotSupported`；access token 与响应正文不进入错误 |
 | Milky | ws | 是 | `temp_url` 直接下载（不向 CDN 发送 access token）；`resource_id`/`MediaID` 经 `get_resource_temp_url` API 解析后再下载；硬上限 100 MiB、默认超时 60s；API 401/403 返回 `ErrMediaInvalid`，不支持 action 返回 `ErrNotSupported`；access token 与响应 message 不进入错误 |
 | Discord | gateway / interactions | 是 | 使用事件附件/签名 CDN URL 直接下载（不向附件地址发送 bot token；忽略调用方 `Authorization`/`Cookie`）；硬上限 8 MiB、默认超时 30s；仅有媒体 ID 无 URL 返回 `ErrNotSupported`；错误脱敏 bot token/URL |
-| QQ 官方 | webhook / ws | 是 | 附件 URL 下载携带 `Authorization: QQBot <access token>`（先取/复用 access token）；仅对可信官方/白名单主机发送 token（默认仅 QQ 官方 HTTPS 媒体域名，`qq.trusted_media_hosts` 可追加 host/host:port/`*.domain`；回环 HTTP 仅用于本地测试；见 #902），任意 `Segment.URL`（包括合并转发文本解析出的 URL）返回 `ErrMediaInvalid` 且不请求 token 端点；硬上限 100 MiB、默认超时 60s；token 或附件 401/403 返回 `ErrMediaInvalid`；仅有媒体 ID 无 URL 返回 `ErrNotSupported`；错误脱敏 token/AppSecret/URL |
+| QQ 官方 | webhook / ws | 是 | 附件 URL 下载携带 `Authorization: QQBot <access token>`（先取/复用 access token）；仅对可信官方/白名单主机发送 token（默认仅 QQ 官方 HTTPS 媒体域名，`qq.trusted_media_hosts` 可追加 host/host:port/`*.domain`；回环 HTTP 仅用于本地测试；见 #902），任意 `Segment.URL`（包括合并转发文本解析出的 URL）返回 `ErrMediaInvalid` 且不请求 token 端点；硬上限 200 MiB、默认超时 60s；token 或附件 401/403 返回 `ErrMediaInvalid`；仅有媒体 ID 无 URL 返回 `ErrNotSupported`；错误脱敏 token/AppSecret/URL |
 | Terminal | stdin | 否 | 返回 typed `ErrNotSupported` |
 
 共享 HTTP 下载策略（`transport.HTTPMediaDownload`）由适配器注入自身 `HTTPClient`/TLS 信任配置：

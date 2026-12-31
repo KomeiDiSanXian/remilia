@@ -84,9 +84,12 @@ func NewServer(handler http.Handler, t Timeouts) (*http.Server, error) {
 // ReadBody 在大小上限与读取截止时间内读取完整请求体。
 //
 // 先检查 Content-Length（超限时不读取 body），再为底层连接设置读取截止时间，
-// 最后通过 LimitReader(maxBytes+1) 读取，确保 chunked/未知长度请求也会被有界
-// 截断。读取成功或失败后都会清除本次 handler 设置的 deadline，避免影响后续
-// keep-alive 请求。
+// 并通过 http.MaxBytesReader 有界读取，确保 chunked/未知长度请求也会被有界
+// 截断。只有完整消费请求体（读到 EOF 且长度未超限）后才清除本次 handler 设置
+// 的 deadline，保证 keep-alive 连接可复用；任何错误、超时或超限路径都会把
+// deadline 置为已过期并标记 requestTooLarge（真实 net/http server），让服务器
+// 跳过或立即终止 handler 返回后的未读 body drain，避免慢客户端在 chunk 中途
+// 停滞时无界占用连接/goroutine（#902）。
 func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64, timeout time.Duration) ([]byte, error) {
 	if r == nil {
 		return nil, errors.New("inboundhttp: nil request")
@@ -95,6 +98,7 @@ func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64, timeout ti
 		return nil, errors.New("inboundhttp: max body bytes must be > 0")
 	}
 	if r.ContentLength > maxBytes {
+		expireReadDeadline(w)
 		return nil, ErrBodyTooLarge
 	}
 	if r.Body == nil {
@@ -103,14 +107,35 @@ func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64, timeout ti
 	if timeout <= 0 {
 		timeout = DefaultReadTimeout
 	}
+	complete := false
 	if w != nil {
 		rc := http.NewResponseController(w)
 		if err := rc.SetReadDeadline(time.Now().Add(timeout)); err == nil {
-			defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+			defer func() {
+				if complete {
+					// 请求体已完整消费：清除本次 handler deadline，允许后续
+					// keep-alive 请求复用连接。
+					_ = rc.SetReadDeadline(time.Time{})
+					return
+				}
+				// 错误/超时/超限后 body 可能仍未读到 EOF；把 deadline 置为
+				// 已过期，使 net/http 的 post-handler drain 立即失败并关闭
+				// 连接，而不是在 deadline 归零后被停滞客户端无限阻塞。
+				_ = rc.SetReadDeadline(expiredReadDeadline())
+			}()
 		}
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	var reader io.Reader
+	if w != nil {
+		reader = http.MaxBytesReader(w, r.Body, maxBytes)
+	} else {
+		reader = io.LimitReader(r.Body, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
 	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return nil, ErrBodyTooLarge
+		}
 		if IsTimeout(err) {
 			return nil, fmt.Errorf("%w: %w", ErrBodyTimeout, err)
 		}
@@ -119,7 +144,19 @@ func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64, timeout ti
 	if int64(len(data)) > maxBytes {
 		return nil, ErrBodyTooLarge
 	}
+	complete = true
 	return data, nil
+}
+
+func expireReadDeadline(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(expiredReadDeadline())
+}
+
+func expiredReadDeadline() time.Time {
+	return time.Unix(1, 0)
 }
 
 // IsTimeout 报告错误是否为读取超时（含 context deadline / net.Error timeout）。

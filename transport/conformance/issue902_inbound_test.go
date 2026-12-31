@@ -25,6 +25,7 @@ import (
 	connectorwebhook "github.com/KomeiDiSanXian/remilia/v2/connector/webhook"
 	"github.com/KomeiDiSanXian/remilia/v2/egress"
 	"github.com/KomeiDiSanXian/remilia/v2/identity"
+	"github.com/KomeiDiSanXian/remilia/v2/internal/leaktest"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/discord"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/onebot"
 	"github.com/KomeiDiSanXian/remilia/v2/transport/qq"
@@ -91,6 +92,79 @@ func assertSlowHeaderBounded902(t *testing.T, addr, label string) {
 		t.Fatalf("write slow header to %s: %v", addr, err)
 	}
 	waitConnectionDone902(t, conn, label)
+}
+
+// assertChunkedOverLimitStalled902 发送 chunked 超限请求体并在 chunk 中途停滞：
+// 声明 declaredChunk 字节的 chunk，只发送 sentBytes（> maxBodyBytes）后不再发送。
+// 服务器必须返回 413 并在配置超时/立即关闭连接，不得在 post-handler drain 中
+// 无限等待客户端补齐 chunk（#902 评审阻塞项）。
+func assertChunkedOverLimitStalled902(t *testing.T, addr, path string, headers map[string]string, declaredChunk, sentBytes int) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	var b strings.Builder
+	fmt.Fprintf(&b, "POST %s HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n", path, addr)
+	for name, value := range headers {
+		fmt.Fprintf(&b, "%s: %s\r\n", name, value)
+	}
+	fmt.Fprintf(&b, "\r\n%x\r\n", declaredChunk)
+	b.WriteString(strings.Repeat("a", sentBytes))
+	if _, err := conn.Write([]byte(b.String())); err != nil {
+		t.Fatalf("write stalled chunked request to %s: %v", addr, err)
+	}
+	readDone := make(chan []byte, 1)
+	go func() {
+		raw, _ := io.ReadAll(conn)
+		readDone <- raw
+	}()
+	select {
+	case raw := <-readDone:
+		if !strings.Contains(string(raw), "413") {
+			t.Fatalf("chunked over-limit response = %q, want 413", string(raw))
+		}
+	case <-time.After(5 * time.Second):
+		_ = conn.Close()
+		t.Fatal("chunked over-limit stalled request was not bounded; server blocked in post-handler drain")
+	}
+}
+
+func TestInboundHTTPChunkedOverLimitStalledBody902(t *testing.T) {
+	leaktest.Check(t)
+	const (
+		shortTimeout = 150 * time.Millisecond
+		idleTimeout  = 120 * time.Millisecond
+	)
+	fixedNow := time.Unix(1700000000, 0)
+	ts := strconv.FormatInt(fixedNow.Unix(), 10)
+	src, err := connectorwebhook.New(connectorwebhook.Config{
+		Account:           identity.AccountRef{Tenant: "t", Platform: "webhook", Account: "902"},
+		Name:              "chunked-overlimit",
+		ListenAddr:        "127.0.0.1:0",
+		Secret:            "connector-secret-902",
+		MaxBodyBytes:      1024,
+		Now:               func() time.Time { return fixedNow },
+		ReadHeaderTimeout: shortTimeout,
+		ReadTimeout:       shortTimeout,
+		IdleTimeout:       idleTimeout,
+		Mapping: connector.Mapping{
+			Kind: "notice", ChatID: "c", UserID: "u", Text: "t", NativeID: "id",
+		},
+	})
+	if err != nil {
+		t.Fatalf("connector webhook.New: %v", err)
+	}
+	if err := src.Connect(t.Context()); err != nil {
+		t.Fatalf("connector webhook.Connect: %v", err)
+	}
+	closeInboundSource902(t, src)
+	assertChunkedOverLimitStalled902(t, src.Addr(), "/", map[string]string{
+		"Content-Type":         "application/json",
+		egress.HeaderTimestamp: ts,
+		egress.HeaderSignature: "sha256=" + strings.Repeat("0", 64),
+	}, 0x800, 1025)
 }
 
 func TestInboundHTTPServersBoundSlowRequests902(t *testing.T) {
