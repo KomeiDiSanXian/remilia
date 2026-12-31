@@ -137,18 +137,32 @@ func egressRecordTime(line []byte) (time.Time, error) {
 	return probe.Time, nil
 }
 
+type wrappedDLQError struct {
+	err error
+	msg string
+}
+
+func (e *wrappedDLQError) Error() string { return e.msg }
+
+func (e *wrappedDLQError) Unwrap() error { return e.err }
+
 func wrapEgressDLQError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if _, ok := errors.AsType[*wrappedDLQError](err); ok {
+		return err
+	}
 	msg := err.Error()
+	var wrapped string
 	if after, ok := strings.CutPrefix(msg, "dlq: "); ok {
-		return errors.New("egress: dlq " + after)
+		wrapped = "egress: dlq " + after
+	} else if strings.HasPrefix(msg, "dlq ") {
+		wrapped = "egress: " + msg
+	} else {
+		wrapped = "egress: dlq: " + msg
 	}
-	if strings.HasPrefix(msg, "dlq ") {
-		return errors.New("egress: " + msg)
-	}
-	return err
+	return &wrappedDLQError{err: err, msg: wrapped}
 }
 
 func (q *DLQ) writerLocked(path string) *dlqfile.Writer {
