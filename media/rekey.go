@@ -189,7 +189,14 @@ func InspectFileKeys(ctx context.Context, cfg Config) (KeyReport, error) {
 		return report, fmt.Errorf("media: unsupported index version %d", idx.Version)
 	}
 	hashes := make([]string, 0, len(idx.Entries))
-	for hash := range idx.Entries {
+	for rawHash := range idx.Entries {
+		hash, err := canonicalHash(rawHash)
+		if err != nil {
+			// 非规范/非法索引键（含大小写、sha256: 前缀或 ../ 路径穿越）
+			// 不拼接文件路径，直接计数跳过（#907）。
+			report.Errors++
+			continue
+		}
 		hashes = append(hashes, hash)
 	}
 	sort.Strings(hashes)
@@ -198,7 +205,12 @@ func InspectFileKeys(ctx context.Context, cfg Config) (KeyReport, error) {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		cls, err := readRawClassFile(store.objectPath(hash))
+		path, pathErr := store.objectPath(hash)
+		if pathErr != nil {
+			report.Errors++
+			continue
+		}
+		cls, err := readRawClassFile(path)
 		if err != nil {
 			report.Errors++
 			continue
@@ -225,7 +237,13 @@ func (s *FileStore) KeyReport(ctx context.Context) (KeyReport, error) {
 		return KeyReport{}, ErrClosed
 	}
 	hashes := make([]string, 0, len(s.entries))
-	for hash := range s.entries {
+	invalidEntries := 0
+	for rawHash := range s.entries {
+		hash, err := canonicalHash(rawHash)
+		if err != nil {
+			invalidEntries++
+			continue
+		}
 		hashes = append(hashes, hash)
 	}
 	s.mu.Unlock()
@@ -234,12 +252,18 @@ func (s *FileStore) KeyReport(ctx context.Context) (KeyReport, error) {
 		Backend:     "local",
 		ActiveKeyID: s.crypto.activeKeyID(),
 		KeyIDs:      s.crypto.keyIDs(),
+		Errors:      invalidEntries,
 	}
 	for _, hash := range hashes {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		cls, err := readRawClassFile(s.objectPath(hash))
+		path, pathErr := s.objectPath(hash)
+		if pathErr != nil {
+			report.Errors++
+			continue
+		}
+		cls, err := readRawClassFile(path)
 		if err != nil {
 			report.Errors++
 			continue
@@ -298,7 +322,13 @@ func (s *FileStore) Rekey(ctx context.Context, opts RekeyOptions) (RekeyReport, 
 			s.mu.Unlock()
 			continue
 		}
-		raw, err := os.ReadFile(s.objectPath(hash))
+		objPath, pathErr := s.objectPath(hash)
+		if pathErr != nil {
+			s.mu.Unlock()
+			report.Failed++
+			return report, pathErr
+		}
+		raw, err := os.ReadFile(objPath)
 		if err != nil {
 			s.mu.Unlock()
 			report.Failed++
@@ -373,6 +403,9 @@ func (s *FileStore) Rekey(ctx context.Context, opts RekeyOptions) (RekeyReport, 
 }
 
 func (s *ObjectStore) objectRawPrefix(ctx context.Context, hash string, info ObjectInfo) ([]byte, error) {
+	if _, err := canonicalHash(hash); err != nil {
+		return nil, err
+	}
 	headerLen := 0
 	if raw, ok := info.Metadata["remilia-header-length"]; ok {
 		if n, err := parsePositiveInt(raw); err == nil && n <= maxRecordHeaderBytes {
@@ -563,6 +596,9 @@ func (s *ObjectStore) Rekey(ctx context.Context, opts RekeyOptions) (RekeyReport
 }
 
 func (s *ObjectStore) rekeyObject(ctx context.Context, hash string, limit int64, opts RekeyOptions, report *RekeyReport) error {
+	if _, err := canonicalHash(hash); err != nil {
+		return err
+	}
 	for range 3 {
 		if err := ctx.Err(); err != nil {
 			return objectContextError(err)

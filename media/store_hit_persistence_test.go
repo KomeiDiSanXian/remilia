@@ -305,7 +305,7 @@ func TestFileStoreLazyExpiredCleanupPersistsImmediately896(t *testing.T) {
 			if _, ok := persisted.Entries[ref.Hash]; ok || len(persisted.Entries) != 0 {
 				t.Fatalf("%s did not persist expired cleanup immediately: %+v", tc.name, persisted.Entries)
 			}
-			if _, err := os.Stat(store.objectPath(ref.Hash)); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(mustObjectPath907(t, store, ref.Hash)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("%s expired object still exists: %v", tc.name, err)
 			}
 			if err := store.Close(); err != nil {
@@ -445,7 +445,7 @@ func TestFileStoreStructuralMutationsPersistImmediately896(t *testing.T) {
 		if persisted := readPersistedIndex(t, dir); len(persisted.Entries) != 0 {
 			t.Fatalf("GC removal not persisted synchronously: %+v", persisted.Entries)
 		}
-		if _, err := os.Stat(store.objectPath(ref.Hash)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(mustObjectPath907(t, store, ref.Hash)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("GC object still exists: %v", err)
 		}
 	})

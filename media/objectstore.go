@@ -228,7 +228,7 @@ func hashFromRecordKey(key string) string {
 		return ""
 	}
 	hash := parts[2]
-	if _, err := NormalizeHash(hash); err != nil {
+	if normalized, err := NormalizeHash(hash); err != nil || normalized != hash {
 		return ""
 	}
 	if parts[0] != hash[:2] || parts[1] != hash[2:4] {
@@ -255,7 +255,7 @@ func uploadObjectKey(cacheKey string) string {
 func hashFromAccessKey(key string) string {
 	key = strings.TrimPrefix(key, "access/")
 	key = strings.TrimSuffix(key, ".json")
-	if _, err := NormalizeHash(key); err != nil {
+	if normalized, err := NormalizeHash(key); err != nil || normalized != key {
 		return ""
 	}
 	return key
@@ -312,7 +312,7 @@ func decodeObjectRecordHeader(header []byte) (objectRecord, error) {
 	if rec.Version != 1 || rec.Entry.Hash == "" {
 		return objectRecord{}, fmt.Errorf("%w: unsupported record header", ErrCorrupt)
 	}
-	if _, err := NormalizeHash(rec.Entry.Hash); err != nil {
+	if normalized, err := NormalizeHash(rec.Entry.Hash); err != nil || normalized != rec.Entry.Hash {
 		return objectRecord{}, fmt.Errorf("%w: invalid record hash", ErrCorrupt)
 	}
 	return rec, nil

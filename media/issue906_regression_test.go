@@ -81,7 +81,7 @@ func (b *issue906Mirror) counts() (gets, deletes int) {
 
 func issue906RawLocal(t *testing.T, store *FileStore, hash string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(store.objectPath(hash))
+	raw, err := os.ReadFile(mustObjectPath907(t, store, hash))
 	if err != nil {
 		t.Fatalf("read local raw: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestMediaIssue906TransientBackendErrorPreservesEntryAndMirror(t *testing.T)
 			t.Fatalf("Put: %v", err)
 		}
 		raw := issue906RawLocal(t, store, ref.Hash)
-		if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+		if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 			t.Fatalf("remove local: %v", err)
 		}
 		beforeEntry, err := store.Stat(ctx, ref)
@@ -196,7 +196,7 @@ func TestMediaIssue906TransientBackendErrorPreservesEntryAndMirror(t *testing.T)
 			t.Fatalf("Put: %v", err)
 		}
 		raw := issue906RawLocal(t, store, ref.Hash)
-		if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+		if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 			t.Fatalf("remove local: %v", err)
 		}
 		mirror.setGetErr(fmt.Errorf("temporary outage: %w", ErrBackendUnavailable))
@@ -236,7 +236,7 @@ func TestMediaIssue906TransientBackendErrorPreservesEntryAndMirror(t *testing.T)
 			t.Fatalf("Put: %v", err)
 		}
 		raw := issue906RawLocal(t, store, ref.Hash)
-		if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+		if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 			t.Fatalf("remove local: %v", err)
 		}
 		// 模拟镜像物理上仍有健康对象但 Get 明确返回 not found（例如外部可见性/driver 报缺）。
@@ -332,7 +332,7 @@ func TestMediaIssue906TransientBackendErrorPreservesEntryAndMirror(t *testing.T)
 		if err := store.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+		if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 			t.Fatalf("remove local: %v", err)
 		}
 		reopened, err := Open(cfg)
@@ -393,7 +393,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stat before: %v", err)
 			}
-			if err := os.WriteFile(store.objectPath(ref.Hash), corrupt, 0o600); err != nil {
+			if err := os.WriteFile(mustObjectPath907(t, store, ref.Hash), corrupt, 0o600); err != nil {
 				t.Fatalf("corrupt local: %v", err)
 			}
 			indexBefore, err := os.ReadFile(filepath.Join(dir, indexFileName))
@@ -450,7 +450,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Put: %v", err)
 			}
-			if err := os.WriteFile(store.objectPath(ref.Hash), corrupt, 0o600); err != nil {
+			if err := os.WriteFile(mustObjectPath907(t, store, ref.Hash), corrupt, 0o600); err != nil {
 				t.Fatalf("corrupt local: %v", err)
 			}
 			got, err := readVia(op, store, ref)
@@ -460,7 +460,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 			if !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNotFound) {
 				t.Fatalf("%s corrupt local err = %v, want ErrCorrupt", op, err)
 			}
-			if _, statErr := os.Stat(store.objectPath(ref.Hash)); !errors.Is(statErr, os.ErrNotExist) {
+			if _, statErr := os.Stat(mustObjectPath907(t, store, ref.Hash)); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("%s corrupt local file not quarantined: %v", op, statErr)
 			}
 			stats := store.Stats()
@@ -484,7 +484,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 				t.Fatalf("Put: %v", err)
 			}
 			raw := issue906RawLocal(t, store, ref.Hash)
-			if err := os.WriteFile(store.objectPath(ref.Hash), corrupt, 0o600); err != nil {
+			if err := os.WriteFile(mustObjectPath907(t, store, ref.Hash), corrupt, 0o600); err != nil {
 				t.Fatalf("corrupt local: %v", err)
 			}
 			mirror.setGetErr(fmt.Errorf("mirror missing: %w", ErrNotFound))
@@ -519,7 +519,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 				t.Fatalf("Put: %v", err)
 			}
 			raw := issue906RawLocal(t, store, ref.Hash)
-			if err := os.WriteFile(store.objectPath(ref.Hash), corrupt, 0o600); err != nil {
+			if err := os.WriteFile(mustObjectPath907(t, store, ref.Hash), corrupt, 0o600); err != nil {
 				t.Fatalf("corrupt local: %v", err)
 			}
 			transient := fmt.Errorf("mirror unavailable: %w", ErrBackendUnavailable)
@@ -542,7 +542,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 			if stats.Entries != 1 || stats.Bytes != int64(len(data)) {
 				t.Fatalf("%s corrupt transient altered entry: %+v", op, stats)
 			}
-			if _, statErr := os.Stat(store.objectPath(ref.Hash)); !errors.Is(statErr, os.ErrNotExist) {
+			if _, statErr := os.Stat(mustObjectPath907(t, store, ref.Hash)); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("%s corrupt local file not quarantined: %v", op, statErr)
 			}
 			mirror.setGetErr(nil)
@@ -571,7 +571,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 		rawA := issue906RawLocal(t, store, refA.Hash)
 		rawB := issue906RawLocal(t, store, refB.Hash)
 		// 用另一份合法密文覆盖 A 的本地文件：解密成功但明文 hash 不符。
-		if err := os.WriteFile(store.objectPath(refA.Hash), rawB, 0o600); err != nil {
+		if err := os.WriteFile(mustObjectPath907(t, store, refA.Hash), rawB, 0o600); err != nil {
 			t.Fatalf("overwrite A with B ciphertext: %v", err)
 		}
 		got, err := store.Get(ctx, refA)
@@ -589,7 +589,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 		// 密文认证损坏（非 hash 校验阶段）仍返回 typed ErrWrongKey 且不删除条目。
 		rawCorrupt := append([]byte(nil), rawA...)
 		rawCorrupt[len(rawCorrupt)-1] ^= 0xff
-		if err := os.WriteFile(store.objectPath(refA.Hash), rawCorrupt, 0o600); err != nil {
+		if err := os.WriteFile(mustObjectPath907(t, store, refA.Hash), rawCorrupt, 0o600); err != nil {
 			t.Fatalf("corrupt ciphertext: %v", err)
 		}
 		if _, err := store.Get(ctx, refA); !errors.Is(err, ErrWrongKey) {
@@ -649,7 +649,7 @@ func TestMediaIssue906LocalHashVerificationAndHeal(t *testing.T) {
 			t.Fatalf("Put: %v", err)
 		}
 		raw := issue906RawLocal(t, store, ref.Hash)
-		if err := os.WriteFile(store.objectPath(ref.Hash), corrupt, 0o600); err != nil {
+		if err := os.WriteFile(mustObjectPath907(t, store, ref.Hash), corrupt, 0o600); err != nil {
 			t.Fatalf("corrupt local: %v", err)
 		}
 		const readers = 4
@@ -903,7 +903,7 @@ func TestMediaIssue906LegacyRawMagicPlaintextStillReadable(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Put: %v", err)
 				}
-				path := store.objectPath(ref.Hash)
+				path := mustObjectPath907(t, store, ref.Hash)
 				if err := os.WriteFile(path, raw, 0o600); err != nil {
 					t.Fatalf("write legacy raw: %v", err)
 				}
@@ -1190,7 +1190,7 @@ func TestMediaIssue906S3BackendMirrorEscapedPlaintext(t *testing.T) {
 			}
 
 			// 本地删除后从真实 S3Backend 镜像恢复（不重新 Put）。
-			if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+			if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 				t.Fatalf("remove local: %v", err)
 			}
 			got, err = store.Get(ctx, ref)
@@ -1241,7 +1241,7 @@ func TestMediaIssue906S3BackendMirrorEscapedPlaintext(t *testing.T) {
 			if err != nil || !bytes.Equal(mirrored, rawPayload) {
 				t.Fatalf("legacy raw S3 mirror Get = %q, %v", mirrored, err)
 			}
-			if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+			if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 				t.Fatalf("remove local: %v", err)
 			}
 			got, err := store.Get(ctx, ref)

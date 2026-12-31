@@ -186,7 +186,7 @@ media:
   ttl: 168h
   upload_ttl: 24h
   gc_interval: 1h
-  encrypt_key: ""            # 仅预发布缓存迁移输入（RMEDIAC1）；新部署用 encryption + remilia media rekey 迁移
+  encrypt_key: ""            # 仅预发布缓存迁移输入（RMEDIAC1；支持 hex:/base64:/raw:，无前缀 hex→base64→原文）；新部署用 encryption + remilia media rekey 迁移
   # encryption:              # 可选：多 key 媒体加密轮换（#583；新写入为 RMEDIAC2）
   #   active_key_id: "2026-12"
   #   keys:

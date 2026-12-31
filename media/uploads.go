@@ -70,6 +70,12 @@ type UploadCache struct {
 	entries map[string]uploadRecord
 	closed  bool
 
+	dirLockKey string
+	dirLock    *dirTempMutex
+	// afterPersistTempCreate 仅测试使用：上传缓存临时文件创建后、写入/rename 前
+	// 调用（#907）；nil 时无行为变化。
+	afterPersistTempCreate func(tmpPath string)
+
 	hits   atomic.Uint64
 	misses atomic.Uint64
 	errors atomic.Uint64
@@ -140,6 +146,7 @@ func OpenUploadCache(cfg UploadCacheConfig) (*UploadCache, error) {
 	if err := c.load(); err != nil {
 		return nil, err
 	}
+	c.dirLockKey, c.dirLock = acquireDirTempLock(cfg.Dir)
 	return c, nil
 }
 
@@ -522,9 +529,14 @@ func (c *UploadCache) Close() error {
 	}
 	c.closed = true
 	if c.object != nil {
+		releaseDirTempLock(c.dirLockKey)
+		c.dirLockKey = ""
 		return nil
 	}
-	return c.persistLocked()
+	err := c.persistLocked()
+	releaseDirTempLock(c.dirLockKey)
+	c.dirLockKey = ""
+	return err
 }
 
 func (c *UploadCache) load() error {
@@ -560,11 +572,16 @@ func (c *UploadCache) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("media: encode upload cache: %w", err)
 	}
+	unlock := lockTempRead(c.dirLock)
+	defer unlock()
 	tmp, err := os.CreateTemp(filepath.Dir(c.path), ".uploads-*")
 	if err != nil {
 		return fmt.Errorf("media: create upload cache temp: %w", err)
 	}
 	tmpName := tmp.Name()
+	if c.afterPersistTempCreate != nil {
+		c.afterPersistTempCreate(tmpName)
+	}
 	cleanup := func() {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)

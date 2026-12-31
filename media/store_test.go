@@ -215,7 +215,7 @@ func TestStoreGCExpiresTTL(t *testing.T) {
 	if _, err := store.Get(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get after GC = %v", err)
 	}
-	if _, err := os.Stat(store.objectPath(ref.Hash)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(mustObjectPath907(t, store, ref.Hash)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("object file still exists: %v", err)
 	}
 	if stats := store.Stats(); stats.Entries != 0 || stats.Bytes != 0 || stats.Expired == 0 {
@@ -278,7 +278,7 @@ func TestStoreEncryptedRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	raw, err := os.ReadFile(store.objectPath(ref.Hash))
+	raw, err := os.ReadFile(mustObjectPath907(t, store, ref.Hash))
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -360,7 +360,7 @@ func TestStoreRebuildsCorruptIndex(t *testing.T) {
 func TestStoreGCRemovesOrphans(t *testing.T) {
 	store := newTestStore(t, Config{})
 	ctx := context.Background()
-	orphan := store.objectPath(HashBytes([]byte("orphan")))
+	orphan := mustObjectPath907(t, store, HashBytes([]byte("orphan")))
 	if err := os.MkdirAll(filepath.Dir(orphan), 0o700); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -418,7 +418,7 @@ func TestStoreObjectBackendRestoresLocalObject(t *testing.T) {
 	if _, ok := backend.objects[ref.Hash]; !ok {
 		t.Fatal("object not mirrored to backend")
 	}
-	if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
+	if err := os.Remove(mustObjectPath907(t, store, ref.Hash)); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	got, err := store.Get(ctx, ref)
@@ -428,7 +428,7 @@ func TestStoreObjectBackendRestoresLocalObject(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Fatalf("Get fallback = %q", got)
 	}
-	if _, err := os.Stat(store.objectPath(ref.Hash)); err != nil {
+	if _, err := os.Stat(mustObjectPath907(t, store, ref.Hash)); err != nil {
 		t.Fatalf("local object not restored: %v", err)
 	}
 	if err := store.Delete(ctx, ref); err != nil {

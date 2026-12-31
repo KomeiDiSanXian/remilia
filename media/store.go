@@ -76,6 +76,9 @@ type FileStore struct {
 	bytes   int64
 	closed  bool
 
+	dirLockKey string
+	dirLock    *dirTempMutex
+
 	hits      atomic.Uint64
 	misses    atomic.Uint64
 	evictions atomic.Uint64
@@ -96,6 +99,9 @@ type FileStore struct {
 
 	// afterRekeyObject 仅测试使用：每个对象迁移完成（已解锁）后调用，用于确定性取消/重跑测试。
 	afterRekeyObject func()
+	// afterTempCreate 仅测试使用：对象/索引临时文件创建后、写入/rename 前调用，用于
+	// 确定性验证临时文件持有目录锁（#907）；nil 时无行为变化。
+	afterTempCreate func(kind, tmpPath string)
 }
 
 type indexFile struct {
@@ -131,14 +137,18 @@ func Open(cfg Config) (*FileStore, error) {
 	if now == nil {
 		now = time.Now
 	}
+	dirLockKey, dirLock := acquireDirTempLock(cfg.Dir)
 	s := &FileStore{
-		cfg:       cfg,
-		crypto:    crypto,
-		indexPath: filepath.Join(cfg.Dir, indexFileName),
-		now:       now,
-		entries:   make(map[string]Entry),
+		cfg:        cfg,
+		crypto:     crypto,
+		indexPath:  filepath.Join(cfg.Dir, indexFileName),
+		now:        now,
+		entries:    make(map[string]Entry),
+		dirLockKey: dirLockKey,
+		dirLock:    dirLock,
 	}
 	if err := s.loadIndex(); err != nil {
+		releaseDirTempLock(s.dirLockKey)
 		return nil, err
 	}
 	return s, nil
@@ -171,7 +181,10 @@ func (s *FileStore) Close() error {
 		return nil
 	}
 	s.closed = true
-	return s.persistLocked()
+	err := s.persistLocked()
+	releaseDirTempLock(s.dirLockKey)
+	s.dirLockKey = ""
+	return err
 }
 
 // Put 写入内容；相同 sha256 的字节只占用一个条目。
@@ -232,7 +245,9 @@ func (s *FileStore) Put(ctx context.Context, data []byte, meta Meta) (Ref, error
 	}
 	if s.cfg.ObjectStore != nil {
 		if err := s.cfg.ObjectStore.Put(ctx, ref, raw); err != nil {
-			_ = os.Remove(s.objectPath(hash))
+			if p, pathErr := s.objectPath(hash); pathErr == nil {
+				_ = os.Remove(p)
+			}
 			return Ref{}, fmt.Errorf("media: object store put: %w", err)
 		}
 	}
@@ -288,7 +303,11 @@ func (s *FileStore) Open(ctx context.Context, ref Ref) (io.ReadCloser, error) {
 		return nil, ErrNotFound
 	}
 	if !s.crypto.enabled() {
-		if f, openErr := os.Open(s.objectPath(normalized.Hash)); openErr == nil {
+		objPath, pathErr := s.objectPath(normalized.Hash)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		if f, openErr := os.Open(objPath); openErr == nil {
 			head := make([]byte, len(encryptMagic))
 			n, readErr := io.ReadFull(f, head)
 			readable := readErr == nil || errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)
@@ -368,7 +387,11 @@ func (s *FileStore) Delete(ctx context.Context, ref Ref) error {
 		return ErrNotFound
 	}
 	var errs []error
-	if err := os.Remove(s.objectPath(normalized.Hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	objPath, err := s.objectPath(normalized.Hash)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(objPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)
 	}
 	if s.cfg.ObjectStore != nil {
@@ -443,7 +466,9 @@ func (s *FileStore) GC(ctx context.Context, now time.Time) (GCResult, error) {
 		if s.expiredLocked(entry, now) {
 			s.bytes -= entry.Size
 			delete(s.entries, hash)
-			_ = os.Remove(s.objectPath(hash))
+			if p, pathErr := s.objectPath(hash); pathErr == nil {
+				_ = os.Remove(p)
+			}
 			if s.cfg.ObjectStore != nil {
 				_ = s.cfg.ObjectStore.Delete(ctx, s.entryRef(entry))
 			}
@@ -540,7 +565,11 @@ func (s *FileStore) readLocked(ctx context.Context, ref Ref) ([]byte, Entry, err
 		s.misses.Add(1)
 		return nil, Entry{}, ErrNotFound
 	}
-	raw, localErr := os.ReadFile(s.objectPath(hash))
+	objPath, pathErr := s.objectPath(hash)
+	if pathErr != nil {
+		return nil, Entry{}, pathErr
+	}
+	raw, localErr := os.ReadFile(objPath)
 	if localErr == nil {
 		plain, _, verifyErr := s.crypto.decodeAndVerify(raw, hash)
 		if verifyErr == nil {
@@ -615,7 +644,9 @@ func (s *FileStore) restoreUnavailableLocalLocked(ctx context.Context, normalize
 func (s *FileStore) healCorruptLocalLocked(ctx context.Context, normalized Ref, entry Entry, now time.Time, corruptErr error) ([]byte, Entry, error) {
 	hash := normalized.Hash
 	// 隔离（删除）损坏本地文件，防止继续被服务。
-	_ = os.Remove(s.objectPath(hash))
+	if p, pathErr := s.objectPath(hash); pathErr == nil {
+		_ = os.Remove(p)
+	}
 	if s.cfg.ObjectStore == nil {
 		s.removeEntryLocked(hash, false)
 		_ = s.persistLocked()
@@ -691,11 +722,14 @@ func (s *FileStore) entryRef(entry Entry) Ref {
 }
 
 // objectPath 返回内容的分片路径 <dir>/ab/cd/<hash>。
-func (s *FileStore) objectPath(hash string) string {
-	if len(hash) < shardLen*shardParts {
-		return filepath.Join(s.cfg.Dir, hash)
+//
+// 只接受规范的小写 64 位十六进制 sha256；带前缀、大写、空白、短 hash 或路径
+// 分隔符/traversal 的输入返回 ErrInvalidHash，绝不拼接越界路径（#907）。
+func (s *FileStore) objectPath(hash string) (string, error) {
+	if _, err := canonicalHash(hash); err != nil {
+		return "", err
 	}
-	return filepath.Join(s.cfg.Dir, hash[:shardLen], hash[shardLen:shardLen*shardParts], hash)
+	return filepath.Join(s.cfg.Dir, hash[:shardLen], hash[shardLen:shardLen*shardParts], hash), nil
 }
 
 // makeRoomLocked 在写入前按 LRU 腾出容量。
@@ -797,7 +831,9 @@ func (s *FileStore) removeLocalLocked(hash string, expired bool) {
 	if _, ok := s.removeEntryLocked(hash, expired); !ok {
 		return
 	}
-	_ = os.Remove(s.objectPath(hash))
+	if p, err := s.objectPath(hash); err == nil {
+		_ = os.Remove(p)
+	}
 }
 
 // removeLocked 删除条目及其本地/后端对象（写路径淘汰与显式清理使用）。
@@ -806,7 +842,9 @@ func (s *FileStore) removeLocked(hash string, expired bool) {
 	if !ok {
 		return
 	}
-	_ = os.Remove(s.objectPath(hash))
+	if p, err := s.objectPath(hash); err == nil {
+		_ = os.Remove(p)
+	}
 	if s.cfg.ObjectStore != nil {
 		_ = s.cfg.ObjectStore.Delete(context.Background(), s.entryRef(entry))
 	}
@@ -814,16 +852,24 @@ func (s *FileStore) removeLocked(hash string, expired bool) {
 
 // writeRawLocked 原子写入对象：临时文件 + fsync + rename，权限 0600。
 func (s *FileStore) writeRawLocked(hash string, raw []byte) error {
-	target := s.objectPath(hash)
+	target, err := s.objectPath(hash)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return fmt.Errorf("media: create shard dir: %w", err)
 	}
+	unlock := lockTempRead(s.dirLock)
+	defer unlock()
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return fmt.Errorf("media: create temp object: %w", err)
 	}
 	tmpName := tmp.Name()
+	if s.afterTempCreate != nil {
+		s.afterTempCreate("object", tmpName)
+	}
 	cleanup := func() {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
@@ -890,7 +936,13 @@ func (s *FileStore) loadIndex() error {
 		if entry.Hash == "" {
 			entry.Hash = hash
 		}
-		if _, statErr := os.Stat(s.objectPath(hash)); statErr != nil {
+		objPath, pathErr := s.objectPath(hash)
+		if pathErr != nil {
+			delete(idx.Entries, hash)
+			removed = true
+			continue
+		}
+		if _, statErr := os.Stat(objPath); statErr != nil {
 			// 配置镜像时保留缺失本地对象的条目，读取时可从镜像恢复（#906）；
 			// 纯本地缓存仍在打开时丢弃缺失文件条目。
 			if s.cfg.ObjectStore == nil {
@@ -1002,7 +1054,12 @@ func sniffFile(p string) (mime, name string) {
 }
 
 // gcOrphansLocked 删除分片目录下没有索引的 hash 文件和残留临时文件。
+//
+// 扫描/删除期间持有目录写锁，与 FileStore/UploadCache 的临时文件提交读锁互斥，
+// 不会删除正在 CreateTemp → rename 的 .tmp-*/.index-*/.uploads-* 文件（#907）。
 func (s *FileStore) gcOrphansLocked() int {
+	unlock := lockTempWrite(s.dirLock)
+	defer unlock()
 	removed := 0
 	_ = filepath.WalkDir(s.cfg.Dir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1067,11 +1124,16 @@ func (s *FileStore) persistLocked() error {
 	if err := os.MkdirAll(s.cfg.Dir, dirPerm); err != nil {
 		return err
 	}
+	unlock := lockTempRead(s.dirLock)
+	defer unlock()
 	tmp, err := os.CreateTemp(s.cfg.Dir, ".index-*")
 	if err != nil {
 		return fmt.Errorf("media: create index temp: %w", err)
 	}
 	tmpName := tmp.Name()
+	if s.afterTempCreate != nil {
+		s.afterTempCreate("index", tmpName)
+	}
 	cleanup := func() {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)

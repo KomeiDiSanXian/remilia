@@ -41,7 +41,8 @@ func Fetch(ctx context.Context, store Store, rawURL string, meta Meta) (Ref, err
 //
 // 所有 URL 下载入口共享 transport.HTTPMediaDownload 的加固策略；下载失败
 // 返回 typed error（transport.ErrMediaInvalid/ErrMediaDownload 以及
-// ErrTooLarge），且错误文本不包含原始 URL/查询串。
+// ErrTooLarge），URL 解析错误也只返回脱敏后的分类，且错误文本不包含原始
+// URL/查询串/userinfo。
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string, meta Meta) (Ref, error) {
 	if f == nil || f.Store == nil {
 		return Ref{}, errors.New("media: fetcher requires a store")
@@ -49,7 +50,9 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string, meta Meta) (Ref, err
 	trimmed := strings.TrimSpace(rawURL)
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return Ref{}, fmt.Errorf("media: parse url: %w", err)
+		// url.Error 会携带完整原始 URL（含查询串/userinfo）；解析失败只返回
+		// 固定分类，禁止在错误文本中回显原始 URL 或底层解析细节（#907）。
+		return Ref{}, fmt.Errorf("media: parse url: malformed URL: %w", transport.ErrMediaInvalid)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return Ref{}, fmt.Errorf("media: unsupported url scheme %q", parsed.Scheme)

@@ -585,7 +585,7 @@ func hashFromContentKey(key string) string {
 		return ""
 	}
 	hash := parts[2]
-	if _, err := NormalizeHash(hash); err != nil {
+	if normalized, err := NormalizeHash(hash); err != nil || normalized != hash {
 		return ""
 	}
 	if parts[0] != hash[:2] || parts[1] != hash[2:4] {
