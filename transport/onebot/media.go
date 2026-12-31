@@ -115,7 +115,7 @@ func (a *Adapter) downloadOneBotURL(ctx context.Context, req transport.MediaDown
 	if filename == "" {
 		filename = payload.Filename
 	}
-	return transport.NewMediaDownloadResult(payload.Data, mimeType, filename), nil
+	return transport.NewOwnedMediaDownloadResult(payload.Data, mimeType, filename), nil
 }
 
 func (a *Adapter) resolveAndDownloadOneBotMedia(ctx context.Context, req transport.MediaDownloadRequest, id string, limit int64, timeout time.Duration) (transport.MediaDownloadResult, error) {
@@ -157,7 +157,7 @@ func (a *Adapter) resolveAndDownloadOneBotMedia(ctx context.Context, req transpo
 				mimeType = http.DetectContentType(raw)
 			}
 			filename := firstNonEmpty(req.Filename, resolved.FileName)
-			return transport.NewMediaDownloadResult(raw, mimeType, filename), nil
+			return transport.NewOwnedMediaDownloadResult(raw, mimeType, filename), nil
 		}
 		// 返回了本地路径或空字段：不能静默读取本机文件或把路径当 URL。
 		lastErr = fmt.Errorf("%w: onebot %s returned no downloadable media url", transport.ErrMediaDownload, action)

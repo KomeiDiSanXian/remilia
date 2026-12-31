@@ -91,7 +91,7 @@ func (a *Adapter) DownloadInboundMedia(ctx context.Context, req transport.MediaD
 	if filename == "" {
 		filename = payload.Filename
 	}
-	return transport.NewMediaDownloadResult(payload.Data, mimeType, filename), nil
+	return transport.NewOwnedMediaDownloadResult(payload.Data, mimeType, filename), nil
 }
 
 func isHTTPMediaURL(raw string) bool {

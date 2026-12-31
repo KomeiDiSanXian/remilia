@@ -206,6 +206,12 @@ type MediaDownloader interface {
   `MaxBytes`/`Timeout` 上限与可选 `Headers`。调用方只能收紧上限，不能绕过适配器硬上限。
 - 结果字段：`Hash`（解密后内容 sha256 小写 hex）、`MIME`、`Filename`、`Size`，以及
   有界缓冲的 `Data` 或可选流式 `Open`；`Reader(ctx)` 统一读取并在用完后关闭。
+- 结果构造（#897）：`transport.NewOwnedMediaDownloadResult` 接受调用方转移所有权的
+  字节，不复制 `data`（`nil` 规范化为非 nil 空切片，hash/MIME/size 与既有语义一致）；
+  `transport.NewMediaDownloadResult` 保持防御性 `bytes.Clone` 不变。内置适配器均使用
+  ownership 构造函数传递新分配/解密缓冲；`media.InboundDownloader` 在 `Open == nil` 且
+  `Data != nil` 时直接复用 `result.Data`，不再经 `Reader`/`ReadAll` 复制第二份完整缓冲，
+  同时保留 `Open` 优先、`Data == nil` 报错及 size/hash/大小上限校验。
 - Typed error：`ErrNotSupported`（未声明能力/未实现路径）、`ErrMediaTooLarge`（超限）、
   `ErrMediaInvalid`（无效或过期媒体 ID/URL/4xx 拒绝）、`ErrMediaDecrypt`（解密失败）、
   `ErrMediaDownload`（网络、策略或截断响应）。错误文本不包含密钥、认证头、响应正文或原始 URL。
@@ -231,6 +237,13 @@ type MediaDownloader interface {
 `*http.Transport` 的 TLS 最低版本为 1.2（默认客户端校验证书）；按 `MaxBytes` 提前检查
 `Content-Length` 并有界读取；超时/取消/截断/5xx 分类为 typed error；错误文本不记录 URL、
 密钥或响应正文。
+
+> #897 起 `HTTPMediaDownload` 对未设置 `Transport` 或使用 `http.DefaultTransport` 的客户端
+> 复用包级一次性初始化的加固默认 Transport（TLS 最低 1.2，连接池跨下载复用），每次调用
+> 仍复制 `*http.Client` 并叠加自己的 `CheckRedirect`/跨主机头剥离策略，不修改调用方客户端；
+> 自定义 `*http.Transport` 仍逐次克隆以保证调用方配置不被修改且调用间隔离，不按任意
+> Transport 指针做全局缓存。内置适配器使用 ownership 构造函数返回结果，入站缓存快路径
+> 不再产生 `HTTPMediaDownload` 之后的第二份完整缓冲拷贝。
 
 ### 5.2 缓存集成与跨平台复用
 
