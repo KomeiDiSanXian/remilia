@@ -243,10 +243,10 @@ func TestAIMCPNotificationRefreshFiltersPermissionsAndAtomicFallback(t *testing.
 	if !ok || spec.Permission != "ai.tool.custom.echo" {
 		t.Fatalf("srv_echo tool = %+v (ok=%v), want permission override", spec, ok)
 	}
-	spec1, ok1 := toolByName(p.registry.List(), "srv_collide_x")
-	spec2, ok2 := toolByName(p.registry.List(), "srv_collide_x_2")
+	spec1, ok1 := toolByName(p.registry.List(), "srv_collide-z2fx")
+	spec2, ok2 := toolByName(p.registry.List(), "srv_collide-z3fx")
 	if !ok1 || !ok2 {
-		t.Fatalf("deterministic collision names missing: %+v", p.registry.List())
+		t.Fatalf("distinct escaped names missing: %+v", p.registry.List())
 	}
 	if spec1.Permission != "ai.tool.srv.collide/x" || spec2.Permission != "ai.tool.srv.collide?x" {
 		t.Fatalf("collision permissions = %q / %q", spec1.Permission, spec2.Permission)
@@ -273,7 +273,7 @@ func TestAIMCPNotificationRefreshFiltersPermissionsAndAtomicFallback(t *testing.
 	fake.setTools("echo", "collide/x", "fresh")
 	fake.triggerNotify <- struct{}{}
 	waitAIMCPCondition(t, "tools/list_changed refresh", func() bool {
-		return p.registry.Has("srv_fresh") && !p.registry.Has("srv_collide_x_2") && !p.registry.Has("srv_fresh2")
+		return p.registry.Has("srv_fresh") && !p.registry.Has("srv_collide-z3fx") && !p.registry.Has("srv_fresh2")
 	})
 	freshSpec, ok := toolByName(p.registry.List(), "srv_fresh")
 	if !ok || freshSpec.Permission != "ai.tool.srv.fresh" {
@@ -282,8 +282,8 @@ func TestAIMCPNotificationRefreshFiltersPermissionsAndAtomicFallback(t *testing.
 	if echoSpec, ok := toolByName(p.registry.List(), "srv_echo"); !ok || echoSpec.Permission != "ai.tool.custom.echo" {
 		t.Fatalf("refresh lost permission override: %+v", echoSpec)
 	}
-	if !p.registry.Has("srv_collide_x") {
-		t.Fatal("unchanged collision tool disappeared during refresh")
+	if !p.registry.Has("srv_collide-z2fx") {
+		t.Fatal("unchanged escaped tool disappeared during refresh")
 	}
 
 	// 刷新失败保留旧工具集合，不出现半更新。

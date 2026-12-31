@@ -714,7 +714,7 @@ plugins:
   #           deny_templates: []  # 模板拒绝列表（优先于 allow_templates）
   #           max_content_bytes: 65536 # resources/read 内容上限 (0, 1048576]
   #           max_lines: 2000 # resources/read 文本行数上限 [1, 10000]
-  #           expose: []      # opt-in 暴露为只读 AI 工具（权限默认 ai.tool.mcp.<server>.resource.<alias>）
+  #           expose: []      # opt-in 暴露为只读 AI 工具（权限默认 ai.tool.mcp%2E<server>.resource%2E<alias>；组件内 . 转义为 %2E）
   #             # - alias: guide        # 工具名 mcp.<server>.resource.<alias>；可用 tools.permissions 覆盖权限
   #             #   name: guide         # 或 uri: "docs://docs/guide"（二选一；name 取 resources/list 中的资源）
   #             #   description: "读取运维手册"

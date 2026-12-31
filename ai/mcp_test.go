@@ -266,7 +266,7 @@ func TestMCPConfigValidation(t *testing.T) {
 }
 
 func TestMCPToolName(t *testing.T) {
-	if got := MCPToolName("my server", "do/thing"); got != "my_server_do_thing" {
+	if got := MCPToolName("my server", "do/thing"); got != "my-z20server_do-z2fthing" {
 		t.Fatalf("MCPToolName = %q", got)
 	}
 	if got := ToolPermission("srv", "echo"); got != "ai.tool.srv.echo" {

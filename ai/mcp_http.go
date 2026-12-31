@@ -420,6 +420,8 @@ func (c *MCPClient) watchLoop(ctx context.Context, gen uint64) {
 	if !c.cfg.Reconnect.Enabled || !c.isRetryableError(ctx, err) {
 		return
 	}
+	// watch 流断开使当前会话失效，协调后续调用等待同一次重连。
+	c.markSessionExpired(gen)
 	// 触发重连；reinitializeForGen 成功后会重新启动新的 watch 并取消本 watch。
 	c.reconnectBackground(gen)
 }
@@ -526,6 +528,12 @@ type legacySSETransport struct {
 }
 
 func (t *legacySSETransport) Start(ctx context.Context, c *MCPClient) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	life := c.lifecycleContext()
 	streamCtx, cancel := context.WithCancel(life)
 	t.mu.Lock()

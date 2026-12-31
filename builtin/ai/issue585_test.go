@@ -466,7 +466,7 @@ func TestAIMCPResourceToolsPromptsExposurePermissionsPolicyAndAudit585(t *testin
 		t.Fatalf("guide tool spec = (%+v, %v), want permission override", guideSpec, ok)
 	}
 	fixedSpec, _ := toolByName(p.registry.List(), "mcp.srv.resource.fixed")
-	if fixedSpec.Permission != "ai.tool.mcp.srv.resource.fixed" {
+	if fixedSpec.Permission != "ai.tool.mcp%2Esrv.resource%2Efixed" {
 		t.Fatalf("fixed tool default permission = %q", fixedSpec.Permission)
 	}
 	if strings.Contains(guideSpec.Description, secret) || !strings.Contains(guideSpec.Description, "[REDACTED]") {
@@ -510,8 +510,8 @@ func TestAIMCPResourceToolsPromptsExposurePermissionsPolicyAndAudit585(t *testin
 
 	grantPermission(t, eng, em, "u", permissionUse)
 	grantPermission(t, eng, em, "u", "ai.tool.custom.guide")
-	grantPermission(t, eng, em, "u", "ai.tool.mcp.srv.resource.fixed")
-	grantPermission(t, eng, em, "u", "ai.tool.mcp.srv.resource.large")
+	grantPermission(t, eng, em, "u", "ai.tool.mcp%2Esrv.resource%2Efixed")
+	grantPermission(t, eng, em, "u", "ai.tool.mcp%2Esrv.resource%2Elarge")
 
 	// 工具通过统一权限/审计执行，输出脱敏。
 	recProvider := &recordingProvider{inner: coreai.NewEchoProvider()}
@@ -931,7 +931,7 @@ func TestAIMCPResourcePolicyHelpers585(t *testing.T) {
 	if got := resourceExposeToolName("srv", entry); got != "mcp.srv.resource.runbook" {
 		t.Fatalf("expose tool name = %q", got)
 	}
-	if got := coreai.ToolPermission("mcp.srv", "resource.runbook"); got != "ai.tool.mcp.srv.resource.runbook" {
+	if got := coreai.ToolPermission("mcp.srv", "resource.runbook"); got != "ai.tool.mcp%2Esrv.resource%2Erunbook" {
 		t.Fatalf("expose permission = %q", got)
 	}
 	if got := resourceExposeAlias(mcpResourceExposeConfig{URI: "docs://docs/guide?x=1"}); got != "guide" {

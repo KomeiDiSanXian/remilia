@@ -381,6 +381,7 @@ func TestMCPClientToolsPaginationDedupeAndLimits(t *testing.T) {
 func TestMCPClientSSEMixedResponsesAndNotifications(t *testing.T) {
 	var notifications atomic.Int32
 	var notificationParams atomic.Value
+	notified := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var req rpcRequest
@@ -415,6 +416,7 @@ func TestMCPClientSSEMixedResponsesAndNotifications(t *testing.T) {
 		if method == "notifications/tools/list_changed" {
 			notifications.Add(1)
 			notificationParams.Store(string(params))
+			notified <- struct{}{}
 		}
 	})
 	if _, err := client.Initialize(context.Background()); err != nil {
@@ -424,6 +426,7 @@ func TestMCPClientSSEMixedResponsesAndNotifications(t *testing.T) {
 	if err != nil || len(tools) != 1 || tools[0].Name != "sse_tool" {
 		t.Fatalf("Tools = (%+v, %v)", tools, err)
 	}
+	waitMCP(t, notified, "mixed SSE response notification")
 	if notifications.Load() != 1 {
 		t.Fatalf("notifications = %d, want 1", notifications.Load())
 	}

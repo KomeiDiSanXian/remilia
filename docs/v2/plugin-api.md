@@ -724,7 +724,9 @@ _ = pctx.AITools.Unregister("lookup")      // 幂等；不存在返回 nil
 - 合并优先级确定：内置/MCP/直接注册目录 > 插件工具目录 > 显式 opt-in 命令工具；同名冲突按该
   顺序稳定解析。`plugins.ai.tools.allowed` 对插件工具与命令工具同样生效（空白名单=全部），
   `plugins.ai.tools.permissions.<暴露名>` 覆盖权限串并同样在预检查/执行前校验；内置
-  `kb_search`（`ai.tool.kb.search`）与 MCP（`ai.tool.<server>.<tool>`）默认权限保持兼容。
+  `kb_search`（`ai.tool.kb.search`）与 MCP（`ai.tool.<server>.<tool>`）默认权限保持简单
+  名称兼容；MCP 权限/暴露名对点号、下划线与其它特殊字符使用可逆转义（见
+  `docs/04-operations/AI.md`），避免不同 server/tool 组合共享授权或工具身份。
 - 每次调用前检查工具权限（命令工具还先检查命令自身 `Permissions`），然后按
   `tools.timeout`/`Tool.Timeout`（`(0,5m]`，默认 30s）创建有界 context，获取
   `tools.max_concurrency`（默认 4，1..64）并发槽位，在独立 goroutine 中恢复 panic，并统一
