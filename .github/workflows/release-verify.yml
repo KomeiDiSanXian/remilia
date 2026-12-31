@@ -199,32 +199,59 @@ jobs:
             --require-services --label release-high-risk \
             --summary release-artifacts/high-risk-summary.json
 
-      - name: Release checklist - performance benchmark baseline
-        shell: bash
-        run: |
-          set -euo pipefail
-          go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./... | tee release-artifacts/benchmarks.txt
-          go run ./cmd/remilia-bench --suite smoke --out release-artifacts/load-smoke.json
-          node scripts/benchmark-summary.mjs --input release-artifacts/benchmarks.txt \
-            --out release-artifacts/benchmark-summary.json --require-nonempty \
-            --commit "$(git rev-parse HEAD)" --go-version "$(go env GOVERSION)" \
-            --benchtime 300ms --count 3 --label release
-
-      - name: Release checklist - benchmark regression comparison
+      - name: Release checklist - resolve paired benchmark baseline
+        id: benchmark_baseline
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
-          mkdir -p benchmark-baseline
+          commit=""
           run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly-tests.yml --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
           if [ -n "$run_id" ]; then
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name nightly-benchmark-baseline --dir benchmark-baseline || echo "::warning::nightly benchmark baseline unavailable"
-          else
-            echo "no successful nightly benchmark baseline; release comparison runs in first-baseline mode"
+            rm -rf benchmark-baseline-candidate
+            mkdir -p benchmark-baseline-candidate
+            if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name nightly-benchmark-baseline --dir benchmark-baseline-candidate >/dev/null 2>&1; then
+              candidate="$(node -e 'const fs=require("node:fs");const s=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(s?.metadata?.commit||"")' benchmark-baseline-candidate/benchmark-summary.json 2>/dev/null || true)"
+              if [ -n "$candidate" ] && git cat-file -e "$candidate^{commit}" 2>/dev/null; then
+                commit="$candidate"
+              fi
+            fi
+            rm -rf benchmark-baseline-candidate
           fi
+          if [ -z "$commit" ]; then
+            commit="$(git rev-parse HEAD^ 2>/dev/null || true)"
+            if [ -n "$commit" ]; then
+              echo "::warning::no fetchable nightly baseline commit; using HEAD^ $commit as paired baseline"
+            fi
+          fi
+          if [ -n "$commit" ]; then
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+            echo "release paired benchmark baseline commit: $commit"
+          else
+            echo "commit=" >> "$GITHUB_OUTPUT"
+            echo "::warning::no paired benchmark baseline commit available; release comparison will publish baseline only"
+          fi
+
+      - name: Release checklist - performance benchmark baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/benchmark-paired.mjs \
+            --out-dir release-artifacts \
+            --baseline-commit "${{ steps.benchmark_baseline.outputs.commit }}" \
+            --current-label release --benchtime 300ms --count 3 \
+            --order abba --warmup
+          test -s release-artifacts/benchmarks.txt
+          test -s release-artifacts/benchmark-summary.json
+          go run ./cmd/remilia-bench --suite smoke --out release-artifacts/load-smoke.json
+
+      - name: Release checklist - benchmark regression comparison
+        shell: bash
+        run: |
+          set -euo pipefail
           node scripts/benchmark-compare.mjs \
-            --baseline benchmark-baseline/benchmark-summary.json \
+            --baseline release-artifacts/baseline-benchmark-summary.json \
             --current release-artifacts/benchmark-summary.json \
             --out release-artifacts/benchmark-comparison.json \
             --markdown release-artifacts/benchmark-comparison.md \

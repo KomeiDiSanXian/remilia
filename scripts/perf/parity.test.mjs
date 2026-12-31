@@ -145,6 +145,8 @@ test('buildParityReport and markdown include metadata, relative medians and expl
   assert.equal(report.summary.pairedCount, 1)
   assert.equal(report.summary.naCount, 1)
   assert.equal(report.workloads[0].pairs[0].relativeMedian, 0.75)
+  assert.equal(report.workloads[0].pairs[0].reviewStatus, 'v2-faster')
+  assert.equal(report.flagged.length, 1)
   assert.equal(report.na[0].id, 'runtime-chat')
   assert.match(report.na[0].na, /v1 has no Runtime\/ChatRunner/)
   const markdown = renderParityMarkdown(report)
@@ -153,6 +155,50 @@ test('buildParityReport and markdown include metadata, relative medians and expl
   assert.match(markdown, /显式 N\/A/)
   assert.match(markdown, /runtime-chat/)
   assert.match(markdown, /removed=true/)
+  assert.match(markdown, /需人工复核的显著差异/)
+})
+
+test('parity report flags large relative deltas for human review without failing the run', () => {
+  const workload = WORKLOAD_MATRIX.find((item) => item.id === 'permission')
+  const results = [
+    {
+      workload,
+      v1: aggregateSideOutput(
+        benchOutput('v1/permission', [
+          'BenchmarkParityAuthorize/Grant/Exact-1 100 20 ns/op',
+          'BenchmarkParityAuthorize/Within-1 100 100 ns/op',
+        ]),
+      ),
+      v2: aggregateSideOutput(
+        benchOutput('v2/permission', [
+          'BenchmarkParityAuthorize/Grant/Exact-1 100 100 ns/op',
+          'BenchmarkParityAuthorize/Within-1 100 110 ns/op',
+        ]),
+      ),
+    },
+  ]
+  const report = buildParityReport({
+    generatedAt: '2026-12-31T00:00:00.000Z',
+    metadata: { cpu: 'Test CPU', benchtime: '100ms', count: 1 },
+    results,
+  })
+  assert.equal(report.summary.reviewThresholdPercent, 25)
+  assert.equal(report.summary.slowerCount, 1)
+  assert.equal(report.summary.fasterCount, 0)
+  assert.equal(report.summary.flaggedCount, 1)
+  assert.equal(report.flagged.length, 1)
+  assert.equal(report.flagged[0].workload, 'permission')
+  assert.equal(report.flagged[0].id, 'BenchmarkParityAuthorize/Grant/Exact')
+  assert.equal(report.flagged[0].reviewStatus, 'v2-slower')
+  assert.equal(report.flagged[0].relativeMedian, 5)
+  const pairs = new Map(report.workloads[0].pairs.map((pair) => [pair.id, pair]))
+  assert.equal(pairs.get('BenchmarkParityAuthorize/Grant/Exact').reviewStatus, 'v2-slower')
+  assert.equal(pairs.get('BenchmarkParityAuthorize/Within').reviewStatus, 'within-threshold')
+  const markdown = renderParityMarkdown(report)
+  assert.match(markdown, /需人工复核的显著差异/)
+  assert.match(markdown, /BenchmarkParityAuthorize\/Grant\/Exact/)
+  assert.match(markdown, /v2 慢于 v1/)
+  assert.match(markdown, /±25%/)
 })
 
 test('cleanupStaleRuns removes dead runs but preserves active parallel runs', () => {

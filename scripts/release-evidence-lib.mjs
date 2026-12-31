@@ -156,10 +156,9 @@ export const RELEASE_CHECKLIST = [
       'load-smoke.json',
     ],
     commands: [
-      "go test -run '^$' -bench . -benchmem -count=3 -benchtime=300ms -cpu=1 -p 1 -timeout 900s ./... | tee release-artifacts/benchmarks.txt",
+      'node scripts/benchmark-paired.mjs --out-dir release-artifacts --baseline-commit "${{ steps.benchmark_baseline.outputs.commit }}" --current-label release --benchtime 300ms --count 3 --order abba --warmup',
       'go run ./cmd/remilia-bench --suite smoke --out release-artifacts/load-smoke.json',
-      'node scripts/benchmark-summary.mjs --input release-artifacts/benchmarks.txt --out release-artifacts/benchmark-summary.json --require-nonempty --commit "$(git rev-parse HEAD)" --go-version "$(go env GOVERSION)" --benchtime 300ms --count 3 --label release',
-      'node scripts/benchmark-compare.mjs --baseline benchmark-baseline/benchmark-summary.json --current release-artifacts/benchmark-summary.json --out release-artifacts/benchmark-comparison.json --markdown release-artifacts/benchmark-comparison.md --tolerance-percent 10 --allow-missing-baseline',
+      'node scripts/benchmark-compare.mjs --baseline release-artifacts/baseline-benchmark-summary.json --current release-artifacts/benchmark-summary.json --out release-artifacts/benchmark-comparison.json --markdown release-artifacts/benchmark-comparison.md --tolerance-percent 10 --allow-missing-baseline',
     ],
   },
   {

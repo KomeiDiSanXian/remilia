@@ -67,14 +67,17 @@ GOOS/GOARCH、CPU 型号与线程数、hostname、OS、时间、benchtime/count�
 临时 worktree 是否已移除、运行前后仓库状态是否一致。每个配对基准给出
 v1/v2 的 count/min/median/max（ns/op、B/op、allocs/op，或 MB/s）、
 v2/v1 中位数与最小值相对比值；不对共享 runner 设置机器相关的绝对阈值，
-只记录相对趋势与方差供人工/Milestone/Release 审查。完整配对的 v1/v2 主
+只记录相对趋势与方差供人工/Milestone/Release 审查。相对中位数变化达到
+±25% 的配对项会列入 JSON 的 `flagged` 与 markdown 的“需人工复核的显著差异”
+（仅提示复核，不改变退出码）。完整配对的 v1/v2 主
 对比文档见 [`docs/05-performance/V1_V2_PARITY_2026-12.md`](../../docs/05-performance/V1_V2_PARITY_2026-12.md)。
 
 ## CI 集成
 
 - `.github/workflows/nightly-tests.yml` 的 `benchmark` job 在有
   `v1-archived` ref 时运行有界子集（`command,permission`，`100ms × 1`），
-  输出归档到 `nightly-artifacts/parity`；ref 不可用时显式写
+  输出归档到 `nightly-artifacts/parity`，其 `flagged` 摘要会写入
+  `nightly-summary.json` 与 step summary；ref 不可用时显式写
   `parity-status.txt` 跳过，不伪装为通过。
 - `.github/workflows/release-verify.yml` 的
   `Release checklist - v1/v2 parity smoke` 执行相同有界子集并归档到

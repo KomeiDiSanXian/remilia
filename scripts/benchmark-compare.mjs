@@ -35,6 +35,7 @@ if (has('help') || has('h')) {
       '  --out <comparison.json>        machine-readable comparison report',
       '  --markdown <comparison.md>     markdown summary for step summary',
       '  --tolerance-percent <n>        minimum relative delta before classification (default 10)',
+      'Environment mismatch (goVersion/goos/goarch/cpu) marks time metrics incomparable; allocation metrics remain comparable.',
       '  --fail-on-regression           exit 1 when significant regressions exist (default advisory)',
       '  --allow-missing-baseline       first-run behavior: mark all current series new and exit 0',
       '  --generated-at <iso>           deterministic timestamp for tests',

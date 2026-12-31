@@ -4,6 +4,10 @@ import { join } from 'node:path'
 
 import { parseBenchmarkOutput } from '../test-quality-lib.mjs'
 
+// Relative median delta (%) above which a paired workload is listed for
+// human review. This is advisory only, never a CI failure gate.
+export const PARITY_REVIEW_THRESHOLD_PERCENT = 25
+
 // v1 fixture files copied into the temporary detached worktree only.
 export const V1_FIXTURES = [
   'core/engine/parity_bench_test.go.txt',
@@ -204,10 +208,20 @@ function relative(base, current) {
   return current / base
 }
 
-function comparePair(id, v1Item, v2Item, note = '') {
+function comparePair(id, v1Item, v2Item, note = '', thresholdPercent = PARITY_REVIEW_THRESHOLD_PERCENT) {
   const metric = v1Item?.nsPerOp && v2Item?.nsPerOp ? 'nsPerOp' : 'mbPerSec'
   const baseStats = v1Item?.[metric] ?? null
   const currentStats = v2Item?.[metric] ?? null
+  const deltaPercent =
+    baseStats?.median && currentStats?.median
+      ? ((currentStats.median - baseStats.median) / baseStats.median) * 100
+      : null
+  let reviewStatus = 'not-applicable'
+  if (deltaPercent !== null && Number.isFinite(deltaPercent)) {
+    if (deltaPercent >= thresholdPercent) reviewStatus = 'v2-slower'
+    else if (deltaPercent <= -thresholdPercent) reviewStatus = 'v2-faster'
+    else reviewStatus = 'within-threshold'
+  }
   return {
     id,
     metric,
@@ -217,20 +231,27 @@ function comparePair(id, v1Item, v2Item, note = '') {
     v2: v2Item ?? null,
     relativeMedian: relative(baseStats?.median, currentStats?.median),
     relativeMin: relative(baseStats?.min, currentStats?.min),
-    deltaPercent:
-      baseStats?.median && currentStats?.median
-        ? ((currentStats.median - baseStats.median) / baseStats.median) * 100
-        : null,
+    deltaPercent,
+    reviewStatus,
     note,
   }
 }
 
-export function pairWorkloadBenchmarks(workload, v1Aggregate, v2Aggregate) {
+export function pairWorkloadBenchmarks(workload, v1Aggregate, v2Aggregate, options = {}) {
+  const thresholdPercent = Number.isFinite(Number(options.reviewThresholdPercent))
+    ? Number(options.reviewThresholdPercent)
+    : PARITY_REVIEW_THRESHOLD_PERCENT
   const v1Bench = v1Aggregate?.benchmarks ?? {}
   const v2Bench = v2Aggregate?.benchmarks ?? {}
   if (Array.isArray(workload.pairs)) {
     const rows = workload.pairs.map((pair) =>
-      comparePair(pair.id, v1Bench[pair.v1], v2Bench[pair.v2], `${pair.v1} ↔ ${pair.v2}`),
+      comparePair(
+        pair.id,
+        v1Bench[pair.v1],
+        v2Bench[pair.v2],
+        `${pair.v1} ↔ ${pair.v2}`,
+        thresholdPercent,
+      ),
     )
     return { pairs: rows, v1Only: [], v2Only: [] }
   }
@@ -238,13 +259,20 @@ export function pairWorkloadBenchmarks(workload, v1Aggregate, v2Aggregate) {
   const v2Names = Object.keys(v2Bench).sort()
   const v2Set = new Set(v2Names)
   const v1Set = new Set(v1Names)
-  const pairs = v1Names.filter((name) => v2Set.has(name)).map((name) => comparePair(name, v1Bench[name], v2Bench[name]))
+  const pairs = v1Names
+    .filter((name) => v2Set.has(name))
+    .map((name) => comparePair(name, v1Bench[name], v2Bench[name], '', thresholdPercent))
   const v1Only = v1Names.filter((name) => !v2Set.has(name)).map((name) => v1Bench[name])
   const v2Only = v2Names.filter((name) => !v1Set.has(name)).map((name) => v2Bench[name])
   return { pairs, v1Only, v2Only }
 }
 
-export function buildParityReport({ metadata, results, generatedAt = new Date().toISOString() } = {}) {
+export function buildParityReport({
+  metadata,
+  results,
+  generatedAt = new Date().toISOString(),
+  reviewThresholdPercent = PARITY_REVIEW_THRESHOLD_PERCENT,
+} = {}) {
   const workloads = []
   const na = []
   for (const result of results ?? []) {
@@ -272,7 +300,9 @@ export function buildParityReport({ metadata, results, generatedAt = new Date().
       workloads.push({ ...base, status: 'error', error: result.error })
       continue
     }
-    const paired = pairWorkloadBenchmarks(workload, result.v1, result.v2)
+    const paired = pairWorkloadBenchmarks(workload, result.v1, result.v2, {
+      reviewThresholdPercent,
+    })
     workloads.push({
       ...base,
       status: 'paired',
@@ -284,17 +314,39 @@ export function buildParityReport({ metadata, results, generatedAt = new Date().
       raw: result.raw ?? null,
     })
   }
+  const flagged = []
+  for (const workload of workloads) {
+    for (const pair of workload.pairs ?? []) {
+      if (pair.reviewStatus !== 'v2-slower' && pair.reviewStatus !== 'v2-faster') continue
+      flagged.push({
+        workload: workload.id,
+        area: workload.area,
+        id: pair.id,
+        metric: pair.metric,
+        v1Median: pair.v1?.[pair.metric]?.median ?? null,
+        v2Median: pair.v2?.[pair.metric]?.median ?? null,
+        relativeMedian: pair.relativeMedian,
+        deltaPercent: pair.deltaPercent,
+        reviewStatus: pair.reviewStatus,
+      })
+    }
+  }
   return {
     schemaVersion: 1,
     generatedAt,
     metadata: metadata ?? {},
     workloads,
     na,
+    flagged,
     summary: {
       workloadCount: workloads.length,
       pairedCount: workloads.filter((item) => item.status === 'paired').length,
       naCount: na.length,
       pairCount: workloads.reduce((total, item) => total + (item.pairs?.length ?? 0), 0),
+      reviewThresholdPercent,
+      flaggedCount: flagged.length,
+      slowerCount: flagged.filter((item) => item.reviewStatus === 'v2-slower').length,
+      fasterCount: flagged.filter((item) => item.reviewStatus === 'v2-faster').length,
     },
   }
 }
@@ -351,6 +403,26 @@ export function renderParityMarkdown(report) {
       )
     }
   }
+  const threshold = report.summary?.reviewThresholdPercent ?? PARITY_REVIEW_THRESHOLD_PERCENT
+  const flagged = report.flagged ?? []
+  lines.push(
+    '',
+    '## 需人工复核的显著差异',
+    '',
+    `> 相对中位数变化达到 ±${threshold}% 的配对项（仅提示复核，不作 CI 硬门禁）。`,
+    '',
+  )
+  if (flagged.length === 0) {
+    lines.push('- 无')
+  } else {
+    lines.push('| 领域 | 基准 | v2/v1 中位数 | 变化 | 判定 |', '|---|---|---:|---:|---|')
+    for (const item of flagged) {
+      const verdict = item.reviewStatus === 'v2-slower' ? 'v2 慢于 v1' : 'v2 快于 v1'
+      lines.push(
+        `| ${item.area} | ${item.id} | ${fmt(item.relativeMedian, 3)} | ${fmt(item.deltaPercent, 1)}% | ${verdict} |`,
+      )
+    }
+  }
   const errors = report.workloads.filter((item) => item.status === 'error')
   if (errors.length > 0) {
     lines.push('', '## 错误', '')
@@ -366,7 +438,8 @@ export function renderParityMarkdown(report) {
   }
   lines.push(
     '',
-    '> 该报告只记录相对中位数/最小值与元数据，不设机器相关的绝对 ns 阈值；共享 runner 的噪声由重复样本及人工/Milestone 审查判断。',
+    '> 该报告只记录相对中位数/最小值与元数据，不设机器相关的绝对 ns 阈值；共享 runner 的噪声由重复样本及人工/Milestone 审查判断。超过相对阈值 ±' +
+      `${threshold}% 的项仅作复核提示，不改变退出码。`,
     '',
   )
   return `${lines.join('\n')}\n`

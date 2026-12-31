@@ -45,6 +45,8 @@ export function buildNightlySummary({
   fuzzSummary = null,
   benchmarkSummary = null,
   benchmarkComparison = null,
+  pairedBenchmarkStatus = null,
+  parityReport = null,
   generatedAt = new Date().toISOString(),
 } = {}) {
   const jobSummary = normalizeJobStatuses(statuses)
@@ -84,14 +86,31 @@ export function buildNightlySummary({
         seriesCount: benchmarkSummary.seriesCount ?? null,
         metadata: benchmarkSummary.metadata ?? null,
         names: (benchmarkSummary.benchmarks ?? []).map((entry) => entry.name),
+        paired: pairedBenchmarkStatus ?? null,
         comparison: benchmarkComparison
           ? {
               policy: benchmarkComparison.policy ?? null,
               counts: benchmarkComparison.counts ?? null,
               noBaseline: Boolean(benchmarkComparison.noBaseline),
               warnings: benchmarkComparison.warnings ?? [],
+              metadata: benchmarkComparison.metadata ?? null,
             }
           : null,
+      }
+    : null
+  const parity = parityReport
+    ? {
+        metadata: parityReport.metadata ?? null,
+        summary: parityReport.summary ?? null,
+        flagged: (parityReport.flagged ?? []).map((item) => ({
+          workload: item.workload,
+          area: item.area,
+          id: item.id,
+          metric: item.metric,
+          relativeMedian: item.relativeMedian,
+          deltaPercent: item.deltaPercent,
+          reviewStatus: item.reviewStatus,
+        })),
       }
     : null
 
@@ -119,6 +138,7 @@ export function buildNightlySummary({
     coverage,
     fuzz,
     benchmarks,
+    parity,
     history: {
       artifactRetentionDays: NIGHTLY_ARTIFACT_RETENTION_DAYS,
       trendKey: date && commit ? `${date}-${commit.slice(0, 12)}` : date || commit,
@@ -161,10 +181,39 @@ export function renderNightlySummary(summary) {
   }
   if (summary.benchmarks) {
     lines.push(`- Benchmarks: ${summary.benchmarks.count} recorded.`)
+    const pairedRun = summary.benchmarks.paired
+    if (pairedRun) {
+      const base = pairedRun.baseline ?? {}
+      const cur = pairedRun.current ?? {}
+      const shortSha = (sha) => (sha ? String(sha).slice(0, 12) : 'n/a')
+      lines.push(
+        `- Benchmark protocol: order=${pairedRun.order ?? '?'}, warmup=${Boolean(pairedRun.warmup)}, baseline=${shortSha(pairedRun.baselineCommit ?? base.commit)} (passes=${base.completedPasses ?? '?'}/${base.expectedPasses ?? '?'}${base.error ? `, error=${base.error}` : ''}), current=${shortSha(pairedRun.currentCommit ?? cur.commit)} (passes=${cur.completedPasses ?? '?'}/${cur.expectedPasses ?? '?'}${cur.error ? `, error=${cur.error}` : ''}).`,
+      )
+    }
+    const compMeta = summary.benchmarks.comparison?.metadata
+    if (compMeta?.baseline?.cpu || compMeta?.current?.cpu) {
+      lines.push(
+        `- Benchmark environment: baseline CPU=${compMeta?.baseline?.cpu ?? '?'}; current CPU=${compMeta?.current?.cpu ?? '?'}`,
+      )
+    }
     if (summary.benchmarks.comparison?.counts) {
       const counts = summary.benchmarks.comparison.counts
       lines.push(
-        `- Benchmark comparison: regressions=${counts.regressions ?? 0}, improvements=${counts.improvements ?? 0}, noise=${counts.noise ?? 0}, new=${counts.new ?? 0}, removed=${counts.removed ?? 0}.`,
+        `- Benchmark comparison: regressions=${counts.regressions ?? 0}, improvements=${counts.improvements ?? 0}, noise=${counts.noise ?? 0}, incomparable=${counts.incomparable ?? 0}, new=${counts.new ?? 0}, removed=${counts.removed ?? 0}.`,
+      )
+    }
+    for (const warning of summary.benchmarks.comparison?.warnings ?? []) {
+      lines.push(`- Benchmark comparison warning: ${warning}`)
+    }
+  }
+  if (summary.parity) {
+    const paritySummary = summary.parity.summary ?? {}
+    lines.push(
+      `- Parity smoke: paired=${paritySummary.pairedCount ?? 0}, flagged=${paritySummary.flaggedCount ?? 0} (slower=${paritySummary.slowerCount ?? 0}, faster=${paritySummary.fasterCount ?? 0}, threshold=±${paritySummary.reviewThresholdPercent ?? 0}%).`,
+    )
+    for (const item of summary.parity.flagged ?? []) {
+      lines.push(
+        `  - ${item.reviewStatus}: ${item.workload}/${item.id} v2/v1=${item.relativeMedian ?? 'n/a'} (${item.deltaPercent ?? 'n/a'}%)`,
       )
     }
   }

@@ -2,7 +2,7 @@
 //   node --test scripts/benchmark-compare.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -17,16 +17,17 @@ import {
 
 const summaryScript = fileURLToPath(new URL('./benchmark-summary.mjs', import.meta.url))
 const compareScript = fileURLToPath(new URL('./benchmark-compare.mjs', import.meta.url))
+const pairedScript = fileURLToPath(new URL('./benchmark-paired.mjs', import.meta.url))
 
-function sampleOutput({ value = 1000, secondPackage = 2000, extra = '' } = {}) {
+function sampleOutput({ value = 1000, secondPackage = 2000, extra = '', cpu = 'Reference CPU' } = {}) {
   return [
     'goos: linux',
     'goarch: amd64',
     'pkg: github.com/KomeiDiSanXian/remilia/v2/state/filestore',
-    'cpu: Reference CPU',
+    `cpu: ${cpu}`,
     `BenchmarkParityStore/Put/10-1    100    ${value} ns/op    512 B/op    7 allocs/op`,
     'pkg: github.com/KomeiDiSanXian/remilia/v2/state/sqlitestore',
-    'cpu: Reference CPU',
+    `cpu: ${cpu}`,
     `BenchmarkParityStore/Put/10-1    100    ${secondPackage} ns/op    256 B/op    3 allocs/op`,
     extra,
   ]
@@ -203,6 +204,115 @@ test('comparison handles legacy schema, missing metadata warnings and tolerance 
   )
   const envReport = compareBenchmarkSummaries(current, changedEnv, { tolerancePercent: 10 })
   assert.match(envReport.warnings.join('\n'), /environment mismatch goos/)
+  assert.equal(envReport.counts.incomparable, 1)
+})
+
+test('comparison marks time metrics incomparable on environment mismatch while keeping allocation metrics comparable', () => {
+  const baseline = summarize(
+    [
+      'goos: linux',
+      'goarch: amd64',
+      'pkg: example/pkg-a',
+      'cpu: CPU-A',
+      'BenchmarkTimeOnly-1 100 1000 ns/op 100 B/op 2 allocs/op',
+      'BenchmarkMemoryRegression-1 100 1000 ns/op 100 B/op 2 allocs/op',
+      'BenchmarkExtraLatency-1 100 1000 ns/op 100 B/op 2 allocs/op 500 p99-batch-ns',
+    ].join('\n'),
+  )
+  const current = summarize(
+    [
+      'goos: linux',
+      'goarch: amd64',
+      'pkg: example/pkg-a',
+      'cpu: CPU-B',
+      'BenchmarkTimeOnly-1 100 1800 ns/op 100 B/op 2 allocs/op',
+      'BenchmarkMemoryRegression-1 100 1800 ns/op 250 B/op 2 allocs/op',
+      'BenchmarkExtraLatency-1 100 1000 ns/op 100 B/op 2 allocs/op 900 p99-batch-ns',
+    ].join('\n'),
+  )
+  const report = compareBenchmarkSummaries(baseline, current, { tolerancePercent: 10 })
+  const byKey = new Map(report.classifications.map((item) => [item.key, item]))
+  const timeOnly = byKey.get('example/pkg-a::BenchmarkTimeOnly-1')
+  assert.equal(timeOnly.status, 'incomparable')
+  const timeMetric = timeOnly.metrics.find((metric) => metric.metric === 'nsPerOp')
+  assert.equal(timeMetric.status, 'incomparable')
+  assert.equal(timeMetric.reason, 'environment mismatch')
+  assert.equal(timeOnly.metrics.find((metric) => metric.metric === 'bytesPerOp').status, 'unchanged')
+  const memory = byKey.get('example/pkg-a::BenchmarkMemoryRegression-1')
+  assert.equal(memory.status, 'regression')
+  assert.equal(memory.metrics.find((metric) => metric.metric === 'nsPerOp').status, 'incomparable')
+  assert.equal(memory.metrics.find((metric) => metric.metric === 'bytesPerOp').status, 'regression')
+  const latency = byKey.get('example/pkg-a::BenchmarkExtraLatency-1')
+  assert.equal(latency.status, 'incomparable')
+  assert.equal(latency.metrics.find((metric) => metric.metric === 'p99-batch-ns').status, 'incomparable')
+  assert.equal(report.counts.regressions, 1)
+  assert.equal(report.counts.incomparable, 2)
+  assert.equal(report.counts.improvements, 0)
+  assert.match(report.warnings.join('\n'), /environment mismatch cpu: baseline=CPU-A current=CPU-B/)
+  assert.match(report.warnings.join('\n'), /marked incomparable/)
+  assert.match(report.policy.environmentGuard, /incomparable/)
+  const markdown = renderComparisonMarkdown(report)
+  assert.match(markdown, /\| incomparable \| 2 \|/)
+  assert.match(markdown, /environment mismatch cpu/)
+  assert.match(markdown, /\| incomparable \| example\/pkg-a \| BenchmarkTimeOnly-1 \| nsPerOp \|/)
+})
+
+test('comparison reports paired protocol, sample ranges and raw regression evidence', () => {
+  const makeSummary = (values) =>
+    summarize(
+      [
+        'goos: linux',
+        'goarch: amd64',
+        'pkg: example/pkg-a',
+        'cpu: CPU',
+        ...values.map((value) => `BenchmarkReg-1 100 ${value} ns/op 100 B/op 2 allocs/op`),
+      ].join('\n'),
+    )
+  const baseline = makeSummary([1000, 1005, 995])
+  const current = makeSummary([1300, 1310, 1290])
+  baseline.paired = { order: 'abba', warmup: true, passes: 2 }
+  current.paired = { order: 'abba', warmup: true, passes: 2 }
+  const report = compareBenchmarkSummaries(baseline, current, { tolerancePercent: 10 })
+  const reg = report.classifications.find((item) => item.status === 'regression')
+  assert.ok(reg)
+  const metric = reg.metrics.find((entry) => entry.metric === 'nsPerOp')
+  assert.equal(metric.status, 'regression')
+  assert.equal(metric.baselineCount, 3)
+  assert.equal(metric.currentCount, 3)
+  assert.equal(metric.baselineMin, 995)
+  assert.equal(metric.baselineMax, 1005)
+  assert.equal(metric.currentMin, 1290)
+  assert.equal(metric.currentMax, 1310)
+  assert.equal(metric.rangesOverlap, false)
+  assert.equal(metric.baselineSpreadPercent, 1)
+  assert.deepEqual(metric.baselineSamples, [1000, 1005, 995])
+  assert.deepEqual(metric.currentSamples, [1300, 1310, 1290])
+  assert.equal(report.metadata.paired.baseline.order, 'abba')
+  assert.equal(report.metadata.paired.current.warmup, true)
+  const markdown = renderComparisonMarkdown(report)
+  assert.match(markdown, /Paired protocol: order=abba\/abba, warmup=true\/true, passes=2\/2/)
+  assert.match(markdown, /Raw samples for regression\/improvement evidence/)
+  assert.match(markdown, /1000, 1005, 995/)
+  assert.match(markdown, /1300, 1310, 1290/)
+  assert.match(markdown, /1000 \(995–1005, n=3\)/)
+  assert.match(markdown, /1300 \(1290–1310, n=3\)/)
+  assert.match(markdown, /\| no \|/)
+
+  const mismatched = makeSummary([1000, 1005, 995])
+  mismatched.paired = { order: 'ab', warmup: false, passes: 1 }
+  const mismatchReport = compareBenchmarkSummaries(baseline, mismatched, { tolerancePercent: 10 })
+  assert.match(
+    mismatchReport.warnings.join('\n'),
+    /paired benchmark order mismatch: baseline=abba current=ab/,
+  )
+  assert.match(
+    mismatchReport.warnings.join('\n'),
+    /paired benchmark warmup mismatch: baseline=true current=false/,
+  )
+  assert.match(
+    mismatchReport.warnings.join('\n'),
+    /paired benchmark passes mismatch: baseline=2 current=1/,
+  )
 })
 
 test('benchmark-summary and benchmark-compare CLIs handle metadata, missing/corrupt baseline and fail-on-regression', (t) => {
@@ -365,4 +475,256 @@ test('benchmark-summary and benchmark-compare CLIs handle metadata, missing/corr
   assert.notEqual(regressionError, null)
   assert.equal(regressionError.status, 1)
   assert.match(String(regressionError.stderr), /1 significant regression/)
+
+  // A different runner CPU must not fail --fail-on-regression: time metrics are incomparable.
+  const otherCpuInput = join(dir, 'other-cpu.txt')
+  const otherCpuSummary = join(dir, 'other-cpu-summary.json')
+  writeFileSync(
+    otherCpuInput,
+    `${sampleOutput({ value: 2000, secondPackage: 4000, cpu: 'Different CPU' })}\n`,
+    'utf8',
+  )
+  execFileSync(
+    process.execPath,
+    [
+      summaryScript,
+      '--input',
+      otherCpuInput,
+      '--out',
+      otherCpuSummary,
+      '--commit',
+      'deadbeef',
+      '--go-version',
+      'go1.27.5',
+      '--benchtime',
+      '300ms',
+      '--count',
+      '3',
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  execFileSync(
+    process.execPath,
+    [
+      compareScript,
+      '--baseline',
+      summary,
+      '--current',
+      otherCpuSummary,
+      '--out',
+      comparison,
+      '--tolerance-percent',
+      '10',
+      '--fail-on-regression',
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  const otherCpu = JSON.parse(readFileSync(comparison, 'utf8'))
+  assert.equal(otherCpu.counts.regressions, 0)
+  assert.equal(otherCpu.counts.incomparable, 2)
+  assert.match(otherCpu.warnings.join('\n'), /environment mismatch cpu/)
+})
+
+function pairedBenchmarkIntegrationAvailable() {
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' })
+    execFileSync('go', ['version'], { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('benchmark-paired runs baseline and current benchmarks sequentially on the same environment', (t) => {
+  if (!pairedBenchmarkIntegrationAvailable()) {
+    t.skip('requires git and Go')
+    return
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'remilia-bench-paired-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const repoDir = join(dir, 'repo')
+  const outDir = join(dir, 'out')
+  mkdirSync(repoDir, { recursive: true })
+  const gitRun = (args) =>
+    execFileSync('git', args, {
+      cwd: repoDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  gitRun(['init', '-q'])
+  gitRun(['config', 'user.email', 'paired@example.test'])
+  gitRun(['config', 'user.name', 'Paired Test'])
+  writeFileSync(
+    join(repoDir, 'go.mod'),
+    'module example.com/pairedtest\n\ngo 1.27\n',
+    'utf8',
+  )
+  writeFileSync(
+    join(repoDir, 'bench_test.go'),
+    [
+      'package pairedtest',
+      '',
+      'import "testing"',
+      '',
+      'func BenchmarkPaired(b *testing.B) {',
+      '\tfor i := 0; i < b.N; i++ {',
+      '\t}',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  gitRun(['add', '.'])
+  gitRun(['commit', '-q', '-m', 'baseline'])
+  const baselineCommit = gitRun(['rev-parse', 'HEAD'])
+  writeFileSync(
+    join(repoDir, 'bench_test.go'),
+    [
+      'package pairedtest',
+      '',
+      'import "testing"',
+      '',
+      '// New version marker.',
+      'func BenchmarkPaired(b *testing.B) {',
+      '\tfor i := 0; i < b.N; i++ {',
+      '\t}',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  gitRun(['add', '.'])
+  gitRun(['commit', '-q', '-m', 'current'])
+  const currentCommit = gitRun(['rev-parse', 'HEAD'])
+  const statusBefore = gitRun(['status', '--porcelain'])
+
+  const stdout = execFileSync(
+    process.execPath,
+    [
+      pairedScript,
+      '--repo',
+      repoDir,
+      '--out-dir',
+      outDir,
+      '--baseline-commit',
+      baselineCommit,
+      '--benchtime',
+      '1ms',
+      '--count',
+      '1',
+      '--current-label',
+      'nightly',
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  assert.match(stdout, /paired benchmark baseline: ran/)
+  assert.match(stdout, /paired benchmark current: ran/)
+  const baseline = JSON.parse(readFileSync(join(outDir, 'baseline-benchmark-summary.json'), 'utf8'))
+  const current = JSON.parse(readFileSync(join(outDir, 'benchmark-summary.json'), 'utf8'))
+  const status = JSON.parse(readFileSync(join(outDir, 'paired-benchmark-status.json'), 'utf8'))
+  assert.equal(baseline.metadata.commit, baselineCommit)
+  assert.equal(baseline.metadata.label, 'baseline')
+  assert.equal(current.metadata.commit, currentCommit)
+  assert.equal(current.metadata.label, 'nightly')
+  assert.equal(baseline.metadata.cpu, current.metadata.cpu)
+  assert.equal(baseline.seriesCount, 1)
+  assert.equal(current.seriesCount, 1)
+  assert.equal(status.baseline.ran, true)
+  assert.equal(status.current.ran, true)
+  assert.equal(status.order, 'ab')
+  assert.equal(status.warmup, false)
+  assert.equal(baseline.paired.passes, 1)
+  assert.equal(current.paired.passes, 1)
+  assert.ok(readFileSync(join(outDir, 'baseline-benchmarks.txt'), 'utf8').includes('BenchmarkPaired'))
+  assert.ok(readFileSync(join(outDir, 'benchmarks.txt'), 'utf8').includes('BenchmarkPaired'))
+  assert.equal(gitRun(['status', '--porcelain']), statusBefore)
+  const worktrees = gitRun(['worktree', 'list', '--porcelain'])
+  assert.equal((worktrees.match(/^worktree /gm) || []).length, 1)
+
+  // Optional ABBA + warmup mode combines two passes per side and records sequence.
+  const abbaOut = join(dir, 'out-abba')
+  execFileSync(
+    process.execPath,
+    [
+      pairedScript,
+      '--repo',
+      repoDir,
+      '--out-dir',
+      abbaOut,
+      '--baseline-commit',
+      baselineCommit,
+      '--order',
+      'abba',
+      '--warmup',
+      '--benchtime',
+      '1ms',
+      '--count',
+      '1',
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  const abbaBaseline = JSON.parse(readFileSync(join(abbaOut, 'baseline-benchmark-summary.json'), 'utf8'))
+  const abbaCurrent = JSON.parse(readFileSync(join(abbaOut, 'benchmark-summary.json'), 'utf8'))
+  const abbaStatus = JSON.parse(readFileSync(join(abbaOut, 'paired-benchmark-status.json'), 'utf8'))
+  assert.equal(abbaStatus.order, 'abba')
+  assert.deepEqual(abbaStatus.orderSequence, ['baseline', 'current', 'current', 'baseline'])
+  assert.equal(abbaStatus.warmup, true)
+  assert.equal(abbaStatus.baseline.expectedPasses, 2)
+  assert.equal(abbaStatus.baseline.completedPasses, 2)
+  assert.equal(abbaStatus.current.expectedPasses, 2)
+  assert.equal(abbaStatus.current.completedPasses, 2)
+  assert.equal(abbaStatus.baseline.warmup.ran, true)
+  assert.equal(abbaStatus.current.warmup.ran, true)
+  assert.equal(abbaStatus.baseline.runs.length, 2)
+  assert.equal(abbaStatus.current.runs.length, 2)
+  assert.equal(abbaBaseline.metadata.count, 2)
+  assert.equal(abbaCurrent.metadata.count, 2)
+  assert.equal(abbaBaseline.paired.passes, 2)
+  assert.equal(abbaCurrent.paired.passes, 2)
+  assert.equal(abbaBaseline.series[0].metrics.nsPerOp.count, 2)
+  assert.equal(abbaCurrent.series[0].metrics.nsPerOp.count, 2)
+  assert.ok(readFileSync(join(abbaOut, 'baseline-benchmarks-warmup.txt'), 'utf8').includes('BenchmarkPaired'))
+  assert.ok(readFileSync(join(abbaOut, 'benchmarks-warmup.txt'), 'utf8').includes('BenchmarkPaired'))
+  assert.equal(gitRun(['status', '--porcelain']), statusBefore)
+  const abbaWorktrees = gitRun(['worktree', 'list', '--porcelain'])
+  assert.equal((abbaWorktrees.match(/^worktree /gm) || []).length, 1)
+
+  const skippedOut = join(dir, 'out-skipped')
+  execFileSync(
+    process.execPath,
+    [
+      pairedScript,
+      '--repo',
+      repoDir,
+      '--out-dir',
+      skippedOut,
+      '--baseline-commit',
+      '',
+      '--benchtime',
+      '1ms',
+      '--count',
+      '1',
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  const skippedStatus = JSON.parse(readFileSync(join(skippedOut, 'paired-benchmark-status.json'), 'utf8'))
+  assert.equal(skippedStatus.baseline.ran, false)
+  assert.equal(skippedStatus.current.ran, true)
+  assert.match(
+    execFileSync(process.execPath, [pairedScript, '--help'], { encoding: 'utf8' }),
+    /--baseline-commit/,
+  )
+  let badOrder = null
+  try {
+    execFileSync(
+      process.execPath,
+      [pairedScript, '--out-dir', join(dir, 'bad'), '--order', 'abc'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+  } catch (error) {
+    badOrder = error
+  }
+  assert.notEqual(badOrder, null)
+  assert.equal(badOrder.status, 2)
+  assert.match(String(badOrder.stderr), /invalid --order/)
 })

@@ -112,22 +112,33 @@ REDIS_URL=redis://127.0.0.1:6379/0 go test -count=1 -race -run '^TestRedisStream
   性能结论按同机、同 Go 版本、同构建参数、同负载的多次运行分布（中位数/
   最小值/分配次数）与历史趋势比较。分配数（`-benchmem` 的 B/op、allocs/op）
   通常比单次 ns/op 稳定，是回归评审的重要参考。
-- **基线记录**：Release 前在 Release commit 上执行规范化基准
+- **基线记录**：Release 前通过 `scripts/benchmark-paired.mjs` 在同一 runner
+  上顺序执行旧版本 baseline commit 与 Release commit 的规范化基准
   （`-count=3 -benchtime=300ms -cpu=1 -p 1`），生成 schema 2
-  `benchmark-summary.json`（含 package、完整 benchmark 名、commit、Go/OS/arch/
-  CPU、benchtime/count、每 series count/min/median/max），并与最近成功
-  nightly 的 `nightly-benchmark-baseline` artifact（保留 90 天）通过
-  `scripts/benchmark-compare.mjs` 对比；结论写入 Release 验证证据（日期、
-  commit、硬件、Go 版本、命令与原始结果）。`docs/05-performance` 报告作为
-  人工分析归档，历史快照需明确标注 pre/post 版本，不得冒充当前 HEAD 结果。
+  `baseline-benchmark-summary.json` 与 `benchmark-summary.json`（含 package、
+  完整 benchmark 名、commit、Go/OS/arch/CPU、benchtime/count、每 series
+  count/min/median/max），再通过 `scripts/benchmark-compare.mjs` 做同环境对比；
+  结论写入 Release 验证证据（日期、commit、硬件、Go 版本、命令与原始结果）。
+  `docs/05-performance` 报告作为人工分析归档，历史快照需明确标注 pre/post 版本，
+  不得冒充当前 HEAD 结果。
 - **基准回归比较策略**：比较按 `package + fullName` 区分跨包重名 benchmark；
   支持旧 schema 1 摘要按唯一 benchmark 名回退匹配并给出 warning；
   tolerance 默认 10%，当 baseline/current 有多样本且 delta 落在 max(tolerance,
   baseline/current min-max 相对中位数散布) 内时归类为 `noise`；输出
-  `regression`/`improvement`/`noise`/`unchanged`/`new`/`removed`，并检查
-  GOOS/GOARCH/CPU 环境不一致 warning。默认 advisory 不因共享 runner 单次噪声
-  硬失败，可用 `--fail-on-regression` 显式启用；首次无基线用
-  `--allow-missing-baseline` 发布基线；缺失（非首次）/损坏基线明确报错。
+  `regression`/`improvement`/`noise`/`unchanged`/`incomparable`/`new`/`removed`。
+  检查 goVersion/GOOS/GOARCH/CPU 环境元数据；不一致时耗时类指标（ns/op、MB/s、
+  延迟 extras）标记为 `incomparable` 且不计入 regression/improvement，B/op、
+  allocs/op 等分配类指标仍可比较。nightly/release 通过 `scripts/benchmark-paired.mjs`
+  在同一 runner job 内顺序运行旧版本 baseline commit（最近成功 nightly baseline 的
+  commit，缺失时回退 `HEAD^`）与当前版本，确保比较双方处于同一硬件/环境；历史
+  baseline artifact 仅用于确定旧版本 commit，不再直接参与跨 runner 数值比较。
+  `benchmark-paired.mjs` 支持 `--order ab|ba|abba`（release 验证默认 ABBA，nightly 默认 AB
+  且可手动选择 ABBA）与 `--warmup`（每侧测量前跑一次 `-benchtime=1x` 预热），并将实际顺序、
+  每轮耗时与完成状态记录到 `paired-benchmark-status.json`；ABBA 模式合并每侧两轮样本以降低
+  顺序/热噪声偏差。比较报告额外记录 paired 协议、每指标样本数/min-max/相对散布/range overlap，
+  并为 regression/improvement 附带原始样本；nightly summary 同步展示 paired 协议与两侧 CPU 环境。
+  默认 advisory 不因共享 runner 单次噪声硬失败，可用 `--fail-on-regression` 显式启用；
+  首次无基线用 `--allow-missing-baseline` 发布基线；缺失（非首次）/损坏基线明确报错。
 - **Nightly 趋势与失败频率**：#405 的 nightly tests workflow（独立于快照
   构建）执行全量 race/shuffle 套件、故障/确定性重复测试、fuzz smoke、
   规范化 benchmark、回归比较与有界端到端负载 smoke，并上传保留 90 天的
@@ -137,8 +148,9 @@ REDIS_URL=redis://127.0.0.1:6379/0 go test -count=1 -race -run '^TestRedisStream
   失败频率与失败场景；nightly 失败不能以“单次波动”忽略，需定位是回归、
   环境问题还是测试不稳定，并按测试规范记录/修复。
 - **复现与更新基线**：在目标 commit 上运行规范化命令并生成
-  `benchmark-summary.json`（见上方命令）；在 Actions 中重跑 nightly benchmark
-  job 会下载同分支上一成功基线、生成 comparison 并自动上传新基线 artifact；
+  `benchmark-summary.json`（见上方命令）；在 Actions 中重跑 nightly/release benchmark
+  job 会在同一 runner 上重新运行旧版本 baseline commit 与当前版本（可按需启用 `--order abba --warmup`）、
+  生成同环境 comparison 并自动上传新 baseline artifact；
   本地可用 `node scripts/benchmark-compare.mjs --baseline <old.json> --current
   <new.json> --out comparison.json --markdown comparison.md` 复现同样分类。
 - **回归处理**：可疑基准回归先用 `-count=5`/`-benchtime=500ms` 在同机复测
