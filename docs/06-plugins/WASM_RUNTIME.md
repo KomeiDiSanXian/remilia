@@ -333,7 +333,8 @@ YAML 声明规则。配置在 Setup 时做 JSON 快照，guest 只能读取不�
   嵌入 IPv4 的 IPv6 形式（NAT64 `64:ff9b::/96` 与 local-use `64:ff9b:1::/48`、6to4
   `2002::/16`、Teredo `2001::/32`、IPv4-translated）会提取其 IPv4 目标并复用同一
   私网/元数据策略：公共嵌入目标仍可访问，私有/元数据嵌入目标按上述策略拒绝，显式
-  `allow_private_networks: true` 也不会放行元数据目标。
+  `allow_private_networks: true` 也不会放行元数据目标。local-use NAT64 默认按 RFC 6052
+  `/48` 布局提取，并兼容低 32 位嵌入形式（两种布局的嵌入目标都受同一策略约束）。
   解析在受控拨号器内完成：多条记录必须全部通过，任一非公网/元数据记录即整体拒绝；校验
   通过后使用字面量 IP（而非原始主机名）拨号以固定目标，防止验证与连接之间的 DNS
   rebinding；每次新建连接重新解析校验，连接池仅复用已校验连接。显式设置
@@ -455,7 +456,10 @@ case errors.Is(err, wasm.ErrHostTimeout):      // HTTP 超时
   （labels `category`,`capability`）；无 Metrics 的嵌入模式仍保留 `Stats()`。
 - 能力拒绝、HTTP 策略拒绝、超时、trap、限制超限均写日志并更新计数；HTTP 拒绝还会
   写 `wasm.host.denied` 审计；secret 在日志、错误、审计、guest 结果、`HostCallObserver`
-  的请求/响应/错误以及 harness RunResult/CLI JSON 中统一脱敏（含 JSON 转义形态，#915）。
+  的请求/响应/错误以及 harness RunResult/CLI JSON 中统一脱敏（含 JSON 与 URL 转义形态，
+  覆盖 effect 全部字符串字段/嵌套 segment/button/embed/forward/card/ARK/template/extra
+  与审计 account；配置/产物 reload 会累积保留旧+新 secret 模式以脱敏保留状态和旧观察，
+  CLI `run_error` 文本同样脱敏，#915）。
 
 ---
 
@@ -664,7 +668,8 @@ void host_log(int32_t level, int32_t ptr, int32_t len);
 外部插件作者可使用 `remilia plugin new/dev/test/inspect`、`plugin/wasm/sdk`（纯 Go guest SDK 模块
 构建器）与 `plugin/wasm/harness`（确定性本地 harness/fixture 测试）；`wasm.Options.HostCallObserver`
 提供每次 guest→宿主函数调用的观察记录（函数、能力、脱敏后的请求/响应 JSON、状态码/错误），供 harness 与
-测试断言使用；请求/响应/错误与 harness RunResult 不会包含已配置 secret（#915）。详见
+测试断言使用；请求/响应/错误与 harness RunResult（含全部 effect 字段、审计与 CLI JSON）
+不会包含当前或 reload 前已配置的 secret（#915）。详见
 [WASM 插件开发指南](wasm-plugin-development.md) 的 #425 章节。
 
 `plugin/wasm` 测试在 `fixture_test.go` 中手工拼装最小 WASM 模块（LEB128 +
@@ -688,7 +693,7 @@ section + 能力宿主调用/请求日志模式），不依赖 TinyGo/wat2wasm/�
 | `TestNodeAndClusterScopeEventDispatch` / `TestAccountScopeEngineBridgePreservesFixtureBehavior` | node/cluster 显式路由、Disable/Enable/Stop、#186 兼容 |
 | `TestWasmMetricsRegisteredInHostExtensions` | 指标注册与 Collect 样本 |
 | `TestWasmTrustPolicyCheckedBeforeInstantiation` / `TestWasmModuleSizeAndPathLimits` / `FuzzWASMProtocolJSON` / `FuzzParseEventKindsList` | 信任、模块限制、协议/fixture fuzz |
-| `TestHostCallObserverRedactsConfigAndPayloadSecrets915` / `TestHostCallObserverRedactsErrorSecrets915` / `TestHarnessRunResultRedactsSecrets915` / `TestHarnessSecretRotationUpdatesRedaction915` | observer/harness/配置快照 secret 脱敏与轮换 |
+| `TestHostCallObserverRedactsConfigAndPayloadSecrets915` / `TestHostCallObserverRedactsErrorSecrets915` / `TestHarnessRunResultRedactsSecrets915` / `TestHarnessRunResultRedactsAllEffectStringFields915` / `TestHarnessSecretRotationAccumulatesRedactionAcrossReloads915` / `TestPluginDevJSONRedactsEffectSecrets915` | observer/harness/配置快照/全部 effect 字段/CLI JSON secret 脱敏与累积轮换 |
 | `TestHTTPSSRFEmbeddedIPv6PolicyMatrix915` / `TestHTTPAllowlistBracketedIPv6Forms915` / `TestHTTPSSRFEmbeddedIPv6AndBracketedAllowlistEndToEnd915` | NAT64/6to4/Teredo/mapped SSRF 策略与 bracketed IPv6 allowlist |
 | `TestHostStateListEnforcesCumulativeResponseLimit915` / `TestHostSchedulerTimerCapEnforced915` | state 累计响应字节上限与每插件定时器上限 |
 

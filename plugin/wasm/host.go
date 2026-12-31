@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -563,6 +564,12 @@ func buildSecretRedactionPatterns(secrets []string) []string {
 	}
 	for _, secret := range secrets {
 		add(secret)
+		if escaped := url.PathEscape(secret); escaped != secret {
+			add(escaped)
+		}
+		if escaped := url.QueryEscape(secret); escaped != secret {
+			add(escaped)
+		}
 		current := secret
 		for range 3 {
 			encoded, err := jsonx.Marshal(current)

@@ -553,26 +553,32 @@ func (s *Session) process(ctx context.Context, ev event.Event, proactive bool) (
 	}
 	s.redactRunResultLocked(&res)
 	if err != nil {
-		return res, err
+		return res, s.redactSessionErrorLocked(err)
 	}
 	return res, nil
 }
 
-// redactRunResultLocked 对 RunResult 的观察/状态/错误输出应用当前会话 secret
-// 脱敏，确保 harness 结果与 CLI JSON 不包含配置/HTTP secret（#915）。
-// 调用方必须持有 s.mu。
+// redactRunResultLocked 对 RunResult 的观察/状态/错误/效果输出应用会话累积
+// secret 脱敏，确保 harness 结果与 CLI JSON 不包含当前或历史配置/HTTP secret
+// （#915）。调用方必须持有 s.mu。
 func (s *Session) redactRunResultLocked(res *RunResult) {
 	if res == nil || len(s.secretPatterns) == 0 {
 		return
 	}
 	for i := range res.HostCalls {
 		call := &res.HostCalls[i]
+		call.Function = redactHarnessText(call.Function, s.secretPatterns)
+		call.Capability = plugin.Capability(redactHarnessText(string(call.Capability), s.secretPatterns))
 		call.Request = redactHarnessText(call.Request, s.secretPatterns)
 		call.Response = redactHarnessText(call.Response, s.secretPatterns)
+		call.ErrorCode = wasm.HostErrorCode(redactHarnessText(string(call.ErrorCode), s.secretPatterns))
 		call.Error = redactHarnessText(call.Error, s.secretPatterns)
 	}
 	for i := range res.CapabilityDenials {
-		res.CapabilityDenials[i].Message = redactHarnessText(res.CapabilityDenials[i].Message, s.secretPatterns)
+		denial := &res.CapabilityDenials[i]
+		denial.Capability = redactHarnessText(denial.Capability, s.secretPatterns)
+		denial.Function = redactHarnessText(denial.Function, s.secretPatterns)
+		denial.Message = redactHarnessText(denial.Message, s.secretPatterns)
 	}
 	for i := range res.Audits {
 		rec := &res.Audits[i]
@@ -580,6 +586,7 @@ func (s *Session) redactRunResultLocked(res *RunResult) {
 		rec.Content = redactHarnessText(rec.Content, s.secretPatterns)
 		rec.UserID = redactHarnessText(rec.UserID, s.secretPatterns)
 		rec.ChatID = redactHarnessText(rec.ChatID, s.secretPatterns)
+		rec.Account = redactHarnessText(rec.Account, s.secretPatterns)
 		if rec.Meta != nil {
 			rec.Meta = redactHarnessValue(rec.Meta, s.secretPatterns).(map[string]any)
 		}
@@ -589,43 +596,32 @@ func (s *Session) redactRunResultLocked(res *RunResult) {
 		res.State[i].Key = redactHarnessText(res.State[i].Key, s.secretPatterns)
 		res.State[i].Value = redactHarnessText(res.State[i].Value, s.secretPatterns)
 	}
-	// guest 效果文本同样不得成为 secret 泄露通道。
 	for i := range res.Effects {
-		eff := &res.Effects[i]
-		eff.Target = redactHarnessText(eff.Target, s.secretPatterns)
-		eff.Message.Markdown = redactHarnessText(eff.Message.Markdown, s.secretPatterns)
-		for j := range eff.Message.Segments {
-			eff.Message.Segments[j].Text = redactHarnessText(eff.Message.Segments[j].Text, s.secretPatterns)
-			eff.Message.Segments[j].URL = redactHarnessText(eff.Message.Segments[j].URL, s.secretPatterns)
-			eff.Message.Segments[j].Name = redactHarnessText(eff.Message.Segments[j].Name, s.secretPatterns)
-		}
-		for j := range eff.Message.SuggestPrompts {
-			eff.Message.SuggestPrompts[j] = redactHarnessText(eff.Message.SuggestPrompts[j], s.secretPatterns)
-		}
+		redactHarnessEffect(&res.Effects[i], s.secretPatterns)
 	}
 	res.Error = redactHarnessText(res.Error, s.secretPatterns)
 }
 
-func redactHarnessValue(value any, patterns []string) any {
-	switch typed := value.(type) {
-	case string:
-		return redactHarnessText(typed, patterns)
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for key, item := range typed {
-			out[redactHarnessText(key, patterns)] = redactHarnessValue(item, patterns)
-		}
-		return out
-	case []any:
-		out := make([]any, len(typed))
-		for i, item := range typed {
-			out[i] = redactHarnessValue(item, patterns)
-		}
-		return out
-	default:
-		return value
+// redactSessionErrorLocked 脱敏 harness 返回的错误文本，同时保留原错误链以便
+// errors.Is/errors.As 分类；防止 CLI 非 JSON/JSON 的 run_error 泄露 secret（#915）。
+func (s *Session) redactSessionErrorLocked(err error) error {
+	if err == nil || len(s.secretPatterns) == 0 {
+		return err
 	}
+	message := redactHarnessText(err.Error(), s.secretPatterns)
+	if message == err.Error() {
+		return err
+	}
+	return &redactedHarnessError{err: err, message: message}
 }
+
+type redactedHarnessError struct {
+	err     error
+	message string
+}
+
+func (e *redactedHarnessError) Error() string { return e.message }
+func (e *redactedHarnessError) Unwrap() error { return e.err }
 
 func denialsFromCalls(calls []wasm.HostCall) []Denial {
 	out := make([]Denial, 0)
@@ -663,7 +659,8 @@ func (s *Session) ReloadConfig(ctx context.Context, raw map[string]any) error {
 	old := s.plugin
 	s.plugin = candidate
 	s.config = validated
-	s.secretPatterns = harnessSecretPatterns(s.opts.HTTPPolicy.Secrets, s.schema, validated)
+	reloadedPatterns := harnessSecretPatterns(s.opts.HTTPPolicy.Secrets, s.schema, validated)
+	s.secretPatterns = mergeHarnessSecretPatterns(s.secretPatterns, reloadedPatterns)
 	if old != nil {
 		_ = old.Close()
 	}
@@ -700,7 +697,8 @@ func (s *Session) ReloadArtifact(ctx context.Context, artifactPath string, manif
 	s.artifact = artifactPath
 	s.manifest = cloneManifest(manifest)
 	s.config = validated
-	s.secretPatterns = harnessSecretPatterns(s.opts.HTTPPolicy.Secrets, s.schema, validated)
+	reloadedPatterns := harnessSecretPatterns(s.opts.HTTPPolicy.Secrets, s.schema, validated)
+	s.secretPatterns = mergeHarnessSecretPatterns(s.secretPatterns, reloadedPatterns)
 	if old != nil {
 		_ = old.Close()
 	}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -34,14 +35,17 @@ func (s *fixedListStore915) List(_ context.Context, _ string, _ string, limit in
 func TestHostStateListEnforcesCumulativeResponseLimit915(t *testing.T) {
 	ctx := context.Background()
 	path := writeFixture(t, fixtureOptions{})
-	value := bytes.Repeat([]byte("x"), 4096)
+	// 1000 条共享同一 64KiB value：如果先复制全部 item.Value 再检查上限，
+	// 仅 string 复制就会产生约 64MiB 累计分配（再加 JSON 序列化）。
+	value := bytes.Repeat([]byte("x"), 64<<10)
 	items := make([]state.KV, 1000)
 	for i := range items {
 		items[i] = state.KV{Key: fmt.Sprintf("k%04d", i), Value: value}
 	}
 	store := &fixedListStore915{Store: state.NewMemory(), items: items}
 
-	// 直接调用 handleState：超限必须在构造/序列化完整响应前返回 typed limit。
+	// 直接调用 handleState：超限必须在构造/序列化完整响应前返回 typed limit，
+	// 且累计分配显著低于完整 materialize 的量级（确定性 TotalAlloc 断言）。
 	p, err := New(ctx, path, manifestWithCapabilities("state-list-limit-915", plugin.ScopeNode, plugin.CapabilityState), Options{
 		State:           store,
 		ResponseSizeMax: 512,
@@ -50,9 +54,20 @@ func TestHostStateListEnforcesCumulativeResponseLimit915(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	_, herr := p.handleState(ctx, []byte(`{"op":"list","namespace":"demo","limit":1000}`))
+	runtime.ReadMemStats(&after)
 	if herr == nil || herr.Code != HostErrLimitExceeded || !errors.Is(herr, ErrLimitExceeded) {
 		t.Fatalf("handleState list error = %+v, want limit_exceeded", herr)
+	}
+	if after.TotalAlloc < before.TotalAlloc {
+		t.Fatalf("TotalAlloc moved backwards: %d -> %d", before.TotalAlloc, after.TotalAlloc)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	const maxBoundedAlloc = 8 << 20
+	if allocated > maxBoundedAlloc {
+		t.Fatalf("handleState list allocated %d bytes before typed limit; want < %d bytes (pre-materialization rejection)", allocated, maxBoundedAlloc)
 	}
 	if store.listCalls != 1 || store.limitSeen != 1000 {
 		t.Fatalf("store List calls=%d limit=%d, want 1/1000", store.listCalls, store.limitSeen)
