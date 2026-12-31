@@ -69,6 +69,11 @@ func (a *Adapter) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if ev.SN > 0 {
+		// #901：webhook 与 WS 共用同一 SN 待确认状态，乱序 Ack/CommitCursor
+		// 不能跳过未确认的早期事件。
+		_ = a.registerSN(ev.SN)
+	}
 	select {
 	case a.events <- d:
 		w.WriteHeader(http.StatusOK)

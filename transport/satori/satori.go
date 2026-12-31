@@ -85,7 +85,16 @@ type Adapter struct {
 	closed       bool
 	reconnecting bool
 	lastSN       int64
+	// #901：pending 是 lastSN 之后已收到但尚未确认的 SN（升序）；只有连续
+	// 已 Ack/CommitCursor 的前缀才推进 lastSN，Nack/失败 SN 保留 gap 等待重连重放。
+	pending    []int64
+	pendingSet map[int64]bool
+	acked      map[int64]bool
 }
+
+// maxSatoriPendingSNs 限制已收到但尚未 durable 提交的 SN 数，避免持续失败时
+// pending 无界增长；达到上限后读循环断开连接，重连从 lastSN 重放（#901）。
+const maxSatoriPendingSNs = 4096
 
 // New 校验配置并创建适配器。
 func New(cfg Config) (*Adapter, error) {
@@ -253,6 +262,10 @@ func (a *Adapter) readLoop(conn *websocket.Conn) {
 				// #899：SN 类型损坏的事件不能按伪造的 SN=0 成功投递。
 				continue
 			}
+			if ev.SN > 0 && !a.registerSN(ev.SN) {
+				// pending 达到上限：断开当前连接，重连后从 lastSN 重放 gap。
+				return
+			}
 			receipt := satoriReceipt(ev.SN, frame.Body)
 			d := transport.Delivery{
 				Receipt: transport.Receipt(receipt),
@@ -332,44 +345,140 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	}
 }
 
-// Ack 在 spool 持久化后推进 SN。
+// Ack 在 spool 持久化后确认 SN，只推进连续已确认前缀的 lastSN（#901）。
 func (a *Adapter) Ack(_ context.Context, receipt transport.Receipt) error {
-	s := string(receipt)
-	if !strings.HasPrefix(s, "satori:") || strings.HasPrefix(s, "satori:hash:") {
-		return nil
+	if sn, ok := parseSatoriSN(string(receipt)); ok {
+		a.commitSN(sn)
 	}
-	sn, err := strconv.ParseInt(strings.TrimPrefix(s, "satori:"), 10, 64)
-	if err != nil {
-		return nil
-	}
-	a.mu.Lock()
-	if sn > a.lastSN {
-		a.lastSN = sn
-	}
-	a.mu.Unlock()
 	return nil
 }
 
-// CommitCursor 在 spool 持久化后推进 SN。
+// CommitCursor 在 spool 持久化后确认 SN；不能越过更早的未确认 gap（#901）。
 func (a *Adapter) CommitCursor(_ context.Context, cursor transport.Cursor) error {
-	s := string(cursor)
-	if !strings.HasPrefix(s, "satori:") {
-		return nil
+	if sn, ok := parseSatoriSN(string(cursor)); ok {
+		a.commitSN(sn)
 	}
-	sn, err := strconv.ParseInt(strings.TrimPrefix(s, "satori:"), 10, 64)
-	if err != nil {
-		return nil
-	}
-	a.mu.Lock()
-	if sn > a.lastSN {
-		a.lastSN = sn
-	}
-	a.mu.Unlock()
 	return nil
 }
 
-// Nack 是 no-op。
-func (a *Adapter) Nack(context.Context, transport.Receipt, error) error { return nil }
+// Nack 保留失败 SN 的 gap，不推进 lastSN；WS 模式下断开当前连接，让重连
+// 从最后连续已确认的 SN 重放失败事件（#901）。
+func (a *Adapter) Nack(_ context.Context, receipt transport.Receipt, _ error) error {
+	sn, ok := parseSatoriSN(string(receipt))
+	if !ok {
+		return nil
+	}
+	a.nackSN(sn)
+	return nil
+}
+
+func parseSatoriSN(s string) (int64, bool) {
+	if !strings.HasPrefix(s, "satori:") || strings.HasPrefix(s, "satori:hash:") {
+		return 0, false
+	}
+	sn, err := strconv.ParseInt(strings.TrimPrefix(s, "satori:"), 10, 64)
+	if err != nil || sn <= 0 {
+		return 0, false
+	}
+	return sn, true
+}
+
+// registerSN 登记已收到但尚未 durable 确认的 SN（#901）。
+// 返回 false 表示 pending 达到上限，调用方应断开连接触发重放。
+func (a *Adapter) registerSN(sn int64) bool {
+	if sn <= 0 {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if sn <= a.lastSN {
+		return true
+	}
+	return a.addPendingSNLocked(sn)
+}
+
+func (a *Adapter) addPendingSNLocked(sn int64) bool {
+	if a.pendingSet == nil {
+		a.pendingSet = make(map[int64]bool)
+		a.acked = make(map[int64]bool)
+	}
+	if a.pendingSet[sn] {
+		return true
+	}
+	if len(a.pending) >= maxSatoriPendingSNs {
+		return false
+	}
+	i := len(a.pending)
+	for i > 0 && a.pending[i-1] > sn {
+		i--
+	}
+	a.pending = append(a.pending, 0)
+	copy(a.pending[i+1:], a.pending[i:])
+	a.pending[i] = sn
+	a.pendingSet[sn] = true
+	return true
+}
+
+// commitSN 标记 SN 已 durable，并只推进连续已确认前缀的 lastSN（#901）。
+func (a *Adapter) commitSN(sn int64) {
+	if sn <= 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if sn <= a.lastSN {
+		return
+	}
+	if len(a.pending) == 0 {
+		a.lastSN = sn
+		return
+	}
+	if sn < a.pending[0] {
+		// 未触及最早未确认事件，推进基线不会跳过它。
+		a.lastSN = sn
+		return
+	}
+	if !a.pendingSet[sn] {
+		return
+	}
+	a.acked[sn] = true
+	for len(a.pending) > 0 && a.acked[a.pending[0]] {
+		next := a.pending[0]
+		delete(a.acked, next)
+		delete(a.pendingSet, next)
+		a.pending = a.pending[1:]
+		a.lastSN = next
+	}
+	if len(a.pending) == 0 {
+		a.pending = nil
+		a.pendingSet = nil
+		a.acked = nil
+	}
+}
+
+// nackSN 将失败 SN 保留为未确认 gap，并在 WS 模式下断开当前连接触发
+// 从 lastSN 重放（#901）。已 durable 确认的 SN 不会被回退。
+func (a *Adapter) nackSN(sn int64) {
+	if sn <= 0 {
+		return
+	}
+	a.mu.Lock()
+	if sn <= a.lastSN || a.acked[sn] {
+		a.mu.Unlock()
+		return
+	}
+	if !a.pendingSet[sn] {
+		_ = a.addPendingSNLocked(sn)
+	}
+	var conn *websocket.Conn
+	if a.cfg.Mode == "ws" {
+		conn = a.conn
+	}
+	a.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
 
 // Shard 表示 Satori 无分片。
 func (a *Adapter) Shard() (int, int, bool) { return 0, 1, false }
