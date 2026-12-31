@@ -314,7 +314,11 @@ func (cb *CircuitBreaker) restoreSnapshot(snap CircuitBreakerSnapshot) {
 	cb.failures = snap.Failures
 	cb.successes = snap.Successes
 	cb.lastFailure = snap.LastFailure
-	cb.halfOpenInFlight = snap.HalfOpenInFlight
+	// #893：持久化快照中的在途半开探测属于已退出或崩溃的旧进程，恢复后没有
+	// 对应的 handler 会调用 record 递减计数。若原样恢复，HalfOpenMaxRequests
+	// 槽位会被永久占用（尤其 HalfOpenTimeout=0 时所有探测都会被拒绝）。
+	// 因此把这些探测视为已死亡，恢复后从 0 重新计数。
+	cb.halfOpenInFlight = 0
 	cb.halfOpenStarted = snap.HalfOpenStarted
 }
 
@@ -371,15 +375,25 @@ type circuitAdmission struct {
 	persistErr  error
 }
 
-func (cb *CircuitBreaker) handle(c *engine.Context, next engine.Handler) error {
+func (cb *CircuitBreaker) handle(c *engine.Context, next engine.Handler) (err error) {
 	admission := cb.admit(c)
 	emitCircuitAdmission(cb.hooks, admission)
 	if !admission.allowed {
 		return admission.reject
 	}
-	err := next(c)
-	outcome := cb.record(c, admission.startState, err)
-	emitCircuitOutcome(cb.hooks, outcome)
+	defer func() {
+		if r := recover(); r != nil {
+			// #893：handler panic 也必须先完成在途探测递减与失败计数再向外传播，
+			// 否则上层 Engine.invoke recover 时熔断器会漏记失败或永久占用半开槽位。
+			recordErr := fmt.Errorf("middleware: handler panic: %v", r)
+			outcome := cb.record(c, admission.startState, recordErr, true)
+			emitCircuitOutcome(cb.hooks, outcome)
+			panic(r)
+		}
+		outcome := cb.record(c, admission.startState, err, false)
+		emitCircuitOutcome(cb.hooks, outcome)
+	}()
+	err = next(c)
 	return err
 }
 
@@ -522,11 +536,11 @@ func (cb *CircuitBreaker) rejectEvent(c *engine.Context, state CircuitBreakerSta
 	}
 }
 
-func (cb *CircuitBreaker) record(c *engine.Context, startState CircuitBreakerState, err error) circuitEffects {
+func (cb *CircuitBreaker) record(c *engine.Context, startState CircuitBreakerState, err error, forcedFailure bool) circuitEffects {
 	var effects circuitEffects
-	isFailure := false
+	isFailure := forcedFailure
 	canceled := errors.Is(err, context.Canceled)
-	if err != nil && !canceled {
+	if !isFailure && err != nil && !canceled {
 		if cb.cfg.IsFailure != nil {
 			isFailure = cb.cfg.IsFailure(err)
 		} else {
