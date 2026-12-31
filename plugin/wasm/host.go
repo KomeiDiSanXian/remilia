@@ -105,10 +105,12 @@ type hostResponse struct {
 	Error  *HostError `json:"error,omitempty"`
 }
 
-// HostCall 描述一次 guest 调用 remilia_host 函数的观察记录（#425）。
+// HostCall 描述一次 guest 调用 remilia_host 函数的观察记录（#425/#915）。
 //
-// 能力函数记录 Request/Response 原始 JSON、状态码与结构化错误；host_log 记录
-// Level 与脱敏后的日志文本（Request）；host_now 记录 Unix 毫秒（Response）。
+// 能力函数记录脱敏后的 Request/Response JSON、状态码与结构化错误；host_log
+// 记录 Level 与脱敏后的日志文本（Request）；host_now 记录 Unix 毫秒（Response）。
+// 所有已配置 secret（HTTP secrets、ConfigSchema secret、敏感配置键值）及其
+// JSON 转义形态都会在交给观察者前替换为 [REDACTED]。
 type HostCall struct {
 	Function   string            `json:"function"`
 	Capability plugin.Capability `json:"capability,omitempty"`
@@ -297,6 +299,9 @@ func (p *Plugin) hostCall(
 		defer func() {
 			if record != nil {
 				record.Status = uint32(packed >> 32)
+				record.Request = p.redactJSONString(record.Request)
+				record.Response = p.redactJSONString(record.Response)
+				record.Error = p.redactString(record.Error)
 				p.notifyHostCall(*record)
 			}
 		}()
@@ -343,7 +348,7 @@ func (p *Plugin) hostCall(
 	}
 	raw := bytes.Clone(data)
 	if record != nil {
-		record.Request = string(raw)
+		record.Request = p.redactJSONString(string(raw))
 	}
 	result, herr := handler(ctx, raw)
 	if herr == nil {
@@ -384,6 +389,7 @@ func (p *Plugin) writeHostResponse(m api.Module, outPtr, outCap uint32, payload 
 		payload = hostResponse{Error: p.hostError(HostErrInternal, "", "encode host response")}
 		data = []byte(`{"ok":false,"error":{"code":"internal","message":"encode host response"}}`)
 	}
+	data = p.redactJSONBytes(data)
 	limit := p.opts.ResponseSizeMax
 	if limit > 0 && uint32(len(data)) > limit {
 		status = HostStatusLimit
@@ -394,11 +400,11 @@ func (p *Plugin) writeHostResponse(m api.Module, outPtr, outCap uint32, payload 
 			if record != nil {
 				record.Status = HostStatusLimit
 				record.ErrorCode = herr.Code
-				record.Error = herr.Message
+				record.Error = p.redactString(herr.Message)
 			}
 			return packHostResult(HostStatusLimit, 0)
 		}
-		data = limited
+		data = p.redactJSONBytes(limited)
 	}
 	if uint32(len(data)) > outCap {
 		// 响应超过 guest 缓冲区：返回 typed limit 状态，尽量写入精简错误。
@@ -410,18 +416,26 @@ func (p *Plugin) writeHostResponse(m api.Module, outPtr, outCap uint32, payload 
 			if record != nil {
 				record.Status = HostStatusLimit
 				record.ErrorCode = herr.Code
-				record.Error = herr.Message
+				record.Error = p.redactString(herr.Message)
 			}
 			return packHostResult(HostStatusLimit, 0)
 		}
-		data = limited
+		data = p.redactJSONBytes(limited)
+		if uint32(len(data)) > outCap {
+			if record != nil {
+				record.Status = HostStatusLimit
+				record.ErrorCode = herr.Code
+				record.Error = p.redactString(herr.Message)
+			}
+			return packHostResult(HostStatusLimit, 0)
+		}
 	}
 	if record != nil {
 		record.OK = status == HostStatusOK && payload.OK
-		record.Response = string(data)
+		record.Response = p.redactJSONString(string(data))
 		if payload.Error != nil {
 			record.ErrorCode = payload.Error.Code
-			record.Error = payload.Error.Message
+			record.Error = p.redactString(payload.Error.Message)
 		} else {
 			record.ErrorCode = ""
 			record.Error = ""
@@ -535,8 +549,49 @@ func (p *Plugin) safeLogMessage(s string) string {
 	return s
 }
 
-// redactString 替换所有已配置的 HTTP secret 值，保证 secret 不进入 guest 可见
-// 结果、日志、错误或审计记录。
+// buildSecretRedactionPatterns 在原始 secret 之外补充 JSON 转义（含重复转义）
+// 形态，保证请求/响应 JSON 中的转义 secret 也能被统一替换（#915）。
+func buildSecretRedactionPatterns(secrets []string) []string {
+	if len(secrets) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(secrets)*4)
+	add := func(value string) {
+		if value != "" {
+			seen[value] = struct{}{}
+		}
+	}
+	for _, secret := range secrets {
+		add(secret)
+		current := secret
+		for range 3 {
+			encoded, err := jsonx.Marshal(current)
+			if err != nil || len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+				break
+			}
+			escaped := string(encoded[1 : len(encoded)-1])
+			if escaped == current {
+				break
+			}
+			add(escaped)
+			current = escaped
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for pattern := range seen {
+		out = append(out, pattern)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// redactString 替换所有已配置的 secret 值（含 JSON 转义形态），保证 secret 不进入
+// guest 可见结果、日志、错误、审计或观察记录。
 func (p *Plugin) redactString(s string) string {
 	if p == nil || s == "" || len(p.secretValues) == 0 {
 		return s
@@ -548,6 +603,89 @@ func (p *Plugin) redactString(s string) string {
 		s = strings.ReplaceAll(s, secret, "[REDACTED]")
 	}
 	return s
+}
+
+// redactJSONValue 递归脱敏已解析的 JSON 值；非字符串标量保持类型不变，
+// secret 字段本身在配置快照阶段已掩码，避免把普通布尔/数字误判为 secret。
+func (p *Plugin) redactJSONValue(value any) (any, bool) {
+	if p == nil || value == nil || len(p.secretValues) == 0 {
+		return value, false
+	}
+	switch typed := value.(type) {
+	case string:
+		redacted := p.redactString(typed)
+		return redacted, redacted != typed
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			newKey := p.redactString(key)
+			if newKey != key {
+				changed = true
+			}
+			newItem, itemChanged := p.redactJSONValue(item)
+			if itemChanged {
+				changed = true
+			}
+			out[newKey] = newItem
+		}
+		if !changed {
+			return value, false
+		}
+		return out, true
+	case []any:
+		changed := false
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			newItem, itemChanged := p.redactJSONValue(item)
+			if itemChanged {
+				changed = true
+			}
+			out[i] = newItem
+		}
+		if !changed {
+			return value, false
+		}
+		return out, true
+	default:
+		return value, false
+	}
+}
+
+// redactJSONString 对观察记录中的 JSON 文本进行结构化脱敏；非合法 JSON
+// 回退到文本脱敏（仍覆盖 JSON 转义形态）。
+func (p *Plugin) redactJSONString(raw string) string {
+	if p == nil || raw == "" || len(p.secretValues) == 0 {
+		return raw
+	}
+	var value any
+	if err := jsonx.Unmarshal([]byte(raw), &value); err == nil {
+		redacted, changed := p.redactJSONValue(value)
+		if !changed {
+			return raw
+		}
+		if data, marshalErr := jsonx.Marshal(redacted); marshalErr == nil {
+			return string(data)
+		}
+	}
+	return p.redactString(raw)
+}
+
+func (p *Plugin) redactJSONBytes(data []byte) []byte {
+	if p == nil || len(data) == 0 || len(p.secretValues) == 0 {
+		return data
+	}
+	var value any
+	if err := jsonx.Unmarshal(data, &value); err == nil {
+		redacted, changed := p.redactJSONValue(value)
+		if !changed {
+			return data
+		}
+		if out, marshalErr := jsonx.Marshal(redacted); marshalErr == nil {
+			return out
+		}
+	}
+	return []byte(p.redactString(string(data)))
 }
 
 func (p *Plugin) emitAudit(rec plugin.AuditRecord) {

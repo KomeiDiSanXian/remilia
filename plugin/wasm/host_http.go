@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -320,6 +321,9 @@ func resolveHTTPTargetAddrs(ctx context.Context, host string, resolver HTTPResol
 		if !addr.IsValid() {
 			return nil, errHTTPTargetResolveFailed
 		}
+		if addr.Zone() != "" {
+			return nil, fmt.Errorf("%w: scoped address", ErrHTTPTargetDenied)
+		}
 	}
 	return addrs, nil
 }
@@ -347,7 +351,64 @@ func validateHTTPTargetAddr(addr netip.Addr, allowPrivate bool) error {
 	return fmt.Errorf("%w: non-public address", ErrHTTPTargetDenied)
 }
 
+func httpAddrInPrefix(addr netip.Addr, prefix string) bool {
+	parsed, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return false
+	}
+	return parsed.Contains(addr)
+}
+
+// embeddedIPv4HTTPAddrs 返回 IPv4 嵌入型 IPv6 地址（NAT64/6to4/Teredo/
+// IPv4-compatible/IPv4-translated）携带的 IPv4 目标，用于复用统一私网/
+// 元数据策略（#915）。addr 先经 Unmap 归一化。
+func embeddedIPv4HTTPAddrs(addr netip.Addr) []netip.Addr {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.Is4() {
+		return nil
+	}
+	b := addr.As16()
+	out := make([]netip.Addr, 0, 2)
+	add4 := func(bs []byte) {
+		out = append(out, netip.AddrFrom4([4]byte{bs[0], bs[1], bs[2], bs[3]}))
+	}
+	switch {
+	case httpAddrInPrefix(addr, "64:ff9b::/96"):
+		// RFC 6052 well-known NAT64 prefix：低 32 位为 IPv4。
+		add4(b[12:16])
+	case httpAddrInPrefix(addr, "64:ff9b:1::/48"):
+		// RFC 8215 local-use NAT64：按 RFC 6052 /48 格式提取；同时检查
+		// 常见的低 32 位嵌入形式，避免漏判元数据目标。
+		add4([]byte{b[6], b[7], b[9], b[10]})
+		last := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		if !last.IsUnspecified() && last != out[0] {
+			out = append(out, last)
+		}
+	case httpAddrInPrefix(addr, "2002::/16"):
+		// 6to4：bits 16..47 嵌入 IPv4。
+		add4(b[2:6])
+	case httpAddrInPrefix(addr, "2001::/32"):
+		// Teredo：bits 32..63 为 server IPv4；bits 96..127 为 XOR 0xffffffff
+		// 的 client IPv4。
+		add4(b[4:8])
+		add4([]byte{b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff})
+	case httpAddrInPrefix(addr, "::ffff:0:0:0/96"):
+		// IPv4-translated（RFC 2765）。
+		add4(b[12:16])
+	case httpAddrInPrefix(addr, "::/96"):
+		// IPv4-compatible（已废弃，排除 :: 与 ::1）。
+		if !addr.IsUnspecified() && !addr.IsLoopback() {
+			add4(b[12:16])
+		}
+	}
+	return out
+}
+
 func isMetadataHTTPAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
 	if addr.Is4() {
 		a := addr.As4()
 		switch a {
@@ -359,10 +420,17 @@ func isMetadataHTTPAddr(addr netip.Addr) bool {
 		}
 		return false
 	}
-	return addr == netip.MustParseAddr("fd00:ec2::254") // AWS IPv6 IMDS
+	if addr == netip.MustParseAddr("fd00:ec2::254") { // AWS IPv6 IMDS
+		return true
+	}
+	return slices.ContainsFunc(embeddedIPv4HTTPAddrs(addr), isMetadataHTTPAddr)
 }
 
 func isNonPublicHTTPAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
 	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
 		return true
 	}
@@ -375,6 +443,14 @@ func isNonPublicHTTPAddr(addr netip.Addr) bool {
 			return true
 		case a[0] == 192 && a[1] == 0 && a[2] == 0: // 192.0.0.0/24
 			return true
+		case a[0] == 192 && a[1] == 0 && a[2] == 2: // 192.0.2.0/24 TEST-NET-1
+			return true
+		case a[0] == 198 && a[1] == 51 && a[2] == 100: // 198.51.100.0/24 TEST-NET-2
+			return true
+		case a[0] == 203 && a[1] == 0 && a[2] == 113: // 203.0.113.0/24 TEST-NET-3
+			return true
+		case a[0] == 192 && a[1] == 88 && a[2] == 99: // 192.88.99.0/24 6to4 relay
+			return true
 		case a[0] == 198 && a[1]&0xfe == 18: // 198.18.0.0/15 benchmark
 			return true
 		case a[0] >= 224: // multicast/reserved/broadcast
@@ -382,22 +458,21 @@ func isNonPublicHTTPAddr(addr netip.Addr) bool {
 		}
 		return false
 	}
-	b := addr.As16()
-	if b[0] == 0xfe && b[1]&0xc0 == 0xc0 { // fec0::/10 deprecated site-local
+	if httpAddrInPrefix(addr, "fec0::/10") || // deprecated site-local
+		httpAddrInPrefix(addr, "::/96") || // IPv4-compatible（已废弃）
+		httpAddrInPrefix(addr, "64:ff9b:1::/48") || // local-use NAT64
+		httpAddrInPrefix(addr, "100::/64") || // discard-only
+		httpAddrInPrefix(addr, "2001:db8::/32") { // documentation
 		return true
 	}
-	// IPv4-compatible ::/96（已废弃）可能被内核映射到 IPv4。
-	allZero := true
-	for _, v := range b[:12] {
-		if v != 0 {
-			allZero = false
-			break
-		}
-	}
-	return allZero
+	return slices.ContainsFunc(embeddedIPv4HTTPAddrs(addr), isNonPublicHTTPAddr)
 }
 
 func isPrivateOptInHTTPAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
 		return true
 	}
@@ -405,7 +480,27 @@ func isPrivateOptInHTTPAddr(addr netip.Addr) bool {
 		a := addr.As4()
 		return a[0] == 100 && a[1]&0xc0 == 64
 	}
-	return false
+	if isMetadataHTTPAddr(addr) {
+		return false
+	}
+	embedded := embeddedIPv4HTTPAddrs(addr)
+	if len(embedded) == 0 {
+		return false
+	}
+	allowed := httpAddrInPrefix(addr, "64:ff9b:1::/48")
+	for _, v4 := range embedded {
+		if isMetadataHTTPAddr(v4) {
+			return false
+		}
+		if !isNonPublicHTTPAddr(v4) {
+			continue
+		}
+		if !isPrivateOptInHTTPAddr(v4) {
+			return false
+		}
+		allowed = true
+	}
+	return allowed
 }
 
 func parseLiteralHostIP(hostname string) (netip.Addr, bool) {
@@ -667,7 +762,7 @@ func hostAllowlisted(u *url.URL, allowed []string) bool {
 			continue
 		}
 		if strings.HasPrefix(entry, "[") && strings.HasSuffix(entry, "]") {
-			if strings.TrimSuffix(strings.TrimSuffix(entry, "]"), "[") == hostname {
+			if strings.TrimSuffix(strings.TrimPrefix(entry, "["), "]") == hostname {
 				return true
 			}
 			continue

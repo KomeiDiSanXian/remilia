@@ -16,6 +16,9 @@ import (
 const (
 	maxTimerIDBytes = 64
 	maxTimerMillis  = int64(30 * 24 * time.Hour / time.Millisecond)
+	// maxTimersPerPlugin 限制单个插件实例同时注册的定时器数量，避免沙箱
+	// 插件无限创建定时器耗尽宿主调度器/内存（#915）。
+	maxTimersPerPlugin = 64
 )
 
 type schedulerHostRequest struct {
@@ -92,6 +95,10 @@ func (p *Plugin) handleScheduler(_ context.Context, raw []byte) (any, *HostError
 		if _, exists := p.timers[req.ID]; exists {
 			p.timersMu.Unlock()
 			return nil, p.hostError(HostErrConflict, plugin.CapabilityScheduler, fmt.Sprintf("timer %q is already registered", req.ID))
+		}
+		if len(p.timers) >= maxTimersPerPlugin {
+			p.timersMu.Unlock()
+			return nil, p.hostError(HostErrLimitExceeded, plugin.CapabilityScheduler, fmt.Sprintf("timer count exceeds limit %d", maxTimersPerPlugin))
 		}
 		p.timers[req.ID] = hostTimerState{ID: req.ID, Kind: kind, IntervalMS: delayMS}
 		p.timersMu.Unlock()

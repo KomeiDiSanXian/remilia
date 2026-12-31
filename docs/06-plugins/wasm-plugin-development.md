@@ -129,12 +129,15 @@ SDK 不改变线协议/宿主 ABI，raw ABI 仍完全可用。
 ```
 
   - `capabilities` 非 nil 时覆盖 Manifest 能力（验证默认拒绝/能力拒绝）；
-  - `config` 与项目 `config.yaml` 合并后经 ConfigSchema 校验/默认填充（secret 不回显）；
+  - `config` 与项目 `config.yaml` 合并后经 ConfigSchema 校验/默认填充（secret 字段/值
+    与敏感键值在 host_config 响应、Harness RunResult/HostCalls 与 CLI JSON 中替换为
+    `[REDACTED]`，含 JSON 转义形态；#915）；
   - `event.proactive=true` 走 `HandleProactive`；`event` 未填字段使用 MockPlatform 默认值；
   - `expect.effects` / `expect.host_calls` / `expect.capability_denials` 为**字段子集 + 数组严格**
     匹配（guest 可省略宿主补齐的 id/dedup/shard；数组长度严格以捕获多余/缺失项）；
   - `expect.state` 为**严格相等**（排序后的 guest 可见状态列表，显式 `[]` 表示必须为空）；
-  - `host_calls` 的 `request`/`response` 按 JSON 解析后子集比较；`host_log`/`host_now` 也记录在
+  - `host_calls` 的 `request`/`response` 按 JSON 解析后子集比较，且观察记录中的
+    request/response/error 已脱敏 secret（#915）；`host_log`/`host_now` 也记录在
     `host_calls`（`function`、`request`/`level` 或 `response` 毫秒字符串）；
   - `expect.error_contains` 非空断言 guest/协议错误文本包含；否则任何执行错误都会失败；
   - 重复 fixture 名称、非 `schema: 1`、缺失 `event`、未知 capability 在加载阶段报错；
