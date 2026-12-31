@@ -229,6 +229,9 @@ remilia doctor --config config.v2.yaml --offline
   视为零条。
 - **备份**：`secret/backup` JSONL 与 `.rbk` 归档按记录/组件重加密到 active key，验证通过
   active-key-only keyring 回读后再原子替换；已完全由 active key 加密的输入不重写（字节不变）。
+  历史明文行按每条记录 namespace 的 `tenant/platform/account` 前缀分别封装到对应 backup
+  作用域，混合账号文件逐行隔离；namespace 无法推导作用域且无显式 `--backup-scope` 或唯一密文
+  作用域、或与显式 fallback 冲突时返回类型化 `ErrScopeMismatch`，不修改原文件（#921）。
 - **错误与部分失败**：损坏密文、错误密钥材料、未知 key id 分别返回类型化 envelope 错误
   （`ErrCorrupt`/`ErrWrongKey`/`ErrUnknownKey` 等），命令非零退出；单条失败不会覆盖损坏记录，
   已迁移记录保持完整，可从失败点重跑恢复。错误/JSON 输出经过配置 `SecretValues()` 脱敏，
@@ -252,7 +255,10 @@ remilia doctor --config config.v2.yaml --offline
   再检查外部 provider 连通性/健康路径并校验外部密钥引用的加密 key 就绪；`doctor`
   的平台凭据与媒体对象存储探测只在解析成功后发起，不会把 `secret:<provider>/...`
   引用原文发送给外部端点。provider 拒绝/超时/缺失时 `secrets` 检查失败，平台/媒体
-  检查明确报告密钥解析失败且不发起探测请求（#550）。
+  检查明确报告密钥解析失败且不发起探测请求（#550）。平台凭据与媒体探测的重定向策略
+  只允许同源 http/https 跳转，拒绝跨源、HTTPS→HTTP 降级、userinfo、非法目标与超过
+  10 跳；策略拒绝、调用方 CheckRedirect 拒绝与畸形 Location 解析失败均归一化为固定重定向
+  错误，拒绝前清空请求头与请求体，错误文本不包含重定向 Location/路径/查询或凭据（#921）。
 - 报告 details 包含引用路径/provider/name/version、provider 状态、加密 `active_key_id`/`key_ids`/
   `encrypt_*`/`ready`，**不包含密钥值、密钥材料或认证头**；`--json` 输出经统一 redactor 清洗。
 - 存在 node/cluster 插件作用域工件（`<state.dir>/plugin-scope`、`<state.dir>/plugin-scope.db`
