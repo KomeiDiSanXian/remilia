@@ -48,6 +48,12 @@
 | 入站附件/引用/卡片/戳一戳 | attachments（image/voice/video/file）；message_scene ext（msg_idx/ref_msg_idx/auth_token）；ark_data；nudge；递归 msg_elements（含嵌套 ark_data/attachments） | 附件类型映射、当前 msg_elements 选择、Caps.Mentions；#849 `ark_data`/`nudge`/`message_type` 与 scene ext 写入 `Event.Refs`（`qq:*` 键，DLQ 脱敏剥离）；#845 `ref_msg_idx` 生成 `SegmentReply`；#867 完整 `msg_elements` 原始 JSON 写入 `Refs["qq:msg_elements"]` | 已实现原始字段保留；嵌套元素 typed 语义由消费者解析（`TestQQMsgElementsRefs867`） |
 | 入站 @ 与 Caps | `mentions` 数组含 member_openid/is_you/scope=all/member_role；`content` 中 `<@id>`/`<@all>` | `Decode` mentions/Caps 构建、SegmentMentionAll、去 token 正文 | 已修复 #827；测试 `TestQQGroupMentionsAndAll827` |
 
+> **戳一戳（`message_type=104` / `nudge`）注意**：2026-12-25 官方新增字段（`C2C_MESSAGE_CREATE`、`GROUP_AT_MESSAGE_CREATE`、`GROUP_MESSAGE_CREATE` 的 `nudge.from/to/action` 与 `content` 戳一戳文案）在 v2 中按普通消息事件解码（`KindPrivateMessage`/`KindGroupMessage`），**不会**生成独立的 Kind 或 typed Nudge 段/字段；`message_type=104` 与完整 `nudge` 原始 JSON 分别保留在 `Refs["qq:message_type"]`、`Refs["qq:nudge"]`（DLQ 脱敏整体剥离 Refs），正文 Segment 是平台戳一戳文案。
+>
+> - 识别/优先处理戳一戳请读取 `Refs["qq:message_type"]==104` 或解析 `Refs["qq:nudge"]`；**不要依赖 `Caps.DirectedAtBot`**——戳一戳没有 @ mention，该字段保持 `false`，`Caps.Mentions` 也为空。群戳一戳用 `nudge.to.is_you==true` 判断目标是当前机器人；单聊 `nudge` 按官方文档不带 `bot`/`is_you`。
+> - 真实平台群戳一戳的 `author` 可能缺少 `member_role`/`avatar`/`bot`（2026-12-31 真机报文实测），因此 `Sender.GroupRole` 会保持 `unknown`、`Sender.AvatarURL` 为空；适配器不会臆造这些字段，调用方不要用戳一戳事件的 `GroupRole`/头像做权限或展示判断。
+> - 真机 ws 验证（2026-12-31）：C2C 与群全量均收到 `message_type=104`/`nudge`，`from`/`to`/`action` 完整；戳一戳事件的 `msg_id`（`d.id`）可用于被动回复（C2C/群聊均成功）。
+
 ## 4. 互动事件（INTERACTION_CREATE）
 
 | 官方文档 | 关键约定 | v2 实现 | 状态 / 证据 |

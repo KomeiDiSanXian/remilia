@@ -14,6 +14,16 @@ import (
 )
 
 // event.Event.Refs 中 QQ 适配器使用的键。
+//
+// 戳一戳（message_type=104 / nudge）说明：
+//   - 事件仍按 private_message/group_message 解码，正文 Segment 是平台戳一戳文案；
+//     结构化信息仅保留原始 RefMessageType=104 与 RefNudge（nudge 原始 JSON）。
+//   - 群戳一戳以 nudge.to.is_you=true 判断目标是当前机器人；单聊 nudge 按官方
+//     文档不带 bot/is_you 字段。
+//   - 戳一戳没有 @ mention，因此 Caps.DirectedAtBot 保持 false；需要识别或
+//     优先处理戳一戳时读取 RefMessageType/RefNudge，不要依赖 DirectedAtBot。
+//   - 真实平台群戳一戳的 author 可能缺少 member_role/avatar/bot，Sender.GroupRole
+//     会保持 unknown、AvatarURL 为空（适配器不臆造字段）。
 const (
 	RefMessageType        = "qq:message_type"
 	RefARKData            = "qq:ark_data"
@@ -69,6 +79,8 @@ func applyInboundRefs(ev *event.Event, messageType int, arkData, nudge, msgEleme
 		refs[key] = raw
 	}
 	if messageType != 0 {
+		// message_type=104（戳一戳）只保留原始类型与 nudge，不改变 Kind/Segments，
+		// 也不推导 Caps.DirectedAtBot（其值为 false，见文件头 Refs 键说明）。
 		set(RefMessageType, jsonx.RawMessage(strconv.Itoa(messageType)))
 	}
 	if nonEmptyRawJSON(arkData) {

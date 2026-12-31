@@ -839,8 +839,10 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		MessageType      int              `json:"message_type"`
 		MessageScene     messageScene     `json:"message_scene"`
 		ARKData          jsonx.RawMessage `json:"ark_data"`
-		Nudge            jsonx.RawMessage `json:"nudge"`
-		Mentions         []struct {
+		// Nudge 是戳一戳（message_type=104）的原始信息（from/to/action）；仅原样
+		// 写入 Refs[qq:nudge]，不生成 typed 段/字段，也不影响 DirectedAtBot。
+		Nudge    jsonx.RawMessage `json:"nudge"`
+		Mentions []struct {
 			ID             string `json:"id"`
 			Username       string `json:"username"`
 			Bot            bool   `json:"bot"`
@@ -1097,6 +1099,11 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Caps.MentionAware = true
 		// @机器人事件（群/频道）本身就以机器人为触发对象；GROUP_MESSAGE_CREATE
 		// 全量模式通过 mentions[].is_you 判断是否 @ 了机器人。
+		//
+		// 戳一戳（message_type=104）没有 @ mention，DirectedAtBot 保持 false；
+		// 识别/优先处理戳一戳请读取 Refs[qq:message_type]==104 或 Refs[qq:nudge]
+		//（群聊可看 nudge.to.is_you）。真实群戳一戳的 author 可能缺少
+		// member_role/avatar/bot，因此 Sender.GroupRole 为 unknown、头像为空。
 		ev.Caps.DirectedAtBot = eventType == "GROUP_AT_MESSAGE_CREATE" || eventType == "AT_MESSAGE_CREATE"
 		if len(data.Mentions) > 0 {
 			ev.Caps.Mentions = make([]event.User, 0, len(data.Mentions))
@@ -1152,7 +1159,8 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Chat.ID = "qq/" + eventType
 	}
 	// #849/#867：结构化入站字段（ARK/nudge/message_type/message_scene ext/
-	// 完整 msg_elements 原始 JSON）写入 Refs。
+	// 完整 msg_elements 原始 JSON）写入 Refs。戳一戳（message_type=104）仅在
+	// 此处保留原始 message_type/nudge，不生成额外 Segment，也不设置 DirectedAtBot。
 	var rawMsgElements jsonx.RawMessage
 	if len(data.MsgElements) > 0 {
 		var raw struct {
