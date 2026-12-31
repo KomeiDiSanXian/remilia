@@ -452,23 +452,6 @@ func (c *busCore) ownerDrainingLocked(owner string) bool {
 	return false
 }
 
-// hasActiveOwner 报告某个所有者（含子所有者）是否有在途 handler（#914）。
-func (b *Bus) hasActiveOwner(owner string) bool {
-	if b == nil || b.core == nil || owner == "" {
-		return false
-	}
-	fullOwner := joinOwner(b.owner, owner)
-	c := b.core
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for sub := range c.active {
-		if busOwnerMatches(sub.owner, fullOwner) {
-			return true
-		}
-	}
-	return false
-}
-
 // hasActiveOwnerEpoch 报告某个所有者指定 epoch 是否有在途 handler（#914）。
 func (b *Bus) hasActiveOwnerEpoch(owner string, epoch uint64) bool {
 	if b == nil || b.core == nil || owner == "" || epoch == 0 {

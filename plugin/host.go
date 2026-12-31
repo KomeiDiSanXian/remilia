@@ -36,27 +36,6 @@ import (
 //pluginlint:allow: ErrLifecycleReentrant is an immutable sentinel error.
 var ErrLifecycleReentrant = errors.New("plugin: reentrant lifecycle operation")
 
-type lifecycleContextKey struct{}
-
-type lifecycleContextMarker struct {
-	host *Host
-}
-
-func withLifecycleContext(ctx context.Context, h *Host) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, lifecycleContextKey{}, &lifecycleContextMarker{host: h})
-}
-
-func lifecycleContextBelongsTo(ctx context.Context, h *Host) bool {
-	if ctx == nil || h == nil {
-		return false
-	}
-	marker, _ := ctx.Value(lifecycleContextKey{}).(*lifecycleContextMarker)
-	return marker != nil && marker.host == h
-}
-
 // currentGoroutineID 返回当前 goroutine 的运行时标识，用于在生命周期钩子
 // 直接调用 Host 生命周期 API（包括传入新 context.Background()）时识别
 // 同 goroutine 自等待，同时不误伤并发的外部生命周期调用（#914）。
@@ -106,9 +85,6 @@ func (h *Host) checkLifecycleContextReentrant(ctx context.Context) error {
 	if h.hookActiveOnCurrentGoroutine() {
 		return fmt.Errorf("%w: lifecycle call from active plugin hook", ErrLifecycleReentrant)
 	}
-	if h.hookDepth.Load() > 0 && lifecycleContextBelongsTo(ctx, h) {
-		return fmt.Errorf("%w: lifecycle call from active plugin hook context", ErrLifecycleReentrant)
-	}
 	if h.bus != nil && h.bus.hasActiveGoroutine(currentGoroutineID()) {
 		if _, ok := contextBusInvocation(ctx); !ok {
 			return fmt.Errorf("%w: lifecycle call from active Bus handler with non-invocation context", ErrLifecycleReentrant)
@@ -149,29 +125,6 @@ func (h *Host) enterPluginHook() func() {
 		}
 		h.hookMu.Unlock()
 	}
-}
-
-func (h *Host) rejectLifecycleCallback(op, target, caller string) error {
-	if h == nil {
-		return nil
-	}
-	if h.hookDepth.Load() > 0 {
-		return fmt.Errorf("%w: %s %q called from %q lifecycle hook", ErrLifecycleReentrant, op, target, caller)
-	}
-	if h.hasActiveHandler(target) {
-		return fmt.Errorf("%w: %s %q called from %q while event handlers are in flight", ErrLifecycleReentrant, op, target, caller)
-	}
-	return nil
-}
-
-func (h *Host) hasActiveHandler(name string) bool {
-	if h == nil || name == "" {
-		return false
-	}
-	if h.hasActiveDispatch(name) {
-		return true
-	}
-	return h.bus != nil && h.bus.hasActiveOwner(name)
 }
 
 func (h *Host) callSetupHook(pctx *Context, d *Descriptor) (any, error) {
@@ -988,9 +941,8 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		if err := h.commitExtensionSession(name, session); err != nil {
 			session.close(false)
 			h.invalidateSetup(name)
-			h.closeBusEpoch(name, busEpoch)
 			h.removeNewSchedulerJobs(name, baseJobs)
-			closeInstance(inst)
+			h.discardEpochInstance(name, busEpoch, nil, inst, false)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		return inst, nil
@@ -1019,9 +971,8 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		if err := h.commitExtensionSession(name, session); err != nil {
 			session.close(false)
 			h.invalidateSetup(name)
-			h.closeBusEpoch(name, busEpoch)
 			h.removeNewSchedulerJobs(name, baseJobs)
-			closeInstance(r.inst)
+			h.discardEpochInstance(name, busEpoch, nil, r.inst, false)
 			return nil, fmt.Errorf("plugin: setup %q: %w", name, err)
 		}
 		return r.inst, nil
@@ -1036,11 +987,9 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		h.fenceLateSetup(name)
 		go func() {
 			r := <-ch
-			if r.inst != nil {
-				if closer, ok := r.inst.(io.Closer); ok {
-					_ = closer.Close()
-				}
-			}
+			// 迟到 Setup 可能已经在新 epoch 注册并运行 Bus handler：#914
+			// 必须先排空该 epoch 再关闭半成品实例，最后才解除 late setup fence。
+			h.discardEpochInstance(name, busEpoch, nil, r.inst, true)
 			h.removeNewSchedulerJobs(name, baseJobs)
 			h.clearLateSetup(name)
 		}()
@@ -1770,9 +1719,8 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 	// 保留父 context 的值，但剥离钩子超时/取消，避免 Setup 返回后回调永久
 	// 被已取消的超时 context 拒绝（#914）。
 	callbackCtx := context.WithoutCancel(baseCtx)
-	hookCtx := withLifecycleContext(baseCtx, h)
 	return &Context{
-		Ctx:             hookCtx,
+		Ctx:             baseCtx,
 		Account:         h.cfg.Account,
 		Scope:           h.cfg.Scope,
 		PluginName:      name,
@@ -1788,21 +1736,12 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		PluginNames:     h.pluginNames,
 		PluginManifests: h.pluginManifests,
 		ReloadPlugin: func(target string) error {
-			if err := h.rejectLifecycleCallback("reload", target, name); err != nil {
-				return err
-			}
 			return h.ReloadPlugin(callbackCtx, target)
 		},
 		DisablePlugin: func(target string) error {
-			if err := h.rejectLifecycleCallback("disable", target, name); err != nil {
-				return err
-			}
 			return h.DisablePlugin(callbackCtx, target)
 		},
 		EnablePlugin: func(target string) error {
-			if err := h.rejectLifecycleCallback("enable", target, name); err != nil {
-				return err
-			}
 			return h.EnablePlugin(callbackCtx, target)
 		},
 		Config:       config,
@@ -2376,7 +2315,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		h.removeNewSchedulerJobs(name, baseJobs)
 		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，
 		// 必须先排空本次代次已启动的 Bus handler 再关闭（#914）。
-		h.discardReloadInstance(name, busEpoch, prev, next, false)
+		h.discardEpochInstance(name, busEpoch, prev, next, false)
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
 	// #914：提交前暂停新分发并排空在途 DispatchEvent/Bus handler；排空失败
@@ -2389,7 +2328,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
 		h.removeNewSchedulerJobs(name, baseJobs)
-		h.discardReloadInstance(name, busEpoch, prev, next, false)
+		h.discardEpochInstance(name, busEpoch, prev, next, false)
 		h.abortPluginDrain(name)
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
@@ -2405,7 +2344,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
 		h.removeNewSchedulerJobs(name, baseJobs)
-		h.discardReloadInstance(name, busEpoch, prev, next, false)
+		h.discardEpochInstance(name, busEpoch, prev, next, false)
 		h.abortPluginDrain(name)
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
@@ -2434,14 +2373,14 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	return nil
 }
 
-// discardReloadInstance 封闭失败重载尝试的 Bus 代次，并在关闭半成品/替换
-// 实例前等待该代次注册的 Bus handler 退出（#914）。只等待指定 epoch，不等待
-// 旧实例代次的 handler，避免旧 handler 阻塞时误伤中止响应。
+// discardEpochInstance 封闭失败重载/Setup 尝试的 Bus 代次，并在关闭半成品
+// 或替换实例前等待该代次注册的 Bus handler 退出（#914）。只等待指定 epoch，
+// 不等待旧实例代次的 handler，避免旧 handler 阻塞时误伤中止响应。
 //
-// blocking=false 时若本次代次仍有在途 handler，则异步等待并关闭，保证重载
-// 失败/取消立即返回且不会在 handler 运行期间关闭实例；blocking=true 用于超时
-// 迟到清理 goroutine，等待排空后再关闭再解除 late setup 标记。
-func (h *Host) discardReloadInstance(name string, busEpoch uint64, prev, next any, blocking bool) {
+// blocking=false 时若本次代次仍有在途 handler，则异步等待并关闭，保证重载/
+// Setup 失败或取消立即返回且不会在 handler 运行期间关闭实例；blocking=true
+// 用于超时迟到清理 goroutine，等待排空后再关闭再解除 late setup 标记。
+func (h *Host) discardEpochInstance(name string, busEpoch uint64, prev, next any, blocking bool) {
 	h.closeBusEpoch(name, busEpoch)
 	if next == nil || sameInstance(prev, next) {
 		return
@@ -2503,7 +2442,7 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 			r := <-ch
 			// 迟到 Reload 可能在新 epoch 注册并运行 Bus handler：#914 必须先
 			// 封闭该 epoch 并等其 handler 退出，再关闭半成品实例。
-			h.discardReloadInstance(name, busEpoch, prev, r.inst, true)
+			h.discardEpochInstance(name, busEpoch, prev, r.inst, true)
 			h.removeNewSchedulerJobs(name, baseJobs)
 			h.clearLateSetup(name)
 		}()

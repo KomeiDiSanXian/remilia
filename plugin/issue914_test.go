@@ -1853,6 +1853,510 @@ func TestDirectHostLifecycleCallFromBusHandlerFreshContextRejected914(t *testing
 	})
 }
 
+// TestExternalContextCallbackDrainsInFlightHandler914 覆盖复审发现 1：外部
+// goroutine 调用 pctx.DisablePlugin 时目标插件有无关的在途 Bus/Dispatch
+// handler，回调不得被全局 hasActiveHandler 误判为重入，必须按自身 context
+// 等待排空后成功停用。
+func TestExternalContextCallbackDrainsInFlightHandler914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bus := NewBus()
+				reg := NewRegistry()
+				receiver := newIssue914Receiver()
+				receiver.block.Store(true)
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(receiver.release) }) }
+				var pctxRef *Context
+				if err := reg.Register(func() *Descriptor {
+					return &Descriptor{
+						Manifest: testManifest("extcallback914", ScopeAccount),
+						Setup: func(pctx *Context) (any, error) {
+							pctxRef = pctx
+							pctx.Bus.Subscribe("extcallback.event", func(context.Context, any) error {
+								return receiver.HandlePluginEvent(context.Background(), event.Event{ID: "bus"}, issue914Emitter{})
+							})
+							return receiver, nil
+						},
+					}
+				}); err != nil {
+					t.Fatalf("Register: %v", err)
+				}
+				account := identityForTest()
+				h, err := NewHost(HostConfig{
+					Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+				})
+				if err != nil {
+					t.Fatalf("NewHost: %v", err)
+				}
+				t.Cleanup(func() {
+					release()
+					_ = h.Stop(context.Background())
+				})
+				if err := h.Start(context.Background()); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+
+				handlerDone := make(chan error, 1)
+				if kind == "bus" {
+					go func() { handlerDone <- bus.Publish(context.Background(), "extcallback.event", nil) }()
+				} else {
+					go func() {
+						handlerDone <- h.DispatchEvent(context.Background(), event.Event{ID: "e"}, issue914Emitter{})
+					}()
+				}
+				select {
+				case <-receiver.entered:
+				case <-time.After(time.Second):
+					t.Fatalf("%s handler did not start", kind)
+				}
+
+				cbDone := make(chan error, 1)
+				go func() { cbDone <- pctxRef.DisablePlugin("extcallback914") }()
+				synctest.Wait()
+				select {
+				case err := <-cbDone:
+					t.Fatalf("external pctx.DisablePlugin returned early instead of draining: %v", err)
+				default:
+				}
+				if _, ok := h.Get("extcallback914"); !ok {
+					t.Fatal("plugin removed while in-flight handler still blocked")
+				}
+
+				release()
+				select {
+				case err := <-handlerDone:
+					if err != nil {
+						t.Fatalf("handler error: %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s handler did not finish", kind)
+				}
+				select {
+				case err := <-cbDone:
+					if err != nil {
+						t.Fatalf("external pctx.DisablePlugin error = %v, want nil", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("external pctx.DisablePlugin did not finish after handler exit")
+				}
+				if receiver.sawClosed.Load() {
+					t.Fatal("handler resumed on closed instance")
+				}
+				if !h.Disabled("extcallback914") || h.Loaded("extcallback914") {
+					t.Fatalf("state after external disable: disabled=%v loaded=%v",
+						h.Disabled("extcallback914"), h.Loaded("extcallback914"))
+				}
+			})
+		})
+	}
+}
+
+// TestExternalContextCallbackNotPoisonedByLateTimedOutHook914 覆盖复审发现 1：
+// 另一个插件的超时迟到钩子 goroutine 长期未退出导致 hookDepth>0 时，外部
+// goroutine 的 pctx.DisablePlugin 不得被全局 hookDepth 检查拒绝，必须正常成功。
+func TestExternalContextCallbackNotPoisonedByLateTimedOutHook914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hooks, cancels := manualTimeoutHook()
+		bus := NewBus()
+		reg := NewRegistry()
+		var pctxA *Context
+		lateEntered := make(chan struct{})
+		releaseLate := make(chan struct{})
+		var releaseLateOnce sync.Once
+		release := func() { releaseLateOnce.Do(func() { close(releaseLate) }) }
+		cleared := make(chan string, 1)
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("aload914", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctxA = pctx
+					return "a", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register a: %v", err)
+		}
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("bload914", ScopeAccount),
+				Setup: func(*Context) (any, error) {
+					close(lateEntered)
+					<-releaseLate
+					return "b", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register b: %v", err)
+		}
+		account := identityForTest()
+		h, err := newHostWithHooks(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+			Disabled:     map[string]bool{"bload914": true},
+			SetupTimeout: 20 * time.Millisecond,
+		}, hooks)
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			release()
+			_ = h.Stop(context.Background())
+		})
+		h.onLateSetupClear = func(name string) { cleared <- name }
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		// 消费 Start 的 Setup timeout cancel。
+		for {
+			select {
+			case cancel := <-cancels:
+				cancel()
+			default:
+				goto enableLate
+			}
+		}
+	enableLate:
+		enableDone := make(chan error, 1)
+		go func() { enableDone <- h.EnablePlugin(context.Background(), "bload914") }()
+		select {
+		case <-lateEntered:
+		case <-time.After(time.Second):
+			t.Fatal("late plugin Setup did not start")
+		}
+		select {
+		case cancel := <-cancels:
+			cancel()
+		case <-time.After(time.Second):
+			t.Fatal("EnablePlugin timeout cancel missing")
+		}
+		select {
+		case err := <-enableDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("timed-out EnablePlugin error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed-out EnablePlugin did not return")
+		}
+		h.mu.Lock()
+		late := h.lateSetups["bload914"]
+		h.mu.Unlock()
+		if !late {
+			t.Fatal("timed-out Setup did not fence late setup")
+		}
+
+		// 迟到钩子仍在运行（hookDepth > 0），外部回调必须直接成功而不是 ErrReentrant。
+		if pctxA == nil {
+			t.Fatal("plugin a did not capture Context")
+		}
+		if err := pctxA.DisablePlugin("aload914"); err != nil {
+			t.Fatalf("external pctx.DisablePlugin while late hook active = %v, want nil", err)
+		}
+		if !h.Disabled("aload914") || h.Loaded("aload914") {
+			t.Fatalf("plugin a not disabled: disabled=%v loaded=%v",
+				h.Disabled("aload914"), h.Loaded("aload914"))
+		}
+		release()
+		select {
+		case got := <-cleared:
+			if got != "bload914" {
+				t.Fatalf("late setup cleared plugin = %q, want bload914", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("late setup fence not cleared after hook exit")
+		}
+	})
+}
+
+// TestSetupTimeoutLateInstanceDrainsEpochBeforeClose914 覆盖复审发现 2：
+// Setup 超时后迟到返回的实例必须等待尝试 epoch 注册的 Bus handler 退出后再
+// 关闭，并且 late-setup fence 只能在排空/关闭完成后解除。
+func TestSetupTimeoutLateInstanceDrainsEpochBeforeClose914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hooks, cancels := manualTimeoutHook()
+		bus := NewBus()
+		reg := NewRegistry()
+		lateInst := newIssue914Receiver()
+		lateInst.block.Store(true)
+		var releaseHookOnce, releaseHandlerOnce sync.Once
+		releaseSetup := make(chan struct{})
+		releaseHook := func() { releaseHookOnce.Do(func() { close(releaseSetup) }) }
+		releaseHandler := func() { releaseHandlerOnce.Do(func() { close(lateInst.release) }) }
+		hookPaused := make(chan struct{})
+		pubDone := make(chan error, 1)
+		cleared := make(chan string, 1)
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("setuptimeout914", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("setuptimeout.event", func(context.Context, any) error {
+						return lateInst.HandlePluginEvent(context.Background(), event.Event{ID: "late"}, issue914Emitter{})
+					})
+					go func() { pubDone <- bus.Publish(context.Background(), "setuptimeout.event", nil) }()
+					select {
+					case <-lateInst.entered:
+					case <-time.After(time.Second):
+						return nil, errors.New("late setup handler did not start")
+					}
+					close(hookPaused)
+					<-releaseSetup
+					return lateInst, nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		account := identityForTest()
+		h, err := newHostWithHooks(HostConfig{
+			Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+			SetupTimeout: 20 * time.Millisecond,
+		}, hooks)
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseHook()
+			releaseHandler()
+			_ = h.Stop(context.Background())
+		})
+		h.onLateSetupClear = func(name string) { cleared <- name }
+		startDone := make(chan error, 1)
+		go func() { startDone <- h.Start(context.Background()) }()
+		select {
+		case <-hookPaused:
+		case <-time.After(time.Second):
+			t.Fatal("Setup did not pause")
+		}
+		select {
+		case cancel := <-cancels:
+			cancel()
+		case <-time.After(time.Second):
+			t.Fatal("Setup timeout cancel missing")
+		}
+		select {
+		case err := <-startDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("timed-out Start error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed-out Start did not return")
+		}
+		h.mu.Lock()
+		late := h.lateSetups["setuptimeout914"]
+		h.mu.Unlock()
+		if !late {
+			t.Fatal("timed-out Setup did not fence late setup")
+		}
+
+		releaseHook()
+		synctest.Wait()
+		if lateInst.closeCalls.Load() != 0 || lateInst.closed.Load() {
+			t.Fatalf("late Setup instance closed while epoch handler blocked: close=%d closed=%v",
+				lateInst.closeCalls.Load(), lateInst.closed.Load())
+		}
+		h.mu.Lock()
+		late = h.lateSetups["setuptimeout914"]
+		h.mu.Unlock()
+		if !late {
+			t.Fatal("late setup fence cleared before epoch handler drain/close completed")
+		}
+
+		releaseHandler()
+		select {
+		case err := <-pubDone:
+			if err != nil {
+				t.Fatalf("late Setup handler publish error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("late Setup handler did not finish")
+		}
+		select {
+		case got := <-cleared:
+			if got != "setuptimeout914" {
+				t.Fatalf("late setup cleared plugin = %q, want setuptimeout914", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("late setup fence not cleared after drain/close")
+		}
+		synctest.Wait()
+		if lateInst.sawClosed.Load() {
+			t.Fatal("late Setup handler resumed on closed instance")
+		}
+		if lateInst.closeCalls.Load() != 1 || !lateInst.closed.Load() {
+			t.Fatalf("late Setup instance after drain = close=%d closed=%v, want 1/true",
+				lateInst.closeCalls.Load(), lateInst.closed.Load())
+		}
+	})
+}
+
+// TestSetupCommitExtensionFailureWaitsEpochHandlerBeforeClose914 覆盖复审
+// 发现 2 的提交扩展失败路径：Setup 成功但扩展提交冲突时，必须先等待本次
+// epoch 的 Bus handler 退出再关闭半成品实例（含无超时与超时启用两条路径）。
+func TestSetupCommitExtensionFailureWaitsEpochHandlerBeforeClose914(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -1} {
+		t.Run(map[time.Duration]string{0: "timeout-enabled", -1: "timeout-disabled"}[timeout], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ext := NewExtensionRegistry()
+				// Host1 提交同名清洗指标，令 Host2 的扩展提交返回冲突。
+				reg1 := NewRegistry()
+				if err := reg1.Register(func() *Descriptor {
+					return &Descriptor{
+						Manifest: testManifest("setupcommit-a", ScopeNode),
+						Setup: func(pctx *Context) (any, error) {
+							if err := pctx.Metrics.Add(testMetricFamily("depth", 1)); err != nil {
+								return nil, err
+							}
+							return "owner", nil
+						},
+					}
+				}); err != nil {
+					t.Fatalf("Register owner: %v", err)
+				}
+				h1, err := NewHost(HostConfig{Scope: ScopeNode, Registry: reg1, Extensions: ext})
+				if err != nil {
+					t.Fatalf("NewHost owner: %v", err)
+				}
+				if err := h1.Start(context.Background()); err != nil {
+					t.Fatalf("Start owner: %v", err)
+				}
+
+				bus := NewBus()
+				reg2 := NewRegistry()
+				instCh := make(chan *issue914Receiver, 1)
+				pubDone := make(chan error, 1)
+				if err := reg2.Register(func() *Descriptor {
+					return &Descriptor{
+						Manifest: testManifest("setupcommit_a", ScopeNode),
+						Setup: func(pctx *Context) (any, error) {
+							if err := pctx.Metrics.Add(testMetricFamily("depth", 1)); err != nil {
+								return nil, err
+							}
+							inst := newIssue914Receiver()
+							inst.block.Store(true)
+							pctx.Bus.Subscribe("setupcommit.event", func(context.Context, any) error {
+								return inst.HandlePluginEvent(context.Background(), event.Event{ID: "commit"}, issue914Emitter{})
+							})
+							go func() { pubDone <- bus.Publish(context.Background(), "setupcommit.event", nil) }()
+							select {
+							case <-inst.entered:
+							case <-time.After(time.Second):
+								return nil, errors.New("commit setup handler did not start")
+							}
+							instCh <- inst
+							return inst, nil
+						},
+					}
+				}); err != nil {
+					t.Fatalf("Register conflicting: %v", err)
+				}
+				h2, err := newHostWithHooks(HostConfig{
+					Scope: ScopeNode, Registry: reg2, Extensions: ext, Bus: bus,
+					SetupTimeout: timeout,
+				}, hostHooks{})
+				if err != nil {
+					t.Fatalf("NewHost conflicting: %v", err)
+				}
+				var inst *issue914Receiver
+				cleanupRelease := func() {
+					if inst != nil {
+						select {
+						case <-inst.release:
+						default:
+							close(inst.release)
+						}
+					}
+					_ = h2.Stop(context.Background())
+					_ = h1.Stop(context.Background())
+				}
+				t.Cleanup(cleanupRelease)
+				err = h2.Start(context.Background())
+				select {
+				case inst = <-instCh:
+				case <-time.After(time.Second):
+					t.Fatal("conflicting Setup did not publish instance")
+				}
+				if err == nil || !errors.Is(err, ErrExtensionConflict) {
+					t.Fatalf("conflicting Start error = %v, want ErrExtensionConflict", err)
+				}
+				if inst.closeCalls.Load() != 0 || inst.closed.Load() {
+					t.Fatalf("partial instance closed while epoch handler blocked: close=%d closed=%v",
+						inst.closeCalls.Load(), inst.closed.Load())
+				}
+				close(inst.release)
+				select {
+				case err := <-pubDone:
+					if err != nil {
+						t.Fatalf("commit setup handler error: %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("commit setup handler did not finish")
+				}
+				synctest.Wait()
+				if inst.sawClosed.Load() {
+					t.Fatal("handler resumed on closed partial Setup instance")
+				}
+				if inst.closeCalls.Load() != 1 || !inst.closed.Load() {
+					t.Fatalf("partial instance after drain = close=%d closed=%v, want 1/true",
+						inst.closeCalls.Load(), inst.closed.Load())
+				}
+			})
+		})
+	}
+}
+
+// TestDirectHostLifecycleCallFromDispatchHandlerFreshContextRejected914 覆盖
+// 复审附注：DispatchEvent handler 使用 fresh context.Background() 直接调用
+// Host 生命周期 API 必须快速返回 ErrLifecycleReentrant。
+func TestDirectHostLifecycleCallFromDispatchHandlerFreshContextRejected914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		var h *Host
+		caller := &issue914HostLifecycleCaller{name: "dispatchfresh914"}
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("dispatchfresh914", ScopeAccount),
+				Setup:    func(*Context) (any, error) { return caller, nil },
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		account := identityForTest()
+		var err error
+		h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		caller.host = h
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- h.DispatchEvent(context.Background(), event.Event{ID: "e"}, issue914Emitter{})
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrLifecycleReentrant) {
+				t.Fatalf("dispatch fresh-context DisablePlugin error = %v, want ErrLifecycleReentrant", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("dispatch handler fresh-context lifecycle call deadlocked")
+		}
+		if got, ok := h.Get("dispatchfresh914"); !ok || got != caller {
+			t.Fatalf("plugin mutated after rejected dispatch fresh-context call: %v/%v", got, ok)
+		}
+	})
+}
+
+type issue914HostLifecycleCaller struct {
+	host *Host
+	name string
+}
+
+func (c *issue914HostLifecycleCaller) HandlePluginEvent(context.Context, event.Event, effect.Emitter) error {
+	return c.host.DisablePlugin(context.Background(), c.name)
+}
+
 // issue914Leases 是可控时钟的内存租约实现，用于确定性验证 Leader 续约时序。
 type issue914Leases struct {
 	mu        sync.Mutex

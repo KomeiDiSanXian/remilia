@@ -62,13 +62,6 @@ func (h *Host) finishDispatchInvocation(inv *dispatchInvocation) {
 	h.mu.Unlock()
 }
 
-// hasActiveDispatch 报告某个插件名是否有在途的 DispatchEvent 调用。
-func (h *Host) hasActiveDispatch(name string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.dispatchActive[name]) > 0
-}
-
 // currentGoroutineHasDispatchInvocation 报告当前 goroutine 是否正在执行本
 // Host 的 DispatchEvent handler（#914）。
 func (h *Host) currentGoroutineHasDispatchInvocation() bool {
