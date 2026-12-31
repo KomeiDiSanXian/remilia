@@ -283,19 +283,20 @@ type ExtensionRegistry struct {
 }
 
 type extensionOwner struct {
-	key         string
-	sessionID   uint64
-	healthToken uint64
-	plugin      string
-	scope       Scope
-	account     string
-	accountRef  identity.AccountRef
-	generation  Generation
-	metrics     map[string]MetricFamily
-	health      *HealthReport
-	checks      map[string]DoctorCheck
-	routes      map[string]adminRouteRegistration
-	secrets     []string
+	key           string
+	sessionID     uint64
+	healthToken   uint64
+	plugin        string
+	scope         Scope
+	account       string
+	accountRef    identity.AccountRef
+	generation    Generation
+	metrics       map[string]MetricFamily
+	health        *HealthReport
+	checks        map[string]DoctorCheck
+	routes        map[string]adminRouteRegistration
+	secrets       []string
+	healthSecrets []string
 }
 
 type adminRouteRegistration struct {
@@ -415,18 +416,19 @@ func cloneOwner(o *extensionOwner) *extensionOwner {
 		}
 	}
 	out := &extensionOwner{
-		key:         o.key,
-		sessionID:   o.sessionID,
-		healthToken: o.healthToken,
-		plugin:      o.plugin,
-		scope:       o.scope,
-		account:     o.account,
-		accountRef:  o.accountRef,
-		generation:  o.generation,
-		metrics:     make(map[string]MetricFamily, len(o.metrics)),
-		checks:      make(map[string]DoctorCheck, len(o.checks)),
-		routes:      make(map[string]adminRouteRegistration, len(o.routes)),
-		secrets:     append([]string(nil), o.secrets...),
+		key:           o.key,
+		sessionID:     o.sessionID,
+		healthToken:   o.healthToken,
+		plugin:        o.plugin,
+		scope:         o.scope,
+		account:       o.account,
+		accountRef:    o.accountRef,
+		generation:    o.generation,
+		metrics:       make(map[string]MetricFamily, len(o.metrics)),
+		checks:        make(map[string]DoctorCheck, len(o.checks)),
+		routes:        make(map[string]adminRouteRegistration, len(o.routes)),
+		secrets:       append([]string(nil), o.secrets...),
+		healthSecrets: append([]string(nil), o.healthSecrets...),
 	}
 	for name, family := range o.metrics {
 		out.metrics[name] = cloneMetricFamily(family)
@@ -453,8 +455,10 @@ func (r *ExtensionRegistry) updateHealth(key string, token uint64, report Health
 	if owner == nil || owner.healthToken != token {
 		return ErrExtensionClosed
 	}
-	copyReport := report
+	copyReport := sanitizeHealthReport(report, mergeSecrets(owner.secrets, owner.healthSecrets))
 	owner.health = &copyReport
+	// 新健康负载替换了继承的旧报告，旧的保留 secret 随旧负载一起轮换掉。
+	owner.healthSecrets = nil
 	return nil
 }
 
@@ -476,7 +480,7 @@ func (r *ExtensionRegistry) Secrets() []string {
 	defer r.mu.RUnlock()
 	set := make(map[string]struct{})
 	for _, owner := range r.owners {
-		for _, secret := range owner.secrets {
+		for _, secret := range mergeSecrets(owner.secrets, owner.healthSecrets) {
 			if secret != "" {
 				set[secret] = struct{}{}
 			}
@@ -552,7 +556,8 @@ func (r *ExtensionRegistry) HealthWithSecrets() ([]PluginHealth, []string) {
 	var entries []entry
 	secretSet := make(map[string]struct{})
 	for key, owner := range r.owners {
-		for _, secret := range owner.secrets {
+		applicable := mergeSecrets(owner.secrets, owner.healthSecrets)
+		for _, secret := range applicable {
 			if secret != "" {
 				secretSet[secret] = struct{}{}
 			}
@@ -568,7 +573,7 @@ func (r *ExtensionRegistry) HealthWithSecrets() ([]PluginHealth, []string) {
 			Reason:     owner.health.Reason,
 			UpdatedAt:  owner.health.UpdatedAt,
 			Generation: owner.generation,
-			Secrets:    append([]string(nil), owner.secrets...),
+			Secrets:    applicable,
 		}})
 	}
 	r.mu.RUnlock()
@@ -749,11 +754,7 @@ func (r *HealthRegistrar) Set(state HealthState, reason string) error {
 	if r == nil || r.session == nil {
 		return nil
 	}
-	target := r.session.healthTarget()
-	if target == nil {
-		return ErrExtensionClosed
-	}
-	return target.setHealth(state, reason)
+	return r.session.setHealth(state, reason)
 }
 
 // DoctorRegistrar 是当前插件实例的 doctor 检查注册器。nil 安全。
@@ -797,6 +798,11 @@ type extensionSession struct {
 	accountRef  identity.AccountRef
 	generation  Generation
 	secrets     []string
+	// inherit 标记本会话是否继承上一个生命周期的扩展注册（Activate / 原位 Reload）。
+	inherit bool
+	// healthSecrets 保留被继承健康报告仍可能需要脱敏的旧配置 secret；新健康
+	// 报告替换该负载时清空，避免旧 secret 永久滞留。
+	healthSecrets []string
 
 	mu           sync.Mutex
 	closed       bool
@@ -805,6 +811,7 @@ type extensionSession struct {
 	metrics      map[string]MetricFamily
 	addedMetrics map[string]bool
 	health       *HealthReport
+	healthStaged bool
 	checks       map[string]DoctorCheck
 	addedChecks  map[string]bool
 	routes       map[string]adminRouteRegistration
@@ -812,6 +819,14 @@ type extensionSession struct {
 	// aiTools/aiAddedTools 暂存当前生命周期会话的 AI 工具（#435）。
 	aiTools      map[string]coreai.ToolRegistration
 	aiAddedTools map[string]bool
+	// aiStaged 记录本会话在提交前对继承工具集合的显式变更；提交时叠加到
+	// Hub 当前快照上，避免并发旧会话变更被暂存快照覆盖（#913）。
+	aiStaged map[string]aiToolStage
+}
+
+type aiToolStage struct {
+	remove bool
+	reg    coreai.ToolRegistration
 }
 
 func extensionOwnerKey(hostID uint64, name string) string {
@@ -863,6 +878,7 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 		accountRef:   accountRef,
 		generation:   generation,
 		secrets:      configSecrets(config, schema),
+		inherit:      inherit,
 		metrics:      make(map[string]MetricFamily),
 		addedMetrics: make(map[string]bool),
 		checks:       make(map[string]DoctorCheck),
@@ -871,6 +887,7 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 		addedRoutes:  make(map[string]bool),
 		aiTools:      make(map[string]coreai.ToolRegistration),
 		aiAddedTools: make(map[string]bool),
+		aiStaged:     make(map[string]aiToolStage),
 	}
 	if inherit {
 		if prev := h.extensions.ownerSnapshot(key); prev != nil {
@@ -883,8 +900,9 @@ func (h *Host) newExtensionSession(name string, inherit bool) *extensionSession 
 			maps.Copy(s.checks, prev.checks)
 			maps.Copy(s.routes, prev.routes)
 			if prev.health != nil {
-				copyHealth := *prev.health
+				copyHealth := sanitizeHealthReport(*prev.health, mergeSecrets(prev.secrets, prev.healthSecrets, s.secrets))
 				s.health = &copyHealth
+				s.healthSecrets = subtractSecrets(mergeSecrets(prev.secrets, prev.healthSecrets), s.secrets)
 			}
 		}
 		if h.aiTools != nil {
@@ -904,36 +922,6 @@ func (s *extensionSession) freshHealthToken() {
 	s.mu.Lock()
 	if !s.closed {
 		s.healthToken = s.registry.nextSessionID()
-	}
-	s.mu.Unlock()
-}
-
-// healthTarget 沿着已被后继生命周期接管的链找到当前生效会话（#426）。
-func (s *extensionSession) healthTarget() *extensionSession {
-	current := s
-	for hops := 0; current != nil && hops < 64; hops++ {
-		current.mu.Lock()
-		next := current.successor
-		closed := current.closed
-		current.mu.Unlock()
-		if closed {
-			return nil
-		}
-		if next == nil {
-			return current
-		}
-		current = next
-	}
-	return nil
-}
-
-func (s *extensionSession) linkSuccessor(next *extensionSession) {
-	if s == nil || next == nil || s == next {
-		return
-	}
-	s.mu.Lock()
-	if !s.closed {
-		s.successor = next
 	}
 	s.mu.Unlock()
 }
@@ -1007,35 +995,34 @@ func (s *extensionSession) addAdminRoute(route AdminRoute) error {
 }
 
 func (s *extensionSession) setHealth(state HealthState, reason string) error {
-	if !state.Valid() {
-		return fmt.Errorf("%w: unknown health state %q", ErrExtensionInvalid, state)
-	}
-	if strings.TrimSpace(reason) == "" && state != HealthHealthy {
-		return fmt.Errorf("%w: health state %q requires a reason", ErrExtensionInvalid, state)
-	}
-	now := time.Now().UTC()
-	if s.host != nil {
-		now = s.host.primitives.Now().UTC()
-	}
-	report := HealthReport{
-		State:     state,
-		Reason:    truncateText(reason, MaxPluginHealthReasonBytes),
-		UpdatedAt: now,
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrExtensionClosed
-	}
-	s.health = &report
-	if !s.committed {
+	return s.withSessionTarget(func(target *extensionSession) error {
+		if !state.Valid() {
+			return fmt.Errorf("%w: unknown health state %q", ErrExtensionInvalid, state)
+		}
+		if strings.TrimSpace(reason) == "" && state != HealthHealthy {
+			return fmt.Errorf("%w: health state %q requires a reason", ErrExtensionInvalid, state)
+		}
+		now := time.Now().UTC()
+		if target.host != nil {
+			now = target.host.primitives.Now().UTC()
+		}
+		// 入库即脱敏：当前配置 secret 与继承旧报告保留的旧 secret 都适用。
+		report := HealthReport{
+			State:     state,
+			Reason:    truncateText(redactHealthReason(reason, mergeSecrets(target.secrets, target.healthSecrets)), MaxPluginHealthReasonBytes),
+			UpdatedAt: now,
+		}
+		target.health = &report
+		target.healthStaged = true
+		target.healthSecrets = nil
+		if !target.committed {
+			return nil
+		}
+		if err := target.registry.updateHealth(target.ownerKey, target.healthToken, report); err != nil {
+			return fmt.Errorf("%w: health reporter superseded", ErrExtensionClosed)
+		}
 		return nil
-	}
-	if err := s.registry.updateHealth(s.ownerKey, s.healthToken, report); err != nil {
-		return fmt.Errorf("%w: health reporter superseded", ErrExtensionClosed)
-	}
-	return nil
+	})
 }
 
 func (s *extensionSession) commit() error {
@@ -1047,19 +1034,37 @@ func (s *extensionSession) commit() error {
 	if s.closed {
 		return ErrExtensionClosed
 	}
+	// 继承会话在提交前重新读取当前注册/健康快照，避免会话创建时的暂存快照
+	// 覆盖并发旧会话更新（#913）。
+	if s.inherit && !s.healthStaged {
+		if latest := s.registry.ownerSnapshot(s.ownerKey); latest != nil {
+			if latest.health != nil {
+				health := sanitizeHealthReport(*latest.health, mergeSecrets(latest.secrets, latest.healthSecrets, s.secrets))
+				s.health = &health
+				s.healthSecrets = subtractSecrets(mergeSecrets(latest.secrets, latest.healthSecrets, s.healthSecrets), s.secrets)
+			} else {
+				s.health = nil
+				s.healthSecrets = nil
+			}
+		}
+	}
+	if s.health == nil {
+		s.healthSecrets = nil
+	}
 	owner := &extensionOwner{
-		key:         s.ownerKey,
-		sessionID:   s.id,
-		healthToken: s.healthToken,
-		plugin:      s.plugin,
-		scope:       s.scope,
-		account:     s.account,
-		accountRef:  s.accountRef,
-		generation:  s.generation,
-		metrics:     make(map[string]MetricFamily, len(s.metrics)),
-		checks:      make(map[string]DoctorCheck, len(s.checks)),
-		routes:      make(map[string]adminRouteRegistration, len(s.routes)),
-		secrets:     append([]string(nil), s.secrets...),
+		key:           s.ownerKey,
+		sessionID:     s.id,
+		healthToken:   s.healthToken,
+		plugin:        s.plugin,
+		scope:         s.scope,
+		account:       s.account,
+		accountRef:    s.accountRef,
+		generation:    s.generation,
+		metrics:       make(map[string]MetricFamily, len(s.metrics)),
+		checks:        make(map[string]DoctorCheck, len(s.checks)),
+		routes:        make(map[string]adminRouteRegistration, len(s.routes)),
+		secrets:       append([]string(nil), s.secrets...),
+		healthSecrets: append([]string(nil), s.healthSecrets...),
 	}
 	for name, family := range s.metrics {
 		owner.metrics[name] = cloneMetricFamily(family)
@@ -1068,13 +1073,36 @@ func (s *extensionSession) commit() error {
 	maps.Copy(owner.routes, s.routes)
 	if s.health != nil {
 		health := *s.health
+		health.Reason = truncateText(redactHealthReason(health.Reason, mergeSecrets(s.secrets, s.healthSecrets)), MaxPluginHealthReasonBytes)
 		owner.health = &health
 	}
 	var prevTools []coreai.ToolRegistration
 	hasHub := s.host != nil && s.host.aiTools != nil
+	var oldAITools map[string]coreai.ToolRegistration
 	if hasHub {
 		prevTools = s.host.aiTools.OwnerTools(s.ownerKey)
-		if err := s.publishAIToolsLocked(); err != nil {
+		if s.inherit {
+			merged := make(map[string]coreai.ToolRegistration, len(prevTools)+len(s.aiStaged))
+			for _, reg := range prevTools {
+				merged[reg.Tool.Name] = reg
+			}
+			for name, stage := range s.aiStaged {
+				if stage.remove {
+					delete(merged, name)
+				} else {
+					merged[name] = stage.reg
+				}
+			}
+			if len(merged) > coreai.MaxToolsPerOwner {
+				return fmt.Errorf("%w: plugin %q exceeds %d AI tools", ErrExtensionInvalid, s.plugin, coreai.MaxToolsPerOwner)
+			}
+			oldAITools = s.aiTools
+			s.aiTools = merged
+			if err := s.publishAIToolsSnapshotLocked(aiToolSnapshotFromMap(merged)); err != nil {
+				s.aiTools = oldAITools
+				return err
+			}
+		} else if err := s.publishAIToolsLocked(); err != nil {
 			return err
 		}
 	}
@@ -1085,6 +1113,9 @@ func (s *extensionSession) commit() error {
 				s.host.aiTools.RemoveOwner(s.ownerKey)
 			} else {
 				_ = s.host.aiTools.ReplaceOwner(s.ownerKey, prevTools)
+			}
+			if oldAITools != nil {
+				s.aiTools = oldAITools
 			}
 		}
 		return err
@@ -1424,6 +1455,66 @@ func sortedSecretStrings(found map[string]struct{}) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// mergeSecrets 合并多组 secret 值并去重排序，保证健康脱敏与快照稳定。
+func mergeSecrets(groups ...[]string) []string {
+	set := make(map[string]struct{})
+	for _, group := range groups {
+		for _, secret := range group {
+			if secret != "" {
+				set[secret] = struct{}{}
+			}
+		}
+	}
+	return sortedSecretStrings(set)
+}
+
+// subtractSecrets 返回 values 中不在 remove 里的 secret（保持排序去重）。
+func subtractSecrets(values, remove []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	skip := make(map[string]struct{}, len(remove))
+	for _, secret := range remove {
+		skip[secret] = struct{}{}
+	}
+	set := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := skip[value]; ok {
+			continue
+		}
+		set[value] = struct{}{}
+	}
+	return sortedSecretStrings(set)
+}
+
+// redactHealthReason 在健康原因入库与继承时替换所有适用 secret（长值优先，
+// 避免短 secret 是长 secret 子串时留下残余片段）。
+func redactHealthReason(reason string, secrets []string) string {
+	if reason == "" || len(secrets) == 0 {
+		return reason
+	}
+	ordered := mergeSecrets(secrets)
+	sort.Slice(ordered, func(i, j int) bool {
+		if len(ordered[i]) != len(ordered[j]) {
+			return len(ordered[i]) > len(ordered[j])
+		}
+		return ordered[i] < ordered[j]
+	})
+	for _, secret := range ordered {
+		reason = strings.ReplaceAll(reason, secret, "<redacted>")
+	}
+	return reason
+}
+
+// sanitizeHealthReport 返回脱敏并限长后的健康报告副本。
+func sanitizeHealthReport(report HealthReport, secrets []string) HealthReport {
+	report.Reason = truncateText(redactHealthReason(report.Reason, secrets), MaxPluginHealthReasonBytes)
+	return report
 }
 
 func addConfigSecretString(value string, found map[string]struct{}, minLen int) {

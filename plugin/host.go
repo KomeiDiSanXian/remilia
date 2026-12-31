@@ -768,22 +768,37 @@ func (h *Host) commitExtensionSession(name string, session *extensionSession) er
 	if session == nil {
 		return nil
 	}
-	if err := session.commit(); err != nil {
-		return err
-	}
 	if h.extSessions == nil {
 		h.extSessions = make(map[string]*extensionSession)
 	}
 	prev := h.extSessions[name]
-	h.extSessions[name] = session
-	if prev != nil && prev != session {
-		if prev.healthToken == session.healthToken {
-			// Setup→Activate 或同实例重载：旧实例持有的 Health 句柄继续有效，
-			// 通过后继会话落到当前生效注册（#426）。
-			prev.linkSuccessor(session)
-		} else {
-			prev.close(false)
+	prevLocked := prev != nil && prev != session
+	if prevLocked {
+		// 持有旧会话锁跨越发布过程：旧上下文并发的 AI 工具/健康变更要么在
+		// 发布前完成并被新会话合并，要么在链接后继/关闭后转交当前会话，不能
+		// 用旧快照覆盖新注册（#913）。
+		prev.mu.Lock()
+	}
+	if err := session.commit(); err != nil {
+		if prevLocked {
+			prev.mu.Unlock()
 		}
+		return err
+	}
+	h.extSessions[name] = session
+	if prevLocked {
+		newToken := session.healthToken
+		if !prev.closed {
+			if prev.healthToken == newToken {
+				// Setup→Activate 或同实例重载：旧实例持有的 Health 句柄继续有效，
+				// 通过后继会话落到当前生效注册（#426）。
+				prev.successor = session
+			} else {
+				prev.closed = true
+				prev.committed = false
+			}
+		}
+		prev.mu.Unlock()
 	}
 	return nil
 }
@@ -2012,6 +2027,14 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		h.bumpRevisionLocked(name)
 	}
 	h.mu.Unlock()
+	// #913：新实例提交成功后按优雅关闭语义回收被替换的旧实例；返回同一
+	// 实例的幂等重载不会关闭。关闭错误只记录告警，不回滚已生效的新实例。
+	if changed {
+		if err := closePluginInstance(prev, true); err != nil && h.cfg.Logger != nil {
+			h.cfg.Logger.Warn("plugin: close replaced instance failed", "plugin", name, "error", err)
+		}
+		h.clearPluginAuthorizer(prev)
+	}
 	h.publishReloaded(ctx, name, true)
 	if changed {
 		h.publishDependencyChanged(ctx, name, true, "reloaded")
