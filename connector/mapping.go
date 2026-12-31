@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/textproto"
@@ -425,12 +427,19 @@ func ParseTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// NormalizeJSONValue 递归把 JSON 解码后的整数值 float64 转成 int64，避免模板输出
-// 科学计数法（例如大数字 ID）。非整数/超范围值保持原样。
+// NormalizeJSONValue 递归规范化 JSON 解码值：DecodeJSONPayload 已把整数保持为
+// 精确的 int64/uint64（#908），这里继续把旧路径传入的整数值 float64 转成 int64，
+// 避免模板输出科学计数法（例如大数字 ID）。非整数/超范围值保持原样。
 func NormalizeJSONValue(v any) any {
 	switch value := v.(type) {
 	case float64:
-		if math.Trunc(value) == value && value >= math.MinInt64 && value <= math.MaxInt64 {
+		// 2^63 本身不能表示为 int64；用半开区间避免 float64(math.MaxInt64)
+		// 被四舍五入成 2^63 后错误转换溢出。
+		const (
+			minInt64Float          = -1 << 63
+			maxInt64ExclusiveFloat = 1 << 63
+		)
+		if math.Trunc(value) == value && value >= minInt64Float && value < maxInt64ExclusiveFloat {
 			return int64(value)
 		}
 		return value
@@ -452,9 +461,13 @@ func NormalizeJSONValue(v any) any {
 }
 
 // DecodeJSONPayload 解码 webhook JSON body 并返回规范化值、顶层扁平字段与原始对象。
+//
+// 数字使用原始十进制文本解析（#908）：整数在 int64/uint64 范围内保持精确，
+// 避免经 float64 丢失 >2^53 的 snowflake/64 位 ID；带小数点或指数的值仍按
+// float64 语义解码，并在 NormalizeJSONValue 中保持原有整数归一化行为。
 func DecodeJSONPayload(body []byte) (payload any, flat map[string]any, err error) {
-	var decoded any
-	if err := jsonx.Unmarshal(body, &decoded); err != nil {
+	decoded, err := decodeExactJSON(body)
+	if err != nil {
 		return nil, nil, fmt.Errorf("%w: invalid json", ErrInvalidPayload)
 	}
 	decoded = NormalizeJSONValue(decoded)
@@ -463,6 +476,119 @@ func DecodeJSONPayload(body []byte) (payload any, flat map[string]any, err error
 		maps.Copy(flat, obj)
 	}
 	return decoded, flat, nil
+}
+
+// decodeExactJSON 使用 jsontext token 流解码 JSON，保留整数原始文本（#908）。
+// 语义与 encoding/json/v2 默认一致：拒绝重复成员、尾随数据与超范围数字。
+func decodeExactJSON(body []byte) (any, error) {
+	dec := jsontext.NewDecoder(bytes.NewReader(body))
+	value, err := decodeExactJSONValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := dec.ReadToken()
+	if err == nil {
+		return nil, fmt.Errorf("unexpected trailing token %q", tok.Kind())
+	}
+	if err != io.EOF {
+		return nil, err
+	}
+	return value, nil
+}
+
+func decodeExactJSONValue(dec *jsontext.Decoder) (any, error) {
+	switch kind := dec.PeekKind(); kind {
+	case '{':
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		out := make(map[string]any)
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			if keyTok.Kind() != '"' {
+				return nil, fmt.Errorf("object key must be a string, got %q", keyTok.Kind())
+			}
+			key := keyTok.Clone().String()
+			if _, exists := out[key]; exists {
+				return nil, fmt.Errorf("duplicate object member %q", key)
+			}
+			item, err := decodeExactJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = item
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case '[':
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		out := make([]any, 0)
+		for dec.PeekKind() != ']' {
+			item, err := decodeExactJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, item)
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case '"':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		return tok.Clone().String(), nil
+	case 't', 'f':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		return tok.Kind() == 't', nil
+	case 'n':
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	case '0':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		return parseExactJSONNumber(tok.Clone().String())
+	default:
+		return nil, fmt.Errorf("unexpected JSON token %q", kind)
+	}
+}
+
+func parseExactJSONNumber(raw string) (any, error) {
+	if !strings.ContainsAny(raw, ".eE") {
+		if strings.HasPrefix(raw, "-") {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				return n, nil
+			}
+		} else if u, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			if u <= math.MaxInt64 {
+				return int64(u), nil
+			}
+			return u, nil
+		}
+		// 超出 int64/uint64 的整数字面量回落到 float64；仍超出 float64
+		// 可表示范围时返回错误（与 encoding/json/v2 一致）。
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsInf(value, 0) || math.IsNaN(value) {
+		return nil, fmt.Errorf("JSON number %q out of range", raw)
+	}
+	return value, nil
 }
 
 // Parse Content-Type 辅助：取 media type 并去掉参数。

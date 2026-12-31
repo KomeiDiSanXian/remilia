@@ -348,7 +348,8 @@ func (a *Adapter) GetMessage(ctx context.Context, _, messageID string) (event.Ev
 // GetHistory 实现 transport.MessageHistoryProvider。
 //
 // chatID 支持 Decode 得到的 event.Chat.ID（私聊裸用户 ID 会按学到的会话
-// 类型路由），并兼容显式 private:<id> / group:<id> 前缀（#545）。
+// 类型路由，缓存有 TTL/容量上限，#908），并兼容显式 private:<id> / group:<id>
+// 前缀（#545）；未知或因过期/淘汰缺失的裸 ID 回落默认群聊路由。
 func (a *Adapter) GetHistory(ctx context.Context, chatID, before string, limit int) ([]event.Event, error) {
 	group, id, err := a.resolveHistoryChat(chatID)
 	if err != nil {
@@ -390,21 +391,17 @@ func (a *Adapter) rememberChatScope(chatID string, group bool) {
 	if group {
 		scope = "group"
 	}
-	a.mu.Lock()
 	if a.chatScopes == nil {
-		a.chatScopes = make(map[string]string)
+		return
 	}
-	a.chatScopes[chatID] = scope
-	a.mu.Unlock()
+	a.chatScopes.Put(chatID, scope)
 }
 
 func (a *Adapter) knownChatScope(chatID string) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.chatScopes == nil {
 		return ""
 	}
-	return a.chatScopes[chatID]
+	return a.chatScopes.Get(chatID)
 }
 
 func (a *Adapter) resolveHistoryChat(chatID string) (group bool, id string, err error) {

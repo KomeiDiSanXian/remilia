@@ -14,6 +14,8 @@ func FuzzDecodeJSONPayloadAndRender(f *testing.F) {
 		`null`,
 		`"string"`,
 		`{"big":9007199254740991}`,
+		// #908：>2^53 与 uint64 边界种子，确保精确数字路径持续被 fuzz 覆盖。
+		`{"id":9007199254740993,"max_uint64":18446744073709551615}`,
 		`not json`,
 		``,
 	} {
