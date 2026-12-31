@@ -27,6 +27,105 @@ import (
 	"github.com/KomeiDiSanXian/remilia/v2/state"
 )
 
+// ErrLifecycleReentrant 表示在插件生命周期钩子或事件处理器内再次触发生命周期
+// 操作（Disable/Reload/Enable/Stop 等）。此类调用若同步等待自身的 hook 或
+// handler 排空会自死锁，因此 Host 直接返回该错误（#914）。
+//
+//pluginlint:allow: ErrLifecycleReentrant is an immutable sentinel error.
+var ErrLifecycleReentrant = errors.New("plugin: reentrant lifecycle operation")
+
+type lifecycleContextKey struct{}
+
+type lifecycleContextMarker struct {
+	host *Host
+}
+
+func withLifecycleContext(ctx context.Context, h *Host) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, lifecycleContextKey{}, &lifecycleContextMarker{host: h})
+}
+
+func lifecycleContextBelongsTo(ctx context.Context, h *Host) bool {
+	if ctx == nil || h == nil {
+		return false
+	}
+	marker, _ := ctx.Value(lifecycleContextKey{}).(*lifecycleContextMarker)
+	return marker != nil && marker.host == h
+}
+
+// checkLifecycleContextReentrant 拒绝来自插件生命周期上下文的重入调用（#914）。
+func (h *Host) checkLifecycleContextReentrant(ctx context.Context) error {
+	if h == nil || h.hookDepth.Load() == 0 {
+		return nil
+	}
+	if lifecycleContextBelongsTo(ctx, h) {
+		return fmt.Errorf("%w: lifecycle call from active plugin hook context", ErrLifecycleReentrant)
+	}
+	return nil
+}
+
+// enterPluginHook 标记一个插件生命周期钩子正在执行；期间 Context 回调与
+// 生命周期上下文中的 Host 生命周期操作会以 ErrLifecycleReentrant 快速失败（#914）。
+func (h *Host) enterPluginHook() func() {
+	h.hookDepth.Add(1)
+	return func() { h.hookDepth.Add(-1) }
+}
+
+func (h *Host) rejectLifecycleCallback(op, target, caller string) error {
+	if h == nil {
+		return nil
+	}
+	if h.hookDepth.Load() > 0 {
+		return fmt.Errorf("%w: %s %q called from %q lifecycle hook", ErrLifecycleReentrant, op, target, caller)
+	}
+	if h.hasActiveHandler(target) {
+		return fmt.Errorf("%w: %s %q called from %q while event handlers are in flight", ErrLifecycleReentrant, op, target, caller)
+	}
+	return nil
+}
+
+func (h *Host) hasActiveHandler(name string) bool {
+	if h == nil || name == "" {
+		return false
+	}
+	if h.hasActiveDispatch(name) {
+		return true
+	}
+	return h.bus != nil && h.bus.hasActiveOwner(name)
+}
+
+func (h *Host) callSetupHook(pctx *Context, d *Descriptor) (any, error) {
+	leave := h.enterPluginHook()
+	defer leave()
+	return d.Setup(pctx)
+}
+
+func (h *Host) callActivateHook(pctx *Context, d *Descriptor) error {
+	leave := h.enterPluginHook()
+	defer leave()
+	return d.Activate(pctx)
+}
+
+func (h *Host) callReloadHook(prev any, pctx *Context, d *Descriptor) (any, error) {
+	leave := h.enterPluginHook()
+	defer leave()
+	return d.Reload(prev, pctx)
+}
+
+func (h *Host) callDeactivateHook(pctx *Context, d *Descriptor) error {
+	leave := h.enterPluginHook()
+	defer leave()
+	return d.Deactivate(pctx)
+}
+
+func (h *Host) callTeardownHook(pctx *Context, d *Descriptor) error {
+	leave := h.enterPluginHook()
+	defer leave()
+	return d.Teardown(pctx)
+}
+
 // Context 是插件 Setup/Teardown 可见的窄上下文。
 type Context struct {
 	Ctx     context.Context
@@ -212,6 +311,13 @@ type Host struct {
 	// primitives 是 Host 级时间/随机/ID 原语（#441）。
 	primitives clock.Source
 
+	// hookDepth 记录当前正在执行的插件生命周期钩子数量（#914）。
+	hookDepth atomic.Int32
+	// dispatchActive 记录按插件名索引的在途 DispatchEvent 调用；拆除实例前
+	// 必须等待其排空（#914）。dispatchQuiescing 标记正在排空/拆除的插件名。
+	dispatchActive    map[string]map[*dispatchInvocation]struct{}
+	dispatchQuiescing map[string]bool
+
 	// extensions/extSessions 保存插件扩展注册表与当前生命周期会话（#426）；
 	// 会话按 opMu 串行发布/关闭，健康上报按会话锁 + 注册表锁更新。
 	extensions  *ExtensionRegistry
@@ -280,21 +386,23 @@ func newHostWithHooks(cfg HostConfig, hooks hostHooks) (*Host, error) {
 		aiTools = coreai.NewToolHubWithParents(cfg.AIToolCatalogs...)
 	}
 	h := &Host{
-		cfg:         cfg,
-		timeoutCtx:  timeoutCtx,
-		primitives:  primitives,
-		hostID:      hostRegistrationSeq.Add(1),
-		instances:   make(map[string]any),
-		descs:       make(map[string]*Descriptor),
-		configs:     make(map[string]map[string]any),
-		deps:        make(map[string]depRecord),
-		disabled:    cloneBoolMap(cfg.Disabled),
-		revisions:   make(map[string]uint64),
-		lateSetups:  make(map[string]bool),
-		busEpochs:   make(map[string][]uint64),
-		extensions:  extensions,
-		extSessions: make(map[string]*extensionSession),
-		aiTools:     aiTools,
+		cfg:               cfg,
+		timeoutCtx:        timeoutCtx,
+		primitives:        primitives,
+		hostID:            hostRegistrationSeq.Add(1),
+		instances:         make(map[string]any),
+		descs:             make(map[string]*Descriptor),
+		configs:           make(map[string]map[string]any),
+		deps:              make(map[string]depRecord),
+		disabled:          cloneBoolMap(cfg.Disabled),
+		revisions:         make(map[string]uint64),
+		lateSetups:        make(map[string]bool),
+		busEpochs:         make(map[string][]uint64),
+		dispatchActive:    make(map[string]map[*dispatchInvocation]struct{}),
+		dispatchQuiescing: make(map[string]bool),
+		extensions:        extensions,
+		extSessions:       make(map[string]*extensionSession),
+		aiTools:           aiTools,
 	}
 	if cfg.Bus != nil {
 		// 每个 Host 用独立 owner 前缀派生总线视图：多个 Host 共享同一总线时，
@@ -375,21 +483,117 @@ func (h *Host) closeBusEpoch(name string, epoch uint64) {
 	h.bus.closeOwnerEpoch(name, epoch)
 }
 
-// closePluginBus 移除插件全部 Host 归属订阅、永久封闭其历史代次，并等待
-// 已在途的旧 handler 退出（#358/#608）。
-func (h *Host) closePluginBus(ctx context.Context, name string) error {
-	if h == nil || h.bus == nil {
-		return nil
+// pluginDrainError 表示拆除前的事件处理器排空失败；调用方据此中止拆除并
+// 保留存活实例（#914）。Unwrap 暴露底层 context 错误。
+type pluginDrainError struct {
+	name  string
+	stage string
+	err   error
+}
+
+func (e *pluginDrainError) Error() string {
+	return fmt.Sprintf("plugin: wait %s handlers for %q: %v", e.stage, e.name, e.err)
+}
+
+func (e *pluginDrainError) Unwrap() error { return e.err }
+
+func isPluginDrainError(err error) bool {
+	var target *pluginDrainError
+	return errors.As(err, &target)
+}
+
+// beginPluginDrain 暂停指定插件的新 DispatchEvent/Bus 投递，为拆除或原位
+// 重载替换做准备（#914）。必须与 abortPluginDrain 或 finishPluginDrain 配对。
+func (h *Host) beginPluginDrain(name string) {
+	if h == nil || name == "" {
+		return
 	}
-	h.bus.closeOwner(name)
+	h.mu.Lock()
+	if h.dispatchQuiescing == nil {
+		h.dispatchQuiescing = make(map[string]bool)
+	}
+	h.dispatchQuiescing[name] = true
+	h.mu.Unlock()
+	if h.bus != nil {
+		h.bus.beginOwnerDrain(name)
+	}
+}
+
+// waitPluginDrain 等待指定插件的在途 DispatchEvent 与 Bus handler 全部退出。
+func (h *Host) waitPluginDrain(ctx context.Context, name string) error {
+	if err := h.waitDispatchIdle(ctx, name); err != nil {
+		return &pluginDrainError{name: name, stage: "dispatch", err: err}
+	}
+	if h.bus != nil {
+		if err := h.bus.waitOwnerIdle(ctx, name); err != nil {
+			return &pluginDrainError{name: name, stage: "bus", err: err}
+		}
+	}
+	return nil
+}
+
+// abortPluginDrain 撤销排空暂停并恢复原有订阅/分发（#914）。
+func (h *Host) abortPluginDrain(name string) {
+	if h == nil || name == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.dispatchQuiescing, name)
+	h.mu.Unlock()
+	if h.bus != nil {
+		h.bus.abortOwnerDrain(name)
+	}
+}
+
+// finishPluginDrain 在排空成功后永久退订插件 Bus 归属并封闭历史代次（#914）。
+func (h *Host) finishPluginDrain(name string) {
+	if h == nil || name == "" {
+		return
+	}
 	h.mu.Lock()
 	epochs := append([]uint64(nil), h.busEpochs[name]...)
 	h.mu.Unlock()
-	for _, epoch := range epochs {
-		h.bus.closeOwnerEpoch(name, epoch)
+	if h.bus != nil {
+		h.bus.finishOwnerDrain(name, epochs)
 	}
-	if err := h.bus.waitOwnerIdle(ctx, name); err != nil {
-		return fmt.Errorf("plugin: wait bus handlers for %q: %w", name, err)
+}
+
+// drainPlugin 排空并永久关闭指定插件的 Bus 投递；失败时回滚暂停并保持实例
+// 可用（#914）。
+func (h *Host) drainPlugin(ctx context.Context, name string) error {
+	h.beginPluginDrain(name)
+	if err := h.waitPluginDrain(ctx, name); err != nil {
+		h.abortPluginDrain(name)
+		return err
+	}
+	h.finishPluginDrain(name)
+	return nil
+}
+
+// drainPlugins 批量排空多个插件，任一失败则整体回滚暂停（#914）。
+func (h *Host) drainPlugins(ctx context.Context, names []string) error {
+	unique := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		unique = append(unique, name)
+	}
+	for _, name := range unique {
+		h.beginPluginDrain(name)
+	}
+	for _, name := range unique {
+		if err := h.waitPluginDrain(ctx, name); err != nil {
+			for _, n := range unique {
+				h.abortPluginDrain(n)
+			}
+			return err
+		}
+	}
+	for _, name := range unique {
+		h.finishPluginDrain(name)
 	}
 	return nil
 }
@@ -407,6 +611,9 @@ func cloneBoolMap(src map[string]bool) map[string]bool {
 // Prepare 按依赖顺序 Setup 所有同 scope 插件，但不 Activate。
 // standby 可安全调用：插件不得在 Setup 中连接、起定时器或发消息。
 func (h *Host) Prepare(ctx context.Context) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	return h.prepare(ctx)
@@ -482,6 +689,9 @@ func (h *Host) prepare(ctx context.Context) error {
 
 // Activate 按依赖顺序激活已 Prepare 的插件。
 func (h *Host) Activate(ctx context.Context) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	return h.activate(ctx)
@@ -520,6 +730,9 @@ func (h *Host) activate(ctx context.Context) error {
 
 // Start 等价于 Prepare + Activate；同一 Host 上的生命周期变更整体串行化。
 func (h *Host) Start(ctx context.Context) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	if err := h.prepare(ctx); err != nil {
@@ -683,7 +896,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	// 的活动任务快照，只删除本次新增项，避免误删同前缀的其它存活任务。
 	baseJobs := h.snapshotSchedulerJobs(name)
 	if h.cfg.SetupTimeout <= 0 {
-		inst, err := d.Setup(pctx)
+		inst, err := h.callSetupHook(pctx, d)
 		if err != nil {
 			session.close(false)
 			h.invalidateSetup(name)
@@ -701,7 +914,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 		}
 		return inst, nil
 	}
-	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
+	timeoutCtx, cancel := h.timeoutCtx(pctx.Ctx, h.cfg.SetupTimeout)
 	defer cancel()
 	pctx.Ctx = timeoutCtx
 	type result struct {
@@ -710,7 +923,7 @@ func (h *Host) setupPlugin(ctx context.Context, name string, d *Descriptor) (any
 	}
 	ch := make(chan result, 1)
 	go func() {
-		inst, err := d.Setup(pctx)
+		inst, err := h.callSetupHook(pctx, d)
 		ch <- result{inst: inst, err: err}
 	}()
 	select {
@@ -1010,7 +1223,7 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 	session := h.newExtensionSession(name, true)
 	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
-		if err := d.Activate(pctx); err != nil {
+		if err := h.callActivateHook(pctx, d); err != nil {
 			session.close(false)
 			h.removeSchedulerJobs(name)
 			return fmt.Errorf("plugin: activate %q: %w", name, err)
@@ -1022,11 +1235,11 @@ func (h *Host) activatePlugin(ctx context.Context, name string, d *Descriptor) e
 		}
 		return nil
 	}
-	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
+	timeoutCtx, cancel := h.timeoutCtx(pctx.Ctx, h.cfg.SetupTimeout)
 	defer cancel()
 	pctx.Ctx = timeoutCtx
 	ch := make(chan error, 1)
-	go func() { ch <- d.Activate(pctx) }()
+	go func() { ch <- h.callActivateHook(pctx, d) }()
 	select {
 	case err := <-ch:
 		if err != nil {
@@ -1074,12 +1287,15 @@ func (h *Host) deactivateActive(ctx context.Context) {
 	active := append([]string(nil), h.active...)
 	h.mu.Unlock()
 	for _, name := range slices.Backward(active) {
-		if err := h.closePluginBus(ctx, name); err != nil && h.cfg.Logger != nil {
+		if err := h.drainPlugin(ctx, name); err != nil && h.cfg.Logger != nil {
 			h.cfg.Logger.Warn("plugin: close bus before deactivate failed", "plugin", name, "error", err)
+			continue
 		}
+		h.mu.Lock()
 		d := h.descs[name]
+		h.mu.Unlock()
 		if d != nil && d.Deactivate != nil {
-			_ = d.Deactivate(h.contextFor(ctx, name))
+			_ = h.callDeactivateHook(h.contextFor(ctx, name), d)
 		}
 	}
 	h.mu.Lock()
@@ -1101,12 +1317,20 @@ func (h *Host) reset() {
 	h.prepared = false
 	h.activated = false
 	h.generation = 0
+	h.dispatchActive = make(map[string]map[*dispatchInvocation]struct{})
+	h.dispatchQuiescing = make(map[string]bool)
 	// 保留 deps：Stop 后 DependencyStatus 仍把最近一次注入的依赖报告为
 	// present=false / stale=true；下一次 Prepare 成功开始时再重置。
 }
 
 // Stop 逆序 Deactivate，再逆序 Teardown。
+//
+// #914：先排空全部插件的在途 DispatchEvent/Bus handler；排空超时或取消时
+// 中止 Stop 并保持实例、状态与订阅完好，避免在 handler 仍运行时销毁实例。
 func (h *Host) Stop(ctx context.Context) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	h.mu.Lock()
@@ -1116,25 +1340,43 @@ func (h *Host) Stop(ctx context.Context) error {
 	}
 	order := append([]string(nil), h.order...)
 	active := append([]string(nil), h.active...)
+	names := make([]string, 0, len(order)+len(active)+len(h.instances))
+	names = append(names, order...)
+	names = append(names, active...)
+	for name := range h.instances {
+		names = append(names, name)
+	}
+	h.mu.Unlock()
+
+	if err := h.drainPlugins(ctx, names); err != nil {
+		return err
+	}
+
+	h.mu.Lock()
 	h.prepared = false
 	h.activated = false
 	h.mu.Unlock()
 
 	var errs []error
 	for _, name := range slices.Backward(active) {
-		if err := h.closePluginBus(ctx, name); err != nil {
-			errs = append(errs, fmt.Errorf("plugin: close bus %q: %w", name, err))
-		}
+		h.mu.Lock()
 		d := h.descs[name]
+		h.mu.Unlock()
 		if d == nil || d.Deactivate == nil {
 			continue
 		}
-		if err := d.Deactivate(h.contextFor(ctx, name)); err != nil {
+		if err := h.callDeactivateHook(h.contextFor(ctx, name), d); err != nil {
 			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
 		}
 	}
-	if err := h.teardown(ctx, order, true); err != nil {
-		errs = append(errs, err)
+	// 已在上方完成 Deactivate；清空 active，避免 teardown 辅助路径重复调用。
+	h.mu.Lock()
+	h.active = nil
+	h.mu.Unlock()
+	for _, name := range slices.Backward(order) {
+		if err := h.teardownPluginAfterDrain(ctx, name, true); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	h.reset()
 	if len(errs) > 0 {
@@ -1164,35 +1406,60 @@ func closePluginInstance(inst any, graceful bool) error {
 	return nil
 }
 
+// teardownPluginAfterDrain 执行已排空插件的 Deactivate/Teardown/Close 与注册
+// 清理；调用方必须已成功完成 drainPlugin/drainPlugins（#914）。
+func (h *Host) teardownPluginAfterDrain(ctx context.Context, name string, graceful bool) error {
+	var errs []error
+	// #426：先撤销指标/健康检查/路由，再调用 Teardown，避免拆除期间继续命中。
+	h.removeExtensionSession(name)
+	h.mu.Lock()
+	d := h.descs[name]
+	inst := h.instances[name]
+	active := slices.Contains(h.active, name)
+	h.mu.Unlock()
+	h.removeSchedulerJobs(name)
+	if d != nil && active && d.Deactivate != nil {
+		if err := h.callDeactivateHook(h.contextFor(ctx, name), d); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
+		}
+	}
+	if d != nil && d.Teardown != nil {
+		if err := h.callTeardownHook(h.contextFor(ctx, name), d); err != nil {
+			errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
+		}
+	}
+	if err := closePluginInstance(inst, graceful); err != nil {
+		errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
+	}
+	// #359：若被拆除实例是 engine 当前 Authorizer（如 permission 插件），
+	// 解除其所有权，确保停用后授权判定 fail closed。
+	h.clearPluginAuthorizer(inst)
+	// #358：Stop/Activate 失败回滚也必须清理引擎注册组、调度任务与总线订阅，
+	// 否则重新启动会叠加旧 handler / 定时任务或继续收到事件。
+	h.invalidateSetup(name)
+	h.mu.Lock()
+	delete(h.instances, name)
+	delete(h.descs, name)
+	delete(h.configs, name)
+	delete(h.dispatchQuiescing, name)
+	h.order = removeString(h.order, name)
+	h.active = removeString(h.active, name)
+	h.mu.Unlock()
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 func (h *Host) teardown(ctx context.Context, order []string, graceful bool) error {
+	if err := h.drainPlugins(ctx, order); err != nil {
+		return err
+	}
 	var errs []error
 	for _, name := range slices.Backward(order) {
-		// #426：先撤销指标/健康检查/路由，再调用 Teardown，避免拆除期间继续命中。
-		h.removeExtensionSession(name)
-		// #608：在调用插件 Teardown 之前关闭并等待 Bus 旧 handler 退出，
-		// 防止实例销毁后旧 handler 继续访问插件资源。
-		if err := h.closePluginBus(ctx, name); err != nil {
+		if err := h.teardownPluginAfterDrain(ctx, name, graceful); err != nil {
 			errs = append(errs, err)
 		}
-		d := h.descs[name]
-		if d != nil && d.Teardown != nil {
-			if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
-				errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
-			}
-		}
-		h.mu.Lock()
-		inst := h.instances[name]
-		h.mu.Unlock()
-		if err := closePluginInstance(inst, graceful); err != nil {
-			errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
-		}
-		// #359：若被拆除实例是 engine 当前 Authorizer（如 permission 插件），
-		// 解除其所有权，确保停用后授权判定 fail closed。
-		h.clearPluginAuthorizer(inst)
-		// #358：Stop/Activate 失败回滚也必须清理引擎注册组、调度任务与总线订阅，
-		// 否则重新启动会叠加旧 handler / 定时任务或继续收到事件。
-		h.invalidateSetup(name)
-		h.removeSchedulerJobs(name)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -1414,8 +1681,17 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 	if len(pluginSecrets) > 0 {
 		logger = slog.New(newRedactingHandler(logger.Handler(), pluginSecrets))
 	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	// 回调在生命周期钩子结束后仍可能被插件（如命令处理器）长期持有使用：
+	// 保留父 context 的值，但剥离钩子超时/取消，避免 Setup 返回后回调永久
+	// 被已取消的超时 context 拒绝（#914）。
+	callbackCtx := context.WithoutCancel(baseCtx)
+	hookCtx := withLifecycleContext(baseCtx, h)
 	return &Context{
-		Ctx:             ctx,
+		Ctx:             hookCtx,
 		Account:         h.cfg.Account,
 		Scope:           h.cfg.Scope,
 		PluginName:      name,
@@ -1430,14 +1706,23 @@ func (h *Host) contextForEngine(ctx context.Context, name string, regEngine *eng
 		Audit:           h.Audit,
 		PluginNames:     h.pluginNames,
 		PluginManifests: h.pluginManifests,
-		ReloadPlugin: func(name string) error {
-			return h.ReloadPlugin(context.Background(), name)
+		ReloadPlugin: func(target string) error {
+			if err := h.rejectLifecycleCallback("reload", target, name); err != nil {
+				return err
+			}
+			return h.ReloadPlugin(callbackCtx, target)
 		},
-		DisablePlugin: func(name string) error {
-			return h.DisablePlugin(context.Background(), name)
+		DisablePlugin: func(target string) error {
+			if err := h.rejectLifecycleCallback("disable", target, name); err != nil {
+				return err
+			}
+			return h.DisablePlugin(callbackCtx, target)
 		},
-		EnablePlugin: func(name string) error {
-			return h.EnablePlugin(context.Background(), name)
+		EnablePlugin: func(target string) error {
+			if err := h.rejectLifecycleCallback("enable", target, name); err != nil {
+				return err
+			}
+			return h.EnablePlugin(callbackCtx, target)
 		},
 		Config:       config,
 		Bus:          h.busForEpoch(name, busEpoch),
@@ -1768,6 +2053,9 @@ func (c *Context) DepStale(name string) (stale, known bool) {
 // 'reload 时依赖闭包必须仍然成立' 也是 #308 的一部分：依赖被停用后不允许
 // 依赖方通过 reload 重新进入缺服务状态。
 func (h *Host) ReloadPlugin(ctx context.Context, name string) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	return h.reloadPluginLocked(ctx, name)
@@ -1787,6 +2075,9 @@ type SchedulerConfigReloader interface {
 func (h *Host) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceConfig) error {
 	if h == nil {
 		return nil
+	}
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
 	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
@@ -1825,6 +2116,9 @@ func (h *Host) ReloadSchedulerJobs(ctx context.Context, cfg scheduler.ServiceCon
 // 恢复原配置且旧实例/旧规则继续工作。插件被显式停用时只更新待启用配置，
 // EnablePlugin 会在重新 Setup 时校验并使用新配置。
 func (h *Host) ReloadPluginConfig(ctx context.Context, name string, raw map[string]any) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	if err := validateNamedPluginConfig(h.cfg.Registry, name, raw); err != nil {
@@ -1933,8 +2227,13 @@ func (h *Host) reloadPluginLockedWithFallback(ctx context.Context, name string, 
 		return h.reloadInPlace(ctx, name, d, prev)
 	}
 
-	if err := h.teardownOne(ctx, name, true); err != nil {
-		// teardownOne 无论如何都会把实例移出表；这里只记录错误，继续重建，
+	// #914：必须在拆除旧实例前成功排空在途事件分发与 Bus handler；排空
+	// 超时/取消时中止重载并保留旧实例。
+	if err := h.drainPlugin(ctx, name); err != nil {
+		return fmt.Errorf("plugin: reload %q: %w", name, err)
+	}
+	if err := h.teardownPluginAfterDrain(ctx, name, true); err != nil {
+		// 排空成功后实例已移出表；这里只记录 teardown 钩子错误，继续重建，
 		// 否则一次 teardown 失败又会退化成"已卸载且不可重载"（#207）。
 		h.cfg.Logger.Warn("plugin: reload teardown failed", "plugin", name, "error", err)
 	}
@@ -2001,12 +2300,30 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		}
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
+	// #914：提交前暂停新分发并排空在途 DispatchEvent/Bus handler；排空失败
+	// 时回滚本次钩子副作用并保留旧实例，避免在 handler 仍运行时关闭旧实例。
+	h.beginPluginDrain(name)
+	if err := h.waitPluginDrain(ctx, name); err != nil {
+		h.abortPluginDrain(name)
+		restoreConfig()
+		session.close(false)
+		if h.cfg.Engine != nil {
+			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
+		}
+		h.closeBusEpoch(name, busEpoch)
+		h.removeNewSchedulerJobs(name, baseJobs)
+		if next != nil && !sameInstance(prev, next) {
+			closeInstance(next)
+		}
+		return fmt.Errorf("plugin: reload %q: %w", name, err)
+	}
 	// #426：仅当钩子成功且扩展注册可原子发布时才提交；冲突/失败时保留旧注册。
 	// 新实例替换旧实例时轮换健康令牌，旧实例句柄立即失效；幂等重载保留句柄。
 	if !sameInstance(prev, next) {
 		session.freshHealthToken()
 	}
 	if err := h.commitExtensionSession(name, session); err != nil {
+		h.abortPluginDrain(name)
 		restoreConfig()
 		session.close(false)
 		if h.cfg.Engine != nil {
@@ -2035,6 +2352,8 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		}
 		h.clearPluginAuthorizer(prev)
 	}
+	// 实例已替换且旧实例已关闭，恢复 Bus 订阅与 DispatchEvent 投递。
+	h.abortPluginDrain(name)
 	h.publishReloaded(ctx, name, true)
 	if changed {
 		h.publishDependencyChanged(ctx, name, true, "reloaded")
@@ -2046,13 +2365,13 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine, session *extensionSession, baseJobs map[string]struct{}) (any, error) {
 	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
-		next, err := d.Reload(prev, pctx)
+		next, err := h.callReloadHook(prev, pctx, d)
 		if err != nil {
 			session.close(false)
 		}
 		return next, err
 	}
-	timeoutCtx, cancel := h.timeoutCtx(ctx, h.cfg.SetupTimeout)
+	timeoutCtx, cancel := h.timeoutCtx(pctx.Ctx, h.cfg.SetupTimeout)
 	defer cancel()
 	pctx.Ctx = timeoutCtx
 	type result struct {
@@ -2061,7 +2380,7 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 	}
 	ch := make(chan result, 1)
 	go func() {
-		inst, err := d.Reload(prev, pctx)
+		inst, err := h.callReloadHook(prev, pctx, d)
 		ch <- result{inst: inst, err: err}
 	}()
 	select {
@@ -2111,7 +2430,9 @@ func sameInstance(a, b any) bool {
 // 只记录一条 warn）；若重建也失败，则把插件标记为停用并返回带上下文的错误，
 // 避免出现"未加载且无法重载"的幽灵状态。
 func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activate bool, cause error) error {
-	h.cleanupFailedPrepare(ctx, name)
+	if err := h.cleanupFailedPrepare(ctx, name); err != nil {
+		return fmt.Errorf("plugin: reload %q failed: %w; restore cleanup aborted: %v", name, cause, err)
+	}
 	h.mu.Lock()
 	late := h.lateSetups[name]
 	h.mu.Unlock()
@@ -2129,7 +2450,9 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 	if err := h.prepareOne(ctx, name, activate); err != nil {
 		// 两次都失败：清理第二次失败可能留下的实例/注册，再显式标记停用；
 		// EnablePlugin 仍可继续重试（例如修好配置后）。
-		h.cleanupFailedPrepare(ctx, name)
+		if cleanupErr := h.cleanupFailedPrepare(ctx, name); cleanupErr != nil {
+			return fmt.Errorf("plugin: reload %q failed: %w; restore failed: %v; cleanup aborted: %v", name, cause, err, cleanupErr)
+		}
 		h.mu.Lock()
 		h.disabled[name] = true
 		h.mu.Unlock()
@@ -2149,13 +2472,17 @@ func (h *Host) restoreAfterFailedReload(ctx context.Context, name string, activa
 }
 
 // cleanupFailedPrepare 清理一次失败 Setup/Activate 留下的实例、matcher 与调度任务。
-func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
+// 若拆除前的处理器排空失败（#914），保留存活实例并返回排空错误。
+func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) error {
 	h.mu.Lock()
 	_, hasDesc := h.descs[name]
 	_, hasInstance := h.instances[name]
 	h.mu.Unlock()
 	if hasDesc || hasInstance {
 		if err := h.teardownOne(ctx, name, false); err != nil {
+			if isPluginDrainError(err) {
+				return err
+			}
 			h.cfg.Logger.Warn("plugin: cleanup failed prepare", "plugin", name, "error", err)
 		}
 	}
@@ -2165,6 +2492,7 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 	if h.cfg.Engine != nil {
 		h.cfg.Engine.RemoveGroup(h.registrationGroup(name))
 	}
+	return nil
 }
 
 // DisablePlugin 停用一个已启动插件并移除其 matcher；有必选依赖方时拒绝。
@@ -2176,6 +2504,9 @@ func (h *Host) cleanupFailedPrepare(ctx context.Context, name string) {
 // 状态语义：state.Store 数据保留；实例、matcher、scheduler 条目与 Bus 订阅被清理，
 // EnablePlugin 会重新 Setup（由插件自行从 state.Store 恢复）。
 func (h *Host) DisablePlugin(ctx context.Context, name string) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	h.mu.Lock()
@@ -2201,10 +2532,15 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 	}
 	h.mu.Unlock()
 
-	// #281：teardownOne 无论成功与否都会把实例移出表。teardown 报错时也
-	// 必须标记停用并移除 matcher，否则插件停在“未加载且未停用”的幽灵态，
+	// #914：先排空在途分发/Bus handler；排空失败时中止停用并保持实例、
+	// 订阅与启用状态不变。
+	if err := h.drainPlugin(ctx, name); err != nil {
+		return err
+	}
+	// #281：teardownPluginAfterDrain 无论钩子是否报错都会把实例移出表。teardown
+	// 报错时也必须标记停用并移除 matcher，否则插件停在“未加载且未停用”的幽灵态，
 	// EnablePlugin 会误判为“已启用”而直接返回 nil。
-	teardownErr := h.teardownOne(ctx, name, false)
+	teardownErr := h.teardownPluginAfterDrain(ctx, name, false)
 	h.invalidateSetup(name)
 	h.mu.Lock()
 	h.disabled[name] = true
@@ -2220,6 +2556,9 @@ func (h *Host) DisablePlugin(ctx context.Context, name string) error {
 // #306：启用前重新校验必选依赖闭包；依赖被停用或未加载时保持停用状态并返回
 // 可读错误（提示先启用哪个依赖），不再让插件带着缺失服务启动。
 func (h *Host) EnablePlugin(ctx context.Context, name string) error {
+	if err := h.checkLifecycleContextReentrant(ctx); err != nil {
+		return err
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	h.mu.Lock()
@@ -2251,10 +2590,13 @@ func (h *Host) EnablePlugin(ctx context.Context, name string) error {
 	if err := h.prepareOne(ctx, name, activated); err != nil {
 		// #207：启用失败时清理半成品并恢复停用标记，
 		// 否则插件会停在"未加载且未停用"的中间态，ReloadPlugin 也无法再碰它。
-		h.cleanupFailedPrepare(ctx, name)
+		cleanupErr := h.cleanupFailedPrepare(ctx, name)
 		h.mu.Lock()
 		h.disabled[name] = true
 		h.mu.Unlock()
+		if cleanupErr != nil {
+			return errors.Join(err, cleanupErr)
+		}
 		return err
 	}
 	h.publishLoaded(ctx, name)
@@ -2296,7 +2638,9 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 		if err := h.activatePlugin(ctx, name, d); err != nil {
 			// #358：Activate 失败不能留下已安装实例、注册组或订阅，否则
 			// Get/依赖解析仍能拿到半成品并导致重试重复 handler。
-			h.cleanupFailedPrepare(ctx, name)
+			if cleanupErr := h.cleanupFailedPrepare(ctx, name); cleanupErr != nil {
+				return errors.Join(err, cleanupErr)
+			}
 			return err
 		}
 		h.mu.Lock()
@@ -2307,43 +2651,10 @@ func (h *Host) prepareOne(ctx context.Context, name string, activate bool) error
 }
 
 func (h *Host) teardownOne(ctx context.Context, name string, graceful bool) error {
-	var errs []error
-	// #426：在 Deactivate/Teardown 之前立即撤销扩展注册，保证拆除后不再命中。
-	h.removeExtensionSession(name)
-	// #608：先关闭该插件的 Bus 订阅并等待在途 handler，再执行 Deactivate/Teardown。
-	if err := h.closePluginBus(ctx, name); err != nil {
-		errs = append(errs, err)
+	if err := h.drainPlugin(ctx, name); err != nil {
+		return err
 	}
-	h.mu.Lock()
-	d := h.descs[name]
-	inst := h.instances[name]
-	active := slices.Contains(h.active, name)
-	h.mu.Unlock()
-	h.removeSchedulerJobs(name)
-	if d != nil && active && d.Deactivate != nil {
-		if err := d.Deactivate(h.contextFor(ctx, name)); err != nil {
-			errs = append(errs, fmt.Errorf("plugin: deactivate %q: %w", name, err))
-		}
-	}
-	if d != nil && d.Teardown != nil {
-		if err := d.Teardown(h.contextFor(ctx, name)); err != nil {
-			errs = append(errs, fmt.Errorf("plugin: teardown %q: %w", name, err))
-		}
-	}
-	if err := closePluginInstance(inst, graceful); err != nil {
-		errs = append(errs, fmt.Errorf("plugin: close %q: %w", name, err))
-	}
-	h.clearPluginAuthorizer(inst)
-	// #358：关闭注册代次并移除 matcher；同时封闭全部历史 Bus 代次。
-	h.invalidateSetup(name)
-	h.mu.Lock()
-	delete(h.instances, name)
-	delete(h.descs, name)
-	delete(h.configs, name)
-	h.order = removeString(h.order, name)
-	h.active = removeString(h.active, name)
-	h.mu.Unlock()
-	return errors.Join(errs...)
+	return h.teardownPluginAfterDrain(ctx, name, graceful)
 }
 
 // checkDependentsLocked 拒绝停用/重载仍被必选依赖的插件（#308）。

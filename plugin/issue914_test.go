@@ -1,0 +1,1388 @@
+package plugin
+
+// #914 回归测试：生命周期回调重入与上下文传播、DispatchEvent/Bus 拆除排空
+// （超时/取消中止拆除并保留实例）、以及 Leader 在慢 Start/OnActive 期间立即续约
+// 与失租 fencing。
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/event"
+	"github.com/KomeiDiSanXian/remilia/v2/lease"
+)
+
+func issue914InvokeLifecycleCallback(op string, pctx *Context, target string) error {
+	switch op {
+	case "disable":
+		return pctx.DisablePlugin(target)
+	case "reload":
+		return pctx.ReloadPlugin(target)
+	case "enable":
+		return pctx.EnablePlugin(target)
+	default:
+		return errors.New("unknown callback op")
+	}
+}
+
+// TestContextLifecycleCallbacksFromBusHandlerRejected914 复现 #914 探针：
+// pctx.DisablePlugin/ReloadPlugin/EnablePlugin 在 Bus handler 内调用不得死锁，
+// 必须快速返回 typed 重入错误且不破坏插件状态；离开 handler 后回调仍可用。
+func TestContextLifecycleCallbacksFromBusHandlerRejected914(t *testing.T) {
+	for _, op := range []string{"disable", "reload", "enable"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bus := NewBus()
+				reg := NewRegistry()
+				var pctxRef *Context
+				if err := reg.Register(func() *Descriptor {
+					return &Descriptor{
+						Manifest: testManifest("selfcb", ScopeAccount),
+						Setup: func(pctx *Context) (any, error) {
+							pctxRef = pctx
+							pctx.Bus.Subscribe("cb.event", func(context.Context, any) error {
+								return issue914InvokeLifecycleCallback(op, pctx, "selfcb")
+							})
+							return "selfcb", nil
+						},
+					}
+				}); err != nil {
+					t.Fatalf("Register: %v", err)
+				}
+				account := identityForTest()
+				h, err := NewHost(HostConfig{
+					Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+				})
+				if err != nil {
+					t.Fatalf("NewHost: %v", err)
+				}
+				t.Cleanup(func() { _ = h.Stop(context.Background()) })
+				if err := h.Start(context.Background()); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+
+				done := make(chan error, 1)
+				go func() { done <- bus.Publish(context.Background(), "cb.event", nil) }()
+				select {
+				case err := <-done:
+					if !errors.Is(err, ErrLifecycleReentrant) {
+						t.Fatalf("pctx.%s from bus handler error = %v, want ErrLifecycleReentrant", op, err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("pctx.%s from bus handler deadlocked", op)
+				}
+				if _, ok := h.Get("selfcb"); !ok {
+					t.Fatalf("plugin missing after rejected %s", op)
+				}
+				if h.Disabled("selfcb") {
+					t.Fatalf("plugin disabled after rejected %s", op)
+				}
+
+				// 离开 handler 后同一 Context 回调必须可用，且后续重复停用幂等。
+				if err := pctxRef.DisablePlugin("selfcb"); err != nil {
+					t.Fatalf("pctx.DisablePlugin outside handler: %v", err)
+				}
+				if h.Loaded("selfcb") || !h.Disabled("selfcb") {
+					t.Fatalf("plugin state after disable: loaded=%v disabled=%v", h.Loaded("selfcb"), h.Disabled("selfcb"))
+				}
+				if err := pctxRef.DisablePlugin("selfcb"); err != nil {
+					t.Fatalf("repeated pctx.DisablePlugin: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// TestContextLifecycleCallbacksFromLifecycleHooksRejected914 验证从 Setup/
+// Activate/Reload/Deactivate/Teardown 内调用生命周期回调均快速返回 typed
+// 重入错误，不会等待 opMu 自死锁（正常/异常/边界行为矩阵）。
+func TestContextLifecycleCallbacksFromLifecycleHooksRejected914(t *testing.T) {
+	hookNames := []string{"setup", "activate", "reload", "deactivate", "teardown"}
+	ops := []string{"disable", "reload", "enable"}
+	for _, hook := range hookNames {
+		for _, op := range ops {
+			t.Run(hook+"/"+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					reg := NewRegistry()
+					var callbackErr error
+					record := func(pctx *Context) {
+						callbackErr = issue914InvokeLifecycleCallback(op, pctx, "hookcb")
+					}
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("hookcb", ScopeAccount),
+							Setup: func(pctx *Context) (any, error) {
+								if hook == "setup" {
+									record(pctx)
+								}
+								return "hookcb", nil
+							},
+							Activate: func(pctx *Context) error {
+								if hook == "activate" {
+									record(pctx)
+								}
+								return nil
+							},
+							Reload: func(prev any, pctx *Context) (any, error) {
+								if hook == "reload" {
+									record(pctx)
+								}
+								return prev, nil
+							},
+							Deactivate: func(pctx *Context) error {
+								if hook == "deactivate" {
+									record(pctx)
+								}
+								return nil
+							},
+							Teardown: func(pctx *Context) error {
+								if hook == "teardown" {
+									record(pctx)
+								}
+								return nil
+							},
+						}
+					}); err != nil {
+						t.Fatalf("Register: %v", err)
+					}
+					account := identityForTest()
+					h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+					if err != nil {
+						t.Fatalf("NewHost: %v", err)
+					}
+					runGuarded := func(name string, fn func() error) error {
+						done := make(chan error, 1)
+						go func() { done <- fn() }()
+						select {
+						case err := <-done:
+							return err
+						case <-time.After(time.Second):
+							t.Fatalf("%s: lifecycle hook callback deadlocked", name)
+							return nil
+						}
+					}
+
+					ctx := context.Background()
+					if err := runGuarded("Start", func() error { return h.Start(ctx) }); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+					switch hook {
+					case "setup", "activate":
+						if callbackErr == nil {
+							t.Fatalf("%s did not invoke callback", hook)
+						}
+					case "reload":
+						if err := runGuarded("ReloadPlugin", func() error { return h.ReloadPlugin(ctx, "hookcb") }); err != nil {
+							t.Fatalf("ReloadPlugin: %v", err)
+						}
+					case "deactivate", "teardown":
+						if err := runGuarded("Stop", func() error { return h.Stop(ctx) }); err != nil {
+							t.Fatalf("Stop: %v", err)
+						}
+					}
+					if hook == "setup" || hook == "activate" || hook == "reload" {
+						if _, ok := h.Get("hookcb"); !ok {
+							t.Fatalf("plugin removed by rejected callback in %s", hook)
+						}
+						if err := runGuarded("cleanup Stop", func() error { return h.Stop(ctx) }); err != nil {
+							t.Fatalf("cleanup Stop: %v", err)
+						}
+					}
+					if !errors.Is(callbackErr, ErrLifecycleReentrant) {
+						t.Fatalf("%s pctx.%s error = %v, want ErrLifecycleReentrant", hook, op, callbackErr)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestDirectHostLifecycleCallFromHookContextRejected914 验证通过生命周期上下文
+// （pctx.Ctx，含已超时 context 派生的值）直接调用 Host 生命周期 API 也会在
+// 钩子执行期间返回 typed 重入错误。
+func TestDirectHostLifecycleCallFromHookContextRejected914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		var h *Host
+		var gotErr error
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("directcb", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					gotErr = h.DisablePlugin(pctx.Ctx, "directcb")
+					return "directcb", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		account := identityForTest()
+		var err error
+		h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		done := make(chan error, 1)
+		go func() { done <- h.Start(context.Background()) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("direct lifecycle call from hook context deadlocked")
+		}
+		if !errors.Is(gotErr, ErrLifecycleReentrant) {
+			t.Fatalf("direct DisablePlugin(pctx.Ctx) error = %v, want ErrLifecycleReentrant", gotErr)
+		}
+	})
+}
+
+type issue914Receiver struct {
+	block         atomic.Bool
+	entered       chan struct{}
+	release       chan struct{}
+	enteredOnce   sync.Once
+	calls         atomic.Int32
+	teardownCalls atomic.Int32
+	closeCalls    atomic.Int32
+	closed        atomic.Bool
+	sawClosed     atomic.Bool
+}
+
+func newIssue914Receiver() *issue914Receiver {
+	return &issue914Receiver{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (r *issue914Receiver) HandlePluginEvent(context.Context, event.Event, effect.Emitter) error {
+	r.calls.Add(1)
+	if r.block.Load() {
+		r.enteredOnce.Do(func() { close(r.entered) })
+		<-r.release
+		if r.closed.Load() {
+			r.sawClosed.Store(true)
+		}
+	}
+	return nil
+}
+
+func (r *issue914Receiver) Close() error {
+	r.closeCalls.Add(1)
+	r.closed.Store(true)
+	return nil
+}
+
+type issue914Emitter struct{}
+
+func (issue914Emitter) Emit(context.Context, effect.Effect) error { return nil }
+
+// TestDispatchAndBusDrainCancellationAbortsTeardown914 复现 #914 探针：
+// Bus handler 或 EventReceiver handler 阻塞期间，DisablePlugin 遇到取消/超时
+// 必须中止拆除并保留实例与订阅；释放 handler 后分发恢复；随后重试停用成功
+// （取消/异常/恢复/幂等行为矩阵）。
+func TestDispatchAndBusDrainCancellationAbortsTeardown914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		for _, mode := range []string{"cancel", "deadline"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					bus := NewBus()
+					reg := NewRegistry()
+					receiver := newIssue914Receiver()
+					receiver.block.Store(true)
+					var releaseOnce sync.Once
+					release := func() { releaseOnce.Do(func() { close(receiver.release) }) }
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("drainp", ScopeAccount),
+							Setup: func(pctx *Context) (any, error) {
+								pctx.Bus.Subscribe("drain.event", func(context.Context, any) error {
+									return receiver.HandlePluginEvent(context.Background(), event.Event{ID: "bus"}, issue914Emitter{})
+								})
+								return receiver, nil
+							},
+							Teardown: func(*Context) error {
+								receiver.teardownCalls.Add(1)
+								return nil
+							},
+						}
+					}); err != nil {
+						t.Fatalf("Register: %v", err)
+					}
+					account := identityForTest()
+					h, err := NewHost(HostConfig{
+						Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+					})
+					if err != nil {
+						t.Fatalf("NewHost: %v", err)
+					}
+					t.Cleanup(func() {
+						release()
+						_ = h.Stop(context.Background())
+					})
+					if err := h.Start(context.Background()); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+
+					handlerDone := make(chan error, 1)
+					if kind == "bus" {
+						go func() { handlerDone <- bus.Publish(context.Background(), "drain.event", nil) }()
+					} else {
+						go func() {
+							handlerDone <- h.DispatchEvent(context.Background(), event.Event{ID: "e"}, issue914Emitter{})
+						}()
+					}
+					select {
+					case <-receiver.entered:
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not start", kind)
+					}
+
+					var disableCtx context.Context
+					var cancel context.CancelFunc
+					if mode == "deadline" {
+						disableCtx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+					} else {
+						disableCtx, cancel = context.WithCancel(context.Background())
+					}
+					defer cancel()
+					disableDone := make(chan error, 1)
+					go func() { disableDone <- h.DisablePlugin(disableCtx, "drainp") }()
+					var disableErr error
+					if mode == "cancel" {
+						synctest.Wait()
+						select {
+						case err := <-disableDone:
+							t.Fatalf("DisablePlugin returned while handler blocked: %v", err)
+						default:
+						}
+						if receiver.teardownCalls.Load() != 0 || receiver.closeCalls.Load() != 0 || receiver.closed.Load() {
+							t.Fatalf("teardown/close ran while handler blocked: teardown=%d close=%d closed=%v",
+								receiver.teardownCalls.Load(), receiver.closeCalls.Load(), receiver.closed.Load())
+						}
+						if _, ok := h.Get("drainp"); !ok || h.Disabled("drainp") {
+							t.Fatalf("instance not preserved during drain: present=%v disabled=%v", ok, h.Disabled("drainp"))
+						}
+
+						// 排空期间新分发必须被拒绝（跳过），不能命中旧实例。
+						if err := h.DispatchEvent(context.Background(), event.Event{ID: "while-draining"}, issue914Emitter{}); err != nil {
+							t.Fatalf("DispatchEvent while draining: %v", err)
+						}
+						if kind == "bus" {
+							if err := bus.Publish(context.Background(), "drain.event", nil); err != nil {
+								t.Fatalf("Publish while draining: %v", err)
+							}
+						}
+						if receiver.calls.Load() != 1 {
+							t.Fatalf("in-flight handler count changed while draining: calls=%d, want 1", receiver.calls.Load())
+						}
+
+						cancel()
+						select {
+						case disableErr = <-disableDone:
+						case <-time.After(time.Second):
+							t.Fatalf("DisablePlugin did not return after %s", mode)
+						}
+					} else {
+						select {
+						case disableErr = <-disableDone:
+						case <-time.After(time.Second):
+							t.Fatalf("DisablePlugin deadline did not abort drain")
+						}
+						if receiver.teardownCalls.Load() != 0 || receiver.closeCalls.Load() != 0 || receiver.closed.Load() {
+							t.Fatalf("teardown/close ran with expired drain deadline: teardown=%d close=%d closed=%v",
+								receiver.teardownCalls.Load(), receiver.closeCalls.Load(), receiver.closed.Load())
+						}
+						if _, ok := h.Get("drainp"); !ok || h.Disabled("drainp") {
+							t.Fatalf("instance not preserved after deadline abort: present=%v disabled=%v", ok, h.Disabled("drainp"))
+						}
+					}
+					if mode == "cancel" && !errors.Is(disableErr, context.Canceled) {
+						t.Fatalf("DisablePlugin cancel error = %v, want context.Canceled", disableErr)
+					}
+					if mode == "deadline" && !errors.Is(disableErr, context.DeadlineExceeded) {
+						t.Fatalf("DisablePlugin deadline error = %v, want context.DeadlineExceeded", disableErr)
+					}
+					if !isPluginDrainError(disableErr) {
+						t.Fatalf("DisablePlugin error = %v, want drain error", disableErr)
+					}
+					if receiver.teardownCalls.Load() != 0 || receiver.closeCalls.Load() != 0 || receiver.closed.Load() {
+						t.Fatalf("teardown/close ran after aborted drain: teardown=%d close=%d closed=%v",
+							receiver.teardownCalls.Load(), receiver.closeCalls.Load(), receiver.closed.Load())
+					}
+					if _, ok := h.Get("drainp"); !ok {
+						t.Fatal("instance removed after aborted drain")
+					}
+
+					release()
+					select {
+					case err := <-handlerDone:
+						if err != nil {
+							t.Fatalf("blocked handler error after release: %v", err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not finish after release", kind)
+					}
+
+					// 中止排空必须恢复 Bus 订阅与 DispatchEvent 投递。
+					receiver.block.Store(false)
+					if kind == "bus" {
+						if err := bus.Publish(context.Background(), "drain.event", nil); err != nil {
+							t.Fatalf("Publish after aborted drain: %v", err)
+						}
+					} else {
+						if err := h.DispatchEvent(context.Background(), event.Event{ID: "after-abort"}, issue914Emitter{}); err != nil {
+							t.Fatalf("DispatchEvent after aborted drain: %v", err)
+						}
+					}
+					if receiver.calls.Load() != 2 {
+						t.Fatalf("handler calls after restored delivery = %d, want 2", receiver.calls.Load())
+					}
+
+					// 重试停用成功并幂等。
+					if err := h.DisablePlugin(context.Background(), "drainp"); err != nil {
+						t.Fatalf("retry DisablePlugin: %v", err)
+					}
+					if receiver.teardownCalls.Load() != 1 || receiver.closeCalls.Load() != 1 || !receiver.closed.Load() {
+						t.Fatalf("teardown after retry = %d close=%d closed=%v, want 1/1/true",
+							receiver.teardownCalls.Load(), receiver.closeCalls.Load(), receiver.closed.Load())
+					}
+					if _, ok := h.Get("drainp"); ok || !h.Disabled("drainp") {
+						t.Fatalf("plugin after retry disable: present=%v disabled=%v", ok, h.Disabled("drainp"))
+					}
+					if err := h.DisablePlugin(context.Background(), "drainp"); err != nil {
+						t.Fatalf("idempotent DisablePlugin: %v", err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestDispatchAndBusDrainWaitsBeforeTeardown914 覆盖组件契约：Disable/Reload/
+// Stop 在调用 Teardown/Close 前必须等待在途 Bus/Dispatch handler 退出；handler
+// 恢复时实例尚未关闭。
+func TestDispatchAndBusDrainWaitsBeforeTeardown914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		for _, op := range []string{"disable", "reload", "stop"} {
+			t.Run(kind+"/"+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					bus := NewBus()
+					reg := NewRegistry()
+					receiver := newIssue914Receiver()
+					receiver.block.Store(true)
+					var releaseOnce sync.Once
+					release := func() { releaseOnce.Do(func() { close(receiver.release) }) }
+					var setups atomic.Int32
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("waitp", ScopeAccount),
+							Setup: func(pctx *Context) (any, error) {
+								setups.Add(1)
+								inst := newIssue914Receiver()
+								if setups.Load() == 1 {
+									inst = receiver
+									pctx.Bus.Subscribe("wait.event", func(context.Context, any) error {
+										return inst.HandlePluginEvent(context.Background(), event.Event{ID: "bus"}, issue914Emitter{})
+									})
+								}
+								return inst, nil
+							},
+							Teardown: func(*Context) error {
+								receiver.teardownCalls.Add(1)
+								return nil
+							},
+						}
+					}); err != nil {
+						t.Fatalf("Register: %v", err)
+					}
+					account := identityForTest()
+					h, err := NewHost(HostConfig{
+						Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+					})
+					if err != nil {
+						t.Fatalf("NewHost: %v", err)
+					}
+					t.Cleanup(func() {
+						release()
+						_ = h.Stop(context.Background())
+					})
+					if err := h.Start(context.Background()); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+
+					handlerDone := make(chan error, 1)
+					if kind == "bus" {
+						go func() { handlerDone <- bus.Publish(context.Background(), "wait.event", nil) }()
+					} else {
+						go func() {
+							handlerDone <- h.DispatchEvent(context.Background(), event.Event{ID: "e"}, issue914Emitter{})
+						}()
+					}
+					select {
+					case <-receiver.entered:
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not start", kind)
+					}
+
+					opDone := make(chan error, 1)
+					go func() {
+						switch op {
+						case "disable":
+							opDone <- h.DisablePlugin(context.Background(), "waitp")
+						case "reload":
+							opDone <- h.ReloadPlugin(context.Background(), "waitp")
+						default:
+							opDone <- h.Stop(context.Background())
+						}
+					}()
+					synctest.Wait()
+					select {
+					case err := <-opDone:
+						t.Fatalf("%s returned before blocked handler exited: %v", op, err)
+					default:
+					}
+					if receiver.teardownCalls.Load() != 0 || receiver.closeCalls.Load() != 0 || receiver.closed.Load() {
+						t.Fatalf("%s tore down while handler blocked: teardown=%d close=%d closed=%v",
+							op, receiver.teardownCalls.Load(), receiver.closeCalls.Load(), receiver.closed.Load())
+					}
+
+					release()
+					select {
+					case err := <-handlerDone:
+						if err != nil {
+							t.Fatalf("handler error: %v", err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not finish", kind)
+					}
+					select {
+					case err := <-opDone:
+						if err != nil {
+							t.Fatalf("%s: %v", op, err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("%s did not return after handler exit", op)
+					}
+					if receiver.sawClosed.Load() {
+						t.Fatalf("%s: handler resumed on closed instance", op)
+					}
+					if receiver.teardownCalls.Load() != 1 || receiver.closeCalls.Load() != 1 {
+						t.Fatalf("%s teardown=%d close=%d, want 1/1", op, receiver.teardownCalls.Load(), receiver.closeCalls.Load())
+					}
+					if op == "reload" && setups.Load() != 2 {
+						t.Fatalf("reload setup count = %d, want 2", setups.Load())
+					}
+					if op != "stop" {
+						if err := h.Stop(context.Background()); err != nil {
+							t.Fatalf("cleanup Stop: %v", err)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestDispatchEventAfterStopIsNotDeliveredToTornDownInstance914 验证 Stop 后
+// DispatchEvent 不再投递到已拆除/关闭实例。
+func TestDispatchEventAfterStopIsNotDeliveredToTornDownInstance914(t *testing.T) {
+	reg := NewRegistry()
+	receiver := newIssue914Receiver()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("stopp", ScopeAccount),
+			Setup:    func(*Context) (any, error) { return receiver, nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.DispatchEvent(context.Background(), event.Event{ID: "prepared-false"}, issue914Emitter{}); err != nil {
+		t.Fatalf("DispatchEvent before Start: %v", err)
+	}
+	if receiver.calls.Load() != 0 {
+		t.Fatalf("DispatchEvent before Start invoked receiver: %d", receiver.calls.Load())
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := h.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !receiver.closed.Load() {
+		t.Fatal("receiver not closed by Stop")
+	}
+	if err := h.DispatchEvent(context.Background(), event.Event{ID: "post-stop"}, issue914Emitter{}); err != nil {
+		t.Fatalf("DispatchEvent after Stop: %v", err)
+	}
+	if receiver.calls.Load() != 0 {
+		t.Fatalf("DispatchEvent after Stop invoked torn-down receiver: %d", receiver.calls.Load())
+	}
+}
+
+// TestReloadAndStopDrainCancellationAbortTeardown914 验证 Reload（Teardown+Setup
+// 路径）与 Stop 的排空取消同样中止拆除、保留旧实例，并在重试后恢复一致状态。
+func TestReloadAndStopDrainCancellationAbortTeardown914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		for _, op := range []string{"reload", "stop"} {
+			t.Run(kind+"/"+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					bus := NewBus()
+					reg := NewRegistry()
+					var mu sync.Mutex
+					var receivers []*issue914Receiver
+					var setups, teardowns atomic.Int32
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("abortp", ScopeAccount),
+							Setup: func(pctx *Context) (any, error) {
+								inst := newIssue914Receiver()
+								mu.Lock()
+								if len(receivers) == 0 {
+									inst.block.Store(true)
+								}
+								receivers = append(receivers, inst)
+								mu.Unlock()
+								setups.Add(1)
+								pctx.Bus.Subscribe("abort.event", func(context.Context, any) error {
+									return inst.HandlePluginEvent(context.Background(), event.Event{ID: "bus"}, issue914Emitter{})
+								})
+								return inst, nil
+							},
+							Teardown: func(*Context) error {
+								teardowns.Add(1)
+								return nil
+							},
+						}
+					}); err != nil {
+						t.Fatalf("Register: %v", err)
+					}
+					getReceiver := func(i int) *issue914Receiver {
+						mu.Lock()
+						defer mu.Unlock()
+						if i >= len(receivers) {
+							t.Fatalf("receiver %d missing (have %d)", i, len(receivers))
+						}
+						return receivers[i]
+					}
+					account := identityForTest()
+					h, err := NewHost(HostConfig{
+						Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+					})
+					if err != nil {
+						t.Fatalf("NewHost: %v", err)
+					}
+					var releaseOnce sync.Once
+					release := func() { releaseOnce.Do(func() { close(getReceiver(0).release) }) }
+					t.Cleanup(func() {
+						release()
+						_ = h.Stop(context.Background())
+					})
+					if err := h.Start(context.Background()); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+					first := getReceiver(0)
+
+					handlerDone := make(chan error, 1)
+					if kind == "bus" {
+						go func() { handlerDone <- bus.Publish(context.Background(), "abort.event", nil) }()
+					} else {
+						go func() {
+							handlerDone <- h.DispatchEvent(context.Background(), event.Event{ID: "e"}, issue914Emitter{})
+						}()
+					}
+					select {
+					case <-first.entered:
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not start", kind)
+					}
+
+					opCtx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					opDone := make(chan error, 1)
+					go func() {
+						if op == "reload" {
+							opDone <- h.ReloadPlugin(opCtx, "abortp")
+						} else {
+							opDone <- h.Stop(opCtx)
+						}
+					}()
+					synctest.Wait()
+					select {
+					case err := <-opDone:
+						t.Fatalf("%s returned while handler blocked: %v", op, err)
+					default:
+					}
+					if teardowns.Load() != 0 || first.closeCalls.Load() != 0 || first.closed.Load() {
+						t.Fatalf("%s tore down during blocked drain: teardowns=%d close=%d closed=%v",
+							op, teardowns.Load(), first.closeCalls.Load(), first.closed.Load())
+					}
+					if got, ok := h.Get("abortp"); !ok || got != first {
+						t.Fatalf("%s replaced/removed instance during blocked drain: got=%v ok=%v", op, got, ok)
+					}
+					cancel()
+					select {
+					case err := <-opDone:
+						if !errors.Is(err, context.Canceled) || !isPluginDrainError(err) {
+							t.Fatalf("%s cancel error = %v, want drain context.Canceled", op, err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("%s did not abort after cancel", op)
+					}
+					if teardowns.Load() != 0 || first.closeCalls.Load() != 0 || first.closed.Load() {
+						t.Fatalf("%s tore down after aborted drain: teardowns=%d close=%d closed=%v",
+							op, teardowns.Load(), first.closeCalls.Load(), first.closed.Load())
+					}
+					if got, ok := h.Get("abortp"); !ok || got != first {
+						t.Fatalf("%s instance lost after aborted drain: got=%v ok=%v", op, got, ok)
+					}
+					release()
+					select {
+					case err := <-handlerDone:
+						if err != nil {
+							t.Fatalf("handler error: %v", err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not finish", kind)
+					}
+					first.block.Store(false)
+
+					if op == "reload" {
+						if err := h.ReloadPlugin(context.Background(), "abortp"); err != nil {
+							t.Fatalf("retry ReloadPlugin: %v", err)
+						}
+						if setups.Load() != 2 || teardowns.Load() != 1 || first.closeCalls.Load() != 1 {
+							t.Fatalf("reload retry counts: setups=%d teardowns=%d close=%d, want 2/1/1",
+								setups.Load(), teardowns.Load(), first.closeCalls.Load())
+						}
+						second := getReceiver(1)
+						if got, ok := h.Get("abortp"); !ok || got != second {
+							t.Fatalf("instance after reload retry = %v/%v, want second", got, ok)
+						}
+						if err := h.Stop(context.Background()); err != nil {
+							t.Fatalf("cleanup Stop: %v", err)
+						}
+					} else {
+						if err := h.Stop(context.Background()); err != nil {
+							t.Fatalf("retry Stop: %v", err)
+						}
+						if teardowns.Load() != 1 || first.closeCalls.Load() != 1 || h.Generation() != 0 {
+							t.Fatalf("stop retry: teardowns=%d close=%d gen=%d",
+								teardowns.Load(), first.closeCalls.Load(), h.Generation())
+						}
+						if _, ok := h.Get("abortp"); ok {
+							t.Fatal("instance survived retry Stop")
+						}
+						if err := h.Stop(context.Background()); err != nil {
+							t.Fatalf("idempotent Stop: %v", err)
+						}
+						if err := h.Start(context.Background()); err != nil {
+							t.Fatalf("restart after aborted Stop: %v", err)
+						}
+						if setups.Load() != 2 {
+							t.Fatalf("setups after restart = %d, want 2", setups.Load())
+						}
+						if err := h.Stop(context.Background()); err != nil {
+							t.Fatalf("final Stop: %v", err)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestConcurrentDispatchBusAndLifecycleNoLateDelivery914 在 -race 下并发
+// 执行 Bus/DispatchEvent 与 Disable/Enable/Reload/Stop/Start 循环，断言拆除
+// 关闭后的实例永远不再收到事件（并发/幂等行为）。
+func TestConcurrentDispatchBusAndLifecycleNoLateDelivery914(t *testing.T) {
+	bus := NewBus()
+	reg := NewRegistry()
+	var lateCalls, calls atomic.Int32
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest("racep", ScopeAccount),
+			Setup: func(pctx *Context) (any, error) {
+				inst := &issue914RaceInstance{late: &lateCalls, calls: &calls}
+				pctx.Bus.Subscribe("race.event", func(context.Context, any) error {
+					return inst.HandlePluginEvent(context.Background(), event.Event{ID: "bus"}, issue914Emitter{})
+				})
+				return inst, nil
+			},
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	account := identityForTest()
+	h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+	// 先同步触发一次 handler，确保并发循环即使先被某个生命周期操作停用，
+	// 也已有确定性的调用基线，不以调度顺序推断调用次数。
+	if err := h.DispatchEvent(context.Background(), event.Event{ID: "warmup"}, issue914Emitter{}); err != nil {
+		t.Fatalf("warmup DispatchEvent: %v", err)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("warmup DispatchEvent did not invoke handler")
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			for range 40 {
+				if err := bus.Publish(context.Background(), "race.event", nil); err != nil {
+					errCh <- err
+					return
+				}
+				if err := h.DispatchEvent(context.Background(), event.Event{ID: "e"}, issue914Emitter{}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		})
+	}
+	for range 2 {
+		wg.Go(func() {
+			<-start
+			for range 10 {
+				_ = h.ReloadPlugin(context.Background(), "racep")
+				_ = h.DisablePlugin(context.Background(), "racep")
+				_ = h.EnablePlugin(context.Background(), "racep")
+				_ = h.Stop(context.Background())
+				_ = h.Start(context.Background())
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent publish/dispatch error: %v", err)
+	}
+	if err := h.Stop(context.Background()); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+	if lateCalls.Load() != 0 {
+		t.Fatalf("handler invoked after instance Close: late=%d calls=%d", lateCalls.Load(), calls.Load())
+	}
+	if calls.Load() < 1 {
+		t.Fatalf("handler invocation baseline missing: calls=%d", calls.Load())
+	}
+}
+
+type issue914RaceInstance struct {
+	closed atomic.Bool
+	late   *atomic.Int32
+	calls  *atomic.Int32
+}
+
+func (r *issue914RaceInstance) HandlePluginEvent(context.Context, event.Event, effect.Emitter) error {
+	if r.late != nil {
+		if r.closed.Load() {
+			r.late.Add(1)
+		}
+		r.calls.Add(1)
+	}
+	return nil
+}
+
+func (r *issue914RaceInstance) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+// issue914Leases 是可控时钟的内存租约实现，用于确定性验证 Leader 续约时序。
+type issue914Leases struct {
+	mu        sync.Mutex
+	now       time.Time
+	held      bool
+	epoch     uint64
+	current   lease.Lease
+	renewCnt  int
+	failRenew error
+	sticky    bool // Renew 失败后模拟租约被他人接管，Release 不清除
+	onRenew   func()
+}
+
+func newIssue914Leases(now time.Time) *issue914Leases {
+	return &issue914Leases{now: now}
+}
+
+func (l *issue914Leases) setNow(now time.Time) {
+	l.mu.Lock()
+	l.now = now
+	l.mu.Unlock()
+}
+
+func (l *issue914Leases) nowTime() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.now
+}
+
+func (l *issue914Leases) renewCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.renewCnt
+}
+
+func (l *issue914Leases) Acquire(ctx context.Context, key string, ttl time.Duration) (lease.Lease, error) {
+	if err := ctx.Err(); err != nil {
+		return lease.Lease{}, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.held && l.now.Before(l.current.Expires) {
+		return lease.Lease{}, lease.ErrHeld
+	}
+	l.held = true
+	l.epoch++
+	l.current = lease.Lease{
+		Key:     key,
+		Owner:   "node-a",
+		Epoch:   l.epoch,
+		Expires: l.now.Add(ttl),
+	}
+	return l.current, nil
+}
+
+func (l *issue914Leases) Renew(ctx context.Context, in lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if l.failRenew != nil {
+		err := l.failRenew
+		l.mu.Unlock()
+		return err
+	}
+	if !l.held || in.Epoch != l.current.Epoch || in.Owner != l.current.Owner || !l.now.Before(l.current.Expires) {
+		l.mu.Unlock()
+		return lease.ErrStale
+	}
+	l.current.Expires = in.Expires
+	l.renewCnt++
+	hook := l.onRenew
+	l.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return nil
+}
+
+func (l *issue914Leases) Release(ctx context.Context, in lease.Lease) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sticky {
+		return lease.ErrStale
+	}
+	if !l.held || in.Epoch != l.current.Epoch || in.Owner != l.current.Owner {
+		return lease.ErrStale
+	}
+	l.held = false
+	return nil
+}
+
+func (l *issue914Leases) Watch(ctx context.Context) (<-chan lease.Assignment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ch := make(chan lease.Assignment)
+	close(ch)
+	return ch, nil
+}
+
+func issue914LeaderRegistry(t *testing.T, name string, setup func(*Context) (any, error), onActive func(*Host)) *Registry {
+	t.Helper()
+	reg := NewRegistry()
+	if err := reg.Register(func() *Descriptor {
+		return &Descriptor{
+			Manifest: testManifest(name, ScopeCluster),
+			Setup:    setup,
+			Teardown: func(*Context) error { return nil },
+		}
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	return reg
+}
+
+// TestLeaderRenewsLeaseDuringSlowStart914 复现 #914 探针：TTL 短于慢 Host.Start
+// 时续约必须在 Start 返回前发生，使租约不失效、竞争节点无法接管。
+func TestLeaderRenewsLeaseDuringSlowStart914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		leases := newIssue914Leases(t0)
+		startEntered := make(chan struct{})
+		releaseStart := make(chan struct{})
+		reg := issue914LeaderRegistry(t, "slowstart", func(*Context) (any, error) {
+			close(startEntered)
+			<-releaseStart
+			return "slowstart", nil
+		}, nil)
+		ticks := make(chan time.Time, 4)
+		renewed := make(chan struct{}, 4)
+		leases.onRenew = func() {
+			select {
+			case renewed <- struct{}{}:
+			default:
+			}
+		}
+		var fence *LeaderFence
+		active := make(chan struct{}, 1)
+		leader, err := newLeaderWithHooks(LeaderConfig{
+			Leases:        leases,
+			Owner:         "node-a",
+			TTL:           60 * time.Millisecond,
+			RenewInterval: 20 * time.Millisecond,
+			RetryInterval: time.Hour,
+			NewHostWithFence: func(f *LeaderFence) (*Host, error) {
+				fence = f
+				return NewHost(HostConfig{Scope: ScopeCluster, Registry: reg})
+			},
+			OnActive: func(*Host) { active <- struct{}{} },
+		}, leaderHooks{
+			now:       leases.nowTime,
+			newTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
+		})
+		if err != nil {
+			t.Fatalf("NewLeader: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- leader.Run(ctx) }()
+		select {
+		case <-startEntered:
+		case <-time.After(time.Second):
+			t.Fatal("leader slow Start did not begin")
+		}
+		if leases.renewCount() != 0 {
+			t.Fatalf("renew count before first tick = %d, want 0", leases.renewCount())
+		}
+
+		leases.setNow(t0.Add(30 * time.Millisecond))
+		ticks <- t0.Add(30 * time.Millisecond)
+		select {
+		case <-renewed:
+		case <-time.After(time.Second):
+			t.Fatal("leader did not renew lease while Host.Start was blocked")
+		}
+		if got := leases.renewCount(); got != 1 {
+			t.Fatalf("renew count during slow Start = %d, want 1", got)
+		}
+		// 初始租约在 t0+60ms 到期，但续约后应到 t0+90ms；t0+70ms 时竞争节点
+		// 必须仍被拒绝（延迟续约的旧实现会在此处被接管）。
+		leases.setNow(t0.Add(70 * time.Millisecond))
+		if _, err := leases.Acquire(context.Background(), "cluster/leader", time.Minute); !errors.Is(err, lease.ErrHeld) {
+			t.Fatalf("competing Acquire at t0+70ms = %v, want lease.ErrHeld", err)
+		}
+		select {
+		case <-active:
+			t.Fatal("leader became active before slow Start was released")
+		default:
+		}
+
+		close(releaseStart)
+		select {
+		case <-active:
+		case <-time.After(time.Second):
+			t.Fatal("leader did not become active after Start released")
+		}
+		if !leader.Active() || fence == nil || !fence.Owned() || fence.Epoch() != 1 {
+			t.Fatalf("leader/fence after slow Start = active:%v fence:%+v", leader.Active(), fence)
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader Run did not stop")
+		}
+	})
+}
+
+// TestLeaderRenewsLeaseDuringSlowOnActive914 验证 OnActive 阻塞期间续约仍在进行。
+func TestLeaderRenewsLeaseDuringSlowOnActive914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		leases := newIssue914Leases(t0)
+		onActiveEntered := make(chan struct{})
+		releaseOnActive := make(chan struct{})
+		active := make(chan struct{}, 1)
+		reg := issue914LeaderRegistry(t, "slowactive", func(*Context) (any, error) {
+			return "slowactive", nil
+		}, nil)
+		ticks := make(chan time.Time, 4)
+		renewed := make(chan struct{}, 4)
+		leases.onRenew = func() {
+			select {
+			case renewed <- struct{}{}:
+			default:
+			}
+		}
+		leader, err := newLeaderWithHooks(LeaderConfig{
+			Leases:        leases,
+			Owner:         "node-a",
+			TTL:           60 * time.Millisecond,
+			RenewInterval: 20 * time.Millisecond,
+			RetryInterval: time.Hour,
+			NewHost: func() (*Host, error) {
+				return NewHost(HostConfig{Scope: ScopeCluster, Registry: reg})
+			},
+			OnActive: func(*Host) {
+				close(onActiveEntered)
+				<-releaseOnActive
+				active <- struct{}{}
+			},
+		}, leaderHooks{
+			now:       leases.nowTime,
+			newTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
+		})
+		if err != nil {
+			t.Fatalf("NewLeader: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- leader.Run(ctx) }()
+		select {
+		case <-onActiveEntered:
+		case <-time.After(time.Second):
+			t.Fatal("leader OnActive did not start")
+		}
+		leases.setNow(t0.Add(30 * time.Millisecond))
+		ticks <- t0.Add(30 * time.Millisecond)
+		select {
+		case <-renewed:
+		case <-time.After(time.Second):
+			t.Fatal("leader did not renew lease while OnActive was blocked")
+		}
+		if got := leases.renewCount(); got != 1 {
+			t.Fatalf("renew count during slow OnActive = %d, want 1", got)
+		}
+		close(releaseOnActive)
+		select {
+		case <-active:
+		case <-time.After(time.Second):
+			t.Fatal("OnActive did not return")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader Run did not stop")
+		}
+	})
+}
+
+// TestLeaderRenewalFailureDuringSlowStartFencesAndCancelsHost914 验证慢 Start
+// 期间续约失败会立即 fencing、取消 Host term context、报告错误且不调用 OnActive。
+func TestLeaderRenewalFailureDuringSlowStartFencesAndCancelsHost914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		renewErr := errors.New("renew boom 914")
+		leases := newIssue914Leases(t0)
+		leases.failRenew = renewErr
+		leases.sticky = true
+		startEntered := make(chan struct{})
+		ctxCanceled := make(chan struct{})
+		reg := issue914LeaderRegistry(t, "failstart", func(pctx *Context) (any, error) {
+			close(startEntered)
+			<-pctx.Ctx.Done()
+			close(ctxCanceled)
+			return nil, pctx.Ctx.Err()
+		}, nil)
+		ticks := make(chan time.Time, 4)
+		var fence *LeaderFence
+		var activeCalls atomic.Int32
+		reported := make(chan error, 4)
+		leader, err := newLeaderWithHooks(LeaderConfig{
+			Leases:        leases,
+			Owner:         "node-a",
+			TTL:           60 * time.Millisecond,
+			RenewInterval: 20 * time.Millisecond,
+			RetryInterval: time.Hour,
+			NewHostWithFence: func(f *LeaderFence) (*Host, error) {
+				fence = f
+				return NewHost(HostConfig{Scope: ScopeCluster, Registry: reg})
+			},
+			OnActive: func(*Host) { activeCalls.Add(1) },
+			OnError:  func(err error) { reported <- err },
+		}, leaderHooks{
+			now:       func() time.Time { return t0 },
+			newTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
+		})
+		if err != nil {
+			t.Fatalf("NewLeader: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- leader.Run(ctx) }()
+		select {
+		case <-startEntered:
+		case <-time.After(time.Second):
+			t.Fatal("leader Start did not begin")
+		}
+		ticks <- t0.Add(20 * time.Millisecond)
+		select {
+		case <-ctxCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("renewal failure did not cancel slow Host.Start context")
+		}
+		select {
+		case err := <-reported:
+			if !errors.Is(err, renewErr) {
+				t.Fatalf("OnError = %v, want renewal error", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("renewal failure was not reported")
+		}
+		if fence == nil || fence.Owned() {
+			t.Fatalf("fence = %+v, want owned=false after renewal failure", fence)
+		}
+		if activeCalls.Load() != 0 || leader.Active() {
+			t.Fatalf("leader became active after renewal failure: calls=%d active=%v", activeCalls.Load(), leader.Active())
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader Run did not stop after cancel")
+		}
+	})
+}
+
+// TestLeaderRecoversWithNewTermAfterRenewalFailure914 覆盖恢复行为：续约失败
+// 结束旧 term（旧 fence 失效），随后获取更高 epoch 的新 term 并重新激活。
+func TestLeaderRecoversWithNewTermAfterRenewalFailure914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		renewErr := errors.New("transient renew failure 914")
+		leases := newIssue914Leases(t0)
+		leases.failRenew = renewErr
+		failOnce := true
+		var failMu sync.Mutex
+		levels := make(chan *LeaderFence, 4)
+		active := make(chan struct{}, 4)
+		inactive := make(chan struct{}, 4)
+		reported := make(chan error, 4)
+		reg := issue914LeaderRegistry(t, "recover914", func(*Context) (any, error) {
+			return "recover914", nil
+		}, nil)
+		ticks := make(chan time.Time, 4)
+		leader, err := newLeaderWithHooks(LeaderConfig{
+			Leases:        leases,
+			Owner:         "node-a",
+			TTL:           60 * time.Millisecond,
+			RenewInterval: 20 * time.Millisecond,
+			RetryInterval: time.Hour,
+			NewHostWithFence: func(f *LeaderFence) (*Host, error) {
+				failMu.Lock()
+				if failOnce {
+					failOnce = false
+					failMu.Unlock()
+				} else {
+					leases.mu.Lock()
+					leases.failRenew = nil
+					leases.mu.Unlock()
+					failMu.Unlock()
+				}
+				levels <- f
+				return NewHost(HostConfig{Scope: ScopeCluster, Registry: reg})
+			},
+			OnActive:   func(*Host) { active <- struct{}{} },
+			OnInactive: func(*Host) { inactive <- struct{}{} },
+			OnError:    func(err error) { reported <- err },
+		}, leaderHooks{
+			now:       func() time.Time { return t0 },
+			newTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
+		})
+		if err != nil {
+			t.Fatalf("NewLeader: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- leader.Run(ctx) }()
+		select {
+		case <-active:
+		case <-time.After(time.Second):
+			t.Fatal("first term did not become active")
+		}
+		firstFence := <-levels
+		ticks <- t0.Add(20 * time.Millisecond)
+		select {
+		case err := <-reported:
+			if !errors.Is(err, renewErr) {
+				t.Fatalf("OnError = %v, want transient renewal error", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("renewal failure not reported")
+		}
+		select {
+		case <-inactive:
+		case <-time.After(time.Second):
+			t.Fatal("first term did not become inactive")
+		}
+		if firstFence.Owned() {
+			t.Fatal("first fence still owned after renewal failure")
+		}
+		select {
+		case <-active:
+		case <-time.After(time.Second):
+			t.Fatal("second term did not become active")
+		}
+		secondFence := <-levels
+		if secondFence.Epoch() <= firstFence.Epoch() || !secondFence.Owned() {
+			t.Fatalf("second fence = epoch %d owned %v, want > %d owned",
+				secondFence.Epoch(), secondFence.Owned(), firstFence.Epoch())
+		}
+		if !leader.Active() {
+			t.Fatal("leader not active in second term")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader Run did not stop")
+		}
+	})
+}

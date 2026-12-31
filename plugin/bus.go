@@ -113,6 +113,10 @@ type busCore struct {
 	// active 记录正在执行 handler 的订阅；closeOwner/waitOwnerIdle 据此等待
 	// 在途 handler 退出（#608）。closed 与 active 均由 mu 保护。
 	active map[*busSubscription]int
+	// drainingOwners 记录正在排空的所有者（完整 owner 前缀）。排空期间
+	// beginInvoke 拒绝启动新的 handler；排空失败时 abortOwnerDrain 可恢复，
+	// 排空成功时 finishOwnerDrain 永久退订（#914）。
+	drainingOwners map[string]int
 }
 
 type busSubscription struct {
@@ -135,9 +139,10 @@ type busInvocation struct {
 // NewBus 创建空事件总线。
 func NewBus() *Bus {
 	return &Bus{core: &busCore{
-		subs:         make(map[string][]*busSubscription),
-		closedEpochs: make(map[busEpochKey]struct{}),
-		active:       make(map[*busSubscription]int),
+		subs:           make(map[string][]*busSubscription),
+		closedEpochs:   make(map[busEpochKey]struct{}),
+		active:         make(map[*busSubscription]int),
+		drainingOwners: make(map[string]int),
 	}}
 }
 
@@ -245,7 +250,7 @@ func (c *busCore) isClosed(sub *busSubscription) bool {
 func (c *busCore) beginInvoke(sub *busSubscription) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if sub.closed {
+	if sub.closed || c.ownerDrainingLocked(sub.owner) {
 		return false
 	}
 	if c.active == nil {
@@ -340,6 +345,93 @@ func (b *Bus) closeOwner(owner string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closeOwnerLocked(owner)
+}
+
+// beginOwnerDrain 暂停某个所有者（含子所有者）的新 handler 投递，但不退订，
+// 以便排空失败时恢复原有订阅（#914）。必须与 abortOwnerDrain 或
+// finishOwnerDrain 配对。
+func (b *Bus) beginOwnerDrain(owner string) {
+	if b == nil || b.core == nil || owner == "" {
+		return
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	c.mu.Lock()
+	if c.drainingOwners == nil {
+		c.drainingOwners = make(map[string]int)
+	}
+	c.drainingOwners[fullOwner]++
+	c.mu.Unlock()
+}
+
+// abortOwnerDrain 撤销 beginOwnerDrain，使订阅重新收到事件（#914）。
+func (b *Bus) abortOwnerDrain(owner string) {
+	if b == nil || b.core == nil || owner == "" {
+		return
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	c.mu.Lock()
+	if n := c.drainingOwners[fullOwner]; n <= 1 {
+		delete(c.drainingOwners, fullOwner)
+	} else {
+		c.drainingOwners[fullOwner] = n - 1
+	}
+	c.mu.Unlock()
+}
+
+// finishOwnerDrain 结束排空并永久退订该所有者（含历史代次封闭标记），返回
+// 退订数量（#914）。调用前调用方应已确认在途 handler 全部退出。
+func (b *Bus) finishOwnerDrain(owner string, epochs []uint64) int {
+	if b == nil || b.core == nil || owner == "" {
+		return 0
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := c.drainingOwners[fullOwner]; n <= 1 {
+		delete(c.drainingOwners, fullOwner)
+	} else {
+		c.drainingOwners[fullOwner] = n - 1
+	}
+	removed := c.closeOwnerLocked(fullOwner)
+	for _, epoch := range epochs {
+		if epoch == 0 {
+			continue
+		}
+		if c.closedEpochs == nil {
+			c.closedEpochs = make(map[busEpochKey]struct{})
+		}
+		c.closedEpochs[busEpochKey{owner: fullOwner, epoch: epoch}] = struct{}{}
+	}
+	return removed
+}
+
+func (c *busCore) ownerDrainingLocked(owner string) bool {
+	for draining := range c.drainingOwners {
+		if busOwnerMatches(owner, draining) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasActiveOwner 报告某个所有者（含子所有者）是否有在途 handler（#914）。
+func (b *Bus) hasActiveOwner(owner string) bool {
+	if b == nil || b.core == nil || owner == "" {
+		return false
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for sub := range c.active {
+		if busOwnerMatches(sub.owner, fullOwner) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *busCore) closeOwnerLocked(owner string) int {
