@@ -49,6 +49,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -945,10 +946,8 @@ func (p *Plugin) allowsOneResolvedLocked(id string, entry *authEntry, required s
 		return p.allowsOneLocked(id, required)
 	}
 	if entry != nil {
-		for _, have := range entry.exact {
-			if have == required {
-				return true
-			}
+		if slices.Contains(entry.exact, required) {
+			return true
 		}
 		for _, have := range entry.wildcards {
 			if permissionAllows(have, required) {
