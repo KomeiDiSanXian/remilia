@@ -825,7 +825,10 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
 - 单次请求默认 10s 超时（最大 5m），取消/超时映射为
   `errors.Is(err, ai.ErrMCPTimeout)`；HTTP 非 2xx/JSON-RPC error 映射为
   `*ai.MCPError`（`Code`/`Message`/`Data`/`Status`，消息与 Data 已脱敏）；
-  普通 JSON 响应上限 4 MB，SSE 单行/单消息受同一上限约束；
+  普通 JSON 响应上限 4 MB，SSE 单行/单消息受同一上限约束；一次性请求的 SSE 响应
+  另受累计流大小限制，解码器超限统一映射为 `ErrMCPProtocol`+`ErrMCPLimit`；
+  持久通知流（Streamable HTTP GET watch 与旧版 SSE 事件流）只保留单行/单帧上限，
+  不设生命周期累计配额，避免长连接在正常通知累积后被误判失败；
 - 明文 `http` 仅允许回环地址或显式 `allow_insecure_http: true`；默认 HTTP
   客户端限制同主机/不降级重定向；错误、日志与审计统一脱敏 MCP headers
   （含 Bearer/Basic/Token 凭据）、显式 env、敏感 args 与 URL 敏感查询参数。
