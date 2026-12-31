@@ -396,12 +396,7 @@ func redactConfigAudit(audit *ConfigAudit, secret string) {
 	}
 }
 
-func redactValue(value, secret string) string {
-	if value == "" || secret == "" {
-		return value
-	}
-	return strings.ReplaceAll(value, secret, redactedValue)
-}
+// redactValue 定义在 redaction.go：同时替换 secret 原文与 JSON 转义变体（#919）。
 
 // logsResponse 是 GET /api/v1/logs 的响应。
 type logsResponse struct {

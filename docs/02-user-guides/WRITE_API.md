@@ -83,7 +83,7 @@ admin:
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/drain` | operator | 账号 handover（#236） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/resume` | operator | 恢复本节点已 drain 账号（#430）；未知账号 404、非法转换/放置拒绝 409 |
 | POST | `/api/v1/accounts/drain-all` | operator | 节点级 drain 本节点持有账号（#430），逐账号返回结果 |
-| POST | `/api/v1/placement/rebalance` | operator | placement 评估/再平衡（#430）；默认 `dry_run=true`，`dry_run=false` 才执行 drain |
+| POST | `/api/v1/placement/rebalance` | operator | placement 评估/再平衡（#430）；默认 `dry_run=true`，支持 query `dry_run` 或 JSON body `{"dry_run":bool}`；两者冲突/未知字段/非法类型返回 400，`dry_run=false` 才执行 drain（#919） |
 | POST | `/api/v1/placement/reload` | owner | 从最新已接受配置原子重载 placement 策略（#430）；不自动驱逐，按 watch/阈值收敛 |
 | POST | `/api/v1/plugins/{name}/reload?account=t/p/a` | operator | 重新 Setup/Activate 账号插件 |
 | POST | `/api/v1/plugins/{name}/enable?account=t/p/a` | operator | 重新启用被停用插件 |
@@ -173,11 +173,17 @@ curl -s -X POST -H "Authorization: Bearer $OPERATOR_TOKEN" \
 
 语义：
 
-- 指纹 = HTTP 方法 + 路径 + 排序后的查询参数 + `If-Match` 请求头 + 请求体；同一个 key
-  但指纹不同返回 `409`，错误码 `idempotency_conflict`。带 key 的请求体上限 1MiB，超出
-  返回 `413`。配置校验/写入/回滚的幂等语义相同（见下文）。
-- 命中记录时返回原始状态码/响应体，并带 `Idempotency-Replayed: true`；`X-Request-Id`
-  是**当前**请求的 id，响应体里的 `request_id` 保持第一次的值。
+- 指纹 = HTTP 方法 + 路径 + 排序后的查询参数 + `If-Match` 请求头 + 请求体；不包含
+  `Content-Length`/chunked 等传输分帧字段，因此等价的 Content-Length 与 chunked 重试共享
+  同一指纹并重放（#919）。同一个 key 但指纹不同返回 `409`，错误码 `idempotency_conflict`。
+  带 key 的请求体上限 1MiB，超出返回 `413`。配置校验/写入/回滚的幂等语义相同（见下文）。
+- 命中记录时返回原始状态码/脱敏后的响应体，并带 `Idempotency-Replayed: true`；记录保存
+  并恢复选定响应头（`ETag`/`Location`/`Retry-After`），例如配置写入的 `ETag` 在重放
+  （含重启后）保持不变（#919）。`X-Request-Id` 是**当前**请求的 id，响应体里的
+  `request_id` 保持第一次的值。
+- 幂等记录在写入前先对响应 payload 做结构化脱敏，并对序列化字节做 JSON 转义变体兜底
+  清洗；记录文件不保存 admin token、配置密钥及其 JSON 转义形式，旧记录重放时也会再次
+  清洗在线响应（#919）。
 - 记录保留时间默认 24h（`admin.idempotency_ttl`）。只保存确定性结果：2xx 和除
   408/504 之外的 4xx；5xx 与超时不写入，避免把“可能已部分执行”的错误永久缓存。
   401/403 在进入业务处理前就被拒绝，不会写入幂等记录。
@@ -395,10 +401,11 @@ curl -s -X PUT -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
 ### 幂等
 
 `PUT /api/v1/config` 复用全局 `Idempotency-Key` 语义：指纹包含方法 + 路径 + 查询 +
-`If-Match` 请求头 + 请求体（含不同 YAML 字节差异）；相同 key + 相同指纹重放原始状态码/
-响应体并带 `Idempotency-Replayed: true`，不会再次写盘或应用；相同 key + 不同 payload
-或不同 `If-Match` 返回 409 `idempotency_conflict`。可确定的成功（2xx）与失败（校验/
-冲突等 4xx，除 408/504）写入配置的幂等文件 `admin.idempotency_path`，进程重启后仍可
+`If-Match` 请求头 + 请求体（含不同 YAML 字节差异，不包含传输分帧）；相同 key + 相同指纹
+重放原始状态码/脱敏响应体并带 `Idempotency-Replayed: true`，同时恢复首次响应的 `ETag`，
+不会再次写盘或应用；相同 key + 不同 payload 或不同 `If-Match` 返回 409 `idempotency_conflict`。
+可确定的成功（2xx）与失败（校验/冲突等 4xx，除 408/504）写入配置的幂等文件
+`admin.idempotency_path`，正文与选定响应头（含 `ETag`）均先脱敏后保存，进程重启后仍可
 重放/冲突；5xx 与超时不缓存。幂等记录默认保留 24h（`admin.idempotency_ttl`）。
 
 > 崩溃窗口说明：请求在目标文件已替换、幂等记录尚未落盘之间崩溃时，重启后同一 key 的
@@ -633,7 +640,16 @@ curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OWNER" \
   http://127.0.0.1:8090/api/v1/placement/reload
 curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
   "http://127.0.0.1:8090/api/v1/placement/rebalance?dry_run=true"
+curl -s -X POST -H "Authorization: Bearer $REMILIA_ADMIN_OPERATOR" \
+  -H "Content-Type: application/json" -d '{"dry_run":false}' \
+  "http://127.0.0.1:8090/api/v1/placement/rebalance"
 ```
+
+`POST /api/v1/placement/rebalance` 的 `dry_run` 优先级（#919）：默认 `true`；query
+`dry_run=true|false`（兼容空值/`1`/`0`/`yes`/`no`，重复参数 400）与 JSON body
+`{"dry_run":bool}` 均支持；两者同时提供时必须一致，冲突返回 400 `invalid`，不会静默
+选择其中之一；body 仅允许 `dry_run` 字段，未知字段、非对象、非布尔值、重复/畸形 JSON
+返回 400，超过 64KiB 返回 413 `request_too_large`，所有校验失败都发生在执行再平衡之前。
 
 `remilia drain`/`resume`/`drain-all` CLI 退出码一致：`0` 成功、`1` 失败/部分失败、
 `2` 用法或配置错误；未传 `--token` 时回退配置中的首条 `admin.tokens` operator/owner

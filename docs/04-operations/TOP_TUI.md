@@ -34,7 +34,7 @@
 | GET | `/api/v1/events` | SSE 控制事件/日志流（见第 3 节） |
 | POST | `/api/v1/accounts/{tenant}/{platform}/{account}/resume` | operator：恢复本节点已 drain 账号 |
 | POST | `/api/v1/accounts/drain-all` | operator：节点级 drain 本节点持有的全部账号 |
-| POST | `/api/v1/placement/rebalance` | operator：执行/规划一次 placement 再平衡（默认 dry-run） |
+| POST | `/api/v1/placement/rebalance` | operator：执行/规划一次 placement 再平衡（默认 dry-run；支持 query/body `dry_run`，冲突/未知字段 400，#919） |
 | POST | `/api/v1/placement/reload` | owner：从最新已接受配置重载 placement 策略 |
 
 现有 `/api/v1/accounts`、`/leases`、`/shards`、`/media`、`/connectors`、`/logs`、
@@ -313,8 +313,9 @@ watch/rebalance 语义：
 - 违反 affinity/anti-affinity 或容量超额（按 key 降序选择超额账号）才形成违规；
 - 必须连续达到 `hysteresis` 样本、满足 `min_violation_duration` 且通过 `cooldown` 才计划
   执行 `drain`；每轮最多 `max_moves_per_cycle` 个；策略/观察稳定后不会反复迁移；
-- `dry_run`（配置或 `POST /api/v1/placement/rebalance?dry_run=true`）绝不执行 drain、
-  不修改真实追踪器/冷却 last_move/指标/所有权/lease；连续 dry-run 评估（含 watch
+- `dry_run`（配置或 `POST /api/v1/placement/rebalance` 的 query/JSON body `{"dry_run":bool}`）
+  绝不执行 drain、不修改真实追踪器/冷却 last_move/指标/所有权/lease；query 与 body 同时
+  指定时必须一致，冲突/未知字段/非法类型返回 400（#919）；连续 dry-run 评估（含 watch
   `dry_run: true` 循环）使用隔离预览追踪器累计样本，达到 `hysteresis` 与
   `min_violation_duration` 后返回 `planned` 动作并遵循已有真实冷却；真实评估清空预览
   追踪器，预览不会推进真实追踪器或提前触发真实动作；
@@ -332,8 +333,9 @@ placement 重载流程（配置校验后热应用策略，不自动迁移，按�
 3. 查看 `GET /api/v1/placement` 的 `policy`、`watch` 与逐账号 `allowed/reason/labels`。
 4. 先 dry-run 对比计划：`curl -X POST .../api/v1/placement/rebalance`（默认
    `dry_run=true`）或读取 `remilia top --json` 的 `placement.watch`。
-5. 显式执行：`POST /api/v1/placement/rebalance?dry_run=false`（operator，支持幂等/审计），
-   或启用 `placement.watch.enabled: true` 由 watch loop 在阈值/冷却后自动执行。
+5. 显式执行：`POST /api/v1/placement/rebalance?dry_run=false` 或 JSON body
+   `{"dry_run":false}`（operator，支持幂等/审计；两者同时指定需一致），或启用
+   `placement.watch.enabled: true` 由 watch loop 在阈值/冷却后自动执行。
 6. 确认 `GET /api/v1/accounts`、`GET /api/v1/spool`、`/metrics` 中所有权/epoch/drain 收敛。
 
 ## 5. 指标字段稳定性

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,7 +306,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 
 	unlock := s.lockIdempotencyKey(key)
 	defer unlock()
-	fingerprint, err := requestFingerprint(r)
+	fingerprints, err := requestFingerprintsFor(r)
 	if err != nil {
 		s.audit(AuditEvent{
 			Action: m.Action, Target: m.Target, Account: m.Account,
@@ -319,7 +320,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 		return
 	}
 	if record, found := s.cfg.Idempotency.Get(key); found {
-		if record.RequestHash != fingerprint {
+		if !fingerprints.matches(record.RequestHash) {
 			s.audit(AuditEvent{
 				Action: m.Action, Target: m.Target, Account: m.Account,
 				Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
@@ -335,8 +336,10 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 		}
 		w.Header().Set(HeaderIdempotent, "true")
 		w.Header().Set("Content-Type", "application/json")
+		s.applyReplayHeaders(w.Header(), record.Headers)
 		w.WriteHeader(record.Status)
-		_, _ = io.WriteString(w, record.Body)
+		// 旧版本记录可能未脱敏；重放前再做一次兜底清洗，避免历史文件泄漏秘密。
+		_, _ = io.WriteString(w, s.scrubTokens(record.Body))
 		s.audit(AuditEvent{
 			Action: m.Action, Target: m.Target, Account: m.Account,
 			Actor: actor.Name, Role: actor.Role, RemoteAddr: r.RemoteAddr,
@@ -345,7 +348,7 @@ func (s *Server) handleMutation(w http.ResponseWriter, r *http.Request, m mutati
 		})
 		return
 	}
-	s.executeMutation(w, r, m, actor, requestID, key, fingerprint)
+	s.executeMutation(w, r, m, actor, requestID, key, fingerprints.current)
 }
 
 func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutation, actor Actor, requestID, key, fingerprint string) {
@@ -364,6 +367,9 @@ func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutat
 	if status <= 0 {
 		status = http.StatusOK
 	}
+	// 先对结构化 payload 做预序列化脱敏，再做 JSON 转义变体兜底清洗；在线响应与
+	// 幂等记录共用同一份已脱敏字节，确保落盘记录不含秘密（#919）。
+	payload = s.redactPayload(payload)
 	raw, err := jsonx.Marshal(payload)
 	if err != nil {
 		status = http.StatusInternalServerError
@@ -372,6 +378,8 @@ func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutat
 			opErr = err
 		}
 	}
+	raw = []byte(s.scrubTokens(string(raw)))
+	headers := s.captureReplayableResponseHeaders(w.Header())
 	if opErr == nil && status >= http.StatusBadRequest {
 		opErr = errors.New(http.StatusText(status))
 	}
@@ -384,6 +392,7 @@ func (s *Server) executeMutation(w http.ResponseWriter, r *http.Request, m mutat
 			Status:      status,
 			Body:        string(raw),
 			BodyHash:    hashString(string(raw)),
+			Headers:     headers,
 			CreatedAt:   time.Now().UTC(),
 		}
 		if err := s.cfg.Idempotency.Put(record); err != nil {
@@ -485,36 +494,145 @@ func validIdempotencyKey(key string) bool {
 	return true
 }
 
+// replayableResponseHeaders 是幂等记录持久化并在重放时恢复的响应头白名单。
+//
+// 目前写端点会设置 ETag（配置写入/校验/回滚）；Location/Retry-After 为后续
+// 写端点保留。共同响应头（Content-Type/Cache-Control/X-Request-Id）由重放路径
+// 按当前请求重新生成，不写入记录。
+var replayableResponseHeaders = []string{"ETag", "Location", "Retry-After"}
+
+func normalizeReplayableResponseHeader(name string) (string, bool) {
+	for _, allowed := range replayableResponseHeaders {
+		if strings.EqualFold(name, allowed) {
+			return allowed, true
+		}
+	}
+	return "", false
+}
+
+func sanitizeReplayHeaderValue(value string) string {
+	value = strings.TrimSpace(value)
+	value = strings.ReplaceAll(value, "\r", "")
+	return strings.ReplaceAll(value, "\n", "")
+}
+
+// captureReplayableResponseHeaders 读取并脱敏白名单响应头，同时把脱敏值写回
+// 在线响应，保证在线响应与幂等记录一致（#919）。
+func (s *Server) captureReplayableResponseHeaders(header http.Header) map[string]string {
+	var captured map[string]string
+	for _, name := range replayableResponseHeaders {
+		values := header.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		cleaned := sanitizeReplayHeaderValue(s.scrubTokens(strings.Join(values, ", ")))
+		if cleaned == "" {
+			continue
+		}
+		if captured == nil {
+			captured = make(map[string]string, len(replayableResponseHeaders))
+		}
+		captured[name] = cleaned
+		header.Set(name, cleaned)
+	}
+	return captured
+}
+
+// applyReplayHeaders 恢复幂等记录中的白名单响应头并再次脱敏（兼容旧记录）。
+func (s *Server) applyReplayHeaders(header http.Header, saved map[string]string) {
+	for name, value := range saved {
+		allowed, ok := normalizeReplayableResponseHeader(name)
+		if !ok {
+			continue
+		}
+		cleaned := sanitizeReplayHeaderValue(s.scrubTokens(value))
+		if cleaned == "" {
+			continue
+		}
+		header.Set(allowed, cleaned)
+	}
+}
+
+// fingerprintDomainV2 是当前指纹预映像的域分隔前缀（#919）。
+//
+// 旧版指纹预映像以 HTTP 方法 token 开头（base + ContentLength + "\x00" + body）；
+// 当前指纹以首字节 0x00 的域前缀开头，因此当前 body 无法构造出旧版预映像，反之亦然。
+// 若去掉该前缀，body C = strconv.Itoa(len(B)) + "\x00" + B 会使 current(C) 与 legacy(B)
+// 完全相同，导致不同请求体错误重放（review #946）。
+const fingerprintDomainV2 = "\x00v2\x00"
+
+// requestFingerprints 保存当前指纹与旧版本（包含 ContentLength）指纹候选。
+//
+// 旧版本记录在升级后 24h TTL 内仍可能存在于持久化文件；对同一方法/路径/查询/
+// If-Match/请求体，兼容匹配旧帧指纹（含原始 Content-Length 或 chunked=-1），
+// 避免升级后重试被误判为 idempotency_conflict（#919）。旧候选保持未加前缀的
+// 旧格式，当前指纹加版本域前缀，二者预映像不会再碰撞。
+type requestFingerprints struct {
+	current string
+	legacy  []string
+}
+
+func (f requestFingerprints) matches(hash string) bool {
+	if hash == f.current {
+		return true
+	}
+	return slices.Contains(f.legacy, hash)
+}
+
 // requestFingerprint 生成与方法/路径/查询/请求体绑定的稳定指纹。
 //
+// 指纹不包含 ContentLength/Transfer-Encoding 等传输分帧字段：语义等价的
+// Content-Length 与 chunked 重试必须得到相同指纹（#919）。
 // 最多读取 1MiB 请求体并把 body 还给 handler；超过上限时拒绝请求，避免截断
 // 请求体后把不同请求映射成同一个指纹。
 func requestFingerprint(r *http.Request) (string, error) {
+	fingerprints, err := requestFingerprintsFor(r)
+	if err != nil {
+		return "", err
+	}
+	return fingerprints.current, nil
+}
+
+func requestFingerprintsFor(r *http.Request) (requestFingerprints, error) {
 	var body []byte
 	if r.Body != nil {
 		var err error
 		body, err = io.ReadAll(io.LimitReader(r.Body, maxFingerprintBody+1))
 		if err != nil {
-			return "", fmt.Errorf("read request body: %w", err)
+			return requestFingerprints{}, fmt.Errorf("read request body: %w", err)
 		}
 		if len(body) > maxFingerprintBody {
-			return "", errRequestBodyTooLarge
+			return requestFingerprints{}, errRequestBodyTooLarge
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	var builder strings.Builder
-	builder.WriteString(r.Method)
-	builder.WriteByte(0)
-	builder.WriteString(r.URL.EscapedPath())
-	builder.WriteByte(0)
-	builder.WriteString(r.URL.Query().Encode())
-	builder.WriteByte(0)
-	builder.WriteString(r.Header.Get(HeaderIfMatch))
-	builder.WriteByte(0)
-	builder.WriteString(strconv.FormatInt(r.ContentLength, 10))
-	builder.WriteByte(0)
-	builder.Write(body)
-	return hashString(builder.String()), nil
+	var base strings.Builder
+	base.WriteString(r.Method)
+	base.WriteByte(0)
+	base.WriteString(r.URL.EscapedPath())
+	base.WriteByte(0)
+	base.WriteString(r.URL.Query().Encode())
+	base.WriteByte(0)
+	base.WriteString(r.Header.Get(HeaderIfMatch))
+	base.WriteByte(0)
+
+	current := fingerprintDomainV2 + base.String() + string(body)
+	legacy := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	for _, contentLength := range []int64{r.ContentLength, int64(len(body)), -1} {
+		key := strconv.FormatInt(contentLength, 10)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		var builder strings.Builder
+		builder.WriteString(base.String())
+		builder.WriteString(key)
+		builder.WriteByte(0)
+		builder.Write(body)
+		legacy = append(legacy, hashString(builder.String()))
+	}
+	return requestFingerprints{current: hashString(current), legacy: legacy}, nil
 }
 
 // requestID 复用合法的客户端 X-Request-Id，否则生成一个。

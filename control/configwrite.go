@@ -234,7 +234,7 @@ func (s *Server) redactConfigWriteResult(result *ConfigWriteResult) {
 	}
 }
 
-// scrubTokens 用当前 token 规则表替换字符串中的 token 原文。
+// scrubTokens 用当前 token 规则表替换字符串中的 token 原文与 JSON 转义形式（#919）。
 func (s *Server) scrubTokens(value string) string {
 	for _, secret := range s.redactionSecrets() {
 		value = redactValue(value, secret)
