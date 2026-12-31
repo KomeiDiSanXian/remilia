@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/KomeiDiSanXian/remilia/v2/effect"
+	"github.com/KomeiDiSanXian/remilia/v2/engine"
 	"github.com/KomeiDiSanXian/remilia/v2/event"
 	"github.com/KomeiDiSanXian/remilia/v2/lease"
 )
@@ -911,6 +912,945 @@ func (r *issue914RaceInstance) HandlePluginEvent(context.Context, event.Event, e
 func (r *issue914RaceInstance) Close() error {
 	r.closed.Store(true)
 	return nil
+}
+
+// TestInPlaceReloadDrainsInFlightHandlersBeforeReplacingInstance914 覆盖审查
+// 发现 2：原位 Reload 必须等待旧实例的 DispatchEvent/Bus handler 退出后再
+// 替换并关闭旧实例；等待期间旧实例保持存活且不提前关闭。
+func TestInPlaceReloadDrainsInFlightHandlersBeforeReplacingInstance914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bus := NewBus()
+				reg := NewRegistry()
+				oldInst := newIssue914Receiver()
+				oldInst.block.Store(true)
+				newInst := newIssue914Receiver()
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(oldInst.release) }) }
+				var reloads atomic.Int32
+				if err := reg.Register(func() *Descriptor {
+					return &Descriptor{
+						Manifest: testManifest("inplacedrain914", ScopeAccount),
+						Setup: func(pctx *Context) (any, error) {
+							pctx.Bus.Subscribe("inplace.old", func(context.Context, any) error {
+								return oldInst.HandlePluginEvent(context.Background(), event.Event{ID: "old"}, issue914Emitter{})
+							})
+							return oldInst, nil
+						},
+						Reload: func(prev any, _ *Context) (any, error) {
+							if prev != oldInst {
+								t.Errorf("Reload prev = %#v, want oldInst", prev)
+							}
+							reloads.Add(1)
+							return newInst, nil
+						},
+					}
+				}); err != nil {
+					t.Fatalf("Register: %v", err)
+				}
+				account := identityForTest()
+				h, err := NewHost(HostConfig{
+					Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+				})
+				if err != nil {
+					t.Fatalf("NewHost: %v", err)
+				}
+				t.Cleanup(func() {
+					release()
+					_ = h.Stop(context.Background())
+				})
+				if err := h.Start(context.Background()); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+
+				handlerDone := make(chan error, 1)
+				if kind == "bus" {
+					go func() { handlerDone <- bus.Publish(context.Background(), "inplace.old", nil) }()
+				} else {
+					go func() {
+						handlerDone <- h.DispatchEvent(context.Background(), event.Event{ID: "old"}, issue914Emitter{})
+					}()
+				}
+				select {
+				case <-oldInst.entered:
+				case <-time.After(time.Second):
+					t.Fatalf("%s handler did not start", kind)
+				}
+
+				reloadDone := make(chan error, 1)
+				go func() { reloadDone <- h.ReloadPlugin(context.Background(), "inplacedrain914") }()
+				synctest.Wait()
+				select {
+				case err := <-reloadDone:
+					t.Fatalf("in-place ReloadPlugin returned before old handler exited: %v", err)
+				default:
+				}
+				if oldInst.closeCalls.Load() != 0 || oldInst.closed.Load() || newInst.closeCalls.Load() != 0 {
+					t.Fatalf("instances closed during in-place drain: old close=%d closed=%v new close=%d",
+						oldInst.closeCalls.Load(), oldInst.closed.Load(), newInst.closeCalls.Load())
+				}
+				if got, ok := h.Get("inplacedrain914"); !ok || got != oldInst {
+					t.Fatalf("instance changed during in-place drain: got=%v ok=%v", got, ok)
+				}
+
+				release()
+				select {
+				case err := <-handlerDone:
+					if err != nil {
+						t.Fatalf("old handler error: %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s handler did not finish", kind)
+				}
+				select {
+				case err := <-reloadDone:
+					if err != nil {
+						t.Fatalf("in-place ReloadPlugin: %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("in-place ReloadPlugin did not finish after handler exit")
+				}
+				if reloads.Load() != 1 {
+					t.Fatalf("reload hook calls = %d, want 1", reloads.Load())
+				}
+				if oldInst.sawClosed.Load() {
+					t.Fatal("old handler resumed on closed instance")
+				}
+				if oldInst.closeCalls.Load() != 1 || !oldInst.closed.Load() {
+					t.Fatalf("old instance close=%d closed=%v, want 1/true",
+						oldInst.closeCalls.Load(), oldInst.closed.Load())
+				}
+				if newInst.closeCalls.Load() != 0 {
+					t.Fatalf("new instance closed during successful reload: %d", newInst.closeCalls.Load())
+				}
+				if got, ok := h.Get("inplacedrain914"); !ok || got != newInst {
+					t.Fatalf("instance after reload = %v/%v, want newInst", got, ok)
+				}
+			})
+		})
+	}
+}
+
+// TestInPlaceReloadAbortPreservesOldStateAndRetrySucceeds914 覆盖审查发现 2：
+// 原位 Reload 排空取消/超时必须保留旧实例、配置、matcher 注册与 Bus 订阅，
+// 释放旧 handler 后可重试成功。
+func TestInPlaceReloadAbortPreservesOldStateAndRetrySucceeds914(t *testing.T) {
+	for _, kind := range []string{"bus", "dispatch"} {
+		for _, mode := range []string{"cancel", "deadline"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					bus := NewBus()
+					eng := engine.New()
+					reg := NewRegistry()
+					oldInst := newIssue914Receiver()
+					oldInst.block.Store(true)
+					var reloadMu sync.Mutex
+					var seenModes []string
+					var hookReturned = make(chan struct{}, 2)
+					var machine atomic.Int32
+					var hits atomic.Int32
+					if err := reg.Register(func() *Descriptor {
+						return &Descriptor{
+							Manifest: testManifest("inplaceabort914", ScopeAccount),
+							Setup: func(pctx *Context) (any, error) {
+								pctx.Bus.Subscribe("abort.event", func(context.Context, any) error {
+									return oldInst.HandlePluginEvent(context.Background(), event.Event{ID: "bus"}, issue914Emitter{})
+								})
+								pctx.Engine.OnCommand(event.KindGroupMessage, "reload-hit").ID("inplaceabort914/hit").Handle(func(*engine.Context) error {
+									hits.Add(1)
+									return nil
+								})
+								return oldInst, nil
+							},
+							Reload: func(prev any, pctx *Context) (any, error) {
+								if prev != oldInst {
+									t.Errorf("Reload prev = %#v, want oldInst", prev)
+								}
+								reloadMu.Lock()
+								seenModes = append(seenModes, pctx.Config["mode"].(string))
+								reloadMu.Unlock()
+								next := newIssue914Receiver()
+								hookReturned <- struct{}{}
+								machine.Add(1)
+								return next, nil
+							},
+						}
+					}); err != nil {
+						t.Fatalf("Register: %v", err)
+					}
+					var releaseOnce sync.Once
+					releaseOld := func() { releaseOnce.Do(func() { close(oldInst.release) }) }
+					account := identityForTest()
+					h, err := NewHost(HostConfig{
+						Scope: ScopeAccount, Account: &account, Registry: reg,
+						Engine: eng, Bus: bus,
+						Config: map[string]map[string]any{
+							"inplaceabort914": {"mode": "initial"},
+						},
+					})
+					if err != nil {
+						t.Fatalf("NewHost: %v", err)
+					}
+					t.Cleanup(func() {
+						releaseOld()
+						_ = h.Stop(context.Background())
+					})
+					if err := h.Start(context.Background()); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+
+					handlerDone := make(chan error, 1)
+					if kind == "bus" {
+						go func() { handlerDone <- bus.Publish(context.Background(), "abort.event", nil) }()
+					} else {
+						go func() {
+							handlerDone <- h.DispatchEvent(context.Background(), event.Event{ID: "old"}, issue914Emitter{})
+						}()
+					}
+					select {
+					case <-oldInst.entered:
+					case <-time.After(time.Second):
+						t.Fatalf("%s handler did not start", kind)
+					}
+
+					var reloadCtx context.Context
+					var cancel context.CancelFunc
+					if mode == "deadline" {
+						reloadCtx, cancel = context.WithTimeout(context.Background(), time.Second)
+					} else {
+						reloadCtx, cancel = context.WithCancel(context.Background())
+					}
+					defer cancel()
+					opDone := make(chan error, 1)
+					go func() {
+						opDone <- h.ReloadPluginConfig(reloadCtx, "inplaceabort914", map[string]any{"mode": "attempt"})
+					}()
+					select {
+					case <-hookReturned:
+					case <-time.After(time.Second):
+						t.Fatal("in-place reload hook did not run")
+					}
+					synctest.Wait()
+					select {
+					case err := <-opDone:
+						t.Fatalf("ReloadPluginConfig returned while old handler blocked: %v", err)
+					default:
+					}
+					if mode == "cancel" {
+						cancel()
+					} else {
+						// synctest 虚拟时钟推进触发 Reload ctx deadline。
+						time.Sleep(2 * time.Second)
+					}
+					var opErr error
+					select {
+					case opErr = <-opDone:
+					case <-time.After(time.Second):
+						t.Fatalf("%s abort did not return after context expired", mode)
+					}
+					if mode == "cancel" && !errors.Is(opErr, context.Canceled) {
+						t.Fatalf("cancel reload error = %v, want context.Canceled", opErr)
+					}
+					if mode == "deadline" && !errors.Is(opErr, context.DeadlineExceeded) {
+						t.Fatalf("deadline reload error = %v, want context.DeadlineExceeded", opErr)
+					}
+					if !isPluginDrainError(opErr) {
+						t.Fatalf("aborted reload error = %v, want drain error", opErr)
+					}
+					if got, ok := h.Get("inplaceabort914"); !ok || got != oldInst {
+						t.Fatalf("instance after aborted in-place reload = %v/%v, want oldInst", got, ok)
+					}
+					if oldInst.closeCalls.Load() != 0 || oldInst.closed.Load() {
+						t.Fatalf("old instance closed during aborted reload: close=%d closed=%v",
+							oldInst.closeCalls.Load(), oldInst.closed.Load())
+					}
+					if got := h.contextFor(context.Background(), "inplaceabort914").Config["mode"]; got != "initial" {
+						t.Fatalf("config after aborted reload = %v, want initial", got)
+					}
+					reloadMu.Lock()
+					if len(seenModes) != 1 || seenModes[0] != "attempt" {
+						t.Fatalf("reload hook config modes = %v, want [attempt]", seenModes)
+					}
+					reloadMu.Unlock()
+
+					// 中止不得丢失旧 Bus 订阅、Dispatch 分发或 Engine matcher 注册。
+					releaseOld()
+					select {
+					case err := <-handlerDone:
+						if err != nil {
+							t.Fatalf("old handler error: %v", err)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("%s old handler did not finish", kind)
+					}
+					if oldInst.sawClosed.Load() {
+						t.Fatal("old handler resumed on closed instance")
+					}
+					if kind == "bus" {
+						if err := bus.Publish(context.Background(), "abort.event", nil); err != nil {
+							t.Fatalf("Publish after aborted reload: %v", err)
+						}
+					} else {
+						if err := h.DispatchEvent(context.Background(), event.Event{ID: "again"}, issue914Emitter{}); err != nil {
+							t.Fatalf("DispatchEvent after aborted reload: %v", err)
+						}
+					}
+					if oldInst.calls.Load() < 2 {
+						t.Fatalf("old instance did not receive restored delivery: calls=%d", oldInst.calls.Load())
+					}
+					if err := eng.Process(context.Background(), lifecycleEvent("/reload-hit")); err != nil {
+						t.Fatalf("process preserved matcher: %v", err)
+					}
+					if hits.Load() != 1 {
+						t.Fatalf("preserved matcher hits = %d, want 1", hits.Load())
+					}
+
+					// 释放旧 handler 后重试原位重载成功，并应用新配置。
+					if err := h.ReloadPluginConfig(context.Background(), "inplaceabort914", map[string]any{"mode": "final"}); err != nil {
+						t.Fatalf("retry ReloadPluginConfig: %v", err)
+					}
+					reloadMu.Lock()
+					seenCopy := append([]string(nil), seenModes...)
+					reloadMu.Unlock()
+					if len(seenCopy) != 2 || seenCopy[0] != "attempt" || seenCopy[1] != "final" {
+						t.Fatalf("reload hook config modes after retry = %v, want [attempt final]", seenCopy)
+					}
+					if oldInst.closeCalls.Load() != 1 || !oldInst.closed.Load() {
+						t.Fatalf("old instance after retry: close=%d closed=%v, want 1/true",
+							oldInst.closeCalls.Load(), oldInst.closed.Load())
+					}
+					if got, ok := h.Get("inplaceabort914"); !ok || got == oldInst {
+						t.Fatalf("instance after retry still old/missing: ok=%v same=%v", ok, got == oldInst)
+					}
+					if got := h.contextFor(context.Background(), "inplaceabort914").Config["mode"]; got != "final" {
+						t.Fatalf("config after retry = %v, want final", got)
+					}
+					if machine.Load() != 2 {
+						t.Fatalf("reload machine count = %d, want 2", machine.Load())
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestInPlaceReloadReplacementRollbackDrainsNewEpochHandlers914 覆盖审查发现 1：
+// Reload 钩子在新 epoch 注册的 Bus handler 仍在运行时，失败回滚/超时迟到清理
+// 不得关闭替换实例；必须先排空该 epoch 的 handler，且不等待旧 epoch 的阻塞
+// handler。
+func TestInPlaceReloadReplacementRollbackDrainsNewEpochHandlers914(t *testing.T) {
+	t.Run("drain-failure-cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			bus := NewBus()
+			reg := NewRegistry()
+			oldInst := newIssue914Receiver()
+			nextInst := newIssue914Receiver()
+			nextInst.block.Store(true)
+			var releaseOnce sync.Once
+			releaseNext := func() { releaseOnce.Do(func() { close(nextInst.release) }) }
+			hookReturned := make(chan struct{})
+			pubDone := make(chan error, 1)
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("newepochdrain914", ScopeAccount),
+					Setup:    func(*Context) (any, error) { return oldInst, nil },
+					Reload: func(prev any, pctx *Context) (any, error) {
+						pctx.Bus.Subscribe("newepoch.event", func(context.Context, any) error {
+							return nextInst.HandlePluginEvent(context.Background(), event.Event{ID: "new"}, issue914Emitter{})
+						})
+						go func() { pubDone <- bus.Publish(context.Background(), "newepoch.event", nil) }()
+						select {
+						case <-nextInst.entered:
+						case <-time.After(time.Second):
+							return nil, errors.New("new-epoch handler did not start")
+						}
+						close(hookReturned)
+						return nextInst, nil
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			account := identityForTest()
+			h, err := NewHost(HostConfig{
+				Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+			})
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseNext()
+				_ = h.Stop(context.Background())
+			})
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reloadDone := make(chan error, 1)
+			go func() { reloadDone <- h.ReloadPlugin(ctx, "newepochdrain914") }()
+			select {
+			case <-hookReturned:
+			case <-time.After(time.Second):
+				t.Fatal("reload hook did not return")
+			}
+			synctest.Wait()
+			select {
+			case err := <-reloadDone:
+				t.Fatalf("ReloadPlugin returned before cancel while new-epoch handler blocked: %v", err)
+			default:
+			}
+			cancel()
+			select {
+			case err := <-reloadDone:
+				if !errors.Is(err, context.Canceled) || !isPluginDrainError(err) {
+					t.Fatalf("ReloadPlugin cancel error = %v, want drain context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ReloadPlugin cancel did not abort drain promptly")
+			}
+			if nextInst.closeCalls.Load() != 0 || nextInst.closed.Load() {
+				t.Fatalf("replacement closed while new-epoch handler blocked: close=%d closed=%v",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+			if oldInst.closeCalls.Load() != 0 || oldInst.closed.Load() {
+				t.Fatalf("old instance closed on aborted reload: close=%d closed=%v",
+					oldInst.closeCalls.Load(), oldInst.closed.Load())
+			}
+			if got, ok := h.Get("newepochdrain914"); !ok || got != oldInst {
+				t.Fatalf("instance after aborted reload = %v/%v, want oldInst", got, ok)
+			}
+
+			releaseNext()
+			select {
+			case err := <-pubDone:
+				if err != nil {
+					t.Fatalf("new-epoch publish error: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("new-epoch handler did not finish")
+			}
+			synctest.Wait()
+			if nextInst.sawClosed.Load() {
+				t.Fatal("new-epoch handler resumed on closed replacement instance")
+			}
+			if nextInst.closeCalls.Load() != 1 || !nextInst.closed.Load() {
+				t.Fatalf("replacement after drain = close=%d closed=%v, want 1/true",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+			if oldInst.closeCalls.Load() != 0 || oldInst.closed.Load() {
+				t.Fatalf("old instance mutated after new-epoch rollback: close=%d closed=%v",
+					oldInst.closeCalls.Load(), oldInst.closed.Load())
+			}
+		})
+	})
+
+	t.Run("reload-hook-error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			bus := NewBus()
+			reg := NewRegistry()
+			oldInst := newIssue914Receiver()
+			nextInst := newIssue914Receiver()
+			nextInst.block.Store(true)
+			var releaseOnce sync.Once
+			releaseNext := func() { releaseOnce.Do(func() { close(nextInst.release) }) }
+			errHookBoom := errors.New("new-epoch hook boom 914")
+			hookReturned := make(chan struct{})
+			pubDone := make(chan error, 1)
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("newepocherr914", ScopeAccount),
+					Setup:    func(*Context) (any, error) { return oldInst, nil },
+					Reload: func(prev any, pctx *Context) (any, error) {
+						pctx.Bus.Subscribe("newepocherr.event", func(context.Context, any) error {
+							return nextInst.HandlePluginEvent(context.Background(), event.Event{ID: "new"}, issue914Emitter{})
+						})
+						go func() { pubDone <- bus.Publish(context.Background(), "newepocherr.event", nil) }()
+						select {
+						case <-nextInst.entered:
+						case <-time.After(time.Second):
+							return nil, errors.New("new-epoch handler did not start")
+						}
+						close(hookReturned)
+						return nextInst, errHookBoom
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			account := identityForTest()
+			h, err := NewHost(HostConfig{
+				Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+			})
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseNext()
+				_ = h.Stop(context.Background())
+			})
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			reloadDone := make(chan error, 1)
+			go func() { reloadDone <- h.ReloadPlugin(context.Background(), "newepocherr914") }()
+			select {
+			case <-hookReturned:
+			case <-time.After(time.Second):
+				t.Fatal("reload hook did not return")
+			}
+			synctest.Wait()
+			if nextInst.closeCalls.Load() != 0 || nextInst.closed.Load() {
+				t.Fatalf("replacement closed while new-epoch handler blocked: close=%d closed=%v",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+
+			releaseNext()
+			select {
+			case err := <-pubDone:
+				if err != nil {
+					t.Fatalf("new-epoch publish error: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("new-epoch handler did not finish")
+			}
+			select {
+			case err := <-reloadDone:
+				if !errors.Is(err, errHookBoom) {
+					t.Fatalf("ReloadPlugin error = %v, want hook boom", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ReloadPlugin did not finish after hook error")
+			}
+			synctest.Wait()
+			if nextInst.sawClosed.Load() {
+				t.Fatal("new-epoch handler resumed on closed replacement instance")
+			}
+			if nextInst.closeCalls.Load() != 1 || !nextInst.closed.Load() {
+				t.Fatalf("replacement after drain = close=%d closed=%v, want 1/true",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+			if got, ok := h.Get("newepocherr914"); !ok || got != oldInst {
+				t.Fatalf("instance after hook error = %v/%v, want oldInst", got, ok)
+			}
+		})
+	})
+
+	t.Run("timeout-late-close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			hooks, cancels := manualTimeoutHook()
+			bus := NewBus()
+			reg := NewRegistry()
+			oldInst := newIssue914Receiver()
+			nextInst := newIssue914Receiver()
+			nextInst.block.Store(true)
+			var releaseNextOnce, releaseHookOnce sync.Once
+			releaseHookCh := make(chan struct{})
+			releaseNext := func() { releaseNextOnce.Do(func() { close(nextInst.release) }) }
+			releaseHook := func() { releaseHookOnce.Do(func() { close(releaseHookCh) }) }
+			hookPaused := make(chan struct{})
+			pubDone := make(chan error, 1)
+			if err := reg.Register(func() *Descriptor {
+				return &Descriptor{
+					Manifest: testManifest("newepochtimeout914", ScopeAccount),
+					Setup:    func(*Context) (any, error) { return oldInst, nil },
+					Reload: func(prev any, pctx *Context) (any, error) {
+						pctx.Bus.Subscribe("newepochtimeout.event", func(context.Context, any) error {
+							return nextInst.HandlePluginEvent(context.Background(), event.Event{ID: "new"}, issue914Emitter{})
+						})
+						go func() { pubDone <- bus.Publish(context.Background(), "newepochtimeout.event", nil) }()
+						select {
+						case <-nextInst.entered:
+						case <-time.After(time.Second):
+							return nil, errors.New("new-epoch handler did not start")
+						}
+						close(hookPaused)
+						<-releaseHookCh
+						return nextInst, nil
+					},
+				}
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			account := identityForTest()
+			h, err := newHostWithHooks(HostConfig{
+				Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus,
+			}, hooks)
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseHook()
+				releaseNext()
+				_ = h.Stop(context.Background())
+			})
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			// 消费 Start 的 Setup timeout cancel。
+			for {
+				select {
+				case cancel := <-cancels:
+					cancel()
+				default:
+					goto reload
+				}
+			}
+		reload:
+			reloadDone := make(chan error, 1)
+			go func() { reloadDone <- h.ReloadPlugin(context.Background(), "newepochtimeout914") }()
+			select {
+			case <-hookPaused:
+			case <-time.After(time.Second):
+				t.Fatal("reload hook did not pause")
+			}
+			select {
+			case cancel := <-cancels:
+				cancel()
+			case <-time.After(time.Second):
+				t.Fatal("reload timeout cancel missing")
+			}
+			select {
+			case err := <-reloadDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("timed-out ReloadPlugin error = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed-out ReloadPlugin did not return")
+			}
+			if nextInst.closeCalls.Load() != 0 || nextInst.closed.Load() {
+				t.Fatalf("replacement closed before late Reload hook returned: close=%d closed=%v",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+
+			releaseHook()
+			synctest.Wait()
+			if nextInst.closeCalls.Load() != 0 || nextInst.closed.Load() {
+				t.Fatalf("late replacement closed while new-epoch handler blocked: close=%d closed=%v",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+			releaseNext()
+			select {
+			case err := <-pubDone:
+				if err != nil {
+					t.Fatalf("new-epoch publish error: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("new-epoch handler did not finish")
+			}
+			synctest.Wait()
+			if nextInst.sawClosed.Load() {
+				t.Fatal("late new-epoch handler resumed on closed replacement instance")
+			}
+			if nextInst.closeCalls.Load() != 1 || !nextInst.closed.Load() {
+				t.Fatalf("late replacement after drain = close=%d closed=%v, want 1/true",
+					nextInst.closeCalls.Load(), nextInst.closed.Load())
+			}
+			h.mu.Lock()
+			late := h.lateSetups["newepochtimeout914"]
+			h.mu.Unlock()
+			if late {
+				t.Fatal("late setup fence not cleared after replacement drain/close")
+			}
+			if oldInst.closeCalls.Load() != 0 {
+				t.Fatalf("old instance closed during timed-out reload: %d", oldInst.closeCalls.Load())
+			}
+			if got, ok := h.Get("newepochtimeout914"); !ok || got != oldInst {
+				t.Fatalf("instance after timeout = %v/%v, want oldInst", got, ok)
+			}
+		})
+	})
+}
+
+// TestContextCallbackPropagatesContextValuesAndSurvivesCancellation914 覆盖
+// 审查发现 3：Start/Reload 上下文值必须传递到 pctx.ReloadPlugin/DisablePlugin/
+// EnablePlugin 触发的钩子，且取消原始操作上下文不得污染已存回调。
+func TestContextCallbackPropagatesContextValuesAndSurvivesCancellation914(t *testing.T) {
+	type ctxKey struct{}
+	type observation struct {
+		hook   string
+		value  any
+		ctxErr error
+	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		var mu sync.Mutex
+		var observations []observation
+		var pctxStart, pctxReload *Context
+		observe := func(hook string, pctx *Context) {
+			mu.Lock()
+			observations = append(observations, observation{
+				hook:   hook,
+				value:  pctx.Ctx.Value(ctxKey{}),
+				ctxErr: pctx.Ctx.Err(),
+			})
+			mu.Unlock()
+		}
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("ctxprop914", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					observe("setup", pctx)
+					if pctxStart == nil {
+						pctxStart = pctx
+					}
+					return "ctxprop914", nil
+				},
+				Activate: func(pctx *Context) error {
+					observe("activate", pctx)
+					return nil
+				},
+				Reload: func(prev any, pctx *Context) (any, error) {
+					observe("reload", pctx)
+					pctxReload = pctx
+					return prev, nil
+				},
+				Deactivate: func(pctx *Context) error {
+					observe("deactivate", pctx)
+					return nil
+				},
+				Teardown: func(pctx *Context) error {
+					observe("teardown", pctx)
+					return nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		account := identityForTest()
+		h, err := NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+
+		startCtx, cancelStart := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "start"))
+		if err := h.Start(startCtx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		cancelStart() // 原始 Start 上下文取消后，已存回调不得被污染。
+
+		if err := pctxStart.ReloadPlugin("ctxprop914"); err != nil {
+			t.Fatalf("pctx.ReloadPlugin: %v", err)
+		}
+		if err := pctxStart.DisablePlugin("ctxprop914"); err != nil {
+			t.Fatalf("pctx.DisablePlugin: %v", err)
+		}
+		if err := pctxStart.EnablePlugin("ctxprop914"); err != nil {
+			t.Fatalf("pctx.EnablePlugin: %v", err)
+		}
+
+		reloadCtx, cancelReload := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "reload"))
+		if err := h.ReloadPlugin(reloadCtx, "ctxprop914"); err != nil {
+			t.Fatalf("direct ReloadPlugin: %v", err)
+		}
+		if pctxReload == nil {
+			t.Fatal("Reload hook did not expose Context")
+		}
+		cancelReload() // Reload 上下文取消后，该次 Reload 暴露的回调仍需可用。
+		if err := pctxReload.DisablePlugin("ctxprop914"); err != nil {
+			t.Fatalf("reload-pctx.DisablePlugin after cancel: %v", err)
+		}
+		if err := pctxReload.EnablePlugin("ctxprop914"); err != nil {
+			t.Fatalf("reload-pctx.EnablePlugin after cancel: %v", err)
+		}
+
+		mu.Lock()
+		got := append([]observation(nil), observations...)
+		mu.Unlock()
+		want := []struct {
+			hook  string
+			value string
+		}{
+			{"setup", "start"},
+			{"activate", "start"},
+			{"reload", "start"},
+			{"deactivate", "start"},
+			{"teardown", "start"},
+			{"setup", "start"},
+			{"activate", "start"},
+			{"reload", "reload"},
+			{"deactivate", "reload"},
+			{"teardown", "reload"},
+			{"setup", "reload"},
+			{"activate", "reload"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("hook observations = %d, want %d: %+v", len(got), len(want), got)
+		}
+		for i, w := range want {
+			if got[i].hook != w.hook || got[i].value != w.value || got[i].ctxErr != nil {
+				t.Fatalf("observation[%d] = %+v, want hook=%s value=%s ctxErr=nil", i, got[i], w.hook, w.value)
+			}
+		}
+	})
+}
+
+// TestDirectHostLifecycleCallsFromHooksRejectedWithAnyContext914 覆盖审查发现 4：
+// 生命周期钩子内直接调用 Host 生命周期 API，无论传入 pctx.Ctx 还是全新
+// context.Background()，都必须快速返回 ErrLifecycleReentrant，而不是等待
+// 自己持有的 opMu 直到超时。
+func TestDirectHostLifecycleCallsFromHooksRejectedWithAnyContext914(t *testing.T) {
+	hookNames := []string{"setup", "activate", "reload", "deactivate", "teardown"}
+	ctxModes := []string{"pctx", "background"}
+	ops := []string{"disable", "reload", "enable"}
+	for _, hook := range hookNames {
+		for _, ctxMode := range ctxModes {
+			for _, op := range ops {
+				t.Run(hook+"/"+ctxMode+"/"+op, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						reg := NewRegistry()
+						var h *Host
+						var directErr error
+						invoke := func(pctx *Context) {
+							callCtx := context.Background()
+							if ctxMode == "pctx" {
+								callCtx = pctx.Ctx
+							}
+							switch op {
+							case "disable":
+								directErr = h.DisablePlugin(callCtx, "directfresh914")
+							case "reload":
+								directErr = h.ReloadPlugin(callCtx, "directfresh914")
+							case "enable":
+								directErr = h.EnablePlugin(callCtx, "directfresh914")
+							}
+						}
+						if err := reg.Register(func() *Descriptor {
+							return &Descriptor{
+								Manifest: testManifest("directfresh914", ScopeAccount),
+								Setup: func(pctx *Context) (any, error) {
+									if hook == "setup" {
+										invoke(pctx)
+									}
+									return "directfresh914", nil
+								},
+								Activate: func(pctx *Context) error {
+									if hook == "activate" {
+										invoke(pctx)
+									}
+									return nil
+								},
+								Reload: func(prev any, pctx *Context) (any, error) {
+									if hook == "reload" {
+										invoke(pctx)
+									}
+									return prev, nil
+								},
+								Deactivate: func(pctx *Context) error {
+									if hook == "deactivate" {
+										invoke(pctx)
+									}
+									return nil
+								},
+								Teardown: func(pctx *Context) error {
+									if hook == "teardown" {
+										invoke(pctx)
+									}
+									return nil
+								},
+							}
+						}); err != nil {
+							t.Fatalf("Register: %v", err)
+						}
+						account := identityForTest()
+						var err error
+						h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg})
+						if err != nil {
+							t.Fatalf("NewHost: %v", err)
+						}
+						runGuarded := func(name string, fn func() error) error {
+							done := make(chan error, 1)
+							go func() { done <- fn() }()
+							select {
+							case err := <-done:
+								return err
+							case <-time.After(time.Second):
+								t.Fatalf("%s: direct lifecycle call from %s/%s deadlocked", name, hook, ctxMode)
+								return nil
+							}
+						}
+						ctx := context.Background()
+						if err := runGuarded("Start", func() error { return h.Start(ctx) }); err != nil {
+							t.Fatalf("Start: %v", err)
+						}
+						switch hook {
+						case "setup", "activate":
+							if directErr == nil {
+								t.Fatalf("hook %s/%s did not invoke direct call", hook, op)
+							}
+						case "reload":
+							if err := runGuarded("ReloadPlugin", func() error { return h.ReloadPlugin(ctx, "directfresh914") }); err != nil {
+								t.Fatalf("ReloadPlugin: %v", err)
+							}
+						case "deactivate", "teardown":
+							if err := runGuarded("Stop", func() error { return h.Stop(ctx) }); err != nil {
+								t.Fatalf("Stop: %v", err)
+							}
+						}
+						if !errors.Is(directErr, ErrLifecycleReentrant) {
+							t.Fatalf("direct %s from %s/%s error = %v, want ErrLifecycleReentrant", op, hook, ctxMode, directErr)
+						}
+						if hook == "setup" || hook == "activate" || hook == "reload" {
+							if err := runGuarded("cleanup Stop", func() error { return h.Stop(ctx) }); err != nil {
+								t.Fatalf("cleanup Stop: %v", err)
+							}
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestDirectHostLifecycleCallFromBusHandlerFreshContextRejected914 覆盖审查
+// 发现 4 的附注：Bus handler 使用全新 context.Background() 直接调用 Host
+// 生命周期 API 必须快速返回 ErrLifecycleReentrant（使用 handler ctx 的 #608
+// 语义保持不变，由 TestHostDisableFromBusHandlerDoesNotDeadlock608 覆盖）。
+func TestDirectHostLifecycleCallFromBusHandlerFreshContextRejected914(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := NewBus()
+		reg := NewRegistry()
+		var h *Host
+		if err := reg.Register(func() *Descriptor {
+			return &Descriptor{
+				Manifest: testManifest("busfresh914", ScopeAccount),
+				Setup: func(pctx *Context) (any, error) {
+					pctx.Bus.Subscribe("fresh.event", func(context.Context, any) error {
+						return h.DisablePlugin(context.Background(), "busfresh914")
+					})
+					return "busfresh914", nil
+				},
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		account := identityForTest()
+		var err error
+		h, err = NewHost(HostConfig{Scope: ScopeAccount, Account: &account, Registry: reg, Bus: bus})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Stop(context.Background()) })
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- bus.Publish(context.Background(), "fresh.event", nil) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrLifecycleReentrant) {
+				t.Fatalf("bus fresh-context DisablePlugin error = %v, want ErrLifecycleReentrant", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("bus handler fresh-context lifecycle call deadlocked")
+		}
+		if got, ok := h.Get("busfresh914"); !ok || got != "busfresh914" {
+			t.Fatalf("plugin mutated after rejected bus fresh-context call: %v/%v", got, ok)
+		}
+	})
 }
 
 // issue914Leases 是可控时钟的内存租约实现，用于确定性验证 Leader 续约时序。

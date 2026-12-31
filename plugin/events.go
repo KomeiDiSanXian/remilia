@@ -29,10 +29,11 @@ type dispatchInvocationKey struct{}
 // dispatchInvocation 表示一次在途的 EventReceiver 分发调用；Host 据此在
 // Disable/Reload/Stop 拆除实例前等待分发排空（#914）。
 type dispatchInvocation struct {
-	host   *Host
-	name   string
-	idle   chan struct{}
-	parent *dispatchInvocation
+	host      *Host
+	name      string
+	goroutine uint64
+	idle      chan struct{}
+	parent    *dispatchInvocation
 }
 
 func dispatchInvocationFromContext(ctx context.Context, target *dispatchInvocation) bool {
@@ -66,6 +67,28 @@ func (h *Host) hasActiveDispatch(name string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.dispatchActive[name]) > 0
+}
+
+// currentGoroutineHasDispatchInvocation 报告当前 goroutine 是否正在执行本
+// Host 的 DispatchEvent handler（#914）。
+func (h *Host) currentGoroutineHasDispatchInvocation() bool {
+	if h == nil {
+		return false
+	}
+	goID := currentGoroutineID()
+	if goID == 0 {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, active := range h.dispatchActive {
+		for inv := range active {
+			if inv.goroutine == goID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // waitDispatchIdle 等待某个插件名的所有在途 DispatchEvent 调用退出；ctx 取消
@@ -154,10 +177,11 @@ func (h *Host) DispatchEvent(ctx context.Context, ev event.Event, emitter effect
 		}
 		parent, _ := ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation)
 		inv := &dispatchInvocation{
-			host:   h,
-			name:   name,
-			idle:   make(chan struct{}),
-			parent: parent,
+			host:      h,
+			name:      name,
+			goroutine: currentGoroutineID(),
+			idle:      make(chan struct{}),
+			parent:    parent,
 		}
 		if h.dispatchActive == nil {
 			h.dispatchActive = make(map[string]map[*dispatchInvocation]struct{})

@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,22 +57,98 @@ func lifecycleContextBelongsTo(ctx context.Context, h *Host) bool {
 	return marker != nil && marker.host == h
 }
 
-// checkLifecycleContextReentrant 拒绝来自插件生命周期上下文的重入调用（#914）。
-func (h *Host) checkLifecycleContextReentrant(ctx context.Context) error {
+// currentGoroutineID 返回当前 goroutine 的运行时标识，用于在生命周期钩子
+// 直接调用 Host 生命周期 API（包括传入新 context.Background()）时识别
+// 同 goroutine 自等待，同时不误伤并发的外部生命周期调用（#914）。
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) || string(buf[:len(prefix)]) != prefix {
+		return 0
+	}
+	rest := buf[len(prefix):n]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	id, err := strconv.ParseUint(string(rest[:end]), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+func (h *Host) hookActiveOnCurrentGoroutine() bool {
 	if h == nil || h.hookDepth.Load() == 0 {
+		return false
+	}
+	id := currentGoroutineID()
+	if id == 0 {
+		return false
+	}
+	h.hookMu.Lock()
+	defer h.hookMu.Unlock()
+	return h.hookOwners[id] > 0
+}
+
+// checkLifecycleContextReentrant 拒绝来自插件生命周期钩子/事件处理器的重入
+// 调用（#914）。生命周期钩子内直接调用 Host 生命周期 API 时，无论传入
+// pctx.Ctx 还是全新的 context.Background()，都返回 ErrLifecycleReentrant，
+// 避免等待自己持有的 opMu。
+func (h *Host) checkLifecycleContextReentrant(ctx context.Context) error {
+	if h == nil {
 		return nil
 	}
-	if lifecycleContextBelongsTo(ctx, h) {
+	if h.hookActiveOnCurrentGoroutine() {
+		return fmt.Errorf("%w: lifecycle call from active plugin hook", ErrLifecycleReentrant)
+	}
+	if h.hookDepth.Load() > 0 && lifecycleContextBelongsTo(ctx, h) {
 		return fmt.Errorf("%w: lifecycle call from active plugin hook context", ErrLifecycleReentrant)
+	}
+	if h.bus != nil && h.bus.hasActiveGoroutine(currentGoroutineID()) {
+		if _, ok := contextBusInvocation(ctx); !ok {
+			return fmt.Errorf("%w: lifecycle call from active Bus handler with non-invocation context", ErrLifecycleReentrant)
+		}
+	}
+	if h.currentGoroutineHasDispatchInvocation() {
+		if _, ok := ctx.Value(dispatchInvocationKey{}).(*dispatchInvocation); !ok {
+			return fmt.Errorf("%w: lifecycle call from active Dispatch handler with non-invocation context", ErrLifecycleReentrant)
+		}
 	}
 	return nil
 }
 
 // enterPluginHook 标记一个插件生命周期钩子正在执行；期间 Context 回调与
-// 生命周期上下文中的 Host 生命周期操作会以 ErrLifecycleReentrant 快速失败（#914）。
+// 同 goroutine 直接发起的 Host 生命周期操作会以 ErrLifecycleReentrant 快速
+// 失败（#914）。
 func (h *Host) enterPluginHook() func() {
+	id := currentGoroutineID()
 	h.hookDepth.Add(1)
-	return func() { h.hookDepth.Add(-1) }
+	if id != 0 {
+		h.hookMu.Lock()
+		if h.hookOwners == nil {
+			h.hookOwners = make(map[uint64]int)
+		}
+		h.hookOwners[id]++
+		h.hookMu.Unlock()
+	}
+	return func() {
+		h.hookDepth.Add(-1)
+		if id == 0 {
+			return
+		}
+		h.hookMu.Lock()
+		if n := h.hookOwners[id]; n <= 1 {
+			delete(h.hookOwners, id)
+		} else {
+			h.hookOwners[id] = n - 1
+		}
+		h.hookMu.Unlock()
+	}
 }
 
 func (h *Host) rejectLifecycleCallback(op, target, caller string) error {
@@ -311,8 +389,11 @@ type Host struct {
 	// primitives 是 Host 级时间/随机/ID 原语（#441）。
 	primitives clock.Source
 
-	// hookDepth 记录当前正在执行的插件生命周期钩子数量（#914）。
-	hookDepth atomic.Int32
+	// hookDepth 记录当前正在执行的插件生命周期钩子数量；hookOwners 记录
+	// 执行钩子的 goroutine 以便精确识别同 goroutine 的直接重入调用（#914）。
+	hookDepth  atomic.Int32
+	hookMu     sync.Mutex
+	hookOwners map[uint64]int
 	// dispatchActive 记录按插件名索引的在途 DispatchEvent 调用；拆除实例前
 	// 必须等待其排空（#914）。dispatchQuiescing 标记正在排空/拆除的插件名。
 	dispatchActive    map[string]map[*dispatchInvocation]struct{}
@@ -2283,7 +2364,7 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	// #546：原地重载失败/超时只回滚本次钩子新增的调度任务，保留旧实例仍
 	// 活跃的定时任务；旧任务在失败回滚时不能被一并删除。
 	baseJobs := h.snapshotSchedulerJobs(name)
-	next, err := h.callReload(ctx, name, d, prev, regEngine, session, baseJobs)
+	next, err := h.callReload(ctx, name, d, prev, regEngine, session, baseJobs, busEpoch)
 	if err != nil {
 		restoreConfig()
 		// #358：失败钩子注册的 matcher/订阅属于本次新代次，必须回滚/封闭；
@@ -2292,29 +2373,24 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		if h.cfg.Engine != nil {
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
-		h.closeBusEpoch(name, busEpoch)
 		h.removeNewSchedulerJobs(name, baseJobs)
-		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，尽力回收。
-		if next != nil && !sameInstance(prev, next) {
-			closeInstance(next)
-		}
+		// 钩子失败时它可能已经构造了半成品实例；若与旧实例不同且可关闭，
+		// 必须先排空本次代次已启动的 Bus handler 再关闭（#914）。
+		h.discardReloadInstance(name, busEpoch, prev, next, false)
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
 	// #914：提交前暂停新分发并排空在途 DispatchEvent/Bus handler；排空失败
 	// 时回滚本次钩子副作用并保留旧实例，避免在 handler 仍运行时关闭旧实例。
 	h.beginPluginDrain(name)
 	if err := h.waitPluginDrain(ctx, name); err != nil {
-		h.abortPluginDrain(name)
 		restoreConfig()
 		session.close(false)
 		if h.cfg.Engine != nil {
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
-		h.closeBusEpoch(name, busEpoch)
 		h.removeNewSchedulerJobs(name, baseJobs)
-		if next != nil && !sameInstance(prev, next) {
-			closeInstance(next)
-		}
+		h.discardReloadInstance(name, busEpoch, prev, next, false)
+		h.abortPluginDrain(name)
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
 	// #426：仅当钩子成功且扩展注册可原子发布时才提交；冲突/失败时保留旧注册。
@@ -2323,17 +2399,14 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 		session.freshHealthToken()
 	}
 	if err := h.commitExtensionSession(name, session); err != nil {
-		h.abortPluginDrain(name)
 		restoreConfig()
 		session.close(false)
 		if h.cfg.Engine != nil {
 			h.cfg.Engine.RollbackRegistrationGroup(h.registrationGroup(name))
 		}
-		h.closeBusEpoch(name, busEpoch)
 		h.removeNewSchedulerJobs(name, baseJobs)
-		if next != nil && !sameInstance(prev, next) {
-			closeInstance(next)
-		}
+		h.discardReloadInstance(name, busEpoch, prev, next, false)
+		h.abortPluginDrain(name)
 		return fmt.Errorf("plugin: reload %q: %w", name, err)
 	}
 	// #308：只有实例真的换了才递增 revision；返回 prev 的幂等重载不算依赖变化。
@@ -2361,8 +2434,37 @@ func (h *Host) reloadInPlace(ctx context.Context, name string, d *Descriptor, pr
 	return nil
 }
 
+// discardReloadInstance 封闭失败重载尝试的 Bus 代次，并在关闭半成品/替换
+// 实例前等待该代次注册的 Bus handler 退出（#914）。只等待指定 epoch，不等待
+// 旧实例代次的 handler，避免旧 handler 阻塞时误伤中止响应。
+//
+// blocking=false 时若本次代次仍有在途 handler，则异步等待并关闭，保证重载
+// 失败/取消立即返回且不会在 handler 运行期间关闭实例；blocking=true 用于超时
+// 迟到清理 goroutine，等待排空后再关闭再解除 late setup 标记。
+func (h *Host) discardReloadInstance(name string, busEpoch uint64, prev, next any, blocking bool) {
+	h.closeBusEpoch(name, busEpoch)
+	if next == nil || sameInstance(prev, next) {
+		return
+	}
+	closeNow := func() { closeInstance(next) }
+	if h.bus == nil {
+		closeNow()
+		return
+	}
+	active := h.bus.hasActiveOwnerEpoch(name, busEpoch)
+	if blocking || !active {
+		_ = h.bus.waitOwnerEpochIdle(context.Background(), name, busEpoch)
+		closeNow()
+		return
+	}
+	go func() {
+		_ = h.bus.waitOwnerEpochIdle(context.Background(), name, busEpoch)
+		closeNow()
+	}()
+}
+
 // callReload 在 SetupTimeout 约束下调用 Reload 钩子。
-func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine, session *extensionSession, baseJobs map[string]struct{}) (any, error) {
+func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev any, regEngine *engine.Engine, session *extensionSession, baseJobs map[string]struct{}, busEpoch uint64) (any, error) {
 	pctx := h.contextForEngine(ctx, name, regEngine, session)
 	if h.cfg.SetupTimeout <= 0 {
 		next, err := h.callReloadHook(prev, pctx, d)
@@ -2399,11 +2501,9 @@ func (h *Host) callReload(ctx context.Context, name string, d *Descriptor, prev 
 		h.fenceLateSetup(name)
 		go func() {
 			r := <-ch
-			if r.inst != nil && !sameInstance(prev, r.inst) {
-				if closer, ok := r.inst.(io.Closer); ok {
-					_ = closer.Close()
-				}
-			}
+			// 迟到 Reload 可能在新 epoch 注册并运行 Bus handler：#914 必须先
+			// 封闭该 epoch 并等其 handler 退出，再关闭半成品实例。
+			h.discardReloadInstance(name, busEpoch, prev, r.inst, true)
 			h.removeNewSchedulerJobs(name, baseJobs)
 			h.clearLateSetup(name)
 		}()

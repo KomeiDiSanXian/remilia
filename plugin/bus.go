@@ -117,6 +117,10 @@ type busCore struct {
 	// beginInvoke 拒绝启动新的 handler；排空失败时 abortOwnerDrain 可恢复，
 	// 排空成功时 finishOwnerDrain 永久退订（#914）。
 	drainingOwners map[string]int
+	// activeGoroutines 记录正在执行 handler 的 goroutine 数量，用于识别
+	// 同 goroutine 在 handler 内使用非 invocation context 直接调用 Host
+	// 生命周期 API 的自等待（#914）。
+	activeGoroutines map[uint64]int
 }
 
 type busSubscription struct {
@@ -139,10 +143,11 @@ type busInvocation struct {
 // NewBus 创建空事件总线。
 func NewBus() *Bus {
 	return &Bus{core: &busCore{
-		subs:           make(map[string][]*busSubscription),
-		closedEpochs:   make(map[busEpochKey]struct{}),
-		active:         make(map[*busSubscription]int),
-		drainingOwners: make(map[string]int),
+		subs:             make(map[string][]*busSubscription),
+		closedEpochs:     make(map[busEpochKey]struct{}),
+		active:           make(map[*busSubscription]int),
+		drainingOwners:   make(map[string]int),
+		activeGoroutines: make(map[uint64]int),
 	}}
 }
 
@@ -215,6 +220,7 @@ func (b *Bus) Publish(ctx context.Context, topic string, payload any) error {
 		return nil
 	}
 	var errs []error
+	goID := currentGoroutineID()
 	for _, sub := range snapshot {
 		if b.core.isClosed(sub) {
 			continue
@@ -223,12 +229,12 @@ func (b *Bus) Publish(ctx context.Context, topic string, payload any) error {
 			errs = append(errs, err)
 			break
 		}
-		if !b.core.beginInvoke(sub) {
+		if !b.core.beginInvoke(sub, goID) {
 			continue
 		}
 		invokeCtx := withBusInvocation(ctx, sub)
 		err := func() error {
-			defer b.core.finishInvoke(sub)
+			defer b.core.finishInvoke(sub, goID)
 			return invokeHandler(sub, invokeCtx, payload)
 		}()
 		if err != nil {
@@ -247,7 +253,7 @@ func (c *busCore) isClosed(sub *busSubscription) bool {
 // beginInvoke 在 core 锁内再次检查 closed 并登记在途 handler；退订只会在
 // 此登记之后发生的调用才被视为“已开始”，因此快照捕获后被退订的订阅不会
 // 在退订返回后开始执行 handler（#608）。
-func (c *busCore) beginInvoke(sub *busSubscription) bool {
+func (c *busCore) beginInvoke(sub *busSubscription, goID uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if sub.closed || c.ownerDrainingLocked(sub.owner) {
@@ -260,12 +266,25 @@ func (c *busCore) beginInvoke(sub *busSubscription) bool {
 		sub.idle = make(chan struct{})
 	}
 	c.active[sub]++
+	if goID != 0 {
+		if c.activeGoroutines == nil {
+			c.activeGoroutines = make(map[uint64]int)
+		}
+		c.activeGoroutines[goID]++
+	}
 	return true
 }
 
-func (c *busCore) finishInvoke(sub *busSubscription) {
+func (c *busCore) finishInvoke(sub *busSubscription, goID uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if goID != 0 {
+		if n := c.activeGoroutines[goID]; n <= 1 {
+			delete(c.activeGoroutines, goID)
+		} else {
+			c.activeGoroutines[goID] = n - 1
+		}
+	}
 	remaining := c.active[sub] - 1
 	if remaining > 0 {
 		c.active[sub] = remaining
@@ -296,10 +315,7 @@ func withBusInvocation(ctx context.Context, sub *busSubscription) context.Contex
 }
 
 func currentBusInvocation(ctx context.Context, sub *busSubscription) bool {
-	if ctx == nil {
-		return false
-	}
-	inv, _ := ctx.Value(busInvocationKey{}).(*busInvocation)
+	inv, _ := contextBusInvocation(ctx)
 	for inv != nil {
 		if inv.sub == sub {
 			return true
@@ -307,6 +323,25 @@ func currentBusInvocation(ctx context.Context, sub *busSubscription) bool {
 		inv = inv.parent
 	}
 	return false
+}
+
+func contextBusInvocation(ctx context.Context) (*busInvocation, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	inv, ok := ctx.Value(busInvocationKey{}).(*busInvocation)
+	return inv, ok
+}
+
+// hasActiveGoroutine 报告指定 goroutine 是否正在本总线执行 handler（#914）。
+func (b *Bus) hasActiveGoroutine(goID uint64) bool {
+	if b == nil || b.core == nil || goID == 0 {
+		return false
+	}
+	c := b.core
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.activeGoroutines[goID] > 0
 }
 
 func (c *busCore) remove(sub *busSubscription) {
@@ -432,6 +467,67 @@ func (b *Bus) hasActiveOwner(owner string) bool {
 		}
 	}
 	return false
+}
+
+// hasActiveOwnerEpoch 报告某个所有者指定 epoch 是否有在途 handler（#914）。
+func (b *Bus) hasActiveOwnerEpoch(owner string, epoch uint64) bool {
+	if b == nil || b.core == nil || owner == "" || epoch == 0 {
+		return false
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for sub := range c.active {
+		if sub.owner == fullOwner && sub.epoch == epoch {
+			return true
+		}
+	}
+	return false
+}
+
+// waitOwnerEpochIdle 仅等待指定所有者指定 epoch 的在途 handler 退出，不等待
+// 旧 epoch/其它订阅的 handler（#914）。用于失败的原位重载在关闭半成品新实例
+// 前排空本次钩子注册的 Bus handler。
+func (b *Bus) waitOwnerEpochIdle(ctx context.Context, owner string, epoch uint64) error {
+	if b == nil || b.core == nil || owner == "" || epoch == 0 {
+		return nil
+	}
+	fullOwner := joinOwner(b.owner, owner)
+	c := b.core
+	type waiter struct {
+		sub  *busSubscription
+		idle <-chan struct{}
+	}
+	c.mu.Lock()
+	var candidates []waiter
+	for sub := range c.active {
+		if sub.owner == fullOwner && sub.epoch == epoch && sub.idle != nil {
+			candidates = append(candidates, waiter{sub: sub, idle: sub.idle})
+		}
+	}
+	c.mu.Unlock()
+	waits := make([]<-chan struct{}, 0, len(candidates))
+	for _, candidate := range candidates {
+		if currentBusInvocation(ctx, candidate.sub) {
+			continue
+		}
+		waits = append(waits, candidate.idle)
+	}
+	if len(waits) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, ch := range waits {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (c *busCore) closeOwnerLocked(owner string) int {
