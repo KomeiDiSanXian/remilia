@@ -76,9 +76,16 @@ func ParseCapabilities(values []string) ([]Capability, error) {
 }
 
 // ValidateConfig 按 ConfigSchema 校验并规范化配置。
+//
+// Host 配置层保留键（HostReservedConfigKeys，例如 "enabled"）即使未在 schema
+// 中声明也允许出现并原样保留；与 Host Setup/Reload、Registry.ValidatePluginConfigs、
+// DiagnoseConfig 和 DecodeConfig 使用同一套校验语义。
 func ValidateConfig(schema []ConfigField, raw map[string]any) (map[string]any, error) {
 	return core.ValidateConfig(schema, raw)
 }
+
+// HostReservedConfigKeys 返回 Host 配置层保留键集合的副本。
+func HostReservedConfigKeys() map[string]bool { return core.HostReservedConfigKeys() }
 
 // ValidateConfigSchema 校验 schema 定义本身。
 func ValidateConfigSchema(schema []ConfigField) error { return core.ValidateConfigSchema(schema) }
@@ -94,11 +101,6 @@ func ValidateIdentifier(name string) error { return core.ValidateIdentifier(name
 
 // ValidatePluginName 校验插件名（含保留名）。
 func ValidatePluginName(name string) error { return core.ValidatePluginName(name) }
-
-// 内部兼容包装：保持 plugin 包内 Host/Registry 的既有调用点不变。
-func validateConfig(schema []ConfigField, raw map[string]any, reserved map[string]bool) (map[string]any, error) {
-	return core.ValidateConfigWithReserved(schema, raw, reserved)
-}
 
 func validateConfigSchema(schema []ConfigField) error {
 	return core.ValidateConfigSchema(schema)

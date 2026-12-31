@@ -113,7 +113,14 @@ func ScanManifests(dir string) ([]ManifestInfo, error) {
 		return nil, err
 	}
 	out := append([]ManifestInfo(nil), jsonManifests...)
-	for _, files := range groups {
+	dirs := make([]string, 0, len(groups))
+	for dirKey := range groups {
+		dirs = append(dirs, dirKey)
+	}
+	sort.Strings(dirs)
+	for _, dirKey := range dirs {
+		files := groups[dirKey]
+		sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
 		consts := collectStringConsts(files)
 		for _, file := range files {
 			found, err := scanFileManifests(file, consts)
@@ -132,8 +139,54 @@ func ScanManifests(dir string) ([]ManifestInfo, error) {
 	return out, nil
 }
 
-func collectStringConsts(files []parsedGoFile) map[string]string {
-	out := make(map[string]string)
+type constDefinition struct {
+	name string
+	expr ast.Expr
+}
+
+// stringConsts 保存同包（目录）内跨文件/前向引用的字符串常量求值结果，
+// 以及无法求值常量的原因（例如循环引用或非字符串表达式）。
+type stringConsts struct {
+	values   map[string]string
+	problems map[string]string
+}
+
+func (c *stringConsts) lookup(name string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	value, ok := c.values[name]
+	return value, ok
+}
+
+func (c *stringConsts) problemFor(expr ast.Expr) string {
+	if c == nil || len(c.problems) == 0 {
+		return ""
+	}
+	var names []string
+	ast.Inspect(expr, func(node ast.Node) bool {
+		ident, ok := node.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if _, exists := c.problems[ident.Name]; exists {
+			names = append(names, ident.Name)
+		}
+		return true
+	})
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	name := names[0]
+	return fmt.Sprintf("const %s cannot be evaluated: %s", name, c.problems[name])
+}
+
+// collectStringConsts 以不动点方式解析包内字符串常量：先收集所有声明，再反复
+// 求值直到没有新常量可解析，因此不依赖文件顺序或声明顺序（支持跨文件和前向引用）。
+func collectStringConsts(files []parsedGoFile) *stringConsts {
+	definitions := make([]constDefinition, 0)
+	declared := make(map[string]ast.Expr)
 	for _, file := range files {
 		for _, decl := range file.file.Decls {
 			gen, ok := decl.(*ast.GenDecl)
@@ -146,31 +199,224 @@ func collectStringConsts(files []parsedGoFile) map[string]string {
 					continue
 				}
 				for i, name := range value.Names {
-					if i >= len(value.Values) {
+					if name.Name == "_" || i >= len(value.Values) {
 						continue
 					}
-					if s, ok := evalString(value.Values[i], out); ok {
-						out[name.Name] = s
+					if _, exists := declared[name.Name]; exists {
+						continue
 					}
+					declared[name.Name] = value.Values[i]
+					definitions = append(definitions, constDefinition{name: name.Name, expr: value.Values[i]})
 				}
 			}
 		}
 	}
-	return out
+	values := make(map[string]string, len(definitions))
+	for {
+		progress := false
+		for _, def := range definitions {
+			if _, ok := values[def.name]; ok {
+				continue
+			}
+			if value, ok := evalString(def.expr, &stringConsts{values: values}); ok {
+				values[def.name] = value
+				progress = true
+			}
+		}
+		if !progress {
+			break
+		}
+	}
+	problems := make(map[string]string)
+	for _, def := range definitions {
+		if _, ok := values[def.name]; !ok {
+			problems = diagnoseUnresolvedConsts(declared, values)
+			break
+		}
+	}
+	return &stringConsts{values: values, problems: problems}
 }
 
-func scanFileManifests(file parsedGoFile, consts map[string]string) ([]ManifestInfo, error) {
+func diagnoseUnresolvedConsts(declared map[string]ast.Expr, values map[string]string) map[string]string {
+	names := make([]string, 0, len(declared))
+	for name := range declared {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	deps := make(map[string][]string, len(declared))
+	for _, name := range names {
+		seen := make(map[string]bool)
+		var list []string
+		ast.Inspect(declared[name], func(node ast.Node) bool {
+			ident, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if _, exists := declared[ident.Name]; exists && !seen[ident.Name] {
+				seen[ident.Name] = true
+				list = append(list, ident.Name)
+			}
+			return true
+		})
+		sort.Strings(list)
+		deps[name] = list
+	}
+	colors := make(map[string]int, len(declared))
+	index := make(map[string]int, len(declared))
+	stack := make([]string, 0, len(declared))
+	cycleMembers := make(map[string]bool)
+	var cyclePath []string
+	var visit func(string)
+	visit = func(name string) {
+		switch colors[name] {
+		case 2:
+			return
+		case 1:
+			if start, ok := index[name]; ok {
+				cyclePath = append([]string(nil), stack[start:]...)
+				for _, member := range stack[start:] {
+					cycleMembers[member] = true
+				}
+			}
+			return
+		}
+		colors[name] = 1
+		index[name] = len(stack)
+		stack = append(stack, name)
+		for _, dep := range deps[name] {
+			if _, ok := declared[dep]; ok {
+				visit(dep)
+			}
+		}
+		stack = stack[:len(stack)-1]
+		delete(index, name)
+		colors[name] = 2
+	}
+	for _, name := range names {
+		visit(name)
+	}
+	cycleMessage := ""
+	if len(cyclePath) > 0 {
+		cycle := append(append([]string(nil), cyclePath...), cyclePath[0])
+		cycleMessage = strings.Join(cycle, " -> ")
+	}
+	problems := make(map[string]string, len(names))
+	var reason func(string, map[string]bool) string
+	reason = func(name string, active map[string]bool) string {
+		if _, resolved := values[name]; resolved {
+			return ""
+		}
+		if cycleMembers[name] {
+			return "const cycle: " + cycleMessage
+		}
+		expr, ok := declared[name]
+		if !ok {
+			return ""
+		}
+		if active[name] {
+			return "const cycle"
+		}
+		active[name] = true
+		defer delete(active, name)
+		for _, dep := range deps[name] {
+			if _, resolved := values[dep]; resolved {
+				continue
+			}
+			if cycleMembers[dep] {
+				return "depends on const cycle: " + cycleMessage
+			}
+			if r := reason(dep, active); r != "" {
+				return fmt.Sprintf("depends on const %q: %s", dep, r)
+			}
+		}
+		unknown := ""
+		ast.Inspect(expr, func(node ast.Node) bool {
+			if unknown != "" {
+				return false
+			}
+			ident, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if _, ok := declared[ident.Name]; ok {
+				return true
+			}
+			if _, ok := values[ident.Name]; ok {
+				return true
+			}
+			switch ident.Name {
+			case "true", "false", "nil":
+			default:
+				unknown = ident.Name
+			}
+			return true
+		})
+		if unknown != "" {
+			return fmt.Sprintf("references unknown identifier %q", unknown)
+		}
+		return "not a string constant expression"
+	}
+	for _, name := range names {
+		if _, ok := values[name]; ok {
+			continue
+		}
+		problems[name] = reason(name, make(map[string]bool))
+	}
+	return problems
+}
+
+const (
+	pluginImportPath     = "github.com/KomeiDiSanXian/remilia/v2/plugin"
+	pluginCoreImportPath = "github.com/KomeiDiSanXian/remilia/v2/plugin/core"
+)
+
+// manifestImports 记录当前 Go 文件中指向 plugin/plugin-core 的包名（含别名），
+// 用于按导入路径而非包名猜测识别 Manifest 类型和枚举常量。
+type manifestImports struct {
+	pluginAliases map[string]bool
+	dotImport     bool
+}
+
+func resolveManifestImports(file *ast.File) manifestImports {
+	imports := manifestImports{pluginAliases: make(map[string]bool)}
+	for _, spec := range file.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || (importPath != pluginImportPath && importPath != pluginCoreImportPath) {
+			continue
+		}
+		if spec.Name == nil {
+			name := importPath
+			if idx := strings.LastIndex(name, "/"); idx >= 0 {
+				name = name[idx+1:]
+			}
+			imports.pluginAliases[name] = true
+			continue
+		}
+		switch spec.Name.Name {
+		case "_":
+			continue
+		case ".":
+			imports.dotImport = true
+		default:
+			imports.pluginAliases[spec.Name.Name] = true
+		}
+	}
+	return imports
+}
+
+func scanFileManifests(file parsedGoFile, consts *stringConsts) ([]ManifestInfo, error) {
 	var out []ManifestInfo
 	var scanErr error
+	imports := resolveManifestImports(file.file)
 	ast.Inspect(file.file, func(node ast.Node) bool {
 		if scanErr != nil {
 			return false
 		}
 		lit, ok := node.(*ast.CompositeLit)
-		if !ok || !isManifestType(lit.Type) {
+		if !ok || !isManifestType(lit.Type, imports) {
 			return true
 		}
-		m, err := evalManifest(lit, consts)
+		m, err := evalManifest(lit, consts, imports)
 		pos := file.fset.Position(lit.Pos())
 		if err != nil {
 			scanErr = fmt.Errorf("%s: pluginlint: cannot evaluate core.Manifest literal: %w", pos, err)
@@ -185,11 +431,11 @@ func scanFileManifests(file parsedGoFile, consts map[string]string) ([]ManifestI
 	return out, nil
 }
 
-func isManifestType(expr ast.Expr) bool {
+func isManifestType(expr ast.Expr, imports manifestImports) bool {
 	switch t := expr.(type) {
 	case *ast.SelectorExpr:
 		pkg, ok := t.X.(*ast.Ident)
-		return ok && pkg.Name == "plugin" && t.Sel.Name == "Manifest"
+		return ok && t.Sel.Name == "Manifest" && imports.pluginAliases[pkg.Name]
 	case *ast.Ident:
 		return t.Name == "Manifest"
 	default:
@@ -197,7 +443,7 @@ func isManifestType(expr ast.Expr) bool {
 	}
 }
 
-func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifest, error) {
+func evalManifest(lit *ast.CompositeLit, consts *stringConsts, imports manifestImports) (core.Manifest, error) {
 	var m core.Manifest
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
@@ -234,7 +480,7 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 				return m, err
 			}
 		case "Scope":
-			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
+			value, err := evalEnum(key.Name, kv.Value, consts, imports, map[string]string{
 				"ScopeAccount": string(core.ScopeAccount),
 				"ScopeNode":    string(core.ScopeNode),
 				"ScopeCluster": string(core.ScopeCluster),
@@ -244,7 +490,7 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 				return m, err
 			}
 		case "Source":
-			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
+			value, err := evalEnum(key.Name, kv.Value, consts, imports, map[string]string{
 				"SourceBuiltin": string(core.SourceBuiltin),
 				"SourceNative":  string(core.SourceNative),
 				"SourceWASM":    string(core.SourceWASM),
@@ -254,7 +500,7 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 				return m, err
 			}
 		case "Isolation":
-			value, err := evalEnum(key.Name, kv.Value, consts, map[string]string{
+			value, err := evalEnum(key.Name, kv.Value, consts, imports, map[string]string{
 				"IsolationInProc":  string(core.IsolationInProc),
 				"IsolationSandbox": string(core.IsolationSandbox),
 			})
@@ -275,7 +521,7 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 				return m, err
 			}
 		case "Capabilities":
-			value, err := evalCapabilitySlice(key.Name, kv.Value, consts)
+			value, err := evalCapabilitySlice(key.Name, kv.Value, consts, imports)
 			m.Capabilities = value
 			if err != nil {
 				return m, err
@@ -312,25 +558,36 @@ func evalManifest(lit *ast.CompositeLit, consts map[string]string) (core.Manifes
 	return m, nil
 }
 
-func evalRequiredString(field string, expr ast.Expr, consts map[string]string) (string, error) {
+func evalRequiredString(field string, expr ast.Expr, consts *stringConsts) (string, error) {
 	if value, ok := evalString(expr, consts); ok {
 		return value, nil
+	}
+	if detail := consts.problemFor(expr); detail != "" {
+		return "", fmt.Errorf("field %s cannot be evaluated: %s", field, detail)
 	}
 	return "", fmt.Errorf("field %s must be a string literal or a package-level string const", field)
 }
 
-func evalEnum(field string, expr ast.Expr, consts map[string]string, values map[string]string) (string, error) {
+func evalEnum(field string, expr ast.Expr, consts *stringConsts, imports manifestImports, values map[string]string) (string, error) {
 	switch e := expr.(type) {
 	case *ast.SelectorExpr:
-		if pkg, ok := e.X.(*ast.Ident); ok && pkg.Name == "plugin" {
+		if pkg, ok := e.X.(*ast.Ident); ok && imports.pluginAliases[pkg.Name] {
 			if value, ok := values[e.Sel.Name]; ok {
 				return value, nil
 			}
-			return "", fmt.Errorf("field %s uses unknown plugin.%s", field, e.Sel.Name)
+			return "", fmt.Errorf("field %s uses unknown %s.%s", field, pkg.Name, e.Sel.Name)
 		}
 	case *ast.Ident:
-		if value, ok := consts[e.Name]; ok {
+		if value, ok := consts.lookup(e.Name); ok {
 			return value, nil
+		}
+		if imports.dotImport {
+			if value, ok := values[e.Name]; ok {
+				return value, nil
+			}
+		}
+		if detail := consts.problemFor(e); detail != "" {
+			return "", fmt.Errorf("field %s cannot be evaluated: %s", field, detail)
 		}
 	case *ast.BasicLit:
 		if value, ok := evalString(e, consts); ok {
@@ -344,7 +601,7 @@ func evalEnum(field string, expr ast.Expr, consts map[string]string, values map[
 //
 // 元素只能是 core.Capability* 常量或字符串字面量；未知能力名由
 // Manifest.Validate 继续拒绝。
-func evalCapabilitySlice(field string, expr ast.Expr, consts map[string]string) ([]core.Capability, error) {
+func evalCapabilitySlice(field string, expr ast.Expr, consts *stringConsts, imports manifestImports) ([]core.Capability, error) {
 	if ident, ok := expr.(*ast.Ident); ok && ident.Name == "nil" {
 		return nil, nil
 	}
@@ -365,26 +622,35 @@ func evalCapabilitySlice(field string, expr ast.Expr, consts map[string]string) 
 	for _, elt := range lit.Elts {
 		if sel, ok := elt.(*ast.SelectorExpr); ok {
 			pkg, _ := sel.X.(*ast.Ident)
-			if pkg == nil || pkg.Name != "plugin" {
+			if pkg == nil || !imports.pluginAliases[pkg.Name] {
 				return nil, fmt.Errorf("field %s element must be core.Capability* or a string literal", field)
 			}
 			value, ok := known[sel.Sel.Name]
 			if !ok {
-				return nil, fmt.Errorf("field %s uses unknown plugin.%s", field, sel.Sel.Name)
+				return nil, fmt.Errorf("field %s uses unknown %s.%s", field, pkg.Name, sel.Sel.Name)
 			}
 			out = append(out, core.Capability(value))
 			continue
 		}
+		if ident, ok := elt.(*ast.Ident); ok && imports.dotImport {
+			if value, ok := known[ident.Name]; ok {
+				out = append(out, core.Capability(value))
+				continue
+			}
+		}
 		if value, ok := evalString(elt, consts); ok {
 			out = append(out, core.Capability(value))
 			continue
+		}
+		if detail := consts.problemFor(elt); detail != "" {
+			return nil, fmt.Errorf("field %s cannot be evaluated: %s", field, detail)
 		}
 		return nil, fmt.Errorf("field %s element must be core.Capability* or a string literal", field)
 	}
 	return out, nil
 }
 
-func evalStringSlice(field string, expr ast.Expr, consts map[string]string) ([]string, error) {
+func evalStringSlice(field string, expr ast.Expr, consts *stringConsts) ([]string, error) {
 	if ident, ok := expr.(*ast.Ident); ok && ident.Name == "nil" {
 		return nil, nil
 	}
@@ -396,6 +662,9 @@ func evalStringSlice(field string, expr ast.Expr, consts map[string]string) ([]s
 	for _, elt := range lit.Elts {
 		value, ok := evalString(elt, consts)
 		if !ok {
+			if detail := consts.problemFor(elt); detail != "" {
+				return nil, fmt.Errorf("field %s cannot be evaluated: %s", field, detail)
+			}
 			return nil, fmt.Errorf("field %s element must be a string literal or a package-level string const", field)
 		}
 		out = append(out, value)
@@ -403,7 +672,7 @@ func evalStringSlice(field string, expr ast.Expr, consts map[string]string) ([]s
 	return out, nil
 }
 
-func evalString(expr ast.Expr, consts map[string]string) (string, bool) {
+func evalString(expr ast.Expr, consts *stringConsts) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind != token.STRING {
@@ -415,8 +684,7 @@ func evalString(expr ast.Expr, consts map[string]string) (string, bool) {
 		}
 		return value, true
 	case *ast.Ident:
-		value, ok := consts[e.Name]
-		return value, ok
+		return consts.lookup(e.Name)
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
 			return "", false

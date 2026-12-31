@@ -195,34 +195,43 @@ func (r *Registry) SupportsInPlaceReload(name string) bool {
 	return r.reloadable[name]
 }
 
-// ValidatePluginConfigs 只按已注册插件的 ConfigSchema 校验 plugins.* 配置。
+// ValidatePluginConfigs 校验已注册插件与 plugins.* 配置的并集。
 //
-// 与 Host.validatePluginConfig 使用同一 validateConfig 语义（默认值、类型、
-// 未知键、保留键 "enabled"）和相同错误格式，但不实例化插件、不执行 Setup
-// 或任何 IO，供 remilia --check 做启动前预检（#361）。未声明 schema 的插件
-// 原样透传，不报未知键错误。
+// 与 Host.validatePluginConfig 使用同一 ValidateConfig 语义（默认值、类型、
+// 未知键、Host 保留键 "enabled"）和相同错误格式，但不实例化插件、不执行
+// Setup 或任何 IO，供 remilia --check 做启动前预检（#361）。未声明 schema
+// 且没有 ValidateConfig 钩子的插件跳过；已注册插件缺少 plugins.<name> 条目时
+// 仍会按空配置校验（必填缺失会被拒绝、默认值会生效），与 Host/Start 一致。
 func (r *Registry) ValidatePluginConfigs(configs map[string]map[string]any) error {
 	names := make([]string, 0, len(configs))
+	seen := make(map[string]bool, len(configs))
 	for name := range configs {
 		names = append(names, name)
+		seen[name] = true
+	}
+	for _, name := range r.Names() {
+		if !seen[name] {
+			names = append(names, name)
+			seen[name] = true
+		}
 	}
 	sort.Strings(names)
-	reserved := map[string]bool{"enabled": true}
 	for _, name := range names {
 		schema, hasSchema := r.ConfigSchema(name)
 		validator := r.configValidator(name)
 		if !hasSchema && validator == nil {
 			continue
 		}
+		raw := configs[name]
 		var validated map[string]any
 		if hasSchema {
-			cfg, err := validateConfig(schema, configs[name], reserved)
+			cfg, err := ValidateConfig(schema, raw)
 			if err != nil {
 				return fmt.Errorf("plugin: config %q: %w", name, err)
 			}
 			validated = cfg
 		} else {
-			validated = cloneRawConfig(configs[name])
+			validated = cloneRawConfig(raw)
 		}
 		if validator != nil {
 			if err := validator(validated); err != nil {

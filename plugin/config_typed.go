@@ -67,10 +67,10 @@ func MustSchemaFor[T any]() []ConfigField {
 	return schema
 }
 
-// DecodeConfig validates raw with the schema derived from T, applies defaults and
-// decodes the validated map into T. It uses the same validation rules as
-// ValidateConfig, Host setup, Reload and Registry.ValidatePluginConfigs; the
-// reserved "enabled" key is tolerated. Secret values are never included in errors.
+// DecodeConfig 按从 T 推导的 schema 校验 raw、填充默认值并解码到 T。
+// 校验语义与 ValidateConfig、Host Setup/Reload、Registry.ValidatePluginConfigs
+// 一致，配置层保留键 "enabled" 由 ValidateConfig 统一放行；错误信息不会包含
+// secret 值。
 func DecodeConfig[T any](raw map[string]any) (T, error) {
 	var zero T
 	typ := reflect.TypeFor[T]()
@@ -91,7 +91,7 @@ func DecodeConfig[T any](raw map[string]any) (T, error) {
 	if err := ValidateConfigSchema(fields); err != nil {
 		return zero, fmt.Errorf("plugin: config schema for %s: %w", typ, err)
 	}
-	validated, err := validateConfig(fields, raw, map[string]bool{"enabled": true})
+	validated, err := ValidateConfig(fields, raw)
 	if err != nil {
 		return zero, fmt.Errorf("plugin: config for %s: %w", typ, err)
 	}
