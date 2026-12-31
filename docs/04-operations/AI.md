@@ -185,13 +185,14 @@ plugins:
   Ollama/LM Studio 的兼容网关等）与 **Anthropic Messages 兼容**端点
   （`provider: anthropic`，`POST <base_url>/messages`）。
 - `base_url` 使用 `http` 时只允许回环地址（`127.0.0.1`/`localhost`/`[::1]`）；
-  其他地址必须 `https`，且 URL 不得携带用户信息，避免 API key 明文过网。
+  其他地址必须 `https`，且 URL 不得携带用户信息、query 或 fragment，避免 API key 明文过网或请求拼接到错误路径。
 - `provider: echo` 用于离线演练与单元测试：普通请求返回 `echo: <正文>`；提示词里的
   `[[tool:<name> {json}]]` 会触发工具调用（每轮最多 4 个）。
 - `kb.embedding.provider: fake` 使用确定性的特征哈希嵌入（相同文本跨进程/平台得到
   相同向量），适合离线演练、测试和无外部服务的混合检索；`openai` 只在调用时访问
-  配置的兼容 `/embeddings` 端点，`base_url` 为 `http` 时只允许回环地址，且默认
-  HTTP 客户端禁止跨主机/降级重定向；`api_key` 不出现在错误、日志、回复或审计中。
+  配置的兼容 `/embeddings` 端点，`base_url` 为 `http` 时只允许回环地址，且不得
+  携带用户信息、query 或 fragment；默认 HTTP 客户端禁止跨主机/降级重定向；
+  `api_key` 不出现在错误、日志、回复或审计中。
   外部调用边界 service 名为 `embedding`（cassette 文件 `embedding.json`）。
 - `kb.embedding.on_error` 默认 `fallback`：嵌入不可用时仍写入文档/分块并跳过向量，
   索引标记 `degraded`，检索自动回退关键词 BM25；`fail` 则本次摄入失败并保持旧文档
@@ -284,13 +285,17 @@ plugins:
 ### 2.4 流式解析、工具调用增量与推理
 
 - OpenAI/Anthropic 共用确定性、单 goroutine 的 SSE 解码器：支持任意网络分片、
-  CRLF/LF、多行 `data`、注释/`event`/`id`/`retry`/未知字段，单行/单事件受
-  `maxResponseBytes` 限制；底层使用流式回调，不累计完整正文。响应体在成功、失败、
-  回调错误或取消时始终关闭，不遗留后台 goroutine。
+  流首 UTF-8 BOM、CRLF/LF/CR 行结束、多行 `data`、注释/`event`/`id`/`retry`/未知字段，
+  单行/单事件/累计流大小（`maxResponseBytes`）与事件数受限；OpenAI 工具参数累计与
+  Anthropic 内容块索引/思考/签名缓冲同样有界，超限返回 `ai.ErrStreamProtocol`。
+  底层使用流式回调，不累计完整正文。响应体在成功、失败、回调错误或取消时始终关闭，
+  不遗留后台 goroutine。
 - OpenAI 默认保持旧行为：仅在最终 `Delta` 给出完整 `ToolCalls`。配置
   `stream_tool_calls: true` 后额外发出 `Delta.ToolCallDeltas`（Index/ID/Name/
   参数片段）；`reasoning_content`/`reasoning` 增量进入 `Delta.Reasoning`，非流式
-  响应进入 `Message.Reasoning`。`Delta.Usage` 仍支持 usage-only 最终 chunk。
+  响应进入 `Message.Reasoning`。OpenAI 流式请求发送
+  `stream_options.include_usage: true`（非流式请求不发送）；`Delta.Usage` 在真正收到
+  usage 前保持 `nil`，分片 usage 字段会合并到最终 `Delta`，支持 usage-only 最终 chunk。
 - Anthropic 流式总是发出工具调用增量（start 的 ID/Name 与 `input_json_delta`
   参数片段），`thinking_delta` 进入 `Delta.Reasoning`，`signature_delta` 与
   `redacted_thinking` 保留在消息模型（`Message.ThinkingBlocks` / 最终
@@ -334,10 +339,11 @@ plugins:
   待安全后再发送累计快照；任何中间或最终快照都不会泄露被分片拆开的秘密/关联码前缀，
   最终快照全量脱敏。
 - 配置层 `--check`/启动共用 `plugin.Descriptor.ValidateConfig` 语义钩子：
-  `base_url` 必须 http(s)、非回环必须 https、不得包含用户信息；`openai`/`anthropic`
-  必填 `model`/`api_key`，`fallback` 同样校验；`timeout`、`max_tokens`、`retry`、
-  `multimodal` 边界、`reasoning_effort` 取值与 Provider 能力组合均静态校验，错误
-  不包含 API key。`mcp.servers` 的传输类型、URL HTTPS/回环规则、stdio
+  `base_url` 必须 http(s)、非回环必须 https，不得包含用户信息、query 或 fragment；
+  `openai`/`anthropic` 必填 `model`/`api_key`，`fallback` 同样校验；`timeout`、
+  `max_tokens`、`retry`、`multimodal` 边界、`reasoning_effort` 取值与 Provider 能力
+  组合均静态校验，错误不包含 API key。`mcp.servers` 的传输类型、URL HTTPS/回环规则
+  （不得携带用户信息或 fragment；查询参数允许用于 token 且进入脱敏集合）、stdio
   command/args/env/env_allowlist/cwd 与 `mcp.reconnect` 边界同样在静态校验阶段检查。
   `--check` 只做静态校验，不执行 Setup、不发起网络请求、不启动 stdio 子进程。
 
@@ -819,7 +825,10 @@ tokens/cost/requests/tool_calls 与 pending 数）；`Plugin.AccountQuota(ctx)`/
 - 单次请求默认 10s 超时（最大 5m），取消/超时映射为
   `errors.Is(err, ai.ErrMCPTimeout)`；HTTP 非 2xx/JSON-RPC error 映射为
   `*ai.MCPError`（`Code`/`Message`/`Data`/`Status`，消息与 Data 已脱敏）；
-  普通 JSON 响应上限 4 MB，SSE 单行/单消息受同一上限约束；
+  普通 JSON 响应上限 4 MB，SSE 单行/单消息受同一上限约束；一次性请求的 SSE 响应
+  另受累计流大小限制，解码器超限统一映射为 `ErrMCPProtocol`+`ErrMCPLimit`；
+  持久通知流（Streamable HTTP GET watch 与旧版 SSE 事件流）只保留单行/单帧上限，
+  不设生命周期累计配额，避免长连接在正常通知累积后被误判失败；
 - 明文 `http` 仅允许回环地址或显式 `allow_insecure_http: true`；默认 HTTP
   客户端限制同主机/不降级重定向；错误、日志与审计统一脱敏 MCP headers
   （含 Bearer/Basic/Token 凭据）、显式 env、敏感 args 与 URL 敏感查询参数。
@@ -1153,8 +1162,8 @@ result, err := kb.Import(ctx, data)
   `[REDACTED_PROMPT]`；嵌入提供方的 HTTP/传输/解码错误同样脱敏 API key 与输入文档/
   查询正文；错误、日志与审计默认不记录提示词、工具参数或原始媒体字节。
 - 嵌入提供方、OpenAI/Anthropic provider 与 fallback provider 都是外部信任边界：
-  `base_url` 非回环地址必须 `https`、不得携带用户信息，默认客户端拒绝跨主机/降级
-  重定向；密钥只发送到配置的兼容端点（Anthropic 使用 `x-api-key`）。
+  `base_url` 非回环地址必须 `https`、不得携带用户信息/query/fragment，默认客户端
+  拒绝跨主机/降级重定向；密钥只发送到配置的兼容端点（Anthropic 使用 `x-api-key`）。
 - 多模态消息只保存 URL/media_hash 引用与元数据，不把原始媒体字节写入
   state/session/spool；事件中的媒体由内容寻址缓存按 hash 解析为瞬时请求字节。
 - 会话记忆（#434）默认关闭；启用后会话记录/历史注入统一经过脱敏与命令/秘密/PII

@@ -189,7 +189,7 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req Request) (Response, error
 	choice := decoded.Choices[0]
 	return Response{
 		Message:      toMessage(choice.Message),
-		Usage:        Usage(decoded.Usage),
+		Usage:        usageFromOpenAI(decoded.Usage),
 		Model:        decoded.Model,
 		FinishReason: choice.FinishReason,
 	}, nil
@@ -253,17 +253,15 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 				return err
 			}
 		}
-		usage := Usage(decoded.Usage)
-		return fn(Delta{ToolCalls: msg.ToolCalls, Usage: &usage, Done: true})
+		return fn(Delta{ToolCalls: msg.ToolCalls, Usage: usagePtrFromOpenAI(decoded.Usage), Done: true})
 	}
 
 	decoder := newSSEDecoder(resp.Body)
 	var (
-		calls      = make(map[int]ToolCall)
-		usage      Usage
-		finish     string
-		sawStream  bool
-		hasContent bool
+		calls         = make(map[int]ToolCall)
+		usage         *Usage
+		bufferedBytes int
+		sawStream     bool
 	)
 	for {
 		frame, decodeErr := decoder.Next(ctx)
@@ -274,7 +272,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 			if ctxErr := checkContext(ctx); ctxErr != nil {
 				return ctxErr
 			}
-			if errors.Is(decodeErr, errSSELineTooLong) {
+			if errors.Is(decodeErr, ErrStreamProtocol) {
 				return fmt.Errorf("ai: openai stream: %w", decodeErr)
 			}
 			return wrapRequestError("openai", decodeErr)
@@ -289,7 +287,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 		sawStream = true
 		var chunk openAIStreamChunk
 		if err := jsonx.Unmarshal([]byte(data), &chunk); err != nil {
-			return fmt.Errorf("ai: openai decode stream chunk: %w", err)
+			return fmt.Errorf("%w: openai decode stream chunk: %w", ErrStreamProtocol, err)
 		}
 		if chunk.Error != nil {
 			return &ProviderError{
@@ -299,28 +297,32 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 			}
 		}
 		if chunk.Usage != nil {
-			usage = Usage(*chunk.Usage)
+			if usage == nil {
+				usage = &Usage{}
+			}
+			mergeUsage(usage, Usage(*chunk.Usage))
 		}
 		if len(chunk.Choices) == 0 {
 			continue
 		}
 		choice := chunk.Choices[0]
-		if choice.FinishReason != "" {
-			finish = choice.FinishReason
-		}
 		reasoning := choice.Delta.ReasoningContent
 		if reasoning == "" {
 			reasoning = choice.Delta.Reasoning
 		}
 		content := choice.Delta.Content
-		if content != "" {
-			hasContent = true
-		}
 		var toolDeltas []ToolCallDelta
 		for _, delta := range choice.Delta.ToolCalls {
 			index := delta.Index
 			if index < 0 || index > 64 {
 				continue
+			}
+			args := delta.Function.Arguments
+			if len(args) > 0 {
+				if len(args) > maxStreamBufferedBytes-bufferedBytes {
+					return fmt.Errorf("%w: openai stream tool call arguments exceed %d bytes", ErrStreamProtocol, maxStreamBufferedBytes)
+				}
+				bufferedBytes += len(args)
 			}
 			call := calls[index]
 			if delta.ID != "" {
@@ -329,14 +331,14 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 			if delta.Function.Name != "" {
 				call.Name = delta.Function.Name
 			}
-			call.Arguments = append(call.Arguments, []byte(delta.Function.Arguments)...)
+			call.Arguments = append(call.Arguments, []byte(args)...)
 			calls[index] = call
 			if p.streamToolCalls {
 				toolDeltas = append(toolDeltas, ToolCallDelta{
 					Index:     index,
 					ID:        delta.ID,
 					Name:      delta.Function.Name,
-					Arguments: delta.Function.Arguments,
+					Arguments: args,
 				})
 			}
 		}
@@ -353,11 +355,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, fn func(Delta)
 		return &ProviderError{Provider: "openai", Message: "stream ended without data"}
 	}
 	finalCalls := sortedToolCalls(calls)
-	final := Delta{ToolCalls: finalCalls, Usage: &usage, Done: true}
-	if finish != "" || hasContent || len(finalCalls) > 0 || usage != (Usage{}) {
-		return fn(final)
-	}
-	return fn(Delta{Done: true})
+	return fn(Delta{ToolCalls: finalCalls, Usage: usage, Done: true})
 }
 
 func (p *OpenAIProvider) newRequest(ctx context.Context, req Request, stream bool) (*http.Request, error) {
@@ -383,6 +381,9 @@ func (p *OpenAIProvider) newRequest(ctx context.Context, req Request, stream boo
 		MaxTokens:      maxTokens,
 		Stream:         stream,
 		ResponseFormat: toOpenAIResponseFormat(req.ResponseFormat),
+	}
+	if stream {
+		body.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
 	}
 	effort := p.reasoningEffort
 	if req.Reasoning != nil && strings.TrimSpace(req.Reasoning.Effort) != "" {
@@ -411,8 +412,13 @@ type openAIRequest struct {
 	Tools           []openAITool           `json:"tools,omitempty"`
 	MaxTokens       int                    `json:"max_tokens,omitzero"`
 	Stream          bool                   `json:"stream,omitzero"`
+	StreamOptions   *openAIStreamOptions   `json:"stream_options,omitempty"`
 	ResponseFormat  *openAIResponseFormat  `json:"response_format,omitempty"`
 	ReasoningEffort string                 `json:"reasoning_effort,omitempty"`
+}
+
+type openAIStreamOptions struct {
+	IncludeUsage bool `json:"include_usage,omitzero"`
 }
 
 type openAIResponseFormat struct {
@@ -513,7 +519,7 @@ type openAIResponse struct {
 		Message      openAIMessage `json:"message"`
 		FinishReason string        `json:"finish_reason,omitempty"`
 	} `json:"choices"`
-	Usage openAIUsage  `json:"usage"`
+	Usage *openAIUsage `json:"usage"`
 	Error *openAIError `json:"error,omitempty"`
 }
 
@@ -521,6 +527,36 @@ type openAIUsage struct {
 	PromptTokens     int `json:"prompt_tokens,omitempty"`
 	CompletionTokens int `json:"completion_tokens,omitempty"`
 	TotalTokens      int `json:"total_tokens,omitempty"`
+}
+
+func usageFromOpenAI(usage *openAIUsage) Usage {
+	if usage == nil {
+		return Usage{}
+	}
+	return Usage(*usage)
+}
+
+func usagePtrFromOpenAI(usage *openAIUsage) *Usage {
+	if usage == nil {
+		return nil
+	}
+	converted := Usage(*usage)
+	return &converted
+}
+
+func mergeUsage(dst *Usage, src Usage) {
+	if dst == nil {
+		return
+	}
+	if src.PromptTokens > 0 {
+		dst.PromptTokens = src.PromptTokens
+	}
+	if src.CompletionTokens > 0 {
+		dst.CompletionTokens = src.CompletionTokens
+	}
+	if src.TotalTokens > 0 {
+		dst.TotalTokens = src.TotalTokens
+	}
 }
 
 type openAIError struct {
@@ -807,17 +843,6 @@ func wrapRequestError(provider string, err error) error {
 func isTimeout(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-func isLoopbackHost(host string) bool {
-	host = strings.TrimSpace(strings.ToLower(host))
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }
 
 // newEndpointHTTPClient 构造带重定向策略的默认客户端。

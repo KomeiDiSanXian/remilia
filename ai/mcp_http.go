@@ -127,12 +127,29 @@ func (t *streamableHTTPTransport) newRequest(ctx context.Context, method, endpoi
 	return httpReq, nil
 }
 
+// isMCPSSEDecoderLimitError 报告错误是否来自共享 SSE 解码器的容量/大小限制。
+func isMCPSSEDecoderLimitError(err error) bool {
+	return errors.Is(err, errSSELineTooLong) ||
+		errors.Is(err, errSSEStreamTooLarge) ||
+		errors.Is(err, errSSETooManyEvents)
+}
+
+// wrapMCPSSEDecoderError 将 MCP SSE 解码器错误映射为稳定的协议错误；
+// 所有解码器超限错误同时携带 ErrMCPProtocol 与 ErrMCPLimit。
+func wrapMCPSSEDecoderError(err error) error {
+	if isMCPSSEDecoderLimitError(err) {
+		return fmt.Errorf("%w: %w: read sse stream: %w", ErrMCPProtocol, ErrMCPLimit, err)
+	}
+	return fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, err)
+}
+
 func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Reader, id int64) (RawMessage, error) {
 	decoder := newSSEDecoder(r)
 	decoder.maxLine = int(t.client.resourceLimits.maxResponseBytes)
 	if decoder.maxLine <= 0 {
 		decoder.maxLine = maxMCPResponseBytes
 	}
+	decoder.maxTotal = decoder.maxLine
 	var data []string
 	dataSize := 0
 	flush := func() (RawMessage, bool, error) {
@@ -180,10 +197,7 @@ func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Re
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
-			if errors.Is(err, errSSELineTooLong) {
-				return nil, fmt.Errorf("%w: %w: read sse stream: %v", ErrMCPProtocol, ErrMCPLimit, err)
-			}
-			return nil, fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, err)
+			return nil, wrapMCPSSEDecoderError(err)
 		}
 		if line == "" {
 			raw, found, flushErr := flush()
@@ -201,7 +215,7 @@ func (t *streamableHTTPTransport) decodeEventStream(ctx context.Context, r io.Re
 		if after, ok := strings.CutPrefix(line, "data:"); ok {
 			value := strings.TrimSpace(after)
 			if dataSize+len(value)+1 > decoder.maxLine {
-				return nil, fmt.Errorf("%w: read sse stream: response exceeds %d bytes", ErrMCPProtocol, decoder.maxLine)
+				return nil, fmt.Errorf("%w: %w: read sse stream: response exceeds %d bytes", ErrMCPProtocol, ErrMCPLimit, decoder.maxLine)
 			}
 			data = append(data, value)
 			dataSize += len(value) + 1
@@ -301,8 +315,8 @@ func decodeSSEResponseWithHandler(r io.Reader, id int64, onNotification MCPNotif
 		return result, nil
 	}
 	if err := scanner.Err(); err != nil {
-		if errors.Is(err, errMCPStreamExceeded) {
-			return nil, fmt.Errorf("%w: read sse stream: response exceeds %d bytes", ErrMCPProtocol, maxMCPResponseBytes)
+		if errors.Is(err, errMCPStreamExceeded) || errors.Is(err, bufio.ErrTooLong) {
+			return nil, fmt.Errorf("%w: %w: read sse stream: response exceeds %d bytes", ErrMCPProtocol, ErrMCPLimit, maxMCPResponseBytes)
 		}
 		return nil, fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, err)
 	}
@@ -457,6 +471,10 @@ func (c *MCPClient) runHTTPWatch(ctx context.Context) (error, bool) {
 	if decoder.maxLine <= 0 {
 		decoder.maxLine = maxMCPResponseBytes
 	}
+	// watch 是随客户端生命周期长期存活的持久通知流，只保留单行/单帧限制；
+	// 禁用累计字节/事件配额，避免长连接在正常通知累积后被误判为协议错误。
+	decoder.maxTotal = 0
+	decoder.maxEvents = 0
 	for {
 		frame, err := decoder.Next(ctx)
 		if err != nil {
@@ -466,10 +484,7 @@ func (c *MCPClient) runHTTPWatch(ctx context.Context) (error, bool) {
 			if errors.Is(err, io.EOF) {
 				return &mcpTransportError{text: "ai: mcp watch stream ended", cause: io.EOF}, true
 			}
-			if errors.Is(err, errSSELineTooLong) {
-				return fmt.Errorf("%w: read sse stream: %v", ErrMCPProtocol, err), true
-			}
-			return fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, err), true
+			return wrapMCPSSEDecoderError(err), true
 		}
 		data := strings.TrimSpace(frame.Data)
 		if data == "" {
@@ -574,6 +589,9 @@ func (t *legacySSETransport) Start(ctx context.Context, c *MCPClient) error {
 	if decoder.maxLine <= 0 {
 		decoder.maxLine = maxMCPResponseBytes
 	}
+	// 旧版 SSE 事件流为持久连接，仅限制单行/单帧大小，不限制生命周期累计量。
+	decoder.maxTotal = 0
+	decoder.maxEvents = 0
 	// 先同步读取 endpoint 事件，再移交后台持续消费。
 	// 启动阶段用等待 context 限制握手，同时流本身绑定客户端生命周期。
 	for {
@@ -606,7 +624,7 @@ func (t *legacySSETransport) Start(ctx context.Context, c *MCPClient) error {
 			if errors.Is(frameErr, io.EOF) {
 				return fmt.Errorf("%w: legacy sse stream ended before endpoint event", ErrMCPProtocol)
 			}
-			return fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, frameErr)
+			return wrapMCPSSEDecoderError(frameErr)
 		}
 		if frame.Event != "endpoint" {
 			if frame.Event == "" && strings.HasPrefix(strings.TrimSpace(frame.Data), "/") {
@@ -681,10 +699,8 @@ func (t *legacySSETransport) consumeStream(ctx context.Context, decoder *sseDeco
 				terminal = ctx.Err()
 			} else if errors.Is(err, io.EOF) {
 				terminal = fmt.Errorf("%w: legacy sse stream closed", ErrMCPTransport)
-			} else if errors.Is(err, errSSELineTooLong) {
-				terminal = fmt.Errorf("%w: read sse stream: %v", ErrMCPProtocol, err)
 			} else {
-				terminal = fmt.Errorf("%w: read sse stream: %w", ErrMCPProtocol, err)
+				terminal = wrapMCPSSEDecoderError(err)
 			}
 			break
 		}

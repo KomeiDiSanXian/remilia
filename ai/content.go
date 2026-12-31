@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -412,24 +413,22 @@ func validateContentPart(part ContentPart, limits ContentLimits) error {
 }
 
 func validateMediaURL(raw string) error {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	switch {
-	case strings.HasPrefix(lower, "https://"):
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("%w: media url is invalid", ErrInvalidContent)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if u.Hostname() == "" {
+			return fmt.Errorf("%w: media url has no host", ErrInvalidContent)
+		}
 		return nil
-	case strings.HasPrefix(lower, "http://"):
+	case "http":
+		if u.Hostname() == "" {
+			return fmt.Errorf("%w: media url has no host", ErrInvalidContent)
+		}
 		// 本地回环兼容端点允许；其他明文 URL 拒绝，与 Provider 端点策略一致。
-		host := strings.TrimPrefix(strings.TrimPrefix(lower, "http://"), "https://")
-		if idx := strings.IndexAny(host, "/?#"); idx >= 0 {
-			host = host[:idx]
-		}
-		if at := strings.LastIndex(host, "@"); at >= 0 {
-			host = host[at+1:]
-		}
-		if colon := strings.LastIndex(host, ":"); colon >= 0 && strings.Count(host, ":") == 1 {
-			host = host[:colon]
-		}
-		host = strings.Trim(host, "[]")
-		if isLoopbackHost(host) {
+		if isLoopbackHost(u.Hostname()) {
 			return nil
 		}
 		return fmt.Errorf("%w: media url must use https unless loopback", ErrInvalidContent)
