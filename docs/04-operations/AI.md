@@ -983,10 +983,11 @@ public 文档，显式 restricted 文档 fail closed。显式 `schema_version=1`
   `RetrievalMode="keyword"`），不阻断查询；`Stats` 记录 `fallbacks`、
   `last_fallback_reason` 与 `last_retrieval_mode`。回退原因包括
   `embedding_disabled`、`embedding_unavailable`、`embedding_dimension`、
-  `embedding_model`、`embedding_invalid`、`embedding_too_large`、`embedding_error`、
-  `index_missing`、`index_unavailable`、`index_incompatible`、`index_corrupt`、
-  `index_no_vectors`、`index_empty`、`index_stale`。查询 context 取消时直接返回取消
-  错误，不伪装成回退结果。
+  `embedding_provider`、`embedding_model`、`embedding_invalid`、`embedding_too_large`、
+  `embedding_error`、`index_missing`、`index_unavailable`、`index_incompatible`、
+  `index_corrupt`、`index_no_vectors`、`index_empty`、`index_stale`。无词元的标点/emoji
+  查询在 hybrid/vector 模式下仍会调用嵌入检索，仅关键词模式直接返回空结果。查询
+  context 取消时直接返回取消错误，不伪装成回退结果。
 
 ### 7.3 嵌入提供方
 
@@ -1015,14 +1016,20 @@ Rebuild/Stats`）的内置实现是 `StateVectorIndex`，与文档同处注入�
 
 - 键布局：`idx:meta`（`IndexMeta`：`schema_version=1`、generation、嵌入 provider/model/
   dimension、chunker_version、updated_at）与 `idx:g:<generation>:doc:<docID>`（单文档
-  块引用+元数据+向量）。文档正文不重复存储，命中时按文档偏移还原块文本。
+  文档级元数据+块引用+向量）。文档正文不重复存储，命中时按文档偏移还原块文本；
+  文档元数据只在文档记录保存一次，命中块元数据由文档与块引用重建，单条索引记录
+  编码后超过 2 MiB 会被拒绝。
 - **增量**：`PutDocument`/`DeleteDocument` 只重写单篇文档的 key，generation 不变，
   不扫描其他文档；`Rebuild` 在 staging generation 写入全部文档后原子切换 `idx:meta`，
   失败/取消清理 staging 并保留旧 generation；重建期间查询仍可读旧快照。
-- **校验与降级**：读取时校验 schema 版本、generation、维度、块 ID 唯一性、向量有限值；
-  损坏记录标记 `corrupt` 并在混合查询回退关键词，不兼容版本标记 `incompatible`；
-  `Stats` 用 `empty/keyword_only/ready/missing/degraded/incompatible/corrupt` 暴露索引
-  状态，配额/过期文档计数；损坏或不兼容索引可通过 `/ai kb reindex` 从文档无损重建。
+- **校验与降级**：读取时校验 schema 版本、generation、维度、块 ID 唯一性、向量有限值
+  与记录大小；混合查询与 `Stats` 比较索引元数据的 schema/provider/model/dimension/
+  chunker_version 与当前配置，全部匹配才视为 `ready`，不匹配回退关键词并标记
+  `incompatible`。损坏记录标记 `corrupt` 并在混合查询回退关键词，不兼容版本标记
+  `incompatible`；`Stats` 用 `empty/keyword_only/ready/missing/degraded/incompatible/corrupt`
+  暴露索引状态，配额/过期文档计数，且 `chunks` 始终以权威文档分块数为准；损坏或不
+  兼容索引可通过 `/ai kb reindex` 从文档无损重建。余弦相似度与范数按最大分量缩放，
+  有限极大分量不会产生 NaN/Inf 分数，NaN/Inf 向量在写入与查询时被拒绝。
 - **持久化**：Memory/File/SQLite 后端重启后按索引元数据与记录恢复查询；同一账号
   `state.Scoped` 隔离；`Reindex` 幂等（重复重建结果与全量构建一致），并发写入冲突
   重试，仍冲突返回 `ErrIndexConflict`。
@@ -1259,7 +1266,7 @@ result, err := kb.Import(ctx, data)
 | 工具超时/并发等待/崩溃 | 检查 `tools.timeout`（默认 30s，最大 5m）、单工具 `Timeout`、`tools.max_concurrency`（默认 4）；handler panic 会被隔离为工具错误并审计；忽略 ctx 永久阻塞的第三方 handler 会返回超时但无法强杀其 goroutine |
 | 知识库查不到 | 文档是否写入（`/ai status` 的 `kb_documents`）；`kb.backend=file` 时目录权限 |
 | `/ai kb stats` 显示 `index_state=missing/degraded/incompatible/corrupt` | 执行 `/ai kb reindex` 从文档重建；若为 `incompatible` 检查是否修改了嵌入模型/维度或分块版本；损坏记录不会阻断关键词查询 |
-| 混合查询结果总是关键词（`Fallback=true`） | 查看 `last_fallback_reason`：`embedding_disabled`（provider=none 或离线禁用）、`embedding_unavailable`（端点/超时/密钥）、`embedding_dimension/model`（索引与当前提供方不一致，需 reindex 或恢复配置）、`index_no_vectors`（此前 fallback 摄入，重新摄入或 reindex） |
+| 混合查询结果总是关键词（`Fallback=true`） | 查看 `last_fallback_reason`：`embedding_disabled`（provider=none 或离线禁用）、`embedding_unavailable`（端点/超时/密钥）、`embedding_dimension/provider/model`（索引与当前提供方不一致，需 reindex 或恢复配置）、`index_no_vectors`（此前 fallback 摄入，重新摄入或 reindex） |
 | `/ai kb import` 报 unsupported/too large | 检查文件扩展名/显式 `format`（仅 text/markdown/json）与输入是否超过 512 KiB；JSON 必须是单文档对象或 v1 chunk 数组/包装对象 |
 | 嵌入 API key 出现在日志/错误 | 确认使用最新版本（错误/审计/回复脱敏），并通过 `${ENV}` 注入；不要把 key 写进配置示例或群聊 |
 | 没有流式 | 平台 `Capabilities().Stream` 未声明；`stream` 配置；最终消息仍应完整 |

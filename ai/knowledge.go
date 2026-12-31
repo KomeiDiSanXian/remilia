@@ -702,20 +702,20 @@ func (kb *KnowledgeBase) Ingest(ctx context.Context, req IngestRequest) (IngestR
 			vector = append([]float64(nil), vectors[i]...)
 		}
 		indexed = append(indexed, IndexedChunk{
-			ID:       ref.ID,
-			Index:    ref.Index,
-			Hash:     ref.Hash,
-			Start:    ref.Start,
-			End:      ref.End,
-			Heading:  ref.Heading,
-			Metadata: chunkMetadata(doc, ref, len(doc.ChunkRefs)),
-			Vector:   vector,
+			ID:      ref.ID,
+			Index:   ref.Index,
+			Hash:    ref.Hash,
+			Start:   ref.Start,
+			End:     ref.End,
+			Heading: ref.Heading,
+			Vector:  vector,
 		})
 	}
 	indexDoc := IndexDocument{
 		SchemaVersion: IndexSchemaVersion,
 		DocumentID:    doc.ID,
 		ContentHash:   doc.ContentHash,
+		Metadata:      cloneStringMap(doc.Metadata),
 		Chunks:        indexed,
 		UpdatedAt:     doc.UpdatedAt,
 	}
@@ -1271,11 +1271,11 @@ func (kb *KnowledgeBase) QueryWithOptions(ctx context.Context, opts QueryOptions
 		kb.recordQuery(false, "", start)
 		return nil, nil
 	}
-	if len(uniqueTokens(tokenize(text))) == 0 {
-		kb.recordQuery(false, "", start)
-		return nil, nil
-	}
 	if mode == RetrievalKeyword || weights.Vector == 0 {
+		if len(uniqueTokens(tokenize(text))) == 0 {
+			kb.recordQuery(false, "", start)
+			return nil, nil
+		}
 		hits, err := keywordHitsContext(ctx, docs, text, limit, false)
 		if err != nil {
 			return nil, err
@@ -1584,6 +1584,28 @@ func classifyIndexFallback(err error) string {
 	}
 }
 
+// indexMetadataMismatch 比较索引元数据与当前知识库配置的全部兼容字段
+// （schema/provider/model/dimension/chunker version），返回确定性回退原因；
+// 兼容时返回空字符串。
+func indexMetadataMismatch(schemaVersion, chunkerVersion int, provider, model string, dimension int, info EmbeddingModelInfo) string {
+	if schemaVersion != IndexSchemaVersion {
+		return "index_incompatible"
+	}
+	if provider != info.Provider {
+		return "embedding_provider"
+	}
+	if model != info.Model {
+		return "embedding_model"
+	}
+	if dimension > 0 && info.Dimension > 0 && dimension != info.Dimension {
+		return "embedding_dimension"
+	}
+	if chunkerVersion != ChunkerVersion {
+		return "index_incompatible"
+	}
+	return ""
+}
+
 func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text string, limit int, weights RetrievalWeights) ([]Hit, string, error) {
 	provider := kb.cfg.Embedding.Provider
 	if !embeddingProviderEnabled(provider) {
@@ -1600,11 +1622,8 @@ func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text s
 		return nil, classifyIndexFallback(err), nil
 	}
 	info := embeddingProviderInfo(provider)
-	if meta.EmbeddingModel != "" && info.Model != "" && meta.EmbeddingModel != info.Model {
-		return nil, "embedding_model", nil
-	}
-	if meta.Dimension > 0 && info.Dimension > 0 && meta.Dimension != info.Dimension {
-		return nil, "embedding_dimension", nil
+	if reason := indexMetadataMismatch(meta.SchemaVersion, meta.ChunkerVersion, meta.EmbeddingProvider, meta.EmbeddingModel, meta.Dimension, info); reason != "" {
+		return nil, reason, nil
 	}
 	if meta.Dimension == 0 {
 		return nil, "index_no_vectors", nil
@@ -1650,6 +1669,9 @@ func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text s
 	for _, match := range matches {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
+		}
+		if !finiteScore(match.Score) {
+			return nil, "index_corrupt", nil
 		}
 		if _, ok := docIndex[match.DocumentID]; !ok {
 			continue
@@ -1722,7 +1744,7 @@ func (kb *KnowledgeBase) hybridHits(ctx context.Context, docs []Document, text s
 			}
 			combined = (weights.Lexical*lexNorm + weights.Vector*vecNorm) / (weights.Lexical + weights.Vector)
 		}
-		if combined <= 0 {
+		if !finiteScore(combined) || combined <= 0 {
 			continue
 		}
 		var chunks []HitChunk
@@ -1923,20 +1945,20 @@ func (kb *KnowledgeBase) Reindex(ctx context.Context) (KnowledgeStats, error) {
 					vectorIndex++
 				}
 				indexed = append(indexed, IndexedChunk{
-					ID:       ref.ID,
-					Index:    ref.Index,
-					Hash:     ref.Hash,
-					Start:    ref.Start,
-					End:      ref.End,
-					Heading:  ref.Heading,
-					Metadata: chunkMetadata(item.doc, ref, len(item.refs)),
-					Vector:   vector,
+					ID:      ref.ID,
+					Index:   ref.Index,
+					Hash:    ref.Hash,
+					Start:   ref.Start,
+					End:     ref.End,
+					Heading: ref.Heading,
+					Vector:  vector,
 				})
 			}
 			indexDocs = append(indexDocs, IndexDocument{
 				SchemaVersion: IndexSchemaVersion,
 				DocumentID:    item.doc.ID,
 				ContentHash:   item.doc.ContentHash,
+				Metadata:      cloneStringMap(item.doc.Metadata),
 				Chunks:        indexed,
 				UpdatedAt:     item.doc.UpdatedAt,
 			})
@@ -2048,6 +2070,8 @@ func (kb *KnowledgeBase) Stats(ctx context.Context) (KnowledgeStats, error) {
 				indexState = IndexStateKeywordOnly
 			case len(docs) == 0:
 				indexState = IndexStateEmpty
+			case indexMetadataMismatch(indexStats.SchemaVersion, indexStats.ChunkerVersion, indexStats.EmbeddingProvider, indexStats.EmbeddingModel, indexStats.Dimension, info) != "":
+				indexState = IndexStateIncompatible
 			default:
 				if indexedHashes == nil {
 					indexDocs, listErr := kb.index.ListDocuments(ctx)
@@ -2079,10 +2103,6 @@ func (kb *KnowledgeBase) Stats(ctx context.Context) (KnowledgeStats, error) {
 					indexState = IndexStateReady
 				}
 			}
-		}
-		if len(docs) > 0 && indexStats.Chunks > 0 &&
-			(indexState == IndexStateReady || indexState == IndexStateDegraded || indexState == IndexStateKeywordOnly) {
-			stats.Chunks = indexStats.Chunks
 		}
 	}
 	stats.IndexState = indexState
