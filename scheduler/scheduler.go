@@ -215,6 +215,7 @@ type Scheduler struct {
 	mu         sync.Mutex
 	jobs       []*job
 	started    bool
+	stopDone   chan struct{}
 	cancel     context.CancelFunc
 	loopWG     sync.WaitGroup
 	jobsWG     sync.WaitGroup
@@ -1547,14 +1548,21 @@ func (s *Scheduler) appendHistoryLocked(j *job, rec RunRecord) {
 }
 
 // Stop 停止调度并等待在途任务结束（受 ctx 限制）。
+//
+// 所有调用共享同一个完成屏障：首次 Stop 超时后第二次/并发 Stop 仍等待在途
+// 任务完成或调用方 ctx 截止，已经完成后重复调用立即返回 nil（#892）。
 func (s *Scheduler) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
 	if !s.started {
+		done := s.stopDone
 		s.mu.Unlock()
-		return nil
+		if done == nil {
+			return nil
+		}
+		return waitSchedulerStop(ctx, done)
 	}
 	s.started = false
 	cancel := s.cancel
@@ -1563,6 +1571,8 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	s.tickerStop = nil
 	s.tickerCh = nil
 	s.tickerPeriod = 0
+	done := make(chan struct{})
+	s.stopDone = done
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1572,23 +1582,23 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	}
 	// 先等调度循环退出（runDue 只会由该循环调用），再等待任务 goroutine，
 	// 避免 WaitGroup.Add 与 Wait 并发。
-	loopDone := make(chan struct{})
 	go func() {
 		s.loopWG.Wait()
-		close(loopDone)
-	}()
-	select {
-	case <-loopDone:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	jobsDone := make(chan struct{})
-	go func() {
 		s.jobsWG.Wait()
-		close(jobsDone)
+		close(done)
 	}()
+	return waitSchedulerStop(ctx, done)
+}
+
+// waitSchedulerStop 等待共享停止屏障完成或调用方 ctx 截止（#892）。
+func waitSchedulerStop(ctx context.Context, done <-chan struct{}) error {
 	select {
-	case <-jobsDone:
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

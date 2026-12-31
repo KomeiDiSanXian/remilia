@@ -611,8 +611,8 @@ func (m *Manager) cleanupRetentionLocked() {
 		type cand struct {
 			key  string
 			name string
+			raw  []byte
 			at   time.Time
-			rem  bool
 		}
 		cands := make([]cand, 0, len(items))
 		for _, item := range items {
@@ -620,15 +620,16 @@ func (m *Manager) cleanupRetentionLocked() {
 			if decErr != nil {
 				continue
 			}
+			// 只回收终态记录（canceled/succeeded/failed）；活跃记录必须保留。
+			if !rec.Canceled && rec.State != StateCanceled &&
+				rec.State != StateSucceeded && rec.State != StateFailed {
+				continue
+			}
 			cands = append(cands, cand{
-				key: item.Key, name: rec.Spec.ID, at: rec.UpdatedAt,
-				rem: rec.Canceled || rec.State == StateSucceeded || rec.State == StateFailed,
+				key: item.Key, name: rec.Spec.ID, raw: item.Value, at: rec.UpdatedAt,
 			})
 		}
 		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].rem != cands[j].rem {
-				return cands[i].rem
-			}
 			if !cands[i].at.Equal(cands[j].at) {
 				return cands[i].at.Before(cands[j].at)
 			}
@@ -646,9 +647,11 @@ func (m *Manager) cleanupRetentionLocked() {
 			}
 			deleted++
 			m.metrics.retentionCleanup.Add(1)
-			if e := m.entries[c.name]; e != nil && !e.running && (e.state == StateCanceled || e.state == StateSucceeded || e.state == StateFailed) {
-				delete(m.entries, c.name)
-				m.order = removeString(m.order, c.name)
+			// 不删除内存 entry/order：已注册任务仍可能再次 Run（succeeded/failed 不是
+			// 注册生命周期终态）；仅清除与被删记录匹配的 persistedRaw，使后续持久化
+			// 按新建记录重新 CAS，而不是与已删除字节永久冲突（#892）。
+			if e := m.entries[c.name]; e != nil && len(e.persistedRaw) > 0 && bytes.Equal(e.persistedRaw, c.raw) {
+				e.persistedRaw = nil
 			}
 		}
 	}
@@ -658,12 +661,13 @@ func (m *Manager) loadAllPersistedLocked() {
 	if !m.durableEnabled() || m.dur.loaded {
 		return
 	}
-	m.dur.loaded = true
 	items, err := m.dur.store.List(context.Background(), m.dur.namespace, "job/", 0)
 	if err != nil {
 		m.reportPersistError(fmt.Errorf("job: list persisted jobs: %w", err))
 		return
 	}
+	// 仅在 List 成功后标记已加载；瞬时错误必须在下次访问时重试，避免永久隐藏持久作业。
+	m.dur.loaded = true
 	for _, item := range items {
 		rec, decErr := m.decodeJobRecord(item.Value)
 		if decErr != nil {
