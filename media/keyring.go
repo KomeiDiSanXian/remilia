@@ -202,7 +202,65 @@ func (c objectCrypto) encrypt(plain []byte) ([]byte, error) {
 	if len(c.legacyKey) != 0 {
 		return encryptData(c.legacyKey, plain)
 	}
-	return plain, nil
+	return escapePlaintext(plain), nil
+}
+
+// escapePlaintext 转义以保留 magic 开头的明文（#906）。
+//
+// 未启用加密时，RMEDIAC1/RMEDIAC2 是密文前缀，RMEDIAP1 是明文转义前缀；
+// 明文若命中任一前缀则加 RMEDIAP1 前缀保存，读取时仅剥离一层，因此任意字节
+// 都可无损往返且与密文无歧义。
+func escapePlaintext(plain []byte) []byte {
+	if !bytes.HasPrefix(plain, encryptMagic) &&
+		!bytes.HasPrefix(plain, encryptMagicV2) &&
+		!bytes.HasPrefix(plain, plaintextEscapeMagic) {
+		return plain
+	}
+	out := make([]byte, 0, len(plaintextEscapeMagic)+len(plain))
+	out = append(out, plaintextEscapeMagic...)
+	out = append(out, plain...)
+	return out
+}
+
+// unescapePlaintext 剥离一层明文转义前缀；不递归剥离，保留原始内容。
+func unescapePlaintext(raw []byte) []byte {
+	if bytes.HasPrefix(raw, plaintextEscapeMagic) {
+		return raw[len(plaintextEscapeMagic):]
+	}
+	return raw
+}
+
+// errHashMismatch 标记解码后内容与内容寻址 hash 不一致（#906）。
+var errHashMismatch = errors.New("content hash mismatch")
+
+// decodeAndVerify 解码 at-rest 字节并校验明文 sha256，返回内容与格式分类（#906）。
+//
+// 兼容修复前已落盘的魔数前缀明文：若原始字节本身的 sha256 等于期望 hash，
+// 说明它本来就是明文（例如旧版未转义写入的 RMEDIAC1/RMEDIAC2 内容），直接返回
+// 原始字节而不是当作密文报错。真实密文的 hash(原始字节) 不会等于明文 hash，
+// 因此不会削弱加密对象的 ErrNoKey/ErrUnknownKey 语义。
+func (c objectCrypto) decodeAndVerify(raw []byte, expectedHash string) ([]byte, rawEncryptionClass, error) {
+	cls, clsErr := c.classifyRaw(raw)
+	if clsErr != nil {
+		if HashBytes(raw) == expectedHash {
+			return raw, rawEncryptionClass{kind: "plaintext"}, nil
+		}
+		return nil, cls, clsErr
+	}
+	plain, decErr := c.decrypt(raw)
+	if decErr != nil {
+		if HashBytes(raw) == expectedHash {
+			return raw, rawEncryptionClass{kind: "plaintext"}, nil
+		}
+		return nil, cls, decErr
+	}
+	if HashBytes(plain) != expectedHash {
+		if HashBytes(raw) == expectedHash {
+			return raw, rawEncryptionClass{kind: "plaintext"}, nil
+		}
+		return nil, cls, fmt.Errorf("%w: %w", ErrCorrupt, errHashMismatch)
+	}
+	return plain, cls, nil
 }
 
 // decrypt 读取明文/RMEDIAC1/RMEDIAC2；错误保留 typed sentinel 且不含密钥材料。
@@ -212,6 +270,9 @@ func (c objectCrypto) decrypt(raw []byte) ([]byte, error) {
 	}
 	if bytes.HasPrefix(raw, encryptMagic) {
 		return c.decryptV1(raw)
+	}
+	if bytes.HasPrefix(raw, plaintextEscapeMagic) {
+		return unescapePlaintext(raw), nil
 	}
 	return raw, nil
 }
@@ -356,6 +417,8 @@ func (c objectCrypto) classifyRaw(raw []byte) (rawEncryptionClass, error) {
 		return rawEncryptionClass{kind: "keyed", keyID: keyID, encrypted: true}, nil
 	case bytes.HasPrefix(raw, encryptMagic):
 		return rawEncryptionClass{kind: "legacy", keyID: LegacyKeyID, encrypted: true}, nil
+	case bytes.HasPrefix(raw, plaintextEscapeMagic):
+		return rawEncryptionClass{kind: "plaintext"}, nil
 	default:
 		return rawEncryptionClass{kind: "plaintext"}, nil
 	}

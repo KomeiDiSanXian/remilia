@@ -6,6 +6,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +30,10 @@ const indexFileName = "index.json"
 // encryptMagic 标记加密对象；没有该前缀的对象按明文读取，便于开启加密后
 // 继续使用历史缓存。
 var encryptMagic = []byte("RMEDIAC1")
+
+// plaintextEscapeMagic 标记经转义的明文对象（#906）：明文若以 RMEDIAC1、
+// RMEDIAC2 或本前缀开头，未加密保存时加一层本前缀，避免被误判为密文。
+var plaintextEscapeMagic = []byte("RMEDIAP1")
 
 // Config 是文件缓存配置。
 type Config struct {
@@ -276,26 +282,35 @@ func (s *FileStore) Open(ctx context.Context, ref Ref) (io.ReadCloser, error) {
 	}
 	now := s.now()
 	if s.expiredLocked(entry, now) {
-		s.removeLocked(normalized.Hash, true)
+		s.removeLocalLocked(normalized.Hash, true)
 		_ = s.persistLocked()
 		s.misses.Add(1)
 		return nil, ErrNotFound
 	}
 	if !s.crypto.enabled() {
-		f, openErr := os.Open(s.objectPath(normalized.Hash))
-		if openErr == nil {
+		if f, openErr := os.Open(s.objectPath(normalized.Hash)); openErr == nil {
 			head := make([]byte, len(encryptMagic))
-			n, _ := io.ReadFull(f, head)
-			if n == len(encryptMagic) && (bytes.Equal(head, encryptMagic) || bytes.Equal(head, encryptMagicV2)) {
-				_ = f.Close()
-				return nil, ErrNoKey
+			n, readErr := io.ReadFull(f, head)
+			readable := readErr == nil || errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)
+			reserved := n >= len(head) &&
+				(bytes.Equal(head, encryptMagic) || bytes.Equal(head, encryptMagicV2) || bytes.Equal(head, plaintextEscapeMagic))
+			verified := false
+			if readable && !reserved {
+				if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+					if verifyErr := verifyFileHash(f, normalized.Hash); verifyErr == nil {
+						if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+							verified = true
+						}
+					}
+				}
 			}
-			if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-				_ = f.Close()
-				return nil, seekErr
+			if verified {
+				s.recordHitLocked(&entry, now)
+				return f, nil
 			}
-			s.recordHitLocked(&entry, now)
-			return f, nil
+			// 保留 magic 前缀/转义明文、损坏或不完整读取统一交给 readLocked：
+			// 由其完成解码、hash 校验、隔离与镜像修复（#906）。
+			_ = f.Close()
 		}
 	}
 	data, _, readErr := s.readLocked(ctx, ref)
@@ -326,7 +341,7 @@ func (s *FileStore) Stat(ctx context.Context, ref Ref) (Entry, error) {
 	}
 	now := s.now()
 	if s.expiredLocked(entry, now) {
-		s.removeLocked(normalized.Hash, true)
+		s.removeLocalLocked(normalized.Hash, true)
 		_ = s.persistLocked()
 		s.misses.Add(1)
 		return Entry{}, ErrNotFound
@@ -500,6 +515,10 @@ func (s *FileStore) EntrySnapshot() []Entry {
 }
 
 // readLocked 读取并解密对象；调用方必须持有 s.mu。
+//
+// 本地读取必须校验明文 sha256；损坏时隔离本地对象并尝试从对象后端镜像
+// 恢复（#906）。读路径绝不删除对象后端镜像：只有确认的后端 ErrNotFound 才
+// 移除本地索引条目，瞬时后端错误保留条目与镜像并返回包装后的错误。
 func (s *FileStore) readLocked(ctx context.Context, ref Ref) ([]byte, Entry, error) {
 	normalized, err := normalizeRef(ref)
 	if err != nil {
@@ -508,39 +527,132 @@ func (s *FileStore) readLocked(ctx context.Context, ref Ref) ([]byte, Entry, err
 	if s.closed {
 		return nil, Entry{}, ErrClosed
 	}
-	entry, ok := s.entries[normalized.Hash]
+	hash := normalized.Hash
+	entry, ok := s.entries[hash]
 	if !ok {
 		s.misses.Add(1)
 		return nil, Entry{}, ErrNotFound
 	}
 	now := s.now()
 	if s.expiredLocked(entry, now) {
-		s.removeLocked(normalized.Hash, true)
+		s.removeLocalLocked(hash, true)
 		_ = s.persistLocked()
 		s.misses.Add(1)
 		return nil, Entry{}, ErrNotFound
 	}
-	raw, err := os.ReadFile(s.objectPath(normalized.Hash))
-	if err != nil {
-		if s.cfg.ObjectStore != nil {
-			raw, err = s.cfg.ObjectStore.Get(ctx, normalized)
-			if err == nil {
-				_ = s.writeRawLocked(normalized.Hash, raw)
-			}
+	raw, localErr := os.ReadFile(s.objectPath(hash))
+	if localErr == nil {
+		plain, _, verifyErr := s.crypto.decodeAndVerify(raw, hash)
+		if verifyErr == nil {
+			s.recordHitLocked(&entry, now)
+			return plain, entry, nil
 		}
-		if err != nil {
-			s.removeLocked(normalized.Hash, false)
+		if errors.Is(verifyErr, errHashMismatch) {
+			return s.healCorruptLocalLocked(ctx, normalized, entry, now, verifyErr)
+		}
+		// 密文格式/密钥错误返回 typed error，不自动隔离删除本地对象。
+		return nil, Entry{}, verifyErr
+	}
+	if !errors.Is(localErr, fs.ErrNotExist) {
+		return s.restoreUnavailableLocalLocked(ctx, normalized, entry, now, fmt.Errorf("media: read local object: %w", localErr))
+	}
+	return s.restoreMissingLocalLocked(ctx, normalized, entry, now)
+}
+
+// restoreMissingLocalLocked 处理本地对象缺失：回源镜像或按未命中清理（#906）。
+func (s *FileStore) restoreMissingLocalLocked(ctx context.Context, normalized Ref, entry Entry, now time.Time) ([]byte, Entry, error) {
+	hash := normalized.Hash
+	if s.cfg.ObjectStore == nil {
+		s.removeLocalLocked(hash, false)
+		_ = s.persistLocked()
+		s.misses.Add(1)
+		return nil, Entry{}, ErrNotFound
+	}
+	raw, getErr := s.cfg.ObjectStore.Get(ctx, normalized)
+	if getErr != nil {
+		if errors.Is(getErr, ErrNotFound) {
+			// 确认镜像也不存在：只移除本地元数据，绝不调用后端 Delete。
+			s.removeLocalLocked(hash, false)
 			_ = s.persistLocked()
 			s.misses.Add(1)
 			return nil, Entry{}, ErrNotFound
 		}
+		// 瞬时/其他后端错误：保留索引条目与镜像，交由调用方重试。
+		return nil, Entry{}, fmt.Errorf("media: object store get: %w", getErr)
 	}
-	data, err := s.crypto.decrypt(raw)
-	if err != nil {
-		return nil, Entry{}, err
+	plain, _, verifyErr := s.crypto.decodeAndVerify(raw, hash)
+	if verifyErr != nil {
+		return nil, Entry{}, fmt.Errorf("media: object store read object: %w", verifyErr)
 	}
+	// 原子写回本地缓存；写回失败不阻断本次有效字节的返回。
+	_ = s.writeRawLocked(hash, raw)
 	s.recordHitLocked(&entry, now)
-	return data, entry, nil
+	return plain, entry, nil
+}
+
+// restoreUnavailableLocalLocked 处理本地对象非缺失类读取错误（#906）。
+func (s *FileStore) restoreUnavailableLocalLocked(ctx context.Context, normalized Ref, entry Entry, now time.Time, localErr error) ([]byte, Entry, error) {
+	if s.cfg.ObjectStore == nil {
+		return nil, Entry{}, localErr
+	}
+	raw, getErr := s.cfg.ObjectStore.Get(ctx, normalized)
+	if getErr != nil {
+		if errors.Is(getErr, ErrNotFound) {
+			return nil, Entry{}, localErr
+		}
+		return nil, Entry{}, errors.Join(localErr, fmt.Errorf("media: object store get: %w", getErr))
+	}
+	plain, _, verifyErr := s.crypto.decodeAndVerify(raw, normalized.Hash)
+	if verifyErr != nil {
+		return nil, Entry{}, errors.Join(localErr, fmt.Errorf("media: object store read object: %w", verifyErr))
+	}
+	_ = s.writeRawLocked(normalized.Hash, raw)
+	s.recordHitLocked(&entry, now)
+	return plain, entry, nil
+}
+
+// healCorruptLocalLocked 隔离损坏的本地对象并尝试从镜像恢复（#906）。
+func (s *FileStore) healCorruptLocalLocked(ctx context.Context, normalized Ref, entry Entry, now time.Time, corruptErr error) ([]byte, Entry, error) {
+	hash := normalized.Hash
+	// 隔离（删除）损坏本地文件，防止继续被服务。
+	_ = os.Remove(s.objectPath(hash))
+	if s.cfg.ObjectStore == nil {
+		s.removeEntryLocked(hash, false)
+		_ = s.persistLocked()
+		s.misses.Add(1)
+		return nil, Entry{}, corruptErr
+	}
+	raw, getErr := s.cfg.ObjectStore.Get(ctx, normalized)
+	if getErr != nil {
+		if errors.Is(getErr, ErrNotFound) {
+			s.removeEntryLocked(hash, false)
+			_ = s.persistLocked()
+			s.misses.Add(1)
+			return nil, Entry{}, corruptErr
+		}
+		// 瞬时后端错误：保留元数据条目与镜像，不把损坏字节当作未命中删除。
+		return nil, Entry{}, errors.Join(corruptErr, fmt.Errorf("media: object store get: %w", getErr))
+	}
+	plain, _, verifyErr := s.crypto.decodeAndVerify(raw, hash)
+	if verifyErr != nil {
+		return nil, Entry{}, errors.Join(corruptErr, fmt.Errorf("media: object store read object: %w", verifyErr))
+	}
+	_ = s.writeRawLocked(hash, raw)
+	s.recordHitLocked(&entry, now)
+	return plain, entry, nil
+}
+
+// verifyFileHash 流式校验文件内容 sha256，避免把大对象整体读入内存（#906）。
+func verifyFileHash(f *os.File, expected string) error {
+	h := sha256.New()
+	buf := make([]byte, 32*1024)
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != expected {
+		return fmt.Errorf("%w: %w", ErrCorrupt, errHashMismatch)
+	}
+	return nil
 }
 
 // markAccess 更新最近访问时间，不影响命中计数；由下一次结构变更写入或 Close
@@ -660,25 +772,43 @@ func (s *FileStore) oldestLocked(protect string, allowProtect bool) (string, boo
 	return victim, victim != ""
 }
 
-// removeLocked 删除条目及其本地/后端对象。
-func (s *FileStore) removeLocked(hash string, expired bool) {
+// removeEntryLocked 只移除内存索引条目与容量计数，不触碰文件/后端镜像。
+func (s *FileStore) removeEntryLocked(hash string, expired bool) (Entry, bool) {
 	entry, ok := s.entries[hash]
 	if !ok {
-		return
+		return Entry{}, false
 	}
 	s.bytes -= entry.Size
 	if s.bytes < 0 {
 		s.bytes = 0
 	}
 	delete(s.entries, hash)
-	_ = os.Remove(s.objectPath(hash))
-	if s.cfg.ObjectStore != nil {
-		_ = s.cfg.ObjectStore.Delete(context.Background(), s.entryRef(entry))
-	}
 	if expired {
 		s.expired.Add(1)
 	} else {
 		s.evictions.Add(1)
+	}
+	return entry, true
+}
+
+// removeLocalLocked 删除本地对象与索引条目，但不删除对象后端镜像（#906）。
+// 用于读路径的过期/缺失/损坏清理，读操作从不破坏权威镜像。
+func (s *FileStore) removeLocalLocked(hash string, expired bool) {
+	if _, ok := s.removeEntryLocked(hash, expired); !ok {
+		return
+	}
+	_ = os.Remove(s.objectPath(hash))
+}
+
+// removeLocked 删除条目及其本地/后端对象（写路径淘汰与显式清理使用）。
+func (s *FileStore) removeLocked(hash string, expired bool) {
+	entry, ok := s.removeEntryLocked(hash, expired)
+	if !ok {
+		return
+	}
+	_ = os.Remove(s.objectPath(hash))
+	if s.cfg.ObjectStore != nil {
+		_ = s.cfg.ObjectStore.Delete(context.Background(), s.entryRef(entry))
 	}
 }
 
@@ -761,9 +891,13 @@ func (s *FileStore) loadIndex() error {
 			entry.Hash = hash
 		}
 		if _, statErr := os.Stat(s.objectPath(hash)); statErr != nil {
-			delete(idx.Entries, hash)
-			removed = true
-			continue
+			// 配置镜像时保留缺失本地对象的条目，读取时可从镜像恢复（#906）；
+			// 纯本地缓存仍在打开时丢弃缺失文件条目。
+			if s.cfg.ObjectStore == nil {
+				delete(idx.Entries, hash)
+				removed = true
+				continue
+			}
 		}
 		if entry.Created.IsZero() {
 			entry.Created = s.now()

@@ -299,25 +299,30 @@ func TestStoreObjectBackendFailureBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("local missing and backend read failure cleans entry", func(t *testing.T) {
+	t.Run("local missing and backend transient failure preserves entry and mirror", func(t *testing.T) {
 		backend := &failingObjectBackend{}
 		store := newTestStore(t, Config{ObjectStore: backend})
-		ref, err := store.Put(ctx, []byte("local missing backend broken"), Meta{})
+		data := []byte("local missing backend broken")
+		ref, err := store.Put(ctx, data, Meta{})
 		if err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 		if err := os.Remove(store.objectPath(ref.Hash)); err != nil {
 			t.Fatalf("Remove local object: %v", err)
 		}
-		backend.getErr = errors.New("backend read failed")
-		if _, err := store.Get(ctx, ref); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("Get with broken backend = %v, want ErrNotFound", err)
+		backendErr := errors.New("backend read failed")
+		backend.getErr = backendErr
+		if _, err := store.Get(ctx, ref); !errors.Is(err, backendErr) || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get with broken backend = %v, want wrapped transient error (not ErrNotFound)", err)
 		}
 		if backend.gets == 0 {
 			t.Fatal("backend Get was not called")
 		}
-		if stats := store.Stats(); stats.Entries != 0 || stats.Bytes != 0 {
-			t.Fatalf("broken object entry not cleaned: %+v", stats)
+		if backend.deletes != 0 {
+			t.Fatalf("read path called backend Delete %d times", backend.deletes)
+		}
+		if stats := store.Stats(); stats.Entries != 1 || stats.Bytes != int64(len(data)) {
+			t.Fatalf("transient backend failure altered entry: %+v", stats)
 		}
 	})
 }

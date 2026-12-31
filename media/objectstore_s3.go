@@ -399,10 +399,35 @@ func rawEncryptedObject(data []byte) bool {
 	return bytes.HasPrefix(data, encryptMagic) || bytes.HasPrefix(data, encryptMagicV2)
 }
 
+// rawEscapedPlaintextObject 判断是否为未加密 FileStore 写入的转义明文镜像对象
+// （#906）：内容以 RMEDIAP1 开头，语义 hash 是剥离一层转义前缀后的 sha256。
+func rawEscapedPlaintextObject(data []byte) bool {
+	return bytes.HasPrefix(data, plaintextEscapeMagic)
+}
+
+// rawObjectHashValid 校验镜像对象的语义内容 hash。
+//
+// 密文对象无法在不知道密钥的情况下比对明文 hash，保持只校验大小的既有契约；
+// 转义明文对象（#906）必须先剥离 RMEDIAP1 再比对原始内容 hash；普通明文对象
+// 直接比对字节 hash。
+func rawObjectHashValid(data []byte, expectedHash string) bool {
+	if rawEncryptedObject(data) {
+		return true
+	}
+	if rawEscapedPlaintextObject(data) {
+		return HashBytes(unescapePlaintext(data)) == expectedHash
+	}
+	return HashBytes(data) == expectedHash
+}
+
 func (b *S3Backend) allowsRawObjectSize(data []byte) bool {
 	limit := b.cfg.MaxBytes
-	if rawEncryptedObject(data) {
+	switch {
+	case rawEncryptedObject(data):
 		limit += maxEncryptMirrorOverhead
+	case rawEscapedPlaintextObject(data):
+		// 转义明文镜像比原始内容多一层 RMEDIAP1 前缀（#906）。
+		limit += int64(len(plaintextEscapeMagic))
 	}
 	return int64(len(data)) <= limit
 }
@@ -446,7 +471,7 @@ func (b *S3Backend) Put(ctx context.Context, ref Ref, data []byte) error {
 	if !b.allowsRawObjectSize(data) {
 		return b.fail(ErrTooLarge)
 	}
-	if !rawEncryptedObject(data) && HashBytes(data) != normalized.Hash {
+	if !rawObjectHashValid(data, normalized.Hash) {
 		return b.fail(fmt.Errorf("%w: ref hash does not match content", ErrHashMismatch))
 	}
 	if err := b.putKey(ctx, contentObjectKey(normalized.Hash), data, nil); err != nil {
@@ -474,7 +499,7 @@ func (b *S3Backend) Get(ctx context.Context, ref Ref) ([]byte, error) {
 	if !b.allowsRawObjectSize(obj.Data) {
 		return nil, b.fail(ErrTooLarge)
 	}
-	if !rawEncryptedObject(obj.Data) && HashBytes(obj.Data) != normalized.Hash {
+	if !rawObjectHashValid(obj.Data, normalized.Hash) {
 		return nil, b.fail(fmt.Errorf("%w: stored bytes do not match sha256", ErrCorrupt))
 	}
 	return obj.Data, nil
