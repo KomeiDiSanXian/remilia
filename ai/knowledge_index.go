@@ -30,6 +30,10 @@ const (
 	IndexStateCorrupt      = "corrupt"
 
 	indexMetaKey = "idx:meta"
+
+	// maxIndexDocumentBytes 是单篇文档索引记录编码后的字节上限；文档元数据
+	// 只在文档记录中保存一次，向量/块引用/元数据合计不得超过该上限。
+	maxIndexDocumentBytes = 2 << 20
 )
 
 var (
@@ -70,11 +74,14 @@ type IndexedChunk struct {
 
 // IndexDocument 是单篇文档在索引中的全部块与向量。
 type IndexDocument struct {
-	SchemaVersion int            `json:"schema_version"`
-	DocumentID    string         `json:"document_id"`
-	ContentHash   string         `json:"content_hash"`
-	Chunks        []IndexedChunk `json:"chunks"`
-	UpdatedAt     time.Time      `json:"updated_at"`
+	SchemaVersion int    `json:"schema_version"`
+	DocumentID    string `json:"document_id"`
+	ContentHash   string `json:"content_hash"`
+	// Metadata 是文档级元数据，只保存一次；块元数据由文档与块引用在命中时
+	// 重建，不再逐块复制完整文档元数据。
+	Metadata  map[string]string `json:"metadata,omitempty"`
+	Chunks    []IndexedChunk    `json:"chunks"`
+	UpdatedAt time.Time         `json:"updated_at"`
 }
 
 // VectorMatch 是一次向量相似度查询的命中。
@@ -101,6 +108,7 @@ type VectorIndexStats struct {
 	Dimension         int       `json:"dimension,omitempty"`
 	EmbeddingProvider string    `json:"embedding_provider,omitempty"`
 	EmbeddingModel    string    `json:"embedding_model,omitempty"`
+	ChunkerVersion    int       `json:"chunker_version,omitempty"`
 	Corrupt           int       `json:"corrupt,omitempty"`
 	Bytes             int       `json:"bytes,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`
@@ -195,6 +203,9 @@ func validateStoredMeta(meta IndexMeta) error {
 	if meta.Dimension < 0 || meta.Dimension > maxEmbeddingDimension {
 		return fmt.Errorf("%w: invalid dimension %d", ErrIndexCorrupt, meta.Dimension)
 	}
+	if meta.ChunkerVersion != ChunkerVersion {
+		return fmt.Errorf("%w: chunker version %d (want %d)", ErrIndexIncompatible, meta.ChunkerVersion, ChunkerVersion)
+	}
 	return nil
 }
 
@@ -230,6 +241,7 @@ func validateIndexDocument(doc IndexDocument, meta IndexMeta) error {
 
 func cloneIndexDocument(doc IndexDocument) IndexDocument {
 	out := doc
+	out.Metadata = cloneStringMap(doc.Metadata)
 	out.Chunks = make([]IndexedChunk, len(doc.Chunks))
 	for i, chunk := range doc.Chunks {
 		out.Chunks[i] = chunk
@@ -237,6 +249,33 @@ func cloneIndexDocument(doc IndexDocument) IndexDocument {
 		out.Chunks[i].Metadata = cloneStringMap(chunk.Metadata)
 	}
 	return out
+}
+
+// encodeIndexDocument 序列化并校验编码后的索引记录大小上限。
+func encodeIndexDocument(doc IndexDocument) ([]byte, error) {
+	raw, err := jsonx.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxIndexDocumentBytes {
+		return nil, fmt.Errorf("%w: encoded index document %q size %d exceeds %d",
+			ErrDocumentTooLarge, doc.DocumentID, len(raw), maxIndexDocumentBytes)
+	}
+	return raw, nil
+}
+
+// decodeIndexDocument 在解码前拒绝超过上限的索引记录，避免大记录进入查询/
+// 统计路径；超限或非法记录返回 ErrIndexCorrupt 包装错误。
+func decodeIndexDocument(raw []byte) (IndexDocument, error) {
+	if len(raw) > maxIndexDocumentBytes {
+		return IndexDocument{}, fmt.Errorf("%w: encoded index record size %d exceeds %d",
+			ErrIndexCorrupt, len(raw), maxIndexDocumentBytes)
+	}
+	var doc IndexDocument
+	if err := jsonx.Unmarshal(raw, &doc); err != nil {
+		return IndexDocument{}, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
+	}
+	return doc, nil
 }
 
 // validateDocumentVectors 校验单文档内向量有限且维度一致，返回其向量维度
@@ -419,7 +458,7 @@ func (idx *StateVectorIndex) PutDocument(ctx context.Context, meta IndexMeta, do
 		}
 		return rollbackMeta()
 	}
-	rawDoc, err := jsonx.Marshal(doc)
+	rawDoc, err := encodeIndexDocument(doc)
 	if err != nil {
 		primary := fmt.Errorf("ai: encode knowledgebase index document: %w", err)
 		if rbErr := rollback(); rbErr != nil {
@@ -469,9 +508,9 @@ func (idx *StateVectorIndex) GetDocument(ctx context.Context, docID string) (Ind
 		}
 		return IndexDocument{}, false, fmt.Errorf("ai: read knowledgebase index document %q: %w", docID, err)
 	}
-	var doc IndexDocument
-	if err := jsonx.Unmarshal(raw, &doc); err != nil {
-		return IndexDocument{}, false, fmt.Errorf("%w: decode index document %q: %v", ErrIndexCorrupt, docID, err)
+	doc, err := decodeIndexDocument(raw)
+	if err != nil {
+		return IndexDocument{}, false, fmt.Errorf("decode index document %q: %w", docID, err)
 	}
 	if err := validateIndexDocument(doc, meta); err != nil {
 		return IndexDocument{}, false, err
@@ -545,9 +584,9 @@ func (idx *StateVectorIndex) Query(ctx context.Context, queryVector []float64, l
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var doc IndexDocument
-		if err := jsonx.Unmarshal(item.Value, &doc); err != nil {
-			return nil, fmt.Errorf("%w: decode index record %q: %v", ErrIndexCorrupt, item.Key, err)
+		doc, err := decodeIndexDocument(item.Value)
+		if err != nil {
+			return nil, fmt.Errorf("decode index record %q: %w", item.Key, err)
 		}
 		if err := validateIndexDocument(doc, meta); err != nil {
 			return nil, err
@@ -561,6 +600,9 @@ func (idx *StateVectorIndex) Query(ctx context.Context, queryVector []float64, l
 				continue
 			}
 			score := cosineSimilarity(queryVector, queryNorm, chunk.Vector)
+			if !finiteScore(score) {
+				return nil, fmt.Errorf("%w: index document %q chunk %q produced a non-finite score", ErrIndexCorrupt, doc.DocumentID, chunk.ID)
+			}
 			matches = append(matches, VectorMatch{
 				DocumentID:   doc.DocumentID,
 				ChunkID:      chunk.ID,
@@ -592,27 +634,80 @@ func (idx *StateVectorIndex) Query(ctx context.Context, queryVector []float64, l
 	return matches, nil
 }
 
-func vectorNorm(vector []float64) float64 {
-	var sum float64
-	for _, value := range vector {
-		sum += value * value
-	}
-	return math.Sqrt(sum)
+func finiteScore(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
+// vectorMaxAbs 返回向量的最大绝对值分量；空向量或含 NaN/Inf 返回 false。
+func vectorMaxAbs(vector []float64) (float64, bool) {
+	if len(vector) == 0 {
+		return 0, false
+	}
+	maxAbs := 0.0
+	for _, value := range vector {
+		if !finiteScore(value) {
+			return 0, false
+		}
+		if abs := math.Abs(value); abs > maxAbs {
+			maxAbs = abs
+		}
+	}
+	return maxAbs, true
+}
+
+// vectorNorm 以缩放方式计算 L2 范数，避免有限极大分量的平方溢出为 +Inf/NaN；
+// 数学范数超过 float64 上限时饱和到 math.MaxFloat64。非法或空向量返回 0。
+func vectorNorm(vector []float64) float64 {
+	maxAbs, ok := vectorMaxAbs(vector)
+	if !ok || maxAbs == 0 {
+		return 0
+	}
+	var sum float64
+	for _, value := range vector {
+		scaled := value / maxAbs
+		sum += scaled * scaled
+	}
+	root := math.Sqrt(sum)
+	if !finiteScore(root) {
+		return 0
+	}
+	norm := maxAbs * root
+	if math.IsInf(norm, 0) || math.IsNaN(norm) {
+		return math.MaxFloat64
+	}
+	return norm
+}
+
+// cosineSimilarity 使用按最大绝对值缩放的余弦相似度，保证有限分量不会因
+// 中间平方/乘积溢出产生 +Inf/NaN；非法输入或非有限结果返回 0。
+//
+// aNorm 保留为调用方预计算范数的兼容参数；实际计算独立缩放两侧向量。
 func cosineSimilarity(a []float64, aNorm float64, b []float64) float64 {
-	if len(a) == 0 || len(a) != len(b) || aNorm == 0 {
+	_ = aNorm
+	if len(a) == 0 || len(a) != len(b) {
 		return 0
 	}
-	bNorm := vectorNorm(b)
-	if bNorm == 0 {
+	aScale, aOK := vectorMaxAbs(a)
+	bScale, bOK := vectorMaxAbs(b)
+	if !aOK || !bOK || aScale == 0 || bScale == 0 {
 		return 0
 	}
-	var dot float64
+	var dot, normA2, normB2 float64
 	for i := range a {
-		dot += a[i] * b[i]
+		av := a[i] / aScale
+		bv := b[i] / bScale
+		dot += av * bv
+		normA2 += av * av
+		normB2 += bv * bv
 	}
-	score := dot / (aNorm * bNorm)
+	denom := math.Sqrt(normA2 * normB2)
+	if denom == 0 || !finiteScore(denom) {
+		return 0
+	}
+	score := dot / denom
+	if !finiteScore(score) {
+		return 0
+	}
 	if score > 1 {
 		score = 1
 	} else if score < -1 {
@@ -660,8 +755,8 @@ func (idx *StateVectorIndex) listDocumentsLocked(ctx context.Context, meta Index
 			return nil, 0, 0, 0, err
 		}
 		bytesTotal += len(item.Value)
-		var doc IndexDocument
-		if err := jsonx.Unmarshal(item.Value, &doc); err != nil {
+		doc, err := decodeIndexDocument(item.Value)
+		if err != nil {
 			corrupt++
 			continue
 		}
@@ -764,7 +859,7 @@ func (idx *StateVectorIndex) Rebuild(ctx context.Context, meta IndexMeta, docs [
 			cleanup()
 			return err
 		}
-		raw, err := jsonx.Marshal(docs[i])
+		raw, err := encodeIndexDocument(docs[i])
 		if err != nil {
 			cleanup()
 			return fmt.Errorf("ai: encode knowledgebase index document %q: %w", docs[i].DocumentID, err)
@@ -851,8 +946,8 @@ func (idx *StateVectorIndex) scanDocumentsLocked(ctx context.Context, meta Index
 			return indexDocumentScan{}, err
 		}
 		scan.bytesTotal += len(item.Value)
-		var doc IndexDocument
-		if err := jsonx.Unmarshal(item.Value, &doc); err != nil {
+		doc, err := decodeIndexDocument(item.Value)
+		if err != nil {
 			scan.corrupt++
 			continue
 		}
@@ -921,6 +1016,7 @@ func (idx *StateVectorIndex) statsLocked(ctx context.Context, collectHashes bool
 	stats.Dimension = meta.Dimension
 	stats.EmbeddingProvider = meta.EmbeddingProvider
 	stats.EmbeddingModel = meta.EmbeddingModel
+	stats.ChunkerVersion = meta.ChunkerVersion
 	stats.UpdatedAt = meta.UpdatedAt
 	if err := validateStoredMeta(meta); err != nil {
 		if errors.Is(err, ErrIndexIncompatible) {
