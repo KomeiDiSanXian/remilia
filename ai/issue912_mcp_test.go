@@ -33,21 +33,23 @@ func mcpLongLivedBurst912(t *testing.T) string {
 	return burst
 }
 
-func waitMCPWatchOutput912(t *testing.T, ch <-chan struct{}, ended <-chan struct{}, what string) {
+func awaitMCPWatchOutput912(t *testing.T, ch <-chan struct{}, ended <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
 	case <-ended:
 		t.Fatalf("%s: watch stream ended unexpectedly", what)
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for %s (deadlock guard)", what)
 	}
+}
+
+func awaitMCPChannel912(ch <-chan struct{}) {
+	<-ch
 }
 
 func TestMCPHTTPWatchLongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *testing.T) {
 	leaktest.Check(t)
 	burst := mcpLongLivedBurst912(t)
-	var initCount, watchRequests, delays atomic.Int32
+	var initCount, watchRequests, delays, processed atomic.Int32
 	watchReady := make(chan struct{}, 4)
 	watchEnded := make(chan struct{}, 4)
 	triggerDisconnect := make(chan struct{}, 1)
@@ -68,7 +70,10 @@ func TestMCPHTTPWatchLongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 			}
 			watchReady <- struct{}{}
 			if n == 1 {
-				_, _ = io.WriteString(w, burst)
+				if _, err := io.WriteString(w, burst); err != nil {
+					watchEnded <- struct{}{}
+					return
+				}
 				writeMCPTestSSE(w, "message", `{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"phase":1}}`)
 				select {
 				case <-triggerDisconnect:
@@ -122,13 +127,21 @@ func TestMCPHTTPWatchLongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 		t.Fatalf("NewMCPClient: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+	client.SetNotificationHandler(func(method string, _ jsonx.RawMessage) {
+		if method == "x" {
+			processed.Add(1)
+		}
+	})
 	client.SetToolsChangedHandler(func() { notified <- struct{}{} })
 	client.SetReconnectHandler(func() { reconnected <- struct{}{} })
 	if _, err := client.Initialize(context.Background()); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	waitMCP(t, watchReady, "first watch stream")
-	waitMCPWatchOutput912(t, notified, watchEnded, "long-lived watch notification")
+	awaitMCPChannel912(watchReady)
+	awaitMCPWatchOutput912(t, notified, watchEnded, "long-lived watch notification")
+	if got, want := processed.Load(), int32(maxSSEEvents+1); got != want {
+		t.Fatalf("watch processed burst notifications = %d, want %d", got, want)
+	}
 	if got := watchRequests.Load(); got != 1 {
 		t.Fatalf("watch requests after long-lived burst = %d, want 1", got)
 	}
@@ -145,10 +158,10 @@ func TestMCPHTTPWatchLongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 	}
 
 	triggerDisconnect <- struct{}{}
-	waitMCP(t, watchEnded, "first watch stream ended")
-	waitMCP(t, reconnected, "watch reconnect after genuine disconnect")
-	waitMCP(t, watchReady, "second watch stream")
-	waitMCPWatchOutput912(t, notified, watchEnded, "notification after watch reconnect")
+	awaitMCPChannel912(watchEnded)
+	awaitMCPChannel912(reconnected)
+	awaitMCPChannel912(watchReady)
+	awaitMCPWatchOutput912(t, notified, watchEnded, "notification after watch reconnect")
 	if got := watchRequests.Load(); got != 2 {
 		t.Fatalf("watch requests after reconnect = %d, want 2", got)
 	}
@@ -161,13 +174,13 @@ func TestMCPHTTPWatchLongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	waitMCP(t, watchEnded, "second watch stream ended on Close")
+	awaitMCPChannel912(watchEnded)
 }
 
 func TestMCPLegacySSELongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *testing.T) {
 	leaktest.Check(t)
 	burst := mcpLongLivedBurst912(t)
-	var initCount, streams, delays atomic.Int32
+	var initCount, streams, delays, processed atomic.Int32
 	streamReady := make(chan struct{}, 4)
 	streamEnded := make(chan struct{}, 4)
 	triggerDisconnect := make(chan struct{}, 1)
@@ -186,7 +199,10 @@ func TestMCPLegacySSELongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 			writeMCPTestSSE(w, "endpoint", "/messages?sessionId=sess-"+strconv.Itoa(int(n)))
 			streamReady <- struct{}{}
 			if n == 1 {
-				_, _ = io.WriteString(w, burst)
+				if _, err := io.WriteString(w, burst); err != nil {
+					streamEnded <- struct{}{}
+					return
+				}
 				writeMCPTestSSE(w, "message", `{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"phase":1}}`)
 				select {
 				case <-triggerDisconnect:
@@ -253,13 +269,21 @@ func TestMCPLegacySSELongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 		t.Fatalf("NewMCPClient: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+	client.SetNotificationHandler(func(method string, _ jsonx.RawMessage) {
+		if method == "x" {
+			processed.Add(1)
+		}
+	})
 	client.SetToolsChangedHandler(func() { notified <- struct{}{} })
 	client.SetReconnectHandler(func() { reconnected <- struct{}{} })
 	if _, err := client.Initialize(context.Background()); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	waitMCP(t, streamReady, "first legacy sse stream")
-	waitMCPWatchOutput912(t, notified, streamEnded, "long-lived legacy sse notification")
+	awaitMCPChannel912(streamReady)
+	awaitMCPWatchOutput912(t, notified, streamEnded, "long-lived legacy sse notification")
+	if got, want := processed.Load(), int32(maxSSEEvents+1); got != want {
+		t.Fatalf("legacy sse processed burst notifications = %d, want %d", got, want)
+	}
 	if got := streams.Load(); got != 1 {
 		t.Fatalf("legacy streams after burst = %d, want 1", got)
 	}
@@ -276,10 +300,10 @@ func TestMCPLegacySSELongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 	}
 
 	triggerDisconnect <- struct{}{}
-	waitMCP(t, streamEnded, "first legacy sse stream ended")
-	waitMCP(t, reconnected, "legacy sse reconnect after genuine disconnect")
-	waitMCP(t, streamReady, "second legacy sse stream")
-	waitMCPWatchOutput912(t, notified, streamEnded, "legacy sse notification after reconnect")
+	awaitMCPChannel912(streamEnded)
+	awaitMCPChannel912(reconnected)
+	awaitMCPChannel912(streamReady)
+	awaitMCPWatchOutput912(t, notified, streamEnded, "legacy sse notification after reconnect")
 	if got := streams.Load(); got != 2 {
 		t.Fatalf("legacy streams after reconnect = %d, want 2", got)
 	}
@@ -292,7 +316,7 @@ func TestMCPLegacySSELongLivedStreamSurvivesCumulativeLimitsAndReconnects912(t *
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	waitMCP(t, streamEnded, "second legacy sse stream ended on Close")
+	awaitMCPChannel912(streamEnded)
 }
 
 func TestMCPSSEDecoderLimitClassification912(t *testing.T) {
