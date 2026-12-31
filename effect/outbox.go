@@ -352,8 +352,20 @@ func (o *MemoryOutbox) drain(q *outQueue) {
 					// 使后续 Enqueue 返回错误而不是进入永远不会被调度的队列（#229）。
 					o.stopLocked(q)
 					o.mu.Unlock()
+					return
 				}
-				return
+				// Close 打断了退避等待：当前项已回到队首，必须按终端失败记账
+				// （死信 + 清理 pending/done），随后继续排空其余队列，避免效果被
+				// 静默丢弃以及 Pending/WaitIdle 永久卡住（#888）。
+				o.mu.Lock()
+				q.items[0] = outItem{}
+				q.items = q.items[1:]
+				o.completePendingLocked(q, key)
+				o.mu.Unlock()
+				if o.cfg.OnDeadLetter != nil {
+					o.cfg.OnDeadLetter(item.effect, err)
+				}
+				continue
 			}
 		}
 	}

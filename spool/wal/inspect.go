@@ -84,6 +84,14 @@ func Inspect(dir string) (Info, error) {
 	if err := inspectHistory(dir, &info); err != nil {
 		return Info{}, err
 	}
+	// Done 保存水位之上乱序提交的 Seq（#261）；Inspect 的 Committed/Pending
+	// 必须与运行期 Stats 一致，因此按 Seq 集合同时计入 Done（#888）。
+	doneSeqs := make(map[uint64]struct{}, len(commit.Done))
+	for _, seq := range commit.Done {
+		if seq > commit.Seq {
+			doneSeqs[seq] = struct{}{}
+		}
+	}
 	var offset int64
 	for offset < st.Size() {
 		var header [headerSize]byte
@@ -129,6 +137,8 @@ func Inspect(dir string) (Info, error) {
 			info.NextSeq = d.Seq
 		}
 		if d.Seq <= commit.Seq {
+			info.Committed++
+		} else if _, ok := doneSeqs[d.Seq]; ok {
 			info.Committed++
 		}
 		offset = end

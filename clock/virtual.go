@@ -67,6 +67,8 @@ type virtualTimer struct {
 	v  *Virtual
 	ch chan time.Time
 	w  *virtualWaiter
+	// fn 是 AfterFunc 注册的回调；Reset 重建 waiter 时必须保留（#888）。
+	fn func()
 }
 
 type virtualTicker struct {
@@ -236,7 +238,7 @@ func (v *Virtual) AfterFunc(d time.Duration, fn func()) Timer {
 		d = 0
 	}
 	ch := make(chan time.Time, 1)
-	t := &virtualTimer{v: v, ch: ch}
+	t := &virtualTimer{v: v, ch: ch, fn: fn}
 	v.mu.Lock()
 	v.addLocked(&virtualWaiter{
 		deadline: v.now.Add(d),
@@ -306,6 +308,7 @@ func (t *virtualTimer) Reset(d time.Duration) bool {
 	w := &virtualWaiter{
 		deadline: v.now.Add(d),
 		ch:       t.ch,
+		fn:       t.fn,
 		owner:    t,
 	}
 	v.addLocked(w)

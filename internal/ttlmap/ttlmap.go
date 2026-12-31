@@ -50,7 +50,8 @@ func (c *Cache) Put(key, value string) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) >= c.max {
+	// 更新已存在的 key 不增加条目数，不得因为容量已满而淘汰其它条目（#888）。
+	if _, exists := c.items[key]; !exists && len(c.items) >= c.max {
 		c.pruneLocked(now)
 		for len(c.items) >= c.max {
 			if !c.evictSoonestLocked() {
