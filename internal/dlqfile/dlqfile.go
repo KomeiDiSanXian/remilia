@@ -372,6 +372,24 @@ func (w *Writer) Stats() (Stats, error) {
 	return ScanFile(w.path, w.lineTime)
 }
 
+// Prune 按策略原子裁剪文件，并用裁剪结果刷新写入器缓存统计。
+func (w *Writer) Prune(policy Policy) (Stats, error) {
+	if w == nil || w.path == "" {
+		return Stats{}, errors.New("dlq: writer path is required")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if policy == (Policy{}) {
+		policy = w.policy
+	}
+	stats, err := CompactFile(w.path, policy, w.clock, w.lineTime)
+	if err != nil {
+		return Stats{}, err
+	}
+	w.refreshLocked(stats)
+	return stats, nil
+}
+
 // PruneFile 按策略原子压缩/轮转 JSONL 文件并返回压缩后的统计。
 func PruneFile(path string, policy Policy, now func() time.Time, lineTime TimeFunc) (Stats, error) {
 	if strings.TrimSpace(path) == "" {
@@ -475,21 +493,23 @@ func CompactFile(path string, policy Policy, now func() time.Time, lineTime Time
 	}
 	reader := bufio.NewReaderSize(src, 64<<10)
 	var keptBytes int64
-	index := 0
+	recordIndex := 0
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if len(line) > 0 && bytes.HasSuffix(line, []byte("\n")) {
 			raw := append([]byte(nil), line...)
 			trimmed := bytes.TrimSpace(raw)
-			index++
 			drop := false
 			if len(trimmed) == 0 {
 				drop = true
-			} else if index <= skipCount {
-				drop = true
-			} else if !cutoff.IsZero() && lineTime != nil {
-				if ts, tErr := lineTime(trimmed); tErr == nil && !ts.IsZero() && ts.Before(cutoff) {
+			} else {
+				recordIndex++
+				if recordIndex <= skipCount {
 					drop = true
+				} else if !cutoff.IsZero() && lineTime != nil {
+					if ts, tErr := lineTime(trimmed); tErr == nil && !ts.IsZero() && ts.Before(cutoff) {
+						drop = true
+					}
 				}
 			}
 			if drop {
@@ -553,6 +573,11 @@ func CompactFile(path string, policy Policy, now func() time.Time, lineTime Time
 	if err := os.Rename(finalTemp, path); err != nil {
 		cleanup()
 		return Stats{}, fmt.Errorf("dlq: replace rotated file: %w", err)
+	}
+	for _, candidate := range cleanupPaths {
+		if candidate != "" && candidate != finalTemp {
+			_ = os.Remove(candidate)
+		}
 	}
 	cleanupPaths = nil
 	return ScanFile(path, lineTime)

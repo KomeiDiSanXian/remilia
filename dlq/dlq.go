@@ -82,12 +82,13 @@ func OpenWithOptions(path string, opts Options) (*File, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &File{
+	file := &File{
 		path:   path,
 		policy: policy,
 		now:    now,
-		writer: dlqfile.NewWriter(path, policy, now, handlerRecordTime),
-	}, nil
+	}
+	file.writer = dlqfile.NewWriter(path, policy, file.nowTime, handlerRecordTime)
+	return file, nil
 }
 
 func (f *File) nowTime() time.Time {
@@ -158,7 +159,7 @@ func (f *File) Prune(policy RetentionPolicy) (FileStats, error) {
 	if policy == (RetentionPolicy{}) {
 		policy = f.policy
 	}
-	return dlqfile.PruneFile(f.path, policy, nil, handlerRecordTime)
+	return f.writer.Prune(policy)
 }
 
 // StatsFile 流式统计任意 handler DLQ JSONL 文件（含不存在文件按空统计）。
