@@ -185,12 +185,9 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 	// #889：meta 必须在仍持锁时删除；解锁后新 owner 可能立即获得锁并写入
 	// 自己的 meta，若在此之后删除会误删新 owner 的元数据。
 	_ = removeMeta(a.cfg.Dir, hashKey(l.Key))
-	unlockErr := h.lock.Unlock()
-	// 钩子紧贴 Unlock，先于 Close 及任何可能的 meta 删除（#889）：让测试能在
-	// 解锁窗口内让新 owner 写入 meta，并验证旧 owner 后续步骤不会删除它。
-	if hook := a.afterUnlock; hook != nil {
-		hook(l.Key)
-	}
+	// 解锁与钩子是不可分割的单一操作（#889）：钩子必须在 Unlock 后立即执行，
+	// 使任何位于解锁调用点之后的延迟清理/删除都发生在钩子之后并能被测试捕获。
+	unlockErr := a.unlockAndNotify(h, l.Key)
 	closeErr := h.lock.Close()
 	if unlockErr != nil {
 		return fmt.Errorf("filelease: unlock: %w", unlockErr)
@@ -199,6 +196,18 @@ func (a *Assigner) Release(ctx context.Context, l lease.Lease) error {
 		return fmt.Errorf("filelease: close lock: %w", closeErr)
 	}
 	return nil
+}
+
+// unlockAndNotify 原子地执行解锁并立即调用 afterUnlock 测试钩子（#889）。
+// Release/Close 不得在调用点直接调用 h.lock.Unlock：把解锁与钩子封装成单一
+// 调用后，任何插在解锁调用点之后的延迟 meta 删除都会晚于钩子执行，从而被
+// 解锁窗口 handoff 测试捕获。
+func (a *Assigner) unlockAndNotify(h *heldLease, key string) error {
+	err := h.lock.Unlock()
+	if hook := a.afterUnlock; hook != nil {
+		hook(key)
+	}
+	return err
 }
 
 // Watch 轮询 meta 文件，报告 owner/epoch 变化。
@@ -268,11 +277,7 @@ func (a *Assigner) Close() error {
 		if locked {
 			_ = removeMeta(a.cfg.Dir, hashKey(key))
 		}
-		unlockErr := h.lock.Unlock()
-		// 钩子紧贴 Unlock，先于 Close 及任何可能的 meta 删除（#889）。
-		if hook := a.afterUnlock; hook != nil {
-			hook(key)
-		}
+		unlockErr := a.unlockAndNotify(h, key)
 		if unlockErr != nil {
 			errs = append(errs, fmt.Errorf("filelease: unlock %s: %w", key, unlockErr))
 		}
