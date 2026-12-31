@@ -42,7 +42,8 @@ type Config struct {
 	PublicKey string
 	// Intents 覆盖默认 intents（默认 guilds/messages/dm/members/reactions + message content）。
 	Intents discordgo.Intent
-	// EventBufferSize 默认 128。
+	// EventBufferSize 默认 128。gateway 模式队列满时阻塞背压而不是丢弃（#905）；
+	// interactions 模式队列满时保持立即返回可重试的 503（#376）。
 	EventBufferSize int
 	// HTTPClient 可选；非 nil 时替代 discordgo 默认 HTTP 客户端（测试可注入本地 mock）。
 	HTTPClient *http.Client
@@ -51,7 +52,8 @@ type Config struct {
 	ReplayWindow time.Duration
 	// Now 是时间戳新鲜度校验使用的时钟（测试可注入）；nil 时使用 time.Now。
 	Now func() time.Time
-	// Spool 是入站持久化队列；interactions 模式非 nil 时必须在回 type=5 前 Append（#349）。
+	// Spool 是入站持久化队列；interactions 模式非 nil 时必须在回 type=5 前 Append（#349）；
+	// gateway 模式非 nil 时交互事件在 ACK 前 Append（#905），与 runtime 的去重 receipt 一致。
 	Spool spool.Spool
 	// BotUserID 是可选已知机器人用户 ID（#596），用于 @ 提及 IsSelf/DirectedAtBot
 	// 判定。gateway 模式会从 READY/会话状态学习并刷新；interactions 模式可在
@@ -75,13 +77,26 @@ type Adapter struct {
 	ln      net.Listener
 	events  chan transport.Delivery
 	closed  bool
-	appID   string
+	// ctx 在 Close 时取消，用于解除 gateway 背压阻塞（#905）。
+	ctx    context.Context
+	cancel context.CancelFunc
+	// done 在 Close 时关闭，通知阻塞在 gateway enqueue 的处理器退出（#905）。
+	done  chan struct{}
+	appID string
 	// selfID 是机器人用户 ID（#596），用于把 Mentions 中指向机器人的项标记
 	// IsSelf 并设置 DirectedAtBot；来自配置、gateway READY/State 或 /users/@me。
 	selfID string
 	// tickets 保存 interaction token，带 TTL 与容量上限（#275）。
 	tickets *ttlmap.Cache
+	// lastErr/lastErrAt 保存最近一次 gateway 入站错误，供 runtime health 观测（#905）。
+	lastErr   error
+	lastErrAt time.Time
 }
+
+var (
+	errDiscordClosed    = errors.New("discord: closed")
+	errDiscordQueueFull = errors.New("discord: event queue full")
+)
 
 // New 校验配置并创建适配器。
 func New(cfg Config) (*Adapter, error) {
@@ -125,14 +140,19 @@ func New(cfg Config) (*Adapter, error) {
 	cfg.ReadHeaderTimeout = timeouts.ReadHeaderTimeout
 	cfg.ReadTimeout = timeouts.ReadTimeout
 	cfg.IdleTimeout = timeouts.IdleTimeout
+	ctx, cancel := context.WithCancel(context.Background())
 	a := &Adapter{
 		cfg:     cfg,
 		events:  make(chan transport.Delivery, cfg.EventBufferSize),
+		ctx:     ctx,
+		cancel:  cancel,
+		done:    make(chan struct{}),
 		tickets: ttlmap.New(callbackTicketTTL, maxCallbackTickets, nil),
 		selfID:  strings.TrimSpace(cfg.BotUserID),
 	}
 	if cfg.Mode == "interactions" {
 		if cfg.ListenAddr == "" {
+			cancel()
 			return nil, errors.New("discord: listen is required in interactions mode")
 		}
 		if cfg.Path == "" {
@@ -141,6 +161,7 @@ func New(cfg Config) (*Adapter, error) {
 		}
 		key, err := hex.DecodeString(cfg.PublicKey)
 		if err != nil || len(key) != ed25519.PublicKeySize {
+			cancel()
 			return nil, errors.New("discord: public_key must be a 32-byte hex Ed25519 key")
 		}
 		a.pubKey = ed25519.PublicKey(key)
@@ -173,6 +194,9 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	if a.cfg.HTTPClient != nil {
 		s.Client = a.cfg.HTTPClient
 	}
+	// #905：同步分发 gateway 事件，让事件处理器的背压直接作用到 websocket 读取，
+	// 避免队列满时无界堆积等价的异步 handler goroutine。
+	s.SyncEvents = true
 	s.Identify.Intents = a.cfg.Intents
 	a.registerHandlers(s)
 	a.mu.Lock()
@@ -317,9 +341,11 @@ func (a *Adapter) Recv(ctx context.Context) ([]transport.Delivery, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-a.done:
+		return nil, errDiscordClosed
 	case d, ok := <-a.events:
 		if !ok {
-			return nil, errors.New("discord: closed")
+			return nil, errDiscordClosed
 		}
 		return []transport.Delivery{d}, nil
 	}
@@ -361,6 +387,12 @@ func (a *Adapter) Close(ctx context.Context) error {
 	srv := a.server
 	a.server = nil
 	a.ln = nil
+	if a.cancel != nil {
+		a.cancel()
+	}
+	if a.done != nil {
+		close(a.done)
+	}
 	a.mu.Unlock()
 	if srv != nil {
 		_ = srv.Shutdown(ctx)
@@ -411,29 +443,122 @@ func (a *Adapter) makeDelivery(w wireEvent) (transport.Delivery, error) {
 // enqueue 在适配器未关闭时尝试把 Delivery 放进事件通道。
 //
 // 队列满或已关闭返回错误，由调用方决定平台错误响应；webhook 交互路径绝不能
-// ACK 成功后再静默丢弃（#376）。
+// ACK 成功后再静默丢弃（#376）。gateway 路径使用 enqueueWait 阻塞背压（#905）。
 func (a *Adapter) enqueue(d transport.Delivery) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
-		return errors.New("discord: closed")
+		return errDiscordClosed
 	}
 	select {
 	case a.events <- d:
 		return nil
 	default:
-		return errors.New("discord: event queue full")
+		return errDiscordQueueFull
 	}
 }
 
-// emit 尝试把 gateway 事件交给事件通道；gateway 无逐事件平台 ACK，
-// 队列满/关闭时错误由调用方忽略。
+// enqueueWait 把 gateway Delivery 放进事件通道；队列满时阻塞等待消费，
+// 直到入队成功、适配器关闭或 ctx 取消（#905）。它绝不静默丢弃事件。
+func (a *Adapter) enqueueWait(ctx context.Context, d transport.Delivery) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return errDiscordClosed
+		}
+		// 优先在锁内尝试非阻塞入队，确保关闭检查与发送之间没有 enqueue-after-close 窗口。
+		select {
+		case a.events <- d:
+			a.mu.Unlock()
+			return nil
+		default:
+		}
+		done := a.done
+		a.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			return errDiscordClosed
+		case a.events <- d:
+			// Close 与消费者释放空间并发时 select 可能同时看到两个就绪分支；
+			// 入队后再次检查关闭状态，避免已关闭适配器报告成功或继续发送 ACK。
+			if a.isClosed() {
+				return errDiscordClosed
+			}
+			return nil
+		}
+	}
+}
+
+// emit 把 gateway 事件交给事件通道；队列满时按 #905 阻塞背压而不是丢弃。
 func (a *Adapter) emit(w wireEvent) error {
+	return a.emitContext(a.ctx, w)
+}
+
+func (a *Adapter) emitContext(ctx context.Context, w wireEvent) error {
 	d, err := a.makeDelivery(w)
 	if err != nil {
 		return err
 	}
-	return a.enqueue(d)
+	if err := a.enqueueWait(ctx, d); err != nil {
+		if a.isClosed() {
+			return errDiscordClosed
+		}
+		return err
+	}
+	a.clearGatewayError()
+	return nil
+}
+
+// emitGateway 在 gateway 处理器中交付事件并显式传播入队错误（#905）。
+func (a *Adapter) emitGateway(w wireEvent) {
+	if err := a.emit(w); err != nil {
+		a.recordGatewayError(fmt.Errorf("discord: gateway %s: %w", w.Type, err))
+	}
+}
+
+func (a *Adapter) isClosed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closed
+}
+
+// recordGatewayError 记录最近一次 gateway 入站错误（#905），供 runtime health 观测。
+func (a *Adapter) recordGatewayError(err error) {
+	if err == nil {
+		return
+	}
+	a.mu.Lock()
+	a.lastErr = err
+	a.lastErrAt = a.timeNow()
+	a.mu.Unlock()
+}
+
+func (a *Adapter) clearGatewayError() {
+	a.mu.Lock()
+	a.lastErr = nil
+	a.lastErrAt = time.Time{}
+	a.mu.Unlock()
+}
+
+// LastError 返回最近一次 gateway 入站错误；成功后清零（#905）。
+func (a *Adapter) LastError() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastErr
+}
+
+// LastErrorAt 返回最近一次 gateway 入站错误的时间（#905）。
+func (a *Adapter) LastErrorAt() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastErrAt
 }
 
 // nativeKey 构造去重用的原生键（#221）。键必须区分同一对象的不同发生次，
@@ -488,7 +613,7 @@ func (a *Adapter) onMessageCreate(_ *discordgo.Session, m *discordgo.MessageCrea
 	if m == nil || m.Message == nil {
 		return
 	}
-	_ = a.emit(wireEvent{Type: "message_create", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: m.Timestamp})
+	a.emitGateway(wireEvent{Type: "message_create", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: m.Timestamp})
 }
 
 func (a *Adapter) onMessageUpdate(_ *discordgo.Session, m *discordgo.MessageUpdate) {
@@ -499,42 +624,42 @@ func (a *Adapter) onMessageUpdate(_ *discordgo.Session, m *discordgo.MessageUpda
 	if m.EditedTimestamp != nil {
 		ts = *m.EditedTimestamp
 	}
-	_ = a.emit(wireEvent{Type: "message_update", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: ts})
+	a.emitGateway(wireEvent{Type: "message_update", Message: m.Message, ChannelID: m.ChannelID, GuildID: m.GuildID, OccurredAt: ts})
 }
 
 func (a *Adapter) onMessageDelete(_ *discordgo.Session, m *discordgo.MessageDelete) {
 	if m == nil {
 		return
 	}
-	_ = a.emit(wireEvent{Type: "message_delete", MessageID: m.ID, ChannelID: m.ChannelID, GuildID: m.GuildID})
+	a.emitGateway(wireEvent{Type: "message_delete", MessageID: m.ID, ChannelID: m.ChannelID, GuildID: m.GuildID})
 }
 
 func (a *Adapter) onGuildCreate(_ *discordgo.Session, g *discordgo.GuildCreate) {
 	if g == nil || g.Guild == nil {
 		return
 	}
-	_ = a.emit(wireEvent{Type: "guild_create", Guild: g.Guild, GuildID: g.ID})
+	a.emitGateway(wireEvent{Type: "guild_create", Guild: g.Guild, GuildID: g.ID})
 }
 
 func (a *Adapter) onGuildDelete(_ *discordgo.Session, g *discordgo.GuildDelete) {
 	if g == nil {
 		return
 	}
-	_ = a.emit(wireEvent{Type: "guild_delete", GuildID: g.ID})
+	a.emitGateway(wireEvent{Type: "guild_delete", GuildID: g.ID})
 }
 
 func (a *Adapter) onMemberAdd(_ *discordgo.Session, m *discordgo.GuildMemberAdd) {
 	if m == nil {
 		return
 	}
-	_ = a.emit(wireEvent{Type: "member_add", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
+	a.emitGateway(wireEvent{Type: "member_add", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
 }
 
 func (a *Adapter) onMemberRemove(_ *discordgo.Session, m *discordgo.GuildMemberRemove) {
 	if m == nil {
 		return
 	}
-	_ = a.emit(wireEvent{Type: "member_remove", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
+	a.emitGateway(wireEvent{Type: "member_remove", Member: m.Member, GuildID: m.GuildID, UserID: userID(m.Member)})
 }
 
 func (a *Adapter) onReactionAdd(_ *discordgo.Session, m *discordgo.MessageReactionAdd) {
@@ -542,7 +667,7 @@ func (a *Adapter) onReactionAdd(_ *discordgo.Session, m *discordgo.MessageReacti
 		return
 	}
 	emoji := m.Emoji
-	_ = a.emit(wireEvent{Type: "reaction_add", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
+	a.emitGateway(wireEvent{Type: "reaction_add", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
 }
 
 // onReactionRemove 交付取消回应（#277）。nativeKey/Decode 早已支持 reaction_remove，
@@ -552,24 +677,30 @@ func (a *Adapter) onReactionRemove(_ *discordgo.Session, m *discordgo.MessageRea
 		return
 	}
 	emoji := m.Emoji
-	_ = a.emit(wireEvent{Type: "reaction_remove", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
+	a.emitGateway(wireEvent{Type: "reaction_remove", MessageID: m.MessageID, ChannelID: m.ChannelID, GuildID: m.GuildID, UserID: m.UserID, Emoji: &emoji})
 }
 
-// onInteractionCreate 交付 gateway 模式的交互（按钮/Modal/斜杠命令，#277）。
+// onInteractionCreate 交付 gateway 模式的交互（按钮/Modal/斜杠命令，#277/#905）。
 //
-// Discord 要求 3 秒内 ACK，否则客户端显示"交互失败"；这里先发送 deferred 响应，
-// 再走与 webhook 相同的 wireEvent → Decode 路径。ACK 失败不影响事件交付：
-// 插件仍可拿到交互并尝试 followup。
+// Discord 要求 3 秒内 ACK，否则客户端显示"交互失败"；但 ACK 必须发生在事件被
+// 事件队列接收（配置 Spool 时先 durable Append）之后，队列满时阻塞背压而不是
+// ACK 后静默丢弃。入队失败时不发送 deferred ACK 并记录错误；ACK 失败不影响已入队
+// 事件交付，插件仍可尝试 followup。
 func (a *Adapter) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	if i == nil || i.Interaction == nil {
 		return
 	}
-	if s != nil {
-		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: deferredInteractionResponse(i.Type),
-		})
+	if err := a.emitInteraction(i.Interaction); err != nil {
+		a.recordGatewayError(fmt.Errorf("discord: gateway interaction_create: %w", err))
+		return
 	}
-	_ = a.emitInteraction(i.Interaction)
+	if s != nil {
+		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: deferredInteractionResponse(i.Type),
+		}); err != nil {
+			a.recordGatewayError(fmt.Errorf("discord: gateway interaction ack: %w", err))
+		}
+	}
 }
 
 func deferredInteractionResponse(t discordgo.InteractionType) discordgo.InteractionResponseType {
@@ -591,13 +722,35 @@ func (a *Adapter) interactionDelivery(inter *discordgo.Interaction) (transport.D
 	return a.makeDelivery(wireEvent{Type: "interaction_create", Interaction: inter, ChannelID: inter.ChannelID, GuildID: inter.GuildID})
 }
 
-// emitInteraction 把交互交给统一的事件通道；webhook 与 gateway 共用（#277）。
+// emitInteraction 把 gateway 交互交给统一的事件通道（#277）；队列满时阻塞背压（#905）。
+// webhook 路径仍使用 interactionDelivery + 非阻塞 enqueue，保持队列满立即 503 的语义。
 func (a *Adapter) emitInteraction(inter *discordgo.Interaction) error {
+	return a.emitInteractionContext(a.ctx, inter)
+}
+
+func (a *Adapter) emitInteractionContext(ctx context.Context, inter *discordgo.Interaction) error {
 	d, err := a.interactionDelivery(inter)
 	if err != nil {
 		return err
 	}
-	return a.enqueue(d)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// #905：gateway 交互 ACK 前先 durable Append（配置 Spool 时），再阻塞入队；
+	// 任一步失败都返回错误，由 onInteractionCreate 放弃 ACK 并记录。
+	if a.cfg.Spool != nil {
+		if _, err := a.cfg.Spool.Append(ctx, d); err != nil {
+			return fmt.Errorf("discord: spool append interaction: %w", err)
+		}
+	}
+	if err := a.enqueueWait(ctx, d); err != nil {
+		if a.isClosed() {
+			return errDiscordClosed
+		}
+		return err
+	}
+	a.clearGatewayError()
+	return nil
 }
 
 func userID(m *discordgo.Member) string {
