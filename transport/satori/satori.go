@@ -12,6 +12,8 @@ package satori
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -247,19 +249,17 @@ func (a *Adapter) readLoop(conn *websocket.Conn) {
 			var ev struct {
 				SN int64 `json:"sn"`
 			}
-			_ = jsonx.Unmarshal(frame.Body, &ev)
-			receipt := ""
-			if ev.SN > 0 {
-				receipt = "satori:" + strconv.FormatInt(ev.SN, 10)
-			} else {
-				receipt = "satori:hash:" + hashPayload(frame.Body)
+			if err := jsonx.Unmarshal(frame.Body, &ev); err != nil {
+				// #899：SN 类型损坏的事件不能按伪造的 SN=0 成功投递。
+				continue
 			}
+			receipt := satoriReceipt(ev.SN, frame.Body)
 			d := transport.Delivery{
 				Receipt: transport.Receipt(receipt),
 				Raw:     transport.RawEvent{Payload: frame.Body},
 			}
 			if ev.SN > 0 {
-				cursor := transport.Cursor("satori:" + strconv.FormatInt(ev.SN, 10))
+				cursor := transport.Cursor(receipt)
 				d.Cursor = &cursor
 			}
 			select {
@@ -526,10 +526,20 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		return event.Event{}, err
 	}
 	now := time.Now()
+	receipt := string(d.Receipt)
+	if receipt == "" {
+		receipt = satoriReceipt(raw.SN, d.Raw.Payload)
+	}
+	// #899：SN 缺失/非正时事件没有协议序号，必须用 delivery receipt（或按负载
+	// 重新计算的 SHA-256 receipt）作为稳定唯一 ID，不能全部折叠为 satori:0。
+	id := fmt.Sprintf("satori:%d", raw.SN)
+	if raw.SN <= 0 {
+		id = receipt
+	}
 	ev := event.Event{
 		Schema:     event.SchemaVersion,
-		ID:         fmt.Sprintf("satori:%d", raw.SN),
-		DedupKey:   string(d.Receipt),
+		ID:         id,
+		DedupKey:   receipt,
 		Tenant:     a.cfg.Account.Tenant,
 		Platform:   "satori",
 		Account:    a.cfg.Account.Account,
@@ -657,7 +667,16 @@ func (a *Adapter) Decode(d transport.Delivery) (event.Event, error) {
 		ev.Kind = event.KindNotice
 	}
 	if ev.Chat.ID == "" {
-		ev.Chat.ID = "satori/" + raw.Type
+		if ev.Chat.ParentID != "" {
+			// #899：无频道的 guild/member 事件必须使用稳定的 guild 会话身份，
+			// 保留 ParentID=guild_id 与 IsGroup=true，避免所有 guild 折叠到
+			// "satori/<type>" 共享 Chat.ID。
+			ev.Chat.ID = ev.Chat.ParentID
+			ev.Chat.IsGroup = true
+			ev.Chat.IsDM = false
+		} else {
+			ev.Chat.ID = "satori/" + raw.Type
+		}
 	}
 	ev.Caps.CanEdit = true
 	ev.Caps.CanDelete = true
@@ -930,16 +949,28 @@ func (a *Adapter) Send(ctx context.Context, cmd transport.RawCommand) (transport
 	if err := jsonx.Unmarshal(cmd.Payload, &call); err != nil {
 		return "", err
 	}
-	var result struct {
-		ID string `json:"id"`
+	switch call.Method {
+	case "message.create":
+		// #899：Satori 的 message.create 返回 Message[]（可能为空、null 或
+		// 空响应体）；取首条有效消息 ID 作为 receipt，缺失时返回稳定 ok。
+		var result []*satoriMessage
+		if err := a.call(ctx, call.Method, call.Params, &result); err != nil {
+			return "", err
+		}
+		for _, msg := range result {
+			if msg != nil && msg.ID != "" {
+				return transport.Receipt(msg.ID), nil
+			}
+		}
+		return transport.Receipt("satori:ok"), nil
+	default:
+		// message.update/delete、reaction.create/delete 的协议结果为 void；
+		// 不解析响应体，统一返回稳定 receipt。
+		if err := a.call(ctx, call.Method, call.Params, nil); err != nil {
+			return "", err
+		}
+		return transport.Receipt("satori:ok"), nil
 	}
-	if err := a.call(ctx, call.Method, call.Params, &result); err != nil {
-		return "", err
-	}
-	if result.ID != "" {
-		return transport.Receipt(result.ID), nil
-	}
-	return transport.Receipt("satori:ok"), nil
 }
 
 func (a *Adapter) call(ctx context.Context, method string, params any, out any) error {
@@ -967,7 +998,7 @@ func (a *Adapter) call(ctx context.Context, method string, params any, out any) 
 	if resp.StatusCode >= 300 {
 		return &callError{method: method, status: resp.StatusCode, body: shortBody(raw)}
 	}
-	if out != nil && len(raw) > 0 {
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
 		if err := jsonx.Unmarshal(raw, out); err != nil {
 			return fmt.Errorf("satori: decode result: %w", err)
 		}
@@ -1021,18 +1052,15 @@ func shortBody(raw []byte) string {
 	return s
 }
 
-func hashPayload(raw []byte) string {
-	h := crc32Hash(raw)
-	return h
-}
-
-func crc32Hash(raw []byte) string {
-	var h uint32 = 2166136261
-	for _, b := range raw {
-		h ^= uint32(b)
-		h *= 16777619
+// satoriReceipt 生成事件 receipt：SN>0 时使用协议序号，缺失或非正 SN 时
+// 使用负载的 SHA-256 摘要；WS 与 webhook 共用，保证同一负载跨模式 receipt 一致
+// 且不会因 32 位哈希或 satori:0 发生碰撞（#899）。
+func satoriReceipt(sn int64, raw []byte) string {
+	if sn > 0 {
+		return "satori:" + strconv.FormatInt(sn, 10)
 	}
-	return strconv.FormatUint(uint64(h), 16)
+	sum := sha256.Sum256(raw)
+	return "satori:hash:" + hex.EncodeToString(sum[:])
 }
 
 // UploadMedia 实现 transport.MediaUploader：上传二进制素材并返回平台 URL。
