@@ -3,6 +3,7 @@ package qq
 // inline_face_test.go 回归 #879：QQ 入站内联系统表情标记解析为 SegmentFace。
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -22,9 +23,7 @@ func decodeQQFace879(t *testing.T, a *Adapter, receipt, eventType, content strin
 		"author":       map[string]any{"user_openid": "u1", "member_openid": "u1"},
 		"group_openid": "g1",
 	}
-	for k, v := range extra {
-		data[k] = v
-	}
+	maps.Copy(data, extra)
 	payload, err := jsonx.Marshal(map[string]any{
 		"op": 0, "id": "evt-" + receipt, "t": eventType, "d": data,
 	})

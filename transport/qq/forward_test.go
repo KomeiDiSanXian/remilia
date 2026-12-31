@@ -4,6 +4,7 @@ package qq
 // 结构化解析、嵌套引用/记录、附件归一化与普通文本兜底。
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -291,9 +292,7 @@ func TestQQForward103QuoteNested882(t *testing.T) {
 					map[string]any{"content": quotedRecordNested882},
 				},
 			}
-			for k, v := range tc.extra {
-				data[k] = v
-			}
+			maps.Copy(data, tc.extra)
 			ev := decodeQQForward882(t, a, tc.eventType, data)
 			if len(ev.Segments) != 2 || ev.Segments[0].Type != event.SegmentReply ||
 				ev.Segments[0].ReplyToID != "TMP_93b5da4d-84f7-4c6c-823e-83430c0d2c99" ||
@@ -463,7 +462,7 @@ func TestQQForwardCRLFDeepNestingAndQuoteInsideBlock882(t *testing.T) {
 	t.Run("deep-nesting-bounded", func(t *testing.T) {
 		var b strings.Builder
 		b.WriteString("=== 消息 1 ===\n")
-		for level := 0; level < 80; level++ {
+		for level := range 80 {
 			indent := strings.Repeat(" ", level*4)
 			b.WriteString(indent + "[关联消息]\n")
 			b.WriteString(indent + "--- 第1条 ---\n")
